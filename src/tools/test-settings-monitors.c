@@ -60,10 +60,12 @@ static char aur_providers_path[1200];
 #define AUR_PROVIDERS_FILE aur_providers_path
 #include "base.h"
 static int fixture_save_transaction(const char *path, conf_transform transform, void *arg);
+static int fixture_conf_kv_set(const char *path, const char *key, const char *value);
 static int fixture_rc_fields(struct conf_field *fields, size_t count);
 static int fixture_conf_fields(const char *path, struct conf_field *fields, size_t count);
 static int fixture_tablet_state(const char *path, int *capable, int *on);
 #define conf_transaction fixture_save_transaction
+#define conf_kv_set fixture_conf_kv_set
 #define rc_read_fields fixture_rc_fields
 #define conf_read_fields fixture_conf_fields
 #define base_tablet_state fixture_tablet_state
@@ -77,6 +79,7 @@ static int fixture_control_send_fields(int sock, const char *const *fields);
 #undef base_tablet_state
 #undef conf_read_fields
 #undef rc_read_fields
+#undef conf_kv_set
 #undef conf_transaction
 #include "../progs/battery-model-pins.h"
 #include "settings-modules-double.h"
@@ -472,8 +475,8 @@ static const char *map_path(const char *path, char *out, size_t size)
         snprintf(out, size, "%s/hwdata%s", root, path + 17);
     else if (strcmp(path, TABLET_STATE) == 0)
         snprintf(out, size, "%s/tablet-state", root);
-    else if (strcmp(path, MONITOR_RUNTIME_CONF) == 0)
-        snprintf(out, size, "%s/monitor-runtime", root);
+    else if (strcmp(path, MONITOR_RUNTIME_CONF) == 0 || strcmp(path, MONITOR_RUNTIME_CONF ".tmp") == 0)
+        snprintf(out, size, "%s/monitor-runtime%s", root, path + strlen(MONITOR_RUNTIME_CONF));
     else if (strcmp(path, "/sys") == 0 || strncmp(path, "/sys/", 5) == 0)
         snprintf(out, size, "%s/sys%s", root, path + 4);
     else if (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0) /* the programs told */
@@ -692,7 +695,8 @@ static int fixture_access(const char *path, int mode)
     if (!strcmp(path, FWUPDMGR)) return fake_fwupd ? 0 : -1;
     if (!strcmp(path, NVIDIA_DRIVER)) return fake_nvidia ? 0 : -1;
     if (!strcmp(path, "/etc/libinput")) return 0; /* its file is the fixture's */
-    if (!strncmp(path, SYSTEM_KEYMAP_TABLE, strlen(SYSTEM_KEYMAP_TABLE)) ||
+    if (!strcmp(path, MONITOR_RUNTIME_CONF) ||
+        !strncmp(path, SYSTEM_KEYMAP_TABLE, strlen(SYSTEM_KEYMAP_TABLE)) ||
         !strncmp(path, LABWC_ENV, strlen(LABWC_ENV)) || !strncmp(path, "/etc/vconsole.conf", 18)) {
         char mapped[1400];
         return access(map_path(path, mapped, sizeof mapped), mode);
@@ -943,6 +947,12 @@ static int fixture_conf_fields(const char *path, struct conf_field *fields, size
 {
     char mapped[1400];
     return conf_read_fields(fixture_path(path, mapped, sizeof mapped), fields, count);
+}
+
+static int fixture_conf_kv_set(const char *path, const char *key, const char *value)
+{
+    char mapped[1400];
+    return conf_kv_set(fixture_path(path, mapped, sizeof mapped), key, value);
 }
 
 static int fixture_tablet_state(const char *path, int *capable, int *on)
@@ -1488,11 +1498,15 @@ static void test_touchpad_clicks(void)
 #define CLICKPAD_TEXT "[LOCachy touchpad clicks: SynPS/2 Synaptics TouchPad]\n" \
     "# settings: Touchpad Clicks, pointing only (rc.conf touchpad_clicks): this clickpad's own press is no click\n" \
     "MatchUdevType=touchpad\nMatchBus=ps2\nMatchVendor=0x0002\nMatchProduct=0x0007\n" \
-    "MatchName=SynPS/2 Synaptics TouchPad\nAttrEventCode=-BTN_LEFT\n"
+    "MatchName=SynPS/2 Synaptics TouchPad\nAttrEventCode=-BTN_LEFT;-BTN_RIGHT;-BTN_MIDDLE\n"
 #define ODD_TEXT "[LOCachy touchpad clicks: Odd *1 * *pad*]\n" \
     "# settings: Touchpad Clicks, pointing only (rc.conf touchpad_clicks): this clickpad's own press is no click\n" \
     "MatchUdevType=touchpad\nMatchBus=bluetooth\nMatchVendor=0x05AC\nMatchProduct=0x0265\n" \
-    "MatchName=Odd *1 * *pad*\nAttrEventCode=-BTN_LEFT\n"
+    "MatchName=Odd *1 * *pad*\nAttrEventCode=-BTN_LEFT;-BTN_RIGHT;-BTN_MIDDLE\n"
+#define ZERO_ID_TEXT "[LOCachy touchpad clicks: ZeroID Pad]\n" \
+    "# settings: Touchpad Clicks, pointing only (rc.conf touchpad_clicks): this clickpad's own press is no click\n" \
+    "MatchUdevType=touchpad\nMatchBus=i2c\n" \
+    "MatchName=ZeroID Pad\nAttrEventCode=-BTN_LEFT;-BTN_RIGHT;-BTN_MIDDLE\n"
 #define CIRCULAR_ON "[LOCachy touchpad circular scrolling]\n" \
     "# settings: Touchpad Scrolling (rc.conf touchpad_scroll)\n" \
     "MatchUdevType=touchpad\nModelCircularTouchpad=1\n"
@@ -1534,18 +1548,28 @@ static void test_touchpad_clicks(void)
     assert(apply_clicks(&pads) == 0 && pads == 1);
     quirks_text(text, sizeof text);
     assert(!strcmp(text, expected));
-    /* Another clickpad (Bluetooth, a name libinput's parser could not take
-     * as it is): a section of its own after the first. */
-    input_device("event8", "Odd #1 = [pad]  ", "4", "0005", "05ac", "0265");
+    /* Another clickpad (Bluetooth, leading/trailing spaces and characters
+     * libinput's parser could not take as-is): leading spaces are trimmed. */
+    input_device("event8", "  Odd #1 = [pad]  ", "4", "0005", "05ac", "0265");
     assert(apply_clicks(&pads) == 0 && pads == 2);
     snprintf(expected, sizeof expected, "%s\n%s\n%s", theirs, CLICKPAD_TEXT, ODD_TEXT);
     quirks_text(text, sizeof text);
     assert(!strcmp(text, expected));
+    /* A clickpad with zero vendor/product omits MatchVendor and MatchProduct. */
+    input_device("event9", "  ZeroID Pad  ", "4", "0018", "0000", "0000");
+    assert(apply_clicks(&pads) == 0 && pads == 3);
+    snprintf(expected, sizeof expected, "%s\n%s\n%s\n%s", theirs, CLICKPAD_TEXT, ODD_TEXT, ZERO_ID_TEXT);
+    quirks_text(text, sizeof text);
+    assert(!strcmp(text, expected));
+    char from9[1400], to9[1400];
+    snprintf(from9, sizeof from9, "%s/sys/class/input/event9", root);
+    snprintf(to9, sizeof to9, "%s/sys/class/input-event9-later", root);
+    assert(rename(from9, to9) == 0);
     /* The circular row's section beside them; leaving "pointing" removes
      * only these. */
     tp_scroll = LABWC_TP_SCROLL_CIRCULAR;
     assert(apply_circular() == 0);
-    snprintf(expected, sizeof expected, "%s\n%s\n%s\n%s", theirs, CLICKPAD_TEXT, ODD_TEXT, CIRCULAR_ON);
+    snprintf(expected, sizeof expected, "%s\n%s\n%s\n%s\n%s", theirs, CLICKPAD_TEXT, ODD_TEXT, ZERO_ID_TEXT, CIRCULAR_ON);
     quirks_text(text, sizeof text);
     assert(!strcmp(text, expected));
     snprintf(expected, sizeof expected, "%s\n%s", theirs, CIRCULAR_ON);
@@ -1569,11 +1593,15 @@ static void test_touchpad_clicks(void)
     clicks_step(-1, "touchpad_clicks=pointing;", "Touchpads only point", restart, expected, tap_no, none);
     snprintf(expected, sizeof expected, "%s\n%s\n", theirs, CIRCULAR_ON);
     clicks_step(-1, "touchpad_clicks=press;", "Touchpads click when pressed", restart, expected, tap_no, "");
-    /* No clickpad here: pointing only says so, and nothing waits for a
-     * restart. */
+    /* No clickpad and no standard touchpad here: pointing only says so, includes
+     * the honest HID mouse-emulated note, and nothing waits for a restart. */
     assert(rename(from, to) == 0);
     clicks_step(+1, "touchpad_clicks=pointing;", "Touchpads do not tap; none here clicks by pressing", at_once,
                 expected, tap_no, none);
+    assert(strstr(notice, "No standard touchpad detected; HID mouse-emulated touchpads handle tapping in hardware."));
+    char hint[256];
+    row_hint_text(SR_CLICKS, hint, sizeof hint);
+    assert(strstr(hint, "No standard touchpad detected; HID mouse-emulated touchpads handle tapping in hardware."));
     int page_before = settings_page;
     settings_page = 1;
     in_page = 1;
@@ -4195,25 +4223,30 @@ static void test_tablet_mode(void)
     fixture_commit(-1);
     assert(tablet_on == 0 && !strcmp(control_log, "tablet on;tablet off;"));
     fake_control_fd = -1;
+    notice[0] = '\0';
+    fixture_commit(+1);
+    assert(tablet_on == 0 && strstr(notice, "Control Center"));
 
-    /* 3. Automatic rotation cycles off / tablet / on, writes rc.conf, and SIGHUPs process 1. */
+    /* 3. Automatic rotation cycles off / tablet / on, writes rc.conf, and SIGHUPs process 1 and locachy-bar. */
     on_rc("auto_rotate", "tablet", NULL);
     assert(auto_rotate_mode == TABLET_POLICY_TABLET);
     item_text(SR_AUTO_ROTATE, line, sizeof line);
     assert(strstr(line, "Automatic rotation") && strstr(line, "< In tablet mode >"));
     rc_log[0] = '\0';
-    int hups_before = hups;
+    int hups_before = hups, bar_before = bar_hups;
     selected = SR_AUTO_ROTATE;
     fixture_commit(+1);
-    assert(auto_rotate_mode == TABLET_POLICY_ON && !strcmp(rc_log, "auto_rotate=on;") && hups == hups_before + 1);
+    assert(auto_rotate_mode == TABLET_POLICY_ON && !strcmp(rc_log, "auto_rotate=on;") &&
+           hups == hups_before + 1 && bar_hups == bar_before + 1);
     item_text(SR_AUTO_ROTATE, line, sizeof line);
     assert(strstr(line, "< Always >"));
     fixture_commit(+1);
-    assert(auto_rotate_mode == TABLET_POLICY_OFF && strstr(rc_log, "auto_rotate=off;") && hups == hups_before + 2);
+    assert(auto_rotate_mode == TABLET_POLICY_OFF && strstr(rc_log, "auto_rotate=off;") &&
+           hups == hups_before + 2 && bar_hups == bar_before + 2);
     item_text(SR_AUTO_ROTATE, line, sizeof line);
-    assert(strstr(line, "< Off >"));
+    assert(strstr(line, "< Off (locked) >"));
     fixture_commit(+1);
-    assert(auto_rotate_mode == TABLET_POLICY_TABLET && hups == hups_before + 3);
+    assert(auto_rotate_mode == TABLET_POLICY_TABLET && hups == hups_before + 3 && bar_hups == bar_before + 3);
 
     /* 4. Built-in keyboard and touchpad: readonly notice when internal_input is unset, cycles when set. */
     on_rc("internal_input", "", NULL);
@@ -4227,13 +4260,16 @@ static void test_tablet_mode(void)
     assert(strstr(line, "< Off in tablet mode >"));
     rc_log[0] = '\0';
     hups_before = hups;
+    bar_before = bar_hups;
     selected = SR_TABLET_INPUT;
     fixture_commit(+1);
-    assert(tablet_disable_input_mode == TABLET_POLICY_ON && !strcmp(rc_log, "tablet_disable_input=on;") && hups == hups_before + 1);
+    assert(tablet_disable_input_mode == TABLET_POLICY_ON && !strcmp(rc_log, "tablet_disable_input=on;") &&
+           hups == hups_before + 1 && bar_hups == bar_before + 1);
     item_text(SR_TABLET_INPUT, line, sizeof line);
     assert(strstr(line, "< Always off >"));
     fixture_commit(+1);
-    assert(tablet_disable_input_mode == TABLET_POLICY_OFF && strstr(rc_log, "tablet_disable_input=off;") && hups == hups_before + 2);
+    assert(tablet_disable_input_mode == TABLET_POLICY_OFF && strstr(rc_log, "tablet_disable_input=off;") &&
+           hups == hups_before + 2 && bar_hups == bar_before + 2);
     item_text(SR_TABLET_INPUT, line, sizeof line);
     assert(strstr(line, "< Stay on >"));
     on_rc("internal_input", "", NULL);
@@ -4274,7 +4310,7 @@ static void test_tablet_mode(void)
     item_text(SR_OSK, line, sizeof line);
     assert(strstr(line, "On-screen keyboard") && strstr(line, "< Auto in tablet mode >"));
     rc_log[0] = '\0';
-    int bar_before = bar_hups;
+    bar_before = bar_hups;
     selected = SR_OSK;
     fixture_commit(+1);
     assert(osk_mode == OSK_POLICY_ON && !strcmp(rc_log, "osk=on;") && bar_hups == bar_before + 1);
@@ -4325,11 +4361,67 @@ static void test_tablet_mode(void)
     on_rc("osk_height", NULL, NULL);
     assert(osk_row_height == OSK_ROW_HEIGHT_DEF);
 
+    /* 8. Setting SR_MONITOR_ROTATION to Automatic re-reads auto_rotate from rc.conf:
+     *    clears monitor-runtime when auto_rotate is off (even if cached auto_rotate_mode was stale),
+     *    and preserves it when auto_rotate is enabled (e.g. toggled on in Control Center). */
+    const char *const rc_rot_off[] = { "auto_rotate", "off", NULL };
+    const char *const rc_rot_on[] = { "auto_rotate", "on", NULL };
+    auto_rotate_mode = TABLET_POLICY_ON; /* stale in-memory cache */
+    rc_policy = rc_rot_off;
+    file_text("monitors.conf", "HEADLESS-1=origin,1280x720,1.25,transform=90\nHEADLESS-2=right,1920x1080,1\n");
+    file_text("monitor-runtime", "HEADLESS-1=\"90\"\nHEADLESS-2=\"180\"\n");
+    load_monitors();
+    int h1 = monitor_index("HEADLESS-1");
+    assert(h1 >= 0 && monitors[h1].transform == 1);
+    selected = fixture_row(SR_MONITOR_ROTATION, h1);
+    fixture_commit(+1); /* 90° CCW -> Automatic (-1) */
+    assert(monitors[h1].transform == -1 && auto_rotate_mode == TABLET_POLICY_OFF);
+    char rt_after[256] = "";
+    read_fixture("monitor-runtime", rt_after, sizeof rt_after);
+    assert(!strstr(rt_after, "HEADLESS-1") && strstr(rt_after, "HEADLESS-2=\"180\""));
+
+    /* Now auto_rotate is turned on externally while cached auto_rotate_mode is still OFF. */
+    rc_policy = rc_rot_on;
+    file_text("monitors.conf", "HEADLESS-1=origin,1280x720,1.25,transform=90\nHEADLESS-2=right,1920x1080,1\n");
+    file_text("monitor-runtime", "HEADLESS-1=\"90\"\nHEADLESS-2=\"180\"\n");
+    load_monitors();
+    h1 = monitor_index("HEADLESS-1");
+    assert(h1 >= 0 && monitors[h1].transform == 1);
+    selected = fixture_row(SR_MONITOR_ROTATION, h1);
+    fixture_commit(+1); /* 90° CCW -> Automatic (-1) */
+    assert(monitors[h1].transform == -1 && auto_rotate_mode == TABLET_POLICY_ON);
+    rt_after[0] = '\0';
+    read_fixture("monitor-runtime", rt_after, sizeof rt_after);
+    assert(strstr(rt_after, "HEADLESS-1=\"90\"") && strstr(rt_after, "HEADLESS-2=\"180\""));
+    rc_policy = NULL;
+    char rt_path[1400];
+    snprintf(rt_path, sizeof rt_path, "%s/monitor-runtime", root);
+    unlink(rt_path);
+
+    /* 9. Control Center row (SR_CONTROL_CENTER) in Appearance & Apps, summary, and deep-link open_page(). */
+    assert(setting_category(SR_CONTROL_CENTER) == CAT_APPEARANCE &&
+           setting_spec(SR_CONTROL_CENTER)->section == SS_CC);
+    on_rc("control_center_items", "", NULL);
+    item_text(SR_CONTROL_CENTER, line, sizeof line);
+    char all_enabled[64];
+    snprintf(all_enabled, sizeof all_enabled, "%d / %d enabled", cc_item_count(), cc_item_count());
+    assert(strstr(line, "Control center items") && strstr(line, all_enabled));
+    on_rc("control_center_items", "volume rotate", NULL);
+    item_text(SR_CONTROL_CENTER, line, sizeof line);
+    char two_enabled[64];
+    snprintf(two_enabled, sizeof two_enabled, "2 / %d enabled", cc_item_count());
+    assert(strstr(line, two_enabled));
+    on_rc("control_center_items", "none", NULL);
+    item_text(SR_CONTROL_CENTER, line, sizeof line);
+    assert(strstr(line, "none"));
+    assert(open_page("control-center") && category == CAT_APPEARANCE && in_page && selected == SR_CONTROL_CENTER);
+    on_rc("control_center_items", "", NULL);
+
     /* Reset tablet state file so later checks see default. */
     file_text("tablet-state", "capable=\"0\"\ntablet=\"0\"\n");
     refresh_tablet_state();
     category = category_before;
-    puts("PASS Tablet Mode settings: capable/uncapable state and control message, auto_rotate, tablet_disable_input (with/without internal_input), tablet_ignore_lid, key_tablet, osk, osk_dock, and osk_height");
+    puts("PASS Tablet Mode and Control Center settings: capable/uncapable state and control message, auto_rotate, tablet_disable_input (with/without internal_input), tablet_ignore_lid, key_tablet, osk, osk_dock, osk_height, runtime rotation clear on Automatic, and SR_CONTROL_CENTER");
 }
 
 int main(int argc, char **argv)

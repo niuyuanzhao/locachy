@@ -75,6 +75,7 @@
 #include "internal.h"
 #include "ime.h"
 #include "archive-proto.h"
+#include "control-center.h"
 #include "exec.h"
 #include "osk.h"
 #include "panel.h"
@@ -120,10 +121,12 @@ struct bar {
     struct bar_button {
         struct window *win;     /* a window, or NULL: the container tray names, */
         char tray[OPEN_NAME];   /* or (both empty) a scroll arrow or overview switcher */
-        int step, overview, x0, x1;
+        int step, overview, x0, x1, y0, y1;
     } buttons[MAX_BUTTONS];     /* the window list as drawn (buffer pixels) */
     struct panel_hit status[PANEL_HITS_MAX]; /* the status blocks and LOCachy as drawn (buffer pixels) */
     int nstatus;
+    int two_row;                /* 1: last rendered as 2-row top bar (tablet mode or narrow screen) */
+    int row1_px;                /* Row 1 height in buffer pixels */
     struct wl_layer_output catcher;       /* transparent: catches clicks outside a launcher or question */
     int catch_mapped;
     int first;                  /* the window list scrolled: its first entry shown */
@@ -137,6 +140,13 @@ static struct bar *bars;
 static int bars_dirty; /* draw them now: a bar was configured, the windows changed */
 static int launcher_dirty, question_dirty, quick_dirty;
 static int bar_tablet_capable, bar_tablet_on;
+static int quick_shown;
+static uint32_t bar_height(uint32_t s120);
+static int bar_wants_two_rows(const struct bar *b);
+static void bar_sync_height(struct bar *b);
+static struct cc_host bar_cc_host(void);
+static struct cc_state bar_cc;
+static int bar_cc_inited;
 
 /* Windows (wlr-foreign-toplevel), for the window list: in the order they
  * opened, each in the list of the screen it is on (a minimized one, of the
@@ -705,20 +715,19 @@ static int list_entries(const struct bar *b, struct entry *e, int max)
     return n;
 }
 
-/* The window list in [x0, x1) of the buffer, bh high, as on the taskbar of
- * Windows XP: buttons all as wide, at most 20 characters, their text cut
- * where it does not fit; more of them, all narrower, down to 6; still too
- * many, the list scrolls (the wheel, or < and > at its ends), a window that
- * gets the focus brought in sight. */
+/* The window list in [x0, x1) x [y_off, y_off + bh) of the bw_px x total_h
+ * buffer, as on the taskbar of Windows XP: buttons all as wide, at most 20
+ * characters, their text cut where it does not fit; more of them, all
+ * narrower, down to 6; still too many, the list scrolls (the wheel, or < and >
+ * at its ends), a window that gets the focus brought in sight. */
 #define BUTTON_MAX 20
 #define BUTTON_MIN 6
-static void draw_windows(struct bar *b, uint32_t *px, int bw_px, int bh, int x0, int x1)
+static void draw_windows(struct bar *b, uint32_t *px, int bw_px, int total_h, int y_off, int bh, int x0, int x1)
 {
     static struct entry e[MAX_ENTRIES];
     const struct panel_font *f = panel_font(bh / 2, 0);
     int cw, ch, pad = bh / 18 + 1;
     panel_font_size(f, &cw, &ch);
-    b->nbuttons = 0;
     int n = f ? list_entries(b, e, MAX_ENTRIES) : 0;
     if (n == 0 || cw <= 0) return;
     int left = x0 + cw, avail = x1 - x0 - 2 * cw;
@@ -750,12 +759,14 @@ static void draw_windows(struct bar *b, uint32_t *px, int bw_px, int bh, int x0,
         panel_text_fit(bot_fit, sizeof bot_fit, bot, room, f);
         uint32_t bg = attn ? WIN_ATTN : WIN_ON;
         uint32_t fg = attn ? theme_argb(THEME_BG, 0xFF000000u) : WIN_ON_FG;
-        int y0 = (bh - 2 * ch) / 2;
-        panel_fill(px, bw_px, bh, bw_px, left, pad / 2, bw_btn - 2 * pad, bh - pad, bg);
-        panel_text(px, bw_px, bh, bw_px, left + cw / 2, y0, top_fit, fg, bg, f);
-        panel_text(px, bw_px, bh, bw_px, left + cw / 2, y0 + ch, bot_fit, fg, bg, f);
-        b->buttons[b->nbuttons++] = (struct bar_button){
-            .overview = 1, .x0 = left, .x1 = left + bw_btn - 2 * pad };
+        int y0 = y_off + (bh - 2 * ch) / 2;
+        panel_fill(px, bw_px, total_h, bw_px, left, y_off + pad / 2, bw_btn - 2 * pad, bh - pad, bg);
+        panel_text(px, bw_px, total_h, bw_px, left + cw / 2, y0, top_fit, fg, bg, f);
+        panel_text(px, bw_px, total_h, bw_px, left + cw / 2, y0 + ch, bot_fit, fg, bg, f);
+        if (b->nbuttons < MAX_BUTTONS) {
+            b->buttons[b->nbuttons++] = (struct bar_button){
+                .overview = 1, .x0 = left, .x1 = left + bw_btn - 2 * pad, .y0 = y_off, .y1 = y_off + bh };
+        }
         return;
     }
     int shown = n;
@@ -777,7 +788,7 @@ static void draw_windows(struct bar *b, uint32_t *px, int bw_px, int bh, int x0,
         b->focus_seen = focus >= 0 ? e[focus].win : NULL;
         b->first = base_clamp(b->first, 0, n - shown);
     }
-    int y0 = (bh - 2 * ch) / 2, x = left, room = width - 2 * pad - cw;
+    int y0 = y_off + (bh - 2 * ch) / 2, x = left, room = width - 2 * pad - cw;
     for (int i = scroll ? b->first : 0; i < n && i < (scroll ? b->first : 0) + shown; i++) {
         char top[160], bottom[160];
         panel_text_fit(top, sizeof top, e[i].top, room, f);
@@ -787,38 +798,41 @@ static void draw_windows(struct bar *b, uint32_t *px, int bw_px, int bh, int x0,
                           e[i].style == ENTRY_ATTENTION ? theme_argb(THEME_BG, 0xFF000000u) :
                           e[i].win && e[i].win->tl.minimized ? WIN_DIM : WIN_FG;
         uint32_t bottom_fg = e[i].style == ENTRY_NORMAL ? WIN_DIM : top_fg;
-        panel_fill(px, bw_px, bh, bw_px, x, pad / 2, width - 2 * pad, bh - pad, bg);
-        panel_text(px, bw_px, bh, bw_px, x + cw / 2, y0, top, top_fg, bg, f);
-        panel_text(px, bw_px, bh, bw_px, x + cw / 2, y0 + ch, bottom, bottom_fg, bg, f);
+        panel_fill(px, bw_px, total_h, bw_px, x, y_off + pad / 2, width - 2 * pad, bh - pad, bg);
+        panel_text(px, bw_px, total_h, bw_px, x + cw / 2, y0, top, top_fg, bg, f);
+        panel_text(px, bw_px, total_h, bw_px, x + cw / 2, y0 + ch, bottom, bottom_fg, bg, f);
         if (b->nbuttons < MAX_BUTTONS) {
             struct bar_button *btn = &b->buttons[b->nbuttons++];
-            *btn = (struct bar_button){ .win = e[i].win, .x0 = x, .x1 = x + width - 2 * pad };
+            *btn = (struct bar_button){ .win = e[i].win, .x0 = x, .x1 = x + width - 2 * pad,
+                                        .y0 = y_off, .y1 = y_off + bh };
             if (e[i].tray) snprintf(btn->tray, sizeof btn->tray, "%s", e[i].tray->name);
         }
         x += width;
     }
     if (scroll) {
-        int ay = (bh - ch) / 2;
+        int ay = y_off + (bh - ch) / 2;
         const struct { int x, step, on; const char *sym; } ar[2] = {
             { x0 + cw, -1, b->first > 0, "<" },
             { left + avail + pad, 1, b->first + shown < n, ">" },
         };
         for (int k = 0; k < 2; k++) {
-            panel_fill(px, bw_px, bh, bw_px, ar[k].x, pad / 2, arrow - pad, bh - pad, WIN_BG);
-            panel_text(px, bw_px, bh, bw_px, ar[k].x + (arrow - pad - cw) / 2, ay, ar[k].sym,
+            panel_fill(px, bw_px, total_h, bw_px, ar[k].x, y_off + pad / 2, arrow - pad, bh - pad, WIN_BG);
+            panel_text(px, bw_px, total_h, bw_px, ar[k].x + (arrow - pad - cw) / 2, ay, ar[k].sym,
                        ar[k].on ? WIN_FG : WIN_DIM, WIN_BG, f);
             if (b->nbuttons < MAX_BUTTONS)
                 b->buttons[b->nbuttons++] = (struct bar_button){
-                    .step = ar[k].step, .x0 = ar[k].x, .x1 = ar[k].x + arrow - pad };
+                    .step = ar[k].step, .x0 = ar[k].x, .x1 = ar[k].x + arrow - pad,
+                    .y0 = y_off, .y1 = y_off + bh };
         }
     }
 }
 
-static uint64_t bar_signature(const struct bar *b, int w, int h, const struct panel_snapshot *panel)
+static uint64_t bar_signature(const struct bar *b, int w, int h, int two_row, const struct panel_snapshot *panel)
 {
     static struct entry e[MAX_ENTRIES];
     uint64_t hash = 14695981039346656037ULL;
-    const uint32_t meta[] = { (uint32_t)w, (uint32_t)h, b->l.w, b->l.h, b->l.scale120, (uint32_t)b->first };
+    const uint32_t meta[] = { (uint32_t)w, (uint32_t)h, b->l.w, b->l.h, b->l.scale120, (uint32_t)b->first,
+                              (uint32_t)two_row };
     hash = base_fnv1a(hash, meta, sizeof meta);
     hash = base_fnv1a(hash, panel, sizeof *panel);
     int n = list_entries(b, e, MAX_ENTRIES);
@@ -892,14 +906,22 @@ static void render_bars(void)
     panel_snapshot_take(&panel, title, sub, ime, 0);
     panel.can_home = 1;
     panel.can_close = focused != NULL;
+    panel.can_cc = 1;
+    panel.cc_open = quick_shown;
     for (struct bar *b = bars; b; b = b->next) {
         if (!b->l.configured || !b->l.surf || !layer_globals.shm) continue;
+        bar_sync_height(b);
         uint32_t s120 = wl_layer_scale(&b->l);
         int w = wl_scale_pixels((int)b->l.w, s120), h = wl_scale_pixels((int)b->l.h, s120), cw, ch;
-        const struct panel_font *f = panel_font(h / 2, 0);
+        int row1_h = wl_scale_pixels((int)bar_height(s120), s120);
+        if (row1_h > h) row1_h = h;
+        int want_two = bar_wants_two_rows(b);
+        int two_row = want_two && h >= row1_h * 2 - 2;
+        int cur_row1_px = two_row ? row1_h : h;
+        const struct panel_font *f = panel_font(cur_row1_px / 2, 0);
         if (!f && !have_compact) { panel_snapshot_take(&compact, title, sub, ime, 1); have_compact = 1; }
         const struct panel_snapshot *snap = f ? &panel : &compact;
-        uint64_t sig = bar_signature(b, w, h, snap);
+        uint64_t sig = bar_signature(b, w, h, two_row, snap);
         if (b->last_hash_valid && b->last_hash == sig) continue;
         struct entry e[3];
         panel_font_size(f, &cw, &ch);
@@ -907,19 +929,73 @@ static void render_bars(void)
         struct wl_shm_frame frame;
         if (!bar_frame_begin(&frame, &b->l, b->bufs, w, h)) continue;
         struct panel_layout layout;
-        panel_snapshot_draw(snap, frame.px, w, h, w, n ? n * 10 * cw + 2 * cw : 0, &layout);
-        b->nstatus = layout.nhits;
-        memcpy(b->status, layout.hits, (size_t)layout.nhits * sizeof *b->status);
-        draw_windows(b, frame.px, w, h, layout.mid_x0, layout.mid_x1);
+        b->two_row = two_row;
+        b->row1_px = cur_row1_px;
+        b->nbuttons = 0;
+        if (two_row) {
+            int row2_h = h - row1_h;
+            panel_snapshot_draw(snap, frame.px, w, row1_h, w, 0, &layout);
+            b->nstatus = layout.nhits;
+            memcpy(b->status, layout.hits, (size_t)layout.nhits * sizeof *b->status);
+            panel_fill(frame.px, w, h, w, 0, row1_h, w, row2_h, snap->palette.bg);
+            panel_fill(frame.px, w, h, w, 0, row1_h, w, 1, snap->palette.border);
+            const struct panel_font *ovf = panel_font((row2_h - 1) / 2, 1);
+            if (!ovf) ovf = f;
+            int ocw = cw, och = ch;
+            if (ovf) panel_font_size(ovf, &ocw, &och);
+            /* TRANSLATORS: two-row top bar button: opens window overview; keep short. */
+            const char *ov_lbl = _("Overview");
+            int ov_pad = ocw > 4 ? ocw : 4;
+            int ov_w = (ovf ? panel_text_width(ov_lbl, ovf) : 8 * ocw) + 2 * ov_pad;
+            int margin_x = cw > 2 ? cw / 2 : 2;
+            int ov_x1 = w - margin_x;
+            int ov_x0 = ov_x1 - ov_w;
+            if (ov_x0 < 0) ov_x0 = 0;
+            int by = row1_h + 2;
+            int bh_box = row2_h - 4;
+            if (bh_box > 2 && ov_x1 > ov_x0) {
+                panel_fill(frame.px, w, h, w, ov_x0, by, ov_x1 - ov_x0, bh_box, WIN_BG);
+                panel_fill(frame.px, w, h, w, ov_x0, by, ov_x1 - ov_x0, 1, snap->palette.border);
+                panel_fill(frame.px, w, h, w, ov_x0, by + bh_box - 1, ov_x1 - ov_x0, 1, snap->palette.border);
+                panel_fill(frame.px, w, h, w, ov_x0, by, 1, bh_box, snap->palette.border);
+                panel_fill(frame.px, w, h, w, ov_x1 - 1, by, 1, bh_box, snap->palette.border);
+                if (ovf) {
+                    int tw = panel_text_width(ov_lbl, ovf);
+                    panel_text(frame.px, w, h, w, ov_x0 + (ov_x1 - ov_x0 - tw) / 2,
+                               by + (bh_box - och) / 2, ov_lbl, WIN_FG, WIN_BG, ovf);
+                }
+                if (b->nbuttons < MAX_BUTTONS) {
+                    b->buttons[b->nbuttons++] = (struct bar_button){
+                        .overview = 1, .x0 = ov_x0, .x1 = ov_x1, .y0 = row1_h, .y1 = h };
+                }
+            }
+            int win_end = ov_x0 - (cw > 2 ? cw : 2);
+            if (n > 0 && win_end > 0) {
+                draw_windows(b, frame.px, w, h, row1_h + 1, row2_h - 1, 0, win_end);
+            } else if (f && row2_h > 2) {
+                /* TRANSLATORS: two-row top bar empty taskbar hint; keep short. */
+                const char *empty_lbl = _("No open windows");
+                char fit[64];
+                int avail_e = win_end - cw;
+                panel_text_fit(fit, sizeof fit, empty_lbl, avail_e > 0 ? avail_e : 0, f);
+                panel_text(frame.px, w, h, w, cw, row1_h + 1 + (row2_h - 1 - ch) / 2,
+                           fit, WIN_DIM, snap->palette.bg, f);
+            }
+        } else {
+            panel_snapshot_draw(snap, frame.px, w, h, w, n ? n * 10 * cw + 2 * cw : 0, &layout);
+            b->nstatus = layout.nhits;
+            memcpy(b->status, layout.hits, (size_t)layout.nhits * sizeof *b->status);
+            draw_windows(b, frame.px, w, h, 0, h, layout.mid_x0, layout.mid_x1);
+        }
         /* The signature of what is now drawn (draw_windows may have moved the list). */
-        b->last_hash = bar_signature(b, w, h, snap);
+        b->last_hash = bar_signature(b, w, h, two_row, snap);
         b->last_hash_valid = 1;
         wl_shm_frame_end(&frame, NULL);
     }
 }
 
 /* The launcher (LOCachy's block; see launcher_open) and quick controls. */
-static int launcher_shown, quick_shown;
+static int launcher_shown;
 static void launcher_toggle(struct bar *b);
 static void launcher_close(void);
 static void launcher_click(double y, uint32_t button);
@@ -1166,9 +1242,11 @@ static int launch_window_capable(const char *name)
 
 static int keys_link; /* the seat's link (defined with the keyboards below) */
 
-static void tablet_toggle_send(void)
+static int tablet_toggle_send(void)
 {
-    if (keys_link >= 0) control_send_fields(keys_link, (const char *const[]){ "tablet", "toggle", NULL });
+    return keys_link >= 0 && control_send_fields(keys_link, (const char *const[]){ "tablet", "toggle", NULL }) == 0
+               ? 0
+               : -1;
 }
 
 /* A status block clicked: bluetui / mixer directly, tablet toggle, or its settings page. */
@@ -1210,7 +1288,10 @@ static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint3
         if (button == BTN_MIDDLE) middle_pressed_win = NULL;
         return 0;
     }
-    double x = lx * wl_layer_scale(&b->l) / 120.0;
+    uint32_t s120 = wl_layer_scale(&b->l);
+    double x = lx * s120 / 120.0;
+    double y = ly * s120 / 120.0;
+    int on_row1 = !b->two_row || b->row1_px <= 0 || y < b->row1_px;
     int middle_release = button == BTN_MIDDLE && state == WL_POINTER_BUTTON_STATE_RELEASED;
     struct window *pressed = NULL;
     if (middle_release) {
@@ -1218,7 +1299,7 @@ static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint3
         middle_pressed_win = NULL;
         if (!pressed) return 1;
     } else if (state != WL_POINTER_BUTTON_STATE_PRESSED) return 1;
-    for (int i = 0; !middle_release && i < b->nstatus; i++) {
+    for (int i = 0; on_row1 && !middle_release && i < b->nstatus; i++) {
         if (x >= b->status[i].x0 && x < b->status[i].x1) {
             if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_LOCACHY) {
                 quick_close();
@@ -1244,7 +1325,8 @@ static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint3
                     zwlr_foreign_toplevel_handle_v1_close(target->tl.handle);
                     if (display) wl_display_flush(display);
                 }
-            } else if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_VOLUME) {
+            } else if (button == BTN_LEFT &&
+                       (b->status[i].id == PANEL_BLOCK_CC || b->status[i].id == PANEL_BLOCK_VOLUME)) {
                 launcher_close();
                 if (quick_shown) quick_close();
                 else quick_open(b);
@@ -1266,7 +1348,8 @@ static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint3
     if (!middle_release) { launcher_close(); quick_close(); } /* the window list takes the click too */
     for (int i = 0; i < b->nbuttons; i++) {
         const struct bar_button *hit = &b->buttons[i];
-        if (!(x >= hit->x0 && x < hit->x1) || (middle_release && hit->win != pressed)) continue;
+        int y_ok = hit->y1 <= hit->y0 || (y >= hit->y0 && y < hit->y1);
+        if (!(x >= hit->x0 && x < hit->x1) || !y_ok || (middle_release && hit->win != pressed)) continue;
         if (hit->win) {
             if (button == BTN_MIDDLE && !middle_release) middle_pressed_win = hit->win;
             else click(hit->win, button);
@@ -1475,6 +1558,7 @@ static void bar_configure(struct wl_layer_output *l, int resized, void *data)
 {
     (void)l;
     struct bar *b = data;
+    bar_sync_height(b);
     if (resized) {
         b->screen_w = b->screen_h = 0;
         if (b->catch_mapped && (launcher_shown || quick_shown)) {
@@ -1494,6 +1578,8 @@ static void destroy_bar_surface(struct bar *b)
     b->shown = 0;
     b->corner_attempt = b->corner_triggered = 0;
     b->nbuttons = 0;
+    b->two_row = 0;
+    b->row1_px = 0;
 }
 
 /* labwc closes a layer surface that has no screen to be on: when it asked
@@ -1532,24 +1618,46 @@ static uint32_t bar_height(uint32_t s120)
     return (px * 120 + s120 - 1) / s120;
 }
 
-static void bar_scale(struct wl_layer_output *l, void *data)
+#define BAR_TWO_ROW_NARROW_W 900
+
+static int bar_wants_two_rows(const struct bar *b)
 {
-    struct bar *b = data;
-    b->screen_w = b->screen_h = 0;
-    bars_dirty = 1;
-    uint32_t h = bar_height(l->scale120);
-    if (h != l->requested_h) {
+    return bar_tablet_on || (b && b->l.configured && b->l.w > 0 && b->l.w < BAR_TWO_ROW_NARROW_W);
+}
+
+static uint32_t bar_total_height(const struct bar *b, uint32_t s120)
+{
+    uint32_t h1 = bar_height(s120);
+    return bar_wants_two_rows(b) ? h1 * 2 : h1;
+}
+
+static void bar_sync_height(struct bar *b)
+{
+    if (!b || !b->l.surf || !b->l.layer) return;
+    uint32_t h = bar_total_height(b, wl_layer_scale(&b->l));
+    if (h != b->l.requested_h) {
         b->l.requested_h = h;
         zwlr_layer_surface_v1_set_size(b->l.layer, 0, h);
         zwlr_layer_surface_v1_set_exclusive_zone(b->l.layer, (int32_t)h);
-        wl_surface_commit(l->surf);
+        wl_surface_commit(b->l.surf);
+        b->last_hash_valid = 0;
+        bars_dirty = 1;
     }
+}
+
+static void bar_scale(struct wl_layer_output *l, void *data)
+{
+    (void)l;
+    struct bar *b = data;
+    b->screen_w = b->screen_h = 0;
+    bars_dirty = 1;
+    bar_sync_height(b);
 }
 
 static void create_bar_surface(struct bar *b)
 {
     static const struct wl_layer_ops ops = { .configured = bar_configure, .closed = bar_closed, .scaled = bar_scale };
-    uint32_t height = bar_height(120);
+    uint32_t height = bar_total_height(b, 120);
     b->since = uptime();
     const struct wl_layer_spec spec = { .output = b->output, .layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP,
         .ns = "locachy-bar", .anchors = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
@@ -2855,6 +2963,11 @@ static void keyboard_signals(void)
         if (hup) {
             base_window_owner_invalidate();
             osk_config_reload();
+            if (quick_shown && bar_cc_inited) {
+                struct cc_host host = bar_cc_host();
+                cc_refresh(&bar_cc, &host);
+                quick_dirty = 1;
+            }
         }
         reset_keyboard_state();
         base_language_reload();
@@ -3866,7 +3979,11 @@ static void render_launcher(void)
     struct ui_list *l = &launcher.list;
     int sh = 0, max_rows = l->count;
     if (ch > 0 && output_logical_size(out, s120, NULL, &sh)) {
-        int avail_logical = sh - (int)bar_height(s120) - 8;
+        const struct bar *ob = NULL;
+        for (const struct bar *p = bars; p; p = p->next) {
+            if (p->output == out || (!out && !ob)) ob = p;
+        }
+        int avail_logical = sh - (int)bar_total_height(ob, s120) - 8;
         int avail_px = (int)((uint64_t)(avail_logical > 0 ? avail_logical : 0) * s120 / 120);
         int fit = avail_px / ch - 2;
         max_rows = fit < 4 ? 4 : fit;
@@ -4627,56 +4744,10 @@ static void im_setup(void)
 }
 
 /*
- * Top-bar quick control popover (quick_ovl): volume & brightness sliders,
- * quick toggles (Tablet, Kbd, Bluetooth power, Lock, Home), paired Bluetooth
- * device quick connect/disconnect, and tool launchers (Mixer, BT, Net, Settings).
+ * Top-bar Control Center popover (quick_ovl): delegates layout, rendering,
+ * rc.conf item filtering, and pointer/touch interaction to base/control-center.c.
  */
-#define QUICK_LOGICAL_W 390
-#define QUICK_BT_MAX    4
-#define QUICK_HITS_MAX  32
-
-enum quick_hit_kind {
-    QH_NONE = 0,
-    QH_VOL_MUTE,
-    QH_VOL_MINUS,
-    QH_VOL_SLIDER,
-    QH_VOL_PLUS,
-    QH_BRI_MINUS,
-    QH_BRI_SLIDER,
-    QH_BRI_PLUS,
-    QH_TOGGLE_TABLET,
-    QH_TOGGLE_KBD,
-    QH_TOGGLE_BT,
-    QH_ACT_LOCK,
-    QH_ACT_HOME,
-    QH_BT_DEVICE,
-    QH_TOOL_OVERVIEW,
-    QH_TOOL_MIXER,
-    QH_TOOL_BT,
-    QH_TOOL_NET,
-    QH_TOOL_SETTINGS,
-};
-
-struct quick_hit {
-    int x0, y0, x1, y1; /* buffer pixels */
-    enum quick_hit_kind kind;
-    int index;
-};
-
-static struct {
-    int have_vol, vol_pct, vol_muted;
-    int have_bri, bri_pct;
-    int bt_pwr;
-    struct base_bt_device bt_devs[QUICK_BT_MAX];
-    int bt_count;
-    struct quick_hit hits[QUICK_HITS_MAX];
-    int nhits;
-    int vol_track_x0, vol_track_x1;
-    int bri_track_x0, bri_track_x1;
-    enum quick_hit_kind drag_kind; /* QH_VOL_SLIDER or QH_BRI_SLIDER while dragging */
-    int hover_idx;
-    unsigned focus_mark;
-} quick_st = { .bt_pwr = -1, .hover_idx = -1 };
+static unsigned quick_focus_mark;
 
 static void render_quick(void);
 static struct overlay quick_ovl = {
@@ -4684,226 +4755,93 @@ static struct overlay quick_ovl = {
     .anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
 };
 
-static int quick_slider_pct(int px, int x0, int x1)
+static void bar_cc_action(enum cc_action act, void *arg)
 {
-    if (x1 <= x0 || px <= x0) return 0;
-    if (px >= x1) return 100;
-    return base_clamp(((px - x0) * 100 + (x1 - x0) / 2) / (x1 - x0), 0, 100);
-}
-
-static void quick_add_hit(int x0, int y0, int x1, int y1, enum quick_hit_kind kind, int index)
-{
-    if (quick_st.nhits >= QUICK_HITS_MAX || x1 <= x0 || y1 <= y0) return;
-    quick_st.hits[quick_st.nhits++] = (struct quick_hit){ x0, y0, x1, y1, kind, index };
-}
-
-static int quick_hit_at(int px, int py)
-{
-    for (int i = 0; i < quick_st.nhits; i++) {
-        const struct quick_hit *h = &quick_st.hits[i];
-        if (px >= h->x0 && px < h->x1 && py >= h->y0 && py < h->y1) return i;
-    }
-    return -1;
-}
-
-static void quick_refresh_data(void)
-{
-    int vp = 0, vm = 0, bc = 0, bm = 0;
-    quick_st.have_vol = base_audio_get(&vp, &vm) == 0;
-    if (quick_st.have_vol) { quick_st.vol_pct = base_clamp(vp, 0, 100); quick_st.vol_muted = vm != 0; }
-    quick_st.have_bri = base_brightness_get(&bc, &bm) == 0 && bm > 0;
-    if (quick_st.have_bri) quick_st.bri_pct = base_clamp((bc * 100 + bm / 2) / bm, 0, 100);
-    quick_st.bt_pwr = base_bt_powered();
-    quick_st.bt_count = base_clamp(base_bt_paired(quick_st.bt_devs, QUICK_BT_MAX), 0, QUICK_BT_MAX);
-}
-
-static int quick_layout_height(uint32_t s120)
-{
-    int pad = wl_scale_pixels(10, s120);
-    int gap = wl_scale_pixels(8, s120);
-    int hdr_h = wl_scale_pixels(26, s120);
-    int slider_h = wl_scale_pixels(36, s120);
-    int btn_h = wl_scale_pixels(38, s120);
-    int bt_row_h = wl_scale_pixels(34, s120);
-    int h = pad;
-    if (quick_st.have_vol) h += hdr_h + slider_h + gap;
-    if (quick_st.have_bri) h += hdr_h + slider_h + gap;
-    h += btn_h + gap; /* quick toggles row */
-    if (quick_st.bt_count > 0) h += hdr_h + quick_st.bt_count * (bt_row_h + gap / 2) + gap / 2;
-    h += btn_h + pad; /* tools row */
-    return h;
-}
-
-static void quick_draw_btn(uint32_t *px, int bw, int bh, int x0, int y0, int x1, int y1,
-                           const char *label, int active_on, int hovered, const struct panel_font *f)
-{
-    uint32_t bg = (hovered || active_on) ? WIN_ON : TOAST_BG;
-    uint32_t fg = (hovered || active_on) ? WIN_ON_FG : OVL_FG1;
-    uint32_t border = theme_argb(THEME_BORDER, 0xFF3A4C68u);
-    panel_fill(px, bw, bh, bw, x0, y0, x1 - x0, y1 - y0, bg);
-    panel_fill(px, bw, bh, bw, x0, y0, x1 - x0, 1, border);
-    panel_fill(px, bw, bh, bw, x0, y1 - 1, x1 - x0, 1, border);
-    panel_fill(px, bw, bh, bw, x0, y0, 1, y1 - y0, border);
-    panel_fill(px, bw, bh, bw, x1 - 1, y0, 1, y1 - y0, border);
-    if (!f || !label || !label[0]) return;
-    int cw = 0, ch = 0;
-    panel_font_size(f, &cw, &ch);
-    char fit[64];
-    int avail = x1 - x0 - 4;
-    panel_text_fit(fit, sizeof fit, label, avail > 0 ? avail : 0, f);
-    int tw = panel_text_width(fit, f);
-    panel_text(px, bw, bh, bw, x0 + (x1 - x0 - tw) / 2, y0 + (y1 - y0 - ch) / 2, fit, fg, bg, f);
-}
-
-static void quick_draw_slider_row(uint32_t *px, int bw, int bh, int pad, int y, int row_h, int pct, int muted,
-                                  enum quick_hit_kind minus_k, enum quick_hit_kind slider_k, enum quick_hit_kind plus_k,
-                                  int *track_x0, int *track_x1, const struct panel_font *f)
-{
-    int step_w = row_h, gap = pad / 2;
-    int m0 = pad, m1 = m0 + step_w, p1 = bw - pad, p0 = p1 - step_w;
-    int t0 = m1 + gap, t1 = p0 - gap;
-    int idx_m = quick_st.nhits;
-    quick_add_hit(m0, y, m1, y + row_h, minus_k, 0);
-    if (px) quick_draw_btn(px, bw, bh, m0, y, m1, y + row_h, "-", 0, quick_st.hover_idx == idx_m, f);
-    int idx_s = quick_st.nhits;
-    quick_add_hit(t0, y, t1, y + row_h, slider_k, 0);
-    if (track_x0) *track_x0 = t0;
-    if (track_x1) *track_x1 = t1;
-    if (px) {
-        uint32_t track_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
-        uint32_t fill_c = muted ? theme_argb(THEME_DIM, 0xFF687890u) : WIN_ON;
-        uint32_t border = theme_argb(THEME_BORDER, 0xFF3A4C68u);
-        int bar_h = row_h / 2, by = y + (row_h - bar_h) / 2;
-        panel_fill(px, bw, bh, bw, t0, by, t1 - t0, bar_h, track_bg);
-        int fill_w = (t1 - t0) * base_clamp(pct, 0, 100) / 100;
-        if (fill_w > 0) panel_fill(px, bw, bh, bw, t0, by, fill_w, bar_h, fill_c);
-        panel_fill(px, bw, bh, bw, t0, by, t1 - t0, 1, border);
-        panel_fill(px, bw, bh, bw, t0, by + bar_h - 1, t1 - t0, 1, border);
-        int knob_w = row_h / 4 > 4 ? row_h / 4 : 4;
-        int kx = base_clamp(t0 + fill_w - knob_w / 2, t0, t1 - knob_w);
-        panel_fill(px, bw, bh, bw, kx, y + row_h / 6, knob_w, row_h * 2 / 3,
-                   quick_st.hover_idx == idx_s ? WIN_ON_FG : OVL_FG1);
-    }
-    int idx_p = quick_st.nhits;
-    quick_add_hit(p0, y, p1, y + row_h, plus_k, 0);
-    if (px) quick_draw_btn(px, bw, bh, p0, y, p1, y + row_h, "+", 0, quick_st.hover_idx == idx_p, f);
-}
-
-static void quick_paint_body(uint32_t *px, int bw, int bh, uint32_t s120)
-{
-    int row_px = text_px(s120 / 120.0);
-    const struct panel_font *f = panel_font(row_px, 0);
-    const struct panel_font *fb = panel_font(row_px, 1);
-    int cw = 0, ch = row_px;
-    if (f) panel_font_size(f, &cw, &ch);
-    uint32_t bg = OVL_BG, border = theme_argb(THEME_BORDER, 0xFF3A4C68u);
-    if (px) {
-        panel_fill(px, bw, bh, bw, 0, 0, bw, bh, bg);
-        panel_fill(px, bw, bh, bw, 0, 0, bw, 2, border);
-        panel_fill(px, bw, bh, bw, 0, bh - 2, bw, 2, border);
-        panel_fill(px, bw, bh, bw, 0, 0, 2, bh, border);
-        panel_fill(px, bw, bh, bw, bw - 2, 0, 2, bh, border);
-    }
-
-    quick_st.nhits = 0;
-    quick_st.vol_track_x0 = quick_st.vol_track_x1 = 0;
-    quick_st.bri_track_x0 = quick_st.bri_track_x1 = 0;
-
-    int pad = wl_scale_pixels(10, s120);
-    int gap = wl_scale_pixels(8, s120);
-    int hdr_h = wl_scale_pixels(26, s120);
-    int slider_h = wl_scale_pixels(36, s120);
-    int btn_h = wl_scale_pixels(38, s120);
-    int bt_row_h = wl_scale_pixels(34, s120);
-    int y = pad;
-    char lbl[96];
-
-    if (quick_st.have_vol) {
-        if (px) {
-            if (quick_st.vol_muted) snprintf(lbl, sizeof lbl, "%s", _("Volume Muted"));
-            else snprintf(lbl, sizeof lbl, _("Volume %d%%"), quick_st.vol_pct);
-            panel_text(px, bw, bh, bw, pad, y + (hdr_h - ch) / 2, lbl, OVL_FG1, bg, fb ? fb : f);
+    (void)arg;
+    switch (act) {
+    case CC_ACT_CLOSE:
+        quick_close();
+        break;
+    case CC_ACT_CHANGED:
+        quick_dirty = bars_dirty = 1;
+        break;
+    case CC_ACT_RELOAD_INIT:
+#ifndef BAR_TEST_NO_INIT_SIGNAL
+        if (getpid() != 1) kill(1, SIGHUP);
+#endif
+        break;
+    case CC_ACT_TABLET_TOGGLE:
+        if (tablet_toggle_send() == 0) {
+            bar_cc.tablet_on = !bar_cc.tablet_on;
+            bars_dirty = quick_dirty = 1;
         }
-        int mw = wl_scale_pixels(68, s120);
-        int idx_mute = quick_st.nhits;
-        quick_add_hit(bw - pad - mw, y, bw - pad, y + hdr_h, QH_VOL_MUTE, 0);
-        if (px) {
-            quick_draw_btn(px, bw, bh, bw - pad - mw, y, bw - pad, y + hdr_h,
-                           quick_st.vol_muted ? _("Unmute") : _("Mute"), quick_st.vol_muted,
-                           quick_st.hover_idx == idx_mute, f);
-        }
-        y += hdr_h;
-        quick_draw_slider_row(px, bw, bh, pad, y, slider_h, quick_st.vol_pct, quick_st.vol_muted,
-                              QH_VOL_MINUS, QH_VOL_SLIDER, QH_VOL_PLUS,
-                              &quick_st.vol_track_x0, &quick_st.vol_track_x1, fb ? fb : f);
-        y += slider_h + gap;
+        break;
+    case CC_ACT_OSK_TOGGLE:
+        quick_close();
+        osk_bar_toggle();
+        break;
+    case CC_ACT_LOCK:
+        quick_close();
+        kill(getppid(), SIGUSR2);
+        break;
+    case CC_ACT_HOME:
+        quick_close();
+        kill(getppid(), SIGUSR1);
+        break;
+    case CC_ACT_OVERVIEW:
+        quick_close();
+        BAR_OVERVIEW_SPAWN();
+        break;
+    case CC_ACT_TOOL_MIXER:
+        quick_close();
+        window_open("mixer", NULL);
+        break;
+    case CC_ACT_TOOL_BT:
+        quick_close();
+        status_open(PANEL_BLOCK_BLUETOOTH);
+        break;
+    case CC_ACT_TOOL_NET:
+        quick_close();
+        window_open("settings", "network");
+        break;
+    case CC_ACT_TOOL_SETTINGS:
+        quick_close();
+        window_open("settings", NULL);
+        break;
+    case CC_ACT_TOOL_EDIT:
+        quick_close();
+        window_open("settings", "control-center");
+        break;
+    default:
+        break;
     }
+}
 
-    if (quick_st.have_bri) {
-        if (px) {
-            snprintf(lbl, sizeof lbl, _("Brightness %d%%"), quick_st.bri_pct);
-            panel_text(px, bw, bh, bw, pad, y + (hdr_h - ch) / 2, lbl, OVL_FG1, bg, fb ? fb : f);
-        }
-        y += hdr_h;
-        quick_draw_slider_row(px, bw, bh, pad, y, slider_h, quick_st.bri_pct, 0,
-                              QH_BRI_MINUS, QH_BRI_SLIDER, QH_BRI_PLUS,
-                              &quick_st.bri_track_x0, &quick_st.bri_track_x1, fb ? fb : f);
-        y += slider_h + gap;
-    }
-
-    /* Quick toggles row. */
-    struct { const char *label; enum quick_hit_kind kind; int on; } toggles[5];
-    int nt = 0;
-    if (bar_tablet_capable) toggles[nt++] = (typeof(toggles[0])){ _("Tablet"), QH_TOGGLE_TABLET, bar_tablet_on };
-    toggles[nt++] = (typeof(toggles[0])){ _("Kbd"), QH_TOGGLE_KBD, osk.vis != OSK_HIDDEN };
-    if (quick_st.bt_pwr >= 0)
-        toggles[nt++] = (typeof(toggles[0])){ quick_st.bt_pwr ? _("BT on") : _("BT off"), QH_TOGGLE_BT, quick_st.bt_pwr > 0 };
-    toggles[nt++] = (typeof(toggles[0])){ _("Lock"), QH_ACT_LOCK, 0 };
-    toggles[nt++] = (typeof(toggles[0])){ C_("nav", "Home"), QH_ACT_HOME, 0 };
-    int row_w = bw - 2 * pad, bgap = gap / 2, tw = (row_w - bgap * (nt - 1)) / nt;
-    for (int i = 0; i < nt; i++) {
-        int bx0 = pad + i * (tw + bgap), bx1 = i == nt - 1 ? bw - pad : bx0 + tw, hidx = quick_st.nhits;
-        quick_add_hit(bx0, y, bx1, y + btn_h, toggles[i].kind, 0);
-        if (px) quick_draw_btn(px, bw, bh, bx0, y, bx1, y + btn_h, toggles[i].label,
-                               toggles[i].on, quick_st.hover_idx == hidx, f);
-    }
-    y += btn_h + gap;
-
-    /* Paired Bluetooth devices (up to QUICK_BT_MAX). */
-    if (quick_st.bt_count > 0) {
-        if (px) panel_text(px, bw, bh, bw, pad, y + (hdr_h - ch) / 2, _("Bluetooth"), OVL_FG2, bg, fb ? fb : f);
-        y += hdr_h;
-        int act_w = wl_scale_pixels(96, s120);
-        for (int i = 0; i < quick_st.bt_count; i++) {
-            const struct base_bt_device *d = &quick_st.bt_devs[i];
-            int hidx = quick_st.nhits;
-            quick_add_hit(pad, y, bw - pad, y + bt_row_h, QH_BT_DEVICE, i);
-            if (px) {
-                char fit[64];
-                int name_w = bw - 2 * pad - act_w - gap;
-                panel_text_fit(fit, sizeof fit, d->name[0] ? d->name : d->path, name_w > 0 ? name_w : 0, f);
-                panel_text(px, bw, bh, bw, pad, y + (bt_row_h - ch) / 2, fit, OVL_FG1, bg, f);
-                quick_draw_btn(px, bw, bh, bw - pad - act_w, y, bw - pad, y + bt_row_h,
-                               d->connected ? _("Disconnect") : _("Connect"), d->connected,
-                               quick_st.hover_idx == hidx, f);
-            }
-            y += bt_row_h + gap / 2;
-        }
-        y += gap / 2;
-    }
-
-    /* Tools row: Overview, Mixer, BT, Net, Settings. */
-    const struct { const char *label; enum quick_hit_kind kind; } tools[5] = {
-        { _("Overview"), QH_TOOL_OVERVIEW }, { _("Mixer"), QH_TOOL_MIXER },
-        { _("BT"), QH_TOOL_BT }, { _("Net"), QH_TOOL_NET }, { _("Settings"), QH_TOOL_SETTINGS },
+static struct cc_host bar_cc_host(void)
+{
+    return (struct cc_host){
+        .can_lock = 1,
+        .can_home = 1,
+        .can_overview = 1,
+        .can_tools = 1,
+        .osk_open = osk_inited && osk.vis != OSK_HIDDEN,
+        .osk_available = osk_policy != OSK_POLICY_OFF || (osk_inited && osk.vis != OSK_HIDDEN),
+        .on_action = bar_cc_action,
+        .arg = NULL,
     };
-    int ttw = (row_w - bgap * 4) / 5;
-    for (int i = 0; i < 5; i++) {
-        int bx0 = pad + i * (ttw + bgap), bx1 = i == 4 ? bw - pad : bx0 + ttw, hidx = quick_st.nhits;
-        quick_add_hit(bx0, y, bx1, y + btn_h, tools[i].kind, 0);
-        if (px) quick_draw_btn(px, bw, bh, bx0, y, bx1, y + btn_h, tools[i].label,
-                               0, quick_st.hover_idx == hidx, f);
+}
+
+static int quick_max_height(struct wl_output *out, uint32_t s120, int sh)
+{
+    const struct bar *ob = NULL;
+    for (const struct bar *p = bars; p; p = p->next) {
+        if (p->output == out || (!out && !ob)) ob = p;
     }
+    int bar_h = (int)bar_total_height(ob, s120);
+    int margin = quick_ovl.margin;
+    int avail_h = sh - bar_h - 2 * margin;
+    if (avail_h < 60) avail_h = sh > bar_h ? sh - bar_h : sh;
+    return wl_scale_pixels(avail_h, s120);
 }
 
 static void render_quick(void)
@@ -4915,10 +4853,16 @@ static void render_quick(void)
     }
     struct wl_output *out = NULL;
     uint32_t s120 = overlay_prepare(o, &out);
-    int want_px_h = quick_layout_height(s120);
+    int sw = 1280, sh = 720;
+    if (!output_logical_size(out, s120, &sw, &sh)) { sw = 1280; sh = 720; }
+    int max_w = wl_scale_pixels(sw > 12 ? sw - 12 : sw, s120);
+    int max_h = quick_max_height(out, s120, sh);
+    int want_px_w = 0, want_px_h = 0;
+    cc_layout_size(&bar_cc, s120, max_w, max_h, &want_px_w, &want_px_h);
+    uint32_t want_w = (uint32_t)(((uint64_t)want_px_w * 120 + s120 - 1) / s120);
     uint32_t want_h = (uint32_t)(((uint64_t)want_px_h * 120 + s120 - 1) / s120);
-    if (!overlay_begin_px(o, out, s120, QUICK_LOGICAL_W, want_h, 0)) return;
-    quick_paint_body(o->px, o->bw, o->bh, s120);
+    if (!overlay_begin_px(o, out, s120, want_w, want_h, 0)) return;
+    cc_paint(&bar_cc, o->px, o->bw, o->bh, o->bw, 0, 0, o->bw, o->bh, s120);
     overlay_end(o);
 }
 
@@ -4928,13 +4872,18 @@ static void quick_open(struct bar *b)
     launcher_close();
     base_tablet_state(TABLET_STATE, &bar_tablet_capable, &bar_tablet_on);
     osk_ensure_init();
-    quick_refresh_data();
-    quick_st.drag_kind = QH_NONE;
-    quick_st.hover_idx = -1;
-    quick_st.focus_mark = focus_changes;
+    if (!bar_cc_inited) {
+        cc_init(&bar_cc);
+        bar_cc_inited = 1;
+    }
+    struct cc_host host = bar_cc_host();
+    cc_refresh(&bar_cc, &host);
+    cc_cancel(&bar_cc);
+    quick_focus_mark = focus_changes;
     quick_ovl.pin = b ? b->output : NULL;
     quick_shown = 1;
     quick_dirty = 0;
+    bars_dirty = 1;
     catchers(1);
     regrab();
     render_quick();
@@ -4945,8 +4894,8 @@ static void quick_close(void)
     if (!quick_shown) return;
     quick_shown = 0;
     quick_dirty = 0;
-    quick_st.drag_kind = QH_NONE;
-    quick_st.hover_idx = -1;
+    bars_dirty = 1;
+    if (bar_cc_inited) cc_cancel(&bar_cc);
     quick_ovl.pin = NULL;
     overlay_destroy(&quick_ovl);
     if (!launcher_shown && !question_active()) catchers(0);
@@ -4956,143 +4905,31 @@ static void quick_close(void)
 
 static void quick_drag_cancel(void)
 {
-    quick_st.drag_kind = QH_NONE;
-    if (quick_st.hover_idx >= 0) {
-        quick_st.hover_idx = -1;
-        if (quick_shown) quick_dirty = 1;
-    }
-}
-
-static void quick_apply_slider(enum quick_hit_kind kind, int px)
-{
-    if (kind == QH_VOL_SLIDER && quick_st.have_vol) {
-        int pct = quick_slider_pct(px, quick_st.vol_track_x0, quick_st.vol_track_x1);
-        if (pct != quick_st.vol_pct || quick_st.vol_muted) {
-            quick_st.vol_pct = pct;
-            quick_st.vol_muted = 0;
-            base_audio_set(pct, 1);
-            quick_dirty = bars_dirty = 1;
-        }
-    } else if (kind == QH_BRI_SLIDER && quick_st.have_bri) {
-        int pct = quick_slider_pct(px, quick_st.bri_track_x0, quick_st.bri_track_x1);
-        if (pct != quick_st.bri_pct) {
-            quick_st.bri_pct = pct;
-            base_brightness_set(pct, 100);
-            quick_dirty = bars_dirty = 1;
-        }
-    }
-}
-
-static void quick_activate_hit(const struct quick_hit *h)
-{
-    if (!h) return;
-    switch (h->kind) {
-    case QH_VOL_MUTE:
-        base_audio_key(K_VOL_MUTE, NULL, 0);
-        quick_refresh_data();
-        quick_dirty = bars_dirty = 1;
-        break;
-    case QH_VOL_MINUS:
-    case QH_VOL_PLUS:
-        if (quick_st.have_vol) {
-            quick_st.vol_pct = base_clamp(quick_st.vol_pct + (h->kind == QH_VOL_PLUS ? 5 : -5), 0, 100);
-            quick_st.vol_muted = 0;
-            base_audio_set(quick_st.vol_pct, 1);
-            quick_dirty = bars_dirty = 1;
-        }
-        break;
-    case QH_BRI_MINUS:
-    case QH_BRI_PLUS:
-        if (quick_st.have_bri) {
-            quick_st.bri_pct = base_clamp(quick_st.bri_pct + (h->kind == QH_BRI_PLUS ? 10 : -10), 1, 100);
-            base_brightness_set(quick_st.bri_pct, 100);
-            quick_dirty = bars_dirty = 1;
-        }
-        break;
-    case QH_TOGGLE_TABLET:
-        tablet_toggle_send();
-        quick_close();
-        break;
-    case QH_TOGGLE_KBD:
-        quick_close();
-        osk_bar_toggle();
-        break;
-    case QH_TOGGLE_BT:
-        if (quick_st.bt_pwr >= 0) {
-            int next = !quick_st.bt_pwr;
-            if (base_bt_set_power(next) == 0) quick_st.bt_pwr = next;
-            quick_dirty = bars_dirty = 1;
-        }
-        break;
-    case QH_ACT_LOCK:
-    case QH_ACT_HOME:
-        quick_close();
-        kill(getppid(), h->kind == QH_ACT_LOCK ? SIGUSR2 : SIGUSR1);
-        break;
-    case QH_BT_DEVICE:
-        if (h->index >= 0 && h->index < quick_st.bt_count) {
-            struct base_bt_device *d = &quick_st.bt_devs[h->index];
-            int next = !d->connected;
-            if (base_bt_connect(d->path, next) == 0) d->connected = next;
-            quick_dirty = bars_dirty = 1;
-        }
-        break;
-    case QH_TOOL_OVERVIEW:
-        quick_close();
-        BAR_OVERVIEW_SPAWN();
-        break;
-    case QH_TOOL_MIXER:
-        quick_close();
-        window_open("mixer", NULL);
-        break;
-    case QH_TOOL_BT:
-        quick_close();
-        status_open(PANEL_BLOCK_BLUETOOTH);
-        break;
-    case QH_TOOL_NET:
-        quick_close();
-        window_open("settings", "network");
-        break;
-    case QH_TOOL_SETTINGS:
-        quick_close();
-        window_open("settings", NULL);
-        break;
-    default:
-        break;
-    }
+    if (bar_cc_inited && cc_cancel(&bar_cc) && quick_shown) quick_dirty = 1;
 }
 
 static void quick_press(double lx, double ly, int is_touch)
 {
     (void)is_touch;
-    if (!quick_shown) return;
+    if (!quick_shown || !bar_cc_inited) return;
     int px = 0, py = 0;
     overlay_surface_coords(&quick_ovl, lx, ly, &px, &py);
-    int idx = quick_hit_at(px, py);
-    if (idx < 0) return;
-    const struct quick_hit *h = &quick_st.hits[idx];
-    if (h->kind == QH_VOL_SLIDER || h->kind == QH_BRI_SLIDER) {
-        quick_st.drag_kind = h->kind;
-        quick_apply_slider(h->kind, px);
-    } else {
-        quick_st.drag_kind = QH_NONE;
-        quick_activate_hit(h);
-    }
+    if (cc_press(&bar_cc, px, py) && quick_shown) quick_dirty = 1;
 }
 
 static void quick_drag(double lx, double ly)
 {
-    if (!quick_shown || quick_st.drag_kind == QH_NONE) return;
+    if (!quick_shown || !bar_cc_inited) return;
     int px = 0, py = 0;
     overlay_surface_coords(&quick_ovl, lx, ly, &px, &py);
-    quick_apply_slider(quick_st.drag_kind, px);
+    if (cc_drag(&bar_cc, px, py) && quick_shown) quick_dirty = 1;
 }
 
 static void quick_release(double lx, double ly)
 {
-    if (!quick_shown || quick_st.drag_kind == QH_NONE) return;
+    if (!quick_shown || !bar_cc_inited) return;
     quick_drag(lx, ly);
-    quick_st.drag_kind = QH_NONE;
+    if (cc_release(&bar_cc) && quick_shown) quick_dirty = 1;
 }
 
 static void chooser_select(int item)
@@ -5190,12 +5027,10 @@ static void overlay_hover(struct wl_surface *s, double x, double y)
         if (!again.shown && item >= 0) chooser_select(item);
     } else if (s == osk_ovl.l.surf) {
         osk_pointer_event(1, x, y);
-    } else if (s == quick_ovl.l.surf && quick_shown) {
+    } else if (s == quick_ovl.l.surf && quick_shown && bar_cc_inited) {
         int px = 0, py = 0;
         overlay_surface_coords(&quick_ovl, x, y, &px, &py);
-        if (quick_st.drag_kind != QH_NONE) { quick_apply_slider(quick_st.drag_kind, px); return; }
-        int h = quick_hit_at(px, py);
-        if (h != quick_st.hover_idx) { quick_st.hover_idx = h; quick_dirty = 1; }
+        if (cc_hover(&bar_cc, px, py) && quick_shown) quick_dirty = 1;
     }
 }
 
@@ -5432,13 +5267,12 @@ static void handle_kbd_event(int fd)
          * depressed modifiers (e.g. Ctrl for Ctrl+1..0 selection) so the
          * focused client does not see them; any forwarded combo sends live
          * modifiers through use_layout() right before its key. */
-        if (grabbed && is_mod && layouts[active_layout].vkbd) {
-            int suppress = ev.value != 0 && ime_mode() == IME_MODE_CN && ime_overlay_active() &&
+        int mod_suppress = ev.value != 0 && ime_mode() == IME_MODE_CN && ime_overlay_active() &&
                            !(caps_key || (role & KEYS_CAPS));
-            if (!suppress) {
-                use_layout(active_layout);
-                wl_display_flush(display);
-            }
+        int defer_mod = (role & (KEYS_ALT | KEYS_META)) != 0;
+        if (grabbed && is_mod && layouts[active_layout].vkbd && !mod_suppress) {
+            use_layout(active_layout);
+            wl_display_flush(display);
         }
 
         if (ev.value == 0) {
@@ -5549,6 +5383,20 @@ static void handle_kbd_event(int fd)
             int epoch = input_epoch;
             ime_key_event(caps_key ? XKB_KEY_Caps_Lock : sym_before, mask_before);
             if (!drain_ime_commit(epoch)) continue;
+            /* Forward non-lock modifier presses (Shift, Ctrl, AltGr) as real
+             * virtual-keyboard key events too: raw-scancode clients like
+             * QEMU/VMs ignore wl_keyboard.modifiers and rely on key press/release.
+             * Alt and Meta/Super are deferred until a non-intercepted key press
+             * is forwarded so bar shortcuts (Alt+F1, Super+Esc, Super+L, etc.)
+             * never leak a bare Alt/Super tap to the focused client. */
+            if (ev.value == 1 && is_mod && !defer_mod && !(caps_key || (role & KEYS_CAPS)) &&
+                !mod_suppress && !kbd_forwarded[device][ev.code] && layout_vkbd(&layouts[dl])) {
+                uint32_t t = (uint32_t)base_monotonic_ms();
+                kbd_forwarded[device][ev.code] = (uint8_t)(dl + 1);
+                if (layouts[dl].down[ev.code]++ == 0)
+                    zwp_virtual_keyboard_v1_key(use_layout(dl), t, ev.code, WL_KEYBOARD_KEY_STATE_PRESSED);
+                wl_display_flush(display);
+            }
             if (bot_ime_shown || ime_overlay_active()) {
                 render_bot_bar();
                 if (display) wl_display_flush(display);
@@ -5606,6 +5454,22 @@ static void handle_kbd_event(int fd)
              * and repeated through the one it was pressed on. */
             uint32_t t = (uint32_t)base_monotonic_ms();
             if (ev.value == 1 && !kbd_forwarded[device][ev.code]) {
+                /* Flush any held, deferred non-lock modifiers (e.g. Alt, Meta,
+                 * or a modifier suppressed during IME composition) right before
+                 * the real combo key reaches the virtual keyboard. */
+                for (int d = 0; d < nkbds; d++) {
+                    int mdl = kbd_layout[d];
+                    if (mdl < 0 || mdl >= nlayouts || !layout_vkbd(&layouts[mdl])) continue;
+                    for (int c = 1; c < 256; c++) {
+                        if (!kbd_down[d][c] || kbd_forwarded[d][c] || kbd_caps[d][c]) continue;
+                        int mrole = layouts[mdl].role[c];
+                        if (!(mrole & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR))) continue;
+                        kbd_forwarded[d][c] = (uint8_t)(mdl + 1);
+                        if (layouts[mdl].down[c]++ == 0)
+                            zwp_virtual_keyboard_v1_key(use_layout(mdl), t, (uint32_t)c,
+                                                        WL_KEYBOARD_KEY_STATE_PRESSED);
+                    }
+                }
                 kbd_forwarded[device][ev.code] = (uint8_t)(dl + 1);
                 if (layouts[dl].down[ev.code]++ == 0)
                     zwp_virtual_keyboard_v1_key(use_layout(dl), t, ev.code, WL_KEYBOARD_KEY_STATE_PRESSED);
@@ -5925,9 +5789,14 @@ int main(int argc, char **argv)
             }
             if (tablet_changed) {
                 base_tablet_state(TABLET_STATE, &bar_tablet_capable, &bar_tablet_on);
+                for (struct bar *b = bars; b; b = b->next) bar_sync_height(b);
                 if (osk_inited && osk_text_input(&osk, osk.text_active, osk_policy, bar_tablet_on))
                     osk_sync_surface();
-                if (quick_shown) quick_dirty = 1;
+                if (quick_shown && bar_cc_inited) {
+                    struct cc_host host = bar_cc_host();
+                    cc_refresh(&bar_cc, &host);
+                    quick_dirty = 1;
+                }
                 bars_dirty = 1;
             }
             tray_changed = 1;
@@ -5953,7 +5822,7 @@ int main(int argc, char **argv)
             modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_CHOOSER,
                 .reply = "error the shared display left the screen" });
         launcher_tick();
-        if (quick_shown && (!active || focus_changes != quick_st.focus_mark)) quick_close();
+        if (quick_shown && (!active || focus_changes != quick_focus_mark)) quick_close();
         else if (quick_shown && quick_dirty) { quick_dirty = 0; render_quick(); }
         osk_hide_tick((double)base_monotonic_ms());
         if (osk_inited && osk.vis != OSK_HIDDEN) {

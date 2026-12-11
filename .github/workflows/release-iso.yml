@@ -33,9 +33,31 @@ jobs:
           python3 -I src/tools/test-install.py /tmp
 
       - name: Free runner disk space and build ISO in Arch Linux
+        env:
+          SB_KEY_PEM: ${{ secrets.LOCACHY_ISO_SB_KEY }}
+          SB_CERT_PEM: ${{ secrets.LOCACHY_ISO_SB_CERT }}
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           mkdir -p /tmp/locachy-iso-out
+          sb_dir=$(mktemp -d /tmp/locachy-sb.XXXXXX)
+          chmod 700 "$sb_dir"
+          trap 'rm -rf -- "$sb_dir"' EXIT
+          docker_sb_args=()
+          if [ -n "$SB_KEY_PEM" ] || [ -n "$SB_CERT_PEM" ]; then
+            if [ -z "$SB_KEY_PEM" ] || [ -z "$SB_CERT_PEM" ]; then
+              echo "ERROR: LOCACHY_ISO_SB_KEY and LOCACHY_ISO_SB_CERT secrets must both be configured" >&2
+              exit 1
+            fi
+            (umask 077; printf '%s\n' "$SB_KEY_PEM" >"$sb_dir/sb.key")
+            (umask 022; printf '%s\n' "$SB_CERT_PEM" >"$sb_dir/sb.pem")
+            docker_sb_args+=(
+              -v "$sb_dir:/run/locachy-sb:ro"
+              -e LOCACHY_ISO_SB_KEY=/run/locachy-sb/sb.key
+              -e LOCACHY_ISO_SB_CERT=/run/locachy-sb/sb.pem
+            )
+          else
+            docker_sb_args+=(-e LOCACHY_ISO_SB_EPHEMERAL=1)
+          fi
           apps_commit=$(git -C "$GITHUB_WORKSPACE/locachy-apps" rev-parse HEAD)
           docker run --rm --privileged \
             -e LOCACHY_REPO="https://github.com/${{ github.repository }}.git" \
@@ -45,6 +67,7 @@ jobs:
             -e LOCACHY_APPS_REPO="https://github.com/niuyuanzhao/locachy-apps.git" \
             -e LOCACHY_APPS_BRANCH=main \
             -e LOCACHY_APPS_COMMIT="$apps_commit" \
+            "${docker_sb_args[@]}" \
             -v "$GITHUB_WORKSPACE:/repo:ro" \
             -v /tmp/locachy-iso-out:/out \
             archlinux:latest bash -euc '
@@ -53,8 +76,22 @@ jobs:
               # The image leaves out most locales (NoExtract); the installer
               # needs zh_CN (installer/make-live.sh): glibc with all of them.
               sed -i "/^NoExtract/d" /etc/pacman.conf
-              # What installer/make-live.sh builds against (pkg-config).
-              pacman -Syu --noconfirm archiso git python glibc base-devel freetype2 fontconfig libinput libnm json-c libxkbcommon wayland terminus-font linux-api-headers
+              # What installer/make-live.sh builds against (pkg-config) plus
+              # Secure Boot signing tools (sbsigntools, openssl).
+              pacman -Syu --noconfirm archiso git python glibc base-devel freetype2 fontconfig libinput libnm json-c libxkbcommon wayland terminus-font linux-api-headers sbsigntools openssl
+              # Build and install upstream AUR shim-signed (Microsoft-signed
+              # shimx64.efi + mmx64.efi) as an unprivileged build user without
+              # skipping upstream checksum verification.
+              useradd -m builder
+              su - builder -c "
+                set -eu
+                git clone --depth 1 --branch shim-signed --single-branch https://github.com/archlinux/aur.git ~/shim-signed ||
+                  git clone --depth 1 https://aur.archlinux.org/shim-signed.git ~/shim-signed
+                cd ~/shim-signed
+                makepkg --noconfirm
+              "
+              pacman -U --noconfirm /home/builder/shim-signed/shim-signed-*.pkg.tar.*
+              rm -rf /home/builder/shim-signed
               # Bind-mounted checkouts belong to the runner user, while this container runs as root.
               git config --global --add safe.directory /repo
               git config --global --add safe.directory /repo/locachy-apps
@@ -63,6 +100,7 @@ jobs:
               bash /repo/src/make-installer.sh /var/tmp/locachy-work /out/iso
               cd /out/iso
               sha256sum *.iso > SHA256SUMS
+              python3 -c "import json, pathlib; sb = json.loads(pathlib.Path(\"build.json\").read_text())[\"secure_boot\"]; print(\"Secure Boot metadata:\", json.dumps(sb))"
               ls -lh /out/iso
             '
 
@@ -77,12 +115,15 @@ jobs:
           GH_REPO: ${{ github.repository }} # gh runs outside the checkout
         run: |
           cd /tmp/locachy-iso-out/iso
+          sb_fpr=$(python3 -c 'import json; print(json.load(open("build.json"))["secure_boot"]["cert_sha256"])')
+          sb_mode=$(python3 -c 'import json; print(json.load(open("build.json"))["secure_boot"]["mode"])')
           tag="build-${GITHUB_SHA::7}"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" *.iso SHA256SUMS --clobber
+            gh release upload "$tag" *.iso SHA256SUMS build.json --clobber
           else
-            gh release create "$tag" *.iso SHA256SUMS --draft --target "$GITHUB_SHA" \
-              --title "LOCachy build ${GITHUB_SHA::7}" --notes "Installer ISO of ${GITHUB_SHA}, built by hand."
+            gh release create "$tag" *.iso SHA256SUMS build.json --draft --target "$GITHUB_SHA" \
+              --title "LOCachy build ${GITHUB_SHA::7}" \
+              --notes "Installer ISO of ${GITHUB_SHA}, built by hand. Secure Boot: shimx64.efi (${sb_mode}), LOCACHY-ISO.cer SHA-256: \`${sb_fpr}\`."
           fi
 
       - name: Publish GitHub Release on tag
@@ -92,10 +133,13 @@ jobs:
           GH_REPO: ${{ github.repository }} # gh runs outside the checkout
         run: |
           cd /tmp/locachy-iso-out/iso
+          sb_fpr=$(python3 -c 'import json; print(json.load(open("build.json"))["secure_boot"]["cert_sha256"])')
+          sb_mode=$(python3 -c 'import json; print(json.load(open("build.json"))["secure_boot"]["mode"])')
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" *.iso SHA256SUMS --clobber
+            gh release upload "$GITHUB_REF_NAME" *.iso SHA256SUMS build.json --clobber
           else
-            gh release create "$GITHUB_REF_NAME" *.iso SHA256SUMS \
+            gh release create "$GITHUB_REF_NAME" *.iso SHA256SUMS build.json \
               --title "LOCachy $GITHUB_REF_NAME" \
+              --notes "Secure Boot: Microsoft-signed shimx64.efi (${sb_mode}), MOK certificate \`LOCACHY-ISO.cer\` SHA-256: \`${sb_fpr}\`." \
               --generate-notes
           fi

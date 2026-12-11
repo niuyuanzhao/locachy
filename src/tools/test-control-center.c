@@ -1,0 +1,354 @@
+/* Shared Control Center (base/control-center.c) unit tests:
+ * rc.conf control_center_items parsing/formatting, hardware/config visibility,
+ * volume/brightness sliders, decoupled Auto-Rotate and Built-in Input toggles
+ * writing rc.conf atomically, Bluetooth controls, header Edit/Close, narrow
+ * clamping, and empty ("none") state. No compositor or hardware required. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "base.h"
+#include "control-center.h"
+#include "panel.h"
+
+static char fx_root[256];
+static char fx_rc[320];
+static char fx_tablet[320];
+static char fx_iio[320];
+
+#undef RC_CONF
+#define RC_CONF fx_rc
+#undef TABLET_STATE
+#define TABLET_STATE fx_tablet
+#undef CC_IIO_DIR
+#define CC_IIO_DIR fx_iio
+
+#include "../base/rc.c"
+#include "../base/font.c"
+#include "../base/psf.c"
+#include "../base/text.c"
+#include "../base/panel.c"
+#include "../base/control-center-items.c"
+#include "../base/control-center.c"
+#include "i18n-stub.h"
+
+static int fake_have_vol = 1, fake_vol = 45, fake_muted = 0;
+static int fake_have_bri = 1, fake_bri = 60;
+static int fake_bt_pwr = 1;
+static int fake_bt_count = 1;
+static struct base_bt_device fake_bt[CC_BT_MAX];
+static int vol_set_calls, bri_set_calls, bt_pwr_calls, bt_conn_calls;
+
+int text_px(double scale) { return (int)(18.0 * scale + 0.5); }
+
+int base_audio_get(int *pct, int *muted)
+{
+    if (!fake_have_vol) return -1;
+    if (pct) *pct = fake_vol;
+    if (muted) *muted = fake_muted;
+    return 0;
+}
+
+int base_audio_set(int pct, int unmute)
+{
+    fake_vol = pct;
+    if (unmute) fake_muted = 0;
+    vol_set_calls++;
+    return 0;
+}
+
+int base_audio_key(int action_key, char *toast, size_t size)
+{
+    (void)toast; (void)size;
+    if (action_key == K_VOL_MUTE) fake_muted = !fake_muted;
+    return 0;
+}
+
+int base_brightness_get(int *cur, int *max_val)
+{
+    if (!fake_have_bri) return -1;
+    if (cur) *cur = fake_bri;
+    if (max_val) *max_val = 100;
+    return 0;
+}
+
+int base_brightness_set(int target, int max_ref)
+{
+    fake_bri = max_ref > 0 ? target * 100 / max_ref : target;
+    bri_set_calls++;
+    return 0;
+}
+
+int base_bt_powered(void) { return fake_bt_pwr; }
+
+int base_bt_set_power(int on)
+{
+    fake_bt_pwr = on ? 1 : 0;
+    bt_pwr_calls++;
+    return 0;
+}
+
+int base_bt_paired(struct base_bt_device *out, int max)
+{
+    int n = fake_bt_count < max ? fake_bt_count : max;
+    for (int i = 0; i < n; i++) out[i] = fake_bt[i];
+    return n;
+}
+
+int base_bt_connect(const char *path, int connect)
+{
+    (void)path;
+    if (fake_bt_count > 0) fake_bt[0].connected = connect ? 1 : 0;
+    bt_conn_calls++;
+    return 0;
+}
+
+static uint8_t blank[256 * 4 * 64];
+static uint32_t canvas[800 * 900];
+
+static void memory_fonts(void)
+{
+    for (int k = 0; k < 2 * PSF_TERMINUS_SIZES; k++) {
+        struct panel_font *f = &fonts[k];
+        memset(f, 0, sizeof *f);
+        f->loaded = 1;
+        f->size = psf_terminus_px(k / 2);
+        f->mag = 1;
+        f->w = (uint32_t)f->size / 2;
+        f->h = (uint32_t)f->size;
+        f->row_bytes = (f->w + 7) / 8;
+        f->bytes = f->row_bytes * f->h;
+        f->count = 256;
+        f->glyphs = blank;
+    }
+}
+
+static void write_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    assert(f && fputs(text, f) >= 0 && fclose(f) == 0);
+}
+
+static const struct cc_hit *find_hit(const struct cc_state *cc, enum cc_hit_kind kind, int index)
+{
+    for (int i = 0; i < cc->nhits; i++) {
+        if (cc->hits[i].kind == kind && cc->hits[i].index == index) return &cc->hits[i];
+    }
+    return NULL;
+}
+
+static enum cc_action last_actions[32];
+static int nlast_actions;
+
+static void record_action(enum cc_action act, void *arg)
+{
+    (void)arg;
+    if (nlast_actions < 32) last_actions[nlast_actions++] = act;
+}
+
+static int had_action(enum cc_action act)
+{
+    for (int i = 0; i < nlast_actions; i++) if (last_actions[i] == act) return 1;
+    return 0;
+}
+
+int main(void)
+{
+    memory_fonts();
+    snprintf(fx_root, sizeof fx_root, "/tmp/test-cc-%d", (int)getpid());
+    assert(mkdir(fx_root, 0700) == 0);
+    snprintf(fx_rc, sizeof fx_rc, "%s/rc.conf", fx_root);
+    snprintf(fx_tablet, sizeof fx_tablet, "%s/tablet", fx_root);
+    snprintf(fx_iio, sizeof fx_iio, "%s/iio", fx_root);
+    assert(mkdir(fx_iio, 0700) == 0);
+    char accel_dir[360], accel_raw[400];
+    snprintf(accel_dir, sizeof accel_dir, "%s/iio:device0", fx_iio);
+    assert(mkdir(accel_dir, 0700) == 0);
+    snprintf(accel_raw, sizeof accel_raw, "%s/in_accel_x_raw", accel_dir);
+    write_file(accel_raw, "10\n");
+
+    /* 1. Item catalog parse/format round-trip and "none"/empty defaults. */
+    assert(cc_item_count() == 13);
+    assert(cc_items_parse(NULL) == CC_ITEMS_DEFAULT);
+    assert(cc_items_parse("") == CC_ITEMS_DEFAULT);
+    assert(cc_items_parse("   ") == CC_ITEMS_DEFAULT);
+    assert(cc_items_parse("none") == 0);
+    assert(cc_items_parse("off") == 0);
+    uint32_t sub = cc_items_parse("volume rotate input settings");
+    assert(sub == (CC_ITEM_VOLUME | CC_ITEM_ROTATE | CC_ITEM_INPUT | CC_ITEM_SETTINGS));
+    char fmt[256];
+    cc_items_format(sub, fmt, sizeof fmt);
+    assert(strcmp(fmt, "volume rotate input settings") == 0);
+    cc_items_format(0, fmt, sizeof fmt);
+    assert(strcmp(fmt, "none") == 0);
+    puts("PASS Control Center catalog parse/format and default/none semantics");
+
+    /* 2. Full panel refresh, decoupled rotate & built-in input toggles, sliders, Edit/Close. */
+    write_file(fx_tablet, "capable=\"1\"\ntablet=\"0\"\n");
+    write_file(fx_rc,
+               "auto_rotate=\"off\"\n"
+               "tablet_disable_input=\"off\"\n"
+               "internal_input=\"usb:258a:000c\"\n"
+               "osk=\"tablet\"\n"
+               "control_center_items=\"volume brightness rotate input tablet osk bt lock home overview mixer net settings\"\n");
+    snprintf(fake_bt[0].path, sizeof fake_bt[0].path, "/org/bluez/hci0/dev_AA_BB");
+    snprintf(fake_bt[0].name, sizeof fake_bt[0].name, "Headphones");
+    fake_bt[0].connected = 0;
+
+    struct cc_state cc;
+    cc_init(&cc);
+    struct cc_host host = {
+        .can_lock = 1, .can_home = 1, .can_overview = 1, .can_tools = 1,
+        .osk_open = 0, .osk_available = 1, .on_action = record_action,
+    };
+    cc_refresh(&cc, &host);
+    assert(cc.has_accel && !cc.rotate_on);
+    assert(cc.has_internal_input && cc.input_enabled);
+    assert(cc.tablet_capable && !cc.tablet_on);
+    assert(cc.have_vol && cc.vol_pct == 45 && !cc.vol_muted);
+    assert(cc.have_bri && cc.bri_pct == 60);
+    assert(cc.bt_pwr == 1 && cc.bt_count == 1);
+
+    int pw = 0, ph = 0;
+    cc_layout_size(&cc, 120, 800, 900, &pw, &ph);
+    assert(pw == CC_LOGICAL_W && ph > 250 && ph <= 900);
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
+
+    const struct cc_hit *h_edit = find_hit(&cc, CC_HIT_EDIT, 0);
+    const struct cc_hit *h_close = find_hit(&cc, CC_HIT_CLOSE, 0);
+    const struct cc_hit *h_rot = find_hit(&cc, CC_HIT_TOGGLE_ROTATE, 0);
+    const struct cc_hit *h_inp = find_hit(&cc, CC_HIT_TOGGLE_INPUT, 0);
+    const struct cc_hit *h_tab = find_hit(&cc, CC_HIT_TOGGLE_TABLET, 0);
+    const struct cc_hit *h_vol = find_hit(&cc, CC_HIT_VOL_SLIDER, 0);
+    const struct cc_hit *h_bri = find_hit(&cc, CC_HIT_BRI_SLIDER, 0);
+    const struct cc_hit *h_bt0 = find_hit(&cc, CC_HIT_BT_DEVICE, 0);
+    assert(h_edit && h_close && h_rot && h_inp && h_tab && h_vol && h_bri && h_bt0);
+    assert(find_hit(&cc, CC_HIT_ACT_LOCK, 0) && find_hit(&cc, CC_HIT_ACT_HOME, 0));
+    assert(find_hit(&cc, CC_HIT_TOOL_OVERVIEW, 0) && find_hit(&cc, CC_HIT_TOOL_SETTINGS, 0));
+
+    /* All hitboxes stay strictly inside panel bounds. */
+    for (int i = 0; i < cc.nhits; i++) {
+        assert(cc.hits[i].x0 >= 0 && cc.hits[i].x1 <= pw && cc.hits[i].x0 < cc.hits[i].x1);
+        assert(cc.hits[i].y0 >= 0 && cc.hits[i].y1 <= ph && cc.hits[i].y0 < cc.hits[i].y1);
+    }
+
+    /* Toggle Auto-Rotate ON -> persists auto_rotate="on" independently of tablet_on=0. */
+    nlast_actions = 0;
+    assert(cc_press(&cc, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
+    assert(cc.rotate_on == 1 && !cc.tablet_on && had_action(CC_ACT_CHANGED));
+    char val[64] = "";
+    assert(rc_get("auto_rotate", val, sizeof val) && strcmp(val, "on") == 0);
+    /* Toggle Auto-Rotate OFF -> persists auto_rotate="off" (rotation lock). */
+    assert(cc_press(&cc, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
+    assert(cc.rotate_on == 0 && rc_get("auto_rotate", val, sizeof val) && strcmp(val, "off") == 0);
+
+    /* Toggle Built-in Kbd/Pad OFF -> persists tablet_disable_input="on" and emits CC_ACT_RELOAD_INIT. */
+    nlast_actions = 0;
+    assert(cc_press(&cc, (h_inp->x0 + h_inp->x1) / 2, (h_inp->y0 + h_inp->y1) / 2) == 1);
+    assert(cc.input_enabled == 0 && had_action(CC_ACT_RELOAD_INIT) && had_action(CC_ACT_CHANGED));
+    assert(rc_get("tablet_disable_input", val, sizeof val) && strcmp(val, "on") == 0);
+    /* Toggle Built-in Kbd/Pad ON -> persists tablet_disable_input="off". */
+    assert(cc_press(&cc, (h_inp->x0 + h_inp->x1) / 2, (h_inp->y0 + h_inp->y1) / 2) == 1);
+    assert(cc.input_enabled == 1 && rc_get("tablet_disable_input", val, sizeof val) && strcmp(val, "off") == 0);
+
+    /* Tablet toggle emits only CC_ACT_TABLET_TOGGLE and waits for host confirmation (no optimistic flip). */
+    nlast_actions = 0;
+    assert(cc_press(&cc, (h_tab->x0 + h_tab->x1) / 2, (h_tab->y0 + h_tab->y1) / 2) == 1);
+    assert(cc.tablet_on == 0 && nlast_actions == 1 && last_actions[0] == CC_ACT_TABLET_TOGGLE);
+
+    /* Sliders drag smoothly and release cleanly. */
+    vol_set_calls = 0;
+    bri_set_calls = 0;
+    int vmid = (cc.vol_track_x0 + cc.vol_track_x1) / 2;
+    assert(cc_press(&cc, vmid, (h_vol->y0 + h_vol->y1) / 2) == 1 && fake_vol == 50 && vol_set_calls == 1);
+    assert(cc_drag(&cc, cc.vol_track_x1, (h_vol->y0 + h_vol->y1) / 2) == 1 && fake_vol == 100 && vol_set_calls == 2);
+    cc_release(&cc);
+    assert(cc.drag_kind == CC_HIT_NONE);
+    int bmid = (cc.bri_track_x0 + cc.bri_track_x1) / 2;
+    assert(cc_press(&cc, bmid, (h_bri->y0 + h_bri->y1) / 2) == 1 && fake_bri == 50 && bri_set_calls == 1);
+    assert(cc_drag(&cc, cc.bri_track_x1, (h_bri->y0 + h_bri->y1) / 2) == 1 && fake_bri == 100 && bri_set_calls == 2);
+    cc_release(&cc);
+    assert(cc.drag_kind == CC_HIT_NONE);
+
+    /* Bluetooth power toggle and paired device quick connect invoke callbacks. */
+    const struct cc_hit *h_bt_pwr = find_hit(&cc, CC_HIT_TOGGLE_BT, 0);
+    assert(h_bt_pwr);
+    bt_pwr_calls = 0;
+    bt_conn_calls = 0;
+    assert(cc_press(&cc, (h_bt_pwr->x0 + h_bt_pwr->x1) / 2, (h_bt_pwr->y0 + h_bt_pwr->y1) / 2) == 1);
+    assert(bt_pwr_calls == 1 && fake_bt_pwr == 0 && cc.bt_pwr == 0);
+    assert(cc_press(&cc, (h_bt0->x0 + h_bt0->x1) / 2, (h_bt0->y0 + h_bt0->y1) / 2) == 1);
+    assert(bt_conn_calls == 1 && fake_bt[0].connected == 1 && cc.bt_devs[0].connected == 1);
+
+    /* Edit & Close header buttons emit exact actions. */
+    nlast_actions = 0;
+    assert(cc_press(&cc, (h_edit->x0 + h_edit->x1) / 2, (h_edit->y0 + h_edit->y1) / 2) == 1);
+    assert(had_action(CC_ACT_TOOL_EDIT));
+    nlast_actions = 0;
+    assert(cc_press(&cc, (h_close->x0 + h_close->x1) / 2, (h_close->y0 + h_close->y1) / 2) == 1);
+    assert(had_action(CC_ACT_CLOSE));
+    puts("PASS Control Center decoupled Auto-Rotate, Built-in Kbd/Pad, sliders, Bluetooth, and Edit/Close actions");
+
+    /* 3. Tightly clamped panel_h: zero hitboxes below panel_h - pad and zero pixels written outside [0, panel_h). */
+    fake_bt_pwr = 1;
+    cc_refresh(&cc, &host);
+    int full_w = 0, full_h = 0;
+    cc_layout_size(&cc, 120, 800, 900, &full_w, &full_h);
+    /* Pick a height that fits volume, brightness, and only the first row of the 2-row toggle grid. */
+    int pad120 = cc_px(10, 120);
+    int clamp_h = 250;
+    assert(clamp_h < full_h);
+    const uint32_t sentinel = 0xDEADBEEFu;
+    for (size_t i = 0; i < sizeof canvas / sizeof canvas[0]; i++) canvas[i] = sentinel;
+    int ox = 20, oy = 40;
+    cc_paint(&cc, canvas, 800, 900, 800, ox, oy, full_w, clamp_h, 120);
+    assert(cc.nhits > 0);
+    for (int i = 0; i < cc.nhits; i++) {
+        assert(cc.hits[i].x0 >= 0 && cc.hits[i].x1 <= full_w && cc.hits[i].x0 < cc.hits[i].x1);
+        assert(cc.hits[i].y0 >= 0 && cc.hits[i].y1 <= clamp_h - pad120 && cc.hits[i].y0 < cc.hits[i].y1);
+    }
+    for (int r = 0; r < 900; r++) {
+        for (int c = 0; c < 800; c++) {
+            int inside = r >= oy && r < oy + clamp_h && c >= ox && c < ox + full_w;
+            if (!inside) assert(canvas[(size_t)r * 800 + (size_t)c] == sentinel);
+        }
+    }
+    puts("PASS Control Center clamped panel_h keeps all hitboxes inside panel_h - pad and writes no out-of-bounds pixels");
+
+    /* 4. Configurable subset & "none" hide disabled items while keeping Edit/Close reachable. */
+    write_file(fx_rc, "control_center_items=\"rotate settings\"\n");
+    cc_refresh(&cc, &host);
+    cc_layout_size(&cc, 120, 320, 600, &pw, &ph);
+    assert(pw == 320); /* narrow screen clamping */
+    cc_paint(&cc, canvas, 800, 900, 800, 0, 0, pw, ph, 120);
+    assert(find_hit(&cc, CC_HIT_EDIT, 0) && find_hit(&cc, CC_HIT_CLOSE, 0));
+    assert(find_hit(&cc, CC_HIT_TOGGLE_ROTATE, 0) && find_hit(&cc, CC_HIT_TOOL_SETTINGS, 0));
+    assert(!find_hit(&cc, CC_HIT_VOL_SLIDER, 0) && !find_hit(&cc, CC_HIT_BRI_SLIDER, 0));
+    assert(!find_hit(&cc, CC_HIT_TOGGLE_TABLET, 0) && !find_hit(&cc, CC_HIT_TOGGLE_BT, 0));
+
+    write_file(fx_rc, "control_center_items=\"none\"\n");
+    cc_refresh(&cc, &host);
+    assert(cc.items_mask == 0);
+    cc_layout_size(&cc, 120, 800, 600, &pw, &ph);
+    cc_paint(&cc, canvas, 800, 900, 800, 0, 0, pw, ph, 120);
+    assert(find_hit(&cc, CC_HIT_EDIT, 0) && find_hit(&cc, CC_HIT_CLOSE, 0));
+    assert(!find_hit(&cc, CC_HIT_TOGGLE_ROTATE, 0) && !find_hit(&cc, CC_HIT_TOOL_SETTINGS, 0));
+    puts("PASS Control Center honors control_center_items subset, none, and narrow width clamp");
+
+    unlink(accel_raw);
+    rmdir(accel_dir);
+    rmdir(fx_iio);
+    unlink(fx_tablet);
+    unlink(fx_rc);
+    char lockf[340];
+    snprintf(lockf, sizeof lockf, "%s.lock", fx_rc);
+    unlink(lockf);
+    rmdir(fx_root);
+    return 0;
+}

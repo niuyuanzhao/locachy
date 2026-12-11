@@ -24,23 +24,28 @@ Direct programs and the shared display both go through libinput, configured
 the same way:
 
 - **Tap to click** is libinput's tapping setting. `base/pointer.c` reads
-  `touchpad_clicks` when it sets a device up. For the shared display,
-  settings writes `<tap>yes</tap>` or `<tap>no</tap>` into the
+  `touchpad_clicks` when it sets a device up, explicitly disabling tap-and-drag
+  and drag-lock whenever tapping is off. For the shared display, settings writes
+  `<tap>yes</tap>` or `<tap>no</tap>` (plus `<tapAndDrag>no</tapAndDrag>` and
+  `<dragLock>no</dragLock>` when tapping is off) into the
   `<libinput><device category="touchpad">` profile of labwc's `rc.xml`.
   labwc gives each device only the one profile that matches it best, so
   `pointerSpeed` and `naturalScroll` are repeated in both `<device>` and
   `<device category="touchpad">`.
 - **Pointing only, the press.** A clickpad (kernel `INPUT_PROP_BUTTONPAD`)
-  has one button, `BTN_LEFT`, under its surface. libinput has no setting
-  that turns it off. Click method `none` only removes the soft button areas,
-  and a press anywhere is then a left click. labwc's manual says `none`
-  produces no button events, but libinput 1.32 does not behave that way. So
-  for each clickpad present, settings writes a section of libinput's local
-  quirks file, `/etc/libinput/local-overrides.quirks`, with
-  `AttrEventCode=-BTN_LEFT`. libinput quirks cannot match on input
-  properties, so the section matches that one device by udev type, bus,
-  vendor, product and name. libinput drops the code when it opens the
-  device. The touchpad still points, scrolls and does gestures.
+  has its button switch under its surface. libinput has no setting that turns it
+  off. Click method `none` only removes the soft button areas, and a press
+  anywhere is then a left click. labwc's manual says `none` produces no button
+  events, but libinput 1.32 does not behave that way. So for each clickpad
+  present, settings writes a section of libinput's local quirks file,
+  `/etc/libinput/local-overrides.quirks`, with
+  `AttrEventCode=-BTN_LEFT;-BTN_RIGHT;-BTN_MIDDLE`. libinput quirks cannot match
+  on input properties, so the section matches that one device by udev type, bus,
+  vendor, product and name. `locachy-seat` also re-runs `settings --apply` after
+  `udevadm settle` when `touchpad_clicks="pointing"` so clickpads that probe
+  late at boot receive their quirk before labwc opens libinput. libinput drops
+  the button codes when it opens the device; the touchpad still points, scrolls
+  and does gestures.
 - **Pointing only, the click method.** Settings also writes
   `<clickMethod>none</clickMethod>` for labwc, and `pointer.c` sets the same
   method, because the soft button areas are useless once nothing clicks.
@@ -57,6 +62,13 @@ the same way:
   (`INPUT_PROP_TOPBUTTONPAD`) has no physical TrackPoint buttons. Its
   TrackPoint buttons are areas of the clickpad surface, so they stop
   clicking with pointing only.
+- **Hardware limitation: HID mouse-emulated touchpads.** Some mini-laptop
+  touchpads present a plain USB HID mouse interface to the kernel (classified by
+  libinput as a mouse with no tap capability rather than a touchpad) and
+  translate taps into `BTN_LEFT` inside the touchpad controller's firmware.
+  Because those taps arrive on the same mouse node as physical clicks, libinput
+  touchpad rules cannot disable them; Settings notes when no standard touchpad
+  is present.
 
 The quirks sections stay as long as pointing only stays, including those for
 clickpads seen earlier. `settings --apply` runs at boot and after resume,

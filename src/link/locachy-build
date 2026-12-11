@@ -416,16 +416,17 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         # restored together before tests.
         base_started=$SECONDS
         echo "== locachy-build: preparing the pinned repository base"
-        plan_values=$(build_plan_values "$prepare/plan.json" names providers assume missing) ||
+        plan_values=$(build_plan_values "$prepare/plan.json" names providers assume missing keep_roots) ||
             die "cannot read the prepared package inputs"
         {
-            local_names=() providers=() declared=()
+            local_names=() providers=() declared=() keep_roots=()
             # LOCachy generates its own initramfs after package reconciliation.
             assume=(--assume-installed initramfs)
             while IFS= read -r name && [ -n "$name" ]; do local_names+=("$name"); done
             while IFS= read -r name && [ -n "$name" ]; do providers+=("$name"); done
             while IFS= read -r name && [ -n "$name" ]; do assume+=(--assume-installed "$name"); done
             while IFS= read -r name && [ -n "$name" ]; do declared+=("$name"); done
+            while IFS= read -r name && [ -n "$name" ]; do keep_roots+=("$name"); done
         } <<<"$plan_values"
         remove=()
         installed=$(pacman -Qq)
@@ -434,12 +435,33 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         for name in "${local_names[@]}" "${providers[@]}"; do
             grep -Fxq "$name" <<<"$installed" && remove+=("$name")
         done
+        keep_extra=/run/locachy-keep-extra
+        rm -f "$keep_extra"
+        if [ "${#keep_roots[@]}" -gt 0 ] && [ "${#remove[@]}" -gt 0 ]; then
+            tx_run local-deps / "${remove[@]}" >"$keep_extra" ||
+                die "cannot read live dependencies of packages to rebuild"
+        fi
         [ "${#remove[@]}" -eq 0 ] || pacman -Rdd --noscriptlet --noconfirm "${remove[@]}"
         ignored=$(IFS=,; echo "${local_names[*]}")
         pacman -Su --noscriptlet --noconfirm --ignore "$ignored" "${assume[@]}"
         # Declared packages the host lacks: the host's transaction installs
         # them with the candidates, so every build and contract root has them.
         [ "${#declared[@]}" -eq 0 ] || pacman -S --needed --noscriptlet --noconfirm "${assume[@]}" "${declared[@]}"
+        if [ "${#keep_roots[@]}" -gt 0 ]; then
+            extra_args=()
+            [ ! -f "$keep_extra" ] || extra_args=(--keep-extra "$keep_extra")
+            unmanaged_out=$(tx_run unmanaged-in-root / "$prepare/plan.json" "${extra_args[@]}") ||
+                die "cannot compute unmanaged packages in disposable root"
+            unmanaged=()
+            [ -z "$unmanaged_out" ] || mapfile -t unmanaged <<<"$unmanaged_out"
+            if [ "${#unmanaged[@]}" -gt 0 ]; then
+                pruned_manifest=${LOCACHY_BUILD_PRUNED_MANIFEST:-$handover/pruned-unmanaged.txt}
+                echo "== locachy-build: pruning ${#unmanaged[@]} unmanaged package(s) from disposable base: ${unmanaged[*]}"
+                pacman -Q "${unmanaged[@]}" >"$pruned_manifest"
+                pacman -Rdd --noscriptlet --noconfirm "${unmanaged[@]}"
+            fi
+        fi
+        rm -f "$keep_extra"
         pacman -Q >"${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}"
         echo "== locachy-build: pinned repository base ready ($((SECONDS - base_started)) s)"
     fi
@@ -742,13 +764,18 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
     else
         mount --bind /var/cache/pacman/pkg "$root/var/cache/pacman/pkg"
     fi
-    if [ -f /etc/netns/locachy-net/resolv.conf ]; then
-        cp -f /etc/netns/locachy-net/resolv.conf "$root/etc/resolv.conf" ||
-            die "cannot copy /etc/netns/locachy-net/resolv.conf into the build root"
+    if [ -e /run/netns/locachy-net ] && [ -f /etc/netns/locachy-net/resolv.conf ]; then
+        resolv_src=/etc/netns/locachy-net/resolv.conf
+    elif [ -r /run/systemd/resolve/resolv.conf ] &&
+        grep -Eq '^[[:space:]]*nameserver[[:space:]]+' /run/systemd/resolve/resolv.conf &&
+        { [ ! -r /etc/resolv.conf ] ||
+          ! awk '$1 == "nameserver" && $2 != "" && $2 != "127.0.0.53" { ok=1; exit } END { exit !ok }' /etc/resolv.conf; }; then
+        resolv_src=/run/systemd/resolve/resolv.conf
     else
-        cp -f /etc/resolv.conf "$root/etc/resolv.conf" ||
-            die "cannot copy /etc/resolv.conf into the build root"
+        resolv_src=/etc/resolv.conf
     fi
+    cp -f "$resolv_src" "$root/etc/resolv.conf" ||
+        die "cannot copy $resolv_src into the build root"
     cp -f "$0" "$root/usr/local/bin/locachy-build"
     # Its own environment, none of the caller's: root's home there (pikaur
     # runs as root first; the build user's is set when it becomes it).
@@ -762,11 +789,16 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
     net=()
     [ ! -e /run/netns/locachy-net ] || net=(ip netns exec locachy-net)
     base_manifest=$run/out/target-base-packages.txt
+    pruned_manifest=$run/out/pruned-unmanaged.txt
     if [ -n "${LOCACHY_BUILD_PRIVATE_HOME:-}" ] || [ "${1:-}" = --aur ]; then
         mkdir -m 0700 "$root/run/locachy-build-proof"
         mount --bind "$run/sealed" "$root/run/locachy-build-proof"
-        env+=(LOCACHY_BUILD_BASE_MANIFEST=/run/locachy-build-proof/target-base-packages.txt)
+        env+=(LOCACHY_BUILD_BASE_MANIFEST=/run/locachy-build-proof/target-base-packages.txt
+              LOCACHY_BUILD_PRUNED_MANIFEST=/run/locachy-build-proof/pruned-unmanaged.txt)
         base_manifest=$run/sealed/target-base-packages.txt
+        pruned_manifest=$run/sealed/pruned-unmanaged.txt
+    elif [ -n "$prepare" ]; then
+        env+=(LOCACHY_BUILD_PRUNED_MANIFEST="$handover/pruned-unmanaged.txt")
     fi
     # A build cannot leave descendants running to rewrite its hand-over.
     # This also keeps package scripts away from the host process tree.
@@ -793,6 +825,21 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
             "${net[@]}" unshare --pid --fork --kill-child --mount-proc="$root/proc" \
                 chroot "$root" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root LANG=C.UTF-8 \
                 pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${artifacts[@]}"
+            post_unmanaged_out=$(tx_run unmanaged-in-root "$root" "$prepare/plan.json") ||
+                die "cannot compute post-install unmanaged packages in target root"
+            post_unmanaged=()
+            [ -z "$post_unmanaged_out" ] || mapfile -t post_unmanaged <<<"$post_unmanaged_out"
+            if [ "${#post_unmanaged[@]}" -gt 0 ]; then
+                echo "== locachy-build: pruning ${#post_unmanaged[@]} remaining unmanaged package(s) in target root: ${post_unmanaged[*]}"
+                {
+                    [ ! -f "$pruned_manifest" ] || cat "$pruned_manifest"
+                    chroot "$root" pacman -Q "${post_unmanaged[@]}"
+                } | LC_ALL=C sort -u >"$run/out/pruned-unmanaged.txt.new"
+                mv -f "$run/out/pruned-unmanaged.txt.new" "$run/out/pruned-unmanaged.txt"
+                chroot "$root" pacman -Rdd --noscriptlet --noconfirm "${post_unmanaged[@]}"
+            elif [ -f "$pruned_manifest" ] && [ "$pruned_manifest" != "$run/out/pruned-unmanaged.txt" ]; then
+                cp -f "$pruned_manifest" "$run/out/pruned-unmanaged.txt"
+            fi
             chroot "$root" pacman -Q >"$run/out/target-packages.txt"
             plan_values=$(build_plan_values "$prepare/plan.json" test_source recipes aur) ||
                 die "cannot read the prepared gate inputs"
@@ -810,6 +857,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
             if [ "${2:-}" = --regression ]; then
                 gate_mode=(--regression) gate_label='developer regression' gate_timeout=600
             fi
+            python3 -IB "$tx_helper" check-coinstall-deps "$root" ||
+                die "co-installed target packages have unsatisfied dependencies"
+            chroot "$root" ldconfig -X >/dev/null ||
+                die "cannot refresh the ld.so cache of the target root"
             for name in "${names[@]}"; do
                 [ -n "$name" ] || continue
                 mkdir -p "$run/gate/$name"
@@ -823,12 +874,13 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
                     tail -n 50 "$run/gate/$name/runner.log"
                     exit 1
                 fi
+                if ! python3 -IB "$tx_helper" check-pkg-elfs "$root" "$name" "$run/sealed/builds.json" \
+                    >>"$run/gate/$name/runner.log" 2>&1; then
+                    tail -n 50 "$run/gate/$name/runner.log" >&2
+                    die "$name: prepared local package has unresolved ELF shared libraries in target root"
+                fi
             done
             if [ "${#aur_names[@]}" -gt 0 ]; then
-                python3 -IB "$tx_helper" check-coinstall-deps "$root" ||
-                    die "co-installed target packages have unsatisfied dependencies"
-                chroot "$root" ldconfig -X >/dev/null ||
-                    die "cannot refresh the ld.so cache of the target root"
                 for name in "${aur_names[@]}"; do
                     [ -n "$name" ] || continue
                     mkdir -p "$run/gate/$name"

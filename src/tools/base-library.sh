@@ -229,7 +229,8 @@ base_musl_for_tests() {
 # it names one of their symbols; --gc-sections then drops what it does not use.
 HOOK_THEME="-Wl,-u,theme_get -Wl,-u,theme_reload"
 HOOK_THEME_WATCH="$HOOK_THEME -Wl,-u,theme_watch_open -Wl,-u,theme_watch_read"
-HOOK_BAR="-Wl,-u,base_status_fields"
+HOOK_CC="-Wl,-u,cc_init -Wl,-u,cc_refresh -Wl,-u,cc_layout_size -Wl,-u,cc_paint -Wl,-u,cc_hover -Wl,-u,cc_press -Wl,-u,cc_drag -Wl,-u,cc_release -Wl,-u,cc_cancel -Wl,-u,screen_cc_key -Wl,-u,screen_cc_open"
+HOOK_BAR="-Wl,-u,base_status_fields $HOOK_CC"
 HOOK_OPEN="-Wl,-u,open_request_publish"
 HOOK_RAW="-Wl,-u,base_raw_cancel -Wl,-u,base_raw_emit -Wl,-u,base_raw_exclusive -Wl,-u,base_raw_pending"
 HOOK_DATA="-Wl,-u,wl_data_active -Wl,-u,wl_data_clipboard_get -Wl,-u,wl_data_clipboard_set -Wl,-u,wl_data_clipboard_clear -Wl,-u,wl_data_drag_active -Wl,-u,wl_data_drag_start -Wl,-u,wl_data_drag_start_key -Wl,-u,wl_data_press_serial"

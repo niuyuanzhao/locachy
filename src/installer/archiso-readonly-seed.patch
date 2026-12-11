@@ -1,6 +1,6 @@
 --- a/mkarchiso
 +++ b/mkarchiso
-@@ -915,6 +915,10 @@
+@@ -915,9 +915,18 @@
 
      # Copy systemd-boot configuration files
      cp -r --remove-destination -- "${work_dir}/loader" "${isofs_dir}/"
@@ -11,9 +11,21 @@
 
      # Copy EFI binaries and related files
      _make_common_bootmode_uefi.systemd-boot_copy_files "${uefi_arch[$arch]}"
-@@ -944,6 +948,7 @@
++    # Optional Secure Boot signing hook: signs systemd-boot + kernels and
++    # installs shimx64.efi + mmx64.efi + LOCACHY-ISO.cer before sizing efibootimg.
++    if [[ -n "${LOCACHY_ISO_SB_HOOK:-}" ]]; then
++        "${LOCACHY_ISO_SB_HOOK}" "${isofs_dir}" "${boot_dir}" "${install_dir}"
++    fi
+     # Set up mixed mode booting for x86_64 systems with IA32 UEFI
+     if [[ "$arch" == 'x86_64' && -e "${pacstrap_dir}/usr/lib/systemd/boot/efi/systemd-bootia32.efi" ]]; then
+         _msg_info "Setting up systemd-boot for mixed mode booting..."
+@@ -943,7 +952,11 @@
+     if compgen -G "${isofs_dir}/shell"*'.efi' >/dev/null; then
          efiboot_rootdir_files+=("${isofs_dir}/shell"*'.efi')
      fi
++    if [[ -e "${isofs_dir}/LOCACHY-ISO.cer" ]]; then
++        efiboot_rootdir_files+=("${isofs_dir}/LOCACHY-ISO.cer")
++    fi
      mcopy -s -i "${efibootimg}" "${efiboot_rootdir_files[@]}" '::/'
 +    mattrib -i "${efibootimg}" +r '::/loader/random-seed'
      if compgen -G "${isofs_dir}/boot/memtest86+/memtest"*'.efi' >/dev/null; then

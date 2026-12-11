@@ -40,6 +40,7 @@
 #define RETRY_FIRST_MS 200
 #define RETRY_EXISTS_MAX_MS 1000
 #define RETRY_MAX_MS 5000
+#define TAKEOVER_DELAY_MS 200
 static size_t limit = CLIPBOARD_DEFAULT_LIMIT;
 static int transfer_ms = 2000;
 static volatile sig_atomic_t stopping;
@@ -86,6 +87,7 @@ struct selection {
     struct offer *offer;
     struct source *source;
     int initial, failed, needs_publish, present, publishing;
+    int64_t takeover_at;
     uint64_t revision, sent_revision;
     struct wl_callback *published;
 };
@@ -154,8 +156,9 @@ static int copy_contents(struct contents *dst, const struct contents *src)
     return 0;
 }
 
-/* When mime != NULL, find an exact MIME match; when mime == NULL, find the
- * best-ranked text blob via clipboard_text_mime_rank (RFC 2045 case-insensitive). */
+/* When mime != NULL, prefer an exact MIME match and fall back to RFC 2045/2046
+ * case-insensitive matching (e.g. text/plain;charset=UTF-8 vs utf-8); when
+ * mime == NULL, find the best-ranked text blob via clipboard_text_mime_rank(). */
 static struct blob *find_format(const struct contents *c, const char *mime)
 {
     struct blob *best = NULL;
@@ -163,6 +166,7 @@ static struct blob *find_format(const struct contents *c, const char *mime)
     for (size_t i = 0; i < c->count; i++) {
         if (mime) {
             if (strcmp(c->formats[i].mime, mime) == 0) return c->formats[i].blob;
+            if (!best && strcasecmp(c->formats[i].mime, mime) == 0) best = c->formats[i].blob;
         } else {
             int rank = clipboard_text_mime_rank(c->formats[i].mime);
             if (rank >= 0 && c->formats[i].blob && (!best || rank < best_rank)) {
@@ -240,6 +244,7 @@ static void publish(int which)
     struct selection *sel = &selections[which];
     if (!device || !sel->needs_publish || sel->publishing) return;
     sel->needs_publish = 0;
+    sel->takeover_at = 0;
     sel->publishing = 1;
     sel->sent_revision = sel->revision;
     struct ext_data_control_source_v1 *obj = NULL;
@@ -290,12 +295,17 @@ static void selection_commit(int which, struct contents *next, int present, enum
     sel->offer = NULL;
     sel->present = present;
     sel->failed = 0;
+    sel->takeover_at = 0;
     sel->revision++;
     if (change != SELECTION_OFFER) generation++; /* An offer counts when it starts. */
-    /* Do not steal primary during a drag: sync takes it before freeze. */
-    if (change == SELECTION_LOCAL || (change == SELECTION_OFFER && which == CLIPBOARD_REGULAR)) {
+    /* Do not steal primary during a drag, and defer regular takeover briefly so
+     * live clients finish confirmation probes or same-gesture writes before
+     * seat->selection_serial advances; sync/freeze still takes over at once. */
+    if (change == SELECTION_LOCAL) {
         sel->needs_publish = 1;
         publish(which);
+    } else if (change == SELECTION_OFFER && which == CLIPBOARD_REGULAR && device) {
+        sel->takeover_at = base_monotonic_ms() + TAKEOVER_DELAY_MS;
     }
 }
 
@@ -303,6 +313,7 @@ static void offer_fail(struct selection *sel, const char *msg)
 {
     offer_drop(sel->offer);
     sel->offer = NULL;
+    sel->takeover_at = 0;
     sel->failed = 1;
     fprintf(stderr, "clipboard: %s\n", msg);
 }
@@ -397,6 +408,7 @@ static void new_selection(int which, struct ext_data_control_offer_v1 *object)
         return;
     }
     offer_drop(sel->offer);
+    sel->takeover_at = 0;
     sel->failed = 0;
     generation++;
     sel->revision++;
@@ -502,6 +514,7 @@ static void drop_display(void)
         if (selections[i].published) wl_callback_destroy(selections[i].published);
         selections[i].published = NULL;
         selections[i].publishing = 0;
+        selections[i].takeover_at = 0;
     }
     while (sources) source_drop(sources);
     if (device) ext_data_control_device_v1_destroy(device);
@@ -605,9 +618,10 @@ static void barrier_step(struct client *c)
             client_reply(c, CLIPBOARD_OK, -1);
             return;
         }
-        /* Primary was prefetched without stealing the live selection. */
+        /* Take over any prefetched selection immediately before sync/freeze finishes. */
         for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
             if (selections[i].present && !selections[i].source) {
+                selections[i].takeover_at = 0;
                 selections[i].needs_publish = 1;
                 publish(i);
             }
@@ -630,6 +644,13 @@ static void sweep(void)
         struct selection *sel = &selections[i];
         if (sel->offer && t >= sel->offer->until)
             offer_fail(sel, "selection transfer timed out");
+        if (device && sel->takeover_at && t >= sel->takeover_at) {
+            sel->takeover_at = 0;
+            if (sel->present && !sel->source && !sel->offer && !sel->failed) {
+                sel->needs_publish = 1;
+                publish(i);
+            }
+        }
     }
     for (struct sending **p = &sends; *p;) {
         struct sending *s = *p;
@@ -645,6 +666,7 @@ static void sweep(void)
                 if (w > 0) {
                     s->offset += (size_t)w;
                     s->until = t + transfer_ms; /* no-progress deadline, not a payload-size deadline */
+                    if (s->offset >= s->blob->size) done = 1;
                 } else if (w < 0 && errno != EINTR && errno != EAGAIN) done = 1;
             }
         }
@@ -838,8 +860,10 @@ int main(int argc, char **argv)
         int64_t next = -1;
         if (!display && retry_at >= 0) next = retry_at;
         if (holding && (next < 0 || held_until < next)) next = held_until;
-        for (int j = 0; j < CLIPBOARD_SELECTIONS; j++)
+        for (int j = 0; j < CLIPBOARD_SELECTIONS; j++) {
             if (selections[j].offer && (next < 0 || selections[j].offer->until < next)) next = selections[j].offer->until;
+            if (device && selections[j].takeover_at && (next < 0 || selections[j].takeover_at < next)) next = selections[j].takeover_at;
+        }
         for (struct sending *s = sends; s; s = s->next)
             if (next < 0 || s->until < next) next = s->until;
         for (struct client *c = clients; c; c = c->next)

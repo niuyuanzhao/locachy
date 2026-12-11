@@ -44,6 +44,9 @@
 #ifndef RESCUE_TERM
 #define RESCUE_TERM "/usr/local/bin/term"
 #endif
+#ifndef RESCUE_NMTUI
+#define RESCUE_NMTUI "/usr/bin/nmtui"
+#endif
 #ifndef RESCUE_RUN_DIR
 #define RESCUE_RUN_DIR "/run/locachy-rescue"
 #endif
@@ -88,11 +91,11 @@
 #define HIT_STATUS      (UI_APP_HIT_USER + 1)
 #define HIT_CLOSED      (UI_APP_HIT_USER + 10)
 
-enum { A_SCAN, A_STATUS, A_UNLOCK, A_REPAIR, A_CLOSE, A_START_LINK, A_STOP_LINK, A_TERMINAL, A_KEYMAP, A_EXIT, NACTIONS };
+enum { A_SCAN, A_STATUS, A_UNLOCK, A_REPAIR, A_CLOSE, A_START_LINK, A_STOP_LINK, A_TERMINAL, A_NETWORK, A_KEYMAP, A_EXIT, NACTIONS };
 static const char *const actions[NACTIONS] = {
     N_("Rescan disks and interfaces"), N_("Inspect status (read-only)"), N_("Unlock target read-only"),
     N_("Enable repair (read/write)"), N_("Close target"), N_("Start debug link"), N_("Stop debug link"),
-    N_("Target terminal"), N_("Keyboard layout"), N_("Exit Rescue"),
+    N_("Target terminal"), N_("Network (nmtui)"), N_("Keyboard layout"), N_("Exit Rescue"),
 };
 struct device { char path[256], label[256], uuid[128], model[256]; long long size; };
 struct interface { char name[128], address[128]; int carrier; };
@@ -397,7 +400,7 @@ static void pump_child(void)
         } else tell(1, "%s", _("Keyboard layout was not changed; check keytable output."));
     } else if (kind == HELPER_TERMINAL) {
         if (handed_screen) { console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0; }
-        if (code != 0 || child.failed) { tell(1, _("Target terminal failed (status %d); Rescue remains open."), code); log_text(notice); }
+        if (code != 0 || child.failed) { tell(1, _("%s failed (status %d); Rescue remains open."), child.command, code); log_text(notice); }
     } else {
         known = 0; notice_error = 0;
         if (!child.failed && child.reply && child.len) success = parse_reply(child.reply, child.len, code);
@@ -580,11 +583,35 @@ static int run_confirm_yes(const char *title, const char *text, const char *yes_
     if (r == UI_FORM_QUIT) { begin_exit(); return -1; }
     return r;
 }
+static void launch_term(const char *cmd_name, char *const argv[], const char *open_msg)
+{
+    if (!windowed()) { textsel_clear(); pointer_release(); keys_release(); screen_release(); handed_screen = 1; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        if (own_keyboard) setenv("LOCACHY_KEYMAP_TABLE", RESCUE_KEYMAP, 1); else unsetenv("LOCACHY_KEYMAP_TABLE");
+        execv(RESCUE_TERM, argv); _exit(127);
+    }
+    if (pid < 0) {
+        if (handed_screen) { console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0; }
+        tell(1, _("Cannot start %s: %s"), cmd_name, strerror(errno)); return;
+    }
+    setpgid(pid, pid);
+    child = (struct child){ .pid = pid, .in = -1, .out = -1, .err = -1, .kind = HELPER_TERMINAL };
+    snprintf(child.command, sizeof child.command, "%s", cmd_name);
+    tell(0, "%s", open_msg);
+    log_text(notice);
+}
 static void do_action(int which)
 {
     if (which == A_EXIT) { begin_exit(); return; }
     if (child.pid) { tell(1, "%s", _("Wait for the current operation, or Exit to stop it and clean up.")); return; }
     if (which == A_SCAN || which == A_STATUS) { start_helper(which == A_SCAN ? "scan" : "status", NULL, NULL); return; }
+    if (which == A_NETWORK) {
+        char *const argv[] = { RESCUE_TERM, RESCUE_NMTUI, NULL };
+        launch_term("nmtui", argv, _("Network configuration (nmtui) is open. Exit it to return to Rescue."));
+        return;
+    }
     if (which == A_KEYMAP) {
         if (windowed()) {
             tell(0, "%s", _("In a Wayland window, change the keyboard layout in desktop settings; Rescue uses that window's keys."));
@@ -679,23 +706,8 @@ static void do_action(int which)
         }
     } else if (which == A_TERMINAL) {
         if (strcmp(state.state, "readwrite")) { tell(1, "%s", _("Target terminal requires explicitly enabled read/write repair.")); return; }
-        if (!windowed()) { textsel_clear(); pointer_release(); keys_release(); screen_release(); handed_screen = 1; }
-        pid_t pid = fork();
-        if (pid == 0) {
-            setpgid(0, 0);
-            char *const argv[] = { RESCUE_TERM, RESCUE_HELPER, "target-terminal", NULL };
-            if (own_keyboard) setenv("LOCACHY_KEYMAP_TABLE", RESCUE_KEYMAP, 1); else unsetenv("LOCACHY_KEYMAP_TABLE");
-            execv(RESCUE_TERM, argv); _exit(127);
-        }
-        if (pid < 0) {
-            if (handed_screen) { console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0; }
-            tell(1, _("Cannot start target terminal: %s"), strerror(errno)); return;
-        }
-        setpgid(pid, pid);
-        child = (struct child){ .pid = pid, .in = -1, .out = -1, .err = -1, .kind = HELPER_TERMINAL };
-        snprintf(child.command, sizeof child.command, "target-terminal");
-        tell(0, "%s", _("Target terminal is open. Exit it to return to Rescue."));
-        log_text(notice);
+        char *const argv[] = { RESCUE_TERM, RESCUE_HELPER, "target-terminal", NULL };
+        launch_term("target-terminal", argv, _("Target terminal is open. Exit it to return to Rescue."));
     }
 }
 __attribute__((format(printf, 2, 3)))

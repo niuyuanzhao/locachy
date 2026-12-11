@@ -35,6 +35,11 @@ static char fx_run_dir[1100];
 #define main orientation_main
 #include "../progs/orientation.c"
 #undef main
+/* Use the shared base/monitors.c reader against this test's fixture path. */
+#undef MONITOR_RUNTIME_CONF
+#define MONITOR_RUNTIME_CONF fx_runtime
+#include "../base/monitors.c"
+#undef MONITOR_RUNTIME_CONF
 
 static void mkdirs(const char *path)
 {
@@ -332,24 +337,69 @@ static void test_discovery_and_runtime_conf(void)
     /* Active policy (RC_CONF is compiled to fixture path; TABLET_STATE is fx_tablet). */
     write_text(RC_CONF, "auto_rotate=\"off\"\n");
     write_text(fx_tablet, "tablet=\"1\"\ncapable=\"1\"\n");
+    assert(orientation_policy() == ORIENT_OFF);
+    assert(orientation_should_clear_on_stop(ORIENT_OFF) == 0);
     assert(orientation_should_be_active() == 0);
 
     write_text(RC_CONF, "auto_rotate=\"on\"\n");
     write_text(fx_tablet, "tablet=\"0\"\ncapable=\"1\"\n");
+    assert(orientation_policy() == ORIENT_ON);
+    assert(orientation_should_clear_on_stop(ORIENT_ON) == 1);
     assert(orientation_should_be_active() == 1);
 
     write_text(RC_CONF, "auto_rotate=\"tablet\"\n");
     write_text(fx_tablet, "tablet=\"0\"\ncapable=\"1\"\n");
+    assert(orientation_policy() == ORIENT_TABLET);
+    assert(orientation_should_clear_on_stop(ORIENT_TABLET) == 1);
     assert(orientation_should_be_active() == 0);
 
     write_text(fx_tablet, "tablet=\"1\"\ncapable=\"1\"\n");
     assert(orientation_should_be_active() == 1);
 
-    /* Default (key absent) behaves as "tablet". */
+    /* Default (key absent) behaves as "off" (decoupled from tablet mode). */
     write_text(RC_CONF, "\n");
-    assert(orientation_should_be_active() == 1);
+    assert(orientation_policy() == ORIENT_OFF);
+    assert(orientation_should_clear_on_stop(ORIENT_OFF) == 0);
+    assert(orientation_should_be_active() == 0);
     unlink(fx_tablet);
     assert(orientation_should_be_active() == 0);
+
+    /* Rotation lock: turning auto_rotate="off" preserves the locked runtime transform,
+     * and monitor_runtime_transform() reads it back so re-enabling seeds the filter without flicker. */
+    assert(write_runtime_transform("DSI-1", 1) == 0);
+    assert(monitor_runtime_transform("DSI-1") == 1);
+    assert(monitor_runtime_transform("eDP-1") == 3);
+    assert(monitor_runtime_transform("HDMI-A-1") == -1);
+    assert(transform_to_orient(0) == ORIENT_NORMAL);
+    assert(transform_to_orient(1) == ORIENT_LEFT_UP);
+    assert(transform_to_orient(2) == ORIENT_BOTTOM_UP);
+    assert(transform_to_orient(3) == ORIENT_RIGHT_UP);
+    assert(transform_to_orient(-1) == ORIENT_UNDEFINED);
+
+    write_text(RC_CONF, "auto_rotate=\"off\"\n");
+    assert(orientation_policy() == ORIENT_OFF);
+    assert(orientation_should_clear_on_stop(orientation_policy()) == 0);
+    assert(monitor_runtime_transform("DSI-1") == 1);
+    /* Exiting tablet mode while policy is "tablet" DOES clear the runtime transform. */
+    write_text(RC_CONF, "auto_rotate=\"tablet\"\n");
+    assert(orientation_should_clear_on_stop(orientation_policy()) == 1);
+    assert(write_runtime_transform("DSI-1", -1) == 0);
+    assert(monitor_runtime_transform("DSI-1") == -1);
+
+    /* Parser edge cases via shared monitor_runtime_transform(): quoted, unquoted,
+     * trailing comments, malformed/unterminated quotes, and unknown values. */
+    write_text(fx_runtime,
+               "# comment\n"
+               "  DSI-1=\"180\" # trailing\n"
+               "eDP-1=270 # unquoted\n"
+               "DP-1=\"90\" trailing_junk\n"
+               "DP-2=\"unterminated\n"
+               "DP-3=\"bogus\"\n");
+    assert(monitor_runtime_transform("DSI-1") == 2);
+    assert(monitor_runtime_transform("eDP-1") == 3);
+    assert(monitor_runtime_transform("DP-1") == -1);
+    assert(monitor_runtime_transform("DP-2") == -1);
+    assert(monitor_runtime_transform("DP-3") == -1);
 
     puts("PASS accelerometer discovery, location/scale lookup, runtime conf writes and active policy");
 }

@@ -13,6 +13,7 @@ struct panel_snapshot {
     int tablet_capable, tablet_on;
     int osk_capable, osk_state; /* 0 = off, 1 = bar, 2 = full */
     int can_home, can_close;    /* tablet mode top-bar Home / Close buttons */
+    int can_cc, cc_open;        /* Control Center trigger button visibility & active state */
 };
 
 struct panel_layout {

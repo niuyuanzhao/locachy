@@ -3771,7 +3771,7 @@ static const struct setting_key {
     { "power_profile", SR(power_profile), .choices = "auto, power, balanced, performance", .dflt = "auto",
       .size = sizeof ((struct settings_read *)0)->power_profile },
     { "zram", SR(zram), .choices = "0, 1", .dflt = "1" },
-    { "tablet_disable_input", SR(tablet_disable_input), .choices = "off, tablet, on", .dflt = "tablet",
+    { "tablet_disable_input", SR(tablet_disable_input), .choices = "off, tablet, on", .dflt = "off",
       .size = sizeof ((struct settings_read *)0)->tablet_disable_input },
     { "tablet_ignore_lid", SR(tablet_ignore_lid), .choices = "0, 1", .dflt = "0" },
 };
@@ -3890,7 +3890,7 @@ static void read_settings(void)
     if (!auto_lock || lock_after <= 0) lock_due = 0;
     struct settings_read next = { .hibernate_after = hibernate_after, .lid_holdoff = 30,
                                   .battery_critical = 5, .zram = 1, .power_profile = "auto",
-                                  .tablet_disable_input = "tablet" };
+                                  .tablet_disable_input = "off" };
     int read = rc_read(setting, &next);
     if (read < 0 || next.failed) {
         say("init: cannot %s %s; services unchanged", read < 0 ? "read" : "allocate services for", RC_CONF);
@@ -3925,8 +3925,8 @@ static void read_settings(void)
     snprintf(mem_sleep, sizeof mem_sleep, "%s", next.mem_sleep);
     snprintf(power_profile, sizeof power_profile, "%s", next.power_profile[0] ? next.power_profile : "auto");
     login_skip = next.login_skip;
-    tablet.input_policy = strcmp(next.tablet_disable_input, "off") == 0 ? TABLET_INPUT_OFF :
-                          strcmp(next.tablet_disable_input, "on") == 0 ? TABLET_INPUT_ON : TABLET_INPUT_TABLET;
+    tablet.input_policy = strcmp(next.tablet_disable_input, "tablet") == 0 ? TABLET_INPUT_TABLET :
+                          strcmp(next.tablet_disable_input, "on") == 0 ? TABLET_INPUT_ON : TABLET_INPUT_OFF;
     tablet.ignore_lid = next.tablet_ignore_lid;
     input_match_parse(next.internal_input, &internal_inputs);
     keys_reload();

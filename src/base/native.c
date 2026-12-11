@@ -63,7 +63,9 @@ int base_native_validate(const struct base_native_program *p, const char *target
         if (ch < 32 || ch == 127) { errno = EINVAL; return 0; }
     }
     if (p->target == BASE_NATIVE_PAGE) {
-        static const char *const pages[] = { "network", "power", "devices", "date-time", "hardware" };
+        static const char *const pages[] = {
+            "network", "power", "devices", "date-time", "hardware", "control-center",
+        };
         for (size_t i = 0; i < sizeof pages / sizeof pages[0]; i++)
             if (!strcmp(target, pages[i])) return 1;
         errno = ENOENT;

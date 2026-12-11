@@ -105,49 +105,52 @@ def load_manifest(path=MANIFEST):
 
 def load_installed_db(db_path=LOCAL_DB):
     """(name -> deps, provides -> names, explicitly installed names) of the local pacman DB."""
-    packages, provides_map, explicit_set = {}, {}, set()
-    for name, rec in locachy_stack.local_db_records(db_path).items():
-        packages[name] = rec["depends"]
-        for p in [name, *rec["provides"]]:
-            provides_map.setdefault(p, []).append(name)
-        if rec["reason"] == "0":  # pacman omits %REASON% for an explicitly installed package
-            explicit_set.add(name)
-    return packages, provides_map, explicit_set
+    return locachy_stack.load_local_db_graph(db_path)
+
+
+def _closure_base_roots(leaves, packages):
+    """Manifest leaves plus active hardware/module roots installed in packages."""
+    roots = set(leaves)
+    if "libva" in packages:
+        roots |= {d for d in gpu_vaapi_drivers() if d in packages}
+    roots |= {d for d in module_gpu_packages(leaves) if d in packages}
+    roots |= {d for d in machine_module_packages(leaves) if d in packages}
+    return roots
+
+
+def closure_roots(leaves, packages):
+    """Root package set for transitive dependency closure (manifest leaves plus hardware/module/kernel-header roots)."""
+    roots = _closure_base_roots(leaves, packages)
+    if "dkms" in packages:
+        try:
+            header = selected_kernel() + "-headers"
+            if header in packages:
+                roots.add(header)
+        except (OSError, ValueError):
+            pass
+    return roots
+
+
+def _snapshot_keep_roots(installed_packages, extra_roots=()):
+    """Compute sorted keep_roots for transaction.snapshot() when MANIFEST exists, else None."""
+    if not os.path.isfile(MANIFEST):
+        return None
+    leaves = load_manifest(MANIFEST)
+    return sorted(closure_roots(leaves, installed_packages) | set(extra_roots))
 
 
 def compute_closure(leaves, packages, provides_map):
     """Computes the full transitive dependency closure (KEEP set)."""
-    leaf_set = set(leaves)
-    if "libva" in packages:
-        leaf_set |= {d for d in gpu_vaapi_drivers() if d in packages}
-    leaf_set |= {d for d in module_gpu_packages(leaves) if d in packages}
-    leaf_set |= {d for d in machine_module_packages(leaves) if d in packages}
-    visited = set()
-    stack = [pkg for pkg in leaf_set if pkg in packages]
-
-    while stack:
-        curr = stack.pop()
-        if curr in visited or curr not in packages:
-            continue
-        visited.add(curr)
-        deps = list(packages.get(curr, []))
-        if curr == "dkms":
-            try:
-                header = selected_kernel() + "-headers"
-                if header in packages:
-                    deps.append(header)
-            except (OSError, ValueError):
-                pass
-        for dep in deps:
-            if dep in packages:
-                real_dep = dep
-            else:
-                provs = provides_map.get(dep, [])
-                chosen = [p for p in provs if p in leaf_set or p in visited]
-                real_dep = chosen[0] if chosen else (sorted(provs)[0] if provs else None)
-            if real_dep and real_dep in packages and real_dep not in visited:
-                stack.append(real_dep)
-
+    roots = _closure_base_roots(leaves, packages)
+    extra_deps = None
+    if "dkms" in packages:
+        try:
+            header = selected_kernel() + "-headers"
+            if header in packages:
+                extra_deps = {"dkms": (header,)}
+        except (OSError, ValueError):
+            pass
+    visited = locachy_stack.transitive_closure(roots, packages, provides_map, extra_deps=extra_deps)
     sel_installed = (set(leaves) & set(packages.keys()))
     dep_closure = visited - sel_installed
     return sel_installed, dep_closure, visited
@@ -574,22 +577,6 @@ def cmd_sync(first_install=False, install=True):
         return 1
     if first_install and not settle_tracked(tracked):
         return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
-    recipes = local_recipes(build=False) if install else {}
-    dirty = [(n, r) for n, r in (local_rebuilds(recipes, local_packages(LOCAL_DB)) if install and local_names(recipes) else [])
-             if n not in tracked]
-    baselines = baseline_recipes() if dirty else {}
-    for name, reason in dirty:
-        print(f"===> Rebuilding local package {name}: {reason}")
-        if name in baselines and not _prepare_git_recipe(name, baselines[name]):
-            return 1
-        if name not in recipes and name not in baselines:
-            print(f"locachy-pkg: local recipe for {name} is missing", file=sys.stderr)
-            return 1
-        _LAST_RUN_RC = 1
-        if not run([BUILD_TOOL, "-i", "-r", "--local", name]):
-            return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
-    if dirty:
-        packages, provides_map, explicit_set = load_installed_db()
     # 2. Recompute closure & 3. Synchronize explicit / dependency install reasons
     sel_ins, dep_closure, keep = compute_closure(leaves, packages, provides_map)
     unmanaged = sorted(set(packages) - keep)
@@ -618,6 +605,22 @@ def cmd_sync(first_install=False, install=True):
         print(f"  Pruning orphan: {' '.join(orphans)}")
         if not run_pacman(["pacman", "-Rns", "--noconfirm", *orphans], quiet=True):
             return 1
+    # Rebuild non-tracked dirty local packages AFTER unmanaged/orphan packages are purged
+    # so they can never auto-detect or link against drift libraries about to be removed.
+    recipes = local_recipes(build=False) if install else {}
+    dirty = [(n, r) for n, r in (local_rebuilds(recipes, local_packages(LOCAL_DB)) if install and local_names(recipes) else [])
+             if n not in tracked]
+    baselines = baseline_recipes() if dirty else {}
+    for name, reason in dirty:
+        print(f"===> Rebuilding local package {name}: {reason}")
+        if name in baselines and not _prepare_git_recipe(name, baselines[name]):
+            return 1
+        if name not in recipes and name not in baselines:
+            print(f"locachy-pkg: local recipe for {name} is missing", file=sys.stderr)
+            return 1
+        _LAST_RUN_RC = 1
+        if not run([BUILD_TOOL, "-i", "-r", "--local", name]):
+            return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
     if first_install and not settle_tracked(tracked):
         return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
     if waiting := ([] if first_install else dirty_tracked(tracked)):
@@ -1864,10 +1867,15 @@ def plan(check_source=True, apps_commit=None):
                             entry["candidate"] = git_candidates[name]
                             prepared_locks[name] = git_locks[name]
                         prepared_recipes[name] = entry
+            snap_kwargs = {
+                "test_source": SRC, "missing": declared,
+                "aur": aur_snapshot_entries(host_aur_blocking, host, aur, aur_blockers),
+            }
+            if (keep_roots := _snapshot_keep_roots(host)) is not None:
+                snap_kwargs["keep_roots"] = keep_roots
             prepared = transaction.snapshot(LOCAL_RECORDS, os.path.join(MERGED_DB, "sync"), PACMAN_CONFIG,
                                             transaction_host_hash(), prepared_recipes, prepared_locks,
-                                            test_source=SRC, missing=declared,
-                                            aur=aur_snapshot_entries(host_aur_blocking, host, aur, aur_blockers))
+                                            **snap_kwargs)
         host_changes = any(r[0] == "host" for r in rows)
         for n in sorted(local_rebuildable & host.keys()):
             reason = local_rebuild_reason(n, recipes[n], host[n], recipes) if n in recipes else \
@@ -2031,6 +2039,8 @@ def install_tracked(missing):
     kwargs = {"test_source": SRC}
     if prepared_aur:
         kwargs["aur"] = prepared_aur
+    if (keep_roots := _snapshot_keep_roots(selected, missing)) is not None:
+        kwargs["keep_roots"] = keep_roots
     reference = transaction.snapshot(LOCAL_RECORDS, os.path.join(MERGED_DB, "sync"), PACMAN_CONFIG,
                                      transaction_host_hash(), candidates, pins, **kwargs)
     return install_prepared_host(reference, baselines)
@@ -2302,9 +2312,14 @@ def on_host_root():
         return False
 
 
+def _on_host_or_rescue_target():
+    """True on the booted host root or inside an explicit Rescue chroot target."""
+    return on_host_root() or os.environ.get("LOCACHY_RESCUE_TARGET") == "1"
+
+
 def rebuild_locachy(force=False):
     """LOCachy's programs (make.sh --boot) built again against the host as it is now."""
-    if not on_host_root():
+    if not _on_host_or_rescue_target():
         print("locachy-pkg: not the host's root; LOCachy's programs left as they are", flush=True)
         return True
     if not force and lsys.read_text_or(BUILT_HOST_FILE) == host_hash() and not os.path.exists(SOURCE_UNBUILT_FILE):
@@ -2330,7 +2345,7 @@ def rebuild_locachy(force=False):
 
 def refresh_cdi(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
     """Regenerate each GPU's CDI spec atomically using gpu-drivers.json's cdi_refresh."""
-    if not on_host_root():
+    if not _on_host_or_rescue_target():
         print("locachy-pkg: not the host's root; CDI specs left as they are", flush=True)
         return True
     table = gpu_driver_table()

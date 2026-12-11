@@ -928,9 +928,10 @@ do_stop() {
             wait_event "$cg" frozen 0 || true
             vm_continue "$qmp_sock" "$APP_RUNTIME/$name/vm-paused" ||
                 printf 'locachy-app: %s: QMP cont failed before shutdown\n' "$name" >&2
-            # Up to 45 seconds for the guest to flush disks and shut down.
+            # Up to 25 seconds for the guest to flush disks and shut down, then
+            # QMP quit so a VM stuck in firmware (ignoring ACPI) exits cleanly.
             if [ -S "$qmp_sock" ]; then
-                vm_tool qmp-shutdown "$qmp_sock" --wait 45 --timeout 5 2>/dev/null || true
+                vm_tool qmp-shutdown "$qmp_sock" --wait 25 --timeout 5 --quit-after 2>/dev/null || true
                 wait_event "$cg" populated 0 20 || true
             fi
         elif [ -x /usr/local/lib/locachy/labwc-control ] && [ -S "$RUNTIME_DIR/locachy-control.sock" ] &&
@@ -940,7 +941,7 @@ do_stop() {
         if is_running "$name"; then
             request_term "$name"
             if [ "$vm" = 1 ]; then
-                wait_event "$cg" populated 0 300 || true
+                wait_event "$cg" populated 0 50 || true
             else
                 wait_event "$cg" populated 0 || true
             fi

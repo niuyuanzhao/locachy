@@ -18,13 +18,15 @@ out=${1:?usage: test-touchpad-clicks.sh NEW_OUTPUT_DIRECTORY}
 grep -q '^    <device>$' "$src/link/labwc-rc.xml" &&
     grep -q '^    <device category="touchpad">$' "$src/link/labwc-rc.xml" &&
     grep -q '^      <tap>yes</tap>$' "$src/link/labwc-rc.xml" &&
+    grep -q '^      <tapAndDrag></tapAndDrag>$' "$src/link/labwc-rc.xml" &&
+    grep -q '^      <dragLock></dragLock>$' "$src/link/labwc-rc.xml" &&
     grep -q '^      <clickMethod></clickMethod>$' "$src/link/labwc-rc.xml" &&
     grep -q '^      <scrollButton></scrollButton>$' "$src/link/labwc-rc.xml" ||
     { echo 'FAIL labwc-rc.xml lacks the device profiles or input lines settings writes'; exit 1; }
-[ "$(grep -c '<tap>\|<clickMethod>\|<scrollButton>' "$src/link/labwc-rc.xml")" = 3 ] &&
+[ "$(grep -c '<tap>\|<tapAndDrag>\|<dragLock>\|<clickMethod>\|<scrollButton>' "$src/link/labwc-rc.xml")" = 5 ] &&
     [ "$(grep -c '^      <scrollMethod></scrollMethod>$' "$src/link/labwc-rc.xml")" = 2 ] ||
-    { echo 'FAIL labwc-rc.xml has unexpected tap, clickMethod, scrollMethod or scrollButton counts'; exit 1; }
-echo 'source text (not behaviour) OK: labwc-rc.xml has default and touchpad profiles with tap, clickMethod, scrollMethod and scrollButton placeholders'
+    { echo 'FAIL labwc-rc.xml has unexpected tap, tapAndDrag, dragLock, clickMethod, scrollMethod or scrollButton counts'; exit 1; }
+echo 'source text (not behaviour) OK: labwc-rc.xml has default and touchpad profiles with tap, tapAndDrag, dragLock, clickMethod, scrollMethod and scrollButton placeholders'
 # labwc reads the acceleration as pointerSpeed (src/config/rcxml.c) and
 # ignores unknown elements silently.
 [ "$(grep -c '^      <pointerSpeed>0\.4</pointerSpeed>$' "$src/link/labwc-rc.xml")" = 2 ] &&

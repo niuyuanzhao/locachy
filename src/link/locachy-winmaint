@@ -1190,8 +1190,17 @@ for %%s in (locachy-win-shutdown locachy-storage locachy-return locachy-register
 exit /b %errorlevel%
 """
 
-REGISTER_PS1 = r"""# Install the machine startup task and the synchronous Local Group Policy shutdown hook.
+REGISTER_PS1 = r"""# Install the machine startup task, the Return to LOCachy shortcuts, and (when
+# Local Group Policy is available) the synchronous shutdown storage hook.
 $ErrorActionPreference = 'Stop'
+$logPath = Join-Path $env:SystemRoot 'Temp\locachy-winmaint.log'
+function Write-LOCachyRegisterLog([string]$msg) {
+    try {
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        Add-Content -LiteralPath $logPath -Value "$stamp [register] $msg" -Encoding ASCII
+    } catch {}
+}
+
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $repair = Join-Path $PSScriptRoot 'locachy-win-shutdown.ps1'
 $argsForRepair = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $repair + '"'
@@ -1206,6 +1215,11 @@ Register-ScheduledTask -TaskName 'LOCachyStorageBoot' -Action $taskAction -Setti
 if (Get-ScheduledTask -TaskName 'LOCachyKeepBootOrder' -ErrorAction SilentlyContinue) {
     Unregister-ScheduledTask -TaskName 'LOCachyKeepBootOrder' -Confirm:$false
 }
+
+# Install the Return to LOCachy shortcuts before touching Local Group Policy so
+# Windows Home (without Local Group Policy) or a transient policy refresh error never skips them.
+& $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'locachy-return.ps1') -InstallShortcut
+if ($LASTEXITCODE -ne 0) { throw 'Could not install the Return to LOCachy shortcuts.' }
 
 # Add only our entries to the machine scripts policy and bump the machine half of GPT's version.
 function Get-IniSection([string]$path, [string]$section) {
@@ -1235,68 +1249,81 @@ function Write-IniSection($path, $section, $ini, $encoding) {
     [IO.File]::WriteAllLines($path, [string[]]$lines, $encoding)
 }
 
-$policy = Join-Path $env:SystemRoot 'System32\GroupPolicy'
-$scriptsDir = Join-Path $policy 'Machine\Scripts'
-$shutdownDir = Join-Path $scriptsDir 'Shutdown'
-[IO.Directory]::CreateDirectory($shutdownDir) | Out-Null
-$launcher = Join-Path $shutdownDir 'locachy-shutdown.cmd'
-[IO.File]::WriteAllLines($launcher, [string[]]@(
-    '@echo off',
-    '"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%SystemRoot%\System32\LOCachy\locachy-storage.ps1"',
-    'exit /b %errorlevel%'
-), [Text.Encoding]::ASCII)
-$scriptsPath = Join-Path $scriptsDir 'scripts.ini'
-$scripts = Get-IniSection $scriptsPath 'Shutdown'
-$slot = 0
-$installed = $false
-foreach ($line in $scripts.Body) {
-    if ($line -match '^(\d+)CmdLine=(.*)$') {
-        $slot = [Math]::Max($slot, 1 + [int]$Matches[1])
-        if ($Matches[2] -eq $launcher -and $scripts.Body.Contains(($Matches[1] + 'Parameters='))) {
-            $installed = $true
+try {
+    $policy = Join-Path $env:SystemRoot 'System32\GroupPolicy'
+    $scriptsDir = Join-Path $policy 'Machine\Scripts'
+    $shutdownDir = Join-Path $scriptsDir 'Shutdown'
+    [IO.Directory]::CreateDirectory($shutdownDir) | Out-Null
+    $launcher = Join-Path $shutdownDir 'locachy-shutdown.cmd'
+    [IO.File]::WriteAllLines($launcher, [string[]]@(
+        '@echo off',
+        '"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%SystemRoot%\System32\LOCachy\locachy-storage.ps1"',
+        'exit /b %errorlevel%'
+    ), [Text.Encoding]::ASCII)
+    $scriptsPath = Join-Path $scriptsDir 'scripts.ini'
+    $scripts = Get-IniSection $scriptsPath 'Shutdown'
+    $slot = 0
+    $installed = $false
+    foreach ($line in $scripts.Body) {
+        if ($line -match '^(\d+)CmdLine=(.*)$') {
+            $slot = [Math]::Max($slot, 1 + [int]$Matches[1])
+            if ($Matches[2] -eq $launcher -and $scripts.Body.Contains(($Matches[1] + 'Parameters='))) {
+                $installed = $true
+            }
         }
     }
-}
-if (-not $installed) {
-    $scripts.Body.Add("${slot}CmdLine=$launcher")
-    $scripts.Body.Add("${slot}Parameters=")
-    Write-IniSection $scriptsPath 'Shutdown' $scripts ([Text.Encoding]::Unicode)
-}
-
-$gptPath = Join-Path $policy 'gpt.ini'
-$gpt = Get-IniSection $gptPath 'General'
-$extension = '[{42B5FAAE-6536-11D2-AE5A-0000F87571E3}{40B6664F-4972-11D1-A7CA-0000F87571E3}]'
-$extensionKey = 'gPCMachineExtensionNames='
-$version = [int64]0
-$extensions = ''
-for ($i = $gpt.Body.Count - 1; $i -ge 0; $i--) {
-    $line = $gpt.Body[$i]
-    if ($line -match '^Version=(\d+)$') {
-        $version = [int64]$Matches[1]
-        $gpt.Body.RemoveAt($i)
-    } elseif ($line.StartsWith($extensionKey, [StringComparison]::OrdinalIgnoreCase)) {
-        $extensions = $line.Substring($extensionKey.Length)
-        $gpt.Body.RemoveAt($i)
+    if (-not $installed) {
+        $scripts.Body.Add("${slot}CmdLine=$launcher")
+        $scripts.Body.Add("${slot}Parameters=")
+        Write-IniSection $scriptsPath 'Shutdown' $scripts ([Text.Encoding]::Unicode)
     }
-}
-if ($extensions.IndexOf($extension, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
-    $groups = [regex]::Matches($extensions, '\[[^\[\]]+\]') | ForEach-Object { $_.Value }
-    $extensions = (@($groups) + $extension | Sort-Object) -join ''
-}
-if (-not ($gpt.Body -match '^gPCFunctionalityVersion=')) {
-    $gpt.Body.Add('gPCFunctionalityVersion=2')
-}
-$gpt.Body.Add($extensionKey + $extensions)
-$machineVersion = ($version + 1L) -band 65535
-if ($machineVersion -eq 0) { $machineVersion = 1 }
-$gpt.Body.Add('Version=' + (($version -band 4294901760L) + $machineVersion))
-Write-IniSection $gptPath 'General' $gpt ([Text.Encoding]::ASCII)
-& (Join-Path $env:SystemRoot 'System32\gpupdate.exe') /target:computer /force /wait:60
-if ($LASTEXITCODE -ne 0) { throw 'Could not refresh local computer policy.' }
 
-# First-logon setup and the public desktop shortcut go through the same scripts as later use.
-& $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'locachy-return.ps1') -InstallShortcut
-if ($LASTEXITCODE -ne 0) { throw 'Could not install the Return to LOCachy shortcut.' }
+    $gptPath = Join-Path $policy 'gpt.ini'
+    $gpt = Get-IniSection $gptPath 'General'
+    $extension = '[{42B5FAAE-6536-11D2-AE5A-0000F87571E3}{40B6664F-4972-11D1-A7CA-0000F87571E3}]'
+    $extensionKey = 'gPCMachineExtensionNames='
+    $version = [int64]0
+    $extensions = ''
+    for ($i = $gpt.Body.Count - 1; $i -ge 0; $i--) {
+        $line = $gpt.Body[$i]
+        if ($line -match '^Version=(\d+)$') {
+            $version = [int64]$Matches[1]
+            $gpt.Body.RemoveAt($i)
+        } elseif ($line.StartsWith($extensionKey, [StringComparison]::OrdinalIgnoreCase)) {
+            $extensions = $line.Substring($extensionKey.Length)
+            $gpt.Body.RemoveAt($i)
+        }
+    }
+    if ($extensions.IndexOf($extension, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        $groups = [regex]::Matches($extensions, '\[[^\[\]]+\]') | ForEach-Object { $_.Value }
+        $extensions = (@($groups) + $extension | Sort-Object) -join ''
+    }
+    if (-not ($gpt.Body -match '^gPCFunctionalityVersion=')) {
+        $gpt.Body.Add('gPCFunctionalityVersion=2')
+    }
+    $gpt.Body.Add($extensionKey + $extensions)
+    $machineVersion = ($version + 1L) -band 65535
+    if ($machineVersion -eq 0) { $machineVersion = 1 }
+    $gpt.Body.Add('Version=' + (($version -band 4294901760L) + $machineVersion))
+    Write-IniSection $gptPath 'General' $gpt ([Text.Encoding]::ASCII)
+
+    $gpupdate = Join-Path $env:SystemRoot 'System32\gpupdate.exe'
+    if (Test-Path -LiteralPath $gpupdate) {
+        $ErrorActionPreference = 'Continue'
+        & $gpupdate /target:computer /force /wait:60
+        $gpRc = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($gpRc -ne 0) {
+            Write-LOCachyRegisterLog "gpupdate.exe failed (exit $gpRc); continuing without policy refresh"
+        }
+    } else {
+        Write-LOCachyRegisterLog 'gpupdate.exe not found (Windows Home or Local Group Policy unavailable); skipping policy refresh'
+    }
+} catch {
+    Write-LOCachyRegisterLog "local computer policy setup skipped: $($_.Exception.Message)"
+}
+
+# Run the initial boot-order and storage guard once after registration.
 & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $repair
 exit $LASTEXITCODE
 """
@@ -1430,10 +1457,10 @@ $storage = Join-Path $PSScriptRoot 'locachy-storage.ps1'
 if (Test-Path $storage) { try { & $storage } catch { Write-LOCachyLog "storage guard error: $($_.Exception.Message)" } }
 """.replace("@@FIRMWARE_PS_FUNCTIONS@@", FIRMWARE_PS_FUNCTIONS)
 
-# The all-users desktop's "Return to LOCachy": LOCachy first in the firmware boot order again
-# (bcdedit /set {fwbootmgr} displayorder ID /addfirst), the guard re-armed (the Windows-first
-# entry leaves the display order), and a restart offered. It elevates itself (UAC).
-# The script ran in a Windows 11 VM; physical firmware behavior is separate (WINMAINT.md).
+# The all-users desktop and Start Menu "Return to LOCachy" shortcuts: LOCachy first in the
+# firmware boot order again (bcdedit /set {fwbootmgr} displayorder ID /addfirst), the guard
+# re-armed (the Windows-first entry leaves the display order), and a restart offered. Elevates
+# itself (UAC). Ran in a Windows 11 VM; physical firmware behavior is separate (WINMAINT.md).
 RETURN_PS1 = r"""# Return to LOCachy: LOCachy starts first again (the end of locachy-winmaint's
 # Windows-first mode), the boot order guard is re-armed, and a restart is offered.
 param([switch]$InstallShortcut)
@@ -1441,12 +1468,23 @@ $ErrorActionPreference = 'Continue'
 $self = $PSCommandPath
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if ($InstallShortcut) {
+    $ErrorActionPreference = 'Stop'
     $shell = New-Object -ComObject WScript.Shell
-    $link = $shell.CreateShortcut((Join-Path $env:PUBLIC 'Desktop\Return to LOCachy.lnk'))
-    $link.TargetPath = $powershell
-    $link.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$self`""
-    $link.Description = 'Start LOCachy first again'
-    $link.Save()
+    $targets = @(
+        (Join-Path $env:PUBLIC 'Desktop\Return to LOCachy.lnk'),
+        (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Return to LOCachy.lnk')
+    )
+    foreach ($shortcutPath in $targets) {
+        $parent = Split-Path -Parent $shortcutPath
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            [IO.Directory]::CreateDirectory($parent) | Out-Null
+        }
+        $link = $shell.CreateShortcut($shortcutPath)
+        $link.TargetPath = $powershell
+        $link.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$self`""
+        $link.Description = 'Start LOCachy first again'
+        $link.Save()
+    }
     exit 0
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -1463,6 +1501,7 @@ if (-not $fw.LOCachy) {
     Read-Host 'Press Enter to close' | Out-Null
     exit 1
 }
+$alreadyFirst = ($fw.Order.Count -gt 0 -and $fw.Order[0] -eq $fw.LOCachy -and -not (Test-LOCachyWindowsFirst $fw))
 bcdedit /set '{fwbootmgr}' displayorder $fw.LOCachy /addfirst
 if ($LASTEXITCODE -ne 0) {
     Write-Host 'bcdedit could not put LOCachy first; nothing else was changed.'
@@ -1471,12 +1510,18 @@ if ($LASTEXITCODE -ne 0) {
 }
 # Re-arm the guard: with the Windows-first entry out of the display order the shutdown
 # guard keeps LOCachy first again; it runs once now.
-foreach ($id in $fw.WinFirst) {
-    bcdedit /set '{fwbootmgr}' displayorder $id /remove | Out-Null
+foreach ($id in @($fw.WinFirst)) {
+    if ($id) {
+        bcdedit /set '{fwbootmgr}' displayorder $id /remove | Out-Null
+    }
 }
 $guard = Join-Path $PSScriptRoot 'locachy-win-shutdown.ps1'
 if (Test-Path $guard) { & $powershell -NoProfile -ExecutionPolicy Bypass -File $guard }
-Write-Host 'LOCachy starts first again.'
+if ($alreadyFirst) {
+    Write-Host 'LOCachy is already first in the firmware boot order.'
+} else {
+    Write-Host 'LOCachy starts first again.'
+}
 $answer = Read-Host 'Restart now? [y/N]'
 if ($answer -match '^\s*(y|yes)\s*$') {
     shutdown.exe /r /t 0

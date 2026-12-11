@@ -255,5 +255,7 @@ void screen_osk_set(int state); /* 0 = hidden, 1 = bar, 2 = full */
 void screen_osk_toggle(void);
 int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y);
 int screen_osk_tick_ms(void);
+int screen_cc_key(int key);
+int screen_cc_open(void);
 
 #endif

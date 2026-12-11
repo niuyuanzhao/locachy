@@ -15,9 +15,9 @@ On hardware with a `SW_TABLET_MODE` switch (for example, a 360° hinge or a
 swivel sensor), tablet mode follows that switch automatically. On any capable
 machine, tablet mode can also be switched by hand:
 
-- **Top bar:** while `capable="1"`, the status bar shows a **Tablet** block
-  (`on` / `off`). Clicking or tapping it sends a `"tablet" "toggle"` request
-  through `locachy-seat` to process 1.
+- **Control Center:** open **Ctrl** at the far right of the top bar (in both
+  the shared Wayland desktop and direct KMS programs) and tap **Tablet** to
+  toggle tablet mode without leaving the current screen.
 - **Shortcut (`key_tablet`):** configurable under **Settings → Appearance &
   Apps → Shortcuts → Tablet mode key** (empty by default). Pressing the bound
   key toggles tablet mode from direct programs, process 1, or the shared
@@ -27,36 +27,43 @@ machine, tablet mode can also be switched by hand:
   `labwc-control` on the shared display. When `capable="0"`, the row states that the
   machine has no tablet mode instead of offering a switch.
 
-## Automatic rotation (`auto_rotate`)
+## Automatic rotation and rotation lock (`auto_rotate`)
 
 The orientation service (`/usr/local/lib/locachy/orientation`, started via
 `service_orientation` in `/etc/locachy/rc.conf`) reads the IIO accelerometer
 and writes the resolved run-time orientation of the built-in screen to
 `/run/locachy/monitor-runtime` (`CONNECTOR="normal"|"90"|"180"|"270"`).
 
-**Settings → Input & Output → Tablet Mode → Automatic rotation** sets
-`auto_rotate` in `/etc/locachy/rc.conf`:
+Automatic rotation is independent of tablet mode by default and can be toggled
+at any time from **Control Center** (**Rotate on** / **Rotate lock**) or
+configured under **Settings → Input & Output → Tablet Mode → Automatic
+rotation** (`auto_rotate` in `/etc/locachy/rc.conf`):
 
 | Setting | `rc.conf` | Behaviour |
 | --- | --- | --- |
-| Off | `off` | Never rotate automatically. |
-| In tablet mode (default) | `tablet` | Rotate the built-in screen with the accelerometer while tablet mode is on. |
+| Off (locked) (default) | `off` | Stop automatic rotation and keep the screen locked at its current orientation. |
+| In tablet mode | `tablet` | Rotate the built-in screen with the accelerometer while tablet mode is on, returning to default upright when leaving tablet mode. |
 | Always | `on` | Rotate the built-in screen with the accelerometer regardless of tablet mode. |
 
 A rotation chosen explicitly under **Settings → Input & Output → Display &
 Monitor** (`transform=` in `monitor-profiles.conf` or `monitors.conf`) always
 stays fixed at that chosen angle. Leave the screen's Rotation row on
-**Automatic** for automatic rotation to apply; see `MONITORS.md`.
+**Automatic** for automatic rotation to apply (selecting **Automatic** while
+`auto_rotate="off"` also clears any locked run-time rotation); see
+`MONITORS.md`.
 
 ## Built-in keyboard and touchpad (`tablet_disable_input`, `internal_input`)
 
-**Settings → Input & Output → Tablet Mode → Built-in keyboard and touchpad**
-sets `tablet_disable_input` in `/etc/locachy/rc.conf`:
+Built-in keyboard and touchpad suppression is independent of tablet mode by
+default and can be toggled at any time from **Control Center** (**Kbd/Pad on** /
+**Kbd/Pad off**) or configured under **Settings → Input & Output → Tablet Mode
+→ Built-in keyboard and touchpad** (`tablet_disable_input` in
+`/etc/locachy/rc.conf`):
 
 | Setting | `rc.conf` | Behaviour |
 | --- | --- | --- |
-| Stay on | `off` | Keep the built-in keyboard and touchpad active in tablet mode. |
-| Off in tablet mode (default) | `tablet` | Disable the built-in keyboard and touchpad while tablet mode is on. |
+| Stay on (default) | `off` | Keep the built-in keyboard and touchpad active even in tablet mode. |
+| Off in tablet mode | `tablet` | Disable the built-in keyboard and touchpad while tablet mode is on. |
 | Always off | `on` | Keep the built-in keyboard and touchpad disabled at all times. |
 
 Which input devices count as built in comes from the machine profile's
@@ -118,7 +125,7 @@ capped at 65% of the screen height (25% for the collapsed single-row bar).
 - Tapping `×` or receiving a `text-input-v3` `deactivate` event hides the
   keyboard completely (`0 px`).
 - One tap on `Kbd` in the collapsed bar—or on the keyboard toggle in the top
-  bar—re-expands the full keyboard at any time.
+  bar or Control Center—re-expands the full keyboard at any time.
 
 ### Keys, layers, modifiers and IME
 
@@ -146,36 +153,52 @@ capped at 65% of the screen height (25% for the collapsed single-row bar).
   lock screen) share the same layout, modifier model and Rime candidate strip
   so passphrases and prompts remain usable without a physical keyboard.
 
-## Tablet-mode navigation (Home, Close and Overview)
+## Tablet-mode and narrow-screen navigation (two-row top bar, Home, Close and Overview)
 
-While tablet mode is active, returning home, closing apps and switching windows
-all work with a single finger and no physical keyboard:
+In tablet mode—or on any narrow/portrait screen below 900 logical pixels wide—
+returning home, switching windows and closing apps all work with a single finger
+and no physical keyboard:
 
+- **Two-row top bar (`locachy-bar`):** on the shared Wayland desktop, the top
+  bar expands to two equal 1.5-row strips (updating `exclusive_zone`
+  automatically). Row 1 holds `LOCachy`, tablet **Home** and **Close** buttons,
+  status readouts, **Kbd** and the far-right **Ctrl** Control Center button.
+  Row 2 is a dedicated full-width window taskbar with a pinned **Overview**
+  button on the right, so window buttons stay large and tappable instead of
+  being squeezed between status blocks.
 - **Top-bar Home and Close buttons:** in both the shared desktop and direct
   framebuffer programs (except Home itself and the lock screen), the top bar
   shows direct **Home** and **Close** buttons next to `LOCachy`. Tapping
   **Home** returns immediately to Home; tapping **Close** closes the focused
   Wayland window or sends the standard quit action (`Ctrl+Q`, prompting first
-  if work would be lost) to the active direct program. On narrow portrait
-  screens in tablet mode, the top bar prioritizes **Volume**, **Tablet** and
-  **Kbd** over optional telemetry blocks so essential touch controls remain
-  reachable.
+  if work would be lost) to the active direct program.
 - **Touchscreen gestures (`lisgd`):** three-finger swipe up opens window
   **Overview** (where every window shows a touch close button and supports
   drag-down-to-close), three-finger swipe down closes Overview, and four-finger
   swipe up jumps directly to **Home**.
 
-## Top-bar quick control panel
+## Shared Control Center (`control_center_items`)
 
-Clicking or tapping the volume block on the top bar opens a quick control panel
-designed for touch and pointer use:
+A single shared Control Center (`base/control-center.c`) is available in **both**
+the shared Wayland top bar and direct KMS framebuffer programs (never on the
+lock screen):
 
-- **Immediate touch sliders:** drag or tap the **Volume** (with one-tap mute)
-  and **Brightness** sliders directly without opening a separate mixer.
-- **Quick toggles:** switch **Tablet mode**, toggle the **On-screen keyboard**,
-  toggle **Bluetooth** power, connect or disconnect paired Bluetooth devices,
-  **Lock** the screen, or jump straight to **Home**.
-- **Full tools:** direct buttons open **Overview** (switch or close windows),
-  `wiremix` (audio mixer), `bluetui` (Bluetooth manager), `nmtui` (network
-  connections) and **Settings**.
+- **Enter and exit:** tap or click **Ctrl** at the top-right corner of the top
+  bar (or the Volume status block) to open the Control Center; tap **Ctrl**
+  again, tap **X** in the panel header, tap outside the panel, or press `Esc`
+  to close it.
+- **Configurable items (`control_center_items`):** tap **Edit** in the Control
+  Center header—or open **Settings → Appearance & Apps → Control Center →
+  Control center items**—to choose which sliders, toggles and shortcuts appear
+  in one form. Items whose hardware or context is absent hide automatically;
+  `"none"` hides every control while keeping **Edit** and **X** reachable.
+- **Default controls:**
+  - **Sliders:** `volume` (with one-tap mute) and `brightness`.
+  - **Independent toggles:** `rotate` (Auto-rotate / Rotation lock), `input`
+    (Built-in keyboard and touchpad), `tablet` (Tablet mode), `osk` (On-screen
+    keyboard), and `bt` (Bluetooth power plus paired device quick
+    connect/disconnect).
+  - **Actions and tools:** `lock`, `home`, `overview` (shared desktop),
+    `mixer` (`wiremix`), `bt` (`bluetui`), `net` (Network settings) and
+    `settings`.
 

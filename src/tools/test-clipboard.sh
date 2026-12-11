@@ -131,6 +131,25 @@ exec unshare --mount --propagation private --pid --fork --kill-child --mount-pro
     wait "$source" 2>/dev/null || true
     echo "PASS a non-responsive source times out; local interface remains usable"
 
+    printf "case mime 中文\n" | clip set
+    sync_clip
+    timeout 4 "$out/client" read "text/plain;charset=UTF-8" >"$out/case-upper"
+    grep -qx "case mime 中文" "$out/case-upper"
+    source --offer "text/plain;charset=UTF-8" upper
+    sync_clip
+    wait "$source"
+    timeout 4 "$out/client" read "text/plain;charset=utf-8" >"$out/case-lower"
+    grep -q "upper 中文 🌍" "$out/case-lower"
+    echo "PASS MIME requests match case-insensitively in both directions"
+
+    source deferred
+    for _ in $(seq 1 80); do kill -0 "$source" 2>/dev/null || break; sleep 0.05; done
+    ! kill -0 "$source" 2>/dev/null
+    wait "$source"
+    clip get | grep -q "deferred 中文 🌍"
+    timeout 4 "$out/client" read "text/plain;charset=utf-8" | grep -q "deferred 中文 🌍"
+    echo "PASS deferred regular takeover preserves content after source exit without sync"
+
     kill -TERM "$daemon"
     wait "$daemon"
     kill -TERM "$comp"

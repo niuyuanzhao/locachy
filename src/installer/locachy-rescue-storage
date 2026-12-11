@@ -27,6 +27,8 @@ import locachy_config  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 RUNTIME = Path("/run/locachy-rescue")
+UPSTREAM_RESOLV = "/run/systemd/resolve/resolv.conf"
+ETC_RESOLV = "/etc/resolv.conf"
 ENV = {"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C", "HOME": "/root"}
 LSBLK = ["lsblk", "--json", "--bytes", "--paths", "--tree", "--output",
          "NAME,PATH,PKNAME,TYPE,SIZE,MODEL,TRAN,RO,FSTYPE,LABEL,UUID,PARTUUID,MAJ:MIN,MOUNTPOINTS"]
@@ -594,6 +596,57 @@ def read_key():
     return key
 
 
+def exec_target_terminal(target, term_env):
+    live_resolv = None
+    try:
+        if stat.S_ISREG(os.stat(UPSTREAM_RESOLV).st_mode):
+            with open(UPSTREAM_RESOLV, "r", encoding="utf-8", errors="ignore") as f:
+                if any(len(p) >= 2 and p[0] == "nameserver" for p in (line.split() for line in f)):
+                    live_resolv = UPSTREAM_RESOLV
+    except OSError:
+        pass
+    if not live_resolv:
+        try:
+            if stat.S_ISREG(os.stat(ETC_RESOLV).st_mode):
+                with open(ETC_RESOLV, "rb"):
+                    live_resolv = ETC_RESOLV
+        except OSError:
+            pass
+    binds = []
+    if live_resolv:
+        if live_resolv != ETC_RESOLV and os.path.isfile(ETC_RESOLV):
+            binds.append(ETC_RESOLV)
+        root = os.path.realpath(target)
+        cur = Path(root)
+        ok = True
+        for i, name in enumerate(("etc", "netns", "locachy-net", "resolv.conf")):
+            cur = cur / name
+            try:
+                mode = cur.lstat().st_mode
+            except OSError:
+                ok = False
+                break
+            want = stat.S_ISREG if i == 3 else stat.S_ISDIR
+            if stat.S_ISLNK(mode) or not want(mode):
+                ok = False
+                break
+        if ok and os.path.commonpath([root, os.path.realpath(cur)]) == root:
+            binds.append(str(cur))
+    if binds:
+        script = (
+            'src=$1; target=$2; shift 2; '
+            'for dst in "$@"; do /usr/bin/mount --bind -o ro -- "$src" "$dst" || exit 1; done; '
+            'exec /usr/bin/arch-chroot "$target" /bin/bash -l'
+        )
+        os.execve(
+            "/usr/bin/unshare",
+            ["unshare", "--mount", "--propagation", "private", "/bin/sh", "-c", script, "_",
+             live_resolv, str(target), *binds],
+            term_env,
+        )
+    os.execve("/usr/bin/arch-chroot", ["arch-chroot", str(target), "/bin/bash", "-l"], term_env)
+
+
 def main(argv=None):
     storage = Storage()
     try:
@@ -627,7 +680,13 @@ def main(argv=None):
                 storage.verify_mode()
                 # Ownership stays on disk. Do not carry the flock into the terminal;
                 # external mounts/busy files are checked by later cleanup operations.
-                os.execve("/usr/bin/arch-chroot", ["arch-chroot", str(storage.target), "/bin/bash"], ENV)
+                term_env = {
+                    **ENV,
+                    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+                    "TERM": os.environ.get("TERM") or "xterm-256color",
+                    "LOCACHY_RESCUE_TARGET": "1",
+                }
+                exec_target_terminal(storage.target, term_env)
             result = storage.result(devices=devices)
     except RescueError as error:
         result = storage.result(ok=False, error=str(error))

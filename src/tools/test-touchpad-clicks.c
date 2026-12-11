@@ -401,6 +401,59 @@ static struct result clicks_through(void)
     return r;
 }
 
+/* Double-tap, tap-and-drag, and two-finger tap on the clickpad: must emit 0
+ * button events in "press" and "pointing" modes. Returns total button events. */
+static int extra_tap_gestures(void)
+{
+    int total = 0;
+
+    /* Double-tap: down -> up -> down -> up */
+    ngot = 0;
+    finger(&pad, 2000, 1000, 1); collect(40);
+    lift(&pad); collect(60);
+    finger(&pad, 2000, 1000, 1); collect(40);
+    lift(&pad); collect(500);
+    total += buttons();
+
+    /* Tap-and-drag: down -> up -> down -> move -> up */
+    ngot = 0;
+    finger(&pad, 1800, 1000, 1); collect(40);
+    lift(&pad); collect(60);
+    finger(&pad, 1800, 1000, 1); collect(40);
+    for (int x = 1830; x <= 2100; x += 30) {
+        finger(&pad, x, 1000, 0);
+        collect(15);
+    }
+    lift(&pad); collect(500);
+    total += buttons();
+
+    /* Two-finger tap: slots 0 and 1 down together, then lifted together */
+    ngot = 0;
+    emit(&pad, EV_ABS, ABS_MT_SLOT, 0);
+    emit(&pad, EV_ABS, ABS_MT_TRACKING_ID, tracking++);
+    emit(&pad, EV_ABS, ABS_MT_POSITION_X, 1600);
+    emit(&pad, EV_ABS, ABS_MT_POSITION_Y, 1000);
+    emit(&pad, EV_ABS, ABS_MT_SLOT, 1);
+    emit(&pad, EV_ABS, ABS_MT_TRACKING_ID, tracking++);
+    emit(&pad, EV_ABS, ABS_MT_POSITION_X, 2400);
+    emit(&pad, EV_ABS, ABS_MT_POSITION_Y, 1000);
+    emit(&pad, EV_KEY, BTN_TOUCH, 1);
+    emit(&pad, EV_KEY, BTN_TOOL_DOUBLETAP, 1);
+    emit(&pad, EV_ABS, ABS_X, 1600);
+    emit(&pad, EV_ABS, ABS_Y, 1000);
+    syn(&pad); collect(40);
+    emit(&pad, EV_ABS, ABS_MT_SLOT, 0);
+    emit(&pad, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    emit(&pad, EV_ABS, ABS_MT_SLOT, 1);
+    emit(&pad, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    emit(&pad, EV_KEY, BTN_TOUCH, 0);
+    emit(&pad, EV_KEY, BTN_TOOL_DOUBLETAP, 0);
+    syn(&pad); collect(500);
+    total += buttons();
+
+    return total;
+}
+
 /* How far the cursor goes for a finger moving 3 mm along the clickpad's
  * bottom strip (libinput's soft button area, 85 to 100% of its height; the
  * pad, 45 mm tall, is too small for libinput's thumb detection there). */
@@ -466,9 +519,12 @@ int main(int argc, char **argv)
     travel = bottom_strip_travel();
     show("press only", d, r, travel);
     assert(libinput_device_config_tap_get_enabled(d) == LIBINPUT_CONFIG_TAP_DISABLED &&
+           libinput_device_config_tap_get_drag_enabled(d) == LIBINPUT_CONFIG_DRAG_DISABLED &&
+           libinput_device_config_tap_get_drag_lock_enabled(d) == LIBINPUT_CONFIG_DRAG_LOCK_DISABLED &&
            libinput_device_config_click_get_method(d) == LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS);
     assert(r.tap == 0 && r.press == 10 && r.press_right == 1 && r.stick_l && r.stick_r && r.stick_m &&
            r.round_l && r.round_r && r.round_tap == 0 && travel == 0);
+    assert(extra_tap_gestures() == 0);
     pointer_release();
     puts("PASS press only: taps click nothing on either touchpad; presses and separate buttons click as before");
 
@@ -494,10 +550,13 @@ int main(int argc, char **argv)
     travel = bottom_strip_travel();
     show("pointing only", d, r, travel);
     assert(libinput_device_config_tap_get_enabled(d) == LIBINPUT_CONFIG_TAP_DISABLED &&
+           libinput_device_config_tap_get_drag_enabled(d) == LIBINPUT_CONFIG_DRAG_DISABLED &&
+           libinput_device_config_tap_get_drag_lock_enabled(d) == LIBINPUT_CONFIG_DRAG_LOCK_DISABLED &&
            libinput_device_config_click_get_method(d) == LIBINPUT_CONFIG_CLICK_METHOD_NONE &&
            !libinput_device_pointer_has_button(d, BTN_LEFT));
     assert(r.tap == 0 && r.press == 0 && r.press_right == 0 && r.stick_l && r.stick_r && r.stick_m &&
            r.round_l && r.round_r && r.round_tap == 0 && travel > 0);
+    assert(extra_tap_gestures() == 0);
     ngot = 0;
     px = 500;
     py = 400;

@@ -454,6 +454,8 @@ build bar-keyboard -DRC_CONF="\"$out/bar-keyboard-rc.conf\"" -DWIDTH_CONFIG_FIXT
 run bar-keyboard "$out/bar-keyboard"
 build bar-osk -DCONFIG_GIO "${gio_cflags[@]}" "$src/tools/test-bar-osk.c" "${bar_libs[@]}"
 run bar-osk "$out/bar-osk"
+build control-center "$src/tools/test-control-center.c"
+run control-center "$out/control-center"
 check bar-corner bash "$src/tools/test-bar-corner.sh" "$out/bar-corner"
 build host-notify -DCONFIG_GIO "${gio_cflags[@]}" "$src/tools/test-host-notify.c" "${bar_libs[@]}"
 run host-notify timeout 30 dbus-run-session -- "$out/host-notify"

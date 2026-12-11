@@ -1,5 +1,6 @@
-/* Top-bar PANEL_BLOCK_TABLET visibility, drawing, hit area, and state reading
- * from TABLET_STATE (base/panel.c) without font files or display hardware.
+/* Top-bar PANEL_BLOCK_CC, PANEL_BLOCK_OSK, and tablet Home/Close visibility,
+ * drawing, hit areas, and state reading from TABLET_STATE (base/panel.c)
+ * without font files or display hardware.
  * Build with -ffunction-sections -fdata-sections -Wl,--gc-sections. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -106,16 +107,19 @@ int main(void)
     struct panel_snapshot snap;
     struct panel_layout layout;
 
-    /* 1. Missing TABLET_STATE (default osk="tablet"): both tablet and OSK blocks hidden. */
+    /* 1. Missing TABLET_STATE (default osk="tablet"): tablet state false, OSK hidden;
+     * PANEL_BLOCK_TABLET is never drawn as a separate top-bar block. */
     panel_snapshot_take(&snap, "home", "", "RAW", 0);
     assert(!snap.tablet_capable && !snap.tablet_on);
     assert(!snap.osk_capable && snap.osk_state == 0);
+    assert(!snap.can_cc && !snap.cc_open);
     panel_snapshot_draw(&snap, px, 1920, 36, 1920, 0, &layout);
     assert(find_block(&layout, PANEL_BLOCK_TABLET) < 0);
     assert(find_block(&layout, PANEL_BLOCK_OSK) < 0);
-    puts("PASS top bar hides PANEL_BLOCK_TABLET and PANEL_BLOCK_OSK when TABLET_STATE is absent");
+    assert(find_block(&layout, PANEL_BLOCK_CC) < 0);
+    puts("PASS top bar hides PANEL_BLOCK_OSK and PANEL_BLOCK_CC when absent/disabled, and never draws PANEL_BLOCK_TABLET");
 
-    /* 2. capable="0": both blocks hidden even if tablet="1". */
+    /* 2. capable="0": OSK hidden even if tablet="1". */
     write_state("capable=\"0\"\ntablet=\"1\"\n");
     panel_snapshot_take(&snap, "home", "", "RAW", 0);
     assert(!snap.tablet_capable && snap.tablet_on);
@@ -123,31 +127,45 @@ int main(void)
     panel_snapshot_draw(&snap, px, 1920, 36, 1920, 0, &layout);
     assert(find_block(&layout, PANEL_BLOCK_TABLET) < 0);
     assert(find_block(&layout, PANEL_BLOCK_OSK) < 0);
-    puts("PASS top bar hides PANEL_BLOCK_TABLET and PANEL_BLOCK_OSK when capable=0");
+    puts("PASS top bar hides PANEL_BLOCK_OSK when capable=0");
 
-    /* 3. capable="1", tablet="0": tablet block left of volume, OSK block left of tablet. */
+    /* 3. capable="1", tablet="0": OSK block left of volume; PANEL_BLOCK_CC at far-right
+     * (right of TIME) when can_cc=1, hidden when can_cc=0 (e.g. lock screen). */
     write_state("capable=\"1\"\ntablet=\"0\"\n");
     panel_snapshot_take(&snap, "home", "", "RAW", 0);
     assert(snap.tablet_capable && !snap.tablet_on);
     assert(snap.osk_capable && snap.osk_state == 0);
     panel_snapshot_draw(&snap, px, 1920, 36, 1920, 0, &layout);
-    int ti = find_block(&layout, PANEL_BLOCK_TABLET);
     int vi = find_block(&layout, PANEL_BLOCK_VOLUME);
     int oi = find_block(&layout, PANEL_BLOCK_OSK);
-    assert(ti >= 0 && vi >= 0 && layout.hits[ti].x0 < layout.hits[ti].x1 && layout.hits[ti].x1 < layout.hits[vi].x0);
-    assert(oi >= 0 && layout.hits[oi].x0 < layout.hits[oi].x1 && layout.hits[oi].x1 < layout.hits[ti].x0);
-    puts("PASS top bar shows PANEL_BLOCK_TABLET and PANEL_BLOCK_OSK when capable=1 and tablet=0");
+    assert(find_block(&layout, PANEL_BLOCK_TABLET) < 0);
+    assert(find_block(&layout, PANEL_BLOCK_CC) < 0);
+    assert(vi >= 0 && oi >= 0 && layout.hits[oi].x0 < layout.hits[oi].x1 && layout.hits[oi].x1 < layout.hits[vi].x0);
 
-    /* 4. capable="1", tablet="1": snapshot reflects tablet_on=1 and block stays visible. */
+    snap.can_cc = 1;
+    panel_snapshot_draw(&snap, px, 1920, 36, 1920, 0, &layout);
+    int cci = find_block(&layout, PANEL_BLOCK_CC);
+    int tmi = find_block(&layout, PANEL_BLOCK_TIME);
+    assert(cci >= 0 && tmi >= 0 && layout.hits[cci].x0 < layout.hits[cci].x1);
+    assert(layout.hits[tmi].x1 < layout.hits[cci].x0 && layout.hits[cci].x1 <= 1920);
+    assert(find_block(&layout, PANEL_BLOCK_TABLET) < 0);
+
+    /* cc_open changes snapshot bytes so bar_signature repaints the active Ctrl button. */
+    struct panel_snapshot snap_cc_open = snap;
+    snap_cc_open.cc_open = 1;
+    assert(memcmp(&snap, &snap_cc_open, sizeof snap) != 0);
+    puts("PASS top bar shows PANEL_BLOCK_CC at far-right when can_cc=1, hides it when can_cc=0, tracks cc_open, and shows PANEL_BLOCK_OSK");
+
+    /* 4. capable="1", tablet="1": snapshot reflects tablet_on=1 and keeps OSK visible. */
     write_state("capable=\"1\"\ntablet=\"1\"\n");
     struct panel_snapshot snap_on;
     panel_snapshot_take(&snap_on, "home", "", "RAW", 0);
     assert(snap_on.tablet_capable && snap_on.tablet_on);
     assert(memcmp(&snap, &snap_on, sizeof snap) != 0);
     panel_snapshot_draw(&snap_on, px, 1920, 36, 1920, 0, &layout);
-    ti = find_block(&layout, PANEL_BLOCK_TABLET);
-    assert(ti >= 0 && layout.hits[ti].x0 < layout.hits[ti].x1);
-    puts("PASS top bar updates PANEL_BLOCK_TABLET snapshot when tablet toggles to 1");
+    assert(find_block(&layout, PANEL_BLOCK_TABLET) < 0);
+    assert(find_block(&layout, PANEL_BLOCK_OSK) >= 0);
+    puts("PASS top bar updates snapshot when tablet toggles to 1 without drawing a separate PANEL_BLOCK_TABLET");
 
     /* 5. panel_set_osk_state(0, 1, 2): reflected in snapshot bytes and keeps block visible. */
     struct panel_snapshot snap_osk0, snap_osk1, snap_osk2;
@@ -164,8 +182,8 @@ int main(void)
     assert(memcmp(&snap_osk1, &snap_osk2, sizeof snap_osk1) != 0);
     panel_snapshot_draw(&snap_osk2, px, 1920, 36, 1920, 0, &layout);
     oi = find_block(&layout, PANEL_BLOCK_OSK);
-    ti = find_block(&layout, PANEL_BLOCK_TABLET);
-    assert(oi >= 0 && ti >= 0 && layout.hits[oi].x0 < layout.hits[oi].x1 && layout.hits[oi].x1 < layout.hits[ti].x0);
+    vi = find_block(&layout, PANEL_BLOCK_VOLUME);
+    assert(oi >= 0 && vi >= 0 && layout.hits[oi].x0 < layout.hits[oi].x1 && layout.hits[oi].x1 < layout.hits[vi].x0);
     puts("PASS top bar updates PANEL_BLOCK_OSK snapshot for states 0, 1, and 2");
 
     /* 6. rc.conf osk policy overrides: manual/on show without tablet; off hides when closed; active state stays visible. */
@@ -193,17 +211,18 @@ int main(void)
     puts("PASS top bar respects osk policy overrides and keeps open OSK block visible");
 
     /* 7. Tablet mode active: Home and Close buttons appear next to LOCachy when allowed,
-     * and narrow portrait screens keep Volume, Tablet, and Kbd reachable. */
+     * and narrow portrait screens keep Home, Close, Volume, Kbd, and Ctrl reachable. */
     write_rc(NULL);
     write_state("capable=\"1\"\ntablet=\"1\"\n");
     panel_snapshot_take(&snap, "edge", "", "RAW", 0);
     snap.can_home = 1;
     snap.can_close = 1;
+    snap.can_cc = 1;
     panel_snapshot_draw(&snap, px, 1920, 36, 1920, 0, &layout);
     int li = find_block(&layout, PANEL_BLOCK_LOCACHY);
     int hi = find_block(&layout, PANEL_BLOCK_HOME);
     int ci = find_block(&layout, PANEL_BLOCK_CLOSE);
-    assert(li >= 0 && hi >= 0 && ci >= 0);
+    assert(li >= 0 && hi >= 0 && ci >= 0 && find_block(&layout, PANEL_BLOCK_CC) >= 0);
     assert(layout.hits[li].x1 <= layout.hits[hi].x0 && layout.hits[hi].x1 < layout.hits[ci].x0);
     assert(layout.mid_x0 >= layout.hits[ci].x1);
 
@@ -212,22 +231,26 @@ int main(void)
     panel_snapshot_take(&snap, "edge", "", "RAW", 0);
     snap.can_home = 1;
     snap.can_close = 1;
+    snap.can_cc = 1;
     panel_snapshot_draw(&snap, px, 1920, 36, 1920, 0, &layout);
     assert(find_block(&layout, PANEL_BLOCK_HOME) < 0 && find_block(&layout, PANEL_BLOCK_CLOSE) < 0);
+    assert(find_block(&layout, PANEL_BLOCK_CC) >= 0);
 
-    /* Narrow portrait tablet (600px wide): Home, Close, Volume, Tablet, and Kbd all remain clickable. */
+    /* Narrow portrait tablet (600px wide): Home, Close, Volume, Kbd, and Ctrl all remain clickable. */
     write_state("capable=\"1\"\ntablet=\"1\"\n");
     panel_snapshot_take(&snap, "edge", "", "RAW", 0);
     snap.can_home = 1;
     snap.can_close = 1;
+    snap.can_cc = 1;
     panel_snapshot_draw(&snap, px, 600, 36, 600, 0, &layout);
     assert(find_block(&layout, PANEL_BLOCK_HOME) >= 0);
     assert(find_block(&layout, PANEL_BLOCK_CLOSE) >= 0);
     assert(find_block(&layout, PANEL_BLOCK_VOLUME) >= 0);
-    assert(find_block(&layout, PANEL_BLOCK_TABLET) >= 0);
     assert(find_block(&layout, PANEL_BLOCK_OSK) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_CC) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_TABLET) < 0);
 
-    /* Same narrow portrait tablet bar with reserve > 0 (open windows): essential controls
+    /* Same narrow portrait tablet bar with reserve > 0: essential controls
      * stay clickable AND usable taskbar space is preserved between mid_x0 and mid_x1. */
     const struct panel_font *rf = panel_font(36 / 2, 0);
     int rw = 0, rh = 0;
@@ -238,10 +261,10 @@ int main(void)
     assert(find_block(&layout, PANEL_BLOCK_HOME) >= 0);
     assert(find_block(&layout, PANEL_BLOCK_CLOSE) >= 0);
     assert(find_block(&layout, PANEL_BLOCK_VOLUME) >= 0);
-    assert(find_block(&layout, PANEL_BLOCK_TABLET) >= 0);
     assert(find_block(&layout, PANEL_BLOCK_OSK) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_CC) >= 0);
     assert(layout.mid_x1 - layout.mid_x0 >= 16 * rw);
-    puts("PASS tablet mode shows Home/Close buttons and keeps Vol/Tablet/Kbd reachable with taskbar room on narrow portrait bars");
+    puts("PASS tablet mode shows Home/Close/Ctrl buttons and keeps Vol/Kbd/Ctrl reachable with taskbar room on narrow portrait bars");
 
     unlink(tablet_state_path);
     unlink(rc_conf_path);

@@ -253,9 +253,19 @@ int main(void)
     choose_text(0, 2 * cols, "1\n2\n3");
     point(0, 0, 0, 0, 0, -1);
     assert(view == 0);
-    view = 1;
-    feed_text("\r\n6");
+    /* Partially scrolled back (view=1): live row 0 ('3') sits at visible row 1,
+     * live row 1 ('4') at visible row 2, live row 2 ('5') is off-screen below. */
+    scroll_view(1);
+    memset(dirty, 0, (size_t)rows);
+    feed_text("!"); /* single-byte output on off-screen live row 2 */
+    assert(view == 1 && shown_row(0)[0].ch == '2' && shown_row(1)[0].ch == '3' && shown_row(2)[0].ch == '4');
+    assert(!dirty[0] && !dirty[1] && !dirty[2]);
+    feed_text("\033[2;2H*"); /* live row 1 is visible at row 2 */
+    assert(view == 1 && dirty[2] && !dirty[0] && !dirty[1]);
+    memset(dirty, 0, (size_t)rows);
+    feed_text("\033[3;2H\r\n6"); /* scrolling newline shifts history under view */
     assert(view == 2 && shown_row(0)[0].ch == '2' && shown_row(2)[0].ch == '4');
+    assert(dirty[2]);
     send_key('x');
     assert(view == 0);
     output_is("x");
@@ -267,6 +277,15 @@ int main(void)
     mods = 0;
     for (int i = 0; i < HISTORY + 5; i++) feed_text("z\r\n");
     assert(hist_len == HISTORY && history[(size_t)hist_head * hist_cols].ch == 'z');
+    /* At full ring capacity with view == HISTORY, scrolling drops the oldest
+     * visible line and must dirty all rows so paint() refreshes the viewport. */
+    scroll_view(HISTORY);
+    memset(dirty, 0, (size_t)rows);
+    feed_text("q\r\n");
+    assert(view == HISTORY && dirty[0] && dirty[1] && dirty[2]);
+    send_key('y');
+    assert(view == 0);
+    output_is("y");
     puts("PASS history: kept lines, wheel and Shift+PgUp scroll back, what is looked at stays, typing returns, "
          "a bounded ring");
 

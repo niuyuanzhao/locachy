@@ -106,4 +106,43 @@ upstream EFI construction functions and systemd-boot in sequential two-vCPU,
 512-MiB OVMF usb-bot/scsi-cd guests. It checks the FAT attribute, reproduces the
 unpatched write-protected failure, and boots the patched image to a tiny init.
 
+## Live / Rescue ISO Secure Boot (Microsoft-signed shim)
+
+When built with Secure Boot signing enabled, the installer/rescue ISO uses the
+standard upstream Microsoft-signed `shim-signed` chain (`shimx64.efi` and
+`mmx64.efi`, default directory `/usr/share/shim-signed`, overridable with
+`LOCACHY_ISO_SHIM_DIR`):
+
+1. Firmware loads `\EFI\BOOT\BOOTx64.EFI`, which is the Microsoft-signed
+   `shimx64.efi`. Because it is signed by the Microsoft UEFI CA, it starts on
+   both factory-default Secure Boot machines and LOCachy installations enrolled
+   with `sbctl enroll-keys --microsoft`.
+2. `shimx64.efi` verifies and chains to `\EFI\BOOT\grubx64.efi` in the same
+   directory, which carries LOCachy's `sbsign`-signed `systemd-boot`.
+3. `systemd-boot` verifies and boots the `sbsign`-signed live kernel
+   (`vmlinuz-*`), offering both the Installer and LOCachy Rescue entries.
+
+`make-installer.sh` selects the signing key through environment variables and
+records `secure_boot` (mode, shim filename, and DER certificate SHA-256) in
+`build.json`:
+
+- `LOCACHY_ISO_SB_KEY` + `LOCACHY_ISO_SB_CERT`: sign with an explicit PEM key
+  and certificate (both must be set together). If signed with a machine's own
+  `sbctl` `db` key (`/var/lib/sbctl/keys/db/db.key` and `db.pem`), the ISO
+  boots on that machine with zero MOK prompt.
+- `LOCACHY_ISO_SB_EPHEMERAL=1`: generate a fresh RSA-4096 signing key under
+  `$work/sb/` (mode `0700`, never copied into the source tree or ISO). Official
+  CI releases use explicit signing secrets when configured and fall back to
+  ephemeral signing otherwise, printing the certificate SHA-256 in the build
+  log and `build.json`.
+- Unset: preserve the unsigned local development build and warn explicitly.
+
+Only the public DER certificate (`LOCACHY-ISO.cer`, placed at the ESP root and
+under `EFI/BOOT/LOCACHY-ISO.cer`) enters the ISO. On a machine whose firmware
+`db` does not already contain the signing key, `shimx64.efi` launches
+MokManager (`\EFI\BOOT\mmx64.efi`) on first boot: choose *Enroll key from
+disk*, select `LOCACHY-ISO.cer`, verify its SHA-256 fingerprint against the
+build record (`build.json` / release notes), confirm, and reboot. Secure Boot
+stays enabled throughout; trust is never enrolled automatically.
+
 Reference: [efibootmgr(8)](https://man.archlinux.org/man/efibootmgr.8.en).

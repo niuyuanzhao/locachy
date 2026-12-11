@@ -40,7 +40,8 @@ pass "build: app-init compiles cleanly"
 # Syntax check on locachy-app and locachy-pkg.
 bash -n "$src/link/locachy-app"
 pass "syntax: locachy-app parses cleanly"
-python3 -I -m py_compile "$src/link/locachy-pkg"
+python3 -I -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+    "$src/link/locachy-pkg" "$out/locachy-pkg.pyc"
 pass "syntax: locachy-pkg compiles cleanly"
 
 # ---------------------------------------------------------------------------
@@ -175,7 +176,7 @@ if qmp_path:
                         continue
                     log_event(f"QMP:{cmd}")
                     conn.sendall(b'{"return":{}}\n')
-                    if cmd == "system_powerdown" and mode != "ignore-powerdown":
+                    if cmd == "quit" or (cmd == "system_powerdown" and mode != "ignore-powerdown"):
                         stop_ev.set()
                     break
     finally:
@@ -423,7 +424,7 @@ app() {
 # locachy-app remove goes through the system job queue, which does not exist in
 # this namespace: do_remove runs from the definitions of locachy-app instead.
 sed '/^operation=start/,$d' "$src/link/locachy-app" >"$out/app-defs.sh"
-ln -sf "$src/link/locachy_config.py" "$src/link/locachy_sys.py" "$out/"
+ln -sf "$src/link/locachy_config.py" "$src/link/locachy_sys.py" "$src/link/locachy_rc.sh" "$out/"
 cat >"$out/remove-driver.sh" <<'SH'
 #!/bin/bash
 set -euo pipefail
@@ -691,7 +692,7 @@ else
     fail "compute VM stop failed (start exit $start_rc)"
 fi
 
-# --- Test D: SIGTERM fallback when guest ignores ACPI powerdown ---
+# --- Test D: QMP quit fallback when guest ignores ACPI powerdown (e.g. UEFI firmware) ---
 setup_cg devbox
 : >"$TEST_VM_LOG"
 TEST_VM_MODE=ignore-powerdown app start devbox >"$run_root/devbox-term.out" 2>&1 &
@@ -700,14 +701,16 @@ for _ in $(seq 1 150); do
     [ -f "$run_root/runtime/devbox.ready" ] && grep -q '^QMP_READY$' "$TEST_VM_LOG" 2>/dev/null && break
     sleep 0.05
 done
-# Reduce wait polls for this test only? No: do_stop waits up to ~8s then sends SIGTERM; that fits easily.
+# do_stop calls qmp-shutdown --wait 25 --timeout 5 --quit-after; when ACPI
+# system_powerdown is ignored, QEMU exits cleanly via QMP quit (no SIGTERM, no cgroup.kill).
 app stop devbox
-wait "$start_pid" 2>/dev/null || true
-if grep -q '^QMP:system_powerdown$' "$TEST_VM_LOG" && grep -q '^SIGNAL:SIGTERM$' "$TEST_VM_LOG" &&
+start_rc=0; wait "$start_pid" || start_rc=$?
+if [ "$start_rc" = 0 ] && grep -q '^QMP:system_powerdown$' "$TEST_VM_LOG" &&
+   grep -q '^QMP:quit$' "$TEST_VM_LOG" && ! grep -q '^SIGNAL:SIGTERM$' "$TEST_VM_LOG" &&
    [ ! -e "$run_root/cg/app_devbox/killed.marker" ]; then
-    pass "stop falls back to SIGTERM after ACPI powerdown timeout before cgroup.kill"
+    pass "stop sends QMP quit via --quit-after when guest ignores ACPI powerdown (exits cleanly without SIGTERM or cgroup.kill)"
 else
-    fail "SIGTERM fallback did not behave as expected: $(cat "$TEST_VM_LOG")"
+    fail "QMP quit fallback did not behave as expected (start exit $start_rc): $(cat "$TEST_VM_LOG")"
 fi
 
 # --- Test E: custom command= launcher ---

@@ -185,9 +185,11 @@ static int name_any;  /* keys_name_any */
  * and state (Rime passes keys by while it is locked). */
 __attribute__((weak)) void ime_caps_key(int pressed, int locked);
 __attribute__((weak)) void ime_set_caps(int locked);
-/* Direct-mode on-screen keyboard timer (screen.c): weak so keys-only tests and
- * process 1 do not pull screen.c or fail to link when screen.c is absent. */
+/* Direct-mode on-screen keyboard timer and Control Center key filter (screen.c):
+ * weak so keys-only tests and process 1 do not pull screen.c or fail to link
+ * when screen.c is absent. */
 __attribute__((weak)) int screen_osk_tick_ms(void);
+__attribute__((weak)) int screen_cc_key(int key);
 
 static int has(const unsigned long *bits, int n)
 {
@@ -1348,7 +1350,10 @@ static int kq_take_key(int *handled)
     if (item.q.key == K_TEXT) memcpy(typed_text, item.text, sizeof typed_text);
     *handled = 1;
     queued_control_fn control = queued_control(item.q.key);
-    if (!control) return item.q.key;
+    if (!control) {
+        if (screen_cc_key && screen_cc_key(item.q.key)) return 0;
+        return item.q.key;
+    }
     control(item.q.key, NULL, 0);
     return 0;
 }

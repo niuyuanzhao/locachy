@@ -306,15 +306,21 @@ not known to be idle.
   - set the hardware RTC to UTC (`RealTimeIsUniversal=1`),
   - install the Windows-side scripts under
     `%SystemRoot%\System32\LOCachy`, including the storage guard, the
-    Windows-first-aware repair script, and the Return to LOCachy script and
-    public desktop shortcut;
+    Windows-first-aware repair script, and the Return to LOCachy script with
+    both the all-users desktop and Start Menu (`Return to LOCachy.lnk`)
+    shortcuts;
   - register `LOCachyStorageBoot` as a SYSTEM startup task with battery
     start/stop restrictions disabled. It checks the firmware boot order and
     clears `StartOverride` and sets `Start=0` on `stornvme` and `viostor`;
   - register a synchronous Local Group Policy computer shutdown script
     (`Machine\Scripts\Shutdown\locachy-shutdown.cmd`) to repeat only the
-    storage step. Registration removes the old Event 1074 task, which Task
-    Scheduler can terminate during shutdown.
+    storage step. Registration installs the shortcuts before touching Local
+    Group Policy, and logs missing or failing `gpupdate.exe` (such as on
+    Windows Home, which has no Local Group Policy) to
+    `%SystemRoot%\Temp\locachy-winmaint.log` instead of aborting, so the
+    startup task, shortcuts, and initial repair still complete. Registration
+    removes the old Event 1074 task, which Task Scheduler can terminate during
+    shutdown.
 - **Installation media from `locachy-winiso`:** when `vm` gets no `--iso` (or
   no `--virtio-iso`) and Windows is not yet installed on `LOCACHY_WIN_ESP` (no
   `\EFI\Microsoft\Boot\bootmgfw.efi`, read with mtools; an unreadable ESP counts as not installed), it asks
@@ -413,12 +419,16 @@ makes Windows start first on every restart until it is switched back:
   and Windows does not localize. While an entry described as
   `LOCachy Maintenance Windows (default)` precedes `LOCachy`
   in that display order, the guard changes nothing in the boot order and only runs the
-  storage step. The **Return to LOCachy** shortcut on the all-users desktop runs
-  `locachy-return.ps1`, which elevates itself (UAC), finds the entry described
-  as `LOCachy`, runs `bcdedit /set {fwbootmgr} displayorder <id> /addfirst`,
-  takes the `(default)` entry out of the display order
-  (`bcdedit /set {fwbootmgr} displayorder <id> /remove`), runs the guard once
-  (it is armed again), and offers to restart (`shutdown.exe /r /t 0`).
+  storage step. The **Return to LOCachy** shortcut—installed on both the
+  all-users desktop (`%PUBLIC%\Desktop\Return to LOCachy.lnk`) and the all-users
+  Start Menu (`%ProgramData%\Microsoft\Windows\Start Menu\Programs\Return to
+  LOCachy.lnk`, so it remains searchable from Start even when desktop icons are
+  hidden or cleared)—runs `locachy-return.ps1`, which elevates itself (UAC),
+  finds the entry described as `LOCachy`, runs `bcdedit /set {fwbootmgr}
+  displayorder <id> /addfirst`, takes any `(default)` entry out of the display
+  order (`bcdedit /set {fwbootmgr} displayorder <id> /remove`), runs the guard
+  once (it is armed again), reports whether LOCachy was already first or has
+  been restored, and offers to restart (`shutdown.exe /r /t 0`).
   Microsoft documents this form of the command in
   [BCD System Store Settings for UEFI](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/bcd-system-store-settings-for-uefi)
   (`Bcdedit /set {fwbootmgr} displayorder {bootmgr} /addfirst`), and the
@@ -427,9 +437,14 @@ makes Windows start first on every restart until it is switched back:
   ("Specifies the display order that the boot manager uses when displaying boot
   options to a user"). The `/remove` form is the one the guard has always used;
   Microsoft's pages above do not document it. At its next boot LOCachy's
-  `boot-guard` sees the release and clears the mode. The shortcut and the new
-  scripts are written by the seed's first-logon script, so a Windows installed
-  before this change does not get them.
+  `boot-guard` sees the release and clears the mode. On Windows Home (where
+  `gpupdate.exe` / Local Group Policy is absent), `locachy-register.ps1` logs
+  the skipped policy refresh and still installs the startup task, both
+  shortcuts, and the initial boot/storage repair. The shortcuts and scripts are
+  written by the seed's `locachy-postinstall.cmd` during first logon; to install
+  or refresh them on a Maintenance Windows that was installed earlier, boot the
+  VM with `locachy-winmaint vm --seed` and run `locachy-postinstall.cmd` from
+  the attached removable `WINSEED` drive as Administrator.
 - **Settings → Compute & VMs → Maintenance Windows**, after "Boot Windows once":
   "Start in Windows by default (until switched back)" shows the mode
   (`[OFF] LOCachy starts first`, `[ON] Windows from the next restart`,

@@ -286,12 +286,12 @@ static void app_exit(const char *name)
     if (fd >= 0) { (void)!write(fd, "\n", 1); close(fd); }
 }
 
-static void app_setup(const char *name)
+static void app_setup_conf(const char *name, const char *conf_text)
 {
     char path[512];
     names[nnames++] = name;
     snprintf(path, sizeof path, APP_CONF "/%s.conf", name);
-    put_file(path, "package=\"fixture\"\n");
+    put_file(path, conf_text);
     snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%s", name);
     mkdir(path, 0755);
     snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%s/cgroup.procs", name);
@@ -301,6 +301,11 @@ static void app_setup(const char *name)
     snprintf(path, sizeof path, FX "/app-exit-%s", name);
     mkfifo(path, 0600);
     sync_cgroup(name);
+}
+
+static void app_setup(const char *name)
+{
+    app_setup_conf(name, "package=\"fixture\"\n");
 }
 
 static int act(const char *action, const char *name, char *why, size_t size)
@@ -539,6 +544,58 @@ static void timed_out_start(void)
           "it ends closed: nothing enters app_NAME after the stop");
 }
 
+/* VM apps (vm="1") get a 60 s stop deadline (enough for QMP shutdown + quit);
+ * ordinary containers keep their 12 s stop deadline. */
+static void stop_deadline_vm_vs_container(void)
+{
+    const char *vm = "a8vm", *ct = "a9ct";
+    app_setup_conf(vm, "vm=\"1\"\nvm_kind=\"custom\"\n");
+    app_setup(ct);
+    pid_t vm_l = running_app(vm), ct_l = running_app(ct);
+    check(vm_l != 0 && ct_l != 0, "vm and ordinary container both start and become ready");
+
+    gate(vm, "stop");
+    gate(ct, "stop");
+    check(answered("stop", vm, "stop accepted") && wait_event("gate-stop", vm, 1, 5000) && is_state(vm, "stopping") &&
+          answered("stop", ct, "stop accepted") && wait_event("gate-stop", ct, 1, 5000) && is_state(ct, "stopping"),
+          "both vm and ordinary container enter stopping while their stop helpers run");
+
+    /* Past 12 s: ordinary container times out; VM stays stopping (deadline is 60 s). */
+    clock_offset += 15;
+    apps_tick();
+    check(is_state(ct, "failed") && is_state(vm, "stopping"),
+          "after 15 s: ordinary container stop times out (12 s deadline) while vm=\"1\" stays stopping");
+
+    /* Still stopping at 50 s; release and confirm clean close. */
+    clock_offset += 35;
+    apps_tick();
+    check(is_state(vm, "stopping"), "after 50 s: vm=\"1\" stop is still within its 60 s deadline");
+
+    release(vm, "stop");
+    release(ct, "stop");
+    wait_reaped(vm_l, 5000);
+    wait_reaped(ct_l, 5000);
+    check(closed_clean(vm), "vm=\"1\" finishes stopping cleanly without timing out");
+
+    /* Also verify APP_CANCEL_PENDING (stop while starting) gives vm="1" the 60 s deadline. */
+    const char *vm2 = "a10vm";
+    app_setup_conf(vm2, "vm=\"1\"\nvm_kind=\"custom\"\n");
+    gate(vm2, "enter");
+    char why[256] = "";
+    int ok = act("start", vm2, why, sizeof why) == 0;
+    pid_t vm2_l = wait_event("start", vm2, 1, 5000);
+    ok = ok && vm2_l && wait_event("gate-enter", vm2, 1, 5000) && is_state(vm2, "starting");
+    gate(vm2, "stop");
+    ok = ok && answered("stop", vm2, "stop accepted") && wait_event("gate-stop", vm2, 1, 5000) && is_state(vm2, "stopping");
+    clock_offset += 15;
+    apps_tick();
+    check(ok && is_state(vm2, "stopping"),
+          "stop cancelling a vm=\"1\" start keeps the 60 s deadline across APP_CANCEL_PENDING -> APP_STOPPING");
+    release(vm2, "stop");
+    wait_reaped(vm2_l, 5000);
+    check(closed_clean(vm2), "cancelled vm=\"1\" start finishes stopping cleanly");
+}
+
 static void owner_credentials(void)
 {
     char proc[sizeof APP_PROC + 32], resource[sizeof APP_PROC + 48];
@@ -665,6 +722,7 @@ static void run_cases(void)
     stop_while_helper("a5", "open");
     stop_while_entered();
     timed_out_start(); /* last: it moves the clock on */
+    stop_deadline_vm_vs_container();
 }
 
 int main(void)

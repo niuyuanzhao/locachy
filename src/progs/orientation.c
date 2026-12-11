@@ -133,6 +133,17 @@ static int orient_to_transform(enum orient_up o)
     return (unsigned)o < sizeof map / sizeof map[0] ? map[o] : -1;
 }
 
+static enum orient_up transform_to_orient(int transform)
+{
+    static const enum orient_up map[4] = {
+        [0] = ORIENT_NORMAL,
+        [1] = ORIENT_LEFT_UP,
+        [2] = ORIENT_BOTTOM_UP,
+        [3] = ORIENT_RIGHT_UP,
+    };
+    return transform >= 0 && transform < 4 ? map[transform] : ORIENT_UNDEFINED;
+}
+
 /*
  * Ported from iio-sensor-proxy src/orientation.c::orientation_calc().
  * Keeps prev when both portrait and landscape angles exceed 35 deg (common
@@ -582,18 +593,40 @@ static int write_runtime_transform(const char *connector, int transform)
     return 0;
 }
 
+enum orient_policy { ORIENT_OFF = 0, ORIENT_TABLET = 1, ORIENT_ON = 2 };
+
+/*
+ * Policy from rc.conf auto_rotate:
+ *   "on"                     -> ORIENT_ON
+ *   "tablet"                 -> ORIENT_TABLET
+ *   "off" or absent / empty  -> ORIENT_OFF (rotation lock: keep current angle)
+ */
+static enum orient_policy orientation_policy(void)
+{
+    char mode[32] = "";
+    if (!rc_get("auto_rotate", mode, sizeof mode) || !mode[0]) return ORIENT_OFF;
+    if (!strcmp(mode, "on")) return ORIENT_ON;
+    if (!strcmp(mode, "off")) return ORIENT_OFF;
+    if (!strcmp(mode, "tablet")) return ORIENT_TABLET;
+    return ORIENT_OFF;
+}
+
+static int orientation_should_clear_on_stop(enum orient_policy pol)
+{
+    return pol != ORIENT_OFF;
+}
+
 /*
  * Active policy:
- *   auto_rotate == "on"                              -> active
- *   auto_rotate == "tablet" (default) and tablet="1" -> active
- *   auto_rotate == "off" (or anything else)          -> inactive
+ *   auto_rotate == "on"                       -> active
+ *   auto_rotate == "tablet" and tablet=="1"   -> active
+ *   auto_rotate == "off" (default, or other)  -> inactive
  */
 static int orientation_should_be_active(void)
 {
-    char mode[32] = "";
-    if (!rc_get("auto_rotate", mode, sizeof mode) || !mode[0]) strcpy(mode, "tablet");
-    if (!strcmp(mode, "on")) return 1;
-    if (strcmp(mode, "tablet") != 0) return 0;
+    enum orient_policy pol = orientation_policy();
+    if (pol == ORIENT_ON) return 1;
+    if (pol != ORIENT_TABLET) return 0;
 
     int tablet = 0;
     return base_tablet_state(ORIENTATION_TABLET_STATE, NULL, &tablet) == 0 && tablet;
@@ -666,6 +699,7 @@ int main(void)
     while (!stop) {
         if (check_policy) {
             check_policy = 0;
+            enum orient_policy pol = orientation_policy();
             int want = orientation_should_be_active();
             if (want && !has_accel) has_accel = discover_accelerometer(&accel);
             if (want && has_accel && !active) {
@@ -674,19 +708,22 @@ int main(void)
                             ORIENTATION_DRM_SYSFS);
                 } else {
                     active = 1;
-                    applied_transform = -1;
+                    applied_transform = monitor_runtime_transform(connector);
                     orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
-                    write_runtime_transform(connector, -1);
+                    filter.settled = transform_to_orient(applied_transform);
                     next_sample_ms = base_monotonic_ms();
                 }
             } else if (!want) {
-                int clear = active ? (connector[0] != '\0') : find_internal_connector(connector, sizeof connector);
+                int clear = orientation_should_clear_on_stop(pol) &&
+                            (active ? (connector[0] != '\0') : find_internal_connector(connector, sizeof connector));
                 if (active) {
                     active = 0;
-                    applied_transform = -1;
                     orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
                 }
-                if (clear) write_runtime_transform(connector, -1);
+                if (clear) {
+                    write_runtime_transform(connector, -1);
+                    applied_transform = -1;
+                }
             }
         }
 
@@ -740,7 +777,7 @@ int main(void)
         }
     }
 
-    if (applied_transform >= 0 && connector[0])
+    if (applied_transform >= 0 && connector[0] && orientation_should_clear_on_stop(orientation_policy()))
         write_runtime_transform(connector, -1);
     if (watch >= 0) close(watch);
     return 0;

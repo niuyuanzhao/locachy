@@ -691,20 +691,57 @@ static void launcher_keys(void)
         touch_up(NULL, NULL, 6, 7, 9);
         assert(win_calls == before_wins + 1 && !strcmp(win_prog, "settings") && !strcmp(win_target, "network"));
 
+        /* Two-row bar height vs Quick Control Center max_h and rendered two_row
+         * hit-testing across a 2->1 transition before reconfigure/repaint. */
+        int saved_tablet = bar_tablet_on;
+        int dummy_out = 1;
+        fake_bar.output = (struct wl_output *)&dummy_out;
+        fake_bar.l.configured = 1;
+        fake_bar.l.w = 1920;
+        fake_bar.l.h = 54; /* 2-row height at text_px=18 (h1=27, 2*h1=54) */
+        fake_bar.l.scale120 = 120;
+        fake_bar.two_row = 1;
+        fake_bar.row1_px = 27;
+        fake_bar.nbuttons = 1;
+        fake_bar.buttons[0] = (struct bar_button){ .step = 1, .x0 = 1000, .x1 = 1080, .y0 = 27, .y1 = 54 };
+        bar_tablet_on = 1;
+        int h_two = quick_max_height(fake_bar.output, 120, 720);
+        int h_two_scaled = quick_max_height(fake_bar.output, 180, 720);
+        bar_tablet_on = 0;
+        int h_one = quick_max_height(fake_bar.output, 120, 720);
+        assert(h_one == 720 - (int)bar_height(120) - 2 * quick_ovl.margin);
+        assert(h_two == 720 - 2 * (int)bar_height(120) - 2 * quick_ovl.margin);
+        assert(h_two < h_one);
+        assert(h_two_scaled == wl_scale_pixels(720 - 2 * (int)bar_height(180) - 2 * quick_ovl.margin, 180));
+        /* Leaving tablet mode requests 1-row height, but until render_bars draws
+         * the reconfigured 1-row frame, rendered two_row stays 1 so Row 2 clicks
+         * still hit Row 2 buttons instead of Row 1 status blocks at the same x. */
+        fake_bar.l.layer = NULL;
+        bar_sync_height(&fake_bar);
+        assert(fake_bar.two_row == 1 && !bar_wants_two_rows(&fake_bar));
+        int first_before = fake_bar.first;
+        bar_click(&fake_bar, 1020.0, 40.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+        assert(fake_bar.first == first_before + 1);
+        assert(recv(link[1], msg, sizeof msg, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+        bar_tablet_on = saved_tablet;
+
         bars = saved_bars;
         keys_link = saved_link;
         close(link[0]);
         close(link[1]);
         puts("PASS top-bar tablet block sends NUL-separated tablet toggle on click and touch tap; touch tap acts as left click on status blocks");
+        puts("PASS quick Control Center max_h tracks actual bar height and rendered two_row protects Row 2 clicks until repaint");
     }
 
     assert(active && keys_down == 0 && !launcher_shown);
     set_grab(grab_wanted());
     int base = grabbed; /* the keyboard's owner without the launcher */
-    key(KEY_LEFTALT, 1); key(KEY_F1, 1);
-    assert(launcher_shown && grabbed == base && grabs[0] == base);
+    key(KEY_LEFTALT, 1);
+    assert(!kbd_forwarded[0][KEY_LEFTALT] && !layouts[0].down[KEY_LEFTALT]);
+    key(KEY_F1, 1);
+    assert(launcher_shown && grabbed == base && grabs[0] == base && !kbd_forwarded[0][KEY_LEFTALT]);
     key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    assert(launcher_shown && grabbed && grabs[0] && keys_down == 0);
+    assert(launcher_shown && grabbed && grabs[0] && keys_down == 0 && !kbd_forwarded[0][KEY_LEFTALT]);
     assert(launcher.list.selected == 0 && launcher.items[0].kind == LAUNCH_HOME && launcher.items[1].kind == LAUNCH_HEADER);
     /* Verify sections & exact order mirror home: Containers, Programs, System and hardware. */
     int hdr_cont = -1, hdr_prog = -1, hdr_sys = -1;
@@ -1407,12 +1444,36 @@ int main(int argc, char **argv)
         kbd_layout[1] = nlayouts++;
         grabbed = want_grab = 1;
         key(KEY_LEFTSHIFT, 1);
+        assert(layouts[0].down[KEY_LEFTSHIFT] == 1);
         key(KEY_2, 1); key(KEY_2, 0);   /* the system's, jp: " */
         okey(KEY_2, 1); okey(KEY_2, 0); /* us: @ */
         key(KEY_LEFTSHIFT, 0);
+        assert(!layouts[0].down[KEY_LEFTSHIFT]);
         okey(KEY_LEFTCTRL, 1);
+        assert(layouts[1].down[KEY_LEFTCTRL] == 1);
         key(KEY_C, 1); key(KEY_C, 0);   /* Ctrl of the us keyboard, c of the jp one */
         okey(KEY_LEFTCTRL, 0);
+        assert(!layouts[1].down[KEY_LEFTCTRL]);
+        /* Alt+F1 launcher toggle never leaks bare Alt to the virtual keyboard,
+         * while a non-intercepted Alt combo (Alt+F4) lazily forwards Alt before
+         * the combo key and releases both cleanly. */
+        key(KEY_LEFTALT, 1);
+        assert(!layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        key(KEY_F1, 1);
+        assert(launcher_shown && !layouts[0].down[KEY_LEFTALT] && !layouts[0].down[KEY_F1]);
+        key(KEY_F1, 0); key(KEY_LEFTALT, 0);
+        assert(launcher_shown && !layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
+        assert(!launcher_shown && !layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        key(KEY_LEFTALT, 1);
+        assert(!layouts[0].down[KEY_LEFTALT]);
+        key(KEY_F4, 1);
+        assert(layouts[0].down[KEY_LEFTALT] == 1 && layouts[0].down[KEY_F4] == 1);
+        key(KEY_F4, 0);
+        assert(layouts[0].down[KEY_LEFTALT] == 1 && !layouts[0].down[KEY_F4]);
+        key(KEY_LEFTALT, 0);
+        assert(!layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        puts("PASS Alt+F1 intercepts cleanly without leaking bare Alt; non-intercepted Alt combos lazily forward Alt");
         key(KEY_LEFTCTRL, 1); key(KEY_LEFTCTRL, 0); /* jp's Caps Lock */
         okey(KEY_A, 1); okey(KEY_A, 0); /* A on the us keyboard: one Caps Lock */
         okey(KEY_CAPSLOCK, 1); okey(KEY_CAPSLOCK, 0);

@@ -9,6 +9,11 @@
 # LOCACHY_TRUSTED_SIGNERS names an SSH allowed-signers file: the medium's own
 # /etc/locachy/trusted-signers, which its installer checks fetched source and
 # app preset commits against. Unset, the medium carries none, and says so.
+# Secure Boot signing of the live UEFI chain (shimx64.efi -> signed
+# systemd-boot -> signed kernel) is enabled by either:
+#   - LOCACHY_ISO_SB_KEY + LOCACHY_ISO_SB_CERT (explicit PEM key/cert pair), or
+#   - LOCACHY_ISO_SB_EPHEMERAL=1 (fresh RSA-4096 key under $work/sb, mode 0700).
+# LOCACHY_ISO_SHIM_DIR overrides the shim-signed directory (/usr/share/shim-signed).
 set -euo pipefail
 export LC_ALL=C.UTF-8
 
@@ -105,8 +110,40 @@ else
     signers_note="make-installer: LOCACHY_TRUSTED_SIGNERS is not set: this medium carries no trusted signers, so its installer cannot check the signatures of the source and app presets it fetches (it warns at each fetch)"
     printf '%s\n' "$signers_note" >&2
 fi
+sb_key=${LOCACHY_ISO_SB_KEY:-}
+sb_cert=${LOCACHY_ISO_SB_CERT:-}
+sb_ephemeral=${LOCACHY_ISO_SB_EPHEMERAL:-}
+sb_shim_dir=${LOCACHY_ISO_SHIM_DIR:-/usr/share/shim-signed}
+sb_mode=unsigned
+sb_cert_sha256=
+sb_note=
+if [ -n "$sb_key" ] || [ -n "$sb_cert" ]; then
+    [ -n "$sb_key" ] && [ -n "$sb_cert" ] ||
+        die "LOCACHY_ISO_SB_KEY and LOCACHY_ISO_SB_CERT must both be set together"
+    [ -z "$sb_ephemeral" ] || [ "$sb_ephemeral" = 0 ] ||
+        die "cannot combine LOCACHY_ISO_SB_KEY/LOCACHY_ISO_SB_CERT with LOCACHY_ISO_SB_EPHEMERAL"
+    [ -f "$sb_key" ] && [ -r "$sb_key" ] || die "LOCACHY_ISO_SB_KEY is not a readable file: $sb_key"
+    [ -f "$sb_cert" ] && [ -r "$sb_cert" ] || die "LOCACHY_ISO_SB_CERT is not a readable file: $sb_cert"
+    sb_mode=explicit
+elif [ -n "$sb_ephemeral" ] && [ "$sb_ephemeral" != 0 ]; then
+    [ "$sb_ephemeral" = 1 ] || die "LOCACHY_ISO_SB_EPHEMERAL must be 0 or 1 (got: $sb_ephemeral)"
+    sb_mode=ephemeral
+else
+    sb_note="make-installer: Secure Boot signing is not enabled: this ISO is unsigned for UEFI Secure Boot (set LOCACHY_ISO_SB_KEY+LOCACHY_ISO_SB_CERT or LOCACHY_ISO_SB_EPHEMERAL=1 to sign with shim-signed)"
+    printf '%s\n' "$sb_note" >&2
+fi
+
 if [ "$profile_only" = 0 ]; then
     command -v "$mkarchiso" >/dev/null || die "mkarchiso is not available"
+    if [ "$sb_mode" != unsigned ]; then
+        for tool in sbsign sbverify openssl; do
+            command -v "$tool" >/dev/null || die "$tool is needed for Secure Boot ISO signing"
+        done
+        for bin in "$sb_shim_dir/shimx64.efi" "$sb_shim_dir/mmx64.efi"; do
+            [ -f "$bin" ] && [ -r "$bin" ] ||
+                die "packaged shim binary is missing: $bin (install shim-signed or set LOCACHY_ISO_SHIM_DIR)"
+        done
+    fi
 fi
 
 mkdir -m 755 "$work" "$out"
@@ -279,14 +316,40 @@ if [ "$profile_only" = 1 ]; then
     [ -z "$signers_note" ] || printf '%s\n' "$signers_note" >&2
     exit 0
 fi
+sb_hook=
+if [ "$sb_mode" = ephemeral ]; then
+    mkdir -m 700 "$work/sb"
+    sb_key=$work/sb/iso-sb.key
+    sb_cert=$work/sb/iso-sb.pem
+    openssl req -x509 -newkey rsa:4096 -sha256 -nodes -days 3650 \
+        -subj "/CN=LOCachy Live Medium Signing Key" \
+        -keyout "$sb_key" -out "$sb_cert" >/dev/null 2>&1 ||
+        die "failed to generate ephemeral Secure Boot signing key"
+    chmod 600 "$sb_key"
+    chmod 644 "$sb_cert"
+fi
+if [ "$sb_mode" != unsigned ]; then
+    sb_cert_sha256=$(openssl x509 -in "$sb_cert" -outform DER | openssl dgst -sha256 -r | awk '{print $1}') ||
+        die "failed to compute SHA-256 fingerprint of $sb_cert"
+    [ -n "$sb_cert_sha256" ] || die "failed to compute SHA-256 fingerprint of $sb_cert"
+    sb_hook=$payload/installer/iso-secureboot.sh
+    printf 'make-installer: Secure Boot signing mode: %s; MOK cert (LOCACHY-ISO.cer) SHA-256: %s\n' \
+        "$sb_mode" "$sb_cert_sha256"
+fi
 # Keep the packaged builder intact. This small tracked patch only prevents
-# random-seed writes on read-only optical media; drift in upstream stops here.
+# random-seed writes on read-only optical media and provides the optional
+# Secure Boot signing hook; drift in upstream stops here.
 cp "$(command -v "$mkarchiso")" "$work/mkarchiso"
 patch --batch --fuzz=0 -p1 -d "$work" <"$payload/installer/archiso-readonly-seed.patch"
-"$work/mkarchiso" -w "$work/build" -o "$out" "$profile"
-python3 -I - "$profile" "$out" "$payload" "$catalog" "$origin" <<'PY'
+LOCACHY_ISO_SB_HOOK="$sb_hook" \
+LOCACHY_ISO_SB_KEY="$sb_key" \
+LOCACHY_ISO_SB_CERT="$sb_cert" \
+LOCACHY_ISO_SHIM_DIR="$sb_shim_dir" \
+    "$work/mkarchiso" -w "$work/build" -o "$out" "$profile"
+python3 -I - "$profile" "$out" "$payload" "$catalog" "$origin" "$sb_mode" "$sb_cert_sha256" <<'PY'
 import hashlib, json, pathlib, sys, time
-profile, out, payload, catalog, origin = map(pathlib.Path, sys.argv[1:])
+profile, out, payload, catalog, origin, sb_mode, sb_cert_sha256 = sys.argv[1:]
+profile, out, payload, catalog, origin = map(pathlib.Path, (profile, out, payload, catalog, origin))
 images = sorted(out.glob('*.iso'))
 if len(images) != 1:
     raise RuntimeError('expected exactly one generic installer ISO')
@@ -298,11 +361,16 @@ checksum = digest(image)
 (out / 'SHA256SUMS').write_text(checksum + '  ' + image.name + '\n')
 inputs = {str(path.relative_to(payload)): digest(path) for path in sorted(payload.rglob('*')) if path.is_file()}
 catalog_inputs = {path.name: digest(path) for path in sorted(catalog.iterdir())}
+sb_signed = sb_mode != 'unsigned'
+secure_boot = {'signed': sb_signed, 'shim': 'shimx64.efi' if sb_signed else '',
+               'cert_sha256': sb_cert_sha256, 'mode': sb_mode}
 record = {'cpu_baseline': 'x86-64', 'target_built_on_install': True, 'iso': image.name,
           'sha256': checksum, 'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
           'packages': (profile / 'packages.x86_64').read_text().splitlines(), 'source_sha256': inputs,
-          'source_origin': json.loads(origin.read_text(encoding='utf-8')), 'apps_catalog_sha256': catalog_inputs}
+          'source_origin': json.loads(origin.read_text(encoding='utf-8')), 'apps_catalog_sha256': catalog_inputs,
+          'secure_boot': secure_boot}
 (out / 'build.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
 PY
 printf 'make-installer: ISO output: %s\n' "$out"
 [ -z "$signers_note" ] || printf '%s\n' "$signers_note" >&2
+[ -z "$sb_note" ] || printf '%s\n' "$sb_note" >&2

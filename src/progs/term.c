@@ -121,6 +121,12 @@ static char toast_msg[64];
 static double toast_expire;
 static int toast_col, toast_row, toast_w;
 
+static void dirty_grid_row(int r)
+{
+    int vis = r + view;
+    if (vis >= 0 && vis < rows) dirty[vis] = 1;
+}
+
 static void clear_span(int r, int c0, int c1)
 {
     struct cell b = { ' ', rev ? cur_bg : cur_fg, rev ? cur_fg : cur_bg };
@@ -128,7 +134,7 @@ static void clear_span(int r, int c0, int c1)
     c0 = base_clamp(c0, 0, cols);
     c1 = base_clamp(c1, 0, cols);
     for (int c = c0; c < c1; c++) grid[r * cols + c] = b;
-    dirty[r] = 1;
+    dirty_grid_row(r);
     selection.active = selection.dragging = 0;
     if (soft) soft[r] = 0;
 }
@@ -141,6 +147,7 @@ static void scroll_rows(int r0, int r1, int n, int up)
     if (n <= 0 || r0 > r1) return;
     if (n > r1 - r0 + 1) n = r1 - r0 + 1;
     selection.active = selection.dragging = 0;
+    int view_shifted = 0;
     if (up && r0 == 0 && !in_alt) {
         if (!history) {
             history = calloc((size_t)HISTORY * (size_t)cols, sizeof *history);
@@ -152,20 +159,25 @@ static void scroll_rows(int r0, int r1, int n, int up)
         }
         for (int r = 0; history && r < n; r++) {
             int slot = (hist_head + hist_len) % HISTORY;
-            if (hist_len == HISTORY) hist_head = (hist_head + 1) % HISTORY;
+            int wrapped = hist_len == HISTORY;
+            if (wrapped) hist_head = (hist_head + 1) % HISTORY;
             else hist_len++;
             int keep_c = cols < hist_cols ? cols : hist_cols;
             for (int c = 0; c < hist_cols; c++)
                 history[(size_t)slot * hist_cols + c] = c < keep_c ? grid[r * cols + c] : (struct cell){ ' ', DEF_FG, DEF_BG };
             history_soft[slot] = soft ? soft[r] : 0;
-            if (view > 0 && view < hist_len) view++; /* what is looked at stays */
+            if (view > 0) {
+                if (view < hist_len) view++; /* what is looked at stays */
+                else if (wrapped) view_shifted = 1; /* oldest history line fell off the ring */
+            }
         }
     }
     int keep = r1 + 1 - r0 - n, from = up ? r0 + n : r0, to = up ? r0 : r0 + n;
     if (soft) memmove(soft + to, soft + from, (size_t)keep);
     if (keep > 0) memmove(&grid[to * cols], &grid[from * cols], sizeof *grid * (size_t)(keep * cols));
     for (int r = up ? r1 + 1 - n : r0; r < (up ? r1 + 1 : r0 + n); r++) clear_span(r, 0, cols);
-    for (int r = r0; r <= r1; r++) dirty[r] = 1;
+    if (view_shifted || (view > 0 && r1 < rows - 1)) memset(dirty, 1, (size_t)rows);
+    else for (int r = r0; r <= r1; r++) dirty_grid_row(r);
 }
 
 static void newline(void)
@@ -186,7 +198,7 @@ static void put_cp(uint32_t cp)
     }
     uint32_t fg = rev ? cur_bg : cur_fg, bg = rev ? cur_fg : cur_bg;
     grid[cy * cols + cx] = (struct cell){ cp, fg, bg };
-    dirty[cy] = 1;
+    dirty_grid_row(cy);
     if (wide && cx < cols - 1) grid[cy * cols + ++cx] = (struct cell){ 0, fg, bg }; /* wide placeholder */
     if (cx < cols - 1) cx++;
     else if (autowrap) wrap = 1;
@@ -923,13 +935,16 @@ int main(int argc, char **argv)
                             memcpy(&na[(size_t)r * ncols], &alt_grid[(size_t)(r + shift) * cols], sizeof *na * (size_t)keep);
                             ns[r] = soft[r + shift]; nas[r] = alt_soft[r + shift];
                         }
+                        int cols_changed = ncols != cols;
                         free(grid); free(alt_grid); free(dirty); free(soft); free(alt_soft);
                         grid = ng; alt_grid = na; dirty = nd; soft = ns; alt_soft = nas;
                         cols = ncols; rows = nrows;
                         cy = base_clamp(cy - shift, 0, rows - 1); cx = base_clamp(cx, 0, cols - 1);
                         saved_cx = base_clamp(saved_cx, 0, cols - 1); saved_cy = base_clamp(saved_cy, 0, rows - 1);
                         alt_cx = base_clamp(alt_cx, 0, cols - 1); alt_cy = base_clamp(alt_cy, 0, rows - 1);
-                        top = 0; bot = rows - 1; wrap = view = 0;
+                        top = 0; bot = rows - 1; wrap = 0;
+                        if (cols_changed) view = 0;
+                        else if (view > hist_len) view = hist_len;
                         selection.active = selection.dragging = 0;
                         ws = (struct winsize){ .ws_col = (unsigned short)cols, .ws_row = (unsigned short)rows };
                         ioctl(pty, TIOCSWINSZ, &ws);
@@ -977,7 +992,6 @@ int main(int argc, char **argv)
         for (int reads = 0; reads < 16; reads++) {
             ssize_t n = read(pty, buf, sizeof buf);
             if (n > 0) {
-                if (view > 0) scroll_view(-view); /* new output shows the screen */
                 for (ssize_t i = 0; i < n; i++) {
                     feed(buf[i]);
                 }

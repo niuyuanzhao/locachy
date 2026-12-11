@@ -142,6 +142,47 @@ def local_db_records(db_path="/var/lib/pacman/local", *, name=None, strict=False
     return records
 
 
+def load_local_db_graph(db_path="/var/lib/pacman/local"):
+    """(name -> depends, provides -> [providers], explicitly installed names) of a local pacman DB."""
+    packages, provides_map, explicit_set = {}, {}, set()
+    for name, rec in local_db_records(db_path).items():
+        packages[name] = rec["depends"]
+        for p in [name, *rec["provides"]]:
+            provides_map.setdefault(p, []).append(name)
+        if rec["reason"] == "0":  # pacman omits %REASON% for an explicitly installed package
+            explicit_set.add(name)
+    return packages, provides_map, explicit_set
+
+
+def transitive_closure(roots, packages, provides_map, extra_deps=None):
+    """Compute transitive dependency closure of roots over (packages, provides_map).
+
+    extra_deps: optional mapping {pkg: iterable of extra dependency names} (e.g. active kernel headers for dkms).
+    Returns the set of installed package names reachable from roots.
+    """
+    root_set = set(roots)
+    visited = set()
+    stack = [pkg for pkg in root_set if pkg in packages]
+    while stack:
+        curr = stack.pop()
+        if curr in visited or curr not in packages:
+            continue
+        visited.add(curr)
+        deps = list(packages.get(curr, ()))
+        if extra_deps and curr in extra_deps:
+            deps.extend(extra_deps[curr])
+        for dep in deps:
+            if dep in packages:
+                real_dep = dep
+            else:
+                provs = provides_map.get(dep, ())
+                chosen = [p for p in provs if p in root_set or p in visited]
+                real_dep = chosen[0] if chosen else (sorted(provs)[0] if provs else None)
+            if real_dep and real_dep in packages and real_dep not in visited:
+                stack.append(real_dep)
+    return visited
+
+
 def installed_pkg_version(name, db_path="/var/lib/pacman/local"):
     return local_db_records(db_path, name=name).get(name, {}).get("version", "")
 

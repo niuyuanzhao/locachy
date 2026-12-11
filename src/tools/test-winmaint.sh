@@ -1012,6 +1012,14 @@ class WinmaintTests(unittest.TestCase):
         self.assertIn("gPCMachineExtensionNames=", registration)
         self.assertIn("$extension = '[{42B5FAAE-6536-11D2-AE5A-0000F87571E3}{40B6664F-4972-11D1-A7CA-0000F87571E3}]'", registration)
         self.assertIn("gpupdate.exe", registration)
+        self.assertIn("$gpupdate = Join-Path", registration)
+        self.assertLess(registration.index("-InstallShortcut"), registration.index("gpupdate.exe"))
+        self.assertLess(registration.index("-InstallShortcut"), registration.index("$gpupdate = Join-Path"))
+        self.assertLess(registration.index("$gpupdate = Join-Path"), registration.index("-File $repair"))
+        self.assertLess(registration.index("gpupdate.exe"), registration.index("-File $repair"))
+        self.assertIn("Test-Path -LiteralPath $gpupdate", registration)
+        self.assertIn("Write-LOCachyRegisterLog", registration)
+        self.assertNotIn("throw 'Could not refresh local computer policy.'", registration)
         self.assertNotIn("EventID=1074", registration + cmd)
         self.assertIn("locachy-storage.ps1", wm.SHUTDOWN_PS1)
         self.assertIn("StartOverride", wm.STORAGE_PS1)
@@ -1563,10 +1571,16 @@ class WinmaintTests(unittest.TestCase):
                        "} elseif ($val -ceq 'LOCachy Maintenance Windows (default)') {",
                        "bcdedit /set '{fwbootmgr}' displayorder $fw.LOCachy /addfirst\n",
                        "bcdedit /set '{fwbootmgr}' displayorder $id /remove | Out-Null",
-                       "$link = $shell.CreateShortcut((Join-Path $env:PUBLIC 'Desktop\\Return to LOCachy.lnk'))",
+                       "Join-Path $env:PUBLIC 'Desktop\\Return to LOCachy.lnk'",
+                       "Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs\\Return to LOCachy.lnk'",
+                       "[IO.Directory]::CreateDirectory($parent) | Out-Null",
+                       "$link = $shell.CreateShortcut($shortcutPath)",
                        "Start-Process -FilePath $powershell -Verb RunAs",
                        "[Security.Principal.WindowsBuiltInRole]::Administrator",
                        "$guard = Join-Path $PSScriptRoot 'locachy-win-shutdown.ps1'",
+                       "$alreadyFirst = ($fw.Order.Count -gt 0 -and $fw.Order[0] -eq $fw.LOCachy -and -not (Test-LOCachyWindowsFirst $fw))",
+                       "Write-Host 'LOCachy is already first in the firmware boot order.'",
+                       "Write-Host 'LOCachy starts first again.'",
                        "$answer = Read-Host 'Restart now? [y/N]'",
                        "shutdown.exe /r /t 0"):
             self.assertIn(needle, ret)
@@ -1773,7 +1787,12 @@ Bezeichner {wf_id}
         self.assertIn(r'copy /Y "%SEED%\%%s.ps1" "%LOCACHY%\%%s.ps1" >nul || exit /b 1', cmd)
         self.assertIn(r'-File "%LOCACHY%\locachy-register.ps1"', cmd)
         self.assertIn("-InstallShortcut", wm.REGISTER_PS1)
-        for text in (ret, guard, cmd, wm.STORAGE_PS1, (SRC / "link/locachy-winmaint").read_text(encoding="utf-8")):
+        self.assertIn("$gpupdate = Join-Path", wm.REGISTER_PS1)
+        self.assertLess(wm.REGISTER_PS1.index("-InstallShortcut"), wm.REGISTER_PS1.index("gpupdate.exe"))
+        self.assertLess(wm.REGISTER_PS1.index("-InstallShortcut"), wm.REGISTER_PS1.index("$gpupdate = Join-Path"))
+        self.assertIn("Test-Path -LiteralPath $gpupdate", wm.REGISTER_PS1)
+        self.assertNotIn("throw 'Could not refresh local computer policy.'", wm.REGISTER_PS1)
+        for text in (ret, guard, cmd, wm.REGISTER_PS1, wm.STORAGE_PS1, (SRC / "link/locachy-winmaint").read_text(encoding="utf-8")):
             text.encode("ascii")
         seed = TMP / "r25-seed.img"
         wm.build_seed_image(seed)

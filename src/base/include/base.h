@@ -438,10 +438,11 @@ void panel_containers_invalidate(void); /* the next panel_containers reads the c
 enum panel_block {
     PANEL_BLOCK_NONE, PANEL_BLOCK_VOLUME, PANEL_BLOCK_BLUETOOTH, PANEL_BLOCK_NETWORK,
     PANEL_BLOCK_BATTERY, PANEL_BLOCK_TIME, PANEL_BLOCK_LOCACHY,
-    PANEL_BLOCK_TABLET, /* tablet mode, on a machine that can be one: a click toggles it */
+    PANEL_BLOCK_TABLET, /* tablet mode toggle (legacy / direct message) */
     PANEL_BLOCK_OSK,    /* on-screen keyboard toggle (when enabled or tablet-capable) */
     PANEL_BLOCK_HOME,   /* tablet mode: direct return to Home */
     PANEL_BLOCK_CLOSE,  /* tablet mode: close focused window or quit direct program */
+    PANEL_BLOCK_CC,     /* Control Center enter/exit toggle button */
 };
 /* Tablet mode, process 1's: TABLET_STATE has tablet="0"|"1" (the mode) and
  * capable="0"|"1" (the machine has a SW_TABLET_MODE switch or an

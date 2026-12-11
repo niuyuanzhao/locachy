@@ -485,11 +485,14 @@ class PreparedBuilder(m.LocalBuild):
                      'if [ "$1" = env ]; then '
                      '    shift 2; while [ "${1#*=}" != "$1" ]; do shift; done; '
                      'fi; '
-                     'case "$1:$2" in '
+                     'case "$1:${2:-}" in '
                      '/usr/local/bin/locachy-build:--validate-prepared) '
                      'printf "base 1\\n" >"$root/../out/target-base-packages.txt" ;; '
                      'pacman:-U) printf "install %s\\n" "$*" >>"$TEST_LOG" ;; '
-                     'pacman:-Q) printf "base 1\\nlabwc-locachy 1-1\\n" ;; *) exit 99 ;; esac')
+                     'pacman:-Q) printf "base 1\\nlabwc-locachy 1-1\\n" ;; '
+                     'pacman:-Qlq) printf "check-elf %s\\n" "$3" >>"$TEST_LOG" ;; '
+                     'ldconfig:-X) printf "ldconfig %s\\n" "$*" >>"$TEST_LOG" ;; '
+                     '*) exit 99 ;; esac')
         self.env['TEST_HOST_VERSION'] = '1'
         self.command('pacman', '[ "$*" = -Q ] || exit 99; printf "base %s\\n" "${TEST_HOST_VERSION:-1}"')
         self.command('python3', 'exec "$TEST_PYTHON" "$@"')
@@ -848,6 +851,54 @@ class PreparedBuilder(m.LocalBuild):
         self.assertIn('pikaur -P -w --noedit --noconfirm', calls)
         self.assertTrue((self.handover / 'patched-pkg-1-1-x86_64.pkg.tar.zst').is_file())
         self.assertFalse((self.handover / 'pikaur-1.34-1-any.pkg.tar.zst').exists())
+
+    def test_prepare_base_prunes_unmanaged_packages_and_records_manifest(self):
+        """With keep_roots in plan.json, prepare_base records live deps of
+        temporarily removed local packages, prunes unmanaged drift packages
+        after pacman -Su, and writes pruned-unmanaged.txt before target-base-packages.txt."""
+        plan = self.root / 'plan'
+        plan.mkdir()
+        (plan / 'plan.json').write_text(json.dumps({
+            'recipes': {'example': {'candidate': {'package_version': '1-1'}}},
+            'keep_roots': ['base', 'example'],
+        }))
+        fake_root = self.root / 'fake-root'
+        for name, ver, deps in (('base', '1-1', ()), ('example', '1-1', ('libdep',)),
+                                ('libdep', '1-1', ()), ('stale-compat', '5.4-1', ())):
+            d = fake_root / 'var/lib/pacman/local' / f'{name}-{ver}'
+            d.mkdir(parents=True)
+            body = f'%NAME%\n{name}\n\n%VERSION%\n{ver}\n\n'
+            if deps:
+                body += '%DEPENDS%\n' + '\n'.join(deps) + '\n\n'
+            (d / 'desc').write_text(body)
+        self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
+        self.env['TEST_FAKE_ROOT'] = str(fake_root)
+        # Rewrite the hardcoded / paths in the chroot prepare_base calls to fake_root and scratch keep_extra.
+        text = self.script.read_text()
+        text = text.replace('keep_extra=/run/locachy-keep-extra', f'keep_extra={self.root / "keep-extra"}')
+        text = text.replace('tx_run local-deps / ', f'tx_run local-deps {fake_root} ')
+        text = text.replace('tx_run unmanaged-in-root / ', f'tx_run unmanaged-in-root {fake_root} ')
+        self.script.write_text(text)
+        self.command('pacman',
+                     'echo "pacman $*" >>"$TEST_LOG"; '
+                     'case "$1:${2:-}" in '
+                     '-T:installed) exit 0 ;; -T:*) exit 1 ;; '
+                     '-Sp:aur-tool) exit 1 ;; '
+                     '-Qq:) printf "base\\nexample\\nlibdep\\nstale-compat\\n" ;; '
+                     '-Rdd:*) for a in "$@"; do case "$a" in -*) ;; *) rm -rf "$TEST_FAKE_ROOT/var/lib/pacman/local/$a-"[0-9]* ;; esac; done ;; '
+                     '-Q:stale-compat) echo "stale-compat 5.4-1" ;; '
+                     '-Q:) printf "base 1-1\\nlibdep 1-1\\n" ;; '
+                     '*) exit 0 ;; esac')
+        result = self.run_stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text().splitlines()
+        self.assertIn('pacman -Rdd --noscriptlet --noconfirm example', calls)
+        self.assertIn('pacman -Rdd --noscriptlet --noconfirm stale-compat', calls)
+        self.assertLess(calls.index('pacman -Rdd --noscriptlet --noconfirm stale-compat'),
+                        calls.index('pacman -Q'))
+        self.assertEqual((self.handover / 'pruned-unmanaged.txt').read_text(), 'stale-compat 5.4-1\n')
+        self.assertFalse((fake_root / 'var/lib/pacman/local/stale-compat-5.4-1').exists())
+        self.assertTrue((fake_root / 'var/lib/pacman/local/libdep-1-1').exists())
 
 
 if __name__ == '__main__':

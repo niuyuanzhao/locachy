@@ -32,14 +32,17 @@
       <scrollButton></scrollButton>
     </device>
     <!-- Touchpad profile: tap to click (rc.conf touchpad_clicks: "no" for
-         "press" and "pointing"), clickMethod ("none" for "pointing", omitted
-         otherwise), and scrollMethod (rc.conf touchpad_scroll: "twofinger",
-         "edge", "none", or omitted for "auto" and "circular" so libinput
-         selects its own default or circular-scroll quirk). -->
+         "press" and "pointing"), tapAndDrag and dragLock ("no" for "press"
+         and "pointing", omitted for tap), clickMethod ("none" for "pointing",
+         omitted otherwise), and scrollMethod (rc.conf touchpad_scroll:
+         "twofinger", "edge", "none", or omitted for "auto" and "circular" so
+         libinput selects its own default or circular-scroll quirk). -->
     <device category="touchpad">
       <pointerSpeed>0.4</pointerSpeed>
       <naturalScroll>no</naturalScroll>
       <tap>yes</tap>
+      <tapAndDrag></tapAndDrag>
+      <dragLock></dragLock>
       <clickMethod></clickMethod>
       <scrollMethod></scrollMethod>
     </device>

@@ -24,7 +24,10 @@ information and f copies the host-key fingerprint.
 The keyboard-layout action selects US, Japanese JIS or a standard console/XKB
 layout name using the installed `keytable`. The table lives under `/run` and
 applies to Rescue and its optional target terminal, not the installed system's
-settings. Recovery passphrases are hidden; showing one is an explicit action.
+settings. **Network (nmtui)** opens `nmtui` in `term` without requiring an
+unlocked target so Wi-Fi or wired connections can be configured before repair;
+exiting it returns to Rescue and refreshes status. Recovery passphrases are
+hidden; showing one is an explicit action.
 
 Exit stops the cable service, unmounts owned filesystems and closes owned
 mappings. A busy or changed resource is not forcibly removed: cleanup fails
@@ -55,9 +58,15 @@ Terminal or installation automatically.
 **Enable repair** is a separate confirmation. Rescue asks for the recovery
 passphrase again, closes its read-only resources, verifies the same identities,
 and reopens root and the identified ESP read/write. The optional **Target
-terminal** runs `arch-chroot` only after this authorization. It does not itself
-update packages, rebuild boot files, change keyslots or enroll a TPM. An
-incorrect second passphrase leaves the target closed, not silently writable.
+terminal** runs `arch-chroot` only after this authorization, starting a login
+shell with `/usr/local/sbin` and `/usr/local/bin` in `PATH` and
+`LOCACHY_RESCUE_TARGET=1` so tools such as `locachy-pkg rebuild` can run inside
+the chroot. When the live system has upstream DNS resolvers, the terminal runs
+in a private mount namespace with read-only bind mounts supplying live DNS to
+`/etc/resolv.conf` and (if present as a regular file) the target's
+`/etc/netns/locachy-net/resolv.conf` without modifying the target disk. It does
+not itself update packages, rebuild boot files, change keyslots or enroll a TPM.
+An incorrect second passphrase leaves the target closed, not silently writable.
 
 The helper journals random session mapper names, DM UUIDs, device numbers and
 kernel mount IDs in root-only `/run/locachy-rescue/storage.json`. It does not

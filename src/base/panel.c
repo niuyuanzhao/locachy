@@ -319,6 +319,32 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
             l->mid_x0 = left;
         }
     }
+    if (s->can_cc) {
+        const struct panel_font *btnf = panel_font(h / 2, 1);
+        if (!btnf) btnf = row;
+        int bfw = rw, bfh = rh;
+        panel_font_size(btnf, &bfw, &bfh);
+        /* TRANSLATORS: top bar button: opens/closes Control Center; keep very short. */
+        const char *cc_lbl = C_("panel", "Ctrl");
+        int by = inset > 1 ? inset : 1, bh_box = h - 2 * by;
+        int pad_b = bfw / 2 > 4 ? bfw / 2 : 4;
+        int nbw = panel_text_width(cc_lbl, btnf) + 2 * pad_b;
+        int bx0 = right - nbw;
+        if (bh_box > 2 && bx0 > left) {
+            uint32_t btn_bg = s->cc_open ? theme_argb(THEME_ACCENT, 0xFF46669Au)
+                                         : theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
+            uint32_t btn_fg = s->cc_open ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : fg;
+            panel_fill(px, w, h, stride, bx0, by, nbw, bh_box, btn_bg);
+            panel_fill(px, w, h, stride, bx0, by, nbw, 1, s->palette.border);
+            panel_fill(px, w, h, stride, bx0, by + bh_box - 1, nbw, 1, s->palette.border);
+            panel_fill(px, w, h, stride, bx0, by, 1, bh_box, s->palette.border);
+            panel_fill(px, w, h, stride, bx0 + nbw - 1, by, 1, bh_box, s->palette.border);
+            panel_text(px, w, h, stride, bx0 + pad_b, by + (bh_box - bfh) / 2, cc_lbl, btn_fg, btn_bg, btnf);
+            hit(l, bx0, bx0 + nbw, PANEL_BLOCK_CC);
+            l->mid_x1 = bx0;
+            right = bx0 - (gap > 3 ? gap / 2 : 2);
+        }
+    }
     const struct status_fields *f = &s->status_fields;
     enum { RIGHT, LEFT };
     /* Placement order is also overflow priority: start at the right edge
@@ -334,8 +360,6 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         { f->bluetooth, f->bt_device, RIGHT, 7, 0, s->have_status && f->bluetooth[0], PANEL_BLOCK_BLUETOOTH },
         { f->volume, f->mic, RIGHT, 9, 0, s->have_status, PANEL_BLOCK_VOLUME },
         /* TRANSLATORS: status bar: keep short. */
-        { _("Tablet"), s->tablet_on ? _("on") : _("off"), RIGHT, 6, 0, s->have_status && s->tablet_capable, PANEL_BLOCK_TABLET },
-        /* TRANSLATORS: status bar: keep short. */
         { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 4, 0, s->have_status && s->osk_capable, PANEL_BLOCK_OSK },
         { _("IME"), s->ime, RIGHT, 3, 0, s->ime[0], PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
         { s->title, s->sub, LEFT, 12, 0, 1, PANEL_BLOCK_NONE },
@@ -349,7 +373,7 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
             enum panel_block id = blocks[i].id;
             int essential = id == PANEL_BLOCK_VOLUME ||
-                            (s->tablet_on && (id == PANEL_BLOCK_TABLET || id == PANEL_BLOCK_OSK));
+                            (s->tablet_on && id == PANEL_BLOCK_OSK);
             if (!blocks[i].visible || !essential) continue;
             int bw_i = blocks[i].min * rw;
             int tw_i = panel_text_width(blocks[i].top, row), bw_b = panel_text_width(blocks[i].bottom, row);
@@ -371,7 +395,7 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         if (side == RIGHT) {
             enum panel_block id = blocks[i].id;
             int essential = id == PANEL_BLOCK_VOLUME ||
-                            (s->tablet_on && (id == PANEL_BLOCK_TABLET || id == PANEL_BLOCK_OSK));
+                            (s->tablet_on && id == PANEL_BLOCK_OSK);
             if (!essential && (s->tablet_on || reserve > 0)) {
                 int need_right = 0;
                 if (id == PANEL_BLOCK_TIME || id == PANEL_BLOCK_BATTERY ||

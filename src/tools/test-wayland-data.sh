@@ -36,6 +36,7 @@ build wdata "${cc[@]}" "$src/tools/test-wayland-data.c" "${base_link[@]}" -o "$o
 build wdata-san "${cc[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer "$src/tools/test-wayland-data.c" \
     "${base_link[@]}" -o "$out/wdata-san" || true
 build client "${cc[@]}" "$src/tools/test-clipboard-client.c" "${base_link[@]}" -o "$out/client" || true
+build clipboard "${cc[@]}" "$src/progs/clipboard.c" "${base_link[@]}" -o "$out/clipboard" || true
 # A direct (static, musl-style) build has no Wayland: the stubs compile alone.
 if ! build stubs gcc -O2 -Wall -Wextra -Werror -I"$src/base/include" -c "$src/base/wayland-data.c" -o "$out/stubs.o"; then
     :
@@ -67,7 +68,7 @@ if [ "$(id -u)" != 0 ]; then
     unshare --user --map-root-user --mount --pid --fork true 2>/dev/null ||
         missing+=("user namespaces (unshare --user --map-root-user --mount --pid)")
 fi
-[ -x "$out/wdata-san" ] && [ -x "$out/client" ] || missing+=("its programs (the FAIL build lines above)")
+[ -x "$out/wdata-san" ] && [ -x "$out/client" ] && [ -x "$out/clipboard" ] || missing+=("its programs (the FAIL build lines above)")
 if [ "${#missing[@]}" -gt 0 ]; then
     reason=${missing[0]}
     for m in "${missing[@]:1}"; do reason="$reason; $m"; done
@@ -236,6 +237,29 @@ next line
     check "[[ \$r == \"get status=0 \"*\" sealed=1 data=$primary_want\" ]]" \
         "clearing the regular selection leaves the exact foreign primary bytes" "$r"
     kill "$psrc" 2>/dev/null || true
+
+    export LOCACHY_CLIPBOARD_SOCKET="$out/clip.sock"
+    "$out/clipboard" --serve >"$out/clip-daemon.log" 2>&1 &
+    clip_pid=$!
+    for _ in $(seq 1 50); do [ -S "$LOCACHY_CLIPBOARD_SOCKET" ] && break; sleep 0.05; done
+    for _ in $(seq 1 50); do "$out/clipboard" status 2>/dev/null | grep -q wayland=connected && break; sleep 0.05; done
+    ask key >/dev/null
+    r1=$(ask "set daemon-first 中文")
+    r2=$(ask "set daemon-second 中文")
+    check "[[ \$r1 == \"set status=0 \"* && \$r2 == \"set status=0 \"* ]]" \
+        "two sets under one input serial succeed while clipboard --serve is running" "$r1 / $r2"
+    "$out/clipboard" sync >/dev/null
+    got=$("$out/clipboard" get 2>/dev/null || true)
+    check "[[ \$got == \"daemon-second 中文\" ]]" \
+        "clipboard --serve captures the latest Wayland selection and serves it" "$got"
+    got=$(client read "text/plain;charset=UTF-8" || true)
+    check "[[ \$got == \"daemon-second 中文\" ]]" \
+        "external reader receives uppercase charset MIME from clipboard --serve" "$got"
+    r=$(ask get)
+    check "[[ \$r == \"get status=0 \"*\" sealed=1 data=$(hex "daemon-second 中文")\" ]]" \
+        "window reads back the selection after clipboard --serve takeover" "$r"
+    kill -TERM "$clip_pid" 2>/dev/null || true
+    wait "$clip_pid" 2>/dev/null || true
 
     r=$(ask where)
     ox=$(sed -n "s/.* x=\(-*[0-9]*\).*/\1/p" <<<"$r"); oy=$(sed -n "s/.* y=\(-*[0-9]*\).*/\1/p" <<<"$r")

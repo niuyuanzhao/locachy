@@ -359,6 +359,12 @@ def validate_builds(plan, run, base_manifest):
                                        passed=gate.get("passed"), sha256=data["test_source"]["sha256"]))
         shutil.copyfile(run / 'out' / 'target-packages.txt', directory / 'target-packages.txt')
         shutil.copyfile(base_manifest, directory / 'target-base-packages.txt')
+        pruned_src = run / 'out' / 'pruned-unmanaged.txt'
+        pruned_dst = directory / 'pruned-unmanaged.txt'
+        if pruned_src.is_file() and not pruned_src.is_symlink():
+            shutil.copyfile(pruned_src, pruned_dst)
+        else:
+            pruned_dst.unlink(missing_ok=True)
         old = directory / 'gate'
         if old.exists():
             shutil.rmtree(old)
@@ -367,6 +373,8 @@ def validate_builds(plan, run, base_manifest):
                     test_hash=data['test_source']['sha256'], source_sha256=data['test_source']['sha256'])
         item.update(tests=gate, target_packages_sha256=tx.file_hash(directory / 'target-packages.txt'),
                     target_base_sha256=tx.file_hash(directory / 'target-base-packages.txt'))
+        if pruned_dst.is_file():
+            item['pruned_unmanaged_sha256'] = tx.file_hash(pruned_dst)
         tx.write_json(directory / 'result.json', item)
 
 
@@ -502,16 +510,18 @@ def build_inputs(plan_path, *, name=None):
         assume.extend((p, None) for p in entry.get("provides", ()) if p)
     constraints = [f"{package}={version}" if version else package for package, version in assume]
     return {"names": names, "providers": providers, "assume": constraints, "missing": missing,
+            "keep_roots": list(plan.get("keep_roots", ())),
             "recipes": sorted(recipes), "aur": sorted(aur), "test_source": plan.get("test_source", {}).get("snapshot")}
 
 
 def snapshot(state_dir, sync_dir, pacman_config, host_sha256, recipes, candidate_locks=None, test_source=None,
-             missing=None, aur=None):
+             missing=None, aur=None, keep_roots=None):
     """recipes maps local names to {baseline_dir, recipe_dir, candidate}.
     aur maps host AUR package names to {version, target_version, reason, provides, patch_path?}.
     No recipe is evaluated here; every input hash is rechecked before preparation.
     missing: declared repository packages the host lacks, installed in the
-    same transaction (and so in its build and contract roots)."""
+    same transaction (and so in its build and contract roots).
+    keep_roots: declared closure roots used to prune unmanaged packages in disposable roots."""
     parent = Path(state_dir) / "transactions"
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory = Path(tempfile.mkdtemp(prefix="plan-", dir=parent))
@@ -564,6 +574,12 @@ def snapshot(state_dir, sync_dir, pacman_config, host_sha256, recipes, candidate
                 "host_sha256": host_sha256, "sync_sha256": tree_hash(directory / "sync"),
                 "config_sha256": file_hash(directory / "pacman.conf"), "recipes": pins,
                 "aur": aur_pins, "candidate_locks": candidate_locks or {}, "missing": missing}
+        if keep_roots is not None:
+            cleaned_roots = sorted(set(keep_roots))
+            if any(not PACKAGE_NAME.fullmatch(name) for name in cleaned_roots):
+                raise TransactionError("invalid keep root package name")
+            if cleaned_roots:
+                data["keep_roots"] = cleaned_roots
         if test_source is not None:
             source = Path(test_source).resolve()
             digest = test_source_hash(source)
@@ -709,6 +725,15 @@ def prepared_result(directory, name, data):
         if not path.is_file() or path.is_symlink() or file_hash(path) != result.get(field):
             raise TransactionError(f"{name}: candidate target dependency manifest changed")
         package_versions(path.read_text())
+    pruned_hash = result.get("pruned_unmanaged_sha256")
+    pruned_path = prepared / "pruned-unmanaged.txt"
+    if pruned_hash is not None:
+        if not pruned_path.is_file() or pruned_path.is_symlink() or file_hash(pruned_path) != pruned_hash:
+            raise TransactionError(f"{name}: candidate pruned-unmanaged manifest changed")
+        if pruned_path.read_text().strip():
+            package_versions(pruned_path.read_text())
+    elif pruned_path.exists() or pruned_path.is_symlink():
+        raise TransactionError(f"{name}: unexpected pruned-unmanaged manifest")
     aur = aur_entries(data)
     if name in aur:
         if not result.get("version"):
@@ -1202,13 +1227,25 @@ def preview_manifest(output):
 def verify_install_versions(transaction_output, directory, results):
     """Every version pacman is about to install must have been in each local
     candidate's actual test root. Build-only packages may be absent on host;
-    different versions may not masquerade as the tested dependency set."""
+    different versions may not masquerade as the tested dependency set.
+    An unmanaged package pruned from the disposable root before testing is
+    allowed only when not in results and recorded with the exact version in
+    pruned-unmanaged.txt."""
     lines = transaction_output.decode() if isinstance(transaction_output, bytes) else transaction_output
     selected = package_versions(lines)
     for name, result in results.items():
-        tested = package_versions((Path(directory) / "prepared" / name / "target-packages.txt").read_text())
+        prepared = Path(directory) / "prepared" / name
+        tested = package_versions((prepared / "target-packages.txt").read_text())
+        pruned_path = prepared / "pruned-unmanaged.txt"
+        pruned = {}
+        if result.get("pruned_unmanaged_sha256") is not None and pruned_path.is_file() and not pruned_path.is_symlink():
+            text = pruned_path.read_text()
+            if text.strip():
+                pruned = package_versions(text)
         for package, version in selected.items():
             if tested.get(package) != version:
+                if package not in results and package not in tested and pruned.get(package) == version:
+                    continue
                 raise TransactionError(f"{name}: {package}={version} was not tested in the candidate root")
         if selected.get(name) != result["version"]:
             raise TransactionError(f"{name}: package transaction does not select its tested artifact version")
@@ -1607,6 +1644,46 @@ def _cached_files(cache_dir, root_dir, names, *, providers=None):
         print(path)
 
 
+def _unmanaged_in_root(root, plan_path, keep_extra=None):
+    """Print installed packages in root outside the plan's keep_roots closure."""
+    plan = read_json(plan_path)
+    keep_roots = plan.get("keep_roots")
+    if not keep_roots:
+        return 0
+    roots = set(keep_roots) | set(plan.get("missing", ()))
+    if keep_extra:
+        extra_path = Path(keep_extra)
+        if extra_path.is_file() and not extra_path.is_symlink():
+            for line in extra_path.read_text(encoding="utf-8").splitlines():
+                name = line.strip()
+                if name:
+                    roots.add(name)
+    stack = _stack()
+    packages, provides_map, _ = stack.load_local_db_graph(os.path.join(root, "var/lib/pacman/local"))
+    keep = stack.transitive_closure(roots, packages, provides_map)
+    for name in sorted(set(packages) - keep):
+        print(name)
+    return 0
+
+
+def _local_deps(root, names):
+    """Print direct dependencies (resolved via provides_map) of installed packages in root."""
+    stack = _stack()
+    packages, provides_map, _ = stack.load_local_db_graph(os.path.join(root, "var/lib/pacman/local"))
+    deps = set()
+    for name in names:
+        for dep in packages.get(name, ()):
+            if dep in packages:
+                deps.add(dep)
+            else:
+                provs = provides_map.get(dep, ())
+                if provs:
+                    deps.add(sorted(provs)[0])
+    for dep in sorted(deps):
+        print(dep)
+    return 0
+
+
 def _check_coinstall_deps(root):
     """Verify every recorded dependency in root's local pacman DB (other than initramfs)."""
     stack = _stack()
@@ -1673,14 +1750,14 @@ def _aur_elf_resolve_cmd(base_root, ei_class, e_machine, gp, host_arch=None):
     return root_cmd("ldd", gp)
 
 
-def _check_aur_elfs(root, pkg, builds_path):
-    """Verify ELF shared library resolution for a co-installed prepared AUR package."""
+def _check_pkg_elfs(root, pkg, builds_path=None):
+    """Verify ELF shared library resolution for a co-installed prepared package (local or AUR)."""
     import struct
     parse_desc_file = _stack().parse_desc_file
     root_real, host_root = os.path.realpath(root), os.environ.get("LOCACHY_ELF_CHECK_HOST_ROOT", "/")
     host_root_real, english, host_arch = os.path.realpath(host_root), dict(os.environ, LC_ALL="C"), os.uname().machine
     pkg_names = [pkg]
-    if os.path.isfile(builds_path):
+    if builds_path and os.path.isfile(builds_path):
         with open(builds_path, encoding="utf-8") as f:
             pkg_names.extend(e["name"] for e in json.load(f).get(pkg, {}).get("extra_artifacts", [])
                              if e.get("name") and e["name"] not in pkg_names)
@@ -1871,6 +1948,9 @@ def _check_aur_elfs(root, pkg, builds_path):
     return 0
 
 
+_check_aur_elfs = _check_pkg_elfs
+
+
 def _cli(argv=None):
     parser = argparse.ArgumentParser(prog="locachy_transaction.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1903,9 +1983,15 @@ def _cli(argv=None):
                              func=lambda a: (tuple(print(p) for p, _ in package_outputs(a.dirs, newest=True, strict=False, names=[a.name]).values()), 0)[1]),
         "write-untrusted": dict(args=(("dest",), ("src",), ("quiet", {"nargs": "?", "default": ""})),
                                 func=lambda a: write_untrusted_keys(a.dest, Path(a.src).read_text().splitlines(), quiet=bool(a.quiet))),
+        "unmanaged-in-root": dict(args=(("root",), ("plan",), ("--keep-extra", {"default": None})),
+                                  func=lambda a: _unmanaged_in_root(a.root, a.plan, a.keep_extra)),
+        "local-deps": dict(args=(("root",), ("names", {"nargs": "*"})),
+                           func=lambda a: _local_deps(a.root, a.names)),
         "check-coinstall-deps": dict(args=(("root",),), func=lambda a: _check_coinstall_deps(a.root)),
-        "check-aur-elfs": dict(args=(("root",), ("pkg",), ("builds_json",)),
-                               func=lambda a: _check_aur_elfs(a.root, a.pkg, a.builds_json)),
+        "check-aur-elfs": dict(args=(("root",), ("pkg",), ("builds_json", {"nargs": "?", "default": None})),
+                               func=lambda a: _check_pkg_elfs(a.root, a.pkg, a.builds_json)),
+        "check-pkg-elfs": dict(args=(("root",), ("pkg",), ("builds_json", {"nargs": "?", "default": None})),
+                               func=lambda a: _check_pkg_elfs(a.root, a.pkg, a.builds_json)),
     })
     args = parser.parse_args(argv)
     try:

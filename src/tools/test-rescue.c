@@ -32,6 +32,7 @@ void screen_cursor(int shape) { (void)shape; }
 static char *path(const char *name);
 #define RESCUE_HELPER path("helper")
 #define RESCUE_TERM path("term")
+#define RESCUE_NMTUI path("nmtui")
 #define RESCUE_SYSTEMCTL path("systemctl")
 #define RESCUE_RUN_DIR path("run")
 #define RESCUE_KEYTABLE path("keytable")
@@ -84,6 +85,8 @@ static int fake(int argc, char **argv)
         return exists("power-fail") ? 1 : 0;
     }
     if (!strcmp(base, "term")) {
+        if (argc == 2 && !strcmp(argv[1], RESCUE_NMTUI))
+            return exists("nmtui-fail") ? 1 : 0;
         assert(argc == 3 && !strcmp(argv[1], RESCUE_HELPER) && !strcmp(argv[2], "target-terminal"));
         return exists("term-fail") ? 1 : 0;
     }
@@ -335,7 +338,7 @@ static void reset(void)
     memset(grid, 0, sizeof grid); memset(copied, 0, sizeof copied);
     for (int r = 0; r < MAX_ROWS; r++) { memset(grid[r], ' ', MAX_COLS); grid[r][MAX_COLS] = '\0'; }
     const char *files[] = { "calls", "stdin", "ro", "rw", "active", "empty", "busy", "hang", "hang-ready", "malformed",
-        "oversize", "term-fail", "keytable-fail", "bad-key", "lying-cleanup", "descendant", "esp-blocked", "old-stub", "power-fail" };
+        "oversize", "term-fail", "nmtui-fail", "keytable-fail", "bad-key", "lying-cleanup", "descendant", "esp-blocked", "old-stub", "power-fail" };
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) remove_file(files[i]);
 }
 static void run(const char *name)
@@ -496,7 +499,22 @@ int main(int argc, char **argv)
     reset(); write_file("term-fail", ""); write_file("rw", "");
     k(WAIT_JOB); action(A_TERMINAL); k(WAIT_JOB); k(SNAP); exit_events();
     run("target terminal failure returns to Rescue instead of exiting it");
-    assert(strstr(history, "Target terminal failed"));
+    assert(strstr(history, "target-terminal failed"));
+
+    reset(); write_file("empty", "");
+    int net_so = screen_opens, net_sr = screen_releases, net_ko = key_opens, net_kr = key_releases;
+    k(WAIT_JOB); action(A_NETWORK); k(WAIT_JOB); k(SNAP); exit_events();
+    run("Network (nmtui) runs via term even while target is closed and restores Rescue");
+    assert(strstr(slurp("calls"), "term|") && strstr(slurp("calls"), "/nmtui\n"));
+    assert(strstr(slurp("calls"), "helper|status\nterm|") && strstr(slurp("calls"), "/nmtui\nhelper|status\nhelper|cleanup\n"));
+    assert(screen_opens - net_so >= 2 && screen_releases - net_sr >= 2 && key_opens - net_ko >= 2 && key_releases - net_kr >= 2);
+
+    reset(); write_file("empty", ""); write_file("nmtui-fail", "");
+    k(WAIT_JOB); action(A_NETWORK); k(WAIT_JOB); k(SNAP); exit_events();
+    run("Network (nmtui) failure returns to Rescue with generalized notice");
+    assert(strstr(history, "nmtui failed") && strstr(history, "Rescue remains open"));
+    assert(!strstr(history, "Target terminal failed"));
+
     reset(); setenv("LOCACHY_RESCUE_BOOT", "1", 1);
     k(WAIT_JOB); k(CTRL_Q); k(WAIT_JOB); k(SNAP);
     k('b'); k(SNAP); k('\n'); k(SNAP); k('b'); k('n'); k('p'); k(SNAP); k(27); k(SNAP); /* Enter, n, Esc: no */

@@ -18,11 +18,12 @@
 
 直连程序和共享显示都经过 libinput，配置方式相同：
 
-- **轻触点击**对应 libinput 的 tapping 设置。`base/pointer.c` 在配置设备时读取 `touchpad_clicks`。共享显示方面，settings 在 labwc `rc.xml` 的 `<libinput><device category="touchpad">` 配置中写入 `<tap>yes</tap>` 或 `<tap>no</tap>`。labwc 只给每个设备匹配最合适的一个配置，因此 `pointerSpeed` 和 `naturalScroll` 在 `<device>` 和 `<device category="touchpad">` 中各写一份。
-- **仅指点：按压。** clickpad（内核 `INPUT_PROP_BUTTONPAD`）表面下只有一个按键 `BTN_LEFT`，libinput 没有关闭它的设置。点击方式 `none` 只去掉软件按键区，之后按压任何位置都是左键。labwc 手册说 `none` 不产生按键事件，但 libinput 1.32 实际并非如此。因此，settings 为每个现有的 clickpad 在 libinput 本地 quirks 文件 `/etc/libinput/local-overrides.quirks` 中写一节 `AttrEventCode=-BTN_LEFT`。libinput quirks 不能按输入属性匹配，所以这一节按 udev 类型、总线、厂商、产品和名称匹配该设备。libinput 打开设备时会去掉这个事件码，触摸板仍可指点、滚动和使用手势。
+- **轻触点击**对应 libinput 的 tapping 设置。`base/pointer.c` 在配置设备时读取 `touchpad_clicks`，关闭轻触时同时显式关闭轻触拖拽（tap-and-drag）与拖拽锁定（drag-lock）。共享显示方面，settings 在 labwc `rc.xml` 的 `<libinput><device category="touchpad">` 配置中写入 `<tap>yes</tap>` 或 `<tap>no</tap>`（关闭轻触时同时写入 `<tapAndDrag>no</tapAndDrag>` 和 `<dragLock>no</dragLock>`）。labwc 只给每个设备匹配最合适的一个配置，因此 `pointerSpeed` 和 `naturalScroll` 在 `<device>` 和 `<device category="touchpad">` 中各写一份。
+- **仅指点：按压。** clickpad（内核 `INPUT_PROP_BUTTONPAD`）表面下有按压微动，libinput 没有关闭它的设置。点击方式 `none` 只去掉软件按键区，之后按压任何位置都是左键。labwc 手册说 `none` 不产生按键事件，但 libinput 1.32 实际并非如此。因此，settings 为每个现有的 clickpad 在 libinput 本地 quirks 文件 `/etc/libinput/local-overrides.quirks` 中写一节 `AttrEventCode=-BTN_LEFT;-BTN_RIGHT;-BTN_MIDDLE`。libinput quirks 不能按输入属性匹配，所以这一节按 udev 类型、总线、厂商、产品和名称匹配该设备。当 `touchpad_clicks="pointing"` 时，`locachy-seat` 会在 `udevadm settle` 后再次运行 `settings --apply`，避免晚探测的 clickpad 漏写 quirk。libinput 打开设备时会去掉这些事件码，触摸板仍可指点、滚动和使用手势。
 - **仅指点：点击方式。** settings 同时为 labwc 写入 `<clickMethod>none</clickMethod>`，`pointer.c` 也设置相同的方式，因为既然没有点击，软件按键区就没有用处。去掉后，从底部区域开始的手指可以立即指点。高度 50 mm 及以上的触摸板上，libinput 的拇指检测仍会暂时忽略在那里缓慢移动的手指。
 - **独立按键照常工作。** TrackPoint 的按键属于 TrackPoint 自己的输入设备。即使硬件上接在触摸板上（Synaptics pass-through、RMI4 F03、Elantech），内核也会把它们转到 TrackPoint 设备。自带按键的触摸板有 `BTN_LEFT` 和 `BTN_RIGHT`，不是 clickpad，不会匹配任何一节，只有轻触点击被关闭。
 - **例外：顶部软件按键。** ThinkPad *40 系列（`INPUT_PROP_TOPBUTTONPAD`）没有实体 TrackPoint 按键，它的 TrackPoint 按键是 clickpad 表面的一部分，选“仅指点”后这些按键也不再点击。
+- **硬件限制：伪装为普通鼠标的 HID 触摸板。** 部分微型笔记本的触摸板只向内核上报标准 USB HID 鼠标（libinput 识别为无轻触能力的鼠标而非触摸板），单指/双指轻触由控制器固件直接转成 `BTN_LEFT` 与实体左键同节点上报，libinput 触摸板规则无法接管；未检测到标准触摸板时，设置页会给出相应提示。
 
 只要保持“仅指点”，这些 quirks 节就会保留，包括以前见过的 clickpad 的节。`settings --apply` 在开机和唤醒后运行，那时触摸板驱动可能还没完成识别，如果那时删除就会丢失这些节。第一次接入的 clickpad 会在下一次 `settings --apply` 或打开 settings 时得到自己的节。改选其他取值会删除所有这些节，文件其余部分（包括触摸板绕边滚动的那一节）保持不变。
 

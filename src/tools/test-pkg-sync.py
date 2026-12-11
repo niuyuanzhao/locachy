@@ -265,7 +265,7 @@ class Sync(unittest.TestCase):
         self.assertIn("libinput-tools", selected[0])
         self.assertIn("labwc-locachy", selected[0])
         self.assertEqual(snapshot[0][0][3], "host-before")
-        self.assertEqual(snapshot[0][1], {"test_source": pkg.SRC})
+        self.assertEqual(snapshot[0][1]["test_source"], pkg.SRC)
         self.assertEqual(installed, [("reference", self.baseline)])
 
     def test_the_machines_vulkan_driver_comes_before_what_needs_one(self):
@@ -615,6 +615,64 @@ class Sync(unittest.TestCase):
                 mock.patch.object(pkg.lsys, "capture_command", fake_build), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(pkg.cmd_apply([]), pkg.PROVIDERS_NEEDED)
+
+    def test_sync_purges_unmanaged_before_rebuilding_dirty_local_packages(self):
+        plain_dir = self.root / "plain-local"
+        plain_dir.mkdir()
+        self.installed = {"base": [], "plain-local": [], "stale-compat": []}
+        self.leaves = ["base", "plain-local"]
+        self.baseline = {"plain-local": str(plain_dir)}
+        self.patch("tracked_recipes", lambda recipes: {})
+        self.patch("local_rebuilds", lambda *args: [("plain-local", "host libraries or build tools changed")])
+        upstream = types.SimpleNamespace(is_git_tracked=lambda path: False)
+        self.patch("helper_module", lambda name: upstream if name == "locachy_upstream" else self.fail(name))
+        events = []
+
+        def pacman(command, *, quiet=False):
+            events.append(("pacman", list(command)))
+            if "-Rns" in command:
+                for p in command[command.index("--noconfirm") + 1:]:
+                    self.installed.pop(p, None)
+            return True
+
+        def run_cmd(cmd, net=False):
+            events.append(("build", list(cmd), "stale-compat" in self.installed))
+            return True
+
+        self.patch("run_pacman", pacman)
+        self.patch("run", run_cmd)
+        self.assertEqual(self.sync(), 0)
+        self.assertNotIn("stale-compat", self.installed)
+        purge_idx = next(i for i, e in enumerate(events) if e[0] == "pacman" and "-Rns" in e[1] and "stale-compat" in e[1])
+        build_idx = next(i for i, e in enumerate(events) if e[0] == "build" and e[1] == [pkg.BUILD_TOOL, "-i", "-r", "--local", "plain-local"])
+        self.assertLess(purge_idx, build_idx)
+        self.assertIs(events[build_idx][2], False)  # stale-compat was already removed before local rebuild
+
+    def test_rebuild_locachy_honors_rescue_target_opt_in(self):
+        level = self.root / "level"
+        level.write_text("x86-64-v3\n", encoding="utf-8")
+        rc = self.root / "rc.conf"
+        rc.write_text("", encoding="utf-8")
+        built = []
+        with mock.patch.object(pkg, "on_host_root", lambda: False), \
+                mock.patch.object(pkg, "LEVEL_FILE", str(level)), \
+                mock.patch.object(pkg, "CPU_FILE", str(self.root / "no-cpu")), \
+                mock.patch.object(pkg, "RC_CONF", str(rc)), \
+                mock.patch.object(pkg, "BUILT_HOST_FILE", str(self.root / "no-built")), \
+                mock.patch.object(pkg, "SOURCE_UNBUILT_FILE", str(self.root / "no-unbuilt")), \
+                mock.patch.object(pkg, "host_hash", lambda: "hash1"), \
+                mock.patch.object(pkg, "source_built", lambda src: 0), \
+                mock.patch.object(pkg, "run", lambda cmd, **kw: built.append(list(cmd)) or True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            # Without LOCACHY_RESCUE_TARGET=1 and not on host root: skipped.
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LOCACHY_RESCUE_TARGET", None)
+                self.assertTrue(pkg.rebuild_locachy())
+                self.assertEqual(built, [])
+            # With LOCACHY_RESCUE_TARGET=1: runs make.sh --boot.
+            with mock.patch.dict(os.environ, {"LOCACHY_RESCUE_TARGET": "1"}):
+                self.assertTrue(pkg.rebuild_locachy())
+                self.assertEqual(built, [["sh", os.path.join(pkg.SRC, "make.sh"), "--boot", "x86-64-v3", "x86-64-v3"]])
 
 
 class VulkanDriver(unittest.TestCase):

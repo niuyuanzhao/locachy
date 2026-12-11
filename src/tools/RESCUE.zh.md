@@ -10,7 +10,7 @@ Rescue 是安装介质中的独立程序，与 Terminal 分开。它有自己的
 
 Rescue 启动时不会解锁磁盘，也不会启用远程访问。用键盘或指针选择操作。状态、可选择的操作输出和控制区分开显示。Tab 切换区域；方向键、滚轮、PgUp/PgDn 滚动。Ctrl+C 复制选中文本，a 复制 SSH 连接信息，f 复制主机密钥指纹。
 
-键盘布局操作可以选择 US、Japanese JIS 或标准 console/XKB 布局名，使用已安装的 `keytable`。布局表放在 `/run`，只作用于 Rescue 及其可选的目标终端，不改变已安装系统的设置。恢复口令默认隐藏；显示口令必须显式操作。
+键盘布局操作可以选择 US、Japanese JIS 或标准 console/XKB 布局名，使用已安装的 `keytable`。布局表放在 `/run`，只作用于 Rescue 及其可选的目标终端，不改变已安装系统的设置。**Network (nmtui)** 在 `term` 中打开 `nmtui`，无需先解锁目标磁盘即可在修复前连接无线或有线网络；退出后自动回到 Rescue 并刷新状态。恢复口令默认隐藏；显示口令必须显式操作。
 
 退出时停止调试线服务，卸载本程序拥有的文件系统并关闭本程序拥有的映射。资源忙或已变化时不会强制删除：清理会明确失败，Rescue 保持打开以便再次尝试。退出目标终端会回到 Rescue。从安装器菜单打开时，成功退出后回到该菜单；从专用启动项进入时，保留“救援会话已关闭”完成页，可选择新会话、重启或关机，后两者必须按 Y 明确确认。不会自动打开 Terminal 或安装流程。
 
@@ -21,7 +21,7 @@ Rescue 启动时不会解锁磁盘，也不会启用远程访问。用键盘或�
 3. 程序核验 LUKS2 `locachy-crypt`、ext4 `locachy-root` 以及已挂载系统的身份。root 以 `ro,noload` 挂载，不回放 journal。唯一关联的 ESP 以只读方式挂到目标的 `efi` 目录。ESP 不安全、占用中或不明确时会报告原因而不是猜测；root 仍可只读检查，但会阻止写修复。
 4. 关联的加密 swap 单独用同一口令核验。Rescue 不激活 swap、不恢复休眠，也不启用 discard。两个加密设备不意味着必须弹出两次独立口令提示。
 
-**Enable repair** 是单独的确认流程。Rescue 再次要求输入恢复口令，关闭只读资源，重新核验相同身份，然后以读写方式重新打开 root 和已识别的 ESP。只有此授权之后，**Target terminal** 才会运行 `arch-chroot`。它本身不会更新包、重建启动文件、修改 keyslot 或注册 TPM。第二次口令错误会让目标保持关闭，不会静默变成可写。
+**Enable repair** 是单独的确认流程。Rescue 再次要求输入恢复口令，关闭只读资源，重新核验相同身份，然后以读写方式重新打开 root 和已识别的 ESP。只有此授权之后，**Target terminal** 才会运行 `arch-chroot`，启动包含 `/usr/local/sbin`、`/usr/local/bin` 的 `PATH` 以及 `LOCACHY_RESCUE_TARGET=1` 环境的登录 shell，以便在 chroot 内运行 `locachy-pkg rebuild` 等工具。当 live 系统具备上游 DNS 解析器时，终端会在私有挂载命名空间中以只读 bind mount 将 live DNS 提供给 `/etc/resolv.conf` 以及目标盘上已存在的普通文件 `/etc/netns/locachy-net/resolv.conf`，不会改动目标磁盘文件。它本身不会更新包、重建启动文件、修改 keyslot 或注册 TPM。第二次口令错误会让目标保持关闭，不会静默变成可写。
 
 程序在 root-only 的 `/run/locachy-rescue/storage.json` 中记录随机 session 映射名、DM UUID、设备号和内核 mount ID。它不会接管已有映射，也不会卸载其他程序的 nested mount。关闭目标不会影响调试线服务；停止调试线也不会关闭目标。
 

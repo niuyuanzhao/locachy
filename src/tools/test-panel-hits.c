@@ -208,5 +208,24 @@ int main(void)
         if (ni >= 0) assert(rl.hits[ni].x1 - rl.hits[ni].x0 <= 18 * rw);
     }
     puts("PASS reserve > 0 protects taskbar width at 600/800/960px and caps NET block width to 18 cells");
+
+    /* can_cc = 1: PANEL_BLOCK_CC sits at the far-right edge (right of TIME) and stays
+     * reachable even on a narrow 420px bar. */
+    struct panel_snapshot cc_snap;
+    struct panel_layout cc_wide, cc_narrow;
+    panel_snapshot_take(&cc_snap, "home", "", "RAW", 0);
+    cc_snap.can_cc = 1;
+    panel_snapshot_draw(&cc_snap, px, 1920, 36, 1920, 0, &cc_wide);
+    int cc_i = find(cc_wide.hits, cc_wide.nhits, PANEL_BLOCK_CC);
+    int tm_i = find(cc_wide.hits, cc_wide.nhits, PANEL_BLOCK_TIME);
+    assert(cc_i >= 0 && tm_i >= 0);
+    assert(cc_wide.hits[cc_i].x0 < cc_wide.hits[cc_i].x1 && cc_wide.hits[cc_i].x1 <= 1920);
+    assert(cc_wide.hits[tm_i].x1 < cc_wide.hits[cc_i].x0);
+    panel_snapshot_draw(&cc_snap, px, 420, 36, 420, 0, &cc_narrow);
+    int cc_ni = find(cc_narrow.hits, cc_narrow.nhits, PANEL_BLOCK_CC);
+    assert(cc_ni >= 0 && cc_narrow.hits[cc_ni].x0 < cc_narrow.hits[cc_ni].x1 && cc_narrow.hits[cc_ni].x1 <= 420);
+    int tm_ni = find(cc_narrow.hits, cc_narrow.nhits, PANEL_BLOCK_TIME);
+    if (tm_ni >= 0) assert(cc_narrow.hits[tm_ni].x1 < cc_narrow.hits[cc_ni].x0);
+    puts("PASS can_cc = 1 places PANEL_BLOCK_CC at the far-right edge (right of TIME) on wide and 420px bars");
     return 0;
 }

@@ -140,13 +140,24 @@ static void describe_devices(void)
         say("seat: udevadm trigger failed");
     }
     /* init already ran settings --apply at boot; skip duplicating it when the
-     * generated labwc config is already in place (only labwc uses it). */
-    if (is_labwc && access(LABWC_RC, R_OK) != 0) {
-        char *const argv[] = { "settings", "--apply", NULL };
-        int rc = base_child_run(&(struct base_child_spec){ .path = "/usr/local/bin/settings", .argv = argv });
-        if (rc < 0) say("seat: cannot run settings --apply: %s", strerror(errno));
-        else if (rc >= 128) say("seat: settings --apply terminated by signal %d", rc - 128);
-        else if (rc != 0) say("seat: settings --apply failed (exit %d)", rc);
+     * generated labwc config is already in place (only labwc uses it), except
+     * when touchpad_clicks="pointing": clickpads may have finished probing
+     * after init ran settings --apply, so re-apply after udevadm settle to
+     * populate /etc/libinput/local-overrides.quirks before labwc starts. */
+    if (is_labwc) {
+        int need_apply = access(LABWC_RC, R_OK) != 0;
+        if (!need_apply) {
+            char tc[32] = "";
+            if (rc_get("touchpad_clicks", tc, sizeof tc) && !strcmp(tc, "pointing"))
+                need_apply = 1;
+        }
+        if (need_apply) {
+            char *const argv[] = { "settings", "--apply", NULL };
+            int rc = base_child_run(&(struct base_child_spec){ .path = "/usr/local/bin/settings", .argv = argv });
+            if (rc < 0) say("seat: cannot run settings --apply: %s", strerror(errno));
+            else if (rc >= 128) say("seat: settings --apply terminated by signal %d", rc - 128);
+            else if (rc != 0) say("seat: settings --apply failed (exit %d)", rc);
+        }
     }
 }
 
@@ -745,7 +756,7 @@ static int window_client(int argc, char **argv)
     char request[16 + 64 + BASE_NATIVE_TARGET_MAX];
     if (argc < 1 || argc > 2 || !window_request_valid(program, target)) {
         fprintf(stderr, "usage: locachy-seat --window view|edit|archive [FILE] | files [FOLDER] | "
-                        "settings [network|power|devices|date-time|hardware] | packages | firmware | "
+                        "settings [network|power|devices|date-time|hardware|control-center] | packages | firmware | "
                         "mixer | bluetooth | network | term\n");
         return 2;
     }
@@ -821,18 +832,45 @@ static void fallback_bad_key(const char *rc_key, const char *key, void *arg)
     say("seat: %s: \"%s\" is not a key; not bound in the fallback labwc configuration", rc_key, key);
 }
 
-/* Keep the four compositor hotkeys even if settings --apply failed. The
- * input method bindings belong to the bar, so leave IME unset here. */
+/* Keep the compositor hotkeys and pointer click/scroll policy even if settings
+ * --apply failed. The input method bindings belong to the bar, so leave IME
+ * unset here. */
 static const char *labwc_fallback_from(const char *template_path, const char *out_path)
 {
     char keys[5][256];
+    char tc[32] = "", tp_scroll[32] = "", tp_circ[32] = "", mid_scroll[32] = "";
     struct conf_field fields[] = {
         { "key_terminal", keys[0], sizeof keys[0], 0 }, { "key_home", keys[1], sizeof keys[1], 0 },
         { "key_lock", keys[2], sizeof keys[2], 0 }, { "key_search", keys[3], sizeof keys[3], 0 },
-        { "key_tablet", keys[4], sizeof keys[4], 0 },
+        { "key_tablet", keys[4], sizeof keys[4], 0 }, { "touchpad_clicks", tc, sizeof tc, 0 },
+        { "touchpad_scroll", tp_scroll, sizeof tp_scroll, 0 },
+        { "touchpad_circular", tp_circ, sizeof tp_circ, 0 },
+        { "middle_button_scroll", mid_scroll, sizeof mid_scroll, 0 },
     };
     int read = rc_read_fields(fields, sizeof fields / sizeof *fields);
     if (read < 0) say("seat: cannot read fallback key settings: %s; using defaults", strerror(errno));
+    enum labwc_click_mode click_mode = LABWC_CLICK_TAP;
+    enum labwc_touchpad_scroll scroll_mode = LABWC_TP_SCROLL_AUTO;
+    enum labwc_middle_scroll middle_mode = LABWC_MID_SCROLL_AUTO;
+    if (read == 0) {
+        if (fields[5].found) {
+            if (!strcmp(tc, "pointing")) click_mode = LABWC_CLICK_POINTING;
+            else if (!strcmp(tc, "press")) click_mode = LABWC_CLICK_DEFAULT;
+        }
+        if (fields[6].found) {
+            if (!strcmp(tp_scroll, "twofinger")) scroll_mode = LABWC_TP_SCROLL_TWOFINGER;
+            else if (!strcmp(tp_scroll, "edge")) scroll_mode = LABWC_TP_SCROLL_EDGE;
+            else if (!strcmp(tp_scroll, "circular")) scroll_mode = LABWC_TP_SCROLL_CIRCULAR;
+            else if (!strcmp(tp_scroll, "none")) scroll_mode = LABWC_TP_SCROLL_NONE;
+        } else if (fields[7].found) {
+            if (!strcmp(tp_circ, "1")) scroll_mode = LABWC_TP_SCROLL_CIRCULAR;
+            else if (!strcmp(tp_circ, "0")) scroll_mode = LABWC_TP_SCROLL_TWOFINGER;
+        }
+        if (fields[8].found) {
+            if (!strcmp(mid_scroll, "on")) middle_mode = LABWC_MID_SCROLL_ON;
+            else if (!strcmp(mid_scroll, "off")) middle_mode = LABWC_MID_SCROLL_OFF;
+        }
+    }
     const struct labwc_render_spec spec = {
         .template_path = template_path, .bad_key = fallback_bad_key,
         .terminal = read == 0 && fields[0].found ? keys[0] : NULL,
@@ -840,6 +878,7 @@ static const char *labwc_fallback_from(const char *template_path, const char *ou
         .lock = read == 0 && fields[2].found ? keys[2] : NULL,
         .search = read == 0 && fields[3].found ? keys[3] : NULL,
         .tablet = read == 0 && fields[4].found ? keys[4] : NULL,
+        .clicks = click_mode, .touchpad_scroll = scroll_mode, .middle_scroll = middle_mode,
     };
     char *xml;
     size_t len;

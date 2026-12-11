@@ -57,6 +57,7 @@
 #include "base.h"
 #include "auth.h"
 #include "clipboard.h"
+#include "control-center.h"
 #include "exec.h"
 #include "file-io.h"
 #include "files.h"
@@ -259,11 +260,12 @@ static int current_language(void)
     return 0;
 }
 static char wallpaper_path[512]; /* rc.conf's wallpaper: the shared display's (swaybg) */
+static char cc_items_cfg[256];   /* rc.conf's control_center_items: visible Control Center controls */
 static char terminal_key[128], lock_key[128], home_key[256], search_key[128], tablet_key[128];
 static char internal_input_cfg[256];
 enum { TABLET_POLICY_OFF, TABLET_POLICY_TABLET, TABLET_POLICY_ON };
-static int auto_rotate_mode = TABLET_POLICY_TABLET;
-static int tablet_disable_input_mode = TABLET_POLICY_TABLET;
+static int auto_rotate_mode = TABLET_POLICY_OFF;
+static int tablet_disable_input_mode = TABLET_POLICY_OFF;
 static int tablet_ignore_lid;
 static int osk_mode = OSK_POLICY_TABLET;
 static int osk_dock = 1;
@@ -647,15 +649,47 @@ static int repeat_confirm(int action, const char *id, const char *snap, const ch
     return 0;
 }
 
-/* Input device event (an eventN of /sys/class/input) has property prop
- * (INPUT_PROP_*): its properties bitmap, the lowest word last. */
+/* Input device event (an eventN of /sys/class/input) has bit set in a sysfs
+ * space-separated hex bitmap (lowest word last, e.g. properties or capabilities/key). */
+static int input_bitmap_has(const char *event, const char *attr, unsigned bit)
+{
+    char path[320], value[1024];
+    snprintf(path, sizeof path, "/sys/class/input/%.64s/device/%s", event, attr);
+    if (base_read_line(path, value, sizeof value) <= 0 || !value[0]) return 0;
+    const unsigned word_bits = (unsigned)(sizeof(unsigned long) * CHAR_BIT);
+    unsigned target_word = bit / word_bits, idx = 0;
+    for (char *end = value + strlen(value); end > value; ) {
+        while (end > value && end[-1] == ' ') end--;
+        char *start = end;
+        while (start > value && start[-1] != ' ') start--;
+        if (idx == target_word)
+            return ((strtoul(start, NULL, 16) >> (bit % word_bits)) & 1ul) != 0;
+        idx++;
+        end = start;
+    }
+    return 0;
+}
+
 static int input_has_prop(const char *event, int prop)
 {
-    char path[320], value[256];
-    snprintf(path, sizeof path, "/sys/class/input/%.64s/device/properties", event);
-    base_read_line(path, value, sizeof value);
-    const char *word = strrchr(value, ' ');
-    return prop < 32 && (strtoul(word ? word + 1 : value, NULL, 16) >> prop) & 1;
+    return prop >= 0 && input_bitmap_has(event, "properties", (unsigned)prop);
+}
+
+/* Whether /sys/class/input currently exposes at least one standard touchpad
+ * (clickpad or absolute pointer with BTN_TOOL_FINGER, excluding direct touchscreens). */
+static int has_sysfs_touchpad(void)
+{
+    DIR *d = opendir("/sys/class/input");
+    int found = 0;
+    for (struct dirent *e; d && !found && (e = readdir(d)) != NULL;) {
+        if (strncmp(e->d_name, "event", 5) != 0 || input_has_prop(e->d_name, INPUT_PROP_DIRECT)) continue;
+        if (input_has_prop(e->d_name, INPUT_PROP_BUTTONPAD) ||
+            (input_bitmap_has(e->d_name, "capabilities/ev", EV_ABS) &&
+             input_bitmap_has(e->d_name, "capabilities/key", BTN_TOOL_FINGER)))
+            found = 1;
+    }
+    if (d) closedir(d);
+    return found;
 }
 
 /* Pointing sticks (INPUT_PROP_POINTING_STICK) whose driver gives the rows'
@@ -1103,8 +1137,9 @@ static void clickpad_sections(FILE *out, const char *have, int *count)
         for (int star = 0; name[gi] && gn + 2 < sizeof glob; gi++) {
             unsigned char c = (unsigned char)name[gi];
             if (c > ' ' && c < 0x7f && !strchr("#=*?[]\\\"'", c)) { glob[gn++] = (char)c; star = 0; }
-            else if (c == ' ' && name[gi + strspn(name + gi, " ")] != '\0') { glob[gn++] = ' '; star = 0; }
-            else if (!star) { glob[gn++] = '*'; star = 1; }
+            else if (c == ' ') {
+                if (gn > 0 && name[gi + strspn(name + gi, " ")] != '\0') { glob[gn++] = ' '; star = 0; }
+            } else if (!star) { glob[gn++] = '*'; star = 1; }
         }
         if (name[gi] && (!gn || glob[gn - 1] != '*')) glob[gn++] = '*';
         glob[gn] = '\0';
@@ -1123,9 +1158,10 @@ static void clickpad_sections(FILE *out, const char *have, int *count)
         fprintf(s, "%s: %s]\n# settings: Touchpad Clicks, pointing only (rc.conf touchpad_clicks): "
                 "this clickpad's own press is no click\nMatchUdevType=touchpad\n", CLICKS_SECTION, glob);
         if (bus) fprintf(s, "MatchBus=%s\n", bus);
-        fprintf(s, "MatchVendor=0x%04lX\nMatchProduct=0x%04lX\n", id[1] & 0xffff, id[2] & 0xffff);
+        if (id[1] != 0) fprintf(s, "MatchVendor=0x%04lX\n", id[1] & 0xffff);
+        if (id[2] != 0) fprintf(s, "MatchProduct=0x%04lX\n", id[2] & 0xffff);
         if (glob[0]) fprintf(s, "MatchName=%s\n", glob);
-        fputs("AttrEventCode=-BTN_LEFT\n", s);
+        fputs("AttrEventCode=-BTN_LEFT;-BTN_RIGHT;-BTN_MIDDLE\n", s);
         if (fclose(s) == 0 && !strstr(have, section)) { fprintf(out, "%s%s", *count ? "\n" : "", section); ++*count; }
         free(section);
     }
@@ -1245,7 +1281,7 @@ static const struct setting_option tb_options[] = {
     SOPT(0, "0", .label = N_("off"), .notice = N_("Thunderbolt link kept private to extended display; updating firewall...")),
 };
 static const struct setting_option auto_rotate_options[] = {
-    SOPT(TABLET_POLICY_OFF, "off", .label = N_("Off"), .notice = N_("Automatic rotation off.")),
+    SOPT(TABLET_POLICY_OFF, "off", .label = N_("Off (locked)"), .notice = N_("Automatic rotation off; current orientation stays locked.")),
     SOPT(TABLET_POLICY_TABLET, "tablet", .label = N_("In tablet mode"), .notice = N_("Automatic rotation in tablet mode.")),
     SOPT(TABLET_POLICY_ON, "on", .label = N_("Always"), .notice = N_("Automatic rotation always on.")),
 };
@@ -1281,6 +1317,7 @@ static const struct rc_binding rc_bindings[] = {
     STR("machine", active_machine), STR("update_repo", update_repo), STR("update_branch", update_branch),
     STR("apps_repo", apps_repo), STR("apps_branch", apps_branch), STR("boot_cmdline", boot_cmdline), STR("boot_kernel", boot_kernel),
     STR("tor_front", tor_front, .flags = RC_NETWORK), STR("debug_link_interface", link_dev), STR("wallpaper", wallpaper_path),
+    STR("control_center_items", cc_items_cfg),
     STR("key_terminal", terminal_key), STR("key_lock", lock_key), STR("key_home", home_key), STR("key_search", search_key),
     STR("key_tablet", tablet_key), STR("internal_input", internal_input_cfg),
     STR("key_ime", ime_keys[0]), STR("key_ime_cn", ime_keys[1]), STR("key_ime_raw", ime_keys[2]), STR("key_ime_width", ime_keys[3]),
@@ -1302,8 +1339,8 @@ static const struct rc_binding rc_bindings[] = {
     RC("battery_charge_adaptive", TOKEN, rc_bat_adaptive), RC("term_network", NOT0, term_net), RC("search_docs", NOT0, search_docs),
     RC("zram", NOT0, zram_on), RC("compute_gpu", NOT0, compute_gpu), RC("ime_english", TOKEN, ime_en),
     RC("tablet_ignore_lid", TOKEN, tablet_ignore_lid),
-    ENUM("auto_rotate", auto_rotate_mode, auto_rotate_options, TABLET_POLICY_TABLET),
-    ENUM("tablet_disable_input", tablet_disable_input_mode, tablet_input_options, TABLET_POLICY_TABLET),
+    ENUM("auto_rotate", auto_rotate_mode, auto_rotate_options, TABLET_POLICY_OFF),
+    ENUM("tablet_disable_input", tablet_disable_input_mode, tablet_input_options, TABLET_POLICY_OFF),
     ENUM("osk", osk_mode, osk_options, OSK_POLICY_TABLET),
     RC("osk_dock", NOT0, osk_dock, .def = 1),
     RC("osk_height", INT, osk_row_height, .flags = RC_CLAMP, .def = OSK_ROW_HEIGHT_DEF, .min = OSK_ROW_HEIGHT_MIN, .max = OSK_ROW_HEIGHT_MAX),
@@ -2929,7 +2966,7 @@ enum setting_id {
     SR_TP_SENS, SR_TP_SPEED, SR_TP_PTS, SR_POINTER, SR_HIBERNATE, SR_LID_HOLDOFF, SR_BAT_CRITICAL,
     SR_TS, SR_TS_ENABLE, SR_TS_ACCOUNT, SR_CL, SR_CL_MODE, SR_CL_URL, SR_CL_STATUS,
     SR_TR, SR_TR_MODE, SR_TR_BRIDGES, SR_TR_STATUS, SR_BT, SR_BT_ENABLE, SR_BT_DEVICES, SR_NW, SR_MAC_DEFAULT,
-    SR_WP, SR_SCHEME, SR_ACCENT, SR_TK, SR_TZ, SR_NTP, SR_CLOCK, SR_DISPLAY_CARD, SR_EXTD_CARD,
+    SR_WP, SR_CONTROL_CENTER, SR_SCHEME, SR_ACCENT, SR_TK, SR_TZ, SR_NTP, SR_CLOCK, SR_DISPLAY_CARD, SR_EXTD_CARD,
     SR_EXTD_TB_SHARED, SR_EXTD_PAIRED_ONLY, SR_PAIRED_DEVICES, SR_COMPUTE, SR_COMPUTE_TB, SR_COMPUTE_GPU,
     SR_COMPUTE_STORAGE, SR_COMPUTE_MANAGER, SR_COMPUTE_SSH, SR_WINMAINT_PKG, SR_WINMAINT_MODE, SR_WIN_REBOOT,
     SR_WINMAINT, SR_WIN_STATUS, SR_WIN_BOOT_ONCE, SR_WIN_HEAL, SR_WIN_VM, SR_WIN_DISK, SR_LINK,
@@ -3320,6 +3357,87 @@ static void choose_zone(const char *zone)
 }
 
 static void pick_wrap_help(void *arg) { (void)arg; help_screen(); }
+
+/* Multi-field form for rc.conf's control_center_items (one checkbox row per
+ * catalog item + Save). */
+struct cc_form_ctx {
+    uint32_t mask;
+};
+
+static int cc_form_format(int idx, char *buf, size_t size, void *arg)
+{
+    const struct cc_form_ctx *c = arg;
+    const struct cc_item_def *def = cc_item_def(idx);
+    if (!def) { buf[0] = '\0'; return 0; }
+    char pad[96];
+    snprintf(buf, size, "%s [%c]  %s", ui_pad(pad, sizeof pad, _(def->label), 32),
+             (c->mask & def->bit) ? 'x' : ' ', _(def->desc));
+    return 0;
+}
+
+static int cc_form_action(int idx, int key, int dir, void *arg)
+{
+    struct cc_form_ctx *c = arg;
+    const struct cc_item_def *def = cc_item_def(idx);
+    if (!def || (!dir && key != '\n' && key != ' ' && key != K_POINTER)) return 0;
+    c->mask ^= def->bit;
+    return 1;
+}
+
+static int cc_form_submit(void *arg)
+{
+    const struct cc_form_ctx *c = arg;
+    char buf[sizeof cc_items_cfg];
+    cc_items_format(c->mask, buf, sizeof buf);
+    if (rc_save_notice("control_center_items", buf) < 0) return 0;
+    base_copy_z(cc_items_cfg, sizeof cc_items_cfg, buf);
+    base_signal_programs("locachy-bar", SIGHUP);
+    set_notice(_("Control Center items saved."));
+    return 1;
+}
+
+static void edit_control_center_form(void)
+{
+    char latest[sizeof cc_items_cfg];
+    if (rc_get("control_center_items", latest, sizeof latest))
+        base_copy_z(cc_items_cfg, sizeof cc_items_cfg, latest);
+    int n = cc_item_count();
+    if (n <= 0 || n + 1 > UI_FORM_MAX_FIELDS) return;
+    struct cc_form_ctx ctx = { .mask = cc_items_parse(cc_items_cfg) };
+    struct ui_field fields[UI_FORM_MAX_FIELDS];
+    memset(fields, 0, sizeof fields);
+    for (int i = 0; i < n; i++) {
+        const struct cc_item_def *def = cc_item_def(i);
+        fields[i] = (struct ui_field){
+            .id = i + 1,
+            .label = _(def->label),
+            .kind = UI_FIELD_ACTION,
+            .empty_hint = _(def->desc),
+            .format = cc_form_format,
+            .on_act = cc_form_action,
+        };
+    }
+    fields[n] = (struct ui_field){
+        .id = n + 1,
+        .kind = UI_FIELD_SUBMIT,
+        .label = _("Save"),
+    };
+    struct ui_form f = {
+        .bar_title = _("Control Center"),
+        .info = { _("Choose which sliders, toggles and shortcuts appear in the shared Control Center.") },
+        .footer = _("Space/Enter: toggle   Tab/Arrows: move   Esc: cancel"),
+        .show_back = 1,
+        .tab_nav = 1,
+        .notice = notice,
+        .notice_size = sizeof notice,
+        .fields = fields,
+        .nfields = n + 1,
+        .on_submit = cc_form_submit,
+        .on_help = pick_wrap_help,
+        .arg = &ctx,
+    };
+    settings_run_form(&f);
+}
 
 struct list_pick_ctx { const char *items; size_t stride; const char *first_label; int skip_first_match; };
 
@@ -5805,7 +5923,7 @@ static void flush_ui_caches(void)
 enum setting_section {
     SS_POINTER, SS_KEYBOARD, SS_DISPLAY, SS_TABLET, SS_GRAPHICS, SS_BT, SS_PAIR, SS_LINK,
     SS_POWER, SS_GPU_POWER, SS_BLANK, SS_BATTERY, SS_NET, SS_TS, SS_SSH, SS_CL, SS_TR, SS_TERM,
-    SS_STORAGE, SS_CLOUD, SS_COMPUTE, SS_VM, SS_WIN, SS_WINISO, SS_COLORS, SS_WP, SS_RULES,
+    SS_STORAGE, SS_CLOUD, SS_COMPUTE, SS_VM, SS_WIN, SS_WINISO, SS_COLORS, SS_WP, SS_CC, SS_RULES,
     SS_KEYS, SS_SEARCH, SS_LANG, SS_TIME, SS_USERS, SS_LOCK, SS_THREAT, SS_DISK, SS_DURESS,
     SS_HSI, SS_UPDATE, SS_REPOS, SS_AUR_PROV, SS_OPTIONAL, SS_ABOUT, SS_BOOT, SS_COUNT
 };
@@ -5821,7 +5939,8 @@ static const struct { int category; const char *title; } setting_sections[] = {
     { CAT_STORAGE, N_("Storage Volumes") }, { CAT_STORAGE, N_("Cloud Drives") },
     { CAT_COMPUTE, N_("Compute Node") }, { CAT_COMPUTE, N_("Virtual Machines") },
     { CAT_COMPUTE, N_("Maintenance Windows") }, { CAT_COMPUTE, N_("Windows Installation Media") },
-    { CAT_APPEARANCE, N_("Colors") }, { CAT_APPEARANCE, N_("Wallpaper") }, { CAT_APPEARANCE, N_("Default Applications") },
+    { CAT_APPEARANCE, N_("Colors") }, { CAT_APPEARANCE, N_("Wallpaper") }, { CAT_APPEARANCE, N_("Control Center") },
+    { CAT_APPEARANCE, N_("Default Applications") },
     { CAT_APPEARANCE, N_("Shortcuts") }, { CAT_APPEARANCE, N_("Global Search") },
     { CAT_TIME, N_("Region & Language") }, { CAT_TIME, N_("Date & Time") }, { CAT_USERS, N_("Users") },
     { CAT_SECURITY, N_("Screen Locking") }, { CAT_SECURITY, N_("Threat Level") }, { CAT_SECURITY, N_("Disk Encryption") },
@@ -5919,8 +6038,8 @@ static const struct setting_row setting_rows[] = {
          N_("Extended display accepts paired devices only; applies on next session."),
          N_("Extended display allows one-time pairing codes; applies on next session.")),
     ROW(TABLET_MODE, TABLET, BOOL_RC, SWITCH, N_("Tablet mode"), .target = &tablet_on),
-    CHOICE(AUTO_ROTATE, TABLET, N_("Automatic rotation"), "auto_rotate", auto_rotate_mode, auto_rotate_options, .flags = SF_HUP),
-    CHOICE(TABLET_INPUT, TABLET, N_("Built-in keyboard and touchpad"), "tablet_disable_input", tablet_disable_input_mode, tablet_input_options, .flags = SF_HUP),
+    CHOICE(AUTO_ROTATE, TABLET, N_("Automatic rotation"), "auto_rotate", auto_rotate_mode, auto_rotate_options, .flags = SF_HUP | SF_BAR),
+    CHOICE(TABLET_INPUT, TABLET, N_("Built-in keyboard and touchpad"), "tablet_disable_input", tablet_disable_input_mode, tablet_input_options, .flags = SF_HUP | SF_BAR),
     BOOL(TABLET_LID, TABLET, SWITCH, N_("Ignore the lid in tablet mode"), SF_HUP, "tablet_ignore_lid", tablet_ignore_lid, "1", "0",
          N_("Lid close is ignored in tablet mode."), N_("Lid close locks and sleeps as usual in tablet mode.")),
     CHOICE(OSK, TABLET, N_("On-screen keyboard"), "osk", osk_mode, osk_options, .flags = SF_BAR,
@@ -6040,6 +6159,8 @@ static const struct setting_row setting_rows[] = {
     ROW(SCHEME, COLORS, FORM_OPEN, SWATCH, NULL, .enter = choose_colors, .hint = N_("Enter: choose a color")),
     ROW(ACCENT, COLORS, FORM_OPEN, SWATCH, NULL, .enter = choose_colors, .hint = N_("Enter: choose a color")),
     ACTION(WP, WP, FORM_OPEN, N_("Wallpaper"), choose_wallpaper, .hint = N_("Enter: choose a picture in the file manager   Delete: no wallpaper")),
+    ACTION(CONTROL_CENTER, CC, FORM_OPEN, N_("Control center items"), edit_control_center_form,
+           .hint = N_("Enter: choose which sliders, toggles and shortcuts appear in the Control Center.")),
     ROW(RULE, RULES, CYCLE_RC, CHOICE, NULL, .provider = SP_RULE, .adjust_slot = cycle_rule),
     KEY(TK, KEYS, N_("Terminal key (shared display)"), "key_terminal", terminal_key, apply_labwc, .refresh = refresh_terminal,
         .hint = N_("Enter: press a new key (a window of foot, the terminal)   Delete: none"), .note = N_("No terminal key")),
@@ -6356,6 +6477,18 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
     case SR_WP: {
         const char *w = strrchr(wallpaper_path, '/');
         snprintf(vbuf, vsize, "%.80s", wallpaper_path[0] ? (w ? w + 1 : wallpaper_path) : _("none"));
+        describe_text(v, vbuf);
+        return;
+    }
+    case SR_CONTROL_CENTER: {
+        uint32_t mask = cc_items_parse(cc_items_cfg);
+        int total = cc_item_count(), enabled = 0;
+        for (int k = 0; k < total; k++) {
+            const struct cc_item_def *def = cc_item_def(k);
+            if (def && (mask & def->bit)) enabled++;
+        }
+        if (enabled == 0) base_copy_z(vbuf, vsize, _("none"));
+        else snprintf(vbuf, vsize, _("%d / %d enabled"), enabled, total);
         describe_text(v, vbuf);
         return;
     }
@@ -7177,6 +7310,11 @@ static void apply_click_choice(const struct setting_row *r, const struct setting
                        _("Touchpads do not tap; none here clicks by pressing its surface");
     noticef(restart ? _("%s: programs after home, the shared display from its next start.") :
         _("%s: programs after home, the shared display at once."), what);
+    if (clicks != CLICKS_TAP && !pads && !has_sysfs_touchpad()) {
+        size_t n = strlen(notice);
+        snprintf(notice + n, sizeof notice - n, " %s",
+                 _("No standard touchpad detected; HID mouse-emulated touchpads handle tapping in hardware."));
+    }
 }
 
 static void commit_domain(const struct setting_row *r, int slot, int dir)
@@ -7517,7 +7655,7 @@ static void commit_domain(const struct setting_row *r, int slot, int dir)
             }
         }
         if (!sent) {
-            set_notice(_("Cannot reach process 1 to switch tablet mode; use the top bar button on the shared display."));
+            set_notice(_("Cannot reach process 1 to switch tablet mode; use the Control Center on the shared display."));
             return;
         }
         tablet_on = next;
@@ -7551,7 +7689,15 @@ static void commit_domain(const struct setting_row *r, int slot, int dir)
             m->transform = monitor_transform_step(m->transform, dir);
         }
         if (!monitor_saved()) *m = previous;
-        else screen_rescale();
+        else {
+            if (id == SR_MONITOR_ROTATION && m->transform == -1 && access(MONITOR_RUNTIME_CONF, F_OK) == 0) {
+                char rot[32] = "";
+                on_rc("auto_rotate", rc_get("auto_rotate", rot, sizeof rot) ? rot : NULL, NULL);
+                if (auto_rotate_mode == TABLET_POLICY_OFF)
+                    (void)conf_kv_set(MONITOR_RUNTIME_CONF, m->name, NULL);
+            }
+            screen_rescale();
+        }
         return;
     }
     default: {
@@ -7573,6 +7719,8 @@ static void row_hint_text(int idx, char *out, size_t size)
     if (id == SR_TS_ACCOUNT)
         snprintf(out, size, _("Tailscale: %.140s."), net_row_text("tailscale", module_id_installed("tailscale"),
                                                                     tailscale_enabled, tailscale_line, tailscale_status));
+    else if (id == SR_CLICKS && clicks != CLICKS_TAP && !has_sysfs_touchpad())
+        base_copy_z(out, size, _("No standard touchpad detected; HID mouse-emulated touchpads handle tapping in hardware."));
     else if (id == SR_TABLET_MODE && !tablet_capable) base_copy_z(out, size, _("This machine has no tablet mode."));
     else if (id == SR_TABLET_INPUT && !internal_input_cfg[0]) base_copy_z(out, size, _("No built-in devices are declared in the machine profile (internal_input)."));
     else if (id == SR_GPU_GRAPHICS) base_copy_z(out, size, gpu_graphics_auto ? _("automatic; keeps explicit display-card choices") : _("off; leaves existing routing unchanged"));
@@ -7818,11 +7966,13 @@ static int open_page(const char *name)
         { "network", CAT_NETWORK }, { "power", CAT_POWER }, { "devices", CAT_DEVICES },
         { "date-time", CAT_TIME }, { "hardware", CAT_SYSTEM }, { "storage", CAT_STORAGE },
         { "compute", CAT_COMPUTE }, { "users", CAT_USERS }, { "software", CAT_SOFTWARE },
+        { "control-center", CAT_APPEARANCE },
     };
     for (size_t i = 0; i < sizeof pages / sizeof *pages; i++) {
         if (strcmp(name, pages[i].name) != 0) continue;
         show_category(pages[i].category, 1);
-        selected = pages[i].category == CAT_TIME ? SR_TZ :
+        selected = strcmp(name, "control-center") == 0 ? SR_CONTROL_CENTER :
+                   pages[i].category == CAT_TIME ? SR_TZ :
                    pages[i].category == CAT_SYSTEM ? SR_HWINFO : first_setting();
         editing = 0;
         full_redraw = 1;

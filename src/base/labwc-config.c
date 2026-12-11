@@ -90,22 +90,26 @@ static int render_line(FILE *out, char *line, const struct labwc_render_spec *s,
     char speed[48];
     int v = s->pointer_speed_tenths;
     snprintf(speed, sizeof speed, "%s%d.%d", v < 0 ? "-" : "", abs(v / 10), abs(v % 10));
-    const struct { const char *tag, *end, *value; int empty_only; } tags[] = {
-        { "<pointerSpeed>", "</pointerSpeed>", speed, 0 },
-        { "<tap>", "</tap>", s->clicks == LABWC_CLICK_TAP ? "yes" : "no", 0 },
-        { "<clickMethod>", "</clickMethod>", s->clicks == LABWC_CLICK_POINTING ? "none" : NULL, 1 },
-        { "<scrollMethod>", "</scrollMethod>", scroll_method_value(s, in_touchpad), 1 },
-        { "<scrollButton>", "</scrollButton>", !in_touchpad && s->middle_scroll == LABWC_MID_SCROLL_ON ? "274" : NULL, 1 },
-        { "<mapToOutput>", "</mapToOutput>", s->touch_output, 1 },
+    const struct { const char *tag, *end, *value; int empty_only, fallback_click, fallback_scroll; } tags[] = {
+        { "<pointerSpeed>", "</pointerSpeed>", speed, 0, 0, 0 },
+        { "<tap>", "</tap>", s->clicks == LABWC_CLICK_TAP ? "yes" : "no", 0, 1, 0 },
+        { "<tapAndDrag>", "</tapAndDrag>", s->clicks == LABWC_CLICK_TAP ? NULL : "no", 1, 1, 0 },
+        { "<dragLock>", "</dragLock>", s->clicks == LABWC_CLICK_TAP ? NULL : "no", 1, 1, 0 },
+        { "<clickMethod>", "</clickMethod>", s->clicks == LABWC_CLICK_POINTING ? "none" : NULL, 1, 1, 0 },
+        { "<scrollMethod>", "</scrollMethod>", scroll_method_value(s, in_touchpad), 1, 0, 1 },
+        { "<scrollButton>", "</scrollButton>", !in_touchpad && s->middle_scroll == LABWC_MID_SCROLL_ON ? "274" : NULL, 1, 0, 1 },
+        { "<mapToOutput>", "</mapToOutput>", s->touch_output, 1, 0, 0 },
     };
+    int fallback_clicks = !s->full && in_touchpad && s->clicks != LABWC_CLICK_TAP;
     for (size_t i = 0; i < sizeof tags / sizeof tags[0]; i++) {
-        if (!s->full && !tags[i].empty_only) continue;
+        int apply = s->full || (fallback_clicks && tags[i].fallback_click) || tags[i].fallback_scroll;
+        if (!apply && !tags[i].empty_only) continue;
         char *begin = strstr(line, tags[i].tag);
         if (!begin) continue;
         begin += strlen(tags[i].tag);
         const char *end = strstr(begin, tags[i].end);
         if (!end || (tags[i].empty_only && end != begin)) continue;
-        const char *value = s->full ? tags[i].value : NULL;
+        const char *value = apply ? tags[i].value : NULL;
         if (!value || !*value) return 0;
         size_t n = (size_t)(begin - line);
         return fwrite(line, 1, n, out) == n && xml_text(out, value) == 0 && fputs(end, out) != EOF ? 0 : -1;

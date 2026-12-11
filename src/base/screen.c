@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,7 @@
 #include <emmintrin.h>
 #endif
 
+#include "control-center.h"
 #include "file-io.h"
 #include "fontmatch.h"
 #include "internal.h"
@@ -55,13 +57,29 @@
 #include "include/tty-backend.h"
 
 /* Weak hooks so standalone screen.c unit tests and process 1 (musl) stay clean
- * without pulling osk.c, keys.c, status.c, backlight.c or rc.c unless linked. */
+ * without pulling osk.c, control-center.c, keys.c, status.c, backlight.c or
+ * rc.c unless linked. */
 __attribute__((weak)) void keys_inject(int key, int mods, const char *utf8);
+__attribute__((weak)) int keys_modifiers(void);
+__attribute__((weak)) int key_action(int key, int mods);
+__attribute__((weak)) int key_action_is_system(int key);
 __attribute__((weak)) void panel_set_osk_state(int state);
 __attribute__((weak)) int base_audio_key(int action_key, char *toast, size_t size);
 __attribute__((weak)) int base_brightness_key(int action_key, char *toast, size_t size);
 __attribute__((weak)) int rc_read(void (*fn)(const char *, const char *, void *), void *arg);
+__attribute__((weak)) int rc_has(const char *key);
 __attribute__((weak)) int control_send_fields(int sock, const char *const *fields);
+__attribute__((weak)) void cc_init(struct cc_state *cc);
+__attribute__((weak)) void cc_refresh(struct cc_state *cc, const struct cc_host *host);
+__attribute__((weak)) void cc_layout_size(const struct cc_state *cc, uint32_t s120, int max_w_px, int max_h_px,
+                                          int *out_w_px, int *out_h_px);
+__attribute__((weak)) void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride,
+                                    int ox, int oy, int panel_w, int panel_h, uint32_t s120);
+__attribute__((weak)) int cc_hover(struct cc_state *cc, int px, int py);
+__attribute__((weak)) int cc_press(struct cc_state *cc, int px, int py);
+__attribute__((weak)) int cc_drag(struct cc_state *cc, int px, int py);
+__attribute__((weak)) int cc_release(struct cc_state *cc);
+__attribute__((weak)) int cc_cancel(struct cc_state *cc);
 __attribute__((weak)) void osk_init(struct osk *osk, int dock);
 __attribute__((weak)) void osk_set_dock(struct osk *osk, int dock);
 __attribute__((weak)) void osk_set_row_height(struct osk *osk, int row_px);
@@ -182,6 +200,14 @@ struct output_surface {
 };
 static struct output_surface mirrored;
 
+struct cc_frame_restore {
+    uint32_t *pixels;
+    uint32_t stride;
+    int ox, oy, pw, ph;
+};
+
+static int direct_cc_output;
+
 static void touch(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
 static void hover_frame(struct output *o);
 static void cursor_put(int fd);
@@ -189,6 +215,10 @@ static void cursor_drop(int fd);
 static void soft_cursor_flush(struct output *o, int draw);
 static void direct_osk_paint_surface(uint32_t *pixels, uint32_t w, uint32_t h, double s,
                                      struct drm_clip_rect *d);
+static void direct_cc_begin_frame(uint32_t *pixels, uint32_t w, uint32_t h, double s, uint32_t tbar_h,
+                                  struct drm_clip_rect *d, struct cc_frame_restore *rest);
+static void direct_cc_end_frame(const struct cc_frame_restore *rest);
+static void direct_cc_close(int flush);
 
 #ifdef CONFIG_FREETYPE
 /* What Terminus lacks (box drawing, symbols, CJK): fontconfig's monospace
@@ -2053,6 +2083,7 @@ int screen_idle_power(int on)
 
 void screen_release(void)
 {
+    direct_cc_close(0);
     hover_output = -1;
     clear_outputs(card);
     if (card >= 0) {
@@ -2249,6 +2280,7 @@ int screen_refresh(void)
         return -1;
     }
     lent = 0;
+    direct_cc_close(0);
     int fd = card;
     clear_outputs(fd);
     const char *why = prepare_outputs(fd, PROBE_FORCE);
@@ -2273,6 +2305,7 @@ int screen_extended(int on)
     on = !!on;
     if (window_mode || tty_on()) return on ? -1 : 0; /* a window or terminal is one canvas */
     if (on == extended) return 0;
+    direct_cc_close(0);
     for (uint32_t i = 0; i < noutputs; i++) soft_cursor_flush(&outputs[i], 0);
     if (on) {
         save_surface(&mirrored);
@@ -2453,6 +2486,7 @@ void screen_describe(void)
 
 int screen_rescale(void)
 {
+    direct_cc_close(0);
     base_language_reload(); /* settings changed the language, or anything else */
     active_bar.valid = 0;
     if (extended) {
@@ -2642,9 +2676,13 @@ void screen_flush(void)
             struct output_surface *s = o->surface;
             if (!o->map || !s) continue;
             if ((int)i == osk_target) direct_osk_paint_surface(s->pixels, s->width, s->height, s->scale, &s->dirty);
+            struct cc_frame_restore cc_rest = { 0 };
+            if ((int)i == direct_cc_output)
+                direct_cc_begin_frame(s->pixels, s->width, s->height, s->scale, s->bar_h, &s->dirty, &cc_rest);
             struct flush_state per_output = { &s->dirty, &s->presented, &s->presented_w,
                                                &s->presented_h, &s->presented_valid };
             flush_canvas(s->pixels, s->width, s->height, s->dirty, per_output, o, NULL);
+            direct_cc_end_frame(&cc_rest);
         }
         if (drawing_surface) {
             dirty = drawing_surface->dirty;
@@ -2656,7 +2694,12 @@ void screen_flush(void)
         return;
     }
     direct_osk_paint_surface(shadow, width, height, screen_scale(), &dirty);
-    if (!shadow || dirty.x1 == dirty.x2) return;
+    struct cc_frame_restore cc_rest = { 0 };
+    direct_cc_begin_frame(shadow, width, height, screen_scale(), bar_h, &dirty, &cc_rest);
+    if (!shadow || dirty.x1 == dirty.x2) {
+        direct_cc_end_frame(&cc_rest);
+        return;
+    }
     if (noutputs == 1 && outputs[0].back_map != NULL && !outputs[0].soft_cursor && ndesk < 2) {
         struct output *o = &outputs[0];
         /* Wait briefly for an in-flight SHM flip before writing the back buffer,
@@ -2669,6 +2712,7 @@ void screen_flush(void)
         if (o->shm_flip_pending) shm_settle_target(o);
         if (screen_present_shm_flip(shadow, width, height) >= 0) {
             dirty.x2 = dirty.x1;
+            direct_cc_end_frame(&cc_rest);
             return;
         }
     }
@@ -2679,6 +2723,7 @@ void screen_flush(void)
         }
     }
     flush_canvas(shadow, width, height, dirty, state, NULL, NULL);
+    direct_cc_end_frame(&cc_rest);
 }
 
 /* The green frame around output o, when the pointer is on it and the desktop
@@ -3346,6 +3391,9 @@ void screen_cell_at(int x, int y, int *col, int *row)
     *row = glyph_h ? (int)(ry / glyph_h - (ry % glyph_h < 0)) : 0;
 }
 
+static int direct_cc_is_home, direct_cc_is_locked, direct_cc_is_settings;
+static int direct_cc_open;
+
 void screen_bar(const char *title, const char *ime)
 {
 #ifdef CONFIG_TTY
@@ -3360,9 +3408,16 @@ void screen_bar(const char *title, const char *ime)
     panel_snapshot_take(&want.snap, title, sub, ime, !panel_font((int)bar_h / 2, 0));
     int is_home = title && (!strcmp(title, "home") || !strcmp(title, _("home")));
     int is_locked = title && (!strcmp(title, "locked") || !strcmp(title, _("locked")));
+    int is_settings = title && (!strcmp(title, "settings") || !strcmp(title, _("settings")));
+    direct_cc_is_home = is_home;
+    direct_cc_is_locked = is_locked;
+    direct_cc_is_settings = is_settings;
+    if (is_locked && direct_cc_open) direct_cc_close(1);
     int allow_nav = control_fd() >= 0 && !is_home && !is_locked;
     want.snap.can_home = allow_nav;
     want.snap.can_close = allow_nav;
+    want.snap.can_cc = !is_locked && (cc_paint != NULL);
+    want.snap.cc_open = direct_cc_open;
     if (active_bar.valid && active_bar.bar_w == want.bar_w && active_bar.bar_h == want.bar_h &&
         memcmp(&active_bar.snap, &want.snap, sizeof want.snap) == 0) {
         return;
@@ -3592,6 +3647,374 @@ void screen_osk_toggle(void)
     direct_osk_vis_updated(prev_h);
 }
 
+/*
+ * Direct KMS Control Center overlay (base/control-center.c).
+ * Active only in direct framebuffer mode (never in Wayland windows, TTY, or lock screen).
+ * Rendered non-destructively in screen_flush() by saving the pixels beneath it and
+ * restoring them immediately after scanout upload so shadow never retains overlay pixels.
+ */
+static struct cc_state direct_cc;
+static int direct_cc_ready;
+static int direct_cc_dirty;
+static int direct_cc_slot = -999;
+static int direct_cc_ox, direct_cc_oy, direct_cc_pw, direct_cc_ph;
+static int direct_cc_prev_ox, direct_cc_prev_oy, direct_cc_prev_pw, direct_cc_prev_ph;
+static uint32_t *direct_cc_under;
+static size_t direct_cc_under_cap;
+
+static void direct_cc_on_action(enum cc_action act, void *arg);
+
+static struct cc_host direct_cc_host_spec(void)
+{
+    int have_ctl = control_fd() >= 0;
+    return (struct cc_host){
+        .can_lock = have_ctl && !direct_cc_is_locked,
+        .can_home = have_ctl && !direct_cc_is_home && !direct_cc_is_locked,
+        .can_overview = 0,
+        .can_tools = have_ctl && !direct_cc_is_locked,
+        .osk_open = direct_osk_ready && direct_osk.vis != OSK_HIDDEN,
+        .osk_available = osk_init != NULL,
+        .on_action = direct_cc_on_action,
+        .arg = NULL,
+    };
+}
+
+static void direct_cc_expand_rect(struct drm_clip_rect *d, int x0, int y0, int x1, int y1, uint32_t w, uint32_t h)
+{
+    if (!d || !w || !h) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)w) x1 = (int)w;
+    if (y1 > (int)h) y1 = (int)h;
+    if (x0 >= x1 || y0 >= y1) return;
+    if (d->x1 == d->x2) {
+        *d = (struct drm_clip_rect){ (unsigned short)x0, (unsigned short)y0,
+                                     (unsigned short)x1, (unsigned short)y1 };
+        return;
+    }
+    if ((uint32_t)x0 < d->x1) d->x1 = (unsigned short)x0;
+    if ((uint32_t)y0 < d->y1) d->y1 = (unsigned short)y0;
+    if ((uint32_t)x1 > d->x2) d->x2 = (unsigned short)x1;
+    if ((uint32_t)y1 > d->y2) d->y2 = (unsigned short)y1;
+}
+
+static void direct_cc_geometry(uint32_t w, uint32_t h, double s, uint32_t tbar_h,
+                               int *ox, int *oy, int *pw, int *ph)
+{
+    double eff = s > 0 ? s : 1.0;
+    int s120 = direct_osk_scale120(eff);
+    int margin = (int)(6.0 * eff + 0.5);
+    if (margin < 4) margin = 4;
+    int max_w = (int)w - 2 * margin;
+    int max_h = (int)h - (int)tbar_h - 2 * margin;
+    if (max_w < 1) max_w = (int)w;
+    if (max_h < 1) max_h = (int)h;
+    int rw = 0, rh = 0;
+    if (cc_layout_size) cc_layout_size(&direct_cc, (uint32_t)s120, max_w, max_h, &rw, &rh);
+    if (rw < 0) rw = 0;
+    if (rh < 0) rh = 0;
+    if (rw > (int)w) rw = (int)w;
+    if (rh > (int)h) rh = (int)h;
+    int rx = (int)w - rw - margin;
+    if (rx < 0) rx = 0;
+    int ry = (int)tbar_h + margin;
+    if (ry + rh > (int)h) ry = (int)h - rh;
+    if (ry < 0) ry = 0;
+    *ox = rx; *oy = ry; *pw = rw; *ph = rh;
+}
+
+static void direct_cc_target_surface(int idx, uint32_t **px, uint32_t *tw, uint32_t *th,
+                                     uint32_t *tbar_h, struct bar_cache **tbar, struct drm_clip_rect **tdirty)
+{
+    if (extended && noutputs > 0) {
+        if (idx < 0 || (uint32_t)idx >= noutputs) idx = 0;
+        struct output_surface *s = outputs[idx].surface;
+        if (s && s == drawing_surface) {
+            *px = shadow; *tw = width; *th = height; *tbar_h = bar_h;
+            *tbar = &active_bar; *tdirty = &dirty;
+            return;
+        }
+        if (s) {
+            *px = s->pixels; *tw = s->width; *th = s->height; *tbar_h = s->bar_h;
+            *tbar = &s->bar; *tdirty = &s->dirty;
+            return;
+        }
+    }
+    *px = shadow; *tw = width; *th = height; *tbar_h = bar_h;
+    *tbar = &active_bar; *tdirty = &dirty;
+}
+
+static void direct_cc_redraw_bar(int refresh_status)
+{
+    uint32_t *px, tw, th, tbar_h;
+    struct bar_cache *tbar;
+    struct drm_clip_rect *tdirty;
+    direct_cc_target_surface(direct_cc_output, &px, &tw, &th, &tbar_h, &tbar, &tdirty);
+    if (!px || !tw || th < tbar_h || !tbar || !tbar->valid) return;
+    struct panel_snapshot snap = tbar->snap;
+    if (refresh_status) {
+        char title_copy[sizeof snap.title], sub_copy[sizeof snap.sub], ime_copy[sizeof snap.ime];
+        base_copy_z(title_copy, sizeof title_copy, snap.title);
+        base_copy_z(sub_copy, sizeof sub_copy, snap.sub);
+        base_copy_z(ime_copy, sizeof ime_copy, snap.ime);
+        int can_home = snap.can_home, can_close = snap.can_close;
+        panel_snapshot_take(&snap, title_copy, sub_copy, ime_copy, !panel_font((int)tbar_h / 2, 0));
+        snap.can_home = can_home;
+        snap.can_close = can_close;
+    }
+    snap.can_cc = !direct_cc_is_locked && (cc_paint != NULL);
+    snap.cc_open = direct_cc_open;
+    struct panel_layout layout;
+    panel_snapshot_draw(&snap, px, (int)tw, (int)tbar_h, (int)tw, 0, &layout);
+    tbar->snap = snap;
+    tbar->layout = layout;
+    tbar->bar_w = tw;
+    tbar->bar_h = tbar_h;
+    tbar->valid = 1;
+    direct_cc_expand_rect(tdirty, 0, 0, (int)tw, (int)tbar_h, tw, th);
+}
+
+static void direct_cc_begin_frame(uint32_t *pixels, uint32_t w, uint32_t h, double s, uint32_t tbar_h,
+                                  struct drm_clip_rect *d, struct cc_frame_restore *rest)
+{
+    *rest = (struct cc_frame_restore){ 0 };
+    if (!direct_cc_open || !cc_paint || !cc_layout_size || !pixels || !w || !h) return;
+    double eff = s > 0 ? s : 1.0;
+    int s120 = direct_osk_scale120(eff);
+    int ox = 0, oy = 0, pw = 0, ph = 0;
+    direct_cc_geometry(w, h, eff, tbar_h, &ox, &oy, &pw, &ph);
+    if (pw <= 0 || ph <= 0) return;
+    direct_cc_ox = ox; direct_cc_oy = oy; direct_cc_pw = pw; direct_cc_ph = ph;
+
+    int rect_changed = direct_cc_prev_ox != ox || direct_cc_prev_oy != oy ||
+                       direct_cc_prev_pw != pw || direct_cc_prev_ph != ph;
+    int overlaps = d->x1 != d->x2 &&
+                   (int)d->x1 < ox + pw && (int)d->x2 > ox &&
+                   (int)d->y1 < oy + ph && (int)d->y2 > oy;
+    int full_flip = !extended && d->x1 != d->x2 && noutputs == 1 &&
+                    outputs[0].back_map != NULL && !outputs[0].soft_cursor && ndesk < 2;
+    if (!direct_cc_dirty && !rect_changed && !overlaps && !full_flip &&
+        direct_cc_prev_pw > 0 && direct_cc_prev_ph > 0)
+        return;
+
+    size_t need = (size_t)pw * (size_t)ph;
+    if (need > direct_cc_under_cap) {
+        uint32_t *buf = realloc(direct_cc_under, need * sizeof *buf);
+        if (!buf) return;
+        direct_cc_under = buf;
+        direct_cc_under_cap = need;
+    }
+    for (int r = 0; r < ph; r++) {
+        memcpy(direct_cc_under + (size_t)r * (size_t)pw,
+               pixels + (size_t)(oy + r) * (size_t)w + (size_t)ox,
+               (size_t)pw * sizeof *pixels);
+    }
+    cc_paint(&direct_cc, pixels, (int)w, (int)h, (int)w, ox, oy, pw, ph, (uint32_t)s120);
+    /* Mask out alpha byte so pixels match the 0x00RRGGBB shadow representation. */
+    for (int r = 0; r < ph; r++) {
+        uint32_t *row = pixels + (size_t)(oy + r) * (size_t)w + (size_t)ox;
+        for (int c = 0; c < pw; c++) row[c] &= 0xFFFFFFu;
+    }
+    direct_cc_expand_rect(d, ox, oy, ox + pw, oy + ph, w, h);
+    if (direct_cc_prev_pw > 0 && direct_cc_prev_ph > 0) {
+        direct_cc_expand_rect(d, direct_cc_prev_ox, direct_cc_prev_oy,
+                              direct_cc_prev_ox + direct_cc_prev_pw,
+                              direct_cc_prev_oy + direct_cc_prev_ph, w, h);
+    }
+    direct_cc_prev_ox = ox; direct_cc_prev_oy = oy;
+    direct_cc_prev_pw = pw; direct_cc_prev_ph = ph;
+    direct_cc_dirty = 0;
+    *rest = (struct cc_frame_restore){ .pixels = pixels, .stride = w,
+                                       .ox = ox, .oy = oy, .pw = pw, .ph = ph };
+}
+
+static void direct_cc_end_frame(const struct cc_frame_restore *rest)
+{
+    if (!rest || !rest->pixels || rest->pw <= 0 || rest->ph <= 0 || !direct_cc_under) return;
+    for (int r = 0; r < rest->ph; r++) {
+        memcpy(rest->pixels + (size_t)(rest->oy + r) * (size_t)rest->stride + (size_t)rest->ox,
+               direct_cc_under + (size_t)r * (size_t)rest->pw,
+               (size_t)rest->pw * sizeof *rest->pixels);
+    }
+}
+
+static void direct_cc_close(int flush)
+{
+    int was_open = direct_cc_open;
+    int px0 = direct_cc_prev_ox, py0 = direct_cc_prev_oy;
+    int pw = direct_cc_prev_pw, ph = direct_cc_prev_ph;
+    direct_cc_open = 0;
+    direct_cc_dirty = 0;
+    direct_cc_slot = -999;
+    direct_cc_ox = direct_cc_oy = direct_cc_pw = direct_cc_ph = 0;
+    direct_cc_prev_ox = direct_cc_prev_oy = direct_cc_prev_pw = direct_cc_prev_ph = 0;
+    if (direct_cc_ready && cc_cancel) cc_cancel(&direct_cc);
+    free(direct_cc_under);
+    direct_cc_under = NULL;
+    direct_cc_under_cap = 0;
+    if (!was_open) {
+        direct_cc_output = 0;
+        return;
+    }
+    if (flush) {
+        direct_cc_redraw_bar(0);
+        if (pw > 0 && ph > 0) {
+            uint32_t *px, tw, th, tbar_h;
+            struct bar_cache *tbar;
+            struct drm_clip_rect *tdirty;
+            direct_cc_target_surface(direct_cc_output, &px, &tw, &th, &tbar_h, &tbar, &tdirty);
+            if (px && tw && th) direct_cc_expand_rect(tdirty, px0, py0, px0 + pw, py0 + ph, tw, th);
+        }
+        if (card >= 0 && noutputs && !lent && !window_mode && !tty_on()) screen_flush();
+    }
+    direct_cc_output = 0;
+}
+
+static void direct_cc_open_at(int out_idx)
+{
+    if (window_mode || tty_on() || direct_cc_is_locked || !cc_init || !cc_refresh || !cc_paint || !cc_layout_size)
+        return;
+    if (!direct_cc_ready) {
+        cc_init(&direct_cc);
+        direct_cc_ready = 1;
+    }
+    direct_cc_output = (extended && out_idx >= 0 && (uint32_t)out_idx < noutputs) ? out_idx : 0;
+    struct cc_host host = direct_cc_host_spec();
+    cc_refresh(&direct_cc, &host);
+    direct_cc_open = 1;
+    direct_cc_dirty = 1;
+    direct_cc_slot = -999;
+    direct_cc_redraw_bar(0);
+    if (card >= 0 && noutputs && !lent) {
+        screen_flush();
+    } else {
+        uint32_t *px, tw, th, tbar_h;
+        struct bar_cache *tbar;
+        struct drm_clip_rect *tdirty;
+        direct_cc_target_surface(direct_cc_output, &px, &tw, &th, &tbar_h, &tbar, &tdirty);
+        if (tw && th) {
+            double s = screen_scale();
+            if (extended && noutputs > 0 && outputs[direct_cc_output].surface)
+                s = outputs[direct_cc_output].surface->scale;
+            int ox = 0, oy = 0, pw = 0, ph = 0;
+            direct_cc_geometry(tw, th, s, tbar_h, &ox, &oy, &pw, &ph);
+            direct_cc_ox = ox; direct_cc_oy = oy; direct_cc_pw = pw; direct_cc_ph = ph;
+            if (pw > 0 && ph > 0)
+                cc_paint(&direct_cc, NULL, (int)tw, (int)th, (int)tw, ox, oy, pw, ph,
+                         (uint32_t)direct_osk_scale120(s > 0 ? s : 1.0));
+        }
+    }
+}
+
+static void direct_cc_on_action(enum cc_action act, void *arg)
+{
+    (void)arg;
+    switch (act) {
+    case CC_ACT_CLOSE:
+        direct_cc_close(1);
+        break;
+    case CC_ACT_CHANGED:
+        direct_cc_redraw_bar(1);
+        direct_cc_dirty = 1;
+        break;
+    case CC_ACT_RELOAD_INIT:
+        if (getpid() != 1 && !direct_cc_is_locked) (void)kill(1, SIGHUP);
+        break;
+    case CC_ACT_TABLET_TOGGLE:
+        if (!direct_cc_is_locked && control_fd() >= 0 && control_send_fields) {
+            static const char *const tablet_msg[] = { "tablet", "toggle", NULL };
+            if (control_send_fields(control_fd(), tablet_msg) == 0) {
+                direct_cc.tablet_on = !direct_cc.tablet_on;
+                direct_cc_redraw_bar(1);
+                direct_cc_dirty = 1;
+            }
+        }
+        break;
+    case CC_ACT_OSK_TOGGLE:
+        direct_cc_close(1);
+        screen_osk_toggle();
+        break;
+    case CC_ACT_LOCK:
+        direct_cc_close(1);
+        if (control_fd() >= 0 && control_send_fields) {
+            static const char *const lock_msg[] = { "lock", NULL };
+            control_send_fields(control_fd(), lock_msg);
+        } else if (keys_inject) {
+            keys_inject(K_ACT_LOCK, 0, NULL);
+        }
+        break;
+    case CC_ACT_HOME:
+        direct_cc_close(1);
+        if (control_fd() >= 0 && control_send_fields) {
+            static const char *const home_msg[] = { "home", NULL };
+            control_send_fields(control_fd(), home_msg);
+        } else if (keys_inject) {
+            keys_inject(K_ACT_HOME, 0, NULL);
+        }
+        break;
+    case CC_ACT_TOOL_MIXER:
+    case CC_ACT_TOOL_BT:
+    case CC_ACT_TOOL_NET:
+    case CC_ACT_TOOL_SETTINGS:
+    case CC_ACT_TOOL_EDIT:
+        direct_cc_close(1);
+        if (!direct_cc_is_locked && control_fd() >= 0 && control_send_fields) {
+            const char *verb = direct_cc_is_home ? "open" : "call";
+            const char *msg[4] = { verb, NULL, NULL, NULL };
+            if (act == CC_ACT_TOOL_MIXER) {
+                msg[1] = "/usr/local/bin/term";
+                msg[2] = "/usr/bin/wiremix";
+            } else if (act == CC_ACT_TOOL_BT) {
+                if (rc_has && rc_has("service_bluetooth") && access("/usr/bin/bluetui", X_OK) == 0) {
+                    msg[1] = "/usr/local/bin/term";
+                    msg[2] = "/usr/bin/bluetui";
+                } else {
+                    msg[1] = "/usr/local/bin/settings";
+                    msg[2] = "--page=devices";
+                }
+            } else if (act == CC_ACT_TOOL_NET) {
+                msg[1] = "/usr/local/bin/settings";
+                msg[2] = "--page=network";
+            } else if (act == CC_ACT_TOOL_SETTINGS) {
+                if (direct_cc_is_settings) break;
+                msg[1] = "/usr/local/bin/settings";
+            } else {
+                msg[1] = "/usr/local/bin/settings";
+                msg[2] = "--page=control-center";
+            }
+            control_send_fields(control_fd(), msg);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+int screen_cc_open(void)
+{
+    return direct_cc_open && !window_mode && !tty_on();
+}
+
+int screen_cc_key(int key)
+{
+    if (!direct_cc_open || window_mode || tty_on()) return 0;
+    if (key == 27) {
+        direct_cc_close(1);
+        return 1;
+    }
+    if (key == K_SHOWN || key == K_REPAINT || key == K_POINTER) {
+        return 0;
+    }
+    int mods = keys_modifiers ? keys_modifiers() : 0;
+    int is_quit = key == K_CLOSE ||
+                  (key_action ? key_action(key, mods) == ACT_QUIT : key == ('q' & 0x1F));
+    if (is_quit || (key_action_is_system && key_action_is_system(key))) {
+        direct_cc_close(1);
+        return 0;
+    }
+    return 1;
+}
+
 static int direct_osk_owns_slot(int slot)
 {
     for (int i = 0; i < OSK_SLOTS_MAX; i++) {
@@ -3600,33 +4023,81 @@ static int direct_osk_owns_slot(int slot)
     return 0;
 }
 
+static void direct_output_local(int out_idx, int x, int y, int *lx, int *ly)
+{
+    *lx = x; *ly = y;
+    if (!extended || !noutputs) return;
+    if (out_idx < 0 || (uint32_t)out_idx >= noutputs) out_idx = 0;
+    const struct output *o = &outputs[out_idx];
+    if (o->logical_width > 0 && o->logical_height > 0 && o->surface) {
+        *lx = (int)((int64_t)(x - o->x) * (int64_t)o->surface->width / o->logical_width);
+        *ly = (int)((int64_t)(y - o->y) * (int64_t)o->surface->height / o->logical_height);
+    }
+}
+
 int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
 {
     if (window_mode || tty_on()) return 0;
+    if (ev == SCREEN_OSK_CANCEL) {
+        if (direct_cc_open) {
+            direct_cc_slot = -999;
+            if (cc_cancel && cc_cancel(&direct_cc)) {
+                direct_cc_dirty = 1;
+                screen_flush();
+            }
+        }
+    } else if (direct_cc_open && ev == SCREEN_OSK_MOVE && slot == direct_cc_slot) {
+        int clx, cly;
+        direct_output_local(direct_cc_output, x, y, &clx, &cly);
+        if (cc_drag && cc_drag(&direct_cc, clx - direct_cc_ox, cly - direct_cc_oy) && direct_cc_open) {
+            direct_cc_dirty = 1;
+            screen_flush();
+        }
+        return 1;
+    } else if (direct_cc_open && ev == SCREEN_OSK_UP && slot == direct_cc_slot) {
+        direct_cc_slot = -999;
+        if (cc_release) (void)cc_release(&direct_cc);
+        return 1;
+    }
+
     uint32_t tw, th, tbar_h;
     double ts;
     const struct bar_cache *tbar;
     direct_osk_target(&tw, &th, &ts, &tbar_h, &tbar);
-    int lx = x, ly = y;
+    int target = extended && noutputs > 0 ?
+        (selected_output >= 0 && (uint32_t)selected_output < noutputs ? selected_output : 0) : 0;
+    int lx = x, ly = y, click_out = target;
     if (extended && noutputs > 0) {
-        int target = selected_output >= 0 && (uint32_t)selected_output < noutputs ? selected_output : 0;
         if (ev == SCREEN_OSK_DOWN) {
-            int out = screen_output_at(x, y, &lx, &ly);
-            if (out != target) return 0;
-        } else {
-            const struct output *o = &outputs[target];
-            if (o->logical_width > 0 && o->logical_height > 0 && o->surface) {
-                lx = (int)((int64_t)(x - o->x) * (int64_t)o->surface->width / o->logical_width);
-                ly = (int)((int64_t)(y - o->y) * (int64_t)o->surface->height / o->logical_height);
+            click_out = screen_output_at(x, y, &lx, &ly);
+            if (click_out < 0) {
+                if (direct_cc_open) { direct_cc_close(1); return 1; }
+                return 0;
             }
+            const struct output_surface *s = outputs[click_out].surface;
+            if (s && s == drawing_surface) {
+                tbar_h = bar_h; tbar = &active_bar;
+            } else if (s) {
+                tbar_h = s->bar_h; tbar = &s->bar;
+            }
+        } else {
+            direct_output_local(target, x, y, &lx, &ly);
         }
     }
     if (ev == SCREEN_OSK_DOWN && ly >= 0 && ly < (int)tbar_h && tbar && tbar->valid) {
         const struct panel_layout *pl = &tbar->layout;
         for (int i = 0; i < pl->nhits; i++) {
             if (lx >= pl->hits[i].x0 && lx < pl->hits[i].x1) {
+                if (pl->hits[i].id == PANEL_BLOCK_CC || pl->hits[i].id == PANEL_BLOCK_VOLUME) {
+                    if (!direct_cc_is_locked && cc_init && cc_paint) {
+                        if (direct_cc_open) direct_cc_close(1);
+                        else direct_cc_open_at(click_out);
+                        return 1;
+                    }
+                }
                 if (pl->hits[i].id == PANEL_BLOCK_HOME ||
                     (pl->hits[i].id == PANEL_BLOCK_LOCACHY && tbar->snap.can_home)) {
+                    if (direct_cc_open) direct_cc_close(1);
                     if (control_fd() >= 0 && control_send_fields) {
                         static const char *const home_msg[] = { "home", NULL };
                         control_send_fields(control_fd(), home_msg);
@@ -3636,15 +4107,17 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
                     return 1;
                 }
                 if (pl->hits[i].id == PANEL_BLOCK_CLOSE) {
+                    if (direct_cc_open) direct_cc_close(1);
                     if (keys_inject) keys_inject(K_CLOSE, 0, NULL);
                     return 1;
                 }
                 if (pl->hits[i].id == PANEL_BLOCK_OSK) {
+                    if (direct_cc_open) direct_cc_close(1);
                     screen_osk_toggle();
                     return 1;
                 }
                 if (pl->hits[i].id == PANEL_BLOCK_TABLET) {
-                    if (control_fd() >= 0 && control_send_fields) {
+                    if (!direct_cc_is_locked && control_fd() >= 0 && control_send_fields) {
                         static const char *const tablet_msg[] = { "tablet", "toggle", NULL };
                         control_send_fields(control_fd(), tablet_msg);
                     }
@@ -3653,6 +4126,19 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
             }
         }
     }
+    if (ev == SCREEN_OSK_DOWN && direct_cc_open) {
+        int on_cc_out = !extended || click_out == direct_cc_output;
+        if (on_cc_out && lx >= direct_cc_ox && lx < direct_cc_ox + direct_cc_pw &&
+            ly >= direct_cc_oy && ly < direct_cc_oy + direct_cc_ph) {
+            direct_cc_slot = slot;
+            if (cc_press) (void)cc_press(&direct_cc, lx - direct_cc_ox, ly - direct_cc_oy);
+            if (direct_cc_dirty && direct_cc_open) screen_flush();
+            return 1;
+        }
+        direct_cc_close(1);
+        return 1;
+    }
+    if (extended && noutputs > 0 && ev == SCREEN_OSK_DOWN && click_out != target) return 0;
     if (!direct_osk_ready || direct_osk.vis == OSK_HIDDEN) return 0;
     int s120 = direct_osk_scale120(ts);
     int kh = osk_height ? osk_height(&direct_osk, (int)tw, (int)th, s120) : 0;

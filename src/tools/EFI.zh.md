@@ -82,4 +82,27 @@ bash tools/test-efi-vm.sh RUNTIME_ROOT PACKAGE_CACHE NEW_OUTPUT
 systemd-boot，依次启动两 vCPU、512 MiB 的 OVMF usb-bot/scsi-cd 客机，检查 FAT
 属性、复现未修补的 write-protected 故障，并让修补后的镜像进入 tiny init。
 
+## 安装/救援 ISO 的安全启动（微软签名 shim）
+
+启用安全启动签名后，安装/救援 ISO 使用标准上游微软签名 `shim-signed` 引导链
+（`shimx64.efi` 与 `mmx64.efi`，默认目录 `/usr/share/shim-signed`，可用
+`LOCACHY_ISO_SHIM_DIR` 覆盖）：
+
+1. 固件加载 `\EFI\BOOT\BOOTx64.EFI`，即微软签名的 `shimx64.efi`。因为由微软 UEFI CA
+   签名，它在出厂默认安全启动的机器，以及使用 `sbctl enroll-keys --microsoft`
+   登记过密钥的 LOCachy 机器上都能直接启动。
+2. `shimx64.efi` 校验并链式启动同目录的 `\EFI\BOOT\grubx64.efi`，其中放置的是用
+   `sbsign` 签名的 `systemd-boot`。
+3. `systemd-boot` 校验并启动经 `sbsign` 签名的实时内核（`vmlinuz-*`），提供安装与
+   LOCachy Rescue 两个启动项。
+
+`make-installer.sh` 通过环境变量选择签名方式，并将 `secure_boot`（签名模式、shim
+文件名与 DER 证书 SHA-256）写入 `build.json`：
+
+- `LOCACHY_ISO_SB_KEY` + `LOCACHY_ISO_SB_CERT`：使用指定的 PEM 私钥与证书签名（两者必须同时设置）。若直接用某台机器自己的 `sbctl` `db` 密钥（`/var/lib/sbctl/keys/db/db.key` 与 `db.pem`）签名，该机器可直接引导，无需 MOK 提示。
+- `LOCACHY_ISO_SB_EPHEMERAL=1`：在 `$work/sb/`（权限 `0700`，绝不进入源码树或 ISO）临时生成 RSA-4096 密钥对签名。官方构建流程在配置了签名凭据时使用固定密钥，未配置时回退为临时密钥签名，并在构建输出与 `build.json` 中记录证书 SHA-256 指纹。
+- 均未设置：保持未签名的本地构建行为，并明确提示该 ISO 未针对安全启动签名。
+
+只有公开的 DER 证书（`LOCACHY-ISO.cer`，同时放在 ESP 根目录与 `EFI/BOOT/LOCACHY-ISO.cer`）会进入 ISO。在固件 `db` 尚未收录该签名密钥的机器上，首次引导时 `shimx64.efi` 会进入 MokManager（`\EFI\BOOT\mmx64.efi`）：选择 *Enroll key from disk*，选中 `LOCACHY-ISO.cer`，对照 `build.json` 或发布说明核对其 SHA-256 指纹，确认后重启即可。全程无需关闭安全启动，也不会自动导入信任。
+
 参考：[efibootmgr(8)](https://man.archlinux.org/man/efibootmgr.8.en)。

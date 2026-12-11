@@ -118,6 +118,17 @@ static int cg_state(const struct app *app, int want_frozen)
     return cgroup_events_at(AT_FDCWD, path, &state) < 0 ? -1 : state.frozen;
 }
 
+/* True when a non-native app's configuration marks it as a VM (vm="1"). */
+static int app_is_vm(const struct app *app)
+{
+    if (app->native) return 0;
+    char path[sizeof APP_CONF + 80];
+    int vm = 0;
+    struct conf_field f = { "vm", &vm, CONF_FIELD_BOOL, 0 };
+    snprintf(path, sizeof path, "%s/%s.conf", APP_CONF, app->name);
+    return conf_read_fields(path, &f, 1) == 0 && vm;
+}
+
 /* The answer to a request: why says fmt's text; returns result. */
 static __attribute__((format(printf, 4, 5))) int answer(char *why, size_t size, int result, const char *fmt, ...)
 {
@@ -1249,7 +1260,7 @@ static int app_step(struct app *app, enum app_event event, const struct app_requ
         if (app->launcher > 0 && !cg_state(app, 0)) { kill(-app->launcher, SIGKILL); kill(app->launcher, SIGKILL); wait = 1; }
         if (wait) {
             app->generation++;
-            set_phase(app, APP_CANCEL_PENDING, 12);
+            set_phase(app, APP_CANCEL_PENDING, app_is_vm(app) ? 60 : 12);
             return answer(why, size, 0, "stop accepted");
         }
     }
@@ -1295,7 +1306,7 @@ static int app_step(struct app *app, enum app_event event, const struct app_requ
     phase = starting || resuming ? APP_STARTING : target ? APP_OPENING : stopping ? APP_STOPPING : APP_FREEZING;
     *(starting ? &app->launcher : &app->job) = pid;
     *(starting ? &app->launcher_generation : &app->job_generation) = app->generation;
-    set_phase(app, phase, starting ? 20 : resuming || target ? 8 : 12);
+    set_phase(app, phase, starting ? 20 : resuming || target ? 8 : (stopping && app_is_vm(app)) ? 60 : 12);
     app->error[0] = '\0';
     if (show_resumed) return show_window(app, opening, why, size);
     if (target && !starting) {

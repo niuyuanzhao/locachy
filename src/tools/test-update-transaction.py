@@ -2016,5 +2016,172 @@ class ContainerParallelApply(unittest.TestCase):
                          ["locachy-install", "--trust-key", k1, k2, k3])
 
 
+class UnmanagedClosureAndPruning(unittest.TestCase):
+    """Shared transitive closure, unmanaged-in-root / local-deps helpers, and
+    verify_install_versions handling of upgraded unmanaged packages pruned in
+    disposable roots."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="unmanaged-prune-", dir=SCRATCH)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.stack = load("stack_closure_test", LINK / "locachy_stack.py")
+
+    def write_local_pkg(self, root_dir, name, version="1-1", *, depends=(), provides=(), reason=None):
+        entry = Path(root_dir) / "var/lib/pacman/local" / f"{name}-{version}"
+        entry.mkdir(parents=True, exist_ok=True)
+        body = f"%NAME%\n{name}\n\n%VERSION%\n{version}\n\n"
+        if reason is not None:
+            body += f"%REASON%\n{reason}\n\n"
+        if depends:
+            body += "%DEPENDS%\n" + "\n".join(depends) + "\n\n"
+        if provides:
+            body += "%PROVIDES%\n" + "\n".join(provides) + "\n\n"
+        (entry / "desc").write_text(body, encoding="utf-8")
+
+    def test_transitive_closure_and_local_db_graph(self):
+        target = self.root / "sys"
+        self.write_local_pkg(target, "base", "1-1", depends=("core-lib>=1",))
+        self.write_local_pkg(target, "core-lib-alt", "1-1", provides=("core-lib=1",), reason="1")
+        self.write_local_pkg(target, "dkms", "3-1", reason="0")
+        self.write_local_pkg(target, "linux-custom-headers", "6.1-1", reason="1")
+        self.write_local_pkg(target, "orphan-compat", "5.4-1", reason="1")
+        packages, provides_map, explicit = self.stack.load_local_db_graph(str(target / "var/lib/pacman/local"))
+        self.assertEqual(explicit, {"base", "dkms"})
+        keep = self.stack.transitive_closure(
+            ["base", "dkms"], packages, provides_map, extra_deps={"dkms": ("linux-custom-headers",)}
+        )
+        self.assertEqual(keep, {"base", "core-lib-alt", "dkms", "linux-custom-headers"})
+        self.assertEqual(sorted(set(packages) - keep), ["orphan-compat"])
+
+    def test_unmanaged_in_root_and_local_deps_cli(self):
+        target = self.root / "disposable"
+        self.write_local_pkg(target, "base", "1-1", depends=("libfoo",))
+        self.write_local_pkg(target, "libfoo", "2-1", reason="1")
+        self.write_local_pkg(target, "local-pkg", "1-1", depends=("local-rt>=1",))
+        self.write_local_pkg(target, "local-rt-impl", "1-1", provides=("local-rt=1",), reason="1")
+        self.write_local_pkg(target, "old-compat", "1-1", reason="1")
+        self.write_local_pkg(target, "declared-new", "1-1", reason="0")
+
+        # local-deps prints direct resolved dependencies of local-pkg before pacman -Rdd.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(tx._local_deps(str(target), ["local-pkg"]), 0)
+        self.assertEqual(buf.getvalue().splitlines(), ["local-rt-impl"])
+
+        # Snapshot with keep_roots stores sorted unique roots and rejects bad names.
+        sync = self.root / "sync"
+        sync.mkdir()
+        (sync / "extra.db").write_bytes(b"db")
+        conf = self.root / "pacman.conf"
+        conf.write_text("[options]\nArchitecture = x86_64\n[extra]\nServer = https://mirror.example/$repo\n")
+        recipe = self.root / "recipe"
+        recipe.mkdir()
+        (recipe / "PKGBUILD").write_text("pkgname=local-pkg\n")
+        with self.assertRaisesRegex(tx.TransactionError, "invalid keep root"):
+            tx.snapshot(self.root / "rec", sync, conf, "h", {"local-pkg": {"baseline_dir": str(recipe)}},
+                        keep_roots=["-bad"])
+        ref = tx.snapshot(self.root / "rec", sync, conf, "h", {"local-pkg": {"baseline_dir": str(recipe)}},
+                          missing=["declared-new"], keep_roots=["base", "local-pkg", "base"])
+        plan_path = Path(ref["directory"]) / "plan.json"
+        self.assertEqual(tx.build_inputs(plan_path)["keep_roots"], ["base", "local-pkg"])
+
+        # Simulate local-pkg temporarily removed during prepare_base with --keep-extra preserving its deps.
+        shutil.rmtree(target / "var/lib/pacman/local/local-pkg-1-1")
+        extra_file = self.root / "keep-extra"
+        extra_file.write_text("local-rt-impl\n", encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(tx._unmanaged_in_root(str(target), str(plan_path), str(extra_file)), 0)
+        self.assertEqual(buf.getvalue().splitlines(), ["old-compat"])
+
+        # Without --keep-extra and without local-pkg, local-rt-impl is also unmanaged.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(tx._unmanaged_in_root(str(target), str(plan_path)), 0)
+        self.assertEqual(buf.getvalue().splitlines(), ["local-rt-impl", "old-compat"])
+
+        # Without keep_roots in plan.json, unmanaged-in-root prints nothing (backward compatible).
+        legacy_plan = self.root / "legacy-plan.json"
+        legacy_plan.write_text(json.dumps({"version": 1, "recipes": {}}), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(tx._unmanaged_in_root(str(target), str(legacy_plan)), 0)
+        self.assertEqual(buf.getvalue(), "")
+
+    def test_verify_install_versions_allows_exact_pruned_unmanaged_and_rejects_mismatch(self):
+        plan_dir = self.root / "plan"
+        prepared = plan_dir / "prepared/example"
+        prepared.mkdir(parents=True)
+        (prepared / "target-packages.txt").write_text("runtime 2-1\nexample 2-1\n", encoding="utf-8")
+        pruned_path = prepared / "pruned-unmanaged.txt"
+        pruned_path.write_text("old-compat 5.4-2\nexample 2-1\n", encoding="utf-8")
+        pruned_hash = tx.file_hash(pruned_path)
+        results = {"example": {"version": "2-1", "pruned_unmanaged_sha256": pruned_hash}}
+
+        # Exact matching version in authenticated pruned-unmanaged.txt (and not in results) is accepted.
+        tx.verify_install_versions("runtime 2-1\nold-compat 5.4-2\nexample 2-1\n", plan_dir, results)
+
+        # Unauthenticated pruned-unmanaged.txt (absent pruned_unmanaged_sha256 in result.json) is ignored/rejected.
+        unauthenticated = {"example": {"version": "2-1"}}
+        with self.assertRaisesRegex(tx.TransactionError, "old-compat=5.4-2 was not tested"):
+            tx.verify_install_versions("runtime 2-1\nold-compat 5.4-2\nexample 2-1\n", plan_dir, unauthenticated)
+
+        # Wrong version of the pruned unmanaged package is rejected.
+        with self.assertRaisesRegex(tx.TransactionError, "old-compat=5.4-3 was not tested"):
+            tx.verify_install_versions("runtime 2-1\nold-compat 5.4-3\nexample 2-1\n", plan_dir, results)
+
+        # A package in results cannot be excused via pruned-unmanaged.txt.
+        (prepared / "target-packages.txt").write_text("runtime 2-1\n", encoding="utf-8")
+        with self.assertRaisesRegex(tx.TransactionError, "example=2-1 was not tested"):
+            tx.verify_install_versions("runtime 2-1\nexample 2-1\n", plan_dir, results)
+
+    def test_prepared_result_rejects_unauthenticated_pruned_unmanaged_manifest(self):
+        sync = self.root / "sync-pruned"
+        sync.mkdir()
+        (sync / "extra.db").write_bytes(b"db")
+        conf = self.root / "pacman-pruned.conf"
+        conf.write_text("[options]\nArchitecture = x86_64\n[extra]\nServer = https://mirror.example/$repo\n")
+        recipe = self.root / "recipe-pruned"
+        recipe.mkdir()
+        (recipe / "PKGBUILD").write_text("pkgname=example\n")
+        host = "host-before"
+        ref = tx.snapshot(self.root / "rec-pruned", sync, conf, host,
+                          {"example": {"baseline_dir": str(recipe), "recipe_dir": str(recipe)}})
+        directory, data = tx.load_snapshot(ref, host)
+        prepared = directory / "prepared/example"
+        prepared.mkdir(parents=True)
+        artifact = prepared / "example-2-1-x86_64.pkg.tar.zst"
+        artifact.write_bytes(b"archive")
+        (prepared / "target-base-packages.txt").write_text("runtime 2-1\n")
+        (prepared / "target-packages.txt").write_text("runtime 2-1\nexample 2-1\n")
+        result = {
+            "name": "example",
+            "version": "2-1",
+            "artifact": str(artifact),
+            "sha256": tx.file_hash(artifact),
+            "source_host_sha256": host,
+            "recipe_sha256": data["recipes"]["example"]["recipe_sha256"],
+            "target_base_sha256": tx.file_hash(prepared / "target-base-packages.txt"),
+            "target_packages_sha256": tx.file_hash(prepared / "target-packages.txt"),
+            "tests": {"passed": True, "artifacts": {"example": tx.file_hash(artifact)}},
+            "record": {"recipe": "h"},
+        }
+        tx.write_json(prepared / "result.json", result)
+        self.assertEqual(tx.prepared_result(directory, "example", data)["version"], "2-1")
+
+        # Smuggled regular file when pruned_unmanaged_sha256 is absent must be rejected.
+        pruned_path = prepared / "pruned-unmanaged.txt"
+        pruned_path.write_text("old-compat 5.4-2\n", encoding="utf-8")
+        with self.assertRaisesRegex(tx.TransactionError, "unexpected pruned-unmanaged manifest"):
+            tx.prepared_result(directory, "example", data)
+
+        # Smuggled dangling symlink when pruned_unmanaged_sha256 is absent must also be rejected.
+        pruned_path.unlink()
+        pruned_path.symlink_to(self.root / "does-not-exist")
+        with self.assertRaisesRegex(tx.TransactionError, "unexpected pruned-unmanaged manifest"):
+            tx.prepared_result(directory, "example", data)
+
+
 if __name__ == "__main__":
     unittest.main()

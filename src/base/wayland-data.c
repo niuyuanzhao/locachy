@@ -106,11 +106,16 @@ struct offered {
     int primary;
 };
 
-/* The receive request hands this exact pipe to the selection's source. */
+/* Tracks our in-flight set_selection: either an external reader (such as the
+ * host clipboard service taking over) reads our source, or our self-receive
+ * probe hands this exact pipe back to our own source. Kept on the caller's
+ * stack so offered_clear() on cancellation cannot erase served/matched. */
 struct selection_probe {
     struct offered *source;
     struct stat pipe;
+    int has_pipe;
     int matched;
+    int served;
 };
 
 struct pending {
@@ -220,11 +225,14 @@ static void source_send(void *data, struct wl_data_source *src, const char *mime
     if (o->source == src && (bit & o->kind)) {
         struct selection_probe *probe = ds.probe;
         struct stat st;
-        if (probe && probe->source == o && fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) &&
-            st.st_dev == probe->pipe.st_dev && st.st_ino == probe->pipe.st_ino) {
-            probe->matched = 1;
-            close(fd); /* Ownership was proved; no payload needs to cross the pipe. */
-            return;
+        if (probe && probe->source == o) {
+            if (probe->has_pipe && fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) &&
+                st.st_dev == probe->pipe.st_dev && st.st_ino == probe->pipe.st_ino) {
+                probe->matched = 1;
+                close(fd); /* Ownership was proved; no payload needs to cross the pipe. */
+                return;
+            }
+            probe->served = 1;
         }
         queue_write(fd, !o->primary && (bit & M_KEY) ? o->key : o->blob);
         /* Before version 3 nothing else says a drop was read (a drag with a
@@ -597,6 +605,8 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
             else wl_data_source_offer(o->source, mime_names[i].name);
         }
     }
+    struct selection_probe probe = { .source = o };
+    if (o) ds.probe = &probe;
     unsigned revision = ds.observed_revision[which];
     if (which == CLIPBOARD_PRIMARY)
         zwp_primary_selection_device_v1_set_selection(ds.primary_device, o ? o->source : NULL, serial);
@@ -609,35 +619,56 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
         revision == ds.observed_revision[which])
         goto out;
     if (o) {
-        if (!o->source) goto out;
+        if (!o->source) {
+            /* A clipboard manager already read our offer and took over before
+             * the roundtrip finished. The selection succeeded; we no longer own it. */
+            if (probe.served && selection_mime(which, selection_offer(which), kind)) {
+                if (ds.own[which]) offered_clear(ds.own[which]);
+                o = NULL;
+                status = CLIPBOARD_OK;
+            }
+            goto out;
+        }
         void *offer = selection_offer(which);
         const char *name = selection_mime(which, offer, o->kind);
         int fds[2];
         if (!name || pipe2(fds, O_CLOEXEC | O_NONBLOCK) < 0) goto out;
-        struct selection_probe probe = { .source = o };
         if (fstat(fds[1], &probe.pipe) == 0) {
             unsigned probe_rev = ds.observed_revision[which];
-            ds.probe = &probe;
+            probe.has_pipe = 1;
             selection_receive(which, offer, name, fds[1]);
             status = selection_sync_until(ds.display, until);
-            ds.probe = NULL;
-            if (status == CLIPBOARD_OK && (!probe.matched || !o->source || probe_rev != ds.observed_revision[which]))
-                status = CLIPBOARD_FAILED;
+            probe.has_pipe = 0;
+            if (status == CLIPBOARD_OK) {
+                if (o->source && probe.matched && probe_rev == ds.observed_revision[which]) {
+                    /* Still ours. */
+                } else if (!o->source && (probe.matched || probe.served) &&
+                           selection_mime(which, selection_offer(which), kind)) {
+                    /* Taken over by a clipboard manager after reading our offer. */
+                    if (ds.own[which]) offered_clear(ds.own[which]);
+                    o = NULL;
+                } else {
+                    status = CLIPBOARD_FAILED;
+                }
+            }
         }
         close(fds[1]);
         close(fds[0]);
         if (status != CLIPBOARD_OK) goto out;
         if (!selection_ready(which, focus)) { status = CLIPBOARD_FAILED; goto out; }
         /* The compositor cancelled the old source when it accepted the new one. */
-        if (ds.own[which]) offered_clear(ds.own[which]);
-        ds.own[which] = o;
-        o = NULL;
+        if (o) {
+            if (ds.own[which]) offered_clear(ds.own[which]);
+            ds.own[which] = o;
+            o = NULL;
+        }
     } else if (!selection_offer(which)) {
         if (ds.own[which]) offered_clear(ds.own[which]);
         status = CLIPBOARD_OK;
     }
 
 out:
+    ds.probe = NULL;
     if (o) offered_clear(o);
     ds.selection_busy = 0;
     return status;
