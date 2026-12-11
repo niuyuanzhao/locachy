@@ -4189,6 +4189,7 @@ static void overlays_follow(int redraw)
  */
 static enum osk_policy osk_policy = OSK_POLICY_TABLET;
 static int osk_dock_pref = 1;
+static int osk_height_pref = OSK_ROW_HEIGHT_DEF;
 static int osk_inited;
 static int im_pending_active;
 static uint32_t im_pending_purpose;
@@ -4219,6 +4220,7 @@ static void osk_ensure_init(void)
     if (osk_inited) return;
     osk_inited = 1;
     osk_init(&osk, osk_dock_pref);
+    osk_set_row_height(&osk, osk_height_pref);
     panel_set_osk_state((int)osk.vis);
 }
 
@@ -4227,6 +4229,8 @@ struct osk_rc_probe {
     int has_policy;
     int dock;
     int has_dock;
+    int row_px;
+    int has_row_px;
 };
 
 static void osk_rc_visit(const char *name, const char *value, void *arg)
@@ -4238,6 +4242,12 @@ static void osk_rc_visit(const char *name, const char *value, void *arg)
     } else if (strcmp(name, "osk_dock") == 0) {
         p->dock = strcmp(value, "0") != 0 && strcmp(value, "float") != 0;
         p->has_dock = 1;
+    } else if (strcmp(name, "osk_height") == 0 && value && value[0]) {
+        int v = atoi(value);
+        if (v > 0) {
+            p->row_px = base_clamp(v, OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX);
+            p->has_row_px = 1;
+        }
     }
 }
 
@@ -4287,18 +4297,21 @@ static void osk_sync_surface(void)
 
 static void osk_config_reload(void)
 {
-    struct osk_rc_probe p = { .dock = 1 };
+    struct osk_rc_probe p = { .dock = 1, .row_px = OSK_ROW_HEIGHT_DEF };
     rc_read(osk_rc_visit, &p);
     osk_policy = p.has_policy ? osk_policy_parse(p.policy) : OSK_POLICY_TABLET;
     osk_dock_pref = p.has_dock ? p.dock : 1;
+    osk_height_pref = p.has_row_px ? p.row_px : OSK_ROW_HEIGHT_DEF;
     osk_ensure_init();
     int dock_changed = osk.dock != osk_dock_pref;
+    int height_changed = osk.row_px != osk_height_pref;
     if (dock_changed) osk_set_dock(&osk, osk_dock_pref);
+    if (height_changed) osk_set_row_height(&osk, osk_height_pref);
     if (osk_policy == OSK_POLICY_OFF && osk.vis != OSK_HIDDEN) {
         osk_hide_due = -1;
         osk_hide(&osk);
         osk_sync_surface();
-    } else if (dock_changed && osk.vis != OSK_HIDDEN) {
+    } else if ((dock_changed || height_changed) && osk.vis != OSK_HIDDEN) {
         osk_sync_surface();
     }
     panel_set_osk_state((int)osk.vis);

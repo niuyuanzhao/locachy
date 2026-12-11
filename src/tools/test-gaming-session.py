@@ -75,6 +75,10 @@ class GamingSessionStatic(unittest.TestCase):
             "USR1",
             "gaming-dbus",
             "Switch to Desktop D-Bus interface unavailable",
+            "/run/pipewire/host",
+            "/run/pulse/host",
+            "pipewire",
+            "/sys/class/backlight/*/brightness",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, text)
@@ -130,6 +134,15 @@ class GamingSessionStatic(unittest.TestCase):
         self.assertIn("progs/gaming-dbus.c", make)
         self.assertIn("93-locachy-gamepads.rules", make)
         self.assertIn("/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules", make)
+        self.assertIn("94-locachy-backlight.rules", make)
+        self.assertIn("/usr/local/lib/udev/rules.d/94-locachy-backlight.rules", make)
+        bl_rules = (SOURCE / "link/94-locachy-backlight.rules").read_text(encoding="utf-8")
+        self.assertIn('SUBSYSTEM=="backlight"', bl_rules)
+        self.assertIn("chgrp video", bl_rules)
+        pw_conf = (SOURCE / "link/50-locachy-sockets.conf").read_text(encoding="utf-8")
+        self.assertIn('host/pipewire-0', pw_conf)
+        pulse_conf = (SOURCE / "link/50-locachy-pulse.conf").read_text(encoding="utf-8")
+        self.assertIn('unix:host/native', pulse_conf)
 
     def test_bilingual_docs_exist(self):
         for name in ("GAMING.md", "GAMING.zh.md"):

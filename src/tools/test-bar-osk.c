@@ -248,23 +248,32 @@ static void test_osk_policy_and_geometry(void)
     osk_logical_geometry(&osk, 1280, 720, 180, &lh150, &excl150);
     assert(lh150 > 0 && lh150 < 720 && excl150 == lh150);
 
-    /* Floating mode (osk_dock="0"): logical_h > 0, exclusive_zone == 0. */
-    static const char *const rc_float[] = { "osk", "on", "osk_dock", "0", NULL };
+    /* Floating mode (osk_dock="0") and custom osk_height: logical_h grows, exclusive_zone == 0. */
+    static const char *const rc_float[] = { "osk", "on", "osk_dock", "0", "osk_height", "64", NULL };
     fixture_rc = rc_float;
     osk_config_reload();
-    assert(osk_policy == OSK_POLICY_ON && osk_dock_pref == 0 && osk.dock == 0);
-    osk_logical_geometry(&osk, 1920, 1080, 120, &lh, &excl);
-    assert(lh > 0 && excl == 0);
+    assert(osk_policy == OSK_POLICY_ON && osk_dock_pref == 0 && osk.dock == 0 && osk.row_px == 64);
+    int lh_tall = 0;
+    osk_logical_geometry(&osk, 1920, 1080, 120, &lh_tall, &excl);
+    assert(lh_tall > lh && excl == 0);
+
+    /* Showing Rime candidates never changes logical_h or exclusive_zone. */
+    osk_set_ime_overlay(&osk, "CN", "[CN p.1] ni | [1.你] 2.泥 ", "");
+    int lh_cand = 0, excl_cand = -1;
+    osk_logical_geometry(&osk, 1920, 1080, 120, &lh_cand, &excl_cand);
+    assert(lh_cand == lh_tall && excl_cand == excl);
+    osk_set_ime_overlay(&osk, "RAW", "", "");
 
     /* Policy "off" hides an open OSK on reload. */
     static const char *const rc_off[] = { "osk", "off", "osk_dock", "1", NULL };
     fixture_rc = rc_off;
     osk_config_reload();
     assert(osk_policy == OSK_POLICY_OFF && osk.vis == OSK_HIDDEN && fake_osk_panel_state == OSK_HIDDEN);
+    assert(osk.row_px == OSK_ROW_HEIGHT_DEF);
     osk_logical_geometry(&osk, 1920, 1080, 120, &lh, &excl);
     assert(lh == 0 && excl == 0);
 
-    puts("PASS OSK rc policy/dock reload and logical height / exclusive_zone (docked, float, hidden, scaled)");
+    puts("PASS OSK rc policy/dock/height reload and invariant logical height / exclusive_zone");
 }
 
 static void test_input_method_transitions(void)

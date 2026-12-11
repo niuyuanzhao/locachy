@@ -1890,6 +1890,11 @@ def cmd_vm_attach(args):
         devs = triplet_devices(disk, triplet)
         refuse_mounted(devs)
         head_bytes, tail_bytes, layout = build_virtual_gpt_blobs(state["disk_guid"], triplet)
+        # Ensure loop and device-mapper drivers are loaded on systems where static
+        # devtmpfs nodes (/dev/loop-control, /dev/mapper/control) were not pre-seeded.
+        for ctrl_node, mod_name in (("/dev/loop-control", "loop"), ("/dev/mapper/control", "dm_mod")):
+            if not os.path.exists(ctrl_node):
+                run_cmd(["modprobe", mod_name], check=False)
         root_dir(ATTACH_DIR, 0o755)
         try:
             loops = []

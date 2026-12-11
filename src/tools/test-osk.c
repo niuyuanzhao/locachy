@@ -36,9 +36,8 @@ static int scale_px(int logical, int sc)
 static int strip_center_y(const struct osk *osk)
 {
     int pad = scale_px(4, osk->scale120);
-    int gap = scale_px(4, osk->scale120);
     int key_h = osk->strip_sb_h > 0 ? osk->row_h - osk->strip_sb_h - scale_px(2, osk->scale120) : osk->row_h;
-    return pad + (osk->cand_h > 0 ? osk->cand_h + gap : 0) + key_h / 2;
+    return pad + key_h / 2;
 }
 
 static int strip_key_x(const struct osk *osk, int idx)
@@ -55,8 +54,7 @@ static int main_row_y(const struct osk *osk, int row)
 {
     int pad = scale_px(4, osk->scale120);
     int gap = scale_px(4, osk->scale120);
-    int strip_y = pad + (osk->cand_h > 0 ? osk->cand_h + gap : 0);
-    int main_y = strip_y + osk->row_h + gap;
+    int main_y = pad + osk->row_h + gap;
     return main_y + row * (osk->row_h + gap) + osk->row_h / 2;
 }
 
@@ -426,14 +424,28 @@ static void test_rime_candidates(void)
     struct osk osk;
     setup_full(&osk, 1280, 800, 120);
     struct ev_log log = {0};
+    int base_h = osk_height(&osk, 1280, 800, 120);
+    int base_row_h = osk.row_h;
+    int base_q_y = main_row_y(&osk, 0);
 
-    /* Format 1: base/ime.c ime_get_overlay single-bar format with page > 1 and row2 */
+    /* Format 1: base/ime.c ime_get_overlay single-bar format with page > 1 and row2.
+     * Height, row_h, and main key Y coordinates must stay invariant when candidates appear. */
     osk_set_ime_overlay(&osk, "CN", "[CN p.2] ni'hao | [1.你好]  2.拟好  3.泥嚎 ", "Ctrl+1..0 | ^1.十一");
+    assert(osk_height(&osk, 1280, 800, 120) == base_h);
+    assert(osk.row_h == base_row_h && main_row_y(&osk, 0) == base_q_y);
     assert(strcmp(osk.ime_label, "CN") == 0);
     assert(strcmp(osk.preedit, "ni'hao") == 0);
     assert(osk.ncands == 3 && osk.cand_has_prev == 1 && osk.cand_has_next == 1);
     assert(strcmp(osk.cands[0], "你好") == 0 && strcmp(osk.cands[1], "拟好") == 0 && strcmp(osk.cands[2], "泥嚎") == 0);
-    assert(osk.cand_h > 0 && osk.cand_x1[1] > osk.cand_x0[1]);
+    assert(osk.cand_h == osk.row_h && osk.cand_x1[1] > osk.cand_x0[1]);
+    assert(osk.cand_x1[OSK_CANDS_MAX + 1] <= osk.width - osk.pinned_w);
+
+    /* Redundant identical IME update leaves dirty clear (including overlong preedit). */
+    osk.dirty = 0;
+    osk_set_ime_overlay(&osk, "CN", "[CN p.2] ni'hao | [1.你好]  2.拟好  3.泥嚎 ", "Ctrl+1..0 | ^1.十一");
+    assert(osk.dirty == 0);
+    /* Wheel scroll over accessory strip is suppressed while candidates occupy row 0. */
+    assert(osk_scroll_strip(&osk, 40) == 0);
 
     int cy = scale_px(4, osk.scale120) + osk.cand_h / 2;
     tap(&osk, 1, (osk.cand_x0[1] + osk.cand_x1[1]) / 2, cy, 100, &log);
@@ -444,6 +456,13 @@ static void test_rime_candidates(void)
     assert(log.ev[1].kind == OSK_EV_ACTION && log.ev[1].action == OSK_ACT_CAND_PREV);
     assert(log.ev[2].kind == OSK_EV_ACTION && log.ev[2].action == OSK_ACT_CAND_NEXT);
 
+    /* Pinned collapse/hide buttons remain clickable on row 0 while candidates are visible. */
+    log.n = 0;
+    tap(&osk, 1, pinned_key_x(&osk, 0), cy, 350, &log);
+    assert(osk.vis == OSK_BAR && log.n == 1 && log.ev[0].action == OSK_ACT_VIS_CHANGED);
+    osk_expand(&osk);
+    osk_set_size(&osk, 1280, osk_height(&osk, 1280, 800, 120), 120);
+
     /* Format 2: two-row preedit + candidate line with < / > */
     osk_set_ime_overlay(&osk, "CN", "nihao", "< 1.你好 2.拟好 >");
     assert(strcmp(osk.preedit, "nihao") == 0 && osk.ncands == 2 && osk.cand_has_prev == 1 && osk.cand_has_next == 1);
@@ -452,7 +471,19 @@ static void test_rime_candidates(void)
     /* Clear overlay */
     osk_set_ime_overlay(&osk, "RAW", "", "");
     assert(osk.ncands == 0 && osk.cand_h == 0 && strcmp(osk.ime_label, "RAW") == 0);
-    puts("PASS osk Rime candidate strip parsing and candidate/page hit emission");
+    assert(osk_height(&osk, 1280, 800, 120) == base_h && osk.row_h == base_row_h);
+
+    /* Configurable row height: smaller, taller, and clamped cleanly to [MIN, MAX]. */
+    osk_set_row_height(&osk, 32);
+    int small_h = osk_height(&osk, 1280, 800, 120);
+    osk_set_row_height(&osk, 72);
+    int tall_h = osk_height(&osk, 1280, 800, 120);
+    assert(small_h > 0 && small_h < base_h && tall_h > base_h);
+    osk_set_row_height(&osk, 5);
+    assert(osk.row_px == OSK_ROW_HEIGHT_MIN);
+    osk_set_row_height(&osk, 999);
+    assert(osk.row_px == OSK_ROW_HEIGHT_MAX);
+    puts("PASS osk Rime in-place candidate strip (invariant height) and configurable row height");
 }
 
 static void check_draw_surface(int w, int screen_h, int sc, int with_cands)

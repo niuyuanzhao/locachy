@@ -62,6 +62,7 @@ install -d -o "$user" -g "$user" -m 0700 "$pw_runtime" "$pulse_runtime"
 # the server's: locachy-app binds these directories into a container (as
 # xdg-open's), so that the sockets a server makes when it starts again reach
 # the programs already running there; a bound socket file is the old one.
+install -d -o "$user" -g "$user" -m 0750 "$pw_runtime/host" "$pulse_runtime/host"
 install -d -o "$user" -g "$user" -m 0755 "$pw_runtime/restricted" "$pulse_runtime/restricted"
 # WirePlumber's state (XDG_STATE_HOME/wireplumber), its user's. One left by a
 # WirePlumber that ran as root becomes its user's once: root never works again
@@ -119,7 +120,7 @@ rmdir "$XDG_RUNTIME_DIR/pulse" 2>/dev/null || true
 
 as_server /usr/bin/pipewire >/dev/null 2>&3 3>&- &
 children+=("$!")
-for socket in pipewire-0 pipewire-0-manager restricted/pipewire-0; do
+for socket in pipewire-0 pipewire-0-manager host/pipewire-0 restricted/pipewire-0; do
     await_socket "${children[0]}" "$pw_runtime/$socket" pipewire
 done
 # locachy-bar takes the sound to be there when root's runtime directory has
@@ -132,6 +133,7 @@ children+=("$!")
 
 as_server PULSE_RUNTIME_PATH="$pulse_runtime" /usr/bin/pipewire-pulse >/dev/null 2>&3 3>&- &
 children+=("$!")
+await_socket "$!" "$pulse_runtime/host/native" pipewire-pulse
 await_socket "$!" "$pulse_runtime/restricted/native" pipewire-pulse
 
 status=0

@@ -192,21 +192,24 @@ int screen_output_select(int index)
     int old=output_fixture;output_fixture=index;return old;
 }
 static char canvas[100][256];
+static uint32_t canvas_bg[100][256];
 int screen_cols(void) { return test_cols; }
 int screen_char_cells(uint32_t cp) { return cp >= 0x2E80 && cp <= 0xA4CF ? 2 : 1; }
 int screen_rows(void) { return test_rows; }
 void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 {
-    (void)fg; (void)bg;
+    (void)fg;
     if (row < 0 || row >= test_rows) return;
-    for (int i = 0; s[i] && col + i < test_cols; i++) if (col + i >= 0) canvas[row][col + i] = s[i];
+    for (int i = 0; s[i] && col + i < test_cols; i++) if (col + i >= 0) {
+        canvas[row][col + i] = s[i];
+        canvas_bg[row][col + i] = bg;
+    }
 }
 void screen_fill(int col, int row, int width, int height, uint32_t color)
 {
-    (void)color;
     for (int y = row; y < row + height && y < test_rows; y++)
         for (int x = col; x < col + width && x < test_cols; x++)
-            if (x >= 0 && y >= 0) canvas[y][x] = ' ';
+            if (x >= 0 && y >= 0) { canvas[y][x] = ' '; canvas_bg[y][x] = color; }
 }
 void screen_flush(void) {}
 void screen_draw_outputs(int input, void (*paint)(int, int, void *), void *arg)
@@ -381,6 +384,11 @@ int main(int argc, char **argv)
     assert(press(HIT_ROW + napps + nentries + 1, BTN_LEFT, 2, 6) == '\n' && selected == napps + nentries + 1);
     selected = 0;
     draw(0);
+    {
+        int uc, ur;
+        hit_cell(HIT_ROW + 1, &uc, &ur);
+        assert(canvas_bg[ur][0] == 0x101820 && canvas_bg[ur][uc] == canvas_bg[ur][0]);
+    }
     puts("Host UI: selection, batch actions, stop confirmation and in-place controls passed.");
 
     /* The pointer: a click selects a row, its box marks, a double click

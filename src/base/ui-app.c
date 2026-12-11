@@ -125,10 +125,10 @@ static void app_paint(int output, int is_input, void *arg)
     if (app->custom_frame) goto done; /* on_frame owns paint and hits */
     ui_app_layout_calc(app, cols, rows);
     const struct ui_app_layout *l = &app->layout;
-    uint32_t bg = theme_rgb(THEME_BG, 0x101824), panel = theme_rgb(THEME_PANEL, 0x1A2436);
-    uint32_t fg = theme_rgb(THEME_FG, 0xE0E0E0), dim = theme_rgb(THEME_DIM, 0x9098A8);
+    uint32_t bg = theme_rgb(THEME_BG, 0x101820), panel = theme_rgb(THEME_PANEL, 0x203048);
+    uint32_t fg = theme_rgb(THEME_FG, 0xD0D0D0), dim = theme_rgb(THEME_DIM, 0x9BAAB8);
     uint32_t acc = theme_rgb(THEME_ACCENT, 0x80C0FF), acc_t = theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF);
-    uint32_t on_acc = theme_rgb(THEME_ON_ACCENT, 0x101824);
+    uint32_t on_acc = theme_rgb(THEME_ON_ACCENT, 0x101820);
 
     if (l->body.rows && !app->draw_body) {
         if (app->list_count <= 0) app->list_top = 0;

@@ -4309,11 +4309,27 @@ static void test_tablet_mode(void)
     on_rc("osk_dock", NULL, NULL);
     assert(osk_dock == 1);
 
+    assert(setting_category(SR_OSK_HEIGHT) == CAT_INPUT && setting_spec(SR_OSK_HEIGHT)->section == SS_TABLET);
+    assert(osk_row_height == OSK_ROW_HEIGHT_DEF);
+    item_text(SR_OSK_HEIGHT, line, sizeof line);
+    assert(strstr(line, "On-screen keyboard height") && strstr(line, "< 48 px >"));
+    rc_log[0] = '\0';
+    bar_before = bar_hups;
+    selected = SR_OSK_HEIGHT;
+    fixture_commit(+1);
+    assert(osk_row_height == 52 && !strcmp(rc_log, "osk_height=52;") && bar_hups == bar_before + 1);
+    fixture_commit(-1);
+    assert(osk_row_height == 48 && strstr(rc_log, "osk_height=48;") && bar_hups == bar_before + 2);
+    on_rc("osk_height", "64", NULL);
+    assert(osk_row_height == 64);
+    on_rc("osk_height", NULL, NULL);
+    assert(osk_row_height == OSK_ROW_HEIGHT_DEF);
+
     /* Reset tablet state file so later checks see default. */
     file_text("tablet-state", "capable=\"0\"\ntablet=\"0\"\n");
     refresh_tablet_state();
     category = category_before;
-    puts("PASS Tablet Mode settings: capable/uncapable state and control message, auto_rotate, tablet_disable_input (with/without internal_input), tablet_ignore_lid, key_tablet, osk, and osk_dock");
+    puts("PASS Tablet Mode settings: capable/uncapable state and control message, auto_rotate, tablet_disable_input (with/without internal_input), tablet_ignore_lid, key_tablet, osk, osk_dock, and osk_height");
 }
 
 int main(int argc, char **argv)

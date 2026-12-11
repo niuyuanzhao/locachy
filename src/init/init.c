@@ -100,6 +100,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/swap.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
@@ -3643,6 +3644,45 @@ static void person_asked(int how)
     shutdown_request(how, shutdown_how >= 0, -1);
 }
 
+static pid_t audio_key_pid;
+
+static void spawn_audio_key(int key)
+{
+    if (audio_key_pid > 0 || access("/run/user/0/pipewire-0", F_OK) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            if (devnull > 2) close(devnull);
+        }
+#ifdef SYS_close_range
+        if (syscall(SYS_close_range, 3u, ~0u, 0) < 0)
+#endif
+        {
+            DIR *d = opendir("/proc/self/fd");
+            if (d) {
+                int scan = dirfd(d);
+                struct dirent *e;
+                while ((e = readdir(d)) != NULL) {
+                    int fd = atoi(e->d_name);
+                    if (fd >= 3 && fd != scan) close(fd);
+                }
+                closedir(d);
+            }
+        }
+        setenv("XDG_RUNTIME_DIR", "/run/user/0", 1);
+        (void)base_audio_key(key, NULL, 0);
+        _exit(0);
+    }
+    if (pid > 0) audio_key_pid = pid;
+}
+
 static void keyboard_action(int key)
 {
     int shared = display_front != NULL && display_front->f[0].shared_display, held = frame_holding(focused());
@@ -3674,6 +3714,11 @@ static void keyboard_action(int key)
             }
         } else if (key == K_ACT_LOCK && !shared) lock();
         else if (key == K_ACT_TABLET && !locked && !shared) tablet_apply(TABLET_EV_CMD_TOGGLE, "key_tablet", 1);
+        else if (exclusive_seat && !locked && (key == K_BRI_UP || key == K_BRI_DOWN))
+            (void)base_brightness_key(key, NULL, 0);
+        else if (exclusive_seat && !locked &&
+                 (key == K_VOL_UP || key == K_VOL_DOWN || key == K_VOL_MUTE || key == K_MIC_MUTE))
+            spawn_audio_key(key);
         else if (!locked && ctrl_alt_del(key)) person_asked(RB_AUTOBOOT);
     }
     if (key != 0 && (key != K_ACT_LOCK || held) && !restart_asked) input_seen();
@@ -3908,6 +3953,7 @@ static void reap(void)
     int status;
     pid_t pid;
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        if (pid == audio_key_pid) { audio_key_pid = 0; continue; }
         if (apps_reap(pid, status)) { display_sync_due = 1; continue; }
         struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
         for (int k = 0, n = frames(all); k < n; k++) {

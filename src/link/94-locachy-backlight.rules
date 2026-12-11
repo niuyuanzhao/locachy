@@ -1,0 +1,5 @@
+# LOCachy preset (/usr/local/lib/udev/rules.d): allow the video group to
+# adjust display backlights so host sessions (such as gaming-session) can
+# control brightness without logind. Turned off by a link to /dev/null of the
+# same name in /etc/udev/rules.d.
+ACTION=="add", SUBSYSTEM=="backlight", RUN+="/usr/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/usr/bin/chmod g+w /sys/class/backlight/%k/brightness"

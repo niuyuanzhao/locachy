@@ -120,6 +120,7 @@ struct osk {
     uint8_t mod_held[OSK_MOD_COUNT];
 
     int width, height, scale120;
+    int row_px;           /* preferred key row height in logical px (OSK_ROW_HEIGHT_MIN..MAX) */
     int strip_scroll;     /* horizontal scroll offset in buffer px for accessory strip */
     int strip_content_w;  /* total scrollable strip width in buffer px */
     int strip_vp_x0, strip_vp_x1; /* visible strip viewport [x0, x1) in buffer px */
@@ -129,7 +130,7 @@ struct osk {
     int pinned_w;         /* pinned right-side buttons width in buffer px */
     int pin_x0[2], pin_x1[2]; /* pinned right-side button rects [x0, x1) */
     int row_h;            /* one row height in buffer px */
-    int cand_h;           /* candidate row height (0 when inactive) */
+    int cand_h;           /* candidate bar height (equals row_h while composing, else 0) */
 
     char ime_label[16];
     char preedit[96];
@@ -147,8 +148,14 @@ typedef void (*osk_emit_fn)(const struct osk_event *ev, void *arg);
 enum osk_policy osk_policy_parse(const char *s);
 const char *osk_policy_name(enum osk_policy p);
 
+#define OSK_ROW_HEIGHT_MIN  28
+#define OSK_ROW_HEIGHT_MAX  88
+#define OSK_ROW_HEIGHT_DEF  48
+#define OSK_ROW_HEIGHT_STEP 4
+
 void osk_init(struct osk *osk, int dock);
 void osk_set_dock(struct osk *osk, int dock);
+void osk_set_row_height(struct osk *osk, int row_px);
 
 /* Auto-popup lifecycle: returns 1 if visibility changed. */
 int osk_text_input(struct osk *osk, int active, enum osk_policy policy, int tablet_on);

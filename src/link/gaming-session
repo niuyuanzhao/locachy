@@ -279,10 +279,19 @@ run_in_ns() {
     local wlr_drm=$8 xkb_layout=$9 xkb_model=${10} xkb_variant=${11} xkb_options=${12}
     local lang=${13}
     local run="/run/user/$uid"
-    local pw_sockets=/run/pipewire/restricted
-    local pulse_sockets=/run/pulse/restricted
+    local pw_sockets=/run/pipewire/host
+    local pulse_sockets=/run/pulse/host
     local pulse_server=
     local env_args=()
+
+    if [ ! -d "$pw_sockets" ] && [ -d /run/pipewire/restricted ]; then
+        warn "$pw_sockets is absent; falling back to restricted PipeWire socket (volume control unavailable until audio service restarts)"
+        pw_sockets=/run/pipewire/restricted
+    fi
+    if [ ! -d "$pulse_sockets" ] && [ -d /run/pulse/restricted ]; then
+        warn "$pulse_sockets is absent; falling back to restricted PulseAudio socket (volume control unavailable until audio service restarts)"
+        pulse_sockets=/run/pulse/restricted
+    fi
 
     [ "$(id -u)" = 0 ] || die "--in-ns requires root"
     [ ! -L "$run" ] || die "$run is a symbolic link"
@@ -415,13 +424,20 @@ chown -h "$uid:$gid" "$SEATD_SOCK" || die "cannot chown $SEATD_SOCK to $uid:$gid
 chmod 0600 "$SEATD_SOCK" || die "cannot chmod 0600 $SEATD_SOCK"
 
 group_list=
-for g in video render input; do
+for g in video render input pipewire; do
     if getent group "$g" >/dev/null 2>&1; then
         group_list="${group_list:+$group_list,}$g"
     else
         warn "group $g does not exist; continuing without it"
     fi
 done
+if getent group video >/dev/null 2>&1; then
+    for bl in /sys/class/backlight/*/brightness; do
+        [ -e "$bl" ] || continue
+        chgrp video "$bl" 2>/dev/null || true
+        chmod g+w "$bl" 2>/dev/null || true
+    done
+fi
 if [ -n "$group_list" ]; then
     group_opt="--groups=$group_list"
 else

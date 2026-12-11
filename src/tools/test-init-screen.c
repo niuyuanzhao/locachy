@@ -37,6 +37,8 @@
 #define pointer_take_back test_pointer_take_back
 #define control_send test_control_send
 #define control_send_fields test_control_send_fields
+#define base_brightness_key test_base_brightness_key
+#define base_audio_key test_base_audio_key
 #define main init_main
 #include "../init/init.c"
 #undef main
@@ -181,6 +183,21 @@ int keys_locks(void) { return test_caps_val > 0 ? KEYS_LOCK_CAPS : 0; }
 void keys_set_locks(int locks) { (void)locks; }
 void keys_caps_owner(int on) { test_caps_owner = !!on; }
 void keys_set_caps(int on) { test_caps_val = !!on; test_caps_calls++; }
+static int test_bri_calls, test_bri_last, test_audio_calls, test_audio_last;
+int test_base_brightness_key(int action_key, char *toast, size_t size)
+{
+    (void)toast; (void)size;
+    test_bri_calls++;
+    test_bri_last = action_key;
+    return 0;
+}
+int test_base_audio_key(int action_key, char *toast, size_t size)
+{
+    (void)toast; (void)size;
+    test_audio_calls++;
+    test_audio_last = action_key;
+    return 0;
+}
 /* ndev pointer devices: files of their own in the scratch directory, as
  * distinct inodes as event nodes are. */
 int *pointer_lend(size_t *count, char paths[][POINTER_PATH], size_t max)
@@ -1343,13 +1360,23 @@ static void exclusive_seat_test(void)
     assert(idle_blank_at() < 0);
 
     /* Super+Esc (K_HOME) is ignored while an exclusive gaming seat is in front;
-     * exit happens cleanly inside Steam or via explicit switching/locking. */
+     * exit happens cleanly inside Steam or via explicit switching/locking.
+     * Hardware brightness and volume keys are handled by PID 1 since locachy-bar is not running. */
     keyboard_action(K_HOME);
     assert(display_front == &tasks[0] && game->screens == 3 && !game->frozen && !home.screens);
+    test_bri_calls = test_bri_last = 0;
+    keyboard_action(K_BRI_UP);
+    assert(test_bri_calls == 1 && test_bri_last == K_BRI_UP);
+    keyboard_action(K_BRI_DOWN);
+    assert(test_bri_calls == 2 && test_bri_last == K_BRI_DOWN);
+    keyboard_action(K_VOL_UP); /* non-blocking: no hang even if pipewire socket absent */
 
     /* Explicit go_home still freezes the non-labwc seat and returns home. */
     go_home(0);
     assert(display_front == NULL && !game->screens && game->frozen && home.screens == 3);
+    /* Direct-program mode (not exclusive_seat) does not double-fire PID 1 brightness handler. */
+    keyboard_action(K_BRI_UP);
+    assert(test_bri_calls == 2);
 
     /* Switching back thaws and restores exclusive display_front without stay_on_display. */
     do_switch(0, 1);

@@ -349,12 +349,14 @@ static void osk_layout_update(struct osk *osk)
         pad = 0;
         gap = 1;
     }
-    int avail = osk->height - 2 * pad - (n_rows - 1 + has_cand) * gap;
-    if (avail < n_rows + has_cand) avail = n_rows + has_cand;
-    osk->cand_h = has_cand ? (avail * 4) / (4 + 5 * n_rows) : 0;
-    if (has_cand && osk->cand_h < 1) osk->cand_h = 1;
-    osk->row_h = (avail - osk->cand_h) / n_rows;
+    /* Row 0 hosts the accessory strip normally and swaps in-place to the Rime
+     * candidate bar while composing so total OSK height and main key positions
+     * never jump when candidates appear or disappear. */
+    int avail = osk->height - 2 * pad - (n_rows - 1) * gap;
+    if (avail < n_rows) avail = n_rows;
+    osk->row_h = avail / n_rows;
     if (osk->row_h < 1) osk->row_h = 1;
+    osk->cand_h = has_cand ? osk->row_h : 0;
 
     /* Measure pinned right-side buttons and strip keys from actual label widths. */
     const struct panel_font *sf = osk_pick_font(osk->row_h, 42, 0);
@@ -424,7 +426,7 @@ static void osk_layout_update(struct osk *osk)
     int cw = fw > 0 ? fw : base_clamp(osk->cand_h / 3, 6, 14);
 
     int x = cpad;
-    int right = osk->width - cpad;
+    int right = strip_end > cgap ? strip_end - cgap : cpad;
     const int nav_has[2] = { osk->cand_has_next, osk->cand_has_prev };
     const int nav_idx[2] = { OSK_CANDS_MAX + 1, OSK_CANDS_MAX };
     for (int i = 0; i < 2; i++) {
@@ -463,7 +465,7 @@ static void osk_rect(const struct osk *osk, int region, int key_idx,
 {
     int pad = px_scale(OSK_PAD_LOGICAL_PX, osk->scale120);
     int gap = px_scale(OSK_GAP_LOGICAL_PX, osk->scale120);
-    int strip_y = pad + (osk->cand_h > 0 ? osk->cand_h + gap : 0);
+    int strip_y = pad;
 
     if (region == OSK_REG_STRIP) {
         *x0 = osk->strip_vp_x0 + osk->strip_x0[key_idx] - osk->strip_scroll;
@@ -628,6 +630,7 @@ void osk_init(struct osk *osk, int dock)
     osk->layer = OSK_LAYER_ALPHA;
     osk->dock = dock ? 1 : 0;
     osk->scale120 = 120;
+    osk->row_px = OSK_ROW_HEIGHT_DEF;
     base_copy_z(osk->ime_label, sizeof osk->ime_label, "RAW");
     for (int i = 0; i < OSK_SLOTS_MAX; i++) {
         osk->slots[i].key_idx = -1;
@@ -641,6 +644,17 @@ void osk_set_dock(struct osk *osk, int dock)
     int d = dock ? 1 : 0;
     if (osk->dock != d) {
         osk->dock = d;
+        osk->dirty = 1;
+        osk_layout_update(osk);
+    }
+}
+
+void osk_set_row_height(struct osk *osk, int row_px)
+{
+    if (!osk) return;
+    int h = row_px > 0 ? base_clamp(row_px, OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX) : OSK_ROW_HEIGHT_DEF;
+    if (osk->row_px != h) {
+        osk->row_px = h;
         osk->dirty = 1;
         osk_layout_update(osk);
     }
@@ -676,20 +690,55 @@ int osk_expand(struct osk *osk) { return osk_set_vis(osk, OSK_FULL, 0, 0); }
 int osk_hide(struct osk *osk) { return osk_set_vis(osk, OSK_HIDDEN, 1, 0); }
 int osk_toggle(struct osk *osk) { return !osk ? 0 : osk->vis == OSK_HIDDEN ? osk_expand(osk) : osk_hide(osk); }
 
+static void release_slot_mod(struct osk *osk, struct osk_slot *s);
+
 void osk_set_ime(struct osk *osk, const char *mode_label, const char *preedit,
                  const char *const *cands, int ncands, int has_prev, int has_next)
 {
     if (!osk) return;
-    if (mode_label && mode_label[0]) base_copy_z(osk->ime_label, sizeof osk->ime_label, mode_label);
-    base_copy_z(osk->preedit, sizeof osk->preedit, preedit ? preedit : "");
+    char ml_buf[sizeof osk->ime_label];
+    char pe_buf[sizeof osk->preedit];
+    char c_buf[OSK_CANDS_MAX][OSK_CAND_LEN];
+    base_copy_z(ml_buf, sizeof ml_buf, (mode_label && mode_label[0]) ? mode_label : osk->ime_label);
+    base_copy_z(pe_buf, sizeof pe_buf, preedit ? preedit : "");
     ncands = base_clamp(ncands, 0, OSK_CANDS_MAX);
+    int hp = has_prev ? 1 : 0, hn = has_next ? 1 : 0;
     for (int i = 0; i < OSK_CANDS_MAX; i++) {
-        base_copy_z(osk->cands[i], sizeof osk->cands[i],
+        base_copy_z(c_buf[i], sizeof c_buf[i],
                     (i < ncands && cands && cands[i]) ? cands[i] : "");
     }
+    int same = strcmp(osk->ime_label, ml_buf) == 0 && strcmp(osk->preedit, pe_buf) == 0 &&
+               osk->ncands == ncands && osk->cand_has_prev == hp && osk->cand_has_next == hn;
+    for (int i = 0; same && i < ncands; i++) {
+        if (strcmp(osk->cands[i], c_buf[i]) != 0) same = 0;
+    }
+    if (same) return;
+    int cand_changed = osk->ncands != ncands || osk->cand_has_prev != hp || osk->cand_has_next != hn ||
+                       strcmp(osk->preedit, pe_buf) != 0;
+    for (int i = 0; !cand_changed && i < ncands; i++) {
+        if (strcmp(osk->cands[i], c_buf[i]) != 0) cand_changed = 1;
+    }
+    base_copy_z(osk->ime_label, sizeof osk->ime_label, ml_buf);
+    base_copy_z(osk->preedit, sizeof osk->preedit, pe_buf);
+    for (int i = 0; i < OSK_CANDS_MAX; i++) {
+        base_copy_z(osk->cands[i], sizeof osk->cands[i], c_buf[i]);
+    }
     osk->ncands = ncands;
-    osk->cand_has_prev = has_prev ? 1 : 0;
-    osk->cand_has_next = has_next ? 1 : 0;
+    osk->cand_has_prev = hp;
+    osk->cand_has_next = hn;
+    if (cand_changed) {
+        /* Cancel active row-0 slots when candidates swap with the accessory strip or change pages. */
+        for (int i = 0; i < OSK_SLOTS_MAX; i++) {
+            struct osk_slot *s = &osk->slots[i];
+            if (!s->active) continue;
+            if (s->region == OSK_REG_STRIP || s->region == OSK_REG_STRIP_NAV || s->region == OSK_REG_CAND) {
+                release_slot_mod(osk, s);
+                memset(s, 0, sizeof *s);
+                s->key_idx = -1;
+                s->mod_idx = -1;
+            }
+        }
+    }
     osk->dirty = 1;
     osk_layout_update(osk);
 }
@@ -782,14 +831,15 @@ int osk_height(const struct osk *osk, int screen_w, int screen_h, int scale120)
     if (!osk || osk->vis == OSK_HIDDEN) return 0;
     int pad = px_scale(OSK_PAD_LOGICAL_PX, scale120);
     int gap = px_scale(OSK_GAP_LOGICAL_PX, scale120);
-    int has_cand = osk->ncands > 0;
+    int base_px = osk->row_px > 0 ? base_clamp(osk->row_px, OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX)
+                                  : OSK_ROW_HEIGHT_DEF;
     int n_rows = (osk->vis == OSK_FULL) ? 5 : 1;
-    int row_h = px_scale(osk->vis == OSK_FULL ? 48 : 44, scale120);
-    int cand_h = has_cand ? px_scale(36, scale120) : 0;
-    int overhead = 2 * pad + (n_rows - 1) * gap + (has_cand ? cand_h + gap : 0);
+    int bar_px = base_clamp(base_px - 4, OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX);
+    int row_h = px_scale(osk->vis == OSK_FULL ? base_px : bar_px, scale120);
+    int overhead = 2 * pad + (n_rows - 1) * gap;
 
     if (screen_h > 0) {
-        int max_h = (osk->vis == OSK_FULL) ? (screen_h * 48 / 100) : (screen_h * 22 / 100);
+        int max_h = (osk->vis == OSK_FULL) ? (screen_h * 65 / 100) : (screen_h * 25 / 100);
         if (overhead + n_rows * row_h > max_h && max_h > overhead) {
             row_h = (max_h - overhead) / n_rows;
             int min_row = px_scale(24, scale120);
@@ -850,24 +900,10 @@ int osk_touch_down(struct osk *osk, int slot_id, int x, int y, long long now_ms,
     if (!s || osk->row_h <= 0) return 0;
 
     int pad = px_scale(OSK_PAD_LOGICAL_PX, osk->scale120);
-    int gap = px_scale(OSK_GAP_LOGICAL_PX, osk->scale120);
-    int strip_y0 = pad + (osk->cand_h > 0 ? osk->cand_h + gap : 0);
+    int strip_y0 = pad;
     int region = OSK_REG_NONE, key_idx = -1, hit = 0;
 
-    if (osk->cand_h > 0 && y >= pad && y < pad + osk->cand_h) {
-        const int nav_has[2] = { osk->cand_has_prev, osk->cand_has_next };
-        for (int i = 0; i < 2 && !hit; i++) {
-            int idx = OSK_CANDS_MAX + i;
-            if (nav_has[i] && x >= osk->cand_x0[idx] && x < osk->cand_x1[idx]) {
-                region = OSK_REG_CAND; key_idx = idx; hit = 1;
-            }
-        }
-        for (int i = 0; i < osk->ncands && !hit; i++) {
-            if (osk->cand_x1[i] > osk->cand_x0[i] && x >= osk->cand_x0[i] && x < osk->cand_x1[i]) {
-                region = OSK_REG_CAND; key_idx = i; hit = 1;
-            }
-        }
-    } else if (y >= strip_y0 && y < strip_y0 + osk->row_h) {
+    if (y >= strip_y0 && y < strip_y0 + osk->row_h) {
         int strip_end = osk->width - osk->pinned_w;
         int key_h = osk_strip_key_h(osk);
         if (x >= strip_end) {
@@ -875,6 +911,19 @@ int osk_touch_down(struct osk *osk, int slot_id, int x, int y, long long now_ms,
                 int bx0, bx1;
                 osk_rect(osk, OSK_REG_PINNED, i, &bx0, NULL, &bx1, NULL);
                 if (x >= bx0 && x < bx1) { region = OSK_REG_PINNED; key_idx = i; hit = 1; break; }
+            }
+        } else if (osk->cand_h > 0 && osk->ncands > 0) {
+            const int nav_has[2] = { osk->cand_has_prev, osk->cand_has_next };
+            for (int i = 0; i < 2 && !hit; i++) {
+                int idx = OSK_CANDS_MAX + i;
+                if (nav_has[i] && x >= osk->cand_x0[idx] && x < osk->cand_x1[idx]) {
+                    region = OSK_REG_CAND; key_idx = idx; hit = 1;
+                }
+            }
+            for (int i = 0; i < osk->ncands && !hit; i++) {
+                if (osk->cand_x1[i] > osk->cand_x0[i] && x >= osk->cand_x0[i] && x < osk->cand_x1[i]) {
+                    region = OSK_REG_CAND; key_idx = i; hit = 1;
+                }
             }
         } else if (osk->strip_nav_w > 0 && y < strip_y0 + key_h &&
                    (x < osk->strip_vp_x0 || x >= osk->strip_vp_x1)) {
@@ -1101,6 +1150,7 @@ int osk_touch_cancel(struct osk *osk)
 int osk_scroll_strip(struct osk *osk, int delta_px)
 {
     if (!osk || osk->vis == OSK_HIDDEN || delta_px == 0) return 0;
+    if (osk->cand_h > 0 && osk->ncands > 0) return 0;
     if (osk->row_h <= 0 && osk->width > 0 && osk->height > 0) osk_layout_update(osk);
     int max_scroll = osk_strip_max_scroll(osk);
     if (max_scroll <= 0) return 0;
@@ -1248,7 +1298,7 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
 
     uint32_t *dst = px + (size_t)y_offset * (size_t)stride;
     struct osk_palette pal = {
-        .bg        = theme_argb(THEME_PANEL,     0xFF1A2433u),
+        .bg        = theme_argb(THEME_PANEL,     PANEL_BG),
         .surface   = theme_argb(THEME_SURFACE,   0xFF1C2836u),
         .key       = theme_argb(THEME_CONTROL,   0xFF304860u),
         .key_alt   = theme_argb(THEME_SURFACE,   0xFF243448u),
@@ -1271,17 +1321,22 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
     panel_fill(dst, draw_w, draw_h, stride, 0, 0, draw_w, draw_h, pal.bg);
     panel_fill(dst, draw_w, draw_h, stride, 0, 0, draw_w, 1, pal.border);
 
-    /* 1. Rime candidate strip */
+    /* 1. Top row: Rime candidate bar (while composing) or scrollable accessory strip */
+    int strip_y0 = pad;
+    int strip_end = draw_w - osk->pinned_w;
+    if (strip_end < 0) strip_end = 0;
+
     if (osk->cand_h > 0 && osk->ncands > 0) {
         const struct panel_font *cf = osk_pick_font(osk->cand_h, 55, 0);
         int cfw = 0, cfh = 0;
         panel_font_size(cf, &cfw, &cfh);
-        panel_fill(dst, draw_w, draw_h, stride, 0, 1, draw_w, pad + osk->cand_h, pal.surface);
+        if (strip_end > 0)
+            panel_fill(dst, draw_w, draw_h, stride, 0, strip_y0, strip_end, osk->cand_h, pal.surface);
         if (cf && osk->preedit[0]) {
-            int max_pw = osk->cand_x0[0] > pad + gap ? osk->cand_x0[0] - pad - gap : draw_w / 3;
+            int max_pw = osk->cand_x0[0] > pad + gap ? osk->cand_x0[0] - pad - gap : strip_end / 3;
             char pfit[sizeof osk->preedit];
             panel_text_fit(pfit, sizeof pfit, osk->preedit, max_pw, cf);
-            panel_text(dst, draw_w, draw_h, stride, pad, pad + (osk->cand_h - cfh) / 2,
+            panel_text(dst, strip_end, draw_h, stride, pad, strip_y0 + (osk->cand_h - cfh) / 2,
                        pfit, pal.dim, pal.surface, cf);
         }
         for (int i = 0; i < osk->ncands; i++) {
@@ -1290,7 +1345,7 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
             char clab[OSK_CAND_LEN + 8];
             snprintf(clab, sizeof clab, "%d.%s", i + 1, osk->cands[i]);
             int pr = slot_pressing(osk, OSK_REG_CAND, i);
-            draw_keycap(dst, draw_w, draw_h, stride, cx0, pad, cx1 - cx0, osk->cand_h,
+            draw_keycap(dst, strip_end, draw_h, stride, cx0, strip_y0, cx1 - cx0, osk->cand_h,
                         clab, pr ? pal.sel : pal.key, pal.fg, pal.border, 0, 0, cf);
         }
         const int nav_has[2] = { osk->cand_has_prev, osk->cand_has_next };
@@ -1299,54 +1354,50 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
             int idx = OSK_CANDS_MAX + i;
             if (!nav_has[i] || osk->cand_x1[idx] <= osk->cand_x0[idx]) continue;
             int pr = slot_pressing(osk, OSK_REG_CAND, idx);
-            draw_keycap(dst, draw_w, draw_h, stride, osk->cand_x0[idx], pad,
+            draw_keycap(dst, strip_end, draw_h, stride, osk->cand_x0[idx], strip_y0,
                         osk->cand_x1[idx] - osk->cand_x0[idx], osk->cand_h,
                         nav_lab[i], pr ? pal.sel : pal.key_alt, pal.fg, pal.border, 0, 0, cf);
         }
-    }
+    } else {
+        int vp_x0 = osk->strip_vp_x0 < draw_w ? osk->strip_vp_x0 : draw_w;
+        int vp_x1 = osk->strip_vp_x1 < draw_w ? osk->strip_vp_x1 : draw_w;
+        int key_h = osk_strip_key_h(osk);
 
-    /* 2. Scrollable accessory strip */
-    int strip_y0 = pad + (osk->cand_h > 0 ? osk->cand_h + gap : 0);
-    int strip_end = draw_w - osk->pinned_w;
-    if (strip_end < 0) strip_end = 0;
-    int vp_x0 = osk->strip_vp_x0 < draw_w ? osk->strip_vp_x0 : draw_w;
-    int vp_x1 = osk->strip_vp_x1 < draw_w ? osk->strip_vp_x1 : draw_w;
-    int key_h = osk_strip_key_h(osk);
-
-    for (int i = 0; i < STRIP_COUNT; i++) {
-        int bx0, bx1;
-        osk_rect(osk, OSK_REG_STRIP, i, &bx0, NULL, &bx1, NULL);
-        if (bx1 <= vp_x0 || bx0 >= vp_x1) continue;
-        draw_osk_key(osk, dst, vp_x1, draw_h, stride, OSK_REG_STRIP, i,
-                     bx0, strip_y0, bx1 - bx0, key_h, &strip_keys[i], &pal, sfont);
-    }
-    /* Mask left and right of strip viewport before painting nav arrows and pinned buttons */
-    if (vp_x0 > 0) panel_fill(dst, draw_w, draw_h, stride, 0, strip_y0, vp_x0, osk->row_h, pal.bg);
-    if (vp_x1 < strip_end) panel_fill(dst, draw_w, draw_h, stride, vp_x1, strip_y0, strip_end - vp_x1, osk->row_h, pal.bg);
-
-    int max_scroll = osk_strip_max_scroll(osk);
-    if (osk->strip_nav_w > 0) {
-        static const char *const nav_lab[2] = { "<", ">" };
-        const int nav_on[2] = { osk->strip_scroll > 0, osk->strip_scroll < max_scroll };
-        for (int i = 0; i < 2; i++) {
-            int nx0, nx1;
-            osk_rect(osk, OSK_REG_STRIP_NAV, i, &nx0, NULL, &nx1, NULL);
-            int pr = slot_pressing(osk, OSK_REG_STRIP_NAV, i);
-            draw_keycap(dst, draw_w, draw_h, stride, nx0, strip_y0, nx1 - nx0, key_h,
-                        nav_lab[i], pr ? pal.sel : pal.key_alt, nav_on[i] ? pal.fg : pal.dim,
-                        pal.border, 0, 0, sfont_b ? sfont_b : sfont);
+        for (int i = 0; i < STRIP_COUNT; i++) {
+            int bx0, bx1;
+            osk_rect(osk, OSK_REG_STRIP, i, &bx0, NULL, &bx1, NULL);
+            if (bx1 <= vp_x0 || bx0 >= vp_x1) continue;
+            draw_osk_key(osk, dst, vp_x1, draw_h, stride, OSK_REG_STRIP, i,
+                         bx0, strip_y0, bx1 - bx0, key_h, &strip_keys[i], &pal, sfont);
         }
-    }
-    /* Horizontal scrollbar track + proportional thumb when overflowing */
-    int vp_w = vp_x1 - vp_x0;
-    if (osk->strip_sb_h > 0 && max_scroll > 0 && vp_w > 4 && osk->strip_content_w > 0) {
-        int sb_y = strip_y0 + osk->row_h - osk->strip_sb_h;
-        panel_fill(dst, draw_w, draw_h, stride, vp_x0, sb_y, vp_w, osk->strip_sb_h, pal.surface);
-        int min_thumb = px_scale(24, osk->scale120);
-        int thumb_w = base_clamp((int)((int64_t)vp_w * vp_w / osk->strip_content_w),
-                                 min_thumb < vp_w ? min_thumb : vp_w, vp_w);
-        int thumb_x = vp_x0 + (int)((int64_t)(vp_w - thumb_w) * osk->strip_scroll / max_scroll);
-        panel_fill(dst, draw_w, draw_h, stride, thumb_x, sb_y, thumb_w, osk->strip_sb_h, pal.accent);
+        /* Mask left and right of strip viewport before painting nav arrows and pinned buttons */
+        if (vp_x0 > 0) panel_fill(dst, draw_w, draw_h, stride, 0, strip_y0, vp_x0, osk->row_h, pal.bg);
+        if (vp_x1 < strip_end) panel_fill(dst, draw_w, draw_h, stride, vp_x1, strip_y0, strip_end - vp_x1, osk->row_h, pal.bg);
+
+        int max_scroll = osk_strip_max_scroll(osk);
+        if (osk->strip_nav_w > 0) {
+            static const char *const nav_lab[2] = { "<", ">" };
+            const int nav_on[2] = { osk->strip_scroll > 0, osk->strip_scroll < max_scroll };
+            for (int i = 0; i < 2; i++) {
+                int nx0, nx1;
+                osk_rect(osk, OSK_REG_STRIP_NAV, i, &nx0, NULL, &nx1, NULL);
+                int pr = slot_pressing(osk, OSK_REG_STRIP_NAV, i);
+                draw_keycap(dst, draw_w, draw_h, stride, nx0, strip_y0, nx1 - nx0, key_h,
+                            nav_lab[i], pr ? pal.sel : pal.key_alt, nav_on[i] ? pal.fg : pal.dim,
+                            pal.border, 0, 0, sfont_b ? sfont_b : sfont);
+            }
+        }
+        /* Horizontal scrollbar track + proportional thumb when overflowing */
+        int vp_w = vp_x1 - vp_x0;
+        if (osk->strip_sb_h > 0 && max_scroll > 0 && vp_w > 4 && osk->strip_content_w > 0) {
+            int sb_y = strip_y0 + osk->row_h - osk->strip_sb_h;
+            panel_fill(dst, draw_w, draw_h, stride, vp_x0, sb_y, vp_w, osk->strip_sb_h, pal.surface);
+            int min_thumb = px_scale(24, osk->scale120);
+            int thumb_w = base_clamp((int)((int64_t)vp_w * vp_w / osk->strip_content_w),
+                                     min_thumb < vp_w ? min_thumb : vp_w, vp_w);
+            int thumb_x = vp_x0 + (int)((int64_t)(vp_w - thumb_w) * osk->strip_scroll / max_scroll);
+            panel_fill(dst, draw_w, draw_h, stride, thumb_x, sb_y, thumb_w, osk->strip_sb_h, pal.accent);
+        }
     }
 
     /* 3. Pinned right-side buttons (collapse/expand + hide) */

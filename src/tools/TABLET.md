@@ -76,7 +76,7 @@ closing or triggering the lid switch while tablet mode is active neither locks
 nor suspends the machine—useful on convertibles whose hinge or lid magnet
 triggers when folded back.
 
-## On-screen keyboard (`osk`, `osk_dock`)
+## On-screen keyboard (`osk`, `osk_dock`, `osk_height`)
 
 LOCachy includes a shared three-state on-screen keyboard used both on the
 shared Wayland display (hosted by `locachy-bar` via `zwlr_layer_shell_v1` and
@@ -100,6 +100,12 @@ screen).
 | --- | --- | --- |
 | Dock (resize windows) (default) | `1` | Reserves a bottom `exclusive_zone` so tiled, maximized and floating windows stay above the keyboard. `labwc-locachy` lifts and clamps floating windows into the remaining usable area without overwriting their saved placement, restoring them to their original position and size once the keyboard hides. |
 | Float over windows | `0` | Places the keyboard over windows with no `exclusive_zone` and without resizing them. |
+
+**Settings → Input & Output → Tablet Mode → On-screen keyboard height** sets
+`osk_height` in `/etc/locachy/rc.conf` (key row height in logical pixels,
+`28`–`88`, default `48`, step `4` px). Changes signal `locachy-bar` with
+`SIGHUP` and resize the live keyboard immediately; total height is safely
+capped at 65% of the screen height (25% for the collapsed single-row bar).
 
 ### Three states and automatic popup rules
 
@@ -132,8 +138,10 @@ screen).
   common symbols), `#+` (extra symbols) and `Fn` (`F1`–`F12`, volume,
   brightness, `Home` and `Lock`).
 - **Rime candidate strip:** when the Rime input method is active, the preedit
-  and candidate pages appear directly above the accessory bar so candidates and
-  page arrows can be tapped inline.
+  and candidate pages replace the top accessory strip in-place (keeping the
+  right-side collapse and hide buttons pinned) so total keyboard height,
+  `exclusive_zone`, and main key positions never change or trigger window
+  reflows while composing.
 - **Direct KMS and lock screen:** direct framebuffer programs (including the
   lock screen) share the same layout, modifier model and Rime candidate strip
   so passphrases and prompts remain usable without a physical keyboard.

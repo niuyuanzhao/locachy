@@ -64,6 +64,7 @@ __attribute__((weak)) int rc_read(void (*fn)(const char *, const char *, void *)
 __attribute__((weak)) int control_send_fields(int sock, const char *const *fields);
 __attribute__((weak)) void osk_init(struct osk *osk, int dock);
 __attribute__((weak)) void osk_set_dock(struct osk *osk, int dock);
+__attribute__((weak)) void osk_set_row_height(struct osk *osk, int row_px);
 __attribute__((weak)) int osk_collapse(struct osk *osk);
 __attribute__((weak)) int osk_expand(struct osk *osk);
 __attribute__((weak)) int osk_hide(struct osk *osk);
@@ -3382,6 +3383,7 @@ double screen_scale(void) { return scale > 0 ? scale : 1.0; }
 static struct osk direct_osk;
 static int direct_osk_ready;
 static int direct_osk_dock = 1;
+static int direct_osk_row_px = OSK_ROW_HEIGHT_DEF;
 static int direct_osk_last_h;
 
 static void direct_osk_on_rc(const char *name, const char *value, void *arg)
@@ -3389,6 +3391,9 @@ static void direct_osk_on_rc(const char *name, const char *value, void *arg)
     (void)arg;
     if (strcmp(name, "osk_dock") == 0) {
         direct_osk_dock = strcmp(value, "0") != 0 && strcmp(value, "float") != 0;
+    } else if (strcmp(name, "osk_height") == 0 && value && value[0]) {
+        int v = atoi(value);
+        if (v > 0) direct_osk_row_px = base_clamp(v, OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX);
     }
 }
 
@@ -3399,6 +3404,7 @@ static int direct_osk_init(void)
     direct_osk_ready = 1;
     if (rc_read) rc_read(direct_osk_on_rc, NULL);
     osk_init(&direct_osk, direct_osk_dock);
+    if (osk_set_row_height) osk_set_row_height(&direct_osk, direct_osk_row_px);
     if (panel_set_osk_state) panel_set_osk_state((int)direct_osk.vis);
     return 1;
 }

@@ -2304,6 +2304,16 @@ Bezeichner {wf_id}
             esp, msr, c_dev = (wm.partition_child(str(disk), triplet[k]["partn"]) for k in ("esp", "msr", "c"))
             for dev in ("/dev/loop71", esp, msr, c_dev, "/dev/loop72"):
                 self.assertIn(f" linear {dev} 0", table)
+            # When /dev/loop-control or /dev/mapper/control is missing, vm-attach loads loop/dm_mod first.
+            calls.clear()
+            owned.clear()
+            paths["DM_DEV"].unlink(missing_ok=True)
+            real_exists = os.path.exists
+            with mock.patch("os.path.exists", side_effect=lambda p: False if str(p) in ("/dev/loop-control", "/dev/mapper/control") else real_exists(p)):
+                rc, err = run(["vm-attach", "--owner", f"{uid}:{gid}"])
+            self.assertEqual(rc, 0, err)
+            modprobes = [c for c, _ in calls if c[:1] == ["modprobe"]]
+            self.assertEqual(modprobes, [["modprobe", "loop"], ["modprobe", "dm_mod"]])
             self.assertEqual(owned, [(uid, gid)])
             for d in (paths["VM_DIR"], paths["RUN_DIR"]):
                 st = os.lstat(d)

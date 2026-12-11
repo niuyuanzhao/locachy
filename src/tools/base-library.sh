@@ -234,7 +234,7 @@ HOOK_OPEN="-Wl,-u,open_request_publish"
 HOOK_RAW="-Wl,-u,base_raw_cancel -Wl,-u,base_raw_emit -Wl,-u,base_raw_exclusive -Wl,-u,base_raw_pending"
 HOOK_DATA="-Wl,-u,wl_data_active -Wl,-u,wl_data_clipboard_get -Wl,-u,wl_data_clipboard_set -Wl,-u,wl_data_clipboard_clear -Wl,-u,wl_data_drag_active -Wl,-u,wl_data_drag_start -Wl,-u,wl_data_drag_start_key -Wl,-u,wl_data_press_serial"
 HOOK_TTY="-Wl,-u,tty_backend_wanted -Wl,-u,tty_backend_active -Wl,-u,tty_backend_run -Wl,-u,tty_backend_close -Wl,-u,tty_backend_clipboard_set"
-HOOK_OSK="-Wl,-u,osk_init -Wl,-u,osk_set_dock -Wl,-u,osk_collapse -Wl,-u,osk_expand -Wl,-u,osk_hide -Wl,-u,osk_toggle -Wl,-u,osk_height -Wl,-u,osk_set_size -Wl,-u,osk_touch_down -Wl,-u,osk_touch_move -Wl,-u,osk_touch_up -Wl,-u,osk_touch_cancel -Wl,-u,osk_tick -Wl,-u,osk_next_deadline_ms -Wl,-u,osk_draw -Wl,-u,keys_inject -Wl,-u,panel_set_osk_state -Wl,-u,screen_osk_tick_ms -Wl,-u,screen_osk_pointer"
+HOOK_OSK="-Wl,-u,osk_init -Wl,-u,osk_set_dock -Wl,-u,osk_set_row_height -Wl,-u,osk_collapse -Wl,-u,osk_expand -Wl,-u,osk_hide -Wl,-u,osk_toggle -Wl,-u,osk_height -Wl,-u,osk_set_size -Wl,-u,osk_touch_down -Wl,-u,osk_touch_move -Wl,-u,osk_touch_up -Wl,-u,osk_touch_cancel -Wl,-u,osk_tick -Wl,-u,osk_next_deadline_ms -Wl,-u,osk_draw -Wl,-u,keys_inject -Wl,-u,panel_set_osk_state -Wl,-u,screen_osk_tick_ms -Wl,-u,screen_osk_pointer"
 HOOK_BASE="$HOOK_RAW $HOOK_TTY $HOOK_OSK"
 # A program that opens as a window on the shared display: window backend + data device.
 HOOK_WIN="-Wl,-u,wl_backend_open $HOOK_DATA"

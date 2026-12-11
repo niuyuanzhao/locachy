@@ -267,6 +267,7 @@ static int tablet_disable_input_mode = TABLET_POLICY_TABLET;
 static int tablet_ignore_lid;
 static int osk_mode = OSK_POLICY_TABLET;
 static int osk_dock = 1;
+static int osk_row_height = OSK_ROW_HEIGHT_DEF;
 static int tablet_capable, tablet_on;
 #define NIME_KEYS 4
 static const char *const ime_key_names[NIME_KEYS] = { "key_ime", "key_ime_cn", "key_ime_raw", "key_ime_width" };
@@ -1305,6 +1306,7 @@ static const struct rc_binding rc_bindings[] = {
     ENUM("tablet_disable_input", tablet_disable_input_mode, tablet_input_options, TABLET_POLICY_TABLET),
     ENUM("osk", osk_mode, osk_options, OSK_POLICY_TABLET),
     RC("osk_dock", NOT0, osk_dock, .def = 1),
+    RC("osk_height", INT, osk_row_height, .flags = RC_CLAMP, .def = OSK_ROW_HEIGHT_DEF, .min = OSK_ROW_HEIGHT_MIN, .max = OSK_ROW_HEIGHT_MAX),
     RC("touchpad_scroll", ENUM, tp_scroll, .options = tp_scroll_options,
        .count = sizeof tp_scroll_options / sizeof *tp_scroll_options, .def = LABWC_TP_SCROLL_AUTO, .seen = &tp_scroll_seen),
     ENUM("middle_button_scroll", mid_scroll, mid_scroll_options, LABWC_MID_SCROLL_AUTO),
@@ -2940,7 +2942,7 @@ enum setting_id {
     SR_TNET, SR_CIRC, SR_CIRC_WIDTH, SR_CIRC_DWELL, SR_MID_SCROLL, SR_CLICKS, SR_IMEK, SR_SYSTEM_KEYMAP, SR_KB,
     SR_BAT_PAGE, SR_BAT_ADAPTIVE, SR_BAT_FULL, SR_BAT_THRESH, SR_HWINFO, SR_HWCOPY, SR_NMTUI, SR_EXTD,
     SR_CPU_OPT, SR_BLANK, SR_BLANK_AFTER, SR_POWER_PROFILE, SR_ZRAM, SR_SEARCH_KEY, SR_TABLET_KEY, SR_SEARCH_SVC, SR_SEARCH_DOCS,
-    SR_TABLET_MODE, SR_AUTO_ROTATE, SR_TABLET_INPUT, SR_TABLET_LID, SR_OSK, SR_OSK_DOCK,
+    SR_TABLET_MODE, SR_AUTO_ROTATE, SR_TABLET_INPUT, SR_TABLET_LID, SR_OSK, SR_OSK_DOCK, SR_OSK_HEIGHT,
     SR_GPU_DRIVER, SR_GPU_GSP, SR_GPU_UNLOCK, SR_GPU_POWER, SR_NVIDIA_POWERD, SR_GPU_GRAPHICS, SR_GPU_MUX, SR_GPU_DGPU,
     SR_STORAGE_VOLS, SR_STORAGE_DISKS, SR_SSH, SR_SSH_PORT, SR_SSH_PASSWORD, SR_SSH_KEYS, SR_SSH_HOST,
     SR_VM_APPS, SR_VM_NEW, SR_WINMAINT_CONF, SR_WINISO, SR_WINISO_LANG, SR_WINISO_CHECK,
@@ -5925,6 +5927,8 @@ static const struct setting_row setting_rows[] = {
            .hint = N_("Left/Right: choose when the on-screen keyboard appears automatically (always toggleable from the top bar unless off).")),
     CHOICE(OSK_DOCK, TABLET, N_("On-screen keyboard placement"), "osk_dock", osk_dock, osk_dock_options, .flags = SF_BAR,
            .hint = N_("Left/Right: dock shrinks windows above the keyboard; float places it over windows without resizing them.")),
+    ROW(OSK_HEIGHT, TABLET, CYCLE_RC, CHOICE, N_("On-screen keyboard height"),
+        .hint = N_("Left/Right: adjust key row height in logical pixels (28-88 px).")),
     ROW(GPU_DRIVER, GRAPHICS, PICKER, CHOICE, N_("NVIDIA driver (DKMS)"), .enter = gpu_driver_apply_row,
         .hint = N_("Choose Auto, a packaged DKMS branch, or Off; Enter applies."), .refresh = load_gpu_driver_status, .loaded = &gpu_driver_loaded),
     ROW(GPU_GSP, GRAPHICS, CYCLE_RC, CHOICE, N_("NVIDIA GSP firmware"), .flags = SF_IND,
@@ -6644,6 +6648,7 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
     }
     case SR_CIRC_WIDTH:
     case SR_CIRC_DWELL: snprintf(vbuf, vsize, idx == SR_CIRC_WIDTH ? "%d" : "%d ms", idx == SR_CIRC_WIDTH ? circular_width : circular_delay); describe_choice(v, vbuf, NULL); return;
+    case SR_OSK_HEIGHT: snprintf(vbuf, vsize, "%d px", osk_row_height); describe_choice(v, vbuf, NULL); return;
     case SR_RANK_AUTO: {
         char every[48] = "", when[64] = "", tail[80];
         if (repos_rank_days <= 0) base_copy_z(every, sizeof every, _("only by hand"));
@@ -7384,6 +7389,14 @@ static void commit_domain(const struct setting_row *r, int slot, int dir)
             if (was_set) rc_save_int(key, previous); else rc_set(key, NULL);
             noticef(_("Cannot write %s."), LOCAL_QUIRKS);
         } else set_notice(_("Saved in libinput; applies when the pointer context next opens."));
+        return;
+    }
+    case SR_OSK_HEIGHT: {
+        int next = base_clamp(osk_row_height + OSK_ROW_HEIGHT_STEP * dir, OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX);
+        if (rc_save_int("osk_height", next) < 0) return;
+        osk_row_height = next;
+        base_signal_programs("locachy-bar", SIGHUP);
+        noticef(_("On-screen keyboard height: %d px per row."), next);
         return;
     }
     case SR_REPO: {

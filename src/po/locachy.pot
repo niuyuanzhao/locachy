@@ -15639,6 +15639,19 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
+msgid "On-screen keyboard height"
+msgstr ""
+
+#: progs/settings.c
+msgid "Left/Right: adjust key row height in logical pixels (28-88 px)."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "On-screen keyboard height: %d px per row."
+msgstr ""
+
+#: progs/settings.c
 msgid "NVIDIA driver (DKMS)"
 msgstr ""
 

@@ -77,6 +77,7 @@ class AudioIsolation(unittest.TestCase):
         for d in (self.pw, self.pulse, self.user0):
             d.mkdir(mode=0o700)
         for d in (self.pw, self.pulse):  # as audio-client makes them
+            (d / "host").mkdir(mode=0o750)
             (d / "restricted").mkdir(mode=0o755)
         self.children = []
         self.addCleanup(self.stop_all)

@@ -15893,6 +15893,19 @@ msgid ""
 msgstr "左右键：停靠会把窗口压缩到键盘上方；浮动则直接覆盖而不改变窗口大小。"
 
 #: progs/settings.c
+msgid "On-screen keyboard height"
+msgstr "屏幕键盘高度"
+
+#: progs/settings.c
+msgid "Left/Right: adjust key row height in logical pixels (28-88 px)."
+msgstr "左右键：按逻辑像素调整按键行高（28-88 px）。"
+
+#: progs/settings.c
+#, c-format
+msgid "On-screen keyboard height: %d px per row."
+msgstr "屏幕键盘高度：每行 %d px。"
+
+#: progs/settings.c
 msgid "NVIDIA driver (DKMS)"
 msgstr "NVIDIA 驱动（DKMS）"
 

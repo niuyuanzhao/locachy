@@ -1214,11 +1214,11 @@ static void pkg_draw_header(struct ui_rect area, void *arg)
         }
         if (plan_failed) {
             snprintf(line, sizeof line, "%s", _("plan unavailable (locachy-pkg failed)"));
-            screen_text(x + 2, 1, line, ERROR, theme_rgb(THEME_PANEL, 0x1A2436));
+            screen_text(x + 2, 1, line, ERROR, theme_rgb(THEME_PANEL, 0x203048));
         } else {
             /* TRANSLATORS: c is the c key; keep it. */
             snprintf(line, sizeof line, _("checked %s"), checked[0] ? checked : _("never (c checks)"));
-            screen_text(x + 2, 1, line, DIM, theme_rgb(THEME_PANEL, 0x1A2436));
+            screen_text(x + 2, 1, line, DIM, theme_rgb(THEME_PANEL, 0x203048));
         }
     }
     if (status_failed) {
