@@ -199,6 +199,6 @@ lock screen):
     keyboard), and `bt` (Bluetooth power plus paired device quick
     connect/disconnect).
   - **Actions and tools:** `lock`, `home`, `overview` (shared desktop),
-    `mixer` (`wiremix`), `bt` (`bluetui`), `net` (Network settings) and
+    `mixer` (native [Mixer](AUDIO.md)), `bt` (`bluetui`), `net` (Network settings) and
     `settings`.
 

@@ -33,7 +33,7 @@ static const struct cc_item_def item_defs[] = {
     { CC_ITEM_OVERVIEW,   "overview",   N_("Window overview"),
       N_("Open the desktop window overview (shared Wayland display).") },
     { CC_ITEM_MIXER,      "mixer",      N_("Audio mixer"),
-      N_("Open the audio mixer (wiremix).") },
+      N_("Open the audio mixer.") },
     { CC_ITEM_NET,        "net",        N_("Network settings"),
       N_("Open Network settings.") },
     { CC_ITEM_SETTINGS,   "settings",   N_("Settings"),

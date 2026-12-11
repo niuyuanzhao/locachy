@@ -24,18 +24,17 @@
     "default_wizard": true
   },
   "audio": {
-    "description": "Audio server & mixer (PipeWire, WirePlumber, wiremix)",
+    "description": "Audio server & mixer (PipeWire, WirePlumber)",
     "packages": [
       "pipewire",
       "pipewire-alsa",
       "pipewire-pulse",
       "wireplumber",
-      "wiremix",
       "sof-firmware"
     ],
     "rc": {
       "service_audio": "/usr/local/lib/locachy/audio-client",
-      "program_mixer": "/usr/local/bin/term /usr/bin/wiremix"
+      "program_mixer": "/usr/local/bin/mixer"
     },
     "default_standalone": true,
     "default_wizard": true

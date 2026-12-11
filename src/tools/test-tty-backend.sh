@@ -29,7 +29,8 @@ if [ -n "$bin_dir" ] && [ -x "$bin_dir/settings" ]; then
         || fail "LOCACHY_BACKEND=tty on non-TTY exited $status (expected 69)"
 
     # An explicit LOCACHY_BACKEND never re-runs a program under sudo (sudo would drop it): still 69.
-    for prog in settings packages firmware; do
+    for prog in settings packages firmware mixer; do
+        [ "$prog" != mixer ] || [ -x "$bin_dir/$prog" ] || continue
         status=0
         timeout 10 env -u LOCACHY_NO_SUDO LOCACHY_BACKEND=tty "$bin_dir/$prog" </dev/null >/dev/null 2>&1 || status=$?
         [ "$status" = 69 ] && pass "LOCACHY_BACKEND=tty $prog without LOCACHY_NO_SUDO exits 69 (no sudo)" \
@@ -208,6 +209,7 @@ run_pty("settings", "kitty", b"LOCachy", "real PTY: settings Kitty mode with 0x0
 run_pty("packages", "cell", b"packages", "real PTY: packages in ANSI cell mode + resize + Ctrl+Q + zero DRM/evdev fds")
 run_pty("packages", "kitty", b"\x1b_Ga=T,f=24,", "real PTY: packages in Kitty pixel framebuffer mode + resize + Ctrl+Q + zero DRM/evdev fds")
 run_pty("firmware", "cell", b"firmware", "real PTY: firmware in ANSI cell mode + resize + Ctrl+Q + zero DRM/evdev fds")
+run_pty("mixer", "cell", b"mixer", "real PTY: mixer in ANSI cell mode + resize + Ctrl+Q + zero DRM/evdev fds")
 run_pty("home", "cell", b"LOCachy", "real PTY: home in ANSI cell mode + resize + Ctrl+Q + zero DRM/evdev fds")
 PY
 fi

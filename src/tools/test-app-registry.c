@@ -288,7 +288,7 @@ static void native_windows(void)
     tick_for(300);
     contains("window-mixer-1\trunning\t");
     env = text_of(ROOT "/runtime/window-mixer-1.env");
-    assert(strstr(env, "program=term\n") && strstr(env, "args=/usr/bin/wiremix\n") && strstr(env, "title=Mixer\n"));
+    assert(strstr(env, "program=mixer\n") && strstr(env, "args=\n") && strstr(env, "title=Mixer\n"));
     assert(apps_window_open("mixer", "", why, sizeof why) == 0);
     lacks("window-mixer-2");
     assert(apps_window_open("bluetooth", "", why, sizeof why) == 0);

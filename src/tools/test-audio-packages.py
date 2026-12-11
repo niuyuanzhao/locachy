@@ -163,6 +163,56 @@ class AudioPackages(unittest.TestCase):
         self.assertNotIn("os.system", text)
         self.assertNotIn("service_audio", text)
 
+    def test_make_rc_reconcile_updates_unchanged_offered_default_only(self):
+        import io
+        import re
+        build = (SOURCE / "make.sh").read_text()
+        m = re.search(r"python3 -I - \"\$src\" >\"\$b/rc-changes\" <<'PY'\n(.*?)\nPY\n", build, re.S)
+        self.assertIsNotNone(m)
+        snippet = m.group(1)
+        sys.path.insert(0, str(SOURCE / "link"))
+        import locachy_config as config
+
+        def run_reconcile(rc_text, known_offered, installed_paths):
+            work = Path(tempfile.mkdtemp(dir=self.root))
+            rc = work / "rc.conf"
+            rec = work / "offered-rc.json"
+            rc.write_text(rc_text)
+            rec.write_text(json.dumps({"offered": known_offered}))
+            # Replace the fixed record path with the isolated test record and run in-process.
+            code = snippet.replace('Path("/var/lib/locachy/offered-rc.json")', f"Path({str(rec)!r})")
+            code = code.replace("os.access(words[0], os.X_OK)", f"(words[0] in {installed_paths!r})")
+            code = code.replace("os.path.exists(word)", f"(word in {installed_paths!r})")
+            buf = io.StringIO()
+            fake_pacman = types.SimpleNamespace(stdout="pipewire\nwireplumber\nsof-firmware\n")
+            with mock.patch.object(config, "RC_CONF", str(rc)), \
+                 mock.patch("subprocess.run", return_value=fake_pacman), \
+                 mock.patch.object(sys, "argv", ["make-rc", str(SOURCE)]), \
+                 mock.patch.object(sys, "stdout", buf):
+                exec(compile(code, "make.sh:rc-reconcile", "exec"), {"__name__": "__main__"})
+            return rc.read_text(), json.loads(rec.read_text())["offered"], buf.getvalue()
+
+        old_val = "/usr/local/bin/term /usr/bin/wiremix"
+        new_val = "/usr/local/bin/mixer"
+        avail = {"/usr/local/bin/mixer", "/usr/local/lib/locachy/audio-client"}
+
+        # 1. Unchanged previously offered default upgrades cleanly.
+        rc_out, rec_out, out = run_reconcile(f'program_mixer="{old_val}"\n', {"program_mixer": old_val}, avail)
+        self.assertIn(f'program_mixer="{new_val}"', rc_out)
+        self.assertEqual(rec_out["program_mixer"], new_val)
+        self.assertIn("make: rc.conf: program_mixer updated", out)
+
+        # 2. User-customized value is preserved while offered record advances.
+        rc_out, rec_out, out = run_reconcile('program_mixer="/usr/local/bin/my-mixer"\n', {"program_mixer": old_val}, avail)
+        self.assertIn('program_mixer="/usr/local/bin/my-mixer"', rc_out)
+        self.assertNotIn("program_mixer updated", out)
+        self.assertEqual(rec_out["program_mixer"], new_val)
+
+        # 3. User-removed key stays removed.
+        rc_out, rec_out, out = run_reconcile('hibernate_after="30"\n', {"program_mixer": old_val}, avail)
+        self.assertNotIn("program_mixer", rc_out)
+        self.assertEqual(rec_out["program_mixer"], new_val)
+
 
 if __name__ == "__main__":
     unittest.main()

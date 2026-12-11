@@ -1255,8 +1255,9 @@ with backend.installation_lock(private=True) as inherited:
         with self.assertRaisesRegex(ValueError, "Invalid hostname"):
             i.apply_customizations(type("Args", (), {"hostname": "-bad host-"})(), self.root)
         pkgs = (self.root / "etc/locachy/packages").read_text().splitlines()
-        self.assertTrue({"cryptsetup", "pipewire", "wiremix", "bluez", "bluetui",
+        self.assertTrue({"cryptsetup", "pipewire", "wireplumber", "sof-firmware", "bluez", "bluetui",
                          "fwupd", "flashrom", "tailscale", "rclone", "fuse3", "foot"} <= set(pkgs))
+        self.assertNotIn("wiremix", pkgs)
         self.assertNotIn("texlive-bin", pkgs)
         self.assertNotIn("code", pkgs)
         self.assertNotIn("linuxqq", pkgs)  # an app's packages are its container's, never the host's
@@ -1269,7 +1270,7 @@ with backend.installation_lock(private=True) as inherited:
         self.assertIn('login_skip="1"', rc)
         self.assertIn('hibernate_after="60"', rc)
         self.assertIn('service_audio="/usr/local/lib/locachy/audio-client"', rc)
-        self.assertIn('program_mixer="/usr/local/bin/term /usr/bin/wiremix"', rc)
+        self.assertIn('program_mixer="/usr/local/bin/mixer"', rc)
         self.assertIn('service_bluetooth="/usr/local/lib/locachy/bluetooth-client"', rc)
         self.assertIn('program_bluetooth="/usr/local/bin/term /usr/bin/bluetui"', rc)
         self.assertIn('service_rclone="/usr/local/lib/locachy/rclone-client"', rc)

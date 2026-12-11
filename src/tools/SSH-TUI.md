@@ -3,8 +3,8 @@
 [中文](SSH-TUI.zh.md)
 
 The base programs that open a screen (`settings`, `packages`, `firmware`,
-`files`, `archive`, `note`, `home`, and `view` and `edit` where they are built)
-can draw inside a terminal session instead. An operator can maintain the machine
+`files`, `archive`, `note`, `home`, and `view`, `edit` and `mixer` where they
+are built) can draw inside a terminal session instead. An operator can maintain the machine
 over SSH while the physical display is in use, for example by an extended
 display (`extdisplay`). The backend is `base/tty-backend.c`. Process 1 (the
 static musl init in the initramfs) is built without `CONFIG_TTY` and contains

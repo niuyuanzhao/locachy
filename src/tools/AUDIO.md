@@ -1,0 +1,139 @@
+# Audio stack and native mixer
+
+[中文](AUDIO.zh.md)
+
+LOCachy runs an optional host audio stack built on PipeWire, WirePlumber and
+`pipewire-pulse`, paired with its own native mixer (`/usr/local/bin/mixer`).
+
+## Audio service (`audio-client`)
+
+When the `audio` module is enabled (`/etc/locachy/rc.conf` sets
+`service_audio="/usr/local/lib/locachy/audio-client"` and
+`program_mixer="/usr/local/bin/mixer"`), process 1 starts `audio-client`.
+Because LOCachy has no systemd, `audio-client` runs the three daemons directly
+as the dedicated system user `pipewire` (supplementary group `audio`,
+`--no-new-privs`, ambient `CAP_SYS_NICE` only for real-time scheduling, and a
+clean environment):
+
+- **PipeWire** (`/usr/bin/pipewire`, `PIPEWIRE_RUNTIME_DIR=/run/pipewire`):
+  creates four native sockets defined in
+  `/etc/pipewire/pipewire.conf.d/50-locachy-sockets.conf`:
+  - `/run/pipewire/pipewire-0` (`0660`, `"default"` access) — host programs
+    connect through the symlink `/run/user/0/pipewire-0 → /run/pipewire/pipewire-0`,
+    which `locachy-bar` and the base status helpers also use to detect that the
+    audio service is up.
+  - `/run/pipewire/pipewire-0-manager` (`0600`, `"unrestricted"` access) —
+    used by WirePlumber and `wpctl`.
+  - `/run/pipewire/host/pipewire-0` (`0660`, `"default"` access) — host-tier
+    socket directory.
+  - `/run/pipewire/restricted/pipewire-0` (`0666`, `"restricted"` access) —
+    bind-mounted into application containers by `locachy-app`.
+- **WirePlumber** (`/usr/bin/wireplumber -p main-systemwide`, state in
+  `/var/lib/locachy/audio/wireplumber`): waits for `udevd` sound-card
+  enumeration, manages device profiles and default nodes, and enforces
+  `/etc/wireplumber/wireplumber.conf.d/50-locachy-access.conf`.
+- **pipewire-pulse** (`/usr/bin/pipewire-pulse`,
+  `PULSE_RUNTIME_PATH=/run/pulse`, configured by
+  `/etc/pipewire/pipewire-pulse.conf.d/50-locachy-pulse.conf`): exposes
+  `/run/pulse/host/native` and `/run/pulse/restricted/native`
+  (`client.access = "restricted"`, `pulse.allow-module-loading = false`).
+
+### Host vs. container audio boundary
+
+`/run/pipewire` and `/run/pulse` are `0700` owned by `pipewire:pipewire`, so
+only the audio daemons and root can traverse them. Application containers never
+see the raw ALSA devices or the host/manager sockets: `locachy-app` bind-mounts
+only the `restricted/` socket directories into each container (binding the
+directory rather than the socket file ensures restarted audio daemons remain
+reachable to running containers).
+
+Under `50-locachy-access.conf`, every `"restricted"` PipeWire or PulseAudio
+client receives `default_permissions = "rx"` (read and execute only): a
+container can see nodes, play audio and record audio, but cannot change
+hardware profiles, alter default devices, modify another client's stream, write
+metadata or load/unload PulseAudio modules. Host programs — including
+`/usr/local/bin/mixer` — connect with `"default"` access through
+`/run/user/0/pipewire-0` and can manage devices, streams, defaults and card
+profiles.
+
+## Native mixer (`/usr/local/bin/mixer`)
+
+`mixer` is a direct base-library program linked against `libpipewire` and the
+shared LOCachy UI stack. It runs identically on the direct KMS framebuffer, as
+a single managed Wayland window (`LOCACHY_BACKEND=wayland`, [WINDOWS.md](WINDOWS.md)),
+and over SSH or a local PTY (`LOCACHY_BACKEND=tty`, [SSH-TUI.md](SSH-TUI.md)).
+It requires no terminal emulator wrapper or external TUI mixer package.
+
+### Opening the mixer
+
+- **Home:** choose **Mixer** under **System and hardware**.
+- **Top bar:** middle-click the **Volume** status block, or open **Control
+  Center** (`Ctrl` or left-click Volume) and choose **Mixer**.
+- **Global search:** open Search (`Super+Space` by default) and run **Mixer**.
+- **SSH / terminal:** run `mixer` (or `/usr/local/bin/mixer`).
+
+Only one managed mixer window opens on the shared display; requesting it again
+raises the existing window.
+
+### Layout and tabs
+
+A summary header at the top always shows the active default output and input
+with their current volume and mute state, plus the connection status. Five tabs
+group the live PipeWire graph:
+
+1. **Outputs** — hardware and virtual audio sinks (speakers, headphones, HDMI,
+   Bluetooth outputs). The current default sink carries a `[DEFAULT]` badge.
+2. **Inputs** — audio sources (built-in microphones, headset mics, USB inputs).
+   The current default source carries a `[DEFAULT]` badge.
+3. **Playback** — active playback streams from host programs and containers,
+   showing each stream's current output target.
+4. **Recording** — active capture streams, showing each stream's current input
+   source.
+5. **Profiles** — audio cards and their available hardware profiles (such as
+   Analog Stereo Duplex, HDMI/DisplayPort outputs, or Bluetooth A2DP / HSP/HFP).
+
+Pressing `Enter` acts according to the active tab:
+
+- On **Outputs** or **Inputs**: sets the selected device as the system default.
+- On **Playback** or **Recording**: opens a target picker to reroute that
+  stream to a different sink or source.
+- On **Profiles**: opens a profile picker to switch the selected card's active
+  profile.
+
+### Built-in speaker test and microphone check
+
+- **L → R stereo speaker test (`t` on Outputs):** plays a short left-channel
+  then right-channel test tone to the selected output so you can confirm wiring,
+  channel balance and mute state without external audio files.
+- **Live microphone level check (`t` on Inputs):** opens a live capture stream
+  on the selected input and draws a real-time input level meter so you can check
+  gain, mute state and microphone selection in place.
+
+Press `t` again, or `Esc` / `q`, to stop the active test or level check.
+
+### Keys and pointer controls
+
+`mixer` follows the shared LOCachy action table (`base/key-action.c`,
+[KEYS.md](KEYS.md)):
+
+| Input | Action |
+|---|---|
+| `Up` / `Down`, `PgUp` / `PgDn`, `Home` / `End`, wheel | Move selection in the current list or picker |
+| `Left` / `Right` | Adjust selected volume by ±5% |
+| `Shift+Left` / `Shift+Right` | Fine-adjust selected volume by ±1% |
+| Click or drag on volume bar | Jump to or scrub the volume level directly |
+| `m` or `Space` | Toggle mute on the selected device or stream |
+| `Enter` | Set default output/input, reroute playback/recording stream, or pick card profile |
+| `Tab` / `Ctrl+Tab` / `1`–`5` | Switch between Outputs, Inputs, Playback, Recording and Profiles tabs (clicking a tab also switches) |
+| `t` | Start or stop the L → R speaker test (Outputs) or live microphone level check (Inputs) |
+| `r` or `F5` | Reconnect to PipeWire and refresh the graph |
+| `Esc` or `q` | Stop an active speaker test / mic check, or close an open picker menu (never quits) |
+| `Ctrl+Q` | Quit the mixer (window close button / `Alt+F4` uses the same quit path) |
+| `F1` | Open the built-in help overlay |
+
+### Event-driven idle behaviour
+
+`mixer` integrates PipeWire's loop file descriptor (`pw_loop_get_fd()`)
+directly into the base UI event loop instead of polling on a timer. When no
+PipeWire graph event, input event or active audio test is running, `mixer`
+blocks cleanly with zero idle wakeups.

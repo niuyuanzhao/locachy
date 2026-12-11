@@ -150,5 +150,5 @@ LOCachy 内置一套共享的三态屏幕键盘，同时用于共享 Wayland 桌
   - **独立开关：** `rotate`（自动旋转 / 旋转锁定）、`input`（内置键盘与触摸板）、`tablet`
     （平板模式）、`osk`（屏幕键盘）、`bt`（蓝牙电源与已配对设备快捷连接/断开）。
   - **快捷动作与工具：** `lock`（锁屏）、`home`（主页）、`overview`（共享桌面窗口概
-    览）、`mixer`（`wiremix`）、`bt`（`bluetui`）、`net`（网络设置）与 `settings`（设置）。
+    览）、`mixer`（原生[混音器](AUDIO.zh.md)）、`bt`（`bluetui`）、`net`（网络设置）与 `settings`（设置）。
 

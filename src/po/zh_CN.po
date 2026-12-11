@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-11 14:07+0000\n"
+"POT-Creation-Date: 2026-12-11 20:44+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -170,8 +170,8 @@ msgid "Audio mixer"
 msgstr "音频混音器"
 
 #: base/control-center-items.c
-msgid "Open the audio mixer (wiremix)."
-msgstr "打开音频混音器（wiremix）。"
+msgid "Open the audio mixer."
+msgstr "打开音频混音器。"
 
 #: base/control-center-items.c
 msgid "Network settings"
@@ -922,8 +922,8 @@ msgstr ""
 
 #. TRANSLATORS: link/modules.json, module audio
 #: po/modules.json.c
-msgid "Audio server & mixer (PipeWire, WirePlumber, wiremix)"
-msgstr "音频服务与混音器（PipeWire、WirePlumber、wiremix）"
+msgid "Audio server & mixer (PipeWire, WirePlumber)"
+msgstr "音频服务与混音器（PipeWire、WirePlumber）"
 
 #. TRANSLATORS: link/modules.json, module view
 #: po/modules.json.c
@@ -4442,7 +4442,7 @@ msgstr "解码器未提供任何视频编解码器。"
 msgid "The managed sleep inhibitor was not granted."
 msgstr "未能获得受管的防睡眠许可。"
 
-#: progs/extdisplay.c
+#: progs/extdisplay.c progs/mixer.c
 msgid "Active"
 msgstr "已连接"
 
@@ -4510,7 +4510,7 @@ msgstr "无法送达远端输入。"
 msgid "The sender handshake timed out."
 msgstr "与发送端握手超时。"
 
-#: progs/extdisplay.c progs/settings-power.inc
+#: progs/extdisplay.c progs/mixer.c progs/settings-power.inc
 msgid "Idle"
 msgstr "空闲"
 
@@ -6078,7 +6078,7 @@ msgstr "路径过长。"
 msgid "%s cannot be chosen here: not %s*."
 msgstr "此处不能选择 %s：不是 %s*。"
 
-#: progs/firmware.c progs/settings-power.inc
+#: progs/firmware.c progs/mixer.c progs/settings-power.inc
 msgid "Device"
 msgstr "设备"
 
@@ -6485,7 +6485,8 @@ msgstr "c: 检测设备"
 msgid "i: import"
 msgstr "i: 导入"
 
-#: progs/firmware.c progs/installer.c progs/packages.c progs/rescue.c
+#: progs/firmware.c progs/installer.c progs/mixer.c progs/packages.c
+#: progs/rescue.c
 msgid "F1: help"
 msgstr "F1: 帮助"
 
@@ -6641,6 +6642,14 @@ msgstr ""
 "目标 SHA-256：%.64s%s"
 
 #: progs/firmware.c
+msgid ""
+"\n"
+"AC power required."
+msgstr ""
+"\n"
+"需要接入交流电源。"
+
+#: progs/firmware.c
 #, c-format
 msgid ""
 "Y/N: Flash %.64s variant %.32s (%.120s)?\n"
@@ -6648,14 +6657,6 @@ msgid ""
 msgstr ""
 "Y/N: 刷写 %.64s 的 %.32s 变体（%.120s）？\n"
 "目标 SHA-256：%.64s%s"
-
-#: progs/firmware.c
-msgid ""
-"\n"
-"AC power required."
-msgstr ""
-"\n"
-"需要接入交流电源。"
 
 #: progs/firmware.c
 #, c-format
@@ -6903,7 +6904,7 @@ msgstr "打开共享桌面"
 msgid "home and the shared folders"
 msgstr "主目录与共享文件夹"
 
-#: progs/home.c
+#: progs/home.c progs/mixer.c
 msgid "not running"
 msgstr "未运行"
 
@@ -7737,7 +7738,7 @@ msgstr "根分区"
 msgid "Swap partition"
 msgstr "交换分区"
 
-#: progs/installer.c progs/packages.c progs/settings.c
+#: progs/installer.c progs/mixer.c progs/packages.c progs/settings.c
 msgid "none"
 msgstr "无"
 
@@ -8579,6 +8580,382 @@ msgstr "正在验证..."
 #: progs/lock.c
 msgid "There is no user (uid 1000) to unlock for."
 msgstr "没有可解锁的用户 (uid 1000)。"
+
+#: progs/mixer.c
+msgid "Switch section: Outputs, Inputs, Playback, Recording, Profiles"
+msgstr "切换分页：输出、输入、播放、录音、配置文件"
+
+#: progs/mixer.c
+msgid "Select device, stream, or profile"
+msgstr "选择设备、音频流或配置文件"
+
+#: progs/mixer.c
+msgid "Adjust volume by 5% (Shift: 1%); on Profiles: cycle profile"
+msgstr "以 5% 步进调节音量（按住 Shift 为 1%）；在配置文件页循环切换配置"
+
+#: progs/mixer.c
+msgid "Toggle mute on selected output, input, or stream"
+msgstr "切换所选输出、输入或音频流的静音状态"
+
+#: progs/mixer.c
+msgid "Set default output/input, pick stream route, or pick device profile"
+msgstr "设为默认输出/输入、选择音频流路由或选择设备配置"
+
+#: progs/mixer.c
+msgid "Outputs: test Left/Right speakers; Inputs: live microphone level check"
+msgstr "输出页：测试左右声道扬声器；输入页：实时检测麦克风电平"
+
+#: progs/mixer.c
+msgid "Reconnect to audio service or refresh"
+msgstr "重新连接音频服务或刷新"
+
+#: progs/mixer.c
+msgid "Stop active speaker test or microphone check"
+msgstr "停止正在进行的扬声器测试或麦克风检测"
+
+#: progs/mixer.c
+msgid "Speaker test stream error"
+msgstr "扬声器测试音频流出错"
+
+#: progs/mixer.c
+msgid "Audio service is not running"
+msgstr "音频服务未运行"
+
+#: progs/mixer.c
+msgid "Cannot bind PipeWire registry"
+msgstr "无法绑定 PipeWire 注册表"
+
+#: progs/mixer.c
+msgid "Audio service disconnected"
+msgstr "音频服务已断开"
+
+#: progs/mixer.c
+#, c-format
+msgid "Speaker test failed: %s"
+msgstr "扬声器测试失败：%s"
+
+#: progs/mixer.c
+msgid "Speaker test finished."
+msgstr "扬声器测试已完成。"
+
+#: progs/mixer.c
+msgid "Microphone check stopped."
+msgstr "麦克风检测已停止。"
+
+#: progs/mixer.c
+#, c-format
+msgid "Cannot start microphone check on %s."
+msgstr "无法在 %s 上启动麦克风检测。"
+
+#: progs/mixer.c
+msgid "Audio service is not connected."
+msgstr "音频服务未连接。"
+
+#: progs/mixer.c
+msgid "Speaker test stopped."
+msgstr "扬声器测试已停止。"
+
+#: progs/mixer.c
+msgid "No output device selected."
+msgstr "未选择输出设备。"
+
+#: progs/mixer.c
+#, c-format
+msgid "Cannot start speaker test on %s."
+msgstr "无法在 %s 上启动扬声器测试。"
+
+#: progs/mixer.c
+msgid "No input device selected."
+msgstr "未选择输入设备。"
+
+#: progs/mixer.c
+msgid "Switch to Outputs to test speakers or Inputs to check a microphone."
+msgstr "请切换到“输出”测试扬声器，或切换到“输入”检测麦克风。"
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not change mute for %s."
+msgstr "无法更改 %s 的静音状态。"
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not change volume for %s."
+msgstr "无法调节 %s 的音量。"
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not set default %s."
+msgstr "无法设置默认%s。"
+
+#: progs/mixer.c
+msgid "input"
+msgstr "输入"
+
+#: progs/mixer.c
+msgid "output"
+msgstr "输出"
+
+#: progs/mixer.c
+#, c-format
+msgid "Default input set to %s."
+msgstr "默认输入已设为 %s。"
+
+#: progs/mixer.c
+#, c-format
+msgid "Default output set to %s."
+msgstr "默认输出已设为 %s。"
+
+#: progs/mixer.c
+msgid " (current)"
+msgstr " （当前）"
+
+#: progs/mixer.c
+msgid "Default (automatic)"
+msgstr "默认（自动）"
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not route %s."
+msgstr "无法设置 %s 的路由。"
+
+#: progs/mixer.c
+#, c-format
+msgid "Routed %s to %s."
+msgstr "已将 %s 路由至 %s。"
+
+#: progs/mixer.c
+msgid "No profiles reported for this device."
+msgstr "此设备未报告任何配置文件。"
+
+#: progs/mixer.c
+msgid " [unavailable]"
+msgstr " [不可用]"
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not set profile on %s."
+msgstr "无法为 %s 设置配置文件。"
+
+#: progs/mixer.c
+#, c-format
+msgid "Profile for %s set to %s."
+msgstr "%s 的配置文件已设为 %s。"
+
+#: progs/mixer.c
+msgid "Connected to audio service."
+msgstr "已连接到音频服务。"
+
+#: progs/mixer.c
+#, c-format
+msgid "Audio service unavailable: %s"
+msgstr "音频服务不可用：%s"
+
+#: progs/mixer.c
+msgid "[DEFAULT]"
+msgstr "[默认]"
+
+#: progs/mixer.c
+msgid "Inputs"
+msgstr "输入"
+
+#: progs/mixer.c
+msgid "Outputs"
+msgstr "输出"
+
+#: progs/mixer.c
+msgid "Playback"
+msgstr "播放"
+
+#: progs/mixer.c
+msgid "Profiles"
+msgstr "配置文件"
+
+#: progs/mixer.c
+msgid "Recording"
+msgstr "录音"
+
+#: progs/mixer.c
+#, c-format
+msgid " Audio service unavailable (%s) — press r to reconnect"
+msgstr " 音频服务不可用（%s）— 按 r 重新连接"
+
+#: progs/mixer.c
+msgid " Audio service unavailable — press r to reconnect"
+msgstr " 音频服务不可用 — 按 r 重新连接"
+
+#: progs/mixer.c
+msgid "[MUTE]"
+msgstr "[静音]"
+
+#: progs/mixer.c
+#, c-format
+msgid " Default out: %s%s   Default in: %s%s"
+msgstr " 默认输出: %s%s   默认输入: %s%s"
+
+#: progs/mixer.c
+msgid "Input Device"
+msgstr "输入设备"
+
+#: progs/mixer.c
+msgid "Output Device"
+msgstr "输出设备"
+
+#: progs/mixer.c
+msgid "Playback Stream"
+msgstr "播放流"
+
+#: progs/mixer.c
+msgid "Recording Stream"
+msgstr "录音流"
+
+#: progs/mixer.c
+msgid "Active Profile"
+msgstr "当前配置"
+
+#: progs/mixer.c
+msgid "Input"
+msgstr "输入"
+
+#: progs/mixer.c
+msgid "Output"
+msgstr "输出"
+
+#: progs/mixer.c
+msgid "Volume"
+msgstr "音量"
+
+#: progs/mixer.c
+msgid "Level"
+msgstr "电平"
+
+#: progs/mixer.c
+msgid "No input devices found."
+msgstr "未找到输入设备。"
+
+#: progs/mixer.c
+msgid "No output devices found."
+msgstr "未找到输出设备。"
+
+#: progs/mixer.c
+msgid "No active playback streams."
+msgstr "当前没有播放流。"
+
+#: progs/mixer.c
+msgid "No active recording streams."
+msgstr "当前没有录音流。"
+
+#: progs/mixer.c
+msgid "No audio devices found."
+msgstr "未找到音频设备。"
+
+#: progs/mixer.c
+msgid "Audio service is not connected. Press r to reconnect."
+msgstr "音频服务未连接。按 r 重新连接。"
+
+#: progs/mixer.c
+msgid "Off / unknown"
+msgstr "关闭 / 未知"
+
+#: progs/mixer.c
+#, c-format
+msgid "(%d profiles)"
+msgstr "（%d 个配置）"
+
+#: progs/mixer.c
+msgid "Default"
+msgstr "默认"
+
+#: progs/mixer.c
+msgid " (0% — press Right)"
+msgstr " （0% — 按 Right）"
+
+#: progs/mixer.c
+msgid " (muted — press m)"
+msgstr " （已静音 — 按 m）"
+
+#: progs/mixer.c
+#, c-format
+msgid "Testing Left channel on %s  [L █████] [R ·····]%s"
+msgstr "正在测试 %s 左声道  [左 █████] [右 ·····]%s"
+
+#: progs/mixer.c
+#, c-format
+msgid "Testing Right channel on %s  [L ·····] [R █████]%s"
+msgstr "正在测试 %s 右声道  [左 ·····] [右 █████]%s"
+
+#: progs/mixer.c
+#, c-format
+msgid "Testing speakers on %s  [L ·····] [R ·····]%s"
+msgstr "正在测试 %s 扬声器  [左 ·····] [右 ·····]%s"
+
+#: progs/mixer.c
+#, c-format
+msgid "Listening to %s  [%s]  (press t or Esc to stop)"
+msgstr "正在监听 %s  [%s]  （按 t 或 Esc 停止）"
+
+#: progs/mixer.c
+msgid "microphone"
+msgstr "麦克风"
+
+#: progs/mixer.c
+msgid "r: reconnect"
+msgstr "r: 重连"
+
+#: progs/mixer.c
+msgid "Enter: default"
+msgstr "Enter: 设为默认"
+
+#: progs/mixer.c
+msgid "m: mute"
+msgstr "m: 静音"
+
+#: progs/mixer.c
+msgid "t: stop test"
+msgstr "t: 停止测试"
+
+#: progs/mixer.c
+msgid "t: test L/R"
+msgstr "t: 测试左右声道"
+
+#: progs/mixer.c
+msgid "t: mic check"
+msgstr "t: 检测麦克风"
+
+#: progs/mixer.c
+msgid "t: stop check"
+msgstr "t: 停止检测"
+
+#: progs/mixer.c
+msgid "Enter: route"
+msgstr "Enter: 切换路由"
+
+#: progs/mixer.c
+msgid "Enter: profile"
+msgstr "Enter: 切换配置"
+
+#: progs/mixer.c
+msgid "Tab: section  Left/Right: profile  Ctrl+Q: quit"
+msgstr "Tab: 切换分页  Left/Right: 配置  Ctrl+Q: 退出"
+
+#: progs/mixer.c
+msgid "Tab: section  Left/Right: volume  Ctrl+Q: quit"
+msgstr "Tab: 切换分页  Left/Right: 音量  Ctrl+Q: 退出"
+
+#: progs/mixer.c
+msgid "Mixer keys"
+msgstr "混音器快捷键"
+
+#: progs/mixer.c
+msgid "Stopped."
+msgstr "已停止。"
+
+#: progs/mixer.c
+msgid "output stream did not connect in time"
+msgstr "输出流未及时连接"
+
+#: progs/mixer.c
+msgid "mixer"
+msgstr "混音器"
 
 #: progs/overview.c
 msgid "Search..."
@@ -15881,11 +16258,6 @@ msgstr "仓库已更改：下一次更新会把软件包换过去。"
 
 #: progs/settings.c
 #, c-format
-msgid "Could not change the repositories; see %s."
-msgstr "未能更改仓库；见 %s。"
-
-#: progs/settings.c
-#, c-format
 msgid "Some mirror lists were not ranked; see %s."
 msgstr "部分镜像列表未能排序；见 %s。"
 
@@ -15893,6 +16265,11 @@ msgstr "部分镜像列表未能排序；见 %s。"
 #, c-format
 msgid "Package keyring rebuild failed; see %s."
 msgstr "软件包密钥环重建失败；见 %s。"
+
+#: progs/settings.c
+#, c-format
+msgid "Could not change the repositories; see %s."
+msgstr "未能更改仓库；见 %s。"
 
 #: progs/settings.c
 msgid "Kernel options (added to the command line; empty: none): "
@@ -17603,13 +17980,12 @@ msgstr "检查中：%s"
 
 #: progs/settings.c
 #, c-format
-msgid "ranking: %s"
-msgstr "排序中：%s"
-
-#: progs/settings.c
-#, c-format
 msgid "rebuilding: %s"
 msgstr "重建中：%s"
+
+#: progs/settings.c
+msgid "not verified here yet"
+msgstr "尚未在本机校验"
 
 #: progs/settings.c
 #, c-format
@@ -17617,12 +17993,13 @@ msgid "verified %s"
 msgstr "校验于 %s"
 
 #: progs/settings.c
-msgid "not verified here yet"
-msgstr "尚未在本机校验"
-
-#: progs/settings.c
 msgid "(Enter: rebuild & verify)"
 msgstr "（Enter：重建并校验）"
+
+#: progs/settings.c
+#, c-format
+msgid "ranking: %s"
+msgstr "排序中：%s"
 
 #: progs/settings.c
 msgid "not ranked here yet"
@@ -18390,12 +18767,12 @@ msgid "Rebuilding LOCachy with the selected CPU optimization in background..."
 msgstr "正在后台按所选 CPU 优化重新构建 LOCachy…"
 
 #: progs/settings.c
-msgid "Rebuilding and verifying the package keyring..."
-msgstr "正在重建并校验软件包密钥环……"
-
-#: progs/settings.c
 msgid "Ranking the mirrors (reflector, rate-mirrors)..."
 msgstr "正在给镜像排序（reflector、rate-mirrors）……"
+
+#: progs/settings.c
+msgid "Rebuilding and verifying the package keyring..."
+msgstr "正在重建并校验软件包密钥环……"
 
 #: progs/settings.c
 msgid ""
@@ -20420,9 +20797,6 @@ msgstr "显示更多详情..."
 #~ msgid ""
 #~ "No installed keymap matches; press Enter to try the typed layout name."
 #~ msgstr "没有匹配的已安装键位表；按 Enter 尝试使用输入的布局名。"
-
-#~ msgid "  (current)"
-#~ msgstr "  （当前）"
 
 #~ msgid "US"
 #~ msgstr "US"

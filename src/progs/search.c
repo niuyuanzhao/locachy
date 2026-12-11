@@ -441,7 +441,7 @@ static const struct {
     { "term",      N_("Term"),      "terminal shell console command bash", 1 },
     { "view",      N_("View"),      "document viewer pdf image epub okular", 1 },
     { "edit",      N_("Edit"),      "text code editor", 1 },
-    { "mixer",     N_("Mixer"),     "audio volume sound pipewire wiremix", 1 },
+    { "mixer",     N_("Mixer"),     "audio volume sound pipewire", 1 },
     { "network",   N_("Network"),   "wifi ethernet vpn nmtui connection", 1 },
     { "bluetooth", N_("Bluetooth"), "bt wireless audio bluetui", 1 },
 };

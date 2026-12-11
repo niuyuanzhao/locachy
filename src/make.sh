@@ -293,6 +293,14 @@ else
     opt_drop "$bin/edit" "edit not built: tree-sitter, pcre2 and json-glib are not all installed"
 fi
 
+# Native PipeWire audio mixer (tools/AUDIO.md).
+if pkg-config --exists libpipewire-0.3 json-c; then
+    build $CC $(pkg-config --cflags libpipewire-0.3 json-c) -o "$bin/mixer" \
+        "$src/progs/mixer.c" $WIN $HOOK_BASE $HOOK_BAR $LIB $(pkg-config --libs libpipewire-0.3 json-c) -lm
+else
+    opt_drop "$bin/mixer" "mixer not built: libpipewire-0.3 and json-c are not all installed"
+fi
+
 # Extended display receiver and broker (tools/EXTDISPLAY.md).
 EXTDISPLAY_PKGS="json-c libavcodec libavutil libswscale avahi-core"
 if pkg-config --exists $EXTDISPLAY_PKGS; then
@@ -698,10 +706,12 @@ rm -f /etc/locachy/labwc/menu.xml
 # was offered, as declare-packages keeps what it declared). A default whose
 # value names programs or files (absolute paths) that are not installed is not
 # offered, and where rc.conf still has it as offered it is taken out, to be
-# offered again once they are there. A default this source no longer has is
-# taken out where rc.conf still has it exactly as offered (a person's own
-# value stays), so that the machine profile's applies. A system without
-# rc.conf gets this source's. debug_link_mac: the debug cable link's port by its card's
+# offered again once they are there. A default whose value changed in this
+# source, and whose new target is installed, updates rc.conf where it still
+# holds the previous offered default (a person's own value stays). A default
+# this source no longer has is taken out where rc.conf still has it exactly as
+# offered (a person's own value stays), so that the machine profile's applies.
+# A system without rc.conf gets this source's. debug_link_mac: the debug cable link's port by its card's
 # permanent address (network-client), for a link turned on before that key,
 # from the card of its name on the host (process 1's network namespace: this
 # may run in locachy-net, from pacman).
@@ -781,6 +791,9 @@ for attempt in range(20):
     current = config.parse_conf_text(original.decode("utf-8", "replace"))
     adds = [(key, value) for key, value in offers.items()
             if installed(value) and key not in current and key not in known]
+    updates = [(key, value) for key, value in offers.items()
+               if installed(value) and key in known and known[key] != value
+               and current.get(key) == known[key]]
     removes = [key for key, value in offers.items()
                if not installed(value) and key in known and current.get(key) in (value, known[key])]
     # A default this source no longer has, still exactly as it was offered
@@ -790,32 +803,36 @@ for attempt in range(20):
                       if key not in offers and current.get(key) == value})
     if mac and "service_link" in current and "debug_link_mac" not in current:
         adds.append(("debug_link_mac", mac))
-    if not adds and not removes and not retired:
+    if not adds and not updates and not removes and not retired:
         break
     try:
-        config.update(rc, adds + [(key, None) for key in removes + retired], expected=original)
+        config.update(rc, adds + updates + [(key, None) for key in removes + retired], expected=original)
         break
     except config.ConflictError:
         continue  # another writer changed rc.conf in between: read it again
 else:
     sys.exit("make: rc.conf: changed by another writer 20 times in a row; its defaults were not applied")
 
-for key, value in adds:
+for key, value in adds + updates:
     if key in offers:
         known[key] = value
 for key in removes + retired:
     known.pop(key, None)
 for key, value in offers.items():
+    if key in known and known[key] != value and installed(value) and current.get(key) != known[key]:
+        known[key] = value
     if key in current and key not in removes:
         known.setdefault(key, value)
 config.atomic_write_bytes(RECORD, (json.dumps({"offered": dict(sorted(known.items()))}, indent=1) + "\n").encode())
 for key, value in adds:
     print(f"make: rc.conf: {key} added")
+for key, value in updates:
+    print(f"make: rc.conf: {key} updated")
 for key in removes:
     print(f"make: rc.conf: {key} taken out ({offers[key]}: not installed)")
 for key in retired:
     print(f"make: rc.conf: {key} taken out (no longer a default of this source)")
-if any(key.startswith("service_") for key in [k for k, _ in adds] + removes + retired):
+if any(key.startswith("service_") for key in [k for k, _ in adds + updates] + removes + retired):
     print("services-changed")
 PY
 grep -v '^services-changed$' "$b/rc-changes" || true

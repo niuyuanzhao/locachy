@@ -563,7 +563,7 @@ static void launcher_keys(void)
     snprintf(launch_conf_dir, sizeof launch_conf_dir, "%s/conf", fixdir);
     assert(mkdir(launch_bin_dir, 0755) == 0 && mkdir(launch_cg_dir, 0755) == 0 &&
            mkdir(launch_run_dir, 0755) == 0 && mkdir(launch_conf_dir, 0755) == 0);
-    static const char *const bins[] = { "files", "view", "edit", "archive", "packages", "firmware", "term", "settings", "wiremix", "bluetui", "nmtui", "user-shell" };
+    static const char *const bins[] = { "files", "view", "edit", "archive", "packages", "firmware", "term", "settings", "mixer", "bluetui", "nmtui", "user-shell" };
     for (size_t i = 0; i < sizeof bins / sizeof *bins; i++) {
         snprintf(path, sizeof path, "%s/%s", launch_bin_dir, bins[i]);
         make_exec_file(path);
@@ -592,7 +592,7 @@ static void launcher_keys(void)
         "program_packages", "/usr/local/bin/packages",
         "program_firmware", "/usr/local/bin/firmware",
         "program_bluetooth", "/usr/local/bin/term /usr/bin/bluetui",
-        "program_mixer", "/usr/local/bin/term /usr/bin/wiremix",
+        "program_mixer", "/usr/local/bin/mixer",
         "service_bluetooth", "/usr/local/lib/locachy/bluetooth-client",
         NULL
     };

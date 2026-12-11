@@ -3962,8 +3962,12 @@ static void direct_cc_on_action(enum cc_action act, void *arg)
             const char *verb = direct_cc_is_home ? "open" : "call";
             const char *msg[4] = { verb, NULL, NULL, NULL };
             if (act == CC_ACT_TOOL_MIXER) {
-                msg[1] = "/usr/local/bin/term";
-                msg[2] = "/usr/bin/wiremix";
+                if (access("/usr/local/bin/mixer", X_OK) == 0) {
+                    msg[1] = "/usr/local/bin/mixer";
+                } else {
+                    msg[1] = "/usr/local/bin/settings";
+                    msg[2] = "--page=devices";
+                }
             } else if (act == CC_ACT_TOOL_BT) {
                 if (rc_has && rc_has("service_bluetooth") && access("/usr/bin/bluetui", X_OK) == 0) {
                     msg[1] = "/usr/local/bin/term";

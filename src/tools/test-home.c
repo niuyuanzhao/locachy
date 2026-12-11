@@ -707,7 +707,7 @@ int main(int argc, char **argv)
         "program_firmware", "/usr/local/bin/firmware",
         "program_files", "/x",
         "program_bluetooth", "/usr/local/bin/term /usr/bin/bluetui",
-        "program_mixer", "/usr/local/bin/term /usr/bin/wiremix", NULL
+        "program_mixer", "/usr/local/bin/mixer", NULL
     };
     static const char *const order[] = { "graphical-session", "files", "term", "edit", "settings",
                                          "network", "packages", "firmware", "bluetooth", "mixer" };
@@ -886,12 +886,12 @@ int main(int argc, char **argv)
      * after the program. */
     static const char *const launched[] = {
         "program_view", "/usr/local/bin/view", "program_settings", "/usr/local/bin/settings",
-        "program_mixer", "/usr/local/bin/term /usr/bin/wiremix", "program_desktop", "/usr/bin/labwc",
+        "program_mixer", "/usr/local/bin/mixer", "program_desktop", "/usr/bin/labwc",
         "program_graphical-session", "/usr/bin/labwc", NULL
     };
     static const char *const runs[][2] = {
         { "view", "/usr/local/bin/view" }, { "settings", "/usr/local/bin/settings" },
-        { "mixer", "/usr/local/bin/term /usr/bin/wiremix" },
+        { "mixer", "/usr/local/bin/mixer" },
     };
     use_rc(launched); /* rc.conf changed while home was away: run_requested reads it */
     selected = 0;

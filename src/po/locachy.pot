@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-11 14:07+0000\n"
+"POT-Creation-Date: 2026-12-11 20:44+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -175,7 +175,7 @@ msgid "Audio mixer"
 msgstr ""
 
 #: base/control-center-items.c
-msgid "Open the audio mixer (wiremix)."
+msgid "Open the audio mixer."
 msgstr ""
 
 #: base/control-center-items.c
@@ -927,7 +927,7 @@ msgstr ""
 
 #. TRANSLATORS: link/modules.json, module audio
 #: po/modules.json.c
-msgid "Audio server & mixer (PipeWire, WirePlumber, wiremix)"
+msgid "Audio server & mixer (PipeWire, WirePlumber)"
 msgstr ""
 
 #. TRANSLATORS: link/modules.json, module view
@@ -4375,7 +4375,7 @@ msgstr ""
 msgid "The managed sleep inhibitor was not granted."
 msgstr ""
 
-#: progs/extdisplay.c
+#: progs/extdisplay.c progs/mixer.c
 msgid "Active"
 msgstr ""
 
@@ -4441,7 +4441,7 @@ msgstr ""
 msgid "The sender handshake timed out."
 msgstr ""
 
-#: progs/extdisplay.c progs/settings-power.inc
+#: progs/extdisplay.c progs/mixer.c progs/settings-power.inc
 msgid "Idle"
 msgstr ""
 
@@ -6037,7 +6037,7 @@ msgstr ""
 msgid "%s cannot be chosen here: not %s*."
 msgstr ""
 
-#: progs/firmware.c progs/settings-power.inc
+#: progs/firmware.c progs/mixer.c progs/settings-power.inc
 msgid "Device"
 msgstr ""
 
@@ -6442,7 +6442,8 @@ msgstr ""
 msgid "i: import"
 msgstr ""
 
-#: progs/firmware.c progs/installer.c progs/packages.c progs/rescue.c
+#: progs/firmware.c progs/installer.c progs/mixer.c progs/packages.c
+#: progs/rescue.c
 msgid "F1: help"
 msgstr ""
 
@@ -6595,16 +6596,16 @@ msgid ""
 msgstr ""
 
 #: progs/firmware.c
+msgid ""
+"\n"
+"AC power required."
+msgstr ""
+
+#: progs/firmware.c
 #, c-format
 msgid ""
 "Y/N: Flash %.64s variant %.32s (%.120s)?\n"
 "Target SHA-256: %.64s%s"
-msgstr ""
-
-#: progs/firmware.c
-msgid ""
-"\n"
-"AC power required."
 msgstr ""
 
 #: progs/firmware.c
@@ -6852,7 +6853,7 @@ msgstr ""
 msgid "home and the shared folders"
 msgstr ""
 
-#: progs/home.c
+#: progs/home.c progs/mixer.c
 msgid "not running"
 msgstr ""
 
@@ -7683,7 +7684,7 @@ msgstr ""
 msgid "Swap partition"
 msgstr ""
 
-#: progs/installer.c progs/packages.c progs/settings.c
+#: progs/installer.c progs/mixer.c progs/packages.c progs/settings.c
 msgid "none"
 msgstr ""
 
@@ -8521,6 +8522,382 @@ msgstr ""
 
 #: progs/lock.c
 msgid "There is no user (uid 1000) to unlock for."
+msgstr ""
+
+#: progs/mixer.c
+msgid "Switch section: Outputs, Inputs, Playback, Recording, Profiles"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Select device, stream, or profile"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Adjust volume by 5% (Shift: 1%); on Profiles: cycle profile"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Toggle mute on selected output, input, or stream"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Set default output/input, pick stream route, or pick device profile"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Outputs: test Left/Right speakers; Inputs: live microphone level check"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Reconnect to audio service or refresh"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Stop active speaker test or microphone check"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Speaker test stream error"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Audio service is not running"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Cannot bind PipeWire registry"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Audio service disconnected"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Speaker test failed: %s"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Speaker test finished."
+msgstr ""
+
+#: progs/mixer.c
+msgid "Microphone check stopped."
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Cannot start microphone check on %s."
+msgstr ""
+
+#: progs/mixer.c
+msgid "Audio service is not connected."
+msgstr ""
+
+#: progs/mixer.c
+msgid "Speaker test stopped."
+msgstr ""
+
+#: progs/mixer.c
+msgid "No output device selected."
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Cannot start speaker test on %s."
+msgstr ""
+
+#: progs/mixer.c
+msgid "No input device selected."
+msgstr ""
+
+#: progs/mixer.c
+msgid "Switch to Outputs to test speakers or Inputs to check a microphone."
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not change mute for %s."
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not change volume for %s."
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not set default %s."
+msgstr ""
+
+#: progs/mixer.c
+msgid "input"
+msgstr ""
+
+#: progs/mixer.c
+msgid "output"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Default input set to %s."
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Default output set to %s."
+msgstr ""
+
+#: progs/mixer.c
+msgid " (current)"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Default (automatic)"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not route %s."
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Routed %s to %s."
+msgstr ""
+
+#: progs/mixer.c
+msgid "No profiles reported for this device."
+msgstr ""
+
+#: progs/mixer.c
+msgid " [unavailable]"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Could not set profile on %s."
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Profile for %s set to %s."
+msgstr ""
+
+#: progs/mixer.c
+msgid "Connected to audio service."
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Audio service unavailable: %s"
+msgstr ""
+
+#: progs/mixer.c
+msgid "[DEFAULT]"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Inputs"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Outputs"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Playback"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Profiles"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Recording"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid " Audio service unavailable (%s) — press r to reconnect"
+msgstr ""
+
+#: progs/mixer.c
+msgid " Audio service unavailable — press r to reconnect"
+msgstr ""
+
+#: progs/mixer.c
+msgid "[MUTE]"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid " Default out: %s%s   Default in: %s%s"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Input Device"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Output Device"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Playback Stream"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Recording Stream"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Active Profile"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Input"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Output"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Volume"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Level"
+msgstr ""
+
+#: progs/mixer.c
+msgid "No input devices found."
+msgstr ""
+
+#: progs/mixer.c
+msgid "No output devices found."
+msgstr ""
+
+#: progs/mixer.c
+msgid "No active playback streams."
+msgstr ""
+
+#: progs/mixer.c
+msgid "No active recording streams."
+msgstr ""
+
+#: progs/mixer.c
+msgid "No audio devices found."
+msgstr ""
+
+#: progs/mixer.c
+msgid "Audio service is not connected. Press r to reconnect."
+msgstr ""
+
+#: progs/mixer.c
+msgid "Off / unknown"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "(%d profiles)"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Default"
+msgstr ""
+
+#: progs/mixer.c
+msgid " (0% — press Right)"
+msgstr ""
+
+#: progs/mixer.c
+msgid " (muted — press m)"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Testing Left channel on %s  [L █████] [R ·····]%s"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Testing Right channel on %s  [L ·····] [R █████]%s"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Testing speakers on %s  [L ·····] [R ·····]%s"
+msgstr ""
+
+#: progs/mixer.c
+#, c-format
+msgid "Listening to %s  [%s]  (press t or Esc to stop)"
+msgstr ""
+
+#: progs/mixer.c
+msgid "microphone"
+msgstr ""
+
+#: progs/mixer.c
+msgid "r: reconnect"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Enter: default"
+msgstr ""
+
+#: progs/mixer.c
+msgid "m: mute"
+msgstr ""
+
+#: progs/mixer.c
+msgid "t: stop test"
+msgstr ""
+
+#: progs/mixer.c
+msgid "t: test L/R"
+msgstr ""
+
+#: progs/mixer.c
+msgid "t: mic check"
+msgstr ""
+
+#: progs/mixer.c
+msgid "t: stop check"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Enter: route"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Enter: profile"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Tab: section  Left/Right: profile  Ctrl+Q: quit"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Tab: section  Left/Right: volume  Ctrl+Q: quit"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Mixer keys"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Stopped."
+msgstr ""
+
+#: progs/mixer.c
+msgid "output stream did not connect in time"
+msgstr ""
+
+#: progs/mixer.c
+msgid "mixer"
 msgstr ""
 
 #: progs/overview.c
@@ -15786,17 +16163,17 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Could not change the repositories; see %s."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
 msgid "Some mirror lists were not ranked; see %s."
 msgstr ""
 
 #: progs/settings.c
 #, c-format
 msgid "Package keyring rebuild failed; see %s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not change the repositories; see %s."
 msgstr ""
 
 #: progs/settings.c
@@ -17507,12 +17884,11 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "ranking: %s"
+msgid "rebuilding: %s"
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "rebuilding: %s"
+msgid "not verified here yet"
 msgstr ""
 
 #: progs/settings.c
@@ -17521,11 +17897,12 @@ msgid "verified %s"
 msgstr ""
 
 #: progs/settings.c
-msgid "not verified here yet"
+msgid "(Enter: rebuild & verify)"
 msgstr ""
 
 #: progs/settings.c
-msgid "(Enter: rebuild & verify)"
+#, c-format
+msgid "ranking: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -18275,11 +18652,11 @@ msgid "Rebuilding LOCachy with the selected CPU optimization in background..."
 msgstr ""
 
 #: progs/settings.c
-msgid "Rebuilding and verifying the package keyring..."
+msgid "Ranking the mirrors (reflector, rate-mirrors)..."
 msgstr ""
 
 #: progs/settings.c
-msgid "Ranking the mirrors (reflector, rate-mirrors)..."
+msgid "Rebuilding and verifying the package keyring..."
 msgstr ""
 
 #: progs/settings.c

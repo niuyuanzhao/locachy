@@ -23,7 +23,7 @@ view、edit、archive、packages、firmware、files、settings、混音器、blu
 | files     | 无（主目录），或文件夹的绝对路径                       | `/usr/local/bin/files [FOLDER]` |
 | packages  | 无                                                  | `/usr/local/bin/packages` |
 | firmware  | 无                                                  | `/usr/local/bin/firmware` |
-| mixer     | 无                                                  | `/usr/local/bin/term /usr/bin/wiremix` |
+| mixer     | 无                                                  | `/usr/local/bin/mixer` |
 | bluetooth | 无                                                  | `/usr/local/bin/term /usr/bin/bluetui` |
 | network   | 无                                                  | `/usr/local/bin/term /usr/bin/nmtui` |
 | term      | 无                                                  | `/usr/local/bin/term /usr/local/lib/locachy/user-shell` |
@@ -55,7 +55,8 @@ settings、packages、firmware、混音器、bluetooth 和 network 各只有一�
 - edit 与 Ctrl+Q 一样退出；有未保存的修改时先询问保存还是放弃，询问期间窗口保持打开。
 - archive 与 Ctrl+Q 一样退出；有进行中的解压/压缩任务时先确认是否取消。
 - settings、packages 和 firmware 与 Ctrl+Q 一样退出，即使它们的软件包、固件或启动镜像任务正在运行或排队：这些是系统任务（`locachy-jobs`，见 [JOBS.zh.md](JOBS.zh.md)），在窗口之外运行，窗口关闭后继续进行；home 列出它们，再次打开时会重新跟进。
-- 混音器（`term`）像终端关闭时一样向其程序的进程组发送 SIGHUP（挂断），然后结束。
+- mixer 与 Ctrl+Q 一样退出（如有进行中的声道测试或麦克风检测会先停止），详见 [AUDIO.zh.md](AUDIO.zh.md)。
+- bluetooth、network 和 term（`term`）像终端关闭时一样向其程序的进程组发送 SIGHUP（挂断），然后结束。
 
 程序结束后，进程 1 结束它在 cgroup 中留下的一切（`cgroup.kill`）并忘掉它。home 像管理容器一样停止、冻结、恢复窗口：冻结经过剪贴板服务，后者与容器一样对 cgroup 设闸；停止会先解冻、保存剪贴板、向 cgroup 中的进程发 SIGTERM，最后 `cgroup.kill`。home 的停止仍是强制的；它不会波及窗口请求的系统任务，冻结窗口也不会冻结它们：这些任务在 locachy-jobs 下各自的 cgroup 中运行。files 是会清理的例外：复制中收到 SIGTERM 时，它先删除未完成的副本（见下文）。
 

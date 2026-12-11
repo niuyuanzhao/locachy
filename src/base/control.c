@@ -414,7 +414,7 @@ int open_in_home(const char *with, const char *target)
         if (prog && strncmp(prog, "program:", 8) == 0) prog += 8;
         if (prog && (!strcmp(prog, "view") || !strcmp(prog, "edit") || !strcmp(prog, "archive") ||
                      !strcmp(prog, "files") || !strcmp(prog, "term") || !strcmp(prog, "settings") ||
-                     !strcmp(prog, "packages") || !strcmp(prog, "firmware"))) {
+                     !strcmp(prog, "packages") || !strcmp(prog, "firmware") || !strcmp(prog, "mixer"))) {
             pid_t pid = fork();
             if (pid == 0) {
                 setsid();

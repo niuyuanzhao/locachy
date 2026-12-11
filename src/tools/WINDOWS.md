@@ -41,7 +41,7 @@ a files window, instead of switching to home.
 | files     | none (home), or an absolute path of a folder        | `/usr/local/bin/files [FOLDER]` |
 | packages  | none                                                | `/usr/local/bin/packages` |
 | firmware  | none                                                | `/usr/local/bin/firmware` |
-| mixer     | none                                                | `/usr/local/bin/term /usr/bin/wiremix` |
+| mixer     | none                                                | `/usr/local/bin/mixer` |
 | bluetooth | none                                                | `/usr/local/bin/term /usr/bin/bluetui` |
 | network   | none                                                | `/usr/local/bin/term /usr/bin/nmtui` |
 | term      | none                                                | `/usr/local/bin/term /usr/local/lib/locachy/user-shell` |
@@ -108,8 +108,9 @@ Closing the window (its close button, Alt+F4) reaches the program as
   run or wait: those are system jobs (`locachy-jobs`,
   [JOBS.md](JOBS.md)), run apart from the window, which go on without it;
   home lists them, and the programs follow them again when reopened.
-- the mixer (`term`) hangs up its program's process group (SIGHUP), as a
-  terminal does when it closes, and ends.
+- mixer leaves as Ctrl+Q does (stopping any active speaker test or microphone check first); see [AUDIO.md](AUDIO.md).
+- bluetooth, network and term (`term`) hang up their program's process group (SIGHUP), as a
+  terminal does when it closes, and end.
 
 When the program has ended, process 1 ends whatever it left in its cgroup
 (`cgroup.kill`) and forgets it. Home stops, freezes and resumes a window as

@@ -14,9 +14,6 @@
 #ifndef APP_NATIVE_DIR
 #define APP_NATIVE_DIR "/usr/local/bin"
 #endif
-#ifndef APP_MIXER_COMMAND
-#define APP_MIXER_COMMAND "/usr/bin/wiremix"
-#endif
 #ifndef APP_BLUETOOTH_COMMAND
 #define APP_BLUETOOTH_COMMAND "/usr/bin/bluetui"
 #endif
@@ -35,7 +32,7 @@ static const struct base_native_program native_programs[] = {
     { "settings", N_("Settings"), APP_NATIVE_DIR "/settings", NULL, 1, BASE_NATIVE_PAGE, 0, 0 },
     { "packages", N_("Packages"), APP_NATIVE_DIR "/packages", NULL, 1, BASE_NATIVE_NONE, 0, 0 },
     { "firmware", N_("Firmware"), APP_NATIVE_DIR "/firmware", NULL, 1, BASE_NATIVE_NONE, 0, 0 },
-    { "mixer", N_("Mixer"), APP_NATIVE_DIR "/term", APP_MIXER_COMMAND, 1, BASE_NATIVE_NONE, 0, 0 },
+    { "mixer", N_("Mixer"), APP_NATIVE_DIR "/mixer", NULL, 1, BASE_NATIVE_NONE, 0, 0 },
     { "bluetooth", N_("Bluetooth"), APP_NATIVE_DIR "/term", APP_BLUETOOTH_COMMAND, 1, BASE_NATIVE_NONE, 0, 0 },
     { "network", N_("Network"), APP_NATIVE_DIR "/term", APP_NETWORK_COMMAND, 1, BASE_NATIVE_NONE, 0, 0 },
     { "term", N_("Terminal"), APP_NATIVE_DIR "/term", APP_TERM_COMMAND, 0, BASE_NATIVE_NONE, 0, 0 },

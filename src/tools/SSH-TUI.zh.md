@@ -2,7 +2,7 @@
 
 [English](SSH-TUI.md)
 
-基础库中会打开屏幕的程序（`settings`、`packages`、`firmware`、`files`、`archive`、`note`、`home`，以及构建时包含的 `view` 和 `edit`）可以改为直接画在终端会话里。这样即使物理显示正被扩展显示（`extdisplay`）占用，操作者仍能通过 SSH 维护机器。后端实现位于 `base/tty-backend.c`。进程 1（initramfs 中的静态 musl 初始化程序）以不含 `CONFIG_TTY` 的方式构建，其中没有这部分代码。
+基础库中会打开屏幕的程序（`settings`、`packages`、`firmware`、`files`、`archive`、`note`、`home`，以及构建时包含的 `view`、`edit` 和 `mixer`）可以改为直接画在终端会话里。这样即使物理显示正被扩展显示（`extdisplay`）占用，操作者仍能通过 SSH 维护机器。后端实现位于 `base/tty-backend.c`。进程 1（initramfs 中的静态 musl 初始化程序）以不含 `CONFIG_TTY` 的方式构建，其中没有这部分代码。
 
 ## 何时使用终端后端
 
