@@ -55,6 +55,7 @@ _DEVICE_VARIANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _DEVICE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DEVICE_PATCH_RE = re.compile(r"^0x[0-9a-fA-F]+:[0-9a-fA-F]{2}->[0-9a-fA-F]{2}$")
 _DEVICE_CLAUSE_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_DEVICE_HW_ID_RE = re.compile(r"^[A-Za-z0-9._:/+-]{1,64}$")
 
 FWUPD_NOTHING_TO_DO = 9
 NET_ACTIONS = ("refresh", "update", "install-release")
@@ -797,8 +798,15 @@ def _load_device_pkg(pkg: str) -> dict:
         for var in variants:
             if var != "stock" and raw.get(f"sha256_{var}", "").strip():
                 raise ValueError(f"sha256_{var} cannot be combined with stocks; use sha256_{var}_<rev>")
+            if raw.get(f"hw_id_{var}", "").strip():
+                raise ValueError(f"hw_id_{var} cannot be combined with stocks; use hw_id_{var}_<rev>")
     else:
         stock_ids = ["default"]
+
+    hw_id_recovery = frozenset(raw.get("hw_id_recovery", "").split())
+    for rid in hw_id_recovery:
+        if not _DEVICE_HW_ID_RE.fullmatch(rid):
+            raise ValueError(f"invalid hw_id_recovery token: {rid!r}")
 
     stocks: dict[str, dict] = {}
     stocks_by_sha: dict[str, dict] = {}
@@ -829,6 +837,7 @@ def _load_device_pkg(pkg: str) -> dict:
             rev_label = raw.get("stock_label", "").strip()
 
         rev_variants: dict[str, dict] = {}
+        seen_hw_ids: dict[str, str] = {}
         for var in variants:
             if var == "stock":
                 patches: list[str] = []
@@ -843,7 +852,17 @@ def _load_device_pkg(pkg: str) -> dict:
                 expected_sha = raw.get(skey, "").strip()
                 if not _DEVICE_SHA256_RE.fullmatch(expected_sha):
                     raise ValueError(f"invalid or missing {skey}")
-            rev_variants[var] = {"patches": patches, "sha256": expected_sha}
+            hkey = f"hw_id_{var}_{rev}" if multi_stocks else f"hw_id_{var}"
+            hw_id = raw.get(hkey, "").strip()
+            if hw_id:
+                if not _DEVICE_HW_ID_RE.fullmatch(hw_id):
+                    raise ValueError(f"invalid {hkey}: {hw_id!r}")
+                if hw_id in hw_id_recovery:
+                    raise ValueError(f"{hkey} ({hw_id!r}) collides with hw_id_recovery")
+                if hw_id in seen_hw_ids:
+                    raise ValueError(f"duplicate hardware ID {hw_id!r} for {var} and {seen_hw_ids[hw_id]} in {rev}")
+                seen_hw_ids[hw_id] = var
+            rev_variants[var] = {"patches": patches, "sha256": expected_sha, "hw_id": hw_id}
 
         entry = {
             "id": rev,
@@ -866,6 +885,7 @@ def _load_device_pkg(pkg: str) -> dict:
         "variant_meta": variant_meta,
         "stocks": stocks,
         "stocks_by_sha": stocks_by_sha,
+        "hw_id_recovery": hw_id_recovery,
     }
 
 
@@ -894,6 +914,112 @@ def _device_recommended(meta: dict, rc: dict[str, str]) -> str:
 
 def _device_stock_path(pkg: str) -> Path:
     return Path(DEVICE_FW_STATE_DIR) / pkg / "stock.bin"
+
+
+def _ensure_device_state_dir(pkg: str) -> Path:
+    state_root = Path(DEVICE_FW_STATE_DIR)
+    for dpath, label, mkparent in (
+        (state_root, "state root", True),
+        (state_root / pkg, "state directory", False),
+    ):
+        if os.path.lexists(dpath):
+            st_dir = os.lstat(dpath)
+            if not stat.S_ISDIR(st_dir.st_mode) or stat.S_ISLNK(st_dir.st_mode):
+                raise RuntimeError(f"{label} is not a directory: {dpath}")
+            if st_dir.st_uid not in DEVICE_FW_TRUST_OWNERS:
+                raise RuntimeError(f"{label} owned by untrusted uid {st_dir.st_uid}: {dpath}")
+            os.chmod(dpath, 0o700)
+        else:
+            if mkparent:
+                dpath.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            os.mkdir(dpath, 0o700)
+            os.chmod(dpath, 0o700)
+    return state_root / pkg
+
+
+def _device_last_check(pkg: str) -> tuple[str, str]:
+    state_root = Path(DEVICE_FW_STATE_DIR)
+    pkg_dir = state_root / pkg
+    for dpath, dlabel in ((state_root, f"state root {state_root}"), (pkg_dir, f"state directory {pkg_dir}")):
+        if not os.path.lexists(dpath):
+            return "", ""
+        try:
+            _check_trusted_path(dpath, want_dir=True, label=dlabel)
+        except ValueError:
+            return "", ""
+    path = pkg_dir / "last-check.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return "", ""
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in DEVICE_FW_TRUST_OWNERS or (info.st_mode & 0o077):
+            return "", ""
+        if info.st_size <= 0 or info.st_size > 4096:
+            return "", ""
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = json.loads(fh.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            return "", ""
+        hw_id = str(data.get("hw_id", "")).strip()
+        checked_at = str(data.get("checked_at", "")).strip()
+        return (hw_id, checked_at) if _DEVICE_HW_ID_RE.fullmatch(hw_id) else ("", "")
+    except (OSError, ValueError, UnicodeDecodeError):
+        return "", ""
+    finally:
+        os.close(fd)
+
+
+def _describe_device_hw_id(meta: dict, hw_id: str, matched: dict | None) -> tuple[str, str]:
+    """Classify a live hardware ID -> (kind, text) where kind is 'variant', 'recovery', 'unknown', or 'raw'."""
+    if not hw_id:
+        return "", ""
+    if hw_id in meta["hw_id_recovery"]:
+        return "recovery", f"recovery mode (HW ID {hw_id}); flash 'stock' to recover"
+    scope = [matched] if matched is not None else list(meta["stocks"].values())
+    hits = [
+        (s["label"] or s["id"], var)
+        for s in scope
+        for var, vspec in s["variants"].items()
+        if vspec["hw_id"] == hw_id
+    ]
+    any_declared = any(vspec["hw_id"] for s in scope for vspec in s["variants"].values())
+    if hits:
+        uniq_vars = list(dict.fromkeys(var for _, var in hits))
+        if len(uniq_vars) == 1:
+            return "variant", f"running {uniq_vars[0]} (HW ID {hw_id})"
+        return "variant", f"running {'/'.join(uniq_vars)} (HW ID {hw_id})"
+    if any_declared:
+        return "unknown", f"WARNING unknown HW ID {hw_id} (does not match declared variants)"
+    return "raw", f"HW ID {hw_id}"
+
+
+def _probe_device_hw(meta: dict, *, record: bool = True) -> tuple[int, str]:
+    p = subprocess.run(
+        [sys.executable, "-I", str(meta["flasher"]), "--check"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if p.stdout:
+        sys.stdout.write(p.stdout)
+        sys.stdout.flush()
+    if p.stderr:
+        sys.stderr.write(p.stderr)
+        sys.stderr.flush()
+    hw_id = ""
+    for line in p.stdout.splitlines():
+        if line.startswith("HW_ID\t"):
+            cand = line.split("\t", 1)[1].strip()
+            if _DEVICE_HW_ID_RE.fullmatch(cand):
+                hw_id = cand
+    if p.returncode == 0 and hw_id and record:
+        pkg_dir = _ensure_device_state_dir(meta["pkg"])
+        payload = json.dumps(
+            {"hw_id": hw_id, "checked_at": time.strftime("%Y-%m-%d %H:%M")},
+            sort_keys=True,
+        ).encode("utf-8") + b"\n"
+        locachy_config.atomic_write_bytes(pkg_dir / "last-check.json", payload, mode=0o600, parent_nofollow=True)
+    return p.returncode, hw_id
 
 
 def _device_stock_state(meta: dict) -> tuple[str, str, dict | None]:
@@ -966,28 +1092,34 @@ def cmd_device_list(_args):
             print("\t".join(lsys.clean_tsv(x) for x in (pkg, "-", "-", "-", "invalid", str(exc))))
             continue
         state, reason, matched = _device_stock_state(meta)
+        parts: list[str] = []
         if state == "ready" and matched is not None:
-            note = (
+            parts.append(
                 f"Stock {matched['label']} verified (SHA-256 {matched['sha256']})"
                 if matched["label"]
                 else f"Stock verified (SHA-256 {matched['sha256']})"
             )
         elif reason:
-            note = reason
+            parts.append(reason)
         elif meta["source_note"]:
-            note = meta["source_note"]
+            parts.append(meta["source_note"])
         elif len(meta["stocks"]) > 1:
             revs = ", ".join(s["label"] or s["id"] for s in meta["stocks"].values())
-            note = f"Supported stock revisions: {revs}"
-        else:
-            note = ""
+            parts.append(f"Supported stock revisions: {revs}")
+        last_hw, checked_at = _device_last_check(pkg)
+        if last_hw:
+            _kind, desc = _describe_device_hw_id(meta, last_hw, matched)
+            stamp = f" ({checked_at})" if checked_at else ""
+            parts.append(f"Last check{stamp}: {desc}")
+        elif any(vspec["hw_id"] for s in meta["stocks"].values() for vspec in s["variants"].values()):
+            parts.append("Live device version not checked yet (press c)")
         print("\t".join(lsys.clean_tsv(x) for x in (
             pkg,
             meta["description"],
             _device_recommended(meta, rc),
             ";".join(meta["variants"]),
             state,
-            note,
+            "; ".join(parts),
         )))
     return 0
 
@@ -1049,29 +1181,7 @@ def _run_device_import(args):
     if rc != 0:
         print(f"fw-device-import: flasher --dry-run rejected image (exit {rc})", file=sys.stderr)
         return rc
-    state_root = Path(DEVICE_FW_STATE_DIR)
-    if os.path.lexists(state_root):
-        st_root = os.lstat(state_root)
-        if not stat.S_ISDIR(st_root.st_mode) or stat.S_ISLNK(st_root.st_mode):
-            raise RuntimeError(f"state root is not a directory: {state_root}")
-        if st_root.st_uid not in DEVICE_FW_TRUST_OWNERS:
-            raise RuntimeError(f"state root owned by untrusted uid {st_root.st_uid}: {state_root}")
-        os.chmod(state_root, 0o700)
-    else:
-        state_root.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        os.mkdir(state_root, 0o700)
-        os.chmod(state_root, 0o700)
-    pkg_state_dir = state_root / meta["pkg"]
-    if os.path.lexists(pkg_state_dir):
-        st_dir = os.lstat(pkg_state_dir)
-        if not stat.S_ISDIR(st_dir.st_mode) or stat.S_ISLNK(st_dir.st_mode):
-            raise RuntimeError(f"state path is not a directory: {pkg_state_dir}")
-        if st_dir.st_uid not in DEVICE_FW_TRUST_OWNERS:
-            raise RuntimeError(f"state directory owned by untrusted uid {st_dir.st_uid}: {pkg_state_dir}")
-        os.chmod(pkg_state_dir, 0o700)
-    else:
-        os.mkdir(pkg_state_dir, 0o700)
-        os.chmod(pkg_state_dir, 0o700)
+    pkg_state_dir = _ensure_device_state_dir(meta["pkg"])
     dest = pkg_state_dir / "stock.bin"
     locachy_config.atomic_write_bytes(dest, snap.read_bytes(), mode=0o600, parent_nofollow=True)
     rev_tag = f" ({matched['label']})" if matched["label"] else ""
@@ -1086,7 +1196,15 @@ def cmd_device_import(args):
 
 def _run_device_check(args):
     _rc, meta = _require_declared_pkg(args.pkg)
-    return subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--check"], timeout=30)
+    rc, hw_id = _probe_device_hw(meta, record=True)
+    if rc == 0 and hw_id:
+        _state, _reason, matched = _device_stock_state(meta)
+        kind, desc = _describe_device_hw_id(meta, hw_id, matched)
+        if kind == "unknown":
+            print(f"Live device check: {desc}", file=sys.stderr, flush=True)
+        elif desc:
+            print(f"Live device check: {desc}", flush=True)
+    return rc
 
 
 def cmd_device_check(args):
@@ -1111,6 +1229,30 @@ def _run_device_flash(args):
               file=sys.stderr)
         return 1
     vspec = matched["variants"][args.variant]
+    expected_hw_ids = {v: spec["hw_id"] for v, spec in matched["variants"].items() if spec["hw_id"]}
+    if expected_hw_ids:
+        chk_rc, live_id = _probe_device_hw(meta, record=True)
+        if chk_rc != 0 or not live_id:
+            print(
+                f"fw-device-flash: pre-flash hardware version check failed (exit {chk_rc}, HW_ID={live_id!r}); "
+                "refusing to flash.",
+                file=sys.stderr,
+            )
+            return chk_rc or 1
+        allowed = set(expected_hw_ids.values())
+        if args.variant == "stock":
+            allowed |= meta["hw_id_recovery"]
+        if live_id not in allowed:
+            rev_name = matched["label"] or matched["id"]
+            print(
+                f"fw-device-flash: live hardware ID {live_id!r} does not match expected IDs "
+                f"({', '.join(sorted(allowed))}) for {meta['pkg']} ({rev_name}); refusing to flash.",
+                file=sys.stderr,
+            )
+            return 1
+        _kind, desc = _describe_device_hw_id(meta, live_id, matched)
+        print(f"Pre-flash hardware check: {desc} [OK]", flush=True)
+
     stock_path = _device_stock_path(meta["pkg"])
     Path(SNAPSHOT_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(SNAPSHOT_DIR, 0o700)
@@ -1131,7 +1273,21 @@ def _run_device_flash(args):
             return 1
         rev_tag = f" [{matched['label']}]" if matched["label"] else ""
         print(f"Verified staged {meta['pkg']}:{args.variant}{rev_tag} (SHA-256 {actual_sha}); flashing...", flush=True)
-        return subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--flash", str(staged)])
+        flash_rc = subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--flash", str(staged)])
+        if flash_rc != 0:
+            return flash_rc
+        if vspec["hw_id"]:
+            post_rc, post_id = _probe_device_hw(meta, record=True)
+            if post_rc != 0 or post_id != vspec["hw_id"]:
+                print(
+                    f"fw-device-flash: post-flash hardware ID {post_id!r} does not match expected "
+                    f"{vspec['hw_id']!r} for {args.variant} (check exit {post_rc}).",
+                    file=sys.stderr,
+                )
+                return post_rc or 1
+            print(f"Post-flash hardware check: PASS — live hardware reports HW ID {post_id} ({args.variant}).",
+                  flush=True)
+        return 0
     finally:
         shutil.rmtree(tdir, ignore_errors=True)
 

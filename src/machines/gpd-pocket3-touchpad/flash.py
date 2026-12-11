@@ -57,6 +57,7 @@ OUTER_TRAILER_OFF = 0x6000
 OUTER_CSUM_OFF = 0x6014
 
 _PATCH_RE = re.compile(r"^0x([0-9a-fA-F]+):([0-9a-fA-F]{2})->([0-9a-fA-F]{2})$")
+_VERSION_STR_RE = re.compile(r"^([A-Za-z0-9._-]{3,60})-([0-9]{2})$")
 
 # Linux asm-generic/ioctl.h constants
 _IOC_NRBITS = 8
@@ -559,6 +560,41 @@ def print_device_summary(match: HidrawMatch) -> None:
         print(f"  Feature 0x{rid:02x}:    {plen}-byte payload (total {plen + 1} bytes), UsagePage {{{pages_str}}}")
 
 
+def parse_version_report(raw: bytes) -> tuple[str, str]:
+    """Parse SH68F83 GetFeature(0x06) 23-byte version string -> (full_version, touchpad_id)."""
+    if not raw:
+        raise ValueError("Empty version report from device")
+    payload = raw[1:] if raw[0] == REPORT_ID_DATA else raw
+    head = payload.split(b"\x00", 1)[0]
+    try:
+        text = head.decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Non-ASCII version report from device: {head[:32].hex()}") from exc
+    m = _VERSION_STR_RE.fullmatch(text)
+    if not m:
+        raise ValueError(f"Unexpected bridge/touchpad version string: {text!r}")
+    return text, m.group(2)
+
+
+def query_version(match: HidrawMatch) -> tuple[str, str]:
+    """Query live SH68F83 + CST6132 version in normal mode (05 A3 -> GetFeature 0x06; zero flash writes)."""
+    fd = os.open(match.path, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        cmd_ver = bytes((0x05, 0xA3, 0x00, 0x00, 0x00, 0x00))
+        last = ("", "")
+        for attempt in range(3):
+            set_feature(fd, cmd_ver)
+            time.sleep(0.050)
+            raw = get_feature(fd, REPORT_ID_DATA, 1 + REPORT_LEN_DATA_PAYLOAD)
+            last = parse_version_report(raw)
+            if last[1] != "00" or attempt == 2:
+                return last
+            time.sleep(0.100)
+        return last
+    finally:
+        os.close(fd)
+
+
 def run_dry_run(fw: FirmwareInfo) -> None:
     print("=== DRY RUN (no /dev/hidraw* opened) ===")
     print_firmware_summary(fw)
@@ -640,6 +676,7 @@ def run_flash(match: HidrawMatch, fw: FirmwareInfo) -> None:
         time.sleep(0.050)
         resp = poll_status(fd, 0x00, poll_sleep_s=0.020, max_polls=100)
         print(f"      Reboot ACK: {resp.hex()}", flush=True)
+        time.sleep(0.350)
         print("Flash complete: PASS", flush=True)
     finally:
         os.close(fd)
@@ -713,9 +750,13 @@ def main(argv: list[str]) -> int:
         run_flash(match, fw)
         return 0
 
-    # Default: --check (read-only)
+    # Default: --check (read-only probe + normal-mode live version query)
     match = discover_device(args.device)
     print_device_summary(match)
+    ver, tp_id = query_version(match)
+    print(f"Bridge version:    {ver}")
+    print(f"Touchpad FW ID:    {tp_id}")
+    print(f"HW_ID\t{tp_id}")
     print()
     print("Read-only check: PASS")
     return 0

@@ -1298,13 +1298,197 @@ print(json.dumps({"Error": {"Domain": "FwupdError", "Code": 9, "Message": "No re
                 with self.assertRaises(ValueError, msg=bad_label):
                     fw._load_device_pkg("demo-multi")
 
-        # 6) Real tracked machine firmware manifest parses cleanly with named stock revision
+        # 6) Real tracked machine firmware manifest parses cleanly with named stock revision and live HW IDs
         with mock.patch.object(fw, "MACHINES_DIR", str(SOURCE / "machines")), \
                 mock.patch.object(fw, "DEVICE_FW_TRUST_OWNERS", frozenset({0, os.getuid(), (SOURCE / "machines/gpd-pocket3-touchpad").stat().st_uid})):
             real_meta = fw._load_device_pkg("gpd-pocket3-touchpad")
         self.assertIn("a305a108", real_meta["stocks"])
         self.assertEqual(real_meta["stocks"]["a305a108"]["label"], "A305A108")
-        self.assertEqual(real_meta["stocks"]["a305a108"]["variants"]["notap"]["patches"], ["0x14d5:d1->e0"])
+        self.assertEqual(
+            real_meta["stocks"]["a305a108"]["variants"]["notap"]["patches"],
+            ["0x14d5:d1->e0", "0x0e9c:12->92"],
+        )
+        self.assertEqual(real_meta["stocks"]["a305a108"]["variants"]["stock"]["hw_id"], "12")
+        self.assertEqual(real_meta["stocks"]["a305a108"]["variants"]["notap"]["hw_id"], "92")
+        self.assertEqual(real_meta["hw_id_recovery"], frozenset({"00"}))
+
+    def test_device_live_hw_id_check_pre_post_guards_and_version_parser(self):
+        flash_mod = self._load_cst6132_flash_module()
+
+        # 1) flash.py parse_version_report handles both report-ID-prefixed and raw 23-byte responses
+        self.assertEqual(
+            flash_mod.parse_version_report(b"SFD-CPD-WIN-US-H1-07-12\x00" + b"\x00" * 100),
+            ("SFD-CPD-WIN-US-H1-07-12", "12"),
+        )
+        self.assertEqual(
+            flash_mod.parse_version_report(bytes([0x06]) + b"SFD-CPD-WIN-JP-H1-08-92\x00"),
+            ("SFD-CPD-WIN-JP-H1-08-92", "92"),
+        )
+        self.assertEqual(
+            flash_mod.parse_version_report(b"SFD-CPD-WIN-US-H1-07-00\x00"),
+            ("SFD-CPD-WIN-US-H1-07-00", "00"),
+        )
+        for bad in (b"", b"\x00\x00", b"\xff\xfe", b"badformat"):
+            with self.assertRaises(ValueError):
+                flash_mod.parse_version_report(bad)
+
+        # 2) 2-byte tagged patch (0x14d5:d1->e0 + 0x0e9c:12->92) builds and validates cleanly
+        dec = bytearray(flash_mod.decode_hyn(self._make_synthetic_cst6132_image(flash_mod)[:flash_mod.PAYLOAD_SIZE]))
+        dec[0x0E9C] = 0x12
+        dec[0x0E9D] = 0x21
+        import struct
+        struct.pack_into("<I", dec, flash_mod.INNER_CSUM_OFF, flash_mod.sum_u32_le(bytes(dec[:flash_mod.INNER_CSUM_OFF])))
+        raw_stock = bytearray(flash_mod.EXPECTED_SIZE)
+        raw_stock[:flash_mod.PAYLOAD_SIZE] = flash_mod.encode_hyn(bytes(dec))
+        raw_stock[flash_mod.OUTER_TRAILER_OFF:flash_mod.OUTER_CSUM_OFF] = dec[flash_mod.TRAILER_OFF:flash_mod.PAYLOAD_SIZE]
+        struct.pack_into("<I", raw_stock, flash_mod.OUTER_CSUM_OFF, flash_mod.sum_u32_le(bytes(raw_stock[:flash_mod.OUTER_CSUM_OFF])))
+        stock_bytes = bytes(raw_stock)
+        notap_bytes = flash_mod.apply_patches(stock_bytes, ["0x14d5:d1->e0", "0x0e9c:12->92"])
+        notap_dec = flash_mod.decode_hyn(notap_bytes[:flash_mod.PAYLOAD_SIZE])
+        self.assertEqual((notap_dec[0x14D5], notap_dec[0x0E9C]), (0xE0, 0x92))
+
+        stock_sha = hashlib.sha256(stock_bytes).hexdigest()
+        notap_sha = hashlib.sha256(notap_bytes).hexdigest()
+
+        # 3) Stateful fake flasher backed by a live_hw_id file simulating real device version before/after flash
+        live_file = self.root / "live-hw-id.txt"
+        live_file.write_text("12", encoding="utf-8")
+        post_override = self.root / "post-hw-id.txt"
+        flash_calls = self.root / "hw-flash-calls.log"
+        fx = self._setup_device_fw_fixture(
+            pkg="demo-hwid",
+            touch_clicks="pointing",
+            flasher_body=(
+                "import pathlib, sys\n"
+                f"live = pathlib.Path({str(live_file)!r})\n"
+                f"post = pathlib.Path({str(post_override)!r})\n"
+                f"log = pathlib.Path({str(flash_calls)!r})\n"
+                f"sys.path.insert(0, {str(SOURCE / 'machines/gpd-pocket3-touchpad')!r})\n"
+                "import flash as real_flash\n"
+                "args = sys.argv[1:]\n"
+                "with log.open('a', encoding='utf-8') as f: f.write(' '.join(args) + '\\n')\n"
+                "if '--check' in args:\n"
+                "    cur = live.read_text(encoding='utf-8').strip()\n"
+                "    print(f'Bridge version:    SFD-CPD-WIN-US-H1-07-{cur}')\n"
+                "    print(f'HW_ID\\t{cur}')\n"
+                "    sys.exit(0)\n"
+                "if '--dry-run' in args:\n"
+                "    real_flash.validate_firmware(pathlib.Path(args[args.index('--dry-run') + 1]))\n"
+                "    sys.exit(0)\n"
+                "if '--prepare' in args:\n"
+                "    idx = args.index('--prepare')\n"
+                "    patches = [args[i + 1] for i in range(len(args)) if args[i] == '--patch']\n"
+                "    real_flash.prepare_firmware(pathlib.Path(args[idx + 1]), pathlib.Path(args[idx + 2]), patches)\n"
+                "    sys.exit(0)\n"
+                "if '--flash' in args:\n"
+                "    img = pathlib.Path(args[args.index('--flash') + 1]).read_bytes()\n"
+                "    if post.exists():\n"
+                "        live.write_text(post.read_text(encoding='utf-8').strip(), encoding='utf-8')\n"
+                "    else:\n"
+                "        d = real_flash.decode_hyn(img[:real_flash.PAYLOAD_SIZE])\n"
+                "        live.write_text(f'{d[0x0e9c]:02x}', encoding='utf-8')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            ),
+        )
+        fx["conf_file"].write_text(
+            'description="HW-ID verified touchpad"\n'
+            'flasher="flash.py"\n'
+            'ac_required="0"\n'
+            'stocks="a305a108"\n'
+            f'stock_size="{len(stock_bytes)}"\n'
+            'stock_label_a305a108="A305A108"\n'
+            f'stock_sha256_a305a108="{stock_sha}"\n'
+            'variants="stock notap"\n'
+            'label_stock="Stock"\n'
+            'label_notap="No-tap"\n'
+            'patch_notap_a305a108="0x14d5:d1->e0 0x0e9c:12->92"\n'
+            f'sha256_notap_a305a108="{notap_sha}"\n'
+            'hw_id_stock_a305a108="12"\n'
+            'hw_id_notap_a305a108="92"\n'
+            'hw_id_recovery="00"\n'
+            'when_notap="touchpad_clicks=pointing"\n'
+            'when_stock="touchpad_clicks=|tap|press"\n',
+            encoding="utf-8",
+        )
+        img = self.root / "hwid-stock.bin"
+        img.write_bytes(stock_bytes)
+
+        with self._patch_device_seams(fx):
+            # Before check: device-list states honestly that live device version has not been checked yet
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            self.assertIn("Live device version not checked yet", buf.getvalue())
+
+            # Import stock, run device-check -> records last-check.json (0600) and reports running stock (12)
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": "demo-hwid", "image": str(img)})()), 0)
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(fw.cmd_device_check(type("A", (), {"pkg": "demo-hwid"})()), 0)
+            self.assertIn("running stock (HW ID 12)", out.getvalue())
+            last_chk = fx["state_dir"] / "demo-hwid" / "last-check.json"
+            self.assertEqual(stat.S_IMODE(last_chk.stat().st_mode), 0o600)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            self.assertIn("running stock (HW ID 12)", buf.getvalue())
+
+            # Flash notap: pre-check sees 12 -> flashes -> post-check sees 92 -> PASS and updates list
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": "demo-hwid", "variant": "notap"})()), 0)
+            self.assertIn("Pre-flash hardware check: running stock (HW ID 12) [OK]", out.getvalue())
+            self.assertIn("Post-flash hardware check: PASS — live hardware reports HW ID 92 (notap)", out.getvalue())
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            self.assertIn("running notap (HW ID 92)", buf.getvalue())
+
+            # Unknown factory batch (HW ID 15): pre-flash gate refuses BEFORE --prepare or --flash
+            live_file.write_text("15", encoding="utf-8")
+            flash_calls.unlink()
+            with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": "demo-hwid", "variant": "notap"})()), 1)
+            self.assertIn("live hardware ID '15' does not match expected IDs", err.getvalue())
+            self.assertNotIn("--prepare", flash_calls.read_text())
+            self.assertNotIn("--flash", flash_calls.read_text())
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            self.assertIn("WARNING unknown HW ID 15", buf.getvalue())
+
+            # Recovery mode (HW ID 00): refuses 'notap' patched variant, ALLOWS 'stock' recovery and verifies post-ID 12
+            live_file.write_text("00", encoding="utf-8")
+            flash_calls.unlink()
+            with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": "demo-hwid", "variant": "notap"})()), 1)
+            self.assertNotIn("--flash", flash_calls.read_text())
+            with mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": "demo-hwid", "variant": "stock"})()), 0)
+            self.assertIn("Post-flash hardware check: PASS — live hardware reports HW ID 12 (stock)", out.getvalue())
+
+            # Post-flash mismatch (chip did not switch to 92 after flashing notap) fails visibly
+            post_override.write_text("12", encoding="utf-8")
+            with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": "demo-hwid", "variant": "notap"})()), 1)
+            self.assertIn("post-flash hardware ID '12' does not match expected '92'", err.getvalue())
+
+            # Manifest validation rejects duplicate hw_id, recovery collision, and mixing bare hw_id with stocks
+            for bad_label, extra_line in (
+                ("dup-hwid", 'hw_id_stock_a305a108="12"\nhw_id_notap_a305a108="12"\n'),
+                ("recovery-collision", 'hw_id_stock_a305a108="00"\nhw_id_notap_a305a108="92"\nhw_id_recovery="00"\n'),
+                ("bare-hwid-with-stocks", 'hw_id_stock="12"\nhw_id_stock_a305a108="12"\nhw_id_notap_a305a108="92"\n'),
+            ):
+                fx["conf_file"].write_text(
+                    'description="x"\nflasher="flash.py"\nstocks="a305a108"\n'
+                    f'stock_sha256_a305a108="{stock_sha}"\nvariants="stock notap"\n'
+                    f'sha256_notap_a305a108="{notap_sha}"\n' + extra_line,
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError, msg=bad_label):
+                    fw._load_device_pkg("demo-hwid")
 
 
 if __name__ == "__main__":

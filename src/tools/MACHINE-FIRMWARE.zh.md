@@ -34,6 +34,8 @@ device_firmware="<pkg> ..."
 | `label_<v>` | 在界面与命令行中显示于变体 `<v>` 旁的简短英文说明。 |
 | `patch_<v>` / `patch_<v>_<rev>` | 生成变体 `<v>` 时应用于原厂镜像的字节补丁，格式为 `0xOFFSET:OLD->NEW`（`stock` 变体禁止设置补丁）。应用前会逐字节核对原厂镜像在对应偏移处的 `OLD` 字节。 |
 | `sha256_<v>` / `sha256_<v>_<rev>` | 变体 `<v>` 生成镜像必须匹配的 64 位小写 SHA-256 摘要（声明 `stocks` 时每个基线均须显式提供）。 |
+| `hw_id_<v>` / `hw_id_<v>_<rev>` | 可选的实时硬件版本标识，对应刷写工具 `--check` 输出的 `HW_ID\t<id>`（同一原厂基线下各变体不可重复）。声明后，`device-flash` 会在刷写前核对实时版本（拒绝未知出厂批次），并在刷写后回读确认目标变体已启动生效。 |
+| `hw_id_recovery` | 可选的空格分隔恢复态硬件标识列表（例如上次刷写中断留下的引导恢复状态）；仅允许在刷回 `stock` 变体时放行。 |
 | `when_<v>` | 可选条件（`KEY=val1|val2`，多键以逗号分隔；空选项匹配未设置或空值），按当前分层生效的 `rc.conf` 求值，用于标示哪一个变体与当前系统设置相匹配。 |
 
 ### `make.sh` 安装规则
@@ -85,8 +87,8 @@ locachy-firmware device-flash <pkg> <variant>
 | 任务种类 | 命令 | 说明 |
 |---|---|---|
 | `fw-device-import` | `locachy-firmware device-import` | 受理时将 `<file>` 复制到 `/run/locachy/jobs/ID.input`（`0600`，属 root）；核对 `stock_size`、`stock_sha256` 并通过 `--dry-run` 校验后，安装到 `/var/lib/locachy/firmware/<pkg>/stock.bin`。 |
-| `fw-device-check` | `locachy-firmware device-check` | 执行固件包的只读设备探测（`--check`），不向闪存写入数据。 |
-| `fw-device-flash` | `locachy-firmware device-flash` | 写入设备前再次校验原厂镜像、补丁、`sha256_<v>` 以及交流电源状态（`ac_required`）。 |
+| `fw-device-check` | `locachy-firmware device-check` | 执行固件包的只读设备探测（`--check`），不向闪存写入数据；若刷写工具输出 `HW_ID\t<id>`，会将结果记录到 `/var/lib/locachy/firmware/<pkg>/last-check.json`（`0600`）并标明当前运行的变体。 |
+| `fw-device-flash` | `locachy-firmware device-flash` | 写入设备前再次校验原厂镜像、实时硬件版本（若声明了 `hw_id_*`）、补丁、`sha256_<v>` 以及交流电源状态（`ac_required`），写入完成后再回读实时硬件版本确认目标变体生效。 |
 
 任务队列机制、镜像副本暂存规则及关机等待行为详见 [JOBS.zh.md](JOBS.zh.md)。
 
@@ -94,9 +96,9 @@ locachy-firmware device-flash <pkg> <variant>
 
 GPD Pocket 3 的内置触摸板向 Linux 上报为标准 USB HID 鼠标而非触摸板，单指轻触由触摸板控制器固件直接转为 `BTN_LEFT`（见 [TOUCHPADS.zh.md](TOUCHPADS.zh.md)）。由于 libinput 无法拦截硬件层合成的轻触事件，若要在保留实体按键的同时关闭轻触点击，需要刷写控制器固件变体。
 
-该机型配置声明 `device_firmware="gpd-pocket3-touchpad"`，`machines/gpd-pocket3-touchpad/firmware.conf` 基于用户导入的原厂镜像定义两个变体：
+该机型配置声明 `device_firmware="gpd-pocket3-touchpad"`，`machines/gpd-pocket3-touchpad/firmware.conf` 基于用户导入的原厂镜像（基线 `a305a108`）定义两个变体：
 
-- **仅指点变体**（`when_<v>` 匹配 `touchpad_clicks=pointing`）：对已校验的原厂镜像应用 1 字节补丁 `0x14d5:d1->e0`，关闭硬件轻触点击，同时保留光标移动与实体按键，并按 `sha256_<v>` 校验生成结果。
-- **原厂恢复变体**（`when_<v>` 匹配 `touchpad_clicks=tap|press`，或 `touchpad_clicks` 未设置/默认值时）：写回未修改的已校验 `stock.bin`，恢复出厂轻触行为。
+- **仅指点变体**（`when_<v>` 匹配 `touchpad_clicks=pointing`）：对已校验的原厂镜像应用 2 字节补丁 `0x14d5:d1->e0 0x0e9c:12->92`——既关闭硬件轻触点击并保留光标移动与实体按键，又将控制器只读 I2C 版本寄存器（`0x1D`）标记为 `92`（`hw_id_notap_a305a108="92"`），使设备探测能实时区分原厂与补丁版，并按 `sha256_<v>_<rev>` 校验生成结果。
+- **原厂恢复变体**（`when_<v>` 匹配 `touchpad_clicks=tap|press`，或 `touchpad_clicks` 未设置/默认值时）：写回未修改的已校验 `stock.bin`（`hw_id_stock_a305a108="12"`），恢复出厂轻触行为；`hw_id_recovery="00"` 允许在上次刷写中断时通过 `stock` 恢复，同时拒绝向未知原厂版本刷入补丁变体。
 
 修改 **设置 → 输入和输出 → 鼠标和触摸板 → 触摸板点击** 只会更新 `/etc/locachy/rc.conf` 中的 `touchpad_clicks`，并在 **firmware → 机型固件** 中反映当前匹配的变体，绝不会自动刷写控制器；需要用户手动打开 `firmware`，核对包名、变体与完整 SHA-256 后再确认执行 `fw-device-flash`。

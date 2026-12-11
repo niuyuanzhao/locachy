@@ -50,6 +50,8 @@ read with a strict `KEY="value"` parser (never sourced as shell):
 | `label_<v>` | Short English label shown next to variant `<v>` in the UI and CLI. |
 | `patch_<v>` / `patch_<v>_<rev>` | Byte-patch specification applied to the stock image to produce variant `<v>`, using `0xOFFSET:OLD->NEW` entries (forbidden for `stock`). Every `OLD` byte is checked against the stock image before patching. |
 | `sha256_<v>` / `sha256_<v>_<rev>` | Required lowercase 64-character SHA-256 digest of the resulting image for variant `<v>` (one explicit digest per supported stock revision when `stocks` is set). |
+| `hw_id_<v>` / `hw_id_<v>_<rev>` | Optional expected live hardware version ID reported by `flasher --check` (`HW_ID\t<id>`) when variant `<v>` is running on the device (must be unique per variant within a stock revision). When declared, `device-flash` verifies the live ID both before flashing (refusing unknown hardware batches) and after flashing (confirming the target variant booted). |
+| `hw_id_recovery` | Optional space-separated live hardware IDs representing a blank/interrupted recovery bootloader state; allowed before flashing only when restoring the `stock` variant. |
 | `when_<v>` | Optional condition (`KEY=val1|val2`, comma-separated for multiple keys; an empty option matches an unset or empty key) evaluated against the active layered `rc.conf` to show which variant matches the current system configuration. |
 
 ### Installation by `make.sh`
@@ -126,8 +128,8 @@ All mutating and hardware-accessing device-firmware actions run through
 | Job kind | Command | Notes |
 |---|---|---|
 | `fw-device-import` | `locachy-firmware device-import` | Spools `<file>` at acceptance into `/run/locachy/jobs/ID.input` (0600, root); verifies `stock_size`, `stock_sha256`, and `--dry-run` before installing `/var/lib/locachy/firmware/<pkg>/stock.bin`. |
-| `fw-device-check` | `locachy-firmware device-check` | Runs the package's read-only device probe (`--check`) without writing flash. |
-| `fw-device-flash` | `locachy-firmware device-flash` | Re-verifies stock, patch, `sha256_<v>`, and AC power (`ac_required`) before writing to the device. |
+| `fw-device-check` | `locachy-firmware device-check` | Runs the package's read-only device probe (`--check`) without writing flash; when the flasher prints `HW_ID\t<id>`, records the verified live ID in `/var/lib/locachy/firmware/<pkg>/last-check.json` (`0600`) and reports which variant is currently running. |
+| `fw-device-flash` | `locachy-firmware device-flash` | Re-verifies stock, live pre-flash `HW_ID` (when `hw_id_*` is declared), patch, `sha256_<v>`, AC power (`ac_required`), writes to the device, and re-checks post-flash `HW_ID` to confirm the target variant booted. |
 
 See [JOBS.md](JOBS.md) for the full job queue specification, spooling rules,
 and shutdown wait behavior.
@@ -142,15 +144,20 @@ keeping the physical mouse buttons requires a controller firmware variant.
 
 The machine profile declares `device_firmware="gpd-pocket3-touchpad"`, and
 `machines/gpd-pocket3-touchpad/firmware.conf` defines two variants built from
-the user-imported stock image:
+the user-imported stock image (revision `a305a108`):
 
 - **Pointing-only variant** (`when_<v>` matches `touchpad_clicks=pointing`):
-  applies the 1-byte patch `0x14d5:d1->e0` to the verified stock image to
-  disable hardware tap-to-click while keeping pointer movement and physical
-  buttons working, verified against its `sha256_<v>`.
+  applies the 2-byte patch `0x14d5:d1->e0 0x0e9c:12->92` to the verified stock
+  image — disabling hardware tap-to-click while keeping pointer movement and
+  physical buttons working, and tagging the controller's read-only I2C version
+  register (`0x1D`) as `92` (`hw_id_notap_a305a108="92"`) so live hardware
+  checks distinguish it unambiguously from stock (`12`), verified against its
+  `sha256_<v>_<rev>`.
 - **Stock recovery variant** (`when_<v>` matches `touchpad_clicks=tap|press`,
   or when `touchpad_clicks` is unset/default): writes back the unmodified
-  verified `stock.bin` to restore factory tap behavior.
+  verified `stock.bin` (`hw_id_stock_a305a108="12"`) to restore factory tap
+  behavior; `hw_id_recovery="00"` allows `stock` recovery if a previous flash
+  was interrupted, while blocking patched variants on unknown factory versions.
 
 Changing **Settings → Input & Output → Mouse & Touchpad → Touchpad Clicks**
 updates `touchpad_clicks` in `/etc/locachy/rc.conf` and changes which variant
