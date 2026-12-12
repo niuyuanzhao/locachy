@@ -955,6 +955,11 @@ int base_audio_sinks(struct base_audio_sink *out, int max)
     for (int i = 0; i < pw_audio.nnodes && n < max; i++) {
         const struct audio_node *s = &pw_audio.nodes[i];
         if (s->kind != AUDIO_NODE_SINK) continue;
+        /* An output whose port is unplugged (an HDMI port without a monitor,
+         * headphones out) is left out, as GNOME's output menu (libgvc) does,
+         * unless it is the current output. */
+        const struct audio_route *r = audio_find_route(&pw_audio, s, NULL);
+        if (r && r->available == 1 && !(def && s->id == def->id)) continue;
         struct base_audio_sink *dst = &out[n++];
         dst->id = s->id;
         base_copy_z(dst->name, sizeof dst->name, s->name);

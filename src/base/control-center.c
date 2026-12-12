@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #endif
 #include <dirent.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,8 +31,7 @@ static void cc_refresh_audio_extra(struct cc_state *cc)
 {
     cc->vol_sink_label[0] = '\0';
     cc->sink_count = 0;
-    if (!cc->have_vol) return;
-    if (base_audio_sinks) {
+    if (cc->have_vol && base_audio_sinks) {
         int ns = base_audio_sinks(cc->audio_sinks, CC_AUDIO_MAX);
         if (ns > 0) {
             cc->sink_count = base_clamp(ns, 0, CC_AUDIO_MAX);
@@ -42,6 +42,7 @@ static void cc_refresh_audio_extra(struct cc_state *cc)
             base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->audio_sinks[def].label);
         }
     }
+    if (cc->sink_count <= 1) cc->sink_open = 0;
 }
 
 static int cc_px(int logical, uint32_t s120)
@@ -204,60 +205,14 @@ static int cc_collect_actions(const struct cc_state *cc, struct cc_btn_item *out
     return n;
 }
 
-static int cc_grid_rows(int count, int cols)
-{
-    return count > 0 ? (count + cols - 1) / cols : 0;
-}
-
 void cc_layout_size(const struct cc_state *cc, uint32_t s120, int max_w_px, int max_h_px,
                     int *out_w_px, int *out_h_px)
 {
-    int pad = cc_px(10, s120);
-    int gap = cc_px(8, s120);
-    int bgap = gap / 2 > 2 ? gap / 2 : 2;
-    int title_h = cc_px(30, s120);
-    int hdr_h = cc_px(24, s120);
-    int slider_h = cc_px(36, s120);
-    int btn_h = cc_px(38, s120);
-    int bt_row_h = cc_px(34, s120);
-
     int w = cc_px(CC_LOGICAL_W, s120);
     if (max_w_px > 0 && w > max_w_px) w = max_w_px;
-
-    int show_vol = (cc->items_mask & CC_ITEM_VOLUME) && cc->have_vol;
-    int show_bri = (cc->items_mask & CC_ITEM_BRIGHTNESS) && cc->have_bri;
-    struct cc_btn_item toggles[6], actions[8];
-    int nt = cc_collect_toggles(cc, toggles, 6);
-    int na = cc_collect_actions(cc, actions, 8);
-    int show_bt_list = (cc->items_mask & CC_ITEM_BT) && cc->bt_count > 0;
-
-    int h = pad + title_h + gap;
-    int sections = 0;
-    if (show_vol) {
-        h += hdr_h + slider_h + gap;
-        if (cc->sink_count > 1) h += cc->sink_count * (bt_row_h + gap / 2);
-        sections++;
-    }
-    if (show_bri) { h += hdr_h + slider_h + gap; sections++; }
-    if (nt > 0) {
-        int rows = cc_grid_rows(nt, 3);
-        h += rows * btn_h + (rows - 1) * bgap + gap;
-        sections++;
-    }
-    if (show_bt_list) {
-        h += hdr_h + cc->bt_count * (bt_row_h + gap / 2) + gap / 2;
-        sections++;
-    }
-    if (na > 0) {
-        int rows = cc_grid_rows(na, 4);
-        h += rows * btn_h + (rows - 1) * bgap + gap;
-        sections++;
-    }
-    if (!sections) h += hdr_h + gap;
-    h += pad - gap; /* replace trailing gap with bottom pad */
-    if (h < pad * 2 + title_h) h = pad * 2 + title_h;
+    struct cc_state dry = *cc; /* painting without pixels measures what is shown */
+    int h = cc_paint(&dry, NULL, w, INT_MAX / 2, w, 0, 0, w, INT_MAX / 2, s120);
     if (max_h_px > 0 && h > max_h_px) h = max_h_px;
-
     if (out_w_px) *out_w_px = w;
     if (out_h_px) *out_h_px = h;
 }
@@ -277,9 +232,11 @@ static int cc_hit_at(const struct cc_state *cc, int px, int py)
     return -1;
 }
 
+/* A button; its label is centred, or with inset > 0 starts that far in from
+ * the left and keeps as much free on the right (a list row, a dropdown). */
 static void cc_draw_btn(uint32_t *px, int bw, int bh, int stride, int ox, int oy,
                         int x0, int y0, int x1, int y1,
-                        const char *label, int active_on, int hovered, const struct panel_font *f)
+                        const char *label, int inset, int active_on, int hovered, const struct panel_font *f)
 {
     uint32_t bg = (hovered || active_on) ? theme_argb(THEME_ACCENT, 0xFF46669Au)
                                          : theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
@@ -296,11 +253,11 @@ static void cc_draw_btn(uint32_t *px, int bw, int bh, int stride, int ox, int oy
     if (!f || !label || !label[0]) return;
     int cw = 0, ch = 0;
     panel_font_size(f, &cw, &ch);
-    char fit[64];
-    int avail = w - 6;
+    char fit[160];
+    int avail = inset > 0 ? w - 2 * inset : w - 6;
     panel_text_fit(fit, sizeof fit, label, avail > 0 ? avail : 0, f);
-    int tw = panel_text_width(fit, f);
-    panel_text(px, bw, bh, stride, ox + x0 + (w - tw) / 2, oy + y0 + (h - ch) / 2, fit, fg, bg, f);
+    int tx = inset > 0 ? inset : (w - panel_text_width(fit, f)) / 2;
+    panel_text(px, bw, bh, stride, ox + x0 + tx, oy + y0 + (h - ch) / 2, fit, fg, bg, f);
 }
 
 static void cc_draw_slider_row(struct cc_state *cc, uint32_t *px, int bw, int bh, int stride,
@@ -313,7 +270,7 @@ static void cc_draw_slider_row(struct cc_state *cc, uint32_t *px, int bw, int bh
     int t0 = m1 + gap, t1 = p0 - gap;
     int idx_m = cc->nhits;
     cc_add_hit(cc, m0, y, m1, y + row_h, minus_k, 0);
-    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, m0, y, m1, y + row_h, "-", 0, cc->hover_idx == idx_m, f);
+    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, m0, y, m1, y + row_h, "-", 0, 0, cc->hover_idx == idx_m, f);
 
     int idx_s = cc->nhits;
     cc_add_hit(cc, t0, y, t1, y + row_h, slider_k, 0);
@@ -339,7 +296,7 @@ static void cc_draw_slider_row(struct cc_state *cc, uint32_t *px, int bw, int bh
 
     int idx_p = cc->nhits;
     cc_add_hit(cc, p0, y, p1, y + row_h, plus_k, 0);
-    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, p0, y, p1, y + row_h, "+", 0, cc->hover_idx == idx_p, f);
+    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, p0, y, p1, y + row_h, "+", 0, 0, cc->hover_idx == idx_p, f);
 }
 
 static int cc_draw_grid(struct cc_state *cc, uint32_t *px, int bw, int bh, int stride,
@@ -348,7 +305,7 @@ static int cc_draw_grid(struct cc_state *cc, uint32_t *px, int bw, int bh, int s
 {
     if (count <= 0) return y;
     int row_w = pw - 2 * pad, bgap = gap / 2 > 2 ? gap / 2 : 2;
-    int rows = cc_grid_rows(count, max_cols);
+    int rows = (count + max_cols - 1) / max_cols;
     int idx = 0;
     for (int r = 0; r < rows; r++) {
         if (y + btn_h > max_y) break;
@@ -361,17 +318,17 @@ static int cc_draw_grid(struct cc_state *cc, uint32_t *px, int bw, int bh, int s
             int hidx = cc->nhits;
             cc_add_hit(cc, bx0, y, bx1, y + btn_h, items[idx].kind, 0);
             if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, bx0, y, bx1, y + btn_h,
-                                items[idx].label, items[idx].on, cc->hover_idx == hidx, f);
+                                items[idx].label, 0, items[idx].on, cc->hover_idx == hidx, f);
         }
         y += btn_h + (r + 1 < rows ? bgap : gap);
     }
     return y;
 }
 
-void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride,
-              int ox, int oy, int panel_w, int panel_h, uint32_t s120)
+int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride,
+             int ox, int oy, int panel_w, int panel_h, uint32_t s120)
 {
-    if (!cc || panel_w <= 0 || panel_h <= 0) return;
+    if (!cc || panel_w <= 0 || panel_h <= 0) return 0;
     int row_px = text_px((s120 > 0 ? s120 : 120) / 120.0);
     const struct panel_font *f = panel_font(row_px, 0);
     const struct panel_font *fb = panel_font(row_px, 1);
@@ -397,11 +354,13 @@ void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int strid
 
     int pad = cc_px(10, s120);
     int gap = cc_px(8, s120);
+    int bgap = gap / 2 > 2 ? gap / 2 : 2;
     int title_h = cc_px(30, s120);
     int hdr_h = cc_px(24, s120);
     int slider_h = cc_px(36, s120);
     int btn_h = cc_px(38, s120);
     int bt_row_h = cc_px(34, s120);
+    int sink_row_h = cc_px(30, s120);
     int y = pad;
     char lbl[96];
 
@@ -415,14 +374,14 @@ void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int strid
         int idx_edit = cc->nhits;
         cc_add_hit(cc, edit_x0, y, edit_x0 + edit_w, y + title_h, CC_HIT_EDIT, 0);
         if (px) cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, edit_x0, y, edit_x0 + edit_w, y + title_h,
-                            _("Edit"), 0, cc->hover_idx == idx_edit, f);
+                            _("Edit"), 0, 0, cc->hover_idx == idx_edit, f);
         right_edge = edit_x0 - gap / 2;
     }
     {
         int idx_close = cc->nhits;
         cc_add_hit(cc, close_x0, y, close_x0 + close_w, y + title_h, CC_HIT_CLOSE, 0);
         if (px) cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, close_x0, y, close_x0 + close_w, y + title_h,
-                            "X", 0, cc->hover_idx == idx_close, fb ? fb : f);
+                            "X", 0, 0, cc->hover_idx == idx_close, fb ? fb : f);
     }
     if (px) {
         char fit[64];
@@ -441,9 +400,9 @@ void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int strid
         cc_add_hit(cc, mute_x0, y, panel_w - pad, y + hdr_h, CC_HIT_VOL_MUTE, 0);
         if (px) {
             cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, mute_x0, y, panel_w - pad, y + hdr_h,
-                        cc->vol_muted ? _("Unmute") : _("Mute"), cc->vol_muted, cc->hover_idx == idx_mute, f);
+                        cc->vol_muted ? _("Unmute") : _("Mute"), 0, cc->vol_muted, cc->hover_idx == idx_mute, f);
             char vol_lbl[192], fit[192];
-            if (cc->vol_sink_label[0]) {
+            if (cc->sink_count == 1 && cc->vol_sink_label[0]) {
                 if (cc->vol_muted) snprintf(vol_lbl, sizeof vol_lbl, _("Volume Muted · %s"), cc->vol_sink_label);
                 else snprintf(vol_lbl, sizeof vol_lbl, _("Volume %d%% · %s"), cc->vol_pct, cc->vol_sink_label);
             } else {
@@ -459,26 +418,36 @@ void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int strid
                            cc->vol_pct, cc->vol_muted,
                            CC_HIT_VOL_MINUS, CC_HIT_VOL_SLIDER, CC_HIT_VOL_PLUS,
                            &cc->vol_track_x0, &cc->vol_track_x1, fb ? fb : f);
-        y += slider_h + gap;
-        if (cc->sink_count > 1) {
-            int act_w = cc_px(84, s120);
-            for (int i = 0; i < cc->sink_count && y + bt_row_h <= panel_h - pad; i++) {
+        y += slider_h;
+        if (cc->sink_count > 1 && y + bgap + bt_row_h <= panel_h - pad) {
+            /* The output picker: collapsed to the current output, it opens the
+             * list of outputs with the current one marked (GNOME's quick
+             * settings output menu); a choice switches and closes the list. */
+            int chev = cc_px(24, s120), half = cc_px(4, s120), tidx = cc->nhits;
+            y += bgap;
+            cc_add_hit(cc, pad, y, panel_w - pad, y + bt_row_h, CC_HIT_AUDIO_TOGGLE, 0);
+            if (px) {
+                int on = cc->sink_open || cc->hover_idx == tidx;
+                cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, pad, y, panel_w - pad, y + bt_row_h,
+                            cc->vol_sink_label[0] ? cc->vol_sink_label : _("Output"), chev, on, 0, f);
+                for (int r = 0; r <= half; r++) { /* pointing down when closed, up when open */
+                    int tw = 2 * (cc->sink_open ? r : half - r) + 1;
+                    panel_fill(px, buf_w, buf_h, stride, ox + panel_w - pad - (chev + tw) / 2,
+                               oy + y + (bt_row_h - half) / 2 + r, tw, 1,
+                               on ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : fg);
+                }
+            }
+            y += bt_row_h;
+            for (int i = 0; cc->sink_open && i < cc->sink_count && y + sink_row_h <= panel_h - pad; i++) {
                 const struct base_audio_sink *s = &cc->audio_sinks[i];
                 int hidx = cc->nhits;
-                cc_add_hit(cc, pad, y, panel_w - pad, y + bt_row_h, CC_HIT_AUDIO_SINK, i);
-                if (px) {
-                    char fit[128];
-                    int name_w = panel_w - 2 * pad - act_w - gap;
-                    panel_text_fit(fit, sizeof fit, s->label[0] ? s->label : s->name,
-                                   name_w > 0 ? name_w : 0, f);
-                    panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (bt_row_h - ch) / 2, fit, fg, bg, f);
-                    cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, panel_w - pad - act_w, y, panel_w - pad,
-                                y + bt_row_h, s->is_default ? _("Default") : _("Use"), s->is_default,
-                                cc->hover_idx == hidx, f);
-                }
-                y += bt_row_h + gap / 2;
+                cc_add_hit(cc, pad, y, panel_w - pad, y + sink_row_h, CC_HIT_AUDIO_SINK, i);
+                if (px) cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, pad, y, panel_w - pad, y + sink_row_h,
+                                    s->label[0] ? s->label : s->name, chev, s->is_default, cc->hover_idx == hidx, f);
+                y += sink_row_h;
             }
         }
+        y += gap;
         sections++;
     }
 
@@ -519,7 +488,7 @@ void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int strid
                 panel_text_fit(fit, sizeof fit, d->name[0] ? d->name : d->path, name_w > 0 ? name_w : 0, f);
                 panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (bt_row_h - ch) / 2, fit, fg, bg, f);
                 cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, panel_w - pad - act_w, y, panel_w - pad, y + bt_row_h,
-                            d->connected ? _("Disconnect") : _("Connect"), d->connected,
+                            d->connected ? _("Disconnect") : _("Connect"), 0, d->connected,
                             cc->hover_idx == hidx, f);
             }
             y += bt_row_h + gap / 2;
@@ -542,6 +511,8 @@ void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int strid
                        panel_w - 2 * pad, f);
         panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (hdr_h - ch) / 2, fit, dim, bg, f);
     }
+    if (!sections) y += hdr_h + gap;
+    return y + pad - gap; /* the trailing gap gives way to the bottom pad */
 }
 
 static void cc_emit(const struct cc_state *cc, enum cc_action act)
@@ -595,38 +566,36 @@ static int cc_activate_hit(struct cc_state *cc, const struct cc_hit *h)
         cc_emit(cc, CC_ACT_CHANGED);
         return 1;
     }
-    case CC_HIT_AUDIO_SINK:
-        if (h->index >= 0 && h->index < cc->sink_count && base_audio_set_default) {
-            struct base_audio_sink *s = &cc->audio_sinks[h->index];
-            if (base_audio_set_default(s->name) == 0) {
-                char chosen[sizeof s->name];
-                base_copy_z(chosen, sizeof chosen, s->name);
-                int vp = 0, vm = 0;
-                if (base_audio_get(&vp, &vm) == 0) {
-                    cc->vol_pct = base_clamp(vp, 0, 100);
-                    cc->vol_muted = vm != 0;
-                }
-                int got_new = 0;
-                if (base_audio_sinks) {
-                    int ns = base_audio_sinks(cc->audio_sinks, CC_AUDIO_MAX);
-                    if (ns > 0) {
-                        cc->sink_count = base_clamp(ns, 0, CC_AUDIO_MAX);
-                        for (int i = 0; i < cc->sink_count; i++) {
-                            if (cc->audio_sinks[i].is_default && !strcmp(cc->audio_sinks[i].name, chosen))
-                                got_new = 1;
-                        }
-                    }
-                }
-                for (int i = 0; i < cc->sink_count; i++) {
-                    if (!got_new) cc->audio_sinks[i].is_default = !strcmp(cc->audio_sinks[i].name, chosen);
-                    if (cc->audio_sinks[i].is_default)
-                        base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->audio_sinks[i].label);
-                }
-                cc_emit(cc, CC_ACT_CHANGED);
-                return 1;
-            }
+    case CC_HIT_AUDIO_TOGGLE:
+        if (cc->sink_count > 1) {
+            cc->sink_open = !cc->sink_open;
+            cc->hover_idx = -1;
+            cc_emit(cc, CC_ACT_CHANGED);
+            return 1;
         }
         return 0;
+    case CC_HIT_AUDIO_SINK: {
+        if (h->index < 0 || h->index >= cc->sink_count || !base_audio_set_default) return 0;
+        char chosen[sizeof cc->audio_sinks[0].name];
+        base_copy_z(chosen, sizeof chosen, cc->audio_sinks[h->index].name);
+        if (base_audio_set_default(chosen) != 0) return 0;
+        int vp = 0, vm = 0;
+        if (base_audio_get(&vp, &vm) == 0) {
+            cc->vol_pct = base_clamp(vp, 0, 100);
+            cc->vol_muted = vm != 0;
+        }
+        cc_refresh_audio_extra(cc);
+        /* PipeWire may name the new default a moment later: show the choice now. */
+        for (int i = 0; i < cc->sink_count; i++) {
+            cc->audio_sinks[i].is_default = !strcmp(cc->audio_sinks[i].name, chosen);
+            if (cc->audio_sinks[i].is_default)
+                base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->audio_sinks[i].label);
+        }
+        cc->sink_open = 0;
+        cc->hover_idx = -1;
+        cc_emit(cc, CC_ACT_CHANGED);
+        return 1;
+    }
     case CC_HIT_VOL_MINUS:
     case CC_HIT_VOL_PLUS:
         if (cc->have_vol) {

@@ -66,15 +66,19 @@ the top bar (`base/status.c`, `locachy-bar`) share one PipeWire client engine
 in the base library (`base/audio.c`, compiled when `CONFIG_PIPEWIRE` is
 enabled):
 
-- **Control Center audio section:** shows the active default output name
-  alongside the volume slider and **`[Mute]`** button, and displays a compact
-  one-click output switcher whenever more than one output sink is available (up
-  to 4 sinks; automatically hidden when only one sink exists). Choosing an
-  output there, including the one already in use, makes it the default output
-  and plays the volume change sound on it (below). Volume, mute and
-  default-output selection talk directly to PipeWire without spawning `wpctl`.
-  The full L → R speaker test and the live microphone level check stay in the
-  native mixer (`/usr/local/bin/mixer`, see below).
+- **Control Center audio section:** the volume slider and **`[Mute]`**
+  button, and beneath them, when there is more than one output, a dropdown
+  showing the current output. Opening it lists the outputs (up to 8), the
+  current one highlighted; choosing one, the current one included, makes it the
+  default output, closes the list and plays the volume change sound on it
+  (below). With a single output the dropdown is not shown and the header names
+  that output. As in GNOME's output menu, an output whose port is unplugged (an
+  HDMI or DisplayPort output with no monitor, headphones not plugged in) is left
+  out unless it is the current one. Outputs are named port first, then the
+  card, as GNOME and plasma-pa name them: `HDMI / DisplayPort 2 Output (Built-in
+  Audio)`, so the outputs of one card stay apart in a narrow row. Volume, mute and default-output selection talk directly to PipeWire
+  without spawning `wpctl`. The full L → R speaker test and the live microphone
+  level check stay in the native mixer (`/usr/local/bin/mixer`, see below).
 - **Event-driven and on-demand connections:** `locachy-bar` keeps an
   event-driven PipeWire loop integrated into its `poll` loop with zero periodic
   `wpctl` polling. Direct KMS framebuffer programs connect on demand when the
@@ -96,7 +100,7 @@ output. It plays when:
 - the mute key (`key_volume_mute`) unmutes the output;
 - the Control Center's volume slider is released after a drag, or its − / +
   buttons step the volume;
-- an output is chosen in the Control Center's output switcher.
+- an output is chosen in the Control Center's output dropdown.
 
 **Settings → Connected Devices → Sound → Volume change sound** turns it on or
 off: `volume_feedback` in `/etc/locachy/rc.conf`, `"1"` (on) by default, `"0"`

@@ -76,8 +76,8 @@ __attribute__((weak)) void cc_init(struct cc_state *cc);
 __attribute__((weak)) void cc_refresh(struct cc_state *cc, const struct cc_host *host);
 __attribute__((weak)) void cc_layout_size(const struct cc_state *cc, uint32_t s120, int max_w_px, int max_h_px,
                                           int *out_w_px, int *out_h_px);
-__attribute__((weak)) void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride,
-                                    int ox, int oy, int panel_w, int panel_h, uint32_t s120);
+__attribute__((weak)) int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride,
+                                   int ox, int oy, int panel_w, int panel_h, uint32_t s120);
 __attribute__((weak)) int cc_hover(struct cc_state *cc, int px, int py);
 __attribute__((weak)) int cc_press(struct cc_state *cc, int px, int py);
 __attribute__((weak)) int cc_drag(struct cc_state *cc, int px, int py);
@@ -3852,6 +3852,7 @@ static void direct_cc_close(int flush)
     direct_cc_ox = direct_cc_oy = direct_cc_pw = direct_cc_ph = 0;
     direct_cc_prev_ox = direct_cc_prev_oy = direct_cc_prev_pw = direct_cc_prev_ph = 0;
     if (was_open && base_audio_cc_active) base_audio_cc_active(0);
+    direct_cc.sink_open = 0;
     if (direct_cc_ready && cc_cancel) cc_cancel(&direct_cc);
     free(direct_cc_under);
     direct_cc_under = NULL;

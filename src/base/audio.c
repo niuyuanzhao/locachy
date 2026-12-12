@@ -165,11 +165,23 @@ const char *audio_default_name(const struct audio_state *st, enum audio_node_kin
     return "";
 }
 
+/* A device node's name, port first: "Port (Card)", as GNOME's output menu
+ * ("description – origin", status/volume.js) and plasma-pa put the part that
+ * tells a card's outputs apart in front. WirePlumber names a card's node
+ * "<device.description> <profile description>" (alsa.lua buildNodeDescription),
+ * so a node whose name starts with its card's is renamed: its active port's
+ * description, or the rest of the name, then the card. */
 void audio_format_label(struct audio_state *st, const struct audio_node *n, char *out, size_t size)
 {
     if (!n) { base_copy_z(out, size, ""); return; }
-    const struct audio_route *r = audio_find_route(st, n, NULL);
-    if (r && r->desc[0] && !strstr(n->label, r->desc)) snprintf(out, size, "%s (%s)", n->label, r->desc);
+    struct audio_device *d = NULL;
+    const struct audio_route *r = audio_find_route(st, n, &d);
+    if (!d && n->device_id) d = audio_find_device(st, n->device_id);
+    size_t dl = d && d->label[0] ? strlen(d->label) : 0;
+    const char *rest = dl && !strncmp(n->label, d->label, dl) && n->label[dl] == ' ' && n->label[dl + 1] ?
+                       n->label + dl + 1 : NULL;
+    if (rest) snprintf(out, size, "%s (%s)", r && r->desc[0] ? r->desc : rest, d->label);
+    else if (r && r->desc[0] && !strstr(n->label, r->desc)) snprintf(out, size, "%s (%s)", n->label, r->desc);
     else base_copy_z(out, size, n->label);
 }
 
@@ -459,13 +471,15 @@ static void on_device_param(void *data, int seq, uint32_t id, uint32_t index, ui
         if (index == 0) d->nroutes = 0;
         struct audio_route r = { .index = -1, .device = -1, .volume = 1.0f };
         const char *rname = NULL, *rdesc = NULL;
-        uint32_t dir = SPA_DIRECTION_OUTPUT;
+        uint32_t dir = SPA_DIRECTION_OUTPUT, avail = 0;
         SPA_POD_OBJECT_FOREACH(obj, prop) {
             if (prop->key == SPA_PARAM_ROUTE_index) spa_pod_get_int(&prop->value, &r.index);
             else if (prop->key == SPA_PARAM_ROUTE_device) spa_pod_get_int(&prop->value, &r.device);
             else if (prop->key == SPA_PARAM_ROUTE_direction) spa_pod_get_id(&prop->value, &dir);
             else if (prop->key == SPA_PARAM_ROUTE_name) spa_pod_get_string(&prop->value, &rname);
             else if (prop->key == SPA_PARAM_ROUTE_description) spa_pod_get_string(&prop->value, &rdesc);
+            else if (prop->key == SPA_PARAM_ROUTE_available && spa_pod_get_id(&prop->value, &avail) == 0)
+                r.available = avail == SPA_PARAM_AVAILABILITY_yes ? 2 : avail == SPA_PARAM_AVAILABILITY_no ? 1 : 0;
             else if (prop->key == SPA_PARAM_ROUTE_props)
                 parse_props_pod(&prop->value, &r.has_props, &r.muted, &r.n_channels, r.ch_vols, &r.volume);
         }

@@ -34,7 +34,7 @@ struct audio_node {
 struct audio_profile { int32_t index, priority; int available; char name[96], desc[160]; };
 struct audio_route {
     int32_t index, device;
-    int direction, has_props, muted, n_channels;
+    int direction, available, has_props, muted, n_channels;
     char desc[128];
     float ch_vols[AUDIO_MAX_CH], volume;
 };

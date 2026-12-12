@@ -193,10 +193,10 @@ lock screen):
   in one form. Items whose hardware or context is absent hide automatically;
   `"none"` hides every control while keeping **Edit** and **X** reachable.
 - **Default controls:**
-  - **Sliders:** `volume` (default output label, direct PipeWire volume slider
-    and mute, and automatic multi-output switcher when more than one sink is
-    available; releasing the slider, its − / + buttons and choosing an output
-    play the volume change sound on that output, see
+  - **Sliders:** `volume` (active output, direct PipeWire volume slider and
+    mute, plus a collapsed output dropdown beneath the slider whenever more
+    than one sink is available; releasing the slider, its − / + buttons and
+    choosing an output play the volume change sound on that output, see
     [Volume change sound](AUDIO.md#volume-change-sound); the full L → R speaker
     test and live microphone check stay in [Mixer](AUDIO.md)) and `brightness`.
   - **Independent toggles:** `rotate` (Auto-rotate / Rotation lock), `input`

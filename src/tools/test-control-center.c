@@ -1,7 +1,7 @@
 /* Shared Control Center (base/control-center.c) unit tests:
  * rc.conf control_center_items parsing/formatting, hardware/config visibility,
  * volume/brightness sliders, KDE-style volume feedback (slider release and -/+),
- * audio output switcher, decoupled Auto-Rotate and Built-in Input toggles
+ * audio output dropdown, decoupled Auto-Rotate and Built-in Input toggles
  * writing rc.conf atomically, Bluetooth controls, header Edit/Close, narrow
  * clamping, and empty ("none") state. No compositor or hardware required. */
 #ifndef _GNU_SOURCE
@@ -368,57 +368,92 @@ int main(void)
     assert(had_action(CC_ACT_CLOSE));
     puts("PASS Control Center decoupled Auto-Rotate, Built-in Kbd/Pad, sliders, volume feedback on slider release and -/+ (KDE-style), Bluetooth, and Edit/Close actions");
 
-    /* 2b. Audio output switcher: hidden with a single sink; with several sinks a click
-     * switches the default output, and re-clicking the current default calls
-     * base_audio_set_default() again (the base layer plays the volume feedback on the
-     * chosen output there; the Control Center itself plays nothing for a sink row). */
+    /* 2b. Audio output dropdown: hidden with a single sink; with multiple sinks (tested up
+     * to 5 sinks to cover CC_AUDIO_MAX > 4), starts collapsed behind CC_HIT_AUDIO_TOGGLE,
+     * expands on click, switches default and collapses on sink pick, re-clicking the active
+     * default still calls base_audio_set_default(), re-clicking toggle collapses without
+     * switching, and dropping to 1 sink auto-collapses. */
     fake_vol = 45;
     fake_muted = 0;
     fake_sinks[0] = (struct base_audio_sink){
-        .id = 101, .name = "builtin-speakers", .label = "Built-in Speakers",
+        .id = 101, .name = "builtin-speakers", .label = "Speaker (Built-in Audio)",
         .is_default = 1, .pct = 45, .muted = 0,
     };
     fake_sinks[1] = (struct base_audio_sink){
         .id = 102, .name = "usb-headphones", .label = "USB Headphones",
         .is_default = 0, .pct = 70, .muted = 0,
     };
+    fake_sinks[2] = (struct base_audio_sink){
+        .id = 103, .name = "hdmi-1", .label = "HDMI / DisplayPort 1 Output (Built-in Audio)",
+        .is_default = 0, .pct = 50, .muted = 0,
+    };
+    fake_sinks[3] = (struct base_audio_sink){
+        .id = 104, .name = "hdmi-2", .label = "HDMI / DisplayPort 2 Output (Built-in Audio)",
+        .is_default = 0, .pct = 50, .muted = 0,
+    };
+    fake_sinks[4] = (struct base_audio_sink){
+        .id = 105, .name = "bt-headset", .label = "Bluetooth Headset",
+        .is_default = 0, .pct = 65, .muted = 0,
+    };
     audio_def_calls = 0;
     feedback_calls = 0;
     last_default_sink[0] = '\0';
 
-    /* Single-sink case: active output label and Mute stay; the switcher is hidden. */
+    /* Single-sink case: active output label and Mute stay; dropdown trigger and list hidden. */
     fake_sink_count = 1;
     cc_refresh(&cc, &host);
-    assert(cc.sink_count == 1);
-    assert(strcmp(cc.vol_sink_label, "Built-in Speakers") == 0);
+    assert(cc.sink_count == 1 && !cc.sink_open);
+    assert(strcmp(cc.vol_sink_label, "Speaker (Built-in Audio)") == 0);
     cc_layout_size(&cc, 120, 800, 900, &pw, &ph);
     cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
+    assert(find_hit(&cc, CC_HIT_AUDIO_TOGGLE, 0) == NULL);
     assert(find_hit(&cc, CC_HIT_AUDIO_SINK, 0) == NULL);
     assert(find_hit(&cc, CC_HIT_VOL_MUTE, 0) != NULL);
 
-    /* Multi-sink case: both sink rows appear inside bounds; clicking sink 1 switches default output. */
-    fake_sink_count = 2;
+    /* Multi-sink (5 sinks) case: starts collapsed with only CC_HIT_AUDIO_TOGGLE visible. */
+    fake_sink_count = 5;
     cc_refresh(&cc, &host);
-    assert(cc.sink_count == 2);
-    cc_layout_size(&cc, 120, 800, 900, &pw, &ph);
-    assert(pw == CC_LOGICAL_W && ph > 250 && ph <= 900);
-    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
-    const struct cc_hit *h_sink0 = find_hit(&cc, CC_HIT_AUDIO_SINK, 0);
-    const struct cc_hit *h_sink1 = find_hit(&cc, CC_HIT_AUDIO_SINK, 1);
-    assert(h_sink0 && h_sink1);
-    assert(h_sink0->x0 >= 0 && h_sink0->x1 <= pw && h_sink0->y0 >= 0 && h_sink0->y1 <= ph);
-    assert(h_sink1->x0 >= 0 && h_sink1->x1 <= pw && h_sink1->y0 >= 0 && h_sink1->y1 <= ph);
+    assert(cc.sink_count == 5 && !cc.sink_open);
+    int pw_closed = 0, ph_closed = 0;
+    cc_layout_size(&cc, 120, 800, 900, &pw_closed, &ph_closed);
+    assert(pw_closed == CC_LOGICAL_W && ph_closed > 250 && ph_closed <= 900);
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw_closed, ph_closed, 120);
+    const struct cc_hit *h_toggle = find_hit(&cc, CC_HIT_AUDIO_TOGGLE, 0);
+    assert(h_toggle != NULL);
+    assert(find_hit(&cc, CC_HIT_AUDIO_SINK, 0) == NULL);
 
+    /* Clicking the dropdown toggle expands all 5 sinks inside panel bounds. */
+    nlast_actions = 0;
+    assert(cc_press(&cc, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
+    assert(cc.sink_open == 1 && had_action(CC_ACT_CHANGED));
+    int pw_open = 0, ph_open = 0;
+    cc_layout_size(&cc, 120, 800, 900, &pw_open, &ph_open);
+    assert(pw_open == CC_LOGICAL_W && ph_open > ph_closed && ph_open <= 900);
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw_open, ph_open, 120);
+    for (int i = 0; i < 5; i++) {
+        const struct cc_hit *hs = find_hit(&cc, CC_HIT_AUDIO_SINK, i);
+        assert(hs && hs->x0 >= 0 && hs->x1 <= pw_open && hs->y0 >= 0 && hs->y1 <= ph_open);
+    }
+
+    /* Clicking sink 1 switches default output and collapses the dropdown. */
+    const struct cc_hit *h_sink1 = find_hit(&cc, CC_HIT_AUDIO_SINK, 1);
+    assert(h_sink1);
     nlast_actions = 0;
     assert(cc_press(&cc, (h_sink1->x0 + h_sink1->x1) / 2, (h_sink1->y0 + h_sink1->y1) / 2) == 1);
     assert(audio_def_calls == 1 && strcmp(last_default_sink, "usb-headphones") == 0);
     assert(cc.audio_sinks[0].is_default == 0 && cc.audio_sinks[1].is_default == 1);
     assert(strcmp(cc.vol_sink_label, "USB Headphones") == 0);
-    assert(cc.vol_pct == 70 && had_action(CC_ACT_CHANGED));
+    assert(cc.vol_pct == 70 && !cc.sink_open && had_action(CC_ACT_CHANGED));
+    cc_layout_size(&cc, 120, 800, 900, &pw, &ph);
+    assert(ph == ph_closed);
 
-    /* Re-clicking the already-default output still calls base_audio_set_default()
-     * (where the base layer plays the feedback on that output). */
+    /* Re-opening and clicking the already-default output still calls base_audio_set_default()
+     * (where the base layer plays the feedback on that output) and collapses again. */
     cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
+    h_toggle = find_hit(&cc, CC_HIT_AUDIO_TOGGLE, 0);
+    assert(h_toggle && cc_press(&cc, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
+    assert(cc.sink_open == 1);
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw_open, ph_open, 120);
     h_sink1 = find_hit(&cc, CC_HIT_AUDIO_SINK, 1);
     assert(h_sink1);
     nlast_actions = 0;
@@ -426,13 +461,33 @@ int main(void)
     assert(cc_press(&cc, (h_sink1->x0 + h_sink1->x1) / 2, (h_sink1->y0 + h_sink1->y1) / 2) == 1);
     assert(audio_def_calls == 2 && strcmp(last_default_sink, "usb-headphones") == 0);
     assert(cc.audio_sinks[0].is_default == 0 && cc.audio_sinks[1].is_default == 1);
-    assert(cc.vol_pct == 70 && !cc.vol_muted && had_action(CC_ACT_CHANGED));
+    assert(cc.vol_pct == 70 && !cc.vol_muted && !cc.sink_open && had_action(CC_ACT_CHANGED));
     assert(feedback_calls == 0);
-    puts("PASS Control Center audio output switcher (single-sink hidden, multi-sink switch, re-click calls set_default again)");
 
-    /* 3. Tightly clamped panel_h: zero hitboxes below panel_h - pad and zero pixels written outside [0, panel_h). */
+    /* Re-opening and clicking toggle again collapses without switching default. */
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw_closed, ph_closed, 120);
+    h_toggle = find_hit(&cc, CC_HIT_AUDIO_TOGGLE, 0);
+    assert(h_toggle && cc_press(&cc, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
+    assert(cc.sink_open == 1);
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw_open, ph_open, 120);
+    h_toggle = find_hit(&cc, CC_HIT_AUDIO_TOGGLE, 0);
+    assert(h_toggle && cc_press(&cc, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
+    assert(!cc.sink_open && audio_def_calls == 2);
+
+    /* Dropping to 1 sink while expanded automatically collapses the dropdown. */
+    cc.sink_open = 1;
+    fake_sink_count = 1;
+    cc_refresh(&cc, &host);
+    assert(cc.sink_count == 1 && !cc.sink_open);
+    fake_sink_count = 5;
+    cc_refresh(&cc, &host);
+    puts("PASS Control Center audio output dropdown (collapsed by default, 5 sinks, expand/collapse, switch + auto-collapse, re-click set_default)");
+
+    /* 3. Tightly clamped panel_h (with expanded dropdown): zero hitboxes below panel_h - pad
+     * and zero pixels written outside [0, panel_h). */
     fake_bt_pwr = 1;
     cc_refresh(&cc, &host);
+    cc.sink_open = 1;
     int full_w = 0, full_h = 0;
     cc_layout_size(&cc, 120, 800, 900, &full_w, &full_h);
     /* Pick a height that fits volume, brightness, and only the first row of the 2-row toggle grid. */

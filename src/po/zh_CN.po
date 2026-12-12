@@ -319,13 +319,9 @@ msgstr "音量 已静音"
 msgid "Volume %d%%"
 msgstr "音量 %d%%"
 
-#: base/control-center.c progs/mixer.c
+#: progs/mixer.c
 msgid "Default"
 msgstr "默认"
-
-#: base/control-center.c
-msgid "Use"
-msgstr "选用"
 
 #: base/control-center.c
 #, c-format
@@ -8842,7 +8838,7 @@ msgstr "当前配置"
 msgid "Input"
 msgstr "输入"
 
-#: progs/mixer.c
+#: base/control-center.c progs/mixer.c
 msgid "Output"
 msgstr "输出"
 

@@ -17,7 +17,7 @@
  */
 #define CC_LOGICAL_W 400
 #define CC_BT_MAX    4
-#define CC_AUDIO_MAX 4
+#define CC_AUDIO_MAX 8
 #define CC_HITS_MAX  48
 
 enum cc_item_bit {
@@ -53,6 +53,7 @@ enum cc_hit_kind {
     CC_HIT_VOL_MINUS,
     CC_HIT_VOL_SLIDER,
     CC_HIT_VOL_PLUS,
+    CC_HIT_AUDIO_TOGGLE,
     CC_HIT_AUDIO_SINK,
     CC_HIT_BRI_MINUS,
     CC_HIT_BRI_SLIDER,
@@ -112,7 +113,7 @@ struct cc_state {
     int have_vol, vol_pct, vol_muted;
     char vol_sink_label[128];
     struct base_audio_sink audio_sinks[CC_AUDIO_MAX];
-    int sink_count;
+    int sink_count, sink_open;
     int have_bri, bri_pct;
     int has_accel, rotate_on;
     int has_internal_input, input_enabled;
@@ -141,9 +142,10 @@ int cc_slider_pct(int px, int x0, int x1);
 void cc_layout_size(const struct cc_state *cc, uint32_t s120, int max_w_px, int max_h_px,
                     int *out_w_px, int *out_h_px);
 /* Paint panel at buffer offset (ox, oy) sized (panel_w, panel_h). Pass px=NULL to
- * populate hits and slider tracks without drawing pixels. */
-void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride,
-              int ox, int oy, int panel_w, int panel_h, uint32_t s120);
+ * populate hits and slider tracks without drawing pixels. Returns the height the
+ * content takes (cc_layout_size measures with it). */
+int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride,
+             int ox, int oy, int panel_w, int panel_h, uint32_t s120);
 
 /* Panel-local pixel input handling. Return 1 if visual state changed. */
 int cc_hover(struct cc_state *cc, int px, int py);

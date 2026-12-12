@@ -310,7 +310,45 @@ static void test_part1_math_and_synth(void)
     CHECK(saw_left && saw_gap && saw_right);
     CHECK(left_peak >= 0.20f && left_peak <= 0.23f);
     CHECK(right_peak >= 0.20f && right_peak <= 0.23f);
-    puts("PASS mixer: cubic volume round-trip, channel scaling, and L->R stereo synthesizer");
+
+    /* audio_format_label(): WirePlumber names a card's nodes "<card> <profile>"
+     * (alsa.lua buildNodeDescription), so every output of one card starts alike.
+     * Such a node is named port first: "<active port> (<card>)", or without a port
+     * "<rest of its name> (<card>)". A node of no card keeps its name, and one named
+     * just the card gets "(<port>)" added. */
+    static struct audio_state ls;
+    ls.devices[0] = (struct audio_device){ .id = 10, .nroutes = 3 };
+    base_copy_z(ls.devices[0].label, sizeof ls.devices[0].label, "Built-in Audio");
+    ls.devices[0].routes[0] = (struct audio_route){ .index = 0, .device = 0, .direction = AUDIO_DIR_OUTPUT, .available = 2 };
+    base_copy_z(ls.devices[0].routes[0].desc, sizeof ls.devices[0].routes[0].desc, "Speaker");
+    ls.devices[0].routes[1] = (struct audio_route){ .index = 1, .device = 1, .direction = AUDIO_DIR_OUTPUT, .available = 1 };
+    base_copy_z(ls.devices[0].routes[1].desc, sizeof ls.devices[0].routes[1].desc, "HDMI / DisplayPort 1 Output");
+    ls.devices[0].routes[2] = (struct audio_route){ .index = 2, .device = 4, .direction = AUDIO_DIR_INPUT, .available = 2 };
+    base_copy_z(ls.devices[0].routes[2].desc, sizeof ls.devices[0].routes[2].desc, "Digital Microphone");
+    ls.devices[1] = (struct audio_device){ .id = 20 };
+    base_copy_z(ls.devices[1].label, sizeof ls.devices[1].label, "USB DAC");
+    ls.ndevices = 2;
+    static const struct { uint32_t dev; int32_t cpd; enum audio_node_kind kind; const char *label, *want; } lc[] = {
+        { 10, 0, AUDIO_NODE_SINK, "Built-in Audio Speaker + Headphones", "Speaker (Built-in Audio)" },
+        { 10, 1, AUDIO_NODE_SINK, "Built-in Audio HDMI / DisplayPort 1 Output", "HDMI / DisplayPort 1 Output (Built-in Audio)" },
+        { 10, 2, AUDIO_NODE_SINK, "Built-in Audio HDMI / DisplayPort 2 Output", "HDMI / DisplayPort 2 Output (Built-in Audio)" },
+        { 10, 4, AUDIO_NODE_SOURCE, "Built-in Audio Digital Microphone", "Digital Microphone (Built-in Audio)" },
+        { 20, -1, AUDIO_NODE_SINK, "USB DAC Analog Stereo", "Analog Stereo (USB DAC)" },
+        { 0, -1, AUDIO_NODE_SINK, "Null Output", "Null Output" },
+        { 10, 0, AUDIO_NODE_SINK, "Built-in Audio", "Built-in Audio (Speaker)" },
+    };
+    char lbuf[160];
+    for (size_t i = 0; i < sizeof lc / sizeof lc[0]; i++) {
+        ls.nodes[0] = (struct audio_node){ .id = 1, .device_id = lc[i].dev, .card_profile_device = lc[i].cpd,
+                                           .kind = lc[i].kind };
+        base_copy_z(ls.nodes[0].label, sizeof ls.nodes[0].label, lc[i].label);
+        ls.nnodes = 1;
+        audio_format_label(&ls, &ls.nodes[0], lbuf, sizeof lbuf);
+        if (strcmp(lbuf, lc[i].want) != 0) fprintf(stderr, "label %zu: got \"%s\"\n", i, lbuf);
+        CHECK(strcmp(lbuf, lc[i].want) == 0);
+    }
+
+    puts("PASS mixer: cubic volume round-trip, channel scaling, L->R stereo synthesizer, and port-first device names");
 }
 
 /* --- Part 2: Fake PipeWire backend & hermetic ui_app tests --- */

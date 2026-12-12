@@ -603,8 +603,9 @@ static void test_quick_popover_geometry_and_sliders(void)
     osk.vis = OSK_HIDDEN;
 
     quick_shown = 1;
+    bar_cc.sink_open = 1;
     click_cc_hit(close_btn);
-    assert(!quick_shown);
+    assert(!quick_shown && !bar_cc.sink_open);
 
     quick_shown = 1;
     fake_win_calls = 0;

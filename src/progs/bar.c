@@ -4897,7 +4897,7 @@ static void quick_close(void)
     quick_dirty = 0;
     bars_dirty = 1;
     base_audio_cc_active(0);
-    if (bar_cc_inited) cc_cancel(&bar_cc);
+    if (bar_cc_inited) { bar_cc.sink_open = 0; cc_cancel(&bar_cc); }
     quick_ovl.pin = NULL;
     overlay_destroy(&quick_ovl);
     if (!launcher_shown && !question_active()) catchers(0);
