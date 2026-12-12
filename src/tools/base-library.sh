@@ -45,7 +45,7 @@ _base_pkg() { # DEFINE PKG...: DEFINE and the packages' flags, where all are ins
 
 base_features() {
     BASE_CFLAGS= BASE_LIBS= BASE_HAVE= IME_CFLAGS= IME_LIBS=
-    [ "$*" != all ] || set -- freetype networkmanager libinput tty zlib gio jsonc png wayland ime
+    [ "$*" != all ] || set -- freetype networkmanager libinput tty zlib gio jsonc png wayland pipewire canberra ime
     for _feature in "$@"; do
         case $_feature in
         freetype) _base_pkg CONFIG_FREETYPE freetype2 fontconfig ;;
@@ -61,6 +61,8 @@ base_features() {
                 _base_pkg CONFIG_WAYLAND wayland-client wayland-cursor xkbcommon
             fi
             ;;
+        pipewire) _base_pkg CONFIG_PIPEWIRE libpipewire-0.3 ;;
+        canberra) _base_pkg CONFIG_CANBERRA libcanberra ;;
         ime)
             # Rime's Lua plugin and libinput link different Lua versions, whose
             # functions have the same names: the plugin's comes first, or the
@@ -229,7 +231,7 @@ base_musl_for_tests() {
 # it names one of their symbols; --gc-sections then drops what it does not use.
 HOOK_THEME="-Wl,-u,theme_get -Wl,-u,theme_reload"
 HOOK_THEME_WATCH="$HOOK_THEME -Wl,-u,theme_watch_open -Wl,-u,theme_watch_read"
-HOOK_CC="-Wl,-u,cc_init -Wl,-u,cc_refresh -Wl,-u,cc_layout_size -Wl,-u,cc_paint -Wl,-u,cc_hover -Wl,-u,cc_press -Wl,-u,cc_drag -Wl,-u,cc_release -Wl,-u,cc_cancel -Wl,-u,screen_cc_key -Wl,-u,screen_cc_open"
+HOOK_CC="-Wl,-u,cc_init -Wl,-u,cc_refresh -Wl,-u,cc_layout_size -Wl,-u,cc_paint -Wl,-u,cc_hover -Wl,-u,cc_press -Wl,-u,cc_drag -Wl,-u,cc_release -Wl,-u,cc_cancel -Wl,-u,screen_cc_key -Wl,-u,screen_cc_open -Wl,-u,screen_cc_poll_fd -Wl,-u,screen_cc_tick"
 HOOK_BAR="-Wl,-u,base_status_fields $HOOK_CC"
 HOOK_OPEN="-Wl,-u,open_request_publish"
 HOOK_RAW="-Wl,-u,base_raw_cancel -Wl,-u,base_raw_emit -Wl,-u,base_raw_exclusive -Wl,-u,base_raw_pending"

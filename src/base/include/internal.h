@@ -257,5 +257,7 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y);
 int screen_osk_tick_ms(void);
 int screen_cc_key(int key);
 int screen_cc_open(void);
+int screen_cc_poll_fd(void);
+int screen_cc_tick(void);
 
 #endif

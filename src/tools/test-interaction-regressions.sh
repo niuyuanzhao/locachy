@@ -321,9 +321,7 @@ run packages timeout 180 "$out/packages" "$out/packages-fixtures"
 build firmware "$src/tools/test-firmware.c"
 run firmware timeout 60 "$out/firmware" "$out/firmware-fixtures"
 if pkg-config --exists libpipewire-0.3; then
-    mapfile -t pw_cflags < <(pkg --cflags libpipewire-0.3)
-    mapfile -t pw_libs < <(pkg --libs libpipewire-0.3)
-    build mixer "${pw_cflags[@]}" "${json_cflags[@]}" "$src/tools/test-mixer.c" "${pw_libs[@]}" "${json_libs[@]}" -lm
+    build mixer "${base_cflags[@]}" "$src/tools/test-mixer.c"
     run mixer timeout 60 "$out/mixer" "$out/mixer-fixtures"
 else
     skip mixer 'libpipewire-0.3 is not installed'

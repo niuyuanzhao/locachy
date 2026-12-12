@@ -22,6 +22,28 @@
 #define CC_IIO_DIR "/sys/bus/iio/devices"
 #endif
 
+__attribute__((weak)) int base_audio_sinks(struct base_audio_sink *out, int max);
+__attribute__((weak)) int base_audio_set_default(const char *name);
+__attribute__((weak)) void base_audio_feedback(void);
+
+static void cc_refresh_audio_extra(struct cc_state *cc)
+{
+    cc->vol_sink_label[0] = '\0';
+    cc->sink_count = 0;
+    if (!cc->have_vol) return;
+    if (base_audio_sinks) {
+        int ns = base_audio_sinks(cc->audio_sinks, CC_AUDIO_MAX);
+        if (ns > 0) {
+            cc->sink_count = base_clamp(ns, 0, CC_AUDIO_MAX);
+            int def = 0;
+            for (int i = 0; i < cc->sink_count; i++) {
+                if (cc->audio_sinks[i].is_default) { def = i; break; }
+            }
+            base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->audio_sinks[def].label);
+        }
+    }
+}
+
 static int cc_px(int logical, uint32_t s120)
 {
     int v = (int)(((int64_t)logical * (s120 > 0 ? (int64_t)s120 : 120) + 60) / 120);
@@ -118,6 +140,7 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
         cc->vol_pct = base_clamp(vp, 0, 100);
         cc->vol_muted = vm != 0;
     }
+    cc_refresh_audio_extra(cc);
     cc->have_bri = base_brightness_get(&bc, &bm) == 0 && bm > 0;
     if (cc->have_bri) cc->bri_pct = base_clamp((bc * 100 + bm / 2) / bm, 0, 100);
 
@@ -210,7 +233,11 @@ void cc_layout_size(const struct cc_state *cc, uint32_t s120, int max_w_px, int 
 
     int h = pad + title_h + gap;
     int sections = 0;
-    if (show_vol) { h += hdr_h + slider_h + gap; sections++; }
+    if (show_vol) {
+        h += hdr_h + slider_h + gap;
+        if (cc->sink_count > 1) h += cc->sink_count * (bt_row_h + gap / 2);
+        sections++;
+    }
     if (show_bri) { h += hdr_h + slider_h + gap; sections++; }
     if (nt > 0) {
         int rows = cc_grid_rows(nt, 3);
@@ -408,17 +435,24 @@ void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int strid
 
     int sections = 0;
     if ((cc->items_mask & CC_ITEM_VOLUME) && cc->have_vol && y + hdr_h + slider_h <= panel_h - pad) {
-        if (px) {
-            if (cc->vol_muted) snprintf(lbl, sizeof lbl, "%s", _("Volume Muted"));
-            else snprintf(lbl, sizeof lbl, _("Volume %d%%"), cc->vol_pct);
-            panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (hdr_h - ch) / 2, lbl, fg, bg, fb ? fb : f);
-        }
         int mw = cc_px(72, s120);
+        int mute_x0 = panel_w - pad - mw;
         int idx_mute = cc->nhits;
-        cc_add_hit(cc, panel_w - pad - mw, y, panel_w - pad, y + hdr_h, CC_HIT_VOL_MUTE, 0);
+        cc_add_hit(cc, mute_x0, y, panel_w - pad, y + hdr_h, CC_HIT_VOL_MUTE, 0);
         if (px) {
-            cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, panel_w - pad - mw, y, panel_w - pad, y + hdr_h,
+            cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, mute_x0, y, panel_w - pad, y + hdr_h,
                         cc->vol_muted ? _("Unmute") : _("Mute"), cc->vol_muted, cc->hover_idx == idx_mute, f);
+            char vol_lbl[192], fit[192];
+            if (cc->vol_sink_label[0]) {
+                if (cc->vol_muted) snprintf(vol_lbl, sizeof vol_lbl, _("Volume Muted · %s"), cc->vol_sink_label);
+                else snprintf(vol_lbl, sizeof vol_lbl, _("Volume %d%% · %s"), cc->vol_pct, cc->vol_sink_label);
+            } else {
+                if (cc->vol_muted) snprintf(vol_lbl, sizeof vol_lbl, "%s", _("Volume Muted"));
+                else snprintf(vol_lbl, sizeof vol_lbl, _("Volume %d%%"), cc->vol_pct);
+            }
+            int avail = mute_x0 - pad - gap / 2;
+            panel_text_fit(fit, sizeof fit, vol_lbl, avail > 0 ? avail : 0, fb ? fb : f);
+            panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (hdr_h - ch) / 2, fit, fg, bg, fb ? fb : f);
         }
         y += hdr_h;
         cc_draw_slider_row(cc, px, buf_w, buf_h, stride, ox, oy, panel_w, pad, y, slider_h,
@@ -426,6 +460,25 @@ void cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int strid
                            CC_HIT_VOL_MINUS, CC_HIT_VOL_SLIDER, CC_HIT_VOL_PLUS,
                            &cc->vol_track_x0, &cc->vol_track_x1, fb ? fb : f);
         y += slider_h + gap;
+        if (cc->sink_count > 1) {
+            int act_w = cc_px(84, s120);
+            for (int i = 0; i < cc->sink_count && y + bt_row_h <= panel_h - pad; i++) {
+                const struct base_audio_sink *s = &cc->audio_sinks[i];
+                int hidx = cc->nhits;
+                cc_add_hit(cc, pad, y, panel_w - pad, y + bt_row_h, CC_HIT_AUDIO_SINK, i);
+                if (px) {
+                    char fit[128];
+                    int name_w = panel_w - 2 * pad - act_w - gap;
+                    panel_text_fit(fit, sizeof fit, s->label[0] ? s->label : s->name,
+                                   name_w > 0 ? name_w : 0, f);
+                    panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (bt_row_h - ch) / 2, fit, fg, bg, f);
+                    cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, panel_w - pad - act_w, y, panel_w - pad,
+                                y + bt_row_h, s->is_default ? _("Default") : _("Use"), s->is_default,
+                                cc->hover_idx == hidx, f);
+                }
+                y += bt_row_h + gap / 2;
+            }
+        }
         sections++;
     }
 
@@ -529,23 +582,57 @@ static int cc_activate_hit(struct cc_state *cc, const struct cc_hit *h)
     case CC_HIT_EDIT:
         cc_emit(cc, CC_ACT_TOOL_EDIT);
         return 1;
-    case CC_HIT_VOL_MUTE:
-        base_audio_key(K_VOL_MUTE, NULL, 0);
-        {
-            int vp = 0, vm = 0;
-            if (base_audio_get(&vp, &vm) == 0) {
-                cc->vol_pct = base_clamp(vp, 0, 100);
-                cc->vol_muted = vm != 0;
-            }
+    case CC_HIT_VOL_MUTE: {
+        /* The button unmutes without the feedback sound the mute key plays,
+         * as a desktop volume applet's mute button does (plasma-pa). */
+        int vp = 0, vm = 0;
+        if (base_audio_get(&vp, &vm) == 0 && vm) base_audio_set(vp, 1);
+        else base_audio_key(K_VOL_MUTE, NULL, 0);
+        if (base_audio_get(&vp, &vm) == 0) {
+            cc->vol_pct = base_clamp(vp, 0, 100);
+            cc->vol_muted = vm != 0;
         }
         cc_emit(cc, CC_ACT_CHANGED);
         return 1;
+    }
+    case CC_HIT_AUDIO_SINK:
+        if (h->index >= 0 && h->index < cc->sink_count && base_audio_set_default) {
+            struct base_audio_sink *s = &cc->audio_sinks[h->index];
+            if (base_audio_set_default(s->name) == 0) {
+                char chosen[sizeof s->name];
+                base_copy_z(chosen, sizeof chosen, s->name);
+                int vp = 0, vm = 0;
+                if (base_audio_get(&vp, &vm) == 0) {
+                    cc->vol_pct = base_clamp(vp, 0, 100);
+                    cc->vol_muted = vm != 0;
+                }
+                int got_new = 0;
+                if (base_audio_sinks) {
+                    int ns = base_audio_sinks(cc->audio_sinks, CC_AUDIO_MAX);
+                    if (ns > 0) {
+                        cc->sink_count = base_clamp(ns, 0, CC_AUDIO_MAX);
+                        for (int i = 0; i < cc->sink_count; i++) {
+                            if (cc->audio_sinks[i].is_default && !strcmp(cc->audio_sinks[i].name, chosen))
+                                got_new = 1;
+                        }
+                    }
+                }
+                for (int i = 0; i < cc->sink_count; i++) {
+                    if (!got_new) cc->audio_sinks[i].is_default = !strcmp(cc->audio_sinks[i].name, chosen);
+                    if (cc->audio_sinks[i].is_default)
+                        base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->audio_sinks[i].label);
+                }
+                cc_emit(cc, CC_ACT_CHANGED);
+                return 1;
+            }
+        }
+        return 0;
     case CC_HIT_VOL_MINUS:
     case CC_HIT_VOL_PLUS:
         if (cc->have_vol) {
             cc->vol_pct = base_clamp(cc->vol_pct + (h->kind == CC_HIT_VOL_PLUS ? 5 : -5), 0, 100);
             cc->vol_muted = 0;
-            base_audio_set(cc->vol_pct, 1);
+            if (base_audio_set(cc->vol_pct, 1) == 0 && base_audio_feedback) base_audio_feedback();
             cc_emit(cc, CC_ACT_CHANGED);
             return 1;
         }
@@ -663,6 +750,8 @@ int cc_drag(struct cc_state *cc, int px, int py)
 int cc_release(struct cc_state *cc)
 {
     if (!cc || cc->drag_kind == CC_HIT_NONE) return 0;
+    /* The volume slider sounds when let go, as plasma-pa's does. */
+    if (cc->drag_kind == CC_HIT_VOL_SLIDER && cc->have_vol && base_audio_feedback) base_audio_feedback();
     cc->drag_kind = CC_HIT_NONE;
     return 0;
 }

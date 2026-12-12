@@ -261,6 +261,7 @@ static int current_language(void)
 }
 static char wallpaper_path[512]; /* rc.conf's wallpaper: the shared display's (swaybg) */
 static char cc_items_cfg[256];   /* rc.conf's control_center_items: visible Control Center controls */
+static int volume_feedback = 1;  /* rc.conf's volume_feedback: the sound theme's audio-volume-change on volume changes */
 static char terminal_key[128], lock_key[128], home_key[256], search_key[128], tablet_key[128];
 static char internal_input_cfg[256];
 enum { TABLET_POLICY_OFF, TABLET_POLICY_TABLET, TABLET_POLICY_ON };
@@ -1342,7 +1343,7 @@ static const struct rc_binding rc_bindings[] = {
     ENUM("auto_rotate", auto_rotate_mode, auto_rotate_options, TABLET_POLICY_OFF),
     ENUM("tablet_disable_input", tablet_disable_input_mode, tablet_input_options, TABLET_POLICY_OFF),
     ENUM("osk", osk_mode, osk_options, OSK_POLICY_TABLET),
-    RC("osk_dock", NOT0, osk_dock, .def = 1),
+    RC("osk_dock", NOT0, osk_dock, .def = 1), RC("volume_feedback", NOT0, volume_feedback, .def = 1),
     RC("osk_height", INT, osk_row_height, .flags = RC_CLAMP, .def = OSK_ROW_HEIGHT_DEF, .min = OSK_ROW_HEIGHT_MIN, .max = OSK_ROW_HEIGHT_MAX),
     RC("touchpad_scroll", ENUM, tp_scroll, .options = tp_scroll_options,
        .count = sizeof tp_scroll_options / sizeof *tp_scroll_options, .def = LABWC_TP_SCROLL_AUTO, .seen = &tp_scroll_seen),
@@ -2985,7 +2986,7 @@ enum setting_id {
     SR_GPU_DRIVER, SR_GPU_GSP, SR_GPU_UNLOCK, SR_GPU_POWER, SR_NVIDIA_POWERD, SR_GPU_GRAPHICS, SR_GPU_MUX, SR_GPU_DGPU,
     SR_STORAGE_VOLS, SR_STORAGE_DISKS, SR_SSH, SR_SSH_PORT, SR_SSH_PASSWORD, SR_SSH_KEYS, SR_SSH_HOST,
     SR_VM_APPS, SR_VM_NEW, SR_WINMAINT_CONF, SR_WINISO, SR_WINISO_LANG, SR_WINISO_CHECK,
-    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_RULE, SR_COUNT
+    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_RULE, SR_VOLUME_FEEDBACK, SR_COUNT
 };
 
 /* The cloud service's status (rclone-client): name, path, state, last
@@ -5929,7 +5930,7 @@ static void flush_ui_caches(void)
 
 #define ROWS(a) ((int)(sizeof(a) / sizeof *(a)))
 enum setting_section {
-    SS_POINTER, SS_KEYBOARD, SS_DISPLAY, SS_TABLET, SS_GRAPHICS, SS_BT, SS_PAIR, SS_LINK,
+    SS_POINTER, SS_KEYBOARD, SS_DISPLAY, SS_TABLET, SS_GRAPHICS, SS_SOUND, SS_BT, SS_PAIR, SS_LINK,
     SS_POWER, SS_GPU_POWER, SS_BLANK, SS_BATTERY, SS_NET, SS_TS, SS_SSH, SS_CL, SS_TR, SS_TERM,
     SS_STORAGE, SS_CLOUD, SS_COMPUTE, SS_VM, SS_WIN, SS_WINISO, SS_COLORS, SS_WP, SS_CC, SS_RULES,
     SS_KEYS, SS_SEARCH, SS_LANG, SS_TIME, SS_USERS, SS_LOCK, SS_THREAT, SS_DISK, SS_DURESS,
@@ -5939,6 +5940,7 @@ static const struct { int category; const char *title; } setting_sections[] = {
     { CAT_INPUT, N_("Mouse & Touchpad") }, { CAT_INPUT, N_("Keyboard") },
     { CAT_INPUT, N_("Display & Monitor") }, { CAT_INPUT, N_("Tablet Mode") },
     { CAT_INPUT, N_("NVIDIA GPU") },
+    { CAT_DEVICES, N_("Sound") },
     { CAT_DEVICES, N_("Bluetooth") }, { CAT_DEVICES, N_("Paired Devices") }, { CAT_DEVICES, N_("Debug Cable") },
     { CAT_POWER, N_("Power Management") }, { CAT_POWER, N_("NVIDIA GPU power") },
     { CAT_POWER, N_("Display") }, { CAT_POWER, N_("Battery & Energy") },
@@ -6069,6 +6071,8 @@ static const struct setting_row setting_rows[] = {
            .hint = N_("Enter twice: enable or disable the dGPU only when firmware confirms it is safe.")),
     ACTION(GPU_UNLOCK, GRAPHICS, ACTION, N_("NVIDIA GPU unlock (gpu-unlock)"), gpu_unlock_action, .remove = gpu_unlock_remove_row,
            .hint = N_("Enter: fetch gpu-unlock from GitHub and build it, or turn it on or off   Delete: remove")),
+    BOOL(VOLUME_FEEDBACK, SOUND, SWITCH, N_("Volume change sound"), 0, "volume_feedback", volume_feedback, "1", "0",
+         N_("A short sound plays on the output when its volume changes or it is chosen."), N_("No sound when the volume changes.")),
     MODULE(BT, BT, "bluetooth"), ENABLE(BT_ENABLE, BT, N_("Bluetooth service"), "bluetooth"),
     ACTION(BT_DEVICES, BT, SUBPAGE, N_("Bluetooth devices"), open_bluetooth_devices, .flags = SF_IND,
            .hint = N_("Enter: open Bluetooth devices in bluetui (the service must be on).")),
@@ -6607,6 +6611,7 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
         return;
     }
     case SR_IME_EN: describe_switch(v, ime_en, module_id_installed("ime") ? NULL : _("  (input method not installed)")); return;
+    case SR_VOLUME_FEEDBACK: describe_switch(v, volume_feedback, module_id_installed("audio") ? NULL : _("  (audio not installed)")); return;
     case SR_SEARCH_DOCS: describe_switch(v, search_docs, search_on ? "" : _("  (search service off)")); return;
     case SR_GPU_DRIVER: {
         char state[128], inner[96];
@@ -7990,7 +7995,9 @@ static int open_page(const char *name)
     for (size_t i = 0; i < sizeof pages / sizeof *pages; i++) {
         if (strcmp(name, pages[i].name) != 0) continue;
         show_category(pages[i].category, 1);
+        /* "devices" is the top bar's Bluetooth block's page: it opens on Bluetooth. */
         selected = strcmp(name, "control-center") == 0 ? SR_CONTROL_CENTER :
+                   pages[i].category == CAT_DEVICES ? SR_BT :
                    pages[i].category == CAT_TIME ? SR_TZ :
                    pages[i].category == CAT_SYSTEM ? SR_HWINFO : first_setting();
         editing = 0;

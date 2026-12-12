@@ -9,6 +9,7 @@
 #endif
 #include <dirent.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,9 @@
 #include <unistd.h>
 
 #include "base.h"
+#ifdef CONFIG_PIPEWIRE
+#include "audio.h"
+#endif
 #include "exec.h"
 #include "power-supply.h"
 
@@ -136,12 +140,7 @@ static void update_battery(void)
     }
 }
 
-static struct base_child wp_child = { .pid = -1, .phase = BC_DONE };
-static int wp_stale, wp_which; /* stale: key press superseded query; which: 0 sink, 1 source */
-static char wp_buf[64];
-static const char *const wp_nodes[] = { "@DEFAULT_AUDIO_SINK@", "@DEFAULT_AUDIO_SOURCE@" };
-
-static void wpctl_reset(int which)
+static void audio_reset_fields(int which)
 {
     if (!which) {
         /* TRANSLATORS: status bar: keep short. */
@@ -152,6 +151,131 @@ static void wpctl_reset(int which)
         snprintf(fields.mic, sizeof fields.mic, "%s", _("Mic --"));
     }
 }
+
+static void audio_format_fields(int which, int pct, int muted)
+{
+    if (!which) {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(cached_audio, sizeof cached_audio, muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), pct);
+        snprintf(fields.volume, sizeof fields.volume, muted ? _("Vol muted") : _("Vol %d%%"), pct);
+    } else {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(fields.mic, sizeof fields.mic, muted ? _("Mic muted") : _("Mic %d%%"), pct);
+    }
+}
+
+#ifdef CONFIG_PIPEWIRE
+static struct audio_state pw_audio;
+static int pw_audio_ready, pw_persistent, pw_cc_open;
+
+static int pw_socket_present(void)
+{
+    const char *remote = getenv("PIPEWIRE_REMOTE");
+    if (remote && remote[0]) {
+        if (remote[0] == '/') return access(remote, F_OK) == 0;
+    }
+    const char *pw_dir = getenv("PIPEWIRE_RUNTIME_DIR");
+    if (pw_dir && pw_dir[0]) {
+        char path[256];
+        int n = snprintf(path, sizeof path, "%s/%s", pw_dir, (remote && remote[0]) ? remote : "pipewire-0");
+        if (n > 0 && (size_t)n < sizeof path && access(path, F_OK) == 0) return 1;
+    }
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && xdg[0]) {
+        char path[256];
+        int n = snprintf(path, sizeof path, "%s/%s", xdg, (remote && remote[0]) ? remote : "pipewire-0");
+        if (n > 0 && (size_t)n < sizeof path && access(path, F_OK) == 0) return 1;
+    }
+    if (access("/run/user/0/pipewire-0", F_OK) == 0) return 1;
+    if (access("/run/pipewire/pipewire-0", F_OK) == 0) return 1;
+    return 0;
+}
+
+static const struct audio_node *pw_default_node(enum audio_node_kind kind)
+{
+    const struct audio_node *n = audio_find_by_ref(&pw_audio, audio_default_name(&pw_audio, kind), kind);
+    if (n) return n;
+    for (int i = 0; i < pw_audio.nnodes; i++)
+        if (pw_audio.nodes[i].kind == kind) return &pw_audio.nodes[i];
+    return NULL;
+}
+
+static void pw_apply_status_fields(void)
+{
+    const struct audio_node *sink = pw_default_node(AUDIO_NODE_SINK);
+    if (sink) audio_format_fields(0, audio_node_volume_pct(&pw_audio, sink), audio_node_is_muted(&pw_audio, sink));
+    else audio_reset_fields(0);
+    if (want_fields) {
+        const struct audio_node *src = pw_default_node(AUDIO_NODE_SOURCE);
+        if (src) audio_format_fields(1, audio_node_volume_pct(&pw_audio, src), audio_node_is_muted(&pw_audio, src));
+        else audio_reset_fields(1);
+    }
+}
+
+static int pw_ensure_conn(int *oneshot_out)
+{
+    if (!pw_audio_ready) {
+        audio_init(&pw_audio);
+        pw_audio_ready = 1;
+    }
+    if (pw_audio.connected) {
+        (void)audio_iterate(&pw_audio);
+        if (oneshot_out) *oneshot_out = 0;
+        return pw_audio.connected ? 0 : -1;
+    }
+    if (!pw_socket_present()) return -1;
+    if (audio_connect(&pw_audio) < 0) return -1;
+    /* Act only on the whole graph: before the round trips end, the default
+     * sink's metadata or its volume may not be known yet, and a change would
+     * land on another sink. Local PipeWire answers in milliseconds. */
+    if (audio_sync_wait(&pw_audio, 1000) < 0) {
+        audio_disconnect(&pw_audio);
+        return -1;
+    }
+    pw_apply_status_fields();
+    if (oneshot_out) *oneshot_out = (!pw_persistent && !pw_cc_open);
+    return pw_audio.connected ? 0 : -1;
+}
+
+static void pw_maybe_drop(int oneshot)
+{
+    if (oneshot && !pw_persistent && !pw_cc_open) audio_disconnect(&pw_audio);
+}
+
+static void pw_status_step(double now)
+{
+    if (!pw_persistent && !pw_cc_open) audio_event_sound_idle();
+    if (pw_audio_ready && pw_audio.connected) {
+        (void)audio_iterate(&pw_audio);
+        if (pw_audio.connected) {
+            pw_apply_status_fields();
+            last_audio_poll = now;
+            audio_dirty = 0;
+            return;
+        }
+    }
+    if (!audio_dirty && now - last_audio_poll < 5.0) return;
+    last_audio_poll = now;
+    audio_dirty = 0;
+    if (!pw_socket_present()) {
+        audio_reset_fields(0);
+        fields.mic[0] = '\0';
+        return;
+    }
+    int oneshot = 0;
+    if (pw_ensure_conn(&oneshot) == 0) {
+        pw_apply_status_fields();
+        pw_maybe_drop(oneshot);
+    } else {
+        audio_reset_fields(0);
+        fields.mic[0] = '\0';
+    }
+}
+#else
+static struct base_child wp_child = { .pid = -1, .phase = BC_DONE };
+static int wp_stale, wp_which; /* stale: key press superseded query; which: 0 sink, 1 source */
+static char wp_buf[64];
+static const char *const wp_nodes[] = { "@DEFAULT_AUDIO_SINK@", "@DEFAULT_AUDIO_SOURCE@" };
 
 static int wpctl_parse(const char *out, int *pct_out, int *muted_out)
 {
@@ -166,15 +290,8 @@ static int wpctl_parse(const char *out, int *pct_out, int *muted_out)
 static void wpctl_apply(int which, const char *out)
 {
     int pct = 0, muted = 0;
-    if (wpctl_parse(out, &pct, &muted) < 0) { wpctl_reset(which); return; }
-    if (!which) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(cached_audio, sizeof cached_audio, muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), pct);
-        snprintf(fields.volume, sizeof fields.volume, muted ? _("Vol muted") : _("Vol %d%%"), pct);
-    } else {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.mic, sizeof fields.mic, muted ? _("Mic muted") : _("Mic %d%%"), pct);
-    }
+    if (wpctl_parse(out, &pct, &muted) < 0) { audio_reset_fields(which); return; }
+    audio_format_fields(which, pct, muted);
 }
 
 /* A supplied child state starts a nonblocking draw query; key presses run
@@ -218,14 +335,14 @@ static void wpctl_async_step(double now)
         wp_child.pid = -1;
         if (wp_stale) return;
         if (ok) wpctl_apply(wp_which, wp_buf);
-        else wpctl_reset(wp_which);
+        else audio_reset_fields(wp_which);
         if (!wp_which && want_fields && access("/run/user/0/pipewire-0", F_OK) == 0 &&
             access("/usr/bin/wpctl", X_OK) == 0 && wpctl_async_start(1) < 0)
-            wpctl_reset(1);
+            audio_reset_fields(1);
         return;
     }
     if (access("/run/user/0/pipewire-0", F_OK) != 0) {
-        wpctl_reset(0);
+        audio_reset_fields(0);
         fields.mic[0] = '\0';
         last_audio_poll = now;
         audio_dirty = 0;
@@ -235,12 +352,13 @@ static void wpctl_async_step(double now)
     last_audio_poll = now;
     audio_dirty = 0;
     if (access("/usr/bin/wpctl", X_OK) == 0) {
-        if (wpctl_async_start(0) < 0) wpctl_reset(0);
+        if (wpctl_async_start(0) < 0) audio_reset_fields(0);
     } else {
-        wpctl_reset(0);
-        if (want_fields) wpctl_reset(1);
+        audio_reset_fields(0);
+        if (want_fields) audio_reset_fields(1);
     }
 }
+#endif
 
 static void update_memory(void)
 {
@@ -700,8 +818,12 @@ static void poll_status(void)
         last_poll = last_bat_poll = last_audio_poll = last_bt_poll = -10.0;
         audio_dirty = 1;
     }
-    /* Always drain completed async wpctl/D-Bus replies without blocking. */
+    /* Always drain completed async audio/D-Bus replies without blocking. */
+#ifdef CONFIG_PIPEWIRE
+    pw_status_step(now);
+#else
     wpctl_async_step(now);
+#endif
 #ifdef CONFIG_NETWORKMANAGER
     if (bt_in_flight) drain_glib();
 #endif
@@ -719,6 +841,209 @@ static void poll_status(void)
     }
 }
 
+#ifdef CONFIG_PIPEWIRE
+int base_audio_get(int *pct, int *muted)
+{
+    int oneshot = 0;
+    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
+    if (!s) {
+        pw_apply_status_fields();
+        pw_maybe_drop(oneshot);
+        return -1;
+    }
+    int p = base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100);
+    int m = audio_node_is_muted(&pw_audio, s) ? 1 : 0;
+    pw_apply_status_fields();
+    pw_maybe_drop(oneshot);
+    if (pct) *pct = p;
+    if (muted) *muted = m;
+    return 0;
+}
+
+int base_audio_set(int pct, int unmute)
+{
+    int oneshot = 0;
+    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
+    if (!s) {
+        pw_maybe_drop(oneshot);
+        return -1;
+    }
+    pct = base_clamp(pct, 0, 100);
+    if (unmute && audio_node_is_muted(&pw_audio, s))
+        (void)audio_set_prop(&pw_audio, s->id, 1, 0);
+    /* The level shown (base_audio_get caps it at 100) already: nothing to
+     * write, so an unmute keeps a level the mixer raised above 100%. */
+    int rc = pct == base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100) ? 0 :
+             audio_set_prop(&pw_audio, s->id, 0, pct);
+    pw_apply_status_fields();
+    audio_dirty = 1;
+    last_audio_poll = uptime();
+    pw_maybe_drop(oneshot);
+    return rc == 0 ? 0 : -1;
+}
+
+/* The volume feedback sound on SINK, the XDG sound naming event a desktop
+ * volume control plays (plasma-pa volumefeedback.cpp), unless rc.conf has
+ * volume_feedback="0". */
+static void pw_feedback(const char *sink)
+{
+    char on[8];
+    if (!rc_get("volume_feedback", on, sizeof on) || strcmp(on, "0"))
+        (void)audio_event_sound("audio-volume-change", sink);
+}
+
+int base_audio_key(int action_key, char *toast, size_t size)
+{
+    if (action_key != K_VOL_UP && action_key != K_VOL_DOWN &&
+        action_key != K_VOL_MUTE && action_key != K_MIC_MUTE)
+        return -1;
+    int oneshot = 0;
+    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    int is_mic = action_key == K_MIC_MUTE;
+    const struct audio_node *n = pw_default_node(is_mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
+    if (!n) {
+        audio_reset_fields(is_mic);
+        pw_maybe_drop(oneshot);
+        return -1;
+    }
+    int rc = -1, feedback = 0;
+    switch (action_key) {
+    case K_VOL_UP: {
+        if (audio_node_is_muted(&pw_audio, n)) (void)audio_set_prop(&pw_audio, n->id, 1, 0);
+        int next = base_clamp(audio_node_volume_pct(&pw_audio, n) + 5, 0, 100);
+        rc = audio_set_prop(&pw_audio, n->id, 0, next);
+        feedback = 1;
+        break;
+    }
+    case K_VOL_DOWN: {
+        int next = base_clamp(audio_node_volume_pct(&pw_audio, n) - 5, 0, 100);
+        rc = audio_set_prop(&pw_audio, n->id, 0, next);
+        feedback = 1;
+        break;
+    }
+    case K_VOL_MUTE:
+    case K_MIC_MUTE: {
+        int unmute = audio_node_is_muted(&pw_audio, n);
+        rc = audio_set_prop(&pw_audio, n->id, 1, unmute ? 0 : 1);
+        feedback = unmute && !is_mic; /* the mute key sounds only when it unmutes the output */
+        break;
+    }
+    default:
+        break;
+    }
+    if (rc == 0 && feedback) pw_feedback(n->name);
+    pw_apply_status_fields();
+    if (is_mic && !want_fields)
+        audio_format_fields(1, audio_node_volume_pct(&pw_audio, n), audio_node_is_muted(&pw_audio, n));
+    audio_dirty = 1;
+    last_audio_poll = uptime();
+    pw_maybe_drop(oneshot);
+    if (toast && size)
+        snprintf(toast, size, " [%s] ", is_mic && fields.mic[0] ? fields.mic : cached_audio);
+    return rc < 0 ? -1 : 0;
+}
+
+int base_audio_sinks(struct base_audio_sink *out, int max)
+{
+    if (!out || max <= 0) return 0;
+    int oneshot = 0;
+    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    const struct audio_node *def = pw_default_node(AUDIO_NODE_SINK);
+    int n = 0;
+    for (int i = 0; i < pw_audio.nnodes && n < max; i++) {
+        const struct audio_node *s = &pw_audio.nodes[i];
+        if (s->kind != AUDIO_NODE_SINK) continue;
+        struct base_audio_sink *dst = &out[n++];
+        dst->id = s->id;
+        base_copy_z(dst->name, sizeof dst->name, s->name);
+        audio_format_label(&pw_audio, s, dst->label, sizeof dst->label);
+        if (!dst->label[0]) base_copy_z(dst->label, sizeof dst->label, s->name);
+        dst->is_default = (def && s->id == def->id) ? 1 : 0;
+        dst->pct = base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100);
+        dst->muted = audio_node_is_muted(&pw_audio, s) ? 1 : 0;
+    }
+    pw_maybe_drop(oneshot);
+    return n;
+}
+
+int base_audio_set_default(const char *name)
+{
+    if (!name || !name[0]) return -1;
+    int oneshot = 0;
+    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    int rc = audio_set_default(&pw_audio, AUDIO_NODE_SINK, name);
+    if (rc == 0) {
+        (void)audio_sync_wait(&pw_audio, 150);
+        int64_t deadline = base_monotonic_ms() + 150;
+        while (pw_audio.connected) {
+            const char *cur = audio_default_name(&pw_audio, AUDIO_NODE_SINK);
+            if (cur && !strcmp(cur, name)) break;
+            int64_t left = deadline - base_monotonic_ms();
+            if (left <= 0) break;
+            int fd = audio_poll_fd(&pw_audio);
+            if (fd < 0) break;
+            struct pollfd pfd = { .fd = fd, .events = POLLIN };
+            int r = poll(&pfd, 1, (int)left);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            (void)audio_iterate(&pw_audio);
+        }
+        pw_apply_status_fields();
+        audio_dirty = 1;
+        last_audio_poll = uptime();
+        pw_feedback(name); /* the chosen output sounds; a muted or 0% one stays silent */
+    }
+    pw_maybe_drop(oneshot);
+    return rc == 0 ? 0 : -1;
+}
+
+void base_audio_feedback(void)
+{
+    int oneshot = 0;
+    if (pw_ensure_conn(&oneshot) < 0) return;
+    const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
+    if (s) pw_feedback(s->name);
+    pw_maybe_drop(oneshot);
+}
+
+static void pw_set_hold(int *slot, int on)
+{
+    *slot = on ? 1 : 0;
+    if (*slot) {
+        if (pw_socket_present()) (void)pw_ensure_conn(NULL);
+        return;
+    }
+    if (pw_persistent || pw_cc_open) return;
+    audio_event_sound_idle();
+    if (pw_audio_ready && pw_audio.connected) audio_disconnect(&pw_audio);
+}
+
+void base_audio_cc_active(int active) { pw_set_hold(&pw_cc_open, active); }
+
+int base_audio_fd(void)
+{
+    return (pw_audio_ready && pw_audio.connected) ? audio_poll_fd(&pw_audio) : -1;
+}
+
+int base_audio_poll_step(void)
+{
+    if (!pw_audio_ready || !pw_audio.connected) return 0;
+    int ch = audio_iterate(&pw_audio);
+    if (ch) {
+        if (pw_audio.connected) pw_apply_status_fields();
+        else {
+            audio_reset_fields(0);
+            fields.mic[0] = '\0';
+        }
+    }
+    if (!pw_persistent && !pw_cc_open && pw_audio.connected) audio_disconnect(&pw_audio);
+    return ch;
+}
+
+void base_audio_set_persistent(int on) { pw_set_hold(&pw_persistent, on); }
+#else
 int base_audio_get(int *pct, int *muted)
 {
     if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
@@ -747,7 +1072,7 @@ int base_audio_set(int pct, int unmute)
     if (wpctl_run(NULL, (char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0)
         wpctl_apply(0, line);
     else
-        wpctl_reset(0);
+        audio_reset_fields(0);
     wp_stale = wp_child.pid > 0;
     audio_dirty = 1;
     last_audio_poll = uptime();
@@ -779,7 +1104,7 @@ int base_audio_key(int action_key, char *toast, size_t size)
     if (wpctl_run(NULL, (char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0)
         wpctl_apply(which, line);
     else
-        wpctl_reset(which);
+        audio_reset_fields(which);
     wp_stale = wp_child.pid > 0;
     audio_dirty = 1;
     last_audio_poll = uptime();
@@ -787,6 +1112,44 @@ int base_audio_key(int action_key, char *toast, size_t size)
         snprintf(toast, size, " [%s] ", action_key == K_MIC_MUTE && fields.mic[0] ? fields.mic : cached_audio);
     return rc < 0 ? -1 : 0;
 }
+
+int base_audio_sinks(struct base_audio_sink *out, int max)
+{
+    (void)out;
+    (void)max;
+    return -1;
+}
+
+int base_audio_set_default(const char *name)
+{
+    (void)name;
+    return -1;
+}
+
+void base_audio_feedback(void)
+{
+}
+
+void base_audio_cc_active(int active)
+{
+    (void)active;
+}
+
+int base_audio_fd(void)
+{
+    return -1;
+}
+
+int base_audio_poll_step(void)
+{
+    return 0;
+}
+
+void base_audio_set_persistent(int on)
+{
+    (void)on;
+}
+#endif
 
 /* The local time, in the time zone of /etc/localtime as it is now: tzset
  * reads it again when /etc/localtime changes (settings or automatic time zone),

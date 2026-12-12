@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-11 20:44+0000\n"
+"POT-Creation-Date: 2026-12-11 23:36+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -48,6 +48,30 @@ msgstr ""
 
 #: base/app-state.c base/jobs.c
 msgid "stopping"
+msgstr ""
+
+#: base/audio.c
+msgid "Speaker test stream error"
+msgstr ""
+
+#: base/audio.c
+msgid "Audio service is not running"
+msgstr ""
+
+#: base/audio.c
+msgid "Cannot bind PipeWire registry"
+msgstr ""
+
+#: base/audio.c
+msgid "Audio service disconnected"
+msgstr ""
+
+#: base/audio.c
+msgid "PipeWire support is not built"
+msgstr ""
+
+#: base/audio.c
+msgid "output stream did not connect in time"
 msgstr ""
 
 #: base/backlight.c
@@ -274,6 +298,24 @@ msgid "Control Center"
 msgstr ""
 
 #: base/control-center.c
+msgid "Mute"
+msgstr ""
+
+#: base/control-center.c
+msgid "Unmute"
+msgstr ""
+
+#: base/control-center.c
+#, c-format
+msgid "Volume Muted · %s"
+msgstr ""
+
+#: base/control-center.c
+#, c-format
+msgid "Volume %d%% · %s"
+msgstr ""
+
+#: base/control-center.c
 msgid "Volume Muted"
 msgstr ""
 
@@ -282,12 +324,12 @@ msgstr ""
 msgid "Volume %d%%"
 msgstr ""
 
-#: base/control-center.c
-msgid "Mute"
+#: base/control-center.c progs/mixer.c
+msgid "Default"
 msgstr ""
 
 #: base/control-center.c
-msgid "Unmute"
+msgid "Use"
 msgstr ""
 
 #: base/control-center.c
@@ -8557,22 +8599,6 @@ msgid "Stop active speaker test or microphone check"
 msgstr ""
 
 #: progs/mixer.c
-msgid "Speaker test stream error"
-msgstr ""
-
-#: progs/mixer.c
-msgid "Audio service is not running"
-msgstr ""
-
-#: progs/mixer.c
-msgid "Cannot bind PipeWire registry"
-msgstr ""
-
-#: progs/mixer.c
-msgid "Audio service disconnected"
-msgstr ""
-
-#: progs/mixer.c
 #, c-format
 msgid "Speaker test failed: %s"
 msgstr ""
@@ -8805,10 +8831,6 @@ msgid "(%d profiles)"
 msgstr ""
 
 #: progs/mixer.c
-msgid "Default"
-msgstr ""
-
-#: progs/mixer.c
 msgid " (0% — press Right)"
 msgstr ""
 
@@ -8890,10 +8912,6 @@ msgstr ""
 
 #: progs/mixer.c
 msgid "Stopped."
-msgstr ""
-
-#: progs/mixer.c
-msgid "output stream did not connect in time"
 msgstr ""
 
 #: progs/mixer.c
@@ -16261,6 +16279,10 @@ msgstr ""
 msgid "NVIDIA GPU"
 msgstr ""
 
+#: progs/settings.c progs/view-pdf-ui.inc
+msgid "Sound"
+msgstr ""
+
 #: progs/settings.c
 msgid "Debug Cable"
 msgstr ""
@@ -16570,6 +16592,19 @@ msgstr ""
 msgid ""
 "Enter: fetch gpu-unlock from GitHub and build it, or turn it on or off   "
 "Delete: remove"
+msgstr ""
+
+#: progs/settings.c
+msgid "Volume change sound"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"A short sound plays on the output when its volume changes or it is chosen."
+msgstr ""
+
+#: progs/settings.c
+msgid "No sound when the volume changes."
 msgstr ""
 
 #: progs/settings.c
@@ -17636,6 +17671,10 @@ msgstr[1] ""
 
 #: progs/settings.c
 msgid "  (input method not installed)"
+msgstr ""
+
+#: progs/settings.c
+msgid "  (audio not installed)"
 msgstr ""
 
 #: progs/settings.c
@@ -19111,10 +19150,6 @@ msgstr ""
 
 #: progs/view-pdf-ui.inc
 msgid "Movie"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "Sound"
 msgstr ""
 
 #: progs/view-pdf-ui.inc

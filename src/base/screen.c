@@ -65,6 +65,9 @@ __attribute__((weak)) int key_action(int key, int mods);
 __attribute__((weak)) int key_action_is_system(int key);
 __attribute__((weak)) void panel_set_osk_state(int state);
 __attribute__((weak)) int base_audio_key(int action_key, char *toast, size_t size);
+__attribute__((weak)) void base_audio_cc_active(int active);
+__attribute__((weak)) int base_audio_fd(void);
+__attribute__((weak)) int base_audio_poll_step(void);
 __attribute__((weak)) int base_brightness_key(int action_key, char *toast, size_t size);
 __attribute__((weak)) int rc_read(void (*fn)(const char *, const char *, void *), void *arg);
 __attribute__((weak)) int rc_has(const char *key);
@@ -3848,6 +3851,7 @@ static void direct_cc_close(int flush)
     direct_cc_slot = -999;
     direct_cc_ox = direct_cc_oy = direct_cc_pw = direct_cc_ph = 0;
     direct_cc_prev_ox = direct_cc_prev_oy = direct_cc_prev_pw = direct_cc_prev_ph = 0;
+    if (was_open && base_audio_cc_active) base_audio_cc_active(0);
     if (direct_cc_ready && cc_cancel) cc_cancel(&direct_cc);
     free(direct_cc_under);
     direct_cc_under = NULL;
@@ -3879,6 +3883,7 @@ static void direct_cc_open_at(int out_idx)
         direct_cc_ready = 1;
     }
     direct_cc_output = (extended && out_idx >= 0 && (uint32_t)out_idx < noutputs) ? out_idx : 0;
+    if (base_audio_cc_active) base_audio_cc_active(1);
     struct cc_host host = direct_cc_host_spec();
     cc_refresh(&direct_cc, &host);
     direct_cc_open = 1;
@@ -3997,6 +4002,26 @@ static void direct_cc_on_action(enum cc_action act, void *arg)
 int screen_cc_open(void)
 {
     return direct_cc_open && !window_mode && !tty_on();
+}
+
+int screen_cc_poll_fd(void)
+{
+    return (direct_cc_open && base_audio_fd) ? base_audio_fd() : -1;
+}
+
+int screen_cc_tick(void)
+{
+    if (!direct_cc_open) return -1;
+    if (base_audio_poll_step && base_audio_poll_step()) {
+        if (direct_cc_ready && cc_refresh) {
+            struct cc_host host = direct_cc_host_spec();
+            cc_refresh(&direct_cc, &host);
+        }
+        direct_cc_dirty = 1;
+        direct_cc_redraw_bar(1);
+        if (card >= 0 && noutputs && !lent && !window_mode && !tty_on()) screen_flush();
+    }
+    return -1;
 }
 
 int screen_cc_key(int key)

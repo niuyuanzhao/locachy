@@ -17,6 +17,7 @@
  */
 #define CC_LOGICAL_W 400
 #define CC_BT_MAX    4
+#define CC_AUDIO_MAX 4
 #define CC_HITS_MAX  48
 
 enum cc_item_bit {
@@ -52,6 +53,7 @@ enum cc_hit_kind {
     CC_HIT_VOL_MINUS,
     CC_HIT_VOL_SLIDER,
     CC_HIT_VOL_PLUS,
+    CC_HIT_AUDIO_SINK,
     CC_HIT_BRI_MINUS,
     CC_HIT_BRI_SLIDER,
     CC_HIT_BRI_PLUS,
@@ -108,6 +110,9 @@ struct cc_state {
     uint32_t items_mask;
     struct cc_host host;
     int have_vol, vol_pct, vol_muted;
+    char vol_sink_label[128];
+    struct base_audio_sink audio_sinks[CC_AUDIO_MAX];
+    int sink_count;
     int have_bri, bri_pct;
     int has_accel, rotate_on;
     int has_internal_input, input_enabled;

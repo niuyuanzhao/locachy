@@ -190,6 +190,8 @@ __attribute__((weak)) void ime_set_caps(int locked);
  * when screen.c is absent. */
 __attribute__((weak)) int screen_osk_tick_ms(void);
 __attribute__((weak)) int screen_cc_key(int key);
+__attribute__((weak)) int screen_cc_poll_fd(void);
+__attribute__((weak)) int screen_cc_tick(void);
 
 static int has(const unsigned long *bits, int n)
 {
@@ -1485,7 +1487,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
     const struct transport *t = key_transport();
     if (t) return transport_poll(t, extra, nextra, timeout_ms);
 #endif
-    size_t size = MAX_KEYBOARDS + 2 + nextra;
+    size_t size = MAX_KEYBOARDS + 3 + nextra;
     struct pollfd stack_p[64];
     struct pollfd *p = size <= 64 ? stack_p : calloc(size, sizeof *p);
     if (!p) return 0;
@@ -1500,9 +1502,11 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         int handled = 0, queued = kq_take_key(&handled);
         if (handled) { result = queued; break; }
         int n = 0, ctl = control_fd(), ctl_i = -1, ptr = pointer_fd(), ptr_i = -1;
+        int cc_fd = screen_cc_poll_fd ? screen_cc_poll_fd() : -1, cc_i = -1;
         for (int i = 0; i < count; i++) p[n++] = (struct pollfd){ .fd = keyboards[i], .events = POLLIN };
         if (ctl >= 0) { ctl_i = n; p[n++] = (struct pollfd){ .fd = ctl, .events = POLLIN }; }
         if (ptr >= 0) { ptr_i = n; p[n++] = (struct pollfd){ .fd = ptr, .events = POLLIN }; }
+        if (cc_fd >= 0) { cc_i = n; p[n++] = (struct pollfd){ .fd = cc_fd, .events = POLLIN }; }
         for (size_t i = 0; i < nextra; i++) p[n + i] = extra[i];
         int wait_ms = timeout_ms;
         if (timeout_ms > 0) {
@@ -1510,9 +1514,11 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
             wait_ms = left > 0 ? (int)left : 0;
         }
         int osk_ms = screen_osk_tick_ms ? screen_osk_tick_ms() : -1;
+        int cc_ms = screen_cc_tick ? screen_cc_tick() : -1;
         queued = kq_take_key(&handled);
         if (handled) { result = queued; break; }
         if (osk_ms >= 0 && (wait_ms < 0 || osk_ms < wait_ms)) wait_ms = osk_ms;
+        if (cc_ms >= 0 && (wait_ms < 0 || cc_ms < wait_ms)) wait_ms = cc_ms;
         errno = 0;
         int r = poll(p, (nfds_t)((size_t)n + nextra), wait_ms);
         /* A signal ends the wait with no key and errno EINTR, so a program
@@ -1520,6 +1526,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         if (r < 0) { result = 0; break; }
         if (r == 0) {
             if (screen_osk_tick_ms) (void)screen_osk_tick_ms();
+            if (screen_cc_tick) (void)screen_cc_tick();
             queued = kq_take_key(&handled);
             if (handled) { result = queued; break; }
             if (timeout_ms == 0 || (timeout_ms > 0 && base_monotonic_ms() >= deadline)) { result = 0; break; }
@@ -1533,6 +1540,9 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
             break;
         }
         if (ptr_i >= 0 && (p[ptr_i].revents & POLLIN)) pointer_dispatch(); /* the cursor moves now; events below */
+        if (cc_i >= 0 && (p[cc_i].revents & (POLLIN | POLLERR | POLLHUP))) {
+            if (screen_cc_tick) (void)screen_cc_tick();
+        }
         int ready = 0;
         for (size_t i = 0; i < nextra; i++) {
             extra[i].revents = p[n + i].revents;

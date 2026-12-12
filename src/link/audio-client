@@ -80,6 +80,8 @@ cleanup() {
         wait "${children[@]}" 2>/dev/null || true
     fi
     [ ! -L "$XDG_RUNTIME_DIR/pipewire-0" ] || rm -f "$XDG_RUNTIME_DIR/pipewire-0"
+    [ ! -L "$XDG_RUNTIME_DIR/pulse/native" ] || rm -f "$XDG_RUNTIME_DIR/pulse/native"
+    rmdir "$XDG_RUNTIME_DIR/pulse" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
@@ -135,6 +137,11 @@ as_server PULSE_RUNTIME_PATH="$pulse_runtime" /usr/bin/pipewire-pulse >/dev/null
 children+=("$!")
 await_socket "$!" "$pulse_runtime/host/native" pipewire-pulse
 await_socket "$!" "$pulse_runtime/restricted/native" pipewire-pulse
+# Root's PulseAudio clients (libcanberra's pulse driver: the volume change
+# sound) connect through XDG_RUNTIME_DIR/pulse/native, where libpulse looks:
+# the host socket, "default" access as pipewire-0's (50-locachy-pulse.conf).
+install -d -m 0700 "$XDG_RUNTIME_DIR/pulse"
+ln -sfn "$pulse_runtime/host/native" "$XDG_RUNTIME_DIR/pulse/native"
 
 status=0
 wait -n "${children[@]}" || status=$?

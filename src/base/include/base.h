@@ -875,6 +875,23 @@ int ui_help(const char *title, const struct ui_help_line *lines);
 int base_audio_key(int action_key, char *toast, size_t size);
 int base_audio_get(int *pct, int *muted);
 int base_audio_set(int pct, int unmute);
+struct base_audio_sink {
+    uint32_t id;
+    char name[128];
+    char label[128];
+    int is_default;
+    int pct;
+    int muted;
+};
+int base_audio_sinks(struct base_audio_sink *out, int max);
+int base_audio_set_default(const char *name);
+/* The volume feedback sound on the default output (rc.conf volume_feedback;
+ * base_audio_key and base_audio_set_default play it themselves). */
+void base_audio_feedback(void);
+void base_audio_cc_active(int active);
+int base_audio_fd(void);
+int base_audio_poll_step(void);
+void base_audio_set_persistent(int on);
 
 struct base_bt_device {
     char path[128], name[64];

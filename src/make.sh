@@ -294,12 +294,10 @@ else
 fi
 
 # Native PipeWire audio mixer (tools/AUDIO.md).
-if pkg-config --exists libpipewire-0.3 json-c; then
-    build $CC $(pkg-config --cflags libpipewire-0.3 json-c) -o "$bin/mixer" \
-        "$src/progs/mixer.c" $WIN $HOOK_BASE $HOOK_BAR $LIB $(pkg-config --libs libpipewire-0.3 json-c) -lm
-else
-    opt_drop "$bin/mixer" "mixer not built: libpipewire-0.3 and json-c are not all installed"
-fi
+case " $BASE_HAVE " in
+*" CONFIG_PIPEWIRE "*) build $CC -o "$bin/mixer" "$src/progs/mixer.c" $WIN $HOOK_BASE $HOOK_BAR $LIB ;;
+*) opt_drop "$bin/mixer" "mixer not built: libpipewire-0.3 is not installed" ;;
+esac
 
 # Extended display receiver and broker (tools/EXTDISPLAY.md).
 EXTDISPLAY_PKGS="json-c libavcodec libavutil libswscale avahi-core"

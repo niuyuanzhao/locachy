@@ -4876,6 +4876,7 @@ static void quick_open(struct bar *b)
         cc_init(&bar_cc);
         bar_cc_inited = 1;
     }
+    base_audio_cc_active(1);
     struct cc_host host = bar_cc_host();
     cc_refresh(&bar_cc, &host);
     cc_cancel(&bar_cc);
@@ -4895,6 +4896,7 @@ static void quick_close(void)
     quick_shown = 0;
     quick_dirty = 0;
     bars_dirty = 1;
+    base_audio_cc_active(0);
     if (bar_cc_inited) cc_cancel(&bar_cc);
     quick_ovl.pin = NULL;
     overlay_destroy(&quick_ovl);
@@ -5744,6 +5746,7 @@ int main(int argc, char **argv)
     wl_display_roundtrip(display);
     open_listen();
     bar_listen();
+    base_audio_set_persistent(1);
 
     int wl_fd = wl_display_get_fd(display);
     time_t last_second = 0;
@@ -5761,8 +5764,8 @@ int main(int argc, char **argv)
         g_main_context_prepare(gctx, &gmax);
         int ngfds = g_main_context_query(gctx, gmax, &gtimeout, gfds, 32);
         if (ngfds > 32) ngfds = 32;
-        struct pollfd p[4 + MAX_KBDS + 32 + 3];
-        int nbase = 4 + nkbds, chooser_poll = nbase + ngfds + 2;
+        struct pollfd p[4 + MAX_KBDS + 32 + 4];
+        int nbase = 4 + nkbds, chooser_poll = nbase + ngfds + 2, audio_poll = chooser_poll + 1;
         p[0] = (struct pollfd){ .fd = wl_fd, .events = POLLIN };
         p[1] = (struct pollfd){ .fd = open_fd, .events = POLLIN }; /* -1: ignored */
         p[2] = (struct pollfd){ .fd = bar_fd, .events = POLLIN };
@@ -5772,9 +5775,10 @@ int main(int argc, char **argv)
         p[nbase + ngfds] = (struct pollfd){ .fd = tray_watch, .events = POLLIN }; /* -1, -2: ignored */
         p[nbase + ngfds + 1] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
         p[chooser_poll] = (struct pollfd){ .fd = choose.client, .events = POLLERR | POLLHUP };
+        p[audio_poll] = (struct pollfd){ .fd = base_audio_fd(), .events = POLLIN };
         int timeout = wait_ms();
         if (gtimeout >= 0 && (timeout < 0 || gtimeout < timeout)) timeout = gtimeout;
-        int polled = poll(p, (nfds_t)(chooser_poll + 1), timeout);
+        int polled = poll(p, (nfds_t)(audio_poll + 1), timeout);
         char drain[4096];
         if (polled > 0 && tray_watch >= 0 && (p[nbase + ngfds].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
             short events = p[nbase + ngfds].revents;
@@ -5818,6 +5822,16 @@ int main(int argc, char **argv)
         }
         if (dead) drop_dead_keyboards();
         if (p[3].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) keyboards_message(); /* after queued keys */
+        if (polled > 0 && p[audio_poll].fd >= 0 && (p[audio_poll].revents & (POLLIN | POLLERR | POLLHUP))) {
+            if (base_audio_poll_step()) {
+                bars_dirty = 1;
+                if (quick_shown && bar_cc_inited) {
+                    struct cc_host host = bar_cc_host();
+                    cc_refresh(&bar_cc, &host);
+                    quick_dirty = 1;
+                }
+            }
+        }
         if (choose.client >= 0 && !active)
             modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_CHOOSER,
                 .reply = "error the shared display left the screen" });
@@ -5860,6 +5874,7 @@ int main(int argc, char **argv)
     close_again();
     launcher_close();
     quick_close();
+    base_audio_set_persistent(0);
     set_grab(0);
     if (im) zwp_input_method_v2_destroy(im);
     if (text_vkbd) zwp_virtual_keyboard_v1_destroy(text_vkbd);

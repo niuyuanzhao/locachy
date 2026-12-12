@@ -53,6 +53,13 @@ static int64_t test_monotonic_ms(void) { return fake_mono_ms; }
 #define base_audio_get test_audio_get
 #define base_audio_set test_audio_set
 #define base_audio_key test_audio_key
+#define base_audio_sinks test_audio_sinks
+#define base_audio_set_default test_audio_set_default
+#define base_audio_feedback test_audio_feedback
+#define base_audio_cc_active test_audio_cc_active
+#define base_audio_fd test_audio_fd
+#define base_audio_poll_step test_audio_poll_step
+#define base_audio_set_persistent test_audio_set_persistent
 #define base_brightness_get test_brightness_get
 #define base_brightness_set test_brightness_set
 #define base_brightness_key test_brightness_key
@@ -154,6 +161,21 @@ int base_audio_key(int key, char *toast, size_t size)
     if (toast && size) snprintf(toast, size, "Vol %d%%", fake_audio_pct);
     return 0;
 }
+int base_audio_sinks(struct base_audio_sink *out, int max)
+{
+    (void)out; (void)max;
+    return 0;
+}
+int base_audio_set_default(const char *name)
+{
+    (void)name;
+    return -1;
+}
+void base_audio_feedback(void) {}
+void base_audio_cc_active(int active_flag) { (void)active_flag; }
+int base_audio_fd(void) { return -1; }
+int base_audio_poll_step(void) { return 0; }
+void base_audio_set_persistent(int on) { (void)on; }
 int base_brightness_get(int *cur, int *max_val)
 {
     if (cur) *cur = fake_bri_cur;

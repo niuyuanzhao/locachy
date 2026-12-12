@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-11 20:44+0000\n"
+"POT-Creation-Date: 2026-12-11 23:36+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -44,6 +44,30 @@ msgstr "已冻结"
 #: base/app-state.c base/jobs.c
 msgid "stopping"
 msgstr "正在停止"
+
+#: base/audio.c
+msgid "Speaker test stream error"
+msgstr "扬声器测试音频流出错"
+
+#: base/audio.c
+msgid "Audio service is not running"
+msgstr "音频服务未运行"
+
+#: base/audio.c
+msgid "Cannot bind PipeWire registry"
+msgstr "无法绑定 PipeWire 注册表"
+
+#: base/audio.c
+msgid "Audio service disconnected"
+msgstr "音频服务已断开"
+
+#: base/audio.c
+msgid "PipeWire support is not built"
+msgstr "未编入 PipeWire 支持"
+
+#: base/audio.c
+msgid "output stream did not connect in time"
+msgstr "输出流未及时连接"
 
 #: base/backlight.c
 #, c-format
@@ -269,6 +293,24 @@ msgid "Control Center"
 msgstr "控制中心"
 
 #: base/control-center.c
+msgid "Mute"
+msgstr "静音"
+
+#: base/control-center.c
+msgid "Unmute"
+msgstr "取消静音"
+
+#: base/control-center.c
+#, c-format
+msgid "Volume Muted · %s"
+msgstr "音量 已静音 · %s"
+
+#: base/control-center.c
+#, c-format
+msgid "Volume %d%% · %s"
+msgstr "音量 %d%% · %s"
+
+#: base/control-center.c
 msgid "Volume Muted"
 msgstr "音量 已静音"
 
@@ -277,13 +319,13 @@ msgstr "音量 已静音"
 msgid "Volume %d%%"
 msgstr "音量 %d%%"
 
-#: base/control-center.c
-msgid "Mute"
-msgstr "静音"
+#: base/control-center.c progs/mixer.c
+msgid "Default"
+msgstr "默认"
 
 #: base/control-center.c
-msgid "Unmute"
-msgstr "取消静音"
+msgid "Use"
+msgstr "选用"
 
 #: base/control-center.c
 #, c-format
@@ -8614,22 +8656,6 @@ msgid "Stop active speaker test or microphone check"
 msgstr "停止正在进行的扬声器测试或麦克风检测"
 
 #: progs/mixer.c
-msgid "Speaker test stream error"
-msgstr "扬声器测试音频流出错"
-
-#: progs/mixer.c
-msgid "Audio service is not running"
-msgstr "音频服务未运行"
-
-#: progs/mixer.c
-msgid "Cannot bind PipeWire registry"
-msgstr "无法绑定 PipeWire 注册表"
-
-#: progs/mixer.c
-msgid "Audio service disconnected"
-msgstr "音频服务已断开"
-
-#: progs/mixer.c
 #, c-format
 msgid "Speaker test failed: %s"
 msgstr "扬声器测试失败：%s"
@@ -8862,10 +8888,6 @@ msgid "(%d profiles)"
 msgstr "（%d 个配置）"
 
 #: progs/mixer.c
-msgid "Default"
-msgstr "默认"
-
-#: progs/mixer.c
 msgid " (0% — press Right)"
 msgstr " （0% — 按 Right）"
 
@@ -8948,10 +8970,6 @@ msgstr "混音器快捷键"
 #: progs/mixer.c
 msgid "Stopped."
 msgstr "已停止。"
-
-#: progs/mixer.c
-msgid "output stream did not connect in time"
-msgstr "输出流未及时连接"
 
 #: progs/mixer.c
 msgid "mixer"
@@ -16356,6 +16374,10 @@ msgstr "平板模式"
 msgid "NVIDIA GPU"
 msgstr "NVIDIA 独显"
 
+#: progs/settings.c progs/view-pdf-ui.inc
+msgid "Sound"
+msgstr "声音"
+
 #: progs/settings.c
 msgid "Debug Cable"
 msgstr "调试线缆"
@@ -16666,6 +16688,19 @@ msgid ""
 "Enter: fetch gpu-unlock from GitHub and build it, or turn it on or off   "
 "Delete: remove"
 msgstr "Enter：从 GitHub 拉取并构建 gpu-unlock，或切换开关   Delete：卸载"
+
+#: progs/settings.c
+msgid "Volume change sound"
+msgstr "音量提示音"
+
+#: progs/settings.c
+msgid ""
+"A short sound plays on the output when its volume changes or it is chosen."
+msgstr "输出设备音量变化或被选中时，会在该设备上响一声短促的提示音。"
+
+#: progs/settings.c
+msgid "No sound when the volume changes."
+msgstr "音量变化时不发出提示音。"
 
 #: progs/settings.c
 msgid "Bluetooth service"
@@ -17735,6 +17770,10 @@ msgstr[0] "%d 分钟"
 #: progs/settings.c
 msgid "  (input method not installed)"
 msgstr "  （未安装输入法）"
+
+#: progs/settings.c
+msgid "  (audio not installed)"
+msgstr "  （未安装音频）"
 
 #: progs/settings.c
 msgid "  (search service off)"
@@ -19228,10 +19267,6 @@ msgid "Movie"
 msgstr "影片"
 
 #: progs/view-pdf-ui.inc
-msgid "Sound"
-msgstr "声音"
-
-#: progs/view-pdf-ui.inc
 msgid "Rich Media"
 msgstr "富媒体"
 
@@ -20527,6 +20562,9 @@ msgstr "显示较少详情"
 msgid "Show more details..."
 msgstr "显示更多详情..."
 
+#~ msgid "Test"
+#~ msgstr "测试"
+
 #~ msgid "Tablet"
 #~ msgstr "平板"
 
@@ -20599,9 +20637,6 @@ msgstr "显示更多详情..."
 
 #~ msgid "Remove"
 #~ msgstr "移除"
-
-#~ msgid "Test"
-#~ msgstr "测试"
 
 #~ msgid "The archive is empty."
 #~ msgstr "归档为空。"

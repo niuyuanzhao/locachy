@@ -176,7 +176,7 @@ while True:
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             if (self.pulse_runtime / "restricted/native").is_socket() and "wireplumber" in self.servers() and \
-                    (self.root_runtime / "pipewire-0").is_symlink():
+                    (self.root_runtime / "pipewire-0").is_symlink() and (self.root_runtime / "pulse/native").is_symlink():
                 return
             if self.process.poll() is not None:
                 break
@@ -236,13 +236,20 @@ while True:
                           owner + ["0755", str(self.pw_runtime / "restricted"), str(self.pulse_runtime / "restricted")]])
         self.assertNotIn("chmod", self.text)
         self.assertEqual(os.readlink(self.root_runtime / "pipewire-0"), str(self.pw_runtime / "pipewire-0"))
+        # Root's PulseAudio clients (libcanberra) find the host socket where
+        # libpulse looks: XDG_RUNTIME_DIR/pulse/native, in a 0700 directory.
+        self.assertEqual((self.root_runtime / "pulse").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(os.readlink(self.root_runtime / "pulse/native"), str(self.pulse_runtime / "host/native"))
         self.process.terminate()
         self.assertEqual(self.process.wait(timeout=5), 0, self.output())
         self.assert_children_stopped()
         self.assertFalse(os.path.lexists(self.root_runtime / "pipewire-0"))
+        self.assertFalse(os.path.lexists(self.root_runtime / "pulse/native"))
+        self.assertFalse(os.path.lexists(self.root_runtime / "pulse"))
         self.assertEqual(self.kmsg.read_text(), "")
         print("PASS audio servers run as pipewire (audio group only, CAP_SYS_NICE, no_new_privs), "
-              "WirePlumber main-systemwide, runtime directories 0700, the containers' socket directories 0755", flush=True)
+              "WirePlumber main-systemwide, runtime directories 0700, the containers' socket directories 0755, "
+              "root's pipewire-0 and pulse/native links to the host sockets", flush=True)
 
     def test_without_its_user_nothing_runs(self):
         for env in ({"TEST_NO_USER": "1"}, {"TEST_SYSUSERS_FAIL": "1"}):

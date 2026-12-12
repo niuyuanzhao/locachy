@@ -14,13 +14,32 @@ LOCachy 的可选宿主音频栈由 PipeWire、WirePlumber 与 `pipewire-pulse` 
   - `/run/pipewire/host/pipewire-0`（权限 `0660`，`"default"` 访问级别）：宿主级套接字目录。
   - `/run/pipewire/restricted/pipewire-0`（权限 `0666`，`"restricted"` 访问级别）：由 `locachy-app` 绑定挂载进应用容器。
 - **WirePlumber**（`/usr/bin/wireplumber -p main-systemwide`，状态目录 `/var/lib/locachy/audio/wireplumber`）：等待 `udevd` 完成声卡枚举，管理设备配置文件与默认输入/输出节点，并执行 `/etc/wireplumber/wireplumber.conf.d/50-locachy-access.conf` 中的权限规则。
-- **pipewire-pulse**（`/usr/bin/pipewire-pulse`，`PULSE_RUNTIME_PATH=/run/pulse`，配置位于 `/etc/pipewire/pipewire-pulse.conf.d/50-locachy-pulse.conf`）：提供 `/run/pulse/host/native` 与 `/run/pulse/restricted/native`（受限端口标记为 `client.access = "restricted"`，并禁用 `pulse.allow-module-loading`）。
+- **pipewire-pulse**（`/usr/bin/pipewire-pulse`，`PULSE_RUNTIME_PATH=/run/pulse`，配置位于 `/etc/pipewire/pipewire-pulse.conf.d/50-locachy-pulse.conf`）：提供 `/run/pulse/host/native` 与 `/run/pulse/restricted/native`（受限端口标记为 `client.access = "restricted"`，并禁用 `pulse.allow-module-loading`）。root 的 PulseAudio 客户端（如播放音量提示音的 libcanberra）通过符号链接 `/run/user/0/pulse/native → /run/pulse/host/native` 连接，这正是 libpulse 默认查找服务器的位置。
 
 ### 宿主与容器的音频边界
 
 `/run/pipewire` 与 `/run/pulse` 的目录权限均为 `0700`、属主为 `pipewire:pipewire`，只有音频守护进程与 root 可以进入。应用容器看不到原始 ALSA 设备，也接触不到宿主套接字或管理套接字：`locachy-app` 仅把 `restricted/` 目录绑定挂载到容器中（挂载目录而非单个套接字文件，这样即使音频服务重启并重建套接字，运行中的容器依然能重新连上）。
 
 按照 `50-locachy-access.conf`，所有 `"restricted"` 级别的 PipeWire 或 PulseAudio 客户端仅拥有 `default_permissions = "rx"`（只读与执行权限）：容器内的程序可以查看节点、播放音频和录音，但不能修改硬件配置文件、更改系统默认设备、调整其他程序的音频流、写入元数据或加载/卸载 PulseAudio 模块。宿主程序（包括 `/usr/local/bin/mixer`）通过 `/run/user/0/pipewire-0` 以 `"default"` 权限连接，可以完整管理设备、音频流、默认项与声卡配置文件。
+
+## 基础库共享 PipeWire 引擎与控制中心音频
+
+`/usr/local/bin/mixer`、共享控制中心（`base/control-center.c`）与顶部状态栏（`base/status.c`、`locachy-bar`）共用基础库中的同一套 PipeWire 客户端引擎（`base/audio.c`，启用 `CONFIG_PIPEWIRE` 时编译）：
+
+- **控制中心音频区域：** 在音量滑条与 **`[Mute]`** 静音按钮旁同步显示当前默认输出设备名称，并在检测到多个输出设备时自动展开紧凑的一键输出切换列表（最多显示 4 个输出；仅有一个输出时自动隐藏，保持面板紧凑）。在列表中选择某个输出（包括正在使用的输出）会将其设为默认输出，并在该输出上播放音量提示音（见下文）。音量调节、静音与默认输出切换全部直连 PipeWire 完成，无需拉起 `wpctl` 子进程。完整的左右声道测试与实时麦克风电平检测仍在原生混音器（`/usr/local/bin/mixer`，见下文）中进行。
+- **事件驱动与按需连接：** `locachy-bar` 将 PipeWire 事件循环直接接入自身 `poll` 主循环，完全消除定时调用 `wpctl` 的轮询开销；直连帧缓冲程序的控制中心仅在面板打开时按需连接 PipeWire，关闭即断开，待机时零空闲唤醒。
+- **`wpctl` 后备路径：** 静态 musl 程序（如进程 1）以及未链接 `libpipewire` 的构建会自动回退到 `wpctl` 处理音量与静音。
+
+### 音量提示音
+
+与 KDE Plasma 的音量小程序（plasma-pa）一样，音量变化时会在对应的输出设备上响一声短促的提示音：播放的是 XDG 声音主题中的 `audio-volume-change` 事件，由 libcanberra（经其 PulseAudio 驱动）在该输出上播放。`libcanberra` 及默认主题 `sound-theme-freedesktop` 随 `audio` 模块一并安装。以下情况会响：
+
+- 用音量键（`key_volume_up`、`key_volume_down`）调节音量；
+- 用静音键（`key_volume_mute`）取消静音；
+- 在控制中心拖动音量滑条后松手，或用滑条的 − / + 按钮逐级调节；
+- 在控制中心的输出切换列表中选择某个输出。
+
+可在**设置 → 已连接设备 → 声音 → 音量提示音**中开关，对应 `/etc/locachy/rc.conf` 中的 `volume_feedback`：默认 `"1"`（开启），`"0"` 为关闭，未写该项时按开启处理。它对应 Plasma 的「调节音量时播放音频反馈」（`AudioFeedback`，默认开启）。进程 1 的 `wpctl` 后备路径调节音量时不发声。
 
 ## 原生混音器（`/usr/local/bin/mixer`）
 

@@ -1,6 +1,7 @@
 /* Shared Control Center (base/control-center.c) unit tests:
  * rc.conf control_center_items parsing/formatting, hardware/config visibility,
- * volume/brightness sliders, decoupled Auto-Rotate and Built-in Input toggles
+ * volume/brightness sliders, KDE-style volume feedback (slider release and -/+),
+ * audio output switcher, decoupled Auto-Rotate and Built-in Input toggles
  * writing rc.conf atomically, Bluetooth controls, header Edit/Close, narrow
  * clamping, and empty ("none") state. No compositor or hardware required. */
 #ifndef _GNU_SOURCE
@@ -39,11 +40,17 @@ static char fx_iio[320];
 #include "i18n-stub.h"
 
 static int fake_have_vol = 1, fake_vol = 45, fake_muted = 0;
+static struct base_audio_sink fake_sinks[CC_AUDIO_MAX] = {
+    { .id = 101, .name = "builtin-speakers", .label = "Built-in Speakers", .is_default = 1, .pct = 45, .muted = 0 },
+    { .id = 102, .name = "usb-headphones",   .label = "USB Headphones",    .is_default = 0, .pct = 70, .muted = 0 },
+};
+static int fake_sink_count = 2;
 static int fake_have_bri = 1, fake_bri = 60;
 static int fake_bt_pwr = 1;
 static int fake_bt_count = 1;
 static struct base_bt_device fake_bt[CC_BT_MAX];
-static int vol_set_calls, bri_set_calls, bt_pwr_calls, bt_conn_calls;
+static int vol_set_calls, audio_def_calls, bri_set_calls, bt_pwr_calls, bt_conn_calls, feedback_calls;
+static char last_default_sink[128];
 
 int text_px(double scale) { return (int)(18.0 * scale + 0.5); }
 
@@ -59,6 +66,12 @@ int base_audio_set(int pct, int unmute)
 {
     fake_vol = pct;
     if (unmute) fake_muted = 0;
+    for (int i = 0; i < fake_sink_count; i++) {
+        if (fake_sinks[i].is_default) {
+            fake_sinks[i].pct = fake_vol;
+            fake_sinks[i].muted = fake_muted;
+        }
+    }
     vol_set_calls++;
     return 0;
 }
@@ -66,9 +79,49 @@ int base_audio_set(int pct, int unmute)
 int base_audio_key(int action_key, char *toast, size_t size)
 {
     (void)toast; (void)size;
-    if (action_key == K_VOL_MUTE) fake_muted = !fake_muted;
+    if (action_key == K_VOL_MUTE) {
+        fake_muted = !fake_muted;
+        for (int i = 0; i < fake_sink_count; i++) {
+            if (fake_sinks[i].is_default) fake_sinks[i].muted = fake_muted;
+        }
+    }
     return 0;
 }
+
+int base_audio_sinks(struct base_audio_sink *out, int max)
+{
+    if (!fake_have_vol) return -1;
+    int n = fake_sink_count < max ? fake_sink_count : max;
+    for (int i = 0; i < n; i++) {
+        if (fake_sinks[i].is_default) {
+            fake_sinks[i].pct = fake_vol;
+            fake_sinks[i].muted = fake_muted;
+        }
+        if (out) out[i] = fake_sinks[i];
+    }
+    return n;
+}
+
+int base_audio_set_default(const char *name)
+{
+    if (!name || !name[0]) return -1;
+    int found = -1;
+    for (int i = 0; i < fake_sink_count; i++) {
+        if (strcmp(fake_sinks[i].name, name) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found < 0) return -1;
+    for (int i = 0; i < fake_sink_count; i++) fake_sinks[i].is_default = (i == found);
+    fake_vol = fake_sinks[found].pct;
+    fake_muted = fake_sinks[found].muted;
+    snprintf(last_default_sink, sizeof last_default_sink, "%s", name);
+    audio_def_calls++;
+    return 0;
+}
+
+void base_audio_feedback(void) { feedback_calls++; }
 
 int base_brightness_get(int *cur, int *max_val)
 {
@@ -262,19 +315,39 @@ int main(void)
     assert(cc_press(&cc, (h_tab->x0 + h_tab->x1) / 2, (h_tab->y0 + h_tab->y1) / 2) == 1);
     assert(cc.tablet_on == 0 && nlast_actions == 1 && last_actions[0] == CC_ACT_TABLET_TOGGLE);
 
-    /* Sliders drag smoothly and release cleanly. */
+    /* Sliders drag smoothly and release cleanly. Volume feedback follows KDE plasma-pa:
+     * one sound when the volume slider is let go (never while it is pressed or dragged),
+     * one per -/+ step, none for Mute and none for the brightness slider. */
     vol_set_calls = 0;
     bri_set_calls = 0;
+    feedback_calls = 0;
     int vmid = (cc.vol_track_x0 + cc.vol_track_x1) / 2;
     assert(cc_press(&cc, vmid, (h_vol->y0 + h_vol->y1) / 2) == 1 && fake_vol == 50 && vol_set_calls == 1);
+    assert(feedback_calls == 0);
     assert(cc_drag(&cc, cc.vol_track_x1, (h_vol->y0 + h_vol->y1) / 2) == 1 && fake_vol == 100 && vol_set_calls == 2);
+    assert(feedback_calls == 0);
     cc_release(&cc);
-    assert(cc.drag_kind == CC_HIT_NONE);
+    assert(cc.drag_kind == CC_HIT_NONE && feedback_calls == 1);
+    cc_release(&cc); /* a release with nothing grabbed plays nothing */
+    assert(feedback_calls == 1);
     int bmid = (cc.bri_track_x0 + cc.bri_track_x1) / 2;
     assert(cc_press(&cc, bmid, (h_bri->y0 + h_bri->y1) / 2) == 1 && fake_bri == 50 && bri_set_calls == 1);
     assert(cc_drag(&cc, cc.bri_track_x1, (h_bri->y0 + h_bri->y1) / 2) == 1 && fake_bri == 100 && bri_set_calls == 2);
     cc_release(&cc);
-    assert(cc.drag_kind == CC_HIT_NONE);
+    assert(cc.drag_kind == CC_HIT_NONE && feedback_calls == 1);
+
+    const struct cc_hit *h_vminus = find_hit(&cc, CC_HIT_VOL_MINUS, 0);
+    const struct cc_hit *h_vplus = find_hit(&cc, CC_HIT_VOL_PLUS, 0);
+    const struct cc_hit *h_vmute = find_hit(&cc, CC_HIT_VOL_MUTE, 0);
+    assert(h_vminus && h_vplus && h_vmute);
+    assert(cc_press(&cc, (h_vminus->x0 + h_vminus->x1) / 2, (h_vminus->y0 + h_vminus->y1) / 2) == 1);
+    assert(fake_vol == 95 && cc.vol_pct == 95 && feedback_calls == 2);
+    assert(cc_press(&cc, (h_vplus->x0 + h_vplus->x1) / 2, (h_vplus->y0 + h_vplus->y1) / 2) == 1);
+    assert(fake_vol == 100 && cc.vol_pct == 100 && feedback_calls == 3);
+    assert(cc_press(&cc, (h_vmute->x0 + h_vmute->x1) / 2, (h_vmute->y0 + h_vmute->y1) / 2) == 1);
+    assert(fake_muted == 1 && cc.vol_muted && feedback_calls == 3);
+    assert(cc_press(&cc, (h_vmute->x0 + h_vmute->x1) / 2, (h_vmute->y0 + h_vmute->y1) / 2) == 1);
+    assert(fake_muted == 0 && !cc.vol_muted && feedback_calls == 3);
 
     /* Bluetooth power toggle and paired device quick connect invoke callbacks. */
     const struct cc_hit *h_bt_pwr = find_hit(&cc, CC_HIT_TOGGLE_BT, 0);
@@ -293,7 +366,69 @@ int main(void)
     nlast_actions = 0;
     assert(cc_press(&cc, (h_close->x0 + h_close->x1) / 2, (h_close->y0 + h_close->y1) / 2) == 1);
     assert(had_action(CC_ACT_CLOSE));
-    puts("PASS Control Center decoupled Auto-Rotate, Built-in Kbd/Pad, sliders, Bluetooth, and Edit/Close actions");
+    puts("PASS Control Center decoupled Auto-Rotate, Built-in Kbd/Pad, sliders, volume feedback on slider release and -/+ (KDE-style), Bluetooth, and Edit/Close actions");
+
+    /* 2b. Audio output switcher: hidden with a single sink; with several sinks a click
+     * switches the default output, and re-clicking the current default calls
+     * base_audio_set_default() again (the base layer plays the volume feedback on the
+     * chosen output there; the Control Center itself plays nothing for a sink row). */
+    fake_vol = 45;
+    fake_muted = 0;
+    fake_sinks[0] = (struct base_audio_sink){
+        .id = 101, .name = "builtin-speakers", .label = "Built-in Speakers",
+        .is_default = 1, .pct = 45, .muted = 0,
+    };
+    fake_sinks[1] = (struct base_audio_sink){
+        .id = 102, .name = "usb-headphones", .label = "USB Headphones",
+        .is_default = 0, .pct = 70, .muted = 0,
+    };
+    audio_def_calls = 0;
+    feedback_calls = 0;
+    last_default_sink[0] = '\0';
+
+    /* Single-sink case: active output label and Mute stay; the switcher is hidden. */
+    fake_sink_count = 1;
+    cc_refresh(&cc, &host);
+    assert(cc.sink_count == 1);
+    assert(strcmp(cc.vol_sink_label, "Built-in Speakers") == 0);
+    cc_layout_size(&cc, 120, 800, 900, &pw, &ph);
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
+    assert(find_hit(&cc, CC_HIT_AUDIO_SINK, 0) == NULL);
+    assert(find_hit(&cc, CC_HIT_VOL_MUTE, 0) != NULL);
+
+    /* Multi-sink case: both sink rows appear inside bounds; clicking sink 1 switches default output. */
+    fake_sink_count = 2;
+    cc_refresh(&cc, &host);
+    assert(cc.sink_count == 2);
+    cc_layout_size(&cc, 120, 800, 900, &pw, &ph);
+    assert(pw == CC_LOGICAL_W && ph > 250 && ph <= 900);
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
+    const struct cc_hit *h_sink0 = find_hit(&cc, CC_HIT_AUDIO_SINK, 0);
+    const struct cc_hit *h_sink1 = find_hit(&cc, CC_HIT_AUDIO_SINK, 1);
+    assert(h_sink0 && h_sink1);
+    assert(h_sink0->x0 >= 0 && h_sink0->x1 <= pw && h_sink0->y0 >= 0 && h_sink0->y1 <= ph);
+    assert(h_sink1->x0 >= 0 && h_sink1->x1 <= pw && h_sink1->y0 >= 0 && h_sink1->y1 <= ph);
+
+    nlast_actions = 0;
+    assert(cc_press(&cc, (h_sink1->x0 + h_sink1->x1) / 2, (h_sink1->y0 + h_sink1->y1) / 2) == 1);
+    assert(audio_def_calls == 1 && strcmp(last_default_sink, "usb-headphones") == 0);
+    assert(cc.audio_sinks[0].is_default == 0 && cc.audio_sinks[1].is_default == 1);
+    assert(strcmp(cc.vol_sink_label, "USB Headphones") == 0);
+    assert(cc.vol_pct == 70 && had_action(CC_ACT_CHANGED));
+
+    /* Re-clicking the already-default output still calls base_audio_set_default()
+     * (where the base layer plays the feedback on that output). */
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
+    h_sink1 = find_hit(&cc, CC_HIT_AUDIO_SINK, 1);
+    assert(h_sink1);
+    nlast_actions = 0;
+    last_default_sink[0] = '\0';
+    assert(cc_press(&cc, (h_sink1->x0 + h_sink1->x1) / 2, (h_sink1->y0 + h_sink1->y1) / 2) == 1);
+    assert(audio_def_calls == 2 && strcmp(last_default_sink, "usb-headphones") == 0);
+    assert(cc.audio_sinks[0].is_default == 0 && cc.audio_sinks[1].is_default == 1);
+    assert(cc.vol_pct == 70 && !cc.vol_muted && had_action(CC_ACT_CHANGED));
+    assert(feedback_calls == 0);
+    puts("PASS Control Center audio output switcher (single-sink hidden, multi-sink switch, re-click calls set_default again)");
 
     /* 3. Tightly clamped panel_h: zero hitboxes below panel_h - pad and zero pixels written outside [0, panel_h). */
     fake_bt_pwr = 1;

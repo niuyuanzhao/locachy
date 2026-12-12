@@ -37,6 +37,9 @@ clean environment):
   `/etc/pipewire/pipewire-pulse.conf.d/50-locachy-pulse.conf`): exposes
   `/run/pulse/host/native` and `/run/pulse/restricted/native`
   (`client.access = "restricted"`, `pulse.allow-module-loading = false`).
+  Root's PulseAudio clients (libcanberra, which plays the volume change sound)
+  connect through the symlink `/run/user/0/pulse/native → /run/pulse/host/native`,
+  where libpulse looks for the server.
 
 ### Host vs. container audio boundary
 
@@ -55,6 +58,51 @@ metadata or load/unload PulseAudio modules. Host programs — including
 `/usr/local/bin/mixer` — connect with `"default"` access through
 `/run/user/0/pipewire-0` and can manage devices, streams, defaults and card
 profiles.
+
+## Shared PipeWire base engine and Control Center audio
+
+`/usr/local/bin/mixer`, the shared Control Center (`base/control-center.c`) and
+the top bar (`base/status.c`, `locachy-bar`) share one PipeWire client engine
+in the base library (`base/audio.c`, compiled when `CONFIG_PIPEWIRE` is
+enabled):
+
+- **Control Center audio section:** shows the active default output name
+  alongside the volume slider and **`[Mute]`** button, and displays a compact
+  one-click output switcher whenever more than one output sink is available (up
+  to 4 sinks; automatically hidden when only one sink exists). Choosing an
+  output there, including the one already in use, makes it the default output
+  and plays the volume change sound on it (below). Volume, mute and
+  default-output selection talk directly to PipeWire without spawning `wpctl`.
+  The full L → R speaker test and the live microphone level check stay in the
+  native mixer (`/usr/local/bin/mixer`, see below).
+- **Event-driven and on-demand connections:** `locachy-bar` keeps an
+  event-driven PipeWire loop integrated into its `poll` loop with zero periodic
+  `wpctl` polling. Direct KMS framebuffer programs connect on demand when the
+  Control Center opens and disconnect when it closes, keeping idle wakeups at
+  zero.
+- **`wpctl` fallback:** static musl binaries (such as process 1) and builds
+  without `libpipewire` automatically fall back to `wpctl` for volume and mute
+  control.
+
+### Volume change sound
+
+As KDE Plasma's volume applet (plasma-pa) does, a short sound confirms a volume
+change on the output it applies to: the XDG sound theme's `audio-volume-change`
+event, played through libcanberra (its PulseAudio driver; `libcanberra` and the
+default theme, `sound-theme-freedesktop`, come with the `audio` module) on that
+output. It plays when:
+
+- a volume key (`key_volume_up`, `key_volume_down`) changes the volume;
+- the mute key (`key_volume_mute`) unmutes the output;
+- the Control Center's volume slider is released after a drag, or its − / +
+  buttons step the volume;
+- an output is chosen in the Control Center's output switcher.
+
+**Settings → Connected Devices → Sound → Volume change sound** turns it on or
+off: `volume_feedback` in `/etc/locachy/rc.conf`, `"1"` (on) by default, `"0"`
+off; a missing key counts as on. It is Plasma's "Play audio feedback when
+changing volume" (`AudioFeedback`, on by default). Process 1's `wpctl`
+fallback changes the volume without the sound.
 
 ## Native mixer (`/usr/local/bin/mixer`)
 

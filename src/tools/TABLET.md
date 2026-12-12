@@ -193,7 +193,12 @@ lock screen):
   in one form. Items whose hardware or context is absent hide automatically;
   `"none"` hides every control while keeping **Edit** and **X** reachable.
 - **Default controls:**
-  - **Sliders:** `volume` (with one-tap mute) and `brightness`.
+  - **Sliders:** `volume` (default output label, direct PipeWire volume slider
+    and mute, and automatic multi-output switcher when more than one sink is
+    available; releasing the slider, its − / + buttons and choosing an output
+    play the volume change sound on that output, see
+    [Volume change sound](AUDIO.md#volume-change-sound); the full L → R speaker
+    test and live microphone check stay in [Mixer](AUDIO.md)) and `brightness`.
   - **Independent toggles:** `rotate` (Auto-rotate / Rotation lock), `input`
     (Built-in keyboard and touchpad), `tablet` (Tablet mode), `osk` (On-screen
     keyboard), and `bt` (Bluetooth power plus paired device quick
