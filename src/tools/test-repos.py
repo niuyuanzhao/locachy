@@ -12,6 +12,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -82,8 +84,22 @@ class Stack(unittest.TestCase):
         self.assertIn("[extra-x86-64-v2]\nInclude = /m/alhp-mirrorlist\n", text)
         self.assertIn("[core]\nInclude = /m/mirrorlist\n", text)
         self.assertNotIn("multilib", text.split("[options]", 1)[1])
+        # Arch's pacman.conf default: without it pacman downloads one file at a time.
+        self.assertIn("ParallelDownloads = 5\n", text.split("[options]\n", 1)[1].split("\n[", 1)[0])
         with self.assertRaises(ValueError):
             r.config("x86-64-v5", "x", "/m", {})
+
+    @unittest.skipUnless(shutil.which("pacman-conf"), "pacman-conf is not installed here")
+    def test_pacman_reads_the_written_parallel_downloads(self):
+        with tempfile.TemporaryDirectory(prefix="repos-conf-", dir=SCRATCH) as d:
+            for name in r.mirror_list_names():
+                Path(d, name).write_text("")
+            conf = Path(d, "pacman.conf")
+            conf.write_text(r.config("x86-64-v3", "x86-64-v3", d, {}))
+            p = subprocess.run(["pacman-conf", "--config", str(conf), "ParallelDownloads"],
+                               capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "5")
 
 
 class Files(unittest.TestCase):
@@ -109,15 +125,16 @@ class Files(unittest.TestCase):
         """apply --set SETS, the repositories having for each conf what have says."""
         def resolvable(conf, leaves, dbpath):
             return have(conf) if have else set(leaves)
-        args = type("Args", (), {"set": list(sets), "check_only": False})()
+        args = type("Args", (), {"set": list(sets)})()
         with mock.patch.object(r, "resolvable", resolvable), mock.patch("sys.stdout"):
             return r.cmd_apply(args)
 
-    def test_conf_set_as_base_rc(self):
-        r.conf_set(str(self.rc), "repo_extra", "0")
-        r.conf_set(str(self.rc), "repo_multilib", None)
-        r.conf_set(str(self.rc), "hostname", "y")
-        self.assertEqual(self.rc.read_text(), '# keep\nhostname="y"\nrepo_extra="0"\n')
+    def test_rc_conf_is_written_as_base_rc(self):
+        # As base/rc.c's conf_set: NAME="VALUE" in place of NAME's line, or added; a section
+        # turned on loses its line; every other line stays. The sections set go in one write.
+        self.rc.write_text('# keep\nrepo_extra="1"\nhostname="x"\nrepo_multilib="0"\n')
+        self.assertEqual(self.apply("extra=off", "multilib=on", "core=off"), 0)
+        self.assertEqual(self.rc.read_text(), '# keep\nrepo_extra="0"\nhostname="x"\nrepo_core="0"\n')
 
     def test_turning_on_writes_conf_then_rc(self):
         self.assertEqual(self.apply("multilib=on"), 0)
@@ -126,7 +143,7 @@ class Files(unittest.TestCase):
         self.assertNotIn("[multilib-x86-64-v2]", (self.d / "pacman.conf.locachy-old").read_text())
 
     def test_turning_off_what_declared_packages_need_is_refused(self):
-        r.conf_set(str(self.rc), "repo_multilib", None)
+        self.rc.write_text('# keep\nhostname="x"\n')
         self.conf.write_text(r.config("x86-64-v2", "ivybridge", "/etc/pacman.d", r.read_conf(str(self.rc))))
         before_conf, before_rc = self.conf.read_text(), self.rc.read_text()
         have = lambda conf: {"base"} | ({"steam", "wine"} if "[multilib]" in conf else set())
@@ -138,7 +155,7 @@ class Files(unittest.TestCase):
         self.assertEqual((self.conf.read_text(), self.rc.read_text()), (before_conf, before_rc))
 
     def test_turning_off_what_nothing_needs_is_allowed(self):
-        r.conf_set(str(self.rc), "repo_multilib", None)
+        self.rc.write_text('# keep\nhostname="x"\n')
         self.conf.write_text(r.config("x86-64-v2", "ivybridge", "/etc/pacman.d", r.read_conf(str(self.rc))))
         self.assertEqual(self.apply("multilib=off", have=lambda conf: {"base"}), 0)
         self.assertNotIn("multilib", self.conf.read_text().split("[options]", 1)[1])
@@ -682,18 +699,39 @@ class Keyring(unittest.TestCase):
     def test_status_emits_keyring_timestamp_and_empty_when_absent(self):
         import io
         status_args = type("Args", (), {"dir": str(self.mirrors)})()
-        with mock.patch.object(r, "recorded", lambda name, default="": "x86-64" if name == "level" else default), \
-                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-            self.assertEqual(r.cmd_status(status_args), 0)
-        lines = out.getvalue().splitlines()
+        lib = self.d / "lib"
+        lib.mkdir()
+
+        def status():
+            with mock.patch.object(r, "LIB", str(lib)), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(r.cmd_status(status_args), 0)
+            return out.getvalue().splitlines()
+        # Nothing recorded at install: the level and CPU unknown, no stack.
+        lines = status()
+        self.assertEqual(lines[:2], ["level\t?", "cpu\t?"])
+        self.assertFalse([line for line in lines if line.startswith("stack\t")])
+        (lib / "level").write_text("x86-64\n")  # no CPU recorded: the level's own
+        lines = status()
+        self.assertEqual(lines[:2], ["level\tx86-64", "cpu\tx86-64"])
+        self.assertIn("stack\tcachyos core extra multilib", lines)
         self.assertIn("keyring\t", lines)
 
         (self.mirrors / r.KEYRING_RECORD).write_text(json.dumps({"at": "2026-12-11 09:30", "time": 1800000000}) + "\n")
-        with mock.patch.object(r, "recorded", lambda name, default="": "x86-64" if name == "level" else default), \
-                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-            self.assertEqual(r.cmd_status(status_args), 0)
-        lines = out.getvalue().splitlines()
-        self.assertIn("keyring\t2026-12-11 09:30", lines)
+        self.assertIn("keyring\t2026-12-11 09:30", status())
+
+    def test_keyring_from_a_terminal_is_the_job_unless_a_path_is_its_own(self):
+        asked = []
+        jobs = type("Jobs", (), {"execution_mode": staticmethod(lambda: "queue"),
+                                 "submit": staticmethod(lambda kind, args, wait: asked.append(kind) or 0)})
+        system = dict(command="keyring", config="/etc/pacman.conf", dir="/etc/pacman.d",
+                      keyrings="/usr/share/pacman/keyrings", dbpath="/var/lib/pacman",
+                      check_db="/var/lib/locachy/checkupdates", no_wkd=False, no_refresh=False)
+        with mock.patch.object(r, "jobs_helper", lambda: jobs):
+            self.assertEqual(r.job_route(type("Args", (), system)()), (0, "queue"))
+            for name in ("config", "dir", "keyrings", "dbpath", "check_db"):
+                with self.subTest(name=name), self.assertRaises(RuntimeError):  # no fixed job form
+                    r.job_route(type("Args", (), dict(system, **{name: str(self.d / name)}))())
+        self.assertEqual(asked, ["repos-keyring"])
 
     def test_keyring_happy_path_upgrades_outdated_package_and_writes_record(self):
         import contextlib

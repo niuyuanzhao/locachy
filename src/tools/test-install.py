@@ -300,7 +300,7 @@ with backend.installation_lock(private=True) as inherited:
              mock.patch.object(keys_mod, "query_view", return_value=(tmp / "p.conf", tmp / "db")), \
              mock.patch.object(keys_mod.subprocess, "run", return_value=fake_res), \
              contextlib.redirect_stdout(io.StringIO()) as out:
-            rc = keys_mod.check(i.SOURCE, tmp, ["bilibili-bin"], "x86-64", "x86-64", ["core", "extra"])
+            rc = keys_mod.check(i.SOURCE, ["bilibili-bin"], "x86-64", "x86-64", ["core", "extra"])
         self.assertEqual(rc, 4)
         self.assertIn("AUR provider to choose: electron45 electron45>=45.0", out.getvalue())
         self.assertIn("locachy-install --set-provider CAPABILITY PACKAGE", out.getvalue())
@@ -1369,20 +1369,21 @@ with backend.installation_lock(private=True) as inherited:
 
     def test_extra_volumes_parse_and_target_validation(self):
         # Valid format, attach, raid1 array, raid10 with 4 disks, and auto encryption resolution.
-        vols = i.parse_extra_volumes([
-            "name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared,encrypt=auto,compute_storage=1",
-            "name=archive,mode=attach,dev=/dev/nvme2n1p1,role=data",
-            "name=pool,mode=array,devs=/dev/nvme3n1+/dev/nvme4n1,raid=raid1,role=compute,encrypt=none",
-        ], encrypt_root=True)
+        vols = i.parse_extra_volumes(self.args(
+            "--encrypt",
+            "--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared,encrypt=auto,compute_storage=1",
+            "--extra-volume", "name=archive,mode=attach,dev=/dev/nvme2n1p1,role=data",
+            "--extra-volume", "name=pool,mode=array,devs=/dev/nvme3n1+/dev/nvme4n1,raid=raid1,role=compute,encrypt=none",
+        ))
         self.assertEqual(vols[0]["effective_encrypt"], "luks")
         self.assertTrue(vols[0]["compute_storage"])
         self.assertEqual(vols[1]["effective_encrypt"], "none")
         self.assertEqual(vols[2]["raid"], "raid1")
         self.assertEqual(vols[2]["fs"], "btrfs")
 
-        vols_plain = i.parse_extra_volumes([
-            "name=data,mode=format,dev=/dev/nvme1n1,fs=btrfs,role=shared,encrypt=auto",
-        ], encrypt_root=False)
+        vols_plain = i.parse_extra_volumes(self.args(
+            "--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1,fs=btrfs,role=shared,encrypt=auto",
+        ))
         self.assertEqual(vols_plain[0]["effective_encrypt"], "none")
 
         with mock.patch.object(i, "output", self.multi_block_output):

@@ -17,15 +17,94 @@
 #                                    cryptsetup token link it too; OUT/proto has
 #                                    the Wayland protocols' headers
 #   base_build_musl OUT CC...        OUT/liblocachy-musl.a, for the static
-#                                    binaries (process 1, app-init, xdg-open)
+#                                    binaries (process 1, app-init, xdg-open);
+#                                    OUT/uapi has the kernel's UAPI headers
 #   base_for_tests OUT               the library a test script links
 #                                    (BASE_TEST_LINK, BASE_TEST_PROTO)
 #   base_musl_for_tests OUT          the musl library a static test binary
 #                                    links (BASE_TEST_MUSL_CC, BASE_TEST_MUSL_LINK)
 #   BASE_LINK                        the link flags every program has
 #   HOOK_*                           the features a program anchors (see below)
+#   pool_run, pool_wait              compiles in the build pool (see below)
 
 [ -n "${src:-}" ] || { echo "base-library.sh: \$src is not set" >&2; exit 2; }
+
+# The build pool: compiles run beside each other, each holding a slot of the
+# GNU make jobserver (the POSIX one, a named pipe of one-byte tokens:
+# https://www.gnu.org/software/make/manual/html_node/POSIX-Jobserver.html).
+# gcc's -flto=auto takes its link-time jobs from the same jobserver, so
+# compiles and LTO partitions together never use more slots than it has.
+# A caller's jobserver (MAKEFLAGS=... --jobserver-auth=fifo:PATH: a build
+# inside a build) is joined; else one is made with as many slots as the
+# update's build pool (locachy_transaction.py build-slots: the CPUs and
+# memory this process may use).
+#   pool_run NAME CMD...  CMD in the background, once it has a slot; its
+#                         output (stdout and stderr) is printed whole, on
+#                         stderr, once it and those started before it ended
+#   pool_wait             every job started has ended; POOL_FAILED
+#                         (" NAME...") names those of this batch that failed
+pool_open() { # DIR: the jobs' output files (and the pool's pipe, if made here)
+    [ "${_pool_dir:-}" != "$1" ] || return 0
+    mkdir -p "$1" || return 1
+    _pool_dir=$1 _pool_jobs= _pool_seq=0 _pool_shown=0 POOL_FAILED=
+    case " ${MAKEFLAGS:-} " in
+    *" --jobserver-auth=fifo:"*)
+        _pool_fifo=${MAKEFLAGS##*--jobserver-auth=fifo:}
+        _pool_fifo=${_pool_fifo%% *}
+        exec 9<>"$_pool_fifo" || return 1
+        ;;
+    *)
+        if ! _pool_slots=$(python3 -I "$src/link/locachy_transaction.py" build-slots "$1"); then
+            echo "base-library.sh: the build pool's size is unknown; one job at a time" >&2
+            _pool_slots=1
+        fi
+        _pool_fifo=$1/jobserver
+        rm -f "$_pool_fifo" && mkfifo -m 600 "$_pool_fifo" && exec 9<>"$_pool_fifo" || return 1
+        # Every slot is a token: this shell itself only waits.
+        printf "%${_pool_slots}s" "" | tr ' ' + >&9
+        MAKEFLAGS="-j$_pool_slots --jobserver-auth=fifo:$_pool_fifo"
+        export MAKEFLAGS
+        ;;
+    esac
+}
+
+_pool_show() { # the output of the jobs that ended, in the order they started
+    while [ "$_pool_shown" -lt "$_pool_seq" ]; do
+        _pool_i=$((_pool_shown + 1))
+        [ -f "$_pool_dir/$_pool_i.rc" ] || return 0
+        cat "$_pool_dir/$_pool_i.log" >&2
+        [ "$(cat "$_pool_dir/$_pool_i.rc")" = 0 ] || POOL_FAILED="$POOL_FAILED $(cat "$_pool_dir/$_pool_i.name")"
+        rm -f "$_pool_dir/$_pool_i".*
+        _pool_shown=$_pool_i
+    done
+}
+
+pool_run() { # NAME COMMAND...
+    [ -n "${_pool_dir:-}" ] || pool_open "${b:-${TMPDIR:-/tmp}}/pool" || return 1
+    [ "$_pool_seq" -gt 0 ] || POOL_FAILED=
+    _pool_show
+    # A slot: one token from the pipe (it blocks until one is free).
+    _pool_token=$(dd bs=1 count=1 <&9 2>/dev/null | od -An -to1 | tr -d ' ')
+    [ -n "$_pool_token" ] || return 1
+    _pool_seq=$((_pool_seq + 1))
+    printf '%s\n' "$1" >"$_pool_dir/$_pool_seq.name"
+    shift
+    (
+        if "$@" >"$_pool_dir/$_pool_seq.log" 2>&1; then echo 0; else echo 1; fi >"$_pool_dir/$_pool_seq.rc.new"
+        mv "$_pool_dir/$_pool_seq.rc.new" "$_pool_dir/$_pool_seq.rc"
+        printf "\\$_pool_token" >&9
+    ) &
+    _pool_jobs="$_pool_jobs $!"
+}
+
+pool_wait() {
+    for _pool_pid in $_pool_jobs; do
+        wait "$_pool_pid"
+    done
+    _pool_jobs=
+    _pool_show
+    _pool_seq=0 _pool_shown=0
+}
 
 # gcc's archiver with the LTO plugin: an archive of LTO objects made by plain
 # ar has no symbol index, and nothing links from it.
@@ -56,11 +135,7 @@ base_features() {
         gio) _base_pkg CONFIG_GIO gio-2.0 ;;
         jsonc) _base_pkg CONFIG_JSONC json-c ;;
         png) _base_pkg CONFIG_PNG libpng ;;
-        wayland)
-            if command -v wayland-scanner >/dev/null 2>&1; then
-                _base_pkg CONFIG_WAYLAND wayland-client wayland-cursor xkbcommon
-            fi
-            ;;
+        wayland) ! command -v wayland-scanner >/dev/null 2>&1 || _base_pkg CONFIG_WAYLAND wayland-client wayland-cursor xkbcommon ;;
         pipewire) _base_pkg CONFIG_PIPEWIRE libpipewire-0.3 ;;
         canberra) _base_pkg CONFIG_CANBERRA libcanberra ;;
         ime)
@@ -81,15 +156,6 @@ base_features() {
     done
     BASE_LIBS="$BASE_LIBS -lm"
     case " $BASE_HAVE " in *" CONFIG_WAYLAND "*) BASE_WAYLAND=1 ;; *) BASE_WAYLAND= ;; esac
-}
-
-# Supply only the Linux UAPI directories: musl provides the libc headers.
-base_musl_uapi() {
-    local d
-    mkdir -p "$1/uapi" || return 1
-    for d in linux asm asm-generic drm sound; do
-        ln -sfn "/usr/include/$d" "$1/uapi/$d" || return 1
-    done
 }
 
 base_fonts() { # ROOT (empty on the host)
@@ -122,39 +188,50 @@ base_program_flags() { # OUT
     BASE_PROGRAM_LIBS="$BASE_LINK $1/liblocachy.a $BASE_LIBS"
 }
 
+# _base_archive NAME OBJ AR ARCHIVE CC...: every base/*.c compiled (CC... -c)
+# in the build pool into OBJ, then archived with AR (gcc-ar for LTO objects).
+_base_archive() {
+    _name=$1 _obj=$2 _ar=$3 _lib=$4
+    shift 4
+    # Every file is compiled, so one run names every one that fails.
+    for _c in "$src"/base/*.c; do
+        pool_run "${_c##*/}" "$@" -c "$_c" -o "$_obj/$(basename "$_c" .c).o"
+    done
+    pool_wait
+    [ -z "$POOL_FAILED" ] || { echo "FAIL base library ($_name): not compiled:$POOL_FAILED"; return 1; }
+    "$_ar" rcs "$_lib" "$_obj"/*.o
+}
+
 base_build() { # OUT CC...
     _out=$1
     shift
     mkdir -p "$_out/obj" "$_out/proto"
     rm -f "$_out"/obj/*.o "$_out"/proto/* "$_out/liblocachy.a"
+    pool_open "$_out/pool" || return 1
     if [ -n "$BASE_WAYLAND" ]; then
+        # A protocol's code needs no header: it compiles while the next is made.
         for _xml in "$src"/base/protocols/*.xml; do
             _p=$(basename "$_xml" .xml)
             wayland-scanner client-header "$_xml" "$_out/proto/$_p-client-protocol.h"
             wayland-scanner private-code "$_xml" "$_out/proto/$_p-protocol.c"
-        done
-        for _xml in "$src"/base/protocols/*.xml; do
-            _p=$(basename "$_xml" .xml)
-            "$@" -fPIC $BASE_SEC $BASE_LTO -c "$_out/proto/$_p-protocol.c" -o "$_out/obj/protocol-$_p.o"
+            pool_run "$_p-protocol.c" "$@" -fPIC $BASE_SEC $BASE_LTO -c "$_out/proto/$_p-protocol.c" -o "$_out/obj/protocol-$_p.o"
         done
     fi
-    # Every file is compiled, so one run names every one that fails.
-    _bad=
-    for _c in "$src"/base/*.c; do
-        "$@" -fPIC $BASE_SEC $BASE_LTO $BASE_CFLAGS $IME_CFLAGS -I"$_out/proto" \
-            -c "$_c" -o "$_out/obj/$(basename "$_c" .c).o" || _bad="$_bad ${_c##*/}"
-    done
-    [ -z "$_bad" ] || { echo "FAIL base library (glibc): not compiled:$_bad"; return 1; }
-    gcc-ar rcs "$_out/liblocachy.a" "$_out"/obj/*.o
+    _base_archive glibc "$_out/obj" gcc-ar "$_out/liblocachy.a" \
+        "$@" -fPIC $BASE_SEC $BASE_LTO $BASE_CFLAGS $IME_CFLAGS -I"$_out/proto"
 }
 
-# _base_musl_lto DIR CC...: BASE_MUSL_LTO, gcc's LTO where musl-gcc's specs
-# link with its plugin; where they do not, the static binaries are built
-# without LTO, and the build says so. DIR: a scratch directory.
-_base_musl_lto() {
+# _base_musl_env OUT CC...: OUT/uapi, the kernel's UAPI directories alone (musl
+# has the C library's headers), and BASE_MUSL_LTO, gcc's LTO where musl-gcc's
+# specs link with its plugin; where they do not, the static binaries are built
+# without LTO, and the build says so.
+_base_musl_env() {
     _dir=$1
     shift
-    mkdir -p "$_dir"
+    mkdir -p "$_dir/uapi" || return 1
+    for _d in linux asm asm-generic drm sound; do
+        ln -sfn "/usr/include/$_d" "$_dir/uapi/$_d" || return 1
+    done
     BASE_MUSL_LTO=$BASE_LTO
     if ! printf 'int main(void){return 0;}\n' | "$@" $BASE_SEC $BASE_LTO -Wl,--gc-sections -x c - \
         -o "$_dir/lto-probe" >"$_dir/lto-probe.log" 2>&1; then
@@ -170,17 +247,9 @@ base_build_musl() { # OUT CC...
     shift
     mkdir -p "$_out/musl"
     rm -f "$_out"/musl/*.o "$_out/liblocachy-musl.a"
-    _base_musl_lto "$_out/musl" "$@"
-    _bad=
-    for _c in "$src"/base/*.c; do
-        "$@" $BASE_SEC $BASE_MUSL_LTO -c "$_c" -o "$_out/musl/$(basename "$_c" .c).o" || _bad="$_bad ${_c##*/}"
-    done
-    [ -z "$_bad" ] || { echo "FAIL base library (musl): not compiled:$_bad"; return 1; }
-    if [ -n "$BASE_MUSL_LTO" ]; then
-        gcc-ar rcs "$_out/liblocachy-musl.a" "$_out"/musl/*.o
-    else
-        ar rcs "$_out/liblocachy-musl.a" "$_out"/musl/*.o
-    fi
+    _base_musl_env "$_out" "$@" || return 1
+    pool_open "$_out/pool" || return 1
+    _base_archive musl "$_out/musl" "${BASE_MUSL_LTO:+gcc-}ar" "$_out/liblocachy-musl.a" "$@" $BASE_SEC $BASE_MUSL_LTO
 }
 
 # base_for_tests OUT: the glibc base library a test program links: the one
@@ -209,12 +278,11 @@ base_for_tests() {
 # BASE_TEST_MUSL_CC (musl-gcc with make.sh's flags; the kernel's UAPI headers
 # from OUT/uapi) and BASE_TEST_MUSL_LINK (put it after the sources).
 base_musl_for_tests() {
-    base_musl_uapi "$1" || return 1
     _musl="musl-gcc -static -O2 -Wall -Wextra -Werror -I$src/base/include -I$src/base -isystem $1/uapi"
     if [ -n "${LOCACHY_BASE_MUSL_LIB:-}" ]; then
         [ -f "$LOCACHY_BASE_MUSL_LIB/liblocachy-musl.a" ] ||
             { echo "base-library.sh: LOCACHY_BASE_MUSL_LIB=$LOCACHY_BASE_MUSL_LIB has no liblocachy-musl.a" >&2; return 1; }
-        _base_musl_lto "$1" $_musl
+        _base_musl_env "$1" $_musl || return 1
         _musl_lib=$LOCACHY_BASE_MUSL_LIB
     else
         base_build_musl "$1" $_musl || return 1

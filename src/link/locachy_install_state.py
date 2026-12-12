@@ -82,17 +82,9 @@ def files_digest(root, names):
 
 def installed_digest(root):
     """The target ABI/toolchain, by package identity (not pacman's timestamps)."""
-    entries = []
-    for path in sorted((Path(root) / "var/lib/pacman/local").glob("*/desc")):
-        fields, current = {}, None
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("%") and line.endswith("%"):
-                current = line
-                fields[current] = []
-            elif line and current:
-                fields[current].append(line)
-        entries.append([fields.get("%NAME%", []), fields.get("%VERSION%", [])])
-    return digest(entries)
+    from locachy_stack import parse_desc_file  # the one pacman desc reader
+    fields = [parse_desc_file(path) for path in sorted((Path(root) / "var/lib/pacman/local").glob("*/desc"))]
+    return digest([[f.get("NAME", []), f.get("VERSION", [])] for f in fields])
 
 
 def build_input(source, root, stage, level, cpu):

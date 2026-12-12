@@ -26,11 +26,18 @@ pkg = importlib.util.module_from_spec(spec)
 loader.exec_module(pkg)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 INSTALL_TRACKED = pkg.install_tracked
+GPU_PACKAGES = pkg.gpu_packages
+HOST_DATABASES_MISMATCH = pkg.host_databases_mismatch
 LOCAL_RECIPES = pkg.local_recipes
 LOCAL_NAMES = pkg.local_names
 LOCAL_REBUILDS = pkg.local_rebuilds
 LOAD_INSTALLED = pkg.load_installed_db
 REAL_RUN = pkg.run
+
+
+def gpu_section(section, packages):
+    """gpu_packages doubled for one gpu-drivers.json section, the real one for the others."""
+    return lambda kind, *where: list(packages) if kind == section else GPU_PACKAGES(kind, *where)
 
 
 class Sync(unittest.TestCase):
@@ -176,6 +183,9 @@ class Sync(unittest.TestCase):
         which builds none of them, installs and prunes the others and says
         the update has it."""
         self.installed["libinput-tools"] = []
+        recipe = Path(self.baseline["libinput-tools"])
+        recipe.mkdir()
+        (recipe / "upstream.json").write_text('{"schema":1}\n', encoding="utf-8")  # it follows its upstream
         pkg.STALE_TRACKED.clear()
         self.addCleanup(pkg.STALE_TRACKED.clear)
 
@@ -254,7 +264,7 @@ class Sync(unittest.TestCase):
         selected = []
         snapshot = []
         installed = []
-        self.patch("repo_updates", lambda: self.calls.append("private-check"))
+        self.patch("repo_updates", lambda: self.calls.append("private-check") or ([], {}))
         self.patch("checked_local_candidates", lambda recipes, names:
                    selected.append(set(names)) or ({"libinput-tools": {"recipe_dir": "candidate"}}, {"libinput-tools": "pin"}))
         self.patch("transaction_host_hash", lambda: "host-before")
@@ -557,11 +567,11 @@ class Sync(unittest.TestCase):
         other.mkdir()
         empty_pci = self.root / "empty-pci"
         empty_pci.mkdir()
-        self.assertEqual(pkg._gpu_packages("vulkan32", str(other), str(empty_pci)), ["lib32-vulkan-swrast"])
+        self.assertEqual(pkg.gpu_packages("vulkan32", str(other), str(empty_pci)), ["lib32-vulkan-swrast"])
         drm = self.root / "drm-intel"
         (drm / "card0/device").mkdir(parents=True)
         (drm / "card0/device/driver").symlink_to("/sys/bus/pci/drivers/i915")
-        self.assertEqual(pkg._gpu_packages("vulkan32", str(drm), str(empty_pci)), ["lib32-vulkan-intel"])
+        self.assertEqual(pkg.gpu_packages("vulkan32", str(drm), str(empty_pci)), ["lib32-vulkan-intel"])
         real_gpu_drivers = pkg.gpu_drivers
         with mock.patch.object(pkg, "module_definitions",
                                lambda: {"gaming": {"packages": ["gamescope-session-locachy"], "gpu": ["vulkan", "vulkan32"]}}), \
@@ -707,12 +717,12 @@ class VulkanDriver(unittest.TestCase):
         self.card("card3", "evdi")
         empty_pci = self.drm.parent / "pci-empty"
         empty_pci.mkdir()
-        self.assertEqual(pkg.gpu_vulkan_drivers(str(self.drm), str(empty_pci)), ["vulkan-intel", "vulkan-nouveau"])
+        self.assertEqual(pkg.gpu_packages("vulkan", str(self.drm), str(empty_pci)), ["vulkan-intel", "vulkan-nouveau"])
         other = Path(self.tmp.name) / "other"
         other.mkdir()
         self.drm = other
         self.card("card0", "bochs-drm")
-        self.assertEqual(pkg.gpu_vulkan_drivers(str(other), str(empty_pci)), ["vulkan-swrast"])
+        self.assertEqual(pkg.gpu_packages("vulkan", str(other), str(empty_pci)), ["vulkan-swrast"])
 
     def provider(self, name, version, provides):
         entry = self.db / f"{name}-{version}"
@@ -730,9 +740,9 @@ class VulkanDriver(unittest.TestCase):
         (dev / "driver").symlink_to(dev / "drivers/nvidia")
         empty_drm = self.drm.parent / "drm-nv-vk"
         empty_drm.mkdir()
-        self.assertEqual(pkg.gpu_vulkan_drivers(str(empty_drm), str(pci_nv)), ["nvidia-utils"])
+        self.assertEqual(pkg.gpu_packages("vulkan", str(empty_drm), str(pci_nv)), ["nvidia-utils"])
         self.provider("nvidia-580xx-utils", "580.126.25-1", ["nvidia-utils=580.126.25", "vulkan-driver"])
-        self.assertEqual(pkg.gpu_vulkan_drivers(str(empty_drm), str(pci_nv)), ["nvidia-580xx-utils"])
+        self.assertEqual(pkg.gpu_packages("vulkan", str(empty_drm), str(pci_nv)), ["nvidia-580xx-utils"])
         self.assertEqual(pkg.installed_provider("nvidia-utils"), "nvidia-580xx-utils")
         self.assertEqual(pkg.installed_provider("vulkan-intel"), "vulkan-intel")
 
@@ -749,14 +759,14 @@ class VulkanDriver(unittest.TestCase):
         # Tiger Lake Iris Xe + MX-series nouveau (Optimus): i915 gets both libva backends.
         self.card("card0", "i915", "0x9a49")
         self.card("card1", "nouveau", "0x1d10")
-        self.assertEqual(pkg.gpu_vaapi_drivers(str(self.drm), str(empty_pci)),
+        self.assertEqual(pkg.gpu_packages("vaapi", str(self.drm), str(empty_pci)),
                          ["intel-media-driver", "libva-intel-driver", "mesa"])
         # Ivy Bridge (X230): the same; libva itself picks i965 there.
         legacy = self.drm.parent / "drm-legacy"
         legacy.mkdir()
         self.drm = legacy
         self.card("card0", "i915", "0x0166")
-        self.assertEqual(pkg.gpu_vaapi_drivers(str(legacy), str(empty_pci)),
+        self.assertEqual(pkg.gpu_packages("vaapi", str(legacy), str(empty_pci)),
                          ["intel-media-driver", "libva-intel-driver"])
         # Intel + proprietary NVIDIA (PCI 0x030200 without drm card node)
         pci_nv = self.drm.parent / "pci-nv"
@@ -764,10 +774,10 @@ class VulkanDriver(unittest.TestCase):
         (dev / "drivers/nvidia").mkdir(parents=True)
         (dev / "class").write_text("0x030200\n", encoding="utf-8")
         (dev / "driver").symlink_to(dev / "drivers/nvidia")
-        self.assertEqual(pkg.gpu_vaapi_drivers(str(legacy), str(pci_nv)),
+        self.assertEqual(pkg.gpu_packages("vaapi", str(legacy), str(pci_nv)),
                          ["intel-media-driver", "libva-intel-driver", "libva-nvidia-driver"])
         # One rule: libva installed, or in the transaction's dependency closure.
-        with mock.patch.object(pkg, "gpu_vaapi_drivers", lambda: ["intel-media-driver", "mesa"]), \
+        with mock.patch.object(pkg, "gpu_packages", gpu_section("vaapi", ["intel-media-driver", "mesa"])), \
                 mock.patch.object(pkg, "transaction_closure", lambda repo: {"ffmpeg", "libva"} if "ffmpeg" in repo else set(repo)), \
                 mock.patch.object(pkg, "package_depends", lambda repo, aur: ["libva"] if "mpv-git" in aur else []), \
                 mock.patch.object(pkg, "module_gpu_packages", lambda leaves: []):
@@ -812,7 +822,7 @@ class VulkanDriver(unittest.TestCase):
             return ""
         with mock.patch.object(pkg, "load_manifest", lambda: ["ffmpeg"]), \
              mock.patch.object(pkg, "load_installed_db", lambda: (dict(installed), {n: [n] for n in installed}, {"ffmpeg"})), \
-             mock.patch.object(pkg, "gpu_vaapi_drivers", lambda: ["libva-nvidia-driver"]), \
+             mock.patch.object(pkg, "gpu_packages", gpu_section("vaapi", ["libva-nvidia-driver"])), \
              mock.patch.object(pkg, "needed_gpu_packages", lambda r, a, i=None: []), \
              mock.patch.object(pkg, "baseline_recipes", lambda: {}), \
              mock.patch.object(pkg, "tracked_recipes", lambda b: {}), \
@@ -840,7 +850,7 @@ class VulkanDriver(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout="Name            : x\nDepends On      : " + repo_depends + "\n")
         with mock.patch.object(pkg.subprocess, "run", run), \
                 mock.patch.object(pkg, "aur_results", lambda names: [{"Name": n, "Depends": aur_depends} for n in names]), \
-                mock.patch.object(pkg, "gpu_vulkan_drivers", lambda: ["vulkan-intel"]):
+                mock.patch.object(pkg, "gpu_packages", gpu_section("vulkan", ["vulkan-intel"])):
             return pkg.needed_vulkan_drivers(list(repo), list(aur))
 
     def test_only_when_needed_and_none_is_installed(self):
@@ -912,7 +922,7 @@ class CdiRefresh(unittest.TestCase):
         manifest = self.root / "packages"
         manifest.write_text("base\nanchor\n", encoding="utf-8")
         with mock.patch.object(pkg, "MANIFEST", str(manifest)), \
-                mock.patch.object(pkg, "gpu_vaapi_drivers", lambda: []):
+                mock.patch.object(pkg, "gpu_packages", gpu_section("vaapi", [])):
             self.assertEqual(pkg.needed_gpu_packages([], [], {"base", "anchor"}), [self.package])
             self.assertEqual(pkg.needed_gpu_packages([], [], {"base", "anchor", self.package}), [])
             manifest.write_text("base\n", encoding="utf-8")
@@ -1115,14 +1125,15 @@ class CdiRefresh(unittest.TestCase):
         installed = self.root / "share/gpu-drivers.json"
         installed.parent.mkdir()
         installed.write_text('{"vaapi": {}}', encoding="utf-8")
-        with mock.patch.object(pkg, "_GPU_DRIVERS", None), \
-                mock.patch.object(pkg, "__file__", str(self.root / "bin/locachy-pkg")), \
+        pkg.gpu_driver_table.cache_clear()  # read once per process: read again here, and after
+        self.addCleanup(pkg.gpu_driver_table.cache_clear)
+        with mock.patch.object(pkg, "__file__", str(self.root / "bin/locachy-pkg")), \
                 mock.patch.object(pkg, "GPU_DRIVERS_INSTALLED", str(installed)), \
                 mock.patch.object(pkg, "SRC", str(self.root / "no-source")):
             self.assertEqual(pkg.gpu_driver_table(), {"vaapi": {}})
         installed.unlink()
-        with mock.patch.object(pkg, "_GPU_DRIVERS", None), \
-                mock.patch.object(pkg, "__file__", str(self.root / "bin/locachy-pkg")), \
+        pkg.gpu_driver_table.cache_clear()
+        with mock.patch.object(pkg, "__file__", str(self.root / "bin/locachy-pkg")), \
                 mock.patch.object(pkg, "GPU_DRIVERS_INSTALLED", str(installed)), \
                 mock.patch.object(pkg, "SRC", str(self.root / "no-source")):
             with self.assertRaisesRegex(RuntimeError, "gpu-drivers.json is missing"):
@@ -1550,10 +1561,13 @@ class RunPacman(unittest.TestCase):
         self.assertEqual(self.check.call_count, 2)
 
     def test_databases_that_cannot_be_checked_refuse_a_sync(self):
-        self.check.side_effect = OSError("no such file")
-        with contextlib.redirect_stderr(io.StringIO()):
+        err = io.StringIO()
+        with mock.patch.object(pkg, "host_databases_mismatch", HOST_DATABASES_MISMATCH), \
+                mock.patch.object(pkg.locachy_stack, "published_mismatch", side_effect=OSError("no such file")), \
+                contextlib.redirect_stderr(err):
             self.assertFalse(pkg.run_pacman(["pacman", "-S", "x"]))
         self.assertEqual(self.runs, [])
+        self.assertIn("cannot be checked (no such file)", err.getvalue())
 
 
 class QueryExitStatus(unittest.TestCase):

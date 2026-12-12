@@ -8,7 +8,6 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <dirent.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +15,7 @@
 #include <unistd.h>
 
 #include "control-center.h"
+#include "file-io.h"
 #include "panel.h"
 #include "theme.h"
 
@@ -49,21 +49,6 @@ static int cc_px(int logical, uint32_t s120)
 {
     int v = (int)(((int64_t)logical * (s120 > 0 ? (int64_t)s120 : 120) + 60) / 120);
     return v > 0 ? v : 1;
-}
-
-static int cc_has_iio_accel(void)
-{
-    DIR *d = opendir(CC_IIO_DIR);
-    if (!d) return 0;
-    int found = 0;
-    for (struct dirent *e; !found && (e = readdir(d)) != NULL;) {
-        if (e->d_name[0] == '.') continue;
-        char path[320];
-        int n = snprintf(path, sizeof path, "%s/%s/in_accel_x_raw", CC_IIO_DIR, e->d_name);
-        if (n > 0 && (size_t)n < sizeof path && access(path, R_OK) == 0) found = 1;
-    }
-    closedir(d);
-    return found;
 }
 
 struct cc_rc_probe {
@@ -120,7 +105,7 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
         cc->tablet_on = 0;
     }
 
-    cc->has_accel = cc_has_iio_accel();
+    cc->has_accel = base_dir_any_attr(CC_IIO_DIR, "in_accel_x_raw");
     if (!p.auto_rotate[0]) base_copy_z(p.auto_rotate, sizeof p.auto_rotate, "off");
     cc->rotate_on = !strcmp(p.auto_rotate, "on") ||
                     (!strcmp(p.auto_rotate, "tablet") && cc->tablet_on);

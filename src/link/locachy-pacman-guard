@@ -10,7 +10,7 @@ LOCachy did not start (89-locachy-pacman-guard.hook, AbortOnFail).
         releases it. The hook returns at once, so pacman goes on; the child
         has its stdio on /dev/null, so pacman never waits for its output.
         Under that domain it also compares the repository databases with
-        those LOCachy published (locachy_stack.check): a plain pacman -Sy
+        those LOCachy published (locachy_stack.published_mismatch): a plain pacman -Sy
         replaces them with the raw ones, on which pacman takes each package
         from the first repository that has it, not the stack's newest; the
         transaction is then refused, nothing changed. Before LOCachy has

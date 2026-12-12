@@ -250,7 +250,6 @@ enum screen_osk_ev {
     SCREEN_OSK_CANCEL,
 };
 int screen_osk_height(void);
-int screen_osk_state(void);
 void screen_osk_set(int state); /* 0 = hidden, 1 = bar, 2 = full */
 void screen_osk_toggle(void);
 int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y);

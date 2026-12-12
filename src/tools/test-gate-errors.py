@@ -114,7 +114,7 @@ class GateErrors(unittest.TestCase):
         # validate_builds' own contract check, run on its own (the rest of it
         # needs sealed artifacts).
         text = (SOURCE / "link/locachy_transaction.py").read_text()
-        start = text.index("        if name in data.get('aur', {}):")
+        start = text.index("        expected = (tx.AUR_SMOKE_GATE if name in data.get('aur', {})")
         end = text.index("        shutil.copyfile(", start)
         code = "for name in builds:\n" + textwrap.indent(textwrap.dedent(text[start:end]), "    ")
         with self.assertRaises(RuntimeError) as failed:

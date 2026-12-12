@@ -81,7 +81,7 @@
   包跑更新冒烟检查），再与软件源升级合并进**同一次**宿主 `pacman -Su` 事务。此处任一
   构建或核验失败都在改动宿主前中止。
 - **非阻塞的宿主 AUR 更新**：仅自身有新版本、不会阻塞软件源升级的宿主 AUR 包，会在
-  宿主升级成功之后（`apps`、`host`、`locachy` 阶段结束之后、容器更新之前）逐个独立
+  宿主升级成功之后（`apps`、`host` 阶段结束之后、容器更新之前）逐个独立
   构建并安装。单个包编不过时，保留它原来装好的版本，不会中断宿主升级、`locachy`、
   其他宿主 AUR 包或容器更新。
 
@@ -90,7 +90,7 @@ makepkg `pkgver()` 改写 `PKGBUILD`，pikaur 重写 `.SRCINFO`），AUR 上的�
 git 就会拒绝下一次拉取。因此 `locachy-build` 在构建前把每个克隆复原
 （`git reset --hard`、`git clean -fdx`），git 无法复原的克隆直接删除，由 pikaur
 重新克隆。pikaur 为各个包保留的构建目录也一并删除：上次构建配置好的 meson 或 cmake
-构建目录指向的源码布局，配方现在可能已经没有了。下载缓存（Go、Cargo、git）保留。
+构建目录指向的源码布局，配方现在可能已经没有了。下载缓存（Go、Cargo、git）保留到 Apply 结束；之后构建用户的 home 只留下密钥环（见“每次 Apply 只重建一次，以及各类缓存”）。
 
 Apply 在改动应用预设、软件源数据库或软件包之前，先用 `locachy-build --check-keys`
 查看**本次选中目标**（跳过未选中的目标以及正在运行或已冻结的容器）的 AUR 构建将核对
@@ -116,7 +116,7 @@ Apply 在改动应用预设、软件源数据库或软件包之前，先用 `loc
 
 ## 容器重建
 
-`apps`、`host`、`locachy` 及非阻塞的宿主 AUR 更新完成后，Apply 再处理剩余的容器目标。
+`apps`、`host` 及非阻塞的宿主 AUR 更新完成后，Apply 再处理剩余的容器目标。
 正在运行或已冻结的容器会报告未完成并保持原样，不阻塞已关闭的容器。多个已关闭容器一起
 更新时，Apply 先合并去重它们计划中的 AUR 与本地包，在重建 overlay 之前先把每个唯一的包
 统一构建一次到 `/var/cache/locachy-pkgs`（批量 AUR 构建失败时按单包拆分隔离，避免拖累
@@ -132,6 +132,45 @@ Apply 在改动应用预设、软件源数据库或软件包之前，先用 `loc
 只要 `host` 和 `locachy` 本身成功，即使个别应用预设、非阻塞宿主 AUR 包或容器失败，
 Apply 也会正常结算 `source-pending` 并刷新已保存的更新计划（同时仍返回非零状态并列出
 失败的应用，让用户看到失败项）。只有 `host` 或 `locachy` 本身失败时，才保留原计划供重试。
+
+## 每次 Apply 只重建一次，以及各类缓存
+
+每次 pacman 事务都会触发重建钩子（`91-locachy-rebuild.hook`），针对当前宿主重新编译
+LOCachy 的程序（`make.sh --boot`）。一次 Apply 会执行好几次宿主事务（密钥环、宿主、GPU 包、
+宿主 AUR 更新、宿主应用）；Apply 期间，这些事务的钩子只提示程序会在更新结束时编译，
+Apply 在最后、容器之后统一编译一次。中途有目标失败也照样编译，所以推迟的重建不会丢；
+编译失败的话，下次检查会再列出来。手动执行的 pacman 事务仍然立即重建。
+
+所有构建共用一个任务槽位池。槽位数取当前进程可用的 CPU 数（CPU 亲和性与 cgroup `cpu.max`）
+和可用内存的 GiB 数（`MemAvailable` 与 cgroup `memory.max`）中较小的那个，由
+`locachy_transaction.py build-slots` 给出。槽位就是 GNU make jobserver 里的令牌。预构建更新的
+软件包工作进程照旧从中取用（每个软件包构建根还要求 2 GiB 磁盘）。`make.sh` 编译基础库和各个程序
+也用同一套办法：每个编译任务先取一个令牌，gcc 链接时优化拆出的任务也从同一个 jobserver 取，
+编译和链接加起来不会超过池子的槽位数；在别的构建里启动的 `make.sh` 直接加入那个构建的 jobserver。
+每个编译结束后整段打印它的输出，按开始顺序排列，每个失败的产物各有一行 `FAIL`。预构建批次之外的
+AUR 或本地构建（不阻塞的宿主 AUR 更新、容器的 AUR 包）在构建锁下单独运行，make 任务数就用池子的
+槽位数；写了 `options=(!makeflags)` 的配方仍然只用一个。
+`/etc/pacman.conf` 让 pacman 同时下载五个文件
+（`ParallelDownloads = 5`，上游默认值）；此前装好的系统要等下次 `locachy-repos apply`
+写这个文件时才会加上这一行。
+
+下载的软件包只放在一个地方：宿主的 pacman 缓存（`/var/cache/pacman/pkg`）。宿主事务、
+构建根和容器构建都从这里取，也往这里放。`host` 与 `locachy` 都成功的 Apply 结束后，
+没有任何已装软件用到的包文件会被删除，缓存不会随每次更新越积越多：
+
+- pacman 缓存里的文件，只要它的确切版本仍装在宿主或某个容器（该容器当前这一版构建）里，
+  就保留。这相当于 `pacman -Sc` 的默认 `CleanMethod = KeepInstalled`，只是同时照顾宿主和
+  所有容器，pacman 自己做不到（它一次只读一个数据库）。旧版本、哪里都没装的包、没下完的文件，
+  以及 pacman 为 LOCachy 自己的包另存的带哈希名的副本（这些包已经作为预构建产物保存）都会删除。
+- `/var/cache/locachy-pkgs`（`locachy-build` 的产物）里的文件，确切版本装在某处的保留；
+  已装软件重新构建时要用到的包（它的 `makedepends`，按 `provides` 追溯）保留最新一版。
+- 每次检查都会在 `/var/lib/locachy/local-packages/transactions` 下生成一份预构建快照。
+  保存计划时，新计划和已装本地包的记录都没有引用的快照会被删除。
+- 构建用户的 home（`/var/lib/locachy/builder/home`）只保留密钥环，也就是人确认信任过的源签名密钥。
+  构建留下的东西（配方副本及其源码、AUR 克隆、Go/cargo/npm 的缓存）都会删除，下次构建需要时重新下载。
+
+pacman 正在运行（持有数据库锁）或有构建正在进行时，对应的缓存保持原样，下一次 Apply 再清理。
+每个本地包上一次安装的归档保存在 `last-good` 里，Apply 保留它以便回退。
 
 ## 运行中的旧更新器无法检查时
 
@@ -186,8 +225,11 @@ openssl 以及基于它构建的 tor 因此可能被压住，而 Arch 较新的 
 `locachy_stack.py` 实现这一规则，用于：
 
 - 检查与计划。有超时限制的 `pacman -Sy` 使用明确指定的私有 DBPath，先在 `/var/lib/locachy/checkupdates`
-  下的全新空暂存目录中取回并验签数据库，通过后再原子替换 `/var/lib/locachy/checkupdates/sync`。
-  这样可避免 `libalpm` 先校验本地残留的损坏 `.db`/`.db.sig` 或续传半截 `.part` 文件。若某镜像返回
+  下新建的暂存目录中取回并验签数据库，通过后再原子替换 `/var/lib/locachy/checkupdates/sync`。
+  暂存目录里事先只放上一次完整合并时的数据库，内容和镜像时间都与 `stack-merge.json` 的记录逐字节一致，
+  绝不放半截 `.part` 或记录里没有的文件。pacman 随后只下载镜像表示已更新的数据库（与 `pacman -Sy`
+  相同，不是 `-Syy`），并逐个验签；沿用的旧副本按镜像当前提供的签名验证，验不过就整份重新下载。
+  所有数据库都没变时，不再重做合并。若某镜像返回
   HTTP 200 但数据库与签名错配（`libalpm` 不会自动切换镜像），`locachy_stack.py` 会在不降低 `SigLevel`
   的前提下可见地改试该软件源列表中的下一个镜像。分层视图位于 `/var/lib/locachy/checkupdates/merged`。
   更新列表、显示的信息及搜索都读这个视图。ALHP 的镜像主要按速度排序（见下文“镜像排序”），
@@ -301,12 +343,17 @@ ALHP 和 CachyOS 的顺序遵循用户的规则。规则只决定顺序，每个
 和合约 ID。检查失败、证明缺失或不匹配都会在宿主事务前停止更新。
 
 受跟踪配方的 `upstream.json` 声明更新器需要知道的事：`gate`（其证明必须带有的契约 ID）、`inputs`
-（其目录里除 `upstream.json`、适配脚本和文档外的每个文件）、`jobserver`（`make` 或 `ninja`，可加入共享
-任务池的构建工具；缺省则串行构建）和可选的 `build_weight`（较重的配方先开始）。更新检查
+（其目录里除 `upstream.json`、适配脚本和文档外的每个文件）、`jobserver`（`make`、`ninja` 或 `cargo`，
+可加入共享任务池的构建工具；缺省则串行构建）和可选的 `build_weight`（较重的配方先开始）。更新检查
 （`link/local-package-gate`）运行配方自己的 `tools/test-NAME.sh`，该测试支持时传入 `--update-smoke`，
 所以新增配方不必改检查脚本。`"provider": "git"` 的配方（`pkgbuilds/gpu-unlock`）不属于更新事务：
 它的上游是一个 git 仓库，由 `locachy_upstream.prepare_git_candidate` 固定到某一次提交，按需由
 `locachy-build --local` 构建，其软件包作为该配方的本地包安装并记录。
+
+检查更新时，先问 Arch 打包仓库（GitLab）稳定版本的标签指向哪一次提交，再取那次提交里的配方文件。
+同一次提交的文件不会再变，所以只要某个候选（不论属于哪个配方）已经封存过同一标签、同一提交的
+文件，而且记录的散列仍然对得上，就直接从 `/var/lib/locachy/local-packages/upstream/` 读回，
+不再下载。各个受跟踪配方同时检查。
 
 | 软件包 | 更新冒烟中保留的检查 | 单独运行的完整检查 |
 | --- | --- | --- |
@@ -325,15 +372,21 @@ labwc 的完整检查会创建专用的 cgroup 子树和命名空间；没有可
 失败。日志写到 `DIR/regression.*`；密钥信任通知、更新证明和宿主软件包均不变。两个
 libinput 包在两种模式中使用同样的已安装检查。
 
-每个独立构建的软件包都有自己的一次性根、包数据库、构建 home、密钥环和可写缓存。
+预构建批次先跑一个基础阶段：把一个一次性根升级到固定的软件源快照，只做一次，并把各本地构建
+要安装的软件源包下载到宿主的软件包缓存里（每个配方各自一次 `pacman -Sw`，pacman 照常验签）。
+批次里后面的每个阶段都把自己的一次性根叠在这个基础层的只读视图上，快照只应用一次，而不是每个包一次。
+每个独立构建的软件包仍有自己的根、包数据库和密钥环；它的 home 是叠在构建用户 home 上的一层，
+构建完就丢弃；它以只读方式读取宿主的软件包缓存，缓存里没有的包会让构建停下并报出包名。
+串行阶段（AUR 构建、合约检查）直接使用构建用户的 home 和宿主缓存。
 同时运行的构建根数量由 CPU 亲和性和配额，以及运行时的可用内存和磁盘空间决定。
 可用 `LOCACHY_BUILD_WORKERS` 另设上限。
 
-GNU Make 和 Ninja 1.13 及以上版本通过 GNU Make FIFO jobserver 共享 CPU 槽位。
+GNU Make、Ninja 1.13 及以上版本和 Cargo 1.69 及以上版本通过 GNU Make FIFO jobserver 共享 CPU 槽位。
 每个活动构建根自带一个隐式槽位，每个额外任务从共享池领取一个槽位。不为 worker
 静态绑核，保留上游显式指定的 `-j1`。不使用 jobserver 的压缩和测试按 worker 限制并发。
 
-工具不受支持或依赖需要从 AUR 获取时，走原来的串行阶段；编译或签名失败不会触发回退。
+工具不受支持或依赖需要从 AUR 获取时，走原来的串行阶段。这一阶段拥有池子的全部槽位：
+Make、Meson、CMake 和 Cargo 都按这个数并行。编译或签名失败不会触发回退。
 每个包的日志记录实际的 `makepkg` 开始和结束时间。最终验证仍会在新的一次性根中
 一起安装全部候选包，之后才允许唯一的宿主事务。
 

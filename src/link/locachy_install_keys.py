@@ -60,10 +60,9 @@ def ensure_alhp_keyring(keyrings_dir, *, work_dir=None, net=None) -> bool:
     """Download, verify (BLAKE2b), and atomically install ALHP keyring files into keyrings_dir."""
     dest = Path(keyrings_dir)
     dest.mkdir(mode=0o755, parents=True, exist_ok=True)
-    parent = Path(work_dir) if work_dir is not None else None
-    if parent is not None:
-        parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="locachy-alhp-keyring-", dir=parent) as tmp:
+    if work_dir is not None:
+        Path(work_dir).mkdir(mode=0o755, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="locachy-alhp-keyring-", dir=work_dir) as tmp:
         tmp_path = Path(tmp)
         tarball = tmp_path / f"{ALHP_KEYRING_NAME}.tar.gz"
         cmd = locachy_network.https_argv(
@@ -146,20 +145,17 @@ def identity():
     return account
 
 
-def target_has_builder(target):
+def key_root(target, *, ensure=True):
+    """The root whose build identity holds the keys and provider choices: the
+    target once its bootstrap made that identity, else the live session's
+    (made here with ensure)."""
     target = Path(target) if target else Path("/")
-    if target == Path("/"):
-        return False
     passwd = target / "etc/passwd"
-    return passwd.is_file() and (target / HOME.relative_to("/")).is_dir() and any(
-        line.startswith(BUILDER + ":") for line in passwd.read_text(encoding="utf-8").splitlines())
-
-
-def key_root(target):
-    target = Path(target) if target else Path("/")
-    if target_has_builder(target):
+    if target != Path("/") and passwd.is_file() and (target / HOME.relative_to("/")).is_dir() and any(
+            line.startswith(BUILDER + ":") for line in passwd.read_text(encoding="utf-8").splitlines()):
         return target
-    identity()
+    if ensure:
+        identity()
     return Path("/")
 
 
@@ -228,7 +224,7 @@ def recipe_view(source, directory):
     return view
 
 
-def check(source, runtime, packages, level, cpu, repos, target=None):
+def check(source, packages, level, cpu, repos, target=None):
     packages = sorted(set(packages))
     if not packages or any(not PACKAGE.fullmatch(p) for p in packages):
         raise ValueError("invalid package roots for source-key preflight")
@@ -250,8 +246,7 @@ def check(source, runtime, packages, level, cpu, repos, target=None):
                  if line.startswith(("AUR provider to choose: ", "AUR provider option: "))]
         if not lines:
             raise RuntimeError("AUR dependency providers could not be checked: " + (result.stderr or result.stdout)[-2000:])
-        for line in lines:
-            print(line, flush=True)
+        print("\n".join(lines), flush=True)
         print("Multiple AUR packages can satisfy a dependency; choose which package to use before target writes.", flush=True)
         print("Record each choice with: locachy-install --set-provider CAPABILITY PACKAGE", flush=True)
         return PROVIDERS_NEEDED
@@ -264,8 +259,7 @@ def check(source, runtime, packages, level, cpu, repos, target=None):
 
 
 def providers_file(target=None):
-    root = Path(target) if target_has_builder(target) else Path("/")
-    return root / Path(locachy_config.AUR_PROVIDERS).relative_to("/")
+    return key_root(target, ensure=False) / Path(locachy_config.AUR_PROVIDERS).relative_to("/")
 
 
 def set_provider(source, capability, package, target=None):
@@ -276,14 +270,12 @@ def set_provider(source, capability, package, target=None):
     return 0
 
 
-def trust(source, runtime, fingerprints, target=None):
+def trust(source, fingerprints, target=None):
     keys = [key.upper() for key in fingerprints]
     if not keys or any(not FINGERPRINT.fullmatch(key) for key in keys):
         raise ValueError("invalid source signing fingerprint")
-    root = key_root(target)
+    root = key_root(target)  # the live identity made when it is the live session's
     extra = ["--key-root", str(root)] if root != Path("/") else []
-    if root == Path("/"):
-        identity()
     return subprocess.run([str(Path(source) / "link/locachy-build"), "--trust-key", *extra, *keys]).returncode
 
 

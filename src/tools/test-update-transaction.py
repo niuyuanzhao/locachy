@@ -63,6 +63,51 @@ def local_db(path):
     (Path(path) / "ALPM_DB_VERSION").write_text(version.read_text() if version.is_file() else "9\n")
 
 
+def run_stages(root, reference, stage, host="host-hash"):
+    """build_batch with each stage the call stage(command, environment): no
+    process, mount, jobserver or package manager. Returns its exit status,
+    its workspace and the commands it ran itself (the base view's unmount)."""
+    ws = Path(tempfile.mkdtemp(prefix="ws-", dir=root))
+    ran = []
+
+    class FakeProc:
+        def __init__(self, code):
+            self.pid = 1
+            self._code = code
+
+        def wait(self):
+            return self._code
+
+    @contextlib.contextmanager
+    def fake_jobserver(workspace, slots):
+        yield workspace / "fifo", -1
+
+    def fake_workers(names, slots, active_limit, fd, launch, cancelled, has_headroom=None):
+        codes = {}
+        for name in names:
+            c = launch(name)
+            if c:
+                codes[name] = c
+        return codes
+
+    def fake_run(command, **kwargs):
+        ran.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    # The base stage's view counts as mounted while its directory is there.
+    mounted = lambda path: Path(path) == ws / "base/root" and Path(path).is_dir()
+    with mock.patch.object(tx, "host_hash", lambda: host), \
+            mock.patch.object(tx, "build_resources", lambda _ws: (2, 16 * 1024 ** 3, 32 * 1024 ** 3)), \
+            mock.patch.object(tx, "build_jobserver", fake_jobserver), \
+            mock.patch.object(tx, "run_build_workers", fake_workers), \
+            mock.patch.object(tx.subprocess, "Popen", lambda cmd, **kw: FakeProc(stage(cmd, kw["env"]))), \
+            mock.patch.object(tx.subprocess, "run", fake_run), \
+            mock.patch.object(tx.os.path, "ismount", mounted), \
+            contextlib.redirect_stdout(io.StringIO()):
+        code = tx.build_batch("/usr/local/bin/locachy-build", reference["directory"], reference["sha256"], ws)
+    return code, ws, ran
+
+
 class UpdateTransaction(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="update-transaction-", dir=SCRATCH)
@@ -89,7 +134,7 @@ class UpdateTransaction(unittest.TestCase):
         (self.db / "local").mkdir(parents=True)
         (self.db / "local/unchanged").write_text("old")
         # Ensure tx.install() does not depend on host pacman/keyrings during unit tests.
-        stack_patch = mock.patch.object(tx._stack(), "keyring_packages", lambda *a, **k: [], create=True)
+        stack_patch = mock.patch.object(tx.locachy_stack, "keyring_packages", lambda *a, **k: [], create=True)
         stack_patch.start()
         self.addCleanup(stack_patch.stop)
 
@@ -462,7 +507,7 @@ class UpdateTransaction(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0)
 
             out = io.StringIO()
-            with mock.patch.object(tx._stack(), "keyring_packages", lambda db_p: list(installed_keyrings), create=True), \
+            with mock.patch.object(tx.locachy_stack, "keyring_packages", lambda db_p: list(installed_keyrings), create=True), \
                     contextlib.redirect_stdout(out):
                 self.assertTrue(tx.install(self.reference, self.directory, self.data, {"example": result},
                                            lambda: self.host, str(db), fake_run,
@@ -1111,10 +1156,11 @@ class UpdateTransaction(unittest.TestCase):
             [pkg.BUILD_TOOL, "--check-keys", "bad-aur", "good-aur"],
             "publish databases",
             ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
-            "make.sh",
             [pkg.BUILD_TOOL, "-i", "-r", "bad-aur"],
             [pkg.BUILD_TOOL, "-i", "-r", "good-aur"],
             ["/usr/local/bin/locachy-app", "build", "alpha"],
+            # LOCachy's programs: built once, after every transaction of the Apply.
+            "make.sh",
             "save plan",
         ])
         self.assertIn("===> host: done", out)
@@ -1246,6 +1292,68 @@ class UpdateTransaction(unittest.TestCase):
             link.symlink_to(plan_file)
             with self.assertRaisesRegex(RuntimeError, "unreadable or unbound"):
                 pkg.read_plan(link, validate=True)
+
+    def test_one_shared_base_per_batch_under_every_later_stage(self):
+        """The pinned repository base is made once, first, by a stage of its own
+        (no private home: the host package cache); every later stage (pooled and
+        serial local workers, AUR, contracts) is given that base and finds its
+        layer there. The base's view is unmounted and its layer removed when the
+        batch ends: passed, failed in a later stage, or failed itself."""
+        stages = []
+
+        def stage(cmd, env):
+            run, base = Path(env["LOCACHY_BUILD_RUN"]), env.get("LOCACHY_BUILD_BASE")
+            action = tuple(a for a in cmd[1:] if a != reference["directory"])
+            stages.append((action, env["LOCACHY_BUILD_PRIVATE_HOME"], env["LOCACHY_BUILD_REPO_ONLY"], base))
+            if action == ("--prepare-base",):
+                self.assertIsNone(base)
+                (run / "upper/usr").mkdir(parents=True)
+                if base_code == 0:
+                    (run / "root").mkdir()
+                return base_code
+            self.assertTrue((Path(base) / "upper/usr").is_dir())
+            if action == ("--validate-prepared",):
+                self.result()
+                return 0
+            if action[1] == "--aur":
+                return 1
+            # The pooled worker defers; its serial retry builds, with the
+            # whole pool's job budget.
+            if env["LOCACHY_BUILD_REPO_ONLY"] == "1":
+                return tx.SERIAL_DEPS
+            self.assertRegex(env.get("LOCACHY_BUILD_JOBS", ""), r"^[1-9][0-9]*$")
+            return 0
+
+        reference, base_code = self.reference, 0
+        code, ws, ran = run_stages(self.root, reference, stage, host=self.host)
+        self.assertEqual(code, 0)
+        base = str(ws / "base")
+        local = ("--prepare", "--local", "example")
+        self.assertEqual(stages, [(("--prepare-base",), "", "0", None), (local, "1", "1", base),
+                                  (local, "1", "0", base), (("--validate-prepared",), "", "0", base)])
+        self.assertEqual(ran, [["umount", "--", f"{base}/root"]])
+        self.assertFalse(Path(base).exists())
+
+        # An AUR stage fails: it was given the base, which is removed all the same.
+        reference = tx.snapshot(self.root / "aur-records", self.sync, self.config, self.host, {},
+                                aur={"demo-aur": {"installed_version": "1-1", "target_version": "2-1",
+                                                  "reason": "r", "provides": []}})
+        stages.clear()
+        code, ws, ran = run_stages(self.root, reference, stage, host=self.host)
+        self.assertEqual(code, 1)
+        self.assertEqual(stages, [(("--prepare-base",), "", "0", None),
+                                  (("--prepare", "--aur", "demo-aur"), "", "0", str(ws / "base"))])
+        self.assertEqual(ran, [["umount", "--", str(ws / "base/root")]])
+        self.assertFalse((ws / "base").exists())
+
+        # The base stage fails (nothing mounted): no other stage runs, its leftovers go.
+        stages.clear()
+        base_code = 1
+        code, ws, ran = run_stages(self.root, reference, stage, host=self.host)
+        self.assertEqual(code, 1)
+        self.assertEqual(stages, [(("--prepare-base",), "", "0", None)])
+        self.assertEqual(ran, [])
+        self.assertFalse((ws / "base").exists())
 
 
 class CheckedDatabases(unittest.TestCase):
@@ -1401,7 +1509,12 @@ class CheckedDatabases(unittest.TestCase):
     def test_refresh_timeout_reports_partial_stdout_and_stderr(self):
         failure = subprocess.TimeoutExpired(["pacman"], pkg.CHECK_TIMEOUT,
                     output=b":: Synchronizing...\n", stderr=b"error: mirror connection stalled\n")
-        with mock.patch.object(pkg.subprocess, "run", side_effect=failure), \
+
+        def run(command, **kwargs):  # pacman-conf names the repositories; the refresh stalls
+            if command[0] == "pacman-conf":
+                return subprocess.CompletedProcess(command, 0, "core\n", "")
+            raise failure
+        with mock.patch.object(pkg.subprocess, "run", side_effect=run), \
                 mock.patch.object(pkg, "in_net", side_effect=lambda c: c), \
                 mock.patch.object(pkg, "merge_checked") as merge:
             with self.assertRaisesRegex(RuntimeError, "timed out") as error:
@@ -1618,7 +1731,7 @@ class PreparedAurRebuild(unittest.TestCase):
         (self.recipe / "PKGBUILD").write_text("pkgname=example\n")
         self.db = self.root / "real-db"
         (self.db / "local").mkdir(parents=True)
-        stack_patch = mock.patch.object(tx._stack(), "keyring_packages", lambda *a, **k: [], create=True)
+        stack_patch = mock.patch.object(tx.locachy_stack, "keyring_packages", lambda *a, **k: [], create=True)
         stack_patch.start()
         self.addCleanup(stack_patch.stop)
 
@@ -2106,43 +2219,17 @@ class ContainerParallelApply(unittest.TestCase):
         rec.mkdir()
         (rec / "PKGBUILD").write_text("pkgname=alpha\n")
 
-        @contextlib.contextmanager
-        def fake_jobserver(workspace, slots):
-            yield workspace / "fifo", -1
-
         def run_batch(snapshot_kwargs, stage_codes):
             ref = tx.snapshot(self.root / "tx-records", sync, cfg, "host-hash", **snapshot_kwargs)
-            ws = Path(tempfile.mkdtemp(prefix="ws-", dir=self.root))
 
-            class FakeProc:
-                def __init__(self, code):
-                    self.pid = 1
-                    self._code = code
+            def stage(cmd, env):
+                # cmd is [build_tool, '--prepare', dir, '--local'|'--aur', name] after the base stage
+                if cmd[1] == "--prepare-base":
+                    return 0
+                mode = "parallel" if env.get("LOCACHY_BUILD_REPO_ONLY") == "1" else "serial"
+                return stage_codes[(cmd[-1], mode)]
 
-                def wait(self):
-                    return self._code
-
-            def fake_popen(cmd, **kwargs):
-                # cmd is [build_tool, '--prepare', dir, '--local'|'--aur', name]
-                pkg_name = cmd[-1]
-                mode = "parallel" if kwargs["env"].get("LOCACHY_BUILD_REPO_ONLY") == "1" else "serial"
-                return FakeProc(stage_codes[(pkg_name, mode)])
-
-            def fake_workers(names, slots, active_limit, fd, launch, cancelled, has_headroom=None):
-                codes = {}
-                for name in names:
-                    c = launch(name)
-                    if c:
-                        codes[name] = c
-                return codes
-
-            with mock.patch.object(tx, "host_hash", lambda: "host-hash"), \
-                    mock.patch.object(tx, "build_resources", lambda _ws: (2, 16 * 1024 ** 3, 32 * 1024 ** 3)), \
-                    mock.patch.object(tx, "build_jobserver", fake_jobserver), \
-                    mock.patch.object(tx, "run_build_workers", fake_workers), \
-                    mock.patch.object(tx.subprocess, "Popen", fake_popen), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                return tx.build_batch("/usr/local/bin/locachy-build", ref["directory"], ref["sha256"], ws)
+            return run_stages(self.root, ref, stage)[0]
 
         # 1. Parallel local worker returns 4 (PROVIDERS_NEEDED)
         rc = run_batch(

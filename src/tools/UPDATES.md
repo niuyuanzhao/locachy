@@ -114,8 +114,8 @@ Host AUR packages fall into two groups during `locachy-pkg apply`:
   package or database changes.
 - **Non-blocking host AUR updates** (newer AUR versions that do not block the
   repository upgrade) are built and installed independently per package once
-  the host update succeeds (after the `apps`, `host`, and `locachy` steps finish,
-  before containers). If one such package fails to build, its previous installed
+  the host update succeeds (after the `apps` and `host` steps finish, before
+  containers). If one such package fails to build, its previous installed
   version stays in place and neither the host upgrade, `locachy`, other host AUR
   updates, nor containers are halted.
 
@@ -127,7 +127,8 @@ clone (`git reset --hard`, `git clean -fdx`) before building, and removes one
 git cannot clean; pikaur clones it again. pikaur's per-package build
 directories go as well: a meson or cmake build directory configured by an
 earlier build points at a source layout the recipe may no longer have. The
-download caches (Go, Cargo, git) stay.
+download caches (Go, Cargo, git) stay until the Apply ends; then the build
+user's home keeps only its keyring (One rebuild per Apply, and the caches).
 
 Before Apply changes the app presets, the repository databases or the packages,
 it looks up the source signing keys for the **selected** targets' AUR builds
@@ -162,8 +163,8 @@ for it. A failure there stops nothing else. See [APPS.md](APPS.md).
 
 ## Container rebuilds
 
-After `apps`, `host`, `locachy`, and any non-blocking host AUR updates
-complete, Apply processes the remaining container targets. Running or frozen
+After `apps`, `host`, and any non-blocking host AUR updates complete, Apply
+processes the remaining container targets. Running or frozen
 containers are reported as not done and left untouched without blocking closed
 containers. When multiple closed containers are updated, Apply deduplicates
 their planned AUR and local packages and builds each unique package once into
@@ -186,6 +187,65 @@ refreshes the saved update plan even if an individual app preset, non-blocking
 host AUR package, or container fails (Apply still exits non-zero and lists the
 failed apps so the failure is visible). If `host` or `locachy` itself fails,
 the previous plan stays in place for retry.
+
+## One rebuild per Apply, and the caches
+
+Every pacman transaction runs the rebuild hook (`91-locachy-rebuild.hook`),
+which builds LOCachy's programs again against the host (`make.sh --boot`).
+An Apply runs several host transactions (keyring, host, GPU packages, host
+AUR updates, host apps); while it runs, their hooks only say that the
+programs are built when the update ends, and Apply builds them once, last,
+after the containers. It does so also when a target failed on the way, so a
+deferred rebuild is never lost; one that fails is offered again by the next
+Check. A pacman transaction run by hand still rebuilds at once.
+
+Builds share one pool of job slots, as many as the CPUs this process may use
+(its affinity and cgroup `cpu.max`) and the GiB of memory it may take
+(`MemAvailable`, cgroup `memory.max`): `locachy_transaction.py build-slots`.
+The slots are tokens of a GNU make jobserver. A prepared update's package
+workers take them as they always have (each package build root also needs 2
+GiB of disk). `make.sh` compiles the base library and the programs in the same
+way: each compile takes a token, and gcc's link-time optimisation takes the
+jobs of a link from the same jobserver, so compiles and links together never
+use more slots than the pool has; `make.sh` started inside a build joins that
+build's jobserver. Each compile's output is printed whole, in the order the
+compiles started, with one `FAIL` line for each output that failed. An AUR or
+local build outside a prepared batch (a non-blocking host AUR update, a
+container's AUR package) runs alone under the builder lock and gets the
+pool's slots as its make jobs; a recipe with `options=(!makeflags)` still
+builds with one.
+`/etc/pacman.conf` asks pacman for five downloads at once
+(`ParallelDownloads = 5`, upstream's default); an installation made before
+gets the line the next time `locachy-repos apply` writes the file.
+
+Downloaded packages go to one place, the host's pacman cache
+(`/var/cache/pacman/pkg`): the host's transactions, the build roots and the
+container builds all take from it and add to it. After an Apply whose `host`
+and `locachy` steps succeeded, the package files nothing installed uses are
+deleted, so the caches do not grow with every update:
+
+- In pacman's cache a file stays while its exact version is installed on the
+  host or in a container (in the container's current build). This is
+  `pacman -Sc` with its default `CleanMethod = KeepInstalled`, over the host
+  and every container at once, which pacman itself cannot do (it reads one
+  database). Older versions, packages nothing has installed, unfinished
+  downloads, and pacman's copies of LOCachy's own packages (named with their
+  hash, kept as the prepared artifacts instead) go.
+- In `/var/cache/locachy-pkgs` (what `locachy-build` made) a file stays while
+  its exact version is installed somewhere, or as the newest build of a
+  package an installed one needs to be built again (its `makedepends`,
+  followed through `provides`).
+- Each Check makes a prepared snapshot under
+  `/var/lib/locachy/local-packages/transactions`. Saving a plan deletes the
+  snapshots that neither it nor an installed local package's record names.
+- The build user's home (`/var/lib/locachy/builder/home`) keeps its keyring,
+  the source keys a person trusted. What builds left there (recipe copies and
+  their sources, AUR clones, Go's, cargo's and npm's caches) goes; the next
+  build downloads what it needs again.
+
+A running pacman (its database lock) or a running build keeps its cache as
+it is; the next Apply cleans it. The last installed archive of each local
+package stays in `last-good`, which Apply keeps for rolling back.
 
 ## If the running updater cannot check
 
@@ -248,11 +308,16 @@ newer openssl was offered: the update then broke.
 `locachy_stack.py` applies the rule. It is used by:
 
 - Check and the plan. A bounded `pacman -Sy` with an explicit private DBPath
-  refreshes into a fresh empty staging directory under
+  refreshes into a fresh staging directory under
   `/var/lib/locachy/checkupdates`, then atomically replaces
-  `/var/lib/locachy/checkupdates/sync` once verified. Refreshing into a clean
-  staging directory prevents `libalpm` from validating stale local `.db`/`.db.sig`
-  or resuming leftover `.part` files. When a mirror answers HTTP 200 with a
+  `/var/lib/locachy/checkupdates/sync` once verified. The staging directory
+  starts with only the last completed merge's databases, byte for byte and with
+  the mirror's time, as `stack-merge.json` records them (never a `.part` or an
+  unrecorded file). pacman then downloads only the databases a mirror reports
+  newer (as `pacman -Sy` does, not `-Syy`), and verifies every one, a kept one
+  against the signature the mirror serves now; one that does not verify with
+  its kept copy is downloaded again whole. When no database changed, the merge
+  is not run again. When a mirror answers HTTP 200 with a
   mismatched database and signature (which `libalpm` does not fall back from),
   `locachy_stack.py` visibly retries the affected repository against its next
   configured mirror(s) without weakening `SigLevel`. The stack's view of them is
@@ -419,9 +484,9 @@ proofs and mismatches stop the update before the host package transaction.
 
 A tracked recipe's `upstream.json` declares what the updater needs to know of it:
 `gate` (the contract ID its proof must carry), `inputs` (every file of its
-directory but `upstream.json`, the adapter and documents), `jobserver` (`make` or
-`ninja`, the build tool that may join the shared job pool; absent: the build is
-serial) and an optional `build_weight` (heavier recipes are started first). The
+directory but `upstream.json`, the adapter and documents), `jobserver` (`make`,
+`ninja` or `cargo`, the build tool that may join the shared job pool; absent: the
+build is serial) and an optional `build_weight` (heavier recipes are started first). The
 update gate (`link/local-package-gate`) runs the recipe's own `tools/test-NAME.sh`
 and passes `--update-smoke` when that test takes it, so a new recipe needs no
 edit of the gate. A recipe with `"provider": "git"` (`pkgbuilds/gpu-unlock`) is
@@ -429,6 +494,13 @@ not part of the update's transaction: its upstream is a git repository, pinned
 to one commit by `locachy_upstream.prepare_git_candidate`, built by `locachy-build
 --local` on request, and its packages are installed and recorded as local
 packages of that recipe.
+
+Check asks Arch's packaging GitLab which commit the stable version's tag names
+and takes the recipe's files at that commit. A commit's files never change, so
+a tree already sealed in a candidate (of any recipe) from the same tag and
+commit is read back from `/var/lib/locachy/local-packages/upstream/` instead of
+being fetched again, once its recorded hash still matches. The tracked recipes
+are checked at once.
 
 | Package | Retained in update smoke | Full checks run separately |
 | --- | --- | --- |
@@ -450,19 +522,29 @@ without writable delegated cgroup v2. Logs go to `DIR/regression.*`; key-trust
 notifications, update proofs and host packages are unchanged. The two libinput
 packages use the same installed checks in both modes.
 
-Each independent package build has its own disposable root, package database,
-build home, keyring and writable cache. CPU affinity and quota, plus available
+A prepared batch first runs one base stage: it brings a disposable root up to
+the pinned repository snapshot once, and downloads into the host's package
+cache every repository package the local builds will install (each recipe's
+own `pacman -Sw`, which pacman verifies as always). Every later stage of the
+batch stacks its own disposable root on a read-only view of that base, so the
+snapshot is applied once, not once per package. Each independent package build
+still has its own root, package database and keyring; its home is an overlay
+on the build user's home that is thrown away after the build, and it reads the
+host's package cache read-only (a package not there stops the build and is
+named). The serial stages (AUR builds, contracts) use the build user's home
+and the host's cache as they are. CPU affinity and quota, plus available
 memory and disk space at runtime, determine how many roots can run at once.
 `LOCACHY_BUILD_WORKERS` optionally caps that count.
 
-GNU Make and Ninja 1.13+ share CPU slots through a GNU Make FIFO jobserver.
-Each active root has one implicit slot; every additional job claims a slot
-from the shared pool. Workers are not pinned to a static CPU set, and explicit
-upstream `-j1` is preserved. Compression and tests that do not use the jobserver
-are limited per worker.
+GNU Make, Ninja 1.13+ and Cargo 1.69+ share CPU slots through a GNU Make FIFO
+jobserver. Each active root has one implicit slot; every additional job claims
+a slot from the shared pool. Workers are not pinned to a static CPU set, and
+explicit upstream `-j1` is preserved. Compression and tests that do not use the
+jobserver are limited per worker.
 
 Unsupported build tools or dependencies that require AUR use the original
-serial phase. Compilation and signature failures never trigger fallback.
+serial phase, which has all of the pool's slots: Make, Meson, CMake and Cargo
+each get that many jobs. Compilation and signature failures never trigger fallback.
 The per-package logs include actual `makepkg` start and end times. Final
 validation still installs all candidates together in a fresh disposable root
 before the single host transaction.

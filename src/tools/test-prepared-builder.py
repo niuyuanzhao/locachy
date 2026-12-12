@@ -33,7 +33,7 @@ class PreparedBuilder(m.LocalBuild):
         (plan / 'plan.json').write_text(json.dumps({'recipes': {'example': {'candidate': {'package_version': '1-1'}}}}))
         self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
         self.command('pacman', 'echo "pacman $*" >>"$TEST_LOG"; '
-                     'case "$1:${2:-}" in -T:installed) exit 0 ;; -T:*) exit 1 ;; '
+                     'case "$1:${2:-}" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
                      '-Sp:aur-tool) exit 1 ;; -Qq:) echo example ;; -Q:) echo "base 1" ;; *) exit 0 ;; esac')
         self.command('bsdtar', 'case "$*" in *.PKGINFO*) printf "pkgname = example\\npkgver = 1-1\\n" ;; '
                      '*.BUILDINFO*) printf "pkgname = example\\n" ;; *) exit 1 ;; esac')
@@ -49,6 +49,73 @@ class PreparedBuilder(m.LocalBuild):
         self.assertIn('--assume-installed example=1-1', calls)
         self.assertTrue((self.handover / 'target-base-packages.txt').exists())
 
+    def test_the_base_stage_downloads_what_builds_install_and_later_stages_make_no_base(self):
+        """--prepare-base makes the pinned base and its manifest, then downloads
+        the repository packages the local recipes install (read by the build
+        user), and builds nothing. A stage on the batch's base makes no base of
+        its own. A pooled worker downloads nothing: a package the base stage did
+        not download stops it, by name, before anything is installed."""
+        plan = self.root / 'plan'
+        plan.mkdir()
+        (plan / 'plan.json').write_text(json.dumps({'recipes': {'example': {'candidate': {'package_version': '1-1'}}}}))
+        recipes = self.root / 'base-recipes'
+        shutil.copytree(self.recipe, recipes / 'example')
+        self.script.write_text(self.script.read_text().replace('/run/locachy-base-recipes', str(recipes)))
+        scratch = self.root / 'tmp'
+        scratch.mkdir()
+        self.env.update(LOCACHY_BUILD_PREPARE=str(plan), TMPDIR=str(scratch))
+        self.command('pacman', 'echo "pacman $*" >>"$TEST_LOG"; '
+                     'case "$1:${2:-}" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
+                     '-Sp:aur-tool) exit 1 ;; -Qq:) echo example ;; -Q:) echo "base 1" ;; *) exit 0 ;; esac')
+
+        def run(*stage, **env):
+            self.log.write_text('')
+            result = subprocess.run(['bash', str(self.script), *stage], env=dict(self.env, **env),
+                                    text=True, capture_output=True)
+            return result, self.log.read_text().splitlines()
+
+        result, calls = run('--prepare-base')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        upgrade = next(i for i, c in enumerate(calls) if c.startswith('pacman -Su --noscriptlet --noconfirm --ignore example'))
+        download = calls.index('pacman -Sw --needed --noconfirm repo-lib repo-tool>=2')
+        self.assertLess(upgrade, download)
+        self.assertTrue(any(c.startswith('builder HOME=') and f'makepkg --printsrcinfo bash {scratch}/' in c
+                            for c in calls), calls)
+        text = '\n'.join(calls)
+        for absent in ('makepkg --force', 'gpgconf', 'pikaur', 'pacman -S --needed --noconfirm --asdeps'):
+            self.assertNotIn(absent, text)
+        self.assertEqual((self.handover / 'target-base-packages.txt').read_text(), 'base 1\n')
+        self.assertEqual(list(scratch.iterdir()), [])
+        (self.handover / 'target-base-packages.txt').unlink()
+
+        for stage in (('--local', 'example'), ('--validate-prepared',)):
+            result, calls = run(*stage, LOCACHY_BUILD_BASE_READY='1')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual([c for c in calls if c.startswith(('pacman -Su', 'pacman -Rdd', 'pacman -Qq', 'pacman -Sw'))
+                              or c == 'pacman -Q'], [], stage)
+            self.assertFalse((self.handover / 'target-base-packages.txt').exists(), stage)
+            if stage[0] == '--local':
+                self.assertIn('pacman -S --needed --noconfirm --asdeps repo-lib repo-tool>=2', calls)
+                self.assertIn('makepkg --force --noconfirm', '\n'.join(calls))
+
+        self.info.write_text(self.info.read_text().replace('\tcheckdepends = aur-tool\n', ''))
+        self.command('pacman', 'echo "pacman $*" >>"$TEST_LOG"; '
+                     'case "$1:${2:-}" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
+                     '-Sp:--needed) printf "repo-lib-1-1 %s\\nrepo-tool-2-1 %s\\n" '
+                     '"${TEST_REPO_LIB:-https://mirror.example/extra/repo-lib-1-1-x86_64.pkg.tar.zst}" '
+                     '"file:///var/cache/pacman/pkg/repo-tool-2-1-x86_64.pkg.tar.zst" ;; *) exit 0 ;; esac')
+        result, calls = run('--local', 'example', LOCACHY_BUILD_BASE_READY='1', LOCACHY_BUILD_REPO_ONLY='1')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("example: not in the host's package cache, which only the base stage downloads to: repo-lib-1-1\n",
+                      result.stderr)
+        text = '\n'.join(calls)
+        self.assertNotIn('pacman -S --needed --noconfirm --asdeps', text)
+        self.assertNotIn('makepkg --force', text)
+        result, calls = run('--local', 'example', LOCACHY_BUILD_BASE_READY='1', LOCACHY_BUILD_REPO_ONLY='1',
+                            TEST_REPO_LIB='file:///var/cache/pacman/pkg/repo-lib-1-1-x86_64.pkg.tar.zst')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('pacman -S --needed --noconfirm --asdeps repo-lib repo-tool>=2', calls)
+
     def test_declared_packages_are_in_every_build_and_contract_root(self):
         """Missing declared packages are installed after the target upgrade
         and before the package list is taken, for builds and both gate modes."""
@@ -58,7 +125,7 @@ class PreparedBuilder(m.LocalBuild):
         (plan / 'plan.json').write_text(json.dumps({'recipes': recipes, 'missing': ['chmlib', 'libraw']}))
         self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
         self.command('pacman', 'echo "pacman $*" >>"$TEST_LOG"; '
-                     'case "$1:${2:-}" in -T:installed) exit 0 ;; -T:*) exit 1 ;; '
+                     'case "$1:${2:-}" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
                      '-Sp:aur-tool) exit 1 ;; -Qq:) echo example ;; -Q:) echo "base 1" ;; *) exit 0 ;; esac')
         self.command('bsdtar', 'case "$*" in *.PKGINFO*) printf "pkgname = example\\npkgver = 1-1\\n" ;; '
                      '*.BUILDINFO*) printf "pkgname = example\\n" ;; *) exit 1 ;; esac')
@@ -481,13 +548,17 @@ class PreparedBuilder(m.LocalBuild):
         self.command('unshare', 'while [ "${1#--}" != "$1" ]; do '
                      'if [ "$1" = --propagation ]; then shift 2; else shift; fi; done; exec "$@"')
         self.command('setpriv', 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"')
-        self.command('chroot', 'root=$1; shift; '
+        # The chroot stage is a double: it writes the base manifest where the stage
+        # binds its sealed directory, unless the stage starts from a batch's base.
+        self.command('chroot', 'root=$1; shift; ready=; '
                      'if [ "$1" = env ]; then '
-                     '    shift 2; while [ "${1#*=}" != "$1" ]; do shift; done; '
+                     '    shift 2; while [ "${1#*=}" != "$1" ]; do '
+                     '        [ "$1" != LOCACHY_BUILD_BASE_READY=1 ] || ready=1; shift; done; '
                      'fi; '
                      'case "$1:${2:-}" in '
-                     '/usr/local/bin/locachy-build:--validate-prepared) '
-                     'printf "base 1\\n" >"$root/../out/target-base-packages.txt" ;; '
+                     '/usr/local/bin/locachy-build:--validate-prepared|/usr/local/bin/locachy-build:--prepare-base) '
+                     'printf "stage %s ready=%s\\n" "$2" "$ready" >>"$TEST_LOG"; '
+                     '[ -n "$ready" ] || printf "base 1\\n" >"$root/../sealed/target-base-packages.txt" ;; '
                      'pacman:-U) printf "install %s\\n" "$*" >>"$TEST_LOG" ;; '
                      'pacman:-Q) printf "base 1\\nlabwc-locachy 1-1\\n" ;; '
                      'pacman:-Qlq) printf "check-elf %s\\n" "$3" >>"$TEST_LOG" ;; '
@@ -496,12 +567,14 @@ class PreparedBuilder(m.LocalBuild):
         self.env['TEST_HOST_VERSION'] = '1'
         self.command('pacman', '[ "$*" = -Q ] || exit 99; printf "base %s\\n" "${TEST_HOST_VERSION:-1}"')
         self.command('python3', 'exec "$TEST_PYTHON" "$@"')
+        self.command('pacman-conf', '[ "$1:$3" = --config:CacheDir ] || exit 99; echo /var/cache/pacman/pkg/')
         # Mounts are logged no-ops; keep mount_build_overlay so overlay options are observed,
         # then give the scratch overlay the directories it would have inherited.
-        text = self.script.read_text().replace(
-            '    mount_build_overlay / "$run"',
-            '    mount_build_overlay / "$run"\n    mkdir -p "$root/dev" "$root/etc" "$root/usr/local/bin"')
-        self.script.write_text(text)
+        stage_root = '    mount_build_overlay "$lower" "$run"\n'
+        text = self.script.read_text()
+        self.assertIn(stage_root, text)
+        self.script.write_text(text.replace(
+            stage_root, stage_root + '    mkdir -p "$root/dev" "$root/etc" "$root/usr/local/bin"\n'))
         self.script.chmod(0o755)  # The outer wrapper execs itself for its namespace stage.
         return plan, data, tx
 
@@ -529,6 +602,92 @@ class PreparedBuilder(m.LocalBuild):
         self.assertIn(hidden, calls)
         self.assertLess(calls.index(hidden), next(i for i, c in enumerate(calls) if c.startswith('chroot ')))
         self.assertFalse(any(c.endswith(f'{root}/usr/share/libalpm/hooks') for c in calls))
+
+    def test_one_base_stage_then_every_stage_on_its_read_only_view(self):
+        """The real wrapper as a batch's workers run it. --prepare-base: its root
+        over /, the host package cache writable, no build user's home, the pinned
+        recipes frozen for it, its manifests sealed; then its read-only view
+        mounted (never in PID 1's mount namespace) and its run kept. A later
+        stage: its root on that view (overlayfs refuses lowerdir=UPPER:/, UPPER
+        below /), the base's manifests copied in, no base of its own, the proofs
+        published from them. A pooled worker: its home an overlay on the
+        persistent one, the host package cache read-only."""
+        plan, data, tx = self.sealed_validation_fixture()
+        batch = self.root.resolve() / 'batch'
+        batch.mkdir()
+        base, contracts = batch / 'base', batch / 'contracts'
+        pid1 = self.root / 'pid1-mount-namespace'
+        pid1.touch()
+        text = self.script.read_text()
+        self.assertIn('/proc/1/ns/mnt', text)
+        self.script.write_text(text.replace('/proc/1/ns/mnt', str(pid1)))
+        self.command('mountpoint', 'printf "mountpoint %s\\n" "$*" >>"$TEST_LOG"')
+        worker = dict(self.env, LOCACHY_BUILD_STAGE='batch-worker', LOCACHY_BUILD_PRIVATE_HOME='',
+                      LOCACHY_BUILD_REPO_ONLY='0')
+
+        def stage(action, run, **env):
+            self.log.unlink(missing_ok=True)
+            result = subprocess.run(['bash', str(self.script), action, str(plan)],
+                                    env=dict(worker, LOCACHY_BUILD_RUN=str(run), **env),
+                                    capture_output=True, text=True, timeout=15)
+            return result, (self.log.read_text().splitlines() if self.log.exists() else [])
+
+        def overlay(lower, run, option=''):
+            return (f'mount -t overlay overlay -o {option}lowerdir={lower},upperdir={run}/upper,'
+                    f'workdir={run}/work,userxattr {run}/root')
+
+        result, calls = stage('--prepare-base', base)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(overlay('/', base), calls)
+        self.assertIn('stage --prepare-base ready=', calls)
+        self.assertIn(f'mount --bind -o ro {base}/recipes {base}/root/run/locachy-base-recipes', calls)
+        self.assertIn(f'mount --bind /var/cache/pacman/pkg {base}/root/var/cache/pacman/pkg', calls)
+        self.assertEqual([c for c in calls if c.endswith(f'{base}/root{self.home}')], [])
+        self.assertEqual(calls[-1], overlay('/', base, 'ro,'))
+        self.assertEqual((base / 'sealed/target-base-packages.txt').read_text(), 'base 1\n')
+        self.assertEqual((base / 'recipes' / self.name / 'PKGBUILD').read_bytes(), (self.recipe / 'PKGBUILD').read_bytes())
+        self.assertEqual([c for c in calls if c.startswith(('gate ', 'install '))], [])
+
+        (base / 'sealed/pruned-unmanaged.txt').write_text('stale-compat 5.4-1\n')
+        result, calls = stage('--validate-prepared', contracts, LOCACHY_BUILD_BASE=str(base))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('all prepared outputs tested together', result.stdout)
+        self.assertIn(f'mountpoint -q {base}/root', calls)
+        self.assertIn(overlay(f'{base}/root', contracts), calls)
+        self.assertEqual([c for c in calls if 'lowerdir=/,' in c], [])
+        self.assertIn('stage --validate-prepared ready=1', calls)
+        self.assertIn(f'mount --bind /var/cache/pacman/pkg {contracts}/root/var/cache/pacman/pkg', calls)
+        proof = tx['prepared_result'](plan, self.name, data)
+        self.assertEqual((self.prepared / 'target-base-packages.txt').read_text(), 'base 1\n')
+        pruned = self.prepared / 'pruned-unmanaged.txt'
+        self.assertEqual(pruned.read_text(), 'stale-compat 5.4-1\n')
+        self.assertEqual(proof['pruned_unmanaged_sha256'], tx['file_hash'](pruned))
+        self.assertFalse(contracts.exists())
+        self.assertTrue((base / 'sealed/target-base-packages.txt').is_file())
+
+        # A pooled worker's home and package cache (the contract stage stands in: the wrapper is the same).
+        result, calls = stage('--validate-prepared', contracts, LOCACHY_BUILD_BASE=str(base),
+                              LOCACHY_BUILD_PRIVATE_HOME='1', LOCACHY_BUILD_REPO_ONLY='1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(overlay(self.home, contracts / 'home'), calls)
+        self.assertIn(f'mount --bind {contracts}/home/root {contracts}/root{self.home}', calls)
+        self.assertIn(f'mount --bind -o ro /var/cache/pacman/pkg {contracts}/root/var/cache/pacman/pkg', calls)
+
+        for env, reason in (({'LOCACHY_BUILD_REPO_ONLY': '1'}, "a pooled worker needs its batch's base"),
+                            ({'LOCACHY_BUILD_BASE': str(batch / 'elsewhere')}, 'must be the mounted base of this batch')):
+            with self.subTest(env=env):
+                result, calls = stage('--validate-prepared', contracts, **env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(calls, [])
+        self.command('mountpoint', 'exit 1')
+        result, calls = stage('--validate-prepared', contracts, LOCACHY_BUILD_BASE=str(base))
+        self.assertIn('must be the mounted base of this batch', result.stderr)
+        self.script.write_text(self.script.read_text().replace(str(pid1), '/proc/self/ns/mnt'))
+        result, calls = stage('--prepare-base', base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--prepare-base needs the batch's own mount namespace", result.stderr)
+        self.assertNotIn(overlay('/', base, 'ro,'), calls)
 
     def test_developer_regression_keeps_separate_logs_and_never_publishes_update_proof(self):
         plan, data, tx = self.sealed_validation_fixture()
@@ -676,7 +835,7 @@ class PreparedBuilder(m.LocalBuild):
         (plan / 'plan.json').write_text(json.dumps({'recipes': recipes}))
         self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
         self.command('pacman', 'echo "pacman $*" >>"$TEST_LOG"; '
-                     'case "$1:${2:-}" in -T:installed) exit 0 ;; -T:*) exit 1 ;; '
+                     'case "$1:${2:-}" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
                      '-Sp:aur-tool) exit 1 ;; -Qq:) printf "labwc-locachy\\nlibinput-tools\\nlabwc\\n" ;; '
                      '-Q:) echo "base 1" ;; *) exit 0 ;; esac')
         result = self.run_stage()
@@ -695,7 +854,7 @@ class PreparedBuilder(m.LocalBuild):
             'labwc-locachy': {'candidate': {'upstream_package': 'labwc', 'package_version': '1:2-1'}}}}))
         self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
         self.command('pacman', 'echo "pacman $*" >>"$TEST_LOG"; '
-                     'case "$1:${2:-}" in -T:installed) exit 0 ;; -T:*) exit 1 ;; '
+                     'case "$1:${2:-}" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
                      '-Sp:aur-tool) exit 1 ;; -Qq:*) echo labwc-locachy ;; -Q:) echo "base 1" ;; *) exit 0 ;; esac')
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -882,7 +1041,7 @@ class PreparedBuilder(m.LocalBuild):
         self.command('pacman',
                      'echo "pacman $*" >>"$TEST_LOG"; '
                      'case "$1:${2:-}" in '
-                     '-T:installed) exit 0 ;; -T:*) exit 1 ;; '
+                     '-T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
                      '-Sp:aur-tool) exit 1 ;; '
                      '-Qq:) printf "base\\nexample\\nlibdep\\nstale-compat\\n" ;; '
                      '-Rdd:*) for a in "$@"; do case "$a" in -*) ;; *) rm -rf "$TEST_FAKE_ROOT/var/lib/pacman/local/$a-"[0-9]* ;; esac; done ;; '

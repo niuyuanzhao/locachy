@@ -470,16 +470,16 @@ static void test_system_inputs_and_accel(void)
     close(fds[0]);
 
     /* Accelerometer sysfs check */
-    assert(tablet_has_iio_accel() == 0);
+    assert(base_dir_any_attr(IIO_DEVICES_DIR, "in_accel_x_raw") == 0);
     char devdir[1280], accel[1300];
     snprintf(devdir, sizeof devdir, "%s/iio:device0", iio_dir);
     assert(mkdir(devdir, 0700) == 0);
     snprintf(accel, sizeof accel, "%s/in_accel_x_raw", devdir);
     FILE *f = fopen(accel, "w");
     assert(f && fputs("12\n", f) >= 0 && fclose(f) == 0);
-    assert(tablet_has_iio_accel() == 1);
+    assert(base_dir_any_attr(IIO_DEVICES_DIR, "in_accel_x_raw") == 1);
     assert(unlink(accel) == 0 && rmdir(devdir) == 0);
-    assert(tablet_has_iio_accel() == 0);
+    assert(base_dir_any_attr(IIO_DEVICES_DIR, "in_accel_x_raw") == 0);
     mock_clear_all();
     puts("PASS system_inputs detects SW_TABLET_MODE and reads EVIOCGSW; IIO accel detection works");
 }

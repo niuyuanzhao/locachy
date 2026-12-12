@@ -74,7 +74,7 @@ class LocalBuild(unittest.TestCase):
                                  'test "${TEST_FAIL_BUILD:-0}" != 1 || exit 7; '
                                  'printf package >"$PKGDEST/example-1-1-x86_64.pkg.tar.zst"; fi')
         self.command("pacman", 'echo "pacman $*" >>"$TEST_LOG"; '
-                                'case "$1:$2" in -T:installed) exit 0 ;; -T:*) exit 1 ;; '
+                                'case "$1:$2" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
                                 '-Sp:aur-tool) exit 1 ;; *) exit 0 ;; esac')
         self.command("pikaur", 'echo "pikaur $*" >>"$TEST_LOG"; '
                                 'mkdir -p "$TEST_HOME/.cache/pikaur/pkg"; '
@@ -260,10 +260,12 @@ class LocalBuild(unittest.TestCase):
         text = SOURCE.read_text()
         start = text.index("\ncheck_keys() {")
         helpers = text[start:text.index("\naur_patched()", start)]
+        capture = text[text.index("\nrun_aur_capture() {"):]
+        capture = capture[:capture.index("\n}\n") + 3]
         aur_module = (SOURCE.parent / "locachy_aur.py").read_text()
         mode = text[text.index('\nif [ "${1:-}" = --check-keys ]; then'):]
         mode = mode[:mode.index("\nfi\n") + 4]
-        for region in (helpers, aur_module, mode):
+        for region in (helpers, capture, aur_module, mode):
             code = "\n".join(line for line in region.splitlines() if not line.lstrip().startswith("#"))
             for word in ("--import", "--recv-keys", "--trust", "--lsign", "--keyserver", "--edit-key",
                          "--skippgpcheck", "LOCACHY_"):
@@ -271,9 +273,11 @@ class LocalBuild(unittest.TestCase):
             for call in re.findall(r"\bgpg\b[^\n]*", code):
                 self.assertTrue(call.startswith("gpg --batch --list-keys"), call)
         self.assertIn("gpg --batch --list-keys", helpers)
-        self.assertIn('keys=$(aur_keys "${lookup[@]}" "${providers_opt[@]}" "$@") || rc=$?', mode)
-        self.assertIn('if [ "$rc" -eq 4 ]; then', mode)
-        self.assertIn('[ "$rc" -eq 0 ] || die', mode)
+        # The lookup's answer: exit 4 (a provider to choose) passes through,
+        # any other failure stops the run; only an answer is checked.
+        self.assertIn('run_aur_capture keys "$failed" aur_keys "${lookup[@]}" "${providers_opt[@]}" "$@"', mode)
+        self.assertIn('if [ "$_rc" -eq 4 ]; then', capture)
+        self.assertIn('[ "$_rc" -eq 0 ] || die "$_msg"', capture)
 
     def test_build_user_keyring_is_opened_and_closed_by_every_build(self):
         """Locks a build root's keyboxd left (killed with its PID namespace,
@@ -356,7 +360,9 @@ class LocalBuild(unittest.TestCase):
         # The namespace/file paths are private fixtures in this script.
         text = SOURCE.read_text()
         marker = '\nif [ "$local_recipe" = 1 ]; then\n    name=$2\n    if [ "$inst" = 1 ]; then'
-        tail = marker + text.split(marker, 1)[1]
+        # The script's own way to the network (its net, set at the top), then the tail.
+        net = re.search(r"^net=\(\)\n[^\n]*\n", text, re.M).group(0)
+        tail = net + marker + text.split(marker, 1)[1]
         tail = tail.replace('/run/netns/locachy-net', str(self.root / "netns"))
         (self.root / "netns").touch()
         records = self.root / "records"
@@ -453,7 +459,7 @@ class LocalBuild(unittest.TestCase):
         self.info.write_text("pkgbase = example\npkgver = 1\npkgrel = 1\n"
                              "\tdepends = virt-rt>=2\npkgname = example\n")
         self.command("pacman", 'echo "pacman $*" >>"$TEST_LOG"; '
-                               'case "$1:$2" in -T:*) exit 1 ;; -Sp:virt-rt*) exit 1 ;; *) exit 0 ;; esac')
+                               'case "$1:$2" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; -Sp:virt-rt*) exit 1 ;; *) exit 0 ;; esac')
         self.env["TEST_AUR_RESOLVE"] = "virt-rt-bin\\n"
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

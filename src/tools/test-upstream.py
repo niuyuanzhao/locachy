@@ -130,6 +130,25 @@ class StableUpstream(unittest.TestCase):
         b = self.candidate()
         self.assertNotEqual(a, b)
 
+    def test_sealed_tree_of_the_same_tag_and_commit_is_not_fetched_again(self):
+        first = self.candidate()
+        self.urls.clear()
+        # A local change makes another candidate from the same upstream tree.
+        with open(self.baseline / "clipboard-guard.patch", "a") as f:
+            f.write("new local patch\n")
+        second = self.candidate()
+        self.assertNotEqual(first, second)
+        self.assertEqual([url for url in self.urls if "/repository/tags/" not in url], [])
+        self.assertEqual((second.parent / "upstream/fix.patch").read_bytes(), self.remote["fix.patch"])
+        # A changed sealed tree is never reused: fetched again, and sealing
+        # the same candidate again reports the change.
+        for lock in (first, second):
+            (lock.parent / "upstream/fix.patch").write_bytes(b"tampered\n")
+        self.urls.clear()
+        with self.assertRaisesRegex(u.UpstreamError, "upstream recipe tree changed"):
+            self.candidate()
+        self.assertTrue(any("/repository/tree?" in url for url in self.urls))
+
     def test_local_patch_change_produces_new_candidate_without_version_mapping(self):
         first = self.candidate("cachyos-extra-v3", "0.21.0-2.1")
         with open(self.baseline / "clipboard-guard.patch", "a") as f:

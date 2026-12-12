@@ -62,6 +62,24 @@ def write_db(path, packages):
     Path(path).write_bytes(buffer.getvalue())
 
 
+def serve(root, requests=None):
+    """An HTTP mirror of root, answering If-Modified-Since as a real one does;
+    (path, status) of each request appended to requests."""
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=str(root), **kw)
+
+        def log_request(self, code="-", size="-"):
+            if requests is not None:
+                requests.append((self.path, int(code)))
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
 def db_packages(path):
     found = []
     with tarfile.open(path, "r:gz") as tar:
@@ -77,13 +95,12 @@ def db_packages(path):
 class Merge(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(prefix="stack-test-", dir=SCRATCH))
+        # A cleanup, so that those a test adds (its gpg agent stopped) run first.
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
         self.source = self.base / "source"
         self.target = self.base / "target"
         self.source.mkdir()
         self.target.mkdir()
-
-    def tearDown(self):
-        shutil.rmtree(self.base, ignore_errors=True)
 
     def layers(self, **repos):
         for repo, packages in repos.items():
@@ -93,6 +110,27 @@ class Merge(unittest.TestCase):
     def merged(self, order):
         summary = stack.merge(str(self.source), str(self.target), order)
         return {repo: db_packages(self.target / f"{repo}.db") for repo in order}, summary
+
+    def signing_key(self):
+        """A pacman gpgdir trusting one generated key, and sign(path) with it."""
+        gpgdir = self.base / "gnupg"
+        gpgdir.mkdir(mode=0o700)
+        self.addCleanup(subprocess.run, ["gpgconf", "--homedir", str(gpgdir), "--kill", "all"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        env = dict(os.environ, GNUPGHOME=str(gpgdir))
+        subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-generate-key",
+                        "Mirror Test <mirror@test>", "default", "default", "never"],
+                       env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        fpr = [l.split(":")[9] for l in subprocess.check_output(
+            ["gpg", "--list-keys", "--with-colons"], env=env, text=True).splitlines() if l.startswith("fpr:")][0]
+        subprocess.run(["gpg", "--import-ownertrust"], env=env, input=f"{fpr}:6:\n",
+                       text=True, check=True, stderr=subprocess.DEVNULL)
+        subprocess.run(["gpg", "--batch", "--export", "-o", str(gpgdir / "pubring.gpg")], env=env, check=True)
+
+        def sign(path):
+            subprocess.run(["gpg", "--batch", "--yes", "--detach-sign", "-o", str(path) + ".sig", str(path)],
+                           env=env, check=True, stderr=subprocess.DEVNULL)
+        return gpgdir, sign
 
     def test_newer_lower_layer_wins(self):
         self.layers(top=[("openssl", "3.6.5-1.1")], bottom=[("openssl", "4.1.0-1")])
@@ -183,16 +221,23 @@ class Merge(unittest.TestCase):
         self.assertFalse((self.target / "keep.db.locachy-new").exists())
         self.assertEqual(db_packages(self.target / "keep.db"), [("a", "1-1")])
 
-    def test_record_and_check(self):
+    def test_record_and_published_mismatch(self):
         self.layers(keep=[("a", "1-1")])
         self.merged(["keep"])
         record = self.base / "published.json"
         stack.record(str(self.target), str(record))
-        self.assertIsNone(stack.check(str(self.target), ["keep"], str(record)))
-        write_db(self.target / "keep.db", [("a", "2-1")])
-        self.assertIn("keep.db is not the database LOCachy published",
-                      stack.check(str(self.target), ["keep"], str(record)))
-        self.assertIn("not published", stack.check(str(self.target), ["keep"], str(self.base / "absent.json")))
+        with mock.patch.object(stack, "repositories", lambda config: ["keep"]):
+            self.assertIsNone(stack.published_mismatch(str(self.target), "pacman.conf", str(record)))
+            write_db(self.target / "keep.db", [("a", "2-1")])
+            self.assertIn("keep.db is not the database LOCachy published",
+                          stack.published_mismatch(str(self.target), "pacman.conf", str(record)))
+            # Nothing recorded yet: nothing to compare with.
+            self.assertIsNone(stack.published_mismatch(str(self.target), "pacman.conf", str(self.base / "absent.json")))
+            (self.base / "broken.json").write_text("{")
+            self.assertIn("unreadable", stack.published_mismatch(str(self.target), "pacman.conf",
+                                                                 str(self.base / "broken.json")))
+        with mock.patch.object(stack, "repositories", mock.Mock(side_effect=OSError("no pacman-conf"))):
+            self.assertIn("cannot be checked", stack.published_mismatch(str(self.target), "pacman.conf", str(record)))
         json.loads(record.read_text())
 
     @unittest.skipUnless(HAVE_PACMAN, "pacman is not installed here")
@@ -234,25 +279,11 @@ class Merge(unittest.TestCase):
                             "--sync", str(merged), "--file", str(record)],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIsNone(stack.check(str(merged), ["top", "bottom"], str(record)))
+        self.assertIsNone(stack.published_mismatch(str(merged), str(conf), str(record)))
 
     @unittest.skipUnless(HAVE_PACMAN and HAVE_GPG, "pacman and gpg are required")
     def test_fetch_merged_clean_staging_and_pgp_mirror_fallback(self):
-        gpgdir = self.base / "gnupg"
-        gpgdir.mkdir(mode=0o700)
-        env = dict(os.environ, GNUPGHOME=str(gpgdir))
-        subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-generate-key",
-                        "Mirror Test <mirror@test>", "default", "default", "never"],
-                       env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        fpr = [l.split(":")[9] for l in subprocess.check_output(
-            ["gpg", "--list-keys", "--with-colons"], env=env, text=True).splitlines() if l.startswith("fpr:")][0]
-        subprocess.run(["gpg", "--import-ownertrust"], env=env, input=f"{fpr}:6:\n",
-                       text=True, check=True, stderr=subprocess.DEVNULL)
-        subprocess.run(["gpg", "--batch", "--export", "-o", str(gpgdir / "pubring.gpg")], env=env, check=True)
-
-        def sign(path):
-            subprocess.run(["gpg", "--batch", "--yes", "--detach-sign", "-o", str(path) + ".sig", str(path)],
-                           env=env, check=True, stderr=subprocess.DEVNULL)
+        gpgdir, sign = self.signing_key()
 
         # Mirror 1: valid 'top', INVALID PGP signature on 'bottom' (HTTP 200 skewed .db + .sig)
         # Mirror 2: valid 'top' and valid 'bottom'
@@ -272,17 +303,7 @@ class Merge(unittest.TestCase):
         bad_db = m1 / "bottom/bottom.db"
         bad_db.write_bytes(bad_db.read_bytes() + b"skew")
 
-        def start_http(root):
-            class Handler(http.server.SimpleHTTPRequestHandler):
-                def __init__(self, *a, **kw):
-                    super().__init__(*a, directory=str(root), **kw)
-                def log_message(self, *a):
-                    pass
-            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-            return srv
-
-        s1, s2 = start_http(m1), start_http(m2)
+        s1, s2 = serve(m1), serve(m2)
         try:
             ml = self.base / "mirrorlist"
             ml.write_text(f"Server = http://127.0.0.1:{s1.server_address[1]}/$repo\n"
@@ -295,7 +316,8 @@ class Merge(unittest.TestCase):
             raw = self.base / "raw"
             merged = self.base / "merged"
             # Pre-seed dirty raw/sync with corrupt .db, stale .sig, and leftover .part:
-            # clean staging must never validate stale local files or retain .part.
+            # with no record of a merge that read them, none is staged, so pacman never
+            # validates stale local files, and the .part is not kept.
             (raw / "sync").mkdir(parents=True)
             (raw / "sync/top.db").write_bytes(b"corrupt_old_db")
             shutil.copyfile(m1 / "top/top.db.sig", raw / "sync/top.db.sig")
@@ -303,9 +325,9 @@ class Merge(unittest.TestCase):
 
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
-                summary = stack.fetch_merged(conf, merged, raw_dir=raw, gpgdir=gpgdir,
-                                             disable_sandbox_filesystem=True, epoch_date=True, show_output=True)
-            self.assertEqual(summary, {"top": (1, 0), "bottom": (1, 1)})
+                stack.fetch_merged(conf, merged, raw_dir=raw, gpgdir=gpgdir,
+                                   disable_sandbox_filesystem=True, show_output=True)
+            self.assertEqual(len(db_packages(merged / "sync/top.db")), 1)
             # Visible fallback logged for 'bottom'; no bogus pre-download error for 'top'
             self.assertIn("bottom: PGP signature invalid on", err.getvalue())
             self.assertIn(f"127.0.0.1:{s2.server_address[1]}/bottom", err.getvalue())
@@ -313,20 +335,116 @@ class Merge(unittest.TestCase):
             self.assertFalse((raw / "sync/bottom.db.part").exists())
             self.assertEqual(db_packages(merged / "sync/bottom.db"), [("b", "1-1")])
 
-            # Fail closed when ALL mirrors serve invalid PGP signatures; previous raw/sync stays intact
+            # Fail closed when ALL mirrors serve invalid PGP signatures; previous raw/sync stays intact.
+            # Both mirrors' bottom is newer than the copy kept from the refresh above, so it is
+            # fetched, not kept on a 304: the kept copy is dropped first, then each mirror fails.
             prev_bottom = (raw / "sync/bottom.db").read_bytes()
             bad_db2 = m2 / "bottom/bottom.db"
             bad_db2.write_bytes(bad_db2.read_bytes() + b"skew2")
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError) as ctx:
+            newer = (raw / "sync/bottom.db").stat().st_mtime + 60
+            for db in (bad_db, bad_db2):
+                os.utime(db, (newer, newer))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(RuntimeError) as ctx:
                 stack.fetch_merged(conf, merged, raw_dir=raw, gpgdir=gpgdir,
-                                   disable_sandbox_filesystem=True, epoch_date=True)
+                                   disable_sandbox_filesystem=True)
             self.assertIn("signature from", str(ctx.exception))
+            self.assertIn("bottom: did not verify with the copy kept from the last refresh", err.getvalue())
+            self.assertIn("bottom: PGP signature invalid on", err.getvalue())
             self.assertEqual((raw / "sync/bottom.db").read_bytes(), prev_bottom)
         finally:
             s1.shutdown()
             s1.server_close()
             s2.shutdown()
             s2.server_close()
+
+    @unittest.skipUnless(HAVE_PACMAN and HAVE_GPG, "pacman and gpg are required")
+    def test_fetch_merged_keeps_what_the_mirror_says_is_unchanged(self):
+        # pacman -Sy over the last merge's databases: the mirror's 304 keeps a
+        # copy (bytes, time, no merge), a newer database is fetched, a raw copy
+        # the record does not vouch for is never staged, and a kept copy the
+        # mirror's signature no longer verifies is fetched again whole.
+        gpgdir, sign = self.signing_key()
+        mirror, old = self.base / "mirror", 1700000000
+
+        def publish(repo, packages, when, signed):
+            rdir = mirror / repo
+            rdir.mkdir(parents=True, exist_ok=True)
+            write_db(rdir / f"{repo}.db", packages)
+            if signed:
+                sign(rdir / f"{repo}.db")
+            for path in rdir.iterdir():
+                os.utime(path, (when, when))
+            return (rdir / f"{repo}.db").read_bytes()
+
+        publish("top", [("a", "2-1.1")], old, signed=True)
+        publish("bottom", [("a", "2-1"), ("b", "1-1")], old, signed=False)
+        requests = []
+        srv = serve(mirror, requests)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        conf = self.base / "pacman.conf"
+        conf.write_text("[options]\nArchitecture = x86_64\nSigLevel = Required DatabaseOptional\n"
+                        "DownloadUser = root\n" + "".join(
+                            f"[{repo}]\nServer = http://127.0.0.1:{srv.server_address[1]}/$repo\n"
+                            for repo in ("top", "bottom")))
+        raw, merged = self.base / "raw", self.base / "merged"
+
+        def fetch():
+            """({repo: merged packages}, merges run, {path: [status, ...]}, stderr) of one refresh."""
+            requests.clear()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), mock.patch.object(stack, "merge", wraps=stack.merge) as merge:
+                stack.fetch_merged(conf, merged, raw_dir=raw, gpgdir=gpgdir,
+                                   disable_sandbox_filesystem=True)
+            statuses = {}
+            for path, code in requests:
+                statuses.setdefault(path, []).append(code)
+            counts = {repo: len(db_packages(merged / "sync" / f"{repo}.db")) for repo in ("top", "bottom")}
+            return counts, merge.call_count, statuses, err.getvalue()
+
+        def kept(name):
+            path = raw / "sync" / name
+            return path.read_bytes(), path.stat().st_mtime
+
+        summary, merges, got, _ = fetch()
+        self.assertEqual(summary, {"top": 1, "bottom": 1})
+        self.assertEqual((merges, got["/top/top.db"], got["/bottom/bottom.db"]), (1, [200], [200]))
+        self.assertEqual((raw / "sync/top.db").stat().st_mtime, old)  # the mirror's time, as pacman sets it
+        first = {name: kept(name) for name in ("top.db", "top.db.sig", "bottom.db")}
+        merged_inode = (merged / "sync/bottom.db").stat().st_ino
+
+        # Nothing changed on the mirror: both kept on its 304, as they were; the merge is not run again.
+        summary, merges, got, _ = fetch()
+        self.assertEqual(summary, {"top": 1, "bottom": 1})
+        self.assertEqual((merges, got["/top/top.db"], got["/bottom/bottom.db"]), (0, [304], [304]))
+        self.assertEqual({name: kept(name) for name in first}, first)
+        self.assertEqual((merged / "sync/bottom.db").stat().st_ino, merged_inode)
+
+        # A newer bottom is fetched, top still kept, and the merge runs on the new set.
+        new_bottom = publish("bottom", [("a", "2-1"), ("b", "1-1"), ("c", "1-1")], old + 100, signed=False)
+        summary, merges, got, _ = fetch()
+        self.assertEqual((merges, got["/top/top.db"], got["/bottom/bottom.db"]), (1, [304], [200]))
+        self.assertEqual(kept("bottom.db"), (new_bottom, old + 100))
+        self.assertEqual(db_packages(merged / "sync/bottom.db"), [("b", "1-1"), ("c", "1-1")])
+
+        # A raw copy that is not the recorded one (cut short, its time kept) is never staged: it
+        # is fetched whole. The set is then the recorded merge's again, so no merge runs.
+        (raw / "sync/bottom.db").write_bytes(new_bottom[:20])
+        os.utime(raw / "sync/bottom.db", (old + 100, old + 100))
+        summary, merges, got, _ = fetch()
+        self.assertEqual((merges, got["/top/top.db"], got["/bottom/bottom.db"]), (0, [304], [200]))
+        self.assertEqual(kept("bottom.db"), (new_bottom, old + 100))
+
+        # The mirror's top changes under an older time: its 304 keeps the copy, which the
+        # mirror's new signature does not verify. Fetched again whole from the same mirror.
+        new_top = publish("top", [("a", "2-1.2")], old - 100, signed=True)
+        summary, merges, got, err = fetch()
+        self.assertEqual(got["/top/top.db"], [304, 200])
+        self.assertIn("top: did not verify with the copy kept from the last refresh", err)
+        self.assertNotIn("PGP signature invalid on", err)
+        self.assertEqual(kept("top.db"), (new_top, old - 100))
+        self.assertEqual((merges, summary), (1, {"top": 1, "bottom": 2}))
 
     def test_trusted_fingerprints_parsing(self):
         kdir = self.base / "keyrings"

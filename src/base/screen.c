@@ -3613,12 +3613,6 @@ int screen_osk_height(void)
     return kh > (int)th ? (int)th : kh > 0 ? kh : 0;
 }
 
-int screen_osk_state(void)
-{
-    if (window_mode || tty_on() || !direct_osk_ready) return OSK_HIDDEN;
-    return (int)direct_osk.vis;
-}
-
 void screen_osk_set(int state)
 {
     if (window_mode || tty_on() || !direct_osk_init()) return;

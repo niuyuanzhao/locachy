@@ -19,7 +19,7 @@ are to be dealt with first.
 
   locachy-repos config [--level L] [--cpu C] [--mirrors DIR] [--rc FILE]
       the pacman.conf, on standard output
-  locachy-repos apply [--set SECTION=on|off]... [--check-only]
+  locachy-repos apply [--set SECTION=on|off]...
       /etc/pacman.conf again from rc.conf (with the sections set, which
       rc.conf then keeps), when every declared package is still in the
       repositories it lists; the next update moves packages
@@ -98,6 +98,7 @@ RC_CONF = "/etc/locachy/rc.conf"
 LIB = "/usr/local/lib/locachy"
 MANIFEST = "/etc/locachy/packages"
 PACMAN_CONF = "/etc/pacman.conf"
+MIRRORS = "/etc/pacman.d"  # the mirror lists and the records beside them
 LEVELS = ("x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4")
 ZEN4 = ("znver4", "znver5")  # CachyOS's znver4 repositories are for these
 SECTIONS = ("core", "extra", "multilib")
@@ -107,25 +108,18 @@ SECTIONS = ("core", "extra", "multilib")
 # from there at rank time, in locachy-net.
 ALHP_AUR_PACKAGE = "alhp-mirrorlist"
 ALHP_UPSTREAM_COPY = ".alhp-mirrorlist.upstream"  # the last list fetched, beside the lists
+RANK_RECORD = ".locachy-ranked"
 KEYRING_RECORD = ".locachy-keyring"
+RECORDS = {RANK_RECORD: "the last ranking", KEYRING_RECORD: "the keyring record"}  # beside the lists
 CHECK_DB = "/var/lib/locachy/checkupdates"
 WKD_SYNC_GLOB = "/usr/bin/*-keyring-wkd-sync"
+# keyring's paths when it repairs this system (the job repos-keyring); any other makes a custom run.
+KEYRING_PATHS = {"config": "/etc/pacman.conf", "dir": MIRRORS, "keyrings": "/usr/share/pacman/keyrings",
+                 "dbpath": "/var/lib/pacman", "check_db": CHECK_DB}
 
 
 read_conf = locachy_config.read_rc
 in_net = lsys.in_net
-
-
-def conf_set(path, name, value):
-    """As base/rc.c's conf_set: NAME="VALUE" in place of NAME's line, or
-    added; None removes it."""
-    locachy_config.update(path, [(name, value)])
-    os.chmod(path, 0o644)
-
-
-def _write_public(path, text):
-    locachy_config.transaction(path, lambda _old: text.encode())
-    os.chmod(path, 0o644)
 
 
 def mirror_list_names():
@@ -133,15 +127,14 @@ def mirror_list_names():
     return sorted({f for level in LEVELS for cpu in (level,) + ZEN4 for _, f in stack(level, cpu, SECTIONS)})
 
 
-def fix_modes(mirrors="/etc/pacman.d"):
+def fix_modes(mirrors=MIRRORS):
     """Those of its files that are not 0644 made so: written by an earlier
     version with a private umask, they were root's alone, and every AUR build
     failed reading them. Regular files of its own user (root) only; the
     number fixed."""
     base = [PACMAN_CONF] + [os.path.join(mirrors, name) for name in mirror_list_names()]
     paths = base + [f + ".locachy-old" for f in base] + [
-        os.path.join(mirrors, ".locachy-ranked"), os.path.join(mirrors, KEYRING_RECORD),
-        os.path.join(mirrors, ALHP_UPSTREAM_COPY), RC_CONF]
+        os.path.join(mirrors, name) for name in (*RECORDS, ALHP_UPSTREAM_COPY)] + [RC_CONF]
     fixed = 0
     for path in paths:
         try:
@@ -195,6 +188,7 @@ def config(level, cpu, mirrors, rc):
         "HoldPkg = pacman glibc",
         f"Architecture = {architectures(level)}",
         "CheckSpace",
+        "ParallelDownloads = 5",
         "SigLevel = Required DatabaseOptional",
         "LocalFileSigLevel = Optional",
     ]
@@ -203,8 +197,11 @@ def config(level, cpu, mirrors, rc):
     return "\n".join(lines) + "\n"
 
 
-def recorded(name, default=""):
-    return lsys.read_text_or(os.path.join(LIB, name)) or default
+def system(level=None, cpu=None):
+    """(CPU level, CPU) as given, else as recorded at install ("" when not);
+    the CPU is the level's own when none is."""
+    level = level or lsys.read_text_or(os.path.join(LIB, "level"))
+    return level, cpu or lsys.read_text_or(os.path.join(LIB, "cpu")) or level
 
 
 def declared():
@@ -233,24 +230,19 @@ def resolvable(conf_text, leaves, dbpath):
         os.unlink(conf)
 
 
-def system():
-    level, cpu = recorded("level"), recorded("cpu")
-    if level not in LEVELS:
-        raise RuntimeError(f"no CPU level recorded in {LIB}/level")
-    return level, cpu or level
-
-
 def cmd_apply(args):
     level, cpu = system()
+    if level not in LEVELS:
+        raise RuntimeError(f"no CPU level recorded in {LIB}/level")
     rc = read_conf(RC_CONF)
     changes = {}
     for item in args.set:
         m = re.fullmatch(r"([a-z]+)=(on|off)", item)
         if not m or m.group(1) not in SECTIONS:
             raise ValueError(f"--set {item}: SECTION=on|off, a section of {', '.join(SECTIONS)}")
-        changes["repo_" + m.group(1)] = None if m.group(2) == "on" else "0"
-        rc["repo_" + m.group(1)] = "1" if m.group(2) == "on" else "0"
-    new = config(level, cpu, "/etc/pacman.d", rc)
+        # rc.conf keeps a section on by having no line for it (sections(): on unless "0").
+        rc["repo_" + m.group(1)] = changes["repo_" + m.group(1)] = None if m.group(2) == "on" else "0"
+    new = config(level, cpu, MIRRORS, rc)
     with open(PACMAN_CONF, encoding="utf-8") as f:
         old = f.read()
     if new != old:
@@ -262,35 +254,24 @@ def cmd_apply(args):
             print("locachy-repos: not changed: these declared packages need what would be turned off "
                   "(remove them first): " + " ".join(lost), file=sys.stderr)
             return 1
-        if args.check_only:
-            print("locachy-repos: the change keeps every declared package")
-            return 0
         shutil.copyfile(PACMAN_CONF, PACMAN_CONF + ".locachy-old")
         os.chmod(PACMAN_CONF + ".locachy-old", 0o644)
-        _write_public(PACMAN_CONF, new)
-    if not args.check_only:
-        for name, value in changes.items():
-            conf_set(RC_CONF, name, value)
+        locachy_config.write_dropin(PACMAN_CONF, new)
+    if changes:  # as base/rc.c's conf_set, 0644 whatever the umask
+        locachy_config.update(RC_CONF, changes, preserve_mode=False)
     message = "is as rc.conf says" if new == old else "written; the next update moves the packages"
     print(f"locachy-repos: {PACMAN_CONF} {message}")
     return 0
 
 
-def _read_json_record(directory, name, label) -> dict | None:
+def read_record(directory, name=RANK_RECORD) -> dict | None:
+    """One of RECORDS in directory; None when absent or unreadable (saying why)."""
     try:
         record = locachy_config.read_json(os.path.join(directory, name))
         return record if isinstance(record, dict) else None
     except (OSError, ValueError) as e:
-        print(f"locachy-repos: cannot read {label}: {e}", file=sys.stderr)
+        print(f"locachy-repos: cannot read {RECORDS[name]}: {e}", file=sys.stderr)
         return None
-
-
-def _read_rank_record(directory) -> dict | None:
-    return _read_json_record(directory, ".locachy-ranked", "the last ranking")
-
-
-def _read_keyring_record(directory) -> dict | None:
-    return _read_json_record(directory, KEYRING_RECORD, "the keyring record")
 
 
 def servers(text):
@@ -311,20 +292,15 @@ def install_list(path, text, what):
     if not count:
         print(f"locachy-repos: {what}: no mirror ranked; {path} left as it is", file=sys.stderr)
         return False
+    old = lsys.read_text_or(path)
+    if old.startswith(f"# {what}, ranked by locachy-repos ") and count * 2 < (had := len(servers(old))):
+        print(f"locachy-repos: {what}: this ranking gave {count} mirrors where the last one gave {had}; "
+              f"{path} left as it is", file=sys.stderr)
+        return "kept"
     if os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                old = f.read()
-        except OSError:
-            old = ""
-        had = len(servers(old))
-        if old.startswith(f"# {what}, ranked by locachy-repos ") and count * 2 < had:
-            print(f"locachy-repos: {what}: this ranking gave {count} mirrors where the last one gave {had}; "
-                  f"{path} left as it is", file=sys.stderr)
-            return "kept"
         shutil.copyfile(path, path + ".locachy-old")
         os.chmod(path + ".locachy-old", 0o644)
-    _write_public(path, f"# {what}, ranked by locachy-repos {time.strftime('%Y-%m-%d %H:%M')}\n" + text)
+    locachy_config.write_dropin(path, f"# {what}, ranked by locachy-repos {time.strftime('%Y-%m-%d %H:%M')}\n" + text)
     print(f"locachy-repos: {what}: {count} mirrors in {path}")
     return True
 
@@ -375,7 +351,7 @@ def _rank_measured(known, country, test_path, return_path, freshness):
     if not known:
         return ""
     env = dict(os.environ, RATE_MIRRORS_PROTOCOL="https", RATE_MIRRORS_ALLOW_ROOT="true",
-               RATE_MIRRORS_FETCH_MIRRORS_TIMEOUT="30000", RATE_MIRRORS_MAX_DELAY="10000")
+               RATE_MIRRORS_FETCH_MIRRORS_TIMEOUT="30000", RATE_MIRRORS_MAX_DELAY=str(CACHYOS_MAX_DELAY))
     if country:
         env["RATE_MIRRORS_ENTRY_COUNTRY"] = country
     if country == "CN":
@@ -499,7 +475,7 @@ def alhp_candidates(d):
     copy = os.path.join(d, ALHP_UPSTREAM_COPY)
     try:
         text = alhp_upstream()
-        _write_public(copy, text)
+        locachy_config.write_dropin(copy, text)
     except RuntimeError as e:
         text = ""
         for source in (copy, os.path.join(d, "alhp-mirrorlist")):
@@ -519,7 +495,7 @@ def alhp_candidates(d):
 def ranked_time(d):
     """When the last ranking that gave every list mirrors was (seconds since
     the epoch); None when there was none, or it cannot be read."""
-    r = _read_rank_record(d) or {}
+    r = read_record(d) or {}
     if not all(r.get(k) is True for k in ("arch", "cachyos", "alhp")):  # "kept" is not a fresh ranking
         return None
     when = r.get("time")
@@ -563,7 +539,7 @@ def cmd_rank(args):
     if args.country is not None:
         country = args.country
     elif layer:
-        country = (_read_rank_record(args.dir) or {}).get("country", "")
+        country = (read_record(args.dir) or {}).get("country", "")
         print(f"locachy-repos: {layer} is on: the country of the last ranking, not its exit's")
     else:
         geo = run_tool(locachy_network.https_argv("https://geoip.kde.org/v1/ubiquity", max_time=10, max_bytes=65536,
@@ -571,7 +547,7 @@ def cmd_rank(args):
         m = re.search(r"<CountryCode>([A-Z]{2})</CountryCode>", geo)
         country = m.group(1) if m else ""
     print(f"locachy-repos: ranking from {country or 'anywhere'}" + (f", through {layer}" if layer else ""))
-    levels = ([lv for lv in (args.cachyos_levels or "").split(",") if lv] if args.cachyos_levels is not None
+    levels = ([lv for lv in args.cachyos_levels.split(",") if lv] if args.cachyos_levels is not None
               else [lv for lv in ("v3", "v4") if os.path.exists(os.path.join(args.dir, f"cachyos-{lv}-mirrorlist"))])
     # Arch: reflector.
     base = ["reflector", "--protocol", "https", "--latest", "20", "--sort", "rate",
@@ -605,12 +581,11 @@ def cmd_rank(args):
         cachy_ok = False
     # ALHP: time upstream candidates, order by speed window + Last-Modified.
     alhp_text = _rank_measured(alhp_candidates(args.dir), country, ALHP_TEST, "$repo/os/$arch/", alhp_freshness)
-    alhp_ok = install_list(os.path.join(args.dir, "alhp-mirrorlist"), alhp_text, "ALHP")
-    done = [arch_ok, cachy_ok, alhp_ok]
-    _write_public(os.path.join(args.dir, ".locachy-ranked"),
-                  json.dumps({"at": time.strftime("%Y-%m-%d %H:%M"), "time": int(time.time()), "country": country,
-                              "arch": done[0], "cachyos": done[1], "alhp": done[2]}) + "\n")
-    return 0 if all(done) else 1
+    done = {"arch": arch_ok, "cachyos": cachy_ok,
+            "alhp": install_list(os.path.join(args.dir, "alhp-mirrorlist"), alhp_text, "ALHP")}
+    locachy_config.write_dropin(os.path.join(args.dir, RANK_RECORD), json.dumps(
+        {"at": time.strftime("%Y-%m-%d %H:%M"), "time": int(time.time()), "country": country, **done}) + "\n")
+    return 0 if all(done.values()) else 1
 
 
 RETRY_AFTER = 3600  # seconds: an automatic ranking that failed is tried again an hour later
@@ -696,12 +671,8 @@ def sleep_until(when, watch=None):
         select.select([fd] + ([watch] if watch is not None else []), [], [])
     finally:
         os.close(fd)
-    while watch is not None:
-        try:
-            if not os.read(watch, 65536):
-                break
-        except BlockingIOError:
-            break
+    if watch is not None:
+        locachy_network.drain_fd(watch)
 
 
 def next_text(d, rc, now=None):
@@ -722,30 +693,6 @@ def _pacman_gpgdir(config_path):
     except OSError:
         pass
     return "/etc/pacman.d/gnupg"
-
-
-def _config_section_map(config_path):
-    """Parse pacman.conf into ([options] text, [(repo_name, repo_section_text), ...]),
-    preserving every directive (including SigLevel) untouched."""
-    options, repos = [], []
-    cur_name, cur_lines = None, []
-    with open(config_path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            stripped = line.strip()
-            if stripped.startswith("[") and stripped.endswith("]"):
-                if cur_name == "options":
-                    options.extend(cur_lines)
-                elif cur_name is not None:
-                    repos.append((cur_name, "".join(cur_lines)))
-                cur_name = stripped[1:-1].strip()
-                cur_lines = [line]
-            else:
-                cur_lines.append(line)
-    if cur_name == "options":
-        options.extend(cur_lines)
-    elif cur_name is not None:
-        repos.append((cur_name, "".join(cur_lines)))
-    return "".join(options), repos
 
 
 def _upgrade_keyrings(sync_merged_dir, conf_path, kr_pkgs, damaged, dbpath, stack):
@@ -799,27 +746,27 @@ def _upgrade_keyrings(sync_merged_dir, conf_path, kr_pkgs, damaged, dbpath, stac
 def _bootstrap_keyring_upgrade(config_path, kr_pkgs, damaged, dbpath, gpgdir, work_dir, stack):
     """When a full refresh fails (e.g. repo B rotated keys distributed via repo A's
     *-keyring package), refresh each repository section individually with full PGP
-    verification, merge the verified subset, and upgrade keyring packages from it."""
-    options_text, repo_sections = _config_section_map(config_path)
+    verification, merge the verified subset, and upgrade keyring packages from it.
+    Each section is copied whole, its header line and every directive (SigLevel
+    too) untouched; what precedes the first section is none."""
+    with open(config_path, encoding="utf-8", errors="replace") as f:
+        chunks = re.split(r"(?m)^(?=[^\S\n]*\[.*\][^\S\n]*$)", f.read())[1:]
+    named = [(chunk.split("\n", 1)[0].strip()[1:-1].strip(), chunk) for chunk in chunks]
+    options_text = "".join(text for name, text in named if name == "options")
+    repo_sections = [(name, text) for name, text in named if name != "options"]
     if not options_text or not repo_sections:
         return []
-    partial_raw = os.path.join(work_dir, "partial-raw")
-    partial_sync = os.path.join(partial_raw, "sync")
+    partial_sync = os.path.join(work_dir, "partial-raw", "sync")
     partial_merged = os.path.join(work_dir, "partial-merged")
     os.makedirs(partial_sync, mode=0o755, exist_ok=True)
-    ok_repos = []
-    ok_sections = []
+    verified = []
     for idx, (repo_name, repo_text) in enumerate(repo_sections):
         single_conf = os.path.join(work_dir, f"single-{idx}.conf")
-        with open(single_conf, "w", encoding="utf-8") as f:
-            f.write(options_text + "\n" + repo_text)
-        os.chmod(single_conf, 0o644)
-        one_dir = os.path.join(work_dir, f"single-{idx}")
-        one_raw = os.path.join(one_dir, "raw")
-        one_merged = os.path.join(one_dir, "merged")
+        locachy_config.write_dropin(single_conf, options_text + "\n" + repo_text)
+        one_raw = os.path.join(work_dir, f"single-{idx}", "raw")
         try:
-            stack.fetch_merged(single_conf, one_merged, raw_dir=one_raw, gpgdir=gpgdir,
-                               net=in_net, timeout=300, disable_sandbox_filesystem=True,
+            stack.fetch_merged(single_conf, os.path.join(work_dir, f"single-{idx}", "merged"), raw_dir=one_raw,
+                               gpgdir=gpgdir, net=in_net, timeout=300, disable_sandbox_filesystem=True,
                                repos=[repo_name])
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             print(f"locachy-repos: keyring bootstrap: {repo_name} failed verification ({e})",
@@ -828,16 +775,13 @@ def _bootstrap_keyring_upgrade(config_path, kr_pkgs, damaged, dbpath, gpgdir, wo
         db_src = os.path.join(one_raw, "sync", repo_name + ".db")
         if os.path.isfile(db_src):
             stack.place_db_with_sig(db_src, os.path.join(partial_sync, repo_name + ".db"))
-            ok_repos.append(repo_name)
-            ok_sections.append(repo_text)
-    if not ok_repos:
+            verified.append((repo_name, repo_text))
+    if not verified:
         return []
     subset_conf = os.path.join(work_dir, "subset.conf")
-    with open(subset_conf, "w", encoding="utf-8") as f:
-        f.write(options_text + "\n" + "\n".join(ok_sections))
-    os.chmod(subset_conf, 0o644)
+    locachy_config.write_dropin(subset_conf, options_text + "\n" + "\n".join(text for _, text in verified))
     os.makedirs(os.path.join(partial_merged, "local"), mode=0o755, exist_ok=True)
-    stack.merge(partial_sync, os.path.join(partial_merged, "sync"), ok_repos)
+    stack.merge(partial_sync, os.path.join(partial_merged, "sync"), [name for name, _ in verified])
     return _upgrade_keyrings(partial_merged, subset_conf, kr_pkgs, damaged, dbpath, stack)
 
 
@@ -882,47 +826,31 @@ def cmd_keyring(args):
         else:
             upgraded_pkgs = _upgrade_keyrings(work_merged, args.config, kr_pkgs, damaged, args.dbpath, stack)
 
-    # Step 5: optionally run installed keyring WKD sync tools (non-fatal per-key misses).
+    # Step 5: optionally run installed keyring WKD sync tools (a failure is reported, not fatal:
+    # it may be one key's miss). stdin empty, as no person answers them here.
     if not args.no_wkd and os.path.realpath(gpgdir) == os.path.realpath("/etc/pacman.d/gnupg"):
         for wkd_tool in sorted(glob.glob(WKD_SYNC_GLOB)):
-            if not (os.path.isfile(wkd_tool) and not os.path.islink(wkd_tool) and os.access(wkd_tool, os.X_OK)):
-                continue
-            try:
-                p = subprocess.run(in_net([wkd_tool]), stdin=subprocess.DEVNULL,
-                                   capture_output=True, text=True, timeout=180)
-                if p.returncode != 0:
-                    detail = (p.stderr or p.stdout or "").strip()[-400:]
-                    print(f"locachy-repos: warning: {wkd_tool} exited {p.returncode}"
-                          + (f": {detail}" if detail else ""), file=sys.stderr, flush=True)
-            except subprocess.TimeoutExpired:
-                print(f"locachy-repos: warning: {wkd_tool} timed out after 180 s", file=sys.stderr, flush=True)
-            except OSError as e:
-                print(f"locachy-repos: warning: {wkd_tool}: {e}", file=sys.stderr, flush=True)
+            if os.path.isfile(wkd_tool) and not os.path.islink(wkd_tool) and os.access(wkd_tool, os.X_OK):
+                run_tool([wkd_tool], timeout=180, stdin="")
 
-    # Step 6: final strict verification of ALL configured repositories (Rule 2.3).
+    # Step 6: final strict verification of ALL configured repositories (the record says verified only
+    # after it), in checkupdates' view (raw databases at its top, the local one linked) when it can be.
     local_db = os.path.join(args.dbpath, "local")
     use_check_db = False
     if args.check_db and os.path.isdir(local_db):
         try:
             os.makedirs(args.check_db, mode=0o755, exist_ok=True)
             use_check_db = os.access(args.check_db, os.W_OK)
-        except OSError:
-            use_check_db = False
+        except OSError as e:
+            print(f"locachy-repos: {args.check_db}: {e}; verifying in a temporary directory", file=sys.stderr)
 
     try:
-        if use_check_db:
-            stack.fetch_merged(
-                args.config, os.path.join(args.check_db, "merged"), raw_dir=args.check_db,
-                local_db=local_db, gpgdir=gpgdir, net=in_net, timeout=300,
-                disable_sandbox_filesystem=True,
-            )
-        else:
-            with tempfile.TemporaryDirectory(prefix="locachy-keyring-verify-") as verify_dir:
-                stack.fetch_merged(
-                    args.config, os.path.join(verify_dir, "merged"),
-                    raw_dir=os.path.join(verify_dir, "raw"), gpgdir=gpgdir,
-                    net=in_net, timeout=300, disable_sandbox_filesystem=True,
-                )
+        with (contextlib.nullcontext(args.check_db) if use_check_db else
+              tempfile.TemporaryDirectory(prefix="locachy-keyring-verify-")) as top:
+            stack.fetch_merged(args.config, os.path.join(top, "merged"),
+                               raw_dir=top if use_check_db else os.path.join(top, "raw"),
+                               local_db=local_db if use_check_db else None, gpgdir=gpgdir,
+                               net=in_net, timeout=300, disable_sandbox_filesystem=True)
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         utc_now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         print(f"locachy-repos: keyring verification failed: {e}", file=sys.stderr)
@@ -936,31 +864,26 @@ def cmd_keyring(args):
         return 1
 
     at = time.strftime("%Y-%m-%d %H:%M")
-    _write_public(
-        os.path.join(args.dir, KEYRING_RECORD),
-        json.dumps({"at": at, "time": int(time.time()), "keyrings": populated,
-                    "packages": upgraded_pkgs}) + "\n",
-    )
+    locachy_config.write_dropin(os.path.join(args.dir, KEYRING_RECORD), json.dumps(
+        {"at": at, "time": int(time.time()), "keyrings": populated, "packages": upgraded_pkgs}) + "\n")
     print(f"locachy-repos: keyring verified at {at} (keyrings: {len(populated)}, "
           f"updated packages: {len(upgraded_pkgs)})")
     return 0
 
 
 def cmd_status(args):
-    level, cpu = recorded("level", "?"), recorded("cpu", "")
+    level, cpu = system()
     rc = read_conf(RC_CONF)
     active = sections(rc)
-    print(f"level\t{level}\ncpu\t{cpu or level}")
+    print(f"level\t{level or '?'}\ncpu\t{cpu or '?'}")
     for s in SECTIONS:
         print(f"{s}\t{'on' if s in active else 'off'}")
     if level in LEVELS:
-        print("stack\t" + " ".join(name for name, _ in stack(level, cpu or level, active)))
-    mirrors_dir = getattr(args, "dir", "/etc/pacman.d")
-    r = _read_rank_record(mirrors_dir)
+        print("stack\t" + " ".join(name for name, _ in stack(level, cpu, active)))
+    r = read_record(args.dir)
     print("ranked\t" if r is None else f"ranked\t{r.get('at', '')}\t{r.get('country', '')}")
-    print(f"next\t{next_text(mirrors_dir, rc)}")
-    kr = _read_keyring_record(mirrors_dir)
-    print(f"keyring\t{(kr or {}).get('at', '')}")
+    print(f"next\t{next_text(args.dir, rc)}")
+    print(f"keyring\t{(read_record(args.dir, KEYRING_RECORD) or {}).get('at', '')}")
     return 0
 
 
@@ -984,17 +907,13 @@ def job_route(args):
         if len(args.set) == 1:
             request = "repos-set", list(args.set)
     elif args.command == "rank":
-        custom = getattr(args, "dir", "/etc/pacman.d") != "/etc/pacman.d"
+        custom = getattr(args, "dir", MIRRORS) != MIRRORS
         if args.country is None and args.cachyos_levels is None:
             request = "repos-rank-due" if args.due else "repos-rank", []
-    elif args.command == "keyring":
-        custom = (args.config != "/etc/pacman.conf" or args.dir != "/etc/pacman.d" or
-                  args.keyrings != "/usr/share/pacman/keyrings" or
-                  args.dbpath != "/var/lib/pacman" or args.check_db != CHECK_DB)
+    else:  # keyring (main routes these three only)
+        custom = any(getattr(args, name) != path for name, path in KEYRING_PATHS.items())
         if not custom and not args.no_wkd and not args.no_refresh:
             request = "repos-keyring", []
-    else:
-        custom = getattr(args, "dir", "/etc/pacman.d") != "/etc/pacman.d"
     jobs = jobs_helper()
     mode = jobs.execution_mode()
     status, PKG_LOCK_FD = tx.route_domain(jobs, request, path=DOMAIN_LOCK_PATH, lock=not custom, mode=mode)
@@ -1006,20 +925,16 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     lsys.add_subcommands(sub, {
         "config": dict(args=(("--level",), ("--cpu",),
-                             ("--mirrors", dict(default="/etc/pacman.d")), ("--rc", dict(default=RC_CONF)))),
-        "apply": dict(args=(("--set", dict(action="append", default=[], metavar="SECTION=on|off")),
-                            ("--check-only", dict(action="store_true")))),
-        "rank": dict(args=(("--country",), ("--dir", dict(default="/etc/pacman.d")),
+                             ("--mirrors", dict(default=MIRRORS)), ("--rc", dict(default=RC_CONF)))),
+        "apply": dict(args=(("--set", dict(action="append", default=[], metavar="SECTION=on|off")),)),
+        "rank": dict(args=(("--country",), ("--dir", dict(default=MIRRORS)),
                            ("--cachyos-levels",), ("--due", dict(action="store_true")))),
-        "keyring": dict(args=(("--config", dict(default=PACMAN_CONF)),
-                              ("--dir", dict(default="/etc/pacman.d")),
-                              ("--keyrings", dict(default="/usr/share/pacman/keyrings")),
-                              ("--dbpath", dict(default="/var/lib/pacman")),
-                              ("--check-db", dict(default=CHECK_DB)),
-                              ("--no-wkd", dict(action="store_true")),
-                              ("--no-refresh", dict(action="store_true")))),
+        # --config defaults to PACMAN_CONF wherever a harness put it (then a custom run).
+        "keyring": dict(args=tuple(("--" + name.replace("_", "-"), dict(default=path))
+                                   for name, path in dict(KEYRING_PATHS, config=PACMAN_CONF).items())
+                        + (("--no-wkd", dict(action="store_true")), ("--no-refresh", dict(action="store_true")))),
         "rank-timer": {},
-        "status": dict(args=(("--dir", dict(default="/etc/pacman.d")),)),
+        "status": dict(args=(("--dir", dict(default=MIRRORS)),)),
         "cachyos-levels": dict(args=(("--level", dict(required=True)), ("--cpu", dict(required=True)))),
         "alhp-mirrors": {},
         "fix-modes": {},
@@ -1031,22 +946,19 @@ def main():
             return 0
         if args.command == "rank-timer":
             jobs, failed_at = jobs_helper(), None
-            watch = change_watch([os.path.dirname(RC_CONF), "/etc/pacman.d"])
+            watch = change_watch([os.path.dirname(RC_CONF), MIRRORS])
             while True:
-                failed_at, wake = rank_timer_step(jobs, "/etc/pacman.d", failed_at)
+                failed_at, wake = rank_timer_step(jobs, MIRRORS, failed_at)
                 sleep_until(wake, watch)
         if args.command == "config":
-            level = args.level or recorded("level")
-            sys.stdout.write(config(level, args.cpu or recorded("cpu", level) or level, args.mirrors, read_conf(args.rc)))
+            sys.stdout.write(config(*system(args.level, args.cpu), args.mirrors, read_conf(args.rc)))
             return 0
         if args.command in ("apply", "rank", "keyring"):
-            if not getattr(args, "check_only", False):
-                routed, _ = job_route(args)
-                if routed is not None:
-                    return routed
-                fix_modes(getattr(args, "dir", "/etc/pacman.d"))
-            handlers = {"apply": cmd_apply, "rank": cmd_rank, "keyring": cmd_keyring}
-            return handlers[args.command](args)
+            routed, _ = job_route(args)
+            if routed is not None:
+                return routed
+            fix_modes(getattr(args, "dir", MIRRORS))
+            return {"apply": cmd_apply, "rank": cmd_rank, "keyring": cmd_keyring}[args.command](args)
         if args.command == "cachyos-levels":
             print(" ".join(cachyos_mirror_levels(args.level, args.cpu)))
             return 0

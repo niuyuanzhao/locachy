@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import types
 import unittest
@@ -27,6 +28,7 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 pkg = importlib.util.module_from_spec(spec)
 loader.exec_module(pkg)
 ON_HOST_ROOT = pkg.on_host_root
+REPO_URL = pkg.repo_url
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 
 
@@ -92,7 +94,7 @@ class LocalPackages(unittest.TestCase):
         return p
 
     def record(self, **changes):
-        data = {"name": "labwc-locachy", "recipe": pkg.recipe_hash(str(self.recipe)),
+        data = {"name": "labwc-locachy", "recipe": pkg.state.tree_hash(str(self.recipe)),
                 "host": "build-current", "version": self.host["labwc-locachy"]}
         data.update(changes)
         (self.records / "labwc-locachy.json").write_text(json.dumps(data))
@@ -153,12 +155,14 @@ class LocalPackages(unittest.TestCase):
         self.assertFalse(self.marker.exists())
 
     def test_recipe_hash_tracks_patch_content_and_rejects_links(self):
-        old = pkg.recipe_hash(str(self.recipe))
+        self.record()
+        recipes, version = {"labwc-locachy": str(self.recipe)}, self.host["labwc-locachy"]
+        self.assertEqual(pkg.local_rebuild_reason("labwc-locachy", version, recipes), "")
         (self.recipe / "guard.patch").write_text("patch version two\n")
-        self.assertNotEqual(old, pkg.recipe_hash(str(self.recipe)))
+        self.assertEqual(pkg.local_rebuild_reason("labwc-locachy", version, recipes), "local recipe or patch changed")
         (self.recipe / "outside").symlink_to(self.root, target_is_directory=True)
         with self.assertRaises(RuntimeError):
-            pkg.recipe_hash(str(self.recipe))
+            pkg.local_rebuild_reason("labwc-locachy", version, recipes)
 
     def test_clean_local_build_not_requeried_from_aur(self):
         self.record()
@@ -208,7 +212,7 @@ class LocalPackages(unittest.TestCase):
         self.patch("repo_info", {"extra/labwc": ("extra", stable, "stable"),
                                  "labwc": ("extra", stable, "stable")}.__getitem__)
         self.patch("transaction_host_hash", lambda: "current")
-        self.patch("apps_repo_url", lambda: "")
+        self.patch("repo_url", lambda name, default: "" if name == "apps" else REPO_URL(name, default))
         rows = pkg.plan(check_source=False)
         self.assertEqual([row for row in rows if row[0] == "host"],
                          [("host", "local", "labwc-locachy", self.host["labwc-locachy"],
@@ -653,6 +657,175 @@ class LocalPackages(unittest.TestCase):
                     pkg.main()
                 self.assertEqual(ended.exception.code, 0)
                 self.assertEqual(accepted[-1], ("locachy-rebuild", ["--force"], not ancestor))
+
+    def test_apply_defers_every_rebuild_hook_and_builds_the_programs_once_last(self):
+        """One Apply, several host transactions: each one's rebuild hook
+        defers (a manual pacman's does not), and LOCachy's programs are built
+        once, after the host AUR updates and containers; a failure on the way
+        still ends in that rebuild, and one that fails is reported."""
+        # The hook: deferred only for a pacman transaction that an Apply started.
+        helper = types.SimpleNamespace(execution_mode=lambda: "job", pacman_ancestor=lambda: 4242,
+                                       submit=lambda *a, **k: self.fail("a job inside the Apply job"))
+        for env, rebuilds in (({pkg.REBUILD_DEFER_ENV: "1"}, 0), ({}, 1)):
+            built = []
+            with self.subTest(env=env), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(pkg, "helper_module", return_value=helper), \
+                    mock.patch.object(pkg, "rebuild_locachy", lambda force=False: built.append(force) or True), \
+                    mock.patch.object(sys, "argv", ["locachy-pkg", "rebuild"]), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ended:
+                pkg.main()
+            self.assertEqual((ended.exception.code, len(built)), (0, rebuilds))
+        rows = [("host", "repo", "base", "1", "2"), ("host", "aur", "tool", "1", "2"),
+                ("locachy", "rebuild", "its programs, against the updated host (make.sh --boot)", "", ""),
+                ("box", "rebuild", "base", "", "")]
+        (self.conf / "box.conf").write_text('package="base"\n')
+        events = []
+
+        def apply(target, r):
+            events.append((target, os.environ.get(pkg.REBUILD_DEFER_ENV)))
+            if target == "host":
+                self.built_host.write_text("host-before\n")  # the transaction changed the host
+            return True
+        self.patch("read_plan", lambda path, **kwargs: (pkg.Plan(rows, prepared={}), "checked"))
+        self.patch("apply_target", apply)
+        self.patch("apply_optional_host_aur",
+                   lambda names, failed: events.append(("aur", os.environ.get(pkg.REBUILD_DEFER_ENV))) or 0)
+        self.patch("apply_container_targets",
+                   lambda order, r, failed: events.append(("box", os.environ.get(pkg.REBUILD_DEFER_ENV))) or 0)
+        self.patch("check_aur_keys", lambda *args: 0)
+        self.patch("plan", lambda: [])
+        self.patch("save_plan", lambda r: None)
+        self.patch("prune_caches", lambda: events.append(("clean", None)))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pkg.cmd_apply([]), 0)
+        # The caches are cleaned once everything is installed, never before.
+        self.assertEqual(events, [("host", "1"), ("aur", "1"), ("box", "1"), ("locachy", None), ("clean", None)])
+        self.assertNotIn(pkg.REBUILD_DEFER_ENV, os.environ)
+        self.assertIn("===> locachy: done", out.getvalue())
+        # A host target that dies on the way still gets the rebuild it deferred.
+        rebuilt = []
+        self.built_host.write_text("host-current\n")
+
+        def dies(target, r):
+            self.built_host.write_text("host-before\n")
+            raise RuntimeError("transaction interrupted")
+        self.patch("apply_target", dies)
+        self.patch("rebuild_locachy", lambda force=False: rebuilt.append(force) or False)
+        self.patch("on_host_root", lambda: True)  # only the host's own programs are rebuilt
+        events.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(RuntimeError):
+            pkg.cmd_apply([])
+        self.assertEqual(rebuilt, [False])
+        self.assertIn("===> locachy: not done", out.getvalue())
+        self.assertNotIn(pkg.REBUILD_DEFER_ENV, os.environ)
+        self.assertNotIn(("clean", None), events)
+
+    def package_file(self, directory, name, version, **fields):
+        """A package archive as makepkg writes its metadata: a real .PKGINFO
+        that bsdtar reads (uncompressed; bsdtar detects that by content)."""
+        lines = [f"pkgname = {name}", f"pkgver = {version}"]
+        lines += [f"{key} = {value}" for key, values in fields.items() for value in values]
+        data = ("\n".join(lines) + "\n").encode()
+        path = Path(directory) / f"{name}-{version}-x86_64.pkg.tar.zst"
+        with tarfile.open(path, "w") as tar:
+            info = tarfile.TarInfo(".PKGINFO")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        return path
+
+    def test_apply_end_deletes_the_package_files_nothing_installed_uses(self):
+        """After an Apply a package file stays only while its exact version is
+        installed on the host or in a container; a built package also stays as
+        the newest build of what an installed one needs to be built again.
+        Older versions, pacman's hash-named copies of LOCachy's own packages and
+        unfinished downloads go. A running pacman or build leaves its cache."""
+        db, cache, built, state = (self.root / "db/local", self.root / "pkg-cache",
+                                   self.root / "built", self.root / "container-state")
+        for directory in (db, cache, built):
+            directory.mkdir(parents=True)
+        for entry in ("foo-1.0-1", "bar-2:3.0-2", "app-2-1"):
+            (db / entry).mkdir()
+        (db / "ALPM_DB_VERSION").write_text("9\n")
+        (self.conf / "box.conf").write_text('package="baz"\n')
+        (self.conf / "vmapp.conf").write_text('vm="1"\n')  # a VM app has no container build
+        # A container's database is at the host's path inside its root.
+        (state / "box/upper" / str(db).lstrip("/") / "baz-1-1").mkdir(parents=True)
+        (state / "vmapp/upper" / str(db).lstrip("/") / "qux-1-1").mkdir(parents=True)
+        kept = ["foo-1.0-1-x86_64.pkg.tar.zst", "foo-1.0-1-x86_64.pkg.tar.zst.sig",
+                "bar-2:3.0-2-any.pkg.tar.zst", "baz-1-1-x86_64_v3.pkg.tar.zst", "README"]
+        gone = ["foo-0.9-1-x86_64.pkg.tar.zst", "foo-0.9-1-x86_64.pkg.tar.zst.sig",
+                "foo-1.0-1-x86_64.locachy-0123456789ab.pkg.tar.zst", "qux-1-1-x86_64.pkg.tar.zst",
+                "gone-1-1-x86_64.pkg.tar.zst.part"]
+        for name in kept + gone:
+            (cache / name).write_bytes(b"x" * 1024)
+        (cache / "download-a1b2c3").mkdir()
+        self.package_file(built, "app", "2-1", makedepend=["mk>=5"])
+        self.package_file(built, "app", "1-1")
+        self.package_file(built, "mk", "5-1", depend=["libx>=1"])
+        self.package_file(built, "mk", "4-1")
+        self.package_file(built, "libx-impl", "1-1", provides=["libx=1.5"])
+        self.package_file(built, "orphan", "1-1")
+        # The build user's home: its keyring stays, what builds left goes.
+        home = self.root / "builder/home"
+        for rel in (".gnupg/pubring.kbx", ".cache/go-build/00/x", "go/pkg/mod/m@v1/f.go",
+                    ".local/share/pikaur/aur_repos/tool/PKGBUILD", "local/app/src/big"):
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            (home / rel).write_bytes(b"y" * 2048)
+        (home / "go/pkg/mod/m@v1/f.go").chmod(0o444)
+        (home / "go/pkg/mod/m@v1").chmod(0o555)  # Go's module cache is read-only
+        for name, value in (("LOCAL_DB", str(db)), ("STATE_DIR", str(state)), ("BUILT_PACKAGES", str(built)),
+                            ("BUILDER_DIR", str(self.root / "builder"))):
+            self.patch(name, value)
+        self.patch("on_host_root", lambda: True)
+        self.patch("pacman_conf", lambda key: [str(cache)] if key == "CacheDir" else self.fail(key))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            pkg.prune_caches()
+        self.assertEqual(sorted(p.name for p in cache.iterdir()), sorted(kept + ["download-a1b2c3"]))
+        self.assertEqual(sorted(p.name for p in built.iterdir()),
+                         ["app-2-1-x86_64.pkg.tar.zst", "libx-impl-1-1-x86_64.pkg.tar.zst",
+                          "mk-5-1-x86_64.pkg.tar.zst"])
+        self.assertIn("===> cleaned:", out.getvalue())
+        self.assertFalse((db.parent / "db.lck").exists())
+        self.assertEqual(sorted(p.name for p in home.iterdir()), [".gnupg"])
+        self.assertTrue((home / ".gnupg/pubring.kbx").is_file())
+        # Pacman running (its database lock is there) and a build running: both caches stay.
+        (cache / gone[0]).write_bytes(b"x")
+        self.package_file(built, "orphan", "1-1")
+        (db.parent / "db.lck").write_text("1\n")
+        with pkg.locachy_config.file_lock(str(self.root / "builder/lock")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            pkg.prune_caches()
+        self.assertTrue((cache / gone[0]).exists())
+        self.assertTrue((built / "orphan-1-1-x86_64.pkg.tar.zst").exists())
+        self.assertIn("package cache not cleaned", err.getvalue())
+        self.assertIn("a build is running", err.getvalue())
+        # Not the host's root (a container, a build root, a test machine): nothing is touched.
+        (db.parent / "db.lck").unlink()
+        self.patch("on_host_root", lambda: False)
+        pkg.prune_caches()
+        self.assertTrue((cache / gone[0]).exists())
+
+    def test_saving_a_plan_deletes_the_update_snapshots_nothing_names(self):
+        """Each Check makes a prepared snapshot; once a plan is saved, only its
+        own and those an installed package's record names stay."""
+        parent = self.records / "transactions"
+        for name in ("plan-saved", "plan-installed", "plan-old"):
+            (parent / name / "prepared").mkdir(parents=True)
+        (self.root / "elsewhere").mkdir()
+        (parent / "plan-link").symlink_to(self.root / "elsewhere")
+        self.record(artifact=str(parent / "plan-installed/prepared/labwc-locachy/labwc-locachy-0.20.2-1.1-x86_64.pkg.tar.zst"))
+        self.patch("PLAN_FILE", str(self.root / "plan"))
+        self.patch("on_host_root", lambda: True)
+        pkg.save_plan(pkg.Plan([], {}, {"directory": str(parent / "plan-saved"), "sha256": "0" * 64}))
+        self.assertEqual(sorted(p.name for p in parent.iterdir()), ["plan-installed", "plan-link", "plan-saved"])
+        self.assertTrue((self.root / "elsewhere").is_dir())
+        # A record that cannot be read: the snapshot it names is unknown, so none goes.
+        (parent / "plan-old").mkdir()
+        (self.records / "broken.json").write_text("{")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            pkg.save_plan(pkg.Plan([], {}, None))
+        self.assertIn("plan-old", [p.name for p in parent.iterdir()])
+        self.assertIn("broken.json is unreadable", err.getvalue())
 
     def test_host_root_is_process_one_s_root_with_locachy_init(self):
         root = os.stat("/")

@@ -34,6 +34,7 @@ import re
 import signal
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 import sys
@@ -47,7 +48,9 @@ if helper_dir not in sys.path:
     sys.path.insert(0, helper_dir)
 
 import locachy_config  # noqa: E402  (after its directory is importable)
+import locachy_stack  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
+import locachy_upstream  # noqa: E402
 
 _ = gettext.gettext
 
@@ -79,14 +82,10 @@ def inherited_domain_fds(path=DOMAIN_LOCK):
     """Return every non-CLOEXEC inherited descriptor referring to path, matched
     by (st_dev, st_ino) rather than a name."""
     try:
-        want = os.lstat(path)
+        want, names = os.lstat(path), os.listdir("/proc/self/fd")
     except OSError:
         return ()
     found = []
-    try:
-        names = os.listdir("/proc/self/fd")
-    except OSError:
-        return ()
     for name in names:
         try:
             fd = int(name)
@@ -231,12 +230,9 @@ def print_source_key_report(keys, tool, *, pkgbuilds=None):
             meta_file = recipe_dir / "upstream.json"
             if meta_file.is_file() and not meta_file.is_symlink():
                 is_local = True
-                try:
-                    raw_repo = json.loads(meta_file.read_text(encoding="utf-8")).get("repository", "")
-                    if isinstance(raw_repo, str) and raw_repo.startswith("https://"):
-                        local_repo = raw_repo.removesuffix(".git")
-                except (OSError, ValueError):
-                    pass
+                raw_repo = locachy_upstream.recipe_declaration(recipe_dir).get("repository", "")
+                if isinstance(raw_repo, str) and raw_repo.startswith("https://"):
+                    local_repo = raw_repo.removesuffix(".git")
             elif (recipe_dir / "PKGBUILD").is_file() and not (recipe_dir / "PKGBUILD").is_symlink():
                 is_local = True
         print(f"Source key to trust: {recipe} {key}")
@@ -270,10 +266,9 @@ def write_untrusted_keys(path, keys, *, quiet=False):
 
 
 def tree_hash(path):
-    from locachy_upstream import regular_files
     h = hashlib.sha256()
     # Preserve the transaction format's top-down digest order.
-    for name, full, _ in regular_files(path, error=TransactionError):
+    for name, full, _ in locachy_upstream.regular_files(path, error=TransactionError):
         h.update(name.encode() + b"\0")
         with full.open("rb") as stream:
             for data in iter(lambda: stream.read(1024 * 1024), b""):
@@ -298,15 +293,13 @@ def read_json(path, *, dirfd=None, owner=None):
 
 def package_outputs(directories, *, newest=False, strict=True, names=()):
     """Map package names to archive and metadata; reject duplicate exact outputs."""
-    from locachy_stack import vercmp
-    from locachy_upstream import read_srcinfo
     wanted, found = set(names), {}
     for directory in directories:
         for path in sorted(Path(directory).glob("*.pkg.tar.zst")):
             if path.is_symlink() or not path.is_file():
                 continue
             try:
-                fields = read_srcinfo(subprocess.check_output(["bsdtar", "-xOf", path, ".PKGINFO"], text=True))
+                fields = locachy_upstream.read_srcinfo(subprocess.check_output(["bsdtar", "-xOf", path, ".PKGINFO"], text=True))
                 if not fields.get("pkgname") or not fields["pkgname"][0] or not fields.get("pkgver") or not fields["pkgver"][0]:
                     raise TransactionError(f"package identity is missing in {path}")
                 info = dict(fields, name=fields["pkgname"][0], version=fields["pkgver"][0])
@@ -322,7 +315,7 @@ def package_outputs(directories, *, newest=False, strict=True, names=()):
             if name in found:
                 if not newest:
                     raise TransactionError(f"build produced duplicate {name} outputs")
-                if vercmp(info["version"], found[name][1]["version"]) <= 0:
+                if locachy_stack.vercmp(info["version"], found[name][1]["version"]) <= 0:
                     continue
             found[name] = path, info
     return found
@@ -348,10 +341,8 @@ def validate_builds(plan, run, base_manifest):
         if tx.file_hash(run / 'sealed' / artifact.name) != item['sha256']:
             raise RuntimeError(_("{name}: artifact changed while testing").format(name=name))
         gate = read_json(run / 'gate' / name / 'gate.json')
-        if name in data.get('aur', {}):
-            expected = tx.AUR_SMOKE_GATE
-        else:
-            expected = data['recipes'][name].get('candidate', {}).get('gate')
+        expected = (tx.AUR_SMOKE_GATE if name in data.get('aur', {})
+                    else data['recipes'][name].get('candidate', {}).get('gate'))
         if not expected or gate.get('name') != name or gate.get('id') != expected or gate.get('passed') is not True:
             raise RuntimeError(_("{name}: package contract did not pass: expected id={expected!r}, "
                                  "got name={actual_name!r}, id={actual_id!r}, passed={passed!r}; trusted source {sha256}")
@@ -394,10 +385,9 @@ def seal_build(run, plan_dir, name, kind):
     if name not in artifacts:
         raise TransactionError(f"prepared build did not produce {name}")
     base = "target-base-packages.txt"
-    base_source = next((path for path in (run / "sealed" / base, run / "out" / base) if path.is_file()), None)
-    if base_source is None:
+    if not (run / "sealed" / base).is_file():
         raise TransactionError(f"prepared build lacks {base}")
-    shutil.copyfile(base_source, out / base)
+    shutil.copyfile(run / "sealed" / base, out / base)
     shutil.copyfile(run / "sealed/BUILDINFO", out / "BUILDINFO")
     item = dict(artifacts.pop(name), source_host_sha256=plan["host_sha256"], target_base_sha256=file_hash(out / base))
     if kind == "aur":
@@ -421,7 +411,7 @@ def cache_build(run, cache, record, names):
     data = read_json(run / "local-record.json")
     for archive in sorted((run / "out").glob("*.pkg.tar.zst")):
         if archive.is_file() and not archive.is_symlink():
-            _stack().place_file(archive, cache / archive.name)
+            locachy_stack.place_file(archive, cache / archive.name)
     data.update(artifact=paths[0].name, sha256=file_hash(paths[0]), version=outputs[names[0]][1]["version"])
     locachy_config.write_json_record(record, data, mode=0o644, locked=False, indent=None)
     print("\n".join(str(path) for path in paths))
@@ -529,8 +519,7 @@ def snapshot(state_dir, sync_dir, pacman_config, host_sha256, recipes, candidate
         # tree_hash rejects symlinks and non-files before copy.
         tree_hash(sync_dir)
         shutil.copytree(sync_dir, directory / "sync")
-        text = flatten_config(pacman_config)
-        (directory / "pacman.conf").write_text(text, encoding="utf-8")
+        (directory / "pacman.conf").write_text(flatten_config(pacman_config), encoding="utf-8")
         missing = sorted(set(missing or []))
         if any(not PACKAGE_NAME.fullmatch(name) for name in missing):
             raise TransactionError("invalid declared package name")
@@ -561,12 +550,10 @@ def snapshot(state_dir, sync_dir, pacman_config, host_sha256, recipes, candidate
             }
             patch_path = entry.get("patch_path")
             if patch_path:
-                raw_patch = Path(patch_path)
-                if raw_patch.is_symlink():
-                    raise TransactionError(f"{name}: invalid AUR patch file: {patch_path}")
-                patch = raw_patch.resolve()
+                patch = Path(patch_path)
                 if patch.is_symlink() or not patch.is_file():
                     raise TransactionError(f"{name}: invalid AUR patch file: {patch_path}")
+                patch = patch.resolve()
                 pinned["patch_path"] = str(patch)
                 pinned["patch_sha256"] = file_hash(patch)
             aur_pins[name] = pinned
@@ -734,29 +721,23 @@ def prepared_result(directory, name, data):
             package_versions(pruned_path.read_text())
     elif pruned_path.exists() or pruned_path.is_symlink():
         raise TransactionError(f"{name}: unexpected pruned-unmanaged manifest")
-    aur = aur_entries(data)
-    if name in aur:
-        if not result.get("version"):
-            raise TransactionError(f"{name}: AUR build version is missing")
-        if data.get("test_source") and tests.get("source_sha256") != data["test_source"]["sha256"]:
-            raise TransactionError(f"{name}: AUR tests used different trusted sources")
-        if (tests.get("id") != AUR_SMOKE_GATE or
-                tests.get("artifact_sha256") != result["sha256"] or
-                not re.fullmatch(r"[0-9a-f]{64}", tests.get("test_hash", "")) or
-                (data.get("test_source") and tests.get("test_hash") != data["test_source"]["sha256"])):
-            raise TransactionError(f"{name}: test proof does not match its required AUR gate")
-        return result
-    candidate = data["recipes"][name].get("candidate")
+    # An AUR rebuild must pass the co-install smoke gate; a local package its
+    # pinned candidate's gate, when it has a candidate.
+    aur = name in aur_entries(data)
+    candidate = None if aur else data["recipes"][name].get("candidate")
+    if aur and not result.get("version"):
+        raise TransactionError(f"{name}: AUR build version is missing")
     if candidate and candidate.get("provider") != "git" and result.get("version") != candidate.get("package_version"):
         raise TransactionError(f"{name}: built version differs from the pinned candidate")
-    if data.get("test_source") and tests.get("source_sha256") != data["test_source"]["sha256"]:
-        raise TransactionError(f"{name}: candidate tests used different trusted sources")
-    if candidate and (tests.get("id") != candidate.get("gate") or
-                      tests.get("artifact_sha256") != result["sha256"] or
-                      not re.fullmatch(r"[0-9a-f]{64}", tests.get("test_hash", "")) or
-                      (data.get("test_source") and tests.get("test_hash") != data["test_source"]["sha256"])):
-        raise TransactionError(f"{name}: test proof does not match its required artifact gate")
-    if not isinstance(result.get("record"), dict) or not result.get("version"):
+    source = data.get("test_source")
+    if source and tests.get("source_sha256") != source["sha256"]:
+        raise TransactionError(f"{name}: {'AUR' if aur else 'candidate'} tests used different trusted sources")
+    gate = AUR_SMOKE_GATE if aur else (candidate or {}).get("gate")
+    if (aur or candidate) and (tests.get("id") != gate or tests.get("artifact_sha256") != result["sha256"] or
+                               not re.fullmatch(r"[0-9a-f]{64}", tests.get("test_hash", "")) or
+                               (source and tests.get("test_hash") != source["sha256"])):
+        raise TransactionError(f"{name}: test proof does not match its required {'AUR' if aur else 'artifact'} gate")
+    if not aur and (not isinstance(result.get("record"), dict) or not result.get("version")):
         raise TransactionError(f"{name}: candidate build metadata is incomplete")
     return result
 
@@ -811,6 +792,13 @@ def build_resources(workspace):
     except (StopIteration, OSError, ValueError):
         return 1, 0, 0
     return max(1, limit), available, free
+
+
+def build_slots(workspace):
+    """The build pool: one job slot per CPU this process may use and per GiB
+    of memory it may take. make.sh's compiles share it (build-slots)."""
+    cpus, available, _ = build_resources(workspace)
+    return max(1, min(cpus, available // 1024 ** 3))
 
 
 @contextlib.contextmanager
@@ -922,8 +910,7 @@ def order_aur_names(aur_names, local_db="/var/lib/pacman/local"):
     deps_of = {n: [] for n in names}
     providers = {n: {n} for n in names}
     helpers = set()
-    stack = _stack()
-    records = stack.local_db_records(str(local_db))
+    records = locachy_stack.local_db_records(str(local_db))
     for pkg_name in target:
         rec = records.get(pkg_name)
         if not rec:
@@ -934,7 +921,7 @@ def order_aur_names(aur_names, local_db="/var/lib/pacman/local"):
         files_path = os.path.join(rec["path"], "files")
         if os.path.isfile(files_path) and not os.path.islink(files_path):
             try:
-                if "usr/bin/pikaur" in stack.parse_desc_file(files_path).get("FILES", ()):
+                if "usr/bin/pikaur" in locachy_stack.parse_desc_file(files_path).get("FILES", ()):
                     helpers.add(pkg_name)
             except OSError:
                 pass
@@ -957,9 +944,7 @@ def order_aur_names(aur_names, local_db="/var/lib/pacman/local"):
             if not need[dep_by] and dep_by not in ordered and dep_by not in ready:
                 ready.append(dep_by)
                 ready.sort(key=ready_key)
-    for n in names:
-        if n not in ordered:
-            ordered.append(n)
+    ordered.extend(n for n in names if n not in ordered)  # a cycle's members, alphabetically
     return ordered
 
 
@@ -972,11 +957,8 @@ def build_batch(build_tool, directory, digest, workspace):
     weights = {}
     for name, entry in recipes_map.items():
         baseline = entry.get('baseline_dir') if isinstance(entry, dict) else None
-        try:
-            raw = json.loads((Path(baseline) / 'upstream.json').read_text(encoding='utf-8')).get('build_weight', 0) if baseline else 0
-            weights[name] = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0
-        except (OSError, ValueError, TypeError):
-            weights[name] = 0
+        raw = locachy_upstream.recipe_declaration(baseline).get('build_weight', 0) if isinstance(baseline, str) and baseline else 0
+        weights[name] = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0
     local_names = sorted(recipes_map, key=lambda name: (-weights[name], name))
     aur_names = order_aur_names(aur_entries(data))
     names = local_names + aur_names
@@ -992,14 +974,24 @@ def build_batch(build_tool, directory, digest, workspace):
         if active_limit < 1:
             raise TransactionError('LOCACHY_BUILD_WORKERS must be a positive integer')
     gib = 1024 ** 3
-    cpus, available, free = build_resources(workspace)
-    slots = max(1, min(cpus, available // gib, free // (2 * gib)))
+    # Each package build root also takes up to 2 GiB of disk.
+    slots = max(1, min(build_slots(workspace), shutil.disk_usage(workspace).free // (2 * gib)))
     logs = directory / 'build-logs'
     logs.mkdir(mode=0o700, exist_ok=True)
     print(f'===> prepare: up to {min(slots, active_limit)} package build worker(s), '
           f'{slots} shared job slot(s), separate target roots', flush=True)
 
     processes, process_lock, cancelled = set(), RLock(), False
+    # The pinned repository base, made once by the first stage; every later
+    # stage's root stacks on its read-only view (mounted by that stage in this
+    # coordinator's own mount namespace) until the batch ends.
+    base = workspace / 'base'
+
+    def remove_base():
+        if os.path.ismount(base / 'root'):
+            subprocess.run(['umount', '--', str(base / 'root')], check=True)
+        if base.exists():
+            shutil.rmtree(base)
 
     def stop(_signum, _frame):
         nonlocal cancelled
@@ -1016,8 +1008,10 @@ def build_batch(build_tool, directory, digest, workspace):
         work = dict(os.environ, LOCACHY_BUILD_STAGE='batch-worker', LOCACHY_BUILD_RUN=str(run),
                     LOCACHY_BUILD_PRIVATE_HOME='1' if private_home else '',
                     LOCACHY_BUILD_REPO_ONLY='1' if jobserver is not None else '0')
-        for key in ('LOCACHY_BUILD_JOBSERVER', 'LOCACHY_BUILD_JOBS'):
+        for key in ('LOCACHY_BUILD_JOBSERVER', 'LOCACHY_BUILD_JOBS', 'LOCACHY_BUILD_BASE'):
             work.pop(key, None)
+        if run != base:
+            work['LOCACHY_BUILD_BASE'] = str(base)
         if jobserver is not None:
             work['LOCACHY_BUILD_JOBSERVER'] = str(jobserver)
             work['LOCACHY_BUILD_JOBS'] = str(slots)
@@ -1049,7 +1043,10 @@ def build_batch(build_tool, directory, digest, workspace):
                 print(stream.read().decode(errors='replace').rstrip(), flush=True)
         return code
 
-    def report_keys(failed):
+    def failure(failed):
+        """The batch's exit status for failed builds: 3 (after writing their
+        signing-key report) when any stopped on keys to trust, else
+        PROVIDERS_NEEDED when any needs a provider choice, else 1."""
         keys = set()
         for name, code in failed.items():
             if code == 3:
@@ -1065,14 +1062,22 @@ def build_batch(build_tool, directory, digest, workspace):
                         raise TransactionError(f'{name}: invalid signing-key report')
                     keys.add(line)
         if not keys:
-            return False
+            return PROVIDERS_NEEDED if PROVIDERS_NEEDED in failed.values() else 1
         # Only the coordinator writes this legacy notification file.
         write_untrusted_keys(workspace.parent / 'untrusted-keys', keys)
-        return True
+        return 3
 
     with contextlib.ExitStack() as cleanup:
         for sig in (signal.SIGINT, signal.SIGTERM):
             cleanup.callback(signal.signal, sig, signal.signal(sig, stop))
+        cleanup.callback(remove_base)
+        # It downloads into the host's package cache (pacman verifies them as
+        # always) what the pooled workers install: they only read that cache.
+        code = run_stage('base', ['--prepare-base', str(directory)], private_home=False)
+        if cancelled:
+            return 130
+        if code:
+            return 1
         failed = {}
         if local_names:
             with build_jobserver(workspace, slots) as (jobserver, jobserver_fd):
@@ -1083,20 +1088,16 @@ def build_batch(build_tool, directory, digest, workspace):
                     lambda: (lambda r: r[1] >= 2 * gib and r[2] >= 4 * gib)(build_resources(workspace)))
         if cancelled:
             return 130
-        if report_keys(failed):
-            return 3
-        if PROVIDERS_NEEDED in failed.values():
-            return PROVIDERS_NEEDED
         if any(code != SERIAL_DEPS for code in failed.values()):
-            return 1
+            return failure(failed)
         # Only pre-compilation deferrals are retried, after shared workers
-        # drain. Keep the recipe's normal job settings outside the jobserver.
+        # drain: one at a time, each with the whole pool's job budget.
         for name in local_names:
             if name in failed:
-                print(f'===> prepare: {name} uses the serial build path', flush=True)
-                code = run_stage('pkg-' + name, ['--prepare', str(directory), '--local', name])
+                print(f'===> prepare: {name} uses the serial build path ({slots} job slot(s))', flush=True)
+                code = run_stage('pkg-' + name, ['--prepare', str(directory), '--local', name], jobs=slots)
                 if code or cancelled:
-                    return 130 if cancelled else (3 if report_keys({name: code}) else (PROVIDERS_NEEDED if code == PROVIDERS_NEEDED else 1))
+                    return 130 if cancelled else failure({name: code})
         for name in aur_names:
             (directory / 'prepared' / name / 'build.json').unlink(missing_ok=True)
         for name in aur_names:
@@ -1109,7 +1110,7 @@ def build_batch(build_tool, directory, digest, workspace):
             if cancelled:
                 return 130
             if code:
-                return 3 if report_keys({name: code}) else (PROVIDERS_NEEDED if code == PROVIDERS_NEEDED else 1)
+                return failure({name: code})
         (workspace.parent / 'untrusted-keys').unlink(missing_ok=True)
         load_snapshot(reference, host_hash())
         code = run_stage('contracts', ['--validate-prepared', str(directory)])
@@ -1132,9 +1133,7 @@ def prepare(reference, build_tool, host_hash, run=subprocess.run):
     names = prepared_names(data)
     for name in names:
         # Old results that do not hold for this snapshot cannot survive a failed replacement build.
-        result = directory / "prepared" / name / "result.json"
-        if result.exists():
-            result.unlink()
+        (directory / "prepared" / name / "result.json").unlink(missing_ok=True)
     _invoke(run, [build_tool, "--prepare-batch", str(directory), reference["sha256"]])
     load_snapshot(reference, host_hash())
     results = {name: prepared_result(directory, name, data) for name in names}
@@ -1171,12 +1170,10 @@ def real_database_lock(db_path):
     finally:
         os.close(fd)
         # Do not remove a replacement lock if someone externally interfered.
-        try:
+        with contextlib.suppress(FileNotFoundError):
             current = path.stat()
             if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
                 path.unlink()
-        except FileNotFoundError:
-            pass
 
 
 def transaction_config(config_text, repo_dir):
@@ -1282,16 +1279,10 @@ def publish_sync(snapshot_sync, host_sync):
     has comes last; pacman never pairs a database with another's signature."""
     snapshot_sync, host_sync = Path(snapshot_sync), Path(host_sync)
     host_sync.mkdir(parents=True, exist_ok=True)
-    stack = _stack()
     for source in sorted(snapshot_sync.iterdir()):
         if not source.is_file() or source.is_symlink() or source.name.endswith(".sig"):
             continue
-        stack.place_db_with_sig(source, host_sync / source.name)
-
-
-def _stack():
-    import locachy_stack
-    return locachy_stack
+        locachy_stack.place_db_with_sig(source, host_sync / source.name)
 
 
 def verify_commit(repo_dir, commit, signers_path):
@@ -1313,8 +1304,7 @@ def record_published(host_sync, record=None):
     """Note what was published, so locachy-pacman-guard can tell a plain
     pacman -Sy that replaced it since (locachy_stack.record). record: the
     record file, the system's own (locachy_stack.RECORD) when None."""
-    stack = _stack()
-    stack.record(str(host_sync), record or stack.RECORD)
+    locachy_stack.record(str(host_sync), record or locachy_stack.RECORD)
 
 
 def install(reference, directory, data, results, host_hash, db_path="/var/lib/pacman",
@@ -1323,10 +1313,9 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
     exits; its alternate local DB is the real one bind-mounted, not a copy.
     The snapshot's databases are then the host's, and recorded as published
     (record_published; record is the record file, the system's when None)."""
-    expected = set(prepared_names(data))
     if not results:
         raise TransactionError("prepared update has no validated local packages")
-    if set(results) != expected:
+    if set(results) != set(prepared_names(data)):
         raise TransactionError("package transaction omits a prepared local output")
     state = Path(directory)
     results = {name: prepared_result(directory, name, data) for name in results}
@@ -1392,7 +1381,7 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
             selected_manifest = preview_manifest(preview.stdout)
             verify_install_versions(selected_manifest, directory, results)
             selected_names = package_versions(selected_manifest)
-            keyrings = [name for name in _stack().keyring_packages(db_path) if name in selected_names]
+            keyrings = [name for name in locachy_stack.keyring_packages(db_path) if name in selected_names]
             if keyrings and len(keyrings) < len(selected_names):
                 print(f"===> install: keyring packages first ({' '.join(keyrings)})", flush=True)
                 _invoke(run, net(with_local(pacman + ["-S", "--needed", "--noconfirm", "--ask", "4"] + keyrings,
@@ -1442,11 +1431,10 @@ def publish_records(results, record_dir, actual_host_hash, promote=None):
     root = Path(record_dir)
     root.mkdir(parents=True, exist_ok=True, mode=0o755)
     for name, result in results.items():
-        old = root / (name + ".json")
-        record = dict(result["record"], version=result["version"], sha256=result["sha256"],
-                      artifact=result["artifact"], transaction_host=actual_host_hash,
-                      tests=result["tests"], target_packages_sha256=result["target_packages_sha256"])
-        write_json(old, record)
+        write_json(root / (name + ".json"),
+                   dict(result["record"], version=result["version"], sha256=result["sha256"],
+                        artifact=result["artifact"], transaction_host=actual_host_hash,
+                        tests=result["tests"], target_packages_sha256=result["target_packages_sha256"]))
         if promote is not None:
             promote(name, result)
 
@@ -1486,22 +1474,14 @@ def _verify_aur_patch(plan_path, name, patch_path):
 
 
 def _seal_staging(run_dir, kind, name):
-    """Copy exact requested output(s) from run/out into run/sealed (0600) and print the primary path."""
+    """Copy the requested output from run/out into run/sealed (0600), with the
+    other outputs of an AUR build it depends on, and print its path. A local
+    build's only candidate is the requested output itself."""
     run = Path(run_dir)
     sealed = run / "sealed"
-    if kind == "local":
-        output = package_outputs([run / "out"], names=[name]).get(name)
-        if not output:
-            raise TransactionError(f"prepared build did not produce {name}")
-        target = sealed / output[0].name
-        shutil.copyfile(output[0], target)
-        target.chmod(0o600)
-        print(target)
-        return
-    built = package_outputs([run / "out"])
+    built = package_outputs([run / "out"], names=[name] if kind == "local" else ())
     if name not in built:
-        raise TransactionError(f"locachy-build: prepared AUR build did not produce {name}")
-
+        raise TransactionError(f"prepared {'AUR ' if kind == 'aur' else ''}build did not produce {name}")
     providers_of = lambda entry: {entry[1]["name"], *(re.split(r"[<>=]", p, maxsplit=1)[0] for p in entry[1].get("provides", []))}
     selected, todo = {}, [name]
     while todo:
@@ -1516,7 +1496,6 @@ def _seal_staging(run_dir, kind, name):
         target = sealed / path.name
         shutil.copyfile(path, target)
         target.chmod(0o600)
-    (sealed / "requested.txt").write_text(selected[name][0].name + "\n", encoding="utf-8")
     print(sealed / selected[name][0].name)
 
 
@@ -1657,16 +1636,11 @@ def _unmanaged_in_root(root, plan_path, keep_extra=None):
     if not keep_roots:
         return 0
     roots = set(keep_roots) | set(plan.get("missing", ()))
-    if keep_extra:
-        extra_path = Path(keep_extra)
-        if extra_path.is_file() and not extra_path.is_symlink():
-            for line in extra_path.read_text(encoding="utf-8").splitlines():
-                name = line.strip()
-                if name:
-                    roots.add(name)
-    stack = _stack()
-    packages, provides_map, _ = stack.load_local_db_graph(os.path.join(root, "var/lib/pacman/local"))
-    keep = stack.transitive_closure(roots, packages, provides_map)
+    extra_path = Path(keep_extra) if keep_extra else None
+    if extra_path and extra_path.is_file() and not extra_path.is_symlink():
+        roots.update(line.strip() for line in extra_path.read_text(encoding="utf-8").splitlines() if line.strip())
+    packages, provides_map, _ = locachy_stack.load_local_db_graph(os.path.join(root, "var/lib/pacman/local"))
+    keep = locachy_stack.transitive_closure(roots, packages, provides_map)
     for name in sorted(set(packages) - keep):
         print(name)
     return 0
@@ -1674,8 +1648,7 @@ def _unmanaged_in_root(root, plan_path, keep_extra=None):
 
 def _local_deps(root, names):
     """Print direct dependencies (resolved via provides_map) of installed packages in root."""
-    stack = _stack()
-    packages, provides_map, _ = stack.load_local_db_graph(os.path.join(root, "var/lib/pacman/local"))
+    packages, provides_map, _ = locachy_stack.load_local_db_graph(os.path.join(root, "var/lib/pacman/local"))
     deps = set()
     for name in names:
         for dep in packages.get(name, ()):
@@ -1692,9 +1665,8 @@ def _local_deps(root, names):
 
 def _check_coinstall_deps(root):
     """Verify every recorded dependency in root's local pacman DB (other than initramfs)."""
-    stack = _stack()
     deps = {dep for desc in glob.glob(os.path.join(root, "var/lib/pacman/local/*/desc"))
-            for line in stack.parse_desc_file(desc).get("DEPENDS", ())
+            for line in locachy_stack.parse_desc_file(desc).get("DEPENDS", ())
             if (dep := line.strip()) and re.split(r"[<>=]", dep, maxsplit=1)[0] != "initramfs"}
     if deps:
         p = subprocess.run(["chroot", root, "pacman", "-T", *sorted(deps)], capture_output=True, text=True)
@@ -1705,7 +1677,6 @@ def _check_coinstall_deps(root):
 
 
 def _aur_elf_info(hp):
-    import struct
     b = os.path.basename(hp)
     if b.endswith(".ko") or ".ko." in b or os.path.islink(hp) or not os.path.isfile(hp):
         return None
@@ -1758,8 +1729,6 @@ def _aur_elf_resolve_cmd(base_root, ei_class, e_machine, gp, host_arch=None):
 
 def _check_pkg_elfs(root, pkg, builds_path=None):
     """Verify ELF shared library resolution for a co-installed prepared package (local or AUR)."""
-    import struct
-    parse_desc_file = _stack().parse_desc_file
     root_real, host_root = os.path.realpath(root), os.environ.get("LOCACHY_ELF_CHECK_HOST_ROOT", "/")
     host_root_real, english, host_arch = os.path.realpath(host_root), dict(os.environ, LC_ALL="C"), os.uname().machine
     pkg_names = [pkg]
@@ -1908,7 +1877,7 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
                     if not entry.is_dir(follow_symlinks=False):
                         continue
                     desc = os.path.join(entry.path, "desc")
-                    fields = parse_desc_file(desc)
+                    fields = locachy_stack.parse_desc_file(desc)
                     if len(fields.get("NAME", ())) != 1 or not fields["NAME"][0]:
                         raise RuntimeError(f"invalid %NAME% in pacman record {desc}")
                     inst = fields["NAME"][0]
@@ -1954,9 +1923,6 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
     return 0
 
 
-_check_aur_elfs = _check_pkg_elfs
-
-
 def _cli(argv=None):
     parser = argparse.ArgumentParser(prog="locachy_transaction.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1967,6 +1933,7 @@ def _cli(argv=None):
                            func=lambda a: seal_build(a.run, a.plan, a.name, a.kind)),
         "cache-build": dict(args=(("run",), ("cache",), ("record",), ("names", {"nargs": "*"})),
                             func=lambda a: cache_build(a.run, a.cache, a.record, a.names)),
+        "build-slots": dict(args=(("workspace",),), func=lambda a: print(build_slots(a.workspace))),
         "build-batch": dict(args=(("build_tool",), ("plan",), ("digest",), ("workspace",)),
                             func=lambda a: build_batch(a.build_tool, a.plan, a.digest, a.workspace)),
         "build-inputs": dict(args=(("plan",), ("fields", {"nargs": "+"})),
@@ -1994,9 +1961,8 @@ def _cli(argv=None):
         "local-deps": dict(args=(("root",), ("names", {"nargs": "*"})),
                            func=lambda a: _local_deps(a.root, a.names)),
         "check-coinstall-deps": dict(args=(("root",),), func=lambda a: _check_coinstall_deps(a.root)),
-        "check-aur-elfs": dict(args=(("root",), ("pkg",), ("builds_json", {"nargs": "?", "default": None})),
-                               func=lambda a: _check_pkg_elfs(a.root, a.pkg, a.builds_json)),
-        "check-pkg-elfs": dict(args=(("root",), ("pkg",), ("builds_json", {"nargs": "?", "default": None})),
+        # The same check, for a local or an AUR package.
+        "check-pkg-elfs": dict(aliases=["check-aur-elfs"], args=(("root",), ("pkg",), ("builds_json", {"nargs": "?", "default": None})),
                                func=lambda a: _check_pkg_elfs(a.root, a.pkg, a.builds_json)),
     })
     args = parser.parse_args(argv)

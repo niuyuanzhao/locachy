@@ -2,6 +2,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -105,6 +106,20 @@ int base_read_attr(const char *root, const char *sub, const char *attr, char *ou
                 : snprintf(path, sizeof path, "%s/%s", root, attr);
     if (n < 0 || (size_t)n >= sizeof path) { out[0] = '\0'; errno = ENAMETOOLONG; return -1; }
     return read_first_line(path, out, size, 1) < 0 ? -1 : 0;
+}
+
+int base_dir_any_attr(const char *root, const char *attr)
+{
+    DIR *d = opendir(root);
+    if (!d) return 0;
+    int found = 0;
+    for (struct dirent *e; !found && (e = readdir(d)) != NULL;) {
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof path, "%s/%s/%s", root, e->d_name, attr);
+        found = e->d_name[0] != '.' && n > 0 && (size_t)n < sizeof path && access(path, R_OK) == 0;
+    }
+    closedir(d);
+    return found;
 }
 
 static int parse_decimal(const char *p, long long *out)

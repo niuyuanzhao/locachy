@@ -42,11 +42,8 @@ class AmbiguousProviderError(RuntimeError):
         ]
         parts = []
         for cap, spec, candidates, previous in self.ambiguous:
-            names = ", ".join(p["Name"] for p in candidates)
-            if previous:
-                parts.append(f"{spec} (recorded '{previous}' no longer satisfies it; candidates: {names})")
-            else:
-                parts.append(f"{spec} (candidates: {names})")
+            stale = f"recorded '{previous}' no longer satisfies it; " if previous else ""
+            parts.append(f"{spec} ({stale}candidates: {', '.join(p['Name'] for p in candidates)})")
         super().__init__("AUR provider choice needed for: " + "; ".join(parts))
 
 
@@ -80,14 +77,10 @@ def set_provider(capability, package, path=None):
 
 
 def format_provider_choices(ambiguous):
+    """AmbiguousProviderError.ambiguous as the choice and option lines clients read."""
     lines = []
-    for entry in ambiguous:
-        cap, spec, candidates = entry[0], entry[1], entry[2]
-        previous = entry[3] if len(entry) > 3 else ""
-        header = f"AUR provider to choose: {cap} {spec}"
-        if previous:
-            header += f" {previous}"
-        lines.append(header)
+    for cap, spec, candidates, previous in ambiguous:
+        lines.append(f"AUR provider to choose: {cap} {spec}" + (f" {previous}" if previous else ""))
         for pkg in candidates:
             desc = " ".join(str(pkg.get("Description") or "").split())[:160].replace("\t", " ")
             votes = int(pkg.get("NumVotes") or 0)
@@ -183,28 +176,24 @@ def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None,
             to_fetch.update(provides_cache[bare])
     for pkg in rpc_info(to_fetch, strict=False, net=net, get=get):
         info_by_name[pkg["Name"]] = pkg
-    fallback_fetch = set()
+    # An exact root its own package satisfies resolves to it; the providers of
+    # any other are looked up as a dependency's are (the second fetch adds only
+    # packages not known yet, so it never changes this choice).
+    resolved, missing, fallback_fetch = {}, [], set()
+    explicit_by_name = {p["Name"]: p for p in known_roots}
     for spec in spec_list:
         bare = dependency_name(spec)
         if bare not in root_bares or not upstream.NAME_RE.fullmatch(bare):
             continue
         pkg = info_by_name.get(bare)
         if pkg and dep_satisfied_by(spec, pkg["Name"], pkg.get("Version", ""), pkg.get("Provides", ())):
-            continue
-        if bare not in provides_cache:
+            resolved[spec] = pkg
+            explicit_by_name[pkg["Name"]] = pkg
+        elif bare not in provides_cache:
             provides_cache[bare] = rpc_provides(bare, net=net, get=get)
             fallback_fetch.update(n for n in provides_cache[bare] if n not in info_by_name)
     for pkg in rpc_info(fallback_fetch, strict=False, net=net, get=get):
         info_by_name[pkg["Name"]] = pkg
-    resolved, missing = {}, []
-    explicit_by_name = {p["Name"]: p for p in known_roots}
-    for spec in spec_list:
-        bare = dependency_name(spec)
-        if bare in root_bares:
-            pkg = info_by_name.get(bare)
-            if pkg and dep_satisfied_by(spec, pkg["Name"], pkg.get("Version", ""), pkg.get("Provides", ())):
-                resolved[spec] = pkg
-                explicit_by_name[pkg["Name"]] = pkg
     explicit_pool = list(explicit_by_name.values())
     ambiguous, seen_ambiguous = [], set()
     for spec in spec_list:
@@ -316,7 +305,7 @@ def resolve_deps(names, *, providers=None, view=(), include_roots=False, net=Non
     """Resolve transitive AUR dependencies of names in topological dependency-first order."""
     choices = read_providers() if providers is None else dict(providers)
     roots = {name: {name} for name in names}
-    exact_roots = set() if include_roots else set(names)
+    excluded = exact_roots = set() if include_roots else set(names)
     packages, _ = dependency_closure(
         roots,
         lambda dep: (dep, True) if not any(pacman_found(a, dep, view) for a in ("-T", "-Sp")) else None,
@@ -326,7 +315,6 @@ def resolve_deps(names, *, providers=None, view=(), include_roots=False, net=Non
         net=net,
         get=get,
     )
-    excluded = set() if include_roots else set(names)
     root_bases = set() if include_roots else {packages[n]["PackageBase"] for n in names if n in packages}
     nodes = {u for u in packages if u not in excluded and packages[u].get("PackageBase") not in root_bases}
     deps_of = {u: set() for u in nodes}
@@ -459,21 +447,17 @@ def patched(patch_dir, mode, names, *, providers=None):
 
 
 def _pop_providers_opt(args):
-    providers_path = None
-    rest = []
-    i = 0
-    while i < len(args):
-        if args[i] == "--providers":
-            if i + 1 >= len(args):
+    """(--providers PATH given before any --, the other arguments in order)."""
+    providers_path, rest, items = None, [], iter(args)
+    for arg in items:
+        if arg == "--":
+            rest += [arg, *items]
+        elif arg == "--providers":
+            providers_path = next(items, None)
+            if providers_path is None:
                 raise ValueError("--providers requires a path")
-            providers_path = args[i + 1]
-            i += 2
-        elif args[i] == "--":
-            rest.extend(args[i:])
-            break
         else:
-            rest.append(args[i])
-            i += 1
+            rest.append(arg)
     return providers_path, rest
 
 
@@ -518,12 +502,10 @@ if __name__ == "__main__":
         sys.stdout.write(format_provider_choices(err.ambiguous))
         sys.stdout.flush()
         for cap, spec, _candidates, previous in err.ambiguous:
-            if previous:
-                print(f"locachy-aur: recorded choice '{previous}' no longer satisfies {spec}; "
-                      f"record a choice with: locachy-build --set-provider {cap} PACKAGE", file=sys.stderr)
-            else:
-                print(f"locachy-aur: multiple AUR packages satisfy {spec}; "
-                      f"record a choice with: locachy-build --set-provider {cap} PACKAGE", file=sys.stderr)
+            why = (f"recorded choice '{previous}' no longer satisfies {spec}" if previous
+                   else f"multiple AUR packages satisfy {spec}")
+            print(f"locachy-aur: {why}; record a choice with: locachy-build --set-provider {cap} PACKAGE",
+                  file=sys.stderr)
         raise SystemExit(PROVIDERS_NEEDED)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise SystemExit(f"locachy-aur: {error}")

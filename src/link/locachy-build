@@ -28,7 +28,9 @@
 # in that root. Its root-owned build record follows the packages into the
 # cache; locachy-pkg uses it to notice recipe/patch and host-library changes.
 # locachy-build --prepare-batch DIR SHA256: build pinned candidates in
-# independent disposable roots, then test their exact outputs together.
+# independent disposable roots, then test their exact outputs together. Its
+# first stage, --prepare-base DIR, makes the pinned repository base once; the
+# root of every later stage is an overlay on that base's read-only view.
 # locachy-build --prepare DIR --local NAME: build and seal one pinned output;
 # --validate-prepared DIR installs all sealed outputs together in a disposable
 # target root and runs its installed-package smoke checks before any host
@@ -81,17 +83,18 @@ done
 
 bdir=/var/lib/locachy/builder
 home=$bdir/home    # the build user's logical home inside a build root
-home_source=$home
 run=$bdir/run      # this run's root (upper, work, the root itself, tmp, out)
+build_base=        # a batch's base stage run (upper, sealed manifests, root: its view)
 case ${LOCACHY_BUILD_STAGE:-} in
     ns|batch-worker)
         run=${LOCACHY_BUILD_RUN:-$run}
-        home_source=${LOCACHY_BUILD_HOME_SOURCE:-$home}
+        build_base=${LOCACHY_BUILD_BASE:-}
         ;;
 esac
 handover=$bdir/out # in the build root: what it made
 out=/var/cache/locachy-pkgs
 user=locachy-builder
+builder=(setpriv --reuid="$user" --regid="$user" --init-groups --reset-env) # becomes the build user
 recipes=/usr/local/src/locachy/pkgbuilds
 patches=/usr/local/src/locachy/aur-patches
 records=/var/lib/locachy/local-packages
@@ -99,8 +102,12 @@ prepare=${LOCACHY_BUILD_PREPARE:-}
 build_jobserver=${LOCACHY_BUILD_JOBSERVER:-}
 build_jobs=${LOCACHY_BUILD_JOBS:-}
 root_jobserver=/run/locachy-jobserver
+# What reaches the network goes through locachy-net when the host has it.
+net=()
+[ ! -e /run/netns/locachy-net ] || net=(ip netns exec locachy-net)
 validate=0
 regress=0
+base_only=0
 batch=0
 batch_hash=
 regression_hash=
@@ -115,12 +122,17 @@ as_builder() {
     if [ -n "$key_uid" ]; then
         # Enter as root before dropping the identity: the install target
         # may be below a root-only mountpoint. No ancestor needs opening.
-        (cd "$home" && setpriv --reuid="$key_uid" --regid="$key_gid" --clear-groups --reset-env \
-            env HOME=. GNUPGHOME=.gnupg "$@")
+        (cd "$home" && "${builder[@]}" env HOME=. GNUPGHOME=.gnupg "$@")
     else
-        setpriv --reuid="$user" --regid="$user" --init-groups --reset-env "$@"
+        "${builder[@]}" "$@"
     fi
 }
+need_builder() { # the build user and its home (make.sh makes them; --key-root's are checked there)
+    [ -n "$key_uid" ] || { getent passwd "$user" >/dev/null && [ -d "$home" ]; } ||
+        die "no build user $user with its home $home: make.sh makes them"
+}
+# The stages whose roots have no build user's home: they only install and test.
+no_home() { case ${1:-}:${2:-} in --validate-prepared:--regression|--prepare-base:*) ;; *) return 1 ;; esac; }
 
 # Only key lookup/trust may use an installation target's existing keyring.
 # Its account comes from that root, not an unrelated UID allocated by the
@@ -134,6 +146,7 @@ key_root() {
     read -r key_uid key_gid <<<"$identity"
     [[ "$key_uid" =~ ^[0-9]+$ && "$key_gid" =~ ^[0-9]+$ ]] && [ "$key_uid" != 0 ] && [ "$key_gid" != 0 ] ||
         die "no unprivileged build identity in $target"
+    builder=(setpriv --reuid="$key_uid" --regid="$key_gid" --clear-groups --reset-env)
     bdir=${target%/}/var/lib/locachy/builder
     home=$bdir/home
     providers_file=${target%/}/etc/locachy/aur-providers.conf
@@ -222,7 +235,21 @@ run_aur_capture() { # VAR MESSAGE CMD [ARGS...]
     printf -v "$_var" '%s' "$_out"
 }
 valid_name() { [[ "${1:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9@._+-]*$ ]]; }
-build_plan_values() { tx_run build-inputs "$@"; }
+missing_deps() { # SRCINFO: what its build installs (this machine's architecture's too) that is
+    # not installed: repo_deps (the repositories have them) and aur_deps (the others)
+    local deps missing dep
+    repo_deps=() aur_deps=()
+    mapfile -t deps < <(awk -v arch="$(uname -m)" '$1 == "depends" || $1 == "makedepends" || \
+        $1 == "checkdepends" || $1 == "depends_" arch || $1 == "makedepends_" arch || \
+        $1 == "checkdepends_" arch {print $3}' "$1" | sort -u)
+    [ "${#deps[@]}" -gt 0 ] || return 0
+    # pacman -T names the ones not installed, and then exits 127.
+    missing=$(pacman -T "${deps[@]}") || [ $? = 127 ] || return 1
+    while IFS= read -r dep; do
+        [ -n "$dep" ] || continue
+        if pacman -Sp "$dep" >/dev/null 2>&1; then repo_deps+=("$dep"); else aur_deps+=("$dep"); fi
+    done <<<"$missing"
+}
 reset_pikaur_home() {
     # pikaur's per-package build trees go too: a configured build directory
     # (meson, cmake) from an earlier build points at a source layout the
@@ -250,9 +277,8 @@ build_patched() { # NAME BASE INSTALL-AS-DEPS [PIKAUR-ARGS...]
     [ -f "$dir/PKGBUILD" ] || die "$pname: the AUR has no recipe $base"
     cp "$dir/PKGBUILD" "$dir/PKGBUILD.aur"
     sed -i -f "$patches/$pname.sed" "$dir/PKGBUILD"
-    if cmp -s "$dir/PKGBUILD" "$dir/PKGBUILD.aur"; then
+    ! cmp -s "$dir/PKGBUILD" "$dir/PKGBUILD.aur" ||
         die "$pname: $patches/$pname.sed no longer changes the AUR's PKGBUILD of $base: it changed, review it"
-    fi
     echo "== locachy-build: $pname: the AUR's $base with $pname.sed:"
     diff -u "$dir/PKGBUILD.aur" "$dir/PKGBUILD" || true
     chown -R "$user:$user" "$dir"
@@ -260,8 +286,7 @@ build_patched() { # NAME BASE INSTALL-AS-DEPS [PIKAUR-ARGS...]
     # pikaur checks the result against the installed packages and, under
     # --noconfirm, refuses one that replaces an installed package (conflicts=);
     # whether to replace is pacman -U --ask 4's, when the result is installed.
-    "$tool" -P -w --noedit --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" \
-        "${keyring[@]}" "$@" "$dir/PKGBUILD"
+    "$tool" -P -w --noedit --noconfirm "${builds_as[@]}" "$@" "$dir/PKGBUILD"
     if [ "$install_deps" = 1 ]; then
         for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
             case $f in *-debug-*) continue ;; esac
@@ -270,21 +295,14 @@ build_patched() { # NAME BASE INSTALL-AS-DEPS [PIKAUR-ARGS...]
     fi
 }
 
-prebuild_aur_deps() { # [PIKAUR-ARGS...] -- PKG...
-    local extra=() resolved_out dep to_build=()
-    while [ $# -gt 0 ] && [ "$1" != -- ]; do extra+=("$1"); shift; done
-    [ "${1:-}" = -- ] && shift
-    [ $# -gt 0 ] || return 0
-    run_aur_capture resolved_out "the AUR did not answer for the dependencies of: $*" aur_resolve_deps "$@"
-    while IFS= read -r dep; do
-        [ -n "$dep" ] || continue
-        pacman -T "$dep" >/dev/null 2>&1 && continue
-        to_build+=("$dep")
-    done <<<"$resolved_out"
-    for dep in "${to_build[@]}"; do
-        pacman -T "$dep" >/dev/null 2>&1 && continue
-        "$tool" -S --aur --noconfirm --asdeps --user-id "$uid" --group-id "$gid" --home-dir "$home" \
-            "${keyring[@]}" "${extra[@]}" "$dep"
+aur_install() { # [PIKAUR-ARGS...] -- PKG...: each PKG not installed yet, in order, built and installed by pikaur
+    local args=() pkg
+    while [ "$1" != -- ]; do args+=("$1"); shift; done
+    shift
+    for pkg in "$@"; do
+        [ -n "$pkg" ] || continue
+        pacman -T "$pkg" >/dev/null 2>&1 && continue
+        "$tool" -S --aur --noconfirm "${args[@]}" "${builds_as[@]}" "$pkg"
     done
 }
 
@@ -311,8 +329,8 @@ check_jobserver() {
     ') || die 'could not check makepkg jobserver configuration'
     [ "$flags_option" != disabled ] || defer_jobserver 'makepkg configuration disables MAKEFLAGS'
     # Only recipes whose reviewed upstream.json declares their build tool
-    # ("jobserver": "make" or "ninja") can use the pool. Neither GNU Make nor
-    # Ninja joins it if the recipe forces its own -j.
+    # ("jobserver": "make", "ninja" or "cargo") can use the pool. None of
+    # them joins it if the recipe forces its own -j.
     case "${LOCACHY_BUILD_JOBSERVER_KIND:-}" in
         make)
             features=$(as_builder /usr/bin/make --no-print-directory -f - <<'MAKE'
@@ -327,6 +345,14 @@ MAKE
             [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$(vercmp "$version" 1.13.0)" -ge 0 ] ||
                 defer_jobserver "target Ninja $version lacks supported FIFO jobserver (need 1.13 or newer)"
             ;;
+        cargo)
+            # Cargo takes its jobs from a FIFO jobserver since 1.69
+            # (rust-lang/cargo#11767, jobserver-rs#49).
+            version=$(as_builder /usr/bin/cargo --version) || defer_jobserver 'could not query target Cargo version'
+            version=${version#cargo } && version=${version%% *}
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$(vercmp "$version" 1.69.0)" -ge 0 ] ||
+                defer_jobserver "target Cargo $version lacks FIFO jobserver support (need 1.69 or newer)"
+            ;;
         *) defer_jobserver 'its upstream.json declares no shared jobserver build tool' ;;
     esac
 }
@@ -335,21 +361,21 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
     if [ "${1:-}" = --run ]; then
         shift
         cd "$home"
-        exec setpriv --reuid="$user" --regid="$user" --init-groups --reset-env "$@"
+        exec "${builder[@]}" "$@"
     fi
     uid=$(id -u "$user")
     gid=$(id -g "$user")
+    # pikaur runs as root and builds as the build user, in its home. One
+    # keyring checks every source signature: the build user's, which
+    # --trust-key keeps. pikaur run as root would take pacman's
+    # (/etc/pacman.d/gnupg, the packages' signers) unless told this one.
+    builds_as=(--user-id "$uid" --group-id "$gid" --home-dir "$home" --build-gpgdir "$home/.gnupg")
     tool=
-    # The newest file of package $1, built before or now (never reusing host cache during --prepare).
-    built() {
-        if [ -n "$prepare" ]; then
-            tx_run newest-built "$1" "${2:-$handover}"
-        else
-            tx_run newest-built "$1" "${2:-$handover}" "$out"
-        fi
-    }
+    # Where build_one finds a package built before or now (never reusing host cache during --prepare).
+    built=("$out")
+    [ -z "$prepare" ] || built=()
     build_one() { # PKG [DEST] [MAKEPKG-ARGS...]
-        local pkg=$1 dest=${2:-$handover} d f deps info repo_deps=() aur_deps=() src="$home/bootstrap/$1"
+        local pkg=$1 dest=${2:-$handover} d f info repo_deps aur_deps src="$home/bootstrap/$1"
         shift $(( $# >= 2 ? 2 : 1 ))
         echo "== locachy-build: $pkg ($(date +%T))"
         rm -rf "$src"
@@ -358,35 +384,27 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         info=$(as_builder bash -c "cd '$src' && makepkg --printsrcinfo")
         check_keys < <(awk -v name="$pkg" '$1 == "validpgpkeys" {print name, $3}' <<<"$info" | sort -u)
         keys_stop
-        deps=$(awk '$1 == "depends" || $1 == "makedepends" {print $3}' <<<"$info" | sed 's/[<>=].*//' | sort -u)
-        for d in $deps; do
-            pacman -T "$d" >/dev/null 2>&1 && continue
-            if pacman -Sp "$d" >/dev/null 2>&1; then
-                repo_deps+=("$d")
-            else
-                aur_deps+=("$d")
-            fi
-        done
-        if [ "${#repo_deps[@]}" -gt 0 ]; then
-            pacman --noconfirm -S --needed --asdeps "${repo_deps[@]}"
-        fi
+        # makepkg --nocheck below: what only its check() needs stays out.
+        missing_deps <(grep -v '^[[:space:]]*checkdepends' <<<"$info") || die "$pkg: cannot read what its build installs"
+        [ "${#repo_deps[@]}" -eq 0 ] || pacman --noconfirm -S --needed --asdeps "${repo_deps[@]}"
         for d in "${aur_deps[@]}"; do
-            [ -n "$(built "$d" "$dest")" ] || build_one "$d" "$dest" "$@"
-            f=$(built "$d" "$dest")
+            d=${d%%[<>=]*}
+            [ -n "$(tx_run newest-built "$d" "$dest" "${built[@]}")" ] || build_one "$d" "$dest" "$@"
+            f=$(tx_run newest-built "$d" "$dest" "${built[@]}")
             [ -n "$f" ] && pacman -U ${prepare:+--noscriptlet} --noconfirm --asdeps "$f"
         done
         as_builder env PKGDEST="$dest" bash -c 'cd "$1" && shift && exec makepkg -f --noconfirm --nocheck "$@"' bash "$src" "$@"
     }
-    probe_aur_tool() { # [--ensure [MAKEPKG-ARGS...]]
-        local t ensure=0 tool_out f
-        [ "${1:-}" != --ensure ] || { ensure=1; shift; }
+    probe_aur_tool() { # [--ensure [MAKEPKG-ARGS...]]: tool, a runnable pikaur (--ensure: made by makepkg if need be)
+        local t tool_out f
         t=$(command -v pikaur || true)
+        tool=
         if [ -n "$t" ] && as_builder "$t" --version >/dev/null 2>&1; then
             tool=$t
             return 0
         fi
-        tool=
-        [ "$ensure" = 1 ] || return 1
+        [ "${1:-}" = --ensure ] || return 1
+        shift
         tool_out="$home/bootstrap/tool-out"
         rm -rf "$tool_out"
         as_builder mkdir -p "$tool_out"
@@ -397,26 +415,19 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             [ ! -f "$f" ] || pacman -U --noscriptlet --noconfirm --asdeps "$f"
         done
         rm -rf "$tool_out"
-        t=$(command -v pikaur || true)
-        [ -n "$t" ] && as_builder "$t" --version >/dev/null 2>&1 || die "bootstrapped pikaur is still not runnable"
-        tool=$t
+        probe_aur_tool || die "bootstrapped pikaur is still not runnable"
     }
-    # One keyring checks every source signature: the build user's, which
-    # --trust-key keeps. pikaur run as root would take pacman's
-    # (/etc/pacman.d/gnupg, the packages' signers) unless told this one.
-    if [ "${1:-}:${2:-}" != --validate-prepared:--regression ]; then
-        keyring_open
-        trap keyring_close EXIT
-    fi
-    keyring=(--build-gpgdir "$home/.gnupg")
-    if [ -n "$prepare" ]; then
-        # Every candidate starts from the same repository target. Only this
+    no_home "$@" || { keyring_open; trap keyring_close EXIT; }
+    if [ -n "$prepare" ] && [ -z "${LOCACHY_BUILD_BASE_READY:-}" ]; then
+        # Every candidate starts from the same repository target. A batch makes
+        # it once (--prepare-base); its later stages start from that root, with
+        # its manifests (LOCACHY_BUILD_BASE_READY). Only this
         # disposable root temporarily lacks the old local and AUR packages to
         # rebuild; dependents stay installed and all exact replacements are
         # restored together before tests.
         base_started=$SECONDS
         echo "== locachy-build: preparing the pinned repository base"
-        plan_values=$(build_plan_values "$prepare/plan.json" names providers assume missing keep_roots) ||
+        plan_values=$(tx_run build-inputs "$prepare/plan.json" names providers assume missing keep_roots) ||
             die "cannot read the prepared package inputs"
         {
             local_names=() providers=() declared=() keep_roots=()
@@ -443,20 +454,12 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         fi
         [ "${#remove[@]}" -eq 0 ] || pacman -Rdd --noscriptlet --noconfirm "${remove[@]}"
         ignored=$(IFS=,; echo "${local_names[*]}")
+        # The outdated packages that own pacman's keyrings, upgraded first.
         keyring_files=(/usr/share/pacman/keyrings/*.gpg)
-        keyring_pkgs=()
-        if [ -e "${keyring_files[0]}" ]; then
-            outdated_pkgs=$(pacman -Quq --ignore "$ignored" 2>/dev/null || true)
-            if [ -n "$outdated_pkgs" ]; then
-                keyring_owners=$(pacman -Qoq "${keyring_files[@]}" 2>/dev/null | sort -u || true)
-                while IFS= read -r kpkg; do
-                    [ -n "$kpkg" ] || continue
-                    if grep -Fxq "$kpkg" <<<"$outdated_pkgs"; then
-                        keyring_pkgs+=("$kpkg")
-                    fi
-                done <<<"$keyring_owners"
-            fi
-        fi
+        outdated_pkgs= keyring_pkgs=()
+        [ ! -e "${keyring_files[0]}" ] || outdated_pkgs=$(pacman -Quq --ignore "$ignored" 2>/dev/null || true)
+        [ -z "$outdated_pkgs" ] || mapfile -t keyring_pkgs < <(pacman -Qoq "${keyring_files[@]}" 2>/dev/null |
+            sort -u | grep -Fxe "$outdated_pkgs")
         if [ "${#keyring_pkgs[@]}" -gt 0 ]; then
             echo "== locachy-build: upgrading keyring packages first: ${keyring_pkgs[*]}"
             pacman -S --needed --noconfirm "${assume[@]}" "${keyring_pkgs[@]}"
@@ -470,9 +473,8 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             [ ! -f "$keep_extra" ] || extra_args=(--keep-extra "$keep_extra")
             unmanaged_out=$(tx_run unmanaged-in-root / "$prepare/plan.json" "${extra_args[@]}") ||
                 die "cannot compute unmanaged packages in disposable root"
-            unmanaged=()
-            [ -z "$unmanaged_out" ] || mapfile -t unmanaged <<<"$unmanaged_out"
-            if [ "${#unmanaged[@]}" -gt 0 ]; then
+            if [ -n "$unmanaged_out" ]; then
+                mapfile -t unmanaged <<<"$unmanaged_out"
                 pruned_manifest=${LOCACHY_BUILD_PRUNED_MANIFEST:-$handover/pruned-unmanaged.txt}
                 echo "== locachy-build: pruning ${#unmanaged[@]} unmanaged package(s) from disposable base: ${unmanaged[*]}"
                 pacman -Q "${unmanaged[@]}" >"$pruned_manifest"
@@ -483,84 +485,54 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         pacman -Q >"${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}"
         echo "== locachy-build: pinned repository base ready ($((SECONDS - base_started)) s)"
     fi
-    [ "${1:-}" != --validate-prepared ] || exit 0
-    if [ "${1:-}" = --aur ]; then
-        [ -n "$prepare" ] || die "--aur requires --prepare"
-        name=${2:?AUR package name required}
-        # The local candidates of this batch and any earlier AUR dependencies
-        # were sealed before this AUR build. Installing them here lets the AUR
-        # package link the exact new libraries and avoids rebuilding a planned
-        # AUR dependency twice.
-        candidate_list=$(tx_run sealed-deps "$prepare/plan.json" "$name" \
-            "${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}") ||
-            die "cannot read sealed dependencies for $name"
-        candidates=()
-        [ -z "$candidate_list" ] || mapfile -t candidates <<<"$candidate_list"
-        if [ "${#candidates[@]}" -gt 0 ]; then
-            pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${candidates[@]}"
-        fi
-        # pikaur makes some of the build user's home as root: the user's again.
-        reset_pikaur_home
-        aur_makepkg_args=()
-        makepkg_cfg_args=()
-        if [ -n "$build_jobs" ]; then
-            config=/run/locachy-makepkg.conf
-            {
-                printf '%s\n' 'source_makepkg_config /etc/makepkg.conf'
-                printf 'export MAKEFLAGS=%q\n' "-j$build_jobs"
-                printf 'export CMAKE_BUILD_PARALLEL_LEVEL=%q\n' "$build_jobs"
-                printf 'export MESON_NUM_PROCESSES=%q\n' "$build_jobs"
-                printf 'export CARGO_BUILD_JOBS=%q\n' "$build_jobs"
-            } >"$config"
-            aur_makepkg_args=(--makepkg-config "$config")
-            makepkg_cfg_args=(--config "$config")
-            echo "== locachy-build: $name: prepared AUR build with $build_jobs job slot(s)"
-        fi
-        run_aur_capture keys "the AUR did not answer for: $name" aur_keys "$name"
-        check_keys <<<"$keys"
-        keys_stop
-        # Build any patched AUR dependencies first (installed into this disposable
-        # root only), then build the requested AUR package forced against the
-        # upgraded repository base (never reusing an old cached archive).
-        run_aur_capture deps "the AUR did not answer for the dependencies of: $name" aur_patched deps "$name"
-        pinned_patch=$(tx_run verify-aur-patch "$prepare/plan.json" "$name" "$patches/$name.sed")
-        run_aur_capture asked "the AUR did not answer for: $name" aur_patched asked "$name"
-        if [ -n "$pinned_patch" ] && [ -z "$asked" ]; then
-            die "$name: pinned AUR patch was not selected; check again"
-        fi
-        if ! probe_aur_tool; then
-            if [ -z "$deps" ] && [ -z "$asked" ]; then
-                build_started=$SECONDS
-                printf '== locachy-build: %s: aur build start %s\n' "$name" "$(date +%s.%N)"
-                build_one "$name" "$handover" "${makepkg_cfg_args[@]}"
-                printf '== locachy-build: %s: aur build end %s\n' "$name" "$(date +%s.%N)"
-                echo "== locachy-build: $name: prepared AUR build complete ($((SECONDS - build_started)) s)"
-                exit 0
-            fi
-            probe_aur_tool --ensure "${makepkg_cfg_args[@]}"
-        fi
-        while read -r dname dbase; do
-            [ -z "$dname" ] || [ "$dname" = "$name" ] || build_patched "$dname" "$dbase" 1 --rebuild "${aur_makepkg_args[@]}"
-        done <<<"$deps"
-        prebuild_aur_deps --rebuild "${aur_makepkg_args[@]}" -- "$name"
-        build_started=$SECONDS
-        printf '== locachy-build: %s: aur build start %s\n' "$name" "$(date +%s.%N)"
-        if [ -n "$asked" ]; then
-            while read -r aname abase; do
-                [ -z "$aname" ] || build_patched "$aname" "$abase" 0 --rebuild "${aur_makepkg_args[@]}"
-            done <<<"$asked"
-        else
-            "$tool" -Sw --aur --noconfirm --rebuild --user-id "$uid" --group-id "$gid" --home-dir "$home" \
-                "${keyring[@]}" "${aur_makepkg_args[@]}" "$name"
-        fi
-        printf '== locachy-build: %s: aur build end %s\n' "$name" "$(date +%s.%N)"
-        echo "== locachy-build: $name: prepared AUR build complete ($((SECONDS - build_started)) s)"
-        for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
-            case $f in *-debug-*) continue ;; esac
-            [ -f "$f" ] && cp -f "$f" "$handover/"
+    if [ "${1:-}" = --prepare-base ]; then
+        # The repository packages each local build installs (one transaction
+        # per recipe, as its worker's), downloaded now into the host's package
+        # cache. This stage writes it; the pooled workers only read it. The
+        # recipes are read at once (each makepkg takes a second to start);
+        # one transaction at a time downloads (it holds the database lock).
+        wanted=$(mktemp -d) readers=()
+        for recipe in /run/locachy-base-recipes/*/; do
+            [ -d "$recipe" ] || continue
+            list=${recipe%/} && list=$wanted/${list##*/}
+            (
+                src=$(mktemp -d)
+                cp -a -- "$recipe." "$src"
+                chown -hR "$user:$user" "$src"
+                # Only the build user sources a recipe, as in its build.
+                as_builder bash -c 'cd "$1" && makepkg --printsrcinfo' bash "$src" >"$src.srcinfo"
+                missing_deps "$src.srcinfo"
+                rm -rf "$src" "$src.srcinfo"
+                # Only what the repositories have is downloaded.
+                [ "${#repo_deps[@]}" -eq 0 ] || printf '%s\n' "${repo_deps[@]}" >"$list"
+            ) &
+            readers+=($!)
         done
-        exit 0
+        for job in "${readers[@]}"; do wait "$job" || die "cannot read what the pinned recipes install"; done
+        for list in "$wanted"/*; do
+            [ -s "$list" ] || continue
+            mapfile -t targets <"$list"
+            pacman -Sw --needed --noconfirm "${targets[@]}"
+        done
+        rm -rf "$wanted"
     fi
+    case ${1:-} in --validate-prepared|--prepare-base) exit 0 ;; esac
+    # makepkg's own configuration, then LINE...: --config skips loading the
+    # default/user configuration, so this one loads it first through
+    # makepkg's own helper and changes only what LINE... sets (no LINE:
+    # makepkg's own configuration as it is). Sets makepkg_cfg_args
+    # (makepkg's) and aur_makepkg_args (pikaur's).
+    makepkg_config() { # [LINE...]
+        local config=/run/locachy-makepkg.conf
+        makepkg_cfg_args=() aur_makepkg_args=()
+        [ $# -gt 0 ] || return 0
+        printf '%s\n' 'source_makepkg_config /etc/makepkg.conf' "$@" >"$config"
+        makepkg_cfg_args=(--config "$config") aur_makepkg_args=(--makepkg-config "$config")
+    }
+    # The make jobs of a build outside the batch's jobserver: the build pool's slots.
+    pool_jobs=()
+    [ -z "$build_jobs" ] || pool_jobs=("export MAKEFLAGS=-j$build_jobs" "export CMAKE_BUILD_PARALLEL_LEVEL=$build_jobs"
+        "export MESON_NUM_PROCESSES=$build_jobs" "export CARGO_BUILD_JOBS=$build_jobs")
     if [ "${1:-}" = --local ]; then
         name=${2:?local recipe name required}
         src="$home/local/$name"
@@ -572,23 +544,20 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         # in the isolated root. No host-side shell evaluation of recipes.
         # A metadata error is a build failure, not a scheduler status.
         as_builder bash -c 'cd "$1" && makepkg --printsrcinfo' bash "$src" > /run/locachy-local.srcinfo || exit 1
-        repo_deps=() aur_deps=()
-        while read -r dep; do
-            [ -n "$dep" ] || continue
-            pacman -T "$dep" >/dev/null 2>&1 && continue
-            if pacman -Sp "$dep" >/dev/null 2>&1; then
-                repo_deps+=("$dep")
-            else
-                aur_deps+=("$dep")
-            fi
-        done < <(awk -v arch="$(uname -m)" '$1 == "depends" || $1 == "makedepends" || $1 == "checkdepends" || \
-            $1 == "depends_" arch || $1 == "makedepends_" arch || $1 == "checkdepends_" arch {print $3}' \
-            /run/locachy-local.srcinfo | sort -u)
+        missing_deps /run/locachy-local.srcinfo || die "$name: cannot read what its build installs"
         if [ "${LOCACHY_BUILD_REPO_ONLY:-0}" = 1 ] && [ "${#aur_deps[@]}" -gt 0 ]; then
             printf 'locachy-build: %s: serial dependency resolution required: %s\n' "$name" "${aur_deps[*]}"
             exit 76
         fi
         if [ "${#repo_deps[@]}" -gt 0 ]; then
+            if [ "${LOCACHY_BUILD_REPO_ONLY:-0}" = 1 ]; then
+                # A pooled worker only reads the host's package cache: the
+                # batch's base stage downloaded what it installs.
+                uncached=$(pacman -Sp --needed --print-format '%n-%v %l' "${repo_deps[@]}" |
+                    awk '$2 !~ /^file:\/\// {print $1}') || die "$name: cannot look in the host's package cache"
+                [ -z "$uncached" ] || die "$name: not in the host's package cache, which only the base stage" \
+                    "downloads to: ${uncached//$'\n'/ }"
+            fi
             deps_started=$SECONDS
             echo "== locachy-build: $name: installing build dependencies in its disposable root"
             pacman -S --needed --noconfirm --asdeps "${repo_deps[@]}"
@@ -597,15 +566,8 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         if [ "${#aur_deps[@]}" -gt 0 ]; then
             run_aur_capture resolved_out "the AUR did not answer for: ${aur_deps[*]}" \
                 aur_resolve_deps --include-roots "${aur_deps[@]}"
-            resolved_aur=()
-            while IFS= read -r dep; do
-                [ -n "$dep" ] || continue
-                resolved_aur+=("$dep")
-            done <<<"$resolved_out"
-            [ "${#resolved_aur[@]}" -eq 0 ] || aur_deps=("${resolved_aur[@]}")
-        fi
-        # Every key this build checks with, before anything is built.
-        if [ "${#aur_deps[@]}" -gt 0 ]; then
+            [ -z "$resolved_out" ] || mapfile -t aur_deps <<<"$resolved_out"
+            # Every key this build checks with, before anything is built.
             run_aur_capture keys "the AUR did not answer for: ${aur_deps[*]}" aur_keys "${aur_deps[@]}"
             check_keys <<<"$keys"
         fi
@@ -613,44 +575,29 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         keys_stop
         if [ "${#aur_deps[@]}" -gt 0 ]; then
             probe_aur_tool --ensure
-            rm -rf "$home/.cache/pikaur/pkg"
-            mkdir -p "$home/.cache/pikaur"
-            find "$home" \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} +
-            for dep in "${aur_deps[@]}"; do
-                pacman -T "$dep" >/dev/null 2>&1 && continue
-                "$tool" -S --aur --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
-                    "$dep"
-            done
+            reset_pikaur_home
+            aur_install -- "${aur_deps[@]}"
             for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
                 [ ! -f "$f" ] || cp -f "$f" "$handover/"
             done
         fi
-        config_args=()
-        if [ -n "$build_jobserver" ] || [ -n "$build_jobs" ]; then
-            config=/run/locachy-makepkg.conf
-            # --config skips loading the default/user configuration. Load it
-            # first through makepkg's own helper so only job settings change.
-            printf '%s\n' 'source_makepkg_config /etc/makepkg.conf' >"$config"
-            if [ -n "$build_jobserver" ]; then
-                check_jobserver
-                # Each worker already has one implicit slot. Make and Ninja
-                # borrow any additional slots from the same FIFO. Tools that
-                # do not join it get only that one slot.
-                flags="-j --jobserver-auth=fifo:$root_jobserver"
-                printf '%s\n' 'export NINJA=/usr/bin/ninja' >>"$config"
-                echo "== locachy-build: $name: using the shared FIFO jobserver"
-            else
-                flags="-j$build_jobs"
-                echo "== locachy-build: $name: using the serial build path ($build_jobs Make jobs)"
-            fi
-            {
-                printf 'export MAKEFLAGS=%q\n' "$flags"
-                # These tools do not consume the GNU FIFO protocol; keep them
-                # single-threaded so they cannot multiply a worker's slots.
-                printf 'COMPRESSZST=(zstd -c --single-thread -)\n'
-                printf 'export MESON_NUM_PROCESSES=1 CARGO_BUILD_JOBS=1 CMAKE_BUILD_PARALLEL_LEVEL=1\n'
-            } >>"$config"
-            config_args=(--config "$config")
+        makepkg_cfg_args=()
+        if [ -n "$build_jobserver" ]; then
+            check_jobserver
+            # Each worker already has one implicit slot. Make, Ninja and
+            # Cargo borrow any additional slots from the same FIFO; the
+            # tools that do not join it stay single-threaded so they
+            # cannot multiply a worker's slots.
+            cargo_jobs='export CARGO_BUILD_JOBS=1'
+            [ "${LOCACHY_BUILD_JOBSERVER_KIND:-}" != cargo ] || cargo_jobs=
+            makepkg_config "export MAKEFLAGS='-j --jobserver-auth=fifo:$root_jobserver'" \
+                'export NINJA=/usr/bin/ninja' 'COMPRESSZST=(zstd -c --single-thread -)' \
+                'export MESON_NUM_PROCESSES=1 CMAKE_BUILD_PARALLEL_LEVEL=1' ${cargo_jobs:+"$cargo_jobs"}
+            echo "== locachy-build: $name: using the shared FIFO jobserver"
+        elif [ -n "$build_jobs" ]; then
+            # The serial path: every tool has the pool's slots.
+            makepkg_config "${pool_jobs[@]}"
+            echo "== locachy-build: $name: using the serial build path ($build_jobs job slots)"
         fi
         # makepkg verifies the source signatures against validpgpkeys with the
         # keys checked above (never --skippgpcheck). Do not turn a compile
@@ -658,7 +605,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         build_started=$SECONDS
         printf '== locachy-build: %s: makepkg start %s\n' "$name" "$(date +%s.%N)"
         as_builder env LANG=C.UTF-8 PKGDEST="$handover" \
-            bash -c 'cd "$1" || exit; shift; exec makepkg "$@" --force --noconfirm' bash "$src" "${config_args[@]}" || {
+            bash -c 'cd "$1" || exit; shift; exec makepkg "$@" --force --noconfirm' bash "$src" "${makepkg_cfg_args[@]}" || {
                 status=$?
                 if [ -n "$build_jobserver" ] && { [ "$status" = 3 ] || [ "$status" = 76 ]; }; then
                     exit 1 # These statuses are reserved for pre-makepkg checks.
@@ -669,7 +616,35 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         echo "== locachy-build: $name: makepkg complete ($((SECONDS - build_started)) s)"
         exit 0
     fi
-    if command -v pikaur >/dev/null 2>&1; then
+    # AUR packages: those asked for, or the one --aur seals for a pinned plan.
+    # Each AUR package LOCachy patches, asked for or needed by another, is
+    # built from the AUR's recipe with its sed script; pikaur builds the
+    # rest, and makepkg when pikaur is not installed yet (the first build,
+    # of pikaur itself) or is not runnable while no sed script is needed.
+    makepkg_config "${pool_jobs[@]}"
+    rebuild=() install_asked=1 pinned_patch= use_pikaur=0
+    [ -z "${LOCACHY_BUILD_REBUILD:-}" ] || rebuild=(--rebuild)
+    if [ "${1:-}" = --aur ]; then
+        [ -n "$prepare" ] || die "--aur requires --prepare"
+        set -- "${2:?AUR package name required}"
+        # Forced against the upgraded repository base (never reusing an old
+        # cached archive), and only built: nothing in this root needs it.
+        rebuild=(--rebuild) install_asked=0
+        # The local candidates of this batch and any earlier AUR dependencies
+        # were sealed before this AUR build. Installing them here lets the AUR
+        # package link the exact new libraries and avoids rebuilding a planned
+        # AUR dependency twice.
+        candidate_list=$(tx_run sealed-deps "$prepare/plan.json" "$1" \
+            "${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}") ||
+            die "cannot read sealed dependencies for $1"
+        candidates=()
+        [ -z "$candidate_list" ] || mapfile -t candidates <<<"$candidate_list"
+        [ "${#candidates[@]}" -eq 0 ] ||
+            pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${candidates[@]}"
+        pinned_patch=$(tx_run verify-aur-patch "$prepare/plan.json" "$1" "$patches/$1.sed")
+        [ -z "$build_jobs" ] || echo "== locachy-build: $1: prepared AUR build with $build_jobs job slot(s)"
+    fi
+    if [ -n "$prepare" ] || command -v pikaur >/dev/null 2>&1; then
         # pikaur makes some of the build user's home as root: the user's again.
         reset_pikaur_home
         run_aur_capture keys "the AUR did not answer for: $*" aur_keys "$@"
@@ -677,48 +652,76 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         keys_stop
         run_aur_capture asked "the AUR did not answer for: $*" aur_patched asked "$@"
         run_aur_capture deps "the AUR did not answer for the dependencies of: $*" aur_patched deps "$@"
+        [ -z "$pinned_patch" ] || [ -n "$asked" ] || die "$1: pinned AUR patch was not selected; check again"
         if probe_aur_tool || [ -n "$asked" ] || [ -n "$deps" ]; then
-            [ -n "$tool" ] || probe_aur_tool --ensure
-            rest=()
-            for name in "$@"; do
-                case $'\n'"$asked"$'\n' in
-                    *$'\n'"$name "*) ;;
-                    *) rest+=("$name") ;;
-                esac
-            done
-            while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$deps"
-            prebuild_aur_deps ${LOCACHY_BUILD_REBUILD:+--rebuild} -- "$@"
-            while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$asked"
-            if [ "${#rest[@]}" -gt 0 ]; then
-                "$tool" -Sw --aur --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
-                    ${LOCACHY_BUILD_REBUILD:+--rebuild} "${rest[@]}"
-            fi
-            cp -f "$home"/.cache/pikaur/pkg/*.pkg.tar.zst "$handover"/
-            exit 0
+            [ -n "$tool" ] || probe_aur_tool --ensure "${makepkg_cfg_args[@]}"
+            use_pikaur=1
+            # The patched AUR dependencies first, then the others, in order:
+            # all installed into this disposable root only.
+            while read -r name base; do
+                [ -z "$name" ] || build_patched "$name" "$base" 1 "${rebuild[@]}" "${aur_makepkg_args[@]}"
+            done <<<"$deps"
+            run_aur_capture resolved_out "the AUR did not answer for the dependencies of: $*" aur_resolve_deps "$@"
+            mapfile -t resolved <<<"$resolved_out"
+            aur_install --asdeps "${rebuild[@]}" "${aur_makepkg_args[@]}" -- "${resolved[@]}"
+        else
+            echo "== locachy-build: pikaur is not runnable; building with makepkg" >&2
         fi
-        echo "== locachy-build: pikaur is not runnable; building with makepkg" >&2
     fi
-    for pkg in "$@"; do
-        build_one "$pkg"
-    done
+    build_started=$SECONDS
+    printf '== locachy-build: %s: aur build start %s\n' "$*" "$(date +%s.%N)"
+    if [ "$use_pikaur" = 1 ]; then
+        rest=()
+        for name in "$@"; do
+            case $'\n'"$asked"$'\n' in
+                *$'\n'"$name "*) ;;
+                *) rest+=("$name") ;;
+            esac
+        done
+        while read -r name base; do
+            [ -z "$name" ] || build_patched "$name" "$base" "$install_asked" "${rebuild[@]}" "${aur_makepkg_args[@]}"
+        done <<<"$asked"
+        [ "${#rest[@]}" -eq 0 ] ||
+            "$tool" -Sw --aur --noconfirm "${builds_as[@]}" "${rebuild[@]}" "${aur_makepkg_args[@]}" "${rest[@]}"
+        cp -f "$home"/.cache/pikaur/pkg/*.pkg.tar.zst "$handover"/
+    else
+        for pkg in "$@"; do
+            build_one "$pkg" "$handover" "${makepkg_cfg_args[@]}"
+        done
+    fi
+    printf '== locachy-build: %s: aur build end %s\n' "$*" "$(date +%s.%N)"
+    echo "== locachy-build: $*: AUR build complete ($((SECONDS - build_started)) s)"
     exit 0
 fi
 
-mount_build_overlay() {
+mount_build_overlay() { # LOWER DIR [OPTION]: DIR/root, writing to DIR/upper
     # userxattr lets mapped root create overlay whiteouts without trusted.*
-    mount -t overlay overlay -o "lowerdir=$1,upperdir=$2/upper,workdir=$2/work,userxattr" "$2/root"
-}
-
-new_build_run() {
-    mkdir -p "$run/upper" "$run/work" "$run/root" "$run/sealed"
-    chmod 0700 "$run/sealed"
-    install -d -m 1777 "$run/tmp"
-    install -d -m 0755 -o "$user" -g "$user" "$run/out"
+    mount -t overlay overlay -o "${3:+$3,}lowerdir=$1,upperdir=$2/upper,workdir=$2/work,userxattr" "$2/root"
 }
 
 if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
     root=$run/root
-    mount_build_overlay / "$run"
+    bind_in() { # SOURCE DIR [OPTION...]: SOURCE on DIR of the build root (made first)
+        mkdir -p "$root$2"
+        mount --bind "${@:3}" "$1" "$root$2"
+    }
+    # A build root is a disposable copy of the host, not the installation: the
+    # host's own hooks (etc/pacman.d/hooks: the transaction guard, the boot
+    # image, the rebuild) never run in it. A prepared root is for compilation
+    # and contracts: the packages' hooks must not rebuild boot files there either.
+    hide_hooks() {
+        local hooks
+        for hooks in etc/pacman.d/hooks ${prepare:+usr/share/libalpm/hooks}; do
+            mkdir -p "$root/$hooks"
+            mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs "$root/$hooks"
+        done
+    }
+    # A batch's later stages: on its base's read-only view (an overlay of /).
+    # Not lowerdir=BASE/upper:/, which overlayfs refuses as overlapping layers
+    # (BASE/upper is below /).
+    lower=/
+    [ -z "$build_base" ] || lower=$build_base/root
+    mount_build_overlay "$lower" "$run"
     # Its own /proc, /sys (read-only), /run and /tmp; of /dev, what builds use.
     mount -t proc proc "$root/proc" -o nosuid,noexec,nodev
     # A fresh sysfs mount is refused in a mapped user namespace. Clone the
@@ -735,28 +738,18 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
         [[ -p "$root$root_jobserver" && "$build_jobserver" -ef "$root$root_jobserver" ]] ||
             die "mount did not expose the coordinator's FIFO"
     fi
-    if [ "${1:-}" = --local ]; then
-        mkdir -p "$root/run/locachy-recipe"
-        mount --bind -o ro "$run/recipe" "$root/run/locachy-recipe"
-    fi
+    case ${1:-} in
+        --local) bind_in "$run/recipe" /run/locachy-recipe -o ro ;;
+        --prepare-base) bind_in "$run/recipes" /run/locachy-base-recipes -o ro ;;
+    esac
     if [ -n "$prepare" ]; then
-        mkdir -p "$root/run/locachy-update"
-        mount --bind -o ro "$prepare" "$root/run/locachy-update"
+        bind_in "$prepare" /run/locachy-update -o ro
         rm -rf "$root/var/lib/pacman/sync"
         mkdir -p "$root/var/lib/pacman/sync"
         cp -a "$prepare/sync/." "$root/var/lib/pacman/sync/"
         cp "$prepare/pacman.conf" "$root/etc/pacman.conf"
     fi
-    # A build root is a disposable copy of the host, not the installation: the
-    # host's own hooks (etc/pacman.d/hooks: the transaction guard, the boot
-    # image, the rebuild) never run in it. A prepared root is for compilation
-    # and contracts: the packages' hooks must not rebuild boot files there either.
-    hookdirs=(etc/pacman.d/hooks)
-    [ -z "$prepare" ] || hookdirs+=(usr/share/libalpm/hooks)
-    for hooks in "${hookdirs[@]}"; do
-        mkdir -p "$root/$hooks"
-        mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs "$root/$hooks"
-    done
+    hide_hooks
     mount --bind "$run/tmp" "$root/tmp"
     locachy_mount_dev --full "$root"
     # The host's own state out of sight; then the build user's home, the
@@ -765,23 +758,29 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
     [ ! -d "$root/var/log/locachy" ] || mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$root/var/log/locachy"
     mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$root/home"
     mount -t tmpfs -o mode=0700,nosuid,nodev hidden "$root/root" # root's home, for pikaur run as root
-    mkdir -p "$root$home" "$root$handover"
-    if [ "${1:-}:${2:-}" != --validate-prepared:--regression ]; then
-        mount --bind "$home_source" "$root$home"
+    mkdir -p "$root$home"
+    if ! no_home "$@"; then
+        home_source=$home
+        if [ -n "${LOCACHY_BUILD_PRIVATE_HOME:-}" ]; then
+            # Concurrent workers: the persistent home as the lower layer of
+            # a writable home of their own (its caches and approved keys,
+            # not copied). Nothing writes it while they run.
+            mount_build_overlay "$home" "$run/home"
+            home_source=$run/home/root
+        fi
+        bind_in "$home_source" "$home"
     fi
-    mount --bind "$run/out" "$root$handover"
-    mkdir -p "$root$out"
-    mount --bind -o ro "$out" "$root$out"
-    if [ -n "${LOCACHY_BUILD_PRIVATE_HOME:-}" ] || [ "${2:-}" = --regression ]; then
-        # Concurrent workers and developer checks see the host package
-        # cache as read-only. Pacman's first cache is private to this run.
-        mkdir -p "$root/run/locachy-pacman-cache"
-        mount --bind -o ro /var/cache/pacman/pkg "$root/run/locachy-pacman-cache"
-        mount --bind "$run/cache" "$root/var/cache/pacman/pkg"
-        sed -i '/^\[options\][[:space:]]*$/a CacheDir = /var/cache/pacman/pkg\nCacheDir = /run/locachy-pacman-cache' "$root/etc/pacman.conf"
-    else
-        mount --bind /var/cache/pacman/pkg "$root/var/cache/pacman/pkg"
-    fi
+    bind_in "$run/out" "$handover"
+    bind_in "$out" "$out" -o ro
+    # The host's package cache (its pacman.conf's CacheDir) is the one place
+    # packages are downloaded to. Pooled workers run at once and only read it:
+    # their batch's base stage downloaded what they install.
+    caches=$(pacman-conf --config "$root/etc/pacman.conf" CacheDir) || die "cannot read the package cache directory"
+    cache_mode=()
+    [ "${LOCACHY_BUILD_REPO_ONLY:-0}" != 1 ] || cache_mode=(-o ro)
+    while IFS= read -r cache && [ -n "$cache" ]; do
+        bind_in "${cache%/}" "${cache%/}" "${cache_mode[@]}"
+    done <<<"$caches"
     if [ -e /run/netns/locachy-net ] && [ -f /etc/netns/locachy-net/resolv.conf ]; then
         resolv_src=/etc/netns/locachy-net/resolv.conf
     elif [ -r /run/systemd/resolve/resolv.conf ] &&
@@ -804,25 +803,22 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
         ${build_jobs:+LOCACHY_BUILD_JOBS=$build_jobs}
         ${LOCACHY_BUILD_JOBSERVER_KIND:+LOCACHY_BUILD_JOBSERVER_KIND=$LOCACHY_BUILD_JOBSERVER_KIND}
         LOCACHY_BUILD_REPO_ONLY="${LOCACHY_BUILD_REPO_ONLY:-0}")
-    net=()
-    [ ! -e /run/netns/locachy-net ] || net=(ip netns exec locachy-net)
-    base_manifest=$run/out/target-base-packages.txt
-    pruned_manifest=$run/out/pruned-unmanaged.txt
-    if [ -n "${LOCACHY_BUILD_PRIVATE_HOME:-}" ] || [ "${1:-}" = --aur ]; then
-        mkdir -m 0700 "$root/run/locachy-build-proof"
-        mount --bind "$run/sealed" "$root/run/locachy-build-proof"
+    base_manifest=$run/sealed/target-base-packages.txt
+    pruned_manifest=$run/sealed/pruned-unmanaged.txt
+    if [ -n "$prepare" ]; then
+        # The base's manifests are root's (the build user owns the hand-over).
+        # A stage on a batch's shared base has that base's copies already.
+        bind_in "$run/sealed" /run/locachy-build-proof
         env+=(LOCACHY_BUILD_BASE_MANIFEST=/run/locachy-build-proof/target-base-packages.txt
-              LOCACHY_BUILD_PRUNED_MANIFEST=/run/locachy-build-proof/pruned-unmanaged.txt)
-        base_manifest=$run/sealed/target-base-packages.txt
-        pruned_manifest=$run/sealed/pruned-unmanaged.txt
-    elif [ -n "$prepare" ]; then
-        env+=(LOCACHY_BUILD_PRUNED_MANIFEST="$handover/pruned-unmanaged.txt")
+              LOCACHY_BUILD_PRUNED_MANIFEST=/run/locachy-build-proof/pruned-unmanaged.txt
+              ${build_base:+LOCACHY_BUILD_BASE_READY=1})
     fi
     # A build cannot leave descendants running to rewrite its hand-over.
     # This also keeps package scripts away from the host process tree.
     "${net[@]}" unshare --pid --fork --kill-child --mount-proc="$root/proc" \
         setpriv --bounding-set=-mknod,-sys_rawio,-sys_module,-sys_boot -- \
         chroot "$root" "${env[@]}" /usr/local/bin/locachy-build "$@"
+    [ "${1:-}" != --prepare-base ] || exit 0
     if [ -n "$prepare" ]; then
         install -d -m 0700 -o root -g root "$run/sealed"
         if [ "${1:-}" = --local ] || [ "${1:-}" = --aur ]; then
@@ -832,12 +828,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
             # All unprivileged builds have ended. Copy their sealed exact
             # outputs, checking bytes and the common repository base first.
             tx_run stage-validation "$prepare" "$run" "$base_manifest"
-            mkdir -p "$root/run/locachy-sealed"
-            mount --bind -o ro "$run/sealed" "$root/run/locachy-sealed"
-            for hooks in usr/share/libalpm/hooks etc/pacman.d/hooks; do
-                mkdir -p "$root/$hooks"
-                mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs "$root/$hooks"
-            done
+            bind_in "$run/sealed" /run/locachy-sealed -o ro
+            # Fresh, empty hook directories: the build stage's packages may
+            # have put their hooks in the first ones.
+            hide_hooks
             mapfile -t artifacts <"$run/sealed/artifacts.list"
             [ "${#artifacts[@]}" -gt 0 ] || die "no prepared artifacts"
             "${net[@]}" unshare --pid --fork --kill-child --mount-proc="$root/proc" \
@@ -845,9 +839,8 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
                 pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${artifacts[@]}"
             post_unmanaged_out=$(tx_run unmanaged-in-root "$root" "$prepare/plan.json") ||
                 die "cannot compute post-install unmanaged packages in target root"
-            post_unmanaged=()
-            [ -z "$post_unmanaged_out" ] || mapfile -t post_unmanaged <<<"$post_unmanaged_out"
-            if [ "${#post_unmanaged[@]}" -gt 0 ]; then
+            if [ -n "$post_unmanaged_out" ]; then
+                mapfile -t post_unmanaged <<<"$post_unmanaged_out"
                 echo "== locachy-build: pruning ${#post_unmanaged[@]} remaining unmanaged package(s) in target root: ${post_unmanaged[*]}"
                 {
                     [ ! -f "$pruned_manifest" ] || cat "$pruned_manifest"
@@ -855,11 +848,11 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
                 } | LC_ALL=C sort -u >"$run/out/pruned-unmanaged.txt.new"
                 mv -f "$run/out/pruned-unmanaged.txt.new" "$run/out/pruned-unmanaged.txt"
                 chroot "$root" pacman -Rdd --noscriptlet --noconfirm "${post_unmanaged[@]}"
-            elif [ -f "$pruned_manifest" ] && [ "$pruned_manifest" != "$run/out/pruned-unmanaged.txt" ]; then
+            elif [ -f "$pruned_manifest" ]; then
                 cp -f "$pruned_manifest" "$run/out/pruned-unmanaged.txt"
             fi
             chroot "$root" pacman -Q >"$run/out/target-packages.txt"
-            plan_values=$(build_plan_values "$prepare/plan.json" test_source recipes aur) ||
+            plan_values=$(tx_run build-inputs "$prepare/plan.json" test_source recipes aur) ||
                 die "cannot read the prepared gate inputs"
             {
                 IFS= read -r test_source
@@ -875,12 +868,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
             if [ "${2:-}" = --regression ]; then
                 gate_mode=(--regression) gate_label='developer regression' gate_timeout=600
             fi
-            python3 -IB "$tx_helper" check-coinstall-deps "$root" ||
-                die "co-installed target packages have unsatisfied dependencies"
+            tx_run check-coinstall-deps "$root" || die "co-installed target packages have unsatisfied dependencies"
             chroot "$root" ldconfig -X >/dev/null ||
                 die "cannot refresh the ld.so cache of the target root"
             for name in "${names[@]}"; do
-                [ -n "$name" ] || continue
                 mkdir -p "$run/gate/$name"
                 gate_started=$SECONDS
                 echo "== locachy-build: $name: running $gate_label against all installed candidates"
@@ -892,28 +883,23 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
                     tail -n 50 "$run/gate/$name/runner.log"
                     exit 1
                 fi
-                if ! python3 -IB "$tx_helper" check-pkg-elfs "$root" "$name" "$run/sealed/builds.json" \
-                    >>"$run/gate/$name/runner.log" 2>&1; then
+                if ! tx_run check-pkg-elfs "$root" "$name" "$run/sealed/builds.json" >>"$run/gate/$name/runner.log" 2>&1; then
                     tail -n 50 "$run/gate/$name/runner.log" >&2
                     die "$name: prepared local package has unresolved ELF shared libraries in target root"
                 fi
             done
-            if [ "${#aur_names[@]}" -gt 0 ]; then
-                for name in "${aur_names[@]}"; do
-                    [ -n "$name" ] || continue
-                    mkdir -p "$run/gate/$name"
-                    chroot "$root" pacman -Qi "$name" >"$run/gate/$name/runner.log" 2>&1 ||
-                        die "$name: prepared AUR package is not installed in target root"
-                    if ! python3 -IB "$tx_helper" check-aur-elfs "$root" "$name" "$run/sealed/builds.json" \
-                        >>"$run/gate/$name/runner.log" 2>&1; then
-                        tail -n 50 "$run/gate/$name/runner.log" >&2
-                        die "$name: prepared AUR package has unresolved ELF shared libraries in target root"
-                    fi
-                    python3 -IB -c 'import json,sys; open(sys.argv[2],"w",encoding="utf-8").write(json.dumps({"name":sys.argv[1],"id":"aur-coinstall-smoke-v1","passed":True},sort_keys=True)+"\n")' \
-                        "$name" "$run/gate/$name/gate.json"
-                    echo "== locachy-build: $name: AUR co-install dependency and ELF check passed"
-                done
-            fi
+            for name in "${aur_names[@]}"; do
+                mkdir -p "$run/gate/$name"
+                chroot "$root" pacman -Qi "$name" >"$run/gate/$name/runner.log" 2>&1 ||
+                    die "$name: prepared AUR package is not installed in target root"
+                if ! tx_run check-aur-elfs "$root" "$name" "$run/sealed/builds.json" >>"$run/gate/$name/runner.log" 2>&1; then
+                    tail -n 50 "$run/gate/$name/runner.log" >&2
+                    die "$name: prepared AUR package has unresolved ELF shared libraries in target root"
+                fi
+                python3 -IB -c 'import json,sys; open(sys.argv[2],"w",encoding="utf-8").write(json.dumps({"name":sys.argv[1],"id":"aur-coinstall-smoke-v1","passed":True},sort_keys=True)+"\n")' \
+                    "$name" "$run/gate/$name/gate.json"
+                echo "== locachy-build: $name: AUR co-install dependency and ELF check passed"
+            done
             chroot "$root" pacman -Q >"$run/out/target-after-tests.txt"
             cmp -s "$run/out/target-packages.txt" "$run/out/target-after-tests.txt" || die "contracts changed the tested package set"
         fi
@@ -931,22 +917,19 @@ if [ "${1:-}" = --providers ]; then
     exec python3 -I "$aur_helper" providers
 fi
 
-if [ "${1:-}" = --set-provider ]; then
-    [ $# -eq 3 ] || die "--set-provider takes CAPABILITY PACKAGE"
+if [ "${1:-}" = --set-provider ] || [ "${1:-}" = --clear-provider ]; then
+    # The AUR package recorded for a capability several of them provide, or none.
+    [ "$1:$#" = --set-provider:3 ] || [ "$1:$#" = --clear-provider:2 ] ||
+        die "--set-provider takes CAPABILITY PACKAGE, --clear-provider CAPABILITY"
     [ "$(id -u)" = 0 ] || die "root required"
     valid_name "$2" || die "not a capability name: $2"
-    valid_name "$3" || die "not a package name: $3"
-    python3 -I "$aur_helper" set-provider "$2" "$3"
-    echo "locachy-build: recorded AUR provider: $2 -> $3"
-    exit 0
-fi
-
-if [ "${1:-}" = --clear-provider ]; then
-    [ $# -eq 2 ] || die "--clear-provider takes CAPABILITY"
-    [ "$(id -u)" = 0 ] || die "root required"
-    valid_name "$2" || die "not a capability name: $2"
-    python3 -I "$aur_helper" clear-provider "$2"
-    echo "locachy-build: cleared AUR provider: $2"
+    [ $# -eq 2 ] || valid_name "$3" || die "not a package name: $3"
+    python3 -I "$aur_helper" "${1#--}" "${@:2}"
+    if [ $# -eq 3 ]; then
+        echo "locachy-build: recorded AUR provider: $2 -> $3"
+    else
+        echo "locachy-build: cleared AUR provider: $2"
+    fi
     exit 0
 fi
 
@@ -965,17 +948,14 @@ if [ "${1:-}" = --check-keys ]; then
     fi
     [ $# -gt 0 ] || die "--check-keys takes AUR package names"
     for name in "$@"; do
-        [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9@._+-]*$ ]] || die "not a package name: $name"
+        valid_name "$name" || die "not a package name: $name"
     done
-    if [ -z "$key_uid" ]; then
-        getent passwd "$user" >/dev/null && [ -d "$home" ] || die "no build user $user with its home $home: make.sh makes them"
-        aur_runner=(setpriv --reuid="$user" --regid="$user" --init-groups --reset-env)
-    else
-        aur_runner=(setpriv --reuid="$key_uid" --regid="$key_gid" --clear-groups --reset-env)
-    fi
+    failed="the AUR did not answer for: $*"
+    [ ${#lookup[@]} -eq 0 ] || failed="source-key preflight lookup failed"
+    need_builder
     # The AUR's answers are read by the build user, in locachy-net when it is
     # there, as a build reads them; its keyring is only looked in.
-    [ ! -e /run/netns/locachy-net ] || aur_runner=(ip netns exec locachy-net "${aur_runner[@]}")
+    aur_runner=("${net[@]}" "${builder[@]}")
     exec {lock}>"$bdir/lock"
     flock -n "$lock" || { echo "locachy-build: waiting for the build that runs now" >&2; flock -x "$lock"; }
     handover=$(mktemp -d -t locachy-check-keys.XXXXXX)
@@ -994,17 +974,7 @@ if [ "${1:-}" = --check-keys ]; then
     fi
     keyring_open
     trap 'keyring_close; rm -rf "$handover"' EXIT
-    rc=0
-    keys=$(aur_keys "${lookup[@]}" "${providers_opt[@]}" "$@") || rc=$?
-    if [ "$rc" -eq 4 ]; then
-        printf '%s\n' "$keys"
-        exit 4
-    fi
-    if [ ${#lookup[@]} -gt 0 ]; then
-        [ "$rc" -eq 0 ] || die "source-key preflight lookup failed"
-    else
-        [ "$rc" -eq 0 ] || die "the AUR did not answer for: $*"
-    fi
+    run_aur_capture keys "$failed" aur_keys "${lookup[@]}" "${providers_opt[@]}" "$@"
     check_keys <<<"$keys"
     if [ "$untrusted" = 0 ]; then
         rm -f "$bdir/untrusted-keys" # what the last one stopped for: none now
@@ -1025,17 +995,10 @@ if [ "${1:-}" = --trust-key ]; then
         shift 2
     fi
     [ $# -gt 0 ] || die "--trust-key takes full fingerprints"
-    if [ -z "$key_uid" ]; then
-        getent passwd "$user" >/dev/null && [ -d "$home" ] || die "no build user $user with its home $home: make.sh makes them"
-    fi
+    need_builder
     for key in "$@"; do
         [[ "$key" =~ ^[[:xdigit:]]{40}$ || "$key" =~ ^[[:xdigit:]]{64}$ ]] || die "not a full fingerprint: $key"
     done
-    as_user() {
-        as_builder "$@"
-    }
-    net=()
-    [ ! -e /run/netns/locachy-net ] || net=(ip netns exec locachy-net)
     # The build user's keyring is this run's alone, as a build's.
     exec {lock}>"$bdir/lock"
     flock -n "$lock" || { echo "locachy-build: waiting for the build that runs now"; flock -x "$lock"; }
@@ -1050,7 +1013,7 @@ if [ "${1:-}" = --trust-key ]; then
     for key in "$@"; do
         key=${key^^}
         known=
-        ! as_user gpg --batch --list-keys "$key" >/dev/null 2>&1 || known=1
+        ! as_builder gpg --batch --list-keys "$key" >/dev/null 2>&1 || known=1
         from=
         for server in hkps://keys.openpgp.org hkps://keyserver.ubuntu.com; do
             if "${net[@]}" timeout 60 gpg --homedir "$keyring" --batch --keyserver "$server" --recv-keys "$key" \
@@ -1058,42 +1021,37 @@ if [ "${1:-}" = --trust-key ]; then
                 from="${from:+$from, }${server#hkps://}"
             fi
         done
-        if [ -z "$from" ] && [ -n "$known" ]; then
-            echo "$key: trusted already (no keyserver gave a newer copy)"
-            [ ! -f "$bdir/untrusted-keys" ] || sed -i "/ $key\$/d" "$bdir/untrusted-keys"
-            continue
-        fi
-        if [ -z "$from" ]; then
+        if [ -z "$from" ] && [ -z "$known" ]; then
             echo "$key: no keyserver gave it (keys.openpgp.org, keyserver.ubuntu.com)"
             status=1
             continue
-        fi
-        if ! gpg --homedir "$keyring" --batch --with-colons --fingerprint "$key" | awk -F: '$1 == "fpr" {print $10}' |
+        elif [ -z "$from" ]; then
+            echo "$key: trusted already (no keyserver gave a newer copy)"
+        elif ! gpg --homedir "$keyring" --batch --with-colons --fingerprint "$key" | awk -F: '$1 == "fpr" {print $10}' |
             grep -qx "$key"; then
             echo "$key: $from gave another key; not trusted"
             status=1
             continue
-        fi
-        if [ -n "$known" ]; then
+        elif [ -n "$known" ]; then
             # The same key, newer: its own signatures bind what is new.
-            gpg --homedir "$keyring" --batch --export "$key" | as_user gpg --batch --quiet --import
+            gpg --homedir "$keyring" --batch --export "$key" | as_builder gpg --batch --quiet --import
             echo "$key: trusted already; brought up to date from $from"
-            [ ! -f "$bdir/untrusted-keys" ] || sed -i "/ $key\$/d" "$bdir/untrusted-keys"
-            continue
+        else
+            echo "$key, from $from:"
+            gpg --homedir "$keyring" --batch --list-options show-unusable-subkeys --fingerprint "$key"
+            printf 'Trust this key to sign the sources LOCachy builds? [y/N] '
+            answer=
+            read -r answer || true
+            case $answer in
+            y|Y|yes) ;;
+            *) echo "$key: not trusted"; status=1; continue ;;
+            esac
+            gpg --homedir "$keyring" --batch --export "$key" | as_builder gpg --batch --quiet --import
+            as_builder gpg --batch --list-keys "$key" >/dev/null 2>&1 || die "$key: not added to the build user's keyring"
+            echo "$key: trusted"
         fi
-        echo "$key, from $from:"
-        gpg --homedir "$keyring" --batch --list-options show-unusable-subkeys --fingerprint "$key"
-        printf 'Trust this key to sign the sources LOCachy builds? [y/N] '
-        answer=
-        read -r answer || true
-        case $answer in
-        y|Y|yes) ;;
-        *) echo "$key: not trusted"; status=1; continue ;;
-        esac
-        gpg --homedir "$keyring" --batch --export "$key" | as_user gpg --batch --quiet --import
-        as_user gpg --batch --list-keys "$key" >/dev/null 2>&1 || die "$key: not added to the build user's keyring"
+        # Trusted: no longer one a build stopped for.
         [ ! -f "$bdir/untrusted-keys" ] || sed -i "/ $key\$/d" "$bdir/untrusted-keys"
-        echo "$key: trusted"
     done
     exit "$status"
 fi
@@ -1124,18 +1082,21 @@ elif [ "${1:-}" != --run ]; then
             ;;
         --validate-prepared)
             [ $# -eq 2 ] || die "--validate-prepared needs a pinned update directory"
-            prepare=$2
-            validate=1
-            shift 2
+            prepare=$2 validate=1
+            set -- --validate-prepared
+            break
+            ;;
+        --prepare-base)
+            [ $# -eq 2 ] || die "--prepare-base needs a pinned update directory"
+            prepare=$2 base_only=1
+            set -- --prepare-base
             break
             ;;
         --regress-prepared)
             [ $# -eq 3 ] && [[ "$3" =~ ^[0-9a-f]{64}$ ]] ||
                 die "--regress-prepared needs a pinned update directory and its SHA256"
-            prepare=$2
-            regression_hash=$3
-            validate=1
-            regress=1
+            prepare=$2 regression_hash=$3 validate=1 regress=1
+            set -- --validate-prepared --regression
             break
             ;;
         --) shift; break ;;
@@ -1144,25 +1105,21 @@ elif [ "${1:-}" != --run ]; then
         esac
     done
 fi
-if [ "$validate" = 1 ]; then
-    set -- --validate-prepared
-    [ "$regress" = 0 ] || set -- "$@" --regression
-fi
 [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
 if [ "$aur_prepared" = 1 ]; then
     [ -n "$prepare" ] && [ "$local_recipe" = 0 ] && [ "$validate" = 0 ] && [ "$inst" = 0 ] ||
         die "--aur needs --prepare without --local or -i"
-    [ $# -eq 1 ] && [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9@._+-]*$ ]] || die "--aur takes one package name"
+    [ $# -eq 1 ] && valid_name "$1" || die "--aur takes one package name"
 fi
 if [ -n "$prepare" ] && [ "$batch" = 0 ]; then
-    { [ "$local_recipe" = 1 ] || [ "$aur_prepared" = 1 ] || [ "$validate" = 1 ]; } && [ "$inst" = 0 ] ||
-        die "--prepare needs --local or --aur without -i"
+    { [ "$local_recipe" = 1 ] || [ "$aur_prepared" = 1 ] || [ "$validate" = 1 ] || [ "$base_only" = 1 ]; } &&
+        [ "$inst" = 0 ] || die "--prepare needs --local or --aur without -i"
     [[ "$prepare" = /* ]] && [ -d "$prepare" ] && [ ! -L "$prepare" ] || die "prepare directory must be an absolute pinned directory"
     prepare=$(realpath -e -- "$prepare")
     export LOCACHY_BUILD_PREPARE=$prepare
 fi
 if [ "$local_recipe" = 1 ]; then
-    [ $# -eq 1 ] && [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9@._+-]*$ ]] || die "--local takes one package name"
+    [ $# -eq 1 ] && valid_name "$1" || die "--local takes one package name"
     [ -d "$recipes/$1" ] && [ ! -L "$recipes/$1" ] &&
         { [ -f "$recipes/$1/PKGBUILD" ] || [ -f "$recipes/$1/upstream.json" ]; } || die "no local recipe or tracked overlay $recipes/$1"
     set -- --local "$1"
@@ -1170,22 +1127,37 @@ elif [ "$aur_prepared" = 1 ]; then
     set -- --aur "$1"
 fi
 
-getent passwd "$user" >/dev/null && [ -d "$home" ] || die "no build user $user with its home $home: make.sh makes them"
+need_builder
 install -d -m 0755 -o root -g root "$out"
 if [ "${LOCACHY_BUILD_STAGE:-}" = batch-worker ]; then
-    [ -n "$prepare" ] && [ "$inst" = 0 ] && [ "$batch" = 0 ] &&
-        [ "$regress" = 0 ] && { [ "$local_recipe" = 1 ] || [ "$aur_prepared" = 1 ] || [ "$validate" = 1 ]; } ||
-        die "invalid batch worker action"
+    # A pinned stage (--prepare above takes only --local, --aur, the
+    # contracts or the base, never with -i), not the batch or regressions.
+    [ -n "$prepare" ] && [ "$batch" = 0 ] && [ "$regress" = 0 ] || die "invalid batch worker action"
+    if [ -n "$build_base" ]; then
+        # The run of this batch's base stage: beside this stage's own, with
+        # its sealed manifests and its read-only view mounted.
+        [ "$base_only" = 0 ] && [[ "$build_base" = /* && -d "$build_base" && ! -L "$build_base" ]] &&
+            [ "$(realpath -e -- "$build_base")" = "$build_base" ] && [ "$build_base" != "$run" ] &&
+            [ "${build_base%/*}" = "${run%/*}" ] && [ -f "$build_base/sealed/target-base-packages.txt" ] &&
+            mountpoint -q "$build_base/root" || die "LOCACHY_BUILD_BASE must be the mounted base of this batch"
+    fi
     if [ -n "$build_jobserver" ]; then
         [ "$local_recipe" = 1 ] && [ "${LOCACHY_BUILD_PRIVATE_HOME:-}" = 1 ] &&
             [ "${LOCACHY_BUILD_REPO_ONLY:-0}" = 1 ] || die "the jobserver requires a private repo-only batch worker"
     fi
-    if [ -n "$build_jobs" ]; then
-        [[ "$build_jobs" =~ ^[1-9][0-9]*$ ]] || die "LOCACHY_BUILD_JOBS must be a positive integer"
-    fi
+    [ "${LOCACHY_BUILD_REPO_ONLY:-0}" != 1 ] || [ -n "$build_base" ] ||
+        die "a pooled worker needs its batch's base (the base stage downloads what it installs)"
+    [ -z "$build_jobs" ] || [[ "$build_jobs" =~ ^[1-9][0-9]*$ ]] || die "LOCACHY_BUILD_JOBS must be a positive integer"
 else
-    # Job controls only apply to the coordinator's prepared workers.
-    unset LOCACHY_BUILD_JOBSERVER LOCACHY_BUILD_JOBS
+    # Job controls, private homes and a batch's base are the coordinator's
+    # workers' alone.
+    unset LOCACHY_BUILD_JOBSERVER LOCACHY_BUILD_JOBS LOCACHY_BUILD_BASE LOCACHY_BUILD_REPO_ONLY \
+        LOCACHY_BUILD_PRIVATE_HOME
+    [ "$base_only" = 0 ] || die "--prepare-base is a stage of --prepare-batch"
+    # A build outside a batch runs alone (the builder lock): its make jobs
+    # are the build pool's slots, as many as a batch's jobserver has.
+    build_jobserver=
+    build_jobs=$(tx_run build-slots "$bdir") || die "cannot size the build pool"
     exec {lock}>"$bdir/lock"
     flock -x "$lock"
 fi
@@ -1194,7 +1166,10 @@ if [ "$batch" = 1 ]; then
     # workers enter chroots; none installs anything into the host.
     batchdir=$(mktemp -d "$bdir/prepare.XXXXXXXX")
     trap 'rm -rf -- "$batchdir"' EXIT
-    tx_installed build-batch "$0" "$prepare" "$batch_hash" "$batchdir"
+    # In a mount namespace of its own: the base view that its base stage
+    # mounts is this batch's alone and cannot outlive it.
+    unshare --mount --propagation slave python3 -IB /usr/local/lib/locachy/locachy_transaction.py \
+        build-batch "$0" "$prepare" "$batch_hash" "$batchdir"
     exit 0
 fi
 if [ "$regress" = 1 ]; then
@@ -1202,18 +1177,32 @@ if [ "$regress" = 1 ]; then
     tx_installed verify-regression "$prepare" "$regression_hash"
 fi
 rm -rf "$run" # what a run that was cut short left
-new_build_run
-if [ "$regress" = 1 ]; then
-    install -d -m 0755 -o root -g root "$run/cache"
-fi
+mkdir -p "$run/upper" "$run/work" "$run/root" "$run/sealed"
+chmod 0700 "$run/sealed"
+install -d -m 1777 "$run/tmp"
+install -d -m 0755 -o "$user" -g "$user" "$run/out"
 if [ -n "${LOCACHY_BUILD_PRIVATE_HOME:-}" ]; then
-    # The persistent builder home is unchanged. Copy cached source inputs
-    # and the already approved signing state into this worker's own home.
-    # Reflink where available; never hardlink writeable build state.
-    install -d -m 0700 -o "$user" -g "$user" "$run/home"
-    cp -a --reflink=auto "$home_source/." "$run/home/"
-    home_source=$run/home
-    install -d -m 0755 -o root -g root "$run/cache"
+    # The upper layer of this worker's own home over the persistent one
+    # (the namespace stage mounts it): the build user's, as its home is.
+    install -d -m 0700 -o "$user" -g "$user" "$run/home/upper"
+    install -d "$run/home/work" "$run/home/root"
+fi
+if [ -n "$build_base" ]; then
+    # This stage starts from the batch's base: its manifests as sealed there.
+    for f in target-base-packages.txt pruned-unmanaged.txt; do
+        [ ! -f "$build_base/sealed/$f" ] || cp -- "$build_base/sealed/$f" "$run/sealed/"
+    done
+elif [ "$base_only" = 1 ]; then
+    # The pinned recipes, frozen as for their builds: the base stage reads
+    # what they install (as the build user) to download it.
+    names=$(tx_run build-inputs "$prepare/plan.json" recipes) || die "cannot read the pinned recipes"
+    install -d "$run/recipes"
+    while IFS= read -r name && [ -n "$name" ]; do
+        recipe=$(tx_run recipe-dir "$prepare/plan.json" "$name") || die "cannot read pinned recipe $name"
+        [ -d "$recipe" ] && [ ! -L "$recipe" ] && [ -z "$(find "$recipe" -type l -print -quit)" ] &&
+            [ -f "$recipe/PKGBUILD" ] || die "$name: the pinned recipe is not a plain directory with a PKGBUILD"
+        cp -a -- "$recipe" "$run/recipes/$name"
+    done <<<"$names"
 fi
 if [ "${1:-}" = --local ]; then
     # Freeze the exact trusted inputs before entering the disposable root;
@@ -1232,9 +1221,8 @@ print(kind, *outputs, sep='\n')
 PY
     ) || die "cannot read recipe build metadata"
     mapfile -t recipe_meta <<<"$recipe_meta"
-    LOCACHY_BUILD_JOBSERVER_KIND=${recipe_meta[0]}
+    export LOCACHY_BUILD_JOBSERVER_KIND=${recipe_meta[0]}
     outputs=("${recipe_meta[@]:1}")
-    export LOCACHY_BUILD_JOBSERVER_KIND
     if [ -n "$prepare" ]; then
         recipe=$(tx_run recipe-dir "$prepare/plan.json" "$2") || die "cannot read pinned recipe"
         [ -d "$recipe" ] && [ ! -L "$recipe" ] || die "pinned recipe disappeared"
@@ -1265,19 +1253,17 @@ PY
 fi
 modprobe overlay 2>/dev/null || true
 status=0
-unshare --mount --propagation private env LOCACHY_BUILD_STAGE=ns LOCACHY_BUILD_RUN="$run" \
-    LOCACHY_BUILD_HOME_SOURCE="$home_source" "$0" "$@" || status=$?
+unshare --mount --propagation private env LOCACHY_BUILD_STAGE=ns LOCACHY_BUILD_RUN="$run" "$0" "$@" || status=$?
 if [ "${LOCACHY_BUILD_STAGE:-}" = batch-worker ]; then
     # The coordinator publishes deferred key requests after workers stop.
     if [ "$status" = 3 ] && [ -s "$run/out/untrusted-keys" ]; then exit 3; fi
     if [ "$status" = 76 ] && [ "${LOCACHY_BUILD_REPO_ONLY:-0}" = 1 ]; then exit 76; fi
-fi
-if [ "$regress" = 0 ] && [ "${LOCACHY_BUILD_STAGE:-}" != batch-worker ] && [ -s "$run/out/untrusted-keys" ]; then
+elif [ "$regress" = 0 ] && [ -s "$run/out/untrusted-keys" ]; then
     echo "locachy-build: source signing keys not trusted yet; none is added by itself. Nothing was built:"
     echo "locachy-build: check each with its upstream project, then (as root):"
     publish_untrusted "$run/out/untrusted-keys"
     status=3
-elif [ "$regress" = 0 ] && [ "${LOCACHY_BUILD_STAGE:-}" != batch-worker ] && [ "$status" = 0 ]; then
+elif [ "$regress" = 0 ] && [ "$status" = 0 ]; then
     rm -f "$bdir/untrusted-keys"
 fi
 if [ -n "$prepare" ]; then
@@ -1285,22 +1271,27 @@ if [ -n "$prepare" ]; then
         # Keep separate logs for the exact co-installed set; never update
         # prepared/*/result.json or overwrite the update smoke proofs.
         logdir=$(mktemp -d "$prepare/regression.XXXXXXXX")
-        if [ -d "$run/gate" ]; then cp -a "$run/gate/." "$logdir/"; fi
-        if [ -f "$run/sealed/target-base-packages.txt" ]; then
-            cp "$run/sealed/target-base-packages.txt" "$logdir/target-base-packages.txt"
-        elif [ -f "$run/out/target-base-packages.txt" ]; then
-            cp "$run/out/target-base-packages.txt" "$logdir/target-base-packages.txt"
-        fi
-        if [ -f "$run/out/target-packages.txt" ]; then cp "$run/out/target-packages.txt" "$logdir/"; fi
-        if [ -f "$run/sealed/builds.json" ]; then cp "$run/sealed/builds.json" "$logdir/"; fi
+        [ ! -d "$run/gate" ] || cp -a "$run/gate/." "$logdir/"
+        for f in sealed/target-base-packages.txt out/target-packages.txt sealed/builds.json; do
+            [ ! -f "$run/$f" ] || cp "$run/$f" "$logdir/"
+        done
         rm -rf "$run"
         echo "== locachy-build: developer regression logs: $logdir (exit $status; host packages unchanged)"
         exit "$status"
     fi
+    if [ "$base_only" = 1 ] && [ "$status" = 0 ]; then
+        # The view the batch's later stages stack on, read-only, in the batch
+        # coordinator's own mount namespace (it ends with the batch), never
+        # the host's. The coordinator unmounts and removes it.
+        [ ! /proc/self/ns/mnt -ef /proc/1/ns/mnt ] || die "--prepare-base needs the batch's own mount namespace"
+        mount_build_overlay / "$run" ro
+        echo "== locachy-build: pinned repository base kept for this batch's stages (host packages unchanged)"
+        exit 0
+    fi
     if [ "$status" != 0 ]; then
-        failed=$prepare/failed/${2:-contracts}
-        install -d -m 0700 -o root -g root "$failed"
         if [ -d "$run/gate" ]; then
+            failed=$prepare/failed/${2:-contracts}
+            install -d -m 0700 -o root -g root "$failed"
             attempt=$(mktemp -d "$failed/attempt.XXXXXXXX")
             cp -a "$run/gate/." "$attempt/"
             echo "== locachy-build: failed update smoke logs: $attempt" >&2
@@ -1309,14 +1300,11 @@ if [ -n "$prepare" ]; then
         exit "$status"
     fi
     if [ "$validate" = 1 ]; then
-        validation_base=$run/sealed/target-base-packages.txt
-        [ -f "$validation_base" ] || validation_base=$run/out/target-base-packages.txt
-        python3 -IB "${aur_helper%/*}/locachy_transaction.py" validate-builds "$prepare" "$run" "$validation_base"
+        tx_run validate-builds "$prepare" "$run" "$run/sealed/target-base-packages.txt"
         echo "== locachy-build: all prepared outputs tested together (host packages unchanged)"
     else
-        kind=local
-        if [ "$aur_prepared" = 1 ]; then kind=aur; fi
-        python3 -I /usr/local/lib/locachy/locachy_transaction.py seal-build "$run" "$prepare" "$2" "$kind"
+        kind=${1#--} # local or aur
+        tx_installed seal-build "$run" "$prepare" "$2" "$kind"
         echo "== locachy-build: sealed $kind $2; waiting for combined contracts (host packages unchanged)"
     fi
     rm -rf "$run"
@@ -1331,9 +1319,8 @@ if [ "$local_recipe" = 0 ]; then
 fi
 if [ "$status" = 0 ] && [ "$local_recipe" = 1 ]; then
     install -d -m 0755 -o root -g root "$records"
-    archive_list=$(python3 -I /usr/local/lib/locachy/locachy_transaction.py cache-build \
-        "$run" "$out" "$records/$2.build.json" "${outputs[@]}"
-    ) || { rm -rf "$run"; die "local build record was not saved"; }
+    archive_list=$(tx_installed cache-build "$run" "$out" "$records/$2.build.json" "${outputs[@]}") ||
+        { rm -rf "$run"; die "local build record was not saved"; }
     mapfile -t artifacts <<<"$archive_list"
 fi
 rm -rf "$run"
@@ -1359,8 +1346,6 @@ if [ "$local_recipe" = 1 ]; then
         done
         # The host has no Internet namespace: -U may download those runtime
         # dependencies even though the local artifact itself is on disk.
-        net=()
-        [ ! -e /run/netns/locachy-net ] || net=(ip netns exec locachy-net)
         # Reinstall even the same version: a changed local patch is meaningful.
         "${net[@]}" pacman -U --noconfirm --asdeps "${files[@]}"
         pacman -D --asexplicit "${outputs[@]}" >/dev/null
@@ -1376,8 +1361,6 @@ elif [ "$inst" = 1 ]; then
     needed=(--needed)
     # -r means a new build, including a changed patch with the same version.
     [ "${LOCACHY_BUILD_REBUILD:-0}" != 1 ] || needed=()
-    net=()
-    [ ! -e /run/netns/locachy-net ] || net=(ip netns exec locachy-net)
     "${net[@]}" pacman -U "${needed[@]}" --noconfirm --ask 4 --asdeps "${files[@]}"
     pacman -D --asexplicit "$@" >/dev/null
 fi

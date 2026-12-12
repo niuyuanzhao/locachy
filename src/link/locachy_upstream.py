@@ -350,7 +350,7 @@ def _config(name, baseline_dir, provider=None):
     return dict(cfg, pkgbase=pkgbase, packages=packages, source_repository=source_repo)
 
 
-def _declared(baseline_dir):
+def recipe_declaration(baseline_dir):
     """baseline_dir/upstream.json as it is, unvalidated; {} when unreadable."""
     p = Path(baseline_dir, "upstream.json")
     try:
@@ -363,7 +363,7 @@ def _declared(baseline_dir):
 def recipe_outputs(baseline_dir, name, *, metadata=None):
     """The packages a recipe directory builds for the host: a provider "git"
     recipe's declared packages, else the recipe's own name."""
-    cfg = _declared(baseline_dir) if metadata is None else metadata
+    cfg = recipe_declaration(baseline_dir) if metadata is None else metadata
     names = [n for n in cfg.get("packages") or () if isinstance(n, str) and NAME_RE.fullmatch(n)] \
         if cfg.get("provider") == "git" and isinstance(cfg.get("packages"), list) else []
     return names or [name]
@@ -371,9 +371,9 @@ def recipe_outputs(baseline_dir, name, *, metadata=None):
 
 def recipe_build_metadata(directory, name):
     """The jobserver kind and ordered output packages of a reviewed recipe."""
-    cfg = _declared(directory)
+    cfg = recipe_declaration(directory)
     kind = cfg.get("jobserver", "")
-    return kind if kind in ("make", "ninja") else "", recipe_outputs(directory, name, metadata=cfg)
+    return kind if kind in ("make", "ninja", "cargo") else "", recipe_outputs(directory, name, metadata=cfg)
 
 
 def recipe_inventory(root):
@@ -394,7 +394,7 @@ def recipe_record_names(directory):
 
 def is_git_tracked(baseline_dir):
     """True when baseline_dir/upstream.json follows a git upstream (provider "git")."""
-    return _declared(baseline_dir).get("provider") == "git"
+    return recipe_declaration(baseline_dir).get("provider") == "git"
 
 
 def prepare_git_candidate(name, baseline_dir, state_dir, *, repo_url="", branch="",
@@ -454,21 +454,14 @@ def prepare_git_candidate(name, baseline_dir, state_dir, *, repo_url="", branch=
     return _seal_candidate(name, baseline_dir, state_dir, cfg, local, fetched.items(), recipe, head, lock)
 
 
-def _write_active(lock_path, name, state_dir, payload):
-    root = _state(name, state_dir)
-    temp = root / (".active-" + str(os.getpid()))
-    _write(temp, _json_bytes(payload))
-    os.replace(temp, root / "active.json")
-    return Path(lock_path).parent / "recipe"
-
-
 def activate_git_candidate(lock_path, name, baseline_dir, state_dir):
     """Make a validated git candidate the effective recipe (locachy-build
     --local builds it). Returns the recipe directory."""
     lock = validate_git_candidate(lock_path, name, baseline_dir, state_dir)
-    return _write_active(lock_path, name, state_dir, {
+    locachy_config.atomic_write_bytes(_state(name, state_dir) / "active.json", _json_bytes({
         "schema": SCHEMA, "provider": "git", "candidate_id": lock["candidate_id"],
-        "packaging_commit": lock["packaging_commit"]})
+        "packaging_commit": lock["packaging_commit"]}), mode=0o600)
+    return Path(lock_path).parent / "recipe"
 
 
 def stable_source_version(version):
@@ -605,6 +598,52 @@ def _seal_candidate(name, baseline_dir, state_dir, cfg, local, upstream, recipe,
         raise
 
 
+def _intact_candidate(path):
+    """The lock of the candidate whose lock.json is path, when its record, its
+    identity and its protected trees are intact (the upstream one as sealed);
+    UpstreamError otherwise."""
+    try:
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            lock = _read_candidate_record(fd, path.name)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError) as e:
+        raise UpstreamError(_("candidate lock is unreadable: {error}").format(error=e)) from e
+    if not isinstance(lock, dict) or lock.get("schema") != SCHEMA:
+        raise UpstreamError("invalid candidate identity")
+    identity = lock.get("candidate_id", "")
+    if not HASH_RE.fullmatch(identity) or identity != path.parent.name:
+        raise UpstreamError("candidate identifier mismatch")
+    body = {k: v for k, v in lock.items() if k != "candidate_id"}
+    if hashlib.sha256(_json_bytes(body)).hexdigest() != identity:
+        raise UpstreamError("candidate lock was changed")
+    for sub in ("recipe", "upstream"):
+        for base, dirs, files in os.walk(path.parent / sub, followlinks=False):
+            for full in [Path(base)] + [Path(base, n) for n in dirs + files]:
+                st = full.lstat()
+                if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+                    raise UpstreamError("candidate tree is not protected")
+    if tree_hash(path.parent / "upstream") != lock.get("upstream_tree_hash"):
+        raise UpstreamError("upstream recipe tree changed")
+    return lock
+
+
+def _sealed_upstream(state_dir, cfg, tag, commit):
+    """The upstream files a candidate of any recipe sealed from this tag and
+    packaging commit of this authority (a commit's tree never changes), or
+    None: an intact one spares fetching the tree again."""
+    for path in sorted((_private_directory(_private_directory(state_dir) / "upstream")).glob("*/candidates/*/lock.json")):
+        try:
+            lock = _intact_candidate(path)
+            if (lock.get("source_authority"), lock.get("upstream_tag"), lock.get("packaging_commit")) == \
+                    (cfg["repository"], tag, commit):
+                return _files(path.parent / "upstream")
+        except (UpstreamError, OSError):
+            continue  # never reused (one being sealed beside, say); sealing it again reports a change
+    return None
+
+
 def _remote_tree(cfg, commit, fetch):
     files, total, page, seen = {}, 0, 1, set()
     # Repository API pages are bounded by the total bytes and strictly grow:
@@ -686,7 +725,7 @@ def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *,
     commit = tag.get("commit", {}).get("id", "")
     if not COMMIT_RE.fullmatch(commit):
         raise UpstreamError("stable packaging tag lacks an immutable commit")
-    remote = _remote_tree(cfg, commit, fetch)
+    remote = _sealed_upstream(state_dir, cfg, requested["tag"], commit) or _remote_tree(cfg, commit, fetch)
     info = read_srcinfo(remote[".SRCINFO"])
     if _single(info, "pkgbase") != cfg["pkgbase"] or info.get("pkgname") != cfg["packages"]:
         raise UpstreamError("split or renamed stable recipe requires adapter review")
@@ -745,23 +784,9 @@ def validate_candidate(lock_path, name, baseline_dir, state_dir):
     path = Path(lock_path)
     if path.name != "lock.json" or path.parent.parent.resolve() != candidates.resolve():
         raise UpstreamError(_("invalid candidate lock path or outside the package state"))
-    try:
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            lock = _read_candidate_record(fd, path.name)
-        finally:
-            os.close(fd)
-    except (OSError, ValueError) as e:
-        raise UpstreamError(_("candidate lock is unreadable: {error}").format(error=e)) from e
-    if not isinstance(lock, dict) or lock.get("schema") != SCHEMA or lock.get("name") != name or \
-            (lock.get("provider") == "git") != git:
+    lock = _intact_candidate(path)
+    if lock.get("name") != name or (lock.get("provider") == "git") != git:
         raise UpstreamError("invalid git candidate identity" if git else "invalid candidate identity")
-    identity = lock.get("candidate_id", "")
-    if not HASH_RE.fullmatch(identity) or identity != path.parent.name:
-        raise UpstreamError("candidate identifier mismatch")
-    body = {k: v for k, v in lock.items() if k != "candidate_id"}
-    if hashlib.sha256(_json_bytes(body)).hexdigest() != identity:
-        raise UpstreamError("candidate lock was changed")
     if git and not COMMIT_RE.fullmatch(lock.get("packaging_commit", "")):
         raise UpstreamError("candidate lacks an immutable commit")
     if not git:
@@ -781,14 +806,6 @@ def validate_candidate(lock_path, name, baseline_dir, state_dir):
         raise UpstreamError("candidate gate or patch revision changed")
     if lock.get("recipe") != "recipe" or tree_hash(path.parent / "recipe") != lock.get("effective_recipe_hash"):
         raise UpstreamError("effective candidate recipe changed")
-    for sub in ("recipe", "upstream"):
-        for base, dirs, files in os.walk(path.parent / sub, followlinks=False):
-            for full in [Path(base)] + [Path(base, n) for n in dirs + files]:
-                st = full.lstat()
-                if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
-                    raise UpstreamError("candidate tree is not protected")
-    if tree_hash(path.parent / "upstream") != lock.get("upstream_tree_hash"):
-        raise UpstreamError("upstream recipe tree changed")
     return lock
 
 
@@ -811,7 +828,8 @@ def promote_candidate(lock_path, name, baseline_dir, state_dir, *, artifact_sha2
                "artifact_sha256": artifact_sha256, "gate": gate}
     if lock.get("provider") == "git":
         payload.update(provider="git", packaging_commit=lock["packaging_commit"])
-    return _write_active(lock_path, name, state_dir, payload)
+    locachy_config.atomic_write_bytes(_state(name, state_dir) / "active.json", _json_bytes(payload), mode=0o600)
+    return Path(lock_path).parent / "recipe"
 
 
 def effective_recipe(name, baseline_dir, state_dir):

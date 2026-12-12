@@ -85,46 +85,35 @@ while [ $# -gt 0 ]; do
         check=$2
         shift
         ;;
-    *)
-        if [ -z "$level" ]; then
-            level=$1
-        elif [ -z "$cpu" ]; then
-            cpu=$1
-        fi
-        ;;
+    # The first word is LEVEL, the second CPU; any further one is ignored.
+    *) [ -n "$level" ] && cpu=${cpu:-$1} || level=$1 ;;
     esac
     shift
 done
 [ -z "$check" ] || level=${level:-x86-64}
 [ -n "$level" ] || { echo "usage: make.sh [--boot] LEVEL [CPU] | make.sh --check OUT [LEVEL [CPU]]" >&2; exit 2; }
-cpu_arg=${cpu:-$level}
+cpu=${cpu:-$level}
 
 src=$(cd "$(dirname "$0")" && pwd)
 b=$(mktemp -d)
 trap 'rm -rf "$b"' EXIT
 
-detect_cpu() {
+# CPU auto: the CPU gcc names for -march=native, where code for it compiles:
+# that name where it predefines nothing native does not, else native (where
+# code for native compiles); else (no name, or no code for it) LEVEL.
+if [ "$cpu" = auto ]; then
+    cpu=$level
     cand=$(gcc -march=native -Q --help=target 2>/dev/null | sed -n 's/^[[:space:]]*-march=[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)
-    [ -n "$cand" ] && [ "$cand" != "native" ] || { printf '%s\n' "$1"; return; }
-    if ! printf 'int f(void){return 0;}\n' | gcc -O2 -march="$cand" -x c - -c -o "$b/cpu-probe.o" 2>/dev/null; then
-        printf '%s\n' "$1"
-        return
+    if [ -n "$cand" ] && [ "$cand" != "native" ] &&
+        printf 'int f(void){return 0;}\n' | gcc -O2 -march="$cand" -x c - -c -o "$b/cpu-probe.o" 2>/dev/null; then
+        gcc -march="$cand" -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define \(__[A-Za-z0-9_]*\).*/\1/p' | sort -u >"$b/cpu-cand"
+        gcc -march=native -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define \(__[A-Za-z0-9_]*\).*/\1/p' | sort -u >"$b/cpu-nat"
+        if [ -s "$b/cpu-cand" ] && [ -s "$b/cpu-nat" ] && [ -z "$(comm -23 "$b/cpu-cand" "$b/cpu-nat")" ]; then
+            cpu=$cand
+        elif printf 'int f(void){return 0;}\n' | gcc -O2 -march=native -x c - -c -o "$b/cpu-probe.o" 2>/dev/null; then
+            cpu=native
+        fi
     fi
-    gcc -march="$cand" -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define \(__[A-Za-z0-9_]*\).*/\1/p' | sort -u >"$b/cpu-cand"
-    gcc -march=native -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define \(__[A-Za-z0-9_]*\).*/\1/p' | sort -u >"$b/cpu-nat"
-    if [ -s "$b/cpu-cand" ] && [ -s "$b/cpu-nat" ] && [ -z "$(comm -23 "$b/cpu-cand" "$b/cpu-nat")" ]; then
-        printf '%s\n' "$cand"
-    elif printf 'int f(void){return 0;}\n' | gcc -O2 -march=native -x c - -c -o "$b/cpu-probe.o" 2>/dev/null; then
-        printf '%s\n' native
-    else
-        printf '%s\n' "$1"
-    fi
-}
-
-if [ "$cpu_arg" = auto ]; then
-    cpu=$(detect_cpu "$level")
-else
-    cpu=$cpu_arg
 fi
 
 # Where the build puts what it makes: the system's directories, or, with
@@ -150,7 +139,6 @@ fi
 # none of those libraries.
 . "$src/tools/base-library.sh"
 base_features all
-base_musl_uapi "$b"
 base_build "$b" gcc -O2 -march="$cpu" -Wall -Wextra $werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base"
 base_build_musl "$b" musl-gcc -static -O2 -march="$cpu" -Wall -Wextra $werror \
     -I"$src/base/include" -I"$src/base" -isystem "$b/uapi"
@@ -171,36 +159,58 @@ MUSL_LIB="-Wl,--gc-sections $b/liblocachy-musl.a"
 # they refuse a window request.
 WIN="$HOOK_THEME"
 [ -z "$BASE_WAYLAND" ] || WIN="$HOOK_THEME_WATCH $HOOK_WIN"
-# build COMMAND...: one compile or link. A failure ends the build; with
-# --check it is a FAIL line naming the output, and the build goes on, so that
-# one run shows every failure.
+# build COMMAND...: one compile or link, run in the build pool (pool_run,
+# tools/base-library.sh); build_wait: every build started has ended. A failure
+# is a FAIL line naming the output and ends the build there (no build starts
+# after one has failed); with --check the build goes on, so that one run shows
+# every failure.
 failed=
 build() {
-    if "$@"; then
-        return 0
-    fi
-    [ -n "$check" ] || exit 1
+    [ -n "$check" ] || [ -z "$POOL_FAILED" ] || build_wait
     _out= _prev=
     for _arg in "$@"; do
         [ "$_prev" != -o ] || _out=${_arg##*/}
         _prev=$_arg
     done
-    echo "FAIL build $_out"
-    failed="$failed $_out"
+    pool_run "$_out" "$@"
+}
+build_wait() {
+    pool_wait
+    [ -z "$POOL_FAILED" ] || printf 'FAIL build %s\n' $POOL_FAILED
+    failed="$failed$POOL_FAILED"
+    [ -n "$check" ] || [ -z "$failed" ] || exit 1
 }
 
 # Standard desktop window apps sharing files-prog.o and the full window hook set.
 WIN_FULL="$WIN $HOOK_BASE $HOOK_BAR $HOOK_OPEN"
-# build_opt REQ_PKGS RM_PATHS MSG: build-gate helper for optional pkg-config groups.
+# opt_drop PATHS MESSAGE: a program not built: its stale files removed, and why.
 opt_drop() { rm -f $1; echo "make: $2" >&2; }
 
+# The objects programs link, first, in a batch of their own: files.c for the
+# programs sharing files-prog.o, and the extended display's decoder, at -O3.
+build $CC -c -o "$b/files-prog.o" "$src/progs/files.c"
+EXTDISPLAY_PKGS="json-c libavcodec libavutil libswscale avahi-core"
+if pkg-config --exists $EXTDISPLAY_PKGS; then
+    VA_CFLAGS="" VA_LIBS=""
+    if pkg-config --exists libva libva-drm; then
+        VA_CFLAGS="-DCONFIG_EXTDISPLAY_VAAPI $(pkg-config --cflags libva libva-drm)"
+        VA_LIBS=$(pkg-config --libs libva libva-drm)
+        if pkg-config --exists gbm; then
+            VA_CFLAGS="$VA_CFLAGS -DCONFIG_EXTDISPLAY_GBM $(pkg-config --cflags gbm)"
+            VA_LIBS="$VA_LIBS $(pkg-config --libs gbm)"
+        fi
+    fi
+    build $CC -O3 $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS) -c "$src/progs/extdisplay-decode.c" -o "$b/extdisplay-decode.o"
+fi
+build_wait
+
+# Then every program, in one batch: nothing below reads what another build
+# of it makes.
 # Process 1 (the switcher) runs in our initramfs before the root partition is
 # mounted: linked statically (musl). It is only used through the initramfs.
 if [ "$boot_mode" -eq 1 ] || [ -n "$check" ]; then
     build $MUSL_CC -o "$lib/init" "$src/init/init.c" "$src/init/apps.c" $HOOK_THEME $MUSL_LIB
 fi
-
-build $CC -c -o "$b/files-prog.o" "$src/progs/files.c"
 
 # Standard programs sharing files-prog.o + WIN_FULL + $LIB.
 for spec in "files:files-main" "packages:packages" "firmware:firmware" "archive:archive"; do
@@ -218,32 +228,27 @@ build $CC $PAM_FLAGS -o "$security/pam_locachy_any.so" "$src/progs/pam_locachy_a
 build $CC $PAM_FLAGS -o "$security/pam_locachy_duress.so" "$src/progs/pam_locachy_duress.c" "$src/progs/duress-shadow.c" $LIB -lpam -lcrypt
 build $CC -o "$bin/locachy-duress" "$src/progs/locachy-duress.c" "$src/progs/duress-shadow.c" $LIB -lcrypt
 
-# Plain single-source helpers linking only $LIB (dir:out:src).
+# Single-source helpers: $LIB, and the pkg-config packages they need, if any
+# (out:src:pkgs).
 for spec in \
-    "$bin:locachy-seat:progs/seat.c" \
-    "$lib:power-supply-ac:progs/power-supply-ac.c" \
-    "$lib:gpu-route:progs/gpu-route.c" \
-    "$lib:orientation:progs/orientation.c" \
-    "$lib:locachy-config:progs/locachy-config.c" \
-    "$lib:files-cloud-list:progs/files-cloud-list.c" \
-    "$lib:container-documents:progs/container-documents.c" \
-    "$lib:link-connect:link/link-connect.c"; do
-    _dir=${spec%%:*}; _rest=${spec#*:}; _out=${_rest%%:*}; _c=${_rest#*:}
-    build $CC -o "$_dir/$_out" "$src/$_c" $LIB
-done
-if build $CC -o "$bin/poweroff" "$src/progs/poweroff.c" $LIB; then ln -sfn poweroff "$bin/reboot"; fi
-build $CC -o "$lib/drives" "$src/progs/drives.c" $LIB -lblkid
-build $CC -Wno-sign-compare -U_GNU_SOURCE -o "$lib/gen_init_cpio" "$src/tools/gen_init_cpio.c" $LIB
-
-# Single-source helpers with pkg-config dependencies (out:src:pkgs).
-for spec in \
+    "$bin/locachy-seat:progs/seat.c:" \
+    "$bin/poweroff:progs/poweroff.c:" \
+    "$lib/power-supply-ac:progs/power-supply-ac.c:" \
+    "$lib/gpu-route:progs/gpu-route.c:" \
+    "$lib/orientation:progs/orientation.c:" \
+    "$lib/locachy-config:progs/locachy-config.c:" \
+    "$lib/files-cloud-list:progs/files-cloud-list.c:" \
+    "$lib/container-documents:progs/container-documents.c:" \
+    "$lib/link-connect:link/link-connect.c:" \
     "$lib/archive-worker:progs/archive-worker.c:libarchive libcrypto" \
     "$lib/locachy-jobs:progs/locachy-jobs.c:libcrypto" \
     "$lib/locachy-docs:progs/locachy-docs.c:gio-unix-2.0 libcrypto" \
     "$lib/keytable:progs/keytable.c:xkbcommon"; do
     _out=${spec%%:*}; _rest=${spec#*:}; _c=${_rest%%:*}; _pkgs=${_rest#*:}
-    build $CC $(pkg-config --cflags $_pkgs) -o "$_out" "$src/$_c" $LIB $(pkg-config --libs $_pkgs)
+    build $CC ${_pkgs:+$(pkg-config --cflags $_pkgs)} -o "$_out" "$src/$_c" $LIB ${_pkgs:+$(pkg-config --libs $_pkgs)}
 done
+build $CC -o "$lib/drives" "$src/progs/drives.c" $LIB -lblkid
+build $CC -Wno-sign-compare -U_GNU_SOURCE -o "$lib/gen_init_cpio" "$src/tools/gen_init_cpio.c" $LIB
 build $CC $(pkg-config --cflags libcrypto) -o "$lib/battery-history" "$src/progs/battery-history.c" \
     "$src/progs/battery-controller.c" "$src/progs/battery-tflite.c" $LIB $(pkg-config --libs libcrypto)
 
@@ -299,19 +304,9 @@ case " $BASE_HAVE " in
 *) opt_drop "$bin/mixer" "mixer not built: libpipewire-0.3 is not installed" ;;
 esac
 
-# Extended display receiver and broker (tools/EXTDISPLAY.md).
-EXTDISPLAY_PKGS="json-c libavcodec libavutil libswscale avahi-core"
+# Extended display receiver and broker (tools/EXTDISPLAY.md); its decoder
+# (VA_CFLAGS, VA_LIBS) is built above.
 if pkg-config --exists $EXTDISPLAY_PKGS; then
-    VA_CFLAGS="" VA_LIBS=""
-    if pkg-config --exists libva libva-drm; then
-        VA_CFLAGS="-DCONFIG_EXTDISPLAY_VAAPI $(pkg-config --cflags libva libva-drm)"
-        VA_LIBS=$(pkg-config --libs libva libva-drm)
-        if pkg-config --exists gbm; then
-            VA_CFLAGS="$VA_CFLAGS -DCONFIG_EXTDISPLAY_GBM $(pkg-config --cflags gbm)"
-            VA_LIBS="$VA_LIBS $(pkg-config --libs gbm)"
-        fi
-    fi
-    build $CC -O3 $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS) -c "$src/progs/extdisplay-decode.c" -o "$b/extdisplay-decode.o"
     build $CC $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS) -o "$lib/extdisplay-worker" "$src/progs/extdisplay-worker.c" \
         "$src/progs/extdisplay-protocol.c" "$b/extdisplay-decode.o" $LIB $(pkg-config --libs $EXTDISPLAY_PKGS) $VA_LIBS
     build $CC -o "$bin/extdisplay" "$src/progs/extdisplay.c" "$src/progs/extdisplay-setup.c" \
@@ -360,6 +355,9 @@ if pkg-config --exists libcryptsetup json-c openssl; then
         "$src/progs/token-tpm12.c" -Wl,--version-script="$src/progs/token-tpm12.sym" \
         $LIB $(pkg-config --libs libcryptsetup openssl) -o "$cryptsetup/libcryptsetup-token-locachy-tpm12.so"
 fi
+# Every build has ended before anything is installed or run.
+build_wait
+case " $failed " in *" poweroff "*) ;; *) ln -sfn poweroff "$bin/reboot" ;; esac
 
 if [ -n "$check" ]; then
     if [ -n "$failed" ]; then
@@ -439,11 +437,6 @@ fi
 rm -f /etc/os-release
 install -m 644 "$src/link/os-release" /etc/os-release
 same_root() { [ "$(stat -L -c %d:%i / 2>/dev/null)" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null)" ]; }
-reload_init() {
-    same_root || return 0
-    p1=$(readlink /proc/1/exe 2>/dev/null || true)
-    [ "$p1" != /init ] && [ "$p1" != "$lib/init" ] || kill -HUP 1
-}
 if [ "$rime_redeployed" = 1 ] && same_root; then
     for _proc in /proc/[0-9]*; do
         [ -r "$_proc/comm" ] && [ "$(cat "$_proc/comm" 2>/dev/null || true)" = locachy-bar ] && kill -HUP "${_proc#/proc/}" 2>/dev/null || true
@@ -456,8 +449,7 @@ rm -rf /usr/local/share/applications/locachy
 install -d /usr/local/share/applications/locachy
 for desktop in "$src"/link/applications/*.desktop; do
     program=$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' "$desktop" | head -n 1)
-    [ -x "$program" ] || continue
-    install -m 644 "$desktop" /usr/local/share/applications/locachy/
+    [ ! -x "$program" ] || install -m 644 "$desktop" /usr/local/share/applications/locachy/
 done
 # view's types are its renderer's one table (progs/view-proto.h's
 # VIEW_MIMETYPES, which view-render --mimetypes prints).
@@ -489,9 +481,7 @@ for old in /usr/local/share/locachy/containers/*.conf; do
         install -d /var/lib/locachy/apps/baseline
         install -m 644 "$old" "/var/lib/locachy/apps/baseline/$base"
     fi
-    if grep -q '^host="1"' "$old"; then
-        rm -f "$old"
-    fi
+    ! grep -q '^host="1"' "$old" || rm -f "$old"
 done
 if python3 -I "$src/link/locachy_apps.py" bootstrap /usr/local/share/locachy/containers; then
     rm -rf /usr/local/share/locachy/containers
@@ -538,25 +528,17 @@ for preset in "$src"/containers/*.conf; do
         echo "make: host program ${preset##*/}"
     fi
 done
-install -d -m 0700 /var/lib/locachy/containers
-install -d -m 0700 /var/lib/locachy/firmware
+install -d -m 0700 /var/lib/locachy/containers /var/lib/locachy/firmware
 # A container made before its configuration had a file of its own: its cmd,
 # net and packages (in /var/lib/locachy/containers/NAME) become NAME.conf.
 for d in /var/lib/locachy/containers/*; do
     name=${d##*/}
     conf=/etc/locachy/containers/$name.conf
-    if [ ! -f "$d/cmd" ] || [ -e "$conf" ]; then
-        continue
-    fi
+    [ -f "$d/cmd" ] && [ ! -e "$conf" ] || continue
     cmd_val=$(head -n 1 "$d/cmd")
     set -- "command=$cmd_val"
-    if [ "$(cat "$d/net" 2>/dev/null)" = 1 ]; then
-        set -- "$@" "network=1"
-    fi
-    if [ -f "$d/packages" ]; then
-        pkgs_val=$(tr '\n' ' ' <"$d/packages" | sed 's/ *$//')
-        set -- "$@" "packages=$pkgs_val"
-    fi
+    [ "$(cat "$d/net" 2>/dev/null)" != 1 ] || set -- "$@" "network=1"
+    [ ! -f "$d/packages" ] || set -- "$@" "packages=$(tr '\n' ' ' <"$d/packages" | sed 's/ *$//')"
     python3 -I "$src/link/locachy_config.py" change "$conf" -- "$@"
     rm -f "$d/cmd" "$d/net" "$d/packages"
     echo "make: container $name: its configuration is now $conf"
@@ -565,8 +547,7 @@ done
 # become package (the first) and extras (the others), a command with
 # arguments becomes command and arguments.
 migrate_conf() { # CONF
-    _cfg_helper=${LOCACHY_CONFIG:-${src:+$src/link/locachy_config.py}}
-    _cfg_helper=${_cfg_helper:-/usr/local/lib/locachy/locachy_config.py}
+    _cfg_helper=${LOCACHY_CONFIG:-$src/link/locachy_config.py}
     if grep -q '^packages=' "$1" && ! grep -q '^package=' "$1"; then
         words=$(sed -n 's/^packages="\(.*\)"$/\1/p' "$1" | tail -n 1)
         first=${words%% *}
@@ -585,9 +566,7 @@ migrate_conf() { # CONF
     fi
 }
 for conf in /etc/locachy/containers/*.conf; do
-    if [ -f "$conf" ]; then
-        migrate_conf "$conf"
-    fi
+    [ ! -f "$conf" ] || migrate_conf "$conf"
 done
 install -m 644 "$src/base/rime/mode-labels.conf" /usr/local/share/locachy/ime-mode-labels.conf
 # The interface's translations: each catalog of po/LINGUAS,
@@ -834,8 +813,10 @@ if any(key.startswith("service_") for key in [k for k, _ in adds + updates] + re
     print("services-changed")
 PY
 grep -v '^services-changed$' "$b/rc-changes" || true
-if grep -qx services-changed "$b/rc-changes"; then
-    reload_init
+# Changed services: process 1 of this root (ours) reads rc.conf again (SIGHUP).
+if grep -qx services-changed "$b/rc-changes" && same_root; then
+    p1=$(readlink /proc/1/exe 2>/dev/null || true)
+    [ "$p1" != /init ] && [ "$p1" != "$lib/init" ] || kill -HUP 1
 fi
 # The framebuffer programs' text is Terminus of the screen's scale (screen.c);
 # font.psf, the size at scale 1, is used when those cannot be read, as in the

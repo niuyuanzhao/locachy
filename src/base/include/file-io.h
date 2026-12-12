@@ -47,6 +47,9 @@ int base_read_ll(const char *path, long long *out);
 /* Trim spaces/tabs and stop at the first CR/LF in root/[sub/]attr. */
 int base_read_attr(const char *root, const char *sub, const char *attr, char *out, size_t size);
 int base_read_attr_ll(const char *root, const char *sub, const char *attr, long long *out);
+/* 1 when some entry of root (not a dot entry) has a readable root/ENTRY/attr
+ * (an IIO accelerometer: attr in_accel_x_raw), else 0. */
+int base_dir_any_attr(const char *root, const char *attr);
 
 /* Read up to max bytes at fd's current offset, retrying interrupted reads. */
 ssize_t base_read_bytes_fd(int fd, void *buf, size_t max);

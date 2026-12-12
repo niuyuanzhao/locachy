@@ -494,6 +494,7 @@ check screens env LOCACHY_SCREENS_TEST_OUT="$out/screens" bash "$src/tools/test-
 check files sh "$src/tools/test-files.sh" "$out/files"
 check fonts sh "$src/tools/test-fonts.sh" "$out/fonts" # fontconfig's fonts in fixture configurations
 check app-init sh "$src/tools/test-app-init.sh" "$out/app-init"
+check build-pool sh "$src/tools/test-build-pool.sh" "$out/build-pool"
 # Process 1's application start, stop and cleanup generations: real processes and fixture cgroups.
 SERIAL='SIGKILL to every process ID in its event log, reaped ones too (a reused ID is any step'"'"'s)' \
     check apps-lifecycle sh "$src/tools/test-apps-lifecycle.sh" "$out/apps-lifecycle"

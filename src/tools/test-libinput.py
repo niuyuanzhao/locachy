@@ -144,7 +144,9 @@ pkgname = libinput-tools
         self.assertIn("archlinux%2Fpackaging%2Fpackages%2Flibinput", url)
         if "/repository/tags/" in url:
             tag = urllib.parse.unquote(url.split("/repository/tags/", 1)[1])
-            return json.dumps({"name": tag, "commit": {"id": "a" * 40}}).encode()
+            # A commit names one tree: changed upstream files are another commit.
+            commit = hashlib.sha1(repr(sorted(self.remote.items())).encode()).hexdigest()
+            return json.dumps({"name": tag, "commit": {"id": commit}}).encode()
         if "/repository/tree?" in url:
             return json.dumps([{"path": n, "type": "blob", "mode": "100644"} for n in self.remote]).encode()
         encoded = url.split("/repository/files/", 1)[1].split("/raw?", 1)[0]

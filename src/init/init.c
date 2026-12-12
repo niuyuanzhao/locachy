@@ -2890,21 +2890,6 @@ static struct tablet_derived tablet_step(struct tablet_state *s, enum tablet_eve
     return tablet_derive(s);
 }
 
-static int tablet_has_iio_accel(void)
-{
-    DIR *d = opendir(IIO_DEVICES_DIR);
-    if (!d) return 0;
-    int found = 0;
-    for (struct dirent *e; !found && (e = readdir(d)) != NULL;) {
-        if (e->d_name[0] == '.') continue;
-        char path[320];
-        int n = snprintf(path, sizeof path, "%s/%s/in_accel_x_raw", IIO_DEVICES_DIR, e->d_name);
-        if (n > 0 && (size_t)n < sizeof path && access(path, R_OK) == 0) found = 1;
-    }
-    closedir(d);
-    return found;
-}
-
 static int suppressed_keys_down(int fd)
 {
     unsigned long down[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
@@ -5430,7 +5415,7 @@ int main(void)
     keys_leds(1);
     int nk = keys_open(), npfd = system_inputs(pfd, 8), npfd_boot = npfd, system_lost = 0;
     tablet.has_switch = ntablet_sw > 0;
-    tablet.has_accel = tablet_has_iio_accel();
+    tablet.has_accel = base_dir_any_attr(IIO_DEVICES_DIR, "in_accel_x_raw");
     tablet_apply(tablet.has_switch ? (tablet_switch_state() ? TABLET_EV_SWITCH_ON : TABLET_EV_SWITCH_OFF)
                                    : TABLET_EV_RECOMPUTE,
                  tablet.has_switch ? "SW_TABLET_MODE" : NULL, 0);
@@ -5594,7 +5579,7 @@ int main(void)
                     if (si.ssi_signo == SIGCHLD) reap();
                     else if (si.ssi_signo == SIGHUP && rooted) {
                         read_settings();
-                        tablet.has_accel = tablet_has_iio_accel();
+                        tablet.has_accel = base_dir_any_attr(IIO_DEVICES_DIR, "in_accel_x_raw");
                         tablet_apply(TABLET_EV_RECOMPUTE, "SIGHUP", 1);
                         if (zram_enabled && !zram_active) zram_swap_set(1, NULL);
                         else if (!zram_enabled && zram_active) zram_swap_set(0, "rc.conf zram=0");
@@ -5636,7 +5621,7 @@ int main(void)
                     system_lost = npfd < npfd_boot;
                     lid_again = nlid > 0;
                     tablet.has_switch = ntablet_sw > 0;
-                    tablet.has_accel = tablet_has_iio_accel();
+                    tablet.has_accel = base_dir_any_attr(IIO_DEVICES_DIR, "in_accel_x_raw");
                     if (tablet.has_switch && !had_sw) {
                         tablet_apply(tablet_switch_state() ? TABLET_EV_SWITCH_ON : TABLET_EV_SWITCH_OFF,
                                      "SW_TABLET_MODE hotplug", 1);

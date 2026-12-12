@@ -27,9 +27,10 @@ LOCachy reads the repositories only through such a set:
 - the fresh root (make-root.sh);
 - the repository check (locachy-repos).
 
-record() notes the databases LOCachy published to the host. check() tells
-locachy-pacman-guard when a pacman -Sy typed by hand has replaced them with the
-raw ones, on which pacman resolves the stack first-repository-first.
+record() notes the databases LOCachy published to the host.
+published_mismatch() tells locachy-pacman-guard when a pacman -Sy typed by hand
+has replaced them with the raw ones, on which pacman resolves the stack
+first-repository-first.
 
   python3 -I locachy_stack.py merge --config FILE --from SYNC_DIR --to SYNC_DIR
   python3 -I locachy_stack.py record --sync SYNC_DIR --file RECORD
@@ -54,6 +55,7 @@ sys.dont_write_bytecode = True
 _HERE = os.path.dirname(os.path.realpath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+import locachy_config  # noqa: E402
 RECORD = "/var/lib/locachy/sync-published.json"
 _BAD_DB_SIG_RE = re.compile(r"^error:\s+([A-Za-z0-9._+-]+):\s+signature from .* is invalid$", re.M)
 _MAX_SIG_FALLBACKS = 3
@@ -108,9 +110,7 @@ def local_db_records(db_path="/var/lib/pacman/local", *, name=None, strict=False
     where depends/provides have version constraints stripped and raw_* retain exact desc lines.
     """
     records = {}
-    if not os.path.isdir(db_path):
-        return records
-    try:
+    try:  # none when db_path is missing or not a directory
         entries_list = sorted(os.listdir(db_path))
     except OSError:
         return records
@@ -227,12 +227,24 @@ def place_db_with_sig(source_db, target_db):
 
 
 def published_mismatch(sync, config, record_path=RECORD):
-    """None when sync matches the published record (or no record exists yet),
-    else a description of what differs. Fails closed if the check errors."""
+    """None when each repository database of config in sync is the one LOCachy
+    published (or nothing is recorded yet), else what differs. Fails closed if
+    the check errors."""
     try:
-        return None if not os.path.exists(record_path) else check(sync, repositories(config), record_path)
+        with open(record_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        return f"the record of published repository databases is unreadable ({e})"
+    try:
+        for name in (repo + ".db" for repo in repositories(config)):
+            db = os.path.join(sync, name)
+            if os.path.isfile(db) and data.get(name) != locachy_config.sha256_file(db):
+                return f"{name} is not the database LOCachy published"
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         return f"the published repository databases cannot be checked ({e})"
+    return None
 
 
 def entries(db, tree):
@@ -278,33 +290,26 @@ def merge(source, target, repos):
             losing = sorted(e for e, (name, _) in found.items() if best[name][0] != repo)
             summary[repo] = (len(found) - len(losing), len(losing))
             written.update((repo + ".db", repo + ".db.sig"))
-            if not losing:
-                # Unchanged: the database and its signature go over as they are.
-                # In place (source and target the same), there is nothing to copy.
-                if os.path.abspath(db) != os.path.abspath(out):
-                    place_file(db, out)
-                    if os.path.isfile(db + ".sig"):
-                        place_file(db + ".sig", out + ".sig")
-                    else:
-                        Path(out + ".sig").unlink(missing_ok=True)
-                continue
-            tree = os.path.join(work, repo)
-            for entry in losing:
-                shutil.rmtree(os.path.join(tree, entry))
-            rewritten = os.path.join(work, repo + ".db")
-            subprocess.run(["bsdtar", "-czf", rewritten, "-C", tree, "-T", "-"],
-                           input="".join(e + "\n" for e in sorted(os.listdir(tree))),
-                           text=True, check=True)
-            # Time 0. pacman's refresh downloads a database only when the
-            # mirror's is newer than the file, and for one that is not newer
-            # still fetches a signature the file lacks: the original's, which
-            # this rewritten database never matches, and every later pacman
-            # command fails on it. Older than any mirror, a plain pacman -Sy
-            # downloads it again whole, with its signature (and the record
-            # then tells locachy-pacman-guard it was replaced).
-            os.utime(rewritten, (0, 0))
-            Path(out + ".sig").unlink(missing_ok=True)
-            place_file(rewritten, out)
+            if losing:
+                tree = os.path.join(work, repo)
+                for entry in losing:
+                    shutil.rmtree(os.path.join(tree, entry))
+                db = os.path.join(work, repo + ".db")  # rewritten, with no signature beside it
+                subprocess.run(["bsdtar", "-czf", db, "-C", tree, "-T", "-"],
+                               input="".join(e + "\n" for e in sorted(os.listdir(tree))),
+                               text=True, check=True)
+                # Time 0. pacman's refresh downloads a database only when the
+                # mirror's is newer than the file, and for one that is not newer
+                # still fetches a signature the file lacks: the original's, which
+                # this rewritten database never matches, and every later pacman
+                # command fails on it. Older than any mirror, a plain pacman -Sy
+                # downloads it again whole, with its signature (and the record
+                # then tells locachy-pacman-guard it was replaced).
+                os.utime(db, (0, 0))
+            # Unchanged, the database and its signature go over as they are; in
+            # place (source and target the same), there is nothing to copy.
+            if os.path.abspath(db) != os.path.abspath(out):
+                place_db_with_sig(db, out)
         for name in os.listdir(target):
             # A copy an interrupted merge left, and databases of repositories
             # no longer listed.
@@ -316,14 +321,8 @@ def merge(source, target, repos):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def digest(path):
-    import locachy_config
-    return locachy_config.sha256_file(path)
-
-
 def record(sync, path=RECORD):
     """Note the sha256 of each repository database in sync, as LOCachy published it."""
-    import locachy_config
     data = {name: locachy_config.sha256_file(os.path.join(sync, name)) for name in sorted(os.listdir(sync))
             if name.endswith(".db") and os.path.isfile(os.path.join(sync, name))}
     locachy_config.atomic_write_bytes(path, (json.dumps(data, sort_keys=True, indent=1) + "\n").encode("utf-8"),
@@ -364,18 +363,40 @@ def _write_fallback_config(src_config, dst_config, overrides):
     os.chmod(dst_config, 0o644)
 
 
-def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
-                 disable_sandbox_filesystem=False, epoch_date=False, repos=None,
-                 local_db=None, gpgdir=None, show_output=False, merge_view=None):
-    """Refresh private raw databases in clean staging, then merge; keep raw view.
+def _fingerprints(directory):
+    """{name: [sha256, mtime_ns]} of each regular file in directory, None for
+    any other entry; {} when there is no such directory."""
+    try:
+        names = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return {}
+    found = {}
+    for name in names:
+        path = os.path.join(directory, name)
+        found[name] = ([locachy_config.sha256_file(path), os.stat(path).st_mtime_ns]
+                       if os.path.isfile(path) and not os.path.islink(path) else None)
+    return found
 
-    Refreshing into a fresh empty staging directory avoids verifying stale local
-    .db/.db.sig/.part files before download. When a mirror serves HTTP 200 with
-    an invalid PGP database signature (which libalpm does not fall back from),
-    visibly retry the affected repository against its next configured mirror(s)
-    without weakening SigLevel.
+
+def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
+                 disable_sandbox_filesystem=False, repos=None,
+                 local_db=None, gpgdir=None, show_output=False, merge_view=None):
+    """Refresh private raw databases in a fresh staging directory, then merge;
+    keep the raw view.
+
+    Staged first: each NAME.db (with its NAME.db.sig) exactly as the last
+    merge's record (stack-merge.json beside raw/sync) has it, bytes and mirror
+    time; never a .part or unrecorded file. pacman -Sy (not -Syy) then fetches
+    a database only when the mirror's is newer (If-Modified-Since) and verifies
+    every one, a kept one against the signature the mirror serves now. A
+    repository that fails verification with its kept copy is fetched again
+    whole; one whose fetched database has an invalid PGP signature (libalpm
+    does not fall back) is retried visibly on its next mirror(s), SigLevel
+    unchanged. When the databases, repositories, this module and the merged
+    view all match the record, the merge is skipped. merge_view must merge
+    raw/sync into dbpath/sync over the repositories of repos or config, as
+    merge_linked does.
     """
-    _ = epoch_date  # always stages in a clean sync dir so stale bytes are never reused
     raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(dbpath, "raw")
     raw_sync, raw_local = os.path.join(raw, "sync"), os.path.join(raw, "local")
     os.makedirs(raw_sync, mode=0o755, exist_ok=True)
@@ -387,6 +408,18 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
     elif not os.path.islink(raw_local) or os.path.realpath(raw_local) != os.path.realpath(local_db):
         raise RuntimeError(f"{raw_local} is not the checked view's local database link")
 
+    refreshed = repositories(config)
+    order = list(repos) if repos is not None else refreshed
+    record_path = os.path.join(raw, "stack-merge.json")
+    try:
+        known = locachy_config.read_json(record_path, {})
+    except (OSError, ValueError) as e:
+        print(f"locachy-stack: {record_path} is unreadable ({e}); every database is fetched whole",
+              file=sys.stderr, flush=True)
+        known = {}
+    known = known if isinstance(known, dict) else {}
+    vouched = known.get("inputs") if isinstance(known.get("inputs"), dict) else {}
+
     deadline = (time.monotonic() + timeout) if timeout is not None else None
     stage = tempfile.mkdtemp(prefix=".locachy-sync-", dir=raw)
     try:
@@ -397,11 +430,20 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
             os.makedirs(stage_local, mode=0o755, exist_ok=True)
         else:
             os.symlink(local_db, stage_local)
+        # Staged: the database of each repository pacman refreshes whose pair
+        # is the recorded one, with its time.
+        present, seeded = _fingerprints(raw_sync), set()
+        for repo in refreshed:
+            pair = (repo + ".db", repo + ".db.sig")
+            if present.get(pair[0]) and all(present.get(name) == vouched.get(name) for name in pair):
+                for name in pair:
+                    if present.get(name):
+                        shutil.copy2(os.path.join(raw_sync, name), os.path.join(stage_sync, name))
+                seeded.add(repo)
 
         active_config = os.fspath(config)
-        servers_cache, skipped = {}, {}
+        servers_cache, skipped, rem = {}, {}, timeout
         while True:
-            rem = timeout if not skipped else (None if deadline is None else max(1.0, deadline - time.monotonic()))
             cmd = ["pacman", "-Sy"] + (["--disable-sandbox-filesystem"] if disable_sandbox_filesystem else []) + [
                 "--dbpath", stage, "--logfile", "/dev/null", "--config", active_config
             ] + (["--gpgdir", os.fspath(gpgdir)] if gpgdir is not None else [])
@@ -417,8 +459,13 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
             bad_repos = list(dict.fromkeys(_BAD_DB_SIG_RE.findall(output)))
             if p.returncode == 0 and not bad_repos:
                 break
+            # A kept copy that does not verify (the mirror's signature is for another
+            # database, a key changed) is dropped and fetched from the same mirror.
+            kept = [repo for repo in bad_repos if repo in seeded]
             advanced = []
             for repo in bad_repos:
+                if repo in seeded:
+                    continue
                 if repo not in servers_cache:
                     servers_cache[repo] = _repo_servers(config, repo)
                 urls = servers_cache[repo]
@@ -426,20 +473,28 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
                 if used < _MAX_SIG_FALLBACKS and used + 1 < len(urls):
                     skipped[repo] = used + 1
                     advanced.append((repo, urls[used], urls[used + 1]))
-            if not advanced or (deadline is not None and time.monotonic() >= deadline):
+            if not (kept or advanced) or (deadline is not None and time.monotonic() >= deadline):
                 raise RuntimeError("repository refresh failed" +
                                    (":\n" + output if output else f" (pacman exit {p.returncode})"))
+            for repo in kept:
+                print(f"locachy-stack: {repo}: did not verify with the copy kept from the last refresh in place; "
+                      "fetching it again whole", file=sys.stderr, flush=True)
             for repo, bad_url, next_url in advanced:
                 print(f"locachy-stack: {repo}: PGP signature invalid on {bad_url}; retrying with {next_url}",
                       file=sys.stderr, flush=True)
+            for repo in kept + [repo for repo, _, _ in advanced]:
+                seeded.discard(repo)
                 for suffix in (".db", ".db.sig"):
                     Path(stage_sync, repo + suffix).unlink(missing_ok=True)
             for name in os.listdir(stage_sync):
                 if name.endswith(".part"):
                     Path(stage_sync, name).unlink(missing_ok=True)
-            active_config = os.path.join(stage, "pacman-retry.conf")
-            _write_fallback_config(config, active_config,
-                                   {r: servers_cache[r][n:] for r, n in skipped.items()})
+            if advanced:
+                active_config = os.path.join(stage, "pacman-retry.conf")
+                _write_fallback_config(config, active_config,
+                                       {r: servers_cache[r][n:] for r, n in skipped.items()})
+            # A retry has what is left of the one timeout.
+            rem = None if deadline is None else max(1.0, deadline - time.monotonic())
 
         if output and show_output:
             print(output, file=sys.stderr, flush=True)
@@ -457,11 +512,22 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
+    # The record is of one complete merge (its inputs and output), replaced only
+    # after another completes: a failed or interrupted one leaves no match.
+    target, local = os.path.join(dbpath, "sync"), os.path.join(dbpath, "local")
+    inputs, code = _fingerprints(raw_sync), locachy_config.sha256_file(os.path.realpath(__file__))
+    linked = local_db is None or (os.path.islink(local) and os.readlink(local) == local_db)
+    if (linked and known.get("code") == code and known.get("repos") == order and known.get("inputs") == inputs
+            and known.get("outputs") == _fingerprints(target)):
+        return
     if merge_view is not None:
-        return merge_view()
-    if local_db is not None:
-        return merge_linked(raw_sync, dbpath, local_db, config, repos)
-    return merge(raw_sync, os.path.join(dbpath, "sync"), repos if repos is not None else repositories(config))
+        merge_view()
+    elif local_db is not None:
+        merge_linked(raw_sync, dbpath, local_db, config, order)
+    else:
+        merge(raw_sync, target, order)
+    locachy_config.write_json_atomic(record_path, {"code": code, "repos": order, "inputs": inputs,
+                                                   "outputs": _fingerprints(target)}, locked=False)
 
 
 def merge_linked(raw_sync, dbpath, local_db, config, repos=None):
@@ -520,7 +586,7 @@ def trusted_fingerprints(keyrings_dir="/usr/share/pacman/keyrings") -> list[str]
     kdir = Path(keyrings_dir)
     if not kdir.is_dir():
         return []
-    seen, ordered = set(), []
+    ordered = {}
     for path in sorted(kdir.glob("*-trusted")):
         if not path.is_file() or path.is_symlink():
             continue
@@ -530,11 +596,8 @@ def trusted_fingerprints(keyrings_dir="/usr/share/pacman/keyrings") -> list[str]
                 continue
             fpr = line.split(":", 1)[0].strip()
             if _FPR40_RE.fullmatch(fpr):
-                upper = fpr.upper()
-                if upper not in seen:
-                    seen.add(upper)
-                    ordered.append(upper)
-    return ordered
+                ordered[fpr.upper()] = None
+    return list(ordered)
 
 
 def _kill_gpg_daemons(homedir):
@@ -628,24 +691,6 @@ def rebuild_gpgdir(gpgdir, keyrings_dir="/usr/share/pacman/keyrings", *, net=Non
         if os.path.lexists(stage):
             _kill_gpg_daemons(stage)
             shutil.rmtree(stage, ignore_errors=True)
-
-
-def check(sync, repos, path=RECORD):
-    """None when each listed repository's database in sync is the one LOCachy
-    published, else what differs."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return "LOCachy has not published its merged repository databases here yet"
-    except (OSError, ValueError) as e:
-        return f"the record of published repository databases is unreadable ({e})"
-    for repo in repos:
-        name = repo + ".db"
-        db = os.path.join(sync, name)
-        if os.path.isfile(db) and data.get(name) != digest(db):
-            return f"{name} is not the database LOCachy published"
-    return None
 
 
 def main(argv):

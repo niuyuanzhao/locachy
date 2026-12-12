@@ -9,5 +9,6 @@
   "adapter": "adapter.sh",
   "inputs": ["rfkill-skip-unreadable.patch"],
   "source_directory": "bluetui",
-  "gate": "bluetui-rfkill-smoke-v1"
+  "gate": "bluetui-rfkill-smoke-v1",
+  "jobserver": "cargo"
 }
