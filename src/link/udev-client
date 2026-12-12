@@ -24,13 +24,18 @@ set -eu
 mkdir -p /run/udev
 rm -f /run/udev/locachy-settled
 # Create static kernel device nodes from modules.devname (/dev/loop-control,
-# /dev/mapper/control, /dev/fuse, /dev/net/tun, etc.) just as
-# kmod-static-nodes.service + systemd-tmpfiles-setup-dev.service do at boot,
-# so opening an unloaded driver's control node triggers module autoloading.
+# /dev/mapper/control, /dev/fuse, /dev/net/tun, etc.), so opening an unloaded
+# driver's control node triggers module autoloading. systemd-tmpfiles is given
+# only the list kmod writes from the running kernel's modules.devname, never
+# the rules packages ship; udevd sets the nodes' permissions from its rules
+# (static_node=) when it starts below.
 if command -v kmod >/dev/null 2>&1 && command -v systemd-tmpfiles >/dev/null 2>&1; then
-    mkdir -p /run/tmpfiles.d
-    kmod static-nodes --format=tmpfiles --output=/run/tmpfiles.d/static-nodes.conf 2>/dev/null || true
-    systemd-tmpfiles --prefix=/dev --create --boot 2>/dev/null || true
+    if kmod static-nodes --format=tmpfiles --output=/run/udev/static-nodes.conf; then
+        systemd-tmpfiles --create --boot /run/udev/static-nodes.conf ||
+            echo "udev-client: static device nodes not all created (status $?)" >&2
+    else
+        echo "udev-client: kmod static-nodes failed; unloaded drivers' nodes are missing" >&2
+    fi
 fi
 /usr/lib/systemd/systemd-udevd &
 udevd=$!

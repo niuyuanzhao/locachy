@@ -299,10 +299,14 @@ boot image, the rebuild, and `92-locachy-runtime.hook`) never run in it: a
 build's own pacman, installing build dependencies such as `dkms` for an AUR
 package, neither takes the host's package domain nor touches host services or
 rebuilds the host. On the live host (where LOCachy's PID 1 runs without
-systemd), `92-locachy-runtime.hook` (`locachy-runtime-hook`) runs the upstream
-tools skipped by `systemd-hook` when matching files change: `udevadm control
---reload` (and trigger/settle unless disabled), system D-Bus `ReloadConfig`,
-`systemd-sysctl`, `systemd-binfmt`, and `systemd-modules-load`.
+systemd), `92-locachy-runtime.hook` (`locachy-runtime-hook`) makes the services
+LOCachy already runs reload what a transaction changed: `udevadm control
+--reload` (and trigger/settle unless disabled) for udev rules, and system D-Bus
+`ReloadConfig` for bus configuration. That is all it does. sysctl, binfmt,
+tmpfiles and modules-load files that packages ship are not applied, by this hook
+or at boot: process 1 applies only LOCachy's own
+`/usr/local/lib/sysctl.d/50-locachy.conf`, and widening what runs or changes at
+boot is a person's decision, not something a package update does.
 
 ## Package keyring maintenance
 

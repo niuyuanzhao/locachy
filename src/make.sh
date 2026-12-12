@@ -62,8 +62,8 @@
 #   /etc/pacman.d/hooks/90-locachy-boot.hook   by pacman for a new kernel or microcode
 #   /etc/pacman.d/hooks/91-locachy-rebuild.hook  all of this again (locachy-pkg rebuild),
 #                                              by pacman after any package changes
-#   /etc/pacman.d/hooks/92-locachy-runtime.hook  runtime config reload (udev, D-Bus, sysctl,
-#                                              binfmt, modules-load) under LOCachy's PID 1
+#   /etc/pacman.d/hooks/92-locachy-runtime.hook  udev and system D-Bus reload their
+#                                              configuration after a package changes it
 # With --boot, also process 1, and then the boot files (locachy-boot: in
 # /usr/local/lib/locachy/boot/, and on the ESP if it is mounted; only needed
 # when init/ or base/ as linked into process 1 change; they take effect at

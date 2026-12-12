@@ -5385,23 +5385,15 @@ int main(void)
         if (chmod("/run/user/0", 0711) < 0) {
             say("init: chmod /run/user/0: %s", strerror(errno));
         }
-        char *const sysctl[] = { "systemd-sysctl", NULL };
+        /* LOCachy's own kernel settings, and nothing else: given a file,
+         * systemd-sysctl applies that file only, not what packages put in
+         * sysctl.d. No package-driven boot engine (tmpfiles, binfmt) runs
+         * here: process 1 owns what changes at boot. */
+        char *const sysctl[] = { "systemd-sysctl", "/usr/local/lib/sysctl.d/50-locachy.conf", NULL };
         int kstatus = access("/usr/lib/systemd/systemd-sysctl", X_OK) == 0 ?
                       run("/usr/lib/systemd/systemd-sysctl", sysctl, 0, NULL, 0) : 0;
         if (kstatus != 0) {
-            say("init: systemd-sysctl did not apply its settings (status %d)", kstatus);
-        }
-        char *const tmpfiles[] = { "systemd-tmpfiles", "--create", "--boot", "--exclude-prefix=/dev", NULL };
-        int tstatus = access("/usr/bin/systemd-tmpfiles", X_OK) == 0 ?
-                      run("/usr/bin/systemd-tmpfiles", tmpfiles, 0, NULL, 0) : 0;
-        if (tstatus != 0) {
-            say("init: systemd-tmpfiles did not finish cleanly (status %d)", tstatus);
-        }
-        char *const binfmt[] = { "systemd-binfmt", NULL };
-        int bstatus = access("/usr/lib/systemd/systemd-binfmt", X_OK) == 0 ?
-                      run("/usr/lib/systemd/systemd-binfmt", binfmt, 0, NULL, 0) : 0;
-        if (bstatus != 0) {
-            say("init: systemd-binfmt did not apply its settings (status %d)", bstatus);
+            say("init: systemd-sysctl did not apply 50-locachy.conf (status %d)", kstatus);
         }
         save_log();
         read_settings();

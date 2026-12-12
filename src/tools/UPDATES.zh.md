@@ -220,8 +220,11 @@ LOCachy 发布的那一份（例如手动执行过 `pacman -Sy`），且不做�
 `/etc/pacman.d/hooks`（这个 guard、启动映像、重建以及 `92-locachy-runtime.hook`）不会在其中运行：
 构建自身的 pacman 为 AUR 包装构建依赖（例如 `dkms`）时，既不会占用宿主的软件包域，也不会影响宿主服务或重建宿主。
 在运行 LOCachy 进程 1（无 systemd）的实机宿主上，`92-locachy-runtime.hook`（`locachy-runtime-hook`）
-会在对应路径变更后补跑上游被 `systemd-hook` 跳过的运行时热重载：udev 规则重载（以及在未禁用时触发/等待）、
-系统 D-Bus `ReloadConfig`、`systemd-sysctl`、`systemd-binfmt` 与 `systemd-modules-load`。
+让 LOCachy 已经在运行的服务重新读取这次事务改动的配置：udev 规则变了就 `udevadm control --reload`
+（未禁用时再触发并等待），系统 D-Bus 配置变了就 `ReloadConfig`。它只做这两件事。软件包自带的
+sysctl、binfmt、tmpfiles 和 modules-load 文件，无论这个钩子还是开机流程都不会套用：进程 1 只套用
+LOCachy 自己的 `/usr/local/lib/sysctl.d/50-locachy.conf`；开机时要多执行或多改什么，由人决定，
+不随软件包更新自动发生。
 
 ## 软件包密钥环维护
 

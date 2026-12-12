@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Hermetic unit tests for link/locachy-runtime-hook and link/92-locachy-runtime.hook.
+"""Hermetic unit tests for link/locachy-runtime-hook and link/92-locachy-runtime.hook,
+and the boot-path boundary beside them: no package-driven engine (tmpfiles,
+binfmt, modules-load, unrestricted sysctl) runs at boot or after a transaction.
 
   python3 -I -B tools/test-runtime-hook.py
 """
@@ -13,6 +15,8 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[1]
 HOOK_SCRIPT = SOURCE / "link/locachy-runtime-hook"
 HOOK_FILE = SOURCE / "link/92-locachy-runtime.hook"
+INIT_C = SOURCE / "init/init.c"
+UDEV_CLIENT = SOURCE / "link/udev-client"
 
 
 def _make_stub(path: Path, name: str, log_file: Path, rc: int = 0, stderr_msg: str = "") -> Path:
@@ -39,16 +43,12 @@ class RuntimeHookTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.systemd_lib = self.root / "systemd"
-        self.systemd_lib.mkdir()
         self.log = self.root / "calls.log"
         self.sockets = []
         self.addCleanup(self._close_sockets)
 
         self.udev_sock = self.root / "udev.sock"
         self.dbus_sock = self.root / "dbus.sock"
-        self.binfmt_dir = self.root / "binfmt_misc"
-        self.binfmt_dir.mkdir()
         self.no_trigger = self.root / "do-not-udevadm-trigger-on-update"
 
         self._bind_unix(self.udev_sock)
@@ -59,11 +59,9 @@ class RuntimeHookTests(unittest.TestCase):
         _make_stub(self.bin / "systemd-notify", "systemd-notify", self.log, rc=1)
         _make_stub(self.bin / "udevadm", "udevadm", self.log, rc=0)
         _make_stub(self.bin / "dbus-send", "dbus-send", self.log, rc=0)
-        self.sysctl_bin = _make_stub(self.systemd_lib / "systemd-sysctl", "systemd-sysctl", self.log, rc=0)
-        self.binfmt_bin = _make_stub(self.systemd_lib / "systemd-binfmt", "systemd-binfmt", self.log, rc=0)
-        self.modload_bin = _make_stub(
-            self.systemd_lib / "systemd-modules-load", "systemd-modules-load", self.log, rc=0
-        )
+        # Package-driven engines on PATH: the hook must never call them.
+        for engine in ("systemd-sysctl", "systemd-binfmt", "systemd-modules-load", "systemd-tmpfiles"):
+            _make_stub(self.bin / engine, engine, self.log, rc=0)
 
     def _bind_unix(self, path: Path):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -81,10 +79,6 @@ class RuntimeHookTests(unittest.TestCase):
             "LOCACHY_TEST_UDEV_SOCKET": str(self.udev_sock),
             "LOCACHY_TEST_UDEV_NO_TRIGGER": str(self.no_trigger),
             "LOCACHY_TEST_DBUS_SOCKET": str(self.dbus_sock),
-            "LOCACHY_TEST_BINFMT_DIR": str(self.binfmt_dir),
-            "LOCACHY_TEST_SYSTEMD_SYSCTL": str(self.sysctl_bin),
-            "LOCACHY_TEST_SYSTEMD_BINFMT": str(self.binfmt_bin),
-            "LOCACHY_TEST_SYSTEMD_MODLOAD": str(self.modload_bin),
         }
         env.update(overrides)
         return env
@@ -129,18 +123,6 @@ class RuntimeHookTests(unittest.TestCase):
                     "org.freedesktop.DBus.ReloadConfig",
                 ],
             ),
-            (
-                ["usr/lib/sysctl.d/10-a.conf", "etc/sysctl.d/99-b.conf"],
-                ["systemd-sysctl"],
-            ),
-            (
-                ["usr/lib/binfmt.d/qemu.conf", "etc/binfmt.d/custom.conf"],
-                ["systemd-binfmt"],
-            ),
-            (
-                ["usr/lib/modules-load.d/a.conf", "etc/modules-load.d/b.conf"],
-                ["systemd-modules-load"],
-            ),
         ]
         for targets, expected in cases:
             with self.subTest(targets=targets):
@@ -152,6 +134,22 @@ class RuntimeHookTests(unittest.TestCase):
     def test_unrelated_targets_do_nothing(self):
         res, calls = self._run_hook(["usr/bin/foo", "etc/pacman.conf", "usr/lib/tmpfiles.d/foo.conf"])
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(calls, [])
+
+    def test_package_engine_files_are_never_applied(self):
+        # A package shipping sysctl, binfmt, modules-load or tmpfiles files
+        # changes nothing on the running system.
+        res, calls = self._run_hook([
+            "usr/lib/sysctl.d/50-coredump.conf",
+            "etc/sysctl.d/99-b.conf",
+            "usr/lib/binfmt.d/qemu.conf",
+            "etc/binfmt.d/custom.conf",
+            "usr/lib/modules-load.d/a.conf",
+            "etc/modules-load.d/b.conf",
+            "usr/lib/tmpfiles.d/systemd-nologin.conf",
+        ])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr, "")
         self.assertEqual(calls, [])
 
     def test_skip_when_chroot(self):
@@ -183,11 +181,9 @@ class RuntimeHookTests(unittest.TestCase):
             [
                 "usr/lib/udev/rules.d/10-a.rules",
                 "usr/share/dbus-1/system.d/a.conf",
-                "usr/lib/binfmt.d/a.conf",
             ],
             LOCACHY_TEST_UDEV_SOCKET=str(self.root / "missing-udev.sock"),
             LOCACHY_TEST_DBUS_SOCKET=str(self.root / "missing-dbus.sock"),
-            LOCACHY_TEST_BINFMT_DIR=str(self.root / "missing-binfmt"),
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stderr, "")
@@ -200,17 +196,16 @@ class RuntimeHookTests(unittest.TestCase):
         self.assertEqual(calls, ["udevadm control --reload"])
 
     def test_warns_to_stderr_on_backend_failure_without_aborting(self):
-        _make_stub(self.systemd_lib / "systemd-sysctl", "systemd-sysctl", self.log, rc=3, stderr_msg="bad sysctl")
+        _make_stub(self.bin / "udevadm", "udevadm", self.log, rc=3, stderr_msg="udev refused")
         _make_stub(self.bin / "dbus-send", "dbus-send", self.log, rc=1, stderr_msg="dbus refused")
         res, calls = self._run_hook([
+            "usr/lib/udev/rules.d/10-a.rules",
             "usr/share/dbus-1/system.d/a.conf",
-            "usr/lib/sysctl.d/10-a.conf",
-            "usr/lib/modules-load.d/a.conf",
         ])
         self.assertEqual(res.returncode, 0)
+        self.assertIn("warning: udevadm control --reload failed (status 3)", res.stderr)
         self.assertIn("warning: dbus-send ReloadConfig failed (status 1)", res.stderr)
-        self.assertIn("warning: systemd-sysctl failed (status 3)", res.stderr)
-        self.assertIn("systemd-modules-load", calls)
+        self.assertEqual(calls[-1].split()[0], "dbus-send")
 
     def test_hook_file_syntax_and_exec_path(self):
         text = HOOK_FILE.read_text(encoding="utf-8")
@@ -242,12 +237,6 @@ class RuntimeHookTests(unittest.TestCase):
             "usr/share/dbus-1/system.d/*.conf",
             "etc/dbus-1/system.d/*.conf",
             "usr/share/dbus-1/system-services/*.service",
-            "usr/lib/sysctl.d/*.conf",
-            "etc/sysctl.d/*.conf",
-            "usr/lib/binfmt.d/*.conf",
-            "etc/binfmt.d/*.conf",
-            "usr/lib/modules-load.d/*.conf",
-            "etc/modules-load.d/*.conf",
         }
         self.assertEqual(set(targets), expected_targets)
 
@@ -255,6 +244,41 @@ class RuntimeHookTests(unittest.TestCase):
         self.assertIn("When = PostTransaction", action)
         self.assertIn("Exec = /usr/local/lib/locachy/locachy-runtime-hook", action)
         self.assertIn("NeedsTargets", action)
+
+
+class BootPathBoundaryTests(unittest.TestCase):
+    """Process 1 and its boot services run no engine that applies whatever
+    packages ship; a systemd tool is only ever given LOCachy's own file."""
+
+    ENGINES = ("systemd-binfmt", "systemd-modules-load", "systemd-tmpfiles", "systemd-sysctl")
+
+    def _argv_lines(self, text, engine):
+        return [line.strip() for line in text.splitlines()
+                if engine in line and not line.lstrip().startswith(("#", "/*", "*", "//"))]
+
+    def test_init_applies_only_locachy_sysctl_file(self):
+        text = INIT_C.read_text(encoding="utf-8")
+        for engine in ("systemd-binfmt", "systemd-modules-load", "systemd-tmpfiles"):
+            self.assertEqual(self._argv_lines(text, engine), [], engine)
+        argv = [line for line in self._argv_lines(text, "systemd-sysctl") if line.startswith("char *const")]
+        self.assertEqual(len(argv), 1, argv)
+        self.assertIn('"/usr/local/lib/sysctl.d/50-locachy.conf"', argv[0])
+
+    def test_udev_client_gives_tmpfiles_only_the_kmod_list(self):
+        text = UDEV_CLIENT.read_text(encoding="utf-8")
+        for engine in ("systemd-binfmt", "systemd-modules-load", "systemd-sysctl"):
+            self.assertEqual(self._argv_lines(text, engine), [], engine)
+        calls = [line for line in self._argv_lines(text, "systemd-tmpfiles")
+                 if not line.startswith(("if ", "command "))]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("/run/udev/static-nodes.conf", calls[0])
+        self.assertNotIn("--prefix", calls[0])
+        self.assertIn("kmod static-nodes --format=tmpfiles --output=/run/udev/static-nodes.conf", text)
+
+    def test_hook_script_calls_no_engine(self):
+        text = HOOK_SCRIPT.read_text(encoding="utf-8")
+        for engine in self.ENGINES:
+            self.assertEqual(self._argv_lines(text, engine), [], engine)
 
 
 if __name__ == "__main__":
