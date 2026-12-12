@@ -106,43 +106,42 @@ upstream EFI construction functions and systemd-boot in sequential two-vCPU,
 512-MiB OVMF usb-bot/scsi-cd guests. It checks the FAT attribute, reproduces the
 unpatched write-protected failure, and boots the patched image to a tiny init.
 
-## Live / Rescue ISO Secure Boot (Microsoft-signed shim)
+## Live / Rescue ISO Secure Boot (a distribution-signed chain)
 
-When built with Secure Boot signing enabled, the installer/rescue ISO uses the
-standard upstream Microsoft-signed `shim-signed` chain (`shimx64.efi` and
-`mmx64.efi`, default directory `/usr/share/shim-signed`, overridable with
-`LOCACHY_ISO_SHIM_DIR`):
+The installation medium starts with Secure Boot on, without a prompt and
+without any key of LOCachy's own, on every machine whose firmware trusts
+Microsoft's UEFI CA: factory-default machines and LOCachy installations with
+their own keys plus Microsoft's (`sbctl enroll-keys --microsoft`, which carries
+both the 2011 and the 2023 CAs). It uses a chain its distribution signs, as
+shipped:
 
-1. Firmware loads `\EFI\BOOT\BOOTx64.EFI`, which is the Microsoft-signed
-   `shimx64.efi`. Because it is signed by the Microsoft UEFI CA, it starts on
-   both factory-default Secure Boot machines and LOCachy installations enrolled
-   with `sbctl enroll-keys --microsoft`.
-2. `shimx64.efi` verifies and chains to `\EFI\BOOT\grubx64.efi` in the same
-   directory, which carries LOCachy's `sbsign`-signed `systemd-boot`.
-3. `systemd-boot` verifies and boots the `sbsign`-signed live kernel
-   (`vmlinuz-*`), offering both the Installer and LOCachy Rescue entries.
+1. Firmware loads `\EFI\BOOT\BOOTx64.EFI`: Fedora's Microsoft-signed
+   `shimx64.efi`.
+2. shim checks and starts `grubx64.efi` in the same directory: Fedora's GRUB,
+   signed with Fedora's key, which shim carries.
+3. GRUB reads `\EFI\BOOT\grub.cfg`, made from the medium's own boot entries
+   (Installer and LOCachy Rescue), and starts Fedora's signed kernel through
+   shim's verification, with LOCachy's initramfs.
 
-`make-installer.sh` selects the signing key through environment variables and
-records `secure_boot` (mode, shim filename, and DER certificate SHA-256) in
-`build.json`:
+The medium holds no secret, so its own initramfs and root are not signed: the
+disk still needs its passphrase, and the TPM opens it only for this machine's
+own signed images and Secure Boot state (PCR 7 records which authority started
+what; this chain does not reproduce it). With Secure Boot on, the kernel locks
+down (`integrity`): only the kernel's own signed modules load, which Rescue's
+work needs no more than (dm-crypt, file systems, the network).
 
-- `LOCACHY_ISO_SB_KEY` + `LOCACHY_ISO_SB_CERT`: sign with an explicit PEM key
-  and certificate (both must be set together). If signed with a machine's own
-  `sbctl` `db` key (`/var/lib/sbctl/keys/db/db.key` and `db.pem`), the ISO
-  boots on that machine with zero MOK prompt.
-- `LOCACHY_ISO_SB_EPHEMERAL=1`: generate a fresh RSA-4096 signing key under
-  `$work/sb/` (mode `0700`, never copied into the source tree or ISO). Official
-  CI releases use explicit signing secrets when configured and fall back to
-  ephemeral signing otherwise, printing the certificate SHA-256 in the build
-  log and `build.json`.
-- Unset: preserve the unsigned local development build and warn explicitly.
-
-Only the public DER certificate (`LOCACHY-ISO.cer`, placed at the ESP root and
-under `EFI/BOOT/LOCACHY-ISO.cer`) enters the ISO. On a machine whose firmware
-`db` does not already contain the signing key, `shimx64.efi` launches
-MokManager (`\EFI\BOOT\mmx64.efi`) on first boot: choose *Enroll key from
-disk*, select `LOCACHY-ISO.cer`, verify its SHA-256 fingerprint against the
-build record (`build.json` / release notes), confirm, and reboot. Secure Boot
-stays enabled throughout; trust is never enrolled automatically.
+`installer/sb-chain.py` takes the newest released Fedora's `shim-x64`,
+`grub2-efi-x64` and `kernel-core`/`kernel-modules-core`/`kernel-modules` from
+Fedora's repository metadata at build time, over HTTPS from Fedora's server,
+and checks every file against the metadata's SHA-256; at boot, shim, GRUB, the
+kernel and lockdown check every signature again. `make-installer.sh` puts the
+kernel and its modules into the live root (a `pkgbase` file names the kernel to
+mkinitcpio, which makes its initramfs with archiso's configuration), and
+`installer/iso-secureboot.sh`, run by mkarchiso before the EFI image is sized,
+installs shim, GRUB, MokManager and the menu. `build.json` records the release
+and package versions under `secure_boot`. When Fedora's repository cannot be
+reached, the medium is built without the chain and says so: it then starts only
+with Secure Boot off. `LOCACHY_ISO_SB=0` leaves the chain out. BIOS start keeps
+the medium's own kernel.
 
 Reference: [efibootmgr(8)](https://man.archlinux.org/man/efibootmgr.8.en).

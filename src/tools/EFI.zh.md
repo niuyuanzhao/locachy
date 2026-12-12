@@ -82,27 +82,16 @@ bash tools/test-efi-vm.sh RUNTIME_ROOT PACKAGE_CACHE NEW_OUTPUT
 systemd-boot，依次启动两 vCPU、512 MiB 的 OVMF usb-bot/scsi-cd 客机，检查 FAT
 属性、复现未修补的 write-protected 故障，并让修补后的镜像进入 tiny init。
 
-## 安装/救援 ISO 的安全启动（微软签名 shim）
+## 安装/救援 ISO 的安全启动（发行版签名的引导链）
 
-启用安全启动签名后，安装/救援 ISO 使用标准上游微软签名 `shim-signed` 引导链
-（`shimx64.efi` 与 `mmx64.efi`，默认目录 `/usr/share/shim-signed`，可用
-`LOCACHY_ISO_SHIM_DIR` 覆盖）：
+只要固件信任微软的 UEFI CA，安装介质就能在安全启动开启时直接启动，不弹任何提示，也不需要 LOCachy 自己的任何密钥。出厂状态的机器，以及同时登记了本机密钥和微软密钥的 LOCachy 安装（`sbctl enroll-keys --microsoft`，其中包含 2011 和 2023 两代 CA）都属于这种情况。介质使用的是发行版原样发布、由发行版签名的引导链：
 
-1. 固件加载 `\EFI\BOOT\BOOTx64.EFI`，即微软签名的 `shimx64.efi`。因为由微软 UEFI CA
-   签名，它在出厂默认安全启动的机器，以及使用 `sbctl enroll-keys --microsoft`
-   登记过密钥的 LOCachy 机器上都能直接启动。
-2. `shimx64.efi` 校验并链式启动同目录的 `\EFI\BOOT\grubx64.efi`，其中放置的是用
-   `sbsign` 签名的 `systemd-boot`。
-3. `systemd-boot` 校验并启动经 `sbsign` 签名的实时内核（`vmlinuz-*`），提供安装与
-   LOCachy Rescue 两个启动项。
+1. 固件加载 `\EFI\BOOT\BOOTx64.EFI`，即 Fedora 由微软签名的 `shimx64.efi`。
+2. shim 校验并启动同目录的 `grubx64.efi`：用 Fedora 密钥签名的 Fedora GRUB，shim 自带这把密钥。
+3. GRUB 读取 `\EFI\BOOT\grub.cfg`（由介质自己的启动项生成：安装器和 LOCachy Rescue），经 shim 校验后启动 Fedora 签名的内核，配合 LOCachy 自己的 initramfs。
 
-`make-installer.sh` 通过环境变量选择签名方式，并将 `secure_boot`（签名模式、shim
-文件名与 DER 证书 SHA-256）写入 `build.json`：
+介质里没有任何秘密，所以它自己的 initramfs 和根文件系统不签名：磁盘仍然需要口令；TPM 只为本机自己签名的映像和当时的安全启动状态解锁（PCR 7 记录了由哪个签发方启动了什么，这条链复现不了它）。安全启动开启时内核进入 lockdown（`integrity`），只加载内核自带的已签名模块；Rescue 需要的 dm-crypt、文件系统和网络都在其中。
 
-- `LOCACHY_ISO_SB_KEY` + `LOCACHY_ISO_SB_CERT`：使用指定的 PEM 私钥与证书签名（两者必须同时设置）。若直接用某台机器自己的 `sbctl` `db` 密钥（`/var/lib/sbctl/keys/db/db.key` 与 `db.pem`）签名，该机器可直接引导，无需 MOK 提示。
-- `LOCACHY_ISO_SB_EPHEMERAL=1`：在 `$work/sb/`（权限 `0700`，绝不进入源码树或 ISO）临时生成 RSA-4096 密钥对签名。官方构建流程在配置了签名凭据时使用固定密钥，未配置时回退为临时密钥签名，并在构建输出与 `build.json` 中记录证书 SHA-256 指纹。
-- 均未设置：保持未签名的本地构建行为，并明确提示该 ISO 未针对安全启动签名。
-
-只有公开的 DER 证书（`LOCACHY-ISO.cer`，同时放在 ESP 根目录与 `EFI/BOOT/LOCACHY-ISO.cer`）会进入 ISO。在固件 `db` 尚未收录该签名密钥的机器上，首次引导时 `shimx64.efi` 会进入 MokManager（`\EFI\BOOT\mmx64.efi`）：选择 *Enroll key from disk*，选中 `LOCACHY-ISO.cer`，对照 `build.json` 或发布说明核对其 SHA-256 指纹，确认后重启即可。全程无需关闭安全启动，也不会自动导入信任。
+`installer/sb-chain.py` 在构建时从 Fedora 仓库元数据中取最新正式版本的 `shim-x64`、`grub2-efi-x64` 以及 `kernel-core`/`kernel-modules-core`/`kernel-modules`，经 HTTPS 从 Fedora 官方服务器下载，并逐个文件对照元数据给出的 SHA-256 校验；启动时 shim、GRUB、内核和 lockdown 会再校验一遍签名。`make-installer.sh` 把该内核及其模块放进 live 根文件系统（用 `pkgbase` 文件把内核登记给 mkinitcpio，由它按 archiso 的配置生成 initramfs）；`installer/iso-secureboot.sh` 由 mkarchiso 在计算 EFI 映像大小之前调用，放入 shim、GRUB、MokManager 和菜单。`build.json` 的 `secure_boot` 记录所用的 Fedora 版本和各软件包版本。连不上 Fedora 仓库时，介质会在不带这条链的情况下构建，并明确说明：这时它只能在安全启动关闭时启动。`LOCACHY_ISO_SB=0` 表示不加入这条链。BIOS 启动仍使用介质自己的内核。
 
 参考：[efibootmgr(8)](https://man.archlinux.org/man/efibootmgr.8.en)。

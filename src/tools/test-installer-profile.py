@@ -127,7 +127,7 @@ class InstallerProfile(unittest.TestCase):
                         TEST_CALLS=str(self.calls), TEST_LIVE=str(self.live),
                         LOCACHY_APPS_SRC=str(self.apps), LOCACHY_APPS_REPO=self.APPS_URL,
                         LOCACHY_APPS_BRANCH="main", LOCACHY_APPS_COMMIT=self.APPS_EXPORT_BASE,
-                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+                        LOCACHY_ISO_SB="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.work = self.root / "work with spaces"
         self.out = self.root / "out"
 
@@ -383,259 +383,137 @@ class InstallerProfile(unittest.TestCase):
         self.assertEqual(record["apps_catalog_sha256"], {
             name: hashlib.sha256((catalog / name).read_bytes()).hexdigest() for name in ("CATALOG", "edge.conf")})
         self.assertIn(record["sha256"], (self.out / "SHA256SUMS").read_text())
-        self.assertEqual(record["secure_boot"], {
-            "signed": False, "shim": "", "cert_sha256": "", "mode": "unsigned"})
-        self.assertIn("unsigned for UEFI Secure Boot", result.stderr)
+        self.assertEqual(record["secure_boot"], {"chain": ""})
 
-    def _make_sb_doubles(self):
-        """Create fake sbsign/sbverify/openssl and signed shim fixtures under self.root."""
-        shim_dir = self.root / "shim-signed"
-        shim_dir.mkdir()
-        (shim_dir / "shimx64.efi").write_bytes(b"MS-SIGNED-SHIM-X64")
-        (shim_dir / "mmx64.efi").write_bytes(b"MS-SIGNED-MM-X64")
-        sbsign = self.bin / "sbsign"
-        sbsign.write_text(
-            '#!/bin/sh\n'
-            'key= cert= out= src=\n'
-            'while [ "$#" -gt 0 ]; do\n'
-            '  case "$1" in\n'
-            '    --key) key=$2; shift 2 ;;\n'
-            '    --cert) cert=$2; shift 2 ;;\n'
-            '    --output) out=$2; shift 2 ;;\n'
-            '    *) src=$1; shift ;;\n'
-            '  esac\n'
-            'done\n'
-            'cert_tag=$(head -n 1 "$cert")\n'
-            'printf "SIGNED[%s]:" "$cert_tag" >"$out"\n'
-            'cat "$src" >>"$out"\n'
-        )
-        sbsign.chmod(0o755)
-        sbverify = self.bin / "sbverify"
-        sbverify.write_text(
-            '#!/bin/sh\n'
-            'if [ "$1" = "--list" ]; then\n'
-            '  if grep -q "MS-SIGNED-" "$2"; then\n'
-            '    echo "signature 1"\n'
-            '    exit 0\n'
-            '  fi\n'
-            '  echo "No signature table present" >&2\n'
-            '  exit 0\n'
-            'fi\n'
-            'cert=\n'
-            'while [ "$#" -gt 0 ]; do\n'
-            '  case "$1" in\n'
-            '    --cert) cert=$2; shift 2 ;;\n'
-            '    *) target=$1; shift ;;\n'
-            '  esac\n'
-            'done\n'
-            'cert_tag=$(head -n 1 "$cert")\n'
-            'grep -q "^SIGNED\\[$cert_tag\\]:" "$target"\n'
-        )
-        sbverify.chmod(0o755)
-        openssl = self.bin / "openssl"
-        openssl.write_text(
-            '#!/bin/sh\n'
-            'case "$1" in\n'
-            '  req)\n'
-            '    key= out=\n'
-            '    while [ "$#" -gt 0 ]; do\n'
-            '      case "$1" in\n'
-            '        -keyout) key=$2; shift 2 ;;\n'
-            '        -out) out=$2; shift 2 ;;\n'
-            '        *) shift ;;\n'
-            '      esac\n'
-            '    done\n'
-            '    printf "EPHEMERAL-KEY-1\\n" >"$key"\n'
-            '    printf "EPHEMERAL-KEY-1\\n" >"$out"\n'
-            '    exit 0\n'
-            '    ;;\n'
-            '  pkey)\n'
-            '    while [ "$#" -gt 0 ]; do\n'
-            '      case "$1" in -in) inp=$2; shift 2 ;; *) shift ;; esac\n'
-            '    done\n'
-            '    head -n 1 "$inp"\n'
-            '    exit 0\n'
-            '    ;;\n'
-            '  x509)\n'
-            '    inp= out= outform= fpr=0 pubkey=0\n'
-            '    while [ "$#" -gt 0 ]; do\n'
-            '      case "$1" in\n'
-            '        -in) inp=$2; shift 2 ;;\n'
-            '        -out) out=$2; shift 2 ;;\n'
-            '        -outform) outform=$2; shift 2 ;;\n'
-            '        -fingerprint) fpr=1; shift ;;\n'
-            '        -pubkey) pubkey=1; shift ;;\n'
-            '        *) shift ;;\n'
-            '      esac\n'
-            '    done\n'
-            '    if [ "$pubkey" = 1 ]; then\n'
-            '      head -n 1 "$inp"\n'
-            '      exit 0\n'
-            '    fi\n'
-            '    if [ "$outform" = DER ]; then\n'
-            '      if [ -n "$out" ]; then\n'
-            '        printf "DER:%s" "$(head -n 1 "$inp")" >"$out"\n'
-            '      else\n'
-            '        printf "DER:%s" "$(head -n 1 "$inp")"\n'
-            '      fi\n'
-            '      exit 0\n'
-            '    fi\n'
-            '    if [ "$fpr" = 1 ]; then\n'
-            '      echo "sha256 Fingerprint=AA:BB:CC:DD"\n'
-            '      exit 0\n'
-            '    fi\n'
-            '    exit 0\n'
-            '    ;;\n'
-            '  dgst)\n'
-            '    python3 -c "import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), \\"*stdin\\")"\n'
-            '    exit 0\n'
-            '    ;;\n'
-            'esac\n'
-            'exit 1\n'
-        )
-        openssl.chmod(0o755)
-        return shim_dir
+    KVER = "7.3.8-300.fc45.x86_64"
 
-    def test_secure_boot_env_validation_and_profile_only(self):
-        key = self.root / "db.key"
-        cert = self.root / "db.pem"
-        key.write_text("KEY-A\n")
-        cert.write_text("KEY-A\n")
-        # Partial key-without-cert and cert-without-key are refused fail-closed.
-        self.env["LOCACHY_ISO_SB_KEY"] = str(key)
-        res = self.run_builder("--profile-only", self.work, self.out)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("must both be set together", res.stderr)
-        self.assertFalse(self.work.exists())
-        del self.env["LOCACHY_ISO_SB_KEY"]
-        self.env["LOCACHY_ISO_SB_CERT"] = str(cert)
-        res = self.run_builder("--profile-only", self.work, self.out)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("must both be set together", res.stderr)
-        # Combining explicit key+cert with ephemeral=1 is refused.
-        self.env["LOCACHY_ISO_SB_KEY"] = str(key)
-        self.env["LOCACHY_ISO_SB_EPHEMERAL"] = "1"
-        res = self.run_builder("--profile-only", self.work, self.out)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("cannot combine", res.stderr)
-        # Explicit key+cert succeeds with --profile-only.
-        del self.env["LOCACHY_ISO_SB_EPHEMERAL"]
-        res = self.run_builder("--profile-only", self.work, self.out)
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertNotIn("unsigned for UEFI Secure Boot", res.stderr)
-        # Ephemeral=1 also succeeds with --profile-only.
-        del self.env["LOCACHY_ISO_SB_KEY"]
-        del self.env["LOCACHY_ISO_SB_CERT"]
-        self.env["LOCACHY_ISO_SB_EPHEMERAL"] = "1"
-        work2 = self.root / "work-ephemeral"
-        out2 = self.root / "out-ephemeral"
-        res = self.run_builder("--profile-only", work2, out2)
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertNotIn("unsigned for UEFI Secure Boot", res.stderr)
+    def _fake_chain(self, fail=False):
+        """sb-chain.py double: the staging tree Fedora's packages unpack to."""
+        for tool in ("curl", "bsdtar", "zstd", "depmod"):
+            (self.bin / tool).write_text("#!/bin/sh\nexit 0\n")
+            (self.bin / tool).chmod(0o755)
+        (self.src / "installer/sb-chain.py").write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            + ("sys.exit('sb-chain: fixture: Fedora unreachable')\n" if fail else "")
+            + "s = Path(sys.argv[1]); m = s / 'root/usr/lib/modules' / %r\n" % self.KVER
+            + "m.mkdir(parents=True); (m / 'vmlinuz').write_bytes(b'FEDORA-KERNEL')\n"
+            "(m / 'modules.dep').write_text('')\n"
+            "(s / 'chain.json').write_text(json.dumps({'release': 45, 'kernel_version': %r, "
+            "'packages': {'shim-x64': '16.1-7', 'grub2-efi-x64': '2.12-83.fc45'}, 'files': {}}))\n" % self.KVER)
 
-    def test_secure_boot_ephemeral_build_invokes_hook_and_records_build_json(self):
-        shim_dir = self._make_sb_doubles()
-        self.env["LOCACHY_ISO_SB_EPHEMERAL"] = "1"
-        self.env["LOCACHY_ISO_SHIM_DIR"] = str(shim_dir)
-        hook_log = self.root / "hook-env"
-        self.env["TEST_HOOK_LOG"] = str(hook_log)
+    def _recording_mkarchiso(self, log):
+        self.env["TEST_HOOK_LOG"] = str(log)
         tool = self.bin / "mkarchiso"
-        tool.write_text(
-            '#!/bin/sh\n'
-            'printf "%s\\n%s\\n%s\\n%s\\n" "$LOCACHY_ISO_SB_HOOK" "$LOCACHY_ISO_SB_KEY" '
-            '"$LOCACHY_ISO_SB_CERT" "$LOCACHY_ISO_SHIM_DIR" >"$TEST_HOOK_LOG"\n'
-            'while [ "$1" != -o ]; do shift; done; shift\n'
-            'printf fixture-image >"$1/locachy-installer-test-x86_64.iso"\n'
-            'exit 0\n' + ARCHISO_PATCH_CONTEXT
-        )
+        tool.write_text('#!/bin/sh\nprintf "%s\\n%s\\n" "$LOCACHY_ISO_SB_HOOK" "$LOCACHY_ISO_SB_CHAIN" >"$TEST_HOOK_LOG"\n'
+                        'while [ "$1" != -o ]; do shift; done; shift\n'
+                        'printf fixture-image >"$1/locachy-installer-test-x86_64.iso"\nexit 0\n' + ARCHISO_PATCH_CONTEXT)
         tool.chmod(0o755)
+
+    def test_secure_boot_setting_is_zero_or_one(self):
+        self.env["LOCACHY_ISO_SB"] = "yes"
+        res = self.run_builder("--profile-only", self.work, self.out)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("LOCACHY_ISO_SB must be 0 or 1", res.stderr)
+        self.assertFalse(self.work.exists())
+
+    def test_secure_boot_chain_goes_into_the_live_root_and_build_record(self):
+        self._fake_chain()
+        self.env["LOCACHY_ISO_SB"] = "1"
+        log = self.root / "hook-env"
+        self._recording_mkarchiso(log)
         res = self.run_builder(self.work, self.out)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        hook_path, sb_key, sb_cert, got_shim = hook_log.read_text().splitlines()
-        self.assertTrue(hook_path.endswith("/installer/iso-secureboot.sh"))
-        self.assertTrue(Path(sb_key).is_file())
-        self.assertEqual((self.work / "sb").stat().st_mode & 0o777, 0o700)
-        self.assertEqual(Path(sb_key).stat().st_mode & 0o777, 0o600)
-        self.assertEqual(got_shim, str(shim_dir))
-        expected_sha = hashlib.sha256(b"DER:EPHEMERAL-KEY-1").hexdigest()
+        hook, chain = log.read_text().splitlines()
+        self.assertTrue(hook.endswith("/installer/iso-secureboot.sh"))
+        self.assertEqual(chain, str(self.work / "sb-chain"))
+        root = self.work / "profile/airootfs"
+        # The kernel is named to mkinitcpio as a kernel package names itself.
+        self.assertEqual((root / "usr/lib/modules" / self.KVER / "pkgbase").read_text(), "locachy-sb\n")
+        self.assertEqual((root / "boot/vmlinuz-locachy-sb").read_bytes(), b"FEDORA-KERNEL")
+        self.assertFalse((root / "etc/mkinitcpio.d").exists())
         record = json.loads((self.out / "build.json").read_text())
         self.assertEqual(record["secure_boot"], {
-            "signed": True, "shim": "shimx64.efi",
-            "cert_sha256": expected_sha, "mode": "ephemeral"})
-        self.assertIn(expected_sha, res.stdout)
+            "chain": "fedora", "release": 45, "kernel": self.KVER,
+            "packages": {"shim-x64": "16.1-7", "grub2-efi-x64": "2.12-83.fc45"}})
 
-    def test_iso_secureboot_script_signs_chain_and_fails_closed(self):
-        shim_dir = self._make_sb_doubles()
+    def test_secure_boot_chain_unreachable_builds_without_it_and_says_so(self):
+        self._fake_chain(fail=True)
+        self.env["LOCACHY_ISO_SB"] = "1"
+        log = self.root / "hook-env"
+        self._recording_mkarchiso(log)
+        res = self.run_builder(self.work, self.out)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Fedora unreachable", res.stderr)
+        self.assertIn("starts only with Secure Boot off", res.stderr)
+        self.assertEqual(log.read_text().splitlines(), ["", ""])
+        self.assertFalse((self.work / "profile/airootfs/boot/vmlinuz-locachy-sb").exists())
+        self.assertEqual(json.loads((self.out / "build.json").read_text())["secure_boot"], {"chain": ""})
+
+    def test_iso_secureboot_script_installs_signed_chain_and_menu(self):
         script = SOURCE / "installer/iso-secureboot.sh"
-        key = self.root / "sign.key"
-        cert = self.root / "sign.pem"
-        key.write_text("KEY-OK\n")
-        cert.write_text("KEY-OK\n")
+        chain = self.root / "chain"
+        efi = chain / "root/usr/lib/efi/shim/16.1-7/EFI/fedora"
+        efi.mkdir(parents=True)
+        (efi / "shimx64.efi").write_bytes(b"MS-SIGNED-SHIM")
+        (efi / "mmx64.efi").write_bytes(b"MS-SIGNED-MM")
+        (efi / "grubx64.efi").write_bytes(b"FEDORA-GRUB")
+        (chain / "chain.json").write_text(json.dumps({
+            "release": 45, "kernel_version": self.KVER,
+            "packages": {"shim-x64": "16.1-7", "grub2-efi-x64": "2.12-83.fc45"},
+            "files": {"shim": str((efi / "shimx64.efi").relative_to(chain)),
+                      "mokmanager": str((efi / "mmx64.efi").relative_to(chain)),
+                      "grub": str((efi / "grubx64.efi").relative_to(chain))}}))
 
-        def make_layout(name):
+        def layout(name, rescue_options="archisobasedir=arch archisosearchuuid=2026 locachy.mode=rescue"):
             base = self.root / name
-            isofs = base / "iso"
-            boot = base / "boot"
+            isofs, boot = base / "iso", base / "boot"
             (isofs / "EFI/BOOT").mkdir(parents=True)
-            (isofs / "arch/boot/x86_64").mkdir(parents=True)
-            boot.mkdir(parents=True)
-            (isofs / "EFI/BOOT/BOOTx64.EFI").write_bytes(b"SYSTEMD-BOOT-BIN")
-            (boot / "vmlinuz-linux").write_bytes(b"KERNEL-IMAGE")
-            (isofs / "arch/boot/x86_64/vmlinuz-linux").write_bytes(b"KERNEL-IMAGE")
+            (isofs / "loader/entries").mkdir(parents=True)
+            boot.mkdir()
+            (isofs / "EFI/BOOT/BOOTx64.EFI").write_bytes(b"SYSTEMD-BOOT")
+            (isofs / "loader/entries/01-archiso-linux.conf").write_text(
+                "title   Arch Linux (x86_64, UEFI)\nlinux   /arch/boot/x86_64/vmlinuz-linux\n"
+                "initrd  /arch/boot/x86_64/initramfs-linux.img\noptions archisobasedir=arch archisosearchuuid=2026\n")
+            (isofs / "loader/entries/02-locachy-rescue.conf").write_text(
+                "title   LOCachy Rescue (x86_64, UEFI)\nlinux   /arch/boot/x86_64/vmlinuz-linux\n"
+                "initrd  /arch/boot/x86_64/initramfs-linux.img\noptions " + rescue_options + "\n")
+            (isofs / "loader/entries/03-memtest.conf").write_text("title Memtest86+\nefi /boot/memtest86+/memtest.efi\n")
+            (boot / "vmlinuz-locachy-sb").write_bytes(b"FEDORA-KERNEL")
+            (boot / "initramfs-locachy-sb.img").write_bytes(b"INITRAMFS")
             return isofs, boot
 
-        env = dict(self.env, LOCACHY_ISO_SB_KEY=str(key), LOCACHY_ISO_SB_CERT=str(cert),
-                   LOCACHY_ISO_SHIM_DIR=str(shim_dir))
-
-        # Happy path: BOOTx64.EFI -> grubx64.efi (signed), shim -> BOOTx64.EFI,
-        # mmx64.efi installed, kernels signed in both boot_dir and isofs_dir,
-        # public DER cert placed at root and EFI/BOOT/ (never private key).
-        isofs, boot = make_layout("sb-ok")
-        res = subprocess.run(["bash", str(script), str(isofs), str(boot), "arch"],
-                             env=env, text=True, capture_output=True)
+        env = dict(self.env, LOCACHY_ISO_SB_CHAIN=str(chain))
+        isofs, boot = layout("sb-ok")
+        res = subprocess.run(["bash", str(script), str(isofs), str(boot), "arch"], env=env, text=True, capture_output=True)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual((isofs / "EFI/BOOT/BOOTx64.EFI").read_bytes(), b"MS-SIGNED-SHIM-X64")
-        self.assertEqual((isofs / "EFI/BOOT/mmx64.efi").read_bytes(), b"MS-SIGNED-MM-X64")
-        self.assertEqual((isofs / "EFI/BOOT/grubx64.efi").read_bytes(), b"SIGNED[KEY-OK]:SYSTEMD-BOOT-BIN")
-        self.assertEqual((boot / "vmlinuz-linux").read_bytes(), b"SIGNED[KEY-OK]:KERNEL-IMAGE")
-        self.assertEqual((isofs / "arch/boot/x86_64/vmlinuz-linux").read_bytes(), b"SIGNED[KEY-OK]:KERNEL-IMAGE")
-        self.assertEqual((isofs / "LOCACHY-ISO.cer").read_bytes(), b"DER:KEY-OK")
-        self.assertEqual((isofs / "EFI/BOOT/LOCACHY-ISO.cer").read_bytes(), b"DER:KEY-OK")
-        self.assertFalse((isofs / "sign.key").exists())
-        self.assertIn("MOK cert SHA-256: AA:BB:CC:DD", res.stdout)
+        self.assertEqual((isofs / "EFI/BOOT/BOOTx64.EFI").read_bytes(), b"MS-SIGNED-SHIM")
+        self.assertEqual((isofs / "EFI/BOOT/grubx64.efi").read_bytes(), b"FEDORA-GRUB")
+        self.assertEqual((isofs / "EFI/BOOT/mmx64.efi").read_bytes(), b"MS-SIGNED-MM")
+        cfg = (isofs / "EFI/BOOT/grub.cfg").read_text()
+        self.assertEqual(cfg.count("menuentry "), 2)
+        self.assertIn('menuentry "Arch Linux (x86_64, UEFI Secure Boot)"', cfg)
+        self.assertIn('menuentry "LOCachy Rescue (x86_64, UEFI Secure Boot)"', cfg)
+        self.assertIn("linux /arch/boot/x86_64/vmlinuz-locachy-sb archisobasedir=arch archisosearchuuid=2026 "
+                      "locachy.mode=rescue\n", cfg)
+        self.assertEqual(cfg.count("initrd /arch/boot/x86_64/initramfs-locachy-sb.img"), 2)
+        self.assertNotIn("vmlinuz-linux", cfg)
 
-        # Mismatched key and cert fails closed without modifying layout.
-        bad_cert = self.root / "other.pem"
-        bad_cert.write_text("KEY-OTHER\n")
-        isofs_bad, boot_bad = make_layout("sb-mismatch")
-        res = subprocess.run(["bash", str(script), str(isofs_bad), str(boot_bad), "arch"],
-                             env=dict(env, LOCACHY_ISO_SB_CERT=str(bad_cert)),
-                             text=True, capture_output=True)
+        # No chain, no kernel of the chain, or text GRUB would read as code: refused, nothing replaced.
+        isofs, boot = layout("sb-no-chain")
+        res = subprocess.run(["bash", str(script), str(isofs), str(boot), "arch"],
+                             env=dict(self.env, LOCACHY_ISO_SB_CHAIN=str(self.root / "missing")), text=True, capture_output=True)
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("does not match", res.stderr)
-        self.assertEqual((isofs_bad / "EFI/BOOT/BOOTx64.EFI").read_bytes(), b"SYSTEMD-BOOT-BIN")
-
-        # Unsigned shim binary fails closed.
-        unsigned_shim = self.root / "unsigned-shim"
-        unsigned_shim.mkdir()
-        (unsigned_shim / "shimx64.efi").write_bytes(b"UNSIGNED-SHIM")
-        (unsigned_shim / "mmx64.efi").write_bytes(b"MS-SIGNED-MM-X64")
-        isofs_un, boot_un = make_layout("sb-unsigned-shim")
-        res = subprocess.run(["bash", str(script), str(isofs_un), str(boot_un), "arch"],
-                             env=dict(env, LOCACHY_ISO_SHIM_DIR=str(unsigned_shim)),
-                             text=True, capture_output=True)
+        self.assertIn("no chain.json", res.stderr)
+        self.assertEqual((isofs / "EFI/BOOT/BOOTx64.EFI").read_bytes(), b"SYSTEMD-BOOT")
+        isofs, boot = layout("sb-no-kernel")
+        (boot / "initramfs-locachy-sb.img").unlink()
+        res = subprocess.run(["bash", str(script), str(isofs), str(boot), "arch"], env=env, text=True, capture_output=True)
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("no PE signature", res.stderr)
-
-        # Missing shim binary fails closed.
-        empty_shim = self.root / "empty-shim"
-        empty_shim.mkdir()
-        isofs_miss, boot_miss = make_layout("sb-missing-shim")
-        res = subprocess.run(["bash", str(script), str(isofs_miss), str(boot_miss), "arch"],
-                             env=dict(env, LOCACHY_ISO_SHIM_DIR=str(empty_shim)),
-                             text=True, capture_output=True)
+        self.assertIn("kernel and initramfs are missing", res.stderr)
+        isofs, boot = layout("sb-quote", rescue_options='archisobasedir=arch init="$x"')
+        res = subprocess.run(["bash", str(script), str(isofs), str(boot), "arch"], env=env, text=True, capture_output=True)
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("packaged shim binary is missing", res.stderr)
+        self.assertIn("unexpected characters", res.stderr)
 
     def test_upstream_builder_drift_stops_without_running_it(self):
         tool = self.bin / "mkarchiso"
