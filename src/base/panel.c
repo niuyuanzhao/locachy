@@ -213,7 +213,7 @@ int panel_containers(const char *name, unsigned long long *ram)
 }
 
 /* Optional: production panels pull status.c in with HOOK_BAR. */
-extern void base_status_fields(struct status_fields *out) __attribute__((weak));
+extern int base_status_fields(struct status_fields *out) __attribute__((weak));
 extern void base_status(const char *ime_tag, char *out, size_t size) __attribute__((weak));
 
 static int panel_osk_state; /* 0 = off, 1 = bar, 2 = full */

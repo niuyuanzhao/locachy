@@ -6,17 +6,18 @@
 #endif
 #ifdef CONFIG_NETWORKMANAGER
 #include <NetworkManager.h>
+#include <glib-unix.h>
 #endif
 #include <dirent.h>
 #include <errno.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,6 +26,7 @@
 #include "audio.h"
 #endif
 #include "exec.h"
+#include "file-io.h"
 #include "power-supply.h"
 
 static char cached_network[128] = N_("Network: --");
@@ -37,6 +39,9 @@ static struct status_fields fields = {
 };
 static int want_fields; /* the microphone, memory and CPU are read only for fields */
 static double last_poll = -10.0, last_bat_poll = -10.0, last_audio_poll = -10.0, last_bt_poll = -10.0;
+#ifndef BLUETOOTHD /* a test names a stand-in */
+#define BLUETOOTHD "/usr/lib/bluetooth/bluetoothd"
+#endif
 static int audio_dirty = 1;
 static char last_lang[32];
 
@@ -272,9 +277,8 @@ static void pw_status_step(double now)
     }
 }
 #else
-static struct base_child wp_child = { .pid = -1, .phase = BC_DONE };
-static int wp_stale, wp_which; /* stale: key press superseded query; which: 0 sink, 1 source */
-static char wp_buf[64];
+/* Without PipeWire's library, as in process 1's static build: its volume
+ * keys run wpctl, and nothing else here reads or sets the volume. */
 static const char *const wp_nodes[] = { "@DEFAULT_AUDIO_SINK@", "@DEFAULT_AUDIO_SOURCE@" };
 
 static int wpctl_parse(const char *out, int *pct_out, int *muted_out)
@@ -294,9 +298,8 @@ static void wpctl_apply(int which, const char *out)
     audio_format_fields(which, pct, muted);
 }
 
-/* A supplied child state starts a nonblocking draw query; key presses run
- * synchronously so their toast reflects the level just set. */
-static int wpctl_run(struct base_child *state, char *const argv[], char *out, size_t cap)
+/* Synchronously, so a key's toast shows the level just set. */
+static int wpctl_run(char *const argv[], char *out, size_t cap)
 {
     struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 2000 };
     const struct base_child_spec child = {
@@ -304,60 +307,9 @@ static int wpctl_run(struct base_child *state, char *const argv[], char *out, si
         .flags = BASE_CHILD_GROUP | BASE_CHILD_DEFAULT_NULL,
         .out = { .buf = out, .cap = cap },
     };
-    return state ? base_child_start(state, &child) : base_child_run(&child);
+    return base_child_run(&child);
 }
 
-static int wpctl_async_start(int which)
-{
-    char *const argv[] = { "wpctl", "get-volume", (char *)wp_nodes[which], NULL };
-    if (wpctl_run(&wp_child, argv, wp_buf, sizeof wp_buf) < 0) return -1;
-    wp_stale = 0;
-    wp_which = which;
-    return 0;
-}
-
-static void wpctl_async_step(double now)
-{
-    if (wp_child.pid > 0) {
-        struct pollfd fds[BASE_CHILD_POLL_MAX];
-        size_t n = base_child_pollfds(&wp_child, fds, NULL);
-        int rc = base_child_step(&wp_child, fds, poll(fds, n, 0) > 0 ? n : 0);
-        if (!rc) return;
-        /* If SIGKILL could not end an uninterruptible child in time, keep
-         * polling only our PID. base_child_close must not wait in a draw. */
-        if (!wp_child.reaped) {
-            pid_t pid = waitpid(wp_child.pid, NULL, WNOHANG);
-            if (pid != wp_child.pid && !(pid < 0 && errno == ECHILD)) return;
-            wp_child.reaped = 1;
-        }
-        int ok = rc > 0 && WIFEXITED(wp_child.status) && WEXITSTATUS(wp_child.status) == 0;
-        base_child_close(&wp_child);
-        wp_child.pid = -1;
-        if (wp_stale) return;
-        if (ok) wpctl_apply(wp_which, wp_buf);
-        else audio_reset_fields(wp_which);
-        if (!wp_which && want_fields && access("/run/user/0/pipewire-0", F_OK) == 0 &&
-            access("/usr/bin/wpctl", X_OK) == 0 && wpctl_async_start(1) < 0)
-            audio_reset_fields(1);
-        return;
-    }
-    if (access("/run/user/0/pipewire-0", F_OK) != 0) {
-        audio_reset_fields(0);
-        fields.mic[0] = '\0';
-        last_audio_poll = now;
-        audio_dirty = 0;
-        return;
-    }
-    if (!audio_dirty && now - last_audio_poll < 5.0) return;
-    last_audio_poll = now;
-    audio_dirty = 0;
-    if (access("/usr/bin/wpctl", X_OK) == 0) {
-        if (wpctl_async_start(0) < 0) audio_reset_fields(0);
-    } else {
-        audio_reset_fields(0);
-        if (want_fields) audio_reset_fields(1);
-    }
-}
 #endif
 
 static void update_memory(void)
@@ -581,6 +533,36 @@ static char bt_adapter_path[128];
 static int bt_powered_val = -1;
 static struct base_bt_device bt_paired_list[BT_PAIRED_MAX];
 static int bt_paired_count;
+static int bt_stale = 1; /* nothing read yet, or BlueZ said something changed: read its objects again */
+static int bt_failed;    /* the last read failed: read again at the next 5 s look */
+
+/* Any BlueZ signal but a property change (an adapter or device added or
+ * removed, bluetoothd started or stopped), or a change of what the status
+ * shows: not the RSSI and the like that a discovery floods with. */
+static void bt_signal(GDBusConnection *bus, const gchar *sender, const gchar *path, const gchar *iface,
+                      const gchar *name, GVariant *params, gpointer data)
+{
+    (void)bus, (void)sender, (void)path, (void)iface, (void)data;
+    static const char *const shown[] = { "Powered", "Connected", "Paired", "Alias", "Name", "Percentage" };
+    if (bt_stale || strcmp(name, "PropertiesChanged")) { bt_stale = 1; return; }
+    GVariant *changed = g_variant_get_child_value(params, 1), *v;
+    for (size_t i = 0; i < G_N_ELEMENTS(shown) && !bt_stale; i++)
+        if ((v = g_variant_lookup_value(changed, shown[i], NULL))) bt_stale = 1, g_variant_unref(v);
+    g_variant_unref(changed);
+}
+
+/* The system bus, with BlueZ's signals: an adapter or device added, removed
+ * or changed, or bluetoothd started or stopped, reads its objects again. */
+static GDBusConnection *bt_get_bus(void)
+{
+    if (bt_bus || !(bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL))) return bt_bus;
+    g_dbus_connection_signal_subscribe(bt_bus, "org.bluez", NULL, NULL, NULL, NULL,
+                                       G_DBUS_SIGNAL_FLAGS_NONE, bt_signal, NULL, NULL);
+    g_dbus_connection_signal_subscribe(bt_bus, "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                                       "/org/freedesktop/DBus", "org.bluez", G_DBUS_SIGNAL_FLAGS_NONE,
+                                       bt_signal, NULL, NULL);
+    return bt_bus;
+}
 
 static void bt_cache_clear(void)
 {
@@ -594,6 +576,7 @@ static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_d
     (void)user_data;
     bt_in_flight = 0;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, NULL);
+    bt_failed = !reply;
     if (!bt_wanted) { if (reply) g_variant_unref(reply); return; }
     if (!reply) {
         bt_cache_clear();
@@ -685,33 +668,41 @@ static void bt_call_done(GObject *source, GAsyncResult *res, gpointer user_data)
     (void)user_data;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, NULL);
     if (reply) g_variant_unref(reply);
-    last_bt_poll = -10.0;
+    bt_stale = 1;
 }
 #endif
 
 static void update_bluetooth(double now)
 {
-    if (!rc_has("service_bluetooth") || access("/usr/lib/bluetooth/bluetoothd", X_OK) != 0) {
+    /* Whether Bluetooth is set up (rc.conf, bluetoothd installed), and without
+     * BlueZ's signals the adapter's state: looked at every 5 s. */
+    static int enabled;
+    int due = last_bt_poll < 0.0 || now - last_bt_poll >= 5.0;
+    if (due) {
+        last_bt_poll = now;
+        enabled = rc_has("service_bluetooth") && access(BLUETOOTHD, X_OK) == 0;
+    }
+    if (!enabled) {
 #ifdef CONFIG_NETWORKMANAGER
         bt_wanted = 0;
+        bt_stale = 1;
         bt_cache_clear();
 #endif
         cached_bt[0] = fields.bluetooth[0] = fields.bt_device[0] = '\0';
-        last_bt_poll = now;
         return;
     }
 #ifdef CONFIG_NETWORKMANAGER
     drain_glib();
-    if (bt_in_flight || (last_bt_poll >= 0.0 && now - last_bt_poll < 5.0)) return;
-    last_bt_poll = now;
     bt_wanted = 1;
-    if (!bt_bus) bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
-    if (!bt_bus) {
+    bt_stale |= due && bt_failed;
+    if (bt_in_flight || !bt_stale) return;
+    if (!bt_get_bus()) {
         bt_cache_clear();
         /* TRANSLATORS: status bar: keep short. */
         set_bt(_("BT off"), _("starting"), _("BT: off"));
         return;
     }
+    bt_stale = 0;
     bt_in_flight = 1;
     g_dbus_connection_call(bt_bus, "org.bluez", "/",
         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", NULL,
@@ -719,8 +710,7 @@ static void update_bluetooth(double now)
         bt_objects_ready, NULL);
     drain_glib();
 #else
-    if (last_bt_poll >= 0.0 && now - last_bt_poll < 5.0) return;
-    last_bt_poll = now;
+    if (!due) return;
     int has_adapter = 0, st = bt_sysfs_state(&has_adapter);
     if (st == 1) {
         /* TRANSLATORS: status bar: keep short. */
@@ -751,15 +741,14 @@ int base_bt_set_power(int on)
 {
 #ifdef CONFIG_NETWORKMANAGER
     drain_glib();
-    if (!bt_bus) bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
-    if (!bt_bus || !bt_adapter_path[0]) return -1;
+    if (!bt_get_bus() || !bt_adapter_path[0]) return -1;
     GVariant *params = g_variant_new("(ssv)", "org.bluez.Adapter1", "Powered",
                                      g_variant_new_boolean(on ? TRUE : FALSE));
     g_dbus_connection_call(bt_bus, "org.bluez", bt_adapter_path,
         "org.freedesktop.DBus.Properties", "Set", params, NULL,
         G_DBUS_CALL_FLAGS_NONE, 250, NULL, bt_call_done, NULL);
     bt_powered_val = on ? 1 : 0;
-    last_bt_poll = -10.0;
+    bt_stale = 1;
     drain_glib();
     return 0;
 #else
@@ -794,12 +783,11 @@ int base_bt_connect(const char *path, int connect)
 #ifdef CONFIG_NETWORKMANAGER
     if (!path || strncmp(path, "/org/bluez/", 11) != 0) return -1;
     drain_glib();
-    if (!bt_bus) bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
-    if (!bt_bus) return -1;
+    if (!bt_get_bus()) return -1;
     g_dbus_connection_call(bt_bus, "org.bluez", path,
         "org.bluez.Device1", connect ? "Connect" : "Disconnect", NULL, NULL,
         G_DBUS_CALL_FLAGS_NONE, 15000, NULL, bt_call_done, NULL);
-    last_bt_poll = -10.0;
+    bt_stale = 1;
     drain_glib();
     return 0;
 #else
@@ -809,6 +797,25 @@ int base_bt_connect(const char *path, int connect)
 #endif
 }
 
+#ifdef CONFIG_NETWORKMANAGER
+/* A power supply's uevent (plugged, unplugged, charging, full) reads the
+ * battery at once; without the socket it is read every 10 s. */
+static int bat_watch = -1; /* the uevent socket; -2: none */
+
+static gboolean bat_uevent(gint fd, GIOCondition cond, gpointer data)
+{
+    (void)cond, (void)data;
+    int overflow = 0, seen = base_drain_uevents(fd, "power_supply", &overflow);
+    if (seen || overflow) last_bat_poll = -10.0;
+    if (seen >= 0) return G_SOURCE_CONTINUE;
+    fprintf(stderr, "locachy status: power supply events lost (%s): the battery is read every 10 s\n",
+            strerror(errno));
+    close(fd);
+    bat_watch = -2;
+    return G_SOURCE_REMOVE;
+}
+#endif
+
 static void poll_status(void)
 {
     double now = uptime();
@@ -816,30 +823,35 @@ static void poll_status(void)
     if (strcmp(lang, last_lang)) {
         snprintf(last_lang, sizeof last_lang, "%s", lang);
         last_poll = last_bat_poll = last_audio_poll = last_bt_poll = -10.0;
+#ifdef CONFIG_NETWORKMANAGER
+        bt_stale = 1;
+#endif
         audio_dirty = 1;
     }
     /* Always drain completed async audio/D-Bus replies without blocking. */
 #ifdef CONFIG_PIPEWIRE
     pw_status_step(now);
-#else
-    wpctl_async_step(now);
 #endif
 #ifdef CONFIG_NETWORKMANAGER
-    if (bt_in_flight) drain_glib();
+    if (bat_watch == -1 && (bat_watch = open_uevent_socket()) >= 0)
+        g_unix_fd_add(bat_watch, G_IO_IN | G_IO_ERR | G_IO_HUP, bat_uevent, NULL);
+    else if (bat_watch == -1)
+        bat_watch = -2;
 #endif
-    if (now - last_poll < 2.0) return;
-    last_poll = now;
+    /* NetworkManager's cache and BlueZ's signals: read at once, as they change. */
     update_network();
     update_bluetooth(now);
     if (last_bat_poll < 0.0 || now - last_bat_poll >= 10.0) {
         last_bat_poll = now;
         update_battery();
     }
-    if (want_fields) {
+    if (want_fields && now - last_poll >= 2.0) {
+        last_poll = now;
         update_memory();
         update_cpu(now);
     }
 }
+
 
 #ifdef CONFIG_PIPEWIRE
 int base_audio_get(int *pct, int *muted)
@@ -1051,37 +1063,16 @@ void base_audio_set_persistent(int on) { pw_set_hold(&pw_persistent, on); }
 #else
 int base_audio_get(int *pct, int *muted)
 {
-    if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
-    char line[64];
-    int p = 0, m = 0;
-    if (wpctl_run(NULL, (char *const[]){ "wpctl", "get-volume", (char *)wp_nodes[0], NULL },
-                  line, sizeof line) != 0 || wpctl_parse(line, &p, &m) < 0)
-        return -1;
-    wpctl_apply(0, line);
-    if (pct) *pct = base_clamp(p, 0, 100);
-    if (muted) *muted = m;
-    return 0;
+    (void)pct;
+    (void)muted;
+    return -1;
 }
 
 int base_audio_set(int pct, int unmute)
 {
-    if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
-    pct = base_clamp(pct, 0, 100);
-    char *node = (char *)wp_nodes[0];
-    if (unmute)
-        (void)wpctl_run(NULL, (char *const[]){ "wpctl", "set-mute", node, "0", NULL }, NULL, 0);
-    char arg[16];
-    snprintf(arg, sizeof arg, "%d%%", pct);
-    int rc = wpctl_run(NULL, (char *const[]){ "wpctl", "set-volume", "-l", "1.0", node, arg, NULL }, NULL, 0);
-    char line[64];
-    if (wpctl_run(NULL, (char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0)
-        wpctl_apply(0, line);
-    else
-        audio_reset_fields(0);
-    wp_stale = wp_child.pid > 0;
-    audio_dirty = 1;
-    last_audio_poll = uptime();
-    return rc == 0 ? 0 : -1;
+    (void)pct;
+    (void)unmute;
+    return -1;
 }
 
 int base_audio_key(int action_key, char *toast, size_t size)
@@ -1092,7 +1083,7 @@ int base_audio_key(int action_key, char *toast, size_t size)
     char *argv[] = { "wpctl", "set-mute", node, "toggle", NULL, NULL, NULL };
     switch (action_key) {
     case K_VOL_UP:
-        (void)wpctl_run(NULL, (char *const[]){ "wpctl", "set-mute", node, "0", NULL }, NULL, 0);
+        (void)wpctl_run((char *const[]){ "wpctl", "set-mute", node, "0", NULL }, NULL, 0);
         argv[1] = "set-volume"; argv[2] = "-l"; argv[3] = "1.0"; argv[4] = node; argv[5] = "5%+";
         break;
     case K_VOL_DOWN:
@@ -1104,15 +1095,12 @@ int base_audio_key(int action_key, char *toast, size_t size)
     default:
         return -1;
     }
-    int rc = wpctl_run(NULL, argv, NULL, 0);
+    int rc = wpctl_run(argv, NULL, 0);
     char line[64];
-    if (wpctl_run(NULL, (char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0)
+    if (wpctl_run((char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0)
         wpctl_apply(which, line);
     else
         audio_reset_fields(which);
-    wp_stale = wp_child.pid > 0;
-    audio_dirty = 1;
-    last_audio_poll = uptime();
     if (toast && size)
         snprintf(toast, size, " [%s] ", action_key == K_MIC_MUTE && fields.mic[0] ? fields.mic : cached_audio);
     return rc < 0 ? -1 : 0;
@@ -1201,8 +1189,9 @@ void base_status(const char *ime_tag, char *out, size_t size)
     }
 }
 
-void base_status_fields(struct status_fields *out)
+int base_status_fields(struct status_fields *out)
 {
+    static uint64_t shown;
     if (!want_fields) {
         want_fields = 1;
         last_poll = -10.0; /* read the microphone, memory and CPU now */
@@ -1215,4 +1204,10 @@ void base_status_fields(struct status_fields *out)
         strftime(fields.date, sizeof fields.date, "%a %Y-%m-%d", tm);
     }
     *out = fields;
+    /* What changes by events, from the volume to the battery's power: the clock,
+     * memory, CPU and temperature are left to the reader's own clock. */
+    uint64_t sig = base_fnv1a(14695981039346656037ULL, &fields, offsetof(struct status_fields, memory));
+    if (sig == shown) return 0;
+    shown = sig;
+    return 1;
 }

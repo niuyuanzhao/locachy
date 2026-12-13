@@ -389,6 +389,18 @@ for test in rtc-alarm status-battery backlight; do
     build "$test" "$src/tools/test-$test.c"
     run "$test" "$out/$test" "$out/$test-fixtures"
 done
+# status-events: the bar's fields follow BlueZ (a stand-in on a private bus) and power_supply uevents at once.
+# Its own user and network namespaces: the uevent it sends reaches no other step's listener (battery-history).
+if pkg-config --exists libnm; then
+    mapfile -t nm_cflags < <(pkg --cflags libnm)
+    mapfile -t nm_libs < <(pkg --libs libnm)
+    build status-events -DCONFIG_NETWORKMANAGER -DRC_CONF="\"$out/status-events-rc.conf\"" \
+        -DBLUETOOTHD="\"$out/status-events-bluetoothd\"" "${nm_cflags[@]}" "$src/tools/test-status-events.c" "${nm_libs[@]}"
+    run status-events timeout 60 unshare --map-root-user --net dbus-run-session -- "$out/status-events" \
+        "$out/status-events-fixtures"
+else
+    skip status-events 'libnm is not installed'
+fi
 # Process 1 with an rc.conf of its own: base/rc.c with a path in the test's directory, ahead of the library.
 # init-shutdown: a power off waiting for a system job; the built poweroff CLI (also as reboot) in user and PID
 # namespaces, found in $out.

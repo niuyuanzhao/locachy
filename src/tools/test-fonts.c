@@ -25,9 +25,10 @@ void base_status(const char *ime, char *out, size_t size)
     snprintf(out, size, "status");
 }
 
-void base_status_fields(struct status_fields *s)
+int base_status_fields(struct status_fields *s)
 {
     memset(s, 0, sizeof *s);
+    return 0;
 }
 
 static const char *env(const char *name)

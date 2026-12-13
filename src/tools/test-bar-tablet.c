@@ -31,7 +31,7 @@ void base_status(const char *ime, char *out, size_t size)
     snprintf(out, size, "status");
 }
 
-void base_status_fields(struct status_fields *s)
+int base_status_fields(struct status_fields *s)
 {
     memset(s, 0, sizeof *s);
     snprintf(s->volume, sizeof s->volume, "Vol 50%%");
@@ -48,6 +48,7 @@ void base_status_fields(struct status_fields *s)
     snprintf(s->temp, sizeof s->temp, "52C");
     snprintf(s->time, sizeof s->time, "03:18:51");
     snprintf(s->date, sizeof s->date, "Tue 2026-10-20");
+    return 0;
 }
 
 static uint8_t blank[256 * 4 * 64];

@@ -84,9 +84,9 @@ enabled):
   `wpctl` polling. Direct KMS framebuffer programs connect on demand when the
   Control Center opens and disconnect when it closes, keeping idle wakeups at
   zero.
-- **`wpctl` fallback:** static musl binaries (such as process 1) and builds
-  without `libpipewire` automatically fall back to `wpctl` for volume and mute
-  control.
+- **`wpctl` fallback:** process 1 (a static musl binary, without `libpipewire`)
+  runs `wpctl` for the volume and mute keys. Nothing else falls back to it: a
+  build without `libpipewire` shows no volume.
 
 ### Volume change sound
 

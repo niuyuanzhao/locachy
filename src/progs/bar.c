@@ -148,6 +148,16 @@ static struct cc_host bar_cc_host(void);
 static struct cc_state bar_cc;
 static int bar_cc_inited;
 
+/* What the bars or the open quick controls show changed: draw them again. */
+static void status_changed(void)
+{
+    bars_dirty = 1;
+    if (!quick_shown || !bar_cc_inited) return;
+    struct cc_host host = bar_cc_host();
+    cc_refresh(&bar_cc, &host);
+    quick_dirty = 1;
+}
+
 /* Windows (wlr-foreign-toplevel), for the window list: in the order they
  * opened, each in the list of the screen it is on (a minimized one, of the
  * screen it was on); a click activates one (and brings it back if it was
@@ -2963,11 +2973,7 @@ static void keyboard_signals(void)
         if (hup) {
             base_window_owner_invalidate();
             osk_config_reload();
-            if (quick_shown && bar_cc_inited) {
-                struct cc_host host = bar_cc_host();
-                cc_refresh(&bar_cc, &host);
-                quick_dirty = 1;
-            }
+            if (quick_shown) status_changed();
         }
         reset_keyboard_state();
         base_language_reload();
@@ -5778,7 +5784,7 @@ int main(int argc, char **argv)
         p[audio_poll] = (struct pollfd){ .fd = base_audio_fd(), .events = POLLIN };
         int timeout = wait_ms();
         if (gtimeout >= 0 && (timeout < 0 || gtimeout < timeout)) timeout = gtimeout;
-        int polled = poll(p, (nfds_t)(audio_poll + 1), timeout);
+        int polled = poll(p, (nfds_t)(audio_poll + 1), timeout), poll_errno = errno;
         char drain[4096];
         if (polled > 0 && tray_watch >= 0 && (p[nbase + ngfds].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
             short events = p[nbase + ngfds].revents;
@@ -5796,19 +5802,20 @@ int main(int argc, char **argv)
                 for (struct bar *b = bars; b; b = b->next) bar_sync_height(b);
                 if (osk_inited && osk_text_input(&osk, osk.text_active, osk_policy, bar_tablet_on))
                     osk_sync_surface();
-                if (quick_shown && bar_cc_inited) {
-                    struct cc_host host = bar_cc_host();
-                    cc_refresh(&bar_cc, &host);
-                    quick_dirty = 1;
-                }
-                bars_dirty = 1;
+                status_changed();
             }
             tray_changed = 1;
         }
         while (polled > 0 && (p[nbase + ngfds + 1].revents & POLLIN) && read(wake_pipe[0], drain, sizeof drain) > 0) {}
         for (int i = 0; i < ngfds; i++) gfds[i].revents = polled > 0 ? (gushort)p[nbase + i].revents : 0;
-        if (g_main_context_check(gctx, gmax, gfds, ngfds)) g_main_context_dispatch(gctx);
-        if (polled < 0) { if (errno == EINTR) continue; break; }
+        if (g_main_context_check(gctx, gmax, gfds, ngfds)) {
+            g_main_context_dispatch(gctx);
+            /* NetworkManager's, BlueZ's and the power supplies' events come
+             * through GLib: what they change shows at once, not at the next tick. */
+            struct status_fields now;
+            if (active && base_status_fields(&now)) status_changed();
+        }
+        if (polled < 0) { if (poll_errno == EINTR) continue; break; }
         if ((p[0].revents & (POLLIN | POLLHUP | POLLERR)) && wl_display_dispatch(display) < 0) break;
         if (p[chooser_poll].fd >= 0 && p[chooser_poll].fd == choose.client &&
             (p[chooser_poll].revents & (POLLERR | POLLHUP | POLLNVAL)))
@@ -5823,14 +5830,7 @@ int main(int argc, char **argv)
         if (dead) drop_dead_keyboards();
         if (p[3].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) keyboards_message(); /* after queued keys */
         if (polled > 0 && p[audio_poll].fd >= 0 && (p[audio_poll].revents & (POLLIN | POLLERR | POLLHUP))) {
-            if (base_audio_poll_step()) {
-                bars_dirty = 1;
-                if (quick_shown && bar_cc_inited) {
-                    struct cc_host host = bar_cc_host();
-                    cc_refresh(&bar_cc, &host);
-                    quick_dirty = 1;
-                }
-            }
+            if (base_audio_poll_step()) status_changed();
         }
         if (choose.client >= 0 && !active)
             modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_CHOOSER,
@@ -5855,8 +5855,9 @@ int main(int argc, char **argv)
         notes_tick();
         check_bars();
         /* Refresh status every 5 s (aligned with minute rollovers, only while
-         * on screen), or immediately on any event; bar_signature() skips
-         * drawing and surface commit when nothing visually changed. */
+         * on screen: the clock, memory, CPU), or at once on any event (network,
+         * Bluetooth, power supply, volume); bar_signature() skips drawing and
+         * surface commit when nothing visually changed. */
         time_t tick = time(NULL) / 5;
         if (bars_dirty || (active && tick != last_second)) {
             bars_dirty = 0;

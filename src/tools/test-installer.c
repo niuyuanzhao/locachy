@@ -124,11 +124,12 @@ int screen_cols(void) { return COLS; }
 int screen_rows(void) { return ROWS; }
 int screen_char_cells(uint32_t cp) { (void)cp; return 1; }
 void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
-void base_status_fields(struct status_fields *out)
+int base_status_fields(struct status_fields *out)
 {
     memset(out, 0, sizeof *out);
     snprintf(out->network, sizeof out->network, "Wired eth0");
     snprintf(out->address, sizeof out->address, "10.0.2.15");
+    return 0;
 }
 void screen_fill(int col, int row, int cols, int rows, uint32_t rgb)
 {

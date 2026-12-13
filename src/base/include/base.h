@@ -31,7 +31,9 @@ double uptime(void);
 void base_status(const char *ime_tag, char *out, size_t size);
 
 /* The status as short texts for a bar with two rows (locachy-bar), with also
- * the microphone, memory and CPU; "" for what is not there. */
+ * the microphone, memory and CPU; "" for what is not there. What changes by
+ * events (NetworkManager, BlueZ, power supply uevents, delivered through GLib's
+ * main context) is read at once: 1 if any of it differs from the last call. */
 struct status_fields {
     char volume[24], mic[24];          /* "Vol 50%"         "Mic 100%" */
     char bluetooth[24], bt_device[48]; /* "BT on"           "idle" / device */
@@ -41,7 +43,7 @@ struct status_fields {
     char cpu[16], temp[16];            /* "CPU 12%"         "52°C" */
     char time[16], date[24];           /* "03:18:51"        "Tue 2026-10-20" */
 };
-void base_status_fields(struct status_fields *out);
+int base_status_fields(struct status_fields *out);
 #define MACHINES_DIR "/usr/local/share/locachy/machines"
 int base_brightness_get(int *cur, int *max_val);
 int base_brightness_set(int target, int max_ref);
