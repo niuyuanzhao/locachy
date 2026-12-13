@@ -1900,18 +1900,26 @@ static int bot_ime_shown;
 
 static int ime_overlay_active(void)
 {
-    char row1[64], row2[64];
-    return ime_mode() != IME_MODE_RAW && ime_get_overlay(row1, row2, sizeof row1);
+    struct ime_menu m;
+    return ime_get_menu(&m);
+}
+
+/* The keyboard's candidate bar shows what is being composed now. */
+static void osk_sync_ime(void)
+{
+    struct ime_menu m;
+    osk_set_ime(&osk, ime_mode_label(), ime_get_menu(&m) ? &m : NULL);
 }
 
 static void render_bot_bar(void)
 {
-    char row1[512], row2[512];
-    int ime_act = ime_get_overlay(row1, row2, sizeof row1);
-    if (osk.vis != OSK_HIDDEN) {
-        osk_set_ime_overlay(&osk, ime_mode_label(), ime_act ? row1 : "", ime_act ? row2 : "");
+    char row1[512] = "", row2[512] = "";
+    int ime_act = 0;
+    if (osk.vis != OSK_HIDDEN) { /* the keyboard shows what is composed; ime_bar only toasts */
+        osk_sync_ime();
         if (osk.dirty) render_osk();
-        ime_act = 0; /* OSK renders Rime preedit & candidates; ime_bar only shows toasts */
+    } else {
+        ime_act = ime_get_overlay(row1, row2, sizeof row1);
     }
     struct overlay *o = &ime_bar;
     if (toast_active && uptime() >= toast_expire) toast_active = 0;
@@ -4344,13 +4352,6 @@ static void osk_rc_visit(const char *name, const char *value, void *arg)
     }
 }
 
-static void osk_sync_ime(void)
-{
-    char row1[512] = "", row2[512] = "";
-    int active_ime = ime_get_overlay(row1, row2, sizeof row1);
-    osk_set_ime_overlay(&osk, ime_mode_label(), active_ime ? row1 : "", active_ime ? row2 : "");
-}
-
 static void osk_logical_geometry(const struct osk *k, int screen_w, int screen_h, uint32_t s120,
                                  int *logical_h, int *exclusive_zone)
 {
@@ -4492,8 +4493,10 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
         return;
     }
     if (ev->kind == OSK_EV_TEXT) {
-        if (ime_mode() == IME_MODE_CN && !im_password && ev->text[0] && !ev->text[1] &&
-            strchr(",.?!:;()", ev->text[0])) {
+        /* As the keyboards' keys: Rime takes what it takes (punctuation, a
+         * digit choosing, the word an English key ends), the rest is typed. */
+        if (ime_mode() != IME_MODE_RAW && !im_password && ev->text[0] > 0x20 && ev->text[0] < 0x7f &&
+            !ev->text[1]) {
             int epoch = input_epoch;
             int taken = ime_process_key((unsigned char)ev->text[0]);
             if (!drain_ime_commit(epoch)) return;
@@ -4518,11 +4521,9 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
         }
         break;
     case OSK_ACT_CANDIDATE:
-        if (ev->arg >= 0 && ev->arg < 9) {
-            ime_process_key('1' + ev->arg);
-            if (!drain_ime_commit(epoch)) return;
-            osk_sync_ime();
-        }
+        ime_select(ev->arg);
+        if (!drain_ime_commit(epoch)) return;
+        osk_sync_ime();
         break;
     case OSK_ACT_CAND_PREV:
     case OSK_ACT_CAND_NEXT:
@@ -5363,7 +5364,7 @@ static void handle_kbd_event(int fd)
                     zwp_virtual_keyboard_v1_key(use_layout(dl), t, ev.code, WL_KEYBOARD_KEY_STATE_PRESSED);
                 wl_display_flush(display);
             }
-            if (bot_ime_shown || ime_overlay_active()) {
+            if (bot_ime_shown || osk.menu.preedit[0] || ime_overlay_active()) {
                 render_bot_bar();
                 if (display) wl_display_flush(display);
             }
@@ -5444,7 +5445,7 @@ static void handle_kbd_event(int fd)
                 zwp_virtual_keyboard_v1_key(k, t, ev.code, WL_KEYBOARD_KEY_STATE_RELEASED);
                 zwp_virtual_keyboard_v1_key(k, t, ev.code, WL_KEYBOARD_KEY_STATE_PRESSED);
             }
-            if (bot_ime_shown || ime_overlay_active()) {
+            if (bot_ime_shown || osk.menu.preedit[0] || ime_overlay_active()) {
                 render_bot_bar();
             }
             wl_display_flush(display);

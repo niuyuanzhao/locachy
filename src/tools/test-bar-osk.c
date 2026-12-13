@@ -337,11 +337,12 @@ static void test_osk_policy_and_geometry(void)
     assert(lh_tall > lh && excl == 0);
 
     /* Showing Rime candidates never changes logical_h or exclusive_zone. */
-    osk_set_ime_overlay(&osk, "CN", "[CN p.1] ni | [1.你] 2.泥 ", "");
+    struct ime_menu ni = { .preedit = "ni", .cand = { "你", "泥" }, .n = 2, .last_page = 1 };
+    osk_set_ime(&osk, "CN", &ni);
     int lh_cand = 0, excl_cand = -1;
     osk_logical_geometry(&osk, 1920, 1080, 120, &lh_cand, &excl_cand);
     assert(lh_cand == lh_tall && excl_cand == excl);
-    osk_set_ime_overlay(&osk, "RAW", "", "");
+    osk_set_ime(&osk, "RAW", NULL);
 
     /* Policy "off" hides an open OSK on reload. */
     static const char *const rc_off[] = { "osk", "off", "osk_dock", "1", NULL };

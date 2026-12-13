@@ -180,6 +180,7 @@ static Bool rd_get_context(RimeSessionId s, RimeContext *ctx)
     ctx->menu.page_size = RD_PAGE_SIZE;
     ctx->menu.page_no = page_no;
     ctx->menu.num_candidates = count;
+    ctx->menu.is_last_page = start + count >= n;
     ctx->menu.candidates = shown;
     ctx->menu.highlighted_candidate_index = count > 0 ? rd.highlighted % RD_PAGE_SIZE : 0;
     return True;
@@ -435,6 +436,26 @@ int main(void)
     direct('c', "c");
     direct(' ', " ");
     check("EN a letter after Tab: the word as typed", strcmp(typed, "abc ") == 0);
+    /* The on-screen keyboard's menu and its tap: the page's candidates as they
+     * are, and the one tapped committed in English (not a digit typed) and in Chinese. */
+    struct ime_menu menu;
+    typed[0] = '\0';
+    direct_text("ab");
+    check("EN menu: the word, its completions in order, Rime's only page",
+          ime_get_menu(&menu) && !strcmp(menu.preedit, "ab") && menu.n == 3 && !strcmp(menu.cand[1], "abbey") &&
+          menu.page == 0 && menu.last_page && menu.highlighted == -1);
+    check("EN Page Down turns the completions' page and keeps the word",
+          ime_process_key(K_PGDN) == 1 && ime_get_commit() == NULL && ime_get_menu(&menu) && !strcmp(menu.preedit, "ab"));
+    check("EN tap on the second completion commits it", ime_select(1) == 1 && !ime_get_menu(&menu));
+    const char *tapped = ime_get_commit();
+    check("EN tap: \"abbey\", no digit", tapped && !strcmp(tapped, "abbey"));
+    ime_set_mode(IME_MODE_CN);
+    direct_text("ni");
+    check("CN menu: the pinyin and its three candidates", ime_get_menu(&menu) && menu.n == 3 && !strcmp(menu.preedit, "ni"));
+    tapped = ime_select(2) ? ime_get_commit() : NULL;
+    check("CN tap on the third candidate commits it", tapped && !strcmp(tapped, "\xe6\xb3\xa5"));
+    check("a tap past the page commits nothing", !ime_select(5) && ime_get_commit() == NULL);
+    ime_set_mode(IME_MODE_EN);
     /* BackSpace edits the word; with none, it passes. */
     typed[0] = '\0';
     direct_text("abc");

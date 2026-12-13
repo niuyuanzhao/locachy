@@ -419,6 +419,15 @@ static void test_layers(void)
     puts("PASS osk all four layers emit expected keycodes, UTF-8 symbols, and system actions");
 }
 
+/* A menu as base/ime.c ime_get_menu gives it. */
+static struct ime_menu menu_of(const char *preedit, int page, int last_page, int n, const char *const *cands)
+{
+    struct ime_menu m = { .n = n, .page = page, .last_page = last_page };
+    snprintf(m.preedit, sizeof m.preedit, "%s", preedit);
+    for (int i = 0; i < n; i++) snprintf(m.cand[i], sizeof m.cand[i], "%s", cands[i]);
+    return m;
+}
+
 static void test_rime_candidates(void)
 {
     struct osk osk;
@@ -428,25 +437,28 @@ static void test_rime_candidates(void)
     int base_row_h = osk.row_h;
     int base_q_y = main_row_y(&osk, 0);
 
-    /* Format 1: base/ime.c ime_get_overlay single-bar format with page > 1 and row2.
-     * Height, row_h, and main key Y coordinates must stay invariant when candidates appear. */
-    osk_set_ime_overlay(&osk, "CN", "[CN p.2] ni'hao | [1.你好]  2.拟好  3.泥嚎 ", "Ctrl+1..0 | ^1.十一");
+    /* Rime's second page of three candidates, more after it. Height, row_h and
+     * main key Y coordinates stay invariant when candidates appear. */
+    static const char *const nihao[] = { "你好", "拟好", "泥嚎" };
+    struct ime_menu m = menu_of("ni'hao", 1, 0, 3, nihao);
+    osk_set_ime(&osk, "CN", &m);
     assert(osk_height(&osk, 1280, 800, 120) == base_h);
     assert(osk.row_h == base_row_h && main_row_y(&osk, 0) == base_q_y);
-    assert(strcmp(osk.ime_label, "CN") == 0);
-    assert(strcmp(osk.preedit, "ni'hao") == 0);
-    assert(osk.ncands == 3 && osk.cand_has_prev == 1 && osk.cand_has_next == 1);
-    assert(strcmp(osk.cands[0], "你好") == 0 && strcmp(osk.cands[1], "拟好") == 0 && strcmp(osk.cands[2], "泥嚎") == 0);
+    assert(strcmp(osk.ime_label, "CN") == 0 && strcmp(osk.menu.preedit, "ni'hao") == 0 && osk.menu.n == 3);
+    assert(strcmp(osk.menu.cand[2], "泥嚎") == 0 && osk.cand_first == 0 && osk.cand_end == 3);
     assert(osk.cand_h == osk.row_h && osk.cand_x1[1] > osk.cand_x0[1]);
+    assert(osk.cand_x1[OSK_CANDS_MAX] > osk.cand_x0[OSK_CANDS_MAX]);
+    assert(osk.cand_x1[OSK_CANDS_MAX + 1] > osk.cand_x0[OSK_CANDS_MAX + 1]);
     assert(osk.cand_x1[OSK_CANDS_MAX + 1] <= osk.width - osk.pinned_w);
 
-    /* Redundant identical IME update leaves dirty clear (including overlong preedit). */
+    /* Redundant identical IME update leaves dirty clear. */
     osk.dirty = 0;
-    osk_set_ime_overlay(&osk, "CN", "[CN p.2] ni'hao | [1.你好]  2.拟好  3.泥嚎 ", "Ctrl+1..0 | ^1.十一");
+    osk_set_ime(&osk, "CN", &m);
     assert(osk.dirty == 0);
     /* Wheel scroll over accessory strip is suppressed while candidates occupy row 0. */
     assert(osk_scroll_strip(&osk, 40) == 0);
 
+    /* A tap chooses by the page's index; < and > ask Rime for its pages when the bar shows all of this one. */
     int cy = scale_px(4, osk.scale120) + osk.cand_h / 2;
     tap(&osk, 1, (osk.cand_x0[1] + osk.cand_x1[1]) / 2, cy, 100, &log);
     tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX] + osk.cand_x1[OSK_CANDS_MAX]) / 2, cy, 200, &log);
@@ -463,14 +475,67 @@ static void test_rime_candidates(void)
     osk_expand(&osk);
     osk_set_size(&osk, 1280, osk_height(&osk, 1280, 800, 120), 120);
 
-    /* Format 2: two-row preedit + candidate line with < / > */
-    osk_set_ime_overlay(&osk, "CN", "nihao", "< 1.你好 2.拟好 >");
-    assert(strcmp(osk.preedit, "nihao") == 0 && osk.ncands == 2 && osk.cand_has_prev == 1 && osk.cand_has_next == 1);
-    assert(strcmp(osk.cands[0], "你好") == 0 && strcmp(osk.cands[1], "拟好") == 0);
+    /* A page that fits, Rime's only one: every candidate, no < or >. */
+    struct ime_menu one = menu_of("nihao", 0, 1, 2, nihao);
+    osk_set_ime(&osk, "CN", &one);
+    assert(osk.cand_end == 2 && osk.cand_x1[OSK_CANDS_MAX] == osk.cand_x0[OSK_CANDS_MAX]);
+    assert(osk.cand_x1[OSK_CANDS_MAX + 1] == osk.cand_x0[OSK_CANDS_MAX + 1]);
 
-    /* Clear overlay */
-    osk_set_ime_overlay(&osk, "RAW", "", "");
-    assert(osk.ncands == 0 && osk.cand_h == 0 && strcmp(osk.ime_label, "RAW") == 0);
+    /* Rime's page of 20, wider than the bar: a bar of whole candidates at a
+     * time (none cut short: equal words, equal keys), > through all of them in
+     * order without Rime, then Rime's next page; < back a bar at a time. */
+    static const char *const words[20] = {
+        "候选词语一", "候选词语二", "候选词语三", "候选词语四", "候选词语五", "候选词语六", "候选词语七",
+        "候选词语八", "候选词语九", "候选词语十", "候选词语甲", "候选词语乙", "候选词语丙", "候选词语丁",
+        "候选词语戊", "候选词语己", "候选词语庚", "候选词语辛", "候选词语壬", "候选词语癸",
+    };
+    struct ime_menu wide = menu_of("houxuan", 0, 0, 20, words);
+    osk_set_ime(&osk, "CN", &wide);
+    int seen = 0, screens = 0, key_w = osk.cand_x1[0] - osk.cand_x0[0], prev_end[8];
+    assert(osk.cand_end < 20 && osk.cand_x1[OSK_CANDS_MAX] == osk.cand_x0[OSK_CANDS_MAX]);
+    for (log.n = 0; log.n == 0 && screens < 8; screens++) {
+        assert(osk.cand_first == seen && osk.cand_end > seen);
+        for (int i = osk.cand_first; i < osk.cand_end; i++) {
+            assert(osk.cand_x1[i] - osk.cand_x0[i] == key_w);
+            assert(osk.cand_x1[i] <= osk.cand_x0[OSK_CANDS_MAX + 1]);
+        }
+        prev_end[screens] = seen = osk.cand_end;
+        tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX + 1] + osk.cand_x1[OSK_CANDS_MAX + 1]) / 2, cy, 400 + screens, &log);
+    }
+    assert(seen == 20 && screens > 1 && log.n == 1 && log.ev[0].action == OSK_ACT_CAND_NEXT);
+    log.n = 0;
+    tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX] + osk.cand_x1[OSK_CANDS_MAX]) / 2, cy, 500, &log);
+    assert(log.n == 0 && osk.cand_end == prev_end[screens - 2] && osk.dirty);
+    while (osk.cand_first > 0) tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX] + osk.cand_x1[OSK_CANDS_MAX]) / 2, cy, 510, &log);
+    assert(log.n == 0 && osk.cand_end == prev_end[0]);
+
+    /* < on Rime's second page from its first bar asks for the first page, which then shows its last bar. */
+    struct ime_menu second = menu_of("houxuan", 1, 1, 20, words);
+    osk_set_ime(&osk, "CN", &second);
+    tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX] + osk.cand_x1[OSK_CANDS_MAX]) / 2, cy, 600, &log);
+    assert(log.n == 1 && log.ev[0].action == OSK_ACT_CAND_PREV);
+    osk_set_ime(&osk, "CN", &wide);
+    assert(osk.cand_end == 20 && osk.cand_first > 0);
+    /* The highlighted candidate (Tab, arrows) stays on the bar. */
+    wide.highlighted = 19;
+    osk_set_ime(&osk, "CN", &wide);
+    assert(osk.cand_end == 20);
+    wide.highlighted = 0;
+    osk_set_ime(&osk, "CN", &wide);
+    assert(osk.cand_first == 0);
+    /* New pinyin always starts at the first candidate. */
+    struct ime_menu typed = menu_of("houxuanc", 0, 0, 20, words);
+    osk_set_ime(&osk, "CN", &typed);
+    assert(osk.cand_first == 0);
+
+    /* A pinyin with no candidates still shows on the bar. */
+    struct ime_menu none = menu_of("zzzz", 0, 1, 0, NULL);
+    osk_set_ime(&osk, "CN", &none);
+    assert(osk.cand_h == osk.row_h && osk.cand_x1[OSK_CANDS_MAX + 1] == osk.cand_x0[OSK_CANDS_MAX + 1]);
+
+    /* Nothing composed: the accessory strip again. */
+    osk_set_ime(&osk, "RAW", NULL);
+    assert(osk.menu.n == 0 && osk.cand_h == 0 && strcmp(osk.ime_label, "RAW") == 0);
     assert(osk_height(&osk, 1280, 800, 120) == base_h && osk.row_h == base_row_h);
 
     /* Configurable row height: smaller, taller, and clamped cleanly to [MIN, MAX]. */
@@ -483,7 +548,7 @@ static void test_rime_candidates(void)
     assert(osk.row_px == OSK_ROW_HEIGHT_MIN);
     osk_set_row_height(&osk, 999);
     assert(osk.row_px == OSK_ROW_HEIGHT_MAX);
-    puts("PASS osk Rime in-place candidate strip (invariant height) and configurable row height");
+    puts("PASS osk Rime in-place candidate strip (invariant height, whole candidates a bar at a time, then Rime's pages) and configurable row height");
 }
 
 static void check_draw_surface(int w, int screen_h, int sc, int with_cands)
@@ -491,7 +556,9 @@ static void check_draw_surface(int w, int screen_h, int sc, int with_cands)
     struct osk osk;
     osk_init(&osk, 1);
     osk_expand(&osk);
-    if (with_cands) osk_set_ime_overlay(&osk, "CN", "nihao", "< 1.你好 2.拟好 3.泥嚎 >");
+    static const char *const nihao[] = { "你好", "拟好", "泥嚎" };
+    struct ime_menu m = menu_of("nihao", 1, 0, 3, nihao);
+    if (with_cands) osk_set_ime(&osk, "CN", &m);
     osk.mod_state[OSK_MOD_CTRL] = OSK_MOD_ARMED;
     osk.mod_state[OSK_MOD_SHIFT] = OSK_MOD_LOCKED;
 

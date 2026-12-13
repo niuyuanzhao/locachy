@@ -91,10 +91,6 @@ void ime_set_caps(int locked);
 /* Returns committed text (if any) and clears it. Valid until next call. */
 const char *ime_get_commit(void);
 
-/* Check if composition is active and format the overlay lines (row1: 1..0,
- * row2: ^1..^0 when >10 candidates). Returns 1 if composing, 0 if idle. */
-int ime_get_overlay(char *row1, char *row2, size_t size);
-
 #else /* !CONFIG_IME */
 
 static inline int ime_init(const char *s, const char *u) { (void)s; (void)u; return 0; }
@@ -113,7 +109,6 @@ static inline int ime_key_event(unsigned int s, unsigned int m) { (void)s; (void
 static inline void ime_caps_key(int p, int l) { (void)p; (void)l; }
 static inline void ime_set_caps(int l) { (void)l; }
 static inline const char *ime_get_commit(void) { return NULL; }
-static inline int ime_get_overlay(char *r1, char *r2, size_t s) { (void)r1; (void)r2; (void)s; return 0; }
 static inline int ime_action(int key, const char **notice)
 {
     int ours = key == K_CTRL_SPACE || key == K_ACT_IME_CN || key == K_ACT_IME_RAW || key == K_ACT_IME_WIDTH;
@@ -122,5 +117,25 @@ static inline int ime_action(int key, const char **notice)
 }
 
 #endif /* CONFIG_IME */
+
+/* What is being composed, from Rime's context: the preedit, the candidates of
+ * the menu's page (default.custom.yaml's menu/page_size of them, at most
+ * IME_MENU_MAX), the page's number and whether it is the last, and the
+ * candidate highlighted (English mode: the completion Tab moved to, -1 none). */
+#define IME_MENU_MAX 32
+struct ime_menu {
+    char preedit[96];
+    char cand[IME_MENU_MAX][48];
+    int n, page, last_page, highlighted;
+};
+/* 1 while composing (*m filled), 0 when idle or built without an input method. */
+int ime_get_menu(struct ime_menu *m);
+/* Candidate idx of the menu's page, chosen by pointer or touch (the on-screen
+ * keyboard's candidate bar): committed as Rime's select keys commit it, in
+ * either mode; 1 if it was (ime_get_commit has it). */
+int ime_select(int idx);
+/* The menu as the text programs' two overlay lines (row1: 1..0, row2: ^1..^0
+ * when more than 10 candidates). Returns 1 if composing, 0 if idle. */
+int ime_get_overlay(char *row1, char *row2, size_t size);
 
 #endif /* BASE_IME_H */

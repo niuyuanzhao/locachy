@@ -148,10 +148,17 @@ capped at 65% of the screen height (25% for the collapsed single-row bar).
   and candidate pages replace the top accessory strip in-place (keeping the
   right-side collapse and hide buttons pinned) so total keyboard height,
   `exclusive_zone`, and main key positions never change or trigger window
-  reflows while composing.
+  reflows while composing. Candidates are shown whole, without digit labels
+  (a tap chooses one, in Chinese and English mode alike). When a Rime page
+  (`menu/page_size` candidates) is wider than the strip, the strip shows as many whole
+  candidates as fit and `<`/`>` step through the rest of the page before they
+  turn Rime's page; `<` onto the previous page starts at its last candidates.
+  `<` and `>` appear only when there is something before or after.
 - **Direct KMS and lock screen:** direct framebuffer programs (including the
-  lock screen) share the same layout, modifier model and Rime candidate strip
-  so passphrases and prompts remain usable without a physical keyboard.
+  lock screen) share the same layout and modifier model, so passphrases and
+  prompts remain usable without a physical keyboard. They show what Rime is
+  composing in their own input lines (digits choose there), not on the
+  keyboard's top row.
 
 ## Tablet-mode and narrow-screen navigation (two-row top bar, Home, Close and Overview)
 

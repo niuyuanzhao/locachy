@@ -3,14 +3,16 @@
  * Chinese mode: 20 candidates per page, 1..9,0 for 1..10 and Ctrl+1..9,0 for 11..20.
  * English mode: completions chosen with Tab only (en_key); digits never select.
  */
-#if defined(CONFIG_IME) || defined(CONFIG_WAYLAND)
-#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
+
+#include "ime.h"
+
+#if defined(CONFIG_IME) || defined(CONFIG_WAYLAND)
+#include <ctype.h>
 #ifdef CONFIG_WAYLAND
 #include <xkbcommon/xkbcommon.h>
 #endif
-#include "ime.h"
 
 /* The layered value is cheap to read; parse only when it or the key table changes. */
 static struct keys_spec width_keys[8];
@@ -468,13 +470,15 @@ static int rime_key(unsigned int sym, unsigned int mask)
  * typed make the word, shown with Rime's completions and none of them chosen;
  * Tab and Shift+Tab move through those of the page (from none to the first or
  * the last, past either end to none again; with no completion, Tab is typed
- * as below, never swallowed); BackSpace takes a letter back.
+ * as below, never swallowed); BackSpace takes a letter back; Page Up and
+ * Page Down turn the completions' page.
  * Any other key ends the word: the letters exactly as typed (or the
  * completion Tab moved to) are committed, then the key itself goes on as
  * typed (Space, Return, Escape, digits of the main row or the keypad,
  * punctuation, arrows, Ctrl, Alt or Super with a key). Modifiers alone and
- * releases change nothing. Only letters and BackSpace reach Rime, so its
- * selector never takes a key: nothing typed is lost or changed without Tab. */
+ * releases change nothing. Only letters, BackSpace and the page keys reach
+ * Rime, so its selector never takes a key: nothing typed is lost or changed
+ * without Tab. */
 static int en_key(unsigned int sym, unsigned int mask)
 {
     if ((mask & RIME_RELEASE_MASK) || keys_sym_is_modifier(sym)) return 0;
@@ -486,6 +490,13 @@ static int en_key(unsigned int sym, unsigned int mask)
         return rime_key(sym, mask);
     }
     if (!composing) return 0;
+    if (plain && (sym == 0xff55 || sym == 0xff56) && menu_count() > 0) {
+        /* Page Up, Page Down: the completions' pages, as fcitx5's PrevPage
+         * and NextPage keys page any engine's candidates; none chosen. */
+        en_pick = -1;
+        rime_key(sym, mask);
+        return 1;
+    }
     int n = plain && (sym == 0xff09 || sym == 0xfe20) ? menu_count() : 0;
     if (n > 0) { /* Tab; Shift+Tab: ISO_Left_Tab, or Tab with Shift */
         en_pick = (sym == 0xfe20 || (mask & 1u))
@@ -580,6 +591,45 @@ const char *ime_get_commit(void)
     return out;
 }
 
+#endif /* CONFIG_IME */
+
+int ime_get_menu(struct ime_menu *m)
+{
+    memset(m, 0, sizeof *m);
+    m->highlighted = -1;
+    m->last_page = 1;
+    int active = 0;
+#ifdef CONFIG_IME
+    RIME_STRUCT(RimeContext, ctx);
+    if (!rime || !session || current_mode == IME_MODE_RAW || !rime->get_context(session, &ctx)) return 0;
+    active = ctx.composition.preedit && ctx.composition.preedit[0];
+    if (active) {
+        base_copy_z(m->preedit, sizeof m->preedit, ctx.composition.preedit);
+        m->n = base_clamp(ctx.menu.num_candidates, 0, IME_MENU_MAX);
+        for (int i = 0; i < m->n; i++) base_copy_z(m->cand[i], sizeof m->cand[i], ctx.menu.candidates[i].text);
+        m->page = ctx.menu.page_no;
+        m->last_page = ctx.menu.is_last_page != 0;
+        m->highlighted = current_mode == IME_MODE_EN ? en_pick : ctx.menu.highlighted_candidate_index;
+    }
+    rime->free_context(&ctx);
+#endif
+    return active;
+}
+
+int ime_select(int idx)
+{
+#ifdef CONFIG_IME
+    if (!rime || !session || current_mode == IME_MODE_RAW || idx < 0) return 0;
+    size_t before = strlen(commit_buf);
+    rime_collect(idx, menu_count());
+    en_pick = -1;
+    return strlen(commit_buf) > before;
+#else
+    (void)idx;
+    return 0;
+#endif
+}
+
 static size_t append_padded(char *dst, size_t size, size_t pos, const char *s, int target_cells)
 {
     if (pos >= size) return pos;
@@ -596,42 +646,34 @@ static size_t append_padded(char *dst, size_t size, size_t pos, const char *s, i
 
 int ime_get_overlay(char *row1, char *row2, size_t size)
 {
+    struct ime_menu m;
     row1[0] = row2[0] = '\0';
-    if (!rime || !session || current_mode == IME_MODE_RAW) return 0;
-    RIME_STRUCT(RimeContext, ctx);
-    if (!rime->get_context(session, &ctx)) return 0;
-    int active = ctx.composition.preedit && ctx.composition.preedit[0];
-    if (active) {
-        int ncands = ctx.menu.num_candidates, has_row2 = ncands > 10, en = current_mode == IME_MODE_EN;
-        /* English mode: no digit labels (digits are typed, en_key), the
-         * completion Tab moved to in brackets, none at first. */
-        int highlighted = en ? en_pick : ctx.menu.highlighted_candidate_index;
-        char hdr1[128];
-        const char *hdr2 = en ? "" : "Ctrl+1..0";
-        snprintf(hdr1, sizeof hdr1, "[%s p.%d] %s", ime_mode_label(), ctx.menu.page_no + 1, ctx.composition.preedit);
-        int w_hdr1 = base_utf8_cells(hdr1, BASE_UTF8_TOLERANT);
-        int w_hdr2 = has_row2 ? base_utf8_cells(hdr2, BASE_UTF8_TOLERANT) : 0;
-        int w_hdr = w_hdr1 > w_hdr2 ? w_hdr1 : w_hdr2;
-        size_t l1 = append_padded(row1, size, append_padded(row1, size, 0, hdr1, w_hdr), " | ", 3);
-        size_t l2 = has_row2 ? append_padded(row2, size, append_padded(row2, size, 0, hdr2, w_hdr), " | ", 3) : 0;
-        for (int i = 0; i < (ncands < 10 ? ncands : 10) && l1 < size; i++) {
-            int label = (i + 1) % 10, w[2] = { 0, 0 };
-            char item[2][128] = { "", "" };
-            for (int r = 0; r < (has_row2 && 10 + i < ncands ? 2 : 1); r++) {
-                int idx = r * 10 + i, hl = idx == highlighted;
-                const char *text = ctx.menu.candidates[idx].text;
-                if (en) snprintf(item[r], sizeof item[r], hl ? "[%s]" : " %s ", text);
-                else snprintf(item[r], sizeof item[r],
-                              r ? (hl ? "[^%d.%s]" : "^%d.%s ") : (hl ? "[%d.%s]" : " %d.%s "), label, text);
-                w[r] = base_utf8_cells(item[r], BASE_UTF8_TOLERANT);
-            }
-            int col_w = (w[0] > w[1] ? w[0] : w[1]) + 1;
-            l1 = append_padded(row1, size, l1, item[0], col_w);
-            if (has_row2 && item[1][0]) l2 = append_padded(row2, size, l2, item[1], col_w);
+    if (!ime_get_menu(&m)) return 0;
+    int has_row2 = m.n > 10, en = ime_mode() == IME_MODE_EN;
+    /* English mode: no digit labels (digits are typed, en_key), the
+     * completion Tab moved to in brackets, none at first. */
+    char hdr1[160];
+    const char *hdr2 = en ? "" : "Ctrl+1..0";
+    snprintf(hdr1, sizeof hdr1, "[%s p.%d] %s", ime_mode_label(), m.page + 1, m.preedit);
+    int w_hdr1 = base_utf8_cells(hdr1, BASE_UTF8_TOLERANT);
+    int w_hdr2 = has_row2 ? base_utf8_cells(hdr2, BASE_UTF8_TOLERANT) : 0;
+    int w_hdr = w_hdr1 > w_hdr2 ? w_hdr1 : w_hdr2;
+    size_t l1 = append_padded(row1, size, append_padded(row1, size, 0, hdr1, w_hdr), " | ", 3);
+    size_t l2 = has_row2 ? append_padded(row2, size, append_padded(row2, size, 0, hdr2, w_hdr), " | ", 3) : 0;
+    for (int i = 0; i < (m.n < 10 ? m.n : 10) && l1 < size; i++) {
+        int label = (i + 1) % 10, w[2] = { 0, 0 };
+        char item[2][128] = { "", "" };
+        for (int r = 0; r < (has_row2 && 10 + i < m.n ? 2 : 1); r++) {
+            int idx = r * 10 + i, hl = idx == m.highlighted;
+            const char *text = m.cand[idx];
+            if (en) snprintf(item[r], sizeof item[r], hl ? "[%s]" : " %s ", text);
+            else snprintf(item[r], sizeof item[r],
+                          r ? (hl ? "[^%d.%s]" : "^%d.%s ") : (hl ? "[%d.%s]" : " %d.%s "), label, text);
+            w[r] = base_utf8_cells(item[r], BASE_UTF8_TOLERANT);
         }
+        int col_w = (w[0] > w[1] ? w[0] : w[1]) + 1;
+        l1 = append_padded(row1, size, l1, item[0], col_w);
+        if (has_row2 && item[1][0]) l2 = append_padded(row2, size, l2, item[1], col_w);
     }
-    rime->free_context(&ctx);
-    return active;
+    return 1;
 }
-
-#endif /* CONFIG_IME */

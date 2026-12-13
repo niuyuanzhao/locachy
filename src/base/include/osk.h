@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ime.h"
+
 /*
  * Shared three-state on-screen keyboard (base/osk.c), used by both the
  * shared compositor's bar (progs/bar.c, Wayland zwlr_layer_shell_v1 +
@@ -62,9 +64,9 @@ enum osk_ev_kind {
 enum osk_action {
     OSK_ACT_NONE = 0,
     OSK_ACT_IME_TOGGLE,
-    OSK_ACT_CANDIDATE,   /* arg = 0..8 (1st..9th candidate) */
-    OSK_ACT_CAND_PREV,
-    OSK_ACT_CAND_NEXT,
+    OSK_ACT_CANDIDATE,   /* arg = the candidate's index on the menu's page (ime_select) */
+    OSK_ACT_CAND_PREV,   /* the menu's previous page (the bar showed the first of this one) */
+    OSK_ACT_CAND_NEXT,   /* the menu's next page (the bar showed the last of this one) */
     OSK_ACT_VOL_DOWN,
     OSK_ACT_VOL_MUTE,
     OSK_ACT_VOL_UP,
@@ -89,8 +91,7 @@ struct osk_event {
 };
 
 #define OSK_SLOTS_MAX 8
-#define OSK_CANDS_MAX 9
-#define OSK_CAND_LEN 48
+#define OSK_CANDS_MAX IME_MENU_MAX
 #define OSK_STRIP_MAX 24
 
 struct osk_slot {
@@ -133,11 +134,11 @@ struct osk {
     int cand_h;           /* candidate bar height (equals row_h while composing, else 0) */
 
     char ime_label[16];
-    char preedit[96];
-    char cands[OSK_CANDS_MAX][OSK_CAND_LEN];
-    int ncands;
-    int cand_has_prev, cand_has_next;
-    int cand_x0[OSK_CANDS_MAX + 2], cand_x1[OSK_CANDS_MAX + 2]; /* +2: prev, next */
+    struct ime_menu menu; /* what is being composed (ime_get_menu); no candidates: the accessory strip */
+    int cand_first, cand_end; /* the page's candidates on the bar now: [first, end) */
+    int cand_until;       /* > 0: the next layout shows the candidates that end there (<) */
+    int cand_page_back;   /* the previous page was asked for: its last candidates come first */
+    int cand_x0[OSK_CANDS_MAX + 2], cand_x1[OSK_CANDS_MAX + 2]; /* +2: prev, next (empty: none) */
 
     struct osk_slot slots[OSK_SLOTS_MAX];
     int dirty;
@@ -165,10 +166,7 @@ int osk_hide(struct osk *osk);
 int osk_toggle(struct osk *osk);
 
 /* IME label and Rime candidate strip updates. */
-void osk_set_ime(struct osk *osk, const char *mode_label, const char *preedit,
-                 const char *const *cands, int ncands, int has_prev, int has_next);
-/* Parse base/ime.c ime_get_overlay(row1, row2) directly into candidate buttons. */
-void osk_set_ime_overlay(struct osk *osk, const char *mode_label, const char *row1, const char *row2);
+void osk_set_ime(struct osk *osk, const char *mode_label, const struct ime_menu *menu);
 
 /* Preferred height in buffer/physical pixels for a screen of (screen_w, screen_h)
  * at scale120 (120 = 1.0x). Returns 0 when OSK_HIDDEN. */
