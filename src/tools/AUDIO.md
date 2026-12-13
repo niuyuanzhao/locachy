@@ -81,9 +81,10 @@ enabled):
   level check stay in the native mixer (`/usr/local/bin/mixer`, see below).
 - **Event-driven and on-demand connections:** `locachy-bar` keeps an
   event-driven PipeWire loop integrated into its `poll` loop with zero periodic
-  `wpctl` polling. Direct KMS framebuffer programs connect on demand when the
-  Control Center opens and disconnect when it closes, keeping idle wakeups at
-  zero.
+  `wpctl` polling. Direct KMS framebuffer programs hold the same connection, in
+  the same wait as their input, while their top bar is on the screen, and drop it
+  when another program takes the screen: the bar and the Control Center show a
+  volume change as PipeWire reports it.
 - **`wpctl` fallback:** process 1 (a static musl binary, without `libpipewire`)
   runs `wpctl` for the volume and mute keys. Nothing else falls back to it: a
   build without `libpipewire` shows no volume.

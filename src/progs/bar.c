@@ -1243,41 +1243,9 @@ static void container_open(const char *name, int own_tor)
     BAR_SEAT_SPAWN(own_tor ? argv_tor : argv_plain);
 }
 
-static int launch_window_capable(const char *name)
-{
-    const struct base_native_program *native = base_native_find(name);
-    return native && !(native->flags & BASE_NATIVE_DIRECT_ONLY) && access(native->binary, X_OK) == 0 &&
-           (!native->argument || access(native->argument, X_OK) == 0);
-}
-
 static int keys_link; /* the seat's link (defined with the keyboards below) */
 
-static int tablet_toggle_send(void)
-{
-    return keys_link >= 0 && control_send_fields(keys_link, (const char *const[]){ "tablet", "toggle", NULL }) == 0
-               ? 0
-               : -1;
-}
-
-/* A status block clicked: bluetui / mixer directly, tablet toggle, or its settings page. */
-static void status_open(enum panel_block id)
-{
-    const char *program = "settings", *page = NULL;
-    switch (id) {
-    case PANEL_BLOCK_VOLUME: program = "mixer"; break; /* no target */
-    case PANEL_BLOCK_BLUETOOTH:
-        if (rc_has("service_bluetooth") && launch_window_capable("bluetooth")) program = "bluetooth";
-        else page = "devices";
-        break;
-    case PANEL_BLOCK_NETWORK: page = "network"; break;
-    case PANEL_BLOCK_BATTERY: page = "power"; break;
-    case PANEL_BLOCK_TIME: page = "date-time"; break;
-    case PANEL_BLOCK_TABLET: tablet_toggle_send(); return;
-    case PANEL_BLOCK_OSK: osk_bar_toggle(); return;
-    default: return;
-    }
-    window_open(program, page);
-}
+static void bar_cc_action(enum cc_action act, void *arg); /* the Control Center's actions (below) */
 
 #ifndef OVERVIEW
 #define OVERVIEW "/usr/local/bin/locachy-overview"
@@ -1311,6 +1279,7 @@ static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint3
     } else if (state != WL_POINTER_BUTTON_STATE_PRESSED) return 1;
     for (int i = 0; on_row1 && !middle_release && i < b->nstatus; i++) {
         if (x >= b->status[i].x0 && x < b->status[i].x1) {
+            const char *program, *page;
             if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_LOCACHY) {
                 quick_close();
                 launcher_toggle(b);
@@ -1340,17 +1309,18 @@ static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint3
                 launcher_close();
                 if (quick_shown) quick_close();
                 else quick_open(b);
-            } else if (button == BTN_MIDDLE && b->status[i].id == PANEL_BLOCK_VOLUME) {
-                launcher_close();
-                quick_close();
-                window_open("mixer", NULL);
             } else if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_OSK) {
                 launcher_close();
                 osk_bar_toggle();
-            } else if (button == BTN_LEFT) {
+            } else if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_TABLET) {
                 launcher_close();
                 quick_close();
-                status_open(b->status[i].id);
+                bar_cc_action(CC_ACT_TABLET_TOGGLE, NULL);
+            } else if ((button == BTN_LEFT || (button == BTN_MIDDLE && b->status[i].id == PANEL_BLOCK_VOLUME)) &&
+                       base_native_for_block(b->status[i].id, &program, &page)) {
+                launcher_close();
+                quick_close();
+                window_open(program, page);
             }
             return 1;
         }
@@ -3910,7 +3880,7 @@ static void launch_rc_program(const char *key, const char *value, void *arg)
         launch_add(LAUNCH_HEADER, scan->section, NULL, NULL, 0, 0);
         scan->added_header = 1;
     }
-    launch_add(LAUNCH_PROGRAM, scan->section, key + 8, NULL, launch_window_capable(key + 8), 0);
+    launch_add(LAUNCH_PROGRAM, scan->section, key + 8, NULL, base_native_window_capable(key + 8), 0);
 }
 
 static void launch_measure_cols(void)
@@ -4166,7 +4136,7 @@ static void launcher_open(struct bar *b)
         }
     }
     launch_add(LAUNCH_HEADER, SECTION_PROGRAMS, NULL, NULL, 0, 0);
-    launch_add(LAUNCH_PROGRAM, SECTION_PROGRAMS, "files", NULL, launch_window_capable("files"), 1);
+    launch_add(LAUNCH_PROGRAM, SECTION_PROGRAMS, "files", NULL, base_native_window_capable("files"), 1);
     struct launch_rc_scan prog_scan = { SECTION_PROGRAMS, 1 };
     rc_read(launch_rc_program, &prog_scan);
     struct launch_rc_scan sys_scan = { SECTION_SYSTEM, 0 };
@@ -4777,7 +4747,7 @@ static void bar_cc_action(enum cc_action act, void *arg)
 #endif
         break;
     case CC_ACT_TABLET_TOGGLE:
-        if (tablet_toggle_send() == 0) {
+        if (keys_link >= 0 && control_send_fields(keys_link, (const char *const[]){ "tablet", "toggle", NULL }) == 0) {
             bar_cc.tablet_on = !bar_cc.tablet_on;
             bars_dirty = quick_dirty = 1;
         }
@@ -4798,26 +4768,16 @@ static void bar_cc_action(enum cc_action act, void *arg)
         quick_close();
         BAR_OVERVIEW_SPAWN();
         break;
-    case CC_ACT_TOOL_MIXER:
+    case CC_ACT_TOOL_MIXER: case CC_ACT_TOOL_BT: case CC_ACT_TOOL_NET: {
+        const char *program, *page;
         quick_close();
-        window_open("mixer", NULL);
+        if (base_native_for_block(act == CC_ACT_TOOL_MIXER ? PANEL_BLOCK_VOLUME :
+                              act == CC_ACT_TOOL_BT ? PANEL_BLOCK_BLUETOOTH : PANEL_BLOCK_NETWORK, &program, &page))
+            window_open(program, page);
         break;
-    case CC_ACT_TOOL_BT:
-        quick_close();
-        status_open(PANEL_BLOCK_BLUETOOTH);
-        break;
-    case CC_ACT_TOOL_NET:
-        quick_close();
-        window_open("settings", "network");
-        break;
-    case CC_ACT_TOOL_SETTINGS:
-        quick_close();
-        window_open("settings", NULL);
-        break;
-    case CC_ACT_TOOL_EDIT:
-        quick_close();
-        window_open("settings", "control-center");
-        break;
+    }
+    case CC_ACT_TOOL_SETTINGS: quick_close(); window_open("settings", NULL); break;
+    case CC_ACT_TOOL_EDIT: quick_close(); window_open("settings", "control-center"); break;
     default:
         break;
     }
@@ -4882,7 +4842,6 @@ static void quick_open(struct bar *b)
         cc_init(&bar_cc);
         bar_cc_inited = 1;
     }
-    base_audio_cc_active(1);
     struct cc_host host = bar_cc_host();
     cc_refresh(&bar_cc, &host);
     cc_cancel(&bar_cc);
@@ -4902,7 +4861,6 @@ static void quick_close(void)
     quick_shown = 0;
     quick_dirty = 0;
     bars_dirty = 1;
-    base_audio_cc_active(0);
     if (bar_cc_inited) { bar_cc.sink_open = 0; cc_cancel(&bar_cc); }
     quick_ovl.pin = NULL;
     overlay_destroy(&quick_ovl);
@@ -5312,7 +5270,7 @@ static void handle_kbd_event(int fd)
         if (act == K_ACT_TABLET) {
             if (ev.value == 1 && !was_down && grabbed) {
                 report_activity();
-                tablet_toggle_send();
+                bar_cc_action(CC_ACT_TABLET_TOGGLE, NULL);
             }
             continue;
         }
@@ -5698,11 +5656,8 @@ static int wait_ms(void)
         /* Align to 5-second wall-clock boundaries (also exact minute boundaries):
          * avoids 1 Hz wakeups and lets Intel eDP PSR stay engaged when status
          * fields and the HH:MM clock are unchanged. */
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        int rem_s = 5 - (int)(ts.tv_sec % 5);
-        int step = rem_s * 1000 - (int)(ts.tv_nsec / 1000000);
-        if (step < 1) step = 5000;
+        int step;
+        base_wall_period(5, &step);
         if (ms < 0 || step < ms) ms = step;
     }
     return ms;
@@ -5755,39 +5710,32 @@ int main(int argc, char **argv)
     base_audio_set_persistent(1);
 
     int wl_fd = wl_display_get_fd(display);
-    time_t last_second = 0;
-    /* GLib's sources (the tray's D-Bus connections) are polled here too. */
-    GMainContext *gctx = g_main_context_default();
-    g_main_context_acquire(gctx);
+    long long last_second = 0;
 
     for (;;) {
         keyboard_signals();
         if (active && desktop_wait_generation && !desktop_wait.l.surf) render_desktop_wait();
         if (exec_wanted && exec_ready()) bar_exec(); /* returns only if the new executable cannot be run */
         wl_display_flush(display);
-        GPollFD gfds[32];
-        gint gmax, gtimeout;
-        g_main_context_prepare(gctx, &gmax);
-        int ngfds = g_main_context_query(gctx, gmax, &gtimeout, gfds, 32);
-        if (ngfds > 32) ngfds = 32;
-        struct pollfd p[4 + MAX_KBDS + 32 + 4];
-        int nbase = 4 + nkbds, chooser_poll = nbase + ngfds + 2, audio_poll = chooser_poll + 1;
+        struct pollfd p[4 + MAX_KBDS + BASE_STATUS_POLL_MAX + 3];
+        int nbase = 4 + nkbds, gtimeout = -1;
         p[0] = (struct pollfd){ .fd = wl_fd, .events = POLLIN };
         p[1] = (struct pollfd){ .fd = open_fd, .events = POLLIN }; /* -1: ignored */
         p[2] = (struct pollfd){ .fd = bar_fd, .events = POLLIN };
         p[3] = (struct pollfd){ .fd = keys_link, .events = POLLIN };
         for (int i = 0; i < nkbds; i++) p[4 + i] = (struct pollfd){ .fd = kbds[i], .events = POLLIN };
-        for (int i = 0; i < ngfds; i++) p[nbase + i] = (struct pollfd){ .fd = gfds[i].fd, .events = (short)gfds[i].events };
-        p[nbase + ngfds] = (struct pollfd){ .fd = tray_watch, .events = POLLIN }; /* -1, -2: ignored */
-        p[nbase + ngfds + 1] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
+        /* GLib (tray D-Bus, NetworkManager, BlueZ, power uevents) and PipeWire share one poll. */
+        int nstatus = base_status_poll_prepare(p + nbase, BASE_STATUS_POLL_MAX, &gtimeout);
+        int tray_poll = nbase + nstatus, wake_poll = tray_poll + 1, chooser_poll = wake_poll + 1;
+        p[tray_poll] = (struct pollfd){ .fd = tray_watch, .events = POLLIN }; /* -1, -2: ignored */
+        p[wake_poll] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
         p[chooser_poll] = (struct pollfd){ .fd = choose.client, .events = POLLERR | POLLHUP };
-        p[audio_poll] = (struct pollfd){ .fd = base_audio_fd(), .events = POLLIN };
         int timeout = wait_ms();
         if (gtimeout >= 0 && (timeout < 0 || gtimeout < timeout)) timeout = gtimeout;
-        int polled = poll(p, (nfds_t)(audio_poll + 1), timeout), poll_errno = errno;
+        int polled = poll(p, (nfds_t)(chooser_poll + 1), timeout), poll_errno = errno;
         char drain[4096];
-        if (polled > 0 && tray_watch >= 0 && (p[nbase + ngfds].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
-            short events = p[nbase + ngfds].revents;
+        if (polled > 0 && tray_watch >= 0 && (p[tray_poll].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+            short events = p[tray_poll].revents;
             int tablet_changed = 0;
             if ((events & (POLLERR | POLLHUP | POLLNVAL)) ||
                 ((events & POLLIN) && base_inotify_drain(tray_watch, 32, tray_watch_event, &tablet_changed) < 0)) {
@@ -5806,15 +5754,8 @@ int main(int argc, char **argv)
             }
             tray_changed = 1;
         }
-        while (polled > 0 && (p[nbase + ngfds + 1].revents & POLLIN) && read(wake_pipe[0], drain, sizeof drain) > 0) {}
-        for (int i = 0; i < ngfds; i++) gfds[i].revents = polled > 0 ? (gushort)p[nbase + i].revents : 0;
-        if (g_main_context_check(gctx, gmax, gfds, ngfds)) {
-            g_main_context_dispatch(gctx);
-            /* NetworkManager's, BlueZ's and the power supplies' events come
-             * through GLib: what they change shows at once, not at the next tick. */
-            struct status_fields now;
-            if (active && base_status_fields(&now)) status_changed();
-        }
+        while (polled > 0 && (p[wake_poll].revents & POLLIN) && read(wake_pipe[0], drain, sizeof drain) > 0) {}
+        if (base_status_poll_dispatch(p + nbase, nstatus, polled, active)) status_changed();
         if (polled < 0) { if (poll_errno == EINTR) continue; break; }
         if ((p[0].revents & (POLLIN | POLLHUP | POLLERR)) && wl_display_dispatch(display) < 0) break;
         if (p[chooser_poll].fd >= 0 && p[chooser_poll].fd == choose.client &&
@@ -5829,9 +5770,6 @@ int main(int argc, char **argv)
         }
         if (dead) drop_dead_keyboards();
         if (p[3].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) keyboards_message(); /* after queued keys */
-        if (polled > 0 && p[audio_poll].fd >= 0 && (p[audio_poll].revents & (POLLIN | POLLERR | POLLHUP))) {
-            if (base_audio_poll_step()) status_changed();
-        }
         if (choose.client >= 0 && !active)
             modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_CHOOSER,
                 .reply = "error the shared display left the screen" });
@@ -5858,7 +5796,7 @@ int main(int argc, char **argv)
          * on screen: the clock, memory, CPU), or at once on any event (network,
          * Bluetooth, power supply, volume); bar_signature() skips drawing and
          * surface commit when nothing visually changed. */
-        time_t tick = time(NULL) / 5;
+        long long tick = base_wall_period(5, NULL);
         if (bars_dirty || (active && tick != last_second)) {
             bars_dirty = 0;
             last_second = tick;
@@ -5885,6 +5823,5 @@ int main(int argc, char **argv)
     ime_done();
     if (open_fd >= 0) unlink(OPEN_SOCKET);
     if (bar_fd >= 0) unlink(BAR_SOCKET);
-    g_main_context_release(gctx);
     return 0;
 }

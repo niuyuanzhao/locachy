@@ -459,7 +459,6 @@ static void scroll_view(int lines)
 static struct paint_snapshot {
     int x, y, visible, mouse, mode, overlay_rows, toast_row;
     double toast;
-    time_t bar_sec;
     char overlay[2][512], note[64];
 } painted = { .y = -1, .mouse = -1 };
 
@@ -471,13 +470,12 @@ static void dirty_row_range(int r0, int r1)
     for (int r = base_clamp(r0, 0, rows); r <= base_clamp(r1, -1, rows - 1); r++) dirty[r] = 1;
 }
 
-static void paint(int redraw, int is_wayland, int clock_tick)
+static void paint(int redraw)
 {
     if (toast_expire && uptime() >= toast_expire) toast_expire = 0;
     struct paint_snapshot now = {
         .x = cx, .y = cy + view, .visible = cursor_vis, .mouse = mouse_tracking, .mode = ime_mode(),
         .toast = toast_expire, .toast_row = toast_row,
-        .bar_sec = clock_tick && !is_wayland ? time(NULL) : painted.bar_sec,
     };
     if (ime_get_overlay(now.overlay[0], now.overlay[1], sizeof now.overlay[0]))
         now.overlay_rows = now.overlay[1][0] && rows >= 2 ? 2 : 1;
@@ -496,8 +494,7 @@ static void paint(int redraw, int is_wayland, int clock_tick)
         if (painted.toast && painted.toast_row < rows) dirty[painted.toast_row] = 1;
         if (now.toast && now.toast_row < rows) dirty[now.toast_row] = 1;
     }
-    if (!redraw && now.mouse == painted.mouse && now.mode == painted.mode &&
-        now.bar_sec == painted.bar_sec && !memchr(dirty, 1, (size_t)rows)) return;
+    if (!redraw && now.mouse == painted.mouse && now.mode == painted.mode && !memchr(dirty, 1, (size_t)rows)) return;
     screen_bar("term", ime_mode_label());
     char buf[1024];
     if (sel_drawn && !selection.active) {
@@ -559,7 +556,6 @@ static void paint(int redraw, int is_wayland, int clock_tick)
         screen_fill(0, r, cols, 1, bg);
         screen_text(1, r, now.overlay[i], i ? theme_rgb(THEME_ACCENT_TEXT, 0xB8D8FF) : theme_rgb(THEME_FG, 0xFFFFFF), bg);
     }
-    if (!is_wayland) now.bar_sec = time(NULL);
     painted = now;
     screen_flush();
 }
@@ -883,14 +879,12 @@ int main(int argc, char **argv)
 
     int shown = 0;
     int pty_more = 0;
-    const char *backend = getenv("LOCACHY_BACKEND");
-    int is_wayland = backend && strcmp(backend, "wayland") == 0;
-    paint(1, is_wayland, 0);
+    paint(1);
     for (;;) {
-        int need_draw = 0, timeout = pty_more ? 0 : 2000;
+        int need_draw = 0, timeout = pty_more ? 0 : -1;
         if (timeout && toast_expire) {
             double ms = (toast_expire - uptime()) * 1000;
-            timeout = ms <= 0 ? 0 : ms < timeout ? (int)ms + 1 : timeout;
+            timeout = ms <= 0 ? 0 : (int)ms + 1;
         }
         struct pollfd p = { .fd = pty, .events = POLLIN | (output.size > output.offset ? POLLOUT : 0) };
         int key = key_poll_many(&p, 1, timeout);
@@ -1012,6 +1006,6 @@ int main(int argc, char **argv)
             ime_done();
             return status;
         }
-        paint(need_draw, is_wayland, key == 0);
+        paint(need_draw);
     }
 }

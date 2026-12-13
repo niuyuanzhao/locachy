@@ -1178,7 +1178,7 @@ static void test_part3_live_pipewire(void)
      * (zero idle fd). No session manager runs here, so default.audio.sink stays
      * test-sink-a and base_audio_set() acts on it; test-sink-b keeps the 60% mute
      * set through the mixer engine above. */
-    base_audio_cc_active(1);
+    base_audio_set_persistent(1);
     CHECK(base_audio_fd() >= 0);
     struct base_audio_sink sinks[4];
     int ns = base_audio_sinks(sinks, 4);
@@ -1211,7 +1211,7 @@ static void test_part3_live_pipewire(void)
     CHECK(base_audio_set_default("test-sink-a") == 0);
     CHECK(base_audio_fd() >= 0);
     CHECK(base_audio_set_default("test-sink-b") == 0);
-    base_audio_cc_active(0);
+    base_audio_set_persistent(0);
     CHECK(base_audio_fd() < 0);
     puts("PASS mixer: live PipeWire daemon graph sync, default sink, cubic volume/mute, pw_stream test, and base_audio_* CC layer (lazy open, sinks, volume, default switch, zero idle fd)");
 

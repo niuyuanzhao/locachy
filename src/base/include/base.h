@@ -43,7 +43,11 @@ struct status_fields {
     char cpu[16], temp[16];            /* "CPU 12%"         "52°C" */
     char time[16], date[24];           /* "03:18:51"        "Tue 2026-10-20" */
 };
+struct pollfd;
+#define BASE_STATUS_POLL_MAX 34
 int base_status_fields(struct status_fields *out);
+int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms);
+int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int check_status);
 #define MACHINES_DIR "/usr/local/share/locachy/machines"
 int base_brightness_get(int *cur, int *max_val);
 int base_brightness_set(int target, int max_ref);
@@ -446,6 +450,8 @@ enum panel_block {
     PANEL_BLOCK_CLOSE,  /* tablet mode: close focused window or quit direct program */
     PANEL_BLOCK_CC,     /* Control Center enter/exit toggle button */
 };
+/* The native program (session.h's catalog) and settings page a status block opens (native.c). */
+int base_native_for_block(enum panel_block id, const char **program, const char **page);
 /* Tablet mode, process 1's: TABLET_STATE has tablet="0"|"1" (the mode) and
  * capable="0"|"1" (the machine has a SW_TABLET_MODE switch or an
  * accelerometer, so the mode is offered), written by process 1 whenever
@@ -890,7 +896,6 @@ int base_audio_set_default(const char *name);
 /* The volume feedback sound on the default output (rc.conf volume_feedback;
  * base_audio_key and base_audio_set_default play it themselves). */
 void base_audio_feedback(void);
-void base_audio_cc_active(int active);
 int base_audio_fd(void);
 int base_audio_poll_step(void);
 void base_audio_set_persistent(int on);

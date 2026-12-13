@@ -148,7 +148,7 @@ static double pinch_last;            /* finger distance (mm), or libinput's scal
  * tests and process 1 link cleanly without screen.c. */
 __attribute__((weak)) int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y);
 static uint32_t osk_touch_slots;     /* touch slots currently owned by direct OSK */
-static int osk_mouse_grab;           /* 1 while BTN_LEFT press is owned by direct OSK */
+static int osk_mouse_grab;           /* the button (BTN_LEFT, BTN_MIDDLE) whose press the screen took */
 #define OSK_MOUSE_SLOT 30            /* synthetic slot id for mouse testing of direct OSK */
 
 /* The cell at (x, y) and its output: when extended, the output's own cells
@@ -488,10 +488,11 @@ EVENTS static void moved_delta(double dx, double dy)
     int ix = (int)px, iy = (int)py;
     cursor_move_to(ix, iy);
     hover();
-    if (osk_mouse_grab && screen_osk_pointer) {
+    if (osk_mouse_grab == BTN_LEFT && screen_osk_pointer) {
         screen_osk_pointer(SCREEN_OSK_MOVE, OSK_MOUSE_SLOT, ix, iy);
         return;
     }
+    if (!raw_direct && screen_osk_pointer && screen_osk_pointer(SCREEN_OSK_HOVER, OSK_MOUSE_SLOT, ix, iy)) return;
     push((struct pointer_event){ .x = ix, .y = iy, .dx = dx, .dy = dy });
 }
 
@@ -976,14 +977,16 @@ static void handle(struct libinput_event *ev)
     case LIBINPUT_EVENT_POINTER_BUTTON: {
         int code = (int)libinput_event_pointer_get_button(p);
         int pressed = libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED;
-        if (!raw_direct && code == BTN_LEFT && screen_osk_pointer) {
-            if (pressed && screen_osk_pointer(SCREEN_OSK_DOWN, OSK_MOUSE_SLOT, (int)px, (int)py)) {
-                osk_mouse_grab = 1;
+        /* A press the screen's bar, keyboard or Control Center takes keeps its release. */
+        if (!raw_direct && screen_osk_pointer && (code == BTN_LEFT || code == BTN_MIDDLE)) {
+            if (pressed && screen_osk_pointer(code == BTN_LEFT ? SCREEN_OSK_DOWN : SCREEN_OSK_MIDDLE, OSK_MOUSE_SLOT,
+                                              (int)px, (int)py)) {
+                osk_mouse_grab = code;
                 break;
             }
-            if (!pressed && osk_mouse_grab) {
+            if (!pressed && osk_mouse_grab == code) {
                 osk_mouse_grab = 0;
-                screen_osk_pointer(SCREEN_OSK_UP, OSK_MOUSE_SLOT, (int)px, (int)py);
+                if (code == BTN_LEFT) screen_osk_pointer(SCREEN_OSK_UP, OSK_MOUSE_SLOT, (int)px, (int)py);
                 break;
             }
         }

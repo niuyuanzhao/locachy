@@ -93,6 +93,7 @@ struct base_native_program {
 const struct base_native_program *base_native_find(const char *program);
 /* check_fs is false for client-side lexical validation, true at launch. */
 int base_native_validate(const struct base_native_program *p, const char *target, int check_fs);
+int base_native_window_capable(const char *name);
 int base_native_window_name(const char *name);
 int base_native_binary_has_flags(const char *binary, unsigned flags);
 enum base_cgroup_peer_kind { BASE_PEER_HOST, BASE_PEER_WINDOW, BASE_PEER_CONTAINER, BASE_PEER_UNKNOWN };

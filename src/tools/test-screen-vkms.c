@@ -59,8 +59,6 @@ int test_monitor_internal(const char *name) { (void)name; return 0; }
 int test_monitor_profiles_select_sysfs(void) { return 0; }
 void test_control_wait_take(void) { abort(); }
 
-void base_language_reload(void) {}
-
 static void die(const char *what)
 {
     perror(what);
@@ -514,6 +512,7 @@ static void status(int events, int connector, const char *state, unsigned expect
 
 int main(void)
 {
+    setenv("LOCACHY_LANG", "C", 1); /* the bar's titles in English, not as this machine's rc.conf says */
     if (getpid() != 1) {
         fprintf(stderr, "This test must run as PID 1 inside its disposable VM.\n");
         return 2;

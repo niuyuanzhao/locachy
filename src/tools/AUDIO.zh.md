@@ -27,7 +27,7 @@ LOCachy 的可选宿主音频栈由 PipeWire、WirePlumber 与 `pipewire-pulse` 
 `/usr/local/bin/mixer`、共享控制中心（`base/control-center.c`）与顶部状态栏（`base/status.c`、`locachy-bar`）共用基础库中的同一套 PipeWire 客户端引擎（`base/audio.c`，启用 `CONFIG_PIPEWIRE` 时编译）：
 
 - **控制中心音频区域：** 音量滑条与 **`[Mute]`** 静音按钮；有多个输出时，下面还有一个显示当前输出的下拉框。点开后列出各个输出（最多 8 个），当前输出高亮；选中任意一个（包括正在用的）即设为默认输出、收起列表，并在该输出上播放音量提示音（见下文）。只有一个输出时不显示下拉框，标题行直接写出这个输出。和 GNOME 的输出菜单一样，端口未接入的输出（没接显示器的 HDMI/DisplayPort、没插耳机的耳机口）不列出，除非它正是当前输出。输出名按 GNOME 和 plasma-pa 的方式先写端口、再写声卡，例如 `HDMI / DisplayPort 2 Output (Built-in Audio)`，这样同一块声卡的几个输出在窄行里也分得清。音量调节、静音与默认输出切换全部直连 PipeWire 完成，无需拉起 `wpctl` 子进程。完整的左右声道测试与实时麦克风电平检测仍在原生混音器（`/usr/local/bin/mixer`，见下文）中进行。
-- **事件驱动与按需连接：** `locachy-bar` 将 PipeWire 事件循环直接接入自身 `poll` 主循环，完全消除定时调用 `wpctl` 的轮询开销；直连帧缓冲程序的控制中心仅在面板打开时按需连接 PipeWire，关闭即断开，待机时零空闲唤醒。
+- **事件驱动与按需连接：** `locachy-bar` 将 PipeWire 事件循环直接接入自身 `poll` 主循环，完全消除定时调用 `wpctl` 的轮询开销；直连帧缓冲程序在顶栏显示于屏幕期间持有同一个连接，与输入在同一次等待中处理，其他程序接管屏幕时即断开：顶栏和控制中心在 PipeWire 报告音量变化时立即显示。
 - **`wpctl` 后备路径：** 进程 1（静态 musl 程序，不链接 `libpipewire`）用 `wpctl` 处理音量与静音按键。其余部分不回退到它：未链接 `libpipewire` 的构建不显示音量。
 
 ### 音量提示音

@@ -171,7 +171,7 @@ static void audio_format_fields(int which, int pct, int muted)
 
 #ifdef CONFIG_PIPEWIRE
 static struct audio_state pw_audio;
-static int pw_audio_ready, pw_persistent, pw_cc_open;
+static int pw_audio_ready, pw_persistent;
 
 static int pw_socket_present(void)
 {
@@ -238,18 +238,18 @@ static int pw_ensure_conn(int *oneshot_out)
         return -1;
     }
     pw_apply_status_fields();
-    if (oneshot_out) *oneshot_out = (!pw_persistent && !pw_cc_open);
+    if (oneshot_out) *oneshot_out = (!pw_persistent);
     return pw_audio.connected ? 0 : -1;
 }
 
 static void pw_maybe_drop(int oneshot)
 {
-    if (oneshot && !pw_persistent && !pw_cc_open) audio_disconnect(&pw_audio);
+    if (oneshot && !pw_persistent) audio_disconnect(&pw_audio);
 }
 
 static void pw_status_step(double now)
 {
-    if (!pw_persistent && !pw_cc_open) audio_event_sound_idle();
+    if (!pw_persistent) audio_event_sound_idle();
     if (pw_audio_ready && pw_audio.connected) {
         (void)audio_iterate(&pw_audio);
         if (pw_audio.connected) {
@@ -1025,19 +1025,18 @@ void base_audio_feedback(void)
     pw_maybe_drop(oneshot);
 }
 
-static void pw_set_hold(int *slot, int on)
+/* A connection held while the volume is shown (a bar, the Control Center):
+ * its changes come as events; else each look connects once. */
+void base_audio_set_persistent(int on)
 {
-    *slot = on ? 1 : 0;
-    if (*slot) {
+    pw_persistent = on ? 1 : 0;
+    if (pw_persistent) {
         if (pw_socket_present()) (void)pw_ensure_conn(NULL);
         return;
     }
-    if (pw_persistent || pw_cc_open) return;
     audio_event_sound_idle();
     if (pw_audio_ready && pw_audio.connected) audio_disconnect(&pw_audio);
 }
-
-void base_audio_cc_active(int active) { pw_set_hold(&pw_cc_open, active); }
 
 int base_audio_fd(void)
 {
@@ -1055,11 +1054,10 @@ int base_audio_poll_step(void)
             fields.mic[0] = '\0';
         }
     }
-    if (!pw_persistent && !pw_cc_open && pw_audio.connected) audio_disconnect(&pw_audio);
+    if (!pw_persistent && pw_audio.connected) audio_disconnect(&pw_audio);
     return ch;
 }
 
-void base_audio_set_persistent(int on) { pw_set_hold(&pw_persistent, on); }
 #else
 int base_audio_get(int *pct, int *muted)
 {
@@ -1121,11 +1119,6 @@ int base_audio_set_default(const char *name)
 
 void base_audio_feedback(void)
 {
-}
-
-void base_audio_cc_active(int active)
-{
-    (void)active;
 }
 
 int base_audio_fd(void)
@@ -1210,4 +1203,59 @@ int base_status_fields(struct status_fields *out)
     if (sig == shown) return 0;
     shown = sig;
     return 1;
+}
+
+#ifdef CONFIG_NETWORKMANAGER
+static GPollFD status_gfds[32];
+static gint status_gmax;
+static int status_ngfds, status_gctx_held;
+#endif
+#ifdef CONFIG_PIPEWIRE
+static int status_audio_idx = -1;
+#endif
+
+/* The status's event sources in a caller's poll, as bar.c's loop and the
+ * direct screens' (screen_bar_poll_prepare) wait: GLib's main context
+ * (NetworkManager, BlueZ, the power supplies' uevents) and PipeWire. */
+int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
+{
+    int n = 0;
+    *timeout_ms = -1;
+#ifdef CONFIG_NETWORKMANAGER
+    if (!status_gctx_held) status_gctx_held = g_main_context_acquire(NULL);
+    g_main_context_prepare(NULL, &status_gmax);
+    status_ngfds = g_main_context_query(NULL, status_gmax, timeout_ms, status_gfds, (int)G_N_ELEMENTS(status_gfds));
+    status_ngfds = base_clamp(status_ngfds, 0, base_clamp(max, 0, (int)G_N_ELEMENTS(status_gfds)));
+    for (; n < status_ngfds; n++) fds[n] = (struct pollfd){ .fd = status_gfds[n].fd, .events = (short)status_gfds[n].events };
+#endif
+#ifdef CONFIG_PIPEWIRE
+    int afd = base_audio_fd();
+    status_audio_idx = afd >= 0 && n < max ? n : -1;
+    if (status_audio_idx >= 0) fds[n++] = (struct pollfd){ .fd = afd, .events = POLLIN };
+#endif
+    (void)fds, (void)max;
+    return n;
+}
+
+/* After the poll (polled: its result): what came dispatched; 1 when the
+ * status changed (GLib's events only when check_status). */
+int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int check_status)
+{
+    int changed = 0;
+#ifdef CONFIG_NETWORKMANAGER
+    int ng = status_ngfds < n ? status_ngfds : n;
+    for (int i = 0; i < ng; i++) status_gfds[i].revents = polled > 0 ? (gushort)fds[i].revents : 0;
+    struct status_fields now;
+    if (g_main_context_check(NULL, status_gmax, status_gfds, ng)) {
+        g_main_context_dispatch(NULL);
+        changed = check_status && base_status_fields(&now);
+    }
+#endif
+#ifdef CONFIG_PIPEWIRE
+    if (polled > 0 && status_audio_idx >= 0 && status_audio_idx < n &&
+        (fds[status_audio_idx].revents & (POLLIN | POLLERR | POLLHUP)) && base_audio_poll_step())
+        changed = 1;
+#endif
+    (void)fds, (void)n, (void)polled, (void)check_status;
+    return changed;
 }

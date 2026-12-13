@@ -243,11 +243,14 @@ int input_suppressed_fd(int fd);
 /* Direct-mode synthetic key injection (base/keys.c) and on-screen keyboard
  * overlay hooks (base/screen.c / base/pointer.c) for framebuffer programs. */
 void keys_inject(int key, int mods, const char *utf8);
+struct pollfd;
 enum screen_osk_ev {
     SCREEN_OSK_DOWN = 0,
     SCREEN_OSK_MOVE,
     SCREEN_OSK_UP,
     SCREEN_OSK_CANCEL,
+    SCREEN_OSK_HOVER,
+    SCREEN_OSK_MIDDLE,
 };
 int screen_osk_height(void);
 void screen_osk_set(int state); /* 0 = hidden, 1 = bar, 2 = full */
@@ -255,8 +258,8 @@ void screen_osk_toggle(void);
 int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y);
 int screen_osk_tick_ms(void);
 int screen_cc_key(int key);
-int screen_cc_open(void);
-int screen_cc_poll_fd(void);
-int screen_cc_tick(void);
+#define SCREEN_BAR_POLL_MAX 36
+int screen_bar_poll_prepare(struct pollfd *fds, int max, int *timeout_ms);
+void screen_bar_poll_dispatch(const struct pollfd *fds, int n, int polled);
 
 #endif

@@ -30,6 +30,17 @@ double base_monotonic(void)
     return ns < 0 ? -1.0 : (double)ns / 1e9;
 }
 
+/* The wall clock in periods of SECONDS (the top bars' 5 s, on the 5 s so a
+ * minute turns on time): the current period's number and, in *wait_ms when
+ * given, the milliseconds until the next one begins (1 to SECONDS * 1000). */
+long long base_wall_period(int seconds, int *wait_ms)
+{
+    int64_t ns = clock_ns(CLOCK_REALTIME), len = (int64_t)(seconds > 0 ? seconds : 1) * 1000;
+    int64_t ms = ns < 0 ? 0 : ns / 1000000;
+    if (wait_ms) *wait_ms = (int)(len - ms % len);
+    return (long long)(ms / len);
+}
+
 int base_deadline_left_ms(const struct base_deadline *d)
 {
     if (!d) return -1;

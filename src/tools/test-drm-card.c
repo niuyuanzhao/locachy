@@ -54,10 +54,6 @@ void control_wait_take(void)
     abort();
 }
 
-void base_language_reload(void)
-{
-}
-
 int panel_containers(const char *name, unsigned long long *ram)
 {
     (void)name;
@@ -183,6 +179,7 @@ static void rm_rf(const char *path)
 
 int main(void)
 {
+    setenv("LOCACHY_LANG", "C", 1); /* the bar's titles in English, not as this machine's rc.conf says */
     char tmpl[] = "/tmp/test-drm-card-XXXXXX";
     char *root = mkdtemp(tmpl);
     assert(root != NULL);

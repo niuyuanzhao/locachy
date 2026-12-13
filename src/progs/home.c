@@ -321,8 +321,6 @@ after_apps:
     if (page == HOME_LOGS) refresh_log();
 
     uint64_t h = 14695981039346656037ULL;
-    time_t tick = time(NULL) / 5;
-    h = base_fnv1a(h, &tick, sizeof tick);
     h = base_fnv1a(h, &napps, sizeof napps);
     for (int i = 0; i < napps; i++) {
         h = base_fnv1a(h, apps[i].name, strlen(apps[i].name) + 1);

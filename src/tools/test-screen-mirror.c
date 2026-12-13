@@ -121,9 +121,9 @@ void say(const char *fmt, ...)
     (void)fmt;
 }
 
-int control_fd(void) { return -1; }
+static int test_control_fd = -1;
+int control_fd(void) { return test_control_fd; }
 void control_wait_take(void) { abort(); }
-void base_language_reload(void) {}
 int panel_containers(const char *name, unsigned long long *ram)
 {
     (void)name;
@@ -135,16 +135,43 @@ const struct panel_font *panel_font(int h, int bold)
     (void)h; (void)bold;
     return NULL;
 }
+/* The bar's status (test_live_bar): its text is the status's version. */
+static int status_version, status_events, snapshot_draws, audio_held = -1;
+static char sent[4][64];
 void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char *sub, const char *ime, int compact)
 {
-    (void)s; (void)title; (void)sub; (void)ime; (void)compact;
-    abort();
+    (void)sub; (void)ime; (void)compact;
+    memset(s, 0, sizeof *s);
+    snprintf(s->title, sizeof s->title, "%s", title);
+    snprintf(s->compact, sizeof s->compact, "status %d", status_version);
 }
 void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, int h, int stride,
                          int reserve, struct panel_layout *layout)
 {
-    (void)s; (void)px; (void)w; (void)h; (void)stride; (void)reserve; (void)layout;
-    abort();
+    (void)s; (void)reserve;
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) px[y * stride + x] = (uint32_t)status_version;
+    *layout = (struct panel_layout){ .nhits = 2, .hits = { { .x0 = 0, .x1 = w / 2, .id = PANEL_BLOCK_NETWORK },
+                                                           { .x0 = w / 2, .x1 = w, .id = PANEL_BLOCK_VOLUME } } };
+    snapshot_draws++;
+}
+int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
+{
+    (void)fds; (void)max;
+    *timeout_ms = -1;
+    return 0;
+}
+int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int check_status)
+{
+    (void)fds; (void)n; (void)polled; (void)check_status;
+    return status_events;
+}
+void base_audio_set_persistent(int on) { audio_held = on; }
+int control_send_fields(int sock, const char *const *fields)
+{
+    assert(sock == test_control_fd);
+    memset(sent, 0, sizeof sent);
+    for (int i = 0; i < 4 && fields[i]; i++) snprintf(sent[i], sizeof sent[i], "%s", fields[i]);
+    return 0;
 }
 
 static int mock_ioctl(int fd, unsigned long request, ...)
@@ -318,8 +345,8 @@ static int mock_munmap(void *addr, size_t len)
 }
 static int mock_close(int fd)
 {
-    if (fd == font_fd) {
-        font_fd = -1;
+    if (fd == font_fd || fd == direct_tablet_fd) {
+        if (fd == font_fd) font_fd = -1;
         return close(fd);
     }
     assert(fd == 7 || fd == 8);
@@ -1100,8 +1127,51 @@ static void test_present_diff(void)
     puts("PASS row-wise present diff skips identical frames and tightens dirty rects in mirrored and extended modes");
 }
 
+/* The bar between frames, as the Wayland bar does: a status event or the
+ * clock's 5 s draws it again and flushes it, an unchanged status draws
+ * nothing; its blocks open their programs (the middle button the volume's
+ * mixer); PipeWire is held while the bar is on the screen, not after. */
+static void test_live_bar(void)
+{
+    snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
+    write_test_font();
+    assert(screen_take(8));
+    screen_bar("files", NULL);
+    assert(snapshot_draws == 1 && active_bar.valid && audio_held == 1);
+    struct pollfd p[SCREEN_BAR_POLL_MAX];
+    int ms, n = screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms);
+    assert(ms >= 0 && ms <= 5000);
+    for (int i = 0; i < n; i++) p[i].revents = 0;
+    int flushed = dirties;
+    status_version = 1, status_events = 1;
+    screen_bar_poll_dispatch(p, n, 1);
+    assert(snapshot_draws == 2 && dirties > flushed && shadow[0] == 1);
+    status_events = 0;
+    n = screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms);
+    for (int i = 0; i < n; i++) p[i].revents = 0;
+    screen_bar_poll_dispatch(p, n, 0);
+    assert(snapshot_draws == 2);
+    status_version = 2;
+    screen_bar_poll_dispatch(NULL, 0, 1); /* a volume key, read at once */
+    assert(snapshot_draws == 3 && shadow[0] == 2);
+    test_control_fd = 5;
+    assert(screen_osk_pointer(SCREEN_OSK_DOWN, 30, 1, 1) == 1);
+    assert(!strcmp(sent[0], "call") && !strcmp(sent[1], "/usr/local/bin/settings") && !strcmp(sent[2], "--page=network"));
+    assert(screen_osk_pointer(SCREEN_OSK_MIDDLE, 30, 1, 1) == 0);
+    assert(screen_osk_pointer(SCREEN_OSK_MIDDLE, 30, 6, 1) == 1);
+    assert(!strcmp(sent[1], "/usr/local/bin/mixer") || !strcmp(sent[2], "--page=devices"));
+    test_control_fd = -1;
+    screen_release();
+    assert(audio_held == 0 && screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms) == 0 && ms == -1);
+    unlink(test_font); free(shadow); shadow = NULL;
+    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
+    mirrored.presented = NULL;
+    puts("PASS direct bar: status events and the 5 s clock redraw and flush it between frames, blocks open their programs");
+}
+
 int main(void)
 {
+    setenv("LOCACHY_LANG", "C", 1); /* the bar's titles in English, not as this machine's rc.conf says */
     test_copy();
     test_matching();
     test_lifecycle();
@@ -1163,6 +1233,7 @@ int main(void)
     drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
     mirrored.presented = NULL;
     puts("PASS master reclaimed with stale scanout returns rescan, distinct from master acquisition failure");
+    test_live_bar();
     test_rotation(); /* last: it leaves the fixture's counters as its own takes do */
     puts("screen mirror: copy/fit, maximum CRTC matching, lease fallback and cleanup passed");
     return 0;

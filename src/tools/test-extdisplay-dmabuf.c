@@ -268,7 +268,6 @@ static int mock_usleep(useconds_t usec) { (void)usec; return 0; }
 void say(const char *fmt, ...) { (void)fmt; }
 int control_fd(void) { return -1; }
 void control_wait_take(void) { abort(); }
-void base_language_reload(void) {}
 int test_monitor_profiles_select_sysfs(void) { return 0; }
 int test_monitor_internal(const char *name) { return strncmp(name, "eDP", 3) == 0; }
 int test_monitor_conf(const char *name, struct monitor_conf *out)
@@ -601,6 +600,7 @@ static void test_vuyx_exact_placement(void)
 
 int main(void)
 {
+    setenv("LOCACHY_LANG", "C", 1); /* the bar's titles in English, not as this machine's rc.conf says */
     test_shm_double_buffer();
     test_dmabuf_flip_sync();
     test_dmabuf_turned_fallback();

@@ -190,8 +190,8 @@ __attribute__((weak)) void ime_set_caps(int locked);
  * when screen.c is absent. */
 __attribute__((weak)) int screen_osk_tick_ms(void);
 __attribute__((weak)) int screen_cc_key(int key);
-__attribute__((weak)) int screen_cc_poll_fd(void);
-__attribute__((weak)) int screen_cc_tick(void);
+__attribute__((weak)) int screen_bar_poll_prepare(struct pollfd *fds, int max, int *timeout_ms);
+__attribute__((weak)) void screen_bar_poll_dispatch(const struct pollfd *fds, int n, int polled);
 
 static int has(const unsigned long *bits, int n)
 {
@@ -1357,6 +1357,7 @@ static int kq_take_key(int *handled)
         return item.q.key;
     }
     control(item.q.key, NULL, 0);
+    if (screen_bar_poll_dispatch) screen_bar_poll_dispatch(NULL, 0, 1);
     return 0;
 }
 
@@ -1487,7 +1488,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
     const struct transport *t = key_transport();
     if (t) return transport_poll(t, extra, nextra, timeout_ms);
 #endif
-    size_t size = MAX_KEYBOARDS + 3 + nextra;
+    size_t size = MAX_KEYBOARDS + 2 + SCREEN_BAR_POLL_MAX + nextra;
     struct pollfd stack_p[64];
     struct pollfd *p = size <= 64 ? stack_p : calloc(size, sizeof *p);
     if (!p) return 0;
@@ -1501,32 +1502,32 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         if (pointer_next()) { result = K_POINTER; break; }
         int handled = 0, queued = kq_take_key(&handled);
         if (handled) { result = queued; break; }
+        int osk_ms = screen_osk_tick_ms ? screen_osk_tick_ms() : -1;
+        queued = kq_take_key(&handled);
+        if (handled) { result = queued; break; }
         int n = 0, ctl = control_fd(), ctl_i = -1, ptr = pointer_fd(), ptr_i = -1;
-        int cc_fd = screen_cc_poll_fd ? screen_cc_poll_fd() : -1, cc_i = -1;
         for (int i = 0; i < count; i++) p[n++] = (struct pollfd){ .fd = keyboards[i], .events = POLLIN };
         if (ctl >= 0) { ctl_i = n; p[n++] = (struct pollfd){ .fd = ctl, .events = POLLIN }; }
         if (ptr >= 0) { ptr_i = n; p[n++] = (struct pollfd){ .fd = ptr, .events = POLLIN }; }
-        if (cc_fd >= 0) { cc_i = n; p[n++] = (struct pollfd){ .fd = cc_fd, .events = POLLIN }; }
+        int bar_i = n, bar_ms = -1;
+        int bar_n = screen_bar_poll_prepare ? screen_bar_poll_prepare(p + n, SCREEN_BAR_POLL_MAX, &bar_ms) : 0;
+        n += bar_n;
         for (size_t i = 0; i < nextra; i++) p[n + i] = extra[i];
         int wait_ms = timeout_ms;
         if (timeout_ms > 0) {
             long long left = deadline - base_monotonic_ms();
             wait_ms = left > 0 ? (int)left : 0;
         }
-        int osk_ms = screen_osk_tick_ms ? screen_osk_tick_ms() : -1;
-        int cc_ms = screen_cc_tick ? screen_cc_tick() : -1;
-        queued = kq_take_key(&handled);
-        if (handled) { result = queued; break; }
         if (osk_ms >= 0 && (wait_ms < 0 || osk_ms < wait_ms)) wait_ms = osk_ms;
-        if (cc_ms >= 0 && (wait_ms < 0 || cc_ms < wait_ms)) wait_ms = cc_ms;
+        if (bar_ms >= 0 && (wait_ms < 0 || bar_ms < wait_ms)) wait_ms = bar_ms;
         errno = 0;
-        int r = poll(p, (nfds_t)((size_t)n + nextra), wait_ms);
+        int r = poll(p, (nfds_t)((size_t)n + nextra), wait_ms), poll_errno = errno;
+        if (screen_bar_poll_dispatch) screen_bar_poll_dispatch(p + bar_i, bar_n, r);
         /* A signal ends the wait with no key and errno EINTR, so a program
          * whose loop must see SIGTERM (ui_help during a lid close) can leave. */
-        if (r < 0) { result = 0; break; }
+        if (r < 0) { errno = poll_errno; result = 0; break; }
         if (r == 0) {
             if (screen_osk_tick_ms) (void)screen_osk_tick_ms();
-            if (screen_cc_tick) (void)screen_cc_tick();
             queued = kq_take_key(&handled);
             if (handled) { result = queued; break; }
             if (timeout_ms == 0 || (timeout_ms > 0 && base_monotonic_ms() >= deadline)) { result = 0; break; }
@@ -1540,9 +1541,6 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
             break;
         }
         if (ptr_i >= 0 && (p[ptr_i].revents & POLLIN)) pointer_dispatch(); /* the cursor moves now; events below */
-        if (cc_i >= 0 && (p[cc_i].revents & (POLLIN | POLLERR | POLLHUP))) {
-            if (screen_cc_tick) (void)screen_cc_tick();
-        }
         int ready = 0;
         for (size_t i = 0; i < nextra; i++) {
             extra[i].revents = p[n + i].revents;

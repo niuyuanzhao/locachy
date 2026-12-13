@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "base.h"
 #include "file-io.h"
@@ -83,6 +84,39 @@ int base_native_validate(const struct base_native_program *p, const char *target
         }
     }
     return 0;
+}
+
+/* NAME is in the catalog and installed (its binary and its command), and
+ * opens on the shared display as well as directly (not direct-only). */
+int base_native_window_capable(const char *name)
+{
+    const struct base_native_program *p = base_native_find(name);
+    return p && !(p->flags & BASE_NATIVE_DIRECT_ONLY) && access(p->binary, X_OK) == 0 &&
+           (!p->argument || access(p->argument, X_OK) == 0);
+}
+
+/* What a top bar's status block opens, the same on both bars: a program of
+ * this catalog and the settings page it opens there, or 0 for a block that
+ * opens none. Volume opens the mixer and Bluetooth (its service on) its own
+ * program where they are installed, else their settings page. */
+int base_native_for_block(enum panel_block id, const char **program, const char **page)
+{
+    *program = "settings";
+    *page = NULL;
+    switch (id) {
+    case PANEL_BLOCK_VOLUME:
+        if (base_native_window_capable("mixer")) *program = "mixer";
+        else *page = "devices";
+        return 1;
+    case PANEL_BLOCK_BLUETOOTH:
+        if (rc_has("service_bluetooth") && base_native_window_capable("bluetooth")) *program = "bluetooth";
+        else *page = "devices";
+        return 1;
+    case PANEL_BLOCK_NETWORK: *page = "network"; return 1;
+    case PANEL_BLOCK_BATTERY: *page = "power"; return 1;
+    case PANEL_BLOCK_TIME: *page = "date-time"; return 1;
+    default: return 0;
+    }
 }
 
 int base_native_window_name(const char *name)

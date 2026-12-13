@@ -67,6 +67,7 @@ static int fixture_access(const char *path, int mode);
 #define open_shared test_open_shared
 #define open_host test_open_host
 #define open_user_dirs test_open_user_dirs
+#include "../base/native.c" /* the catalog's capability checks through the fixtures above */
 #define main bar_main
 /* The bar's sockets, relative: in the exec test's own directory. */
 #define OPEN_DIR "bar-exec-open"
@@ -630,16 +631,17 @@ static void launcher_keys(void)
     puts("PASS own-Tor eligibility is the configuration's own_tor=1 capability (last duplicate key, no package name); "
          "generic tor=1 stays system-only");
 
-    /* Status bar Bluetooth click: bluetui directly when service_bluetooth + bluetui exist, else settings devices. */
+    /* Status bar Bluetooth click: bluetui directly when service_bluetooth + bluetui exist, else settings devices
+     * (the Control Center's tools open what the blocks open: base_native_for_block). */
     win_calls = 0;
-    status_open(PANEL_BLOCK_BLUETOOTH);
+    bar_cc_action(CC_ACT_TOOL_BT, NULL);
     assert(win_calls == 1 && !strcmp(win_prog, "bluetooth") && win_target[0] == '\0');
-    status_open(PANEL_BLOCK_VOLUME);
+    bar_cc_action(CC_ACT_TOOL_MIXER, NULL);
     assert(win_calls == 2 && !strcmp(win_prog, "mixer") && win_target[0] == '\0');
-    status_open(PANEL_BLOCK_NETWORK);
+    bar_cc_action(CC_ACT_TOOL_NET, NULL);
     assert(win_calls == 3 && !strcmp(win_prog, "settings") && !strcmp(win_target, "network"));
     rc_programs = NULL;
-    status_open(PANEL_BLOCK_BLUETOOTH);
+    bar_cc_action(CC_ACT_TOOL_BT, NULL);
     assert(win_calls == 4 && !strcmp(win_prog, "settings") && !strcmp(win_target, "devices"));
     rc_programs = full_rc;
     puts("PASS top-bar Bluetooth click opens bluetui directly when enabled, falling back to settings devices");

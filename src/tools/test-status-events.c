@@ -122,8 +122,9 @@ static gboolean deadline_reached(gpointer flag)
     return G_SOURCE_REMOVE;
 }
 
-/* What locachy-bar does: wait in the main context, read the status after each
- * dispatch. Returns the milliseconds until field() equals want, or -1 (said, if
+/* What locachy-bar and the direct screens do: wait in one poll with the
+ * status's event sources (base_status_poll_prepare), read the status after
+ * each dispatch. Returns the milliseconds until field() equals want, or -1 (said, if
  * report: then the change must also have been reported, once). */
 static int64_t wait_for(const char *(*field)(const struct status_fields *), const char *want, int limit_ms,
                         int report)
@@ -140,7 +141,9 @@ static int64_t wait_for(const char *(*field)(const struct status_fields *), cons
             if (report) fprintf(stderr, "still '%s', expected '%s'\n", field(&f), want);
             return -1;
         }
-        g_main_context_iteration(NULL, TRUE);
+        struct pollfd p[BASE_STATUS_POLL_MAX];
+        int ms, n = base_status_poll_prepare(p, BASE_STATUS_POLL_MAX, &ms);
+        changed |= base_status_poll_dispatch(p, n, poll(p, (nfds_t)n, ms), 1);
     }
     if (!expired) g_source_remove(timer);
     /* The bar draws when base_status_fields says so: on the change, and not again. */

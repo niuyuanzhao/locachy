@@ -58,6 +58,15 @@ never execute directly from the launcher. Container state here is a cgroup/ready
 marker snapshot, not home's complete process-1 state, and containers are sorted
 by name. RAM, swap, CPU and temperature blocks are readings, not buttons.
 
+Full-screen programs on the direct screens show the same top bar and keep it
+current the same way: network, Bluetooth, power supply, tablet mode and volume
+changes show as their events arrive, and the clock, memory and CPU are read
+again every 5 s on the 5 s while the program has the screen; a program that
+has given the screen away reads nothing. There its status blocks open the same
+programs over the current one (it comes back when they end; from home they open
+beside it), the middle button on the volume block opens the mixer, and the
+LOCachy block goes to home, where the launcher's entries are.
+
 Nothing else is accepted: no other program, no arguments of the caller's, no
 arbitrary shell command. The request travels on existing channels only. The
 client sends it to labwc-control's socket (`/run/user/0/locachy-control.sock`, root only);

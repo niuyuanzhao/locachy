@@ -96,7 +96,7 @@ static void test_theme_repaint(void)
               "live\r\n\r\n\033[?25l");
     assert(hist_len == 1);
     scroll_view(1);
-    paint(1, 0, 0);
+    paint(1);
     color_is(1, 0, 'd', 0xD0D0D0, 0x101820);
     color_is(1, 1, 'b', 0xFFFFFF, 0x101820);
     color_is(1, 2, 'a', 0xCC4444, 0x4488CC);
@@ -107,7 +107,7 @@ static void test_theme_repaint(void)
 
     test_theme.config.scheme = THEME_LIGHT;
     memset(dirty, 1, (size_t)rows); /* K_SHOWN's repaint */
-    paint(1, 0, 0);
+    paint(1);
     color_is(1, 0, 'd', 0x202934, 0xF6F8FB);
     color_is(1, 1, 'b', 0x202934, 0xF6F8FB);
     color_is(1, 2, 'a', 0x912733, 0x245290);
@@ -119,7 +119,7 @@ static void test_theme_repaint(void)
     selection.active = 1;
     selection.anchor = 2;
     selection.end = 3;
-    paint(1, 0, 0);
+    paint(1);
     color_is(1, 2, 'a', 0x202934, 0xBBCDE2);
     test_theme.config.scheme = THEME_DARK;
     puts("PASS theme repaint: live grid, scrollback, defaults, bold, indexed ANSI, exact RGB and selection");

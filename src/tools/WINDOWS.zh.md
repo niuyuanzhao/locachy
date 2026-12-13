@@ -32,6 +32,8 @@ view、edit、archive、packages、firmware、files、settings、混音器、blu
 
 启动器与 home 共用宿主程序分类，列出全部已登记程序，不再固定只列几个。Enter 或左键打开受支持的窗口；F 或右键经 home 打开其全屏入口。仅直连程序使用 home。重启、关机只打开 home 原有的确认框，不从启动器直接执行。这里的容器状态是 cgroup/ready marker 快照，并非 home 的完整进程 1 状态；容器按名称排序。RAM、swap、CPU 和温度是读数，不是按钮。
 
+直连屏幕上的全屏程序显示同一个顶栏，并以同样方式保持最新：网络、蓝牙、电源、平板模式和音量的变化在事件到达时立即显示，时钟、内存和 CPU 在程序占用屏幕期间每逢 5 秒整点重读；让出屏幕的程序不再读取。在那里，状态块打开与共享显示相同的程序，叠在当前程序之上（它们结束后回到原程序；在 home 中则并列打开），音量块按中键打开 mixer，LOCachy 块回到 home，启动器的条目都在 home 里。
+
 其他一律不接受：没有别的程序、没有调用方自带的参数、不接受任意 shell 命令。请求只走已有通道：客户端发到 labwc-control 的 socket（`/run/user/0/locachy-control.sock`，仅 root）；labwc-control 通过 seat 给它的 socketpair（`LOCACHY_SEAT_REQUESTS`）把字段交给 seat；seat 再通过自己的控制 socket 向进程 1 发送 `window PROGRAM [TARGET]`。客户端、seat 和进程 1 各自检查程序与目标；进程 1 还检查 view 的文件确实存在。锁屏期间进程 1 拒绝窗口请求。
 
 ## 生命周期

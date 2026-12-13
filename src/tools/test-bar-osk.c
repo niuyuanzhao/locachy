@@ -56,10 +56,11 @@ static int64_t test_monotonic_ms(void) { return fake_mono_ms; }
 #define base_audio_sinks test_audio_sinks
 #define base_audio_set_default test_audio_set_default
 #define base_audio_feedback test_audio_feedback
-#define base_audio_cc_active test_audio_cc_active
 #define base_audio_fd test_audio_fd
 #define base_audio_poll_step test_audio_poll_step
 #define base_audio_set_persistent test_audio_set_persistent
+#define base_status_poll_prepare test_status_poll_prepare
+#define base_status_poll_dispatch test_status_poll_dispatch
 #define base_brightness_get test_brightness_get
 #define base_brightness_set test_brightness_set
 #define base_brightness_key test_brightness_key
@@ -172,10 +173,20 @@ int base_audio_set_default(const char *name)
     return -1;
 }
 void base_audio_feedback(void) {}
-void base_audio_cc_active(int active_flag) { (void)active_flag; }
 int base_audio_fd(void) { return -1; }
 int base_audio_poll_step(void) { return 0; }
 void base_audio_set_persistent(int on) { (void)on; }
+int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
+{
+    (void)fds; (void)max;
+    if (timeout_ms) *timeout_ms = -1;
+    return 0;
+}
+int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int check_status)
+{
+    (void)fds; (void)n; (void)polled; (void)check_status;
+    return 0;
+}
 int base_brightness_get(int *cur, int *max_val)
 {
     if (cur) *cur = fake_bri_cur;
@@ -625,9 +636,11 @@ static void test_quick_popover_geometry_and_sliders(void)
     assert(!quick_shown && fake_overview_calls == 1);
     quick_shown = 1;
     fake_win_calls = 0;
-    click_cc_hit(mixer);
-    assert(!quick_shown && fake_win_calls == 1 && strcmp(fake_win_prog, "mixer") == 0);
-    assert(fake_win_target[0] == '\0');
+    click_cc_hit(mixer); /* what the volume block opens: the mixer where it is installed */
+    const char *vol_prog, *vol_page;
+    assert(base_native_for_block(PANEL_BLOCK_VOLUME, &vol_prog, &vol_page));
+    assert(!quick_shown && fake_win_calls == 1 && strcmp(fake_win_prog, vol_prog) == 0);
+    assert(vol_page ? strcmp(fake_win_target, vol_page) == 0 : fake_win_target[0] == '\0');
 
     /* control_center_items filtering hides unconfigured controls while keeping Edit/Close. */
     static const char *const rc_filtered[] = {

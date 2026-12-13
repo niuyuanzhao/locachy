@@ -9,6 +9,7 @@
 
 int64_t base_monotonic_ms(void);
 double base_monotonic(void);
+long long base_wall_period(int seconds, int *wait_ms);
 struct base_deadline { clockid_t clock; int64_t at_ms; };
 /* NULL means unbounded (-1); invalid clock returns -1 with errno. */
 int base_deadline_left_ms(const struct base_deadline *d);
