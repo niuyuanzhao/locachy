@@ -6053,7 +6053,7 @@ static const struct setting_row setting_rows[] = {
     BOOL(TABLET_LID, TABLET, SWITCH, N_("Ignore the lid in tablet mode"), SF_HUP, "tablet_ignore_lid", tablet_ignore_lid, "1", "0",
          N_("Lid close is ignored in tablet mode."), N_("Lid close locks and sleeps as usual in tablet mode.")),
     CHOICE(OSK, TABLET, N_("On-screen keyboard"), "osk", osk_mode, osk_options, .flags = SF_BAR,
-           .hint = N_("Left/Right: choose when the on-screen keyboard appears automatically (always toggleable from the top bar unless off).")),
+           .hint = N_("Left/Right: choose when the on-screen keyboard appears automatically; the top bar's Kbd toggle shows in tablet mode, and always with Manual only or Always auto.")),
     CHOICE(OSK_DOCK, TABLET, N_("On-screen keyboard placement"), "osk_dock", osk_dock, osk_dock_options, .flags = SF_BAR,
            .hint = N_("Left/Right: dock shrinks windows above the keyboard; float places it over windows without resizing them.")),
     ROW(OSK_HEIGHT, TABLET, CYCLE_RC, CHOICE, N_("On-screen keyboard height"),

@@ -83,6 +83,7 @@ __attribute__((weak)) int cc_press(struct cc_state *cc, int px, int py);
 __attribute__((weak)) int cc_drag(struct cc_state *cc, int px, int py);
 __attribute__((weak)) int cc_release(struct cc_state *cc);
 __attribute__((weak)) int cc_cancel(struct cc_state *cc);
+__attribute__((weak)) int cc_rotation(int tablet_on, int *on, int toggle);
 __attribute__((weak)) void osk_init(struct osk *osk, int dock);
 __attribute__((weak)) void osk_set_dock(struct osk *osk, int dock);
 __attribute__((weak)) void osk_set_row_height(struct osk *osk, int row_px);
@@ -4103,6 +4104,11 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
                 return 1;
             } else if (id == PANEL_BLOCK_TABLET) {
                 direct_cc_on_action(CC_ACT_TABLET_TOGGLE, NULL);
+                return 1;
+            } else if (id == PANEL_BLOCK_ROTATE) {
+                int on;
+                if (direct_cc_is_locked || !cc_rotation || !cc_rotation(tbar->snap.tablet_on, &on, 1)) return 0;
+                direct_bar_refresh(1);
                 return 1;
             } else if (direct_open(id, NULL, NULL)) {
                 return 1;

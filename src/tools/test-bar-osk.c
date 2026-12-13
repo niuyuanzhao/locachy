@@ -643,6 +643,28 @@ static void test_quick_popover_geometry_and_sliders(void)
     assert(!quick_shown && fake_win_calls == 1 && strcmp(fake_win_prog, vol_prog) == 0);
     assert(vol_page ? strcmp(fake_win_target, vol_page) == 0 : fake_win_target[0] == '\0');
 
+    /* The tablet-mode top bar's Rotate block runs the Control Center's
+     * toggle without opening it: from auto it locks; from lock, turned on in
+     * tablet mode, rotation follows tablet mode (auto_rotate="tablet"). */
+    bar_tablet_on = 1;
+    struct bar rot_bar = { 0 };
+    rot_bar.l.w = 1920;
+    rot_bar.l.h = 36;
+    rot_bar.l.scale120 = 120;
+    rot_bar.nstatus = 1;
+    rot_bar.status[0] = (struct panel_hit){ .x0 = 800, .x1 = 860, .id = PANEL_BLOCK_ROTATE };
+    fake_rc_set_calls = 0;
+    bar_click(&rot_bar, 820.0, 12.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(!quick_shown && fake_rc_set_calls == 1 &&
+           strcmp(fake_rc_set_key, "auto_rotate") == 0 && strcmp(fake_rc_set_val, "off") == 0);
+    static const char *const rc_locked[] = { "osk", "tablet", "auto_rotate", "off", NULL };
+    fixture_rc = rc_locked;
+    bar_click(&rot_bar, 820.0, 12.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(!quick_shown && fake_rc_set_calls == 2 &&
+           strcmp(fake_rc_set_key, "auto_rotate") == 0 && strcmp(fake_rc_set_val, "tablet") == 0);
+    bar_tablet_on = 0;
+    fixture_rc = rc_full;
+
     /* control_center_items filtering hides unconfigured controls while keeping Edit/Close. */
     static const char *const rc_filtered[] = {
         "control_center_items", "volume rotate settings",
@@ -668,7 +690,7 @@ static void test_quick_popover_geometry_and_sliders(void)
     rmdir(dev_dir);
     rmdir(iio_tmp);
 
-    puts("PASS Control Center layout, slider drag math, Rotate/Kbd-Pad/Tablet/BT/OSK/Edit/Close actions, and control_center_items filtering");
+    puts("PASS Control Center layout, slider drag math, Rotate/Kbd-Pad/Tablet/BT/OSK/Edit/Close actions, top-bar Rotate block, and control_center_items filtering");
 }
 
 static void test_overlay_stability_and_wait(void)

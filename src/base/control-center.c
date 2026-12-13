@@ -77,6 +77,21 @@ static void cc_on_rc(const char *name, const char *value, void *arg)
     }
 }
 
+int cc_rotation(int tablet_on, int *on, int toggle)
+{
+    struct cc_rc_probe p;
+    memset(&p, 0, sizeof p);
+    (void)rc_read(cc_on_rc, &p);
+    *on = !strcmp(p.auto_rotate, "on") || (!strcmp(p.auto_rotate, "tablet") && tablet_on);
+    if (!base_dir_any_attr(CC_IIO_DIR, "in_accel_x_raw")) return 0;
+    if (!toggle) return 1;
+    /* Turned on in tablet mode, rotation follows tablet mode: a laptop held
+     * still does not turn its screen. */
+    if (rc_set("auto_rotate", *on ? "off" : tablet_on ? "tablet" : "on") != 0) return 0;
+    *on = !*on;
+    return 1;
+}
+
 void cc_init(struct cc_state *cc)
 {
     if (!cc) return;
@@ -105,10 +120,7 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
         cc->tablet_on = 0;
     }
 
-    cc->has_accel = base_dir_any_attr(CC_IIO_DIR, "in_accel_x_raw");
-    if (!p.auto_rotate[0]) base_copy_z(p.auto_rotate, sizeof p.auto_rotate, "off");
-    cc->rotate_on = !strcmp(p.auto_rotate, "on") ||
-                    (!strcmp(p.auto_rotate, "tablet") && cc->tablet_on);
+    cc->has_accel = cc_rotation(cc->tablet_on, &cc->rotate_on, 0);
 
     cc->has_internal_input = p.internal_input[strspn(p.internal_input, " \t")] != '\0';
     if (!p.disable_input[0]) base_copy_z(p.disable_input, sizeof p.disable_input, "off");
@@ -601,13 +613,9 @@ static int cc_activate_hit(struct cc_state *cc, const struct cc_hit *h)
         }
         return 0;
     case CC_HIT_TOGGLE_ROTATE:
-        if (cc->has_accel) {
-            int next = !cc->rotate_on;
-            if (rc_set("auto_rotate", next ? "on" : "off") == 0) {
-                cc->rotate_on = next;
-                cc_emit(cc, CC_ACT_CHANGED);
-                return 1;
-            }
+        if (cc->has_accel && cc_rotation(cc->tablet_on, &cc->rotate_on, 1)) {
+            cc_emit(cc, CC_ACT_CHANGED);
+            return 1;
         }
         return 0;
     case CC_HIT_TOGGLE_INPUT:

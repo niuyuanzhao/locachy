@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-11 23:36+0000\n"
+"POT-Creation-Date: 2026-12-13 17:50-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -325,11 +325,7 @@ msgid "Volume %d%%"
 msgstr ""
 
 #: base/control-center.c progs/mixer.c
-msgid "Default"
-msgstr ""
-
-#: base/control-center.c
-msgid "Use"
+msgid "Output"
 msgstr ""
 
 #: base/control-center.c
@@ -514,17 +510,24 @@ msgstr ""
 msgid "on"
 msgstr ""
 
+#. TRANSLATORS: status bar block in tablet mode: screen rotation, then auto or lock below it; keep short.
+#: base/panel.c
+msgid "Rotate"
+msgstr ""
+
+#: base/panel.c progs/settings-power.inc progs/settings-vm.inc progs/settings.c
+#: progs/view.c
+msgid "auto"
+msgstr ""
+
+#: base/panel.c
+msgctxt "rotation"
+msgid "lock"
+msgstr ""
+
 #: base/panel.c base/status.c
 msgid "IME"
 msgstr ""
-
-#. TRANSLATORS: %d is the number of frozen containers; keep short: bar field.
-#: base/screen.c progs/bar.c
-#, c-format
-msgid "%d frozen"
-msgid_plural "%d frozen"
-msgstr[0] ""
-msgstr[1] ""
 
 #: base/screen.c progs/bar.c progs/home.c
 msgid "home"
@@ -537,6 +540,14 @@ msgstr ""
 #: base/screen.c progs/settings.c
 msgid "settings"
 msgstr ""
+
+#. TRANSLATORS: %d is the number of frozen containers; keep short: bar field.
+#: base/screen.c progs/bar.c
+#, c-format
+msgid "%d frozen"
+msgid_plural "%d frozen"
+msgstr[0] ""
+msgstr[1] ""
 
 #. TRANSLATORS: status bar: keep short.
 #: base/status.c
@@ -8786,10 +8797,6 @@ msgid "Input"
 msgstr ""
 
 #: progs/mixer.c
-msgid "Output"
-msgstr ""
-
-#: progs/mixer.c
 msgid "Volume"
 msgstr ""
 
@@ -8828,6 +8835,10 @@ msgstr ""
 #: progs/mixer.c
 #, c-format
 msgid "(%d profiles)"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Default"
 msgstr ""
 
 #: progs/mixer.c
@@ -13218,10 +13229,6 @@ msgstr ""
 msgid "start %d%%, stop %d%%"
 msgstr ""
 
-#: progs/settings-power.inc progs/settings-vm.inc progs/settings.c progs/view.c
-msgid "auto"
-msgstr ""
-
 #: progs/settings-power.inc
 msgid "inhibited"
 msgstr ""
@@ -16518,8 +16525,9 @@ msgstr ""
 
 #: progs/settings.c
 msgid ""
-"Left/Right: choose when the on-screen keyboard appears automatically (always "
-"toggleable from the top bar unless off)."
+"Left/Right: choose when the on-screen keyboard appears automatically; the "
+"top bar's Kbd toggle shows in tablet mode, and always with Manual only or "
+"Always auto."
 msgstr ""
 
 #: progs/settings.c

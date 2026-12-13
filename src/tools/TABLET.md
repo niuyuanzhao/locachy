@@ -37,7 +37,12 @@ and writes the resolved run-time orientation of the built-in screen to
 Automatic rotation is independent of tablet mode by default and can be toggled
 at any time from **Control Center** (**Rotate on** / **Rotate lock**) or
 configured under **Settings → Input & Output → Tablet Mode → Automatic
-rotation** (`auto_rotate` in `/etc/locachy/rc.conf`):
+rotation** (`auto_rotate` in `/etc/locachy/rc.conf`). In tablet mode, on a
+machine with an accelerometer, the top bar also shows a **Rotate** block
+(**auto** / **lock**) that runs the same toggle with one tap. Turning rotation
+on while tablet mode is on writes `tablet`, so the screen stops turning when
+the machine goes back to laptop use; turning it on outside tablet mode writes
+`on`, and turning it off writes `off`.
 
 | Setting | `rc.conf` | Behaviour |
 | --- | --- | --- |
@@ -96,9 +101,9 @@ screen).
 | Setting | `rc.conf` | Behaviour |
 | --- | --- | --- |
 | Off | `off` | Disabled; neither opens automatically nor appears as a toggle on the top bar. |
-| Manual only | `manual` | Never opens automatically; toggle from the top bar whenever needed. |
-| Auto in tablet mode (default) | `tablet` | Opens automatically on text input while tablet mode is on; always toggleable from the top bar. |
-| Always auto | `on` | Opens automatically on text input regardless of tablet mode; always toggleable from the top bar. |
+| Manual only | `manual` | Never opens automatically; the top bar's **Kbd** toggle is always there. |
+| Auto in tablet mode (default) | `tablet` | Opens automatically on text input while tablet mode is on; the top bar's **Kbd** toggle appears in tablet mode only (Control Center's **OSK on** / **OSK off** button works at any time). |
+| Always auto | `on` | Opens automatically on text input regardless of tablet mode; the top bar's **Kbd** toggle is always there. |
 
 **Settings → Input & Output → Tablet Mode → On-screen keyboard placement** sets
 `osk_dock` in `/etc/locachy/rc.conf`:
@@ -141,9 +146,12 @@ capped at 65% of the screen height (25% for the collapsed single-row bar).
   scrolling, covering `Ctrl`, `Shift`, `Alt`, `Super`, `Esc`, `Tab`, `Ret`,
   arrow keys, `Del`, `Fn`, `Home`/`End`, `PgUp`/`PgDn`, `IME` and
   `Dock`/`Float`, with collapse (`⌄`) and close (`×`) pinned on the right.
-- **Layers:** switch between the main alphabetic layout, `123` (numbers and
-  common symbols), `#+` (extra symbols) and `Fn` (`F1`–`F12`, volume,
-  brightness, `Home` and `Lock`).
+- **Layers:** switch between the main alphabetic layout, `123`, `#+` and `Fn`
+  (`F1`–`F12`, volume, brightness, `Home` and `Lock`). As on Gboard and the
+  AOSP keyboard, `123` holds the digits and the punctuation typed most
+  (`@ # $ _ & - + ( ) /` and `* " ' : ; ! ?`), with the same bottom row as the
+  letters (`,`, space and `.`); `#+` holds the rest of ASCII, starting with the
+  shifted digit row of a hardware keyboard (`! @ # $ % ^ & * ( )`).
 - **Rime candidate strip:** when the Rime input method is active, the preedit
   and candidate pages replace the top accessory strip in-place (keeping the
   right-side collapse and hide buttons pinned) so total keyboard height,
@@ -169,10 +177,16 @@ and no physical keyboard:
 - **Two-row top bar (`locachy-bar`):** on the shared Wayland desktop, the top
   bar expands to two equal 1.5-row strips (updating `exclusive_zone`
   automatically). Row 1 holds `LOCachy`, tablet **Home** and **Close** buttons,
-  status readouts, **Kbd** and the far-right **Ctrl** Control Center button.
+  status readouts, **Kbd**, **Rotate** and the far-right **Ctrl** Control Center button.
   Row 2 is a dedicated full-width window taskbar with a pinned **Overview**
   button on the right, so window buttons stay large and tappable instead of
   being squeezed between status blocks.
+- **Tablet-mode shortcuts:** tablet mode is what brings the touch controls to
+  the top bar, as Windows shows its touch keyboard button in tablet posture:
+  **Home** and **Close** (below), **Kbd** (the on-screen keyboard, under the
+  default `osk="tablet"`) and **Rotate** (automatic rotation, on a machine
+  with an accelerometer). They stay on the bar even when it is narrow. Out of
+  tablet mode they leave the bar; Control Center keeps its own toggles.
 - **Top-bar Home and Close buttons:** in both the shared desktop and direct
   framebuffer programs (except Home itself and the lock screen), the top bar
   shows direct **Home** and **Close** buttons next to `LOCachy`. Tapping

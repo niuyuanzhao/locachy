@@ -1316,6 +1316,11 @@ static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint3
                 launcher_close();
                 quick_close();
                 bar_cc_action(CC_ACT_TABLET_TOGGLE, NULL);
+            } else if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_ROTATE) {
+                int on;
+                launcher_close();
+                quick_close();
+                if (cc_rotation(bar_tablet_on, &on, 1)) bars_dirty = 1;
             } else if ((button == BTN_LEFT || (button == BTN_MIDDLE && b->status[i].id == PANEL_BLOCK_VOLUME)) &&
                        base_native_for_block(b->status[i].id, &program, &page)) {
                 launcher_close();

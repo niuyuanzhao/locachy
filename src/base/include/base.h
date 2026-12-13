@@ -449,6 +449,7 @@ enum panel_block {
     PANEL_BLOCK_HOME,   /* tablet mode: direct return to Home */
     PANEL_BLOCK_CLOSE,  /* tablet mode: close focused window or quit direct program */
     PANEL_BLOCK_CC,     /* Control Center enter/exit toggle button */
+    PANEL_BLOCK_ROTATE, /* tablet mode: automatic rotation on / locked */
 };
 /* The native program (session.h's catalog) and settings page a status block opens (native.c). */
 int base_native_for_block(enum panel_block id, const char **program, const char **page);

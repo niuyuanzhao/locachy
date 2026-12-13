@@ -300,6 +300,21 @@ int main(void)
     /* Toggle Auto-Rotate OFF -> persists auto_rotate="off" (rotation lock). */
     assert(cc_press(&cc, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
     assert(cc.rotate_on == 0 && rc_get("auto_rotate", val, sizeof val) && strcmp(val, "off") == 0);
+    /* In tablet mode (where the top bar's rotation shortcut is), turning it on
+     * writes auto_rotate="tablet", so the laptop posture keeps its screen
+     * still; cc_rotation, the top bar's reader, follows tablet mode with it. */
+    cc.tablet_on = 1;
+    assert(cc_press(&cc, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
+    assert(cc.rotate_on == 1 && rc_get("auto_rotate", val, sizeof val) && strcmp(val, "tablet") == 0);
+    int rot_on = 0;
+    assert(cc_rotation(1, &rot_on, 0) == 1 && rot_on == 1);
+    assert(cc_rotation(0, &rot_on, 0) == 1 && rot_on == 0);
+    /* The top bar's Rotate block calls the toggle directly. */
+    assert(cc_rotation(1, &rot_on, 1) == 1 && rot_on == 0);
+    assert(rc_get("auto_rotate", val, sizeof val) && strcmp(val, "off") == 0);
+    assert(cc_rotation(1, &rot_on, 0) == 1 && rot_on == 0);
+    cc.tablet_on = 0;
+    puts("PASS rotation toggle: on/off in laptop mode, tablet/off in tablet mode; cc_rotation follows auto_rotate and tablet mode");
 
     /* Toggle Built-in Kbd/Pad OFF -> persists tablet_disable_input="on" and emits CC_ACT_RELOAD_INIT. */
     nlast_actions = 0;

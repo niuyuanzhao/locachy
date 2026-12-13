@@ -138,6 +138,10 @@ void cc_items_format(uint32_t mask, char *out, size_t size);
 /* Lifecycle, data refresh, geometry and rendering. */
 void cc_init(struct cc_state *cc);
 void cc_refresh(struct cc_state *cc, const struct cc_host *host);
+/* Automatic rotation: 1 when an accelerometer exists; *on, whether auto_rotate
+ * turns the screen now. toggle turns it the other way first (0 if that write
+ * fails): on in tablet mode writes "tablet", elsewhere "on"; off writes "off". */
+int cc_rotation(int tablet_on, int *on, int toggle);
 int cc_slider_pct(int px, int x0, int x1);
 void cc_layout_size(const struct cc_state *cc, uint32_t s120, int max_w_px, int max_h_px,
                     int *out_w_px, int *out_h_px);

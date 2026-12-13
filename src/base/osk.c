@@ -118,7 +118,8 @@ static const struct osk_key alpha_r3[] = {
     { "Enter", K_SPEC,  0,            170, KEY_ENTER, '\n', 0 },
 };
 
-/* Layer 1: OSK_LAYER_SYM */
+/* Layer 1: OSK_LAYER_SYM, as the first symbol layer of Gboard and AOSP's
+ * keyboard: digits, then the punctuation people type most (! ? @ ...). */
 static const struct osk_key sym_r0[] = {
     { "1", K_CHAR, 0, 100, KEY_1, '1', 0 }, { "2", K_CHAR, 0, 100, KEY_2, '2', 0 },
     { "3", K_CHAR, 0, 100, KEY_3, '3', 0 }, { "4", K_CHAR, 0, 100, KEY_4, '4', 0 },
@@ -127,83 +128,52 @@ static const struct osk_key sym_r0[] = {
     { "9", K_CHAR, 0, 100, KEY_9, '9', 0 }, { "0", K_CHAR, 0, 100, KEY_0, '0', 0 },
 };
 static const struct osk_key sym_r1[] = {
-    { "-",  K_CHAR, 0, 100, KEY_MINUS,      '-',  0 },
-    { "/",  K_CHAR, 0, 100, KEY_SLASH,      '/',  0 },
-    { "\\", K_CHAR, 0, 100, KEY_BACKSLASH,  '\\', 0 },
-    { "|",  K_CHAR, 0, 100, KEY_BACKSLASH,  '|',  0 },
-    { "~",  K_CHAR, 0, 100, KEY_GRAVE,      '~',  0 },
-    { "`",  K_CHAR, 0, 100, KEY_GRAVE,      '`',  0 },
-    { "[",  K_CHAR, 0, 100, KEY_LEFTBRACE,  '[',  0 },
-    { "]",  K_CHAR, 0, 100, KEY_RIGHTBRACE, ']',  0 },
-    { "{",  K_CHAR, 0, 100, KEY_LEFTBRACE,  '{',  0 },
-    { "}",  K_CHAR, 0, 100, KEY_RIGHTBRACE, '}',  0 },
+    { "@", K_CHAR, 0, 100, KEY_2,     '@', 0 }, { "#", K_CHAR, 0, 100, KEY_3,     '#', 0 },
+    { "$", K_CHAR, 0, 100, KEY_4,     '$', 0 }, { "_", K_CHAR, 0, 100, KEY_MINUS, '_', 0 },
+    { "&", K_CHAR, 0, 100, KEY_7,     '&', 0 }, { "-", K_CHAR, 0, 100, KEY_MINUS, '-', 0 },
+    { "+", K_CHAR, 0, 100, KEY_EQUAL, '+', 0 }, { "(", K_CHAR, 0, 100, KEY_9,     '(', 0 },
+    { ")", K_CHAR, 0, 100, KEY_0,     ')', 0 }, { "/", K_CHAR, 0, 100, KEY_SLASH, '/', 0 },
 };
 static const struct osk_key sym_r2[] = {
-    { "_",  K_CHAR, 0, 100, KEY_MINUS,      '_',  0 },
-    { "(",  K_CHAR, 0, 100, KEY_9,          '(',  0 },
-    { ")",  K_CHAR, 0, 100, KEY_0,          ')',  0 },
-    { "<",  K_CHAR, 0, 100, KEY_COMMA,      '<',  0 },
-    { ">",  K_CHAR, 0, 100, KEY_DOT,        '>',  0 },
-    { "=",  K_CHAR, 0, 100, KEY_EQUAL,      '=',  0 },
-    { "+",  K_CHAR, 0, 100, KEY_EQUAL,      '+',  0 },
-    { ":",  K_CHAR, 0, 100, KEY_SEMICOLON,  ':',  0 },
-    { ";",  K_CHAR, 0, 100, KEY_SEMICOLON,  ';',  0 },
-    { "\"", K_CHAR, 0, 100, KEY_APOSTROPHE, '"',  0 },
+    { "#+", K_LAYER, 0, 150, 0, 0, OSK_LAYER_SYM2 },
+    { "*",  K_CHAR, 0, 100, KEY_8,          '*', 0 }, { "\"", K_CHAR, 0, 100, KEY_APOSTROPHE, '"',  0 },
+    { "'",  K_CHAR, 0, 100, KEY_APOSTROPHE, '\'', 0 }, { ":",  K_CHAR, 0, 100, KEY_SEMICOLON,  ':',  0 },
+    { ";",  K_CHAR, 0, 100, KEY_SEMICOLON,  ';', 0 }, { "!",  K_CHAR, 0, 100, KEY_1,          '!',  0 },
+    { "?",  K_CHAR, 0, 100, KEY_SLASH,      '?', 0 },
+    { "Bksp", K_SPEC, KFLAG_REPEAT, 150, KEY_BACKSPACE, '\b', 0 },
 };
 static const struct osk_key sym_r3[] = {
-    { "ABC",   K_LAYER, 0,            150, 0,              0,    OSK_LAYER_ALPHA },
-    { "#+",    K_LAYER, 0,            120, 0,              0,    OSK_LAYER_SYM2  },
-    { "'",     K_CHAR,  0,            100, KEY_APOSTROPHE, '\'', 0 },
-    { "$",     K_CHAR,  0,            100, KEY_4,          '$',  0 },
-    { "Space", K_SPEC,  KFLAG_REPEAT, 280, KEY_SPACE,      ' ',  0 },
-    { "Bksp",  K_SPEC,  KFLAG_REPEAT, 125, KEY_BACKSPACE,  '\b', 0 },
-    { "Enter", K_SPEC,  0,            125, KEY_ENTER,      '\n', 0 },
+    { "ABC",   K_LAYER, 0,            150, 0,         0,    OSK_LAYER_ALPHA },
+    { "IME",   K_IME,   0,            120, 0,         0,    OSK_ACT_IME_TOGGLE },
+    { ",",     K_CHAR,  0,            100, KEY_COMMA, ',',  0 },
+    { "Space", K_SPEC,  KFLAG_REPEAT, 360, KEY_SPACE, ' ',  0 },
+    { ".",     K_CHAR,  0,            100, KEY_DOT,   '.',  0 },
+    { "Enter", K_SPEC,  0,            170, KEY_ENTER, '\n', 0 },
 };
 
-/* Layer 2: OSK_LAYER_SYM2 */
+/* Layer 2: OSK_LAYER_SYM2: the rest of ASCII, the shifted digit row first as
+ * on a hardware keyboard; the bottom row is the first symbol layer's. */
 static const struct osk_key sym2_r0[] = {
-    { "!", K_CHAR, 0, 100, KEY_1,         '!', 0 },
-    { "@", K_CHAR, 0, 100, KEY_2,         '@', 0 },
-    { "#", K_CHAR, 0, 100, KEY_3,         '#', 0 },
-    { "%", K_CHAR, 0, 100, KEY_5,         '%', 0 },
-    { "^", K_CHAR, 0, 100, KEY_6,         '^', 0 },
-    { "&", K_CHAR, 0, 100, KEY_7,         '&', 0 },
-    { "*", K_CHAR, 0, 100, KEY_8,         '*', 0 },
-    { "?", K_CHAR, 0, 100, KEY_SLASH,     '?', 0 },
-    { "|", K_CHAR, 0, 100, KEY_BACKSLASH, '|', 0 },
-    { "~", K_CHAR, 0, 100, KEY_GRAVE,     '~', 0 },
+    { "!", K_CHAR, 0, 100, KEY_1, '!', 0 }, { "@", K_CHAR, 0, 100, KEY_2, '@', 0 },
+    { "#", K_CHAR, 0, 100, KEY_3, '#', 0 }, { "$", K_CHAR, 0, 100, KEY_4, '$', 0 },
+    { "%", K_CHAR, 0, 100, KEY_5, '%', 0 }, { "^", K_CHAR, 0, 100, KEY_6, '^', 0 },
+    { "&", K_CHAR, 0, 100, KEY_7, '&', 0 }, { "*", K_CHAR, 0, 100, KEY_8, '*', 0 },
+    { "(", K_CHAR, 0, 100, KEY_9, '(', 0 }, { ")", K_CHAR, 0, 100, KEY_0, ')', 0 },
 };
 static const struct osk_key sym2_r1[] = {
-    { "`",  K_CHAR, 0, 100, KEY_GRAVE,      '`',  0 },
-    { "\\", K_CHAR, 0, 100, KEY_BACKSLASH,  '\\', 0 },
-    { "/",  K_CHAR, 0, 100, KEY_SLASH,      '/',  0 },
-    { "_",  K_CHAR, 0, 100, KEY_MINUS,      '_',  0 },
-    { "-",  K_CHAR, 0, 100, KEY_MINUS,      '-',  0 },
-    { "+",  K_CHAR, 0, 100, KEY_EQUAL,      '+',  0 },
-    { "=",  K_CHAR, 0, 100, KEY_EQUAL,      '=',  0 },
-    { ":",  K_CHAR, 0, 100, KEY_SEMICOLON,  ':',  0 },
-    { ";",  K_CHAR, 0, 100, KEY_SEMICOLON,  ';',  0 },
-    { "'",  K_CHAR, 0, 100, KEY_APOSTROPHE, '\'', 0 },
+    { "`", K_CHAR, 0, 100, KEY_GRAVE,      '`', 0 }, { "~", K_CHAR, 0, 100, KEY_GRAVE,      '~', 0 },
+    { "-", K_CHAR, 0, 100, KEY_MINUS,      '-', 0 }, { "_", K_CHAR, 0, 100, KEY_MINUS,      '_', 0 },
+    { "=", K_CHAR, 0, 100, KEY_EQUAL,      '=', 0 }, { "+", K_CHAR, 0, 100, KEY_EQUAL,      '+', 0 },
+    { "[", K_CHAR, 0, 100, KEY_LEFTBRACE,  '[', 0 }, { "]", K_CHAR, 0, 100, KEY_RIGHTBRACE, ']', 0 },
+    { "{", K_CHAR, 0, 100, KEY_LEFTBRACE,  '{', 0 }, { "}", K_CHAR, 0, 100, KEY_RIGHTBRACE, '}', 0 },
 };
 static const struct osk_key sym2_r2[] = {
-    { "[", K_CHAR, 0, 100, KEY_LEFTBRACE,  '[', 0 },
-    { "]", K_CHAR, 0, 100, KEY_RIGHTBRACE, ']', 0 },
-    { "{", K_CHAR, 0, 100, KEY_LEFTBRACE,  '{', 0 },
-    { "}", K_CHAR, 0, 100, KEY_RIGHTBRACE, '}', 0 },
-    { "(", K_CHAR, 0, 100, KEY_9,          '(', 0 },
-    { ")", K_CHAR, 0, 100, KEY_0,          ')', 0 },
-    { "<", K_CHAR, 0, 100, KEY_COMMA,      '<', 0 },
-    { ">", K_CHAR, 0, 100, KEY_DOT,        '>', 0 },
-    { ",", K_CHAR, 0, 100, KEY_COMMA,      ',', 0 },
-    { ".", K_CHAR, 0, 100, KEY_DOT,        '.', 0 },
-};
-static const struct osk_key sym2_r3[] = {
-    { "ABC",   K_LAYER, 0,            150, 0,              0,    OSK_LAYER_ALPHA },
-    { "123",   K_LAYER, 0,            150, 0,              0,    OSK_LAYER_SYM   },
-    { "\"",    K_CHAR,  0,            100, KEY_APOSTROPHE, '"',  0 },
-    { "Space", K_SPEC,  KFLAG_REPEAT, 350, KEY_SPACE,      ' ',  0 },
-    { "Bksp",  K_SPEC,  KFLAG_REPEAT, 125, KEY_BACKSPACE,  '\b', 0 },
-    { "Enter", K_SPEC,  0,            125, KEY_ENTER,      '\n', 0 },
+    { "123", K_LAYER, 0, 150, 0, 0, OSK_LAYER_SYM },
+    { "\\", K_CHAR, 0, 100, KEY_BACKSLASH,  '\\', 0 }, { "|",  K_CHAR, 0, 100, KEY_BACKSLASH,  '|', 0 },
+    { "<",  K_CHAR, 0, 100, KEY_COMMA,      '<',  0 }, { ">",  K_CHAR, 0, 100, KEY_DOT,        '>', 0 },
+    { "'",  K_CHAR, 0, 100, KEY_APOSTROPHE, '\'', 0 }, { "\"", K_CHAR, 0, 100, KEY_APOSTROPHE, '"', 0 },
+    { "?",  K_CHAR, 0, 100, KEY_SLASH,      '?',  0 },
+    { "Bksp", K_SPEC, KFLAG_REPEAT, 150, KEY_BACKSPACE, '\b', 0 },
 };
 
 /* Layer 3: OSK_LAYER_FN */
@@ -242,7 +212,7 @@ static const struct osk_key fn_r3[] = {
 static const struct osk_row layers[4][4] = {
     [OSK_LAYER_ALPHA] = { ROW_DEF(alpha_r0, 0), ROW_DEF(alpha_r1, 50), ROW_DEF(alpha_r2, 0), ROW_DEF(alpha_r3, 0) },
     [OSK_LAYER_SYM]   = { ROW_DEF(sym_r0, 0),   ROW_DEF(sym_r1, 0),    ROW_DEF(sym_r2, 0),   ROW_DEF(sym_r3, 0)   },
-    [OSK_LAYER_SYM2]  = { ROW_DEF(sym2_r0, 0),  ROW_DEF(sym2_r1, 0),   ROW_DEF(sym2_r2, 0),  ROW_DEF(sym2_r3, 0)  },
+    [OSK_LAYER_SYM2]  = { ROW_DEF(sym2_r0, 0),  ROW_DEF(sym2_r1, 0),   ROW_DEF(sym2_r2, 0),  ROW_DEF(sym_r3, 0)   },
     [OSK_LAYER_FN]    = { ROW_DEF(fn_r0, 0),    ROW_DEF(fn_r1, 0),     ROW_DEF(fn_r2, 0),    ROW_DEF(fn_r3, 0)    },
 };
 

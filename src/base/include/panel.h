@@ -12,6 +12,7 @@ struct panel_snapshot {
     int have_status;
     int tablet_capable, tablet_on;
     int osk_capable, osk_state; /* 0 = off, 1 = bar, 2 = full */
+    int rotate_capable, rotate_on; /* tablet mode with an accelerometer: the rotation shortcut */
     int can_home, can_close;    /* tablet mode top-bar Home / Close buttons */
     int can_cc, cc_open;        /* Control Center trigger button visibility & active state */
 };

@@ -216,21 +216,14 @@ int panel_containers(const char *name, unsigned long long *ram)
 extern int base_status_fields(struct status_fields *out) __attribute__((weak));
 extern void base_status(const char *ime_tag, char *out, size_t size) __attribute__((weak));
 
+/* The Control Center's view of automatic rotation (control-center.c). */
+extern int cc_rotation(int tablet_on, int *on, int toggle) __attribute__((weak));
+
 static int panel_osk_state; /* 0 = off, 1 = bar, 2 = full */
 
 void panel_set_osk_state(int state)
 {
     panel_osk_state = base_clamp(state, 0, 2);
-}
-
-static int panel_osk_visible(int tablet_capable, int state)
-{
-    if (state > 0) return 1;
-    char policy[32] = "";
-    (void)rc_get("osk", policy, sizeof policy);
-    if (!strcmp(policy, "off")) return 0;
-    if (!strcmp(policy, "manual") || !strcmp(policy, "on")) return 1;
-    return tablet_capable; /* default: "tablet" */
 }
 
 void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char *sub,
@@ -249,7 +242,13 @@ void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char
         s->have_status = 1;
         base_tablet_state(TABLET_STATE, &s->tablet_capable, &s->tablet_on);
         s->osk_state = panel_osk_state;
-        s->osk_capable = panel_osk_visible(s->tablet_capable, s->osk_state);
+        /* The keyboard's and rotation's shortcuts belong to tablet mode, as
+         * Windows shows its touch keyboard button in tablet posture; an osk
+         * policy of manual or on keeps the keyboard's everywhere. */
+        char policy[32] = "";
+        (void)rc_get("osk", policy, sizeof policy);
+        s->osk_capable = strcmp(policy, "off") && (s->tablet_on || !strcmp(policy, "manual") || !strcmp(policy, "on"));
+        if (s->tablet_on && cc_rotation) s->rotate_capable = cc_rotation(1, &s->rotate_on, 0);
     } else if (base_status) {
         base_status(ime, s->compact, sizeof s->compact);
     }
@@ -361,6 +360,8 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         { f->volume, f->mic, RIGHT, 9, 0, s->have_status, PANEL_BLOCK_VOLUME },
         /* TRANSLATORS: status bar: keep short. */
         { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 4, 0, s->have_status && s->osk_capable, PANEL_BLOCK_OSK },
+        /* TRANSLATORS: status bar block in tablet mode: screen rotation, then auto or lock below it; keep short. */
+        { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 6, 0, s->have_status && s->rotate_capable && s->can_cc, PANEL_BLOCK_ROTATE },
         { _("IME"), s->ime, RIGHT, 3, 0, s->ime[0], PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
         { s->title, s->sub, LEFT, 12, 0, 1, PANEL_BLOCK_NONE },
         { f->memory, f->swap, LEFT, 14, 0, s->have_status, PANEL_BLOCK_NONE },
@@ -373,7 +374,7 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
             enum panel_block id = blocks[i].id;
             int essential = id == PANEL_BLOCK_VOLUME ||
-                            (s->tablet_on && id == PANEL_BLOCK_OSK);
+                            (s->tablet_on && (id == PANEL_BLOCK_OSK || id == PANEL_BLOCK_ROTATE));
             if (!blocks[i].visible || !essential) continue;
             int bw_i = blocks[i].min * rw;
             int tw_i = panel_text_width(blocks[i].top, row), bw_b = panel_text_width(blocks[i].bottom, row);
@@ -395,7 +396,7 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         if (side == RIGHT) {
             enum panel_block id = blocks[i].id;
             int essential = id == PANEL_BLOCK_VOLUME ||
-                            (s->tablet_on && id == PANEL_BLOCK_OSK);
+                            (s->tablet_on && (id == PANEL_BLOCK_OSK || id == PANEL_BLOCK_ROTATE));
             if (!essential && (s->tablet_on || reserve > 0)) {
                 int need_right = 0;
                 if (id == PANEL_BLOCK_TIME || id == PANEL_BLOCK_BATTERY ||

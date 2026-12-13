@@ -355,7 +355,7 @@ static void test_layers(void)
 
     static const int alpha_r3[6] = { 150, 120, 100, 360, 100, 170 };
     static const int eq10[10]    = { 100, 100, 100, 100, 100, 100, 100, 100, 100, 100 };
-    static const int sym_r3[7]   = { 150, 120, 100, 100, 280, 125, 125 };
+    static const int sym_r2[9]   = { 150, 100, 100, 100, 100, 100, 100, 100, 150 };
     static const int eq6[6]      = { 100, 100, 100, 100, 100, 100 };
     static const int eq8[8]      = { 100, 100, 100, 100, 100, 100, 100, 100 };
 
@@ -363,12 +363,18 @@ static void test_layers(void)
     tap(&osk, 1, main_key_x(&osk, 0, alpha_r3, 6, 0), main_row_y(&osk, 3), 100, &log);
     assert(osk.layer == OSK_LAYER_SYM && log.n == 0);
 
-    /* Tap '|' (row 1 col 3) and '~' (row 1 col 4) -> OSK_EV_TEXT */
-    tap(&osk, 1, main_key_x(&osk, 0, eq10, 10, 3), main_row_y(&osk, 1), 200, &log);
-    tap(&osk, 1, main_key_x(&osk, 0, eq10, 10, 4), main_row_y(&osk, 1), 260, &log);
-    assert(log.n == 2);
-    assert(log.ev[0].kind == OSK_EV_TEXT && strcmp(log.ev[0].text, "|") == 0 && log.ev[0].key == '|');
-    assert(log.ev[1].kind == OSK_EV_TEXT && strcmp(log.ev[1].text, "~") == 0 && log.ev[1].key == '~');
+    /* The first symbol layer has the common punctuation, as Gboard's and
+     * AOSP's: '!' (row 2 col 6), '?' (row 2 col 7) and '@' (row 1 col 0) ->
+     * OSK_EV_TEXT; the bottom row is the letters' with ABC for 123. */
+    tap(&osk, 1, main_key_x(&osk, 0, sym_r2, 9, 6), main_row_y(&osk, 2), 200, &log);
+    tap(&osk, 1, main_key_x(&osk, 0, sym_r2, 9, 7), main_row_y(&osk, 2), 230, &log);
+    tap(&osk, 1, main_key_x(&osk, 0, eq10, 10, 0), main_row_y(&osk, 1), 260, &log);
+    tap(&osk, 1, main_key_x(&osk, 0, alpha_r3, 6, 2), main_row_y(&osk, 3), 280, &log);
+    assert(log.n == 4);
+    assert(log.ev[0].kind == OSK_EV_TEXT && strcmp(log.ev[0].text, "!") == 0 && log.ev[0].key == '!');
+    assert(log.ev[1].kind == OSK_EV_TEXT && strcmp(log.ev[1].text, "?") == 0 && log.ev[1].key == '?');
+    assert(log.ev[2].kind == OSK_EV_TEXT && strcmp(log.ev[2].text, "@") == 0);
+    assert(log.ev[3].kind == OSK_EV_TEXT && strcmp(log.ev[3].text, ",") == 0);
 
     /* Ctrl+0 on SYM -> OSK_EV_KEY with K_CTRL_0 */
     log.n = 0;
@@ -377,12 +383,19 @@ static void test_layers(void)
     assert(log.n == 1 && log.ev[0].kind == OSK_EV_KEY && log.ev[0].code == KEY_0 &&
            log.ev[0].key == K_CTRL_0 && log.ev[0].mods == KEYS_CTRL);
 
-    /* Switch SYM -> SYM2 via '#+' and tap '@' (row 0 col 1) */
+    /* Switch SYM -> SYM2 via '#+' (row 2 col 0): the shifted digit row,
+     * '%' (row 0 col 4), and '|' (row 2 col 2); '123' (row 2 col 0) goes back. */
     log.n = 0;
-    tap(&osk, 1, main_key_x(&osk, 0, sym_r3, 7, 1), main_row_y(&osk, 3), 420, &log);
+    tap(&osk, 1, main_key_x(&osk, 0, sym_r2, 9, 0), main_row_y(&osk, 2), 420, &log);
     assert(osk.layer == OSK_LAYER_SYM2);
-    tap(&osk, 1, main_key_x(&osk, 0, eq10, 10, 1), main_row_y(&osk, 0), 480, &log);
-    assert(log.n == 1 && log.ev[0].kind == OSK_EV_TEXT && strcmp(log.ev[0].text, "@") == 0);
+    tap(&osk, 1, main_key_x(&osk, 0, eq10, 10, 4), main_row_y(&osk, 0), 480, &log);
+    tap(&osk, 1, main_key_x(&osk, 0, sym_r2, 9, 2), main_row_y(&osk, 2), 500, &log);
+    assert(log.n == 2 && log.ev[0].kind == OSK_EV_TEXT && strcmp(log.ev[0].text, "%") == 0 &&
+           log.ev[1].kind == OSK_EV_TEXT && strcmp(log.ev[1].text, "|") == 0);
+    tap(&osk, 1, main_key_x(&osk, 0, sym_r2, 9, 0), main_row_y(&osk, 2), 510, &log);
+    assert(osk.layer == OSK_LAYER_SYM && log.n == 2);
+    tap(&osk, 1, main_key_x(&osk, 0, sym_r2, 9, 0), main_row_y(&osk, 2), 520, &log);
+    assert(osk.layer == OSK_LAYER_SYM2);
 
     /* Switch -> FN via strip 'Fn' (index 12) */
     log.n = 0;
