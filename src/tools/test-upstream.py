@@ -295,6 +295,46 @@ package
         self.assertEqual((recipe / "src/labwc/include/locachy-drop.h").read_bytes(),
                          (self.baseline / "locachy-drop.h").read_bytes())
 
+    def test_no_build_step_is_only_what_upstream_json_declares_and_the_recipe_checks_it(self):
+        cfg = json.loads((self.baseline / "upstream.json").read_text())
+        (self.baseline / "adapter.sh").write_text('source "$_locachy_recipe" || return\n')
+
+        def declare(kind):
+            if kind is None:
+                cfg.pop("jobserver", None)
+            else:
+                cfg["jobserver"] = kind
+            (self.baseline / "upstream.json").write_text(json.dumps(cfg))
+            return u.recipe_build_metadata(self.baseline, "labwc-locachy")[0]
+
+        commits = iter("123456789")
+
+        def evaluate(kind, functions):
+            declare(kind)
+            # Each recipe text is its own upstream commit: a sealed tree is reused per commit.
+            self.commit = next(commits) * 40
+            self.remote["PKGBUILD"] = ("pkgname=labwc\n" + functions).encode()
+            recipe = self.candidate().parent / "recipe"
+            return subprocess.run(["bash", "-c", 'startdir=$PWD; source ./PKGBUILD'], cwd=recipe,
+                                  text=True, capture_output=True, timeout=10)
+
+        self.assertEqual(declare("none"), "none")
+        self.assertEqual(declare("ninja"), "ninja")
+        # Undeclared, the build is serial; nothing infers "none" from the recipe.
+        self.assertEqual(declare(None), "")
+        self.assertEqual(evaluate(None, "package() { :; }\n").returncode, 0)
+        self.assertEqual(evaluate("none", "prepare() { :; }\npackage() { :; }\n").returncode, 0)
+        for hook in ("build", "check"):
+            with self.subTest(hook=hook):
+                refused = evaluate("none", f"{hook}() {{ :; }}\npackage() {{ :; }}\n")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(f"unexpected upstream {hook}() requires review", refused.stderr)
+        self.assertEqual(evaluate("make", "build() { :; }\ncheck() { :; }\npackage() { :; }\n").returncode, 0)
+        # A misspelt declaration stops Check instead of passing for a serial build.
+        self.assertEqual(declare("nnone"), "")
+        with self.assertRaisesRegex(u.UpstreamError, "unsupported jobserver declaration"):
+            self.candidate()
+
 
 class BuildFingerprint(unittest.TestCase):
     """A local package is rebuilt for what it builds and runs against only."""

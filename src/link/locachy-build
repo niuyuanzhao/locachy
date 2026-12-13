@@ -312,7 +312,7 @@ defer_jobserver() {
 }
 
 check_jobserver() {
-    local features version
+    local features version need flags_option kind=${LOCACHY_BUILD_JOBSERVER_KIND:-}
     # Use the tools installed in this target, as seen by the build user.
     as_builder test -r "$root_jobserver" && as_builder test -w "$root_jobserver" ||
         die "build user cannot read and write the mounted jobserver FIFO"
@@ -320,7 +320,6 @@ check_jobserver() {
         defer_jobserver 'the recipe disables MAKEFLAGS'
     fi
     # Do not override an explicit makepkg configuration opt-out.
-    local flags_option
     flags_option=$(as_builder bash -c '
         source /usr/share/makepkg/util/config.sh
         source /usr/share/makepkg/util/option.sh
@@ -328,10 +327,10 @@ check_jobserver() {
         if check_option makeflags n; then printf disabled; fi
     ') || die 'could not check makepkg jobserver configuration'
     [ "$flags_option" != disabled ] || defer_jobserver 'makepkg configuration disables MAKEFLAGS'
-    # Only recipes whose reviewed upstream.json declares their build tool
-    # ("jobserver": "make", "ninja" or "cargo") can use the pool. None of
-    # them joins it if the recipe forces its own -j.
-    case "${LOCACHY_BUILD_JOBSERVER_KIND:-}" in
+    # Only recipes whose reviewed upstream.json declares their build tool ("jobserver":
+    # "make", "ninja" or "cargo") or no build step ("none") use the pool, and none joins
+    # it if the recipe forces its own -j. An undeclared recipe builds on the serial path.
+    case "$kind" in
         make)
             features=$(as_builder /usr/bin/make --no-print-directory -f - <<'MAKE'
 probe:
@@ -340,20 +339,16 @@ MAKE
             ) || defer_jobserver 'could not query target GNU Make features'
             [[ " $features " == *' jobserver-fifo '* ]] || defer_jobserver 'target GNU Make lacks FIFO jobserver support'
             ;;
-        ninja)
-            version=$(as_builder /usr/bin/ninja --version) || defer_jobserver 'could not query target Ninja version'
-            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$(vercmp "$version" 1.13.0)" -ge 0 ] ||
-                defer_jobserver "target Ninja $version lacks supported FIFO jobserver (need 1.13 or newer)"
-            ;;
-        cargo)
-            # Cargo takes its jobs from a FIFO jobserver since 1.69
-            # (rust-lang/cargo#11767, jobserver-rs#49).
-            version=$(as_builder /usr/bin/cargo --version) || defer_jobserver 'could not query target Cargo version'
+        ninja|cargo)
+            # FIFO jobservers: Ninja's since 1.13, Cargo's since 1.69 (rust-lang/cargo#11767, jobserver-rs#49).
+            [ "$kind" = ninja ] && need=1.13.0 || need=1.69.0
+            version=$(as_builder "/usr/bin/$kind" --version) || defer_jobserver "could not query target $kind version"
             version=${version#cargo } && version=${version%% *}
-            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$(vercmp "$version" 1.69.0)" -ge 0 ] ||
-                defer_jobserver "target Cargo $version lacks FIFO jobserver support (need 1.69 or newer)"
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$(vercmp "$version" "$need")" -ge 0 ] ||
+                defer_jobserver "target $kind $version lacks FIFO jobserver support (need $need or newer)"
             ;;
-        *) defer_jobserver 'its upstream.json declares no shared jobserver build tool' ;;
+        none) ;; # The generated recipe refuses a build() or check(): nothing to compile.
+        *) defer_jobserver 'its upstream.json declares no "jobserver" (a build tool, or "none" for no build step)' ;;
     esac
 }
 
@@ -1209,40 +1204,35 @@ if [ "${1:-}" = --local ]; then
     # the compiler cannot change the recipe used for the build record.
     [ -z "$(find "$recipes/$2" -type l -print -quit)" ] || die "local recipes must not contain symlinks"
     recipe=$recipes/$2
-    # The build tool a reviewed recipe declares for the shared jobserver.
-    # The packages a git-tracked recipe declares ("provider": "git",
-    # "packages"): all of them are its outputs. Any other recipe has one.
-    recipe_meta=$(python3 -IB - "${aur_helper%/*}" "$recipe" "$2" <<'PY'
-import sys
+    # What a reviewed recipe declares: its build tool for the shared jobserver,
+    # and its outputs (all the packages of a "provider": "git" recipe, else one).
+    # Unprepared, a tracked recipe is built from its promoted candidate.
+    recipe_meta=$(python3 -IB - "${aur_helper%/*}" "$recipe" "$2" "$records" "$prepare" <<'PY'
+import os, sys
 sys.path.insert(0, sys.argv[1])
-from locachy_upstream import recipe_build_metadata
-kind, outputs = recipe_build_metadata(*sys.argv[2:])
-print(kind, *outputs, sep='\n')
+from locachy_upstream import effective_recipe, recipe_build_metadata
+recipe, name, records, prepared = sys.argv[2:]
+kind, outputs = recipe_build_metadata(recipe, name)
+if not prepared and os.path.isfile(os.path.join(recipe, "upstream.json")):
+    recipe = effective_recipe(name, recipe, records)
+print(kind, recipe, *outputs, sep="\n")
 PY
-    ) || die "cannot read recipe build metadata"
+    ) || die "cannot read the recipe's build metadata or its promoted candidate; run Check to prepare it again"
     mapfile -t recipe_meta <<<"$recipe_meta"
     export LOCACHY_BUILD_JOBSERVER_KIND=${recipe_meta[0]}
-    outputs=("${recipe_meta[@]:1}")
+    recipe=${recipe_meta[1]}
+    outputs=("${recipe_meta[@]:2}")
     if [ -n "$prepare" ]; then
         recipe=$(tx_run recipe-dir "$prepare/plan.json" "$2") || die "cannot read pinned recipe"
         [ -d "$recipe" ] && [ ! -L "$recipe" ] || die "pinned recipe disappeared"
-    elif [ -f "$recipe/upstream.json" ]; then
-        recipe=$(python3 -B - "$recipes" "$records" "$2" <<'PY'
-import os, sys
-recipes, state, name=sys.argv[1:]
-sys.path.insert(0, '/usr/local/src/locachy/link')
-import locachy_upstream
-print(locachy_upstream.effective_recipe(name, os.path.join(recipes, name), state))
-PY
-        )
     fi
     [ -z "$(find "$recipe" -type l -print -quit)" ] || die "effective recipe must not contain symlinks"
     [ -f "$recipe/PKGBUILD" ] || die "effective recipe has no PKGBUILD; prepare the tracked upstream candidate first"
     cp -a -- "$recipe" "$run/recipe"
-    python3 -B - "$run/recipe" "$recipes" "$records" "$2" >"$run/local-record.json" <<'PY'
+    python3 -IB - "${aur_helper%/*}" "$run/recipe" "$recipes" "$records" "$2" >"$run/local-record.json" <<'PY'
 import json, os, sys, time
-path, recipes, record_dir, name = sys.argv[1:]
-sys.path.insert(0, '/usr/local/src/locachy/link')
+sys.path.insert(0, sys.argv[1])
+path, recipes, record_dir, name = sys.argv[2:]
 import locachy_transaction, locachy_upstream
 local = locachy_upstream.recipe_inventory(recipes).keys() | locachy_upstream.recipe_record_names(record_dir)
 # The recipe tree's hash as locachy-pkg compares it (locachy_transaction.tree_hash).

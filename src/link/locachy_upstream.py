@@ -43,6 +43,8 @@ BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 TAG_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 ALGORITHMS = ("md5", "sha1", "sha224", "sha256", "sha384", "sha512", "b2")
 ADAPTER_LIB = "adapter-lib.sh"
+# upstream.json "jobserver": a build tool that joins the shared job pool, or "none" (no build step).
+JOBSERVER_KINDS = ("make", "ninja", "cargo", "none")
 class UpstreamError(RuntimeError):
     pass
 
@@ -276,6 +278,8 @@ def _config(name, baseline_dir, provider=None):
         raise UpstreamError("unsupported package adapter inputs")
     if not isinstance(cfg.get("patch_revision"), int) or cfg["patch_revision"] < 1:
         raise UpstreamError("invalid local patch revision")
+    if "jobserver" in cfg and cfg["jobserver"] not in JOBSERVER_KINDS:
+        raise UpstreamError(f"unsupported jobserver declaration (one of: {', '.join(JOBSERVER_KINDS)})")
     inputs = cfg.get("inputs", [] if cfg["provider"] == "git" else None)
     if not isinstance(inputs, list) or any(not isinstance(item, str) for item in inputs):
         raise UpstreamError("unsupported package adapter inputs")
@@ -373,7 +377,7 @@ def recipe_build_metadata(directory, name):
     """The jobserver kind and ordered output packages of a reviewed recipe."""
     cfg = recipe_declaration(directory)
     kind = cfg.get("jobserver", "")
-    return kind if kind in ("make", "ninja", "cargo") else "", recipe_outputs(directory, name, metadata=cfg)
+    return kind if kind in JOBSERVER_KINDS else "", recipe_outputs(directory, name, metadata=cfg)
 
 
 def recipe_inventory(root):
@@ -571,6 +575,9 @@ def _seal_candidate(name, baseline_dir, state_dir, cfg, local, upstream, recipe,
         pkgbuild.append(f"_locachy_extra_{algorithm}sums=(" +
                         " ".join(_shell_string(make_hash(data).hexdigest()) for data in extras.values()) + ")")
     pkgbuild.extend(f'source "$startdir/{name}" || return' for name in adapters)
+    if cfg.get("jobserver") == "none":
+        # Checked where makepkg reads the recipe: a build() or check() fails it.
+        pkgbuild.append("_locachy_forbid build check || return")
     recipe = [*recipe, *adapters.items(), *extras.items(),
               ("PKGBUILD", ("\n".join(pkgbuild) + "\n").encode())]
     candidates = _private_directory(_state(name, state_dir) / "candidates")

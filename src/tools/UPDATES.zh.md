@@ -344,7 +344,9 @@ ALHP 和 CachyOS 的顺序遵循用户的规则。规则只决定顺序，每个
 
 受跟踪配方的 `upstream.json` 声明更新器需要知道的事：`gate`（其证明必须带有的契约 ID）、`inputs`
 （其目录里除 `upstream.json`、适配脚本和文档外的每个文件）、`jobserver`（`make`、`ninja` 或 `cargo`，
-可加入共享任务池的构建工具；缺省则串行构建）和可选的 `build_weight`（较重的配方先开始）。更新检查
+可加入共享任务池的构建工具；`none` 表示配方没有编译步骤，它进池子构建，
+生成的配方若含 `build()` 或 `check()` 就会报错；缺省则串行构建；其他取值会让检查更新停下）和可选的
+`build_weight`（较重的配方先开始）。更新检查
 （`link/local-package-gate`）运行配方自己的 `tools/test-NAME.sh`，该测试支持时传入 `--update-smoke`，
 所以新增配方不必改检查脚本。`"provider": "git"` 的配方（`pkgbuilds/gpu-unlock`）不属于更新事务：
 它的上游是一个 git 仓库，由 `locachy_upstream.prepare_git_candidate` 固定到某一次提交，按需由
@@ -385,7 +387,7 @@ GNU Make、Ninja 1.13 及以上版本和 Cargo 1.69 及以上版本通过 GNU Ma
 每个活动构建根自带一个隐式槽位，每个额外任务从共享池领取一个槽位。不为 worker
 静态绑核，保留上游显式指定的 `-j1`。不使用 jobserver 的压缩和测试按 worker 限制并发。
 
-工具不受支持或依赖需要从 AUR 获取时，走原来的串行阶段。这一阶段拥有池子的全部槽位：
+配方没有声明 `jobserver`、工具不受支持或依赖需要从 AUR 获取时，走原来的串行阶段。这一阶段拥有池子的全部槽位：
 Make、Meson、CMake 和 Cargo 都按这个数并行。编译或签名失败不会触发回退。
 每个包的日志记录实际的 `makepkg` 开始和结束时间。最终验证仍会在新的一次性根中
 一起安装全部候选包，之后才允许唯一的宿主事务。

@@ -196,12 +196,10 @@ class PreparedBuilder(m.LocalBuild):
         text = self.script.read_text()
         text = text.replace('recipes=/usr/local/src/locachy/pkgbuilds', f'recipes={recipes_dir}')
         text = text.replace('records=/var/lib/locachy/local-packages', f'records={records_dir}')
-        # The heredocs import the installed source's helpers: here the stub
+        # The heredocs import the helpers beside the builder: here the stub
         # locachy_upstream and the real tree hash (locachy_transaction).
         for sibling in ('locachy_transaction.py', 'locachy_config.py', 'locachy_sys.py', 'locachy_stack.py'):
             shutil.copyfile(m.SOURCE.with_name(sibling), self.root / sibling)
-        text = text.replace("sys.path.insert(0, '/usr/local/src/locachy/link')",
-                            f"sys.path.insert(0, {str(self.root)!r})")
         self.script.write_text(text)
 
         (self.bin / 'find').unlink()

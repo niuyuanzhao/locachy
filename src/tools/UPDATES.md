@@ -485,8 +485,11 @@ proofs and mismatches stop the update before the host package transaction.
 A tracked recipe's `upstream.json` declares what the updater needs to know of it:
 `gate` (the contract ID its proof must carry), `inputs` (every file of its
 directory but `upstream.json`, the adapter and documents), `jobserver` (`make`,
-`ninja` or `cargo`, the build tool that may join the shared job pool; absent: the
-build is serial) and an optional `build_weight` (heavier recipes are started first). The
+`ninja` or `cargo`, the build tool that may join the shared job pool; `none`, a
+recipe with no build step, which builds in the pool and whose generated recipe
+fails if it has a `build()` or `check()`; absent: the build is serial; any other
+value stops Check) and an optional `build_weight` (heavier
+recipes are started first). The
 update gate (`link/local-package-gate`) runs the recipe's own `tools/test-NAME.sh`
 and passes `--update-smoke` when that test takes it, so a new recipe needs no
 edit of the gate. A recipe with `"provider": "git"` (`pkgbuilds/gpu-unlock`) is
@@ -542,8 +545,8 @@ a slot from the shared pool. Workers are not pinned to a static CPU set, and
 explicit upstream `-j1` is preserved. Compression and tests that do not use the
 jobserver are limited per worker.
 
-Unsupported build tools or dependencies that require AUR use the original
-serial phase, which has all of the pool's slots: Make, Meson, CMake and Cargo
+Recipes that declare no `jobserver`, unsupported build tools and dependencies
+that require AUR use the original serial phase, which has all of the pool's slots: Make, Meson, CMake and Cargo
 each get that many jobs. Compilation and signature failures never trigger fallback.
 The per-package logs include actual `makepkg` start and end times. Final
 validation still installs all candidates together in a fresh disposable root

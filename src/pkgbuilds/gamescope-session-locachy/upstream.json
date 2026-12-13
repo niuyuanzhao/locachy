@@ -10,5 +10,6 @@
   "patch_revision": 4,
   "adapter": "adapter.sh",
   "inputs": [],
-  "gate": "gamescope-session-locachy-smoke-v1"
+  "gate": "gamescope-session-locachy-smoke-v1",
+  "jobserver": "none"
 }

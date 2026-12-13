@@ -32,7 +32,7 @@ source "$_locachy_recipe" || return
     _locachy_recipe_error "upstream pkgname (${pkgname[*]}) changed; review it"
     return 1
 }
-_locachy_forbid pkgver build check && _locachy_layout &&
+_locachy_forbid pkgver && _locachy_layout &&
     _locachy_require prepare package && _locachy_alias prepare package &&
     _locachy_append_sources || return
 

@@ -355,6 +355,52 @@ class LocalBuild(unittest.TestCase):
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
         self.assertFalse((self.handover / "example-1-1-x86_64.pkg.tar.zst").exists())
 
+    def test_pool_takes_declared_tools_and_no_build_step_and_defers_the_rest(self):
+        # The makepkg configuration check runs makepkg's own library.
+        if not Path("/usr/share/makepkg/util/config.sh").is_file():
+            self.skipTest("makepkg is not installed here")
+        fifo = self.root / "jobserver"
+        os.mkfifo(fifo)
+        config = self.root / "makepkg.conf"
+        text = self.script.read_text().replace("/run/locachy-jobserver", str(fifo))
+        text = text.replace("/run/locachy-makepkg.conf", str(config))
+        # The target's Ninja and Cargo: these fixtures, found on PATH.
+        self.script.write_text(text.replace('"/usr/bin/$kind"', '"$kind"'))
+        self.command("ninja", "echo 1.12.1")
+        self.command("cargo", 'echo "cargo 1.83.0 (5ffbef321 2024-10-29)"')
+        # No AUR dependency: a pooled worker would defer that for its own reason.
+        self.info.write_text("pkgbase = example\npkgver = 1\npkgrel = 1\n\tdepends = installed\npkgname = example\n")
+
+        def build(kind):
+            self.log.unlink(missing_ok=True)
+            env = dict(self.env, LOCACHY_BUILD_JOBSERVER=str(fifo), LOCACHY_BUILD_REPO_ONLY="1",
+                       LOCACHY_BUILD_JOBSERVER_KIND=kind)
+            return subprocess.run(["bash", str(self.script), "--local", "example"],
+                                  env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+        deferred = build("")
+        self.assertEqual(deferred.returncode, 76, deferred.stdout + deferred.stderr)
+        self.assertIn('example: serial build required: its upstream.json declares no "jobserver"', deferred.stderr)
+        self.assertNotIn("makepkg --force", self.log.read_text())
+        self.assertFalse(config.exists())
+
+        pooled = build("none")
+        self.assertEqual(pooled.returncode, 0, pooled.stdout + pooled.stderr)
+        self.assertIn("example: using the shared FIFO jobserver", pooled.stdout)
+        self.assertIn(f"makepkg --config {config} --force --noconfirm", self.log.read_text())
+        settings = config.read_text()
+        self.assertIn(f"--jobserver-auth=fifo:{fifo}", settings)
+        self.assertIn("CARGO_BUILD_JOBS=1", settings)
+        self.assertTrue((self.handover / "example-1-1-x86_64.pkg.tar.zst").is_file())
+
+        old_ninja = build("ninja")
+        self.assertEqual(old_ninja.returncode, 76, old_ninja.stdout + old_ninja.stderr)
+        self.assertIn("target ninja 1.12.1 lacks FIFO jobserver support (need 1.13.0 or newer)", old_ninja.stderr)
+        cargo = build("cargo")
+        self.assertEqual(cargo.returncode, 0, cargo.stdout + cargo.stderr)
+        # Cargo borrows its jobs from the pool: no single-job cap for it.
+        self.assertNotIn("CARGO_BUILD_JOBS", config.read_text())
+
     def test_install_exact_artifact_resolves_repo_runtime_deps_in_netns(self):
         # Execute only the real installation tail, not mounts or a build.
         # The namespace/file paths are private fixtures in this script.
