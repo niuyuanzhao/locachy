@@ -166,7 +166,10 @@ capped at 65% of the screen height (25% for the collapsed single-row bar).
   lock screen) share the same layout and modifier model, so passphrases and
   prompts remain usable without a physical keyboard. They show what Rime is
   composing in their own input lines (digits choose there), not on the
-  keyboard's top row.
+  keyboard's top row. Because the lock and login screen has no Control Center,
+  it draws its own large **On-screen keyboard** button below the password line
+  whenever `osk` is not `"off"`, so a touchscreen or pointer can open and close
+  the keyboard without entering tablet mode first.
 
 ## Tablet-mode and narrow-screen navigation (two-row top bar, Home, Close and Overview)
 

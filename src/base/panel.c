@@ -285,64 +285,43 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
     }
     panel_font_size(row, &rw, &rh);
     int y0 = (h - 2 * rh) / 2, right = w - rw, left = lx, blocked[2] = {0};
-    if (s->tablet_on) {
+    if (s->tablet_on || s->can_cc) {
         const struct panel_font *btnf = panel_font(h / 2, 1);
         if (!btnf) btnf = row;
-        int bfw = rw, bfh = rh;
+        int bfw = rw, bfh = rh, by = inset > 1 ? inset : 1, bh_box = h - 2 * by;
         panel_font_size(btnf, &bfw, &bfh);
-        uint32_t btn_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
-        int by = inset > 1 ? inset : 1, bh_box = h - 2 * by;
-        const struct { const char *label; int visible; enum panel_block id; } nav[] = {
+        int pad_b = bfw / 2 > 4 ? bfw / 2 : 4, nav_full = 0;
+        uint32_t ctrl_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
+        const struct { const char *label; int visible, at_right; enum panel_block id; uint32_t fg, bg; } btns[] = {
             /* TRANSLATORS: status bar button: return to Home; keep short. */
-            { C_("nav", "Home"), s->can_home, PANEL_BLOCK_HOME },
+            { C_("nav", "Home"), s->tablet_on && s->can_home, 0, PANEL_BLOCK_HOME, fg, ctrl_bg },
             /* TRANSLATORS: status bar button: close focused window/program; keep short. */
-            { _("Close"), s->can_close, PANEL_BLOCK_CLOSE },
+            { _("Close"), s->tablet_on && s->can_close, 0, PANEL_BLOCK_CLOSE, fg, ctrl_bg },
+            /* TRANSLATORS: top bar button: opens/closes Control Center; keep very short. */
+            { C_("panel", "Ctrl"), s->can_cc, 1, PANEL_BLOCK_CC,
+              s->cc_open ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : fg,
+              s->cc_open ? theme_argb(THEME_ACCENT, 0xFF46669Au) : ctrl_bg },
         };
-        for (size_t i = 0; i < sizeof nav / sizeof *nav; i++) {
-            if (!nav[i].visible || bh_box <= 2) continue;
-            int tw = panel_text_width(nav[i].label, btnf);
-            int pad_b = bfw / 2 > 4 ? bfw / 2 : 4;
-            int nbw = tw + 2 * pad_b;
-            if (left + nbw + gap > right) break;
-            panel_fill(px, w, h, stride, left, by, nbw, bh_box, btn_bg);
-            panel_fill(px, w, h, stride, left, by, nbw, 1, s->palette.border);
-            panel_fill(px, w, h, stride, left, by + bh_box - 1, nbw, 1, s->palette.border);
-            panel_fill(px, w, h, stride, left, by, 1, bh_box, s->palette.border);
-            panel_fill(px, w, h, stride, left + nbw - 1, by, 1, bh_box, s->palette.border);
-            panel_text(px, w, h, stride, left + pad_b, by + (bh_box - bfh) / 2, nav[i].label, fg, btn_bg, btnf);
-            hit(l, left, left + nbw, nav[i].id);
-            left += nbw + (gap > 3 ? gap / 3 : 2);
+        for (size_t i = 0; i < sizeof btns / sizeof *btns; i++) {
+            if (!btns[i].visible || bh_box <= 2 || (!btns[i].at_right && nav_full)) continue;
+            if (btns[i].at_right && left > lx && l->mid_x0 == lx) {
+                left += gap > 4 ? gap / 4 : 2;
+                l->mid_x0 = left;
+            }
+            int nbw = panel_text_width(btns[i].label, btnf) + 2 * pad_b;
+            int bx = btns[i].at_right ? right - nbw : left;
+            if (btns[i].at_right ? bx <= left : left + nbw + gap > right) { nav_full = !btns[i].at_right; continue; }
+            panel_fill(px, w, h, stride, bx, by, nbw, bh_box, btns[i].bg);
+            panel_fill(px, w, h, stride, bx, by, nbw, 1, s->palette.border);
+            panel_fill(px, w, h, stride, bx, by + bh_box - 1, nbw, 1, s->palette.border);
+            panel_fill(px, w, h, stride, bx, by, 1, bh_box, s->palette.border);
+            panel_fill(px, w, h, stride, bx + nbw - 1, by, 1, bh_box, s->palette.border);
+            panel_text(px, w, h, stride, bx + pad_b, by + (bh_box - bfh) / 2, btns[i].label, btns[i].fg, btns[i].bg, btnf);
+            hit(l, bx, bx + nbw, btns[i].id);
+            if (btns[i].at_right) { l->mid_x1 = bx; right = bx - (gap > 3 ? gap / 2 : 2); }
+            else left += nbw + (gap > 3 ? gap / 3 : 2);
         }
-        if (left > lx) {
-            left += gap > 4 ? gap / 4 : 2;
-            l->mid_x0 = left;
-        }
-    }
-    if (s->can_cc) {
-        const struct panel_font *btnf = panel_font(h / 2, 1);
-        if (!btnf) btnf = row;
-        int bfw = rw, bfh = rh;
-        panel_font_size(btnf, &bfw, &bfh);
-        /* TRANSLATORS: top bar button: opens/closes Control Center; keep very short. */
-        const char *cc_lbl = C_("panel", "Ctrl");
-        int by = inset > 1 ? inset : 1, bh_box = h - 2 * by;
-        int pad_b = bfw / 2 > 4 ? bfw / 2 : 4;
-        int nbw = panel_text_width(cc_lbl, btnf) + 2 * pad_b;
-        int bx0 = right - nbw;
-        if (bh_box > 2 && bx0 > left) {
-            uint32_t btn_bg = s->cc_open ? theme_argb(THEME_ACCENT, 0xFF46669Au)
-                                         : theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
-            uint32_t btn_fg = s->cc_open ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : fg;
-            panel_fill(px, w, h, stride, bx0, by, nbw, bh_box, btn_bg);
-            panel_fill(px, w, h, stride, bx0, by, nbw, 1, s->palette.border);
-            panel_fill(px, w, h, stride, bx0, by + bh_box - 1, nbw, 1, s->palette.border);
-            panel_fill(px, w, h, stride, bx0, by, 1, bh_box, s->palette.border);
-            panel_fill(px, w, h, stride, bx0 + nbw - 1, by, 1, bh_box, s->palette.border);
-            panel_text(px, w, h, stride, bx0 + pad_b, by + (bh_box - bfh) / 2, cc_lbl, btn_fg, btn_bg, btnf);
-            hit(l, bx0, bx0 + nbw, PANEL_BLOCK_CC);
-            l->mid_x1 = bx0;
-            right = bx0 - (gap > 3 ? gap / 2 : 2);
-        }
+        if (left > lx && l->mid_x0 == lx) { left += gap > 4 ? gap / 4 : 2; l->mid_x0 = left; }
     }
     const struct status_fields *f = &s->status_fields;
     enum { RIGHT, LEFT };
@@ -350,58 +329,45 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
      * with the clock, then fill the left from the logo towards the middle. */
     const struct {
         const char *top, *bottom;
-        int side, min, max, visible; /* min/max in cells (0 = uncapped) */
+        int side, min, max, visible, essential; /* min/max in cells (0 = uncapped) */
         enum panel_block id;
     } blocks[] = {
-        { f->time, f->date, RIGHT, 14, 0, s->have_status, PANEL_BLOCK_TIME },
-        { f->battery, f->power, RIGHT, 12, 0, s->have_status, PANEL_BLOCK_BATTERY },
-        { f->network, f->address, RIGHT, 14, 18, s->have_status, PANEL_BLOCK_NETWORK },
-        { f->bluetooth, f->bt_device, RIGHT, 7, 0, s->have_status && f->bluetooth[0], PANEL_BLOCK_BLUETOOTH },
-        { f->volume, f->mic, RIGHT, 9, 0, s->have_status, PANEL_BLOCK_VOLUME },
+        { f->time, f->date, RIGHT, 14, 0, s->have_status, 0, PANEL_BLOCK_TIME },
+        { f->battery, f->power, RIGHT, 12, 0, s->have_status, 0, PANEL_BLOCK_BATTERY },
+        { f->network, f->address, RIGHT, 14, 18, s->have_status, 0, PANEL_BLOCK_NETWORK },
+        { f->bluetooth, f->bt_device, RIGHT, 7, 0, s->have_status && f->bluetooth[0], 0, PANEL_BLOCK_BLUETOOTH },
+        { f->volume, f->mic, RIGHT, 9, 0, s->have_status, 1, PANEL_BLOCK_VOLUME },
         /* TRANSLATORS: status bar: keep short. */
-        { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 4, 0, s->have_status && s->osk_capable, PANEL_BLOCK_OSK },
+        { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 4, 0, s->have_status && s->osk_capable, s->tablet_on, PANEL_BLOCK_OSK },
         /* TRANSLATORS: status bar block in tablet mode: screen rotation, then auto or lock below it; keep short. */
-        { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 6, 0, s->have_status && s->rotate_capable && s->can_cc, PANEL_BLOCK_ROTATE },
-        { _("IME"), s->ime, RIGHT, 3, 0, s->ime[0], PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
-        { s->title, s->sub, LEFT, 12, 0, 1, PANEL_BLOCK_NONE },
-        { f->memory, f->swap, LEFT, 14, 0, s->have_status, PANEL_BLOCK_NONE },
-        { f->cpu, f->temp, LEFT, 7, 0, s->have_status, PANEL_BLOCK_NONE },
+        { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 6, 0, s->have_status && s->rotate_capable && s->can_cc, s->tablet_on, PANEL_BLOCK_ROTATE },
+        { _("IME"), s->ime, RIGHT, 3, 0, s->ime[0], 0, PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
+        { s->title, s->sub, LEFT, 12, 0, 1, 0, PANEL_BLOCK_NONE },
+        { f->memory, f->swap, LEFT, 14, 0, s->have_status, 0, PANEL_BLOCK_NONE },
+        { f->cpu, f->temp, LEFT, 7, 0, s->have_status, 0, PANEL_BLOCK_NONE },
     };
-    int left_start = left;
+    int left_start = left, widths[sizeof blocks / sizeof *blocks], essential_reserve = 0;
     int min_taskbar = reserve > 0 ? (reserve < 16 * rw ? reserve : 16 * rw) : 0;
-    int essential_reserve = 0;
-    if (s->tablet_on || reserve > 0) {
-        for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
-            enum panel_block id = blocks[i].id;
-            int essential = id == PANEL_BLOCK_VOLUME ||
-                            (s->tablet_on && (id == PANEL_BLOCK_OSK || id == PANEL_BLOCK_ROTATE));
-            if (!blocks[i].visible || !essential) continue;
-            int bw_i = blocks[i].min * rw;
-            int tw_i = panel_text_width(blocks[i].top, row), bw_b = panel_text_width(blocks[i].bottom, row);
-            if (tw_i > bw_i) bw_i = tw_i;
-            if (bw_b > bw_i) bw_i = bw_b;
+    for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
+        if (!blocks[i].visible) continue;
+        int bw_i = blocks[i].min * rw, tw_i = panel_text_width(blocks[i].top, row), bw_b = panel_text_width(blocks[i].bottom, row);
+        if (tw_i > bw_i) bw_i = tw_i;
+        if (bw_b > bw_i) bw_i = bw_b;
+        if (blocks[i].max > 0 && bw_i > blocks[i].max * rw) bw_i = blocks[i].max * rw;
+        widths[i] = bw_i;
+        if ((s->tablet_on || reserve > 0) && blocks[i].essential)
             essential_reserve += (essential_reserve ? gap : 0) + bw_i;
-        }
     }
     for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
         int side = blocks[i].side;
         if (!blocks[i].visible || blocked[side]) continue;
-        int width = blocks[i].min * rw;
-        int top = panel_text_width(blocks[i].top, row), bottom = panel_text_width(blocks[i].bottom, row);
-        if (top > width) width = top;
-        if (bottom > width) width = bottom;
-        int cap = blocks[i].max > 0 ? blocks[i].max * rw : 0;
-        if (cap > 0 && width > cap) width = cap;
+        int width = widths[i], cap = blocks[i].max > 0 ? blocks[i].max * rw : 0;
         int x = side == RIGHT ? right - width : left;
         if (side == RIGHT) {
             enum panel_block id = blocks[i].id;
-            int essential = id == PANEL_BLOCK_VOLUME ||
-                            (s->tablet_on && (id == PANEL_BLOCK_OSK || id == PANEL_BLOCK_ROTATE));
-            if (!essential && (s->tablet_on || reserve > 0)) {
-                int need_right = 0;
-                if (id == PANEL_BLOCK_TIME || id == PANEL_BLOCK_BATTERY ||
-                    id == PANEL_BLOCK_NETWORK || id == PANEL_BLOCK_BLUETOOTH)
-                    need_right = essential_reserve;
+            if (!blocks[i].essential && (s->tablet_on || reserve > 0)) {
+                int need_right = (id == PANEL_BLOCK_TIME || id == PANEL_BLOCK_BATTERY ||
+                                  id == PANEL_BLOCK_NETWORK || id == PANEL_BLOCK_BLUETOOTH) ? essential_reserve : 0;
                 int floor_x = left + min_taskbar + (need_right > 0 ? need_right + gap : 0);
                 if (x < floor_x) {
                     if (id == PANEL_BLOCK_NONE && strcmp(blocks[i].bottom, "RAW") != 0) {

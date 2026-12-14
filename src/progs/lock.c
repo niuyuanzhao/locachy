@@ -23,6 +23,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <linux/input-event-codes.h>
 #include <poll.h>
 #include <pwd.h>
 #include <shadow.h>
@@ -67,6 +68,7 @@ static const char *system_bus = "/run/dbus/system_bus_socket"; /* D-Bus's defaul
 static int64_t idle_ms = 2 * 60 * 1000; /* GNOME's IDLE_TIMEOUT (unlockDialog.js) */
 static int64_t active_at;               /* the lock's start or its last input (ms) */
 #define NWAYS ((int)(sizeof ways / sizeof ways[0]))
+enum { HIT_OSK = 1 };
 
 static char user[64];
 static int setting;          /* no usable password: setting one first */
@@ -95,12 +97,6 @@ static void on_rc(const char *name, const char *value, void *arg)
             ways[i].on = strcmp(value, "1") == 0;
         }
     }
-}
-
-static int tablet_mode_active(void)
-{
-    int tablet = 0;
-    return base_tablet_state(TABLET_STATE, NULL, &tablet) == 0 && tablet;
 }
 
 /* No password, or one that cannot be used (locked, "!" or "*"). */
@@ -169,13 +165,15 @@ static void draw_output(int output, int is_input, void *arg)
         }
     }
     for (int i = 1; i < NWAYS; i++) devices += ways[i].on != 0;
-    /* Keep the password, device messages and error above the footer even on
-     * a short screen at a large text scale. Gaps are decoration, not content. */
-    int spacious = rows >= 18 + devices;
-    int show_user = rows >= 6 + devices;
-    int show_clock = rows >= 7 + devices;
-    int show_date = rows >= 8 + devices;
-    int body = 2 + devices + show_user + show_clock + show_date + (spacious ? 3 : 0);
+    /* Keep the password, device messages, error and keyboard button above the
+     * footer even on a short screen at a large text scale. Gaps are decoration. */
+    int show_osk = strcmp(osk_setting, "off") != 0;
+    int osk_rows = !show_osk ? 0 : rows >= 16 + devices ? 3 : 1;
+    int spacious = rows >= 18 + devices + osk_rows;
+    int show_user = rows >= 6 + devices + osk_rows;
+    int show_clock = rows >= 7 + devices + osk_rows;
+    int show_date = rows >= 8 + devices + osk_rows;
+    int body = 2 + devices + osk_rows + show_user + show_clock + show_date + (spacious ? 3 + show_osk : 0);
     int footer = rows > 1 ? rows - 2 : 0;
     int r = rows / 3;
     if (r + body > footer) r = footer - body;
@@ -183,6 +181,7 @@ static void draw_output(int output, int is_input, void *arg)
     time_t t = time(NULL);
     struct tm tm;
     localtime_r(&t, &tm);
+    ui_hits_clear();
     screen_fill_px(0, 0, width, height, BG);
     screen_bar(_("locked"), NULL);
     if (show_clock) {
@@ -216,7 +215,21 @@ static void draw_output(int output, int is_input, void *arg)
         }
     }
     if (spacious) r++;
-    centered(r < footer ? r : footer - 1, status_line, ERROR);
+    centered(r < footer ? r++ : footer - 1, status_line, ERROR);
+    if (spacious) r++;
+    if (osk_rows && r + osk_rows <= footer) {
+        const char *lbl = _("On-screen keyboard");
+        int cols = screen_cols(), tw = ui_cells(lbl);
+        int bw = tw + 6;
+        if (bw < 24) bw = 24;
+        if (bw > cols) bw = cols;
+        int col = (cols - bw) / 2, on = is_input && screen_osk_height() > 0;
+        uint32_t bg = on ? theme_rgb(THEME_ACCENT, 0x46669A) : theme_rgb(THEME_CONTROL, 0x304860);
+        uint32_t fg = on ? theme_rgb(THEME_ON_ACCENT, 0xFFFFFF) : FG;
+        screen_fill(col, r, bw, osk_rows, bg);
+        screen_text(col + (bw > tw ? (bw - tw) / 2 : 0), r + osk_rows / 2, lbl, fg, bg);
+        ui_hit(col, r, bw, osk_rows, HIT_OSK);
+    }
     /* TRANSLATORS: Enter and Esc are key names; keep them. */
     centered(footer, setting ? _("There is no password yet: type one, then again.   Esc: clear") :
              _("Enter: unlock   Esc: clear"), FG);
@@ -298,9 +311,10 @@ int main(void)
     screen_extended(1); /* a failure keeps the safe mirrored canvas */
     keys_open();
     pointer_open();
+    int tab = 0;
     if (strcmp(osk_setting, "off") != 0 &&
         (strcmp(osk_setting, "on") == 0 ||
-         (strcmp(osk_setting, "manual") != 0 && tablet_mode_active()))) {
+         (strcmp(osk_setting, "manual") != 0 && base_tablet_state(TABLET_STATE, NULL, &tab) == 0 && tab))) {
         screen_osk_set(OSK_FULL);
     }
     if (!user[0]) {
@@ -339,7 +353,19 @@ int main(void)
             active_at = base_monotonic_ms();
         }
         if (key == K_POINTER) {
-            while (pointer_next()) {}
+            do {
+                const struct pointer_event *e = pointer_last();
+                if (!e || !e->pressed || e->button != BTN_LEFT || e->cancelled) continue;
+                int prev = screen_output_current(), out = prev;
+                if (screen_is_extended() && e->output >= 0 && screen_output_select(e->output) >= 0) out = e->output;
+                if (ui_hit_at(e->col, e->row) == HIT_OSK) {
+                    if (out != prev && screen_osk_height() > 0) screen_osk_set(OSK_FULL);
+                    else screen_osk_toggle();
+                    dirty = 1;
+                } else if (out != prev) {
+                    screen_output_select(prev);
+                }
+            } while (pointer_next());
         }
         for (size_t i = 0; i < n; i++) {
             struct way *w = of[i];
