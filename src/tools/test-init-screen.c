@@ -11,7 +11,8 @@
 /* start()'s cgroups (the lock started in the grace tests): in the scratch
  * directory the test runs in, never under /sys/fs/cgroup. */
 #define CGROUP "."
-#define DESKTOP_RUNTIME "init-fixtures/runtime-unused"
+#define DESKTOP_RUNTIME "init-fixtures/runtime"
+#define X11_TMP "init-fixtures/x11-tmp"
 #define say test_say
 #define screen_fill test_screen_fill
 #define screen_text test_screen_text
@@ -279,6 +280,17 @@ int apps_display_watch_drain(int fd)
     return changes;
 }
 int apps_display_state(void) { return app_display; }
+static int seat_suspend_calls, seat_suspend_last = -99, seat_suspend_pending, seat_suspend_resumes;
+int apps_seat_suspend(int suspend)
+{
+    seat_suspend_calls++;
+    seat_suspend_last = suspend;
+    if (suspend == 0 && seat_suspend_resumes) {
+        app_display = APPS_DISPLAY_ACTIVE;
+        seat_suspend_resumes = 0;
+    }
+    return suspend > 0 ? seat_suspend_pending : 0;
+}
 
 /* A frame with its own control socket and a scratch cgroup whose freezing
  * is done at once. */
@@ -344,6 +356,10 @@ static void reset(int screens, int keyboards, int devices)
     desktop_watch = -1;
     display_sync_due = 0;
     app_display = APPS_DISPLAY_STOPPED;
+    seat_suspend_calls = 0;
+    seat_suspend_last = -99;
+    seat_suspend_pending = 0;
+    seat_suspend_resumes = 0;
     app_watch_changes = app_watch_opens = app_watch_fail = 0;
     locked = 0;
     lock_shown = 0;
@@ -1497,6 +1513,124 @@ static void app_dispatch_roles_test(void)
     puts("PASS settings and shared seat app roles: open raises desktop, stop/start allowed, disallowed verbs reply error");
 }
 
+static void exclusive_seat_freeze_and_x11_cleanup_test(void)
+{
+    reset(2, 0, 0);
+    struct frame *game = task(0, "locachy-seat");
+    snprintf(tasks[0].key, sizeof tasks[0].key, "/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session");
+    game->seat = 1;
+    game->shared_display = 0;
+    struct frame *sh = desktop_fixture(1);
+    char *gargv[] = { "/usr/local/bin/locachy-seat", "/usr/local/lib/locachy/gaming-session", NULL };
+
+    /* (a) Exclusive seat suspends apps first, freezes shared display, keeps it frozen across Home,
+     * and resumes seat-suspended apps BEFORE apps_display_state() upon returning to shared display. */
+    app_display = APPS_DISPLAY_ACTIVE;
+    assert(do_open(-1, desktop_argv) == 0);
+    assert(display_front == &tasks[1] && sh->screens == 3 && !sh->frozen);
+    display_sync_due = 0;
+    assert(do_open(-1, gargv) == 0);
+    assert(display_front == &tasks[0] && game->screens == 3 && !sh->screens && display_sync_due == 1);
+
+    seat_suspend_pending = 1;
+    assert(sync_display(0) == 0 && seat_suspend_last == 1 && !sh->frozen);
+    seat_suspend_pending = 0;
+    app_display = APPS_DISPLAY_FROZEN;
+    seat_suspend_resumes = 1;
+    assert(sync_display(0) == 1 && seat_suspend_last == 1 && sh->frozen);
+
+    go_home(0);
+    assert(display_front == NULL && game->frozen && sh->frozen);
+    assert(sync_display(0) == 0 && seat_suspend_last == -1 && sh->frozen);
+
+    display_sync_due = 0;
+    assert(do_open(-1, desktop_argv) == 0);
+    assert(display_front == &tasks[1] && sh->screens == 3 && !sh->frozen && display_sync_due == 1);
+    assert(sync_display(0) == 0 && seat_suspend_last == 0 && display_front == &tasks[1] &&
+           app_display == APPS_DISPLAY_ACTIVE && !sh->frozen);
+
+    /* (b) Unfreezable/held app keeps shared display thawed under an exclusive seat. */
+    assert(do_open(-1, gargv) == 0);
+    assert(display_front == &tasks[0] && !sh->screens && !sh->frozen);
+    seat_suspend_pending = 0;
+    app_display = APPS_DISPLAY_ACTIVE;
+    assert(sync_display(0) == 0 && seat_suspend_last == 1 && !sh->frozen);
+
+    /* (c) Empty retained desktop hides wait panel, freezes under exclusive seat, stays frozen across Home,
+     * and restores wait panel on return. */
+    assert(do_open(-1, desktop_argv) == 0);
+    sh->display_retained = 1;
+    sh->display_ready = 1;
+    sh->desktop_wait = 7;
+    app_display = APPS_DISPLAY_STOPPED;
+    assert(do_open(-1, gargv) == 0);
+    assert(sync_display(0) == 1 && sh->frozen && sh->desktop_wait == 0 && tasks[1].depth == 1);
+    go_home(0);
+    log_[0] = '\0';
+    assert(sync_display(0) == 0 && sh->frozen && sh->desktop_wait == 0 && !strstr(log_, "desktop-wait"));
+    assert(do_open(-1, desktop_argv) == 0);
+    assert(!sh->frozen && sh->screens == 3);
+    assert(sync_display(0) == 0 && sh->desktop_wait > 0 && strstr(log_, "desktop-wait") != NULL);
+
+    /* (d) app stop from Home thaws a frozen shared display so labwc-control can handle stop. */
+    assert(do_open(-1, gargv) == 0);
+    assert(sync_display(0) == 1 && sh->frozen);
+    go_home(0);
+    assert(sh->frozen);
+    app_action_result = 0;
+    tell(&home, (const char *const[]){ "app", "stop", "edge", NULL });
+    assert(!sh->frozen);
+    app_action_result = -1;
+
+    /* (e) display-ready caches X11 display; exclusive seat exit leaves runtime alone;
+     * stop_display cleans stale X11 lock/socket even if locachy-x11-display is already gone. */
+    assert(mkdir("init-fixtures", 0700) == 0 || errno == EEXIST);
+    assert(mkdir(DESKTOP_RUNTIME, 0700) == 0 || errno == EEXIST);
+    assert(mkdir(X11_TMP, 0700) == 0 || errno == EEXIST);
+    assert(mkdir(X11_TMP "/.X11-unix", 0700) == 0 || errno == EEXIST);
+    FILE *fp = fopen(DESKTOP_RUNTIME "/locachy-x11-display", "w");
+    assert(fp != NULL);
+    fputs(":0\n", fp);
+    fclose(fp);
+    fp = fopen(X11_TMP "/.X0-lock", "w");
+    assert(fp != NULL);
+    fputs("     12345\n", fp);
+    fclose(fp);
+    fp = fopen(X11_TMP "/.X11-unix/X0", "w");
+    assert(fp != NULL);
+    fclose(fp);
+    fp = fopen(DESKTOP_RUNTIME "/wayland-0", "w");
+    assert(fp != NULL);
+    fclose(fp);
+
+    sh->display_ready = 0;
+    tell(sh, (const char *const[]){ "display-ready", NULL });
+    assert(sh->x11_display == 1);
+
+    end_task(&tasks[0]);
+    assert(tasks[0].depth == 0);
+    assert(access(X11_TMP "/.X0-lock", F_OK) == 0);
+    assert(access(X11_TMP "/.X11-unix/X0", F_OK) == 0);
+    assert(access(DESKTOP_RUNTIME "/wayland-0", F_OK) == 0);
+
+    assert(unlink(DESKTOP_RUNTIME "/locachy-x11-display") == 0);
+    char ev[256];
+    snprintf(ev, sizeof ev, "%s/cgroup.events", sh->cgroup);
+    fp = fopen(ev, "w");
+    assert(fp != NULL && fputs("populated 0\nfrozen 0\n", fp) >= 0 && fclose(fp) == 0);
+    stop_display(&tasks[1]);
+    assert(tasks[1].depth == 0 && sh->x11_display == 0);
+    assert(access(X11_TMP "/.X0-lock", F_OK) < 0 && errno == ENOENT);
+    assert(access(X11_TMP "/.X11-unix/X0", F_OK) < 0 && errno == ENOENT);
+    assert(access(DESKTOP_RUNTIME "/wayland-0", F_OK) < 0 && errno == ENOENT);
+
+    rmdir(X11_TMP "/.X11-unix");
+    rmdir(X11_TMP);
+    rmdir(DESKTOP_RUNTIME);
+    rmdir("init-fixtures");
+    puts("PASS exclusive seat suspends/freezes shared display, resumes on return, and stop_display cleans stale X11 locks");
+}
+
 int main(int argc, char **argv)
 {
     if (strcmp(argv[0], "/proc/self/exe") == 0) {
@@ -1519,6 +1653,7 @@ int main(int argc, char **argv)
     extdisplay_caps_owner_test();
     nonblocking_release_test();
     exclusive_seat_test();
+    exclusive_seat_freeze_and_x11_cleanup_test();
     app_dispatch_roles_test();
     puts("ALL PASSED");
     return 0;

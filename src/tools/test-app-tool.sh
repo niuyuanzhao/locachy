@@ -26,7 +26,12 @@ open)
     printf '%s\n' "$3" >>"$root/runtime/$name.opened"
     grep -q 'populated 1' "$cg/cgroup.events" || run
     ;;
-freeze) printf 'populated 1\nfrozen 1\n' >"$cg/cgroup.events" ;;
+freeze)
+    printf '%s\n' "$name" >>"$root/runtime/freeze.calls"
+    [ "$name" != failfreeze ] || { echo "freeze failed" >&2; exit 1; }
+    [ "$name" != nofreeze ] || exit 0
+    printf 'populated 1\nfrozen 1\n' >"$cg/cgroup.events"
+    ;;
 resume) printf 'populated 1\nfrozen 0\n' >"$cg/cgroup.events" ;;
 stop)
     printf 'populated 0\nfrozen 0\n' >"$cg/cgroup.events"

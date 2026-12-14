@@ -84,6 +84,8 @@ int base_path_parent(const char *path, char *out, size_t size);
 int base_path_join(char *out, size_t size, const char *dir, const char *name);
 int base_path_has_prefix(const char *path, const char *prefix);
 int base_mkdir_p(const char *path, mode_t mode);
+/* Ensure path is a non-symlink directory with 01777 mode (and root:root if root). */
+int base_sticky_dir(const char *path);
 /* Postorder removal without following symlinks below the supplied path. */
 int base_remove_tree(const char *path);
 

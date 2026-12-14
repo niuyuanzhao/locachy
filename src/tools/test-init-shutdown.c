@@ -177,6 +177,7 @@ int control_send(int sock, const char *msg, size_t len, const int *fds, int nfds
 int control_send_fields(int sock, const char *const *fields) { (void)sock; (void)fields; return 0; }
 void apps_list(char *buf, size_t size) { if (size) buf[0] = '\0'; }
 int apps_display_state(void) { return APPS_DISPLAY_STOPPED; } /* no shared display here */
+int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
 int apps_display_watch_open(void) { abort(); }                /* nor its watch */
 int apps_display_watch_drain(int fd) { (void)fd; abort(); }
 void apps_display_ready(void) {}

@@ -309,6 +309,27 @@ int base_mkdir_p(const char *path, mode_t mode)
     }
 }
 
+int base_sticky_dir(const char *path)
+{
+    if (!path || !*path) { errno = EINVAL; return -1; }
+    if (mkdir(path, 01777) < 0 && errno != EEXIST) return -1;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    int rc = fstat(fd, &st);
+    int chowned = 0;
+    if (rc == 0 && geteuid() == 0 && (st.st_uid != 0 || st.st_gid != 0)) {
+        rc = fchown(fd, 0, 0);
+        chowned = 1;
+    }
+    if (rc == 0 && (chowned || (st.st_mode & 07777) != 01777))
+        rc = fchmod(fd, 01777);
+    int err = errno;
+    close(fd);
+    errno = err;
+    return rc;
+}
+
 static int remove_tree_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw)
 {
     (void)st;

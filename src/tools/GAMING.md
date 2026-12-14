@@ -24,7 +24,10 @@ Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming=
 
 1. Open **Settings → Software & Updates → Optional Components** and install `gaming`.
 2. Return to **Home**; `gaming` appears in the **Programs** list once the module is installed.
-3. Select `gaming` to start the full-screen `gamescope` session. Process 1 manages its cgroup and seat transitions like any other frame. To avoid accidental exits or freezing a live Vulkan compositor during gameplay, the home key (`Super+Esc` / `key_home`) is disabled while the gaming session is in front. Leave the session in either of two ways:
+3. Select `gaming` to start the full-screen `gamescope` session. Process 1 manages its cgroup and seat transitions like any other frame:
+   - Process 1 (at boot) and `locachy-seat` (before starting a compositor) keep `/tmp/.X11-unix` as a root-owned `01777` sticky directory, and process 1 cleans up stale X11 lock and socket files when the shared `labwc` display stops, so starting `gamescope` after `labwc` (or `labwc` after `gamescope`) does not fail on Xwayland socket permissions.
+   - When an exclusive seat such as `gaming` is in front while the shared `labwc` desktop is running, process 1 suspends running desktop applications (containers and managed Wayland windows, respecting the clipboard freeze barrier, live held sessions, and non-freezing VMs, while leaving manually frozen applications untouched) and freezes `labwc` in the background with memory reclaim. Returning to the shared desktop thaws `labwc` and resumes only the applications suspended for the exclusive seat.
+   - To avoid accidental exits or freezing a live Vulkan compositor during gameplay, the home key (`Super+Esc` / `key_home`) is disabled while the gaming session is in front. Leave the session in either of two ways:
    - **From Steam Big Picture's Power menu**: **Switch to Desktop** notifies the session supervisor (via the private `com.steampowered.SteamOSManager1.SessionManagement1` D-Bus service `/usr/local/lib/locachy/gaming-dbus` or `steamos-session-select`), triggers a clean `steam -shutdown`, stops `gamescope`, and returns to Home. **Shut Down** and **Restart** write the sentinel files pointed to by `STEAMOS_STEAM_SHUTDOWN_SENTINEL` and `STEAMOS_STEAM_REBOOT_SENTINEL` and exit Steam cleanly back to Home without powering off or rebooting the host.
    - **From the host**: `Super+L` (lock) and `Ctrl+Alt+Del` remain available at all times. Pressing `H` ("end session and go home") on the `Ctrl+Alt+Del` screen ends the foreground session and returns to Home if Steam or a game stops responding.
 
@@ -55,9 +58,9 @@ Upstream CachyOS `gamescope-session` assumes a systemd and KDE Plasma desktop en
 
 Not yet verified on real hardware or in a VM:
 
-- Launching `gamescope` under `locachy-seat` on a real GPU (DRM master handover, scanout, and returning to Home).
+- Launching `gamescope` under `locachy-seat` on a real GPU (DRM master handover, scanout, switching back and forth with `labwc`, and returning to Home).
 - Signing in and running Steam Big Picture, 32-bit Vulkan games, and MangoHud inside `locachy-net`.
 - PipeWire/PulseAudio sound playback through the bound restricted sockets.
 - Physical gamepad and Steam Input detection via `93-locachy-gamepads.rules`.
 
-Automated unit and contract checks (`tools/test-gaming-session.py`, `tools/test-gamescope-session-locachy.sh`, `tools/test-init-screen.c`, `tools/test-seat-master.c`, and `tools/test-pkg-sync.py`) cover process 1 seat handoff/freezing and exclusive-seat `Super+Esc` blocking, per-instance seat socket isolation, `gamescope-session-locachy` recipe adaptation (including `--force-composition-rotation`) and installed-package update smoke validation, `vulkan`/`vulkan32` and `repo_multilib` package resolution, `CAP_SYS_NICE` scoping, and safe `gamescope-environment` parsing.
+Automated unit and contract checks (`tools/test-base-helpers.c`, `tools/test-app-registry.c`, `tools/test-gaming-session.py`, `tools/test-gamescope-session-locachy.sh`, `tools/test-init-screen.c`, `tools/test-seat-master.c`, and `tools/test-pkg-sync.py`) cover `/tmp/.X11-unix` sticky-directory preparation and stale X11 lock/socket cleanup, process 1 exclusive-seat handoff, background `labwc`/app suspension and selective resume, exclusive-seat `Super+Esc` blocking, per-instance seat socket isolation, `gamescope-session-locachy` recipe adaptation (including `--force-composition-rotation`) and installed-package update smoke validation, `vulkan`/`vulkan32` and `repo_multilib` package resolution, `CAP_SYS_NICE` scoping, and safe `gamescope-environment` parsing.

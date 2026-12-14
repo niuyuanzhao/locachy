@@ -130,6 +130,9 @@
 #ifndef DESKTOP_RUNTIME
 #define DESKTOP_RUNTIME "/run/user/0"
 #endif
+#ifndef X11_TMP
+#define X11_TMP "/tmp"
+#endif
 #define MIB (1024.0 * 1024.0)
 
 struct frame {
@@ -147,7 +150,7 @@ struct frame {
     int stop_killed;        /* escalated to cgroup.kill after stop_deadline */
     int seat;               /* locachy-seat exclusive DRM-master compositor */
     int shared_display;     /* release display without freezing shared infrastructure */
-    int display_ready, display_retained, display_bar_lost;
+    int display_ready, display_retained, display_bar_lost, x11_display;
     uint64_t desktop_wait;  /* visible empty-panel generation, or zero */
     uint64_t apps_hash;     /* the container states last pushed to its bar (apps_publish) */
     int apps_sent;          /* apps_hash holds what was sent */
@@ -443,6 +446,8 @@ static void mount_system_fs(int rooted)
         if (mount(fs[i].what, fs[i].where, fs[i].type, fs[i].flags, fs[i].options) < 0)
             say("init: mount %s: %s", fs[i].where, strerror(errno));
     }
+    if (rooted && base_sticky_dir(X11_TMP "/.X11-unix") < 0)
+        say("init: cannot prepare " X11_TMP "/.X11-unix: %s", strerror(errno));
     if (!rooted && write_file(CGROUP "/cgroup.subtree_control", "+memory") < 0)
         say("init: cannot enable the memory controller: %s", strerror(errno));
 }
@@ -1292,23 +1297,15 @@ static void winmaint_try_shrink(void)
             return;
         }
         snprintf(luks_sz, sizeof luks_sz, "%llu", plan.luks_target_sectors);
-        const char *cs_argv[10];
-        int cn = 0;
-        cs_argv[cn++] = cryptsetup_path;
-        cs_argv[cn++] = "resize";
-        cs_argv[cn++] = "--size";
-        cs_argv[cn++] = luks_sz;
-        if (winmaint_luks_pass[0]) {
-            cs_argv[cn++] = "--disable-external-tokens";
-            cs_argv[cn++] = "--key-file";
-            cs_argv[cn++] = "-";
-        } else {
-            cs_argv[cn++] = "--token-only";
-        }
-        cs_argv[cn++] = "locachy-crypt";
-        cs_argv[cn] = NULL;
-        int rc = winmaint_step("cryptsetup_resize", cs_argv,
-                               winmaint_luks_pass[0] ? winmaint_luks_pass : NULL, 0);
+        int has_pw = winmaint_luks_pass[0] != '\0';
+        const char *cs_argv[] = {
+            cryptsetup_path, "resize", "--size", luks_sz,
+            has_pw ? "--disable-external-tokens" : "--token-only",
+            has_pw ? "--key-file" : "locachy-crypt",
+            has_pw ? "-" : NULL,
+            has_pw ? "locachy-crypt" : NULL, NULL,
+        };
+        int rc = winmaint_step("cryptsetup_resize", cs_argv, has_pw ? winmaint_luks_pass : NULL, 0);
         explicit_bzero(winmaint_luks_pass, sizeof winmaint_luks_pass);
         if (rc < 0) return;
     }
@@ -2275,6 +2272,15 @@ static void answer_home(struct task *t, const char *verb, const char *code)
     send3(&home, verb, t->key, code);
 }
 
+static struct task *shared_display_task(void)
+{
+    for (int i = 0; i < MAX_TASKS; i++) {
+        if (tasks[i].depth > 0 && tasks[i].f[0].shared_display)
+            return &tasks[i];
+    }
+    return NULL;
+}
+
 static void shutdown_show(int id);
 static void restart_show(void);
 
@@ -2314,7 +2320,7 @@ static void arrange_finish(void)
     for (int k = 0; k < n; k++) {
         if (all[k]->reclaim_pending) reclaim_worker(all[k], 1);
     }
-    if (desktop_watch >= 0) display_sync_due = 1; /* a retained frame may have returned */
+    if (desktop_watch >= 0 || shared_display_task() != NULL) display_sync_due = 1;
 }
 
 /* Complete refresh_display() after all frames have released their screens. */
@@ -2459,16 +2465,6 @@ static void pressed(struct frame *f, int at)
     keys_place();
 }
 
-static struct task *shared_display_task(void)
-{
-    for (int i = 0; i < MAX_TASKS; i++) {
-        if (tasks[i].depth > 0 && tasks[i].f[0].shared_display) {
-            return &tasks[i];
-        }
-    }
-    return NULL;
-}
-
 static size_t apps_packet(char msg[CONTROL_MAX])
 {
     memcpy(msg, "apps", sizeof "apps");
@@ -2602,6 +2598,19 @@ static void unplace(struct task *t)
     }
 }
 
+static int read_x11_display(void)
+{
+    char buf[32];
+    if (base_read_line(DESKTOP_RUNTIME "/locachy-x11-display", buf, sizeof buf) < 2 || buf[0] != ':')
+        return -1;
+    char *end = NULL;
+    errno = 0;
+    long n = strtol(buf + 1, &end, 10);
+    if (errno || !isdigit((unsigned char)buf[1]) || *end != '\0' || n < 0 || n > 99999)
+        return -1;
+    return (int)n;
+}
+
 enum frame_end { FRAME_EXIT, FRAME_KILL, FRAME_GRACE, FRAME_SEAT };
 
 /* End only this frame. Forced exits cannot provide authentication; a closed
@@ -2609,7 +2618,7 @@ enum frame_end { FRAME_EXIT, FRAME_KILL, FRAME_GRACE, FRAME_SEAT };
  * publish its status before killing the rest of the cgroup. */
 static int frame_finish(struct frame *f, enum frame_end cause, int status)
 {
-    int retained = f->display_retained, lid_stopping = f->stop_deadline > 0;
+    int lid_stopping = f->stop_deadline > 0;
     desktop_forget(f, 0);
     reclaim_worker(f, 0);
     if (f->frozen && cause != FRAME_GRACE) thaw(f);
@@ -2643,13 +2652,25 @@ static int frame_finish(struct frame *f, enum frame_end cause, int status)
     }
     if (reap_pending) say("init: %s (pid %d) still awaiting exit after SIGKILL", f->name, (int)f->pid);
     if (!forced && !f->reaped && f->pid > 0 && code == 255) waitpid(f->pid, NULL, WNOHANG);
-    if (cause == FRAME_SEAT || (cause == FRAME_EXIT && retained)) {
+    if (f->shared_display || cause == FRAME_SEAT) {
         static const char *const socks[] = {
             DESKTOP_RUNTIME "/seatd.sock", DESKTOP_RUNTIME "/locachy-0", DESKTOP_RUNTIME "/locachy-control.sock",
             DESKTOP_RUNTIME "/locachy-bar.sock", DESKTOP_RUNTIME "/locachy-x11-display",
             DESKTOP_RUNTIME "/wayland-0", DESKTOP_RUNTIME "/wayland-0.lock",
         };
+        if (!cgroup_populated(events)) {
+            int num = read_x11_display();
+            if (num < 0 && f->x11_display > 0) num = f->x11_display - 1;
+            if (num >= 0) {
+                char xlock[128], xsock[128];
+                snprintf(xlock, sizeof xlock, X11_TMP "/.X%d-lock", num);
+                snprintf(xsock, sizeof xsock, X11_TMP "/.X11-unix/X%d", num);
+                unlink(xlock);
+                unlink(xsock);
+            }
+        }
         for (size_t i = 0; i < sizeof socks / sizeof *socks; i++) unlink(socks[i]);
+        f->x11_display = 0;
     }
     reclaim(f);
     close(f->ctl);
@@ -3230,12 +3251,36 @@ static void stop_display(struct task *t)
     t->depth = 0;
 }
 
+static int exclusive_seat_front(void)
+{
+    return display_front != NULL && display_front->f[0].seat && !display_front->f[0].shared_display;
+}
+
 /* Explicit retention changes only the seat lifetime, not its place in the
  * task ring. In particular, never move a pinned background desktop forward. */
 static int sync_display(int apps_changed)
 {
-    int state = apps_display_state();
     struct task *t = shared_display_task();
+    if (exclusive_seat_front()) {
+        if (!t) return 0;
+        struct frame *f = &t->f[0];
+        if (f->screens || f->release_deadline > 0 || arrange_pending || f->frozen) return 0;
+        if (apps_seat_suspend(1)) return 0;
+        int state = apps_display_state();
+        if (state == APPS_DISPLAY_ACTIVE) return 0;
+        if (state == APPS_DISPLAY_STOPPED && !f->display_retained) {
+            say("init: stopping shared display (all containers closed)");
+            stop_display(t);
+            return 1;
+        }
+        desktop_wait_send(f, 0);
+        freeze(f);
+        reclaim_worker(f, 1);
+        return f->frozen;
+    }
+    int resuming = t != NULL && display_front == t && !arrange_pending && !locked && !t->f[0].frozen;
+    (void)apps_seat_suspend(resuming ? 0 : -1);
+    int state = apps_display_state();
 
     if (t && t->f[0].display_retained) {
         struct frame *f = &t->f[0];
@@ -3258,9 +3303,9 @@ static int sync_display(int apps_changed)
     }
     if (t == NULL) return 0;
     if (state == APPS_DISPLAY_FROZEN) {
-        int did = display_front == t;
-        if (did) go_home(-1);
         struct frame *f = &t->f[0];
+        int did = display_front == t && !arrange_pending && !locked && !f->frozen;
+        if (did) go_home(-1);
         if (!f->frozen && !f->screens) {
             freeze(f);
             reclaim_worker(f, 1);
@@ -3559,11 +3604,6 @@ static void shutdown_look(void)
     shutdown_at = n == 0 && (drained || jobs_quiet_at > now) ? jobs_quiet_at :
                   (n < 0 || jobs_watch < 0) ? now + 1000 : -1;
     if (shutdown_by >= 0 && (shutdown_at < 0 || shutdown_by < shutdown_at)) shutdown_at = shutdown_by;
-}
-
-static int exclusive_seat_front(void)
-{
-    return display_front != NULL && display_front->f[0].seat && !display_front->f[0].shared_display;
 }
 
 static void end_task(struct task *t)
@@ -4170,7 +4210,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
             break;
         }
         int front = window || is_open || strcmp(action, "show") == 0;
-        if (front || strcmp(action, "start") == 0 || strcmp(action, "start-own-tor") == 0 || strcmp(action, "resume") == 0) {
+        if (front || is_stop || strcmp(action, "start") == 0 || strcmp(action, "start-own-tor") == 0 || strcmp(action, "resume") == 0) {
             struct task *t = shared_display_task();
             if (t && t->f[0].frozen) thaw(&t->f[0]);
         }
@@ -4220,6 +4260,10 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     case READY:
         if (nfds || len != sizeof "display-ready" - 1 || (f->display_ready && phase == DISPATCH_NORMAL)) break;
         f->display_ready = 1;
+        if (f->shared_display) {
+            int num = read_x11_display();
+            if (num >= 0) f->x11_display = num + 1;
+        }
         apps_display_ready(); /* may not hold the screens (the lock has them) */
         if (phase == DISPATCH_RELEASE) break;
         display_sync_due = 1;
@@ -5524,7 +5568,8 @@ int main(void)
         }
         if (display_sync_due || apps_changed) {
             display_sync_due = 0;
-            if ((desktop_watch >= 0 || ready == 0 || !apps_busy() || shared_display_task() == NULL) &&
+            if ((desktop_watch >= 0 || ready == 0 || !apps_busy() || shared_display_task() == NULL ||
+                 exclusive_seat_front() || display_front == shared_display_task()) &&
                 sync_display(apps_changed))
                 continue;
         }

@@ -44,6 +44,10 @@ void apps_display_ready(void);
 int apps_reap(pid_t pid, int status);
 int apps_busy(void);
 int apps_display_state(void);
+/* Suspend/resume running desktop apps around an exclusive seat (>0 freeze,
+ * 0 resume seat-frozen apps, <0 clear retry-skip marks). Returns 1 while any
+ * transition is still in flight. */
+int apps_seat_suspend(int suspend);
 /* Opt in to app cgroup notifications before reading display state. The caller
  * polls and closes the returned nonblocking fd. Drain returns 1 to re-read
  * state, 0 for unrelated events, or -1 on failure (close the fd). It may

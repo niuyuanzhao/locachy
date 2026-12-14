@@ -24,7 +24,10 @@
 
 1. 打开**设置 → 软件与更新 → 可选组件**，安装 `gaming`。
 2. 回到**主页**，安装完成后**程序**列表里会出现 `gaming`。
-3. 选择 `gaming` 即可进入全屏 `gamescope` 会话。1 号进程像管理其他画面一样管理它的 cgroup 与 seat 切换。为避免游戏途中误触退出或把正在运行的 Vulkan 合成器冻结，游戏会话在前台时禁用主页键（`Super+Esc` / `key_home`）。可通过以下两种方式离开会话：
+3. 选择 `gaming` 即可进入全屏 `gamescope` 会话。1 号进程像管理其他画面一样管理它的 cgroup 与 seat 切换：
+   - 1 号进程（开机挂载 `/tmp` 后）与 `locachy-seat`（拉起合成器前）都会将 `/tmp/.X11-unix` 维护为 root 所有的 `01777` 粘滞目录，并在共享 `labwc` 桌面停止时清理残留的 X11 锁与 socket 文件，因此无论先启动 `labwc` 还是先启动 `gamescope`，互相切换时都不会因 Xwayland 目录权限或残留锁文件而失败。
+   - 独立 seat（如游戏会话）在前台且共享 `labwc` 桌面仍在运行时，1 号进程会先挂起正在运行的桌面应用（容器与受管 Wayland 窗口，遵循剪贴板冻结屏障、跳过活跃直连会话与配置了不冻结的虚拟机，且不改动用户手动冻结的应用），随后冻结后台 `labwc` 并回收其内存到 swap；切回共享桌面时再解冻 `labwc` 并仅恢复因进入独立 seat 而挂起的应用。
+   - 为避免游戏途中误触退出或把正在运行的 Vulkan 合成器冻结，游戏会话在前台时禁用主页键（`Super+Esc` / `key_home`）。可通过以下两种方式离开会话：
    - **通过 Steam Big Picture 的电源菜单**：选择**切换到桌面**会经由私有会话总线上的 `com.steampowered.SteamOSManager1.SessionManagement1` 服务（`/usr/local/lib/locachy/gaming-dbus`）或 `steamos-session-select` 通知会话监管脚本，发起干净的 `steam -shutdown`、停止 `gamescope` 并返回主页；选择**关机**或**重启**则会写入 `STEAMOS_STEAM_SHUTDOWN_SENTINEL` 或 `STEAMOS_STEAM_REBOOT_SENTINEL` 指定的标记文件并正常退出 Steam，同样直接回到主页，不会把整台机器关机或重启。
    - **从宿主侧强制返回**：`Super+L`（锁屏）与 `Ctrl+Alt+Del` 始终可用。若 Steam 或游戏卡死，可在 `Ctrl+Alt+Del` 界面按 `H`（结束会话并返回主页）直接终止前台会话并回到主页。
 
@@ -55,9 +58,9 @@
 
 以下内容尚未在真机或虚拟机中实际运行验证：
 
-- 在真实 GPU 上通过 `locachy-seat` 启动 `gamescope`（DRM master 交接、画面输出与切回主页）。
+- 在真实 GPU 上通过 `locachy-seat` 启动 `gamescope`（DRM master 交接、画面输出、与 `labwc` 双向切换及切回主页）。
 - 在 `locachy-net` 中登录并运行 Steam Big Picture、32 位 Vulkan 游戏与 MangoHud。
 - 通过受限音频 socket 进行 PipeWire/PulseAudio 声音输出。
 - 通过 `93-locachy-gamepads.rules` 识别实体手柄与 Steam Input。
 
-目前的自动化测试（`tools/test-gaming-session.py`、`tools/test-gamescope-session-locachy.sh`、`tools/test-init-screen.c`、`tools/test-seat-master.c`、`tools/test-pkg-sync.py`）覆盖了 1 号进程独立 seat 交接/冻结与屏蔽 `Super+Esc`、按进程隔离的 seat socket、`gamescope-session-locachy` 配方裁剪（含 `--force-composition-rotation`）与安装后更新烟测、`vulkan`/`vulkan32` 与 `repo_multilib` 依赖解析、`CAP_SYS_NICE` 作用域限制以及 `gamescope-environment` 的安全解析。
+目前的自动化测试（`tools/test-base-helpers.c`、`tools/test-app-registry.c`、`tools/test-gaming-session.py`、`tools/test-gamescope-session-locachy.sh`、`tools/test-init-screen.c`、`tools/test-seat-master.c`、`tools/test-pkg-sync.py`）覆盖了 `/tmp/.X11-unix` 粘滞目录准备与残留 X11 锁/socket 清理、1 号进程独立 seat 交接、后台 `labwc` 与应用挂起及选择性恢复、屏蔽 `Super+Esc`、按进程隔离的 seat socket、`gamescope-session-locachy` 配方裁剪（含 `--force-composition-rotation`）与安装后更新烟测、`vulkan`/`vulkan32` 与 `repo_multilib` 依赖解析、`CAP_SYS_NICE` 作用域限制以及 `gamescope-environment` 的安全解析。

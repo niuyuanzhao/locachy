@@ -359,6 +359,113 @@ static void native_windows(void)
     unsetenv("LOCACHY_CONTROL");
 }
 
+static void make_container_fixture(const char *name)
+{
+    char path[256];
+    snprintf(path, sizeof path, APP_CONF "/%s.conf", name);
+    put(path, "package=\"x\"\ncommand=\"/bin/true\"\n");
+    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%s", name);
+    assert(mkdir(path, 0700) == 0);
+    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%s/cgroup.events", name);
+    put(path, "populated 0\nfrozen 0\n");
+    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%s/memory.current", name);
+    put(path, "0\n");
+    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%s/memory.swap.current", name);
+    put(path, "0\n");
+    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%s/cgroup.freeze", name);
+    put(path, "0\n");
+    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%s/cgroup.kill", name);
+    put(path, "0\n");
+    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%s/cgroup.procs", name);
+    put(path, "");
+}
+
+static void seat_suspend_tests(void)
+{
+    char why[256];
+    make_container_fixture("manual");
+    make_container_fixture("nofreeze");
+    make_container_fixture("failfreeze");
+    unlink(ROOT "/runtime/freeze.calls");
+
+    /* Start alpha (running), manual (manually frozen), and a native files window. */
+    assert(apps_action("start", "alpha", why, sizeof why) == 0);
+    assert(apps_action("start", "manual", why, sizeof why) == 0);
+    assert(apps_window_open("files", "", why, sizeof why) == 0);
+    tick_for(300);
+    contains("alpha\trunning\t");
+    contains("manual\trunning\t");
+    contains("window-files-1\trunning\t");
+    assert(apps_action("freeze", "manual", why, sizeof why) == 0);
+    tick_for(200);
+    contains("manual\tfrozen\t");
+    unlink(ROOT "/runtime/freeze.calls");
+
+    /* Entering an exclusive seat suspends running container and native window,
+     * leaving the manually frozen container untouched. */
+    assert(apps_seat_suspend(1) == 1);
+    tick_for(300);
+    contains("alpha\tfrozen\t");
+    contains("manual\tfrozen\t");
+    contains("window-files-1\tfrozen\t");
+    assert(strcmp(text_of(ROOT "/runtime/freeze.calls"), "alpha\n") == 0);
+    assert(apps_seat_suspend(1) == 0);
+    assert(apps_display_state() == APPS_DISPLAY_FROZEN);
+
+    /* Leaving the exclusive seat to Home preserves seat_suspend without resuming. */
+    assert(apps_seat_suspend(-1) == 0);
+    contains("alpha\tfrozen\t");
+    contains("manual\tfrozen\t");
+    contains("window-files-1\tfrozen\t");
+
+    /* Returning to the shared desktop resumes only seat-suspended apps. */
+    assert(apps_seat_suspend(0) == 1);
+    assert(apps_display_state() == APPS_DISPLAY_ACTIVE);
+    assert(strcmp(text_of(ROOT "/cgroup/app_window-files-1/cgroup.freeze"), "0") == 0);
+    put(ROOT "/cgroup/app_window-files-1/cgroup.events", "populated 1\nfrozen 0\n");
+    tick_for(300);
+    contains("alpha\trunning\t");
+    contains("window-files-1\trunning\t");
+    contains("manual\tfrozen\t");
+    puts("PASS apps_seat_suspend freezes running containers and native windows, preserves manual freezes, and selectively resumes");
+
+    /* External resume clears seat_suspend; non-freezing (vm_freeze=none) and
+     * freeze-failing apps are marked skipped so exclusive-seat polling never loops. */
+    assert(apps_seat_suspend(1) == 1);
+    tick_for(300);
+    contains("alpha\tfrozen\t");
+    assert(apps_action("resume", "alpha", why, sizeof why) == 0);
+    tick_for(200);
+    contains("alpha\trunning\t");
+    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
+    assert(apps_action("stop", "manual", why, sizeof why) == 0);
+    assert(apps_action("stop", "window-files-1", why, sizeof why) == 0);
+    tick_for(600);
+
+    assert(apps_action("start", "nofreeze", why, sizeof why) == 0);
+    assert(apps_action("start", "failfreeze", why, sizeof why) == 0);
+    tick_for(300);
+    unlink(ROOT "/runtime/freeze.calls");
+    assert(apps_seat_suspend(1) == 1);
+    tick_for(300);
+    /* Second pass marks both skipped (state 2) without respawning freeze. */
+    assert(apps_seat_suspend(1) == 0);
+    assert(apps_seat_suspend(1) == 0);
+    assert(strstr(text_of(ROOT "/runtime/freeze.calls"), "nofreeze\n") != NULL);
+    assert(strstr(text_of(ROOT "/runtime/freeze.calls"), "failfreeze\n") != NULL);
+    size_t once_len = strlen(text_of(ROOT "/runtime/freeze.calls"));
+    assert(apps_seat_suspend(1) == 0);
+    assert(strlen(text_of(ROOT "/runtime/freeze.calls")) == once_len);
+    assert(apps_display_state() == APPS_DISPLAY_ACTIVE);
+    /* Leaving exclusive seat clears skip state so a later exclusive seat retries once. */
+    assert(apps_seat_suspend(-1) == 0);
+    assert(apps_action("stop", "nofreeze", why, sizeof why) == 0);
+    assert(apps_action("stop", "failfreeze", why, sizeof why) == 0);
+    tick_for(400);
+    assert(apps_display_state() == APPS_DISPLAY_STOPPED);
+    puts("PASS apps_seat_suspend suppresses retries for non-freezing and failing containers without spinning");
+}
+
 int main(void)
 {
     char why[256];
@@ -478,6 +585,7 @@ int main(void)
     tick_for(300);
     puts("PASS own-Tor immediate/deferred starts, target opens, reopens and cancellation isolation");
     native_windows();
+    seat_suspend_tests();
     puts("Host registry state transitions passed.");
     return 0;
 }

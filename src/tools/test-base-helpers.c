@@ -825,6 +825,30 @@ static void test_ui_scrollbar(void)
     puts("PASS ui_scrollbar: layout, pos_at, thumb/track drag, min_thumb and int64 overflow safety");
 }
 
+static void test_sticky_dir(const char *root)
+{
+    char dir[512], linkp[512], regp[512];
+    struct stat st;
+
+    snprintf(dir, sizeof dir, "%s/x11-unix", root);
+    CHECK(base_sticky_dir(dir) == 0);
+    CHECK(lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 01777);
+
+    CHECK(chmod(dir, 0755) == 0);
+    CHECK(base_sticky_dir(dir) == 0);
+    CHECK(lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 01777);
+
+    snprintf(linkp, sizeof linkp, "%s/x11-link", root);
+    CHECK(symlink(dir, linkp) == 0);
+    CHECK(base_sticky_dir(linkp) < 0);
+
+    snprintf(regp, sizeof regp, "%s/x11-file", root);
+    int fd = open(regp, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(base_sticky_dir(regp) < 0);
+    puts("PASS base_sticky_dir: creates 01777, repairs 0755, rejects symlinks and files");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 || mkdir(argv[1], 0700) != 0) {
@@ -836,6 +860,7 @@ int main(int argc, char **argv)
     test_unicode();
     test_conf_buf();
     test_write_atomic(argv[1]);
+    test_sticky_dir(argv[1]);
     test_events(argv[1]);
     test_inotify_budget(argv[1]);
     test_presets(argv[1]);

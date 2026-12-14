@@ -73,7 +73,7 @@ struct app {
     char name[64];
     pid_t launcher, job;
     unsigned long long generation, launcher_generation, job_generation;
-    int own_tor, conf_missing;
+    int own_tor, conf_missing, seat_suspend;
     enum app_phase phase;
     char error[240];
     char target[BASE_NATIVE_TARGET_MAX]; /* to open when it has started (apps_open_mode) */
@@ -854,6 +854,56 @@ int apps_display_state(void)
     return any_frozen ? APPS_DISPLAY_FROZEN : APPS_DISPLAY_STOPPED;
 }
 
+/* Suspend (suspend > 0) or resume (suspend == 0) running desktop apps for an
+ * exclusive seat, leaving manually frozen apps untouched. suspend < 0 drops
+ * retry-suppression off the exclusive seat while keeping seat_suspend == 1
+ * across Home until the shared display returns.
+ * seat_suspend: 0 = normal/manual, 1 = seat-suspended, 2 = skipped/unfreezable.
+ * Returns 1 while a suspend or resume step is still in progress. */
+int apps_seat_suspend(int suspend)
+{
+    discover();
+    int pending = 0;
+    for (int i = 0; i < count; i++) {
+        struct app *app = &apps[i];
+        int pop = cg_state(app, 0), frz = pop ? cg_state(app, 1) : 0;
+        int busy = app->phase || app->job > 0 || (!app->native && app->launcher > 0 && !pop);
+        if (suspend < 0) {
+            if (app->seat_suspend == 2) app->seat_suspend = 0;
+            else if (app->seat_suspend == 1 && !busy && (!pop || frz != 1)) app->seat_suspend = 0;
+            continue;
+        }
+        if (suspend == 0) {
+            if (app->seat_suspend == 2) app->seat_suspend = 0;
+            if (app->seat_suspend != 1) continue;
+            if (busy) { pending = 1; continue; }
+            app->seat_suspend = 0;
+            if (!pop || frz != 1) continue;
+            char why[160];
+            int rc = app_step(app, APP_REQUEST, &(struct app_request){ .action = "resume", .why = why, .size = sizeof why });
+            if (rc < 0) say("apps: seat resume %s failed: %s", app->name, why);
+            else if (app->phase || app->job > 0) pending = 1;
+            continue;
+        }
+        if (app->seat_suspend == 2) continue;
+        if (busy) { pending = 1; continue; }
+        if (!pop) { app->seat_suspend = 0; continue; }
+        if (frz == 1) continue;
+        if (app->seat_suspend == 1) { app->seat_suspend = 2; continue; }
+        char cg[CG_PATH_MAX];
+        if (apps_session_holding(cg_path(cg, app->name, NULL))) { app->seat_suspend = 2; continue; }
+        char why[160];
+        if (app_step(app, APP_REQUEST, &(struct app_request){ .action = "freeze", .why = why, .size = sizeof why }) == 0) {
+            app->seat_suspend = 1;
+            pending = 1;
+        } else {
+            say("apps: seat freeze %s failed: %s", app->name, why);
+            app->seat_suspend = 2;
+        }
+    }
+    return pending;
+}
+
 void apps_list(char *buf, size_t size)
 {
     if (!size) return;
@@ -957,36 +1007,30 @@ static int show_window(struct app *app, int running, char *why, size_t size)
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     /* A native window's app id is its name; it has no tray to ask instead. */
     int n = snprintf(message, sizeof message, "%s %s", app->native ? "raise" : "show", app->name);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) < 0) {
-        if (fd >= 0) close(fd);
-        return answer(why, size, running ? 0 : -1, "%s%s",
-                      running ? "running; its window was not raised: " : "",
-                      "the shared display's window control (labwc-control) is not running");
+    const char *err = NULL;
+    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) < 0)
+        err = "the shared display's window control (labwc-control) is not running";
+    else if (send(fd, message, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) != n)
+        err = "cannot send window request";
+    else {
+        ssize_t got = recv(fd, message, sizeof message - 1, MSG_DONTWAIT);
+        if (got > 0) {
+            close(fd);
+            message[got] = '\0';
+            int ok = strncmp(message, "ok ", 3) == 0;
+            if (ok || !running) return answer(why, size, ok ? 0 : -1, "%s", message);
+            return answer(why, size, 0, "running; its window was not raised: %s",
+                          strncmp(message, "error ", 6) == 0 ? message + 6 : message);
+        }
+        if (got < 0 && (errno == EAGAIN || errno == EINTR)) {
+            app->show_fd = fd;
+            app->show_deadline = uptime() + 0.15;
+            return answer(why, size, 0, "%s %s", app->native ? "raise" : "show", app->name);
+        }
+        err = "window control closed";
     }
-    if (send(fd, message, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) != n) {
-        close(fd);
-        return answer(why, size, running ? 0 : -1, "%s%s",
-                      running ? "running; its window was not raised: " : "",
-                      "cannot send window request");
-    }
-    ssize_t got = recv(fd, message, sizeof message - 1, MSG_DONTWAIT);
-    if (got > 0) {
-        close(fd);
-        message[got] = '\0';
-        int ok = strncmp(message, "ok ", 3) == 0;
-        if (ok || !running) return answer(why, size, ok ? 0 : -1, "%s", message);
-        return answer(why, size, 0, "running; its window was not raised: %s",
-                      strncmp(message, "error ", 6) == 0 ? message + 6 : message);
-    }
-    if (got < 0 && (errno == EAGAIN || errno == EINTR)) {
-        app->show_fd = fd;
-        app->show_deadline = uptime() + 0.15;
-        return answer(why, size, 0, "%s %s", app->native ? "raise" : "show", app->name);
-    }
-    close(fd);
-    return answer(why, size, running ? 0 : -1, "%s%s",
-                  running ? "running; its window was not raised: " : "",
-                  "window control closed");
+    if (fd >= 0) close(fd);
+    return answer(why, size, running ? 0 : -1, "%s%s", running ? "running; its window was not raised: " : "", err);
 }
 
 /* A host program as a window of its own on the shared display (the top
@@ -1018,9 +1062,12 @@ int apps_window_open(const char *program, const char *target, char *why, size_t 
         if (p->floating) {
             /* A centered overlay is already on top: a second shortcut toggles it closed. */
             if (app->launcher != 0 && app->request_fd >= 0 && write(app->request_fd, "close\n", 6) == 6) {
+                app->seat_suspend = 0;
                 return answer(why, size, 0, "%s closed", p->program);
             }
-            return app_step(app, APP_REQUEST, &(struct app_request){ .action = "stop", .why = why, .size = size });
+            int rc = app_step(app, APP_REQUEST, &(struct app_request){ .action = "stop", .why = why, .size = size });
+            if (rc == 0) app->seat_suspend = 0;
+            return rc;
         }
         if (target[0] && p->target == BASE_NATIVE_PAGE) {
             if (app->launcher == 0 || app->request_fd < 0) return answer(why, size, -1, "%s is still starting", p->program);
@@ -1060,10 +1107,14 @@ int apps_stop_program(const char *program)
         struct app *app = &apps[i];
         if (!app->native || strcmp(app->native->program, program) != 0) continue;
         char why[160];
-        if (app_step(app, APP_REQUEST, &(struct app_request){ .action = "stop", .why = why, .size = sizeof why }) < 0) {
+        int rc = app_step(app, APP_REQUEST, &(struct app_request){ .action = "stop", .why = why, .size = sizeof why });
+        if (rc < 0) {
             say("apps: stop %s (%s) deferred: %s", program, app->name, why);
-        } else if (strcmp(why, "already closed") != 0 && strcmp(why, "stop already in progress") != 0) {
-            say("apps: stop %s (%s): %s", program, app->name, why);
+        } else {
+            app->seat_suspend = 0;
+            if (strcmp(why, "already closed") != 0 && strcmp(why, "stop already in progress") != 0) {
+                say("apps: stop %s (%s): %s", program, app->name, why);
+            }
         }
         left |= app->launcher || app->job || app->phase || cg_state(app, 0);
     }
@@ -1077,7 +1128,9 @@ int apps_action(const char *action, const char *name, char *why, size_t size)
     discover();
     struct app *app = lookup(name);
     if (!app) return answer(why, size, -1, "unknown container");
-    return app_step(app, APP_REQUEST, &(struct app_request){ action, NULL, own_tor, why, size, 0, 0 });
+    int rc = app_step(app, APP_REQUEST, &(struct app_request){ action, NULL, own_tor, why, size, 0, 0 });
+    if (rc == 0) app->seat_suspend = 0;
+    return rc;
 }
 
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
@@ -1085,7 +1138,9 @@ int apps_open_mode(const char *name, const char *target, int own_tor, char *why,
     discover();
     struct app *app = lookup(name);
     if (!app || app->native) return answer(why, size, -1, "unknown container");
-    return app_step(app, APP_REQUEST, &(struct app_request){ "open", target, own_tor, why, size, 0, 0 });
+    int rc = app_step(app, APP_REQUEST, &(struct app_request){ "open", target, own_tor, why, size, 0, 0 });
+    if (rc == 0) app->seat_suspend = 0;
+    return rc;
 }
 
 /* A container resumes through locachy-app (including QMP and reclaim

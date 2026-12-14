@@ -39,6 +39,7 @@
 #include "base.h"
 #include "exec.h"
 #include "config.h"
+#include "file-io.h"
 #include "labwc-config.h"
 #include "session.h"
 #include "internal.h"
@@ -89,35 +90,6 @@ static int active_seat = 1;
 static int disable_ack_received;
 static int is_labwc;
 static char seat_display_card[64];
-
-static void seat_load_display_card(void)
-{
-    seat_display_card[0] = '\0';
-    const char *env = getenv("LOCACHY_DRM_CARD");
-    if (env && *env) {
-        snprintf(seat_display_card, sizeof seat_display_card, "%s", env);
-        return;
-    }
-    rc_get("display_card", seat_display_card, sizeof seat_display_card);
-}
-
-static int seat_drm_allowed(const char *path)
-{
-    if (!seat_display_card[0] || strcmp(seat_display_card, "auto") == 0) {
-        return 1;
-    }
-    if (screen_card_matches(path, seat_display_card)) {
-        return 1;
-    }
-    /* Block non-matching DRM cards only when at least one matching card exists
-     * on the system, so a stale display_card setting cannot leave a black screen. */
-    char matched[64];
-    if (screen_select_card_path(seat_display_card, matched, sizeof matched) == 0 &&
-        access(matched, F_OK) == 0) {
-        return 0;
-    }
-    return 1;
-}
 
 /* The input and display devices described by udevd (udev-client) before the
  * compositor looks for them: libinput takes only the devices udevd has
@@ -237,18 +209,7 @@ static void close_all_devices(void)
 /* Before the compositor is told to disable its seat, as seatd's
  * seat_disable_client deactivates the devices first: every input device is
  * revoked (EVIOCREVOKE, which also cuts the compositor's copies), so that a
- * compositor that hangs or ignores the request reads no key typed elsewhere.
- * A revoked device stays listed until the compositor closes it; it opens
- * the device again when it is enabled (an evdev device is never reactivated). */
-static void revoke_input_devices(void)
-{
-    for (int i = 0; i < ndevs; i++) {
-        if (!devs[i].is_drm && ioctl(devs[i].fd, EVIOCREVOKE, NULL) < 0 && errno != ENODEV) {
-            say("seat: cannot revoke %s: %m", devs[i].path);
-        }
-    }
-}
-
+ * compositor that hangs or ignores the request reads no key typed elsewhere. */
 static int acquire_drm_masters(void)
 {
     for (int i = 0; i < ndevs; i++) {
@@ -295,7 +256,10 @@ static void handle_client_msg(int cfd)
         if (!realpath(asked, path)) { send_err(cfd, errno); break; }
         if (strncmp(path, "/dev/dri/", 9) && strncmp(path, "/dev/input/event", 16)) { send_err(cfd, ENOENT); break; }
         int is_drm = strstr(path, "/dri/card") != NULL;
-        if (is_drm && !seat_drm_allowed(path)) {
+        char matched[64];
+        if (is_drm && seat_display_card[0] && strcmp(seat_display_card, "auto") != 0 &&
+            !screen_card_matches(path, seat_display_card) &&
+            screen_select_card_path(seat_display_card, matched, sizeof matched) == 0 && access(matched, F_OK) == 0) {
             say("seat: skipping %s (display_card=%s)", path, seat_display_card);
             send_err(cfd, EACCES);
             break;
@@ -892,11 +856,6 @@ static const char *labwc_fallback_from(const char *template_path, const char *ou
     return rc == 0 ? out_path : template_path;
 }
 
-static const char *labwc_fallback_rc(void)
-{
-    return labwc_fallback_from("/etc/locachy/labwc/rc.xml", "/run/locachy/labwc-rc.fallback.xml");
-}
-
 static pid_t start_compositor(char **argv, const char *sock_path, const char *drm_devices)
 {
     pid_t pid = fork();
@@ -921,7 +880,8 @@ static pid_t start_compositor(char **argv, const char *sock_path, const char *dr
         /* Its Xwayland's display is labwc's to choose (DISPLAY), none other. */
         unsetenv("DISPLAY");
         unsetenv("XAUTHORITY");
-        const char *rc = access(LABWC_RC, R_OK) == 0 ? LABWC_RC : labwc_fallback_rc();
+        const char *rc = access(LABWC_RC, R_OK) == 0 ? LABWC_RC :
+            labwc_fallback_from("/etc/locachy/labwc/rc.xml", "/run/locachy/labwc-rc.fallback.xml");
         execl(argv[0], argv[0], "-C", "/etc/locachy/labwc", "-c", rc, (char *)NULL);
     } else {
         execvp(argv[0], argv);
@@ -999,7 +959,10 @@ int main(int argc, char **argv)
 
     is_labwc = strcmp(argv[1], "/usr/bin/labwc") == 0;
     describe_devices();
-    seat_load_display_card();
+    seat_display_card[0] = '\0';
+    const char *card_env = getenv("LOCACHY_DRM_CARD");
+    if (card_env && *card_env) snprintf(seat_display_card, sizeof seat_display_card, "%s", card_env);
+    else rc_get("display_card", seat_display_card, sizeof seat_display_card);
     char selected_drm[128] = "";
     int hybrid = 0;
     if (seat_display_card[0] && strcmp(seat_display_card, "auto") != 0) {
@@ -1033,6 +996,8 @@ int main(int argc, char **argv)
         X11_RECORD, "/run/user/0/wayland-0", "/run/user/0/wayland-0.lock",
     };
     if (is_labwc) for (size_t i = 0; i < 4; i++) unlink(labwc_files[i]);
+    if (base_sticky_dir("/tmp/.X11-unix") < 0)
+        say("seat: cannot prepare /tmp/.X11-unix: %s", strerror(errno));
 
     pid_t comp_pid = start_compositor(argv + 1, sock_path, selected_drm);
     if (comp_pid < 0) {
@@ -1165,7 +1130,10 @@ int main(int argc, char **argv)
                 keyboards_lent(ctl, NULL, 0);
                 if (is_labwc) seat_notify(window_requests, "seat-release");
                 disable_ack_received = 0;
-                revoke_input_devices();
+                for (int i = 0; i < ndevs; i++) {
+                    if (!devs[i].is_drm && ioctl(devs[i].fd, EVIOCREVOKE, NULL) < 0 && errno != ENODEV)
+                        say("seat: cannot revoke %s: %m", devs[i].path);
+                }
                 if (cfd >= 0) {
                     send_fd(cfd, SERVER_DISABLE_SEAT, NULL, 0, -1);
                     double deadline = uptime() + (is_labwc ? 0.25 : 0.35);

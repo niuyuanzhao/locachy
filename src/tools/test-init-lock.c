@@ -56,6 +56,7 @@ void say(const char *fmt, ...)
 /* Containers: none here, and nothing reaches them while locked (abort). */
 void apps_list(char *buf, size_t size) { if (size) buf[0] = 0; }
 int apps_display_state(void) { return APPS_DISPLAY_ACTIVE; }
+int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
 { (void)name; (void)target; (void)own_tor; (void)why; (void)size; abort(); }
 int apps_action(const char *action, const char *name, char *why, size_t size)

@@ -180,6 +180,7 @@ int apps_sleep_inhibited(void) { return 0; }
 int apps_stop_program(const char *program) { (void)program; return 0; }
 void apps_list(char *buf, size_t size) { if (size) buf[0] = '\0'; }
 int apps_display_state(void) { return APPS_DISPLAY_STOPPED; }
+int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
 int apps_display_watch_open(void) { abort(); }
 int apps_display_watch_drain(int fd) { (void)fd; abort(); }
 void apps_display_ready(void) {}

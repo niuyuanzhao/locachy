@@ -22,6 +22,7 @@
 #define apps_display_watch_open test_apps_display_watch_open
 #define apps_list test_apps_list
 #define apps_open_mode test_apps_open_mode
+#define apps_seat_suspend test_apps_seat_suspend
 #define apps_session_holding test_apps_session_holding
 #define apps_sessions_locked test_apps_sessions_locked
 #define apps_sessions_revoke test_apps_sessions_revoke
@@ -214,6 +215,7 @@ int base_audio_key(int action, char *toast, size_t size) { (void)action; (void)t
 int base_brightness_key(int action, char *toast, size_t size) { (void)action; (void)toast; (void)size; return 0; }
 /* message() reaches these; the cases here never call them. */
 int apps_display_state(void) { abort(); }
+int apps_seat_suspend(int suspend) { (void)suspend; abort(); }
 void apps_tick(void) { abort(); }
 void apps_display_ready(void) { abort(); }
 int apps_display_watch_open(void) { abort(); }
