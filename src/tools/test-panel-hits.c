@@ -39,7 +39,7 @@ int base_status_fields(struct status_fields *s)
     snprintf(s->battery, sizeof s->battery, "Bat 80%%");
     snprintf(s->power, sizeof s->power, "7.5 W, 3h20m");
     snprintf(s->memory, sizeof s->memory, "RAM 3.1/15.4G");
-    s->swap[0] = '\0';
+    snprintf(s->swap, sizeof s->swap, "Swap 0.0/20.0G");
     snprintf(s->cpu, sizeof s->cpu, "CPU 12%%");
     snprintf(s->temp, sizeof s->temp, "52C");
     snprintf(s->time, sizeof s->time, "03:18:51");
@@ -213,20 +213,21 @@ int main(void)
     }
     puts("PASS reserve > 0 protects taskbar width at 600/800/960px and caps NET block width to 18 cells");
 
-    /* Active swap in any language expands PANEL_BLOCK_MONITOR without clipping two-digit RAM+swap. */
+    /* Aligned 2-column RAM/Swap + CPU/Temp block always reports Swap without clipping. */
     struct panel_snapshot swap_snap;
-    struct panel_layout no_swap, with_swap;
+    struct panel_layout base_res, wide_res;
     panel_snapshot_take(&swap_snap, "home", "", "RAW", 0);
-    panel_snapshot_draw(&swap_snap, px, 1920, 36, 1920, 0, &no_swap);
+    panel_snapshot_draw(&swap_snap, px, 1920, 36, 1920, 0, &base_res);
     snprintf(swap_snap.status_fields.memory, sizeof swap_snap.status_fields.memory, "RAM 12.4/31.2G");
-    snprintf(swap_snap.status_fields.swap, sizeof swap_snap.status_fields.swap, "Swap 10.2G");
-    panel_snapshot_draw(&swap_snap, px, 1920, 36, 1920, 0, &with_swap);
-    int m0 = find(no_swap.hits, no_swap.nhits, PANEL_BLOCK_MONITOR);
-    int m1 = find(with_swap.hits, with_swap.nhits, PANEL_BLOCK_MONITOR);
+    snprintf(swap_snap.status_fields.swap, sizeof swap_snap.status_fields.swap, "Swap 10.2/31.7G");
+    snprintf(swap_snap.status_fields.cpu, sizeof swap_snap.status_fields.cpu, "CPU 100%%");
+    panel_snapshot_draw(&swap_snap, px, 1920, 36, 1920, 0, &wide_res);
+    int m0 = find(base_res.hits, base_res.nhits, PANEL_BLOCK_MONITOR);
+    int m1 = find(wide_res.hits, wide_res.nhits, PANEL_BLOCK_MONITOR);
     assert(m0 >= 0 && m1 >= 0);
-    assert(with_swap.hits[m1].x1 - with_swap.hits[m1].x0 > no_swap.hits[m0].x1 - no_swap.hits[m0].x0);
-    assert(with_swap.hits[m1].x1 - with_swap.hits[m1].x0 >= 27 * rw);
-    puts("PASS active swap expands PANEL_BLOCK_MONITOR cleanly without English-only filtering or clipping");
+    assert(base_res.hits[m0].x1 - base_res.hits[m0].x0 == 23 * rw);
+    assert(wide_res.hits[m1].x1 - wide_res.hits[m1].x0 == 25 * rw);
+    puts("PASS aligned RAM/Swap + CPU/Temp PANEL_BLOCK_MONITOR always reports Swap without clipping");
 
     /* can_cc = 1: PANEL_BLOCK_CC sits at the far-right edge (right of TIME) and stays
      * reachable even on a narrow 420px bar. */

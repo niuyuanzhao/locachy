@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-16 19:54+0000\n"
+"POT-Creation-Date: 2026-12-16 22:12+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -748,10 +748,15 @@ msgstr ""
 msgid "RAM %.1f/%.1fG"
 msgstr ""
 
-#. TRANSLATORS: status bar: active swap usage; keep short.
+#. TRANSLATORS: status bar: keep short.
 #: base/status.c
 #, c-format
-msgid "Swap %.1fG"
+msgid "Swap %.1f/%.1fG"
+msgstr ""
+
+#. TRANSLATORS: status bar: keep short.
+#: base/status.c
+msgid "Swap none"
 msgstr ""
 
 #. TRANSLATORS: status bar: keep short.

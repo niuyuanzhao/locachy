@@ -342,11 +342,18 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         if (left > lx && l->mid_x0 == lx) { left += gap > 4 ? gap / 4 : 2; l->mid_x0 = left; }
     }
     const struct status_fields *f = &s->status_fields;
-    char res_top[48] = "", res_bot[80] = "";
-    if (f->cpu[0] && f->temp[0]) snprintf(res_top, sizeof res_top, "%s %s", f->cpu, f->temp);
-    else base_copy_z(res_top, sizeof res_top, f->cpu[0] ? f->cpu : f->temp);
-    if (f->memory[0] && f->swap[0]) snprintf(res_bot, sizeof res_bot, "%s \xc2\xb7 %s", f->memory, f->swap);
-    else base_copy_z(res_bot, sizeof res_bot, f->memory[0] ? f->memory : f->swap);
+    char res_top[80] = "", res_bot[80] = "";
+    int mc = base_utf8_cells(f->memory, BASE_UTF8_TOLERANT);
+    int sc = base_utf8_cells(f->swap, BASE_UTF8_TOLERANT);
+    int col1 = mc > sc ? mc : sc;
+    if (f->memory[0] && f->cpu[0])
+        snprintf(res_top, sizeof res_top, "%s%*s%s", f->memory, col1 - mc + 2, "", f->cpu);
+    else base_copy_z(res_top, sizeof res_top, f->memory[0] ? f->memory : f->cpu);
+    if (f->swap[0] && f->temp[0])
+        snprintf(res_bot, sizeof res_bot, "%s%*s%s", f->swap, col1 - sc + 2, "", f->temp);
+    else if (f->temp[0] && col1 > 0)
+        snprintf(res_bot, sizeof res_bot, "%*s%s", col1 + 2, "", f->temp);
+    else base_copy_z(res_bot, sizeof res_bot, f->swap[0] ? f->swap : f->temp);
     enum { RIGHT, LEFT };
     /* Placement order is also overflow priority: start at the right edge
      * with the clock, then fill the left from the logo towards the middle. */

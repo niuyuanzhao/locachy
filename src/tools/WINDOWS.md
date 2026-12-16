@@ -57,7 +57,7 @@ F or right-click opens its full-screen entry through home. Direct-only programs
 use home. Reboot and power off open home's existing confirmation prompt; they
 never execute directly from the launcher. Container state here is a cgroup/ready
 marker snapshot, not home's complete process-1 state, and containers are sorted
-by name. The compact CPU/temperature/memory block opens `monitor` (`btop`, or
+by name. The compact RAM/swap/CPU/temperature block opens `monitor` (`btop`, or
 Settings → Hardware if `btop` is not installed). Do Not Disturb
 (`notifications_dnd="0"` in `rc.conf`, Settings → Appearance & Apps → Control
 Center, or the Notification Center's `DND` button) keeps non-critical

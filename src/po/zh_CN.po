@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-16 19:54+0000\n"
+"POT-Creation-Date: 2026-12-16 22:12+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -742,11 +742,16 @@ msgstr "麦克风 静音"
 msgid "RAM %.1f/%.1fG"
 msgstr "内存 %.1f/%.1fG"
 
-#. TRANSLATORS: status bar: active swap usage; keep short.
+#. TRANSLATORS: status bar: keep short.
 #: base/status.c
 #, c-format
-msgid "Swap %.1fG"
-msgstr "交换 %.1fG"
+msgid "Swap %.1f/%.1fG"
+msgstr "交换 %.1f/%.1fG"
+
+#. TRANSLATORS: status bar: keep short.
+#: base/status.c
+msgid "Swap none"
+msgstr "无交换"
 
 #. TRANSLATORS: status bar: keep short.
 #: base/status.c
@@ -20566,9 +20571,6 @@ msgstr "正在查找批注..."
 #: progs/view.c
 msgid "No annotations"
 msgstr "无批注"
-
-#~ msgid "Swap none"
-#~ msgstr "无交换"
 
 #, c-format
 #~ msgid "RAM %s, %d frozen"

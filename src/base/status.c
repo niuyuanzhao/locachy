@@ -277,12 +277,13 @@ static void update_memory(void)
     } else {
         snprintf(fields.memory, sizeof fields.memory, "%s", _("RAM --"));
     }
-    double swap_used = vals[2] > 0 && vals[3] >= 0 ? (vals[2] - vals[3]) / gib : 0.0;
-    if (swap_used >= 0.05) {
-        /* TRANSLATORS: status bar: active swap usage; keep short. */
-        snprintf(fields.swap, sizeof fields.swap, _("Swap %.1fG"), swap_used);
-    } else {
-        fields.swap[0] = '\0';
+    if (vals[2] > 0 && vals[3] >= 0) {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(fields.swap, sizeof fields.swap, _("Swap %.1f/%.1fG"),
+                 (vals[2] - vals[3]) / gib, vals[2] / gib);
+    } else if (vals[2] == 0) {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(fields.swap, sizeof fields.swap, "%s", _("Swap none"));
     }
 }
 
