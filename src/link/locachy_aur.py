@@ -410,6 +410,51 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
         show_keys(base, needed, upstream.read_srcinfo(text), upstream.read_srcinfo(text.partition("\npkgname = ")[0]))
 
 
+def key_file(key, records, recipes, untrusted_path="", *, local_only=False, fetch_upstream=None, get=None, net=None):
+    """Return armored PGP key bytes for full fingerprint key from Arch/AUR keys/pgp/<FPR>.asc, or None."""
+    key = key.upper()
+    if not re.fullmatch(r"[0-9A-F]{40}|[0-9A-F]{64}", key):
+        raise ValueError(f"invalid fingerprint: {key}")
+    rel = f"keys/pgp/{key}.asc"
+    for path in (*sorted(Path(records).glob(f"upstream/*/candidates/*/upstream/{rel}")),
+                 *sorted(Path(recipes).glob(f"*/{rel}"))):
+        if not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= upstream.MAX_FILE_BYTES:
+            return path.read_bytes()
+    if local_only or not untrusted_path:
+        return None
+    untrusted = Path(untrusted_path)
+    if untrusted.is_symlink() or not untrusted.is_file():
+        return None
+    seen = set()
+    for line in untrusted.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[1].upper() != key:
+            continue
+        rec = parts[0]
+        if rec in seen or not upstream.NAME_RE.fullmatch(rec):
+            continue
+        seen.add(rec)
+        recipe_dir = Path(recipes) / rec
+        if (recipe_dir / "upstream.json").is_file():
+            try:
+                cfg = upstream._config(rec, recipe_dir, "arch-gitlab")
+                url = f"{cfg['api']}/repository/files/{quote(rel, safe='')}/raw?ref=main"
+                return (fetch_upstream or upstream.fetch_bytes)(url, max_bytes=upstream.MAX_FILE_BYTES)
+            except (upstream.UpstreamError, OSError, RuntimeError):
+                continue
+        try:
+            info = rpc_info([rec], strict=False, net=net, get=get)
+            base = info[0].get("PackageBase", rec) if info else rec
+            if not upstream.NAME_RE.fullmatch(base):
+                continue
+            url = f"{AUR}/cgit/aur.git/plain/{rel}?h={quote(base)}"
+            data = get(url) if get else fetch(url, net)
+            return data.encode("utf-8") if isinstance(data, str) else data
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
 def patched(patch_dir, mode, names, *, providers=None):
     patches = {path.stem for path in Path(patch_dir).glob("*.sed")}
     if mode == "asked":
@@ -434,6 +479,8 @@ if __name__ == "__main__":
     names = ("names", {"nargs": "+"})
     lsys.add_subcommands(sub, {
         "keys": dict(args=(("--installation-db", {"nargs": 3}), names)),
+        "key-file": dict(args=(("--local-only", {"action": "store_true"}), ("key",), ("records",), ("recipes",),
+                               ("untrusted", {"nargs": "?", "default": ""}))),
         "patched": dict(args=(("patch_dir",), ("mode", {"choices": ("asked", "deps")}), names)),
         "resolve-deps": dict(args=(("--include-roots", {"action": "store_true"}), names)),
         "set-provider": dict(args=(("capability",), ("package",))),
@@ -456,6 +503,11 @@ if __name__ == "__main__":
             providers = read_providers(opts.providers) if opts.providers is not None else None
             if args.action == "keys":
                 keys(args.names, args.installation_db or (), providers=providers)
+            elif args.action == "key-file":
+                data = key_file(args.key, args.records, args.recipes, args.untrusted, local_only=args.local_only)
+                if not data:
+                    raise SystemExit(1)
+                sys.stdout.buffer.write(data)
             elif args.action == "patched":
                 patched(args.patch_dir, args.mode, args.names, providers=providers)
             else:

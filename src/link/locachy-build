@@ -121,6 +121,7 @@ canonical_dir() { [[ "$1" = /* && -d "$1" && ! -L "$1" && "$(realpath -e -- "$1"
 full_fingerprint() { [[ "$1" =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]]; }
 builder_lock() {
     local wait_output=${1:-}
+    [ -w "$bdir" ] || die "root required (run with sudo)"
     exec {lock}>"$bdir/lock"
     if [ -n "$wait_output" ]; then
         flock -n "$lock" && return 0
@@ -160,6 +161,7 @@ key_root() {
     builder=(setpriv --reuid="$key_uid" --regid="$key_gid" --clear-groups --reset-env)
     bdir=${target%/}/var/lib/locachy/builder
     home=$bdir/home
+    records=${target%/}/var/lib/locachy/local-packages
     providers_file=${target%/}/etc/locachy/aur-providers.conf
     canonical_dir "$home" || die "invalid build home in $target"
 }
@@ -1064,20 +1066,47 @@ if [ "${1:-}" = --trust-key ]; then
         known=
         ! as_builder gpg --batch --list-keys "$key" >/dev/null 2>&1 || known=1
         from=
+        skipped_nouid=
+        key_asc=$keyring/recipe.asc
+        if python3 -I "$aur_helper" key-file --local-only "$key" "$records" "$recipes" "$bdir/untrusted-keys" >"$key_asc" 2>/dev/null &&
+            [ -s "$key_asc" ] &&
+            gpg --homedir "$keyring" --batch --quiet --import <"$key_asc" >/dev/null 2>&1 &&
+            gpg --homedir "$keyring" --batch --with-colons --fingerprint "$key" 2>/dev/null |
+                awk -F: '$1 == "fpr" {print $10}' | grep -qx "$key"; then
+            from="${from:+$from, }recipe keys/pgp"
+        fi
         for server in hkps://keys.openpgp.org hkps://keyserver.ubuntu.com; do
-            if "${net[@]}" timeout 60 gpg --homedir "$keyring" --batch --keyserver "$server" --recv-keys "$key" \
-                >/dev/null 2>&1; then
-                from="${from:+$from, }${server#hkps://}"
+            if recv_out=$(LC_ALL=C "${net[@]}" timeout 60 gpg --homedir "$keyring" --batch \
+                --keyserver "$server" --recv-keys "$key" 2>&1); then
+                if grep -qE 'contains no user ID|w/o user IDs:' <<<"$recv_out" &&
+                    ! gpg --homedir "$keyring" --batch --with-colons --fingerprint "$key" 2>/dev/null |
+                        awk -F: '$1 == "fpr" {print $10}' | grep -qx "$key"; then
+                    skipped_nouid="${skipped_nouid:+$skipped_nouid, }${server#hkps://}"
+                else
+                    from="${from:+$from, }${server#hkps://}"
+                fi
             fi
         done
+        if [ -z "$from" ] &&
+            python3 -I "$aur_helper" key-file "$key" "$records" "$recipes" "$bdir/untrusted-keys" >"$key_asc" 2>/dev/null &&
+            [ -s "$key_asc" ] &&
+            gpg --homedir "$keyring" --batch --quiet --import <"$key_asc" >/dev/null 2>&1 &&
+            gpg --homedir "$keyring" --batch --with-colons --fingerprint "$key" 2>/dev/null |
+                awk -F: '$1 == "fpr" {print $10}' | grep -qx "$key"; then
+            from="upstream keys/pgp"
+        fi
         if [ -z "$from" ] && [ -z "$known" ]; then
-            echo "$key: no keyserver gave it (keys.openpgp.org, keyserver.ubuntu.com)"
+            if [ -n "$skipped_nouid" ]; then
+                echo "$key: $skipped_nouid returned a key with no user ID (skipped by gpg), and no other source gave it"
+            else
+                echo "$key: no keyserver gave it (keys.openpgp.org, keyserver.ubuntu.com)"
+            fi
             status=1
             continue
         elif [ -z "$from" ]; then
             echo "$key: trusted already (no keyserver gave a newer copy)"
-        elif ! gpg --homedir "$keyring" --batch --with-colons --fingerprint "$key" | awk -F: '$1 == "fpr" {print $10}' |
-            grep -qx "$key"; then
+        elif ! gpg --homedir "$keyring" --batch --with-colons --fingerprint "$key" 2>/dev/null |
+            awk -F: '$1 == "fpr" {print $10}' | grep -qx "$key"; then
             echo "$key: $from gave another key; not trusted"
             status=1
             continue

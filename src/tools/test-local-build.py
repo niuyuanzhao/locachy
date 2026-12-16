@@ -59,7 +59,7 @@ class LocalBuild(unittest.TestCase):
         text = text.replace("/run/locachy-local.srcinfo", str(self.root / "generated.srcinfo"))
         self.script = self.root / "locachy-build"
         self.script.write_text(text)
-        for sibling in ("locachy_aur.py", "locachy_config.py", "locachy_rc.sh", "locachy_stack.py", "locachy_sys.py", "locachy_transaction.py", "locachy_upstream.py"):
+        for sibling in ("locachy_aur.py", "locachy_config.py", "locachy_network.py", "locachy_rc.sh", "locachy_stack.py", "locachy_sys.py", "locachy_transaction.py", "locachy_upstream.py"):
             shutil.copyfile(SOURCE.with_name(sibling), self.script.with_name(sibling))
         self.command("id", 'case "$1" in -u|-g) echo 123 ;; *) exit 1 ;; esac')
         self.command("uname", 'echo x86_64')
@@ -199,6 +199,91 @@ class LocalBuild(unittest.TestCase):
                                 env=env, text=True, capture_output=True, input="y\n")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not a full fingerprint: B467F0BF", result.stderr)
+
+    def test_trust_key_uses_recipe_pgp_key_and_reports_uidless_keyserver_honestly(self):
+        key = "0365461DD812EA3A40C43C62D7D87F1F4D766DC1"
+        records = self.root / "records"
+        self.script.write_text(self.script.read_text().replace("records=/var/lib/locachy/local-packages", f"records={records}"))
+        self.command("getent", 'exit 0')
+        self.command("gpgconf", ':')
+        # Block real network in locachy_network's curl helper for the negative case.
+        self.command("curl", 'exit 22')
+        # Fake gpg: keys.openpgp.org returns a UID-less key (exits 0, imports nothing);
+        # keyserver.ubuntu.com returns 404 (exit 2); --homedir --import loads keys into
+        # a per-homedir file while builder --import (no --homedir) writes TEST_KEYRING.
+        self.command("gpg", 'echo "gpg $*" >>"$TEST_LOG"\n'
+                            'hd=; prev=\n'
+                            'for a do [ "$prev" = --homedir ] && hd=$a; prev=$a; k=$a; done\n'
+                            'case "$*" in\n'
+                            '*--keyserver*keys.openpgp.org*--recv-keys*)\n'
+                            '  if [ -n "$hd" ] && grep -qx "$k" "$hd/keys" 2>/dev/null; then exit 0; fi\n'
+                            '  echo "gpg: key ${k:24}: new key but contains no user ID - skipped" >&2\n'
+                            '  echo "gpg:           w/o user IDs: 1" >&2; exit 0 ;;\n'
+                            '*--keyserver*keyserver.ubuntu.com*--recv-keys*) exit 2 ;;\n'
+                            '*--homedir*--import*) sed "s/^key //" >>"$hd/keys" ;;\n'
+                            '*--homedir*--with-colons*) [ -n "$hd" ] && grep -qx "$k" "$hd/keys" 2>/dev/null && echo "fpr:::::::::$k:" || exit 2 ;;\n'
+                            '*--homedir*--fingerprint*) echo "pub   ed25519 2026-12-02"; echo "uid   Upstream <u@example.test>" ;;\n'
+                            '*--homedir*--export*) echo "key $k" ;;\n'
+                            '*--import*) sed "s/^key //" >>"$TEST_KEYRING" ;;\n'
+                            '*--list-keys*) grep -qx "$k" "$TEST_KEYRING" ;;\n'
+                            'esac')
+        env = dict(self.env)
+        env.pop("LOCACHY_BUILD_STAGE")
+        (self.bdir / "untrusted-keys").write_text(f"demo {key}\n")
+
+        # Without a local keys/pgp file, a UID-less keyserver copy is reported honestly
+        # rather than misreported as "gave another key".
+        result = subprocess.run(["bash", str(self.script), "--trust-key", key],
+                                env=env, text=True, capture_output=True, input="y\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("returned a key with no user ID (skipped by gpg)", result.stdout)
+        self.assertNotIn("gave another key", result.stdout)
+        self.assertEqual(self.keyring.read_text().split(), [])
+
+        # With the sealed upstream keys/pgp/<FPR>.asc on disk, --trust-key loads it,
+        # merges keyserver updates, asks [y/N], and trusts only on y.
+        asc = records / "upstream/demo/candidates/deadbeef/upstream/keys/pgp" / f"{key}.asc"
+        asc.parent.mkdir(parents=True)
+        asc.write_text(f"key {key}\n")
+        result = subprocess.run(["bash", str(self.script), "--trust-key", key],
+                                env=env, text=True, capture_output=True, input="n\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("from recipe keys/pgp, keys.openpgp.org:", result.stdout)
+        self.assertIn(key + ": not trusted", result.stdout)
+        self.assertEqual(self.keyring.read_text().split(), [])
+
+        result = subprocess.run(["bash", str(self.script), "--trust-key", key],
+                                env=env, text=True, capture_output=True, input="y\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(key + ": trusted", result.stdout)
+        self.assertEqual(self.keyring.read_text().split(), [key])
+        self.assertEqual((self.bdir / "untrusted-keys").read_text(), "")
+
+        # Unit-test locachy_aur.key_file Arch GitLab and AUR upstream fallbacks directly.
+        untrusted = self.bdir / "untrusted-keys"
+        untrusted.write_text(f"libinput {key}\n")
+        fetched_urls = []
+        data = locachy_aur.key_file(
+            key, self.root / "empty-records", SOURCE.parents[1] / "pkgbuilds", untrusted,
+            fetch_upstream=lambda url, **_: (fetched_urls.append(url), b"ARMORED-KEY")[1],
+        )
+        self.assertEqual(data, b"ARMORED-KEY")
+        self.assertEqual(fetched_urls, [
+            "https://gitlab.archlinux.org/api/v4/projects/archlinux%2Fpackaging%2Fpackages%2Flibinput"
+            f"/repository/files/keys%2Fpgp%2F{key}.asc/raw?ref=main"
+        ])
+        untrusted.write_text(f"split-pkg {key}\n")
+        aur_urls = []
+        def fake_aur_get(url):
+            aur_urls.append(url)
+            if "/rpc/v5/info" in url:
+                return json.dumps({"results": [{"Name": "split-pkg", "PackageBase": "split-base"}]})
+            return "AUR-ARMORED-KEY"
+        data = locachy_aur.key_file(
+            key, self.root / "empty-records", self.root / "empty-recipes", untrusted, get=fake_aur_get
+        )
+        self.assertEqual(data, b"AUR-ARMORED-KEY")
+        self.assertIn(f"https://aur.archlinux.org/cgit/aur.git/plain/keys/pgp/{key}.asc?h=split-base", aur_urls)
 
     def test_check_keys_lists_untrusted_keys_and_builds_imports_trusts_nothing(self):
         """locachy-pkg apply's check before host changes: the AUR's keys for
