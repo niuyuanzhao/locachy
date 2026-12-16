@@ -73,7 +73,7 @@ jobs:
             --security-opt apparmor=unconfined \
             --security-opt seccomp=unconfined \
             -v "$GITHUB_WORKSPACE:/repo:ro" \
-            archlinux:latest bash -euc '
+            quay.io/archlinux/archlinux:latest bash -euc '
               pacman-key --init
               pacman-key --populate archlinux
               pacman -Syu --noconfirm base-devel git python
@@ -131,7 +131,7 @@ jobs:
             -e TARGET="$TARGET" \
             -v "$GITHUB_WORKSPACE:/repo:ro" \
             -v /tmp/build-out:/out \
-            archlinux:latest bash -euc '
+            quay.io/archlinux/archlinux:latest bash -euc '
               pacman-key --init
               pacman-key --populate archlinux
               pacman -Syu --noconfirm base-devel git python

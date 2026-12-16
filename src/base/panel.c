@@ -345,9 +345,8 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
     char res_top[48] = "", res_bot[80] = "";
     if (f->cpu[0] && f->temp[0]) snprintf(res_top, sizeof res_top, "%s %s", f->cpu, f->temp);
     else base_copy_z(res_top, sizeof res_top, f->cpu[0] ? f->cpu : f->temp);
-    int show_swap = f->swap[0] && strncmp(f->swap, "Swap 0.0/", 9) != 0 && strcmp(f->swap, "Swap none") != 0;
-    if (f->memory[0] && show_swap) snprintf(res_bot, sizeof res_bot, "%s \xc2\xb7 %s", f->memory, f->swap);
-    else base_copy_z(res_bot, sizeof res_bot, f->memory[0] ? f->memory : show_swap ? f->swap : "");
+    if (f->memory[0] && f->swap[0]) snprintf(res_bot, sizeof res_bot, "%s \xc2\xb7 %s", f->memory, f->swap);
+    else base_copy_z(res_bot, sizeof res_bot, f->memory[0] ? f->memory : f->swap);
     enum { RIGHT, LEFT };
     /* Placement order is also overflow priority: start at the right edge
      * with the clock, then fill the left from the logo towards the middle. */
@@ -367,7 +366,7 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 6, 0, s->have_status && s->rotate_capable && s->can_cc, s->tablet_on, PANEL_BLOCK_ROTATE },
         { _("IME"), s->ime, RIGHT, 3, 0, s->ime[0], 0, PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
         { s->title, s->sub, LEFT, 0, 18, s->title[0] || s->sub[0], 0, PANEL_BLOCK_NONE },
-        { res_top, res_bot, LEFT, 0, 26, s->have_status && (res_top[0] || res_bot[0]), 0, PANEL_BLOCK_MONITOR },
+        { res_top, res_bot, LEFT, 0, 32, s->have_status && (res_top[0] || res_bot[0]), 0, PANEL_BLOCK_MONITOR },
     };
     int left_start = left, widths[sizeof blocks / sizeof *blocks], essential_reserve = 0;
     int min_taskbar = reserve > 0 ? (reserve < 16 * rw ? reserve : 16 * rw) : 0;

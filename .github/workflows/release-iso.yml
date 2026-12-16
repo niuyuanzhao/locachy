@@ -49,7 +49,7 @@ jobs:
             -e LOCACHY_APPS_COMMIT="$apps_commit" \
             -v "$GITHUB_WORKSPACE:/repo:ro" \
             -v /tmp/locachy-iso-out:/out \
-            archlinux:latest bash -euc '
+            quay.io/archlinux/archlinux:latest bash -euc '
               pacman-key --init
               pacman-key --populate archlinux
               # The image leaves out most locales (NoExtract); the installer
