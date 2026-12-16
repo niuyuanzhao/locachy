@@ -295,27 +295,35 @@ static void native_windows(void)
     assert(apps_window_open("bluetooth", "/usr/bin/sh", why, sizeof why) == -1);
     assert(apps_window_open("network", "", why, sizeof why) == 0);
     assert(apps_window_open("network", "eth0", why, sizeof why) == -1);
+    assert(apps_window_open("monitor", "", why, sizeof why) == 0);
+    assert(apps_window_open("monitor", "--help", why, sizeof why) == -1);
     assert(apps_window_open("term", "", why, sizeof why) == 0);
     assert(apps_window_open("term", "", why, sizeof why) == 0);
     assert(apps_window_open("term", "/bin/sh", why, sizeof why) == -1);
     tick_for(300);
     assert(apps_window_open("bluetooth", "", why, sizeof why) == 0);
     assert(apps_window_open("network", "", why, sizeof why) == 0);
+    assert(apps_window_open("monitor", "", why, sizeof why) == 0);
     lacks("window-bluetooth-2");
     lacks("window-network-2");
+    lacks("window-monitor-2");
     contains("window-bluetooth-1\trunning\t");
     contains("window-network-1\trunning\t");
+    contains("window-monitor-1\trunning\t");
     contains("window-term-1\trunning\t");
     contains("window-term-2\trunning\t");
     assert(strstr(text_of(ROOT "/runtime/window-bluetooth-1.env"), "args=/usr/bin/bluetui\n") &&
            strstr(text_of(ROOT "/runtime/window-bluetooth-1.env"), "title=Bluetooth\n"));
     assert(strstr(text_of(ROOT "/runtime/window-network-1.env"), "args=/usr/bin/nmtui\n") &&
            strstr(text_of(ROOT "/runtime/window-network-1.env"), "title=Network\n"));
+    assert(strstr(text_of(ROOT "/runtime/window-monitor-1.env"), "args=/usr/bin/btop\n") &&
+           strstr(text_of(ROOT "/runtime/window-monitor-1.env"), "title=System Monitor\n"));
     assert(strstr(text_of(ROOT "/runtime/window-term-1.env"), "args=/usr/local/lib/locachy/user-shell\n") &&
            strstr(text_of(ROOT "/runtime/window-term-1.env"), "title=Terminal\n"));
     assert(apps_action("stop", "window-mixer-1", why, sizeof why) == 0);
     assert(apps_action("stop", "window-bluetooth-1", why, sizeof why) == 0);
     assert(apps_action("stop", "window-network-1", why, sizeof why) == 0);
+    assert(apps_action("stop", "window-monitor-1", why, sizeof why) == 0);
     assert(apps_action("stop", "window-term-1", why, sizeof why) == 0);
     assert(apps_action("stop", "window-term-2", why, sizeof why) == 0);
     tick_for(800);

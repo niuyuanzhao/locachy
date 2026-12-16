@@ -229,9 +229,9 @@ $out/test-window --title "First: holds the focus" locachy-other >/dev/null 2>&1 
 for i in $(seq 50); do grep -q "^id" $f.1 2>/dev/null && break; sleep 0.1; done
 shot 0.5
 b1=$(python3 $out/box.py $out/shot-HEADLESS-1.ppm 182848); b2=$(python3 $out/box.py $out/shot-HEADLESS-2.ppm 182848)
-check "the server answers ($(head -2 $f.1 2>/dev/null | tr "\n" " "))" "grep -qx \"caps body,actions\" $f.1 && grep -q ^id $f.1"
-check "at the top right of the focused screen, 8 under the bar: 40 by 4 cells, 400x72 ($b1; second: $b2)" \
-    "[ \"$b1\" = \"400x72 at 872,35\" ] && [ \"$b2\" = none ]"
+check "the server answers ($(head -2 $f.1 2>/dev/null | tr "\n" " "))" "grep -qx \"caps body,body-markup,actions,persistence\" $f.1 && grep -q ^id $f.1"
+check "at the top right of the focused screen, 8 under the bar: compact 336-wide card ($b1; second: $b2)" \
+    "echo \"$b1\" | grep -Eq \"^334x[0-9]+ at 937,36\$\" && [ \"$b2\" = none ]"
 check "the container is marked in the window list ($(buttons))" "buttons | grep -q attn"
 id1=$(sed -n "s/^id //p" $f.1)
 for i in $(seq 40); do grep -q "^closed" $f.1 2>/dev/null && break; sleep 0.1; done
@@ -241,9 +241,10 @@ check "after 1.5 s it goes by itself (closed $id1 1)" \
 for i in $(seq 80); do grep -q "^id" $f.2 2>/dev/null && break; sleep 0.1; done
 id2=$(sed -n "s/^id //p" $f.2)
 shot 0.5
-check "the one that stays is shown ($(python3 $out/box.py $out/shot-HEADLESS-1.ppm 182848))" \
-    "[ \"\$(python3 $out/box.py $out/shot-HEADLESS-1.ppm 182848)\" = \"400x72 at 872,35\" ]"
-$out/test-click 1032 92 $L 2>>$out/client.log
+b2_stay=$(python3 $out/box.py $out/shot-HEADLESS-1.ppm 182848)
+check "the one that stays is shown ($b2_stay)" \
+    "echo \"$b2_stay\" | grep -Eq \"^334x[0-9]+ at 937,36\$\""
+$out/test-click 1040 60 $L 2>>$out/client.log
 sleep 0.5
 focused=$(python3 -c "
 import socket

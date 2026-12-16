@@ -38,6 +38,8 @@ libx11
 
 # The system at a glance (its logo: CachyOS's, from /etc/os-release)
 fastfetch
+# Live system resource monitor (top bar resource block, Home/launcher)
+btop
 # Drive health and hardware information (settings-hwinfo.inc): smartctl -j,
 # dmidecode, lspci, lsusb, sensors -j (CLI tools only; no background daemons)
 smartmontools

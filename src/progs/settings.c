@@ -255,6 +255,7 @@ static int current_language(void)
 }
 static char wallpaper_path[512]; /* rc.conf's wallpaper: the shared display's (swaybg) */
 static char cc_items_cfg[256];   /* rc.conf's control_center_items: visible Control Center controls */
+static int notes_dnd;
 static int volume_feedback = 1;  /* rc.conf's volume_feedback: the sound theme's audio-volume-change on volume changes */
 static char terminal_key[128], lock_key[128], home_key[256], search_key[128], tablet_key[128];
 static char internal_input_cfg[256];
@@ -1306,6 +1307,7 @@ static const struct rc_binding rc_bindings[] = {
     { .key = "apps_repo", .type = RC_STRING, .target = apps_repo, .size = sizeof apps_repo }, { .key = "apps_branch", .type = RC_STRING, .target = apps_branch, .size = sizeof apps_branch }, { .key = "boot_cmdline", .type = RC_STRING, .target = boot_cmdline, .size = sizeof boot_cmdline, .flags = RC_MACHINE }, { .key = "boot_kernel", .type = RC_STRING, .target = boot_kernel, .size = sizeof boot_kernel },
     { .key = "tor_front", .type = RC_STRING, .target = tor_front, .size = sizeof tor_front, .flags = RC_NETWORK }, { .key = "debug_link_interface", .type = RC_STRING, .target = link_dev, .size = sizeof link_dev }, { .key = "wallpaper", .type = RC_STRING, .target = wallpaper_path, .size = sizeof wallpaper_path },
     { .key = "control_center_items", .type = RC_STRING, .target = cc_items_cfg, .size = sizeof cc_items_cfg },
+    { .key = "notifications_dnd", .type = RC_INT, .target = &notes_dnd, .flags = RC_LOGICAL },
     { .key = "key_terminal", .type = RC_STRING, .target = terminal_key, .size = sizeof terminal_key }, { .key = "key_lock", .type = RC_STRING, .target = lock_key, .size = sizeof lock_key }, { .key = "key_home", .type = RC_STRING, .target = home_key, .size = sizeof home_key }, { .key = "key_search", .type = RC_STRING, .target = search_key, .size = sizeof search_key },
     { .key = "key_tablet", .type = RC_STRING, .target = tablet_key, .size = sizeof tablet_key }, { .key = "internal_input", .type = RC_STRING, .target = internal_input_cfg, .size = sizeof internal_input_cfg },
     { .key = "key_ime", .type = RC_STRING, .target = ime_keys[0], .size = sizeof ime_keys[0] }, { .key = "key_ime_cn", .type = RC_STRING, .target = ime_keys[1], .size = sizeof ime_keys[1] }, { .key = "key_ime_raw", .type = RC_STRING, .target = ime_keys[2], .size = sizeof ime_keys[2] }, { .key = "key_ime_width", .type = RC_STRING, .target = ime_keys[3], .size = sizeof ime_keys[3] },
@@ -2984,7 +2986,7 @@ enum setting_id {
     SR_TP_SENS, SR_TP_SPEED, SR_TP_PTS, SR_POINTER, SR_HIBERNATE, SR_LID_HOLDOFF, SR_BAT_CRITICAL,
     SR_TS, SR_TS_ENABLE, SR_TS_ACCOUNT, SR_CL, SR_CL_MODE, SR_CL_URL, SR_CL_STATUS,
     SR_TR, SR_TR_MODE, SR_TR_BRIDGES, SR_TR_STATUS, SR_BT, SR_BT_ENABLE, SR_BT_DEVICES, SR_NW, SR_MAC_DEFAULT,
-    SR_WP, SR_CONTROL_CENTER, SR_SCHEME, SR_ACCENT, SR_TK, SR_TZ, SR_NTP, SR_CLOCK, SR_DISPLAY_CARD, SR_EXTD_CARD,
+    SR_WP, SR_CONTROL_CENTER, SR_NOTES_DND, SR_SCHEME, SR_ACCENT, SR_TK, SR_TZ, SR_NTP, SR_CLOCK, SR_DISPLAY_CARD, SR_EXTD_CARD,
     SR_EXTD_TB_SHARED, SR_EXTD_PAIRED_ONLY, SR_PAIRED_DEVICES, SR_COMPUTE, SR_COMPUTE_TB, SR_COMPUTE_GPU,
     SR_COMPUTE_STORAGE, SR_COMPUTE_MANAGER, SR_COMPUTE_SSH, SR_WINMAINT_PKG, SR_WINMAINT_MODE, SR_WIN_REBOOT,
     SR_WINMAINT, SR_WIN_STATUS, SR_WIN_BOOT_ONCE, SR_WIN_HEAL, SR_WIN_VM, SR_WIN_DISK, SR_LINK,
@@ -6124,6 +6126,8 @@ static const struct setting_row setting_rows[] = {
       .hint = N_("Enter: choose a picture in the file manager   Delete: no wallpaper") },
     { .id = SR_CONTROL_CENTER, .section = SS_CC, .kind = SK_FORM_OPEN, .label = N_("Control center items"), .enter = edit_control_center_form,
       .hint = N_("Enter: choose which sliders, toggles and shortcuts appear in the Control Center.") },
+    { .id = SR_NOTES_DND, .section = SS_CC, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Do not disturb"), .flags = SF_BAR, .key = "notifications_dnd",
+      .target = &notes_dnd, .noptions = 2, .options = (const struct setting_option[]){ { .wire = "0", .notice = N_("Do not disturb is off: notification pop-ups are shown.") }, { .value = 1, .wire = "1", .notice = N_("Do not disturb is on: notification pop-ups are muted.") } } },
     /* TRANSLATORS: A is the A key; keep it. */
     { .id = SR_RULE, .section = SS_RULES, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_RULE, .empty_note = N_("None yet: A in an open-with chooser makes one."),
       .adjust_slot = cycle_rule },

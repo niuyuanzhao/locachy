@@ -55,7 +55,7 @@ struct status_fields {
     char time[16], date[24];           /* "03:18:51"        "Tue 2026-10-20" */
 };
 struct pollfd;
-#define BASE_STATUS_POLL_MAX 34
+#define BASE_STATUS_POLL_MAX 66
 int base_status_fields(struct status_fields *out);
 int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms);
 int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int check_status);
@@ -457,9 +457,9 @@ int panel_fonts_reload(void);
 int panel_containers(const char *name, unsigned long long *ram);
 void panel_containers_invalidate(void); /* the next panel_containers reads the cgroups again */
 /* The status blocks on the right the last panel_draw showed, pixels [x0, x1)
- * of its px, for a caller that opens their tool or settings on a click, and
- * LOCachy at the left (locachy-bar's launcher). The title, memory, CPU and
- * input method blocks have none. */
+ * of its px, for a caller that opens their tool or settings on a click, plus
+ * LOCachy and the resource monitor block at the left. The title and input
+ * method blocks have none. */
 enum panel_block {
     PANEL_BLOCK_NONE, PANEL_BLOCK_VOLUME, PANEL_BLOCK_BLUETOOTH, PANEL_BLOCK_NETWORK,
     PANEL_BLOCK_BATTERY, PANEL_BLOCK_TIME, PANEL_BLOCK_LOCACHY,
@@ -469,6 +469,8 @@ enum panel_block {
     PANEL_BLOCK_CLOSE,  /* tablet mode: close focused window or quit direct program */
     PANEL_BLOCK_CC,     /* Control Center enter/exit toggle button */
     PANEL_BLOCK_ROTATE, /* tablet mode: automatic rotation on / locked */
+    PANEL_BLOCK_MONITOR, /* live system resource monitor (CPU/temp/RAM/swap) */
+    PANEL_BLOCK_NOTES,   /* Notification Center trigger button */
 };
 /* The native program (session.h's catalog) and settings page a status block opens (native.c). */
 int base_native_for_block(enum panel_block id, const char **program, const char **page);

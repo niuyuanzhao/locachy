@@ -281,22 +281,44 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
     }
     panel_font_size(row, &rw, &rh);
     int y0 = (h - 2 * rh) / 2, right = w - rw, left = lx, blocked[2] = {0};
-    if (s->tablet_on || s->can_cc) {
+    if (s->tablet_on || s->can_cc || s->can_notes) {
         const struct panel_font *btnf = panel_font(h / 2, 1);
         if (!btnf) btnf = row;
         int bfw = rw, bfh = rh, by = inset > 1 ? inset : 1, bh_box = h - 2 * by;
         panel_font_size(btnf, &bfw, &bfh);
         int pad_b = bfw / 2 > 4 ? bfw / 2 : 4, nav_full = 0;
         uint32_t ctrl_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
+        uint32_t acc_bg = theme_argb(THEME_ACCENT, 0xFF46669Au);
+        uint32_t on_acc = theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu);
+        char notes_lbl[24];
+        if (s->notes_dnd && s->notes_unread > 0) {
+            /* TRANSLATORS: top bar button: Do Not Disturb with unread count; keep very short. */
+            snprintf(notes_lbl, sizeof notes_lbl, C_("panel", "DND %d"), s->notes_unread);
+        } else if (s->notes_dnd) {
+            /* TRANSLATORS: top bar button: Do Not Disturb; keep very short. */
+            snprintf(notes_lbl, sizeof notes_lbl, "%s", C_("panel", "DND"));
+        } else if (s->notes_unread > 0) {
+            /* TRANSLATORS: top bar button: Notification Center with unread count; keep very short. */
+            snprintf(notes_lbl, sizeof notes_lbl, C_("panel", "Notif %d"), s->notes_unread);
+        } else {
+            /* TRANSLATORS: top bar button: Notification Center; keep very short. */
+            snprintf(notes_lbl, sizeof notes_lbl, "%s", C_("panel", "Notif"));
+        }
+        uint32_t notes_fg = s->notes_open ? on_acc :
+                            s->notes_critical ? theme_argb(THEME_BG, 0xFF101820u) :
+                            s->notes_unread > 0 && !s->notes_dnd ? on_acc :
+                            s->notes_dnd ? fg : s->palette.dim;
+        uint32_t notes_bg = s->notes_open ? acc_bg :
+                            s->notes_critical ? theme_argb(THEME_WARNING, 0xFFFFD17Au) :
+                            s->notes_unread > 0 && !s->notes_dnd ? acc_bg : ctrl_bg;
         const struct { const char *label; int visible, at_right; enum panel_block id; uint32_t fg, bg; } btns[] = {
             /* TRANSLATORS: status bar button: return to Home; keep short. */
             { C_("nav", "Home"), s->tablet_on && s->can_home, 0, PANEL_BLOCK_HOME, fg, ctrl_bg },
             /* TRANSLATORS: status bar button: close focused window/program; keep short. */
             { _("Close"), s->tablet_on && s->can_close, 0, PANEL_BLOCK_CLOSE, fg, ctrl_bg },
             /* TRANSLATORS: top bar button: opens/closes Control Center; keep very short. */
-            { C_("panel", "Ctrl"), s->can_cc, 1, PANEL_BLOCK_CC,
-              s->cc_open ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : fg,
-              s->cc_open ? theme_argb(THEME_ACCENT, 0xFF46669Au) : ctrl_bg },
+            { C_("panel", "Ctrl"), s->can_cc, 1, PANEL_BLOCK_CC, s->cc_open ? on_acc : fg, s->cc_open ? acc_bg : ctrl_bg },
+            { notes_lbl, s->can_notes, 1, PANEL_BLOCK_NOTES, notes_fg, notes_bg },
         };
         for (size_t i = 0; i < sizeof btns / sizeof *btns; i++) {
             if (!btns[i].visible || bh_box <= 2 || (!btns[i].at_right && nav_full)) continue;
@@ -320,6 +342,12 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         if (left > lx && l->mid_x0 == lx) { left += gap > 4 ? gap / 4 : 2; l->mid_x0 = left; }
     }
     const struct status_fields *f = &s->status_fields;
+    char res_top[48] = "", res_bot[80] = "";
+    if (f->cpu[0] && f->temp[0]) snprintf(res_top, sizeof res_top, "%s %s", f->cpu, f->temp);
+    else base_copy_z(res_top, sizeof res_top, f->cpu[0] ? f->cpu : f->temp);
+    int show_swap = f->swap[0] && strncmp(f->swap, "Swap 0.0/", 9) != 0 && strcmp(f->swap, "Swap none") != 0;
+    if (f->memory[0] && show_swap) snprintf(res_bot, sizeof res_bot, "%s \xc2\xb7 %s", f->memory, f->swap);
+    else base_copy_z(res_bot, sizeof res_bot, f->memory[0] ? f->memory : show_swap ? f->swap : "");
     enum { RIGHT, LEFT };
     /* Placement order is also overflow priority: start at the right edge
      * with the clock, then fill the left from the logo towards the middle. */
@@ -338,9 +366,8 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         /* TRANSLATORS: status bar block in tablet mode: screen rotation, then auto or lock below it; keep short. */
         { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 6, 0, s->have_status && s->rotate_capable && s->can_cc, s->tablet_on, PANEL_BLOCK_ROTATE },
         { _("IME"), s->ime, RIGHT, 3, 0, s->ime[0], 0, PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
-        { s->title, s->sub, LEFT, 12, 0, 1, 0, PANEL_BLOCK_NONE },
-        { f->memory, f->swap, LEFT, 14, 0, s->have_status, 0, PANEL_BLOCK_NONE },
-        { f->cpu, f->temp, LEFT, 7, 0, s->have_status, 0, PANEL_BLOCK_NONE },
+        { s->title, s->sub, LEFT, 0, 18, s->title[0] || s->sub[0], 0, PANEL_BLOCK_NONE },
+        { res_top, res_bot, LEFT, 0, 26, s->have_status && (res_top[0] || res_bot[0]), 0, PANEL_BLOCK_MONITOR },
     };
     int left_start = left, widths[sizeof blocks / sizeof *blocks], essential_reserve = 0;
     int min_taskbar = reserve > 0 ? (reserve < 16 * rw ? reserve : 16 * rw) : 0;

@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-16 00:22+0000\n"
+"POT-Creation-Date: 2026-12-16 19:54+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -460,6 +460,10 @@ msgstr ""
 msgid "Network"
 msgstr ""
 
+#: base/native.c progs/search.c
+msgid "System Monitor"
+msgstr ""
+
 #: base/native.c progs/installer.c progs/settings.c
 msgid "Terminal"
 msgstr ""
@@ -483,6 +487,33 @@ msgstr ""
 #. TRANSLATORS: status bar: keep short.
 #: base/osk.c base/panel.c
 msgid "Kbd"
+msgstr ""
+
+#. TRANSLATORS: top bar button: Do Not Disturb with unread count; keep very short.
+#: base/panel.c
+#, c-format
+msgctxt "panel"
+msgid "DND %d"
+msgstr ""
+
+#. TRANSLATORS: top bar button: Do Not Disturb; keep very short.
+#. TRANSLATORS: Notification Center Do Not Disturb toggle; keep short.
+#: base/panel.c progs/bar.c
+msgctxt "panel"
+msgid "DND"
+msgstr ""
+
+#. TRANSLATORS: top bar button: Notification Center with unread count; keep very short.
+#: base/panel.c
+#, c-format
+msgctxt "panel"
+msgid "Notif %d"
+msgstr ""
+
+#. TRANSLATORS: top bar button: Notification Center; keep very short.
+#: base/panel.c
+msgctxt "panel"
+msgid "Notif"
 msgstr ""
 
 #. TRANSLATORS: status bar button: close focused window/program; keep short.
@@ -717,15 +748,10 @@ msgstr ""
 msgid "RAM %.1f/%.1fG"
 msgstr ""
 
-#. TRANSLATORS: status bar: keep short.
+#. TRANSLATORS: status bar: active swap usage; keep short.
 #: base/status.c
 #, c-format
-msgid "Swap %.1f/%.1fG"
-msgstr ""
-
-#. TRANSLATORS: status bar: keep short.
-#: base/status.c
-msgid "Swap none"
+msgid "Swap %.1fG"
 msgstr ""
 
 #. TRANSLATORS: status bar: keep short.
@@ -1919,14 +1945,6 @@ msgstr ""
 msgid "no container"
 msgstr ""
 
-#. TRANSLATORS: %s is RAM size (e.g. "320M"), %d is the number of frozen containers; keep short: bar field.
-#: progs/bar.c
-#, c-format
-msgid "RAM %s, %d frozen"
-msgid_plural "RAM %s, %d frozen"
-msgstr[0] ""
-msgstr[1] ""
-
 #. TRANSLATORS: two-row top bar empty taskbar hint; keep short.
 #: progs/bar.c
 msgid "No open windows"
@@ -2005,6 +2023,28 @@ msgstr ""
 
 #: progs/bar.c
 msgid "A: always use it"
+msgstr ""
+
+#: progs/bar.c progs/installer.c progs/settings.c
+msgid "System"
+msgstr ""
+
+#. TRANSLATORS: Notification Center header button; keep short.
+#: progs/bar.c
+msgid "Clear"
+msgstr ""
+
+#: progs/bar.c
+#, c-format
+msgid "Notifications (%d)"
+msgstr ""
+
+#: progs/bar.c
+msgid "Notifications"
+msgstr ""
+
+#: progs/bar.c
+msgid "No notifications."
 msgstr ""
 
 #. TRANSLATORS: Up, Down, Enter, F and Esc are keys; keep them.
@@ -7210,10 +7250,6 @@ msgstr ""
 
 #: progs/installer.c
 msgid "Software"
-msgstr ""
-
-#: progs/installer.c progs/settings.c
-msgid "System"
 msgstr ""
 
 #: progs/installer.c
@@ -17029,6 +17065,18 @@ msgstr ""
 msgid ""
 "Enter: choose which sliders, toggles and shortcuts appear in the Control "
 "Center."
+msgstr ""
+
+#: progs/settings.c
+msgid "Do not disturb"
+msgstr ""
+
+#: progs/settings.c
+msgid "Do not disturb is off: notification pop-ups are shown."
+msgstr ""
+
+#: progs/settings.c
+msgid "Do not disturb is on: notification pop-ups are muted."
 msgstr ""
 
 #. TRANSLATORS: A is the A key; keep it.

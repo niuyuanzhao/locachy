@@ -435,6 +435,7 @@ static const struct {
     { "mixer",     N_("Mixer"),     "audio volume sound pipewire", 1 },
     { "network",   N_("Network"),   "wifi ethernet vpn nmtui connection", 1 },
     { "bluetooth", N_("Bluetooth"), "bt wireless audio bluetui", 1 },
+    { "monitor",   N_("System Monitor"), "btop htop top cpu memory ram swap processes monitor", 1 },
 };
 
 

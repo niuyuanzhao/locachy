@@ -562,6 +562,8 @@ static void gestures(int on)
 #define X11_RECORD "/run/user/0/locachy-x11-display"
 #define XWAYLAND "/usr/bin/Xwayland"
 #define X11_WAIT 10
+#define BAR_SOCKET "/run/user/0/locachy-bar.sock"
+#define BAR_WAIT 4
 
 static pid_t bg_pid = -1;
 static char bg_path[512];
@@ -642,7 +644,7 @@ static int window_client(int argc, char **argv)
     if (argc < 1 || argc > 2 || !window_request_valid(program, target)) {
         fprintf(stderr, "usage: locachy-seat --window view|edit|archive [FILE] | files [FOLDER] | "
                         "settings [network|power|devices|date-time|hardware|control-center] | packages | firmware | "
-                        "mixer | bluetooth | network | term\n");
+                        "mixer | bluetooth | network | monitor | term\n");
         return 2;
     }
     int n = snprintf(request, sizeof request, target[0] ? "window %s %s" : "window %s", program, target);
@@ -879,7 +881,7 @@ int main(int argc, char **argv)
     }
 
     static const char *const labwc_files[] = {
-        "/run/user/0/locachy-0", "/run/user/0/locachy-control.sock", "/run/user/0/locachy-bar.sock",
+        "/run/user/0/locachy-0", "/run/user/0/locachy-control.sock", BAR_SOCKET,
         X11_RECORD, "/run/user/0/wayland-0", "/run/user/0/wayland-0.lock",
     };
     if (is_labwc) for (size_t i = 0; i < 4; i++) unlink(labwc_files[i]);
@@ -909,14 +911,17 @@ int main(int argc, char **argv)
             start_labwc_clients(ctl, &bar_pid, &control_pid);
             clients_started = 1;
         }
+        double elapsed = is_labwc && !display_ready_sent ? uptime() - display_started : 0;
         if (is_labwc && !display_ready_sent && ctl >= 0 &&
             access("/run/user/0/wayland-0", F_OK) == 0 &&
             access("/run/user/0/locachy-0", F_OK) == 0 &&
-            (access(X11_RECORD, F_OK) == 0 || access(XWAYLAND, X_OK) != 0 ||
-             uptime() - display_started > X11_WAIT)) {
+            (access(X11_RECORD, F_OK) == 0 || access(XWAYLAND, X_OK) != 0 || elapsed > X11_WAIT) &&
+            (bar_pid <= 0 || access(BAR_SOCKET, F_OK) == 0 || elapsed > BAR_WAIT)) {
             if (access(X11_RECORD, F_OK) != 0 && access(XWAYLAND, X_OK) == 0) {
                 say("seat: Xwayland did not start within %d s: X11 programs cannot open windows", X11_WAIT);
             }
+            if (bar_pid > 0 && access(BAR_SOCKET, F_OK) != 0)
+                say("seat: locachy-bar did not start within %d s: tray and notifications may be unavailable", BAR_WAIT);
             display_ready_sent = 1;
             control_send(ctl, "display-ready", 13, NULL, 0);
             wallpaper(); /* swaybg needs wayland-0: it does not wait for it */
@@ -926,7 +931,7 @@ int main(int argc, char **argv)
                 ready_fd = -1;
             }
         }
-        if (is_labwc && !display_ready_sent && uptime() - display_started > 15) {
+        if (is_labwc && !display_ready_sent && elapsed > 15) {
             say("seat: labwc startup timed out");
             kill(comp_pid, SIGTERM);
             break;
@@ -951,9 +956,9 @@ int main(int argc, char **argv)
         };
         int timeout = -1;
         if (is_labwc && !display_ready_sent) {
-            double elapsed = uptime() - display_started;
-            int x11_pending = elapsed < X11_WAIT && access(X11_RECORD, F_OK) != 0 && access(XWAYLAND, X_OK) == 0;
-            double left = (x11_pending ? X11_WAIT : 15) - elapsed;
+            int x11_pending = elapsed <= X11_WAIT && access(X11_RECORD, F_OK) != 0 && access(XWAYLAND, X_OK) == 0;
+            int bar_pending = elapsed <= BAR_WAIT && bar_pid > 0 && access(BAR_SOCKET, F_OK) != 0;
+            double left = (bar_pending ? BAR_WAIT : x11_pending ? X11_WAIT : 15) - elapsed;
             timeout = ready_fd < 0 ? 1000 : left > 0 ? (int)(left * 1000) + 10 : 10;
         }
         if (comp_fd < 0 && (timeout < 0 || timeout > 1000)) timeout = 1000;

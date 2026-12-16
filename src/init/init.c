@@ -209,7 +209,8 @@ static int zram_enabled = 1;            /* rc.conf zram: "1" (default) on, "0" o
 static int zram_active;                 /* 1 if /dev/zram0 swap is currently active */
 static int battery_critical = 5; /* percent: on battery at or below it, hibernate or power off (config) */
 static double battery_act_at = -1;   /* ms: the critical battery's action, unless power comes back */
-static double battery_check_at = -1; /* ms: look at batteries without a trip point again (fallback) */
+static int battery_notified;
+static double battery_check_at = -1; /* ms: retry the warning or check batteries without a trip point */
 static int shutdown_how = -1;        /* RB_POWER_OFF, RB_AUTOBOOT: asked for, waiting for a system job */
 static int restart_asked;            /* Ctrl+Alt+Del: a question on process 1's screen, Y or N */
 static int shutdown_shown;           /* the screens are process 1's */
@@ -4315,8 +4316,8 @@ static int battery_low(void)
 
 /* Look at the batteries: at boot, on a power_supply uevent, when the
  * fallback below is due. On battery at or below battery_critical, the action
- * is due BATTERY_ACTION_MS later, after the warning, as upower takes its
- * CriticalPowerAction (up_daemon_set_warning_level, take_action_timeout_cb);
+ * is due BATTERY_ACTION_MS after entering the critical state, as upower takes
+ * its CriticalPowerAction (up_daemon_set_warning_level, take_action_timeout_cb);
  * power coming back, or the charge rising above it again, calls it off.
  * Batteries without a trip point send no uevent as they empty (the ACPI
  * battery driver calls power_supply_changed only when the firmware notifies,
@@ -4329,7 +4330,7 @@ static void battery_check(void)
 {
     struct batteries b;
     battery_check_at = -1;
-    if (battery_critical <= 0) { battery_act_at = -1; return; }
+    if (battery_critical <= 0) { battery_act_at = -1; battery_notified = 0; return; }
     batteries_read(&b, 1);
     if (b.count == 0 || !b.discharging || b.percent > battery_critical) {
         if (battery_act_at >= 0) {
@@ -4337,22 +4338,33 @@ static void battery_check(void)
                 b.discharging ? "above battery_critical again" : "power is back");
         }
         battery_act_at = -1;
+        battery_notified = 0;
         if (b.count > 0 && b.discharging && b.no_trip) {
             double s = b.seconds > 0 ? b.seconds / 2 : (b.percent - battery_critical) * 30;
             battery_check_at = base_monotonic_ms() + (s > BATTERY_RECHECK_MIN_S ? s : BATTERY_RECHECK_MIN_S) * 1e3;
         }
         return;
     }
-    if (battery_act_at < 0) {
-        char text[160];
-        battery_act_at = base_monotonic_ms() + BATTERY_ACTION_MS;
-        snprintf(text, sizeof text, "%.0f %% left. Connect the charger, or the computer %s in %d s.", b.percent,
-                 resume_dev[0] ? "hibernates" : "powers off", BATTERY_ACTION_MS / 1000);
-        say("init: battery critical: %s", text);
-        if (base_notify(&(struct base_notification){ .bus = "/run/user/0/bus", .app = "Battery",
-                .summary = "Battery critically low", .body = text, .critical = 1,
-                .spawn = base_child_spawn, .unblock = &handled }, NULL) < 0 && errno != ENOENT)
-            say("init: battery notification: %s", strerror(errno));
+    int arm = battery_act_at < 0;
+    if (!arm && battery_notified) return;
+    char text[160];
+    double now = base_monotonic_ms();
+    if (arm) battery_act_at = now + BATTERY_ACTION_MS;
+    double left = battery_act_at - now;
+    snprintf(text, sizeof text, "%.0f %% left. Connect the charger, or the computer %s in %d s.", b.percent,
+             resume_dev[0] ? "hibernates" : "powers off", left > 0 ? (int)((left + 999) / 1000) : 0);
+    if (arm) say("init: battery critical: %s", text);
+    if (battery_notified) return;
+    if (base_notify(&(struct base_notification){ .bus = "/run/user/0/bus", .app = "Battery",
+            .summary = "Battery critically low", .body = text, .critical = 1,
+            .spawn = base_child_spawn, .unblock = &handled }, NULL) >= 0) {
+        battery_notified = 1;
+    } else if (errno == ENOENT) {
+        double retry = base_monotonic_ms() + 1000;
+        if (retry < battery_act_at) battery_check_at = retry;
+    } else {
+        say("init: battery notification: %s", strerror(errno));
+        battery_notified = 1;
     }
 }
 
@@ -4818,7 +4830,7 @@ static void lid_changed(int edge)
     sleep_finish(SLEEP_LID);
 }
 
-/* The critical-battery action, due BATTERY_ACTION_MS after the warning:
+/* The critical-battery action, due BATTERY_ACTION_MS into the critical state:
  * still on battery at or below battery_critical, hibernate (locked first: it
  * comes back as it went; a system job that runs goes on after the resume),
  * else, or if the image cannot be written, power off cleanly (shut_down;

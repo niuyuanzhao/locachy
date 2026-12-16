@@ -2106,6 +2106,8 @@ fi
         fi
         mkdir -p "$cbase/merged/tmp/.oldroot"
         cd "$cbase/merged"
+        # The host runtime will no longer be visible after pivot_root.
+        [ ! -S "$host_runtime/locachy-bar.sock" ] || tray_bar=1
         pivot_root . tmp/.oldroot
         cd /
         umount -l /tmp/.oldroot
@@ -2141,7 +2143,7 @@ fi
     [ -z "$sys_lang" ] || export LANG="$sys_lang" LANGUAGE="${sys_lang%%.*}:en_US"
     if command -v dbus-daemon >/dev/null && [ -r /usr/local/share/locachy/container-bus.conf ] &&
         setpriv --reuid="$uid" --regid="$gid" --clear-groups ${nnp:-} -- dbus-daemon \
-            --config-file=/usr/local/share/locachy/container-bus.conf --fork --nopidfile >/dev/null 2>&1; then
+            --config-file=/usr/local/share/locachy/container-bus.conf --fork --nopidfile >/dev/null; then
         export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/locachy-bus/bus"
         documents=/run/locachy-container-documents
         [ "$host" != 1 ] || documents=/usr/local/lib/locachy/container-documents
@@ -2150,7 +2152,13 @@ fi
             locachy_wait_dbus_name --session org.freedesktop.portal.Documents 15 0.01 ||
                 locachy_wait_dbus_name --session org.freedesktop.portal.Documents 17 0.05 || true
         fi
-        [ "$tray_bar" != 1 ] || locachy_wait_dbus_name --session org.kde.StatusNotifierWatcher 25 0.02 || true
+        [ "$host" != 1 ] || [ ! -S "$host_runtime/locachy-bar.sock" ] || tray_bar=1
+        if [ "$tray_bar" = 1 ]; then
+            locachy_wait_dbus_name --session org.freedesktop.Notifications 40 0.05 || true
+            locachy_wait_dbus_name --session org.kde.StatusNotifierWatcher 25 0.02 || true
+        fi
+    else
+        printf "locachy-app: failed to start container session bus\n" >&2
     fi
     exec "$app_init" "$@"
 ' bash "$cbase" "$want_net" "$shared_wayland" "$APP_INIT" "$READY_FD" "$RUNTIME_DIR" "$APP_RUNTIME/$name" \

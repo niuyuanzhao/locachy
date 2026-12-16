@@ -326,6 +326,26 @@ int main(void)
     assert(layout.mid_x1 - layout.mid_x0 >= 16 * rw);
     puts("PASS tablet mode shows Home/Close/Ctrl buttons and keeps Vol/Kbd/Rotate/Ctrl reachable with taskbar room on narrow portrait bars");
 
+    /* 8. Notification Center button (PANEL_BLOCK_NOTES) sits left of Ctrl and right of Time;
+     * compact resource block (PANEL_BLOCK_MONITOR) is clickable on the left. */
+    write_state("capable=\"0\"\ntablet=\"0\"\n");
+    panel_snapshot_take(&snap, "edge 1.3G", "0 frozen", "RAW", 0);
+    snap.can_cc = 1;
+    snap.can_notes = 1;
+    snap.notes_unread = 2;
+    panel_snapshot_draw(&snap, px, 1920, 36, 1920, 0, &layout);
+    int ni = find_block(&layout, PANEL_BLOCK_NOTES);
+    int mi = find_block(&layout, PANEL_BLOCK_MONITOR);
+    cci = find_block(&layout, PANEL_BLOCK_CC);
+    tmi = find_block(&layout, PANEL_BLOCK_TIME);
+    assert(ni >= 0 && mi >= 0 && cci >= 0 && tmi >= 0);
+    assert(layout.hits[tmi].x1 < layout.hits[ni].x0 && layout.hits[ni].x1 < layout.hits[cci].x0);
+    assert(layout.hits[mi].x1 <= layout.mid_x0);
+    struct panel_snapshot snap_dnd = snap;
+    snap_dnd.notes_dnd = 1;
+    assert(memcmp(&snap, &snap_dnd, sizeof snap) != 0);
+    puts("PASS top bar places PANEL_BLOCK_NOTES beside Ctrl and makes compact resource block clickable (PANEL_BLOCK_MONITOR)");
+
     unlink(tablet_state_path);
     unlink(rc_conf_path);
     return 0;

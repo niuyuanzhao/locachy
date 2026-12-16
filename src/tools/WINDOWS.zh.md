@@ -2,7 +2,7 @@
 
 [English](WINDOWS.md)
 
-view、edit、archive、packages、firmware、files、settings、混音器、bluetooth、network 和 term 除了从 home 在直连屏幕上运行，也可以在共享桌面上各自成为一个窗口。窗口是同一程序的受管理实例，不是另一份实现：进程 1 像管理容器一样启动、冻结、停止它；它从不持有屏幕租约或输入设备；窗口开着时，共享桌面保持运行。
+view、edit、archive、packages、firmware、files、settings、混音器、bluetooth、network、monitor 和 term 除了从 home 在直连屏幕上运行，也可以在共享桌面上各自成为一个窗口。窗口是同一程序的受管理实例，不是另一份实现：进程 1 像管理容器一样启动、冻结、停止它；它从不持有屏幕租约或输入设备；窗口开着时，共享桌面保持运行。
 
 ## 图形会话
 
@@ -12,7 +12,7 @@ view、edit、archive、packages、firmware、files、settings、混音器、blu
 
 ## 请求
 
-`locachy-seat --window PROGRAM [TARGET]` 请求一个窗口，`locachy-seat --open [--own-tor] CONTAINER` 请求进程 1 在共享桌面上启动或置顶容器。顶栏运行它们（其启动器镜像 home 的三个分组，蓝牙开启时点击蓝牙区直接打开 bluetui，音量区打开混音器，右侧其余状态区打开 settings 的对应页面）；共享桌面上的容器通过 bar 的 xdg-open 打开文件时也走这条路：文档与文本文件交给 view 或 edit 窗口，压缩包交给 archive 窗口，文件夹交给 files 窗口，不再切回 home。
+`locachy-seat --window PROGRAM [TARGET]` 请求一个窗口，`locachy-seat --open [--own-tor] CONTAINER` 请求进程 1 在共享桌面上启动或置顶容器。顶栏运行它们（其启动器镜像 home 的三个分组，左侧系统资源块点击直接打开 `btop`，蓝牙开启时点击蓝牙区直接打开 bluetui，音量区打开混音器，右侧通知按钮展开通知中心及勿扰开关，其余状态区打开 settings 的对应页面）；共享桌面上的容器通过 bar 的 xdg-open 打开文件时也走这条路：文档与文本文件交给 view 或 edit 窗口，压缩包交给 archive 窗口，文件夹交给 files 窗口，不再切回 home。
 
 | PROGRAM   | TARGET                                              | 运行的命令 |
 |-----------|-----------------------------------------------------|------------|
@@ -26,11 +26,12 @@ view、edit、archive、packages、firmware、files、settings、混音器、blu
 | mixer     | 无                                                  | `/usr/local/bin/mixer` |
 | bluetooth | 无                                                  | `/usr/local/bin/term /usr/bin/bluetui` |
 | network   | 无                                                  | `/usr/local/bin/term /usr/bin/nmtui` |
+| monitor   | 无                                                  | `/usr/local/bin/term /usr/bin/btop` |
 | term      | 无                                                  | `/usr/local/bin/term /usr/local/lib/locachy/user-shell` |
 
 终端以 UID 1000 打开用户 shell，不提供管理员 shell。设置的网络页还会在 settings 自己受管理的 cgroup 内启动 nmtui 子终端窗口，等待关闭期间仍响应窗口事件。
 
-启动器与 home 共用宿主程序分类，列出全部已登记程序，不再固定只列几个。Enter 或左键打开受支持的窗口；F 或右键经 home 打开其全屏入口。仅直连程序使用 home。重启、关机只打开 home 原有的确认框，不从启动器直接执行。这里的容器状态是 cgroup/ready marker 快照，并非 home 的完整进程 1 状态；容器按名称排序。RAM、swap、CPU 和温度是读数，不是按钮。
+启动器与 home 共用宿主程序分类，列出全部已登记程序，不再固定只列几个。Enter 或左键打开受支持的窗口；F 或右键经 home 打开其全屏入口。仅直连程序使用 home。重启、关机只打开 home 原有的确认框，不从启动器直接执行。这里的容器状态是 cgroup/ready marker 快照，并非 home 的完整进程 1 状态；容器按名称排序。左侧紧凑的系统资源块（CPU、温度、内存及非零交换）点击直接打开 `monitor`（`btop`，未安装时回退到设置中的硬件页）。勿扰模式（`rc.conf` 的 `notifications_dnd="0"`，可在设置 → 外观与应用 → 控制中心或通知中心顶部的勿扰按钮切换）会将普通通知直接收入通知中心历史而不弹浮窗，重要告警仍会弹出。
 
 直连屏幕上的全屏程序显示同一个顶栏，并以同样方式保持最新：网络、蓝牙、电源、平板模式和音量的变化在事件到达时立即显示，时钟、内存和 CPU 在程序占用屏幕期间每逢 5 秒整点重读；让出屏幕的程序不再读取。在那里，状态块打开与共享显示相同的程序，叠在当前程序之上（它们结束后回到原程序；在 home 中则并列打开），音量块按中键打开 mixer，LOCachy 块回到 home，启动器的条目都在 home 里。
 
@@ -48,7 +49,7 @@ view、edit、archive、packages、firmware、files、settings、混音器、blu
 
 窗口与容器一样等待共享桌面的 display-ready（开机后的第一个窗口），并计入共享桌面的状态：共享桌面会为窗口启动，且只要有窗口在运行就不会停止，即使没有容器在运行。
 
-settings、packages、firmware、混音器、bluetooth 和 network 各只有一个窗口：再次请求会把它调到前台，settings 的新页面以 `page NAME` 发给已开的窗口，而不是再开一份。view、edit、archive、files 和 term 每次请求开一个窗口（最多十六个窗口）。
+settings、packages、firmware、混音器、bluetooth、network 和 monitor 各只有一个窗口：再次请求会把它调到前台，settings 的新页面以 `page NAME` 发给已开的窗口，而不是再开一份。view、edit、archive、files 和 term 每次请求开一个窗口（最多十六个窗口）。
 
 关闭窗口（关闭按钮、Alt+F4）以 `K_CLOSE` 交给程序，程序走自己的退出路径：
 
@@ -58,7 +59,7 @@ settings、packages、firmware、混音器、bluetooth 和 network 各只有一�
 - archive 与 Ctrl+Q 一样退出；有进行中的解压/压缩任务时先确认是否取消。
 - settings、packages 和 firmware 与 Ctrl+Q 一样退出，即使它们的软件包、固件或启动镜像任务正在运行或排队：这些是系统任务（`locachy-jobs`，见 [JOBS.zh.md](JOBS.zh.md)），在窗口之外运行，窗口关闭后继续进行；home 列出它们，再次打开时会重新跟进。
 - mixer 与 Ctrl+Q 一样退出（如有进行中的声道测试或麦克风检测会先停止），详见 [AUDIO.zh.md](AUDIO.zh.md)。
-- bluetooth、network 和 term（`term`）像终端关闭时一样向其程序的进程组发送 SIGHUP（挂断），然后结束。
+- bluetooth、network、monitor 和 term（`term`）像终端关闭时一样向其程序的进程组发送 SIGHUP（挂断），然后结束。
 
 程序结束后，进程 1 结束它在 cgroup 中留下的一切（`cgroup.kill`）并忘掉它。home 像管理容器一样停止、冻结、恢复窗口：冻结经过剪贴板服务，后者与容器一样对 cgroup 设闸；停止会先解冻、保存剪贴板、向 cgroup 中的进程发 SIGTERM，最后 `cgroup.kill`。home 的停止仍是强制的；它不会波及窗口请求的系统任务，冻结窗口也不会冻结它们：这些任务在 locachy-jobs 下各自的 cgroup 中运行。files 是会清理的例外：复制中收到 SIGTERM 时，它先删除未完成的副本（见下文）。
 

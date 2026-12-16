@@ -101,19 +101,21 @@ static void ordered(int w, int h)
     int x0, x1, n = draw(w, h, &x0, &x1, hit);
     const enum panel_block right[] = { PANEL_BLOCK_VOLUME, PANEL_BLOCK_BLUETOOTH, PANEL_BLOCK_NETWORK,
                                        PANEL_BLOCK_BATTERY, PANEL_BLOCK_TIME };
-    assert(n == 6);
+    assert(n == 7);
     int previous = x1;
     for (size_t i = 0; i < sizeof right / sizeof *right; i++) {
         int k = find(hit, n, right[i]);
         assert(k >= 0 && hit[k].x0 < hit[k].x1 && hit[k].x0 >= previous && hit[k].x1 <= w);
         previous = hit[k].x1;
     }
-    /* LOCachy, from the left edge; the title, memory and CPU blocks after it
-     * are readouts only and have no click area. */
+    /* LOCachy at the left edge, and the compact resource block (PANEL_BLOCK_MONITOR)
+     * between it and mid_x0; the title and input method blocks have no click area. */
     int logo = find(hit, n, PANEL_BLOCK_LOCACHY);
+    int mon = find(hit, n, PANEL_BLOCK_MONITOR);
     assert(logo >= 0 && hit[logo].x0 == 0 && hit[logo].x1 > 0 && hit[logo].x1 < x0);
+    assert(mon >= 0 && hit[mon].x0 >= hit[logo].x1 && hit[mon].x1 <= x0);
     for (int i = 0; i < n; i++) {
-        if (i != logo) assert(hit[i].x0 >= x1);
+        if (i != logo && i != mon) assert(hit[i].x0 >= x1);
         assert(!(hit[i].x0 <= x1 && x1 < hit[i].x1));
     }
 }
@@ -138,23 +140,23 @@ int main(void)
         for (size_t i = 0; i < sizeof titles / sizeof *titles; i++) {
             n = draw_title(w, h, titles[i], &x0, &x1, hit);
             logo = find(hit, n, PANEL_BLOCK_LOCACHY);
-            assert(n == 6 && logo >= 0 && hit[logo].x0 == 0 && hit[logo].x1 == end);
+            assert(n == 7 && logo >= 0 && hit[logo].x0 == 0 && hit[logo].x1 == end);
         }
     }
     puts("PASS LOCachy's launcher area stays separate from view, settings and mixer titles at scale 1 and 1.5");
     with_bluetooth = 0;
     int n = draw(1920, 36, &x0, &x1, hit);
-    assert(n == 5 && find(hit, n, PANEL_BLOCK_BLUETOOTH) < 0);
+    assert(n == 6 && find(hit, n, PANEL_BLOCK_BLUETOOTH) < 0);
     with_bluetooth = 1;
     puts("PASS no Bluetooth block, no Bluetooth area");
 
     n = draw(420, 36, &x0, &x1, hit);
-    assert(n > 0 && n < 6 && find(hit, n, PANEL_BLOCK_TIME) >= 0 && find(hit, n, PANEL_BLOCK_LOCACHY) >= 0);
+    assert(n > 0 && n < 7 && find(hit, n, PANEL_BLOCK_TIME) >= 0 && find(hit, n, PANEL_BLOCK_LOCACHY) >= 0);
     for (int i = 0; i < n; i++) {
         assert(hit[i].x0 >= 0 && hit[i].x1 <= 420 && hit[i].x0 < hit[i].x1);
     }
     n = draw(1920, 36, &x0, &x1, hit);
-    assert(n == 6);
+    assert(n == 7);
     puts("PASS a narrow bar has areas only for the blocks it draws, and the next draw replaces them");
 
     struct panel_snapshot snapshot;
@@ -168,7 +170,8 @@ int main(void)
     panel_snapshot_draw(&snapshot, px, 1920, 36, 1920, 0, &wide);
     panel_snapshot_draw(&snapshot, px, 420, 36, 420, 0, &narrow);
     assert(fields_calls == before + 1 && compact_calls == 0 && strcmp(snapshot.title, "home") == 0);
-    assert(wide.nhits == 6 && find(wide.hits, wide.nhits, PANEL_BLOCK_BLUETOOTH) >= 0);
+    assert(wide.nhits == 7 && find(wide.hits, wide.nhits, PANEL_BLOCK_BLUETOOTH) >= 0 &&
+           find(wide.hits, wide.nhits, PANEL_BLOCK_MONITOR) >= 0);
     assert(narrow.nhits < wide.nhits && find(narrow.hits, narrow.nhits, PANEL_BLOCK_TIME) >= 0);
     assert(wide.mid_x1 > narrow.mid_x1);
     panel_snapshot_take(&snapshot, NULL, NULL, NULL, 1);

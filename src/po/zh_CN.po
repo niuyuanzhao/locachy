@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-15 22:33+0000\n"
+"POT-Creation-Date: 2026-12-16 19:54+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -455,6 +455,10 @@ msgstr "固件版本"
 msgid "Network"
 msgstr "网络"
 
+#: base/native.c progs/search.c
+msgid "System Monitor"
+msgstr "系统监视器"
+
 #: base/native.c progs/installer.c progs/settings.c
 msgid "Terminal"
 msgstr "终端"
@@ -479,6 +483,33 @@ msgstr "浮动"
 #: base/osk.c base/panel.c
 msgid "Kbd"
 msgstr "键盘"
+
+#. TRANSLATORS: top bar button: Do Not Disturb with unread count; keep very short.
+#: base/panel.c
+#, c-format
+msgctxt "panel"
+msgid "DND %d"
+msgstr "勿扰 %d"
+
+#. TRANSLATORS: top bar button: Do Not Disturb; keep very short.
+#. TRANSLATORS: Notification Center Do Not Disturb toggle; keep short.
+#: base/panel.c progs/bar.c
+msgctxt "panel"
+msgid "DND"
+msgstr "勿扰"
+
+#. TRANSLATORS: top bar button: Notification Center with unread count; keep very short.
+#: base/panel.c
+#, c-format
+msgctxt "panel"
+msgid "Notif %d"
+msgstr "通知 %d"
+
+#. TRANSLATORS: top bar button: Notification Center; keep very short.
+#: base/panel.c
+msgctxt "panel"
+msgid "Notif"
+msgstr "通知"
 
 #. TRANSLATORS: status bar button: close focused window/program; keep short.
 #: base/panel.c progs/bar.c progs/edit-actions.inc progs/edit-documents.inc
@@ -711,16 +742,11 @@ msgstr "麦克风 静音"
 msgid "RAM %.1f/%.1fG"
 msgstr "内存 %.1f/%.1fG"
 
-#. TRANSLATORS: status bar: keep short.
+#. TRANSLATORS: status bar: active swap usage; keep short.
 #: base/status.c
 #, c-format
-msgid "Swap %.1f/%.1fG"
-msgstr "交换 %.1f/%.1fG"
-
-#. TRANSLATORS: status bar: keep short.
-#: base/status.c
-msgid "Swap none"
-msgstr "无交换"
+msgid "Swap %.1fG"
+msgstr "交换 %.1fG"
 
 #. TRANSLATORS: status bar: keep short.
 #: base/status.c
@@ -1918,13 +1944,6 @@ msgstr "切换"
 msgid "no container"
 msgstr "无容器"
 
-#. TRANSLATORS: %s is RAM size (e.g. "320M"), %d is the number of frozen containers; keep short: bar field.
-#: progs/bar.c
-#, c-format
-msgid "RAM %s, %d frozen"
-msgid_plural "RAM %s, %d frozen"
-msgstr[0] "内存 %s，%d 已冻结"
-
 #. TRANSLATORS: two-row top bar empty taskbar hint; keep short.
 #: progs/bar.c
 msgid "No open windows"
@@ -2004,6 +2023,28 @@ msgstr "Enter: 打开"
 #: progs/bar.c
 msgid "A: always use it"
 msgstr "A: 始终使用此项"
+
+#: progs/bar.c progs/installer.c progs/settings.c
+msgid "System"
+msgstr "系统"
+
+#. TRANSLATORS: Notification Center header button; keep short.
+#: progs/bar.c
+msgid "Clear"
+msgstr "清空"
+
+#: progs/bar.c
+#, c-format
+msgid "Notifications (%d)"
+msgstr "通知 (%d)"
+
+#: progs/bar.c
+msgid "Notifications"
+msgstr "通知"
+
+#: progs/bar.c
+msgid "No notifications."
+msgstr "暂无通知。"
 
 #. TRANSLATORS: Up, Down, Enter, F and Esc are keys; keep them.
 #: progs/bar.c
@@ -7264,10 +7305,6 @@ msgstr "地区"
 #: progs/installer.c
 msgid "Software"
 msgstr "软件"
-
-#: progs/installer.c progs/settings.c
-msgid "System"
-msgstr "系统"
 
 #: progs/installer.c
 msgid "User"
@@ -17129,6 +17166,18 @@ msgid ""
 "Center."
 msgstr "Enter：选择在控制中心显示的滑块、开关与快捷入口。"
 
+#: progs/settings.c
+msgid "Do not disturb"
+msgstr "勿扰模式"
+
+#: progs/settings.c
+msgid "Do not disturb is off: notification pop-ups are shown."
+msgstr "勿扰模式已关闭：将弹出通知。"
+
+#: progs/settings.c
+msgid "Do not disturb is on: notification pop-ups are muted."
+msgstr "勿扰模式已开启：通知弹窗已静音。"
+
 #. TRANSLATORS: A is the A key; keep it.
 #: progs/settings.c
 msgid "None yet: A in an open-with chooser makes one."
@@ -20517,6 +20566,14 @@ msgstr "正在查找批注..."
 #: progs/view.c
 msgid "No annotations"
 msgstr "无批注"
+
+#~ msgid "Swap none"
+#~ msgstr "无交换"
+
+#, c-format
+#~ msgid "RAM %s, %d frozen"
+#~ msgid_plural "RAM %s, %d frozen"
+#~ msgstr[0] "内存 %s，%d 已冻结"
 
 #, c-format
 #~ msgid "Find: %.*s"

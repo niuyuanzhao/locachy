@@ -178,10 +178,10 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer, uin
 {
     struct wl_layer_output *o = data;
     zwlr_layer_surface_v1_ack_configure(layer, serial);
-    /* A zero component means the client can choose that dimension. Use
-     * the requested or previous size if there is one. */
-    if (!w) w = o->w ? o->w : o->requested_w ? o->requested_w : o->fallback_width;
-    if (!h) h = o->h ? o->h : o->requested_h;
+    /* A zero component means the client can choose that dimension. Prefer the
+     * explicit requested size over the previous size so resizes are not clipped. */
+    if (!w) w = o->requested_w ? o->requested_w : o->w ? o->w : o->fallback_width;
+    if (!h) h = o->requested_h ? o->requested_h : o->h;
     o->dirty = 1;
     if (!w || !h || w > INT_MAX || h > INT_MAX) {
         o->configured = 0;

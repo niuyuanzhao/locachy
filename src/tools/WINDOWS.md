@@ -2,7 +2,7 @@
 
 [中文](WINDOWS.zh.md)
 
-view, edit, archive, packages, firmware, files, settings, mixer, bluetooth, network and term can be windows of
+view, edit, archive, packages, firmware, files, settings, mixer, bluetooth, network, monitor and term can be windows of
 their own on the shared display, besides running on the direct screens from
 home. A window is a managed instance of the same program, not a copy of it:
 process 1 starts, freezes and stops it like a container, it never holds a
@@ -26,8 +26,8 @@ return to Home. `Super+Esc` still takes you to Home.
 `locachy-seat --window PROGRAM [TARGET]` asks for one, and `locachy-seat --open
 [--own-tor] CONTAINER` asks process 1 to open or raise a container on the
 shared display. The top bar runs them (its launcher mirrors home's sections,
-its Bluetooth block opens bluetui when the service is on, its volume block the
-mixer, and its other right-hand status blocks open settings at a page), and so
+its resource block opens the live system monitor `btop`, its Bluetooth block opens bluetui when the service is on, its volume block the
+mixer, its `Notif` button toggles the Notification Center with history and Do Not Disturb, and its other right-hand status blocks open settings at a page), and so
 does the bar's xdg-open for a container on the shared display: document and text
 files open in view or edit windows, archives in an archive window, and folders in
 a files window, instead of switching to home.
@@ -44,6 +44,7 @@ a files window, instead of switching to home.
 | mixer     | none                                                | `/usr/local/bin/mixer` |
 | bluetooth | none                                                | `/usr/local/bin/term /usr/bin/bluetui` |
 | network   | none                                                | `/usr/local/bin/term /usr/bin/nmtui` |
+| monitor   | none                                                | `/usr/local/bin/term /usr/bin/btop` |
 | term      | none                                                | `/usr/local/bin/term /usr/local/lib/locachy/user-shell` |
 
 The terminal opens the configured user shell as UID 1000, not an administration
@@ -56,7 +57,12 @@ F or right-click opens its full-screen entry through home. Direct-only programs
 use home. Reboot and power off open home's existing confirmation prompt; they
 never execute directly from the launcher. Container state here is a cgroup/ready
 marker snapshot, not home's complete process-1 state, and containers are sorted
-by name. RAM, swap, CPU and temperature blocks are readings, not buttons.
+by name. The compact CPU/temperature/memory block opens `monitor` (`btop`, or
+Settings → Hardware if `btop` is not installed). Do Not Disturb
+(`notifications_dnd="0"` in `rc.conf`, Settings → Appearance & Apps → Control
+Center, or the Notification Center's `DND` button) keeps non-critical
+notifications in history without popping them up while still showing critical
+alerts.
 
 Full-screen programs on the direct screens show the same top bar and keep it
 current the same way: network, Bluetooth, power supply, tablet mode and volume
@@ -97,7 +103,7 @@ A window waits for the shared display's display-ready, as a container does
 display starts for it and is not stopped while a window runs, even when no
 container does.
 
-settings, packages, firmware, the mixer, bluetooth and network have one window each: another
+settings, packages, firmware, the mixer, bluetooth, network and monitor have one window each: another
 request raises it, and a settings page goes to the open window as `page NAME`
 instead of a second copy. view, edit, archive, files and term open a window per request (at
 most sixteen windows).
@@ -118,7 +124,7 @@ Closing the window (its close button, Alt+F4) reaches the program as
   [JOBS.md](JOBS.md)), run apart from the window, which go on without it;
   home lists them, and the programs follow them again when reopened.
 - mixer leaves as Ctrl+Q does (stopping any active speaker test or microphone check first); see [AUDIO.md](AUDIO.md).
-- bluetooth, network and term (`term`) hang up their program's process group (SIGHUP), as a
+- bluetooth, network, monitor and term (`term`) hang up their program's process group (SIGHUP), as a
   terminal does when it closes, and end.
 
 When the program has ended, process 1 ends whatever it left in its cgroup

@@ -198,9 +198,11 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
 #undef rc_read
 #include "../base/monitor-layout.c"
 
+static int rc_file_fixture; /* Route rc.conf reads and writes to the fixture file. */
+
 /* Read and resolve exactly the production palette; redirect publication to a
  * double rather than touching /run. */
-static int theme_fixture, desktop_applies, portal_publishes, fail_desktop_theme, fail_portal_theme;
+static int desktop_applies, portal_publishes, fail_desktop_theme, fail_portal_theme;
 static int fixture_theme_transaction(const char *, conf_transform, void *);
 static int fixture_theme_mkdir(const char *, mode_t);
 #define conf_transaction fixture_theme_transaction
@@ -757,7 +759,7 @@ static int network_set(const char *tor, const char *clash, char *why, size_t siz
 }
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
-    if (theme_fixture) {
+    if (rc_file_fixture) {
         char path[1400];
         snprintf(path, sizeof path, "%s/rc.conf", root);
         return conf_read(path, fn, arg);
@@ -915,7 +917,7 @@ int rc_set(const char *name, const char *value)
     if (!allow_rc) abort();
     event('R');
     if (fail_rc) return -1;
-    if (theme_fixture) {
+    if (rc_file_fixture) {
         char path[1400];
         snprintf(path, sizeof path, "%s/rc.conf", root);
         if (conf_set(path, name, value) < 0) return -1;
@@ -931,7 +933,7 @@ int rc_update(const struct conf_change *changes, size_t count)
     event('R');
     if (fail_rc) return -1;
     for (size_t i = 0; i < count; i++) {
-        if (theme_fixture) {
+        if (rc_file_fixture) {
             char path[1400];
             snprintf(path, sizeof path, "%s/rc.conf", root);
             if (conf_set(path, changes[i].name, changes[i].value) < 0) return -1;
@@ -3706,7 +3708,7 @@ static void test_colors(void)
     char saved[512];
     int page_before = settings_page;
     int bar_before = bar_hups, labwc_before = labwc_hups, pid1_before = hups;
-    settings_page = theme_fixture = 1;
+    settings_page = rc_file_fixture = 1;
     rc_log[0] = '\0';
     file_text("rc.conf", kept);
     rc_read(on_rc, NULL);
@@ -3809,7 +3811,7 @@ static void test_colors(void)
     fail_portal_theme = 0;
     assert(theme_apply(0) == 0 && labwc_hups == labwc_before + 4);
 
-    theme_fixture = 0;
+    rc_file_fixture = 0;
     theme_reload();
     settings_page = page_before;
     puts("PASS Appearance colors: keyboard and pointer selection, named swatches, independent scheme and accent, "
@@ -4416,6 +4418,30 @@ static void test_tablet_mode(void)
     assert(strstr(line, "none"));
     assert(open_page("control-center") && category == CAT_APPEARANCE && in_page && selected == SR_CONTROL_CENTER);
     on_rc("control_center_items", "", NULL);
+
+    /* 10. Do not disturb sits after Control Center items and reloads only the bar on save. */
+    assert(setting_category(SR_NOTES_DND) == CAT_APPEARANCE && setting_spec(SR_NOTES_DND)->section == SS_CC);
+    assert(setting_dispatch(K_DOWN) && selected == SR_NOTES_DND && !notes_dnd);
+    item_text(SR_NOTES_DND, line, sizeof line);
+    assert(strstr(line, "Do not disturb") && strstr(line, "[OFF]"));
+    char dnd_value[8];
+    rc_file_fixture = 1;
+    bar_before = bar_hups;
+    hups_before = hups;
+    assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT));
+    assert(notes_dnd && rc_get("notifications_dnd", dnd_value, sizeof dnd_value) && !strcmp(dnd_value, "1") &&
+           bar_hups == bar_before + 1 && hups == hups_before);
+    on_rc("notifications_dnd", NULL, NULL);
+    assert(!notes_dnd && rc_read(on_rc, NULL) >= 0 && notes_dnd);
+    fail_rc = 1;
+    assert(setting_dispatch(K_LEFT));
+    fail_rc = 0;
+    assert(notes_dnd && bar_hups == bar_before + 1 && strstr(notice, "Cannot write"));
+    assert(setting_dispatch(K_LEFT) && setting_dispatch('\n'));
+    assert(!notes_dnd && rc_get("notifications_dnd", dnd_value, sizeof dnd_value) && !strcmp(dnd_value, "0") &&
+           bar_hups == bar_before + 2 && hups == hups_before);
+    rc_file_fixture = 0;
+    puts("PASS Do not disturb: Control Center placement, rc.conf writes, and bar reload only after a successful save");
 
     /* Reset tablet state file so later checks see default. */
     file_text("tablet-state", "capable=\"0\"\ntablet=\"0\"\n");

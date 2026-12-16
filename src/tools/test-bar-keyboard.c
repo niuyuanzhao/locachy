@@ -716,10 +716,10 @@ static void launcher_keys(void)
         fake_bar.nbuttons = 1;
         fake_bar.buttons[0] = (struct bar_button){ .step = 1, .x0 = 1000, .x1 = 1080, .y0 = 27, .y1 = 54 };
         bar_tablet_on = 1;
-        int h_two = quick_max_height(fake_bar.output, 120, 720);
-        int h_two_scaled = quick_max_height(fake_bar.output, 180, 720);
+        int h_two = right_panel_max_h(fake_bar.output, 120, 720, quick_ovl.margin);
+        int h_two_scaled = right_panel_max_h(fake_bar.output, 180, 720, quick_ovl.margin);
         bar_tablet_on = 0;
-        int h_one = quick_max_height(fake_bar.output, 120, 720);
+        int h_one = right_panel_max_h(fake_bar.output, 120, 720, quick_ovl.margin);
         assert(h_one == 720 - (int)bar_height(120) - 2 * quick_ovl.margin);
         assert(h_two == 720 - 2 * (int)bar_height(120) - 2 * quick_ovl.margin);
         assert(h_two < h_one);
@@ -1062,6 +1062,7 @@ static int exec_child(char **argv)
                 report("lent kbds=%d", nkbds);
             } else if (!strncmp(line, "busy ", 5)) {
                 nnotes = atoi(line + 5);
+                if (nnotes > 0) notes[0].popup = 1;
                 report("busy %d", nnotes);
             } else {
                 return 0;

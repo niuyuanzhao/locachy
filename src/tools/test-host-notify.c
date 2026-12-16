@@ -117,11 +117,12 @@ int main(void)
     GVariant *result = call(client, "GetCapabilities", NULL, G_VARIANT_TYPE("(as)"));
     gchar **caps = NULL;
     g_variant_get(result, "(^as)", &caps);
-    assert(g_strv_length(caps) == 2 && strcmp(caps[0], "body") == 0 && strcmp(caps[1], "actions") == 0);
+    assert(g_strv_length(caps) == 4 && strcmp(caps[0], "body") == 0 && strcmp(caps[1], "body-markup") == 0 &&
+           strcmp(caps[2], "actions") == 0 && strcmp(caps[3], "persistence") == 0);
     g_strfreev(caps);
     g_variant_unref(result);
     unsigned int id = notify(client, 0, 0, 1, "Authentication required");
-    assert(id && nnotes == 1 && !notes[0].container[0] && notes[0].has_default);
+    assert(id && nnotes == 1 && notes_stats(NULL, NULL) == 1 && !notes[0].container[0] && notes[0].has_default);
     assert(strcmp(notes[0].summary, "Authentication required") == 0);
     puts("PASS host notification uses the standard session-bus interface with no container identity");
 
@@ -129,8 +130,11 @@ int main(void)
     assert(strcmp(notes[0].summary, "Still requires authentication") == 0);
     puts("PASS standard replaces_id updates the host notification instead of adding a popup");
 
-    notes_ovl.ch = 18;
-    notes_click(1, BTN_LEFT);
+    popup_hits.count = 0;
+    popup_hits.hover = -1;
+    note_hit_add(&popup_hits, 0, 0, 320, 64, NOTE_HIT_CARD, 0, 0);
+    notes_ovl.scale120 = 120;
+    notes_pointer(&notes_ovl, OVERLAY_TAP, 10, 10, BTN_LEFT);
     for (int i = 0; (!closed_id || !action_id) && i < 2000; i++) pump();
     assert(nnotes == 0 && closed_id == id && closed_reason == 2 && action_id == id && strcmp(action_name, "default") == 0);
     assert(!again.pending && !again.watch[0]);
@@ -144,34 +148,76 @@ int main(void)
     assert(!nnotes && closed_id == id && closed_reason == 3 && !action_id);
     puts("PASS recovery can close the standard host notification");
 
+    /* Pause semantics across inactive->active transition, and history retention on expiry. */
     closed_id = closed_reason = 0;
-    id = notify(client, 0, 1, 0, "Short notification");
-    notes[0].shown_at = uptime() - 1;
+    id = notify(client, 0, 100, 0, "Short notification");
+    notes[0].shown_at = uptime() - 1.0;
     notes_tick();
-    assert(nnotes == 1); /* elapsed time is paused while home is visible */
-    notes[0].shown_at = uptime() - 1;
+    assert(notes_stats(NULL, NULL) == 1 && nnotes == 1); /* paused while home is visible */
     active = 1;
-    notes_tick();
+    notes_tick(); /* first tick after returning from Home must NOT charge inactive elapsed time */
+    assert(notes_stats(NULL, NULL) == 1 && nnotes == 1);
+    notes[0].shown_at = uptime() - 1.0;
+    notes_tick(); /* now active time elapsed: popup expires into Notification Center history */
     active = 0;
+    notes_tick();
     for (int i = 0; !closed_id && i < 2000; i++) pump();
-    assert(nnotes == 0 && closed_id == id && closed_reason == 1);
-    puts("PASS host notification expiry retains the shared display pause semantics");
+    assert(notes_stats(NULL, NULL) == 0 && nnotes == 1 && !notes[0].popup && closed_id == id && closed_reason == 1);
+    puts("PASS host notification expiry pauses across resume and retains history in Notification Center");
+
+    /* Markup sanitizer preserves non-HTML angle brackets and strips real notification tags. */
+    char clean[128];
+    note_plain_body(clean, sizeof clean, "<b>Hi</b> <Alice> a < b &amp; c > d<br/>line2");
+    assert(strcmp(clean, "Hi <Alice> a < b & c > d\nline2") == 0);
+    puts("PASS markup sanitizer strips notification tags while keeping plain angle-bracket text");
+
+    /* Do Not Disturb suppresses normal popups while retaining history, and still shows critical. */
+    notes_dnd = 1;
+    unsigned int dnd_id = notify(client, 0, 5000, 0, "Muted normal");
+    assert(dnd_id && notes_stats(NULL, NULL) == 0 && notes[0].id == dnd_id && notes[0].unread);
+    GVariantBuilder chints;
+    g_variant_builder_init(&chints, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&chints, "{sv}", "urgency", g_variant_new_byte(2));
+    const gchar *act_pair[] = { "reply", "Reply", "default", "Open", NULL };
+    GVariant *cres = call(client, "Notify", g_variant_new("(susss^asa{sv}i)", "Battery", 0u, "",
+        "Critical alert", "Plug in now", act_pair, &chints, 5000), G_VARIANT_TYPE("(u)"));
+    unsigned int crit_id = 0;
+    g_variant_get(cres, "(u)", &crit_id);
+    g_variant_unref(cres);
+    assert(crit_id && notes_stats(NULL, NULL) == 1 && notes[0].id == crit_id && notes[0].urgency == 2);
+    assert(notes[0].nactions == 1 && strcmp(notes[0].actions[0].key, "reply") == 0 && strcmp(notes[0].actions[0].label, "Reply") == 0);
+    notes_dnd = 0;
+    /* Bursting 3 finite popups must NOT demote/evict the critical popup. */
+    for (int k = 0; k < 3; k++) assert(notify(client, 0, 5000, 0, "Burst finite"));
+    int crit_still_popup = 0;
+    for (int k = 0; k < nnotes; k++) if (notes[k].id == crit_id && notes[k].popup) crit_still_popup = 1;
+    assert(notes_stats(NULL, NULL) == NOTES && crit_still_popup);
+    /* Clear All from Notification Center clears history and live popups. */
+    center_hits.count = 0;
+    center_hits.hover = -1;
+    note_hit_add(&center_hits, 0, 0, 80, 24, NOTE_HIT_CLEAR, -1, 0);
+    notes_center_ovl.scale120 = 120;
+    notes_pointer(&notes_center_ovl, OVERLAY_TAP, 10, 10, BTN_LEFT);
+    assert(nnotes == 0 && notes_stats(NULL, NULL) == 0);
+    puts("PASS DND, critical non-eviction, named actions, and Notification Center Clear All work");
 
     id = notify(client, 0, 0, 0, "Before reconnect");
-    assert(id && nnotes == 1);
+    assert(id && nnotes == 1 && notes_stats(NULL, NULL) == 1);
     g_dbus_connection_close_sync(host_notes.conn, NULL, NULL);
     for (int i = 0; host_notes.conn && i < 2000; i++) pump();
-    assert(!host_notes.conn && !nnotes && !host_notes.notes_own && !host_notes.notes_object);
+    assert(!host_notes.conn && notes_stats(NULL, NULL) == 0 && !host_notes.notes_own && !host_notes.notes_object);
+    assert(nnotes == 1 && !notes[0].live);
     host_notes.retry_at = 0;
     host_notes_tick();
     for (int i = 0; !host_notes.notes_own && i < 4000; i++) pump();
     assert(host_notes.conn && host_notes.notes_own);
     for (int i = 0; i < 50; i++) pump();
     id = notify(client, 0, 0, 0, "After reconnect");
-    assert(id && nnotes == 1);
-    puts("PASS a closed host bus connection removes stale notes and reconnects");
+    assert(id && notes_stats(NULL, NULL) == 1);
+    puts("PASS a closed host bus connection clears live popups, keeps history non-live, and reconnects");
 
     notes_drop(&host_notes);
+    nnotes = 0;
     g_object_unref(host_notes.conn);
     host_notes.conn = NULL;
     g_object_unref(client);

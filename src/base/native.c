@@ -21,6 +21,9 @@
 #ifndef APP_NETWORK_COMMAND
 #define APP_NETWORK_COMMAND "/usr/bin/nmtui"
 #endif
+#ifndef APP_MONITOR_COMMAND
+#define APP_MONITOR_COMMAND "/usr/bin/btop"
+#endif
 #ifndef APP_TERM_COMMAND
 #define APP_TERM_COMMAND "/usr/local/lib/locachy/user-shell"
 #endif
@@ -36,6 +39,7 @@ static const struct base_native_program native_programs[] = {
     { "mixer", N_("Mixer"), APP_NATIVE_DIR "/mixer", NULL, 1, BASE_NATIVE_NONE, 0, 0 },
     { "bluetooth", N_("Bluetooth"), APP_NATIVE_DIR "/term", APP_BLUETOOTH_COMMAND, 1, BASE_NATIVE_NONE, 0, 0 },
     { "network", N_("Network"), APP_NATIVE_DIR "/term", APP_NETWORK_COMMAND, 1, BASE_NATIVE_NONE, 0, 0 },
+    { "monitor", N_("System Monitor"), APP_NATIVE_DIR "/term", APP_MONITOR_COMMAND, 1, BASE_NATIVE_NONE, 0, 0 },
     { "term", N_("Terminal"), APP_NATIVE_DIR "/term", APP_TERM_COMMAND, 0, BASE_NATIVE_NONE, 0, 0 },
     { "search", N_("Search"), APP_NATIVE_DIR "/search", NULL, 1, BASE_NATIVE_NONE, 1, 0 },
     { "extdisplay", N_("Extended display"), APP_NATIVE_DIR "/extdisplay", NULL, 1, BASE_NATIVE_NONE, 0,
@@ -115,6 +119,10 @@ int base_native_for_block(enum panel_block id, const char **program, const char 
     case PANEL_BLOCK_NETWORK: *page = "network"; return 1;
     case PANEL_BLOCK_BATTERY: *page = "power"; return 1;
     case PANEL_BLOCK_TIME: *page = "date-time"; return 1;
+    case PANEL_BLOCK_MONITOR:
+        if (base_native_window_capable("monitor")) *program = "monitor";
+        else *page = "hardware";
+        return 1;
     default: return 0;
     }
 }

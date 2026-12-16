@@ -3,7 +3,7 @@
 
 #include "base.h"
 
-#define PANEL_HITS_MAX 12
+#define PANEL_HITS_MAX 16
 
 struct panel_snapshot {
     struct status_fields status_fields;
@@ -15,6 +15,8 @@ struct panel_snapshot {
     int rotate_capable, rotate_on; /* tablet mode with an accelerometer: the rotation shortcut */
     int can_home, can_close;    /* tablet mode top-bar Home / Close buttons */
     int can_cc, cc_open;        /* Control Center trigger button visibility & active state */
+    int can_notes, notes_open;  /* Notification Center button visibility & active state */
+    int notes_unread, notes_dnd, notes_critical;
 };
 
 struct panel_layout {

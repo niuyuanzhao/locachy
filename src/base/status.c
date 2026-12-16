@@ -7,6 +7,8 @@
 #ifdef CONFIG_NETWORKMANAGER
 #include <NetworkManager.h>
 #include <glib-unix.h>
+#elif defined(CONFIG_GIO)
+#include <gio/gio.h>
 #endif
 #include <dirent.h>
 #include <errno.h>
@@ -45,7 +47,7 @@ static double last_poll = -10.0, last_bat_poll = -10.0, last_audio_poll = -10.0,
 static int audio_dirty = 1;
 static char last_lang[32];
 
-#ifdef CONFIG_NETWORKMANAGER
+#if defined(CONFIG_NETWORKMANAGER) || defined(CONFIG_GIO)
 static void drain_glib(void)
 {
     while (g_main_context_pending(NULL)) g_main_context_iteration(NULL, FALSE);
@@ -275,13 +277,12 @@ static void update_memory(void)
     } else {
         snprintf(fields.memory, sizeof fields.memory, "%s", _("RAM --"));
     }
-    if (vals[2] > 0 && vals[3] >= 0) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.swap, sizeof fields.swap, _("Swap %.1f/%.1fG"),
-                 (vals[2] - vals[3]) / gib, vals[2] / gib);
-    } else if (vals[2] == 0) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.swap, sizeof fields.swap, "%s", _("Swap none"));
+    double swap_used = vals[2] > 0 && vals[3] >= 0 ? (vals[2] - vals[3]) / gib : 0.0;
+    if (swap_used >= 0.05) {
+        /* TRANSLATORS: status bar: active swap usage; keep short. */
+        snprintf(fields.swap, sizeof fields.swap, _("Swap %.1fG"), swap_used);
+    } else {
+        fields.swap[0] = '\0';
     }
 }
 
@@ -498,7 +499,11 @@ static void bt_signal(GDBusConnection *bus, const gchar *sender, const gchar *pa
  * or changed, or bluetoothd started or stopped, reads its objects again. */
 static GDBusConnection *bt_get_bus(void)
 {
+    if (bt_bus && g_dbus_connection_is_closed(bt_bus)) {
+        g_clear_object(&bt_bus);
+    }
     if (bt_bus || !(bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL))) return bt_bus;
+    g_dbus_connection_set_exit_on_close(bt_bus, FALSE);
     g_dbus_connection_signal_subscribe(bt_bus, "org.bluez", NULL, NULL, NULL, NULL,
                                        G_DBUS_SIGNAL_FLAGS_NONE, bt_signal, NULL, NULL);
     g_dbus_connection_signal_subscribe(bt_bus, "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
@@ -1146,8 +1151,8 @@ int base_status_fields(struct status_fields *out)
     return 1;
 }
 
-#ifdef CONFIG_NETWORKMANAGER
-static GPollFD status_gfds[32];
+#if defined(CONFIG_NETWORKMANAGER) || defined(CONFIG_GIO)
+static GPollFD status_gfds[64];
 static gint status_gmax;
 static int status_ngfds, status_gctx_held;
 #endif
@@ -1157,12 +1162,12 @@ static int status_audio_idx = -1;
 
 /* The status's event sources in a caller's poll, as bar.c's loop and the
  * direct screens' (screen_bar_poll_prepare) wait: GLib's main context
- * (NetworkManager, BlueZ, the power supplies' uevents) and PipeWire. */
+ * (D-Bus tray/notifications, NetworkManager, BlueZ, power uevents) and PipeWire. */
 int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
 {
     int n = 0;
     *timeout_ms = -1;
-#ifdef CONFIG_NETWORKMANAGER
+#if defined(CONFIG_NETWORKMANAGER) || defined(CONFIG_GIO)
     if (!status_gctx_held) status_gctx_held = g_main_context_acquire(NULL);
     g_main_context_prepare(NULL, &status_gmax);
     status_ngfds = g_main_context_query(NULL, status_gmax, timeout_ms, status_gfds, (int)G_N_ELEMENTS(status_gfds));
@@ -1178,12 +1183,12 @@ int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
     return n;
 }
 
-/* After the poll (polled: its result): what came dispatched; 1 when the
- * status changed (GLib's events only when check_status). */
+/* After the poll (polled: its result): always dispatch ready GLib sources;
+ * return 1 when status fields changed (checked when check_status is set). */
 int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int check_status)
 {
     int changed = 0;
-#ifdef CONFIG_NETWORKMANAGER
+#if defined(CONFIG_NETWORKMANAGER) || defined(CONFIG_GIO)
     int ng = status_ngfds < n ? status_ngfds : n;
     for (int i = 0; i < ng; i++) status_gfds[i].revents = polled > 0 ? (gushort)fds[i].revents : 0;
     struct status_fields now;
