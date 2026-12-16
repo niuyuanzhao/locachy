@@ -1525,6 +1525,26 @@ def _cached_files(cache_dir, root_dir, names, *, providers=None):
         print(path)
 
 
+def _missing_pkg_deps(built_dir, extra_dirs=()):
+    """Print runtime depends in built_dir archives not satisfied by pacman or built/extra archives."""
+    import locachy_aur
+    built = package_outputs([built_dir], newest=True, strict=False)
+    available = package_outputs([*extra_dirs, built_dir], newest=True, strict=False)
+    missing = []
+    for _, info in built.values():
+        for dep in info.get("depend", ()):
+            if dep in missing:
+                continue
+            if any(locachy_aur.dep_satisfied_by(dep, o["name"], o["version"], o.get("provides", ()))
+                   for _, o in available.values()):
+                continue
+            if any(locachy_aur.pacman_found(a, dep) for a in ("-T", "-Sp")):
+                continue
+            missing.append(dep)
+    sys.stdout.writelines(f"{dep}\n" for dep in missing)
+    return 0
+
+
 def _unmanaged_in_root(root, plan_path, keep_extra=None):
     """Print installed packages in root outside the plan's keep_roots closure."""
     plan = read_json(plan_path)
@@ -1827,6 +1847,7 @@ def _cli(argv=None):
                               sealed=Path(run) / "sealed"), "plan", "run", "manifest"),
         "verify-regression": (_verify_regression, "plan", "sha256"),
         "cached-files": (_cached_files, "cache", "root", ("names", {"nargs": "+"})),
+        "missing-pkg-deps": (_missing_pkg_deps, "built_dir", ("extra_dirs", {"nargs": "*"})),
         "newest-built": (lambda name, dirs: (tuple(print(p) for p, _ in package_outputs(
                          dirs, newest=True, strict=False, names=[name]).values()), 0)[1], "name", ("dirs", {"nargs": "+"})),
         "write-untrusted": (lambda dest, src, quiet: write_untrusted_keys(dest, Path(src).read_text().splitlines(),

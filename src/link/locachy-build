@@ -710,6 +710,44 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             build_one "$pkg" "$handover" "${makepkg_cfg_args[@]}"
         done
     fi
+    # Recipes that compute depends+=() inside package() emit runtime dependencies
+    # in .PKGINFO that were absent from .SRCINFO / AUR RPC. Resolve and build any
+    # unsatisfied AUR runtime dependencies before leaving the disposable root.
+    for _pass in 1 2 3 4; do
+        missing_out=$(tx_run missing-pkg-deps "$handover" "${built[@]}") ||
+            die "cannot read runtime dependencies of built AUR packages"
+        [ -n "$missing_out" ] || break
+        mapfile -t dyn_missing <<<"$missing_out"
+        echo "== locachy-build: resolving runtime dependencies from built .PKGINFO: ${dyn_missing[*]}"
+        run_aur_capture dyn_resolved "the AUR did not answer for runtime dependencies: ${dyn_missing[*]}" \
+            aur_resolve_deps --include-roots "${dyn_missing[@]}"
+        [ -n "$dyn_resolved" ] || die "cannot resolve runtime AUR dependencies: ${dyn_missing[*]}"
+        mapfile -t dyn_pkgs <<<"$dyn_resolved"
+        run_aur_capture keys "the AUR did not answer for: ${dyn_pkgs[*]}" aur_keys "${dyn_pkgs[@]}"
+        check_keys <<<"$keys"
+        keys_stop
+        if [ "$use_pikaur" = 1 ]; then
+            run_aur_capture dyn_asked "the AUR did not answer for: ${dyn_pkgs[*]}" aur_patched asked "${dyn_pkgs[@]}"
+            for name in "${dyn_pkgs[@]}"; do
+                base=$(awk -v n="$name" '$1 == n {print $2; exit}' <<<"$dyn_asked")
+                if [ -n "$base" ]; then
+                    build_patched "$name" "$base" 1 "${rebuild[@]}" "${aur_makepkg_args[@]}"
+                else
+                    aur_install --asdeps "${rebuild[@]}" "${aur_makepkg_args[@]}" -- "$name"
+                fi
+            done
+            for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
+                [ ! -f "$f" ] || cp -f "$f" "$handover"/
+            done
+        else
+            for pkg in "${dyn_pkgs[@]}"; do
+                build_one "$pkg" "$handover" "${makepkg_cfg_args[@]}"
+            done
+        fi
+    done
+    missing_out=$(tx_run missing-pkg-deps "$handover" "${built[@]}") ||
+        die "cannot read runtime dependencies of built AUR packages"
+    [ -z "$missing_out" ] || die "unresolved runtime AUR dependencies after build: $(tr '\n' ' ' <<<"$missing_out")"
     printf '== locachy-build: %s: aur build end %s\n' "$*" "$(date +%s.%N)"
     echo "== locachy-build: $*: AUR build complete ($((SECONDS - build_started)) s)"
     exit 0

@@ -1544,6 +1544,45 @@ class AurProvidesResolution(unittest.TestCase):
             with self.assertRaisesRegex(locachy_transaction.TransactionError, r"corrupt-1-1\.pkg\.tar\.zst"):
                 locachy_transaction._cached_files(cache, self.root, ["single-app"], providers={})
 
+    def test_missing_pkg_deps_reports_unsatisfied_runtime_pkginfo_deps_only(self):
+        """Post-build .PKGINFO scan reports runtime deps missing from pacman and
+        built/cached archives, ignoring unrelated archives in extra_dirs."""
+        if not shutil.which("bsdtar"):
+            self.skipTest("bsdtar not on PATH")
+        built = self.root / "built"
+        extra = self.root / "extra"
+        built.mkdir()
+        extra.mkdir()
+        self.write_pkg(built, "dyn-app-1-1-x86_64.pkg.tar.zst", "dyn-app", "1-1",
+                       depends=["repo-lib", "inst-lib", "dyn-rt", "cached-rt"])
+        self.write_pkg(extra, "cached-rt-bin-1-1-x86_64.pkg.tar.zst", "cached-rt-bin", "1-1",
+                       provides=["cached-rt=1.0"])
+        self.write_pkg(extra, "unrelated-1-1-x86_64.pkg.tar.zst", "unrelated", "1-1",
+                       depends=["should-not-appear"])
+
+        def fake_pacman(action, dep, view=()):
+            return (action == "-T" and dep == "inst-lib") or (action == "-Sp" and dep == "repo-lib")
+
+        with mock.patch.object(locachy_aur, "pacman_found", side_effect=fake_pacman):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", str(built), str(extra)]), 0)
+            self.assertEqual(buf.getvalue().splitlines(), ["dyn-rt"])
+
+            # Without extra_dirs (as during --prepare), cached-rt is also reported.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", str(built)]), 0)
+            self.assertEqual(buf.getvalue().splitlines(), ["dyn-rt", "cached-rt"])
+
+            # Once a provider for dyn-rt is built into built_dir, nothing remains missing with extra_dirs.
+            self.write_pkg(built, "dyn-rt-bin-2-1-x86_64.pkg.tar.zst", "dyn-rt-bin", "2-1",
+                           provides=["dyn-rt=2.0"], depends=["repo-lib"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", str(built), str(extra)]), 0)
+            self.assertEqual(buf.getvalue().splitlines(), [])
+
     def test_installation_db_keys_skips_git_tracked_and_split_local_recipes(self):
         """Source-key preflight must never query the AUR for provider 'git'
         local recipes (such as gamescope-session-locachy) or their split outputs."""
