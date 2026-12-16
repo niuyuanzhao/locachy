@@ -213,12 +213,18 @@ package_libinput
             self.assertIn(digest, (path / "PKGBUILD").read_text())
         self.assertEqual(list((path / "pkg").iterdir()), [path / "pkg/libinput"])
 
-    def test_source_patch_carries_the_tap_fix_and_panasonic_quirks(self):
+    def test_source_patch_carries_dwell_and_multifinger_coexistence_without_upstreamed_hunks(self):
         patch = (self.baseline / "circular-scroll.patch").read_text()
-        self.assertIn("touch that has not scrolled yet must keep its zone", patch)
-        self.assertIn("+START_TEST(touchpad_circular_scroll_tap_enabled)", patch)
-        for model in ("CF-SV8", "CF-FV1"):
-            self.assertIn(f"+[Panasonic Let's Note {model} circular trackpad]", patch)
+        self.assertIn("+START_TEST(touchpad_circular_scroll_method_coexists)", patch)
+        self.assertIn("+START_TEST(touchpad_circular_scroll_dwell)", patch)
+        self.assertIn("+START_TEST(touchpad_circular_scroll_dwell_cancel)", patch)
+        self.assertIn("+START_TEST(touchpad_circular_scroll_swipe)", patch)
+        self.assertIn("+START_TEST(quirks_parse_circular_scroll)", patch)
+        self.assertIn("START_TEST(touchpad_circular_scroll_tap_enabled)", patch)
+        # Upstream 1.33.0 merged Panasonic CF-SV8/CF-FV1 quirks and litest device;
+        # the carried patch must not re-add them.
+        self.assertNotIn("diff --git a/quirks/50-system-panasonic.quirks", patch)
+        self.assertNotIn("diff --git a/test/litest-device-panasonic-cf-fv1.c", patch)
 
     def test_ring_width_is_unitless_uint_and_dwell_keeps_milliseconds(self):
         patch = (self.baseline / "circular-scroll.patch").read_text()
