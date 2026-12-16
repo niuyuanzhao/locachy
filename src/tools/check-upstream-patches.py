@@ -440,28 +440,41 @@ def parse_srcinfo_fields(text):
     return fields
 
 
-def import_pgp_keys(builder_user, keys):
+def import_pgp_keys(builder_user, keys, *, key_dirs=()):
     if not keys:
         return
     for fpr in sorted(set(keys)):
-        imported = False
-        try:
-            key_bytes = fetch_bytes(VKS_URL.format(fpr=urllib.parse.quote(fpr)), timeout=30)
-            proc = run_cmd(["runuser", "-u", builder_user, "--", "gpg", "--batch", "--import"], input_bytes=key_bytes, timeout=60)
-            if proc.returncode == 0:
-                imported = True
-        except Exception:
-            pass
-        if not imported:
+        fpr_upper = fpr.upper()
+        def has_key():
+            return run_cmd(
+                ["runuser", "-u", builder_user, "--", "gpg", "--batch", "--list-keys", fpr_upper],
+                timeout=30,
+            ).returncode == 0
+        for key_dir in key_dirs:
+            asc = Path(key_dir) / "keys" / "pgp" / f"{fpr_upper}.asc"
+            if asc.is_file() and not asc.is_symlink():
+                run_cmd(
+                    ["runuser", "-u", builder_user, "--", "gpg", "--batch", "--import"],
+                    input_bytes=asc.read_bytes(),
+                    timeout=60,
+                )
+                if has_key():
+                    break
+        if not has_key():
+            try:
+                key_bytes = fetch_bytes(VKS_URL.format(fpr=urllib.parse.quote(fpr_upper)), timeout=30)
+                run_cmd(["runuser", "-u", builder_user, "--", "gpg", "--batch", "--import"], input_bytes=key_bytes, timeout=60)
+            except Exception:
+                pass
+        if not has_key():
             for server in ("hkps://keyserver.ubuntu.com", "hkps://keys.openpgp.org", "hkps://pgp.surf.nl"):
-                proc = run_cmd(
-                    ["runuser", "-u", builder_user, "--", "gpg", "--batch", "--keyserver", server, "--recv-keys", fpr],
+                run_cmd(
+                    ["runuser", "-u", builder_user, "--", "gpg", "--batch", "--keyserver", server, "--recv-keys", fpr_upper],
                     timeout=90,
                 )
-                if proc.returncode == 0:
-                    imported = True
+                if has_key():
                     break
-        if not imported:
+        if not has_key():
             raise RuntimeError(f"failed to import upstream PGP key {fpr} into builder keyring")
 
 
@@ -524,7 +537,7 @@ def build_and_smoke_one(u, name, smoke_cmd_template, state_root, out_root):
         if inst.returncode != 0:
             raise RuntimeError(f"installing build deps for {name} failed:\n{inst.stdout.decode('utf-8', 'replace')[-1500:]}")
 
-    import_pgp_keys("builder", fields.get("validpgpkeys", []))
+    import_pgp_keys("builder", fields.get("validpgpkeys", []), key_dirs=(build_dir, lock_path.parent / "upstream"))
 
     mkconf = Path("/tmp/ci-makepkg.conf")
     nproc = os.cpu_count() or 2
