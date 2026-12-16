@@ -85,37 +85,35 @@ static EdLspRange parse_range(JsonNode *n) {
     return r;
 }
 
-/* LSP treats CRLF as one line ending and excludes both bytes from the line. */
-gboolean ed_lsp_utf8_position(const char *text, size_t offset, EdLspPosition *out) {
-    if (!text || !out || !g_utf8_validate(text, -1, NULL) || offset > strlen(text)) return FALSE;
-    EdLspPosition p = {0, 0}; size_t i = 0;
-    while (i < offset) {
-        if (text[i] == '\r' || text[i] == '\n') {
-            size_t step = text[i] == '\r' && text[i + 1] == '\n' ? 2 : 1;
-            if (i + step > offset || p.line == UINT32_MAX) return FALSE;
-            i += step; p.line++; p.character = 0;
-        } else {
-            gunichar c = g_utf8_get_char(text + i); size_t step = (size_t)(g_utf8_next_char(text + i) - (text + i));
-            if (i + step > offset || p.character > UINT32_MAX - (c > 0xffff ? 2U : 1U)) return FALSE;
-            i += step; p.character += c > 0xffff ? 2 : 1;
+/* Walk UTF-8 boundaries once, with CRLF as one newline and non-BMP
+ * characters as two UTF-16 code units. Neither representation may stop inside. */
+static gboolean convert_position(const char *text, size_t *offset, EdLspPosition *target, gboolean from_byte) {
+    if (!text || !offset || !target || !g_utf8_validate(text, -1, NULL)) return FALSE;
+    EdLspPosition p = {0};
+    for (size_t i = 0;;) {
+        if (from_byte ? i == *offset : p.line == target->line && p.character == target->character) {
+            if (from_byte) *target = p; else *offset = i;
+            return TRUE;
         }
-    }
-    *out = p; return TRUE;
-}
-gboolean ed_lsp_position_utf8(const char *text, EdLspPosition target, size_t *out) {
-    if (!text || !out || !g_utf8_validate(text, -1, NULL)) return FALSE;
-    EdLspPosition p = {0, 0}; size_t i = 0;
-    for (;;) {
-        if (p.line == target.line && p.character == target.character) { *out = i; return TRUE; }
-        if (!text[i] || p.line > target.line || (p.line == target.line && p.character > target.character)) return FALSE;
+        if (!text[i] || (from_byte ? i > *offset :
+            p.line > target->line || (p.line == target->line && p.character > target->character))) return FALSE;
         if (text[i] == '\r' || text[i] == '\n') {
-            if (p.line == target.line) return FALSE;
-            i += text[i] == '\r' && text[i + 1] == '\n' ? 2 : 1; p.line++; p.character = 0;
+            if (p.line == UINT32_MAX || (!from_byte && p.line == target->line)) return FALSE;
+            i += text[i] == '\r' && text[i + 1] == '\n' ? 2 : 1;
+            p.line++; p.character = 0;
         } else {
-            p.character += g_utf8_get_char(text + i) > 0xffff ? 2 : 1;
+            unsigned units = g_utf8_get_char(text + i) > 0xffff ? 2 : 1;
+            if (p.character > UINT32_MAX - units) return FALSE;
+            p.character += units;
             i = (size_t)(g_utf8_next_char(text + i) - text);
         }
     }
+}
+gboolean ed_lsp_utf8_position(const char *text, size_t offset, EdLspPosition *out) {
+    return convert_position(text, &offset, out, TRUE);
+}
+gboolean ed_lsp_position_utf8(const char *text, EdLspPosition target, size_t *out) {
+    return convert_position(text, out, &target, FALSE);
 }
 
 static void free_symbol(EdLspSymbol *s) {
@@ -433,25 +431,36 @@ static void abort_client(EdLsp *c, const char *message) {
     g_hash_table_remove_all(c->applies); close_pipes(c);
     c->state = ED_LSP_FAILED; EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_STATE; e->state = ED_LSP_FAILED; e->message = g_strdup(message); queue_event(c, e);
 }
-static gboolean send_rpc(EdLsp *c, JsonNode *n) {
-    if (c->state == ED_LSP_FAILED || c->state == ED_LSP_EXITED) { json_node_free(n); return FALSE; }
-    char *text = json_to_string(n, FALSE); size_t len = strlen(text); json_node_free(n);
+static gboolean rpc(EdLsp *c, const char *method, JsonNode *id, const char *field, JsonNode *payload) {
+    JsonNode *message = jobj("s", "jsonrpc", "2.0");
+    JsonObject *o = json_node_get_object(message);
+    if (method) json_object_set_string_member(o, "method", method);
+    if (id) json_object_set_member(o, "id", id);
+    if (field) json_object_set_member(o, field, payload ? payload : json_node_new(JSON_NODE_NULL));
+    if (c->state == ED_LSP_FAILED || c->state == ED_LSP_EXITED) { json_node_free(message); return FALSE; }
+    char *text = json_to_string(message, FALSE); size_t len = strlen(text); json_node_free(message);
     if (len > c->max_message || c->output->len - c->written + len > c->max_message * 2) { g_free(text); abort_client(c, _("LSP output queue limit exceeded")); return FALSE; }
     if (c->written) { g_byte_array_remove_range(c->output, 0, (guint)c->written); c->written = 0; }
     char header[80]; int h = g_snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n", len);
     g_byte_array_append(c->output, (guint8 *)header, (guint)h); g_byte_array_append(c->output, (guint8 *)text, (guint)len); g_free(text); return TRUE;
 }
+static JsonNode *position_node(EdLspPosition p) {
+    return jobj("ii", "line", (int64_t)p.line, "character", (int64_t)p.character);
+}
+static JsonNode *range_node(EdLspRange r) {
+    return jobj("nn", "start", position_node(r.start), "end", position_node(r.end));
+}
 static uint64_t request_node(EdLsp *c, int method, const char *name, JsonNode *params, Document *d) {
     Pending *p = g_new0(Pending, 1); p->id = ++c->next_id; p->method = method; p->deadline = base_monotonic_ms() + c->timeout_ms;
     p->uri = d ? g_strdup(d->uri) : NULL; p->version = d ? d->version : -1; p->revision = c->revision;
     uint64_t id = p->id;
-    if (!send_rpc(c, jobj("ssni", "jsonrpc", "2.0", "method", name, "params", params, "id", (int64_t)id))) { pending_free(p); return 0; }
+    if (!rpc(c, name, json_node_init_int(json_node_alloc(), (int64_t)id), "params", params)) { pending_free(p); return 0; }
     g_hash_table_insert(c->pending, &p->id, p); return id;
 }
 static gboolean send_open(EdLsp *c, Document *d) {
     if (!c->open_close) { d->sent = TRUE; return TRUE; }
     JsonNode *td = jobj("siss", "uri", d->uri, "version", d->version, "languageId", d->language, "text", d->text);
-    d->sent = send_rpc(c, jobj("ssn", "jsonrpc", "2.0", "method", "textDocument/didOpen", "params", jobj("n", "textDocument", td))); return d->sent;
+    d->sent = rpc(c, "textDocument/didOpen", NULL, "params", jobj("n", "textDocument", td)); return d->sent;
 }
 static const unsigned ws_sensitive_mask = (1U << ED_LSP_RENAME) | (1U << ED_LSP_CODE_ACTION) | (1U << ED_LSP_CODE_ACTION_RESOLVE) | (1U << ED_LSP_EXECUTE_COMMAND);
 static void dispatch(EdLsp *c, JsonNode *message) {
@@ -481,10 +490,9 @@ static void dispatch(EdLsp *c, JsonNode *message) {
                    !strcmp(method, "window/showMessageRequest")) {
             res = json_node_new(JSON_NODE_NULL);
         } else { err_code = -32601; err_msg = "Client method is not supported"; }
-        JsonNode *n = jobj("sn", "jsonrpc", "2.0", "id", json_node_copy(id));
-        if (err_code) json_object_set_member(json_node_get_object(n), "error", jobj("is", "code", (int64_t)err_code, "message", err_msg));
-        else json_object_set_member(json_node_get_object(n), "result", res ? res : json_node_new(JSON_NODE_NULL));
-        send_rpc(c, n); return;
+        rpc(c, NULL, json_node_copy(id), err_code ? "error" : "result",
+            err_code ? jobj("is", "code", (int64_t)err_code, "message", err_msg) : res);
+        return;
     }
     if (*method) {
         if (!strcmp(method, "textDocument/publishDiagnostics")) {
@@ -536,14 +544,14 @@ static void dispatch(EdLsp *c, JsonNode *message) {
             if (c->caps.sync_kind < 0 || c->caps.sync_kind > 2) { abort_client(c, _("Invalid text document synchronization capability")); pending_free(p); return; }
             c->open_close = sync_int ? c->caps.sync_kind != 0 : truth(get(sync, "openClose"));
             JsonNode *save = get(sync, "save"); c->save_supported = truth(save); c->save_text = truth(get(save, "includeText"));
-            gboolean ok = send_rpc(c, jobj("ssn", "jsonrpc", "2.0", "method", "initialized", "params", jobj(NULL))) &&
-                          (!c->settings || send_rpc(c, jobj("ssn", "jsonrpc", "2.0", "method", "workspace/didChangeConfiguration", "params", jobj("n", "settings", json_node_copy(c->settings)))));
+            gboolean ok = rpc(c, "initialized", NULL, "params", jobj(NULL)) &&
+                          (!c->settings || rpc(c, "workspace/didChangeConfiguration", NULL, "params", jobj("n", "settings", json_node_copy(c->settings))));
             GHashTableIter it; gpointer value; g_hash_table_iter_init(&it, c->documents);
             while (ok && g_hash_table_iter_next(&it, NULL, &value)) ok = send_open(c, value);
             if (ok) { c->state = ED_LSP_READY; EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_STATE; e->state = ED_LSP_READY; e->message = g_strdup(_("Language server initialized")); queue_event(c, e); }
         }
     } else if (p->method == INTERNAL_SHUTDOWN) {
-        send_rpc(c, jobj("ss", "jsonrpc", "2.0", "method", "exit")); c->stop_deadline = base_monotonic_ms() + c->shutdown_ms;
+        rpc(c, "exit", NULL, NULL, NULL); c->stop_deadline = base_monotonic_ms() + c->shutdown_ms;
     } else {
         Document *d = p->uri ? g_hash_table_lookup(c->documents, p->uri) : NULL;
         gboolean stale = (p->uri && (!d || d->version != p->version)) || (((ws_sensitive_mask >> p->method) & 1U) && p->revision != c->revision);
@@ -608,7 +616,7 @@ EdLspEvent *ed_lsp_next_event(EdLsp *c) { return g_queue_pop_head(&c->events); }
 static void retire(EdLsp *c, uint64_t id, EdLspStatus status, const char *message) {
     Pending *p = g_hash_table_lookup(c->pending, &id); if (!p || p->method < 0) return;
     g_hash_table_steal(c->pending, &id);
-    send_rpc(c, jobj("ssn", "jsonrpc", "2.0", "method", "$/cancelRequest", "params", jobj("i", "id", (int64_t)id)));
+    rpc(c, "$/cancelRequest", NULL, "params", jobj("i", "id", (int64_t)id));
     result_event(c, p, status, message, 0, NULL); pending_free(p);
 }
 void ed_lsp_cancel(EdLsp *c, uint64_t id) { retire(c, id, ED_LSP_CANCELLED, _("Request cancelled")); }
@@ -648,23 +656,28 @@ gboolean ed_lsp_change(EdLsp *c, const char *uri, size_t start, size_t end, cons
     if (c->state != ED_LSP_READY || !d->sent || !c->caps.sync_kind) return TRUE;
     JsonNode *changes = json_node_new(JSON_NODE_ARRAY), *change = jobj("s", "text", c->caps.sync_kind == 2 ? replacement : d->text);
     json_node_take_array(changes, json_array_new());
-    if (c->caps.sync_kind == 2) json_object_set_member(json_node_get_object(change), "range", jobj("nn", "start", jobj("ii", "line", (int64_t)r.start.line, "character", (int64_t)r.start.character), "end", jobj("ii", "line", (int64_t)r.end.line, "character", (int64_t)r.end.character)));
+    if (c->caps.sync_kind == 2) json_object_set_member(json_node_get_object(change), "range", range_node(r));
     json_array_add_element(json_node_get_array(changes), change);
-    return send_rpc(c, jobj("ssn", "jsonrpc", "2.0", "method", "textDocument/didChange", "params", jobj("nn", "textDocument", jobj("si", "uri", d->uri, "version", d->version), "contentChanges", changes)));
+    return rpc(c, "textDocument/didChange", NULL, "params", jobj("nn", "textDocument", jobj("si", "uri", d->uri, "version", d->version), "contentChanges", changes));
 }
-gboolean ed_lsp_save(EdLsp *c, const char *uri, GError **error) {
+static gboolean document_notify(EdLsp *c, const char *uri, gboolean closing, GError **error) {
     if (c->state != ED_LSP_STARTING && c->state != ED_LSP_READY) return fail(error, _("Language server is not running"));
-    Document *d = g_hash_table_lookup(c->documents, uri); if (!d) return fail(error, _("Document is not open"));
-    if (c->state != ED_LSP_READY || !d->sent || !c->save_supported) return TRUE;
-    JsonNode *p = jobj("n", "textDocument", jobj("s", "uri", d->uri)); if (c->save_text) json_object_set_string_member(json_node_get_object(p), "text", d->text);
-    return send_rpc(c, jobj("ssn", "jsonrpc", "2.0", "method", "textDocument/didSave", "params", p));
+    Document *d = g_hash_table_lookup(c->documents, uri);
+    if (!d) return fail(error, _("Document is not open"));
+    gboolean ok = TRUE;
+    if (c->state == ED_LSP_READY && d->sent && (closing ? c->open_close : c->save_supported)) {
+        JsonNode *p = jobj("n", "textDocument", jobj("s", "uri", d->uri));
+        if (!closing && c->save_text) json_object_set_string_member(json_node_get_object(p), "text", d->text);
+        ok = rpc(c, closing ? "textDocument/didClose" : "textDocument/didSave", NULL, "params", p);
+    }
+    if (closing) {
+        invalidate(c, uri);
+        g_hash_table_remove(c->documents, uri);
+    }
+    return ok;
 }
-gboolean ed_lsp_close(EdLsp *c, const char *uri, GError **error) {
-    if (c->state != ED_LSP_STARTING && c->state != ED_LSP_READY) return fail(error, _("Language server is not running"));
-    Document *d = g_hash_table_lookup(c->documents, uri); if (!d) return fail(error, _("Document is not open"));
-    gboolean ok = TRUE; if (c->state == ED_LSP_READY && d->sent && c->open_close) ok = send_rpc(c, jobj("ssn", "jsonrpc", "2.0", "method", "textDocument/didClose", "params", jobj("n", "textDocument", jobj("s", "uri", d->uri))));
-    invalidate(c, uri); g_hash_table_remove(c->documents, uri); return ok;
-}
+gboolean ed_lsp_save(EdLsp *c, const char *uri, GError **error) { return document_notify(c, uri, FALSE, error); }
+gboolean ed_lsp_close(EdLsp *c, const char *uri, GError **error) { return document_notify(c, uri, TRUE, error); }
 static const char *method_names[] = {"textDocument/completion", "completionItem/resolve", "textDocument/signatureHelp", "textDocument/hover", "textDocument/definition", "textDocument/declaration", "textDocument/typeDefinition", "textDocument/implementation", "textDocument/references", "textDocument/documentSymbol", "workspace/symbol", "textDocument/documentHighlight", "textDocument/codeAction", "codeAction/resolve", "textDocument/rename", "textDocument/prepareRename", "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting", "workspace/executeCommand", "textDocument/switchSourceHeader"};
 uint64_t ed_lsp_request(EdLsp *c, const EdLspRequest *r, GError **error) {
     if (!r || (unsigned)r->method >= G_N_ELEMENTS(method_names) || c->state != ED_LSP_READY || g_hash_table_size(c->pending) >= PENDING_LIMIT) { fail(error, _("Server is not ready or request limit reached")); return 0; }
@@ -690,8 +703,8 @@ uint64_t ed_lsp_request(EdLsp *c, const EdLspRequest *r, GError **error) {
     } else {
         p = jobj("n", "textDocument", jobj("s", "uri", d->uri));
         JsonObject *po = json_node_get_object(p);
-        if (has_range) json_object_set_member(po, "range", jobj("nn", "start", jobj("ii", "line", (int64_t)range_value.start.line, "character", (int64_t)range_value.start.character), "end", jobj("ii", "line", (int64_t)range_value.end.line, "character", (int64_t)range_value.end.character)));
-        else if (has_pos) json_object_set_member(po, "position", jobj("ii", "line", (int64_t)range_value.start.line, "character", (int64_t)range_value.start.character));
+        if (has_range) json_object_set_member(po, "range", range_node(range_value));
+        else if (has_pos) json_object_set_member(po, "position", position_node(range_value.start));
         if (r->method == ED_LSP_COMPLETION || r->method == ED_LSP_SIGNATURE) {
             JsonNode *ctx = jobj("i", "triggerKind", (int64_t)(r->trigger && *r->trigger ? 2 : r->retrigger ? 3 : 1));
             if (r->trigger && *r->trigger) json_object_set_string_member(json_node_get_object(ctx), "triggerCharacter", r->trigger);
@@ -722,7 +735,7 @@ uint64_t ed_lsp_request(EdLsp *c, const EdLspRequest *r, GError **error) {
 gboolean ed_lsp_reply_apply_edit(EdLsp *c, uint64_t token, gboolean applied, const char *reason, GError **error) {
     ApplyRequest *a = g_hash_table_lookup(c->applies, &token); if (!a) return fail(error, _("Workspace edit request has expired"));
     JsonNode *result = jobj("b", "applied", applied); if (!applied && reason) json_object_set_string_member(json_node_get_object(result), "failureReason", reason);
-    gboolean ok = send_rpc(c, jobj("snn", "jsonrpc", "2.0", "id", json_node_copy(a->id), "result", result));
+    gboolean ok = rpc(c, NULL, json_node_copy(a->id), "result", result);
     g_hash_table_remove(c->applies, &token); return ok;
 }
 void ed_lsp_shutdown(EdLsp *c) {

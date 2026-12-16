@@ -4,7 +4,23 @@
 #define LOCACHY_CONFIG_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
+
+/* Look up a NUL-terminated name field in a fixed-capacity array. Creation
+ * appends a zeroed item; names must fit without truncation. */
+void *base_named_slot(void *items, int *count, int max, size_t stride,
+                      size_t name_off, size_t name_sz, const char *name, int create, int *created);
+/* Decode exactly 2 * len ASCII hex digits. 0 on success, -1 on malformed
+ * input (which may leave a partial result). */
+int base_hex_decode(const char *hex, uint8_t *out, size_t len);
+
+/* Visit selectable program IDs and commands in layered rc order. */
+int base_programs_each(void (*visit)(const char *name, const char *value, void *arg), void *arg);
+
+/* Find the first internal connector in bytewise order. 1 on success, or 0
+ * when none is connected or the destination is too small. */
+int monitor_internal_connected(const char *sysfs, char *out, size_t size);
 
 struct conf_change {
     const char *name;
@@ -17,6 +33,9 @@ int conf_valid_key(const char *name);
 /* Visit valid NAME.conf entries that stat as regular files, in bytewise
  * name order. Missing directory is empty; nonzero visitor result stops. */
 int base_presets_each(const char *dir, int (*visit)(const char *, const char *, void *), void *arg);
+
+/* Maximum configuration line buffer size, including the NUL. */
+enum { CONF_LINE_MAX = 1024 };
 
 /* Use CONF_FIELD_BOOL as size with an int destination; only "1" is true. */
 #define CONF_FIELD_BOOL ((size_t)-1)
@@ -40,7 +59,8 @@ struct base_container_conf {
     int network, camera, host, x11, vm, tor, own_tor, directories_found;
 };
 /* Overlay present keys onto initialized out; directories_found is per-read.
- * tor_port reads own_tor_port. Returns 0 on success, -1 on read failure. */
+ * command and own_tor_port are not used when they do not fit their buffers.
+ * Returns 0 on success, -1 on read failure. */
 int base_container_conf_read(const char *path, struct base_container_conf *out);
 
 /* A growable byte buffer for building a replacement in a conf_transform
@@ -106,5 +126,25 @@ int conf_compare_update(const char *path, const char *expected, size_t expected_
                         const struct conf_change *changes, size_t count);
 int conf_compare_exchange(const char *path, const char *expected, size_t expected_length,
                           const char *replacement, size_t replacement_length);
+
+struct aur_prov_list;
+/* Format the manual choice for the first unresolved capability, or CAPABILITY
+ * if there is none. The tool is a trusted caller-supplied command prefix. */
+void aur_prov_command(const struct aur_prov_list *list, const char *tool, char *out, size_t size);
+
+struct aur_key {
+    char name[64], fpr[65];
+    char origin[600]; /* caller-supplied source description */
+    int trusted;      /* caller-verified trust state */
+};
+/* Append a validated, unique recipe/fingerprint pair (uppercase fingerprint).
+ * The caller owns keys and initializes keys/count/capacity to NULL/0/0.
+ * Returns 1 on append, 0 for unrelated/invalid/duplicate lines, -1 on error. */
+int aur_key_feed(struct aur_key **keys, int *count, int *capacity, const char *line);
+/* Format only: unique, untrusted fingerprints from aur_key_feed, sorted if
+ * requested, otherwise in input order. The tool is a trusted caller-supplied
+ * command prefix. Return 1 with a malloc-owned command, 0 if no keys remain,
+ * or -1 on error; *command is NULL unless successful. */
+int aur_key_command(const struct aur_key *keys, int count, const char *tool, int sorted, char **command);
 
 #endif

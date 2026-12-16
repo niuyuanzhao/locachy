@@ -40,6 +40,7 @@ static int fixture_access(const char *path, int mode);
  * their own in this file, so that the base library, linked whole, never clashes with them. */
 #define say test_say
 #define rc_read test_rc_read
+#define base_programs_each test_base_programs_each
 #define rc_has test_rc_has
 #define uptime test_uptime
 #define text_px test_text_px
@@ -201,6 +202,14 @@ static const char *const *rc_programs;
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
     for (const char *const *p = rc_programs; p && *p; p += 2) fn(p[0], p[1], arg);
+    return 0;
+}
+
+int base_programs_each(void (*visit)(const char *, const char *, void *), void *arg)
+{
+    for (const char *const *p = rc_programs; p && *p; p += 2)
+        if (!strncmp(p[0], "program_", 8) && strcmp(p[0] + 8, "desktop") && strcmp(p[0] + 8, "files") &&
+            base_valid_app_name(p[0] + 8, 0) && p[1][strspn(p[1], " \t")]) visit(p[0] + 8, p[1], arg);
     return 0;
 }
 /* rc_has over the same fixture (the bar's service_bluetooth): rc.c's rule,

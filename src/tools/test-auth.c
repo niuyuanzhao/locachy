@@ -197,6 +197,20 @@ int main(int argc, char **argv)
     assert(pw.status == 0);
     signal(SIGCHLD, SIG_DFL);
     puts("PASS with the children reaped elsewhere, a wrong password still fails and the right one passes");
+
+    /* A PAM module emitting a line at put_line()'s maximum length (1022 bytes before '\n')
+     * must be delivered rather than dropped by base_lines_feed()'s buffer cap. */
+    snprintf(text, sizeof text, "#!/bin/sh\nprintf '%%01020d\\n' 1\n");
+    put(at(dir, "longmsg.sh"), text, 0755);
+    snprintf(text, sizeof text, "auth required pam_exec.so stdout quiet %s/longmsg.sh\n"
+             "account required pam_permit.so\n", dir);
+    put(at(confdir, "longmsg"), text, 0644);
+    struct auth longmsg;
+    assert(auth_start(&longmsg, "longmsg", "root", AUTH_AUTHENTICATE) == 0);
+    until_done(&longmsg);
+    assert(longmsg.status == 0 && longmsg.said == 1 && strlen(longmsg.message) == sizeof longmsg.message - 1 &&
+           longmsg.message[0] == '0');
+    puts("PASS a 1022-byte PAM message line is received rather than dropped");
     puts("ALL PASSED");
     return 0;
 }

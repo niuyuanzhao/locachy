@@ -280,6 +280,12 @@ class CloudTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 lsys.netns_argv(["rclone", "config"], cloud.NETNS_NAME, required=True)
 
+    def test_update_config_watch_tolerates_uninitialized_inotify(self):
+        self.assertIsNone(self.service.inotify_fd)
+        self.assertIsNone(self.service._libc)
+        self.service._update_config_watch()
+        self.assertIsNone(self.service._config_watch)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(CloudTests)

@@ -12,6 +12,22 @@
 #include "config.h"
 #include "labwc-config.h"
 
+static const struct { const char *mark, *rc; size_t offset; } labwc_keys[] = {
+    { "key=\"TERMINAL-KEY\"", "key_terminal", offsetof(struct labwc_render_spec, terminal) },
+    { "key=\"HOME-KEY\"", "key_home", offsetof(struct labwc_render_spec, home) },
+    { "key=\"LOCK-KEY\"", "key_lock", offsetof(struct labwc_render_spec, lock) },
+    { "key=\"SEARCH-KEY\"", "key_search", offsetof(struct labwc_render_spec, search) },
+    { "key=\"TABLET-KEY\"", "key_tablet", offsetof(struct labwc_render_spec, tablet) },
+    { "key=\"IME-KEY\"", NULL, offsetof(struct labwc_render_spec, ime) }, /* bar only */
+};
+
+static const char *const touchpad_scroll_names[] = {
+    [LABWC_TP_SCROLL_TWOFINGER] = "twofinger",
+    [LABWC_TP_SCROLL_EDGE] = "edge",
+    [LABWC_TP_SCROLL_CIRCULAR] = "circular",
+    [LABWC_TP_SCROLL_NONE] = "none",
+};
+
 static int xml_text(FILE *out, const char *value)
 {
     for (; *value; value++) {
@@ -33,39 +49,20 @@ static int xml_text(FILE *out, const char *value)
 
 static const char *scroll_method_value(const struct labwc_render_spec *s, int in_touchpad)
 {
-    if (in_touchpad) {
-        switch (s->touchpad_scroll) {
-        case LABWC_TP_SCROLL_TWOFINGER: return "twofinger";
-        case LABWC_TP_SCROLL_EDGE: return "edge";
-        case LABWC_TP_SCROLL_NONE: return "none";
-        case LABWC_TP_SCROLL_AUTO:
-        case LABWC_TP_SCROLL_CIRCULAR: return NULL;
-        }
-        return NULL;
-    }
-    switch (s->middle_scroll) {
-    case LABWC_MID_SCROLL_ON: return "onbutton";
-    case LABWC_MID_SCROLL_OFF: return "none";
-    case LABWC_MID_SCROLL_AUTO: return NULL;
-    }
-    return NULL;
+    if (in_touchpad)
+        return s->touchpad_scroll == LABWC_TP_SCROLL_CIRCULAR ? NULL : touchpad_scroll_names[s->touchpad_scroll];
+    if (s->middle_scroll == LABWC_MID_SCROLL_ON) return "onbutton";
+    return s->middle_scroll == LABWC_MID_SCROLL_OFF ? "none" : NULL;
 }
 
 static int render_line(FILE *out, char *line, const struct labwc_render_spec *s, int in_touchpad)
 {
-    const struct { const char *mark, *rc, *value; } keys[] = {
-        { "key=\"TERMINAL-KEY\"", "key_terminal", s->terminal },
-        { "key=\"HOME-KEY\"", "key_home", s->home },
-        { "key=\"LOCK-KEY\"", "key_lock", s->lock },
-        { "key=\"SEARCH-KEY\"", "key_search", s->search },
-        { "key=\"TABLET-KEY\"", "key_tablet", s->tablet },
-        { "key=\"IME-KEY\"", NULL, s->ime },
-    };
-    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
-        const char *at = strstr(line, keys[i].mark);
+    for (size_t i = 0; i < sizeof labwc_keys / sizeof *labwc_keys; i++) {
+        const char *mark = labwc_keys[i].mark, *at = strstr(line, mark);
         if (!at) continue;
-        const char *value = keys[i].value;
-        if (!value && keys[i].rc) value = keys_default(keys[i].rc);
+        const char *rc = labwc_keys[i].rc;
+        const char *value = *(const char *const *)((const char *)s + labwc_keys[i].offset);
+        if (!value && rc) value = keys_default(rc);
         if (!value || !*value) return 0;
         char *tokens = strdup(value), *save;
         if (!tokens) return -1;
@@ -73,12 +70,12 @@ static int render_line(FILE *out, char *line, const struct labwc_render_spec *s,
         for (char *p = strtok_r(tokens, ", \t", &save); p; p = strtok_r(NULL, ", \t", &save)) {
             char key[96];
             if (keys_to_labwc(p, key, sizeof key) < 0) {
-                if (s->bad_key) s->bad_key(keys[i].rc ? keys[i].rc : "key_ime", p, s->arg);
+                if (s->bad_key) s->bad_key(rc ? rc : "key_ime", p, s->arg);
                 continue;
             }
             size_t before = (size_t)(at - line);
             if (fwrite(line, 1, before, out) != before || fputs("key=\"", out) == EOF ||
-                xml_text(out, key) < 0 || fputc('"', out) == EOF || fputs(at + strlen(keys[i].mark), out) == EOF) {
+                xml_text(out, key) < 0 || fputc('"', out) == EOF || fputs(at + strlen(mark), out) == EOF) {
                 error = errno ? errno : EIO;
                 break;
             }
@@ -119,8 +116,8 @@ static int render_line(FILE *out, char *line, const struct labwc_render_spec *s,
 
 int labwc_render(const struct labwc_render_spec *s, char **xml, size_t *len)
 {
-    if (!s || !s->template_path || !xml || !len || s->clicks > LABWC_CLICK_POINTING ||
-        s->touchpad_scroll > LABWC_TP_SCROLL_NONE || s->middle_scroll > LABWC_MID_SCROLL_OFF) {
+    if (!s || !s->template_path || !xml || !len || (unsigned)s->clicks > LABWC_CLICK_POINTING ||
+        (unsigned)s->touchpad_scroll > LABWC_TP_SCROLL_NONE || (unsigned)s->middle_scroll > LABWC_MID_SCROLL_OFF) {
         errno = EINVAL;
         return -1;
     }
@@ -147,6 +144,50 @@ int labwc_render(const struct labwc_render_spec *s, char **xml, size_t *len)
     if (out && fclose(out) < 0 && !error) error = errno;
     if (error) { free(*xml); *xml = NULL; *len = 0; errno = error; return -1; }
     return 0;
+}
+
+int labwc_render_from_rc(const char *template_path, char **xml, size_t *len,
+                         void (*bad_key)(const char *, const char *, void *), void *arg)
+{
+    enum { CLICKS, SCROLL, CIRCULAR, MIDDLE, KEY_START };
+    char clicks[32] = "", scroll[32] = "", circular[32] = "", middle[32] = "";
+    char keys[sizeof labwc_keys / sizeof *labwc_keys][256];
+    struct conf_field fields[KEY_START + sizeof keys / sizeof *keys] = {
+        [CLICKS] = { "touchpad_clicks", clicks, sizeof clicks, 0 },
+        [SCROLL] = { "touchpad_scroll", scroll, sizeof scroll, 0 },
+        [CIRCULAR] = { "touchpad_circular", circular, sizeof circular, 0 },
+        [MIDDLE] = { "middle_button_scroll", middle, sizeof middle, 0 },
+    };
+    struct labwc_render_spec spec = {
+        .template_path = template_path, .clicks = LABWC_CLICK_TAP, .bad_key = bad_key, .arg = arg,
+    };
+    size_t count = KEY_START;
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+        if (labwc_keys[i].rc)
+            fields[count++] = (struct conf_field){ labwc_keys[i].rc, keys[i], sizeof keys[i], 0 };
+    }
+    if (rc_read_fields(fields, count) < 0) {
+        say("labwc: cannot read fallback settings: %s; using defaults", strerror(errno));
+    } else {
+        for (size_t i = 0, j = KEY_START; i < sizeof keys / sizeof *keys; i++) {
+            if (labwc_keys[i].rc && fields[j++].found)
+                *(const char **)((char *)&spec + labwc_keys[i].offset) = keys[i];
+        }
+        if (!strcmp(clicks, "pointing")) spec.clicks = LABWC_CLICK_POINTING;
+        else if (!strcmp(clicks, "press")) spec.clicks = LABWC_CLICK_DEFAULT;
+        if (fields[SCROLL].found) {
+            for (size_t i = 0; i < sizeof touchpad_scroll_names / sizeof *touchpad_scroll_names; i++) {
+                if (touchpad_scroll_names[i] && !strcmp(scroll, touchpad_scroll_names[i])) {
+                    spec.touchpad_scroll = i;
+                    break;
+                }
+            }
+        } else if (!strcmp(circular, "1")) spec.touchpad_scroll = LABWC_TP_SCROLL_CIRCULAR;
+        else if (!strcmp(circular, "0")) spec.touchpad_scroll = LABWC_TP_SCROLL_TWOFINGER;
+        if (!strcmp(middle, "on")) spec.middle_scroll = LABWC_MID_SCROLL_ON;
+        else if (!strcmp(middle, "off")) spec.middle_scroll = LABWC_MID_SCROLL_OFF;
+    }
+    return labwc_render(&spec, xml, len);
 }
 
 int rc_idle_policy_read(struct rc_idle_policy *out)

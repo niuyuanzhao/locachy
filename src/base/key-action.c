@@ -4,11 +4,16 @@
  * Shift), Ctrl with a digit as K_CTRL_0 + n, the function keys as K_F1 + n.
  * Super combinations are the desktop's and AltGr types, so neither is an
  * action here. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <ctype.h>
 #include <errno.h>
+#include <ftw.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 #include "base.h"
 
@@ -387,4 +392,42 @@ int keys_to_labwc(const char *key, char *out, size_t size)
         return -1;
     }
     return 0;
+}
+
+struct keymap_scan { char (*out)[48]; int count, max; };
+static _Thread_local struct keymap_scan *keymap_scan;
+
+static int collect_keymap(const char *path, const struct stat *st, int kind, struct FTW *ftw)
+{
+    if (kind != FTW_F || !S_ISREG(st->st_mode)) return 0;
+    const char *base = path + ftw->base;
+    size_t len = strlen(base);
+    if (len > 3 && !strcmp(base + len - 3, ".gz")) len -= 3;
+    else if (len > 4 && !strcmp(base + len - 4, ".zst")) len -= 4;
+    if (len <= 4 || memcmp(base + len - 4, ".map", 4)) return 0;
+    len -= 4;
+    char name[48];
+    if (len >= sizeof name || strspn(base, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.") < len)
+        return 0;
+    memcpy(name, base, len);
+    name[len] = '\0';
+    struct keymap_scan *scan = keymap_scan;
+    int i = 0, cmp = -1;
+    while (i < scan->count && (cmp = strcmp(scan->out[i], name)) < 0) i++;
+    if (cmp == 0) return 0;
+    if (i < scan->count)
+        memmove(scan->out + i + 1, scan->out + i, (size_t)(scan->count - i) * sizeof name);
+    memcpy(scan->out[i], name, len + 1);
+    return ++scan->count == scan->max;
+}
+
+int keys_list_keymaps(const char *dir, char out[][48], int max)
+{
+    if (max < 0 || (max > 0 && !out)) { errno = EINVAL; return -1; }
+    if (!max) return 0;
+    struct keymap_scan scan = { .out = out, .max = max };
+    keymap_scan = &scan;
+    int rc = nftw(dir ? dir : "/usr/share/kbd/keymaps", collect_keymap, 16, FTW_PHYS);
+    keymap_scan = NULL;
+    return rc < 0 ? -1 : scan.count;
 }

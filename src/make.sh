@@ -106,9 +106,12 @@ if [ "$cpu" = auto ]; then
     cand=$(gcc -march=native -Q --help=target 2>/dev/null | sed -n 's/^[[:space:]]*-march=[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)
     if [ -n "$cand" ] && [ "$cand" != "native" ] &&
         printf 'int f(void){return 0;}\n' | gcc -O2 -march="$cand" -x c - -c -o "$b/cpu-probe.o" 2>/dev/null; then
-        gcc -march="$cand" -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define \(__[A-Za-z0-9_]*\).*/\1/p' | sort -u >"$b/cpu-cand"
-        gcc -march=native -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define \(__[A-Za-z0-9_]*\).*/\1/p' | sort -u >"$b/cpu-nat"
-        if [ -s "$b/cpu-cand" ] && [ -s "$b/cpu-nat" ] && [ -z "$(comm -23 "$b/cpu-cand" "$b/cpu-nat")" ]; then
+        for probe in candidate native; do
+            [ "$probe" = native ] && march=native || march=$cand
+            gcc -march="$march" -dM -E -x c /dev/null 2>/dev/null |
+                sed -n 's/^#define \(__[A-Za-z0-9_]*\).*/\1/p' | sort -u >"$b/cpu-$probe"
+        done
+        if [ -s "$b/cpu-candidate" ] && [ -s "$b/cpu-native" ] && [ -z "$(comm -23 "$b/cpu-candidate" "$b/cpu-native")" ]; then
             cpu=$cand
         elif printf 'int f(void){return 0;}\n' | gcc -O2 -march=native -x c - -c -o "$b/cpu-probe.o" 2>/dev/null; then
             cpu=native
@@ -548,22 +551,39 @@ done
 # arguments becomes command and arguments.
 migrate_conf() { # CONF
     _cfg_helper=${LOCACHY_CONFIG:-$src/link/locachy_config.py}
-    if grep -q '^packages=' "$1" && ! grep -q '^package=' "$1"; then
-        words=$(sed -n 's/^packages="\(.*\)"$/\1/p' "$1" | tail -n 1)
-        first=${words%% *}
-        rest=""
-        [ "$first" = "$words" ] || rest=${words#* }
-        python3 -I "$_cfg_helper" change "$1" -- packages "package=$first" "extras=$rest"
-        echo "make: $1: packages are now package ($first) and extras ($rest)"
-    fi
-    if ! grep -q '^arguments=' "$1"; then
-        words=$(sed -n 's/^command="\(.*\)"$/\1/p' "$1" | tail -n 1)
-        first=${words%% *}
-        if [ "$first" != "$words" ]; then
-            python3 -I "$_cfg_helper" change "$1" -- "command=$first" "arguments=${words#* }"
-            echo "make: $1: its command is now command ($first) and arguments (${words#* })"
-        fi
-    fi
+    python3 -I -B - "$_cfg_helper" "$1" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+
+helper = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(helper.parent))
+spec = importlib.util.spec_from_file_location("locachy_config", helper)
+cfg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cfg)
+
+path = sys.argv[2]
+changes = {}
+def migrate(raw):
+    changes.clear()
+    values = cfg.parse_conf_text(raw.decode("utf-8", "surrogateescape")) if raw is not None else {}
+    if "packages" in values and "package" not in values:
+        package, _, extras = values["packages"].partition(" ")
+        changes.update(
+            packages=None,
+            package=package.encode("utf-8", "surrogateescape"),
+            extras=extras.encode("utf-8", "surrogateescape"),
+        )
+    command, sep, args = values.get("command", "").partition(" ")
+    if sep and "arguments" not in values:
+        changes.update(
+            command=command.encode("utf-8", "surrogateescape"),
+            arguments=args.encode("utf-8", "surrogateescape"),
+        )
+    return cfg.edit_conf_bytes(raw, changes) if changes else cfg.UNCHANGED
+
+if cfg.transaction(path, migrate):
+    print(f"make: {path}: migrated {', '.join(k for k, v in changes.items() if v is not None)}")
+PY
 }
 for conf in /etc/locachy/containers/*.conf; do
     [ ! -f "$conf" ] || migrate_conf "$conf"

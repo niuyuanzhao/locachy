@@ -17,7 +17,7 @@ Secure Boot on.
 Writes STAGING/root (the packages unpacked, modules indexed by depmod) and
 STAGING/chain.json (release, package versions, kernel version, file paths).
 """
-import functools
+from contextlib import nullcontext
 import gzip
 import html.parser
 import io
@@ -42,15 +42,13 @@ NS = {"repo": "http://linux.duke.edu/metadata/repo", "common": "http://linux.duk
 POLICY = locachy_network.HttpsPolicy(max_time=600, connect_timeout=30)
 
 
-def fetch(url):
-    out = io.BytesIO()
-    locachy_network.stream_https(url, out, policy=POLICY)
-    return out.getvalue()
-
-
-def download(url, dest, sha256):
-    with open(dest, "wb") as out:
-        locachy_network.stream_https(url, out, policy=POLICY, digest=("sha256", sha256))
+def fetch(url, dest=None, sha256=None):
+    output = nullcontext(io.BytesIO()) if dest is None else open(dest, "wb")
+    with output as out:
+        locachy_network.stream_https(url, out, policy=POLICY,
+                                     digest=("sha256", sha256) if sha256 is not None else None)
+        if dest is None:
+            return out.getvalue()
 
 
 class Links(html.parser.HTMLParser):
@@ -77,11 +75,6 @@ def newest_release():
     raise RuntimeError("no released Fedora with an x86_64 Everything repository")
 
 
-def evr_key(evr):
-    epoch, version, release = evr
-    return functools.cmp_to_key(locachy_stack.vercmp)(f"{epoch}:{version}-{release}")
-
-
 def packages_of(repo, work):
     repomd = ET.fromstring(fetch(repo + "/repodata/repomd.xml"))
     for data in repomd.findall("repo:data", NS):
@@ -94,7 +87,7 @@ def packages_of(repo, work):
     if checksum.get("type") != "sha256":
         raise RuntimeError(f"{repo}: primary metadata checksum is {checksum.get('type')}, not sha256")
     path = work / Path(href).name
-    download(f"{repo}/{href}", path, checksum.text.strip())
+    fetch(f"{repo}/{href}", path, checksum.text.strip())
     if href.endswith(".zst"):
         stream = subprocess.Popen(["zstd", "-dc", str(path)], stdout=subprocess.PIPE).stdout
     elif href.endswith(".gz"):
@@ -115,7 +108,8 @@ def packages_of(repo, work):
                 raise RuntimeError(f"{repo}: {name} checksum is {sha.get('type')}, not sha256")
             item = {"name": name, "evr": evr, "sha256": sha.text.strip(), "repo": repo,
                     "href": element.find("common:location", NS).get("href")}
-            if name not in found or evr_key(evr) > evr_key(found[name]["evr"]):
+            if name not in found or locachy_stack.vercmp("{}:{}-{}".format(*evr),
+                                                         "{}:{}-{}".format(*found[name]["evr"])) > 0:
                 found[name] = item
         element.clear()
     path.unlink()
@@ -149,7 +143,7 @@ def main():
     for name in PACKAGES:
         item = chosen[name]
         rpm = work / Path(item["href"]).name
-        download(f"{item['repo']}/{item['href']}", rpm, item["sha256"])
+        fetch(f"{item['repo']}/{item['href']}", rpm, item["sha256"])
         subprocess.run(["bsdtar", "-xf", str(rpm), "-C", str(root)], check=True)
         rpm.unlink()
         print(f"sb-chain: Fedora {release} {name} {'-'.join(item['evr'][1:])} (SHA-256 checked)", flush=True)
@@ -171,15 +165,15 @@ def main():
     if not lib.exists():
         lib.symlink_to("usr/lib")
     subprocess.run(["depmod", "-b", str(root), kver], check=True)
-    def efi(name):
-        # Where the packages put it: /usr/lib/efi/PKG/VERSION/EFI/fedora
-        # (newer) or /boot/efi/EFI/fedora (older).
+    files = {}
+    # Where the packages put it: /usr/lib/efi/PKG/VERSION/EFI/fedora
+    # (newer) or /boot/efi/EFI/fedora (older).
+    for label, name in (("shim", "shimx64.efi"), ("mokmanager", "mmx64.efi"), ("grub", "grubx64.efi")):
         found = sorted(root.glob(f"usr/lib/efi/*/*/EFI/fedora/{name}")) or sorted(root.glob(f"boot/efi/EFI/fedora/{name}"))
         if len(found) != 1:
             raise RuntimeError(f"expected one {name} in Fedora's packages, found: {[str(p) for p in found]}")
-        return found[0]
-    files = {"shim": efi("shimx64.efi"), "mokmanager": efi("mmx64.efi"), "grub": efi("grubx64.efi"),
-             "kernel": usr_modules / kver / "vmlinuz", "modules": usr_modules / kver}
+        files[label] = found[0]
+    files.update(kernel=usr_modules / kver / "vmlinuz", modules=usr_modules / kver)
     (staging / "chain.json").write_text(json.dumps({
         "release": release, "kernel_version": kver,
         "packages": {n: "-".join(chosen[n]["evr"][1:]) for n in PACKAGES},

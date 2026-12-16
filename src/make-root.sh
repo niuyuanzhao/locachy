@@ -410,7 +410,8 @@ cpu_macros() {
     chroot "$root" gcc "-march=$1" -dM -E -x c /dev/null | sed -n 's/^#define \(__[A-Z0-9_]*__\) 1$/\1/p' | sort -u
 }
 need=$(cpu_macros "$cpu") || die "gcc has no CPU $cpu"
-lacking=$(comm -23 <(printf '%s\n' "$need") <(cpu_macros native | sort -u) | tr '\n' ' ')
+native=$(cpu_macros native) || die "gcc cannot identify the native CPU"
+lacking=$(comm -23 <(printf '%s\n' "$need") <(printf '%s\n' "$native") | tr '\n' ' ')
 [ -z "${lacking// }" ] || die "this machine's CPU has not what code for $cpu uses: $lacking"
 
 echo "== the system's repositories and keyring"

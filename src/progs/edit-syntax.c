@@ -40,6 +40,7 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 
+#include "base.h"
 #include "edit-syntax.h"
 #include "file-io.h"
 #include "theme.h"
@@ -509,7 +510,7 @@ struct syntax *syntax_new(int lang, char *why, size_t size)
 {
     why[0] = '\0';
     if (lang < 0 || lang >= NLANGS) return NULL;
-    if (!load(lang)) { snprintf(why, size, "%s", loaded[lang].why); return NULL; }
+    if (!load(lang)) { base_copy_z(why, size, loaded[lang].why); return NULL; }
     struct syntax *s = calloc(1, sizeof *s);
     if (!s) { snprintf(why, size, "no memory"); return NULL; }
     s->lang = lang; s->epoch = 1; s->dirty = 1;
@@ -903,6 +904,22 @@ static void paint_inline(struct syntax *s, const struct buffer *b, TSTreeCursor 
     ts_tree_cursor_goto_parent(walk);
 }
 
+static int syntax_range(struct syntax *s, const struct buffer *buf, size_t from, size_t to,
+                        uint32_t *colour, unsigned char *styles, const char **names)
+{
+    if (!s || s->off || !s->tree || !buf) return 0;
+    size_t count;
+    struct span *spans = spans_of(&loaded[s->lang], ts_tree_root_node(s->tree), buf, from, to, &count);
+    paint(spans, count, from, to, colour, styles, names);
+    free(spans);
+    if (s->inline_parser && loaded[MARKDOWN_INLINE].query) {
+        TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
+        paint_inline(s, buf, &walk, from, to, colour, styles, names);
+        ts_tree_cursor_delete(&walk);
+    }
+    return 1;
+}
+
 int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t to,
                  uint32_t *colour, unsigned char *styles)
 {
@@ -912,17 +929,7 @@ int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t
         if (colour) colour[i] = normal;
         if (styles) styles[i] = 0;
     }
-    if (!s || s->off || !s->tree || !buf) return 0;
-    size_t count;
-    struct span *spans = spans_of(&loaded[s->lang], ts_tree_root_node(s->tree), buf, from, to, &count);
-    paint(spans, count, from, to, colour, styles, NULL);
-    free(spans);
-    if (s->inline_parser && loaded[MARKDOWN_INLINE].query) {
-        TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
-        paint_inline(s, buf, &walk, from, to, colour, styles, NULL);
-        ts_tree_cursor_delete(&walk);
-    }
-    return 1;
+    return syntax_range(s, buf, from, to, colour, styles, NULL);
 }
 
 void syntax_colours(struct syntax *s, struct buffer *b, size_t start, size_t end, uint32_t *colour)
@@ -933,15 +940,6 @@ void syntax_colours(struct syntax *s, struct buffer *b, size_t start, size_t end
 const char *syntax_capture_at(struct syntax *s, struct buffer *b, size_t at)
 {
     const char *name = "";
-    if (!s || s->off || !s->tree || !b) return name;
-    size_t count;
-    struct span *spans = spans_of(&loaded[s->lang], ts_tree_root_node(s->tree), b, at, at + 1, &count);
-    paint(spans, count, at, at + 1, NULL, NULL, &name);
-    free(spans);
-    if (s->inline_parser && loaded[MARKDOWN_INLINE].query) {
-        TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
-        paint_inline(s, b, &walk, at, at + 1, NULL, NULL, &name);
-        ts_tree_cursor_delete(&walk);
-    }
+    syntax_range(s, b, at, at + 1, NULL, NULL, &name);
     return name;
 }

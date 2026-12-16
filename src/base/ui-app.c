@@ -1,5 +1,6 @@
 /* Canonical full-screen / window TUI application shell (ui-app.h). */
 #include <errno.h>
+#include <limits.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
 #include <string.h>
@@ -10,6 +11,8 @@
  * real renderer is already linked by programs that open a screen. */
 extern __typeof__(screen_draw_outputs) screen_draw_outputs __attribute__((weak));
 extern __typeof__(screen_output_select) screen_output_select __attribute__((weak));
+/* Keep the log diagnostic usable in fixtures without i18n. */
+static __typeof__(base_tr) app_translate __attribute__((weakref("base_tr")));
 
 static int step_selectable(int target, int count, int scan_dir, int (*is_title)(int, void *), void *arg)
 {
@@ -30,12 +33,9 @@ static int has_sidebar(const struct ui_app *app, int cols, int for_focus)
             (app->sidebar_single_pane && (for_focus || app->focus == UI_FOCUS_SIDEBAR)));
 }
 
-static void app_put_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg)
+static const char *app_notice_text(const struct ui_app *app)
 {
-    if (!s || width <= 0) return;
-    char fit[256];
-    ui_fit(fit, sizeof fit, s, width, pad);
-    screen_text(col, row, fit, fg, bg);
+    return app->notice_buf ? app->notice_buf->text : app->notice;
 }
 
 static int app_result(struct ui_app *app, int r, int *result)
@@ -54,7 +54,8 @@ void ui_app_layout_calc(struct ui_app *app, int cols, int rows)
     struct ui_app_layout l = { .cols = cols, .rows = rows };
     int sb = has_sidebar(app, cols, 0), top = app->content_top > 0 ? app->content_top : 1;
     int bottom = rows > 2 ? rows - 1 : rows, mx = 0, mw = cols, pr = 0;
-    if ((app->reserve_notice || (app->notice && app->notice[0])) && bottom > top + 1)
+    const char *notice = app_notice_text(app);
+    if ((app->reserve_notice || (notice && notice[0])) && bottom > top + 1)
         l.notice = (struct ui_rect){ 0, --bottom, cols, 1 };
     if (rows > 1) l.footer = (struct ui_rect){ 0, rows - 1, cols, 1 };
     if (sb) {
@@ -100,16 +101,6 @@ static void app_draw_row(struct ui_app *app, int i, int repaint, uint32_t bg)
     if (app->draw_row) app->draw_row(i, r, !title && i == app->list_sel, app->focus == UI_FOCUS_LIST, app->arg);
 }
 
-static void app_draw_notice(struct ui_app *app, uint32_t bg)
-{
-    struct ui_rect r = app->layout.notice;
-    if (r.rows <= 0) return;
-    screen_fill(r.col, r.row, r.cols, r.rows, bg);
-    if (!app->notice || !app->notice[0]) return;
-    uint32_t fg = theme_rgb(app->notice_role ? (enum theme_role)app->notice_role : THEME_ACCENT_TEXT, 0x80C0FF);
-    app_put_fit(r.col + 1, r.row, app->notice, r.cols - 2, 0, fg, bg);
-}
-
 static void app_paint(int output, int is_input, void *arg)
 {
     struct ui_app *app = arg;
@@ -136,13 +127,13 @@ static void app_paint(int output, int is_input, void *arg)
     }
     if (is_input && !app->multi_output && app->retain_frame && app->dirty == UI_APP_ROW_DIRTY &&
         !app->draw_body && l->body.cols > 0 && l->body.rows > 0 &&
+        (app->list_count > 0 || !app->empty_msg) &&
         app->painted_gen == app->frame_gen && app->painted_focus == app->focus &&
         app->painted_count == app->list_count && app->painted_top == app->list_top && app->painted_output == output &&
         memcmp(&app->painted, l, sizeof *l) == 0) {
         if (app->painted_sel != app->list_sel) app_draw_row(app, app->painted_sel, 1, bg);
         app_draw_row(app, app->list_sel, 1, bg);
-        app_draw_notice(app, bg);
-        goto done;
+        goto notice;
     }
     ui_hits_clear();
     screen_fill(0, 0, cols, rows, bg);
@@ -161,7 +152,7 @@ static void app_paint(int output, int is_input, void *arg)
             uint32_t rbg = sel ? (app->focus == UI_FOCUS_SIDEBAR ? acc : bg) : panel;
             uint32_t rfg = title ? dim : sel ? (app->focus == UI_FOCUS_SIDEBAR ? on_acc : acc_t) : fg;
             screen_fill(0, l->sidebar.row + r, l->sidebar.cols, 1, rbg);
-            app_put_fit(1, l->sidebar.row + r, txt ? txt : "", l->sidebar.cols - 2, 1, rfg, rbg);
+            ui_draw_fit(1, l->sidebar.row + r, txt ? txt : "", l->sidebar.cols - 2, 1, rfg, rbg);
             if (!title) ui_hit(0, l->sidebar.row + r, l->sidebar.cols, 1, UI_APP_HIT_SIDEBAR + r);
         }
     } else if (l->tabs.rows > 0) {
@@ -173,7 +164,7 @@ static void app_paint(int output, int is_input, void *arg)
             snprintf(btn, sizeof btn, " %s ", txt ? txt : "");
             int w = ui_cells(btn);
             if (x + w > l->tabs.cols) w = l->tabs.cols - x;
-            app_put_fit(x, l->tabs.row, btn, w, 0, sel ? on_acc : fg, sel ? acc : panel);
+            ui_draw_fit(x, l->tabs.row, btn, w, 0, sel ? on_acc : fg, sel ? acc : panel);
             ui_hit(x, l->tabs.row, w, 1, UI_APP_HIT_TAB + i);
             x += w + 1;
         }
@@ -182,13 +173,19 @@ static void app_paint(int output, int is_input, void *arg)
     if (l->header.rows > 0 && app->draw_header) app->draw_header(l->header, app->arg);
     if (l->body.rows > 0 && l->body.cols > 0) {
         if (app->draw_body) app->draw_body(l->body, app->focus == UI_FOCUS_LIST, app->arg);
-        else for (int r = 0; r < l->body.rows && r < app->list_count - app->list_top; r++)
+        else if (app->list_count == 0 && app->empty_msg && app->empty_msg[0]) {
+            struct ui_rect r = l->body;
+            int role = app->empty_role, indent = r.cols > 4 ? 2 : 0;
+            uint32_t color = role > 0 && role < THEME_ROLE_COUNT ?
+                theme_rgb((enum theme_role)role, role == THEME_ERROR ? 0xFF9090 : dim) : dim;
+            ui_draw_fit(r.col + indent, r.row + (r.rows > 1), app->empty_msg, r.cols - 2 * indent, 0, color, bg);
+        } else for (int r = 0; r < l->body.rows && r < app->list_count - app->list_top; r++)
             app_draw_row(app, app->list_top + r, 0, bg);
     }
     if (l->pane.rows > 0 && app->pane) {
         uint32_t bar_bg = app->focus == UI_FOCUS_PANE ? acc : panel, bar_fg = app->focus == UI_FOCUS_PANE ? on_acc : acc_t;
         screen_fill(l->pane_bar.col, l->pane_bar.row, l->pane_bar.cols, 1, bar_bg);
-        app_put_fit(l->pane_bar.col + 1, l->pane_bar.row, app->pane_title, l->pane_bar.cols - 2, 0, bar_fg, bar_bg);
+        ui_draw_fit(l->pane_bar.col + 1, l->pane_bar.row, app->pane_title, l->pane_bar.cols - 2, 0, bar_fg, bar_bg);
         ui_hit(l->pane_bar.col, l->pane_bar.row, l->pane_bar.cols, 1, UI_APP_HIT_PANE);
         app->pane->area = l->pane;
         app->pane->hit = UI_APP_HIT_PANE;
@@ -197,7 +194,6 @@ static void app_paint(int output, int is_input, void *arg)
         ui_pane_draw(app->pane);
     }
 
-    app_draw_notice(app, bg);
     if (l->footer.rows > 0) {
         screen_fill(0, l->footer.row, cols, 1, panel);
         int x = 1;
@@ -214,10 +210,23 @@ static void app_paint(int output, int is_input, void *arg)
                 x += w + 1;
             }
         }
-        if (app->footer && app->footer[0]) app_put_fit(x, l->footer.row, app->footer, cols - x - 1, 0, dim, panel);
+        if (app->footer && app->footer[0]) ui_draw_fit(x, l->footer.row, app->footer, cols - x - 1, 0, dim, panel);
     }
 
+notice:
+    if (l->notice.rows > 0) {
+        struct ui_rect r = l->notice;
+        screen_fill(r.col, r.row, r.cols, r.rows, bg);
+        const char *notice = app_notice_text(app);
+        if (notice && notice[0]) {
+            int role = app->notice_buf ? app->notice_buf->role : app->notice_role;
+            if (role <= 0 || role >= THEME_ROLE_COUNT) role = THEME_ACCENT_TEXT;
+            uint32_t legacy = app->notice_buf && role == THEME_ERROR ? 0xFF9090 : 0x80C0FF;
+            ui_draw_fit(r.col + 1, r.row, notice, r.cols - 2, 0, theme_rgb((enum theme_role)role, legacy), bg);
+        }
+    }
 done:
+    if (app->post_paint) app->post_paint(app, app->arg);
     if (!is_input) {
         app->sidebar_top = sb_top; app->list_top = list_top;
         if (saved_pane) *saved_pane = pane;
@@ -230,12 +239,82 @@ done:
     }
 }
 
-void ui_app_draw(struct ui_app *app)
+static void app_draw(struct ui_app *app)
 {
     int output = screen_output_current();
     if (app->multi_output && screen_is_extended() && screen_draw_outputs) screen_draw_outputs(output, app_paint, app);
     else { app_paint(output, 1, app); screen_flush(); }
     app->dirty = 0;
+}
+
+void ui_app_draw(struct ui_app *app)
+{
+    if (app->on_sync) app->on_sync(app, app->arg);
+    app_draw(app);
+}
+
+void ui_app_underlay(void *opaque)
+{
+    struct ui_app *app = opaque;
+    if (app->on_sync) app->on_sync(app, app->arg);
+    app->dirty = 1; /* Both the underlay and the frame after dismissal need full paints. */
+    app_paint(screen_output_current(), 1, app);
+}
+
+static struct ui_kv_row app_log_pane_line(int i, char *buf, size_t size, void *arg)
+{
+    (void)buf; (void)size;
+    return (struct ui_kv_row){ .value = ui_log_line(arg, (size_t)i, NULL), .indent = 1, .right_pad = 1 };
+}
+
+void ui_app_sync_log_pane(struct ui_app *app, struct ui_log *l, const char *path, const char *title)
+{
+    struct ui_pane *p = app->pane;
+    if (!p) return;
+    if (app->pane_title != title) app->dirty = 1;
+    app->pane_title = title;
+    if (!p->line || p->line == app_log_pane_line) {
+        p->line = app_log_pane_line;
+        p->arg = l;
+    }
+    size_t old_top = l->top, old_count = l->count + !!l->used;
+    l->top = p->top > 0 ? (size_t)p->top : 0;
+    l->view_rows = p->area.rows > 0 ? (size_t)p->area.rows : 1;
+    int result = ui_log_tail_path(l, path);
+    if (result < 0 && errno != EAGAIN) {
+        int error = errno;
+        ui_log_reset(l);
+        if (app->notice_buf) {
+            const char *msg = N_("Cannot read %s: %s");
+            struct ui_notice notice = {0};
+            ui_notice_set(&notice, THEME_ERROR, app_translate ? app_translate(msg) : msg, path, strerror(error));
+            /* Do not clobber a caller's own notice (e.g. pending keys/providers). */
+            int owns = app->log_notice.text[0] &&
+                       app->notice_buf->role == app->log_notice.role &&
+                       strcmp(app->notice_buf->text, app->log_notice.text) == 0;
+            if (!app->notice_buf->text[0] || owns) {
+                if (app->notice_buf->role != notice.role || strcmp(app->notice_buf->text, notice.text))
+                    app->dirty = 1;
+                *app->notice_buf = notice;
+                app->log_notice = notice;
+            } else {
+                app->log_notice.text[0] = '\0';
+            }
+        } else fprintf(stderr, "Cannot read %s: %s\n", path, strerror(error));
+    } else if (result >= 0 && app->log_notice.text[0]) {
+        if (app->notice_buf &&
+            app->notice_buf->role == app->log_notice.role &&
+            strcmp(app->notice_buf->text, app->log_notice.text) == 0) {
+            app->notice_buf->text[0] = '\0';
+            app->dirty = 1;
+        }
+        app->log_notice.text[0] = '\0';
+    }
+    size_t count = l->count + !!l->used, max = count > l->view_rows ? count - l->view_rows : 0;
+    if (l->top > max) l->top = max;
+    p->nlines = count > INT_MAX ? INT_MAX : (int)count;
+    p->top = l->top > INT_MAX ? INT_MAX : (int)l->top;
+    if (result > 0 || count != old_count || l->top != old_top) app->dirty = 1;
 }
 
 static int emit(struct ui_app *app, enum ui_app_event ev, int idx, const struct ui_input *in, int redraw)
@@ -259,6 +338,7 @@ int ui_app_step(struct ui_app *app, int key, int mods)
         }
     }
     struct ui_input in = ui_input_decode(key, mods, 1);
+    if (app->raw_pointer && key == K_POINTER) return emit(app, UI_APP_EV_POINTER, in.pointer.hit, &in, 0);
     int act = in.action, pane_on = app->pane != NULL && app->pane_visible;
     if (key == K_CLOSE || act == ACT_QUIT) {
         if (!app->on_quit || app->on_quit(app->arg)) return UI_APP_QUIT;
@@ -280,21 +360,19 @@ int ui_app_step(struct ui_app *app, int key, int mods)
             if (pane_on && ptr.hit == UI_APP_HIT_PANE)
                 return ui_pane_key(app->pane, key, mods) == UI_PANE_REDRAW ? app_result(app, UI_APP_REDRAW, NULL) : UI_APP_CONT;
             struct ui_rect sb = app->layout.sidebar, bd = app->layout.body;
-            if (has_sidebar(app, app->layout.cols, 0) && e->col >= sb.col && e->col < sb.col + sb.cols &&
-                e->row >= sb.row && e->row < sb.row + sb.rows) {
-                app->sidebar_top -= e->wheel * 2;
-                if (sb.rows <= 0 || app->sidebar_count <= 0) app->sidebar_top = 0;
-                else ui_scroll_to_entry_arg(-1, app->sidebar_count, sb.rows, &app->sidebar_top, NULL, NULL);
+            int sidebar = has_sidebar(app, app->layout.cols, 0) && e->col >= sb.col &&
+                          e->col < sb.col + sb.cols && e->row >= sb.row && e->row < sb.row + sb.rows;
+            int body = !app->draw_body && e->col >= bd.col && e->col < bd.col + bd.cols &&
+                       e->row >= bd.row && e->row < bd.row + bd.rows;
+            if (sidebar || (body && !app->wheel_moves_sel)) {
+                int *top = sidebar ? &app->sidebar_top : &app->list_top;
+                int count = sidebar ? app->sidebar_count : app->list_count, rows = sidebar ? sb.rows : bd.rows;
+                *top -= e->wheel * (sidebar ? 2 : 3);
+                if (rows <= 0 || count <= 0) *top = 0;
+                else ui_scroll_to_entry_arg(-1, count, rows, top, NULL, NULL);
                 return app_result(app, UI_APP_REDRAW, NULL);
             }
-            if (!app->draw_body && e->col >= bd.col && e->col < bd.col + bd.cols &&
-                e->row >= bd.row && e->row < bd.row + bd.rows) {
-                if (!app->wheel_moves_sel) {
-                    app->list_top -= e->wheel * 3;
-                    if (bd.rows <= 0 || app->list_count <= 0) app->list_top = 0;
-                    else ui_scroll_to_entry_arg(-1, app->list_count, bd.rows, &app->list_top, NULL, NULL);
-                    return app_result(app, UI_APP_REDRAW, NULL);
-                }
+            if (body) {
                 int step = e->wheel > 0 ? -1 : 1;
                 int next = step_selectable(app->list_sel + step, app->list_count, step, app->list_is_title, app->arg);
                 if (next == app->list_sel) return UI_APP_CONT;
@@ -302,31 +380,26 @@ int ui_app_step(struct ui_app *app, int key, int mods)
                 return emit(app, UI_APP_EV_SELECT, next, &in, 1);
             }
         } else if (pk == UI_POINTER_CLICK || pk == UI_POINTER_DOUBLE) {
-            int i;
-            if (ptr.hit >= UI_APP_HIT_SIDEBAR && ptr.hit < UI_APP_HIT_TAB &&
-                (i = ptr.hit - UI_APP_HIT_SIDEBAR + app->sidebar_top) >= 0 &&
-                i < app->sidebar_count) {
-                app->sidebar_sel = i;
+            const int hits[] = { UI_APP_HIT_SIDEBAR, UI_APP_HIT_TAB, UI_APP_HIT_LIST, UI_APP_HIT_PANE };
+            const int tops[] = { app->sidebar_top, 0, app->list_top };
+            const int counts[] = { app->sidebar_count, app->tab_count, app->list_count };
+            int *sels[] = { &app->sidebar_sel, &app->tab_sel, &app->list_sel };
+            enum ui_app_event list_event = pk == UI_POINTER_DOUBLE || app->single_click_activate ?
+                                           UI_APP_EV_ACTIVATE : UI_APP_EV_SELECT;
+            const enum ui_app_event events[] = { UI_APP_EV_SIDEBAR, UI_APP_EV_TAB, list_event };
+            for (int lane = 0; lane < 3; lane++) {
+                if (ptr.hit < hits[lane] || ptr.hit >= hits[lane + 1]) continue;
+                int i = ptr.hit - hits[lane] + tops[lane];
+                if (i < 0 || i >= counts[lane]) break;
+                *sels[lane] = i;
                 app->focus = UI_FOCUS_LIST;
-                return emit(app, UI_APP_EV_SIDEBAR, i, &in, 1);
-            }
-            if (ptr.hit >= UI_APP_HIT_TAB && ptr.hit < UI_APP_HIT_LIST &&
-                (i = ptr.hit - UI_APP_HIT_TAB) >= 0 && i < app->tab_count) {
-                app->tab_sel = i;
-                app->focus = UI_FOCUS_LIST;
-                return emit(app, UI_APP_EV_TAB, i, &in, 1);
-            }
-            if (ptr.hit >= UI_APP_HIT_LIST && ptr.hit < UI_APP_HIT_PANE &&
-                (i = app->list_top + ptr.hit - UI_APP_HIT_LIST) >= 0 && i < app->list_count) {
-                app->focus = UI_FOCUS_LIST;
-                app->list_sel = i;
-                return emit(app, pk == UI_POINTER_DOUBLE || app->single_click_activate ?
-                            UI_APP_EV_ACTIVATE : UI_APP_EV_SELECT, i, &in, 1);
+                return emit(app, events[lane], i, &in, 1);
             }
             if (ptr.hit == UI_APP_HIT_PANE && pane_on) {
                 app->focus = UI_FOCUS_PANE;
                 return emit(app, UI_APP_EV_POINTER, ptr.hit, &in, 1);
             }
+            int i;
             if (ptr.hit >= UI_APP_HIT_BUTTON && ptr.hit < UI_APP_HIT_USER &&
                 (i = ptr.hit - UI_APP_HIT_BUTTON) >= 0 && i < app->nbuttons)
                 return emit(app, UI_APP_EV_BUTTON, app->buttons[i].id, &in, 0);
@@ -334,7 +407,14 @@ int ui_app_step(struct ui_app *app, int key, int mods)
         return emit(app, UI_APP_EV_POINTER, ptr.hit, &in, 0);
     }
 
-    if (act == ACT_HELP && app->on_help) { app->on_help(app->arg); return app_result(app, UI_APP_REDRAW, NULL); }
+    if (act == ACT_HELP && (app->on_help || app->help.lines)) {
+        if (app->on_help) app->on_help(app->arg);
+        else if (ui_help(app->help.title, app->help.lines) == ACT_QUIT) {
+            if (!app->on_quit || app->on_quit(app->arg)) return UI_APP_QUIT;
+            key_close_kept();
+        }
+        return app_result(app, UI_APP_REDRAW, NULL);
+    }
     int sb_focus = has_sidebar(app, app->layout.cols, 1);
     if ((act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD) && (sb_focus || pane_on)) {
         enum ui_app_focus order[3];
@@ -392,8 +472,9 @@ int ui_app_run(struct ui_app *app)
     screen_cursor(CURSOR_ARROW);
     for (;;) {
         if (app->on_tick && app_result(app, app->on_tick(app, app->arg), &result)) break;
+        if (app->on_sync) app->on_sync(app, app->arg);
         if (app->dirty || app->painted_gen != app->frame_gen ||
-            app->layout.cols != screen_cols() || app->layout.rows != screen_rows()) ui_app_draw(app);
+            app->layout.cols != screen_cols() || app->layout.rows != screen_rows()) app_draw(app);
         struct pollfd *fds = app->extra_fds;
         size_t nfds = app->nextra_fds;
         errno = 0;

@@ -5,9 +5,12 @@
 #include <string.h>
 #include "base.h"
 #define rc_get fixture_rc_get
+#define rc_read_fields fixture_rc_read_fields
+static int fixture_rc_read_fields(struct conf_field *fields, size_t count);
 static int fixture_rc_get(const char *key, char *out, size_t size);
 #include "../base/ime.c"
 #undef rc_get
+#undef rc_read_fields
 
 uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
 int keys_modifiers(void) { return 0; }
@@ -15,10 +18,13 @@ int keys_modifiers(void) { return 0; }
 static int cn_enabled, en_enabled;
 static const char *width_keys_rc; /* key_ime_width_cn; NULL: not in rc.conf */
 
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
+static int fixture_rc_read_fields(struct conf_field *fields, size_t count)
 {
-    fn("ime_chinese", cn_enabled ? "1" : "0", arg);
-    fn("ime_english", en_enabled ? "1" : "0", arg);
+    for (size_t i = 0; i < count; i++) {
+        int enabled = !strcmp(fields[i].name, "ime_chinese") ? cn_enabled : en_enabled;
+        snprintf(fields[i].out, fields[i].size, "%d", enabled);
+        fields[i].found = 1;
+    }
     return 0;
 }
 

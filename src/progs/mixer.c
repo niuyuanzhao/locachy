@@ -10,10 +10,8 @@
 #endif
 #include <linux/input-event-codes.h>
 #include <math.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "audio.h"
@@ -38,7 +36,7 @@
 #define HIT_BAR     (UI_APP_HIT_USER + 256)
 
 enum mixer_tab { TAB_OUTPUTS = 0, TAB_INPUTS, TAB_PLAYBACK, TAB_RECORDING, TAB_PROFILES, NTABS };
-enum mixer_btn { BTN_DEFAULT = 1, BTN_MUTE, BTN_TEST, BTN_ROUTE, BTN_PROFILE, BTN_RECONNECT, BTN_HELP };
+enum mixer_button { BTN_ACTIVATE, BTN_MUTE, BTN_TEST, BTN_RECONNECT, BTN_HELP };
 
 struct mixer_cols {
     int badge_x, badge_w, name_x, name_w, target_x, target_w, vol_x, vol_w, bar_x, bar_w, stat_x, stat_w;
@@ -62,8 +60,8 @@ static int mon_is_mic_test, mic_test_active;
 static uint32_t mon_node_id, mic_test_id;
 static int64_t mic_test_until_ms, last_tick_ms;
 
-static int drag_row = -1, quit_asked, notice_role = THEME_ACCENT_TEXT;
-static char notice[320];
+static int drag_row = -1;
+static struct ui_notice notice;
 static struct pollfd pw_pfd;
 static struct ui_app mixer_app;
 
@@ -81,232 +79,131 @@ static const struct ui_help_line mixer_keys[] = {
 
 /* --- State, tests, and user actions --- */
 
-__attribute__((format(printf, 2, 3)))
-static void say_notice(int role, const char *fmt, ...)
+static const struct audio_node *selected_node(void)
 {
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(notice, sizeof notice, fmt, ap);
-    va_end(ap);
-    notice_role = role;
+    int row = tab_sel[cur_tab];
+    return cur_tab != TAB_PROFILES && row >= 0 && row < tab_count ? &au.nodes[tab_items[row]] : NULL;
 }
 
-static void rebuild_tab(void)
-{
-    tab_count = 0;
-    if (cur_tab == TAB_PROFILES) {
-        for (int i = 0; i < au.ndevices && tab_count < AUDIO_MAX_NODES; i++) tab_items[tab_count++] = i;
-    } else {
-        for (int i = 0; i < au.nnodes && tab_count < AUDIO_MAX_NODES; i++)
-            if (au.nodes[i].kind == tab_kinds[cur_tab]) tab_items[tab_count++] = i;
-    }
-    int matched = -1;
-    for (int i = 0; tab_sel_id[cur_tab] && i < tab_count; i++) {
-        uint32_t id = cur_tab == TAB_PROFILES ? au.devices[tab_items[i]].id : au.nodes[tab_items[i]].id;
-        if (id == tab_sel_id[cur_tab]) { matched = i; break; }
-    }
-    tab_sel[cur_tab] = matched >= 0 ? matched : base_clamp(tab_sel[cur_tab], 0, tab_count > 0 ? tab_count - 1 : 0);
-    tab_sel_id[cur_tab] = tab_count > 0 ?
-        (cur_tab == TAB_PROFILES ? au.devices[tab_items[tab_sel[cur_tab]]].id : au.nodes[tab_items[tab_sel[cur_tab]]].id) : 0;
-    if (drag_row >= tab_count) drag_row = -1;
-}
+enum audio_stop {
+    STOP_SPEAKER = 1, STOP_MIC = 2, STOP_TESTS = STOP_SPEAKER | STOP_MIC,
+    SPEAKER_FINISHED = 4, MIC_FINISHED = 8, STOP_MONITOR = 16,
+};
 
-static struct audio_node *selected_node(void)
+static void stop_audio(unsigned actions)
 {
-    return (cur_tab != TAB_PROFILES && tab_count > 0 && tab_sel[cur_tab] >= 0 && tab_sel[cur_tab] < tab_count)
-           ? &au.nodes[tab_items[tab_sel[cur_tab]]] : NULL;
-}
-
-static void stop_tests(int sound, int mic, int show_done)
-{
-    if (sound) {
-        int was = audio_test_end(&au);
+    if (actions & STOP_SPEAKER) audio_test_end(&au);
+    if (actions & (STOP_SPEAKER | SPEAKER_FINISHED)) {
         if (au.test_err[0]) {
-            say_notice(THEME_ERROR, _("Speaker test failed: %s"), au.test_err);
+            ui_notice_set(&notice, THEME_ERROR, _("Speaker test failed: %s"), au.test_err);
             au.test_err[0] = '\0';
-        } else if (was && show_done) {
-            say_notice(THEME_ACCENT_TEXT, "%s", _("Speaker test finished."));
-        }
+        } else if (actions & SPEAKER_FINISHED) ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Speaker test finished."));
     }
-    if (mic) {
-        int was = mic_test_active;
+    int mic_was_active = mic_test_active;
+    if (actions & STOP_MIC) {
         mic_test_active = 0;
         mic_test_id = 0;
         mic_test_until_ms = 0;
-        if (mon_is_mic_test) {
-            audio_stream_stop(&au, 1);
-            mon_node_id = 0;
-            mon_is_mic_test = 0;
-        }
-        if (was && show_done) say_notice(THEME_ACCENT_TEXT, "%s", _("Microphone check stopped."));
     }
-}
-
-static void sync_monitor(void)
-{
-    if (!au.connected) {
-        if (mon_node_id) { audio_stream_stop(&au, 1); mon_node_id = 0; mon_is_mic_test = 0; }
-        mic_test_active = 0;
-        return;
-    }
-    struct audio_node *n = selected_node();
-    if (mic_test_active) {
-        if (cur_tab != TAB_INPUTS || !n || n->id != mic_test_id || base_monotonic_ms() >= mic_test_until_ms) {
-            stop_tests(0, 1, 1);
-        } else {
-            if (mon_node_id != n->id || !mon_is_mic_test) {
-                if (audio_stream_start(&au, 1, n->id, n->name, 0, 0) == 0) {
-                    mon_node_id = n->id;
-                    mon_is_mic_test = 1;
-                } else {
-                    mic_test_active = 0;
-                    say_notice(THEME_ERROR, _("Cannot start microphone check on %s."), n->label);
-                }
-            }
-            return;
-        }
-    }
-    if (n && n->state == AUDIO_STATE_RUNNING && n->name[0]) {
-        if ((mon_node_id != n->id || mon_is_mic_test) &&
-            audio_stream_start(&au, 1, n->id, n->name, n->kind == AUDIO_NODE_SINK ? 1 : 0, 1) == 0) {
-            mon_node_id = n->id;
-            mon_is_mic_test = 0;
-        }
-    } else if (mon_node_id) {
+    if ((actions & STOP_MONITOR) || ((actions & STOP_MIC) && mon_is_mic_test)) {
         audio_stream_stop(&au, 1);
         mon_node_id = 0;
         mon_is_mic_test = 0;
     }
+    if (mic_was_active && (actions & MIC_FINISHED)) ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Microphone check stopped."));
 }
 
-static void toggle_test_action(void)
+static void sync_monitor(void)
 {
-    if (!au.connected) { say_notice(THEME_ERROR, "%s", _("Audio service is not connected.")); return; }
-    struct audio_node *n = selected_node();
-    if (cur_tab == TAB_OUTPUTS) {
-        if (au.test.stage != AUDIO_TEST_IDLE) {
-            stop_tests(1, 0, 0);
-            say_notice(THEME_ACCENT_TEXT, "%s", _("Speaker test stopped."));
-            return;
+    const struct audio_node *n = au.connected ? selected_node() : NULL;
+    if (!au.connected) mic_test_active = 0;
+    if (mic_test_active && (cur_tab != TAB_INPUTS || !n || n->id != mic_test_id || base_monotonic_ms() >= mic_test_until_ms))
+        stop_audio(STOP_MIC | MIC_FINISHED);
+
+    int mic = mic_test_active;
+    if (n && (mic || (n->state == AUDIO_STATE_RUNNING && n->name[0]))) {
+        if (mon_node_id == n->id && mon_is_mic_test == mic) return;
+        if (audio_stream_start(&au, 1, n->id, n->name, !mic && n->kind == AUDIO_NODE_SINK, !mic) == 0) {
+            mon_node_id = n->id;
+            mon_is_mic_test = mic;
+        } else if (mic) {
+            mic_test_active = 0;
+            ui_notice_set(&notice, THEME_ERROR, _("Cannot start microphone check on %s."), n->label);
         }
-        if (!n) { say_notice(THEME_ERROR, "%s", _("No output device selected.")); return; }
-        stop_tests(0, 1, 0);
-        char lbl[160];
-        audio_format_label(&au, n, lbl, sizeof lbl);
-        if (audio_test_begin(&au, n->id, n->name, lbl) < 0)
-            say_notice(THEME_ERROR, _("Cannot start speaker test on %s."), lbl);
-    } else if (cur_tab == TAB_INPUTS) {
-        if (mic_test_active) { stop_tests(0, 1, 1); return; }
-        if (!n) { say_notice(THEME_ERROR, "%s", _("No input device selected.")); return; }
-        stop_tests(1, 0, 0);
-        mic_test_active = 1;
-        mic_test_id = n->id;
-        mic_test_until_ms = base_monotonic_ms() + 10000;
-        sync_monitor();
-    } else {
-        say_notice(THEME_ACCENT_TEXT, "%s", _("Switch to Outputs to test speakers or Inputs to check a microphone."));
-    }
+    } else if (mon_node_id) stop_audio(STOP_MONITOR);
 }
 
-static void apply_node_prop(struct audio_node *n, int set_mute, int val)
+static int pick_audio_option(struct ui_app *app, int dir)
 {
-    if (!n) return;
-    int v = set_mute ? !audio_node_is_muted(&au, n) : base_clamp(val, 0, AUDIO_VOL_MAX);
-    if (audio_set_prop(&au, n->id, set_mute, v) < 0)
-        say_notice(THEME_ERROR, set_mute ? _("Could not change mute for %s.") : _("Could not change volume for %s."), n->label);
-}
-
-static void set_selected_default(void)
-{
-    struct audio_node *n = selected_node();
-    if (!n || (n->kind != AUDIO_NODE_SINK && n->kind != AUDIO_NODE_SOURCE)) return;
-    if (audio_set_default(&au, n->kind, n->name) < 0) {
-        say_notice(THEME_ERROR, _("Could not set default %s."), n->kind == AUDIO_NODE_SINK ? _("output") : _("input"));
-        return;
-    }
-    char lbl[192];
-    audio_format_label(&au, n, lbl, sizeof lbl);
-    say_notice(THEME_ACCENT_TEXT, n->kind == AUDIO_NODE_SINK ? _("Default output set to %s.") : _("Default input set to %s."), lbl);
-}
-
-static void pick_route(struct ui_app *app)
-{
-    struct audio_node *s = selected_node();
-    if (!s || (s->kind != AUDIO_NODE_PLAYBACK && s->kind != AUDIO_NODE_RECORDING)) return;
-    enum audio_node_kind want = s->kind == AUDIO_NODE_PLAYBACK ? AUDIO_NODE_SINK : AUDIO_NODE_SOURCE;
-    const struct audio_node *cur = audio_resolve_stream_target(&au, s, NULL, 0);
-    const char *ov = audio_meta_target_get(&au, s->id);
-    const char *items[AUDIO_MAX_NODES + 2];
-    char labels[AUDIO_MAX_NODES + 1][224];
-    int target_idx[AUDIO_MAX_NODES], n = 0;
-    snprintf(labels[0], sizeof labels[0], "%s%s", _("Default (automatic)"), !ov[0] ? _(" (current)") : "");
-    items[n++] = labels[0];
-    for (int i = 0; i < au.nnodes && n < AUDIO_MAX_NODES + 1; i++)
-        if (au.nodes[i].kind == want) {
-            char nl[192];
-            audio_format_label(&au, &au.nodes[i], nl, sizeof nl);
-            int is_cur = ov[0] && cur && cur->id == au.nodes[i].id;
-            snprintf(labels[n], sizeof labels[n], "%s%s", nl, is_cur ? _(" (current)") : "");
-            target_idx[n - 1] = i;
-            items[n] = labels[n];
-            n++;
+    enum { MAX_OPTIONS = AUDIO_MAX_NODES + 1 > AUDIO_MAX_PROFILES ? AUDIO_MAX_NODES + 1 : AUDIO_MAX_PROFILES };
+    const char *items[MAX_OPTIONS + 1], *targets[MAX_OPTIONS], *current = _(" (current)");
+    char labels[MAX_OPTIONS][224];
+    int row = tab_sel[cur_tab], count, ch = -1;
+    if (row < 0 || row >= tab_count) return UI_APP_REDRAW;
+    const struct audio_device *d = cur_tab == TAB_PROFILES ? &au.devices[tab_items[row]] : NULL;
+    const struct audio_node *s = d ? NULL : &au.nodes[tab_items[row]];
+    if (d) {
+        count = d->nprofiles;
+        if (count <= 0) {
+            if (!dir) ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("No profiles reported for this device."));
+            return UI_APP_REDRAW;
         }
-    items[n] = NULL;
-    int ch = ui_menu(app->layout.body.col + 4, app->layout.body.row + tab_sel[cur_tab] - app->list_top, items);
-    if (ch == UI_MENU_QUIT) { quit_asked = 1; return; }
-    if (ch < 0) return;
-    const char *target = ch == 0 ? NULL : au.nodes[target_idx[ch - 1]].name;
-    if (audio_set_route(&au, s->id, target) < 0) say_notice(THEME_ERROR, _("Could not route %s."), s->label);
-    else say_notice(THEME_ACCENT_TEXT, _("Routed %s to %s."), s->label, labels[ch]);
-}
-
-static void change_profile(struct ui_app *app, int dir)
-{
-    if (cur_tab != TAB_PROFILES || tab_count <= 0 || tab_sel[cur_tab] < 0 || tab_sel[cur_tab] >= tab_count) return;
-    struct audio_device *d = &au.devices[tab_items[tab_sel[cur_tab]]];
-    if (d->nprofiles <= 0) { if (!dir) say_notice(THEME_ACCENT_TEXT, "%s", _("No profiles reported for this device.")); return; }
-    int ch = -1;
-    if (dir == 0) {
-        const char *items[AUDIO_MAX_PROFILES + 1];
-        char labels[AUDIO_MAX_PROFILES][208];
-        for (int i = 0; i < d->nprofiles; i++) {
+        if (dir && count == 1) return UI_APP_REDRAW;
+        int active = -1, any = 0;
+        for (int i = 0; i < count; i++) {
             const struct audio_profile *p = &d->profiles[i];
-            snprintf(labels[i], sizeof labels[i], "%s%s%s", p->desc,
-                     p->index == d->active_profile ? _(" (current)") : "", p->available == 1 ? _(" [unavailable]") : "");
-            items[i] = labels[i];
+            int is_active = p->index == d->active_profile, available = p->available != 1;
+            if (is_active) active = i;
+            any |= available;
+            if (!dir) {
+                snprintf(labels[i], sizeof labels[i], "%s%s%s", p->desc,
+                         is_active ? current : "", available ? "" : _(" [unavailable]"));
+                items[i] = labels[i];
+            }
         }
-        items[d->nprofiles] = NULL;
-        ch = ui_menu(app->layout.body.col + 4, app->layout.body.row + tab_sel[cur_tab] - app->list_top, items);
-        if (ch == UI_MENU_QUIT) { quit_asked = 1; return; }
-    } else if (d->nprofiles > 1) {
-        int cur = -1, any = 0;
-        for (int i = 0; i < d->nprofiles; i++) {
-            if (d->profiles[i].index == d->active_profile) cur = i;
-            if (d->profiles[i].available != 1) any = 1;
+        if (dir) {
+            ch = active < 0 ? 0 : active;
+            for (int i = 0; i < count; i++) {
+                ch = (ch + (dir < 0 ? count - 1 : 1)) % count;
+                if (!any || d->profiles[ch].available != 1) break;
+            }
+            if (ch == active) return UI_APP_REDRAW;
         }
-        int next = cur < 0 ? 0 : cur;
-        for (int s = 0; s < d->nprofiles; s++) {
-            next = (next + (dir < 0 ? d->nprofiles - 1 : 1)) % d->nprofiles;
-            if (!any || d->profiles[next].available != 1) break;
-        }
-        if (next != cur) ch = next;
-    }
-    if (ch < 0 || ch >= d->nprofiles) return;
-    const struct audio_profile *p = &d->profiles[ch];
-    if (audio_set_profile(&au, d->id, p->index) < 0) say_notice(THEME_ERROR, _("Could not set profile on %s."), d->label);
-    else say_notice(THEME_ACCENT_TEXT, _("Profile for %s set to %s."), d->label, p->desc);
-}
-
-static void do_reconnect(void)
-{
-    stop_tests(1, 1, 0);
-    if (mon_node_id) { audio_stream_stop(&au, 1); mon_node_id = 0; mon_is_mic_test = 0; }
-    if (audio_connect(&au) == 0) {
-        (void)audio_iterate(&au);
-        say_notice(THEME_ACCENT_TEXT, "%s", _("Connected to audio service."));
     } else {
-        say_notice(THEME_ERROR, _("Audio service unavailable: %s"), au.conn_err[0] ? au.conn_err : _("not running"));
+        if (dir || (s->kind != AUDIO_NODE_PLAYBACK && s->kind != AUDIO_NODE_RECORDING)) return UI_APP_REDRAW;
+        enum audio_node_kind want = s->kind == AUDIO_NODE_PLAYBACK ? AUDIO_NODE_SINK : AUDIO_NODE_SOURCE;
+        const struct audio_node *cur = audio_resolve_stream_target(&au, s, NULL, 0);
+        int overridden = audio_meta_target_get(&au, s->id)[0] != '\0';
+        snprintf(labels[0], sizeof labels[0], "%s%s", _("Default (automatic)"), overridden ? "" : current);
+        items[0] = labels[0];
+        targets[0] = NULL;
+        count = 1;
+        for (int i = 0; i < au.nnodes && count <= AUDIO_MAX_NODES; i++) {
+            const struct audio_node *n = &au.nodes[i];
+            if (n->kind != want) continue;
+            char label[192];
+            audio_format_label(&au, n, label, sizeof label);
+            snprintf(labels[count], sizeof labels[count], "%s%s", label,
+                     overridden && cur && cur->id == n->id ? current : "");
+            items[count] = labels[count];
+            targets[count++] = n->name;
+        }
     }
+    if (!dir) {
+        items[count] = NULL;
+        ch = ui_menu(app->layout.body.col + 4, app->layout.body.row + row - app->list_top, items);
+        if (ch == UI_MENU_QUIT) return UI_APP_QUIT;
+    }
+    if (ch < 0 || ch >= count) return UI_APP_REDRAW;
+    if (d) {
+        const struct audio_profile *p = &d->profiles[ch];
+        if (audio_set_profile(&au, d->id, p->index) < 0) ui_notice_set(&notice, THEME_ERROR, _("Could not set profile on %s."), d->label);
+        else ui_notice_set(&notice, THEME_ACCENT_TEXT, _("Profile for %s set to %s."), d->label, p->desc);
+    } else {
+        if (audio_set_route(&au, s->id, targets[ch]) < 0) ui_notice_set(&notice, THEME_ERROR, _("Could not route %s."), s->label);
+        else ui_notice_set(&notice, THEME_ACCENT_TEXT, _("Routed %s to %s."), s->label, labels[ch]);
+    }
+    return UI_APP_REDRAW;
 }
 
 /* --- Layout & rendering --- */
@@ -356,54 +253,37 @@ static const char *tab_label_cb(int i, char *buf, size_t size, void *arg)
 static void draw_header_cb(struct ui_rect area, void *arg)
 {
     (void)arg;
-    char line[384], fit[384];
+    char line[384];
     screen_fill(area.col, area.row, area.cols, 1, BAR_BG);
     if (!au.connected) {
         if (au.conn_err[0]) snprintf(line, sizeof line, _(" Audio service unavailable (%s) — press r to reconnect"), au.conn_err);
         else snprintf(line, sizeof line, "%s", _(" Audio service unavailable — press r to reconnect"));
-        ui_fit(fit, sizeof fit, line, area.cols, 0);
-        screen_text(area.col, area.row, fit, ERROR, BAR_BG);
     } else {
-        const struct audio_node *ds = audio_find_by_ref(&au, audio_default_name(&au, AUDIO_NODE_SINK), AUDIO_NODE_SINK);
-        const struct audio_node *di = audio_find_by_ref(&au, audio_default_name(&au, AUDIO_NODE_SOURCE), AUDIO_NODE_SOURCE);
-        char slbl[160], ilbl[160], svol[24] = "", ivol[24] = "";
-        if (ds) {
-            audio_format_label(&au, ds, slbl, sizeof slbl);
-            if (audio_node_is_muted(&au, ds)) snprintf(svol, sizeof svol, " %s", _("[MUTE]"));
-            else snprintf(svol, sizeof svol, " [%d%%]", audio_node_volume_pct(&au, ds));
-        } else base_copy_z(slbl, sizeof slbl, _("none"));
-        if (di) {
-            audio_format_label(&au, di, ilbl, sizeof ilbl);
-            if (audio_node_is_muted(&au, di)) snprintf(ivol, sizeof ivol, " %s", _("[MUTE]"));
-            else snprintf(ivol, sizeof ivol, " [%d%%]", audio_node_volume_pct(&au, di));
-        } else base_copy_z(ilbl, sizeof ilbl, _("none"));
-        snprintf(line, sizeof line, _(" Default out: %s%s   Default in: %s%s"), slbl, svol, ilbl, ivol);
-        ui_fit(fit, sizeof fit, line, area.cols, 0);
-        screen_text(area.col, area.row, fit, ACCENT_TEXT, BAR_BG);
-    }
-    if (area.rows > 1) {
-        int r1 = area.row + 1;
-        screen_fill(area.col, r1, area.cols, 1, BG);
-        struct mixer_cols c = calc_cols(cur_tab, area.cols);
-        static const char *const hdrs[NTABS] = { N_("Output Device"), N_("Input Device"), N_("Playback Stream"), N_("Recording Stream"), N_("Device") };
-        ui_fit(fit, sizeof fit, _(hdrs[cur_tab]), c.name_w, 0);
-        screen_text(area.col + c.name_x, r1, fit, DIM, BG);
-        if (c.target_w) {
-            ui_fit(fit, sizeof fit, cur_tab == TAB_PROFILES ? _("Active Profile") : cur_tab == TAB_PLAYBACK ? _("Output") : _("Input"), c.target_w, 0);
-            screen_text(area.col + c.target_x, r1, fit, DIM, BG);
+        char labels[2][160], volumes[2][24] = {0};
+        for (int i = 0; i < 2; i++) {
+            enum audio_node_kind kind = tab_kinds[TAB_OUTPUTS + i];
+            const struct audio_node *n = audio_find_by_ref(&au, audio_default_name(&au, kind), kind);
+            if (!n) {
+                base_copy_z(labels[i], sizeof labels[i], _("none"));
+                continue;
+            }
+            audio_format_label(&au, n, labels[i], sizeof labels[i]);
+            if (audio_node_is_muted(&au, n)) snprintf(volumes[i], sizeof volumes[i], " %s", _("[MUTE]"));
+            else snprintf(volumes[i], sizeof volumes[i], " [%d%%]", audio_node_volume_pct(&au, n));
         }
-        if (cur_tab != TAB_PROFILES) screen_text(area.col + c.vol_x, r1, _("Volume"), DIM, BG);
-        if (c.stat_w) screen_text(area.col + c.stat_x, r1, cur_tab == TAB_PROFILES ? _("Profiles") : _("Level"), DIM, BG);
+        snprintf(line, sizeof line, _(" Default out: %s%s   Default in: %s%s"), labels[0], volumes[0], labels[1], volumes[1]);
     }
-    if (tab_count == 0 && mixer_app.layout.body.rows > 0) {
-        static const char *const empties[NTABS] = {
-            N_("No output devices found."), N_("No input devices found."),
-            N_("No active playback streams."), N_("No active recording streams."), N_("No audio devices found."),
-        };
-        ui_fit(fit, sizeof fit, !au.connected ? _("Audio service is not connected. Press r to reconnect.") : _(empties[cur_tab]),
-               area.cols > 4 ? area.cols - 4 : 1, 0);
-        screen_text(area.col + 2, mixer_app.layout.body.row + (mixer_app.layout.body.rows > 1 ? 1 : 0), fit, au.connected ? DIM : ERROR, BG);
-    }
+    ui_put_fit(area.col, area.row, line, area.cols, 0, au.connected ? ACCENT_TEXT : ERROR, BAR_BG);
+    if (area.rows <= 1) return;
+    int r1 = area.row + 1;
+    screen_fill(area.col, r1, area.cols, 1, BG);
+    struct mixer_cols c = calc_cols(cur_tab, area.cols);
+    static const char *const hdrs[NTABS] = { N_("Output Device"), N_("Input Device"), N_("Playback Stream"), N_("Recording Stream"), N_("Device") };
+    ui_put_fit(area.col + c.name_x, r1, _(hdrs[cur_tab]), c.name_w, 0, DIM, BG);
+    if (c.target_w)
+        ui_put_fit(area.col + c.target_x, r1, cur_tab == TAB_PROFILES ? _("Active Profile") : cur_tab == TAB_PLAYBACK ? _("Output") : _("Input"), c.target_w, 0, DIM, BG);
+    if (cur_tab != TAB_PROFILES) screen_text(area.col + c.vol_x, r1, _("Volume"), DIM, BG);
+    if (c.stat_w) screen_text(area.col + c.stat_x, r1, cur_tab == TAB_PROFILES ? _("Profiles") : _("Level"), DIM, BG);
 }
 
 static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, void *arg)
@@ -414,51 +294,42 @@ static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, v
     screen_fill(area.col, area.row, area.cols, 1, row_bg);
     if (selected) screen_text(area.col + 1, area.row, "\xe2\x96\xb8", ACCENT_TEXT, row_bg);
     struct mixer_cols c = calc_cols(cur_tab, area.cols);
-    char txt[256], fit[256];
-
-    if (cur_tab == TAB_PROFILES) {
-        const struct audio_device *d = &au.devices[tab_items[i]];
-        ui_fit(fit, sizeof fit, d->label, c.name_w, 0);
-        screen_text(area.col + c.name_x, area.row, fit, FG, row_bg);
-        const char *pdesc = _("Off / unknown");
-        for (int k = 0; k < d->nprofiles; k++) if (d->profiles[k].index == d->active_profile) { pdesc = d->profiles[k].desc; break; }
-        snprintf(txt, sizeof txt, "[%s]", pdesc);
-        ui_fit(fit, sizeof fit, txt, c.target_w, 0);
-        screen_text(area.col + c.target_x, area.row, fit, ACCENT_TEXT, row_bg);
+    char txt[256];
+    const struct audio_device *d = cur_tab == TAB_PROFILES ? &au.devices[tab_items[i]] : NULL;
+    const struct audio_node *n = d ? NULL : &au.nodes[tab_items[i]];
+    if (n) {
+        const char *def = c.badge_w ? audio_default_name(&au, n->kind) : "";
+        if (def[0] && strcmp(n->name, def) == 0)
+            ui_put_fit(area.col + c.badge_x, area.row, _("[DEFAULT]"), c.badge_w, 0, ON_ACCENT, ACCENT);
+        audio_format_label(&au, n, txt, sizeof txt);
+    }
+    ui_put_fit(area.col + c.name_x, area.row, d ? d->label : txt, c.name_w, 0, FG, row_bg);
+    if (c.target_w) {
+        char target[192] = "";
+        if (d) {
+            const char *desc = _("Off / unknown");
+            for (int k = 0; k < d->nprofiles; k++) if (d->profiles[k].index == d->active_profile) { desc = d->profiles[k].desc; break; }
+            snprintf(txt, sizeof txt, "[%s]", desc);
+        } else {
+            const struct audio_node *peer = audio_resolve_stream_target(&au, n, target, sizeof target);
+            if (peer) audio_format_label(&au, peer, target, sizeof target);
+            snprintf(txt, sizeof txt, "\xe2\x86\x92 %s", target[0] ? target : _("Default"));
+        }
+        ui_put_fit(area.col + c.target_x, area.row, txt, c.target_w, 0, d ? ACCENT_TEXT : DIM, row_bg);
+    }
+    if (d) {
         if (c.stat_w) {
             snprintf(txt, sizeof txt, _("(%d profiles)"), d->nprofiles);
-            ui_fit(fit, sizeof fit, txt, c.stat_w, 0);
-            screen_text(area.col + c.stat_x, area.row, fit, DIM, row_bg);
+            ui_put_fit(area.col + c.stat_x, area.row, txt, c.stat_w, 0, DIM, row_bg);
         }
         return;
     }
 
-    const struct audio_node *n = &au.nodes[tab_items[i]];
     int vis_row = i - mixer_app.list_top;
-    if (c.badge_w) {
-        const char *def = audio_default_name(&au, n->kind);
-        if (def[0] && strcmp(n->name, def) == 0) {
-            ui_fit(fit, sizeof fit, _("[DEFAULT]"), c.badge_w, 0);
-            screen_text(area.col + c.badge_x, area.row, fit, ON_ACCENT, ACCENT);
-        }
-    }
-    audio_format_label(&au, n, txt, sizeof txt);
-    ui_fit(fit, sizeof fit, txt, c.name_w, 0);
-    screen_text(area.col + c.name_x, area.row, fit, FG, row_bg);
-
-    if (c.target_w) {
-        char tgt[192] = "";
-        const struct audio_node *peer = audio_resolve_stream_target(&au, n, tgt, sizeof tgt);
-        if (peer) audio_format_label(&au, peer, tgt, sizeof tgt);
-        snprintf(txt, sizeof txt, "\xe2\x86\x92 %s", tgt[0] ? tgt : _("Default"));
-        ui_fit(fit, sizeof fit, txt, c.target_w, 0);
-        screen_text(area.col + c.target_x, area.row, fit, DIM, row_bg);
-    }
-
     int muted = audio_node_is_muted(&au, n), pct = audio_node_volume_pct(&au, n);
-    if (muted) base_copy_z(txt, sizeof txt, _("[MUTE]")); else snprintf(txt, sizeof txt, "[%3d%%]", pct);
-    ui_fit(fit, sizeof fit, txt, c.vol_w, 0);
-    screen_text(area.col + c.vol_x, area.row, fit, muted ? ERROR : (pct > 100 ? WARN : FG), row_bg);
+    if (!muted) snprintf(txt, sizeof txt, "[%3d%%]", pct);
+    ui_put_fit(area.col + c.vol_x, area.row, muted ? _("[MUTE]") : txt, c.vol_w, 0,
+               muted ? ERROR : pct > 100 ? WARN : FG, row_bg);
     ui_hit(area.col + c.vol_x, area.row, c.vol_w, 1, HIT_MUTE + vis_row);
 
     if (c.bar_w > 0) {
@@ -483,68 +354,89 @@ static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, v
                 screen_text(area.col + c.stat_x + k, area.row, k < lit ? bars[k] : "\xc2\xb7",
                             k >= lit ? DIM : k >= 4 ? ERROR : k >= 3 ? WARN : OK, row_bg);
         } else if (n->state != AUDIO_STATE_SUSPENDED) {
-            ui_fit(fit, sizeof fit, n->state == AUDIO_STATE_RUNNING ? _("Active") : _("Idle"), c.stat_w, 0);
-            screen_text(area.col + c.stat_x, area.row, fit, n->state == AUDIO_STATE_RUNNING ? OK : DIM, row_bg);
+            int running = n->state == AUDIO_STATE_RUNNING;
+            ui_put_fit(area.col + c.stat_x, area.row, running ? _("Active") : _("Idle"), c.stat_w, 0, running ? OK : DIM, row_bg);
         }
     }
 }
 
-static void sync_app(struct ui_app *app)
+static void remember_row(int row)
 {
+    tab_sel[cur_tab] = row;
+    if (row >= 0 && row < tab_count) {
+        int i = tab_items[row];
+        tab_sel_id[cur_tab] = cur_tab == TAB_PROFILES ? au.devices[i].id : au.nodes[i].id;
+    }
+}
+
+static void sync_app(struct ui_app *app, void *arg)
+{
+    (void)arg;
     if (app->tab_sel == (int)cur_tab && app->list_top >= 0) tab_top[cur_tab] = app->list_top;
-    rebuild_tab();
+    int profiles = cur_tab == TAB_PROFILES, matched = -1;
+    uint32_t wanted = tab_sel_id[cur_tab];
+    tab_count = 0;
+    for (int i = 0, count = profiles ? au.ndevices : au.nnodes; i < count && tab_count < AUDIO_MAX_NODES; i++) {
+        if (!profiles && au.nodes[i].kind != tab_kinds[cur_tab]) continue;
+        if (matched < 0 && wanted && wanted == (profiles ? au.devices[i].id : au.nodes[i].id)) matched = tab_count;
+        tab_items[tab_count++] = i;
+    }
+    tab_sel_id[cur_tab] = 0;
+    remember_row(matched >= 0 ? matched : base_clamp(tab_sel[cur_tab], 0, tab_count > 0 ? tab_count - 1 : 0));
+    if (drag_row >= tab_count) drag_row = -1;
     sync_monitor();
 
     if (au.test.stage != AUDIO_TEST_IDLE) {
+        static const char *const stages[] = {
+            [AUDIO_TEST_LEFT] = N_("Testing Left channel on %s  [L \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88] [R \xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7]%s"),
+            [AUDIO_TEST_RIGHT] = N_("Testing Right channel on %s  [L \xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7] [R \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88]%s"),
+            [AUDIO_TEST_GAP] = N_("Testing speakers on %s  [L \xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7] [R \xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7]%s"),
+        };
         const struct audio_node *n = audio_find_node(&au, au.test.target_id);
-        int muted = n ? audio_node_is_muted(&au, n) : 0, pct = n ? audio_node_volume_pct(&au, n) : 100;
-        const char *warn = muted ? _(" (muted — press m)") : pct == 0 ? _(" (0% — press Right)") : "";
-        if (au.test.stage == AUDIO_TEST_LEFT)
-            say_notice(THEME_ACCENT_TEXT, _("Testing Left channel on %s  [L \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88] [R \xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7]%s"),
-                       au.test.target_label, warn);
-        else if (au.test.stage == AUDIO_TEST_RIGHT)
-            say_notice(THEME_ACCENT_TEXT, _("Testing Right channel on %s  [L \xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7] [R \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88]%s"),
-                       au.test.target_label, warn);
-        else
-            say_notice(THEME_ACCENT_TEXT, _("Testing speakers on %s  [L \xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7] [R \xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7\xc2\xb7]%s"),
-                       au.test.target_label, warn);
+        const char *warn = n && audio_node_is_muted(&au, n) ? _(" (muted — press m)") :
+                           n && audio_node_volume_pct(&au, n) == 0 ? _(" (0% — press Right)") : "";
+        enum audio_test_stage stage = au.test.stage;
+        if (stage < AUDIO_TEST_LEFT || stage > AUDIO_TEST_RIGHT) stage = AUDIO_TEST_GAP;
+        ui_notice_set(&notice, THEME_ACCENT_TEXT, _(stages[stage]), au.test.target_label, warn);
     } else if (mic_test_active) {
         const struct audio_node *n = audio_find_node(&au, mic_test_id);
         int lit = base_clamp((int)lround((double)(n ? n->peak : 0.0f) * 10.0), 0, 10);
-        char meter[48]; size_t pos = 0;
-        for (int i = 0; i < 10 && pos + 4 < sizeof meter; i++) {
-            const char *g = i < lit ? "\xe2\x96\x88" : "\xc2\xb7";
-            size_t gl = strlen(g); memcpy(meter + pos, g, gl); pos += gl;
+        char meter[31];
+        size_t pos = 0;
+        for (int i = 0; i < 10; i++) {
+            int len = i < lit ? 3 : 2;
+            memcpy(meter + pos, i < lit ? "\xe2\x96\x88" : "\xc2\xb7", len);
+            pos += len;
         }
         meter[pos] = '\0';
-        say_notice(THEME_SUCCESS, _("Listening to %s  [%s]  (press t or Esc to stop)"), n ? n->label : _("microphone"), meter);
+        ui_notice_set(&notice, THEME_SUCCESS, _("Listening to %s  [%s]  (press t or Esc to stop)"), n ? n->label : _("microphone"), meter);
     }
 
-    app->tab_sel = (int)cur_tab; app->list_count = tab_count;
+    static const char *const empties[NTABS] = {
+        N_("No output devices found."), N_("No input devices found."),
+        N_("No active playback streams."), N_("No active recording streams."), N_("No audio devices found."),
+    };
+    app->tab_sel = cur_tab; app->list_count = tab_count;
     app->list_sel = tab_sel[cur_tab]; app->list_top = tab_top[cur_tab];
-    app->notice = notice; app->notice_role = notice_role;
+    app->empty_msg = au.connected ? _(empties[cur_tab]) : _("Audio service is not connected. Press r to reconnect.");
+    app->empty_role = au.connected ? THEME_DIM : THEME_ERROR;
     int fd = audio_poll_fd(&au);
     if (fd >= 0) { pw_pfd = (struct pollfd){ .fd = fd, .events = POLLIN }; app->extra_fds = &pw_pfd; app->nextra_fds = 1; }
     else { app->extra_fds = NULL; app->nextra_fds = 0; }
-    int any_peak = 0;
-    for (int i = 0; i < au.nnodes; i++) if (au.nodes[i].peak > 0.0f) { any_peak = 1; break; }
-    app->timeout_ms = (au.test.stage != AUDIO_TEST_IDLE || mic_test_active || any_peak) ? 50 : -1;
+    app->timeout_ms = au.test.stage != AUDIO_TEST_IDLE || mic_test_active ? 50 : -1;
+    for (int i = 0; app->timeout_ms < 0 && i < au.nnodes; i++)
+        if (au.nodes[i].peak > 0.0f) app->timeout_ms = 50;
 
-    static struct ui_app_button btns[6];
+    static struct ui_app_button btns[4];
     int nb = 0;
-    if (!au.connected) {
-        btns[nb++] = (struct ui_app_button){ BTN_RECONNECT, _("r: reconnect"), 1 };
-    } else if (cur_tab == TAB_OUTPUTS || cur_tab == TAB_INPUTS) {
-        btns[nb++] = (struct ui_app_button){ BTN_DEFAULT, _("Enter: default"), 1 };
-        btns[nb++] = (struct ui_app_button){ BTN_MUTE, _("m: mute"), 1 };
-        btns[nb++] = (struct ui_app_button){ BTN_TEST, cur_tab == TAB_OUTPUTS
+    if (!au.connected) btns[nb++] = (struct ui_app_button){ BTN_RECONNECT, _("r: reconnect"), 1 };
+    else {
+        btns[nb++] = (struct ui_app_button){ BTN_ACTIVATE, cur_tab <= TAB_INPUTS ? _("Enter: default") :
+            profiles ? _("Enter: profile") : _("Enter: route"), 1 };
+        if (!profiles) btns[nb++] = (struct ui_app_button){ BTN_MUTE, _("m: mute"), 1 };
+        if (cur_tab <= TAB_INPUTS) btns[nb++] = (struct ui_app_button){ BTN_TEST, cur_tab == TAB_OUTPUTS
             ? (au.test.stage != AUDIO_TEST_IDLE ? _("t: stop test") : _("t: test L/R"))
             : (mic_test_active ? _("t: stop check") : _("t: mic check")), 1 };
-    } else if (cur_tab == TAB_PLAYBACK || cur_tab == TAB_RECORDING) {
-        btns[nb++] = (struct ui_app_button){ BTN_ROUTE, _("Enter: route"), 1 };
-        btns[nb++] = (struct ui_app_button){ BTN_MUTE, _("m: mute"), 1 };
-    } else {
-        btns[nb++] = (struct ui_app_button){ BTN_PROFILE, _("Enter: profile"), 1 };
     }
     btns[nb++] = (struct ui_app_button){ BTN_HELP, _("F1: help"), 1 };
     app->buttons = btns; app->nbuttons = nb;
@@ -554,33 +446,31 @@ static void sync_app(struct ui_app *app)
 
 /* --- Event handlers --- */
 
-static void help_cb(void *arg) { (void)arg; if (ui_help(_("Mixer keys"), mixer_keys) == ACT_QUIT) quit_asked = 1; }
-
 static int mixer_quit(void *arg)
 {
     (void)arg;
-    stop_tests(1, 1, 0);
-    audio_stream_stop(&au, 1);
-    mon_node_id = 0;
+    stop_audio(STOP_TESTS | STOP_MONITOR);
     return 1;
 }
 
-static void switch_tab(enum mixer_tab next)
+static void connect_audio(int reconnect)
 {
-    if (next == cur_tab) return;
-    tab_top[cur_tab] = mixer_app.list_top;
-    stop_tests(1, 1, 0);
-    drag_row = -1;
-    cur_tab = next;
+    if (reconnect) {
+        stop_audio(STOP_TESTS | (mon_node_id ? STOP_MONITOR : 0));
+        pw_pfd.revents = 0;
+    }
+    if (audio_connect(&au) < 0)
+        ui_notice_set(&notice, THEME_ERROR, _("Audio service unavailable: %s"), au.conn_err[0] ? au.conn_err : _("not running"));
+    else if (reconnect) {
+        (void)audio_iterate(&au);
+        ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Connected to audio service."));
+    }
 }
 
-static void set_bar_volume(struct ui_app *app, int row, int col)
+static void set_node_prop(const struct audio_node *n, int mute, int value)
 {
-    if (cur_tab == TAB_PROFILES || row < 0 || row >= tab_count) return;
-    struct mixer_cols c = calc_cols(cur_tab, app->layout.body.cols);
-    if (c.bar_w <= 1) return;
-    int rel = base_clamp(col - (app->layout.body.col + c.bar_x), 0, c.bar_w - 1);
-    apply_node_prop(&au.nodes[tab_items[row]], 0, (rel * AUDIO_VOL_MAX + (c.bar_w - 1) / 2) / (c.bar_w - 1));
+    if (n && audio_set_prop(&au, n->id, mute, mute ? !audio_node_is_muted(&au, n) : value) < 0)
+        ui_notice_set(&notice, THEME_ERROR, mute ? _("Could not change mute for %s.") : _("Could not change volume for %s."), n->label);
 }
 
 static int mixer_on_input(struct ui_app *app, const struct ui_input *in, void *arg)
@@ -595,120 +485,158 @@ static int mixer_on_input(struct ui_app *app, const struct ui_input *in, void *a
     }
     if (pk == UI_POINTER_MOTION && drag_row >= 0) {
         if (!(e->buttons & 1)) { drag_row = -1; return UI_APP_PASS; }
-        set_bar_volume(app, drag_row, e->col);
-        sync_app(app);
-        return UI_APP_REDRAW;
-    }
-    if ((pk == UI_POINTER_CLICK || pk == UI_POINTER_DOUBLE || pk == UI_POINTER_PRESS) && e->button == BTN_LEFT && cur_tab != TAB_PROFILES) {
-        int hit = in->pointer.hit, is_bar = hit >= HIT_BAR && hit < HIT_BAR + 256, is_mute = hit >= HIT_MUTE && hit < HIT_MUTE + 256;
-        if (is_bar || is_mute) {
-            int idx = app->list_top + (hit - (is_bar ? HIT_BAR : HIT_MUTE));
-            if (idx >= 0 && idx < tab_count) {
-                tab_sel[cur_tab] = app->list_sel = idx;
-                tab_sel_id[cur_tab] = au.nodes[tab_items[idx]].id;
-                if (is_bar) { drag_row = idx; set_bar_volume(app, idx, e->col); }
-                else apply_node_prop(&au.nodes[tab_items[idx]], 1, 0);
-                sync_app(app); return UI_APP_REDRAW;
-            }
+    } else {
+        if ((pk != UI_POINTER_CLICK && pk != UI_POINTER_DOUBLE && pk != UI_POINTER_PRESS) ||
+            e->button != BTN_LEFT || cur_tab == TAB_PROFILES) return UI_APP_PASS;
+        int hit = in->pointer.hit;
+        if (hit < HIT_MUTE || hit >= HIT_BAR + 256) return UI_APP_PASS;
+        int idx = app->list_top + (hit - (hit >= HIT_BAR ? HIT_BAR : HIT_MUTE));
+        if (idx < 0 || idx >= tab_count) return UI_APP_PASS;
+        app->list_sel = idx;
+        remember_row(idx);
+        if (hit < HIT_BAR) {
+            set_node_prop(selected_node(), 1, 0);
+            sync_app(app, NULL);
+            return UI_APP_REDRAW;
         }
+        drag_row = idx;
     }
-    return UI_APP_PASS;
+    struct mixer_cols c = calc_cols(cur_tab, app->layout.body.cols);
+    int span = c.bar_w - 1;
+    if (span > 0) {
+        int rel = base_clamp(e->col - (app->layout.body.col + c.bar_x), 0, span);
+        set_node_prop(&au.nodes[tab_items[drag_row]], 0, (rel * AUDIO_VOL_MAX + span / 2) / span);
+    }
+    sync_app(app, NULL);
+    return UI_APP_REDRAW;
 }
 
 static int mixer_on_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
                           const struct ui_pointer *ptr, void *arg)
 {
     (void)ptr; (void)arg;
-    tab_sel[cur_tab] = app->list_sel; tab_top[cur_tab] = app->list_top;
-    if (tab_sel[cur_tab] >= 0 && tab_sel[cur_tab] < tab_count) {
-        int idx = tab_items[tab_sel[cur_tab]];
-        tab_sel_id[cur_tab] = cur_tab == TAB_PROFILES ? au.devices[idx].id : au.nodes[idx].id;
-    }
-    switch (ev) {
-    case UI_APP_EV_SHOWN: (void)audio_iterate(&au); sync_app(app); return UI_APP_REDRAW;
-    case UI_APP_EV_TAB: if (index >= 0 && index < NTABS) switch_tab((enum mixer_tab)index); sync_app(app); return UI_APP_REDRAW;
-    case UI_APP_EV_SELECT:
-        tab_sel[cur_tab] = index;
-        if (index >= 0 && index < tab_count) {
-            int idx = tab_items[index];
-            tab_sel_id[cur_tab] = cur_tab == TAB_PROFILES ? au.devices[idx].id : au.nodes[idx].id;
-        }
-        sync_app(app); return UI_APP_REDRAW;
-    case UI_APP_EV_ACTIVATE:
-        if (cur_tab == TAB_OUTPUTS || cur_tab == TAB_INPUTS) set_selected_default();
-        else if (cur_tab == TAB_PLAYBACK || cur_tab == TAB_RECORDING) pick_route(app);
-        else change_profile(app, 0);
-        if (quit_asked) return UI_APP_QUIT;
-        sync_app(app); return UI_APP_REDRAW;
-    case UI_APP_EV_BUTTON:
-        if (index == BTN_DEFAULT) set_selected_default();
-        else if (index == BTN_MUTE) apply_node_prop(selected_node(), 1, 0);
-        else if (index == BTN_TEST) toggle_test_action();
-        else if (index == BTN_ROUTE) pick_route(app);
-        else if (index == BTN_PROFILE) change_profile(app, 0);
-        else if (index == BTN_RECONNECT) do_reconnect();
-        else if (index == BTN_HELP) help_cb(NULL);
-        if (quit_asked) return UI_APP_QUIT;
-        sync_app(app); return UI_APP_REDRAW;
-    case UI_APP_EV_CANCEL:
-        if (au.test.stage != AUDIO_TEST_IDLE || mic_test_active) {
-            stop_tests(1, 1, 0); say_notice(THEME_ACCENT_TEXT, "%s", _("Stopped."));
-            sync_app(app); return UI_APP_REDRAW;
-        }
-        return UI_APP_CONT;
-    case UI_APP_EV_KEY: {
-        int act = key_list_action(key, mods), step = (mods & KEYS_SHIFT) ? 1 : 5;
-        if (act == ACT_HELP) { help_cb(NULL); return quit_asked ? UI_APP_QUIT : UI_APP_REDRAW; }
+    remember_row(app->list_sel);
+    tab_top[cur_tab] = app->list_top;
+    const struct audio_node *n = selected_node();
+    if (ev == UI_APP_EV_KEY) {
+        int act = key_list_action(key, mods);
+        ev = UI_APP_EV_TAB;
         if (act == ACT_NEXT_TAB || act == ACT_NEXT_FIELD || act == ACT_PREV_TAB || act == ACT_PREV_FIELD)
-            switch_tab((enum mixer_tab)((cur_tab + ((act == ACT_NEXT_TAB || act == ACT_NEXT_FIELD) ? 1 : NTABS - 1)) % NTABS));
-        else if (act == ACT_RELOAD) do_reconnect();
+            index = (cur_tab + (act == ACT_NEXT_TAB || act == ACT_NEXT_FIELD ? 1 : NTABS - 1)) % NTABS;
+        else if (act == ACT_RELOAD) { ev = UI_APP_EV_BUTTON; index = BTN_RECONNECT; }
         else if (mods & (KEYS_ALT | KEYS_META | KEYS_CTRL)) return UI_APP_CONT;
-        else if (key >= '1' && key <= '5') switch_tab((enum mixer_tab)(key - '1'));
-        else if (key == 'r') do_reconnect();
-        else if (key == 't') toggle_test_action();
-        else if (key == K_LEFT || key == '-' || key == '_') {
-            if (cur_tab == TAB_PROFILES) change_profile(app, -1);
-            else { struct audio_node *n = selected_node(); if (n) apply_node_prop(n, 0, audio_node_volume_pct(&au, n) - step); }
-        } else if (key == K_RIGHT || key == '+' || key == '=') {
-            if (cur_tab == TAB_PROFILES) change_profile(app, 1);
-            else { struct audio_node *n = selected_node(); if (n) apply_node_prop(n, 0, audio_node_volume_pct(&au, n) + step); }
-        } else if (key == 'm' || key == ' ') {
-            if (cur_tab != TAB_PROFILES) apply_node_prop(selected_node(), 1, 0);
-        } else return UI_APP_CONT;
-        sync_app(app); return UI_APP_REDRAW;
-    }
+        else if (key >= '1' && key < '1' + NTABS) index = key - '1';
+        else {
+            ev = UI_APP_EV_BUTTON;
+            if (key == 'r') index = BTN_RECONNECT;
+            else if (key == 't') index = BTN_TEST;
+            else if (key == 'm' || key == ' ') index = BTN_MUTE;
+            else {
+                int dir = key == K_LEFT || key == '-' || key == '_' ? -1 : key == K_RIGHT || key == '+' || key == '=' ? 1 : 0;
+                if (!dir) return UI_APP_CONT;
+                if (cur_tab == TAB_PROFILES) {
+                    int r = pick_audio_option(app, dir);
+                    if (r == UI_APP_QUIT) return UI_APP_QUIT;
+                    sync_app(app, NULL);
+                    return r;
+                }
+                set_node_prop(n, 0, audio_node_volume_pct(&au, n) + dir * ((mods & KEYS_SHIFT) ? 1 : 5));
+                sync_app(app, NULL);
+                return UI_APP_REDRAW;
+            }
+        }
+    } else if (ev == UI_APP_EV_ACTIVATE) { ev = UI_APP_EV_BUTTON; index = BTN_ACTIVATE; }
+
+    switch (ev) {
+    case UI_APP_EV_SHOWN: (void)audio_iterate(&au); pw_pfd.revents = 0; break;
+    case UI_APP_EV_SELECT: break;
+    case UI_APP_EV_TAB:
+        if (index >= 0 && index < NTABS && index != (int)cur_tab) {
+            stop_audio(STOP_TESTS);
+            drag_row = -1;
+            cur_tab = index;
+            app->list_top = tab_top[cur_tab];
+        }
+        break;
+    case UI_APP_EV_CANCEL:
+        if (au.test.stage == AUDIO_TEST_IDLE && !mic_test_active) return UI_APP_CONT;
+        stop_audio(STOP_TESTS);
+        ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Stopped."));
+        break;
+    case UI_APP_EV_BUTTON:
+        switch (index) {
+        case BTN_ACTIVATE: {
+            if (cur_tab > TAB_INPUTS) {
+                int r = pick_audio_option(app, 0);
+                if (r == UI_APP_QUIT) return UI_APP_QUIT;
+                break;
+            }
+            if (!n) break;
+            int output = n->kind == AUDIO_NODE_SINK;
+            if (audio_set_default(&au, n->kind, n->name) < 0) {
+                ui_notice_set(&notice, THEME_ERROR, _("Could not set default %s."), output ? _("output") : _("input"));
+            } else {
+                char label[192];
+                audio_format_label(&au, n, label, sizeof label);
+                ui_notice_set(&notice, THEME_ACCENT_TEXT, output ? _("Default output set to %s.") : _("Default input set to %s."), label);
+            }
+            break;
+        }
+        case BTN_TEST: {
+            int output = cur_tab == TAB_OUTPUTS;
+            if (!au.connected) ui_notice_set(&notice, THEME_ERROR, "%s", _("Audio service is not connected."));
+            else if (!output && cur_tab != TAB_INPUTS)
+                ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Switch to Outputs to test speakers or Inputs to check a microphone."));
+            else if (output ? au.test.stage != AUDIO_TEST_IDLE : mic_test_active) {
+                stop_audio(output ? STOP_SPEAKER : STOP_MIC | MIC_FINISHED);
+                if (output) ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Speaker test stopped."));
+            } else if (!n) ui_notice_set(&notice, THEME_ERROR, "%s", output ? _("No output device selected.") : _("No input device selected."));
+            else if (output) {
+                stop_audio(STOP_MIC);
+                char label[160];
+                audio_format_label(&au, n, label, sizeof label);
+                if (audio_test_begin(&au, n->id, n->name, label) < 0)
+                    ui_notice_set(&notice, THEME_ERROR, _("Cannot start speaker test on %s."), label);
+            } else {
+                stop_audio(STOP_SPEAKER);
+                mic_test_active = 1;
+                mic_test_id = n->id;
+                mic_test_until_ms = base_monotonic_ms() + 10000;
+            }
+            break;
+        }
+        case BTN_MUTE: set_node_prop(n, 1, 0); break;
+        case BTN_RECONNECT: connect_audio(1); break;
+        case BTN_HELP: return ui_app_step(app, K_F1, 0);
+        }
+        break;
     default: return UI_APP_CONT;
     }
+    sync_app(app, NULL);
+    return UI_APP_REDRAW;
 }
 
 static int mixer_on_wake(struct ui_app *app, enum ui_wake_reason why, const struct pollfd *fds, size_t nfds, void *arg)
 {
     (void)fds; (void)nfds; (void)arg;
     int dirty = 0;
-    if (why == UI_WAKE_FD) dirty = audio_iterate(&au);
+    if (why == UI_WAKE_FD) { pw_pfd.revents = 0; dirty = audio_iterate(&au); }
     else if (au.dirty) { au.dirty = 0; dirty = 1; }
-    if (dirty) { sync_app(app); return UI_APP_REDRAW; }
+    if (dirty) { sync_app(app, NULL); return UI_APP_REDRAW; }
     return UI_APP_CONT;
 }
 
 static int mixer_on_tick(struct ui_app *app, void *arg)
 {
     (void)arg;
-    if (quit_asked) return UI_APP_QUIT;
-    int dirty = au.dirty; au.dirty = 0;
+    /* Apply ready graph changes after input, before the shell projects the next frame. */
+    int dirty = pw_pfd.revents ? audio_iterate(&au) : au.dirty;
+    pw_pfd.revents = au.dirty = 0;
     int64_t now = base_monotonic_ms(), dt = last_tick_ms ? now - last_tick_ms : 0;
     if (dt < 0) dt = 0;
     last_tick_ms = now;
-    if (audio_test_tick(&au, now)) {
-        if (au.test_err[0]) {
-            say_notice(THEME_ERROR, _("Speaker test failed: %s"), au.test_err);
-            au.test_err[0] = '\0';
-        } else {
-            say_notice(THEME_ACCENT_TEXT, "%s", _("Speaker test finished."));
-        }
-        dirty = 1;
-    }
-    if (mic_test_active && now >= mic_test_until_ms) { stop_tests(0, 1, 1); dirty = 1; }
+    if (audio_test_tick(&au, now)) { stop_audio(SPEAKER_FINISHED); dirty = 1; }
+    if (mic_test_active && now >= mic_test_until_ms) { stop_audio(STOP_MIC | MIC_FINISHED); dirty = 1; }
     if (mon_node_id && au.mon_peak > 0.0f) {
         struct audio_node *mn = audio_find_node(&au, mon_node_id);
         if (mn && au.mon_peak > mn->peak) { mn->peak = au.mon_peak; dirty = 1; }
@@ -721,9 +649,8 @@ static int mixer_on_tick(struct ui_app *app, void *arg)
             if (au.nodes[i].peak < 0.005f) au.nodes[i].peak = 0.0f;
             dirty = 1;
         }
-    if (au.test.stage != AUDIO_TEST_IDLE || mic_test_active) dirty = 1;
-    sync_app(app);
-    if (dirty) app->dirty = 1;
+    sync_app(app, NULL);
+    if (dirty || au.test.stage != AUDIO_TEST_IDLE || mic_test_active) app->dirty = 1;
     return UI_APP_CONT;
 }
 
@@ -731,20 +658,20 @@ int main(int argc, char **argv)
 {
     tty_backend_maybe_sudo(argc, argv);
     if (!au.ops) audio_init(&au);
-    quit_asked = 0; last_tick_ms = base_monotonic_ms();
+    last_tick_ms = base_monotonic_ms();
     screen_open(BASE_FONT); keys_open();
-    if (audio_connect(&au) < 0)
-        say_notice(THEME_ERROR, _("Audio service unavailable: %s"), au.conn_err[0] ? au.conn_err : _("not running"));
+    connect_audio(0);
     mixer_app = (struct ui_app){
         .bar_title = _("mixer"), .tab_count = NTABS, .tab_label = tab_label_cb,
         .header_rows = 2, .draw_header = draw_header_cb, .draw_row = draw_row_cb,
         .wheel_moves_sel = 1, .focus = UI_FOCUS_LIST, .timeout_ms = -1,
-        .on_tick = mixer_on_tick, .on_wake = mixer_on_wake, .on_input = mixer_on_input,
-        .on_event = mixer_on_event, .on_help = help_cb, .on_quit = mixer_quit,
+        .on_wake = mixer_on_wake, .on_tick = mixer_on_tick, .on_input = mixer_on_input,
+        .on_event = mixer_on_event, .on_quit = mixer_quit, .on_sync = sync_app,
+        .help = { _("Mixer keys"), mixer_keys }, .notice_buf = &notice,
     };
-    sync_app(&mixer_app);
+    sync_app(&mixer_app, NULL);
     ui_app_run(&mixer_app);
-    stop_tests(1, 1, 0);
+    stop_audio(STOP_TESTS);
     audio_disconnect(&au);
     audio_deinit_global();
     return 0;

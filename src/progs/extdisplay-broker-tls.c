@@ -147,29 +147,26 @@ fail:
     return NULL;
 }
 
-int extdisplay_broker_tls_verify(SSL *ssl)
-{
-    const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
-    const unsigned char *alpn = NULL;
-    unsigned int length = 0;
-    const struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
-    SSL_get0_alpn_selected(ssl, &alpn, &length);
-    if (SSL_version(ssl) != TLS1_2_VERSION || !cipher ||
-        SSL_CIPHER_get_protocol_id(cipher) != EXTDISPLAY_BROKER_CIPHER_ID || SSL_session_reused(ssl) ||
-        length != strlen(EXTDISPLAY_BROKER_ALPN) || !alpn || memcmp(alpn, EXTDISPLAY_BROKER_ALPN, length) != 0 ||
-        !lookup_psk(key, SSL_get_psk_identity(ssl))) {
-        return -1;
-    }
-    return 0;
-}
-
 int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms)
 {
     if (!SSL_set_fd(ssl, fd)) return -1;
     for (;;) {
         ERR_clear_error();
         int r = SSL_accept(ssl);
-        if (r == 1) return extdisplay_broker_tls_verify(ssl);
+        if (r == 1) {
+            const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
+            const unsigned char *alpn = NULL;
+            unsigned int length = 0;
+            const struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
+            SSL_get0_alpn_selected(ssl, &alpn, &length);
+            if (SSL_version(ssl) != TLS1_2_VERSION || !cipher ||
+                SSL_CIPHER_get_protocol_id(cipher) != EXTDISPLAY_BROKER_CIPHER_ID || SSL_session_reused(ssl) ||
+                length != strlen(EXTDISPLAY_BROKER_ALPN) || !alpn || memcmp(alpn, EXTDISPLAY_BROKER_ALPN, length) != 0 ||
+                !lookup_psk(key, SSL_get_psk_identity(ssl))) {
+                return -1;
+            }
+            return 0;
+        }
         int e = SSL_get_error(ssl, r);
         short ev = e == SSL_ERROR_WANT_READ ? POLLIN : e == SSL_ERROR_WANT_WRITE ? POLLOUT : 0;
         if (!ev) return -1;
@@ -198,22 +195,35 @@ static void __attribute__((format(printf, 3, 4))) detail_set(char *detail, size_
     }
 }
 
-static void detail_ssl(char *detail, size_t size, const char *op, int ssl_err, int saved_errno)
+/* OpenSSL normally waits for the direction being serviced. When a read
+ * needs a write (or vice versa), retry that operation before its opposite. */
+enum tls_want { TLS_NORMAL, TLS_READ_NEEDS_WRITE, TLS_WRITE_NEEDS_READ };
+
+static enum tls_want tls_retry(SSL *ssl, int result, int writing, int *end, char *detail, size_t size)
 {
-    if (!detail || size == 0 || detail[0]) return;
-    if (ssl_err == SSL_ERROR_SYSCALL) {
-        if (saved_errno == 0) detail_set(detail, size, "%s-eof", op);
-        else detail_set(detail, size, "%s-syscall: %s", op, strerror(saved_errno));
-        return;
+    int saved = errno, error = SSL_get_error(ssl, result);
+    if (error == SSL_ERROR_WANT_READ) return writing ? TLS_WRITE_NEEDS_READ : TLS_NORMAL;
+    if (error == SSL_ERROR_WANT_WRITE) return writing ? TLS_NORMAL : TLS_READ_NEEDS_WRITE;
+    if (!writing && error == SSL_ERROR_ZERO_RETURN) {
+        *end = 1;
+        detail_set(detail, size, "peer-eof");
+        return TLS_NORMAL;
     }
-    unsigned long code = ERR_get_error();
-    if (code) {
-        char buf[128];
-        ERR_error_string_n(code, buf, sizeof buf);
-        detail_set(detail, size, "%s: %s", op, buf);
+    *end = -1;
+    if (!detail || size == 0 || detail[0]) return TLS_NORMAL;
+    const char *op = writing ? "ssl-write" : "ssl-read";
+    if (error == SSL_ERROR_SYSCALL) {
+        if (!saved) detail_set(detail, size, "%s-eof", op);
+        else detail_set(detail, size, "%s-syscall: %s", op, strerror(saved));
     } else {
-        detail_set(detail, size, "%s: err=%d", op, ssl_err);
+        unsigned long code = ERR_get_error();
+        if (code) {
+            char buf[128];
+            ERR_error_string_n(code, buf, sizeof buf);
+            detail_set(detail, size, "%s: %s", op, buf);
+        } else detail_set(detail, size, "%s: err=%d", op, error);
     }
+    return TLS_NORMAL;
 }
 
 /* Down: TLS to plaintext; up: plaintext to TLS. Each direction holds at most
@@ -224,7 +234,7 @@ int extdisplay_broker_pump(SSL *ssl, int tcp, int plain, int stop, char *detail,
     unsigned char *down = malloc(EXTDISPLAY_BROKER_PUMP_BUFFER), *up = malloc(EXTDISPLAY_BROKER_PUMP_BUFFER);
     size_t down_len = 0, down_off = 0, up_len = 0, up_off = 0;
     int tls_end = 0, plain_end = 0, status = 0;
-    int read_wants_write = 0, write_wants_read = 0;
+    enum tls_want want = TLS_NORMAL;
     if (detail && detail_size > 0) detail[0] = 0;
     int f0 = fcntl(tcp, F_GETFL), f1 = fcntl(plain, F_GETFL);
     if (!down || !up || f0 < 0 || fcntl(tcp, F_SETFL, f0 | O_NONBLOCK) < 0 ||
@@ -234,49 +244,27 @@ int extdisplay_broker_pump(SSL *ssl, int tcp, int plain, int stop, char *detail,
         goto done;
     }
     for (;;) {
-        int read_skipped = write_wants_read;
-        if (!tls_end && down_len == 0 && !write_wants_read) {
+        int read_skipped = want == TLS_WRITE_NEEDS_READ;
+        if (!tls_end && down_len == 0 && !read_skipped) {
             size_t got = 0;
             ERR_clear_error();
             errno = 0;
             int r = SSL_read_ex(ssl, down, EXTDISPLAY_BROKER_PUMP_BUFFER, &got);
-            read_wants_write = 0;
-            if (r == 1) {
-                down_len = got;
-                down_off = 0;
-            } else {
-                int saved = errno;
-                int e = SSL_get_error(ssl, r);
-                switch (e) {
-                case SSL_ERROR_WANT_READ:
-                    break;
-                case SSL_ERROR_WANT_WRITE:
-                    read_wants_write = 1;
-                    break;
-                case SSL_ERROR_ZERO_RETURN:
-                    tls_end = 1;
-                    detail_set(detail, detail_size, "peer-eof");
-                    break;
-                default: /* reset, unexpected EOF, a bad record */
-                    detail_ssl(detail, detail_size, "ssl-read", e, saved);
-                    tls_end = 1;
-                    status = -1;
-                    goto done;
-                }
+            want = TLS_NORMAL;
+            if (r == 1) down_len = got;
+            else {
+                want = tls_retry(ssl, r, 0, &tls_end, detail, detail_size);
+                if (tls_end < 0) goto failed;
             }
         }
         while (down_off < down_len) {
             ssize_t n = send(plain, down + down_off, down_len - down_off, MSG_NOSIGNAL);
-            if (n > 0) {
-                down_off += (size_t)n;
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                break;
-            } else {
+            if (n > 0) down_off += (size_t)n;
+            else if (n < 0 && errno == EINTR) continue;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            else {
                 detail_set(detail, detail_size, "plain-write: %s", n < 0 ? strerror(errno) : "eof");
-                status = -1; /* the frontend closed its end */
-                goto done;
+                goto failed;
             }
         }
         if (down_off == down_len) down_len = down_off = 0;
@@ -286,60 +274,48 @@ int extdisplay_broker_pump(SSL *ssl, int tcp, int plain, int stop, char *detail,
             if (n > 0) {
                 up_len = (size_t)n;
                 up_off = 0;
-            } else if (n == 0) {
-                detail_set(detail, detail_size, "worker-eof");
+            } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 plain_end = 1;
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                detail_set(detail, detail_size, "plain-read: %s", strerror(errno));
-                plain_end = 1;
-                status = -1;
+                if (n == 0) detail_set(detail, detail_size, "worker-eof");
+                else {
+                    detail_set(detail, detail_size, "plain-read: %s", strerror(errno));
+                    status = -1;
+                }
             }
         }
-        if (up_off < up_len && !read_wants_write) {
-            write_wants_read = 0;
-            while (up_off < up_len) {
-                size_t wrote = 0;
-                ERR_clear_error();
-                errno = 0;
-                int r = SSL_write_ex(ssl, up + up_off, up_len - up_off, &wrote);
-                if (r == 1) {
-                    up_off += wrote;
-                    continue;
-                }
-                int saved = errno;
-                int e = SSL_get_error(ssl, r);
-                if (e == SSL_ERROR_WANT_WRITE) break;
-                if (e == SSL_ERROR_WANT_READ) {
-                    write_wants_read = 1;
-                    break;
-                }
-                detail_ssl(detail, detail_size, "ssl-write", e, saved);
-                status = -1;
-                goto done;
+        while (up_off < up_len && want != TLS_READ_NEEDS_WRITE) {
+            size_t wrote = 0;
+            ERR_clear_error();
+            errno = 0;
+            int r = SSL_write_ex(ssl, up + up_off, up_len - up_off, &wrote);
+            want = TLS_NORMAL;
+            if (r == 1) up_off += wrote;
+            else {
+                int error = 0;
+                want = tls_retry(ssl, r, 1, &error, detail, detail_size);
+                if (error < 0) goto failed;
+                break;
             }
         }
         if (up_off == up_len) up_len = up_off = 0;
 
         int tls_done = tls_end && down_len == 0;
         if (tls_done || (plain_end && up_len == 0)) {
-            if (!tls_done || status == 0) {
-                detail_set(detail, detail_size, tls_done ? "peer-eof" : "worker-eof");
-                ERR_clear_error();
-                (void)SSL_shutdown(ssl); /* answer or send close_notify, best effort */
-            }
-            goto done;
+            if (tls_done && status != 0) goto done;
+            detail_set(detail, detail_size, tls_done ? "peer-eof" : "worker-eof");
+            goto notify;
         }
         /* Decrypted plaintext bytes buffered inside OpenSSL never wake poll.
          * SSL_has_pending also returns 1 for partial undecrypted records,
          * which would spin without waiting for more TCP bytes. */
-        if (!tls_end && down_len == 0 && !write_wants_read && !read_wants_write &&
+        if (!tls_end && down_len == 0 && want == TLS_NORMAL &&
             (SSL_pending(ssl) > 0 || read_skipped)) {
             continue;
         }
 
         struct pollfd p[3] = { { tcp, 0, 0 }, { plain, 0, 0 }, { stop, POLLIN, 0 } };
-        if ((!tls_end && down_len == 0 && !read_wants_write) || write_wants_read) p[0].events |= POLLIN;
-        if ((up_len > 0 && !write_wants_read) || read_wants_write) p[0].events |= POLLOUT;
+        if ((!tls_end && down_len == 0 && want != TLS_READ_NEEDS_WRITE) || want == TLS_WRITE_NEEDS_READ) p[0].events |= POLLIN;
+        if ((up_len > 0 && want != TLS_WRITE_NEEDS_READ) || want == TLS_READ_NEEDS_WRITE) p[0].events |= POLLOUT;
         if (down_len > 0) p[1].events |= POLLOUT;
         if (!plain_end && up_len == 0) p[1].events |= POLLIN;
         /* A side with nothing wanted is left out, so a hang-up there cannot
@@ -349,21 +325,23 @@ int extdisplay_broker_pump(SSL *ssl, int tcp, int plain, int stop, char *detail,
             if (!p[i].events) p[i].fd = -1;
         if (poll(p, 3, -1) < 0 && errno != EINTR) {
             detail_set(detail, detail_size, "poll-error: %s", strerror(errno));
-            status = -1;
-            goto done;
+            goto failed;
         }
         if ((p[0].revents | p[1].revents | p[2].revents) & POLLNVAL) {
             detail_set(detail, detail_size, "poll-error");
-            status = -1;
-            goto done;
+            goto failed;
         }
         if (p[2].revents & (POLLIN | POLLHUP | POLLERR)) {
             detail_set(detail, detail_size, "stopped");
-            ERR_clear_error();
-            (void)SSL_shutdown(ssl); /* asked to end: close_notify, best effort */
-            goto done;
+            goto notify;
         }
     }
+notify:
+    ERR_clear_error();
+    (void)SSL_shutdown(ssl); /* close_notify, best effort */
+    goto done;
+failed:
+    status = -1;
 done:
     if (down) OPENSSL_cleanse(down, EXTDISPLAY_BROKER_PUMP_BUFFER);
     if (up) OPENSSL_cleanse(up, EXTDISPLAY_BROKER_PUMP_BUFFER);

@@ -224,9 +224,6 @@ struct bat_ctrl {
 
 /* ---- Time & clock-jump helpers (pure functions) ---- */
 
-/* Floor a UTC epoch timestamp or duration (seconds) to a 15-minute multiple. */
-int64_t bat_hist_floor_sec(int64_t sec);
-
 /* UTC midnight (00:00:00Z) for a UTC epoch timestamp. */
 int64_t bat_hist_utc_midnight(int64_t wall_sec);
 
@@ -256,9 +253,6 @@ void bat_hist_enter_low_power(struct bat_charge_history *h,
                               int64_t wall_sec,
                               double boot_sec);
 
-/* Run retention pruning (50/49 charge event cap and 30-day cutoff). */
-void bat_hist_prune(struct bat_charge_history *h, int64_t wall_sec);
-
 /* Explicit clock-step check (also runs automatically during updates). */
 void bat_hist_check_time_change(struct bat_charge_history *h,
                                 int64_t wall_sec,
@@ -277,14 +271,10 @@ int bat_hist_days_of_history(const struct bat_charge_history *h);
 int64_t bat_hist_duration_percentile_sec(const struct bat_charge_history *h,
                                          double percentile);
 
-/* Export/import history for daemon persistence.
- * Export copies completed events, optional active start, and daily summaries.
- * Import validates counts, alignment, monotonicity, and ranges; returns 0 on
+/* Import validates counts, alignment, monotonicity, and ranges; returns 0 on
  * success, -1 on invalid input (leaving *h unchanged on error).
  * A valid import prunes to wall_sec, fills missing days through today,
  * and establishes active-session boot offsets. */
-void bat_hist_export(const struct bat_charge_history *h,
-                     struct bat_history_snapshot *out);
 int bat_hist_import(struct bat_charge_history *h,
                     const struct bat_history_snapshot *in,
                     const struct bat_ctrl_power *power,
@@ -404,14 +394,7 @@ int bat_ctrl_features(const struct bat_ctrl *c,
                       struct bat_feature *out,
                       size_t max);
 
-/* True when display_battery_pct is within/above the active hold threshold
- * (hold_percent - hold_delta_percent - 1), matching upstream AtHoldPercent. */
-bool bat_ctrl_at_hold_percent(const struct bat_ctrl *c, double display_battery_pct);
-
 /* True while the periodic recheck alarm is active (upstream IsRunning). */
 bool bat_ctrl_is_running(const struct bat_ctrl *c);
-
-/* Human-readable name for enum bat_ctrl_state (static string). */
-const char *bat_ctrl_state_name(enum bat_ctrl_state state);
 
 #endif

@@ -2,19 +2,15 @@
 """Opt-in ChromiumOS Adaptive Charging model downloader and verifier.
 
 Commands:
-  locachy-battery-model status [--json]
-  locachy-battery-model verify
-  locachy-battery-model fetch
-  locachy-battery-model remove
-  locachy-battery-model emit-header [--manifest PATH] [-o PATH]
+  status [--json] | verify | fetch | remove | emit-header [--manifest PATH] [-o PATH]
 """
 import argparse
 import errno
 import hashlib
 import hmac
-import json
 import os
 from pathlib import Path
+from contextlib import suppress
 import re
 import signal
 import stat
@@ -42,19 +38,12 @@ MAX_ARTIFACT_SIZE = 64 * 1024 * 1024
 READ_CHUNK = 65536
 DOWNLOAD_WALL_TIMEOUT = 150.0
 
-MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+ARTIFACT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SHA512_RE = re.compile(r"^[0-9a-f]{128}$")
 
 
 class Failure(Exception):
-    def __init__(self, message, status=1):
-        super().__init__(message)
-        self.status = status
-
-
-def _history_dir():
-    return lsys.env_path("LOCACHY_BATTERY_HISTORY_DIR", DEFAULT_HISTORY_DIR)
+    """A manifest, verification, or installation error."""
 
 
 def validate_manifest(data, *, allow_file_url=False):
@@ -63,7 +52,7 @@ def validate_manifest(data, *, allow_file_url=False):
     if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         raise Failure("manifest schema_version must be integer 1")
     model_id = data.get("model_id")
-    if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
+    if not isinstance(model_id, str) or not ARTIFACT_NAME_RE.fullmatch(model_id):
         raise Failure("manifest model_id is missing or invalid")
     source = data.get("source", "")
     if not isinstance(source, str):
@@ -71,17 +60,17 @@ def validate_manifest(data, *, allow_file_url=False):
     raw_artifacts = data.get("artifacts")
     if not isinstance(raw_artifacts, dict):
         raise Failure("manifest artifacts must be a JSON object")
-    if set(raw_artifacts.keys()) != set(REQUIRED_ARTIFACTS):
+    if raw_artifacts.keys() != set(REQUIRED_ARTIFACTS):
         raise Failure(f"manifest artifacts must contain exactly {', '.join(REQUIRED_ARTIFACTS)}")
 
     artifacts, seen_filenames = {}, set()
     for key in REQUIRED_ARTIFACTS:
-        item = raw_artifacts.get(key)
+        item = raw_artifacts[key]
         if not isinstance(item, dict):
             raise Failure(f"manifest artifact {key!r} must be a JSON object")
         filename = item.get("filename")
-        if (not isinstance(filename, str) or not FILENAME_RE.fullmatch(filename)
-                or ".." in filename or "/" in filename or "\\" in filename or filename.startswith(".")):
+        if (not isinstance(filename, str) or not ARTIFACT_NAME_RE.fullmatch(filename)
+                or ".." in filename):
             raise Failure(f"manifest artifact {key!r} has an unsafe filename: {filename!r}")
         if filename in seen_filenames:
             raise Failure(f"manifest has duplicate artifact filename: {filename!r}")
@@ -111,16 +100,15 @@ def validate_manifest(data, *, allow_file_url=False):
 
 
 def load_manifest(path=None, *, allow_file_url=None):
-    if path is not None:
-        target = Path(path)
-    else:
-        override = os.environ.get("LOCACHY_BATTERY_MANIFEST", "").strip()
-        sibling = Path(__file__).resolve().parent / "battery-adaptive-manifest.json"
-        target = Path(override) if override else (DEFAULT_MANIFEST if DEFAULT_MANIFEST.is_file() else (sibling if sibling.is_file() else DEFAULT_MANIFEST))
+    if path is None:
+        sibling = Path(__file__).resolve().with_name("battery-adaptive-manifest.json")
+        default = sibling if not DEFAULT_MANIFEST.is_file() and sibling.is_file() else DEFAULT_MANIFEST
+        path = lsys.env_path("LOCACHY_BATTERY_MANIFEST", default)
+    target = Path(path)
     if allow_file_url is None:
         allow_file_url = os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
+        data = locachy_config.read_json(target, locachy_config.RAISE_IF_MISSING)
     except OSError as exc:
         raise Failure(f"cannot read manifest {target}: {exc}") from None
     except ValueError as exc:
@@ -128,85 +116,74 @@ def load_manifest(path=None, *, allow_file_url=None):
     return validate_manifest(data, allow_file_url=allow_file_url)
 
 
-def _artifact_entry(mdir, spec, state="missing", reason=""):
-    return {
-        "filename": spec["filename"], "path": str(mdir / spec["filename"]),
-        "state": state, "expected_size": spec["size"],
-        "size": None, "sha512": None, "reason": reason,
-    }
-
-
 def inspect_installation(manifest, mdir=None):
-    target_dir = Path(mdir) if mdir is not None else _history_dir() / "model"
+    target_dir = Path(mdir) if mdir is not None else lsys.env_path("LOCACHY_BATTERY_HISTORY_DIR", DEFAULT_HISTORY_DIR) / "model"
+    arts = {
+        key: {"filename": spec["filename"], "path": str(target_dir / spec["filename"]),
+              "state": "missing", "expected_size": spec["size"],
+              "size": None, "sha512": None, "reason": "file missing"}
+        for key, spec in manifest["artifacts"].items()
+    }
+    result = {"state": "missing", "model_id": manifest["model_id"], "dir": str(target_dir), "artifacts": arts}
     try:
-        dir_fd = os.open(target_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        dir_fd = lsys.open_dir_nofollow(target_dir.absolute())
     except FileNotFoundError:
-        arts = {k: _artifact_entry(target_dir, manifest["artifacts"][k], "missing", "file missing") for k in REQUIRED_ARTIFACTS}
-        return {"state": "missing", "model_id": manifest["model_id"], "dir": str(target_dir), "artifacts": arts}
+        return result
     except OSError as exc:
         reason = ("model directory is a symlink" if (os.path.islink(target_dir) or exc.errno == errno.ELOOP) else
                   "model directory path is not a directory" if exc.errno == errno.ENOTDIR else (exc.strerror or str(exc)))
-        arts = {k: _artifact_entry(target_dir, manifest["artifacts"][k], "invalid", reason) for k in REQUIRED_ARTIFACTS}
-        return {"state": "invalid", "model_id": manifest["model_id"], "dir": str(target_dir), "artifacts": arts}
-    arts = {}
+        result["state"] = "invalid"
+        for entry in arts.values():
+            entry.update(state="invalid", reason=reason)
+        return result
     try:
-        for k in REQUIRED_ARTIFACTS:
-            spec = manifest["artifacts"][k]
-            filename, expected_size, expected_sha512 = spec["filename"], spec["size"], spec["sha512"]
-            entry = _artifact_entry(target_dir, spec)
+        for key, entry in arts.items():
+            expected_size = entry["expected_size"]
             try:
-                fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+                fd = os.open(entry["filename"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
             except FileNotFoundError:
-                entry.update(state="missing", reason="file missing")
-                arts[k] = entry
                 continue
             except OSError as exc:
                 reason = ("symlink refused" if exc.errno == errno.ELOOP else
                           "not a regular file" if exc.errno == errno.EISDIR else (exc.strerror or str(exc)))
                 entry.update(state="invalid", reason=reason)
-                arts[k] = entry
                 continue
             try:
                 st = os.fstat(fd)
+                entry["state"] = "invalid"
                 if not stat.S_ISREG(st.st_mode):
-                    entry.update(state="invalid", reason="not a regular file")
-                elif st.st_size != expected_size:
-                    entry.update(size=st.st_size, state="invalid",
-                                 reason=f"size mismatch (got {st.st_size}, expected {expected_size})")
+                    entry["reason"] = "not a regular file"
+                    continue
+                entry["size"] = st.st_size
+                if st.st_size != expected_size:
+                    entry["reason"] = f"size mismatch (got {st.st_size}, expected {expected_size})"
+                    continue
+                hasher, total = hashlib.sha512(), 0
+                while chunk := os.read(fd, READ_CHUNK):
+                    total += len(chunk)
+                    if total > expected_size:
+                        entry.update(size=total, reason=f"size mismatch (exceeded {expected_size} bytes while reading)")
+                        break
+                    hasher.update(chunk)
                 else:
-                    entry["size"] = st.st_size
-                    hasher, total, exceeded = hashlib.sha512(), 0, False
-                    while chunk := os.read(fd, READ_CHUNK):
-                        total += len(chunk)
-                        if total > expected_size:
-                            entry.update(size=total, state="invalid",
-                                         reason=f"size mismatch (exceeded {expected_size} bytes while reading)")
-                            exceeded = True
-                            break
-                        hasher.update(chunk)
-                    if not exceeded:
-                        entry["size"] = total
-                        if total != expected_size:
-                            entry.update(state="invalid", reason=f"size mismatch (got {total}, expected {expected_size})")
+                    entry["size"] = total
+                    if total != expected_size:
+                        entry["reason"] = f"size mismatch (got {total}, expected {expected_size})"
+                    else:
+                        digest = entry["sha512"] = hasher.hexdigest()
+                        if hmac.compare_digest(digest, manifest["artifacts"][key]["sha512"]):
+                            entry.update(state="ready", reason="")
                         else:
-                            digest = hasher.hexdigest()
-                            entry["sha512"] = digest
-                            if not hmac.compare_digest(digest, expected_sha512):
-                                entry.update(state="invalid", reason="sha512 mismatch")
-                            else:
-                                entry.update(state="ready", reason="")
+                            entry["reason"] = "sha512 mismatch"
             except OSError as exc:
                 entry.update(state="invalid", reason=exc.strerror or str(exc))
             finally:
                 os.close(fd)
-            arts[k] = entry
     finally:
         os.close(dir_fd)
-    states = [arts[k]["state"] for k in REQUIRED_ARTIFACTS]
-    overall = ("invalid" if any(s == "invalid" for s in states) else
-               "ready" if all(s == "ready" for s in states) else
-               "missing" if all(s == "missing" for s in states) else "incomplete")
-    return {"state": overall, "model_id": manifest["model_id"], "dir": str(target_dir), "artifacts": arts}
+    states = {entry["state"] for entry in arts.values()}
+    result["state"] = "invalid" if "invalid" in states else states.pop() if len(states) == 1 else "incomplete"
+    return result
 
 
 def download_policy(
@@ -215,7 +192,7 @@ def download_policy(
 ):
     curl_bin = (os.environ.get("LOCACHY_BATTERY_CURL", "").strip() or "curl") if curl_bin is None else curl_bin
     if netns is None:
-        netns = os.environ["LOCACHY_BATTERY_NETNS"].strip() if "LOCACHY_BATTERY_NETNS" in os.environ else DEFAULT_NETNS
+        netns = lsys.env_str("LOCACHY_BATTERY_NETNS", DEFAULT_NETNS).strip()
     drop_privs = (os.environ.get("LOCACHY_BATTERY_DROP_PRIVS", "1").strip() != "0") if drop_privs is None else drop_privs
     if allow_file_url is None:
         allow_file_url = os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"
@@ -235,7 +212,7 @@ def download_policy(
 
 
 def service_pid():
-    text = lsys.read_text_or(_history_dir() / SERVICE_PID_NAME)
+    text = lsys.read_text_or(lsys.env_path("LOCACHY_BATTERY_HISTORY_DIR", DEFAULT_HISTORY_DIR) / SERVICE_PID_NAME)
     if not text.isdigit():
         return None
     pid = int(text)
@@ -255,191 +232,156 @@ def notify_reload():
             raise
 
 
-def cmd_status_or_verify(args):
-    info = inspect_installation(load_manifest())
-    details = [f"{k}: {info['artifacts'][k]['reason'] or info['artifacts'][k]['state']}"
-               for k in REQUIRED_ARTIFACTS if info["artifacts"][k]["state"] != "ready"]
-    if args.cmd == "verify":
-        if info["state"] == "ready":
-            print(f"verified: {info['model_id']} ({info['dir']})")
-            return 0
-        print(f"locachy-battery-model: verification failed ({info['state']}): {'; '.join(details) or info['state']}", file=sys.stderr)
-        return 1
-    if args.json:
-        lsys.print_json(info)
-    else:
-        base = f"{info['state']}: {info['model_id']} ({info['dir']})"
-        print(f"{base} [{'; '.join(details)}]" if (info["state"] not in ("ready", "missing") and details) else base)
-    return 0
-
-
-def cmd_fetch(_args):
-    allow_file = os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"
-    manifest = load_manifest(allow_file_url=allow_file)
-    if inspect_installation(manifest)["state"] == "ready":
-        print("Adaptive charging model already installed and verified.", flush=True)
-        return 0
-    hdir = _history_dir()
-    mdir = hdir / "model"
-    for label, path, parents in (("history", hdir, True), ("model", mdir, False)):
-        if os.path.islink(path):
-            raise Failure(f"{label} directory {path} is a symlink, refused")
-        path.mkdir(mode=0o755, parents=parents, exist_ok=True)
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError as exc:
-            raise Failure(f"{label} directory {path} is not a real directory: {exc}") from None
-        try:
-            os.fchmod(fd, 0o755)
-        except PermissionError:
-            pass
-        if label == "history":
-            os.close(fd)
-        else:
-            dfd = fd
-    staged = []
-    try:
-        lsys.flock_wait(dfd)
-        current = inspect_installation(manifest, mdir)
-        if current["state"] == "ready":
-            print("Adaptive charging model already installed and verified.", flush=True)
-            return 0
-        needed = [k for k in REQUIRED_ARTIFACTS if current["artifacts"][k]["state"] != "ready"]
-        for key in needed:
-            final_path = mdir / manifest["artifacts"][key]["filename"]
-            try:
-                if stat.S_ISDIR(os.lstat(final_path).st_mode):
-                    raise Failure(f"refusing to overwrite directory at {final_path}")
-            except FileNotFoundError:
-                pass
-        for key in needed:
-            spec = manifest["artifacts"][key]
-            policy = download_policy(spec["url"], allow_file_url=allow_file)
-            tfd, tmp_name = tempfile.mkstemp(prefix=f".fetch-{key}-", suffix=".tmp", dir=str(mdir))
-            tmp_path = Path(tmp_name)
-            try:
-                try:
-                    locachy_network.stream_https(spec["url"], tfd, policy=policy, expected_size=spec["size"],
-                                                 digest=("sha512", spec["sha512"]))
-                    os.fchmod(tfd, 0o644)
-                    os.fsync(tfd)
-                finally:
-                    os.close(tfd)
-            except (OSError, locachy_network.TransferError) as exc:
-                tmp_path.unlink(missing_ok=True)
-                raise Failure(f"{key}: {exc}") from exc
-            except BaseException:
-                tmp_path.unlink(missing_ok=True)
-                raise
-            staged.append((tmp_path, mdir / spec["filename"]))
-        for idx, (tmp_path, final_path) in enumerate(staged):
-            os.replace(tmp_path, final_path)
-            staged[idx] = (None, final_path)
-        payload = {
-            "schema_version": manifest["schema_version"], "model_id": manifest["model_id"],
-            "source": manifest["source"], "installed_at": int(time.time()),
-            "artifacts": {k: {f: manifest["artifacts"][k][f] for f in ("filename", "size", "sha512")} for k in REQUIRED_ARTIFACTS},
-        }
-        locachy_config.write_json_atomic(mdir / INSTALLED_META_NAME, payload, mode=0o644, locked=False)
-        os.fsync(dfd)
-    finally:
-        for tmp_path, _ in staged:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-        os.close(dfd)
-    notify_reload()
-    print(f"Adaptive charging model {manifest['model_id']} installed and verified.", flush=True)
-    return 0
-
-
-def cmd_remove(_args):
-    manifest = load_manifest()
-    mdir = _history_dir() / "model"
-    try:
-        dfd = os.open(mdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
-        notify_reload()
-        print("Adaptive charging model is not installed.", flush=True)
-        return 0
-    except OSError as exc:
-        raise Failure(f"model directory {mdir} is not a real directory: {exc}") from None
-    try:
-        lsys.flock_wait(dfd)
-        targets = [manifest["artifacts"][k]["filename"] for k in REQUIRED_ARTIFACTS] + [INSTALLED_META_NAME]
-        try:
-            entries = os.listdir(dfd)
-        except OSError:
-            entries = []
-        for name in entries:
-            if name.startswith(".fetch-") and name not in targets:
-                try:
-                    if not stat.S_ISDIR(os.lstat(name, dir_fd=dfd).st_mode):
-                        targets.append(name)
-                except OSError:
-                    continue
-        for name in targets:
-            try:
-                os.unlink(name, dir_fd=dfd)
-            except FileNotFoundError:
-                pass
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
-    try:
-        os.rmdir(mdir)
-    except OSError:
-        pass
-    notify_reload()
-    print("Adaptive charging model removed.", flush=True)
-    return 0
-
-
 def format_pins_header(manifest):
-    model, preproc = manifest["artifacts"]["model"], manifest["artifacts"]["preprocessor"]
-    m_sha, p_sha = model["sha512"], preproc["sha512"]
-    return (
-        "/* Generated from src/link/battery-adaptive-manifest.json by\n"
-        " * `locachy-battery-model emit-header`. Do not edit by hand. */\n"
-        "#ifndef LOCACHY_BATTERY_MODEL_PINS_H\n#define LOCACHY_BATTERY_MODEL_PINS_H\n\n#include <stddef.h>\n\n"
-        f"#define BAT_MODEL_TFLITE_NAME  \"{model['filename']}\"\n"
-        f"#define BAT_MODEL_TFLITE_SIZE  ((size_t){model['size']}u)\n"
-        f"#define BAT_MODEL_TFLITE_SHA512 \\\n    \"{m_sha[:64]}\" \\\n    \"{m_sha[64:]}\"\n\n"
-        f"#define BAT_MODEL_PREPROC_NAME \"{preproc['filename']}\"\n"
-        f"#define BAT_MODEL_PREPROC_SIZE ((size_t){preproc['size']}u)\n"
-        f"#define BAT_MODEL_PREPROC_SHA512 \\\n    \"{p_sha[:64]}\" \\\n    \"{p_sha[64:]}\"\n\n#endif\n"
-    )
+    text = ("/* Generated from src/link/battery-adaptive-manifest.json by\n"
+            " * `locachy-battery-model emit-header`. Do not edit by hand. */\n"
+            "#ifndef LOCACHY_BATTERY_MODEL_PINS_H\n#define LOCACHY_BATTERY_MODEL_PINS_H\n\n#include <stddef.h>\n\n")
+    for key, pin, padding in (("model", "TFLITE", "  "), ("preprocessor", "PREPROC", " ")):
+        spec = manifest["artifacts"][key]
+        digest = spec["sha512"]
+        text += (f'#define BAT_MODEL_{pin}_NAME{padding}"{spec["filename"]}"\n'
+                 f'#define BAT_MODEL_{pin}_SIZE{padding}((size_t){spec["size"]}u)\n'
+                 f'#define BAT_MODEL_{pin}_SHA512 \\\n    "{digest[:64]}" \\\n    "{digest[64:]}"\n\n')
+    return text + "#endif\n"
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="locachy-battery-model",
                                      description="Manage the opt-in ChromiumOS Adaptive Charging model artifacts.")
     lsys.add_subcommands(parser.add_subparsers(dest="cmd", required=True), {
-        "status": dict(func=cmd_status_or_verify, json=True, help="report installation and verification status"),
-        "verify": dict(func=cmd_status_or_verify, help="strictly verify installed model artifacts"),
-        "fetch": dict(func=cmd_fetch, help="download and verify model artifacts over isolated HTTPS"),
-        "remove": dict(func=cmd_remove, help="remove installed model artifacts"),
+        "status": dict(json=True, help="report installation and verification status"),
+        "verify": dict(help="strictly verify installed model artifacts"),
+        "fetch": dict(help="download and verify model artifacts over isolated HTTPS"),
+        "remove": dict(help="remove installed model artifacts"),
         "emit-header": dict(help="generate battery-model-pins.h from the manifest", args=(
             ("--manifest", dict(help="manifest path (default: standard lookup)")),
             ("-o", "--output", dict(help="write generated header atomically to this path")),
         )),
     })
     args = parser.parse_args(argv)
-    try:
-        if args.cmd == "emit-header":
-            text = format_pins_header(load_manifest(args.manifest))
-            if args.output:
-                locachy_config.atomic_write_bytes(args.output, text.encode("utf-8"), mode=0o644)
-            else:
-                sys.stdout.write(text)
+    if args.cmd == "emit-header":
+        text = format_pins_header(load_manifest(args.manifest))
+        if args.output:
+            locachy_config.atomic_write_bytes(args.output, text.encode("utf-8"), mode=0o644)
+        else:
+            sys.stdout.write(text)
+        return 0
+
+    manifest = load_manifest()
+    mdir = lsys.env_path("LOCACHY_BATTERY_HISTORY_DIR", DEFAULT_HISTORY_DIR) / "model"
+    model_id = manifest["model_id"]
+    if args.cmd in ("status", "verify"):
+        info = inspect_installation(manifest, mdir)
+        state = info["state"]
+        details = "; ".join(f"{key}: {row['reason'] or row['state']}" for key, row in info["artifacts"].items()
+                            if row["state"] != "ready")
+        if args.cmd == "verify":
+            if state != "ready":
+                print(f"locachy-battery-model: verification failed ({state}): {details or state}", file=sys.stderr)
+                return 1
+            print(f"verified: {model_id} ({info['dir']})")
+        elif args.json:
+            lsys.print_json(info)
+        else:
+            suffix = f" [{details}]" if state not in ("ready", "missing") and details else ""
+            print(f"{state}: {model_id} ({info['dir']}){suffix}")
+        return 0
+
+    fetch = args.cmd == "fetch"
+    installed = "Adaptive charging model already installed and verified."
+    if fetch:
+        if inspect_installation(manifest, mdir)["state"] == "ready":
+            print(installed, flush=True)
             return 0
-        return args.func(args)
-    except Failure as exc:
-        print(f"locachy-battery-model: {exc}", file=sys.stderr, flush=True)
-        return exc.status
+        for label, path in (("history", mdir.parent), ("model", mdir)):
+            if path.is_symlink():
+                raise Failure(f"{label} directory {path} is a symlink, refused")
+            path.mkdir(mode=0o755, parents=(path != mdir), exist_ok=True)
+            if path != mdir:
+                try:
+                    fd = lsys.open_dir_nofollow(path.absolute())
+                except OSError as exc:
+                    raise Failure(f"history directory {path} is not a real directory: {exc}") from None
+                try:
+                    with suppress(PermissionError):
+                        os.fchmod(fd, 0o755)
+                finally:
+                    os.close(fd)
+    try:
+        dfd = lsys.open_dir_nofollow(mdir.absolute())
+    except FileNotFoundError:
+        if fetch:
+            raise
+        notify_reload()
+        print("Adaptive charging model is not installed.", flush=True)
+        return 0
     except OSError as exc:
-        print(f"locachy-battery-model: {exc}", file=sys.stderr, flush=True)
-        return 1
+        raise Failure(f"model directory {mdir} is not a real directory: {exc}") from None
+
+    artifacts = manifest["artifacts"]
+    staged = []
+    try:
+        if fetch:
+            with suppress(PermissionError):
+                os.fchmod(dfd, 0o755)
+        lsys.flock_wait(dfd)
+        if fetch:
+            current = inspect_installation(manifest, mdir)
+            if current["state"] == "ready":
+                print(installed, flush=True)
+                return 0
+            needed = {key: spec for key, spec in artifacts.items() if current["artifacts"][key]["state"] != "ready"}
+            for spec in needed.values():
+                final = mdir / spec["filename"]
+                with suppress(FileNotFoundError):
+                    if stat.S_ISDIR(final.lstat().st_mode):
+                        raise Failure(f"refusing to overwrite directory at {final}")
+            for key, spec in needed.items():
+                policy = download_policy(spec["url"])
+                tfd, tmp = tempfile.mkstemp(prefix=f".fetch-{key}-", suffix=".tmp", dir=mdir)
+                staged.append((Path(tmp), mdir / spec["filename"]))
+                try:
+                    try:
+                        locachy_network.stream_https(spec["url"], tfd, policy=policy, expected_size=spec["size"],
+                                                     digest=("sha512", spec["sha512"]))
+                        os.fchmod(tfd, 0o644)
+                        os.fsync(tfd)
+                    finally:
+                        os.close(tfd)
+                except (OSError, locachy_network.TransferError) as exc:
+                    raise Failure(f"{key}: {exc}") from exc
+            for idx, (tmp, final) in enumerate(staged):
+                os.replace(tmp, final)
+                staged[idx] = (None, final)
+            payload = {**manifest, "installed_at": int(time.time()),
+                       "artifacts": {key: {field: spec[field] for field in ("filename", "size", "sha512")}
+                                     for key, spec in artifacts.items()}}
+            locachy_config.write_json_atomic(mdir / INSTALLED_META_NAME, payload, mode=0o644, locked=False)
+        else:
+            targets = [spec["filename"] for spec in artifacts.values()] + [INSTALLED_META_NAME]
+            with suppress(OSError):
+                for name in os.listdir(dfd):
+                    if name.startswith(".fetch-") and name not in targets:
+                        with suppress(OSError):
+                            if not stat.S_ISDIR(os.lstat(name, dir_fd=dfd).st_mode):
+                                targets.append(name)
+            for name in targets:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=dfd)
+        os.fsync(dfd)
+    finally:
+        for tmp, _ in staged:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+        os.close(dfd)
+    if not fetch:
+        with suppress(OSError):
+            mdir.rmdir()
+    notify_reload()
+    print(f"Adaptive charging model {model_id} installed and verified." if fetch
+          else "Adaptive charging model removed.", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(lsys.run_cli("locachy-battery-model", main, None, exc_types=(Failure, OSError)))

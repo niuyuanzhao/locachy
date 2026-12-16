@@ -38,7 +38,7 @@ PREFIX = r'''
 #include "exec.h"
 static char luks_root_dev[64], luks_swap_dev[64], resume_dev[16], winmaint_luks_pass[256];
 static const char *cryptsetup_path;
-static int root_open, swap_open, resume_image, luks_only, luks_passphrase_entered;
+static int root_open, swap_open, resume_image, luks_only, luks_passphrase_entered, coldplug_settled = -1;
 static int root_found, swap_found, root_token_ok, swap_token_ok, pass_ok, image;
 static int root_tokens, swap_tokens, root_passphrases, swap_passphrases, prompts, resume_writes;
 static const char *metadata;
@@ -52,7 +52,6 @@ static void each_block_dev(int (*fn)(const char *)) {
 static int fixture_access(const char *path, int mode) { (void)path; (void)mode; return 0; }
 static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; return 0; }
 static void dm_control_open(void) {}
-static void boot_coldplug_settle(int ms) { (void)ms; }
 static void ensure_char_node_from_sysfs(const char *dev, const char *sys) { (void)dev; (void)sys; }
 static void measure_phase(const char *phase) { (void)phase; }
 static void say(const char *fmt, ...) { (void)fmt; }
@@ -68,15 +67,9 @@ static int run_cryptsetup(const char *cs, const char *dev, const char *mapper, c
     if (swap) { swap_tokens++; return swap_token_ok ? 0 : -1; }
     root_tokens++; return root_token_ok ? 0 : -1;
 }
-static int has_signature(const char *dev, off_t offset, const char *sig) {
+static int block_matches(const char *dev, off_t offset, const char *sig, int label) {
     (void)dev; (void)offset;
-    return !strcmp(sig, image ? "S1SUSPEND" : "SWAPSPACE2");
-}
-static int swap_holds_image(void) {
-    return luks_swap_dev[0] && swap_open && image;
-}
-static int has_label(const char *dev, off_t offset, const char *label) {
-    (void)dev; (void)offset; (void)label; return 1;
+    return label ? 1 : !strcmp(sig, image ? "S1SUSPEND" : "SWAPSPACE2");
 }
 static int is_mapper(const char *dev, const char *name) { (void)dev; (void)name; return 1; }
 static int fixture_stat(const char *dev, struct stat *st) {
@@ -87,7 +80,7 @@ static int write_file(const char *path, const char *value) {
 }
 static int screen_open(const char *font) { (void)font; return 1; }
 static void console_graphics(void) {}
-static void screen_per_output(void) {}
+static void screen_extended(int on) { (void)on; }
 static void keys_leds(int on) { (void)on; }
 static int keys_open(void) { return 1; }
 static void keys_release(void) {}
@@ -105,8 +98,13 @@ static int duress_matches(const char *pw) { return !strcmp(pw, "fixture duress")
 static void duress_wipe(void) {
     if (!duress_wipes++) wipe_after_passphrases = root_passphrases + swap_passphrases;
 }
-/* The boot policy's lock_mode, as init's high_mode reads it. */
-static int high_mode(void) { return high; }
+/* The boot policy's lock_mode, read via base_read_text in unlock_luks. */
+ssize_t base_read_text(const char *path, char *out, size_t size) {
+    (void)path;
+    return high ? snprintf(out, size, "lock_mode=high\n") : 0;
+}
+int64_t base_monotonic_ms(void) { return 0; }
+int base_deadline_left_ms(const struct base_deadline *d) { (void)d; return 0; }
 /* has_tpm_token reads this metadata via base_child_run. It cannot authorize
  * the cryptsetup fixture, whose root token result is independent. */
 int base_child_run(const struct base_child_spec *s) {

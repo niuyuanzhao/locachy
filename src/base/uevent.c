@@ -129,7 +129,8 @@ int base_inotify_drain(int fd, unsigned max_reads,
 {
     union { struct inotify_event alignment; char bytes[4096]; } events;
     int changed = 0;
-    for (unsigned i = 0; i < max_reads; i++) {
+    /* A zero budget drains a nonblocking fd to EAGAIN. */
+    for (unsigned i = 0; !max_reads || i < max_reads; i++) {
         ssize_t n = read(fd, events.bytes, sizeof events.bytes);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == EAGAIN) break;

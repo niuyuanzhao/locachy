@@ -6,12 +6,12 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <gio/gio.h>
 
+#include "base.h"
 #include "file-io.h"
 #include "files-cloud.h"
 
@@ -47,9 +47,9 @@ int main(int argc, char **argv)
         struct cloud_entry row = { .magic = CLOUD_LIST_MAGIC, .mode = link ? lst.st_mode : st.st_mode,
             .uid = st.st_uid, .gid = st.st_gid, .link = link, .dir = S_ISDIR(st.st_mode), .size = st.st_size,
             .blocks = st.st_blocks, .mtime = st.st_mtime };
-        snprintf(row.name, sizeof row.name, "%s", entry->d_name);
+        base_copy_z(row.name, sizeof row.name, entry->d_name);
         gchar *type = row.dir ? NULL : g_content_type_guess(entry->d_name, NULL, 0, NULL);
-        snprintf(row.type, sizeof row.type, "%s", row.dir ? "inode/directory" : type ? type : "application/octet-stream");
+        base_copy_z(row.type, sizeof row.type, row.dir ? "inode/directory" : type ? type : "application/octet-stream");
         g_free(type);
         if (base_write_all(STDOUT_FILENO, &row, sizeof row, 0) < 0) {
             failed = 1;

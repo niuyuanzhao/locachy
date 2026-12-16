@@ -168,14 +168,19 @@ int wl_image_from_shm(const uint32_t *src, int w, int h, int stride, uint32_t fo
     dst->h = dh;
     if (resized) *resized = changed;
     int bgr = format == WL_SHM_FORMAT_XBGR8888 || format == WL_SHM_FORMAT_ABGR8888;
-    /* ext-image-copy-capture's frame transform is the output's: the compositor
-     * drew the picture into the buffer through its inverse (wlroots' scene). */
-    for (int dy = 0; dy < dh; dy++) {
+    /* The compositor draws through the inverse output transform. Use its
+     * origin and axis steps rather than reapplying the transform per pixel. */
+    int ox = 0, oy = 0, xx = 1, xy = 0, yx = 0, yy = 1;
+    monitor_transform_pixel((int)t, 1, dw, dh, &ox, &oy);
+    monitor_transform_pixel((int)t, 1, dw, dh, &xx, &xy);
+    monitor_transform_pixel((int)t, 1, dw, dh, &yx, &yy);
+    int64_t col_step = xx - ox + (int64_t)(xy - oy) * stride;
+    int64_t row_step = yx - ox + (int64_t)(yy - oy) * stride;
+    int64_t offset = ox + (int64_t)oy * stride;
+    for (int dy = 0; dy < dh; dy++, offset += row_step) {
         uint32_t *out = dst->px + (size_t)dy * (size_t)dw;
         for (int dx = 0; dx < dw; dx++) {
-            int sx = dx, sy = dy;
-            monitor_transform_pixel((int)t, 1, dw, dh, &sx, &sy);
-            uint32_t p = src[(size_t)sy * (size_t)stride + (size_t)sx];
+            uint32_t p = src[(size_t)(offset + dx * col_step)];
             out[dx] = bgr ? (0xFF000000u | (p & 0x0000FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu))
                           : (p | 0xFF000000u);
         }
@@ -198,17 +203,6 @@ void wl_capture_free(struct wl_capture *c)
     c->frame = NULL;
     c->session = NULL;
     buffer_free(c);
-}
-
-static int wl_capture_format_rank(uint32_t format)
-{
-    switch (format) {
-    case WL_SHM_FORMAT_XRGB8888: return 4;
-    case WL_SHM_FORMAT_ARGB8888: return 3;
-    case WL_SHM_FORMAT_XBGR8888: return 2;
-    case WL_SHM_FORMAT_ABGR8888: return 1;
-    default: return 0;
-    }
 }
 
 static void frame_transform(void *data, struct ext_image_copy_capture_frame_v1 *f, uint32_t t)
@@ -237,12 +231,20 @@ static void frame_ready(void *data, struct ext_image_copy_capture_frame_v1 *f)
     if (c->ops && c->ops->ready) c->ops->ready(c, resized);
 }
 
+static void give_up(struct wl_capture *c)
+{
+    c->done = 1;
+    c->next_at = 0;
+    wl_capture_free(c);
+    if (c->ops && c->ops->failed) c->ops->failed(c);
+}
+
 static void frame_failed(void *data, struct ext_image_copy_capture_frame_v1 *f, uint32_t reason)
 {
     struct wl_capture *c = data;
-    ext_image_copy_capture_frame_v1_destroy(f);
-    c->frame = NULL;
     if (c->live && reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
+        ext_image_copy_capture_frame_v1_destroy(f);
+        c->frame = NULL;
         c->next_at = 0;
         wl_capture_next_frame(c); /* the window's size changed: a buffer of the new size */
         return;
@@ -250,10 +252,7 @@ static void frame_failed(void *data, struct ext_image_copy_capture_frame_v1 *f, 
     if (reason != EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED) {
         say("%s: a capture failed (%u)", c->ops ? c->ops->tag : "capture", reason);
     }
-    c->done = 1;
-    c->next_at = 0;
-    wl_capture_free(c);
-    if (c->ops && c->ops->failed) c->ops->failed(c);
+    give_up(c);
 }
 
 static const struct ext_image_copy_capture_frame_v1_listener frame_listener = {
@@ -272,10 +271,16 @@ static void session_shm_format(void *data, struct ext_image_copy_capture_session
 {
     struct wl_capture *c = data;
     (void)s;
+    /* Lowest preference first; zero means no supported SHM format. */
+    static const uint32_t formats[] = {
+        WL_SHM_FORMAT_ABGR8888, WL_SHM_FORMAT_XBGR8888, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888,
+    };
     c->offered = format;
-    if (wl_capture_format_rank(format) > c->pending_rank) {
-        c->pending_rank = wl_capture_format_rank(format);
+    for (int i = c->pending_rank; i < (int)(sizeof formats / sizeof *formats); i++) {
+        if (formats[i] != format) continue;
+        c->pending_rank = i + 1;
         c->pending = format;
+        break;
     }
 }
 
@@ -286,14 +291,6 @@ static void session_dmabuf_format(void *data, struct ext_image_copy_capture_sess
 { (void)data; (void)s; (void)f; (void)m; }
 
 /* No frame can be asked for: done, and the program told. */
-static void give_up(struct wl_capture *c)
-{
-    c->done = 1;
-    c->next_at = 0;
-    wl_capture_free(c);
-    if (c->ops && c->ops->failed) c->ops->failed(c);
-}
-
 void wl_capture_next_frame(struct wl_capture *c)
 {
     if (!c->session) return;
@@ -360,18 +357,10 @@ void wl_capture_start(struct wl_capture *c, struct ext_image_copy_capture_manage
     c->ctx = ctx;
     c->ops = ops;
     c->shm = shm;
-    if (!source || !copier) {
-        if (source) ext_image_capture_source_v1_destroy(source);
-        c->done = 1;
-        return;
-    }
-    c->session = ext_image_copy_capture_manager_v1_create_session(copier, source, 0);
-    ext_image_capture_source_v1_destroy(source); /* the session keeps what it needs */
-    if (!c->session) {
-        c->done = 1;
-        return;
-    }
-    ext_image_copy_capture_session_v1_add_listener(c->session, &session_listener, c);
+    if (source && copier) c->session = ext_image_copy_capture_manager_v1_create_session(copier, source, 0);
+    if (source) ext_image_capture_source_v1_destroy(source); /* the session keeps what it needs */
+    if (c->session) ext_image_copy_capture_session_v1_add_listener(c->session, &session_listener, c);
+    else c->done = 1;
 }
 
 /* The windows a picture is asked for by: ext-foreign-toplevel-list's, each
@@ -383,14 +372,14 @@ static void listed_title(void *data, struct ext_foreign_toplevel_handle_v1 *h, c
 {
     struct wl_listed *e = data;
     (void)h;
-    snprintf(e->title, sizeof e->title, "%s", t ? t : "");
+    base_copy_z(e->title, sizeof e->title, t);
 }
 
 static void listed_app_id(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *id)
 {
     struct wl_listed *e = data;
     (void)h;
-    snprintf(e->app_id, sizeof e->app_id, "%s", id ? id : "");
+    base_copy_z(e->app_id, sizeof e->app_id, id);
 }
 
 static void listed_identifier(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *id)
@@ -419,22 +408,17 @@ int wl_listed_bind(struct wl_listed_list *l, struct wl_registry *r, uint32_t nam
     return wl_bind_once(r, name, iface, 1, &ext_foreign_toplevel_list_v1_interface, 1, &l->list, &list_listener, l);
 }
 
-static struct wl_listed *listed_take(struct wl_listed_list *l, const char *app_id, const char *title, int loose)
-{
-    for (struct wl_listed *e = l->first; e; e = e->next) {
-        if (!e->paired && strcmp(e->app_id, app_id) == 0 && (loose || strcmp(e->title, title) == 0)) {
-            e->paired = 1;
-            return e;
-        }
-    }
-    return NULL;
-}
-
 void wl_toplevel_pair(struct wl_listed_list *l, struct wl_toplevel *first, wl_toplevel_next_fn next)
 {
     for (int loose = 0; loose < 2; loose++) {
         for (struct wl_toplevel *t = first; t; t = next(t)) {
-            if (!t->listed) t->listed = listed_take(l, t->app_id, t->title, loose);
+            if (t->listed) continue;
+            for (struct wl_listed *e = l->first; e; e = e->next) {
+                if (e->paired || strcmp(e->app_id, t->app_id) || (!loose && strcmp(e->title, t->title))) continue;
+                e->paired = 1;
+                t->listed = e;
+                break;
+            }
         }
     }
 }

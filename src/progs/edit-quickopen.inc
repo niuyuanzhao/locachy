@@ -172,7 +172,7 @@ static void qo_add(struct doc *d, const char *path)
     if (d && !d->path[0]) {
         doc_name(d, e->name, sizeof e->name);
     } else {
-        snprintf(e->name, sizeof e->name, "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
+        base_copy_z(e->name, sizeof e->name, strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
     }
     size_t bl = strlen(qo.base);
     e->rel = bl && strncmp(e->path, qo.base, bl) == 0 ? e->path + bl : e->path;
@@ -315,15 +315,15 @@ static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
         while (k < nm && m[k] < c) k++;
         uint32_t fg = k < nm && m[k] == c ? (on ? C_ON_FOCUS(0xFFFFFF) : C_LINK) :
                       on ? C_ON_FOCUS(0x2A2E32) : e->doc ? C_WTEXT : theme_rgb(THEME_DIM, 0xBDC3C7);
-        put_text(x, r.row, r.col + r.cols - 1, one, fg, bg);
+        ui_put_fit(x, r.row, one, r.col + r.cols - 1 - x, 0, fg, bg);
         x += screen_char_cells(cp);
         p += n ? n : 1;
     }
     char folder[PATH_MAX];
-    snprintf(folder, sizeof folder, "%s", e->rel);
+    base_copy_z(folder, sizeof folder, e->rel);
     size_t fl = strlen(folder), nl = strlen(e->name);
     if (fl > nl && folder[fl - nl - 1] == '/' && strcmp(folder + fl - nl, e->name) == 0) folder[fl - nl - 1] = '\0';
-    put_text(x + 1, r.row, r.col + r.cols - 1, folder, on ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg);
+    ui_put_fit(x + 1, r.row, folder, r.col + r.cols - x - 2, 0, on ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg);
 }
 
 static void quick_open(void)
@@ -403,7 +403,7 @@ static void quick_open(void)
                 if (*end == ':') col = strtol(end + 1, NULL, 10);
                 line = line < 1 ? 1 : (size_t)line > d->buf.lines ? (long)d->buf.lines : line;
                 size_t ls = line_start(d, (size_t)line - 1);
-                t->cursor = t->anchor = ls + min_z(col > 1 ? (size_t)col - 1 : 0, buffer_line_length(&d->buf, (size_t)line - 1));
+                t->cursor = t->anchor = ls + MIN(col > 1 ? (size_t)col - 1 : 0, buffer_line_length(&d->buf, (size_t)line - 1));
                 show_cursor(active, t, 1);
             }
         }

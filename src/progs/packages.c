@@ -59,12 +59,9 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "base.h"
-#include "clipboard.h"
 #include "exec.h"
 #include "file-io.h"
 #include "files.h"
@@ -96,7 +93,6 @@
 #define STATE   "/var/lib/locachy/containers"
 #define CONF_DIR CONTAINERS_CONF
 #define PKG "/usr/local/bin/locachy-pkg"
-#define APP "/usr/local/bin/locachy-app"
 #define UNTRUSTED_KEYS "/var/lib/locachy/builder/untrusted-keys" /* locachy-build's: the keys not trusted yet */
 #define RECIPES "/usr/local/src/locachy/pkgbuilds" /* LOCachy's own recipes */
 #define APP_RUNTIME "/run/locachy/apps" /* locachy-app's: NAME/control.lock */
@@ -104,7 +100,7 @@
 #ifndef AUR_PROVIDERS_FILE
 #define AUR_PROVIDERS_FILE AUR_PROVIDERS
 #endif
-#define TRUST_TOOL "sudo locachy-build --trust-key"
+#define BUILD_TOOL "sudo locachy-build"
 #define MANIFEST "/etc/locachy/packages"
 /* As locachy-pkg takes them when rc.conf does not say. */
 #define DEFAULT_UPDATE_REPO "https://github.com/niuyuanzhao/locachy.git"
@@ -116,15 +112,15 @@
 #define MAX_CPKGS 2048 /* the packages of all the containers' builds */
 #define VALUE_MAX 480 /* a value of a configuration: its line stays under conf_read's 512 */
 #define HIT_PROV_BASE (UI_APP_HIT_USER + 100) /* + provider index in pending_prov.items[] */
-#define HIT_KEY (UI_APP_HIT_USER + 1000) /* + the key a button stands for, with MODS(its modifiers) */
-#define MODS(m) ((m) << 16)
+#define HIT_KEY (UI_APP_HIT_USER + 1000) /* + the key a button stands for */
 
 enum { UPDATES, CONTAINERS, HOST, PAGES };
 static const char *const page_names[PAGES] = { N_("Updates"), N_("Containers"), N_("Host") };
 static int page, sel[PAGES], log_from; /* the output: lines back from its end */
 static int show_log; /* the job's output in the lower half, not the selected row's details */
 static int pane_all; /* Ctrl+A on the pane: the next Ctrl+C copies all of it */
-static char notice[512];
+static struct ui_notice pkg_notice;
+static char *const notice = pkg_notice.text;
 static int notice_error;
 static int quit_asked; /* Ctrl+Q or the window's close, read in a prompt or a list: the program quits */
 
@@ -199,11 +195,7 @@ static char job_kind[24], job_args[4096], *job_argv[JOB_ARGV + 1];
 /* The source signing keys the last job stopped for, in its output's order;
  * trusted: no longer in UNTRUSTED_KEYS. Dynamically grown so arbitrary key
  * counts are never silently dropped. */
-struct wanted_key {
-    char name[64], fpr[72], origin[600];
-    int trusted;
-};
-static struct wanted_key *wanted;
+static struct aur_key *wanted;
 static int nwanted, wanted_cap;
 /* The AUR dependency providers the last job stopped to choose, in its output's
  * order; chosen: a candidate recorded in AUR_PROVIDERS_FILE. */
@@ -218,10 +210,10 @@ static void say_notice(int error, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(notice, sizeof notice, fmt, ap);
+    vsnprintf(said, sizeof said, fmt, ap);
     va_end(ap);
     notice_error = error;
-    snprintf(said, sizeof said, "%s", notice);
+    ui_notice_set(&pkg_notice, error ? THEME_ERROR : THEME_ACCENT_TEXT, "%s", said);
 }
 
 static int valid_packages(const char *s, int max);
@@ -243,46 +235,46 @@ static void follows(char *out, size_t size, const char *repo, const char *branch
     else snprintf(out, size, "%.250s (%.120s)", repo, branch[0] ? branch : "main");
 }
 
-/* Run argv directly (no shell) and capture stdout into a malloc'd,
- * NUL-terminated buffer (*out; the caller frees it), with env_key=env_val in
- * the child's environment when given. Returns the child's exit status, or -1
- * when it could not run, was killed, or wrote CAPTURE_MAX bytes or more (never
- * a silently cut answer). */
+/* Run the package query directly with a child-only catalog override for search. */
 #define CAPTURE_MAX (8u << 20)
-static int run_capture_env(char *const argv[], const char *env_key, const char *env_val, char **out)
+static int run_capture_env(char *const argv[], const char *catalog, char **out)
 {
-    char *buf = malloc(CAPTURE_MAX), *saved = NULL;
+    extern char **environ;
+    static const char key[] = "LOCACHY_APPS_CATALOG=";
+    char *buf = malloc(CAPTURE_MAX), *entry = NULL, **env = NULL;
     *out = NULL;
     if (!buf) return -1;
-    if (env_key && env_val) { /* the child inherits it; this program is single-threaded here */
-        const char *was = getenv(env_key);
-        saved = was ? strdup(was) : NULL;
-        setenv(env_key, env_val, 1);
+    int rc = -1;
+    if (catalog) {
+        size_t n = 0, kept = 0;
+        while (environ[n]) n++;
+        env = calloc(n + 2, sizeof *env);
+        if (!env || asprintf(&entry, "%s%s", key, catalog) < 0) goto done;
+        for (size_t i = 0; i < n; i++)
+            if (strncmp(environ[i], key, sizeof key - 1)) env[kept++] = environ[i];
+        env[kept] = entry;
     }
-    int rc = base_child_run(&(struct base_child_spec){
-        .argv = argv, .flags = BASE_CHILD_GROUP | BASE_CHILD_DEFAULT_NULL,
+    rc = base_child_run(&(struct base_child_spec){
+        .argv = argv, .envp = env, .flags = BASE_CHILD_GROUP | BASE_CHILD_DEFAULT_NULL,
         .out = { .buf = buf, .cap = CAPTURE_MAX },
     });
-    if (env_key && env_val) {
-        if (saved) setenv(env_key, saved, 1);
-        else unsetenv(env_key);
-        free(saved);
-    }
-    if (rc < 0 || rc >= 128 || strlen(buf) >= CAPTURE_MAX - 1) {
-        free(buf);
-        return -1;
-    }
-    *out = buf;
+    if (rc >= 0 && rc < 128 && strlen(buf) < CAPTURE_MAX - 1) {
+        *out = buf;
+        buf = NULL;
+    } else rc = -1;
+done:
+    free(env);
+    free(entry);
+    free(buf);
     return rc;
 }
 
-/* Its app cgroup's state: closed (nothing in it, cgroup_populated), else
- * frozen or running. */
+/* Read populated and frozen from one cgroup snapshot. A missing app is closed. */
 static void read_state(const char *name, char *out, size_t size)
 {
-    char path[160];
-    snprintf(path, sizeof path, "/sys/fs/cgroup/app_%s/cgroup.events", name);
-    snprintf(out, size, "%s", !cgroup_populated(path) ? "closed" : cgroup_frozen(path) ? "frozen" : "running");
+    int state = cgroup_app_state("/sys/fs/cgroup", name);
+    base_copy_z(out, size, state == 2 ? "frozen" : state == 1 ? "running" :
+                state == 0 || errno == ENOENT ? "closed" : "unknown");
 }
 
 static int cmp_first_str(const void *a, const void *b)
@@ -398,7 +390,7 @@ static void load_all(void)
     target("host");
     target("locachy");
     if (apps_on) target("apps");
-    if (run_capture_env((char *[]){ (char *)PKG, "plan", "--cached", "--machine", NULL }, NULL, NULL, &out) != 0) {
+    if (run_capture_env((char *[]){ (char *)PKG, "plan", "--cached", "--machine", NULL }, NULL, &out) != 0) {
         plan_failed = 1;
     } else {
         for (char *cur = out; cur && *cur;) {
@@ -446,7 +438,7 @@ static void load_all(void)
     installed = -1;
     foreign = installed_bytes = 0;
     status_failed = 0;
-    if (run_capture_env((char *[]){ (char *)PKG, "status", "--machine", NULL }, NULL, NULL, &out) != 0) {
+    if (run_capture_env((char *[]){ (char *)PKG, "status", "--machine", NULL }, NULL, &out) != 0) {
         status_failed = 1;
     } else {
         for (char *cur = out; cur && *cur;) {
@@ -495,11 +487,21 @@ static void keep_args(const char *kind, char *const args[])
  * stopped for keys), the one this program follows now. */
 static void submit_job(const char *label, const char *kind, char *const args[], int continued)
 {
+    if (!kind) { say_notice(1, _("Cannot start %s."), label); return; }
     char why[256] = "";
     int id = 0, position = 0;
     if (job) {
         say_notice(1, _("Wait: %s is still running."), job_label);
         return;
+    }
+    /* On resume keep the original kind: the service rejects it if access has since changed. */
+    if (!continued && !strcmp(kind, "app-build") && args[0] && args[0][0] && !strchr(args[0], '/')) {
+        char path[512];
+        int host = 0;
+        snprintf(path, sizeof path, "%s/%s.conf", CONF_DIR, args[0]);
+        struct conf_field host_field = { "host", &host, CONF_FIELD_BOOL, 0 };
+        conf_read_fields(path, &host_field, 1);
+        if (host) kind = "app-host-build";
     }
     if (jobs_submit(kind, (const char *const *)args, &id, &position, why, sizeof why) < 0) {
         say_notice(1, _("Cannot start %s: %s"), label, why);
@@ -527,67 +529,26 @@ static void submit_job(const char *label, const char *kind, char *const args[], 
     }
 }
 
-/* The job argv (PKG's or APP's command; its own arguments from argv[2]).
- * A host program's build is a host package transaction: app-host-build. */
-static void start_job(const char *label, char *const argv[])
-{
-    static const struct { const char *cmd, *kind; int is_app; } kinds[] = {
-        { "install", "pkg-install", 0 }, { "remove", "pkg-remove", 0 }, { "sync", "pkg-sync", 0 },
-        { "plan", "pkg-plan", 0 }, { "apply", "pkg-apply", 0 }, { "source-update", "locachy-source", 0 },
-        { "build", "app-build", 1 }, { "rollback", "app-rollback", 1 }, { "remove", "app-remove", 1 },
-    };
-    int of_pkg = strcmp(argv[0], PKG) == 0, of_app = !of_pkg && strcmp(argv[0], APP) == 0;
-    const char *kind = NULL;
-    for (size_t i = 0; argv[1] && (of_pkg || of_app) && i < sizeof kinds / sizeof kinds[0]; i++) {
-        if (kinds[i].is_app == of_app && !strcmp(argv[1], kinds[i].cmd)) {
-            kind = kinds[i].kind;
-            if (!strcmp(kind, "app-build") && argv[2] && argv[2][0] && !strchr(argv[2], '/')) {
-                char path[512];
-                int host = 0;
-                snprintf(path, sizeof path, "%s/%s.conf", CONF_DIR, argv[2]);
-                struct conf_field host_field = { "host", &host, CONF_FIELD_BOOL, 0 };
-                conf_read_fields(path, &host_field, 1);
-                if (host) kind = "app-host-build";
-            }
-            break;
-        }
-    }
-    if (!kind) { say_notice(1, _("Cannot start %s."), label); return; }
-    submit_job(label, kind, argv + 2, 0);
-}
-
 static void key_source(const char *name, char *out, size_t size);
 
 /* The source signing keys the last job stopped for: locachy-build's "Source
  * key to trust: NAME FINGERPRINT" lines in its output; how many. */
 static int parse_keys(void)
 {
-    char *line = NULL, name[64], fpr[72], more;
+    char *line = NULL;
     size_t cap = 0;
     FILE *f = job_log[0] ? fopen(job_log, "re") : NULL;
     nwanted = 0;
     while (f && getline(&line, &cap, f) > 0) {
-        line[strcspn(line, "\r\n")] = '\0';
-        size_t flen;
-        if (strncmp(line, "Source key to trust: ", 21) != 0 || sscanf(line + 21, "%63s %71s %c", name, fpr, &more) != 2 ||
-            ((flen = strspn(fpr, "0123456789ABCDEF")) != 40 && flen != 64) || fpr[flen] || !valid_packages(name, 1)) {
-            continue;
+        int result = aur_key_feed(&wanted, &nwanted, &wanted_cap, line);
+        if (result < 0) {
+            say("packages: cannot read source signing keys: %s", strerror(errno));
+            nwanted = 0;
+            break;
         }
-        int known = 0;
-        for (int i = 0; i < nwanted && !known; i++)
-            known = !strcmp(wanted[i].name, name) && !strcmp(wanted[i].fpr, fpr);
-        if (!known) {
-            if (nwanted == wanted_cap) {
-                int next_cap = wanted_cap ? wanted_cap * 2 : 32;
-                struct wanted_key *grown = realloc(wanted, (size_t)next_cap * sizeof *grown);
-                if (!grown) continue;
-                wanted = grown;
-                wanted_cap = next_cap;
-            }
-            base_copy_z(wanted[nwanted].name, sizeof wanted[nwanted].name, name);
-            base_copy_z(wanted[nwanted].fpr, sizeof wanted[nwanted].fpr, fpr);
-            key_source(name, wanted[nwanted].origin, sizeof wanted[nwanted].origin);
-            wanted[nwanted++].trusted = 0;
+        if (result > 0) {
+            struct aur_key *key = &wanted[nwanted - 1];
+            key_source(key->name, key->origin, sizeof key->origin);
         }
     }
     free(line);
@@ -603,24 +564,11 @@ static int wanted_keys_refresh(void)
 {
     if (nwanted <= 0) return 0;
     int changed = 0;
-    int *prev = malloc((size_t)nwanted * sizeof *prev);
-    int *still_untrusted = calloc((size_t)nwanted, sizeof *still_untrusted);
-    if (!prev || !still_untrusted) {
-        free(prev);
-        free(still_untrusted);
-        return 0;
-    }
-    for (int i = 0; i < nwanted; i++) prev[i] = wanted[i].trusted;
-    FILE *f = fopen(UNTRUSTED_KEYS, "re");
-    if (!f) {
-        for (int i = 0; i < nwanted; i++) { wanted[i].trusted = 0; changed |= prev[i] != 0; }
-        free(prev);
-        free(still_untrusted);
-        return changed;
-    }
+    unsigned char *still_untrusted = calloc((size_t)nwanted, 1);
+    FILE *f = still_untrusted ? fopen(UNTRUSTED_KEYS, "re") : NULL;
     char *line = NULL;
     size_t cap = 0;
-    while (getline(&line, &cap, f) > 0) {
+    while (f && getline(&line, &cap, f) > 0) {
         line[strcspn(line, "\r\n")] = '\0';
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t')) line[--len] = '\0';
@@ -629,14 +577,14 @@ static int wanted_keys_refresh(void)
         for (int i = 0; i < nwanted; i++)
             if (!strcmp(fpr, wanted[i].fpr)) still_untrusted[i] = 1;
     }
-    int err = ferror(f) || !feof(f);
+    int ok = f && !ferror(f) && feof(f);
     free(line);
-    fclose(f);
+    if (f) fclose(f);
     for (int i = 0; i < nwanted; i++) {
-        wanted[i].trusted = !err && !still_untrusted[i];
-        changed |= prev[i] != wanted[i].trusted;
+        int trusted = ok && !still_untrusted[i];
+        changed |= trusted != wanted[i].trusted;
+        wanted[i].trusted = trusted;
     }
-    free(prev);
     free(still_untrusted);
     return changed;
 }
@@ -656,48 +604,6 @@ static int parse_providers(void)
     free(line);
     if (f) fclose(f);
     return aur_prov_finalize(&pending_prov, AUR_PROVIDERS_FILE);
-}
-
-static int by_text(const void *a, const void *b)
-{
-    return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
-/* The command that trusts those not trusted yet, as locachy-build prints it
- * ("Trust them: ..."): their fingerprints sorted, each once; NULL if none is
- * left (or on allocation failure). Caller frees the returned string. */
-static char *build_trust_command(void)
-{
-    if (nwanted <= 0) return NULL;
-    const char **fprs = malloc((size_t)nwanted * sizeof *fprs);
-    if (!fprs) return NULL;
-    int n = 0;
-    for (int i = 0; i < nwanted; i++) {
-        int known = wanted[i].trusted;
-        for (int k = 0; k < n && !known; k++) known = !strcmp(fprs[k], wanted[i].fpr);
-        if (!known) fprs[n++] = wanted[i].fpr;
-    }
-    if (!n) { free(fprs); return NULL; }
-    qsort(fprs, (size_t)n, sizeof fprs[0], by_text);
-    char *out = NULL;
-    size_t size = 0;
-    FILE *mem = open_memstream(&out, &size);
-    if (mem) {
-        fputs(TRUST_TOOL, mem);
-        for (int i = 0; i < n; i++) fprintf(mem, " %s", fprs[i]);
-        if (fclose(mem) != 0) { free(out); out = NULL; }
-    }
-    free(fprs);
-    return out;
-}
-
-static void provider_command(char *out, size_t size)
-{
-    const char *cap = "CAPABILITY";
-    for (int i = 0; i < pending_prov.count; i++) {
-        if (!pending_prov.items[i].chosen[0]) { cap = pending_prov.items[i].cap; break; }
-    }
-    snprintf(out, size, "sudo locachy-build --set-provider %s PACKAGE", cap);
 }
 
 /* Where a key comes from: the validpgpkeys of the recipe it was named in,
@@ -799,46 +705,38 @@ static int check_job(int force, int startup)
             say_notice(0, _("%s: %s; it goes on if you leave."), job_label, jobs_state_label(r->state));
             return 1;
         }
-        if (startup && (jobs_state_flags(r->state) & JOBS_STATE_KEYS) && parse_keys()) {
-            wanted_keys_refresh();
-            job_result = 1;
-            show_log = 1;
-            say_notice(1, _("%s: stopped for source signing keys to trust (below); none is trusted by itself."),
-                       job_label);
-            return 1;
-        }
-        if (startup && (jobs_state_flags(r->state) & JOBS_STATE_CHOICES) && parse_providers()) {
-            job_result = 1;
-            show_log = 1;
-            /* TRANSLATORS: p and g are key names; keep them. */
-            say_notice(1, _("%s: stopped to choose AUR dependency providers (below); p chooses, then g continues."),
-                       job_label);
-            return 1;
-        }
-        return changed;
+        if (!startup) return changed;
     }
     if (ev.kind == JOBS_WATCH_ACTIVE) {
         changed |= strcmp(job_state, r->state) != 0;
-        snprintf(job_state, sizeof job_state, "%s", r->state);
+        base_copy_z(job_state, sizeof job_state, r->state);
         return changed;
     }
-    if (ev.kind != JOBS_WATCH_END) return changed;
+    if (ev.kind != JOBS_WATCH_ATTACH && ev.kind != JOBS_WATCH_END) return changed;
+    int live_end = ev.kind == JOBS_WATCH_END;
     unsigned fl = jobs_state_flags(r->state);
     int ok = (fl & JOBS_STATE_DONE) != 0;
-    job_result = ok ? 0 : (fl & JOBS_STATE_CANCELLED) ? 2 : 1;
-    job = 0;
-    ui_log_reset(&job_output);
-    if (!ok && parse_providers()) {
-        nwanted = 0;
-        if (show_log && aur_prov_unresolved(&pending_prov) > 0) prov_auto_open = 1;
+    if (live_end) {
+        job_result = ok ? 0 : (fl & JOBS_STATE_CANCELLED) ? 2 : 1;
+        job = 0;
+        ui_log_reset(&job_output);
+    }
+    if (!ok && (live_end || (fl & JOBS_STATE_CHOICES)) && parse_providers()) {
+        if (!live_end) job_result = show_log = 1;
+        else {
+            nwanted = 0;
+            if (show_log && aur_prov_unresolved(&pending_prov) > 0) prov_auto_open = 1;
+        }
         /* TRANSLATORS: p and g are key names; keep them. */
         say_notice(1, _("%s: stopped to choose AUR dependency providers (below); p chooses, then g continues."),
                    job_label);
-    } else if (!ok && parse_keys()) {
-        pending_prov.count = 0;
-        prov_auto_open = 0;
+    } else if (!ok && (live_end || (fl & JOBS_STATE_KEYS)) && parse_keys()) {
+        if (!live_end) job_result = show_log = 1;
+        else pending_prov.count = prov_auto_open = 0;
         wanted_keys_refresh();
         say_notice(1, _("%s: stopped for source signing keys to trust (below); none is trusted by itself."), job_label);
+    } else if (!live_end) {
+        return changed;
     } else if (job_result == 2) {
         /* TRANSLATORS: home is the program's name; keep it. */
         say_notice(1, _("%s: stopped from home; its output is below."), job_label);
@@ -856,6 +754,7 @@ static int check_job(int force, int startup)
     } else {
         say_notice(1, _("%s: failed; its output is below (and in %s)."), job_label, job_log);
     }
+    if (!live_end) return 1;
     load_all();
     char build_prefix[32];
     snprintf(build_prefix, sizeof build_prefix, _("build %s"), "");
@@ -873,24 +772,13 @@ static int check_job(int force, int startup)
 /* Refresh the bounded job tail, retaining the last form of CR progress lines. */
 static int refresh_log(void)
 {
-    int fd = job_log[0] ? open(job_log, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
-    if (fd >= 0) {
-        int changed = ui_log_tail_fd(&job_output, fd), error = errno;
-        close(fd);
-        if (changed >= 0) return changed;
-        if (error == EAGAIN) return 0; /* The writer advanced during this snapshot. */
-    }
-    int changed = job_output.count || job_output.used;
-    ui_log_reset(&job_output);
-    return changed;
+    return ui_log_tail_path(&job_output, job_log);
 }
 
 /* Scrolling bounds of the output pane as last drawn, after any key notices. */
 static int log_max_scroll, log_visible_rows;
 
-static void scroll_log(int delta) { log_from = base_clamp(log_from + delta, 0, log_max_scroll); }
-
-static int list_len(void) { return page == UPDATES ? ntargets : page == CONTAINERS ? nconts : nleaves; }
+static const int *const page_counts[PAGES] = { [UPDATES] = &ntargets, [CONTAINERS] = &nconts, [HOST] = &nleaves };
 
 static void row_text(int i, char *line, size_t size, int *dim)
 {
@@ -969,18 +857,6 @@ static void pane_put(int *r, int bottom, int col, const char *text, uint32_t col
     if (*r < bottom) textsel_put(col, (*r)++, text, color, PANE);
 }
 
-/* The pane's title: a bar across, apart from the lists above; with copy when
- * the pane has something to copy. */
-static void pane_title(int row, const char *text, int copy)
-{
-    char line[700];
-    /* TRANSLATORS: Ctrl+A and Ctrl+C are key names; keep them. */
-    snprintf(line, sizeof line, "%s%s%s", text, copy ? "   " : "", copy ? _("Ctrl+A, Ctrl+C: copy all") : "");
-    uint32_t bg = theme_rgb(THEME_PANEL, 0x808890), fg = theme_rgb(THEME_FG, 0x101820);
-    screen_fill(0, row, screen_cols(), 1, bg);
-    textsel_put(1, row, line, fg, bg);
-}
-
 /* Shared textsel_put_command wraps commands with " \" continuations. */
 
 static int key_lines(int i, char *line, size_t lsize, char *origin, size_t osize)
@@ -1014,9 +890,6 @@ static const char *const keys_says[] = {
 
 #define CONT_ITEMS 10 /* the lines of a container's configuration and build in its details */
 
-/* How many lines a container's details have: its configuration and build,
- * what its build installed in all, then those packages (under a header),
- * one a line. */
 static int detail_lines(const struct container *c)
 {
     return CONT_ITEMS + 1 + (c->pkg_listed ? 1 + c->pkg_listed : 0);
@@ -1106,50 +979,16 @@ static const char *detail_next(int *i, char *line, size_t size, uint32_t *color,
     return NULL;
 }
 
-static void show_notice(int error, const char *text)
-{
-    snprintf(notice, sizeof notice, "%s", text);
-    notice_error = error;
-}
-
-static void copy_notice(int status, const char *msg, void *arg)
-{
-    (void)arg;
-    if (msg[0]) show_notice(status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY, msg);
-}
-
-/* The notice says what was copied, or why not, without becoming the notice to copy. */
-static void copy_text(int primary, const char *text)
-{
-    char msg[512];
-    int failed = textsel_copy(primary, text, msg, sizeof msg) == 1; /* 2: partly copied, said in msg */
-    if (msg[0]) {
-        show_notice(failed, msg);
-    }
-}
-
-/* Each page's actions: label, then the key they stand for; the buttons at the bottom. */
-/* TRANSLATORS: The part before the colon (c, Space, a, l, /, n, Enter, b, r, Delete, i, s) is the key; keep it and ": ". */
-/* Ordinary page keys were normalized by pkg_dispatch_key before matching. */
-#define PAGE_KEY(k, label) { .id = (k), .name = (label), .action = (k) == K_DEL ? ACT_DELETE : 0, \
-                            .chords = (const struct ui_chord[]){{ (k), 0 }}, .nchords = 1 }
-static const struct ui_command update_commands[] = {
-    PAGE_KEY('c', N_("c: check")), PAGE_KEY(' ', N_("Space: mark")), PAGE_KEY('\n', N_("Enter: details")),
-    PAGE_KEY('a', N_("a: apply the marked")), PAGE_KEY('u', NULL), PAGE_KEY('R', NULL),
-};
-static const struct ui_command container_commands[] = {
-    PAGE_KEY('/', N_("/: search & install")), PAGE_KEY('n', N_("n: new")), PAGE_KEY('\n', N_("Enter: edit")),
-    PAGE_KEY('b', N_("b: build")), PAGE_KEY('r', N_("r: roll back")), PAGE_KEY(K_DEL, N_("Delete: remove")),
-};
-static const struct ui_command host_commands[] = {
-    PAGE_KEY('/', N_("/: search")), PAGE_KEY('i', N_("i: add a package")), PAGE_KEY(K_DEL, N_("Delete: remove the selected one")),
-    PAGE_KEY('s', N_("s: bring the system to the manifest")),
-};
-#undef PAGE_KEY
-static const struct ui_command_set page_commands[PAGES] = {
-    [UPDATES] = { .commands = update_commands, .count = sizeof update_commands / sizeof *update_commands },
-    [CONTAINERS] = { .commands = container_commands, .count = sizeof container_commands / sizeof *container_commands },
-    [HOST] = { .commands = host_commands, .count = sizeof host_commands / sizeof *host_commands },
+/* TRANSLATORS: The part before the colon is the key name; keep it and ": ". */
+static const struct ui_app_button page_buttons[PAGES][6] = {
+    [UPDATES] = {{ 'c', N_("c: check"), 0 }, { ' ', N_("Space: mark"), 0 },
+                 { '\n', N_("Enter: details"), 0 }, { 'a', N_("a: apply the marked"), 0 }},
+    [CONTAINERS] = {{ '/', N_("/: search & install"), 0 }, { 'n', N_("n: new"), 0 },
+                    { '\n', N_("Enter: edit"), 0 }, { 'b', N_("b: build"), 0 },
+                    { 'r', N_("r: roll back"), 0 }, { K_DEL, N_("Delete: remove"), 0 }},
+    [HOST] = {{ '/', N_("/: search"), 0 }, { 'i', N_("i: add a package"), 0 },
+              { K_DEL, N_("Delete: remove the selected one"), 0 },
+              { 's', N_("s: bring the system to the manifest"), 0 }},
 };
 
 /* F1's own keys (ui_help; every program's follow them). */
@@ -1181,21 +1020,16 @@ static void help_screen(void *arg)
     if (ui_help(_("Packages keys"), packages_keys) == ACT_QUIT) quit_asked = 1;
 }
 
-static void draw(void);
 static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
                          const struct ui_pointer *ptr, void *arg);
 
 static const char *pkg_tab_label(int i, char *buf, size_t size, void *arg)
 {
     (void)arg;
-    int count = 0;
+    int count = *page_counts[i];
     if (i == UPDATES) {
-        for (int k = 0; k < ntargets; k++)
-            count += targets[k].repo || targets[k].aur || targets[k].rebuild;
-    } else if (i == CONTAINERS) {
-        count = nconts;
-    } else {
-        count = nleaves;
+        count = 0;
+        for (int k = 0; k < ntargets; k++) count += targets[k].repo || targets[k].aur || targets[k].rebuild;
     }
     snprintf(buf, size, "%s (%d)", _(page_names[i]), count);
     return buf;
@@ -1255,273 +1089,302 @@ static void pkg_draw_header(struct ui_rect area, void *arg)
     }
 }
 
-static struct ui_app main_app;
+static struct ui_kv_row pkg_pane_line(int, char *, size_t, void *);
+static void pkg_pane_text(int, int, const char *, uint32_t, uint32_t);
+static struct ui_pane pkg_pane = { .line = pkg_pane_line, .put = pkg_pane_text };
+static char lower_title[700];
+static uint32_t pane_color;
 
-static void pkg_draw_body(struct ui_rect area, int focused, void *arg)
+static void pkg_pane_text(int col, int row, const char *text, uint32_t fg_, uint32_t bg_)
 {
-    (void)focused;
-    (void)arg;
+    (void)fg_;
+    textsel_put(col, row, text, pane_color, bg_);
+}
+
+static void pkg_draw_row(int i, struct ui_rect area, int selected, int focused, void *arg)
+{
+    (void)focused; (void)arg;
+    int dim;
     char line[600];
-    int cols = area.cols, n = list_len(), rows_n = screen_rows();
-    int upper = (rows_n - 6) / 2 - (page == UPDATES ? 2 : page == HOST ? 1 : 0);
-    if (upper < 1) upper = 1;
-    if (upper > area.rows - 2) upper = area.rows > 2 ? area.rows - 2 : area.rows;
-    struct ui_list list = { .area = { 0, area.row, cols, upper }, .count = n,
-                            .selected = sel[page], .top = sel[page] >= upper ? sel[page] - upper + 1 : 0 };
-    int first, last;
-    ui_list_visible(&list, &first, &last);
-    main_app.list_top = list.top;
-    if (n == 0) {
-        /* TRANSLATORS: n is the n key; keep it. */
-        screen_text(2, area.row, page == CONTAINERS ? _("No container yet: n makes one.") : _("(nothing)"), DIM, BG);
-    }
-    for (int i = first; i >= 0 && i < last; i++) {
-        int dim, on = i == list.selected;
-        row_text(i, line, sizeof line, &dim);
-        screen_fill(0, area.row + i - first, cols, 1, on ? ACCENT : BG);
-        screen_text(2, area.row + i - first, line, on ? ON_ACCENT : dim ? DIM : FG, on ? ACCENT : BG);
-        ui_hit(0, area.row + i - first, cols, 1, UI_APP_HIT_LIST + (i - first));
-    }
-    int lower_top = area.row + upper;
-    int lower_h = area.row + area.rows - lower_top;
-    if (lower_h <= 0) return;
-    /* Draw lower pane: trust instructions + scrollable log, or details. */
-    int r = lower_top + 1, bottom = lower_top + lower_h;
-    screen_fill(0, lower_top, cols, lower_h, PANE);
-    log_visible_rows = 0;
+    row_text(i, line, sizeof line, &dim);
+    if (selected) screen_fill(area.col, area.row, area.cols, 1, ACCENT);
+    screen_text(area.col + 2, area.row, line, selected ? ON_ACCENT : dim ? DIM : FG, selected ? ACCENT : BG);
+}
+
+/* The native pane draws the log and details; stopped jobs pin instructions above their output. */
+static struct ui_kv_row pkg_pane_line(int i, char *buf, size_t size, void *arg)
+{
+    (void)arg;
+    const char *text;
     if (job || show_log) {
-        int stopped = !job && (nwanted || pending_prov.count);
-        if (!job && nwanted) {
-            char origin[600];
-            char *command = build_trust_command();
-            pane_put(&r, bottom, 2, _(keys_says[KEYS_WAITING]), WARN);
-            int cmd_rows = command && command[0]
-                           ? textsel_put_command(4, 6, 0, -1, cols, command, ACCENT_TEXT, PANE)
-                           : 0;
-            int tail = cmd_rows ? cmd_rows + 2 : 1;
-            int keys_bottom = bottom - tail > r ? bottom - tail : r;
-            int shown_keys = 0;
-            for (int i = 0; i < nwanted && r < keys_bottom; i++) {
-                if (i < nwanted - 1 && r + 1 >= keys_bottom) break;
-                int at = key_lines(i, line, sizeof line, origin, sizeof origin);
-                pane_put(&r, keys_bottom, 4, line, wanted[i].trusted ? DIM : FG);
-                shown_keys++;
-                int col = 4 + at, width = cols - col - 1 > 8 ? cols - col - 1 : 8;
-                int origin_bottom = i < nwanted - 1 ? keys_bottom - 1 : keys_bottom;
-                for (const char *t = origin; *t && r < origin_bottom;) {
-                    size_t cut = ui_cut(t, width, sizeof line - 1);
-                    if (!cut) break;
-                    snprintf(line, sizeof line, "%.*s", (int)cut, t);
-                    pane_put(&r, origin_bottom, col, line, DIM);
-                    t += cut;
-                }
-            }
-            if (shown_keys < nwanted && r < keys_bottom) {
-                snprintf(line, sizeof line,
-                         _("... and %d more (all %d keys are in the command below)"),
-                         nwanted - shown_keys, nwanted);
-                pane_put(&r, keys_bottom, 4, line, DIM);
-            }
-            if (!command || !command[0]) {
-                pane_put(&r, bottom, 2, _(keys_says[KEYS_ALL_TRUSTED]), ACCENT_TEXT);
-            } else {
-                pane_put(&r, bottom, 2, _(keys_says[KEYS_CHECK]), FG);
-                r = textsel_put_command(4, 6, r, bottom, cols, command, ACCENT_TEXT, PANE);
-                pane_put(&r, bottom, 2, _(keys_says[KEYS_THEN]), DIM);
-            }
-            free(command);
-        } else if (!job && pending_prov.count) {
-            int unresolved = aur_prov_unresolved(&pending_prov);
-            char cmd[256] = "";
-            int tail = 1;
-            if (unresolved > 0) {
-                provider_command(cmd, sizeof cmd);
-                tail = 1 + textsel_put_command(4, 6, 0, -1, cols, cmd, ACCENT_TEXT, PANE);
-            }
-            snprintf(line, sizeof line,
-                     _("Multiple AUR packages can satisfy a dependency. Choose one for each below (saved to %s):"),
-                     AUR_PROVIDERS_FILE);
-            pane_put(&r, bottom, 2, line, WARN);
-            int prov_bottom = bottom - tail > r ? bottom - tail : r;
-            int shown_prov = 0;
-            for (int i = 0; i < pending_prov.count && r < prov_bottom; i++) {
-                if (i < pending_prov.count - 1 && r + 1 >= prov_bottom) break;
-                const struct aur_prov_need *p = &pending_prov.items[i];
-                if (p->chosen[0]) {
-                    snprintf(line, sizeof line, _("%s -> %s (saved)"), p->spec, p->chosen);
-                    pane_put(&r, prov_bottom, 4, line, DIM);
-                } else {
-                    char opts_str[320];
-                    aur_prov_names(p, opts_str, sizeof opts_str);
-                    if (p->previous[0]) {
-                        snprintf(line, sizeof line, _("%s: recorded %s is no longer valid (%d options): %s"),
-                                 p->spec, p->previous, p->nopts, opts_str);
-                    } else {
-                        snprintf(line, sizeof line, _("%s (%d options): %s"), p->spec, p->nopts, opts_str);
-                    }
-                    pane_put(&r, prov_bottom, 4, line, FG);
-                }
-                shown_prov++;
-            }
-            if (shown_prov < pending_prov.count && r < prov_bottom) {
-                snprintf(line, sizeof line, _("... and %d more (press p to choose all)"),
-                         pending_prov.count - shown_prov);
-                pane_put(&r, prov_bottom, 4, line, DIM);
-            }
-            if (unresolved == 0) {
-                /* TRANSLATORS: g is the g key; keep it. */
-                pane_put(&r, bottom, 2, _("All providers chosen: g continues."), ACCENT_TEXT);
-            } else {
-                /* TRANSLATORS: p is the p key; keep it. */
-                pane_put(&r, bottom, 2,
-                         _("Click a row or press p to choose and save provider(s) (or run in a terminal):"),
-                         DIM);
-                r = textsel_put_command(4, 6, r, bottom, cols, cmd, ACCENT_TEXT, PANE);
-            }
-        }
-        refresh_log();
-        int total = (int)(job_output.count + !!job_output.used);
-        log_visible_rows = bottom > r ? bottom - r : 0;
-        if (log_visible_rows > 64) log_visible_rows = 64;
-        log_max_scroll = total > log_visible_rows ? total - log_visible_rows : 0;
-        scroll_log(0);
-        int log_last = total - log_from, log_first = log_last > log_visible_rows ? log_last - log_visible_rows : 0;
-        const char *how = job ? jobs_state_label(job_state[0] ? job_state : "running") :
-                          stopped ? _("stopped") : job_result == 0 ? _("done") :
-                          job_result == 1 ? _("failed") : job_result == 2 ? _("ended") : "";
-        char where[64] = "";
-        if (log_first < log_last) snprintf(where, sizeof where, _("lines %d-%d of %d"), log_first + 1, log_last, total);
-        /* TRANSLATORS: PgUp/PgDn and l are key names; keep them. */
-        snprintf(line, sizeof line, _("Output: %s%s%s%s   %s   PgUp/PgDn: scroll   l: %s"),
-                 job || job_result >= 0 ? job_label : total ? _("the last job") : _("no job yet"),
-                 how[0] ? " (" : "", how, how[0] ? ")" : "", where, page == HOST ? _("the manifest") : _("details"));
-        pane_title(lower_top, line, total > 0);
-        for (int i = log_first; i < log_last; i++) {
-            const char *text = ui_log_line(&job_output, (size_t)i, NULL);
-            if (!text) text = "";
-            uint32_t col = (!strncmp(text, "===>", 4) || !strncmp(text, "==>", 3) || !strncmp(text, "::", 2)) ? ACCENT_TEXT :
-                           (strcasestr(text, "error") || strcasestr(text, "failed") || strcasestr(text, "fatal")) ? ERROR :
-                           strcasestr(text, "warning") ? WARN : FG;
-            pane_put(&r, bottom, 2, text, col);
-        }
+        text = ui_log_line(&job_output, (size_t)i, NULL);
+        if (!text) text = "";
+        pane_color = (!strncmp(text, "==>", 3) || !strncmp(text, "::", 2)) ? ACCENT_TEXT :
+                     (strcasestr(text, "error") || strcasestr(text, "failed") || strcasestr(text, "fatal")) ? ERROR :
+                     strcasestr(text, "warning") ? WARN : FG;
     } else {
-        int cursor = 0, can_copy = 1;
-        char text[512];
-        if (page == HOST) {
-            /* TRANSLATORS: l is the l key; keep it. */
-            snprintf(line, sizeof line, P_("%s: %d declared, %s installed with what they need   l: output",
-                                           "%s: %d declared, %s installed with what they need   l: output", nleaves),
-                     MANIFEST, nleaves, closure[0] ? closure : "?");
-        } else if (page == UPDATES && sel[page] < ntargets) {
-            snprintf(line, sizeof line, _("Details: %s   l: output"), targets[sel[page]].name);
-            uint32_t color;
-            can_copy = detail_next(&cursor, text, sizeof text, &color, 0) != NULL;
-            cursor = 0;
-        } else if (page == CONTAINERS && sel[page] < nconts) {
-            struct container *c = &conts[sel[page]];
-            if (strcmp(details_name, c->name) != 0) {
-                snprintf(details_name, sizeof details_name, "%s", c->name);
-                details_from = 0;
-            }
-            details_total = detail_lines(c);
-            details_rows = lower_h - 1;
-            int most = details_total > details_rows ? details_total - details_rows : 0;
-            cursor = details_from = base_clamp(details_from, 0, most);
-            /* TRANSLATORS: l is the l key; keep it. */
-            snprintf(line, sizeof line, _("Details: %s   l: output"), c->name);
-            if (most > 0) {
-                char where[64];
-                size_t len = strlen(line);
-                snprintf(where, sizeof where, _("lines %d-%d of %d"), details_from + 1, details_from + details_rows,
-                         details_total);
-                /* TRANSLATORS: PgUp/PgDn are key names; keep them. */
-                snprintf(line + len, sizeof line - len, "   %s   %s", where, _("PgUp/PgDn: scroll"));
-            }
-        } else {
-            snprintf(line, sizeof line, "%s", page == CONTAINERS ? _("Details") : _("Details: nothing selected"));
-            can_copy = 0;
-        }
-        pane_title(lower_top, line, can_copy);
-        uint32_t color;
-        const char *value;
-        while (r < bottom && (value = detail_next(&cursor, text, sizeof text, &color, 0)))
-            pane_put(&r, bottom, 2, value, color);
+        int cursor = page == UPDATES ? 0 : i;
+        for (int offset = page == UPDATES ? i : 0; offset > 0; offset--)
+            if (!detail_next(&cursor, buf, size, &pane_color, 0))
+                return (struct ui_kv_row){ .value = "" };
+        text = detail_next(&cursor, buf, size, &pane_color, 0);
     }
-    ui_hit(0, lower_top, cols, lower_h, UI_APP_HIT_PANE);
-    /* Register clickable provider rows AFTER UI_APP_HIT_PANE (last hit wins). */
-    if ((job || show_log) && !job && pending_prov.count) {
-        int prov_r = lower_top + 2;
+    return (struct ui_kv_row){ .value = text ? text : "", .indent = 2 };
+}
+
+static int pkg_draw_instructions(struct ui_rect area)
+{
+    char line[600];
+    int r = area.row, bottom = r + area.rows, cols = area.cols;
+    if (nwanted) {
+        char origin[600], *command;
+        int cmd = aur_key_command(wanted, nwanted, BUILD_TOOL, 1, &command), error = errno;
+        pane_put(&r, bottom, 2, _(keys_says[KEYS_WAITING]), WARN);
+        int cmd_rows = command && command[0]
+                       ? textsel_put_command(4, 6, 0, -1, cols, command, ACCENT_TEXT, PANE)
+                       : 0;
+        int tail = cmd_rows ? cmd_rows + 2 : 1;
+        int keys_bottom = bottom - tail > r ? bottom - tail : r;
+        int shown_keys = 0;
+        for (int i = 0; i < nwanted && r < keys_bottom; i++) {
+            if (i < nwanted - 1 && r + 1 >= keys_bottom) break;
+            int at = key_lines(i, line, sizeof line, origin, sizeof origin);
+            pane_put(&r, keys_bottom, 4, line, wanted[i].trusted ? DIM : FG);
+            shown_keys++;
+            int col = 4 + at, width = cols - col - 1 > 8 ? cols - col - 1 : 8;
+            int origin_bottom = i < nwanted - 1 ? keys_bottom - 1 : keys_bottom;
+            for (const char *t = origin; *t && r < origin_bottom;) {
+                size_t cut = ui_cut(t, width, sizeof line - 1);
+                if (!cut) break;
+                snprintf(line, sizeof line, "%.*s", (int)cut, t);
+                pane_put(&r, origin_bottom, col, line, DIM);
+                t += cut;
+            }
+        }
+        if (shown_keys < nwanted && r < keys_bottom) {
+            snprintf(line, sizeof line,
+                     _("... and %d more (all %d keys are in the command below)"),
+                     nwanted - shown_keys, nwanted);
+            pane_put(&r, keys_bottom, 4, line, DIM);
+        }
+        if (cmd < 0) {
+            snprintf(line, sizeof line, _("Cannot format the trust command: %s"), strerror(error));
+            pane_put(&r, bottom, 2, line, ERROR);
+        } else if (!cmd) {
+            pane_put(&r, bottom, 2, _(keys_says[KEYS_ALL_TRUSTED]), ACCENT_TEXT);
+        } else {
+            pane_put(&r, bottom, 2, _(keys_says[KEYS_CHECK]), FG);
+            r = textsel_put_command(4, 6, r, bottom, cols, command, ACCENT_TEXT, PANE);
+            pane_put(&r, bottom, 2, _(keys_says[KEYS_THEN]), DIM);
+        }
+        free(command);
+    } else {
         int unresolved = aur_prov_unresolved(&pending_prov);
         char cmd[256] = "";
         int tail = 1;
         if (unresolved > 0) {
-            provider_command(cmd, sizeof cmd);
+            aur_prov_command(&pending_prov, BUILD_TOOL, cmd, sizeof cmd);
             tail = 1 + textsel_put_command(4, 6, 0, -1, cols, cmd, ACCENT_TEXT, PANE);
         }
-        int prov_bottom = bottom - tail > prov_r ? bottom - tail : prov_r;
-        for (int i = 0; i < pending_prov.count && prov_r < prov_bottom; i++, prov_r++) {
-            if (i < pending_prov.count - 1 && prov_r + 1 >= prov_bottom) break;
-            ui_hit(0, prov_r, cols, 1, HIT_PROV_BASE + i);
+        snprintf(line, sizeof line,
+                 _("Multiple AUR packages can satisfy a dependency. Choose one for each below (saved to %s):"),
+                 AUR_PROVIDERS_FILE);
+        pane_put(&r, bottom, 2, line, WARN);
+        int prov_bottom = bottom - tail > r ? bottom - tail : r;
+        int shown_prov = 0;
+        for (int i = 0; i < pending_prov.count && r < prov_bottom; i++) {
+            if (i < pending_prov.count - 1 && r + 1 >= prov_bottom) break;
+            const struct aur_prov_need *p = &pending_prov.items[i];
+            ui_aur_provider_format(p, line, sizeof line);
+            pane_put(&r, prov_bottom, 4, line, p->chosen[0] ? DIM : FG);
+            ui_hit(0, r - 1, cols, 1, HIT_PROV_BASE + i);
+            shown_prov++;
+        }
+        if (shown_prov < pending_prov.count && r < prov_bottom) {
+            snprintf(line, sizeof line, _("... and %d more (press p to choose all)"),
+                     pending_prov.count - shown_prov);
+            pane_put(&r, prov_bottom, 4, line, DIM);
+        }
+        if (unresolved == 0) {
+            /* TRANSLATORS: g is the g key; keep it. */
+            pane_put(&r, bottom, 2, _("All providers chosen: g continues."), ACCENT_TEXT);
+        } else {
+            /* TRANSLATORS: p is the p key; keep it. */
+            pane_put(&r, bottom, 2,
+                     _("Click a row or press p to choose and save provider(s) (or run in a terminal):"),
+                     DIM);
+            r = textsel_put_command(4, 6, r, bottom, cols, cmd, ACCENT_TEXT, PANE);
         }
     }
+    return r;
+}
+
+static void pkg_log_view(int rows_n, int total)
+{
+    log_visible_rows = base_clamp(rows_n, 0, 64);
+    log_max_scroll = total > log_visible_rows ? total - log_visible_rows : 0;
+    log_from = base_clamp(log_from, 0, log_max_scroll);
+    int last = total - log_from, first = last > log_visible_rows ? last - log_visible_rows : 0;
+    pkg_pane.top = first;
+    pkg_pane.nlines = last;
+    job_output.top = (size_t)(first == total && total > 0 ? total - 1 : first);
+    const char *how = job ? jobs_state_label(job_state[0] ? job_state : "running") :
+                      nwanted || pending_prov.count ? _("stopped") : job_result == 0 ? _("done") :
+                      job_result == 1 ? _("failed") : job_result == 2 ? _("ended") : "";
+    char where[64] = "";
+    if (first < last && log_visible_rows) snprintf(where, sizeof where, _("lines %d-%d of %d"), first + 1, last, total);
+    /* TRANSLATORS: PgUp/PgDn and l are key names; keep them. */
+    int len = snprintf(lower_title, sizeof lower_title, _("Output: %s%s%s%s   %s   PgUp/PgDn: scroll   l: %s"),
+                       job || job_result >= 0 ? job_label : total ? _("the last job") : _("no job yet"),
+                       how[0] ? " (" : "", how, how[0] ? ")" : "", where,
+                       page == HOST ? _("the manifest") : _("details"));
+    if (total && len >= 0 && (size_t)len < sizeof lower_title)
+        snprintf(lower_title + len, sizeof lower_title - (size_t)len, "   %s", _("Ctrl+A, Ctrl+C: copy all"));
 }
 
 static int pkg_tick(struct ui_app *, void *);
 static int pkg_wake(struct ui_app *, enum ui_wake_reason, const struct pollfd *, size_t, void *);
 static int pkg_input(struct ui_app *, const struct ui_input *, void *);
 
+static void pkg_sync(struct ui_app *, void *);
+static void pkg_frame(struct ui_app *, int, int, void *);
+static void pkg_post_paint(struct ui_app *, void *);
+
 static struct ui_app main_app = {
-    .tab_count = PAGES,
-    .retain_frame = 1,
-    .tab_label = pkg_tab_label,
-    .draw_header = pkg_draw_header,
-    .draw_body = pkg_draw_body,
-    .focus = UI_FOCUS_LIST,
-    .timeout_ms = 500,
-    .on_event = pkg_app_event,
-    .on_help = help_screen,
-    .on_tick = pkg_tick,
-    .on_wake = pkg_wake,
-    .on_input = pkg_input,
+    .tab_count = PAGES, .tab_label = pkg_tab_label,
+    .draw_header = pkg_draw_header, .draw_row = pkg_draw_row,
+    .focus = UI_FOCUS_LIST, .reserve_notice = 1,
+    .pane = &pkg_pane, .pane_visible = 1, .pane_title = lower_title,
+    .notice_buf = &pkg_notice,
+    .on_event = pkg_app_event, .on_tick = pkg_tick, .on_wake = pkg_wake, .on_input = pkg_input,
+    .on_sync = pkg_sync, .on_frame = pkg_frame, .post_paint = pkg_post_paint,
 };
 
-static void sync_main_app(void)
-{
-    main_app.bar_title = _("packages");
-    main_app.tab_sel = page;
-    main_app.header_rows = page == UPDATES ? 3 : page == HOST ? 2 : 1;
-    main_app.list_count = list_len();
-    main_app.list_sel = sel[page];
-    main_app.notice = " "; /* reserves rows_n-2 for action buttons; notice drawn on rows_n-1 */
-    main_app.timeout_ms = job ? 500 : 2000;
-}
+static int pinned_output(void) { return !job && show_log && (nwanted || pending_prov.count); }
 
-static void draw(void)
+static void pkg_sync(struct ui_app *app, void *arg)
 {
-    textsel_frame();
-    sync_main_app();
-    ui_app_draw(&main_app);
-    int cols = screen_cols(), rows_n = screen_rows();
-    if (rows_n >= 2) {
-        screen_fill(0, rows_n - 2, cols, 2, BG);
-        int x = 1;
-        if (!job && pending_prov.count) x = ui_button(x, rows_n - 2, _("p: choose provider"), HIT_KEY + 'p');
-        if (!job && (nwanted || pending_prov.count)) x = ui_button(x, rows_n - 2, _("g: continue"), HIT_KEY + 'g');
-        const struct ui_command_set *set = &page_commands[page];
-        for (size_t i = 0; i < set->count; i++)
-            if (set->commands[i].name)
-                x = ui_button(x, rows_n - 2, _(set->commands[i].name), HIT_KEY + set->commands[i].id);
-        x = ui_button(x, rows_n - 2, _("l: output/details"), HIT_KEY + 'l');
-        /* TRANSLATORS: Ctrl+C, Tab, Ctrl+Q and F1 are key names; keep them. */
-        x = ui_button(x, rows_n - 2, _("Ctrl+C: copy"), HIT_KEY + K_ACT_COPY);
-        x = ui_button(x, rows_n - 2, _("Tab: page"), HIT_KEY + '\t');
-        x = ui_button(x, rows_n - 2, _("Ctrl+Q: quit"), HIT_KEY + MODS(KEYS_CTRL) + ('q' & 0x1F));
-        ui_button(x, rows_n - 2, _("F1: help"), HIT_KEY + K_F1);
-        textsel_put(1, rows_n - 1, notice, notice_error ? ERROR : ACCENT_TEXT, BG);
-        textsel_draw(ON_ACCENT, ACCENT);
-        screen_flush();
+    (void)arg;
+    app->bar_title = _("packages");
+    app->help = (struct ui_help_spec){ _("Packages keys"), packages_keys };
+    app->tab_sel = page;
+    app->header_rows = page == UPDATES ? 3 : page == HOST ? 2 : 1;
+    app->list_count = *page_counts[page];
+    app->list_sel = sel[page] = base_clamp(sel[page], 0, app->list_count > 0 ? app->list_count - 1 : 0);
+    app->empty_msg = page == CONTAINERS ? _("No container yet: n makes one.") : _("(nothing)");
+    app->timeout_ms = job ? 500 : 2000;
+    if ((job || show_log) && job_output.lines) {
+        pkg_pane.top = (int)job_output.top;
+        pkg_pane.area.rows = log_visible_rows;
+        ui_app_sync_log_pane(app, &job_output, job_log, lower_title);
     }
 }
+
+static void pkg_frame(struct ui_app *app, int cols, int rows_n, void *arg)
+{
+    (void)arg;
+    textsel_frame();
+    /* Keep the lower pane at the same midpoint across pages with different headers. */
+    int avail = rows_n - 4 - app->header_rows;
+    int lower = (rows_n - 5) / 2;
+    app->pane_pct = avail >= 5 ? (100 * lower + avail - 1) / avail : 50;
+    ui_app_layout_calc(app, cols, rows_n);
+    pkg_pane.area = app->layout.pane;
+    pkg_pane.bg = PANE;
+    lower_title[0] = '\0';
+    if (job || show_log) {
+        int total = (int)(job_output.count + !!job_output.used);
+        pkg_log_view(pkg_pane.area.rows, total);
+        if (pinned_output()) pkg_pane.nlines = 0;
+        return;
+    }
+    int n = 0;
+    char name[64] = "";
+    if (page == HOST) {
+        snprintf(lower_title, sizeof lower_title,
+                 P_("%s: %d declared, %s installed with what they need   l: output",
+                    "%s: %d declared, %s installed with what they need   l: output", nleaves),
+                 MANIFEST, nleaves, closure[0] ? closure : "?");
+        n = status_failed || !nothers ? 1 : nothers;
+    } else if (page == UPDATES && sel[page] < ntargets) {
+        base_copy_z(name, sizeof name, targets[sel[page]].name);
+        for (int i = 0; i < nrows; i++) n += !strcmp(rows[i].target, name) && strcmp(rows[i].kind, "state");
+    } else if (page == CONTAINERS && sel[page] < nconts) {
+        const struct container *c = &conts[sel[page]];
+        base_copy_z(name, sizeof name, c->name);
+        n = detail_lines(c);
+    }
+    if (name[0]) snprintf(lower_title, sizeof lower_title, _("Details: %s   l: output"), name);
+    else if (page != HOST) snprintf(lower_title, sizeof lower_title, "%s",
+                                    page == CONTAINERS ? _("Details") : _("Details: nothing selected"));
+    if (page == CONTAINERS && strcmp(details_name, name)) {
+        base_copy_z(details_name, sizeof details_name, name);
+        details_from = 0;
+    }
+    details_total = n;
+    details_rows = pkg_pane.area.rows;
+    int max = n > details_rows ? n - details_rows : 0;
+    pkg_pane.nlines = n;
+    pkg_pane.top = page == CONTAINERS ? (details_from = base_clamp(details_from, 0, max)) : 0;
+    size_t len = strlen(lower_title);
+    if (page == CONTAINERS && max && details_rows > 0) {
+        /* TRANSLATORS: PgUp/PgDn are key names; keep them. */
+        char where[64];
+        snprintf(where, sizeof where, _("lines %d-%d of %d"), details_from + 1, details_from + details_rows, n);
+        len += (size_t)snprintf(lower_title + len, sizeof lower_title - len, "   %s   %s", where, _("PgUp/PgDn: scroll"));
+    }
+    if (n && len < sizeof lower_title)
+        snprintf(lower_title + len, sizeof lower_title - len, "   %s", _("Ctrl+A, Ctrl+C: copy all"));
+}
+
+static void pkg_post_paint(struct ui_app *app, void *arg)
+{
+    (void)arg;
+    if (pinned_output() && app->layout.pane.rows > 0) {
+        struct ui_pane tail = pkg_pane;
+        int first = pkg_draw_instructions(tail.area);
+        tail.area.rows -= first - tail.area.row;
+        tail.area.row = first;
+        tail.hit = -1;
+        tail.nlines = (int)(job_output.count + !!job_output.used);
+        pkg_log_view(tail.area.rows, tail.nlines);
+        tail.top = pkg_pane.top;
+        tail.nlines = pkg_pane.nlines;
+        ui_pane_draw(&tail);
+    }
+    const struct ui_app_layout *l = &app->layout;
+    if (l->pane_bar.rows > 0) {
+        struct ui_rect bar = l->pane_bar;
+        uint32_t bg = theme_rgb(THEME_PANEL, 0x203048);
+        if (pinned_output()) screen_fill(bar.col, bar.row, bar.cols, 1, bg);
+        ui_put_fit_to(textsel_put, bar.col + 1, bar.row, lower_title, bar.cols - 2, 0, ACCENT_TEXT, bg);
+    }
+    /* The package actions precede the selectable status, retaining their historical hit IDs. */
+    if (l->notice.rows > 0) {
+        int x = 1, r = l->notice.row;
+        screen_fill(0, r, l->cols, 1, BG);
+        if (!job && pending_prov.count) x = ui_button(x, r, _("p: choose provider"), HIT_KEY + 'p');
+        if (!job && (nwanted || pending_prov.count)) x = ui_button(x, r, _("g: continue"), HIT_KEY + 'g');
+        for (size_t i = 0; i < sizeof page_buttons[0] / sizeof *page_buttons[0]; i++) {
+            const struct ui_app_button *b = &page_buttons[page][i];
+            if (b->label) x = ui_button(x, r, _(b->label), HIT_KEY + b->id);
+        }
+        x = ui_button(x, r, _("l: output/details"), HIT_KEY + 'l');
+        /* TRANSLATORS: Ctrl+C, Tab, Ctrl+Q and F1 are key names; keep them. */
+        x = ui_button(x, r, _("Ctrl+C: copy"), HIT_KEY + K_ACT_COPY);
+        x = ui_button(x, r, _("Tab: page"), HIT_KEY + '\t');
+        x = ui_button(x, r, _("Ctrl+Q: quit"), HIT_KEY + ('q' & 0x1F));
+        ui_button(x, r, _("F1: help"), HIT_KEY + K_F1);
+    }
+    if (l->footer.rows > 0) {
+        screen_fill(0, l->footer.row, l->cols, 1, BG);
+        ui_put_fit_to(textsel_put, 1, l->footer.row, notice, l->cols - 2, 0,
+                      pkg_notice.role == THEME_ERROR ? ERROR : ACCENT_TEXT, BG);
+    }
+    textsel_draw(ON_ACCENT, ACCENT);
+}
+
+static void draw(void) { ui_app_draw(&main_app); }
 
 /* Modal helpers using base/ui-form.c primitives. */
 static struct form *active_form; /* the container form open, if any */
@@ -1532,13 +1395,11 @@ static void modal_underlay(void *arg);
  * Ctrl+Q, the window's close: quit_asked). */
 static int prompt(const char *label, char *text, size_t size)
 {
-    return ui_prompt_line(&(struct ui_prompt){
-        .title = label,
-        .line_flags = UI_LINE_NO_QUOTE,
-        .on_help = help_screen,
-        .modal = { .underlay = modal_underlay },
-        .quit_flag = &quit_asked,
-    }, text, size) == 1;
+    int result = ui_prompt_ask(&(struct ui_prompt){
+        .on_help = help_screen, .modal = { .underlay = modal_underlay }, .quit_flag = &quit_asked,
+    }, label, text, size, UI_LINE_NO_QUOTE);
+    if (!active_form && !quit_asked) draw(); /* Dismiss the overlay and restore its covered hit map. */
+    return result == 1;
 }
 
 /* question, answered: y is yes; n, Esc and Enter are no; other keys (home's,
@@ -1554,28 +1415,19 @@ static int yes(const char *question)
     }) == 1;
 }
 
-struct choose_ctx { char (*items)[320]; };
-
-static const char *choose_label(int i, char *buf, size_t size, void *arg)
-{
-    (void)buf;
-    (void)size;
-    return ((struct choose_ctx *)arg)->items[i];
-}
-
-/* One of n items, on a screen of their own: its index, -1 with Esc or q (or
- * Ctrl+Q, the window's close: quit_asked). */
+/* Return the picked item, or -1 on dismissal. */
 static int choose(const char *title, char items[][320], int n)
 {
-    struct choose_ctx ctx = { items };
-    int idx = -1;
-    int r = ui_pick_run(&(struct ui_pick){
-        .bar_title = _("packages"), .title = title,
+    const char *labels[64];
+    if (n < 0 || (size_t)n > sizeof labels / sizeof *labels) return -1;
+    for (int i = 0; i < n; i++) labels[i] = items[i];
+    int at = ui_pick_strings(&(struct ui_pick){
+        .bar_title = _("packages"),
         .footer = _("Up/Down or the wheel   Enter or a double click: choose   Esc: back"),
-        .count = n, .show_back = 1, .label = choose_label, .on_help = help_screen, .arg = &ctx,
-    }, &idx);
-    if (r == UI_FORM_QUIT) { quit_asked = 1; return -1; }
-    return r == 1 ? idx : -1;
+        .show_back = 1, .on_help = help_screen,
+    }, title, labels, n, -1);
+    if (at == UI_FORM_QUIT) { quit_asked = 1; return -1; }
+    return at;
 }
 
 /* A preset: its name and its file (DIR/NAME.conf). */
@@ -1599,17 +1451,6 @@ static int add_preset(const char *name, const char *path, void *arg)
     return ++list->n == list->max;
 }
 
-/* The name of the preset at path (DIR/NAME.conf). */
-static const char *preset_name(const char *path)
-{
-    static char name[64];
-    const char *base = strrchr(path, '/');
-    base = base ? base + 1 : path;
-    size_t len = strlen(base);
-    snprintf(name, sizeof name, "%.*s", (int)(len > 5 ? len - 5 : len), base);
-    return name;
-}
-
 /* ---- A container's form: what it is made of, a line each ---- */
 
 #define MAX_PKGS 32
@@ -1621,11 +1462,10 @@ struct pkg_info { /* a line of locachy-pkg info */
 };
 
 struct form {
-    int is_new, built, network, camera, changed, host;
-    int tor, own_tor; /* only through full-system Tor; its own Tor too (a grant, with tor) */
-    char tor_port[8]; /* own_tor_port as its configuration has it (own_tor_port: "" is the default) */
-    char preset[400]; /* the preset it was filled from ("": none) */
-    char name[64], package[128], extras[VALUE_MAX + 1], command[256], arguments[256];
+    int is_new, built, changed, tor_mode;
+    struct base_container_conf config;
+    struct preset preset; /* the preset it was filled from (empty: none) */
+    char name[64], arguments[256]; /* arguments also serve the form's direct test seam */
     char dirs[MAX_DIRS][256];
     int ndirs;
     struct pkg_info info[MAX_PKGS];
@@ -1644,30 +1484,40 @@ enum { B_SAVE, B_BUILD, B_CANCEL, BUTTONS };
 /* Stable ui_field.id encoding: (field_kind << 8) | index (always nonzero). */
 enum field { F_PRESET = 1, F_NAME, F_PACKAGE, F_EXTRAS, F_COMMAND, F_ARGUMENTS, F_NETWORK, F_TOR, F_TOR_PORT,
              F_CAMERA, F_DIRS, F_ACCESS, F_ALWAYS, F_SAVE, F_BUILD, F_CANCEL };
-#define FID(fld, idx) (((int)(fld) << 8) | ((idx) & 0xFF))
-#define FID_FIELD(id) ((enum field)((id) >> 8))
-#define FID_INDEX(id) ((id) & 0xFF)
+static inline int FID(enum field field, int index) { return ((int)field << 8) | (index & 0xFF); }
 
 static int pkg_form_fmt(const struct ui_field *, char *, size_t, void *);
 static const struct ui_field_ops form_ops = { .format = pkg_form_fmt };
-#define DRAFT(fld, kind_, label_, member) [fld] = { .id = FID(fld, 0), .kind = kind_, .label = label_, \
-    .offset = offsetof(struct form, member), .size = sizeof ((struct form *)0)->member, .ops = &form_ops }
-#define CUSTOM(fld, label_) [fld] = { .id = FID(fld, 0), .kind = UI_FIELD_ACTION, .label = label_, .ops = &form_ops }
+static const char *const tor_modes[] = { N_("no"), N_("full-system Tor only"), N_("full-system Tor, or its own Tor") };
 static const struct ui_field_spec form_specs[] = {
-    CUSTOM(F_PRESET, N_("Preset")), DRAFT(F_NAME, UI_FIELD_TEXT, N_("Name"), name),
-    DRAFT(F_PACKAGE, UI_FIELD_TEXT, N_("Package"), package), DRAFT(F_EXTRAS, UI_FIELD_TEXT, N_("Extras"), extras),
-    CUSTOM(F_COMMAND, N_("Command")), DRAFT(F_ARGUMENTS, UI_FIELD_TEXT, N_("Arguments"), arguments),
-    DRAFT(F_NETWORK, UI_FIELD_TOGGLE, N_("Network"), network), CUSTOM(F_TOR, N_("Tor")), CUSTOM(F_TOR_PORT, N_("Tor port")),
-    DRAFT(F_CAMERA, UI_FIELD_TOGGLE, N_("Camera"), camera), CUSTOM(F_DIRS, N_("Directories")),
-    DRAFT(F_ACCESS, UI_FIELD_TOGGLE, N_("Access"), host),
-    [F_ALWAYS] = { .id = FID(F_ALWAYS, 0), .kind = UI_FIELD_STATIC, .label = N_("Always"),
-                   .flags = UI_FIELD_READONLY, .ops = &form_ops },
-    [F_SAVE] = { .id = FID(F_SAVE, 0), .kind = UI_FIELD_SUBMIT, .label = N_("Save") },
-    [F_BUILD] = { .id = FID(F_BUILD, 0), .kind = UI_FIELD_SUBMIT, .label = N_("Save and build") },
-    [F_CANCEL] = { .id = FID(F_CANCEL, 0), .kind = UI_FIELD_SUBMIT, .label = N_("Cancel") },
+    [F_PRESET] = { .kind = UI_FIELD_ACTION, .label = N_("Preset"), .ops = &form_ops },
+    [F_NAME] = { .kind = UI_FIELD_TEXT, .label = N_("Name"), .ops = &form_ops,
+                 .offset = offsetof(struct form, name), .size = sizeof ((struct form *)0)->name },
+    [F_PACKAGE] = { .kind = UI_FIELD_TEXT, .label = N_("Package"), .ops = &form_ops,
+                    .offset = offsetof(struct form, config.package), .size = sizeof ((struct form *)0)->config.package },
+    [F_EXTRAS] = { .kind = UI_FIELD_TEXT, .label = N_("Extras"), .ops = &form_ops,
+                   .offset = offsetof(struct form, config.extras), .size = sizeof ((struct form *)0)->config.extras },
+    [F_COMMAND] = { .kind = UI_FIELD_TEXT, .label = N_("Command"), .ops = &form_ops,
+                     .offset = offsetof(struct form, config.command), .size = sizeof ((struct form *)0)->config.command },
+    [F_ARGUMENTS] = { .kind = UI_FIELD_TEXT, .label = N_("Arguments"), .ops = &form_ops,
+                       .offset = offsetof(struct form, arguments), .size = sizeof ((struct form *)0)->arguments },
+    [F_NETWORK] = { .kind = UI_FIELD_TOGGLE, .label = N_("Network"), .ops = &form_ops,
+                     .offset = offsetof(struct form, config.network), .size = sizeof(int) },
+    [F_TOR] = { .kind = UI_FIELD_CHOICE, .label = N_("Tor"), .ops = &form_ops,
+                 .offset = offsetof(struct form, tor_mode), .size = sizeof(int),
+                 .options = tor_modes, .noptions = sizeof tor_modes / sizeof *tor_modes },
+    [F_TOR_PORT] = { .kind = UI_FIELD_TEXT, .label = N_("Tor port"), .ops = &form_ops,
+                      .offset = offsetof(struct form, config.tor_port), .size = sizeof ((struct form *)0)->config.tor_port },
+    [F_CAMERA] = { .kind = UI_FIELD_TOGGLE, .label = N_("Camera"), .ops = &form_ops,
+                    .offset = offsetof(struct form, config.camera), .size = sizeof(int) },
+    [F_DIRS] = { .kind = UI_FIELD_ACTION, .label = N_("Directories"), .ops = &form_ops },
+    [F_ACCESS] = { .kind = UI_FIELD_TOGGLE, .label = N_("Access"), .ops = &form_ops,
+                     .offset = offsetof(struct form, config.host), .size = sizeof(int) },
+    [F_ALWAYS] = { .kind = UI_FIELD_STATIC, .label = N_("Always"), .flags = UI_FIELD_READONLY, .ops = &form_ops },
+    [F_SAVE] = { .kind = UI_FIELD_SUBMIT, .label = N_("Save") },
+    [F_BUILD] = { .kind = UI_FIELD_SUBMIT, .label = N_("Save and build") },
+    [F_CANCEL] = { .kind = UI_FIELD_SUBMIT, .label = N_("Cancel") },
 };
-#undef DRAFT
-#undef CUSTOM
 
 /* The i-th word of s (separated by spaces) into out; 0 if it has fewer. */
 static int nth_word(const char *s, int i, char *out, size_t size)
@@ -1700,22 +1550,11 @@ static int valid_packages(const char *s, int max)
 
 static int form_load_conf(const char *path, struct form *f)
 {
-    struct base_container_conf cfg = {
-        .network = f->network, .camera = f->camera, .host = f->host, .tor = f->tor, .own_tor = f->own_tor,
-    };
-    base_copy_z(cfg.package, sizeof cfg.package, f->package);
-    base_copy_z(cfg.extras, sizeof cfg.extras, f->extras);
-    base_copy_z(cfg.command, sizeof cfg.command, f->command);
+    struct base_container_conf cfg = f->config;
     base_copy_z(cfg.arguments, sizeof cfg.arguments, f->arguments);
-    base_copy_z(cfg.tor_port, sizeof cfg.tor_port, f->tor_port);
     if (base_container_conf_read(path, &cfg) < 0) return -1;
-    base_copy_z(f->package, sizeof f->package, cfg.package);
-    base_copy_z(f->extras, sizeof f->extras, cfg.extras);
-    base_copy_z(f->command, sizeof f->command, cfg.command);
+    f->config = cfg;
     base_copy_z(f->arguments, sizeof f->arguments, cfg.arguments);
-    base_copy_z(f->tor_port, sizeof f->tor_port, cfg.tor_port);
-    f->network = cfg.network; f->camera = cfg.camera; f->host = cfg.host;
-    f->tor = cfg.tor; f->own_tor = cfg.own_tor;
     if (cfg.directories_found) {
         f->ndirs = 0;
         for (const char *s = cfg.directories; *s && f->ndirs < MAX_DIRS;) {
@@ -1728,28 +1567,10 @@ static int form_load_conf(const char *path, struct form *f)
     return 0;
 }
 
-/* What is known of package name (locachy-pkg info) into out: its theme_role. */
-static int package_text(const struct form *f, const char *name, char *out, size_t size)
-{
-    const struct pkg_info *p = NULL;
-    for (int i = 0; i < f->ninfo && !p; i++)
-        if (!strcmp(f->info[i].name, name)) p = &f->info[i];
-    if (!p) { base_copy_z(out, size, _("not looked up")); return THEME_DIM; }
-    char host[120] = "";
-    if (p->host[0]) snprintf(host, sizeof host, _(", the host has %.80s"), p->host);
-    const char *src = !strcmp(p->kind, "repo") ? p->repo : !strcmp(p->kind, "aur") ? "AUR" :
-                      !strcmp(p->kind, "local") ? "LOCachy" : NULL;
-    if (src) { snprintf(out, size, "%s %s%s  %s", src, p->version, host, p->description); return THEME_FG; }
-    int unknown = !strcmp(p->kind, "unknown");
-    base_copy_z(out, size, unknown ? _("not in the repositories; the AUR did not answer (no network?)")
-                                   : _("neither the repositories nor the AUR have it"));
-    return unknown ? THEME_DIM : THEME_ERROR;
-}
-
 static void modal_underlay(void *arg)
 {
     (void)arg;
-    if (!active_form) { draw(); return; }
+    if (!active_form) { ui_app_underlay(&main_app); return; }
     screen_fill(0, 0, screen_cols(), screen_rows(), BG);
     screen_bar(_("packages"), NULL);
     screen_text(2, 2, active_form->header, FG, theme_rgb(THEME_SELECTION, 0x203448));
@@ -1759,34 +1580,27 @@ static void modal_underlay(void *arg)
  * AUR is asked on the network, which may take a while). */
 static void form_lookup(struct form *f)
 {
-    char pkg_copy[128], extras_copy[VALUE_MAX + 1], *argv[MAX_PKGS + 4], *w[6], *out = NULL, *save = NULL;
+    char names[sizeof f->config.package + sizeof f->config.extras], *w[6], *out = NULL, *save = NULL;
+    char *argv[MAX_PKGS + 3] = { PKG, "info" };
     f->ninfo = 0;
-    if (!f->package[0] && !f->extras[0]) {
+    if (!f->config.package[0] && !f->config.extras[0]) {
         return;
     }
-    if (!valid_packages(f->package, 1) || !valid_packages(f->extras, MAX_PKGS - 1)) {
+    if (!valid_packages(f->config.package, 1) || !valid_packages(f->config.extras, MAX_PKGS - 1)) {
         say_notice(1, "%s", _("Its packages are not package names: not looked up."));
         return;
     }
-    say_notice(0, _("Looking up %s %s in the repositories and the AUR..."), f->package, f->extras);
-    int argc = 0;
-    argv[argc++] = (char *)PKG;
-    argv[argc++] = "info";
-    snprintf(pkg_copy, sizeof pkg_copy, "%s", f->package);
-    for (char *tok = strtok_r(pkg_copy, " ", &save); tok && argc < MAX_PKGS + 2; tok = strtok_r(NULL, " ", &save)) {
+    say_notice(0, _("Looking up %s %s in the repositories and the AUR..."), f->config.package, f->config.extras);
+    int argc = 2;
+    snprintf(names, sizeof names, "%s %s", f->config.package, f->config.extras);
+    for (char *tok = strtok_r(names, " ", &save); tok && argc < MAX_PKGS + 2; tok = strtok_r(NULL, " ", &save))
         argv[argc++] = tok;
-    }
-    save = NULL;
-    snprintf(extras_copy, sizeof extras_copy, "%s", f->extras);
-    for (char *tok = strtok_r(extras_copy, " ", &save); tok && argc < MAX_PKGS + 2; tok = strtok_r(NULL, " ", &save)) {
-        argv[argc++] = tok;
-    }
     argv[argc] = NULL;
     if (argc == 2) {
         say_notice(0, "%s", "");
         return;
     }
-    int rc = run_capture_env(argv, NULL, NULL, &out);
+    int rc = run_capture_env(argv, NULL, &out);
     if (rc != 0) {
         free(out);
         say_notice(1, "%s", _("Package lookup failed (locachy-pkg info failed)."));
@@ -1810,19 +1624,6 @@ static void form_lookup(struct form *f)
             say_notice(1, _("Neither the repositories nor the AUR have %s."), f->info[i].name);
         }
     }
-}
-
-static void edit_command(struct form *f)
-{
-    char text[256];
-    snprintf(text, sizeof text, "%s", f->command);
-    if (!prompt(_("Command"), text, sizeof text) || strcmp(text, f->command) == 0) return;
-    if (strchr(text, ' ')) {
-        say_notice(1, "%s", _("The command is one program; its arguments go on the next line."));
-        return;
-    }
-    snprintf(f->command, sizeof f->command, "%s", text);
-    f->changed = 1;
 }
 
 /* Why path cannot be one of a container's directories (as locachy-app
@@ -1914,12 +1715,12 @@ static int read_conf_bytes(const char *path, char *buf, size_t size, size_t *len
 static int pkg_form_fmt(const struct ui_field *field, char *buf, size_t size, void *arg)
 {
     const struct form *f = arg;
-    enum field fld = FID_FIELD(field->id);
-    int fi = FID_INDEX(field->id), role = THEME_DIM;
+    enum field fld = (enum field)(field->id >> 8);
+    int fi = (field->id & 0xFF), role = THEME_DIM;
     char value[600] = "", info[600] = "", lpad[64], vcut[256], vpad[256], home_[256], dirs_[256], word[128];
     switch (fld) {
     case F_PRESET:
-        snprintf(value, sizeof value, "%s", f->preset[0] ? preset_name(f->preset) : _("(none)"));
+        snprintf(value, sizeof value, "%s", f->preset.name[0] ? f->preset.name : _("(none)"));
         /* TRANSLATORS: Enter is the Enter key; keep it. */
         snprintf(info, sizeof info, "%s", _("Enter: choose one; it fills the lines below"));
         break;
@@ -1928,39 +1729,50 @@ static int pkg_form_fmt(const struct ui_field *field, char *buf, size_t size, vo
         snprintf(info, sizeof info, "%s", f->is_new ? _("letters, digits, . _ - (from a letter or digit)") : _("fixed once made"));
         break;
     case F_PACKAGE:
-        snprintf(value, sizeof value, "%s", f->package[0] ? f->package : _("(none)"));
-        if (!f->package[0]) snprintf(info, sizeof info, "%s", _("its program's: from the repositories or the AUR"));
-        else role = package_text(f, f->package, info, sizeof info);
-        break;
-    case F_EXTRAS:
-        if (!nth_word(f->extras, fi, word, sizeof word)) {
-            snprintf(value, sizeof value, "%s", _("(none)"));
-            snprintf(info, sizeof info, "%s", _("more packages, separated by spaces"));
-        } else {
-            snprintf(value, sizeof value, "%s", word);
-            role = package_text(f, word, info, sizeof info);
+    case F_EXTRAS: {
+        const char *name = fld == F_PACKAGE ? f->config.package :
+                           nth_word(f->config.extras, fi, word, sizeof word) ? word : "";
+        base_copy_z(value, sizeof value, name[0] ? name : _("(none)"));
+        if (!name[0]) {
+            base_copy_z(info, sizeof info, fld == F_PACKAGE ? _("its program's: from the repositories or the AUR")
+                                                           : _("more packages, separated by spaces"));
+            break;
         }
+        const struct pkg_info *p = NULL;
+        for (int i = 0; i < f->ninfo && !p; i++)
+            if (!strcmp(f->info[i].name, name)) p = &f->info[i];
+        if (!p) { base_copy_z(info, sizeof info, _("not looked up")); break; }
+        char host[120] = "";
+        if (p->host[0]) snprintf(host, sizeof host, _(", the host has %.80s"), p->host);
+        const char *src = !strcmp(p->kind, "repo") ? p->repo : !strcmp(p->kind, "aur") ? "AUR" :
+                          !strcmp(p->kind, "local") ? "LOCachy" : NULL;
+        int unknown = !strcmp(p->kind, "unknown");
+        if (src) snprintf(info, sizeof info, "%s %s%s  %s", src, p->version, host, p->description);
+        else base_copy_z(info, sizeof info, unknown ? _("not in the repositories; the AUR did not answer (no network?)")
+                                                    : _("neither the repositories nor the AUR have it"));
+        role = src ? THEME_FG : unknown ? THEME_DIM : THEME_ERROR;
         break;
+    }
     case F_COMMAND: {
         char path[600];
         struct stat st;
-        snprintf(value, sizeof value, "%s", f->command[0] ? f->command : _("(none)"));
-        if (!f->command[0]) {
+        snprintf(value, sizeof value, "%s", f->config.command[0] ? f->config.command : _("(none)"));
+        if (!f->config.command[0]) {
             /* TRANSLATORS: Enter is the Enter key; keep it. */
             snprintf(info, sizeof info, "%s", f->built ? _("not set: Enter lists what its packages run")
                                                        : _("not set: once it is built, Enter lists what its packages run"));
             role = f->built ? THEME_ERROR : THEME_DIM;
-        } else if (!f->host && f->built &&
-                   (snprintf(path, sizeof path, "%s/%s/upper%s", STATE, f->name, f->command), lstat(path, &st) == 0)) {
+        } else if (!f->config.host && f->built &&
+                   (snprintf(path, sizeof path, "%s/%s/upper%s", STATE, f->name, f->config.command), lstat(path, &st) == 0)) {
             /* TRANSLATORS: Enter is the Enter key; keep it. */
             snprintf(info, sizeof info, "%s", _("in its build   Enter: what its packages run"));
             role = THEME_FG;
-        } else if (lstat(f->command, &st) == 0) {
+        } else if (lstat(f->config.command, &st) == 0) {
             /* TRANSLATORS: Enter is the Enter key; keep it. */
             snprintf(info, sizeof info, "%s", f->built ? _("the host's   Enter: what its packages run") : _("the host's"));
             role = THEME_FG;
         } else {
-            snprintf(info, sizeof info, "%s", f->host ? _("not installed on the host") :
+            snprintf(info, sizeof info, "%s", f->config.host ? _("not installed on the host") :
                      f->built ? _("neither in its build nor on the host") : _("not on the host: from its build?"));
             role = f->built ? THEME_ERROR : THEME_DIM;
         }
@@ -1971,30 +1783,29 @@ static int pkg_form_fmt(const struct ui_field *field, char *buf, size_t size, vo
         snprintf(info, sizeof info, "%s", _("separated by spaces; a file or URL it opens goes after them"));
         break;
     case F_NETWORK:
-        snprintf(value, sizeof value, "%s", f->network ? _("yes (locachy-net)") : _("no"));
+        snprintf(value, sizeof value, "%s", f->config.network ? _("yes (locachy-net)") : _("no"));
         /* TRANSLATORS: Enter is the Enter key; keep it. */
         snprintf(info, sizeof info, "%s", _("Enter: switch"));
         break;
     case F_TOR:
-        snprintf(value, sizeof value, "%s", !f->tor ? _("no") : !f->own_tor ? _("full-system Tor only") :
-                 _("full-system Tor, or its own Tor"));
+        snprintf(value, sizeof value, "%s", _(tor_modes[f->tor_mode]));
         /* TRANSLATORS: Enter is the Enter key; keep it. */
-        snprintf(info, sizeof info, "%s", !f->tor ? _("Enter: switch; with Tor, it reaches the network only through Tor") :
-                 !f->own_tor ? _("Enter: switch; it does not start while full-system Tor is off") :
+        snprintf(info, sizeof info, "%s", !f->config.tor ? _("Enter: switch; with Tor, it reaches the network only through Tor") :
+                 !f->config.own_tor ? _("Enter: switch; it does not start while full-system Tor is off") :
                  _("Enter: switch; full-system Tor off: its own Tor, without the host Tor firewall"));
-        role = f->tor && f->own_tor ? THEME_WARNING : THEME_DIM;
+        role = f->config.tor && f->config.own_tor ? THEME_WARNING : THEME_DIM;
         break;
     case F_TOR_PORT: {
-        int port = own_tor_port(f->tor_port);
+        int port = own_tor_port(f->config.tor_port);
         if (port) snprintf(value, sizeof value, "%d", port);
-        else snprintf(value, sizeof value, _("%s (not a port)"), f->tor_port);
+        else snprintf(value, sizeof value, _("%s (not a port)"), f->config.tor_port);
         /* TRANSLATORS: Enter is the Enter key; keep it. */
         snprintf(info, sizeof info, "%s", _("Enter: edit; its own Tor's SOCKS port: 1-65535, not 9050"));
         role = port ? THEME_DIM : THEME_ERROR;
         break;
     }
     case F_CAMERA:
-        snprintf(value, sizeof value, "%s", f->camera ? _("yes") : _("no"));
+        snprintf(value, sizeof value, "%s", f->config.camera ? _("yes") : _("no"));
         /* TRANSLATORS: Enter is the Enter key; keep it. */
         snprintf(info, sizeof info, "%s", _("Enter: switch; the cameras (video calls), as they come and go; sound it has always"));
         break;
@@ -2009,15 +1820,15 @@ static int pkg_form_fmt(const struct ui_field *field, char *buf, size_t size, vo
         }
         break;
     case F_ACCESS:
-        snprintf(value, sizeof value, "%s", f->host ? _("real system and full home") : _("isolated filesystem"));
+        snprintf(value, sizeof value, "%s", f->config.host ? _("real system and full home") : _("isolated filesystem"));
         /* TRANSLATORS: Enter is the Enter key; keep it. */
-        snprintf(info, sizeof info, "%s", f->host ? _("Enter: switch; packages on the host, commands as you") :
+        snprintf(info, sizeof info, "%s", f->config.host ? _("Enter: switch; packages on the host, commands as you") :
                  _("Enter: switch; private app data and shared folders"));
-        role = f->host ? THEME_WARNING : THEME_DIM;
+        role = f->config.host ? THEME_WARNING : THEME_DIM;
         break;
     case F_ALWAYS:
         snprintf(value, sizeof value, "%s", _("display, sound, GPU, fonts, its own bus"));
-        if (f->host) snprintf(info, sizeof info, "%s", _("devices by your permissions; home starts, freezes and stops it"));
+        if (f->config.host) snprintf(info, sizeof info, "%s", _("devices by your permissions; home starts, freezes and stops it"));
         else { open_user_dirs(home_, sizeof home_, dirs_, sizeof dirs_); snprintf(info, sizeof info, _("and of your home: %s"), dirs_); }
         break;
     default: role = THEME_FG; break;
@@ -2038,22 +1849,22 @@ static int pkg_form_rebuild(struct ui_field *out, int max, void *arg)
     static struct ui_field_spec specs[UI_FORM_MAX_FIELDS];
     char word[128];
     int n = 0, extras = 0;
+    f->tor_mode = !f->config.tor ? 0 : f->config.own_tor ? 2 : 1;
     if (max > UI_FORM_MAX_FIELDS) max = UI_FORM_MAX_FIELDS;
     snprintf(f->header, sizeof f->header,
              f->is_new ? _("A new container: %s   %s/%s.conf") : _("Container %s   %s/%s.conf"),
              f->name[0] ? f->name : _("(no name yet)"), CONF_DIR, f->name[0] ? f->name : "NAME");
-    while (nth_word(f->extras, extras, word, sizeof word)) extras++;
+    while (nth_word(f->config.extras, extras, word, sizeof word)) extras++;
     for (enum field fld = F_PRESET; fld <= F_CANCEL && n < max; fld++) {
-        if ((fld == F_PRESET && !f->is_new) || (fld == F_TOR && !f->network) ||
-            (fld == F_TOR_PORT && !(f->network && f->tor && f->own_tor)) ||
-            ((fld == F_CAMERA || fld == F_DIRS) && f->host)) continue;
+        if ((fld == F_PRESET && !f->is_new) || (fld == F_TOR && !f->config.network) ||
+            (fld == F_TOR_PORT && !(f->config.network && f->config.tor && f->config.own_tor)) ||
+            ((fld == F_CAMERA || fld == F_DIRS) && f->config.host)) continue;
         int count = fld == F_EXTRAS && extras ? extras : fld == F_DIRS ? f->ndirs + 1 : 1;
         for (int i = 0; i < count && n < max; i++) {
             specs[n] = form_specs[fld];
             specs[n].id = FID(fld, i);
-            if (specs[n].kind == UI_FIELD_TEXT || specs[n].kind == UI_FIELD_TOGGLE)
-                specs[n].kind = UI_FIELD_ACTION;
-            if (fld == F_BUILD && f->host) specs[n].label = N_("Save and install");
+            if (fld == F_NAME && !f->is_new) specs[n].flags |= UI_FIELD_READONLY;
+            if (fld == F_BUILD && f->config.host) specs[n].label = N_("Save and install");
             if (specs[n].kind == UI_FIELD_SUBMIT) specs[n].label = _(specs[n].label);
             n++;
         }
@@ -2063,11 +1874,9 @@ static int pkg_form_rebuild(struct ui_field *out, int max, void *arg)
 
 static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
 {
-    (void)mods;
-    (void)dir;
     struct form *f = arg;
-    enum field fld = FID_FIELD(id);
-    int fi = FID_INDEX(id);
+    enum field fld = (enum field)(id >> 8);
+    int fi = id & 0xFF;
     const struct ui_field_spec *spec = fld > 0 && fld <= F_CANCEL ? &form_specs[fld] : NULL;
     char text[VALUE_MAX + 1];
     if (key == K_DEL && fld == F_DIRS && fi < f->ndirs) {
@@ -2076,11 +1885,14 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
         f->changed = 1;
         return 1;
     }
-    if (!spec || (key != '\n' && key != ' ' && key != K_POINTER)) return 0;
+    if (!spec) return 0;
+    if (key_action(key, mods) == ACT_SAVE) { fld = F_SAVE; spec = &form_specs[fld]; key = '\n'; dir = 0; }
+    if (dir && spec->kind != UI_FIELD_TOGGLE && spec->kind != UI_FIELD_CHOICE) return 1;
+    if (!dir && key != '\n' && key != ' ' && key != K_POINTER) return 0;
     if (fld == F_PRESET) {
         static char items[64][320];
         static struct preset presets[63];
-        char old[64], typed[64];
+        char typed[64];
         struct preset_list list = { presets, 0, 63 };
         const char *dirs[] = { SYSTEM_PRESETS, APPS_CATALOG };
         for (size_t i = 0; i < sizeof dirs / sizeof dirs[0] && list.n < list.max; i++)
@@ -2095,21 +1907,19 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
         snprintf(items[n], sizeof items[n], "%s", _("(blank)"));
         int at = choose(_("A new container: from a preset (its lines filled in; then it is yours), or blank"), items, n + 1);
         if (at >= 0) {
-            snprintf(old, sizeof old, "%s", f->preset[0] ? preset_name(f->preset) : "");
-            snprintf(typed, sizeof typed, "%s", f->name[0] && strcmp(f->name, old) != 0 ? f->name : "");
-            f->preset[0] = f->package[0] = f->extras[0] = f->command[0] = f->arguments[0] = f->tor_port[0] = '\0';
-            f->network = f->camera = f->host = f->tor = f->own_tor = f->ndirs = f->ninfo = 0;
-            if (at < n) {
-                snprintf(f->preset, sizeof f->preset, "%s", presets[at].path);
-                form_load_conf(f->preset, f);
-            }
-            snprintf(f->name, sizeof f->name, "%.63s", typed[0] ? typed : at < n ? presets[at].name : "");
+            base_copy_z(typed, sizeof typed, strcmp(f->name, f->preset.name) ? f->name : "");
+            f->preset = at < n ? presets[at] : (struct preset){0};
+            f->arguments[0] = '\0';
+            f->config = (struct base_container_conf){0};
+            f->ndirs = f->ninfo = 0;
+            if (f->preset.path[0]) form_load_conf(f->preset.path, f);
+            base_copy_z(f->name, sizeof f->name, typed[0] ? typed : f->preset.name);
             f->changed = 1;
             form_lookup(f);
         }
     } else if (fld == F_NAME && !f->is_new) {
         say_notice(0, "%s", _("The name of a container is fixed once it is made."));
-    } else if (spec->kind == UI_FIELD_TEXT) {
+    } else if (spec->kind == UI_FIELD_TEXT && fld != F_COMMAND && fld != F_TOR_PORT) {
         char *to = (char *)f + spec->offset;
         size_t size = spec->size;
         base_copy_z(text, sizeof text, to);
@@ -2128,20 +1938,25 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
                 if (packages) form_lookup(f);
             }
         }
-    } else if (spec->kind == UI_FIELD_TOGGLE) {
-        int *to = (int *)((char *)f + spec->offset);
-        *to = !*to;
+    } else if (spec->kind == UI_FIELD_TOGGLE || spec->kind == UI_FIELD_CHOICE) {
+        struct ui_field field;
+        ui_form_emit_fields(&field, 1, spec, 1, f, 0, f);
+        ui_field_step(&field, dir < 0 ? UI_FIELD_ADJUST_LEFT : dir > 0 ? UI_FIELD_ADJUST_RIGHT : UI_FIELD_ENTER,
+                      NULL, NULL);
+        if (fld == F_TOR) {
+            f->config.tor = f->tor_mode != 0;
+            f->config.own_tor = f->tor_mode == 2;
+        }
         f->changed = 1;
     } else if (fld == F_COMMAND) {
         if (!f->built) {
             /* TRANSLATORS: Enter is the Enter key; keep it. */
             say_notice(0, "%s", _("Once it is built, Enter here lists what its packages run."));
-            edit_command(f);
         } else {
             static char items[64][320], programs[64][256], arguments[64][256];
             char title[200], *w[3], *out = NULL;
             int n = 0;
-            if (run_capture_env((char *[]){ (char *)PKG, "commands", f->name, NULL }, NULL, NULL, &out) != 0) {
+            if (run_capture_env((char *[]){ (char *)PKG, "commands", f->name, NULL }, NULL, &out) != 0) {
                 say_notice(1, "%s", _("Could not list container commands (locachy-pkg commands failed)."));
             } else {
                 for (char *cur = out; cur && *cur && n < 63;) {
@@ -2157,27 +1972,28 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
             snprintf(items[n++], sizeof items[0], "%s", _("(type one)"));
             snprintf(title, sizeof title, _("The command of %s: what its packages run, as last built"), f->name);
             int at = choose(title, items, n);
-            if (at == n - 1) edit_command(f);
-            else if (at >= 0) {
-                snprintf(f->command, sizeof f->command, "%s", programs[at]);
+            if (at != n - 1) {
+                if (at < 0) return quit_asked ? UI_FORM_QUIT : 1;
+                snprintf(f->config.command, sizeof f->config.command, "%s", programs[at]);
                 snprintf(f->arguments, sizeof f->arguments, "%s", arguments[at]);
                 f->changed = 1;
+                return quit_asked ? UI_FORM_QUIT : 1;
             }
         }
-    } else if (fld == F_TOR) {
-        if (!f->tor) { f->tor = 1; f->own_tor = 0; }
-        else if (!f->own_tor) f->own_tor = 1;
-        else f->tor = f->own_tor = 0;
-        f->changed = 1;
+        base_copy_z(text, sizeof text, f->config.command);
+        if (prompt(_("Command"), text, sizeof f->config.command) && strcmp(text, f->config.command) != 0) {
+            if (strchr(text, ' ')) say_notice(1, "%s", _("The command is one program; its arguments go on the next line."));
+            else { base_copy_z(f->config.command, sizeof f->config.command, text); f->changed = 1; }
+        }
     } else if (fld == F_TOR_PORT) {
-        int port = own_tor_port(f->tor_port);
+        int port = own_tor_port(f->config.tor_port);
         if (port) snprintf(text, sizeof text, "%d", port);
-        else snprintf(text, sizeof text, "%s", f->tor_port);
-        if (prompt(_("Tor port"), text, sizeof f->tor_port)) {
+        else snprintf(text, sizeof text, "%s", f->config.tor_port);
+        if (prompt(_("Tor port"), text, sizeof f->config.tor_port)) {
             if (!own_tor_port(text))
                 say_notice(1, _("%s is not a port for its own Tor: 1-65535, never full-system Tor's 9050."), text);
             else if (own_tor_port(text) != port) {
-                snprintf(f->tor_port, sizeof f->tor_port, "%.7s", text);
+                snprintf(f->config.tor_port, sizeof f->config.tor_port, "%.7s", text);
                 f->changed = 1;
             }
         }
@@ -2209,20 +2025,20 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
         }
     } else if (fld == F_SAVE || fld == F_BUILD) {
         /* Validate, confirm grants, acquire control.lock, and compare-swap save. */
-        char path[320], dirs_[VALUE_MAX + 1] = "", title[200], port_[sizeof f->tor_port];
+        char path[320], dirs_[VALUE_MAX + 1] = "", title[200], port_[sizeof f->config.tor_port];
         size_t len = 0;
         struct stat st;
-        int own_tor = f->tor && f->own_tor, port = own_tor_port(f->tor_port), save_ok = 0;
+        int own_tor = f->config.tor && f->config.own_tor, port = own_tor_port(f->config.tor_port), save_ok = 0;
         if (!base_valid_app_name(f->name, 0)) {
             say_notice(1, "%s", _("A name is letters, digits, . _ - (from a letter or digit)."));
         } else if ((snprintf(path, sizeof path, "%s/%s.conf", CONF_DIR, f->name), f->is_new && stat(path, &st) == 0)) {
             say_notice(1, _("There is a container %s already."), f->name);
-        } else if (!f->package[0]) {
+        } else if (!f->config.package[0]) {
             say_notice(1, "%s", _("Its package is not set."));
         } else if (f->snapshot_state < 0) {
             say_notice(1, _("Cannot read %s as the form found it: nothing saved."), path);
         } else if (own_tor && !port) {
-            say_notice(1, _("Its own Tor's port %s is not a port: 1-65535, never full-system Tor's 9050."), f->tor_port);
+            say_notice(1, _("Its own Tor's port %s is not a port: 1-65535, never full-system Tor's 9050."), f->config.tor_port);
         } else {
             int dirs_ok = 1;
             for (int i = 0; i < f->ndirs; i++) {
@@ -2236,10 +2052,10 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
                 len += (size_t)snprintf(dirs_ + len, sizeof dirs_ - len, "%s%s", i ? ":" : "", f->dirs[i]);
             }
             if (port) snprintf(port_, sizeof port_, "%d", port);
-            else base_copy_z(port_, sizeof port_, f->tor_port);
+            else base_copy_z(port_, sizeof port_, f->config.tor_port);
             if (dirs_ok) {
                 snprintf(title, sizeof title, _("Allow %s to access your real system?"), f->name);
-                if (f->host && !f->snapshot_host && !grant(title, host_details)) {
+                if (f->config.host && !f->snapshot_host && !grant(title, host_details)) {
                     say_notice(0, _("%s: access not granted; nothing saved or installed."), f->name);
                     dirs_ok = 0;
                 }
@@ -2253,9 +2069,9 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
             }
             if (dirs_ok) {
                 const struct conf_change values[] = {
-                    { "package", f->package }, { "extras", f->extras }, { "command", f->command },
-                    { "arguments", f->arguments }, { "network", f->network ? "1" : "0" }, { "camera", f->camera ? "1" : "0" },
-                    { "directories", dirs_ }, { "host", f->host ? "1" : "0" }, { "tor", f->tor ? "1" : "0" },
+                    { "package", f->config.package }, { "extras", f->config.extras }, { "command", f->config.command },
+                    { "arguments", f->arguments }, { "network", f->config.network ? "1" : "0" }, { "camera", f->config.camera ? "1" : "0" },
+                    { "directories", dirs_ }, { "host", f->config.host ? "1" : "0" }, { "tor", f->config.tor ? "1" : "0" },
                     { "own_tor", own_tor ? "1" : "0" }, { "own_tor_port", port_ }, { "packages", NULL },
                 };
                 size_t nvalues = sizeof values / sizeof values[0];
@@ -2280,7 +2096,7 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
                     char base[CONF_SNAPSHOT_MAX], *out_text = NULL;
                     size_t blen = 0, tlen = 0;
                     int applied = -1;
-                    if (!f->preset[0] || read_conf_bytes(f->preset, base, sizeof base, &blen) == 0)
+                    if (!f->preset.path[0] || read_conf_bytes(f->preset.path, base, sizeof base, &blen) == 0)
                         applied = conf_changes_apply(base, blen, 0, values, nvalues, &out_text, &tlen);
                     r = applied == 0 ? conf_compare_exchange(path, NULL, 0, out_text, tlen) : -1;
                     why = errno;
@@ -2309,15 +2125,14 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
         if (!save_ok) return quit_asked ? UI_FORM_QUIT : 1;
         if (fld == F_BUILD) {
             char state[16], label[160];
-            char *argv[] = { APP, "build", f->name, NULL };
             read_state(f->name, state, sizeof state);
             if (strcmp(state, "closed") != 0) {
                 /* TRANSLATORS: b is the b key; keep it. */
                 say_notice(1, _("%s saved; it is %s: stop it (home), then b builds it."),
                            f->name, base_app_state_label(state));
             } else {
-                snprintf(label, sizeof label, f->host ? _("install %s on the host") : _("build %s"), f->name);
-                start_job(label, argv);
+                snprintf(label, sizeof label, f->config.host ? _("install %s on the host") : _("build %s"), f->name);
+                submit_job(label, "app-build", (char *[]){ f->name, NULL }, 0);
             }
         }
         return 2;
@@ -2359,8 +2174,8 @@ static void edit_container_with(const char *name, const struct form *seed)
         snprintf(f.name, sizeof f.name, "%s", name);
         snprintf(path, sizeof path, "%s/%s.conf", CONF_DIR, name);
         form_load_conf(path, &f);
-        f.snapshot_host = f.host;
-        f.snapshot_own_tor = f.tor && f.own_tor;
+        f.snapshot_host = f.config.host;
+        f.snapshot_own_tor = f.config.tor && f.config.own_tor;
         f.snapshot_state = read_conf_bytes(path, f.snapshot, sizeof f.snapshot, &f.snapshot_len) == 0 ? 1
                          : errno == ENOENT ? 0 : -1;
         snprintf(path, sizeof path, "%s/%s/built", STATE, name);
@@ -2373,7 +2188,7 @@ static void edit_container_with(const char *name, const struct form *seed)
         .info = { f.header },
         .footer = _("Up/Down: line   Enter: edit, choose or switch   Delete: remove a directory   Esc: back, not saved"),
         .initial_sel = init_sel,
-        .notice = notice, .notice_size = sizeof notice,
+        .notice = notice, .notice_size = sizeof pkg_notice.text,
         .rebuild = pkg_form_rebuild,
         .on_action = pkg_form_action,
         .on_help = help_screen,
@@ -2396,67 +2211,11 @@ struct search_hit {
     int network;
 };
 
-static int run_search(const char *prompt_label, struct search_hit *hits, char items[][320], int max, char *query,
-                      size_t qsize)
-{
-    query[0] = '\0';
-    if (!prompt(prompt_label, query, qsize) || !query[0]) {
-        return -1;
-    }
-    if (!valid_packages(query, 8)) {
-        say_notice(1, "%s", _("Search terms: letters, digits and @ . _ + -."));
-        return -1;
-    }
-    say_notice(0, _("Searching recipes, repositories and the AUR for %s..."), query);
-    draw();
-    char qcopy[512], *argv[12], *w[8], *out = NULL, *save = NULL;
-    int argc = 0;
-    argv[argc++] = (char *)PKG;
-    argv[argc++] = "search";
-    snprintf(qcopy, sizeof qcopy, "%s", query);
-    for (char *tok = strtok_r(qcopy, " ", &save); tok && argc < 10; tok = strtok_r(NULL, " ", &save)) {
-        argv[argc++] = tok;
-    }
-    argv[argc] = NULL;
-    int rc = run_capture_env(argv, "LOCACHY_APPS_CATALOG", APPS_CATALOG, &out);
-    if (rc != 0) {
-        free(out);
-        say_notice(1, "%s", _("Search failed (could not query package catalog)."));
-        return -1;
-    }
-    int n = 0;
-    char *cur = out;
-    for (int k; n < max && (k = base_tsv_next(&cur, w, 8)) > 0;) {
-        if (k < 3 || !w[0][0]) continue;
-        struct search_hit *h = &hits[n];
-        memset(h, 0, sizeof *h);
-        snprintf(h->name, sizeof h->name, "%.63s", w[0]);
-        snprintf(h->kind, sizeof h->kind, "%.15s", w[1]);
-        snprintf(h->package, sizeof h->package, "%.127s", w[2]);
-        snprintf(h->extras, sizeof h->extras, "%.255s", k > 3 ? w[3] : "");
-        snprintf(h->command, sizeof h->command, "%.255s", k > 4 ? w[4] : "");
-        snprintf(h->arguments, sizeof h->arguments, "%.255s", k > 5 ? w[5] : "");
-        h->network = k <= 6 || strcmp(w[6], "0") != 0;
-        snprintf(items[n], 320, "[%-6.6s] %-22.22s %.260s", h->kind, h->name, k > 7 ? w[7] : h->package);
-        n++;
-    }
-    free(out);
-    if (n == 0) {
-        say_notice(1, _("Nothing matched %s."), query);
-        return -1;
-    }
-    say_notice(0, "%s", "");
-    char title[240];
-    /* TRANSLATORS: Enter is the Enter key; keep it. */
-    snprintf(title, sizeof title, _("Search results for \"%s\" (Enter: choose)"), query);
-    return choose(title, items, n);
-}
-
 static int pkg_save_provider(const char *cap, const char *pkg, char *err, size_t err_size, void *arg)
 {
     (void)arg;
     if (conf_kv_set(AUR_PROVIDERS_FILE, cap, pkg) < 0) {
-        snprintf(err, err_size, _("Cannot write %s."), AUR_PROVIDERS_FILE);
+        snprintf(err, err_size, _("Cannot write %s: %s"), AUR_PROVIDERS_FILE, strerror(errno));
         return -1;
     }
     return 0;
@@ -2479,13 +2238,14 @@ static int choose_providers(int focus_idx)
         .refresh = pkg_refresh_providers,
         .on_help = help_screen,
         .notice = notice,
-        .notice_size = sizeof notice,
+        .notice_size = sizeof pkg_notice.text,
         .notice_error = &notice_error,
     });
     if (r == UI_FORM_QUIT) { quit_asked = 1; return UI_APP_QUIT; }
     aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
     if (r < 0) {
-        snprintf(said, sizeof said, "%s", notice);
+        base_copy_z(said, sizeof said, notice);
+        pkg_notice.role = THEME_ERROR;
     } else if (r == 0) {
         say_notice(0, "%s", _("Provider choice cancelled."));
     } else if (r == 1 && aur_prov_unresolved(&pending_prov) == 0) {
@@ -2497,12 +2257,9 @@ static int choose_providers(int focus_idx)
 
 static int pkg_dispatch_key(int key, int mods)
 {
-    int n = list_len();
     if (key == K_ACT_HOME) return UI_APP_CONT;
     int act = key_list_action(key, mods);
     if (act == ACT_QUIT) return UI_APP_QUIT;
-    if (act == ACT_HELP) { help_screen(NULL); return quit_asked ? UI_APP_QUIT : UI_APP_REDRAW; }
-    if (act == ACT_CANCEL) { int had = textsel_active(); textsel_clear(); return had ? UI_APP_REDRAW : UI_APP_CONT; }
     if (act == ACT_COPY) key = K_ACT_COPY;
     else if (act == ACT_SELECT_ALL) key = K_ACT_SELECT_ALL;
     else if (act == ACT_FIND) key = '/';
@@ -2517,8 +2274,9 @@ static int pkg_dispatch_key(int key, int mods)
         pane_all = 0;
     }
     if (key == K_ACT_COPY) {
+        const char *copy = NULL;
+        char *text = NULL, *command = NULL, prov_cmd[256] = "";
         if (pane_all) {
-            char *text = NULL;
             size_t size = 0;
             FILE *out = open_memstream(&text, &size);
             if (out) {
@@ -2526,16 +2284,21 @@ static int pkg_dispatch_key(int key, int mods)
                     if (!job && nwanted) {
                         char line[600], origin[600];
                         wanted_keys_refresh();
-                        char *command = build_trust_command();
+                        char *command;
+                        int cmd = aur_key_command(wanted, nwanted, BUILD_TOOL, 1, &command), error = errno;
                         fprintf(out, "%s\n", _(keys_says[KEYS_WAITING]));
                         for (int i = 0; i < nwanted; i++) {
                             int at = key_lines(i, line, sizeof line, origin, sizeof origin);
                             fprintf(out, "  %s\n  %*s%s\n", line, at, "", origin);
                         }
-                        if (command && command[0])
+                        if (cmd > 0)
                             fprintf(out, "%s\n  %s\n%s\n", _(keys_says[KEYS_CHECK]), command, _(keys_says[KEYS_THEN]));
-                        else
+                        else if (!cmd)
                             fprintf(out, "%s\n", _(keys_says[KEYS_ALL_TRUSTED]));
+                        else {
+                            fprintf(out, _("Cannot format the trust command: %s"), strerror(error));
+                            fputc('\n', out);
+                        }
                         free(command);
                     }
                     refresh_log();
@@ -2553,34 +2316,34 @@ static int pkg_dispatch_key(int key, int mods)
                         sep = "\n";
                     }
                 }
-                if (fclose(out) == 0 && text[0]) copy_text(0, text);
-                else show_notice(0, _("Nothing to copy here."));
-                free(text);
+                if (fclose(out) == 0 && text[0]) copy = text;
+                else ui_notice_set(&pkg_notice, THEME_ACCENT_TEXT, "%s", _("Nothing to copy here."));
             }
         } else {
-            char *command = NULL;
-            char prov_cmd[256] = "";
-            char *text = textsel_get();
-            if (!job && nwanted) {
+            text = textsel_get();
+            if ((!text || !text[0]) && !job && nwanted) {
                 wanted_keys_refresh();
-                command = build_trust_command();
+                if (aur_key_command(wanted, nwanted, BUILD_TOOL, 1, &command) < 0) {
+                    say_notice(1, _("Cannot format the trust command: %s"), strerror(errno));
+                    free(text);
+                    return UI_APP_REDRAW;
+                }
             } else if (!job && pending_prov.count && aur_prov_unresolved(&pending_prov) > 0) {
-                provider_command(prov_cmd, sizeof prov_cmd);
+                aur_prov_command(&pending_prov, BUILD_TOOL, prov_cmd, sizeof prov_cmd);
             }
-            if (text && text[0]) copy_text(0, text);
-            else if (command && command[0]) copy_text(0, command);
-            else if (prov_cmd[0]) copy_text(0, prov_cmd);
-            else if (said[0]) copy_text(0, said);
-            else show_notice(0, _("Nothing selected: drag over text, or double-click a word, or triple-click a line."));
-            free(command);
-            free(text);
+            copy = text && text[0] ? text : command && command[0] ? command :
+                   prov_cmd[0] ? prov_cmd : said[0] ? said : NULL;
+            if (!copy) ui_notice_set(&pkg_notice, THEME_ACCENT_TEXT, "%s", _("Nothing selected: drag over text, or double-click a word, or triple-click a line."));
         }
+        if (copy) textsel_copy_to_notice(0, copy, &pkg_notice);
+        free(command);
+        free(text);
         pane_all = 0;
         dirty = 1;
     } else if (key == K_ACT_SELECT_ALL) {
         textsel_clear();
         pane_all = 1;
-        show_notice(0, _("The whole pane is selected: Ctrl+C copies it."));
+        ui_notice_set(&pkg_notice, THEME_ACCENT_TEXT, "%s", _("The whole pane is selected: Ctrl+C copies it."));
         dirty = 1;
     } else if (key == 'p' && !job && pending_prov.count) {
         return choose_providers(-1);
@@ -2625,58 +2388,128 @@ static int pkg_dispatch_key(int key, int mods)
         dirty = 1;
     } else if (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD) {
         page = (page + (act == ACT_PREV_FIELD ? PAGES - 1 : 1)) % PAGES;
+        main_app.list_top = 0;
         dirty = 1;
-    } else if (key == K_UP || key == K_DOWN || key == K_BOL || (key == K_EOL && n > 0)) {
-        int prev = sel[page];
-        sel[page] = key == K_BOL ? 0 : key == K_EOL ? n - 1 : base_clamp(prev + (key == K_DOWN ? 1 : -1), 0, n > 0 ? n - 1 : 0);
-        if (sel[page] != prev) dirty = 1;
     } else if (key == K_PGUP || key == K_PGDN) {
         int up = key == K_PGUP;
         if (job || show_log) {
             if (log_visible_rows > 0) {
                 int prev = log_from, step = log_visible_rows > 2 ? log_visible_rows - 2 : 1;
-                scroll_log(up ? step : -step);
+                log_from = base_clamp(log_from + (up ? step : -step), 0, log_max_scroll);
                 if (log_from != prev) dirty = 1;
             }
-        } else if (page == CONTAINERS && n > 0 && details_total > details_rows) {
+        } else if (page == CONTAINERS && nconts && details_total > details_rows) {
             int prev = details_from, step = details_rows > 1 ? details_rows - 1 : 1;
             details_from += up ? -step : step;
             if (details_from != prev) dirty = 1;
-        } else if (n > 0) {
-            int prev = sel[page], step = (screen_rows() - 6) / 2;
-            sel[page] = base_clamp(prev + (up ? -1 : 1) * (step > 0 ? step : 1), 0, n - 1);
-            if (sel[page] != prev) dirty = 1;
         }
     } else if (key == 'l') {
         show_log = !show_log;
         dirty = 1;
     } else if (key > 0) {
-        const struct ui_command *cmd = ui_command_match(&page_commands[page], key, 0, 0);
-        if (cmd) {
-            int cid = cmd->id;
+        int cid = key;
+        int command = page == UPDATES && (cid == 'u' || cid == 'R');
+        for (size_t i = 0; i < sizeof page_buttons[0] / sizeof *page_buttons[0]; i++)
+            command |= page_buttons[page][i].id == cid;
+        if (command) {
             char text[512] = "", label[160];
             dirty = 1;
-            if (page == UPDATES) {
+            if (cid == '/') {
+                static struct search_hit hits[64];
+                static char items[64][320];
+                int app_search = page == CONTAINERS;
+                const char *query_label = app_search ? _("Search container recipes, repositories and the AUR:")
+                                                     : _("Search repositories and the AUR:");
+                if (!prompt(query_label, text, app_search ? 128 : sizeof text) || !text[0]) goto done;
+                if (!valid_packages(text, 8)) {
+                    say_notice(1, "%s", _("Search terms: letters, digits and @ . _ + -."));
+                    goto done;
+                }
+                say_notice(0, _("Searching recipes, repositories and the AUR for %s..."), text);
+                draw();
+                char query[sizeof text], *argv[11] = { PKG, "search" }, *w[8], *out = NULL, *save = NULL;
+                base_copy_z(query, sizeof query, text);
+                int argc = 2;
+                for (char *tok = strtok_r(query, " ", &save); tok && argc < 10; tok = strtok_r(NULL, " ", &save))
+                    argv[argc++] = tok;
+                int rc = run_capture_env(argv, APPS_CATALOG, &out), n = 0;
+                if (rc == 0) {
+                    for (char *cur = out; cur && *cur && n < 64;) {
+                        int k = base_tsv_next(&cur, w, 8);
+                        if (k < 3 || !w[0][0]) continue;
+                        struct search_hit *h = &hits[n];
+                        base_copy_z(h->name, sizeof h->name, w[0]);
+                        base_copy_z(h->kind, sizeof h->kind, w[1]);
+                        base_copy_z(h->package, sizeof h->package, w[2]);
+                        base_copy_z(h->extras, sizeof h->extras, k > 3 ? w[3] : "");
+                        base_copy_z(h->command, sizeof h->command, k > 4 ? w[4] : "");
+                        base_copy_z(h->arguments, sizeof h->arguments, k > 5 ? w[5] : "");
+                        h->network = k <= 6 || strcmp(w[6], "0") != 0;
+                        snprintf(items[n++], sizeof items[0], "[%-6.6s] %-22.22s %.260s",
+                                 h->kind, h->name, k > 7 ? w[7] : h->package);
+                    }
+                }
+                free(out);
+                if (rc != 0) say_notice(1, "%s", _("Search failed (could not query package catalog)."));
+                else if (!n) say_notice(1, _("Nothing matched %s."), text);
+                if (rc != 0 || !n) goto done;
+                say_notice(0, "%s", "");
+                char title[240];
+                /* TRANSLATORS: Enter is the Enter key; keep it. */
+                snprintf(title, sizeof title, _("Search results for \"%s\" (Enter: choose)"), text);
+                int at = choose(title, items, n);
+                if (at < 0) goto done;
+                if (!app_search) {
+                    if (hits[at].package[0]) {
+                        snprintf(label, sizeof label, _("add %s to the host"), hits[at].package);
+                        submit_job(label, "pkg-install", (char *[]){ hits[at].package, NULL }, 0);
+                    }
+                } else {
+                    struct form seed = { .is_new = 1, .changed = 1, .button = B_BUILD };
+                    snprintf(seed.name, sizeof seed.name, "%s", hits[at].name);
+                    for (char *ch = seed.name; *ch; ch++)
+                        if (!isalnum((unsigned char)*ch) && *ch != '_' && *ch != '-' && *ch != '.') *ch = '-';
+                    int ok = 1;
+                    if (strcmp(hits[at].kind, "recipe") == 0) {
+                        snprintf(seed.preset.path, sizeof seed.preset.path, "%s/%.63s.conf", APPS_CATALOG, hits[at].name);
+                        const char *base = strrchr(seed.preset.path, '/');
+                        base = base ? base + 1 : seed.preset.path;
+                        size_t len = strlen(base);
+                        snprintf(seed.preset.name, sizeof seed.preset.name, "%.*s", (int)(len > 5 ? len - 5 : len), base);
+                        if (form_load_conf(seed.preset.path, &seed) < 0) {
+                            say_notice(1, _("Cannot read %s; nothing saved or installed."), seed.preset.path);
+                            ok = 0;
+                        }
+                    } else {
+                        snprintf(seed.config.package, sizeof seed.config.package, "%s", hits[at].package);
+                        snprintf(seed.config.extras, sizeof seed.config.extras, "%s", hits[at].extras);
+                        snprintf(seed.config.command, sizeof seed.config.command, "%s", hits[at].command);
+                        snprintf(seed.arguments, sizeof seed.arguments, "%s", hits[at].arguments);
+                        seed.config.network = hits[at].network;
+                    }
+                    if (ok) edit_container_with(NULL, &seed);
+                }
+            } else if (page == UPDATES) {
                 if (cid == 'c') {
-                    start_job(_("check for updates"), (char *[]){ PKG, "plan", NULL });
+                    submit_job(_("check for updates"), "pkg-plan", (char *[]){ NULL }, 0);
                 } else if (cid == ' ' && sel[UPDATES] < ntargets) {
                     targets[sel[UPDATES]].marked = !targets[sel[UPDATES]].marked;
                 } else if (cid == '\n' && sel[UPDATES] < ntargets) {
                     show_log = 0; /* its details, not the output */
                 } else if (cid == 'a') {
-                    char *argv[MAX_TARGETS + 3] = { PKG, "apply" };
+                    char *argv[MAX_TARGETS + 1];
                     size_t qlen = (size_t)snprintf(text, sizeof text, "%s", _("Apply:"));
-                    int argc = 2;
+                    int argc = 0;
                     for (int i = 0; i < ntargets; i++) {
                         if (!targets[i].marked) continue;
                         argv[argc++] = targets[i].name;
                         if (qlen < sizeof text) qlen += (size_t)snprintf(text + qlen, sizeof text - qlen, " %s", targets[i].name);
                     }
                     argv[argc] = NULL;
-                    if (argc == 2) say_notice(1, "%s", _("Nothing is marked (Space marks)."));
-                    else if (yes(text)) start_job(text, argv);
+                    if (!argc) say_notice(1, "%s", _("Nothing is marked (Space marks)."));
+                    else if (yes(text)) submit_job(text, "pkg-apply", argv, 0);
                 } else if (cid == 'u' && yes(_("Update LOCachy source and updater now (without host packages)?"))) {
-                    start_job(_("update LOCachy source"), (char *[]){ PKG, "source-update", NULL });
+                    submit_job(_("update LOCachy source"), "locachy-source", (char *[]){ NULL }, 0);
                 } else if (cid == 'R') {
                     if (!base_power_ready()) {
                         /* TRANSLATORS: Home and SSH reach process 1; a window of this program cannot. */
@@ -2686,33 +2519,7 @@ static int pkg_dispatch_key(int key, int mods)
                     }
                 }
             } else if (page == CONTAINERS) {
-                if (cid == '/') {
-                    static struct search_hit hits[64];
-                    static char items[64][320];
-                    char query[128];
-                    int at = run_search(_("Search container recipes, repositories and the AUR:"), hits, items, 64, query, sizeof query);
-                    if (at >= 0) {
-                        struct form seed = { .is_new = 1, .changed = 1, .button = B_BUILD };
-                        snprintf(seed.name, sizeof seed.name, "%s", hits[at].name);
-                        for (char *ch = seed.name; *ch; ch++)
-                            if (!isalnum((unsigned char)*ch) && *ch != '_' && *ch != '-' && *ch != '.') *ch = '-';
-                        int ok = 1;
-                        if (strcmp(hits[at].kind, "recipe") == 0) {
-                            snprintf(seed.preset, sizeof seed.preset, "%s/%.63s.conf", APPS_CATALOG, hits[at].name);
-                            if (form_load_conf(seed.preset, &seed) < 0) {
-                                say_notice(1, _("Cannot read %s; nothing saved or installed."), seed.preset);
-                                ok = 0;
-                            }
-                        } else {
-                            snprintf(seed.package, sizeof seed.package, "%s", hits[at].package);
-                            snprintf(seed.extras, sizeof seed.extras, "%s", hits[at].extras);
-                            snprintf(seed.command, sizeof seed.command, "%s", hits[at].command);
-                            snprintf(seed.arguments, sizeof seed.arguments, "%s", hits[at].arguments);
-                            seed.network = hits[at].network;
-                        }
-                        if (ok) edit_container_with(NULL, &seed);
-                    }
-                } else if (cid == 'n') {
+                if (cid == 'n') {
                     edit_container_with(NULL, NULL);
                 } else if (sel[CONTAINERS] < nconts) {
                     struct container *c = &conts[sel[CONTAINERS]];
@@ -2726,10 +2533,9 @@ static int pkg_dispatch_key(int key, int mods)
                         say_notice(1, _("%s is %s: stop it (home) first."), c->name, base_app_state_label(c->state));
                     } else if (cid == 'b' || cid == 'r') {
                         if (cid == 'b' || yes(_("Roll back to its previous build?"))) {
-                            char *argv[] = { APP, cid == 'b' ? "build" : "rollback", c->name, NULL };
                             snprintf(label, sizeof label, cid == 'b' ? c->conf.host ? _("install %s on the host") : _("build %s")
                                                                      : _("roll back %s"), c->name);
-                            start_job(label, argv);
+                            submit_job(label, cid == 'b' ? "app-build" : "app-rollback", (char *[]){ c->name, NULL }, 0);
                         }
                     } else if (cid == K_DEL) {
                         snprintf(text, sizeof text, c->conf.host ? _("Remove %s from home? Host packages and your files will be kept.")
@@ -2740,99 +2546,84 @@ static int pkg_dispatch_key(int key, int mods)
                                 snprintf(text, sizeof text, _("Its home too (%s/%s/data: its settings, its files)?"), STATE, c->name);
                                 data = yes(text);
                             }
-                            char *argv[] = { APP, "remove", c->name, data ? "--data" : NULL, NULL };
                             snprintf(label, sizeof label, data ? _("remove %s and its home") : _("remove %s"), c->name);
-                            start_job(label, argv);
+                            submit_job(label, "app-remove", (char *[]){ c->name, data ? "--data" : NULL, NULL }, 0);
                         }
                     }
-                }
-            } else if (cid == '/') {
-                static struct search_hit hits[64];
-                static char items[64][320];
-                int at = run_search(_("Search repositories and the AUR:"), hits, items, 64, text, sizeof text);
-                if (at >= 0 && hits[at].package[0]) {
-                    char *argv[] = { PKG, "install", hits[at].package, NULL };
-                    snprintf(label, sizeof label, _("add %s to the host"), hits[at].package);
-                    start_job(label, argv);
                 }
             } else if (cid == 'i') {
                 if (prompt(_("Packages to add, separated by spaces (repositories or the AUR):"), text, sizeof text) && text[0]) {
                     if (!valid_packages(text, 32)) {
                         say_notice(1, "%s", _("Package names: letters, digits and @ . _ + -, at most 32."));
                     } else {
-                        char *argv[32 + 3] = { PKG, "install" }, *save = NULL;
-                        int argc = 2;
+                        char *argv[33], *save = NULL;
+                        int argc = 0;
                         snprintf(label, sizeof label, _("add %s to the host"), text);
                         for (char *w = strtok_r(text, " ", &save); w; w = strtok_r(NULL, " ", &save)) argv[argc++] = w;
                         argv[argc] = NULL;
-                        if (argc > 2) start_job(label, argv);
+                        if (argc) submit_job(label, "pkg-install", argv, 0);
                     }
                 }
             } else if (cid == K_DEL && sel[HOST] < nleaves) {
                 char *name = leaves[sel[HOST]];
                 snprintf(text, sizeof text, _("Remove %s from the host (and what only it needs)?"), name);
                 if (yes(text)) {
-                    char *argv[] = { PKG, "remove", name, NULL };
                     snprintf(label, sizeof label, _("remove %s from the host"), name);
-                    start_job(label, argv);
+                    submit_job(label, "pkg-remove", (char *[]){ name, NULL }, 0);
                 }
             } else if (cid == 's' && yes(_("Install what the manifest names and remove what it does not?"))) {
-                start_job(_("bring the host to its manifest"), (char *[]){ PKG, "sync", NULL });
+                submit_job(_("bring the host to its manifest"), "pkg-sync", (char *[]){ NULL }, 0);
             }
         }
     }
+done:
     return quit_asked ? UI_APP_QUIT : dirty ? UI_APP_REDRAW : UI_APP_CONT;
 }
 
 static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
                          const struct ui_pointer *ptr, void *arg)
 {
-    (void)app; (void)arg;
+    (void)arg;
     switch (ev) {
     case UI_APP_EV_SHOWN:
-        check_job(1, 0);
         load_all();
         if (nwanted) {
             for (int i = 0; i < nwanted; i++) key_source(wanted[i].name, wanted[i].origin, sizeof wanted[i].origin);
             wanted_keys_refresh();
         }
-        sync_main_app();
         return UI_APP_REDRAW;
     case UI_APP_EV_TAB:
     case UI_APP_EV_SELECT:
         textsel_clear();
-        if (ev == UI_APP_EV_TAB) page = index;
+        pane_all = 0;
+        if (ev == UI_APP_EV_TAB) { page = index; app->list_top = 0; }
         else sel[page] = index;
-        sync_main_app();
         return UI_APP_REDRAW;
     case UI_APP_EV_ACTIVATE:
-        textsel_clear();
-        sel[page] = index;
-        return pkg_dispatch_key('\n', 0);
+        if (key == K_POINTER || !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR))) {
+            textsel_clear();
+            pane_all = 0;
+            sel[page] = index;
+            return pkg_dispatch_key('\n', 0);
+        }
+        return UI_APP_CONT;
     case UI_APP_EV_CANCEL: {
-        int had = textsel_active();
+        int had = textsel_active() || pane_all;
         textsel_clear();
+        pane_all = 0;
         return had ? UI_APP_REDRAW : UI_APP_CONT;
     }
     case UI_APP_EV_POINTER: {
         if (!ptr || !ptr->event) return UI_APP_CONT;
         const struct pointer_event *e = ptr->event;
-        int n = list_len();
+        int n = *page_counts[page];
         if (e->cancelled) return textsel_pointer(e, 0) != TEXTSEL_NONE ? UI_APP_REDRAW : UI_APP_CONT;
         if (e->wheel) {
             int in_pane = ptr->hit == UI_APP_HIT_PANE ||
                           (ptr->hit >= HIT_PROV_BASE && ptr->hit < HIT_PROV_BASE + pending_prov.count);
-            if (in_pane && page == CONTAINERS && !job && !show_log) {
-                details_from -= 3 * e->wheel;
-                return UI_APP_REDRAW;
-            }
-            if (in_pane) {
-                if (!log_visible_rows || !log_max_scroll) return UI_APP_CONT;
-                scroll_log(3 * e->wheel);
-                return UI_APP_REDRAW;
-            }
-            sel[page] = base_clamp(sel[page] - e->wheel, 0, n > 0 ? n - 1 : 0);
-            sync_main_app();
+            if (!in_pane) sel[page] = base_clamp(sel[page] - e->wheel, 0, n > 0 ? n - 1 : 0);
+            else if (job || show_log) log_from = base_clamp(log_from + 3 * e->wheel, 0, log_max_scroll);
+            else if (page == CONTAINERS) details_from -= 3 * e->wheel;
             return UI_APP_REDRAW;
         }
         if (e->button == BTN_LEFT && e->pressed && !job &&
@@ -2841,11 +2632,17 @@ static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, in
             pane_all = 0;
             return choose_providers(ptr->hit - HIT_PROV_BASE);
         }
-        if (textsel_pointer_copy(e, ptr->hit == UI_APP_HIT_PANE || e->row == screen_rows() - 1,
-                                 copy_notice, NULL) != TEXTSEL_NONE) return UI_APP_REDRAW;
+        struct ui_notice copy_feedback = {0};
+        if (textsel_pointer_copy(e, ptr->hit == UI_APP_HIT_PANE || e->row == app->layout.footer.row,
+                                 textsel_copy_notice, &copy_feedback) != TEXTSEL_NONE) {
+            if (copy_feedback.text[0]) pkg_notice = copy_feedback;
+            return UI_APP_REDRAW;
+        }
         if (e->button == BTN_LEFT && e->pressed && ptr->hit >= HIT_KEY) {
             int k = ptr->hit - HIT_KEY;
-            return pkg_dispatch_key(k & 0xFFFF, k >> 16);
+            if (k == K_F1 || k == ('q' & 0x1F))
+                return ui_app_step(app, k, k == K_F1 ? 0 : KEYS_CTRL);
+            return pkg_dispatch_key(k, 0);
         }
         return UI_APP_CONT;
     }
@@ -2859,24 +2656,20 @@ static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, in
 static int pkg_tick(struct ui_app *app, void *arg)
 {
     (void)arg;
-    if (quit_asked) return UI_APP_EXIT;
+    if (quit_asked) return UI_APP_QUIT;
     if (prov_auto_open && !job && show_log && pending_prov.count &&
         aur_prov_unresolved(&pending_prov) > 0) {
-        draw();
         int r = choose_providers(-1);
-        if (r == UI_APP_QUIT || quit_asked) return UI_APP_EXIT;
+        if (r == UI_APP_QUIT || quit_asked) return UI_APP_QUIT;
         app->dirty = 1;
     }
-    if (app->dirty || app->layout.cols != screen_cols() || app->layout.rows != screen_rows()) draw();
     return UI_APP_CONT;
 }
 
 static int pkg_wake(struct ui_app *app, enum ui_wake_reason why, const struct pollfd *fds, size_t n, void *arg)
 {
     (void)app; (void)why; (void)fds; (void)n; (void)arg;
-    int changed = check_job(1, 0);
-    if ((job || show_log) && refresh_log()) changed = 1;
-    return changed ? UI_APP_REDRAW : UI_APP_CONT;
+    return check_job(1, 0) ? UI_APP_REDRAW : UI_APP_CONT;
 }
 
 static int pkg_input(struct ui_app *app, const struct ui_input *in, void *arg)
@@ -2884,17 +2677,25 @@ static int pkg_input(struct ui_app *app, const struct ui_input *in, void *arg)
     (void)arg;
     int changed = check_job(in->key == K_SHOWN, 0);
     const struct pointer_event *e = in->pointer.event;
-    if (e && !e->wheel && (e->cancelled || in->pointer.hit == UI_APP_HIT_PANE ||
-                           e->row == screen_rows() - 1 || textsel_active())) {
-        int r = pkg_app_event(app, UI_APP_EV_POINTER, in->pointer.hit, in->key,
-                              in->mods, &in->pointer, NULL);
-        return r == UI_APP_CONT ? changed ? UI_APP_REDRAW : UI_APP_TAKEN : r;
-    }
-    if (in->action == ACT_NEXT_FIELD || in->action == ACT_PREV_FIELD) {
-        int r = pkg_dispatch_key(in->key, in->mods);
-        return r == UI_APP_CONT ? changed ? UI_APP_REDRAW : UI_APP_TAKEN : r;
-    }
     if (changed || in->key == K_REPAINT) app->dirty = 1;
+    int hit = in->pointer.hit;
+    int in_pane = hit == UI_APP_HIT_PANE || (hit >= HIT_PROV_BASE && hit < HIT_PROV_BASE + pending_prov.count);
+    int pointer = e && (e->wheel || e->cancelled || in_pane || e->row == app->layout.footer.row || textsel_active());
+    int page_scrolls_pane = (in->key == K_PGUP || in->key == K_PGDN) &&
+                            (job || show_log || (page == CONTAINERS && details_total > details_rows));
+    if (in->action == ACT_NEXT_TAB || in->action == ACT_PREV_TAB)
+        return changed ? UI_APP_REDRAW : UI_APP_TAKEN;
+    if (pointer || page_scrolls_pane || in->action == ACT_NEXT_FIELD || in->action == ACT_PREV_FIELD) {
+        int r = pointer ? pkg_app_event(app, UI_APP_EV_POINTER, hit, in->key, in->mods, &in->pointer, NULL)
+                        : pkg_dispatch_key(in->key, in->mods);
+        return r != UI_APP_CONT ? r : changed ? UI_APP_REDRAW : UI_APP_TAKEN;
+    }
+    if ((in->key == K_UP || in->key == K_DOWN || in->key == K_BOL || in->key == K_EOL ||
+         in->key == K_PGUP || in->key == K_PGDN) && (textsel_active() || pane_all)) {
+        textsel_clear();
+        pane_all = 0;
+        app->dirty = 1;
+    }
     return UI_APP_PASS;
 }
 

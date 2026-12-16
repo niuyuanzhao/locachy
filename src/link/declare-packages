@@ -17,7 +17,6 @@ the user removes later stays removed (RECORD has it). Without RECORD, the
 definitions of published commit 08d2a66 (link/declared-packages-baseline.json)
 stand for it, so a kernel the user swapped out is not declared again. Nothing is
 installed here: an update's host step installs what is declared."""
-import json
 import os
 from pathlib import Path
 import stat
@@ -58,6 +57,43 @@ def fontconfig_has(lang):
         return False
 
 
+def _declare_additions(text, current, known, langs, cfg, groups):
+    """The manifest text with what the definitions add, None when nothing;
+    run under packages.lock on the text as it is then."""
+    groups.clear()
+    if text is None:
+        return None
+    declared = set(cfg.manifest_names(text))
+
+    # Evaluate in declaration order: admitting a base package can enable
+    # its module, which in turn can admit requirements below.
+    selections = [("base", current["base"], known.get("base", ()), None)]
+    selections += [(f"module {name}", packages, known.get("modules", {}).get(name, ()), packages[0])
+                   for name, packages in current["modules"].items() if packages]
+    for where, wanted, before, anchor in selections:
+        if anchor is None or anchor in declared:
+            if new := [pkg for pkg in wanted if pkg not in before and pkg not in declared]:
+                groups.append((where, new))
+                declared.update(new)
+    for name, required in current["requires"].items():
+        packages = current["modules"].get(name, [])
+        if not packages or packages[0] not in declared:
+            continue
+        before = set(known.get("requires", {}).get(name, []))
+        for other in required:
+            wanted = current["modules"].get(other, [])
+            if other in before or not wanted or wanted[0] in declared or (other in langs and fontconfig_has(langs[other])):
+                continue
+            if new := [pkg for pkg in wanted if pkg not in declared]:
+                groups.append((f"module {other} (required by {name})", new))
+                declared.update(new)
+    if groups:
+        head = text + ("\n" if text and not text.endswith("\n") else "")
+        return head + "".join(f"\n# Added by a LOCachy update: {where}\n" + "\n".join(packages) + "\n"
+                              for where, packages in groups)
+    return None
+
+
 def declare(source, manifest=MANIFEST, record=RECORD):
     """The (where, packages) groups appended to manifest."""
     manifest, record = Path(manifest), Path(record)
@@ -67,54 +103,16 @@ def declare(source, manifest=MANIFEST, record=RECORD):
         raise ValueError("package manifest must be a regular file")
     from locachy_upstream import module_definitions
     modules = module_definitions(source)
-    current = definitions(source, modules)
-    known = json.loads((record if record.exists() else Path(source) / BASELINE).read_text(encoding="utf-8"))
+    current, cfg = definitions(source, modules), config()
+    missing = object()
+    previous = cfg.read_json(record, missing)
+    known = cfg.read_json(Path(source) / BASELINE, cfg.RAISE_IF_MISSING) if previous is missing else previous
     langs = {name: entry["fontconfig_lang"] for name, entry in modules.items() if entry.get("fontconfig_lang")}
     groups = []
-
-    def additions(text):
-        """The manifest text with what the definitions add, None when nothing;
-        run under packages.lock on the text as it is then."""
-        groups.clear()
-        if text is None:
-            return None
-        declared = set(config().manifest_names(text))
-
-        def add(where, wanted, before):
-            new = [p for p in wanted if p not in before and p not in declared]
-            if new:
-                groups.append((where, new))
-                declared.update(new)
-
-        add("base", current["base"], set(known.get("base", [])))
-        for name, packages in current["modules"].items():
-            if packages and packages[0] in declared:
-                add("module " + name, packages, set(known.get("modules", {}).get(name, [])))
-        for name, required in current["requires"].items():
-            packages = current["modules"].get(name, [])
-            if not packages or packages[0] not in declared:
-                continue
-            before = set(known.get("requires", {}).get(name, []))
-            for other in required:
-                wanted = current["modules"].get(other, [])
-                if other in before or not wanted or wanted[0] in declared:
-                    continue
-                if other in langs and fontconfig_has(langs[other]):
-                    continue
-                add(f"module {other} (required by {name})", wanted, set())
-        if not groups:
-            return None
-        if text and not text.endswith("\n"):
-            text += "\n"
-        for where, packages in groups:
-            text += f"\n# Added by a LOCachy update: {where}\n" + "".join(p + "\n" for p in packages)
-        return text
-
-    config().update_package_manifest(manifest.absolute(), transform=additions)
-    if not record.exists() or json.loads(record.read_text(encoding="utf-8")) != current:
-        record.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        config().atomic_write_bytes(record.absolute(),
-                                    (json.dumps(current, indent=1, sort_keys=True) + "\n").encode(), 0o644)
+    cfg.update_package_manifest(manifest.absolute(),
+                                transform=lambda text: _declare_additions(text, current, known, langs, cfg, groups))
+    if previous != current:
+        cfg.write_json_atomic(record, current, indent=1, locked=False)
     return groups
 
 

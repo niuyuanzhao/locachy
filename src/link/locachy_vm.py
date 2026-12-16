@@ -6,7 +6,7 @@ subcommands by shell launchers (locachy-app).
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import fnmatch
 import gettext
 import json
@@ -68,8 +68,7 @@ def _qemu_help_lines(flag: str, qemu_bin: Optional[str] = None) -> list[str]:
     key = (bin_path, flag)
     if key not in _QEMU_HELP_CACHE:
         try:
-            res = subprocess.run([bin_path, flag, "help"], stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, timeout=30, check=False)
+            res = locachy_sys.capture_command([bin_path, flag, "help"], merge=True, text=True, timeout=30, check=False)
             _QEMU_HELP_CACHE[key] = res.stdout.splitlines()
         except (OSError, subprocess.SubprocessError):
             _QEMU_HELP_CACHE[key] = []
@@ -150,8 +149,8 @@ def find_ovmf_pair(
             rank = (0 if (has_secboot and has_enrolled) else (1 if has_secboot else 2)) if secure_boot else 0
             candidates.append((rank, name, code_path, vars_path))
         if candidates:
-            candidates.sort(key=lambda item: (item[0], item[1]))
-            return candidates[0][2], candidates[0][3]
+            _, _, code, vars_tpl = min(candidates)
+            return code, vars_tpl
     if code_candidates is None:
         code_candidates = (OVMF_CODE_CANDIDATES if secure_boot
                            else tuple(p for p in OVMF_CODE_CANDIDATES if "secboot" not in os.path.basename(p)))
@@ -163,16 +162,13 @@ def ensure_ovmf_vars(state_dir: PathLike, template: PathLike,
     """Copy OVMF VARS once without overwriting a concurrently created file."""
     dest = Path(state_dir) / filename
     try:
-        if stat.S_ISREG(dest.lstat().st_mode):
-            return dest
+        dest.lstat()
     except FileNotFoundError:
-        try:
+        with suppress(FileExistsError):
             config.atomic_write_bytes(dest, Path(template).read_bytes(), mode, exclusive=True)
-            return dest
-        except FileExistsError:
-            if stat.S_ISREG(dest.lstat().st_mode):
-                return dest
-    raise ValueError(_("OVMF variables are not a regular file: {path}").format(path=dest))
+    if not stat.S_ISREG(dest.lstat().st_mode):
+        raise ValueError(_("OVMF variables are not a regular file: {path}").format(path=dest))
+    return dest
 
 
 def validate_sock_path(path: PathLike, label: str = "socket") -> str:
@@ -185,34 +181,25 @@ def validate_sock_path(path: PathLike, label: str = "socket") -> str:
 
 def qmp_command(sock_path: PathLike, command: str, arguments: Optional[dict] = None, timeout: float = 5.0):
     """Send one QMP command (greeting -> qmp_capabilities -> command) and return its 'return' value."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s, s.makefile("rb") as stream:
         s.settimeout(float(timeout))
         s.connect(os.fspath(sock_path))
-        buf = b""
-
-        def next_msg():
-            nonlocal buf
-            while b"\n" not in buf:
-                chunk = s.recv(4096)
-                if not chunk:
-                    raise RuntimeError("QMP closed the connection")
-                buf += chunk
-            line, buf = buf.split(b"\n", 1)
-            return json.loads(line.decode("utf-8"))
-
-        if "QMP" not in next_msg():
+        greeting = stream.readline()
+        if not greeting:
+            raise RuntimeError("QMP closed the connection")
+        if "QMP" not in json.loads(greeting):
             raise RuntimeError("unexpected QMP greeting")
-        req: dict = {"execute": command, **({"arguments": arguments} if arguments is not None else {})}
-        for payload, what in ((b'{"execute":"qmp_capabilities"}\n', "capabilities"),
-                              ((json.dumps(req) + "\n").encode("utf-8"), command)):
-            s.sendall(payload)
-            while True:
-                msg = next_msg()
+        req = {"execute": command, **({"arguments": arguments} if arguments is not None else {})}
+        for request, failure in (({"execute": "qmp_capabilities"}, "capabilities rejected"), (req, f"{command} failed")):
+            s.sendall((json.dumps(request) + "\n").encode("utf-8"))
+            for line in stream:
+                msg = json.loads(line)
                 if "return" in msg:
                     break
                 if "error" in msg:
-                    raise RuntimeError(f"QMP capabilities rejected: {msg['error']}" if what == "capabilities"
-                                       else f"QMP {command} failed: {msg['error']}")
+                    raise RuntimeError(f"QMP {failure}: {msg['error']}")
+            else:
+                raise RuntimeError("QMP closed the connection")
         return msg["return"]
 
 
@@ -255,8 +242,8 @@ def qmp_shutdown(
         time.sleep(0.2)
     if not sock.exists():
         return
+    quit_err: Optional[Exception] = None
     if quit_after:
-        quit_err: Optional[Exception] = None
         try:
             qmp_command(sock, "quit", timeout=timeout)
         except (OSError, RuntimeError, ValueError) as exc:
@@ -264,13 +251,12 @@ def qmp_shutdown(
         quit_deadline = time.monotonic() + min(float(timeout), 5.0)
         while listening() and time.monotonic() < quit_deadline:
             time.sleep(0.1)
-        if not listening():
-            return
-        if quit_err is not None:
-            raise RuntimeError(f"QMP quit failed on {sock}: {quit_err}") from None
-        raise RuntimeError(f"QEMU did not exit after QMP quit ({sock} is still active)")
-    if listening():
-        raise RuntimeError(f"QEMU did not exit within {wait_s}s after QMP system_powerdown ({sock} is still active)")
+    if not listening():
+        return
+    if quit_err is not None:
+        raise RuntimeError(f"QMP quit failed on {sock}: {quit_err}") from None
+    reason = "after QMP quit" if quit_after else f"within {wait_s}s after QMP system_powerdown"
+    raise RuntimeError(f"QEMU did not exit {reason} ({sock} is still active)")
 
 
 def find_virtiofsd(*, missing_msg: Optional[str] = None) -> str:
@@ -385,10 +371,8 @@ def stop_processes(
             elif isinstance(item, int) and item > 0:
                 pids.append(item)
     for target in (*procs, *pids):
-        try:
+        with suppress(OSError):
             target.terminate() if isinstance(target, subprocess.Popen) else os.kill(target, signal.SIGTERM)
-        except OSError:
-            pass
     deadline = time.monotonic() + max(0.0, float(grace))
     for proc in procs:
         try:
@@ -404,16 +388,12 @@ def stop_processes(
         time.sleep(0.05)
         live = [pid for pid in live if not _pid_gone(pid)]
     for pid in live:
-        try:
+        with suppress(OSError):
             os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
     for sp in ((pidfile,) if pidfile is not None else ()) + tuple(unlink):
         if sp is not None:
-            try:
+            with suppress(OSError):
                 Path(os.fspath(sp)).unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def virtiofs_endpoints(shares: Sequence[dict], run_dir: PathLike, prefix: str) -> list[tuple[str, str]]:
@@ -436,10 +416,8 @@ class VMSession:
         if self.qemu is None:
             self.pending_signal = signum
         elif self.qemu.poll() is None:
-            try:
+            with suppress(OSError):
                 self.qemu.send_signal(signal.SIGTERM)
-            except OSError:
-                pass
 
     def checkpoint(self):
         if self.pending_signal is not None:
@@ -492,18 +470,14 @@ def run_vm_session(argv, *, shares=(), share_sockets=(), run_fd=None, prefix=(),
                         if checkpoint is not None:
                             checkpoint()
                         sock_path = Path(validate_sock_path(raw_sock, "virtiofs socket"))
-                        try:
+                        with suppress(FileNotFoundError):
                             os.unlink(sock_path.name, dir_fd=run_fd)
-                        except FileNotFoundError:
-                            pass
                         vfs_cmd = virtiofsd_argv(share["host"], sock_path, binary=vfs_bin,
                                                  readonly=share.get("mode") == "ro", sandbox=sandbox)
                         log = f"virtiofsd-{idx}.log"
                         try:
-                            try:
+                            with suppress(FileNotFoundError):
                                 os.unlink(log, dir_fd=run_fd)
-                            except FileNotFoundError:
-                                pass
                             log_fd = os.open(log, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                                              0o644, dir_fd=run_fd)
                         except OSError as exc:
@@ -521,29 +495,26 @@ def run_vm_session(argv, *, shares=(), share_sockets=(), run_fd=None, prefix=(),
                 cmd = argv() if callable(argv) else argv
                 if checkpoint is not None:
                     checkpoint()
-                if tpm is not None:
-                    state_dir, tpm_socket = tpm
-                    Path(state_dir).mkdir(mode=0o700, exist_ok=True)
-                    tpm_socket = Path(validate_sock_path(tpm_socket, "swtpm socket"))
-                    tpm_socket.unlink(missing_ok=True)
-                    sockets.append(tpm_socket)
-                    proc = subprocess.Popen([*prefix, *swtpm_argv(state_dir, tpm_socket, binary=tpm_binary)],
-                                            stdin=subprocess.DEVNULL, start_new_session=detach)
-                    helpers.append(proc)
-                    wait_socket(tpm_socket, proc=proc, timeout=tpm_timeout,
-                                require_socket_mode=tpm_require_socket_mode,
-                                label="swtpm", checkpoint=checkpoint)
-                if passt is not None:
+                for label, spec, binary, timeout, require_socket in (
+                    ("swtpm", tpm, tpm_binary, tpm_timeout, tpm_require_socket_mode),
+                    ("passt", passt, passt_binary, passt_timeout, True),
+                ):
+                    if spec is None:
+                        continue
                     if checkpoint is not None:
                         checkpoint()
-                    passt_socket = Path(validate_sock_path(passt, "passt socket"))
-                    passt_socket.unlink(missing_ok=True)
-                    sockets.append(passt_socket)
-                    proc = subprocess.Popen([*prefix, *passt_argv(passt_socket, binary=passt_binary)],
-                                            stdin=subprocess.DEVNULL, start_new_session=detach)
+                    if label == "swtpm":
+                        state_dir, spec = spec
+                        Path(state_dir).mkdir(mode=0o700, exist_ok=True)
+                    sock = Path(validate_sock_path(spec, f"{label} socket"))
+                    sock.unlink(missing_ok=True)
+                    sockets.append(sock)
+                    helper = (swtpm_argv(state_dir, sock, binary=binary) if label == "swtpm"
+                              else passt_argv(sock, binary=binary))
+                    proc = subprocess.Popen([*prefix, *helper], stdin=subprocess.DEVNULL, start_new_session=detach)
                     helpers.append(proc)
-                    wait_socket(passt_socket, proc=proc, timeout=passt_timeout,
-                                require_socket_mode=True, label="passt", checkpoint=checkpoint)
+                    wait_socket(sock, proc=proc, timeout=timeout, require_socket_mode=require_socket,
+                                label=label, checkpoint=checkpoint)
             except (RuntimeError, ValueError) as exc:
                 if helper_error is not None:
                     raise helper_error(str(exc)) from exc
@@ -592,8 +563,8 @@ def detect_disk_format(path: PathLike, *, allowed: Sequence[str] = ("raw", "qcow
     qemu_img = shutil.which("qemu-img")
     if not qemu_img:
         raise RuntimeError("qemu-img is required")
-    res = subprocess.run([*prefix, qemu_img, "info", "--output=json", os.fspath(path)],
-                         capture_output=True, text=True, timeout=30, check=False)
+    res = locachy_sys.capture_command([*prefix, qemu_img, "info", "--output=json", os.fspath(path)],
+                                      text=True, timeout=30, check=False)
     try:
         if res.returncode != 0:
             raise ValueError
@@ -638,10 +609,8 @@ def create_qcow2_overlay(base_disk: PathLike, overlay: PathLike, *, dir_fd: Opti
         fmt = backing_format or detect_disk_format(base_disk, prefix=prefix)
         try:
             if replace:
-                try:
+                with suppress(FileNotFoundError):
                     os.unlink(out.name, dir_fd=dfd)
-                except FileNotFoundError:
-                    pass
             fd = os.open(out.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                          dir_fd=dfd)
         except OSError as exc:
@@ -650,17 +619,15 @@ def create_qcow2_overlay(base_disk: PathLike, overlay: PathLike, *, dir_fd: Opti
         try:
             if os.geteuid() == 0:
                 os.fchown(fd, os.fstat(dfd).st_uid, -1)
-            proc = subprocess.run([*prefix, qemu_img, "create", "-f", "qcow2", "-F", fmt, "-b", os.fspath(base_disk),
-                                   f"/proc/self/fd/{fd}"], pass_fds=(fd,), capture_output=True, text=True,
-                                  timeout=30, check=False)
+            proc = locachy_sys.capture_command([*prefix, qemu_img, "create", "-f", "qcow2", "-F", fmt, "-b", os.fspath(base_disk),
+                                                f"/proc/self/fd/{fd}"], pass_fds=(fd,), text=True, timeout=30, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"qemu-img overlay creation failed: {proc.stderr.strip()}")
         except BaseException:
-            try:  # the empty file is no overlay: removed while the name is still it, so a retry makes one
+            # Only remove the incomplete overlay while the name still refers to its inode.
+            with suppress(OSError):
                 if os.path.samestat(os.fstat(fd), os.stat(out.name, dir_fd=dfd, follow_symlinks=False)):
                     os.unlink(out.name, dir_fd=dfd)
-            except OSError:
-                pass
             raise
         finally:
             os.close(fd)
@@ -673,10 +640,9 @@ def create_qcow2_overlay(base_disk: PathLike, overlay: PathLike, *, dir_fd: Opti
 def disk_is_blank(path: PathLike, fmt: str) -> bool:
     """True when `qemu-img map` reports no non-zero data extents on path."""
     try:
-        out = subprocess.run(["qemu-img", "map", "--output=json", "-f", fmt, os.fspath(path)],
-                             check=True, capture_output=True, text=True, timeout=30).stdout
+        out = locachy_sys.capture_tool(["qemu-img", "map", "--output=json", "-f", fmt, os.fspath(path)], timeout=30).stdout
         data = [e for e in json.loads(out) if e.get("data") and not e.get("zero")]
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return False
     if not data:
         return True
@@ -749,30 +715,31 @@ def build_vm_argv(
     if share_sockets:
         argv += ["-object", f"memory-backend-memfd,id=mem,size={int(memory_mib)}M,share=on"]
 
-    if ovmf_code and ovmf_vars:
-        argv += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={ovmf_code}",
-                 "-drive", f"if=pflash,format=raw,unit=1,file={ovmf_vars}"]
-    elif uefi:
+    if uefi and not (ovmf_code and ovmf_vars):
         if not state_dir:
             raise ValueError("state_dir is required when uefi=True")
         code, vars_tpl = find_ovmf_pair(secure_boot=(os_kind == "windows"), qemu_bin=qemu_bin)
         if not code or not vars_tpl:
             raise RuntimeError('UEFI requested (vm_uefi="1") but OVMF firmware is not installed')
-        argv += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
-                 "-drive", f"if=pflash,format=raw,unit=1,file={ensure_ovmf_vars(state_dir, vars_tpl)}"]
+        ovmf_code, ovmf_vars = code, ensure_ovmf_vars(state_dir, vars_tpl)
+    if ovmf_code and ovmf_vars:
+        argv += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={ovmf_code}",
+                 "-drive", f"if=pflash,format=raw,unit=1,file={ovmf_vars}"]
 
     if sandbox:
         spawn_policy = "allow" if (net == "passt" and not passt_sock) else "deny"
         argv += ["-sandbox", f"on,obsolete=deny,elevateprivileges=deny,spawn={spawn_policy},resourcecontrol=deny"]
 
     drive = f"file={disk_path},format={disk_fmt},if=none,id={disk_drive_id},cache=none,aio={aio}" + (",discard=unmap" if discard_drive else "")
+    serial = f",serial={disk_serial}" if disk_bus != "sata" and disk_serial else ""
     if disk_bus == "virtio":
-        dev = f"virtio-blk-pci,drive={disk_drive_id},iothread={iothread_id}" + (",discard=on" if discard_device else "") + (f",serial={disk_serial}" if disk_serial else "")
-        argv += ["-object", f"iothread,id={iothread_id}", "-drive", drive, "-device", dev]
+        argv += ["-object", f"iothread,id={iothread_id}"]
+        dev = f"virtio-blk-pci,drive={disk_drive_id},iothread={iothread_id}" + (",discard=on" if discard_device else "")
     elif disk_bus == "nvme":
-        argv += ["-drive", drive, "-device", f"nvme,drive={disk_drive_id}" + (f",serial={disk_serial}" if disk_serial else "")]
+        dev = f"nvme,drive={disk_drive_id}"
     else:
-        argv += ["-drive", drive, "-device", f"ide-hd,drive={disk_drive_id},bus=ide.0"]
+        dev = f"ide-hd,drive={disk_drive_id},bus=ide.0"
+    argv += ["-drive", drive, "-device", dev + serial]
 
     if rng:
         argv += ["-object", "rng-builtin,id=rng0", "-device", "virtio-rng-pci,rng=rng0"]
@@ -799,16 +766,14 @@ def build_vm_argv(
 
     if vnc:
         argv += ["-display", "none", "-vnc", vnc]
-    elif display == "none":
-        argv += ["-display", "none"]
-    elif display in ("gtk", "sdl") and gpu in ("2d", "gl"):
-        gl_opt = f",gl={'on' if gpu == 'gl' else 'off'}" if display_gl else ""
-        argv += ["-display", f"{display}{gl_opt},window-close=off"]
-    elif display.startswith("gtk"):
-        argv += ["-display", qemu_gtk_display(display)]
-    elif display == "sdl" or display.startswith("sdl,"):
-        argv += ["-display", display if "window-close=" in display else f"{display},window-close=off"]
     else:
+        if display in ("gtk", "sdl") and gpu in ("2d", "gl"):
+            gl_opt = f",gl={'on' if gpu == 'gl' else 'off'}" if display_gl else ""
+            display = f"{display}{gl_opt},window-close=off"
+        elif display.startswith("gtk"):
+            display = qemu_gtk_display(display)
+        elif (display == "sdl" or display.startswith("sdl,")) and "window-close=" not in display:
+            display += ",window-close=off"
         argv += ["-display", display]
 
     if serial_stdio:
@@ -816,28 +781,22 @@ def build_vm_argv(
     if serial_sock:
         argv += ["-chardev", f"socket,id=ser0,path={validate_sock_path(serial_sock, 'serial socket')},server=on,wait=off",
                  "-serial", "chardev:ser0"]
-    if monitor_sock:
-        argv += ["-monitor", f"unix:{validate_sock_path(monitor_sock, 'monitor socket')},server=on,wait=off"]
-    if qmp_sock:
-        argv += ["-qmp", f"unix:{validate_sock_path(qmp_sock, 'QMP socket')},server=on,wait=off"]
+    for flag, sock, label in (("-monitor", monitor_sock, "monitor socket"), ("-qmp", qmp_sock, "QMP socket")):
+        if sock:
+            argv += [flag, f"unix:{validate_sock_path(sock, label)},server=on,wait=off"]
 
     nic_model = "e1000e" if nic == "e1000e" else "virtio-net-pci"
     if net == "none":
         argv += ["-nic", "none"]
-    elif net == "passt":
-        if passt_sock:
-            psock = validate_sock_path(passt_sock, "passt socket")
-            argv += ["-netdev", f"stream,id=net0,server=off,addr.type=unix,addr.path={psock}",
-                     "-device", f"{nic_model},netdev=net0"]
-        else:
-            argv += ["-netdev", "passt,id=net0", "-device", f"{nic_model},netdev=net0"]
-    elif ssh_port is not None and int(ssh_port) > 0:
-        port = int(ssh_port)
-        if port < 1024 or port > 65535:
+    elif net == "user" and ssh_port is not None and (port := int(ssh_port)) > 0:
+        if not 1024 <= port <= 65535:
             raise ValueError(f"invalid VM ssh_port: {port}")
         argv += ["-nic", f"user,model={nic_model},hostfwd=tcp:127.0.0.1:{port}-:22"]
-    elif rng:
-        argv += ["-netdev", "user,id=net0", "-device", f"{nic_model},netdev=net0"]
+    elif net == "passt" or rng:
+        backend = f"{net},id=net0"
+        if net == "passt" and passt_sock:
+            backend = f"stream,id=net0,server=off,addr.type=unix,addr.path={validate_sock_path(passt_sock, 'passt socket')}"
+        argv += ["-netdev", backend, "-device", f"{nic_model},netdev=net0"]
     else:
         argv += ["-nic", f"user,model={nic_model}"]
 
@@ -852,94 +811,59 @@ def build_vm_argv(
     return argv
 
 
-def _run_subcommand(args: argparse.Namespace) -> int:
-    """One CLI subcommand; NUL-separated argv for the *-argv ones (read by locachy-app)."""
-    out: Optional[list[str]] = None
-    if args.cmd == "qmp":
-        qmp_command(args.sock, args.command, timeout=args.timeout)
-    elif args.cmd == "qmp-shutdown":
-        qmp_shutdown(args.sock, wait_s=args.wait, quit_after=args.quit_after,
-                     powerdown_only=args.powerdown_only, timeout=args.timeout)
-    elif args.cmd == "helpers-stop":
-        if args.pid_file:
-            stop_processes(args.pid_file, grace=args.grace)
-        stop_processes(args.pids, grace=args.grace, unlink=args.unlink)
-    elif args.cmd == "ovmf-pair":
-        code, vars_tpl = find_ovmf_pair(secure_boot=args.secure_boot, qemu_bin=args.qemu_bin)
-        if not code or not vars_tpl:
-            raise RuntimeError("OVMF firmware is not installed")
-        sys.stdout.write(f"{code}\n{ensure_ovmf_vars(args.state_dir, vars_tpl)}\n")
-    elif args.cmd == "find-virtiofsd":
-        sys.stdout.write(find_virtiofsd() + "\n")
-    elif args.cmd == "virtiofsd-argv":
-        out = virtiofsd_argv(args.host_dir, args.sock, readonly=args.readonly)
-    elif args.cmd == "swtpm-argv":
-        out = swtpm_argv(args.state_dir, args.sock)
-    elif args.cmd == "wait-socket":
-        wait_socket(args.sock, pid=args.pid, timeout=args.timeout, require_socket_mode=True, label=args.label)
-    elif args.cmd == "disk-format":
-        sys.stdout.write(detect_disk_format(args.path) + "\n")
-    elif args.cmd == "qcow2-overlay":
-        sys.stdout.write(f"{create_qcow2_overlay(args.base, args.overlay, backing_format=args.backing_format, replace=args.replace)}\n")
-    elif args.cmd == "disk-blank":
-        return 0 if disk_is_blank(args.path, args.format) else 1
-    else:  # custom-argv
-        out = build_vm_argv(
-            args.name, qemu=args.qemu, os_kind=args.os_kind, memory_mib=args.memory, cpus=args.cpus,
-            display=args.display, gpu=args.gpu, disk_path=args.disk_path, disk_fmt=args.disk_fmt,
-            disk_bus=args.disk_bus, disk_serial=f"locachy-{args.name}" if args.disk_bus == "nvme" else None,
-            qmp_sock=args.qmp_sock, net="user" if args.want_net else "none", nic=args.nic,
-            uefi=args.uefi, state_dir=args.state_dir, iso=args.iso or None, iso_boot=not args.no_iso_boot,
-            virtio_iso=args.virtio_iso or None, seed=args.seed or None, audio=args.audio,
-            tpm_sock=args.tpm_sock or None,
-            share_sockets=[("home", args.vfs_sock)] if args.vfs_sock else (),
-        )
-    if out is not None:
-        sys.stdout.buffer.write(b"".join(a.encode("utf-8") + b"\0" for a in out))
-    return 0
+def _cli(args: argparse.Namespace) -> int:
+    if args.cmd == "helpers-stop" and args.pid_file:
+        stop_processes(args.pid_file, grace=args.grace)
+    result = args.func(args)
+    if args.cmd.endswith("-argv"):
+        sys.stdout.buffer.write(b"".join(a.encode("utf-8") + b"\0" for a in result))
+    return result if args.cmd == "disk-blank" else 0
 
 
-def _cli(argv: Optional[list[str]] = None) -> int:
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="locachy_vm", description="Shared LOCachy VM helper CLI.")
     locachy_sys.add_subcommands(parser.add_subparsers(dest="cmd", required=True), {
-        "qmp": {"args": [("sock",), ("command",), ("timeout", {"nargs": "?", "type": float, "default": 5.0})]},
+        "qmp": {"args": [("sock",), ("command",), ("timeout", {"nargs": "?", "type": float, "default": 5.0})],
+                "func": lambda a: qmp_command(a.sock, a.command, timeout=a.timeout)},
         "qmp-shutdown": {"args": [
             ("sock",), ("--wait", {"type": float, "default": 15.0}), ("--timeout", {"type": float, "default": 5.0}),
             ("--quit-after", {"action": "store_true"}), ("--powerdown-only", {"action": "store_true"}),
-        ]},
+        ], "func": lambda a: qmp_shutdown(a.sock, wait_s=a.wait, quit_after=a.quit_after,
+                                          powerdown_only=a.powerdown_only, timeout=a.timeout)},
         "helpers-stop": {"args": [
             ("--pid-file", {"default": None}), ("--grace", {"type": float, "default": 2.0}),
             ("--unlink", {"action": "append", "default": []}), ("pids", {"nargs": "*", "type": int}),
-        ]},
-        "ovmf-pair": {"args": [
-            ("--state-dir", {"required": True}), ("--secure-boot", {"action": "store_true"}),
-            ("--qemu-bin", {"default": None}),
-        ]},
-        "find-virtiofsd": {},
+        ], "func": lambda a: stop_processes(a.pids, grace=a.grace, unlink=a.unlink)},
+        "find-virtiofsd": {"func": lambda a: print(find_virtiofsd())},
         "virtiofsd-argv": {"args": [
             ("--host-dir", {"required": True}), ("--sock", {"required": True}), ("--readonly", {"action": "store_true"}),
-        ]},
-        "swtpm-argv": {"args": [("--state-dir", {"required": True}), ("--sock", {"required": True})]},
+        ], "func": lambda a: virtiofsd_argv(a.host_dir, a.sock, readonly=a.readonly)},
+        "swtpm-argv": {"args": [("--state-dir", {"required": True}), ("--sock", {"required": True})],
+                       "func": lambda a: swtpm_argv(a.state_dir, a.sock)},
         "wait-socket": {"args": [
             ("sock",), ("--pid", {"type": int, "default": None}), ("--timeout", {"type": float, "default": 5.0}),
             ("--label", {"default": "a helper"}),
-        ]},
-        "disk-format": {"args": [("path",)]},
+        ], "func": lambda a: wait_socket(a.sock, pid=a.pid, timeout=a.timeout, require_socket_mode=True, label=a.label)},
+        "disk-format": {"args": [("path",)], "func": lambda a: print(detect_disk_format(a.path))},
         "qcow2-overlay": {"args": [
             ("base",), ("overlay",), ("--backing-format", {"default": None}), ("--replace", {"action": "store_true"}),
-        ]},
-        "disk-blank": {"args": [("path",), ("format",)]},
+        ], "func": lambda a: print(create_qcow2_overlay(a.base, a.overlay, backing_format=a.backing_format, replace=a.replace))},
+        "disk-blank": {"args": [("path",), ("format",)], "func": lambda a: int(not disk_is_blank(a.path, a.format))},
         "custom-argv": {"args": [
             *[(f, {"required": True}) for f in ("--name", "--qemu", "--display", "--disk-path", "--disk-fmt", "--disk-bus", "--qmp-sock")],
             ("--memory", {"type": int, "required": True}), ("--cpus", {"type": int, "required": True}),
             ("--os", {"dest": "os_kind", "default": "linux"}), ("--gpu", {"default": "2d"}), ("--nic", {"default": "virtio"}),
             *[(f, {"action": "store_true"}) for f in ("--want-net", "--uefi", "--no-iso-boot", "--audio")],
             *[(f, {"default": None}) for f in ("--state-dir", "--iso", "--virtio-iso", "--seed", "--tpm-sock", "--vfs-sock")],
-        ]},
+        ], "func": lambda a: build_vm_argv(
+            a.name, qemu=a.qemu, os_kind=a.os_kind, memory_mib=a.memory, cpus=a.cpus,
+            display=a.display, gpu=a.gpu, disk_path=a.disk_path, disk_fmt=a.disk_fmt,
+            disk_bus=a.disk_bus, disk_serial=f"locachy-{a.name}" if a.disk_bus == "nvme" else None,
+            qmp_sock=a.qmp_sock, net="user" if a.want_net else "none", nic=a.nic,
+            uefi=a.uefi, state_dir=a.state_dir, iso=a.iso or None, iso_boot=not a.no_iso_boot,
+            virtio_iso=a.virtio_iso or None, seed=a.seed or None, audio=a.audio,
+            tpm_sock=a.tpm_sock or None, share_sockets=[("home", a.vfs_sock)] if a.vfs_sock else (),
+        )},
     })
-    return locachy_sys.run_cli("locachy_vm", _run_subcommand, parser.parse_args(argv),
-                               exc_types=(OSError, ValueError, RuntimeError))
-
-
-if __name__ == "__main__":
-    raise SystemExit(_cli())
+    raise SystemExit(locachy_sys.run_cli("locachy_vm", _cli, parser.parse_args(),
+                                         exc_types=(OSError, ValueError, RuntimeError)))

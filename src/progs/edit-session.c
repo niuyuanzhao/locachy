@@ -262,54 +262,52 @@ struct session_field {
 };
 
 /* Every member is required, including the nullable path, base and data. */
-#define OFF(type, member) offsetof(struct edit_session_##type, member)
 static const struct session_field view_fields[] = {
-    {.key = "document", .type = J_DOCUMENT, .offset = OFF(view, document)},
-    {.key = "cursor", .type = J_SIZE, .offset = OFF(view, cursor), .max = MAX_POSITION},
-    {.key = "anchor", .type = J_SIZE, .offset = OFF(view, anchor), .max = MAX_POSITION},
-    {.key = "top", .type = J_SIZE, .offset = OFF(view, top), .max = MAX_POSITION},
-    {.key = "left", .type = J_INT, .offset = OFF(view, left), .max = MAX_POSITION},
-    {.key = "sub", .type = J_INT, .offset = OFF(view, sub), .max = MAX_POSITION},
-    {.key = "wrap", .type = J_BOOL, .offset = OFF(view, wrap)},
-    {.key = "numbers", .type = J_BOOL, .offset = OFF(view, numbers)},
-    {.key = "font_px", .type = J_INT, .offset = OFF(view, font_px), .max = MAX_FONT_PX},
+    {.key = "document", .type = J_DOCUMENT, .offset = offsetof(struct edit_session_view, document)},
+    {.key = "cursor", .type = J_SIZE, .offset = offsetof(struct edit_session_view, cursor), .max = MAX_POSITION},
+    {.key = "anchor", .type = J_SIZE, .offset = offsetof(struct edit_session_view, anchor), .max = MAX_POSITION},
+    {.key = "top", .type = J_SIZE, .offset = offsetof(struct edit_session_view, top), .max = MAX_POSITION},
+    {.key = "left", .type = J_INT, .offset = offsetof(struct edit_session_view, left), .max = MAX_POSITION},
+    {.key = "sub", .type = J_INT, .offset = offsetof(struct edit_session_view, sub), .max = MAX_POSITION},
+    {.key = "wrap", .type = J_BOOL, .offset = offsetof(struct edit_session_view, wrap)},
+    {.key = "numbers", .type = J_BOOL, .offset = offsetof(struct edit_session_view, numbers)},
+    {.key = "font_px", .type = J_INT, .offset = offsetof(struct edit_session_view, font_px), .max = MAX_FONT_PX},
 };
 static const struct session_field space_fields[] = {
-    {.key = "current", .type = J_INT, .offset = OFF(space, current), .min = -1, .max = EDIT_SESSION_MAX_TABS - 1},
-    {.key = "tabs", .type = J_TABS, .offset = OFF(space, tabs), .max = EDIT_SESSION_MAX_TABS,
+    {.key = "current", .type = J_INT, .offset = offsetof(struct edit_session_space, current), .min = -1, .max = EDIT_SESSION_MAX_TABS - 1},
+    {.key = "tabs", .type = J_TABS, .offset = offsetof(struct edit_session_space, tabs), .max = EDIT_SESSION_MAX_TABS,
      .element = view_fields, .nfields = G_N_ELEMENTS(view_fields), .elem_size = sizeof(struct edit_session_view),
-     .count_offset = OFF(space, ntabs)},
+     .count_offset = offsetof(struct edit_session_space, ntabs)},
 };
 static const struct session_field document_fields[] = {
-    {.key = "path", .type = J_PATH, .offset = OFF(document, path), .max = MAX_PATH - 1},
-    {.key = "length", .type = J_SIZE, .offset = OFF(document, length), .max = MAX_POSITION},
-    {.key = "encoding", .type = J_INT, .offset = OFF(document, format.encoding), .max = ENC_COUNT - 1},
-    {.key = "bom", .type = J_BOOL, .offset = OFF(document, format.bom)},
-    {.key = "eol", .type = J_INT, .offset = OFF(document, format.eol), .min = EOL_LF, .max = EOL_CR},
-    {.key = "modified", .type = J_BOOL, .offset = OFF(document, modified)},
-    {.key = "readonly", .type = J_BOOL, .offset = OFF(document, readonly)},
-    {.key = "base", .type = J_HEX, .offset = OFF(document, base), .min = 2 * DIGEST_SIZE, .max = 2 * DIGEST_SIZE},
+    {.key = "path", .type = J_PATH, .offset = offsetof(struct edit_session_document, path), .max = MAX_PATH - 1},
+    {.key = "length", .type = J_SIZE, .offset = offsetof(struct edit_session_document, length), .max = MAX_POSITION},
+    {.key = "encoding", .type = J_INT, .offset = offsetof(struct edit_session_document, format.encoding), .max = ENC_COUNT - 1},
+    {.key = "bom", .type = J_BOOL, .offset = offsetof(struct edit_session_document, format.bom)},
+    {.key = "eol", .type = J_INT, .offset = offsetof(struct edit_session_document, format.eol), .min = EOL_LF, .max = EOL_CR},
+    {.key = "modified", .type = J_BOOL, .offset = offsetof(struct edit_session_document, modified)},
+    {.key = "readonly", .type = J_BOOL, .offset = offsetof(struct edit_session_document, readonly)},
+    {.key = "base", .type = J_HEX, .offset = offsetof(struct edit_session_document, base), .min = 2 * DIGEST_SIZE, .max = 2 * DIGEST_SIZE},
     {.key = "data", .type = J_DATA},
 };
 static const struct session_field root_fields[] = {
     {.key = "version", .type = J_VERSION, .min = SESSION_VERSION, .max = SESSION_VERSION},
-    {.key = "clean", .type = J_CLEAN, .offset = OFF(state, recovered)},
-    {.key = "active", .type = J_INT, .offset = OFF(state, active), .max = EDIT_SESSION_MAX_SPACES - 1},
-    {.key = "sidebar", .type = J_BOOL, .offset = OFF(state, sidebar)},
-    {.key = "sidebar_width", .type = J_INT, .offset = OFF(state, sidebar_width), .max = MAX_SIDEBAR_WIDTH},
-    {.key = "layout", .type = J_STRING, .offset = OFF(state, layout), .max = MAX_LAYOUT},
-    {.key = "documents", .type = J_DOCUMENTS, .offset = OFF(state, documents), .max = EDIT_SESSION_MAX_DOCUMENTS,
+    {.key = "clean", .type = J_CLEAN, .offset = offsetof(struct edit_session_state, recovered)},
+    {.key = "active", .type = J_INT, .offset = offsetof(struct edit_session_state, active), .max = EDIT_SESSION_MAX_SPACES - 1},
+    {.key = "sidebar", .type = J_BOOL, .offset = offsetof(struct edit_session_state, sidebar)},
+    {.key = "sidebar_width", .type = J_INT, .offset = offsetof(struct edit_session_state, sidebar_width), .max = MAX_SIDEBAR_WIDTH},
+    {.key = "layout", .type = J_STRING, .offset = offsetof(struct edit_session_state, layout), .max = MAX_LAYOUT},
+    {.key = "documents", .type = J_DOCUMENTS, .offset = offsetof(struct edit_session_state, documents), .max = EDIT_SESSION_MAX_DOCUMENTS,
      .element = document_fields, .nfields = G_N_ELEMENTS(document_fields), .elem_size = sizeof(struct edit_session_document),
-     .count_offset = OFF(state, ndocuments)},
-    {.key = "spaces", .type = J_ARRAY, .offset = OFF(state, spaces), .max = EDIT_SESSION_MAX_SPACES,
+     .count_offset = offsetof(struct edit_session_state, ndocuments)},
+    {.key = "spaces", .type = J_ARRAY, .offset = offsetof(struct edit_session_state, spaces), .max = EDIT_SESSION_MAX_SPACES,
      .element = space_fields, .nfields = G_N_ELEMENTS(space_fields), .elem_size = sizeof(struct edit_session_space),
-     .count_offset = OFF(state, nspaces)},
+     .count_offset = offsetof(struct edit_session_state, nspaces)},
 };
 static const struct session_field selection_fields[] = {
     {.key = "version", .type = J_VERSION, .min = SESSION_VERSION, .max = SESSION_VERSION},
     {.key = "name", .type = J_STRING, .max = EDIT_SESSION_MAX_NAME},
 };
-#undef OFF
 
 struct session_json_budget { size_t text, tabs, documents; };
 
@@ -475,32 +473,6 @@ static int session_json_decode(const char *data, size_t length, const struct ses
     return e;
 }
 
-static int decode(const char *data, size_t length, struct edit_session_state *s)
-{
-    int e = session_json_decode(data, length, root_fields, G_N_ELEMENTS(root_fields), s);
-    if (!e) e = validate(s);
-    if (e) edit_session_free(s);
-    return e;
-}
-
-static int session_json_encode(const struct session_field *fields, size_t count, void *record,
-                               char **data, size_t *length)
-{
-    JsonObject *o = json_object_new();
-    JsonNode *root = json_node_new(JSON_NODE_OBJECT);
-    json_node_take_object(root, o);
-    struct session_json_budget budget = {0};
-    int e = session_json_record(o, fields, count, record, SESSION_WRITE, &budget);
-    char *bytes = e ? NULL : json_to_string(root, FALSE);
-    json_node_free(root);
-    if (e || !bytes) return e ? e : ENOMEM;
-    size_t n = strlen(bytes);
-    if (n > EDIT_SESSION_MAX_FILE) { g_free(bytes); return EFBIG; }
-    *data = bytes;
-    *length = n;
-    return 0;
-}
-
 /* A new private file ".KIND-..." in DIR, its name in NAME: the descriptor,
  * or -1 with errno (EEXIST when 32 random names were all taken). */
 static int create_temporary(int dir, const char *kind, char name[80])
@@ -527,13 +499,39 @@ static int write_temporary(int dir, const char *kind, char name[80], const char 
     return e;
 }
 
-static int decode_selection(const char *data, size_t length, char **out)
+/* The name selection and checkpoints use the same strict object decoder.
+ * Keep ownership local when a decoded record is only being validated. */
+static int decode_record(const char *data, size_t length, int selection, void *out)
 {
-    if (length > 1024) return EINVAL;
-    char *name = NULL;
-    int e = session_json_decode(data, length, selection_fields, G_N_ELEMENTS(selection_fields), &name);
-    if (!e && !valid_name(name)) e = EINVAL;
-    if (e) free(name); else *out = name;
+    if (selection) {
+        if (length > 1024) return EINVAL;
+        char *name = NULL;
+        int e = session_json_decode(data, length, selection_fields, G_N_ELEMENTS(selection_fields), &name);
+        if (!e && !valid_name(name)) e = EINVAL;
+        if (e || !out) free(name); else *(char **)out = name;
+        return e;
+    }
+    struct edit_session_state state = {0};
+    int e = session_json_decode(data, length, root_fields, G_N_ELEMENTS(root_fields), &state);
+    if (!e) e = validate(&state);
+    if (e || !out) edit_session_free(&state);
+    else {
+        edit_session_free(out);
+        *(struct edit_session_state *)out = state;
+    }
+    return e;
+}
+
+static int load_record(const char *file, int selection, void *out)
+{
+    int dir = -1, lock = -1;
+    char *data = NULL;
+    size_t length = 0;
+    int e = locked_file(0, file, 0, &dir, &lock);
+    if (!e) e = read_checkpoint(dir, file, &data, &length, 0);
+    unlock_file(dir, lock);
+    if (!e) e = decode_record(data, length, selection, out);
+    free(data);
     return e;
 }
 
@@ -553,15 +551,7 @@ static int write_locked_json(const char *file, const char *data, size_t length, 
     if (!e) {
         e = read_checkpoint(dir, file, &previous, &previous_length, 1);
         if (e == ENOENT) e = 0;
-        else if (!e && is_selection) {
-            char *old_name = NULL;
-            e = decode_selection(previous, previous_length, &old_name);
-            free(old_name);
-        } else if (!e) {
-            struct edit_session_state old = {0};
-            e = decode(previous, previous_length, &old);
-            edit_session_free(&old);
-        }
+        else if (!e) e = decode_record(previous, previous_length, is_selection, NULL);
     }
     if (!e) {
         char temp[80] = "", backup[80] = "";
@@ -596,6 +586,23 @@ static int write_locked_json(const char *file, const char *data, size_t length, 
     return e;
 }
 
+static int publish_record(const char *file, void *record, int selection, int create)
+{
+    JsonNode *root = json_node_new(JSON_NODE_OBJECT);
+    JsonObject *o = json_object_new();
+    json_node_take_object(root, o);
+    struct session_json_budget budget = {0};
+    int e = session_json_record(o, selection ? selection_fields : root_fields,
+        selection ? G_N_ELEMENTS(selection_fields) : G_N_ELEMENTS(root_fields), record, SESSION_WRITE, &budget);
+    char *data = e ? NULL : json_to_string(root, FALSE);
+    json_node_free(root);
+    if (e || !data) return e ? e : ENOMEM;
+    size_t length = strlen(data);
+    e = length > EDIT_SESSION_MAX_FILE ? EFBIG : write_locked_json(file, data, length, create, selection);
+    g_free(data);
+    return e;
+}
+
 static int save_session(const char *name, const struct edit_session_state *state, int clean, int create)
 {
     char namebuf[FILENAME_SIZE];
@@ -605,13 +612,7 @@ static int save_session(const char *name, const struct edit_session_state *state
     if (e) return e;
     struct edit_session_state snapshot = *state;
     snapshot.recovered = !clean;
-    char *data = NULL;
-    size_t length = 0;
-    e = session_json_encode(root_fields, G_N_ELEMENTS(root_fields), &snapshot, &data, &length);
-    if (e) return e;
-    e = write_locked_json(namebuf, data, length, create, 0);
-    g_free(data);
-    return e;
+    return publish_record(namebuf, &snapshot, 0, create);
 }
 
 int edit_session_save(const char *name, const struct edit_session_state *state, int clean)
@@ -630,17 +631,7 @@ int edit_session_load(const char *name, struct edit_session_state *state)
     char namebuf[FILENAME_SIZE];
     int e = filename(name, "", SESSION_SUFFIX, namebuf);
     if (e) return e;
-    int dir = -1, lock = -1;
-    char *data = NULL;
-    size_t n = 0;
-    e = locked_file(0, namebuf, 0, &dir, &lock);
-    if (!e) e = read_checkpoint(dir, namebuf, &data, &n, 0);
-    unlock_file(dir, lock);
-    struct edit_session_state loaded = {0};
-    if (!e) e = decode(data, n, &loaded);
-    free(data);
-    if (!e) { edit_session_free(state); *state = loaded; }
-    return e;
+    return load_record(namebuf, 0, state);
 }
 
 int edit_session_remove(const char *name)
@@ -711,28 +702,15 @@ int edit_session_selected(char **name)
 {
     if (!name) return EINVAL;
     *name = NULL;
-    int dir = -1, lock = -1;
-    int e = locked_file(0, ".selected", 0, &dir, &lock);
-    char *data = NULL;
-    size_t length = 0;
-    if (!e) e = read_checkpoint(dir, ".selected", &data, &length, 0);
-    unlock_file(dir, lock);
-    if (!e) e = decode_selection(data, length, name);
-    free(data);
-    return e;
+    return load_record(".selected", 1, name);
 }
 
 int edit_session_select(const char *name)
 {
     if (!name) name = "default";
     if (!valid_name(name)) return EINVAL;
-    char *data, *selected = (char *)name;
-    size_t length;
-    int e = session_json_encode(selection_fields, G_N_ELEMENTS(selection_fields), &selected, &data, &length);
-    if (e) return e;
-    e = write_locked_json(".selected", data, length, 0, 1);
-    g_free(data);
-    return e;
+    char *selected = (char *)name;
+    return publish_record(".selected", &selected, 1, 0);
 }
 
 void edit_session_list_free(char **names, size_t count)

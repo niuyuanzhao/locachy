@@ -135,12 +135,28 @@ struct ui_app {
     uint64_t painted_gen;
     int painted_top, painted_sel, painted_count, painted_output;
     enum ui_app_focus painted_focus;
+
+    /* Optional shared widgets and frame hooks. */
+    struct ui_help_spec help; /* fallback when on_help is unset */
+    struct ui_notice *notice_buf; /* overrides notice and notice_role */
+    struct ui_notice log_notice; /* last log-tail error written to notice_buf */
+    const char *empty_msg;
+    int empty_role; /* 0 = THEME_DIM */
+    void (*on_sync)(struct ui_app *app, void *arg); /* before paint and before polling */
+    void (*post_paint)(struct ui_app *app, void *arg); /* per output, before flush */
+    int raw_pointer; /* emit pointer events before on_input or default hit routing */
 };
 
 /* Compute layout rectangles for (cols, rows) without drawing. */
 void ui_app_layout_calc(struct ui_app *app, int cols, int rows);
 /* Draw one full frame and flush the screen. */
 void ui_app_draw(struct ui_app *app);
+/* Repaint the active output behind a modal. The modal flushes the result. */
+void ui_app_underlay(void *app);
+/* Tail into app->pane, updating its title and scroll state. Keeps a custom
+ * pane line callback and arg. Errors other than a racing writer go to
+ * notice_buf when set. The caller owns the log and title. */
+void ui_app_sync_log_pane(struct ui_app *app, struct ui_log *l, const char *path, const char *title);
 /* Process one key/pointer event (useful for unit tests driving without a loop). */
 int ui_app_step(struct ui_app *app, int key, int mods);
 /* Run until exit (0), opt-in back (UI_APP_BACK), or quit (UI_FORM_QUIT).

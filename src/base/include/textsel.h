@@ -39,11 +39,19 @@ int textsel_pointer_copy(const struct pointer_event *, int may_start,
 char *textsel_get(void);
 int textsel_active(void);
 void textsel_clear(void);
+/* True for a clipboard.h status that is neither success nor a partial copy. */
+int textsel_copy_is_error(int status);
 /* text to the primary selection (primary) or the clipboard (clipboard.h);
  * what to tell into msg: why not when it failed (1); what did and did not
  * get it when it was copied in part, over a terminal (2: copied, shown as a
  * notice, not an error); what was copied to the clipboard, "" for the
  * primary selection (0). */
 int textsel_copy(int primary, const char *text, char *msg, size_t size);
+
+struct ui_notice;
+/* Callback for textsel_pointer_copy; PRIMARY success has an empty message. */
+void textsel_copy_notice(int status, const char *msg, void *arg);
+/* Copies and updates the notice; returns 1 only for full success. */
+int textsel_copy_to_notice(int primary, const char *text, struct ui_notice *n);
 
 #endif

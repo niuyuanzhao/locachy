@@ -1,8 +1,8 @@
 /*
  * firmware: system firmware, device updates, BIOS settings, SPI flash and
  * machine firmware. Four pages (Devices / BIOS Settings / SPI Flash / Machine
- * Firmware), backed by ui_app_run(), ui_pane, ui_prompt_line(),
- * ui_ask_buttons_run() and jobs_watch_step(). Long operations run as system
+ * Firmware), backed by ui_app_run(), ui_pane, ui_prompt_ask(),
+ * ui_ask_yes_run() and jobs_watch_step(). Long operations run as system
  * jobs (locachy-jobs, tools/JOBS.md) and continue if this program closes or is
  * frozen; reopened, firmware reattaches to its active job.
  */
@@ -10,10 +10,8 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +31,6 @@
 #define ACCENT      theme_rgb(THEME_ACCENT, 0x80C0FF)
 #define ACCENT_TEXT theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
 #define ON_ACCENT   theme_rgb(THEME_ON_ACCENT, 0x101820)
-#define DIM         theme_rgb(THEME_DIM, 0x808890)
 #define ERROR       theme_rgb(THEME_ERROR, 0xFF9090)
 #define BAR_BG      theme_rgb(THEME_SURFACE, 0x1C2836)
 
@@ -79,12 +76,30 @@ static const struct column mdev_cols[] = {
     { N_("Variant"), MDEV_VARS, 16, 0 }, { N_("Status"), MDEV_STATE, 0, 0 }, { NULL, 0, -1, 0 },
 };
 
-struct fw_table { fw_row *rows; int max, min, n; const struct column *columns; char error[256]; };
+struct fw_table {
+    fw_row *rows;
+    int max, min, n;
+    const struct column *columns;
+    const char *err_fmt, *empty_msg;
+    char error[256];
+};
 static fw_row dev_rows[MAX_DEVICES], rel_rows[MAX_RELEASES], bios_rows[MAX_BIOS_ATTR], mdev_rows[MAX_DEVICES];
-static struct fw_table devs = { dev_rows, MAX_DEVICES, 6, 0, dev_cols, "" };
-static struct fw_table rels = { rel_rows, MAX_RELEASES, 3, 0, rel_cols, "" };
-static struct fw_table battrs = { bios_rows, MAX_BIOS_ATTR, 4, 0, bios_cols, "" };
-static struct fw_table mdevs = { mdev_rows, MAX_DEVICES, 6, 0, mdev_cols, "" };
+static struct fw_table devs = {
+    dev_rows, MAX_DEVICES, 6, 0, dev_cols, N_("fwupd failed: %s"),
+    N_("No updatable devices reported yet (press r to refresh LVFS metadata)."), ""
+};
+static struct fw_table rels = {
+    rel_rows, MAX_RELEASES, 3, 0, rel_cols, N_("Releases not read: %s (refresh metadata with r)"),
+    N_("No LVFS releases listed for this device (refresh metadata with r first)."), ""
+};
+static struct fw_table battrs = {
+    bios_rows, MAX_BIOS_ATTR, 4, 0, bios_cols, N_("BIOS settings not read: %s"),
+    N_("No kernel firmware-attributes exposed on this machine."), ""
+};
+static struct fw_table mdevs = {
+    mdev_rows, MAX_DEVICES, 6, 0, mdev_cols, N_("Machine firmware not read: %s"),
+    N_("No peripheral device firmware is declared for this machine profile."), ""
+};
 static char mdev_var[MAX_DEVICES][64];
 static int fwupd_missing, in_releases, rel_dev_idx, flashrom_missing, spi_probe_err;
 
@@ -99,9 +114,10 @@ struct spi_region_opt { char spec[64], label[96]; };
 static struct spi_region_opt region_opts[MAX_REGION_OPTIONS];
 static int nregion_opts, cur_region_opt;
 
-static int page, sel[NPAGES + 1], top_row[NPAGES + 1], show_log = 1, quit_asked, notice_err;
+static int page, sel[NPAGES + 1], top_row[NPAGES + 1], show_log = 1, quit_asked;
 static struct jobs_watch job_watch;
-static char job_label[128], job_kind[24], job_log[512], pane_hdr[256], notice[320];
+static char job_label[128], job_kind[24], job_log[512], pane_hdr[256], empty_text[320];
+static struct ui_notice notice;
 static struct ui_log output_log;
 static struct ui_pane log_pane = { .hit = -1, .put = textsel_put };
 static struct ui_app fw_app;
@@ -133,37 +149,38 @@ static struct fw_table *const list_tables[NPAGES + 1] = {
  * sel[], top_row[] and list_tables[]. */
 static int list_index(void) { return page == PAGE_FWUPD && in_releases ? LIST_RELEASES : page; }
 
-static const char *row_note(char *title, size_t tsize)
+static char *row_note(int li, int row)
 {
     if (job_watch.id) return NULL;
-    int li = list_index();
-    if (li == LIST_RELEASES && rels.n > 0 && sel[LIST_RELEASES] < rels.n &&
-        rels.rows[sel[LIST_RELEASES]][REL_NOTES][0]) {
-        if (title) snprintf(title, tsize, _("Release %s notes"), rels.rows[sel[LIST_RELEASES]][REL_VERSION]);
-        return rels.rows[sel[LIST_RELEASES]][REL_NOTES];
+    if (li == LIST_RELEASES && row < rels.n && rels.rows[row][REL_NOTES][0]) {
+        snprintf(pane_hdr, sizeof pane_hdr, _("Release %s notes"), rels.rows[row][REL_VERSION]);
+        return rels.rows[row][REL_NOTES];
     }
-    if (li == PAGE_MACHINE && mdevs.n > 0 && sel[PAGE_MACHINE] < mdevs.n &&
-        mdevs.rows[sel[PAGE_MACHINE]][MDEV_NOTE][0]) {
-        if (title) snprintf(title, tsize, _("Notes: %.200s"), mdevs.rows[sel[PAGE_MACHINE]][MDEV_PKG]);
-        return mdevs.rows[sel[PAGE_MACHINE]][MDEV_NOTE];
+    if (li == PAGE_MACHINE && row < mdevs.n && mdevs.rows[row][MDEV_NOTE][0]) {
+        snprintf(pane_hdr, sizeof pane_hdr, _("Notes: %.200s"), mdevs.rows[row][MDEV_PKG]);
+        return mdevs.rows[row][MDEV_NOTE];
     }
     return NULL;
 }
 
-__attribute__((format(printf, 2, 3)))
-static void say_notice(int err, const char *fmt, ...)
+static char *trim_ws(char *s)
 {
-    va_list ap; va_start(ap, fmt); vsnprintf(notice, sizeof notice, fmt, ap); va_end(ap);
-    notice_err = err;
+    s += strspn(s, " \t");
+    size_t end = strlen(s);
+    while (end && (s[end - 1] == ' ' || s[end - 1] == '\t')) s[--end] = '\0';
+    return s;
 }
 
-static void trim_ws(char *s)
+static int split_trimmed(const char *src, const char *delim, char *copy, size_t csize, char **toks, int max)
 {
-    char *p = s;
-    while (*p == ' ' || *p == '\t') p++;
-    size_t len = strlen(p);
-    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) p[--len] = '\0';
-    if (p != s) memmove(s, p, len + 1);
+    int n = 0;
+    char *save = NULL;
+    snprintf(copy, csize, "%s", src);
+    for (char *t = strtok_r(copy, delim, &save); t && n < max; t = strtok_r(NULL, delim, &save)) {
+        t = trim_ws(t);
+        if (*t) toks[n++] = t;
+    }
+    return n;
 }
 
 static void add_region_opt(const char *spec, const char *label)
@@ -183,17 +200,12 @@ static void rebuild_region_opts(int reset_chip)
         { "bios", N_("IFD: bios region only") }, { "fd", N_("IFD: flash descriptor (fd) only") },
         { "gbe", N_("IFD: Ethernet NVM (gbe) only") }, { "me", N_("IFD: Management Engine (me) only") },
     };
-    char prev[64] = "", copy[64], *toks[MAX_REGION_OPTIONS], *save = NULL, lbl[96];
-    int ntoks = 0;
+    char prev[64] = "", copy[64], *toks[MAX_REGION_OPTIONS], lbl[96];
     if (cur_region_opt >= 0 && cur_region_opt < nregion_opts)
         snprintf(prev, sizeof prev, "%s", region_opts[cur_region_opt].spec);
     nregion_opts = cur_region_opt = 0;
     add_region_opt("", _("Full chip"));
-    snprintf(copy, sizeof copy, "%s", detected_ifd);
-    for (char *t = strtok_r(copy, ",", &save); t && ntoks < MAX_REGION_OPTIONS; t = strtok_r(NULL, ",", &save)) {
-        trim_ws(t);
-        if (*t) toks[ntoks++] = t;
-    }
+    int ntoks = split_trimmed(detected_ifd, ",", copy, sizeof copy, toks, MAX_REGION_OPTIONS);
     if (ntoks > 1) {
         char all_spec[64] = "", joined[64] = "";
         size_t slen = 0, jlen = 0;
@@ -248,7 +260,7 @@ static int load_table(struct fw_table *t, char *const argv[])
         for (int i = 0; i < NFIELDS; i++) snprintf(t->rows[t->n][i], sizeof t->rows[0][0], "%s", i < nf ? f[i] : "");
         t->n++;
     }
-    if (rc == 0 && t->error[0]) say_notice(1, "%s", t->error);
+    if (rc == 0 && t->error[0]) ui_notice_set(&notice, THEME_ERROR, "%s", t->error);
     if (rc == 0) t->error[0] = '\0';
     return rc;
 }
@@ -264,18 +276,6 @@ static void load_releases(int idx)
     load_table(&rels, argv);
 }
 
-static int mdev_parse_vars(const char *vars_str, char copy[256], char *toks[32])
-{
-    int n = 0;
-    char *save = NULL;
-    snprintf(copy, 256, "%s", vars_str);
-    for (char *t = strtok_r(copy, ";", &save); t && n < 32; t = strtok_r(NULL, ";", &save)) {
-        trim_ws(t);
-        if (*t) toks[n++] = t;
-    }
-    return n;
-}
-
 static void load_mdevs(void)
 {
     char prev_pkg[MAX_DEVICES][256], prev_var[MAX_DEVICES][64];
@@ -288,7 +288,7 @@ static void load_mdevs(void)
     load_table(&mdevs, argv);
     for (int i = 0; i < mdevs.n; i++) {
         char copy[256], *toks[32], want[64] = "";
-        int n = mdev_parse_vars(mdevs.rows[i][MDEV_VARS], copy, toks);
+        int n = split_trimmed(mdevs.rows[i][MDEV_VARS], ";", copy, sizeof copy, toks, 32);
         for (int p = 0; p < prev_n; p++) {
             if (strcmp(prev_pkg[p], mdevs.rows[i][MDEV_PKG]) == 0) {
                 snprintf(want, sizeof want, "%s", prev_var[p]);
@@ -333,14 +333,14 @@ static void load_all(void)
         p->detected = atoi(f[1]) != 0;
         snprintf(p->label, sizeof p->label, "%s", f[2]);
     }
-    if (rc != 0 && err[0]) say_notice(1, "%s", err);
+    if (rc != 0 && err[0]) ui_notice_set(&notice, THEME_ERROR, "%s", err);
     if (custom.spec[0]) {
         for (cur_prog = 0; cur_prog < nprogs && strcmp(progs[cur_prog].spec, custom.spec) != 0; cur_prog++) {}
         if (cur_prog == nprogs) progs[nprogs++] = custom;
     }
     spi_probe_err = rc != 0 || nprogs == 0;
-    if (nprogs == 0) { cur_prog = 0; say_notice(1, "%s", _(probe_failed)); }
-    else if (rc == 0 && notice_err && strcmp(notice, _(probe_failed)) == 0) { notice[0] = '\0'; notice_err = 0; }
+    if (nprogs == 0) { cur_prog = 0; ui_notice_set(&notice, THEME_ERROR, "%s", _(probe_failed)); }
+    else if (rc == 0 && notice.role == THEME_ERROR && strcmp(notice.text, _(probe_failed)) == 0) notice.text[0] = '\0';
     if (cur_prog >= nprogs) cur_prog = 0;
     rebuild_region_opts(0);
     if (!backup_dir[0]) {
@@ -354,8 +354,8 @@ static void start_job(const char *label, const char *kind, const char *const arg
 {
     int id = 0, position = 0;
     char why[256] = "";
-    if (job_watch.id > 0) { say_notice(1, _("Wait: %s is still running."), job_label); return; }
-    if (jobs_submit(kind, args, &id, &position, why, sizeof why) < 0) { say_notice(1, _("Cannot start %s: %s"), label, why); return; }
+    if (job_watch.id > 0) { ui_notice_set(&notice, THEME_ERROR, _("Wait: %s is still running."), job_label); return; }
+    if (jobs_submit(kind, args, &id, &position, why, sizeof why) < 0) { ui_notice_set(&notice, THEME_ERROR, _("Cannot start %s: %s"), label, why); return; }
     job_watch.id = id;
     job_watch.next = 0;
     snprintf(job_kind, sizeof job_kind, "%s", kind);
@@ -364,29 +364,23 @@ static void start_job(const char *label, const char *kind, const char *const arg
     ui_log_reset(&output_log);
     log_pane.top = INT_MAX;
     show_log = 1;
-    say_notice(0, position ? _("%s: queued (%d before it); it goes on if firmware closes; home lists it.") :
-               _("%s: running; it goes on if firmware closes; home lists it."), label, position);
+    ui_notice_set(&notice, THEME_ACCENT_TEXT,
+                  position ? _("%s: queued (%d before it); it goes on if firmware closes; home lists it.") :
+                             _("%s: running; it goes on if firmware closes; home lists it."), label, position);
 }
 
-static void start_fwupd_job(const char *label, const char *action, const char *a1, const char *a2)
+static int fw_on_tick(struct ui_app *app, void *arg)
 {
-    char kind[32];
-    const char *args[] = { a1, a2, NULL };
-    snprintf(kind, sizeof kind, "fw-%s", action);
-    start_job(label, kind, args);
-}
-
-static int check_job(double now)
-{
+    (void)app; (void)arg;
     struct jobs_watch_event ev;
     job_watch.interval = job_watch.id > 0 ? 0.0 : 1.0;
-    if (jobs_watch_step(&job_watch, now, JOBS_WATCH_NEWEST, &ev) <= 0) return 0;
+    if (jobs_watch_step(&job_watch, base_monotonic(), JOBS_WATCH_NEWEST, &ev) <= 0) return UI_APP_CONT;
     if (ev.kind == JOBS_WATCH_ATTACH) {
         snprintf(job_kind, sizeof job_kind, "%s", ev.row.kind);
         snprintf(job_label, sizeof job_label, "%.23s %.100s", ev.row.kind, ev.row.args);
         jobs_log_path(ev.row.id, job_log, sizeof job_log);
-        say_notice(0, _("%s: %s; its output is below."), job_label, jobs_state_label(ev.row.state));
-        return 1;
+        ui_notice_set(&notice, THEME_ACCENT_TEXT, _("%s: %s; its output is below."), job_label, jobs_state_label(ev.row.state));
+        return UI_APP_REDRAW;
     }
     if (ev.kind == JOBS_WATCH_END) {
         if (strcmp(job_kind, "spi-probe") == 0) {
@@ -414,22 +408,23 @@ static int check_job(double now)
         load_all();
         if (in_releases) load_releases(rel_dev_idx);
         unsigned fl = jobs_state_flags(ev.row.state);
-        if (fl & JOBS_STATE_DONE) say_notice(0, _("%s completed."), job_label);
-        else if (fl & JOBS_STATE_CANCELLED) say_notice(1, _("%s was stopped from home; check the output pane below."), job_label);
-        else say_notice(1, _("%s failed (status %d); check the output pane below."), job_label, ev.row.status);
-        return 1;
+        if (fl & JOBS_STATE_DONE) ui_notice_set(&notice, THEME_ACCENT_TEXT, _("%s completed."), job_label);
+        else if (fl & JOBS_STATE_CANCELLED) ui_notice_set(&notice, THEME_ERROR, _("%s was stopped from home; check the output pane below."), job_label);
+        else ui_notice_set(&notice, THEME_ERROR, _("%s failed (status %d); check the output pane below."), job_label, ev.row.status);
+        return UI_APP_REDRAW;
     }
-    return ev.kind != JOBS_WATCH_IDLE;
+    return UI_APP_CONT;
 }
 
-static void help_cb(void *arg) { (void)arg; if (ui_help(_("Firmware keys"), firmware_keys) == ACT_QUIT) quit_asked = 1; }
-
-static int prompt_text(const char *question, char *buf, size_t size)
+/* Route modal F1 through the app's help; a quit from help also closes the modal. */
+static int modal_wait(void *arg)
 {
-    int r = ui_prompt_line(&(struct ui_prompt){ .title = question, .on_help = help_cb }, buf, size);
-    if (r == UI_FORM_QUIT) quit_asked = 1;
-    return r == 1;
+    int key = arg ? key_poll_timeout(-1, 300) : key_get(), mods = keys_modifiers();
+    if (key_action(key, mods) != ACT_HELP) return key;
+    return ui_app_step(&fw_app, key, mods) == UI_APP_QUIT ? K_CLOSE : 0;
 }
+
+static const struct ui_prompt firmware_prompt = { .modal = { .wait = modal_wait }, .quit_flag = &quit_asked };
 
 static int confirm_yes(const char *question)
 {
@@ -437,37 +432,45 @@ static int confirm_yes(const char *question)
         .title = _("Confirm firmware write"), .text = question,
         .yes_label = _("Y: confirm"), .no_label = _("N: cancel"),
         .footer = _("Flashing firmware is irreversible; press y to confirm, n or Esc to cancel."),
-        .on_help = help_cb, .modal = { .tick_ms = job_watch.id > 0 ? 300 : 0 }, .quit_flag = &quit_asked,
+        .arg = job_watch.id > 0 ? &job_watch : NULL, .modal = { .wait = modal_wait }, .quit_flag = &quit_asked,
     });
-    if (r == 0) say_notice(0, "%s", _("Cancelled; nothing written."));
+    if (r == 0) ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Cancelled; nothing written."));
     return r == 1;
 }
 
 static struct ui_kv_row pane_line_cb(int index, char *buf, size_t size, void *arg)
 {
-    (void)buf; (void)size; (void)arg;
-    const char *note = row_note(NULL, 0);
-    return note
-        ? (struct ui_kv_row){ .value = note, .indent = 1, .right_pad = 1 }
-        : (struct ui_kv_row){ .value = ui_log_line(&output_log, (size_t)index, NULL), .indent = 1, .right_pad = 1, .kind = UI_KV_NOTE };
+    (void)buf; (void)size;
+    const char *note = arg;
+    return (struct ui_kv_row){ .value = note ? note : ui_log_line(&output_log, (size_t)index, NULL),
+                               .indent = 1, .right_pad = 1, .kind = note ? UI_KV_VALUE : UI_KV_NOTE };
 }
 
 static int pick_file(const char *start_dir, const char *type, const char *what, char *out, size_t size)
 {
+    char hm[256] = "", drs[256] = "";
+    if (!start_dir) { open_user_dirs(hm, sizeof hm, drs, sizeof drs); start_dir = hm[0] ? hm : "/root"; }
     out[0] = '\0';
     if (files_pick(start_dir, NULL, type, what, out, size)) return 1;
     if (files_close_asked()) quit_asked = 1;
     return 0;
 }
 
-static void format_columns(char *line, size_t size, const struct column *c, fw_row *row)
+static void format_columns(char *line, size_t size, const struct column *c,
+                           const char *const fields[], int arrows, int *hit_x, int *hit_w)
 {
     size_t len = 0;
     line[0] = '\0';
     for (; c->width >= 0 && len < size; c++) {
+        const char *text = fields ? fields[c->field] : _(c->title);
         char val[300], pad[300];
-        snprintf(val, sizeof val, row && c->bracket ? "< %s >" : "%s", row ? (*row)[c->field] : _(c->title));
-        len += (size_t)snprintf(line + len, size - len, " %s", c->width ? ui_pad(pad, sizeof pad, val, c->width) : val);
+        if (fields && (c->bracket || c->field == arrows)) {
+            snprintf(val, sizeof val, "< %s >", text);
+            text = val;
+        }
+        if (c->width) text = ui_pad(pad, sizeof pad, text, c->width);
+        if (hit_x && c->field == arrows) { *hit_x += ui_cells(line) + 1; *hit_w = ui_cells(text); }
+        len += (size_t)snprintf(line + len, size - len, " %s", text);
     }
 }
 
@@ -483,42 +486,21 @@ static const char *tab_label_cb(int i, char *buf, size_t size, void *arg)
 static void draw_header_cb(struct ui_rect area, void *arg)
 {
     (void)arg;
-    char line[512], fit[512], msg[320];
+    char line[512];
     struct fw_table *t = list_tables[list_index()];
-    const char *why = NULL;
-    uint32_t why_color = DIM;
-    if (t == &devs) {
-        format_columns(line, sizeof line, dev_cols, NULL);
-        if (fwupd_missing) why = _("fwupd is not installed. Press P to install fwupd with locachy-pkg.");
-        else if (t->error[0]) { why_color = ERROR; snprintf(msg, sizeof msg, _("fwupd failed: %s"), t->error); why = msg; }
-        else if (!t->n) why = _("No updatable devices reported yet (press r to refresh LVFS metadata).");
-    } else if (t == &rels) {
+    if (!t)
+        base_copy_z(line, sizeof line, _(" SPI Flash Programmer (flashrom) — always take a 3x verified backup before writing "));
+    else if (t == &rels)
         snprintf(line, sizeof line, _(" Releases for %.50s (current %s) — Esc: back "),
                  devs.rows[rel_dev_idx][DEV_NAME], devs.rows[rel_dev_idx][DEV_VERSION]);
-        if (t->error[0]) { why_color = ERROR; snprintf(msg, sizeof msg, _("Releases not read: %s (refresh metadata with r)"), t->error); why = msg; }
-        else if (!t->n) why = _("No LVFS releases listed for this device (refresh metadata with r first).");
-    } else if (t == &battrs) {
-        format_columns(line, sizeof line, bios_cols, NULL);
-        if (t->error[0]) { why_color = ERROR; snprintf(msg, sizeof msg, _("BIOS settings not read: %s"), t->error); why = msg; }
-        else if (!t->n) why = _("No kernel firmware-attributes exposed on this machine.");
-    } else if (t == &mdevs) {
-        format_columns(line, sizeof line, mdev_cols, NULL);
-        if (t->error[0]) { why_color = ERROR; snprintf(msg, sizeof msg, _("Machine firmware not read: %s"), t->error); why = msg; }
-        else if (!t->n) why = _("No peripheral device firmware is declared for this machine profile.");
-    } else {
-        snprintf(line, sizeof line, "%s", _(" SPI Flash Programmer (flashrom) — always take a 3x verified backup before writing "));
-    }
+    else
+        format_columns(line, sizeof line, t->columns, NULL, -1, NULL, NULL);
     screen_fill(area.col, area.row, area.cols, 1, BAR_BG);
-    ui_fit(fit, sizeof fit, line, area.cols, 0);
-    screen_text(area.col + (t ? 0 : 1), area.row, fit, ACCENT_TEXT, BAR_BG);
-    if (why && fw_app.layout.body.rows > 0) {
-        ui_fit(fit, sizeof fit, why, area.cols > 4 ? area.cols - 4 : 1, 0);
-        screen_text(area.col + 2, fw_app.layout.body.row + (fw_app.layout.body.rows > 1 ? 1 : 0), fit, why_color, BG);
-    }
-    if (!t && flashrom_missing && fw_app.layout.body.rows > NSPI_ROWS) {
-        screen_text(area.col + 2, fw_app.layout.body.row + NSPI_ROWS + 1,
-                    _("flashrom is not installed. Press P to install flashrom with locachy-pkg."), ERROR, BG);
-    }
+    ui_put_fit(area.col + !t, area.row, line, area.cols - !t, 0, ACCENT_TEXT, BAR_BG);
+    struct ui_rect body = fw_app.layout.body;
+    if (!t && flashrom_missing && body.rows > NSPI_ROWS)
+        ui_put_fit(body.col + 2, body.row + NSPI_ROWS + (body.rows > NSPI_ROWS + 1),
+                   _("flashrom is not installed. Press P to install flashrom with locachy-pkg."), body.cols - 2, 0, ERROR, BG);
 }
 
 static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, void *arg)
@@ -526,24 +508,19 @@ static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, v
     (void)focused; (void)arg;
     char line[1024], fit[1024], val[256] = "", c1[128] = "";
     struct fw_table *t = list_tables[list_index()];
-    int hit_x = -1, hit_w = 0, hit_base = 0;
-    if (t == &mdevs) {
-        char copy[256], *toks[32], p1[160], p2[64], p3[128];
-        int nvars = mdev_parse_vars(mdevs.rows[i][MDEV_VARS], copy, toks);
-        const char *desc = mdevs.rows[i][MDEV_DESC][0] ? mdevs.rows[i][MDEV_DESC] : mdevs.rows[i][MDEV_PKG];
-        const char *v = mdev_var[i][0] ? mdev_var[i] : "-";
-        snprintf(val, sizeof val, nvars > 1 ? "< %s >" : "%s", v);
-        ui_pad(p1, sizeof p1, desc, 34);
-        ui_pad(p2, sizeof p2, mdevs.rows[i][MDEV_REC], 14);
-        ui_pad(p3, sizeof p3, val, 16);
-        snprintf(line, sizeof line, " %s %s %s %s", p1, p2, p3, mdevs.rows[i][MDEV_STATE]);
-        if (nvars > 1) {
-            hit_x = area.col + 1 + ui_cells(p1) + 1 + ui_cells(p2) + 1;
-            hit_w = ui_cells(p3);
+    int hit_x = area.col, hit_w = 0, hit_base = 0;
+    if (t) {
+        const char *fields[NFIELDS];
+        for (int j = 0; j < NFIELDS; j++) fields[j] = t->rows[i][j];
+        int arrows = -1;
+        if (t == &mdevs) {
+            char copy[256], *toks[2];
+            if (split_trimmed(fields[MDEV_VARS], ";", copy, sizeof copy, toks, 2) > 1) arrows = MDEV_VARS;
+            if (!fields[MDEV_DESC][0]) fields[MDEV_DESC] = fields[MDEV_PKG];
+            fields[MDEV_VARS] = mdev_var[i][0] ? mdev_var[i] : "-";
             hit_base = HIT_MDEV + 2 * i;
         }
-    } else if (t) {
-        format_columns(line, sizeof line, t->columns, &t->rows[i]);
+        format_columns(line, sizeof line, t->columns, fields, arrows, &hit_x, &hit_w);
     } else {
         static const char *const spi_lbls[NSPI_ROWS] = {
             N_("Programmer (-p)"), N_("Chip model (-c)"), N_("Target region"),
@@ -572,7 +549,7 @@ static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, v
     ui_fit(fit, sizeof fit, line, area.cols, 0);
     screen_fill(area.col, area.row, area.cols, 1, selected ? ACCENT : BG);
     screen_text(area.col, area.row, fit, selected ? ON_ACCENT : FG, selected ? ACCENT : BG);
-    if (hit_x >= 0 && hit_w > 0) {
+    if (hit_w > 0) {
         int left = hit_w / 2;
         int visible = ui_cells(fit) - (hit_x - area.col) - (strcmp(fit, line) != 0);
         if (hit_w > visible) hit_w = visible;
@@ -583,42 +560,38 @@ static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, v
     }
 }
 
-static void sync_app(struct ui_app *app)
+static void sync_app(struct ui_app *app, void *arg)
 {
+    (void)arg;
     int li = list_index();
     struct fw_table *t = list_tables[li];
-    int n = t ? (t == &devs && fwupd_missing ? 0 : t->n) : NSPI_ROWS;
-    if (sel[li] >= n) sel[li] = n > 0 ? n - 1 : 0;
-    if (sel[li] < 0) sel[li] = 0;
+    int missing = t == &devs && fwupd_missing;
+    int n = t ? (missing ? 0 : t->n) : NSPI_ROWS;
     app->tab_sel = page;
     app->list_count = n;
-    app->list_sel = sel[li];
+    app->list_sel = sel[li] = base_clamp(sel[li], 0, n > 0 ? n - 1 : 0);
     app->list_top = top_row[li];
     app->pane_visible = show_log;
-    app->notice = notice;
-    app->notice_role = notice_err ? THEME_ERROR : THEME_ACCENT_TEXT;
     app->timeout_ms = job_watch.id > 0 ? 300 : -1;
+    app->empty_msg = NULL;
+    app->empty_role = THEME_DIM;
+    if (missing) app->empty_msg = _("fwupd is not installed. Press P to install fwupd with locachy-pkg.");
+    else if (t && t->error[0]) {
+        snprintf(empty_text, sizeof empty_text, _(t->err_fmt), t->error);
+        app->empty_msg = empty_text;
+        app->empty_role = THEME_ERROR;
+    } else if (t && !n) app->empty_msg = _(t->empty_msg);
 
     if (show_log) {
-        char note_title[256] = "";
-        const char *note = row_note(note_title, sizeof note_title);
-        if (job_watch.id > 0) snprintf(pane_hdr, sizeof pane_hdr, _("Output: %.120s (running...)"), job_label);
-        else if (note) snprintf(pane_hdr, sizeof pane_hdr, "%s", note_title);
-        else snprintf(pane_hdr, sizeof pane_hdr, _("Output (%.200s)"), job_log[0] ? job_log : _("no job yet"));
-        app->pane_title = pane_hdr;
-        if (note) {
+        log_pane.arg = row_note(li, sel[li]);
+        if (log_pane.arg) {
+            app->pane_title = pane_hdr;
             log_pane.nlines = 1;
             log_pane.top = 0;
         } else {
-            output_log.top = log_pane.top;
-            output_log.view_rows = log_pane.area.rows > 0 ? (size_t)log_pane.area.rows : 1;
-            int fd = job_log[0] ? open(job_log, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
-            if (fd >= 0) {
-                if (ui_log_tail_fd(&output_log, fd) < 0 && errno != EAGAIN) ui_log_reset(&output_log);
-                close(fd);
-            } else ui_log_reset(&output_log);
-            log_pane.nlines = (int)(output_log.count + !!output_log.used);
-            log_pane.top = (int)output_log.top;
+            if (job_watch.id > 0) snprintf(pane_hdr, sizeof pane_hdr, _("Output: %.120s (running...)"), job_label);
+            else snprintf(pane_hdr, sizeof pane_hdr, _("Output (%.200s)"), job_log[0] ? job_log : _("no job yet"));
+            ui_app_sync_log_pane(app, &output_log, job_log, pane_hdr);
         }
     }
 
@@ -647,7 +620,7 @@ static void sync_app(struct ui_app *app)
 
 static void start_spi_job(const char *label, const char *op, const char *arg, int want_regions, long long exp_size)
 {
-    if (nprogs == 0) { say_notice(1, "%s", _(probe_failed)); return; }
+    if (nprogs == 0) { ui_notice_set(&notice, THEME_ERROR, "%s", _(probe_failed)); return; }
     const char *regs = want_regions ? cur_region()->spec : "", *args[10];
     char size[32];
     int n = 0;
@@ -660,266 +633,231 @@ static void start_spi_job(const char *label, const char *op, const char *arg, in
     start_job(label, op, args);
 }
 
-static int fwupd_key(int key, int cur)
-{
-    char hm[256] = "", drs[256] = "", chosen[PATH_MAX], q[320];
-    if (key == 'P' && fwupd_missing) {
-        start_job(_("Install fwupd"), "pkg-install", (const char *const[]){ "fwupd", NULL });
-    } else if (fwupd_missing) {
-        return 0;
-    } else if (key == 'r') {
-        start_fwupd_job(_("Refresh LVFS metadata"), "refresh", NULL, NULL);
-    } else if (in_releases && key == '\n' && rels.n > 0) {
-        char dev_id[256], kind[256], ver[256], uri[256], label[128];
-        snprintf(dev_id, sizeof dev_id, "%s", devs.rows[rel_dev_idx][DEV_ID]);
-        snprintf(kind, sizeof kind, "%s", rels.rows[cur][REL_KIND]);
-        snprintf(ver, sizeof ver, "%s", rels.rows[cur][REL_VERSION]);
-        snprintf(uri, sizeof uri, "%s", rels.rows[cur][REL_URI][0] ? rels.rows[cur][REL_URI] : kind);
-        snprintf(q, sizeof q, _("Y/N: %s %.60s to version %s?"), kind, devs.rows[rel_dev_idx][DEV_NAME], ver);
-        if (confirm_yes(q)) {
-            snprintf(label, sizeof label, "fwupd %s %s", kind, ver);
-            start_fwupd_job(label, "install-release", dev_id, uri);
-        }
-    } else if (in_releases) {
-        return 0;
-    } else if (key == 'u') {
-        if (confirm_yes(_("Y/N: Apply all pending LVFS firmware updates?")))
-            start_fwupd_job(_("fwupd update all"), "update", NULL, NULL);
-    } else if (key == 'i') {
-        open_user_dirs(hm, sizeof hm, drs, sizeof drs);
-        if (pick_file(hm[0] ? hm : "/root", "", _("Choose a .cab firmware archive (Enter):"), chosen, sizeof chosen)) {
-            snprintf(q, sizeof q, _("Y/N: Install firmware archive %.180s?"), chosen);
-            if (confirm_yes(q)) start_fwupd_job(_("fwupd local-install"), "local-install", chosen, NULL);
-        }
-    } else if (devs.n == 0) {
-        return 0;
-    } else if (key == 'v') {
-        start_fwupd_job(_("fwupd verify"), "verify", devs.rows[cur][DEV_ID], NULL);
-    } else if (key == 'k') {
-        char dev_id[256];
-        snprintf(dev_id, sizeof dev_id, "%s", devs.rows[cur][DEV_ID]);
-        snprintf(q, sizeof q, _("Y/N: Unlock device %.80s for firmware updates?"), devs.rows[cur][DEV_NAME]);
-        if (confirm_yes(q)) start_fwupd_job(_("fwupd unlock"), "unlock", dev_id, NULL);
-    } else if (key == '\n') {
-        load_releases(rel_dev_idx = cur);
-        in_releases = 1;
-    } else {
-        return 0;
-    }
-    return 1;
-}
-
-static int spi_key(int key, int cur)
-{
-    char chosen[PATH_MAX], reg[64], q[320];
-    struct stat st;
-    int lr = key == K_LEFT || key == K_RIGHT;
-    if (key == 'P' && flashrom_missing) {
-        start_job(_("Install flashrom"), "pkg-install", (const char *const[]){ "flashrom", NULL });
-    } else if ((lr || key == '\n') && cur == SPI_ROW_PROG) {
-        if (nprogs == 0) say_notice(1, "%s", _(probe_failed));
-        int next = nprogs ? (cur_prog + (key == K_LEFT ? nprogs - 1 : 1)) % nprogs : cur_prog;
-        if (next != cur_prog) { cur_prog = next; rebuild_region_opts(1); }
-    } else if (key == 'c') {
-        char spec[96] = "";
-        if (nprogs > 0) snprintf(spec, sizeof spec, "%s", progs[cur_prog].spec);
-        if (prompt_text(_("Custom flashrom -p programmer:"), spec, sizeof spec) && spec[0]) {
-            if (nprogs == 0) { cur_prog = 0; nprogs = 1; }
-            progs[cur_prog] = (struct spi_prog){ "", "custom", 0 };
-            snprintf(progs[cur_prog].spec, sizeof progs[cur_prog].spec, "%s", spec);
-            rebuild_region_opts(1);
-        }
-    } else if (key == '\n' && cur == SPI_ROW_CHIP) {
-        prompt_text(_("Chip name (-c, empty for auto):"), spi_chip, sizeof spi_chip);
-    } else if (lr && cur == SPI_ROW_REGIONS) {
-        if (nregion_opts > 1) cur_region_opt = (cur_region_opt + (key == K_LEFT ? nregion_opts - 1 : 1)) % nregion_opts;
-    } else if (key == '\n' && cur == SPI_ROW_REGIONS) {
-        snprintf(reg, sizeof reg, "%s", cur_region()->spec);
-        if (prompt_text(_("Target region(s) (comma-separated, empty for full chip):"), reg, sizeof reg)) {
-            trim_ws(reg);
-            snprintf(custom_region, sizeof custom_region, "%s", reg);
-            rebuild_region_opts(0);
-            for (int i = 0; i < nregion_opts; i++) if (strcmp(region_opts[i].spec, reg) == 0) cur_region_opt = i;
-        }
-    } else if (key == '\n' && cur == SPI_ROW_BACKUP_DIR) {
-        if (pick_file(backup_dir, "inode/directory", _("Choose backup folder (o on folder):"), chosen, sizeof chosen))
-            snprintf(backup_dir, sizeof backup_dir, "%s", chosen);
-    } else if (flashrom_missing) {
-        return 0;
-    } else if (key == 'p') {
-        start_spi_job(_("SPI probe"), "spi-probe", NULL, 0, 0);
-    } else if (key == 'b') {
-        start_spi_job(_("SPI 3x verified backup"), "spi-backup", backup_dir, 1, 0);
-    } else if ((key == 'v' || key == 'w') && nprogs == 0) {
-        say_notice(1, "%s", _(probe_failed));
-    } else if ((key == 'v' || key == 'w') &&
-               pick_file(backup_dir, "", _("Choose ROM/BIN image (Enter):"), chosen, sizeof chosen)) {
-        if (key == 'v') {
-            start_spi_job(_("SPI verify"), "spi-verify", chosen, 1, 0);
-        } else if (stat(chosen, &st) < 0 || st.st_size <= 0) {
-            say_notice(1, _("Cannot read %s."), chosen);
-        } else if (!cur_region()->spec[0] && detected_bytes > 0 && (long long)st.st_size != detected_bytes) {
-            say_notice(1, _("Refused: image is %lld B, but probed chip is %lld B."), (long long)st.st_size, detected_bytes);
-        } else {
-            long long expected = detected_bytes;
-            snprintf(q, sizeof q, _("Y/N: Write %.100s (%lld KiB) to %s [%s]?"), chosen,
-                     (long long)st.st_size / 1024, progs[cur_prog].spec, cur_region()->label);
-            if (confirm_yes(q)) start_spi_job(_("SPI write & verify"), "spi-write", chosen, 1, expected);
-        }
-    } else {
-        return key == 'v' || key == 'w';
-    }
-    return 1;
-}
-
-static int machine_fw_key(int key, int cur)
-{
-    char hm[256] = "", drs[256] = "", chosen[PATH_MAX], q[640];
-    if (key == 'r') {
-        load_mdevs();
-        if (mdevs.error[0]) say_notice(1, _("Machine firmware not read: %s"), mdevs.error);
-        else say_notice(0, "%s", _("Machine firmware list reloaded."));
-        return 1;
-    }
-    if (mdevs.n == 0 || cur < 0 || cur >= mdevs.n) return 0;
-    const char *pkg = mdevs.rows[cur][MDEV_PKG];
-    if (key == K_LEFT || key == K_RIGHT) {
-        char copy[256], *toks[32];
-        int n = mdev_parse_vars(mdevs.rows[cur][MDEV_VARS], copy, toks), at = 0;
-        if (n <= 1) return 0;
-        for (int i = 0; i < n; i++)
-            if (strcmp(toks[i], mdev_var[cur]) == 0) { at = i; break; }
-        snprintf(mdev_var[cur], sizeof mdev_var[0], "%s", toks[(at + (key == K_LEFT ? n - 1 : 1)) % n]);
-        return 1;
-    }
-    if (key == 'i') {
-        open_user_dirs(hm, sizeof hm, drs, sizeof drs);
-        if (pick_file(hm[0] ? hm : "/root", "", _("Choose stock firmware image to import (Enter):"), chosen, sizeof chosen)) {
-            char label[128];
-            snprintf(label, sizeof label, _("Import %.64s stock firmware"), pkg);
-            start_job(label, "fw-device-import", (const char *const[]){ pkg, chosen, NULL });
-        }
-        return 1;
-    }
-    if (key == 'c') {
-        char label[128];
-        snprintf(label, sizeof label, _("Check %.64s"), pkg);
-        start_job(label, "fw-device-check", (const char *const[]){ pkg, NULL });
-        return 1;
-    }
-    if (key == '\n' || key == 'w') {
-        const char *st = mdevs.rows[cur][MDEV_STATE];
-        if (strcmp(st, "ready") != 0) {
-            if (strcmp(st, "stock-missing") == 0)
-                say_notice(1, "%s", _("Import the verified stock firmware first (press i)."));
-            else if (strcmp(st, "stock-mismatch") == 0)
-                say_notice(1, "%s", _("Cached stock firmware failed SHA-256 check; re-import it (press i)."));
-            else
-                say_notice(1, "%s", _("Cannot flash this firmware package."));
-            return 1;
-        }
-        char out[1024], err[256], *f[8], *p = out;
-        char *const info_argv[] = { FW_HELPER, "device-info", (char *)pkg, mdev_var[cur], NULL };
-        int rc = run_capture(info_argv, out, sizeof out, err, sizeof err);
-        int nf = rc == 0 ? base_tsv_next(&p, f, 8) : 0;
-        if (rc != 0 || nf < 6 || strcmp(f[4], "ready") != 0 || !f[3][0] || strcmp(f[3], "-") == 0) {
-            say_notice(1, _("Cannot prepare flash for %.64s: %s"), pkg,
-                       err[0] ? err : nf >= 5 && f[4][0] ? f[4] : _("invalid device-info output"));
-            return 1;
-        }
-        char pkg_c[128], var_c[64], lbl_c[160], sha_c[96], ac_c[16], rev_c[64] = "";
-        snprintf(pkg_c, sizeof pkg_c, "%s", f[0]);
-        snprintf(var_c, sizeof var_c, "%s", f[1]);
-        snprintf(lbl_c, sizeof lbl_c, "%s", f[2]);
-        snprintf(sha_c, sizeof sha_c, "%s", f[3]);
-        snprintf(ac_c, sizeof ac_c, "%s", f[5]);
-        if (nf >= 7 && f[6][0] && strcmp(f[6], "-") != 0) snprintf(rev_c, sizeof rev_c, "%s", f[6]);
-        if (rev_c[0])
-            snprintf(q, sizeof q,
-                     _("Y/N: Flash %.64s variant %.32s (%.120s)?\nStock base: %.48s\nTarget SHA-256: %.64s%s"),
-                     pkg_c, var_c, lbl_c, rev_c, sha_c,
-                     strcmp(ac_c, "1") == 0 ? _("\nAC power required.") : "");
-        else
-            snprintf(q, sizeof q,
-                     _("Y/N: Flash %.64s variant %.32s (%.120s)?\nTarget SHA-256: %.64s%s"),
-                     pkg_c, var_c, lbl_c, sha_c,
-                     strcmp(ac_c, "1") == 0 ? _("\nAC power required.") : "");
-        if (confirm_yes(q)) {
-            char label[128];
-            snprintf(label, sizeof label, _("Flash %.64s (%.32s)"), pkg_c, var_c);
-            start_job(label, "fw-device-flash", (const char *const[]){ pkg_c, var_c, NULL });
-        }
-        return 1;
-    }
-    return 0;
-}
-
 static int dispatch_key(struct ui_app *app, int key, int mods)
 {
     int act = key_list_action(key, mods), li = list_index();
-    sel[li] = app->list_sel;
-    top_row[li] = app->list_top;
-    if (act == ACT_HELP) { help_cb(NULL); return quit_asked ? UI_APP_QUIT : UI_APP_REDRAW; }
     if (act == ACT_NEXT_TAB || act == ACT_PREV_TAB) {
         in_releases = 0;
         page = (page + (act == ACT_PREV_TAB ? NPAGES - 1 : 1)) % NPAGES;
         app->focus = UI_FOCUS_LIST;
-        sync_app(app);
         return UI_APP_REDRAW;
     }
     if (act == ACT_CANCEL || act == ACT_UP || act == ACT_BACK || key == '\b') {
-        int was = in_releases;
+        if (!in_releases) return UI_APP_CONT;
         in_releases = 0;
-        sync_app(app);
-        return was ? UI_APP_REDRAW : UI_APP_CONT;
+        return UI_APP_REDRAW;
     }
     if (mods & (KEYS_ALT | KEYS_META)) return UI_APP_CONT;
-    int changed = 0;
-    if (key == 'l') { show_log = !show_log; changed = 1; }
-    else if (page == PAGE_FWUPD) changed = fwupd_key(key, sel[li]);
-    else if (page == PAGE_BIOS && key == 'r') {
-        char *const bios_argv[] = { FW_HELPER, "bios-list", NULL };
-        load_table(&battrs, bios_argv);
-        if (battrs.error[0]) say_notice(1, _("BIOS settings not read: %s"), battrs.error);
-        else say_notice(0, "%s", _("BIOS settings reloaded."));
+    if (key == 'l') { show_log = !show_log; return UI_APP_REDRAW; }
+    int changed = 0, cur = sel[li], lr = key == K_LEFT || key == K_RIGHT;
+    char chosen[PATH_MAX], q[640], label[128];
+    switch (li) {
+    case LIST_RELEASES:
+    case PAGE_FWUPD:
         changed = 1;
-    } else if (page == PAGE_BIOS && battrs.n > 0 && (key == '\n' || key == K_LEFT || key == K_RIGHT)) {
-        int idx = sel[li], step = key == K_LEFT ? -1 : key == K_RIGHT ? 1 : 0, n = 0, at = -1;
-        char value[128] = "", copy[256], name[256], out[512], err[256], q[160], label[128];
+        if (key == 'P' && fwupd_missing) {
+            start_job(_("Install fwupd"), "pkg-install", (const char *const[]){ "fwupd", NULL });
+        } else if (fwupd_missing) {
+            changed = 0;
+        } else if (key == 'r') {
+            start_job(_("Refresh LVFS metadata"), "fw-refresh", (const char *const[]){ NULL });
+        } else if (in_releases && key == '\n' && rels.n > 0) {
+            const char *kind = rels.rows[cur][REL_KIND], *ver = rels.rows[cur][REL_VERSION];
+            const char *uri = rels.rows[cur][REL_URI][0] ? rels.rows[cur][REL_URI] : kind;
+            snprintf(q, sizeof q, _("Y/N: %s %.60s to version %s?"), kind, devs.rows[rel_dev_idx][DEV_NAME], ver);
+            if (confirm_yes(q)) {
+                snprintf(label, sizeof label, "fwupd %s %s", kind, ver);
+                start_job(label, "fw-install-release", (const char *const[]){ devs.rows[rel_dev_idx][DEV_ID], uri, NULL });
+            }
+        } else if (in_releases) {
+            changed = 0;
+        } else if (key == 'u') {
+            if (confirm_yes(_("Y/N: Apply all pending LVFS firmware updates?")))
+                start_job(_("fwupd update all"), "fw-update", (const char *const[]){ NULL });
+        } else if (key == 'i') {
+            if (pick_file(NULL, "", _("Choose a .cab firmware archive (Enter):"), chosen, sizeof chosen)) {
+                snprintf(q, sizeof q, _("Y/N: Install firmware archive %.180s?"), chosen);
+                if (confirm_yes(q)) start_job(_("fwupd local-install"), "fw-local-install", (const char *const[]){ chosen, NULL });
+            }
+        } else if (devs.n == 0) {
+            changed = 0;
+        } else if (key == 'v') {
+            start_job(_("fwupd verify"), "fw-verify", (const char *const[]){ devs.rows[cur][DEV_ID], NULL });
+        } else if (key == 'k') {
+            snprintf(q, sizeof q, _("Y/N: Unlock device %.80s for firmware updates?"), devs.rows[cur][DEV_NAME]);
+            if (confirm_yes(q)) start_job(_("fwupd unlock"), "fw-unlock", (const char *const[]){ devs.rows[cur][DEV_ID], NULL });
+        } else if (key == '\n') {
+            load_releases(rel_dev_idx = cur);
+            in_releases = 1;
+        } else {
+            changed = 0;
+        }
+        break;
+    case PAGE_BIOS: {
+        char *const bios_argv[] = { FW_HELPER, "bios-list", NULL };
+        if (key == 'r') {
+            load_table(&battrs, bios_argv);
+            if (battrs.error[0]) ui_notice_set(&notice, THEME_ERROR, _(battrs.err_fmt), battrs.error);
+            else ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("BIOS settings reloaded."));
+            return UI_APP_REDRAW;
+        }
+        if (!battrs.n || (key != '\n' && !lr)) return UI_APP_CONT;
+        int step = key == K_LEFT ? -1 : key == K_RIGHT ? 1 : 0, n = 0, at = -1;
+        char value[128] = "", copy[256], name[256], out[512], err[256];
         const char *opts[33];
-        snprintf(name, sizeof name, "%s", battrs.rows[idx][BIOS_NAME]);
-        snprintf(copy, sizeof copy, "%s", battrs.rows[idx][BIOS_POSSIBLE]);
+        snprintf(name, sizeof name, "%s", battrs.rows[cur][BIOS_NAME]);
+        snprintf(copy, sizeof copy, "%s", battrs.rows[cur][BIOS_POSSIBLE]);
         for (char *tok = strchr(copy, ';') ? strtok(copy, ";") : NULL; tok && n < 32; tok = strtok(NULL, ";")) {
-            if (strcmp(tok, battrs.rows[idx][BIOS_CURRENT]) == 0) at = n;
+            if (strcmp(tok, battrs.rows[cur][BIOS_CURRENT]) == 0) at = n;
             opts[n++] = tok;
         }
         opts[n] = NULL;
         int ok = 0;
         if (n && step) { snprintf(value, sizeof value, "%s", opts[at < 0 ? 0 : (at + (step > 0 ? 1 : n - 1)) % n]); ok = 1; }
         else if (n) {
-            int ch = ui_menu(2 + ui_cells(ui_pad(label, sizeof label, name, 34)), app->layout.body.row + idx - top_row[PAGE_BIOS], opts);
+            int ch = ui_menu(2 + ui_cells(ui_pad(label, sizeof label, name, 34)), app->layout.body.row + cur - top_row[PAGE_BIOS], opts);
             if (ch == UI_MENU_QUIT) quit_asked = 1;
             else if (ch >= 0) { snprintf(value, sizeof value, "%s", opts[ch]); ok = 1; }
         } else if (!step) {
-            const char *cur = battrs.rows[idx][BIOS_CURRENT];
-            snprintf(value, sizeof value, "%s", strcmp(cur, "-") == 0 ? "" : cur);
+            const char *val = battrs.rows[cur][BIOS_CURRENT];
+            snprintf(value, sizeof value, "%s", strcmp(val, "-") == 0 ? "" : val);
             snprintf(q, sizeof q, _("Set %.80s to:"), name);
-            ok = prompt_text(q, value, sizeof value);
+            ok = ui_prompt_ask(&firmware_prompt, q, value, sizeof value, 0) == 1;
         }
         if (ok) {
             char *const set_argv[] = { FW_HELPER, "bios-set", name, value, NULL };
-            char *const list_argv[] = { FW_HELPER, "bios-list", NULL };
             int rc = run_capture(set_argv, out, sizeof out, err, sizeof err);
             out[strcspn(out, "\r\n")] = '\0';
-            load_table(&battrs, list_argv);
-            if (rc == 0) say_notice(0, "%s", out[0] ? out : _("BIOS setting updated."));
-            else say_notice(1, _("Could not change %s: %s"), name, err);
+            load_table(&battrs, bios_argv);
+            if (rc == 0) ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", out[0] ? out : _("BIOS setting updated."));
+            else ui_notice_set(&notice, THEME_ERROR, _("Could not change %s: %s"), name, err);
         }
         changed = 1;
-    } else if (page == PAGE_SPI) changed = spi_key(key, sel[li]);
-    else if (page == PAGE_MACHINE) changed = machine_fw_key(key, sel[li]);
+        break;
+    }
+    case PAGE_SPI: {
+        char reg[64];
+        struct stat st;
+        changed = 1;
+        if (key == 'P' && flashrom_missing) {
+            start_job(_("Install flashrom"), "pkg-install", (const char *const[]){ "flashrom", NULL });
+        } else if ((lr || key == '\n') && cur == SPI_ROW_PROG) {
+            if (nprogs == 0) ui_notice_set(&notice, THEME_ERROR, "%s", _(probe_failed));
+            int next = nprogs ? (cur_prog + (key == K_LEFT ? nprogs - 1 : 1)) % nprogs : cur_prog;
+            if (next != cur_prog) { cur_prog = next; rebuild_region_opts(1); }
+        } else if (key == 'c') {
+            char spec[96] = "";
+            if (nprogs > 0) snprintf(spec, sizeof spec, "%s", progs[cur_prog].spec);
+            if (ui_prompt_ask(&firmware_prompt, _("Custom flashrom -p programmer:"), spec, sizeof spec, 0) == 1 && spec[0]) {
+                if (nprogs == 0) { cur_prog = 0; nprogs = 1; }
+                progs[cur_prog] = (struct spi_prog){ "", "custom", 0 };
+                snprintf(progs[cur_prog].spec, sizeof progs[cur_prog].spec, "%s", spec);
+                rebuild_region_opts(1);
+            }
+        } else if (key == '\n' && cur == SPI_ROW_CHIP) {
+            ui_prompt_ask(&firmware_prompt, _("Chip name (-c, empty for auto):"), spi_chip, sizeof spi_chip, 0);
+        } else if (lr && cur == SPI_ROW_REGIONS) {
+            if (nregion_opts > 1) cur_region_opt = (cur_region_opt + (key == K_LEFT ? nregion_opts - 1 : 1)) % nregion_opts;
+        } else if (key == '\n' && cur == SPI_ROW_REGIONS) {
+            snprintf(reg, sizeof reg, "%s", cur_region()->spec);
+            if (ui_prompt_ask(&firmware_prompt, _("Target region(s) (comma-separated, empty for full chip):"), reg, sizeof reg, 0) == 1) {
+                base_copy_z(custom_region, sizeof custom_region, trim_ws(reg));
+                rebuild_region_opts(0);
+                for (int i = 0; i < nregion_opts; i++) if (strcmp(region_opts[i].spec, custom_region) == 0) cur_region_opt = i;
+            }
+        } else if (key == '\n' && cur == SPI_ROW_BACKUP_DIR) {
+            if (pick_file(backup_dir, "inode/directory", _("Choose backup folder (o on folder):"), chosen, sizeof chosen))
+                snprintf(backup_dir, sizeof backup_dir, "%s", chosen);
+        } else if (flashrom_missing) {
+            changed = 0;
+        } else if (key == 'p') {
+            start_spi_job(_("SPI probe"), "spi-probe", NULL, 0, 0);
+        } else if (key == 'b') {
+            start_spi_job(_("SPI 3x verified backup"), "spi-backup", backup_dir, 1, 0);
+        } else if ((key == 'v' || key == 'w') && nprogs == 0) {
+            ui_notice_set(&notice, THEME_ERROR, "%s", _(probe_failed));
+        } else if ((key == 'v' || key == 'w') &&
+                   pick_file(backup_dir, "", _("Choose ROM/BIN image (Enter):"), chosen, sizeof chosen)) {
+            if (key == 'v') {
+                start_spi_job(_("SPI verify"), "spi-verify", chosen, 1, 0);
+            } else if (stat(chosen, &st) < 0 || st.st_size <= 0) {
+                ui_notice_set(&notice, THEME_ERROR, _("Cannot read %s."), chosen);
+            } else if (!cur_region()->spec[0] && detected_bytes > 0 && (long long)st.st_size != detected_bytes) {
+                ui_notice_set(&notice, THEME_ERROR, _("Refused: image is %lld B, but probed chip is %lld B."), (long long)st.st_size, detected_bytes);
+            } else {
+                snprintf(q, sizeof q, _("Y/N: Write %.100s (%lld KiB) to %s [%s]?"), chosen,
+                         (long long)st.st_size / 1024, progs[cur_prog].spec, cur_region()->label);
+                if (confirm_yes(q)) start_spi_job(_("SPI write & verify"), "spi-write", chosen, 1, detected_bytes);
+            }
+        } else {
+            changed = key == 'v' || key == 'w';
+        }
+        break;
+    }
+    case PAGE_MACHINE:
+        if (key == 'r') {
+            load_mdevs();
+            if (mdevs.error[0]) ui_notice_set(&notice, THEME_ERROR, _(mdevs.err_fmt), mdevs.error);
+            else ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Machine firmware list reloaded."));
+            changed = 1;
+        } else if (mdevs.n > 0 && cur >= 0 && cur < mdevs.n) {
+            const char *pkg = mdevs.rows[cur][MDEV_PKG];
+            if (lr) {
+                char copy[256], *toks[32];
+                int n = split_trimmed(mdevs.rows[cur][MDEV_VARS], ";", copy, sizeof copy, toks, 32), at = 0;
+                if (n > 1) {
+                    for (int i = 0; i < n; i++) if (strcmp(toks[i], mdev_var[cur]) == 0) { at = i; break; }
+                    snprintf(mdev_var[cur], sizeof mdev_var[0], "%s", toks[(at + (key == K_LEFT ? n - 1 : 1)) % n]);
+                    changed = 1;
+                }
+            } else if (key == 'i') {
+                if (pick_file(NULL, "", _("Choose stock firmware image to import (Enter):"), chosen, sizeof chosen)) {
+                    snprintf(label, sizeof label, _("Import %.64s stock firmware"), pkg);
+                    start_job(label, "fw-device-import", (const char *const[]){ pkg, chosen, NULL });
+                }
+                changed = 1;
+            } else if (key == 'c') {
+                snprintf(label, sizeof label, _("Check %.64s"), pkg);
+                start_job(label, "fw-device-check", (const char *const[]){ pkg, NULL });
+                changed = 1;
+            } else if (key == '\n' || key == 'w') {
+                const char *st = mdevs.rows[cur][MDEV_STATE];
+                changed = 1;
+                if (strcmp(st, "ready") != 0) {
+                    ui_notice_set(&notice, THEME_ERROR, "%s",
+                               strcmp(st, "stock-missing") == 0 ? _("Import the verified stock firmware first (press i).") :
+                               strcmp(st, "stock-mismatch") == 0 ? _("Cached stock firmware failed SHA-256 check; re-import it (press i).") :
+                               _("Cannot flash this firmware package."));
+                } else {
+                    char out[1024], err[256], *f[8], *p = out;
+                    char *const info_argv[] = { FW_HELPER, "device-info", (char *)pkg, mdev_var[cur], NULL };
+                    int rc = run_capture(info_argv, out, sizeof out, err, sizeof err);
+                    int nf = rc == 0 ? base_tsv_next(&p, f, 8) : 0;
+                    if (rc != 0 || nf < 6 || strcmp(f[4], "ready") != 0 || !f[3][0] || strcmp(f[3], "-") == 0) {
+                        ui_notice_set(&notice, THEME_ERROR, _("Cannot prepare flash for %.64s: %s"), pkg,
+                                   err[0] ? err : nf >= 5 && f[4][0] ? f[4] : _("invalid device-info output"));
+                    } else {
+                        const char *rev = nf >= 7 && f[6][0] && strcmp(f[6], "-") != 0 ? f[6] : NULL;
+                        const char *ac = strcmp(f[5], "1") == 0 ? _("\nAC power required.") : "";
+                        if (rev)
+                            snprintf(q, sizeof q,
+                                     _("Y/N: Flash %.64s variant %.32s (%.120s)?\nStock base: %.48s\nTarget SHA-256: %.64s%s"),
+                                     f[0], f[1], f[2], rev, f[3], ac);
+                        else
+                            snprintf(q, sizeof q,
+                                     _("Y/N: Flash %.64s variant %.32s (%.120s)?\nTarget SHA-256: %.64s%s"),
+                                     f[0], f[1], f[2], f[3], ac);
+                        if (confirm_yes(q)) {
+                            snprintf(label, sizeof label, _("Flash %.64s (%.32s)"), f[0], f[1]);
+                            start_job(label, "fw-device-flash", (const char *const[]){ f[0], f[1], NULL });
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
     if (quit_asked) return UI_APP_QUIT;
-    sync_app(app);
     return changed ? UI_APP_REDRAW : UI_APP_CONT;
 }
 
@@ -927,33 +865,30 @@ static int fw_input(struct ui_app *app, const struct ui_input *in, void *arg)
 {
     (void)arg;
     const struct pointer_event *e = in->pointer.event;
-    if (show_log && e && !e->wheel &&
+    if (app->layout.pane.rows > 0 && e && !e->wheel &&
         textsel_pointer_copy(e, in->pointer.hit == UI_APP_HIT_PANE && e->row >= log_pane.area.row,
                              NULL, NULL) != TEXTSEL_NONE) return UI_APP_REDRAW;
-    if (show_log && in->action == ACT_COPY && textsel_active()) {
-        char *text = textsel_get(), msg[256];
-        int r = textsel_copy(0, text, msg, sizeof msg);
+    if (app->layout.pane.rows > 0 && in->action == ACT_COPY && textsel_active()) {
+        char *text = textsel_get();
+        textsel_copy_to_notice(0, text, &notice);
         free(text);
-        if (msg[0]) say_notice(r == 1, "%s", msg);
-        sync_app(app);
         return UI_APP_REDRAW;
     }
     return UI_APP_PASS;
 }
 
-static int fw_on_tick(struct ui_app *app, void *arg)
+static void fw_frame(struct ui_app *app, int cols, int rows, void *arg)
+{
+    (void)app; (void)cols; (void)rows; (void)arg;
+    if (show_log) textsel_frame();
+}
+
+static void fw_post_paint(struct ui_app *app, void *arg)
 {
     (void)arg;
-    if (quit_asked) return UI_APP_QUIT;
-    int changed = check_job(base_monotonic());
-    sync_app(app);
-    if (changed || job_watch.id > 0 || app->dirty || app->layout.cols != screen_cols() || app->layout.rows != screen_rows()) {
-        if (show_log) textsel_frame();
-        else textsel_clear();
-        ui_app_draw(app);
-        if (textsel_active()) { textsel_draw(ON_ACCENT, ACCENT); screen_flush(); }
-    }
-    return UI_APP_CONT;
+    top_row[list_index()] = app->list_top;
+    if (app->layout.pane.rows > 0) textsel_draw(ON_ACCENT, ACCENT);
+    else textsel_clear();
 }
 
 static int fw_on_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
@@ -962,23 +897,19 @@ static int fw_on_event(struct ui_app *app, enum ui_app_event ev, int index, int 
     (void)arg;
     int li = list_index();
     sel[li] = app->list_sel;
-    top_row[li] = app->list_top;
     switch (ev) {
-    case UI_APP_EV_SHOWN: load_all(); check_job(base_monotonic()); sync_app(app); return UI_APP_REDRAW;
-    case UI_APP_EV_TAB: page = index; in_releases = 0; sync_app(app); return UI_APP_REDRAW;
-    case UI_APP_EV_SELECT: sel[li] = index; sync_app(app); return UI_APP_REDRAW;
-    case UI_APP_EV_ACTIVATE: sel[li] = index; return dispatch_key(app, '\n', 0);
-    case UI_APP_EV_BUTTON: return dispatch_key(app, index, 0);
-    case UI_APP_EV_CANCEL: if (!in_releases) return UI_APP_CONT; in_releases = 0; sync_app(app); return UI_APP_REDRAW;
+    case UI_APP_EV_SHOWN: load_all(); return UI_APP_REDRAW;
+    case UI_APP_EV_TAB: page = index; in_releases = 0; return UI_APP_REDRAW;
+    case UI_APP_EV_ACTIVATE: return dispatch_key(app, '\n', 0);
+    case UI_APP_EV_BUTTON: return index == K_F1 ? ui_app_step(app, index, 0) : dispatch_key(app, index, 0);
+    case UI_APP_EV_CANCEL: return dispatch_key(app, key, mods);
     case UI_APP_EV_POINTER:
         if (ptr && ptr->event && ptr->event->pressed && ptr->event->button == BTN_LEFT) {
-            if (page == PAGE_SPI && index >= HIT_SPI && index - HIT_SPI < 2 * NSPI_ROWS) {
-                sel[PAGE_SPI] = app->list_sel = (index - HIT_SPI) / 2;
-                return dispatch_key(app, (index - HIT_SPI) % 2 ? K_RIGHT : K_LEFT, 0);
-            }
-            if (page == PAGE_MACHINE && index >= HIT_MDEV && index - HIT_MDEV < 2 * mdevs.n) {
-                sel[PAGE_MACHINE] = app->list_sel = (index - HIT_MDEV) / 2;
-                return dispatch_key(app, (index - HIT_MDEV) % 2 ? K_RIGHT : K_LEFT, 0);
+            int base = page == PAGE_SPI ? HIT_SPI : page == PAGE_MACHINE ? HIT_MDEV : -1;
+            int lim = page == PAGE_SPI ? NSPI_ROWS : mdevs.n;
+            if (base >= 0 && index >= base && index - base < 2 * lim) {
+                sel[page] = app->list_sel = (index - base) / 2;
+                return dispatch_key(app, (index - base) % 2 ? K_RIGHT : K_LEFT, 0);
             }
         }
         return UI_APP_CONT;
@@ -1000,10 +931,9 @@ int main(int argc, char **argv)
     load_all();
     screen_open(BASE_FONT);
     keys_open();
-    if (!notice[0])
-        say_notice(0, "%s", _("Ctrl+Tab switches between Devices, BIOS Settings, SPI Flash and Machine Firmware."));
+    if (!notice.text[0])
+        ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Ctrl+Tab switches between Devices, BIOS Settings, SPI Flash and Machine Firmware."));
     job_watch.next = 0;
-    check_job(base_monotonic());
     log_pane.line = pane_line_cb;
     fw_app = (struct ui_app){
         .bar_title = _("firmware"),
@@ -1012,10 +942,10 @@ int main(int argc, char **argv)
         .draw_row = draw_row_cb, .wheel_moves_sel = 1,
         .pane = &log_pane, .pane_min_rows = 4, .pane_pct = 35,
         .focus = UI_FOCUS_LIST, .timeout_ms = -1, .retain_frame = 1,
-        .on_tick = fw_on_tick, .on_event = fw_on_event, .on_help = help_cb,
-        .on_input = fw_input,
+        .help = { _("Firmware keys"), firmware_keys }, .notice_buf = &notice,
+        .on_tick = fw_on_tick, .on_event = fw_on_event, .on_input = fw_input,
+        .on_sync = sync_app, .on_frame = fw_frame, .post_paint = fw_post_paint,
     };
-    sync_app(&fw_app);
     ui_app_run(&fw_app);
     ui_log_dispose(&output_log);
     return 0;

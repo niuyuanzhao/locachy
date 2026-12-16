@@ -4,13 +4,16 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <linux/magic.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/statfs.h>
 #include <unistd.h>
 
 #include "base.h"
+#include "file-io.h"
 #include "internal.h"
 
 static int read_events(int fd, struct cgroup_events *out)
@@ -50,6 +53,19 @@ int cgroup_events_at(int dirfd, const char *path, struct cgroup_events *out)
     return result;
 }
 
+int cgroup_app_state(const char *root, const char *name)
+{
+    if (!root || !*root || !base_valid_app_name(name, 1)) { errno = EINVAL; return -1; }
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/app_%s/cgroup.events", root, name);
+    if (n < 0 || (size_t)n >= sizeof path) { errno = ENAMETOOLONG; return -1; }
+    struct cgroup_events s;
+    if (cgroup_events_at(AT_FDCWD, path, &s) < 0) return -1;
+    if (s.populated == 0) return 0;
+    if (s.populated < 0 || s.frozen < 0) { errno = EPROTO; return -1; }
+    return 1 + s.frozen;
+}
+
 int cgroup_populated(const char *events_path)
 {
     struct cgroup_events s;
@@ -64,16 +80,7 @@ int cgroup_frozen(const char *events_path)
 
 int cgroup_write(int dirfd, const char *path, const char *value)
 {
-    if (!path || !value || !*value) { errno = EINVAL; return -1; }
-    int fd = openat(dirfd, path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return -1;
-    size_t len = strlen(value);
-    ssize_t n;
-    do { n = write(fd, value, len); } while (n < 0 && errno == EINTR);
-    int saved = n < 0 ? errno : (size_t)n != len ? EIO : 0;
-    if (close(fd) < 0 && !saved) saved = errno;
-    if (saved) { errno = saved; return -1; }
-    return 0;
+    return base_write_file(dirfd, path, value);
 }
 
 int cgroup_wait_event(int dirfd, const char *key, int want, int timeout_ms)

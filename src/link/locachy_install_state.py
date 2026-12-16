@@ -6,8 +6,8 @@ its completion record before it starts. Only success records are reusable; the
 install-id and partition/ESP checks remain the installer's responsibility.
 """
 import argparse
+from functools import partial, partialmethod
 import hashlib
-import json
 import os
 from pathlib import Path
 import stat
@@ -18,6 +18,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import locachy_config  # noqa: E402  (also run directly under -I)
+import locachy_upstream  # noqa: E402
 
 SCHEMA = 1
 # Account creation and hardware enrollment are separate, once-only operations:
@@ -46,45 +47,12 @@ BUILD_ENV = ("WITH_IME", "WITH_FEATURES", "WITH_EXTRA_PACKAGES", "WITH_REPOS", "
 
 
 def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(locachy_config.json_bytes(value, indent=None, compact=True, newline=False)).hexdigest()
 
 
 def files_digest(root, names):
     """Hash names and bytes, not timestamps, git commits or cache outputs."""
-    root = Path(root)
-    h = hashlib.sha256()
-    for name in sorted(set(names)):
-        source = root / name
-        paths = sorted(source.rglob("*")) if source.is_dir() else [source]
-        for path in paths:
-            relative = path.relative_to(root)
-            if "__pycache__" in relative.parts or path.suffix == ".pyc":
-                continue
-            if path.is_symlink():
-                # Source trees can carry intentional relative links (for
-                # example generated protocol aliases). Hash their target, but
-                # never follow a link outside the checkout.
-                target = (path.parent / os.readlink(path)).resolve()
-                if not target.is_relative_to(root.resolve()):
-                    raise ValueError(f"installation input symlink leaves source: {path}")
-                h.update(str(relative).encode() + b"\0symlink\0" + os.readlink(path).encode() + b"\0")
-                continue
-            if not path.exists():
-                h.update(str(relative).encode() + b"\0missing\0")
-            elif path.is_file():
-                h.update(str(relative).encode() + b"\0")
-                with path.open("rb") as f:
-                    for chunk in iter(lambda: f.read(128 * 1024), b""):
-                        h.update(chunk)
-                h.update(b"\0")
-    return h.hexdigest()
-
-
-def installed_digest(root):
-    """The target ABI/toolchain, by package identity (not pacman's timestamps)."""
-    from locachy_stack import parse_desc_file  # the one pacman desc reader
-    fields = [parse_desc_file(path) for path in sorted((Path(root) / "var/lib/pacman/local").glob("*/desc"))]
-    return digest([[f.get("NAME", []), f.get("VERSION", [])] for f in fields])
+    return locachy_upstream.tree_digest(root, format="installer", names=names)
 
 
 def build_input(source, root, stage, level, cpu):
@@ -92,22 +60,28 @@ def build_input(source, root, stage, level, cpu):
     result = {"files": files_digest(source, names), "level": level, "cpu": cpu,
               "selection": {name: os.environ.get(name, "") for name in BUILD_ENV}}
     if stage != "sources":
-        result["installed"] = installed_digest(root)
+        from locachy_stack import parse_desc_file
+        # Target ABI/toolchain: package identities, not pacman's timestamps.
+        paths = sorted((Path(root) / "var/lib/pacman/local").glob("*/desc"))
+        result["installed"] = digest([[f.get("NAME", []), f.get("VERSION", [])] for f in map(parse_desc_file, paths)])
     if stage == "packages":
         result["manifest"] = files_digest(root, ("etc/locachy/packages",))
     return digest(result)
 
 
-def write_json(path, value):
-    write_text(path, json.dumps(value, indent=1, sort_keys=True) + "\n")
-
-
-def write_text(path, text):
+def _write_state(path, value, *, as_json):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError(f"installation state must not be a symlink: {path}")
-    locachy_config.atomic_write_bytes(path, text.encode("utf-8"), 0o600, parent_nofollow=True)
+    if as_json:
+        locachy_config.write_json_record(path, value, locked=False, indent=1, parent_nofollow=True)
+    else:
+        locachy_config.atomic_write_bytes(path, value.encode("utf-8"), 0o600, parent_nofollow=True)
+
+
+write_json = partial(_write_state, as_json=True)
+write_text = partial(_write_state, as_json=False)
 
 
 class Stages:
@@ -117,7 +91,7 @@ class Stages:
         if self.path.exists():
             if self.path.is_symlink() or not stat.S_ISREG(self.path.stat().st_mode):
                 raise ValueError("installation stage record is not a regular file")
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = locachy_config.read_json_record(self.path)
             if data.get("schema") != SCHEMA or not isinstance(data.get("stages"), dict):
                 raise ValueError("unsupported installation stage record")
             self.stages = data["stages"]
@@ -126,19 +100,21 @@ class Stages:
         entry = self.stages.get(stage, {})
         return entry.get("input") != fingerprint or entry.get("success") is not True
 
-    def begin(self, stage):
+    def _transition(self, stage, fingerprint=None, *, success):
         if stage not in DEPENDENTS:
             raise ValueError("unknown installation stage: " + stage)
-        for name in (stage,) + DEPENDENTS[stage]:
-            self.stages.pop(name, None)
-        self.save()
+        if success:
+            self.stages[stage] = {"input": fingerprint, "success": True, "generation": uuid.uuid4().hex,
+                                  "completed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        else:
+            for name in (stage,) + DEPENDENTS[stage]:
+                self.stages.pop(name, None)
+            if fingerprint is not None:
+                self.stages[stage] = {"input": fingerprint, "success": False}
+        write_json(self.path, {"schema": SCHEMA, "stages": self.stages})
 
-    def complete(self, stage, fingerprint):
-        if stage not in DEPENDENTS:
-            raise ValueError("unknown installation stage: " + stage)
-        self.stages[stage] = {"input": fingerprint, "success": True, "generation": uuid.uuid4().hex,
-                              "completed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        self.save()
+    begin = partialmethod(_transition, success=False)
+    complete = partialmethod(_transition, success=True)
 
     def run(self, stage, inputs, action, *, present=True):
         fingerprint = digest(inputs)
@@ -151,9 +127,6 @@ class Stages:
         self.complete(stage, fingerprint)
         return True
 
-    def save(self):
-        write_json(self.path, {"schema": SCHEMA, "stages": self.stages})
-
 
 def rebuild_patches(source, root):
     """A changed installer overlay is not satisfied by an old same-version AUR package."""
@@ -161,7 +134,7 @@ def rebuild_patches(source, root):
     path = root / ".locachy-installer/aur-patches.json"
     if path.is_symlink():
         raise ValueError("AUR patch record must not be a symlink")
-    before = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    before = locachy_config.read_json_record(path, default={})
     if not isinstance(before, dict):
         raise ValueError("invalid AUR patch record")
     current = {p.stem: files_digest(source, (str(p.relative_to(source)),))

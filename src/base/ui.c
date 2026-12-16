@@ -5,7 +5,9 @@
 #endif
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
@@ -89,6 +91,15 @@ struct ui_input ui_input_decode(int key, int mods, int list)
     return in;
 }
 
+void ui_notice_set(struct ui_notice *n, int role, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(n->text, sizeof n->text, fmt, ap);
+    va_end(ap);
+    n->role = role;
+}
+
 int ui_cells(const char *s) { return base_utf8_measure(s, BASE_UTF8_TOLERANT, screen_char_cells); }
 
 void ui_fit(char *out, size_t size, const char *s, int cells, int pad)
@@ -105,6 +116,20 @@ void ui_fit(char *out, size_t size, const char *s, int cells, int pad)
         for (int spaces = cells - ui_cells(out); spaces-- > 0 && len + 1 < size;) out[len++] = ' ';
         out[len] = '\0';
     }
+}
+
+void ui_put_fit_to(ui_pane_put_fn put, int col, int row, const char *s, int width, int pad,
+                   uint32_t fg, uint32_t bg)
+{
+    if (!s || width <= 0) return;
+    char fit[512];
+    ui_fit(fit, sizeof fit, s, width, pad);
+    put(col, row, fit, fg, bg);
+}
+
+void ui_put_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg)
+{
+    ui_put_fit_to(screen_text, col, row, s, width, pad, fg, bg);
 }
 
 size_t ui_cut(const char *s, int cells, size_t max_bytes)
@@ -207,7 +232,8 @@ static int edit_replace(struct ui_edit *e, const char *src, int atomic, int lega
         int control = cp < 0x20 || cp == 0x7f || (!legacy && cp >= 0x80 && cp < 0xa0 &&
                       (!(flags & UI_EDIT_PATH_BYTES) || p - from != 1));
         if (control && !(cp == '\n' && (flags & UI_EDIT_SHIFT_ENTER))) continue;
-        if (spec && spec->allow && !spec->allow(cp, e->arg)) continue;
+        if ((legacy && e->arg && cp <= 0xff && strchr(e->arg, (int)cp)) ||
+            (spec && spec->allow && !spec->allow(cp, e->arg))) continue;
         size_t bytes = (size_t)(p - from);
         if (bytes > cap - n || (spec && spec->max_chars && chars >= spec->max_chars)) { if (atomic) n = 0; break; }
         memcpy(insert + n, from, bytes);
@@ -319,11 +345,6 @@ size_t ui_edit_at_cell(const struct ui_edit *e, int col, int row)
 {
     if (!e->size || row < e->area.row) return e->view;
     return edit_cells(e, e->view, col - e->area.col, row - e->area.row, NULL, NULL);
-}
-
-static int edit_legacy_allow(uint32_t cp, void *arg)
-{
-    return !arg || cp > 0xff || !strchr(arg, (int)cp);
 }
 
 static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
@@ -480,7 +501,7 @@ int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, in
 {
     struct ui_edit_spec spec = { .flags = UI_EDIT_READLINE | UI_EDIT_PASTE | UI_EDIT_PRIMARY_PASTE |
         UI_EDIT_PATH_BYTES | ((flags & UI_LINE_HIDDEN) ? UI_EDIT_PASSWORD : 0) |
-        ((flags & UI_LINE_SLASH_WORD) ? UI_EDIT_PATH_WORD : 0), .allow = edit_legacy_allow };
+        ((flags & UI_LINE_SLASH_WORD) ? UI_EDIT_PATH_WORD : 0) };
     struct ui_edit e;
     ui_edit_init(&e, &spec, text, size, (flags & UI_LINE_NO_QUOTE) ? "\"" : NULL);
     if (*all) e.anchor = 0;
@@ -585,17 +606,22 @@ enum ui_pane_result ui_pane_key(struct ui_pane *p, int key, int mods)
     return top != p->top ? UI_PANE_REDRAW : UI_PANE_IGNORED;
 }
 
-int ui_button(int col, int row, const char *label, int id)
+int ui_button_colored(int col, int row, const char *label, int id, uint32_t fg, uint32_t bg)
 {
     int n = ui_cells(label) + 2;
     if (col + n > screen_cols()) return col;
-    uint32_t fg = theme_rgb(THEME_FG, 0xD0D0D0), bg = theme_rgb(THEME_CONTROL, 0x304860);
     screen_fill(col, row, n, 1, bg);
     screen_text(col, row, "[", fg, bg);
     screen_text(col + 1, row, label, fg, bg);
     screen_text(col + n - 1, row, "]", fg, bg);
     ui_hit(col, row, n, 1, id);
     return col + n + 1;
+}
+
+int ui_button(int col, int row, const char *label, int id)
+{
+    return ui_button_colored(col, row, label, id, theme_rgb(THEME_FG, 0xD0D0D0),
+                             theme_rgb(THEME_CONTROL, 0x304860));
 }
 
 /* Screen-independent list geometry. Headings occupy the full cross axis and
@@ -759,12 +785,9 @@ int ui_list_step(struct ui_list *l, const struct ui_input *in)
     if (next < 0 || next >= l->count) next = next < 0 ? (wrap ? l->count - 1 : 0) : (wrap ? 0 : l->count - 1);
     int i = (int)next;
     while (i >= 0 && i < l->count && l->heading_of && l->heading_of(i, l->arg)) i += dir;
-    if (!wrap && wheel && (i < 0 || i >= l->count)) {
-        i = (int)next - dir;
-        while (i >= 0 && i < l->count && l->heading_of && l->heading_of(i, l->arg)) i -= dir;
-    }
-    if (wrap && (i < 0 || i >= l->count)) {
-        i = dir < 0 ? l->count - 1 : 0;
+    if ((i < 0 || i >= l->count) && (wrap || wheel)) {
+        if (wrap) i = dir < 0 ? l->count - 1 : 0;
+        else { i = (int)next - dir; dir = -dir; }
         while (i >= 0 && i < l->count && l->heading_of && l->heading_of(i, l->arg)) i += dir;
     }
     l->selected = i >= 0 && i < l->count ? i : old;
@@ -1156,6 +1179,23 @@ fail:
     free(buf);
     errno = err;
     return -1;
+}
+
+int ui_log_tail_path(struct ui_log *l, const char *path)
+{
+    if (path && *path) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            int result = ui_log_tail_fd(l, fd), saved = errno;
+            close(fd);
+            if (result < 0) errno = saved;
+            return result;
+        }
+        if (errno != ENOENT && errno != ENOTDIR) return -1;
+    }
+    int changed = l->count || l->used;
+    if (changed || l->cached) ui_log_reset(l);
+    return changed;
 }
 
 const char *ui_log_line(const struct ui_log *l, size_t index, uint32_t *color)

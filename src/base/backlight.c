@@ -26,7 +26,7 @@
 #include <unistd.h>
 
 #include "base.h"
-#include "power-supply.h"
+#include "file-io.h"
 
 #define SAVED_BRIGHTNESS "/var/lib/locachy/brightness"
 
@@ -55,9 +55,6 @@ static void on_bl_rc(const char *name, const char *value, void *arg)
     }
 }
 
-/* Sysfs attributes are read with the base's attribute readers,
- * power_supply_read_line and power_supply_read_ll (base/power-supply.c). */
-
 /* systemd's path_compare (src/basic/path-util.c): component by component,
  * a prefix and a shorter component first; the order udev enumerates in. */
 static int syspath_compare(const char *a, const char *b)
@@ -80,13 +77,13 @@ enum { BL_UNUSABLE, BL_RAW, BL_RAW_ENABLED, BL_PLATFORM, BL_FIRMWARE };
 static int backlight_rank(const char *name)
 {
     char text[32];
-    if (power_supply_read_line(BACKLIGHT_CLASS_DIR, name, "type", text, sizeof text) != 0)
+    if (base_read_attr(BACKLIGHT_CLASS_DIR, name, "type", text, sizeof text) != 0)
         return BL_UNUSABLE;
     if (strcmp(text, "firmware") == 0) return BL_FIRMWARE;
     if (strcmp(text, "platform") == 0) return BL_PLATFORM;
     if (strcmp(text, "raw") != 0) return BL_UNUSABLE;
     /* The parent of a raw backlight a DRM driver registers is the connector. */
-    return power_supply_read_line(BACKLIGHT_CLASS_DIR, name, "device/enabled", text, sizeof text) == 0 &&
+    return base_read_attr(BACKLIGHT_CLASS_DIR, name, "device/enabled", text, sizeof text) == 0 &&
            strcmp(text, "enabled") == 0 ? BL_RAW_ENABLED : BL_RAW;
 }
 
@@ -111,11 +108,11 @@ static int find_sysfs_backlight(char *dir_out, size_t size, int *max_out)
     dir_out[0] = '\0';
     while (d && (e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.') continue;
-        int rank = backlight_rank(e->d_name), ok = 0;
+        int rank = backlight_rank(e->d_name);
         char path[PATH_MAX], real[PATH_MAX];
         if (rank == BL_UNUSABLE || rank < best_rank) continue;
-        long long mv = power_supply_read_ll(BACKLIGHT_CLASS_DIR, e->d_name, "max_brightness", &ok);
-        if (!ok || mv <= 0 || mv > INT_MAX) continue;
+        long long mv;
+        if (base_read_attr_ll(BACKLIGHT_CLASS_DIR, e->d_name, "max_brightness", &mv) < 0 || mv <= 0 || mv > INT_MAX) continue;
         int n = snprintf(path, sizeof path, "%s/%s", BACKLIGHT_CLASS_DIR, e->d_name);
         if (n <= 0 || (size_t)n >= sizeof path || (size_t)n >= size || !realpath(path, real)) continue;
         if (rank == best_rank && syspath_compare(real, best_real) >= 0) continue;
@@ -188,9 +185,8 @@ int base_brightness_get(int *cur, int *max_val)
         if (r < 0) return -1;
         level = rep[1];
     } else {
-        int ok = 0;
-        long long v = power_supply_read_ll(bl.dir, NULL, "brightness", &ok);
-        if (!ok) return -1;
+        long long v;
+        if (base_read_attr_ll(bl.dir, NULL, "brightness", &v) < 0) return -1;
         level = v < 0 ? 0 : v > bl.max ? bl.max : (int)v;
     }
     if (level > bl.max) level = bl.max;
@@ -205,10 +201,7 @@ static int brightness_transform(const char *original, size_t length, int exists,
     int pct = *(const int *)arg;
     char text[32];
     int len = snprintf(text, sizeof text, "%d\n", pct);
-    if (len < 0 || (size_t)len >= sizeof text) {
-        errno = EINVAL;
-        return -1;
-    }
+    if (len < 0 || (size_t)len >= sizeof text) { errno = EINVAL; return -1; }
     if (exists && length == (size_t)len && memcmp(original, text, length) == 0) return 1;
     char *copy = malloc((size_t)len);
     if (!copy) return -1;
@@ -220,8 +213,9 @@ static int brightness_transform(const char *original, size_t length, int exists,
 
 static void save_brightness_pct(int pct)
 {
-    if (mkdir("/var/lib/locachy", 0755) < 0 && errno != EEXIST) return;
-    (void)conf_transaction(SAVED_BRIGHTNESS, brightness_transform, &pct);
+    if ((mkdir("/var/lib/locachy", 0755) < 0 && errno != EEXIST) ||
+        conf_transaction(SAVED_BRIGHTNESS, brightness_transform, &pct) < 0)
+        say("Cannot save brightness: %s", strerror(errno));
 }
 
 int base_brightness_set(int target, int max_ref)
@@ -259,13 +253,9 @@ int base_brightness_set(int target, int max_ref)
 
 int base_brightness_restore(void)
 {
-    FILE *f = fopen(SAVED_BRIGHTNESS, "r");
-    if (!f) return -1;
-    int pct = -1;
-    if (fscanf(f, "%d", &pct) != 1) pct = -1;
-    fclose(f);
-    if (pct < 0 || pct > 100) return -1;
-    return base_brightness_set(pct, 100);
+    long long pct;
+    if (base_read_ll(SAVED_BRIGHTNESS, &pct) < 0 || pct < 0 || pct > 100) return -1;
+    return base_brightness_set((int)pct, 100);
 }
 
 int base_brightness_key(int action_key, char *toast, size_t size)

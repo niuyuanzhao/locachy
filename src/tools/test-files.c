@@ -776,29 +776,27 @@ int open_rule(const char *type, char *name, size_t size)
 void base_open_choice_clear(struct base_open_choice *choice)
 {
     free(choice->items);
-    free(choice->preferred);
-    *choice = (struct base_open_choice){ 0 };
+    memset(choice, 0, sizeof *choice);
 }
 
 int base_open_choose(const char *type, size_t max, int all, struct base_open_choice *choice)
 {
     char names[24][OPEN_NAME], preferred[OPEN_NAME] = "";
-    static char labels[24][160], ids[24][OPEN_NAME];
     assert(max <= 24);
     *choice = (struct base_open_choice){ .rule = open_rule(type, preferred, sizeof preferred) };
     int n = open_candidates(type, names, (int)max);
     if (choice->rule == OPEN_NO_RULE && n == 1) strcpy(preferred, names[0]);
-    if (preferred[0]) { choice->preferred = strdup(preferred); assert(choice->preferred); }
-    choice->ask = !choice->preferred;
     choice->all = all || n == 0;
     if (choice->all) n = open_containers(names, (int)max);
-    choice->items = calloc((size_t)n, sizeof *choice->items);
-    assert(!n || choice->items);
+    size_t bytes = (size_t)n * sizeof *choice->items + (preferred[0] ? sizeof preferred : 0);
+    choice->items = bytes ? malloc(bytes) : NULL;
+    assert(!bytes || choice->items);
+    if (preferred[0]) choice->preferred = strcpy((char *)choice->items + (size_t)n * sizeof *choice->items, preferred);
+    choice->ask = !choice->preferred;
     choice->count = (size_t)n;
     for (int i = 0; i < n; i++) {
-        strcpy(ids[i], names[i]);
-        open_label(ids[i], type, labels[i], sizeof labels[i]);
-        choice->items[i] = (struct base_open_candidate){ ids[i], labels[i] };
+        strcpy(choice->items[i].name, names[i]);
+        open_label(names[i], type, choice->items[i].label, sizeof choice->items[i].label);
     }
     return 0;
 }

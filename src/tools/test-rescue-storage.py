@@ -546,6 +546,25 @@ class RescueStorage(unittest.TestCase):
         captured = self._run_target_terminal(missing_upstream, etc_resolv)
         self.assertEqual(captured["path"], "/usr/bin/arch-chroot")
 
+    def test_unlock_rechecks_esp_identity_before_mounting(self):
+        esp_probes = 0
+        orig_probe = self.d.probe
+
+        def swapped_esp_probe(path):
+            nonlocal esp_probes
+            if path == "/dev/sda1":
+                esp_probes += 1
+                if esp_probes >= 2:
+                    return {"TYPE": "ext4", "UUID": "other-uuid"}
+            return orig_probe(path)
+
+        with mock.patch.object(helper, "probe", swapped_esp_probe), self.storage() as storage:
+            with self.assertRaisesRegex(helper.RescueError, "not an identifiable FAT filesystem"):
+                storage.unlock("/dev/sda3", b"first")
+        self.assertEqual(esp_probes, 2)
+        self.assertIsNone(self.d.esp_mount)
+        self.assertFalse(any(argv[:1] == ["mount"] and "/dev/sda1" in argv for argv, _ in self.d.calls))
+
 
 if __name__ == "__main__":
     unittest.main()

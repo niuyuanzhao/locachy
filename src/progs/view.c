@@ -76,7 +76,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/fsuid.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -153,7 +152,7 @@ enum { A_NONE, A_OPEN, A_PROPERTIES, A_EMBEDDED, A_EXPORT, A_QUIT, A_COPY, A_FIN
        A_COLUMNS_MENU, A_RTL,
        A_ZOOM_TOOL, A_AREA_TOOL, A_TABLE_TOOL, A_MAGNIFIER, A_RECENT, A_CONTAINING, A_AREA_COPY, A_AREA_COPY_FLAT,
        A_AREA_SEARCH, A_AREA_IMAGE_COPY, A_AREA_IMAGE_SAVE, A_TABLE_COPY,
-       A_GAL_BROWSE, A_GAL_VIEW, A_SORT_MENU, A_INFO_PANEL };
+       A_GAL_BROWSE, A_GAL_VIEW, A_SORT_MENU, A_INFO_PANEL, A_COUNT };
 
 /* Places the pointer clicks, as registered with ui_hit. */
 #define HIT_MENU   1000    /* + the menu */
@@ -188,7 +187,6 @@ static struct {
     char *path[RECENT_MAX];   /* the newest first */
     int n;
 } recent;
-static int tab_rows(void) { return tabs.n > 1 ? 1 : 0; }
 
 struct job {
     int kind, page, tx, ty, rotate, gen;
@@ -222,52 +220,6 @@ struct page {
     int noption;
 };
 
-/* A PDF's annotations, forms, signatures and saving (view-pdf-ui.inc). */
-struct item;
-static int pdf_on(void);                 /* view-render edits this PDF */
-static int pdf_modified(void);
-static int pdf_rows(void);               /* rows of its bars above the pages */
-static void pdf_opened(int again);
-static void pdf_forget(int reset);
-static void pdf_free_page(struct page *pg);
-static int pdf_background(struct job *j);
-static void pdf_reply(const struct job *j, const struct view_reply *rep, const void *data, size_t size);
-static void pdf_overlays(int page);
-static void pdf_draw(void);
-static int pdf_draw_bottom(int row);
-static int pdf_sidebar(int op, int a, int b);
-static int pdf_click(int id, const struct pointer_event *e);
-static int pdf_pointer(const struct pointer_event *e, int in_area);
-static void pdf_drag_cancel(void);
-static int pdf_context_menu(int X, int Y, int col, int row);
-static int pdf_key_global(int key, int mods);
-static int pdf_key_doc(int key, int mods);
-static void edit_key(int key, int mods);
-static int pdf_guard(int action, int arg);
-static void pdf_action(int a);
-static int pdf_editing(void);
-static void pdf_menu_items(int m, struct item *it, int *n);
-
-/* Gwenview's Browse mode (below). */
-struct job;
-static int gal_background(struct job *j);
-static int gal_count(void);
-static void gal_clamp(void);
-static void gal_cell(int *cell_w, int *cell_h, int *box_w, int *box_h);
-static void gal_seen(int *first, int *last);
-static void gal_opened(const void *data, size_t size);
-static void gal_failed(const char *why, int empty);
-static void draw_gallery(void);
-static int key_gallery(int key, int mods);
-static void gal_activate(int k);
-static void gal_pointer(const struct pointer_event *e);
-static void gal_click(int id, const struct pointer_event *e);
-static int gal_able(void);
-static int gal_info_able(void);
-static void gal_browse(void);
-static void gal_forget(void);
-static void draw_info(void);
-static void gal_sort_menu(void);
 
 static struct {
     int open;                 /* there are pages to show */
@@ -420,7 +372,7 @@ static int scaled_sx_cap;
 
 static struct {
     int active;               /* rects to show */
-    int dragging, started;    /* the left button is down; it has moved */
+    int started;              /* the selection has moved */
     int mode;
     int pa, pb;               /* the ends: pages and points */
     double xa, ya, xb, yb;
@@ -502,21 +454,23 @@ static struct {
 
 static void cursor_shape(int shape);
 
+enum drag_mode { D_NONE, D_SCROLL, D_SPLIT, D_TRIM, D_MIDDLE, D_PAN, D_TEXT,
+                 D_RECT, D_MAG, D_RIGHT, D_SELECT, D_DRAW, D_LINE, D_POLYGON };
 static struct {
-    int x, y;
-    int grab, grab_x, grab_y, moved; /* Browse: dragging the pages */
+    enum drag_mode drag, saved_drag; /* pending D_LINE/D_POLYGON across scrollbar drags */
+    int button;
+    int x, y, last_x, last_y, moved;
     int press_x, press_y, press_page, press_link;
-    int mid, mid_y;           /* the middle button: zooming */
-    int splitter, split_offset;
-    int right;                /* the right button is down (on the pages) */
+    int mid, split_offset;
 } ptr = { .press_page = -1, .press_link = -1 };
+
 
 /* Okular's other mouse tools (pageview.cpp mousePressEvent, mouseMoveEvent,
  * mouseReleaseEvent, guessTableDividers, getTableContents; magnifierview.cpp):
  * a rectangle dragged for Zoom, Area Selection and Table Selection, in the
  * content's pixels; the Magnifier while a button is held. */
 static struct {
-    int dragging, button, prev_tool; /* prev_tool: Browse's right drag (-1: none) */
+    int prev_tool; /* Browse's right drag (-1: none) */
     int x0, y0, x1, y1;
 } rsel = { .prev_tool = -1 };
 
@@ -551,14 +505,212 @@ static struct {
 #define MAG_H 201
 #define MAG_SCALE 10
 static struct {
-    int on, button, X, Y, page, asked, seq, done_seq;
+    int on, X, Y, page, asked, seq, done_seq;
     double px, py;
     int w, h;
     uint32_t *px_buf;
 } mag;
 
+static void drag_set(enum drag_mode mode, int button)
+{
+    ptr.drag = mode;
+    ptr.button = button;
+    if (mode != D_SCROLL) ptr.saved_drag = D_NONE;
+    /* The scrollbar helper and existing viewer tests observe these projections. */
+    sb.drag.active = mode == D_SCROLL;
+    trim.dragging = mode == D_TRIM;
+    ptr.mid = mode == D_MIDDLE;
+    mag.on = mode == D_MAG;
+}
 
-static void as_user(int on) { setfsgid(on ? VIEW_USER : 0); setfsuid(on ? VIEW_USER : 0); }
+
+
+#define HIT_PDF_TOOL  7000    /* + a tool */
+#define HIT_PDF_SET   7040    /* + a toolbar setting */
+#define HIT_PDF_BAR   7060    /* + 0 forms shown, 1 its bar closed, 2 signatures panel, 3 its bar closed */
+#define HIT_PDF_ANNOT 4000000 /* + a row of the annotations panel */
+#define HIT_PDF_SIG   4500000 /* + a row of the signatures panel */
+
+/* The PDF's annotation flags (ISO 32000 12.5.3) */
+#define AF_READ_ONLY       64
+#define AF_LOCKED          128
+#define AF_LOCKED_CONTENTS 512
+#define TX_MULTILINE       4096 /* a text field's /Ff */
+
+enum { T_NONE, T_HIGHLIGHT, T_UNDERLINE, T_SQUIGGLE, T_STRIKE, T_TYPEWRITER, T_INLINE, T_POPUP, T_INK,
+       T_LINE, T_RECT, T_ELLIPSE, T_POLYGON, T_STAMP, T_COUNT };
+
+/* Okular's default tools (tools.xml): their colours and widths. Its Arrow
+ * (Alt+9) needs line endings, which view-pdf.c does not set. The Inline
+ * Note's yellow fill needs an interior colour, which it does not set
+ * either: the note is black text in a frame. */
+static const struct tool {
+    const char *name;
+    int type;
+    uint32_t rgb;
+    float width;
+    char alt;
+} tools[T_COUNT] = {
+    [T_HIGHLIGHT] = { N_("Highlighter"), VIEW_ANNOT_HIGHLIGHT, 0xFFFF00, 1, '1' },
+    [T_UNDERLINE] = { N_("Underline"), VIEW_ANNOT_UNDERLINE, 0xFF0000, 1, '2' },
+    [T_SQUIGGLE] = { N_("Squiggle"), VIEW_ANNOT_SQUIGGLY, 0xFF0000, 1, '3' },
+    [T_STRIKE] = { N_("Strike Out"), VIEW_ANNOT_STRIKE_OUT, 0xFF0000, 1, '4' },
+    [T_TYPEWRITER] = { N_("Typewriter"), VIEW_ANNOT_FREE_TEXT, 0x000000, 0, '5' },
+    [T_INLINE] = { N_("Inline Note"), VIEW_ANNOT_FREE_TEXT, 0x000000, 1, '6' },
+    [T_POPUP] = { N_("Popup Note"), VIEW_ANNOT_TEXT, 0xFFFF00, 1, '7' },
+    [T_INK] = { N_("Freehand Line"), VIEW_ANNOT_INK, 0x00FF00, 2, '8' },
+    [T_LINE] = { N_("Straight Line"), VIEW_ANNOT_LINE, 0x000000, 2, 0 },
+    [T_RECT] = { N_("Rectangle"), VIEW_ANNOT_SQUARE, 0xFF0000, 3, '0' },
+    [T_ELLIPSE] = { N_("Ellipse"), VIEW_ANNOT_CIRCLE, 0x00FFFF, 3, 0 },
+    [T_POLYGON] = { N_("Polygon"), VIEW_ANNOT_POLYGON, 0x007EEE, 2, 0 },
+    [T_STAMP] = { N_("Stamp"), VIEW_ANNOT_STAMP, 0xFF0000, 1, 0 },
+};
+
+/* Okular's colour choices (annotationactionhandler.cpp). */
+static const struct { const char *name; uint32_t rgb; } colors[] = {
+    { N_("Red"), 0xFF0000 }, { N_("Orange"), 0xFF5500 }, { N_("Yellow"), 0xFFFF00 }, { N_("Green"), 0x00FF00 },
+    { N_("Cyan"), 0x00FFFF }, { N_("Blue"), 0x0000FF }, { N_("Magenta"), 0xFF00FF }, { N_("White"), 0xFFFFFF },
+    { N_("Gray"), 0xA0A0A4 }, { N_("Black"), 0x000000 },
+};
+#define NCOLORS (int)(sizeof colors / sizeof colors[0])
+
+/* The standard stamps and note icons (ISO 32000 tables 175 and 181). */
+static const char *const stamps[] = {
+    "Approved", "AsIs", "Confidential", "Departmental", "Draft", "Experimental", "Expired", "Final",
+    "ForComment", "ForPublicRelease", "NotApproved", "NotForPublicRelease", "Sold", "TopSecret",
+};
+static const char *const note_icons[] = { "Comment", "Key", "Note", "Help", "NewParagraph", "Paragraph", "Insert" };
+
+enum { E_NONE, E_CONTENTS, E_AUTHOR, E_FIELD, E_NEW };
+enum { H_L = 1, H_R = 2, H_T = 4, H_B = 8 };
+static const int handles[8] = { H_L | H_T, H_T, H_R | H_T, H_R, H_R | H_B, H_B, H_L | H_B, H_L };
+
+static struct {
+    int attached;                 /* view-render edits this PDF */
+    unsigned flags;               /* VIEW_PDF_* of its last answer */
+    uint64_t revision;
+    int nsig_fields;
+    struct view_signature *sig;
+    int nsig, sigs;               /* sigs: 0 not asked, 1 asked, 2 here */
+    /* the annotation toolbar */
+    int toolbar, tool, keep;
+    char stamp[32];
+    struct { uint32_t rgb; float width, opacity; } set[T_COUNT];
+    /* a press on the pages: what it is doing */
+    int dpage, handle, moved, press_x, press_y;
+    double ax, ay, bx, by;        /* page points: where it began, where it is */
+    struct view_rect orig;        /* the selected one's rectangle at the press */
+    int npts;
+    float pts[2 * VIEW_PDF_POINTS];
+    /* the selected annotation, and its rectangle moved, not answered yet */
+    int spage, sobject, sgen, pending;
+    struct view_rect pending_rect;
+    /* forms, and the bars about them */
+    int forms, forms_closed, sigbar_closed;
+    int fpage, fobject, fgen;     /* the focused field (fobject 0: none) */
+    /* what is typed: an annotation's contents or author, a field, a new note */
+    struct {
+        int what, page, object, gen; /* the text itself: prompt.in */
+        struct job create;
+    } ed;
+    int discard;                  /* the user approved leaving, or their save finished */
+    /* the sidebar panels */
+    int asel, atop, ssel, stop;
+} pdf;
+
+/* A scrollbar grab suspends pointer input, not the annotation preview. */
+static enum drag_mode pdf_drag_mode(void) { return ptr.drag == D_SCROLL ? ptr.saved_drag : ptr.drag; }
+
+static void pdf_cancel_drag(void)
+{
+    if (ptr.drag == D_SCROLL) ptr.saved_drag = D_NONE;
+    else if (ptr.drag >= D_SELECT) drag_set(D_NONE, 0);
+    pdf.npts = pdf.moved = 0;
+}
+
+static int pdf_on(void) { return doc.open && pdf.attached; }
+static int pdf_modified(void) { return pdf_on() && (pdf.flags & VIEW_PDF_DIRTY); }
+static int pdf_editing(void) { return prompt.kind == P_PDF_TEXT; }
+/* The sidebar's panels: Okular's Annotations and Signatures row tables. */
+struct arow { int page, index; }; /* index -1: the page's heading */
+static struct arow *arows;
+static int narows, arows_size;
+#define SIG_LINES 4096
+struct sline { int sig; char text[300]; };
+static struct sline *slines;
+static int nslines;
+
+static int gal_count(void) { return gal.nitem + (doc.open && gal.name ? (doc.pages < gal.nname ? doc.pages : gal.nname) : 0); }
+
+static int gal_info_able(void) { return doc.open && (gal.name || (doc.flags & VIEW_IS_IMAGE)); }
+
+static int gal_able(void) { return gal.folder || (doc.open && (gal.name || (doc.flags & VIEW_IS_IMAGE))); }
+
+static void gal_cell(int *cell_w, int *cell_h, int *box_w, int *box_h)
+{
+    *box_w = (int)lround(settings.thumbnail_size * scale);
+    *box_h = *box_w * 2 / 3;
+    *cell_w = (*box_w + 2 * col_margin + cw - 1) / cw * cw;
+    *cell_h = (*box_h + 2 * col_margin + ch - 1) / ch * ch + ch;
+}
+
+
+static int gal_columns(int *cell_w, int *cell_h, int *box_w, int *box_h)
+{
+    gal_cell(cell_w, cell_h, box_w, box_h);
+    return aw >= *cell_w ? aw / *cell_w : 1;
+}
+
+
+static void gal_at(int k, int *X, int *Y)
+{
+    int cell_w, cell_h, bw, bh;
+    int cols = gal_columns(&cell_w, &cell_h, &bw, &bh);
+    *X = ax + k % cols * cell_w;
+    *Y = ay + k / cols * cell_h - gal.top;
+}
+
+
+static void gal_clamp(void)
+{
+    int cell_w, cell_h, bw, bh, n = gal_count();
+    int cols = gal_columns(&cell_w, &cell_h, &bw, &bh), rows = (n + cols - 1) / cols, max = rows * cell_h - ah;
+    gal.top = base_clamp(gal.top / cell_h * cell_h, 0, max > 0 ? (max + cell_h - 1) / cell_h * cell_h : 0);
+    gal.sel = base_clamp(gal.sel, 0, n > 0 ? n - 1 : 0);
+}
+
+
+static void gal_into_sight(void)
+{
+    int cell_w, cell_h, bw, bh;
+    int cols = gal_columns(&cell_w, &cell_h, &bw, &bh);
+    gal.sel = base_clamp(gal.sel, 0, gal_count() > 0 ? gal_count() - 1 : 0);
+    int y = gal.sel / cols * cell_h;
+    if (y < gal.top) gal.top = y;
+    else if (y + cell_h > gal.top + ah) gal.top = y + cell_h - ah;
+    gal_clamp();
+}
+
+
+static void gal_seen(int *first, int *last)
+{
+    int cell_w, cell_h, bw, bh;
+    int cols = gal_columns(&cell_w, &cell_h, &bw, &bh);
+    *first = gal.top / cell_h * cols;
+    *last = ((gal.top + ah + cell_h - 1) / cell_h + 1) * cols;
+    if (*last > gal_count()) *last = gal_count();
+}
+
+
+static void restore_fs_ids(void)
+{
+    int error = errno;
+    if (base_as_user(0) < 0) {
+        say("view: cannot restore filesystem credentials: %s", strerror(errno));
+        _Exit(EXIT_FAILURE);
+    }
+    errno = error;
+}
 
 __attribute__((format(printf, 2, 3)))
 static void toast(int error, const char *fmt, ...)
@@ -576,35 +728,16 @@ static void toast(int error, const char *fmt, ...)
 
 /* What a copy's status (clipboard.h) tells: nothing when it worked; a
  * notice, not an error, when a terminal took it in part; else why not. */
-static void toast_copied(int status)
-{
-    if (status == CLIPBOARD_TRUNCATED || status == CLIPBOARD_TERMINAL_ONLY)
-        toast(0, _("Partly copied: %s"), _(clipboard_error(status)));
-    else if (status != CLIPBOARD_OK) toast(1, "%s", _(clipboard_error(status)));
-}
-
 static void line_notice(int status, const char *msg, void *arg)
 {
     (void)arg;
-    toast(status != CLIPBOARD_OK && status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY, "%s", msg);
+    int partial = status == CLIPBOARD_TRUNCATED || status == CLIPBOARD_TERMINAL_ONLY;
+    if (msg) toast(status != CLIPBOARD_OK && !partial, "%s", msg);
+    else if (partial) toast(0, _("Partly copied: %s"), _(clipboard_error(status)));
+    else if (status != CLIPBOARD_OK) toast(1, "%s", _(clipboard_error(status)));
 }
 
-static const char *base_name(const char *path) { const char *s = strrchr(path, '/'); return s ? s + 1 : path; }
-
-/* path's folder into dir ("/" at the root) and its last part into name (when
- * not NULL): 0, or -1 (nothing written) if path has no '/'. */
-static int path_split(const char *path, char *dir, size_t dsize, char *name, size_t nsize)
-{
-    const char *slash = strrchr(path, '/');
-    if (!slash) return -1;
-    snprintf(dir, dsize, "%.*s", slash == path ? 1 : (int)(slash - path), path);
-    if (name) snprintf(name, nsize, "%s", slash + 1);
-    return 0;
-}
-
-/* The bottom row is the find bar's or a question's. */
-static int bottom_used(void) { return find.bar || prompt.kind != P_NONE; }
-
+static int pdf_rows(void);               /* rows of its bars above the pages */
 static void geometry(void)
 {
     screen_pixels(&W, &H);
@@ -631,8 +764,8 @@ static void geometry(void)
     if (side_px < 0) side_px = 0;
     side_cols = side_px / cw;
     ax = side_px ? side_px + splitter_px : 0;
-    ay = top + (2 + tab_rows() + pdf_rows()) * ch;
-    int bottom = bottom_used() || gal.on ? top + (nrows - 1) * ch : H;
+    ay = top + (2 + (tabs.n > 1) + pdf_rows()) * ch;
+    int bottom = (find.bar || prompt.kind) || gal.on ? top + (nrows - 1) * ch : H;
     aw = W - ax - scroll_w > 1 ? W - ax - scroll_w : 1;
     ah = bottom - ay > 1 ? bottom - ay : 1;
     size_t need = (size_t)(W > 0 ? W : 1) * (size_t)(H > 0 ? H : 1);
@@ -676,6 +809,8 @@ static void layout(void)
 }
 
 /* A screen point and the page's point under it, to keep there. */
+struct pixel_rect { int x0, y0, x1, y1; };
+
 struct anchor { int page, X, Y; double px, py; };
 
 /* The page and point under screen (X, Y): -1 if on none (nearest: the nearest). */
@@ -694,9 +829,21 @@ static void point_clamped(int page, int X, int Y, double *px, double *py)
     vl_item_to_point(p.rotate, doc.pw[page], doc.ph[page], it->zoom, lx + it->ox, ly + it->oy, px, py);
 }
 
-/* view-pdf-ui.inc's: page's point (x, y) on the screen, and a box of screen pixels added to overlays. */
-static void to_screen(int page, double x, double y, double *X, double *Y);
-static void ovl_box(int x0, int y0, int x1, int y1, uint32_t rgb, int alpha);
+static void to_screen(int page, double x, double y, double *X, double *Y)
+{
+    struct vl_params p = params();
+    vl_page_to_screen(&p, &doc.item[page], doc.pw[page], doc.ph[page], ax, ay, v.sx, v.sy, x, y, X, Y);
+}
+
+static struct pixel_rect screen_box(int page, double x0, double y0, double x1, double y1)
+{
+    double a, b, c, d;
+    to_screen(page, x0, y0, &a, &b);
+    to_screen(page, x1, y1, &c, &d);
+    return (struct pixel_rect){ (int)floor(fmin(a, c)), (int)floor(fmin(b, d)),
+                                (int)ceil(fmax(a, c)), (int)ceil(fmax(b, d)) };
+}
+
 
 static struct anchor anchor_at(int X, int Y)
 {
@@ -779,23 +926,19 @@ static struct pos pos_point(int page, double x, double y)
 }
 
 static void check_stale(void);
-static void draw_presentation(void);
-static int pres_background(struct job *j);
-static void pres_key(int key, int mods);
 static void pres_pointer(const struct pointer_event *e);
 static void pres_exit(void);
 static void pres_go(int page);
 static void keep_free(struct tab_keep *k);
-static void got_words(const struct job *j, const struct view_reply *rep, const void *data, size_t size);
-static void got_magnify(const struct job *j, const struct view_reply *rep, const void *data, size_t size);
-static void draw_tools(void);
 static void tool_set(int tool);
 static void tools_reset(void);
-static void area_action(int a);
-static void save_image(const char *target);
 static void copy_both(const char *text);
 static void table_clear(void);
 static int utf8_count(const char *s);
+static uint32_t paper_rgb(void);
+static void area_menu(void);
+static void table_ready(void);
+static void mag_ask(void);
 
 /* The place, the zoom or a setting changed: draw, drop work no longer wanted, save in a while. */
 static void changed(void) { ui.dirty = 1; ui.changed = base_monotonic(); check_stale(); }
@@ -842,30 +985,26 @@ static int pix_find(int kind, int page, int rotate, float zoom, int tx, int ty)
     return -1;
 }
 
-static void pix_clear_recolor(struct pix *c)
-{
-    free(c->recol_px);
-    cache_used_bytes = cache_used_bytes >= c->recol_size ? cache_used_bytes - c->recol_size : 0;
-    c->recol_px = NULL; c->recol_size = c->recol_gen = 0;
-}
-
-static void pix_drop(int i)
+static void pix_drop(int i, int recolor_only)
 {
     struct pix *c = &cache[i];
-    if (c->used) {
+    if (!c->used) return;
+    free(c->recol_px);
+    size_t bytes = c->recol_size + (recolor_only ? 0 : c->size);
+    cache_used_bytes = cache_used_bytes >= bytes ? cache_used_bytes - bytes : 0;
+    if (recolor_only) {
+        c->recol_px = NULL; c->recol_size = c->recol_gen = 0;
+    } else {
         if (c->px) munmap(c->px, c->size);
-        pix_clear_recolor(c);
-        cache_used_bytes = cache_used_bytes >= c->size ? cache_used_bytes - c->size : 0;
+        memset(c, 0, sizeof *c);
     }
-    memset(c, 0, sizeof *c);
 }
 
-static void pix_flush(void) { for (int i = 0; i < ncache; i++) pix_drop(i); cache_used_bytes = 0; }
-static uint64_t pix_bytes(int w, int h) { return (uint64_t)w * (uint64_t)h * 4; }
+static void pix_flush(void) { for (int i = 0; i < ncache; i++) pix_drop(i, 0); cache_used_bytes = 0; }
 
 static void pix_drop_recolored_before(uint64_t keep)
 {
-    for (int i = 0; i < ncache; i++) if (cache[i].used && cache[i].recol_px && cache[i].used < keep) pix_clear_recolor(&cache[i]);
+    for (int i = 0; i < ncache; i++) if (cache[i].used && cache[i].recol_px && cache[i].used < keep) pix_drop(i, 1);
 }
 
 /* Room for need bytes, dropping the least recently used, never what the
@@ -883,7 +1022,7 @@ static int pix_room(uint64_t need, uint64_t keep, int apply)
         }
         n = vl_evict(e, ncache, CACHE_LIMIT, need, keep, out);
         if (apply && n >= 0) pix_drop_recolored_before(keep);
-        for (int k = 0; apply && k < n; k++) pix_drop(out[k]);
+        for (int k = 0; apply && k < n; k++) pix_drop(out[k], 0);
     }
     free(e); free(out);
     return n < 0 ? -1 : 0;
@@ -891,30 +1030,7 @@ static int pix_room(uint64_t need, uint64_t keep, int apply)
 
 /* Keep a picture (mapped, size bytes); what the screen shows is kept even
  * over the limit, dropping all else. 0, or -1 (then it is unmapped). */
-static int pix_add(int kind, int page, int rotate, float zoom, int tx, int ty, int w, int h, uint32_t *px,
-                   size_t size, int on_screen)
-{
-    if (pix_room(size, frame_start, 1) < 0) {
-        if (!on_screen) { munmap(px, size); return -1; }
-        for (int i = 0; i < ncache; i++) if (cache[i].used && cache[i].used < frame_start) pix_drop(i);
-    }
-    int slot = -1;
-    for (int i = 0; i < ncache && slot < 0; i++) if (!cache[i].used) slot = i;
-    if (slot < 0) {
-        struct pix *c = realloc(cache, sizeof *c * (size_t)(ncache + 16));
-        if (!c) { munmap(px, size); return -1; }
-        cache = c;
-        memset(cache + ncache, 0, sizeof *c * 16);
-        slot = ncache; ncache += 16;
-    }
-    cache[slot] = (struct pix){ .used = ++ticks, .kind = kind, .page = page, .rotate = rotate,
-        .tx = tx, .ty = ty, .zoom = zoom, .w = w, .h = h, .px = px, .size = size };
-    cache_used_bytes += size;
-    return 0;
-}
-
 /* view-render. */
-static struct job open_job(int again);
 
 static void start_renderer(void)
 {
@@ -937,9 +1053,9 @@ static int push_job(const struct job *j, int first)
 {
     if (nqueue == qcap) {
         int next = qcap ? qcap * 2 : QUEUE;
-        if (next > 4096) { toast(1, _("The document renderer has too many requests waiting; try again in a moment.")); return -1; }
+        if (next > 4096) { toast(1, "%s", _("The document renderer has too many requests waiting; try again in a moment.")); return -1; }
         struct job *grown = realloc(queue, sizeof *grown * (size_t)next);
-        if (!grown) { toast(1, _("Out of memory queuing request to the document renderer.")); return -1; }
+        if (!grown) { toast(1, "%s", _("Out of memory queuing request to the document renderer.")); return -1; }
         queue = grown; qcap = next;
     }
     if (first) { memmove(queue + 1, queue, sizeof queue[0] * (size_t)nqueue); queue[0] = *j; }
@@ -956,7 +1072,13 @@ static int push_job(const struct job *j, int first)
 
 static struct job new_job(int kind, int op)
 {
-    return (struct job){ .kind = kind, .gen = doc.gen, .page = -1, .req = { .op = (uint32_t)op } };
+    struct job j = { .kind = kind, .gen = doc.gen, .page = -1, .req = { .op = (uint32_t)op } };
+    if (kind == J_OPEN) {
+        base_copy_z(j.req.text, sizeof j.req.text, doc.path);
+        j.req.ax = doc.lw; j.req.ay = doc.lh; j.req.bx = doc.em;
+        j.req.mode = settings.sort | (settings.sort_desc ? VIEW_SORT_DESCENDING : 0) | (gal.folder ? VIEW_GALLERY : 0);
+    }
+    return j;
 }
 
 /* A request about page. */
@@ -964,6 +1086,11 @@ static struct job job_at(int kind, int op, int page)
 {
     struct job j = new_job(kind, op);
     j.page = j.req.page = page;
+    if (kind == J_PAGE) doc.page[page].asked = 1;
+    else if (kind == J_HITS || kind == J_REFIND) {
+        if (kind == J_HITS) { j.tx = find.gen; doc.page[page].hits = 1; }
+        base_copy_z(j.req.text, sizeof j.req.text, kind == J_HITS ? find.active : font.needle);
+    }
     return j;
 }
 
@@ -991,15 +1118,16 @@ static void renderer_gone(void)
     if (base_monotonic() - last_death > 10) restarts = 0;
     last_death = base_monotonic();
     if (++restarts > 3) {
-        toast(1, _("The document renderer keeps stopping; the document is closed."));
+        toast(1, "%s", _("The document renderer keeps stopping; the document is closed."));
         doc.open = doc.opening = 0;
         return;
     }
-    toast(1, _("The document renderer stopped; it was started again."));
+    toast(1, "%s", _("The document renderer stopped; it was started again."));
     start_renderer();
     if (sock >= 0 && (doc.open || doc.opening)) {
         doc.opening = 1;
-        struct job j = open_job(1);
+        struct job j = new_job(J_OPEN, VIEW_OPEN);
+        j.tx = 1;
         push_job(&j, 1); /* a password given is given again (opened) */
     }
 }
@@ -1007,7 +1135,6 @@ static void renderer_gone(void)
 /* The sidebar's thumbnails: their width, and each page's picture there. */
 static int thumb_width(void) { return side_cols * cw - 3 * cw > 8 ? side_cols * cw - 3 * cw : 8; }
 
-struct pixel_rect { int x0, y0, x1, y1; };
 struct preview { int kind, cache, w, h, cropped, current, error_fill; double cap; };
 
 static struct preview preview_spec(int kind, int current)
@@ -1125,7 +1252,7 @@ static int preview_job(struct job *j, const struct preview *p, int page)
     struct vl_item it = preview_size(p, page);
     float z = (float)it.zoom;
     if (pix_find(p->cache, page, v.rotate, z, -1, -1) >= 0 ||
-        (!p->current && pix_room(pix_bytes(it.w, it.h), frame_start, 0) < 0)) return 0;
+        (!p->current && pix_room((uint64_t)it.w * (uint64_t)it.h * sizeof(uint32_t), frame_start, 0) < 0)) return 0;
     render_job(j, p->kind, page, z, -1, -1, p->cropped);
     return 1;
 }
@@ -1139,7 +1266,7 @@ static int need_piece(int i, int seen, struct job *j)
     float z = (float)doc.item[i].zoom;
     if (whole(i)) {
         if (pix_find(0, i, v.rotate, z, -1, -1) >= 0) return 0;
-        if (!seen && pix_room(pix_bytes(doc.item[i].w, doc.item[i].h), frame_start, 0) < 0) return 0;
+        if (!seen && pix_room((uint64_t)doc.item[i].w * (uint64_t)doc.item[i].h * sizeof(uint32_t), frame_start, 0) < 0) return 0;
         render_job(j, J_RENDER, i, z, -1, -1, 1);
         return 1;
     }
@@ -1198,67 +1325,7 @@ static void check_stale(void)
     }
 }
 
-static struct job page_job(int i) { doc.page[i].asked = 1; return job_at(J_PAGE, VIEW_PAGE, i); }
-
-static struct job hits_job(int i)
-{
-    struct job j = job_at(J_HITS, VIEW_SEARCH, i);
-    j.tx = find.gen;
-    snprintf(j.req.text, sizeof j.req.text, "%s", find.active);
-    doc.page[i].hits = 1;
-    return j;
-}
-
-/* The work no one asked for, in its order. */
-static int background(struct job *j)
-{
-    if (pres.on) return pres_background(j);
-    if (gal.on) return gal_background(j);
-    compute_prio();
-    for (int k = 0; k < nprio; k++)
-        if (!doc.page[prio[k]].known && !doc.page[prio[k]].asked) { *j = page_job(prio[k]); return 1; }
-    for (int k = 0; settings.trim_margins && k < nvis; k++) {
-        struct page *pg = &doc.page[prio[k]];
-        if (pg->known && !pg->bounds && pg->bbox_failed != (float)doc.item[prio[k]].zoom) {
-            *j = job_at(J_BBOX, VIEW_BBOX, prio[k]);
-            j->req.zoom = (float)doc.item[prio[k]].zoom;
-            pg->bounds = 1;
-            return 1;
-        }
-    }
-    for (int k = 0; k < nvis; k++) if (need_piece(prio[k], 1, j)) return 1;
-    for (int k = 0; k < nvis; k++) {
-        struct page *pg = &doc.page[prio[k]];
-        if (pg->known && !pg->links) { *j = job_at(J_LINKS, VIEW_LINKS, prio[k]); pg->links = 1; return 1; }
-    }
-    if (pdf_background(j)) return 1;
-    for (int k = 0; find.active[0] && k < nvis; k++) if (!doc.page[prio[k]].hits) { *j = hits_job(prio[k]); return 1; }
-    for (int k = nvis; k < nprio; k++) if (need_piece(prio[k], 0, j)) return 1;
-    if (side_cols > 0 && doc.open && ui.tab == TAB_THUMBNAILS) {
-        struct preview p = preview_spec(J_THUMB, 0);
-        int i0 = thumb_first_at(ui.thumb_top);
-        long long y = thumb_off(i0);
-        for (int i = i0; i < doc.pages && y <= (long long)ui.thumb_top + H; i++) {
-            int e = thumb_entry(i);
-            if (y + e > ui.thumb_top) {
-                struct page *pg = &doc.page[i];
-                if (!pg->known) { if (!pg->asked) { *j = page_job(i); return 1; } }
-                else if (preview_job(j, &p, i)) return 1;
-            }
-            y += e;
-        }
-    }
-    /* The Information panel's page. */
-    if (side_cols && ui.tab == TAB_INFO && gal_info_able() && !gal.info_asked && gal.info_page != current_page()) {
-        *j = job_at(J_META, VIEW_META, current_page());
-        gal.info_asked = 1;
-        return 1;
-    }
-    for (; doc.size_next < doc.pages; doc.size_next++)
-        if (!doc.page[doc.size_next].known && !doc.page[doc.size_next].asked) { *j = page_job(doc.size_next++); return 1; }
-    return 0;
-}
-
+/* Selection, focused search, and background work follow the explicit queue. */
 static void schedule(void)
 {
     if (sock < 0 || fly.busy) return;
@@ -1268,40 +1335,130 @@ static void schedule(void)
         if (nqueue && queue[0].kind == J_PDF_WRITE) return;
     }
     struct job j;
-    int have = 0;
     if (nqueue > 0) {
         j = queue[0];
         memmove(queue, queue + 1, sizeof queue[0] * (size_t)--nqueue);
-        have = 1;
-    } else if (doc.open && !doc.opening) {
-        if (!sel.waiting && (sel.round || sel.pending)) {
-            if (!sel.round) {
-                sel.pending = 0; sel.round = 1;
-                sel.from = sel.pa < sel.pb ? sel.pa : sel.pb;
-                sel.to = sel.pa < sel.pb ? sel.pb : sel.pa;
-                sel.next = sel.from;
-                for (int k = 0; k < sel.nstaged; k++) { free(sel.staged[k].rect); free(sel.staged[k].text); }
-                sel.nstaged = 0;
-            }
-            int k = sel.next, first = sel.pa <= sel.pb;
-            double fx = first ? sel.xa : sel.xb, fy = first ? sel.ya : sel.yb;
-            double lx = first ? sel.xb : sel.xa, ly = first ? sel.yb : sel.ya;
-            j = job_at(J_SELECT, VIEW_SELECT, k);
-            j.req.mode = sel.mode;
-            j.req.ax = sel.from == sel.to ? (float)sel.xa : k == sel.from ? (float)fx : 0;
-            j.req.ay = sel.from == sel.to ? (float)sel.ya : k == sel.from ? (float)fy : 0;
-            j.req.bx = sel.from == sel.to ? (float)sel.xb : k == sel.to ? (float)lx : doc.pw[k];
-            j.req.by = sel.from == sel.to ? (float)sel.yb : k == sel.to ? (float)ly : doc.ph[k];
-            sel.waiting = 1;
-            have = 1;
-        } else if (find.dir && find.step_page >= 0 && find.step_page < doc.pages && !doc.page[find.step_page].hits) {
-            j = hits_job(find.step_page);
-            have = 1;
-        } else {
-            have = background(&j);
+        goto send;
+    }
+    if (!doc.open || doc.opening) return;
+    if (!sel.waiting && (sel.round || sel.pending)) {
+        if (!sel.round) {
+            sel.pending = 0; sel.round = 1;
+            sel.from = sel.pa < sel.pb ? sel.pa : sel.pb;
+            sel.to = sel.pa < sel.pb ? sel.pb : sel.pa;
+            sel.next = sel.from;
+            for (int k = 0; k < sel.nstaged; k++) { free(sel.staged[k].rect); free(sel.staged[k].text); }
+            sel.nstaged = 0;
+        }
+        int k = sel.next, first = sel.pa <= sel.pb;
+        double fx = first ? sel.xa : sel.xb, fy = first ? sel.ya : sel.yb;
+        double lx = first ? sel.xb : sel.xa, ly = first ? sel.yb : sel.ya;
+        j = job_at(J_SELECT, VIEW_SELECT, k);
+        j.req.mode = sel.mode;
+        j.req.ax = sel.from == sel.to ? (float)sel.xa : k == sel.from ? (float)fx : 0;
+        j.req.ay = sel.from == sel.to ? (float)sel.ya : k == sel.from ? (float)fy : 0;
+        j.req.bx = sel.from == sel.to ? (float)sel.xb : k == sel.to ? (float)lx : doc.pw[k];
+        j.req.by = sel.from == sel.to ? (float)sel.yb : k == sel.to ? (float)ly : doc.ph[k];
+        sel.waiting = 1;
+        goto send;
+    }
+    if (find.dir && find.step_page >= 0 && find.step_page < doc.pages && !doc.page[find.step_page].hits) {
+        j = job_at(J_HITS, VIEW_SEARCH, find.step_page);
+        goto send;
+    }
+    if (pres.on) {
+        struct preview p = preview_spec(J_SLIDE, 0);
+        for (int k = 0; k < 3; k++) {
+            int i = pres.page + (k == 2 ? -1 : k);
+            if (i < 0 || i >= doc.pages) continue;
+            struct page *pg = &doc.page[i];
+            if (!pg->known) { if (!pg->asked) { j = job_at(J_PAGE, VIEW_PAGE, i); goto send; } continue; }
+            p.current = k == 0;
+            if (preview_job(&j, &p, i)) goto send;
+            if (k == 0 && !pg->links) { j = job_at(J_LINKS, VIEW_LINKS, i); pg->links = 1; goto send; }
+        }
+        return;
+    }
+    if (gal.on) {
+        int first, last;
+        if (!doc.open || !gal.name) return;
+        gal_seen(&first, &last);
+        for (int k = first > gal.nitem ? first : gal.nitem; k < last; k++) {
+            struct page *pg = &doc.page[k - gal.nitem];
+            if (!pg->known && !pg->asked) { j = job_at(J_PAGE, VIEW_PAGE, k - gal.nitem); goto send; }
+        }
+        struct preview p = preview_spec(J_GRID, 0);
+        for (int k = first > gal.nitem ? first : gal.nitem; k < last; k++) if (preview_job(&j, &p, k - gal.nitem)) goto send;
+        return;
+    }
+    compute_prio();
+    for (int k = 0; k < nprio; k++)
+        if (!doc.page[prio[k]].known && !doc.page[prio[k]].asked) { j = job_at(J_PAGE, VIEW_PAGE, prio[k]); goto send; }
+    for (int k = 0; settings.trim_margins && k < nvis; k++) {
+        struct page *pg = &doc.page[prio[k]];
+        if (pg->known && !pg->bounds && pg->bbox_failed != (float)doc.item[prio[k]].zoom) {
+            j = job_at(J_BBOX, VIEW_BBOX, prio[k]);
+            j.req.zoom = (float)doc.item[prio[k]].zoom;
+            pg->bounds = 1;
+            goto send;
         }
     }
-    if (!have) return;
+    for (int k = 0; k < nvis; k++) if (need_piece(prio[k], 1, &j)) goto send;
+    for (int k = 0; k < nvis; k++) {
+        struct page *pg = &doc.page[prio[k]];
+        if (pg->known && !pg->links) { j = job_at(J_LINKS, VIEW_LINKS, prio[k]); pg->links = 1; goto send; }
+    }
+    if (pdf_on()) {
+        if (pdf.nsig_fields && !pdf.sigs) {
+            j = new_job(J_PDF_SIGS, VIEW_PDF_SIGNATURES);
+            pdf.sigs = 1;
+            goto send;
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            int count = pass ? doc.pages : nvis;
+            for (int k = 0; k < count; k++) {
+                int page = pass ? k : prio[k];
+                for (int t = 0; t < 2; t++) {
+                    int fields = t ^ pass;
+                    struct page *pg = &doc.page[page];
+                    unsigned char *asked = fields ? &pg->fields : &pg->annots;
+                    int need = !pass ? !fields || (pdf.flags & VIEW_PDF_HAS_FORMS) :
+                        fields ? pdf.forms : side_cols && ui.tab == TAB_ANNOTATIONS;
+                    if (!need || *asked) continue;
+                    *asked = 1;
+                    j = job_at(fields ? J_PDF_FIELDS : J_PDF_ANNOTS,
+                                fields ? VIEW_PDF_FIELDS : VIEW_PDF_ANNOTS, page);
+                    goto send;
+                }
+            }
+        }
+    }
+    for (int k = 0; find.active[0] && k < nvis; k++) if (!doc.page[prio[k]].hits) { j = job_at(J_HITS, VIEW_SEARCH, prio[k]); goto send; }
+    for (int k = nvis; k < nprio; k++) if (need_piece(prio[k], 0, &j)) goto send;
+    if (side_cols > 0 && doc.open && ui.tab == TAB_THUMBNAILS) {
+        struct preview p = preview_spec(J_THUMB, 0);
+        int i0 = thumb_first_at(ui.thumb_top);
+        long long y = thumb_off(i0);
+        for (int i = i0; i < doc.pages && y <= (long long)ui.thumb_top + H; i++) {
+            int e = thumb_entry(i);
+            if (y + e > ui.thumb_top) {
+                struct page *pg = &doc.page[i];
+                if (!pg->known) { if (!pg->asked) { j = job_at(J_PAGE, VIEW_PAGE, i); goto send; } }
+                else if (preview_job(&j, &p, i)) goto send;
+            }
+            y += e;
+        }
+    }
+    /* The Information panel's page. */
+    if (side_cols && ui.tab == TAB_INFO && gal_info_able() && !gal.info_asked && gal.info_page != current_page()) {
+        j = job_at(J_META, VIEW_META, current_page());
+        gal.info_asked = 1;
+        goto send;
+    }
+    for (; doc.size_next < doc.pages; doc.size_next++)
+        if (!doc.page[doc.size_next].known && !doc.page[doc.size_next].asked) { j = job_at(J_PAGE, VIEW_PAGE, doc.size_next++); goto send; }
+    return;
+send:
     if (view_send(sock, &j.req) < 0) { renderer_gone(); return; }
     fly.busy = 1; fly.cancelled = 0; fly.job = j;
 }
@@ -1316,9 +1473,8 @@ static struct saved {
 
 static int state_path(char *out, size_t size)
 {
-    struct passwd *pw = getpwuid(VIEW_USER);
-    if (!pw || !pw->pw_dir) return -1;
-    return snprintf(out, size, "%s/%s", pw->pw_dir, STATE_FILE) < (int)size ? 0 : -1;
+    struct base_user user;
+    return base_user(VIEW_USER, &user) < 0 ? -1 : base_path_join(out, size, user.home, STATE_FILE);
 }
 
 /* The state file's text (NUL-terminated, at most 1 MiB), as the user; NULL
@@ -1330,9 +1486,10 @@ static char *state_read(void)
     const size_t cap = 1u << 20;
     char *data = malloc(cap);
     if (!data) return NULL;
-    as_user(1);
-    ssize_t n = base_read_text(path, data, cap);
-    as_user(0);
+    int switched = base_as_user(1) == 0;
+    ssize_t n = switched ? base_read_text(path, data, cap) : -1;
+    if (switched) restore_fs_ids();
+    else say("view: cannot read state as the desktop user: %s", strerror(errno));
     if (n < 0) {
         free(data);
         return NULL;
@@ -1343,32 +1500,31 @@ static char *state_read(void)
 enum { STATE_SETTINGS = 1, STATE_PLACE, STATE_RECENT, STATE_BOOKMARK, STATE_INVALID };
 struct state_record {
     const char *line, *path, *end;
+    int matches;
 };
 
-static int state_record_next(const char **cursor, struct state_record *r)
+static int state_record_next(const char **cursor, struct state_record *r, const char *path)
 {
     if (!*cursor || !**cursor) return 0;
     r->line = *cursor;
     r->end = r->line + strcspn(r->line, "\n");
     *cursor = r->end + (*r->end == '\n');
     const char *tab = memchr(r->line, '\t', (size_t)(r->end - r->line));
+    r->matches = 0;
     if (!tab) return STATE_INVALID;
     r->path = tab + 1;
     if (r->path == r->end) return STATE_SETTINGS;
+    size_t len = (size_t)(r->end - r->path);
+    r->matches = path && !strncmp(r->path, path, len) && !path[len];
     if (!strncmp(r->line, "recent\t", 7)) return STATE_RECENT;
     if (!strncmp(r->line, "bookmark=", 9)) return STATE_BOOKMARK;
     return STATE_PLACE;
 }
 
-static int state_path_matches(const struct state_record *r, const char *path)
-{
-    size_t len = (size_t)(r->end - r->path);
-    return !strncmp(r->path, path, len) && !path[len];
-}
-
 /* The settings line's keys, in the order written: a switch (any number but 0
  * is on), a number held to lo..hi, or a colour (hex). */
 enum { SET_FLAG, SET_INT, SET_RGB };
+enum { COLOR_MIN = 0, COLOR_MAX = 0xFFFFFF, BW_MIN = 2, BW_THRESHOLD_MAX = 253, BW_CONTRAST_MAX = 6 };
 static const struct setting_key {
     const char *name;
     int kind, lo, hi;
@@ -1384,7 +1540,8 @@ static const struct setting_key {
     { "render_mode", SET_INT, 0, CM_COUNT - 1, &settings.render_mode },
     { "paper", SET_RGB, 0, 0, &settings.paper }, { "recolor_fg", SET_RGB, 0, 0, &settings.recolor_fg },
     { "recolor_bg", SET_RGB, 0, 0, &settings.recolor_bg },
-    { "bw_threshold", SET_INT, 2, 253, &settings.bw_threshold }, { "bw_contrast", SET_INT, 2, 6, &settings.bw_contrast },
+    { "bw_threshold", SET_INT, BW_MIN, BW_THRESHOLD_MAX, &settings.bw_threshold },
+    { "bw_contrast", SET_INT, BW_MIN, BW_CONTRAST_MAX, &settings.bw_contrast },
     { "columns", SET_INT, 1, 8, &settings.columns }, { "rtl", SET_FLAG, 0, 0, &settings.rtl },
 };
 
@@ -1398,8 +1555,8 @@ static void state_load(const char *path, struct saved *s, int load_recent)
     struct state_record r;
     const char *at = data;
     int type;
-    while ((type = state_record_next(&at, &r))) {
-        int place = type == STATE_PLACE && path && !s->found && state_path_matches(&r, path);
+    while ((type = state_record_next(&at, &r, path))) {
+        int place = type == STATE_PLACE && path && !s->found && r.matches;
         if (place || type == STATE_SETTINGS) {
             char copy[512];
             snprintf(copy, sizeof copy, "%.*s", (int)(r.path - r.line - 1), r.line);
@@ -1471,9 +1628,9 @@ static int state_transform(const char *old, size_t length, int exists, char **ou
     }
     struct state_record r;
     int type;
-    while (lines < STATE_LINES && (type = state_record_next(&old, &r))) {
+    while (lines < STATE_LINES && (type = state_record_next(&old, &r, doc.open ? doc.path : NULL))) {
         if (type != STATE_PLACE && type != STATE_BOOKMARK) continue;
-        if (doc.open && state_path_matches(&r, doc.path)) continue;
+        if (r.matches) continue;
         fprintf(f, "%.*s\n", (int)(r.end - r.line), r.line);
         lines++;
     }
@@ -1495,27 +1652,15 @@ static void state_save(void)
     char path[PATH_MAX], dir[PATH_MAX];
     ui.changed = 0;
     if (state_path(path, sizeof path) < 0) return;
-    as_user(1);
-    int failed = base_path_parent(path, dir, sizeof dir) < 0 || base_mkdir_p(dir, 0700) < 0 ||
+    int switched = base_as_user(1) == 0;
+    int failed = !switched || base_path_parent(path, dir, sizeof dir) < 0 || base_mkdir_p(dir, 0700) < 0 ||
                  conf_transaction_mode(path, 0600, state_transform, NULL) < 0;
-    int why = errno;
-    as_user(0);
-    if (failed) say("view: cannot write %s: %s", path, strerror(why));
+    if (switched) restore_fs_ids();
+    if (failed) say("view: cannot write %s: %s", path, strerror(errno));
 }
 
 /* The recent documents (Shell's m_recent): added when one opens, taken off
  * when it cannot be opened, kept as "recent" lines of the state file. */
-static void recent_clear(void) { for (int k = 0; k < recent.n; k++) free(recent.path[k]); recent.n = 0; }
-
-static void recent_remove(const char *path)
-{
-    for (int k = 0; k < recent.n; k++) if (!strcmp(recent.path[k], path)) {
-        free(recent.path[k]);
-        memmove(recent.path + k, recent.path + k + 1, sizeof recent.path[0] * (size_t)(recent.n - k - 1));
-        recent.n--;
-        return;
-    }
-}
 
 /* Bookmark records share the atomic state file but are not document-view
  * records. Titles are hex UTF-8 so tabs/newlines in titles cannot alter it. */
@@ -1564,8 +1709,8 @@ static void bookmarks_load(void)
     struct state_record r;
     const char *at = data;
     int type;
-    while ((type = state_record_next(&at, &r))) {
-        if (type != STATE_BOOKMARK || !state_path_matches(&r, doc.path)) continue;
+    while ((type = state_record_next(&at, &r, doc.path))) {
+        if (type != STATE_BOOKMARK || !r.matches) continue;
         int p = atoi(r.line + 9);
         const char *tab = r.path - 1;
         size_t payload = (size_t)(tab - r.line);
@@ -1587,24 +1732,20 @@ static void bookmarks_load(void)
     bookmarks_place();
 }
 
-/* The document's pages, all of the size not known yet (an estimate). */
-static void free_pages(void)
+/* Release the previous page generation before opening or reflowing. */
+static int reset_pages(int pages)
 {
     for (int i = 0; doc.bookmark && i < doc.pages; i++) { free(doc.bookmark[i]); free(doc.bmark[i]); }
     free(doc.bookmark); free(doc.bmark);
     doc.bookmark = doc.bmark = NULL;
     for (int i = 0; doc.page && i < doc.pages; i++) {
-        free(doc.page[i].link); free(doc.page[i].hit); pdf_free_page(&doc.page[i]);
+        struct page *pg = &doc.page[i];
+        free(pg->link); free(pg->hit); free(pg->annot); free(pg->field); free(pg->option);
     }
     free(doc.page); free(doc.pw); free(doc.ph); free(doc.item); free(doc.crop);
     doc.crop = NULL; doc.page = NULL; doc.pw = doc.ph = NULL; doc.item = NULL; doc.pages = 0;
     thumb_y_valid = 0;
-}
-
-static int alloc_pages(int pages)
-{
-    free_pages();
-    if (pages < 1) return -1;
+    if (pages <= 0) return 0;
     doc.page = calloc((size_t)pages, sizeof *doc.page);
     doc.pw = calloc((size_t)pages, sizeof *doc.pw);
     doc.ph = calloc((size_t)pages, sizeof *doc.ph);
@@ -1612,14 +1753,13 @@ static int alloc_pages(int pages)
     doc.crop = calloc((size_t)pages, sizeof *doc.crop);
     doc.bookmark = calloc((size_t)pages, sizeof *doc.bookmark);
     doc.bmark = calloc((size_t)pages, sizeof *doc.bmark);
-    if (!doc.page || !doc.pw || !doc.ph || !doc.item || !doc.crop || !doc.bookmark || !doc.bmark) { free_pages(); return -1; }
+    if (!doc.page || !doc.pw || !doc.ph || !doc.item || !doc.crop || !doc.bookmark || !doc.bmark) { reset_pages(0); return -1; }
     doc.pages = pages; doc.size_next = 0;
     int reflowed = doc.flags & VIEW_REFLOWABLE;
     for (int i = 0; i < pages; i++) {
         doc.pw[i] = reflowed ? doc.lw : 612; /* US Letter until the first page's size comes */
         doc.ph[i] = reflowed ? doc.lh : 792;
     }
-    thumb_y_valid = 0;
     return 0;
 }
 
@@ -1633,6 +1773,7 @@ static void sel_clear(void)
 {
     sel_free(sel.part, sel.npart); sel_free(sel.staged, sel.nstaged);
     int waiting = sel.waiting;
+    if (ptr.drag == D_TEXT) drag_set(D_NONE, 0);
     memset(&sel, 0, sizeof sel);
     sel.waiting = waiting; /* its answer is still to come */
     ui.dirty = 1;
@@ -1659,30 +1800,37 @@ static void list_close(void)
 
 static void close_document(void)
 {
-    pdf_forget(0);
+    free(pdf.sig);
+    pdf.sig = NULL;
+    pdf.nsig = pdf.sigs = pdf.nsig_fields = pdf.attached = 0;
+    pdf.flags = 0; pdf.revision = 0;
+    drag_set(D_NONE, 0);
+    pdf.moved = pdf.npts = pdf.sobject = pdf.pending = pdf.fobject = 0;
+    pdf.forms = pdf.forms_closed = pdf.sigbar_closed = pdf.discard = 0;
+    pdf.asel = pdf.atop = pdf.ssel = pdf.stop = 0;
+    /* The toolbar and its tool stay, as Okular's, for the next document. */
     save.kind = consent_job.kind = pdf_writes = 0;
-    gal_forget(); free_pages(); bpend_free();
+    for (int i = 0; i < gal.nname; i++) free(gal.name[i]);
+    free(gal.name); gal.name = NULL; gal.nname = 0;
+    for (int i = 0; i < gal.nitem; i++) free(gal.item[i].name);
+    free(gal.item);
+    gal.item = NULL;
+    gal.nitem = 0;
+    free(gal.info); gal.info = NULL;
+    gal.info_page = -1; gal.info_asked = gal.info_more = gal.on = gal.folder = 0;
+    reset_pages(0);
+    bpend_free();
     free(doc.outline); doc.outline = NULL; doc.noutline = 0;
     doc.open = doc.opening = 0; doc.gen++;
     sel_clear(); sel.waiting = 0; font.busy = 0;
     find_reset(); list_close(); pix_flush();
     hist.n = hist.i = 0; v.sx = v.sy = v.current = 0;
     tools_reset();
-    sb.drag.active = sb.hover = 0;
+    sb.hover = 0;
     ui.toc_sel = ui.toc_top = ui.thumb_sel = ui.thumb_top = 0;
     if (ui.focus != FOCUS_FIND) ui.focus = FOCUS_DOC;
 }
 
-static struct job open_job(int again)
-{
-    struct job j = new_job(J_OPEN, VIEW_OPEN);
-    j.tx = again;
-    snprintf(j.req.text, sizeof j.req.text, "%s", doc.path);
-    j.req.ax = doc.lw; j.req.ay = doc.lh; j.req.bx = doc.em;
-    /* A comic book's order, and a folder as Gwenview shows it. */
-    j.req.mode = settings.sort | (settings.sort_desc ? VIEW_SORT_DESCENDING : 0) | (gal.folder ? VIEW_GALLERY : 0);
-    return j;
-}
 
 static int gal_keep_browse;     /* the next document opens in Browse mode too (a new order) */
 static void gal_list(const char *dir);
@@ -1696,10 +1844,10 @@ static void open_document(const char *path)
     if (!tabs.n) { tabs.path[0] = strdup(path); tabs.n = tabs.path[0] ? 1 : 0; tabs.current = 0; }
     memset(&trim, 0, sizeof trim);
     struct stat st;
-    as_user(1);
+    if (base_as_user(1) < 0) { toast(1, _("Could not open %.200s. Reason: %.200s"), basename(path), strerror(errno)); return; }
     int ok = realpath(path, real) != NULL;
     int folder = ok && stat(real, &st) == 0 && S_ISDIR(st.st_mode);
-    as_user(0);
+    restore_fs_ids();
     gal.folder = folder;
     gal.on = gal_keep_browse < 0 ? 0 : folder || gal_keep_browse;
     gal_keep_browse = 0;
@@ -1710,8 +1858,11 @@ static void open_document(const char *path)
         if (path[0] == '/') {
             snprintf(real, sizeof real, "%s", path);
         } else {
-            char cwd[PATH_MAX / 2];
-            snprintf(real, sizeof real, "%s/%s", getcwd(cwd, sizeof cwd) ? cwd : "", path);
+            char cwd[PATH_MAX];
+            if (!getcwd(cwd, sizeof cwd) || base_path_join(real, sizeof real, cwd, path) < 0) {
+                toast(1, _("Could not open %.200s. Reason: %.200s"), basename(path), strerror(errno));
+                return;
+            }
         }
     }
     snprintf(doc.path, sizeof doc.path, "%s", real);
@@ -1727,7 +1878,7 @@ static void open_document(const char *path)
     if (open_aw < 1) open_aw = 1;
     doc.lw = (float)((open_aw - col_margin) / z100);
     doc.lh = (float)((ah - row_margin) / z100);
-    struct job j = open_job(0);
+    struct job j = new_job(J_OPEN, VIEW_OPEN);
     if (sock < 0) start_renderer();
     if (sock >= 0) {
         doc.opening = 1;
@@ -1736,117 +1887,19 @@ static void open_document(const char *path)
     ui.dirty = 1;
 }
 
-static void prompt_open(int kind, const char *question, const char *initial, int masked);
-static void keep_restore(void);
+static void prompt_open(int kind, const char *question, const char *initial, const struct ui_edit_spec *spec);
+/* Each tab's own find bar, history and text selection (each Okular tab is
+ * a part of its own): kept while another tab is shown. */
+struct tab_keep {
+    struct line find_in;
+    char find_active[256];
+    int find_bar, cur_page, cur_hit;
+    struct pos at[HISTORY];
+    int hist_n, hist_i;
+    struct sel_part *part;
+    int npart;
+};
 
-static void opened(const struct job *j, const struct view_reply *rep, const void *data, size_t size)
-{
-    doc.opening = 0;
-    if (rep->status == EACCES && (rep->flags & VIEW_NEEDS_PASSWORD)) {
-        if (j->kind == J_OPEN && doc.with_password) {
-            struct job a = new_job(J_AUTH, VIEW_AUTH);
-            a.tx = j->tx;
-            snprintf(a.req.text, sizeof a.req.text, "%s", doc.password);
-            doc.opening = 1;
-            push_job(&a, 1);
-            return;
-        }
-        char q[600];
-        /* TRANSLATORS: %.300s is the file name of the document. */
-        snprintf(q, sizeof q, j->kind == J_AUTH ? _("Incorrect password. Try again: %.300s") :
-                 _("Please enter the password to read the document: %.300s"), base_name(doc.path));
-        doc.with_password = 0;
-        doc.open = 0;
-        prompt_open(P_PASSWORD, q, "", 1);
-        return;
-    }
-    if (rep->status != 0 || rep->pages < 1) {
-        doc.open = 0;
-        if (gal.folder) {
-            gal_failed(rep->text, (rep->flags & VIEW_EMPTY_GALLERY) != 0); /* its folders are still browsed */
-            return;
-        }
-        /* TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer. */
-        toast(1, _("Could not open %.200s. Reason: %.200s"), base_name(doc.path),
-              rep->status ? rep->text : _("it has no pages"));
-        recent_remove(doc.path);
-        return;
-    }
-    if (j->tx && doc.page && rep->pages == doc.pages) {
-        /* Started again: what was asked and not answered is asked again. */
-        for (int i = 0; i < doc.pages; i++) {
-            struct page *pg = &doc.page[i];
-            if (!pg->known) pg->asked = 0;
-            if (pg->links == 1) pg->links = 0;
-            if (pg->hits == 1) pg->hits = 0;
-            if (pg->bounds == 1) pg->bounds = 0;
-        }
-        doc.size_next = 0;
-        doc.open = 1;
-        ui.dirty = 1;
-        pdf_opened(1);
-        return;
-    }
-    struct pos keep = pos_now();
-    int again = j->tx && doc.open;
-    const char *tab = strchr(rep->text, '\t');
-    snprintf(doc.format, sizeof doc.format, "%.*s", tab ? (int)(tab - rep->text) : (int)strlen(rep->text), rep->text);
-    snprintf(doc.title, sizeof doc.title, "%s", tab ? tab + 1 : "");
-    doc.flags = rep->flags;
-    if (alloc_pages(rep->pages) < 0) {
-        /* TRANSLATORS: %.200s is the file name; %d is the page count. */
-        toast(1, P_("Could not open %.200s. Reason: no memory for %d page",
-                    "Could not open %.200s. Reason: no memory for %d pages", (unsigned long)rep->pages),
-              base_name(doc.path), rep->pages);
-        doc.open = 0;
-        return;
-    }
-    doc.gen++;
-    doc.open = 1;
-    bookmarks_load();
-    if (!again && !strchr(doc.path, '\n')) {
-        recent_remove(doc.path);
-        char *p = strdup(doc.path);
-        if (p) {
-            if (recent.n == RECENT_MAX) free(recent.path[--recent.n]);
-            memmove(recent.path + 1, recent.path, sizeof recent.path[0] * (size_t)recent.n);
-            recent.path[0] = p;
-            recent.n++;
-        }
-    }
-    say("view: opened %s: %s, %d pages", doc.path, doc.format, rep->pages);
-    if (!again) {
-        v.mode = saved.found ? saved.mode : VL_FIT_WIDTH;
-        v.zoom = saved.found ? saved.zoom : 1;
-        v.rotate = saved.found ? saved.rotate : 0;
-        v.facing = saved.found ? saved.facing : settings.facing;
-        ui.tab = doc.flags & VIEW_HAS_OUTLINE ? TAB_CONTENTS : TAB_THUMBNAILS;
-    }
-    if (doc.flags & VIEW_HAS_OUTLINE) {
-        struct job o = new_job(J_OUTLINE, VIEW_OUTLINE);
-        push_job(&o, 0);
-    }
-    geometry();
-    layout();
-    if (again) {
-        pos_go(keep);
-    } else if (saved.found) {
-        struct pos p = pos_page(saved.page);
-        p.ny = saved.ny;
-        pos_go(p);
-    } else {
-        v.sx = v.sy = 0;
-    }
-    hist.n = 1;
-    hist.i = 0;
-    hist.at[0] = pos_now();
-    if (!again) keep_restore();
-    ui.follow_thumbs = 1;
-    ui.changed = 0;
-    ui.dirty = 1;
-    if (!again) gal_opened(data, size);
-    pdf_opened(again);
-}
 
 /* Text after a reply's count rects. */
 static const char *reply_text(const struct view_reply *rep, const void *data, size_t size, size_t *len)
@@ -1867,12 +1920,48 @@ static int reply_count(const struct view_reply *rep, size_t item, size_t size, c
 
 /* A reply's records of item bytes, copied for keeping: *n of them (NULL and
  * 0 for none, an error, or no memory). */
-static void *reply_copy(const struct view_reply *rep, const void *data, size_t size, size_t item, int *n)
+enum wire_record { WIRE_RAW, WIRE_LINK, WIRE_OUTLINE, WIRE_ANNOT, WIRE_FIELD, WIRE_OPTION, WIRE_SIGNATURE };
+
+static void *reply_copy(const struct view_reply *rep, const void *data, size_t size, size_t item, int *n, enum wire_record record)
 {
+    /* Offsets are one-based for NULs (zero terminates the list). Rectangle
+     * offsets are -1 if the record does not have coordinates to sanitize. */
+    static const struct { int rect; size_t ends[6]; } wire[] = {
+        [WIRE_LINK] = { -1, { offsetof(struct view_link, uri) + sizeof ((struct view_link *)0)->uri } },
+        [WIRE_OUTLINE] = { -1, { offsetof(struct view_outline, title) + sizeof ((struct view_outline *)0)->title } },
+        [WIRE_ANNOT] = { offsetof(struct view_annot, x0), { offsetof(struct view_annot, subtype) + sizeof ((struct view_annot *)0)->subtype,
+             offsetof(struct view_annot, icon) + sizeof ((struct view_annot *)0)->icon,
+             offsetof(struct view_annot, author) + sizeof ((struct view_annot *)0)->author,
+             offsetof(struct view_annot, contents) + sizeof ((struct view_annot *)0)->contents } },
+        [WIRE_FIELD] = { offsetof(struct view_field, x0), { offsetof(struct view_field, name) + sizeof ((struct view_field *)0)->name,
+             offsetof(struct view_field, on_value) + sizeof ((struct view_field *)0)->on_value,
+             offsetof(struct view_field, value) + sizeof ((struct view_field *)0)->value } },
+        [WIRE_OPTION] = { -1, { offsetof(struct view_option, label) + sizeof ((struct view_option *)0)->label,
+             offsetof(struct view_option, value) + sizeof ((struct view_option *)0)->value } },
+        [WIRE_SIGNATURE] = { -1, { offsetof(struct view_signature, field) + sizeof ((struct view_signature *)0)->field,
+             offsetof(struct view_signature, name) + sizeof ((struct view_signature *)0)->name,
+             offsetof(struct view_signature, reason) + sizeof ((struct view_signature *)0)->reason,
+             offsetof(struct view_signature, location) + sizeof ((struct view_signature *)0)->location,
+             offsetof(struct view_signature, date) + sizeof ((struct view_signature *)0)->date,
+             offsetof(struct view_signature, error) + sizeof ((struct view_signature *)0)->error } },
+    };
     *n = rep->status == 0 ? reply_count(rep, item, size, data) : 0;
-    void *p = *n ? malloc(item * (size_t)*n) : NULL;
-    if (p) memcpy(p, data, item * (size_t)*n);
-    else *n = 0;
+    unsigned char *p = *n ? malloc(item * (size_t)*n) : NULL;
+    if (!p) { *n = 0; return NULL; }
+    memcpy(p, data, item * (size_t)*n);
+    for (int k = 0; record != WIRE_RAW && k < *n; k++) {
+        unsigned char *row = p + (size_t)k * item;
+        for (size_t i = 0; i < sizeof wire[record].ends / sizeof wire[record].ends[0]; i++) {
+            size_t end = wire[record].ends[i];
+            if (end && end <= item) row[end - 1] = '\0';
+        }
+        if (wire[record].rect >= 0 && item >= (size_t)wire[record].rect + 4 * sizeof(float)) {
+            float xy[4];
+            memcpy(xy, row + wire[record].rect, sizeof xy);
+            if (!isfinite(xy[0]) || !isfinite(xy[1]) || !isfinite(xy[2]) || !isfinite(xy[3]))
+                memcpy(row + wire[record].rect, (float[4]){0}, sizeof xy);
+        }
+    }
     return p;
 }
 
@@ -1898,7 +1987,7 @@ static void copy_selection(int primary)
     size_t len;
     char *t = sel_text(&len);
     if (t && len) {
-        toast_copied(clipboard_set(primary, t, len));
+        line_notice(clipboard_set(primary, t, len), NULL, NULL);
     }
     free(t);
 }
@@ -1946,10 +2035,10 @@ static void find_continue(void)
         find.after = -1;
         if (find.step_page >= doc.pages) {
             find.step_page = 0;
-            toast(0, _("Continuing search from beginning"));
+            toast(0, "%s", _("Continuing search from beginning"));
         } else if (find.step_page < 0) {
             find.step_page = doc.pages - 1;
-            toast(0, _("Continuing search from bottom"));
+            toast(0, "%s", _("Continuing search from bottom"));
         }
     }
 }
@@ -1983,7 +2072,7 @@ static void find_go(int dir)
 static void font_size(double em)
 {
     if (!doc.open || !(doc.flags & VIEW_REFLOWABLE)) {
-        toast(0, _("Only a reflowed document's text size can change."));
+        toast(0, "%s", _("Only a reflowed document's text size can change."));
         return;
     }
     em = em < EM_MIN ? EM_MIN : em > EM_MAX ? EM_MAX : em;
@@ -2021,29 +2110,6 @@ static void viewport_reflow(void)
     font.lh = h;
 }
 
-static void refind(int page)
-{
-    struct job j = job_at(J_REFIND, VIEW_SEARCH, page);
-    snprintf(j.req.text, sizeof j.req.text, "%s", font.needle);
-    push_job(&j, 0);
-}
-
-static void list_add(const char *line, int index, const char *name)
-{
-    if (list.n >= 10000) return;
-    char **l = realloc(list.line, sizeof *l * (size_t)(list.n + 1));
-    if (l) list.line = l;
-    int *x = realloc(list.index, sizeof *x * (size_t)(list.n + 1));
-    if (x) list.index = x;
-    char **nm = realloc(list.name, sizeof *nm * (size_t)(list.n + 1));
-    if (nm) list.name = nm;
-    if (!l || !x || !nm) return;
-    list.line[list.n] = strdup(line);
-    list.index[list.n] = index;
-    list.name[list.n] = name ? strdup(name) : NULL;
-    if (list.line[list.n]) list.n++;
-}
-
 static const struct base_label info_labels[] = {
     { "Format", N_("Format") }, { "Title", N_("Title") }, { "Author", N_("Author") },
     { "Subject", N_("Subject") }, { "Keywords", N_("Keywords") }, { "Creator", N_("Creator") },
@@ -2065,56 +2131,173 @@ static const char *info_key_label(const char *key)
     return label ? _(label) : key;
 }
 
-/* Properties ("KEY\tVALUE" lines, the fonts last) or the embedded files
- * ("INDEX\tNAME\tBYTES"), as Okular's dialogs list them. */
-static void list_open(int kind, const char *data, size_t size)
-{
-    list_close();
-    for (int pass = 0; pass < (kind == L_INFO ? 2 : 1); pass++) {
-        int fonts = 0;
-        for (size_t at = 0; data && at < size;) {
-            const char *end = memchr(data + at, '\n', size - at);
-            size_t len = end ? (size_t)(end - (data + at)) : size - at;
-            char line[1024], shown[1200];
-            snprintf(line, sizeof line, "%.*s", (int)(len < sizeof line ? len : sizeof line - 1), data + at);
-            at += len + 1;
-            char *tab = strchr(line, '\t');
-            if (!tab) continue;
-            *tab++ = '\0';
-            if (kind == L_EMBEDDED) {
-                char *bytes = strchr(tab, '\t');
-                if (bytes) *bytes++ = '\0';
-                /* TRANSLATORS: the first %s is the embedded file's name; the second is its size in bytes. */
-                snprintf(shown, sizeof shown, _("%s   (%s bytes)"), tab, bytes ? bytes : "?");
-                list_add(shown, atoi(line), tab);
-            } else if ((strcmp(line, "Font") == 0) == pass) {
-                if (pass && !fonts++) {
-                    list_add("", -1, NULL);
-                    list_add(_("Fonts"), -1, NULL);
-                }
-                if (pass) snprintf(shown, sizeof shown, "  %s", tab);
-                else snprintf(shown, sizeof shown, "%s: %s", info_key_label(line), tab);
-                list_add(shown, -1, NULL);
-            }
-        }
-    }
-    list.kind = kind;
-    sb.drag.active = 0;
-    find.in.edit.dragging = prompt.in.edit.dragging = 0;
-    cursor_shape(CURSOR_ARROW);
-    ui.focus = FOCUS_LIST;
-    ui.dirty = 1;
-}
+static void pdf_state(const struct view_reply *rep);
+static const struct view_annot *selected(void);
+static void unselect(void);
 
 /* An answer: 1 if it keeps the mapping (a picture). */
+static void pdf_opened(int again);
 static int reply(const struct job *j, const struct view_reply *rep, void *data, size_t size)
 {
-    int mine = j->gen == doc.gen && doc.pages > 0 && j->page < doc.pages;
+    int mine = j->gen == doc.gen && j->page >= 0 && j->page < doc.pages;
     switch (j->kind) {
     case J_OPEN:
-    case J_AUTH: opened(j, rep, data, data ? size : 0); break;
+    case J_AUTH: {
+        doc.opening = 0;
+        if (rep->status == EACCES && (rep->flags & VIEW_NEEDS_PASSWORD)) {
+            if (j->kind == J_OPEN && doc.with_password) {
+                struct job a = new_job(J_AUTH, VIEW_AUTH);
+                a.tx = j->tx;
+                snprintf(a.req.text, sizeof a.req.text, "%s", doc.password);
+                doc.opening = 1;
+                push_job(&a, 1);
+                break;
+            }
+            char q[600];
+            /* TRANSLATORS: %.300s is the file name of the document. */
+            snprintf(q, sizeof q, j->kind == J_AUTH ? _("Incorrect password. Try again: %.300s") :
+                     _("Please enter the password to read the document: %.300s"), basename(doc.path));
+            doc.with_password = 0;
+            doc.open = 0;
+            prompt_open(P_PASSWORD, q, "", &(struct ui_edit_spec){ .flags = UI_EDIT_PASSWORD });
+            break;
+        }
+        const int failed = rep->status != 0 || rep->pages < 1;
+        if (failed) {
+            doc.open = 0;
+            if (gal.folder) {
+                gal.on = 1; gal.sel = 0;
+                for (int k = 0; gal.want[0] && k < gal.nitem; k++) if (!strcmp(gal.item[k].name, gal.want)) gal.sel = k;
+                gal.want[0] = '\0';
+                geometry(); gal_into_sight();
+                /* TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer. */
+                if (!(rep->flags & VIEW_EMPTY_GALLERY)) toast(1, _("Could not open %.200s. Reason: %.200s"), basename(doc.path), rep->text);
+                ui.dirty = 1;
+                break;
+            }
+            /* TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer. */
+            toast(1, _("Could not open %.200s. Reason: %.200s"), basename(doc.path),
+                  rep->status ? rep->text : _("it has no pages"));
+            goto recent_update;
+        }
+        if (j->tx && doc.page && rep->pages == doc.pages) {
+            /* Started again: what was asked and not answered is asked again. */
+            for (int i = 0; i < doc.pages; i++) {
+                struct page *pg = &doc.page[i];
+                if (!pg->known) pg->asked = 0;
+                if (pg->links == 1) pg->links = 0;
+                if (pg->hits == 1) pg->hits = 0;
+                if (pg->bounds == 1) pg->bounds = 0;
+            }
+            doc.size_next = 0;
+            doc.open = 1;
+            ui.dirty = 1;
+            pdf_opened(1);
+            break;
+        }
+        struct pos keep = pos_now();
+        int again = j->tx && doc.open;
+        const char *tab = strchr(rep->text, '\t');
+        snprintf(doc.format, sizeof doc.format, "%.*s", tab ? (int)(tab - rep->text) : (int)strlen(rep->text), rep->text);
+        snprintf(doc.title, sizeof doc.title, "%s", tab ? tab + 1 : "");
+        doc.flags = rep->flags;
+        if (reset_pages(rep->pages) < 0) {
+            /* TRANSLATORS: %.200s is the file name; %d is the page count. */
+            toast(1, P_("Could not open %.200s. Reason: no memory for %d page",
+                        "Could not open %.200s. Reason: no memory for %d pages", (unsigned long)rep->pages),
+                  basename(doc.path), rep->pages);
+            doc.open = 0;
+            break;
+        }
+        doc.gen++;
+        doc.open = 1;
+        bookmarks_load();
+        say("view: opened %s: %s, %d pages", doc.path, doc.format, rep->pages);
+        if (!again) {
+            v.mode = saved.found ? saved.mode : VL_FIT_WIDTH;
+            v.zoom = saved.found ? saved.zoom : 1;
+            v.rotate = saved.found ? saved.rotate : 0;
+            v.facing = saved.found ? saved.facing : settings.facing;
+            ui.tab = doc.flags & VIEW_HAS_OUTLINE ? TAB_CONTENTS : TAB_THUMBNAILS;
+        }
+        if (doc.flags & VIEW_HAS_OUTLINE) {
+            struct job o = new_job(J_OUTLINE, VIEW_OUTLINE);
+            push_job(&o, 0);
+        }
+        geometry();
+        layout();
+        if (again) {
+            pos_go(keep);
+        } else if (saved.found) {
+            struct pos p = pos_page(saved.page);
+            p.ny = saved.ny;
+            pos_go(p);
+        } else {
+            v.sx = v.sy = 0;
+        }
+        hist.n = 1;
+        hist.i = 0;
+        hist.at[0] = pos_now();
+        struct tab_keep *k = !again && tabs.n ? tabs.keep[tabs.current] : NULL;
+        if (k) {
+            snprintf(find.active, sizeof find.active, "%s", k->find_active);
+            find.cur_page = k->find_active[0] && k->cur_page < doc.pages ? k->cur_page : -1;
+            find.cur_hit = find.cur_page >= 0 ? k->cur_hit : -1;
+            if (k->hist_n > 0) { memcpy(hist.at, k->at, sizeof hist.at); hist.n = k->hist_n; hist.i = k->hist_i; }
+            int ok = 1;
+            for (int i = 0; i < k->npart; i++) ok &= k->part[i].page < doc.pages;
+            if (ok && k->npart) { sel.part = k->part; sel.npart = k->npart; sel.active = 1; k->part = NULL; k->npart = 0; }
+            keep_free(k);
+            tabs.keep[tabs.current] = NULL;
+        }
+        ui.follow_thumbs = 1;
+        ui.changed = 0;
+        ui.dirty = 1;
+        if (!again && (doc.flags & VIEW_HAS_NAMES)) {
+            for (int i = 0; i < gal.nname; i++) free(gal.name[i]);
+            free(gal.name);
+            gal.name = calloc((size_t)doc.pages, sizeof *gal.name);
+            gal.nname = gal.name ? doc.pages : 0;
+            const char *s = data;
+            for (size_t at = 0, i = 0; gal.name && s && i < (size_t)doc.pages && at < size; i++) {
+                size_t len = strnlen(s + at, size - at);
+                gal.name[i] = strndup(s + at, len);
+                at += len + 1;
+            }
+            if (gal.folder && !saved.found) { v.mode = VL_FIT_PAGE; layout(); v.sx = v.sy = 0; }
+            gal.sel = doc.pages ? gal.nitem : 0;
+            for (int k = 0; gal.want[0] && k < gal_count(); k++) {
+                const char *name = k < gal.nitem ? gal.item[k].name : gal.name ? gal.name[k - gal.nitem] : NULL;
+                if (name && !strcmp(name, gal.want)) {
+                    gal.sel = k;
+                    if (k >= gal.nitem) go(pos_page(k - gal.nitem));
+                    break;
+                }
+            }
+            gal.want[0] = '\0';
+            geometry(); layout(); gal_into_sight(); ui.dirty = 1;
+        }
+        pdf_opened(again);
+        if (again || strchr(doc.path, '\n')) break;
+recent_update:
+        for (int k = 0; k < recent.n; k++) if (!strcmp(recent.path[k], doc.path)) {
+            free(recent.path[k]);
+            memmove(recent.path + k, recent.path + k + 1, sizeof recent.path[0] * (size_t)(--recent.n - k));
+            break;
+        }
+        if (!failed) {
+            char *p = strdup(doc.path);
+            if (p) {
+                if (recent.n == RECENT_MAX) free(recent.path[--recent.n]);
+                memmove(recent.path + 1, recent.path, sizeof recent.path[0] * (size_t)recent.n);
+                recent.path[0] = p;
+                recent.n++;
+            }
+        }
+        break;
+    }
     case J_PAGE:
-        if (!mine || j->page < 0) break;
+        if (!mine) break;
         {
             struct page *pg = &doc.page[j->page];
             struct anchor a = anchor_at(ax, ay);
@@ -2152,7 +2335,7 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
     case J_SLIDE:
     case J_GRID:
         if (!mine || rep->status == ECANCELED) break;
-        if (rep->status != 0 || !data || rep->w < 1 || rep->h < 1 || pix_bytes(rep->w, rep->h) > size) {
+        if (rep->status != 0 || !data || rep->w < 1 || rep->h < 1 || (uint64_t)rep->w * (uint64_t)rep->h * sizeof(uint32_t) > size) {
             /* TRANSLATORS: %d is the page number; %.200s is the reason from the renderer. */
             if (!doc.page[j->page].failed) toast(1, _("Page %d cannot be shown: %.200s"), j->page + 1, rep->text);
             doc.page[j->page].failed = 1; ui.dirty = 1;
@@ -2160,8 +2343,30 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
         }
         if (j->rotate != v.rotate || ((j->kind == J_RENDER || j->kind == J_SLIDE) && !still_wanted(j))) break;
         ui.dirty = 1;
-        pix_add(j->kind == J_THUMB || j->kind == J_GRID ? 1 : j->kind == J_SLIDE ? 2 : 0, j->page, j->rotate, j->zoom, j->tx, j->ty, rep->w, rep->h,
-                data, size, (j->kind == J_RENDER && still_wanted(j)) || (j->kind == J_SLIDE && j->page == pres.page));
+        {
+            const int kind = j->kind == J_THUMB || j->kind == J_GRID ? 1 : j->kind == J_SLIDE ? 2 : 0;
+            const int urgent = (j->kind == J_RENDER && still_wanted(j)) || (j->kind == J_SLIDE && j->page == pres.page);
+            const int page = j->page, rotate = j->rotate, tx = j->tx, ty = j->ty, w = rep->w, h = rep->h;
+            const float zoom = j->zoom;
+            uint32_t *px = data;
+            if (pix_room(size, frame_start, 1) < 0) {
+                if (!urgent) { munmap(px, size); return 1; }
+                for (int i = 0; i < ncache; i++) if (cache[i].used && cache[i].used < frame_start) pix_drop(i, 0);
+            }
+            int slot = -1;
+            for (int i = 0; i < ncache && slot < 0; i++) if (!cache[i].used) slot = i;
+            if (slot < 0) {
+                struct pix *c = realloc(cache, sizeof *c * (size_t)(ncache + 16));
+                if (!c) { munmap(px, size); return 1; }
+                cache = c;
+                memset(cache + ncache, 0, sizeof *c * 16);
+                slot = ncache; ncache += 16;
+            }
+            cache[slot] = (struct pix){ .used = ++ticks, .kind = kind, .page = page, .rotate = rotate,
+                .tx = tx, .ty = ty, .zoom = zoom, .w = w, .h = h, .px = px, .size = size };
+            cache_used_bytes += size;
+            return 1;
+        }
         return 1;
     case J_BBOX:
         if (!mine) break;
@@ -2188,8 +2393,8 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
         {
             struct page *pg = &doc.page[j->page];
             free(pg->link);
-            pg->link = reply_copy(rep, data, size, sizeof *pg->link, &pg->nlink);
-            for (int k = 0; k < pg->nlink; k++) pg->link[k].uri[sizeof pg->link[k].uri - 1] = '\0';
+            pg->link = reply_copy(rep, data, size, sizeof *pg->link, &pg->nlink, WIRE_LINK);
+
             pg->links = 2;
         }
         break;
@@ -2199,7 +2404,7 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
         {
             struct page *pg = &doc.page[j->page];
             free(pg->hit);
-            pg->hit = reply_copy(rep, data, size, sizeof *pg->hit, &pg->nhit);
+            pg->hit = reply_copy(rep, data, size, sizeof *pg->hit, &pg->nhit, WIRE_RAW);
             pg->hits = 2; ui.dirty = 1;
             if (find.dir && j->page == find.step_page) find_continue();
         }
@@ -2247,8 +2452,8 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
     case J_OUTLINE:
         if (j->gen != doc.gen) break;
         free(doc.outline);
-        doc.outline = reply_copy(rep, data, size, sizeof *doc.outline, &doc.noutline);
-        for (int k = 0; k < doc.noutline; k++) doc.outline[k].title[sizeof doc.outline[k].title - 1] = '\0';
+        doc.outline = reply_copy(rep, data, size, sizeof *doc.outline, &doc.noutline, WIRE_OUTLINE);
+
         if (!doc.noutline && ui.tab == TAB_CONTENTS) ui.tab = TAB_THUMBNAILS;
         ui.dirty = 1;
         break;
@@ -2258,23 +2463,82 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
         free(gal.info); gal.info = rep->status == 0 && data && size ? strndup(data, size) : NULL;
         ui.dirty = 1;
         break;
+    /* Properties list fonts last; embedded-file rows retain names and indices. */
     case J_INFO:
-        if (rep->status != 0) toast(1, _("No properties: %.200s"), rep->text);
-        else list_open(L_INFO, data, data ? size : 0);
+    case J_EMBEDDED: {
+        int kind = j->kind == J_INFO ? L_INFO : L_EMBEDDED;
+        if (rep->status) {
+            toast(1, kind == L_INFO ? _("No properties: %.200s") : _("No embedded files: %.200s"), rep->text);
+            break;
+        }
+        if (kind == L_EMBEDDED && (!data || !size)) { toast(0, "%s", _("This document has no embedded files.")); break; }
+        const char *text = data;
+        list_close();
+        for (int pass = 0; pass < (kind == L_INFO ? 2 : 1); pass++) {
+            int fonts = 0;
+            for (size_t at = 0; text && at < size;) {
+                const char *end = memchr(text + at, '\n', size - at);
+                size_t len = end ? (size_t)(end - (text + at)) : size - at;
+                char line[1024], shown[1200];
+                snprintf(line, sizeof line, "%.*s", (int)(len < sizeof line ? len : sizeof line - 1), text + at);
+                at += len + 1;
+                char *tab = strchr(line, '\t');
+                if (!tab) continue;
+                *tab++ = '\0';
+                const char *rows[3] = { shown };
+                int n = 1, index = -1;
+                const char *name = NULL;
+                if (kind == L_EMBEDDED) {
+                    char *bytes = strchr(tab, '\t');
+                    if (bytes) *bytes++ = '\0';
+                    /* TRANSLATORS: the first %s is the embedded file's name; the second is its size in bytes. */
+                    snprintf(shown, sizeof shown, _("%s   (%s bytes)"), tab, bytes ? bytes : "?");
+                    index = atoi(line);
+                    name = tab;
+                } else {
+                    if ((strcmp(line, "Font") == 0) != pass) continue;
+                    if (pass && !fonts++) {
+                        rows[0] = ""; rows[1] = _("Fonts"); rows[2] = shown; n = 3;
+                    }
+                    if (pass) snprintf(shown, sizeof shown, "  %s", tab);
+                    else snprintf(shown, sizeof shown, "%s: %s", info_key_label(line), tab);
+                }
+                for (int k = 0; k < n && list.n < 10000; k++) {
+                    size_t count = (size_t)list.n + 1;
+                    char **lines = realloc(list.line, sizeof *lines * count);
+                    if (!lines) break;
+                    list.line = lines;
+                    if (kind == L_EMBEDDED) {
+                        int *indexes = realloc(list.index, sizeof *indexes * count);
+                        if (!indexes) break;
+                        list.index = indexes;
+                        char **names = realloc(list.name, sizeof *names * count);
+                        if (!names) break;
+                        list.name = names;
+                        list.index[list.n] = index;
+                    }
+                    if (!(list.line[list.n] = strdup(rows[k]))) break;
+                    if (name) list.name[list.n] = strdup(name);
+                    list.n++;
+                }
+            }
+        }
+        list.kind = kind;
+        if (ptr.drag == D_SCROLL) drag_set(ptr.saved_drag, 0);
+        find.in.edit.dragging = prompt.in.edit.dragging = 0;
+        cursor_shape(CURSOR_ARROW);
+        ui.focus = FOCUS_LIST;
+        ui.dirty = 1;
         break;
-    case J_EMBEDDED:
-        if (rep->status != 0) toast(1, _("No embedded files: %.200s"), rep->text);
-        else if (!data || !size) toast(0, _("This document has no embedded files."));
-        else list_open(L_EMBEDDED, data, size);
-        break;
+    }
     case J_EXPORT:
         if (j->gen != doc.gen) break;
         if (rep->status != 0) toast(1, _("Cannot export: %.200s"), rep->text);
         else {
             const char *target = j->req.text, *src = data ? data : "";
             size_t len = data ? size : 0;
-            as_user(1);
-            int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+            int switched = base_as_user(1) == 0;
+            int fd = switched ? open(target, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644) : -1;
             int ok = fd >= 0;
             char buf[65536];
             size_t n = 0;
@@ -2286,9 +2550,9 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
             if (ok && n) ok = base_write_all(fd, buf, n, 0) == 0;
             int error = errno;
             if (fd >= 0 && close(fd) < 0 && ok) { ok = 0; error = errno; }
-            as_user(0);
+            if (switched) restore_fs_ids();
             /* TRANSLATORS: %.200s is the file name. */
-            if (ok) toast(0, _("Exported to %.200s."), base_name(target));
+            if (ok) toast(0, _("Exported to %.200s."), basename(target));
             /* TRANSLATORS: %.200s is the file path; %s is the system error message. */
             else toast(1, _("Cannot write %.200s: %s."), target, strerror(error));
         }
@@ -2296,9 +2560,9 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
     case J_SAVE:
         /* TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer. */
         if (j->gen != doc.gen) break;
-        if (rep->status != 0) toast(1, _("Cannot save %.200s: %.200s"), base_name(j->req.text), rep->text);
+        if (rep->status != 0) toast(1, _("Cannot save %.200s: %.200s"), basename(j->req.text), rep->text);
         /* TRANSLATORS: %.200s is the file name. */
-        else toast(0, _("Saved %.200s."), base_name(j->req.text));
+        else toast(0, _("Saved %.200s."), basename(j->req.text));
         break;
     case J_LAYOUT:
         if (j->gen != doc.gen) break;
@@ -2328,7 +2592,7 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
             if (doc.bookmark[i]) bpend_add(doc.bookmark[i], doc.bmark[i], i);
             doc.bookmark[i] = doc.bmark[i] = NULL;
         }
-        if (alloc_pages(rep->pages) < 0) {
+        if (rep->pages < 1 || reset_pages(rep->pages) < 0) {
             toast(1, P_("No memory for %d page.", "No memory for %d pages.", (unsigned long)rep->pages), rep->pages);
             close_document();
             break;
@@ -2346,7 +2610,10 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
         hist.at[0] = pos_now();
         font.page = base_clamp(rep->page, 0, doc.pages - 1);
         font.tries = 0;
-        if (font.needle[0]) refind(font.page);
+        if (font.needle[0]) {
+            struct job next = job_at(J_REFIND, VIEW_SEARCH, font.page);
+            push_job(&next, 0);
+        }
         viewport_reflow();
         changed();
         break;
@@ -2395,10 +2662,33 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
             hist.at[hist.i] = pos_now();
             changed();
         } else if (++font.tries < 3 && j->page + 1 < doc.pages) {
-            refind(j->page + 1);
+            struct job next = job_at(J_REFIND, VIEW_SEARCH, j->page + 1);
+            push_job(&next, 0);
         }
         break;
-    case J_WORDS: got_words(j, rep, data, size); break;
+    case J_WORDS: {
+        if (j->gen != doc.gen || !words.pending) break;
+        size_t len = 0;
+        const char *t = rep->status == 0 ? reply_text(rep, data, size, &len) : NULL;
+        const struct view_rect *r = data;
+        for (int k = 0; t && k < rep->count; k++) {
+            size_t n = strnlen(t, len);
+            if (n == len) break;
+            if (words.n == words.size) {
+                struct word *w = realloc(words.w, sizeof *w * (size_t)(words.size + 64));
+                if (!w) break;
+                words.w = w;
+                words.size += 64;
+            }
+            words.w[words.n++] = (struct word){ j->page, r[k].hit, r[k].x0, r[k].y0, r[k].x1, r[k].y1, strndup(t, n) };
+            t += n + 1;
+            len -= n + 1;
+        }
+        if (--words.pending) break;
+        if (words.purpose == 1) area_menu();
+        else table_ready();
+        break;
+    }
     case J_MARK:
         if (j->gen == doc.gen && rep->status == 0 && j->page >= 0 && j->page < doc.pages &&
             doc.bookmark[j->page] && !doc.bmark[j->page]) {
@@ -2417,44 +2707,100 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
             }
         }
         break;
-    case J_MAGNIFY: got_magnify(j, rep, data, size); break;
+    case J_MAGNIFY: {
+        mag.asked = 0;
+        if (!mag.on || j->gen != doc.gen) break;
+        if (rep->status == 0 && data && (uint64_t)rep->w * (uint64_t)rep->h * sizeof(uint32_t) <= size) {
+            /* Okular's PagePainter fills the rest with the paper (white). */
+            for (size_t k = 0; k < (size_t)mag.w * (size_t)mag.h; k++) mag.px_buf[k] = paper_rgb();
+            const uint32_t *px = data;
+            for (int y = 0; y < rep->h && j->ty + y < mag.h; y++)
+                for (int x = 0; x < rep->w && j->tx + x < mag.w; x++)
+                    mag.px_buf[(size_t)(j->ty + y) * (size_t)mag.w + (size_t)(j->tx + x)] = px[(size_t)y * (size_t)rep->w + (size_t)x] & 0xFFFFFF;
+            mag.done_seq = j->rotate;
+            ui.dirty = 1;
+        }
+        if (j->rotate != mag.seq) mag_ask();
+        break;
+    }
     case J_PDF_STATUS:
+        if (j->gen != doc.gen || !doc.open) break;
+        if (rep->status) { pdf.attached = 0; break; } /* not a PDF view-render edits */
+        pdf.nsig_fields = rep->count > 0 ? rep->count : 0;
+        pdf_state(rep);
+        break;
     case J_PDF_ANNOTS:
+        if (!mine || !doc.open) break;
+        {
+            struct page *pg = &doc.page[j->page];
+            if (!rep->status) pdf_state(rep);
+            free(pg->annot);
+            pg->annot = reply_copy(rep, data, size, sizeof *pg->annot, &pg->nannot, WIRE_ANNOT);
+            pg->annots = 2;
+            if (pdf.sobject && pdf.spage == j->page && !selected()) unselect();
+            ui.dirty = 1;
+        }
+        break;
     case J_PDF_FIELDS:
+        if (!mine || !doc.open) break;
+        {
+            struct page *pg = &doc.page[j->page];
+            if (!rep->status) pdf_state(rep);
+            free(pg->field); free(pg->option);
+            pg->field = NULL; pg->option = NULL;
+            pg->nfield = pg->noption = 0;
+            size_t fields = (size_t)reply_count(rep, sizeof *pg->field, size, data) * sizeof *pg->field;
+            if (!rep->status && fields && fields / sizeof *pg->field == (size_t)rep->count && rep->w >= 0 &&
+                (size_t)rep->w <= (size - fields) / sizeof *pg->option) {
+                pg->field = reply_copy(rep, data, size, sizeof *pg->field, &pg->nfield, WIRE_FIELD);
+                struct view_reply opt = { .count = rep->w };
+                pg->option = rep->w ? reply_copy(&opt, (const char *)data + fields, size - fields, sizeof *pg->option, &pg->noption, WIRE_OPTION) : NULL;
+            }
+            for (int k = 0; k < pg->nfield; k++) {
+                struct view_field *f = &pg->field[k];
+                if (f->first_option < 0 || f->options < 0 || f->first_option > pg->noption || f->options > pg->noption - f->first_option)
+                    f->first_option = f->options = 0;
+            }
+            pg->fields = 2;
+            ui.dirty = 1;
+        }
+        break;
     case J_PDF_SIGS:
-    case J_PDF_EDIT:
-    case J_PDF_WRITE: pdf_reply(j, rep, data, size); break;
+        if (j->gen != doc.gen || !doc.open) break;
+        free(pdf.sig);
+        pdf.sig = reply_copy(rep, data, size, sizeof *pdf.sig, &pdf.nsig, WIRE_SIGNATURE);
+        pdf.sigs = 2;
+        ui.dirty = 1;
+        break;
+    case J_PDF_EDIT: {
+        if (j->gen != doc.gen || !doc.open) break;
+        int op = (int)j->req.op;
+        if (op == VIEW_PDF_MOVE) pdf.pending = 0;
+        if (rep->status) {
+            if (op == VIEW_PDF_SET)
+                /* TRANSLATORS: %.80s is the rejected value; %.200s is the reason from the renderer. */
+                toast(1, _("\"%.80s\" was not accepted, the field keeps its value: %.200s"), j->req.text, rep->text);
+            else if (op == VIEW_PDF_CREATE) toast(1, _("Cannot add the annotation: %.200s"), rep->text);
+            else if (op == VIEW_PDF_UNDO || op == VIEW_PDF_REDO) toast(0, "%.200s.", rep->text);
+            else toast(1, _("Cannot change the annotation: %.200s"), rep->text);
+            ui.dirty = 1;
+            break;
+        }
+        pdf_state(rep);
+        if (op == VIEW_PDF_DELETE && j->req.object == pdf.sobject && j->req.generation == pdf.sgen) unselect();
+        if (op == VIEW_PDF_CREATE && !pdf.keep) {
+            if (pdf_drag_mode() >= D_DRAW) pdf_cancel_drag();
+            pdf.tool = T_NONE;
+        }
+        break;
+    }
+    case J_PDF_WRITE: {
+        if (j->gen != doc.gen || !doc.open) break;
+        struct view_save result = { .job = *j }; save_step(&result, SAVE_REPLY, rep); break; }
     }
     return 0;
 }
 
-static void receive(void)
-{
-    struct view_reply rep;
-    int fd = -1;
-    if (view_recv(sock, &rep, &fd) < 0) {
-        renderer_gone();
-        return;
-    }
-    if (!fly.busy || rep.serial != fly.job.req.serial || rep.op != fly.job.req.op) {
-        if (fd >= 0) close(fd);
-        return;
-    }
-    struct job j = fly.job;
-    fly.busy = 0;
-    void *data = NULL;
-    size_t size = 0;
-    if (fd >= 0) {
-        data = view_map(fd, rep.size);
-        close(fd);
-        if (!data) {
-            renderer_gone(); /* a memfd it could still change */
-            return;
-        }
-        size = (size_t)rep.size;
-    }
-    if (!reply(&j, &rep, data, size) && data) munmap(data, size);
-}
 
 /* Drawing. Highlights over a page: the search's (the current match more
  * strongly, in Okular's find colour) and the selection. */
@@ -2465,42 +2811,34 @@ struct overlay {
 static struct overlay *ovl;
 static int novl, ovl_size;
 
-static void overlay_add(int page, const struct view_rect *r, uint32_t rgb, int alpha)
+/* Thickness is outside the box when positive, inside it when negative. */
+static void paint_box(struct pixel_rect r, int thickness, uint32_t rgb, int alpha)
 {
-    double X0, Y0, X1, Y1;
-    to_screen(page, r->x0, r->y0, &X0, &Y0);
-    to_screen(page, r->x1, r->y1, &X1, &Y1);
-    ovl_box((int)floor(fmin(X0, X1)), (int)floor(fmin(Y0, Y1)), (int)ceil(fmax(X0, X1)), (int)ceil(fmax(Y0, Y1)),
-            rgb, alpha);
+    int t = abs(thickness), x0 = r.x0, y0 = r.y0, x1 = r.x1, y1 = r.y1;
+    if (thickness < 0) { x0 += t; y0 += t; x1 -= t; y1 -= t; }
+    const struct pixel_rect edge[] = {
+        { x0 - t, y0 - t, x1 + t, y0 }, { x0 - t, y1, x1 + t, y1 + t },
+        { x0 - t, y0, x0, y1 }, { x1, y0, x1 + t, y1 },
+    };
+    for (int k = 0; k < (t ? 4 : 1); k++) {
+        struct pixel_rect b = t ? edge[k] : r;
+        if (b.x1 <= b.x0 || b.y1 <= b.y0) continue;
+        if (!alpha) screen_fill_px(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, rgb);
+        else {
+            if (novl == ovl_size) {
+                struct overlay *o = realloc(ovl, sizeof *o * (size_t)(ovl_size + 64));
+                if (!o) return;
+                ovl = o;
+                ovl_size += 64;
+            }
+            ovl[novl++] = (struct overlay){ b.x0, b.y0, b.x1, b.y1, alpha, rgb };
+        }
+    }
 }
 
 /* Okular's Change Colors (gui/pagepainter.cpp: recolor, blackWhite,
  * invertLightness, invertLuma, invertLumaPixel, hueShiftPositive and
  * Negative), applied to the drawn page before its highlights. */
-static uint32_t invert_luma(int R, int G, int B, float Y_R, float Y_G, float Y_B)
-{
-    if (R == G && G == B) return (uint32_t)(255 - R) << 16 | (uint32_t)(255 - G) << 8 | (uint32_t)(255 - B);
-    float Y = R * Y_R + G * Y_G + B * Y_B, Y_inv = 255 - Y;
-    int m = R < G ? (R < B ? R : B) : (G < B ? G : B);
-    R -= m;
-    G -= m;
-    B -= m;
-    float Y_full_C;
-    if (R >= B && B >= G) Y_full_C = 255 * Y_R + 255 * Y_B * B / R;
-    else if (R >= G && G >= B) Y_full_C = 255 * Y_R + 255 * Y_G * G / R;
-    else if (G >= R && R >= B) Y_full_C = 255 * Y_G + 255 * Y_R * R / G;
-    else if (G >= B && B >= R) Y_full_C = 255 * Y_G + 255 * Y_B * B / G;
-    else if (B >= G && G >= R) Y_full_C = 255 * Y_B + 255 * Y_G * G / B;
-    else Y_full_C = 255 * Y_B + 255 * Y_R * R / B;
-    float C_max = Y >= Y_full_C ? Y_inv / (255 - Y_full_C) : Y / Y_full_C;
-    float C_inv_max = Y_inv >= Y_full_C ? Y / (255 - Y_full_C) : Y_inv / Y_full_C;
-    float C_scale = C_inv_max / C_max, R_ = R * C_scale, G_ = G * C_scale, B_ = B * C_scale;
-    float m_inv = Y_inv - (Y_R * R_ + Y_G * G_ + Y_B * B_);
-    int r = base_clamp((int)(R_ + m_inv + 0.5f), 0, 255), g = base_clamp((int)(G_ + m_inv + 0.5f), 0, 255);
-    int b = base_clamp((int)(B_ + m_inv + 0.5f), 0, 255);
-    return (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
-}
-
 static uint32_t recolor(uint32_t p)
 {
     int r = p >> 16 & 0xFF, g = p >> 8 & 0xFF, b = p & 0xFF;
@@ -2510,9 +2848,9 @@ static uint32_t recolor(uint32_t p)
         uint32_t fg = settings.recolor_fg, bg = settings.recolor_bg;
         int l = (r * 11 + g * 16 + b * 5) / 32, out = 0; /* Qt's qGray */
         for (int sh = 16; sh >= 0; sh -= 8) {
-            float scale = (float)((bg >> sh & 0xFF) - (fg >> sh & 0xFF)) / 255;
-            int v = (int)(scale * l + (float)(fg >> sh & 0xFF));
-            out |= base_clamp(v, 0, 255) << sh;
+            float slope = (float)((bg >> sh & 0xFF) - (fg >> sh & 0xFF)) / 255;
+            int value = (int)(slope * l + (float)(fg >> sh & 0xFF));
+            out |= base_clamp(value, 0, 255) << sh;
         }
         return (uint32_t)out;
     }
@@ -2531,8 +2869,32 @@ static uint32_t recolor(uint32_t p)
         int c = r > g ? (r > b ? r : b) : (g > b ? g : b), m_ = 255 - c - m;
         return (uint32_t)(r + m_) << 16 | (uint32_t)(g + m_) << 8 | (uint32_t)(b + m_);
     }
-    case CM_INVERT_LUMA: return invert_luma(r, g, b, 0.2126f, 0.7152f, 0.0722f);
-    case CM_INVERT_LUMA_SYMMETRIC: return invert_luma(r, g, b, 0.3333f, 0.3334f, 0.3333f);
+    case CM_INVERT_LUMA:
+    case CM_INVERT_LUMA_SYMMETRIC: {
+        int sym = settings.render_mode == CM_INVERT_LUMA_SYMMETRIC, R = r, G = g, B = b;
+        float Y_R = sym ? 0.3333f : 0.2126f, Y_G = sym ? 0.3334f : 0.7152f, Y_B = sym ? 0.3333f : 0.0722f;
+        if (R == G && G == B) return (uint32_t)(255 - R) << 16 | (uint32_t)(255 - G) << 8 | (uint32_t)(255 - B);
+        float Y = R * Y_R + G * Y_G + B * Y_B, Y_inv = 255 - Y;
+        int m = R < G ? (R < B ? R : B) : (G < B ? G : B);
+        R -= m;
+        G -= m;
+        B -= m;
+        float Y_full_C;
+        if (R >= B && B >= G) Y_full_C = 255 * Y_R + 255 * Y_B * B / R;
+        else if (R >= G && G >= B) Y_full_C = 255 * Y_R + 255 * Y_G * G / R;
+        else if (G >= R && R >= B) Y_full_C = 255 * Y_G + 255 * Y_R * R / G;
+        else if (G >= B && B >= R) Y_full_C = 255 * Y_G + 255 * Y_B * B / G;
+        else if (B >= G && G >= R) Y_full_C = 255 * Y_B + 255 * Y_G * G / B;
+        else Y_full_C = 255 * Y_B + 255 * Y_R * R / B;
+        float C_max = Y >= Y_full_C ? Y_inv / (255 - Y_full_C) : Y / Y_full_C;
+        float C_inv_max = Y_inv >= Y_full_C ? Y / (255 - Y_full_C) : Y_inv / Y_full_C;
+        float C_scale = C_inv_max / C_max, R_ = R * C_scale, G_ = G * C_scale, B_ = B * C_scale;
+        float m_inv = Y_inv - (Y_R * R_ + Y_G * G_ + Y_B * B_);
+        r = base_clamp((int)(R_ + m_inv + 0.5f), 0, 255);
+        g = base_clamp((int)(G_ + m_inv + 0.5f), 0, 255);
+        b = base_clamp((int)(B_ + m_inv + 0.5f), 0, 255);
+        return (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+    }
     case CM_HUE_POSITIVE: return (uint32_t)b << 16 | (uint32_t)r << 8 | (uint32_t)g;
     case CM_HUE_NEGATIVE: return (uint32_t)g << 16 | (uint32_t)b << 8 | (uint32_t)r;
     }
@@ -2550,37 +2912,6 @@ static int colors_changed(void)
  * computing it once per (slot, color_gen). Drawing never evicts: the copy is
  * counted in cache_used_bytes and the next pix_room() drops copies that are
  * no longer shown. Falls back to NULL on OOM. */
-static const uint32_t *pix_recolored(int slot)
-{
-    struct pix *c = &cache[slot];
-    struct color_sig now = { 1, settings.invert, settings.render_mode, settings.bw_threshold, settings.bw_contrast,
-                             settings.recolor_fg, settings.recolor_bg };
-    if (memcmp(&now, &color_sig, sizeof now)) {
-        color_gen++;
-        color_sig = now;
-    }
-    if (c->recol_px && c->recol_gen == color_gen) {
-        return c->recol_px;
-    }
-    size_t npix = (size_t)c->w * (size_t)c->h;
-    size_t bytes = npix * sizeof(uint32_t);
-    if (!c->recol_px || c->recol_size < bytes) {
-        pix_clear_recolor(c);
-        uint32_t *buf = malloc(bytes);
-        if (!buf) return NULL;
-        c->recol_px = buf;
-        c->recol_size = bytes;
-        cache_used_bytes += bytes;
-    }
-    const uint32_t *src = c->px;
-    uint32_t *dst = c->recol_px;
-    for (size_t k = 0; k < npix; k++) {
-        dst[k] = recolor(src[k] & 0xFFFFFF);
-    }
-    c->recol_gen = color_gen;
-    return dst;
-}
-
 /* The paper a page is drawn on: Change Paper Color's, else white. */
 static uint32_t paper_rgb(void)
 {
@@ -2634,44 +2965,6 @@ static int clip_area(int *cx0, int *cy0, int *cx1, int *cy1)
     return *cx0 < *cx1 && *cy0 < *cy1 && scratch;
 }
 
-/* Pixels src (sw by sh) with their top left at screen (X, Y), what of them
- * is inside the clip. When no colour pass, overlay, or capture is active, blit
- * directly from src into the shadow buffer without copying through scratch. */
-static void put_pixels(const uint32_t *src, int sw, int sh, int X, int Y, int cx0, int cy0, int cx1, int cy1)
-{
-    int x0 = X > cx0 ? X : cx0, y0 = Y > cy0 ? Y : cy0;
-    int x1 = X + sw < cx1 ? X + sw : cx1, y1 = Y + sh < cy1 ? Y + sh : cy1;
-    if (x0 >= x1 || y0 >= y1) return;
-    int w = x1 - x0, h = y1 - y0;
-    if ((!colors_changed() || finish_plain) && novl == 0 && !capture.on) {
-        screen_blit(x0, y0, w, h, src + (size_t)(y0 - Y) * (size_t)sw + (size_t)(x0 - X), sw);
-        return;
-    }
-    for (int r = 0; r < h; r++) {
-        memcpy(scratch + (size_t)r * (size_t)w, src + (size_t)(y0 - Y + r) * (size_t)sw + (size_t)(x0 - X),
-               sizeof *scratch * (size_t)w);
-    }
-    finish(x0, y0, w, h);
-}
-
-/* Draw cached slot c directly: when colors_changed() is active, use the slot's
- * cached recolored pixmap so recolor() runs once per color mode rather than on
- * every scroll frame. */
-static void put_cached(int slot, int X, int Y, int cx0, int cy0, int cx1, int cy1)
-{
-    cache[slot].used = ++ticks;
-    if (colors_changed() && !finish_plain) {
-        const uint32_t *recol = pix_recolored(slot);
-        if (recol) {
-            finish_plain = 1;
-            put_pixels(recol, cache[slot].w, cache[slot].h, X, Y, cx0, cy0, cx1, cy1);
-            finish_plain = 0;
-            return;
-        }
-    }
-    put_pixels(cache[slot].px, cache[slot].w, cache[slot].h, X, Y, cx0, cy0, cx1, cy1);
-}
-
 static void put_paper(int cx0, int cy0, int cx1, int cy1)
 {
     int w = cx1 - cx0, h = cy1 - cy0;
@@ -2686,60 +2979,78 @@ static void put_paper(int cx0, int cy0, int cx1, int cy1)
     finish(cx0, cy0, w, h);
 }
 
-/* Until it is drawn: any picture there is of page i (another zoom, or its
- * thumbnail) scaled to its iw by ih at (X, Y). 0 if there is none. */
-static int put_scaled(int i, int X, int Y, int iw, int ih, int cx0, int cy0, int cx1, int cy1)
+/* One raster path: exact pixels when available, otherwise a scaled preview. */
+static int put_raster(int slot, int i, int X, int Y, int iw, int ih, struct pixel_rect clip)
 {
-    int best = -1; /* the largest whole page, else the thumbnail */
-    for (int k = 0; k < ncache; k++) {
-        const struct pix *c = &cache[k];
-        if (!c->used || c->page != i || c->rotate != v.rotate || c->tx >= 0) continue;
-        if (best < 0 || c->kind < cache[best].kind || (c->kind == cache[best].kind && c->w > cache[best].w)) best = k;
-    }
-    if (best < 0 || cx0 >= cx1 || cy0 >= cy1) return 0;
-    /* The sidebar always shows an uncropped whole page. Never stretch a
-     * cropped document-cache entry to pretend it is an uncropped thumbnail. */
-    if (X < ax && cache[best].kind == 0 && (doc.crop[i].x0 != 0 || doc.crop[i].y0 != 0 ||
-        doc.crop[i].x1 != 1 || doc.crop[i].y1 != 1)) return 0;
-    const struct pix *c = &cache[best];
     struct vl_crop crop = { 0, 0, 1, 1 };
-    if (X >= ax && c->kind == 1) crop = doc.crop[i];
-    int w = cx1 - cx0, h = cy1 - cy0;
-    int lut = w <= scaled_sx_cap;
-    if (!lut) {
-        int *p = realloc(scaled_sx_lut, sizeof *p * (size_t)w);
-        if (p) {
-            scaled_sx_lut = p;
-            scaled_sx_cap = w;
-            lut = 1;
+    int x0 = clip.x0, y0 = clip.y0, x1 = clip.x1, y1 = clip.y1;
+    int exact = slot >= 0;
+    if (exact) {
+        cache[slot].used = ++ticks;
+        x0 = x0 > X ? x0 : X; y0 = y0 > Y ? y0 : Y;
+        if (X + cache[slot].w < x1) x1 = X + cache[slot].w;
+        if (Y + cache[slot].h < y1) y1 = Y + cache[slot].h;
+        if (x0 >= x1 || y0 >= y1) return 1;
+    } else {
+        for (int k = 0; k < ncache; k++) {
+            const struct pix *c = &cache[k];
+            if (!c->used || c->page != i || c->rotate != v.rotate || c->tx >= 0) continue;
+            if (slot < 0 || c->kind < cache[slot].kind || (c->kind == cache[slot].kind && c->w > cache[slot].w)) slot = k;
         }
+        if (slot < 0 || x0 >= x1 || y0 >= y1) return 0;
+        /* Don't stretch a cropped cache entry into the uncropped sidebar. */
+        if (X < ax && cache[slot].kind == 0 && (doc.crop[i].x0 != 0 || doc.crop[i].y0 != 0 ||
+            doc.crop[i].x1 != 1 || doc.crop[i].y1 != 1)) return 0;
+        if (X >= ax && cache[slot].kind == 1) crop = doc.crop[i];
     }
-    int max_sx = c->w - 1, max_sy = c->h - 1;
-    double w_scale = (double)(iw > 0 ? iw : 1), h_scale = (double)(ih > 0 ? ih : 1);
-#define SCALED_SX(x) base_clamp((int)((crop.x0 + (cx0 + (x) - X) / w_scale * (crop.x1 - crop.x0)) * c->w), 0, max_sx)
-    for (int x = 0; lut && x < w; x++) scaled_sx_lut[x] = SCALED_SX(x);
-    const uint32_t *base_px = c->px;
-    int saved_plain = finish_plain;
-    if (colors_changed() && !finish_plain) {
-        const uint32_t *recol = pix_recolored(best);
-        if (recol) {
-            base_px = recol;
+    const struct pix *c = &cache[slot];
+    const uint32_t *src = c->px;
+    int plain = finish_plain, w = x1 - x0, h = y1 - y0;
+    if (!plain && colors_changed()) {
+        struct pix *p = &cache[slot];
+        struct color_sig now = { 1, settings.invert, settings.render_mode, settings.bw_threshold, settings.bw_contrast,
+                                 settings.recolor_fg, settings.recolor_bg };
+        if (memcmp(&now, &color_sig, sizeof now)) { color_gen++; color_sig = now; }
+        size_t n = (size_t)p->w * (size_t)p->h;
+        if (!p->recol_px && (p->recol_px = malloc(n * sizeof *p->recol_px))) {
+            p->recol_size = n * sizeof *p->recol_px;
+            cache_used_bytes += p->recol_size;
+        }
+        if (p->recol_px) {
+            if (p->recol_gen != color_gen) {
+                for (size_t k = 0; k < n; k++) p->recol_px[k] = recolor(src[k] & 0xFFFFFF);
+                p->recol_gen = color_gen;
+            }
+            src = p->recol_px;
             finish_plain = 1;
         }
     }
-    for (int r = 0; r < h; r++) {
-        int sy = base_clamp((int)((crop.y0 + (cy0 + r - Y) / h_scale * (crop.y1 - crop.y0)) * c->h), 0, max_sy);
-        const uint32_t *src = base_px + (size_t)sy * (size_t)c->w;
-        uint32_t *dst = scratch + (size_t)r * (size_t)w;
-        if (lut) {
-            for (int x = 0; x < w; x++) dst[x] = src[scaled_sx_lut[x]];
-        } else {
-            for (int x = 0; x < w; x++) dst[x] = src[SCALED_SX(x)];
+    if (exact && (!colors_changed() || finish_plain) && !novl && !capture.on) {
+        screen_blit(x0, y0, w, h, src + (size_t)(y0 - Y) * (size_t)c->w + (size_t)(x0 - X), c->w);
+    } else {
+        int lut = !exact && w <= scaled_sx_cap;
+        if (!exact && !lut) {
+            int *p = realloc(scaled_sx_lut, sizeof *p * (size_t)w);
+            if (p) { scaled_sx_lut = p; scaled_sx_cap = w; lut = 1; }
         }
+        double w_scale = iw > 0 ? iw : 1, h_scale = ih > 0 ? ih : 1;
+        if (lut) {
+            for (int x = 0; x < w; x++)
+                scaled_sx_lut[x] = base_clamp((int)((crop.x0 + (x0 + x - X) / w_scale * (crop.x1 - crop.x0)) * c->w), 0, c->w - 1);
+        }
+        for (int r = 0; r < h; r++) {
+            int sy = exact ? y0 - Y + r : base_clamp((int)((crop.y0 + (y0 + r - Y) / h_scale * (crop.y1 - crop.y0)) * c->h), 0, c->h - 1);
+            const uint32_t *row = src + (size_t)sy * (size_t)c->w;
+            uint32_t *dst = scratch + (size_t)r * (size_t)w;
+            if (exact) memcpy(dst, row + (x0 - X), sizeof *dst * (size_t)w);
+            else for (int x = 0; x < w; x++) {
+                int sx = lut ? scaled_sx_lut[x] : base_clamp((int)((crop.x0 + (x0 + x - X) / w_scale * (crop.x1 - crop.x0)) * c->w), 0, c->w - 1);
+                dst[x] = row[sx];
+            }
+        }
+        finish(x0, y0, w, h);
     }
-#undef SCALED_SX
-    finish(cx0, cy0, w, h);
-    finish_plain = saved_plain;
+    finish_plain = plain;
     return 1;
 }
 
@@ -2755,83 +3066,11 @@ static void preview_draw(const struct preview *p, struct vl_item it, int page, s
         return;
     }
     int c = pix_find(p->cache, page, v.rotate, (float)it.zoom, -1, -1);
-    if (c >= 0) {
-        if (p->kind == J_SLIDE) put_cached(c, it.x, it.y, clip.x0, clip.y0, clip.x1, clip.y1);
-        else put_cached(c, it.x, it.y, x0, y0, x1, y1);
-    }
-    else if (!put_scaled(page, it.x, it.y, it.w, it.h, x0, y0, x1, y1)) put_paper(x0, y0, x1, y1);
+    struct pixel_rect bounds = c >= 0 && p->kind == J_SLIDE ? clip : (struct pixel_rect){ x0, y0, x1, y1 };
+    if (!put_raster(c, page, it.x, it.y, it.w, it.h, bounds)) put_paper(x0, y0, x1, y1);
 }
 
-/* If a cached raster is slightly smaller than its laid-out item box (e.g. a
- * 1px rounding difference in fit-width), paint the uncovered right/bottom
- * sliver with DESK so desk_fill_gaps() never leaves stale pixels there. */
-static void fill_short_edges(int X, int Y, int sw, int sh, int cx0, int cy0, int cx1, int cy1)
-{
-    int rx = X + sw, by = Y + sh;
-    if (rx < cx1) {
-        int x0 = rx > cx0 ? rx : cx0;
-        screen_fill_px(x0, cy0, cx1 - x0, cy1 - cy0, DESK);
-    }
-    if (by < cy1) {
-        int y0 = by > cy0 ? by : cy0;
-        int x1 = rx < cx1 ? rx : cx1;
-        if (x1 > cx0) screen_fill_px(cx0, y0, x1 - cx0, cy1 - y0, DESK);
-    }
-}
-
-static void draw_page(int i)
-{
-    const struct vl_item *it = &doc.item[i];
-    const struct page *pg = &doc.page[i];
-    int X = ax - v.sx + it->x, Y = ay - v.sy + it->y;
-    int cx0 = X, cy0 = Y, cx1 = X + it->w, cy1 = Y + it->h;
-    if (!clip_area(&cx0, &cy0, &cx1, &cy1)) return;
-    novl = 0;
-    for (int k = 0; find.active[0] && pg->hits == 2 && k < pg->nhit; k++) {
-        int current = i == find.cur_page && pg->hit[k].hit == find.cur_hit;
-        overlay_add(i, &pg->hit[k], FIND_HIT, current ? 170 : 90);
-    }
-    if (trim.dragging && i == trim.page) {
-        struct view_rect r = { (float)trim.xa, (float)trim.ya, (float)trim.xb, (float)trim.yb, 0 };
-        overlay_add(i, &r, SELECTED, 90);
-    }
-    for (int k = 0; sel.active && k < sel.npart; k++)
-        for (int r = 0; sel.part[k].page == i && r < sel.part[k].nrect; r++)
-            overlay_add(i, &sel.part[k].rect[r], SELECTED, 110);
-    pdf_overlays(i);
-    float z = (float)it->zoom;
-    if (pg->failed) {
-        novl = 0;
-        put_paper(cx0, cy0, cx1, cy1);
-        int col = (cx0 + cw - 1) / cw, row = (cy0 - top + ch - 1) / ch;
-        if (row >= 2 && row < nrows && col < ncols) screen_text(col, row, _("This page cannot be shown."), ERROR, PAPER);
-        return;
-    }
-    if (whole(i)) {
-        int c = pix_find(0, i, v.rotate, z, -1, -1);
-        if (c >= 0) {
-            put_cached(c, X, Y, cx0, cy0, cx1, cy1);
-            fill_short_edges(X, Y, cache[c].w, cache[c].h, cx0, cy0, cx1, cy1);
-        } else if (!put_scaled(i, X, Y, it->w, it->h, cx0, cy0, cx1, cy1)) {
-            put_paper(cx0, cy0, cx1, cy1);
-        }
-        return;
-    }
-    for (int ty = (cy0 - Y) / TILE; ty <= (cy1 - 1 - Y) / TILE; ty++) {
-        for (int tx = (cx0 - X) / TILE; tx <= (cx1 - 1 - X) / TILE; tx++) {
-            int tx0 = X + tx * TILE, ty0 = Y + ty * TILE;
-            int bx0 = tx0 > cx0 ? tx0 : cx0, by0 = ty0 > cy0 ? ty0 : cy0;
-            int bx1 = tx0 + TILE < cx1 ? tx0 + TILE : cx1, by1 = ty0 + TILE < cy1 ? ty0 + TILE : cy1;
-            int c = pix_find(0, i, v.rotate, z, tx, ty);
-            if (c >= 0) {
-                put_cached(c, tx0, ty0, bx0, by0, bx1, by1);
-                fill_short_edges(tx0, ty0, cache[c].w, cache[c].h, bx0, by0, bx1, by1);
-            } else if (!put_scaled(i, X, Y, it->w, it->h, bx0, by0, bx1, by1)) {
-                put_paper(bx0, by0, bx1, by1);
-            }
-        }
-    }
-}
+static void pdf_overlays(int page);
 
 /* s cut to cells (base's ui_fit: wide characters two, an ellipsis where it
  * is cut), control characters made spaces. */
@@ -2843,38 +3082,8 @@ static void fit(char *out, size_t size, const char *s, int cells)
     }
 }
 
-/* A row of a list: its text cut to width cells, on the accent bar when on. */
-static void list_row(int col, int row, int width, const char *text, int on, uint32_t fg, int hit)
-{
-    char shown[512];
-    screen_fill(col, row, width, 1, on ? ACCENT : BG);
-    fit(shown, sizeof shown, text, width);
-    screen_text(col, row, shown, on ? ON_ACCENT : fg, on ? ACCENT : BG);
-    if (hit >= 0) ui_hit(col, row, width, 1, hit);
-}
-
-static int side_last(void) { return bottom_used() ? nrows - 2 : nrows - 1; }
-
-static void side_wheel(int wheel, int n, int *first, int *selected)
-{
-    int rows = side_last() - 2;
-    if (rows < 1) rows = 1;
-    int max = n - rows;
-    *first = base_clamp(*first - 3 * wheel, 0, max > 0 ? max : 0);
-    *selected = base_clamp(*selected, *first, base_clamp(*first + rows - 1, 0, n > 0 ? n - 1 : 0));
-}
 
 /* The first row shown of a sidebar list of n rows for selected row sel in sight, from first. */
-static int side_follow(int sel, int first, int n)
-{
-    int rows = side_last() - 2;
-    if (rows < 1) rows = 1;
-    if (sel < first) first = sel;
-    if (sel >= first + rows) first = sel - rows + 1;
-    int max = n - rows;
-    return base_clamp(first, 0, max > 0 ? max : 0);
-}
-
 /* A tab's label at (col, row), on the accent when on, clickable as hit. */
 static int tab_label(int col, int row, const char *text, int on, int hit)
 {
@@ -2884,229 +3093,72 @@ static int tab_label(int col, int row, const char *text, int on, int hit)
     return col + w + 1;
 }
 
-static int bookmark_count(void) { int n = 0; for (int i = 0; i < doc.pages; i++) n += doc.bookmark[i] != NULL; return n; }
-static int thumb_max_top(void)
+static int list_move(int key, int *selected_row, int n, int page)
 {
-    long long max = thumb_off(doc.pages) - (top + (side_last() + 1) * ch - (top + 3 * ch));
-    return max < 0 ? 0 : max > INT_MAX ? INT_MAX : (int)max;
+    struct ui_list rows = { .count = n, .selected = *selected_row, .page_rows = page };
+    if (!ui_list_step(&rows, &(struct ui_input){ .key = key })) return 0;
+    *selected_row = n > 0 ? rows.selected : 0;
+    return 1;
 }
 
-static void draw_sidebar(void)
+static void bookmark_remove(int page)
 {
-    char line[600], text[512], label[64];
-    if (gal.on) return;
-    int focus = ui.focus == FOCUS_SIDEBAR;
-    screen_fill_px(0, top + 2 * ch, side_px, H - (top + 2 * ch), BG);
-    if (tabs.n > 1) screen_fill_px(side_px, top + 2 * ch, splitter_px, ch, DIM);
-    screen_fill(0, 2, side_cols, nrows - 2, BG);
-    if (!doc.open) return;
-    int col = 1;
-    for (int t = doc.noutline ? TAB_CONTENTS : TAB_THUMBNAILS; t <= TAB_BOOKMARKS; t++) {
-        const char *name = t == TAB_BOOKMARKS ? (side_cols >= 38 ? _("Bookmarks") : "B") :
-            side_cols >= 38 ? (t == TAB_CONTENTS ? _("Contents") : _("Thumbnails")) :
-            side_cols >= 20 ? (t == TAB_CONTENTS ? _("Contents") : _("Thumbs")) : (t == TAB_CONTENTS ? "C" : "T");
-        snprintf(label, sizeof label, " %s ", name);
-        col = tab_label(col, 2, label, ui.tab == t, HIT_TAB + t);
-    }
-    if (gal_info_able()) {
-        /* Gwenview's sidebar's Information tab. */
-        snprintf(label, sizeof label, " %s ", side_cols >= 50 ? _("Information") : "I");
-        col = tab_label(col, 2, label, ui.tab == TAB_INFO, HIT_TAB + TAB_INFO);
-    }
-    pdf_sidebar(0, col, 0);
-    if (pdf_sidebar(1, 0, 0)) return;
-    if (ui.tab == TAB_INFO) {
-        if (gal_info_able()) draw_info();
-        return;
-    }
-    int last = side_last();
-    if (ui.tab == TAB_BOOKMARKS) {
-        int n = bookmark_count();
-        ui.bm_sel = base_clamp(ui.bm_sel, 0, n > 0 ? n - 1 : 0);
-        ui.bm_top = side_follow(ui.bm_sel, ui.bm_top, n);
-        int row = 3, k = 0;
-        for (int i = 0; i < doc.pages && row <= last; i++) if (doc.bookmark[i]) {
-            if (k++ < ui.bm_top) continue;
-            snprintf(line, sizeof line, "%d %s", i + 1, doc.bookmark[i]);
-            list_row(0, row, side_cols - 1, line, focus && k - 1 == ui.bm_sel, i == current_page() ? LINK : FG, -1);
-            ui_hit(0, row++, side_cols, 1, HIT_BOOKMARK + i);
-        }
-        if (!n) screen_text(0, 3, _("No bookmarks"), DIM, BG);
-        return;
-    }
-    if (ui.tab == TAB_CONTENTS) {
-        int page = current_page(), cur = -1;
-        for (int k = 0; k < doc.noutline; k++) if (doc.outline[k].page >= 0 && doc.outline[k].page <= page) cur = k;
-        ui.toc_top = side_follow(ui.toc_sel, ui.toc_top, doc.noutline);
-        for (int r = 3; r <= last; r++) {
-            int k = ui.toc_top + r - 3;
-            if (k >= doc.noutline) break;
-            const struct view_outline *o = &doc.outline[k];
-            char num[16] = "";
-            if (o->page >= 0) snprintf(num, sizeof num, "%d", o->page + 1);
-            int indent = 1 + 2 * base_clamp(o->level, 0, 6), room = side_cols - indent - (int)strlen(num) - 2;
-            fit(text, sizeof text, o->title, room > 1 ? room : 1);
-            int on = focus && k == ui.toc_sel;
-            uint32_t bg = on ? ACCENT : BG, fg = on ? ON_ACCENT : k == cur ? LINK : FG;
-            screen_fill(0, r, side_cols - 1, 1, bg);
-            snprintf(line, sizeof line, "%*s%s", indent, "", text);
-            screen_text(0, r, line, fg, bg);
-            screen_text(side_cols - 1 - (int)strlen(num), r, num, on ? ON_ACCENT : DIM, bg);
-            ui_hit(0, r, side_cols - 1, 1, HIT_TOC + k);
-        }
-        return;
-    }
-    int y0 = top + 3 * ch, y1 = top + (last + 1) * ch, cur = current_page();
-    if (ui.follow_thumbs) {
-        int at;
-        if (!thumb_seen(cur, &at) || at < ui.thumb_top || at + thumb_entry(cur) > ui.thumb_top + (y1 - y0)) {
-            ui.thumb_top = at - (y1 - y0) / 3 > 0 ? at - (y1 - y0) / 3 : 0;
-        }
-        ui.follow_thumbs = 0;
-        ui.thumb_sel = cur;
-    }
-    if (ui.thumb_top > 0) ui.thumb_top = base_clamp(ui.thumb_top, 0, thumb_max_top());
-    novl = 0;
-    int i0 = thumb_first_at(ui.thumb_top);
-    long long y_off = thumb_off(i0);
-    struct preview p = preview_spec(J_THUMB, 0);
-    for (int i = i0; i < doc.pages; i++) {
-        int y = (int)(y0 + y_off - ui.thumb_top);
-        if (y >= y1) break;
-        int e = thumb_entry(i);
-        if (y + e <= y0) {
-            y_off += e;
-            continue;
-        }
-        struct vl_item it = preview_size(&p, i);
-        int w = it.w, h = it.h, X = (side_px - w) / 2;
-        it.x = X;
-        it.y = y;
-        if (i == cur || (focus && i == ui.thumb_sel)) {
-            uint32_t frame = focus && i == ui.thumb_sel ? FG : ACCENT;
-            int fy0 = y - 2 > y0 ? y - 2 : y0, fy1 = y + h + 2 < y1 ? y + h + 2 : y1;
-            if (fy1 > fy0) screen_fill_px(X - 2, fy0, w + 4, fy1 - fy0, frame);
-        }
-        preview_draw(&p, it, i, (struct pixel_rect){ X, y0, X + w, y + h < y1 ? y + h : y1 });
-        int row = (y + h - top + ch - 1) / ch;
-        snprintf(line, sizeof line, "%d", i + 1);
-        if (row >= 3 && row <= last) {
-            screen_text((side_cols - (int)strlen(line)) / 2, row, line, i == cur ? LINK : FG, BG);
-        }
-        int r0 = base_clamp((y - top) / ch, 3, last), r1 = base_clamp((y + e - 1 - top) / ch, 3, last);
-        if (y + e > y0) ui_hit(0, r0, side_cols, r1 - r0 + 1, HIT_THUMB + i);
-        y_off += e;
-    }
+    if (page < 0 || page >= doc.pages || !doc.bookmark[page]) return;
+    free(doc.bookmark[page]);
+    free(doc.bmark[page]);
+    doc.bookmark[page] = doc.bmark[page] = NULL;
+    changed();
 }
 
-static const char *menu_name(int m)
-{
-    switch (m) {
-    case 0: return _("File");
-    case 1: return _("Edit");
-    case 2: return C_("menu", "View");
-    case 3: return C_("menu", "Go");
-    case 4: return _("Tools");
-    default: return _("Settings");
-    }
-}
-#define MENUS 6
-
-static int zoom_percent(void)
-{
-    return doc.open ? (int)lround(doc.item[current_page()].zoom / z100 * 100) : (int)lround(v.zoom * 100);
-}
-
-static void draw_menubar(void)
-{
-    char page[64], zoom[16], text[300];
-    screen_fill(0, 1, ncols, 1, BG);
-    int col = 1;
-    if (!gal.on) col = ui_button(0, 1, settings.sidebar ? _("Hide Sidebar") : _("Show Sidebar"), HIT_SIDEBAR);
-    for (int m = 0; m < MENUS; m++) {
-        const char *name = menu_name(m);
-        int len = ui_cells(name);
-        screen_text(col, 1, name, FG, BG);
-        ui_hit(col - 1, 1, len + 2, 1, HIT_MENU + m);
-        col += len + 2;
-    }
-    if (gal_able()) {
-        /* Gwenview's toolbar: Browse and View. */
-        for (int k = 0; k < 2; k++) {
-            char label[64];
-            snprintf(label, sizeof label, " %s ", k ? C_("mode", "View") : _("Browse"));
-            col = tab_label(col, 1, label, k ? !gal.on : gal.on, HIT_MODE + k);
-        }
-    }
-    if (!doc.open || gal.on) {
-        if (gal.on) {
-            int room = ncols - col - 2;
-            if (room > 4) {
-                fit(text, sizeof text, gal.dir, room);
-                screen_text(col + 1, 1, text, DIM, BG);
-            }
-        }
-        return;
-    }
-    char title[300];
-    /* KDE's caption of a modified document. */
-    if (pdf_modified()) {
-        /* TRANSLATORS: %.255s is the document title or file name. */
-        snprintf(title, sizeof title, _("%.255s [modified]"), doc.title[0] ? doc.title : base_name(doc.path));
-    } else {
-        snprintf(title, sizeof title, "%.255s", doc.title[0] ? doc.title : base_name(doc.path));
-    }
-    /* TRANSLATORS: the first %d is the current page number; the second is the total page count. */
-    snprintf(page, sizeof page, _("Page %d of %d"), current_page() + 1, doc.pages);
-    snprintf(zoom, sizeof zoom, "%d%%", zoom_percent());
-    int right = ncols - 1 - ui_cells(doc.format);
-    screen_text(right, 1, doc.format, DIM, BG);
-    right -= 3 + (int)strlen(zoom);
-    screen_text(right, 1, zoom, FG, BG);
-    ui_hit(right, 1, (int)strlen(zoom), 1, HIT_ZOOM);
-    int page_w = ui_cells(page);
-    right -= 3 + page_w;
-    screen_text(right, 1, page, FG, BG);
-    ui_hit(right, 1, page_w, 1, HIT_GOTO);
-    int room = right - col - 3;
-    if (room > 4) {
-        fit(text, sizeof text, title, room);
-        screen_text(col + 1, 1, text, DIM, BG);
-    }
-}
+/* Sidebar input and painting share the same selection, viewport and hit table. */
+enum side_event { SIDE_DRAW, SIDE_KEY, SIDE_WHEEL, SIDE_CLICK };
+static void sidebar_event(enum side_event event, int a, int mods);
 
 
 #define HIT_PROMPT_INPUT 1351
-static void line_draw(struct line *l, int col, int row, int width, int focused, uint32_t fg, uint32_t bg);
-static void line_set(struct line *l, const char *text, int all);
 static int line_key(struct line *l, int key, int mods);
-static int prompt_typed(void);
 
 static void draw_bottom(void)
 {
     int row = nrows - 1;
     screen_fill_px(0, top + row * ch, W, H - (top + row * ch), BG);
     screen_fill(0, row, ncols, 1, BG);
-    if (pdf_draw_bottom(row)) return;
-    if (prompt.kind != P_NONE) {
+    char counter[32] = "";
+    struct ui_edit *edit;
+    int col, width, focused;
+    uint32_t fg = FG, bg = FIELD;
+    if (prompt.kind) {
         char question[700];
-        fit(question, sizeof question, prompt.question, prompt_typed() ? (ncols * 2 / 3 > 8 ? ncols * 2 / 3 : 8) : ncols - 2);
+        int pdf_text = prompt.kind == P_PDF_TEXT;
+        int typed = prompt.kind != P_OVERWRITE && prompt.kind != P_PDF_UNSAVED && prompt.kind != P_PDF_CONSENT;
+        int room = pdf_text ? ncols / 3 : ncols * 2 / 3;
+        fit(question, pdf_text ? 200 : sizeof question, prompt.question, typed ? (room > 8 ? room : 8) : ncols - 2);
         screen_text(1, row, question, LINK, BG);
-        if (!prompt_typed()) return;
-        int col = 2 + ui_cells(question), width = ncols - col - 1 > 4 ? ncols - col - 1 : 4;
-        line_draw(&prompt.in, col, row, width, ui.focus == FOCUS_PROMPT, FG, FIELD);
-        ui_hit(col, row, width, 1, HIT_PROMPT_INPUT);
+        if (!typed) return;
+        if (pdf_text && prompt_edit.max_chars)
+            snprintf(counter, sizeof counter, "%d/%d", utf8_count(prompt.in.text), (int)prompt_edit.max_chars);
+        col = 2 + ui_cells(question);
+        width = ncols - col - (pdf_text ? (int)strlen(counter) + 2 : 1);
+        if (width < 4) width = 4;
+        edit = &prompt.in.edit;
+        focused = ui.focus == FOCUS_PROMPT;
+    } else {
+        col = ui_button(1, row, "x", HIT_FIND + 2);
+        const char *label = _("Find:");
+        screen_text(col, row, label, FG, BG);
+        col += ui_cells(label) + 1;
+        width = base_clamp(ncols / 3, 1, ncols - col - 1 > 0 ? ncols - col - 1 : 1);
+        edit = &find.in.edit;
+        focused = ui.focus == FOCUS_FIND;
+        if (find.failed) { fg = ERROR; bg = theme_rgb(THEME_SURFACE, 0x402020); }
+    }
+    ui_edit_draw(edit, (struct ui_rect){ col, row, width, 1 }, fg, bg, focused ? ON_ACCENT : fg, focused ? ACCENT : bg);
+    ui_hit(col, row, width, 1, prompt.kind ? HIT_PROMPT_INPUT : HIT_FIND_INPUT);
+    col += width + 1;
+    if (prompt.kind) {
+        if (counter[0]) screen_text(col, row, counter, DIM, BG);
         return;
     }
-    int col = ui_button(1, row, "x", HIT_FIND + 2);
-    const char *find_label = _("Find:");
-    screen_text(col, row, find_label, FG, BG);
-    col += ui_cells(find_label) + 1;
-    int width = base_clamp(ncols / 3, 1, ncols - col - 1 > 0 ? ncols - col - 1 : 1);
-    line_draw(&find.in, col, row, width, ui.focus == FOCUS_FIND, find.failed ? ERROR : FG,
-              find.failed ? theme_rgb(THEME_SURFACE, 0x402020) : FIELD);
-    ui_hit(col, row, width, 1, HIT_FIND_INPUT);
-    col += width + 1;
     col = ui_button(col, row, _("Next"), HIT_FIND + 0);
     col = ui_button(col, row, _("Previous"), HIT_FIND + 1);
     if (find.dir) screen_text(col + 1, row, _("Searching..."), DIM, BG);
@@ -3127,258 +3179,249 @@ static void draw_list_row(int i, struct ui_rect r, int selected, void *arg)
  * (a Password line edit takes no input method). */
 static int typing_line(void)
 {
-    return ui.focus == FOCUS_FIND || (ui.focus == FOCUS_PROMPT && prompt_typed() && !prompt.masked);
+    return ui.focus == FOCUS_FIND || (ui.focus == FOCUS_PROMPT && prompt.kind && prompt.kind != P_OVERWRITE &&
+            prompt.kind != P_PDF_UNSAVED && prompt.kind != P_PDF_CONSENT && !prompt.masked);
 }
 
-/* The desk over a gap, grown to whole text cells inside the document area:
- * a cell partly over the gap is repainted by one fill, as the whole-area
- * wipe did. The pages drawn next paint over the overlap. */
-static void desk_cells(int x0, int y0, int x1, int y1)
+/* Known whole pages paint their entire clipped rectangle; fill only their
+ * gaps. Touching or tiled pages need the full wipe for text-cell boundaries. */
+static void paint_document(void)
 {
-    if (cw > 0 && ch > 0) {
-        x0 = x0 / cw * cw;
-        x1 = (x1 + cw - 1) / cw * cw;
-        if (y0 >= top) y0 = top + (y0 - top) / ch * ch;
-        if (y1 >= top) y1 = top + (y1 - top + ch - 1) / ch * ch;
-    }
-    if (x0 < ax) x0 = ax;
-    if (y0 < ay) y0 = ay;
-    if (x1 > ax + aw) x1 = ax + aw;
-    if (y1 > ay + ah) y1 = ay + ah;
-    if (x0 < x1 && y0 < y1) screen_fill_px(x0, y0, x1 - x0, y1 - y0, DESK);
-}
-
-/* The desk colour where no visible page covers the document area. draw_page()
- * paints each visible page's whole clipped rectangle, so only the gaps between
- * the pages need the desk, and wiping under the pages first is pure waste.
- * Tiled pages and pages that touch get the whole wipe: a text cell across a
- * tile edge or a page join lies in no single page blit and no gap fill. No
- * scratch means nothing is drawn, so the whole wipe too. */
-static void desk_fill_gaps(void)
-{
-    if (nvis <= 0 || nvis > 64 || !scratch) {
-        screen_fill_px(ax, ay, aw, ah, DESK);
-        return;
-    }
-    struct { int x0, y0, x1, y1; } cov[64];
-    int nc = 0;
+    struct pixel_rect cov[64];
+    int n = 0;
+    if (nvis > 64 || !scratch) goto wipe;
     for (int k = 0; k < nvis; k++) {
         const struct vl_item *it = &doc.item[prio[k]];
-        int x0 = ax - v.sx + it->x, y0 = ay - v.sy + it->y, x1 = x0 + it->w, y1 = y0 + it->h;
-        if (x0 < ax) x0 = ax;
-        if (y0 < ay) y0 = ay;
-        if (x1 > ax + aw) x1 = ax + aw;
-        if (y1 > ay + ah) y1 = ay + ah;
-        if (x0 >= x1 || y0 >= y1) continue;
-        int touch = !whole(prio[k]);
-        for (int o = 0; o < nc && !touch; o++) {
-            touch = x0 <= cov[o].x1 && cov[o].x0 <= x1 && y0 <= cov[o].y1 && cov[o].y0 <= y1;
+        int x = ax - v.sx + it->x, y = ay - v.sy + it->y;
+        struct pixel_rect r = { x, y, x + it->w, y + it->h };
+        if (!clip_area(&r.x0, &r.y0, &r.x1, &r.y1)) continue;
+        if (!whole(prio[k])) goto wipe;
+        for (int i = 0; i < n; i++)
+            if (r.x0 <= cov[i].x1 && cov[i].x0 <= r.x1 && r.y0 <= cov[i].y1 && cov[i].y0 <= r.y1) goto wipe;
+        int i = n++;
+        for (; i > 0 && cov[i - 1].x0 > r.x0; i--) cov[i] = cov[i - 1];
+        cov[i] = r;
+    }
+    if (!n) goto wipe;
+    for (int y = ay, next; y < ay + ah; y = next) {
+        next = ay + ah;
+        for (int i = 0; i < n; i++) {
+            if (cov[i].y0 > y && cov[i].y0 < next) next = cov[i].y0;
+            if (cov[i].y1 > y && cov[i].y1 < next) next = cov[i].y1;
         }
-        if (touch) {
-            screen_fill_px(ax, ay, aw, ah, DESK);
-            return;
-        }
-        cov[nc].x0 = x0;
-        cov[nc].y0 = y0;
-        cov[nc].x1 = x1;
-        cov[nc].y1 = y1;
-        nc++;
-    }
-    if (nc == 0) {
-        screen_fill_px(ax, ay, aw, ah, DESK);
-        return;
-    }
-    int ys[2 + 2 * 64], ny = 0;
-    ys[ny++] = ay;
-    ys[ny++] = ay + ah;
-    for (int k = 0; k < nc; k++) {
-        ys[ny++] = cov[k].y0;
-        ys[ny++] = cov[k].y1;
-    }
-    for (int i = 1; i < ny; i++) {
-        int v_ = ys[i], j = i;
-        while (j > 0 && ys[j - 1] > v_) {
-            ys[j] = ys[j - 1];
-            j--;
-        }
-        ys[j] = v_;
-    }
-    int m = 0;
-    for (int i = 0; i < ny; i++) {
-        if (m == 0 || ys[i] != ys[m - 1]) ys[m++] = ys[i];
-    }
-    for (int b = 0; b + 1 < m; b++) {
-        int by0 = ys[b], by1 = ys[b + 1];
-        int xs0[64], xs1[64], nx = 0;
-        for (int k = 0; k < nc; k++) {
-            if (cov[k].y0 > by0 || cov[k].y1 < by1) continue;
-            int at = nx;
-            while (at > 0 && xs0[at - 1] > cov[k].x0) {
-                xs0[at] = xs0[at - 1];
-                xs1[at] = xs1[at - 1];
-                at--;
+        int y0 = y >= top ? top + (y - top) / ch * ch : y;
+        int y1 = next >= top ? top + (next - top + ch - 1) / ch * ch : next;
+        y0 = base_clamp(y0, ay, ay + ah);
+        y1 = base_clamp(y1, ay, ay + ah);
+        for (int i = 0, x = ax; i <= n; i++) {
+            if (i < n && (cov[i].y0 > y || cov[i].y1 < next)) continue;
+            int edge = i < n ? cov[i].x0 : ax + aw;
+            if (edge > x) {
+                int x0 = base_clamp(x / cw * cw, ax, ax + aw);
+                int x1 = base_clamp((edge + cw - 1) / cw * cw, ax, ax + aw);
+                if (x0 < x1 && y0 < y1) screen_fill_px(x0, y0, x1 - x0, y1 - y0, DESK);
             }
-            xs0[at] = cov[k].x0;
-            xs1[at] = cov[k].x1;
-            nx++;
+            if (i < n && cov[i].x1 > x) x = cov[i].x1;
         }
-        int cursor = ax;
-        for (int i = 0; i < nx; i++) {
-            if (xs0[i] > cursor) desk_cells(cursor, by0, xs0[i], by1);
-            if (xs1[i] > cursor) cursor = xs1[i];
+    }
+    goto pages;
+wipe:
+    screen_fill_px(ax, ay, aw, ah, DESK);
+pages:
+    for (int k = 0; k < nvis; k++) {
+        int i = prio[k];
+        const struct vl_item *it = &doc.item[i];
+        const struct page *pg = &doc.page[i];
+        int X = ax - v.sx + it->x, Y = ay - v.sy + it->y;
+        int cx0 = X, cy0 = Y, cx1 = X + it->w, cy1 = Y + it->h;
+        if (!clip_area(&cx0, &cy0, &cx1, &cy1)) continue;
+        novl = 0;
+        for (int k = 0; find.active[0] && pg->hits == 2 && k < pg->nhit; k++) {
+            int current = i == find.cur_page && pg->hit[k].hit == find.cur_hit;
+            paint_box(screen_box(i, pg->hit[k].x0, pg->hit[k].y0, pg->hit[k].x1, pg->hit[k].y1), 0, FIND_HIT, current ? 170 : 90);
         }
-        if (cursor < ax + aw) desk_cells(cursor, by0, ax + aw, by1);
+        if (ptr.drag == D_TRIM && i == trim.page) {
+            struct view_rect r = { (float)trim.xa, (float)trim.ya, (float)trim.xb, (float)trim.yb, 0 };
+            paint_box(screen_box(i, r.x0, r.y0, r.x1, r.y1), 0, SELECTED, 90);
+        }
+        for (int k = 0; sel.active && k < sel.npart; k++)
+            for (int r = 0; sel.part[k].page == i && r < sel.part[k].nrect; r++)
+                paint_box(screen_box(i, sel.part[k].rect[r].x0, sel.part[k].rect[r].y0, sel.part[k].rect[r].x1, sel.part[k].rect[r].y1), 0, SELECTED, 110);
+        pdf_overlays(i);
+        float z = (float)it->zoom;
+        if (pg->failed) {
+            novl = 0;
+            put_paper(cx0, cy0, cx1, cy1);
+            int col = (cx0 + cw - 1) / cw, row = (cy0 - top + ch - 1) / ch;
+            if (row >= 2 && row < nrows && col < ncols) screen_text(col, row, _("This page cannot be shown."), ERROR, PAPER);
+            continue;
+        }
+        int tiled = !whole(i);
+        int tx0 = tiled ? (cx0 - X) / TILE : -1, ty0 = tiled ? (cy0 - Y) / TILE : -1;
+        int tx1 = tiled ? (cx1 - 1 - X) / TILE : -1, ty1 = tiled ? (cy1 - 1 - Y) / TILE : -1;
+        for (int ty = ty0; ty <= ty1; ty++) for (int tx = tx0; tx <= tx1; tx++) {
+            int x = X + (tiled ? tx * TILE : 0), y = Y + (tiled ? ty * TILE : 0);
+            struct pixel_rect clip = { x > cx0 ? x : cx0, y > cy0 ? y : cy0,
+                tiled && x + TILE < cx1 ? x + TILE : cx1, tiled && y + TILE < cy1 ? y + TILE : cy1 };
+            int c = pix_find(0, i, v.rotate, z, tx, ty);
+            if (c < 0) {
+                if (!put_raster(c, i, X, Y, it->w, it->h, clip)) put_paper(clip.x0, clip.y0, clip.x1, clip.y1);
+                continue;
+            }
+            put_raster(c, i, x, y, 0, 0, clip);
+            /* Clear rounding slivers outside the raster but inside the laid-out page. */
+            int rx = x + cache[c].w, by = y + cache[c].h;
+            if (rx < clip.x1) {
+                int from = rx > clip.x0 ? rx : clip.x0;
+                screen_fill_px(from, clip.y0, clip.x1 - from, clip.y1 - clip.y0, DESK);
+            }
+            if (by < clip.y1 && rx > clip.x0) {
+                int from = by > clip.y0 ? by : clip.y0, to = rx < clip.x1 ? rx : clip.x1;
+                screen_fill_px(clip.x0, from, to - clip.x0, clip.y1 - from, DESK);
+            }
+        }
     }
 }
 
-static int sb_paged_rows(int *row_out, int *offset_out, int *cols_out)
-{
-    int cols = columns();
-    int offset = v.facing == VL_FIRST_CENTERED && doc.pages >= 3 ? cols - 1 : 0;
-    int rows = (doc.pages + offset + cols - 1) / cols;
-    int cur = base_clamp(v.current, 0, doc.pages > 0 ? doc.pages - 1 : 0);
-    if (row_out) *row_out = (cur + offset) / cols;
-    if (offset_out) *offset_out = offset;
-    if (cols_out) *cols_out = cols;
-    return rows > 0 ? rows : 1;
-}
+struct scroll_model {
+    int pos, max, cell, slot, cols, offset, rows, row;
+};
 
-static int sb_gal_max_top(int *cell_h_out)
+static struct scroll_model scroll_model(void)
 {
-    int cell_w, cell_h, bw, bh, n = gal_count();
-    gal_cell(&cell_w, &cell_h, &bw, &bh);
-    int cols = aw / cell_w > 0 ? aw / cell_w : 1;
-    int rows = (n + cols - 1) / cols;
-    int max_raw = rows * cell_h - ah;
-    if (cell_h_out) *cell_h_out = cell_h;
-    return max_raw > 0 ? (max_raw + cell_h - 1) / cell_h * cell_h : 0;
-}
-
-static int sb_metrics(int *visible, int *total, int *pos)
-{
-    if (pres.on || scroll_w <= 0 || ah <= 0) return 0;
+    struct scroll_model m = {0};
+    if (pres.on || scroll_w <= 0 || ah <= 0) return m;
     if (gal.on) {
-        if (!doc.open && !gal.folder) return 0;
-        int max_top = sb_gal_max_top(NULL);
-        *visible = ah;
-        *total = ah + max_top;
-        *pos = base_clamp(gal.top, 0, max_top);
-        return 1;
+        if (!doc.open && !gal.folder) return m;
+        int w, bw, bh, cols = gal_columns(&w, &m.cell, &bw, &bh);
+        int excess = (gal_count() + cols - 1) / cols * m.cell - ah;
+        m.max = excess > 0 ? (excess + m.cell - 1) / m.cell * m.cell : 0;
+        m.pos = base_clamp(gal.top, 0, m.max);
+    } else if (doc.open) {
+        m.slot = doc.full_h > ah ? doc.full_h : ah;
+        m.pos = base_clamp(v.sy, 0, m.slot - ah);
+        m.max = m.slot - ah;
+        if (settings.paged) {
+            m.cols = columns();
+            m.offset = v.facing == VL_FIRST_CENTERED && doc.pages >= 3 ? m.cols - 1 : 0;
+            m.rows = (doc.pages + m.offset + m.cols - 1) / m.cols;
+            m.row = (base_clamp(v.current, 0, doc.pages - 1) + m.offset) / m.cols;
+            int64_t total = (int64_t)m.rows * m.slot, pos = (int64_t)m.row * m.slot + m.pos;
+            m.max = (total > INT_MAX ? INT_MAX : (int)total) - ah;
+            m.pos = pos > m.max ? m.max : (int)pos;
+        }
     }
-    if (!doc.open) return 0;
-    if (!settings.paged) {
-        *visible = ah;
-        *total = doc.full_h > ah ? doc.full_h : ah;
-        *pos = base_clamp(v.sy, 0, *total - ah);
-        return 1;
-    }
-    int cur_row, rows = sb_paged_rows(&cur_row, NULL, NULL);
-    int slot = doc.full_h > ah ? doc.full_h : ah;
-    int64_t tot = (int64_t)rows * slot;
-    if (tot > INT_MAX) tot = INT_MAX;
-    int64_t cur = (int64_t)cur_row * slot + base_clamp(v.sy, 0, slot - ah);
-    if (cur > tot - ah) cur = tot - ah;
-    if (cur < 0) cur = 0;
-    *visible = ah;
-    *total = (int)tot;
-    *pos = (int)cur;
-    return 1;
+    return m;
 }
 
 static struct ui_scrollbar_geom sb_geom(void)
 {
-    int vis = 0, tot = 0, pos = 0;
-    if (!sb_metrics(&vis, &tot, &pos)) return (struct ui_scrollbar_geom){0};
+    struct scroll_model m = scroll_model();
+    if (pres.on || scroll_w <= 0 || ah <= 0 || (!doc.open && !(gal.on && gal.folder)))
+        return (struct ui_scrollbar_geom){0};
     int min_t = (int)lround(28 * scale);
-    if (min_t < 16) min_t = 16;
-    return ui_scrollbar_layout(ay, ah, vis, tot, pos, min_t);
+    return ui_scrollbar_layout(ay, ah, ah, ah + m.max, m.pos, min_t < 16 ? 16 : min_t);
 }
 
-static void sb_apply(int new_pos)
+static void sb_apply(struct scroll_model m, int pos)
 {
-    if (pres.on || scroll_w <= 0) return;
-    if (gal.on) {
-        int cell_h = 1, max_top = sb_gal_max_top(&cell_h);
-        int snapped = (base_clamp(new_pos, 0, max_top) + cell_h / 2) / cell_h * cell_h;
-        if (snapped > max_top) snapped = max_top;
-        if (gal.top != snapped) {
-            gal.top = snapped;
-            gal_clamp();
-            check_stale();
-            ui.dirty = 1;
+    pos = base_clamp(pos, 0, m.max);
+    if (m.cell) {
+        int snapped = (pos + m.cell / 2) / m.cell * m.cell;
+        if (gal.top == snapped) return;
+        gal.top = snapped;
+        gal_clamp();
+        check_stale();
+        ui.dirty = 1;
+    } else if (doc.open) {
+        int relayout = 0;
+        if (m.rows) {
+            int row = m.slot > ah ? base_clamp(pos / m.slot, 0, m.rows - 1) :
+                m.max ? (int)(((int64_t)pos * (m.rows - 1) + m.max / 2) / m.max) : 0;
+            int page = base_clamp(row * m.cols - m.offset, 0, doc.pages - 1);
+            pos = m.slot == ah ? 0 : pos - row * m.slot;
+            if ((relayout = row != m.row || doc.item[page].hidden)) {
+                v.current = page;
+                layout();
+            }
         }
-        return;
-    }
-    if (!doc.open) return;
-    if (!settings.paged) {
-        int max_sy = doc.full_h > ah ? doc.full_h - ah : 0;
-        int target = base_clamp(new_pos, 0, max_sy);
-        if (v.sy != target) {
-            v.sy = target;
+        int sy = base_clamp(pos, 0, doc.full_h > ah ? doc.full_h - ah : 0);
+        if (relayout || v.sy != sy) {
+            v.sy = sy;
             clamp_scroll();
             ui.follow_thumbs = 1;
             changed();
         }
-        return;
-    }
-    int cur_row, offset, cols, rows = sb_paged_rows(&cur_row, &offset, &cols);
-    int slot = doc.full_h > ah ? doc.full_h : ah;
-    int64_t tot = (int64_t)rows * slot;
-    if (tot > INT_MAX) tot = INT_MAX;
-    int max_pos = tot > ah ? (int)(tot - ah) : 0;
-    int clamped = base_clamp(new_pos, 0, max_pos);
-    int target_row, target_sy;
-    if (slot == ah) {
-        target_row = rows > 1 ? (int)(((int64_t)clamped * (rows - 1) + max_pos / 2) / max_pos) : 0;
-        target_sy = 0;
-    } else {
-        target_row = base_clamp(clamped / slot, 0, rows - 1);
-        target_sy = clamped - target_row * slot;
-    }
-    int target_page = base_clamp(target_row * cols - offset, 0, doc.pages - 1);
-    int need_layout = target_row != cur_row || doc.item[target_page].hidden;
-    if (need_layout) {
-        v.current = target_page;
-        layout();
-    }
-    int sy = base_clamp(target_sy, 0, doc.full_h > ah ? doc.full_h - ah : 0);
-    if (need_layout || v.sy != sy) {
-        v.sy = sy;
-        clamp_scroll();
-        ui.follow_thumbs = 1;
-        changed();
     }
 }
 
-static void draw_scrollbar(void)
+enum { MENUS = 6 };
+static const char *menu_labels[MENUS];
+static int zoom_percent(void)
 {
-    if (pres.on || scroll_w <= 0) return;
-    struct ui_scrollbar_geom g = sb_geom();
-    int sx = ax + aw;
-    if (g.max <= 0) {
-        screen_fill_px(sx, ay, scroll_w, ah, DESK);
-        return;
-    }
-    screen_fill_px(sx, ay, scroll_w, ah, BG);
-    screen_fill_px(sx, ay, 1, ah, BORDER);
-    int pad = (int)lround(2 * scale);
-    if (pad < 1) pad = 1;
-    int thumb_w = scroll_w - 2 * pad;
-    if (thumb_w < 4) {
-        thumb_w = scroll_w - 2 > 1 ? scroll_w - 2 : 1;
-        pad = (scroll_w - thumb_w) / 2;
-    }
-    uint32_t thumb_col = sb.drag.active ? ACCENT : sb.hover ? FG : DIM;
-    screen_fill_px(sx + pad, g.thumb_start, thumb_w, g.thumb_len, thumb_col);
+    return doc.open ? (int)lround(doc.item[current_page()].zoom / z100 * 100) : (int)lround(v.zoom * 100);
 }
 
+static struct vl_item pres_item(const struct preview *p, int page);
+static int pres_side(void);
+#define HIT_PRES 1500         /* + 0 previous, 1 the page, 2 next, 3 play, 4 exit */
+static void mag_place(int *x, int *y);
+static void table_clear(void);
+static void pdf_draw(void);
 static void draw(void)
 {
     ui.dirty = 0;
     frame_start = ++ticks;
     ui_hits_clear();
     if (pres.on && doc.open) {
-        draw_presentation();
+        screen_fill_px(0, 0, W, H, 0); /* SlidesBackgroundColor: black */
+        if (!pres.black) {
+            struct preview p = preview_spec(J_SLIDE, 1);
+            novl = 0;
+            preview_draw(&p, pres_item(&p, pres.page), pres.page, (struct pixel_rect){ 0, 0, W, H });
+            /* generateOverlay: a ring of the pages, those up to this one lit, and its number. */
+            int side = pres_side(), x0 = W - side - 4, y0 = screen_window_top() + 4;
+            if (base_monotonic() < pres.overlay_until && side >= 8) {
+                uint32_t *px = scratch;
+                double r = side / 2.0, inner = r / 2;
+                for (int y = 0; y < side; y++) {
+                    for (int x = 0; x < side; x++) {
+                        double dx = x + .5 - r, dy = y + .5 - r, d = sqrt(dx * dx + dy * dy);
+                        uint32_t c = 0;
+                        if (d <= r - 1 && d > inner) {
+                            double a = atan2(dx, -dy) / (2 * M_PI); /* clockwise from the top */
+                            if (a < 0) a += 1;
+                            c = a < (pres.page + 1) / (double)doc.pages ? SELECTED : theme_rgb(THEME_INACTIVE, 0x404850);
+                        }
+                        px[(size_t)y * (size_t)side + (size_t)x] = c;
+                    }
+                }
+                screen_blit(x0, y0, side, side, px, side);
+                char num[16];
+                snprintf(num, sizeof num, "%d", pres.page + 1);
+                int col = (x0 + side / 2) / cw - (int)strlen(num) / 2, row = (y0 + side / 2 - top) / ch;
+                if (row >= 0 && row < nrows) screen_text(col, row, num, FG, 0);
+            }
+            if (pres.bar) {
+                char page[32], total[48];
+                int y_top = screen_window_top(), row = y_top ? 1 : 0;
+                screen_fill_px(0, y_top, W, y_top ? ch : top + ch, BG);
+                int col = ui_button(0, row, _("Previous Page"), HIT_PRES + 0);
+                snprintf(page, sizeof page, " %d ", pres.page + 1);
+                screen_text(col, row, page, ON_ACCENT, ACCENT);
+                ui_hit(col, row, (int)strlen(page), 1, HIT_PRES + 1);
+                col += (int)strlen(page);
+                /* TRANSLATORS: follows the current page number in the presentation bar; %d is the total page count. */
+                total[0] = ' ';
+                snprintf(total + 1, sizeof total - 1, _("of %d"), doc.pages);
+                screen_text(col, row, total, FG, BG);
+                col += ui_cells(total) + 1;
+                col = ui_button(col, row, _("Next Page"), HIT_PRES + 2);
+                col = ui_button(col + 1, row, pres.playing ? _("Pause") : _("Play"), HIT_PRES + 3);
+                const char *exit_ = _("Exit Presentation Mode");
+                ui_button(ncols - ui_cells(exit_) - 3, row, exit_, HIT_PRES + 4);
+            }
+        }
         if (prompt.kind) draw_bottom();
         if (ui.toast[0] && base_monotonic() < ui.toast_until) screen_text(1, nrows - 2, ui.toast, FG, TOAST);
         screen_flush();
@@ -3386,26 +3429,209 @@ static void draw(void)
     }
     if (gal.on && (doc.open || gal.folder)) {
         screen_fill_px(ax, ay, aw, ah, DESK);
-        draw_gallery();
+        int cell_w, cell_h, bw, bh, first, last;
+        gal_clamp(); gal_cell(&cell_w, &cell_h, &bw, &bh); gal_seen(&first, &last);
+        novl = 0;
+        int row0 = (ay - top) / ch, row1 = (ay + ah - top) / ch; /* the area's rows of text */
+        struct preview p = preview_spec(J_GRID, 0);
+        for (int k = first; k < last; k++) {
+            int X, Y;
+            gal_at(k, &X, &Y);
+            int on = k == gal.sel, cy0 = Y > ay ? Y : ay, cy1 = Y + cell_h < ay + ah ? Y + cell_h : ay + ah;
+            if (on && cy1 > cy0) screen_fill_px(X, cy0, cell_w, cy1 - cy0, SELECTED); /* Breeze's selection */
+            int bx = X + (cell_w - bw) / 2, by = Y + col_margin;
+            const char *name = NULL;
+            if (k < gal.nitem) {
+                int archive = gal.item[k].archive, s = (bw < bh ? bw : bh) * 3 / 4;
+                int ix = bx + (bw - s) / 2, iy = by + (bh - s) / 2;
+                int icx0 = ix, icy0 = iy, icx1 = ix + s, icy1 = iy + s;
+                if (clip_area(&icx0, &icy0, &icx1, &icy1)) {
+                    uint32_t rgb = archive ? theme_rgb(THEME_WARNING, 0xC8A050) : theme_rgb(THEME_ACCENT, 0x3DAEE9);
+                    for (int r = icy0; r < icy1; r++) {
+                        int yy = r - iy, tab = !archive && yy < s / 6;
+                        int x0 = tab ? ix : icx0, x1 = tab ? ix + s * 2 / 5 : icx1;
+                        x0 = x0 > icx0 ? x0 : icx0; x1 = x1 < icx1 ? x1 : icx1;
+                        if (x1 > x0) screen_fill_px(x0, r, x1 - x0, 1, rgb);
+                        if (archive && ix + s / 2 - 1 >= icx0 && ix + s / 2 + 1 <= icx1 && (yy / 3) % 2)
+                            screen_fill_px(ix + s / 2 - 1, r, 3, 1, DESK); /* its zip */
+                    }
+                }
+                name = gal.item[k].name;
+            } else {
+                int i = k - gal.nitem;
+                name = gal.name ? gal.name[i] : NULL;
+                if (doc.page[i].known) {
+                    struct vl_item it = preview_size(&p, i);
+                    it.x = bx + (bw - it.w) / 2;
+                    it.y = by + bh - it.h; /* on the box's bottom, as Gwenview's */
+                    if (scratch) preview_draw(&p, it, i, (struct pixel_rect){ ax, ay, ax + aw, ay + ah });
+                }
+            }
+            /* Its name, on the cell's last row of text. */
+            int row = (Y + cell_h - ch - top) / ch;
+            if (name && row >= row0 && row < row1) {
+                char text[PATH_MAX];
+                int cells = cell_w / cw - 1;
+                fit(text, sizeof text, name, cells > 1 ? cells : 1);
+                int col = X / cw + (cell_w / cw - ui_cells(text)) / 2;
+                screen_text(col, row, text, on ? ON_ACCENT : FG, on ? SELECTED : DESK);
+            }
+            int r0 = base_clamp((cy0 - top) / ch, row0, row1), r1 = (cy1 - 1 - top) / ch;
+            if (r1 > row1 - 1) r1 = row1 - 1;
+            if (r1 >= r0) ui_hit(X / cw, r0, cell_w / cw, r1 - r0 + 1, HIT_GAL + k);
+        }
+        if (!find.bar && !prompt.kind) {
+            /* The status bar: the number of images, the thumbnail size slider. */
+            int row = nrows - 1, images = doc.open && gal.name ? doc.pages : 0;
+            char text[128];
+            screen_fill_px(0, top + row * ch, W, H - (top + row * ch), BG);
+            screen_fill(0, row, ncols, 1, BG);
+            /* TRANSLATORS: Gwenview's status bar; %d is the number of images. */
+            snprintf(text, sizeof text, P_("%d image", "%d images", (unsigned long)images), images);
+            screen_text(1, row, text, FG, BG);
+            snprintf(text, sizeof text, "%d x %d", settings.thumbnail_size, settings.thumbnail_size);
+            int col = ui_button(ncols - 1 - (3 + 1 + (int)strlen(text) + 1 + 3), row, "-", HIT_GAL_SMALLER);
+            screen_text(col, row, text, FG, BG);
+            ui_button(col + (int)strlen(text) + 1, row, "+", HIT_GAL_LARGER);
+        }
     } else if (doc.open) {
         compute_prio();
-        desk_fill_gaps();
-        for (int k = 0; k < nvis; k++) draw_page(prio[k]);
+        paint_document();
     } else {
         screen_fill_px(ax, ay, aw, ah, DESK);
         char text[400];
         /* TRANSLATORS: %.300s is the file name. */
-        if (doc.opening) snprintf(text, sizeof text, _("Opening %.300s ..."), base_name(doc.path));
+        if (doc.opening) snprintf(text, sizeof text, _("Opening %.300s ..."), basename(doc.path));
         /* TRANSLATORS: Ctrl+O and Ctrl+Q are key shortcuts; keep them. */
-        else snprintf(text, sizeof text, _("No document.   Ctrl+O: open a file   Ctrl+Q: quit"));
+        else snprintf(text, sizeof text, "%s", _("No document.   Ctrl+O: open a file   Ctrl+Q: quit"));
         screen_text(side_cols + 2, 3, text, FG, DESK);
     }
-    if (doc.open && !gal.on) draw_tools();
-    draw_scrollbar();
-    if (side_cols) draw_sidebar();
-    if (side_px) screen_fill_px(side_px, ay, splitter_px, ah, ptr.splitter ? ACCENT : DIM);
-    draw_menubar();
-    if (!gal.on && tab_rows()) {
+    if (doc.open && !gal.on) {
+        if (ptr.drag == D_RECT) {
+            int x0 = ax - v.sx + (rsel.x0 < rsel.x1 ? rsel.x0 : rsel.x1), x1 = ax - v.sx + (rsel.x0 < rsel.x1 ? rsel.x1 : rsel.x0);
+            int y0 = ay - v.sy + (rsel.y0 < rsel.y1 ? rsel.y0 : rsel.y1), y1 = ay - v.sy + (rsel.y0 < rsel.y1 ? rsel.y1 : rsel.y0);
+            if (clip_area(&x0, &y0, &x1, &y1)) paint_box((struct pixel_rect){ x0, y0, x1, y1 }, -1, SELECTED, 0);
+        }
+        for (int k = 0; table.on && k < table.nparts; k++) {
+            const struct vl_item *was = &table.item[k], *now_ = &doc.item[table.part_page[k]];
+            if (was->x != now_->x || was->y != now_->y || was->w != now_->w || was->h != now_->h) {
+                table_clear();
+                break;
+            }
+        }
+        for (int k = 0; table.on && k < table.nparts; k++) {
+            const int *p = table.part[k];
+            int x0 = ax - v.sx + p[0], y0 = ay - v.sy + p[1], x1 = ax - v.sx + p[2], y1 = ay - v.sy + p[3];
+            if (!clip_area(&x0, &y0, &x1, &y1)) continue;
+            paint_box((struct pixel_rect){ x0, y0, x1, y1 }, -1, SELECTED, 0);
+            for (int c = 0; c < table.ncols; c++) {
+                int X = ax - v.sx + table.x0 + (int)(table.cols[c] * (table.x1 - table.x0) + .5);
+                if (X >= x0 && X < x1) screen_fill_px(X, y0, 1, y1 - y0, SELECTED);
+            }
+            for (int r = 0; r < table.nrows; r++) {
+                int Y = ay - v.sy + table.y0 + (int)(table.rows[r] * (table.y1 - table.y0) + .5);
+                if (Y >= y0 && Y < y1) screen_fill_px(x0, Y, x1 - x0, 1, SELECTED);
+            }
+        }
+        if (mag.on && mag.done_seq >= 0) {
+            /* drawTicks: the cross, the border and a tick every 5 page pixels. */
+            int x, y;
+            mag_place(&x, &y);
+            screen_blit(x, y, mag.w, mag.h, mag.px_buf, mag.w);
+            int t = (int)lround(10 * scale), ps = MAG_SCALE * 5;
+            screen_fill_px(x + mag.w / 2, y, 1, mag.h, 0);
+            screen_fill_px(x, y + mag.h / 2, mag.w, 1, 0);
+            paint_box((struct pixel_rect){ x, y, x + mag.w, y + mag.h }, -1, 0, 0);
+            for (int k = 0; k < mag.w; k += ps) {
+                screen_fill_px(x + k, y + 1, 1, t, 0);
+                screen_fill_px(x + k, y + mag.h - 1 - t, 1, t, 0);
+                if (k < mag.h) {
+                    screen_fill_px(x + 1, y + k, t, 1, 0);
+                    screen_fill_px(x + mag.w - 1 - t, y + k, t, 1, 0);
+                }
+            }
+        }
+    }
+    if (!pres.on && scroll_w > 0) {
+        struct ui_scrollbar_geom g = sb_geom();
+        int sx = ax + aw;
+        if (g.max <= 0) {
+            screen_fill_px(sx, ay, scroll_w, ah, DESK);
+        } else {
+            screen_fill_px(sx, ay, scroll_w, ah, BG);
+            screen_fill_px(sx, ay, 1, ah, BORDER);
+            int pad = (int)lround(2 * scale);
+            if (pad < 1) pad = 1;
+            int thumb_w = scroll_w - 2 * pad;
+            if (thumb_w < 4) {
+                thumb_w = scroll_w - 2 > 1 ? scroll_w - 2 : 1;
+                pad = (scroll_w - thumb_w) / 2;
+            }
+            uint32_t thumb_col = sb.drag.active ? ACCENT : sb.hover ? FG : DIM;
+            screen_fill_px(sx + pad, g.thumb_start, thumb_w, g.thumb_len, thumb_col);
+        }
+    }
+    if (side_cols) sidebar_event(SIDE_DRAW, 0, 0);
+    if (side_px) screen_fill_px(side_px, ay, splitter_px, ah, ptr.drag == D_SPLIT ? ACCENT : DIM);
+    {
+        char page[64], zoom[16], text[300];
+        const char *const labels[MENUS] = { _("File"), _("Edit"), C_("menu", "View"), C_("menu", "Go"), _("Tools"), _("Settings") };
+        memcpy(menu_labels, labels, sizeof menu_labels);
+        screen_fill(0, 1, ncols, 1, BG);
+        int col = 1;
+        if (!gal.on) col = ui_button(0, 1, settings.sidebar ? _("Hide Sidebar") : _("Show Sidebar"), HIT_SIDEBAR);
+        for (int m = 0; m < MENUS; m++) {
+            const char *name = menu_labels[m];
+            int len = ui_cells(name);
+            screen_text(col, 1, name, FG, BG);
+            ui_hit(col - 1, 1, len + 2, 1, HIT_MENU + m);
+            col += len + 2;
+        }
+        if (gal_able()) {
+            /* Gwenview's toolbar: Browse and View. */
+            for (int k = 0; k < 2; k++) {
+                char label[64];
+                snprintf(label, sizeof label, " %s ", k ? C_("mode", "View") : _("Browse"));
+                col = tab_label(col, 1, label, k ? !gal.on : gal.on, HIT_MODE + k);
+            }
+        }
+        if (!doc.open || gal.on) {
+            if (gal.on) {
+                int room = ncols - col - 2;
+                if (room > 4) {
+                    fit(text, sizeof text, gal.dir, room);
+                    screen_text(col + 1, 1, text, DIM, BG);
+                }
+            }
+        } else {
+            char title[300];
+            /* KDE's caption of a modified document. */
+            if (pdf_modified()) {
+                /* TRANSLATORS: %.255s is the document title or file name. */
+                snprintf(title, sizeof title, _("%.255s [modified]"), doc.title[0] ? doc.title : basename(doc.path));
+            } else {
+                snprintf(title, sizeof title, "%.255s", doc.title[0] ? doc.title : basename(doc.path));
+            }
+            /* TRANSLATORS: the first %d is the current page number; the second is the total page count. */
+            snprintf(page, sizeof page, _("Page %d of %d"), current_page() + 1, doc.pages);
+            snprintf(zoom, sizeof zoom, "%d%%", zoom_percent());
+            int right = ncols - 1 - ui_cells(doc.format);
+            screen_text(right, 1, doc.format, DIM, BG);
+            right -= 3 + (int)strlen(zoom);
+            screen_text(right, 1, zoom, FG, BG);
+            ui_hit(right, 1, (int)strlen(zoom), 1, HIT_ZOOM);
+            int page_w = ui_cells(page);
+            right -= 3 + page_w;
+            screen_text(right, 1, page, FG, BG);
+            ui_hit(right, 1, page_w, 1, HIT_GOTO);
+            int room = right - col - 3;
+            if (room > 4) {
+                fit(text, sizeof text, title, room);
+                screen_text(col + 1, 1, text, DIM, BG);
+            }
+        }
+    }
+    if (!gal.on && (tabs.n > 1)) {
         int start = (ax + cw - 1) / cw;
         screen_fill(start, 2, ncols - start, 1, BG);
         int width = (ncols - start) / tabs.n;
@@ -3413,7 +3639,7 @@ static void draw(void)
         for (int i = 0; i < tabs.n && start + i * width < ncols; i++) {
             int col = start + i * width, room = width < ncols - col ? width : ncols - col;
             char label[PATH_MAX];
-            fit(label, sizeof label, base_name(tabs.path[i]), room > 3 ? room - 3 : 1);
+            fit(label, sizeof label, basename(tabs.path[i]), room > 3 ? room - 3 : 1);
             uint32_t bg = i == tabs.current ? ACCENT : BG, fg = i == tabs.current ? ON_ACCENT : FG;
             screen_fill(col, 2, room, 1, bg);
             screen_text(col, 2, label, fg, bg);
@@ -3425,10 +3651,10 @@ static void draw(void)
         }
     }
     if (!gal.on) pdf_draw();
-    if (bottom_used()) draw_bottom();
+    if ((find.bar || prompt.kind)) draw_bottom();
     if (list.kind && !prompt.kind) {
         ui_hits_clear();
-        int c0 = side_cols + 2, c1 = ncols - 2, r0 = 3, r1 = side_last() - 1;
+        int c0 = side_cols + 2, c1 = ncols - 2, r0 = 3, r1 = (nrows - 1 - !!(find.bar || prompt.kind)) - 1;
         if (c1 - c0 >= 10 && r1 - r0 >= 4) {
             screen_fill(c0, r0, c1 - c0, r1 - r0 + 1, BG);
             screen_text(c0 + 1, r0, list.kind == L_INFO ? _("Properties") : _("Embedded Files"), LINK, BG);
@@ -3515,9 +3741,7 @@ static void scroll_by(int dx, int dy)
     changed();
 }
 
-/* Okular's arrow keys: 100px a step. */
-static void step(int steps) { scroll_by(0, (int)lround(100 * scale * steps)); }
-
+/* The adjacent page group in paged mode. */
 static int paged_next_page(int dir)
 {
     int page = current_page(), count = columns(), offset = v.facing == VL_FIRST_CENTERED && doc.pages >= 3 ? 1 : 0;
@@ -3557,19 +3781,31 @@ static void sidebar(int on)
     relayout_keep(&a, 1); ui.follow_thumbs = 1; viewport_reflow(); changed();
 }
 
-static void prompt_open(int kind, const char *question, const char *initial, int masked)
+static void prompt_open(int kind, const char *question, const char *initial, const struct ui_edit_spec *spec)
 {
     struct anchor a = anchor_at(ax, ay);
     if (prompt.masked) ui_edit_wipe(&prompt.in.edit);
-    sb.drag.active = 0;
+    if (ptr.drag == D_SCROLL) drag_set(ptr.saved_drag, 0);
     find.in.edit.dragging = 0;
-    prompt.kind = kind; prompt.masked = masked;
+    prompt.kind = kind;
+    prompt.masked = spec && (spec->flags & UI_EDIT_PASSWORD);
     cursor_shape(CURSOR_ARROW);
     snprintf(prompt.question, sizeof prompt.question, "%s", question);
-    prompt_edit = (struct ui_edit_spec){ .flags = UI_EDIT_RANGE | UI_EDIT_PASTE |
-        (masked ? UI_EDIT_PASSWORD : UI_EDIT_PRIMARY_PASTE), .notice = line_notice };
+    prompt_edit = spec ? *spec : (struct ui_edit_spec){0};
+    prompt_edit.flags |= UI_EDIT_RANGE | UI_EDIT_PASTE | (prompt.masked ? 0 : UI_EDIT_PRIMARY_PASTE);
+    prompt_edit.notice = line_notice;
     ui_edit_init(&prompt.in.edit, &prompt_edit, prompt.in.text, sizeof prompt.in.text, NULL);
-    line_set(&prompt.in, initial, 1); /* selected, as Okular's dialogs give it */
+    unsigned flags = prompt_edit.flags;
+    size_t max_chars = prompt_edit.max_chars;
+    if (kind == P_PDF_TEXT) {
+        /* Existing widget text can contain newlines or exceed its edit-time limit. */
+        prompt_edit.flags |= UI_EDIT_SHIFT_ENTER;
+        prompt_edit.max_chars = 0;
+    }
+    ui_edit_reset(&prompt.in.edit, initial);
+    prompt_edit.flags = flags;
+    prompt_edit.max_chars = max_chars;
+    prompt.in.edit.anchor = kind == P_PDF_TEXT ? prompt.in.edit.caret : 0;
     ui.focus = FOCUS_PROMPT;
     relayout_keep(&a, 1); ui.dirty = 1;
 }
@@ -3584,27 +3820,37 @@ static void prompt_close(void)
     relayout_keep(&a, 1); ui.dirty = 1;
 }
 
+static void gal_activate(int k);
+static void gal_go(const char *path, const char *want, int browse);
+static void gal_browse(void);
 static void do_action(int a);
 
 /* The window's close, read by the file manager while it was choosing:
  * handled as one read here (handle's K_CLOSE). */
-static void picker_closed(void)
-{
-    if (!files_close_asked()) return;
-    do_action(A_QUIT);
-    if (!ui.quit) key_close_kept();
-}
-
 /* Choose a folder as in home's file manager: the document's own selected in its parent. */
 static int save_named(int kind, int index, const char *what, const char *question, const char *initial)
 {
+    if (kind == P_SAVE) {
+        if (list.kind != L_EMBEDDED || list.sel < 0 || list.sel >= list.n || list.index[list.sel] < 0) return 0;
+        index = list.index[list.sel];
+        initial = list.name[list.sel] ? basename(list.name[list.sel]) : "file";
+        /* TRANSLATORS: o is the key in the file manager; keep it. */
+        what = _("Choose the folder to save the file into (o on it).");
+        question = _("Save the embedded file as:");
+    }
     char folder[PATH_MAX] = "/", parent[PATH_MAX] = "/", keep[NAME_MAX + 1] = "", dir[PATH_MAX];
-    path_split(doc.path, folder, sizeof folder, keep, sizeof keep); /* keep: the document's name, in the root */
-    if (strcmp(folder, "/")) path_split(folder, parent, sizeof parent, keep, sizeof keep); /* the folder, in its parent */
+    char initial_name[NAME_MAX + 1];
+    base_copy_z(initial_name, sizeof initial_name, initial);
+    base_path_parent(doc.path, folder, sizeof folder);
+    base_copy_z(keep, sizeof keep, basename(strcmp(folder, "/") ? folder : doc.path));
+    if (strcmp(folder, "/")) base_path_parent(folder, parent, sizeof parent);
     int ok = files_pick(parent, keep, "inode/directory", what, dir, sizeof dir);
     refresh();
     if (!ok) {
-        picker_closed();
+        if (files_close_asked()) {
+            do_action(A_QUIT);
+            if (!ui.quit) key_close_kept();
+        }
         return 0;
     }
     save.kind = kind;
@@ -3613,48 +3859,38 @@ static int save_named(int kind, int index, const char *what, const char *questio
     save.job.req.page = index;
     save.job.tx = kind == P_PDF_SAVE_AS;
     snprintf(save.dir, sizeof save.dir, "%s", dir);
-    prompt_open(kind, question, initial, 0);
+    prompt_open(kind, question, initial_name, NULL);
     return 1;
 }
 
-/* The name typed for an export, embedded file, saved picture or PDF Save As:
- * validated as one filename inside the chosen folder and checked as the user
- * for overwrite. Returns 1 when ready, 0 if asking, -1 if rejected. */
-static int named_target(struct view_save *s)
-{
-    const char *name = prompt.in.text;
-    char *path = s->job.req.text;
-    size_t size = sizeof s->job.req.text;
-    if (!name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..") ||
-        snprintf(path, size, "%s/%s", s->dir, name) >= (int)size) {
-        prompt_close();
-        /* TRANSLATORS: %.200s is the invalid file name typed by the user. */
-        if (s->kind == P_IMAGE) toast(1, _("File not saved: %.200s cannot be a file's name here."), name);
-        else toast(1, _("%.200s cannot be a file's name here."), name);
-        return -1;
-    }
-    struct stat st;
-    as_user(1);
-    int exists = lstat(path, &st) == 0;
-    as_user(0);
-    prompt_close();
-    if (exists) {
-        char q[600];
-        /* TRANSLATORS: %.300s is the file name; y and N are keys; keep y/N. */
-        snprintf(q, sizeof q, _("A file named %.300s already exists. Overwrite it? y/N"), name);
-        prompt_open(P_OVERWRITE, q, "", 0);
-        return 0;
-    }
-    return 1;
-}
+/* These choices are stored in their native types; only Paper changes the raster. */
+static const struct color_setting {
+    const char *label, *question;
+    uint32_t *rgb;
+    int *number, min, max;
+} color_settings[] = {
+    { N_("Paper Color: #%06X"), N_("Paper color (#RRGGBB):"), &settings.paper, NULL, COLOR_MIN, COLOR_MAX },
+    { N_("Dark Color: #%06X"), N_("Dark color (#RRGGBB):"), &settings.recolor_fg, NULL, COLOR_MIN, COLOR_MAX },
+    { N_("Light Color: #%06X"), N_("Light color (#RRGGBB):"), &settings.recolor_bg, NULL, COLOR_MIN, COLOR_MAX },
+    { N_("Threshold: %d"), N_("Threshold (2 to 253):"), NULL, &settings.bw_threshold, BW_MIN, BW_THRESHOLD_MAX },
+    { N_("Contrast: %d"), N_("Contrast (2 to 6):"), NULL, &settings.bw_contrast, BW_MIN, BW_CONTRAST_MAX },
+};
+static void pdf_prompt_done(const char *text);
 
 static void prompt_done(int ok)
 {
     int kind = prompt.kind;
+    if (kind == P_PDF_TEXT) {
+        char text[VIEW_TEXT];
+        if (ok) base_copy_z(text, sizeof text, prompt.in.text);
+        prompt_close();
+        pdf_prompt_done(ok ? text : NULL);
+        return;
+    }
     if (!ok) {
         prompt_close();
         /* TRANSLATORS: %.200s is the file name. */
-        if (kind == P_PASSWORD) toast(0, _("%.200s was not opened."), base_name(doc.path));
+        if (kind == P_PASSWORD) toast(0, _("%.200s was not opened."), basename(doc.path));
         return;
     }
     if (kind == P_BOOKMARK) {
@@ -3680,24 +3916,18 @@ static void prompt_done(int ok)
     } else if (kind == P_COLOR) {
         char text[64], *end;
         snprintf(text, sizeof text, "%.63s", prompt.in.text);
-        int which = prompt.then;
+        const struct color_setting *c = &color_settings[prompt.then];
         prompt_close();
         const char *t = text[0] == '#' ? text + 1 : text;
-        long x = strtol(t, &end, which <= 3 ? 16 : 10);
-        int good = end != t && !*end && (which <= 3 ? x >= 0 && x <= 0xFFFFFF && strlen(t) == 6 :
-                                         which == 4 ? x >= 2 && x <= 253 : x >= 2 && x <= 6);
-        if (!good) {
+        long x = strtol(t, &end, c->rgb ? 16 : 10);
+        if (end == t || *end || x < c->min || x > c->max || (c->rgb && strlen(t) != 6)) {
             /* TRANSLATORS: %.100s is the invalid value typed by the user. */
-            toast(1, which <= 3 ? _("%.100s is not a colour (#RRGGBB).") : _("%.100s is not a value in the range."), text);
+            toast(1, c->rgb ? _("%.100s is not a colour (#RRGGBB).") : _("%.100s is not a value in the range."), text);
             return;
         }
-        if (which == 1) {
-            settings.paper = (uint32_t)x;
-            if (settings.invert && settings.render_mode == CM_PAPER) pix_flush();
-        } else if (which == 2) settings.recolor_fg = (uint32_t)x;
-        else if (which == 3) settings.recolor_bg = (uint32_t)x;
-        else if (which == 4) settings.bw_threshold = (int)x;
-        else settings.bw_contrast = (int)x;
+        if (c->rgb) *c->rgb = (uint32_t)x;
+        else *c->number = (int)x;
+        if (c->rgb == &settings.paper && settings.invert && settings.render_mode == CM_PAPER) pix_flush();
         changed();
     }
 }
@@ -3706,7 +3936,7 @@ static void export_text(void)
 {
     if (!doc.open) return;
     char name[NAME_MAX + 1];
-    snprintf(name, sizeof name, "%.200s", base_name(doc.path));
+    snprintf(name, sizeof name, "%.200s", basename(doc.path));
     char *dot = strrchr(name, '.');
     if (dot && dot != name) *dot = '\0';
     if (strlen(name) + 4 < sizeof name) strcat(name, ".txt");
@@ -3715,15 +3945,6 @@ static void export_text(void)
                _("Export as plain text, the file's name:"), name);
 }
 
-static void save_embedded(void)
-{
-    if (list.kind != L_EMBEDDED || list.sel < 0 || list.sel >= list.n || list.index[list.sel] < 0) return;
-    char name[NAME_MAX + 1];
-    snprintf(name, sizeof name, "%s", list.name[list.sel] ? base_name(list.name[list.sel]) : "file");
-    /* TRANSLATORS: o is the key in the file manager; keep it. */
-    save_named(P_SAVE, list.index[list.sel], _("Choose the folder to save the file into (o on it)."),
-               _("Save the embedded file as:"), name);
-}
 
 static struct { int page, link; } ctx = { -1, -1 };
 
@@ -3767,95 +3988,134 @@ struct item {
     int action, checked;
 };
 
+#define MENU_ITEMS 40
+enum { M_PDF = 1, M_FORMS = 2, M_REFLOW = 4, M_GALLERY = 8, M_INFO = 16 };
+enum { C_NONE,
+    C_FIT_WIDTH, C_FIT_PAGE, C_SINGLE, C_FACING, C_ROTATE_NONE,
+    C_INVERT, C_TRIM_MARGINS, C_TRIM_SELECTION, C_FIT_AUTO, C_FIRST_CENTERED,
+    C_OVERVIEW, C_CONTINUOUS, C_BOOKMARK, C_BROWSE, C_ZOOM_TOOL,
+    C_AREA_TOOL, C_TEXT_SELECT, C_TABLE_TOOL, C_MAGNIFIER, C_SIDEBAR,
+    C_SHOW_FORMS, C_ANNOTATE, C_GAL_BROWSE, C_GAL_VIEW, C_INFO_PANEL,
+    C_RTL,
+    C_COUNT };
+static const struct menu_entry {
+    int menu;
+    const char *label, *keys;
+    int action;
+    unsigned char needs, check;
+} menu_entries[] = {
+    { 0, N_("Open..."), "Ctrl+O", A_OPEN, 0, 0 },
+    { 0, N_("Open Recent..."), "", A_RECENT, 0, 0 },
+    { 0, N_("Properties"), "Alt+Return", A_PROPERTIES, 0, 0 },
+    { 0, N_("Embedded Files..."), "", A_EMBEDDED, 0, 0 },
+    { 0, N_("Export As Plain Text..."), "", A_EXPORT, 0, 0 },
+    { 0, N_("Quit"), "Ctrl+Q", A_QUIT, 0, 0 },
+    { 0, N_("Reload"), "F5", A_RELOAD, 0, 0 },
+    { 0, N_("Open Containing Folder"), "", A_CONTAINING, 0, 0 },
+    { 0, N_("Close Tab"), "Ctrl+W", A_CLOSE_TAB, 0, 0 },
+    { 0, N_("Undo Close Tab"), "Ctrl+Shift+T", A_REOPEN_TAB, 0, 0 },
+    { 1, N_("Undo"), "Ctrl+Z", A_UNDO, M_PDF, 0 },
+    { 1, N_("Redo"), "Ctrl+Shift+Z", A_REDO, M_PDF, 0 },
+    { 1, N_("Copy"), "Ctrl+C", A_COPY, 0, 0 },
+    { 1, N_("Find..."), "Ctrl+F", A_FIND, 0, 0 },
+    { 1, N_("Find Next"), "F3", A_FIND_NEXT, 0, 0 },
+    { 1, N_("Find Previous"), "Shift+F3", A_FIND_PREV, 0, 0 },
+    { 2, N_("Zoom In"), "Ctrl++", A_ZOOM_IN, 0, 0 },
+    { 2, N_("Zoom Out"), "Ctrl+-", A_ZOOM_OUT, 0, 0 },
+    { 2, N_("Zoom to 100%"), "Ctrl+0", A_ZOOM_100, 0, 0 },
+    { 2, N_("Fit Width"), "", A_FIT_WIDTH, 0, C_FIT_WIDTH },
+    { 2, N_("Fit Page"), "", A_FIT_PAGE, 0, C_FIT_PAGE },
+    { 2, N_("Single Page"), "", A_SINGLE, 0, C_SINGLE },
+    { 2, N_("Facing Pages"), "", A_FACING, 0, C_FACING },
+    { 2, N_("Rotate Right"), "", A_ROTATE_RIGHT, 0, 0 },
+    { 2, N_("Rotate Left"), "", A_ROTATE_LEFT, 0, 0 },
+    { 2, N_("Original Orientation"), "", A_ROTATE_NONE, 0, C_ROTATE_NONE },
+    { 2, N_("Invert Colors"), "", A_INVERT, 0, C_INVERT },
+    { 2, N_("Larger Text"), ">", A_FONT_UP, M_REFLOW, 0 },
+    { 2, N_("Smaller Text"), "<", A_FONT_DOWN, M_REFLOW, 0 },
+    { 2, N_("Trim Margins"), "", A_TRIM_MARGINS, 0, C_TRIM_MARGINS },
+    { 2, N_("Trim To Selection"), "", A_TRIM_SELECTION, 0, C_TRIM_SELECTION },
+    { 2, N_("Auto Fit"), "", A_FIT_AUTO, 0, C_FIT_AUTO },
+    { 2, N_("Facing Pages (Center First Page)"), "", A_FIRST_CENTERED, 0, C_FIRST_CENTERED },
+    { 2, N_("Overview"), "", A_OVERVIEW, 0, C_OVERVIEW },
+    { 2, N_("Continuous"), "", A_CONTINUOUS, 0, C_CONTINUOUS },
+    { 3, N_("Previous Page"), "", A_PREV_PAGE, 0, 0 },
+    { 3, N_("Next Page"), "", A_NEXT_PAGE, 0, 0 },
+    { 3, N_("Beginning of the document"), "Ctrl+Home", A_FIRST, 0, 0 },
+    { 3, N_("End of the document"), "Ctrl+End", A_LAST, 0, 0 },
+    { 3, N_("Back"), "Alt+Left", A_BACK, 0, 0 },
+    { 3, N_("Forward"), "Alt+Right", A_FORWARD, 0, 0 },
+    { 3, N_("Go to Page..."), "Ctrl+G", A_GOTO, 0, 0 },
+    { 3, N_("Add/Remove Bookmark"), "Ctrl+B", A_BOOKMARK, 0, C_BOOKMARK },
+    { 3, N_("Previous Bookmark"), "", A_BOOKMARK_PREV, 0, 0 },
+    { 3, N_("Next Bookmark"), "", A_BOOKMARK_NEXT, 0, 0 },
+    { 3, N_("Rename Bookmark..."), "", A_BOOKMARK_RENAME, 0, 0 },
+    { 4, N_("Browse"), "Ctrl+1", A_BROWSE, 0, C_BROWSE },
+    { 4, N_("Zoom"), "Ctrl+2", A_ZOOM_TOOL, 0, C_ZOOM_TOOL },
+    { 4, N_("Area Selection"), "Ctrl+3", A_AREA_TOOL, 0, C_AREA_TOOL },
+    { 4, N_("Text Selection"), "Ctrl+4", A_TEXT_SELECT, 0, C_TEXT_SELECT },
+    { 4, N_("Table Selection"), "Ctrl+5", A_TABLE_TOOL, 0, C_TABLE_TOOL },
+    { 4, N_("Magnifier"), "Ctrl+6", A_MAGNIFIER, 0, C_MAGNIFIER },
+    { 5, N_("Show Sidebar"), "F7", A_SIDEBAR, 0, C_SIDEBAR },
+    { 0, N_("Save"), "Ctrl+S", A_SAVE, M_PDF, 0 },
+    { 0, N_("Save As..."), "Ctrl+Shift+S", A_SAVE_AS, M_PDF, 0 },
+    { 2, N_("Show Forms"), "", A_SHOW_FORMS, M_FORMS, C_SHOW_FORMS },
+    { 4, N_("Annotations"), "F6", A_ANNOTATE, M_PDF, C_ANNOTATE },
+    { 2, N_("Browse"), "Esc", A_GAL_BROWSE, M_GALLERY, C_GAL_BROWSE },
+    { 2, NULL, "", A_GAL_VIEW, M_GALLERY, C_GAL_VIEW },
+    { 2, N_("Sort By..."), "", A_SORT_MENU, M_GALLERY, 0 },
+    { 5, N_("Information Panel"), "F4", A_INFO_PANEL, M_INFO, C_INFO_PANEL },
+    { 2, N_("Presentation"), "Ctrl+Shift+P", A_PRESENTATION, 0, 0 },
+    { 2, N_("Color Mode..."), "", A_COLOR_MENU, 0, C_INVERT },
+    { 2, N_("Change Colors"), "", A_CHANGE_COLORS, 0, C_INVERT },
+    { 2, N_("Overview Columns..."), "", A_COLUMNS_MENU, 0, 0 },
+    { 2, N_("Use Right to Left Reading Direction"), "", A_RTL, 0, C_RTL },
+};
+
 static int menu_items(int m, struct item *it)
 {
-    int n = 0, reflowed = doc.open && (doc.flags & VIEW_REFLOWABLE);
-#define ITEM(label, keys, action, checked) (it[n++] = (struct item){ label, keys, action, checked })
-    if (m == 0) {
-        ITEM(_("Open..."), "Ctrl+O", A_OPEN, 0);
-        ITEM(_("Open Recent..."), "", A_RECENT, 0);
-        ITEM(_("Properties"), "Alt+Return", A_PROPERTIES, 0);
-        ITEM(_("Embedded Files..."), "", A_EMBEDDED, 0);
-        ITEM(_("Export As Plain Text..."), "", A_EXPORT, 0);
-        ITEM(_("Quit"), "Ctrl+Q", A_QUIT, 0);
-        ITEM(_("Reload"), "F5", A_RELOAD, 0);
-        ITEM(_("Open Containing Folder"), "", A_CONTAINING, 0);
-        ITEM(_("Close Tab"), "Ctrl+W", A_CLOSE_TAB, 0);
-        ITEM(_("Undo Close Tab"), "Ctrl+Shift+T", A_REOPEN_TAB, 0);
-    } else if (m == 1) {
-        if (pdf_on()) { /* Okular's Edit menu begins with them */
-            ITEM(_("Undo"), "Ctrl+Z", A_UNDO, 0);
-            ITEM(_("Redo"), "Ctrl+Shift+Z", A_REDO, 0);
-        }
-        ITEM(_("Copy"), "Ctrl+C", A_COPY, 0);
-        ITEM(_("Find..."), "Ctrl+F", A_FIND, 0);
-        ITEM(_("Find Next"), "F3", A_FIND_NEXT, 0);
-        ITEM(_("Find Previous"), "Shift+F3", A_FIND_PREV, 0);
-    } else if (m == 2) {
-        ITEM(_("Zoom In"), "Ctrl++", A_ZOOM_IN, 0);
-        ITEM(_("Zoom Out"), "Ctrl+-", A_ZOOM_OUT, 0);
-        ITEM(_("Zoom to 100%"), "Ctrl+0", A_ZOOM_100, 0);
-        ITEM(_("Fit Width"), "", A_FIT_WIDTH, v.mode == VL_FIT_WIDTH);
-        ITEM(_("Fit Page"), "", A_FIT_PAGE, v.mode == VL_FIT_PAGE);
-        ITEM(_("Single Page"), "", A_SINGLE, v.facing == VL_SINGLE);
-        ITEM(_("Facing Pages"), "", A_FACING, v.facing == VL_FACING);
-        ITEM(_("Rotate Right"), "", A_ROTATE_RIGHT, 0);
-        ITEM(_("Rotate Left"), "", A_ROTATE_LEFT, 0);
-        ITEM(_("Original Orientation"), "", A_ROTATE_NONE, v.rotate == 0);
-        ITEM(_("Invert Colors"), "", A_INVERT, settings.invert);
-        if (reflowed) {
-            ITEM(_("Larger Text"), ">", A_FONT_UP, 0);
-            ITEM(_("Smaller Text"), "<", A_FONT_DOWN, 0);
-        }
-        ITEM(_("Trim Margins"), "", A_TRIM_MARGINS, settings.trim_margins);
-        ITEM(_("Trim To Selection"), "", A_TRIM_SELECTION, trim.selection);
-        ITEM(_("Auto Fit"), "", A_FIT_AUTO, v.mode == VL_FIT_AUTO);
-        ITEM(_("Facing Pages (Center First Page)"), "", A_FIRST_CENTERED, v.facing == VL_FIRST_CENTERED);
-        ITEM(_("Overview"), "", A_OVERVIEW, v.facing == VL_OVERVIEW);
-        ITEM(_("Continuous"), "", A_CONTINUOUS, !settings.paged);
-    } else if (m == 3) {
-        ITEM(_("Previous Page"), "", A_PREV_PAGE, 0);
-        ITEM(_("Next Page"), "", A_NEXT_PAGE, 0);
-        ITEM(_("Beginning of the document"), "Ctrl+Home", A_FIRST, 0);
-        ITEM(_("End of the document"), "Ctrl+End", A_LAST, 0);
-        ITEM(_("Back"), "Alt+Left", A_BACK, 0);
-        ITEM(_("Forward"), "Alt+Right", A_FORWARD, 0);
-        ITEM(_("Go to Page..."), "Ctrl+G", A_GOTO, 0);
-        ITEM(_("Add/Remove Bookmark"), "Ctrl+B", A_BOOKMARK, doc.open && doc.bookmark[current_page()] != NULL);
-        ITEM(_("Previous Bookmark"), "", A_BOOKMARK_PREV, 0);
-        ITEM(_("Next Bookmark"), "", A_BOOKMARK_NEXT, 0);
-        ITEM(_("Rename Bookmark..."), "", A_BOOKMARK_RENAME, 0);
-    } else if (m == 4) {
-        ITEM(_("Browse"), "Ctrl+1", A_BROWSE, settings.tool == TOOL_BROWSE);
-        ITEM(_("Zoom"), "Ctrl+2", A_ZOOM_TOOL, settings.tool == TOOL_ZOOM);
-        ITEM(_("Area Selection"), "Ctrl+3", A_AREA_TOOL, settings.tool == TOOL_AREA);
-        ITEM(_("Text Selection"), "Ctrl+4", A_TEXT_SELECT, settings.tool == TOOL_TEXT);
-        ITEM(_("Table Selection"), "Ctrl+5", A_TABLE_TOOL, settings.tool == TOOL_TABLE);
-        ITEM(_("Magnifier"), "Ctrl+6", A_MAGNIFIER, settings.tool == TOOL_MAGNIFIER);
-    } else if (m == 5) {
-        ITEM(_("Show Sidebar"), "F7", A_SIDEBAR, settings.sidebar);
+    unsigned available = (pdf_on() ? M_PDF | ((pdf.flags & VIEW_PDF_HAS_FORMS) ? M_FORMS : 0) : 0) |
+        (doc.open && (doc.flags & VIEW_REFLOWABLE) ? M_REFLOW : 0) |
+        (gal_able() ? M_GALLERY : 0) | (gal_info_able() ? M_INFO : 0);
+    const unsigned char checked[C_COUNT] = {
+        [C_FIT_WIDTH] = !!(v.mode == VL_FIT_WIDTH),
+        [C_FIT_PAGE] = !!(v.mode == VL_FIT_PAGE),
+        [C_SINGLE] = !!(v.facing == VL_SINGLE),
+        [C_FACING] = !!(v.facing == VL_FACING),
+        [C_ROTATE_NONE] = !!(v.rotate == 0),
+        [C_INVERT] = !!(settings.invert),
+        [C_TRIM_MARGINS] = !!(settings.trim_margins),
+        [C_TRIM_SELECTION] = !!(trim.selection),
+        [C_FIT_AUTO] = !!(v.mode == VL_FIT_AUTO),
+        [C_FIRST_CENTERED] = !!(v.facing == VL_FIRST_CENTERED),
+        [C_OVERVIEW] = !!(v.facing == VL_OVERVIEW),
+        [C_CONTINUOUS] = !!(!settings.paged),
+        [C_BOOKMARK] = doc.open && doc.bookmark && doc.bookmark[current_page()] != NULL,
+        [C_BROWSE] = !!(settings.tool == TOOL_BROWSE),
+        [C_ZOOM_TOOL] = !!(settings.tool == TOOL_ZOOM),
+        [C_AREA_TOOL] = !!(settings.tool == TOOL_AREA),
+        [C_TEXT_SELECT] = !!(settings.tool == TOOL_TEXT),
+        [C_TABLE_TOOL] = !!(settings.tool == TOOL_TABLE),
+        [C_MAGNIFIER] = !!(settings.tool == TOOL_MAGNIFIER),
+        [C_SIDEBAR] = !!(settings.sidebar),
+        [C_SHOW_FORMS] = !!(pdf.forms),
+        [C_ANNOTATE] = !!(pdf.toolbar),
+        [C_GAL_BROWSE] = !!(gal.on),
+        [C_GAL_VIEW] = !!(!gal.on),
+        [C_INFO_PANEL] = !!(settings.sidebar && ui.tab == TAB_INFO),
+        [C_RTL] = !!(settings.rtl),
+    };
+    int n = 0;
+    for (size_t i = 0; i < sizeof menu_entries / sizeof menu_entries[0] && n < MENU_ITEMS; i++) {
+        const struct menu_entry *e = &menu_entries[i];
+        if (e->menu != m || (e->needs && !(available & e->needs))) continue;
+        const char *label = e->label ? _(e->label) : C_("mode", "View");
+        it[n++] = (struct item){ label, e->keys, e->action, checked[e->check] };
     }
-    pdf_menu_items(m, it, &n);
-    if (m == 2 && gal_able()) {
-        /* Gwenview's modes and View > Sort By. */
-        ITEM(_("Browse"), "Esc", A_GAL_BROWSE, gal.on);
-        ITEM(C_("mode", "View"), "", A_GAL_VIEW, !gal.on);
-        ITEM(_("Sort By..."), "", A_SORT_MENU, 0);
-    }
-    if (m == 5 && gal_info_able()) ITEM(_("Information Panel"), "F4", A_INFO_PANEL, settings.sidebar && ui.tab == TAB_INFO);
-    if (m == 2) {
-        ITEM(_("Presentation"), "Ctrl+Shift+P", A_PRESENTATION, 0);
-        ITEM(_("Color Mode..."), "", A_COLOR_MENU, settings.invert);
-        ITEM(_("Change Colors"), "", A_CHANGE_COLORS, settings.invert);
-        ITEM(_("Overview Columns..."), "", A_COLUMNS_MENU, 0);
-        ITEM(_("Use Right to Left Reading Direction"), "", A_RTL, settings.rtl);
-    }
-#undef ITEM
     return n;
 }
 
 /* A menu of items at (col, row), chosen with the keys or the pointer. */
-#define MENU_ITEMS 40
 static int run_menu(int col, int row, const struct item *it, int n)
 {
     char lines[MENU_ITEMS][160], pad[128];
@@ -3888,20 +4148,11 @@ static int menu_pick(int col, int row, const char *const *labels, int n, unsigne
     return run_menu(col, row, it, n) - 1;
 }
 
-/* A list's keys: the selection moves by one, a page, or to either end, and
- * stays within 0..n-1. 1 if key was one of them (else *sel is untouched). */
-static int list_move(int key, int *sel, int n, int page)
-{
-    struct ui_list rows = { .count = n, .selected = *sel, .page_rows = page };
-    if (!ui_list_step(&rows, &(struct ui_input){ .key = key })) return 0;
-    *sel = n > 0 ? rows.selected : 0;
-    return 1;
-}
-
 static int menu_col(int m)
 {
     int col = gal.on ? 1 : ui_cells(settings.sidebar ? _("Hide Sidebar") : _("Show Sidebar")) + 3;
-    for (int k = 0; k < m; k++) col += ui_cells(menu_name(k)) + 2;
+    if (m && !menu_labels[0]) draw();
+    for (int k = 0; k < m; k++) col += ui_cells(menu_labels[k]) + 2;
     return col;
 }
 
@@ -3910,18 +4161,6 @@ static void open_menu(int m)
     struct item it[MENU_ITEMS];
     do_action(run_menu(menu_col(m), 2, it, menu_items(m, it)));
 }
-
-/* Each tab's own find bar, history and text selection (each Okular tab is
- * a part of its own): kept while another tab is shown. */
-struct tab_keep {
-    struct line find_in;
-    char find_active[256];
-    int find_bar, cur_page, cur_hit;
-    struct pos at[HISTORY];
-    int hist_n, hist_i;
-    struct sel_part *part;
-    int npart;
-};
 
 static void keep_free(struct tab_keep *k) { if (k) { sel_free(k->part, k->npart); free(k); } }
 
@@ -3955,22 +4194,6 @@ static void keep_find(void)
     if (ui.focus == FOCUS_FIND && !find.bar) ui.focus = FOCUS_DOC;
 }
 
-/* The tab's document has opened: its history and selection back. */
-static void keep_restore(void)
-{
-    struct tab_keep *k = tabs.n ? tabs.keep[tabs.current] : NULL;
-    if (!k) return;
-    snprintf(find.active, sizeof find.active, "%s", k->find_active);
-    find.cur_page = k->find_active[0] && k->cur_page < doc.pages ? k->cur_page : -1;
-    find.cur_hit = find.cur_page >= 0 ? k->cur_hit : -1;
-    if (k->hist_n > 0) { memcpy(hist.at, k->at, sizeof hist.at); hist.n = k->hist_n; hist.i = k->hist_i; }
-    int ok = 1;
-    for (int i = 0; i < k->npart; i++) ok &= k->part[i].page < doc.pages;
-    if (ok && k->npart) { sel.part = k->part; sel.npart = k->npart; sel.active = 1; k->part = NULL; k->npart = 0; }
-    keep_free(k);
-    tabs.keep[tabs.current] = NULL;
-}
-
 /* A document opened from the file chooser or Open Recent: its tab if it has
  * one (Okular's SwitchToTabIfOpen), else a new tab. */
 static void open_in_tab(const char *path)
@@ -3980,7 +4203,7 @@ static void open_in_tab(const char *path)
         tabs.current = i; keep_find(); stop_renderer(); open_document(path);
         return;
     }
-    if (tabs.n == TABS_MAX) { toast(1, _("Close a document tab before opening another.")); return; }
+    if (tabs.n == TABS_MAX) { toast(1, "%s", _("Close a document tab before opening another.")); return; }
     char *name = strdup(path);
     if (!name) return;
     keep_save();
@@ -3992,20 +4215,22 @@ static void pick_document(void)
 {
     char dir[PATH_MAX], keep[NAME_MAX + 1] = "", path[PATH_MAX];
     if (doc.path[0]) {
-        snprintf(dir, sizeof dir, "%s", doc.path);
-        char *slash = strrchr(dir, '/');
-        snprintf(keep, sizeof keep, "%s", slash ? slash + 1 : "");
-        if (slash && slash != dir) *slash = '\0';
+        if (base_path_parent(doc.path, dir, sizeof dir) < 0) base_copy_z(dir, sizeof dir, "/");
+        base_copy_z(keep, sizeof keep, basename(doc.path));
     } else {
-        struct passwd *pw = getpwuid(VIEW_USER);
-        snprintf(dir, sizeof dir, "%s", pw && pw->pw_dir ? pw->pw_dir : "/");
+        struct base_user user;
+        base_copy_z(dir, sizeof dir, base_user(VIEW_USER, &user) == 0 && user.home[0] ? user.home : "/");
     }
     int ok = files_pick(dir, keep, "", _("Choose a document to open."), path, sizeof path);
     refresh();
     if (ok) open_in_tab(path);
-    else picker_closed();
+    else if (files_close_asked()) {
+        do_action(A_QUIT);
+        if (!ui.quit) key_close_kept();
+    }
 }
 
+static int pdf_guard(int action, int arg);
 static void tab_switch(int index)
 {
     if (index < 0 || index >= tabs.n || index == tabs.current || pdf_guard(A_TAB_SWITCH, index)) return;
@@ -4034,7 +4259,6 @@ static void tab_close(void)
 }
 
 /* Presentation (Okular's View > Presentation, Ctrl+Shift+P; part/presentationwidget.cpp). */
-#define HIT_PRES 1500         /* + 0 previous, 1 the page, 2 next, 3 play, 4 exit */
 #define PRES_ADVANCE 5        /* okular_core.kcfg SlidesAdvanceTime */
 
 static int pres_side(void) { return (int)(W / 16.0); }
@@ -4071,21 +4295,6 @@ static void pres_exit(void)
     refresh();
 }
 
-static int pres_background(struct job *j)
-{
-    struct preview p = preview_spec(J_SLIDE, 0);
-    for (int k = 0; k < 3; k++) {
-        int i = pres.page + (k == 2 ? -1 : k);
-        if (i < 0 || i >= doc.pages) continue;
-        struct page *pg = &doc.page[i];
-        if (!pg->known) { if (!pg->asked) { *j = page_job(i); return 1; } continue; }
-        p.current = k == 0;
-        if (preview_job(j, &p, i)) return 1;
-        if (k == 0 && !pg->links) { *j = job_at(J_LINKS, VIEW_LINKS, i); pg->links = 1; return 1; }
-    }
-    return 0;
-}
-
 /* The link under (X, Y) on the page shown: its index, or -1. */
 static int pres_link_at(int X, int Y)
 {
@@ -4105,95 +4314,6 @@ static int pres_in_overlay(int X, int Y)
 }
 
 /* overlayClick: the page at the angle of the click round the circle. */
-static void pres_overlay_click(int X, int Y)
-{
-    int side = pres_side(), y0 = screen_window_top() + 4;
-    int x = X - (W - side - 4) - side / 2, y = side / 2 - (Y - y0);
-    if (!x && !y) return;
-    double angle = 0.5 + 0.5 * atan2(-x, -y) / M_PI;
-    pres_go((int)(angle * (doc.pages - 1) + 0.5));
-}
-
-static void draw_presentation(void)
-{
-    screen_fill_px(0, 0, W, H, 0); /* SlidesBackgroundColor: black */
-    if (pres.black) return;
-    struct preview p = preview_spec(J_SLIDE, 1);
-    novl = 0;
-    preview_draw(&p, pres_item(&p, pres.page), pres.page, (struct pixel_rect){ 0, 0, W, H });
-    /* generateOverlay: a ring of the pages, those up to this one lit, and its number. */
-    int side = pres_side(), x0 = W - side - 4, y0 = screen_window_top() + 4;
-    if (base_monotonic() < pres.overlay_until && side >= 8) {
-        uint32_t *px = scratch;
-        double r = side / 2.0, inner = r / 2;
-        for (int y = 0; y < side; y++) {
-            for (int x = 0; x < side; x++) {
-                double dx = x + .5 - r, dy = y + .5 - r, d = sqrt(dx * dx + dy * dy);
-                uint32_t c = 0;
-                if (d <= r - 1 && d > inner) {
-                    double a = atan2(dx, -dy) / (2 * M_PI); /* clockwise from the top */
-                    if (a < 0) a += 1;
-                    c = a < (pres.page + 1) / (double)doc.pages ? SELECTED : theme_rgb(THEME_INACTIVE, 0x404850);
-                }
-                px[(size_t)y * (size_t)side + (size_t)x] = c;
-            }
-        }
-        screen_blit(x0, y0, side, side, px, side);
-        char num[16];
-        snprintf(num, sizeof num, "%d", pres.page + 1);
-        int col = (x0 + side / 2) / cw - (int)strlen(num) / 2, row = (y0 + side / 2 - top) / ch;
-        if (row >= 0 && row < nrows) screen_text(col, row, num, FG, 0);
-    }
-    if (pres.bar) {
-        char page[32], of[32], total[48];
-        int y_top = screen_window_top(), row = y_top ? 1 : 0;
-        screen_fill_px(0, y_top, W, y_top ? ch : top + ch, BG);
-        int col = ui_button(0, row, _("Previous Page"), HIT_PRES + 0);
-        snprintf(page, sizeof page, " %d ", pres.page + 1);
-        screen_text(col, row, page, ON_ACCENT, ACCENT);
-        ui_hit(col, row, (int)strlen(page), 1, HIT_PRES + 1);
-        col += (int)strlen(page);
-        /* TRANSLATORS: follows the current page number in the presentation bar; %d is the total page count. */
-        snprintf(of, sizeof of, " %s", _("of %d"));
-        snprintf(total, sizeof total, of, doc.pages);
-        screen_text(col, row, total, FG, BG);
-        col += ui_cells(total) + 1;
-        col = ui_button(col, row, _("Next Page"), HIT_PRES + 2);
-        col = ui_button(col + 1, row, pres.playing ? _("Pause") : _("Play"), HIT_PRES + 3);
-        const char *exit_ = _("Exit Presentation Mode");
-        ui_button(ncols - ui_cells(exit_) - 3, row, exit_, HIT_PRES + 4);
-    }
-}
-
-static void pres_key(int key, int mods)
-{
-    int act = key_action(key, mods);
-    if (act == ACT_QUIT) {
-        do_action(A_QUIT);
-        return;
-    }
-    if (act == ACT_CANCEL) { /* the bar, else back to the document */
-        if (pres.bar) { pres.bar = 0; ui.dirty = 1; }
-        else pres_exit();
-        return;
-    }
-    /* The actions it has (setupActions): back and forward, and Ctrl+Home
-     * and Ctrl+End (first_page, last_page) as Home and End. */
-    if (act == ACT_BACK || act == ACT_FORWARD) {
-        hist_move(act == ACT_BACK ? -1 : 1);
-        pres_go(current_page());
-        return;
-    }
-    if ((mods & (KEYS_CTRL | KEYS_ALT)) && !(mods == KEYS_CTRL && (key == K_BOL || key == K_EOL))) return;
-    switch (key) {
-    case K_LEFT: case '\b': case K_PGUP: case K_UP: pres_go(pres.page - 1); break;
-    case K_RIGHT: case ' ': case K_PGDN: case K_DOWN: pres_go(pres.page + 1); break;
-    case K_BOL: pres_go(0); break;
-    case K_EOL: pres_go(doc.pages - 1); break;
-    case 'b': case 'B': pres.black = !pres.black; ui.dirty = 1; break; /* switch_blackscreen_mode */
-    }
-}
-
 static void pres_pointer(const struct pointer_event *e)
 {
     int y_top = screen_window_top();
@@ -4206,7 +4326,7 @@ static void pres_pointer(const struct pointer_event *e)
     if (!e->button) {
         if (pres.bar && e->y > y_top + ch + 1) { pres.bar = 0; ui.dirty = 1; }
         else if (!pres.bar && e->y >= y_top && e->y <= y_top + 1) { pres.bar = 1; ui.dirty = 1; }
-        else if ((e->buttons & 1) && pres_in_overlay(e->x, e->y)) pres_overlay_click(e->x, e->y);
+        else if ((e->buttons & 1) && pres_in_overlay(e->x, e->y)) goto ring;
         return;
     }
     if (e->pressed) {
@@ -4219,7 +4339,7 @@ static void pres_pointer(const struct pointer_event *e)
                 char q[64];
                 /* TRANSLATORS: %d is the total page count. */
                 snprintf(q, sizeof q, _("Go to page (1 to %d):"), doc.pages);
-                prompt_open(P_GOTO, q, "", 0);
+                prompt_open(P_GOTO, q, "", NULL);
             } else if (id == HIT_PRES + 2) pres_go(pres.page + 1);
             else if (id == HIT_PRES + 3) {
                 pres.playing = !pres.playing;
@@ -4230,7 +4350,7 @@ static void pres_pointer(const struct pointer_event *e)
         }
         if (e->button == BTN_LEFT) {
             if ((pres.press_link = pres_link_at(e->x, e->y)) >= 0) return;
-            if (pres_in_overlay(e->x, e->y)) { pres_overlay_click(e->x, e->y); return; }
+            if (pres_in_overlay(e->x, e->y)) goto ring;
             pres.press = 1;
         } else if (e->button == BTN_RIGHT) {
             pres.press = -1;
@@ -4251,15 +4371,18 @@ static void pres_pointer(const struct pointer_event *e)
         pres_go(pres.page + pres.press);
         pres.press = 0;
     }
+    return;
+ring: {
+        int side = pres_side(), y0 = screen_window_top() + 4;
+        int x = e->x - (W - side - 4) - side / 2, y = side / 2 - (e->y - y0);
+        if (!x && !y) return;
+        double angle = 0.5 + 0.5 * atan2(-x, -y) / M_PI;
+        pres_go((int)(angle * (doc.pages - 1) + 0.5));
+    }
 }
 
 /* A menu of the View menu's at its place (for its submenus): the index
  * chosen, or -1. */
-static int submenu(const char *const *labels, int n, unsigned checked)
-{
-    return menu_pick(menu_col(2) + 4, 3, labels, n, checked);
-}
-
 /* Okular's ColorModeMenu::slotColorModeActionTriggered: Normal Colors turns
  * Change Colors off; the checked mode again toggles it; another mode is
  * chosen and turns it on. A new paper colour draws the pages again. */
@@ -4285,20 +4408,50 @@ static const char *const color_modes[CM_COUNT] = {
 
 static char *table_text(void);
 
+static void edit_selected(int what);
+static void delete_selected(void);
+static void pdf_relayout(void);
+static int annot_editable(const struct view_annot *a);
+static struct job pdf_edit(int op, int page, int object, int gen, int tool,
+                           const struct view_rect *box, unsigned mask, uint32_t rgb,
+                           float opacity, float width, const char *icon);
+static void pdf_annot_properties(int col, int row);
+static void pdf_toolbar_setting(int col, int row, int slot);
+
 static void do_action(int a)
 {
-    /* The actions that need no document open, and those Browse mode has (a
-     * byte each: every action is below 256). */
-    static const unsigned char no_doc[] = { A_OPEN, A_QUIT, A_INVERT, A_SIDEBAR, A_COLOR_MENU, A_CHANGE_COLORS, A_RTL,
-        A_COLUMNS_MENU, A_RECENT, A_ZOOM_TOOL, A_AREA_TOOL, A_TABLE_TOOL, A_MAGNIFIER, A_BROWSE, A_TEXT_SELECT, A_FIND,
-        A_REOPEN_TAB, A_CLOSE_TAB, A_NEXT_TAB, A_PREV_TAB, A_GAL_BROWSE, A_GAL_VIEW, A_SORT_MENU, A_RELOAD };
-    static const unsigned char browse[] = { A_OPEN, A_RECENT, A_CONTAINING, A_CLOSE_TAB, A_NEXT_TAB, A_PREV_TAB,
-        A_REOPEN_TAB, A_RELOAD, A_QUIT, A_PROPERTIES, A_GAL_BROWSE, A_GAL_VIEW, A_SORT_MENU, A_INVERT, A_COLOR_MENU,
-        A_CHANGE_COLORS, A_SIDEBAR };
-    _Static_assert(A_INFO_PANEL < 256, "actions fit a byte");
-    if (a != A_NONE && !memchr(no_doc, a, sizeof no_doc) && !doc.open) return;
-    /* Browse mode has none of the page view's actions. */
-    if (gal.on && !memchr(browse, a, sizeof browse)) return;
+    if ((a == A_SAVE || a == A_SAVE_AS) && !pdf_on()) { toast(0, "%s", _("Only a PDF's changes can be saved.")); return; }
+    enum { WITHOUT_DOC = 1, IN_BROWSE = 2 };
+    static const unsigned char action_flags[A_COUNT] = {
+        [A_OPEN] = WITHOUT_DOC | IN_BROWSE,
+        [A_QUIT] = WITHOUT_DOC | IN_BROWSE,
+        [A_INVERT] = WITHOUT_DOC | IN_BROWSE,
+        [A_SIDEBAR] = WITHOUT_DOC | IN_BROWSE,
+        [A_COLOR_MENU] = WITHOUT_DOC | IN_BROWSE,
+        [A_CHANGE_COLORS] = WITHOUT_DOC | IN_BROWSE,
+        [A_RECENT] = WITHOUT_DOC | IN_BROWSE,
+        [A_REOPEN_TAB] = WITHOUT_DOC | IN_BROWSE,
+        [A_CLOSE_TAB] = WITHOUT_DOC | IN_BROWSE,
+        [A_NEXT_TAB] = WITHOUT_DOC | IN_BROWSE,
+        [A_PREV_TAB] = WITHOUT_DOC | IN_BROWSE,
+        [A_GAL_BROWSE] = WITHOUT_DOC | IN_BROWSE,
+        [A_GAL_VIEW] = WITHOUT_DOC | IN_BROWSE,
+        [A_SORT_MENU] = WITHOUT_DOC | IN_BROWSE,
+        [A_RELOAD] = WITHOUT_DOC | IN_BROWSE,
+        [A_RTL] = WITHOUT_DOC,
+        [A_COLUMNS_MENU] = WITHOUT_DOC,
+        [A_ZOOM_TOOL] = WITHOUT_DOC,
+        [A_AREA_TOOL] = WITHOUT_DOC,
+        [A_TABLE_TOOL] = WITHOUT_DOC,
+        [A_MAGNIFIER] = WITHOUT_DOC,
+        [A_BROWSE] = WITHOUT_DOC,
+        [A_TEXT_SELECT] = WITHOUT_DOC,
+        [A_FIND] = WITHOUT_DOC,
+        [A_CONTAINING] = IN_BROWSE,
+        [A_PROPERTIES] = IN_BROWSE,
+    };
+    if (a <= A_NONE || a >= A_COUNT || (!doc.open && !(action_flags[a] & WITHOUT_DOC)) ||
+        (gal.on && !(action_flags[a] & IN_BROWSE))) return;
     /* What closes the document asks first about its unsaved changes (Okular's queryClose). */
     if ((a == A_QUIT || a == A_RELOAD || a == A_OPEN || a == A_CLOSE_TAB || a == A_REOPEN_TAB) && pdf_guard(a, -1)) return;
     switch (a) {
@@ -4308,20 +4461,23 @@ static void do_action(int a)
         const char *labels[RECENT_MAX + 1];
         for (int k = 0; k < recent.n; k++) {
             char dir[PATH_MAX] = "/", name[80];
-            path_split(recent.path[k], dir, sizeof dir, NULL, 0);
-            fit(name, sizeof name, base_name(recent.path[k]), 40);
+            base_path_parent(recent.path[k], dir, sizeof dir);
+            fit(name, sizeof name, basename(recent.path[k]), 40);
             snprintf(label[k], sizeof label[k], "%s  [%.60s]", name, dir);
             labels[k] = label[k];
         }
         labels[recent.n] = _("Clear List");
         int k = menu_pick(menu_col(0) + 4, 3, labels, recent.n + 1, 0);
-        if (k == recent.n) { recent_clear(); changed(); }
+        if (k == recent.n) {
+            while (recent.n) free(recent.path[--recent.n]);
+            changed();
+        }
         else if (k >= 0) { char path[PATH_MAX]; snprintf(path, sizeof path, "%s", recent.path[k]); open_in_tab(path); }
         break;
     }
     case A_CONTAINING: {
         char dir[PATH_MAX] = "/";
-        path_split(doc.path, dir, sizeof dir, NULL, 0);
+        base_path_parent(doc.path, dir, sizeof dir);
         /* TRANSLATORS: %.200s is the folder path. */
         if (open_in_home(NULL, dir) < 0) toast(1, _("Cannot open %.200s."), dir);
         /* TRANSLATORS: %.200s is the folder path. */
@@ -4368,7 +4524,7 @@ static void do_action(int a)
     }
     case A_BOOKMARK_RENAME:
         if (doc.bookmark[current_page()]) {
-            prompt_open(P_BOOKMARK, _("Bookmark name:"), doc.bookmark[current_page()], 0);
+            prompt_open(P_BOOKMARK, _("Bookmark name:"), doc.bookmark[current_page()], NULL);
             prompt.then = current_page();
         }
         break;
@@ -4386,7 +4542,7 @@ static void do_action(int a)
     }
     case A_EMBEDDED:
         if (!(doc.flags & VIEW_HAS_EMBEDDED)) {
-            toast(0, _("This document has no embedded files."));
+            toast(0, "%s", _("This document has no embedded files."));
         } else {
             struct job j = new_job(J_EMBEDDED, VIEW_EMBEDDED);
             push_job(&j, 0);
@@ -4428,7 +4584,8 @@ static void do_action(int a)
     case A_ROTATE_NONE: v.rotate = 0; relayout_middle(); break;
     case A_PRESENTATION:
         memset(&pres, 0, sizeof pres);
-        sb.drag.active = sb.hover = 0;
+        if (ptr.drag == D_SCROLL) drag_set(ptr.saved_drag, 0);
+        sb.hover = 0;
         pres.on = 1; pres.page = current_page(); pres.overlay_until = base_monotonic() + 2.5; pres.press_link = -1;
         geometry();
         cursor_shape(CURSOR_ARROW);
@@ -4439,26 +4596,25 @@ static void do_action(int a)
         const char *labels[CM_COUNT + 2] = { _("Normal Colors") };
         for (int k = 0; k < CM_COUNT; k++) labels[k + 1] = _(color_modes[k]);
         labels[CM_COUNT + 1] = _("Configure Color Modes...");
-        int k = submenu(labels, CM_COUNT + 2, settings.invert ? 2u << settings.render_mode : 1u);
+        int k = menu_pick(menu_col(2) + 4, 3, labels, CM_COUNT + 2, settings.invert ? 2u << settings.render_mode : 1u);
         if (k == 0) color_mode(-1);
         else if (k > 0 && k <= CM_COUNT) color_mode(k - 1);
         else if (k == CM_COUNT + 1) {
-            char label[5][64], value[16];
-            const char *const cfg_labels[5] = { label[0], label[1], label[2], label[3], label[4] };
-            static const char *const q[] = {
-                N_("Paper color (#RRGGBB):"), N_("Dark color (#RRGGBB):"), N_("Light color (#RRGGBB):"),
-                N_("Threshold (2 to 253):"), N_("Contrast (2 to 6):"),
-            };
-            snprintf(label[0], sizeof label[0], _("Paper Color: #%06X"), settings.paper);
-            snprintf(label[1], sizeof label[1], _("Dark Color: #%06X"), settings.recolor_fg);
-            snprintf(label[2], sizeof label[2], _("Light Color: #%06X"), settings.recolor_bg);
-            snprintf(label[3], sizeof label[3], _("Threshold: %d"), settings.bw_threshold);
-            snprintf(label[4], sizeof label[4], _("Contrast: %d"), settings.bw_contrast);
-            int c = submenu(cfg_labels, 5, 0) + 1;
-            if (c >= 1) {
-                if (c <= 3) snprintf(value, sizeof value, "#%06X", c == 1 ? settings.paper : c == 2 ? settings.recolor_fg : settings.recolor_bg);
-                else snprintf(value, sizeof value, "%d", c == 4 ? settings.bw_threshold : settings.bw_contrast);
-                prompt_open(P_COLOR, _(q[c - 1]), value, 0);
+            enum { N = sizeof color_settings / sizeof color_settings[0] };
+            char label[N][64], value[16];
+            const char *labels[N];
+            for (int c = 0; c < N; c++) {
+                const struct color_setting *cfg = &color_settings[c];
+                if (cfg->rgb) snprintf(label[c], sizeof label[c], _(cfg->label), *cfg->rgb);
+                else snprintf(label[c], sizeof label[c], _(cfg->label), *cfg->number);
+                labels[c] = label[c];
+            }
+            int c = menu_pick(menu_col(2) + 4, 3, labels, N, 0);
+            if (c >= 0) {
+                const struct color_setting *cfg = &color_settings[c];
+                if (cfg->rgb) snprintf(value, sizeof value, "#%06X", *cfg->rgb);
+                else snprintf(value, sizeof value, "%d", *cfg->number);
+                prompt_open(P_COLOR, _(cfg->question), value, NULL);
                 prompt.then = c;
             }
         }
@@ -4473,7 +4629,7 @@ static void do_action(int a)
         break;
     case A_COLUMNS_MENU: {
         static const char *const names[8] = { "1", "2", "3", "4", "5", "6", "7", "8" };
-        int k = submenu(names, 8, 1u << (settings.columns - 1));
+        int k = menu_pick(menu_col(2) + 4, 3, names, 8, 1u << (settings.columns - 1));
         if (k >= 0) {
             settings.columns = k + 1;
             v.current = current_page();
@@ -4503,7 +4659,7 @@ static void do_action(int a)
         char q[64];
         /* TRANSLATORS: %d is the total page count. */
         snprintf(q, sizeof q, _("Go to page (1 to %d):"), doc.pages);
-        prompt_open(P_GOTO, q, "", 0);
+        prompt_open(P_GOTO, q, "", NULL);
         break;
     }
     case A_BROWSE: tool_set(TOOL_BROWSE); break;
@@ -4516,16 +4672,63 @@ static void do_action(int a)
     case A_AREA_COPY_FLAT:
     case A_AREA_SEARCH:
     case A_AREA_IMAGE_COPY:
-    case A_AREA_IMAGE_SAVE: area_action(a); break;
+    case A_AREA_IMAGE_SAVE: {
+        if (a == A_AREA_COPY || a == A_AREA_COPY_FLAT) {
+            if (!words.text) return;
+            if (a == A_AREA_COPY_FLAT) {
+                /* Okular::removeLineBreaks: hyphen joins word, single line break -> space. */
+                char *s = words.text;
+                size_t n = 0;
+                for (size_t i = 0; s[i];) {
+                    if (s[i] == '-' && s[i + 1] == '\n') { i += 2; while (s[i] == ' ' || s[i] == '\t') i++; continue; }
+                    if (s[i] == '\n' && (i == 0 || s[i - 1] != '\n') && s[i + 1] != '\n') {
+                        s[n++] = ' '; i++; while (s[i] == ' ' || s[i] == '\t') i++; continue;
+                    }
+                    if ((s[i] == ' ' || s[i] == '\t') && n && s[n - 1] == ' ') { i++; continue; }
+                    s[n++] = s[i++];
+                }
+                while (n && (s[n - 1] == ' ' || s[n - 1] == '\n')) n--;
+                s[n] = '\0';
+                size_t lead = strspn(s, " \n");
+                memmove(s, s + lead, n - lead + 1);
+            }
+            copy_both(words.text);
+        } else if (a == A_AREA_SEARCH) {
+            if (!words.text) return;
+            for (char *c = words.text; *c; c++) if (*c == '\n') *c = ' ';
+            find_bar(1);
+            ui_edit_reset(&find.in.edit, words.text);
+            find_go(1);
+        } else if (a == A_AREA_IMAGE_COPY) {
+            /* LOCachy's clipboard (base/clipboard.c) carries text only. */
+            /* TRANSLATORS: the two %d values are the image width and height in pixels. */
+            toast(1, _("The clipboard takes text only: the image [%d x %d] was not copied."), words.x1 - words.x0, words.y1 - words.y0);
+        } else if (a == A_AREA_IMAGE_SAVE) {
+            int X0 = ax - v.sx + words.x0, Y0 = ay - v.sy + words.y0, X1 = ax - v.sx + words.x1, Y1 = ay - v.sy + words.y1;
+            if (!clip_area(&X0, &Y0, &X1, &Y1)) return;
+            free(capture.px);
+            capture.px = malloc(sizeof *capture.px * (size_t)(X1 - X0) * (size_t)(Y1 - Y0));
+            if (!capture.px) return;
+            capture.x0 = X0; capture.y0 = Y0; capture.w = X1 - X0; capture.h = Y1 - Y0;
+            /* Export padding outside pages is independent of the desktop color. */
+            for (size_t k = 0; k < (size_t)capture.w * (size_t)capture.h; k++) capture.px[k] = 0x2E3238;
+            capture.on = 1; draw(); capture.on = 0;
+            /* TRANSLATORS: o is the key in the file manager; keep it. */
+            if (!save_named(P_IMAGE, 0, _("Choose the folder to save the image into (o on it)."),
+                            _("Save the image as:"), "selection.png")) toast(1, "%s", _("File not saved."));
+        }
+        break;
+    }
     case A_TABLE_COPY: {
         char *t = table_text();
-        if (t) toast_copied(clipboard_set(0, t, strlen(t)));
+        if (t) line_notice(clipboard_set(0, t, strlen(t)), NULL, NULL);
         free(t);
         break;
     }
     case A_TRIM_MARGINS:
     case A_TRIM_SELECTION: {
         struct anchor at = anchor_at(ax + aw / 2, ay + ah / 2);
+        if (ptr.drag == D_TRIM) drag_set(D_NONE, 0);
         if (a == A_TRIM_MARGINS) {
             settings.trim_margins = !settings.trim_margins;
             memset(&trim, 0, sizeof trim);
@@ -4534,7 +4737,7 @@ static void do_action(int a)
             memset(&trim, 0, sizeof trim);
             trim.selection = trim.picking = on;
             settings.trim_margins = 0;
-            if (on) toast(0, _("Draw a rectangle on the page to trim to selection. Escape cancels."));
+            if (on) toast(0, "%s", _("Draw a rectangle on the page to trim to selection. Escape cancels."));
         }
         sel_clear();
         pix_flush();
@@ -4545,7 +4748,29 @@ static void do_action(int a)
     case A_SIDEBAR: sidebar(!settings.sidebar); break;
     case A_GAL_BROWSE: gal_browse(); break;
     case A_GAL_VIEW: if (gal.on && gal.sel >= gal.nitem) gal_activate(gal.sel); break;
-    case A_SORT_MENU: gal_sort_menu(); break;
+    case A_SORT_MENU: {
+        /* In VIEW_SORT_NAME, _DATE, _SIZE's order, then Descending. */
+        const char *const labels[4] = { _("Name"), _("Date"), _("Size"), _("Descending") };
+        int pick = menu_pick(menu_col(2) + 4, 3, labels, 4, 1u << settings.sort | (settings.sort_desc ? 8u : 0));
+        if (pick < 0) return;
+        if (pick <= 2) settings.sort = pick;
+        else settings.sort_desc = !settings.sort_desc;
+        changed();
+        char want[NAME_MAX + 1] = "";
+        int k = gal.on ? gal.sel : gal.nitem + current_page();
+        if (k < gal.nitem && k < gal_count()) snprintf(want, sizeof want, "%s", gal.item[k].name);
+        else if (gal.name && k - gal.nitem < gal.nname && gal.name[k - gal.nitem]) snprintf(want, sizeof want, "%s", gal.name[k - gal.nitem]);
+        if (gal.folder && !doc.open) {
+            gal_list(gal.dir);
+            for (int i = 0; i < gal.nitem; i++) if (!strcmp(gal.item[i].name, want)) gal.sel = i;
+            ui.dirty = 1;
+        } else if (doc.open && (gal.folder || gal.name)) {
+            char path[PATH_MAX];
+            snprintf(path, sizeof path, "%s", doc.path);
+            gal_go(path, want, gal.on ? 1 : -1);
+        }
+        break;
+    }
     case A_INFO_PANEL:
         if (settings.sidebar && ui.tab == TAB_INFO) {
             sidebar(0);
@@ -4561,9 +4786,48 @@ static void do_action(int a)
             copy_both(doc.page[ctx.page].link[ctx.link].uri);
         }
         break;
-    default:
-        pdf_action(a);
+    case A_SAVE:
+        if (pdf_modified() && !pdf_writes) {
+            struct view_save direct = { .job = new_job(J_PDF_WRITE, VIEW_PDF_WRITE) };
+            save_step(&direct, SAVE_WRITE, NULL);
+        }
         break;
+    case A_SAVE_AS:
+        /* TRANSLATORS: o is the key in the file manager; keep it. */
+        save_named(P_PDF_SAVE_AS, 0, _("Choose the folder to save the document into (o on it)."),
+                   _("Save As, the file's name:"), basename(doc.path));
+        break;
+    case A_UNDO:
+    case A_REDO:
+        if (!pdf_on()) break;
+        if (!(pdf.flags & (a == A_UNDO ? VIEW_PDF_CAN_UNDO : VIEW_PDF_CAN_REDO)))
+            toast(0, "%s", a == A_UNDO ? _("There is nothing to undo.") : _("There is nothing to redo."));
+        else { struct job j = new_job(J_PDF_EDIT, a == A_UNDO ? VIEW_PDF_UNDO : VIEW_PDF_REDO); push_job(&j, 0); }
+        break;
+    case A_ANNOTATE:
+        if (!pdf_on()) { toast(0, "%s", _("Annotations can be added to PDF documents.")); break; }
+        pdf.toolbar = !pdf.toolbar;
+        pdf_cancel_drag();
+        if (!pdf.toolbar) pdf.tool = T_NONE;
+        else if (settings.tool != TOOL_BROWSE) do_action(A_BROWSE); /* Okular: annotating is in Browse */
+        pdf_relayout();
+        break;
+    case A_SHOW_FORMS:
+        if (!(pdf.flags & VIEW_PDF_HAS_FORMS)) { toast(0, "%s", _("This document has no forms.")); break; }
+        pdf.forms = !pdf.forms;
+        if (!pdf.forms) pdf.fobject = 0;
+        if (pdf.forms_closed) { pdf.forms_closed = 0; pdf_relayout(); }
+        ui.dirty = 1;
+        break;
+    case A_ANNOT_OPEN: edit_selected(E_CONTENTS); break;
+    case A_ANNOT_COPY: {
+        const struct view_annot *s = selected();
+        if (s && s->contents[0]) line_notice(clipboard_set(0, s->contents, strlen(s->contents)), NULL, NULL);
+        break;
+    }
+    case A_ANNOT_DELETE: delete_selected(); break;
+    case A_ANNOT_PROPERTIES: pdf_annot_properties(ptr.x / cw, (ptr.y - top) / ch); break;
+    default: break;
     }
 }
 
@@ -4582,18 +4846,18 @@ static const struct ui_command view_command_rows[] = {
     { .projections = UI_CMD_HELP, .name = N_("A screen down / up"), .shortcut = "Space, PgDn / Shift+Space, PgUp, Backspace" },
     { .projections = UI_CMD_HELP, .name = N_("Scroll or turn pages"), .shortcut = "Up, Down, Left, Right, H, J, K, L" },
     { .id = A_FIND, .action = ACT_FIND, .projections = UI_CMD_HELP, .name = N_("Find; the next, the previous match"), .shortcut = "Ctrl+F, /, F3, Shift+F3" },
-    { .id = A_GOTO, .projections = UI_CMD_HELP, .name = N_("Go to a page"), .shortcut = "Ctrl+G" },
-    { .id = A_BOOKMARK, .projections = UI_CMD_HELP, .name = N_("Bookmark the page"), .shortcut = "Ctrl+B" },
+    { .id = A_GOTO, .chords = (const struct ui_chord[]){ { 7, KEYS_CTRL } }, .nchords = 1, .projections = UI_CMD_HELP, .name = N_("Go to a page"), .shortcut = "Ctrl+G" },
+    { .id = A_BOOKMARK, .chords = (const struct ui_chord[]){ { 2, KEYS_CTRL } }, .nchords = 1, .projections = UI_CMD_HELP, .name = N_("Bookmark the page"), .shortcut = "Ctrl+B" },
     { .id = A_BACK, .action = ACT_BACK, .projections = UI_CMD_HELP, .name = N_("Back, forward in the pages seen"), .shortcut = "Alt+Left, Alt+Right" },
-    { .id = A_FIRST, .projections = UI_CMD_HELP, .name = N_("The first, the last page"), .shortcut = "Ctrl+Home, Ctrl+End" },
+    { .id = A_FIRST, .chords = (const struct ui_chord[]){ { K_BOL, KEYS_CTRL } }, .nchords = 1, .projections = UI_CMD_HELP, .name = N_("The first, the last page"), .shortcut = "Ctrl+Home, Ctrl+End" },
     { .id = A_CLOSE_TAB, .action = ACT_CLOSE_TAB, .projections = UI_CMD_HELP, .name = N_("Close the tab, reopen it"), .shortcut = "Ctrl+W, Ctrl+Shift+T" },
     { .id = A_NEXT_TAB, .action = ACT_NEXT_TAB, .projections = UI_CMD_HELP, .name = N_("Next, previous tab"), .shortcut = "Ctrl+PgDn, Ctrl+PgUp" },
     { .id = A_ZOOM_IN, .action = ACT_ZOOM_IN, .projections = UI_CMD_HELP, .name = N_("Zoom in, out, 100%, fit image, reflow text size"), .shortcut = "Ctrl++, Ctrl+-, Ctrl+0, f, <, >" },
     { .projections = UI_CMD_HELP, .name = N_("Browse, zoom, area, text, table, magnifier tools"), .shortcut = "Ctrl+1 .. Ctrl+6" },
-    { .id = A_ANNOTATE, .projections = UI_CMD_HELP, .name = N_("PDF annotation tools"), .shortcut = "F6" },
-    { .id = A_PRESENTATION, .projections = UI_CMD_HELP, .name = N_("Presentation"), .shortcut = "Ctrl+Shift+P" },
-    { .id = A_ROTATE_RIGHT, .projections = UI_CMD_HELP, .name = N_("Rotate an image right, left"), .shortcut = "Ctrl+R, Ctrl+Shift+R" },
-    { .id = A_SIDEBAR, .projections = UI_CMD_HELP, .name = N_("An image's information; the sidebar"), .shortcut = "F4, F7" },
+    { .id = A_ANNOTATE, .chords = (const struct ui_chord[]){ { K_F1 + 5, 0 } }, .nchords = 1, .projections = UI_CMD_HELP, .name = N_("PDF annotation tools"), .shortcut = "F6" },
+    { .id = A_PRESENTATION, .chords = (const struct ui_chord[]){ { 16, KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1, .projections = UI_CMD_HELP, .name = N_("Presentation"), .shortcut = "Ctrl+Shift+P" },
+    { .id = A_ROTATE_RIGHT, .chords = (const struct ui_chord[]){ { 18, KEYS_CTRL } }, .nchords = 1, .projections = UI_CMD_HELP, .name = N_("Rotate an image right, left"), .shortcut = "Ctrl+R, Ctrl+Shift+R" },
+    { .id = A_SIDEBAR, .chords = (const struct ui_chord[]){ { K_F1 + 6, 0 } }, .nchords = 1, .projections = UI_CMD_HELP, .name = N_("An image's information; the sidebar"), .shortcut = "F4, F7" },
     { .id = A_RELOAD, .action = ACT_RELOAD, .projections = UI_CMD_HELP, .name = N_("Reload"), .shortcut = "F5" },
     { .id = A_PROPERTIES, .action = ACT_PROPERTIES, .projections = UI_CMD_HELP, .name = N_("Properties"), .shortcut = "Alt+Enter" },
     { .projections = UI_CMD_HELP, .name = N_("File, Edit, View, Go, Tools, Settings menus"), .shortcut = "Alt+F, E, V, G, T, S" },
@@ -4602,49 +4866,63 @@ static const struct ui_command view_command_rows[] = {
     { .id = A_FIND_NEXT, .action = ACT_FIND_NEXT }, { .id = A_FIND_PREV, .action = ACT_FIND_PREV },
     { .id = A_ZOOM_OUT, .action = ACT_ZOOM_OUT }, { .id = A_ZOOM_100, .action = ACT_ZOOM_RESET },
     { .id = A_FORWARD, .action = ACT_FORWARD },
+    { .id = A_LAST, .chords = (const struct ui_chord[]){ { K_EOL, KEYS_CTRL } }, .nchords = 1 },
+    { .id = A_ROTATE_LEFT, .chords = (const struct ui_chord[]){ { 18, KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = A_INFO_PANEL, .chords = (const struct ui_chord[]){ { K_F1 + 3, 0 } }, .nchords = 1 },
+    { .id = A_BROWSE, .chords = (const struct ui_chord[]){ { K_CTRL_0 + 1, KEYS_CTRL } }, .nchords = 1 },
+    { .id = A_ZOOM_TOOL, .chords = (const struct ui_chord[]){ { K_CTRL_0 + 2, KEYS_CTRL } }, .nchords = 1 },
+    { .id = A_AREA_TOOL, .chords = (const struct ui_chord[]){ { K_CTRL_0 + 3, KEYS_CTRL } }, .nchords = 1 },
+    { .id = A_TEXT_SELECT, .chords = (const struct ui_chord[]){ { K_CTRL_0 + 4, KEYS_CTRL } }, .nchords = 1 },
+    { .id = A_TABLE_TOOL, .chords = (const struct ui_chord[]){ { K_CTRL_0 + 5, KEYS_CTRL } }, .nchords = 1 },
+    { .id = A_MAGNIFIER, .chords = (const struct ui_chord[]){ { K_CTRL_0 + 6, KEYS_CTRL } }, .nchords = 1 },
 };
 static const struct ui_command_set view_commands = {
     view_command_rows, sizeof view_command_rows / sizeof view_command_rows[0], invoke_view_command, NULL,
 };
 
 /* The keys every focus has (Okular's window shortcuts): 1 if key was one. */
-static int key_global(int key, int mods)
-{
-    /* Ctrl+1 to Ctrl+6: Okular's mouse modes. */
-    static const int tool_keys[] = { A_BROWSE, A_ZOOM_TOOL, A_AREA_TOOL, A_TEXT_SELECT, A_TABLE_TOOL, A_MAGNIFIER };
-    int ctrl = mods & KEYS_CTRL, a = A_NONE;
-    if (pdf_key_global(key, mods)) return 1;
-    const struct ui_command *command = ui_command_match(&view_commands, key, mods, 0);
-    if (command) return ui_command_invoke(&view_commands, command->id);
-    if (key == 7 && ctrl) a = A_GOTO;          /* Okular's Ctrl+G */
-    else if (key == 2 && ctrl) a = A_BOOKMARK; /* Okular's Ctrl+B */
-    else if (key == K_F1 + 6) a = A_SIDEBAR;
-    else if (key == K_F1 + 3 && gal_info_able()) a = A_INFO_PANEL; /* Gwenview's sidebar, F4 */
-    else if (key == 18 && (mods == KEYS_CTRL || mods == (KEYS_CTRL | KEYS_SHIFT)) && gal_info_able()) {
-        a = mods & KEYS_SHIFT ? A_ROTATE_LEFT : A_ROTATE_RIGHT; /* Gwenview's Ctrl+R, Ctrl+Shift+R */
-    }
-    else if (key > K_CTRL_0 && key <= K_CTRL_0 + 6) a = tool_keys[key - K_CTRL_0 - 1];
-    else if (key == 16 && mods == (KEYS_CTRL | KEYS_SHIFT)) a = A_PRESENTATION;
-    else if (key == K_BOL && mods == KEYS_CTRL) a = A_FIRST;
-    else if (key == K_EOL && mods == KEYS_CTRL) a = A_LAST;
-    if (a != A_NONE) {
-        do_action(a);
-        return 1;
-    }
-    if (mods == KEYS_ALT && key > 0 && key < 0x80) {
-        const char *keys = "fevgts", *at = strchr(keys, key);
-        if (at && *at) {
-            open_menu((int)(at - keys));
-            return 1;
-        }
-    }
-    return 0;
-}
+static void choose_tool(int t);
+static int field_key(int key, int mods);
+static const struct view_field *focused_field(int *page, int *index);
+static void focus_field(int page, const struct view_field *f);
 
 static void key_doc(int key, int mods)
 {
     int shift = mods & KEYS_SHIFT, act = key_action(key, mods);
-    if (pdf_key_doc(key, mods)) return;
+    if (pdf_on()) {
+        if (act == ACT_CANCEL && !mods) {
+            if (pdf_drag_mode() >= D_DRAW) pdf_cancel_drag();
+            else if (pdf.tool) pdf.tool = T_NONE; /* Okular: Esc stops annotating */
+            else if (pdf.sobject) unselect();
+            else if (pdf.fobject) pdf.fobject = 0;
+            else goto document_keys;
+            ui.dirty = 1; return;
+        }
+        if (act == ACT_DELETE && pdf.sobject) { delete_selected(); return; }
+        if (pdf.toolbar && !mods && key >= '1' && key <= '9') { choose_tool(key - '0'); return; }
+        if (pdf.forms && (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD)) {
+            int dir = act == ACT_PREV_FIELD ? -1 : 1, count = 0, at = -1, fpage = -1, findex = -1;
+            focused_field(&fpage, &findex);
+            for (int i = 0; i < doc.pages; i++)
+                for (int k = 0; k < doc.page[i].nfield; k++) {
+                    const struct view_field *f = &doc.page[i].field[k];
+                    if (f->readonly || f->type == VIEW_FIELD_OTHER) continue;
+                    if (i == fpage && k == findex) at = count;
+                    count++;
+                }
+            if (!count) { toast(0, "%s", _("No fields to fill in yet.")); return; }
+            int want = at < 0 ? (dir > 0 ? 0 : count - 1) : ((at + dir) % count + count) % count;
+            for (int i = 0, n = 0; i < doc.pages; i++)
+                for (int k = 0; k < doc.page[i].nfield; k++) {
+                    const struct view_field *f = &doc.page[i].field[k];
+                    if (f->readonly || f->type == VIEW_FIELD_OTHER) continue;
+                    if (n++ == want) { focus_field(i, f); return; }
+                }
+            return;
+        }
+        if (pdf.forms && pdf.fobject && field_key(key, mods)) return;
+    }
+document_keys:;
     if (act == ACT_UP && gal_able()) { /* Gwenview's Up in View mode: Browse */
         gal_browse();
         return;
@@ -4664,7 +4942,7 @@ static void key_doc(int key, int mods)
             table.ncols = table.nrows = table.guessed = 0;
             ui.dirty = 1;
         } else if (table.on) table_clear();
-        else if (sel.active || sel.dragging) sel_clear();
+        else if (sel.active || ptr.drag == D_TEXT) sel_clear();
         else if (gal_able()) gal_browse(); /* Gwenview's Browse, Esc */
         return;
     }
@@ -4685,10 +4963,12 @@ static void key_doc(int key, int mods)
     case K_PGDN: screen_step(1); break;
     case K_PGUP:
     case '\b': screen_step(-1); break;
-    case K_DOWN: if (!shift) step(1); break; /* Shift+Down: Okular's auto scroll, not here */
-    case K_UP: if (!shift) step(-1); break;
-    case 'j': case 'J': step(key == 'J' ? 10 : 1); break;
-    case 'k': case 'K': step(key == 'K' ? -10 : -1); break;
+    case K_DOWN: case K_UP: case 'j': case 'J': case 'k': case 'K': {
+        if ((key == K_DOWN || key == K_UP) && shift) break; /* Shift+Down is Okular's auto scroll. */
+        int steps = key == 'J' ? 10 : key == 'K' ? -10 : key == K_UP || key == 'k' ? -1 : 1;
+        scroll_by(0, (int)lround(100 * scale * steps));
+        break;
+    }
     case K_LEFT: case 'h': case 'H':
     case K_RIGHT: case 'l': case 'L':
         if (doc.open) {
@@ -4704,86 +4984,6 @@ static void key_doc(int key, int mods)
     }
 }
 
-static void side_go(void)
-{
-    if (ui.tab == TAB_CONTENTS && ui.toc_sel < doc.noutline) {
-        const struct view_outline *o = &doc.outline[ui.toc_sel];
-        if (o->page >= 0 && o->page < doc.pages) go(pos_point(o->page, 0, o->y));
-    } else if (ui.tab == TAB_THUMBNAILS) {
-        go(pos_page(ui.thumb_sel));
-    }
-}
-
-/* The page of the bookmarks panel's row k, or -1. */
-static int bookmark_row_page(int k)
-{
-    for (int i = 0; i < doc.pages; i++) if (doc.bookmark[i] && k-- == 0) return i;
-    return -1;
-}
-
-static void bookmark_remove(int page)
-{
-    if (page < 0 || page >= doc.pages || !doc.bookmark[page]) return;
-    free(doc.bookmark[page]);
-    free(doc.bmark[page]);
-    doc.bookmark[page] = doc.bmark[page] = NULL;
-    changed();
-}
-
-static void key_sidebar(int key, int mods)
-{
-    if (mods & (KEYS_CTRL | KEYS_ALT)) return;
-    /* A list: q is Esc here; Tab, Shift+Tab and Esc go back to the pages. */
-    int act = key_list_action(key, mods), leave = act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD || act == ACT_CANCEL;
-    if (pdf_sidebar(2, key, mods)) return;
-    if (ui.tab == TAB_INFO) {
-        if (key == '\n') gal.info_more = !gal.info_more;
-        else if (key == K_LEFT) ui.tab = TAB_BOOKMARKS;
-        else if (leave) ui.focus = FOCUS_DOC;
-        ui.dirty = 1;
-        return;
-    }
-    if (ui.tab == TAB_BOOKMARKS) {
-        /* Okular's bookmark list (part/bookmarklist.cpp): Up/Down, Enter, Delete. */
-        int n = bookmark_count();
-        if (list_move(key, &ui.bm_sel, n, side_last() - 3)) {
-            /* moved */
-        } else if (key == '\n') {
-            int p = bookmark_row_page(ui.bm_sel);
-            if (p >= 0) go(pos_page(p));
-        } else if (act == ACT_DELETE) {
-            bookmark_remove(bookmark_row_page(ui.bm_sel));
-            n--;
-        } else if (leave) ui.focus = FOCUS_DOC;
-        ui.bm_sel = base_clamp(ui.bm_sel, 0, n > 0 ? n - 1 : 0);
-        ui.dirty = 1;
-        return;
-    }
-    int contents = ui.tab == TAB_CONTENTS;
-    int n = contents ? doc.noutline : doc.pages, *sel_at = contents ? &ui.toc_sel : &ui.thumb_sel;
-    if (list_move(key, sel_at, n, contents ? side_last() - 3 : 3)) {
-        /* moved */
-    } else if (key == '\n') side_go();
-    else if ((key == K_LEFT || key == K_RIGHT) && doc.noutline) ui.tab = key == K_LEFT ? TAB_CONTENTS : TAB_THUMBNAILS;
-    else if (leave) ui.focus = FOCUS_DOC;
-    *sel_at = base_clamp(*sel_at, 0, n > 0 ? n - 1 : 0);
-    if (ui.tab == TAB_THUMBNAILS && doc.pages) {
-        int at, y0 = top + 3 * ch, y1 = top + (side_last() + 1) * ch;
-        thumb_seen(ui.thumb_sel, &at);
-        if (at < ui.thumb_top) ui.thumb_top = at;
-        else if (at + thumb_entry(ui.thumb_sel) > ui.thumb_top + (y1 - y0))
-            ui.thumb_top = at + thumb_entry(ui.thumb_sel) - (y1 - y0);
-    }
-    ui.dirty = 1;
-}
-
-static void line_set(struct line *l, const char *text, int all)
-{
-    ui_edit_reset(&l->edit, text);
-    if (all) l->edit.anchor = 0;
-    ui.dirty = 1;
-}
-
 static int line_key(struct line *l, int key, int mods)
 {
     const char *notice;
@@ -4795,12 +4995,6 @@ static int line_key(struct line *l, int key, int mods)
     }
     struct ui_input in = ui_input_decode(key, mods, 0);
     return ui_edit_step(&l->edit, &in);
-}
-
-static void line_draw(struct line *l, int col, int row, int width, int focused, uint32_t fg, uint32_t bg)
-{
-    ui_edit_draw(&l->edit, (struct ui_rect){ col, row, width, 1 }, fg, bg,
-                 focused ? ON_ACCENT : fg, focused ? ACCENT : bg);
 }
 
 static void find_insert(const char *s)
@@ -4831,18 +5025,14 @@ static void key_find(int key, int mods)
 
 /* A question with a typed answer (the go to page, password, file name and
  * bookmark questions, and a PDF's texts): the same editor as the find bar. */
-static int prompt_typed(void)
-{
-    return prompt.kind != P_NONE && prompt.kind != P_OVERWRITE && prompt.kind != P_PDF_UNSAVED &&
-           prompt.kind != P_PDF_CONSENT;
-}
 
 static void key_prompt(int key, int mods)
 {
     int act = key_action(key, mods), yes = key == 'y' || key == 'Y';
     if (key == K_ACT_HOME) return; /* process 1's: the question waits */
-    if (prompt.kind == P_PDF_TEXT) {
-        edit_key(key, mods);
+    if (prompt.kind == P_PDF_TEXT && key == '\n' && (mods & KEYS_SHIFT) && (prompt_edit.flags & UI_EDIT_SHIFT_ENTER)) {
+        line_key(&prompt.in, key, mods);
+        ui.dirty = 1;
     } else if (prompt.kind == P_OVERWRITE || prompt.kind == P_PDF_CONSENT) {
         save_step(&save, !yes ? SAVE_NO : prompt.kind == P_PDF_CONSENT ? SAVE_CONSENT : SAVE_YES, NULL);
     } else if (prompt.kind == P_PDF_UNSAVED) {
@@ -4883,19 +5073,6 @@ static void table_clear(void)
     memset(&table, 0, sizeof table);
 }
 
-/* A word's box in the content's pixels. */
-static void word_box(const struct word *w, int *x0, int *y0, int *x1, int *y1)
-{
-    const struct vl_item *it = &doc.item[w->page];
-    double ax_, ay_, bx_, by_;
-    vl_point_to_item(v.rotate, doc.pw[w->page], doc.ph[w->page], it->zoom, w->x0, w->y0, &ax_, &ay_);
-    vl_point_to_item(v.rotate, doc.pw[w->page], doc.ph[w->page], it->zoom, w->x1, w->y1, &bx_, &by_);
-    *x0 = it->x - it->ox + (int)floor(fmin(ax_, bx_));
-    *x1 = it->x - it->ox + (int)ceil(fmax(ax_, bx_));
-    *y0 = it->y - it->oy + (int)floor(fmin(ay_, by_));
-    *y1 = it->y - it->oy + (int)ceil(fmax(ay_, by_));
-}
-
 /* Ask for the words of every visible page the rectangle meets: how many asked. */
 static int words_ask(int purpose, int x0, int y0, int x1, int y1)
 {
@@ -4923,33 +5100,6 @@ static int words_ask(int purpose, int x0, int y0, int x1, int y1)
     return words.pending;
 }
 
-static void area_menu(void);
-static void table_ready(void);
-
-static void got_words(const struct job *j, const struct view_reply *rep, const void *data, size_t size)
-{
-    if (j->gen != doc.gen || !words.pending) return;
-    size_t len = 0;
-    const char *t = rep->status == 0 ? reply_text(rep, data, size, &len) : NULL;
-    const struct view_rect *r = data;
-    for (int k = 0; t && k < rep->count; k++) {
-        size_t n = strnlen(t, len);
-        if (n == len) break;
-        if (words.n == words.size) {
-            struct word *w = realloc(words.w, sizeof *w * (size_t)(words.size + 64));
-            if (!w) break;
-            words.w = w;
-            words.size += 64;
-        }
-        words.w[words.n++] = (struct word){ j->page, r[k].hit, r[k].x0, r[k].y0, r[k].x1, r[k].y1, strndup(t, n) };
-        t += n + 1;
-        len -= n + 1;
-    }
-    if (--words.pending) return;
-    if (words.purpose == 1) area_menu();
-    else table_ready();
-}
-
 /* The text of the words in a rectangle (content pixels): central, Okular's
  * CentralPixelTextAreaInclusionBehaviour (Table), else any of their pixels. */
 static char *words_text(int x0, int y0, int x1, int y1, int central, int lines)
@@ -4962,8 +5112,9 @@ static char *words_text(int x0, int y0, int x1, int y1, int central, int lines)
     const struct word *last = NULL;
     for (int k = 0; k < words.n; k++) {
         const struct word *w = &words.w[k];
-        int bx0, by0, bx1, by1;
-        word_box(w, &bx0, &by0, &bx1, &by1);
+        struct pixel_rect b = screen_box(w->page, w->x0, w->y0, w->x1, w->y1);
+        int bx0 = b.x0 - ax + v.sx, bx1 = b.x1 - ax + v.sx;
+        int by0 = b.y0 - ay + v.sy, by1 = b.y1 - ay + v.sy;
         int in = central ? (bx0 + bx1) / 2 >= x0 && (bx0 + bx1) / 2 < x1 && (by0 + by1) / 2 >= y0 && (by0 + by1) / 2 < y1
                          : bx0 < x1 && bx1 > x0 && by0 < y1 && by1 > y0;
         if (!in || !w->text) continue;
@@ -4984,23 +5135,7 @@ static void copy_both(const char *text)
         int primary = clipboard_set(1, text, strlen(text));
         if (primary != CLIPBOARD_OK) status = primary;
     }
-    toast_copied(status);
-}
-
-static void save_image(const char *target)
-{
-    as_user(1);
-    int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
-    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
-    if (!f && fd >= 0) close(fd);
-    int ok = f && base_png_write_rgb(f, capture.px, (size_t)capture.w,
-                                     (uint32_t)capture.w, (uint32_t)capture.h, -1) == 0;
-    if (f && fclose(f) != 0) ok = 0;
-    as_user(0);
-    /* TRANSLATORS: the two %d values are the image width and height in pixels. */
-    if (ok) toast(0, _("Image [%d x %d] saved to PNG file."), capture.w, capture.h);
-    /* TRANSLATORS: %.200s is the file path; %s is the system error message. */
-    else toast(1, _("File not saved: %.200s: %s."), target, strerror(errno));
+    line_notice(status, NULL, NULL);
 }
 
 /* Okular's popup after an Area Selection: the text (if the document has
@@ -5031,7 +5166,6 @@ static void area_menu(void)
     it[n++] = (struct item){ title_image, "", A_NONE, 0 };
     it[n++] = (struct item){ _("Copy to Clipboard"), "", A_AREA_IMAGE_COPY, 0 };
     it[n++] = (struct item){ _("Save to File..."), "", A_AREA_IMAGE_SAVE, 0 };
-    rsel.dragging = 0;
     int a = run_menu((ptr.x + cw - 1) / cw, (ptr.y - top) / ch + 1, it, n);
     if (rsel.prev_tool >= 0) { /* came from Browse's right button: back to it */
         settings.tool = rsel.prev_tool;
@@ -5039,54 +5173,6 @@ static void area_menu(void)
     }
     do_action(a);
     ui.dirty = 1;
-}
-
-static void area_action(int a)
-{
-    if (a == A_AREA_COPY || a == A_AREA_COPY_FLAT) {
-        if (!words.text) return;
-        if (a == A_AREA_COPY_FLAT) {
-            /* Okular::removeLineBreaks: hyphen joins word, single line break -> space. */
-            char *s = words.text;
-            size_t n = 0;
-            for (size_t i = 0; s[i];) {
-                if (s[i] == '-' && s[i + 1] == '\n') { i += 2; while (s[i] == ' ' || s[i] == '\t') i++; continue; }
-                if (s[i] == '\n' && (i == 0 || s[i - 1] != '\n') && s[i + 1] != '\n') {
-                    s[n++] = ' '; i++; while (s[i] == ' ' || s[i] == '\t') i++; continue;
-                }
-                if ((s[i] == ' ' || s[i] == '\t') && n && s[n - 1] == ' ') { i++; continue; }
-                s[n++] = s[i++];
-            }
-            while (n && (s[n - 1] == ' ' || s[n - 1] == '\n')) n--;
-            s[n] = '\0';
-            size_t lead = strspn(s, " \n");
-            memmove(s, s + lead, n - lead + 1);
-        }
-        copy_both(words.text);
-    } else if (a == A_AREA_SEARCH) {
-        if (!words.text) return;
-        for (char *c = words.text; *c; c++) if (*c == '\n') *c = ' ';
-        find_bar(1);
-        line_set(&find.in, words.text, 0);
-        find_go(1);
-    } else if (a == A_AREA_IMAGE_COPY) {
-        /* LOCachy's clipboard (base/clipboard.c) carries text only. */
-        /* TRANSLATORS: the two %d values are the image width and height in pixels. */
-        toast(1, _("The clipboard takes text only: the image [%d x %d] was not copied."), words.x1 - words.x0, words.y1 - words.y0);
-    } else if (a == A_AREA_IMAGE_SAVE) {
-        int X0 = ax - v.sx + words.x0, Y0 = ay - v.sy + words.y0, X1 = ax - v.sx + words.x1, Y1 = ay - v.sy + words.y1;
-        if (!clip_area(&X0, &Y0, &X1, &Y1)) return;
-        free(capture.px);
-        capture.px = malloc(sizeof *capture.px * (size_t)(X1 - X0) * (size_t)(Y1 - Y0));
-        if (!capture.px) return;
-        capture.x0 = X0; capture.y0 = Y0; capture.w = X1 - X0; capture.h = Y1 - Y0;
-        /* Export padding outside pages is independent of the desktop color. */
-        for (size_t k = 0; k < (size_t)capture.w * (size_t)capture.h; k++) capture.px[k] = 0x2E3238;
-        capture.on = 1; draw(); capture.on = 0;
-        /* TRANSLATORS: o is the key in the file manager; keep it. */
-        if (!save_named(P_IMAGE, 0, _("Choose the folder to save the image into (o on it)."),
-                        _("Save the image as:"), "selection.png")) toast(1, _("File not saved."));
-    }
 }
 
 /* Okular's guessTableDividers: a divider in each gap between the words
@@ -5146,8 +5232,10 @@ static void table_ready(void)
             rs[nrs++] = (struct tick){ (table.part[k][3] - table.y0) / H_, -1 };
         }
         for (int k = 0; k < words.n; k++) {
-            int x0, y0, x1, y1;
-            word_box(&words.w[k], &x0, &y0, &x1, &y1);
+            const struct word *w = &words.w[k];
+            struct pixel_rect b = screen_box(w->page, w->x0, w->y0, w->x1, w->y1);
+            int x0 = b.x0 - ax + v.sx, x1 = b.x1 - ax + v.sx;
+            int y0 = b.y0 - ay + v.sy, y1 = b.y1 - ay + v.sy;
             int cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
             if (cx < table.x0 || cx >= table.x1 || cy < table.y0 || cy >= table.y1 || !words.w[k].text || !words.w[k].text[0]) continue;
             c[nc++] = (struct tick){ (x0 - table.x0) / W_, +1 };
@@ -5155,25 +5243,20 @@ static void table_ready(void)
             r[nr++] = (struct tick){ (y0 - table.y0) / H_, +1 };
             r[nr++] = (struct tick){ (y1 - table.y0) / H_, -1 };
         }
-        qsort(cs, (size_t)ncs, sizeof *cs, by_tick);
-        qsort(rs, (size_t)nrs, sizeof *rs, by_tick);
-        for (int pass = 0; pass < 2; pass++) {
-            struct tick *s = pass ? rs : cs, *t = pass ? r : c;
-            int ns = pass ? nrs : ncs, *nt = pass ? &nr : &nc;
-            for (int i = 0, tally = 0; i < ns; i++) {
+        for (int axis = 0; axis < 2; axis++) {
+            struct tick *s = axis ? rs : cs, *t = axis ? r : c;
+            int ns = axis ? nrs : ncs, nt = axis ? nr : nc;
+            int *count = axis ? &table.nrows : &table.ncols;
+            double *lines = axis ? table.rows : table.cols;
+            qsort(s, (size_t)ns, sizeof *s, by_tick);
+            for (int i = 0, tally = 0; i + 1 < ns; i++) {
                 tally += s[i].d;
-                if (tally == 0 && i + 1 < ns && s[i + 1].at != s[i].at) {
-                    t[(*nt)++] = (struct tick){ s[i].at, +1 };
-                    t[(*nt)++] = (struct tick){ s[i + 1].at, -1 };
+                if (!tally && s[i + 1].at != s[i].at) {
+                    t[nt++] = (struct tick){ s[i].at, +1 };
+                    t[nt++] = (struct tick){ s[i + 1].at, -1 };
                 }
             }
-        }
-        qsort(c, (size_t)nc, sizeof *c, by_tick);
-        qsort(r, (size_t)nr, sizeof *r, by_tick);
-        for (int pass = 0; pass < 2; pass++) {
-            struct tick *t = pass ? r : c;
-            int nt = pass ? nr : nc, *count = pass ? &table.nrows : &table.ncols;
-            double *lines = pass ? table.rows : table.cols;
+            qsort(t, (size_t)nt, sizeof *t, by_tick);
             for (int i = 0, tally = 0; i < nt; i++) {
                 tally += t[i].d;
                 if (tally == 0 && i + 1 < nt && t[i + 1].at != t[i].at && *count < TABLE_LINES) {
@@ -5188,18 +5271,9 @@ static void table_ready(void)
     char *t = table_text();
     if (t) {
         /* To the primary selection on release (Okular's QClipboard::Selection). */
-        toast_copied(clipboard_set(1, t, strlen(t)));
+        line_notice(clipboard_set(1, t, strlen(t)), NULL, NULL);
     }
     free(t);
-}
-
-static void rsel_start(int X, int Y, int button)
-{
-    rsel.dragging = 1;
-    rsel.button = button;
-    rsel.x0 = rsel.x1 = X - ax + v.sx;
-    rsel.y0 = rsel.y1 = Y - ay + v.sy;
-    ui.dirty = 1;
 }
 
 /* The magnifier: around the pointer, the page under it at ten times. */
@@ -5262,144 +5336,11 @@ static void mag_move(int X, int Y)
     ui.dirty = 1;
 }
 
-static void got_magnify(const struct job *j, const struct view_reply *rep, const void *data, size_t size)
-{
-    mag.asked = 0;
-    if (!mag.on || j->gen != doc.gen) return;
-    if (rep->status == 0 && data && pix_bytes(rep->w, rep->h) <= size) {
-        /* Okular's PagePainter fills the rest with the paper (white). */
-        for (size_t k = 0; k < (size_t)mag.w * (size_t)mag.h; k++) mag.px_buf[k] = paper_rgb();
-        const uint32_t *px = data;
-        for (int y = 0; y < rep->h && j->ty + y < mag.h; y++)
-            for (int x = 0; x < rep->w && j->tx + x < mag.w; x++)
-                mag.px_buf[(size_t)(j->ty + y) * (size_t)mag.w + (size_t)(j->tx + x)] = px[(size_t)y * (size_t)rep->w + (size_t)x] & 0xFFFFFF;
-        mag.done_seq = j->rotate;
-        ui.dirty = 1;
-    }
-    if (j->rotate != mag.seq) mag_ask();
-}
-
 /* Where the magnifier is drawn: its top left, within the area. */
 static void mag_place(int *x, int *y)
 {
     *x = base_clamp(mag.X - mag.w / 2, ax, ax + aw - mag.w - 1 > ax ? ax + aw - mag.w - 1 : ax);
     *y = base_clamp(mag.Y - mag.h / 2, ay, ay + ah - mag.h - 1 > ay ? ay + ah - mag.h - 1 : ay);
-}
-
-static void frame_px(int x0, int y0, int x1, int y1)
-{
-    screen_fill_px(x0, y0, x1 - x0, 1, SELECTED);
-    screen_fill_px(x0, y1 - 1, x1 - x0, 1, SELECTED);
-    screen_fill_px(x0, y0, 1, y1 - y0, SELECTED);
-    screen_fill_px(x1 - 1, y0, 1, y1 - y0, SELECTED);
-}
-
-/* The rectangle being dragged and the table, over the pages. */
-static void draw_tools(void)
-{
-    if (rsel.dragging) {
-        int x0 = ax - v.sx + (rsel.x0 < rsel.x1 ? rsel.x0 : rsel.x1), x1 = ax - v.sx + (rsel.x0 < rsel.x1 ? rsel.x1 : rsel.x0);
-        int y0 = ay - v.sy + (rsel.y0 < rsel.y1 ? rsel.y0 : rsel.y1), y1 = ay - v.sy + (rsel.y0 < rsel.y1 ? rsel.y1 : rsel.y0);
-        if (clip_area(&x0, &y0, &x1, &y1)) frame_px(x0, y0, x1, y1);
-    }
-    for (int k = 0; table.on && k < table.nparts; k++) {
-        const struct vl_item *was = &table.item[k], *now_ = &doc.item[table.part_page[k]];
-        if (was->x != now_->x || was->y != now_->y || was->w != now_->w || was->h != now_->h) {
-            table_clear();
-            break;
-        }
-    }
-    for (int k = 0; table.on && k < table.nparts; k++) {
-        const int *p = table.part[k];
-        int x0 = ax - v.sx + p[0], y0 = ay - v.sy + p[1], x1 = ax - v.sx + p[2], y1 = ay - v.sy + p[3];
-        if (!clip_area(&x0, &y0, &x1, &y1)) continue;
-        frame_px(x0, y0, x1, y1);
-        for (int c = 0; c < table.ncols; c++) {
-            int X = ax - v.sx + table.x0 + (int)(table.cols[c] * (table.x1 - table.x0) + .5);
-            if (X >= x0 && X < x1) screen_fill_px(X, y0, 1, y1 - y0, SELECTED);
-        }
-        for (int r = 0; r < table.nrows; r++) {
-            int Y = ay - v.sy + table.y0 + (int)(table.rows[r] * (table.y1 - table.y0) + .5);
-            if (Y >= y0 && Y < y1) screen_fill_px(x0, Y, x1 - x0, 1, SELECTED);
-        }
-    }
-    if (mag.on && mag.done_seq >= 0) {
-        /* drawTicks: the cross, the border and a tick every 5 page pixels. */
-        int x, y;
-        mag_place(&x, &y);
-        screen_blit(x, y, mag.w, mag.h, mag.px_buf, mag.w);
-        int t = (int)lround(10 * scale), ps = MAG_SCALE * 5;
-        screen_fill_px(x + mag.w / 2, y, 1, mag.h, 0);
-        screen_fill_px(x, y + mag.h / 2, mag.w, 1, 0);
-        screen_fill_px(x, y, mag.w, 1, 0);
-        screen_fill_px(x, y + mag.h - 1, mag.w, 1, 0);
-        screen_fill_px(x, y, 1, mag.h, 0);
-        screen_fill_px(x + mag.w - 1, y, 1, mag.h, 0);
-        for (int k = 0; k < mag.w; k += ps) {
-            screen_fill_px(x + k, y + 1, 1, t, 0);
-            screen_fill_px(x + k, y + mag.h - 1 - t, 1, t, 0);
-            if (k < mag.h) {
-                screen_fill_px(x + 1, y + k, t, 1, 0);
-                screen_fill_px(x + mag.w - 1 - t, y + k, t, 1, 0);
-            }
-        }
-    }
-}
-
-/* Pointer events while the rectangle or the magnifier has the pointer: 1 if so. */
-static int mouse_tool_pointer(const struct pointer_event *e)
-{
-    if (mag.on) {
-        if (!e->button && !e->wheel && !e->hwheel && !e->gesture) mag_move(e->x, e->y);
-        else if (e->button && !e->pressed) {
-            mag.on = 0;
-            ui.dirty = 1;
-        }
-        return 1;
-    }
-    if (!rsel.dragging) return 0;
-    if (e->wheel || e->hwheel || e->gesture || (e->button && e->button != rsel.button)) return 1;
-    rsel.x1 = base_clamp(e->x, ax, ax + aw) - ax + v.sx;
-    rsel.y1 = base_clamp(e->y, ay, ay + ah) - ay + v.sy;
-    ui.dirty = 1;
-    if (e->button == rsel.button && !e->pressed) {
-        /* The rectangle let go (pageview.cpp mouseReleaseEvent): <= 8x8 is nothing. */
-        rsel.dragging = 0;
-        int x0 = rsel.x0 < rsel.x1 ? rsel.x0 : rsel.x1, x1 = rsel.x0 < rsel.x1 ? rsel.x1 : rsel.x0;
-        int y0 = rsel.y0 < rsel.y1 ? rsel.y0 : rsel.y1, y1 = rsel.y0 < rsel.y1 ? rsel.y1 : rsel.y0;
-        int tool = settings.tool;
-        if (x1 - x0 <= 8 && y1 - y0 <= 8) {
-            if (rsel.prev_tool >= 0) settings.tool = rsel.prev_tool;
-            rsel.prev_tool = -1;
-        } else if (tool == TOOL_ZOOM) {
-            double zoom = fmin(aw / (double)(x1 - x0 > 0 ? x1 - x0 : 1), ah / (double)(y1 - y0 > 0 ? y1 - y0 : 1));
-            double nx = (x0 + x1) / (2.0 * (doc.full_w > 0 ? doc.full_w : 1)), ny = (y0 + y1) / (2.0 * (doc.full_h > 0 ? doc.full_h : 1));
-            double f = zoom_now();
-            if (f <= VL_ZOOM_MAX || zoom <= 1) f *= zoom;
-            v.mode = VL_FIXED;
-            v.zoom = fmin(fmax(f, VL_ZOOM_MIN), VL_ZOOM_MAX);
-            layout();
-            v.sx = (int)(nx * doc.full_w) - aw / 2;
-            v.sy = (int)(ny * doc.full_h) - ah / 2;
-            clamp_scroll();
-            ui.follow_thumbs = 1;
-            changed();
-        } else if (tool == TOOL_TABLE) {
-            table_clear();
-            table.on = 1; table.x0 = x0; table.y0 = y0; table.x1 = x1; table.y1 = y1;
-            for (int i = 0; i < doc.pages && table.nparts < 16; i++) {
-                const struct vl_item *it = &doc.item[i];
-                if (it->hidden || it->x >= x1 || it->x + it->w <= x0 || it->y >= y1 || it->y + it->h <= y0) continue;
-                int *p = table.part[table.nparts];
-                table.item[table.nparts] = *it;
-                table.part_page[table.nparts++] = i;
-                p[0] = x0 > it->x ? x0 : it->x; p[1] = y0 > it->y ? y0 : it->y;
-                p[2] = x1 < it->x + it->w ? x1 : it->x + it->w; p[3] = y1 < it->y + it->h ? y1 : it->y + it->h;
-            }
-            if (!words_ask(2, x0, y0, x1, y1)) table_ready();
-        } else if (tool == TOOL_AREA && !words_ask(1, x0, y0, x1, y1)) area_menu();
-    }
-    return 1;
 }
 
 /* A tool chosen: what the others were doing ends (pageview.cpp slotSetMouse...). */
@@ -5414,11 +5355,10 @@ static const char *const tool_messages[] = {
 
 static void tools_reset(void)
 {
-    rsel.dragging = 0;
+    if (ptr.drag == D_RECT || ptr.drag == D_MAG) drag_set(D_NONE, 0);
     rsel.prev_tool = -1;
     words_clear();
     table_clear();
-    mag.on = 0;
 }
 
 static void tool_set(int tool)
@@ -5432,35 +5372,41 @@ static void tool_set(int tool)
 }
 
 /* A click on what was drawn to be clicked. */
+static void gal_size(int size) { settings.thumbnail_size = base_clamp(size, GAL_SIZE_MIN, GAL_SIZE_MAX); gal_into_sight(); changed(); }
+
+
 static void click(int id, const struct pointer_event *e)
 {
     if (id >= HIT_GAL || (id >= HIT_GAL_SMALLER && id <= HIT_INFO_MORE)) {
-        gal_click(id, e);
+        if (id >= HIT_GAL) { gal.sel = id - HIT_GAL; ui.focus = FOCUS_DOC; if (e->clicks == 2) gal_activate(gal.sel); }
+        else if (id == HIT_GAL_SMALLER || id == HIT_GAL_LARGER) gal_size(settings.thumbnail_size + (id == HIT_GAL_LARGER ? GAL_STEP : -GAL_STEP));
+        else if (id == HIT_MODE) gal_browse();
+        else if (id == HIT_MODE + 1) { if (gal.on && gal.sel >= gal.nitem) gal_activate(gal.sel); }
+        else if (id == HIT_INFO_MORE) gal.info_more = !gal.info_more;
         ui.dirty = 1;
         return;
     }
-    if (pdf_click(id, e)) {
-        ui.dirty = 1;
-        return;
-    }
-    if (id >= HIT_BOOKMARK) {
-        ui.focus = FOCUS_SIDEBAR;
-        for (int i = 0, k = 0; i < doc.pages; i++) if (doc.bookmark[i]) {
-            if (i == id - HIT_BOOKMARK) ui.bm_sel = k;
-            k++;
+    if ((id >= HIT_PDF_TOOL && id < HIT_PDF_TOOL + T_COUNT) ||
+        (id >= HIT_PDF_SET && id < HIT_PDF_SET + 6) || (id >= HIT_PDF_BAR && id < HIT_PDF_BAR + 4)) {
+        if (id >= HIT_PDF_TOOL && id < HIT_PDF_TOOL + T_COUNT) choose_tool(id - HIT_PDF_TOOL);
+        else if (id >= HIT_PDF_SET && id < HIT_PDF_SET + 6) {
+            pdf_toolbar_setting(e->col, e->row + 1, id - HIT_PDF_SET);
+        } else if (id >= HIT_PDF_BAR && id < HIT_PDF_BAR + 4) {
+            switch (id - HIT_PDF_BAR) {
+            case 0: do_action(A_SHOW_FORMS); break;
+            case 1: pdf.forms_closed = 1; pdf_relayout(); break;
+            case 2: if (!settings.sidebar) sidebar(1); ui.tab = TAB_SIGNATURES; ui.focus = FOCUS_SIDEBAR; break;
+            case 3: pdf.sigbar_closed = 1; pdf_relayout(); break;
+            }
         }
-        go(pos_page(id - HIT_BOOKMARK));
-    } else if (id >= HIT_THUMB) {
-        ui.focus = FOCUS_SIDEBAR;
-        ui.thumb_sel = id - HIT_THUMB;
-        go(pos_page(ui.thumb_sel));
-    } else if (id >= HIT_TOC) {
-        ui.focus = FOCUS_SIDEBAR;
-        ui.toc_sel = id - HIT_TOC;
-        side_go();
+        ui.dirty = 1;
+        return;
+    }
+    if (id >= HIT_TOC && id < HIT_PDF_SIG + 500000) {
+        sidebar_event(SIDE_CLICK, id, 0);
     } else if (id >= HIT_LINE) {
         list.sel = id - HIT_LINE;
-        if (e->clicks == 2 && list.kind == L_EMBEDDED) save_embedded();
+        if (e->clicks == 2 && list.kind == L_EMBEDDED) save_named(P_SAVE, 0, NULL, NULL, NULL);
     } else if (id >= HIT_CLOSE_TAB && id < HIT_CLOSE_TAB + TABS_MAX) {
         int index = id - HIT_CLOSE_TAB;
         if (pdf_guard(A_CLOSE_TAB, index)) return;
@@ -5469,7 +5415,7 @@ static void click(int id, const struct pointer_event *e)
     } else if (id >= HIT_DOCUMENT_TAB && id < HIT_DOCUMENT_TAB + TABS_MAX) {
         tab_switch(id - HIT_DOCUMENT_TAB);
     } else if (id >= HIT_LIST) {
-        if (id == HIT_LIST + 0) save_embedded();
+        if (id == HIT_LIST + 0) save_named(P_SAVE, 0, NULL, NULL, NULL);
         else list_close();
     } else if (id == HIT_FIND_INPUT || id == HIT_PROMPT_INPUT) {
         struct line *l = id == HIT_FIND_INPUT ? &find.in : &prompt.in;
@@ -5490,16 +5436,12 @@ static void click(int id, const struct pointer_event *e)
         do_action(A_SIDEBAR);
     } else if (id == HIT_ZOOM) {
         char lines[18][32];
-        const char *ptrs[19];
+        const char *ptrs[18];
         snprintf(lines[0], sizeof lines[0], "%s", _("Fit Width"));
         snprintf(lines[1], sizeof lines[1], "%s", _("Fit Page"));
         for (int k = 0; k < 16; k++) snprintf(lines[k + 2], sizeof lines[k + 2], "%g%%", vl_zoom_values[k] * 100);
         for (int k = 0; k < 18; k++) ptrs[k] = lines[k];
-        ptrs[18] = NULL;
-        if (ui.dirty) draw();
-        cursor_shape(CURSOR_ARROW);
-        int k = ui_menu(e->col, 2, ptrs);
-        refresh();
+        int k = menu_pick(e->col, 2, ptrs, 18, 0);
         if (k == 0 || k == 1) zoom_to(k == 0 ? VL_FIT_WIDTH : VL_FIT_PAGE, 1, ax + aw / 2, ay + ah / 2);
         else if (k >= 2) zoom_to(VL_FIXED, vl_zoom_values[k - 2], ax + aw / 2, ay + ah / 2);
     } else if (id == HIT_GOTO) {
@@ -5510,96 +5452,43 @@ static void click(int id, const struct pointer_event *e)
     ui.dirty = 1;
 }
 
-static void scroll_doc_wheel(const struct pointer_event *e, int mods)
-{
-    int times = mods & KEYS_SHIFT ? 10 : 1; /* Okular: Shift, ten times as far */
-    int limit = doc.full_h > ah ? doc.full_h - ah : 0;
-    if (doc.open && settings.paged && ((e->wheel > 0 && v.sy <= 0) || (e->wheel < 0 && v.sy >= limit))) {
-        int page = paged_next_page(e->wheel > 0 ? -1 : 1);
-        if (doc.item[page].hidden) {
-            struct pos to = pos_page(page);
-            const struct vl_item *it = &doc.item[page];
-            int y = e->wheel > 0 && doc.full_h > ah ? doc.full_h - ah : 0;
-            to.ny = (y - it->y) / (double)it->h;
-            go(to);
-        }
-        if (e->hwheel) scroll_by(3 * ch * e->hwheel * times, 0);
-    } else scroll_by(3 * ch * e->hwheel * times, -3 * ch * e->wheel * times);
-}
-
-static int sb_pointer(const struct pointer_event *e, int mods)
-{
-    int vis = 0, tot = 0, cur_pos = 0;
-    int has = sb_metrics(&vis, &tot, &cur_pos);
-    struct ui_scrollbar_geom g = has ? sb_geom() : (struct ui_scrollbar_geom){0};
-    int in_sb = !pres.on && !prompt.kind && !list.kind && scroll_w > 0 &&
-                e->x >= ax + aw && e->x < ax + aw + scroll_w && e->y >= ay && e->y < ay + ah;
-    int hover = in_sb && g.max > 0;
-    if (hover != sb.hover) { sb.hover = hover; ui.dirty = 1; }
-    int motion = !e->button && !e->wheel && !e->hwheel && !e->gesture;
-    if (sb.drag.active) {
-        cursor_shape(CURSOR_ARROW);
-        if (motion) sb_apply(ui_scrollbar_drag_move(&sb.drag, &g, e->y));
-        else if (e->button == BTN_LEFT && !e->pressed) {
-            sb_apply(ui_scrollbar_drag_move(&sb.drag, &g, e->y));
-            sb.drag.active = 0;
-            ui.dirty = 1;
-            state_save();
-        }
-        return 1;
-    }
-    if (!in_sb) return 0;
-    cursor_shape(CURSOR_ARROW);
-    if (e->wheel && g.max > 0) {
-        if (gal.on) {
-            int cell_w, cell_h, bw, bh;
-            gal_cell(&cell_w, &cell_h, &bw, &bh);
-            gal.top -= cell_h * e->wheel;
-            gal_clamp();
-            check_stale();
-            ui.dirty = 1;
-        } else {
-            scroll_doc_wheel(e, mods);
-        }
-        return 1;
-    }
-    if (e->button == BTN_LEFT && e->pressed && g.max > 0) {
-        int np = ui_scrollbar_drag_begin(&sb.drag, &g, e->y, cur_pos);
-        sb_apply(np);
-        ui.dirty = 1;
-        return 1;
-    }
-    return 1;
-}
-
+static int pdf_context_menu(int X, int Y, int col, int row);
+static void add_point(double x, double y);
+static void constrained(double *bx, double *by);
+static struct view_rect drag_rect(void);
+static int is_markup(int type);
+static void field_cell(int page, const struct view_field *f, int *col, int *row);
+static void field_activate(int page, int index, int col, int row);
+static int can_annotate(void);
+static int annot_at(int page, double px, double py);
+static int annot_resizable(const struct view_annot *a);
+static struct view_rect annot_rect(const struct view_annot *a);
+static void handle_point(const struct view_rect *r, int h, double *x, double *y);
+static void select_annot(int page, const struct view_annot *a);
 static void pointer(const struct pointer_event *e)
 {
+    int release = e->button && !e->pressed && e->button == ptr.button;
     if (e->cancelled) {
-        /* Losing pointer ownership ends the held operation, not a successful click. */
-        int button = e->button;
-        if (button == BTN_LEFT) {
+        /* Cancelling a grab is not a successful click. Pending vertices
+         * are not owned by a held button and retain their preview. */
+        if (e->button == BTN_LEFT) {
             find.in.edit.dragging = prompt.in.edit.dragging = 0;
-            ptr.splitter = ptr.grab = 0;
-            if (sb.drag.active) { sb.drag.active = 0; ui.dirty = 1; }
-            ptr.press_page = ptr.press_link = -1;
-            if (trim.dragging) { trim.dragging = 0; ui.dirty = 1; }
-            if (sel.dragging) sel.dragging = sel.started = sel.final = 0;
-            pdf_drag_cancel();
-            pres.press_link = -1;
+            ptr.press_page = ptr.press_link = pres.press_link = -1;
             if (pres.press > 0) pres.press = 0;
-        } else if (button == BTN_RIGHT) {
-            ptr.right = 0;
-            if (pres.press < 0) pres.press = 0;
-        } else if (button == BTN_MIDDLE) {
-            ptr.mid = 0;
-        }
-        if (rsel.dragging && button == rsel.button) {
-            rsel.dragging = 0;
+        } else if (e->button == BTN_RIGHT && pres.press < 0) pres.press = 0;
+        if (ptr.drag == D_NONE || e->button != ptr.button || ptr.drag >= D_LINE) return;
+        switch (ptr.drag) {
+        case D_TEXT: sel.started = sel.final = 0; break;
+        case D_SELECT: pdf.bx = pdf.ax; pdf.by = pdf.ay; break;
+        case D_RECT:
             if (rsel.prev_tool >= 0) settings.tool = rsel.prev_tool;
             rsel.prev_tool = -1;
-            ui.dirty = 1;
+            break;
+        default: break;
         }
-        if (mag.on && button == mag.button) { mag.on = 0; ui.dirty = 1; }
+        if (ptr.drag >= D_SELECT) pdf_cancel_drag();
+        else drag_set(ptr.drag == D_SCROLL ? ptr.saved_drag : D_NONE, 0);
+        ui.dirty = 1;
         return;
     }
     if (pres.on && doc.open && !prompt.kind) {
@@ -5613,7 +5502,7 @@ static void pointer(const struct pointer_event *e)
     ptr.y = e->y;
     int id = ui_hit_at(e->col, e->row), motion = !e->button && !e->wheel && !e->hwheel && !e->gesture;
     if (!in_area || prompt.kind || list.kind || gal.on) cursor_shape(CURSOR_ARROW);
-    /* What a held button is doing has the pointer until it is let go. */
+    /* The focused line editor owns its own standard UI drag. */
     struct ui_edit *drag = prompt.in.edit.dragging ? &prompt.in.edit : &find.in.edit;
     if (drag->dragging) {
         if (motion || (e->button == BTN_LEFT && !e->pressed)) {
@@ -5641,29 +5530,81 @@ static void pointer(const struct pointer_event *e)
         }
         return;
     }
-    if (sb_pointer(e, mods)) return;
+    {
+        struct scroll_model model = scroll_model();
+        struct ui_scrollbar_geom g = sb_geom();
+        int in_sb = scroll_w > 0 &&
+                    e->x >= ax + aw && e->x < ax + aw + scroll_w && e->y >= ay && e->y < ay + ah;
+        int hover = in_sb && g.max > 0;
+        if (hover != sb.hover) { sb.hover = hover; ui.dirty = 1; }
+        if (sb.drag.active) {
+            cursor_shape(CURSOR_ARROW);
+            if (motion || release) sb_apply(model, ui_scrollbar_drag_move(&sb.drag, &g, e->y));
+            if (release) { drag_set(ptr.saved_drag, 0); ui.dirty = 1; state_save(); }
+            return;
+        }
+        if (in_sb) {
+            cursor_shape(CURSOR_ARROW);
+            if (e->wheel && g.max > 0) {
+                if (gal.on) {
+                    gal.top -= model.cell * e->wheel;
+                    gal_clamp();
+                    check_stale();
+                    ui.dirty = 1;
+                } else goto document_wheel;
+                return;
+            }
+            if (ptr.drag == D_RIGHT && e->button == BTN_RIGHT && !e->pressed) {
+                drag_set(D_NONE, 0);
+                return;
+            }
+            if (ptr.drag == D_NONE || ptr.drag == D_RIGHT || ptr.drag >= D_LINE) {
+                if (e->button == BTN_LEFT && e->pressed && g.max > 0) {
+                    enum drag_mode resume = ptr.drag >= D_LINE ? ptr.drag : D_NONE;
+                    int np = ui_scrollbar_drag_begin(&sb.drag, &g, e->y, model.pos);
+                    drag_set(D_SCROLL, BTN_LEFT);
+                    ptr.saved_drag = resume;
+                    sb_apply(model, np);
+                    ui.dirty = 1;
+                }
+                return;
+            }
+        }
+    }
     if (gal.on) {
-        gal_pointer(e);
+        int cell_w, cell_h, bw, bh;
+        gal_cell(&cell_w, &cell_h, &bw, &bh);
+        if (e->gesture == GESTURE_PINCH) { if (e->scale > 0) gal_size((int)lround(settings.thumbnail_size * e->scale)); return; }
+        if (e->wheel) {
+            /* Ctrl: the thumbnails' size, 4 pixels a step (thumbnailview.cpp). */
+            if (mods & KEYS_CTRL) gal_size(settings.thumbnail_size + GAL_WHEEL * e->wheel);
+            else { gal.top -= cell_h * e->wheel; gal_clamp(); check_stale(); }
+            ui.dirty = 1;
+            return;
+        }
+        if (e->pressed && e->button == BTN_LEFT &&
+            (id >= HIT_GAL || (id >= HIT_GAL_SMALLER && id <= HIT_MODE + 1) || (id >= HIT_MENU && id < HIT_MENU + MENUS)))
+            click(id, e);
         return;
     }
-    if (ptr.splitter) {
-        if (motion || (e->button == BTN_LEFT && !e->pressed)) {
+    switch (ptr.drag) {
+    case D_SPLIT:
+        if (motion || (release)) {
             struct anchor a = anchor_at(ax + aw / 2, ay + ah / 2);
             settings.side_width = base_clamp((int)lround((e->x - ptr.split_offset) / scale), 90, 600);
             relayout_keep(&a, 1);
             viewport_reflow();
             changed();
         }
-        if (e->button == BTN_LEFT && !e->pressed) { ptr.splitter = 0; state_save(); }
+        if (release) { drag_set(D_NONE, 0); state_save(); }
         return;
-    }
-    if (trim.dragging) {
-        if (motion || (e->button == BTN_LEFT && !e->pressed)) {
+    case D_TRIM:
+        if (motion || (release)) {
             point_clamped(trim.page, e->x, e->y, &trim.xb, &trim.yb);
             ui.dirty = 1;
         }
-        if (e->button == BTN_LEFT && !e->pressed) {
-            trim.dragging = 0;
+        if (release) {
+            drag_set(D_NONE, 0);
             if (page_point(e->x, e->y, 0, &px, &py) != trim.page ||
                 fabs(trim.xa - trim.xb) < 1 || fabs(trim.ya - trim.yb) < 1) return;
             trim.box = (struct vl_crop){ fmin(trim.xa, trim.xb) / doc.pw[trim.page],
@@ -5675,34 +5616,31 @@ static void pointer(const struct pointer_event *e)
             ui.toast[0] = 0;
         }
         return;
-    }
-    if (ptr.mid) {
-        if (e->button == BTN_MIDDLE && !e->pressed) {
-            ptr.mid = 0;
-        } else if (motion && e->y != ptr.mid_y) {
+    case D_MIDDLE:
+        if (release) {
+            drag_set(D_NONE, 0);
+        } else if (motion && e->y != ptr.last_y) {
             /* Okular's continuous zoom: up zooms in. */
-            zoom_to(VL_FIXED, zoom_now() * (1 + (ptr.mid_y - e->y) / (500.0 * scale)), ax + aw / 2, ay + ah / 2);
-            ptr.mid_y = e->y;
+            zoom_to(VL_FIXED, zoom_now() * (1 + (ptr.last_y - e->y) / (500.0 * scale)), ax + aw / 2, ay + ah / 2);
+            ptr.last_y = e->y;
         }
         return;
-    }
-    if (ptr.grab) {
-        if (e->button == BTN_LEFT && !e->pressed) {
-            ptr.grab = 0;
+    case D_PAN:
+        if (release) {
+            drag_set(D_NONE, 0);
             int k = link_at(e->x, e->y, &page);
             if (ptr.moved < 10 * scale && ptr.press_link >= 0 && k == ptr.press_link && page == ptr.press_page) {
                 follow_link(page, k);
             }
         } else if (motion) {
-            int dx = e->x - ptr.grab_x, dy = e->y - ptr.grab_y;
+            int dx = e->x - ptr.last_x, dy = e->y - ptr.last_y;
             ptr.moved += abs(dx) + abs(dy);
-            ptr.grab_x = e->x;
-            ptr.grab_y = e->y;
+            ptr.last_x = e->x;
+            ptr.last_y = e->y;
             scroll_by(-dx, -dy);
         }
         return;
-    }
-    if (sel.dragging) {
+    case D_TEXT:
         if (motion) {
             if (!sel.started && abs(e->x - sel.press_x) + abs(e->y - sel.press_y) > 5 * scale) sel.started = 1;
             int i = sel.started ? page_point(e->x, e->y, 1, &px, &py) : -1;
@@ -5713,8 +5651,8 @@ static void pointer(const struct pointer_event *e)
                 sel.mode = VIEW_SELECT_CHARS;
                 sel.pending = 1;
             }
-        } else if (e->button == BTN_LEFT && !e->pressed) {
-            sel.dragging = 0;
+        } else if (release) {
+            drag_set(D_NONE, 0);
             if (sel.started) {
                 sel.final = 1;
                 if (!sel.pending && !sel.round && !sel.waiting) {
@@ -5727,158 +5665,254 @@ static void pointer(const struct pointer_event *e)
             }
         }
         return;
+    case D_MAG:
+        if (motion) mag_move(e->x, e->y);
+        else if (e->button && !e->pressed) { drag_set(D_NONE, 0); ui.dirty = 1; }
+        return;
+    case D_RECT:
+        if (e->wheel || e->hwheel || e->gesture || (e->button && e->button != ptr.button)) return;
+rectangle_motion:
+        rsel.x1 = base_clamp(e->x, ax, ax + aw) - ax + v.sx;
+        rsel.y1 = base_clamp(e->y, ay, ay + ah) - ay + v.sy;
+        ui.dirty = 1;
+        if (release) {
+            /* The rectangle let go (pageview.cpp mouseReleaseEvent): <= 8x8 is nothing. */
+            drag_set(D_NONE, 0);
+            int x0 = rsel.x0 < rsel.x1 ? rsel.x0 : rsel.x1, x1 = rsel.x0 < rsel.x1 ? rsel.x1 : rsel.x0;
+            int y0 = rsel.y0 < rsel.y1 ? rsel.y0 : rsel.y1, y1 = rsel.y0 < rsel.y1 ? rsel.y1 : rsel.y0;
+            int tool = settings.tool;
+            if (x1 - x0 <= 8 && y1 - y0 <= 8) {
+                if (rsel.prev_tool >= 0) settings.tool = rsel.prev_tool;
+                rsel.prev_tool = -1;
+            } else if (tool == TOOL_ZOOM) {
+                double zoom = fmin(aw / (double)(x1 - x0 > 0 ? x1 - x0 : 1), ah / (double)(y1 - y0 > 0 ? y1 - y0 : 1));
+                double nx = (x0 + x1) / (2.0 * (doc.full_w > 0 ? doc.full_w : 1)), ny = (y0 + y1) / (2.0 * (doc.full_h > 0 ? doc.full_h : 1));
+                double f = zoom_now();
+                if (f <= VL_ZOOM_MAX || zoom <= 1) f *= zoom;
+                v.mode = VL_FIXED;
+                v.zoom = fmin(fmax(f, VL_ZOOM_MIN), VL_ZOOM_MAX);
+                layout();
+                v.sx = (int)(nx * doc.full_w) - aw / 2;
+                v.sy = (int)(ny * doc.full_h) - ah / 2;
+                clamp_scroll();
+                ui.follow_thumbs = 1;
+                changed();
+            } else if (tool == TOOL_TABLE) {
+                table_clear();
+                table.on = 1; table.x0 = x0; table.y0 = y0; table.x1 = x1; table.y1 = y1;
+                for (int i = 0; i < doc.pages && table.nparts < 16; i++) {
+                    const struct vl_item *it = &doc.item[i];
+                    if (it->hidden || it->x >= x1 || it->x + it->w <= x0 || it->y >= y1 || it->y + it->h <= y0) continue;
+                    int *p = table.part[table.nparts];
+                    table.item[table.nparts] = *it;
+                    table.part_page[table.nparts++] = i;
+                    p[0] = x0 > it->x ? x0 : it->x; p[1] = y0 > it->y ? y0 : it->y;
+                    p[2] = x1 < it->x + it->w ? x1 : it->x + it->w; p[3] = y1 < it->y + it->h ? y1 : it->y + it->h;
+                }
+                if (!words_ask(2, x0, y0, x1, y1)) table_ready();
+            } else if (tool == TOOL_AREA && !words_ask(1, x0, y0, x1, y1)) area_menu();
+        }
+        return;
+    default: break;
     }
-    if (mouse_tool_pointer(e)) return;
-    if (pdf_pointer(e, in_area)) {
+    /* PDF page interactions take priority over document gestures. */
+    {
+        if (ptr.drag >= D_SELECT) {
+            if (ptr.drag >= D_LINE) {
+                /* A pending vertex must not swallow the controls above the page. */
+                if (e->button && e->pressed && id >= 0) goto document_pointer;
+                if (e->button && !in_area) { ui.dirty = 1; return; }
+                /* Focus loss sends an offscreen hover; leave the preview in place. */
+                if (!e->button && e->x == -1 && e->y == -1) { ui.dirty = 1; return; }
+            }
+            if (e->wheel || e->hwheel || e->gesture) goto document_pointer;
+            point_clamped(pdf.dpage, e->x, e->y, &pdf.bx, &pdf.by);
+            int m = abs(e->x - pdf.press_x) > abs(e->y - pdf.press_y) ? abs(e->x - pdf.press_x) : abs(e->y - pdf.press_y);
+            if (m > pdf.moved) pdf.moved = m;
+            if (!e->button) {
+                if (ptr.drag == D_DRAW && pdf.tool == T_INK && pdf.npts) {
+                    double lx, ly, X, Y;
+                    to_screen(pdf.dpage, pdf.pts[2 * pdf.npts - 2], pdf.pts[2 * pdf.npts - 1], &lx, &ly);
+                    to_screen(pdf.dpage, pdf.bx, pdf.by, &X, &Y);
+                    if (fabs(X - lx) + fabs(Y - ly) >= 2) add_point(pdf.bx, pdf.by);
+                }
+                ui.dirty = 1;
+                return;
+            }
+            if (e->button != BTN_LEFT) { ui.dirty = 1; return; }
+            if (e->pressed) {
+                if (ptr.drag >= D_LINE) {
+                    double bx = pdf.bx, by = pdf.by;
+                    constrained(&bx, &by);
+                    int line = ptr.drag == D_LINE;
+                    /* Okular's polygon closes by a click on its first corner. */
+                    double fx, fy;
+                    to_screen(pdf.dpage, pdf.pts[0], pdf.pts[1], &fx, &fy);
+                    if (line || (pdf.npts >= 3 && fabs(e->x - fx) <= 8 * scale && fabs(e->y - fy) <= 8 * scale)) {
+                        drag_set(D_NONE, 0);
+                        if (line) { pdf.npts = 0; add_point(pdf.ax, pdf.ay); add_point(bx, by); }
+                        struct job j = pdf_edit(VIEW_PDF_CREATE, pdf.dpage, 0, 0, line ? T_LINE : T_POLYGON, NULL, 0, 0, 0, 0, NULL);
+                        push_job(&j, 0);
+                        pdf.npts = 0;
+                        ui.dirty = 1;
+                        return;
+                    }
+                    if (pdf.npts < VIEW_PDF_POINTS) add_point(bx, by);
+                    pdf.ax = bx; pdf.ay = by;
+                }
+                ui.dirty = 1;
+                return;
+            }
+            if (ptr.drag == D_SELECT) {
+                drag_set(D_NONE, 0);
+                const struct view_annot *a = selected();
+                if (!a || pdf.moved < 3 * scale) { ui.dirty = 1; return; }
+                struct view_rect r = drag_rect();
+                struct job j = pdf_edit(VIEW_PDF_MOVE, pdf.dpage, a->object, a->generation, 0, &r, 0, 0, 0, 0, NULL);
+                push_job(&j, 0);
+                pdf.pending = 1;
+                pdf.pending_rect = r;
+            } else if (ptr.drag == D_DRAW) {
+                drag_set(D_NONE, 0);
+                if (pdf.tool) {
+                    int tool = pdf.tool, moved = pdf.moved >= 3 * scale;
+                    double bx = pdf.bx, by = pdf.by;
+                    constrained(&bx, &by);
+                    int centered = tool == T_POPUP ? 10 : tool == T_STAMP && !moved ? 32 : 0;
+                    struct view_rect box = { (float)(pdf.ax - centered), (float)(pdf.ay - centered),
+                        (float)(centered ? pdf.ax + centered : bx), (float)(centered ? pdf.ay + centered : by), 0 };
+                    int markup = is_markup(tools[tool].type);
+                    if (tool == T_LINE) {
+                        if (!moved) { drag_set(D_LINE, 0); ui.dirty = 1; return; }
+                        pdf.npts = 0;
+                        add_point(pdf.ax, pdf.ay); add_point(bx, by);
+                    }
+                    if (tool == T_POPUP || (tool == T_INK ? pdf.npts >= 2 : moved || centered)) {
+                        int points = tool == T_INK || tool == T_LINE;
+                        struct job j = pdf_edit(VIEW_PDF_CREATE, pdf.dpage, 0, 0, tool, points || markup ? NULL : &box,
+                                                0, 0, 0, 0, NULL);
+                        if (markup) { /* Preserve drag direction for text selection. */
+                            j.req.ax = box.x0; j.req.ay = box.y0; j.req.bx = box.x1; j.req.by = box.y1;
+                        }
+                        if (tool == T_POPUP || tool == T_TYPEWRITER || tool == T_INLINE) {
+                            pdf.ed.create = j;
+                            pdf.ed.what = E_NEW;
+                            prompt_open(P_PDF_TEXT, tool == T_POPUP ? _("Pop-up Note text:") : tool == T_TYPEWRITER ? _("Typewriter text:") : _("Inline Note text:"),
+                                        "", &(struct ui_edit_spec){ .flags = UI_EDIT_SHIFT_ENTER, .max_bytes = VIEW_TEXT - 1 });
+                        } else push_job(&j, 0);
+                    } else if (tool == T_TYPEWRITER || tool == T_INLINE) toast(0, "%s", _("Drag to place the text's corners."));
+                    pdf.npts = 0;
+                }
+            }
+            ui.dirty = 1;
+            return;
+        }
+        if (!pdf_on() || !in_area || !e->pressed || e->button != BTN_LEFT || id >= 0) goto document_pointer;
+        int i = page_point(e->x, e->y, 0, &px, &py);
+        /* The fields first: Okular's widgets are over the page. */
+        if (pdf.forms && i >= 0) {
+            const struct page *pg = &doc.page[i];
+            int k = -1;
+            for (int f = pg->nfield - 1; f >= 0; f--)
+                if (px >= pg->field[f].x0 && px <= pg->field[f].x1 && py >= pg->field[f].y0 && py <= pg->field[f].y1) { k = f; break; }
+            if (k >= 0) {
+                int col, row;
+                ui.focus = FOCUS_DOC;
+                field_cell(i, &pg->field[k], &col, &row);
+                field_activate(i, k, col, row);
+                ui.dirty = 1;
+                return;
+            }
+        }
+        if (pdf.tool) {
+            ui.focus = FOCUS_DOC;
+            unselect();
+            if (can_annotate() && i >= 0) {
+                pdf.dpage = i; pdf.ax = pdf.bx = px; pdf.ay = pdf.by = py;
+                pdf.press_x = e->x; pdf.press_y = e->y; pdf.moved = pdf.npts = 0;
+                drag_set(pdf.tool == T_POLYGON ? D_POLYGON : D_DRAW, BTN_LEFT);
+                if (pdf.tool == T_POLYGON || pdf.tool == T_INK) add_point(px, py);
+            }
+            ui.dirty = 1;
+            return;
+        }
+        if (settings.tool != TOOL_BROWSE) goto document_pointer;
+        int h = 0, annot_page = i, k = -1;
+        const struct view_annot *sel_a = pdf.sobject ? selected() : NULL;
+        if (sel_a && annot_resizable(sel_a)) {
+            struct view_rect r = annot_rect(sel_a);
+            for (int j = 0; j < 8; j++) {
+                double hx, hy, sx, sy;
+                handle_point(&r, handles[j], &hx, &hy);
+                to_screen(pdf.spage, hx, hy, &sx, &sy);
+                if (fabs(e->x - sx) <= 5 * scale + 1 && fabs(e->y - sy) <= 5 * scale + 1) { h = handles[j]; break; }
+            }
+        }
+        if (h) { annot_page = pdf.spage; k = (int)(sel_a - doc.page[pdf.spage].annot); }
+        else if (i >= 0) k = annot_at(i, px, py);
+        if (k < 0) { if (pdf.sobject) unselect(); goto document_pointer; } /* Okular: outside click unselects */
+        const struct view_annot *a = &doc.page[annot_page].annot[k];
+        ui.focus = FOCUS_DOC;
+        select_annot(annot_page, a);
+        if (e->clicks >= 2) { edit_selected(E_CONTENTS); ui.dirty = 1; return; }
+        if (h ? annot_resizable(a) : (annot_editable(a) && !is_markup(a->type))) {
+            drag_set(D_SELECT, BTN_LEFT); pdf.dpage = annot_page; pdf.handle = h; pdf.orig = annot_rect(a);
+            point_clamped(annot_page, e->x, e->y, &pdf.ax, &pdf.ay);
+            pdf.bx = pdf.ax; pdf.by = pdf.ay; pdf.press_x = e->x; pdf.press_y = e->y; pdf.moved = 0;
+        }
         ui.dirty = 1;
         return;
     }
+document_pointer:;
     if (e->gesture == GESTURE_PINCH) {
         if (in_area && e->scale > 0) zoom_to(VL_FIXED, zoom_now() * e->scale, e->x, e->y);
         return;
     }
     if (e->wheel || e->hwheel) {
-        if (doc.open && side_cols && e->x >= 0 && e->x < side_px && e->row >= 3 && e->row <= side_last()) {
-            if (!e->wheel || pdf_sidebar(3, e->wheel, 0)) return;
-            if (ui.tab == TAB_CONTENTS) side_wheel(e->wheel, doc.noutline, &ui.toc_top, &ui.toc_sel);
-            else if (ui.tab == TAB_BOOKMARKS) side_wheel(e->wheel, bookmark_count(), &ui.bm_top, &ui.bm_sel);
-            else if (ui.tab == TAB_THUMBNAILS) {
-                long long next = (long long)ui.thumb_top - 3LL * ch * e->wheel;
-                int max = thumb_max_top();
-                ui.thumb_top = next < 0 ? 0 : next > max ? max : (int)next;
-                ui.follow_thumbs = 0;
-            }
-            ui.dirty = 1;
+        if (doc.open && side_cols && e->x >= 0 && e->x < side_px && e->row >= 3 && e->row <= (nrows - 1 - !!(find.bar || prompt.kind))) {
+            if (e->wheel) sidebar_event(SIDE_WHEEL, e->wheel, 0);
         } else if (in_area && (mods & KEYS_CTRL) && e->wheel) {
             /* Okular: a step (120) times 1 + 120 / 500, at the pointer. */
             double f = zoom_now();
             for (int k = 0; k < abs(e->wheel); k++) f *= e->wheel > 0 ? 1 + 120 / 500.0 : 1 - 120 / 500.0;
             zoom_to(VL_FIXED, f, e->x, e->y);
         } else if (in_area) {
-            scroll_doc_wheel(e, mods);
+document_wheel:;
+            int times = mods & KEYS_SHIFT ? 10 : 1; /* Okular: Shift, ten times as far */
+            int limit = doc.full_h > ah ? doc.full_h - ah : 0;
+            if (doc.open && settings.paged && ((e->wheel > 0 && v.sy <= 0) || (e->wheel < 0 && v.sy >= limit))) {
+                int page = paged_next_page(e->wheel > 0 ? -1 : 1);
+                if (doc.item[page].hidden) {
+                    struct pos to = pos_page(page);
+                    const struct vl_item *it = &doc.item[page];
+                    int y = e->wheel > 0 && doc.full_h > ah ? doc.full_h - ah : 0;
+                    to.ny = (y - it->y) / (double)it->h;
+                    go(to);
+                }
+                if (e->hwheel) scroll_by(3 * ch * e->hwheel * times, 0);
+            } else scroll_by(3 * ch * e->hwheel * times, -3 * ch * e->wheel * times);
         }
         return;
     }
     if (!e->button) {
         /* Browse: the right button moved 5 pixels from its press is Area
          * Selection until let go (pageview.cpp mouseMoveEvent). */
-        if (ptr.right && settings.tool == TOOL_BROWSE && doc.open && (e->buttons & 2) &&
+        if (ptr.drag == D_RIGHT && settings.tool == TOOL_BROWSE && doc.open && (e->buttons & 2) &&
             (abs(e->x - ptr.press_x) > 5 * scale || abs(e->y - ptr.press_y) > 5 * scale)) {
-            ptr.right = 0;
             rsel.prev_tool = TOOL_BROWSE;
             settings.tool = TOOL_AREA;
-            rsel_start(ptr.press_x, ptr.press_y, BTN_RIGHT);
-            mouse_tool_pointer(e);
-            return;
+            drag_set(D_RECT, BTN_RIGHT);
+            rsel.x0 = ptr.press_x - ax + v.sx;
+            rsel.y0 = ptr.press_y - ay + v.sy;
+            goto rectangle_motion;
         }
         cursor_shape(settings.tool == TOOL_TEXT && in_area && !list.kind && !prompt.kind &&
                      page_point(e->x, e->y, 0, &px, &py) >= 0 ? CURSOR_TEXT : CURSOR_ARROW);
         return;
     }
-    if (e->button == BTN_LEFT && e->pressed && side_px && e->x >= side_px && e->x < ax &&
-        e->y >= ay && e->y < ay + ah) {
-        ptr.splitter = 1;
-        ptr.split_offset = e->x - side_px;
-        ui.focus = FOCUS_SIDEBAR;
-        return;
-    }
-    if (e->pressed && e->y >= ay) {
-        if (in_area) ui.focus = FOCUS_DOC;
-        else if (side_px && e->x < side_px && (!find.bar || e->row < nrows - 1)) ui.focus = FOCUS_SIDEBAR;
-        ui.dirty = 1;
-    }
-    if (id == HIT_FIND_INPUT && e->button == BTN_MIDDLE && e->pressed) {
-        click(id, e); find.failed = 0; find.typed = base_monotonic(); return;
-    }
-    if (e->pressed && e->button == BTN_RIGHT && id >= HIT_BOOKMARK && id < HIT_BOOKMARK + 1000000) {
-        int bpage = id - HIT_BOOKMARK;
-        const char *const labels[2] = { _("Rename Bookmark"), _("Remove Bookmark") };
-        ui.focus = FOCUS_SIDEBAR;
-        int k = menu_pick(e->col, e->row + 1, labels, 2, 0);
-        if (k == 0 && bpage >= 0 && bpage < doc.pages && doc.bookmark[bpage]) {
-            prompt_open(P_BOOKMARK, _("Bookmark name:"), doc.bookmark[bpage], 0);
-            prompt.then = bpage;
-        } else if (k == 1) {
-            bookmark_remove(bpage);
-        }
-        ui.dirty = 1;
-        return;
-    }
-    if (e->pressed && e->button == BTN_LEFT && id >= 0) {
-        click(id, e);
-        return;
-    }
-    if (!in_area || !doc.open) return;
-    if (trim.picking && e->button == BTN_LEFT && e->pressed) {
-        int i = page_point(e->x, e->y, 0, &px, &py);
-        if (i >= 0) {
-            trim.dragging = 1; trim.page = i;
-            trim.xa = trim.xb = px; trim.ya = trim.yb = py;
-        }
-        return;
-    }
-    if (e->pressed) {
-        int t = settings.tool;
-        if (t == TOOL_ZOOM && (e->button == BTN_LEFT || e->button == BTN_RIGHT)) {
-            if (e->button == BTN_LEFT) rsel_start(e->x, e->y, BTN_LEFT);
-            else zoom_step(0); /* Okular: the right button zooms out */
-            return;
-        }
-        if (t == TOOL_AREA && e->button == BTN_LEFT) { rsel_start(e->x, e->y, BTN_LEFT); return; }
-        if (t == TOOL_TABLE && e->button == BTN_LEFT) {
-            if (!table.on) rsel_start(e->x, e->y, BTN_LEFT);
-            else {
-                int cx = e->x - ax + v.sx, cy = e->y - ay + v.sy;
-                for (int k = 0; k < table.nparts; k++) {
-                    const int *p = table.part[k];
-                    if (cx < p[0] || cx >= p[2] || cy < p[1] || cy >= p[3]) continue;
-                    table.guessed = 0;
-                    int fl = abs(p[0] - cx), fr = abs(p[2] - cx), ft = abs(p[1] - cy), fb = abs(p[3] - cy);
-                    int col = (ft < fb ? ft : fb) < (fl < fr ? fl : fr);
-                    double size = col ? table.x1 - table.x0 : table.y1 - table.y0, *lines = col ? table.cols : table.rows;
-                    int *n = col ? &table.ncols : &table.nrows, origin = col ? table.x0 : table.y0, at = col ? cx : cy, del = 0;
-                    for (int i = 0; i < *n; i++) {
-                        if (abs(origin + (int)(lines[i] * size + .5) - at) <= 3) {
-                            memmove(lines + i, lines + i + 1, sizeof *lines * (size_t)(*n - i - 1));
-                            (*n)--; del = 1; break;
-                        }
-                    }
-                    if (!del && *n < TABLE_LINES) {
-                        double x = (at - origin) / size;
-                        int i = *n;
-                        while (i > 0 && lines[i - 1] > x) { lines[i] = lines[i - 1]; i--; }
-                        lines[i] = x; (*n)++;
-                    }
-                }
-                ui.dirty = 1;
-            }
-            return;
-        }
-        if (t == TOOL_TABLE && e->button == BTN_RIGHT && table.on) {
-            struct item it[1] = { { _("Copy Table Contents to Clipboard"), "", A_TABLE_COPY, 0 } };
-            do_action(run_menu(e->col, e->row + 1, it, 1));
-            return;
-        }
-        if (t == TOOL_MAGNIFIER && e->button != BTN_MIDDLE) {
-            mag.on = 1; mag.button = e->button;
-            mag.w = (int)lround(MAG_W * scale); mag.h = (int)lround(MAG_H * scale);
-            free(mag.px_buf);
-            mag.px_buf = malloc(sizeof *mag.px_buf * (size_t)mag.w * (size_t)mag.h);
-            mag.done_seq = -1; mag.page = -1;
-            if (!mag.px_buf) mag.on = 0;
-            else mag_move(e->x, e->y);
-            return;
-        }
-    }
-    if (e->button == BTN_MIDDLE && e->pressed) {
-        ptr.mid = 1;
-        ptr.mid_y = e->y;
-    } else if (e->button == BTN_RIGHT && e->pressed) {
-        ptr.press_x = e->x;
-        ptr.press_y = e->y;
-        ptr.right = 1;
-    } else if (e->button == BTN_RIGHT && !e->pressed && ptr.right && abs(e->x - ptr.press_x) + abs(e->y - ptr.press_y) < 10 * scale) {
-        ptr.right = 0;
+    if (ptr.drag == D_RIGHT && release) {
+        drag_set(D_NONE, 0);
+        if (!in_area || !doc.open || abs(e->x - ptr.press_x) + abs(e->y - ptr.press_y) >= 10 * scale) return;
         if (!pdf_context_menu(e->x, e->y, e->col, e->row)) {
             ctx.link = link_at(e->x, e->y, &ctx.page);
             if (ctx.page >= 0) {
@@ -5901,12 +5935,114 @@ static void pointer(const struct pointer_event *e)
                 if (n) do_action(run_menu(e->col, e->row, it, n));
             }
         }
+        return;
+    }
+    if (e->button == BTN_LEFT && e->pressed && side_px && e->x >= side_px && e->x < ax &&
+        e->y >= ay && e->y < ay + ah) {
+        drag_set(D_SPLIT, BTN_LEFT);
+        ptr.split_offset = e->x - side_px;
+        ui.focus = FOCUS_SIDEBAR;
+        return;
+    }
+    if (e->pressed && e->y >= ay) {
+        if (in_area) ui.focus = FOCUS_DOC;
+        else if (side_px && e->x < side_px && (!find.bar || e->row < nrows - 1)) ui.focus = FOCUS_SIDEBAR;
+        ui.dirty = 1;
+    }
+    if (id == HIT_FIND_INPUT && e->button == BTN_MIDDLE && e->pressed) {
+        click(id, e); find.failed = 0; find.typed = base_monotonic(); return;
+    }
+    if (e->pressed && e->button == BTN_RIGHT && id >= HIT_BOOKMARK && id < HIT_BOOKMARK + 1000000) {
+        int bpage = id - HIT_BOOKMARK;
+        const char *const labels[2] = { _("Rename Bookmark"), _("Remove Bookmark") };
+        ui.focus = FOCUS_SIDEBAR;
+        int k = menu_pick(e->col, e->row + 1, labels, 2, 0);
+        if (k == 0 && bpage >= 0 && bpage < doc.pages && doc.bookmark[bpage]) {
+            prompt_open(P_BOOKMARK, _("Bookmark name:"), doc.bookmark[bpage], NULL);
+            prompt.then = bpage;
+        } else if (k == 1) {
+            bookmark_remove(bpage);
+        }
+        ui.dirty = 1;
+        return;
+    }
+    if (e->pressed && e->button == BTN_LEFT && id >= 0) {
+        click(id, e);
+        return;
+    }
+    if (!in_area || !doc.open) return;
+    if (trim.picking && e->button == BTN_LEFT && e->pressed) {
+        int i = page_point(e->x, e->y, 0, &px, &py);
+        if (i >= 0) {
+            drag_set(D_TRIM, BTN_LEFT); trim.page = i;
+            trim.xa = trim.xb = px; trim.ya = trim.yb = py;
+        }
+        return;
+    }
+    if (e->pressed) {
+        int t = settings.tool;
+        if (t == TOOL_ZOOM && e->button == BTN_RIGHT) { zoom_step(0); return; }
+        if (e->button == BTN_LEFT && (t == TOOL_ZOOM || t == TOOL_AREA || (t == TOOL_TABLE && !table.on))) {
+            drag_set(D_RECT, BTN_LEFT);
+            rsel.x0 = e->x - ax + v.sx;
+            rsel.y0 = e->y - ay + v.sy;
+            goto rectangle_motion;
+        }
+        if (t == TOOL_TABLE && e->button == BTN_LEFT) {
+            int cx = e->x - ax + v.sx, cy = e->y - ay + v.sy;
+            for (int k = 0; k < table.nparts; k++) {
+                const int *p = table.part[k];
+                if (cx < p[0] || cx >= p[2] || cy < p[1] || cy >= p[3]) continue;
+                table.guessed = 0;
+                int fl = abs(p[0] - cx), fr = abs(p[2] - cx), ft = abs(p[1] - cy), fb = abs(p[3] - cy);
+                int col = (ft < fb ? ft : fb) < (fl < fr ? fl : fr);
+                double size = col ? table.x1 - table.x0 : table.y1 - table.y0, *lines = col ? table.cols : table.rows;
+                int *n = col ? &table.ncols : &table.nrows, origin = col ? table.x0 : table.y0, at = col ? cx : cy, del = 0;
+                for (int i = 0; i < *n; i++) {
+                    if (abs(origin + (int)(lines[i] * size + .5) - at) <= 3) {
+                        memmove(lines + i, lines + i + 1, sizeof *lines * (size_t)(*n - i - 1));
+                        (*n)--; del = 1; break;
+                    }
+                }
+                if (!del && *n < TABLE_LINES) {
+                    double x = (at - origin) / size;
+                    int i = *n;
+                    while (i > 0 && lines[i - 1] > x) { lines[i] = lines[i - 1]; i--; }
+                    lines[i] = x; (*n)++;
+                }
+            }
+            ui.dirty = 1;
+            return;
+        }
+        if (t == TOOL_TABLE && e->button == BTN_RIGHT && table.on) {
+            struct item it[1] = { { _("Copy Table Contents to Clipboard"), "", A_TABLE_COPY, 0 } };
+            do_action(run_menu(e->col, e->row + 1, it, 1));
+            return;
+        }
+        if (t == TOOL_MAGNIFIER && e->button != BTN_MIDDLE) {
+            drag_set(D_MAG, e->button);
+            mag.w = (int)lround(MAG_W * scale); mag.h = (int)lround(MAG_H * scale);
+            free(mag.px_buf);
+            mag.px_buf = malloc(sizeof *mag.px_buf * (size_t)mag.w * (size_t)mag.h);
+            mag.done_seq = -1; mag.page = -1;
+            if (!mag.px_buf) drag_set(D_NONE, 0);
+            else mag_move(e->x, e->y);
+            return;
+        }
+    }
+    if (e->button == BTN_MIDDLE && e->pressed) {
+        drag_set(D_MIDDLE, BTN_MIDDLE);
+        ptr.last_y = e->y;
+    } else if (e->button == BTN_RIGHT && e->pressed) {
+        ptr.press_x = e->x;
+        ptr.press_y = e->y;
+        drag_set(D_RIGHT, BTN_RIGHT);
     } else if (e->button == BTN_LEFT && e->pressed) {
         ptr.press_link = link_at(e->x, e->y, &ptr.press_page);
         if (settings.tool == TOOL_BROWSE) {
-            ptr.grab = 1;
-            ptr.grab_x = e->x;
-            ptr.grab_y = e->y;
+            drag_set(D_PAN, BTN_LEFT);
+            ptr.last_x = e->x;
+            ptr.last_y = e->y;
             ptr.moved = 0;
             return;
         }
@@ -5923,7 +6059,7 @@ static void pointer(const struct pointer_event *e)
         }
         sel_clear();
         if (i < 0) return;
-        sel.dragging = 1;
+        drag_set(D_TEXT, BTN_LEFT);
         sel.started = 0;
         sel.pa = sel.pb = i;
         sel.xa = sel.xb = px;
@@ -5955,7 +6091,32 @@ static void handle(int key)
         return;
     }
     if (pres.on && doc.open && ui.focus != FOCUS_PROMPT) {
-        pres_key(key, keys_modifiers());
+        int mods = keys_modifiers();
+        int act = key_action(key, mods);
+        if (act == ACT_QUIT) {
+            do_action(A_QUIT);
+            return;
+        }
+        if (act == ACT_CANCEL) { /* the bar, else back to the document */
+            if (pres.bar) { pres.bar = 0; ui.dirty = 1; }
+            else pres_exit();
+            return;
+        }
+        /* The actions it has (setupActions): back and forward, and Ctrl+Home
+         * and Ctrl+End (first_page, last_page) as Home and End. */
+        if (act == ACT_BACK || act == ACT_FORWARD) {
+            hist_move(act == ACT_BACK ? -1 : 1);
+            pres_go(current_page());
+            return;
+        }
+        if ((mods & (KEYS_CTRL | KEYS_ALT)) && !(mods == KEYS_CTRL && (key == K_BOL || key == K_EOL))) return;
+        switch (key) {
+        case K_LEFT: case '\b': case K_PGUP: case K_UP: pres_go(pres.page - 1); break;
+        case K_RIGHT: case ' ': case K_PGDN: case K_DOWN: pres_go(pres.page + 1); break;
+        case K_BOL: pres_go(0); break;
+        case K_EOL: pres_go(doc.pages - 1); break;
+        case 'b': case 'B': pres.black = !pres.black; ui.dirty = 1; break; /* switch_blackscreen_mode */
+        }
         return;
     }
     int mods = keys_modifiers();
@@ -6000,27 +6161,83 @@ static void handle(int key)
     if (ui.focus == FOCUS_PROMPT) {
         key_prompt(key, mods);
     } else if (ui.focus == FOCUS_LIST) {
-        if (list_move(key, &list.sel, list.n, side_last() - 1 - 5)) {
+        if (list_move(key, &list.sel, list.n, (nrows - 1 - !!(find.bar || prompt.kind)) - 1 - 5)) {
             /* moved */
         } else if (key == '\n' && list.kind == L_EMBEDDED) {
-            save_embedded();
+            save_named(P_SAVE, 0, NULL, NULL, NULL);
         } else if (key == '\n' || key_list_action(key, mods) == ACT_CANCEL) {
             list_close(); /* q is Esc here */
         }
         ui.dirty = 1;
-    } else if (gal.on && ui.focus != FOCUS_FIND && key_gallery(key, mods)) {
-        /* Browse mode's */
-    } else if (!key_global(key, mods)) {
+    } else {
+        if (gal.on && ui.focus != FOCUS_FIND) {
+            int cell_w, cell_h, bw, bh, n = gal_count();
+            int cols = gal_columns(&cell_w, &cell_h, &bw, &bh), rows = ah / cell_h > 0 ? ah / cell_h : 1;
+            int to = gal.sel, list_act = key_list_action(key, mods);
+            if (list_act == ACT_UP) {
+                char dir[PATH_MAX];
+                const char *path = gal.folder ? gal.dir : doc.path, *want = basename(path);
+                if (*want && base_path_parent(path, dir, sizeof dir) == 0) gal_go(dir, want, 1);
+                return;
+            }
+            if (mods & (KEYS_CTRL | KEYS_ALT)) goto global_keys;
+            if (list_act == ACT_CANCEL) return; /* Browse is what Esc (and q, a list's) goes back to */
+            switch (key) {
+            case K_LEFT: to--; break;
+            case K_RIGHT: to++; break;
+            case K_UP: to -= cols; break;
+            case K_DOWN: to += cols; break;
+            case K_PGUP: to -= rows * cols; break;
+            case K_PGDN: to += rows * cols; break;
+            case K_BOL: to = 0; break;
+            case K_EOL: to = n - 1; break;
+            case '\n': gal_activate(gal.sel); return;
+            default: goto global_keys;
+            }
+            if (n) { gal.sel = base_clamp(to, 0, n - 1); gal_into_sight(); check_stale(); }
+            ui.dirty = 1;
+            return;
+        }
+global_keys:;
+        if (doc.open) {
+            int undo = ui.focus != FOCUS_FIND;
+            int pdf_action_key = !pdf_on() ? A_NONE : act == ACT_SAVE ? A_SAVE : act == ACT_SAVE_AS ? A_SAVE_AS :
+                undo && act == ACT_UNDO ? A_UNDO : undo && act == ACT_REDO ? A_REDO : A_NONE;
+            if (pdf_action_key != A_NONE) { do_action(pdf_action_key); return; }
+            if (mods == KEYS_ALT && key >= '0' && key <= '9') {
+                for (int t = 1; t < T_COUNT; t++) if (tools[t].alt == key) { choose_tool(t); return; }
+                if (key == '9') { toast(0, "%s", _("The Arrow tool needs line endings, which cannot be set yet.")); return; }
+            }
+        }
+        /* The terminal already encodes Ctrl+digit as a distinct key. F4/F7
+         * have always accepted modifiers, as have the Ctrl+B/G control codes. */
+        int chord_mods = mods;
+        if (key == K_F1 + 3 || key == K_F1 + 6) chord_mods = 0;
+        else if ((key == 2 || key == 7) && (mods & KEYS_CTRL)) chord_mods = KEYS_CTRL;
+        else if (key > K_CTRL_0 && key <= K_CTRL_0 + 6) chord_mods = KEYS_CTRL;
+        const struct ui_command *command = ui_command_match(&view_commands, key, mods, 0);
+        if (!command && chord_mods != mods) command = ui_command_match(&view_commands, key, chord_mods, 0);
+        if (command && (doc.open || command->id != A_ANNOTATE) &&
+            ((command->id != A_INFO_PANEL && command->id != A_ROTATE_RIGHT &&
+              command->id != A_ROTATE_LEFT) || gal_info_able())) {
+            ui_command_invoke(&view_commands, command->id);
+            return;
+        }
+        if (mods == KEYS_ALT && key > 0 && key < 0x80) {
+            const char *keys = "fevgts", *at = strchr(keys, key);
+            if (at && *at) {
+                open_menu((int)(at - keys));
+                return;
+            }
+        }
         if (ui.focus == FOCUS_FIND) key_find(key, mods);
-        else if (ui.focus == FOCUS_SIDEBAR) key_sidebar(key, mods);
+        else if (ui.focus == FOCUS_SIDEBAR) sidebar_event(SIDE_KEY, key, mods);
         else key_doc(key, mods);
     }
 }
 
 /* Gwenview's Browse mode (see gal): the grid, its keys and pointer, the
  * folder's items, and the switches between the modes. */
-#define FOLDER_RGB      theme_rgb(THEME_ACCENT, 0x3DAEE9) /* Breeze's folder icon */
-#define ARCHIVE_RGB     theme_rgb(THEME_WARNING, 0xC8A050)
 
 /* Folders and archives first, in the order chosen (Gwenview's
  * SortedDirModel): a folder's size is its number of items. */
@@ -6034,28 +6251,23 @@ static int gal_item_order(const void *pa, const void *pb)
     return settings.sort_desc ? -r : r;
 }
 
-static void gal_clear_items(void)
+/* A folder's folders and the archives view opens, not the hidden ones
+ * (Gwenview's ShowHiddenFiles is off), read as the user. */
+static void gal_list(const char *dir)
 {
     for (int i = 0; i < gal.nitem; i++) free(gal.item[i].name);
     free(gal.item);
     gal.item = NULL;
     gal.nitem = 0;
-}
-
-/* A folder's folders and the archives view opens, not the hidden ones
- * (Gwenview's ShowHiddenFiles is off), read as the user. */
-static void gal_list(const char *dir)
-{
-    gal_clear_items();
     if (dir != gal.dir) snprintf(gal.dir, sizeof gal.dir, "%s", dir);
     int cap = 0;
-    as_user(1);
+    if (base_as_user(1) < 0) { toast(1, _("Could not open %.200s. Reason: %.200s"), basename(dir), strerror(errno)); return; }
     DIR *d = opendir(dir);
     struct dirent *e;
     while (d && (e = readdir(d)) != NULL) {
         char path[PATH_MAX];
         struct stat st;
-        if (e->d_name[0] == '.' || snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path ||
+        if (e->d_name[0] == '.' || base_path_join(path, sizeof path, dir, e->d_name) < 0 ||
             stat(path, &st) < 0) continue;
         int archive = 0;
         if (S_ISREG(st.st_mode)) {
@@ -6087,132 +6299,20 @@ static void gal_list(const char *dir)
         gal.nitem++;
     }
     if (d) closedir(d);
-    as_user(0);
+    restore_fs_ids();
     if (gal.nitem) qsort(gal.item, (size_t)gal.nitem, sizeof *gal.item, gal_item_order);
 }
 
-static int gal_count(void) { return gal.nitem + (doc.open && gal.name ? (doc.pages < gal.nname ? doc.pages : gal.nname) : 0); }
 /* There is a Browse mode: a folder, a comic book, an image (its folder's). */
-static int gal_able(void) { return gal.folder || (doc.open && (gal.name || (doc.flags & VIEW_IS_IMAGE))); }
 /* The Information panel: a picture's (a comic book's page, an image). */
-static int gal_info_able(void) { return doc.open && (gal.name || (doc.flags & VIEW_IS_IMAGE)); }
 
 /* A cell of the grid: the thumbnail's box (ThumbnailSize wide, 3:2), name under it, whole text cells. */
-static void gal_cell(int *cell_w, int *cell_h, int *box_w, int *box_h)
-{
-    *box_w = (int)lround(settings.thumbnail_size * scale);
-    *box_h = *box_w * 2 / 3;
-    *cell_w = (*box_w + 2 * col_margin + cw - 1) / cw * cw;
-    *cell_h = (*box_h + 2 * col_margin + ch - 1) / ch * ch + ch;
-}
-
 /* Item k's top left on the screen. */
-static void gal_at(int k, int *X, int *Y)
-{
-    int cell_w, cell_h, bw, bh;
-    gal_cell(&cell_w, &cell_h, &bw, &bh);
-    int cols = aw / cell_w > 0 ? aw / cell_w : 1;
-    *X = ax + k % cols * cell_w;
-    *Y = ay + k / cols * cell_h - gal.top;
-}
-
 /* The grid scrolled by whole rows of cells, the selection on an item. */
-static void gal_clamp(void)
-{
-    int cell_w, cell_h, bw, bh, n = gal_count();
-    gal_cell(&cell_w, &cell_h, &bw, &bh);
-    int cols = aw / cell_w > 0 ? aw / cell_w : 1, rows = (n + cols - 1) / cols, max = rows * cell_h - ah;
-    gal.top = base_clamp(gal.top / cell_h * cell_h, 0, max > 0 ? (max + cell_h - 1) / cell_h * cell_h : 0);
-    gal.sel = base_clamp(gal.sel, 0, n > 0 ? n - 1 : 0);
-}
-
-static void gal_into_sight(void)
-{
-    int cell_w, cell_h, bw, bh;
-    gal_cell(&cell_w, &cell_h, &bw, &bh);
-    int cols = aw / cell_w > 0 ? aw / cell_w : 1;
-    gal.sel = base_clamp(gal.sel, 0, gal_count() > 0 ? gal_count() - 1 : 0);
-    int y = gal.sel / cols * cell_h;
-    if (y < gal.top) gal.top = y;
-    else if (y + cell_h > gal.top + ah) gal.top = y + cell_h - ah;
-    gal_clamp();
-}
-
 /* The items of the rows in sight, and of the row after them. */
-static void gal_seen(int *first, int *last)
-{
-    int cell_w, cell_h, bw, bh;
-    gal_cell(&cell_w, &cell_h, &bw, &bh);
-    int cols = aw / cell_w > 0 ? aw / cell_w : 1;
-    *first = gal.top / cell_h * cols;
-    *last = ((gal.top + ah + cell_h - 1) / cell_h + 1) * cols;
-    if (*last > gal_count()) *last = gal_count();
-}
-
 /* Browse's work: the sizes of the pages in sight, then their thumbnails. */
-static int gal_background(struct job *j)
-{
-    int first, last;
-    if (!doc.open || !gal.name) return 0;
-    gal_seen(&first, &last);
-    for (int k = first > gal.nitem ? first : gal.nitem; k < last; k++) {
-        struct page *pg = &doc.page[k - gal.nitem];
-        if (!pg->known && !pg->asked) { *j = page_job(k - gal.nitem); return 1; }
-    }
-    struct preview p = preview_spec(J_GRID, 0);
-    for (int k = first > gal.nitem ? first : gal.nitem; k < last; k++) if (preview_job(j, &p, k - gal.nitem)) return 1;
-    return 0;
-}
-
 /* OPEN's answer: a comic book's (a folder's) names, and what to select. */
-static void gal_opened(const void *data, size_t size)
-{
-    if (!(doc.flags & VIEW_HAS_NAMES)) return;
-    for (int i = 0; i < gal.nname; i++) free(gal.name[i]);
-    free(gal.name);
-    gal.name = calloc((size_t)doc.pages, sizeof *gal.name);
-    gal.nname = gal.name ? doc.pages : 0;
-    const char *s = data;
-    for (size_t at = 0, i = 0; gal.name && s && i < (size_t)doc.pages && at < size; i++) {
-        size_t len = strnlen(s + at, size - at);
-        gal.name[i] = strndup(s + at, len);
-        at += len + 1;
-    }
-    if (gal.folder && !saved.found) { v.mode = VL_FIT_PAGE; layout(); v.sx = v.sy = 0; }
-    gal.sel = doc.pages ? gal.nitem : 0;
-    for (int k = 0; gal.want[0] && k < gal_count(); k++) {
-        const char *name = k < gal.nitem ? gal.item[k].name : gal.name ? gal.name[k - gal.nitem] : NULL;
-        if (name && !strcmp(name, gal.want)) {
-            gal.sel = k;
-            if (k >= gal.nitem) go(pos_page(k - gal.nitem));
-            break;
-        }
-    }
-    gal.want[0] = '\0';
-    geometry(); layout(); gal_into_sight(); ui.dirty = 1;
-}
-
 /* A folder with no images: its folders are browsed all the same. */
-static void gal_failed(const char *why, int empty)
-{
-    gal.on = 1; gal.sel = 0;
-    for (int k = 0; gal.want[0] && k < gal.nitem; k++) if (!strcmp(gal.item[k].name, gal.want)) gal.sel = k;
-    gal.want[0] = '\0';
-    geometry(); gal_into_sight();
-    /* TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer. */
-    if (!empty) toast(1, _("Could not open %.200s. Reason: %.200s"), base_name(doc.path), why);
-    ui.dirty = 1;
-}
-
-static void gal_forget(void)
-{
-    for (int i = 0; i < gal.nname; i++) free(gal.name[i]);
-    free(gal.name); gal.name = NULL; gal.nname = 0;
-    gal_clear_items();
-    free(gal.info); gal.info = NULL;
-    gal.info_page = -1; gal.info_asked = gal.info_more = gal.on = gal.folder = 0;
-}
-
 /* Open path in this tab (browse: in Browse mode; -1: in View mode), want selected once listed. */
 static void gal_go(const char *path, const char *want, int browse)
 {
@@ -6240,7 +6340,8 @@ static void gal_activate(int k)
     }
     int i = k - gal.nitem;
     if (!doc.open || i < 0 || i >= doc.pages) return;
-    sb.drag.active = sb.hover = 0;
+    if (ptr.drag == D_SCROLL) drag_set(ptr.saved_drag, 0);
+    sb.hover = 0;
     gal.on = 0; geometry(); layout(); go(pos_page(i));
     ui.focus = FOCUS_DOC; ui.follow_thumbs = 1; changed();
 }
@@ -6251,223 +6352,376 @@ static void gal_browse(void)
 {
     if (gal.on) return;
     if (doc.open && gal.name) {
-        sb.drag.active = sb.hover = 0;
+        if (ptr.drag == D_SCROLL) drag_set(ptr.saved_drag, 0);
+        sb.hover = 0;
         gal.on = 1; gal.sel = gal.nitem + current_page();
         geometry(); gal_into_sight(); ui.focus = FOCUS_DOC; check_stale(); ui.dirty = 1;
     } else if (doc.open && (doc.flags & VIEW_IS_IMAGE)) {
-        char dir[PATH_MAX], want[NAME_MAX + 1];
-        if (path_split(doc.path, dir, sizeof dir, want, sizeof want) == 0) gal_go(dir, want, 1);
+        char dir[PATH_MAX];
+        if (base_path_parent(doc.path, dir, sizeof dir) == 0) gal_go(dir, basename(doc.path), 1);
     }
 }
 
-static void gal_size(int size) { settings.thumbnail_size = base_clamp(size, GAL_SIZE_MIN, GAL_SIZE_MAX); gal_into_sight(); changed(); }
 
 /* View > Sort By: the folder's items and the pages again in that order, the selection kept. */
-static void gal_sort_menu(void)
-{
-    /* In VIEW_SORT_NAME, _DATE, _SIZE's order, then Descending. */
-    const char *const labels[4] = { _("Name"), _("Date"), _("Size"), _("Descending") };
-    int pick = submenu(labels, 4, 1u << settings.sort | (settings.sort_desc ? 8u : 0));
-    if (pick < 0) return;
-    if (pick <= 2) settings.sort = pick;
-    else settings.sort_desc = !settings.sort_desc;
-    changed();
-    char want[NAME_MAX + 1] = "";
-    int k = gal.on ? gal.sel : gal.nitem + current_page();
-    if (k < gal.nitem && k < gal_count()) snprintf(want, sizeof want, "%s", gal.item[k].name);
-    else if (gal.name && k - gal.nitem < gal.nname && gal.name[k - gal.nitem]) snprintf(want, sizeof want, "%s", gal.name[k - gal.nitem]);
-    if (gal.folder && !doc.open) {
-        gal_list(gal.dir);
-        for (int i = 0; i < gal.nitem; i++) if (!strcmp(gal.item[i].name, want)) gal.sel = i;
-        ui.dirty = 1;
-    } else if (doc.open && (gal.folder || gal.name)) {
-        char path[PATH_MAX];
-        snprintf(path, sizeof path, "%s", doc.path);
-        gal_go(path, want, gal.on ? 1 : -1);
-    }
-}
-
-static void draw_gallery(void)
-{
-    int cell_w, cell_h, bw, bh, first, last;
-    gal_clamp(); gal_cell(&cell_w, &cell_h, &bw, &bh); gal_seen(&first, &last);
-    novl = 0;
-    int row0 = (ay - top) / ch, row1 = (ay + ah - top) / ch; /* the area's rows of text */
-    struct preview p = preview_spec(J_GRID, 0);
-    for (int k = first; k < last; k++) {
-        int X, Y;
-        gal_at(k, &X, &Y);
-        int on = k == gal.sel, cy0 = Y > ay ? Y : ay, cy1 = Y + cell_h < ay + ah ? Y + cell_h : ay + ah;
-        if (on && cy1 > cy0) screen_fill_px(X, cy0, cell_w, cy1 - cy0, SELECTED); /* Breeze's selection */
-        int bx = X + (cell_w - bw) / 2, by = Y + col_margin;
-        const char *name = NULL;
-        if (k < gal.nitem) {
-            int archive = gal.item[k].archive, s = (bw < bh ? bw : bh) * 3 / 4;
-            int ix = bx + (bw - s) / 2, iy = by + (bh - s) / 2;
-            int icx0 = ix, icy0 = iy, icx1 = ix + s, icy1 = iy + s;
-            if (clip_area(&icx0, &icy0, &icx1, &icy1)) {
-                uint32_t rgb = archive ? ARCHIVE_RGB : FOLDER_RGB;
-                for (int r = icy0; r < icy1; r++) {
-                    int yy = r - iy, tab = !archive && yy < s / 6;
-                    int x0 = tab ? ix : icx0, x1 = tab ? ix + s * 2 / 5 : icx1;
-                    x0 = x0 > icx0 ? x0 : icx0; x1 = x1 < icx1 ? x1 : icx1;
-                    if (x1 > x0) screen_fill_px(x0, r, x1 - x0, 1, rgb);
-                    if (archive && ix + s / 2 - 1 >= icx0 && ix + s / 2 + 1 <= icx1 && (yy / 3) % 2)
-                        screen_fill_px(ix + s / 2 - 1, r, 3, 1, DESK); /* its zip */
-                }
-            }
-            name = gal.item[k].name;
-        } else {
-            int i = k - gal.nitem;
-            name = gal.name ? gal.name[i] : NULL;
-            if (doc.page[i].known) {
-                struct vl_item it = preview_size(&p, i);
-                it.x = bx + (bw - it.w) / 2;
-                it.y = by + bh - it.h; /* on the box's bottom, as Gwenview's */
-                if (scratch) preview_draw(&p, it, i, (struct pixel_rect){ ax, ay, ax + aw, ay + ah });
-            }
-        }
-        /* Its name, on the cell's last row of text. */
-        int row = (Y + cell_h - ch - top) / ch;
-        if (name && row >= row0 && row < row1) {
-            char text[PATH_MAX];
-            int cells = cell_w / cw - 1;
-            fit(text, sizeof text, name, cells > 1 ? cells : 1);
-            int col = X / cw + (cell_w / cw - ui_cells(text)) / 2;
-            screen_text(col, row, text, on ? ON_ACCENT : FG, on ? SELECTED : DESK);
-        }
-        int r0 = base_clamp((cy0 - top) / ch, row0, row1), r1 = (cy1 - 1 - top) / ch;
-        if (r1 > row1 - 1) r1 = row1 - 1;
-        if (r1 >= r0) ui_hit(X / cw, r0, cell_w / cw, r1 - r0 + 1, HIT_GAL + k);
-    }
-    if (bottom_used()) return;
-    /* The status bar: the number of images, the thumbnail size slider. */
-    int row = nrows - 1, images = doc.open && gal.name ? doc.pages : 0;
-    char text[128];
-    screen_fill_px(0, top + row * ch, W, H - (top + row * ch), BG);
-    screen_fill(0, row, ncols, 1, BG);
-    /* TRANSLATORS: Gwenview's status bar; %d is the number of images. */
-    snprintf(text, sizeof text, P_("%d image", "%d images", (unsigned long)images), images);
-    screen_text(1, row, text, FG, BG);
-    snprintf(text, sizeof text, "%d x %d", settings.thumbnail_size, settings.thumbnail_size);
-    int col = ui_button(ncols - 1 - (3 + 1 + (int)strlen(text) + 1 + 3), row, "-", HIT_GAL_SMALLER);
-    screen_text(col, row, text, FG, BG);
-    ui_button(col + (int)strlen(text) + 1, row, "+", HIT_GAL_LARGER);
-}
 
 /* Browse mode's keys (Qt's list view, thumbnailview.cpp): 1 if key was one. */
-static int key_gallery(int key, int mods)
+/* A click on an item selects it; a double click activates it. */
+#include "view-pdf-ui.inc"
+
+/* A signature heading or an indented detail. */
+__attribute__((format(printf, 3, 4)))
+static void sig_line(int sig, int detail, const char *fmt, ...)
 {
-    int cell_w, cell_h, bw, bh, n = gal_count();
-    gal_cell(&cell_w, &cell_h, &bw, &bh);
-    int cols = aw / cell_w > 0 ? aw / cell_w : 1, rows = ah / cell_h > 0 ? ah / cell_h : 1;
-    int to = gal.sel, act = key_list_action(key, mods);
-    if (act == ACT_UP) {
-        char dir[PATH_MAX], want[NAME_MAX + 1];
-        if (path_split(gal.folder ? gal.dir : doc.path, dir, sizeof dir, want, sizeof want) == 0 && want[0])
-            gal_go(dir, want, 1);
-        return 1;
-    }
-    if (mods & (KEYS_CTRL | KEYS_ALT)) return 0;
-    if (act == ACT_CANCEL) return 1; /* Browse is what Esc (and q, a list's) goes back to */
-    switch (key) {
-    case K_LEFT: to--; break;
-    case K_RIGHT: to++; break;
-    case K_UP: to -= cols; break;
-    case K_DOWN: to += cols; break;
-    case K_PGUP: to -= rows * cols; break;
-    case K_PGDN: to += rows * cols; break;
-    case K_BOL: to = 0; break;
-    case K_EOL: to = n - 1; break;
-    case '\n': gal_activate(gal.sel); return 1;
-    default: return 0;
-    }
-    if (n) { gal.sel = base_clamp(to, 0, n - 1); gal_into_sight(); check_stale(); }
-    ui.dirty = 1;
-    return 1;
+    if (nslines == SIG_LINES) return;
+    if (!slines && !(slines = malloc(sizeof *slines * SIG_LINES))) return;
+    char *text = slines[nslines].text;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text + 2 * detail, sizeof slines[nslines].text - 2 * detail, fmt, ap);
+    va_end(ap);
+    if (detail) memcpy(text, "  ", 2);
+    slines[nslines++].sig = sig;
 }
 
-static void gal_pointer(const struct pointer_event *e)
+static const char *const info_preferred[] = { "Name", "Image Size", "Exif.Photo.ExposureTime", "Exif.Photo.Flash" };
+
+static const struct side_list { int hit, *sel, *first; } side_lists[] = {
+    [TAB_CONTENTS] = { HIT_TOC, &ui.toc_sel, &ui.toc_top },
+    [TAB_THUMBNAILS] = { HIT_THUMB, &ui.thumb_sel, &ui.thumb_top },
+    [TAB_BOOKMARKS] = { HIT_BOOKMARK, &ui.bm_sel, &ui.bm_top },
+    [TAB_ANNOTATIONS] = { HIT_PDF_ANNOT, &pdf.asel, &pdf.atop },
+    [TAB_SIGNATURES] = { HIT_PDF_SIG, &pdf.ssel, &pdf.stop },
+};
+
+static void sidebar_event(enum side_event event, int a, int mods)
 {
-    int cell_w, cell_h, bw, bh;
-    gal_cell(&cell_w, &cell_h, &bw, &bh);
-    if (e->gesture == GESTURE_PINCH) { if (e->scale > 0) gal_size((int)lround(settings.thumbnail_size * e->scale)); return; }
-    if (e->wheel) {
-        /* Ctrl: the thumbnails' size, 4 pixels a step (thumbnailview.cpp). */
-        if (keys_modifiers() & KEYS_CTRL) gal_size(settings.thumbnail_size + GAL_WHEEL * e->wheel);
-        else { gal.top -= cell_h * e->wheel; gal_clamp(); check_stale(); }
+    int tab = ui.tab, last = nrows - 1 - !!(find.bar || prompt.kind), rows = last > 2 ? last - 2 : 1;
+    int focus = ui.focus == FOCUS_SIDEBAR, loading = 0, n = 0;
+    if (event == SIDE_DRAW) {
+        if (gal.on) return;
+        screen_fill_px(0, top + 2 * ch, side_px, H - (top + 2 * ch), BG);
+        if (tabs.n > 1) screen_fill_px(side_px, top + 2 * ch, splitter_px, ch, DIM);
+        screen_fill(0, 2, side_cols, nrows - 2, BG);
+        if (!doc.open) return;
+        char label[64];
+        int col = 1;
+        for (int t = doc.noutline ? TAB_CONTENTS : TAB_THUMBNAILS; t <= TAB_BOOKMARKS; t++) {
+            const char *name = t == TAB_BOOKMARKS ? (side_cols >= 38 ? _("Bookmarks") : "B") :
+                side_cols >= 38 ? (t == TAB_CONTENTS ? _("Contents") : _("Thumbnails")) :
+                side_cols >= 20 ? (t == TAB_CONTENTS ? _("Contents") : _("Thumbs")) : (t == TAB_CONTENTS ? "C" : "T");
+            snprintf(label, sizeof label, " %s ", name);
+            col = tab_label(col, 2, label, tab == t, HIT_TAB + t);
+        }
+        if (gal_info_able()) {
+            snprintf(label, sizeof label, " %s ", side_cols >= 50 ? _("Information") : "I");
+            col = tab_label(col, 2, label, tab == TAB_INFO, HIT_TAB + TAB_INFO);
+        }
+        if (pdf_on()) {
+            char full[64], brief[16];
+            for (int t = TAB_ANNOTATIONS; t <= TAB_SIGNATURES; t++) {
+                if (t == TAB_SIGNATURES && !pdf.nsig_fields) continue;
+                snprintf(full, sizeof full, " %s ", t == TAB_ANNOTATIONS ? _("Annotations") : _("Signatures"));
+                snprintf(brief, sizeof brief, " %s ", t == TAB_ANNOTATIONS ? "A" : "S");
+                const char *name = col + ui_cells(full) <= side_cols ? full : col + ui_cells(brief) <= side_cols ? brief : NULL;
+                /* Too narrow: none (the forms bar's and Show Signatures Panel's still lead there). */
+                if (name) col = tab_label(col, 2, name, ui.tab == t, HIT_TAB + t);
+            }
+        }
+    } else if (event == SIDE_CLICK) {
+        for (tab = TAB_SIGNATURES; tab > TAB_CONTENTS && a < side_lists[tab].hit; tab--) {}
+        a -= side_lists[tab].hit;
+        ui.focus = FOCUS_SIDEBAR;
+    } else if (event == SIDE_KEY && (mods & (KEYS_CTRL | KEYS_ALT))) return;
+
+    int act = event == SIDE_KEY ? key_list_action(a, mods) : 0;
+    int leave = act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD || act == ACT_CANCEL;
+    if (tab == TAB_INFO) {
+        if (event == SIDE_DRAW) {
+            if (!gal_info_able()) return;
+            int row = 3;
+            char line[600], text[600], value[300];
+            if (!gal.info || gal.info_page != current_page()) return;
+            for (int pass = 0; pass < 2 && row <= last; pass++) {
+                if (pass && !gal.info_more) break;
+                for (const char *s = gal.info; *s && row <= last;) {
+                    const char *end = strchr(s, '\n'), *sep = strchr(s, '\t');
+                    size_t len = end ? (size_t)(end - s) : strlen(s);
+                    if (sep && sep < s + len) {
+                        char key[64], raw[256];
+                        snprintf(key, sizeof key, "%.*s", (int)(sep - s), s);
+                        snprintf(raw, sizeof raw, "%.*s", (int)(s + len - sep - 1), sep + 1);
+                        int preferred = 0, w, h;
+                        for (size_t k = 0; k < sizeof info_preferred / sizeof *info_preferred; k++) preferred |= !strcmp(key, info_preferred[k]);
+                        if (preferred == !pass) {
+                            if (!strcmp(key, "File Size")) text_human_size(atoll(raw), value, sizeof value);
+                            else if (!strcmp(key, "Image Size") && sscanf(raw, "%dx%d", &w, &h) == 2) {
+                                double mp = w * (double)h / 1e6;
+                                /* TRANSLATORS: an image's size in pixels and its megapixels. */
+                                if (mp > 0.1) snprintf(value, sizeof value, _("%dx%d (%.1fMP)"), w, h, mp);
+                                else snprintf(value, sizeof value, "%dx%d", w, h);
+                            } else if (!strcmp(key, "Exif.Photo.Flash")) {
+                                int f = atoi(raw);
+                                if (f & 0x20) snprintf(value, sizeof value, "%s", _("No flash function"));
+                                else {
+                                    snprintf(value, sizeof value, "%s", f & 1 ? _("Fired") : _("No flash"));
+                                    size_t used;
+                                    const char *parts[3] = { (f & 0x18) == 0x18 ? _("auto") : (f & 0x18) == 0x08 ? _("compulsory") : NULL,
+                                                             f & 0x40 ? _("red-eye reduction") : NULL,
+                                                             (f & 6) == 6 ? _("return light detected") : (f & 6) == 4 ? _("return light not detected") : NULL };
+                                    for (int k = 0; k < 3; k++) if (parts[k] && (used = strlen(value)) < sizeof value) snprintf(value + used, sizeof value - used, ", %s", parts[k]);
+                                }
+                            } else snprintf(value, sizeof value, "%s", raw);
+                            snprintf(line, sizeof line, "%s: %s", info_key_label(key), value);
+                            fit(text, sizeof text, line, side_cols - 1);
+                            screen_text(0, row++, text, FG, BG);
+                        }
+                    }
+                    s += len + (end != NULL);
+                }
+            }
+            if (row <= last) {
+                fit(text, sizeof text, gal.info_more ? _("Show fewer details") : _("Show more details..."), side_cols - 1);
+                screen_text(0, row, text, LINK, BG);
+                ui_hit(0, row, ui_cells(text), 1, HIT_INFO_MORE);
+            }
+        } else if (event == SIDE_KEY) {
+            if (a == '\n') gal.info_more = !gal.info_more;
+            else if (a == K_LEFT) ui.tab = TAB_BOOKMARKS;
+            else if (leave) ui.focus = FOCUS_DOC;
+        }
+        if (event != SIDE_DRAW) ui.dirty = 1;
+        return;
+    }
+    if (tab < TAB_CONTENTS || tab > TAB_SIGNATURES) return;
+    if (event == SIDE_DRAW && tab >= TAB_ANNOTATIONS && !pdf_on()) {
+        screen_text(0, 3, _("Not a PDF"), DIM, BG);
+        return;
+    }
+    const struct side_list *list_desc = &side_lists[tab];
+    int *selection = list_desc->sel, *first = list_desc->first;
+    switch (tab) {
+    case TAB_CONTENTS: n = doc.noutline; break;
+    case TAB_THUMBNAILS: n = doc.pages; break;
+    case TAB_BOOKMARKS:
+        for (int p = 0; doc.bookmark && p < doc.pages; p++) if (doc.bookmark[p]) {
+            if (event == SIDE_CLICK && p == a) *selection = n;
+            n++;
+        }
+        break;
+    case TAB_ANNOTATIONS: n = annot_rows(&loading); break;
+    case TAB_SIGNATURES:
+        nslines = 0;
+        for (int k = 0, rev = 0, placeholder = 0; k < pdf.nsig; k++) {
+            const struct view_signature *s = &pdf.sig[k];
+            char page[64];
+            /* TRANSLATORS: %d is the page number where the signature field is located. */
+            if (s->page >= 0) snprintf(page, sizeof page, _("on page %d"), s->page + 1);
+            else snprintf(page, sizeof page, "%s", _("not on a page"));
+            if (!s->is_signed) {
+                /* TRANSLATORS: %d is the signature placeholder number (1, 2, ...). */
+                sig_line(k, 0, _("Signature placeholder %d"), ++placeholder);
+                /* TRANSLATORS: %.200s is the signature field name; %s is "on page N" or "not on a page". */
+                sig_line(k, 1, _("Field: %.200s %s"), s->field, page);
+                continue;
+            }
+            /* The name the PDF gives, never verified (there is no verifier). */
+            /* TRANSLATORS: %d is the signature revision number; %.200s is the signer's name. */
+            sig_line(k, 0, _("Rev. %d: Signed By %.200s"), ++rev, s->name[0] ? s->name : _("Unknown"));
+            sig_line(k, 1, "%s", _("(the name the document gives, not verified)"));
+            /* No verifier here: signed fields' digest and certificate are unchecked, never valid. */
+            sig_line(k, 1, "%s", s->digest == VIEW_SIG_UNAVAILABLE ?
+                     _("Validity: unavailable (no signature verifier here: not checked)") : _("The signature could not be verified."));
+            sig_line(k, 1, "%s", s->certificate == VIEW_SIG_UNAVAILABLE ?
+                     _("Certificate has not yet been verified.") : _("Unknown issue with Certificate or corrupted data."));
+            if (s->changes == 0) sig_line(k, 1, "%s", _("Changes: none since signing"));
+            /* TRANSLATORS: %d is the number of saved revisions after the signature. */
+            else if (s->changes > 0) sig_line(k, 1, _("Changes: changed (by the revision saved %d later)"), s->changes);
+            else sig_line(k, 1, "%s", s->changes == -1 ? _("Changes: changed (by the unsaved changes)") : _("Changes: unavailable"));
+            if (s->modified) sig_line(k, 1, "%s", _("The document has unsaved changes."));
+            if (s->date[0]) sig_line(k, 1, _("Signing Time: %.60s"), s->date);
+            if (s->reason[0]) sig_line(k, 1, _("Reason: %.200s"), s->reason);
+            if (s->location[0]) sig_line(k, 1, _("Location: %.200s"), s->location);
+            sig_line(k, 1, _("Field: %.200s %s"), s->field, page);
+            if (s->error[0]) sig_line(k, 1, _("Error: %.200s"), s->error);
+        }
+        n = nslines;
+        break;
+    }
+    int limit = n > rows ? n - rows : 0, y0 = top + 3 * ch, y1 = top + (last + 1) * ch;
+    long long max_thumb = tab == TAB_THUMBNAILS ? thumb_off(doc.pages) - (y1 - y0) : 0;
+    int max_top = max_thumb < 0 ? 0 : max_thumb > INT_MAX ? INT_MAX : (int)max_thumb;
+    int activate = event == SIDE_CLICK || (event == SIDE_KEY && a == '\n');
+    if (event == SIDE_KEY) {
+        if (!list_move(a, selection, n, tab == TAB_THUMBNAILS ? 3 : last - 3) && !activate) {
+            if ((tab == TAB_CONTENTS || tab == TAB_THUMBNAILS) && doc.noutline && (a == K_LEFT || a == K_RIGHT))
+                ui.tab = a == K_LEFT ? TAB_CONTENTS : TAB_THUMBNAILS;
+            else if (leave) ui.focus = FOCUS_DOC;
+        }
+        if (tab == TAB_BOOKMARKS && act == ACT_DELETE) {
+            for (int p = 0, k = *selection; p < doc.pages; p++) if (doc.bookmark[p] && k-- == 0) {
+                bookmark_remove(p);
+                n--;
+                break;
+            }
+        }
+    } else if (event == SIDE_WHEEL) {
+        if (tab == TAB_THUMBNAILS) {
+            long long next = (long long)*first - 3LL * ch * a;
+            *first = next < 0 ? 0 : next > max_top ? max_top : (int)next;
+            ui.follow_thumbs = 0;
+        } else {
+            *first = base_clamp(*first - 3 * a, 0, limit);
+            *selection = base_clamp(*selection, *first, base_clamp(*first + rows - 1, 0, n > 0 ? n - 1 : 0));
+        }
+    } else if (event == SIDE_CLICK && tab != TAB_BOOKMARKS) *selection = a;
+
+    if (activate) {
+        int k = *selection;
+        if (k >= 0 && k < n) switch (tab) {
+        case TAB_CONTENTS: {
+            const struct view_outline *o = &doc.outline[k];
+            if (o->page >= 0 && o->page < doc.pages) go(pos_point(o->page, 0, o->y));
+            break;
+        }
+        case TAB_THUMBNAILS: go(pos_page(k)); break;
+        case TAB_BOOKMARKS:
+            for (int p = 0; p < doc.pages; p++) if (doc.bookmark[p] && k-- == 0) { go(pos_page(p)); break; }
+            break;
+        case TAB_ANNOTATIONS: {
+            const struct arow *r = &arows[k];
+            if (r->index < 0) go(pos_page(r->page));
+            else {
+                const struct view_annot *an = &doc.page[r->page].annot[r->index];
+                go(pos_point(r->page, 0, fmax(0, fmin(an->y0, an->y1) - 24)));
+                select_annot(r->page, an);
+            }
+            break;
+        }
+        case TAB_SIGNATURES: {
+            const struct view_signature *s = &pdf.sig[slines[k].sig];
+            if (s->page >= 0 && s->page < doc.pages) go(pos_page(s->page));
+            break;
+        }
+        }
+    }
+    if (event != SIDE_DRAW) {
+        if (event == SIDE_KEY) {
+            *selection = base_clamp(*selection, 0, n > 0 ? n - 1 : 0);
+            if (ui.tab == TAB_THUMBNAILS && doc.pages) {
+                int at;
+                thumb_seen(ui.thumb_sel, &at);
+                if (at < ui.thumb_top) ui.thumb_top = at;
+                else if (at + thumb_entry(ui.thumb_sel) > ui.thumb_top + (y1 - y0))
+                    ui.thumb_top = at + thumb_entry(ui.thumb_sel) - (y1 - y0);
+            }
+        }
         ui.dirty = 1;
         return;
     }
-    if (!e->pressed || e->button != BTN_LEFT) return;
-    int id = ui_hit_at(e->col, e->row);
-    if (id >= HIT_GAL || (id >= HIT_GAL_SMALLER && id <= HIT_MODE + 1) || (id >= HIT_MENU && id < HIT_MENU + MENUS)) click(id, e);
-}
-
-/* A click on an item selects it; a double click activates it. */
-static void gal_click(int id, const struct pointer_event *e)
-{
-    if (id >= HIT_GAL) { gal.sel = id - HIT_GAL; ui.focus = FOCUS_DOC; if (e->clicks == 2) gal_activate(gal.sel); }
-    else if (id == HIT_GAL_SMALLER || id == HIT_GAL_LARGER) gal_size(settings.thumbnail_size + (id == HIT_GAL_LARGER ? GAL_STEP : -GAL_STEP));
-    else if (id == HIT_MODE) gal_browse();
-    else if (id == HIT_MODE + 1) { if (gal.on && gal.sel >= gal.nitem) gal_activate(gal.sel); }
-    else if (id == HIT_INFO_MORE) gal.info_more = !gal.info_more;
-}
-
-/* The Information panel (Gwenview's InfoContextManagerItem). */
-static const char *const info_preferred[] = { "Name", "Image Size", "Exif.Photo.ExposureTime", "Exif.Photo.Flash" };
-
-static void draw_info(void)
-{
-    int row = 3, last = side_last();
-    char line[600], text[600], value[300];
-    if (!gal.info || gal.info_page != current_page()) return;
-    for (int pass = 0; pass < 2 && row <= last; pass++) {
-        if (pass && !gal.info_more) break;
-        for (const char *s = gal.info; *s && row <= last;) {
-            const char *end = strchr(s, '\n'), *tab = strchr(s, '\t');
-            size_t len = end ? (size_t)(end - s) : strlen(s);
-            if (tab && tab < s + len) {
-                char key[64], raw[256];
-                snprintf(key, sizeof key, "%.*s", (int)(tab - s), s);
-                snprintf(raw, sizeof raw, "%.*s", (int)(s + len - tab - 1), tab + 1);
-                int preferred = 0, w, h;
-                for (size_t k = 0; k < sizeof info_preferred / sizeof *info_preferred; k++) preferred |= !strcmp(key, info_preferred[k]);
-                if (preferred == !pass) {
-                    if (!strcmp(key, "File Size")) text_human_size(atoll(raw), value, sizeof value);
-                    else if (!strcmp(key, "Image Size") && sscanf(raw, "%dx%d", &w, &h) == 2) {
-                        double mp = w * (double)h / 1e6;
-                        /* TRANSLATORS: an image's size in pixels and its megapixels. */
-                        if (mp > 0.1) snprintf(value, sizeof value, _("%dx%d (%.1fMP)"), w, h, mp);
-                        else snprintf(value, sizeof value, "%dx%d", w, h);
-                    } else if (!strcmp(key, "Exif.Photo.Flash")) {
-                        int f = atoi(raw);
-                        if (f & 0x20) snprintf(value, sizeof value, "%s", _("No flash function"));
-                        else {
-                            snprintf(value, sizeof value, "%s", f & 1 ? _("Fired") : _("No flash"));
-                            size_t n;
-                            const char *parts[3] = { (f & 0x18) == 0x18 ? _("auto") : (f & 0x18) == 0x08 ? _("compulsory") : NULL,
-                                                     f & 0x40 ? _("red-eye reduction") : NULL,
-                                                     (f & 6) == 6 ? _("return light detected") : (f & 6) == 4 ? _("return light not detected") : NULL };
-                            for (int k = 0; k < 3; k++) if (parts[k] && (n = strlen(value)) < sizeof value) snprintf(value + n, sizeof value - n, ", %s", parts[k]);
-                        }
-                    } else snprintf(value, sizeof value, "%s", raw);
-                    snprintf(line, sizeof line, "%s: %s", info_key_label(key), value);
-                    fit(text, sizeof text, line, side_cols - 1);
-                    screen_text(0, row++, text, FG, BG);
-                }
+    if (tab == TAB_THUMBNAILS) {
+        int cur = current_page();
+        if (ui.follow_thumbs) {
+            int at;
+            if (!thumb_seen(cur, &at) || at < ui.thumb_top || at + thumb_entry(cur) > ui.thumb_top + (y1 - y0)) {
+                ui.thumb_top = at - (y1 - y0) / 3 > 0 ? at - (y1 - y0) / 3 : 0;
             }
-            s += len + (end != NULL);
+            ui.follow_thumbs = 0;
+            ui.thumb_sel = cur;
         }
+        if (ui.thumb_top > max_top) ui.thumb_top = max_top;
+        novl = 0;
+        int i0 = thumb_first_at(ui.thumb_top);
+        long long y_off = thumb_off(i0);
+        struct preview p = preview_spec(J_THUMB, 0);
+        for (int i = i0; i < doc.pages; i++) {
+            int y = (int)(y0 + y_off - ui.thumb_top);
+            if (y >= y1) break;
+            int e = thumb_entry(i);
+            if (y + e <= y0) {
+                y_off += e;
+                continue;
+            }
+            struct vl_item it = preview_size(&p, i);
+            int w = it.w, h = it.h, X = (side_px - w) / 2;
+            it.x = X;
+            it.y = y;
+            if (i == cur || (focus && i == ui.thumb_sel)) {
+                uint32_t frame = focus && i == ui.thumb_sel ? FG : ACCENT;
+                int fy0 = y - 2 > y0 ? y - 2 : y0, fy1 = y + h + 2 < y1 ? y + h + 2 : y1;
+                if (fy1 > fy0) screen_fill_px(X - 2, fy0, w + 4, fy1 - fy0, frame);
+            }
+            preview_draw(&p, it, i, (struct pixel_rect){ X, y0, X + w, y + h < y1 ? y + h : y1 });
+            int row = (y + h - top + ch - 1) / ch;
+            char line[16];
+            snprintf(line, sizeof line, "%d", i + 1);
+            if (row >= 3 && row <= last) {
+                screen_text((side_cols - (int)strlen(line)) / 2, row, line, i == cur ? LINK : FG, BG);
+            }
+            int r0 = base_clamp((y - top) / ch, 3, last), r1 = base_clamp((y + e - 1 - top) / ch, 3, last);
+            if (y + e > y0) ui_hit(0, r0, side_cols, r1 - r0 + 1, HIT_THUMB + i);
+            y_off += e;
+        }
+        return;
     }
-    if (row <= last) {
-        fit(text, sizeof text, gal.info_more ? _("Show fewer details") : _("Show more details..."), side_cols - 1);
-        screen_text(0, row, text, LINK, BG);
-        ui_hit(0, row, ui_cells(text), 1, HIT_INFO_MORE);
+    if (!n) {
+        const char *empty = tab == TAB_BOOKMARKS ? _("No bookmarks") : tab == TAB_SIGNATURES ?
+            (pdf.sigs == 2 ? _("No signatures") : _("Reading the signatures...")) : tab == TAB_ANNOTATIONS ?
+            (loading ? _("Looking for annotations...") : _("No annotations")) : NULL;
+        if (empty) screen_text(0, 3, empty, DIM, BG);
+        return;
+    }
+    if (tab != TAB_CONTENTS) *selection = base_clamp(*selection, 0, n - 1);
+    *first = base_clamp(*selection < *first ? *selection : *selection >= *first + rows ? *selection - rows + 1 : *first, 0, limit);
+    char line[700];
+    int current = current_page(), cur = -1, bookmark_page = -1;
+    if (tab == TAB_CONTENTS)
+        for (int k = 0; k < n; k++) if (doc.outline[k].page >= 0 && doc.outline[k].page <= current) cur = k;
+    if (tab == TAB_BOOKMARKS)
+        for (int k = *first; k > 0 && ++bookmark_page < doc.pages;) k -= doc.bookmark[bookmark_page] != NULL;
+    for (int row = 3, k = *first; row <= last && k < n; row++, k++) {
+        char text[600], num[16] = "";
+        int indent = 0, mark = 0, hit = list_desc->hit + k;
+        if (tab == TAB_CONTENTS) {
+            const struct view_outline *o = &doc.outline[k];
+            if (o->page >= 0) snprintf(num, sizeof num, "%d", o->page + 1);
+            indent = 1 + 2 * base_clamp(o->level, 0, 6);
+            base_copy_z(line, sizeof line, o->title);
+            mark = k == cur;
+        } else if (tab == TAB_BOOKMARKS) {
+            while (++bookmark_page < doc.pages && !doc.bookmark[bookmark_page]) {}
+            if (bookmark_page >= doc.pages) break;
+            snprintf(line, sizeof line, "%d %s", bookmark_page + 1, doc.bookmark[bookmark_page]);
+            mark = bookmark_page == current;
+            hit = HIT_BOOKMARK + bookmark_page;
+        } else if (tab == TAB_ANNOTATIONS) {
+            const struct arow *ar = &arows[k];
+            if (ar->index < 0) snprintf(line, sizeof line, _("Page %d"), ar->page + 1);
+            else {
+                const struct view_annot *an = &doc.page[ar->page].annot[ar->index];
+                size_t len = 0;
+                int space = 0;
+                /* Its contents, simplified (QString::simplified). */
+                for (const char *c = an->contents; *c && len + 2 < sizeof text; c++) {
+                    if ((unsigned char)*c <= ' ') space = len > 0;
+                    else { if (space) text[len++] = ' '; text[len++] = *c; space = 0; }
+                }
+                text[len] = '\0';
+                snprintf(line, sizeof line, "  %s", len ? text : annot_caption(an));
+                mark = pdf.sobject == an->object && pdf.sgen == an->generation && pdf.spage == ar->page;
+            }
+        } else base_copy_z(line, sizeof line, slines[k].text);
+        int on = focus && k == *selection, width = side_cols - 1;
+        int room = width - indent - (tab == TAB_CONTENTS ? (int)strlen(num) + 1 : 0);
+        uint32_t bg = on ? ACCENT : BG;
+        fit(text, sizeof text, line, tab == TAB_CONTENTS && room < 1 ? 1 : room);
+        screen_fill(0, row, width, 1, bg);
+        screen_text(indent, row, text, on ? ON_ACCENT : mark ? LINK : FG, bg);
+        if (num[0]) screen_text(width - (int)strlen(num), row, num, on ? ON_ACCENT : DIM, bg);
+        ui_hit(0, row, width + (tab == TAB_BOOKMARKS), 1, hit);
     }
 }
 
-#include "view-pdf-ui.inc"
 
 /* Everything back to how it starts (for the tests, which run it again). */
 static void forget(void)
@@ -6491,9 +6745,16 @@ static void forget(void)
     memset(&mag, 0, sizeof mag); memset(&capture, 0, sizeof capture);
     for (int i = 0; i < tabs.n; i++) { free(tabs.path[i]); keep_free(tabs.keep[i]); }
     for (int i = 0; i < tabs.nclosed; i++) free(tabs.closed[i]);
-    recent_clear(); memset(&tabs, 0, sizeof tabs);
+    for (int k = 0; k < recent.n; k++) free(recent.path[k]);
+    recent.n = 0; memset(&tabs, 0, sizeof tabs);
     restarts = gal_keep_browse = 0; last_death = 0;
-    pdf_forget(1);
+    free(arows); free(slines);
+    arows = NULL; slines = NULL;
+    narows = arows_size = nslines = 0;
+    memset(&pdf, 0, sizeof pdf);
+    for (int t = 1; t < T_COUNT; t++) pdf.set[t] = (typeof(pdf.set[0])){ tools[t].rgb, tools[t].width, 1 };
+    pdf.keep = 1; /* Okular's AnnotationContinuousMode */
+    snprintf(pdf.stamp, sizeof pdf.stamp, "Draft");
 }
 
 int main(int argc, char **argv)
@@ -6522,7 +6783,33 @@ int main(int argc, char **argv)
         if (pres.on && pres.playing && (!t || pres.next_at < t)) t = pres.next_at;
         int timeout = !t ? -1 : t <= at ? 0 : (int)((t - at) * 1000) + 1;
         int key = key_poll_many(&p, sock >= 0 ? 1 : 0, timeout);
-        if (sock >= 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) receive();
+        if (sock >= 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
+            struct view_reply rep;
+            int fd = -1;
+            if (view_recv(sock, &rep, &fd) < 0) {
+                renderer_gone();
+                goto handle_key;
+            }
+            if (!fly.busy || rep.serial != fly.job.req.serial || rep.op != fly.job.req.op) {
+                if (fd >= 0) close(fd);
+                goto handle_key;
+            }
+            struct job j = fly.job;
+            fly.busy = 0;
+            void *data = NULL;
+            size_t size = 0;
+            if (fd >= 0) {
+                data = view_map(fd, rep.size);
+                close(fd);
+                if (!data) {
+                    renderer_gone(); /* a memfd it could still change */
+                    goto handle_key;
+                }
+                size = (size_t)rep.size;
+            }
+            if (!reply(&j, &rep, data, size) && data) munmap(data, size);
+        }
+handle_key:
         if (key) handle(key);
         at = base_monotonic();
         if (ui.toast[0] && at >= ui.toast_until) ui.dirty = 1;

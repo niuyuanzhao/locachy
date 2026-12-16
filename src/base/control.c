@@ -13,10 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "exec.h"
 #include "internal.h"
 #include "session.h"
 #include "wayland-backend.h"
@@ -92,15 +92,12 @@ static int session_ask(const char *verb, int value, int *ok_out)
     int len = snprintf(text, sizeof text, "%s %llu %llu %d", verb, id, epoch, value);
     if (len < 0 || (size_t)len >= sizeof text) return -1;
     if (send(fd, text, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT) != len) return -1;
-    struct timespec start, current;
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 1000 };
     for (;;) {
-        clock_gettime(CLOCK_MONOTONIC, &current);
-        long left = 1000 - (current.tv_sec - start.tv_sec) * 1000 -
-                    (current.tv_nsec - start.tv_nsec) / 1000000;
+        int left = base_deadline_left_ms(&deadline);
         if (left <= 0) return -1;
         struct pollfd p = { .fd = fd, .events = POLLIN };
-        if (poll(&p, 1, (int)left) < 0 && errno == EINTR) continue;
+        if (poll(&p, 1, left) < 0 && errno == EINTR) continue;
         if (!(p.revents & POLLIN)) return -1;
         ssize_t n = recv(fd, text, sizeof text - 1, MSG_DONTWAIT);
         if (n <= 0) return -1;
@@ -412,26 +409,15 @@ int open_in_home(const char *with, const char *target)
     if (wl_backend_requested() > 0) {
         const char *prog = with;
         if (prog && strncmp(prog, "program:", 8) == 0) prog += 8;
-        if (prog && (!strcmp(prog, "view") || !strcmp(prog, "edit") || !strcmp(prog, "archive") ||
-                     !strcmp(prog, "files") || !strcmp(prog, "term") || !strcmp(prog, "settings") ||
-                     !strcmp(prog, "packages") || !strcmp(prog, "firmware") || !strcmp(prog, "mixer"))) {
-            pid_t pid = fork();
-            if (pid == 0) {
-                setsid();
-                char *argv[] = { "locachy-seat", "--window", (char *)prog, (char *)(target && target[0] ? target : NULL), NULL };
-                execv("/usr/local/bin/locachy-seat", argv);
-                _exit(127);
-            }
-            if (pid > 0) {
-                int st;
-                pid_t done;
-                do { done = waitpid(pid, &st, 0); } while (done < 0 && errno == EINTR);
-                if (done == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) return 0;
-                say("open_in_home: locachy-seat --window %s failed (status %d)",
-                    prog, done == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
-                return -1;
-            }
-            say("open_in_home: fork for locachy-seat failed: %s", strerror(errno));
+        const struct base_native_program *native = base_native_find(prog);
+        if (native && !(native->flags & BASE_NATIVE_DIRECT_ONLY)) {
+            char *argv[] = { "locachy-seat", "--window", (char *)native->program,
+                             (char *)(target && *target ? target : NULL), NULL };
+            int rc = base_child_run(&(struct base_child_spec){ .path = "/usr/local/bin/locachy-seat",
+                                          .argv = argv, .flags = BASE_CHILD_SESSION });
+            if (rc == 0) return 0;
+            if (rc < 0) say("open_in_home: locachy-seat --window %s: %s", prog, strerror(errno));
+            else say("open_in_home: locachy-seat --window %s failed (status %d)", prog, rc);
             return -1;
         }
         char why[512];

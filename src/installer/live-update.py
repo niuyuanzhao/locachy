@@ -6,7 +6,6 @@ beside one another and published only after success; the old process is never
 signalled. It switches itself with exec, passing its state through a sealed fd.
 """
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -16,19 +15,9 @@ import subprocess
 import sys
 import tempfile
 
-
-def revision(source):
-    result = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"],
-                            capture_output=True, text=True, timeout=10)
-    if result.returncode == 0:
-        return result.stdout.strip()
-    # An ISO exports the source without .git; its recorded base commit is
-    # still the identity used by the wrapper's snapshot and local-fix guard.
-    try:
-        origin = Path(os.environ.get("LOCACHY_SOURCE_ORIGIN", "/etc/locachy/source-origin.json"))
-        return str(json.loads(origin.read_text(encoding="utf-8")).get("commit", ""))
-    except (OSError, ValueError, AttributeError):
-        return ""
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "link"), "/usr/local/lib/locachy"]
+import locachy_config  # noqa: E402
 
 
 def input_hash(source):
@@ -60,59 +49,54 @@ def build(source, root=Path("/"), state=Path("/run/locachy-installer/live")):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A serial refresh can overlap tty1 startup. Only one process may build
     # and publish for this live root; the lock is closed before the UI exec.
-    with (state / "build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return build_locked(source, root, state)
-
-
-def build_locked(source, root, state):
-    fingerprint = input_hash(source)
-    stage = state / fingerprint
-    metadata = stage / "live.json"
-    if not metadata.is_file():
-        temporary = Path(tempfile.mkdtemp(prefix="build-", dir=state))
-        try:
-            print("Installer: building the live programs from " + (revision(source)[:12] or "the bundled source"),
-                  file=sys.stderr, flush=True)
-            subprocess.run(["sh", str(source / "installer/make-live.sh"), str(source), str(temporary)],
-                           check=True, stdout=sys.stderr, stderr=sys.stderr, timeout=600)
-            check_programs(temporary)
-            data = {"format": 1, "input_hash": fingerprint, "revision": revision(source),
-                    "source": str(source), "frontend": str(stage / "usr/local/bin/installer")}
-            (temporary / "live.json").write_text(json.dumps(data) + "\n", encoding="utf-8")
-            temporary.rename(stage)
-        finally:
-            if temporary.exists():
-                shutil.rmtree(temporary)
-    data = json.loads(metadata.read_text(encoding="utf-8"))
-    if (data.get("format") != 1 or data.get("input_hash") != fingerprint or
-            data.get("frontend") != str(stage / "usr/local/bin/installer")):
-        raise RuntimeError("the staged live programs are incomplete")
-    check_programs(stage)
-    # Compiled tools and catalogs are published through a same-directory rename.
-    # Do not replace the clipboard daemon: its protocol is shared, and it may
-    # hold the text a person is copying between this interface and its terminal.
-    for directory in ("usr/local/bin", "usr/local/lib/locachy", "usr/local/share", "usr/lib/locale",
-                      "etc/fonts/conf.d"):
-        for path in sorted((stage / directory).rglob("*")):
-            if not path.is_file() or path.name == "clipboard":
-                continue
-            target = root / path.relative_to(stage)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fd, name = tempfile.mkstemp(prefix="." + target.name + ".", dir=target.parent)
+    with locachy_config.file_lock((state / "build.lock").absolute()):
+        fingerprint = input_hash(source)
+        stage = state / fingerprint
+        metadata = stage / "live.json"
+        # The input hash identifies the binary, while revision identifies the whole
+        # repository. A backend-only update need not rebuild the live interface.
+        result = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            revision = result.stdout.strip()
+        else:
+            # The medium exports source without .git; use its recorded base commit.
             try:
-                with os.fdopen(fd, "wb") as output:
-                    output.write(path.read_bytes())
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.chmod(name, path.stat().st_mode & 0o777)
-                os.replace(name, target)
+                origin = Path(os.environ.get("LOCACHY_SOURCE_ORIGIN", "/etc/locachy/source-origin.json"))
+                revision = str(json.loads(origin.read_text(encoding="utf-8")).get("commit", ""))
+            except (OSError, ValueError, AttributeError):
+                revision = ""
+        if not metadata.is_file():
+            temporary = Path(tempfile.mkdtemp(prefix="build-", dir=state))
+            try:
+                print("Installer: building the live programs from " + (revision[:12] or "the bundled source"),
+                      file=sys.stderr, flush=True)
+                subprocess.run(["sh", str(source / "installer/make-live.sh"), str(source), str(temporary)],
+                               check=True, stdout=sys.stderr, stderr=sys.stderr, timeout=600)
+                check_programs(temporary)
+                data = {"format": 1, "input_hash": fingerprint, "revision": revision,
+                        "source": str(source), "frontend": str(stage / "usr/local/bin/installer")}
+                locachy_config.write_json_atomic(temporary / "live.json", data, locked=False, indent=None, sort_keys=False)
+                temporary.rename(stage)
             finally:
-                if os.path.exists(name):
-                    os.unlink(name)
-    # The input hash identifies the binary, while revision identifies the whole
-    # repository. A backend-only update need not rebuild the live interface.
-    return dict(data, revision=revision(source), source=str(source))
+                if temporary.exists():
+                    shutil.rmtree(temporary)
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+        if (data.get("format") != 1 or data.get("input_hash") != fingerprint or
+                data.get("frontend") != str(stage / "usr/local/bin/installer")):
+            raise RuntimeError("the staged live programs are incomplete")
+        check_programs(stage)
+        # Compiled tools and catalogs are published through a same-directory rename.
+        # Do not replace the clipboard daemon: its protocol is shared, and it may
+        # hold the text a person is copying between this interface and its terminal.
+        for directory in ("usr/local/bin", "usr/local/lib/locachy", "usr/local/share", "usr/lib/locale",
+                          "etc/fonts/conf.d"):
+            for path in sorted((stage / directory).rglob("*")):
+                if not path.is_file() or path.name == "clipboard":
+                    continue
+                target = root / path.relative_to(stage)
+                locachy_config.atomic_write_bytes(target, path.read_bytes(), mode=path.stat().st_mode & 0o777)
+        return dict(data, revision=revision, source=str(source))
 
 
 def main():

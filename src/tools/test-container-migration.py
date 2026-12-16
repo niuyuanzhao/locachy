@@ -104,6 +104,19 @@ class Migration(unittest.TestCase):
         self.assertIn('command="/usr/bin/demo"', after)
         self.assertIn('arguments="--flag"', after)
 
+    def test_non_utf8_comment_migrates_without_error(self):
+        raw = b'# legacy comment \xff\xfe\npackages="demo extra"\ncommand="/usr/bin/demo --flag"\n'
+        self.config.write_bytes(raw)
+        r = subprocess.run(["sh", str(self.script), str(self.config)], env=self.env,
+                           capture_output=True, text=True, timeout=5)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        after = self.config.read_bytes()
+        self.assertIn(b'# legacy comment \xff\xfe\n', after)
+        self.assertIn(b'package="demo"\n', after)
+        self.assertIn(b'extras="extra"\n', after)
+        self.assertIn(b'command="/usr/bin/demo"\n', after)
+        self.assertIn(b'arguments="--flag"\n', after)
+
 
 if __name__ == "__main__":
     unittest.main()

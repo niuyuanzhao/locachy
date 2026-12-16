@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "base.h"
 #include "edit-file.h"
 #include "file-io.h"
 
@@ -279,7 +280,7 @@ int file_load(const char *path, char **text, size_t *len, struct file_format *fo
 void file_resolve(const char *path, char *out, size_t size)
 {
     char cur[PATH_MAX], target[PATH_MAX], joined[PATH_MAX];
-    snprintf(cur, sizeof cur, "%s", path);
+    base_copy_z(cur, sizeof cur, path);
     for (int depth = 0; depth < 128; depth++) {
         struct stat st;
         ssize_t n;
@@ -287,12 +288,12 @@ void file_resolve(const char *path, char *out, size_t size)
             (n = readlink(cur, target, sizeof target - 1)) <= 0) break;
         target[n] = '\0';
         char *slash = target[0] == '/' ? NULL : strrchr(cur, '/');
-        if (!slash) snprintf(cur, sizeof cur, "%s", target);
+        if (!slash) base_copy_z(cur, sizeof cur, target);
         else if (snprintf(joined, sizeof joined, "%.*s/%s", (int)(slash - cur), cur, target) < (int)sizeof joined)
-            snprintf(cur, sizeof cur, "%s", joined);
+            base_copy_z(cur, sizeof cur, joined);
         else break;
     }
-    snprintf(out, size, "%s", cur);
+    base_copy_z(out, size, cur);
 }
 
 int file_save(const char *path, const char *text, size_t len, const struct file_format *format, struct stat *st,
@@ -322,7 +323,7 @@ int file_save(const char *path, const char *text, size_t len, const struct file_
     char target[PATH_MAX], temp[PATH_MAX + 8];
     file_as_user(1);
     file_resolve(path, target, sizeof target);
-    snprintf(final, final_size, "%s", target);
+    base_copy_z(final, final_size, target);
     struct stat old;
     int exists = stat(target, &old) == 0, fd = -1;
     if (exists && !S_ISREG(old.st_mode)) err = S_ISDIR(old.st_mode) ? EISDIR : EINVAL;

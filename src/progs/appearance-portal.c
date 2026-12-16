@@ -1,10 +1,12 @@
 /* The Settings backend on an isolated container's private session bus. */
-#include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
+#include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
+#include "config.h"
+#include "file-io.h"
+#include "theme.h"
 
 #ifndef LOCACHY_APPEARANCE_DIR
 #define LOCACHY_APPEARANCE_DIR "/run/locachy-appearance"
@@ -46,65 +48,34 @@ static struct appearance read_snapshot(void)
     const struct appearance fallback = { 1, 0x80c0ff };
     struct appearance result = fallback;
     char text[128];
-    size_t len = 0;
-    struct stat st;
     int fd = open(LOCACHY_APPEARANCE_DIR "/settings",
                   O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return fallback;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-        while (len < sizeof text) {
-            ssize_t n = read(fd, text + len, sizeof text - len);
-            if (n == 0) break;
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                len = 0;
-                break;
-            }
-            len += (size_t)n;
-        }
-    }
+    ssize_t len = base_read_regular_fd(fd, text, sizeof text);
     close(fd);
-    if (len == sizeof text || memchr(text, '\0', len)) return fallback;
-    text[len] = '\0';
+    if (len < 0 || memchr(text, '\0', (size_t)len)) return fallback;
 
-    unsigned schemes = 0, accents = 0;
-    gboolean scheme_valid = FALSE, accent_valid = FALSE;
+    /* Only canonical, unique assignments from the bounded snapshot count. */
+    char values[2][16] = {{0}};
+    struct conf_field fields[] = {
+        { "color_scheme", values[0], sizeof values[0], 0 },
+        { "accent_color", values[1], sizeof values[1], 0 },
+    };
+    unsigned seen[2] = {0}, valid[2] = {0};
     char *rest = text;
     for (char *line; (line = strsep(&rest, "\n"));) {
-        if (!*line) continue;
-        if (g_str_has_prefix(line, "color_scheme=")) {
-            schemes++;
-            if (schemes == 1 && (strcmp(line, "color_scheme=\"dark\"") == 0 ||
-                                 strcmp(line, "color_scheme=\"light\"") == 0)) {
-                result.scheme = strcmp(line, "color_scheme=\"light\"") == 0 ? 2 : 1;
-                scheme_valid = TRUE;
-            } else {
-                scheme_valid = FALSE;
-            }
-        } else if (g_str_has_prefix(line, "accent_color=")) {
-            const char prefix[] = "accent_color=\"#";
-            const size_t hex = sizeof prefix - 1;
-            accents++;
-            if (accents > 1 || !g_str_has_prefix(line, prefix) ||
-                strlen(line) != hex + 7 || line[hex + 6] != '"') {
-                accent_valid = FALSE;
-                continue;
-            }
-            guint32 rgb = 0;
-            accent_valid = TRUE;
-            for (size_t i = 0; i < 6; i++) {
-                int digit = g_ascii_xdigit_value(line[hex + i]);
-                if (digit < 0) {
-                    accent_valid = FALSE;
-                    break;
-                }
-                rgb = (rgb << 4) | (guint32)digit;
-            }
-            if (accent_valid) result.accent = rgb;
+        for (size_t i = 0; i < G_N_ELEMENTS(fields); i++) {
+            size_t key = strlen(fields[i].name);
+            if (strncmp(line, fields[i].name, key) || line[key] != '=') continue;
+            if (++seen[i] != 1 || conf_read_fields_text(line, strlen(line), &fields[i], 1) < 0 ||
+                !fields[i].found) continue;
+            char canonical[48];
+            snprintf(canonical, sizeof canonical, "%s=\"%s\"", fields[i].name, values[i]);
+            valid[i] = strcmp(line, canonical) == 0;
         }
     }
-    if (!scheme_valid) result.scheme = fallback.scheme;
-    if (!accent_valid) result.accent = fallback.accent;
+    if (seen[0] == 1 && valid[0] && !strcmp(values[0], "light")) result.scheme = 2;
+    if (seen[1] == 1 && valid[1]) theme_parse_accent(values[1], &result.accent);
     return result;
 }
 
@@ -112,12 +83,6 @@ static GVariant *accent_value(guint32 rgb)
 {
     return g_variant_new("(ddd)", (rgb >> 16) / 255.0,
                          ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0);
-}
-
-static void emit_changed(struct portal *portal, const char *key, GVariant *value)
-{
-    g_dbus_connection_emit_signal(portal->bus, NULL, PATH, INTERFACE, "SettingChanged",
-                                  g_variant_new("(ssv)", APPEARANCE, key, value), NULL);
 }
 
 static void file_changed(GFileMonitor *monitor, GFile *file, GFile *other,
@@ -131,24 +96,14 @@ static void file_changed(GFileMonitor *monitor, GFile *file, GFile *other,
     struct appearance previous = portal->appearance;
     struct appearance next = read_snapshot();
     portal->appearance = next;
-    if (next.scheme != previous.scheme) emit_changed(portal, COLOR_SCHEME, g_variant_new_uint32(next.scheme));
-    if (next.accent != previous.accent) emit_changed(portal, ACCENT_COLOR, accent_value(next.accent));
-}
-
-static gboolean matches_appearance(GVariant *params)
-{
-    g_autoptr(GVariant) filters = g_variant_get_child_value(params, 0);
-    if (g_variant_n_children(filters) == 0) return TRUE;
-    GVariantIter iter;
-    const char *filter;
-    g_variant_iter_init(&iter, filters);
-    while (g_variant_iter_next(&iter, "&s", &filter)) {
-        size_t len = strlen(filter);
-        if (!len || strcmp(filter, APPEARANCE) == 0 ||
-            (filter[len - 1] == '*' && strncmp(filter, APPEARANCE, len - 1) == 0))
-            return TRUE;
+    const char *keys[] = { COLOR_SCHEME, ACCENT_COLOR };
+    gboolean changed[] = { next.scheme != previous.scheme, next.accent != previous.accent };
+    for (size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+        if (!changed[i]) continue;
+        GVariant *value = i == 0 ? g_variant_new_uint32(next.scheme) : accent_value(next.accent);
+        g_dbus_connection_emit_signal(portal->bus, NULL, PATH, INTERFACE, "SettingChanged",
+                                      g_variant_new("(ssv)", APPEARANCE, keys[i], value), NULL);
     }
-    return FALSE;
 }
 
 static void method_call(GDBusConnection *conn, const char *sender, const char *path,
@@ -161,7 +116,17 @@ static void method_call(GDBusConnection *conn, const char *sender, const char *p
     if (strcmp(method, "ReadAll") == 0) {
         GVariantBuilder namespaces;
         g_variant_builder_init(&namespaces, G_VARIANT_TYPE("a{sa{sv}}"));
-        if (matches_appearance(params)) {
+        g_autoptr(GVariant) filters = g_variant_get_child_value(params, 0);
+        gboolean match = g_variant_n_children(filters) == 0;
+        GVariantIter iter;
+        const char *filter;
+        g_variant_iter_init(&iter, filters);
+        while (!match && g_variant_iter_next(&iter, "&s", &filter)) {
+            size_t len = strlen(filter);
+            match = !len || !strcmp(filter, APPEARANCE) ||
+                    (filter[len - 1] == '*' && !strncmp(filter, APPEARANCE, len - 1));
+        }
+        if (match) {
             GVariantBuilder values;
             g_variant_builder_init(&values, G_VARIANT_TYPE_VARDICT);
             g_variant_builder_add(&values, "{sv}", COLOR_SCHEME, g_variant_new_uint32(a.scheme));

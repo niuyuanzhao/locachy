@@ -74,165 +74,150 @@ static int menu_origin; /* a non-NULL set argument enables menu availability che
 static struct ui_command_set bookmarks_menu;
 static const struct ui_command_set editor_sets[FIRST_SHORTCUTS + 1];
 
-#define ECMD(id_, name_, keys_, flags_) \
-    .id = id_, .name = name_, .shortcut = keys_, .state = editor_command_state, .projections = UI_CMD_MENU | (flags_)
-#define MCMD(id_, name_, keys_) ECMD(id_, name_, keys_, 0)
-#define WCMD(id_, name_, keys_) ECMD(id_, name_, keys_, EDITOR_WINDOW)
-#define SCMD(sub_, name_) .id = EA_SUBMENU + (sub_), .name = name_, .projections = UI_CMD_MENU, .submenu = &editor_sets[sub_]
-#define CHORDS(...) .chords = (const struct ui_chord[]){ __VA_ARGS__ }, \
-                    .nchords = G_N_ELEMENTS(((const struct ui_chord[]){ __VA_ARGS__ }))
-
 static const struct ui_command sub_find_variants_rows[] = {
-    { MCMD(EA_NEXT_MATCH, N_("Find Next"), "F3"), .action = ACT_FIND_NEXT },
-    { MCMD(EA_PREV_MATCH, N_("Find Previous"), "Shift+F3"), .action = ACT_FIND_PREV },
-    { MCMD(EA_FIND_SELECTED, N_("Find Selected"), "Ctrl+H"), CHORDS({ 'h', KEYS_CTRL }) },
-    { MCMD(EA_FIND_SELECTED_BACK, N_("Find Selected Backwards"), "Ctrl+Shift+H"), CHORDS({ 'h', KEYS_CTRL | KEYS_SHIFT }) },
+    { .id = EA_NEXT_MATCH, .name = N_("Find Next"), .shortcut = "F3", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_FIND_NEXT },
+    { .id = EA_PREV_MATCH, .name = N_("Find Previous"), .shortcut = "Shift+F3", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_FIND_PREV },
+    { .id = EA_FIND_SELECTED, .name = N_("Find Selected"), .shortcut = "Ctrl+H", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'h', KEYS_CTRL } }, .nchords = 1 },
+    { .id = EA_FIND_SELECTED_BACK, .name = N_("Find Selected Backwards"), .shortcut = "Ctrl+Shift+H", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'h', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
 };
 static const struct ui_command sub_bookmarks_rows[] = {
-    { MCMD(EA_SET_BOOKMARK, N_("Toggle Bookmark"), "Ctrl+B"), CHORDS({ 'b', KEYS_CTRL }) },
-    { MCMD(EA_CLEAR_BOOKMARKS, N_("Clear All Bookmarks"), "") },
-    { .id = EA_PREV_BOOKMARK, .shortcut = "Alt+PgUp", .projections = UI_CMD_MENU, CHORDS({ K_PGUP, KEYS_ALT }) },
-    { .id = EA_NEXT_BOOKMARK, .shortcut = "Alt+PgDown", .projections = UI_CMD_MENU, CHORDS({ K_PGDN, KEYS_ALT }) },
+    { .id = EA_SET_BOOKMARK, .name = N_("Toggle Bookmark"), .shortcut = "Ctrl+B", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'b', KEYS_CTRL } }, .nchords = 1 },
+    { .id = EA_CLEAR_BOOKMARKS, .name = N_("Clear All Bookmarks"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_PREV_BOOKMARK, .shortcut = "Alt+PgUp", .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_PGUP, KEYS_ALT } }, .nchords = 1 },
+    { .id = EA_NEXT_BOOKMARK, .shortcut = "Alt+PgDown", .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_PGDN, KEYS_ALT } }, .nchords = 1 },
 };
 static const struct ui_command sub_split_view_rows[] = {
-    { WCMD(EA_PREV_VIEW, N_("Previous Split View"), "Shift+F8"), CHORDS({ K_F1 + 7, KEYS_SHIFT }) },
-    { WCMD(EA_NEXT_VIEW, N_("Next Split View"), "F8"), CHORDS({ K_F1 + 7, 0 }) },
-    { WCMD(EA_SPLIT_V, N_("Split Vertical"), "Ctrl+Shift+L"), CHORDS({ 'l', KEYS_CTRL | KEYS_SHIFT }) },
-    { MCMD(EA_SPLIT_H, N_("Split Horizontal"), "") },
-    { MCMD(EA_TOGGLE_SPLIT, N_("Toggle Orientation"), "") },
-    { MCMD(EA_CLOSE_VIEW, N_("Close Current View"), "Ctrl+Shift+R"), CHORDS({ 'r', KEYS_CTRL | KEYS_SHIFT }) },
-    { MCMD(EA_CLOSE_OTHER_VIEWS, N_("Close Inactive Views"), "") },
+    { .id = EA_PREV_VIEW, .name = N_("Previous Split View"), .shortcut = "Shift+F8", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_F1 + 7, KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_NEXT_VIEW, .name = N_("Next Split View"), .shortcut = "F8", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_F1 + 7, 0 } }, .nchords = 1 },
+    { .id = EA_SPLIT_V, .name = N_("Split Vertical"), .shortcut = "Ctrl+Shift+L", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { 'l', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_SPLIT_H, .name = N_("Split Horizontal"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_TOGGLE_SPLIT, .name = N_("Toggle Orientation"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_CLOSE_VIEW, .name = N_("Close Current View"), .shortcut = "Ctrl+Shift+R", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'r', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_CLOSE_OTHER_VIEWS, .name = N_("Close Inactive Views"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command sub_tool_views_rows[] = {
-    { WCMD(EA_SIDEBARS, N_("Show Sidebars"), "Ctrl+Alt+Shift+F"), CHORDS({ 'f', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
-    { MCMD(EA_DOCUMENTS, N_("Show Documents"), "") },
-    { MCMD(EA_PROJECTS, N_("Show Projects"), "") },
+    { .id = EA_SIDEBARS, .name = N_("Show Sidebars"), .shortcut = "Ctrl+Alt+Shift+F", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { 'f', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_DOCUMENTS, .name = N_("Show Documents"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_PROJECTS, .name = N_("Show Projects"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command sub_word_wrap_rows[] = {
-    { MCMD(EA_WRAP, N_("Dynamic Word Wrap"), "") },
+    { .id = EA_WRAP, .name = N_("Dynamic Word Wrap"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command sub_borders_rows[] = {
-    { MCMD(EA_ICON_BORDER, N_("Show Icon Border"), "F6"), CHORDS({ K_F1 + 5, 0 }) },
-    { MCMD(EA_NUMBERS, N_("Show Line Numbers"), "") },
-    { MCMD(EA_SCROLLBAR_MARKS, N_("Show Scrollbar Marks"), "") },
-    { MCMD(EA_MINIMAP, N_("Show Scrollbar Mini-Map"), "") },
+    { .id = EA_ICON_BORDER, .name = N_("Show Icon Border"), .shortcut = "F6", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_F1 + 5, 0 } }, .nchords = 1 },
+    { .id = EA_NUMBERS, .name = N_("Show Line Numbers"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_SCROLLBAR_MARKS, .name = N_("Show Scrollbar Marks"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_MINIMAP, .name = N_("Show Scrollbar Mini-Map"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command sub_code_folding_rows[] = {
-    { MCMD(EA_FOLD_CURRENT, N_("Fold Current Node"), "") },
-    { MCMD(EA_UNFOLD_CURRENT, N_("Unfold Current Node"), "") },
-    { WCMD(EA_FOLD_TOP, N_("Fold Toplevel Nodes"), "Ctrl+Shift+["), CHORDS({ '{', KEYS_CTRL | KEYS_SHIFT }) },
-    { WCMD(EA_UNFOLD_TOP, N_("Unfold Toplevel Nodes"), "Ctrl+Shift+]"), CHORDS({ '}', KEYS_CTRL | KEYS_SHIFT }) },
-    { MCMD(EA_FOLD_ALL, N_("Fold All Recursively"), "") },
-    { MCMD(EA_UNFOLD_ALL, N_("Unfold All Recursively"), "") },
+    { .id = EA_FOLD_CURRENT, .name = N_("Fold Current Node"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_UNFOLD_CURRENT, .name = N_("Unfold Current Node"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_FOLD_TOP, .name = N_("Fold Toplevel Nodes"), .shortcut = "Ctrl+Shift+[", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { '{', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_UNFOLD_TOP, .name = N_("Unfold Toplevel Nodes"), .shortcut = "Ctrl+Shift+]", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { '}', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_FOLD_ALL, .name = N_("Fold All Recursively"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_UNFOLD_ALL, .name = N_("Unfold All Recursively"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command menu_file_rows[] = {
-    { WCMD(EA_NEW, N_("New"), "Ctrl+N"), .action = ACT_NEW },
-    { WCMD(EA_OPEN, N_("Open..."), "Ctrl+O"), .action = ACT_OPEN },
-    { MCMD(EA_SAVE, N_("Save"), "Ctrl+S"), .action = ACT_SAVE },
-    { MCMD(EA_SAVE_AS, N_("Save As..."), "Ctrl+Shift+S"), .action = ACT_SAVE_AS },
-    { WCMD(EA_SAVE_ALL, N_("Save All"), "Ctrl+L"), CHORDS({ 'l', KEYS_CTRL }) },
-    { WCMD(EA_RELOAD, N_("Reload"), "F5"), .action = ACT_RELOAD },
-    { MCMD(EA_CLOSE, N_("Close"), "Ctrl+W"), .action = ACT_CLOSE_TAB },
-    { MCMD(EA_CLOSE_ALL, N_("Close All"), "") },
-    { MCMD(EA_QUIT, N_("Quit"), "Ctrl+Q") },
+    { .id = EA_NEW, .name = N_("New"), .shortcut = "Ctrl+N", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_NEW },
+    { .id = EA_OPEN, .name = N_("Open..."), .shortcut = "Ctrl+O", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_OPEN },
+    { .id = EA_SAVE, .name = N_("Save"), .shortcut = "Ctrl+S", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_SAVE },
+    { .id = EA_SAVE_AS, .name = N_("Save As..."), .shortcut = "Ctrl+Shift+S", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_SAVE_AS },
+    { .id = EA_SAVE_ALL, .name = N_("Save All"), .shortcut = "Ctrl+L", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { 'l', KEYS_CTRL } }, .nchords = 1 },
+    { .id = EA_RELOAD, .name = N_("Reload"), .shortcut = "F5", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_RELOAD },
+    { .id = EA_CLOSE, .name = N_("Close"), .shortcut = "Ctrl+W", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_CLOSE_TAB },
+    { .id = EA_CLOSE_ALL, .name = N_("Close All"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_QUIT, .name = N_("Quit"), .shortcut = "Ctrl+Q", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command menu_edit_rows[] = {
-    { MCMD(EA_UNDO, N_("Undo"), "Ctrl+Z"), .action = ACT_UNDO },
-    { MCMD(EA_REDO, N_("Redo"), "Ctrl+Shift+Z"), .action = ACT_REDO },
-    { MCMD(EA_CUT, N_("Cut"), "Ctrl+X"), .action = ACT_CUT },
-    { MCMD(EA_COPY, N_("Copy"), "Ctrl+C"), .action = ACT_COPY },
-    { MCMD(EA_PASTE, N_("Paste"), "Ctrl+V"), .action = ACT_PASTE },
-    { MCMD(EA_PASTE_SELECTION, N_("Paste Selection"), "Ctrl+Shift+Ins") },
-    { MCMD(EA_OVERWRITE, N_("Overwrite Mode"), "Ins") },
-    { MCMD(EA_READONLY, N_("Read Only Mode"), "") },
-    { MCMD(EA_FIND, N_("Find..."), "Ctrl+F"), .action = ACT_FIND },
-    { SCMD(SUB_FIND_VARIANTS, N_("Find Variants")) },
-    { MCMD(EA_REPLACE, N_("Replace..."), "Ctrl+R"), CHORDS({ 'r', KEYS_CTRL }) },
-    { WCMD(EA_FIND_FILES, N_("Find in Files..."), "Ctrl+Shift+F"), .action = ACT_FIND_IN_FILES },
-    { MCMD(EA_FILE_RESULTS, N_("Find in Files Results..."), "") },
+    { .id = EA_UNDO, .name = N_("Undo"), .shortcut = "Ctrl+Z", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_UNDO },
+    { .id = EA_REDO, .name = N_("Redo"), .shortcut = "Ctrl+Shift+Z", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_REDO },
+    { .id = EA_CUT, .name = N_("Cut"), .shortcut = "Ctrl+X", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_CUT },
+    { .id = EA_COPY, .name = N_("Copy"), .shortcut = "Ctrl+C", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_COPY },
+    { .id = EA_PASTE, .name = N_("Paste"), .shortcut = "Ctrl+V", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_PASTE },
+    { .id = EA_PASTE_SELECTION, .name = N_("Paste Selection"), .shortcut = "Ctrl+Shift+Ins", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_OVERWRITE, .name = N_("Overwrite Mode"), .shortcut = "Ins", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_READONLY, .name = N_("Read Only Mode"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_FIND, .name = N_("Find..."), .shortcut = "Ctrl+F", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_FIND },
+    { .id = EA_SUBMENU + SUB_FIND_VARIANTS, .name = N_("Find Variants"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_FIND_VARIANTS] },
+    { .id = EA_REPLACE, .name = N_("Replace..."), .shortcut = "Ctrl+R", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'r', KEYS_CTRL } }, .nchords = 1 },
+    { .id = EA_FIND_FILES, .name = N_("Find in Files..."), .shortcut = "Ctrl+Shift+F", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_FIND_IN_FILES },
+    { .id = EA_FILE_RESULTS, .name = N_("Find in Files Results..."), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command menu_selection_rows[] = {
-    { MCMD(EA_SELECT_ALL, N_("Select All"), "Ctrl+A"), .action = ACT_SELECT_ALL },
-    { MCMD(EA_DESELECT, N_("Deselect"), "Ctrl+Shift+A"), .action = ACT_DESELECT },
-    { MCMD(EA_BLOCK, N_("Block Selection Mode"), "Ctrl+Shift+B"), CHORDS({ 'b', KEYS_CTRL | KEYS_SHIFT }) },
-    { MCMD(EA_TOGGLE_COMMENT, N_("Toggle Comment"), "Ctrl+/"), CHORDS({ '/', KEYS_CTRL }, { '/', KEYS_CTRL | KEYS_SHIFT }) },
-    { MCMD(EA_COMMENT, N_("Comment"), "Ctrl+D"), CHORDS({ 'd', KEYS_CTRL }) },
-    { MCMD(EA_UNCOMMENT, N_("Uncomment"), "Ctrl+Shift+D"), CHORDS({ 'd', KEYS_CTRL | KEYS_SHIFT }) },
-    { MCMD(EA_ADD_ABOVE, N_("Add Caret above Cursor"), "Ctrl+Alt+Up"), CHORDS({ K_UP, KEYS_CTRL | KEYS_ALT }) },
-    { MCMD(EA_ADD_BELOW, N_("Add Caret below Cursor"), "Ctrl+Alt+Down"), CHORDS({ K_DOWN, KEYS_CTRL | KEYS_ALT }) },
-    { MCMD(EA_LINE_CARETS, N_("Add Cursors to Line Ends"), "Shift+Alt+I"), CHORDS({ 'i', KEYS_ALT | KEYS_SHIFT }) },
-    { MCMD(EA_NEXT_OCCURRENCE, N_("Find and Select Next Occurrence"), "Alt+J"), CHORDS({ 'j', KEYS_ALT }) },
-    { MCMD(EA_ALL_OCCURRENCES, N_("Find and Select All Occurrences"), "Ctrl+Alt+Shift+J"), CHORDS({ 'j', KEYS_ALT | KEYS_CTRL | KEYS_SHIFT }) },
-    { MCMD(EA_SKIP_OCCURRENCE, N_("Mark Currently Selected Occurrence as Skipped"), "Alt+K"), CHORDS({ 'k', KEYS_ALT }) },
-    { MCMD(EA_REMOVE_EMPTY, N_("Remove Cursors from Empty Lines"), "") },
-    { MCMD(EA_CLEAR_CARETS, N_("Remove Additional Cursors"), "Esc") },
+    { .id = EA_SELECT_ALL, .name = N_("Select All"), .shortcut = "Ctrl+A", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_SELECT_ALL },
+    { .id = EA_DESELECT, .name = N_("Deselect"), .shortcut = "Ctrl+Shift+A", .state = editor_command_state, .projections = UI_CMD_MENU, .action = ACT_DESELECT },
+    { .id = EA_BLOCK, .name = N_("Block Selection Mode"), .shortcut = "Ctrl+Shift+B", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'b', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_TOGGLE_COMMENT, .name = N_("Toggle Comment"), .shortcut = "Ctrl+/", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { '/', KEYS_CTRL }, { '/', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 2 },
+    { .id = EA_COMMENT, .name = N_("Comment"), .shortcut = "Ctrl+D", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'd', KEYS_CTRL } }, .nchords = 1 },
+    { .id = EA_UNCOMMENT, .name = N_("Uncomment"), .shortcut = "Ctrl+Shift+D", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'd', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_ADD_ABOVE, .name = N_("Add Caret above Cursor"), .shortcut = "Ctrl+Alt+Up", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_UP, KEYS_CTRL | KEYS_ALT } }, .nchords = 1 },
+    { .id = EA_ADD_BELOW, .name = N_("Add Caret below Cursor"), .shortcut = "Ctrl+Alt+Down", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_DOWN, KEYS_CTRL | KEYS_ALT } }, .nchords = 1 },
+    { .id = EA_LINE_CARETS, .name = N_("Add Cursors to Line Ends"), .shortcut = "Shift+Alt+I", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'i', KEYS_ALT | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_NEXT_OCCURRENCE, .name = N_("Find and Select Next Occurrence"), .shortcut = "Alt+J", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'j', KEYS_ALT } }, .nchords = 1 },
+    { .id = EA_ALL_OCCURRENCES, .name = N_("Find and Select All Occurrences"), .shortcut = "Ctrl+Alt+Shift+J", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'j', KEYS_ALT | KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_SKIP_OCCURRENCE, .name = N_("Mark Currently Selected Occurrence as Skipped"), .shortcut = "Alt+K", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'k', KEYS_ALT } }, .nchords = 1 },
+    { .id = EA_REMOVE_EMPTY, .name = N_("Remove Cursors from Empty Lines"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_CLEAR_CARETS, .name = N_("Remove Additional Cursors"), .shortcut = "Esc", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command menu_go_rows[] = {
-    { WCMD(EA_QUICK_OPEN, N_("Quick Open"), "Ctrl+Alt+O"), CHORDS({ 'o', KEYS_CTRL | KEYS_ALT }) },
-    { MCMD(EA_LAST_USED, N_("Last Used Views"), "Ctrl+Tab") },
-    { MCMD(EA_LAST_USED_REVERSE, N_("Last Used Views (Reverse)"), "Ctrl+Shift+Tab") },
-    { MCMD(EA_GOTO, N_("Go to Line..."), "Ctrl+G"), CHORDS({ 'g', KEYS_CTRL }, { 'g', KEYS_CTRL | KEYS_SHIFT }) },
-    { WCMD(EA_PREV_DOCUMENT, N_("Previous Document"), "Alt+Up"), .action = ACT_UP },
-    { WCMD(EA_NEXT_DOCUMENT, N_("Next Document"), "Alt+Down"), CHORDS({ K_DOWN, KEYS_ALT }) },
-    { WCMD(EA_NEXT_TAB, N_("Next Tab"), "Alt+Right"), .action = ACT_FORWARD },
-    { WCMD(EA_PREV_TAB, N_("Previous Tab"), "Alt+Left"), .action = ACT_BACK },
-    { MCMD(EA_PREV_MODIFIED, N_("Go to Previous Modified Line"), "") },
-    { MCMD(EA_NEXT_MODIFIED, N_("Go to Next Modified Line"), "") },
-    { MCMD(EA_MATCH_BRACKET, N_("Go to Matching Bracket"), "Ctrl+6"), CHORDS({ K_CTRL_0 + 6, KEYS_CTRL }, { K_CTRL_0 + 6, KEYS_CTRL | KEYS_SHIFT }) },
-    { MCMD(EA_SELECT_BRACKET, N_("Select to Matching Bracket"), "Ctrl+Shift+6"), CHORDS({ 0x1E, KEYS_CTRL }, { 0x1E, KEYS_CTRL | KEYS_SHIFT }) },
+    { .id = EA_QUICK_OPEN, .name = N_("Quick Open"), .shortcut = "Ctrl+Alt+O", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { 'o', KEYS_CTRL | KEYS_ALT } }, .nchords = 1 },
+    { .id = EA_LAST_USED, .name = N_("Last Used Views"), .shortcut = "Ctrl+Tab", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_LAST_USED_REVERSE, .name = N_("Last Used Views (Reverse)"), .shortcut = "Ctrl+Shift+Tab", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_GOTO, .name = N_("Go to Line..."), .shortcut = "Ctrl+G", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'g', KEYS_CTRL }, { 'g', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 2 },
+    { .id = EA_PREV_DOCUMENT, .name = N_("Previous Document"), .shortcut = "Alt+Up", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_UP },
+    { .id = EA_NEXT_DOCUMENT, .name = N_("Next Document"), .shortcut = "Alt+Down", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_DOWN, KEYS_ALT } }, .nchords = 1 },
+    { .id = EA_NEXT_TAB, .name = N_("Next Tab"), .shortcut = "Alt+Right", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_FORWARD },
+    { .id = EA_PREV_TAB, .name = N_("Previous Tab"), .shortcut = "Alt+Left", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_BACK },
+    { .id = EA_PREV_MODIFIED, .name = N_("Go to Previous Modified Line"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_NEXT_MODIFIED, .name = N_("Go to Next Modified Line"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_MATCH_BRACKET, .name = N_("Go to Matching Bracket"), .shortcut = "Ctrl+6", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_CTRL_0 + 6, KEYS_CTRL }, { K_CTRL_0 + 6, KEYS_CTRL | KEYS_SHIFT } }, .nchords = 2 },
+    { .id = EA_SELECT_BRACKET, .name = N_("Select to Matching Bracket"), .shortcut = "Ctrl+Shift+6", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 0x1E, KEYS_CTRL }, { 0x1E, KEYS_CTRL | KEYS_SHIFT } }, .nchords = 2 },
     { .id = EA_SUBMENU + SUB_BOOKMARKS, .name = N_("Bookmarks"), .projections = UI_CMD_MENU, .submenu = &bookmarks_menu },
 };
 static const struct ui_command menu_view_rows[] = {
-    { SCMD(SUB_SPLIT_VIEW, N_("Split View")) },
-    { SCMD(SUB_TOOL_VIEWS, N_("Tool Views")) },
-    { WCMD(EA_FONT_UP, N_("Enlarge Font"), "Ctrl++"), .action = ACT_ZOOM_IN },
-    { WCMD(EA_FONT_DOWN, N_("Shrink Font"), "Ctrl+-"), .action = ACT_ZOOM_OUT },
-    { WCMD(EA_FONT_RESET, N_("Reset Font Size"), "Ctrl+0"), .action = ACT_ZOOM_RESET },
-    { SCMD(SUB_WORD_WRAP, N_("Word Wrap")) },
-    { SCMD(SUB_BORDERS, N_("Borders")) },
-    { SCMD(SUB_CODE_FOLDING, N_("Code Folding")) },
+    { .id = EA_SUBMENU + SUB_SPLIT_VIEW, .name = N_("Split View"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_SPLIT_VIEW] },
+    { .id = EA_SUBMENU + SUB_TOOL_VIEWS, .name = N_("Tool Views"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_TOOL_VIEWS] },
+    { .id = EA_FONT_UP, .name = N_("Enlarge Font"), .shortcut = "Ctrl++", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_ZOOM_IN },
+    { .id = EA_FONT_DOWN, .name = N_("Shrink Font"), .shortcut = "Ctrl+-", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_ZOOM_OUT },
+    { .id = EA_FONT_RESET, .name = N_("Reset Font Size"), .shortcut = "Ctrl+0", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .action = ACT_ZOOM_RESET },
+    { .id = EA_SUBMENU + SUB_WORD_WRAP, .name = N_("Word Wrap"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_WORD_WRAP] },
+    { .id = EA_SUBMENU + SUB_BORDERS, .name = N_("Borders"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_BORDERS] },
+    { .id = EA_SUBMENU + SUB_CODE_FOLDING, .name = N_("Code Folding"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_CODE_FOLDING] },
 };
 static const struct ui_command menu_lsp_rows[] = {
-    { WCMD(EA_LANGUAGE, N_("Language Server..."), "Ctrl+Alt+K"),
-      CHORDS({ 'k', KEYS_CTRL | KEYS_ALT }, { 'k', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }, { 'K', KEYS_CTRL | KEYS_ALT }, { 'K', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
+    { .id = EA_LANGUAGE, .name = N_("Language Server..."), .shortcut = "Ctrl+Alt+K", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW,
+      .chords = (const struct ui_chord[]){ { 'k', KEYS_CTRL | KEYS_ALT }, { 'k', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }, { 'K', KEYS_CTRL | KEYS_ALT }, { 'K', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT } }, .nchords = 4 },
 };
 static const struct ui_command menu_tools_rows[] = {
-    { MCMD(EA_REOPEN_ENCODING, N_("Reopen with Encoding..."), "") },
-    { MCMD(EA_INDENT, N_("Indent"), "Ctrl+I"), CHORDS({ 'i', KEYS_CTRL }) },
-    { MCMD(EA_UNINDENT, N_("Unindent"), "Ctrl+Shift+I"), CHORDS({ 'i', KEYS_CTRL | KEYS_SHIFT }) },
+    { .id = EA_REOPEN_ENCODING, .name = N_("Reopen with Encoding..."), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
+    { .id = EA_INDENT, .name = N_("Indent"), .shortcut = "Ctrl+I", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'i', KEYS_CTRL } }, .nchords = 1 },
+    { .id = EA_UNINDENT, .name = N_("Unindent"), .shortcut = "Ctrl+Shift+I", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'i', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 1 },
 };
 static const struct ui_command menu_sessions_rows[] = {
-    { MCMD(EA_SESSION_MANAGE, N_("Manage Sessions..."), "") },
+    { .id = EA_SESSION_MANAGE, .name = N_("Manage Sessions..."), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command editor_keys_rows[] = {
     { .id = EA_LSP_METHOD + ED_LSP_COMPLETION, .projections = EDITOR_WINDOW,
-      CHORDS({ ' ', KEYS_CTRL | KEYS_ALT }, { ' ', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
-    { .id = EA_LSP_METHOD + ED_LSP_DEFINITION, .projections = EDITOR_WINDOW, CHORDS({ K_F1 + 11, 0 }) },
-    { .id = EA_LSP_METHOD + ED_LSP_DECLARATION, .projections = EDITOR_WINDOW, CHORDS({ K_F1 + 11, KEYS_SHIFT }) },
+      .chords = (const struct ui_chord[]){ { ' ', KEYS_CTRL | KEYS_ALT }, { ' ', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT } }, .nchords = 2 },
+    { .id = EA_LSP_METHOD + ED_LSP_DEFINITION, .projections = EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_F1 + 11, 0 } }, .nchords = 1 },
+    { .id = EA_LSP_METHOD + ED_LSP_DECLARATION, .projections = EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_F1 + 11, KEYS_SHIFT } }, .nchords = 1 },
     { .id = EA_LSP_METHOD + ED_LSP_RENAME, .projections = EDITOR_WINDOW,
-      CHORDS({ K_F1 + 1, KEYS_CTRL }, { K_F1 + 1, KEYS_CTRL | KEYS_ALT }, { K_F1 + 1, KEYS_CTRL | KEYS_SHIFT }, { K_F1 + 1, KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
-    { .id = EA_LSP_METHOD + ED_LSP_CODE_ACTION, .projections = EDITOR_WINDOW, CHORDS({ '.', KEYS_CTRL }) },
-    { .id = EA_DELETE_LINES, CHORDS({ 'k', KEYS_CTRL }, { 'k', KEYS_CTRL | KEYS_SHIFT }) },
+      .chords = (const struct ui_chord[]){ { K_F1 + 1, KEYS_CTRL }, { K_F1 + 1, KEYS_CTRL | KEYS_ALT }, { K_F1 + 1, KEYS_CTRL | KEYS_SHIFT }, { K_F1 + 1, KEYS_CTRL | KEYS_ALT | KEYS_SHIFT } }, .nchords = 4 },
+    { .id = EA_LSP_METHOD + ED_LSP_CODE_ACTION, .projections = EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { '.', KEYS_CTRL } }, .nchords = 1 },
+    { .id = EA_DELETE_LINES, .chords = (const struct ui_chord[]){ { 'k', KEYS_CTRL }, { 'k', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 2 },
     { .id = EA_CONTEXT_MENU, .projections = EDITOR_WINDOW, .action = ACT_CONTEXT_MENU },
 };
-#undef CHORDS
-#undef SCMD
-#undef WCMD
-#undef MCMD
-#undef ECMD
 
-#define EDITOR_SET(rows) { rows, G_N_ELEMENTS(rows), editor_invoke, &menu_origin }
 static const struct ui_command_set editor_sets[] = {
-    [MENU_FILE] = EDITOR_SET(menu_file_rows), [MENU_EDIT] = EDITOR_SET(menu_edit_rows),
-    [MENU_SELECTION] = EDITOR_SET(menu_selection_rows), [MENU_GO] = EDITOR_SET(menu_go_rows),
-    [MENU_VIEW] = EDITOR_SET(menu_view_rows), [MENU_LSP] = EDITOR_SET(menu_lsp_rows),
-    [MENU_TOOLS] = EDITOR_SET(menu_tools_rows), [MENU_SESSIONS] = EDITOR_SET(menu_sessions_rows),
-    [SUB_FIND_VARIANTS] = EDITOR_SET(sub_find_variants_rows), [SUB_BOOKMARKS] = EDITOR_SET(sub_bookmarks_rows),
-    [SUB_SPLIT_VIEW] = EDITOR_SET(sub_split_view_rows), [SUB_TOOL_VIEWS] = EDITOR_SET(sub_tool_views_rows),
-    [SUB_WORD_WRAP] = EDITOR_SET(sub_word_wrap_rows), [SUB_BORDERS] = EDITOR_SET(sub_borders_rows),
-    [SUB_CODE_FOLDING] = EDITOR_SET(sub_code_folding_rows), [FIRST_SHORTCUTS] = EDITOR_SET(editor_keys_rows),
+    [MENU_FILE] = { menu_file_rows, G_N_ELEMENTS(menu_file_rows), editor_invoke, &menu_origin }, [MENU_EDIT] = { menu_edit_rows, G_N_ELEMENTS(menu_edit_rows), editor_invoke, &menu_origin },
+    [MENU_SELECTION] = { menu_selection_rows, G_N_ELEMENTS(menu_selection_rows), editor_invoke, &menu_origin }, [MENU_GO] = { menu_go_rows, G_N_ELEMENTS(menu_go_rows), editor_invoke, &menu_origin },
+    [MENU_VIEW] = { menu_view_rows, G_N_ELEMENTS(menu_view_rows), editor_invoke, &menu_origin }, [MENU_LSP] = { menu_lsp_rows, G_N_ELEMENTS(menu_lsp_rows), editor_invoke, &menu_origin },
+    [MENU_TOOLS] = { menu_tools_rows, G_N_ELEMENTS(menu_tools_rows), editor_invoke, &menu_origin }, [MENU_SESSIONS] = { menu_sessions_rows, G_N_ELEMENTS(menu_sessions_rows), editor_invoke, &menu_origin },
+    [SUB_FIND_VARIANTS] = { sub_find_variants_rows, G_N_ELEMENTS(sub_find_variants_rows), editor_invoke, &menu_origin }, [SUB_BOOKMARKS] = { sub_bookmarks_rows, G_N_ELEMENTS(sub_bookmarks_rows), editor_invoke, &menu_origin },
+    [SUB_SPLIT_VIEW] = { sub_split_view_rows, G_N_ELEMENTS(sub_split_view_rows), editor_invoke, &menu_origin }, [SUB_TOOL_VIEWS] = { sub_tool_views_rows, G_N_ELEMENTS(sub_tool_views_rows), editor_invoke, &menu_origin },
+    [SUB_WORD_WRAP] = { sub_word_wrap_rows, G_N_ELEMENTS(sub_word_wrap_rows), editor_invoke, &menu_origin }, [SUB_BORDERS] = { sub_borders_rows, G_N_ELEMENTS(sub_borders_rows), editor_invoke, &menu_origin },
+    [SUB_CODE_FOLDING] = { sub_code_folding_rows, G_N_ELEMENTS(sub_code_folding_rows), editor_invoke, &menu_origin }, [FIRST_SHORTCUTS] = { editor_keys_rows, G_N_ELEMENTS(editor_keys_rows), editor_invoke, &menu_origin },
 };
-#undef EDITOR_SET
 
 static char bookmark_labels[BOOKMARK_MENU_LIMIT + 2][128];
 
@@ -259,9 +244,9 @@ static const struct ui_command_set *editor_menu_set(int menu)
                 size_t pos = k < 2 ? neighbours[k] : a->at[k - 2];
                 if (pos == SIZE_MAX) continue;
                 size_t line = line_of(t->doc, pos), at = line_start(t->doc, line);
-                size_t len = min_z(line_end(t->doc, line) - at, k < 2 ? 24 : 40);
+                size_t len = MIN(line_end(t->doc, line) - at, (size_t)(k < 2 ? 24 : 40));
                 char text[48], *raw = buffer_dup(&t->doc->buf, at, len);
-                snprintf(text, sizeof text, "%s", raw ? raw : "");
+                base_copy_z(text, sizeof text, raw ? raw : "");
                 free(raw);
                 for (char *p = text; *p; p++) if (*p == '\t') *p = ' ';
                 if (k < 2) {
@@ -302,11 +287,11 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
         break;
     case EA_QUIT: quit_requested = 1; handle_quit_request(); break;
     case EA_UNDO: case EA_REDO: if (t) undo_redo(space, t, action == EA_REDO); break;
-    case EA_CUT: if (t) { copy(t, 1); if (origin != EDITOR_MENU) show_cursor(space, t, 0); } break;
-    case EA_COPY: if (t) copy(t, 0); break;
+    case EA_CUT: if (t) { copy_selection(t, 1, 0); if (origin != EDITOR_MENU) show_cursor(space, t, 0); } break;
+    case EA_COPY: if (t) copy_selection(t, 0, 0); break;
     case EA_PASTE: case EA_PASTE_SELECTION: if (t) paste(space, t, action == EA_PASTE_SELECTION); break;
     case EA_OVERWRITE: if (t) t->doc->overwrite = !t->doc->overwrite; break;
-    case EA_SELECT_ALL: if (t) mc_select_all(t); break;
+    case EA_SELECT_ALL: if (t) { mc_clear(t); t->anchor = 0; t->cursor = doc_len(t->doc); set_primary(t); } break;
     case EA_DESELECT: if (t) mc_deselect(t); break;
     case EA_SPLIT_V: case EA_SPLIT_H: split_direction(action == EA_SPLIT_V); break;
     case EA_TOGGLE_SPLIT: edit_layout_toggle(&view_layout, active); break;
@@ -343,7 +328,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_INDENT: case EA_UNINDENT:
         if (t) { indent_selection(t, action == EA_INDENT ? 1 : -1); if (origin != EDITOR_MENU) show_cursor(space, t, 0); }
         break;
-    case EA_DELETE_LINES: if (t) delete_lines(space, t); break;
+    case EA_DELETE_LINES: if (t) delete_text(space, t, MC_LINES, 0); break;
     case EA_MATCH_BRACKET: case EA_SELECT_BRACKET: if (t) to_bracket(active, t, action == EA_SELECT_BRACKET); break;
     case EA_READONLY: if (t) toggle_readonly(t->doc); break;
     case EA_REOPEN_ENCODING: if (t) reopen_encoding(t->doc); break;
@@ -370,8 +355,22 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_ADD_ABOVE: case EA_ADD_BELOW: if (t) mc_add_vertical(space, t, action == EA_ADD_ABOVE ? -1 : 1); break;
     case EA_LINE_CARETS: if (t) mc_line_ends(space, t); break;
     case EA_NEXT_OCCURRENCE: case EA_ALL_OCCURRENCES: if (t) mc_occurrence(space, t, action == EA_ALL_OCCURRENCES); break;
-    case EA_SKIP_OCCURRENCE: if (t) mc_skip(t); break;
-    case EA_BLOCK: if (t) mc_toggle_block(t); break;
+    case EA_SKIP_OCCURRENCE: {
+        struct edit_multicursor *m = t ? mc_state(t) : NULL;
+        if (m) m->skip = 1;
+        break;
+    }
+    case EA_BLOCK: {
+        struct edit_multicursor *m = t ? mc_state(t) : NULL;
+        if (!m) break;
+        if ((m->block = !m->block)) {
+            m->aline = line_of(t->doc, t->anchor); m->cline = line_of(t->doc, t->cursor);
+            m->acol = line_cells(t->doc, t->anchor); m->ccol = line_cells(t->doc, t->cursor);
+            mc_rectangle(t);
+        } else mc_clear(t);
+        doc_safe_point(t->doc);
+        break;
+    }
     case EA_REMOVE_EMPTY: if (t) mc_remove_empty(t); break;
     case EA_CLEAR_CARETS: if (t) mc_clear(t); break;
     case EA_FOLD_CURRENT: case EA_UNFOLD_CURRENT: if (t) fold_current(t, action == EA_FOLD_CURRENT, 0); break;
@@ -396,10 +395,22 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
         }
         break;
     }
-    case EA_SET_BOOKMARK: if (t) bookmark_toggle(t); break;
-    case EA_CLEAR_BOOKMARKS: if (t) bookmarks_clear(t->doc); break;
-    case EA_PREV_BOOKMARK: case EA_NEXT_BOOKMARK: if (t) bookmark_step(active, t, action == EA_PREV_BOOKMARK ? -1 : 1); break;
-    case EA_PREV_MODIFIED: case EA_NEXT_MODIFIED: if (t) modified_line_step(active, t, action == EA_PREV_MODIFIED ? -1 : 1); break;
+    case EA_SET_BOOKMARK:
+        if (t) {
+            size_t line = line_of(t->doc, t->cursor);
+            bookmark_set(t->doc, line, !bookmarked(t->doc, line));
+        }
+        break;
+    case EA_CLEAR_BOOKMARKS:
+        if (t) {
+            struct docui *u = ui_of(t->doc);
+            if (u->bookmarks.n) { u->bookmarks.n = 0; u->bm_gen++; }
+        }
+        break;
+    case EA_PREV_BOOKMARK: case EA_NEXT_BOOKMARK: case EA_PREV_MODIFIED: case EA_NEXT_MODIFIED:
+        if (t) marked_line_step(active, t, action == EA_PREV_BOOKMARK || action == EA_PREV_MODIFIED ? -1 : 1,
+                               action == EA_PREV_BOOKMARK || action == EA_NEXT_BOOKMARK);
+        break;
     case EA_CONTEXT_MENU: editor_menu(MENU_EDIT); break;
     default:
         if (action >= EA_TAB_NUMBER && action < EA_TAB_NUMBER + 10) {
@@ -409,7 +420,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
             if (!t) return 0;
             language_request_action(action - EA_LSP_METHOD);
         } else if (t && action >= EA_BOOKMARK && (size_t)(action - EA_BOOKMARK) < ui_of(t->doc)->bookmarks.n) {
-            bookmark_go(space, t, line_of(t->doc, ui_of(t->doc)->bookmarks.at[action - EA_BOOKMARK]));
+            move_to(space, t, ui_of(t->doc)->bookmarks.at[action - EA_BOOKMARK], 0, 0);
         } else return 0;
     }
     return 1;
@@ -444,7 +455,7 @@ static void editor_menu(int menu)
         for (int i = 0; i < EDITOR_MENUS; i++) {
             const char *title = editor_menu_title(i);
             int w = ui_cells(title) + 2;
-            put_text(x, 1, screen_cols(), title, C_WTEXT, C_WINDOW);
+            ui_put_fit(x, 1, title, screen_cols() - x, 0, C_WTEXT, C_WINDOW);
             ui_hit(x - 1, 1, w, 1, HIT_MENU + i);
             x += w;
         }

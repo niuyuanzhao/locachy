@@ -3019,7 +3019,7 @@ def extract(marker_start, marker_end):
     b = init_src.index(marker_end, a)
     return init_src[a:b]
 
-plan_code = extract("struct winmaint_shrink_plan {", "static int winmaint_run_cmd(")
+plan_code = extract("struct winmaint_shrink_plan {", "static int winmaint_step(")
 esp_disk_code = extract("static char root_data_dev[64];", "static int switch_root(")
 esp_mount_code = extract("/* The ESP at /efi", "/* Keep the kernel's log")
 
@@ -3044,6 +3044,7 @@ test_c = f"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 #define MAX_ESP_CANDS 8
@@ -3080,6 +3081,9 @@ static int has_signature(const char *dev, off_t offset, const char *sig) {{
 }}
 static int has_label(const char *dev, off_t offset, const char *label) {{
     (void)dev; (void)offset; (void)label; return 0;
+}}
+static int block_matches(const char *dev, off_t offset, const char *sig, int label) {{
+    return label ? has_label(dev, offset, sig) : has_signature(dev, offset, sig);
 }}
 static void each_block_dev(int (*fn)(const char *)) {{
     /* Deliberately enumerate p4 (Windows ESP) BEFORE p1 (LOCachy ESP)! */
@@ -3122,7 +3126,7 @@ int main(void) {{
     struct winmaint_shrink_plan p;
     assert(winmaint_parse_shrink_plan({c_escape(plan_luks)}, &p) == 1);
     assert(p.version == 1 && p.root_luks == 1 && p.win_esp_mib == 128 && p.win_msr_mib == 16 && p.win_c_mib == 48 * 1024);
-    assert(winmaint_uuid_equal(p.root_part_uuid, "11223344-5566-7788-99AA-BBCCDDEEFF00"));
+    assert(strcasecmp(p.root_part_uuid, "11223344-5566-7788-99AA-BBCCDDEEFF00") == 0);
 
     assert(winmaint_parse_shrink_plan({c_escape(plan_plain)}, &p) == 1);
     assert(p.version == 1 && p.root_luks == 0 && p.win_c_mib == 64 * 1024);

@@ -13,20 +13,28 @@
 
 #include "battery-history.h"
 
-#define POWER_CARD_BG   0x162230u
-#define POWER_GRID_COL  0x24364Au
-#define POWER_GAP_COL   0x5D6D7Eu
-#define POWER_HOFF_COL  0xC39BD3u
-#define POWER_CHG_COL   0x58D68Du
-#define POWER_CHG_FILL  0x1A3830u
-#define POWER_DIS_COL   0x5DADE2u
-#define POWER_DIS_FILL  0x182E44u
-#define POWER_LOW_COL   0xEC7063u
-#define POWER_LOW_FILL  0x3A1E24u
-#define POWER_IDLE_COL  0x85C1E9u
-#define POWER_CUR_COL   0xF7DC6Fu
-#define POWER_GOOD_COL  0x7DCEA0u
-#define POWER_WARN_COL  0xF8C471u
+static void settings_copy_clipboard(const char *text, size_t len, const char *ok_msg)
+{
+    set_notice(clipboard_set(0, text, len) == 0 ? ok_msg : _("Clipboard service is not running."));
+}
+
+enum {
+    SETTINGS_SUCCESS_RGB = 0x7DCEA0, SETTINGS_WARNING_RGB = 0xF8C471, SETTINGS_ERROR_RGB = 0xEC7063,
+    SETTINGS_CHART_GRID_RGB = 0x24364A, SETTINGS_CHART_CHARGE_RGB = 0x58D68D,
+    SETTINGS_CHART_DISCHARGE_RGB = 0x5DADE2, SETTINGS_CHART_HANDOFF_RGB = 0xC39BD3,
+};
+
+static uint32_t settings_report_rgb(enum theme_role role)
+{
+    switch (role) {
+    case THEME_DIM: return DIM;
+    case THEME_SUCCESS: return theme_rgb(role, SETTINGS_SUCCESS_RGB);
+    case THEME_WARNING: return theme_rgb(role, SETTINGS_WARNING_RGB);
+    case THEME_ERROR: return theme_rgb(role, SETTINGS_ERROR_RGB);
+    case THEME_ACCENT_TEXT: return theme_ansi(13, SETTINGS_CHART_HANDOFF_RGB);
+    default: return FG;
+    }
+}
 
 static struct bat_device power_devs[BAT_MAX_DEVICES];
 static struct power_supply_ac power_ac;
@@ -38,19 +46,16 @@ static int bat_model_job;
 static char bat_model_what[16];
 int rc_bat_start = -1, rc_bat_end = -1;
 
-static void power_format_handoff(const struct bat_handoff_event *ev, char *out, size_t size);
-static int power_charge_managed(void);
-
 static int power_thresh_bat_index(void)
 {
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < npower_devs; i++) {
-            const struct bat_device *b = &power_devs[i];
-            if (b->is_peripheral || b->is_offline_pack) continue;
-            if (pass == 0 ? (b->has_start_thresh || b->has_end_thresh)
-                          : bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) return i;
-        }
-    return -1;
+    int software = -1;
+    for (int i = 0; i < npower_devs; i++) {
+        const struct bat_device *b = &power_devs[i];
+        if (b->is_peripheral || b->is_offline_pack) continue;
+        if (b->has_start_thresh || b->has_end_thresh) return i;
+        if (software < 0 && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) software = i;
+    }
+    return software;
 }
 
 static void power_refresh_charge_status(void)
@@ -97,16 +102,13 @@ static int power_thresh_count(void)
     int bi = power_thresh_bat_index();
     if (bi < 0) return 0;
     const struct bat_device *b = &power_devs[bi];
-    if (b->has_start_thresh || b->has_end_thresh)
-        return (b->has_start_thresh ? 1 : 0) + (b->has_end_thresh ? 1 : 0);
-    return bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR ? 2 : 0;
+    int count = !!b->has_start_thresh + !!b->has_end_thresh;
+    return count ? count : 2;
 }
 
 static int power_thresh_is_end(const struct bat_device *b, int which)
 {
-    if (!b) return 1;
-    if (b->has_start_thresh || b->has_end_thresh) return which == 1 || !b->has_start_thresh;
-    return which == 1;
+    return !b || which == 1 || (b->has_end_thresh && !b->has_start_thresh);
 }
 
 static int power_can_manage_charge(void)
@@ -131,8 +133,7 @@ static const char *power_full_unavailable(void)
 
 static int power_charge_has_state(const char *s1, const char *s2)
 {
-    if (!power_charge_known) return 0;
-    for (int i = 0; i < npower_devs; i++) {
+    for (int i = 0; power_charge_known && i < npower_devs; i++) {
         const struct bat_device *b = &power_devs[i];
         if (b->is_peripheral || b->is_offline_pack) continue;
         int si = power_charge_slot_for(b);
@@ -146,6 +147,16 @@ static int power_charge_has_state(const char *s1, const char *s2)
 static int power_full_active(void)
 {
     return power_charge_known && power_charge.full_until > bat_now_ts() && power_charge_has_state("full", NULL);
+}
+
+/* Format local time, with a date when the interval spans multiple days. */
+static size_t power_fmt_ts(int64_t ts, int with_date, char *out, size_t size)
+{
+    time_t tt = (time_t)ts;
+    struct tm tmv;
+    out[0] = '\0';
+    return (int64_t)tt == ts && localtime_r(&tt, &tmv) ?
+        strftime(out, size, with_date ? "%m-%d %H:%M" : "%H:%M", &tmv) : 0;
 }
 
 static void power_charge_notes(void)
@@ -185,10 +196,8 @@ static void power_charge_notes(void)
         if (rc_bat_adaptive && power_charge.adaptive && !power_full_pending &&
             power_ac.system == POWER_AC_ONLINE && !strcmp(s->state, "hold") &&
             power_can_manage_charge() && now > 0 && s->release_ts > now && s->release_ts - now <= 24 * 60 * 60) {
-            time_t ts = (time_t)s->release_ts;
-            struct tm tmv;
             char when[24];
-            if ((int64_t)ts == s->release_ts && localtime_r(&ts, &tmv) && strftime(when, sizeof when, "%m-%d %H:%M", &tmv)) {
+            if (power_fmt_ts(s->release_ts, 1, when, sizeof when)) {
                 snprintf(line, sizeof line, _("Expected to resume charging to full at %s"), when);
                 add_entry(E_NOTE, line);
             }
@@ -213,16 +222,7 @@ static const char *power_state_label(const char *status)
         { "Not charging", N_("Not charging") }, { "Idle", N_("Idle") }, { "Removed", N_("Removed (spare)") },
     };
     const char *label = base_label_lookup(tbl, sizeof tbl / sizeof *tbl, status, NULL);
-    return label ? _(label) : status && status[0] ? status : _("Unknown");
-}
-
-/* Format timestamp as HH:MM (<= 24h) or MM-DD HH:MM (> 24h). */
-static void power_fmt_ts(int64_t ts, int with_date, char *out, size_t size)
-{
-    time_t tt = (time_t)ts;
-    struct tm tmv;
-    localtime_r(&tt, &tmv);
-    strftime(out, size, with_date ? "%m-%d %H:%M" : "%H:%M", &tmv);
+    return label ? _(label) : status && *status ? status : _("Unknown");
 }
 
 static void power_format_handoff(const struct bat_handoff_event *ev, char *out, size_t size)
@@ -302,7 +302,6 @@ static void add_power_category_notes(void)
     }
     if (!power_handoff_loaded) {
         power_handoff_loaded = 1;
-        power_last_handoff[0] = '\0';
         struct bat_handoff_event evs[4];
         int nev = bat_load_handoffs(0, evs, 4);
         if (nev > 0) {
@@ -312,15 +311,16 @@ static void add_power_category_notes(void)
         }
     }
     if (power_last_handoff[0]) add_entry(E_NOTE, power_last_handoff);
-    if (!any)
-        add_entry(E_NOTE, power_ac.online ?
-                  _("Running on AC adapter; no system battery is reported in /sys/class/power_supply.") :
-                  _("No system battery is reported in /sys/class/power_supply."));
+    if (!any) add_entry(E_NOTE, power_ac.online ?
+        _("Running on AC adapter; no system battery is reported in /sys/class/power_supply.") :
+        _("No system battery is reported in /sys/class/power_supply."));
 }
 
-static int power_refresh_and_reload(void)
+static int power_notify_charge(const char *success)
 {
-    return kill(1, SIGHUP) == 0 ? 0 : (set_notice(_("Saved, but could not notify the battery service.")), -1);
+    int ok = kill(1, SIGHUP) == 0;
+    if (!ok || success) set_notice(ok ? success : _("Saved, but could not notify the battery service."));
+    return ok;
 }
 
 #ifndef LOCACHY_BATTERY_MODEL
@@ -336,7 +336,7 @@ static enum power_model_state power_model_status(void)
     char buf[4096] = "";
     char *const argv[] = { LOCACHY_BATTERY_MODEL, "status", "--json", NULL };
     if (run_command_status(argv, buf, sizeof buf, 5000) != 0 || !buf[0]) return MODEL_UNKNOWN;
-    struct json_object *root = js_parse_object(buf);
+    struct json_object *root = jobj_parse_object(buf);
     const char *state = jobj_str(root, "state", "");
     enum power_model_state status = !strcmp(state, "ready") ? MODEL_READY :
                                     !strcmp(state, "missing") ? MODEL_MISSING :
@@ -345,13 +345,11 @@ static enum power_model_state power_model_status(void)
     return status;
 }
 
-static void bat_model_check(void)
+static inline void bat_model_check(void) { poll_settings_jobs(&bat_model_job); }
+
+static void bat_model_done(const struct jobs_row *r, const char *log, int st)
 {
-    int removing = strcmp(bat_model_what, "remove") == 0;
-    if (!poll_job(&bat_model_job, power_refresh_devices,
-                  removing ? N_("Adaptive charging model removed.") : N_("Adaptive charging model downloaded and verified."),
-                  removing ? N_("Could not remove adaptive charging model: %s") :
-                  N_("Could not download adaptive charging model: %s"), NULL)) return;
+    (void)r; (void)log; (void)st;
     bat_model_what[0] = '\0';
     repeat_reset();
 }
@@ -386,7 +384,6 @@ static void power_model_job(int remove)
                    remove ? _("Could not remove adaptive charging model: %s") : status == MODEL_UNKNOWN ?
                    _("Model status unknown. Could not start model download: %s") :
                    _("Could not start model download: %s"), NULL) < 0) return;
-    base_copy_z(bat_model_what, sizeof bat_model_what, remove ? "remove" : "fetch");
     set_notice(remove ? _("Removing adaptive charging model in background.") : status == MODEL_UNKNOWN ?
                _("Model status unknown. Downloading adaptive charging model in background.") :
                _("Downloading adaptive charging model in background."));
@@ -402,15 +399,13 @@ static void adjust_adaptive_charging(void)
     int next = !rc_bat_adaptive;
     if (rc_save_notice("battery_charge_adaptive", next ? "1" : "0") < 0) return;
     rc_bat_adaptive = next;
-    int reloaded = power_refresh_and_reload() == 0;
+    int reloaded = power_notify_charge(NULL);
     enum power_model_state status = next ? power_model_status() : MODEL_READY;
     if (status != MODEL_READY) {
-        if (!(bat_model_job && strcmp(bat_model_what, "fetch") == 0)) {
-            if (submit_job("battery-model-fetch", NULL, &bat_model_job, status == MODEL_UNKNOWN ?
-                           _("Adaptive charging enabled; model status unknown; model download unavailable: %s") :
-                           _("Adaptive charging enabled; model download unavailable: %s"), NULL) < 0) return;
-            base_copy_z(bat_model_what, sizeof bat_model_what, "fetch");
-        }
+        if (!(bat_model_job && strcmp(bat_model_what, "fetch") == 0) &&
+            submit_job("battery-model-fetch", NULL, &bat_model_job, status == MODEL_UNKNOWN ?
+                       _("Adaptive charging enabled; model status unknown; model download unavailable: %s") :
+                       _("Adaptive charging enabled; model download unavailable: %s"), NULL) < 0) return;
         set_notice(status == MODEL_UNKNOWN ?
             _("Adaptive charging enabled; model status unknown; downloading model in background.") :
             _("Adaptive charging enabled; downloading model in background."));
@@ -431,8 +426,7 @@ static void charge_to_full_now(void)
     if (rc_save_notice("battery_charge_full_until", val) < 0) return;
     rc_bat_full_until = until;
     power_full_pending = 1;
-    if (power_refresh_and_reload() == 0)
-        set_notice(_("Full charge requested until unplugged or for up to 24 hours."));
+    power_notify_charge(_("Full charge requested until unplugged or for up to 24 hours."));
 }
 
 static void adjust_power_threshold(int which, int dir)
@@ -454,25 +448,20 @@ static void adjust_power_threshold(int which, int dir)
     int next = base_clamp(current + dir * 5, lo, hi);
     if (next == current || rc_save_int(is_end ? "battery_charge_end" : "battery_charge_start", next) < 0) return;
     *(is_end ? &rc_bat_end : &rc_bat_start) = next;
-    if (power_refresh_and_reload() == 0) set_notice(_("Waiting for battery service"));
+    power_notify_charge(_("Waiting for battery service"));
 }
 
 /* --- Interactive Energy & Battery Curves Subpage --- */
 
-enum { PSPAN_1H, PSPAN_2H, PSPAN_12H, PSPAN_24H, PSPAN_48H, PSPAN_7D, NPSPANS };
-static const int power_span_secs[NPSPANS] = { 3600, 2 * 3600, 12 * 3600, 24 * 3600, 48 * 3600, 7 * 86400 };
-static const char *const power_span_labels[NPSPANS] = { N_("1h"), N_("2h"), N_("12h"), N_("24h"), N_("48h"), N_("7d") };
-static const char *const power_span_titles[NPSPANS] = {
-    N_("Last hour"), N_("Last 2 hours"), N_("Last 12 hours"),
-    N_("Last 24 hours"), N_("Last 48 hours"), N_("Last 7 days")
+enum { PSPAN_12H = 2 };
+static const struct { int secs; const char *button, *title; } power_spans[] = {
+    { 3600, N_("1h"), N_("Last hour") }, { 2 * 3600, N_("2h"), N_("Last 2 hours") },
+    { 12 * 3600, N_("12h"), N_("Last 12 hours") }, { 24 * 3600, N_("24h"), N_("Last 24 hours") },
+    { 48 * 3600, N_("48h"), N_("Last 48 hours") }, { 7 * 86400, N_("7d"), N_("Last 7 days") },
 };
+enum { NPSPANS = sizeof power_spans / sizeof *power_spans };
 
-#define PHIT_DEV     1000
-#define PHIT_MODE    1100
-#define PHIT_SPAN    1200
-#define PHIT_REFRESH 1300
-#define PHIT_COPY    1301
-#define PHIT_GRAPH   1302
+enum { PHIT_DEV = 1000, PHIT_MODE = 1100, PHIT_SPAN = 1200, PHIT_REFRESH = 1300, PHIT_COPY, PHIT_GRAPH };
 
 static struct bat_sample power_samples[BAT_MAX_SAMPLES];
 static struct bat_handoff_event power_handoffs[BAT_MAX_EVENTS];
@@ -480,93 +469,93 @@ static int npower_samples, npower_handoffs, power_sel_dev, power_mode; /* 0: Cha
 static int power_span = PSPAN_12H, power_cursor = -1, power_detail_scroll, power_detail_max, power_plot_x;
 static int64_t power_now_override;
 
-static int64_t power_now_ts(void)
-{
-    return power_now_override > 0 ? power_now_override : (int64_t)time(NULL);
-}
-
-/* Draw one pill button in the top controls and record its click hit; returns
- * the next x column, or x unchanged if it would pass limit. */
-static int power_pill(int x, int row, int limit, const char *label, uint32_t fg, uint32_t bg, int hit_id)
+/* Return the next column, or x unchanged when the pill will not fit. */
+static int power_pill(int x, int row, int limit, const char *label, int hit_id, int selected, uint32_t fg)
 {
     int w = ui_cells(label);
     if (x + w >= limit) return x;
-    screen_fill(x, row, w, 1, bg);
-    screen_text(x, row, label, fg, bg);
+    uint32_t bg = selected ? ACCENT : SIDE_BG;
+    screen_text(x, row, label, selected ? ON_ACCENT : fg, bg);
     ui_hit(x, row, w, 1, hit_id);
     return x + w + 1;
 }
 
-static void power_load_selected_history(void)
+enum power_reload { POWER_NO_RELOAD, POWER_HISTORY_ONLY, POWER_RESCAN, POWER_REFRESH };
+
+static void power_load_selected_history(enum power_reload reload)
 {
+    if (reload == POWER_NO_RELOAD) return;
+    if (reload >= POWER_RESCAN) power_refresh_devices();
+    if (reload == POWER_REFRESH) set_notice(_("Battery readings refreshed."));
+    int64_t now = power_now_override > 0 ? power_now_override : (int64_t)time(NULL);
+    int64_t since = now - power_spans[power_span].secs;
     npower_samples = 0;
-    int64_t now_ts = power_now_ts(), since = now_ts - power_span_secs[power_span];
     npower_handoffs = bat_load_handoffs(since, power_handoffs, BAT_MAX_EVENTS);
-    if (npower_devs <= 0) return;
+    if (!npower_devs) return;
     power_sel_dev = base_clamp(power_sel_dev, 0, npower_devs - 1);
     const struct bat_device *b = &power_devs[power_sel_dev];
     if (b->is_peripheral) return;
-
     npower_samples = bat_load_history(b->pack_id, b->is_offline_pack ? NULL : b->name,
                                       since, power_samples, BAT_MAX_SAMPLES - 1);
-    /* Append live instant point only when the pack is currently inserted! */
-    if (!b->is_offline_pack && now_ts >= 946684800LL && npower_samples < BAT_MAX_SAMPLES) {
-        struct bat_sample live;
-        bat_sample_from_device(b, power_ac.online, now_ts, &live);
-        if (npower_samples == 0 || now_ts > power_samples[npower_samples - 1].ts)
-            power_samples[npower_samples++] = live;
-        else if (now_ts == power_samples[npower_samples - 1].ts)
-            power_samples[npower_samples - 1] = live;
-    }
-}
-
-static void px_vline_clamped(int x, int y0, int y1, int clip_y0, int clip_y1, uint32_t rgb)
-{
-    if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
-    if (y1 < clip_y0 || y0 > clip_y1) return;
-    y0 = base_clamp(y0, clip_y0, clip_y1);
-    y1 = base_clamp(y1, clip_y0, clip_y1);
-    screen_fill_px(x, y0, 1, y1 - y0 + 1, rgb);
-}
-
-static void power_copy_report(void)
-{
-    char rep[4096];
-    size_t pos = (size_t)snprintf(rep, sizeof rep, "=== Power & Battery ===\nAC adapter: %s",
-                                  power_ac.online ? "online" : "offline");
-    if (power_ac.voltage_v > 0 && pos < sizeof rep)
-        pos += (size_t)snprintf(rep + pos, sizeof rep - pos, " (%.2f V)", power_ac.voltage_v);
-    if (pos < sizeof rep) pos += (size_t)snprintf(rep + pos, sizeof rep - pos, "\n");
-    for (int i = 0; i < npower_devs && pos + 160 < sizeof rep; i++) {
-        const struct bat_device *b = &power_devs[i];
-        pos += (size_t)snprintf(rep + pos, sizeof rep - pos,
-                                "\n[%s — %s]%s\n  Model: %s %s (S/N %s)\n  State: %s (%d.%d%%)\n",
-                                b->is_offline_pack ? "Spare" : b->name, b->pack_id,
-                                b->is_peripheral ? " (peripheral)" : (b->is_offline_pack ? " (removed)" : ""),
-                                b->vendor, b->model, b->serial[0] ? b->serial : "-",
-                                b->status, b->capacity_decipct / 10, b->capacity_decipct % 10);
-        if (b->health_pct > 0 && pos < sizeof rep)
-            pos += (size_t)snprintf(rep + pos, sizeof rep - pos, "  Health: %.1f%%\n", b->health_pct);
-        if (b->cycles > 0 && pos < sizeof rep)
-            pos += (size_t)snprintf(rep + pos, sizeof rep - pos, "  Cycles: %d\n", b->cycles);
-        if (b->energy_now_wh >= 0 && b->energy_full_wh > 0 && pos < sizeof rep)
-            pos += (size_t)snprintf(rep + pos, sizeof rep - pos, "  Energy: %.2f / %.2f Wh (design %.2f Wh)\n",
-                                    b->energy_now_wh, b->energy_full_wh,
-                                    b->energy_design_wh > 0 ? b->energy_design_wh : 0.0);
-        if (b->power_w >= 0 && pos < sizeof rep)
-            pos += (size_t)snprintf(rep + pos, sizeof rep - pos, "  Power: %.2f W\n", b->power_w);
-    }
-    if (npower_handoffs > 0 && pos + 128 < sizeof rep) {
-        pos += (size_t)snprintf(rep + pos, sizeof rep - pos, "\nRecent handoffs:\n");
-        int start = npower_handoffs > 5 ? npower_handoffs - 5 : 0;
-        for (int i = start; i < npower_handoffs && pos + 160 < sizeof rep; i++) {
-            char h[256];
-            power_format_handoff(&power_handoffs[i], h, sizeof h);
-            pos += (size_t)snprintf(rep + pos, sizeof rep - pos, "  %.140s\n", h);
+    /* Add or replace the last sample only for a currently inserted pack. */
+    if (!b->is_offline_pack && now >= 946684800LL && npower_samples < BAT_MAX_SAMPLES) {
+        int last = npower_samples - 1;
+        if (last < 0 || now >= power_samples[last].ts) {
+            if (last < 0 || now != power_samples[last].ts) last = npower_samples++;
+            bat_sample_from_device(b, power_ac.online, now, &power_samples[last]);
         }
     }
-    set_notice(clipboard_set(0, rep, strlen(rep)) == 0 ?
-        _("Copied battery report to clipboard.") : _("Clipboard service is not running."));
+}
+
+struct settings_plot {
+    int pixel, x, y, w, h, cw;   /* plot rectangle in the drawing backend's units */
+};
+
+struct settings_plot_point {
+    double level;              /* normalized y, 0 at bottom, 1 at top */
+    uint32_t line, fill;       /* fill == 0: no fill */
+    int gap;                   /* dashed line and '.' for an interpolated gap */
+};
+
+/* Sample left to right, joining consecutive pixel points and marking text cells. */
+static struct settings_plot settings_draw_plot(struct ui_rect area, int min_px_height, int text_steps,
+        int cursor, uint32_t cursor_col, int grid, uint32_t grid_col, uint32_t bg,
+        int (*sample)(int, int, int, struct settings_plot_point *, const void *), const void *arg)
+{
+    int cw = 0, ch = 0, top = 0;
+    screen_cells(&cw, &ch, &top);
+    struct settings_plot p = { 0, area.col, area.row, area.cols, area.rows, cw };
+    if (cw > 0 && ch > 0) {
+        p = (struct settings_plot){ 1, area.col * cw, top + area.row * ch + 2,
+                                   area.cols * cw, area.rows * ch - 4, cw };
+        if (p.h < min_px_height) p.h = min_px_height;
+        for (int i = 0; i <= (grid ? 4 : 0); i++) {
+            screen_fill_px(p.x, p.y + (grid ? i * (p.h - 1) / 4 : p.h / 2), p.w, 1, grid_col);
+            if (grid) screen_fill_px(p.x + i * (p.w - 1) / 4, p.y, 1, p.h, grid_col);
+        }
+    }
+    int bottom = p.y + p.h - 1, prev = -1;
+    for (int dx = 0; dx < (p.pixel ? p.w : text_steps); dx++) {
+        struct settings_plot_point pt;
+        int y = -1;
+        if (sample(dx, p.w, p.pixel, &pt, arg)) {
+            double level = !(pt.level >= 0.0) ? 0.0 : pt.level > 1.0 ? 1.0 : pt.level;
+            y = bottom - (int)(level * (p.h - 1) + 0.5);
+            if (p.pixel) {
+                int a = prev < 0 ? y : prev;
+                if (pt.fill && y < bottom) screen_fill_px(p.x + dx, y + 1, 1, bottom - y, pt.fill);
+                if (!pt.gap || (dx / 5) % 2 == 0) {
+                    int lo = a < y ? a : y, hi = a > y ? a : y;
+                    screen_fill_px(p.x + dx, lo, 1, hi - lo + 1, pt.line);
+                }
+                if (pt.fill && y > p.y) screen_fill_px(p.x + dx, y - 1, 1, 1, pt.line);
+            } else screen_text(p.x + dx, y, pt.gap ? "." : "*", pt.line, bg);
+        }
+        if (!p.pixel && dx == cursor)
+            for (int r = p.y; r <= bottom; r++) if (r != y) screen_text(p.x + dx, r, "|", cursor_col, bg);
+        prev = y;
+    }
+    return p;
 }
 
 /* Query sample at timestamp q_ts:
@@ -605,69 +594,79 @@ static int power_query_at(int64_t q_ts, int64_t gap_sec, struct bat_sample *out,
     return 1;
 }
 
-static int power_handoff_relates_to(const struct bat_handoff_event *ev, const struct bat_device *b)
+enum { PLOT_DISCHARGE, PLOT_CHARGE, PLOT_LOW, PLOT_IDLE, PLOT_GAP, PLOT_STYLES };
+struct power_plot_data {
+    int64_t start, span, gap;
+    double max;
+    uint32_t line[PLOT_STYLES], fill[PLOT_STYLES];
+};
+
+static int power_plot_sample(int dx, int width, int pixel, struct settings_plot_point *pt, const void *arg)
 {
-    return b && (strcmp(ev->pack_a, b->pack_id) == 0 || strcmp(ev->pack_b, b->pack_id) == 0 ||
-                 (!b->is_offline_pack && strncmp(ev->slot, b->name, strlen(b->name)) == 0));
+    const struct power_plot_data *d = arg;
+    int64_t ts = d->start + (int64_t)((double)dx / (width > 1 ? width - 1 : 1) * d->span);
+    struct bat_sample cs;
+    int gap;
+    if (!power_query_at(ts, d->gap, &cs, &gap) || gap == 2) return 0;
+    double level = (power_mode ? cs.power_mw / 1000.0 : cs.decipct / 10.0) / d->max;
+    int style = gap ? PLOT_GAP : cs.state == 'C' ? PLOT_CHARGE : cs.state == 'F' || cs.state == 'N' ? PLOT_IDLE :
+                cs.decipct <= 200 ? PLOT_LOW : PLOT_DISCHARGE;
+    int line_style = !pixel && (style == PLOT_LOW || style == PLOT_IDLE) ? PLOT_DISCHARGE : style;
+    *pt = (struct settings_plot_point){ level, d->line[line_style], d->fill[style], gap };
+    return 1;
 }
 
 static void power_draw_controls(int cols)
 {
     int x = 2;
-    if (npower_devs == 0) {
-        screen_text(x, 2, _("No battery detected"), DIM, BG);
-    } else {
-        for (int i = 0; i < npower_devs; i++) {
-            const struct bat_device *b = &power_devs[i];
-            char tab[96];
-            if (b->is_peripheral)
-                snprintf(tab, sizeof tab, " %.18s (%s) %d%% ", b->model[0] ? b->model : b->name, _("Device"), b->capacity_pct);
-            else if (b->is_offline_pack)
-                snprintf(tab, sizeof tab, " %s: %.16s %d%% ", _("Spare"), b->model[0] ? b->model : b->pack_id, b->capacity_pct);
-            else if (b->model[0])
-                snprintf(tab, sizeof tab, " %s (%.14s) %d%% ", b->name, b->model, b->capacity_pct);
-            else
-                snprintf(tab, sizeof tab, " %s %d%% ", b->name, b->capacity_pct);
-            int sel = (i == power_sel_dev);
-            int nx = power_pill(x, 2, cols - 20, tab, sel ? BG : (b->is_offline_pack ? POWER_WARN_COL : FG),
-                                sel ? ACCENT : SIDE_BG, PHIT_DEV + i);
-            if (nx == x) break;
-            x = nx;
-        }
+    if (!npower_devs) screen_text(x, 2, _("No battery detected"), DIM, BG);
+    for (int i = 0; i < npower_devs; i++) {
+        const struct bat_device *b = &power_devs[i];
+        char tab[96];
+        if (b->is_peripheral)
+            snprintf(tab, sizeof tab, " %.18s (%s) %d%% ", b->model[0] ? b->model : b->name, _("Device"), b->capacity_pct);
+        else if (b->is_offline_pack)
+            snprintf(tab, sizeof tab, " %s: %.16s %d%% ", _("Spare"), b->model[0] ? b->model : b->pack_id, b->capacity_pct);
+        else if (b->model[0])
+            snprintf(tab, sizeof tab, " %s (%.14s) %d%% ", b->name, b->model, b->capacity_pct);
+        else snprintf(tab, sizeof tab, " %s %d%% ", b->name, b->capacity_pct);
+        int nx = power_pill(x, 2, cols - 20, tab, PHIT_DEV + i, i == power_sel_dev,
+                            settings_report_rgb(b->is_offline_pack ? THEME_WARNING : THEME_FG));
+        if (nx == x) break;
+        x = nx;
     }
     char ac_tag[64];
     if (power_ac.online && power_ac.voltage_v > 0) snprintf(ac_tag, sizeof ac_tag, _("AC: On (%.1f V)"), power_ac.voltage_v);
     else snprintf(ac_tag, sizeof ac_tag, "%s", power_ac.online ? _("AC: Online") : _("AC: Offline"));
     int acw = ui_cells(ac_tag);
-    if (cols - 2 - acw > x) screen_text(cols - 2 - acw, 2, ac_tag, power_ac.online ? POWER_GOOD_COL : DIM, BG);
+    if (cols - 2 - acw > x)
+        screen_text(cols - 2 - acw, 2, ac_tag, settings_report_rgb(power_ac.online ? THEME_SUCCESS : THEME_DIM), BG);
 
     x = 2;
-    const char *modes[2] = { _(" Charge (%) "), _(" Power (W) ") };
+    const char *modes[] = { _(" Charge (%) "), _(" Power (W) ") };
     for (int m = 0; m < 2; m++)
-        x = power_pill(x, 3, cols - 2, modes[m], power_mode == m ? BG : FG, power_mode == m ? ACCENT : SIDE_BG, PHIT_MODE + m);
+        x = power_pill(x, 3, cols - 2, modes[m], PHIT_MODE + m, power_mode == m, FG);
     x += 2;
     screen_text(x, 3, _("Span:"), DIM, BG);
     x += ui_cells(_("Span:")) + 1;
     for (int s = 0; s < NPSPANS; s++) {
         char btn[24];
-        snprintf(btn, sizeof btn, " %s ", _(power_span_labels[s]));
-        int nx = power_pill(x, 3, cols - 2, btn, power_span == s ? BG : FG, power_span == s ? ACCENT : SIDE_BG, PHIT_SPAN + s);
+        snprintf(btn, sizeof btn, " %s ", _(power_spans[s].button));
+        int nx = power_pill(x, 3, cols - 2, btn, PHIT_SPAN + s, power_span == s, FG);
         if (nx == x) break;
         x = nx;
     }
-    int nx = power_pill(x + 1, 3, cols - 3, _(" Refresh "), FG, SIDE_BG, PHIT_REFRESH);
-    if (nx == x + 1) nx = x; /* no room for Refresh: Copy takes its place */
-    power_pill(nx, 3, cols - 2, _(" Copy "), FG, SIDE_BG, PHIT_COPY);
+    int nx = power_pill(x + 1, 3, cols - 3, _(" Refresh "), PHIT_REFRESH, 0, FG);
+    power_pill(nx == x + 1 ? x : nx, 3, cols - 2, _(" Copy "), PHIT_COPY, 0, FG);
 }
 
 static void power_draw_chart(int cols, int graph_top, int graph_rows, const struct bat_device *sel_bat)
 {
     int card_x = 2, card_w = cols - 4, plot_x = card_x + 8, plot_w = card_w - 10;
-    int plot_y = graph_top + 1, plot_h = graph_rows - 2;
-    if (plot_w < 10) plot_w = 10;
-    if (plot_h < 3) plot_h = 3;
+    int plot_y = graph_top + 1, plot_h = graph_rows - 2 < 3 ? 3 : graph_rows - 2;
     power_plot_x = plot_x;
-    screen_fill(card_x, graph_top, card_w, graph_rows, POWER_CARD_BG);
+    uint32_t card = SURFACE;
+    screen_fill(card_x, graph_top, card_w, graph_rows, card);
     ui_hit(plot_x, plot_y, plot_w, plot_h, PHIT_GRAPH);
 
     double max_y = power_mode == 0 ? 100.0 : 15.0, sum_w = 0.0, peak_w = 0.0;
@@ -681,9 +680,18 @@ static void power_draw_chart(int cols, int graph_top, int graph_rows, const stru
     }
     if (power_mode == 1 && peak_w > 12.0) max_y = ((int)(peak_w / 10.0) + 1) * 10.0;
 
-    int64_t end_ts = power_now_ts(), span_sec = power_span_secs[power_span], start_ts = end_ts - span_sec;
+    int64_t end_ts = (power_now_override > 0 ? power_now_override : (int64_t)time(NULL)), span_sec = power_spans[power_span].secs, start_ts = end_ts - span_sec;
     int64_t gap_sec = span_sec / 24 < 300 ? 300 : span_sec / 24;
     if (power_cursor >= plot_w) power_cursor = plot_w - 1;
+    const struct bat_handoff_event *events[BAT_MAX_EVENTS];
+    int nevents = 0;
+    if (sel_bat && !sel_bat->is_peripheral)
+        for (int i = 0; i < npower_handoffs; i++) {
+            const struct bat_handoff_event *e = &power_handoffs[i];
+            if (!strcmp(e->pack_a, sel_bat->pack_id) || !strcmp(e->pack_b, sel_bat->pack_id) ||
+                (!sel_bat->is_offline_pack && !strncmp(e->slot, sel_bat->name, strlen(sel_bat->name))))
+                events[nevents++] = e;
+        }
 
     char hdr[200];
     if (!sel_bat) base_copy_z(hdr, sizeof hdr, _("No battery available"));
@@ -694,11 +702,8 @@ static void power_draw_chart(int cols, int graph_top, int graph_rows, const stru
         int64_t q_ts = start_ts + (int64_t)((double)power_cursor / (double)(plot_w > 1 ? plot_w - 1 : 1) * (double)span_sec);
         int64_t tol = span_sec / (plot_w > 1 ? plot_w : 1) + 60;
         const struct bat_handoff_event *near_ev = NULL;
-        for (int i = 0; i < npower_handoffs; i++) {
-            int64_t d = power_handoffs[i].ts - q_ts;
-            if ((d < 0 ? -d : d) <= tol && power_handoff_relates_to(&power_handoffs[i], sel_bat))
-                near_ev = &power_handoffs[i];
-        }
+        for (int i = 0; i < nevents; i++)
+            if (llabs(events[i]->ts - q_ts) <= tol) near_ev = events[i];
         if (near_ev) {
             char htxt[256];
             power_format_handoff(near_ev, htxt, sizeof htxt);
@@ -722,82 +727,37 @@ static void power_draw_chart(int cols, int graph_top, int graph_rows, const stru
                          (double)cs.voltage_mv / 1000.0, st, gap_kind == 1 ? _(" — sleep/off gap") : "");
             }
         }
-    } else if (cnt_w > 0)
-        snprintf(hdr, sizeof hdr, _("%s — %s [%s] (%d pts, avg %.1f W, peak %.1f W)"),
-                 power_mode == 0 ? _("Charge Percentage") : _("Energy Consumption"),
-                 _(power_span_titles[power_span]), sel_bat->pack_id, cnt_w, sum_w / cnt_w, peak_w);
-    else
-        snprintf(hdr, sizeof hdr, _("%s — %s [%s]"),
-                 power_mode == 0 ? _("Charge Percentage") : _("Energy Consumption"),
-                 _(power_span_titles[power_span]), sel_bat->pack_id);
-    screen_text(card_x + 2, graph_top, hdr, ACCENT, POWER_CARD_BG);
+    } else snprintf(hdr, sizeof hdr, cnt_w ? _("%s — %s [%s] (%d pts, avg %.1f W, peak %.1f W)") : _("%s — %s [%s]"),
+                    power_mode ? _("Energy Consumption") : _("Charge Percentage"),
+                    _(power_spans[power_span].title), sel_bat->pack_id, cnt_w, cnt_w ? sum_w / cnt_w : 0, peak_w);
+    ui_draw_fit(card_x + 2, graph_top, hdr, card_w - 3, 0, ACCENT_TEXT, card);
 
     for (int tick = 0; tick <= 2; tick++) {
         char ylab[16];
         snprintf(ylab, sizeof ylab, power_mode == 0 ? "%3.0f%%" : "%4.0fW", max_y * (1.0 - tick * 0.5));
-        screen_text(card_x + 1, plot_y + (tick * (plot_h - 1)) / 2, ylab, DIM, POWER_CARD_BG);
+        screen_text(card_x + 1, plot_y + (tick * (plot_h - 1)) / 2, ylab, DIM, card);
     }
 
-    int cw = 0, ch = 0, top_px = 0;
-    screen_cells(&cw, &ch, &top_px);
     if (sel_bat && !sel_bat->is_peripheral && npower_samples > 0) {
-        int pixel = cw > 0 && ch > 0;
-        int px0 = plot_x * cw, py0 = top_px + plot_y * ch + 2, pw = plot_w * cw, ph = plot_h * ch - 4;
-        if (ph < 8) ph = 8;
-        int py1 = py0 + ph - 1, steps = pixel ? pw : plot_w;
-        for (int g = 0; pixel && g <= 4; g++) {
-            screen_fill_px(px0, py0 + (g * (ph - 1)) / 4, pw, 1, POWER_GRID_COL);
-            screen_fill_px(px0 + (g * (pw - 1)) / 4, py0, 1, ph, POWER_GRID_COL);
+        struct power_plot_data data = { start_ts, span_sec, gap_sec, max_y,
+            .line = { theme_rgb(THEME_ACCENT_TEXT, SETTINGS_CHART_DISCHARGE_RGB),
+                      theme_rgb(THEME_SUCCESS, SETTINGS_CHART_CHARGE_RGB), theme_rgb(THEME_ERROR, SETTINGS_ERROR_RGB),
+                      theme_rgb(THEME_FG, 0x85C1E9), theme_rgb(THEME_DIM, 0x5D6D7E) } };
+        for (int i = 0; i < PLOT_GAP; i++) data.fill[i] = theme_mix(card, data.line[i], 34);
+        uint32_t cursor = theme_rgb(THEME_WARNING, 0xF7DC6F), handoff = theme_ansi(13, SETTINGS_CHART_HANDOFF_RGB);
+        struct settings_plot p = settings_draw_plot((struct ui_rect){ plot_x, plot_y, plot_w, plot_h },
+            8, plot_w, power_cursor, cursor, 1, theme_rgb(THEME_BORDER, SETTINGS_CHART_GRID_RGB), card, power_plot_sample, &data);
+        int bottom = p.y + p.h - 1;
+        for (int i = 0; i < nevents; i++) {
+            int64_t ts = events[i]->ts;
+            if (ts < start_ts || ts > end_ts) continue;
+            int x = p.x + (int)((double)(ts - start_ts) / span_sec * (p.w - 1) + 0.5);
+            if (p.pixel)
+                for (int y = p.y; y <= bottom; y += 4) screen_fill_px(x, y, 2, y + 2 <= bottom ? 2 : 1, handoff);
+            else screen_text(x, p.y, "H", handoff, card);
         }
-        int prev_valid = 0, prev_y = 0;
-        for (int dx = 0; dx < steps; dx++) {
-            int64_t q_ts = start_ts + (int64_t)((double)dx / (double)(steps > 1 ? steps - 1 : 1) * (double)span_sec);
-            struct bat_sample cs;
-            int gap_kind = 0;
-            if (!power_query_at(q_ts, gap_sec, &cs, &gap_kind) || gap_kind == 2) {
-                if (!pixel && dx == power_cursor)
-                    for (int rr = plot_y; rr < plot_y + plot_h; rr++)
-                        screen_text(plot_x + dx, rr, "|", POWER_CUR_COL, POWER_CARD_BG);
-                prev_valid = 0;
-                continue;
-            }
-            double val = power_mode == 0 ? (double)cs.decipct / 10.0 : (double)cs.power_mw / 1000.0;
-            val = val < 0 ? 0 : val > max_y ? max_y : val;
-            if (pixel) {
-                int y = py1 - (int)((val / max_y) * (ph - 1) + 0.5);
-                if (gap_kind == 1) {
-                    if ((dx / 5) % 2 == 0)
-                        px_vline_clamped(px0 + dx, prev_valid ? prev_y : y, y, py0, py1, POWER_GAP_COL);
-                } else {
-                    uint32_t lc = cs.state == 'C' ? POWER_CHG_COL : (cs.state == 'F' || cs.state == 'N') ? POWER_IDLE_COL :
-                                  cs.decipct <= 200 ? POWER_LOW_COL : POWER_DIS_COL;
-                    uint32_t fc = cs.state == 'C' ? POWER_CHG_FILL : cs.decipct <= 200 && cs.state != 'F' && cs.state != 'N' ?
-                                  POWER_LOW_FILL : POWER_DIS_FILL;
-                    if (y < py1) screen_fill_px(px0 + dx, y + 1, 1, py1 - y, fc);
-                    px_vline_clamped(px0 + dx, prev_valid ? prev_y : y, y, py0, py1, lc);
-                    if (y > py0) screen_fill_px(px0 + dx, y - 1, 1, 1, lc);
-                }
-                prev_y = y; prev_valid = 1;
-            } else {
-                int r = plot_y + (plot_h - 1) - (int)((val / max_y) * (plot_h - 1) + 0.5);
-                screen_text(plot_x + dx, r, gap_kind == 1 ? "." : "*",
-                            gap_kind == 1 ? POWER_GAP_COL : (cs.state == 'C' ? POWER_CHG_COL : POWER_DIS_COL), POWER_CARD_BG);
-                if (dx == power_cursor)
-                    for (int rr = plot_y; rr < plot_y + plot_h; rr++)
-                        if (rr != r) screen_text(plot_x + dx, rr, "|", POWER_CUR_COL, POWER_CARD_BG);
-            }
-        }
-        for (int i = 0; i < npower_handoffs; i++) {
-            const struct bat_handoff_event *ev = &power_handoffs[i];
-            if (ev->ts < start_ts || ev->ts > end_ts || !power_handoff_relates_to(ev, sel_bat)) continue;
-            int hx = (int)((double)(ev->ts - start_ts) / (double)span_sec * ((pixel ? pw : plot_w) - 1) + 0.5);
-            if (pixel)
-                for (int hy = py0; hy <= py1; hy += 4)
-                    screen_fill_px(px0 + hx, hy, 2, hy + 2 <= py1 ? 2 : 1, POWER_HOFF_COL);
-            else if (hx >= 0 && hx < plot_w) screen_text(plot_x + hx, plot_y, "H", POWER_HOFF_COL, POWER_CARD_BG);
-        }
-        if (pixel && power_cursor >= 0 && power_cursor < plot_w)
-            screen_fill_px(px0 + power_cursor * cw + cw / 2, py0, 1, ph, POWER_CUR_COL);
+        if (p.pixel && power_cursor >= 0)
+            screen_fill_px(p.x + power_cursor * p.cw + p.cw / 2, p.y, 1, p.h, cursor);
     }
 
     int axis_row = graph_top + graph_rows - 1;
@@ -809,131 +769,161 @@ static void power_draw_chart(int cols, int graph_top, int graph_rows, const stru
         int tx = plot_x + (t * (plot_w - 1)) / 4 - (t == 4 ? lw - 1 : (t == 0 ? 0 : lw / 2));
         if (tx < plot_x) tx = plot_x;
         if (tx + lw > card_x + card_w - 1) tx = card_x + card_w - 1 - lw;
-        screen_text(tx, axis_row, xlbl, DIM, POWER_CARD_BG);
+        screen_text(tx, axis_row, xlbl, DIM, card);
     }
 }
 
-struct power_kv {
-    const char *k;
-    char v[160];
-    uint32_t col;
-};
+struct power_kv { const char *k; char v[160]; enum theme_role role; };
+struct power_details { struct power_kv rows[18]; int split[2], n; };
 
-static void power_kv_add(struct power_kv *dst, int *n, const char *k, int present, uint32_t col, const char *fmt, ...)
-    __attribute__((format(printf, 6, 7)));
-static void power_kv_add(struct power_kv *dst, int *n, const char *k, int present, uint32_t col, const char *fmt, ...)
+static void power_kv_add(struct power_details *d, const char *k, int present, enum theme_role role, const char *fmt, ...)
+    __attribute__((format(printf, 5, 6)));
+static void power_kv_add(struct power_details *d, const char *k, int present, enum theme_role role, const char *fmt, ...)
 {
-    struct power_kv *e = &dst[(*n)++];
-    e->k = k; e->col = present ? col : DIM;
+    if ((size_t)d->n >= sizeof d->rows / sizeof *d->rows) return;
+    struct power_kv *e = &d->rows[d->n++];
+    e->k = k; e->role = present ? role : THEME_DIM;
     if (!present) { base_copy_z(e->v, sizeof e->v, _("not reported")); return; }
     va_list ap; va_start(ap, fmt); vsnprintf(e->v, sizeof e->v, fmt, ap); va_end(ap);
 }
 
-static void power_draw_kv_col(int col, int top, int rows, int width, int kw, const char *title,
-                              const struct power_kv *a, int na, const struct power_kv *b, int nb)
-{
-    ui_kv_draw(&(struct ui_kv_row){ .value = title, .kind = UI_KV_HEADING },
-               (struct ui_rect){ col, top, width, 1 }, FG, BG, NULL);
-    for (int r = 0; r < rows - 1; r++) {
-        int idx = r + power_detail_scroll;
-        const struct power_kv *e = idx < na ? &a[idx] : (b && idx - na < nb ? &b[idx - na] : NULL);
-        if (!e) continue;
-        char lbl[64];
-        screen_text(col, top + 1 + r, ui_pad(lbl, sizeof lbl, e->k, kw), DIM, BG);
-        screen_text(col + kw + 1, top + 1 + r, e->v, e->col, BG);
-    }
-}
-
-static void power_draw_details(int cols, int det_top, int det_rows, const struct bat_device *sel_bat)
+static void power_build_details(struct power_details *d, const struct bat_device *b)
 {
     char eta[48] = "";
-    if (!sel_bat->is_offline_pack && sel_bat->power_w >= 0.2 && sel_bat->energy_now_wh >= 0) {
+    if (!b->is_offline_pack && b->power_w >= 0.2 && b->energy_now_wh >= 0) {
         double hours = -1.0;
-        if (strcmp(sel_bat->status, "Discharging") == 0) hours = sel_bat->energy_now_wh / sel_bat->power_w;
-        else if (strcmp(sel_bat->status, "Charging") == 0 && sel_bat->energy_full_wh > sel_bat->energy_now_wh) {
-            double target_wh = sel_bat->energy_full_wh;
-            int cap_pct = sel_bat->has_end_thresh && sel_bat->end_thresh > 0 && sel_bat->end_thresh < 100 ? sel_bat->end_thresh : -1;
-            if (cap_pct < 0 && bat_charge_control_kind(sel_bat) == BAT_CTL_SW_BEHAVIOUR) {
-                int si = power_charge_slot_for(sel_bat);
+        if (strcmp(b->status, "Discharging") == 0) hours = b->energy_now_wh / b->power_w;
+        else if (strcmp(b->status, "Charging") == 0 && b->energy_full_wh > b->energy_now_wh) {
+            double target_wh = b->energy_full_wh;
+            int cap_pct = b->has_end_thresh && b->end_thresh > 0 && b->end_thresh < 100 ? b->end_thresh : -1;
+            if (cap_pct < 0 && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) {
+                int si = power_charge_slot_for(b);
                 if (si >= 0 && power_charge.slots[si].actual_end > 0 && power_charge.slots[si].actual_end < 100)
                     cap_pct = power_charge.slots[si].actual_end;
                 else if (!power_charge_managed() && rc_bat_end >= 20 && rc_bat_end < 100) cap_pct = rc_bat_end;
             }
             if (cap_pct > 0 && cap_pct < 100) {
-                double capped = sel_bat->energy_full_wh * (cap_pct / 100.0);
-                if (capped > sel_bat->energy_now_wh) target_wh = capped;
+                double capped = b->energy_full_wh * (cap_pct / 100.0);
+                if (capped > b->energy_now_wh) target_wh = capped;
             }
-            hours = (target_wh - sel_bat->energy_now_wh) / sel_bat->power_w;
+            hours = (target_wh - b->energy_now_wh) / b->power_w;
         }
         if (hours > 0.01 && hours < 99.0) {
             int mins = (int)(hours * 60.0 + 0.5);
             snprintf(eta, sizeof eta, _(" (%dh %02dm remaining)"), mins / 60, mins % 60);
         }
     }
-    struct power_kv g1[7], g2[6], g3[6];
-    int n1 = 0, n2 = 0, n3 = 0;
+    d->n = 0;
 
-    if (sel_bat->is_offline_pack && sel_bat->last_seen_ts > 0) {
+    if (b->is_offline_pack && b->last_seen_ts > 0) {
         char ls[24];
-        power_fmt_ts(sel_bat->last_seen_ts, 1, ls, sizeof ls);
-        power_kv_add(g1, &n1, _("State"), 1, POWER_WARN_COL, _("Removed (last in %.24s at %.20s)"), sel_bat->name, ls);
-    } else power_kv_add(g1, &n1, _("State"), 1, FG, "%.40s%.40s", power_state_label(sel_bat->status), eta);
-    power_kv_add(g1, &n1, sel_bat->is_offline_pack ? _("Last charge") : _("Current charge"), 1, FG,
-                 "%d.%d%%", sel_bat->capacity_decipct / 10, sel_bat->capacity_decipct % 10);
-    power_kv_add(g1, &n1, _("Health"), sel_bat->health_pct > 0,
-                 sel_bat->health_pct >= 80.0 ? POWER_GOOD_COL : sel_bat->health_pct >= 60.0 ? POWER_WARN_COL : POWER_LOW_COL,
-                 "%.1f%%", sel_bat->health_pct);
-    power_kv_add(g1, &n1, _("Charge cycles"), sel_bat->cycles > 0, FG, "%d", sel_bat->cycles);
-    power_kv_add(g1, &n1, _("Vendor / Model"), 1, FG, "%.32s %.44s",
-                 sel_bat->vendor[0] ? sel_bat->vendor : "—", sel_bat->model[0] ? sel_bat->model : "");
-    power_kv_add(g1, &n1, _("Serial / Type"), 1, FG, "%.44s (%.24s)",
-                 sel_bat->serial[0] ? sel_bat->serial : "—", sel_bat->technology[0] ? sel_bat->technology : _("Li-ion"));
+        power_fmt_ts(b->last_seen_ts, 1, ls, sizeof ls);
+        power_kv_add(d, _("State"), 1, THEME_WARNING, _("Removed (last in %.24s at %.20s)"), b->name, ls);
+    } else power_kv_add(d, _("State"), 1, THEME_FG, "%.40s%.40s", power_state_label(b->status), eta);
+    power_kv_add(d, b->is_offline_pack ? _("Last charge") : _("Current charge"), 1, THEME_FG,
+                 "%d.%d%%", b->capacity_decipct / 10, b->capacity_decipct % 10);
+    power_kv_add(d, _("Health"), b->health_pct > 0,
+                 b->health_pct >= 80.0 ? THEME_SUCCESS : b->health_pct >= 60.0 ? THEME_WARNING : THEME_ERROR,
+                 "%.1f%%", b->health_pct);
+    power_kv_add(d, _("Charge cycles"), b->cycles > 0, THEME_FG, "%d", b->cycles);
+    power_kv_add(d, _("Vendor / Model"), 1, THEME_FG, "%.32s %.44s",
+                 b->vendor[0] ? b->vendor : "—", b->model[0] ? b->model : "");
+    power_kv_add(d, _("Serial / Type"), 1, THEME_FG, "%.44s (%.24s)",
+                 b->serial[0] ? b->serial : "—", b->technology[0] ? b->technology : _("Li-ion"));
 
-    if (sel_bat->is_offline_pack) power_kv_add(g2, &n2, _("Power rate"), 1, DIM, "%s", _("offline"));
-    else power_kv_add(g2, &n2, _("Power rate"), sel_bat->power_w >= 0, FG, "%.2f W", sel_bat->power_w);
-    if (sel_bat->voltage_v > 0 && sel_bat->voltage_design_v > 0)
-        power_kv_add(g2, &n2, _("Voltage"), 1, FG, _("%.2f V (design %.2f V)"), sel_bat->voltage_v, sel_bat->voltage_design_v);
-    else if (sel_bat->voltage_v > 0) power_kv_add(g2, &n2, _("Voltage"), 1, FG, "%.2f V", sel_bat->voltage_v);
-    else power_kv_add(g2, &n2, _("Voltage"), sel_bat->voltage_design_v > 0, DIM, _("design %.2f V"), sel_bat->voltage_design_v);
-    const double energy[] = { sel_bat->energy_now_wh, sel_bat->energy_full_wh, sel_bat->energy_design_wh };
+    d->split[0] = d->n;
+    if (b->is_offline_pack) power_kv_add(d, _("Power rate"), 1, THEME_DIM, "%s", _("offline"));
+    else power_kv_add(d, _("Power rate"), b->power_w >= 0, THEME_FG, "%.2f W", b->power_w);
+    if (b->voltage_v > 0 && b->voltage_design_v > 0)
+        power_kv_add(d, _("Voltage"), 1, THEME_FG, _("%.2f V (design %.2f V)"), b->voltage_v, b->voltage_design_v);
+    else if (b->voltage_v > 0) power_kv_add(d, _("Voltage"), 1, THEME_FG, "%.2f V", b->voltage_v);
+    else power_kv_add(d, _("Voltage"), b->voltage_design_v > 0, THEME_DIM, _("design %.2f V"), b->voltage_design_v);
+    const double energy[] = { b->energy_now_wh, b->energy_full_wh, b->energy_design_wh };
     static const char *const energy_labels[] = { N_("Remaining energy"), N_("Last full charge"), N_("Design capacity") };
     for (size_t i = 0; i < sizeof energy / sizeof *energy; i++)
-        power_kv_add(g2, &n2, _(energy_labels[i]), energy[i] > 0 || (i == 0 && energy[i] == 0), FG, "%.2f Wh", energy[i]);
+        power_kv_add(d, _(energy_labels[i]), energy[i] > 0 || (i == 0 && energy[i] == 0), THEME_FG, "%.2f Wh", energy[i]);
 
-    power_kv_add(g3, &n3, _("Temperature"), sel_bat->temp_c > -100.0, sel_bat->temp_c >= 45.0 ? POWER_WARN_COL : FG, "%.1f °C", sel_bat->temp_c);
+    d->split[1] = d->n;
+    power_kv_add(d, _("Temperature"), b->temp_c > -100.0, b->temp_c >= 45.0 ? THEME_WARNING : THEME_FG, "%.1f °C", b->temp_c);
     if (power_ac.online && power_ac.voltage_v > 0 && power_ac.current_a > 0)
-        power_kv_add(g3, &n3, _("AC adapter"), 1, POWER_GOOD_COL, _("Online (%.1f V, %.2f A)"), power_ac.voltage_v, power_ac.current_a);
-    else power_kv_add(g3, &n3, _("AC adapter"), 1, power_ac.online ? POWER_GOOD_COL : FG, "%s", power_ac.online ? _("Online") : _("Offline"));
-    if (sel_bat->has_start_thresh || sel_bat->has_end_thresh) {
-        power_kv_add(g3, &n3, _("Charge limits"), 1, FG, _("start %d%%, stop %d%%"),
-                     sel_bat->start_thresh, sel_bat->has_end_thresh ? sel_bat->end_thresh : 100);
-    } else if (bat_charge_control_kind(sel_bat) == BAT_CTL_SW_BEHAVIOUR) {
-        int si = power_charge_slot_for(sel_bat);
+        power_kv_add(d, _("AC adapter"), 1, THEME_SUCCESS, _("Online (%.1f V, %.2f A)"), power_ac.voltage_v, power_ac.current_a);
+    else power_kv_add(d, _("AC adapter"), 1, power_ac.online ? THEME_SUCCESS : THEME_FG, "%s", power_ac.online ? _("Online") : _("Offline"));
+    if (b->has_start_thresh || b->has_end_thresh) {
+        power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("start %d%%, stop %d%%"),
+                     b->start_thresh, b->has_end_thresh ? b->end_thresh : 100);
+    } else if (bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) {
+        int si = power_charge_slot_for(b);
         int eff_end = (si >= 0 && power_charge.slots[si].actual_end > 0)
                       ? power_charge.slots[si].actual_end : (rc_bat_end >= 20 ? rc_bat_end : 100);
         int eff_start = (rc_bat_start >= 0 && rc_bat_start < eff_end) ? rc_bat_start : bat_default_start(eff_end);
-        const char *mode = sel_bat->charge_behaviour == BAT_BEHAV_INHIBIT ? _("inhibited") : _("auto");
-        if (eff_end < 100) power_kv_add(g3, &n3, _("Charge limits"), 1, FG, _("software %d%%–%d%% (%s, while running)"), eff_start, eff_end, mode);
-        else power_kv_add(g3, &n3, _("Charge limits"), 1, FG, _("software (%s, no cap)"), mode);
+        const char *mode = b->charge_behaviour == BAT_BEHAV_INHIBIT ? _("inhibited") : _("auto");
+        if (eff_end < 100) power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("software %d%%–%d%% (%s, while running)"), eff_start, eff_end, mode);
+        else power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("software (%s, no cap)"), mode);
     } else if (rc_bat_start >= 0 || rc_bat_end >= 0) {
-        power_kv_add(g3, &n3, _("Charge limits"), 1, DIM, _("saved %d%%–%d%% (applied on insert)"),
+        power_kv_add(d, _("Charge limits"), 1, THEME_DIM, _("saved %d%%–%d%% (applied on insert)"),
                      rc_bat_start >= 0 ? rc_bat_start : 0, rc_bat_end > 0 ? rc_bat_end : 100);
-    } else power_kv_add(g3, &n3, _("Charge limits"), 1, DIM, "%s", _("not exposed by firmware"));
+    } else power_kv_add(d, _("Charge limits"), 1, THEME_DIM, "%s", _("not exposed by firmware"));
     if (npower_handoffs > 0) {
         char h[256];
         power_format_handoff(&power_handoffs[npower_handoffs - 1], h, sizeof h);
-        power_kv_add(g3, &n3, _("Last handoff"), 1, POWER_HOFF_COL, "%s", h);
-    } else power_kv_add(g3, &n3, _("Last handoff"), 1, DIM, "%s", _("none in window"));
-    power_kv_add(g3, &n3, _("Pack ID"), 1, DIM, "%.44s", sel_bat->pack_id);
+        power_kv_add(d, _("Last handoff"), 1, THEME_ACCENT_TEXT, "%s", h);
+    } else power_kv_add(d, _("Last handoff"), 1, THEME_DIM, "%s", _("none in window"));
+    power_kv_add(d, _("Pack ID"), 1, THEME_DIM, "%.44s", b->pack_id);
+}
 
-    int wide = cols >= 108, right = wide ? (n2 > n3 ? n2 : n3) : n2 + n3, lines = n1 > right ? n1 : right;
-    power_detail_max = lines > det_rows - 1 ? lines - (det_rows - 1) : 0;
-    if (power_detail_scroll > power_detail_max) power_detail_scroll = power_detail_max;
-    int width = wide ? (cols - 6) / 3 : (cols - 5) / 2;
-    power_draw_kv_col(2, det_top, det_rows, width, wide ? 17 : 16, _("Battery & Health"), g1, n1, NULL, 0);
-    power_draw_kv_col(3 + width, det_top, det_rows, width, 17, wide ? _("Energy") : _("Energy & Handoff"),
-                      g2, n2, wide ? NULL : g3, wide ? 0 : n3);
-    if (wide) power_draw_kv_col(2 + 2 * (width + 1), det_top, det_rows, width, 16, _("Thresholds & Handoff"), g3, n3, NULL, 0);
+static void power_copy_report(void)
+{
+    char *text = NULL;
+    size_t size = 0;
+    const char *err_fmt = _("Could not copy report: %s");
+    FILE *report = open_memstream(&text, &size);
+    if (!report) { noticef(err_fmt, strerror(errno)); return; }
+    fprintf(report, "=== Power & Battery ===\nAC adapter: %s", power_ac.online ? "online" : "offline");
+    if (power_ac.voltage_v > 0) fprintf(report, " (%.2f V)", power_ac.voltage_v);
+    for (int i = 0; i < npower_devs; i++) {
+        const struct bat_device *b = &power_devs[i];
+        struct power_details d;
+        power_build_details(&d, b);
+        fprintf(report, "\n\n[%s — %s]%s", b->is_offline_pack ? "Spare" : b->name, b->pack_id,
+                b->is_peripheral ? " (peripheral)" : b->is_offline_pack ? " (removed)" : "");
+        for (int j = 0; j < d.n; j++) fprintf(report, "\n  %s: %s", d.rows[j].k, d.rows[j].v);
+    }
+    if (npower_handoffs) fputs("\n\nRecent handoffs:", report);
+    for (int i = base_clamp(npower_handoffs - 5, 0, npower_handoffs); i < npower_handoffs; i++) {
+        char h[256]; power_format_handoff(&power_handoffs[i], h, sizeof h);
+        fprintf(report, "\n  %.140s", h);
+    }
+    fputc('\n', report);
+    int failed = ferror(report), saved = errno;
+    int closed = fclose(report);
+    if (failed || closed != 0) noticef(err_fmt, strerror(failed ? saved : errno));
+    else settings_copy_clipboard(text, size, _("Copied battery report to clipboard."));
+    free(text);
+}
+
+static void power_draw_details(int cols, int det_top, int det_rows, const struct bat_device *b)
+{
+    struct power_details d;
+    power_build_details(&d, b);
+    int sides = cols >= 108 ? 3 : 2, width = (cols - sides - 3) / sides;
+    int bounds[] = { 0, d.split[0], sides == 3 ? d.split[1] : d.n, d.n };
+    const char *titles[] = { _("Battery & Health"), sides == 3 ? _("Energy") : _("Energy & Handoff"),
+                             _("Thresholds & Handoff") };
+    for (int i = 0; i < sides; i++) {
+        int overflow = bounds[i + 1] - bounds[i] - det_rows + 1;
+        if (overflow > power_detail_max) power_detail_max = overflow;
+    }
+    power_detail_scroll = base_clamp(power_detail_scroll, 0, power_detail_max);
+    for (int i = 0; i < sides; i++) {
+        int col = 2 + i * (width + 1), kw = i == 1 || (i == 0 && sides == 3) ? 17 : 16;
+        ui_kv_draw(&(struct ui_kv_row){ .value = titles[i], .kind = UI_KV_HEADING },
+                   (struct ui_rect){ col, det_top, width, 1 }, FG, BG, NULL);
+        for (int r = 0, j = bounds[i] + power_detail_scroll; r < det_rows - 1 && j < bounds[i + 1]; r++, j++) {
+            ui_draw_fit(col, det_top + r + 1, d.rows[j].k, kw, 1, DIM, BG);
+            ui_draw_fit(col + kw + 1, det_top + r + 1, d.rows[j].v, width - kw - 1, 0,
+                        settings_report_rgb(d.rows[j].role), BG);
+        }
+    }
 }
 
 static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg)
@@ -967,34 +957,28 @@ static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg
     screen_text(2, rows - 2, _(notice), ACCENT, BG);
 }
 
-static void power_curves_refresh(int explicit)
-{
-    power_refresh_devices();
-    power_load_selected_history();
-    if (explicit) set_notice(_("Battery readings refreshed."));
-}
-
 static int power_curves_wake(struct ui_app *app, enum ui_wake_reason why, const struct pollfd *fds, size_t n, void *arg)
 {
     (void)app; (void)why; (void)fds; (void)n; (void)arg;
-    power_curves_refresh(0);
+    power_load_selected_history(POWER_RESCAN);
     return UI_APP_REDRAW;
 }
 
 static int power_curves_input(struct ui_app *app, const struct ui_input *in, void *arg)
 {
+    (void)app; (void)arg;
     int key = in->key, act = in->action;
-    if (key == K_SHOWN) return power_curves_wake(app, UI_WAKE_SIGNAL, NULL, 0, arg);
-    if (key == K_POINTER) {
+    enum power_reload reload = POWER_NO_RELOAD;
+    if (key == K_SHOWN) reload = POWER_RESCAN;
+    else if (key == K_POINTER) {
         const struct ui_pointer ptr = in->pointer;
         enum ui_pointer_kind kind = in->pointer_kind;
         if (!ptr.event) return UI_APP_TAKEN;
         if (settings_back_clicked(ptr.event)) return UI_APP_BACK;
         if (kind == UI_POINTER_SCROLL && ptr.event->wheel) {
-            int next = base_clamp(power_detail_scroll - ptr.event->wheel, 0, power_detail_max);
-            if (next == power_detail_scroll) return UI_APP_TAKEN;
-            power_detail_scroll = next;
-            return UI_APP_REDRAW;
+            int old = power_detail_scroll;
+            power_detail_scroll = base_clamp(old - ptr.event->wheel, 0, power_detail_max);
+            return old == power_detail_scroll ? UI_APP_TAKEN : UI_APP_REDRAW;
         }
         if (ptr.hit == PHIT_GRAPH) {
             int nc;
@@ -1008,52 +992,49 @@ static int power_curves_input(struct ui_app *app, const struct ui_input *in, voi
         }
         if (kind != UI_POINTER_CLICK && kind != UI_POINTER_DOUBLE) return UI_APP_TAKEN;
         if (ptr.hit >= PHIT_DEV && ptr.hit < PHIT_DEV + npower_devs) {
-            power_sel_dev = ptr.hit - PHIT_DEV; power_cursor = -1; power_load_selected_history();
-        } else if (ptr.hit == PHIT_MODE || ptr.hit == PHIT_MODE + 1) power_mode = ptr.hit - PHIT_MODE;
-        else if (ptr.hit >= PHIT_SPAN && ptr.hit < PHIT_SPAN + NPSPANS) {
-            power_span = ptr.hit - PHIT_SPAN; power_load_selected_history();
-        } else if (ptr.hit == PHIT_REFRESH) power_curves_refresh(1);
+            power_sel_dev = ptr.hit - PHIT_DEV; power_cursor = -1; reload = POWER_HISTORY_ONLY;
+        } else if (ptr.hit >= PHIT_MODE && ptr.hit < PHIT_MODE + 2) power_mode = ptr.hit - PHIT_MODE;
+        else if (ptr.hit >= PHIT_SPAN && ptr.hit < PHIT_SPAN + NPSPANS) { power_span = ptr.hit - PHIT_SPAN; reload = POWER_HISTORY_ONLY; }
+        else if (ptr.hit == PHIT_REFRESH) reload = POWER_REFRESH;
         else if (ptr.hit == PHIT_COPY) power_copy_report();
         else return UI_APP_TAKEN;
-        return UI_APP_REDRAW;
-    }
-    if (act == ACT_CANCEL || act == ACT_HELP) return UI_APP_PASS;
-    if (act == ACT_COPY) { power_copy_report(); return UI_APP_REDRAW; }
-    if (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD) key = '\t';
-    else if ((act != ACT_NONE && act != ACT_DELETE) ||
-             (key >= ' ' && key < 0x7f && (in->mods & (KEYS_ALT | KEYS_META)))) return UI_APP_TAKEN;
+    } else {
+        if (act == ACT_CANCEL || act == ACT_HELP) return UI_APP_PASS;
+        if (act == ACT_COPY) { power_copy_report(); return UI_APP_REDRAW; }
+        if (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD) key = '\t';
+        else if ((act != ACT_NONE && act != ACT_DELETE) ||
+                 (key >= ' ' && key < 0x7f && (in->mods & (KEYS_ALT | KEYS_META)))) return UI_APP_TAKEN;
 
-    int plot_w = screen_cols() - 14;
-    if (plot_w < 10) plot_w = 10;
-    if (key == 'm' || key == 'M') power_mode = !power_mode;
-    else if ((key >= '1' && key <= '6') || (key > 0 && key < 0x80 && strchr("-[]+=", key))) {
-        int next = key >= '1' && key <= '6' ? key - '1' : power_span + (key == '-' || key == '[' ? -1 : 1);
-        power_span = (next + NPSPANS) % NPSPANS;
-        power_load_selected_history();
-    } else if (key == '\t' && npower_devs > 1) {
-        power_sel_dev = (power_sel_dev + (act == ACT_PREV_FIELD ? npower_devs - 1 : 1)) % npower_devs;
-        power_cursor = -1;
-        power_load_selected_history();
-    } else if (key == K_LEFT || key == K_RIGHT) {
-        int next = power_cursor < 0 ? (key == K_LEFT ? plot_w - 1 : 0) : power_cursor + (key == K_LEFT ? -1 : 1);
-        if (next < 0 || next >= plot_w) return UI_APP_TAKEN;
-        power_cursor = next;
-    } else if ((key == K_DEL || key == '0') && power_cursor >= 0) power_cursor = -1;
-    else if (key == K_UP && power_detail_scroll > 0) power_detail_scroll--;
-    else if (key == K_DOWN && power_detail_scroll < power_detail_max) power_detail_scroll++;
-    else if (key == 'r' || key == 'R') power_curves_refresh(1);
-    else return UI_APP_TAKEN;
+        int plot_w = screen_cols() < 24 ? 10 : screen_cols() - 14;
+        if (key == 'm' || key == 'M') power_mode = !power_mode;
+        else if ((key >= '1' && key < '1' + NPSPANS) || (key > 0 && key < 0x80 && strchr("-[]+=", key))) {
+            int next = key >= '1' && key < '1' + NPSPANS ? key - '1' : power_span + (key == '-' || key == '[' ? -1 : 1);
+            power_span = (next + NPSPANS) % NPSPANS; reload = POWER_HISTORY_ONLY;
+        } else if (key == '\t' && npower_devs > 1) {
+            power_sel_dev = (power_sel_dev + (act == ACT_PREV_FIELD ? npower_devs - 1 : 1)) % npower_devs;
+            power_cursor = -1; reload = POWER_HISTORY_ONLY;
+        } else if (key == K_LEFT || key == K_RIGHT) {
+            int next = power_cursor < 0 ? (key == K_LEFT ? plot_w - 1 : 0) : power_cursor + (key == K_LEFT ? -1 : 1);
+            if (next < 0 || next >= plot_w) return UI_APP_TAKEN;
+            power_cursor = next;
+        } else if ((key == K_DEL || key == '0') && power_cursor >= 0) power_cursor = -1;
+        else if (key == K_UP && power_detail_scroll > 0) power_detail_scroll--;
+        else if (key == K_DOWN && power_detail_scroll < power_detail_max) power_detail_scroll++;
+        else if (key == 'r' || key == 'R') reload = POWER_REFRESH;
+        else return UI_APP_TAKEN;
+    }
+    power_load_selected_history(reload);
     return UI_APP_REDRAW;
 }
 
 static void power_curves_page(void)
 {
-    power_refresh_devices();
-    if (power_sel_dev >= npower_devs) power_sel_dev = 0;
     power_cursor = -1;
     power_detail_scroll = 0;
     notice[0] = '\0';
-    power_load_selected_history();
+    power_refresh_devices();
+    if (power_sel_dev >= npower_devs) power_sel_dev = 0;
+    power_load_selected_history(POWER_HISTORY_ONLY);
     struct ui_app app = { .custom_frame = 1, .esc_back = 1, .timeout_ms = 5000,
                           .on_frame = power_curves_frame, .on_input = power_curves_input,
                           .on_wake = power_curves_wake, .on_help = pick_wrap_help };

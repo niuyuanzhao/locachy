@@ -28,6 +28,21 @@ static inline void fold_release(struct tab *t)
     t->folding = NULL;
 }
 
+/* Binary search: by_start=0 finds the hidden span covering line; by_start=1
+ * finds the fold range starting on line. Returns SIZE_MAX when absent. */
+static inline size_t fold_find(const struct edit_folding *f, size_t line, int by_start)
+{
+    if (!f || !f->live) return SIZE_MAX;
+    size_t lo = 0, hi = by_start ? f->count : f->nhidden;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (by_start ? f->ranges[mid].start_line < line : f->hidden[mid].first <= line) lo = mid + 1;
+        else hi = mid;
+    }
+    if (by_start) return lo < f->count && f->ranges[lo].start_line == line ? lo : SIZE_MAX;
+    return lo && line <= f->hidden[lo - 1].last ? lo - 1 : SIZE_MAX;
+}
+
 /* Collapse never leaves the caret/top inside invisible text. Do not call
  * show_cursor here: a jump-reveal hook would immediately undo the action. */
 static inline void fold_hidden_rebuild(struct edit_folding *f, struct tab *t)
@@ -48,14 +63,9 @@ static inline void fold_hidden_rebuild(struct edit_folding *f, struct tab *t)
     size_t *fields[] = { &t->cursor, &t->anchor, &t->top };
     for (size_t k = 0; k < 3; k++) {
         size_t line = buffer_line_of(&t->doc->buf, *fields[k]);
-        size_t lo = 0, hi = f->live ? f->nhidden : 0;
-        while (lo < hi) {
-            size_t mid = lo + (hi - lo) / 2;
-            if (f->hidden[mid].first <= line) lo = mid + 1;
-            else hi = mid;
-        }
-        if (lo && line <= f->hidden[lo - 1].last) {
-            *fields[k] = buffer_line_start(&t->doc->buf, f->hidden[lo - 1].header);
+        size_t i = fold_find(f, line, 0);
+        if (i != SIZE_MAX) {
+            *fields[k] = buffer_line_start(&t->doc->buf, f->hidden[i].header);
             if (k == 2) t->sub = 0;
         }
     }
@@ -114,21 +124,6 @@ static inline struct edit_folding *fold_sync(const struct tab *t)
     return f;
 }
 
-/* Binary search: by_start=0 finds the hidden span covering line; by_start=1
- * finds the fold range starting on line. Returns SIZE_MAX when absent. */
-static inline size_t fold_find(const struct edit_folding *f, size_t line, int by_start)
-{
-    if (!f || !f->live) return SIZE_MAX;
-    size_t lo = 0, hi = by_start ? f->count : f->nhidden;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (by_start ? f->ranges[mid].start_line < line : f->hidden[mid].first <= line) lo = mid + 1;
-        else hi = mid;
-    }
-    if (by_start) return lo < f->count && f->ranges[lo].start_line == line ? lo : SIZE_MAX;
-    return lo && line <= f->hidden[lo - 1].last ? lo - 1 : SIZE_MAX;
-}
-
 /* A hidden input maps to its VISIBLE containing header, not its child.
  * fold_next returns buf.lines at EOF; fold_prev stays at line zero. */
 static inline size_t fold_line(const struct tab *t, size_t line)
@@ -158,7 +153,8 @@ static inline size_t fold_prev(const struct tab *t, size_t line)
 static inline size_t fold_visible_index(const struct tab *t, size_t line)
 {
     struct edit_folding *f = fold_sync(t);
-    size_t index = fold_line(t, line);
+    size_t hidden = fold_find(f, line, 0);
+    size_t index = hidden == SIZE_MAX ? line : f->hidden[hidden].header;
     if (f && f->live) {
         for (size_t i = 0; i < f->nhidden && f->hidden[i].last < line; i++)
             index -= f->hidden[i].last - f->hidden[i].first + 1;
@@ -190,23 +186,15 @@ static inline int fold_apply(struct tab *t, size_t index, int collapse, int recu
 {
     struct edit_folding *f = fold_sync(t);
     if (!f || !f->live) return 0;
+    if (!all && index >= f->count) return 0;
+    if (collapse < 0) collapse = !f->closed[index];
     int changed = 0;
-    if (all) {
-        for (size_t i = 0; i < f->count; i++) {
-            if (recursive || f->ranges[i].parent == SIZE_MAX) {
-                changed |= f->closed[i] != !!collapse;
-                f->closed[i] = !!collapse;
-            }
-        }
-    } else {
-        if (index >= f->count) return 0;
-        if (collapse < 0) collapse = !f->closed[index];
-        changed = f->closed[index] != !!collapse;
-        f->closed[index] = !!collapse;
-        for (size_t i = index + 1; recursive && i < f->count && f->ranges[i].depth > f->ranges[index].depth; i++) {
-            changed |= f->closed[i] != !!collapse;
-            f->closed[i] = !!collapse;
-        }
+    for (size_t i = all ? 0 : index; i < f->count; i++) {
+        if (all) {
+            if (!recursive && f->ranges[i].parent != SIZE_MAX) continue;
+        } else if (i != index && (!recursive || f->ranges[i].depth <= f->ranges[index].depth)) break;
+        changed |= f->closed[i] != !!collapse;
+        f->closed[i] = !!collapse;
     }
     fold_hidden_rebuild(f, t);
     return changed;

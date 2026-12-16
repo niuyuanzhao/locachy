@@ -22,6 +22,7 @@ import pwd
 import re
 import select
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -370,6 +371,27 @@ def run_boot_rebuild(boot_cmd: str) -> None:
         run_domain_cmd([boot_cmd])
 
 
+def inotify_open(paths, mask):
+    """Return a nonblocking Linux watch descriptor, or None if unavailable."""
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        add = libc.inotify_add_watch
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+    except (OSError, AttributeError):
+        return None
+    if fd < 0:
+        return None
+    try:
+        if all(add(fd, os.fsencode(path), mask) >= 0 for path in paths):
+            return fd
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
+
+
 def sync_directory(path: Union[str, os.PathLike[str], int], *, nofollow=False, ignore_errno=()) -> None:
     """fsync a directory, or borrow an already-open directory descriptor."""
     try:
@@ -384,6 +406,75 @@ def sync_directory(path: Union[str, os.PathLike[str], int], *, nofollow=False, i
             os.close(fd)
     except OSError as exc:
         if exc.errno not in ignore_errno:
+            raise
+
+
+def is_real_host_root(min_range=65536) -> bool:
+    """Root with an identity UID mapping covering at least min_range IDs."""
+    if os.geteuid() != 0:
+        return False
+    try:
+        for line in Path("/proc/self/uid_map").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[:2] == ["0", "0"]:
+                try:
+                    if int(parts[2]) >= min_range:
+                        return True
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+def open_dir_nofollow(base, *parts, err_cls=OSError, search_ancestors=False) -> int:
+    """Pin an absolute directory component by component; caller owns the fd.
+
+    search_ancestors does not require listing permission above the given base.
+    """
+    path = Path(base)
+    if not path.is_absolute():
+        raise err_cls(f"directory path must be absolute: {path}")
+    if ".." in path.parts or any(p in ("", ".", "..") or "/" in p for p in parts):
+        raise err_cls(f"refusing parent traversal in {path.joinpath(*parts)}")
+    flags = os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    components = parts if search_ancestors else (*path.parts[1:], *parts)
+    try:
+        fd = os.open(path if search_ancestors else path.anchor,
+                     flags | (os.O_PATH if search_ancestors and components else os.O_RDONLY))
+        for index, part in enumerate(components, 1):
+            try:
+                mode = os.O_PATH if search_ancestors and index < len(components) else os.O_RDONLY
+                opened = os.open(part, flags | mode, dir_fd=fd)
+            finally:
+                os.close(fd)
+            fd = opened
+        return fd
+    except OSError as exc:
+        if err_cls is not OSError and exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise err_cls(f"refusing symlink or non-directory component in {path.joinpath(*parts)}") from exc
+        raise
+
+
+def check_trusted_path(path, *, want_dir=False, owners=(0,), forbid_mode=0o022, err_cls=ValueError,
+                       label="path", diagnostic=None):
+    """Check the type, owner and mode without following the final component."""
+    info = os.lstat(path)
+    if (not (stat.S_ISDIR if want_dir else stat.S_ISREG)(info.st_mode)
+            or info.st_uid not in owners or info.st_mode & forbid_mode):
+        raise err_cls(diagnostic(info) if diagnostic else f"unsafe {label}: {path}")
+    return info
+
+
+def remove_path(path, *, missing_ok=True):
+    """Remove a tree or unlink a non-directory without following a leaf symlink."""
+    try:
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    except FileNotFoundError:
+        if not missing_ok or os.path.lexists(path):
             raise
 
 
@@ -797,6 +888,18 @@ def clean_tsv(val: Any) -> str:
 def print_json(obj: Any, *, indent: Optional[int] = 2, sort_keys: bool = True) -> None:
     """Serialize obj to stdout as JSON."""
     print(json.dumps(obj, indent=indent, sort_keys=sort_keys))
+
+
+def emit_status(data, args, lines, *, tsv_rows=None, indent: Optional[int] = 2, sort_keys: bool = False) -> None:
+    """Print JSON, TSV field sequences, or human-readable lines, in that order."""
+    if getattr(args, "json", False):
+        print_json(data, indent=indent, sort_keys=sort_keys)
+    elif getattr(args, "tsv", False) and tsv_rows is not None:
+        for row in tsv_rows:
+            print("\t".join(map(clean_tsv, row)))
+    else:
+        for line in (lines,) if isinstance(lines, str) else lines:
+            print(line)
 
 
 def format_bytes(num: int) -> str:

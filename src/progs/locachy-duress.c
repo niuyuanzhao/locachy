@@ -18,16 +18,17 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pwd.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
 #include "duress.h"
+#include "exec.h"
+#include "file-io.h"
 
 #ifndef DURESS_USER_UID
 #define DURESS_USER_UID 1000 /* the primary user's uid, as locachy-setup makes it */
@@ -68,76 +69,26 @@ static int opens_disk(const char *pw)
     char paths[4][160];
     int n = duress_luks_paths(paths, 4);
     if (n <= 0) return -1;
-    size_t pw_len = strlen(pw);
-    struct sigaction ign = { .sa_handler = SIG_IGN }, old_pipe;
-    sigemptyset(&ign.sa_mask);
-    int have_old_pipe = sigaction(SIGPIPE, &ign, &old_pipe) == 0;
-    int verdict = 0;
-
+    size_t length = strlen(pw);
+    if (length > PIPE_BUF) return -1;
     for (int i = 0; i < n; i++) {
+        /* Stage the entire short password before exec. base_run_io ignores
+         * EPIPE, which cannot count as a verified rejection here. */
         int in[2];
-        if (pipe2(in, O_CLOEXEC) < 0) {
-            verdict = -1;
-            break;
-        }
-        pid_t pid = fork();
-        if (pid < 0) {
-            close(in[0]);
-            close(in[1]);
-            verdict = -1;
-            break;
-        }
-        if (pid == 0) {
-            if (dup2(in[0], STDIN_FILENO) < 0) _exit(126);
-            int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
-            if (null >= 0) {
-                dup2(null, STDOUT_FILENO);
-                dup2(null, STDERR_FILENO);
-            }
-            execl("/usr/bin/cryptsetup", "cryptsetup", "open", "--test-passphrase",
-                  "--disable-external-tokens", "--key-file=-", paths[i], (char *)NULL);
-            _exit(127);
-        }
+        if (pipe2(in, O_CLOEXEC) < 0) return -1;
+        int written = base_write_all(in[1], pw, length, 0);
+        if (close(in[1]) < 0) written = -1;
+        char *const argv[] = { "/usr/bin/cryptsetup", "open", "--test-passphrase",
+                              "--disable-external-tokens", "--key-file=-", paths[i], NULL };
+        const struct base_fd_map map = { in[0], STDIN_FILENO };
+        const struct base_child_spec child = {
+            .argv = argv, .map = &map, .nmaps = 1, .flags = BASE_CHILD_DEFAULT_NULL,
+        };
+        int rc = written == 0 ? base_child_run(&child) : -1;
         close(in[0]);
-        size_t off = 0;
-        int write_err = 0;
-        while (off < pw_len) {
-            ssize_t w = write(in[1], pw + off, pw_len - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                write_err = 1;
-                break;
-            }
-            if (w == 0) {
-                write_err = 1;
-                break;
-            }
-            off += (size_t)w;
-        }
-        if (close(in[1]) < 0) write_err = 1;
-        int status = 0;
-        pid_t r;
-        do {
-            r = waitpid(pid, &status, 0);
-        } while (r < 0 && errno == EINTR);
-        if (r != pid || !WIFEXITED(status)) {
-            verdict = -1;
-            break;
-        }
-        int code = WEXITSTATUS(status);
-        if (code == 0) {
-            verdict = 1;
-            break;
-        }
-        /* cryptsetup exits 2 for bad passphrase; any other status or write error
-         * means verification did not complete, so fail closed. */
-        if (write_err || code != 2) {
-            verdict = -1;
-            break;
-        }
+        if (rc != 2) return rc == 0 ? 1 : -1;
     }
-    if (have_old_pipe) sigaction(SIGPIPE, &old_pipe, NULL);
-    return verdict;
+    return 0;
 }
 
 int main(int argc, char **argv)

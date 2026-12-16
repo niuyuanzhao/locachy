@@ -17,7 +17,6 @@
 static char class_dir[1024];
 #define BACKLIGHT_CLASS_DIR class_dir
 #include "../base/backlight.c"
-#include "../base/power-supply.c"
 #include "i18n-stub.h"
 
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)

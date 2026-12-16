@@ -26,6 +26,20 @@ pid_t base_child_spawn(const char *path, char *const argv[], const struct base_c
 /* Send sig to every running process whose /proc/PID/comm is comm_name (a
  * program asked to read its configuration again: SIGHUP). */
 void base_signal_programs(const char *comm_name, int sig);
+
+struct base_notification {
+    const char *bus, *app, *summary, *body;
+    unsigned replaces;
+    int expire_ms;
+    int critical;
+    /* If supplied, launch asynchronously using this spawn seam and unblock
+     * these signals in the new session; the caller reaps the child. */
+    pid_t (*spawn)(const char *, char *const [], const struct base_child_setup *);
+    const sigset_t *unblock;
+};
+/* Send a session-bus notification. Return 0 if sent (or spawned), -1 on
+ * error. In synchronous mode return the assigned ID through id, if given. */
+int base_notify(const struct base_notification *note, unsigned *id);
 /* Wait for an owned child and store its raw waitpid status (if requested).
  * <= 0 timeout means unbounded; on expiry signal the child (and its group
  * for GROUP/SESSION), reap for up to another 500 ms, and return ETIMEDOUT.

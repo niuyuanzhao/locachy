@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Read and change firmware graphics settings (MUX and discrete GPU), not live routing."""
 import argparse
-import json
+from functools import partial
 import os
 from pathlib import Path
 import subprocess
@@ -21,104 +21,59 @@ CONTROLS = {
     "dgpu": ("dgpu_disable", {"0": "on", "1": "off"}, "gpu-graphics-dgpu"),
 }
 SCHEMA = {
-    "controls": {name: (attr, values) for name, (attr, values, _) in CONTROLS.items()},
     "egpu_enable": ("egpu_enable", ("1", "2", "3"), "0"),
     "dgpu_power_state": ("dgpu_power_state", "1", "0"),
 }
 ABSENT = object()
 
 
-def read_value(path):
-    try:
-        with path.open(encoding="ascii") as stream:
-            try:
-                return stream.read().strip()
-            except (OSError, UnicodeError):
-                return None
-    except FileNotFoundError:
-        return ABSENT
-    except OSError:
-        return None
-
-
-def connected_integrated_panel():
-    try:
-        p = subprocess.run([GPU_ROUTE], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError) as e:
-        raise RuntimeError(f"cannot read the display route ({GPU_ROUTE}: {e})") from e
-    if p.returncode in (0, 1):
-        return p.returncode == 0
-    raise RuntimeError(f"cannot read the display route ({GPU_ROUTE} exited {p.returncode}: {(p.stderr or '').strip()})")
-
-
 def write_value(path, value):
     lsys.write_sysfs_attr(path, value + "\n", encoding="ascii")
-
-
-def discover_provider(firmware_class):
-    root = Path(firmware_class)
-    if not root.is_dir():
-        return None, None
-    try:
-        drivers = sorted(root.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return None, None
-    for drv in drivers:
-        attrs_dir = drv / "attributes"
-        if attrs_dir.is_dir() and any((attrs_dir / attr).is_dir() for attr, _ in SCHEMA["controls"].values()):
-            return attrs_dir, SCHEMA
-    return None, None
 
 
 class Graphics:
     def __init__(self, firmware_class=None):
         self.firmware_class = Path(FIRMWARE_CLASS if firmware_class is None else firmware_class)
 
-    def _provider(self):
-        return discover_provider(self.firmware_class)
-
     @property
     def attrs(self):
-        return self._provider()[0]
+        try:
+            drivers = sorted(self.firmware_class.iterdir())
+        except OSError:
+            return None
+        return next((attrs for drv in drivers if (attrs := drv / "attributes").is_dir()
+                     and any((attrs / attr).is_dir() for attr, _, _ in CONTROLS.values())), None)
 
-    def attribute(self, name):
+    def attribute(self, name, *, pending=False):
         attrs_dir = self.attrs
         if attrs_dir is None:
             return ABSENT
-        value = read_value(attrs_dir / name / "current_value")
-        return None if (value is ABSENT and (attrs_dir / name).is_dir()) else value
+        attribute = attrs_dir / name
+        try:
+            with (attribute if pending else attribute / "current_value").open(encoding="ascii") as stream:
+                try:
+                    return stream.read().strip()
+                except (OSError, UnicodeError):
+                    return None
+        except FileNotFoundError:
+            return None if not pending and attribute.is_dir() else ABSENT
+        except OSError:
+            return None
 
     def control(self, name):
-        attrs_dir, schema = self._provider()
-        if attrs_dir is None:
-            return "unsupported"
-        attribute, values = schema["controls"][name]
+        attribute, values, _ = CONTROLS[name]
         value = self.attribute(attribute)
         return "unsupported" if value is ABSENT else values.get(value, "unknown")
 
-    def reboot(self):
-        attrs_dir = self.attrs
-        if attrs_dir is None:
-            return "unknown"
-        value = read_value(attrs_dir / "pending_reboot")
-        return value if value in ("0", "1") else "unknown"
-
     def status(self):
-        return {"mux": self.control("mux"), "dgpu": self.control("dgpu"), "reboot": self.reboot()}
-
-    def check_egpu(self):
-        attr_name, active_values, disabled_value = (self._provider()[1] or SCHEMA)["egpu_enable"]
-        state = self.attribute(attr_name)
-        if state in active_values:
-            raise RuntimeError("the eGPU is enabled; disable it before changing this setting")
-        if state not in (disabled_value, ABSENT):
-            raise RuntimeError("cannot confirm the eGPU is disabled")
+        return {"mux": self.control("mux"), "dgpu": self.control("dgpu"),
+                "reboot": value if (value := self.attribute("pending_reboot", pending=True)) in ("0", "1") else "unknown"}
 
     def change(self, name, wanted):
-        attrs_dir, schema = self._provider()
+        attrs_dir = self.attrs
         if attrs_dir is None:
             raise RuntimeError(f"{name} is not supported by the firmware graphics interface")
-        attribute, values = schema["controls"][name]
+        attribute, values, _ = CONTROLS[name]
         value = next(raw for raw, meaning in values.items() if meaning == wanted)
         current = self.control(name)
         if current == wanted:
@@ -129,27 +84,39 @@ class Graphics:
         if current == "unknown":
             raise RuntimeError(f"cannot read the configured {name} setting")
 
-        pending = self.reboot()
+        pending = self.attribute("pending_reboot", pending=True)
         if pending == "1":
             raise RuntimeError("a firmware change is pending reboot; nothing changed")
         if pending != "0":
             raise RuntimeError("cannot confirm there is no firmware change pending reboot")
 
-        if name == "mux" and wanted == "discrete":
+        switching_to_discrete = name == "mux" and wanted == "discrete"
+        if switching_to_discrete:
             dgpu = self.control("dgpu")
             if dgpu == "off":
                 raise RuntimeError("cannot select discrete MUX mode while the discrete GPU is disabled")
             if dgpu == "unknown":
                 raise RuntimeError("cannot confirm the discrete GPU is enabled")
-            self.check_egpu()
-        if name == "dgpu":
-            self.check_egpu()
-            if wanted == "off":
+        if switching_to_discrete or name == "dgpu":
+            attr_name, active_values, disabled_value = SCHEMA["egpu_enable"]
+            state = self.attribute(attr_name)
+            if state in active_values:
+                raise RuntimeError("the eGPU is enabled; disable it before changing this setting")
+            if state not in (disabled_value, ABSENT):
+                raise RuntimeError("cannot confirm the eGPU is disabled")
+            if name == "dgpu" and wanted == "off":
                 if self.control("mux") != "hybrid":
                     raise RuntimeError("cannot disable the discrete GPU without confirmed hybrid MUX mode")
-                if not connected_integrated_panel():
+                try:
+                    route = subprocess.run([GPU_ROUTE], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+                except (OSError, subprocess.SubprocessError) as e:
+                    raise RuntimeError(f"cannot read the display route ({GPU_ROUTE}: {e})") from e
+                if route.returncode == 1:
                     raise RuntimeError("cannot confirm a connected internal display on the integrated GPU")
-                pwr_attr, pwr_active, pwr_idle = schema["dgpu_power_state"]
+                if route.returncode:
+                    raise RuntimeError(f"cannot read the display route ({GPU_ROUTE} exited {route.returncode}: "
+                                       f"{(route.stderr or '').strip()})")
+                pwr_attr, pwr_active, pwr_idle = SCHEMA["dgpu_power_state"]
                 power = self.attribute(pwr_attr)
                 if power == pwr_active:
                     raise RuntimeError("the discrete GPU is active; it cannot be disabled while in use")
@@ -163,7 +130,7 @@ class Graphics:
         if self.control(name) != wanted:
             raise RuntimeError(f"cannot verify {name} readback after the write; check status")
         if name == "mux":
-            if self.reboot() != "1":
+            if self.attribute("pending_reboot", pending=True) != "1":
                 raise RuntimeError("MUX readback matched but pending reboot was not confirmed; check status")
             print(f"mux configured as {wanted}; reboot required to apply")
         else:
@@ -171,8 +138,7 @@ class Graphics:
         return 0
 
 
-def jobs_helper():
-    return lsys.load_helper("locachy_jobs", __file__)
+jobs_helper = partial(lsys.load_helper, "locachy_jobs", __file__)
 
 
 def run_mutation(name, wanted):
@@ -198,11 +164,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "status":
         data = Graphics().status()
-        if args.json:
-            print(json.dumps(data))
-        else:
-            for key, value in data.items():
-                print(f"{key}\t{value}")
+        lsys.emit_status(data, args, (f"{key}\t{value}" for key, value in data.items()), indent=None)
         return 0
     if os.geteuid() != 0:
         print("locachy-gpu-graphics: changing firmware settings requires root", file=sys.stderr)

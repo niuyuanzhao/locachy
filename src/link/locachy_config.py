@@ -372,49 +372,40 @@ def _name(name: str) -> bytes:
 
 def _changes(changes: Union[Mapping[str, Optional[Union[str, bytes]]], Iterable[tuple[str, Optional[Union[str, bytes]]]]]):
     items = changes.items() if isinstance(changes, Mapping) else changes
-    out, seen = [], set()
+    out = {}
     for name, value in items:
         key = _name(name)
-        if key in seen:
+        if key in out:
             raise ValueError("duplicate configuration name")
-        seen.add(key)
         if value is not None:
             value = value if isinstance(value, bytes) else value.encode("utf-8")
             if any(c in value for c in (b'"', b"\r", b"\n", b"\0")):
                 raise ValueError("configuration value contains quote or newline")
-        out.append((key, value))
+        out[key] = value
     return out
 
 
-def _update_bytes(original: Optional[bytes], changes, *, ensure_newline=False) -> bytes:
-    data = original or b""
-    changes_by_name = dict(changes)
-    done = set()
+def _rewrite_lines(original: Optional[bytes], changes, *, plain=False, ensure_newline=False) -> bytes:
+    """Replace the first occurrence, discard duplicates, append new keys."""
+    pattern, quote = (rb"([^#=][^=]*)=", b"") if plain else (rb"[ \t]*([A-Za-z0-9_]+)=", b'"')
+    pending = changes.copy()
     out = bytearray()
-    parts = data.split(b"\n")
+    parts = (original or b"").split(b"\n")
     for index, part in enumerate(parts):
-        if index == len(parts) - 1 and not part:
+        last = index == len(parts) - 1
+        if last and not part:
             break
-        line = part + (b"\n" if index < len(parts) - 1 else b"")
-        body = part[:-1] if part.endswith(b"\r") else part
-        pos = 0
-        while pos < len(body) and body[pos] in b" \t":
-            pos += 1
-        end = pos
-        while end < len(body) and (body[end:end + 1].isalnum() or body[end:end + 1] == b"_"):
-            end += 1
-        key = body[pos:end] if end > pos and end < len(body) and body[end:end + 1] == b"=" else None
-        if key not in changes_by_name:
-            out.extend(line)
-        elif key not in done:
-            done.add(key)
-            if (value := changes_by_name[key]) is not None:
-                out.extend(key + b'="' + value + b'"\n')
-    for key, value in changes:
-        if key not in done and value is not None:
+        match = re.match(pattern, part.removesuffix(b"\r"))
+        key = match[1] if match else None
+        if key not in changes:
+            out.extend(part if last else part + b"\n")
+        elif (value := pending.pop(key, None)) is not None:
+            out.extend(key + b"=" + quote + value + quote + b"\n")
+    for key, value in pending.items():
+        if value is not None:
             if out and not out.endswith(b"\n"):
                 out.extend(b"\n")
-            out.extend(key + b'="' + value + b'"\n')
+            out.extend(key + b"=" + quote + value + quote + b"\n")
     if ensure_newline and out and not out.endswith(b"\n"):
         out.extend(b"\n")
     return bytes(out)
@@ -422,17 +413,15 @@ def _update_bytes(original: Optional[bytes], changes, *, ensure_newline=False) -
 
 def edit_conf_bytes(original: Optional[bytes], changes) -> bytes:
     """Edit only the named keys; preserve unrelated lines byte for byte."""
-    return _update_bytes(original, _changes(changes))
+    return _rewrite_lines(original, _changes(changes))
 
 
 def update(path: Union[str, os.PathLike[str]], changes, expected=ANY, *, mode=0o644, preserve_mode=True) -> bool:
     normalized = _changes(changes)
-    return transaction(
-        path,
-        lambda original: (UNCHANGED if original is None and not result else result)
-        if (result := _update_bytes(original, normalized, ensure_newline=True)) is not None else UNCHANGED,
-        mode=mode, preserve_mode=preserve_mode, expected=expected,
-    )
+    has_values = any(v is not None for v in normalized.values())
+    return transaction(path, lambda original: _rewrite_lines(original, normalized, ensure_newline=True)
+                       if original is not None or has_values else UNCHANGED,
+                       mode=mode, preserve_mode=preserve_mode, expected=expected)
 
 
 def compare_exchange(path: Union[str, os.PathLike[str]], expected, replacement: Union[bytes, bytearray, memoryview]) -> bool:
@@ -554,41 +543,14 @@ def set_kv_file(
             vbytes = None
         normalized[kbytes] = vbytes
 
-    raw = os.path.abspath(os.fspath(path))
-    parent = os.path.dirname(raw)
+    parent = os.path.dirname(os.path.abspath(os.fspath(path)))
+    has_values = any(v is not None for v in normalized.values())
     if not os.path.isdir(parent):
-        if all(v is None for v in normalized.values()):
+        if not has_values:
             return False
         os.makedirs(parent, mode=0o755, exist_ok=True)
-
-    def _transform(original: Optional[bytes]):
-        if original is None and all(v is None for v in normalized.values()):
-            return UNCHANGED
-        data = original or b""
-        done: set[bytes] = set()
-        out = bytearray()
-        parts = data.split(b"\n")
-        for index, part in enumerate(parts):
-            if index == len(parts) - 1 and not part:
-                break
-            line = part + (b"\n" if index < len(parts) - 1 else b"")
-            body = part[:-1] if part.endswith(b"\r") else part
-            eq = body.find(b"=")
-            key = body[:eq] if eq > 0 and not body.startswith(b"#") else None
-            if key not in normalized:
-                out.extend(line)
-            elif key not in done:
-                done.add(key)
-                if (value := normalized[key]) is not None:
-                    out.extend(key + b"=" + value + b"\n")
-        for key, value in normalized.items():
-            if key not in done and value is not None:
-                if out and not out.endswith(b"\n"):
-                    out.extend(b"\n")
-                out.extend(key + b"=" + value + b"\n")
-        return bytes(out)
-
-    return transaction(path, _transform, mode=mode)
+    return transaction(path, lambda original: _rewrite_lines(original, normalized, plain=True)
+                       if original is not None or has_values else UNCHANGED, mode=mode)
 
 
 def read_rc(
@@ -618,29 +580,37 @@ def read_rc(
     return merged
 
 
-def load_helper(name, script_file=None, *, module_name=None, extra_dirs=()):
-    """Compatibility entry point for the firmware label reader."""
-    from locachy_sys import load_helper as load
-    return load(name, script_file, module_name=module_name, extra_dirs=extra_dirs)
 
 
-def ensure_private_dir(path: Union[str, os.PathLike[str]], mode: int = 0o700) -> Path:
-    """Create or verify a non-symlink directory owned by geteuid() with mode."""
+def ensure_private_dir(path: Union[str, os.PathLike[str]], mode: int = 0o700, *,
+                       forbidden_mode=None, err_cls=None) -> Path:
+    """Create a private directory or verify its owner and permissions.
+
+    With forbidden_mode, reject existing forbidden bits rather than repairing
+    permissions; otherwise normalize existing directories to mode.
+    """
     p = Path(os.fspath(path))
-    if os.path.lexists(p):
-        st = os.lstat(p)
-        if not stat.S_ISDIR(st.st_mode):
-            raise OSError(errno.ENOTDIR, "not a directory", str(p))
-        if st.st_uid != os.geteuid():
-            raise PermissionError(errno.EPERM, f"directory not owned by uid {os.geteuid()}", str(p))
-        if stat.S_IMODE(st.st_mode) != mode:
+    try:
+        if os.path.lexists(p):
+            st = os.lstat(p)
+            if not stat.S_ISDIR(st.st_mode):
+                raise OSError(errno.ENOTDIR, "not a directory", str(p))
+            if st.st_uid != os.geteuid():
+                raise PermissionError(errno.EPERM, f"directory not owned by uid {os.geteuid()}", str(p))
+            if forbidden_mode is not None and st.st_mode & forbidden_mode:
+                raise PermissionError(errno.EPERM, "directory is writable by others", str(p))
+            if forbidden_mode is None and stat.S_IMODE(st.st_mode) != mode:
+                os.chmod(p, mode)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            os.mkdir(p, mode)
             os.chmod(p, mode)
-    else:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        os.mkdir(p, mode)
-        os.chmod(p, mode)
-        from locachy_sys import sync_directory
-        sync_directory(str(p.parent), nofollow=True)
+            from locachy_sys import sync_directory
+            sync_directory(str(p.parent), nofollow=True)
+    except OSError as exc:
+        if err_cls is None:
+            raise
+        raise err_cls(str(exc)) from exc
     return p
 
 
@@ -734,6 +704,12 @@ def read_json(path: Union[str, os.PathLike[str]], default: Any = None) -> Any:
         return default
 
 
+def json_bytes(obj, *, indent=2, sort_keys=True, compact=False, newline=True):
+    """Encode JSON consistently for atomic records and their fingerprints."""
+    return (json.dumps(obj, indent=indent, sort_keys=sort_keys, separators=(",", ":") if compact else None)
+            + ("\n" if newline else "")).encode("utf-8")
+
+
 def write_json_atomic(
     path: Union[str, os.PathLike[str]],
     obj: Any,
@@ -742,7 +718,9 @@ def write_json_atomic(
     locked: bool = True,
     indent: Optional[int] = 2,
     sort_keys: bool = True,
+    compact: bool = False,
     exclusive: bool = False,
+    parent_nofollow: bool = False,
     dir_fd: Optional[int] = None,
     owner: Optional[tuple[int, int]] = None,
     dir_sync_ignore=(),
@@ -757,9 +735,11 @@ def write_json_atomic(
     """
     if locked and (dir_fd is not None or owner is not None):
         raise ValueError("dir_fd and owner apply to unlocked writes: pass locked=False")
+    if parent_nofollow and (dir_fd is not None or (locked and not exclusive)):
+        raise ValueError("parent_nofollow applies to unlocked writes by path")
     if locked and not exclusive and dir_sync_ignore:
         raise ValueError(_("ignoring directory sync errors requires an unlocked write"))
-    payload = (json.dumps(obj, indent=indent, sort_keys=sort_keys) + "\n").encode("utf-8")
+    payload = json_bytes(obj, indent=indent, sort_keys=sort_keys, compact=compact)
     if dir_fd is not None:
         atomic_write_bytes_at(dir_fd, os.fspath(path), payload, mode, exclusive=exclusive, owner=owner,
                               dir_sync_ignore=dir_sync_ignore)
@@ -767,7 +747,7 @@ def write_json_atomic(
     raw = os.path.abspath(os.fspath(path))
     if not locked or exclusive:
         atomic_write_bytes(raw, payload, mode=mode, exclusive=exclusive, owner=owner,
-                           dir_sync_ignore=dir_sync_ignore)
+                           parent_nofollow=parent_nofollow, dir_sync_ignore=dir_sync_ignore)
         return True
     parent = os.path.dirname(raw)
     if parent:
@@ -791,26 +771,25 @@ def _cli(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--machine-dir", default=MACHINES_DIR,
                         help="Machine profiles directory for layered reads (default: %(default)s)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name, h, arg_defs in (
-        ("get", "Read a key value", (
-            (("--path",), {"dest": "sub_path", "default": None}),
-            (("--machine-dir",), {"dest": "sub_machine_dir", "default": None}),
-            (("--default",), {"default": None}), (("--unlayered",), {"action": "store_true"}), (("key",), {}))),
-        ("set", "Set one or more KEY VALUE pairs atomically under TARGET.lock", (
-            (("--path",), {"dest": "sub_path", "default": None}), (("pairs",), {"nargs": "+", "metavar": "KEY VALUE"}))),
-        ("unset", "Remove one or more keys atomically under TARGET.lock", (
-            (("--path",), {"dest": "sub_path", "default": None}), (("keys",), {"nargs": "+", "metavar": "KEY"}))),
-        ("change", "Set KEY=VALUE or remove KEY in one transaction", (
-            (("target",), {}), (("edits",), {"nargs": "+", "metavar": "KEY[=VALUE]"}))),
-        ("parse", "Read a config file under TARGET.lock and emit KEY\\0VALUE\\0", ((("target",), {}),)),
-        ("read-rc", "Read layered rc.conf and emit KEY\\0VALUE\\0", (
-            (("target",), {}), (("mdir",), {"nargs": "?", "default": MACHINES_DIR}),
-            (("--lines",), {"nargs": "+", "metavar": "KEY"}))),
-        ("remove", "Remove a config file under TARGET.lock", ((("target",), {}),)),
+    sub_path = ("--path", {"dest": "sub_path", "default": None})
+    for name, help_text, arg_defs in (
+        ("get", "Read a key value", (sub_path, ("--machine-dir", {"dest": "sub_machine_dir"}),
+            ("--default", {}), ("--unlayered", {"action": "store_true"}), ("key", {}))),
+        ("set", "Set one or more KEY VALUE pairs atomically under TARGET.lock",
+            (sub_path, ("pairs", {"nargs": "+", "metavar": "KEY VALUE"}))),
+        ("unset", "Remove one or more keys atomically under TARGET.lock",
+            (sub_path, ("keys", {"nargs": "+", "metavar": "KEY"}))),
+        ("change", "Set KEY=VALUE or remove KEY in one transaction",
+            (("target", {}), ("edits", {"nargs": "+", "metavar": "KEY[=VALUE]"}))),
+        ("parse", "Read a config file under TARGET.lock and emit KEY\\0VALUE\\0", (("target", {}),)),
+        ("read-rc", "Read layered rc.conf and emit KEY\\0VALUE\\0",
+            (("target", {}), ("mdir", {"nargs": "?", "default": MACHINES_DIR}),
+             ("--lines", {"nargs": "+", "metavar": "KEY"}))),
+        ("remove", "Remove a config file under TARGET.lock", (("target", {}),)),
     ):
-        p = sub.add_parser(name, help=h)
-        for flags, kw in arg_defs:
-            p.add_argument(*flags, **kw)
+        p = sub.add_parser(name, help=help_text)
+        for flag, kw in arg_defs:
+            p.add_argument(flag, **kw)
 
     args = parser.parse_args(argv)
     target = args.sub_path if getattr(args, "sub_path", None) is not None else args.path

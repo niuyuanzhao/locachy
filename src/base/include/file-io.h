@@ -2,15 +2,20 @@
 #ifndef LOCACHY_FILE_IO_H
 #define LOCACHY_FILE_IO_H
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <time.h>
+#ifdef __linux__
+#include <signal.h>
+#endif
 
 int64_t base_monotonic_ms(void);
 double base_monotonic(void);
 long long base_wall_period(int seconds, int *wait_ms);
-struct base_deadline { clockid_t clock; int64_t at_ms; };
+/* Linux clock IDs are int; clockid_t need not be exposed in strict C11. */
+struct base_deadline { int clock; int64_t at_ms; };
 /* NULL means unbounded (-1); invalid clock returns -1 with errno. */
 int base_deadline_left_ms(const struct base_deadline *d);
 uint64_t base_fnv1a(uint64_t state, const void *buf, size_t n);
@@ -36,6 +41,29 @@ struct base_watch_spec { const char *path; uint32_t mask; };
 /* All requested watches or none; wds may be NULL. */
 int base_inotify_open(const struct base_watch_spec *spec, size_t n, int *wds);
 
+struct base_user { uid_t uid; gid_t gid; char name[256], home[4096]; };
+/* Look up a fresh passwd entry and copy its identity. Returns 0 or -1. */
+int base_user(uid_t uid, struct base_user *out);
+#ifdef __linux__
+#if defined(_GNU_SOURCE) || defined(_POSIX_C_SOURCE)
+/* Block the given signals and open a CLOEXEC signalfd. Restore the mask on
+ * failure; on success, optionally return the old mask to the caller. */
+int base_signalfd_open(const int *sigs, size_t n, int nonblock, sigset_t *oldmask);
+/* Nonblocking fd: drain to EAGAIN and return the number dispatched or -1.
+ * cb may be NULL to count without dispatching. */
+int base_signalfd_drain(int fd, void (*cb)(int sig, void *), void *arg);
+#endif
+/* Enter (on) the primary user's filesystem credentials or restore them (!on).
+ * This scope is thread-local and not nestable. Returns 0 or -1. */
+int base_as_user(int on);
+#endif
+
+/* Nonempty SMBIOS value that is not a common firmware placeholder. */
+int base_dmi_meaningful(const char *s);
+/* Write one exact-length value to an existing file relative to dirfd (AT_FDCWD
+ * for ordinary paths), without following a final symlink. */
+int base_write_file(int dirfd, const char *path, const char *val);
+
 /* Read the first line of path into out (trailing CR/LF stripped, NUL-terminated).
  * Returns byte length (>= 0) on success, or -1 if path cannot be opened or read
  * (out is set to "" when size > 0). */
@@ -44,8 +72,14 @@ int base_read_line(const char *path, char *out, size_t size);
 /* Read a signed base-10 integer from the first line of path (whitespace trimmed).
  * Returns 0 on success, or -1 on read/parse error. */
 int base_read_ll(const char *path, long long *out);
+/* Whether pidfile names a process with this exact Linux comm; no signal sent. */
+int base_pidfile_running(const char *pidfile, const char *comm);
 
-/* Trim spaces/tabs and stop at the first CR/LF in root/[sub/]attr. */
+/* Validate the full byte range (embedded NUL and U+FFFD are valid). */
+int base_utf8_valid(const void *buf, size_t len);
+
+/* Trim spaces/tabs and stop at the first CR/LF in root/[sub/]attr.
+ * With an empty root and no subdirectory, attr is the complete path. */
 int base_read_attr(const char *root, const char *sub, const char *attr, char *out, size_t size);
 int base_read_attr_ll(const char *root, const char *sub, const char *attr, long long *out);
 /* 1 when some entry of root (not a dot entry) has a readable root/ENTRY/attr
@@ -69,6 +103,9 @@ ssize_t base_read_text(const char *path, char *out, size_t size);
  * size bytes from data and seals F_SEAL_WRITE too; otherwise ftruncates to size
  * and seals shrink/grow/seal. Returns fd (>= 0) or -1 with errno. */
 int base_memfd_sealed(const char *name, size_t size, const void *data);
+/* Reopen at offset zero, read-only and close-on-exec. Caller retains fd.
+ * Require exact size when nonzero. This does not check seals. */
+int base_memfd_open_ro(int fd, size_t size);
 
 /* Size must be exact unless BASE_MEMFD_AT_LEAST is set. Verify the seals
  * before checking the size. Mapping returns NULL on failure, never owns fd,

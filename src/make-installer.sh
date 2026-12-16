@@ -324,20 +324,20 @@ LOCACHY_ISO_SB_HOOK="$sb_hook" \
 LOCACHY_ISO_SB_CHAIN="$sb_chain" \
     "$work/mkarchiso" -w "$work/build" -o "$out" "$profile"
 python3 -I - "$profile" "$out" "$payload" "$catalog" "$origin" "$sb_chain" <<'PY'
-import hashlib, json, pathlib, sys, time
+import json, pathlib, sys, time
 profile, out, payload, catalog, origin, sb_chain = sys.argv[1:]
 profile, out, payload, catalog, origin = map(pathlib.Path, (profile, out, payload, catalog, origin))
 images = sorted(out.glob('*.iso'))
 if len(images) != 1:
     raise RuntimeError('expected exactly one generic installer ISO')
-def digest(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(payload / 'link'))
+from locachy_config import atomic_write_bytes, sha256_file, write_json_atomic
 image = images[0]
-checksum = digest(image)
-(out / 'SHA256SUMS').write_text(checksum + '  ' + image.name + '\n')
-inputs = {str(path.relative_to(payload)): digest(path) for path in sorted(payload.rglob('*')) if path.is_file()}
-catalog_inputs = {path.name: digest(path) for path in sorted(catalog.iterdir())}
+checksum = sha256_file(image)
+atomic_write_bytes(out / 'SHA256SUMS', f'{checksum}  {image.name}\n'.encode())
+inputs = {str(path.relative_to(payload)): sha256_file(path) for path in sorted(payload.rglob('*')) if path.is_file()}
+catalog_inputs = {path.name: sha256_file(path) for path in sorted(catalog.iterdir())}
 if sb_chain:
     chain = json.loads((pathlib.Path(sb_chain) / 'chain.json').read_text())
     secure_boot = {'chain': 'fedora', 'release': chain['release'], 'kernel': chain['kernel_version'],
@@ -349,7 +349,7 @@ record = {'cpu_baseline': 'x86-64', 'target_built_on_install': True, 'iso': imag
           'packages': (profile / 'packages.x86_64').read_text().splitlines(), 'source_sha256': inputs,
           'source_origin': json.loads(origin.read_text(encoding='utf-8')), 'apps_catalog_sha256': catalog_inputs,
           'secure_boot': secure_boot}
-(out / 'build.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+write_json_atomic(out / 'build.json', record, locked=False)
 PY
 printf 'make-installer: ISO output: %s\n' "$out"
 [ -z "$signers_note" ] || printf '%s\n' "$signers_note" >&2

@@ -42,20 +42,14 @@ LOCACHY_CONFIG_TOOL=${LOCACHY_CONFIG_TOOL:-/usr/local/lib/locachy/locachy-config
 # a service line or a switch). Status 1, said, and the variables left as they
 # were when the reader cannot run: callers keep what they had.
 locachy_rc_values() {
-    local out line key status=0
-    out=$("$LOCACHY_CONFIG_TOOL" rc get "$@") || status=$?
-    # One name asked and not set: exit 1 with nothing printed.
-    if [ "$status" != 0 ] && ! { [ "$status" = 1 ] && [ $# = 1 ] && [ -z "$out" ]; }; then
-        echo "locachy_rc: $LOCACHY_CONFIG_TOOL rc get $* failed (status $status)" >&2
+    local out line
+    out=$("$LOCACHY_CONFIG_TOOL" rc get --default '' "$@") || {
+        echo "locachy_rc: $LOCACHY_CONFIG_TOOL rc get $* failed (status $?)" >&2
         return 1
-    fi
-    for key in "$@"; do
-        printf -v "rc_$key" '%s' ''
-    done
+    }
     while IFS= read -r line; do
         [ -n "$line" ] || continue
-        key=${line%%=*}
-        printf -v "rc_$key" '%s' "${line#*=}"
+        printf -v "rc_${line%%=*}" '%s' "${line#*=}"
     done <<<"$out"
 }
 
@@ -64,14 +58,22 @@ locachy_rc_values() {
 # rc_clash_mode (tun|proxy). When the reader cannot run, status 1 and the
 # variables are left as they were.
 locachy_read_network_rc() {
-    local rc_service_tor rc_service_clash rc_tor_front_value rc_clash_mode_value
+    local rc_service_tor rc_service_clash
     locachy_rc_values service_tor service_clash tor_front clash_mode || return 1
-    rc_tor_front_value=$rc_tor_front
-    rc_clash_mode_value=$rc_clash_mode
     [ -n "$rc_service_tor" ] && rc_tor_on=1 || rc_tor_on=0
     [ -n "$rc_service_clash" ] && rc_clash_on=1 || rc_clash_on=0
-    case $rc_tor_front_value in mihomo | bridges) rc_tor_front=$rc_tor_front_value ;; *) rc_tor_front=none ;; esac
-    [ "$rc_clash_mode_value" = proxy ] && rc_clash_mode=proxy || rc_clash_mode=tun
+    case $rc_tor_front in mihomo | bridges) ;; *) rc_tor_front=none ;; esac
+    [ "$rc_clash_mode" = proxy ] || rc_clash_mode=tun
+}
+
+# Running clients retain the last snapshot on a reported read failure.
+locachy_read_rc_state() {
+    locachy_read_network_rc || return 0
+    [ "${1:-}" != active-front ] || [ "$rc_tor_on" = 1 ] || rc_tor_front=none
+}
+
+locachy_epoch_now() {
+    printf -v "$1" '%(%s)T' -1 2>/dev/null || printf -v "$1" '%s' "$(date +%s)"
 }
 
 # True when /run/netns/NS exists and this process is already in that netns
@@ -127,25 +129,19 @@ locachy_netns_run() {
     fi
 }
 
-# fd 9 stays open in the actual daemon for its entire lifetime. The short
-# Python policy lock is never held while a daemon is started or stopped.
 layer_policy() { python3 "${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}" "$@"; }
 
-layer_claim() {
+# fd 9 stays open in the daemon for its whole lifetime. The short Python
+# policy lock is never held while a daemon is started or stopped.
+layer_claim() { # LAYER EXIT_HANDLER
     layer=$1
     export LOCACHY_NETWORK_NETNS=${LOCACHY_NETWORK_NETNS:-$NS}
     POLICY_STATE=${LOCACHY_NETWORK_STATE:-/run/locachy/network}
-    mkdir -p "$POLICY_STATE" && exec 9>"$POLICY_STATE/$layer.lifecycle.lock" || return 1
-    flock -x 9 && TOKEN=$(layer_policy daemon claim "$layer")
-}
-
-layer_finish() {
-    trap - EXIT
-    [ "${idle_open:-0}" = 0 ] || exec 8<&-
-    layer_policy daemon release "$layer" "$TOKEN" "$@"
-}
-
-idle_setup() {
+    mkdir -p "$POLICY_STATE" && exec 9>"$POLICY_STATE/$layer.lifecycle.lock" &&
+        flock -x 9 && TOKEN=$(layer_policy daemon claim "$layer") || return 1
+    idle_open=0
+    trap "$2" EXIT
+    trap 'exit 0' TERM INT
     locachy_idle_fd "$POLICY_STATE/.$layer-idle" 8 && idle_open=1
 }
 
@@ -179,17 +175,34 @@ layer_file_changed() {
 }
 
 layer_exit() { # PID [--failed REASON]
+    trap - EXIT
     layer_stop_child "$1"
     shift
     [ -z "${layer_stamp:-}" ] || rm -f "$layer_stamp"
-    layer_finish "$@"
+    [ "${idle_open:-0}" = 0 ] || exec 8<&-
+    layer_policy daemon release "$layer" "$TOKEN" "$@"
+}
+
+# Bind to a file placeholder, not the surrounding directory. Extra arguments
+# are mount options, for example -o ro.
+locachy_bind_file() { # SOURCE TARGET [OPTIONS...]
+    touch "$2" && mount --bind "$@"
+}
+
+locachy_bind_devices() { # TARGET_DIR [EXTRA_DEV...]
+    local dest=$1 d
+    shift
+    for d in null zero full random urandom "$@"; do
+        [ -e "/dev/$d" ] || continue
+        locachy_bind_file "/dev/$d" "$dest/$d" || return
+    done
 }
 
 # Mount a minimal private /dev under ROOT/dev: basic char nodes bound from the
 # host, optional pts+shm+fd symlinks (--full), optional nodev omission
 # (--allow-dev, for containers creating camera nodes), and extra host nodes.
 locachy_mount_dev() { # [--full] [--allow-dev] ROOT [EXTRA_DEV...]
-    local full=0 opts="mode=0755,nosuid,nodev" root d
+    local full=0 opts="mode=0755,nosuid,nodev" root
     while [ $# -gt 0 ]; do
         case $1 in
         --full) full=1; shift ;;
@@ -198,12 +211,8 @@ locachy_mount_dev() { # [--full] [--allow-dev] ROOT [EXTRA_DEV...]
         esac
     done
     root=$1; shift
-    mount -t tmpfs dev "$root/dev" -o "$opts"
-    for d in null zero full random urandom tty "$@"; do
-        [ -e "/dev/$d" ] || continue
-        touch "$root/dev/$d"
-        mount --bind "/dev/$d" "$root/dev/$d"
-    done
+    mount -t tmpfs dev "$root/dev" -o "$opts" || return
+    locachy_bind_devices "$root/dev" tty "$@" || return
     [ "$full" = 1 ] || return 0
     mkdir -p "$root/dev/pts" "$root/dev/shm"
     mount -t devpts devpts "$root/dev/pts" -o mode=0620,gid=5,ptmxmode=0666

@@ -10,6 +10,9 @@
  * system's (rc.conf's keymap); every keyboard's modifiers count together,
  * each by its own table's roles, and Caps Lock is one.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +25,7 @@
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "file-io.h"
@@ -259,28 +263,6 @@ static void add_binding(struct table *tb, int code, int mods, int action)
     };
 }
 
-/* US, without a table: Caps Lock turns letters only, as xkb's Lock does;
- * no AltGr, no dead keys. */
-static void us_states(struct table *tb)
-{
-    for (size_t i = 0; i < sizeof normal - 1; i++) {
-        uint32_t n = (unsigned char)normal[i], u = (unsigned char)shifted[i];
-        int letter = isalpha((int)n);
-        for (int st = 0; st < NSTATES; st++) {
-            int up = !!(st & 1) != (letter && (st & 2));
-            tb->chars[st][i] = up ? u : n;
-            if (tb->chars[st][i] >= 0x20) tb->syms[st][i] = tb->chars[st][i]; /* Latin-1 keysyms */
-        }
-    }
-    for (size_t k = 0; k < sizeof us_named / sizeof us_named[0]; k++) {
-        int code = us_named[k].code;
-        uint32_t sym = us_named[k].sym;
-        for (int st = 0; st < NSTATES; st++) tb->syms[st][code] = sym;
-        base_copy_z(tb->keysym[code], sizeof tb->keysym[code], us_named[k].name);
-        tb->modifier_role[code] = (unsigned char)(sym == 0xff7f ? KEYS_NUM : keys_sym_modifier(sym));
-    }
-}
-
 /* The keysym code gives in state st (keys past 255 in any state their first
  * one's); 0 for none. */
 static uint32_t table_sym(const struct table *tb, int st, int code)
@@ -307,7 +289,22 @@ static int load_table(struct table *tb, const char *path)
 {
     free(tb->sequences);
     memset(tb, 0, sizeof *tb);
-    us_states(tb);
+    /* US fallback: Caps affects letters only, with no AltGr or compose table. */
+    for (size_t i = 0; i < sizeof normal - 1; i++) {
+        uint32_t n = (unsigned char)normal[i], u = (unsigned char)shifted[i];
+        for (int st = 0; st < NSTATES; st++) {
+            uint32_t ch = (!!(st & 1) != (isalpha((int)n) && (st & 2))) ? u : n;
+            tb->chars[st][i] = ch;
+            if (ch >= 0x20) tb->syms[st][i] = ch;
+        }
+    }
+    for (size_t i = 0; i < sizeof us_named / sizeof *us_named; i++) {
+        int code = us_named[i].code;
+        uint32_t sym = us_named[i].sym;
+        for (int st = 0; st < NSTATES; st++) tb->syms[st][code] = sym;
+        base_copy_z(tb->keysym[code], sizeof tb->keysym[code], us_named[i].name);
+        tb->modifier_role[code] = (unsigned char)(sym == 0xff7f ? KEYS_NUM : keys_sym_modifier(sym));
+    }
     FILE *f = path ? fopen(path, "re") : NULL;
     if (!f) {
         if (path) say("keys: cannot read the key table %s: %s", path, strerror(errno));
@@ -639,17 +636,6 @@ static int name_known(const struct table *tb, const char *name, int *can_tell)
 static char reported[16][64];
 static int nreported;
 
-static void report_unknown(const char *name)
-{
-    for (int i = 0; i < nreported; i++) {
-        if (strcmp(reported[i], name) == 0) return;
-    }
-    if (nreported < (int)(sizeof reported / sizeof reported[0])) {
-        base_copy_z(reported[nreported++], sizeof reported[0], name);
-    }
-    say("keys: unknown key name %s (misspelled, or not a key name); not bound", name);
-}
-
 /* The keys of a key_ value bound to action on table tb's keys: a character
  * on each key that types it, a keysym name on each key that has it (none on
  * a keyboard without it), modifiers alone on any modifier key. A malformed
@@ -675,8 +661,14 @@ static void bind_value(struct table *tb, const char *rc_key, const char *value, 
             if (strcasecmp(tb->high[i].name, k.name) == 0) add_binding(tb, tb->high[i].code, k.mods, action);
         }
         int can_tell = 0;
-        if (tb == &tables[0] && k.name[0] && !k.ch && !name_known(tb, k.name, &can_tell) && can_tell)
-            report_unknown(k.name);
+        if (tb == &tables[0] && k.name[0] && !k.ch && !name_known(tb, k.name, &can_tell) && can_tell) {
+            int i = 0;
+            while (i < nreported && strcmp(reported[i], k.name)) i++;
+            if (i < nreported) continue;
+            if (nreported < (int)(sizeof reported / sizeof *reported))
+                base_copy_z(reported[nreported++], sizeof *reported, k.name);
+            say("keys: unknown key name %s (misspelled, or not a key name); not bound", k.name);
+        }
     }
 }
 
@@ -789,6 +781,30 @@ static void kbd_add_slot(int fd, const char *path)
     keyboards[count++] = fd;
 }
 
+static int keyboard_visit(const char *path, void *arg)
+{
+    int fd = open(path, open_mode | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    for (int i = 0; i < count; i++) {
+        if (input_same(keyboards[i], fd)) { close(fd); return 0; }
+    }
+    unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) >= 0) {
+        int wanted = has(bits, KEY_A) && has(bits, KEY_ENTER);
+        for (int i = 0; !wanted && i < tables[0].nbindings; i++) {
+            unsigned code = tables[0].bindings[i].code;
+            wanted = code >= KEY_MUTE && has(bits, code);
+        }
+        if (wanted) {
+            kbd_add_slot(fd, path);
+            *(int *)arg = 1;
+            return count == MAX_KEYBOARDS;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
 /* Preserve live queues: reopening every device on an unrelated uevent loses
  * unread keys, and a path alone cannot distinguish a reconnected device. */
 void keys_refresh(void)
@@ -806,25 +822,8 @@ void keys_refresh(void)
     }
     update_modifiers();
     int found = 0;
-    for (int i = 0; i < 64 && count < MAX_KEYBOARDS; i++) {
-        unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
-        char path[sizeof kbd[0].path];
-        snprintf(path, sizeof path, "/dev/input/event%d", i);
-        int fd = open(path, open_mode | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) continue;
-        int known = 0;
-        for (int k = 0; k < count; k++) known |= input_same(keyboards[k], fd);
-        if (known) { close(fd); continue; }
-        int wanted = 0;
-        if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) >= 0) {
-            wanted = has(bits, KEY_A) && has(bits, KEY_ENTER);
-            for (int b = 0; !wanted && b < tables[0].nbindings; b++) {
-                if (tables[0].bindings[b].code >= KEY_MUTE && has(bits, tables[0].bindings[b].code)) wanted = 1;
-            }
-        }
-        if (wanted) { kbd_add_slot(fd, path); found = 1; }
-        else close(fd);
-    }
+    if (count < MAX_KEYBOARDS && base_input_event_each(keyboard_visit, &found) < 0)
+        say("keys: scan /dev/input: %s", strerror(errno));
     if (found) show_locks(); /* a new keyboard starts with the console's LEDs (kbd_start): ours on all */
 }
 
@@ -1084,24 +1083,6 @@ static int text_key(const uint32_t *c, int n)
     return K_TEXT;
 }
 
-/* Feed sym into the dead-key compose state (libxkbcommon's semantics):
- * complete -> text_key, prefix -> 0 (pending grows), mismatch -> 0 (cancelled). */
-static int compose_feed(const struct table *tb, uint32_t sym)
-{
-    const struct sequence *done = NULL;
-    int longer = 0;
-    pending[npending++] = sym;
-    for (int i = 0; i < tb->nsequences; i++) {
-        const struct sequence *q = &tb->sequences[i];
-        if (q->n < npending || memcmp(q->keys, pending, (size_t)npending * sizeof *pending) != 0) continue;
-        if (q->n == npending) done = q;
-        else longer = 1;
-    }
-    if (longer && npending < MAX_SEQUENCE) return 0;
-    npending = 0;
-    return done ? text_key(done->out, done->nout) : 0;
-}
-
 /* The key for a press (or repeat) of code on a keyboard with table tb, or 0
  * if it gives none. */
 static int translate(struct table *tb, int code, int repeat)
@@ -1115,8 +1096,18 @@ static int translate(struct table *tb, int code, int repeat)
     }
     int bare = !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META)) && !name_any;
     int st = ((mod_mask & KEYS_SHIFT) ? 1 : 0) | (caps ? 2 : 0) | ((mod_mask & KEYS_ALTGR) ? 4 : 0) | (num ? 8 : 0);
-    if (bare && npending > 0 && code > 0 && code < 256)
-        return compose_feed(tb, tb->syms[st][code]); /* any key goes on with the sequence, or ends it */
+    if (bare && npending > 0 && code > 0 && code < 256) {
+        const struct sequence *match = NULL;
+        pending[npending++] = tb->syms[st][code];
+        for (int i = 0; i < tb->nsequences; i++) {
+            const struct sequence *q = &tb->sequences[i];
+            if (q->n < npending || memcmp(q->keys, pending, (size_t)npending * sizeof *pending)) continue;
+            if (q->n > npending && npending < MAX_SEQUENCE) return 0;
+            if (q->n == npending) match = q;
+        }
+        npending = 0;
+        return match ? text_key(match->out, match->nout) : 0;
+    }
     /* The keysym already includes Num Lock, Shift and the layout: keypad
      * navigation is the ordinary navigation to direct programs. */
     uint32_t sym = table_sym(tb, st, code);
@@ -1177,24 +1168,6 @@ int keys_last_name(char *out, size_t size)
     return 0;
 }
 
-/* After a SYN_DROPPED: the device's keys as the kernel has them now
- * (EVIOCGKEY, which also drops the queued key events it covers), as
- * libevdev's sync_key_state takes them. A modifier held here but up there
- * is released (its release was lost: a later Esc is no Super+Esc), one down
- * there is held; nothing is typed. */
-static void resync(int device)
-{
-    unsigned long down[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
-    if (ioctl(keyboards[device], EVIOCGKEY(sizeof down), down) < 0) return;
-    struct table *tb = device_table_of(device);
-    for (int code = 1; code < 256; code++) {
-        int role = tb->modifier_role[code];
-        if (role && role != KEYS_CAPS && role != KEYS_NUM) kbd[device].modifiers[code] = (unsigned char)has(down, code);
-    }
-    if (caps_code && !has(down, caps_code)) caps_code = 0;
-    update_modifiers();
-}
-
 static int process_input_event(int fd, int device, const struct input_event *ev)
 {
     /* The queue overflowed (SYN_DROPPED): what follows up to the next
@@ -1208,7 +1181,18 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
     if (device >= 0 && dropping[device]) {
         if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
             dropping[device] = 0;
-            resync(device);
+            /* Resync held modifiers from the kernel, without typing a key. */
+            unsigned long down[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
+            if (ioctl(keyboards[device], EVIOCGKEY(sizeof down), down) >= 0) {
+                const struct table *tb = device_table_of(device);
+                for (int code = 1; code < 256; code++) {
+                    int role = tb->modifier_role[code];
+                    if (role && role != KEYS_CAPS && role != KEYS_NUM)
+                        kbd[device].modifiers[code] = (unsigned char)has(down, code);
+                }
+                if (caps_code && !has(down, caps_code)) caps_code = 0;
+                update_modifiers();
+            }
         }
         return 0;
     }
@@ -1313,11 +1297,6 @@ static void kq_push_mods(int key, int mods, uint16_t code, uint8_t repeat)
     else slot->text[0] = '\0';
 }
 
-static void kq_push(int key, uint16_t code, uint8_t repeat)
-{
-    kq_push_mods(key, mod_mask, code, repeat);
-}
-
 void keys_inject(int key, int mods, const char *utf8)
 {
     if (utf8 && utf8[0]) {
@@ -1375,7 +1354,7 @@ static void keys_drain(int fd)
             if (ev->type == EV_KEY && ev->value == 0) {
                 kq_len = keys_purge_repeats(kq, sizeof kq[0], KQ_CAP, kq_head, kq_len, ev->code);
             } else if (key != 0) {
-                kq_push(key, ev->code, ev->value == 2 ? 1 : 0);
+                kq_push_mods(key, mod_mask, ev->code, ev->value == 2);
             }
         }
         if ((size_t)n < sizeof evs) break;
@@ -1405,7 +1384,7 @@ struct transport {
  * window's K_CLOSE), and 0 when an extra fd is ready or the time has passed. */
 static int transport_poll(const struct transport *t, struct pollfd *extra, size_t nextra, int timeout_ms)
 {
-    long long deadline = base_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + timeout_ms };
     for (size_t i = 0; i < nextra; i++) extra[i].revents = 0;
     for (;;) {
         int shown = t->shown(), recolor = t->recolor && t->recolor(); /* a new picture has the colors too */
@@ -1415,12 +1394,7 @@ static int transport_poll(const struct transport *t, struct pollfd *extra, size_
         if (pointer_next()) return K_POINTER;
         int key = t->next_key();
         if (key) return key;
-        int left = -1;
-        if (timeout_ms >= 0) {
-            long long now = base_monotonic_ms();
-            left = now >= deadline ? 0 : (int)(deadline - now);
-        }
-        int r = t->wait(extra, nextra, left);
+        int r = t->wait(extra, nextra, base_deadline_left_ms(timeout_ms >= 0 ? &deadline : NULL));
         if (r < 0) t->gone();
         if (r == 0 || r == 2) return 0; /* r == 0: nothing came in the time */
     }
@@ -1493,7 +1467,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
     struct pollfd *p = size <= 64 ? stack_p : calloc(size, sizeof *p);
     if (!p) return 0;
     int result = 0;
-    long long deadline = timeout_ms > 0 ? base_monotonic_ms() + timeout_ms : 0;
+    const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + timeout_ms };
     for (size_t i = 0; i < nextra; i++) extra[i].revents = 0;
     kq_has_mods = 0;
     for (;;) {
@@ -1513,11 +1487,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         int bar_n = screen_bar_poll_prepare ? screen_bar_poll_prepare(p + n, SCREEN_BAR_POLL_MAX, &bar_ms) : 0;
         n += bar_n;
         for (size_t i = 0; i < nextra; i++) p[n + i] = extra[i];
-        int wait_ms = timeout_ms;
-        if (timeout_ms > 0) {
-            long long left = deadline - base_monotonic_ms();
-            wait_ms = left > 0 ? (int)left : 0;
-        }
+        int wait_ms = timeout_ms > 0 ? base_deadline_left_ms(&deadline) : timeout_ms;
         if (osk_ms >= 0 && (wait_ms < 0 || osk_ms < wait_ms)) wait_ms = osk_ms;
         if (bar_ms >= 0 && (wait_ms < 0 || bar_ms < wait_ms)) wait_ms = bar_ms;
         errno = 0;
@@ -1530,7 +1500,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
             if (screen_osk_tick_ms) (void)screen_osk_tick_ms();
             queued = kq_take_key(&handled);
             if (handled) { result = queued; break; }
-            if (timeout_ms == 0 || (timeout_ms > 0 && base_monotonic_ms() >= deadline)) { result = 0; break; }
+            if (timeout_ms == 0 || (timeout_ms > 0 && base_deadline_left_ms(&deadline) <= 0)) { result = 0; break; }
             continue;
         }
         if (ctl_i >= 0 && (p[ctl_i].revents & (POLLIN | POLLHUP))) {
@@ -1554,7 +1524,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         if (handled) { result = queued; break; }
         if (base_raw_pending && base_raw_pending()) { result = K_RAW_KEY; break; }
         if (pointer_next()) { result = K_POINTER; break; }
-        if (ready || (timeout_ms > 0 && base_monotonic_ms() >= deadline)) { result = 0; break; }
+        if (ready || (timeout_ms > 0 && base_deadline_left_ms(&deadline) <= 0)) { result = 0; break; }
     }
     int saved_errno = errno;
     if (p != stack_p) free(p);

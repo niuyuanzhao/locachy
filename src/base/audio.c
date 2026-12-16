@@ -111,7 +111,7 @@ struct audio_node *audio_find_node(struct audio_state *st, uint32_t id)
     return NULL;
 }
 
-struct audio_device *audio_find_device(struct audio_state *st, uint32_t id)
+static struct audio_device *audio_find_device(struct audio_state *st, uint32_t id)
 {
     if (!st) return NULL;
     for (int i = 0; i < st->ndevices; i++) if (st->devices[i].id == id) return &st->devices[i];
@@ -280,23 +280,23 @@ struct audio_pw {
 
 static int pw_global_inited, pw_active_conns;
 
-static void destroy_pw_bind(struct audio_pw_bind **bp)
-{
-    if (!bp || !*bp) return;
-    struct audio_pw_bind *b = *bp;
-    *bp = NULL;
-    if (b->has_obj_hook) { spa_hook_remove(&b->obj_listener); b->has_obj_hook = 0; }
-    if (b->has_proxy_hook) { spa_hook_remove(&b->proxy_listener); b->has_proxy_hook = 0; }
-    if (b->proxy) { struct pw_proxy *p = b->proxy; b->proxy = NULL; pw_proxy_destroy(p); }
-    free(b);
-}
-
 static void on_proxy_destroy(void *data)
 {
     struct audio_pw_bind *b = data;
     if (b->has_obj_hook) { spa_hook_remove(&b->obj_listener); b->has_obj_hook = 0; }
     if (b->has_proxy_hook) { spa_hook_remove(&b->proxy_listener); b->has_proxy_hook = 0; }
     b->proxy = NULL;
+}
+
+static void destroy_pw_bind(struct audio_pw_bind **bp)
+{
+    if (!bp || !*bp) return;
+    struct audio_pw_bind *b = *bp;
+    *bp = NULL;
+    struct pw_proxy *proxy = b->proxy;
+    on_proxy_destroy(b);
+    if (proxy) pw_proxy_destroy(proxy);
+    free(b);
 }
 
 static const struct pw_proxy_events pw_proxy_cbs = {
@@ -324,7 +324,7 @@ static void parse_props_pod(const struct spa_pod *pod, int *has_props, int *mute
                                 ? spa_pod_get_array(&prop->value, &n) : NULL;
             if (vals) {
                 int cnt = n > (uint32_t)AUDIO_MAX_CH ? AUDIO_MAX_CH : (int)n;
-                for (int i = 0; i < cnt; i++) ch_vols[i] = vals[i];
+                memcpy(ch_vols, vals, (size_t)cnt * sizeof *vals);
                 *n_channels = cnt; *has_props = 1;
             }
         }
@@ -420,18 +420,23 @@ static const struct pw_node_events pw_node_cbs = {
     .param = on_node_param,
 };
 
+static void update_device_props(struct audio_device *d, const struct spa_dict *props)
+{
+    const char *name = spa_dict_lookup(props, PW_KEY_DEVICE_NAME);
+    const char *desc = spa_dict_lookup(props, PW_KEY_DEVICE_DESCRIPTION);
+    const char *nick = spa_dict_lookup(props, PW_KEY_DEVICE_NICK);
+    if (name && name[0]) base_copy_z(d->name, sizeof d->name, name);
+    base_copy_z(d->label, sizeof d->label, (desc && desc[0]) ? desc : (nick && nick[0]) ? nick : d->name);
+    if (!d->label[0]) snprintf(d->label, sizeof d->label, "Device #%u", d->id);
+}
+
 static void on_device_info(void *data, const struct pw_device_info *info)
 {
     struct audio_pw_bind *b = data;
     struct audio_state *st = b ? b->st : NULL;
     struct audio_device *d = audio_find_device(st, b ? b->id : 0);
     if (!d || !info || !(info->change_mask & PW_DEVICE_CHANGE_MASK_PROPS) || !info->props) return;
-    const char *name = spa_dict_lookup(info->props, PW_KEY_DEVICE_NAME);
-    const char *desc = spa_dict_lookup(info->props, PW_KEY_DEVICE_DESCRIPTION);
-    const char *nick = spa_dict_lookup(info->props, PW_KEY_DEVICE_NICK);
-    if (name && name[0]) base_copy_z(d->name, sizeof d->name, name);
-    base_copy_z(d->label, sizeof d->label, (desc && desc[0]) ? desc : (nick && nick[0]) ? nick : d->name);
-    if (!d->label[0]) snprintf(d->label, sizeof d->label, "Device #%u", d->id);
+    update_device_props(d, info->props);
     st->dirty = 1;
 }
 
@@ -444,8 +449,8 @@ static void on_device_param(void *data, int seq, uint32_t id, uint32_t index, ui
     if (!d || !param || !spa_pod_is_object(param)) return;
     const struct spa_pod_object *obj = (const struct spa_pod_object *)param;
     struct spa_pod_prop *prop;
-    if (id == SPA_PARAM_EnumProfile) {
-        if (index == 0) d->nprofiles = 0;
+    if (id == SPA_PARAM_EnumProfile || id == SPA_PARAM_Profile) {
+        if (id == SPA_PARAM_EnumProfile && index == 0) d->nprofiles = 0;
         struct audio_profile p = { .index = -1 };
         const char *pname = NULL, *pdesc = NULL;
         uint32_t avail = 0;
@@ -458,15 +463,12 @@ static void on_device_param(void *data, int seq, uint32_t id, uint32_t index, ui
                 p.available = avail == SPA_PARAM_AVAILABILITY_yes ? 2 : avail == SPA_PARAM_AVAILABILITY_no ? 1 : 0;
         }
         if (p.index < 0) return;
+        if (id == SPA_PARAM_Profile) { d->active_profile = p.index; st->dirty = 1; return; }
         base_copy_z(p.name, sizeof p.name, pname ? pname : "");
         base_copy_z(p.desc, sizeof p.desc, (pdesc && pdesc[0]) ? pdesc : p.name);
         for (int i = 0; i < d->nprofiles; i++)
             if (d->profiles[i].index == p.index) { d->profiles[i] = p; st->dirty = 1; return; }
         if (d->nprofiles < AUDIO_MAX_PROFILES) { d->profiles[d->nprofiles++] = p; st->dirty = 1; }
-    } else if (id == SPA_PARAM_Profile) {
-        int32_t idx = -1;
-        SPA_POD_OBJECT_FOREACH(obj, prop) if (prop->key == SPA_PARAM_PROFILE_index) spa_pod_get_int(&prop->value, &idx);
-        if (idx >= 0) { d->active_profile = idx; st->dirty = 1; }
     } else if (id == SPA_PARAM_Route) {
         if (index == 0) d->nroutes = 0;
         struct audio_route r = { .index = -1, .device = -1, .volume = 1.0f };
@@ -500,33 +502,6 @@ static const struct pw_device_events pw_device_cbs = {
     .param = on_device_param,
 };
 
-static void parse_meta_json_name(const char *value, char *dst, size_t size)
-{
-    dst[0] = '\0';
-    if (!value || !value[0]) return;
-#ifdef CONFIG_JSONC
-    struct json_object *o = jobj_parse_strict(value, strlen(value), 4, 0);
-    if (o) {
-        base_copy_z(dst, size, jobj_str(o, "name", ""));
-        json_object_put(o);
-        return;
-    }
-#endif
-    struct spa_json it[2];
-    char k[32], v[128];
-    spa_json_init(&it[0], value, strlen(value));
-    if (spa_json_enter_object(&it[0], &it[1]) > 0) {
-        while (spa_json_get_string(&it[1], k, (int)sizeof k) > 0) {
-            if (strcmp(k, "name") == 0 && spa_json_get_string(&it[1], v, (int)sizeof v) > 0) {
-                base_copy_z(dst, size, v);
-                break;
-            }
-            const char *skip = NULL;
-            if (spa_json_next(&it[1], &skip) <= 0) break;
-        }
-    }
-}
-
 static int on_meta_property(void *data, uint32_t subject, const char *key, const char *type, const char *value)
 {
     struct audio_pw_bind *b = data;
@@ -542,16 +517,38 @@ static int on_meta_property(void *data, uint32_t subject, const char *key, const
                         strcmp(key, "default.configured.audio.sink") == 0 ? st->def_cfg_sink :
                         strcmp(key, "default.audio.source") == 0 ? st->def_audio_source :
                         strcmp(key, "default.configured.audio.source") == 0 ? st->def_cfg_source : NULL;
-            if (dst) parse_meta_json_name(value, dst, 128);
+            if (dst) {
+                dst[0] = '\0';
+                if (!value || !value[0]) goto core_done;
+#ifdef CONFIG_JSONC
+                struct json_object *o = jobj_parse_strict(value, strlen(value), 4, 0);
+                if (o) {
+                    base_copy_z(dst, sizeof st->def_audio_sink, jobj_str(o, "name", ""));
+                    json_object_put(o);
+                    goto core_done;
+                }
+#endif
+                struct spa_json it[2];
+                char k[32], v[128];
+                spa_json_init(&it[0], value, strlen(value));
+                if (spa_json_enter_object(&it[0], &it[1]) > 0) {
+                    while (spa_json_get_string(&it[1], k, (int)sizeof k) > 0) {
+                        if (strcmp(k, "name") == 0 && spa_json_get_string(&it[1], v, (int)sizeof v) > 0) {
+                            base_copy_z(dst, sizeof st->def_audio_sink, v);
+                            break;
+                        }
+                        const char *skip = NULL;
+                        if (spa_json_next(&it[1], &skip) <= 0) break;
+                    }
+                }
+            }
         }
+core_done:
         st->dirty = 1;
         return 0;
     }
-    if (!key) {
-        audio_meta_target_set(st, subject, NULL);
-        st->dirty = 1;
-    } else if (strcmp(key, "target.object") == 0 || strcmp(key, "target.node") == 0) {
-        audio_meta_target_set(st, subject, value);
+    if (!key || !strcmp(key, "target.object") || !strcmp(key, "target.node")) {
+        audio_meta_target_set(st, subject, key ? value : NULL);
         st->dirty = 1;
     }
     return 0;
@@ -609,12 +606,7 @@ static void on_registry_global(void *data, uint32_t id, uint32_t permissions,
             return;
         struct audio_device *d = &st->devices[st->ndevices++];
         *d = (struct audio_device){ .id = id, .active_profile = -1 };
-        const char *name = spa_dict_lookup(props, PW_KEY_DEVICE_NAME);
-        const char *desc = spa_dict_lookup(props, PW_KEY_DEVICE_DESCRIPTION);
-        const char *nick = spa_dict_lookup(props, PW_KEY_DEVICE_NICK);
-        base_copy_z(d->name, sizeof d->name, name ? name : "");
-        base_copy_z(d->label, sizeof d->label, (desc && desc[0]) ? desc : (nick && nick[0]) ? nick : d->name);
-        if (!d->label[0]) snprintf(d->label, sizeof d->label, "Device #%u", id);
+        update_device_props(d, props);
         d->pw = bind_pw_object(st, id, PW_TYPE_INTERFACE_Device, PW_VERSION_DEVICE, &pw_device_cbs);
         if (d->pw && d->pw->proxy) {
             uint32_t sub[3] = { SPA_PARAM_EnumProfile, SPA_PARAM_Profile, SPA_PARAM_Route };
@@ -812,10 +804,9 @@ static int pw_set_prop_impl(struct audio_state *st, uint32_t node_id, int is_mut
     int n_ch = 0;
     if (!is_mute) {
         const float *src = use_route ? route->ch_vols : n->ch_vols;
-        n_ch = use_route ? route->n_channels : n->n_channels;
-        if (n_ch > AUDIO_MAX_CH) n_ch = AUDIO_MAX_CH;
-        for (int i = 0; i < n_ch; i++) vols[i] = src[i];
-        if (n_ch > 0) audio_scale_channels(vols, n_ch, lin);
+        n_ch = base_clamp(use_route ? route->n_channels : n->n_channels, 0, AUDIO_MAX_CH);
+        memcpy(vols, src, (size_t)n_ch * sizeof *vols);
+        audio_scale_channels(vols, n_ch, lin);
     }
 
     uint8_t buf[512];
@@ -926,9 +917,12 @@ static int pw_set_profile_impl(struct audio_state *st, uint32_t dev_id, int32_t 
     return 0;
 }
 
+#endif
+
 static void pw_disconnect_impl(struct audio_state *st)
 {
     if (!st) return;
+#ifdef CONFIG_PIPEWIRE
     struct audio_pw *pw = st->pw;
     if (pw) {
         pw_stream_stop_impl(st, 0);
@@ -959,6 +953,7 @@ static void pw_disconnect_impl(struct audio_state *st)
         st->pw = NULL;
         if (pw_active_conns > 0) pw_active_conns--;
     }
+#endif
     st->nnodes = st->ndevices = st->nlinks = st->nmeta_targets = 0;
     st->connected = st->sync_done = 0;
     st->sync_seq = 0;
@@ -970,6 +965,7 @@ static void pw_disconnect_impl(struct audio_state *st)
 static int pw_connect_impl(struct audio_state *st)
 {
     if (!st) return -1;
+#ifdef CONFIG_PIPEWIRE
     pw_disconnect_impl(st);
     st->conn_err[0] = '\0';
     if (!pw_global_inited) { pw_init(NULL, NULL); pw_global_inited = 1; }
@@ -987,28 +983,19 @@ static int pw_connect_impl(struct audio_state *st)
     if (!pw) { base_copy_z(st->conn_err, sizeof st->conn_err, strerror(errno)); return -1; }
     st->pw = pw;
     pw_active_conns++;
-    if (!(pw->loop = pw_loop_new(NULL))) {
-        base_copy_z(st->conn_err, sizeof st->conn_err, strerror(errno));
-        pw_disconnect_impl(st);
-        return -1;
-    }
+    const char *error;
+    if (!(pw->loop = pw_loop_new(NULL))) goto system_error;
     pw_loop_enter(pw->loop);
     pw->loop_entered = 1;
-    if (!(pw->ctx = pw_context_new(pw->loop, NULL, 0))) {
-        base_copy_z(st->conn_err, sizeof st->conn_err, strerror(errno));
-        pw_disconnect_impl(st);
-        return -1;
-    }
+    if (!(pw->ctx = pw_context_new(pw->loop, NULL, 0))) goto system_error;
     if (!(pw->core = pw_context_connect(pw->ctx, NULL, 0))) {
-        base_copy_z(st->conn_err, sizeof st->conn_err, errno ? strerror(errno) : _("Audio service is not running"));
-        pw_disconnect_impl(st);
-        return -1;
+        error = errno ? strerror(errno) : _("Audio service is not running");
+        goto fail;
     }
     pw_core_add_listener(pw->core, &pw->core_listener, &pw_core_cbs, st);
     if (!(pw->registry = pw_core_get_registry(pw->core, PW_VERSION_REGISTRY, 0))) {
-        base_copy_z(st->conn_err, sizeof st->conn_err, _("Cannot bind PipeWire registry"));
-        pw_disconnect_impl(st);
-        return -1;
+        error = _("Cannot bind PipeWire registry");
+        goto fail;
     }
     pw_registry_add_listener(pw->registry, &pw->reg_listener, &pw_reg_cbs, st);
     st->sync_done = 0;
@@ -1016,8 +1003,20 @@ static int pw_connect_impl(struct audio_state *st)
     st->connected = st->dirty = 1;
     pw_loop_iterate(pw->loop, 0);
     return 0;
+
+system_error:
+    error = strerror(errno);
+fail:
+    base_copy_z(st->conn_err, sizeof st->conn_err, error);
+    pw_disconnect_impl(st);
+#else
+    st->connected = 0;
+    base_copy_z(st->conn_err, sizeof st->conn_err, _("PipeWire support is not built"));
+#endif
+    return -1;
 }
 
+#ifdef CONFIG_PIPEWIRE
 static int pw_poll_fd_impl(const struct audio_state *st)
 {
     if (!st || !st->pw || !st->pw->loop || st->pw->disconnected) return -1;
@@ -1038,9 +1037,12 @@ static int pw_iterate_impl(struct audio_state *st)
     return 0;
 }
 
+#endif
+
 static const struct audio_ops default_pw_ops = {
     .connect = pw_connect_impl,
     .disconnect = pw_disconnect_impl,
+#ifdef CONFIG_PIPEWIRE
     .poll_fd = pw_poll_fd_impl,
     .iterate = pw_iterate_impl,
     .set_prop = pw_set_prop_impl,
@@ -1049,36 +1051,8 @@ static const struct audio_ops default_pw_ops = {
     .set_profile = pw_set_profile_impl,
     .stream_start = pw_stream_start_impl,
     .stream_stop = pw_stream_stop_impl,
-};
-
-#else
-
-static int nop_connect(struct audio_state *st)
-{
-    if (st) {
-        st->connected = 0;
-        base_copy_z(st->conn_err, sizeof st->conn_err, _("PipeWire support is not built"));
-    }
-    return -1;
-}
-
-static void nop_disconnect(struct audio_state *st)
-{
-    if (!st) return;
-    st->nnodes = st->ndevices = st->nlinks = st->nmeta_targets = 0;
-    st->connected = st->sync_done = 0;
-    st->sync_seq = 0;
-    st->mon_peak = 0.0f;
-    st->def_audio_sink[0] = st->def_cfg_sink[0] = '\0';
-    st->def_audio_source[0] = st->def_cfg_source[0] = '\0';
-}
-
-static const struct audio_ops default_pw_ops = {
-    .connect = nop_connect,
-    .disconnect = nop_disconnect,
-};
-
 #endif
+};
 
 static const struct audio_ops *active_ops(const struct audio_state *st)
 {
@@ -1263,17 +1237,12 @@ int audio_test_end(struct audio_state *st)
 int audio_test_tick(struct audio_state *st, int64_t now_ms)
 {
     if (!st) return 0;
-    if (st->test_done_pending) {
-        (void)audio_test_end(st);
-        return 1;
+    if (!st->test_done_pending) {
+        if (st->test.stage == AUDIO_TEST_IDLE || st->test.frames_done != 0 ||
+            st->test_started_ms <= 0 || now_ms - st->test_started_ms < 3000) return 0;
+        base_copy_z(st->test_err, sizeof st->test_err, _("output stream did not connect in time"));
     }
-    if (st->test.stage != AUDIO_TEST_IDLE && st->test.frames_done == 0 &&
-        st->test_started_ms > 0 && now_ms - st->test_started_ms >= 3000) {
-        snprintf(st->test_err, sizeof st->test_err, "%s", _("output stream did not connect in time"));
-        (void)audio_test_end(st);
-        return 1;
-    }
-    return 0;
+    return audio_test_end(st);
 }
 
 int audio_test_stream_active(const struct audio_state *st)
@@ -1309,10 +1278,7 @@ int audio_event_sound(const char *event_id, const char *sink_name)
 #ifdef CONFIG_CANBERRA
     if (!event_id || !event_id[0]) return -1;
     if (!event_ctx) {
-        if (ca_context_create(&event_ctx) != CA_SUCCESS) {
-            event_ctx = NULL;
-            return -1;
-        }
+        if (ca_context_create(&event_ctx) != CA_SUCCESS) { event_ctx = NULL; return -1; }
         if (ca_context_set_driver(event_ctx, "pulse") != CA_SUCCESS ||
             ca_context_change_props(event_ctx, CA_PROP_APPLICATION_NAME, "LOCachy", NULL) != CA_SUCCESS) {
             ca_context_destroy(event_ctx);

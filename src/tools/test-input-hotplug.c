@@ -30,6 +30,8 @@
 
 static int input_open(const char *, int, ...);
 static int input_ioctl(int, unsigned long, ...);
+static int input_event_each(int (*fn)(const char *, void *), void *arg);
+#define base_input_event_each input_event_each
 #define open input_open
 #define ioctl input_ioctl
 #define main init_main
@@ -41,11 +43,24 @@ static int input_ioctl(int, unsigned long, ...);
 #include "../base/control-io.c" /* its descriptor (ctl), which this test sets */
 #undef open
 #undef ioctl
+#undef base_input_event_each
 
 #define NINPUT 4
 /* button: a device with only that key (a vendor's launch key) */
 static struct fixture { int read, write, present, mouse, button; } input[NINPUT];
 static int owner[1024]; /* fd -> fixture index + 1 */
+
+static int input_event_each(int (*fn)(const char *, void *), void *arg)
+{
+    for (int i = 0; i < NINPUT; i++) {
+        if (!input[i].present) continue;
+        char path[32];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int rc = fn(path, arg);
+        if (rc) return rc;
+    }
+    return 0;
+}
 
 static int input_open(const char *path, int flags, ...)
 {

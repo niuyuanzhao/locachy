@@ -169,9 +169,11 @@ static void portal_call(GDBusConnection *conn, const gchar *sender, const gchar 
         if (refused) {
             portal_docs -= (unsigned)n;
             fprintf(portal_log, "refused %zu\n", (size_t)n);
+            fflush(portal_log);
             g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.portal.Error.NotAllowed", "refused");
         } else {
             fputs(lines->str, portal_log);
+            fflush(portal_log);
             g_ptr_array_add(ids, NULL);
             GVariantBuilder extra;
             g_variant_builder_init(&extra, G_VARIANT_TYPE_VARDICT);
@@ -187,6 +189,7 @@ static void portal_call(GDBusConnection *conn, const gchar *sender, const gchar 
         g_variant_get(params, "(&s&s^a&s)", &id, &app, &perms);
         gchar *joined = g_strjoinv(",", (gchar **)perms);
         fprintf(portal_log, "%s %s %s %s\n", method[0] == 'G' ? "grant" : "revoke", id, app, joined);
+        fflush(portal_log);
         g_free(joined);
         g_free(perms);
         g_dbus_method_invocation_return_value(inv, NULL);
@@ -194,9 +197,9 @@ static void portal_call(GDBusConnection *conn, const gchar *sender, const gchar 
         const gchar *id;
         g_variant_get(params, "(&s)", &id);
         fprintf(portal_log, "delete %s\n", id);
+        fflush(portal_log);
         g_dbus_method_invocation_return_value(inv, NULL);
     }
-    fflush(portal_log);
 }
 
 static void portal_acquired(GDBusConnection *conn, const gchar *name, gpointer data)

@@ -123,27 +123,13 @@ static int link_each(struct nlmsghdr *h, void *context)
     info->type = ifi->ifi_type;
     for (struct rtattr *a = IFLA_RTA(ifi); length > 0 && RTA_OK(a, length); a = RTA_NEXT(a, length)) {
         size_t size = RTA_PAYLOAD(a);
-        switch (a->rta_type) {
-        case IFLA_IFNAME:
-            if (size > 0 && size <= IFNAMSIZ) {
-                memcpy(info->name, RTA_DATA(a), size);
-                info->name[IFNAMSIZ - 1] = 0;
-            }
-            break;
-        case IFLA_ADDRESS:
-            if (size <= HWADDR_MAX) {
-                memcpy(info->address, RTA_DATA(a), size);
-                info->address_len = (int)size;
-            }
-            break;
-        case IFLA_PERM_ADDRESS:
-            if (size <= HWADDR_MAX) {
-                memcpy(info->perm, RTA_DATA(a), size);
-                info->perm_len = (int)size;
-            }
-            break;
-        default:
-            break;
+        if (a->rta_type == IFLA_IFNAME && size > 0 && size <= IFNAMSIZ) {
+            memcpy(info->name, RTA_DATA(a), size);
+            info->name[IFNAMSIZ - 1] = 0;
+        } else if ((a->rta_type == IFLA_ADDRESS || a->rta_type == IFLA_PERM_ADDRESS) && size <= HWADDR_MAX) {
+            int permanent = a->rta_type == IFLA_PERM_ADDRESS;
+            memcpy(permanent ? info->perm : info->address, RTA_DATA(a), size);
+            *(permanent ? &info->perm_len : &info->address_len) = (int)size;
         }
     }
     return 0;
@@ -159,26 +145,19 @@ static void link_req_init(struct request *r, unsigned short type, unsigned short
     r->link.ifi_index = ifindex;
 }
 
-int nl_link_get(int nl, int ifindex, struct link_info *info)
-{
-    struct request r;
-    struct link_list list = { info, 0, 1 };
-    link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST, ifindex);
-    memset(info, 0, sizeof *info);
-    int e = nl_exchange(nl, &r, 0, link_each, &list);
-    if (e < 0) {
-        errno = -e;
-        return -1;
-    }
-    return info->ifindex == ifindex ? 0 : -1;
-}
-
-int nl_link_list(int nl, struct link_info *links, int max)
+/* ifindex 0 dumps the namespace, otherwise request one link. */
+int nl_links(int nl, int ifindex, struct link_info *links, int max)
 {
     struct request r;
     struct link_list list = { links, 0, max };
-    link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 0);
-    return nl_exchange(nl, &r, 1, link_each, &list) < 0 ? -1 : list.count;
+    int dump = ifindex == 0;
+    link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST | (dump ? NLM_F_DUMP : 0), ifindex);
+    int e = nl_exchange(nl, &r, dump, link_each, &list);
+    if (e < 0 || (!dump && (!list.count || links[0].ifindex != ifindex))) {
+        errno = e < 0 ? -e : ENODEV;
+        return -1;
+    }
+    return list.count;
 }
 
 int nl_link_move(int nl, int ifindex, int netns_fd, const char *pattern)
@@ -268,10 +247,7 @@ int nl_default_route(int nl)
     return found;
 }
 
-enum { EVENT_LINK = 1, EVENT_ADDRESS = 2, EVENT_CARRIER_LOST = 4 };
-
-/* Separate monitor socket; -1 asks the caller to recheck the kernel snapshot. */
-static int drain_events(int nl, int ifindex, unsigned mask)
+int nl_drain_events(int nl, int ifindex, unsigned mask)
 {
     unsigned events = 0, up = IFF_UP | IFF_LOWER_UP;
     for (;;) {
@@ -286,15 +262,15 @@ static int drain_events(int nl, int ifindex, unsigned mask)
                 const struct ifinfomsg *i = NLMSG_DATA(h);
                 if (h->nlmsg_len < NLMSG_LENGTH(sizeof *i)) return -1;
                 if (ifindex && i->ifi_index != ifindex) break;
-                events |= EVENT_LINK;
-                if (h->nlmsg_type == RTM_DELLINK || (i->ifi_flags & up) != up) events |= EVENT_CARRIER_LOST;
+                events |= NL_EV_LINK;
+                if (h->nlmsg_type == RTM_DELLINK || (i->ifi_flags & up) != up) events |= NL_EV_CARRIER_LOST;
                 break;
             }
             case RTM_NEWADDR: case RTM_DELADDR: {
                 const struct ifaddrmsg *a = NLMSG_DATA(h);
-                if (!(mask & EVENT_ADDRESS)) break;
+                if (!(mask & NL_EV_ADDRESS)) break;
                 if (h->nlmsg_len < NLMSG_LENGTH(sizeof *a)) return -1;
-                if ((int)a->ifa_index == ifindex) events |= EVENT_ADDRESS;
+                if ((int)a->ifa_index == ifindex) events |= NL_EV_ADDRESS;
                 break;
             }
             case NLMSG_OVERRUN: case NLMSG_ERROR: return -1;
@@ -304,22 +280,11 @@ static int drain_events(int nl, int ifindex, unsigned mask)
     }
 }
 
-int nl_carrier_event(int nl, int ifindex) { return drain_events(nl, ifindex, EVENT_CARRIER_LOST); }
-int nl_prepare_event(int nl, int ifindex) { return drain_events(nl, ifindex, EVENT_LINK | EVENT_ADDRESS); }
-int nl_link_event(int nl) { return drain_events(nl, 0, EVENT_LINK); }
-
 int valid_ifname(const char *name)
 {
     size_t n = strlen(name);
-    if (n == 0 || n >= IFNAMSIZ || !strcmp(name, ".") || !strcmp(name, "..")) return 0;
-    for (size_t i = 0; i < n; i++) {
-        char c = name[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
-              c == '_' || c == '-')) {
-            return 0;
-        }
-    }
-    return 1;
+    return n > 0 && n < IFNAMSIZ && strcmp(name, ".") && strcmp(name, "..") &&
+           strspn(name, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-") == n;
 }
 
 /* The driver bound to the interface's parent device. Virtual devices have
@@ -359,20 +324,16 @@ int sysfs_driver(const char *name, char *driver, size_t size)
 
 int sysfs_carrier(const char *name)
 {
-    char path[PATH_MAX], value[16];
-    if (!valid_ifname(name)) return 0;
-    snprintf(path, sizeof path, "/sys/class/net/%s/carrier", name);
-    return base_read_line(path, value, sizeof value) >= 0 && !strcmp(value, "1");
+    char value[16];
+    return valid_ifname(name) && base_read_attr("/sys/class/net", name, "carrier", value, sizeof value) == 0 &&
+           !strcmp(value, "1");
 }
 
 int sysfs_ifindex(const char *name)
 {
-    char path[PATH_MAX];
-    long long v = 0;
-    if (!valid_ifname(name)) return -1;
-    snprintf(path, sizeof path, "/sys/class/net/%s/ifindex", name);
-    if (base_read_ll(path, &v) < 0 || v <= 0 || v > INT_MAX) return -1;
-    return (int)v;
+    long long v;
+    return valid_ifname(name) && base_read_attr_ll("/sys/class/net", name, "ifindex", &v) == 0 &&
+           v > 0 && v <= INT_MAX ? (int)v : -1;
 }
 
 int format_hwaddr(const struct link_info *info, char *out, size_t size)
@@ -396,18 +357,11 @@ int identity_of(int nl, const char *name, int ifindex, struct identity *id)
     struct link_info info;
     char path[PATH_MAX], real[PATH_MAX];
     memset(id, 0, sizeof *id);
-    if (!valid_ifname(name) || nl_link_get(nl, ifindex, &info) < 0 || strcmp(info.name, name) != 0) return -1;
+    if (ifindex <= 0 || !valid_ifname(name) || nl_links(nl, ifindex, &info, 1) != 1 || strcmp(info.name, name)) return -1;
     if (format_hwaddr(&info, id->address, sizeof id->address) < 0) return -1;
     snprintf(path, sizeof path, "/sys/class/net/%s/device", name);
     if (!realpath(path, real)) strcpy(id->device, "-");
     else if (strlen(real) < sizeof id->device) strcpy(id->device, real);
     else return -1;
     return 0;
-}
-
-int identity_equal(const struct identity *a, const struct identity *b)
-{
-    /* Match by hardware address: a Thunderbolt/USB4 interface can return at a
-     * different sysfs parent path after replugging through another port or dock. */
-    return a->address[0] && !strcmp(a->address, b->address);
 }

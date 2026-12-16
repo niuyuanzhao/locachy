@@ -71,14 +71,6 @@ int magick_start(void)
     return state > 0;
 }
 
-static void wand_why(MagickWand *wand, char *why, size_t size)
-{
-    ExceptionType severity;
-    char *d = MagickGetException(wand, &severity);
-    if (d && *d) snprintf(why, size, "%s", d);
-    MagickRelinquishMemory(d);
-}
-
 unsigned char *magick_rgba(const void *data, size_t n, const char *coder, uint64_t max_pixels, int *w, int *h,
                            char *why, size_t why_size)
 {
@@ -97,11 +89,7 @@ unsigned char *magick_rgba(const void *data, size_t n, const char *coder, uint64
      * whichever coder claims them; [0]: the first image, as kimgio shows,
      * but of an XCF all its layers. */
     snprintf(name, sizeof name, xcf ? "%s:image" : "%s:image[0]", coder);
-    if (!MagickSetFilename(wand, name) || !MagickReadImageBlob(wand, data, n)) {
-        wand_why(wand, why, why_size);
-        DestroyMagickWand(wand);
-        return NULL;
-    }
+    if (!MagickSetFilename(wand, name) || !MagickReadImageBlob(wand, data, n)) goto magick_error;
     MagickSetFirstIterator(wand);
     if (xcf) {
         /* kimgio shows an XCF's visible layers made one, each at its offset
@@ -112,41 +100,47 @@ unsigned char *magick_rgba(const void *data, size_t n, const char *coder, uint64
         MagickSetImageBackgroundColor(wand, none);
         DestroyPixelWand(none);
         MagickWand *flat = MagickMergeImageLayers(wand, FlattenLayer);
-        if (!flat) wand_why(wand, why, why_size);
+        if (!flat) goto magick_error;
         DestroyMagickWand(wand);
-        if (!flat) return NULL;
         wand = flat;
     }
     size_t iw = MagickGetImageWidth(wand), ih = MagickGetImageHeight(wand);
     if (!iw || !ih || (uint64_t)iw * ih > max_pixels) {
         snprintf(why, why_size, "too large or no pixels");
-        DestroyMagickWand(wand);
-        return NULL;
+        goto done;
     }
     /* OpenEXR's values are linear light, which ImageMagick's reader leaves
      * called sRGB (kimgio calls them linear sRGB); Radiance's were multiplied
      * by their EXPOSURE, which kimgio divides out. */
-    MagickBooleanType ok = MagickTrue;
     if (!strcmp(coder, "EXR")) {
-        ok = MagickSetImageColorspace(wand, MagickGetImageColorspace(wand) == GRAYColorspace ? LinearGRAYColorspace : RGBColorspace);
+        ColorspaceType linear = MagickGetImageColorspace(wand) == GRAYColorspace ? LinearGRAYColorspace : RGBColorspace;
+        if (!MagickSetImageColorspace(wand, linear)) goto magick_error;
     } else if (!strcmp(coder, "HDR")) {
         char *e = MagickGetImageProperty(wand, "hdr:exposure");
         double exposure = e ? strtod(e, NULL) : 0;
         MagickRelinquishMemory(e);
-        if (exposure > 0) ok = MagickEvaluateImage(wand, DivideEvaluateOperator, exposure);
+        if (exposure > 0 && !MagickEvaluateImage(wand, DivideEvaluateOperator, exposure)) goto magick_error;
     }
     /* Then sRGB, as Okular converts what kimgio reads to it. */
-    if (ok) ok = MagickTransformImageColorspace(wand, sRGBColorspace);
-    if (ok && !(px = malloc(iw * ih * 4))) {
+    if (!MagickTransformImageColorspace(wand, sRGBColorspace)) goto magick_error;
+    if (!(px = malloc(iw * ih * 4))) {
         snprintf(why, why_size, "out of memory");
-    } else if (!ok || !MagickExportImagePixels(wand, 0, 0, iw, ih, "RGBA", CharPixel, px)) {
-        wand_why(wand, why, why_size);
+        goto done;
+    }
+    if (!MagickExportImagePixels(wand, 0, 0, iw, ih, "RGBA", CharPixel, px)) goto magick_error;
+    *w = (int)iw;
+    *h = (int)ih;
+    goto done;
+
+magick_error: {
+        ExceptionType severity;
+        char *d = MagickGetException(wand, &severity);
+        if (d && *d) snprintf(why, why_size, "%s", d);
+        MagickRelinquishMemory(d);
         free(px);
         px = NULL;
-    } else {
-        *w = (int)iw;
-        *h = (int)ih;
     }
+done:
     DestroyMagickWand(wand);
     return px;
 }

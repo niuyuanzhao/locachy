@@ -65,6 +65,8 @@ static int fixture_open(const char *, int, ...);
 static int fixture_ioctl(int, unsigned long, ...);
 static ssize_t fixture_write(int, const void *, size_t);
 static int fixture_fstat(int, struct stat *);
+static int fixture_event_each(int (*fn)(const char *, void *), void *arg);
+#define base_input_event_each fixture_event_each
 #define open fixture_open
 #define fstat fixture_fstat
 #define ioctl fixture_ioctl
@@ -80,6 +82,7 @@ static int fixture_fstat(int, struct stat *);
 #undef ioctl
 #undef write
 #undef fstat
+#undef base_input_event_each
 
 #define NDEV 3
 #define NOPEN 128
@@ -115,6 +118,18 @@ static int fixture_fstat(int fd, struct stat *st)
     st->st_mode = S_IFCHR | 0600;
     st->st_ino = 1000 + (ino_t)fx->open[k].device;
     st->st_rdev = makedev(13, 64 + fx->open[k].device);
+    return 0;
+}
+
+static int fixture_event_each(int (*fn)(const char *, void *), void *arg)
+{
+    for (int i = 0; i < NDEV; i++) {
+        if (!fx->present[i]) continue;
+        char path[32];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int rc = fn(path, arg);
+        if (rc) return rc;
+    }
     return 0;
 }
 

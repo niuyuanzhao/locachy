@@ -122,7 +122,7 @@ static void docs_children(struct docrow *rows, int *n, int max, struct docchild 
             struct docrow *r = &rows[(*n)++];
             r->doc = c->doc;
             r->path = c->path ? strdup(c->path) : NULL;
-            snprintf(r->name, sizeof r->name, "%s", c->name);
+            base_copy_z(r->name, sizeof r->name, c->name);
             r->depth = depth;
             r->order = c->order;
         }
@@ -173,11 +173,11 @@ static int docs_build(struct docrow *rows, int max, int all, struct doc *reveal)
     for (int i = 0; roots && i < ndocs; i++) {
         if (!docs[i]->path[0]) continue;
         char dir[PATH_MAX], other[PATH_MAX];
-        doc_dir(docs[i], dir, sizeof dir);
+        if (base_path_parent(docs[i]->path, dir, sizeof dir) < 0) continue;
         int held = 0;
         for (int k = 0; k < ndocs && !held; k++) {
             if (k == i || !docs[k]->path[0]) continue;
-            doc_dir(docs[k], other, sizeof other);
+            if (base_path_parent(docs[k]->path, other, sizeof other) < 0) continue;
             held = strcmp(other, dir) != 0 && base_path_has_prefix(dir, other);
         }
         for (int k = 0; k < nroots && !held; k++) held = strcmp(roots[k], dir) == 0;
@@ -206,7 +206,7 @@ static int docs_build(struct docrow *rows, int max, int all, struct doc *reveal)
         int order = ndocs;
         for (int k = 0; k < ndocs; k++)
             if (docs[k]->path[0] && base_path_has_prefix(docs[k]->path, roots[i]) && k < order) order = k;
-        top[nt++] = (struct docchild){ NULL, roots[i], strcmp(roots[i], "/") == 0 ? "/" : last_part(roots[i]), order };
+        top[nt++] = (struct docchild){ NULL, roots[i], last_part(roots[i]), order };
     }
     char dname[ndocs ? ndocs : 1][256];
     for (int i = 0; top && i < ndocs; i++) {
@@ -280,7 +280,7 @@ static uint32_t docs_shade(struct doc *d, uint32_t base)
         if (n_lv > 1) qsort(lv_sorted, (size_t)n_lv, sizeof *lv_sorted, long_desc_cmp);
         if (n_ed > 1) qsort(ed_sorted, (size_t)n_ed, sizeof *ed_sorted, long_desc_cmp);
         int hc = MIN(n_lv, HISTORY), ec = MIN(n_ed, HISTORY);
-        uint32_t vshade = colour_mix(base, 0x9B59B6, 77), eshade = colour_mix(base, focus, 77);
+        uint32_t vshade = theme_mix(base, 0x9B59B6, 77), eshade = theme_mix(base, focus, 77);
         for (int i = 0; i < ndocs; i++) {
             docs_shade_cache.shades[i].doc = docs[i];
             long vals[2] = { lv_all[i], ui_of(docs[i])->edited };
@@ -302,16 +302,10 @@ static uint32_t docs_shade(struct doc *d, uint32_t base)
             if (edit > 0) {
                 int v = hc - view, e = ec - edit + 1;
                 e = e * e;
-                int nn = MAX(v + e, 1);
-                uint32_t mixed = 0;
-                for (int shift = 0; shift <= 16; shift += 8) {
-                    int sc = (int)(shade >> shift & 0xFF), ecc = (int)(eshade >> shift & 0xFF);
-                    mixed |= (uint32_t)((sc * v + ecc * e) / nn) << shift;
-                }
-                shade = mixed;
+                shade = theme_mix(shade, eshade, e * 255 / MAX(v + e, 1));
             }
             double t = hc ? (double)(hc - view + 1) / hc : 1;
-            docs_shade_cache.shades[i].color = colour_mix(base, shade, t >= 1 ? 255 : (int)(t * 255));
+            docs_shade_cache.shades[i].color = theme_mix(base, shade, t >= 1 ? 255 : (int)(t * 255));
         }
         free(lv_all);
         docs_shade_cache.valid = 1;
@@ -345,7 +339,7 @@ static void docs_draw_row(int i, struct ui_rect area, int selected, void *arg)
     char line[400];
     snprintf(line, sizeof line, "%*s%s%s", 1 + 2 * r->depth, "", mark, r->name);
     screen_fill(area.col, area.row, area.cols, 1, bg);
-    put_text(area.col, area.row, area.col + area.cols, line, on ? C_ON_FOCUS(0xFFFFFF) : !r->doc ? C_LINK : C_WTEXT, bg);
+    ui_put_fit(area.col, area.row, line, area.cols, 0, on ? C_ON_FOCUS(0xFFFFFF) : !r->doc ? C_LINK : C_WTEXT, bg);
 }
 
 static void docs_draw(void)
@@ -383,7 +377,7 @@ static void docs_draw(void)
         const char *btn = _(docs_toolbar[i].label);
         int n = ui_cells(btn);
         if (x + n > SIDE_W - 1) break;
-        put_text(x, 3, SIDE_W, btn, C_LINK, C_WINDOW);
+        ui_put_fit(x, 3, btn, SIDE_W - x, 0, C_LINK, C_WINDOW);
         ui_hit(x, 3, n, 1, HIT_DOCBAR + i);
         x += n + 1;
     }
@@ -426,26 +420,6 @@ static void docs_step(int dir)
     if (count) docs_activate(order[at < 0 ? 0 : (at + dir + count) % count]);
 }
 
-/* The documents under a folder row. */
-static int docs_under(const struct docrow *r, struct doc **out)
-{
-    int n = 0;
-    for (int i = 0; i < ndocs; i++)
-        if (r->doc ? docs[i] == r->doc : (docs[i]->path[0] && base_path_has_prefix(docs[i]->path, r->path)))
-            out[n++] = docs[i];
-    return n;
-}
-
-static void docs_close_list(struct doc **list, int n)
-{
-    for (int i = 0; i < n; i++) {
-        int there = 0;
-        for (int k = 0; k < ndocs; k++) there |= docs[k] == list[i];
-        if (there && !close_doc(list[i])) break;
-    }
-    follow_project();
-}
-
 enum { DOCS_OPEN, DOCS_COPY, DOCS_RELOAD, DOCS_CLOSE, DOCS_CLOSE_OTHER, DOCS_EXPAND, DOCS_COLLAPSE, DOCS_TREE,
        DOCS_LIST, DOCS_BY_NAME, DOCS_BY_PATH, DOCS_BY_OPENING };
 
@@ -471,32 +445,39 @@ static int docs_command(int id, void *arg)
     struct docrow *r = row >= 0 && row < ndocs_rows ? &docs_rows[row] : NULL;
     if (id >= DOCS_BY_NAME) { docs_sort = id - DOCS_BY_NAME; return 1; }
     if (id >= DOCS_TREE) { docs_list_mode = id - DOCS_TREE; return 1; }
-    struct doc *list[ndocs ? ndocs : 1];
-    int count;
+    if (id == DOCS_RELOAD || id == DOCS_CLOSE || id == DOCS_CLOSE_OTHER) {
+        const struct docrow *parent = r;
+        if (id == DOCS_CLOSE_OTHER) {
+            parent = NULL;
+            for (int i = row - 1; i >= 0; i--) if (!docs_rows[i].doc && docs_rows[i].depth < r->depth) {
+                parent = &docs_rows[i];
+                break;
+            }
+        }
+        struct doc *list[ndocs ? ndocs : 1];
+        int count = 0;
+        for (int i = 0; i < ndocs; i++) {
+            struct doc *d = docs[i];
+            if (id == DOCS_CLOSE_OTHER && d == r->doc) continue;
+            if (!parent || (parent->doc ? d == parent->doc : base_path_has_prefix(d->path, parent->path)))
+                list[count++] = d;
+        }
+        for (int i = 0; i < count; i++) {
+            struct doc *d = list[i];
+            if (id == DOCS_RELOAD) {
+                if (d->path[0] && (!doc_modified(d) || query_close(d))) reload(d);
+            } else {
+                int live = 0;
+                for (int j = 0; j < ndocs; j++) live |= docs[j] == d;
+                if (live && !close_doc(d)) break;
+            }
+        }
+        if (id != DOCS_RELOAD) follow_project();
+        return 1;
+    }
     switch (id) {
     case DOCS_OPEN: editor_dispatch(EA_OPEN, active, 0); break;
     case DOCS_COPY: clipboard_set(0, r->doc->path, strlen(r->doc->path)); break;
-    case DOCS_RELOAD:
-        count = docs_under(r, list);
-        for (int i = 0; i < count; i++)
-            if (list[i]->path[0] && (!doc_modified(list[i]) || query_close(list[i]))) reload(list[i]);
-        break;
-    case DOCS_CLOSE:
-        count = docs_under(r, list);
-        docs_close_list(list, count);
-        break;
-    case DOCS_CLOSE_OTHER: {
-        /* The other documents of its folder (slotDocumentCloseOther). */
-        struct docrow parent = { 0 };
-        for (int i = row - 1; i >= 0 && !parent.path; i--)
-            if (!docs_rows[i].doc && docs_rows[i].depth < r->depth) parent = docs_rows[i];
-        count = 0;
-        for (int i = 0; i < ndocs; i++)
-            if (docs[i] != r->doc && (!parent.path || (docs[i]->path[0] && base_path_has_prefix(docs[i]->path, parent.path))))
-                list[count++] = docs[i];
-        docs_close_list(list, count);
-        break;
-    }
     case DOCS_EXPAND:
     case DOCS_COLLAPSE:
         for (int i = row; i < ndocs_rows && (i == row || docs_rows[i].depth > r->depth); i++)
@@ -574,7 +555,7 @@ static void switcher_list(void)
     free(doc_switcher.list);
     doc_switcher.list = malloc((size_t)(ndocs ? ndocs : 1) * sizeof *doc_switcher.list);
     doc_switcher.n = doc_switcher.list ? ndocs : 0;
-    for (int i = 0; i < doc_switcher.n; i++) doc_switcher.list[i] = docs[i];
+    if (doc_switcher.n) memcpy(doc_switcher.list, docs, (size_t)doc_switcher.n * sizeof *docs);
     if (doc_switcher.n > 1) qsort(doc_switcher.list, (size_t)doc_switcher.n, sizeof *doc_switcher.list, sw_by_use);
 }
 
@@ -666,8 +647,8 @@ static void switcher_row(int i, struct ui_rect r, int selected, void *arg)
     switcher_texts(i, doc_switcher.prefix, name, sizeof name, path, sizeof path);
     screen_fill(r.col, r.row, r.cols, 1, bg);
     int pw = doc_switcher.path_cols, pc = ui_cells(path);
-    put_text(r.col + 1 + MAX(pw - pc, 0), r.row, r.col + 1 + pw, path, selected ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg);
-    put_text(r.col + 2 + pw, r.row, r.col + r.cols - 1, name, selected ? C_ON_FOCUS(0xFFFFFF) : C_WTEXT, bg);
+    ui_put_fit(r.col + 1 + MAX(pw - pc, 0), r.row, path, MIN(pw, pc), 0, selected ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg);
+    ui_put_fit(r.col + 2 + pw, r.row, name, r.cols - pw - 3, 0, selected ? C_ON_FOCUS(0xFFFFFF) : C_WTEXT, bg);
 }
 
 static struct ui_list switcher_rows(void)

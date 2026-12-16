@@ -21,6 +21,8 @@
 static int fixture_open(const char *, int, ...);
 static int fixture_ioctl(int, unsigned long, ...);
 static ssize_t fixture_write(int, const void *, size_t);
+static int fixture_event_each(int (*fn)(const char *, void *), void *arg);
+#define base_input_event_each fixture_event_each
 #define open fixture_open
 #define ioctl fixture_ioctl
 #define write fixture_write
@@ -35,6 +37,7 @@ static char sysfs_input[256], keyboards_conf[256], keymap_tables[256];
 #undef open
 #undef ioctl
 #undef write
+#undef base_input_event_each
 
 static int queues[3][2], present[3], owner[1024], mode[1024];
 /* Device 0's LEDs, as the input core keeps them (dev->led); the others have none. */
@@ -110,6 +113,18 @@ int conf_transaction(const char *path, conf_transform transform, void *arg)
 void say(const char *fmt, ...) { (void)fmt; }
 void ime_caps_key(int pressed, int locked) { (void)pressed; (void)locked; }
 void ime_set_caps(int locked) { ime_caps = locked; }
+
+static int fixture_event_each(int (*fn)(const char *, void *), void *arg)
+{
+    for (int i = 0; i < 3; i++) {
+        if (!present[i]) continue;
+        char path[32];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int rc = fn(path, arg);
+        if (rc) return rc;
+    }
+    return 0;
+}
 
 static int fixture_open(const char *path, int flags, ...)
 {

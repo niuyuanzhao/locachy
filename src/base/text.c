@@ -193,6 +193,17 @@ int base_clamp(int v, int lo, int hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
+uint32_t theme_mix(uint32_t a, uint32_t b, int amount255)
+{
+    unsigned amount = (unsigned)base_clamp(amount255, 0, 255);
+    uint32_t rgb = 0;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        unsigned from = (a >> shift) & 255, to = (b >> shift) & 255;
+        rgb |= ((from * (255 - amount) + to * amount + 127) / 255) << shift;
+    }
+    return rgb;
+}
+
 int base_percent_path_encode(const char *src, char *out, size_t cap)
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -229,5 +240,40 @@ int base_percent_path_decode(const char *src, char *out, size_t cap)
         out[n++] = (char)c;
     }
     out[n] = '\0';
+    return 0;
+}
+
+void *base_named_slot(void *items, int *count, int max, size_t stride,
+                      size_t name_off, size_t name_sz, const char *name, int create, int *created)
+{
+    if (created) *created = 0;
+    if (!items || !count || *count < 0 || *count > max || !name ||
+        name_off > stride || name_sz > stride - name_off || !name_sz ||
+        (size_t)max > SIZE_MAX / stride || strlen(name) >= name_sz) return NULL;
+    char *item = items;
+    for (int i = 0; i < *count; i++, item += stride)
+        if (!strncmp(item + name_off, name, name_sz)) return item;
+    if (!create || *count == max) return NULL;
+    memset(item, 0, stride);
+    base_copy_z(item + name_off, name_sz, name);
+    ++*count;
+    if (created) *created = 1;
+    return item;
+}
+
+int base_hex_decode(const char *hex, uint8_t *out, size_t len)
+{
+    if (!hex || len > SIZE_MAX / 2 || strlen(hex) != len * 2 || (len && !out)) return -1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned byte = 0;
+        for (int k = 0; k < 2; k++) {
+            unsigned c = (unsigned char)*hex++;
+            if (c >= '0' && c <= '9') c -= '0';
+            else if ((c | 32u) >= 'a' && (c | 32u) <= 'f') c = (c | 32u) - 'a' + 10;
+            else return -1;
+            byte = byte * 16 + c;
+        }
+        out[i] = (uint8_t)byte;
+    }
     return 0;
 }

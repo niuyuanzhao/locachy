@@ -3286,7 +3286,7 @@ static void test_bluetooth(void)
         /* A click on a value opens it and changes it; the component's line
          * (installed) never changes by a click, a double click is its Enter. */
         const int rows[] = { SR_BT, SR_BT_ENABLE, SR_BT_DEVICES };
-        for (int i = 0; i < ROWS(rows); i++) {
+        for (int i = 0; i < (int)(sizeof rows / sizeof *rows); i++) {
             mouse = (struct pointer_event){ .col = text_x() + 37, .row = item_row(rows[i]),
                                             .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
             assert(mouse.row >= settings_ui.layout.body.row &&

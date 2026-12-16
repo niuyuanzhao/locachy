@@ -31,7 +31,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -70,29 +69,18 @@ enum {
     EXIT_NOT_REGULAR = 6,
 };
 
-static const char docscan_usage[] = "usage: locachy-docscan FILE\n";
-
-static int stderr_written;
-
 __attribute__((format(printf, 2, 3), noreturn))
 static void die(int code, const char *fmt, ...)
 {
-    if (!stderr_written && fmt && *fmt) {
-        char line[512];
-        va_list ap;
-        va_start(ap, fmt);
-        int n = vsnprintf(line, sizeof line, fmt, ap);
-        va_end(ap);
-        if (n < 0) n = 0;
-        size_t len = (size_t)n < sizeof line - 1 ? (size_t)n : sizeof line - 1;
-        /* Keep stderr strictly to one short line. */
-        for (size_t i = 0; i < len; i++) {
-            if (line[i] == '\n' || line[i] == '\r') line[i] = ' ';
-        }
-        line[len] = '\0';
-        if (dprintf(STDERR_FILENO, "locachy-docscan: %s\n", line) < 0) {}
-        stderr_written = 1;
-    }
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    if (vsnprintf(line, sizeof line, fmt, ap) < 0) line[0] = '\0';
+    va_end(ap);
+    /* Keep stderr strictly to one short line. */
+    for (char *p = line; *p; p++)
+        if (*p == '\n' || *p == '\r') *p = ' ';
+    (void)dprintf(STDERR_FILENO, "locachy-docscan: %s\n", line);
     _exit(code);
 }
 
@@ -108,24 +96,11 @@ struct outbuf {
 
 static int out_flush(struct outbuf *o)
 {
-    size_t off = 0;
-    while (off < o->len) {
-        ssize_t w = write(STDOUT_FILENO, o->buf + off, o->len - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EPIPE) {
-                o->len = 0;
-                o->pipe_closed = 1;
-                return -1;
-            }
-            die(EXIT_ERR, "write stdout: %s", strerror(errno));
-        }
-        if (w == 0) {
-            o->len = 0;
-            o->pipe_closed = 1;
-            return -1;
-        }
-        off += (size_t)w;
+    if (base_write_all(STDOUT_FILENO, o->buf, o->len, 0) < 0) {
+        if (errno != EPIPE) die(EXIT_ERR, "write stdout: %s", strerror(errno));
+        o->pipe_closed = 1;
+        o->len = 0;
+        return -1;
     }
     o->len = 0;
     return 0;
@@ -140,19 +115,15 @@ static int out_put_bytes(struct outbuf *o, const unsigned char *p, size_t n)
         o->full = 1;
         return 0;
     }
-    if (o->len + n > sizeof o->buf && out_flush(o) < 0) return -1;
-    if (n > sizeof o->buf) {
-        for (size_t off = 0; off < n;) {
-            size_t chunk = n - off;
-            if (chunk > sizeof o->buf) chunk = sizeof o->buf;
-            memcpy(o->buf, p + off, chunk);
-            o->len = chunk;
-            if (out_flush(o) < 0) return -1;
-            off += chunk;
-        }
-    } else {
-        memcpy(o->buf + o->len, p, n);
-        o->len += n;
+    size_t remaining = n;
+    while (remaining) {
+        size_t room = sizeof o->buf - o->len;
+        size_t take = remaining < room ? remaining : room;
+        memcpy(o->buf + o->len, p, take);
+        p += take;
+        o->len += take;
+        remaining -= take;
+        if (remaining && out_flush(o) < 0) return -1;
     }
     o->total += n;
     if (o->total >= MAX_OUTPUT_BYTES) o->full = 1;
@@ -161,58 +132,37 @@ static int out_put_bytes(struct outbuf *o, const unsigned char *p, size_t n)
 
 /* ---- UTF-8 validation and sanitizing ---- */
 
-/* Validate one strict UTF-8 sequence starting at s[0..n-1]. Returns its byte
- * length (1..4) if valid, or 0 if invalid. */
+static const unsigned char utf8_replacement[] = { 0xEF, 0xBF, 0xBD };
+
+/* A literal U+FFFD takes three bytes; the strict decoder consumes only one
+ * byte on error. Return zero for errors so callers can also replace NUL. */
 static size_t utf8_valid_seq(const unsigned char *s, size_t n)
 {
-    if (n == 0) return 0;
     const unsigned char *p = s;
     uint32_t cp = base_utf8_next(&p, s + n, BASE_UTF8_STRICT);
-    if (cp == 0xFFFDu && (p - s != 3 || s[0] != 0xEF || s[1] != 0xBF || s[2] != 0xBD))
-        return 0;
-    return (size_t)(p - s);
+    return cp == 0xFFFDu && p - s == 1 ? 0 : (size_t)(p - s);
 }
 
 /* Emit s[0..n-1] as valid UTF-8, replacing any invalid byte or NUL with U+FFFD.
  * When strip_bom is non-zero, skip a leading UTF-8 BOM. */
-static int out_put_utf8_sanitized(struct outbuf *o, const unsigned char *s, size_t n, int strip_bom)
+static void out_put_utf8_sanitized(struct outbuf *o, const unsigned char *s, size_t n, int strip_bom)
 {
-    static const unsigned char fffd[3] = { 0xEF, 0xBF, 0xBD };
-    size_t i = (strip_bom && n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF) ? 3 : 0;
-    while (i < n && !o->full && !o->pipe_closed) {
-        if (s[i] == 0) {
-            if (out_put_bytes(o, fffd, sizeof fffd) < 0) return -1;
-            i++;
-            continue;
-        }
-        size_t len = utf8_valid_seq(s + i, n - i);
-        if (len > 0) {
-            /* Batch consecutive valid non-NUL bytes for throughput. */
-            size_t start = i;
-            i += len;
-            while (i < n && s[i] != 0) {
-                size_t next = utf8_valid_seq(s + i, n - i);
-                if (next == 0) break;
-                i += next;
+    size_t start = strip_bom && n >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3) ? 3 : 0;
+    for (size_t i = start, end = start; i < n && !o->full; i = end) {
+        size_t len = s[i] ? utf8_valid_seq(s + i, n - i) : 0;
+        end = i + (len ? len : 1);
+        if (len) {
+            size_t room = MAX_OUTPUT_BYTES - o->total;
+            while (end < n && end - i < room && s[end]) {
+                size_t step = utf8_valid_seq(s + end, n - end);
+                if (!step || step > room - (end - i)) break;
+                end += step;
             }
-            /* Emit per codepoint only near the output cap so we never split UTF-8. */
-            size_t run = i - start;
-            if (run <= MAX_OUTPUT_BYTES - o->total) {
-                if (out_put_bytes(o, s + start, run) < 0) return -1;
-            } else {
-                for (size_t p = start; p < i && !o->full && !o->pipe_closed;) {
-                    size_t clen = utf8_valid_seq(s + p, i - p);
-                    if (clen == 0) break;
-                    if (out_put_bytes(o, s + p, clen) < 0) return -1;
-                    p += clen;
-                }
-            }
-        } else {
-            if (out_put_bytes(o, fffd, sizeof fffd) < 0) return -1;
-            i++;
+            len = end - i;
         }
+        if (out_put_bytes(o, len ? s + i : utf8_replacement,
+                          len ? len : sizeof utf8_replacement) < 0) return;
     }
-    return o->pipe_closed ? -1 : 0;
 }
 
 /* ---- File classification ---- */
@@ -231,12 +181,8 @@ enum xml_state {
     XS_TEXT = 0,
     XS_LT,          /* saw '<' */
     XS_TAG,         /* inside <...> */
-    XS_TAG_SQ,      /* inside '...' in tag */
-    XS_TAG_DQ,      /* inside "..." in tag */
-    XS_BANG,        /* saw "<!" */
-    XS_COMMENT,     /* inside <!-- ... --> */
+    XS_TAG_QUOTE,    /* inside a quoted attribute */
     XS_CDATA,       /* inside <![CDATA[ ... ]]> */
-    XS_PI,          /* inside <? ... ?> */
     XS_ENTITY,      /* inside &...; */
 };
 
@@ -244,7 +190,7 @@ struct xml_stripper {
     struct outbuf *out;
     enum xml_state state;
     int html_mode;          /* skip <script>/<style> bodies in EPUB HTML/XHTML */
-    int skip_tag;           /* 0=none, 1=script, 2=style */
+    const char *skip_tag;   /* HTML element whose body is suppressed */
     int need_space;         /* pending collapsed whitespace */
     int emitted_any;        /* whether any non-whitespace has been emitted */
     char tag_name[32];
@@ -252,10 +198,8 @@ struct xml_stripper {
     int tag_closing;
     int tag_self_closing;
     int tag_name_done;
-    char bang_buf[12];
-    size_t bang_len;
-    int dash_count;         /* consecutive '-' in comment or ']' in CDATA */
-    int prev_qmark;         /* saw '?' inside PI */
+    unsigned char quote;
+    size_t cdata_end, cdata_after;
     char ent_buf[32];
     size_t ent_len;
 };
@@ -298,17 +242,6 @@ static int xml_flush_raw_entity(struct xml_stripper *x)
     return 0;
 }
 
-/* Emit one byte or valid UTF-8 sequence from buf[*i..n), advancing *i. */
-static int xml_emit_next_char(struct xml_stripper *x, const unsigned char *buf, size_t n, size_t *i)
-{
-    static const unsigned char fffd[3] = { 0xEF, 0xBF, 0xBD };
-    if (x->skip_tag) { (*i)++; return 0; }
-    const unsigned char *p = buf + *i;
-    size_t len = !*p ? 0 : *p < 0x80u ? 1 : utf8_valid_seq(p, n - *i);
-    *i += len ? len : 1;
-    return xml_emit_utf8_bytes(x, len ? p : fffd, len ? len : sizeof fffd);
-}
-
 /* Feed one complete XML/XHTML member buffer (already bounded to MAX_MEMBER_BYTES). */
 static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, size_t n)
 {
@@ -330,19 +263,24 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
         unsigned char c = buf[i];
         switch (x->state) {
         case XS_TEXT:
-            if (c == '<') {
-                x->state = XS_LT;
-                x->tag_len = 0;
+        case XS_CDATA: {
+            size_t end = n;
+            if (x->state == XS_CDATA) {
+                if (i >= x->cdata_end) { i = x->cdata_after; x->state = XS_TEXT; break; }
+                end = x->cdata_end;
+            } else if (c == '<' || c == '&') {
+                x->state = c == '<' ? XS_LT : XS_ENTITY;
+                x->tag_len = x->ent_len = 0;
                 x->tag_closing = x->tag_self_closing = x->tag_name_done = 0;
                 i++;
-            } else if (c == '&') {
-                x->state = XS_ENTITY;
-                x->ent_len = 0;
-                i++;
-            } else if (xml_emit_next_char(x, buf, n, &i) < 0) {
-                return -1;
+                break;
             }
+            size_t len = x->skip_tag || !c ? 0 : c < 0x80u ? 1 : utf8_valid_seq(buf + i, end - i);
+            if (!x->skip_tag && xml_emit_utf8_bytes(x, len ? buf + i : utf8_replacement,
+                                                   len ? len : sizeof utf8_replacement) < 0) return -1;
+            i += len ? len : 1;
             break;
+        }
 
         case XS_ENTITY:
             if (c == ';') {
@@ -398,12 +336,42 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
             break;
 
         case XS_LT:
-            if (c == '!') {
-                x->state = XS_BANG;
-                x->bang_len = 0;
-            } else if (c == '?') {
-                x->state = XS_PI;
-                x->prev_qmark = 0;
+            if (c == '!' || c == '?') {
+                const char *opener = NULL, *terminator = NULL;
+                size_t skip = 1;
+                if (c == '?') terminator = "?>";
+                else if (n - i >= 3 && !memcmp(buf + i, "!--", 3)) {
+                    opener = "!--"; terminator = "-->";
+                } else if (n - i >= 8 && !memcmp(buf + i, "![CDATA[", 8)) {
+                    opener = "![CDATA["; terminator = "]]>";
+                }
+                if (!terminator) {
+                    size_t j = i + 1;
+                    if (j < n && buf[j] == '-') j++;
+                    else if (j < n && buf[j] == '[') {
+                        for (const char *prefix = "[CDATA["; *prefix && j < n && buf[j] == *prefix; prefix++) j++;
+                    }
+                    x->tag_name_done = 1;
+                    if (j == n) { i = n; break; }
+                    if (buf[j] == '>') { x->state = XS_TEXT; i = j + 1; }
+                    else { x->state = XS_TAG; i = j; }
+                    break;
+                }
+                if (opener) skip = strlen(opener);
+                const unsigned char *end = memmem(buf + i + skip, n - i - skip, terminator, strlen(terminator));
+                size_t stop = end ? (size_t)(end - buf) : n;
+                if (skip == 8) {
+                    i += skip;
+                    x->cdata_after = end ? stop + 3 : n;
+                    /* A truncated terminator's trailing brackets are pending, not text. */
+                    if (!end) for (int j = 0; j < 2 && stop > i && buf[stop - 1] == ']'; j++) stop--;
+                    x->cdata_end = stop;
+                    x->state = XS_CDATA;
+                } else {
+                    i = end ? stop + strlen(terminator) : n;
+                    x->state = XS_TEXT;
+                }
+                break;
             } else if (c == '/' || isalpha(c) || c == '_' || c == ':') {
                 if (c == '/') x->tag_closing = 1;
                 else x->tag_name[x->tag_len++] = (char)c;
@@ -424,18 +392,15 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
                 x->tag_name[x->tag_len] = '\0';
                 const char *colon = strchr(x->tag_name, ':');
                 const char *local = colon ? colon + 1 : x->tag_name;
-                if (x->html_mode) {
-                    if (!x->tag_closing && !x->tag_self_closing && x->skip_tag == 0) {
-                        if (strcasecmp(local, "script") == 0) x->skip_tag = 1;
-                        else if (strcasecmp(local, "style") == 0) x->skip_tag = 2;
-                    } else if (x->tag_closing &&
-                               ((x->skip_tag == 1 && strcasecmp(local, "script") == 0) ||
-                                (x->skip_tag == 2 && strcasecmp(local, "style") == 0))) {
-                        x->skip_tag = 0;
-                    }
+                if (x->html_mode && !x->tag_closing && !x->tag_self_closing && !x->skip_tag) {
+                    static const char *const suppressed[] = { "script", "style" };
+                    for (size_t j = 0; j < sizeof suppressed / sizeof suppressed[0]; j++)
+                        if (!strcasecmp(local, suppressed[j])) { x->skip_tag = suppressed[j]; break; }
+                } else if (x->tag_closing && x->skip_tag && !strcasecmp(local, x->skip_tag)) {
+                    x->skip_tag = NULL;
                 }
                 /* Separate adjacent words on block/break tags without splitting inline spans. */
-                if (x->skip_tag == 0 && x->emitted_any) {
+                if (!x->skip_tag && x->emitted_any) {
                     if (strcasecmp(x->tag_name, "text:s") == 0) {
                         x->need_space = 1;
                     } else {
@@ -448,7 +413,8 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
             } else if (c == '\'' || c == '"') {
                 x->tag_name_done = 1;
                 x->tag_self_closing = 0;
-                x->state = c == '\'' ? XS_TAG_SQ : XS_TAG_DQ;
+                x->quote = c;
+                x->state = XS_TAG_QUOTE;
             } else if (c == '/' || isspace(c)) {
                 if (x->tag_len > 0) x->tag_name_done = 1;
                 if (c == '/') x->tag_self_closing = 1;
@@ -460,72 +426,8 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
             i++;
             break;
 
-        case XS_TAG_SQ:
-        case XS_TAG_DQ:
-            if (c == (x->state == XS_TAG_SQ ? '\'' : '"')) x->state = XS_TAG;
-            i++;
-            break;
-
-        case XS_BANG:
-            if (x->bang_len < sizeof(x->bang_buf) - 1)
-                x->bang_buf[x->bang_len++] = (char)c;
-            if (x->bang_len == 2 && memcmp(x->bang_buf, "--", 2) == 0) {
-                x->state = XS_COMMENT;
-                x->dash_count = 0;
-            } else if (x->bang_len == 7 && memcmp(x->bang_buf, "[CDATA[", 7) == 0) {
-                x->state = XS_CDATA;
-                x->dash_count = 0;
-            } else if (c == '>') {
-                x->state = XS_TEXT;
-            } else if (x->bang_len >= 7 ||
-                       (x->bang_len == 1 && c != '-' && c != '[') ||
-                       (x->bang_len == 2 && x->bang_buf[0] == '-' && c != '-') ||
-                       (x->bang_buf[0] == '[' && memcmp(x->bang_buf, "[CDATA[", x->bang_len) != 0)) {
-                /* <!DOCTYPE ...> or other declaration: skip until '>'. */
-                x->tag_len = 0;
-                x->tag_name_done = 1;
-                x->state = XS_TAG;
-            }
-            i++;
-            break;
-
-        case XS_COMMENT:
-            if (c == '-') {
-                if (x->dash_count < 2) x->dash_count++;
-            } else if (c == '>' && x->dash_count >= 2) {
-                x->state = XS_TEXT;
-                x->dash_count = 0;
-            } else {
-                x->dash_count = 0;
-            }
-            i++;
-            break;
-
-        case XS_CDATA:
-            if (c == ']') {
-                if (x->dash_count < 2) x->dash_count++;
-                else if (!x->skip_tag && xml_emit_rune(x, ']') < 0) return -1;
-                i++;
-            } else if (c == '>' && x->dash_count == 2) {
-                x->dash_count = 0;
-                x->state = XS_TEXT;
-                i++;
-            } else {
-                while (x->dash_count > 0) {
-                    if (!x->skip_tag && xml_emit_rune(x, ']') < 0) return -1;
-                    x->dash_count--;
-                }
-                if (xml_emit_next_char(x, buf, n, &i) < 0) return -1;
-            }
-            break;
-
-        case XS_PI:
-            if (x->prev_qmark && c == '>') {
-                x->state = XS_TEXT;
-                x->prev_qmark = 0;
-            } else {
-                x->prev_qmark = (c == '?');
-            }
+        case XS_TAG_QUOTE:
+            if (c == x->quote) x->state = XS_TAG;
             i++;
             break;
         }
@@ -556,7 +458,7 @@ static void archive_die(struct archive *a, const char *prefix, const char *fallb
     die(EXIT_ERR, "%s", msg);
 }
 
-static int extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind kind, struct outbuf *o)
+static void extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind kind, struct outbuf *o)
 {
     struct archive *a = archive_read_new();
     if (!a) die(EXIT_ERR, "out of memory");
@@ -569,9 +471,9 @@ static int extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind
     if (archive_read_open_memory(a, data, size) != ARCHIVE_OK)
         archive_die(a, "zip open failed", "invalid archive");
 
-    struct xml_stripper xs = { .out = o, .html_mode = (kind == ZK_EPUB) };
     struct archive_entry *e = NULL;
-    size_t entries = 0, matched = 0, total_unpacked = 0;
+    size_t entries = 0, total_unpacked = 0;
+    int matched = 0, emitted = 0;
 
     while (!o->full && !o->pipe_closed && entries < MAX_ZIP_ENTRIES) {
         int r = archive_read_next_header(a, &e);
@@ -587,13 +489,10 @@ static int extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind
         while (name[0] == '.' && name[1] == '/') name += 2;
         while (name[0] == '/') name++;
         if (!*name) continue;
-        int want_member = kind == ZK_DOCX ? strcasecmp(name, "word/document.xml") == 0 :
-                          kind == ZK_ODT  ? strcasecmp(name, "content.xml") == 0 : 0;
         if (kind == ZK_EPUB) {
-            const char *mext = file_extension(name);
-            want_member = strcasecmp(mext, "xhtml") == 0 || strcasecmp(mext, "html") == 0 || strcasecmp(mext, "htm") == 0;
-        }
-        if (!want_member) continue;
+            const char *ext = file_extension(name);
+            if (strcasecmp(ext, "xhtml") && strcasecmp(ext, "html") && strcasecmp(ext, "htm")) continue;
+        } else if (strcasecmp(name, kind == ZK_DOCX ? "word/document.xml" : "content.xml")) continue;
         if (archive_entry_is_encrypted(e)) {
             archive_read_free(a);
             die(EXIT_ERR, "archive member is encrypted");
@@ -627,21 +526,17 @@ static int extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind
             total_unpacked += (size_t)nr;
             if (member_len >= MAX_MEMBER_BYTES || total_unpacked >= MAX_UNPACKED_TOTAL) break;
         }
-        matched++;
-        xs = (struct xml_stripper){ .out = xs.out, .html_mode = xs.html_mode,
-            .emitted_any = xs.emitted_any, .need_space = xs.emitted_any != 0 };
+        matched = 1;
+        struct xml_stripper xs = { .out = o, .html_mode = kind == ZK_EPUB,
+                                   .emitted_any = emitted, .need_space = emitted };
         int sr = xml_strip_buffer(&xs, member_buf, member_len);
         free(member_buf);
-        if (sr < 0) {
-            archive_read_free(a);
-            return -1;
-        }
-        if (kind == ZK_DOCX || kind == ZK_ODT) break; /* Single primary XML payload already extracted. */
+        if (sr < 0 || kind != ZK_EPUB) break;
+        emitted = xs.emitted_any;
     }
 
     archive_read_free(a);
-    if (matched == 0) die(EXIT_UNSUPPORTED, "no extractable document content in archive");
-    return 0;
+    if (!matched) die(EXIT_UNSUPPORTED, "no extractable document content in archive");
 }
 
 /* ---- PDF extraction via libmupdf ---- */
@@ -653,7 +548,7 @@ static void mupdf_silent_callback(void *user, const char *message)
     (void)message;
 }
 
-static int extract_pdf(const unsigned char *data, size_t size, struct outbuf *o)
+static void extract_pdf(const unsigned char *data, size_t size, struct outbuf *o)
 {
     fz_context *ctx = fz_new_context(NULL, NULL, 64u << 20);
     if (!ctx) die(EXIT_ERR, "cannot initialize MuPDF");
@@ -707,7 +602,7 @@ static int extract_pdf(const unsigned char *data, size_t size, struct outbuf *o)
                 static const unsigned char nl = '\n';
                 (void)out_put_bytes(o, &nl, 1);
             }
-            if (tlen > 0) (void)out_put_utf8_sanitized(o, txt, tlen, 0);
+            if (tlen > 0) out_put_utf8_sanitized(o, txt, tlen, 0);
 
             fz_drop_buffer(ctx, buf);
             buf = NULL;
@@ -734,15 +629,6 @@ static int extract_pdf(const unsigned char *data, size_t size, struct outbuf *o)
 
     fz_drop_context(ctx);
     if (err_code) die(EXIT_ERR, "%s", err_msg);
-    return o->pipe_closed ? -1 : 0;
-}
-#else
-static int extract_pdf(const unsigned char *data, size_t size, struct outbuf *o)
-{
-    (void)data;
-    (void)size;
-    (void)o;
-    die(EXIT_UNSUPPORTED, "PDF support not built in (libmupdf unavailable)");
 }
 #endif
 
@@ -751,38 +637,26 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     if (argc != 2 || !argv[1][0] || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
-        fputs(docscan_usage, stderr);
+        fputs("usage: locachy-docscan FILE\n", stderr);
         return EXIT_USAGE;
     }
 
     const char *path = argv[1];
-    uid_t expect_uid = 0;
-    gid_t expect_gid = 0;
-    int dropped = 0;
-
-    /* Drop privileges (if root) and enter sandbox BEFORE opening the target file. */
-    if (getuid() == 0 || geteuid() == 0) {
-        struct stat lst;
-        if (lstat(path, &lst) != 0) die(EXIT_ERR, "lstat: %s", strerror(errno));
-        if (!S_ISREG(lst.st_mode)) die(EXIT_NOT_REGULAR, "not a regular file");
-        if (lst.st_size < 0 || (uint64_t)lst.st_size > MAX_INPUT_BYTES)
+    struct stat before = { 0 };
+    struct base_child_sandbox sandbox = { .flags = BASE_SANDBOX_NNP };
+    int dropped = getuid() == 0 || geteuid() == 0;
+    /* Never read document bytes as root, including root-owned documents. */
+    if (dropped) {
+        if (lstat(path, &before) != 0) die(EXIT_ERR, "lstat: %s", strerror(errno));
+        if (!S_ISREG(before.st_mode)) die(EXIT_NOT_REGULAR, "not a regular file");
+        if (before.st_size < 0 || (uint64_t)before.st_size > MAX_INPUT_BYTES)
             die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
-        expect_uid = lst.st_uid;
-        expect_gid = lst.st_gid;
-
-        /* Never parse untrusted document bytes as UID/GID 0: if the target file
-         * is owned by root, drop to nobody (65534:65534) so only world-readable
-         * files can be opened and parsers always run unprivileged. */
-        uid_t run_uid = lst.st_uid == 0 ? (uid_t)65534 : lst.st_uid;
-        gid_t run_gid = lst.st_gid == 0 ? (gid_t)65534 : lst.st_gid;
-        const struct base_child_sandbox sandbox = { .uid = run_uid, .gid = run_gid,
-            .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP };
-        if (base_child_apply_sandbox(&sandbox, 0) < 0)
-            die(EXIT_SANDBOX, "drop privileges (%u:%u): %s", (unsigned)run_uid, (unsigned)run_gid, strerror(errno));
-        dropped = 1;
-    } else if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-        die(EXIT_SANDBOX, "PR_SET_NO_NEW_PRIVS: %s", strerror(errno));
+        sandbox.uid = before.st_uid ? before.st_uid : (uid_t)65534;
+        sandbox.gid = before.st_gid ? before.st_gid : (gid_t)65534;
+        sandbox.flags |= BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS;
     }
+    if (base_child_apply_sandbox(&sandbox, 0) < 0)
+        die(EXIT_SANDBOX, "drop privileges (%u:%u): %s", (unsigned)sandbox.uid, (unsigned)sandbox.gid, strerror(errno));
 
     static const struct { int res; rlim_t val; const char *name; } rlimits[] = {
         { RLIMIT_AS, (rlim_t)RLIMIT_AS_BYTES, "RLIMIT_AS" },
@@ -812,7 +686,7 @@ int main(int argc, char **argv)
     struct stat st;
     if (fstat(fd, &st) != 0) die(EXIT_ERR, "fstat: %s", strerror(errno));
     if (!S_ISREG(st.st_mode)) die(EXIT_NOT_REGULAR, "not a regular file");
-    if (dropped && (st.st_uid != expect_uid || st.st_gid != expect_gid))
+    if (dropped && (st.st_uid != before.st_uid || st.st_gid != before.st_gid))
         die(EXIT_SANDBOX, "file owner changed after privilege drop");
     if (st.st_size < 0 || (uint64_t)st.st_size > MAX_INPUT_BYTES)
         die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
@@ -834,8 +708,8 @@ int main(int argc, char **argv)
     const char *ext = file_extension(path);
     struct outbuf out = { 0 };
 
-    static const struct { const char *ext; enum zip_kind kind; } zip_exts[] = {
-        { "docx", ZK_DOCX }, { "odt", ZK_ODT }, { "epub", ZK_EPUB },
+    static const struct zip_format { const char *ext; enum zip_kind kind; } zip_exts[] = {
+        { "docx", ZK_DOCX }, { "odt", ZK_ODT }, { "epub", ZK_EPUB }, { NULL, 0 },
     };
     static const char *const text_exts[] = {
         "txt", "md", "markdown", "c", "h", "cc", "cpp", "hpp",
@@ -845,81 +719,46 @@ int main(int argc, char **argv)
         "sql", "rst", "org", "srt", "vtt",
         NULL
     };
-    enum zip_kind zkind = 0;
-    const char *zname = "";
-    for (size_t i = 0; i < sizeof zip_exts / sizeof zip_exts[0]; i++) {
-        if (strcasecmp(ext, zip_exts[i].ext) == 0) {
-            zkind = zip_exts[i].kind;
-            zname = zip_exts[i].ext;
-            break;
-        }
-    }
-    int is_text_ext = 0;
-    for (size_t i = 0; *ext && text_exts[i]; i++) {
-        if (strcasecmp(ext, text_exts[i]) == 0) { is_text_ext = 1; break; }
-    }
+    const struct zip_format *zip = zip_exts;
+    while (zip->ext && strcasecmp(ext, zip->ext)) zip++;
+    const char *const *text = text_exts;
+    while (*text && strcasecmp(ext, *text)) text++;
 
-    int rc = 0;
-    if (strcasecmp(ext, "pdf") == 0) {
-        rc = extract_pdf(data, len, &out);
-    } else if (zkind) {
+    if (zip->ext) {
         if (len < 4 || data[0] != 'P' || data[1] != 'K' ||
             !((data[2] == 0x03 && data[3] == 0x04) ||
               (data[2] == 0x05 && data[3] == 0x06) ||
               (data[2] == 0x07 && data[3] == 0x08))) {
             free(data);
-            die(EXIT_ERR, "not a valid %s zip archive", zname);
+            die(EXIT_ERR, "not a valid %s zip archive", zip->ext);
         }
-        rc = extract_zip_doc(data, len, zkind, &out);
-    } else if (is_text_ext) {
-        rc = out_put_utf8_sanitized(&out, data, len, 1);
-    } else if (len >= 5 && memcmp(data, "%PDF-", 5) == 0) {
-        rc = extract_pdf(data, len, &out);
+        extract_zip_doc(data, len, zip->kind, &out);
+    } else if (!strcasecmp(ext, "pdf") || (!*text && len >= 5 && !memcmp(data, "%PDF-", 5))) {
+#if HAVE_MUPDF
+        extract_pdf(data, len, &out);
+#else
+        die(EXIT_UNSUPPORTED, "PDF support not built in (libmupdf unavailable)");
+#endif
     } else {
-        /* Sniff up to SNIFF_BYTES: no NUL bytes and predominantly valid UTF-8 / printable text. */
-        int looks_text = 1;
-        size_t limit = len < SNIFF_BYTES ? len : SNIFF_BYTES;
-        if (limit > 0 && memchr(data, 0, limit) != NULL) {
-            looks_text = 0;
-        } else if (limit > 0) {
-            size_t i = (limit >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) ? 3 : 0;
-            size_t bad_utf8 = 0, ctrl_bytes = 0, total_units = 0;
-            while (i < limit) {
-                unsigned c = data[i];
-                if (c < 0x80u) {
-                    if ((c < 0x20u && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v' && c != 0x1Bu) ||
-                        c == 0x7Fu)
-                        ctrl_bytes++;
-                    total_units++;
-                    i++;
-                } else {
-                    size_t slen = utf8_valid_seq(data + i, limit - i);
-                    if (slen > 0) {
-                        total_units++;
-                        i += slen;
-                    } else if (limit < len && limit - i < 4 && utf8_valid_seq(data + i, len - i) > 0) {
-                        total_units++;
-                        break;
-                    } else {
-                        bad_utf8++;
-                        total_units++;
-                        i++;
-                    }
-                }
+        if (!*text) {
+            /* Sniff unknown types: no NUL and predominantly printable UTF-8. */
+            size_t limit = len < SNIFF_BYTES ? len : SNIFF_BYTES;
+            if (memchr(data, 0, limit)) die(EXIT_UNSUPPORTED, "unsupported binary file");
+            size_t i = limit >= 3 && !memcmp(data, "\xEF\xBB\xBF", 3) ? 3 : 0;
+            size_t bad = 0, controls = 0, units = 0;
+            for (size_t step; i < limit; i += step, units++) {
+                unsigned char c = data[i];
+                step = c < 0x80 ? 1 : utf8_valid_seq(data + i, len - i);
+                if (step == 0) { step = 1; bad++; }
+                if ((c < 0x20 && c != 0x1B && !strchr("\t\n\r\f\v", c)) || c == 0x7F) controls++;
             }
-            if (total_units > 0 && (ctrl_bytes * 20u > total_units || bad_utf8 * 20u > total_units))
-                looks_text = 0;
+            if (controls * 20u > units || bad * 20u > units) die(EXIT_UNSUPPORTED, "unsupported binary file");
         }
-        if (looks_text) {
-            rc = out_put_utf8_sanitized(&out, data, len, 1);
-        } else {
-            free(data);
-            die(EXIT_UNSUPPORTED, "unsupported binary file");
-        }
+        out_put_utf8_sanitized(&out, data, len, 1);
     }
 
     free(data);
-    if (rc == 0 && !out.pipe_closed) (void)out_flush(&out);
+    if (!out.pipe_closed) (void)out_flush(&out);
     /* If stdout closed (SIGPIPE/EPIPE), exit quietly as required by contract. */
     return EXIT_OK;
 }

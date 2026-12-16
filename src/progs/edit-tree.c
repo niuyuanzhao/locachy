@@ -22,12 +22,13 @@
 #include <strings.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
+#include "base.h"
 #include "edit-file.h"
 #include "edit-tree.h"
 #include "exec.h"
+#include "file-io.h"
 
 #ifndef EDIT_GIT
 #define EDIT_GIT "/usr/bin/git"
@@ -48,12 +49,7 @@ int projects_poll_fd(void)
 
 int projects_changed(void)
 {
-    char buf[8192];
-    int changed = 0;
-    while (project_fd >= 0 && read(project_fd, buf, sizeof buf) > 0) {
-        changed = 1;
-    }
-    return changed;
+    return project_fd >= 0 && base_inotify_drain(project_fd, 0, NULL, NULL) > 0;
 }
 
 static void watch_folder(const char *path)
@@ -136,12 +132,12 @@ static void sort_tree(struct node *n)
 void node_path(const struct project *p, const struct node *n, char *out, size_t size)
 {
     if (!n || !n->parent) {
-        snprintf(out, size, "%s", p->root);
+        base_copy_z(out, size, p->root);
         return;
     }
     char up[PATH_MAX];
     node_path(p, n->parent, up, sizeof up);
-    snprintf(out, size, "%s/%s", up, n->name);
+    if (base_path_join(out, size, up, n->name) < 0) out[0] = '\0';
 }
 
 /* The folder at path read into n's children, with the caller's permissions:
@@ -160,7 +156,7 @@ static void read_folder(struct node *n, const char *path, int watch)
         }
         char full[PATH_MAX];
         struct stat st;
-        if (snprintf(full, sizeof full, "%s/%s", path, e->d_name) >= (int)sizeof full || stat(full, &st) < 0) {
+        if (base_path_join(full, sizeof full, path, e->d_name) < 0 || stat(full, &st) < 0) {
             continue;
         }
         if (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) {
@@ -190,66 +186,27 @@ void node_expand(struct project *p, struct node *n)
     file_as_user(0);
 }
 
+static int project_git_feed(const void *data, size_t n, void *arg)
+{
+    return conf_buf_add(arg, data, n);
+}
+
 /* The output of git ARGS in root, run as the user: malloc'd, or NULL. */
 char *project_git(const char *root, char *const args[], size_t *len)
 {
-    int fds[2];
-    if (pipe2(fds, O_CLOEXEC) < 0) {
-        return NULL;
-    }
     const struct passwd *pw = getpwuid(EDIT_USER);
     char home[PATH_MAX + 8];
     snprintf(home, sizeof home, "HOME=%s", pw ? pw->pw_dir : "/");
-    pid_t pid = fork();
-    if (pid == 0) {
-        int null = open("/dev/null", O_RDWR);
-        dup2(null, 0);
-        dup2(fds[1], 1);
-        dup2(null, 2);
-        close_range(3, ~0U, 0); /* none of edit's devices */
-        char *env[] = { home, "PATH=/usr/local/bin:/usr/bin", "LC_ALL=C", NULL };
-        /* As root (the framebuffer program) the user's identity is taken for
-         * good (the base library's drop: no supplementary groups, no new
-         * privileges); a program already running as the user keeps its own. */
-        const struct base_child_sandbox sandbox = { .uid = EDIT_USER, .gid = EDIT_USER,
-            .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP };
-        if ((geteuid() == 0 && base_child_apply_sandbox(&sandbox, 0) < 0) || chdir(root) < 0) _exit(127);
-        execve(EDIT_GIT, args, env);
-        _exit(127);
-    }
-    close(fds[1]);
-    if (pid < 0) {
-        close(fds[0]);
-        return NULL;
-    }
-    size_t size = 65536, n = 0;
-    char *out = malloc(size);
-    for (;;) {
-        if (out && n + 4096 > size) {
-            char *more = realloc(out, size *= 2);
-            if (!more) {
-                free(out);
-                out = NULL;
-            } else {
-                out = more;
-            }
-        }
-        char sink[4096];
-        ssize_t got = read(fds[0], out ? out + n : sink, out ? size - n : sizeof sink);
-        if (got <= 0) {
-            break;
-        }
-        n += out ? (size_t)got : 0;
-    }
-    close(fds[0]);
-    int status;
-    waitpid(pid, &status, 0);
-    if (!out || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        free(out);
-        return NULL;
-    }
-    *len = n;
-    return out;
+    char *env[] = { home, "PATH=/usr/local/bin:/usr/bin", "LC_ALL=C", NULL };
+    const struct base_child_sandbox sandbox = { .uid = EDIT_USER, .gid = EDIT_USER, .cwd = root,
+        .flags = geteuid() == 0 ? BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP : 0 };
+    struct conf_buf out = { 0 };
+    const struct base_child_spec child = { .path = EDIT_GIT, .argv = args, .envp = env,
+        .flags = BASE_CHILD_CLOSE_FDS | BASE_CHILD_DEFAULT_NULL, .sandbox = &sandbox,
+        .out = { .feed = project_git_feed, .arg = &out } };
+    if (base_child_run(&child) != 0) { free(out.data); return NULL; }
+    *len = out.len;
+    return out.data ? out.data : strdup("");
 }
 
 /* The node of path (relative to at, its parts split at '/'). With p, each
@@ -388,7 +345,7 @@ static void watch_git_path(const char *path, int root)
             strcmp(e->d_name, ".hg") == 0) continue;
         char child[PATH_MAX];
         struct stat st;
-        if (snprintf(child, sizeof child, "%s/%s", path, e->d_name) >= (int)sizeof child) continue;
+        if (base_path_join(child, sizeof child, path, e->d_name) < 0) continue;
         if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) watch_git_path(child, 0);
     }
     if (d) closedir(d);
@@ -410,43 +367,21 @@ void project_refresh(struct project *p)
     }
 }
 
-static int is_there(const char *dir, const char *name, int want_dir)
-{
-    char path[PATH_MAX];
-    struct stat st;
-    if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path) {
-        return 0;
-    }
-    return lstat(path, &st) == 0 && (!want_dir || S_ISDIR(st.st_mode));
-}
-
 struct project *project_for(const char *path)
 {
     char dir[PATH_MAX];
-    snprintf(dir, sizeof dir, "%s", path);
-    char *slash = strrchr(dir, '/');
-    if (!slash) {
-        return NULL;
-    }
-    *slash = '\0';
-    if (!dir[0]) {
-        snprintf(dir, sizeof dir, "/");
-    }
+    if (!strchr(path, '/') || base_path_parent(path, dir, sizeof dir) < 0) return NULL;
     /* An open project above it first, the nearest (one of a folder without
      * version control only for the files in that folder). */
     char up[PATH_MAX];
-    snprintf(up, sizeof up, "%s", dir);
+    base_copy_z(up, sizeof up, dir);
     for (;;) {
         for (int i = 0; i < nprojects; i++) {
             if (strcmp(projects[i]->root, up) == 0 && (projects[i]->vcs || strcmp(up, dir) == 0)) {
                 return projects[i];
             }
         }
-        char *s = strrchr(up, '/');
-        if (!s || s == up) {
-            break;
-        }
-        *s = '\0';
+        if (!strchr(up + 1, '/') || base_path_parent(up, up, sizeof up) < 0) break;
     }
     if (nprojects == MAX_PROJECTS) {
         return NULL;
@@ -455,24 +390,25 @@ struct project *project_for(const char *path)
     if (!p) {
         return NULL;
     }
-    snprintf(up, sizeof up, "%s", dir);
+    base_copy_z(up, sizeof up, dir);
     file_as_user(1);
-    for (;;) {
-        if (is_there(up, ".git", 0) || is_there(up, ".svn", 1) || is_there(up, ".hg", 1)) {
-            snprintf(p->root, sizeof p->root, "%s", up);
+    static const char *const markers[] = { ".git", ".svn", ".hg" };
+    while (!p->vcs) {
+        for (size_t i = 0; i < sizeof markers / sizeof *markers; i++) {
+            char marker[PATH_MAX];
+            struct stat st;
+            if (base_path_join(marker, sizeof marker, up, markers[i]) < 0 || lstat(marker, &st) < 0 ||
+                (i && !S_ISDIR(st.st_mode))) continue;
+            base_copy_z(p->root, sizeof p->root, up);
             p->vcs = 1;
-            p->git = is_there(up, ".git", 0);
+            p->git = i == 0;
             break;
         }
-        char *s = strrchr(up, '/');
-        if (!s || s == up) {
-            break;
-        }
-        *s = '\0';
+        if (!strchr(up + 1, '/') || base_path_parent(up, up, sizeof up) < 0) break;
     }
     file_as_user(0);
     if (!p->root[0]) {
-        snprintf(p->root, sizeof p->root, "%s", dir);
+        base_copy_z(p->root, sizeof p->root, dir);
     }
     const char *name = strrchr(p->root, '/');
     const char *top_name = name && name[1] ? name + 1 : p->root;
@@ -539,7 +475,7 @@ static int list_tree(const struct node *node, const char *path, int depth, struc
     for (int i = 0; i < node->nkids && r > 0; i++) {
         const struct node *k = node->kids[i];
         char full[PATH_MAX];
-        snprintf(full, sizeof full, "%s/%s", path, k->name);
+        if (base_path_join(full, sizeof full, path, k->name) < 0) continue;
         if (!k->dir) {
             if (l->n == l->max) {
                 l->truncated = 1;

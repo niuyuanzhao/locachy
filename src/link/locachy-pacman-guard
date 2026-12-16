@@ -28,6 +28,8 @@ Boundaries, by design:
 - pacman -Sy alone (a database refresh) runs no transaction, so no hook: it
   is not guarded, and neither is anything that writes to the host without pacman.
 """
+from importlib import import_module
+from functools import partial
 import os
 import select
 import sys
@@ -42,26 +44,8 @@ PACMAN_CONF = "/etc/pacman.conf"
 PACMAN_SYNC = "/var/lib/pacman/sync"
 
 
-def jobs():
-    import locachy_jobs
-    return locachy_jobs
-
-
-def stack():
-    import locachy_stack
-    return locachy_stack
-
-
-def published_mismatch():
-    """What differs from the repository databases LOCachy published, or None.
-    Nothing is refused before LOCachy has published here: a system from before
-    the stacked databases has no record until its first update writes one.
-    A record that cannot be checked refuses (fails closed)."""
-    try:
-        module = stack()
-    except ImportError as e:
-        return f"the published repository databases cannot be checked ({e})"
-    return module.published_mismatch(PACMAN_SYNC, PACMAN_CONF, module.RECORD)
+jobs = partial(import_module, "locachy_jobs")
+stack = partial(import_module, "locachy_stack")
 
 
 def fail(message):
@@ -87,12 +71,7 @@ def hold(lock_fd, pidfd):
                 pass
     poller = select.poll()
     poller.register(pidfd, select.POLLIN)
-    while True:
-        try:
-            poller.poll()
-            break
-        except InterruptedError:
-            continue
+    poller.poll()  # Python retries poll on EINTR.
     os._exit(0)
 
 
@@ -117,7 +96,12 @@ def pre():
         return fail("the host package domain is busy (a LOCachy job or package operation runs); "
                     "nothing changed, try again later")
     # Checked under the domain: no LOCachy transaction can publish meanwhile.
-    mismatch = published_mismatch()
+    try:
+        repository_stack = stack()
+    except ImportError as e:
+        mismatch = f"the published repository databases cannot be checked ({e})"
+    else:
+        mismatch = repository_stack.published_mismatch(PACMAN_SYNC, PACMAN_CONF, repository_stack.RECORD)
     if mismatch:
         os.close(fd)
         return fail(f"{mismatch}; nothing changed. A plain pacman replaced the stacked repository "

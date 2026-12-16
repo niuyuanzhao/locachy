@@ -12,6 +12,12 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from locachy_sys import write_all  # noqa: E402
+
 CONTROL = "/run/locachy/jobs/control"
 CGROUP = "/sys/fs/cgroup/locachy-jobs"
 INIT = "/usr/local/lib/locachy/init"
@@ -79,15 +85,10 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
         os.set_inheritable(fd, False)
         os.set_inheritable(writer, False)
         try:
-            view = memoryview(data)
-            while view:
-                try:
-                    n = os.write(writer, view)
-                except InterruptedError:
-                    continue
-                if n <= 0:
-                    raise RuntimeError("incomplete passphrase input")
-                view = view[n:]
+            write_all(writer, data, err_cls=RuntimeError, err_msg="incomplete passphrase input")
+        except BaseException:
+            os.close(fd)
+            raise
         finally:
             os.close(writer)
     try:
@@ -149,6 +150,11 @@ def pacman_ancestor(*, target=None) -> int | None:
         except (OSError, ValueError, IndexError):
             break
     return None
+
+
+def route_application(kind, args):
+    """Submit a fixed application job or leave it to the caller's inline path."""
+    return submit(kind, args) if execution_mode() == "queue" else 100
 
 
 def boot_route(args):

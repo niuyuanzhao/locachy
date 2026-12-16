@@ -1783,6 +1783,17 @@ static bool test_sw_lifecycle_and_polling(void)
           strcmp(line, "auto [inhibit-charge]") == 0);
     CHECK(!sw_near_cap_poll && all_packs_idle_ac);
     CHECK(compute_poll_timeout_ms(1, 1) == BAT_POLL_IDLE_AC_MS);
+
+    /* 7. An empty or invalid later rc.conf value keeps the earlier valid threshold. */
+    setup_case("rc-invalid-override");
+    create_sw_pack(1, 82, "Charging", "[auto] inhibit-charge\n");
+    case_put_txt("rc.conf", "battery_charge_start=\"75\"\nbattery_charge_end=\"80\"\n"
+                            "battery_charge_end=\"\"\nbattery_charge_end=\"invalid\"\n");
+    set_clock(t0, 100.0);
+    CHECK(record_snapshot(1) == 1);
+    CHECK(charge_cfg.start == 75 && charge_cfg.end == 80);
+    CHECK(case_get_line("sys/BAT0/charge_behaviour", line, sizeof line) &&
+          strcmp(line, "auto [inhibit-charge]") == 0);
     return true;
 }
 

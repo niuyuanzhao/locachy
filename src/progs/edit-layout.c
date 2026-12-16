@@ -31,11 +31,17 @@ void edit_layout_free(struct edit_layout *layout)
     layout->root = NULL;
 }
 
-static struct edit_split *find(struct edit_split *s, int view)
+/* Locate a view's owning slot and optionally its parent. */
+static struct edit_split **view_slot(struct edit_split **slot, int view, struct edit_split ***parent)
 {
-    if (!s || s->view == view) return s;
-    struct edit_split *f = find(s->first, view);
-    return f ? f : find(s->second, view);
+    struct edit_split *s = *slot;
+    if (!s) return NULL;
+    if (s->view == view) return slot;
+    if (s->view >= 0) return NULL;
+    struct edit_split **found = view_slot(&s->first, view, parent);
+    if (!found) found = view_slot(&s->second, view, parent);
+    if (found && parent && !*parent) *parent = slot;
+    return found;
 }
 
 static void reindex(struct edit_split *s, int at, int delta)
@@ -48,8 +54,9 @@ static void reindex(struct edit_split *s, int at, int delta)
 
 int edit_layout_split(struct edit_layout *layout, int view, int inserted, int vertical)
 {
-    struct edit_split *s = find(layout->root, view);
-    if (!s || inserted < 0) return -1;
+    struct edit_split **slot = view_slot(&layout->root, view, NULL);
+    if (!slot || view < 0 || inserted < 0) return -1;
+    struct edit_split *s = *slot;
     struct edit_split *a = leaf(view), *b = leaf(inserted);
     if (!a || !b) { free(a); free(b); return -1; }
     reindex(layout->root, inserted, 1);
@@ -59,24 +66,14 @@ int edit_layout_split(struct edit_layout *layout, int view, int inserted, int ve
     return 0;
 }
 
-static int remove_view(struct edit_split **slot, int view)
-{
-    struct edit_split *s = *slot;
-    if (!s || s->view >= 0) return 0;
-    if (s->first->view == view || s->second->view == view) {
-        struct edit_split *gone = s->first->view == view ? s->first : s->second;
-        struct edit_split *keep = gone == s->first ? s->second : s->first;
-        free(gone);
-        free(s);
-        *slot = keep;
-        return 1;
-    }
-    return remove_view(&s->first, view) || remove_view(&s->second, view);
-}
-
 int edit_layout_remove(struct edit_layout *layout, int view)
 {
-    if (!remove_view(&layout->root, view)) return -1;
+    struct edit_split **parent = NULL, **slot = view_slot(&layout->root, view, &parent);
+    if (view < 0 || !slot || !parent) return -1;
+    struct edit_split *s = *parent;
+    *parent = slot == &s->first ? s->second : s->first;
+    free(*slot);
+    free(s);
     reindex(layout->root, view + 1, -1);
     return 0;
 }
@@ -103,44 +100,36 @@ static void halves(const struct edit_split *s, struct edit_rect area,
     }
 }
 
-static int rect_of(const struct edit_split *s, int view, struct edit_rect area, struct edit_rect *out)
+static struct edit_split *locate(struct edit_split *s, struct edit_rect area, int view,
+                                 int x, int y, struct edit_rect *out)
 {
-    if (!s) return 0;
-    if (s->view == view) { *out = area; return 1; }
-    if (s->view >= 0) return 0;
-    struct edit_rect a, b;
-    halves(s, area, &a, &b);
-    return rect_of(s->first, view, a, out) || rect_of(s->second, view, b, out);
+    if (!s) return NULL;
+    int by_point = view < 0;
+    if (by_point && (x < area.x || y < area.y || x >= area.x + area.w || y >= area.y + area.h)) return NULL;
+    if (s->view >= 0) {
+        if (s->view != view) return NULL;
+    } else {
+        struct edit_rect a, b;
+        halves(s, area, &a, &b);
+        if (!by_point || (s->vertical ? x != a.x + a.w : y != a.y + a.h)) {
+            struct edit_split *found = locate(s->first, a, view, x, y, out);
+            return found ? found : locate(s->second, b, view, x, y, out);
+        }
+    }
+    if (out) *out = area;
+    return s;
 }
 
 int edit_layout_rect(const struct edit_layout *layout, int view, struct edit_rect area, struct edit_rect *out)
 {
-    return rect_of(layout->root, view, area, out);
-}
-
-static int contains(struct edit_rect a, int x, int y)
-{
-    return x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h;
-}
-
-static struct edit_split *separator(struct edit_split *s, struct edit_rect area, int x, int y,
-                                   struct edit_rect *split_area)
-{
-    if (!s || s->view >= 0 || !contains(area, x, y)) return NULL;
-    struct edit_rect a, b;
-    halves(s, area, &a, &b);
-    if ((s->vertical && x == a.x + a.w) || (!s->vertical && y == a.y + a.h)) {
-        if (split_area) *split_area = area;
-        return s;
-    }
-    struct edit_split *r = separator(s->first, a, x, y, split_area);
-    return r ? r : separator(s->second, b, x, y, split_area);
+    if (view == -1 && layout->root && layout->root->view == -1) { *out = area; return 1; }
+    return view >= 0 && locate(layout->root, area, view, 0, 0, out) != NULL;
 }
 
 struct edit_split *edit_layout_separator(struct edit_layout *layout, struct edit_rect area, int x, int y,
                                          struct edit_rect *split_area)
 {
-    return separator(layout->root, area, x, y, split_area);
+    return locate(layout->root, area, -1, x, y, split_area);
 }
 
 void edit_layout_resize(struct edit_split *s, struct edit_rect area, int x, int y, int minimum)
@@ -156,19 +145,11 @@ void edit_layout_resize(struct edit_split *s, struct edit_rect area, int x, int 
     s->ratio = (int)((long long)size * 10000 / available);
 }
 
-static struct edit_split *parent_of(struct edit_split *s, int view)
-{
-    if (!s || s->view >= 0) return NULL;
-    if (s->first->view == view || s->second->view == view) return s;
-    struct edit_split *p = parent_of(s->first, view);
-    return p ? p : parent_of(s->second, view);
-}
-
 int edit_layout_toggle(struct edit_layout *layout, int view)
 {
-    struct edit_split *s = parent_of(layout->root, view);
-    if (!s) return 0;
-    s->vertical = !s->vertical;
+    struct edit_split **parent = NULL;
+    if (view < 0 || !view_slot(&layout->root, view, &parent) || !parent) return 0;
+    (*parent)->vertical = !(*parent)->vertical;
     return 1;
 }
 

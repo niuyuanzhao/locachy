@@ -46,31 +46,46 @@ if [ "$#" = 1 ] && { [ "$1" = --resume-info ] || [ "$1" = --resume-status ]; }; 
 fi
 
 state=$(realpath -m -- "$fetched.snapshots") || exit 1
-if [ -z "$live_mode" ] && [ "${LOCACHY_INSTALL_SNAPSHOT+x}" ]; then
-    # Verify the record itself and open only absolute version paths, never
-    # latest aliases. The four options, when specified, must agree with it.
-    exec python3 -I -c '
-import hashlib, json, os, re, sys
+# Prepare and reopen the same content-addressed selection record.
+snapshot_code='
+import hashlib, json, os, re, sys, tempfile
 from pathlib import Path
+mode, root = sys.argv[1:3]
+state = Path(root)
+required = ("link/locachy-install", "CATALOG")
+if mode == "publish":
+    source, catalog = Path(sys.argv[3]), Path(os.environ["LOCACHY_APPS_CATALOG"])
+    if not all((path / name).is_file() for path, name in zip((source, catalog), required)):
+        sys.exit("Installer: the selected source or app presets are incomplete")
+    data = json.dumps([sys.argv[4:], str(source), str(catalog), os.environ["LOCACHY_SOURCE"],
+                       os.environ["LOCACHY_APPS"]], ensure_ascii=True).encode()
+    token = hashlib.sha256(data).hexdigest()
+    with tempfile.NamedTemporaryFile(dir=state, delete=False) as output:
+        output.write(data)
+    os.replace(output.name, state / (token + ".json"))
+    print(token)
+    sys.exit(0)
 try:
-    state, token = Path(sys.argv[1]), os.environ["LOCACHY_INSTALL_SNAPSHOT"]
+    token = os.environ["LOCACHY_INSTALL_SNAPSHOT"]
     if not re.fullmatch(r"[0-9a-f]{64}", token):
         raise ValueError("invalid selection token")
     data = (state / (token + ".json")).read_bytes()
     if hashlib.sha256(data).hexdigest() != token:
         raise ValueError("selection record does not match the token")
     options, source, catalog, source_how, apps_how = json.loads(data)
-    if any(value and value != expected for value, expected in zip(sys.argv[2:6], options, strict=True)):
+    if any(value and value != expected for value, expected in zip(sys.argv[3:7], options, strict=True)):
         raise ValueError("repository or branch differs from the selected source or app presets; refresh first")
     source, catalog = Path(source), Path(catalog)
-    for path, required in ((source, "link/locachy-install"), (catalog, "CATALOG")):
-        if not path.is_relative_to(state) or path.resolve(strict=True) != path or not (path / required).is_file():
+    for path, name in zip((source, catalog), required):
+        if not path.is_relative_to(state) or path.resolve(strict=True) != path or not (path / name).is_file():
             raise ValueError("selected source or app presets are missing")
 except (OSError, TypeError, ValueError) as error:
     sys.exit("Installer: cannot reopen the live selection: " + str(error))
 os.environ.update(LOCACHY_SOURCE=source_how, LOCACHY_APPS=apps_how, LOCACHY_APPS_CATALOG=str(catalog))
-os.execv(sys.executable, [sys.executable, "-I", str(source / "link/locachy-install"), *sys.argv[6:]])
-' "$state" "$repo" "$branch" "$apps_repo" "$apps_branch" "${forward[@]}"
+os.execv(sys.executable, [sys.executable, "-I", str(source / required[0]), *sys.argv[7:]])
+'
+if [ -z "$live_mode" ] && [ "${LOCACHY_INSTALL_SNAPSHOT+x}" ]; then
+    exec python3 -I -c "$snapshot_code" read "$state" "$repo" "$branch" "$apps_repo" "$apps_branch" "${forward[@]}"
 fi
 
 [ -z "$live_mode" ] || again=1
@@ -362,22 +377,7 @@ fi
 if [ "$LOCACHY_APPS_CATALOG" = "$apps_bundled" ]; then
     LOCACHY_APPS_CATALOG=$(bundle_version "$apps_bundled" apps) || exit 1
 fi
-LOCACHY_INSTALL_SNAPSHOT=$(python3 -I - "$state" "$entry" "$repo" "$branch" "$apps_repo" "$apps_branch" <<'PY'
-import hashlib, json, os, sys, tempfile
-from pathlib import Path
-state, source = map(Path, sys.argv[1:3])
-catalog = Path(os.environ['LOCACHY_APPS_CATALOG'])
-if not (source / 'link/locachy-install').is_file() or not (catalog / 'CATALOG').is_file():
-    sys.exit('Installer: the selected source or app presets are incomplete')
-data = json.dumps([sys.argv[3:], str(source), str(catalog), os.environ['LOCACHY_SOURCE'],
-                   os.environ['LOCACHY_APPS']], ensure_ascii=True).encode()
-token = hashlib.sha256(data).hexdigest()
-with tempfile.NamedTemporaryFile(dir=state, delete=False) as output:
-    output.write(data)
-os.replace(output.name, state / (token + '.json'))
-print(token)
-PY
-) || exit 1
+LOCACHY_INSTALL_SNAPSHOT=$(python3 -I -c "$snapshot_code" publish "$state" "$entry" "$repo" "$branch" "$apps_repo" "$apps_branch") || exit 1
 export LOCACHY_INSTALL_SNAPSHOT
 exec {fetch_lock}>&-
 updater=(python3 -I "$entry/installer/live-update.py" --source "$entry" --mode "$live_mode"

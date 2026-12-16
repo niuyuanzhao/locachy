@@ -1,4 +1,5 @@
 """AUR metadata lookup only; package recipes are never evaluated here."""
+import argparse
 import heapq
 import json
 from pathlib import Path
@@ -6,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from urllib.parse import quote, urlencode
 
 sys.dont_write_bytecode = True
@@ -15,6 +17,8 @@ if _HERE not in sys.path:
 
 import locachy_config  # noqa: E402
 import locachy_upstream as upstream  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
+from locachy_stack import dep_name as dependency_name, vercmp  # noqa: E402
 
 AUR = "https://aur.archlinux.org"
 DEP_FIELDS = ("depends", "makedepends", "checkdepends")
@@ -23,21 +27,13 @@ PROVIDERS_NEEDED = 4
 _DEP_RE = re.compile(r"^([^<>=]+?)(?:(>=|<=|=|>|<)(.+))?$")
 
 
-def _candidate_display_key(pkg):
-    return (
-        1 if pkg.get("OutOfDate") else 0,
-        -int(pkg.get("NumVotes") or 0),
-        -float(pkg.get("Popularity") or 0.0),
-        pkg["Name"],
-    )
-
-
 class AmbiguousProviderError(RuntimeError):
     """Raised when an AUR capability needs an explicit recorded provider choice."""
 
     def __init__(self, ambiguous):
         self.ambiguous = [
-            (cap, spec, sorted(candidates, key=_candidate_display_key), previous)
+            (cap, spec, sorted(candidates, key=lambda p: (bool(p.get("OutOfDate")),
+                -int(p.get("NumVotes") or 0), -float(p.get("Popularity") or 0.0), p["Name"])), previous)
             for cap, spec, candidates, previous in ambiguous
         ]
         parts = []
@@ -48,15 +44,16 @@ class AmbiguousProviderError(RuntimeError):
 
 
 def fetch(url, net=None):
-    import locachy_network
-    cmd = locachy_network.https_argv(
-        url, max_time=30, max_bytes=upstream.MAX_FILE_BYTES,
-        netns_policy=net, drop=os.geteuid() == 0,
-    )
-    result = subprocess.run(cmd, capture_output=True, text=True, cwd="/", timeout=40)
-    if result.returncode:
-        raise RuntimeError(f"the AUR did not answer: {result.stderr.strip() or result.returncode}")
-    return result.stdout
+    import locachy_network as network
+    policy = network.HttpsPolicy(max_time=30, max_bytes=upstream.MAX_FILE_BYTES, cwd="/",
+                                 netns_policy=lsys.in_net if net is None and os.geteuid() == 0 else net)
+    try:
+        # curl enforces the byte cap; the subprocess adapter enforces the outer deadline.
+        return network.fetch_https(url, policy=policy, text=True, capture=lambda cmd, *, cwd, deadline, **_:
+                                   subprocess.run(cmd, capture_output=True, cwd=cwd,
+                                                  timeout=max(0, deadline - time.monotonic())))
+    except network.TransferError as exc:
+        raise RuntimeError(f"the AUR did not answer: {exc}") from exc
 
 
 def read_providers(path=None):
@@ -97,10 +94,6 @@ def parse_dep(dep):
     return re.split(r"[<>=]", text, maxsplit=1)[0], "", ""
 
 
-def dependency_name(dep):
-    return parse_dep(dep)[0]
-
-
 def dep_satisfied_by(dep, pkg_name, pkg_version="", provides=()):
     dep_name, op, req_ver = parse_dep(dep)
     versions = [pkg_version] if pkg_name == dep_name else []
@@ -112,15 +105,23 @@ def dep_satisfied_by(dep, pkg_name, pkg_version="", provides=()):
         return False
     if not op:
         return True
-    import locachy_stack
     for cand in versions:
         if not cand:
             continue
         ver = cand.split("-", 1)[0] if ("-" not in req_ver and "-" in cand) else cand
-        cmp = locachy_stack.vercmp(ver, req_ver)
+        cmp = vercmp(ver, req_ver)
         if {">=": cmp >= 0, "<=": cmp <= 0, "=": cmp == 0, ">": cmp > 0, "<": cmp < 0}[op]:
             return True
     return False
+
+
+def _rpc_results(url, net, get):
+    data = json.loads(get(url) if get else fetch(url, net))
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list) or data.get("type") == "error":
+        reason = data.get("error", "missing results") if isinstance(data, dict) else "not an object"
+        raise RuntimeError(f"invalid AUR RPC reply: {reason}")
+    return results
 
 
 def rpc_info(names, *, strict=False, net=None, get=None):
@@ -129,12 +130,7 @@ def rpc_info(names, *, strict=False, net=None, get=None):
     for i in range(0, len(names), 100):
         batch = names[i:i + 100]
         query = urlencode([("arg[]", name) for name in batch])
-        url = f"{AUR}/rpc/v5/info?{query}"
-        data = json.loads(get(url) if get else fetch(url, net))
-        results = data.get("results") if isinstance(data, dict) else None
-        if not isinstance(results, list) or data.get("type") == "error":
-            reason = data.get("error", "missing results") if isinstance(data, dict) else "not an object"
-            raise RuntimeError(f"invalid AUR RPC reply: {reason}")
+        results = _rpc_results(f"{AUR}/rpc/v5/info?{query}", net, get)
         for pkg in results:
             if not isinstance(pkg, dict) or pkg.get("Name") not in batch:
                 raise RuntimeError("invalid name or package base in the AUR RPC reply")
@@ -148,12 +144,7 @@ def rpc_info(names, *, strict=False, net=None, get=None):
 def rpc_provides(dep_name, *, net=None, get=None):
     if len(dep_name) < 2:
         return []
-    url = f"{AUR}/rpc/v5/search/{quote(dep_name, safe='')}?by=provides"
-    data = json.loads(get(url) if get else fetch(url, net))
-    results = data.get("results") if isinstance(data, dict) else None
-    if not isinstance(results, list) or data.get("type") == "error":
-        reason = data.get("error", "missing results") if isinstance(data, dict) else "not an object"
-        raise RuntimeError(f"invalid AUR RPC reply: {reason}")
+    results = _rpc_results(f"{AUR}/rpc/v5/search/{quote(dep_name, safe='')}?by=provides", net, get)
     return sorted({pkg["Name"] for pkg in results
                    if isinstance(pkg, dict) and isinstance(pkg.get("Name"), str)
                    and upstream.NAME_RE.fullmatch(pkg["Name"])})
@@ -165,7 +156,7 @@ def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None,
         return {}
     choices = read_providers() if providers is None else dict(providers)
     root_bares = {dependency_name(r) for r in exact_roots}
-    provides_cache, to_fetch, info_by_name = {}, set(), {}
+    provides_cache, to_fetch = {}, set()
     for spec in spec_list:
         bare = dependency_name(spec)
         if not upstream.NAME_RE.fullmatch(bare):
@@ -174,8 +165,7 @@ def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None,
         if bare not in root_bares and bare not in provides_cache:
             provides_cache[bare] = rpc_provides(bare, net=net, get=get)
             to_fetch.update(provides_cache[bare])
-    for pkg in rpc_info(to_fetch, strict=False, net=net, get=get):
-        info_by_name[pkg["Name"]] = pkg
+    info_by_name = {pkg["Name"]: pkg for pkg in rpc_info(to_fetch, net=net, get=get)}
     # An exact root its own package satisfies resolves to it; the providers of
     # any other are looked up as a dependency's are (the second fetch adds only
     # packages not known yet, so it never changes this choice).
@@ -192,10 +182,9 @@ def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None,
         elif bare not in provides_cache:
             provides_cache[bare] = rpc_provides(bare, net=net, get=get)
             fallback_fetch.update(n for n in provides_cache[bare] if n not in info_by_name)
-    for pkg in rpc_info(fallback_fetch, strict=False, net=net, get=get):
-        info_by_name[pkg["Name"]] = pkg
-    explicit_pool = list(explicit_by_name.values())
-    ambiguous, seen_ambiguous = [], set()
+    info_by_name.update((pkg["Name"], pkg) for pkg in rpc_info(fallback_fetch, net=net, get=get))
+    explicit_pool = explicit_by_name.values()
+    ambiguous = {}
     for spec in spec_list:
         if spec in resolved:
             continue
@@ -213,21 +202,15 @@ def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None,
         if not matches:
             missing.append(spec)
             continue
-        by_name = {p["Name"]: p for p in matches}
         picked = choices.get(bare, "")
-        if picked:
-            if picked in by_name:
-                resolved[spec] = by_name[picked]
-            elif bare not in seen_ambiguous:
-                seen_ambiguous.add(bare)
-                ambiguous.append((bare, spec, sorted(matches, key=_candidate_display_key), picked))
-        elif len(matches) == 1:
-            resolved[spec] = matches[0]
-        elif bare not in seen_ambiguous:
-            seen_ambiguous.add(bare)
-            ambiguous.append((bare, spec, sorted(matches, key=_candidate_display_key), ""))
+        selected = (next((p for p in matches if p["Name"] == picked), None) if picked
+                    else matches[0] if len(matches) == 1 else None)
+        if selected is not None:
+            resolved[spec] = selected
+        else:
+            ambiguous.setdefault(bare, (bare, spec, matches, picked))
     if ambiguous:
-        raise AmbiguousProviderError(ambiguous)
+        raise AmbiguousProviderError(ambiguous.values())
     if strict and missing:
         raise RuntimeError("the AUR returned no recipe for: " + ", ".join(sorted(missing)))
     return resolved
@@ -317,52 +300,56 @@ def resolve_deps(names, *, providers=None, view=(), include_roots=False, net=Non
     )
     root_bases = set() if include_roots else {packages[n]["PackageBase"] for n in names if n in packages}
     nodes = {u for u in packages if u not in excluded and packages[u].get("PackageBase") not in root_bases}
-    deps_of = {u: set() for u in nodes}
-    rdeps = {u: [] for u in nodes}
+    graph = {u: set() for u in nodes}
     for u in nodes:
-        pkg = packages[u]
         for field in RPC_DEP_FIELDS:
-            for dep in pkg.get(field, []):
-                bare = dependency_name(dep)
-                matches = [v for v in nodes if v != u and dep_satisfied_by(
-                    dep, v, packages[v].get("Version", ""), packages[v].get("Provides", ()))]
-                if not matches:
-                    continue
-                picked = choices.get(bare)
-                targets = [picked] if picked in matches else matches
-                for target in targets:
-                    if target not in deps_of[u]:
-                        deps_of[u].add(target)
-                        rdeps[target].append(u)
-    in_deg = {u: len(deps_of[u]) for u in nodes}
-    ready = [u for u in nodes if in_deg[u] == 0]
-    heapq.heapify(ready)
-    order, remaining = [], set(nodes)
-    while remaining:
+            for dep in packages[u].get(field, []):
+                matches = {v for v in nodes if v != u and dep_satisfied_by(
+                    dep, v, packages[v].get("Version", ""), packages[v].get("Provides", ()))}
+                picked = choices.get(dependency_name(dep))
+                graph[u].update({picked} if picked in matches else matches)
+    return dependency_order(graph)
+
+
+def dependency_order(graph, *, first=(), alphabetical_cycles=False):
+    """Topological package order, prioritizing ready names in first.
+
+    RPC resolution breaks cycles by fewest unbuilt dependencies. Installed
+    rebuilds instead keep the original alphabetical fallback for cycle tails.
+    """
+    first, followers, ready = set(first), {name: [] for name in graph}, []
+    counts = {name: len(dependencies) for name, dependencies in graph.items()}
+    for name, dependencies in graph.items():
+        for dep in dependencies:
+            followers[dep].append(name)
+        if not dependencies:
+            heapq.heappush(ready, (name not in first, name))
+    order = []
+    while counts:
         if not ready:
-            heapq.heappush(ready, min(remaining, key=lambda u: (in_deg[u], u)))
-        u = heapq.heappop(ready)
-        if u not in remaining:
-            continue
-        remaining.remove(u)
-        order.append(u)
-        for w in rdeps[u]:
-            if w in remaining:
-                in_deg[w] -= 1
-                if in_deg[w] <= 0:
-                    heapq.heappush(ready, w)
+            if alphabetical_cycles:
+                return order + sorted(counts)
+            name = min(counts, key=lambda n: (counts[n], n))
+        else:
+            _, name = heapq.heappop(ready)
+        counts.pop(name)
+        order.append(name)
+        for other in followers[name]:
+            if other in counts:
+                counts[other] -= 1
+                if not counts[other]:
+                    heapq.heappush(ready, (other not in first, other))
     return order
 
 
 def show_keys(base, owners, fields, metadata):
-    def shown(value):
-        return "".join(c for c in value if c.isprintable() and not c.isspace())[:300] or "-"
-
-    signed = [shown(value) for key, values in fields.items() if re.fullmatch(r"source(_[A-Za-z0-9_]+)?", key)
-              for value in values if re.search(r"\.(sig|asc|sign)$|[?&]signed$", value)]
-    for key in fields.get("validpgpkeys", []):
-        if key:
-            print(base, key, ",".join(sorted(owners)), shown(metadata.get("url", ["-"])[0]), " ".join(signed) or "-")
+    urls = [metadata.get("url", ["-"])[0], *(value for key, values in fields.items()
+            if re.fullmatch(r"source(_[A-Za-z0-9_]+)?", key) for value in values
+            if re.search(r"\.(sig|asc|sign)$|[?&]signed$", value))]
+    source, *signed = ("".join(c for c in value if c.isprintable() and not c.isspace())[:300] or "-"
+                       for value in urls)
+    for key in filter(None, fields.get("validpgpkeys", [])):
+        print(base, key, ",".join(sorted(owners)), source, " ".join(signed) or "-")
 
 
 def keys(names, view=(), *, providers=None, net=None, get=None):
@@ -428,16 +415,11 @@ def patched(patch_dir, mode, names, *, providers=None):
     if mode == "asked":
         need = patches.intersection(names)
     else:
-        def policy(dep):
-            name = dependency_name(dep)
-            if not pacman_found("-T", dep):
-                if name in patches:
-                    return name, False
-                if not pacman_found("-Sp", dep):
-                    return dep, True
-            return None
-
-        _, dependencies = dependency_closure({name: {name} for name in names}, policy, providers=providers)
+        _, dependencies = dependency_closure(
+            {name: {name} for name in names},
+            lambda dep: None if pacman_found("-T", dep) else (
+                (name, False) if (name := dependency_name(dep)) in patches else
+                None if pacman_found("-Sp", dep) else (dep, True)), providers=providers)
         need = patches.intersection(dependencies.keys() - set(names))
     for pkg in rpc_info(need, strict=True):
         base = pkg.get("PackageBase", "")
@@ -446,58 +428,39 @@ def patched(patch_dir, mode, names, *, providers=None):
         print(pkg["Name"], base)
 
 
-def _pop_providers_opt(args):
-    """(--providers PATH given before any --, the other arguments in order)."""
-    providers_path, rest, items = None, [], iter(args)
-    for arg in items:
-        if arg == "--":
-            rest += [arg, *items]
-        elif arg == "--providers":
-            providers_path = next(items, None)
-            if providers_path is None:
-                raise ValueError("--providers requires a path")
-        else:
-            rest.append(arg)
-    return providers_path, rest
-
-
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        raise SystemExit("locachy-aur: action required")
-    action, *raw_args = sys.argv[1:]
+    parser = argparse.ArgumentParser(prog="locachy-aur", allow_abbrev=False)
+    sub = parser.add_subparsers(dest="action", required=True)
+    names = ("names", {"nargs": "+"})
+    lsys.add_subcommands(sub, {
+        "keys": dict(args=(("--installation-db", {"nargs": 3}), names)),
+        "patched": dict(args=(("patch_dir",), ("mode", {"choices": ("asked", "deps")}), names)),
+        "resolve-deps": dict(args=(("--include-roots", {"action": "store_true"}), names)),
+        "set-provider": dict(args=(("capability",), ("package",))),
+        "clear-provider": dict(args=(("capability",),)),
+        "providers": {},
+    })
+    flags = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    flags.add_argument("--providers")
+    raw = sys.argv[1:]
+    end = raw.index("--") if "--" in raw else len(raw)
+    opts, remaining = flags.parse_known_args(raw[:end])
+    args = parser.parse_args(remaining + raw[end:])
     try:
-        providers_path, args = _pop_providers_opt(raw_args)
-        providers_map = read_providers(providers_path) if providers_path is not None else None
-        if action == "keys" and args:
-            if args[0] == "--installation-db":
-                keys(args[4:], args[1:4], providers=providers_map)
-            else:
-                keys(args, providers=providers_map)
-        elif action == "patched" and len(args) >= 3 and args[1] in ("asked", "deps"):
-            patched(args[0], args[1], args[2:], providers=providers_map)
-        elif action == "resolve-deps" and args:
-            include_roots = False
-            while args and args[0].startswith("--"):
-                flag = args.pop(0)
-                if flag == "--include-roots":
-                    include_roots = True
-                elif flag == "--":
-                    break
-                else:
-                    raise ValueError(f"unknown option: {flag}")
-            if not args:
-                raise ValueError("resolve-deps requires package names")
-            for name in resolve_deps(args, providers=providers_map, include_roots=include_roots):
-                print(name)
-        elif action == "set-provider" and len(args) == 2:
-            set_provider(args[0], args[1], providers_path)
-        elif action == "clear-provider" and len(args) == 1:
-            set_provider(args[0], None, providers_path)
-        elif action == "providers" and not args:
-            for cap, pkg in sorted(read_providers(providers_path).items()):
+        if args.action in ("set-provider", "clear-provider"):
+            set_provider(args.capability, getattr(args, "package", None), opts.providers)
+        elif args.action == "providers":
+            for cap, pkg in sorted(read_providers(opts.providers).items()):
                 print(f"{cap}={pkg}")
         else:
-            raise ValueError(f"unknown action: {action}")
+            providers = read_providers(opts.providers) if opts.providers is not None else None
+            if args.action == "keys":
+                keys(args.names, args.installation_db or (), providers=providers)
+            elif args.action == "patched":
+                patched(args.patch_dir, args.mode, args.names, providers=providers)
+            else:
+                for name in resolve_deps(args.names, providers=providers, include_roots=args.include_roots):
+                    print(name)
     except AmbiguousProviderError as err:
         sys.stdout.write(format_provider_choices(err.ambiguous))
         sys.stdout.flush()

@@ -50,6 +50,10 @@ uint32_t argb_blend(uint32_t dst, uint32_t src);
 /* A pointer's axis events for a program that scrolls nowhere (the same
  * signature as wl_pointer_listener.axis, which takes a wl_fixed_t). */
 void wl_noop_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, int32_t value);
+void wl_noop_touch_frame(void *data, struct wl_touch *t);
+
+/* Try the default display at most retries times, waiting step_ms between failures. */
+struct wl_display *wl_display_connect_wait(int retries, int step_ms);
 
 /* A rounded rectangle (radius r) into W x H ARGB pixels, clipped to them:
  * filled, or (line > 0) only its border that wide; opaque argb is written,
@@ -127,11 +131,6 @@ int wl_shm_frame_begin(struct wl_shm_frame *frame, const struct wl_shm_frame_spe
  * Frame pacing and compositor ownership end on separate protocol events. */
 void wl_shm_frame_end(struct wl_shm_frame *frame, const int damage[4]); /* x, y, w, h */
 void wl_shm_frame_abort(struct wl_shm_frame *frame);
-
-/* buf attached to surf and all of it (bw x bh buffer pixels) damaged and
- * committed, shown at lw x lh logical pixels when viewport is not NULL. */
-void wl_surface_commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
-                              int lw, int lh, int bw, int bh);
 
 /* The pointer's cursor: the XCURSOR_THEME at XCURSOR_SIZE (24) times the
  * screen's scale rounded up, the first of names the theme has (NULL hides).

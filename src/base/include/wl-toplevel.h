@@ -14,6 +14,7 @@
 struct wl_array;
 struct wl_output;
 struct wl_registry;
+struct wl_seat;
 struct zwlr_foreign_toplevel_handle_v1;
 struct zwlr_foreign_toplevel_manager_v1;
 
@@ -50,6 +51,7 @@ struct wl_toplevel_ops {
     size_t elem_size;
     int prepend;     /* 1: new windows first; 0: in the order they came */
     int keep_closed;
+    int resolve_owner; /* cache the direct owner before app_id and QEMU title hooks */
     void (*on_new)(struct wl_toplevel *t);
     void (*on_title)(struct wl_toplevel *t, int qemu); /* qemu: title-dependent owner, e.g. a QEMU window */
     void (*on_app_id)(struct wl_toplevel *t);
@@ -74,6 +76,9 @@ int wl_toplevel_list_bind(struct wl_toplevel_list *l, struct wl_registry *r, uin
                           uint32_t version);
 /* t->next: the wl_toplevel_next_fn of a wl_toplevel_list. */
 struct wl_toplevel *wl_toplevel_next(struct wl_toplevel *t);
+
+/* With a live handle and seat, restore a minimized window before activating it. */
+void wl_toplevel_activate(struct wl_toplevel *t, struct wl_seat *seat);
 
 /* Remove the screen from every window in the list. */
 void wl_toplevel_drop_output(struct wl_toplevel *first, struct wl_output *o);

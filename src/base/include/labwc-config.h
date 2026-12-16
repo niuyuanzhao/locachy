@@ -21,7 +21,7 @@ struct labwc_render_spec {
     /* Comma/space-separated key specs. NULL uses key defaults, except IME:
      * NULL or empty leaves its bindings out. An empty value disables a key. */
     const char *terminal, *home, *lock, *search, *tablet, *ime;
-    int full; /* false: key bindings only (seat fallback) */
+    int full; /* false: fallback key bindings and click/scroll policy */
     int pointer_speed_tenths;
     enum labwc_click_mode clicks;
     enum labwc_touchpad_scroll touchpad_scroll;
@@ -33,6 +33,11 @@ struct labwc_render_spec {
 /* Render the line-oriented labwc template to an allocated NUL-terminated
  * buffer. The caller owns it and decides how to publish it. */
 int labwc_render(const struct labwc_render_spec *s, char **xml, size_t *len);
+/* Render the seat fallback from layered rc settings, without IME bindings.
+ * Unreadable settings are logged and use defaults; output ownership and
+ * render errors are the same as labwc_render(). */
+int labwc_render_from_rc(const char *template_path, char **xml, size_t *len,
+                         void (*bad_key)(const char *rc_key, const char *key, void *arg), void *arg);
 
 struct rc_idle_policy {
     int auto_lock, lock_high, auto_blank;

@@ -818,6 +818,19 @@ class Updater(Base):
             "foot\trecipe\tfoot\t\t/usr/bin/foot\t\t1\t"])
         self.assertNotIn("LOCACHY_PRESETS", (SOURCE / "link/locachy-pkg").read_text())
 
+    def test_catalog_directories_are_0755_under_umask_077(self):
+        old_umask = os.umask(0o077)
+        try:
+            (self.conf / "edge.conf").write_text(EDGE)
+            self.install()
+            c2 = self.commit({"apps/edge.conf": EDGE.replace('network="1"', 'network="0"')}, "Edge offline")
+            apps.fetch(str(self.apps_dir), self.url, "main")
+            apps.apply(str(self.apps_dir), c2, str(self.conf), str(self.signers), self.url, "main")
+        finally:
+            os.umask(old_umask)
+        for path in (self.apps_dir, self.catalog(), self.apps_dir / "repo.git", self.apps_dir / "baseline"):
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o755, f"{path} mode")
+
 
 if __name__ == "__main__":
     unittest.main()

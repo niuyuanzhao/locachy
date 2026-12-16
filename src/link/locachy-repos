@@ -69,8 +69,8 @@ What it writes is 0644 whatever its caller's umask: pacman as the build user
 """
 import argparse
 import contextlib
-import ctypes
 import datetime
+from functools import partial
 import email.utils
 import glob
 import json
@@ -92,6 +92,7 @@ sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/l
                 if d not in sys.path]
 import locachy_config  # noqa: E402
 import locachy_network  # noqa: E402
+import locachy_stack  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 RC_CONF = "/etc/locachy/rc.conf"
@@ -215,10 +216,10 @@ def resolvable(conf_text, leaves, dbpath):
     conf_text have, as the stack resolves them: the databases are fetched
     aside (raw), merged into dbpath's sync (locachy_stack), and pacman
     resolves against that."""
-    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=".conf") as f:
         f.write(conf_text)
+        f.flush()
         conf = f.name
-    try:
         import locachy_stack as _stack
         _stack.fetch_merged(conf, dbpath, net=in_net)
         base = ["pacman", "--config", conf, "--dbpath", dbpath, "--logfile", "/dev/null", "-Sp", "--print-format", "%n"]
@@ -226,8 +227,6 @@ def resolvable(conf_text, leaves, dbpath):
             return set(leaves)
         return {leaf for leaf in leaves
                 if subprocess.run(base + [leaf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0}
-    finally:
-        os.unlink(conf)
 
 
 def cmd_apply(args):
@@ -639,22 +638,7 @@ IN_CLOSE_WRITE, IN_MOVED_TO, IN_DELETE = 0x8, 0x80, 0x200  # <sys/inotify.h>
 
 
 def change_watch(folders):
-    """An inotify descriptor (Linux; Python has no binding of its own) that
-    is readable once a file in one of folders has been written, replaced or
-    removed: rc.conf (settings writes it by rename), the ranking record.
-    None where there is none; the timer then wakes at RECHECK."""
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-    except (OSError, AttributeError):
-        return None
-    if fd < 0:
-        return None
-    for d in folders:
-        if libc.inotify_add_watch(fd, os.fsencode(d), IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE) < 0:
-            os.close(fd)
-            return None
-    return fd
+    return lsys.inotify_open(folders, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE)
 
 
 def sleep_until(when, watch=None):
@@ -682,19 +666,6 @@ def next_text(d, rc, now=None):
     return "off" if due is None else "now" if due <= now else time.strftime("%Y-%m-%d %H:%M", time.localtime(due))
 
 
-def _pacman_gpgdir(config_path):
-    """GPGDir from config_path via pacman-conf, falling back to /etc/pacman.d/gnupg."""
-    try:
-        p = subprocess.run(["pacman-conf", "--config", config_path, "GPGDir"],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           env=dict(os.environ, LC_ALL="C"))
-        if p.returncode == 0 and (val := p.stdout.strip()):
-            return val
-    except OSError:
-        pass
-    return "/etc/pacman.d/gnupg"
-
-
 def _upgrade_keyrings(sync_merged_dir, conf_path, kr_pkgs, damaged, dbpath, stack):
     """Upgrade outdated or reinstall damaged *-keyring packages from sync_merged_dir.
     Uses a private mount namespace (with_local) so host /var/lib/pacman/sync is never
@@ -702,21 +673,7 @@ def _upgrade_keyrings(sync_merged_dir, conf_path, kr_pkgs, damaged, dbpath, stac
     if not kr_pkgs:
         return []
     import locachy_transaction as tx
-    p = subprocess.run(["pacman", "-Sl", "--dbpath", sync_merged_dir, "--config", conf_path],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                       env=dict(os.environ, LC_ALL="C"))
-    if p.returncode != 0:
-        detail = (p.stderr or p.stdout or "").strip()[-400:]
-        raise RuntimeError(f"pacman -Sl failed while checking keyring packages: {detail or p.returncode}")
-    kr_set = set(kr_pkgs)
-    newest = {}
-    for line in p.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        pkg, ver = parts[1], parts[2]
-        if pkg in kr_set and (pkg not in newest or stack.vercmp(ver, newest[pkg]) > 0):
-            newest[pkg] = ver
+    newest = locachy_stack.sync_versions(conf_path, sync_merged_dir, filter_names=kr_pkgs, compare=stack.vercmp)
     installed = stack.local_db_records(os.path.join(dbpath, "local"))
     to_install = [
         pkg for pkg in kr_pkgs
@@ -750,19 +707,18 @@ def _bootstrap_keyring_upgrade(config_path, kr_pkgs, damaged, dbpath, gpgdir, wo
     Each section is copied whole, its header line and every directive (SigLevel
     too) untouched; what precedes the first section is none."""
     with open(config_path, encoding="utf-8", errors="replace") as f:
-        chunks = re.split(r"(?m)^(?=[^\S\n]*\[.*\][^\S\n]*$)", f.read())[1:]
-    named = [(chunk.split("\n", 1)[0].strip()[1:-1].strip(), chunk) for chunk in chunks]
-    options_text = "".join(text for name, text in named if name == "options")
-    repo_sections = [(name, text) for name, text in named if name != "options"]
-    if not options_text or not repo_sections:
+        conf_text = f.read()
+    names = [name for name, _ in locachy_stack.pacman_conf_sections(conf_text) if name is not None]
+    if "options" not in names or not (repos := [name for name in names if name != "options"]):
         return []
     partial_sync = os.path.join(work_dir, "partial-raw", "sync")
     partial_merged = os.path.join(work_dir, "partial-merged")
     os.makedirs(partial_sync, mode=0o755, exist_ok=True)
     verified = []
-    for idx, (repo_name, repo_text) in enumerate(repo_sections):
+    for idx, repo_name in enumerate(repos):
         single_conf = os.path.join(work_dir, f"single-{idx}.conf")
-        locachy_config.write_dropin(single_conf, options_text + "\n" + repo_text)
+        locachy_config.write_dropin(single_conf, locachy_stack.rewrite_pacman_conf_sections(
+            conf_text, drop={None, *repos} - {repo_name}))
         one_raw = os.path.join(work_dir, f"single-{idx}", "raw")
         try:
             stack.fetch_merged(single_conf, os.path.join(work_dir, f"single-{idx}", "merged"), raw_dir=one_raw,
@@ -775,13 +731,14 @@ def _bootstrap_keyring_upgrade(config_path, kr_pkgs, damaged, dbpath, gpgdir, wo
         db_src = os.path.join(one_raw, "sync", repo_name + ".db")
         if os.path.isfile(db_src):
             stack.place_db_with_sig(db_src, os.path.join(partial_sync, repo_name + ".db"))
-            verified.append((repo_name, repo_text))
+            verified.append(repo_name)
     if not verified:
         return []
     subset_conf = os.path.join(work_dir, "subset.conf")
-    locachy_config.write_dropin(subset_conf, options_text + "\n" + "\n".join(text for _, text in verified))
+    locachy_config.write_dropin(subset_conf, locachy_stack.rewrite_pacman_conf_sections(
+        conf_text, drop={None, *repos} - set(verified)))
     os.makedirs(os.path.join(partial_merged, "local"), mode=0o755, exist_ok=True)
-    stack.merge(partial_sync, os.path.join(partial_merged, "sync"), [name for name, _ in verified])
+    stack.merge(partial_sync, os.path.join(partial_merged, "sync"), verified)
     return _upgrade_keyrings(partial_merged, subset_conf, kr_pkgs, damaged, dbpath, stack)
 
 
@@ -790,7 +747,7 @@ def cmd_keyring(args):
     import locachy_install_keys as install_keys
     import locachy_stack as stack
 
-    gpgdir = _pacman_gpgdir(args.config)
+    gpgdir = "\n".join(locachy_stack.pacman_conf_values(args.config, "GPGDir", check=False)) or "/etc/pacman.d/gnupg"
     # Step 2: restore ALHP keyring files if referenced by pacman.conf and missing.
     conf_text = lsys.read_text_or(args.config)
     if "alhp-mirrorlist" in conf_text and (
@@ -852,9 +809,9 @@ def cmd_keyring(args):
                                local_db=local_db if use_check_db else None, gpgdir=gpgdir,
                                net=in_net, timeout=300, disable_sandbox_filesystem=True)
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-        utc_now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         print(f"locachy-repos: keyring verification failed: {e}", file=sys.stderr)
-        print(f"locachy-repos: system UTC time: {utc_now}", file=sys.stderr)
+        print(f"locachy-repos: system UTC time: {now}", file=sys.stderr)
         print("locachy-repos: check system clock/NTP accuracy; if LOCachy source updated, run:\n"
               "  sudo locachy-pkg source-update\n"
               "If an upstream repository rotated its signing key, verify the fingerprint with upstream and run:\n"
@@ -893,9 +850,7 @@ PKG_LOCK_FD = -1
 DOMAIN_LOCK_PATH = "/run/locachy/pkg.lock"
 
 
-def jobs_helper():
-    import locachy_jobs
-    return locachy_jobs
+jobs_helper = partial(lsys.load_helper, "locachy_jobs", __file__)
 
 
 def job_route(args):

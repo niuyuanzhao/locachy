@@ -57,63 +57,18 @@ static struct hw_cat_cache hw_cache[NHWCATS];
 static struct hw_row *hw_rows = hw_cache[0].rows;
 static int nhw_rows, nhw_sensors, nhw_gpus, hw_spark_n, hw_cat, hw_pending, about_summary_loaded;
 static struct hw_sensor hw_sensors[HW_MAX_SENSORS];
-static double hw_spark[HW_SPARK_LEN], hw_rapl_prev_time, hw_rapl_watts = -1.0;
-static unsigned long long hw_rapl_prev_uj;
+static double hw_spark[HW_SPARK_LEN];
 static char hw_spark_key[120];
 static char about_hw_model[128], about_cpu_brand[128], about_mem_total[64], about_kernel_ver[96], about_os_ver[96];
 static struct ui_app hw_ui;
 
-/* --- File, formatting, and row helpers (stdio test seam for fixture roots) --- */
-
-static int hw_read_fmt(char *out, size_t size, const char *fmt, ...)
-{
-    char path[1024];
-    va_list ap; va_start(ap, fmt); vsnprintf(path, sizeof path, fmt, ap); va_end(ap);
-    out[0] = '\0';
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    int got = fgets(out, (int)size, f) != NULL;
-    fclose(f);
-    if (!got) { out[0] = '\0'; return -1; }
-    out[strcspn(out, "\r\n")] = '\0';
-    size_t len = strlen(out);
-    while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t')) out[--len] = '\0';
-    char *s = out + strspn(out, " \t");
-    if (s != out) memmove(out, s, strlen(s) + 1);
-    return 0;
-}
-
-static long long hw_read_ll_fmt(int *ok, const char *fmt, ...)
-{
-    char path[1024], buf[64], *end = NULL;
-    va_list ap; va_start(ap, fmt); vsnprintf(path, sizeof path, fmt, ap); va_end(ap);
-    if (ok) *ok = 0;
-    if (hw_read_fmt(buf, sizeof buf, "%s", path) != 0 || !buf[0]) return 0;
-    errno = 0;
-    long long v = strtoll(buf, &end, 0);
-    if (errno || end == buf) return 0;
-    if (ok) *ok = 1;
-    return v;
-}
-
-static int hw_dmi_ok(const char *s)
-{
-    static const char *const junk[] = {
-        "To be filled by O.E.M.", "Default string", "System Product Name", "System Version",
-        "Not Applicable", "None", "Unspecified", "Not Specified", "Unknown", "INVALID", "0123456789"
-    };
-    if (!s || !s[0]) return 0;
-    for (size_t i = 0; i < sizeof junk / sizeof junk[0]; i++)
-        if (strcasecmp(s, junk[i]) == 0) return 0;
-    return 1;
-}
+/* --- Hardware report rows and upstream readers --- */
 
 static struct hw_row *hw_push(int kind, const char *key, const char *val, enum theme_role role)
 {
     if (nhw_rows >= HW_MAX_ROWS || ((kind == HWROW_KV || kind == HWROW_NOTE) && (!val || !val[0]))) return NULL;
     struct hw_row *r = &hw_rows[nhw_rows++];
-    memset(r, 0, sizeof *r);
-    r->kind = kind; r->value_role = role; r->sensor_idx = -1;
+    *r = (struct hw_row){ .kind = kind, .value_role = role, .sensor_idx = -1 };
     base_copy_z(r->key, sizeof r->key, key);
     base_copy_z(r->val, sizeof r->val, val);
     return r;
@@ -136,11 +91,20 @@ static void hw_read_link_basename(const char *path, char *out, size_t size)
     base_copy_z(out, size, base ? base + 1 : buf);
 }
 
-/* An upstream hardware tool's output: run_command_status's result, -2 when the
- * tool is not installed. */
-static int hw_run_tool(char *const argv[], char *buf, size_t size, int timeout_ms)
+/* The caller owns the captured output. SMART also uses nonzero exit bits;
+ * collectors that require a clean exit pass NULL for exit_status. */
+static char *hw_tool_capture(char *const argv[], size_t cap, const char **missing, int *exit_status)
 {
-    return access(argv[0], X_OK) != 0 ? -2 : run_command_status(argv, buf, size, timeout_ms);
+    if (exit_status) *exit_status = -1;
+    if (access(argv[0], X_OK) != 0) return NULL;
+    *missing = NULL;
+    char *buf = malloc(cap);
+    if (!buf) return NULL;
+    int rc = run_command_status(argv, buf, cap, exit_status ? 5000 : 3000);
+    if (exit_status) *exit_status = rc;
+    if (!rc || (exit_status && rc > 0)) return buf;
+    free(buf);
+    return NULL;
 }
 
 struct hw_kv_field { const char *key; char *dst; size_t sz; };
@@ -149,13 +113,12 @@ struct hw_cpuinfo {
     int logical, phys_cores;
 };
 
-static int hw_scan_kv(const char *path, char sep, const struct hw_kv_field *map, size_t nmap,
-                      const char *count_key, int *count_out, const char *int_key, int *int_out)
+static void hw_scan_kv(const char *path, char sep, const struct hw_kv_field *map, size_t nmap,
+                       const char *count_key, int *count_out, const char *int_key, int *int_out)
 {
     FILE *f = fopen(path, "r");
-    if (!f) return -1;
     char line[4096];
-    while (fgets(line, sizeof line, f)) {
+    while (f && fgets(line, sizeof line, f)) {
         char *c = strchr(line, sep);
         if (!c) continue;
         *c++ = '\0'; c += strspn(c, " \t"); c[strcspn(c, "\r\n")] = '\0';
@@ -166,8 +129,7 @@ static int hw_scan_kv(const char *path, char sep, const struct hw_kv_field *map,
         else for (size_t i = 0; i < nmap; i++)
             if (!map[i].dst[0] && !strcmp(line, map[i].key)) { base_copy_z(map[i].dst, map[i].sz, c); break; }
     }
-    fclose(f);
-    return 0;
+    if (f) fclose(f);
 }
 
 static void hw_read_cpuinfo(struct hw_cpuinfo *out)
@@ -214,19 +176,21 @@ static void load_about_summary(void)
 {
     char dmi[5][64], pretty[64] = "", commit[64];
     static const char *const df[5] = { "sys_vendor", "product_name", "product_version", "product_family", "bios_version" };
-    for (int i = 0; i < 5; i++) hw_read_fmt(dmi[i], sizeof dmi[0], "%s/class/dmi/id/%s", HW_SYS_ROOT, df[i]);
-    const char *maker = hw_dmi_ok(dmi[0]) ? dmi[0] : "", *name = NULL;
-    if (hw_dmi_ok(dmi[1]) && dmi[1][strcspn(dmi[1], " \t")] == '\0' && dmi[1][strcspn(dmi[1], "0123456789")] != '\0')
-        name = (hw_dmi_ok(dmi[2]) && dmi[2][strcspn(dmi[2], " \t")] != '\0') ? dmi[2] :
-               (hw_dmi_ok(dmi[3]) && dmi[3][strcspn(dmi[3], " \t")] != '\0') ? dmi[3] : NULL;
+    for (size_t i = 0; i < sizeof df / sizeof *df; i++) {
+        base_read_attr(HW_SYS_ROOT, "class/dmi/id", df[i], dmi[i], sizeof dmi[i]);
+        if (!base_dmi_meaningful(dmi[i])) dmi[i][0] = '\0';
+    }
+    const char *maker = dmi[0], *name = NULL;
+    if (!strpbrk(dmi[1], " \t") && dmi[1][strcspn(dmi[1], "0123456789")])
+        for (int i = 2; i < 4 && !name; i++) if (strpbrk(dmi[i], " \t")) name = dmi[i];
     about_hw_model[0] = '\0';
     if (name) snprintf(about_hw_model, sizeof about_hw_model, "%.28s%s%.48s (%.24s)", maker, maker[0] ? " " : "", name, dmi[1]);
-    else if (hw_dmi_ok(dmi[1])) snprintf(about_hw_model, sizeof about_hw_model, "%.32s%s%.56s", maker, maker[0] ? " " : "", dmi[1]);
-    if (hw_dmi_ok(dmi[4]) && strlen(about_hw_model) + strlen(dmi[4]) + 10 < sizeof about_hw_model)
+    else if (dmi[1][0]) snprintf(about_hw_model, sizeof about_hw_model, "%.32s%s%.56s", maker, maker[0] ? " " : "", dmi[1]);
+    if (dmi[4][0] && strlen(about_hw_model) + strlen(dmi[4]) + 10 < sizeof about_hw_model)
         snprintf(about_hw_model + strlen(about_hw_model), sizeof about_hw_model - strlen(about_hw_model),
                  "%sBIOS %s", about_hw_model[0] ? ", " : "", dmi[4]);
 
-    if (hw_read_fmt(about_kernel_ver, sizeof about_kernel_ver, "%s/sys/kernel/osrelease", HW_PROC_ROOT) != 0) {
+    if (base_read_attr(HW_PROC_ROOT, NULL, "sys/kernel/osrelease", about_kernel_ver, sizeof about_kernel_ver) != 0) {
         struct utsname u; if (uname(&u) == 0) base_copy_z(about_kernel_ver, sizeof about_kernel_ver, u.release);
     }
     struct hw_cpuinfo ci; hw_read_cpuinfo(&ci);
@@ -246,7 +210,7 @@ static void load_about_summary(void)
     hw_scan_kv(HW_OS_RELEASE, '=', &osf, 1, NULL, NULL, NULL, NULL);
     char *pv = pretty; if (*pv == '"') { pv++; char *q = strchr(pv, '"'); if (q) *q = '\0'; }
     if (!*pv) pv = "LOCachy";
-    if (hw_read_fmt(commit, sizeof commit, "%s", HW_SOURCE_COMMIT) == 0 && strlen(commit) >= 7)
+    if (base_read_attr("", NULL, HW_SOURCE_COMMIT, commit, sizeof commit) == 0 && strlen(commit) >= 7)
         snprintf(about_os_ver, sizeof about_os_ver, "%.64s (%.7s)", pv, commit);
     else base_copy_z(about_os_ver, sizeof about_os_ver, pv);
     about_summary_loaded = 1;
@@ -256,17 +220,15 @@ static void add_about_system_notes(void)
 {
     if (!about_summary_loaded) load_about_summary();
     char line[128];
-    if (about_os_ver[0] || about_kernel_ver[0]) {
-        if (about_os_ver[0] && about_kernel_ver[0]) snprintf(line, sizeof line, _("System: %.52s, Linux %.44s"), about_os_ver, about_kernel_ver);
-        else snprintf(line, sizeof line, _("System: %.96s"), about_os_ver[0] ? about_os_ver : about_kernel_ver);
-        add_entry(E_NOTE, line);
-    }
+    if (about_os_ver[0] && about_kernel_ver[0])
+        snprintf(line, sizeof line, _("System: %.52s, Linux %.44s"), about_os_ver, about_kernel_ver);
+    else snprintf(line, sizeof line, _("System: %.96s"), about_os_ver[0] ? about_os_ver : about_kernel_ver);
+    if (about_os_ver[0] || about_kernel_ver[0]) add_entry(E_NOTE, line);
     if (about_hw_model[0]) { snprintf(line, sizeof line, _("Model: %.104s"), about_hw_model); add_entry(E_NOTE, line); }
-    if (about_cpu_brand[0] || about_mem_total[0]) {
-        if (about_cpu_brand[0] && about_mem_total[0]) snprintf(line, sizeof line, _("Hardware: %.76s, %.24s RAM"), about_cpu_brand, about_mem_total);
-        else snprintf(line, sizeof line, _("Hardware: %.96s"), about_cpu_brand[0] ? about_cpu_brand : about_mem_total);
-        add_entry(E_NOTE, line);
-    }
+    if (about_cpu_brand[0] && about_mem_total[0])
+        snprintf(line, sizeof line, _("Hardware: %.76s, %.24s RAM"), about_cpu_brand, about_mem_total);
+    else snprintf(line, sizeof line, _("Hardware: %.96s"), about_cpu_brand[0] ? about_cpu_brand : about_mem_total);
+    if (about_cpu_brand[0] || about_mem_total[0]) add_entry(E_NOTE, line);
 }
 
 /* --- 1. Processor --- */
@@ -314,49 +276,50 @@ static void hw_collect_cpu(void)
         hw_push(HWROW_KV, _("Key extensions"), feat, THEME_FG);
     }
 
-    for (int idx = 0, sec = 0; idx < 6; idx++) {
-        char lvl[16], ctype[32], csize[32], ways[16], shared[64], k[64];
-        if (hw_read_fmt(lvl, sizeof lvl, "%s/devices/system/cpu/cpu0/cache/index%d/level", HW_SYS_ROOT, idx) != 0) break;
-        hw_read_fmt(ctype, sizeof ctype, "%s/devices/system/cpu/cpu0/cache/index%d/type", HW_SYS_ROOT, idx);
-        hw_read_fmt(csize, sizeof csize, "%s/devices/system/cpu/cpu0/cache/index%d/size", HW_SYS_ROOT, idx);
-        hw_read_fmt(ways, sizeof ways, "%s/devices/system/cpu/cpu0/cache/index%d/ways_of_associativity", HW_SYS_ROOT, idx);
-        hw_read_fmt(shared, sizeof shared, "%s/devices/system/cpu/cpu0/cache/index%d/shared_cpu_list", HW_SYS_ROOT, idx);
-        if (!sec) { hw_push(HWROW_SECTION, _("Cache Hierarchy"), "", 0); sec = 1; }
+    for (int idx = 0; idx < 6; idx++) {
+        char sub[64], lvl[16], ctype[32], csize[32], ways[16], shared[64], k[64];
+        snprintf(sub, sizeof sub, "devices/system/cpu/cpu0/cache/index%d", idx);
+        if (base_read_attr(HW_SYS_ROOT, sub, "level", lvl, sizeof lvl) != 0) break;
+        base_read_attr(HW_SYS_ROOT, sub, "type", ctype, sizeof ctype);
+        base_read_attr(HW_SYS_ROOT, sub, "size", csize, sizeof csize);
+        base_read_attr(HW_SYS_ROOT, sub, "ways_of_associativity", ways, sizeof ways);
+        base_read_attr(HW_SYS_ROOT, sub, "shared_cpu_list", shared, sizeof shared);
+        if (!idx) hw_push(HWROW_SECTION, _("Cache Hierarchy"), "", 0);
         snprintf(k, sizeof k, "L%s %s", lvl, ctype);
         if (ways[0] && shared[0]) hw_kvf(THEME_FG, k, _("%s (%s-way, CPUs %s)"), csize, ways, shared);
         else hw_push(HWROW_KV, k, csize, THEME_FG);
     }
 
-    char drv[64], gov[64], epp[64], path[256];
-    hw_read_fmt(drv, sizeof drv, "%s/devices/system/cpu/cpu0/cpufreq/scaling_driver", HW_SYS_ROOT);
-    hw_read_fmt(gov, sizeof gov, "%s/devices/system/cpu/cpu0/cpufreq/scaling_governor", HW_SYS_ROOT);
-    hw_read_fmt(epp, sizeof epp, "%s/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", HW_SYS_ROOT);
+    char drv[64], gov[64], epp[64];
+    const char *freq = "devices/system/cpu/cpu0/cpufreq";
+    base_read_attr(HW_SYS_ROOT, freq, "scaling_driver", drv, sizeof drv);
+    base_read_attr(HW_SYS_ROOT, freq, "scaling_governor", gov, sizeof gov);
+    base_read_attr(HW_SYS_ROOT, freq, "energy_performance_preference", epp, sizeof epp);
     if (drv[0] || gov[0]) {
         hw_push(HWROW_SECTION, _("Frequency & Power Scaling"), "", 0);
-        if (drv[0] && gov[0]) {
-            if (epp[0]) hw_kvf(THEME_FG, _("Scaling driver"), _("%s (governor: %s, EPP: %s)"), drv, gov, epp);
-            else hw_kvf(THEME_FG, _("Scaling driver"), _("%s (governor: %s)"), drv, gov);
-        }
+        if (drv[0] && gov[0])
+            hw_kvf(THEME_FG, _("Scaling driver"), epp[0] ? _("%s (governor: %s, EPP: %s)") : _("%s (governor: %s)"), drv, gov, epp);
         for (int c = 0, shown = 0; c < ci.logical && c < 32 && shown < 16; c++) {
-            int ok_c = 0, ok_n = 0, ok_x = 0;
-            long long cur = hw_read_ll_fmt(&ok_c, "%s/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", HW_SYS_ROOT, c);
-            long long mn = hw_read_ll_fmt(&ok_n, "%s/devices/system/cpu/cpu%d/cpufreq/cpuinfo_min_freq", HW_SYS_ROOT, c);
-            long long mx = hw_read_ll_fmt(&ok_x, "%s/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", HW_SYS_ROOT, c);
-            if (!ok_c) continue;
+            char sub[64]; long long cur, mn, mx;
+            snprintf(sub, sizeof sub, "devices/system/cpu/cpu%d/cpufreq", c);
+            if (base_read_attr_ll(HW_SYS_ROOT, sub, "scaling_cur_freq", &cur) < 0) continue;
+            int range = base_read_attr_ll(HW_SYS_ROOT, sub, "cpuinfo_min_freq", &mn) == 0 &&
+                        base_read_attr_ll(HW_SYS_ROOT, sub, "cpuinfo_max_freq", &mx) == 0 && mx > 0;
             char k[32]; snprintf(k, sizeof k, "CPU %d", c);
-            if (ok_n && ok_x && mx > 0) hw_kvf(THEME_FG, k, _("%.0f MHz  (range %.0f - %.0f MHz)"), cur / 1000.0, mn / 1000.0, mx / 1000.0);
+            if (range) hw_kvf(THEME_FG, k, _("%.0f MHz  (range %.0f - %.0f MHz)"), cur / 1000.0, mn / 1000.0, mx / 1000.0);
             else hw_kvf(THEME_FG, k, "%.0f MHz", cur / 1000.0);
             shown++;
         }
     }
 
-    snprintf(path, sizeof path, "%s/devices/system/cpu/vulnerabilities", HW_SYS_ROOT);
+    char path[256]; snprintf(path, sizeof path, "%s/devices/system/cpu/vulnerabilities", HW_SYS_ROOT);
     DIR *vd = opendir(path);
-    for (int vsec = 0; vd;) {
-        struct dirent *e = readdir(vd); if (!e) { closedir(vd); break; }
+    for (int first = 1; vd;) {
+        const struct dirent *e = readdir(vd);
+        if (!e) { closedir(vd); break; }
         char st[160];
-        if (e->d_name[0] == '.' || hw_read_fmt(st, sizeof st, "%s/%s", path, e->d_name) != 0) continue;
-        if (!vsec) { hw_push(HWROW_SECTION, _("CPU Security Mitigations"), "", 0); vsec = 1; }
+        if (e->d_name[0] == '.' || base_read_attr(path, NULL, e->d_name, st, sizeof st) != 0) continue;
+        if (first) { hw_push(HWROW_SECTION, _("CPU Security Mitigations"), "", 0); first = 0; }
         hw_push(HWROW_KV, e->d_name, st, !strncasecmp(st, "Vulnerable", 10) ? THEME_ERROR : !strncasecmp(st, "Not affected", 12) ? THEME_SUCCESS : THEME_FG);
     }
 }
@@ -387,18 +350,17 @@ static void hw_collect_memory(void)
     }
 
     hw_push(HWROW_SECTION, _("Physical Memory Modules"), "", 0);
-    char *buf = malloc(65536), *const argv[] = { HW_DMIDECODE, "-t", "memory", NULL };
-    int rc = buf ? hw_run_tool(argv, buf, 65536, 3000) : -1, slots = 0, mode = 0;
-    if (rc == -2) { hw_push(HWROW_NOTE, "", _("dmidecode is not installed."), 0); free(buf); return; }
+    const char *missing = _("dmidecode is not installed.");
+    char *buf = hw_tool_capture((char *const[]){ HW_DMIDECODE, "-t", "memory", NULL }, 65536, &missing, NULL);
+    int slots = 0, mode = 0;
     char flds[11][48] = {{0}};
     static const char *const dkeys[11] = {
         "Maximum Capacity", "Number Of Devices", "Error Correction Type", "Locator", "Bank Locator",
         "Size", "Type", "Configured Memory Speed", "Manufacturer", "Part Number", "Form Factor"
     };
-    for (char *p = rc == 0 ? buf : NULL; p;) {
-        char *nl = strchr(p, '\n'); if (nl) *nl = '\0';
+    for (char *rest = buf, *p; (p = strsep(&rest, "\n"));) {
         char *s = p + strspn(p, " \t");
-        int end_rec = (*s == '\0' || !strncmp(p, "Handle ", 7) || !nl);
+        int end_rec = !*s || !strncmp(p, "Handle ", 7) || !rest;
         if (mode && !end_rec) {
             char *col = strchr(s, ':');
             if (col) {
@@ -413,20 +375,20 @@ static void hw_collect_memory(void)
                    flds[0][0] ? flds[0] : "?", flds[2][0] ? " (" : "", flds[2], flds[2][0] ? ")" : "");
         } else if (end_rec && mode == 2) {
             char sn[72], desc[160]; slots++;
-            if (flds[3][0] && hw_dmi_ok(flds[4])) snprintf(sn, sizeof sn, "%.32s (%.28s)", flds[3], flds[4]);
+            if (flds[3][0] && base_dmi_meaningful(flds[4])) snprintf(sn, sizeof sn, "%.32s (%.28s)", flds[3], flds[4]);
             else if (flds[3][0]) base_copy_z(sn, sizeof sn, flds[3]);
             else snprintf(sn, sizeof sn, _("Slot %d"), slots);
             if (!flds[5][0] || !strncasecmp(flds[5], "No Module", 9)) hw_push(HWROW_KV, sn, _("Empty"), THEME_DIM);
             else {
                 size_t dp = (size_t)snprintf(desc, sizeof desc, "%.24s%s%.16s", flds[5], flds[6][0] ? " " : "", flds[6]);
-                if (hw_dmi_ok(flds[7]) && dp + 28 < sizeof desc)
+                if (base_dmi_meaningful(flds[7]) && dp + 28 < sizeof desc)
                     dp += (size_t)snprintf(desc + dp, sizeof desc - dp, " @ %.20s", flds[7]);
-                if (hw_dmi_ok(flds[8]) && dp + 50 < sizeof desc)
+                if (base_dmi_meaningful(flds[8]) && dp + 50 < sizeof desc)
                     dp += (size_t)snprintf(desc + dp, sizeof desc - dp, " [%.20s%s%.24s]", flds[8],
-                                           hw_dmi_ok(flds[9]) ? " " : "", hw_dmi_ok(flds[9]) ? flds[9] : "");
-                else if (hw_dmi_ok(flds[9]) && dp + 34 < sizeof desc)
+                                           base_dmi_meaningful(flds[9]) ? " " : "", base_dmi_meaningful(flds[9]) ? flds[9] : "");
+                else if (base_dmi_meaningful(flds[9]) && dp + 34 < sizeof desc)
                     dp += (size_t)snprintf(desc + dp, sizeof desc - dp, " [%.28s]", flds[9]);
-                if (hw_dmi_ok(flds[10]) && dp + 20 < sizeof desc)
+                if (base_dmi_meaningful(flds[10]) && dp + 20 < sizeof desc)
                     snprintf(desc + dp, sizeof desc - dp, " %.16s", flds[10]);
                 hw_push(HWROW_KV, sn, desc, THEME_FG);
             }
@@ -434,10 +396,9 @@ static void hw_collect_memory(void)
         if (end_rec) { mode = 0; memset(flds, 0, sizeof flds); }
         else if (!strcmp(s, "Physical Memory Array")) mode = 1;
         else if (!strcmp(s, "Memory Device")) mode = 2;
-        p = nl ? nl + 1 : NULL;
     }
     free(buf);
-    if (slots == 0) hw_push(HWROW_NOTE, "", _("SMBIOS Type 17 memory slots are not exposed on this machine."), 0);
+    if (!slots) hw_push(HWROW_NOTE, "", missing ? missing : _("SMBIOS Type 17 memory slots are not exposed on this machine."), 0);
 }
 
 /* --- 3. Storage & Unified SMART via smartctl -n standby -a -l devstat -j --- */
@@ -459,21 +420,20 @@ static void hw_collect_storage(void)
     for (int i = 0; i < ndisks; i++) {
         const char *nm = names[i];
         char model[96], vendor[64], rev[48], dm_name[64], sz[64], sec[140];
-        int ok = 0, rot_ok = 0;
-        long long sectors = hw_read_ll_fmt(&ok, "%s/%.47s/size", broot, nm);
-        if (!ok || sectors <= 0) continue;
+        long long sectors, rot;
+        if (base_read_attr_ll(broot, nm, "size", &sectors) < 0 || sectors <= 0) continue;
         text_human_size(sectors * 512LL, sz, sizeof sz);
         if (!strncmp(nm, "dm-", 3)) {
-            hw_read_fmt(dm_name, sizeof dm_name, "%s/%.47s/dm/name", broot, nm);
+            base_read_attr(broot, nm, "dm/name", dm_name, sizeof dm_name);
             snprintf(sec, sizeof sec, "/dev/mapper/%.48s (%.32s)", dm_name[0] ? dm_name : nm, nm);
             hw_push(HWROW_KV, sec, sz, THEME_FG); continue;
         }
         shown++;
-        hw_read_fmt(model, sizeof model, "%s/%.47s/device/model", broot, nm);
-        hw_read_fmt(vendor, sizeof vendor, "%s/%.47s/device/vendor", broot, nm);
-        if (hw_read_fmt(rev, sizeof rev, "%s/%.47s/device/firmware_rev", broot, nm) != 0)
-            hw_read_fmt(rev, sizeof rev, "%s/%.47s/device/rev", broot, nm);
-        long long rot = hw_read_ll_fmt(&rot_ok, "%s/%.47s/queue/rotational", broot, nm);
+        base_read_attr(broot, nm, "device/model", model, sizeof model);
+        base_read_attr(broot, nm, "device/vendor", vendor, sizeof vendor);
+        if (base_read_attr(broot, nm, "device/firmware_rev", rev, sizeof rev) != 0)
+            base_read_attr(broot, nm, "device/rev", rev, sizeof rev);
+        int rot_ok = base_read_attr_ll(broot, nm, "queue/rotational", &rot) == 0;
         if (vendor[0] && strcasecmp(vendor, "ATA") != 0 && model[0]) snprintf(sec, sizeof sec, "/dev/%.32s — %.32s %.56s", nm, vendor, model);
         else if (model[0]) snprintf(sec, sizeof sec, "/dev/%.32s — %.80s", nm, model);
         else snprintf(sec, sizeof sec, "/dev/%.47s", nm);
@@ -483,14 +443,18 @@ static void hw_collect_storage(void)
         hw_push(HWROW_KV, _("Firmware"), rev, THEME_FG);
         if (strncmp(nm, "nvme", 4) && strncmp(nm, "sd", 2)) continue;
 
-        char devpath[96], *buf = malloc(256 * 1024); snprintf(devpath, sizeof devpath, "/dev/%.47s", nm);
-        char *const argv[] = { HW_SMARTCTL, "-n", "standby", "-a", "-l", "devstat", "-j", devpath, NULL };
-        int rc = buf ? hw_run_tool(argv, buf, 256 * 1024, 5000) : -1;
-        if (rc == -2) { free(buf); hw_push(HWROW_KV, _("SMART"), _("not read: smartctl (smartmontools) is not installed"), THEME_DIM); continue; }
-        if (rc >= 0 && (rc & 0x02) && strstr(buf, "STANDBY")) { free(buf); hw_push(HWROW_KV, _("SMART"), _("drive in standby (not woken)"), THEME_DIM); continue; }
-        struct json_object *root = rc >= 0 && (rc & 0x03) == 0 ? js_parse_object(buf) : NULL;
+        char devpath[96]; snprintf(devpath, sizeof devpath, "/dev/%.47s", nm);
+        const char *missing = _("not read: smartctl (smartmontools) is not installed");
+        int rc;
+        char *buf = hw_tool_capture((char *const[]){ HW_SMARTCTL, "-n", "standby", "-a", "-l", "devstat", "-j", devpath, NULL }, 256 * 1024, &missing, &rc);
+        int standby = buf && (rc & 0x02) && strstr(buf, "STANDBY");
+        struct json_object *root = (rc & 0x03) == 0 ? jobj_parse_object(buf) : NULL;
         free(buf);
-        if (!root) { hw_push(HWROW_KV, _("SMART"), _("not available from this drive"), THEME_DIM); continue; }
+        if (!root) {
+            hw_push(HWROW_KV, _("SMART"), missing ? missing : standby ?
+                    _("drive in standby (not woken)") : _("not available from this drive"), THEME_DIM);
+            continue;
+        }
 
         int temp_c = -1000, pct_used = -1, avail_spare = -1, crit = 0;
         long long poh = jobj_int64(jobj_obj(root, "power_on_time"), "hours", -1);
@@ -565,11 +529,10 @@ static void hw_collect_storage(void)
 
 static int hw_scan_lspci(int gpus_only)
 {
-    char *buf = malloc(65536), *const argv[] = { HW_LSPCI, "-Dmm", NULL };
-    int rc = buf ? hw_run_tool(argv, buf, 65536, 3000) : -1, count = 0;
-    if (rc == -2) { free(buf); return -2; }
-    for (char *p = rc == 0 ? buf : NULL; p && *p;) {
-        char *nl = strchr(p, '\n'); if (nl) *nl = '\0';
+    const char *missing = _("lspci (pciutils) is not installed.");
+    char *buf = hw_tool_capture((char *const[]){ HW_LSPCI, "-Dmm", NULL }, 65536, &missing, NULL);
+    int count = 0;
+    for (char *rest = buf, *p; rest && *rest && (p = strsep(&rest, "\n"));) {
         size_t bl = strcspn(p, " \t");
         char bdf[24], fld[3][96] = { "", "", "" };
         if (bl > 0 && bl < sizeof bdf) {
@@ -590,8 +553,9 @@ static int hw_scan_lspci(int gpus_only)
                     char *tp = strstr(fld[1], tails[ti]);
                     if (tp) *tp = '\0';
                 }
-                char k[72], v[160], drv[48], sp[32], wd[16], dp[256];
-                snprintf(dp, sizeof dp, "%s/bus/pci/devices/%s/driver", HW_SYS_ROOT, bdf);
+                char k[72], v[160], drv[48], sp[32], wd[16], sub[64], dp[256];
+                snprintf(sub, sizeof sub, "bus/pci/devices/%s", bdf);
+                snprintf(dp, sizeof dp, "%s/%s/driver", HW_SYS_ROOT, sub);
                 hw_read_link_basename(dp, drv, sizeof drv);
                 if (gpus_only) {
                     snprintf(k, sizeof k, "GPU %d (%.23s)", count++, bdf);
@@ -600,8 +564,8 @@ static int hw_scan_lspci(int gpus_only)
                 } else {
                     if (count++ == 0) hw_push(HWROW_SECTION, _("PCI & PCIe Devices"), "", 0);
                     const char *sbdf = !strncmp(bdf, "0000:", 5) ? bdf + 5 : bdf;
-                    hw_read_fmt(sp, sizeof sp, "%s/bus/pci/devices/%s/current_link_speed", HW_SYS_ROOT, bdf);
-                    hw_read_fmt(wd, sizeof wd, "%s/bus/pci/devices/%s/current_link_width", HW_SYS_ROOT, bdf);
+                    base_read_attr(HW_SYS_ROOT, sub, "current_link_speed", sp, sizeof sp);
+                    base_read_attr(HW_SYS_ROOT, sub, "current_link_width", wd, sizeof wd);
                     snprintf(k, sizeof k, "%.23s  %.22s", sbdf, fld[0][0] ? fld[0] : "PCI device");
                     size_t vp = (size_t)snprintf(v, sizeof v, "%.36s%s%.56s", fld[1], (fld[1][0] && fld[2][0]) ? " " : "", fld[2]);
                     if (drv[0] && vp + 24 < sizeof v) vp += (size_t)snprintf(v + vp, sizeof v - vp, " [%.18s]", drv);
@@ -613,37 +577,20 @@ static int hw_scan_lspci(int gpus_only)
                 hw_push(HWROW_KV, k, v, THEME_FG);
             }
         }
-        p = nl ? nl + 1 : NULL;
     }
     free(buf);
+    if (!count) {
+        if (!gpus_only) hw_push(HWROW_SECTION, _("PCI Devices"), "", 0);
+        hw_push(HWROW_NOTE, "", missing ? missing : gpus_only ?
+                _("No display controller reported.") : _("No PCI devices reported by lspci."), 0);
+    }
     return count;
-}
-
-static void hw_collect_usb(void)
-{
-    char *buf = malloc(32768), *const argv[] = { HW_LSUSB, NULL };
-    int rc = buf ? hw_run_tool(argv, buf, 32768, 3000) : -1, count = 0;
-    hw_push(HWROW_SECTION, _("USB Bus & Devices"), "", 0);
-    if (rc == -2) { hw_push(HWROW_NOTE, "", _("lsusb (usbutils) is not installed."), 0); free(buf); return; }
-    for (char *p = rc == 0 ? buf : NULL; p && *p;) {
-        char *nl = strchr(p, '\n'); if (nl) *nl = '\0';
-        unsigned bus = 0, dev = 0, vid = 0, pid = 0; int off = 0;
-        if (sscanf(p, "Bus %u Device %u: ID %x:%x%n", &bus, &dev, &vid, &pid, &off) == 4) {
-            const char *desc = p + off + strspn(p + off, " \t");
-            char k[72]; snprintf(k, sizeof k, "Bus %03u:%03u %04x:%04x", bus, dev, vid, pid);
-            hw_push(HWROW_KV, k, desc[0] ? desc : _("USB device"), THEME_FG); count++;
-        }
-        p = nl ? nl + 1 : NULL;
-    }
-    free(buf);
-    if (count == 0) hw_push(HWROW_NOTE, "", _("No USB devices reported by lsusb."), 0);
 }
 
 static void hw_collect_graphics(void)
 {
     hw_push(HWROW_SECTION, _("Graphics Adapters"), "", 0);
-    int n = hw_scan_lspci(1); nhw_gpus = n > 0 ? n : 0;
-    if (n <= 0) hw_push(HWROW_NOTE, "", n == -2 ? _("lspci (pciutils) is not installed.") : _("No display controller reported."), 0);
+    nhw_gpus = hw_scan_lspci(1);
 
     char pdir[128]; snprintf(pdir, sizeof pdir, "%s/class/drm", HW_SYS_ROOT);
     DIR *dd = opendir(pdir);
@@ -651,10 +598,10 @@ static void hw_collect_graphics(void)
     for (struct dirent *e; dd && (e = readdir(dd)) != NULL;) {
         if (strncmp(e->d_name, "card", 4) != 0 || !strchr(e->d_name, '-')) continue;
         char status[32], mode[64], sec[120], mpath[1024];
-        if (hw_read_fmt(status, sizeof status, "%s/%s/status", pdir, e->d_name) != 0 || strcmp(status, "connected") != 0) continue;
+        if (base_read_attr(pdir, e->d_name, "status", status, sizeof status) != 0 || strcmp(status, "connected") != 0) continue;
         mon++;
         snprintf(sec, sizeof sec, _("Display — %.64s"), e->d_name); hw_push(HWROW_SECTION, sec, "", 0);
-        hw_read_fmt(mode, sizeof mode, "%s/%s/modes", pdir, e->d_name);
+        base_read_attr(pdir, e->d_name, "modes", mode, sizeof mode);
         uint8_t b[128]; snprintf(mpath, sizeof mpath, "%s/%.255s/edid", pdir, e->d_name);
         FILE *ef = fopen(mpath, "rb"); size_t elen = ef ? fread(b, 1, sizeof b, ef) : 0; if (ef) fclose(ef);
         static const uint8_t magic[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
@@ -683,26 +630,27 @@ static void hw_collect_graphics(void)
 
 static void hw_collect_sensors(void)
 {
-    nhw_sensors = 0; int rok = 0;
-    long long e_uj = hw_read_ll_fmt(&rok, "%s/class/powercap/intel-rapl:0/energy_uj", HW_SYS_ROOT);
-    if (!rok) e_uj = hw_read_ll_fmt(&rok, "%s/class/powercap/intel-rapl/intel-rapl:0/energy_uj", HW_SYS_ROOT);
-    if (rok && e_uj >= 0) {
-        double now_t = base_monotonic(); unsigned long long cur_uj = (unsigned long long)e_uj;
-        if (hw_rapl_prev_time > 0 && now_t > hw_rapl_prev_time + 0.15 && cur_uj >= hw_rapl_prev_uj) {
-            double w = (double)(cur_uj - hw_rapl_prev_uj) / 1e6 / (now_t - hw_rapl_prev_time);
-            if (w >= 0.0 && w < 500.0) hw_rapl_watts = w;
+    nhw_sensors = 0;
+    long long e_uj;
+    if ((base_read_attr_ll(HW_SYS_ROOT, "class/powercap/intel-rapl:0", "energy_uj", &e_uj) == 0 ||
+         base_read_attr_ll(HW_SYS_ROOT, "class/powercap/intel-rapl/intel-rapl:0", "energy_uj", &e_uj) == 0) && e_uj >= 0) {
+        static double prev_time, watts = -1.0;
+        static long long prev_uj;
+        double now = base_monotonic();
+        if (prev_time > 0 && now > prev_time + 0.15 && e_uj >= prev_uj) {
+            double w = (double)(e_uj - prev_uj) / 1e6 / (now - prev_time);
+            if (w < 500.0) watts = w;
         }
-        hw_rapl_prev_uj = cur_uj; hw_rapl_prev_time = now_t;
-        if (hw_rapl_watts >= 0.0 && nhw_sensors < HW_MAX_SENSORS) {
-            struct hw_sensor *s = &hw_sensors[nhw_sensors++];
-            *s = (struct hw_sensor){ .kind = 'P', .val = hw_rapl_watts };
-            base_copy_z(s->chip, sizeof s->chip, "RAPL"); base_copy_z(s->label, sizeof s->label, _("CPU Package Power"));
+        prev_uj = e_uj; prev_time = now;
+        if (watts >= 0.0) {
+            hw_sensors[nhw_sensors++] = (struct hw_sensor){ .chip = "RAPL", .kind = 'P', .val = watts };
+            base_copy_z(hw_sensors[0].label, sizeof hw_sensors[0].label, _("CPU Package Power"));
         }
     }
 
-    char *buf = malloc(65536), *const argv[] = { HW_SENSORS, "-j", NULL };
-    int rc = buf ? hw_run_tool(argv, buf, 65536, 3000) : -1;
-    struct json_object *root = rc == 0 ? js_parse_object(buf) : NULL;
+    const char *missing = _("sensors (lm_sensors) is not installed.");
+    char *buf = hw_tool_capture((char *const[]){ HW_SENSORS, "-j", NULL }, 65536, &missing, NULL);
+    struct json_object *root = jobj_parse_object(buf);
     free(buf);
     if (root) {
         json_object_object_foreach(root, chip_name, chip_obj) {
@@ -732,7 +680,7 @@ static void hw_collect_sensors(void)
 
     if (nhw_sensors == 0) {
         hw_push(HWROW_SECTION, _("Hardware Sensors"), "", 0);
-        hw_push(HWROW_NOTE, "", rc == -2 ? _("sensors (lm_sensors) is not installed.") : _("No hardware sensors reported."), 0);
+        hw_push(HWROW_NOTE, "", missing ? missing : _("No hardware sensors reported."), 0);
         return;
     }
     char cur_chip[48] = "";
@@ -760,7 +708,7 @@ static void hw_add_net_rows(const char *ifn, const char *ns, const char *st, lon
     char title[96], line[140];
     snprintf(title, sizeof title, "%.48s (%.24s)", ifn, ns); hw_push(HWROW_SECTION, title, "", 0);
     int w = snprintf(line, sizeof line, "%s", st && st[0] ? st : "unknown");
-    size_t sp = w < 0 ? 0 : (size_t)w < sizeof line ? (size_t)w : sizeof line - 1;
+    size_t sp = (size_t)base_clamp(w, 0, sizeof line - 1);
     if (mbps > 0 && sp + 24 < sizeof line) sp += (size_t)snprintf(line + sp, sizeof line - sp, ", %lld Mbps", mbps);
     if (drv && drv[0] && strcmp(drv, "-") != 0 && sp + 20 < sizeof line) snprintf(line + sp, sizeof line - sp, "  [driver: %.32s]", drv);
     hw_push(HWROW_KV, _("Link & driver"), line, st && !strcmp(st, "up") ? THEME_SUCCESS : THEME_FG);
@@ -778,12 +726,13 @@ static void hw_walk_net_sysfs(const char *dir, const char *ns, FILE *out)
         const char *ifn = e->d_name;
         if (ifn[0] == '.' || !strcmp(ifn, "lo")) continue;
         char p[1024], st[32], mac[48], drv[48];
-        hw_read_fmt(st, sizeof st, "%s/%s/operstate", dir, ifn);
-        hw_read_fmt(mac, sizeof mac, "%s/%s/address", dir, ifn);
-        long long mbps = hw_read_ll_fmt(NULL, "%s/%s/speed", dir, ifn);
+        base_read_attr(dir, ifn, "operstate", st, sizeof st);
+        base_read_attr(dir, ifn, "address", mac, sizeof mac);
+        long long mbps = 0, rx = 0, tx = 0;
+        base_read_attr_ll(dir, ifn, "speed", &mbps);
+        base_read_attr_ll(dir, ifn, "statistics/rx_bytes", &rx);
+        base_read_attr_ll(dir, ifn, "statistics/tx_bytes", &tx);
         snprintf(p, sizeof p, "%s/%.255s/device/driver", dir, ifn); hw_read_link_basename(p, drv, sizeof drv);
-        long long rx = hw_read_ll_fmt(NULL, "%s/%s/statistics/rx_bytes", dir, ifn);
-        long long tx = hw_read_ll_fmt(NULL, "%s/%s/statistics/tx_bytes", dir, ifn);
         if (out) fprintf(out, "%s\t%s\t%s\t%lld\t%s\t%lld\t%lld\n", ifn, st[0] ? st : "unknown", mac[0] ? mac : "-",
                          mbps > 0 ? mbps : -1LL, drv[0] ? drv : "-", rx, tx);
         else hw_add_net_rows(ifn, ns, st, mbps, drv, mac, rx, tx);
@@ -841,24 +790,23 @@ static void hw_collect_firmware(void)
     hw_push(HWROW_SECTION, _("System & Firmware DMI"), "", 0);
     int any = 0;
     for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
-        char val[160]; hw_read_fmt(val, sizeof val, "%s/class/dmi/id/%s", HW_SYS_ROOT, fields[i].file);
-        if (hw_dmi_ok(val)) { hw_push(HWROW_KV, _(fields[i].label), val, THEME_FG); any = 1; }
+        char val[160]; base_read_attr(HW_SYS_ROOT, "class/dmi/id", fields[i].file, val, sizeof val);
+        if (base_dmi_meaningful(val)) { hw_push(HWROW_KV, _(fields[i].label), val, THEME_FG); any = 1; }
     }
     if (!any) hw_push(HWROW_NOTE, "", _("No DMI firmware strings reported."), 0);
     hw_push(HWROW_SECTION, _("Boot & Platform Security"), "", 0);
     char path[256], val[160];
-    if (hw_read_fmt(val, sizeof val, "%s/firmware/efi/fw_platform_size", HW_SYS_ROOT) == 0 && val[0])
-        hw_kvf(THEME_FG, _("Boot mode"), _("UEFI (%.16s-bit)"), val);
-    else hw_push(HWROW_KV, _("Boot mode"), _("Legacy BIOS / non-EFI"), THEME_FG);
-    if (hw_read_fmt(val, sizeof val, "%s/class/tpm/tpm0/tpm_version_major", HW_SYS_ROOT) == 0 && val[0])
+    base_read_attr(HW_SYS_ROOT, NULL, "firmware/efi/fw_platform_size", val, sizeof val);
+    hw_kvf(THEME_FG, _("Boot mode"), val[0] ? _("UEFI (%.16s-bit)") : _("Legacy BIOS / non-EFI"), val);
+    if (base_read_attr(HW_SYS_ROOT, NULL, "class/tpm/tpm0/tpm_version_major", val, sizeof val) == 0 && val[0])
         hw_kvf(THEME_FG, _("TPM hardware"), "TPM %.16s.0", val);
-    if (hw_read_fmt(val, sizeof val, "%s/cmdline", HW_PROC_ROOT) == 0 && val[0]) hw_push(HWROW_KV, _("Kernel cmdline"), val, THEME_FG);
+    if (base_read_attr(HW_PROC_ROOT, NULL, "cmdline", val, sizeof val) == 0 && val[0]) hw_push(HWROW_KV, _("Kernel cmdline"), val, THEME_FG);
     snprintf(path, sizeof path, "%s/modules", HW_PROC_ROOT);
     FILE *fm = fopen(path, "r");
-    if (fm) {
-        int nmods = 0; char ln[256]; while (fgets(ln, sizeof ln, fm)) nmods++;
-        fclose(fm); hw_kvf(THEME_FG, _("Kernel modules"), _("%d loaded modules"), nmods);
-    }
+    if (!fm) return;
+    int nmods = 0;
+    for (char ln[256]; fgets(ln, sizeof ln, fm);) nmods++;
+    fclose(fm); hw_kvf(THEME_FG, _("Kernel modules"), _("%d loaded modules"), nmods);
 }
 
 static void hw_collect_summary(void)
@@ -867,16 +815,16 @@ static void hw_collect_summary(void)
     hw_push(HWROW_SECTION, _("System Overview"), "", 0);
     hw_push(HWROW_KV, _("Operating system"), about_os_ver[0] ? about_os_ver : "LOCachy", THEME_FG);
     char hn[64] = "", kver[128], upbuf[64];
-    hw_read_fmt(hn, sizeof hn, "/etc/hostname"); hw_push(HWROW_KV, _("Hostname"), hn, THEME_FG);
+    base_read_attr("/etc", NULL, "hostname", hn, sizeof hn); hw_push(HWROW_KV, _("Hostname"), hn, THEME_FG);
     struct utsname u;
-    if (hw_read_fmt(kver, sizeof kver, "%s/sys/kernel/osrelease", HW_PROC_ROOT) != 0 && uname(&u) == 0)
+    if (base_read_attr(HW_PROC_ROOT, NULL, "sys/kernel/osrelease", kver, sizeof kver) < 0 && uname(&u) == 0)
         snprintf(kver, sizeof kver, "%.80s (%.32s)", u.release, u.machine);
     hw_push(HWROW_KV, _("Linux kernel"), kver, THEME_FG);
-    if (hw_read_fmt(upbuf, sizeof upbuf, "%s/uptime", HW_PROC_ROOT) == 0) {
+    if (base_read_attr(HW_PROC_ROOT, NULL, "uptime", upbuf, sizeof upbuf) == 0) {
         long s = (long)atof(upbuf);
         hw_kvf(THEME_FG, _("Uptime"), _("%ldd %02ldh %02ldm"), s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
     }
-    if (hw_read_fmt(upbuf, sizeof upbuf, "%s/loadavg", HW_PROC_ROOT) == 0) hw_push(HWROW_KV, _("Load average"), upbuf, THEME_FG);
+    if (base_read_attr(HW_PROC_ROOT, NULL, "loadavg", upbuf, sizeof upbuf) == 0) hw_push(HWROW_KV, _("Load average"), upbuf, THEME_FG);
 
     hw_push(HWROW_SECTION, _("Hardware Summary"), "", 0);
     hw_push(HWROW_KV, _("Computer"), about_hw_model[0] ? about_hw_model : _("Generic x86_64 system"), THEME_FG);
@@ -897,24 +845,37 @@ static void hw_collect_summary(void)
 
 /* --- Category cache, clipboard & ui_app shell (base/ui-app.c) --- */
 
-static int hw_static_category(int cat) { return cat != HWCAT_SUMMARY && cat != HWCAT_CPU && cat != HWCAT_MEMORY && cat != HWCAT_SENSORS; }
 static int hw_live_category(int cat) { return cat == HWCAT_SENSORS || cat == HWCAT_CPU || cat == HWCAT_MEMORY; }
+static int hw_static_category(int cat) { return cat != HWCAT_SUMMARY && !hw_live_category(cat); }
 static void hw_forget_readings(void) { for (int i = 0; i < NHWCATS; i++) hw_cache[i].valid = 0; }
 
 static void hw_populate_category(int cat)
 {
     static void (*const collectors[NHWCATS])(void) = {
         hw_collect_summary, hw_collect_cpu, hw_collect_memory, hw_collect_storage, hw_collect_graphics,
-        hw_collect_sensors, NULL, hw_collect_usb, hw_collect_network, hw_collect_firmware,
+        hw_collect_sensors, NULL, NULL, hw_collect_network, hw_collect_firmware,
     };
     struct hw_cat_cache *c = &hw_cache[cat]; hw_rows = c->rows;
-    if (c->valid) { nhw_rows = c->nrows; return; }
-    nhw_rows = 0;
-    if (cat == HWCAT_PCI) {
-        int n = hw_scan_lspci(0);
-        if (n <= 0) { hw_push(HWROW_SECTION, _("PCI Devices"), "", 0); hw_push(HWROW_NOTE, "", n == -2 ? _("lspci (pciutils) is not installed.") : _("No PCI devices reported by lspci."), 0); }
-    } else if (cat >= 0 && cat < NHWCATS && collectors[cat]) collectors[cat]();
-    c->nrows = nhw_rows; c->valid = hw_static_category(cat);
+    nhw_rows = c->valid ? c->nrows : 0;
+    if (c->valid) return;
+    if (cat == HWCAT_PCI) hw_scan_lspci(0);
+    else if (cat == HWCAT_USB) {
+        const char *missing = _("lsusb (usbutils) is not installed.");
+        char *buf = hw_tool_capture((char *const[]){ HW_LSUSB, NULL }, 32768, &missing, NULL);
+        int count = 0;
+        hw_push(HWROW_SECTION, _("USB Bus & Devices"), "", 0);
+        for (char *rest = buf, *line; rest && *rest && (line = strsep(&rest, "\n"));) {
+            unsigned bus = 0, dev = 0, vid = 0, pid = 0; int off = 0;
+            if (sscanf(line, "Bus %u Device %u: ID %x:%x%n", &bus, &dev, &vid, &pid, &off) == 4) {
+                const char *desc = line + off + strspn(line + off, " \t");
+                char k[72]; snprintf(k, sizeof k, "Bus %03u:%03u %04x:%04x", bus, dev, vid, pid);
+                hw_push(HWROW_KV, k, desc[0] ? desc : _("USB device"), THEME_FG); count++;
+            }
+        }
+        free(buf);
+        if (!count) hw_push(HWROW_NOTE, "", missing ? missing : _("No USB devices reported by lsusb."), 0);
+    } else collectors[cat]();
+    if ((c->valid = hw_static_category(cat))) c->nrows = nhw_rows;
 }
 
 static void copy_system_summary_action(void)
@@ -932,8 +893,7 @@ static void copy_system_summary_action(void)
             b->health_pct > 0 ? b->health_pct : 0.0, b->energy_full_wh > 0 ? b->energy_full_wh : 0.0,
             b->energy_design_wh > 0 ? b->energy_design_wh : 0.0);
     }
-    base_copy_z(notice, sizeof notice, clipboard_set(0, rep, p) == 0 ?
-                _("Copied system summary to clipboard.") : _("Clipboard service is not running."));
+    settings_copy_clipboard(rep, p, _("Copied system summary to clipboard."));
 }
 
 static void hw_update_sensor_spark(void)
@@ -948,7 +908,16 @@ static void hw_update_sensor_spark(void)
 }
 
 static const char *hw_ui_sidebar_label(int i, char *buf, size_t size, void *arg)
-{ (void)buf; (void)size; (void)arg; return (i >= 0 && i < NHWCATS) ? _(hwcat_names[i]) : ""; }
+{ (void)buf; (void)size; (void)arg; return _(hwcat_names[i]); }
+
+struct hw_plot_range { double lo, hi; uint32_t color; };
+static int hw_plot_sample(int x, int width, int pixel, struct settings_plot_point *pt, const void *arg)
+{
+    const struct hw_plot_range *r = arg;
+    int i = pixel ? x * hw_spark_n / width : hw_spark_n - width + x;
+    *pt = (struct settings_plot_point){ .level = (hw_spark[i < 0 ? 0 : i] - r->lo) / (r->hi - r->lo), .line = r->color };
+    return 1;
+}
 
 static void hw_ui_draw_spark(struct ui_rect area, void *arg)
 {
@@ -956,7 +925,7 @@ static void hw_ui_draw_spark(struct ui_rect area, void *arg)
     if (hw_cat != HWCAT_SENSORS || nhw_sensors <= 0 || area.rows < 2 || area.cols < 30) return;
     int sel = hw_ui.list_sel;
     const struct hw_sensor *s = &hw_sensors[(sel >= 0 && sel < nhw_rows && hw_rows[sel].sensor_idx >= 0) ? hw_rows[sel].sensor_idx : 0];
-    uint32_t curve = theme_rgb(THEME_SUCCESS, POWER_CHG_COL);
+    uint32_t curve = theme_rgb(THEME_SUCCESS, SETTINGS_CHART_CHARGE_RGB);
     screen_fill(area.col, area.row, area.cols, area.rows, SURFACE);
     double mn = hw_spark_n ? hw_spark[0] : s->val, mx = mn;
     for (int i = 1; i < hw_spark_n; i++) { if (hw_spark[i] < mn) mn = hw_spark[i]; if (hw_spark[i] > mx) mx = hw_spark[i]; }
@@ -967,23 +936,12 @@ static void hw_ui_draw_spark(struct ui_rect area, void *arg)
     double lo = mn - (mx - mn) * 0.15 - 1.0, hi = mx + (mx - mn) * 0.15 + 1.0;
     if (s->kind != 'T' && lo < 0) lo = 0;
     if (hi <= lo + 0.5) hi = lo + 2.0;
-    int cw = 0, ch = 0, top_px = 0, plot_cols = area.cols - 4;
-    if (plot_cols > HW_SPARK_LEN) plot_cols = HW_SPARK_LEN;
-    screen_cells(&cw, &ch, &top_px);
-    if (hw_spark_n <= 0 || plot_cols <= 4) return;
-    if (cw > 0 && ch > 0) {
-        int gx0 = (area.col + 2) * cw, gy0 = top_px + (area.row + 1) * ch + 2, gw = plot_cols * cw, gh = (area.rows - 1) * ch - 4;
-        if (gh < 6) gh = 6;
-        int gy1 = gy0 + gh - 1, prev_y = -1;
-        screen_fill_px(gx0, gy0 + gh / 2, gw, 1, theme_rgb(THEME_BORDER, POWER_GRID_COL));
-        for (int dx = 0; dx < gw; dx++) {
-            int idx = (dx * hw_spark_n) / gw, y = gy1 - (int)(((hw_spark[idx < hw_spark_n ? idx : hw_spark_n - 1] - lo) / (hi - lo)) * (gh - 1) + 0.5);
-            px_vline_clamped(gx0 + dx, prev_y >= 0 ? prev_y : y, y, gy0, gy1, curve); prev_y = y;
-        }
-    } else for (int c = 0; c < plot_cols && c < hw_spark_n; c++) {
-        int si = hw_spark_n - 1 - (plot_cols - 1 - c), rr = area.row + area.rows - 1 - (int)(((hw_spark[si >= 0 ? si : 0] - lo) / (hi - lo)) * (area.rows - 2) + 0.5);
-        if (rr >= area.row + 1 && rr < area.row + area.rows) screen_text(area.col + 2 + c, rr, "*", curve, SURFACE);
-    }
+    if (!hw_spark_n) return;
+    int cols = area.cols - 4 < HW_SPARK_LEN ? area.cols - 4 : HW_SPARK_LEN;
+    const struct hw_plot_range range = { lo, hi, curve };
+    settings_draw_plot((struct ui_rect){ area.col + 2, area.row + 1, cols, area.rows - 1 },
+                       6, cols < hw_spark_n ? cols : hw_spark_n, -1, 0, 0,
+                       theme_rgb(THEME_BORDER, SETTINGS_CHART_GRID_RGB), SURFACE, hw_plot_sample, &range);
 }
 
 static void hw_ui_draw_row(int i, struct ui_rect area, int selected, int focused, void *arg)
@@ -1000,25 +958,20 @@ static void hw_ui_draw_row(int i, struct ui_rect area, int selected, int focused
         return;
     }
     int key_w = area.cols >= 100 ? 28 : 22;
-    char kfit[96], kpad[96];
-    ui_fit(kfit, sizeof kfit, row->key, key_w, 0);
-    ui_pad(kpad, sizeof kpad, kfit, key_w);
-    screen_text(area.col + 2, area.row, kpad, sel ? ON_ACCENT : DIM, rbg);
+    ui_draw_fit(area.col + 2, area.row, row->key, key_w, 1, sel ? ON_ACCENT : DIM, rbg);
+    int value_col = area.col + key_w + 3;
     if (row->kind == HWROW_BAR) {
-        char bar[32] = "[----------------] ";
-        for (int b = 0, filled = (row->bar_pct * 16 + 50) / 100; b < filled && b < 16; b++) bar[1 + b] = '#';
-        screen_text(area.col + 2 + key_w + 1, area.row, bar, sel ? ON_ACCENT : theme_rgb(THEME_ACCENT_TEXT, POWER_DIS_COL), rbg);
-        screen_text(area.col + 2 + key_w + 20, area.row, row->val, sel ? ON_ACCENT : FG, rbg);
-    } else {
-        uint32_t vfg = row->value_role == THEME_DIM ? DIM : row->value_role == THEME_ERROR ? theme_rgb(THEME_ERROR, POWER_LOW_COL) :
-                       row->value_role == THEME_WARNING ? theme_rgb(THEME_WARNING, POWER_WARN_COL) :
-                       row->value_role == THEME_SUCCESS ? theme_rgb(THEME_SUCCESS, POWER_GOOD_COL) : FG;
-        screen_text(area.col + 2 + key_w + 1, area.row, row->val, sel ? ON_ACCENT : vfg, rbg);
+        char bar[] = "[----------------] ";
+        memset(bar + 1, '#', (row->bar_pct * 16 + 50) / 100);
+        screen_text(value_col, area.row, bar, sel ? ON_ACCENT : theme_rgb(THEME_ACCENT_TEXT, SETTINGS_CHART_DISCHARGE_RGB), rbg);
+        value_col += sizeof bar - 1;
     }
+    screen_text(value_col, area.row, row->val, sel ? ON_ACCENT : settings_report_rgb(row->value_role), rbg);
 }
 
-static void hw_ui_sync_app(struct ui_app *app)
+static void hw_ui_sync_app(struct ui_app *app, void *arg)
 {
+    (void)arg;
     app->list_count = nhw_rows;
     app->timeout_ms = hw_pending ? 150 : hw_live_category(hw_cat) ? 1000 : 5000;
     app->header_rows = (hw_cat == HWCAT_SENSORS && nhw_sensors > 0 && screen_rows() >= 22) ? 5 : 0;
@@ -1028,46 +981,42 @@ static void hwinfo_draw(void)
 {
     int sw = 22;
     for (int i = 0; i < NHWCATS; i++) { int c = ui_cells(_(hwcat_names[i])) + 3; if (c > sw) sw = c; }
-    static struct ui_app_button btns[3];
-    btns[0] = (struct ui_app_button){ HW_BTN_BACK, _("Back"), 0 };
-    btns[1] = (struct ui_app_button){ HW_BTN_COPY, _("Copy Report"), 0 };
-    btns[2] = (struct ui_app_button){ HW_BTN_REFRESH, _("Refresh"), 0 };
+    static struct ui_app_button btns[] = { { HW_BTN_BACK, NULL, 0 }, { HW_BTN_COPY, NULL, 0 }, { HW_BTN_REFRESH, NULL, 0 } };
+    btns[0].label = _("Back"); btns[1].label = _("Copy Report"); btns[2].label = _("Refresh");
     hw_ui.bar_title = _("settings — Hardware Information"); hw_ui.sidebar_width = sw;
     hw_ui.sidebar_count = NHWCATS; hw_ui.sidebar_sel = hw_cat; hw_ui.sidebar_label = hw_ui_sidebar_label;
     hw_ui.draw_header = hw_ui_draw_spark; hw_ui.wheel_moves_sel = 1; hw_ui.draw_row = hw_ui_draw_row;
-    hw_ui.notice = notice; hw_ui.buttons = btns; hw_ui.nbuttons = 3; hw_ui.esc_exits = 1;
+    hw_ui.notice = notice; hw_ui.buttons = btns; hw_ui.nbuttons = sizeof btns / sizeof *btns; hw_ui.esc_exits = 1;
     /* TRANSLATORS: Tab, r, Ctrl+C and Esc are key names; keep them. */
     hw_ui.footer = _("Up/Down: select   Tab: pane   r: refresh   Ctrl+C: copy   Esc: back");
-    hw_ui_sync_app(&hw_ui);
+    hw_ui.on_sync = hw_ui_sync_app;
     ui_app_draw(&hw_ui);
 }
 
 static int hw_ui_on_tick(struct ui_app *app, void *arg)
 {
-    (void)arg;
+    (void)app; (void)arg;
     if (!hw_pending && !hw_live_category(hw_cat)) return UI_APP_CONT;
     hw_pending = 0; hw_populate_category(hw_cat); hw_update_sensor_spark();
-    hw_ui_sync_app(app);
     return UI_APP_REDRAW;
 }
 
 static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
                           const struct ui_pointer *ptr, void *arg)
 {
-    (void)ptr; (void)arg;
+    (void)ptr;
     if (ev == UI_APP_EV_SIDEBAR) {
         hw_cat = index; app->list_sel = app->list_top = 0;
-        hw_pending = hw_static_category(hw_cat) && !hw_cache[hw_cat].valid;
-        if (hw_pending) { hw_rows = hw_cache[hw_cat].rows; nhw_rows = 0; }
-        else { hw_populate_category(hw_cat); hw_update_sensor_spark(); }
-        hw_ui_sync_app(app);
+        hw_pending = 1;
+        if (!hw_static_category(hw_cat) || hw_cache[hw_cat].valid) return hw_ui_on_tick(app, arg);
+        hw_rows = hw_cache[hw_cat].rows; nhw_rows = 0;
         return UI_APP_REDRAW;
     }
     if (ev == UI_APP_EV_SELECT) { hw_update_sensor_spark(); return UI_APP_REDRAW; }
     if (ev == UI_APP_EV_BUTTON && index == HW_BTN_BACK) return UI_APP_EXIT;
     if (ev == UI_APP_EV_BUTTON && index == HW_BTN_REFRESH) { key = 'r'; ev = UI_APP_EV_KEY; }
     if ((ev == UI_APP_EV_BUTTON && index == HW_BTN_COPY) || (ev == UI_APP_EV_KEY && key_list_action(key, mods) == ACT_COPY)) {
-        if (hw_pending) { hw_pending = 0; hw_populate_category(hw_cat); }
+        if (hw_pending) hw_ui_on_tick(app, arg);
         char buf[16384]; size_t pos = (size_t)snprintf(buf, sizeof buf, "=== %s ===\n", _(hwcat_names[hw_cat]));
         for (int i = 0; i < nhw_rows && pos + 200 < sizeof buf; i++) {
             const struct hw_row *r = &hw_rows[i];
@@ -1075,15 +1024,17 @@ static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
                             r->kind == HWROW_NOTE ? snprintf(buf + pos, sizeof buf - pos, "  %s\n", r->val) :
                             snprintf(buf + pos, sizeof buf - pos, "  %-28s %s\n", r->key, r->val));
         }
-        if (clipboard_set(0, buf, pos) == 0) noticef(_("Copied %s to clipboard."), _(hwcat_names[hw_cat]));
-        else set_notice(_("Clipboard service is not running."));
+        char msg[sizeof notice];
+        snprintf(msg, sizeof msg, _("Copied %s to clipboard."), _(hwcat_names[hw_cat]));
+        settings_copy_clipboard(buf, pos, msg);
         return UI_APP_REDRAW;
     }
     if (ev == UI_APP_EV_KEY && key == K_LEFT && app->focus == UI_FOCUS_LIST) { app->focus = UI_FOCUS_SIDEBAR; return UI_APP_REDRAW; }
     if (ev == UI_APP_EV_KEY && (key == 'r' || key == 'R')) {
-        hw_forget_readings(); hw_pending = 0; hw_populate_category(hw_cat); hw_update_sensor_spark();
-        hw_ui_sync_app(app);
-        set_notice(_("Hardware readings refreshed.")); return UI_APP_REDRAW;
+        hw_forget_readings();
+        hw_pending = 1;
+        set_notice(_("Hardware readings refreshed."));
+        return hw_ui_on_tick(app, arg);
     }
     return UI_APP_CONT;
 }
@@ -1092,8 +1043,8 @@ static void hwinfo_page(void)
 {
     hw_cat = HWCAT_SUMMARY; hw_spark_n = hw_pending = 0; hw_spark_key[0] = notice[0] = '\0';
     hw_forget_readings(); hw_populate_category(hw_cat);
-    memset(&hw_ui, 0, sizeof hw_ui);
-    hw_ui.focus = UI_FOCUS_SIDEBAR; hw_ui.on_tick = hw_ui_on_tick; hw_ui.on_event = hw_ui_on_event; hw_ui.on_help = pick_wrap_help;
+    hw_ui = (struct ui_app){ .focus = UI_FOCUS_SIDEBAR, .on_tick = hw_ui_on_tick, .on_event = hw_ui_on_event,
+                             .on_help = pick_wrap_help };
     hwinfo_draw();
     if (ui_app_run(&hw_ui) == UI_FORM_QUIT) closing = 1;
     else if (!closing) notice[0] = '\0';

@@ -7,16 +7,128 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <limits.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#ifdef __linux__
+#include <sys/fsuid.h>
+#include <sys/signalfd.h>
+#endif
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "base.h"
 #include "file-io.h"
+
+int base_user(uid_t uid, struct base_user *out)
+{
+    if (!out) { errno = EINVAL; return -1; }
+    errno = 0;
+    struct passwd *pw = getpwuid(uid);
+    if (!pw) { if (!errno) errno = ENOENT; return -1; }
+    const char *name = pw->pw_name ? pw->pw_name : "", *home = pw->pw_dir ? pw->pw_dir : "";
+    if (strlen(name) >= sizeof out->name || strlen(home) >= sizeof out->home) { errno = ENAMETOOLONG; return -1; }
+    *out = (struct base_user){ .uid = pw->pw_uid, .gid = pw->pw_gid };
+    strcpy(out->name, name);
+    strcpy(out->home, home);
+    return 0;
+}
+
+#ifdef __linux__
+int base_signalfd_open(const int *sigs, size_t n, int nonblock, sigset_t *oldmask)
+{
+    if (!sigs || !n) { errno = EINVAL; return -1; }
+    sigset_t set, previous;
+    sigemptyset(&set);
+    for (size_t i = 0; i < n; i++) if (sigaddset(&set, sigs[i]) < 0) return -1;
+    if (sigprocmask(SIG_BLOCK, &set, &previous) < 0) return -1;
+    int fd = signalfd(-1, &set, SFD_CLOEXEC | (nonblock ? SFD_NONBLOCK : 0));
+    if (fd >= 0) {
+        if (oldmask) *oldmask = previous;
+    } else {
+        int saved = errno;
+        sigprocmask(SIG_SETMASK, &previous, NULL);
+        errno = saved;
+    }
+    return fd;
+}
+
+int base_signalfd_drain(int fd, void (*cb)(int sig, void *), void *arg)
+{
+    int count = 0;
+    for (;;) {
+        struct signalfd_siginfo info[8];
+        ssize_t n = read(fd, info, sizeof info);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return errno == EAGAIN ? count : -1;
+        if (!n || (size_t)n % sizeof *info) { errno = EIO; return -1; }
+        for (size_t i = 0; i < (size_t)n / sizeof *info; i++) {
+            if (cb) cb((int)info[i].ssi_signo, arg);
+            if (count < INT_MAX) count++;
+        }
+    }
+}
+
+int base_as_user(int on)
+{
+    static _Thread_local uid_t old_uid;
+    static _Thread_local gid_t old_gid;
+    static _Thread_local int active;
+    uid_t uid = old_uid;
+    gid_t gid = old_gid;
+    if (!!on == active) { errno = EINVAL; return -1; }
+    if (on) {
+        struct base_user user;
+        if (base_user(1000, &user) < 0) return -1;
+        if (!user.uid || !user.gid) { errno = EPERM; return -1; }
+        uid = user.uid; gid = user.gid;
+        old_uid = (uid_t)setfsuid((uid_t)-1);
+        old_gid = (gid_t)setfsgid((gid_t)-1);
+        setfsgid(gid);
+        setfsuid(uid);
+    } else {
+        setfsuid(uid);
+        setfsgid(gid);
+    }
+    if ((uid_t)setfsuid((uid_t)-1) != uid || (gid_t)setfsgid((gid_t)-1) != gid) {
+        if (on) { setfsuid(old_uid); setfsgid(old_gid); }
+        errno = EPERM;
+        return -1;
+    }
+    active = !!on;
+    return 0;
+}
+#endif
+
+int base_dmi_meaningful(const char *s)
+{
+    static const char *const junk[] = {
+        "To be filled by O.E.M.", "Default string", "System Product Name", "System Version",
+        "Not Applicable", "None", "Unspecified", "Not Specified", "Unknown", "INVALID", "0123456789"
+    };
+    if (!s || !*s) return 0;
+    for (size_t i = 0; i < sizeof junk / sizeof *junk; i++) if (!strcasecmp(s, junk[i])) return 0;
+    return 1;
+}
+
+int base_write_file(int dirfd, const char *path, const char *val)
+{
+    if (!path || !val || !*val) { errno = EINVAL; return -1; }
+    int fd = openat(dirfd, path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    size_t len = strlen(val);
+    ssize_t n;
+    do { n = write(fd, val, len); } while (n < 0 && errno == EINTR);
+    int error = n < 0 ? errno : (size_t)n != len ? EIO : 0;
+    if (close(fd) < 0 && !error) error = errno;
+    if (error) { errno = error; return -1; }
+    return 0;
+}
 
 static int lines_valid(const struct base_lines *s)
 {
@@ -103,7 +215,7 @@ int base_read_attr(const char *root, const char *sub, const char *attr, char *ou
     char path[PATH_MAX];
     if (!root || !attr || !out || size == 0) { errno = EINVAL; return -1; }
     int n = sub ? snprintf(path, sizeof path, "%s/%s/%s", root, sub, attr)
-                : snprintf(path, sizeof path, "%s/%s", root, attr);
+                : snprintf(path, sizeof path, "%s%s%s", root, *root ? "/" : "", attr);
     if (n < 0 || (size_t)n >= sizeof path) { out[0] = '\0'; errno = ENAMETOOLONG; return -1; }
     return read_first_line(path, out, size, 1) < 0 ? -1 : 0;
 }
@@ -137,6 +249,31 @@ int base_read_ll(const char *path, long long *out)
 {
     char buf[64];
     return !out || base_read_line(path, buf, sizeof buf) < 0 ? -1 : parse_decimal(buf, out);
+}
+
+int base_pidfile_running(const char *pidfile, const char *comm)
+{
+    long long pid;
+    if (!comm || !*comm || base_read_ll(pidfile, &pid) < 0 || pid <= 0 || pid > INT_MAX) return 0;
+    char path[64], name[64];
+    snprintf(path, sizeof path, "/proc/%lld/comm", pid);
+    ssize_t n = base_read_text(path, name, sizeof name);
+    if (n <= 0 || name[n - 1] != '\n') return 0;
+    name[n - 1] = '\0';
+    return !strcmp(name, comm);
+}
+
+int base_utf8_valid(const void *buf, size_t len)
+{
+    if (!len) return 1;
+    if (!buf) return 0;
+    const unsigned char *p = buf, *end = p + len;
+    while (p < end) {
+        const unsigned char *start = p;
+        /* A strict decoding error consumes one byte; valid U+FFFD takes three. */
+        if (base_utf8_next(&p, end, BASE_UTF8_STRICT) == 0xFFFD && p - start == 1) return 0;
+    }
+    return 1;
 }
 
 int base_read_attr_ll(const char *root, const char *sub, const char *attr, long long *out)
@@ -221,20 +358,38 @@ fail: {
 }
 }
 
+static int file_size_check(int fd, size_t bytes, int at_least)
+{
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -1;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (at_least ? (uintmax_t)st.st_size < bytes : (uintmax_t)st.st_size != bytes)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+int base_memfd_open_ro(int fd, size_t size)
+{
+    if (fd < 0) { errno = EBADF; return -1; }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    int ro = open(path, O_RDONLY | O_CLOEXEC);
+    if (ro < 0 || !size || file_size_check(ro, size, 0) == 0) return ro;
+    int error = errno;
+    close(ro);
+    errno = error;
+    return -1;
+}
+
 int base_memfd_check(int fd, size_t bytes, unsigned int seals, unsigned int flags)
 {
     if (flags & ~BASE_MEMFD_AT_LEAST) { errno = EINVAL; return -1; }
     int have = fcntl(fd, F_GET_SEALS);
     if (have < 0) return -1;
     if (((unsigned int)have & seals) != seals) { errno = EPERM; return -1; }
-    struct stat st;
-    if (fstat(fd, &st) < 0) return -1;
-    if (!S_ISREG(st.st_mode) || st.st_size < 0 ||
-        ((flags & BASE_MEMFD_AT_LEAST) ? (uintmax_t)st.st_size < bytes : (uintmax_t)st.st_size != bytes)) {
-        errno = EINVAL;
-        return -1;
-    }
-    return 0;
+    return file_size_check(fd, bytes, flags & BASE_MEMFD_AT_LEAST);
 }
 
 void *base_memfd_map_sealed(int fd, size_t bytes, unsigned int seals, unsigned int flags)

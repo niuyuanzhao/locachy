@@ -42,19 +42,6 @@ int power_supply_safe_name(const char *s)
     return 1;
 }
 
-int power_supply_read_line(const char *dir, const char *sub, const char *attr, char *out, size_t size)
-{
-    return base_read_attr(dir, sub, attr, out, size);
-}
-
-long long power_supply_read_ll(const char *dir, const char *sub, const char *attr, int *ok)
-{
-    long long n = 0;
-    int read = base_read_attr_ll(dir, sub, attr, &n) == 0;
-    if (ok) *ok = read;
-    return n;
-}
-
 int power_supply_is_system_input(const char *type, const char *scope)
 {
     if (!type || !type[0]) return 0;
@@ -68,12 +55,11 @@ static int observe_adapter(struct power_supply_ac *ac, const char *root,
                                  const char *name, const char *type, int *incomplete)
 {
     char scope[32] = "";
-    (void)power_supply_read_line(root, name, "scope", scope, sizeof scope);
+    (void)base_read_attr(root, name, "scope", scope, sizeof scope);
     if (!power_supply_is_system_input(type, scope)) return 0;
 
-    int ok = 0;
-    long long on = power_supply_read_ll(root, name, "online", &ok);
-    if (!ok || on < 0) {
+    long long on;
+    if (base_read_attr_ll(root, name, "online", &on) < 0 || on < 0) {
         if (incomplete) *incomplete = 1;
         return 0;
     }
@@ -214,13 +200,11 @@ int power_supply_set_limits(const char *root, const char *name,
 static long long sample(struct power_supply_pack *pack, const char *root, const char *name,
                         enum power_supply_sample key, const char *attr)
 {
-    int ok;
-    long long value = power_supply_read_ll(root, name, attr, &ok);
-    if (ok) {
-        pack->valid |= 1u << key;
-        pack->raw[key] = value;
-    }
-    return ok && value >= 0 ? value : -1;
+    long long value;
+    if (base_read_attr_ll(root, name, attr, &value) < 0) return -1;
+    pack->valid |= 1u << key;
+    pack->raw[key] = value;
+    return value >= 0 ? value : -1;
 }
 
 static int sample_pack(const char *root, const char *name, unsigned flags, struct power_supply_pack *pack)
@@ -229,10 +213,10 @@ static int sample_pack(const char *root, const char *name, unsigned flags, struc
                                        .raw_now = -1, .raw_full = -1, .raw_rate = -1, .raw_alarm = -1,
                                        .limits = { .start_pct = -1, .end_pct = -1, .alarm = -1 } };
     char scope[32];
-    pack->peripheral = power_supply_read_line(root, name, "scope", scope, sizeof scope) == 0 && !strcmp(scope, "Device");
+    pack->peripheral = base_read_attr(root, name, "scope", scope, sizeof scope) == 0 && !strcmp(scope, "Device");
     if ((pack->peripheral && !(flags & POWER_SCAN_PERIPHERALS)) ||
         sample(pack, root, name, POWER_PACK_PRESENT, "present") == 0) return 1;
-    power_supply_read_line(root, name, "status", pack->status, sizeof pack->status);
+    base_read_attr(root, name, "status", pack->status, sizeof pack->status);
     static const char *const states[] = { "Unknown", "Charging", "Discharging", "Full", "Not charging" };
     for (size_t i = 1; i < sizeof states / sizeof states[0]; i++)
         if (!strcmp(pack->status, states[i])) pack->state = (enum power_supply_state)i;
@@ -300,7 +284,7 @@ int power_supply_sample(const char *root, const char *name, unsigned flags, stru
     if (!pack || !power_supply_safe_name(name)) { errno = EINVAL; return -1; }
     if (!root || !*root) root = power_supply_root();
     char type[32];
-    if (power_supply_read_line(root, name, "type", type, sizeof type) < 0) return -1;
+    if (base_read_attr(root, name, "type", type, sizeof type) < 0) return -1;
     return strcmp(type, "Battery") ? 1 : sample_pack(root, name, flags, pack);
 }
 
@@ -319,7 +303,7 @@ int power_supply_snapshot(const char *root, unsigned flags, struct power_supply_
         if (!e) { error = errno; break; }
         const char *name = e->d_name;
         char type[32];
-        if (!power_supply_safe_name(name) || power_supply_read_line(root, name, "type", type, sizeof type) < 0) continue;
+        if (!power_supply_safe_name(name) || base_read_attr(root, name, "type", type, sizeof type) < 0) continue;
         if (!strcmp(type, "Battery")) {
             struct power_supply_pack p;
             if (!(flags & POWER_SCAN_PACKS)) continue;
@@ -341,12 +325,12 @@ int power_supply_snapshot(const char *root, unsigned flags, struct power_supply_
             if (p.power_uw >= 0) { s->power_uw += p.power_uw; s->powers++; }
             if (visit) visit(name, &p, arg);
         } else if (observe_adapter(&s->ac, root, name, type, &incomplete) && (flags & POWER_SCAN_AC_TELEMETRY)) {
-            int vok, iok;
-            long long uv = power_supply_read_ll(root, name, "voltage_now", &vok);
-            long long ua = power_supply_read_ll(root, name, "current_now", &iok);
-            if (!iok) ua = power_supply_read_ll(root, name, "current_max", &iok);
-            if (vok && uv > 0) s->ac.voltage_v = (double)uv / 1e6;
-            if (iok && ua > 0) s->ac.current_a = (double)ua / 1e6;
+            long long uv, ua;
+            if (base_read_attr_ll(root, name, "voltage_now", &uv) == 0 && uv > 0)
+                s->ac.voltage_v = (double)uv / 1e6;
+            if ((base_read_attr_ll(root, name, "current_now", &ua) == 0 ||
+                 base_read_attr_ll(root, name, "current_max", &ua) == 0) && ua > 0)
+                s->ac.current_a = (double)ua / 1e6;
         }
     }
     closedir(d);

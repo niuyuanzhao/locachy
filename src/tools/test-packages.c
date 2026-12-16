@@ -1331,6 +1331,14 @@ int main(int argc, char **argv)
         (const int[]){ '\t', K_DOWN, 'd', SNAP, K_DEL, 'y', 'n', WAIT, WAIT, END });
     assert(!snap_has(0, "Remove edge2") && has("calls", "app remove edge2\n"));
 
+    /* Removing a container with its data passes "--data" in a NULL-terminated argv. */
+    put("conf/zzrm.conf", "package=\"sl\"\ncommand=\"/usr/bin/sl\"\nnetwork=\"0\"\n");
+    unlink(D("calls"));
+    run("zzrm removed with Delete and its data",
+        (const int[]){ '\t', K_EOL, K_DEL, 'y', 'y', WAIT, WAIT, END });
+    assert(has("calls", "app remove zzrm --data\n"));
+    unlink(D("conf/zzrm.conf"));
+
     unlink(D("calls"));
     run("host: its manifest, add foo, remove labwc (Shift+Delete)",
         (const int[]){ '\t', '\t', 'i', 'f', 'o', 'o', '\n', WAIT, WAIT, K_DOWN, KEY(K_DEL, KEYS_SHIFT), 'y', WAIT,

@@ -5,12 +5,12 @@
  * Wayland, XKB, GLib, FreeType or libinput dependencies; compiled into both
  * liblocachy.a (glibc) and liblocachy-musl.a (static musl).
  */
-#include <ctype.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "base.h"
 #include "osk.h"
@@ -290,6 +290,22 @@ static int osk_strip_max_scroll(const struct osk *osk)
     return osk->strip_content_w > vp_w ? osk->strip_content_w - vp_w : 0;
 }
 
+static int osk_set_scroll(struct osk *osk, int value, int from_pointer)
+{
+    int max = osk_strip_max_scroll(osk);
+    if (!max) return 0;
+    if (from_pointer) {
+        int width = osk->strip_vp_x1 - osk->strip_vp_x0;
+        if (width <= 0) return 0;
+        value = (int)((int64_t)(value - osk->strip_vp_x0) * max / width);
+    }
+    value = base_clamp(value, 0, max);
+    if (value == osk->strip_scroll) return 0;
+    osk->strip_scroll = value;
+    osk->dirty = 1;
+    return 1;
+}
+
 static void osk_layout_update(struct osk *osk)
 {
     if (!osk) return;
@@ -325,7 +341,6 @@ static void osk_layout_update(struct osk *osk)
     int avail = osk->height - 2 * pad - (n_rows - 1) * gap;
     if (avail < n_rows) avail = n_rows;
     osk->row_h = avail / n_rows;
-    if (osk->row_h < 1) osk->row_h = 1;
     osk->cand_h = has_cand ? osk->row_h : 0;
 
     /* Measure pinned right-side buttons and strip keys from actual label widths. */
@@ -385,10 +400,9 @@ static void osk_layout_update(struct osk *osk)
     int max_scroll = osk_strip_max_scroll(osk);
     osk->strip_scroll = base_clamp(osk->strip_scroll, 0, max_scroll);
 
-    if (!has_cand || osk->cand_h <= 0) return;
+    if (!has_cand) return;
 
-    int cpad = px_scale(OSK_PAD_LOGICAL_PX, osk->scale120);
-    int cgap = px_scale(OSK_GAP_LOGICAL_PX, osk->scale120);
+    int cpad = px_scale(OSK_PAD_LOGICAL_PX, osk->scale120), cgap = px_scale(OSK_GAP_LOGICAL_PX, osk->scale120);
     int cnav_w = px_scale(32, osk->scale120);
     const struct panel_font *f = osk_pick_font(osk->cand_h, 55, 0);
     int fw = 0, fh = 0;
@@ -442,56 +456,54 @@ static void osk_rect(const struct osk *osk, int region, int key_idx,
 {
     int pad = px_scale(OSK_PAD_LOGICAL_PX, osk->scale120);
     int gap = px_scale(OSK_GAP_LOGICAL_PX, osk->scale120);
-    int strip_y = pad;
-
-    if (region == OSK_REG_STRIP) {
-        *x0 = osk->strip_vp_x0 + osk->strip_x0[key_idx] - osk->strip_scroll;
-        *x1 = osk->strip_vp_x0 + osk->strip_x1[key_idx] - osk->strip_scroll;
-        if (y0) *y0 = strip_y;
-        if (y1) *y1 = strip_y + osk_strip_key_h(osk);
-        return;
+    int top = pad, height = osk->row_h;
+    switch (region) {
+    case OSK_REG_STRIP: {
+        int offset = osk->strip_vp_x0 - osk->strip_scroll;
+        *x0 = offset + osk->strip_x0[key_idx];
+        *x1 = offset + osk->strip_x1[key_idx];
+        height = osk_strip_key_h(osk);
+        break;
     }
-    if (region == OSK_REG_STRIP_NAV) {
-        if (key_idx == 0) {
-            *x0 = pad;
-            *x1 = pad + osk->strip_nav_w;
-        } else {
-            *x0 = osk->strip_vp_x1 + gap;
-            *x1 = *x0 + osk->strip_nav_w;
-        }
-        if (y0) *y0 = strip_y;
-        if (y1) *y1 = strip_y + osk_strip_key_h(osk);
-        return;
-    }
-    if (region == OSK_REG_PINNED) {
+    case OSK_REG_STRIP_NAV:
+        *x0 = key_idx == 0 ? pad : osk->strip_vp_x1 + gap;
+        *x1 = *x0 + osk->strip_nav_w;
+        height = osk_strip_key_h(osk);
+        break;
+    case OSK_REG_PINNED:
         *x0 = osk->pin_x0[key_idx];
         *x1 = osk->pin_x1[key_idx];
-        if (y0) *y0 = strip_y;
-        if (y1) *y1 = strip_y + osk->row_h;
-        return;
-    }
+        break;
+    case OSK_REG_CAND:
+        *x0 = osk->cand_x0[key_idx];
+        *x1 = osk->cand_x1[key_idx];
+        height = osk->cand_h;
+        break;
+    default: {
+        int row = key_idx >> 4;
+        int col = key_idx & 0xF;
+        const struct osk_row *r = &layers[osk->layer][row];
+        int total = 2 * r->indent;
+        int before = r->indent;
+        for (int i = 0; i < r->count; i++) {
+            if (i < col) before += r->keys[i].weight;
+            total += r->keys[i].weight;
+        }
+        int inner_w = osk->width - 2 * pad;
+        if (inner_w < 1) inner_w = 1;
+        int after = before + r->keys[col].weight;
+        int lx0 = pad + (before * inner_w) / total + (col > 0 ? gap / 2 : 0);
+        int lx1 = pad + (after * inner_w) / total - (col + 1 < r->count ? (gap - gap / 2) : 0);
+        if (lx1 < lx0) lx1 = lx0;
 
-    int row = key_idx >> 4;
-    int col = key_idx & 0xF;
-    const struct osk_row *r = &layers[osk->layer][row];
-    int total = 2 * r->indent;
-    int before = r->indent;
-    for (int i = 0; i < r->count; i++) {
-        if (i < col) before += r->keys[i].weight;
-        total += r->keys[i].weight;
+        *x0 = lx0;
+        *x1 = lx1;
+        top += (row + 1) * (osk->row_h + gap);
+        break;
     }
-    int inner_w = osk->width - 2 * pad;
-    if (inner_w < 1) inner_w = 1;
-    int after = before + r->keys[col].weight;
-    int lx0 = pad + (before * inner_w) / total + (col > 0 ? gap / 2 : 0);
-    int lx1 = pad + (after * inner_w) / total - (col + 1 < r->count ? (gap - gap / 2) : 0);
-    if (lx1 < lx0) lx1 = lx0;
-
-    *x0 = lx0;
-    *x1 = lx1;
-    int ry0 = strip_y + osk->row_h + gap + row * (osk->row_h + gap);
-    if (y0) *y0 = ry0;
-    if (y1) *y1 = ry0 + osk->row_h;
+    }
+    if (y0) *y0 = top;
+    if (y1) *y1 = top + height;
 }
 
 static const struct osk_key *osk_key_for(const struct osk *osk, int region, int key_idx)
@@ -572,12 +584,8 @@ static void osk_build_event(struct osk *osk, const struct osk_key *k, struct osk
 
 enum osk_policy osk_policy_parse(const char *s)
 {
-    if (!s || !s[0]) return OSK_POLICY_TABLET;
-    for (size_t i = 0; i < sizeof policy_names / sizeof policy_names[0]; i++) {
-        const char *a = s, *b = policy_names[i];
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { a++; b++; }
-        if (*a == *b) return (enum osk_policy)i;
-    }
+    for (size_t i = 0; s && i < sizeof policy_names / sizeof *policy_names; i++)
+        if (!strcasecmp(s, policy_names[i])) return (enum osk_policy)i;
     return OSK_POLICY_TABLET;
 }
 
@@ -692,9 +700,7 @@ void osk_set_ime(struct osk *osk, const char *mode_label, const struct ime_menu 
             if (!s->active) continue;
             if (s->region == OSK_REG_STRIP || s->region == OSK_REG_STRIP_NAV || s->region == OSK_REG_CAND) {
                 release_slot_mod(osk, s);
-                memset(s, 0, sizeof *s);
-                s->key_idx = -1;
-                s->mod_idx = -1;
+                *s = (struct osk_slot){ .key_idx = -1, .mod_idx = -1 };
             }
         }
         /* A new page shows its first candidates, the previous page asked for by < its last. */
@@ -785,61 +791,45 @@ int osk_touch_down(struct osk *osk, int slot_id, int x, int y, long long now_ms,
 
     int pad = px_scale(OSK_PAD_LOGICAL_PX, osk->scale120);
     int strip_y0 = pad;
-    int region = OSK_REG_NONE, key_idx = -1, hit = 0;
+    int region = OSK_REG_NONE, key_idx = -1;
 
     if (y >= strip_y0 && y < strip_y0 + osk->row_h) {
         int strip_end = osk->width - osk->pinned_w;
-        int key_h = osk_strip_key_h(osk);
+        int key_h = osk_strip_key_h(osk), count = 0;
+        int in_view = x >= osk->strip_vp_x0 && x < osk->strip_vp_x1;
         if (x >= strip_end) {
-            for (int i = 0; i < 2; i++) {
-                int bx0, bx1;
-                osk_rect(osk, OSK_REG_PINNED, i, &bx0, NULL, &bx1, NULL);
-                if (x >= bx0 && x < bx1) { region = OSK_REG_PINNED; key_idx = i; hit = 1; break; }
-            }
+            region = OSK_REG_PINNED; count = 2;
         } else if (osk->cand_h > 0) {
-            for (int i = 0; i < OSK_CANDS_MAX + 2 && !hit; i++) {
-                if (x >= osk->cand_x0[i] && x < osk->cand_x1[i]) { region = OSK_REG_CAND; key_idx = i; hit = 1; }
-            }
-        } else if (osk->strip_nav_w > 0 && y < strip_y0 + key_h &&
-                   (x < osk->strip_vp_x0 || x >= osk->strip_vp_x1)) {
-            for (int i = 0; i < 2; i++) {
-                int bx0, bx1;
-                osk_rect(osk, OSK_REG_STRIP_NAV, i, &bx0, NULL, &bx1, NULL);
-                if (x >= bx0 && x < bx1) { region = OSK_REG_STRIP_NAV; key_idx = i; hit = 1; break; }
-            }
-        } else if (x >= osk->strip_vp_x0 && x < osk->strip_vp_x1) {
+            region = OSK_REG_CAND; count = OSK_CANDS_MAX + 2;
+        } else if (!in_view && osk->strip_nav_w > 0 && y < strip_y0 + key_h) {
+            region = OSK_REG_STRIP_NAV; count = 2;
+        } else if (in_view) {
             int max_scroll = osk_strip_max_scroll(osk);
             if (osk->strip_sb_h > 0 && max_scroll > 0 && y >= strip_y0 + key_h) {
-                int vp_w = osk->strip_vp_x1 - osk->strip_vp_x0;
-                int target = vp_w > 0 ? (int)((int64_t)(x - osk->strip_vp_x0) * max_scroll / vp_w) : 0;
-                osk->strip_scroll = base_clamp(target, 0, max_scroll);
+                osk_set_scroll(osk, x, 1);
                 region = OSK_REG_STRIP_NAV;
                 key_idx = 2;
-                hit = 1;
             } else {
-                region = OSK_REG_STRIP;
-                for (int i = 0; i < STRIP_COUNT; i++) {
-                    int bx0, bx1;
-                    osk_rect(osk, OSK_REG_STRIP, i, &bx0, NULL, &bx1, NULL);
-                    if (bx1 <= osk->strip_vp_x0 || bx0 >= osk->strip_vp_x1) continue;
-                    if (bx0 < osk->strip_vp_x0) bx0 = osk->strip_vp_x0;
-                    if (bx1 > osk->strip_vp_x1) bx1 = osk->strip_vp_x1;
-                    if (x >= bx0 && x < bx1) { key_idx = i; hit = 1; break; }
-                }
+                region = OSK_REG_STRIP; count = STRIP_COUNT;
             }
         }
+        for (int i = 0; i < count; i++) {
+            int bx0, bx1;
+            osk_rect(osk, region, i, &bx0, NULL, &bx1, NULL);
+            if (x >= bx0 && x < bx1) { key_idx = i; break; }
+        }
     } else if (osk->vis == OSK_FULL) {
-        for (int r = 0; r < 4 && !hit; r++) {
+        for (int r = 0; r < 4 && key_idx < 0; r++) {
             for (int c = 0; c < layers[osk->layer][r].count; c++) {
                 int bx0, by0, bx1, by1;
                 osk_rect(osk, OSK_REG_MAIN, (r << 4) | c, &bx0, &by0, &bx1, &by1);
                 if (y >= by0 && y < by1 && x >= bx0 && x < bx1) {
-                    region = OSK_REG_MAIN; key_idx = (r << 4) | c; hit = 1; break;
+                    region = OSK_REG_MAIN; key_idx = (r << 4) | c; break;
                 }
             }
         }
     }
-    if (!hit && region != OSK_REG_STRIP) return 0;
+    if (key_idx < 0 && region != OSK_REG_STRIP) return 0;
 
     memset(s, 0, sizeof *s);
     s->active = 1;
@@ -847,15 +837,14 @@ int osk_touch_down(struct osk *osk, int slot_id, int x, int y, long long now_ms,
     s->start_x = s->cur_x = x;
     s->start_y = s->cur_y = y;
     s->region = region;
-    s->key_idx = hit ? key_idx : -1;
-    s->armed = hit ? 1 : 0;
+    s->key_idx = key_idx;
+    s->armed = key_idx >= 0;
     s->mod_idx = -1;
 
-    if (hit) {
+    if (s->armed) {
         const struct osk_key *k = osk_key_for(osk, region, key_idx);
         if (k && k->type == K_MOD && k->arg >= 0 && k->arg < OSK_MOD_COUNT) {
             s->mod_idx = k->arg;
-            s->mod_used = 0;
             osk->mod_held[k->arg]++;
         } else if (k && (k->flags & KFLAG_REPEAT)) {
             s->next_ms = (now_ms < 0 ? 0 : now_ms) + OSK_REPEAT_DELAY_MS;
@@ -882,19 +871,7 @@ int osk_touch_move(struct osk *osk, int slot_id, int x, int y, long long now_ms,
     s->cur_y = y;
     int slop = px_scale(OSK_SLOP_LOGICAL_PX, osk->scale120);
 
-    if (s->region == OSK_REG_STRIP_NAV && s->key_idx == 2) {
-        int vp_w = osk->strip_vp_x1 - osk->strip_vp_x0;
-        int max_scroll = osk_strip_max_scroll(osk);
-        if (vp_w > 0 && max_scroll > 0) {
-            int next = base_clamp((int)((int64_t)(x - osk->strip_vp_x0) * max_scroll / vp_w), 0, max_scroll);
-            if (next != osk->strip_scroll) {
-                osk->strip_scroll = next;
-                osk->dirty = 1;
-                return 1;
-            }
-        }
-        return 0;
-    }
+    if (s->region == OSK_REG_STRIP_NAV && s->key_idx == 2) return osk_set_scroll(osk, x, 1);
 
     if (s->region == OSK_REG_STRIP && (s->scrolling || abs(dx_tot) > slop)) {
         int entered = !s->scrolling;
@@ -906,15 +883,9 @@ int osk_touch_move(struct osk *osk, int slot_id, int x, int y, long long now_ms,
             s->next_ms = 0;
             release_slot_mod(osk, s);
         }
-        int max_scroll = osk_strip_max_scroll(osk);
-        int next = base_clamp(osk->strip_scroll + delta, 0, max_scroll);
-        int moved = next != osk->strip_scroll;
-        osk->strip_scroll = next;
-        if (entered || moved) {
-            osk->dirty = 1;
-            return 1;
-        }
-        return 0;
+        int moved = osk_set_scroll(osk, osk->strip_scroll + delta, 0);
+        if (entered) osk->dirty = 1;
+        return entered || moved;
     }
 
     if (s->armed && (abs(dx_tot) > slop || abs(dy_tot) > slop)) {
@@ -938,12 +909,10 @@ int osk_touch_up(struct osk *osk, int slot_id, long long now_ms, osk_emit_fn emi
     int armed = s->armed, fired = s->fired;
     int mod_idx = s->mod_idx, mod_used = s->mod_used;
 
-    memset(s, 0, sizeof *s);
-    s->key_idx = -1;
-    s->mod_idx = -1;
+    release_slot_mod(osk, s);
+    *s = (struct osk_slot){ .key_idx = -1, .mod_idx = -1 };
 
     if (mod_idx >= 0 && mod_idx < OSK_MOD_COUNT) {
-        if (osk->mod_held[mod_idx] > 0) osk->mod_held[mod_idx]--;
         if (armed && !mod_used) {
             osk->mod_state[mod_idx] = (uint8_t)((osk->mod_state[mod_idx] + 1) % 3);
         }
@@ -1017,9 +986,7 @@ int osk_touch_cancel(struct osk *osk)
             if (s->fired) had_fired = 1;
             release_slot_mod(osk, s);
         }
-        memset(s, 0, sizeof *s);
-        s->key_idx = -1;
-        s->mod_idx = -1;
+        *s = (struct osk_slot){ .key_idx = -1, .mod_idx = -1 };
     }
     if (had_fired) osk_consume_armed(osk);
     if (any) osk->dirty = 1;
@@ -1031,13 +998,7 @@ int osk_scroll_strip(struct osk *osk, int delta_px)
     if (!osk || osk->vis == OSK_HIDDEN || delta_px == 0) return 0;
     if (osk->cand_h > 0) return 0;
     if (osk->row_h <= 0 && osk->width > 0 && osk->height > 0) osk_layout_update(osk);
-    int max_scroll = osk_strip_max_scroll(osk);
-    if (max_scroll <= 0) return 0;
-    int next = base_clamp(osk->strip_scroll + delta_px, 0, max_scroll);
-    if (next == osk->strip_scroll) return 0;
-    osk->strip_scroll = next;
-    osk->dirty = 1;
-    return 1;
+    return osk_set_scroll(osk, osk->strip_scroll + delta_px, 0);
 }
 
 int osk_tick(struct osk *osk, long long now_ms, osk_emit_fn emit, void *arg)
@@ -1202,6 +1163,7 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
 
     /* 1. Top row: Rime candidate bar (while composing) or scrollable accessory strip */
     int strip_y0 = pad;
+    static const char *const nav_lab[] = { "<", ">" };
     int strip_end = draw_w - osk->pinned_w;
     if (strip_end < 0) strip_end = 0;
 
@@ -1219,7 +1181,6 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
             panel_text(dst, strip_end, draw_h, stride, pad, strip_y0 + (osk->cand_h - cfh) / 2,
                        pfit, pal.dim, pal.surface, cf);
         }
-        static const char *const nav_lab[2] = { "<", ">" };
         for (int i = osk->cand_first; i < OSK_CANDS_MAX + 2; i++) {
             if (osk->cand_x1[i] <= osk->cand_x0[i]) continue;
             int nav = i >= OSK_CANDS_MAX, pr = slot_pressing(osk, OSK_REG_CAND, i);
@@ -1246,7 +1207,6 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
 
         int max_scroll = osk_strip_max_scroll(osk);
         if (osk->strip_nav_w > 0) {
-            static const char *const nav_lab[2] = { "<", ">" };
             const int nav_on[2] = { osk->strip_scroll > 0, osk->strip_scroll < max_scroll };
             for (int i = 0; i < 2; i++) {
                 int nx0, nx1;

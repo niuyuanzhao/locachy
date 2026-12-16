@@ -6,6 +6,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,8 +24,7 @@
 
 #include "base.h"
 #include "config.h"
-
-#define RC_LINE 1024
+#include "file-io.h"
 
 static int ascii_alnum(unsigned char c)
 {
@@ -46,10 +46,10 @@ int conf_valid_key(const char *name)
 static int conf_read_stream(FILE *f, const char *file,
                             void (*fn)(const char *name, const char *value, void *arg), void *arg)
 {
-    char line[RC_LINE];
+    char line[CONF_LINE_MAX];
     while (fgets(line, sizeof line, f)) {
         if (!strchr(line, '\n') && !feof(f)) {
-            say("%s: a line is longer than %d bytes; left out", file, RC_LINE - 1);
+            say("%s: a line is longer than %d bytes; left out", file, CONF_LINE_MAX - 1);
             int c;
             while ((c = getc(f)) != '\n' && c != EOF) { }
             continue;
@@ -151,11 +151,6 @@ int base_presets_each(const char *dir, int (*visit)(const char *, const char *, 
     }
     free(entries);
     return result;
-}
-
-static void find_machine_key(const char *name, const char *value, void *arg)
-{
-    if (!strcmp(name, "machine")) snprintf(arg, 64, "%s", value);
 }
 
 struct machine_pass {
@@ -264,23 +259,12 @@ int rc_read(void (*fn)(const char *name, const char *value, void *arg), void *ar
         return -1;
     }
     char mach[64] = "", mpath[256] = "";
-    if (rc_only.oom) {
-        rc_list_clear(&rc_only);
-        rc_cache_invalidate();
-        if (conf_read(RC_CONF, find_machine_key, mach) < 0) return -1;
-        if (mach[0] && !safe_component(mach))
-            say("rc.conf: machine=\"%s\" is not a profile name; no profile read", mach);
-        else if (mach[0]) {
-            struct machine_pass mp = { fn, arg };
-            snprintf(mpath, sizeof mpath, "%s/%s.conf", MACHINES_DIR, mach);
-            conf_read(mpath, forward_machine_kv, &mp);
-        }
-        return conf_read(RC_CONF, fn, arg);
-    }
-
-    for (size_t i = 0; i < rc_only.count; i++)
-        if (!strcmp(rc_only.items[i].name, "machine"))
-            snprintf(mach, sizeof mach, "%s", rc_only.items[i].value);
+    int uncached = rc_only.oom;
+    if (uncached) {
+        struct conf_field field = { "machine", mach, sizeof mach, 0 };
+        if (conf_read_fields(RC_CONF, &field, 1) < 0) { rc_list_clear(&rc_only); rc_cache_invalidate(); return -1; }
+    } else for (size_t i = 0; i < rc_only.count; i++)
+        if (!strcmp(rc_only.items[i].name, "machine")) base_copy_z(mach, sizeof mach, rc_only.items[i].value);
 
     struct rc_kv_list combined = { 0 };
     int has_mach = 0;
@@ -288,9 +272,14 @@ int rc_read(void (*fn)(const char *name, const char *value, void *arg), void *ar
     if (mach[0] && !safe_component(mach))
         say("rc.conf: machine=\"%s\" is not a profile name; no profile read", mach);
     else if (mach[0]) {
-        struct machine_pass mp = { rc_list_append, &combined };
+        struct machine_pass mp = { uncached ? fn : rc_list_append, uncached ? arg : &combined };
         snprintf(mpath, sizeof mpath, "%s/%s.conf", MACHINES_DIR, mach);
         has_mach = stat(mpath, &mst) == 0 && conf_read(mpath, forward_machine_kv, &mp) == 0;
+    }
+    if (uncached) {
+        rc_list_clear(&rc_only);
+        rc_cache_invalidate();
+        return conf_read(RC_CONF, fn, arg);
     }
     for (size_t i = 0; i < rc_only.count; i++)
         rc_list_append(rc_only.items[i].name, rc_only.items[i].value, &combined);
@@ -311,6 +300,24 @@ int rc_read(void (*fn)(const char *name, const char *value, void *arg), void *ar
         fn(combined.items[i].name, combined.items[i].value, arg);
     rc_list_clear(&combined);
     return 0;
+}
+
+struct program_visitor { void (*visit)(const char *, const char *, void *); void *arg; };
+
+static void on_program(const char *key, const char *value, void *arg)
+{
+    struct program_visitor *p = arg;
+    if (strncmp(key, "program_", 8) != 0) return;
+    const char *name = key + 8;
+    if (base_valid_app_name(name, 0) && strcmp(name, "desktop") && strcmp(name, "files") &&
+        value[strspn(value, " \t")]) p->visit(name, value, p->arg);
+}
+
+int base_programs_each(void (*visit)(const char *, const char *, void *), void *arg)
+{
+    if (!visit) { errno = EINVAL; return -1; }
+    struct program_visitor p = { visit, arg };
+    return rc_read(on_program, &p);
 }
 
 struct conf_fields { struct conf_field *fields; size_t count; };
@@ -352,16 +359,17 @@ int conf_read_fields(const char *path, struct conf_field *fields, size_t count)
 int base_container_conf_read(const char *path, struct base_container_conf *out)
 {
     if (!out) { errno = EINVAL; return -1; }
+    char command[CONF_LINE_MAX] = "", tor_port[CONF_LINE_MAX] = "";
     struct conf_field fields[] = {
         { "directories", out->directories, sizeof out->directories, 0 },
         { "package", out->package, sizeof out->package, 0 },
         { "extras", out->extras, sizeof out->extras, 0 },
-        { "command", out->command, sizeof out->command, 0 },
+        { "command", command, sizeof command, 0 },
         { "arguments", out->arguments, sizeof out->arguments, 0 },
         { "desktop", out->desktop, sizeof out->desktop, 0 },
         { "vm_kind", out->vm_kind, sizeof out->vm_kind, 0 },
         { "vm_name", out->vm_name, sizeof out->vm_name, 0 },
-        { "own_tor_port", out->tor_port, sizeof out->tor_port, 0 },
+        { "own_tor_port", tor_port, sizeof tor_port, 0 },
         { "preset", out->preset, sizeof out->preset, 0 },
         { "network", &out->network, CONF_FIELD_BOOL, 0 }, { "camera", &out->camera, CONF_FIELD_BOOL, 0 },
         { "host", &out->host, CONF_FIELD_BOOL, 0 }, { "vm", &out->vm, CONF_FIELD_BOOL, 0 },
@@ -369,6 +377,10 @@ int base_container_conf_read(const char *path, struct base_container_conf *out)
         { "own_tor", &out->own_tor, CONF_FIELD_BOOL, 0 },
     };
     int r = conf_read_fields(path, fields, sizeof fields / sizeof *fields);
+    if (fields[3].found) base_copy_z(out->command, sizeof out->command,
+                                     strlen(command) < sizeof out->command ? command : "");
+    if (fields[8].found) base_copy_z(out->tor_port, sizeof out->tor_port,
+                                     strlen(tor_port) < sizeof out->tor_port ? tor_port : "invalid");
     out->directories_found = r == 0 && fields[0].found;
     return r;
 }
@@ -380,17 +392,14 @@ int conf_read_fields_text(const char *text, size_t length, struct conf_field *fi
     if (!text || memchr(text, '\0', length)) { errno = EINVAL; return -1; }
     /* The launcher decodes its snapshot as UTF-8 and rejects invalid bytes.
      * Do not accept a different kind by parsing a snapshot it cannot read. */
-    const unsigned char *p = (const unsigned char *)text, *end = p + length, *line = p;
-    while (p < end) {
-        const unsigned char *start = p;
-        if (base_utf8_next(&p, end, BASE_UTF8_STRICT) == 0xfffd && p - start == 1) {
-            errno = EILSEQ;
-            return -1;
-        }
-        /* The stream parser skips overlong lines; a verified snapshot may
-         * not silently lose an assignment the launcher would see. */
-        if (p - line >= RC_LINE - 1 && *start != '\n') { errno = EOVERFLOW; return -1; }
-        if (*start == '\n') line = p;
+    if (!base_utf8_valid(text, length)) { errno = EILSEQ; return -1; }
+    /* The stream parser skips overlong lines; a verified snapshot may
+     * not silently lose an assignment the launcher would see. */
+    const char *end = text + length;
+    for (const char *line = text; line < end;) {
+        const char *lf = memchr(line, '\n', (size_t)(end - line));
+        if ((lf ? lf : end) - line >= CONF_LINE_MAX - 1) { errno = EOVERFLOW; return -1; }
+        line = lf ? lf + 1 : end;
     }
     FILE *f = fmemopen((void *)text, length, "r");
     if (!f) return -1;
@@ -423,11 +432,7 @@ static int open_target_lock(const char *path, struct path_info *out)
     if (!slash || !slash[1] || strlen(slash + 1) > NAME_MAX ||
         !strcmp(slash + 1, ".") || !strcmp(slash + 1, "..")) { errno = EINVAL; return -1; }
     char parent[PATH_MAX];
-    size_t plen = slash == path ? 1 : (size_t)(slash - path);
-    if (plen >= sizeof parent) { errno = ENAMETOOLONG; return -1; }
-    memcpy(parent, path, plen);
-    parent[plen] = '\0';
-    if (!realpath(parent, out->dir)) return -1;
+    if (base_path_parent(path, parent, sizeof parent) < 0 || !realpath(parent, out->dir)) return -1;
     if (snprintf(out->name, sizeof out->name, "%s", slash + 1) >= (int)sizeof out->name ||
         snprintf(out->path, sizeof out->path, "%s/%s", out->dir, out->name) >= (int)sizeof out->path ||
         snprintf(out->lock, sizeof out->lock, "%s/%s.lock", out->dir, out->name) >= (int)sizeof out->lock) {
@@ -511,12 +516,7 @@ static int write_published(const struct path_info *info, const char *data, size_
         if (errno != EEXIST) { saved = errno; break; }
     }
     if (fd < 0) { close(dirfd); errno = saved ? saved : EEXIST; return -1; }
-    for (size_t done = 0; !saved && done < length;) {
-        ssize_t n = write(fd, data + done, length - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) saved = errno ? errno : EIO;
-        else done += (size_t)n;
-    }
+    if (base_write_all(fd, data, length, 0) < 0) saved = errno;
     if (!saved && existed && fchown(fd, before->st_uid, before->st_gid) < 0) saved = errno;
     if (!saved && fchmod(fd, existed ? before->st_mode & 07777 : create_mode & 07777) < 0) saved = errno;
     if (!saved && fsync(fd) < 0) saved = errno;
@@ -746,21 +746,28 @@ static int change_kv_line(const char *original, size_t length, int exists,
     FILE *out = open_memstream(replacement, replacement_length);
     if (!out) return -1;
     size_t klen = strlen(change->key), at = 0;
-    int ok = 1, newline = 1;
+    int ok = 1, newline = 1, matched = 0;
     while (at < length) {
-        size_t end = at;
+        size_t end = at, key = at;
         while (end < length && original[end] != '\n') end++;
         if (end < length) end++;
-        if (end - at <= klen || memcmp(original + at, change->key, klen) || original[at + klen] != '=') {
+        while (key < end && (original[key] == ' ' || original[key] == '\t')) key++;
+        if (end - key > klen && !memcmp(original + key, change->key, klen) && original[key + klen] == '=') {
+            if (!matched && change->value) {
+                if (fprintf(out, "%s=%s\n", change->key, change->value) < 0) ok = 0;
+                newline = 1;
+            }
+            matched = 1;
+        } else {
             if (fwrite(original + at, 1, end - at, out) != end - at) ok = 0;
             newline = original[end - 1] == '\n';
         }
         at = end;
     }
-    if (change->value && ((!newline && fputc('\n', out) == EOF) ||
-                          fprintf(out, "%s=%s\n", change->key, change->value) < 0))
-        ok = 0;
+    if (!matched && change->value && ((!newline && fputc('\n', out) == EOF) ||
+        fprintf(out, "%s=%s\n", change->key, change->value) < 0)) ok = 0;
     if (fclose(out) != 0) ok = 0;
+    if (ok && exists && *replacement_length == length && (!length || !memcmp(original, *replacement, length))) return 1;
     return ok ? 0 : -1;
 }
 
@@ -774,7 +781,7 @@ int conf_kv_set(const char *path, const char *key, const char *value)
     return conf_transaction(path, change_kv_line, &change);
 }
 
-static int aur_prov_valid_name(const char *s)
+static int aur_valid_name(const char *s)
 {
     if (!s || !s[0] || s[0] == '-' || s[0] == '.') return 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++)
@@ -785,20 +792,12 @@ static int aur_prov_valid_name(const char *s)
 static struct aur_prov_need *aur_prov_find_or_add(struct aur_prov_list *list,
                                                   const char *cap, const char *spec, const char *previous)
 {
-    if (!list || !aur_prov_valid_name(cap)) return NULL;
-    for (int i = 0; i < list->count; i++) {
-        struct aur_prov_need *p = &list->items[i];
-        if (strcmp(p->cap, cap) != 0) continue;
-        if (spec && spec[0]) base_copy_z(p->spec, sizeof p->spec, spec);
-        if (previous && previous[0]) base_copy_z(p->previous, sizeof p->previous, previous);
-        return p;
-    }
-    if (list->count >= AUR_PROV_MAX) return NULL;
-    struct aur_prov_need *p = &list->items[list->count++];
-    memset(p, 0, sizeof *p);
-    base_copy_z(p->cap, sizeof p->cap, cap);
-    base_copy_z(p->spec, sizeof p->spec, spec && spec[0] ? spec : cap);
-    if (previous && previous[0]) base_copy_z(p->previous, sizeof p->previous, previous);
+    if (!list || !aur_valid_name(cap)) return NULL;
+    int created;
+    struct aur_prov_need *p = base_named_slot(list->items, &list->count, AUR_PROV_MAX, sizeof *p,
+            offsetof(struct aur_prov_need, cap), sizeof p->cap, cap, 1, &created);
+    if (p && (created || (spec && *spec))) base_copy_z(p->spec, sizeof p->spec, spec && *spec ? spec : cap);
+    if (p && previous && *previous) base_copy_z(p->previous, sizeof p->previous, previous);
     return p;
 }
 
@@ -806,16 +805,10 @@ static void aur_prov_on_kv(const char *key, const char *value, void *arg)
 {
     struct aur_prov_list *list = arg;
     if (!key[0] || !value[0]) return;
-    for (int i = 0; i < list->count; i++) {
-        struct aur_prov_need *p = &list->items[i];
-        if (strcmp(p->cap, key) != 0) continue;
-        for (int k = 0; k < p->nopts; k++) {
-            if (strcmp(p->opts[k].name, value) == 0) {
-                base_copy_z(p->chosen, sizeof p->chosen, value);
-                break;
-            }
-        }
-    }
+    struct aur_prov_need *p = base_named_slot(list->items, &list->count, AUR_PROV_MAX, sizeof *p,
+            offsetof(struct aur_prov_need, cap), sizeof p->cap, key, 0, NULL);
+    for (int k = 0; p && k < p->nopts; k++)
+        if (!strcmp(p->opts[k].name, value)) { base_copy_z(p->chosen, sizeof p->chosen, value); break; }
 }
 
 int aur_prov_feed(struct aur_prov_list *list, const char *line)
@@ -825,14 +818,14 @@ int aur_prov_feed(struct aur_prov_list *list, const char *line)
         char need_cap[64], spec[128], prev[64], more;
         int got = sscanf(line + 24, "%63s %127s %63s %c", need_cap, spec, prev, &more);
         if (got == 2 || got == 3)
-            aur_prov_find_or_add(list, need_cap, spec, got == 3 && aur_prov_valid_name(prev) ? prev : NULL);
+            aur_prov_find_or_add(list, need_cap, spec, got == 3 && aur_valid_name(prev) ? prev : NULL);
         return 1;
     }
     if (strncmp(line, "AUR provider option: ", 21) == 0) {
         char buf[1024], *fields[6];
         base_copy_z(buf, sizeof buf, line + 21);
         int nf = base_split_tsv(buf, fields, 6);
-        if (nf < 5 || !aur_prov_valid_name(fields[1])) return 1;
+        if (nf < 5 || !aur_valid_name(fields[1])) return 1;
         struct aur_prov_need *p = aur_prov_find_or_add(list, fields[0], NULL, NULL);
         if (!p || p->nopts >= AUR_PROV_OPTS_MAX) return 1;
         for (int k = 0; k < p->nopts; k++)
@@ -902,6 +895,79 @@ void aur_prov_names(const struct aur_prov_need *need, char *out, size_t size)
     size_t len = 0;
     for (int k = 0; k < need->nopts && len + 4 < size; k++)
         len += (size_t)snprintf(out + len, size - len, "%s%s", k ? ", " : "", need->opts[k].name);
+}
+
+void aur_prov_command(const struct aur_prov_list *list, const char *tool, char *out, size_t size)
+{
+    const char *cap = "CAPABILITY";
+    for (int i = 0; list && i < list->count; i++)
+        if (!list->items[i].chosen[0]) { cap = list->items[i].cap; break; }
+    snprintf(out, size, "%s --set-provider %s PACKAGE", tool, cap);
+}
+
+int aur_key_feed(struct aur_key **keys, int *count, int *capacity, const char *line)
+{
+    static const char prefix[] = "Source key to trust: ";
+    if (strncmp(line, prefix, sizeof prefix - 1)) return 0;
+    struct aur_key key = {0};
+    char more;
+    uint8_t decoded[32];
+    if (sscanf(line + sizeof prefix - 1, "%63s%*[ \t]%64s %c", key.name, key.fpr, &more) != 2 ||
+        !aur_valid_name(key.name)) return 0;
+    size_t len = strlen(key.fpr);
+    if ((len != 40 && len != 64) || base_hex_decode(key.fpr, decoded, len / 2) < 0) return 0;
+    for (size_t i = 0; i < len; i++) key.fpr[i] = (char)toupper((unsigned char)key.fpr[i]);
+    for (int i = 0; i < *count; i++)
+        if (!strcmp((*keys)[i].name, key.name) && !strcmp((*keys)[i].fpr, key.fpr)) return 0;
+    if (*count == *capacity) {
+        if (*capacity > INT_MAX / 2 || (size_t)*capacity > SIZE_MAX / 2 / sizeof **keys) {
+            errno = EOVERFLOW;
+            return -1;
+        }
+        int next = *capacity ? *capacity * 2 : 32;
+        struct aur_key *grown = realloc(*keys, (size_t)next * sizeof *grown);
+        if (!grown) return -1;
+        *keys = grown;
+        *capacity = next;
+    }
+    (*keys)[(*count)++] = key;
+    return 1;
+}
+
+int aur_key_command(const struct aur_key *keys, int count, const char *tool, int sorted, char **command)
+{
+    *command = NULL;
+    int first = 0;
+    while (first < count && keys[first].trusted) first++;
+    if (first >= count) return 0;
+    const char **fprs = calloc((size_t)(count - first), sizeof *fprs);
+    if (!fprs) return -1;
+    int n = 0;
+    for (int i = first; i < count; i++) {
+        if (keys[i].trusted) continue;
+        int k = 0, cmp = 0;
+        for (; k < n; k++) {
+            cmp = strcmp(keys[i].fpr, fprs[k]);
+            if (!cmp || (sorted && cmp < 0)) break;
+        }
+        if (k < n && !cmp) continue;
+        if (k < n) memmove(fprs + k + 1, fprs + k, (size_t)(n - k) * sizeof *fprs);
+        fprs[k] = keys[i].fpr;
+        n++;
+    }
+    size_t size;
+    FILE *out = open_memstream(command, &size);
+    int ok = 0;
+    if (out) {
+        ok = fprintf(out, "%s --trust-key", tool) >= 0;
+        for (int i = 0; ok && i < n; i++) ok = fprintf(out, " %s", fprs[i]) >= 0;
+        int error = errno;
+        if (fclose(out) != 0 && ok) { error = errno; ok = 0; }
+        if (!ok) errno = error;
+    }
+    free(fprs);
+    if (!ok) { free(*command); *command = NULL; return -1; }
+    return 1;
 }
 
 int base_tablet_state(const char *path, int *capable, int *on)

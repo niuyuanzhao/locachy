@@ -36,10 +36,10 @@ first-repository-first.
   python3 -I locachy_stack.py record --sync SYNC_DIR --file RECORD
 """
 import argparse
+from collections.abc import Mapping
 import contextlib
 import ctypes
 import ctypes.util
-import json
 import os
 from pathlib import Path
 import re
@@ -56,10 +56,10 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import locachy_config  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
 RECORD = "/var/lib/locachy/sync-published.json"
 _BAD_DB_SIG_RE = re.compile(r"^error:\s+([A-Za-z0-9._+-]+):\s+signature from .* is invalid$", re.M)
 _MAX_SIG_FALLBACKS = 3
-_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$")
 _FPR40_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
 _vercmp = None
 
@@ -80,11 +80,51 @@ def vercmp(a, b):
     return (result > 0) - (result < 0)
 
 
+def pacman_conf_values(config, *args, check=True, split_words=False):
+    """Read pacman-conf values, retaining spaces within each line by default.
+    Use check=False only when the caller has a meaningful fallback.
+    """
+    try:
+        result = subprocess.run(["pacman-conf", "--config", os.fspath(config), *args],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                env=dict(os.environ, LC_ALL="C"), check=check)
+    except OSError:
+        if check:
+            raise
+        return []
+    if result.returncode:
+        return []
+    return (result.stdout.split() if split_words else
+            [line.strip() for line in result.stdout.splitlines() if line.strip()])
+
+
 def repositories(config):
     """The repositories of a pacman.conf, in its order (pacman-conf's list)."""
-    out = subprocess.run(["pacman-conf", "--config", config, "--repo-list"],
-                         check=True, capture_output=True, text=True).stdout
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    return pacman_conf_values(config, "--repo-list")
+
+
+def sync_versions(config, dbpath, *, filter_names=None, compare=None):
+    """Read name → version from a merged sync view. First entry wins by the
+    view's order. With filter_names, find the latest occurrences of those names
+    even in a partial view containing multiple entries.
+    """
+    result = subprocess.run(["pacman", "-Sl", "--dbpath", os.fspath(dbpath), "--config", os.fspath(config)],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            env=dict(os.environ, LC_ALL="C"))
+    if result.returncode:
+        detail = "\n".join(x for x in (result.stdout, result.stderr) if x).strip()
+        raise RuntimeError("repository listing failed" + (":\n" + detail if detail else f" (pacman exit {result.returncode})"))
+    names = None if filter_names is None else set(filter_names)
+    compare = vercmp if compare is None else compare
+    versions = {}
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3:
+            _, pkg, version = fields[:3]
+            if (names is None or pkg in names) and (
+                    pkg not in versions or (names is not None and compare(version, versions[pkg]) > 0)):
+                versions[pkg] = version
+    return versions
 
 
 def parse_desc_file(path):
@@ -101,6 +141,11 @@ def parse_desc_file(path):
             elif key is not None:
                 sections[key].append(line)
     return sections
+
+
+def dep_name(spec: str) -> str:
+    """Strip a dependency's version constraint or optional-dependency description."""
+    return re.split(r"[<>=:]", spec, maxsplit=1)[0].strip()
 
 
 def local_db_records(db_path="/var/lib/pacman/local", *, name=None, strict=False):
@@ -138,7 +183,7 @@ def local_db_records(db_path="/var/lib/pacman/local", *, name=None, strict=False
             "size": int(raw_size) if raw_size.strip().isdigit() else (None if name is not None else 0),
             "reason": (sec.get("REASON") or ["0"])[0],
             "raw_depends": raw_deps,
-            "depends": [re.split(r"[<>=:]", d, maxsplit=1)[0] for d in raw_deps],
+            "depends": [dep_name(d) for d in raw_deps],
             "raw_provides": raw_provs,
             "provides": [re.split(r"[<>=]", p, maxsplit=1)[0] for p in raw_provs],
             "path": entry_dir,
@@ -231,8 +276,7 @@ def published_mismatch(sync, config, record_path=RECORD):
     published (or nothing is recorded yet), else what differs. Fails closed if
     the check errors."""
     try:
-        with open(record_path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = locachy_config.read_json(record_path, locachy_config.RAISE_IF_MISSING)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
@@ -325,41 +369,57 @@ def record(sync, path=RECORD):
     """Note the sha256 of each repository database in sync, as LOCachy published it."""
     data = {name: locachy_config.sha256_file(os.path.join(sync, name)) for name in sorted(os.listdir(sync))
             if name.endswith(".db") and os.path.isfile(os.path.join(sync, name))}
-    locachy_config.atomic_write_bytes(path, (json.dumps(data, sort_keys=True, indent=1) + "\n").encode("utf-8"),
-                                      mode=0o644)
+    locachy_config.write_json_atomic(path, data, indent=1, locked=False)
 
 
-def _repo_servers(config, repo):
-    try:
-        p = subprocess.run(["pacman-conf", "--config", os.fspath(config), "--repo", repo, "Server"],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           env=dict(os.environ, LC_ALL="C"))
-    except OSError:
-        return []
-    return [line.strip() for line in p.stdout.splitlines() if line.strip()] if p.returncode == 0 else []
+def pacman_conf_sections(text):
+    """Return ordered (name, raw text) pairs, including the unnamed preamble."""
+    parts = re.split(r"(?m)^([^\S\n]*\[([^\]#\n]+)\][^\S\n]*(?:#.*)?$)", text)
+    return [(None, parts[0]), *((name.strip(), header + body)
+                               for header, name, body in zip(parts[1::3], parts[2::3], parts[3::3]))]
+
+
+def rewrite_pacman_conf_sections(text, *, drop=(), extra_sections=(), inject_options=()):
+    """Rewrite top-level sections without expanding Include directives.
+
+    drop takes section names (None for the preamble), or maps section names to
+    case-insensitive directive names to remove (a None value drops the section).
+    inject_options takes directive lines for [options] or maps existing section
+    names to appended directives. extra_sections inserts complete section blocks
+    after [options]. Unedited lines are kept verbatim.
+    """
+    drop = ({name: None if keys is None else {key.lower() for key in keys}
+             for name, keys in drop.items()} if isinstance(drop, Mapping) else dict.fromkeys(drop))
+    inject = dict(inject_options) if isinstance(inject_options, Mapping) else {"options": inject_options}
+    extra_sections = tuple(extra_sections)
+    out = []
+    for name, block in pacman_conf_sections(text):
+        keys = drop.get(name, ())
+        if keys is None:
+            continue
+        if keys:
+            block = "".join(line for line in block.splitlines(keepends=True)
+                            if line.partition("#")[0].partition("=")[0].strip().lower() not in keys)
+        out.append(block)
+        additions = (*inject.pop(name, ()), *(extra_sections if name == "options" else ()))
+        if name == "options":
+            extra_sections = ()
+        if additions:
+            if block and not block.endswith("\n"):
+                out.append("\n")
+            out.extend(part if part.endswith("\n") else part + "\n" for part in additions)
+    if extra_sections:
+        raise ValueError("pacman configuration needs [options] before inserting repositories")
+    return "".join(out)
 
 
 def _write_fallback_config(src_config, dst_config, overrides):
     """Copy pacman.conf, replacing Server/Include lines only in overridden repo sections."""
-    lines, section, emitted = [], None, set()
-    with open(src_config, encoding="utf-8", errors="replace") as f:
-        for raw_line in f:
-            stripped = raw_line.strip()
-            if stripped.startswith("[") and stripped.endswith("]"):
-                if section in overrides and section not in emitted:
-                    lines.extend(f"Server = {url}\n" for url in overrides[section])
-                    emitted.add(section)
-                section = stripped[1:-1].strip()
-                lines.append(raw_line)
-                continue
-            if section in overrides and not stripped.startswith("#"):
-                key = stripped.split("=", 1)[0].strip().lower()
-                if key in ("server", "include"):
-                    continue
-            lines.append(raw_line)
-    if section in overrides and section not in emitted:
-        lines.extend(f"Server = {url}\n" for url in overrides[section])
-    Path(dst_config).write_text("".join(lines), encoding="utf-8")
+    text = Path(src_config).read_text(encoding="utf-8", errors="replace")
+    rewritten = rewrite_pacman_conf_sections(text, drop=dict.fromkeys(overrides, ("Server", "Include")),
+                                             inject_options={repo: [f"Server = {url}" for url in urls]
+                                                             for repo, urls in overrides.items()})
+    Path(dst_config).write_text(rewritten, encoding="utf-8")
     os.chmod(dst_config, 0o644)
 
 
@@ -399,10 +459,13 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
     """
     raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(dbpath, "raw")
     raw_sync, raw_local = os.path.join(raw, "sync"), os.path.join(raw, "local")
+    target, local = os.path.join(dbpath, "sync"), os.path.join(dbpath, "local")
     os.makedirs(raw_sync, mode=0o755, exist_ok=True)
     if local_db is None:
-        for path in (raw_local, os.path.join(dbpath, "local")):
+        for path in (raw_local, local):
             os.makedirs(path, mode=0o755, exist_ok=True)
+            if os.path.islink(path):
+                raise RuntimeError(f"{path} is not a private local database directory")
     elif not os.path.lexists(raw_local):
         os.symlink(local_db, raw_local)
     elif not os.path.islink(raw_local) or os.path.realpath(raw_local) != os.path.realpath(local_db):
@@ -467,7 +530,7 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
                 if repo in seeded:
                     continue
                 if repo not in servers_cache:
-                    servers_cache[repo] = _repo_servers(config, repo)
+                    servers_cache[repo] = pacman_conf_values(config, "--repo", repo, "Server", check=False)
                 urls = servers_cache[repo]
                 used = skipped.get(repo, 0)
                 if used < _MAX_SIG_FALLBACKS and used + 1 < len(urls):
@@ -502,6 +565,11 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
                       if name.endswith(".db") and os.path.isfile(os.path.join(stage_sync, name))]
         if not staged_dbs:
             raise RuntimeError("repository refresh returned success but no repository databases were written")
+        if local_db is None and (marker := Path(stage_local, "ALPM_DB_VERSION")).is_file():
+            # Only the database format marker belongs in these empty lookup views.
+            data = marker.read_bytes()
+            for directory in (raw_local, local):
+                locachy_config.atomic_write_bytes(Path(directory, marker.name), data)
         written = set()
         for name in staged_dbs:
             place_db_with_sig(os.path.join(stage_sync, name), os.path.join(raw_sync, name))
@@ -514,7 +582,6 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
 
     # The record is of one complete merge (its inputs and output), replaced only
     # after another completes: a failed or interrupted one leaves no match.
-    target, local = os.path.join(dbpath, "sync"), os.path.join(dbpath, "local")
     inputs, code = _fingerprints(raw_sync), locachy_config.sha256_file(os.path.realpath(__file__))
     linked = local_db is None or (os.path.islink(local) and os.readlink(local) == local_db)
     if (linked and known.get("code") == code and known.get("repos") == order and known.get("inputs") == inputs
@@ -543,8 +610,12 @@ def merge_linked(raw_sync, dbpath, local_db, config, repos=None):
     return merge(raw_sync, os.path.join(dbpath, "sync"), repos if repos is not None else repositories(config))
 
 
-def keyring_packages(db_path="/var/lib/pacman", keyrings_dir="/usr/share/pacman/keyrings") -> list[str]:
-    """Return sorted installed package names owning regular *.gpg files in keyrings_dir."""
+def keyring_packages(db_path="/var/lib/pacman", keyrings_dir="/usr/share/pacman/keyrings", *,
+                     available=None) -> list[str]:
+    """Find installed owners of regular *.gpg files, sorted and optionally filtered by available names."""
+    names = None if available is None else set(available)
+    if names is not None and not names:
+        return []
     kdir = Path(keyrings_dir)
     if not kdir.is_dir():
         return []
@@ -560,7 +631,8 @@ def keyring_packages(db_path="/var/lib/pacman", keyrings_dir="/usr/share/pacman/
     # When any queried file is unowned, pacman -Qoq exits 1 while still printing
     # the package names of owned files on stdout.
     return sorted({name for line in (getattr(p, "stdout", None) or "").splitlines()
-                   if (name := line.strip()) and _PKG_NAME_RE.fullmatch(name)})
+                   if lsys.PACKAGE_NAME_RE.fullmatch(name := line.strip())
+                   and name not in (".", "..") and (names is None or name in names)})
 
 
 def damaged_keyring_packages(packages, db_path="/var/lib/pacman",
@@ -600,7 +672,8 @@ def trusted_fingerprints(keyrings_dir="/usr/share/pacman/keyrings") -> list[str]
     return list(ordered)
 
 
-def _kill_gpg_daemons(homedir):
+def kill_gpg_daemons(homedir):
+    """Best-effort shutdown of agents holding a disposable or replaced keyring."""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(["gpgconf", "--homedir", os.fspath(homedir), "--kill", "all"],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -652,7 +725,7 @@ def rebuild_gpgdir(gpgdir, keyrings_dir="/usr/share/pacman/keyrings", *, net=Non
                     print(f"locachy-stack: key refresh did not finish ({e}); "
                           f"keeping locally populated keyring",
                           file=sys.stderr, flush=True)
-        _kill_gpg_daemons(stage)
+        kill_gpg_daemons(stage)
         for sock in Path(stage).glob("S.*"):
             sock.unlink(missing_ok=True)
         os.chmod(stage, 0o755)
@@ -668,15 +741,11 @@ def rebuild_gpgdir(gpgdir, keyrings_dir="/usr/share/pacman/keyrings", *, net=Non
             lock_ctx = contextlib.nullcontext()
         with lock_ctx:
             if os.path.isdir(target):
-                _kill_gpg_daemons(target)
+                kill_gpg_daemons(target)
             backup = None
             if os.path.lexists(target):
                 backup = os.path.join(parent, f".gnupg.locachy-old-{os.getpid()}")
-                if os.path.lexists(backup):
-                    if os.path.isdir(backup) and not os.path.islink(backup):
-                        shutil.rmtree(backup)
-                    else:
-                        os.unlink(backup)
+                lsys.remove_path(backup)
                 os.replace(target, backup)
             try:
                 os.replace(stage, target)
@@ -689,12 +758,11 @@ def rebuild_gpgdir(gpgdir, keyrings_dir="/usr/share/pacman/keyrings", *, net=Non
         return keyring_names
     finally:
         if os.path.lexists(stage):
-            _kill_gpg_daemons(stage)
+            kill_gpg_daemons(stage)
             shutil.rmtree(stage, ignore_errors=True)
 
 
 def main(argv):
-    import locachy_sys as lsys
     parser = argparse.ArgumentParser(prog="locachy_stack.py")
     lsys.add_subcommands(parser.add_subparsers(dest="command", required=True), {
         "merge": dict(help="write a sync directory resolved newest-first",

@@ -39,8 +39,9 @@
 enum { M_TEXT = 1, M_PNG = 2, M_URI = 4, M_TRANSFER = 8, M_FILES = 16 };
 #define M_KEY (M_TRANSFER | M_FILES) /* a document-portal file transfer key */
 static const struct { const char *name; unsigned bit; } mime_names[] = {
-    { "image/png", M_PNG }, { "text/uri-list", M_URI },
+    { "image/png", M_PNG },
     { "application/vnd.portal.filetransfer", M_TRANSFER }, { "application/vnd.portal.files", M_FILES },
+    { "text/uri-list", M_URI },
 };
 #define NMIMES (sizeof mime_names / sizeof mime_names[0])
 
@@ -151,8 +152,8 @@ static struct {
 
 static void queue_write(int fd, struct blob *b)
 {
-    int flags = fcntl(fd, F_GETFL);
-    if (!b || ds.nwrites == WRITES_MAX || flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    int flags = b && ds.nwrites < WRITES_MAX ? fcntl(fd, F_GETFL) : -1;
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
         close(fd);
         return;
     }
@@ -196,21 +197,23 @@ static void offered_clear(struct offered *o)
     }
 }
 
-static void offer_drop(int primary, void **slot)
+static void offer_replace(int primary, void *slot, void *next)
 {
-    if (!*slot) return;
-    if (primary) {
-        free(zwp_primary_selection_offer_v1_get_user_data(*slot));
-        zwp_primary_selection_offer_v1_destroy(*slot);
-    } else {
-        free(wl_data_offer_get_user_data(*slot));
-        wl_data_offer_destroy(*slot);
+    void *old;
+    memcpy(&old, slot, sizeof old);
+    if (old == next) return;
+    if (old) {
+        free(wl_proxy_get_user_data(old));
+        if (primary) zwp_primary_selection_offer_v1_destroy(old);
+        else wl_data_offer_destroy(old);
     }
-    *slot = NULL;
+    memcpy(slot, &next, sizeof next);
 }
 
-static void selection_observed(int which)
+static void selection_observed(int which, void *offer)
 {
+    if (which == CLIPBOARD_PRIMARY) offer_replace(1, &ds.primary_offer, offer);
+    else offer_replace(0, &ds.offer, offer);
     ds.observed[which] = wl_backend_keyboard_focused();
     ds.observed_focus[which] = wl_backend_keyboard_focus_generation();
     ds.observed_revision[which]++;
@@ -325,15 +328,14 @@ static void dd_enter(void *data, struct wl_data_device *dev, uint32_t serial,
                      struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *id)
 {
     (void)data; (void)dev; (void)surface; (void)x; (void)y;
-    if (ds.dnd_offer != id) offer_drop(0, (void **)&ds.dnd_offer);
-    ds.dnd_offer = id;
+    offer_replace(0, &ds.dnd_offer, id);
     if (id) wl_data_offer_accept(id, serial, NULL);
 }
 
 static void dd_dnd_end(void *data, struct wl_data_device *dev)
 {
     (void)data; (void)dev;
-    offer_drop(0, (void **)&ds.dnd_offer);
+    offer_replace(0, &ds.dnd_offer, NULL);
 }
 
 static void dd_motion(void *data, struct wl_data_device *dev, uint32_t time, wl_fixed_t x, wl_fixed_t y)
@@ -344,9 +346,7 @@ static void dd_motion(void *data, struct wl_data_device *dev, uint32_t time, wl_
 static void dd_selection(void *data, struct wl_data_device *dev, struct wl_data_offer *id)
 {
     (void)data; (void)dev;
-    if (ds.offer != id) offer_drop(0, (void **)&ds.offer);
-    ds.offer = id;
-    selection_observed(CLIPBOARD_REGULAR);
+    selection_observed(CLIPBOARD_REGULAR, id);
 }
 
 static const struct wl_data_device_listener data_device_listener = {
@@ -379,9 +379,7 @@ static void psd_selection(void *data, struct zwp_primary_selection_device_v1 *de
                           struct zwp_primary_selection_offer_v1 *offer)
 {
     (void)data; (void)dev;
-    if (ds.primary_offer != offer) offer_drop(1, (void **)&ds.primary_offer);
-    ds.primary_offer = offer;
-    selection_observed(CLIPBOARD_PRIMARY);
+    selection_observed(CLIPBOARD_PRIMARY, offer);
 }
 
 static const struct zwp_primary_selection_device_v1_listener primary_device_listener = {
@@ -400,9 +398,9 @@ void wl_data_global(struct wl_registry *registry, uint32_t name, const char *int
 
 static void devices_release(void)
 {
-    offer_drop(0, (void **)&ds.offer);
-    offer_drop(0, (void **)&ds.dnd_offer);
-    offer_drop(1, (void **)&ds.primary_offer);
+    offer_replace(0, &ds.offer, NULL);
+    offer_replace(0, &ds.dnd_offer, NULL);
+    offer_replace(1, &ds.primary_offer, NULL);
     for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
         offered_clear(&ds.slots[i][0]);
         offered_clear(&ds.slots[i][1]);
@@ -542,11 +540,10 @@ static void *selection_offer(int which)
     return which == CLIPBOARD_PRIMARY ? (void *)ds.primary_offer : ds.offer;
 }
 
-static const char *selection_mime(int which, void *offer, unsigned want)
+static const char *selection_mime(void *offer, unsigned want)
 {
     if (!offer) return NULL;
-    const struct offer_types *t = which == CLIPBOARD_PRIMARY ? zwp_primary_selection_offer_v1_get_user_data(offer) :
-                                                             wl_data_offer_get_user_data(offer);
+    const struct offer_types *t = wl_proxy_get_user_data(offer);
     if (!t) return NULL;
     if (want & t->kinds & M_TEXT) return t->text;
     for (size_t i = 0; i < NMIMES; i++) {
@@ -595,12 +592,12 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
             if (!o->source) goto out;
             wl_data_source_add_listener(o->source, &data_source_listener, o);
         }
-        for (size_t i = 0; (o->kind & M_TEXT) && clipboard_text_mimes[i]; i++) {
+        for (size_t i = 0; (kind & M_TEXT) && clipboard_text_mimes[i]; i++) {
             if (o->primary) zwp_primary_selection_source_v1_offer(o->source, clipboard_text_mimes[i]);
             else wl_data_source_offer(o->source, clipboard_text_mimes[i]);
         }
         for (size_t i = 0; i < NMIMES; i++) {
-            if (!(mime_names[i].bit & o->kind)) continue;
+            if (!(mime_names[i].bit & kind)) continue;
             if (o->primary) zwp_primary_selection_source_v1_offer(o->source, mime_names[i].name);
             else wl_data_source_offer(o->source, mime_names[i].name);
         }
@@ -622,7 +619,7 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
         if (!o->source) {
             /* A clipboard manager already read our offer and took over before
              * the roundtrip finished. The selection succeeded; we no longer own it. */
-            if (probe.served && selection_mime(which, selection_offer(which), kind)) {
+            if (probe.served && selection_mime(selection_offer(which), kind)) {
                 if (ds.own[which]) offered_clear(ds.own[which]);
                 o = NULL;
                 status = CLIPBOARD_OK;
@@ -630,7 +627,7 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
             goto out;
         }
         void *offer = selection_offer(which);
-        const char *name = selection_mime(which, offer, o->kind);
+        const char *name = selection_mime(offer, o->kind);
         int fds[2];
         if (!name || pipe2(fds, O_CLOEXEC | O_NONBLOCK) < 0) goto out;
         if (fstat(fds[1], &probe.pipe) == 0) {
@@ -643,7 +640,7 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
                 if (o->source && probe.matched && probe_rev == ds.observed_revision[which]) {
                     /* Still ours. */
                 } else if (!o->source && (probe.matched || probe.served) &&
-                           selection_mime(which, selection_offer(which), kind)) {
+                           selection_mime(selection_offer(which), kind)) {
                     /* Taken over by a clipboard manager after reading our offer. */
                     if (ds.own[which]) offered_clear(ds.own[which]);
                     o = NULL;
@@ -704,7 +701,7 @@ int wl_data_clipboard_get(int primary, const char *mime, int *out_fd, size_t *ou
     }
     void *offer = selection_offer(which);
     if (!offer) return CLIPBOARD_EMPTY;
-    const char *name = selection_mime(which, offer, want);
+    const char *name = selection_mime(offer, want);
     if (!name) return CLIPBOARD_NO_TEXT;
     int p[2];
     if (pipe2(p, O_CLOEXEC) < 0) return CLIPBOARD_FAILED;
@@ -784,11 +781,8 @@ static int drag_start(const char *uris, size_t size, const char *key, uint32_t p
     ds.drag = (struct offered){ .source = src, .blob = b, .key = k, .kind = M_URI | (k ? M_KEY : 0) };
     wl_data_source_add_listener(src, &data_source_listener, &ds.drag);
     /* The key first, as GTK offers it: a receiver that knows it prefers it. */
-    if (k) {
-        wl_data_source_offer(src, "application/vnd.portal.filetransfer");
-        wl_data_source_offer(src, "application/vnd.portal.files");
-    }
-    wl_data_source_offer(src, "text/uri-list");
+    for (size_t i = 0; i < NMIMES; i++)
+        if (ds.drag.kind & mime_names[i].bit) wl_data_source_offer(src, mime_names[i].name);
     /* Copy only: the files stay where they are whatever the target does. */
     if (wl_proxy_get_version((struct wl_proxy *)src) >= 3) {
         wl_data_source_set_actions(src, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);

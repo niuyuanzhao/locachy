@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #include "archive-proto.h"
+#include "base.h"
 #include "exec.h"
 
 #ifdef ARCHIVE_7Z_TEST_PATH
@@ -57,7 +58,6 @@
 
 #define MAX_VOLUMES 999
 #define BLOCK 65536
-#define BASE(format) ((format) & ARCHIVE_FORMAT_BASE_MASK)
 
 static const char *archive_path;
 static char *vols[MAX_VOLUMES + 1];
@@ -77,7 +77,6 @@ static int warning_count;
 static struct output {
     int fd, vol, committed;
     long long vol_size, in_vol;
-    char final[PATH_MAX];
     dev_t dev;
     ino_t ino;
     struct { dev_t dev; ino_t ino; } created[MAX_VOLUMES];
@@ -120,7 +119,7 @@ static void finish(int status)
     for (int i = 1; !out.committed && out.vol_size && i <= out.vol; i++) {
         char path[PATH_MAX];
         struct stat st;
-        if (snprintf(path, sizeof path, "%s.%03d", out.final, i) < (int)sizeof path && lstat(path, &st) == 0 &&
+        if (snprintf(path, sizeof path, "%s.%03d", archive_path, i) < (int)sizeof path && lstat(path, &st) == 0 &&
             st.st_dev == out.created[i - 1].dev && st.st_ino == out.created[i - 1].ino) {
             unlink(path);
         }
@@ -332,10 +331,10 @@ static int sz_errors(const char *line, size_t len, void *arg)
     (void)len;
     struct sz_out *o = arg;
     if (strstr(line, "Wrong password") || strstr(line, "Can not open encrypted archive")) o->wrong_password = 1;
-    if (o->emit_errors && strncmp(line, "ERROR: ", 7) == 0) emit("W", "", line + 7, NULL);
-    if ((strncmp(line, "ERROR: ", 7) == 0 || strncmp(line, "ERRORS:", 7) == 0) && !o->error[0]) {
-        snprintf(o->error, sizeof o->error, "%s", line + (line[6] == ' ' ? 7 : 0));
-    }
+    int error_line = strncmp(line, "ERROR: ", 7) == 0;
+    if (error_line && o->emit_errors) emit("W", "", line + 7, NULL);
+    if (!o->error[0] && (error_line || strncmp(line, "ERRORS:", 7) == 0))
+        base_copy_z(o->error, sizeof o->error, line + (error_line ? 7 : 0));
     const char *text = line;
     if (!line[0]) {
         o->block = 0;
@@ -449,20 +448,12 @@ static int next_entry(struct archive *a, struct archive_entry **e)
     }
 }
 
-/* libarchive cannot take the password of these (7-Zip can). */
-static int sevenzip_only(int format)
-{
-    return BASE(format) == ARCHIVE_FORMAT_7ZIP || BASE(format) == ARCHIVE_FORMAT_RAR ||
-           BASE(format) == ARCHIVE_FORMAT_RAR_V5;
-}
-
 /* What an archive is, from its entries' headers. */
 struct scan {
-    int format, encrypted, headers, entries, sevenzip;
+    int encrypted, headers, entries, sevenzip, readonly;
     char format_name[64], filters[128];
     char top[PATH_MAX];  /* the first part of the entries' paths... */
     int single_top, top_dir; /* ...the same for all, and a folder */
-    long long bytes;
 };
 
 /* An entry counted into s, and with show said (E). */
@@ -478,7 +469,6 @@ static void count_entry(struct scan *s, int show, const char *path, char type, l
     }
     s->top_dir |= path[n] == '/' || type == 'd';
     s->entries++;
-    s->bytes += size > 0 ? size : 0;
     s->encrypted |= enc;
     if (!show) return;
     char t[2] = { type, 0 }, sz[32], mt[32], md[16];
@@ -503,7 +493,7 @@ static int entry_path(struct archive_entry *e, char *out, size_t size)
 
 /* 7-Zip's -slt listing: blocks of "Key = value" lines. */
 struct sz_list {
-    struct sz_out out; /* first: what run_7z_password resets */
+    struct sz_out out; /* first: the member that run_7z resets */
     struct scan *s;
     int show;
     struct sz_fields {
@@ -513,18 +503,18 @@ struct sz_list {
 
 static int sz_list_line(const char *line, size_t len, void *arg)
 {
-    static const struct { const char *key; size_t at, size; } keys[] = {
-#define SZ_KEY(name, field) { name, offsetof(struct sz_fields, field), sizeof ((struct sz_fields *)0)->field }
-        SZ_KEY("Path", path), SZ_KEY("Size", size), SZ_KEY("Modified", mtime), SZ_KEY("Attributes", attr),
-        SZ_KEY("Folder", folder), SZ_KEY("Encrypted", enc), SZ_KEY("User", user), SZ_KEY("Group", group),
-        SZ_KEY("Symbolic Link", link), SZ_KEY("Link", link),
-#undef SZ_KEY
-    };
     struct sz_list *l = arg;
+    struct sz_fields *f = &l->f;
+    const struct { const char *key; char *dst; size_t size; } keys[] = {
+        { "Path", f->path, sizeof f->path }, { "Size", f->size, sizeof f->size },
+        { "Modified", f->mtime, sizeof f->mtime }, { "Attributes", f->attr, sizeof f->attr },
+        { "Folder", f->folder, sizeof f->folder }, { "Encrypted", f->enc, sizeof f->enc },
+        { "User", f->user, sizeof f->user }, { "Group", f->group, sizeof f->group },
+        { "Symbolic Link", f->link, sizeof f->link }, { "Link", f->link, sizeof f->link },
+    };
     const char *eq = strstr(line, " = ");
     sz_errors(line, len, &l->out);
     if (!line[0] || strncmp(line, "Path = ", 7) == 0) {
-        const struct sz_fields *f = &l->f;
         char path[PATH_MAX];
         if (f->path[0] && clean_path(f->path, path, sizeof path)) {
             int dir = f->folder[0] == '+' || f->attr[0] == 'D';
@@ -550,8 +540,10 @@ static int sz_list_line(const char *line, size_t len, void *arg)
     if (!eq) return 0;
     size_t key_len = (size_t)(eq - line);
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
-        if (strlen(keys[i].key) == key_len && memcmp(line, keys[i].key, key_len) == 0)
-            snprintf((char *)&l->f + keys[i].at, keys[i].size, "%s", eq + 3);
+        if (strlen(keys[i].key) == key_len && memcmp(line, keys[i].key, key_len) == 0) {
+            snprintf(keys[i].dst, keys[i].size, "%s", eq + 3);
+            break;
+        }
     }
     return 0;
 }
@@ -576,7 +568,7 @@ static void scan(struct scan *s, int show, const char *verb)
                     archive_entry_mtime(e), archive_entry_mode(e), archive_entry_uname(e), archive_entry_gname(e),
                     link ? link : archive_entry_symlink(e), archive_entry_is_encrypted(e) != 0);
     }
-    s->format = archive_format(a);
+    int format = archive_format(a) & ARCHIVE_FORMAT_BASE_MASK;
     snprintf(s->format_name, sizeof s->format_name, "%s", archive_format_name(a) ? archive_format_name(a) : "");
     for (int i = 0; i < archive_filter_count(a); i++) {
         if (archive_filter_code(a, i) == ARCHIVE_FILTER_NONE) continue;
@@ -586,38 +578,37 @@ static void scan(struct scan *s, int show, const char *verb)
     const char *why = r == ARCHIVE_FATAL ? archive_error_string(a) : NULL;
     char msg[512];
     snprintf(msg, sizeof msg, "%s", why ? why : "cannot read the archive");
-    int headers = why && strstr(why, "ncrypt") && sevenzip_only(s->format);
+    /* Libarchive cannot take these formats' passwords. */
+    int external_password = format == ARCHIVE_FORMAT_7ZIP || format == ARCHIVE_FORMAT_RAR ||
+                            format == ARCHIVE_FORMAT_RAR_V5;
+    int headers = why && strstr(why, "ncrypt") && external_password;
     archive_read_free(a);
     if (r == ARCHIVE_FATAL && !headers) fail("%s", msg);
-    if (!headers) {
-        s->sevenzip = s->encrypted && sevenzip_only(s->format) && access(ARCHIVE_7Z, X_OK) == 0;
-        if (verb && s->encrypted && sevenzip_only(s->format) && !s->sevenzip) {
+    if (headers) {
+        if (access(ARCHIVE_7Z, X_OK) != 0) fail("The file list of this archive is encrypted: 7-Zip opens it (settings, Optional Components)");
+        static struct sz_list l;
+        const char *args[] = { "l", "-slt", "-ba", "-sccUTF-8", "--", archive_path, NULL };
+        memset(&l, 0, sizeof l);
+        l.s = s;
+        l.show = show;
+        s->headers = s->sevenzip = 1;
+        s->entries = 0;
+        if (!have_password && !ask_password()) finish(WORKER_NO_PASSWORD);
+        int rc = run_7z(args, NULL, 0, NULL, sz_list_line, &l.out, 1);
+        if (rc != 0 && rc != 1) fail("7-Zip: %s", l.out.error[0] ? l.out.error : "cannot read the archive");
+    } else if (s->encrypted && external_password) {
+        s->sevenzip = access(ARCHIVE_7Z, X_OK) == 0;
+        if (verb && !s->sevenzip)
             fail("This archive is encrypted: 7-Zip %s it (settings, Optional Components)", verb);
-        }
-        return;
     }
-    if (access(ARCHIVE_7Z, X_OK) != 0) fail("The file list of this archive is encrypted: 7-Zip opens it (settings, Optional Components)");
-    static struct sz_list l;
-    const char *args[] = { "l", "-slt", "-ba", "-sccUTF-8", "--", archive_path, NULL };
-    memset(&l, 0, sizeof l);
-    l.s = s;
-    l.show = show;
-    s->headers = s->sevenzip = 1;
-    s->entries = 0;
-    if (!have_password && !ask_password()) finish(WORKER_NO_PASSWORD);
-    int rc = run_7z(args, NULL, 0, NULL, sz_list_line, &l.out, 1);
-    if (rc != 0 && rc != 1) fail("7-Zip: %s", l.out.error[0] ? l.out.error : "cannot read the archive");
-}
-
-static int scan_readonly(const struct scan *s)
-{
-    char dir[PATH_MAX];
-    archive_dir_of(archive_path, dir, sizeof dir);
-    int base = BASE(s->format);
-    int writable = s->sevenzip ? base == ARCHIVE_FORMAT_7ZIP
-                               : (base == ARCHIVE_FORMAT_TAR || base == ARCHIVE_FORMAT_ZIP || base == ARCHIVE_FORMAT_7ZIP) &&
-                                 !(s->encrypted && sevenzip_only(s->format));
-    return !writable || raw || nvols > 1 || access(archive_path, W_OK) != 0 || access(dir, W_OK) != 0;
+    if (!verb) { /* Only list and rewrite need to know whether writing is possible. */
+        char dir[PATH_MAX];
+        archive_dir_of(archive_path, dir, sizeof dir);
+        int writable = s->sevenzip ? format == ARCHIVE_FORMAT_7ZIP
+                                   : (format == ARCHIVE_FORMAT_TAR || format == ARCHIVE_FORMAT_ZIP || format == ARCHIVE_FORMAT_7ZIP) &&
+                                     !(s->encrypted && external_password);
+        s->readonly = !writable || raw || nvols > 1 || access(archive_path, W_OK) != 0 || access(dir, W_OK) != 0;
+    }
 }
 
 /* ---- Extracting ---- */
@@ -627,7 +618,7 @@ struct extract {
     const char *base;      /* taken off the paths (Ark: the root node) */
     char **entries;        /* the chosen ones (and what is in them); none: all */
     int nentries;
-    int overwrite_all, skip_all, count, failed;
+    int overwrite_all, skip_all, failed;
 };
 
 /* Where the entry at path goes, relative to the destination; 0: nowhere. */
@@ -674,17 +665,19 @@ static int resolve(struct extract *x, char *target, size_t size, int dir)
     }
 }
 
+/* Pass no writer to check integrity instead of copying. */
 static int copy_data(struct archive *a, struct archive *w, const char *path, int disk)
 {
     const void *buf;
     size_t len;
     la_int64_t off;
     for (;;) {
-        if (stop) finish(WORKER_CANCELLED);
+        if (w && stop) finish(WORKER_CANCELLED);
         int r = archive_read_data_block(a, &buf, &len, &off);
         if (r == ARCHIVE_EOF) return 0;
-        if (r < ARCHIVE_WARN) return -1;
-        if ((disk ? archive_write_data_block(w, buf, len, off) : archive_write_data(w, buf, len)) < 0) return -2;
+        if (r < ARCHIVE_WARN || (!w && r != ARCHIVE_OK && r != ARCHIVE_WARN)) return -1;
+        if (!w && stop) finish(WORKER_CANCELLED);
+        if (w && (disk ? archive_write_data_block(w, buf, len, off) : archive_write_data(w, buf, len)) < 0) return -2;
         progress(path, (long long)len);
     }
 }
@@ -711,8 +704,6 @@ static void move_staged(struct extract *x, const char *staging, const char *rel)
                 if (password_refused) finish(WORKER_NO_PASSWORD);
                 emit("W", path, strerror(errno), NULL);
                 x->failed++;
-            } else if (!dir) {
-                x->count++;
             }
         }
         if (dir) move_staged(x, staging, path);
@@ -826,18 +817,15 @@ static void op_extract(int argc, char **argv)
                 continue;
             }
             int cc = archive_entry_size(e) > 0 || !archive_entry_size_is_set(e) ? copy_data(a, w, path, 1) : 0;
+            char why[512];
+            if (cc < 0) snprintf(why, sizeof why, "%s", archive_error_string(cc == -1 ? a : w));
+            archive_write_finish_entry(w);
             if (cc < 0) {
-                char why[512];
-                snprintf(why, sizeof why, "%s", archive_error_string(cc == -1 ? a : w));
-                archive_write_finish_entry(w);
                 if (!dir) unlink(target);
                 if (password_refused) finish(WORKER_NO_PASSWORD);
                 emit("W", path, why, NULL);
                 x.failed++;
-                continue;
             }
-            archive_write_finish_entry(w);
-            x.count++;
         }
         if (r == ARCHIVE_FATAL) fail("%s", archive_error_string(a));
         archive_write_free(w);
@@ -849,28 +837,8 @@ static void op_extract(int argc, char **argv)
 
 /* ---- Writing ---- */
 
-/* Its compression level (-1: the format's own; filter: the compressor's
- * libarchive name, NULL none) and a password, for an archive w writes. */
-static void configure(struct archive *w, const char *filter, int level, int encrypt)
-{
-    int base = BASE(archive_format(w));
-    char opt[96] = "";
-    if (level >= 0 && base == ARCHIVE_FORMAT_ZIP && level == 0) snprintf(opt, sizeof opt, "%s", "zip:compression=store");
-    else if (level >= 0 && base == ARCHIVE_FORMAT_ZIP) snprintf(opt, sizeof opt, "zip:compression-level=%d", level);
-    else if (level >= 0 && base == ARCHIVE_FORMAT_7ZIP) snprintf(opt, sizeof opt, "7zip:compression-level=%d", level);
-    else if (level >= 0 && filter && strcmp(filter, "compress") != 0) snprintf(opt, sizeof opt, "compression-level=%d", level);
-    if (opt[0] && archive_write_set_options(w, opt) < ARCHIVE_WARN) fail("%s: %s", opt, archive_error_string(w));
-    if (!encrypt) return;
-    if (base != ARCHIVE_FORMAT_ZIP) fail("Only zip and 7z archives take a password");
-    if (archive_write_set_options(w, "zip:encryption=aes256") < ARCHIVE_WARN ||
-        archive_write_set_passphrase(w, password) != ARCHIVE_OK) {
-        fail("%s", archive_error_string(w));
-    }
-}
-
 static struct stat target_version;
 static int target_existed;
-static int folder_lock = -1;
 
 /* Writers in one folder serialize on a flock of the folder itself: no lock
  * file is left beside the archives. Held until the worker ends. The source
@@ -883,7 +851,7 @@ static void lock_target(int must_exist)
     path_fmt(path, sizeof path, "%s/%s", strcmp(canonical, "/") == 0 ? "" : canonical, archive_base_name(archive_path));
     archive_path = strdup(path);
     if (!archive_path) fail("out of memory");
-    folder_lock = open(canonical, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int folder_lock = open(canonical, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (folder_lock < 0 || flock(folder_lock, LOCK_EX) != 0) fail("%s: cannot lock its folder", canonical);
     target_existed = lstat(archive_path, &target_version) == 0;
     if (target_existed ? !must_exist || !S_ISREG(target_version.st_mode) : must_exist || errno != ENOENT)
@@ -916,6 +884,19 @@ static int sync_path(const char *path, int dir, struct stat *st)
     return 0;
 }
 
+static int out_close(struct archive *a, void *arg)
+{
+    (void)arg;
+    int fd = out.fd;
+    out.fd = -1;
+    if (fd < 0) return ARCHIVE_OK;
+    int rc = fsync(fd), error = errno;
+    if (close(fd) != 0) error = errno;
+    else if (rc == 0) return ARCHIVE_OK;
+    archive_set_error(a, error, "%s", strerror(error));
+    return ARCHIVE_FATAL;
+}
+
 static la_ssize_t out_write(struct archive *a, void *arg, const void *buf, size_t n)
 {
     (void)arg;
@@ -924,15 +905,9 @@ static la_ssize_t out_write(struct archive *a, void *arg, const void *buf, size_
         if (out.vol_size && (out.fd < 0 || out.in_vol >= out.vol_size)) {
             char path[PATH_MAX];
             struct stat st;
-            if (out.fd >= 0) {
-                int fd = out.fd;
-                out.fd = -1;
-                int ok = fsync(fd) == 0;
-                if (close(fd) != 0) ok = 0;
-                if (!ok) { archive_set_error(a, errno, "%s", strerror(errno)); return -1; }
-            }
+            if (out_close(a, NULL) != ARCHIVE_OK) return -1;
             if (out.vol == MAX_VOLUMES) { errno = EFBIG; archive_set_error(a, errno, "%s", strerror(errno)); return -1; }
-            path_fmt(path, sizeof path, "%s.%03d", out.final, out.vol + 1);
+            path_fmt(path, sizeof path, "%s.%03d", archive_path, out.vol + 1);
             out.fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
             if (out.fd < 0 || fstat(out.fd, &st) != 0) {
                 archive_set_error(a, errno, "%s", strerror(errno));
@@ -945,39 +920,38 @@ static la_ssize_t out_write(struct archive *a, void *arg, const void *buf, size_
         }
         size_t chunk = n - done;
         if (out.vol_size && (long long)chunk > out.vol_size - out.in_vol) chunk = (size_t)(out.vol_size - out.in_vol);
-        ssize_t w = write(out.fd, (const char *)buf + done, chunk);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) {
+        if (base_write_all(out.fd, (const char *)buf + done, chunk, 0) < 0) {
             archive_set_error(a, errno, "%s", strerror(errno));
             return -1;
         }
-        done += (size_t)w;
-        out.in_vol += w;
+        done += chunk;
+        out.in_vol += (long long)chunk;
     }
     return (la_ssize_t)n;
 }
 
-static int out_close(struct archive *a, void *arg)
+/* Configure the format's compression and, for zip, AES before writing. */
+static void open_output(struct archive *w, const char *filter, int level, int encrypt)
 {
-    (void)arg;
-    int fd = out.fd;
-    out.fd = -1;
-    if (fd >= 0 && (fsync(fd) != 0 || close(fd) != 0)) {
-        archive_set_error(a, errno, "%s", strerror(errno));
-        return ARCHIVE_FATAL;
+    int format = archive_format(w) & ARCHIVE_FORMAT_BASE_MASK;
+    char opt[96] = "";
+    if (level >= 0) {
+        if (format == ARCHIVE_FORMAT_ZIP && level == 0) snprintf(opt, sizeof opt, "%s", "zip:compression=store");
+        else if (format == ARCHIVE_FORMAT_ZIP) snprintf(opt, sizeof opt, "zip:compression-level=%d", level);
+        else if (format == ARCHIVE_FORMAT_7ZIP) snprintf(opt, sizeof opt, "7zip:compression-level=%d", level);
+        else if (filter && strcmp(filter, "compress") != 0) snprintf(opt, sizeof opt, "compression-level=%d", level);
     }
-    return ARCHIVE_OK;
-}
-
-static void open_output(struct archive *w, const char *final, long long vol_size)
-{
-    snprintf(out.final, sizeof out.final, "%s", final);
-    out.vol_size = vol_size;
-    if (!vol_size) {
+    if (opt[0] && archive_write_set_options(w, opt) < ARCHIVE_WARN) fail("%s: %s", opt, archive_error_string(w));
+    if (encrypt) {
+        if (format != ARCHIVE_FORMAT_ZIP) fail("Only zip and 7z archives take a password");
+        if (archive_write_set_options(w, "zip:encryption=aes256") < ARCHIVE_WARN ||
+            archive_write_set_passphrase(w, password) != ARCHIVE_OK) fail("%s", archive_error_string(w));
+    }
+    if (!out.vol_size) {
         struct stat st;
         char dir[PATH_MAX];
-        archive_dir_of(final, dir, sizeof dir);
-        path_fmt(temp_path, sizeof temp_path, "%s/.%s.XXXXXX", dir, archive_base_name(final));
+        archive_dir_of(archive_path, dir, sizeof dir);
+        path_fmt(temp_path, sizeof temp_path, "%s/.%s.XXXXXX", dir, archive_base_name(archive_path));
         out.fd = mkostemp(temp_path, O_CLOEXEC);
         if (out.fd < 0) {
             temp_path[0] = '\0';
@@ -995,18 +969,18 @@ static void open_output(struct archive *w, const char *final, long long vol_size
     }
 }
 
-/* The archive written (w closed first, when given): in place of the old one
- * (old: with its permissions), or as a new one never over another; volumes
- * (7-Zip's, in its staging) linked to their names, as new ones. */
-static void commit_output(struct archive *w, int old)
+/* Publish after close: preserve an existing archive's mode, or publish as a
+ * new archive without replacing anything. Link staged 7-Zip volumes. */
+static void commit_output(struct archive *w)
 {
     struct stat st;
+    int staged_volumes = out.vol_size && !w;
     if (w) {
         if (archive_write_close(w) != ARCHIVE_OK) fail("%s", archive_error_string(w));
         archive_write_free(w);
     }
     check_target();
-    if (out.vol_size && !w) {
+    if (staged_volumes) {
         for (int i = 1; i <= MAX_VOLUMES; i++) {
             char from[PATH_MAX], to[PATH_MAX];
             path_fmt(from, sizeof from, "%s.%03d", temp_path, i);
@@ -1022,32 +996,30 @@ static void commit_output(struct archive *w, int old)
     } else if (!out.vol_size) {
         mode_t mask = umask(0);
         umask(mask);
-        if (chmod(temp_path, old ? target_version.st_mode & 07777 : 0666 & ~mask) != 0)
+        if (chmod(temp_path, target_existed ? target_version.st_mode & 07777 : 0666 & ~mask) != 0)
             fail("%s: %s", temp_path, strerror(errno));
         if (sync_path(temp_path, 0, &st) < 0) fail("%s: %s", temp_path, strerror(ENOENT));
-        int r = old ? rename(temp_path, out.final) :
-                      renameat2(AT_FDCWD, temp_path, AT_FDCWD, out.final, RENAME_NOREPLACE);
-        if (r != 0) fail("%s: %s", out.final, strerror(errno));
+        int r = target_existed ? rename(temp_path, archive_path) :
+                      renameat2(AT_FDCWD, temp_path, AT_FDCWD, archive_path, RENAME_NOREPLACE);
+        if (r != 0) fail("%s: %s", archive_path, strerror(errno));
         temp_path[0] = '\0';
     }
     out.committed = 1;
-    sync_path(out.final, 1, &st);
+    sync_path(archive_path, 1, &st);
     if (scratch[0][0]) { base_remove_tree(scratch[0]); scratch[0][0] = '\0'; }
 }
 
 /* 7-Zip must never edit the live target. Its private directory is on the
  * destination filesystem so final no-replace publication stays atomic; with
  * copy_old the archive is copied there first. */
-static void stage_7z(int copy_old, long long vol_size)
+static void stage_7z(void)
 {
     char dir[PATH_MAX];
-    snprintf(out.final, sizeof out.final, "%s", archive_path);
-    out.vol_size = vol_size;
     archive_dir_of(archive_path, dir, sizeof dir);
     path_fmt(scratch[0], sizeof scratch[0], "%s/.archive-XXXXXX", strcmp(dir, "/") == 0 ? "" : dir);
     if (!mkdtemp(scratch[0])) { scratch[0][0] = '\0'; fail("%s/.archive-XXXXXX: %s", dir, strerror(errno)); }
     path_fmt(temp_path, sizeof temp_path, "%s/%s", scratch[0], archive_base_name(archive_path));
-    if (!copy_old) return;
+    if (!target_existed) return;
     int in = open(archive_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     int fd = open(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (in < 0 || fd < 0) fail("cannot stage archive: %s", strerror(errno));
@@ -1059,18 +1031,14 @@ static void stage_7z(int copy_old, long long vol_size)
     check_target();
 }
 
-/* The paths written (a tree of them), so that the old entries of the same
- * paths are left out. */
-static void *written;
-
 static int by_name(const void *a, const void *b)
 {
     return strcmp(a, b);
 }
 
-/* files (relative to here), their folders' contents too, into w, at
- * inside/ (NULL: the top). Links are stored as links. */
-static void write_files(struct archive *w, char **files, int n, const char *inside)
+/* Store files and their descendants at inside/ (NULL: top), saving paths
+ * only when a rewrite needs to omit the old entries of those names. */
+static void write_files(struct archive *w, char **files, int n, const char *inside, void **written)
 {
     struct archive *d = archive_read_disk_new();
     if (!d) fail("out of memory");
@@ -1108,7 +1076,12 @@ static void write_files(struct archive *w, char **files, int n, const char *insi
             int c = r < ARCHIVE_WARN ? -1 : S_ISREG(st->st_mode) && st->st_size > 0 ? copy_data(d, w, full, 0) : 0;
             if (c == -2) fail("%s: %s", full, archive_error_string(w));
             if (c == -1) emit("W", full, archive_error_string(r < ARCHIVE_WARN ? w : d), NULL);
-            if (c == 0 && (!(copy = strdup(full)) || !tsearch(copy, &written, by_name))) fail("out of memory");
+            if (c == 0 && written) {
+                if (!(copy = strdup(full))) fail("out of memory");
+                const void *const *key = tsearch(copy, written, by_name);
+                if (!key) fail("out of memory");
+                if (*key != copy) free(copy);
+            }
             archive_entry_free(e);
         }
         archive_read_close(d);
@@ -1118,171 +1091,161 @@ static void write_files(struct archive *w, char **files, int n, const char *insi
 
 /* ---- Creating, adding, removing ---- */
 
-static void op_create(int argc, char **argv)
+static void op_write(int argc, char **argv)
 {
-    int level = -1, encrypt = 0, headers = 0, c;
-    long long vol_size = 0;
-    while ((c = getopt(argc, argv, "+l:v:PH")) != -1) {
-        if (c == 'l') level = atoi(optarg);
-        else if (c == 'v') vol_size = atoll(optarg);
-        else if (c == 'P') encrypt = 1;
-        else if (c == 'H') headers = 1;
-        else fail("create: unknown option");
-    }
-    if (argc - optind < 3) fail("create: ARCHIVE DIR FILE...");
-    archive_path = absolute(argv[optind]);
-    lock_target(0);
-    const char *dir = argv[optind + 1];
-    char **files = argv + optind + 2, first[PATH_MAX];
-    int n = argc - optind - 2;
-    const struct archive_type *t = archive_type_of(archive_path);
-    if (!t) fail("%s: not a kind of archive that can be written", archive_base_name(archive_path));
-    if (level >= 0 && (level < t->lmin || level > t->lmax)) fail("compression level %d: not %d to %d", level, t->lmin, t->lmax);
-    if (vol_size < 0 || (vol_size > 0 && vol_size < 65536)) fail("volumes of at least 64 KiB");
-    if (encrypt) {
-        answer(password, sizeof password);
-        have_password = password[0] != '\0';
-        if (!have_password) fail("no password");
-        if (!t->password) fail("%s archives take no password", t->suffix);
-    }
-    if (headers && !have_password) fail("the file list is encrypted with a password");
-    if (t->password == 2 && (have_password || headers)) {
-        /* 7-Zip writes a 7z with a password (and its file list encrypted,
-         * with -H), or volumes of it: in dir, the files relative to it. */
-        char mx[16], vol[32];
-        struct sz_out o = { 0 };
-        if (access(ARCHIVE_7Z, X_OK) != 0) fail("A 7z archive with a password is 7-Zip's to write (settings, Optional Components)");
-        stage_7z(0, vol_size);
-        snprintf(mx, sizeof mx, "-mx=%d", level);
-        snprintf(vol, sizeof vol, "-v%lldb", vol_size);
-        const char *fixed[] = { "a", "-t7z", "-bd", "-spd", "-sccUTF-8", level >= 0 ? mx : "-bb0", vol_size ? vol : "-bb0",
-                                have_password ? "-p" : "-bb0", headers ? "-mhe=on" : "-bb0", "--", temp_path, NULL };
-        int rc = run_7z(fixed, files, n, dir, sz_errors, &o, 0);
-        if (rc != 0) {
-            fail("7-Zip: %s", o.error[0] ? o.error : rc == 1 ? "some files could not be added" : "the archive could not be written");
-        }
-        commit_output(NULL, 0);
-    } else {
-        if (chdir(dir) != 0) fail("%s: %s", dir, strerror(errno));
-        struct archive *w = archive_write_new();
-        if (!w || archive_write_set_format_by_name(w, t->format) != ARCHIVE_OK ||
-            (t->filter && archive_write_add_filter_by_name(w, t->filter) < ARCHIVE_WARN)) {
-            fail("%s", w ? archive_error_string(w) : "out of memory");
-        }
-        configure(w, t->filter, level, encrypt);
-        open_output(w, archive_path, vol_size);
-        write_files(w, files, n, NULL);
-        if (warning_count > 0) fail("%d of the files could not be added: no archive was made", warning_count);
-        commit_output(w, 0);
-    }
-    snprintf(first, sizeof first, vol_size ? "%s.001" : "%s", archive_path);
-    emit("D", first, NULL);
-}
-
-/* add [-i INSIDE] ARCHIVE DIR FILE..., delete ARCHIVE ENTRY... */
-static void op_change(int argc, char **argv)
-{
-    int add = strcmp(argv[0], "add") == 0, skip = add ? 2 : 1, c;
+    int create = strcmp(argv[0], "create") == 0, add = strcmp(argv[0], "add") == 0;
+    int skip = create || add ? 2 : 1, level = -1, encrypt = 0, headers = 0, c;
     char clean[PATH_MAX];
     const char *inside = NULL;
-    struct scan s;
-    while ((c = getopt(argc, argv, add ? "+i:" : "+")) != -1) {
-        if (c != 'i') fail("%s: unknown option", argv[0]);
-        archive_unescape(optarg);
-        if (strstr(optarg, "..") || !clean_path(optarg, clean, sizeof clean)) fail("%s: not a folder of the archive", optarg);
-        inside = strcmp(clean, ".") == 0 ? "" : clean;
+    while ((c = getopt(argc, argv, create ? "+l:v:PH" : add ? "+i:" : "+")) != -1) {
+        switch (c) {
+        case 'l': level = atoi(optarg); break;
+        case 'v': out.vol_size = atoll(optarg); break;
+        case 'P': encrypt = 1; break;
+        case 'H': headers = 1; break;
+        case 'i':
+            archive_unescape(optarg);
+            if (strstr(optarg, "..") || !clean_path(optarg, clean, sizeof clean)) fail("%s: not a folder of the archive", optarg);
+            inside = strcmp(clean, ".") == 0 ? "" : clean;
+            break;
+        default: fail("%s: unknown option", argv[0]);
+        }
     }
-    if (argc - optind <= skip) fail(add ? "add: ARCHIVE DIR FILE..." : "delete: ARCHIVE ENTRY...");
-    char **list = argv + optind + skip;
-    int n = argc - optind - skip;
-    const char *dir = add ? argv[optind + 1] : NULL;
+    if (argc - optind <= skip) fail("%s: ARCHIVE %s", argv[0], skip == 2 ? "DIR FILE..." : "ENTRY...");
     archive_path = absolute(argv[optind]);
-    lock_target(1);
-    for (int i = 0; !add && i < n; i++) archive_unescape(list[i]);
-    find_volumes();
-    scan(&s, 0, NULL);
-    if (scan_readonly(&s)) fail("The archive can only be read");
-    if (s.encrypted && !have_password && !ask_password()) finish(WORKER_NO_PASSWORD);
-    if (s.sevenzip) {
-        /* 7-Zip adds to (or removes from) a 7z it keeps encrypted: at
-         * inside/ through links in a folder of its own. */
+    lock_target(!create);
+    const char *dir = skip == 2 ? argv[optind + 1] : NULL;
+    char **list = argv + optind + skip;
+    int n = argc - optind - skip, sevenzip;
+    const struct archive_type *t = NULL;
+    if (create) {
+        t = archive_type_of(archive_path);
+        if (!t) fail("%s: not a kind of archive that can be written", archive_base_name(archive_path));
+        if (level >= 0 && (level < t->lmin || level > t->lmax))
+            fail("compression level %d: not %d to %d", level, t->lmin, t->lmax);
+        if (out.vol_size && out.vol_size < 65536) fail("volumes of at least 64 KiB");
+        if (encrypt) {
+            answer(password, sizeof password);
+            have_password = password[0] != '\0';
+            if (!have_password) fail("no password");
+            if (!t->password) fail("%s archives take no password", t->suffix);
+        }
+        if (headers && !have_password) fail("the file list is encrypted with a password");
+        sevenzip = t->password == 2 && have_password;
+        if (sevenzip && access(ARCHIVE_7Z, X_OK) != 0)
+            fail("A 7z archive with a password is 7-Zip's to write (settings, Optional Components)");
+    } else {
+        struct scan s;
+        for (int i = 0; !add && i < n; i++) archive_unescape(list[i]);
+        find_volumes();
+        scan(&s, 0, NULL);
+        if (s.readonly) fail("The archive can only be read");
+        if (s.encrypted && !have_password && !ask_password()) finish(WORKER_NO_PASSWORD);
+        sevenzip = s.sevenzip;
+        encrypt = s.encrypted;
+        headers = s.headers;
+    }
+
+    struct archive *w = NULL;
+    if (sevenzip) {
+        char mx[16], vol[32];
         struct sz_out o = { 0 };
-        char **named = list;
-        stage_7z(1, 0);
-        const char *fixed[] = { add ? "a" : "d", "-bd", "-spd", "-sccUTF-8", s.headers ? "-mhe=on" : "-bb0", "--",
-                                temp_path, NULL };
+        char **files = list;
+        stage_7z();
+        const char *fixed[12] = { create || add ? "a" : "d" };
+        int k = 1;
+        if (create) fixed[k++] = "-t7z";
+        fixed[k++] = "-bd";
+        fixed[k++] = "-spd";
+        fixed[k++] = "-sccUTF-8";
+        if (create) {
+            snprintf(mx, sizeof mx, "-mx=%d", level);
+            snprintf(vol, sizeof vol, "-v%lldb", out.vol_size);
+            fixed[k++] = level >= 0 ? mx : "-bb0";
+            fixed[k++] = out.vol_size ? vol : "-bb0";
+            fixed[k++] = "-p";
+        }
+        fixed[k++] = headers ? "-mhe=on" : "-bb0";
+        fixed[k++] = "--";
+        fixed[k] = temp_path;
+        /* To add at inside/, supply links from a private directory. */
         if (add && inside && inside[0]) {
             char at[PATH_MAX];
             path_fmt(scratch[1], sizeof scratch[1], "/tmp/archive-XXXXXX");
             if (!mkdtemp(scratch[1])) { scratch[1][0] = '\0'; fail("/tmp/archive-XXXXXX: %s", strerror(errno)); }
             path_fmt(at, sizeof at, "%s/%s", scratch[1], inside);
             if (base_mkdir_p(at, 0755) != 0) fail("%s: %s", at, strerror(errno));
-            if (!(named = calloc((size_t)n, sizeof *named))) fail("out of memory");
+            if (!(files = calloc((size_t)n, sizeof *files))) fail("out of memory");
             for (int i = 0; i < n; i++) {
                 char link[PATH_MAX], target[PATH_MAX];
                 path_fmt(link, sizeof link, "%s/%s", at, archive_base_name(list[i]));
                 path_fmt(target, sizeof target, "%s/%s", dir, list[i]);
                 if (symlink(target, link) != 0) fail("%s: %s", link, strerror(errno));
-                if (asprintf(&named[i], "%s/%s", inside, archive_base_name(list[i])) < 0) fail("out of memory");
+                if (asprintf(&files[i], "%s/%s", inside, archive_base_name(list[i])) < 0) fail("out of memory");
             }
             dir = scratch[1];
         }
-        int rc = run_7z(fixed, named, n, dir, sz_errors, &o, 1);
-        if (rc != 0) {
-            fail("7-Zip: %s", o.error[0] ? o.error : rc == 1 ? "some files could not be written; original archive kept"
-                                                              : "the archive could not be written");
-        }
-        commit_output(NULL, 1);
+        int rc = run_7z(fixed, files, n, dir, sz_errors, &o, !create);
+        if (rc != 0) fail("7-Zip: %s", o.error[0] ? o.error : rc != 1 ? "the archive could not be written" :
+                         create ? "some files could not be added" : "some files could not be written; original archive kept");
     } else {
-        /* The archive written again (Ark's read-write libarchive plugin): with add,
-         * the files list (relative to dir) at inside/, then the old entries; else the
-         * old entries without those of list and what is in them. In its own format
-         * and compression; an encrypted zip's entries all with its password. */
         struct archive_entry *e;
-        struct archive *r = open_reader(), *w = archive_write_new();
-        int st = next_entry(r, &e), left = 0, dropped_old = 0, before = warning_count;
-        if (st == ARCHIVE_FATAL) fail("%s", archive_error_string(r));
-        if (!w || archive_write_set_format(w, archive_format(r)) != ARCHIVE_OK) {
+        struct archive *r = NULL;
+        int st = ARCHIVE_EOF, left = 0, dropped_old = 0;
+        if (create && chdir(dir) != 0) fail("%s: %s", dir, strerror(errno));
+        if (!create) r = open_reader();
+        w = archive_write_new();
+        if (r && (st = next_entry(r, &e)) == ARCHIVE_FATAL) fail("%s", archive_error_string(r));
+        if (!w || (create ? archive_write_set_format_by_name(w, t->format) :
+                           archive_write_set_format(w, archive_format(r))) != ARCHIVE_OK)
             fail("%s", w ? archive_error_string(w) : "out of memory");
-        }
-        for (int i = archive_filter_count(r) - 1; i >= 0; i--) {
+        if (create && t->filter && archive_write_add_filter_by_name(w, t->filter) < ARCHIVE_WARN)
+            fail("%s", archive_error_string(w));
+        /* A rewrite keeps the original format, filters and zip password. */
+        for (int i = r ? archive_filter_count(r) - 1 : -1; i >= 0; i--) {
             int code = archive_filter_code(r, i);
-            if (code != ARCHIVE_FILTER_NONE && archive_write_add_filter(w, code) < ARCHIVE_WARN) {
+            if (code != ARCHIVE_FILTER_NONE && archive_write_add_filter(w, code) < ARCHIVE_WARN)
                 fail("%s", archive_error_string(w));
-            }
         }
-        configure(w, NULL, -1, s.encrypted);
-        open_output(w, archive_path, 0);
+        open_output(w, t ? t->filter : NULL, level, encrypt);
         if (add && chdir(dir) != 0) fail("%s: %s", dir, strerror(errno));
-        if (add) write_files(w, list, n, inside);
-        int add_failed = warning_count - before;
-        for (; st == ARCHIVE_OK; st = next_entry(r, &e)) {
-            char path[PATH_MAX];
-            if (stop) finish(WORKER_CANCELLED);
-            if (!entry_path(e, path, sizeof path)) continue;
-            if (add ? tfind(path, &written, by_name) != NULL : chosen(path, list, n)) {
-                left++;
-                continue;
+        int before = warning_count;
+        void *written = NULL;
+        if (create || add) write_files(w, list, n, inside, add ? &written : NULL);
+        if (create && warning_count > 0) fail("%d of the files could not be added: no archive was made", warning_count);
+        if (r) {
+            int add_failed = warning_count - before;
+            for (; st == ARCHIVE_OK; st = next_entry(r, &e)) {
+                char path[PATH_MAX];
+                if (stop) finish(WORKER_CANCELLED);
+                if (!entry_path(e, path, sizeof path)) continue;
+                if (add ? tfind(path, &written, by_name) != NULL : chosen(path, list, n)) {
+                    left++;
+                    continue;
+                }
+                int h = archive_write_header(w, e);
+                if (h == ARCHIVE_FATAL) fail("%s: %s", path, archive_error_string(w));
+                if (h < ARCHIVE_WARN) {
+                    emit("W", path, archive_error_string(w), NULL);
+                    dropped_old++;
+                    continue;
+                }
+                int cc = archive_entry_size(e) > 0 ? copy_data(r, w, path, 0) : 0;
+                if (cc < 0 && password_refused) finish(WORKER_NO_PASSWORD);
+                if (cc < 0) fail("%s: %s", path, archive_error_string(cc == -1 ? r : w));
             }
-            int h = archive_write_header(w, e);
-            if (h == ARCHIVE_FATAL) fail("%s: %s", path, archive_error_string(w));
-            if (h < ARCHIVE_WARN) {
-                emit("W", path, archive_error_string(w), NULL);
-                dropped_old++;
-                continue;
-            }
-            int cc = archive_entry_size(e) > 0 ? copy_data(r, w, path, 0) : 0;
-            if (cc < 0 && password_refused) finish(WORKER_NO_PASSWORD);
-            if (cc < 0) fail("%s: %s", path, archive_error_string(cc == -1 ? r : w));
+            if (st == ARCHIVE_FATAL) fail("%s", archive_error_string(r));
+            archive_read_free(r);
+            if (written) tdestroy(written, free);
+            if (dropped_old > 0) fail("%d entries already in the archive could not be written again: it is unchanged", dropped_old);
+            if (add_failed > 0) fail("%d of the files could not be added: the archive is unchanged", add_failed);
+            if (!add && left == 0) fail("nothing of that is in the archive");
         }
-        if (st == ARCHIVE_FATAL) fail("%s", archive_error_string(r));
-        archive_read_free(r);
-        if (dropped_old > 0) fail("%d entries already in the archive could not be written again: it is unchanged", dropped_old);
-        if (add_failed > 0) fail("%d of the files could not be added: the archive is unchanged", add_failed);
-        if (!add && left == 0) fail("nothing of that is in the archive");
-        commit_output(w, 1);
     }
-    emit("D", archive_path, NULL);
+    commit_output(w);
+    char first[PATH_MAX];
+    if (out.vol_size) path_fmt(first, sizeof first, "%s.001", archive_path);
+    emit("D", out.vol_size ? first : archive_path, NULL);
 }
 
 int main(int argc, char **argv)
@@ -1301,10 +1264,8 @@ int main(int argc, char **argv)
     const char *op = argv[1];
     if (strcmp(op, "extract") == 0) {
         op_extract(argc - 1, argv + 1);
-    } else if (strcmp(op, "create") == 0) {
-        op_create(argc - 1, argv + 1);
-    } else if (strcmp(op, "add") == 0 || strcmp(op, "delete") == 0) {
-        op_change(argc - 1, argv + 1);
+    } else if (strcmp(op, "create") == 0 || strcmp(op, "add") == 0 || strcmp(op, "delete") == 0) {
+        op_write(argc - 1, argv + 1);
     } else if (strcmp(op, "remove") == 0) {
         /* A preview's folder, and only that: in ARCHIVE_PREVIEW_DIR of the home. */
         char base[PATH_MAX], real[PATH_MAX], real_base[PATH_MAX];
@@ -1330,7 +1291,7 @@ int main(int argc, char **argv)
             snprintf(packed, sizeof packed, "%lld", bytes);
             stem(archive_path, name, sizeof name);
             emit("F", s.format_name, s.filters, s.sevenzip ? "7-Zip" : "libarchive", s.headers ? "1" : "0",
-                 scan_readonly(&s) ? "1" : "0", vols_n, packed, name, NULL);
+                 s.readonly ? "1" : "0", vols_n, packed, name, NULL);
         } else if (op[0] == 't') {
             struct scan s;
             struct archive_entry *e;
@@ -1347,16 +1308,9 @@ int main(int argc, char **argv)
                 struct archive *a = open_reader();
                 while ((r = next_entry(a, &e)) == ARCHIVE_OK) {
                     char path[PATH_MAX];
-                    const void *buf;
-                    size_t len;
-                    la_int64_t off;
                     if (!entry_path(e, path, sizeof path) || archive_entry_filetype(e) != AE_IFREG) continue;
                     n++;
-                    while ((r = archive_read_data_block(a, &buf, &len, &off)) == ARCHIVE_OK || r == ARCHIVE_WARN) {
-                        if (stop) finish(WORKER_CANCELLED);
-                        progress(path, (long long)len);
-                    }
-                    if (r != ARCHIVE_EOF) {
+                    if (copy_data(a, NULL, path, 0) < 0) {
                         if (password_refused) finish(WORKER_NO_PASSWORD);
                         emit("W", path, archive_error_string(a), NULL);
                         bad++;

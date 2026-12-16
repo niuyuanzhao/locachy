@@ -23,6 +23,7 @@
 #include <security/pam_appl.h>
 
 #include "auth.h"
+#include "file-io.h"
 
 #ifdef AUTH_TEST
 const char *auth_confdir;
@@ -58,52 +59,12 @@ static void put_line(int fd, const char *kind, const char *text)
 {
     char line[1024];
     int n = snprintf(line, sizeof line, "%s %s", kind, text ? text : "");
-    if (n < 0) {
-        return;
-    }
-    if (n > (int)sizeof line - 2) {
-        n = (int)sizeof line - 2;
-    }
-    for (int i = 0; i < n; i++) {
-        if (line[i] == '\n' || line[i] == '\r') {
-            line[i] = ' ';
-        }
-    }
+    if (n < 0) return;
+    if (n > (int)sizeof line - 2) n = (int)sizeof line - 2;
+    for (int i = 0; i < n; i++)
+        if (line[i] == '\n' || line[i] == '\r') line[i] = ' ';
     line[n++] = '\n';
-    for (int done = 0; done < n;) {
-        ssize_t w = write(fd, line + done, (size_t)(n - done));
-        if (w <= 0 && errno != EINTR) {
-            return;
-        }
-        done += w > 0 ? (int)w : 0;
-    }
-}
-
-/* One line from the parent, without its newline; NULL when it has gone. */
-static char *get_line(int fd)
-{
-    char line[1024];
-    size_t len = 0;
-    for (;;) {
-        char c;
-        ssize_t r = read(fd, &c, 1);
-        if (r < 0 && errno == EINTR) {
-            continue;
-        }
-        if (r <= 0) {
-            return NULL;
-        }
-        if (c == '\n') {
-            break;
-        }
-        if (len < sizeof line - 1) {
-            line[len++] = c;
-        }
-    }
-    line[len] = '\0';
-    char *copy = strdup(line);
-    explicit_bzero(line, sizeof line);
-    return copy;
+    base_write_all(fd, line, (size_t)n, 0);
 }
 
 static int converse(int n, const struct pam_message **msg, struct pam_response **resp, void *data)
@@ -117,7 +78,19 @@ static int converse(int n, const struct pam_message **msg, struct pam_response *
         int style = msg[i]->msg_style;
         if (style == PAM_PROMPT_ECHO_OFF || style == PAM_PROMPT_ECHO_ON) {
             put_line(c->out, style == PAM_PROMPT_ECHO_OFF ? "secret" : "ask", msg[i]->msg);
-            if ((r[i].resp = get_line(c->in)) == NULL) {
+            char line[1024], ch;
+            size_t len = 0;
+            ssize_t got;
+            for (;;) {
+                got = read(c->in, &ch, 1);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0 || ch == '\n') break;
+                if (len < sizeof line - 1) line[len++] = ch;
+            }
+            line[len] = '\0';
+            if (got > 0) r[i].resp = strdup(line);
+            explicit_bzero(line, sizeof line);
+            if (!r[i].resp) {
                 for (int k = 0; k < i; k++) {
                     free(r[k].resp);
                 }
@@ -130,33 +103,6 @@ static int converse(int n, const struct pam_message **msg, struct pam_response *
     }
     *resp = r;
     return PAM_SUCCESS;
-}
-
-static void child(const char *service, const char *user, int what, int in, int out)
-{
-    struct child c = { in, out };
-    struct pam_conv conv = { converse, &c };
-    pam_handle_t *h = NULL;
-#ifdef AUTH_TEST
-    int rc = pam_start_confdir(service, user, &conv, auth_confdir, &h);
-#else
-    int rc = pam_start(service, user, &conv, &h);
-#endif
-    if (rc == PAM_SUCCESS) {
-        rc = what == AUTH_CHANGE ? pam_chauthtok(h, 0) : pam_authenticate(h, 0);
-    }
-    if (rc == PAM_SUCCESS && what == AUTH_AUTHENTICATE) {
-        rc = pam_acct_mgmt(h, 0);
-    }
-    if (rc != PAM_SUCCESS) {
-        put_line(out, "failed", pam_strerror(h, rc));
-    } else {
-        put_line(out, "passed", "");
-    }
-    if (h != NULL) {
-        pam_end(h, rc);
-    }
-    _exit(rc == PAM_SUCCESS ? 0 : 1);
 }
 
 int auth_start(struct auth *a, const char *service, const char *user, int what)
@@ -178,7 +124,29 @@ int auth_start(struct auth *a, const char *service, const char *user, int what)
         signal(SIGPIPE, SIG_DFL);
         close(up[0]);
         close(down[1]);
-        child(service, user, what, down[0], up[1]);
+        struct child c = { down[0], up[1] };
+        struct pam_conv conv = { converse, &c };
+        pam_handle_t *h = NULL;
+#ifdef AUTH_TEST
+        int rc = pam_start_confdir(service, user, &conv, auth_confdir, &h);
+#else
+        int rc = pam_start(service, user, &conv, &h);
+#endif
+        if (rc == PAM_SUCCESS) {
+            rc = what == AUTH_CHANGE ? pam_chauthtok(h, 0) : pam_authenticate(h, 0);
+        }
+        if (rc == PAM_SUCCESS && what == AUTH_AUTHENTICATE) {
+            rc = pam_acct_mgmt(h, 0);
+        }
+        if (rc != PAM_SUCCESS) {
+            put_line(c.out, "failed", pam_strerror(h, rc));
+        } else {
+            put_line(c.out, "passed", "");
+        }
+        if (h != NULL) {
+            pam_end(h, rc);
+        }
+        _exit(rc == PAM_SUCCESS ? 0 : 1);
     }
     close(up[1]);
     close(down[0]);
@@ -216,12 +184,15 @@ static void ended(struct auth *a)
     }
 }
 
-/* at_once: an earlier line came in the same read (pam_faillock's two lines
- * on a locked account: one message). */
-static void got_line(struct auth *a, char *line, int at_once)
+struct auth_batch { struct auth *auth; int lines; };
+
+static int got_line(const char *line, size_t len, void *arg)
 {
-    char *text = strchr(line, ' ');
-    text = text ? text + 1 : line + strlen(line);
+    struct auth_batch *batch = arg;
+    struct auth *a = batch->auth;
+    int at_once = batch->lines++ > 0;
+    const char *text = strchr(line, ' ');
+    text = text ? text + 1 : line + len;
     if (strncmp(line, "secret ", 7) == 0 || strncmp(line, "ask ", 4) == 0) {
         a->asking = line[0] == 's' ? AUTH_ASKS_HIDDEN : AUTH_ASKS_SHOWN;
         snprintf(a->prompt, sizeof a->prompt, "%s", text);
@@ -237,41 +208,30 @@ static void got_line(struct auth *a, char *line, int at_once)
         snprintf(a->message + n, sizeof a->message - n, "%s%s", n ? " " : "", text);
         a->said = 1;
     }
+    return 0;
 }
 
 int auth_read(struct auth *a)
 {
-    int changed = 0, lines = 0;
-    if (a->pid == 0) {
-        return 0;
-    }
+    if (!a->pid) return 0;
+    struct auth_batch batch = { a, 0 };
+    struct base_lines lines = {
+        .buf = a->line, .cap = sizeof a->line,
+        .len = a->len < sizeof a->line ? a->len : 0,
+        .overflow = a->len == sizeof a->line,
+        .flags = BASE_LINES_LF | BASE_LINES_DROP, .line = got_line, .arg = &batch,
+    };
+    char buf[1024];
     for (;;) {
-        ssize_t r = read(a->from, a->line + a->len, sizeof a->line - 1 - a->len);
-        if (r < 0 && errno == EINTR) {
-            continue;
-        }
-        if (r < 0) {
-            break; /* nothing more now */
-        }
-        if (r == 0) {
-            ended(a);
-            return 1;
-        }
-        a->len += (size_t)r;
-        char *nl;
-        while ((nl = memchr(a->line, '\n', a->len)) != NULL) {
-            *nl = '\0';
-            got_line(a, a->line, lines++ > 0);
-            size_t used = (size_t)(nl - a->line) + 1;
-            memmove(a->line, nl + 1, a->len - used);
-            a->len -= used;
-            changed = 1;
-        }
-        if (a->len == sizeof a->line - 1) {
-            a->len = 0; /* a line longer than any module writes: dropped */
-        }
+        ssize_t r = read(a->from, buf, sizeof buf);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) break;
+        if (!r) { ended(a); return 1; }
+        if (base_lines_feed(&lines, buf, (size_t)r) < 0) break;
     }
-    return changed;
+    /* Persist the drop state in a length that cannot be a valid line. */
+    a->len = lines.overflow ? sizeof a->line : lines.len;
+    return batch.lines != 0;
 }
 
 int auth_answer(struct auth *a, const char *text)

@@ -66,8 +66,6 @@ static const struct { const char *key, *label; int *value; } language_options[] 
     {"formatOnTyping", N_("Format on Typing"), &language_format_typing},
 };
 #define LANGUAGE_OPTIONS (sizeof language_options / sizeof language_options[0])
-static const char *language_pick_help;
-static int language_pick_help_requested;
 static double language_hover_due;
 static struct doc *language_hover_doc;
 static size_t language_hover_offset;
@@ -294,7 +292,7 @@ static void language_opened(struct doc *d)
 static struct language_document *language_attach(struct doc *d, int explicit_request)
 {
     language_init(); struct language_document *b = language_binding(d); if (b) return b;
-    if (!d->path[0]) { if (explicit_request) post(d, NOTE_INFO, 0, 4, _("Save this document before starting its language server.")); return NULL; }
+    if (!d->path[0]) { if (explicit_request) post(d, NOTE_INFO, 0, 4, "%s", _("Save this document before starting its language server.")); return NULL; }
     if (!language_catalog) { if (explicit_request) post(d, NOTE_ERROR, 0, 8, "%s", language_catalog_error); return NULL; }
     const char *type = NULL, *id = language_id(d, &type);
     JsonNode *config = language_member(language_member(language_settings, "servers"), type);
@@ -349,9 +347,9 @@ static struct language_document *language_attach(struct doc *d, int explicit_req
     }
     g_strfreev(argv); g_free(root); g_free(key);
     if (!s->client) { if (explicit_request) post(d, NOTE_INFO, 0, 5, _("Language server unavailable for %s. Configure a command or restart after installing it."), id); return NULL; }
-    if (ed_lsp_state(s->client) == ED_LSP_FAILED || ed_lsp_state(s->client) == ED_LSP_EXITED) { if (explicit_request) post(d, NOTE_WARNING, 0, 5, _("Language server stopped. Use Restart Current Server.")); return NULL; }
+    if (ed_lsp_state(s->client) == ED_LSP_FAILED || ed_lsp_state(s->client) == ED_LSP_EXITED) { if (explicit_request) post(d, NOTE_WARNING, 0, 5, "%s", _("Language server stopped. Use Restart Current Server.")); return NULL; }
     char *text = buffer_dup(&d->buf, 0, doc_len(d));
-    if (!text || strlen(text) != doc_len(d) || !g_utf8_validate(text, -1, NULL)) { free(text); if (explicit_request) post(d, NOTE_WARNING, 0, 5, _("Language server requires valid UTF-8 text without NUL bytes.")); return NULL; }
+    if (!text || strlen(text) != doc_len(d) || !g_utf8_validate(text, -1, NULL)) { free(text); if (explicit_request) post(d, NOTE_WARNING, 0, 5, "%s", _("Language server requires valid UTF-8 text without NUL bytes.")); return NULL; }
     b = g_new0(struct language_document, 1); b->doc = d; b->server = s; b->uri = g_filename_to_uri(d->path, NULL, NULL); b->version = 1;
     GError *error = NULL;
     if (!b->uri || !ed_lsp_open(s->client, b->uri, id, text, b->version, &error)) {
@@ -395,7 +393,7 @@ static void language_changed(struct doc *d)
 static uint64_t language_send(struct language_document *b, EdLspRequest *request, int automatic)
 {
     if (!b || ed_lsp_state(b->server->client) != ED_LSP_READY) {
-        if (b && !automatic) post(b->doc, NOTE_INFO, 0, 3, _("Language server is initializing; try again shortly."));
+        if (b && !automatic) post(b->doc, NOTE_INFO, 0, 3, "%s", _("Language server is initializing; try again shortly."));
         return 0;
     }
     for (guint i = 0; automatic && i < language_requests->len;) {
@@ -411,73 +409,68 @@ static uint64_t language_send(struct language_document *b, EdLspRequest *request
     g_ptr_array_add(language_requests, r); return id;
 }
 
-/* A keyboard/pointer selectable, scrollable real-result list. Timed input keeps
- * every server drained while the list is open. No result count is truncated. */
-static int language_pick(const char *title, GPtrArray *labels)
+struct language_picker {
+    int selected, *help;
+};
+
+static int language_pick_wait(void *arg)
 {
-    if (!labels || !labels->len) return -1;
-    screen_cursor(CURSOR_ARROW);
-    int selected = 0, top = 0; language_pick_help_requested = 0;
-    for (;;) {
-        draw(); int width = screen_cols() - 6, height = screen_rows() - 8;
-        if (height < 1 || width < 8) return -1;
-        if (selected < top) top = selected;
-        if (selected >= top + height) top = selected - height + 1;
-        screen_fill(3, 3, width, height + 2, C_WINDOW); screen_fill(3, 3, width, 1, C_FOCUS);
-        put_text(4, 3, width + 2, title, C_ON_FOCUS(0x2A2E32), C_FOCUS);
-        for (int i = 0; i < height && top + i < (int)labels->len; i++) {
-            int on = top + i == selected;
-            uint32_t bg = on ? C_FOCUS : C_WINDOW, fg = on ? C_ON_FOCUS(0xFCFCFC) : C_WTEXT;
-            screen_fill(3, 4 + i, width, 1, bg);
-            put_text(4, 4 + i, width + 2, g_ptr_array_index(labels, top + i), fg, bg);
-        }
-        /* TRANSLATORS: Keep key names (Enter, Esc, Up/Down/PgUp/PgDn) as is. */
-        put_text(4, 4 + height, width + 2, language_pick_help ? language_pick_help : _("Enter: choose   Esc: cancel   Up/Down/PgUp/PgDn: select"), C_WTEXT, C_WINDOW); screen_flush();
-        int key = key_poll_timeout(-1, 25), mods = keys_modifiers(); language_tick();
-        /* The window's close and Ctrl+Q cancel the list and reach the quit
-         * question; the table's actions otherwise (q is Esc in a list). Enter,
-         * the arrows and the page keys move in it. */
-        if (quit_key(key, mods)) return -1;
-        int act = key_list_action(key, mods);
-        if (act == ACT_CANCEL) return -1;
-        if (act == ACT_HELP && language_pick_help) { language_pick_help_requested = 1; return selected; }
-        if (key == '\n' || act == ACT_NEXT_FIELD) return selected;
-        if (key == K_UP) selected = selected > 0 ? selected - 1 : (int)labels->len - 1;
-        else if (key == K_DOWN) selected = (selected + 1) % (int)labels->len;
-        else if (key == K_PGUP) selected = selected > height ? selected - height : 0;
-        else if (key == K_PGDN) selected = MIN(selected + height, (int)labels->len - 1);
-        else if (key == K_BOL) selected = 0;
-        else if (key == K_EOL) selected = (int)labels->len - 1;
-        else if (key == K_POINTER) {
-            const struct pointer_event *p = pointer_last();
-            int inside = p->col >= 3 && p->col < 3 + width && p->row >= 3 && p->row < 5 + height;
-            if (inside && p->wheel) {
-                long to = selected - (long)p->wheel;
-                selected = to < 0 ? 0 : to >= (long)labels->len ? (int)labels->len - 1 : (int)to;
-            } else if (p->button && p->pressed) {
-                if (!inside) return -1;
-                if (p->button == BTN_LEFT && p->row >= 4 && p->row < 4 + height) {
-                    int at = top + p->row - 4;
-                    if (at < (int)labels->len) { if (at == selected) return at; selected = at; }
-                }
-            }
-        } else if (key == K_CTRL_SPACE && !(mods & KEYS_ALT)) { ime_cycle_mode(); }
-    }
+    (void)arg;
+    int key = key_poll_timeout(-1, 25);
+    quit_key(key, keys_modifiers());
+    language_tick();
+    return key;
 }
+
+static int language_pick_event(const struct ui_input *in, int item, void *arg)
+{
+    struct language_picker *p = arg;
+    if (in->action == ACT_NEXT_FIELD || (in->action == ACT_HELP && p->help)) {
+        p->selected = item;
+        if (p->help) *p->help = in->action == ACT_HELP;
+        return -1;
+    }
+    if (in->key == K_CTRL_SPACE && !(in->mods & KEYS_ALT)) ime_cycle_mode();
+    return 0;
+}
+
+static int language_pick(const char *title, GPtrArray *labels, int *help)
+{
+    if (!labels || !labels->len || labels->len > INT_MAX) return -1;
+    if (screen_cols() - 6 < 8 || screen_rows() - 6 < 3) return -1;
+    struct language_picker args = { .selected = -1, .help = help };
+    struct ui_pick p = { .bounds = { 3, 3, -3, -3 }, .arg = &args, .on_event = language_pick_event,
+        .click_selected = 1, .compact_overlay = 1, .wheel_rows = 1,
+        .flags = UI_PICK_WRAP_ARROWS | UI_PICK_LIMIT_POINTER,
+        /* TRANSLATORS: Keep key names as is. */
+        .footer = help ? _("Enter/Tab: insert   F1: selected documentation   Esc: cancel") :
+            _("Enter: choose   Esc: cancel   Up/Down/PgUp/PgDn: select"),
+        .modal = { .wait = language_pick_wait, .underlay = modal_underlay } };
+    int picked = ui_pick_strings(&p, title, (const char *const *)labels->pdata, (int)labels->len, 0);
+    return picked == UI_FORM_QUIT ? (edit_modal_result(picked), -1) : picked >= 0 ? picked : args.selected;
+}
+
 static void language_text(const char *title, const char *text)
 {
-    GPtrArray *lines = g_ptr_array_new_with_free_func(g_free); char **parts = g_strsplit(text ? text : "", "\n", -1);
-    int columns = MAX(12, screen_cols() - 10);
-    for (guint i = 0; parts[i]; i++) {
-        const char *p = parts[i]; if (!*p) g_ptr_array_add(lines, g_strdup(" "));
-        while (*p) {
-            const char *end = p; int cells = 0;
-            while (*end && cells < columns) { gunichar cp = g_utf8_get_char(end); int n = screen_char_cells(cp); if (cells + n > columns) break; cells += n; end = g_utf8_next_char(end); }
-            if (end == p) end = g_utf8_next_char(p);
-            g_ptr_array_add(lines, g_strndup(p, end - p)); p = end;
+    int cols = screen_cols() - 12; /* picker width minus its row margins */
+    if (cols < 2) return;
+    GPtrArray *lines = g_ptr_array_new_with_free_func(g_free);
+    const char *p = text ? text : "";
+    for (;;) {
+        size_t line = strcspn(p, "\n");
+        if (!line) g_ptr_array_add(lines, g_strdup(""));
+        while (line) {
+            /* The picker also limits the byte length of each label. */
+            size_t n = ui_cut(p, cols, MIN(line, (size_t)319));
+            if (!n) n = MIN((size_t)(g_utf8_next_char(p) - p), line);
+            g_ptr_array_add(lines, g_strndup(p, n));
+            p += n; line -= n;
         }
+        if (!*p) break;
+        p++;
     }
-    language_pick(title, lines); g_strfreev(parts); g_ptr_array_unref(lines);
+    language_pick(title, lines, NULL);
+    g_ptr_array_unref(lines);
 }
 static void language_jump(const char *uri, EdLspRange range)
 {
@@ -487,7 +480,7 @@ static void language_jump(const char *uri, EdLspRange range)
     if (!d) return;
     size_t start, end; char *text = buffer_dup(&d->buf, 0, doc_len(d));
     if (!text) return;
-    if (!ed_lsp_position_utf8(text, range.start, &start) || !ed_lsp_position_utf8(text, range.end, &end)) { free(text); post(d, NOTE_WARNING, 0, 4, _("The server location no longer matches this document.")); return; }
+    if (!ed_lsp_position_utf8(text, range.start, &start) || !ed_lsp_position_utf8(text, range.end, &end)) { free(text); post(d, NOTE_WARNING, 0, 4, "%s", _("The server location no longer matches this document.")); return; }
     free(text);
     struct tab *t = show_doc(active, d); if (t) { t->cursor = start; t->anchor = end; show_cursor(active, t, 1); }
 }
@@ -548,7 +541,7 @@ static void language_canon(const char *path, char *out, size_t size)
 {
     char *dir = g_path_get_dirname(path), *base = g_path_get_basename(path), real[PATH_MAX];
     file_as_user(1); int found = realpath(dir, real) != NULL; file_as_user(0);
-    if (!found || base_path_join(out, size, real, base) < 0) snprintf(out, size, "%s", path);
+    if (!found || base_path_join(out, size, real, base) < 0) base_copy_z(out, size, path);
     g_free(dir); g_free(base);
 }
 static int language_closing(struct language_edit *x, struct doc *d)
@@ -600,7 +593,7 @@ static char *language_move_aside(const char *path)
  * the language binding follows at the next tick (didClose, then didOpen). */
 static void language_move_doc(struct doc *d, const char *path)
 {
-    unwatch(d); snprintf(d->path, sizeof d->path, "%s", path);
+    unwatch(d); base_copy_z(d->path, sizeof d->path, path);
     update_name(d); watch(d); doc_detect_syntax(d); invalidate_syntax_caches(d); ui_of(d)->project = NULL;
     if (language_active()) language_sync_doc(d);
 }
@@ -726,7 +719,7 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
 {
     language_failure[0] = '\0';
     if (!edit) return 1;
-    if (revision != ed_lsp_revision(server->client)) { language_fail(origin, NOTE_WARNING, _("Workspace changed; request this edit again.")); return 0; }
+    if (revision != ed_lsp_revision(server->client)) { language_fail(origin, NOTE_WARNING, "%s", _("Workspace changed; request this edit again.")); return 0; }
     struct language_edit x = { server, origin, g_ptr_array_new(), g_ptr_array_new(), g_ptr_array_new(), g_ptr_array_new() };
     GString *summary = g_string_new(NULL); GPtrArray *touched = g_ptr_array_new_with_free_func(g_free);
     GHashTable *text_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -762,7 +755,7 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
     if (ok && (g_hash_table_size(text_paths) > 1 || edit->annotations->len)) {
         const char *const choices[] = { _("&Apply"), _("&Cancel") };
         ok = ask(_("Apply Workspace Edit"), summary->str, choices, 2, 0, 1) == 0;
-        if (!ok) snprintf(language_failure, sizeof language_failure, "%s", _("The user did not apply the edit."));
+        if (!ok) base_copy_z(language_failure, sizeof language_failure, _("The user did not apply the edit."));
     }
     /* In order: resource operations now, deferred text edits staged in turn. */
     for (guint i = 0; i < edit->documents->len && ok; i++) {
@@ -779,13 +772,13 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
             if (language_closing(&x, p->doc)) continue; /* its file is deleted or replaced */
             doc_safe_point(p->doc);
             struct replacement replacement = {0, doc_len(p->doc), p->after, strlen(p->after)};
-            doc_begin(p->doc, p->cursor, p->anchor);
-            int result = doc_replace_many(p->doc, &replacement, 1); doc_end(p->doc, MIN(p->cursor, doc_len(p->doc)), MIN(p->anchor, doc_len(p->doc))); doc_safe_point(p->doc);
+            mc_transaction(p->doc, p->cursor, p->anchor, MC_BEGIN);
+            int result = doc_replace_many(p->doc, &replacement, 1); mc_transaction(p->doc, MIN(p->cursor, doc_len(p->doc)), MIN(p->anchor, doc_len(p->doc)), MC_END); doc_safe_point(p->doc);
             if (result < 0) { ok = 0; break; } p->applied = 1;
         }
         if (!ok) {
             for (guint i = x.staged->len; i > 0; i--) { struct language_staged *p = g_ptr_array_index(x.staged, i - 1); if (p->applied) { size_t c, a; doc_undo(p->doc, &c, &a); } }
-            language_fail(origin, NOTE_ERROR, _("Workspace edit failed; all changed documents were rolled back."));
+            language_fail(origin, NOTE_ERROR, "%s", _("Workspace edit failed; all changed documents were rolled back."));
         }
         language_busy--;
         for (guint i = 0; i < x.staged->len; i++) { struct language_staged *p = g_ptr_array_index(x.staged, i); if (!language_closing(&x, p->doc)) { language_changed(p->doc); update_name(p->doc); } }
@@ -837,7 +830,7 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
     if (previous && language_alive(previous) && tab_index(active, previous) >= 0) show_doc(active, previous);
     if (x.ops->len) follow_project();
     if (cur_tab()) show_cursor(active, cur_tab(), 0);
-    if (!ok && !language_failure[0]) snprintf(language_failure, sizeof language_failure, "%s", _("The editor rejected the edit."));
+    if (!ok && !language_failure[0]) base_copy_z(language_failure, sizeof language_failure, _("The editor rejected the edit."));
     for (guint i = 0; i < x.staged->len; i++) { struct language_staged *p = g_ptr_array_index(x.staged, i); g_free(p->before); g_free(p->after); g_free(p); }
     for (guint i = 0; i < x.ops->len; i++) { struct language_op *op = g_ptr_array_index(x.ops, i); g_free(op->path); g_free(op->old_path); g_free(op->backup); if (op->followed) g_ptr_array_unref(op->followed); g_free(op); }
     g_string_free(summary, TRUE); g_ptr_array_unref(touched); g_hash_table_unref(text_paths); g_free(deferred);
@@ -864,22 +857,21 @@ static void language_result(struct language_server *s, EdLspEvent *e, struct lan
     if (request->automatic && (!cur_tab() || cur_tab()->doc != b->doc || (!request->pointer_hover && cur_tab()->cursor != request->cursor))) return;
     switch (r->method) {
     case ED_LSP_COMPLETION: {
-        if (!r->items || !r->items->len) { if (!request->automatic) post(b->doc, NOTE_INFO, 0, 3, _("No completions.")); break; }
+        if (!r->items || !r->items->len) { if (!request->automatic) post(b->doc, NOTE_INFO, 0, 3, "%s", _("No completions.")); break; }
         struct tab *t = cur_tab(); if (!t || t->doc != b->doc || t->cursor != request->cursor) break;
         GPtrArray *labels = g_ptr_array_new_with_free_func(g_free);
         for (guint i = 0; i < r->items->len; i++) { EdLspCompletion *c = g_ptr_array_index(r->items, i); g_ptr_array_add(labels, g_strdup_printf("%s  %s", c->label, c->detail)); }
-        /* TRANSLATORS: Keep key names (Enter/Tab, F1, Esc) as is. */
-        language_pick_help = _("Enter/Tab: insert   F1: selected documentation   Esc: cancel");
-        int selected = language_pick(r->incomplete ? _("Completion (more results after typing)") : _("Completion"), labels);
-        language_pick_help = NULL; g_ptr_array_unref(labels);
+        int help = 0;
+        int selected = language_pick(r->incomplete ? _("Completion (more results after typing)") : _("Completion"), labels, &help);
+        g_ptr_array_unref(labels);
         if (selected < 0) break;
         EdLspCompletion *c = g_ptr_array_index(r->items, selected);
-        if (language_pick_help_requested) {
+        if (help) {
             if (ed_lsp_capabilities(b->server->client)->completion_resolve) { EdLspRequest resolve = {.method = ED_LSP_COMPLETION_RESOLVE, .payload_json = c->payload_json}; language_send(b, &resolve, 0); }
             else language_text(c->label, c->documentation && *c->documentation ? c->documentation : _("No documentation."));
             break;
         }
-        if (c->snippet) { post(b->doc, NOTE_WARNING, 0, 4, _("Server returned an unrequested snippet; no text inserted.")); break; }
+        if (c->snippet) { post(b->doc, NOTE_WARNING, 0, 4, "%s", _("Server returned an unrequested snippet; no text inserted.")); break; }
         size_t a = request->cursor, end = request->cursor, word_end; /* without an edit: the word's start to the cursor */
         if (c->has_edit) {
             if (!ed_lsp_position_utf8(b->snapshot, c->edit_range.start, &a) || !ed_lsp_position_utf8(b->snapshot, c->edit_range.end, &end)) break;
@@ -920,19 +912,19 @@ static void language_result(struct language_server *s, EdLspEvent *e, struct lan
         else language_text(r->markdown ? _("Hover (Markdown)") : _("Hover"), r->text && *r->text ? r->text : _("No hover information."));
         break;
     case ED_LSP_DEFINITION: case ED_LSP_DECLARATION: case ED_LSP_TYPE_DEFINITION: case ED_LSP_IMPLEMENTATION: case ED_LSP_REFERENCES: {
-        if (!r->items || !r->items->len) { post(b->doc, NOTE_INFO, 0, 3, _("No locations found.")); break; }
+        if (!r->items || !r->items->len) { post(b->doc, NOTE_INFO, 0, 3, "%s", _("No locations found.")); break; }
         GPtrArray *labels = g_ptr_array_new_with_free_func(g_free);
         for (guint i = 0; i < r->items->len; i++) {
             EdLspLocation *l = g_ptr_array_index(r->items, i); char *path = g_filename_from_uri(l->uri, NULL, NULL);
             g_ptr_array_add(labels, g_strdup_printf("%s:%u:%u", path ? path : l->uri, l->selection_range.start.line + 1, l->selection_range.start.character + 1)); g_free(path);
         }
-        int selected = labels->len == 1 ? 0 : language_pick(_("Locations"), labels);
+        int selected = labels->len == 1 ? 0 : language_pick(_("Locations"), labels, NULL);
         if (selected >= 0) { EdLspLocation *l = g_ptr_array_index(r->items, selected); language_jump(l->uri, l->selection_range); }
         g_ptr_array_unref(labels); break;
     }
     case ED_LSP_DOCUMENT_SYMBOLS: case ED_LSP_WORKSPACE_SYMBOLS: {
         GPtrArray *labels = g_ptr_array_new_with_free_func(g_free), *flat = g_ptr_array_new(); language_symbol_rows(r->items, labels, flat, 0);
-        int selected = language_pick(r->method == ED_LSP_DOCUMENT_SYMBOLS ? _("Symbol Outline") : _("Project Symbols"), labels);
+        int selected = language_pick(r->method == ED_LSP_DOCUMENT_SYMBOLS ? _("Symbol Outline") : _("Project Symbols"), labels, NULL);
         if (selected >= 0) { EdLspSymbol *symbol = g_ptr_array_index(flat, selected); language_jump(symbol->uri && *symbol->uri ? symbol->uri : b->uri, symbol->selection_range); }
         g_ptr_array_unref(labels); g_ptr_array_unref(flat); break;
     }
@@ -944,7 +936,7 @@ static void language_result(struct language_server *s, EdLspEvent *e, struct lan
                             g_strdup_printf(_("%s%s (disabled: %s)"), a->preferred ? "* " : "", a->title, a->disabled_reason) :
                             g_strdup_printf("%s%s", a->preferred ? "* " : "", a->title));
         }
-        int selected = r->method == ED_LSP_CODE_ACTION_RESOLVE && labels->len == 1 ? 0 : language_pick(_("Code Actions / Quick Fix"), labels); g_ptr_array_unref(labels);
+        int selected = r->method == ED_LSP_CODE_ACTION_RESOLVE && labels->len == 1 ? 0 : language_pick(_("Code Actions / Quick Fix"), labels, NULL); g_ptr_array_unref(labels);
         if (selected < 0) break;
         EdLspCodeAction *a = g_ptr_array_index(r->items, selected);
         if (*a->disabled_reason) { post(b->doc, NOTE_INFO, 0, 5, "%s", a->disabled_reason); break; }
@@ -1048,7 +1040,7 @@ static void language_tick(void)
         }
     }
     language_trigger_doc = NULL; g_clear_pointer(&language_trigger, g_free);
-    if (language_hover_doc && now() >= language_hover_due) {
+    if (language_hover_doc && uptime() >= language_hover_due) {
         struct language_document *hover = language_binding(language_hover_doc);
         if (hover && t && t->doc == hover->doc && ed_lsp_state(hover->server->client) == ED_LSP_READY) {
             EdLspRequest r = {.method = ED_LSP_HOVER, .uri = hover->uri, .offset = language_hover_offset};
@@ -1061,7 +1053,7 @@ static void language_tick(void)
 static void language_hover_at(struct doc *d, size_t at)
 {
     if (!language_auto_hover || !language_active() || (language_hover_doc == d && language_hover_offset == at)) return;
-    language_hover_doc = d; language_hover_offset = at; language_hover_due = now() + 0.6;
+    language_hover_doc = d; language_hover_offset = at; language_hover_due = uptime() + 0.6;
 }
 static void language_hover_cancel(void)
 {
@@ -1118,26 +1110,23 @@ static void language_request_action(EdLspMethod method)
     } else if (method == ED_LSP_FORMAT && has_sel(t)) r.method = ED_LSP_RANGE_FORMAT;
     language_send(b, &r, 0);
 }
-static void language_menu(void)
+enum { LANGUAGE_DIAGNOSTICS = 1, LANGUAGE_CONFIGURE, LANGUAGE_RESTART, LANGUAGE_RESTART_ALL, LANGUAGE_OPTION };
+
+static void language_invoke(int id)
 {
-    language_init(); GPtrArray *labels = g_ptr_array_new();
-    static const char *const fixed[] = {N_("Complete"), N_("Signature Help"), N_("Hover"), N_("Go to Definition"), N_("Go to Declaration"), N_("Go to Type Definition"), N_("Find Implementations"), N_("Find References (including declaration)"), N_("Symbol Outline"), N_("Project Symbols..."), N_("Highlight References"), N_("Quick Fix / Code Actions"), N_("Rename Symbol..."), N_("Format Document / Selection"), N_("Switch Source / Header"), N_("Show Diagnostics"), N_("Configure Server Command..."), N_("Restart Current Server"), N_("Restart All Servers")};
-    for (guint i = 0; i < sizeof fixed / sizeof fixed[0]; i++) g_ptr_array_add(labels, (gpointer)_(fixed[i]));
-    char toggles[LANGUAGE_OPTIONS][96];
-    for (size_t i = 0; i < LANGUAGE_OPTIONS; i++) {
-        snprintf(toggles[i], sizeof toggles[i], "%s %s", *language_options[i].value ? "[x]" : "[ ]", _(language_options[i].label)); g_ptr_array_add(labels, toggles[i]);
-    }
-    int selected = language_pick(_("Language Server"), labels); g_ptr_array_unref(labels);
-    static const EdLspMethod methods[] = {ED_LSP_COMPLETION, ED_LSP_SIGNATURE, ED_LSP_HOVER, ED_LSP_DEFINITION, ED_LSP_DECLARATION, ED_LSP_TYPE_DEFINITION, ED_LSP_IMPLEMENTATION, ED_LSP_REFERENCES, ED_LSP_DOCUMENT_SYMBOLS, ED_LSP_WORKSPACE_SYMBOLS, ED_LSP_HIGHLIGHT, ED_LSP_CODE_ACTION, ED_LSP_RENAME, ED_LSP_FORMAT, ED_LSP_SWITCH_SOURCE_HEADER};
-    if (selected >= 0 && selected < (int)(sizeof methods / sizeof methods[0])) editor_dispatch(EA_LSP_METHOD + methods[selected], active, 0);
-    else if (selected == 15) {
+    if (id >= EA_LSP_METHOD) { editor_dispatch(id, active, 0); return; }
+    if (id == LANGUAGE_DIAGNOSTICS) {
         struct tab *t = cur_tab(); if (!t) return; struct language_document *b = language_binding(t->doc);
-        if (!b || !b->diagnostics || !b->diagnostics->diagnostics->len) { post(t->doc, NOTE_INFO, 0, 3, _("No diagnostics.")); return; }
+        if (!b || !b->diagnostics || !b->diagnostics->diagnostics->len) { post(t->doc, NOTE_INFO, 0, 3, "%s", _("No diagnostics.")); return; }
         GPtrArray *dlabels = g_ptr_array_new_with_free_func(g_free);
         for (guint i = 0; i < b->diagnostics->diagnostics->len; i++) { EdLspDiagnostic *d = g_ptr_array_index(b->diagnostics->diagnostics, i); g_ptr_array_add(dlabels, g_strdup_printf("%u:%u  %s: %s", d->range.start.line + 1, d->range.start.character + 1, d->severity == 1 ? _("Error") : d->severity == 2 ? _("Warning") : _("Info"), d->message)); }
-        int pick = language_pick(_("Diagnostics"), dlabels); g_ptr_array_unref(dlabels);
+        /* Keep the displayed diagnostics stable until a row is chosen. */
+        language_presenting++;
+        int pick = language_pick(_("Diagnostics"), dlabels, NULL);
+        language_presenting--;
+        g_ptr_array_unref(dlabels);
         if (pick >= 0) { EdLspDiagnostic *d = g_ptr_array_index(b->diagnostics->diagnostics, pick); language_jump(b->uri, d->range); }
-    } else if (selected == 16) {
+    } else if (id == LANGUAGE_CONFIGURE) {
         struct tab *t = cur_tab(); if (!t) return;
         const char *type = NULL; language_id(t->doc, &type); char **current = language_command(type);
         GString *command = g_string_new(NULL);
@@ -1153,14 +1142,56 @@ static void language_menu(void)
         int stored = language_store("servers", type, "command", value);
         json_node_free(value);
         if (stored == 0) language_restart(t->doc, 1);
-    } else if (selected == 17 || selected == 18) language_restart(cur_tab() ? cur_tab()->doc : NULL, selected == 18);
-    else if (selected >= 19 && selected < 19 + (int)LANGUAGE_OPTIONS) {
+    } else if (id == LANGUAGE_RESTART || id == LANGUAGE_RESTART_ALL) {
+        struct tab *t = cur_tab();
+        language_restart(t ? t->doc : NULL, id == LANGUAGE_RESTART_ALL);
+    } else if (id >= LANGUAGE_OPTION && id < LANGUAGE_OPTION + (int)LANGUAGE_OPTIONS) {
         /* options.<key> written alone; the toggle changes once it is saved. */
-        int *option = language_options[selected - 19].value, next = !*option;
+        int *option = language_options[id - LANGUAGE_OPTION].value, next = !*option;
         JsonNode *value = json_node_init_boolean(json_node_alloc(), next);
-        if (language_store("options", language_options[selected - 19].key, NULL, value) == 0) *option = next;
+        if (language_store("options", language_options[id - LANGUAGE_OPTION].key, NULL, value) == 0) *option = next;
         json_node_free(value);
     }
+}
+
+static void language_menu(void)
+{
+    language_init();
+    static const struct { int id; const char *name; } fixed[] = {
+        { .id = EA_LSP_METHOD + ED_LSP_COMPLETION, .name = N_("Complete") },
+        { .id = EA_LSP_METHOD + ED_LSP_SIGNATURE, .name = N_("Signature Help") },
+        { .id = EA_LSP_METHOD + ED_LSP_HOVER, .name = N_("Hover") },
+        { .id = EA_LSP_METHOD + ED_LSP_DEFINITION, .name = N_("Go to Definition") },
+        { .id = EA_LSP_METHOD + ED_LSP_DECLARATION, .name = N_("Go to Declaration") },
+        { .id = EA_LSP_METHOD + ED_LSP_TYPE_DEFINITION, .name = N_("Go to Type Definition") },
+        { .id = EA_LSP_METHOD + ED_LSP_IMPLEMENTATION, .name = N_("Find Implementations") },
+        { .id = EA_LSP_METHOD + ED_LSP_REFERENCES, .name = N_("Find References (including declaration)") },
+        { .id = EA_LSP_METHOD + ED_LSP_DOCUMENT_SYMBOLS, .name = N_("Symbol Outline") },
+        { .id = EA_LSP_METHOD + ED_LSP_WORKSPACE_SYMBOLS, .name = N_("Project Symbols...") },
+        { .id = EA_LSP_METHOD + ED_LSP_HIGHLIGHT, .name = N_("Highlight References") },
+        { .id = EA_LSP_METHOD + ED_LSP_CODE_ACTION, .name = N_("Quick Fix / Code Actions") },
+        { .id = EA_LSP_METHOD + ED_LSP_RENAME, .name = N_("Rename Symbol...") },
+        { .id = EA_LSP_METHOD + ED_LSP_FORMAT, .name = N_("Format Document / Selection") },
+        { .id = EA_LSP_METHOD + ED_LSP_SWITCH_SOURCE_HEADER, .name = N_("Switch Source / Header") },
+        { .id = LANGUAGE_DIAGNOSTICS, .name = N_("Show Diagnostics") },
+        { .id = LANGUAGE_CONFIGURE, .name = N_("Configure Server Command...") },
+        { .id = LANGUAGE_RESTART, .name = N_("Restart Current Server") },
+        { .id = LANGUAGE_RESTART_ALL, .name = N_("Restart All Servers") },
+    };
+    GPtrArray *labels = g_ptr_array_sized_new(G_N_ELEMENTS(fixed) + LANGUAGE_OPTIONS);
+    for (size_t i = 0; i < G_N_ELEMENTS(fixed); i++) g_ptr_array_add(labels, (gpointer)_(fixed[i].name));
+    char toggles[LANGUAGE_OPTIONS][96];
+    for (size_t i = 0; i < LANGUAGE_OPTIONS; i++) {
+        snprintf(toggles[i], sizeof toggles[i], "%s %s", *language_options[i].value ? "[x]" : "[ ]",
+                 _(language_options[i].label));
+        g_ptr_array_add(labels, toggles[i]);
+    }
+    int selected = language_pick(_("Language Server"), labels, NULL);
+    g_ptr_array_unref(labels);
+    if (selected >= 0)
+        language_invoke((size_t)selected < G_N_ELEMENTS(fixed) ? fixed[selected].id :
+                        LANGUAGE_OPTION + selected - (int)G_N_ELEMENTS(fixed));
+    draw();
 }
 static void language_done(void)
 {

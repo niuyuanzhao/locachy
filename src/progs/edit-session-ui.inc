@@ -90,8 +90,8 @@ static int session_capture(struct edit_session_state *out, int discard_modified)
             if (j == spaces[s].cur) cur = kept;
             size_t lim = out->documents[document].length;
             to->tabs[kept++] = (struct edit_session_view){
-                .document = document, .cursor = min_z(t->cursor, lim), .anchor = min_z(t->anchor, lim),
-                .top = min_z(t->top, lim), .left = t->left, .sub = t->sub, .wrap = t->wrap,
+                .document = document, .cursor = MIN(t->cursor, lim), .anchor = MIN(t->anchor, lim),
+                .top = MIN(t->top, lim), .left = t->left, .sub = t->sub, .wrap = t->wrap,
                 .numbers = t->numbers, .font_px = t->font_px
             };
         }
@@ -121,16 +121,12 @@ static int session_apply(const struct edit_session_state *state)
     if (edit_layout_decode(&next_layout, state->layout, (int)state->nspaces) < 0) { e = EINVAL; goto fail; }
     for (size_t i = 0; i < state->ndocuments; i++) {
         const struct edit_session_document *from = &state->documents[i];
-        struct doc *d = calloc(1, sizeof *d);
-        struct docui *u = calloc(1, sizeof *u);
-        if (!d || !u) { free(d); free(u); goto fail; }
-        if (doc_init(d) < 0) { free(u); free(d); goto fail; }
+        struct doc *d = alloc_doc();
+        if (!d) goto fail;
         prepared[i] = d;
-        d->ui = u;
-        u->number = -1;
-        u->limit = LINE_LIMIT;
+        struct docui *u = ui_of(d);
         u->reopen_encoding = from->format.encoding + 1;
-        if (from->path) snprintf(d->path, sizeof d->path, "%s", from->path);
+        if (from->path) base_copy_z(d->path, sizeof d->path, from->path);
         if (from->text) {
             if (doc_set_text(d, from->text, from->length) < 0) goto fail;
             if (d->path[0] && from->modified) {
@@ -177,8 +173,8 @@ static int session_apply(const struct edit_session_state *state)
             struct doc *d = prepared[v->document];
             size_t length = doc_len(d);
             struct tab *t = &next[s].tabs[j];
-            *t = (struct tab){ .doc = d, .cursor = min_z(v->cursor, length), .anchor = min_z(v->anchor, length),
-                .top = line_start(d, line_of(d, min_z(v->top, length))), .left = v->left, .sub = v->sub,
+            *t = (struct tab){ .doc = d, .cursor = MIN(v->cursor, length), .anchor = MIN(v->anchor, length),
+                .top = line_start(d, line_of(d, MIN(v->top, length))), .left = v->left, .sub = v->sub,
                 .wrap = v->wrap, .numbers = v->numbers, .font_px = v->font_px, .goal = -1, .used = ++use_clock,
                 .scrollbar = view_scrollbar_default, .minimap = view_minimap_default, .marks = view_marks_default,
                 .icons = view_icons_default };
@@ -218,7 +214,7 @@ static int session_apply(const struct edit_session_state *state)
         if (doc_modified(d))
             /* TRANSLATORS: %1$s is the document's path or "Untitled", %2$s is the session name. */
             post(d, NOTE_INFO, 1, 0, _("Unsaved changes to %s were restored from session '%s'."),
-                 display_path(d), session_name);
+                 d->path[0] ? d->path : _("Untitled"), session_name);
         if (d->disk != DISK_NONE) {
             /* As check_disk's prompt: Save then asks Save Nevertheless. */
             d->disk_shown = d->disk;
@@ -272,15 +268,17 @@ static void session_hash_layout(GChecksum *sum, const struct edit_split *split)
 static void session_fingerprint(char digest[65])
 {
     GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
-#define HASH(value) g_checksum_update(sum, (const guchar *)&(value), sizeof(value))
-    HASH(ndocs); HASH(nspaces); HASH(active); HASH(sidebar); HASH(sidebar_width);
+    const int workspace[] = { ndocs, nspaces, active, sidebar, sidebar_width };
+    g_checksum_update(sum, (const guchar *)workspace, sizeof workspace);
     session_hash_layout(sum, view_layout.root);
     for (int i = 0; i < ndocs; i++) {
         struct doc *d = docs[i];
         size_t length = doc_len(d);
         int modified = doc_modified(d);
         g_checksum_update(sum, (const guchar *)d->path, strlen(d->path) + 1);
-        HASH(length); HASH(modified); HASH(d->readonly); HASH(d->format.encoding); HASH(d->format.bom); HASH(d->format.eol);
+        const int options[] = { modified, d->readonly, d->format.encoding, d->format.bom, d->format.eol };
+        g_checksum_update(sum, (const guchar *)&length, sizeof length);
+        g_checksum_update(sum, (const guchar *)options, sizeof options);
         if (modified || !d->path[0]) for (size_t at = 0; at < length;) {
             size_t n;
             const char *part = buffer_chunk(&d->buf, at, &n);
@@ -289,15 +287,18 @@ static void session_fingerprint(char digest[65])
         }
     }
     for (int s = 0; s < nspaces; s++) {
-        HASH(spaces[s].cur); HASH(spaces[s].ntabs);
+        const int space[] = { spaces[s].cur, spaces[s].ntabs };
+        g_checksum_update(sum, (const guchar *)space, sizeof space);
         for (int j = 0; j < spaces[s].ntabs; j++) {
             struct tab *t = &spaces[s].tabs[j];
-            HASH(t->doc); HASH(t->cursor); HASH(t->anchor); HASH(t->top); HASH(t->left); HASH(t->sub);
-            HASH(t->wrap); HASH(t->numbers); HASH(t->font_px);
+            const size_t positions[] = { t->cursor, t->anchor, t->top };
+            const int options[] = { t->left, t->sub, t->wrap, t->numbers, t->font_px };
+            g_checksum_update(sum, (const guchar *)&t->doc, sizeof t->doc);
+            g_checksum_update(sum, (const guchar *)positions, sizeof positions);
+            g_checksum_update(sum, (const guchar *)options, sizeof options);
         }
     }
-#undef HASH
-    snprintf(digest, 65, "%s", g_checksum_get_string(sum));
+    base_copy_z(digest, 65, g_checksum_get_string(sum));
     g_checksum_free(sum);
 }
 
@@ -327,7 +328,7 @@ static int session_checkpoint(int clean, int report)
 static void session_bump_idle(int typing)
 {
     if (!session_enabled || session_blocked) return;
-    double t = now();
+    double t = uptime();
     if (typing && session_max_due <= 0.0) {
         session_max_due = t + 30.0;
     }
@@ -338,8 +339,8 @@ static void session_bump_idle(int typing)
 
 static void session_tick(void)
 {
-    if (!session_enabled || session_blocked || now() < session_next) return;
-    double t = now();
+    if (!session_enabled || session_blocked || uptime() < session_next) return;
+    double t = uptime();
     session_next = t + 2.0;
     session_max_due = 0.0;
     char digest[65];
@@ -350,7 +351,7 @@ static void session_tick(void)
 static int session_timeout(int timeout)
 {
     if (!session_enabled || session_blocked) return timeout;
-    int due = (int)((session_next - now()) * 1000);
+    int due = (int)((session_next - uptime()) * 1000);
     if (due < 0) due = 0;
     return timeout < 0 || timeout > due ? due : timeout;
 }
@@ -362,7 +363,7 @@ static void session_startup(void)
     edit_session_disown(session_owner);
     session_owner = -1; /* a window starts with no claim */
     int e = edit_session_selected(&selected);
-    if (!e) snprintf(session_name, sizeof session_name, "%s", selected);
+    if (!e) base_copy_z(session_name, sizeof session_name, selected);
     free(selected);
     if (e != 0 && e != ENOENT) {
         session_enabled = session_blocked = 1;
@@ -384,7 +385,7 @@ static void session_startup(void)
     }
     e = edit_session_load(session_name, &state);
     session_enabled = 1;
-    session_next = now() + 2.0;
+    session_next = uptime() + 2.0;
     session_max_due = 0.0;
     if (e != 0 && e != ENOENT) {
         session_blocked = 1;
@@ -471,8 +472,8 @@ static void session_adopt(int fd, const char *name, int checkpoint, const char *
     session_owner = fd;
     session_enabled = 1;
     session_last_error = 0;
-    snprintf(session_name, sizeof session_name, "%s", name);
-    session_next = now() + 2.0;
+    base_copy_z(session_name, sizeof session_name, name);
+    session_next = uptime() + 2.0;
     session_max_due = 0.0;
     if (checkpoint) (void)session_checkpoint(0, 1);
     int e = edit_session_select(session_name);
@@ -566,7 +567,7 @@ static int session_invoke(int id, void *arg)
     else {
         /* Row zero retains the title; Down reaches the first saved session. */
         struct ui_pick picker = { .count = (int)count + 1, .label = session_pick_label, .arg = &rows,
-            .single_click = 1, .modal.wait = edit_modal_wait, .bounds = { 2, 1, screen_cols() - 4, screen_rows() - 2 } };
+            .single_click = 1, .modal.wait = edit_modal_wait, .bounds = { 2, 1, -2, -1 } };
         if (edit_modal_result(ui_pick_run(&picker, &picked)) && picked) name = strdup(rows.names[picked - 1]);
     }
     edit_session_list_free(rows.names, count);

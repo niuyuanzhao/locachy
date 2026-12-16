@@ -1,6 +1,7 @@
 /* One pair of system preferences, with derived roles for the UI and portals. */
 #define LOCACHY_THEME_IMPLEMENTATION
 #include "base.h"
+#include "file-io.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -74,28 +75,16 @@ static int readable(uint32_t a, uint32_t b)
     return (x > y ? x : y) * 2 >= (x < y ? x : y) * 9;
 }
 
-static uint32_t blend(uint32_t from, uint32_t to, unsigned percent)
+static uint32_t blend(uint32_t from, uint32_t to, int percent)
 {
-    uint32_t rgb = 0;
-    for (unsigned shift = 0; shift < 24; shift += 8) {
-        unsigned a = (from >> shift) & 255, b = (to >> shift) & 255;
-        rgb |= ((a * (100 - percent) + b * percent + 50) / 100) << shift;
-    }
-    return rgb;
+    return theme_mix(from, to, (percent * 255 + 50) / 100);
 }
 
 int theme_parse_accent(const char *s, uint32_t *rgb)
 {
-    if (!s || s[0] != '#' || strlen(s) != 7) return -1;
-    uint32_t value = 0;
-    for (int i = 1; i < 7; i++) {
-        unsigned digit = (unsigned char)s[i];
-        if (digit >= '0' && digit <= '9') digit -= '0';
-        else if ((digit | 32u) >= 'a' && (digit | 32u) <= 'f') digit = (digit | 32u) - 'a' + 10;
-        else return -1;
-        value = value * 16 + digit;
-    }
-    if (rgb) *rgb = value;
+    uint8_t bytes[3];
+    if (!s || *s != '#' || base_hex_decode(s + 1, bytes, sizeof bytes) < 0) return -1;
+    if (rgb) *rgb = (uint32_t)bytes[0] << 16 | (uint32_t)bytes[1] << 8 | bytes[2];
     return 0;
 }
 
@@ -164,23 +153,15 @@ int theme_reload(void)
 #if defined(__linux__)
 int theme_watch_open(void)
 {
-    static const char path[] = RC_CONF;
-    char directory[sizeof path];
-    memcpy(directory, path, sizeof path);
-    char *slash = strrchr(directory, '/');
-    if (!slash || slash == directory) return -1;
-    *slash = '\0';
-    int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-    if (fd >= 0 && inotify_add_watch(fd, directory, IN_MOVED_TO | IN_MOVED_FROM | IN_CLOSE_WRITE | IN_DELETE) < 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
+    char directory[sizeof RC_CONF];
+    struct base_watch_spec watch = { directory, IN_MOVED_TO | IN_MOVED_FROM | IN_CLOSE_WRITE | IN_DELETE };
+    return base_path_parent(RC_CONF, directory, sizeof directory) < 0 ? -1 : base_inotify_open(&watch, 1, NULL);
 }
 
 int theme_watch_read(int fd)
 {
-    return base_inotify_name_changed(fd, strrchr(RC_CONF, '/') + 1) && theme_reload();
+    const char *name = strrchr(RC_CONF, '/');
+    return base_inotify_name_changed(fd, name ? name + 1 : RC_CONF) && theme_reload();
 }
 #else
 int theme_watch_open(void) { return -1; }

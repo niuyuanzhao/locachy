@@ -25,12 +25,19 @@
  *                    types, from libxkbcommon's compose table for the
  *                    locale (LC_ALL, LC_CTYPE, LANG), with the keysyms this
  *                    layout has
- * Codes are evdev's. Written to OUT.tmp, then renamed. Exit 1 when the keymap
+ * Codes are evdev's. OUT is published atomically. Exit 1 when the keymap
  * cannot be compiled; without a compose table, dead keys type nothing.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include "base.h"
+#include "file-io.h"
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
 
@@ -65,28 +72,6 @@ static int model_map(const char *path, const char *console, struct names *n)
     return found;
 }
 
-/* The options without terminate:*: Ctrl+Alt+Backspace would end the shared
- * display, and the direct programs are not X. */
-static void drop_terminate(char *options)
-{
-    char out[256] = "", *save = NULL;
-    for (char *o = strtok_r(options, ",", &save); o; o = strtok_r(NULL, ",", &save)) {
-        if (strncmp(o, "terminate:", 10) == 0) continue;
-        size_t len = strlen(out);
-        snprintf(out + len, sizeof out - len, "%s%s", len ? "," : "", o);
-    }
-    strcpy(options, out);
-}
-
-/* A key's character as keys.c gives it: Return as '\n', Shift+Tab as Tab
- * (programs see Shift held: backwards), no C1 controls; 0 for none. */
-static unsigned text(xkb_keysym_t sym, uint32_t c)
-{
-    if (sym == XKB_KEY_ISO_Left_Tab) return '\t';
-    if (c == '\r') return '\n';
-    return c >= 0x7F && c < 0xA0 ? 0 : c;
-}
-
 /* The keysyms the layout gives, in any state: sorted, for bsearch. */
 static xkb_keysym_t reach[NCODES * NSTATES];
 static size_t nreach;
@@ -95,11 +80,6 @@ static int cmp_sym(const void *a, const void *b)
 {
     xkb_keysym_t x = *(const xkb_keysym_t *)a, y = *(const xkb_keysym_t *)b;
     return x < y ? -1 : x > y;
-}
-
-static int reachable(xkb_keysym_t sym)
-{
-    return bsearch(&sym, reach, nreach, sizeof *reach, cmp_sym) != NULL;
 }
 
 /* The UTF-8 of a compose result as characters (at most MAX_RESULT); 0 for
@@ -114,30 +94,15 @@ static int result_chars(const char *utf8, xkb_keysym_t sym, uint32_t *out)
         out[0] = c;
         return 1;
     }
-    while (*p) {
-        uint32_t c = *p;
-        int more = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
-        if (more < 0 || n == MAX_RESULT) return 0;
-        c &= more ? 0x3Fu >> more : 0x7F;
-        p++;
-        for (int i = 0; i < more; i++, p++) {
-            if ((*p & 0xC0) != 0x80) return 0;
-            c = c << 6 | (*p & 0x3F);
-        }
-        if (c < 0x20 || (c >= 0x7F && c < 0xA0)) return 0;
+    const unsigned char *end = p + strlen(utf8);
+    while (p < end) {
+        const unsigned char *at = p;
+        uint32_t c = base_utf8_next(&p, end, BASE_UTF8_STRICT);
+        if ((c == 0xfffd && p == at + 1) || c < 0x20 || (c >= 0x7F && c < 0xA0) || n == MAX_RESULT)
+            return 0;
         out[n++] = c;
     }
     return n;
-}
-
-static const char *compose_locale(void)
-{
-    static const char *const vars[] = { "LC_ALL", "LC_CTYPE", "LANG" };
-    for (size_t i = 0; i < sizeof vars / sizeof vars[0]; i++) {
-        const char *v = getenv(vars[i]);
-        if (v && *v) return v;
-    }
-    return "C";
 }
 
 /* The sequences of the locale's compose table that start with a key that
@@ -157,7 +122,7 @@ static int write_compose(FILE *f, struct xkb_context *ctx, const char *locale)
         uint32_t out[MAX_RESULT];
         if (n < 2 || n > MAX_SEQUENCE || xkb_keysym_to_utf32(seq[0]) != 0) continue;
         size_t k = 0;
-        while (k < n && reachable(seq[k])) k++;
+        while (k < n && bsearch(&seq[k], reach, nreach, sizeof *reach, cmp_sym)) k++;
         if (k < n) continue;
         int nout = result_chars(xkb_compose_table_entry_utf8(e), xkb_compose_table_entry_keysym(e), out);
         if (nout == 0) continue;
@@ -186,7 +151,14 @@ int main(int argc, char **argv)
         snprintf(n.layout, sizeof n.layout, "%s", console);
         snprintf(n.model, sizeof n.model, "pc105");
     }
-    drop_terminate(n.options);
+    /* Ctrl+Alt+Backspace must not end the shared display. */
+    char options[sizeof n.options] = "", *save = NULL;
+    for (char *o = strtok_r(n.options, ",", &save); o; o = strtok_r(NULL, ",", &save)) {
+        if (!strncmp(o, "terminate:", 10)) continue;
+        size_t len = strlen(options);
+        snprintf(options + len, sizeof options - len, "%s%s", len ? "," : "", o);
+    }
+    strcpy(n.options, options);
     struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     struct xkb_rule_names rmlvo = { .rules = "evdev", .model = n.model, .layout = n.layout,
                                     .variant = n.variant, .options = n.options };
@@ -245,26 +217,33 @@ int main(int argc, char **argv)
                                   (s & 2 ? lock : 0) | (s & 8 ? num : 0), 0, 0, 0);
             xkb_keycode_t kc = (xkb_keycode_t)code + 8;
             syms[code][s] = xkb_state_key_get_one_sym(st, kc);
-            chars[code][s] = text(syms[code][s], xkb_state_key_get_utf32(st, kc));
+            uint32_t c = xkb_state_key_get_utf32(st, kc);
+            chars[code][s] = syms[code][s] == XKB_KEY_ISO_Left_Tab ? '\t' :
+                             c == '\r' ? '\n' : c >= 0x7F && c < 0xA0 ? 0 : c;
             if (syms[code][s] != XKB_KEY_NoSymbol) reach[nreach++] = syms[code][s];
         }
     }
     qsort(reach, nreach, sizeof *reach, cmp_sym);
-    char tmp[4096];
-    snprintf(tmp, sizeof tmp, "%s.tmp", out);
-    FILE *f = fopen(tmp, "w");
+    char *table = NULL;
+    size_t length = 0;
+    FILE *f = open_memstream(&table, &length);
     if (!f) {
         perror("keytable");
         return 1;
     }
-    const char *locale = compose_locale();
+    const char *locale = "C";
+    const char *const vars[] = { "LC_ALL", "LC_CTYPE", "LANG" };
+    for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) {
+        const char *value = getenv(vars[i]);
+        if (value && *value) { locale = value; break; }
+    }
     fprintf(f, "# LOCachy key table (keytable) for keymap %s\nconsole %s\nlayout %s\nmodel %s\nvariant %s\n"
             "options %s\nlocale %s\n", console, console, n.layout[0] ? n.layout : "-", n.model[0] ? n.model : "-",
             n.variant[0] ? n.variant : "-", n.options[0] ? n.options : "-", locale);
     for (int i = 0; i < naltgr; i++) fprintf(f, "altgr %d\n", altgr_code[i]);
     for (int code = 1; code < 256; code++) {
         struct xkb_state *press = xkb_state_new(km);
-        if (!press) { fclose(f); remove(tmp); return 1; }
+        if (!press) { fclose(f); free(table); return 1; }
         xkb_state_update_key(press, (xkb_keycode_t)code + 8, XKB_KEY_DOWN);
         int role = (xkb_state_mod_name_is_active(press, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_DEPRESSED) > 0 ? 1 : 0) |
                    (xkb_state_mod_name_is_active(press, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_DEPRESSED) > 0 ? 2 : 0) |
@@ -286,13 +265,19 @@ int main(int argc, char **argv)
     if (write_compose(f, ctx, locale) < 0) {
         fprintf(stderr, "keytable: no compose table for locale %s: dead keys type nothing\n", locale);
     }
-    if (fclose(f) != 0 || rename(tmp, out) != 0) {
-        perror("keytable");
-        remove(tmp);
-        return 1;
+    char cwd[PATH_MAX], absolute[PATH_MAX];
+    int failed = ferror(f);
+    if (fclose(f) != 0) failed = 1;
+    if (!failed && out[0] != '/') {
+        if (!getcwd(cwd, sizeof cwd) || base_path_join(absolute, sizeof absolute, cwd, out) < 0)
+            failed = 1;
+        else out = absolute;
     }
+    if (!failed && conf_write_atomic(out, table, length, 0644) < 0) failed = 1;
+    free(table);
+    if (failed) perror("keytable");
     xkb_state_unref(st);
     xkb_keymap_unref(km);
     xkb_context_unref(ctx);
-    return 0;
+    return failed;
 }

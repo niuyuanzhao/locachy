@@ -29,7 +29,6 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
-#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,10 +49,10 @@
 
 void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize)
 {
-    struct passwd *pw = getpwuid(1000);
+    struct base_user u;
     char list[256] = "Documents Downloads Music Pictures Videos";
     struct conf_field f = { "user_dirs", list, sizeof list, 0 };
-    snprintf(home, hsize, "%s", pw && pw->pw_dir ? pw->pw_dir : "");
+    base_copy_z(home, hsize, base_user(1000, &u) == 0 ? u.home : "");
     rc_read_fields(&f, 1);
     snprintf(dirs, dsize, "%s Drives", list); /* USB drives (drives.c), shared too */
 }
@@ -68,12 +67,11 @@ int open_shared(const char *path, char *why, size_t size)
         return 0;
     }
     size_t hlen = strlen(home);
-    if (!strncmp(real, home, hlen) && real[hlen] == '/') {
+    if (base_path_has_prefix(real, home) && real[hlen] == '/') {
         const char *rest = real + hlen + 1;
-        for (char *d = strtok(dirs, " "); d; d = strtok(NULL, " ")) {
-            size_t dlen = strlen(d);
-            if (!strncmp(rest, d, dlen) && (rest[dlen] == '/' || !rest[dlen])) return 1;
-        }
+        char *save;
+        for (char *d = strtok_r(dirs, " ", &save); d; d = strtok_r(NULL, " ", &save))
+            if (base_path_has_prefix(rest, d)) return 1;
     }
     snprintf(why, size, "%s is not in a shared folder of %s (%s)", path,
              home[0] ? home : "the user", list);
@@ -231,9 +229,10 @@ int open_vm(const char *name)
  * one's (program_desktop and program_files are not home's programs). */
 static const char *program_name(const char *name)
 {
-    size_t len = strlen(OPEN_PROGRAM);
+    size_t len = sizeof OPEN_PROGRAM - 1;
+    if (!name || strncmp(name, OPEN_PROGRAM, len)) return NULL;
     const char *p = name + len;
-    return !strncmp(name, OPEN_PROGRAM, len) && base_valid_app_name(p, 0) &&
+    return base_valid_app_name(p, 0) &&
            strcmp(p, "desktop") && strcmp(p, "files") ? p : NULL;
 }
 
@@ -290,13 +289,15 @@ static int desktop_files(const char *name, char paths[][512], int max)
     return n;
 }
 
+struct base_desktop_entry { char *name, *startup_wm_class; char **mime_types; };
+
 /* A bounded cache keyed by the opened file, shared by MIME and window lookups.
  * Read from that same descriptor: a concurrent rename cannot associate metadata
  * from one file with the stamp of another. */
 static struct desktop_slot { struct dir_stamp stamp; struct base_desktop_entry entry; } desktops[64];
 static size_t desktop_next;
 
-void base_desktop_clear(struct base_desktop_entry *e)
+static void base_desktop_clear(struct base_desktop_entry *e)
 {
     if (!e) return;
     g_free(e->name);
@@ -305,7 +306,8 @@ void base_desktop_clear(struct base_desktop_entry *e)
     *e = (struct base_desktop_entry){ 0 };
 }
 
-int base_desktop_load_at(int dirfd, const char *path, struct base_desktop_entry *out)
+/* Result owns its strings even when the desktop entry does not have Exec. */
+static int base_desktop_load_at(int dirfd, const char *path, struct base_desktop_entry *out)
 {
     if (!path || !*path || !out) { errno = EINVAL; return -1; }
     *out = (struct base_desktop_entry){ 0 };
@@ -456,24 +458,21 @@ struct programs {
     int n, max;
 };
 
-static void on_program_setting(const char *key, const char *value, void *arg)
+static void on_program_setting(const char *id, const char *value, void *arg)
 {
+    (void)value;
     struct programs *p = arg;
     char name[OPEN_NAME], label[128];
-    (void)value;
-    if (strncmp(key, "program_", 8) || p->n == p->max ||
-        snprintf(name, sizeof name, OPEN_PROGRAM "%s", key + 8) >= (int)sizeof name ||
-        !program_name(name) || !desktop_entry(name, p->type, label, sizeof label))
-        return;
-    for (int i = 0; i < p->n; i++)
-        if (!strcmp(p->names[i], name)) return; /* a setting given twice */
-    memcpy(p->names[p->n++], name, OPEN_NAME);
+    if (p->n == p->max || snprintf(name, sizeof name, OPEN_PROGRAM "%s", id) >= (int)sizeof name ||
+        !desktop_entry(name, p->type, label, sizeof label)) return;
+    for (int i = 0; i < p->n; i++) if (!strcmp(p->names[i], name)) return;
+    base_copy_z(p->names[p->n++], OPEN_NAME, name);
 }
 
 int open_candidates(const char *type, char names[][OPEN_NAME], int max)
 {
     struct programs p = { type, names, 0, max };
-    rc_read(on_program_setting, &p);
+    base_programs_each(on_program_setting, &p);
     return p.n < max ? p.n + each_container(type, names + p.n, max - p.n) : p.n;
 }
 
@@ -527,7 +526,7 @@ static const char *const vm_tag_prefixes[] = { "locachy-vm[", "locachy-compute["
 
 /* 1: a QEMU window of a managed VM, by its app id and title (a VM's tag). Such
  * a window is that VM's alone; no app id claims it. */
-int open_window_vm_tagged(const char *app_id, const char *title)
+static int open_window_vm_tagged(const char *app_id, const char *title)
 {
     if (!open_window_qemu(app_id) || !title || strncmp(title, "QEMU (", 6)) return 0;
     for (size_t i = 0; i < sizeof vm_tag_prefixes / sizeof *vm_tag_prefixes; i++)
@@ -601,52 +600,37 @@ void open_label(const char *name, const char *type, char *label, size_t size)
         snprintf(label, size, "%s", shown);
 }
 
-static int parse_rule_line(char *line, char **val)
+struct rule_lookup { const char *type; char *name; size_t size; char major[128]; int rule, exact; };
+
+static void match_rule(const char *key, const char *value, void *arg)
 {
-    line[strcspn(line, "\r\n")] = '\0';
-    char *eq = strchr(line, '=');
-    if (line[0] == '#' || !eq) return 0;
-    *eq++ = '\0';
-    *val = eq;
-    return 1;
+    struct rule_lookup *r = arg;
+    if (r->exact) return;
+    r->exact = g_content_type_equals(key, r->type); /* Includes MIME aliases. */
+    if (!r->exact && (r->rule != OPEN_NO_RULE || strcmp(key, r->major))) return;
+    r->rule = !strcmp(value, "ask") ? OPEN_RULE_ASK :
+              base_valid_app_name(value, 0) || program_name(value) ? OPEN_RULE_CONTAINER : OPEN_NO_RULE;
+    if (r->rule == OPEN_RULE_CONTAINER) base_copy_z(r->name, r->size, value);
 }
 
 int open_rule(const char *type, char *name, size_t size)
 {
-    FILE *in = fopen(OPEN_RULES, "re");
-    char line[256], major[128], *eq;
-    int found = OPEN_NO_RULE;
-    snprintf(major, sizeof major, "%.*s/*", (int)strcspn(type, "/"), type);
-    while (in && fgets(line, sizeof line, in)) {
-        if (!parse_rule_line(line, &eq)) continue;
-        /* A rule written for an alias (text/x-c) is the type's. */
-        int exact = g_content_type_equals(line, type);
-        if (exact || (found == OPEN_NO_RULE && !strcmp(line, major))) {
-            found = !strcmp(eq, "ask") ? OPEN_RULE_ASK :
-                    base_valid_app_name(eq, 0) || program_name(eq) ? OPEN_RULE_CONTAINER : OPEN_NO_RULE;
-            if (found == OPEN_RULE_CONTAINER) snprintf(name, size, "%s", eq);
-            if (exact) break;
-        }
-    }
-    if (in) fclose(in);
-    return found;
+    struct rule_lookup r = { .type = type, .name = name, .size = size, .rule = OPEN_NO_RULE };
+    snprintf(r.major, sizeof r.major, "%.*s/*", (int)strcspn(type, "/"), type);
+    conf_kv_read(OPEN_RULES, match_rule, &r);
+    return r.rule;
 }
 
 void base_open_choice_clear(struct base_open_choice *out)
 {
     if (!out) return;
-    for (size_t i = 0; i < out->count; i++) {
-        free(out->items[i].name);
-        free(out->items[i].label);
-    }
     free(out->items);
-    free(out->preferred);
-    *out = (struct base_open_choice){ 0 };
+    memset(out, 0, sizeof *out);
 }
 
 int base_open_choose(const char *type, size_t max, int all, struct base_open_choice *out)
 {
-    if (!type || !*type || !out || !max || max > INT_MAX || max > SIZE_MAX / OPEN_NAME) {
+    if (!type || !*type || !out || !max || max > INT_MAX || max > SIZE_MAX / sizeof *out->items - 1) {
         errno = EINVAL;
         return -1;
     }
@@ -654,32 +638,25 @@ int base_open_choose(const char *type, size_t max, int all, struct base_open_cho
     char (*names)[OPEN_NAME] = calloc(max < 2 ? 2 : max, sizeof *names);
     if (!names) return -1;
     char preferred[OPEN_NAME] = "";
-    out->rule = open_rule(type, preferred, sizeof preferred);
+    int rule = open_rule(type, preferred, sizeof preferred);
     int n = open_candidates(type, names, max < 2 ? 2 : (int)max);
-    if (out->rule == OPEN_NO_RULE && n == 1) strcpy(preferred, names[0]);
-    if (preferred[0] && !(out->preferred = strdup(preferred))) goto fail;
-    out->ask = !out->preferred;
-    out->all = all || n == 0;
-    if (out->all) n = open_containers(names, (int)max);
+    if (rule == OPEN_NO_RULE && n == 1) strcpy(preferred, names[0]);
+    else if (rule != OPEN_RULE_CONTAINER) preferred[0] = '\0';
+    all = all || n == 0;
+    if (all) n = open_containers(names, (int)max);
     if ((size_t)n > max) n = (int)max;
-    if (n && !(out->items = calloc((size_t)n, sizeof *out->items))) goto fail;
+    size_t bytes = (size_t)n * sizeof *out->items + (preferred[0] ? sizeof preferred : 0);
+    struct base_open_candidate *items = bytes ? malloc(bytes) : NULL;
+    if (bytes && !items) { free(names); return -1; }
+    /* The optional preferred handler shares the candidate allocation. */
+    char *handler = preferred[0] ? strcpy((char *)items + (size_t)n * sizeof *items, preferred) : NULL;
     for (int i = 0; i < n; i++) {
-        struct base_open_candidate *candidate = &out->items[out->count++];
-        char label[256];
-        open_label(names[i], type, label, sizeof label);
-        candidate->name = strdup(names[i]);
-        candidate->label = strdup(label);
-        if (!candidate->name || !candidate->label) goto fail;
+        base_copy_z(items[i].name, sizeof items[i].name, names[i]);
+        open_label(names[i], type, items[i].label, sizeof items[i].label);
     }
     free(names);
+    *out = (struct base_open_choice){ items, (size_t)n, handler, rule, !handler, all };
     return 0;
-fail: {
-    int error = errno;
-    free(names);
-    base_open_choice_clear(out);
-    errno = error;
-    return -1;
-}
 }
 
 int open_set_rule(const char *type, const char *value)
@@ -737,19 +714,21 @@ int open_request_publish(const char *with, const char *target)
     return ok ? 0 : -1;
 }
 
+struct rule_list { char (*types)[OPEN_TYPE], (*values)[OPEN_NAME]; int count, max; };
+
+static void collect_rule(const char *key, const char *value, void *arg)
+{
+    struct rule_list *r = arg;
+    if (r->count >= r->max) return;
+    base_copy_z(r->types[r->count], OPEN_TYPE, key);
+    base_copy_z(r->values[r->count++], OPEN_NAME, value);
+}
+
 int open_rules(char types[][OPEN_TYPE], char values[][OPEN_NAME], int max)
 {
     base_window_owner_invalidate();
-    FILE *in = fopen(OPEN_RULES, "re");
-    char line[256], *eq;
-    int n = 0;
-    while (in && n < max && fgets(line, sizeof line, in)) {
-        if (!parse_rule_line(line, &eq) || !line[0]) continue;
-        snprintf(types[n], OPEN_TYPE, "%.127s", line);
-        snprintf(values[n], OPEN_NAME, "%.63s", eq);
-        n++;
-    }
-    if (in) fclose(in);
-    return n;
+    struct rule_list r = { types, values, 0, max };
+    conf_kv_read(OPEN_RULES, collect_rule, &r);
+    return r.count;
 }
 #endif /* CONFIG_GIO */

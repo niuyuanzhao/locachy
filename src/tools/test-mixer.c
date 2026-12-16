@@ -592,15 +592,15 @@ static void reset_ui_state(void)
     mon_node_id = mic_test_id = 0;
     mic_test_until_ms = last_tick_ms = 0;
     drag_row = -1;
-    quit_asked = 0;
-    notice[0] = '\0';
-    notice_role = THEME_ACCENT_TEXT;
+    notice = (struct ui_notice){0};
+    pw_pfd = (struct pollfd){0};
     mixer_app = (struct ui_app){
         .bar_title = _("mixer"), .tab_count = NTABS, .tab_label = tab_label_cb,
         .header_rows = 2, .draw_header = draw_header_cb, .draw_row = draw_row_cb,
         .wheel_moves_sel = 1, .focus = UI_FOCUS_LIST, .timeout_ms = -1,
-        .on_tick = mixer_on_tick, .on_wake = mixer_on_wake, .on_input = mixer_on_input,
-        .on_event = mixer_on_event, .on_help = help_cb, .on_quit = mixer_quit,
+        .on_tick = mixer_on_tick, .on_input = mixer_on_input,
+        .on_event = mixer_on_event, .on_quit = mixer_quit, .on_sync = sync_app,
+        .help = { _("Mixer keys"), mixer_keys }, .notice_buf = &notice,
     };
 }
 
@@ -614,7 +614,6 @@ static void test_part2_hermetic_ui(void)
     reset_ui_state();
 
     CHECK(audio_connect(&au) == 0);
-    sync_app(&mixer_app);
     ui_app_draw(&mixer_app);
 
     /* 1. Idle zero wakeups */
@@ -794,7 +793,6 @@ static void test_part2_hermetic_ui(void)
     };
     base_copy_z(late->name, sizeof late->name, "browser-stream");
     base_copy_z(late->label, sizeof late->label, "Browser Audio");
-    sync_app(&mixer_app);
     ui_app_draw(&mixer_app);
     CHECK(audio_resolve_stream_target(&au, audio_find_node(&au, 302), NULL, 0) == audio_find_node(&au, 102));
     CHECK(shown_row_contains(r1, "Browser Audio") && shown_row_contains(r1, "\xe2\x86\x92 USB Headphones"));
@@ -826,6 +824,7 @@ static void test_part2_hermetic_ui(void)
 
     /* 10. Key contract: q and Esc never quit; Ctrl+Q quits and stops test/monitor */
     CHECK(ui_app_step(&mixer_app, '1', 0) == UI_APP_REDRAW);
+    ui_app_draw(&mixer_app);
     CHECK(ui_app_step(&mixer_app, 'q', 0) == UI_APP_CONT);
     CHECK(ui_app_step(&mixer_app, 27, 0) == UI_APP_CONT);
 
@@ -852,7 +851,6 @@ static void test_part2_hermetic_ui(void)
     reset_ui_state();
     fake_connect_fail = 1;
     CHECK(audio_connect(&au) < 0);
-    sync_app(&mixer_app);
     ui_app_draw(&mixer_app);
     CHECK(!au.connected && mixer_app.nextra_fds == 0 && mixer_app.timeout_ms == -1);
     CHECK(shown_row_contains(mixer_app.layout.header.row, "Audio service unavailable"));

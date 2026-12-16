@@ -7,7 +7,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -34,32 +33,25 @@ int extdisplay_discovery_start_ex(struct extdisplay_discovery *d, int netns, int
     snprintf(index, sizeof index, "%d", ifindex);
     snprintf(parent, sizeof parent, "%ld", (long)owner);
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0) return -1;
-    pid_t child = fork();
-    if (child == 0) {
-        const struct base_child_sandbox sandbox = { .netns_fd = netns,
-            .flags = BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NETNS };
-        const struct base_fd_map map = { pair[1], 3 };
-        if (base_child_apply_sandbox(&sandbox, owner) < 0 || base_child_prepare_fds(&map, 1, 3) < 0) _exit(78);
-        char *args[12];
-        int n = 0;
-        args[n++] = EXTDISPLAY_DISCOVERY_PATH;
-        if (host_id && *host_id) {
-            args[n++] = "--host-id";
-            args[n++] = (char *)host_id;
-        }
-        if (paired_only) {
-            args[n++] = "--paired-only";
-        }
-        args[n++] = "--status-fd";
-        args[n++] = "3";
-        args[n++] = index;
-        args[n++] = (char *)name;
-        args[n++] = ip;
-        args[n++] = parent;
-        args[n] = NULL;
-        char *const env[] = { "PATH=/usr/bin", "LC_ALL=C", NULL };
-        execve(args[0], args, env);
-        _exit(78);
+    char *args[12];
+    size_t n = 0;
+    args[n++] = EXTDISPLAY_DISCOVERY_PATH;
+    if (host_id && *host_id) { args[n++] = "--host-id"; args[n++] = (char *)host_id; }
+    if (paired_only) args[n++] = "--paired-only";
+    char *tail[] = { "--status-fd", "3", index, (char *)name, ip, parent, NULL };
+    memcpy(args + n, tail, sizeof tail);
+    char *const env[] = { "PATH=/usr/bin", "LC_ALL=C", NULL };
+    const struct base_fd_map map = { pair[1], 3 };
+    const struct base_child_sandbox sandbox = { .netns_fd = netns,
+        .flags = BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NETNS };
+    const struct base_child_spec spec = { .path = EXTDISPLAY_DISCOVERY_PATH, .argv = args, .envp = env, .map = &map, .nmaps = 1,
+        .sandbox = &sandbox, .flags = BASE_CHILD_CLOSE_FDS };
+    struct base_child process;
+    pid_t child = base_child_start(&process, &spec) == 0 ? process.pid : -1;
+    /* The responder status socket owns the lifetime after start. */
+    if (child > 0) {
+        struct pollfd fds[BASE_CHILD_POLL_MAX];
+        for (size_t i = base_child_pollfds(&process, fds, NULL); i > 0;) close(fds[--i].fd);
     }
     close(pair[1]);
     if (child < 0) {
@@ -97,15 +89,10 @@ void extdisplay_discovery_stop(struct extdisplay_discovery *d)
         /* A bounded stop message wakes Avahi before the namespace is removed. */
         (void)!send(d->status, "stop", 4, MSG_NOSIGNAL | MSG_DONTWAIT);
         shutdown(d->status, SHUT_WR);
-        struct pollfd p = { d->status, POLLIN, 0 };
-        for (int i = 0; i < 10; i++) {
-            char discard[32];
-            if (poll(&p, 1, 50) > 0 && recv(d->status, discard, sizeof discard, MSG_DONTWAIT) <= 0) break;
-        }
-        close(d->status);
     }
-    if (d->pid > 0 && base_child_wait(d->pid, 1, 0, NULL) < 0 && errno == ETIMEDOUT)
+    if (d->pid > 0 && base_child_wait(d->pid, 500, 0, NULL) < 0 && errno == ETIMEDOUT)
         (void)base_child_wait(d->pid, 0, 0, NULL);
+    if (d->status >= 0) close(d->status);
     d->pid = -1;
     d->status = -1;
 }

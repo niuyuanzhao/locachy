@@ -2,13 +2,15 @@
 """Supervise rclone mounts; expose only status, refresh and unmount to files.
 
 The private RC sockets belong to rclone, not to applications. All backend and
-credential handling remains rclone's. The host control socket accepts root only.
+credential handling remains rclone's. Host control is limited to root and the drives' user.
 """
 import ctypes
-import fcntl
+from contextlib import suppress
+from functools import partial
 import hashlib
 import http.client
 import json
+from operator import attrgetter
 import os
 from pathlib import Path
 import pwd
@@ -33,7 +35,7 @@ FUSERMOUNT = "/usr/bin/fusermount3"
 RUNTIME = Path("/run/locachy/cloud")
 CONTROL = RUNTIME / "control.sock"
 STATUS = RUNTIME / "status"
-NETNS_NAME = "locachy-net"
+NETNS_NAME = locachy_sys.DEFAULT_NETNS
 NETNS = f"/run/netns/{NETNS_NAME}"
 RESOLVER = f"/etc/netns/{NETNS_NAME}/resolv.conf"
 FUSE_CONF = Path("/etc/fuse.conf")
@@ -41,14 +43,8 @@ LIMIT = 16384
 REFRESH_TIMEOUT = 30
 SHUTDOWN_WAIT = 60  # for open files and pending uploads before stopping anyway
 IN_MODIFY = 0x2
-IN_CLOSE_WRITE = 0x8
-IN_MOVED_FROM = 0x40
-IN_MOVED_TO = 0x80
-IN_CREATE = 0x100
-IN_DELETE = 0x200
-IN_DELETE_SELF = 0x400
-IN_MOVE_SELF = 0x800
-CONFIG_WATCH_MASK = IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
+# inotify.h: IN_CLOSE_WRITE, IN_MOVED_FROM/TO, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF.
+CONFIG_WATCH_MASK = 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
 
 
 class CloudError(Exception):
@@ -59,8 +55,10 @@ class CloudBusy(CloudError):
     """Refused without changing state: open files or uploads keep the mount."""
 
 
-def run(args, **kwargs):
-    return subprocess.run(args, check=True, timeout=30, **kwargs)
+RC_ERRORS = (OSError, ValueError, http.client.HTTPException, CloudError)
+OP_ERRORS = RC_ERRORS + (subprocess.SubprocessError,)
+run = partial(subprocess.run, check=True, timeout=30)
+packet = partial(locachy_config.json_bytes, indent=None, sort_keys=False, newline=False)
 
 
 def identity():
@@ -72,7 +70,7 @@ def user_command(user, args):
     return ["env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin", "LANG=C.UTF-8",
             f"HOME={user.pw_dir}", f"USER={user.pw_name}", f"LOGNAME={user.pw_name}",
             f"XDG_CONFIG_HOME={user.pw_dir}/.config", f"XDG_CACHE_HOME={user.pw_dir}/.cache",
-            "setpriv", "--reuid=1000", f"--regid={user.pw_gid}", "--clear-groups", "--", *args]
+            "setpriv", f"--reuid={user.pw_uid}", f"--regid={user.pw_gid}", "--clear-groups", "--", *args]
 
 
 def safe_name(name):
@@ -81,11 +79,7 @@ def safe_name(name):
 
 
 def mounts():
-    try:
-        return {e["mountpoint"]: (e["fstype"], e["source"])
-                for e in locachy_storage.mountinfo_entries("/proc/self/mountinfo")}
-    except locachy_storage.StorageError as exc:
-        raise OSError(str(exc)) from exc
+    return {e["mountpoint"]: (e["fstype"], e["source"]) for e in locachy_sys.mountinfo_entries()}
 
 
 def ensure_fuse_conf(path=None):
@@ -102,7 +96,7 @@ def ensure_fuse_conf(path=None):
 
 def make_directory(path, uid, gid, mode):
     path.mkdir(mode=mode, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = locachy_sys.open_dir_nofollow(path.absolute(), search_ancestors=True)
     try:
         os.fchown(fd, uid, gid)
         os.fchmod(fd, mode)
@@ -113,8 +107,8 @@ def make_directory(path, uid, gid, mode):
 def network_command(args):
     if not Path(NETNS).exists() or not Path(RESOLVER).is_file() or Path(RESOLVER).is_symlink():
         raise CloudError("network namespace or resolver is not ready")
-    # Only / becomes a slave: the separately shared Drives mount stays shared.
-    # Resolver binds stay private, while new mounts under Drives reach the host.
+    # Unlike ip netns exec, make only / a slave: Drives stays shared with the host
+    # while the resolver bind stays private.
     return ["unshare", "--mount", "--propagation", "unchanged", "--", "sh", "-eu", "-c",
             'mount --make-slave /; mount --bind "$1" /etc/resolv.conf; shift; '
             'net=$1; shift; exec nsenter --net="$net" -- "$@"', "rclone-network", RESOLVER, NETNS, *args]
@@ -130,7 +124,7 @@ def mount_command(user, remote, point, rc_socket, config):
 
 
 def rc(path, operation, params=None):
-    payload = json.dumps(params or {}).encode("utf-8")
+    payload = packet(params or {})
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(2)
         sock.connect(str(path))
@@ -184,10 +178,7 @@ REASONS = {
 def refresh_params(directory):
     # The mount's root has no "dir": rclone 1.75 answers dir="" with
     # "file does not exist". One directory, never recursive, in the background.
-    params = {"recursive": "false", "_async": True}
-    if directory:
-        params["dir"] = directory
-    return params
+    return {"recursive": "false", "_async": True, **({"dir": directory} if directory else {})}
 
 
 def refresh_output(output, directory):
@@ -207,13 +198,14 @@ def pending_writes(stats):
 
 def public_row(remote):
     return {"name": remote.name, "path": str(remote.point), "state": remote.state,
-            "reason": remote.reason, "last_success": remote.last_success}
+            "last_success": remote.last_success, "reason": remote.reason}
 
 
 class Remote:
     def __init__(self, name, point, directory):
         self.name, self.point, self.directory = name, point, directory
         self.rc_socket = directory / "rc" / "rc.sock"
+        self.mount_id = ("fuse.rclone", name + ":")
         self.process = None
         self.state, self.reason = "mounting", ""
         self.last_success, self.retry_at, self.started_at = 0, 0, 0
@@ -238,10 +230,9 @@ class Service:
         self._wakeup_r = None
         self._wakeup_w = None
         self._prev_wakeup = None
-        self._libc = None
         self.inotify_fd = None
-        self._config_wd = None
-        self._config_watch_path = None
+        self._libc = None
+        self._config_watch = None
         self._log_wds = {}
         self.discover_needed = True
         self.discover_retry_at = 0
@@ -250,51 +241,37 @@ class Service:
         self.config_changed = None
         self.config_sig = None
 
-    @property
-    def stopping(self):
-        return self._stopping
+    # Assignment from either the signal handler or another thread must wake select().
+    stopping = property(attrgetter("_stopping"))
 
     @stopping.setter
     def stopping(self, value):
         self._stopping = bool(value)
         if self._stopping and self._wakeup_w is not None:
-            try:
+            with suppress(OSError):
                 os.write(self._wakeup_w, b"\x00")
-            except OSError:
-                pass
 
-    def _drain_fd(self, fd):
-        # Unexpected errors are raised, not hidden (locachy_network.drain_fd).
-        locachy_network.drain_fd(fd)
-
-    def _config_signature(self):
-        try:
-            st = self.config.stat()
-            return (st.st_mtime_ns, st.st_size, st.st_ino)
-        except OSError:
-            return None
+    _drain_fd = staticmethod(locachy_network.drain_fd)
 
     def _update_config_watch(self):
         if self.inotify_fd is None or self._libc is None:
             return
-        # Watch the config directory when present, otherwise its nearest existing
-        # ancestor so creating ~/.config/rclone wakes the loop without polling.
-        target = self.config.parent
-        while not target.is_dir() and target != target.parent:
-            target = target.parent
-        if target == self._config_watch_path and self._config_wd is not None:
-            return
-        if self._config_wd is not None:
-            self._libc.inotify_rm_watch(self.inotify_fd, self._config_wd)
-            self._config_wd = self._config_watch_path = None
+        # Watch the nearest existing parent, then move the watch as directories appear.
+        target = next((path for path in self.config.parents if path.is_dir()), self.config.anchor)
+        if self._config_watch is not None:
+            path, wd = self._config_watch
+            if path == target:
+                return
+            self._libc.inotify_rm_watch(self.inotify_fd, wd)
+            self._config_watch = None
         wd = self._libc.inotify_add_watch(self.inotify_fd, os.fsencode(target), CONFIG_WATCH_MASK)
         if wd >= 0:
-            self._config_wd, self._config_watch_path = wd, target
+            self._config_watch = target, wd
 
     def write_status(self):
-        rows = [public_row(r) for r in sorted(self.remotes.values(), key=lambda r: r.name)]
-        text = "".join("\t".join(str(row[k]) for k in ("name", "path", "state", "last_success", "reason")) + "\n"
-                       for row in rows)
+        # public_row's insertion order is the on-disk column order.
+        text = "".join("\t".join(map(str, public_row(self.remotes[name]).values())) + "\n"
+                       for name in sorted(self.remotes))
         locachy_config.atomic_write_bytes(STATUS, text.encode("utf-8"), 0o644, dir_fsync=False)
 
     def notify(self, remote):
@@ -302,16 +279,15 @@ class Service:
                  "--object-path", "/org/freedesktop/Notifications", "--method"]
         if remote.state == "ready":
             if remote.notification_id:
-                try:
+                with suppress(OSError, subprocess.SubprocessError):
                     subprocess.run([*gdbus, "org.freedesktop.Notifications.CloseNotification",
                                     str(remote.notification_id)], capture_output=True, timeout=2)
-                except (OSError, subprocess.SubprocessError):
-                    pass
             remote.notified, remote.notification_id = "", 0
             return
         if remote.reason not in REASONS or remote.notified == remote.reason:
             return
-        try:
+        # Keep the state visible even without a display bus; retry later.
+        with suppress(OSError, subprocess.SubprocessError):
             result = subprocess.run(
                 [*gdbus, "org.freedesktop.Notifications.Notify", "Cloud drives", str(remote.notification_id), "",
                  f"Cloud drive: {remote.name}", REASONS[remote.reason], "[]", "{}", "10000"],
@@ -320,51 +296,12 @@ class Service:
                 match = re.fullmatch(r"\(uint32 (\d+),\)\s*", result.stdout)
                 remote.notification_id = int(match[1]) if match else 0
                 remote.notified = remote.reason
-        except (OSError, subprocess.SubprocessError):
-            pass  # Keep the state visible; retry after the display's bus appears.
 
     def failed(self, remote, error):
         remote.state, remote.reason = "failed", error_kind(str(error))
         self.notify(remote)
         self.write_status()
-
-    def setup(self):
-        make_directory(RUNTIME, 0, 0, 0o755)
-        lockfd = os.open(RUNTIME / "service.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        self.lock = os.fdopen(lockfd, "w")
-        fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            locachy_storage.ensure_drives_top(top=self.drives)
-        except (OSError, locachy_storage.StorageError) as exc:
-            raise CloudError(f"cannot prepare Drives mount: {exc}") from exc
-        ensure_fuse_conf()
-        CONTROL.unlink(missing_ok=True)
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        self.server.bind(str(CONTROL))
-        os.chown(CONTROL, 0, self.user.pw_gid)
-        os.chmod(CONTROL, 0o660)
-        self.server.listen(8)
-        self.server.setblocking(False)
-        self.selector.register(self.server, selectors.EVENT_READ, "server")
-        self._wakeup_r, self._wakeup_w = os.pipe()
-        os.set_blocking(self._wakeup_r, False)
-        os.set_blocking(self._wakeup_w, False)
-        self.selector.register(self._wakeup_r, selectors.EVENT_READ, "wakeup")
-        if threading.current_thread() is threading.main_thread():
-            try:
-                self._prev_wakeup = signal.set_wakeup_fd(self._wakeup_w, warn_on_full_buffer=False)
-            except ValueError:
-                self._prev_wakeup = None
-        try:
-            libc = ctypes.CDLL(None, use_errno=True)
-            fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-        except (OSError, AttributeError):
-            fd = -1
-        if fd >= 0:
-            self._libc, self.inotify_fd = libc, fd
-            self.selector.register(fd, selectors.EVENT_READ, "inotify")
-            self._update_config_watch()
-        self.write_status()
+        return remote.reason
 
     def discover(self):
         if not self.config.exists():
@@ -389,8 +326,7 @@ class Service:
         if remote.paused or time.monotonic() < remote.retry_at:
             return
         try:
-            mounted = mounts().get(str(remote.point))
-            if mounted:
+            if str(remote.point) in mounts():
                 raise CloudError("the mount directory is already in use")
             if remote.point.is_symlink() or (remote.point.exists() and any(remote.point.iterdir())):
                 raise CloudError("the mount directory is not empty or is a symbolic link")
@@ -409,7 +345,7 @@ class Service:
             os.fchmod(fd, 0o600)
             remote.log = os.fdopen(fd, "a+b", buffering=0)
             remote.log_offset, remote.log_tail = os.fstat(fd).st_size, b""
-            if self.inotify_fd is not None and self._libc is not None and remote.name not in self._log_wds:
+            if self.inotify_fd is not None and remote.name not in self._log_wds:
                 wd = self._libc.inotify_add_watch(self.inotify_fd, os.fsencode(remote.directory), IN_MODIFY)
                 if wd >= 0:
                     self._log_wds[remote.name] = wd
@@ -420,7 +356,7 @@ class Service:
             remote.started_at = time.monotonic()
             remote.state, remote.reason = "mounting", ""
             self.write_status()
-        except (OSError, ValueError, CloudError, subprocess.SubprocessError) as e:
+        except OP_ERRORS as e:
             remote.retry_at = time.monotonic() + 30
             self.failed(remote, e)
 
@@ -442,40 +378,41 @@ class Service:
                 # Only the category leaves this process, never the message.
                 self.failed(remote, str(entry.get("msg", "")))
 
-    def clear_dead_mount(self, remote):
-        row = mounts().get(str(remote.point))
-        if not row:
-            return
-        if not remote.mounted_once or row != ("fuse.rclone", remote.name + ":"):
-            raise CloudError("the mount directory belongs to another filesystem")
-        # Ordinary unmount only: the kernel refuses while files are open.
-        if subprocess.run([FUSERMOUNT, "-u", str(remote.point)], capture_output=True, timeout=30).returncode:
-            raise CloudBusy("cloud drive files are open")
-
-    def stop(self, remote):
+    def stop(self, remote, *, exited_at=None):
+        if exited_at is not None:
+            remote.process, remote.retry_at = None, exited_at + 30
         process = remote.process
         try:
             if process and process.poll() is None and pending_writes(rc(remote.rc_socket, "vfs/stats")):
                 raise CloudBusy("pending uploads; the mount remains active")
-            self.clear_dead_mount(remote)
+            if row := mounts().get(str(remote.point)):
+                if not remote.mounted_once or row != remote.mount_id:
+                    raise CloudError("the mount directory belongs to another filesystem")
+                # Only an ordinary unmount; never discard open files or dirty cache.
+                if subprocess.run([FUSERMOUNT, "-u", str(remote.point)], capture_output=True, timeout=30).returncode:
+                    raise CloudBusy("cloud drive files are open")
             if process:
                 if process.poll() is None:
                     process.terminate()
                 process.wait(timeout=10)
         except CloudBusy:
-            raise
-        except (OSError, CloudError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as e:
-            self.failed(remote, e)
-            raise CloudError("cloud drive is unavailable; pending cache is kept") from e
+            if exited_at is None:
+                raise
+        except OP_ERRORS as e:
+            if exited_at is None:
+                self.failed(remote, e)
+                raise CloudError("cloud drive is unavailable; pending cache is kept") from e
         remote.process = None
         if remote.log:
             remote.log.close()
             remote.log = None
+        if exited_at is not None:
+            if remote.state != "failed":
+                self.failed(remote, "rclone mount stopped")
+            return
         if remote.created_point:
-            try:
+            with suppress(OSError):  # Never remove a new local entry after unmount.
                 remote.point.rmdir()
-            except OSError:
-                pass  # A new local entry after unmount is never removed recursively.
         remote.state, remote.reason = "unmounted", ""
         self.write_status()
 
@@ -486,16 +423,15 @@ class Service:
         for remote in self.remotes.values():
             root = str(remote.point)
             if path == root or path.startswith(root + "/"):
-                rel = os.path.relpath(path, root)
-                return remote, "" if rel == "." else rel
+                return remote, path[len(root) + 1:]
         raise CloudError("this directory is not a managed cloud drive")
 
-    def reply(self, client, data):
-        try:
-            client.send(json.dumps(data).encode())
-        except OSError:
-            pass
-        client.close()
+    def reply(self, client, state, *, ok=False, reason=None):
+        data = {"ok": ok, "state": state}
+        if not ok:
+            data["reason"] = REASONS[state] if reason is None else reason
+        with client, suppress(OSError):
+            client.send(packet(data))
 
     def request(self):
         client, _ = self.server.accept()
@@ -515,8 +451,8 @@ class Service:
             if operation == "refresh":
                 if remote.job:
                     raise CloudError("this cloud drive is already refreshing")
-                if not remote.process or remote.process.poll() is not None \
-                        or mounts().get(str(remote.point)) != ("fuse.rclone", remote.name + ":"):
+                if (not remote.process or remote.process.poll() is not None
+                        or mounts().get(str(remote.point)) != remote.mount_id):
                     raise CloudError("cloud drive is not mounted")
                 remote.mounted_once = True
                 data = rc(remote.rc_socket, "vfs/refresh", refresh_params(directory))
@@ -530,23 +466,24 @@ class Service:
             if operation == "unmount" and not directory:
                 self.stop(remote)
                 remote.paused = True
-                self.reply(client, {"ok": True, "state": "unmounted"})
+                self.reply(client, "unmounted", ok=True)
                 return
             raise CloudError("unsupported cloud drive operation")
         except CloudBusy:
-            self.reply(client, {"ok": False, "state": "busy", "reason": REASONS["busy"]})
-        except (OSError, ValueError, CloudError, http.client.HTTPException, subprocess.SubprocessError) as e:
-            self.reply(client, {"ok": False, "state": error_kind(str(e)),
-                                "reason": REASONS[error_kind(str(e))]})
+            self.reply(client, "busy")
+        except OP_ERRORS as e:
+            state = error_kind(str(e))
+            self.reply(client, state)
 
     def tick(self):
         now = time.monotonic()
-        sig = self._config_signature()
-        changed = sig[0] if sig is not None else 0
-        need_discover = (self.discover_needed or sig != self.config_sig or changed != self.config_changed
-                         or (self.discover_retry_at and now >= self.discover_retry_at)
-                         or (self.inotify_fd is None and now >= self.next_discovery))
-        if need_discover:
+        sig = None
+        with suppress(OSError):
+            st = self.config.stat()
+            sig = st.st_mtime_ns, st.st_size, st.st_ino
+        if (self.discover_needed or sig != self.config_sig
+                or self.discover_retry_at and now >= self.discover_retry_at
+                or self.inotify_fd is None and now >= self.next_discovery):
             self.discover_needed, self.next_discovery = False, now + 3
             try:
                 wanted = set(self.discover())
@@ -557,45 +494,33 @@ class Service:
                         self.remotes[name] = Remote(name, self.drives / name, RUNTIME / tag)
                 for name, remote in list(self.remotes.items()):
                     if name not in wanted:
-                        try:
+                        with suppress(CloudError):
                             self.stop(remote)
                             wd = self._log_wds.pop(name, None)
-                            if wd is not None and self.inotify_fd is not None and self._libc is not None:
+                            if wd is not None and self.inotify_fd is not None:
                                 self._libc.inotify_rm_watch(self.inotify_fd, wd)
                             del self.remotes[name]
-                        except CloudError:
-                            pass
-            except (OSError, ValueError, CloudError, subprocess.SubprocessError):
+            except OP_ERRORS:
                 self.discover_retry_at = now + 10
                 print("rclone-client: cannot list remotes; keeping existing mounts", file=sys.stderr, flush=True)
+            changed = sig[0] if sig is not None else 0
             if changed != self.config_changed:
                 # After "rclone config reconnect", restart only mounts it can help,
                 # and only when idle: stop() refuses open files and pending uploads.
                 self.config_changed = changed
                 for remote in self.remotes.values():
                     if remote.reason == "authentication" and remote.process:
-                        try:
+                        with suppress(CloudError):
                             self.stop(remote)
                             remote.retry_at = 0
-                        except CloudError:
-                            pass
         for remote in self.remotes.values():
             self.read_log(remote)
             if remote.process and remote.process.poll() is not None:
-                remote.process, remote.retry_at = None, now + 30
-                if remote.log:
-                    remote.log.close()
-                    remote.log = None
-                try:
-                    self.clear_dead_mount(remote)
-                except (OSError, CloudError, subprocess.SubprocessError):
-                    pass  # A busy or foreign mount is never forcibly detached.
-                if remote.state != "failed":
-                    self.failed(remote, "rclone mount stopped")
+                self.stop(remote, exited_at=now)
             if not remote.process:
                 self.start(remote)
             elif remote.state == "mounting":
-                if mounts().get(str(remote.point)) == ("fuse.rclone", remote.name + ":"):
+                if mounts().get(str(remote.point)) == remote.mount_id:
                     remote.mounted_once, remote.state = True, "ready"
                     self.notify(remote)
                     self.write_status()
@@ -605,55 +530,77 @@ class Service:
                 self.notify(remote)
         if now >= self.next_jobs:
             self.next_jobs = now + 0.2
-            for remote in self.remotes.values():
-                if not remote.job:
-                    continue
+            for remote in (r for r in self.remotes.values() if r.job):
                 jobid, directory, client, deadline = remote.job
                 try:
                     job = rc(remote.rc_socket, "job/status", {"jobid": jobid})
                     if not job.get("finished"):
                         if time.monotonic() < deadline:
                             continue
-                        try:
+                        with suppress(*RC_ERRORS):
                             rc(remote.rc_socket, "job/stop", {"jobid": jobid})
-                        except (OSError, ValueError, CloudError, http.client.HTTPException):
-                            pass
                         raise CloudError("context deadline exceeded")
                     if not job.get("success") or job.get("error"):
                         raise CloudError(str(job.get("error") or "refresh failed"))
                     refresh_output(job.get("output", {}), directory)
                     remote.state, remote.reason, remote.last_success = "ready", "", int(time.time())
                     self.notify(remote)
-                    self.reply(client, {"ok": True, "state": "ready"})
-                except (OSError, ValueError, CloudError, http.client.HTTPException) as e:
-                    self.failed(remote, e)
-                    self.reply(client, {"ok": False, "state": remote.reason, "reason": REASONS[remote.reason]})
+                except RC_ERRORS as e:
+                    self.reply(client, self.failed(remote, e))
+                else:
+                    self.reply(client, "ready", ok=True)
+                    self.write_status()
                 remote.job = None
-                self.write_status()
 
     def serve(self):
-        self.setup()
+        make_directory(RUNTIME, 0, 0, 0o755)
+        self.lock = locachy_sys.flock_at(None, RUNTIME / "service.lock", locachy_sys.LockSpec(),
+                                         deadline=time.monotonic())
+        try:
+            locachy_storage.ensure_drives_top(top=self.drives)
+        except (OSError, locachy_storage.StorageError) as exc:
+            raise CloudError(f"cannot prepare Drives mount: {exc}") from exc
+        ensure_fuse_conf()
+        CONTROL.unlink(missing_ok=True)
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.server.bind(str(CONTROL))
+        os.chown(CONTROL, 0, self.user.pw_gid)
+        os.chmod(CONTROL, 0o660)
+        self.server.listen(8)
+        self.server.setblocking(False)
+        self.selector.register(self.server, selectors.EVENT_READ, "server")
+        self._wakeup_r, self._wakeup_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.selector.register(self._wakeup_r, selectors.EVENT_READ, "wakeup")
+        if threading.current_thread() is threading.main_thread():
+            with suppress(ValueError):
+                self._prev_wakeup = signal.set_wakeup_fd(self._wakeup_w, warn_on_full_buffer=False)
+        self.inotify_fd = locachy_sys.inotify_open((), CONFIG_WATCH_MASK)
+        if self.inotify_fd is not None:
+            self._libc = ctypes.CDLL(None, use_errno=True)
+            self.selector.register(self.inotify_fd, selectors.EVENT_READ, "inotify")
+            self._update_config_watch()
+        self.write_status()
         try:
             while not self.stopping:
                 self.tick()
                 if self.stopping:
                     break
-                if self.discover_needed:
-                    timeout = 0.0
-                else:
-                    now = time.monotonic()
-                    deadlines = ([self.discover_retry_at] if self.discover_retry_at else []) + (
-                        [self.next_discovery] if self.inotify_fd is None else [])
-                    for remote in self.remotes.values():
-                        if remote.job:
-                            deadlines.append(self.next_jobs)
-                        if remote.process and remote.state == "mounting":
-                            deadlines.append(now + 0.2)
-                        elif not remote.process and not remote.paused and remote.retry_at:
-                            deadlines.append(remote.retry_at)
-                        if remote.state == "failed" and remote.reason in REASONS and remote.notified != remote.reason:
-                            deadlines.append(now + 10.0)
-                    timeout = None if not deadlines else max(0.0, min(deadlines) - now)
+                now = time.monotonic()
+                deadlines = [now] if self.discover_needed else []
+                if self.discover_retry_at:
+                    deadlines.append(self.discover_retry_at)
+                if self.inotify_fd is None:
+                    deadlines.append(self.next_discovery)
+                for remote in self.remotes.values():
+                    if remote.job:
+                        deadlines.append(self.next_jobs)
+                    if remote.process and remote.state == "mounting":
+                        deadlines.append(now + 0.2)
+                    elif not remote.process and not remote.paused and remote.retry_at:
+                        deadlines.append(remote.retry_at)
+                    if remote.state == "failed" and remote.reason in REASONS and remote.notified != remote.reason:
+                        deadlines.append(now + 10.0)
+                timeout = max(0.0, min(deadlines) - now) if deadlines else None
                 for key, _ in self.selector.select(timeout):
                     if key.data == "server":
                         self.request()
@@ -661,13 +608,11 @@ class Service:
                         self._drain_fd(self._wakeup_r)
                     elif key.data == "inotify" and self.inotify_fd is not None:
                         self._drain_fd(self.inotify_fd)
-                        self._update_config_watch()
-                        if self._config_signature() != self.config_sig:
-                            self.discover_needed = True
+                        self._update_config_watch()  # tick checks the config signature before rediscovery.
         finally:
             for remote in self.remotes.values():
                 if remote.job:
-                    self.reply(remote.job[2], {"ok": False, "state": "attention", "reason": "Cloud drives are stopping."})
+                    self.reply(remote.job[2], "attention", reason="Cloud drives are stopping.")
                 deadline = time.monotonic() + SHUTDOWN_WAIT
                 while True:
                     try:
@@ -690,39 +635,35 @@ class Service:
             self.write_status()
             CONTROL.unlink(missing_ok=True)
             if self._prev_wakeup is not None:
-                try:
+                with suppress(ValueError):
                     signal.set_wakeup_fd(self._prev_wakeup)
-                except ValueError:
-                    pass
                 self._prev_wakeup = None
             for fd in (self.inotify_fd, self._wakeup_r, self._wakeup_w):
                 if fd is not None:
-                    try:
+                    with suppress(KeyError, ValueError):
                         self.selector.unregister(fd)
-                    except (KeyError, ValueError):
-                        pass
-                    try:
+                    with suppress(OSError):
                         os.close(fd)
-                    except OSError:
-                        pass
             self.inotify_fd = self._wakeup_r = self._wakeup_w = None
             self.selector.close()
+            self.server.close()
+            self.lock.close()
 
 
 def client(operation, path):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
         conn.settimeout(REFRESH_TIMEOUT + 5)
         conn.connect(str(CONTROL))
-        conn.send(json.dumps({"op": operation, "path": path}).encode())
+        conn.send(packet({"op": operation, "path": path}))
         raw = conn.recv(LIMIT + 1)
         if len(raw) > LIMIT:
             raise CloudError("cloud response too large")
         result = json.loads(raw)
-    if result.get("ok"):
-        print("Cloud drive refreshed." if operation == "refresh" else "Cloud drive unmounted.")
-        return 0
-    print(result.get("reason", "Cloud drive operation failed."))
-    return 1
+    if not result.get("ok"):
+        print(result.get("reason", "Cloud drive operation failed."))
+        return 1
+    print("Cloud drive refreshed." if operation == "refresh" else "Cloud drive unmounted.")
+    return 0
 
 
 def main():
@@ -744,8 +685,8 @@ def main():
     if args:
         raise CloudError("usage: rclone-client [--config | --reconnect REMOTE | --refresh PATH | --unmount PATH]")
     service = Service()
-    signal.signal(signal.SIGTERM, lambda *_: setattr(service, "stopping", True))
-    signal.signal(signal.SIGINT, lambda *_: setattr(service, "stopping", True))
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: setattr(service, "stopping", True))
     signal.signal(signal.SIGCHLD, lambda *_: None)
     signal.signal(signal.SIGHUP, lambda *_: setattr(service, "discover_needed", True))
     service.serve()

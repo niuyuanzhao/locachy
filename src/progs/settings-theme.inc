@@ -14,18 +14,16 @@ static const struct {
 };
 #define CUSTOM_ACCENT ((int)(sizeof accent_presets / sizeof *accent_presets) + 1)
 #define THEME_LABEL_CELLS 32
-static const char *accent_label_rgb(int ch, const struct theme_config *cfg, uint32_t def_rgb, uint32_t *rgb)
-{
-    if (rgb) *rgb = ch == 0 ? def_rgb : ch == CUSTOM_ACCENT ? cfg->accent : accent_presets[ch - 1].rgb;
-    return ch == 0 ? _("Scheme default") : ch == CUSTOM_ACCENT ? _("Custom") : _(accent_presets[ch - 1].name);
-}
-
 static int accent_choice(const struct theme_config *config)
 {
     if (!config->custom_accent) return 0;
-    for (int i = 1; i < CUSTOM_ACCENT; i++)
-        if (accent_presets[i - 1].rgb == config->accent) return i;
+    for (int i = 1; i < CUSTOM_ACCENT; i++) if (accent_presets[i - 1].rgb == config->accent) return i;
     return CUSTOM_ACCENT;
+}
+
+static const char *accent_label(int choice)
+{
+    return _(choice == 0 ? N_("Scheme default") : choice == CUSTOM_ACCENT ? N_("Custom") : accent_presets[choice - 1].name);
 }
 
 static void theme_swatch(int x, int row, uint32_t first, uint32_t second, uint32_t fg, uint32_t bg)
@@ -46,19 +44,15 @@ static int theme_apply(int notify_desktop)
 
 struct color_pick_ctx {
     int scheme;
-    struct theme_config config;
-    struct theme_palette schemes[2];
-    uint32_t default_accent;
+    uint32_t first[CUSTOM_ACCENT + 1], scheme_fg[2];
 };
 
 static const char *color_pick_label(int i, char *buf, size_t size, void *arg)
 {
     const struct color_pick_ctx *c = arg;
     if (c->scheme) return _(scheme_names[i]);
-    uint32_t rgb = 0;
-    const char *an = accent_label_rgb(i, &c->config, c->default_accent, &rgb);
-    if (i == CUSTOM_ACCENT) snprintf(buf, size, "%s (#RRGGBB)", an);
-    else snprintf(buf, size, "%s #%06X", an, (unsigned)rgb);
+    if (i == CUSTOM_ACCENT) snprintf(buf, size, "%s (#RRGGBB)", accent_label(i));
+    else snprintf(buf, size, "%s #%06X", accent_label(i), (unsigned)c->first[i]);
     return buf;
 }
 
@@ -68,36 +62,39 @@ static void color_pick_draw_row(int item, const char *label, int is_sel, int cur
     (void)current;
     const struct color_pick_ctx *c = arg;
     if (item < 0) return;
-    uint32_t bg = is_sel ? ACCENT : BG, fg = is_sel ? ON_ACCENT : FG, first = 0;
-    if (c->scheme) first = c->schemes[item].rgb[THEME_BG];
-    else accent_label_rgb(item, &c->config, c->default_accent, &first);
-    theme_swatch(2, area.row, first, c->scheme ? c->schemes[item].rgb[THEME_FG] : first, fg, bg);
+    uint32_t bg = is_sel ? ACCENT : BG, fg = is_sel ? ON_ACCENT : FG, first = c->first[item];
+    theme_swatch(2, area.row, first, c->scheme ? c->scheme_fg[item] : first, fg, bg);
     screen_text(7, area.row, label, fg, bg);
 }
 
 static void choose_colors(void)
 {
-    struct color_pick_ctx ctx = { .scheme = selected == SR_SCHEME, .config = theme_get()->config };
-    for (int i = 0; i < 2; i++) theme_resolve(&(struct theme_config){ .scheme = i }, &ctx.schemes[i]);
-    ctx.default_accent = ctx.schemes[ctx.config.scheme].config.accent;
+    struct theme_config config = theme_get()->config;
+    struct color_pick_ctx ctx = { .scheme = selected == SR_SCHEME };
+    for (int i = 0; i < (ctx.scheme ? 2 : 1); i++) {
+        struct theme_palette preview;
+        theme_resolve(&(struct theme_config){ .scheme = ctx.scheme ? (enum theme_scheme)i : config.scheme }, &preview);
+        ctx.first[i] = preview.rgb[ctx.scheme ? THEME_BG : THEME_ACCENT];
+        ctx.scheme_fg[i] = preview.rgb[THEME_FG];
+    }
+    for (int i = 1; !ctx.scheme && i < CUSTOM_ACCENT; i++) ctx.first[i] = accent_presets[i - 1].rgb;
+    ctx.first[CUSTOM_ACCENT] = config.accent;
     struct ui_pick p = {
         .bar_title = ctx.scheme ? _("Color scheme") : _("Accent color"),
         /* TRANSLATORS: Up/Down, Enter and Esc are key names; keep them. */
         .title = _("Up/Down: choose   Enter: select   Esc: back"),
         .count = ctx.scheme ? 2 : CUSTOM_ACCENT + 1,
-        .initial = ctx.scheme ? (int)ctx.config.scheme : accent_choice(&ctx.config),
+        .initial = ctx.scheme ? (int)config.scheme : accent_choice(&config),
         .show_back = 1, .single_click = 1,
         .label = color_pick_label, .draw_row = color_pick_draw_row,
         .on_help = pick_wrap_help, .arg = &ctx,
     };
-    int sel = 0;
-    if (settings_run_pick(&p, &sel) != 1) return;
-    const char *key = ctx.scheme ? "color_scheme" : "accent_color", *val = NULL;
+    int sel, result = ui_pick_run(&p, &sel);
+    if (result == UI_FORM_QUIT) closing = 1;
+    if (result != 1) return;
     char rgb_text[64];
-    if (ctx.scheme || sel == 0) {
-        val = ctx.scheme ? scheme_values[sel] : "default";
-    } else {
-        uint32_t rgb = sel == CUSTOM_ACCENT ? ctx.config.accent : accent_presets[sel - 1].rgb;
+    if (!ctx.scheme && sel) {
+        uint32_t rgb = ctx.first[sel];
         snprintf(rgb_text, sizeof rgb_text, "#%06X", (unsigned)rgb);
         if (sel == CUSTOM_ACCENT) {
             if (!prompt(_("Custom accent (#RRGGBB): "), rgb_text, sizeof rgb_text)) return;
@@ -107,9 +104,9 @@ static void choose_colors(void)
             }
             snprintf(rgb_text, sizeof rgb_text, "#%06X", (unsigned)rgb);
         }
-        val = rgb_text;
     }
-    if (rc_save_notice(key, val) < 0) return;
+    if (rc_save_notice(ctx.scheme ? "color_scheme" : "accent_color",
+                       ctx.scheme ? scheme_values[sel] : sel ? rgb_text : "default") < 0) return;
     int changed = theme_reload();
     full_redraw = 1;
     int status = theme_apply(1);

@@ -37,31 +37,6 @@ static void usage(void)
                     "       locachy-config monitor panel [CONNECTOR]\n");
 }
 
-/* rc get: the asked names and, once rc_read has given them, their values
- * (the last one given wins: rc.conf's over the machine profile's, an
- * explicit NAME="" included). */
-struct wanted {
-    char **names;
-    char **values;
-    int count;
-    int oom;
-};
-
-static void take_value(const char *name, const char *value, void *arg)
-{
-    struct wanted *w = arg;
-    for (int i = 0; i < w->count; i++) {
-        if (strcmp(w->names[i], name) != 0) continue;
-        char *copy = strdup(value);
-        if (!copy) {
-            w->oom = 1;
-            return;
-        }
-        free(w->values[i]);
-        w->values[i] = copy;
-    }
-}
-
 /* NAME=VALUE for each asked name that is set (or that --default fills), in
  * the order asked. Exit 1 when the one name asked is not set; 2 on misuse. */
 static int get(int argc, char **argv)
@@ -72,38 +47,27 @@ static int get(int argc, char **argv)
         fallback = argv[1];
         first = 2;
     }
-    struct wanted w = { argv + first, NULL, argc - first, 0 };
-    if (w.count < 1) {
-        usage();
-        return 2;
-    }
-    for (int i = 0; i < w.count; i++) {
-        if (!conf_valid_key(w.names[i])) {
-            fprintf(stderr, "locachy-config: invalid name: %s\n", w.names[i]);
+    int count = argc - first;
+    if (count < 1) { usage(); return 2; }
+    for (int i = first; i < argc; i++) {
+        if (!conf_valid_key(argv[i])) {
+            fprintf(stderr, "locachy-config: invalid name: %s\n", argv[i]);
             return 2;
         }
     }
-    w.values = calloc((size_t)w.count, sizeof *w.values);
-    if (!w.values) {
-        perror("locachy-config");
-        return 1;
-    }
-    rc_read(take_value, &w); /* -1: no rc.conf, so nothing is set */
+    char (*values)[CONF_LINE_MAX] = calloc((size_t)count, sizeof *values);
+    struct conf_field *fields = calloc((size_t)count, sizeof *fields);
+    if (!fields || !values) { perror("locachy-config"); free(fields); free(values); return 1; }
+    for (int i = 0; i < count; i++) fields[i] = (struct conf_field){ argv[first + i], values[i], sizeof *values, 0 };
+    rc_read_fields(fields, (size_t)count); /* No rc.conf: use the fallback. */
     int status = 0;
-    if (w.oom) {
-        perror("locachy-config");
-        status = 1;
+    for (int i = 0; i < count; i++) {
+        const char *value = fields[i].found ? values[i] : fallback;
+        if (value) printf("%s=%s\n", fields[i].name, value);
+        else if (count == 1) status = 1;
     }
-    for (int i = 0; i < w.count && !w.oom; i++) {
-        const char *value = w.values[i] ? w.values[i] : fallback;
-        if (value) {
-            printf("%s=%s\n", w.names[i], value);
-        } else if (w.count == 1) {
-            status = 1;
-        }
-    }
-    for (int i = 0; i < w.count; i++) free(w.values[i]);
-    free(w.values);
+    free(fields);
+    free(values);
     if (fflush(stdout) != 0) {
         perror("locachy-config");
         return 1;
@@ -113,59 +77,21 @@ static int get(int argc, char **argv)
 
 static int apply(const char *path, int argc, char **argv)
 {
-    struct conf_change *changes;
-    int count = 0;
-    for (int i = 0; i < argc; ) {
-        if (!strcmp(argv[i], "set")) {
-            if (++i >= argc || i + 1 >= argc) { errno = EINVAL; return -1; }
-            i += 2; count++;
-        } else if (!strcmp(argv[i], "unset")) {
-            if (++i >= argc) { errno = EINVAL; return -1; }
-            i++; count++;
-        } else {
-            errno = EINVAL;
-            return -1;
-        }
-    }
-    if (!count) { errno = EINVAL; return -1; }
-    changes = calloc((size_t)count, sizeof *changes);
+    if (!argc) { errno = EINVAL; return -1; }
+    struct conf_change *changes = calloc((size_t)argc / 2 + 1, sizeof *changes);
     if (!changes) return -1;
-    int n = 0;
-    for (int i = 0; i < argc; ) {
-        if (!strcmp(argv[i], "set")) {
-            changes[n].name = argv[++i];
-            changes[n++].value = argv[++i];
-        } else {
-            changes[n].name = argv[++i];
-            changes[n++].value = NULL;
-        }
-        i++;
+    int count = 0, i = 0;
+    while (i < argc) {
+        int set = !strcmp(argv[i], "set");
+        if ((!set && strcmp(argv[i], "unset")) || argc - i < 2 + set || !conf_valid_key(argv[i + 1])) break;
+        changes[count++] = (struct conf_change){ argv[i + 1], set ? argv[i + 2] : NULL };
+        i += 2 + set;
     }
-    for (int i = 0; i < count; i++) {
-        if (!conf_valid_key(changes[i].name)) {
-            free(changes);
-            errno = EINVAL;
-            return -1;
-        }
-    }
-    int result = conf_update(path, changes, (size_t)count);
+    int result = -1;
+    if (i == argc) result = conf_update(path, changes, (size_t)count);
+    else errno = EINVAL;
     free(changes);
     return result;
-}
-
-struct internal_pick {
-    char name[64];
-    int found;
-};
-
-static int pick_internal(const char *entry, const char *name, void *arg)
-{
-    (void)entry;
-    struct internal_pick *p = arg;
-    if (!monitor_internal(name)) return 0;
-    base_copy_z(p->name, sizeof p->name, name);
-    p->found = 1;
-    return 1;
 }
 
 /* monitor panel: "T W H" for CONNECTOR, or the connected internal screen.
@@ -180,7 +106,7 @@ static int monitor_panel_cmd(int argc, char **argv)
         return 2;
     }
     const char *connector = NULL;
-    struct internal_pick pick = { { 0 }, 0 };
+    char internal[64];
     if (argc == 1) {
         connector = argv[0];
         if (!connector[0] || strchr(connector, '/') || strpbrk(connector, " \t\r\n")) {
@@ -188,9 +114,8 @@ static int monitor_panel_cmd(int argc, char **argv)
             return 2;
         }
     } else {
-        drm_connected_each(CONFIG_DRM_SYSFS, NULL, pick_internal, &pick);
-        if (!pick.found) return 1;
-        connector = pick.name;
+        if (!monitor_internal_connected(CONFIG_DRM_SYSFS, internal, sizeof internal)) return 1;
+        connector = internal;
     }
     monitor_profiles_select_sysfs();
     struct monitor_mode modes[64];

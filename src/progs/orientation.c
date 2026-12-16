@@ -190,49 +190,29 @@ static enum orient_up orientation_calc(enum orient_up prev,
  * Empty string yields the identity matrix. Rejects rows that are all zero or
  * malformed tokens.
  */
-static int parse_double_token(const char *s, double *out)
-{
-    while (*s && isspace((unsigned char)*s)) s++;
-    if (!*s) return 0;
-    char *end = NULL;
-    errno = 0;
-    double v = strtod(s, &end);
-    if (end == s || errno == ERANGE || !isfinite(v)) return 0;
-    while (*end && isspace((unsigned char)*end)) end++;
-    if (*end != '\0') return 0;
-    *out = v;
-    return 1;
-}
-
 static int parse_mount_matrix(const char *mtx, struct accel_vec3 out[3])
 {
     if (!mtx || !*mtx) {
         memcpy(out, id_matrix, sizeof id_matrix);
         return 1;
     }
-    char copy[256];
-    if (strlen(mtx) >= sizeof copy) return 0;
-    strcpy(copy, mtx);
-
+    if (strlen(mtx) >= 256) return 0;
     struct accel_vec3 parsed[3];
-    char *p = copy;
+    const char *p = mtx;
     for (int i = 0; i < 3; i++) {
-        char *semi = strchr(p, ';');
-        if ((i < 2) != (semi != NULL)) return 0;
-        if (semi) *semi = '\0';
-
         double vals[3];
-        char *rp = p;
         for (int j = 0; j < 3; j++) {
-            char *comma = strchr(rp, ',');
-            if ((j < 2) != (comma != NULL)) return 0;
-            if (comma) *comma = '\0';
-            if (!parse_double_token(rp, &vals[j])) return 0;
-            if (comma) rp = comma + 1;
+            char *end;
+            errno = 0;
+            vals[j] = strtod(p, &end);
+            if (end == p || errno == ERANGE || !isfinite(vals[j])) return 0;
+            while (isspace((unsigned char)*end)) end++;
+            char delim = j < 2 ? ',' : i < 2 ? ';' : '\0';
+            if (*end != delim) return 0;
+            p = delim ? end + 1 : end;
         }
         if (vals[0] == 0.0 && vals[1] == 0.0 && vals[2] == 0.0) return 0;
         parsed[i] = (struct accel_vec3){ vals[0], vals[1], vals[2] };
-        if (semi) p = semi + 1;
     }
     memcpy(out, parsed, sizeof parsed);
     return 1;
@@ -385,27 +365,24 @@ static int discover_accelerometer(struct accel_device *out)
 
     setup_mount_matrix(best.path, best.name, best.matrix);
 
-    static const char *const axis_scales[3] = { "in_accel_x_scale", "in_accel_y_scale", "in_accel_z_scale" };
-    static const char *const single_scales[2] = { "in_accel_scale", "scale" };
-    double sc[3] = { 1.0, 1.0, 1.0 }, s = 0.0;
-    char sbuf[64];
-    int all_axes = 1;
-    for (int i = 0; i < 3; i++) {
-        if (base_read_attr(best.path, NULL, axis_scales[i], sbuf, sizeof sbuf) < 0 ||
-            !parse_double_token(sbuf, &sc[i]) || sc[i] == 0.0) {
-            all_axes = 0;
-            break;
-        }
-    }
-    if (!all_axes) {
-        sc[0] = sc[1] = sc[2] = 1.0;
-        for (int i = 0; i < 2; i++) {
-            if (base_read_attr(best.path, NULL, single_scales[i], sbuf, sizeof sbuf) == 0 &&
-                parse_double_token(sbuf, &s) && s != 0.0) {
-                sc[0] = sc[1] = sc[2] = s;
-                break;
-            }
-        }
+    static const char *const scales[] = {
+        "in_accel_x_scale", "in_accel_y_scale", "in_accel_z_scale", "in_accel_scale", "scale",
+    };
+    double sc[3] = { 1, 1, 1 }, axes[3];
+    for (size_t i = 0; i < sizeof scales / sizeof *scales; i++) {
+        char text[64], *end;
+        if (base_read_attr(best.path, NULL, scales[i], text, sizeof text) < 0) goto invalid_scale;
+        errno = 0;
+        double value = strtod(text, &end);
+        if (end == text || errno == ERANGE || !isfinite(value) || value == 0.0) goto invalid_scale;
+        while (isspace((unsigned char)*end)) end++;
+        if (*end) goto invalid_scale;
+        if (i >= 3) { sc[0] = sc[1] = sc[2] = value; break; }
+        axes[i] = value;
+        if (i == 2) { memcpy(sc, axes, sizeof sc); break; }
+        continue;
+invalid_scale:
+        if (i < 3) i = 2; /* Discard a partial set of per-axis scales. */
     }
     best.scale = (struct accel_vec3){ sc[0], sc[1], sc[2] };
     *out = best;
@@ -487,105 +464,19 @@ static int orient_filter_step(struct orient_filter *f, const struct accel_vec3 m
     return 1;
 }
 
-/* Internal connector discovery: uses monitor_internal (honors rc.conf internal_screen). */
-struct internal_pick {
-    char name[64];
-    int found;
-};
-
-static int pick_internal(const char *entry, const char *name, void *arg)
-{
-    (void)entry;
-    struct internal_pick *p = arg;
-    if (!monitor_internal(name)) return 0;
-    if (!p->found || strcmp(name, p->name) < 0) {
-        base_copy_z(p->name, sizeof p->name, name);
-        p->found = 1;
-    }
-    return 0;
-}
-
 static int find_internal_connector(char *out, size_t size)
 {
-    struct internal_pick pick = { { 0 }, 0 };
-    drm_connected_each(ORIENTATION_DRM_SYSFS, NULL, pick_internal, &pick);
-    if (!pick.found) return 0;
-    base_copy_z(out, size, pick.name);
-    return 1;
-}
-
-/*
- * Atomic update of MONITOR_RUNTIME_CONF through conf_transaction (same
- * lock/fsync/rename protocol as conf_update; accepts connector names with '-'
- * such as "eDP-1" or "DSI-1").
- * Setting value == NULL removes connector's line (creating nothing if the file
- * does not exist).
- */
-struct runtime_change {
-    const char *connector;
-    const char *value;
-};
-
-static int runtime_conf_transform(const char *original, size_t length, int exists,
-                                  char **replacement, size_t *replacement_length, void *arg)
-{
-    const struct runtime_change *chg = arg;
-    size_t clen = strlen(chg->connector);
-    size_t vlen = chg->value ? strlen(chg->value) : 0;
-    if (!exists && !chg->value) return 1;
-
-    struct conf_buf out = { 0 };
-    int replaced = 0;
-    for (size_t at = 0; at < length;) {
-        size_t end = at;
-        while (end < length && original[end] != '\n') end++;
-        size_t line_end = end < length ? end + 1 : end;
-        size_t s = at;
-        while (s < end && (original[s] == ' ' || original[s] == '\t')) s++;
-        int match = (size_t)(end - s) > clen &&
-                    memcmp(original + s, chg->connector, clen) == 0 &&
-                    original[s + clen] == '=';
-        if (!match) {
-            if (conf_buf_add(&out, original + at, line_end - at) < 0) goto fail;
-        } else if (!replaced) {
-            replaced = 1;
-            if (chg->value &&
-                (conf_buf_add(&out, chg->connector, clen) < 0 ||
-                 conf_buf_add(&out, "=\"", 2) < 0 ||
-                 conf_buf_add(&out, chg->value, vlen) < 0 ||
-                 conf_buf_add(&out, "\"\n", 2) < 0))
-                goto fail;
-        }
-        at = line_end;
-    }
-    if (!replaced && chg->value) {
-        if ((out.len > 0 && out.data[out.len - 1] != '\n' && conf_buf_add(&out, "\n", 1) < 0) ||
-            conf_buf_add(&out, chg->connector, clen) < 0 ||
-            conf_buf_add(&out, "=\"", 2) < 0 ||
-            conf_buf_add(&out, chg->value, vlen) < 0 ||
-            conf_buf_add(&out, "\"\n", 2) < 0)
-            goto fail;
-    }
-    if ((!exists && out.len == 0) ||
-        (exists && out.len == length && (length == 0 || memcmp(out.data, original, length) == 0))) {
-        free(out.data);
-        return 1;
-    }
-    *replacement = out.data;
-    *replacement_length = out.len;
-    return 0;
-fail:
-    free(out.data);
-    return -1;
+    return monitor_internal_connected(ORIENTATION_DRM_SYSFS, out, size);
 }
 
 static int write_runtime_transform(const char *connector, int transform)
 {
     if (!connector || !*connector) return -1;
     const char *val = monitor_transform_name(transform);
-    if (val) (void)base_mkdir_p(ORIENTATION_RUN_DIR, 0755);
-    struct runtime_change chg = { connector, val };
-    if (conf_transaction(ORIENTATION_RUNTIME_CONF, runtime_conf_transform, &chg) < 0) {
+    char quoted[16];
+    if (val) snprintf(quoted, sizeof quoted, "\"%s\"", val);
+    if ((val && base_mkdir_p(ORIENTATION_RUN_DIR, 0755) < 0) ||
+        conf_kv_set(ORIENTATION_RUNTIME_CONF, connector, val ? quoted : NULL) < 0) {
         fprintf(stderr, "orientation: cannot update %s for %s: %s\n",
                 ORIENTATION_RUNTIME_CONF, connector, strerror(errno));
         return -1;
@@ -604,9 +495,8 @@ enum orient_policy { ORIENT_OFF = 0, ORIENT_TABLET = 1, ORIENT_ON = 2 };
 static enum orient_policy orientation_policy(void)
 {
     char mode[32] = "";
-    if (!rc_get("auto_rotate", mode, sizeof mode) || !mode[0]) return ORIENT_OFF;
+    rc_get("auto_rotate", mode, sizeof mode);
     if (!strcmp(mode, "on")) return ORIENT_ON;
-    if (!strcmp(mode, "off")) return ORIENT_OFF;
     if (!strcmp(mode, "tablet")) return ORIENT_TABLET;
     return ORIENT_OFF;
 }
@@ -624,31 +514,19 @@ static int orientation_should_clear_on_stop(enum orient_policy pol)
  */
 static int orientation_should_be_active(void)
 {
-    enum orient_policy pol = orientation_policy();
-    if (pol == ORIENT_ON) return 1;
-    if (pol != ORIENT_TABLET) return 0;
-
+    enum orient_policy policy = orientation_policy();
+    if (policy == ORIENT_ON) return 1;
     int tablet = 0;
-    return base_tablet_state(ORIENTATION_TABLET_STATE, NULL, &tablet) == 0 && tablet;
+    return policy == ORIENT_TABLET && base_tablet_state(ORIENTATION_TABLET_STATE, NULL, &tablet) == 0 && tablet;
 }
-
-struct watch_state {
-    int changed;
-};
 
 static void on_watch_event(const struct inotify_event *ev, void *arg)
 {
-    struct watch_state *w = arg;
-    if (ev->mask & (IN_Q_OVERFLOW | IN_IGNORED)) {
-        w->changed = 1;
-        return;
-    }
-    if (!ev->len) return;
-    const char *rc_base = strrchr(RC_CONF, '/');
-    const char *tab_base = strrchr(ORIENTATION_TABLET_STATE, '/');
-    if (!strcmp(ev->name, rc_base ? rc_base + 1 : RC_CONF) ||
-        !strcmp(ev->name, tab_base ? tab_base + 1 : ORIENTATION_TABLET_STATE))
-        w->changed = 1;
+    const char *rc = strrchr(RC_CONF, '/'), *tab = strrchr(ORIENTATION_TABLET_STATE, '/');
+    if ((ev->mask & (IN_Q_OVERFLOW | IN_IGNORED)) ||
+        (ev->len && (!strcmp(ev->name, rc ? rc + 1 : RC_CONF) ||
+                     !strcmp(ev->name, tab ? tab + 1 : ORIENTATION_TABLET_STATE))))
+        *(int *)arg = 1;
 }
 
 static volatile sig_atomic_t stop;
@@ -699,7 +577,6 @@ int main(void)
     while (!stop) {
         if (check_policy) {
             check_policy = 0;
-            enum orient_policy pol = orientation_policy();
             int want = orientation_should_be_active();
             if (want && !has_accel) has_accel = discover_accelerometer(&accel);
             if (want && has_accel && !active) {
@@ -714,7 +591,7 @@ int main(void)
                     next_sample_ms = base_monotonic_ms();
                 }
             } else if (!want) {
-                int clear = orientation_should_clear_on_stop(pol) &&
+                int clear = orientation_should_clear_on_stop(orientation_policy()) &&
                             (active ? (connector[0] != '\0') : find_internal_connector(connector, sizeof connector));
                 if (active) {
                     active = 0;
@@ -766,10 +643,8 @@ int main(void)
                 break;
             }
             if (r > 0 && (p.revents & POLLIN)) {
-                struct watch_state ws = { 0 };
-                if (base_inotify_drain(watch, 8, on_watch_event, &ws) < 0)
+                if (base_inotify_drain(watch, 8, on_watch_event, &check_policy) < 0)
                     fprintf(stderr, "orientation: inotify read error: %s\n", strerror(errno));
-                if (ws.changed) check_policy = 1;
             }
         } else {
             if (timeout_ms < 0) pause();

@@ -10,6 +10,7 @@
 #endif
 #include <pwd.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static uid_t fixture_geteuid(void) { return 0; }

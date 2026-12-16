@@ -17,7 +17,6 @@ enum {
 #define APPS_SESSION_POLL_MAX 128
 void apps_sessions_revoke(const char *cgroup); /* NULL: every owner */
 void apps_sessions_locked(int locked);
-int apps_sessions_poll(struct pollfd *p, int max);
 int apps_sleep_inhibited(void);
 /* The cgroup's owner holds a live link (base_session_hold): not frozen. */
 int apps_session_holding(const char *cgroup);

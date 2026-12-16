@@ -11,10 +11,6 @@
 #include "base.h"
 #include "own-tor.h"
 
-struct own_tor {
-    int network, tor, own_tor, command, port_ok;
-};
-
 int own_tor_port(const char *value)
 {
     unsigned long port = 0;
@@ -28,29 +24,11 @@ int own_tor_port(const char *value)
     return port == 9050 ? 0 : (int)port;
 }
 
-static void own_tor_key(const char *name, const char *value, void *arg)
-{
-    struct own_tor *o = arg;
-    if (strcmp(name, "network") == 0) {
-        o->network = strcmp(value, "1") == 0;
-    } else if (strcmp(name, "tor") == 0) {
-        o->tor = strcmp(value, "1") == 0;
-    } else if (strcmp(name, "own_tor") == 0) {
-        o->own_tor = strcmp(value, "1") == 0;
-    } else if (strcmp(name, "command") == 0) {
-        o->command = value[0] == '/' && value[1] != '\0' && strchr(value, ' ') == NULL;
-    } else if (strcmp(name, "own_tor_port") == 0) {
-        o->port_ok = own_tor_port(value) != 0;
-    }
-}
-
 int own_tor_supported(const char *path)
 {
-    struct own_tor o = { 0, 0, 0, 0, 1 };
-    if (conf_read(path, own_tor_key, &o) < 0) {
-        return 0;
-    }
-    return o.network && o.tor && o.own_tor && o.command && o.port_ok;
+    struct base_container_conf c = { 0 };
+    return base_container_conf_read(path, &c) == 0 && c.network && c.tor && c.own_tor &&
+           c.command[0] == '/' && c.command[1] && !strchr(c.command, ' ') && own_tor_port(c.tor_port);
 }
 
 int own_tor_service_on(void)

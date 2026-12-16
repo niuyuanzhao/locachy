@@ -19,12 +19,6 @@ int font_lang_present(const char *lang);
 
 struct font_set;
 
-/* fontconfig's configuration read again when its files or font directories
- * changed since it was read (FcConfigUptoDate; fonts installed or removed):
- * 1 read again, 0 unchanged or never read yet, -1 cannot be read. The sets
- * made before still hold the old fonts: their owners make them again. */
-int font_config_reload(void);
-
 /* fontconfig's fonts for family ("monospace", or a family's name) of that
  * weight and slant, sorted as FcFontSort sorts them after the system's and
  * the user's configuration (fonts.conf) and the locale's language (FC_LANG,

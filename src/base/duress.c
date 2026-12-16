@@ -24,23 +24,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "config.h"
 #include "duress.h"
+#include "file-io.h"
 
 #define DURESS_ITERATIONS 600000u
 #define DURESS_SALT_BYTES 16
 #define DURESS_TAG_BYTES  32
-/* Default LUKS2 binary+JSON metadata + keyslots area is 16 MiB; wiping 32 MiB
- * destroys both primary/secondary headers and every keyslot (passphrase + TPM). */
-#define DURESS_WIPE_BYTES (32u * 1024u * 1024u)
-
-static void wipe_mem(void *p, size_t n)
-{
-    volatile unsigned char *v = (volatile unsigned char *)p;
-    while (n--) *v++ = 0;
-}
-
-/* ---- SHA-256 / HMAC-SHA256 / PBKDF2-HMAC-SHA256 (FIPS 180-4, RFC 8018) ---- */
-
+/* SHA-256 and PBKDF2-HMAC-SHA256 (FIPS 180-4, RFC 8018). */
 struct sha256_ctx {
     uint32_t state[8];
     uint64_t count;
@@ -86,7 +77,7 @@ static void sha256_block(uint32_t st[8], const uint8_t blk[64])
     }
     st[0] += a; st[1] += b; st[2] += c; st[3] += d;
     st[4] += e; st[5] += f; st[6] += g; st[7] += h;
-    wipe_mem(w, sizeof w);
+    explicit_bzero(w, sizeof w);
 }
 
 static void sha256_init(struct sha256_ctx *c)
@@ -133,7 +124,7 @@ static void sha256_final(struct sha256_ctx *c, uint8_t out[32])
         out[i * 4 + 2] = (uint8_t)(c->state[i] >> 8);
         out[i * 4 + 3] = (uint8_t)c->state[i];
     }
-    wipe_mem(c, sizeof *c);
+    explicit_bzero(c, sizeof *c);
 }
 
 static void pbkdf2_sha256(const char *pass, size_t pass_len, const uint8_t *salt, size_t salt_len,
@@ -176,31 +167,13 @@ static void pbkdf2_sha256(const char *pass, size_t pass_len, const uint8_t *salt
         for (int j = 0; j < 32; j++) t[j] ^= u[j];
     }
     memcpy(out, t, 32);
-    wipe_mem(key, sizeof key);
-    wipe_mem(ipad, sizeof ipad);
-    wipe_mem(opad, sizeof opad);
-    wipe_mem(u, sizeof u);
-    wipe_mem(t, sizeof t);
-    wipe_mem(&ictx, sizeof ictx);
-    wipe_mem(&octx, sizeof octx);
-}
-
-static int hex_decode(const char *hex, uint8_t *out, size_t nbytes)
-{
-    if (strlen(hex) != nbytes * 2) return -1;
-    for (size_t i = 0; i < nbytes; i++) {
-        unsigned v = 0;
-        for (int k = 0; k < 2; k++) {
-            char c = hex[i * 2 + k];
-            unsigned d = c >= '0' && c <= '9' ? (unsigned)(c - '0') :
-                         c >= 'a' && c <= 'f' ? (unsigned)(c - 'a' + 10) :
-                         c >= 'A' && c <= 'F' ? (unsigned)(c - 'A' + 10) : 16u;
-            if (d == 16u) return -1;
-            v = (v << 4) | d;
-        }
-        out[i] = (uint8_t)v;
-    }
-    return 0;
+    explicit_bzero(key, sizeof key);
+    explicit_bzero(ipad, sizeof ipad);
+    explicit_bzero(opad, sizeof opad);
+    explicit_bzero(u, sizeof u);
+    explicit_bzero(t, sizeof t);
+    explicit_bzero(&ictx, sizeof ictx);
+    explicit_bzero(&octx, sizeof octx);
 }
 
 static int parse_verifier(uint32_t *rounds, uint8_t salt[DURESS_SALT_BYTES], uint8_t tag[DURESS_TAG_BYTES])
@@ -219,8 +192,8 @@ static int parse_verifier(uint32_t *rounds, uint8_t salt[DURESS_SALT_BYTES], uin
     int end = 0;
     if (sscanf(line, "v1:%lu:%33[^:]:%65s%n", &r, s_hex, t_hex, &end) != 3 || line[end] != '\0' ||
         r < 10000u || r > 5000000u ||
-        hex_decode(s_hex, salt, DURESS_SALT_BYTES) < 0 ||
-        hex_decode(t_hex, tag, DURESS_TAG_BYTES) < 0) {
+        base_hex_decode(s_hex, salt, DURESS_SALT_BYTES) < 0 ||
+        base_hex_decode(t_hex, tag, DURESS_TAG_BYTES) < 0) {
         return -1;
     }
     *rounds = (uint32_t)r;
@@ -232,8 +205,8 @@ int duress_configured(void)
     uint32_t rounds;
     uint8_t salt[DURESS_SALT_BYTES], tag[DURESS_TAG_BYTES];
     int ok = parse_verifier(&rounds, salt, tag) == 0;
-    wipe_mem(salt, sizeof salt);
-    wipe_mem(tag, sizeof tag);
+    explicit_bzero(salt, sizeof salt);
+    explicit_bzero(tag, sizeof tag);
     return ok;
 }
 
@@ -258,43 +231,29 @@ static int fill_random(void *buf, size_t len)
 
 int duress_set(const char *secret)
 {
-    if (!secret || strlen(secret) < DURESS_MIN_LENGTH) return -1;
+    size_t len = secret ? strlen(secret) : 0;
+    if (len < DURESS_MIN_LENGTH) { errno = EINVAL; return -1; }
+    char dir[512];
+    if (base_path_parent(DURESS_FILE, dir, sizeof dir) < 0 ||
+        (mkdir(dir, 0755) < 0 && errno != EEXIST)) return -1;
+    struct stat st;
+    if (lstat(DURESS_FILE, &st) == 0) {
+        if (!S_ISREG(st.st_mode) || (st.st_mode & 0777) != 0600) { errno = EPERM; return -1; }
+    } else if (errno != ENOENT) return -1;
     uint8_t salt[DURESS_SALT_BYTES], tag[DURESS_TAG_BYTES];
     if (fill_random(salt, sizeof salt) < 0) return -1;
-    pbkdf2_sha256(secret, strlen(secret), salt, sizeof salt, DURESS_ITERATIONS, tag);
-
-    char tmp[512], dir[512], hex_s[DURESS_SALT_BYTES * 2 + 1], hex_t[DURESS_TAG_BYTES * 2 + 1];
-    for (int i = 0; i < DURESS_SALT_BYTES; i++) snprintf(hex_s + i * 2, 3, "%02x", salt[i]);
-    for (int i = 0; i < DURESS_TAG_BYTES; i++) snprintf(hex_t + i * 2, 3, "%02x", tag[i]);
-    wipe_mem(salt, sizeof salt);
-    wipe_mem(tag, sizeof tag);
-
-    snprintf(dir, sizeof dir, "%s", DURESS_FILE);
-    char *slash = strrchr(dir, '/');
-    if (slash && slash != dir) {
-        *slash = '\0';
-        mkdir(dir, 0755);
-    }
-    snprintf(tmp, sizeof tmp, "%s.tmp.%d", DURESS_FILE, (int)getpid());
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        wipe_mem(hex_t, sizeof hex_t);
-        return -1;
-    }
-    int ok = fchmod(fd, 0600) == 0 && dprintf(fd, "v1:%u:%s:%s\n", DURESS_ITERATIONS, hex_s, hex_t) > 0 &&
-             fsync(fd) == 0;
-    close(fd);
-    wipe_mem(hex_t, sizeof hex_t);
-    if (!ok || rename(tmp, DURESS_FILE) < 0) {
-        unlink(tmp);
-        return -1;
-    }
-    int dfd = open(slash && slash != dir ? dir : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        fsync(dfd);
-        close(dfd);
-    }
-    return 0;
+    pbkdf2_sha256(secret, len, salt, sizeof salt, DURESS_ITERATIONS, tag);
+    char text[32 + 2 * (DURESS_SALT_BYTES + DURESS_TAG_BYTES)];
+    int n = snprintf(text, sizeof text, "v1:%u:", DURESS_ITERATIONS);
+    for (size_t i = 0; i < sizeof salt; i++, n += 2) snprintf(text + n, 3, "%02x", salt[i]);
+    text[n++] = ':';
+    for (size_t i = 0; i < sizeof tag; i++, n += 2) snprintf(text + n, 3, "%02x", tag[i]);
+    text[n++] = '\n';
+    int result = conf_write_atomic(DURESS_FILE, text, (size_t)n, 0600);
+    explicit_bzero(text, sizeof text);
+    explicit_bzero(salt, sizeof salt);
+    explicit_bzero(tag, sizeof tag);
+    return result;
 }
 
 int duress_clear(void)
@@ -312,9 +271,9 @@ int duress_matches(const char *secret)
     pbkdf2_sha256(secret, strlen(secret), salt, sizeof salt, rounds, got);
     unsigned diff = 0;
     for (size_t i = 0; i < DURESS_TAG_BYTES; i++) diff |= expected[i] ^ got[i];
-    wipe_mem(salt, sizeof salt);
-    wipe_mem(expected, sizeof expected);
-    wipe_mem(got, sizeof got);
+    explicit_bzero(salt, sizeof salt);
+    explicit_bzero(expected, sizeof expected);
+    explicit_bzero(got, sizeof got);
     return diff == 0;
 }
 
@@ -334,13 +293,6 @@ int luks2_label(const char *dev, char *label, size_t size)
     return 0;
 }
 
-static int is_locachy_luks(const char *dev)
-{
-    char label[49];
-    return luks2_label(dev, label, sizeof label) == 0 &&
-           (strcmp(label, "locachy-crypt") == 0 || strcmp(label, "locachy-swap-crypt") == 0);
-}
-
 /* Each LOCachy LUKS2 partition's device path, through fn; the count. */
 static int each_luks(void (*fn)(const char *dev))
 {
@@ -349,9 +301,10 @@ static int each_luks(void (*fn)(const char *dev))
     int found = 0;
     while (d && (e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.') continue;
-        char dev[160];
+        char dev[160], label[49];
         snprintf(dev, sizeof dev, "%s/%.64s", DURESS_DEV_DIR, e->d_name);
-        if (is_locachy_luks(dev)) {
+        if (luks2_label(dev, label, sizeof label) == 0 &&
+            (!strcmp(label, "locachy-crypt") || !strcmp(label, "locachy-swap-crypt"))) {
             found++;
             if (fn) fn(dev);
         }
@@ -433,7 +386,7 @@ static void destroy_header(const char *dev)
             /* a device without a cache to flush */
         }
     }
-    wipe_mem(buf, sizeof buf);
+    explicit_bzero(buf, sizeof buf);
     if (ioctl(fd, BLKFLSBUF, 0) < 0) {
         /* a regular file in tests */
     }

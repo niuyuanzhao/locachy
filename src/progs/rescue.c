@@ -10,28 +10,25 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ftw.h>
 #include <json-c/json.h>
 #include <linux/input-event-codes.h>
 #include <linux/kd.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
-#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "base.h"
 #include "clipboard.h"
+#include "exec.h"
 #include "file-io.h"
 #include "internal.h"
 #include "json-helpers.h"
@@ -89,7 +86,6 @@
 #define PANE            theme_rgb(THEME_OUTPUT, 0x05080C)
 #define BAR             theme_rgb(THEME_PANEL, 0x304860)
 #define HIT_STATUS      (UI_APP_HIT_USER + 1)
-#define HIT_CLOSED      (UI_APP_HIT_USER + 10)
 
 enum { A_SCAN, A_STATUS, A_UNLOCK, A_REPAIR, A_CLOSE, A_START_LINK, A_STOP_LINK, A_TERMINAL, A_NETWORK, A_KEYMAP, A_EXIT, NACTIONS };
 static const char *const actions[NACTIONS] = {
@@ -97,7 +93,7 @@ static const char *const actions[NACTIONS] = {
     N_("Enable repair (read/write)"), N_("Close target"), N_("Start debug link"), N_("Stop debug link"),
     N_("Target terminal"), N_("Network (nmtui)"), N_("Keyboard layout"), N_("Exit Rescue"),
 };
-struct device { char path[256], label[256], uuid[128], model[256]; long long size; };
+struct device { char path[256], label[256], uuid[128], model[256]; int64_t size; };
 struct interface { char name[128], address[128]; int carrier; };
 struct snapshot {
     char state[24], device[256], uuid[128], mount[512], swap[256], esp[256], esp_reason[512];
@@ -109,25 +105,27 @@ struct snapshot {
 };
 static struct snapshot state;
 static int known, exiting, done, notice_error, own_keyboard, boot_session, session_closed, closed_selected, signal_exit;
-static char pending[256], secret[SECRET_MAX + 1], first_secret[SECRET_MAX + 1];
-static char notice[1024], ssh[768], keyboard[128], next_keyboard[128], output_hdr[128];
-static char keymap_names[KEYMAPS_MAX][KEYMAP_NAME_MAX], status_lines[128][LINE_MAXIMUM];
+static char secret[SECRET_MAX + 1], first_secret[SECRET_MAX + 1];
+static struct ui_notice rescue_notice;
+static char *const notice = rescue_notice.text;
+static char ssh[768], keyboard[128], next_keyboard[128], output_hdr[128];
+static char status_lines[128][LINE_MAXIMUM];
 static struct ui_log output_log;
-static int nkeymap_names, keymaps_loaded, nstatus, status_scroll;
+static int nstatus, status_scroll;
 static int console_fd = -1, console_kb = K_UNICODE, lock_fd = -1, handed_screen;
 static volatile sig_atomic_t interrupted;
 enum helper_kind { HELPER_JSON, HELPER_POWER, HELPER_KEYMAP, HELPER_TERMINAL };
 struct child {
     pid_t pid;
     enum helper_kind kind;
-    int in, out, err, reaped, status, stopping, failed;
-    int64_t deadline, stop_at, drain_at;
+    int in, out, err; /* Observed descriptors; their lifetime belongs to base_child. */
     char command[32], input[SECRET_MAX + 1];
-    size_t input_len, sent, len;
+    int stopped, drain_limited;
     char *reply;
 };
 static struct child child = { .in = -1, .out = -1, .err = -1 };
-static struct pollfd child_fds[2];
+static struct base_child helper;
+static struct pollfd child_fds[BASE_CHILD_POLL_MAX];
 static struct ui_pane output_pane = { .hit = -1, .put = textsel_put };
 static struct ui_app rescue_app;
 
@@ -149,7 +147,8 @@ static const struct ui_help_line rescue_keys[] = {
 __attribute__((format(printf, 2, 3)))
 static void tell(int error, const char *fmt, ...)
 {
-    va_list ap; va_start(ap, fmt); vsnprintf(notice, sizeof notice, fmt, ap); va_end(ap);
+    va_list ap; va_start(ap, fmt); vsnprintf(notice, sizeof rescue_notice.text, fmt, ap); va_end(ap);
+    rescue_notice.role = error ? THEME_ERROR : THEME_ACCENT_TEXT;
     notice_error = error;
 }
 static void wipe_secrets(void) { explicit_bzero(secret, sizeof secret); explicit_bzero(first_secret, sizeof first_secret); }
@@ -158,18 +157,13 @@ static int windowed(void) { const char *b = getenv("LOCACHY_BACKEND"); return b 
 static void on_signal(int sig) { interrupted = sig; }
 static void console_take(void)
 {
-    int mode;
-    if (ioctl(STDIN_FILENO, KDGETMODE, &mode) < 0) return;
-    console_fd = STDIN_FILENO;
-    if (ioctl(console_fd, KDGKBMODE, &console_kb) < 0 || console_kb == K_OFF) console_kb = K_UNICODE;
-    ioctl(console_fd, KDSETMODE, KD_GRAPHICS);
-    ioctl(console_fd, KDSKBMODE, K_OFF);
+    if (base_console_take(STDIN_FILENO, &console_kb) == 0) console_fd = STDIN_FILENO;
 }
 static void restore(void)
 {
     wipe_secrets();
     explicit_bzero(child.input, sizeof child.input);
-    if (console_fd >= 0) { ioctl(console_fd, KDSKBMODE, console_kb); ioctl(console_fd, KDSETMODE, KD_TEXT); tcflush(console_fd, TCIFLUSH); }
+    base_console_restore(console_fd, console_kb);
     close_fd(&lock_fd);
 }
 /* Never unlink a held lock: another process could otherwise lock a new inode. */
@@ -205,17 +199,6 @@ static void log_text(const char *text)
     if (output_log.used) ui_log_feed(&output_log, "\n", 1);
     output_pane.top = (int)output_log.count;
 }
-static int string_field(struct json_object *obj, const char *name, char *out, size_t size)
-{
-    struct json_object *v = jobj_get(obj, name);
-    if (!v || !json_object_is_type(v, json_type_string)) return 0;
-    const char *s = json_object_get_string(v);
-    size_t len = (size_t)json_object_get_string_len(v);
-    if (len >= size || strlen(s) != len) return 0;
-    for (size_t i = 0; i < len; i++) if ((unsigned char)s[i] < 32 || s[i] == 127) return 0;
-    memcpy(out, s, len + 1);
-    return 1;
-}
 /* Commit snapshot atomically; malformed replies never authorize repair. */
 static int read_snapshot(struct json_object *reply)
 {
@@ -223,42 +206,49 @@ static int read_snapshot(struct json_object *reply)
     memset(&next, 0, sizeof next);
     struct json_object *t = jobj_obj(reply, "target"), *l = jobj_obj(reply, "link");
     struct json_object *d = jobj_arr(reply, "devices"), *a = jobj_arr(reply, "interfaces");
-    if (!t || !l || !d || !a || !string_field(t, "state", next.state, sizeof next.state)) return 0;
-    if (strcmp(next.state, "closed") && strcmp(next.state, "readonly") && strcmp(next.state, "readwrite")) return 0;
-#define STR(obj, key, dest) string_field(obj, key, dest, sizeof dest)
-    struct json_object *act = jobj_get(l, "active"), *prt = jobj_get(l, "port"), *opt;
-    if (!STR(t, "device", next.device) || !STR(t, "uuid", next.uuid) || !STR(t, "mount", next.mount) ||
-        !STR(t, "swap", next.swap) || !STR(t, "esp", next.esp) || !STR(l, "interface", next.interface) ||
-        !STR(l, "address", next.address) || !STR(l, "fingerprint", next.fingerprint) ||
-        !STR(l, "state", next.link_state) || !act || !json_object_is_type(act, json_type_boolean) ||
-        !prt || !json_object_is_type(prt, json_type_int)) return 0;
-    if (jobj_get(t, "esp_reason") && !STR(t, "esp_reason", next.esp_reason)) return 0;
-    if ((opt = jobj_get(t, "repair_blocked")) != NULL) {
-        if (!json_object_is_type(opt, json_type_boolean)) return 0;
-        next.repair_blocked = json_object_get_boolean(opt);
-    }
-    next.active = json_object_get_boolean(act);
-    long long port = json_object_get_int64(prt);
-    if (port < 0 || port > 65535 || (next.active && (!port || !next.address[0] || !next.fingerprint[0]))) return 0;
-    next.port = (int)port;
+    const unsigned req = JSON_F_REQUIRED, text = JSON_F_NO_CTRL | req;
+    const struct json_field target[] = {
+        { "state", JSON_F_STR, next.state, sizeof next.state, text },
+        { "device", JSON_F_STR, next.device, sizeof next.device, text },
+        { "uuid", JSON_F_STR, next.uuid, sizeof next.uuid, text },
+        { "mount", JSON_F_STR, next.mount, sizeof next.mount, text },
+        { "swap", JSON_F_STR, next.swap, sizeof next.swap, text },
+        { "esp", JSON_F_STR, next.esp, sizeof next.esp, text },
+        { "esp_reason", JSON_F_STR, next.esp_reason, sizeof next.esp_reason, JSON_F_NO_CTRL },
+        { "repair_blocked", JSON_F_BOOL, &next.repair_blocked, 0, JSON_F_STRICT },
+    }, link[] = {
+        { "interface", JSON_F_STR, next.interface, sizeof next.interface, text },
+        { "address", JSON_F_STR, next.address, sizeof next.address, text },
+        { "fingerprint", JSON_F_STR, next.fingerprint, sizeof next.fingerprint, text },
+        { "state", JSON_F_STR, next.link_state, sizeof next.link_state, text },
+        { "active", JSON_F_BOOL, &next.active, 0, req },
+        { "port", JSON_F_INT, &next.port, 0, req },
+    };
+    if (!d || !a || jobj_decode_fields(t, target, sizeof target / sizeof *target) < 0 ||
+        jobj_decode_fields(l, link, sizeof link / sizeof *link) < 0 ||
+        (strcmp(next.state, "closed") && strcmp(next.state, "readonly") && strcmp(next.state, "readwrite")) ||
+        next.port < 0 || next.port > 65535 || (next.active && (!next.port || !next.address[0] || !next.fingerprint[0]))) return 0;
     size_t nd = json_object_array_length(d), ni = json_object_array_length(a);
     if (nd > ITEMS_MAX || ni > ITEMS_MAX) return 0;
     next.ndevices = (int)nd; next.ninterfaces = (int)ni;
-    for (int i = 0; i < next.ndevices; i++) {
+    for (size_t i = 0; i < nd; i++) {
         struct device *v = &next.devices[i];
-        struct json_object *o = json_object_array_get_idx(d, (size_t)i), *sz = jobj_get(o, "size");
-        if (!STR(o, "path", v->path) || !STR(o, "label", v->label) || !STR(o, "uuid", v->uuid) ||
-            !STR(o, "model", v->model) || !sz || !json_object_is_type(sz, json_type_int) || strncmp(v->path, "/dev/", 5)) return 0;
-        if ((v->size = json_object_get_int64(sz)) < 0) return 0;
+        const struct json_field fields[] = {
+            { "path", JSON_F_STR, v->path, sizeof v->path, text }, { "label", JSON_F_STR, v->label, sizeof v->label, text },
+            { "uuid", JSON_F_STR, v->uuid, sizeof v->uuid, text }, { "model", JSON_F_STR, v->model, sizeof v->model, text },
+            { "size", JSON_F_I64, &v->size, 0, req },
+        };
+        if (jobj_decode_fields(json_object_array_get_idx(d, i), fields, sizeof fields / sizeof *fields) < 0 ||
+            strncmp(v->path, "/dev/", 5) || v->size < 0) return 0;
     }
-    for (int i = 0; i < next.ninterfaces; i++) {
+    for (size_t i = 0; i < ni; i++) {
         struct interface *v = &next.interfaces[i];
-        struct json_object *o = json_object_array_get_idx(a, (size_t)i), *car = jobj_get(o, "carrier");
-        if (!STR(o, "name", v->name) || !STR(o, "address", v->address) ||
-            !car || !json_object_is_type(car, json_type_boolean) || !v->name[0]) return 0;
-        v->carrier = json_object_get_boolean(car);
+        const struct json_field fields[] = {
+            { "name", JSON_F_STR, v->name, sizeof v->name, text }, { "address", JSON_F_STR, v->address, sizeof v->address, text },
+            { "carrier", JSON_F_BOOL, &v->carrier, 0, req },
+        };
+        if (jobj_decode_fields(json_object_array_get_idx(a, i), fields, sizeof fields / sizeof *fields) < 0 || !v->name[0]) return 0;
     }
-#undef STR
     state = next;
     return 1;
 }
@@ -279,141 +269,170 @@ static int parse_reply(const char *data, size_t len, int code)
     json_object_put(reply);
     return success;
 }
-static void stop_child(const char *reason)
+static int helper_log(const void *data, size_t len, void *arg)
 {
-    if (!child.pid || child.stopping) return;
-    log_text(reason); tell(1, "%s", reason);
-    child.failed = child.stopping = 1;
-    child.stop_at = base_monotonic_ms() + RESCUE_KILL_MS;
-    kill(-child.pid, SIGTERM);
-    close_fd(&child.in);
-    explicit_bzero(child.input, sizeof child.input);
+    if (arg) {
+        if (len > REPLY_MAX - helper.out_len) {
+            log_text(_("Rescue helper reply exceeded the size limit; stopping it."));
+            return -1;
+        }
+        /* The shared sink stores the bytes after this check. */
+    } else {
+        ui_log_feed(&output_log, data, len);
+        output_pane.top = (int)output_log.count;
+    }
+    return 0;
 }
+
+struct helper_launch { enum helper_kind kind; char *const *argv; };
+static int launch_helper(void *opaque)
+{
+    const struct helper_launch *launch = opaque;
+    if (launch->kind == HELPER_TERMINAL) {
+        if ((own_keyboard ? setenv("LOCACHY_KEYMAP_TABLE", RESCUE_KEYMAP, 1) :
+                            unsetenv("LOCACHY_KEYMAP_TABLE")) < 0) return 126;
+    } else signal(SIGPIPE, SIG_DFL);
+    if (launch->kind == HELPER_KEYMAP) umask(0077);
+    execv(launch->argv[0], launch->argv);
+    dprintf(STDERR_FILENO, "rescue: %s: %s\n", launch->argv[0], strerror(errno));
+    return 127;
+}
+
+static void take_screen_back(void)
+{
+    if (!handed_screen) return;
+    console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0;
+}
+
 static int start_helper(const char *command, const char *argument, const char *password)
 {
     if (child.pid) return 0;
-    enum helper_kind kind = !strcmp(command, "reboot") || !strcmp(command, "poweroff") ? HELPER_POWER :
+    int terminal = !strcmp(command, "nmtui") || !strcmp(command, "target-terminal");
+    enum helper_kind kind = terminal ? HELPER_TERMINAL :
+                            !strcmp(command, "reboot") || !strcmp(command, "poweroff") ? HELPER_POWER :
                             !strcmp(command, "keytable") ? HELPER_KEYMAP : HELPER_JSON;
-    int in[2] = { -1, -1 }, out[2] = { -1, -1 }, err[2] = { -1, -1 };
-    char *reply = malloc(REPLY_MAX + 1);
-    if (!reply || pipe2(in, O_CLOEXEC) < 0 || pipe2(out, O_CLOEXEC) < 0 || pipe2(err, O_CLOEXEC) < 0 ||
-        fcntl(in[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(out[0], F_SETFL, O_NONBLOCK) < 0 || fcntl(err[0], F_SETFL, O_NONBLOCK) < 0) goto fail;
-    pid_t pid = fork();
-    if (pid == 0) {
-        setpgid(0, 0); signal(SIGPIPE, SIG_DFL);
-        if (dup2(in[0], STDIN_FILENO) < 0 || dup2(out[1], STDOUT_FILENO) < 0 || dup2(err[1], STDERR_FILENO) < 0) _exit(126);
-        close(in[0]); close(in[1]); close(out[0]); close(out[1]); close(err[0]); close(err[1]);
-        char *const power_argv[] = { RESCUE_SYSTEMCTL, (char *)command, NULL };
-        char *const keymap_argv[] = { RESCUE_KEYTABLE, (char *)argument, RESCUE_KEYMAP, NULL };
-        char *const helper_argv[] = { RESCUE_HELPER, (char *)command, (char *)argument, NULL };
-        if (kind == HELPER_KEYMAP) umask(0077);
-        char *const *av = kind == HELPER_POWER ? power_argv : kind == HELPER_KEYMAP ? keymap_argv : helper_argv;
-        execv(av[0], av);
-        _exit(127);
-    }
-    if (pid < 0) goto fail;
-    setpgid(pid, pid);
-    close(in[0]); close(out[1]); close(err[1]);
-    child = (struct child){ .pid = pid, .kind = kind, .in = in[1], .out = out[0], .err = err[0], .reply = reply,
-                            .deadline = base_monotonic_ms() + RESCUE_TIMEOUT_MS };
-    snprintf(child.command, sizeof child.command, "%s", command);
-    child.input_len = password ? strlen(password) : 0;
-    if (child.input_len) memcpy(child.input, password, child.input_len); else close_fd(&child.in);
-    reply[0] = '\0';
-    char line[384];
-    snprintf(line, sizeof line, "> %s%s%s", command, argument ? " " : "", argument ? argument : "");
-    log_text(line);
-    tell(0, _("Running: %s (close requests stop it, then clean up)."), command);
-    return 1;
-fail:
-    free(reply);
-    for (int i = 0; i < 2; i++) { close_fd(&in[i]); close_fd(&out[i]); close_fd(&err[i]); }
-    tell(1, _("Cannot start rescue helper: %s"), strerror(errno));
-    return 0;
-}
-static void read_pipe(int *fd, int json)
-{
-    if (*fd < 0) return;
-    struct pollfd p = { .fd = *fd, .events = POLLIN };
-    if (poll(&p, 1, 0) <= 0) return;
-    char buf[8192];
-    for (int reads = 0; reads < 8; reads++) {
-        ssize_t n = read(*fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-        if (n <= 0) { if (n < 0) child.failed = 1; close_fd(fd); return; }
-        if (json && child.kind != HELPER_POWER) {
-            if (child.len + (size_t)n > REPLY_MAX) {
-                stop_child(_("Rescue helper reply exceeded the size limit; stopping it."));
-                close_fd(fd); return;
-            }
-            memcpy(child.reply + child.len, buf, (size_t)n);
-            child.reply[child.len += (size_t)n] = '\0';
-        } else {
-            ui_log_feed(&output_log, buf, (size_t)n);
-            output_pane.top = (int)output_log.count;
+    char *const power[] = { RESCUE_SYSTEMCTL, (char *)command, NULL };
+    char *const keymap[] = { RESCUE_KEYTABLE, (char *)argument, RESCUE_KEYMAP, NULL };
+    char *const command_argv[] = { RESCUE_HELPER, (char *)command, (char *)argument, NULL };
+    char *const nmtui[] = { RESCUE_TERM, RESCUE_NMTUI, NULL };
+    char *const target[] = { RESCUE_TERM, RESCUE_HELPER, "target-terminal", NULL };
+    struct helper_launch launch = { kind, terminal ? (command[0] == 'n' ? nmtui : target) :
+                                     kind == HELPER_POWER ? power : kind == HELPER_KEYMAP ? keymap : command_argv };
+    struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + RESCUE_TIMEOUT_MS };
+    size_t input_len = password ? strlen(password) : 0;
+    child.kind = kind;
+    if (kind == HELPER_JSON && !(child.reply = malloc(REPLY_MAX + 1))) goto fail;
+    if (terminal && !windowed()) { textsel_clear(); pointer_release(); keys_release(); screen_release(); handed_screen = 1; }
+    if (input_len) memcpy(child.input, password, input_len);
+    struct base_child_spec spec = {
+        .flags = BASE_CHILD_GROUP | (terminal ? 0 : BASE_CHILD_CLOSE_FDS | BASE_CHILD_DEFAULT_NULL),
+        .input = input_len ? child.input : NULL, .input_len = input_len,
+        .deadline = terminal ? NULL : &deadline, .grace_ms = RESCUE_KILL_MS,
+        .entry = launch_helper, .entry_arg = &launch,
+    };
+    if (!terminal) {
+        spec.err.feed = spec.out.feed = helper_log;
+        if (child.reply) {
+            spec.out.buf = spec.out.arg = child.reply;
+            spec.out.cap = REPLY_MAX + 1;
         }
     }
+    if (base_child_start(&helper, &spec) < 0) goto fail;
+    child.pid = helper.pid;
+    snprintf(child.command, sizeof child.command, "%s", command);
+    if (terminal) { tell(0, "%s", argument); log_text(notice); }
+    else {
+        char line[384];
+        snprintf(line, sizeof line, "> %s%s%s", command, argument ? " " : "", argument ? argument : "");
+        log_text(line);
+        tell(0, _("Running: %s (close requests stop it, then clean up)."), command);
+    }
+    return 1;
+fail: {
+    int error = errno;
+    free(child.reply); child.reply = NULL;
+    explicit_bzero(child.input, sizeof child.input);
+    take_screen_back();
+    tell(1, terminal ? _("Cannot start %s: %s") : _("Cannot start rescue helper (%s): %s"), command, strerror(error));
+    return 0;
 }
+}
+
 static void pump_child(void)
 {
     if (!child.pid) return;
-    int64_t now = base_monotonic_ms();
-    if (child.in >= 0) {
-        struct pollfd p = { .fd = child.in, .events = POLLOUT };
-        if (poll(&p, 1, 0) > 0) {
-            ssize_t n = write(child.in, child.input + child.sent, child.input_len - child.sent);
-            if (n > 0) child.sent += (size_t)n;
-            else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-                stop_child(_("Rescue helper did not accept the secret; stopping it."));
-            if (child.sent == child.input_len) { close_fd(&child.in); explicit_bzero(child.input, sizeof child.input); }
+    struct pollfd fds[BASE_CHILD_POLL_MAX];
+    size_t n = base_child_pollfds(&helper, fds, NULL);
+    int ready = n ? poll(fds, (nfds_t)n, 0) : 0;
+    if (ready < 0 && errno != EINTR) {
+        log_text(strerror(errno));
+        child.stopped = 1;
+        base_child_terminate(&helper);
+    }
+    if (ready <= 0) n = 0;
+    int rc = base_child_step(&helper, fds, n), error = errno;
+    /* Snapshot the live descriptors without transferring ownership. */
+    child.in = helper.fd[0]; child.out = helper.fd[1]; child.err = helper.fd[2];
+    if (child.in < 0 && child.input[0]) {
+        explicit_bzero(child.input, sizeof child.input);
+        if (!child.stopped && helper.in_off != helper.spec.input_len && !helper.error) {
+            log_text(_("Rescue helper did not accept the secret; stopping it."));
+            child.stopped = 1;
+            base_child_terminate(&helper);
         }
     }
-    read_pipe(&child.out, 1); read_pipe(&child.err, 0);
-    if (!child.reaped) {
-        pid_t rc = waitpid(child.pid, &child.status, WNOHANG);
-        if (rc == child.pid || (rc < 0 && errno == ECHILD)) {
-            child.reaped = 1; if (rc < 0) child.failed = 1;
-            child.drain_at = now + RESCUE_KILL_MS;
+    if (helper.phase == BC_DRAINING && helper.spec.deadline && !child.drain_limited) {
+        int64_t limit = base_monotonic_ms() + RESCUE_KILL_MS;
+        if (limit <= helper.deadline.at_ms) {
+            helper.deadline.at_ms = limit;
+            child.drain_limited = 1;
         }
     }
-    if (child.kind != HELPER_TERMINAL && now >= child.deadline && !child.stopping)
-        stop_child(_("Rescue helper timed out; stopping it. State must be checked again."));
-    if (child.stopping && now >= child.stop_at) kill(-child.pid, SIGKILL);
-    if (child.reaped && (child.out >= 0 || child.err >= 0) && now >= child.drain_at) {
-        kill(-child.pid, SIGKILL); close_fd(&child.out); close_fd(&child.err); child.failed = 1;
-        log_text(_("A helper descendant kept its output open; the operation was not verified."));
+    if (!rc) return;
+    /* Keep an unreapable process accounted for without blocking input. */
+    if (!helper.reaped) {
+        pid_t pid = waitpid(child.pid, &helper.status, WNOHANG);
+        if (!pid || (pid < 0 && errno != ECHILD)) return;
+        helper.reaped = 1;
     }
-    if (!child.reaped || child.out >= 0 || child.err >= 0) return;
+    base_child_close(&helper);
+    if (rc < 0) {
+        if (error == ETIMEDOUT)
+            log_text(child.drain_limited ? _("A helper descendant kept its output open; the operation was not verified.") :
+                                           _("Rescue helper timed out; stopping it. State must be checked again."));
+        else if (error != ECANCELED) log_text(strerror(error));
+    }
     if (output_log.used) ui_log_feed(&output_log, "\n", 1);
     enum helper_kind kind = child.kind;
-    int cleanup = !strcmp(child.command, "cleanup");
-    int code = WIFEXITED(child.status) ? WEXITSTATUS(child.status) : -1, success = 0;
+    int cleanup = !strcmp(child.command, "cleanup"), failed = rc < 0 || child.stopped;
+    int code = WIFEXITED(helper.status) ? WEXITSTATUS(helper.status) : -1, success = 0;
     if (kind == HELPER_POWER) {
-        if (code != 0 || child.failed) tell(1, _("%s failed (status %d); the closed rescue session remains on screen."), child.command, code);
+        if (code != 0 || failed) tell(1, _("%s failed (status %d); the closed rescue session remains on screen."), child.command, code);
         else tell(0, "%s", _("Shutdown requested. Waiting for the live system."));
         log_text(notice);
     } else if (kind == HELPER_KEYMAP) {
-        if (!child.failed && code == 0 && keys_layout_load(RESCUE_KEYMAP) == 0) {
+        if (!failed && code == 0 && keys_layout_load(RESCUE_KEYMAP) == 0) {
             snprintf(keyboard, sizeof keyboard, "%s", next_keyboard); own_keyboard = 1;
             tell(0, _("Rescue keyboard layout: %s. F2 can show a passphrase to check it."), keyboard);
         } else tell(1, "%s", _("Keyboard layout was not changed; check keytable output."));
     } else if (kind == HELPER_TERMINAL) {
-        if (handed_screen) { console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0; }
-        if (code != 0 || child.failed) { tell(1, _("%s failed (status %d); Rescue remains open."), child.command, code); log_text(notice); }
+        take_screen_back();
+        if (code != 0 || failed) { tell(1, _("%s failed (status %d); Rescue remains open."), child.command, code); log_text(notice); }
     } else {
         known = 0; notice_error = 0;
-        if (!child.failed && child.reply && child.len) success = parse_reply(child.reply, child.len, code);
+        if (!failed && helper.out_len) success = parse_reply(child.reply, helper.out_len, code);
         if (!success && !notice_error) tell(1, _("%s failed (status %d); state is not verified. Inspect the output."), child.command, code);
     }
-    if (child.stopping) kill(-child.pid, SIGKILL);
-    close_fd(&child.in); explicit_bzero(child.input, sizeof child.input); free(child.reply);
+    explicit_bzero(child.input, sizeof child.input);
+    free(child.reply);
     child = (struct child){ .in = -1, .out = -1, .err = -1 };
     if (cleanup && exiting) {
         if (success && !strcmp(state.state, "closed") && !state.active) {
             say("rescue: session cleanup verified");
             if (boot_session && !signal_exit) {
                 session_closed = 1; exiting = closed_selected = 0; wipe_secrets(); textsel_clear();
+                rescue_app.list_sel = rescue_app.list_top = 0;
+                rescue_app.focus = UI_FOCUS_LIST;
                 tell(0, "%s", _("All rescue resources are closed. Choose what to do next."));
             } else done = 1;
         } else {
@@ -423,7 +442,7 @@ static void pump_child(void)
         }
     } else if (exiting) {
         if (!start_helper("cleanup", NULL, NULL)) { exiting = 0; key_close_kept(); }
-    } else if (kind == HELPER_TERMINAL && code == 0) start_helper("status", NULL, NULL);
+    } else if (kind == HELPER_TERMINAL && !failed && code == 0) start_helper("status", NULL, NULL);
 }
 static void begin_exit(void)
 {
@@ -431,28 +450,18 @@ static void begin_exit(void)
     if (exiting) return;
     if (session_closed && !child.pid) { if (signal_exit) done = 1; return; }
     exiting = 1;
-    if (child.pid) stop_child(_("Stopping the current operation before session cleanup."));
-    else if (!start_helper("cleanup", NULL, NULL)) exiting = 0;
+    if (child.pid) {
+        ui_notice_set(&rescue_notice, THEME_ERROR, "%s", _("Stopping the current operation before session cleanup."));
+        log_text(notice);
+        child.stopped = 1;
+        base_child_terminate(&helper);
+        explicit_bzero(child.input, sizeof child.input);
+    } else if (!start_helper("cleanup", NULL, NULL)) exiting = 0;
 }
-static void help_cb(void *arg) { (void)arg; if (ui_help(_("Rescue keys"), rescue_keys) == ACT_QUIT) begin_exit(); }
-static void copy_notice(int status, const char *msg, void *arg)
+static void help_cb(void *arg)
 {
-    int always_err = arg != NULL;
-    if (msg && msg[0]) tell(always_err || (status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY), "%s", msg);
-}
-static void copy_value(int primary, const char *text)
-{
-    char msg[512];
-    int error = textsel_copy(primary, text, msg, sizeof msg) == 1;
-    if (msg[0]) tell(error, "%s", msg);
-}
-static size_t helper_pollfds(void)
-{
-    size_t n = 0;
-    const int fds[] = { child.out, child.err };
-    for (size_t i = 0; i < sizeof fds / sizeof *fds; i++)
-        if (fds[i] >= 0) child_fds[n++] = (struct pollfd){ .fd = fds[i], .events = POLLIN };
-    return n;
+    (void)arg;
+    if (ui_help(rescue_app.help.title, rescue_app.help.lines) == ACT_QUIT) begin_exit();
 }
 static int modal_wait_cb(void *arg)
 {
@@ -460,8 +469,10 @@ static int modal_wait_cb(void *arg)
     if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); return K_CLOSE; }
     pump_child();
     if (done || exiting) return K_CLOSE;
-    size_t nf = helper_pollfds();
-    int key = nf ? key_poll_many(child_fds, nf, 50) : key_poll_timeout(-1, child.pid ? 50 : 500);
+    int timeout = 500;
+    size_t nf = child.pid ? base_child_pollfds(&helper, child_fds, &timeout) : 0;
+    if (child.pid && helper.phase == BC_DONE) timeout = 20;
+    int key = nf ? key_poll_many(child_fds, nf, timeout) : key_poll_timeout(-1, timeout);
     if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); return K_CLOSE; }
     pump_child();
     return key;
@@ -476,6 +487,12 @@ static int secret_validate(const char *buf, void *arg)
     return 1;
 }
 
+static void rescue_copy_notice(int status, const char *msg, void *arg)
+{
+    (void)arg;
+    if (msg && *msg) textsel_copy_notice(status, msg, &rescue_notice);
+}
+
 /* Secret prompt with F2 reveal toggle; never passes secret bytes to textsel,
  * supports full SECRET_MAX length, and wipes buffers before returning. */
 static int prompt_secret(const char *title, const char *subtitle, char *out, size_t size, int min_chars)
@@ -484,7 +501,7 @@ static int prompt_secret(const char *title, const char *subtitle, char *out, siz
     static const struct ui_edit_spec spec = {
         .flags = UI_EDIT_PASSWORD | UI_EDIT_NO_COPY | UI_EDIT_RANGE | UI_EDIT_PASTE |
                  UI_EDIT_READLINE | UI_EDIT_SECRET_LINE,
-        .notice = copy_notice,
+        .notice = rescue_copy_notice,
     };
     snprintf(hint, sizeof hint, _("Keyboard: %s   F2 shows/hides the input so you can check the layout."), keyboard);
     struct ui_prompt p = {
@@ -501,20 +518,6 @@ static int prompt_secret(const char *title, const char *subtitle, char *out, siz
     explicit_bzero(buf, sizeof buf);
     return ok;
 }
-static int cmp_keymap_name(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
-static int add_keymap_name(const char *path, const struct stat *st, int kind, struct FTW *ftw)
-{
-    (void)st;
-    const char *base = path + ftw->base, *dot = strstr(base, ".map");
-    if (kind != FTW_F || !dot || (dot[4] && strcmp(dot + 4, ".gz") != 0) || nkeymap_names >= KEYMAPS_MAX ||
-        dot <= base || dot - base >= KEYMAP_NAME_MAX) return 0;
-    char name[KEYMAP_NAME_MAX];
-    snprintf(name, sizeof name, "%.*s", (int)(dot - base), base);
-    if (strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.") != strlen(name)) return 0;
-    for (int i = 0; i < nkeymap_names; i++) if (strcmp(keymap_names[i], name) == 0) return 0;
-    snprintf(keymap_names[nkeymap_names++], sizeof keymap_names[0], "%s", name);
-    return 0;
-}
 static void apply_layout_name(const char *name)
 {
     if (!name || !name[0] || strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.+") != strlen(name)) {
@@ -526,34 +529,17 @@ static void apply_layout_name(const char *name)
 }
 static const char *pick_label_cb(int i, char *buf, size_t size, void *arg)
 {
-    int kind = *(const int *)arg;
-    if (kind == 0) {
+    if (!*(const int *)arg) {
         const struct device *d = &state.devices[i];
         char sz[64]; text_human_size(d->size, sz, sizeof sz);
         snprintf(buf, size, "%s | %s | %s | %s | UUID %s", d->path, sz, d->label, d->model, d->uuid);
         return buf;
     }
-    if (kind == 1) {
-        const struct interface *v = &state.interfaces[i];
-        snprintf(buf, size, "%s | %s | %s", v->name, v->address, v->carrier ? _("carrier present") : _("no carrier"));
-        return buf;
-    }
-    return keymap_names[i];
+    const struct interface *v = &state.interfaces[i];
+    snprintf(buf, size, "%s | %s | %s", v->name, v->address, v->carrier ? _("carrier present") : _("no carrier"));
+    return buf;
 }
-static int keymap_is_current_cb(int i, void *arg) { (void)arg; return strcmp(keymap_names[i], keyboard) == 0; }
-struct keymap_pick_ctx { int kind; const char *quick; char typed[128]; };
-static int keymap_count_cb(void *arg)
-{
-    struct keymap_pick_ctx *ctx = arg;
-    ctx->typed[0] = '\0';
-    return nkeymap_names;
-}
-static int keymap_match_cb(int i, const char *flt, void *arg)
-{
-    struct keymap_pick_ctx *ctx = arg;
-    snprintf(ctx->typed, sizeof ctx->typed, "%s", flt);
-    return str_find_ci(keymap_names[i], flt) != NULL;
-}
+struct keymap_pick_ctx { const char *quick; char typed[128]; };
 static int keymap_key_cb(int key, int mods, int sel_item, void *arg)
 {
     (void)mods;
@@ -562,11 +548,9 @@ static int keymap_key_cb(int key, int mods, int sel_item, void *arg)
     if (key == '\n' && sel_item < 0 && ctx->typed[0]) { ctx->quick = ctx->typed; return -1; }
     if (key == K_F1 + 3) {
         char custom[64] = "";
-        struct ui_prompt pr = {
-            .bar_title = _("Rescue"), .title = _("Enter console or XKB layout name"),
-            .on_help = help_cb, .modal = { .wait = modal_wait_cb },
-        };
-        int r = ui_prompt_line(&pr, custom, sizeof custom);
+        int r = ui_prompt_ask(&(struct ui_prompt){ .bar_title = _("Rescue"), .on_help = help_cb,
+                                                  .modal = { .wait = modal_wait_cb } },
+                              _("Enter console or XKB layout name"), custom, sizeof custom, 0);
         if (r == UI_FORM_QUIT) return UI_FORM_QUIT;
         if (r == 1 && custom[0]) { snprintf(ctx->typed, sizeof ctx->typed, "%s", custom); ctx->quick = ctx->typed; return -1; }
         return 1;
@@ -583,33 +567,13 @@ static int run_confirm_yes(const char *title, const char *text, const char *yes_
     if (r == UI_FORM_QUIT) { begin_exit(); return -1; }
     return r;
 }
-static void launch_term(const char *cmd_name, char *const argv[], const char *open_msg)
-{
-    if (!windowed()) { textsel_clear(); pointer_release(); keys_release(); screen_release(); handed_screen = 1; }
-    pid_t pid = fork();
-    if (pid == 0) {
-        setpgid(0, 0);
-        if (own_keyboard) setenv("LOCACHY_KEYMAP_TABLE", RESCUE_KEYMAP, 1); else unsetenv("LOCACHY_KEYMAP_TABLE");
-        execv(RESCUE_TERM, argv); _exit(127);
-    }
-    if (pid < 0) {
-        if (handed_screen) { console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0; }
-        tell(1, _("Cannot start %s: %s"), cmd_name, strerror(errno)); return;
-    }
-    setpgid(pid, pid);
-    child = (struct child){ .pid = pid, .in = -1, .out = -1, .err = -1, .kind = HELPER_TERMINAL };
-    snprintf(child.command, sizeof child.command, "%s", cmd_name);
-    tell(0, "%s", open_msg);
-    log_text(notice);
-}
 static void do_action(int which)
 {
     if (which == A_EXIT) { begin_exit(); return; }
     if (child.pid) { tell(1, "%s", _("Wait for the current operation, or Exit to stop it and clean up.")); return; }
     if (which == A_SCAN || which == A_STATUS) { start_helper(which == A_SCAN ? "scan" : "status", NULL, NULL); return; }
     if (which == A_NETWORK) {
-        char *const argv[] = { RESCUE_TERM, RESCUE_NMTUI, NULL };
-        launch_term("nmtui", argv, _("Network configuration (nmtui) is open. Exit it to return to Rescue."));
+        start_helper("nmtui", _("Network configuration (nmtui) is open. Exit it to return to Rescue."), NULL);
         return;
     }
     if (which == A_KEYMAP) {
@@ -617,32 +581,42 @@ static void do_action(int which)
             tell(0, "%s", _("In a Wayland window, change the keyboard layout in desktop settings; Rescue uses that window's keys."));
             return;
         }
-        if (!keymaps_loaded) {
-            keymaps_loaded = 1; nkeymap_names = 0;
+        static char keymap_names[KEYMAPS_MAX][KEYMAP_NAME_MAX];
+        static int nkeymap_names = -1;
+        if (nkeymap_names < 0) {
             const char *dir = getenv("LOCACHY_KEYMAPS_DIR");
-            nftw(dir && dir[0] ? dir : RESCUE_KBD_KEYMAPS, add_keymap_name, 16, FTW_PHYS);
-            int has_us = 0;
-            for (int i = 0; i < nkeymap_names; i++) if (!strcmp(keymap_names[i], "us")) has_us = 1;
-            if (!has_us && nkeymap_names < KEYMAPS_MAX) snprintf(keymap_names[nkeymap_names++], sizeof keymap_names[0], "us");
-            if (nkeymap_names > 1) qsort(keymap_names, (size_t)nkeymap_names, sizeof keymap_names[0], cmp_keymap_name);
+            nkeymap_names = keys_list_keymaps(dir && dir[0] ? dir : RESCUE_KBD_KEYMAPS,
+                                              keymap_names, KEYMAPS_MAX - 1);
+            if (nkeymap_names < 0) nkeymap_names = 0;
+            int pos = 0;
+            while (pos < nkeymap_names && strcmp(keymap_names[pos], "us") < 0) pos++;
+            if (pos == nkeymap_names || strcmp(keymap_names[pos], "us")) {
+                memmove(keymap_names + pos + 1, keymap_names + pos, (size_t)(nkeymap_names - pos) * sizeof *keymap_names);
+                strcpy(keymap_names[pos], "us");
+                nkeymap_names++;
+            }
         }
-        int init = 0, chosen = -1;
-        for (int i = 0; i < nkeymap_names; i++) if (!strcmp(keymap_names[i], keyboard)) { init = i; break; }
-        struct keymap_pick_ctx ctx = { .kind = 2 };
-        struct ui_pick p = {
-            .bar_title = _("Rescue"), .title = _("Keyboard layout"),
+        int init = 0, current = -1;
+        const char *items[KEYMAPS_MAX];
+        for (int i = 0; i < nkeymap_names; i++) {
+            items[i] = keymap_names[i];
+            if (!strcmp(items[i], keyboard)) init = current = i;
+        }
+        struct keymap_pick_ctx ctx = { 0 };
+        struct ui_edit query;
+        ui_edit_init(&query, NULL, ctx.typed, sizeof ctx.typed, NULL);
+        int chosen = ui_pick_strings(&(struct ui_pick){
+            .bar_title = _("Rescue"),
             .subtitle = _("Type to filter; F2: US   F3: Japanese JIS   F4: custom   Enter: apply   Esc: cancel"),
-            .count_fn = keymap_count_cb, .initial = init, .filterable = 1, .show_back = 1,
-            .label = pick_label_cb, .match = keymap_match_cb, .is_current = keymap_is_current_cb,
+            .query = &query, .filterable = 1, .show_back = 1, .current = &current,
             .on_key = keymap_key_cb, .on_help = help_cb, .arg = &ctx, .modal = { .wait = modal_wait_cb },
-        };
-        int r = ui_pick_run(&p, &chosen);
-        if (r == UI_FORM_QUIT) { begin_exit(); return; }
+        }, _("Keyboard layout"), items, nkeymap_names, init);
+        if (chosen == UI_FORM_QUIT) { begin_exit(); return; }
         if (ctx.quick) apply_layout_name(ctx.quick);
-        else if (r == 1 && chosen >= 0 && chosen < nkeymap_names) {
-            const char *pick = keymap_names[chosen];
+        else if (chosen >= 0) {
+            const char *pick = items[chosen];
             for (int i = 0; ctx.typed[0] && i < nkeymap_names; i++)
-                if (strcmp(keymap_names[i], ctx.typed) == 0) { pick = keymap_names[i]; break; }
+                if (!strcmp(items[i], ctx.typed)) { pick = items[i]; break; }
             apply_layout_name(pick);
         } else tell(0, "%s", _("Cancelled; nothing was requested."));
         return;
@@ -672,6 +646,7 @@ static void do_action(int which)
         if (r == UI_FORM_QUIT) { begin_exit(); return; }
         count = link ? state.ninterfaces : state.ndevices;
         if (r != 1 || chosen < 0 || chosen >= count) { tell(0, "%s", _("Cancelled; nothing was requested.")); return; }
+        char pending[256];
         snprintf(pending, sizeof pending, "%s", link ? state.interfaces[chosen].name : state.devices[chosen].path);
         notice[0] = '\0';
         if (!link) {
@@ -706,8 +681,7 @@ static void do_action(int which)
         }
     } else if (which == A_TERMINAL) {
         if (strcmp(state.state, "readwrite")) { tell(1, "%s", _("Target terminal requires explicitly enabled read/write repair.")); return; }
-        char *const argv[] = { RESCUE_TERM, RESCUE_HELPER, "target-terminal", NULL };
-        launch_term("target-terminal", argv, _("Target terminal is open. Exit it to return to Rescue."));
+        start_helper("target-terminal", _("Target terminal is open. Exit it to return to Rescue."), NULL);
     }
 }
 __attribute__((format(printf, 2, 3)))
@@ -736,18 +710,6 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
     textsel_frame();
     if (area.rows < 4 || area.cols < 20) {
         screen_text(area.col + 1, area.row, _("Enlarge the Rescue window. Ctrl+Q exits with cleanup."), ERROR, BG);
-        return;
-    }
-    if (session_closed) {
-        screen_text(area.col + 2, area.row, _("Rescue session closed"), ACCENT_TEXT, BG);
-        screen_text(area.col + 2, area.row + 2, _("The debug link is stopped and target filesystems are unmounted."), FG, BG);
-        const char *items[3] = { _("Start a new rescue session"), _("Reboot"), _("Power off") };
-        for (int i = 0; i < 3 && area.row + 4 + i * 2 < area.row + area.rows; i++) {
-            int on = closed_selected == i;
-            screen_fill(area.col + 1, area.row + 4 + i * 2, area.cols > 2 ? area.cols - 2 : 0, 1, on ? BAR : BG);
-            screen_text(area.col + 2, area.row + 4 + i * 2, items[i], on ? ACCENT_TEXT : FG, on ? BAR : BG);
-            ui_hit(area.col + 1, area.row + 4 + i * 2, area.cols > 2 ? area.cols - 2 : 0, 1, HIT_CLOSED + i);
-        }
         return;
     }
     int status_h = base_clamp(area.rows / 2, 3, 10);
@@ -798,17 +760,42 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
         screen_text(area.col + 1, act_y + 1 + i, line, on ? ACCENT_TEXT : FG, on ? BAR : BG);
         ui_hit(area.col, act_y + 1 + i, area.cols, 1, UI_APP_HIT_LIST + i);
     }
-    textsel_draw(ON_ACCENT, ACCENT);
 }
-static void sync_app(struct ui_app *app)
+
+static void closed_header(struct ui_rect area, void *arg)
 {
-    size_t nf = helper_pollfds();
-    app->extra_fds = nf ? child_fds : NULL;
-    app->nextra_fds = nf;
-    app->timeout_ms = child.pid ? 50 : 500;
-    app->notice = notice;
-    app->notice_role = notice_error ? THEME_ERROR : THEME_ACCENT_TEXT;
+    (void)arg;
+    ui_put_fit(area.col + 2, area.row, _("Rescue session closed"), area.cols - 2, 0, ACCENT_TEXT, BG);
+    if (area.rows > 2)
+        ui_put_fit(area.col + 2, area.row + 2, _("The debug link is stopped and target filesystems are unmounted."),
+                   area.cols - 2, 0, FG, BG);
+}
+
+static void closed_row(int i, struct ui_rect area, int selected, int focused, void *arg)
+{
+    (void)focused; (void)arg;
+    const char *const items[] = { N_("Start a new rescue session"), N_("Reboot"), N_("Power off") };
+    ui_put_fit(area.col + 2, area.row, _(items[i]), area.cols - 2, 1, selected ? ACCENT_TEXT : FG, selected ? BAR : BG);
+}
+
+static void rescue_post_paint(struct ui_app *app, void *arg)
+{
+    (void)app; (void)arg;
+    if (!session_closed && !handed_screen) textsel_draw(ON_ACCENT, ACCENT);
+}
+
+static void sync_app(struct ui_app *app, void *arg)
+{
+    (void)arg;
+    app->timeout_ms = 500;
+    app->extra_fds = child_fds;
+    app->nextra_fds = child.pid ? base_child_pollfds(&helper, child_fds, &app->timeout_ms) : 0;
+    if (child.pid && helper.phase == BC_DONE) app->timeout_ms = 20;
     app->pane_visible = !session_closed && !handed_screen;
+    app->draw_body = session_closed ? NULL : draw_body_cb;
+    app->header_rows = session_closed ? 3 : 0;
+    app->list_count = session_closed ? 3 : NACTIONS;
+    if (session_closed && child.pid) app->list_sel = closed_selected;
     output_pane.nlines = (int)(output_log.count + !!output_log.used);
     output_pane.bg = PANE; output_pane.fg = FG;
     snprintf(output_hdr, sizeof output_hdr, _("Output (%d lines)%s"), output_pane.nlines, child.pid ? _(" (running)") : "");
@@ -833,7 +820,6 @@ static int rescue_on_tick(struct ui_app *app, void *arg)
     if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); }
     pump_child();
     if (done) return UI_APP_EXIT;
-    sync_app(app);
     if (handed_screen) { app->dirty = 0; return UI_APP_CONT; }
     return UI_APP_REDRAW;
 }
@@ -847,42 +833,29 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
     if (exiting) return UI_APP_CONT;
     if (ev == UI_APP_EV_POINTER && ptr && ptr->event) {
         const struct pointer_event *e = ptr->event;
+        if (session_closed) return UI_APP_CONT;
         if (e->cancelled) { textsel_pointer(e, 0); return UI_APP_REDRAW; }
         if (e->wheel) {
-            if (session_closed) closed_selected = base_clamp(closed_selected - e->wheel, 0, 2);
-            else if (index == HIT_STATUS) status_scroll -= e->wheel * 3;
+            if (index == HIT_STATUS) status_scroll -= e->wheel * 3;
             else app->list_sel = base_clamp(app->list_sel - e->wheel, 0, NACTIONS - 1);
             return UI_APP_REDRAW;
         }
-        if (!session_closed && textsel_pointer_copy(e, index == HIT_STATUS,
-                                                     copy_notice, NULL) != TEXTSEL_NONE) return UI_APP_REDRAW;
-        if (e->pressed && e->button == BTN_LEFT && session_closed && index >= HIT_CLOSED && index < HIT_CLOSED + 3) {
-            closed_selected = index - HIT_CLOSED; key = '\n'; goto closed_key;
-        }
-        return UI_APP_CONT;
-    }
-    if (ev == UI_APP_EV_ACTIVATE && !session_closed) {
-        do_action(index); sync_app(app);
-        if (handed_screen) { app->dirty = 0; return UI_APP_CONT; }
-        return done ? UI_APP_EXIT : UI_APP_REDRAW;
+        return textsel_pointer_copy(e, index == HIT_STATUS, rescue_copy_notice, NULL) != TEXTSEL_NONE ?
+               UI_APP_REDRAW : UI_APP_CONT;
     }
     if (ev == UI_APP_EV_BUTTON) { key = index; mods = 0; }
-    else if (ev != UI_APP_EV_KEY) return UI_APP_CONT;
+    else if (ev != UI_APP_EV_KEY && ev != UI_APP_EV_ACTIVATE) return UI_APP_CONT;
     if (session_closed) {
-closed_key:
         if (child.pid) return UI_APP_CONT;
-        if (key == K_UP || key == K_DOWN || key == K_BOL || key == K_EOL) {
-            closed_selected = base_clamp(key == K_BOL ? 0 : key == K_EOL ? 2 : closed_selected + (key == K_UP ? -1 : 1), 0, 2);
-            return UI_APP_REDRAW;
-        }
-        if (key == 'r') closed_selected = 0;
-        else if (key == 'b') closed_selected = 1;
-        else if (key == 'p') closed_selected = 2;
-        else if (key != '\n' && key != ' ') return UI_APP_CONT;
+        int pick = ev == UI_APP_EV_ACTIVATE ? index : key == 'r' ? 0 : key == 'b' ? 1 : key == 'p' ? 2 :
+                   key == ' ' ? app->list_sel : -1;
+        if (pick < 0) return UI_APP_CONT;
+        closed_selected = app->list_sel = pick;
         if (closed_selected) {
-            int ok = run_confirm_yes(closed_selected == 2 ? _("Power off this computer?") : _("Reboot this computer?"),
+            int poweroff = closed_selected == 2;
+            int ok = run_confirm_yes(poweroff ? _("Power off this computer?") : _("Reboot this computer?"),
                                      _("All rescue resources are closed."), _("Y: confirm"), _("N / Esc: cancel"));
-            if (ok > 0) start_helper(closed_selected == 2 ? "poweroff" : "reboot", NULL, NULL);
+            if (ok > 0) start_helper(poweroff ? "poweroff" : "reboot", NULL, NULL);
             else if (ok == 0) tell(0, "%s", _("Cancelled; the rescue session remains closed."));
         } else {
             session_closed = known = status_scroll = 0;
@@ -891,17 +864,21 @@ closed_key:
             notice[0] = '\0';
             say("rescue: new session"); start_helper("status", NULL, NULL);
         }
-        sync_app(app);
+        return done ? UI_APP_EXIT : UI_APP_REDRAW;
+    }
+    if (ev == UI_APP_EV_ACTIVATE || (app->focus == UI_FOCUS_LIST && (key == '\n' || key == ' '))) {
+        do_action(ev == UI_APP_EV_ACTIVATE ? index : app->list_sel);
+        if (handed_screen) { app->dirty = 0; return UI_APP_CONT; }
         return done ? UI_APP_EXIT : UI_APP_REDRAW;
     }
     int act = key_list_action(key, mods), plain = !(mods & (KEYS_ALT | KEYS_META | KEYS_CTRL));
-    if (act == ACT_HELP) { help_cb(NULL); sync_app(app); return done ? UI_APP_EXIT : UI_APP_REDRAW; }
+    if (ev == UI_APP_EV_BUTTON && key == K_F1) { help_cb(NULL); return done ? UI_APP_EXIT : UI_APP_REDRAW; }
     if (act == ACT_COPY || (plain && (key == 'a' || key == 'f'))) {
-        if (act != ACT_COPY && key == 'a' && known && state.active && ssh[0]) copy_value(0, ssh);
-        else if (act != ACT_COPY && key == 'f' && known && state.fingerprint[0]) copy_value(0, state.fingerprint);
+        if (act != ACT_COPY && key == 'a' && known && state.active && ssh[0]) textsel_copy_to_notice(0, ssh, &rescue_notice);
+        else if (act != ACT_COPY && key == 'f' && known && state.fingerprint[0]) textsel_copy_to_notice(0, state.fingerprint, &rescue_notice);
         else {
             char *t = textsel_get();
-            if (t && t[0]) copy_value(0, t);
+            if (t && t[0]) textsel_copy_to_notice(0, t, &rescue_notice);
             else tell(0, "%s", _("Select status or output text with the pointer; a copies SSH, f copies the fingerprint."));
             free(t);
         }
@@ -912,11 +889,6 @@ closed_key:
         if (key == K_UP || key == K_DOWN || key == K_BOL || key == K_EOL) {
             app->list_sel = base_clamp(key == K_BOL ? 0 : key == K_EOL ? NACTIONS - 1 : app->list_sel + (key == K_UP ? -1 : 1), 0, NACTIONS - 1);
             return UI_APP_REDRAW;
-        }
-        if (key == '\n' || key == ' ') {
-            do_action(app->list_sel); sync_app(app);
-            if (handed_screen) { app->dirty = 0; return UI_APP_CONT; }
-            return done ? UI_APP_EXIT : UI_APP_REDRAW;
         }
     }
     return UI_APP_CONT;
@@ -946,12 +918,13 @@ int main(void)
     say("rescue: started"); start_helper("status", NULL, NULL);
     output_pane.line = output_line_cb; output_pane.put = textsel_put;
     rescue_app = (struct ui_app){
-        .bar_title = _("Rescue"), .list_count = NACTIONS, .single_click_activate = 1,
-        .draw_body = draw_body_cb, .pane = &output_pane, .pane_min_rows = 5, .pane_pct = 38,
-        .focus = UI_FOCUS_LIST, .timeout_ms = 50,
-        .on_tick = rescue_on_tick, .on_event = rescue_on_event, .on_help = help_cb, .on_quit = rescue_on_quit,
+        .bar_title = _("Rescue"), .single_click_activate = 1,
+        .draw_body = draw_body_cb, .draw_row = closed_row, .draw_header = closed_header, .wheel_moves_sel = 1,
+        .pane = &output_pane, .pane_min_rows = 5, .pane_pct = 38,
+        .focus = UI_FOCUS_LIST, .notice_buf = &rescue_notice, .help = { _("Rescue keys"), rescue_keys },
+        .on_tick = rescue_on_tick, .on_event = rescue_on_event, .on_quit = rescue_on_quit,
+        .on_sync = sync_app, .post_paint = rescue_post_paint,
     };
-    sync_app(&rescue_app);
     ui_app_run(&rescue_app);
     ui_log_dispose(&output_log);
     wipe_secrets(); textsel_clear();

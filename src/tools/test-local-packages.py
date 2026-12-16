@@ -1137,7 +1137,7 @@ class LocalPackages(unittest.TestCase):
         self.assertEqual(Path(pkg.SOURCE_PENDING_FILE).read_text().strip(), c2)
         self.assertEqual(Path(pkg.SOURCE_UNBUILT_FILE).read_text().splitlines(), [c2])  # helpers done
         self.assertNotEqual(pkg.recorded_source_commit(), c2)  # not applied yet
-        self.assertTrue(pkg.update_unfinished())
+        self.assertNotEqual(pkg.source_state(), "ready")
 
         # Again, with the same commit: only the tools are updated; nothing moves.
         helpers.clear()
@@ -1160,13 +1160,13 @@ class LocalPackages(unittest.TestCase):
         # Already applied and settled: verifies tools without marking unbuilt.
         Path(pkg.SOURCE_UNBUILT_FILE).unlink()
         self.assertTrue(pkg.finish_source_update())
-        self.assertFalse(pkg.update_unfinished())
+        self.assertEqual(pkg.source_state(), "ready")
         helpers.clear()
         with contextlib.redirect_stdout(io.StringIO()) as settled:
             self.assertEqual(pkg.cmd_source_update([]), 0)
         self.assertEqual(len(helpers), 2)
         self.assertIn("already installed", settled.getvalue())
-        self.assertFalse(pkg.update_unfinished())
+        self.assertEqual(pkg.source_state(), "ready")
         self.assertFalse(Path(pkg.SOURCE_UNBUILT_FILE).exists())
 
         with contextlib.redirect_stderr(io.StringIO()):

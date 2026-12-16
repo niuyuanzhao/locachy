@@ -1,14 +1,5 @@
 #!/bin/bash
-# The time zone of where the network is (service_timezone: settings' Time zone
-# "Automatic"; choosing a zone there removes it): asked of ipinfo.io, which
-# tells it from the address the network has, each time the network's way out
-# changes, and made /etc/localtime. Programs started afterwards (containers
-# too) use it; the bars follow it at once. While full-system Tor carries the
-# network, nothing is asked (through Tor ipinfo.io would see its exit, and
-# nothing goes around it) and the zone stays as it is; settings says why.
-# Under Clash it is asked in either mode: clash-client sends root's requests
-# to that host direct (this service runs as root; a container's go through
-# the proxy).
+# Follow the default route, except through full-system Tor; Clash routes only this root lookup directly.
 set -u
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -27,9 +18,7 @@ NS=${LOCACHY_TIMEZONE_NETNS:-$LOCACHY_NETNS_DEFAULT}
 ZONES=${LOCACHY_TIMEZONE_ZONES:-/usr/share/zoneinfo}
 LOCALTIME=${LOCACHY_TIMEZONE_LOCALTIME:-/etc/localtime}
 
-# Full-system Tor is on (service_tor in rc.conf with its command, as
-# locachy_network.py reads it): tor-enforce sends everything through it.
-# rc.conf unreadable (said): taken as on, so nothing is asked.
+# Treat an unreadable configuration as Tor on: make no lookup.
 tor_on() {
     local rc_tor_on=1 rc_clash_on=0 rc_tor_front=none rc_clash_mode=tun
     locachy_read_network_rc || return 0
@@ -37,22 +26,15 @@ tor_on() {
 }
 
 mon_pid=
-cleanup() {
-    [ -z "$mon_pid" ] || kill "$mon_pid" 2>/dev/null || true
-}
-trap cleanup EXIT
+trap '[ -z "$mon_pid" ] || kill "$mon_pid" 2>/dev/null || true' EXIT
 trap 'exit 0' TERM INT
 
-# Wait briefly at boot for network-client to create the network namespace when
-# running on a real system (/run/netns exists), avoiding a 30 s initial delay.
+# Give network-client a short head start at boot.
 if [ -d /run/netns ]; then
     locachy_wait_netns "$NS" 50 || :
 fi
 
-# last: the route the zone was asked through, or "tor" while Tor kept it
-# (when Tor goes, it is asked again). pending: 1 when a lookup failed or no
-# route is up yet so the monitor retries periodically while still waking
-# immediately on route changes.
+# Retry a failed lookup on a timer as well as on route changes.
 last=
 pending=0
 check_timezone() {
@@ -63,55 +45,43 @@ check_timezone() {
         last=tor
         return
     fi
-    route=$(ip netns exec "$NS" ip route show default 2>/dev/null | head -n 1) || route=
-    if [ -z "$route" ]; then
+    route=$(locachy_netns_run "$NS" ip route show default 2>/dev/null | head -n 1) || route=
+    [ -n "$route" ] || { pending=1; return; }
+    [ "$route" != "$last" ] || return 0
+    zone=$(locachy_netns_run "$NS" curl -fsS --max-time 10 "$LOCACHY_TIMEZONE_URL" 2>/dev/null) || zone=
+    if ! [[ "$zone" =~ ^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$ ]] || [ ! -f "$ZONES/$zone" ]; then
+        tor_on || pending=1
+    elif tor_on; then
+        return 0  # Tor may have taken over during the lookup.
+    elif [ "$(readlink "$LOCALTIME" 2>/dev/null)" = "$ZONES/$zone" ]; then
+        last=$route
+    elif ln -sfn "$ZONES/$zone" "$LOCALTIME.new" && mv -fT "$LOCALTIME.new" "$LOCALTIME"; then
+        echo "timezone-client: $zone"
+        last=$route
+    else
+        rm -f "$LOCALTIME.new"
+        echo "timezone-client: failed to update $LOCALTIME to $zone; will retry" >&2
         pending=1
-        return
-    fi
-    if [ "$route" != "$last" ]; then
-        zone=$(ip netns exec "$NS" curl -fsS --max-time 10 "$LOCACHY_TIMEZONE_URL" 2>/dev/null) || zone=
-        # Not when Tor came while it was asked: the answer may be its exit's.
-        if [[ "$zone" =~ ^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$ ]] && [ -f "$ZONES/$zone" ] && ! tor_on; then
-            if [ "$(readlink "$LOCALTIME" 2>/dev/null)" != "$ZONES/$zone" ]; then
-                if ln -sfn "$ZONES/$zone" "$LOCALTIME.new" && mv -fT "$LOCALTIME.new" "$LOCALTIME"; then
-                    echo "timezone-client: $zone"
-                    last=$route
-                else
-                    rm -f "$LOCALTIME.new"
-                    echo "timezone-client: failed to update $LOCALTIME to $zone; will retry" >&2
-                    pending=1
-                fi
-            else
-                last=$route
-            fi
-        elif ! tor_on; then
-            pending=1
-        fi
     fi
 }
 
 while :; do
     check_timezone
     if ! tor_on && [ -e "/run/netns/$NS" ]; then
-        # Block on NETLINK_ROUTE inside the network namespace (0 Hz idle) and
-        # react immediately when the default route appears or changes.
-        exec 3< <(ip netns exec "$NS" ip -o monitor route 2>/dev/null)
+        # Block on route events in the namespace, not a host poll.
+        exec 3< <(exec ip netns exec "$NS" ip -o monitor route 2>/dev/null)
         mon_pid=$!
         while :; do
-            if [ "$pending" = 0 ] && [ -n "$last" ]; then
-                IFS= read -r -u 3 _ev || break
-            else
-                rc_read=0
-                IFS= read -r -t 30 -u 3 _ev || rc_read=$?
-                if [ "$rc_read" -gt 128 ]; then
-                    check_timezone
-                    tor_on && break
-                    continue
-                fi
-                [ "$rc_read" -eq 0 ] || break
+            wait_args=()
+            if [ "$pending" = 1 ] || [ -z "$last" ]; then wait_args=(-t 30); fi
+            rc_read=0
+            IFS= read -r -u 3 "${wait_args[@]}" _ev || rc_read=$?
+            if [ "$rc_read" -eq 0 ]; then
+                # Coalesce bursts of route updates into one lookup.
+                while IFS= read -r -t 0.3 -u 3 _ev; do :; done
+            elif [ "$rc_read" -le 128 ] || [ "${#wait_args[@]}" -eq 0 ]; then
+                break
             fi
-            # Coalesce bursts of netlink route updates into one lookup.
-            while IFS= read -r -t 0.3 -u 3 _ev; do :; done
             check_timezone
             tor_on && break
         done

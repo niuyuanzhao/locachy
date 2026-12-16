@@ -13,6 +13,7 @@
 #include <wayland-client.h>
 
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
+#include "session.h"
 #include "wl-toplevel.h"
 #include "wl-client.h"
 
@@ -26,15 +27,16 @@ static void wl_toplevel_decode_state(struct wl_array *states, int *activated, in
     }
 }
 
-static int wl_toplevel_set_title(struct wl_toplevel *t, const char *title)
+static void wl_toplevel_resolve_owner(struct wl_toplevel *t)
 {
-    snprintf(t->title, sizeof t->title, "%s", title ? title : "");
-    return open_window_qemu(t->app_id);
-}
-
-static void wl_toplevel_set_app_id(struct wl_toplevel *t, const char *app_id)
-{
-    snprintf(t->app_id, sizeof t->app_id, "%s", app_id ? app_id : "");
+#ifdef CONFIG_GIO
+    if (t->owner->ops->resolve_owner) {
+        const struct base_window_ref ref = { .app_id = t->app_id, .title = t->title };
+        base_window_owner(&ref, t->container, sizeof t->container);
+    }
+#else
+    (void)t;
+#endif
 }
 
 static void wl_toplevel_output_enter(struct wl_toplevel *t, struct wl_output *o)
@@ -71,6 +73,12 @@ struct wl_toplevel *wl_toplevel_next(struct wl_toplevel *t)
     return t->next;
 }
 
+void wl_toplevel_activate(struct wl_toplevel *t, struct wl_seat *seat)
+{
+    if (t->minimized) zwlr_foreign_toplevel_handle_v1_unset_minimized(t->handle);
+    zwlr_foreign_toplevel_handle_v1_activate(t->handle, seat);
+}
+
 const char *wl_toplevel_container(const struct wl_toplevel *t, struct wl_toplevel *first, wl_toplevel_next_fn next)
 {
     for (int depth = 0; t && depth < 8; depth++) {
@@ -91,7 +99,9 @@ static void handle_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, 
 {
     struct wl_toplevel *t = data;
     (void)h;
-    int qemu = wl_toplevel_set_title(t, title);
+    snprintf(t->title, sizeof t->title, "%s", title ? title : "");
+    int qemu = open_window_qemu(t->app_id);
+    if (qemu) wl_toplevel_resolve_owner(t);
     HOOK(t, on_title, t, qemu);
 }
 
@@ -99,7 +109,8 @@ static void handle_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
 {
     struct wl_toplevel *t = data;
     (void)h;
-    wl_toplevel_set_app_id(t, id);
+    snprintf(t->app_id, sizeof t->app_id, "%s", id ? id : "");
+    wl_toplevel_resolve_owner(t);
     HOOK(t, on_app_id, t);
 }
 

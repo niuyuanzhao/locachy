@@ -117,6 +117,18 @@ die() {
     exit 1
 }
 
+canonical_dir() { [[ "$1" = /* && -d "$1" && ! -L "$1" && "$(realpath -e -- "$1")" = "$1" ]]; }
+full_fingerprint() { [[ "$1" =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]]; }
+builder_lock() {
+    local wait_output=${1:-}
+    exec {lock}>"$bdir/lock"
+    if [ -n "$wait_output" ]; then
+        flock -n "$lock" && return 0
+        printf '%s\n' 'locachy-build: waiting for the build that runs now' >&"$wait_output"
+    fi
+    flock -x "$lock"
+}
+
 key_uid= key_gid= providers_file=
 as_builder() {
     if [ -n "$key_uid" ]; then
@@ -140,8 +152,7 @@ no_home() { case ${1:-}:${2:-} in --validate-prepared:--regression|--prepare-bas
 key_root() {
     [ "$(id -u)" = 0 ] || die "--key-root requires root"
     local target=$1 identity
-    [ -d "$target" ] && [ ! -L "$target" ] && [ "$(realpath -e "$target")" = "$target" ] ||
-        die "--key-root must be a canonical directory"
+    canonical_dir "$target" || die "--key-root must be a canonical directory"
     identity=$(awk -F: '$1 == "locachy-builder" {print $3, $4}' "$target/etc/passwd")
     read -r key_uid key_gid <<<"$identity"
     [[ "$key_uid" =~ ^[0-9]+$ && "$key_gid" =~ ^[0-9]+$ ]] && [ "$key_uid" != 0 ] && [ "$key_gid" != 0 ] ||
@@ -150,8 +161,7 @@ key_root() {
     bdir=${target%/}/var/lib/locachy/builder
     home=$bdir/home
     providers_file=${target%/}/etc/locachy/aur-providers.conf
-    [ -d "$home" ] && [ ! -L "$home" ] && [ "$(realpath -e "$home")" = "$home" ] ||
-        die "invalid build home in $target"
+    canonical_dir "$home" || die "invalid build home in $target"
 }
 
 # The build user's keyring, opened by every run that reads or changes it
@@ -192,8 +202,7 @@ check_keys() {
     local name key needed upstream signed
     while read -r name key needed upstream signed; do
         [ -n "$key" ] || continue
-        [[ "$key" =~ ^[[:xdigit:]]{40}$ || "$key" =~ ^[[:xdigit:]]{64}$ ]] ||
-            die "$name: invalid source PGP fingerprint $key (validpgpkeys takes full fingerprints)"
+        full_fingerprint "$key" || die "$name: invalid source PGP fingerprint $key (validpgpkeys takes full fingerprints)"
         key=${key^^}
         if ! as_builder gpg --batch --list-keys "$key" >/dev/null 2>&1; then
             printf '%s %s\n' "$name" "$key" >>"$handover/untrusted-keys"
@@ -208,7 +217,6 @@ tx_helper=${0%/*}/locachy_transaction.py
 tx_run() { python3 -IB "$tx_helper" "$@"; }
 # Always use the installed verifier for trusted batch/regression entry points.
 tx_installed() { python3 -IB /usr/local/lib/locachy/locachy_transaction.py "$@"; }
-
 publish_untrusted() { tx_run write-untrusted "$bdir/untrusted-keys" "$1" "${2:-}"; }
 keys_stop() { [ "$untrusted" = 0 ] || exit 3; }
 # Source check on the installer can run the checked-out tool before installation.
@@ -234,6 +242,30 @@ run_aur_capture() { # VAR MESSAGE CMD [ARGS...]
     [ "$_rc" -eq 0 ] || die "$_msg"
     printf -v "$_var" '%s' "$_out"
 }
+prune_unmanaged() {
+    local root_dir=$1 dest=$2 previous=$3 keep_extra=${4:-} names
+    local -a pac=(pacman) extra=() unmanaged=()
+    [ "$root_dir" = / ] || pac=(chroot "$root_dir" pacman)
+    [ ! -f "$keep_extra" ] || extra=(--keep-extra "$keep_extra")
+    if [ "$root_dir" = / ]; then
+        names=$(tx_run unmanaged-in-root / "$prepare/plan.json" "${extra[@]}")
+    else
+        names=$(tx_run unmanaged-in-root "$root_dir" "$prepare/plan.json" "${extra[@]}")
+    fi || die "cannot compute unmanaged packages in $root_dir"
+    if [ -z "$names" ]; then
+        [ ! -f "$previous" ] || cp -f "$previous" "$dest"
+        return
+    fi
+    mapfile -t unmanaged <<<"$names"
+    echo "== locachy-build: pruning ${#unmanaged[@]} unmanaged package(s) from disposable root: ${unmanaged[*]}"
+    {
+        [ ! -f "$previous" ] || cat "$previous"
+        "${pac[@]}" -Q "${unmanaged[@]}"
+    } | LC_ALL=C sort -u >"$dest.new"
+    mv -f "$dest.new" "$dest"
+    "${pac[@]}" -Rdd --noscriptlet --noconfirm "${unmanaged[@]}"
+}
+
 valid_name() { [[ "${1:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9@._+-]*$ ]]; }
 missing_deps() { # SRCINFO: what its build installs (this machine's architecture's too) that is
     # not installed: repo_deps (the repositories have them) and aur_deps (the others)
@@ -450,11 +482,15 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         [ "${#remove[@]}" -eq 0 ] || pacman -Rdd --noscriptlet --noconfirm "${remove[@]}"
         ignored=$(IFS=,; echo "${local_names[*]}")
         # The outdated packages that own pacman's keyrings, upgraded first.
+        keyring_pkgs=()
         keyring_files=(/usr/share/pacman/keyrings/*.gpg)
-        outdated_pkgs= keyring_pkgs=()
+        outdated_pkgs=
         [ ! -e "${keyring_files[0]}" ] || outdated_pkgs=$(pacman -Quq --ignore "$ignored" 2>/dev/null || true)
-        [ -z "$outdated_pkgs" ] || mapfile -t keyring_pkgs < <(pacman -Qoq "${keyring_files[@]}" 2>/dev/null |
-            sort -u | grep -Fxe "$outdated_pkgs")
+        if [ -n "$outdated_pkgs" ]; then
+            mapfile -t outdated <<<"$outdated_pkgs"
+            keyrings=$(tx_run keyring-packages -- "${outdated[@]}") || die "cannot identify outdated keyring packages"
+            [ -z "$keyrings" ] || mapfile -t keyring_pkgs <<<"$keyrings"
+        fi
         if [ "${#keyring_pkgs[@]}" -gt 0 ]; then
             echo "== locachy-build: upgrading keyring packages first: ${keyring_pkgs[*]}"
             pacman -S --needed --noconfirm "${assume[@]}" "${keyring_pkgs[@]}"
@@ -464,17 +500,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         # them with the candidates, so every build and contract root has them.
         [ "${#declared[@]}" -eq 0 ] || pacman -S --needed --noscriptlet --noconfirm "${assume[@]}" "${declared[@]}"
         if [ "${#keep_roots[@]}" -gt 0 ]; then
-            extra_args=()
-            [ ! -f "$keep_extra" ] || extra_args=(--keep-extra "$keep_extra")
-            unmanaged_out=$(tx_run unmanaged-in-root / "$prepare/plan.json" "${extra_args[@]}") ||
-                die "cannot compute unmanaged packages in disposable root"
-            if [ -n "$unmanaged_out" ]; then
-                mapfile -t unmanaged <<<"$unmanaged_out"
-                pruned_manifest=${LOCACHY_BUILD_PRUNED_MANIFEST:-$handover/pruned-unmanaged.txt}
-                echo "== locachy-build: pruning ${#unmanaged[@]} unmanaged package(s) from disposable base: ${unmanaged[*]}"
-                pacman -Q "${unmanaged[@]}" >"$pruned_manifest"
-                pacman -Rdd --noscriptlet --noconfirm "${unmanaged[@]}"
-            fi
+            prune_unmanaged / "${LOCACHY_BUILD_PRUNED_MANIFEST:-$handover/pruned-unmanaged.txt}" "" "$keep_extra"
         fi
         rm -f "$keep_extra"
         pacman -Q >"${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}"
@@ -832,20 +858,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
             "${net[@]}" unshare --pid --fork --kill-child --mount-proc="$root/proc" \
                 chroot "$root" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root LANG=C.UTF-8 \
                 pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${artifacts[@]}"
-            post_unmanaged_out=$(tx_run unmanaged-in-root "$root" "$prepare/plan.json") ||
-                die "cannot compute post-install unmanaged packages in target root"
-            if [ -n "$post_unmanaged_out" ]; then
-                mapfile -t post_unmanaged <<<"$post_unmanaged_out"
-                echo "== locachy-build: pruning ${#post_unmanaged[@]} remaining unmanaged package(s) in target root: ${post_unmanaged[*]}"
-                {
-                    [ ! -f "$pruned_manifest" ] || cat "$pruned_manifest"
-                    chroot "$root" pacman -Q "${post_unmanaged[@]}"
-                } | LC_ALL=C sort -u >"$run/out/pruned-unmanaged.txt.new"
-                mv -f "$run/out/pruned-unmanaged.txt.new" "$run/out/pruned-unmanaged.txt"
-                chroot "$root" pacman -Rdd --noscriptlet --noconfirm "${post_unmanaged[@]}"
-            elif [ -f "$pruned_manifest" ]; then
-                cp -f "$pruned_manifest" "$run/out/pruned-unmanaged.txt"
-            fi
+            prune_unmanaged "$root" "$run/out/pruned-unmanaged.txt" "$pruned_manifest"
             chroot "$root" pacman -Q >"$run/out/target-packages.txt"
             plan_values=$(tx_run build-inputs "$prepare/plan.json" test_source recipes aur) ||
                 die "cannot read the prepared gate inputs"
@@ -866,34 +879,35 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
             tx_run check-coinstall-deps "$root" || die "co-installed target packages have unsatisfied dependencies"
             chroot "$root" ldconfig -X >/dev/null ||
                 die "cannot refresh the ld.so cache of the target root"
-            for name in "${names[@]}"; do
-                mkdir -p "$run/gate/$name"
-                gate_started=$SECONDS
-                echo "== locachy-build: $name: running $gate_label against all installed candidates"
-                if timeout --kill-after=5 "$gate_timeout" bash -x "$gate" "$name" "$root" "$test_source" "$run/gate/$name" "${gate_mode[@]}" \
-                    >"$run/gate/$name/runner.log" 2>&1; then
-                    echo "== locachy-build: $name: $gate_label passed ($((SECONDS - gate_started)) s)"
+            for candidate in "${names[@]/#/local:}" "${aur_names[@]/#/AUR:}"; do
+                name=${candidate#*:} kind=${candidate%%:*}
+                receipt=$run/gate/$name
+                mkdir -p "$receipt"
+                if [ "$kind" = local ]; then
+                    elf_check=check-pkg-elfs
+                    gate_started=$SECONDS
+                    echo "== locachy-build: $name: running $gate_label against all installed candidates"
+                    if timeout --kill-after=5 "$gate_timeout" bash -x "$gate" "$name" "$root" "$test_source" "$receipt" "${gate_mode[@]}" \
+                        >"$receipt/runner.log" 2>&1; then
+                        echo "== locachy-build: $name: $gate_label passed ($((SECONDS - gate_started)) s)"
+                    else
+                        echo "== locachy-build: $name: $gate_label failed ($((SECONDS - gate_started)) s)" >&2
+                        tail -n 50 "$receipt/runner.log"
+                        exit 1
+                    fi
                 else
-                    echo "== locachy-build: $name: $gate_label failed ($((SECONDS - gate_started)) s)" >&2
-                    tail -n 50 "$run/gate/$name/runner.log"
-                    exit 1
+                    elf_check=check-aur-elfs
+                    chroot "$root" pacman -Qi "$name" >"$receipt/runner.log" 2>&1 ||
+                        die "$name: prepared AUR package is not installed in target root"
                 fi
-                if ! tx_run check-pkg-elfs "$root" "$name" "$run/sealed/builds.json" >>"$run/gate/$name/runner.log" 2>&1; then
-                    tail -n 50 "$run/gate/$name/runner.log" >&2
-                    die "$name: prepared local package has unresolved ELF shared libraries in target root"
+                tx_run "$elf_check" "$root" "$name" "$run/sealed/builds.json" >>"$receipt/runner.log" 2>&1 || {
+                    tail -n 50 "$receipt/runner.log" >&2
+                    die "$name: prepared $kind package has unresolved ELF shared libraries in target root"
+                }
+                if [ "$kind" = AUR ]; then
+                    tx_run write-aur-gate "$name" "$receipt/gate.json"
+                    echo "== locachy-build: $name: AUR co-install dependency and ELF check passed"
                 fi
-            done
-            for name in "${aur_names[@]}"; do
-                mkdir -p "$run/gate/$name"
-                chroot "$root" pacman -Qi "$name" >"$run/gate/$name/runner.log" 2>&1 ||
-                    die "$name: prepared AUR package is not installed in target root"
-                if ! tx_run check-aur-elfs "$root" "$name" "$run/sealed/builds.json" >>"$run/gate/$name/runner.log" 2>&1; then
-                    tail -n 50 "$run/gate/$name/runner.log" >&2
-                    die "$name: prepared AUR package has unresolved ELF shared libraries in target root"
-                fi
-                python3 -IB -c 'import json,sys; open(sys.argv[2],"w",encoding="utf-8").write(json.dumps({"name":sys.argv[1],"id":"aur-coinstall-smoke-v1","passed":True},sort_keys=True)+"\n")' \
-                    "$name" "$run/gate/$name/gate.json"
-                echo "== locachy-build: $name: AUR co-install dependency and ELF check passed"
             done
             chroot "$root" pacman -Q >"$run/out/target-after-tests.txt"
             cmp -s "$run/out/target-packages.txt" "$run/out/target-after-tests.txt" || die "contracts changed the tested package set"
@@ -928,13 +942,22 @@ if [ "${1:-}" = --set-provider ] || [ "${1:-}" = --clear-provider ]; then
     exit 0
 fi
 
+# Only these two entry points may select an installation target's keyring.
+case ${1:-}:${2:-} in
+    --check-keys:--key-root|--trust-key:--key-root)
+        key_action=$1
+        if [ $# -lt 4 ]; then
+            [ "$key_action" != --check-keys ] || die "--key-root needs a target and package names"
+            die "--key-root needs a target and fingerprints"
+        fi
+        key_root "$3"
+        shift 3
+        set -- "$key_action" "$@"
+        ;;
+esac
+
 if [ "${1:-}" = --check-keys ]; then
     shift
-    if [ "${1:-}" = --key-root ]; then
-        [ $# -ge 3 ] || die "--key-root needs a target and package names"
-        key_root "$2"
-        shift 2
-    fi
     lookup=()
     if [ "${1:-}" = --installation-db ]; then
         [ $# -ge 5 ] || die "--installation-db needs CONFIG DATABASE SOURCE and package names"
@@ -951,8 +974,7 @@ if [ "${1:-}" = --check-keys ]; then
     # The AUR's answers are read by the build user, in locachy-net when it is
     # there, as a build reads them; its keyring is only looked in.
     aur_runner=("${net[@]}" "${builder[@]}")
-    exec {lock}>"$bdir/lock"
-    flock -n "$lock" || { echo "locachy-build: waiting for the build that runs now" >&2; flock -x "$lock"; }
+    builder_lock 2
     handover=$(mktemp -d -t locachy-check-keys.XXXXXX)
     sources_out=$handover/untrusted-sources
     providers_opt=()
@@ -984,19 +1006,13 @@ fi
 
 if [ "${1:-}" = --trust-key ]; then
     shift
-    if [ "${1:-}" = --key-root ]; then
-        [ $# -ge 3 ] || die "--key-root needs a target and fingerprints"
-        key_root "$2"
-        shift 2
-    fi
     [ $# -gt 0 ] || die "--trust-key takes full fingerprints"
     need_builder
     for key in "$@"; do
-        [[ "$key" =~ ^[[:xdigit:]]{40}$ || "$key" =~ ^[[:xdigit:]]{64}$ ]] || die "not a full fingerprint: $key"
+        full_fingerprint "$key" || die "not a full fingerprint: $key"
     done
     # The build user's keyring is this run's alone, as a build's.
-    exec {lock}>"$bdir/lock"
-    flock -n "$lock" || { echo "locachy-build: waiting for the build that runs now"; flock -x "$lock"; }
+    builder_lock 1
     keyring_open
     keyring=$(mktemp -d -t locachy-trust-key.XXXXXX)
     # No daemon of either keyring outlives this (keyboxd, dirmngr): one would
@@ -1060,8 +1076,7 @@ if [ "${1:-}" = --prepare-batch ]; then
     batch=1
     prepare=$2
     batch_hash=$3
-    [[ "$prepare" = /* && -d "$prepare" && ! -L "$prepare" && "$(realpath -e -- "$prepare")" = "$prepare" ]] ||
-        die "prepare directory must be an absolute canonical pinned directory"
+    canonical_dir "$prepare" || die "prepare directory must be an absolute canonical pinned directory"
     export LOCACHY_BUILD_PREPARE=$prepare
 elif [ "${1:-}" != --run ]; then
     while [ $# -gt 0 ]; do
@@ -1131,8 +1146,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = batch-worker ]; then
     if [ -n "$build_base" ]; then
         # The run of this batch's base stage: beside this stage's own, with
         # its sealed manifests and its read-only view mounted.
-        [ "$base_only" = 0 ] && [[ "$build_base" = /* && -d "$build_base" && ! -L "$build_base" ]] &&
-            [ "$(realpath -e -- "$build_base")" = "$build_base" ] && [ "$build_base" != "$run" ] &&
+        [ "$base_only" = 0 ] && canonical_dir "$build_base" && [ "$build_base" != "$run" ] &&
             [ "${build_base%/*}" = "${run%/*}" ] && [ -f "$build_base/sealed/target-base-packages.txt" ] &&
             mountpoint -q "$build_base/root" || die "LOCACHY_BUILD_BASE must be the mounted base of this batch"
     fi
@@ -1153,8 +1167,7 @@ else
     # are the build pool's slots, as many as a batch's jobserver has.
     build_jobserver=
     build_jobs=$(tx_run build-slots "$bdir") || die "cannot size the build pool"
-    exec {lock}>"$bdir/lock"
-    flock -x "$lock"
+    builder_lock
 fi
 if [ "$batch" = 1 ]; then
     # The one coordinator retains the builder lock. Only its independent
@@ -1202,44 +1215,12 @@ fi
 if [ "${1:-}" = --local ]; then
     # Freeze the exact trusted inputs before entering the disposable root;
     # the compiler cannot change the recipe used for the build record.
-    [ -z "$(find "$recipes/$2" -type l -print -quit)" ] || die "local recipes must not contain symlinks"
-    recipe=$recipes/$2
-    # What a reviewed recipe declares: its build tool for the shared jobserver,
-    # and its outputs (all the packages of a "provider": "git" recipe, else one).
-    # Unprepared, a tracked recipe is built from its promoted candidate.
-    recipe_meta=$(python3 -IB - "${aur_helper%/*}" "$recipe" "$2" "$records" "$prepare" <<'PY'
-import os, sys
-sys.path.insert(0, sys.argv[1])
-from locachy_upstream import effective_recipe, recipe_build_metadata
-recipe, name, records, prepared = sys.argv[2:]
-kind, outputs = recipe_build_metadata(recipe, name)
-if not prepared and os.path.isfile(os.path.join(recipe, "upstream.json")):
-    recipe = effective_recipe(name, recipe, records)
-print(kind, recipe, *outputs, sep="\n")
-PY
-    ) || die "cannot read the recipe's build metadata or its promoted candidate; run Check to prepare it again"
+    # Admission and outputs are declared by the reviewed baseline recipe.
+    recipe_meta=$(tx_run stage-local-recipe "$run" "$recipes" "$records" "$2" ${prepare:+"$prepare/plan.json"}) ||
+        die "cannot stage the local recipe and its build record; run Check to prepare it again"
     mapfile -t recipe_meta <<<"$recipe_meta"
     export LOCACHY_BUILD_JOBSERVER_KIND=${recipe_meta[0]}
-    recipe=${recipe_meta[1]}
-    outputs=("${recipe_meta[@]:2}")
-    if [ -n "$prepare" ]; then
-        recipe=$(tx_run recipe-dir "$prepare/plan.json" "$2") || die "cannot read pinned recipe"
-        [ -d "$recipe" ] && [ ! -L "$recipe" ] || die "pinned recipe disappeared"
-    fi
-    [ -z "$(find "$recipe" -type l -print -quit)" ] || die "effective recipe must not contain symlinks"
-    [ -f "$recipe/PKGBUILD" ] || die "effective recipe has no PKGBUILD; prepare the tracked upstream candidate first"
-    cp -a -- "$recipe" "$run/recipe"
-    python3 -IB - "${aur_helper%/*}" "$run/recipe" "$recipes" "$records" "$2" >"$run/local-record.json" <<'PY'
-import json, os, sys, time
-sys.path.insert(0, sys.argv[1])
-path, recipes, record_dir, name = sys.argv[2:]
-import locachy_transaction, locachy_upstream
-local = locachy_upstream.recipe_inventory(recipes).keys() | locachy_upstream.recipe_record_names(record_dir)
-# The recipe tree's hash as locachy-pkg compares it (locachy_transaction.tree_hash).
-json.dump({"name": name, "recipe": locachy_transaction.tree_hash(path),
-           "host": locachy_upstream.build_fingerprint(path, local),
-           "date": time.strftime("%Y-%m-%d %H:%M:%S")}, sys.stdout)
-PY
+    outputs=("${recipe_meta[@]:1}")
 fi
 modprobe overlay 2>/dev/null || true
 status=0
@@ -1334,24 +1315,27 @@ if [ "$local_recipe" = 1 ]; then
             mapfile -t deps <<<"$listing"
             files+=("${deps[@]}")
         done
-        # The host has no Internet namespace: -U may download those runtime
-        # dependencies even though the local artifact itself is on disk.
         # Reinstall even the same version: a changed local patch is meaningful.
-        "${net[@]}" pacman -U --noconfirm --asdeps "${files[@]}"
-        pacman -D --asexplicit "${outputs[@]}" >/dev/null
-        install -m 0644 -o root -g root "$records/$name.build.json" "$records/$name.json.new"
-        mv -f "$records/$name.json.new" "$records/$name.json"
+        install_options=(--noconfirm)
+        record=$records/$name
     fi
 elif [ "$inst" = 1 ]; then
     listing=$("$0" --files / "$@") || die "cannot resolve built package files"
     [ -n "$listing" ] || die "no built package files"
     mapfile -t files <<<"$listing"
-    # --ask 4: yes to removing a package one of these conflicts with (asked
-    # for: a variant in place of another, python-dlib-cuda for python-dlib).
-    needed=(--needed)
-    # -r means a new build, including a changed patch with the same version.
-    [ "${LOCACHY_BUILD_REBUILD:-0}" != 1 ] || needed=()
-    "${net[@]}" pacman -U "${needed[@]}" --noconfirm --ask 4 --asdeps "${files[@]}"
-    pacman -D --asexplicit "$@" >/dev/null
+    # --ask 4 permits conflicts to be removed; -r also reinstalls the same version.
+    install_options=(--noconfirm --ask 4)
+    [ "${LOCACHY_BUILD_REBUILD:-0}" = 1 ] || install_options=(--needed "${install_options[@]}")
+    outputs=("$@")
+    record=
+fi
+if [ "$inst" = 1 ]; then
+    # -U may download dependencies even when all requested archives are local.
+    "${net[@]}" pacman -U "${install_options[@]}" --asdeps "${files[@]}"
+    pacman -D --asexplicit "${outputs[@]}" >/dev/null
+    if [ -n "$record" ]; then
+        install -m 0644 -o root -g root "$record.build.json" "$record.json.new"
+        mv -f "$record.json.new" "$record.json"
+    fi
 fi
 echo "== locachy-build: done ($*): $(ls -t "$out"/*.pkg.tar.zst 2>/dev/null | head -3 | tr '\n' ' ')"

@@ -10,14 +10,17 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/kd.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -273,9 +276,10 @@ int base_socket_is(int fd, int family, int type)
 static int unix_address(const char *path, struct sockaddr_un *a)
 {
     if (!path || !*path) { errno = EINVAL; return -1; }
-    if (strlen(path) >= sizeof a->sun_path) { errno = ENAMETOOLONG; return -1; }
+    size_t len = strlen(path);
+    if (len >= sizeof a->sun_path) { errno = ENAMETOOLONG; return -1; }
     *a = (struct sockaddr_un){ .sun_family = AF_UNIX };
-    memcpy(a->sun_path, path, strlen(path) + 1);
+    memcpy(a->sun_path, path, len + 1);
     return 0;
 }
 
@@ -327,6 +331,35 @@ ssize_t base_packet_exchange(int fd, const void *req, size_t req_len, int send_f
     ssize_t n = base_packet_recvv(fd, &rx, 1, recv_fd ? &received : NULL, &spec, &r);
     if (n >= 0 && recv_fd) *recv_fd = received;
     return n;
+}
+
+int base_unix_exchange(const char *path, const void *req, size_t req_len,
+                       char *reply, size_t reply_size, int timeout_ms)
+{
+    if (!reply || !reply_size || reply_size - 1 > INT_MAX || timeout_ms < 0 || (!req && req_len)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int64_t now = base_monotonic_ms();
+    if (now < 0) { reply[0] = '\0'; return -1; }
+    const struct base_deadline deadline = { CLOCK_MONOTONIC, now + timeout_ms };
+    int fd = base_unix_connect(path, SOCK_SEQPACKET | SOCK_NONBLOCK, &deadline);
+    if (fd < 0) { reply[0] = '\0'; return -1; }
+    ssize_t n = base_packet_exchange(fd, req, req_len, -1, reply, reply_size - 1,
+                                     NULL, &deadline, BP_STRICT_CMSG);
+    int error = errno;
+    close(fd);
+    reply[n < 0 ? 0 : (size_t)n] = '\0';
+    errno = error;
+    return (int)n;
+}
+
+int base_runtime_socket(const char *name, char *out, size_t size)
+{
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    if (!runtime || !*runtime) { errno = ENOENT; return -1; }
+    if (*runtime != '/' || !name || !*name) { errno = EINVAL; return -1; }
+    return base_path_join(out, size, runtime, name);
 }
 
 static int peer_attr(int dirfd, const char *name, char *out, size_t size)
@@ -521,6 +554,29 @@ __attribute__((weak)) void base_poweroff(void)
     power_action("poweroff", "/usr/local/bin/poweroff", SIGUSR2);
 }
 
+void base_console_restore(int fd, int keyboard_mode)
+{
+    int mode;
+    if (fd < 0 || ioctl(fd, KDGETMODE, &mode) < 0) return;
+    /* Also called on fatal-signal cleanup; do not use stdio here. */
+    ioctl(fd, KDSKBMODE, keyboard_mode < 0 ? K_UNICODE : keyboard_mode);
+    ioctl(fd, KDSETMODE, KD_TEXT);
+    tcflush(fd, TCIFLUSH);
+}
+
+int base_console_take(int fd, int *keyboard_mode)
+{
+    int mode;
+    if (ioctl(fd, KDGETMODE, &mode) < 0) return -1;
+    if (ioctl(fd, KDGKBMODE, keyboard_mode) < 0 || *keyboard_mode == K_OFF) *keyboard_mode = K_UNICODE;
+    if (ioctl(fd, KDSETMODE, KD_GRAPHICS) == 0 && ioctl(fd, KDSKBMODE, K_OFF) == 0) return 0;
+    int error = errno;
+    base_console_restore(fd, *keyboard_mode);
+    say("console: take graphics mode: %s", strerror(error));
+    errno = error;
+    return -1;
+}
+
 int base_unix_listen(const char *path, int type, mode_t mode)
 {
     struct sockaddr_un addr;
@@ -530,9 +586,9 @@ int base_unix_listen(const char *path, int type, mode_t mode)
     if (fd < 0) return -1;
     int bound = bind(fd, (struct sockaddr *)&addr, sizeof addr) == 0;
     if (bound && chmod(path, mode) == 0 && listen(fd, 16) == 0) return fd;
-    int saved = errno;
-    close(fd);
+    int error = errno;
     if (bound) unlink(path);
-    errno = saved;
+    close(fd);
+    errno = error;
     return -1;
 }

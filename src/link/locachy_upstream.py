@@ -7,14 +7,15 @@ creation is separate from promotion: a compiler success is not a passed gate.
 """
 import gettext
 import hashlib
+from functools import partial
+from itertools import chain
 import json
 import os
 import posixpath
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -57,37 +58,28 @@ def recipe_dependencies(path):
     available (including arch-specific and split-package fields), plus the
     literal names in the depends, makedepends and checkdepends arrays of
     PKGBUILD / .locachy-upstream.PKGBUILD, never executed; plus base-devel."""
+    import locachy_stack
     names = {"base-devel"}
-    arch = os.uname().machine if hasattr(os, "uname") else "x86_64"
-    for srcinfo_name in (".SRCINFO", ".locachy-upstream.SRCINFO"):
-        srcinfo_path = Path(path, srcinfo_name)
-        if srcinfo_path.is_file():
-            try:
-                fields = read_srcinfo(srcinfo_path.read_bytes())
-            except (OSError, UpstreamError):
-                fields = {}
-            for kind in ("depends", "makedepends", "checkdepends"):
-                for key in (kind, f"{kind}_{arch}"):
-                    for word in fields.get(key, []):
-                        name = re.split(r"[<>=:]", word.strip("'\""), maxsplit=1)[0]
-                        if NAME_RE.fullmatch(name):
-                            names.add(name)
-    for filename in ("PKGBUILD", ".locachy-upstream.PKGBUILD"):
+    arch = os.uname().machine
+    kinds = ("depends", "makedepends", "checkdepends")
+    for srcinfo, pkgbuild in ((".SRCINFO", "PKGBUILD"), (".locachy-upstream.SRCINFO", ".locachy-upstream.PKGBUILD")):
         try:
-            text = Path(path, filename).read_text(encoding="utf-8")
+            fields = read_srcinfo(Path(path, srcinfo).read_bytes())
+        except (OSError, UpstreamError):
+            fields = {}
+        words = [word for kind in kinds for key in (kind, f"{kind}_{arch}") for word in fields.get(key, ())]
+        try:
+            text = Path(path, pkgbuild).read_text(encoding="utf-8")
         except FileNotFoundError:
-            continue
-        for body in DEPENDENCY_ARRAY.findall(text):
-            for line in body.splitlines():
-                for word in line.split("#", 1)[0].split():
-                    name = re.split(r"[<>=]", word.strip("'\""), maxsplit=1)[0]
-                    if NAME_RE.fullmatch(name):
-                        names.add(name)
+            text = ""
+        words.extend(word for body in DEPENDENCY_ARRAY.findall(text) for line in body.splitlines()
+                     for word in line.split("#", 1)[0].split())
+        names.update(name for word in words if NAME_RE.fullmatch(name := locachy_stack.dep_name(word.strip("'\""))))
     return names
 
 
 def module_definitions(source):
-    return json.loads(Path(source, "link/modules.json").read_text(encoding="utf-8"))
+    return locachy_config.read_json(Path(source, "link/modules.json"), locachy_config.RAISE_IF_MISSING)
 
 
 def ime_packages(modules):
@@ -132,32 +124,22 @@ def build_fingerprint(path, local_names=(), db_path="/var/lib/pacman/local"):
     closure changes it. Local packages are never part of it: installing one
     must not invalidate its own build."""
     import locachy_stack
-    packages = locachy_stack.local_db_records(str(db_path))
-    provides = {}
-    for name, rec in packages.items():
-        for item in rec["provides"]:
-            provides.setdefault(item, []).append(name)
-    resolve = lambda dep: dep if dep in packages else (sorted(provides[dep])[0] if dep in provides else None)
-    seen, stack = set(), [resolve(d) for d in sorted(recipe_dependencies(path))]
-    while stack:
-        name = stack.pop()
-        if name is None or name in seen or name in local_names:
-            continue
-        seen.add(name)
-        stack.extend(resolve(d) for d in packages[name]["depends"])
-    text = "".join(f"{n} {packages[n]['version']}\n" for n in sorted(seen))
+    packages, providers, _ = locachy_stack.load_local_db_graph(db_path)
+    # Resolve before excluding local packages: an excluded provider is a leaf,
+    # not a reason to select another provider or hash its dependencies.
+    resolve = lambda dep: dep if dep in packages else min(providers.get(dep, ()), default=None)
+    remote = {name: [resolve(dep) for dep in deps] for name, deps in packages.items() if name not in local_names}
+    seen = locachy_stack.transitive_closure(map(resolve, recipe_dependencies(path)), remote, {})
+    records = locachy_stack.local_db_records(db_path)
+    if seen - records.keys():
+        raise UpstreamError("local package database changed while fingerprinting the build")
+    text = "".join(f"{name} {records[name]['version']}\n" for name in sorted(seen))
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _json_bytes(value):
-    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
-
-
 def _relative(value):
-    p = PurePosixPath(value)
-    if p.is_absolute() or not value or any(x in ("", ".", "..") for x in value.split("/")):
+    if any(x in ("", ".", "..") for x in value.split("/")):
         raise UpstreamError(f"unsafe recipe path: {value}")
-    return p
 
 
 def regular_files(path, *, error=UpstreamError):
@@ -191,15 +173,61 @@ def _files(path):
     return result
 
 
-def _inventory_hash(files):
+def tree_digest(path, *, format="recipe", names=None, error=UpstreamError):
+    """Hash a tree using the entry order and markers of its persisted format."""
     h = hashlib.sha256()
-    for name, data in sorted(files.items()):
-        h.update(name.encode() + b"\0" + data + b"\0")
+    root = path if isinstance(path, dict) and format == "recipe" else Path(path)
+    if format == "recipe":
+        files = root if isinstance(root, dict) else _files(root)
+        entries = ((name, data, None) for name, data in sorted(files.items()))
+    elif format == "transaction":
+        entries = ((name, full, None) for name, full, _ in regular_files(root, error=error))
+    elif format == "source":
+        if not root.is_dir():
+            return ""
+        entries = []
+        for base, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in {".git", "__pycache__", "out"} and not d.startswith(".mc-"))
+            base = Path(base)
+            entries.extend(((base / name).relative_to(root).as_posix(), base / name, directory)
+                           for names_in_dir, directory in ((dirs, True), (sorted(files), False))
+                           for name in names_in_dir if directory or name != ".DS_Store")
+    elif format == "installer":
+        entries = ((p.relative_to(root).as_posix(), p, None) for source in (root / name for name in sorted(set(names)))
+                   for p in (sorted(source.rglob("*")) if source.is_dir() else [source])
+                   if "__pycache__" not in p.relative_to(root).parts and p.suffix != ".pyc")
+    else:
+        raise ValueError(f"unknown tree digest format: {format}")
+    for name, data, directory in entries:
+        linked = format in ("source", "installer") and data.is_symlink()
+        if format == "source":
+            if not linked and (directory or not data.is_file()):
+                continue
+            h.update(b"L\0" if linked else b"X\0" if data.stat().st_mode & 0o111 else b"F\0")
+        elif format == "installer" and not linked and data.exists() and not data.is_file():
+            continue
+        h.update(name.encode() + b"\0")
+        if linked:
+            target = os.readlink(data)
+            if format == "installer":
+                if not (data.parent / target).resolve().is_relative_to(root.resolve()):
+                    raise ValueError(f"installation input symlink leaves source: {data}")
+                h.update(b"symlink\0")
+            h.update(target.encode())
+        elif format == "installer" and not data.exists():
+            h.update(b"missing\0")
+            continue
+        elif isinstance(data, bytes):
+            h.update(data)
+        else:
+            with data.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    h.update(chunk)
+        h.update(b"\0")
     return h.hexdigest()
 
 
-def tree_hash(path):
-    return _inventory_hash(_files(path))
+tree_hash = tree_digest
 
 
 def read_srcinfo(data):
@@ -242,13 +270,6 @@ def _selected_srcinfo(data, package):
     return fields
 
 
-def _single(fields, key, default=None):
-    values = fields.get(key, [default] if default is not None else [])
-    if len(values) != 1 or values[0] is None:
-        raise UpstreamError(f"expected one {key} in .SRCINFO")
-    return values[0]
-
-
 def _ref(value, pattern, what, *, tag=False, optional=False):
     """value as pattern takes it, never .. in it (nor a leading - for a tag);
     optional: "" is no pin at all."""
@@ -264,10 +285,10 @@ def _config(name, baseline_dir, provider=None):
     if not NAME_RE.fullmatch(name):
         raise UpstreamError("invalid local package name")
     try:
-        cfg = json.loads(Path(baseline_dir, "upstream.json").read_text(encoding="utf-8"))
+        cfg = recipe_declaration(baseline_dir, strict=True)
     except (OSError, ValueError) as e:
         raise UpstreamError("upstream tracking configuration is unavailable") from e
-    if not isinstance(cfg, dict) or cfg.get("schema") != SCHEMA or cfg.get("name") != name:
+    if cfg.get("schema") != SCHEMA or cfg.get("name") != name:
         raise UpstreamError("unsupported upstream overlay")
     if cfg.get("provider") not in ("arch-gitlab", "git"):
         raise UpstreamError("unsupported source provider or adapter")
@@ -295,13 +316,19 @@ def _config(name, baseline_dir, provider=None):
         and gate.startswith(name + "-")
         and not any(gate.startswith(p + "-") for p in pkgs if p != name and p.startswith(name))
     )
-    if cfg["provider"] == "git":
+    is_git = cfg["provider"] == "git"
+    package = cfg.get("package")
+    packages = cfg.get("packages", None if is_git else [package])
+    if not valid_names(packages):
+        raise UpstreamError("unsupported upstream package selection")
+    gate = cfg.get("gate")
+    if (not is_git or gate is not None) and not check_gate(gate, packages):
+        raise UpstreamError("missing required package contract gate")
+    if is_git:
         repo = cfg.get("repository", "")
         if not isinstance(repo, str) or not REPO_URL_RE.fullmatch(repo):
             raise UpstreamError("unrecognized git upstream repository URL")
         branch = _ref(cfg.get("branch", "main"), BRANCH_RE, "git upstream branch")
-        if not valid_names(cfg.get("packages")):
-            raise UpstreamError("unsupported upstream package selection")
         pkgbuild_rel = cfg.get("pkgbuild")
         files = cfg.get("upstream_files", [pkgbuild_rel])
         if (not isinstance(pkgbuild_rel, str) or not isinstance(files, list) or pkgbuild_rel not in files or
@@ -317,20 +344,16 @@ def _config(name, baseline_dir, provider=None):
                 basenames.add(base)
         if basenames & (set(inputs) | {adapter, ADAPTER_LIB}):
             raise UpstreamError("upstream file conflicts with local adapter inputs")
-        if "gate" in cfg and cfg["gate"] is not None and not check_gate(cfg["gate"], cfg["packages"]):
-            raise UpstreamError("missing required package contract gate")
         return dict(cfg, repository=repo, branch=branch, pkgbuild=pkgbuild_rel, upstream_files=files,
                     inputs=inputs, commit=_ref(str(cfg.get("commit") or "").strip().lower(), COMMIT_RE,
                                                "pinned commit in upstream metadata", optional=True),
                     tag=_ref(str(cfg.get("tag") or "").strip(), TAG_RE, "pinned tag in upstream metadata",
                              tag=True, optional=True))
-    package = cfg.get("package")
     # A recipe is named after the package it replaces, or that name with
     # "-locachy" for an output renamed beside it (labwc-locachy).
     pkgbase = cfg.get("pkgbase", package)
-    packages = cfg.get("packages", [package])
     if not isinstance(package, str) or package not in (name, name.removesuffix("-locachy")) or \
-            not valid_names([package, pkgbase]) or not valid_names(packages) or package not in packages:
+            not valid_names([package, pkgbase]) or package not in packages:
         raise UpstreamError("unsupported upstream package selection")
     if cfg.get("source_directory") != pkgbase:
         raise UpstreamError("unsupported source provider or adapter")
@@ -344,22 +367,20 @@ def _config(name, baseline_dir, provider=None):
                if rel not in ("upstream.json", adapter) and not rel.endswith(".md")}
     if present != set(inputs):
         raise UpstreamError("unsupported package adapter inputs")
-    # The contract gate is the recipe's own (NAME-...), never a sibling
-    # split output's.
-    if not check_gate(cfg.get("gate"), packages):
-        raise UpstreamError("missing required package contract gate")
     source_repo = cfg.get("source_repository", "extra")
     if not isinstance(source_repo, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", source_repo):
         raise UpstreamError("unsupported upstream source repository")
     return dict(cfg, pkgbase=pkgbase, packages=packages, source_repository=source_repo)
 
 
-def recipe_declaration(baseline_dir):
+def recipe_declaration(baseline_dir, *, strict=False):
     """baseline_dir/upstream.json as it is, unvalidated; {} when unreadable."""
     p = Path(baseline_dir, "upstream.json")
     try:
-        cfg = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+        cfg = locachy_config.read_json(p, locachy_config.RAISE_IF_MISSING) if strict or p.is_file() else {}
     except (OSError, ValueError):
+        if strict:
+            raise
         cfg = {}
     return cfg if isinstance(cfg, dict) else {}
 
@@ -419,29 +440,31 @@ def prepare_git_candidate(name, baseline_dir, state_dir, *, repo_url="", branch=
     # Fetch shallowly into a private bare repository and read paths; no checkout or hooks.
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
     with tempfile.TemporaryDirectory(prefix="locachy-git-upstream-") as tmp:
-        def git(args, *, network=False, text=True):
-            cmd = ["git", "-C", tmp] + args
-            if network and net is not None:
+        resolved, fetched = None, {}
+        commands = [("init", ["--bare", "--quiet"]),
+                    ("fetch", ["--depth=1", "--no-tags", "--quiet", "--", repo, ref]),
+                    ("rev-parse", ["FETCH_HEAD^{commit}"])]
+        for action, args in chain(commands, (("cat-file", path) for path in cfg["upstream_files"])):
+            blob = action == "cat-file"
+            cmd = ["git", "-C", tmp, action, *(["blob", f"{resolved}:{args}"] if blob else args)]
+            if action == "fetch" and net is not None:
                 cmd = net(cmd)
             timeout = NETWORK_TIMEOUT * 4
-            p = (lsys.capture_command(cmd, text=text, env=env, deadline=time.monotonic() + timeout,
-                                      check=False, stderr_limit=sys.maxsize)
-                 if run is None else run(cmd, capture_output=True, text=text, env=env, timeout=timeout))
-            if p.returncode != 0:
-                detail = lsys.command_detail(p).splitlines()[-1] if p.stderr and p.stderr.strip() else p.returncode
-                raise UpstreamError(f"git {args[0]} failed for {repo}: {detail}")
-            return p.stdout
-        git(["init", "--bare", "--quiet"])
-        git(["fetch", "--depth=1", "--no-tags", "--quiet", "--", repo, ref], network=True)
-        resolved = git(["rev-parse", "FETCH_HEAD^{commit}"]).strip().lower()
-        if not COMMIT_RE.fullmatch(resolved):
-            raise UpstreamError(f"{repo} {ref} names no commit")
-        fetched = {}
-        for path in cfg["upstream_files"]:
-            data = git(["cat-file", "blob", f"{resolved}:{path}"], text=False)
-            if not isinstance(data, bytes) or len(data) > MAX_FILE_BYTES:
-                raise UpstreamError(f"upstream {path} is missing or exceeds the input budget")
-            fetched[path] = data
+            result = (lsys.capture_command(cmd, text=not blob, env=env, timeout=timeout,
+                                           check=False, stderr_limit=sys.maxsize)
+                      if run is None else run(cmd, capture_output=True, text=not blob, env=env, timeout=timeout))
+            if result.returncode:
+                detail = lsys.command_detail(result).splitlines()[-1] if result.stderr and result.stderr.strip() else result.returncode
+                raise UpstreamError(f"git {action} failed for {repo}: {detail}")
+            if action == "rev-parse":
+                resolved = result.stdout.strip().lower()
+                if not COMMIT_RE.fullmatch(resolved):
+                    raise UpstreamError(f"{repo} {ref} names no commit")
+            elif blob:
+                data = result.stdout
+                if not isinstance(data, bytes) or len(data) > MAX_FILE_BYTES:
+                    raise UpstreamError(f"upstream {args} is missing or exceeds the input budget")
+                fetched[args] = data
     if want_commit and resolved != want_commit:
         raise UpstreamError(f"fetched commit {resolved} is not the pinned commit {want_commit}")
     recipe = [(".locachy-upstream.PKGBUILD" if path == cfg["pkgbuild"] else posixpath.basename(path), data)
@@ -462,9 +485,9 @@ def activate_git_candidate(lock_path, name, baseline_dir, state_dir):
     """Make a validated git candidate the effective recipe (locachy-build
     --local builds it). Returns the recipe directory."""
     lock = validate_git_candidate(lock_path, name, baseline_dir, state_dir)
-    locachy_config.atomic_write_bytes(_state(name, state_dir) / "active.json", _json_bytes({
+    locachy_config.write_json_record(_state(name, state_dir) / "active.json", {
         "schema": SCHEMA, "provider": "git", "candidate_id": lock["candidate_id"],
-        "packaging_commit": lock["packaging_commit"]}), mode=0o600)
+        "packaging_commit": lock["packaging_commit"]}, locked=False, indent=None, compact=True)
     return Path(lock_path).parent / "recipe"
 
 
@@ -483,23 +506,15 @@ def fetch_bytes(url, *, max_bytes=MAX_FILE_BYTES, timeout=NETWORK_TIMEOUT):
     if parts.scheme != "https" or parts.netloc != "gitlab.archlinux.org":
         raise UpstreamError("upstream request outside its authority")
     import locachy_network
-    cmd = locachy_network.https_argv(
-        url, max_bytes=max_bytes, max_time=timeout, max_redirs=0,
-        netns_policy=lsys.in_net, drop=os.geteuid() == 0,
-        transfer=("--user-agent", "LOCachy-upstream/1"),
-    )
+    policy = locachy_network.HttpsPolicy(max_bytes=max_bytes, max_time=timeout, max_redirs=0,
+                                        netns_policy=lsys.in_net, cwd="/",
+                                        transfer=("--user-agent", "LOCachy-upstream/1"))
     try:
-        res = lsys.capture_command(cmd, max_output=max_bytes, deadline=time.monotonic() + timeout + 2,
-                                   cwd="/", check=False)
-    except lsys.OutputLimitExceeded as e:
+        return locachy_network.fetch_https(url, policy=policy)
+    except locachy_network.TransferTooLarge as e:
         raise UpstreamError("upstream response exceeded the input budget") from e
-    except (OSError, subprocess.SubprocessError) as e:
+    except locachy_network.TransferError as e:
         raise UpstreamError(f"stable upstream did not answer: {e}") from e
-    if res.returncode == 63 or len(res.stdout) > max_bytes:
-        raise UpstreamError("upstream response exceeded the input budget")
-    if res.returncode != 0:
-        raise UpstreamError(f"stable upstream did not answer: {lsys.command_detail(res)}")
-    return res.stdout
 
 
 def _fetch(fetch, url, max_bytes=MAX_FILE_BYTES, *, as_json=False):
@@ -514,29 +529,14 @@ def _fetch(fetch, url, max_bytes=MAX_FILE_BYTES, *, as_json=False):
         raise UpstreamError("stable authority returned invalid metadata") from e
 
 
-def _private_directory(path):
-    path = Path(path)
-    if path.is_symlink():
-        raise UpstreamError("state directory cannot be a symlink")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = path.stat()
-    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
-        raise UpstreamError("state directory must be owned by the updater and not writable by others")
-    return path
-
-
 def _state(name, state_dir):
     if not NAME_RE.fullmatch(name):
         raise UpstreamError("invalid local package name")
-    return _private_directory(_private_directory(_private_directory(state_dir) / "upstream") / name)
-
-
-def _write(path, data):
-    path = Path(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(path, "xb") as f:
-        f.write(data)
-    path.chmod(0o600)
+    path = Path(state_dir)
+    policy = dict(forbidden_mode=0o022, err_cls=UpstreamError)
+    for directory in (path, path / "upstream", path / "upstream" / name):
+        locachy_config.ensure_private_dir(directory, **policy)
+    return directory
 
 
 def _shell_string(value):
@@ -558,7 +558,7 @@ def _local_inputs(cfg, baseline_dir):
     extras = {path: inputs[path] for path in cfg["inputs"] if path in inputs}
     if len(extras) != len(cfg["inputs"]) or cfg["adapter"] not in inputs:
         raise UpstreamError("local overlay input is missing")
-    return {name: inputs[name] for name in (ADAPTER_LIB, cfg["adapter"])}, extras, _inventory_hash(inputs)
+    return {name: inputs[name] for name in (ADAPTER_LIB, cfg["adapter"])}, extras, tree_digest(inputs)
 
 
 def _seal_candidate(name, baseline_dir, state_dir, cfg, local, upstream, recipe, head, lock):
@@ -580,18 +580,23 @@ def _seal_candidate(name, baseline_dir, state_dir, cfg, local, upstream, recipe,
         pkgbuild.append("_locachy_forbid build check || return")
     recipe = [*recipe, *adapters.items(), *extras.items(),
               ("PKGBUILD", ("\n".join(pkgbuild) + "\n").encode())]
-    candidates = _private_directory(_state(name, state_dir) / "candidates")
+    candidates = locachy_config.ensure_private_dir(_state(name, state_dir) / "candidates", forbidden_mode=0o022, err_cls=UpstreamError)
     temp = Path(tempfile.mkdtemp(prefix=".new-", dir=candidates))
     try:
         for top, files in (("upstream", upstream), ("recipe", recipe)):
             for path, data in files:
-                _write(temp / top / path, data)
+                target = temp / top / path
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with target.open("xb") as stream:
+                    stream.write(data)
+                target.chmod(0o600)
         lock = dict(lock, schema=SCHEMA, name=name, patch_revision=cfg["patch_revision"],
                     local_input_hash=local_hash, upstream_tree_hash=tree_hash(temp / "upstream"),
                     effective_recipe_hash=tree_hash(temp / "recipe"),
                     input_hashes={k: hashlib.sha256(v).hexdigest() for k, v in extras.items()}, recipe="recipe")
-        lock["candidate_id"] = identity = hashlib.sha256(_json_bytes(lock)).hexdigest()
-        _write(temp / "lock.json", _json_bytes(lock))
+        lock["candidate_id"] = identity = hashlib.sha256(locachy_config.json_bytes(lock, indent=None, compact=True)).hexdigest()
+        locachy_config.write_json_record(temp / "lock.json", lock, locked=False,
+                                        indent=None, compact=True, exclusive=True)
         destination = candidates / identity
         if destination.exists():
             validate_candidate(destination / "lock.json", name, baseline_dir, state_dir)
@@ -609,10 +614,11 @@ def _intact_candidate(path):
     """The lock of the candidate whose lock.json is path, when its record, its
     identity and its protected trees are intact (the upstream one as sealed);
     UpstreamError otherwise."""
+    policy = locachy_config.RecordPolicy(MAX_FILE_BYTES, frozenset({os.geteuid()}), 0o022)
     try:
         fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            lock = _read_candidate_record(fd, path.name)
+            lock = locachy_config.read_json_record(path.name, dir_fd=fd, policy=policy)
         finally:
             os.close(fd)
     except (OSError, ValueError) as e:
@@ -623,7 +629,7 @@ def _intact_candidate(path):
     if not HASH_RE.fullmatch(identity) or identity != path.parent.name:
         raise UpstreamError("candidate identifier mismatch")
     body = {k: v for k, v in lock.items() if k != "candidate_id"}
-    if hashlib.sha256(_json_bytes(body)).hexdigest() != identity:
+    if hashlib.sha256(locachy_config.json_bytes(body, indent=None, compact=True)).hexdigest() != identity:
         raise UpstreamError("candidate lock was changed")
     for sub in ("recipe", "upstream"):
         for base, dirs, files in os.walk(path.parent / sub, followlinks=False):
@@ -640,7 +646,9 @@ def _sealed_upstream(state_dir, cfg, tag, commit):
     """The upstream files a candidate of any recipe sealed from this tag and
     packaging commit of this authority (a commit's tree never changes), or
     None: an intact one spares fetching the tree again."""
-    for path in sorted((_private_directory(_private_directory(state_dir) / "upstream")).glob("*/candidates/*/lock.json")):
+    root = locachy_config.ensure_private_dir(state_dir, forbidden_mode=0o022, err_cls=UpstreamError)
+    inventory = locachy_config.ensure_private_dir(root / "upstream", forbidden_mode=0o022, err_cls=UpstreamError)
+    for path in sorted(inventory.glob("*/candidates/*/lock.json")):
         try:
             lock = _intact_candidate(path)
             if (lock.get("source_authority"), lock.get("upstream_tag"), lock.get("packaging_commit")) == \
@@ -664,7 +672,7 @@ def _remote_tree(cfg, commit, fetch):
             raise UpstreamError("invalid upstream tree listing")
         if not entries:
             break
-        fingerprint = hashlib.sha256(_json_bytes(entries)).hexdigest()
+        fingerprint = hashlib.sha256(locachy_config.json_bytes(entries, indent=None, compact=True)).hexdigest()
         if fingerprint in seen:
             raise UpstreamError("upstream tree pagination did not advance")
         seen.add(fingerprint)
@@ -717,9 +725,7 @@ def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *,
     package; they never select or rewrite the source recipe. fetch is injectable.
     """
     del run
-    cfg = _config(name, baseline_dir)
-    if cfg["provider"] != "arch-gitlab":
-        raise UpstreamError("prepare_candidate requires provider arch-gitlab")
+    cfg = _config(name, baseline_dir, "arch-gitlab")
     src_repo = source_repository or cfg["source_repository"]
     if not isinstance(src_repo, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", src_repo):
         raise UpstreamError("unsupported upstream source repository")
@@ -734,10 +740,17 @@ def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *,
         raise UpstreamError("stable packaging tag lacks an immutable commit")
     remote = _sealed_upstream(state_dir, cfg, requested["tag"], commit) or _remote_tree(cfg, commit, fetch)
     info = read_srcinfo(remote[".SRCINFO"])
-    if _single(info, "pkgbase") != cfg["pkgbase"] or info.get("pkgname") != cfg["packages"]:
+    if len(info.get("pkgbase", ())) != 1:
+        raise UpstreamError("expected one pkgbase in .SRCINFO")
+    if info["pkgbase"][0] != cfg["pkgbase"] or info.get("pkgname") != cfg["packages"]:
         raise UpstreamError("split or renamed stable recipe requires adapter review")
     selected = _selected_srcinfo(remote[".SRCINFO"], cfg["package"])
-    actual = {key: _single(selected, key, "0" if key == "epoch" else None) for key in ("pkgver", "pkgrel", "epoch")}
+    actual = {}
+    for key, default in (("pkgver", []), ("pkgrel", []), ("epoch", ["0"])):
+        values = selected.get(key, default)
+        if len(values) != 1:
+            raise UpstreamError(f"expected one {key} in .SRCINFO")
+        actual[key] = values[0]
     if actual != {key: requested[key] for key in actual}:
         raise UpstreamError(f"stable .SRCINFO version does not match the official {src_repo} package")
     if selected.get("arch") not in (["x86_64"], ["any"]):
@@ -747,7 +760,10 @@ def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *,
     adapters, extras, _ = local
     if any(x in remote for x in {*adapters, *extras, ".locachy-upstream.PKGBUILD", ".locachy-upstream.SRCINFO"}):
         raise UpstreamError("upstream file conflicts with local adapter inputs")
-    description = _single(selected, "pkgdesc", cfg["name"])
+    descriptions = selected.get("pkgdesc", [cfg["name"]])
+    if len(descriptions) != 1:
+        raise UpstreamError("expected one pkgdesc in .SRCINFO")
+    description, = descriptions
     recipe = [(path, data) for path, data in remote.items() if path not in ("PKGBUILD", ".SRCINFO")]
     recipe += [(".locachy-upstream.PKGBUILD", remote["PKGBUILD"]), (".locachy-upstream.SRCINFO", remote[".SRCINFO"])]
     head = ["# Generated from a locked stable recipe; evaluated only by isolated makepkg.",
@@ -767,27 +783,22 @@ def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *,
         "gate": cfg["gate"]})
 
 
-def _gate_ok(artifact_sha256, gate, expected_id):
-    return (HASH_RE.fullmatch(artifact_sha256) and isinstance(gate, dict)
+def artifact_passed_gate(artifact_sha256, gate, expected_id):
+    return (bool(HASH_RE.fullmatch(artifact_sha256)) and isinstance(gate, dict)
             and gate.get("id") == expected_id and gate.get("passed") is True
             and gate.get("artifact_sha256") == artifact_sha256
-            and HASH_RE.fullmatch(gate.get("test_hash", "")))
+            and bool(HASH_RE.fullmatch(gate.get("test_hash", ""))))
 
 
-def _read_candidate_record(dirfd, name):
-    return locachy_config.read_json_at(dirfd, name,
-                                       policy=locachy_config.RecordPolicy(MAX_FILE_BYTES, frozenset({os.geteuid()}), 0o022))
-
-
-def validate_candidate(lock_path, name, baseline_dir, state_dir):
+def validate_candidate(lock_path, name, baseline_dir, state_dir, *, provider=None):
     """Validate fixed provenance and current local input; return lock metadata.
     A stale/modified candidate fails, never silently resolves a newer one. A
     provider "git" candidate keeps its pinned commit and trees; a stable one
     also its authority, package selection, official tag, gate and revision.
     """
-    cfg = _config(name, baseline_dir)
+    cfg = _config(name, baseline_dir, provider)
     git = cfg["provider"] == "git"
-    candidates = _private_directory(_state(name, state_dir) / "candidates")
+    candidates = locachy_config.ensure_private_dir(_state(name, state_dir) / "candidates", forbidden_mode=0o022, err_cls=UpstreamError)
     path = Path(lock_path)
     if path.name != "lock.json" or path.parent.parent.resolve() != candidates.resolve():
         raise UpstreamError(_("invalid candidate lock path or outside the package state"))
@@ -816,10 +827,7 @@ def validate_candidate(lock_path, name, baseline_dir, state_dir):
     return lock
 
 
-def validate_git_candidate(lock_path, name, baseline_dir, state_dir):
-    """validate_candidate of a recipe that must follow a git upstream."""
-    _config(name, baseline_dir, "git")
-    return validate_candidate(lock_path, name, baseline_dir, state_dir)
+validate_git_candidate = partial(validate_candidate, provider="git")
 
 
 def promote_candidate(lock_path, name, baseline_dir, state_dir, *, artifact_sha256, gate):
@@ -829,13 +837,14 @@ def promote_candidate(lock_path, name, baseline_dir, state_dir, *, artifact_sha2
     lock = validate_candidate(lock_path, name, baseline_dir, state_dir)
     if not HASH_RE.fullmatch(artifact_sha256):
         raise UpstreamError("promotion lacks an exact artifact hash")
-    if not lock.get("gate") or not _gate_ok(artifact_sha256, gate, lock["gate"]):
+    if not lock.get("gate") or not artifact_passed_gate(artifact_sha256, gate, lock["gate"]):
         raise UpstreamError("promotion requires the matching artifact's passed contract gate")
     payload = {"schema": SCHEMA, "candidate_id": lock["candidate_id"],
                "artifact_sha256": artifact_sha256, "gate": gate}
     if lock.get("provider") == "git":
         payload.update(provider="git", packaging_commit=lock["packaging_commit"])
-    locachy_config.atomic_write_bytes(_state(name, state_dir) / "active.json", _json_bytes(payload), mode=0o600)
+    locachy_config.write_json_record(_state(name, state_dir) / "active.json", payload,
+                                    locked=False, indent=None, compact=True)
     return Path(lock_path).parent / "recipe"
 
 
@@ -847,7 +856,8 @@ def effective_recipe(name, baseline_dir, state_dir):
     cfg = _config(name, baseline_dir)
     root = _state(name, state_dir)
     try:
-        active = _read_candidate_record(None, root / "active.json")
+        policy = locachy_config.RecordPolicy(MAX_FILE_BYTES, frozenset({os.geteuid()}), 0o022)
+        active = locachy_config.read_json_record(root / "active.json", policy=policy)
     except FileNotFoundError:
         return Path(baseline_dir)
     except (OSError, ValueError) as e:
@@ -858,6 +868,6 @@ def effective_recipe(name, baseline_dir, state_dir):
     lock_path = root / "candidates" / identity / "lock.json"
     lock = validate_candidate(lock_path, name, baseline_dir, state_dir)
     if (cfg["provider"] != "git" or ("gate" in active and lock.get("gate"))) and \
-            not _gate_ok(active.get("artifact_sha256", ""), active.get("gate", {}), lock["gate"]):
+            not artifact_passed_gate(active.get("artifact_sha256", ""), active.get("gate", {}), lock["gate"]):
         raise UpstreamError("active recipe lacks a passed artifact gate")
     return lock_path.parent / "recipe"

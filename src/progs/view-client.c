@@ -7,9 +7,8 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
 #include <fcntl.h>
-#include <pwd.h>
-#include <sched.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -27,60 +26,48 @@
 #define RENDER_PATH VIEW_RENDER_PATH
 #endif
 
-static uint32_t serial;
-
-/* The renderer needs a fresh isolated network namespace, not an existing
- * namespace fd (the base child's NETNS flag joins an existing one). */
-static void child(int sock, const struct base_child_sandbox *sandbox, pid_t parent, char *const env[], int err)
-{
-    /* stderr is view's log; the separate session keeps it from being the
-     * renderer's controlling terminal. Supplementary groups are not inherited. */
-    const struct base_fd_map map[] = {
-        { BASE_FD_NULL, STDIN_FILENO }, { BASE_FD_NULL, STDOUT_FILENO },
-        { err, STDERR_FILENO }, { sock, VIEW_RENDER_FD },
-    };
-    sigset_t none;
-    sigemptyset(&none);
-    if (sigprocmask(SIG_SETMASK, &none, NULL) == 0 && unshare(CLONE_NEWNET) == 0 &&
-        base_child_prepare_fds(map, sizeof map / sizeof map[0], 3) == 0 &&
-        base_child_apply_sandbox(sandbox, parent) == 0) {
-        char *const argv[] = { "view-render", NULL };
-        execve(RENDER_PATH, argv, env);
-    }
-    _exit(127);
-}
-
 pid_t view_spawn(int *sock)
 {
-    struct passwd *pw = getpwuid(VIEW_USER);
-    if (!pw || !pw->pw_uid || !pw->pw_gid || !pw->pw_dir || !pw->pw_name) return -1;
-    static char env_home[4096 + 8], env_user[256 + 8];
-    if (snprintf(env_home, sizeof env_home, "HOME=%s", pw->pw_dir) >= (int)sizeof env_home ||
-        snprintf(env_user, sizeof env_user, "USER=%s", pw->pw_name) >= (int)sizeof env_user) {
-        return -1;
-    }
+    struct base_user user;
+    if (base_user(VIEW_USER, &user) < 0) return -1;
+    if (!user.uid || !user.gid || !user.home[0] || !user.name[0]) { errno = EINVAL; return -1; }
+    char env_home[sizeof user.home + sizeof "HOME="], env_user[sizeof user.name + sizeof "USER="];
+    snprintf(env_home, sizeof env_home, "HOME=%s", user.home);
+    snprintf(env_user, sizeof env_user, "USER=%s", user.name);
     char *const env[] = { env_home, env_user, "LANG=C.UTF-8", "PATH=/usr/bin", NULL };
     const struct base_child_sandbox sandbox = {
-        .uid = pw->pw_uid, .gid = pw->pw_gid, .cwd = env_home + 5,
+        .uid = user.uid, .gid = user.gid, .cwd = user.home,
         .flags = BASE_SANDBOX_SESSION | BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS |
-                 BASE_SANDBOX_CLEAR_CAPS | BASE_SANDBOX_NNP | BASE_SANDBOX_PDEATHSIG,
+                 BASE_SANDBOX_CLEAR_CAPS | BASE_SANDBOX_NNP | BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NEWNET,
     };
     int err = fcntl(STDERR_FILENO, F_GETFD) < 0 ? BASE_FD_NULL : STDERR_FILENO;
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) return -1;
-    pid_t parent = getpid(), pid = fork();
-    if (pid == 0) child(sv[1], &sandbox, parent, env, err);
-    close(sv[1]);
-    if (pid < 0) {
+    const struct base_fd_map map[] = { { err, STDERR_FILENO }, { sv[1], VIEW_RENDER_FD } };
+    char *const argv[] = { "view-render", NULL };
+    sigset_t none;
+    sigemptyset(&none);
+    const struct base_child_spec spec = { .path = RENDER_PATH, .argv = argv, .envp = env,
+        .map = map, .nmaps = sizeof map / sizeof *map, .mask = &none, .sandbox = &sandbox,
+        .flags = BASE_CHILD_CLOSE_FDS | BASE_CHILD_DEFAULT_NULL };
+    struct base_child process;
+    if (base_child_start(&process, &spec) < 0) {
+        int error = errno;
+        close(sv[1]);
         close(sv[0]);
+        errno = error;
         return -1;
     }
+    struct pollfd fds[BASE_CHILD_POLL_MAX];
+    for (size_t n = base_child_pollfds(&process, fds, NULL); n;) close(fds[--n].fd);
+    close(sv[1]);
     *sock = sv[0];
-    return pid;
+    return process.pid;
 }
 
 int view_send(int sock, struct view_request *r)
 {
+    static uint32_t serial;
     r->serial = ++serial;
     r->text[VIEW_TEXT - 1] = '\0';
     return base_packet_send(sock, r, sizeof *r, NULL, 0, 0);

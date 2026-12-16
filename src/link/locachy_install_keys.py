@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
@@ -47,15 +48,6 @@ def _chmod_tree(path):
         path.chmod(0o644)
 
 
-def verify_fingerprint(gnupg, fingerprint):
-    r = subprocess.run(["gpg", "--homedir", str(gnupg), "--batch", "--with-colons", "--fingerprint", fingerprint],
-                       capture_output=True, text=True, timeout=60)
-    found = {parts[9].upper() for line in r.stdout.splitlines()
-             if line.startswith("fpr:") and len(parts := line.split(":")) > 9}
-    if r.returncode != 0 or fingerprint.upper() not in found:
-        raise RuntimeError(f"the keyserver gave another key than {fingerprint}; not trusted")
-
-
 def ensure_alhp_keyring(keyrings_dir, *, work_dir=None, net=None) -> bool:
     """Download, verify (BLAKE2b), and atomically install ALHP keyring files into keyrings_dir."""
     dest = Path(keyrings_dir)
@@ -65,18 +57,20 @@ def ensure_alhp_keyring(keyrings_dir, *, work_dir=None, net=None) -> bool:
     with tempfile.TemporaryDirectory(prefix="locachy-alhp-keyring-", dir=work_dir) as tmp:
         tmp_path = Path(tmp)
         tarball = tmp_path / f"{ALHP_KEYRING_NAME}.tar.gz"
-        cmd = locachy_network.https_argv(
-            ALHP_KEYRING_URL, max_redirs=5, max_bytes=10 * 1024 * 1024, max_time=100,
-            connect_timeout=20, netns_policy=net or lsys.in_net, drop=os.geteuid() == 0,
-            transfer=("--retry", "3", "--retry-all-errors", "--retry-delay", "3"),
+        policy = locachy_network.HttpsPolicy(
+            max_redirs=5, max_bytes=10 * 1024 * 1024, max_time=100, connect_timeout=20,
+            deadline=time.monotonic() + 120,
+            netns_policy=net or lsys.in_net, drop=os.geteuid() == 0, cwd="/",
         )
-        with tarball.open("wb") as out:
-            r = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, cwd="/", timeout=120)
-        if r.returncode != 0:
-            raise RuntimeError(f"ALHP keyring could not be fetched: {r.stderr.decode(errors='replace')[-500:]}")
-        digest = hashlib.blake2b(tarball.read_bytes()).hexdigest()
+        try:
+            # Retry complete transfers before verification and extraction; never append a partial attempt.
+            data = locachy_network.fetch_https(ALHP_KEYRING_URL, policy=policy, attempts=4, retry_delay=3)
+        except locachy_network.TransferError as exc:
+            raise RuntimeError(f"ALHP keyring could not be fetched: {exc}") from exc
+        digest = hashlib.blake2b(data).hexdigest()
         if digest != ALHP_KEYRING_B2SUM:
             raise RuntimeError(f"ALHP keyring checksum mismatch: expected {ALHP_KEYRING_B2SUM}, got {digest}")
+        tarball.write_bytes(data)
         extracted = tmp_path / "extracted"
         extracted.mkdir(mode=0o700)
         subprocess.run(["bsdtar", "--no-same-owner", "-xf", str(tarball), "-C", str(extracted),
@@ -113,7 +107,12 @@ def prepare_preflight_keyring(directory, level):
                 last_err = (r.stderr or r.stdout)[-500:]
             else:
                 raise RuntimeError(f"CachyOS signing key {CACHYOS_SIGNING_KEY} could not be fetched: {last_err}")
-            verify_fingerprint(gnupg, CACHYOS_SIGNING_KEY)
+            r = subprocess.run(["gpg", "--homedir", str(gnupg), "--batch", "--with-colons", "--fingerprint",
+                                CACHYOS_SIGNING_KEY], capture_output=True, text=True, timeout=60)
+            if r.returncode or not any(line.startswith("fpr:") and len(parts := line.split(":")) > 9
+                                       and parts[9].upper() == CACHYOS_SIGNING_KEY.upper()
+                                       for line in r.stdout.splitlines()):
+                raise RuntimeError(f"the keyserver gave another key than {CACHYOS_SIGNING_KEY}; not trusted")
             run_pk(["--lsign-key", CACHYOS_SIGNING_KEY])
         if level != "x86-64":
             keyrings = directory / "keyrings"
@@ -122,11 +121,6 @@ def prepare_preflight_keyring(directory, level):
         return gnupg
     except subprocess.CalledProcessError as err:
         raise RuntimeError(f"preflight keyring setup failed: {(err.stderr or err.stdout or str(err))[-1000:]}") from err
-
-
-def cachyos_mirror_bases(repos):
-    candidates = repos.cachyos_candidates()
-    return [url for url, _ in sorted(candidates.items(), key=lambda item: (item[1], item[0]))] if candidates else [CACHYOS_FALLBACK_MIRROR]
 
 
 def identity():
@@ -159,6 +153,11 @@ def key_root(target, *, ensure=True):
     return Path("/")
 
 
+def cachyos_mirror_bases(repos):
+    candidates = repos.cachyos_candidates()
+    return sorted(candidates, key=lambda url: (candidates[url], url)) or [CACHYOS_FALLBACK_MIRROR]
+
+
 def query_view(source, directory, level, cpu, sections):
     """Fresh metadata in the same repository order as make-root, never -Sy on the live DB."""
     gnupg = prepare_preflight_keyring(directory, level)
@@ -178,18 +177,18 @@ def query_view(source, directory, level, cpu, sections):
                 continue
             print("Installation key preflight: no usable local ALHP mirror list; fetching upstream.", file=sys.stderr)
             text = repos.alhp_upstream()
-        elif name == "cachyos-mirrorlist":
-            cachyos_bases = cachyos_bases or cachyos_mirror_bases(repos)
-            text = "\n".join(f"Server = {url}$arch/$repo" for url in cachyos_bases) + "\n"
         else:
-            suffix = "v3" if "v3" in name else "v4"
-            derived = [line.replace("/$arch/", f"/x86_64_{suffix}/")
-                       for line in (mirrors / "cachyos-mirrorlist").read_text().splitlines()
-                       if line.startswith("Server") and "/$arch/" in line]
-            if not derived:
-                cachyos_bases = cachyos_bases or cachyos_mirror_bases(repos)
-                derived = [f"Server = {url}x86_64_{suffix}/$repo" for url in cachyos_bases]
-            text = "\n".join(derived) + "\n"
+            arch, servers = "$arch", []
+            if name != "cachyos-mirrorlist":
+                arch = "x86_64_v3" if "v3" in name else "x86_64_v4"
+                servers = [line.replace("/$arch/", f"/{arch}/")
+                           for line in (mirrors / "cachyos-mirrorlist").read_text().splitlines()
+                           if line.startswith("Server") and "/$arch/" in line]
+            if not servers:
+                if cachyos_bases is None:
+                    cachyos_bases = cachyos_mirror_bases(repos)
+                servers = [f"Server = {url}{arch}/$repo" for url in cachyos_bases]
+            text = "\n".join(servers) + "\n"
         (mirrors / name).write_text(text)
     config = directory / "pacman.conf"
     conf_text = repos.config(level, cpu, str(mirrors), {"repo_" + s: "1" if s in sections else "0" for s in repos.SECTIONS})
@@ -201,8 +200,7 @@ def query_view(source, directory, level, cpu, sections):
     try:
         stack.fetch_merged(config, merged, raw_dir=raw, gpgdir=gnupg, net=lsys.in_net, timeout=300)
     finally:
-        subprocess.run(["gpgconf", "--homedir", str(gnupg), "--kill", "all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    shutil.copyfile(raw / "local/ALPM_DB_VERSION", merged / "local/ALPM_DB_VERSION")
+        stack.kill_gpg_daemons(gnupg)
     for secret_dir in (gnupg / "private-keys-v1.d", gnupg / "openpgp-revocs.d"):
         shutil.rmtree(secret_dir, ignore_errors=True)
     for sock in list(gnupg.glob("S.*")):

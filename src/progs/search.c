@@ -37,7 +37,6 @@
 #define _GNU_SOURCE
 #endif
 
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -45,7 +44,6 @@
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +52,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "base.h"
@@ -115,6 +112,16 @@ enum search_tab {
     TAB_FILES,
     TAB_CONTENT,
     TAB_COUNT
+};
+
+static const struct {
+    const char *scope, *label;
+    int apps, layers;
+} search_tabs[TAB_COUNT] = {
+    [TAB_ALL]     = { "all",     N_("All"),     1, 3 },
+    [TAB_APPS]    = { "all",     N_("Apps"),    1, 0 },
+    [TAB_FILES]   = { "names",   N_("Files"),   0, 1 },
+    [TAB_CONTENT] = { "content", N_("Content"), 0, 2 },
 };
 
 enum result_source {
@@ -200,8 +207,7 @@ struct search_state {
     int hits_changed;
 
     /* Debounce + cursor blink timers (monotonic milliseconds). */
-    int     pending_query;
-    int64_t pending_at_ms;
+    int64_t pending_at_ms; /* Zero when no debounced query is pending. */
     int64_t last_edit_ms;
     int64_t blink_ms;
     int     cursor_on;
@@ -246,33 +252,22 @@ static const struct ui_command search_commands[] = {
 
 /* --- UTF-8 / string helpers --- */
 
-static void trim_query_copy(const char *src, char *dst, size_t dst_size)
+/* Span of the trimmed query, borrowing the editor or command-line text. */
+static const char *trim_query(const char *query, size_t *len)
 {
-    if (!dst || !dst_size) return;
-    if (!src) { dst[0] = '\0'; return; }
-    src += strspn(src, " \t");
-    size_t len = strlen(src);
-    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t')) len--;
-    if (len >= dst_size) len = dst_size - 1;
-    memcpy(dst, src, len);
-    dst[len] = '\0';
+    query += strspn(query, " \t");
+    *len = strlen(query);
+    while (*len && (query[*len - 1] == ' ' || query[*len - 1] == '\t')) --*len;
+    return query;
 }
 
-/* Strip control characters (including CR/LF/NUL/DEL) from displayed text. */
+/* Replace runs of ASCII controls with a space and trim trailing spaces. */
 static void sanitize_display(const char *src, char *dst, size_t dst_size)
 {
-    if (!dst || dst_size == 0) return;
-    if (!src) {
-        dst[0] = '\0';
-        return;
-    }
     size_t w = 0;
     for (const unsigned char *p = (const unsigned char *)src; *p && w + 1 < dst_size; p++) {
-        if (*p < 0x20u || *p == 0x7Fu) {
-            if (w > 0 && dst[w - 1] != ' ') dst[w++] = ' ';
-        } else {
-            dst[w++] = (char)*p;
-        }
+        if (*p >= 0x20u && *p != 0x7Fu) dst[w++] = (char)*p;
+        else if (w > 0 && dst[w - 1] != ' ') dst[w++] = ' ';
     }
     while (w > 0 && dst[w - 1] == ' ') w--;
     dst[w] = '\0';
@@ -317,28 +312,26 @@ static int query_edit_key(struct ui_edit *q, int key, int mods, int act)
  * Returns formatted byte length (> 0) or -1 if query is empty or too long. */
 static int search_format_query(enum search_tab tab, const char *query, char *out, size_t out_size)
 {
-    static const char *const scopes[TAB_COUNT] = { "all", "all", "names", "content" };
     if (!query || !out || out_size < 8) return -1;
-    char norm[SEARCH_REQ_MAX + 1];
-    trim_query_copy(query, norm, sizeof norm);
-    size_t qlen = strlen(norm);
-    const char *scope = (unsigned)tab < TAB_COUNT ? scopes[tab] : "all";
-    if (!qlen || 3 + strlen(scope) + qlen > SEARCH_REQ_MAX) return -1;
+    size_t qlen;
+    query = trim_query(query, &qlen);
+    const char *scope = search_tabs[(unsigned)tab < TAB_COUNT ? tab : TAB_ALL].scope;
+    if (!qlen || qlen > SEARCH_REQ_MAX - 3 - strlen(scope)) return -1;
     for (size_t i = 0; i < qlen; i++) {
-        if ((unsigned char)norm[i] < 0x20u || (unsigned char)norm[i] == 0x7Fu) return -1;
+        if ((unsigned char)query[i] < 0x20u || (unsigned char)query[i] == 0x7Fu) return -1;
     }
-    int n = snprintf(out, out_size, "Q %s %s\n", scope, norm);
+    int n = snprintf(out, out_size, "Q %s %.*s\n", scope, (int)qlen, query);
     return n > 0 && (size_t)n < out_size ? n : -1;
 }
 
-static const struct { const char *tok, *badge; } search_kinds[] = {
-    [SEARCH_KIND_FILE]    = { "file",    N_("[File]") },
-    [SEARCH_KIND_TEXT]    = { "text",    N_("[Text]") },
-    [SEARCH_KIND_DOC]     = { "doc",     N_("[Doc]") },
-    [SEARCH_KIND_IMAGE]   = { "image",   N_("[Img]") },
-    [SEARCH_KIND_MEDIA]   = { "media",   N_("[Media]") },
-    [SEARCH_KIND_ARCHIVE] = { "archive", N_("[Arc]") },
-    [SEARCH_KIND_DIR]     = { "dir",     N_("[Dir]") },
+static const char *const search_badges[] = {
+    [SEARCH_KIND_FILE]    = N_("[File]"),
+    [SEARCH_KIND_TEXT]    = N_("[Text]"),
+    [SEARCH_KIND_DOC]     = N_("[Doc]"),
+    [SEARCH_KIND_IMAGE]   = N_("[Img]"),
+    [SEARCH_KIND_MEDIA]   = N_("[Media]"),
+    [SEARCH_KIND_ARCHIVE] = N_("[Arc]"),
+    [SEARCH_KIND_DIR]     = N_("[Dir]"),
 };
 
 enum proto_line_kind {
@@ -369,8 +362,7 @@ static enum proto_line_kind search_parse_line(const char *line,
         long long files = 0, docs = 0;
         int indexing = 0, ok = 0, docs_off = 0, docs_paused = 0;
         if (line[0] == 'S' && line[1] == ' ') {
-            ok = sscanf(line + 2, "%lld\t%lld\t%d", &files, &docs, &indexing) >= 2 ||
-                 sscanf(line + 2, "%lld %lld %d", &files, &docs, &indexing) >= 2;
+            ok = sscanf(line + 2, "%lld %lld %d", &files, &docs, &indexing) >= 2;
         } else {
             const char *pf = strstr(line + 7, "files="), *pd = strstr(line + 7, "docs=");
             const char *pi = strstr(line + 7, "indexing="), *pm = strstr(line + 7, "docs_mode=");
@@ -381,14 +373,12 @@ static enum proto_line_kind search_parse_line(const char *line,
             docs_paused = pm && strncmp(pm + 10, "paused", 6) == 0;
             ok = pf || pd;
         }
-        if (ok && stats_out) {
-            *stats_out = (struct daemon_stats){
-                .known = 1, .files = files > 0 ? files : 0, .docs = docs > 0 ? docs : 0,
-                .indexing = indexing != 0, .docs_off = docs_off, .docs_paused = docs_paused,
-            };
-            return PROTO_STATUS;
-        }
-        return PROTO_IGNORE;
+        if (!ok || !stats_out) return PROTO_IGNORE;
+        *stats_out = (struct daemon_stats){
+            .known = 1, .files = files > 0 ? files : 0, .docs = docs > 0 ? docs : 0,
+            .indexing = indexing != 0, .docs_off = docs_off, .docs_paused = docs_paused,
+        };
+        return PROTO_STATUS;
     }
     if (line[0] != 'R' || line[1] != ' ') return PROTO_IGNORE;
 
@@ -406,9 +396,10 @@ static enum proto_line_kind search_parse_line(const char *line,
         hit_out->layers_mask = layer == 2 ? 2 : 1;
         hit_out->source = layer == 2 ? RES_CONTENT : RES_FILE;
         hit_out->kind = SEARCH_KIND_FILE;
-        for (size_t i = 0; i < sizeof search_kinds / sizeof search_kinds[0]; i++) {
-            if ((size_t)(t1 - p) == strlen(search_kinds[i].tok) && memcmp(p, search_kinds[i].tok, (size_t)(t1 - p)) == 0) {
-                hit_out->kind = (int)i;
+        for (int i = SEARCH_KIND_FILE; i <= SEARCH_KIND_DIR; i++) {
+            const char *tok = search_kind_name(i);
+            if ((size_t)(t1 - p) == strlen(tok) && memcmp(p, tok, (size_t)(t1 - p)) == 0) {
+                hit_out->kind = i;
                 break;
             }
         }
@@ -458,13 +449,11 @@ static void add_app_entry(struct search_state *st, const struct app_entry *entry
     st->apps[st->napp_entries++] = *entry;
 }
 
-static void on_rc_program(const char *key, const char *val, void *arg)
+static void on_rc_program(const char *id, const char *val, void *arg)
 {
+    (void)val;
     struct search_state *st = arg;
-    if (strncmp(key, "program_", 8) != 0 || !key[8] || !val || !val[0]) return;
-    const char *id = key + 8;
-    if (strcmp(id, "desktop") == 0 || strcmp(id, "search") == 0) return;
-
+    if (strcmp(id, "search") == 0) return;
     struct app_entry e;
     memset(&e, 0, sizeof e);
     e.kind = APP_BUILTIN;
@@ -542,71 +531,67 @@ static int daemon_hits_add(struct search_state *st, const struct search_result *
 static void rebuild_view(struct search_state *st)
 {
     char norm[SEARCH_QUERY_BUF];
-    trim_query_copy(st->q.text, norm, sizeof norm);
+    size_t len;
+    const char *query = trim_query(st->q.text, &len);
+    if (len >= sizeof norm) len = sizeof norm - 1;
+    memcpy(norm, query, len);
+    norm[len] = '\0';
 
     /* Preserve selected path/app across streaming updates when possible. */
     char prev_key[SEARCH_PATH_MAX] = "";
     enum result_source prev_src = RES_APP;
-    int had_sel = (st->sel >= 0 && (size_t)st->sel < st->view_count);
-    if (had_sel) {
-        prev_src = st->view[st->sel].source;
-        snprintf(prev_key, sizeof prev_key, "%s",
-                 prev_src == RES_APP ? st->view[st->sel].name : st->view[st->sel].path);
+    if (st->sel >= 0 && (size_t)st->sel < st->view_count) {
+        const struct search_result *selected = &st->view[st->sel];
+        prev_src = selected->source;
+        base_copy_z(prev_key, sizeof prev_key, prev_src == RES_APP ? selected->name : selected->path);
     }
 
     st->view_count = 0;
 
     /* 1. Matching apps (instant, 0 ms) for All and Apps tabs. */
-    if (st->tab == TAB_ALL || st->tab == TAB_APPS) {
-        struct search_result matched_apps[SEARCH_MAX_APPS];
-        size_t nmatch = 0;
+    int layers = (unsigned)st->tab < TAB_COUNT ? search_tabs[st->tab].layers : 3;
+    if ((unsigned)st->tab < TAB_COUNT && search_tabs[st->tab].apps) {
         for (size_t i = 0; i < st->napp_entries; i++) {
             const struct app_entry *a = &st->apps[i];
-            int sc = !norm[0] ? 10
-                   : (!strcasecmp(a->id, norm) || !strcasecmp(a->label, norm)) ? 1000
-                   : (str_find_ci(a->id, norm) == a->id || str_find_ci(a->label, norm) == a->label) ? 600
-                   : (str_find_ci(a->id, norm) || str_find_ci(a->label, norm)) ? 300
-                   : str_find_ci(a->keywords, norm) ? 120 : 0;
-            if (sc <= 0) continue;
-            struct search_result r;
-            memset(&r, 0, sizeof r);
-            r.source = RES_APP;
-            r.layer = 0;
-            r.app_idx = (int)i;
-            r.score = sc;
-            snprintf(r.name, sizeof r.name, "%s", a->label);
-            snprintf(r.snippet, sizeof r.snippet, "%s",
-                     a->kind == APP_CONTAINER ? _("Container app") : _("Host program"));
-            matched_apps[nmatch++] = r;
+            int sc = 10;
+            if (norm[0]) {
+                if (!strcasecmp(a->id, norm) || !strcasecmp(a->label, norm)) sc = 1000;
+                else {
+                    const char *id = str_find_ci(a->id, norm), *label = str_find_ci(a->label, norm);
+                    sc = id == a->id || label == a->label ? 600 : id || label ? 300
+                       : str_find_ci(a->keywords, norm) ? 120 : 0;
+                }
+            }
+            if (!sc) continue;
+            struct search_result r = { .source = RES_APP, .app_idx = (int)i, .score = sc };
+            base_copy_z(r.name, sizeof r.name, a->label);
+            base_copy_z(r.snippet, sizeof r.snippet, a->kind == APP_CONTAINER ? _("Container app") : _("Host program"));
+            if (result_vec_push(&st->view, &st->view_count, &st->view_cap, SEARCH_MAX_VIEW_HITS, &r) < 0) {
+                say("search: cannot store app results: %s", strerror(errno));
+                break;
+            }
         }
-        if (nmatch > 1) {
-            qsort(matched_apps, nmatch, sizeof matched_apps[0], cmp_app_results);
-        }
-        for (size_t i = 0; i < nmatch; i++)
-            (void)result_vec_push(&st->view, &st->view_count, &st->view_cap, SEARCH_MAX_VIEW_HITS, &matched_apps[i]);
+        if (st->view_count > 1) qsort(st->view, st->view_count, sizeof *st->view, cmp_app_results);
     }
 
     /* 2. Daemon results (only when query is non-empty): Layer 1 before Layer 2. */
-    if (norm[0] && st->tab != TAB_APPS) {
-        for (int bit = 1; bit <= 2; bit++) {
-            if ((bit == 1 && st->tab == TAB_CONTENT) || (bit == 2 && st->tab == TAB_FILES)) continue;
-            for (size_t i = 0; i < st->daemon_count; i++) {
-                const struct search_result *h = &st->daemon_hits[i];
-                if ((h->layers_mask & bit) && !(bit == 2 && st->tab == TAB_ALL && (h->layers_mask & 1)))
-                    (void)result_vec_push(&st->view, &st->view_count, &st->view_cap, SEARCH_MAX_VIEW_HITS, h);
-            }
+    for (int bit = 1; norm[0] && bit <= 2; bit++) {
+        if (!(layers & bit)) continue;
+        for (size_t i = 0; i < st->daemon_count; i++) {
+            const struct search_result *h = &st->daemon_hits[i];
+            if ((h->layers_mask & bit) && !(bit == 2 && st->tab == TAB_ALL && (h->layers_mask & 1)))
+                (void)result_vec_push(&st->view, &st->view_count, &st->view_cap, SEARCH_MAX_VIEW_HITS, h);
         }
     }
 
-    if (st->view_count == 0) {
-        st->sel = st->top = 0;
-    } else {
-        int found = -1;
-        for (size_t i = 0; had_sel && prev_key[0] && i < st->view_count; i++) {
-            const char *k = st->view[i].source == RES_APP ? st->view[i].name : st->view[i].path;
-            if (st->view[i].source == prev_src && strcmp(k, prev_key) == 0) { found = (int)i; break; }
+    if (!st->view_count) st->sel = st->top = 0;
+    else st->sel = base_clamp(st->sel, 0, (int)st->view_count - 1);
+    for (size_t i = 0; prev_key[0] && i < st->view_count; i++) {
+        const struct search_result *r = &st->view[i];
+        if (r->source == prev_src && strcmp(prev_src == RES_APP ? r->name : r->path, prev_key) == 0) {
+            st->sel = (int)i;
+            break;
         }
-        st->sel = found >= 0 ? found : base_clamp(st->sel, 0, (int)st->view_count - 1);
     }
     st->dirty = 1;
 }
@@ -645,50 +630,41 @@ static void sock_flush_out(struct search_state *st)
     if (st->out_off >= st->out_len) st->out_off = st->out_len = 0;
 }
 
-/* Cancel any stale in-flight request (by reconnecting cleanly so old streamed
- * lines cannot be mistaken for the new generation) and dispatch the new query. */
-static void dispatch_daemon_query(struct search_state *st)
+enum query_event { QUERY_EDIT = 0, QUERY_NOW = 1, QUERY_DUE };
+
+static void schedule_query(struct search_state *st, enum query_event event)
 {
-    char norm[SEARCH_QUERY_BUF], req[SEARCH_REQ_MAX + 8];
-    st->pending_query = 0;
-    trim_query_copy(st->q.text, norm, sizeof norm);
+    if (event != QUERY_DUE) {
+        st->generation++;
+        if (st->tab != TAB_APPS && st->q.text[strspn(st->q.text, " \t")]) {
+            rebuild_view(st);
+            int64_t now = base_monotonic_ms();
+            int fast_typing = now - st->last_edit_ms < SEARCH_FAST_TYPE_MS;
+            st->last_edit_ms = now;
+            if (event == QUERY_EDIT && fast_typing) {
+                st->pending_at_ms = now + SEARCH_DEBOUNCE_MS;
+                return;
+            }
+        }
+    }
+    /* Reconnect for a stale query so no old streamed line can be mistaken for
+     * a reply to the new one. */
+    st->pending_at_ms = 0;
     if (st->query_inflight) sock_close(st);
     daemon_hits_clear(st);
     rebuild_view(st);
-    if (!norm[0] || st->tab == TAB_APPS) return;
-    int rlen = search_format_query(st->tab, norm, req, sizeof req);
-    if (rlen <= 0) { st->dirty = 1; return; }
-    /* Reconnect once if a kept-alive connection went stale (EPIPE/ECONNRESET on send). */
+    if (st->tab == TAB_APPS) return;
+    int rlen = search_format_query(st->tab, st->q.text, st->outbuf, sizeof st->outbuf);
+    if (rlen <= 0) return;
+    /* Closing the socket resets its offsets, not the request bytes. */
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (sock_connect_nb(st) != 0) { st->dirty = 1; return; }
-        memcpy(st->outbuf, req, (size_t)rlen);
+        if (sock_connect_nb(st) != 0) return;
         st->out_off = 0;
         st->out_len = (size_t)rlen;
         st->query_inflight = 1;
         st->inflight_gen = st->generation;
         sock_flush_out(st);
         if (st->sock_fd >= 0 || !st->daemon_down) break;
-    }
-}
-
-static void schedule_query(struct search_state *st, int immediate)
-{
-    char norm[SEARCH_QUERY_BUF];
-    st->generation++;
-    trim_query_copy(st->q.text, norm, sizeof norm);
-    if (!norm[0] || st->tab == TAB_APPS) {
-        dispatch_daemon_query(st);
-        return;
-    }
-    rebuild_view(st);
-    int64_t now = base_monotonic_ms();
-    int fast_typing = !immediate && (now - st->last_edit_ms < SEARCH_FAST_TYPE_MS);
-    st->last_edit_ms = now;
-    if (immediate || !fast_typing) {
-        dispatch_daemon_query(st);
-    } else {
-        st->pending_query = 1;
-        st->pending_at_ms = now + SEARCH_DEBOUNCE_MS;
     }
 }
 
@@ -753,21 +729,6 @@ static void sock_read_in(struct search_state *st)
     if (st->hits_changed) rebuild_view(st);
 }
 
-/* --- Opening results (both Wayland shared display and direct framebuffer) --- */
-
-static void set_status(struct search_state *st, int is_error, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
-
-static void set_status(struct search_state *st, int is_error, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(st->msg, sizeof st->msg, fmt, ap);
-    va_end(ap);
-    st->msg_error = is_error;
-    st->dirty = 1;
-}
-
 /* --- Drawing --- */
 
 /* Rows per result item: 2 when item carries a content snippet, 1 otherwise. */
@@ -775,7 +736,52 @@ static int item_height(int i, void *arg)
 {
     const struct search_state *st = arg;
     const struct search_result *r = &st->view[i];
-    return (r->source == RES_CONTENT && r->snippet[0]) ? 2 : 1;
+    return 1 + (r->source == RES_CONTENT && r->snippet[0]);
+}
+
+static void draw_result(int i, struct ui_rect row, int selected, void *arg)
+{
+    const struct search_state *st = arg;
+    const struct search_result *it = &st->view[i];
+    int app = it->source == RES_APP, end = row.col + row.cols - 1;
+    uint32_t bg = selected ? ACCENT : BG, fg = selected ? ON_ACCENT : FG;
+    uint32_t dim = selected ? ON_ACCENT : DIM;
+    screen_fill(row.col, row.row, row.cols, row.rows, bg);
+
+    size_t kidx = (unsigned)it->kind < sizeof search_badges / sizeof search_badges[0]
+                ? (size_t)it->kind : SEARCH_KIND_FILE;
+    int prominent = it->layer == 2 || it->kind == SEARCH_KIND_DOC;
+    const char *badge = app ? _("[App]") : it->layer == 2 && it->kind != SEARCH_KIND_DOC && it->kind != SEARCH_KIND_TEXT
+                                      ? _("[Match]") : _(search_badges[kidx]);
+    char badge_pad[24];
+    screen_text(row.col + 1, row.row, ui_pad(badge_pad, sizeof badge_pad, badge, 8),
+                selected ? ON_ACCENT : app ? SUCCESS : prominent ? ACCENT_TEXT : DIM, bg);
+
+    int col = row.col + 10, avail = end - col;
+    if (avail <= 0) return;
+    char clean[SEARCH_NAME_MAX], fit[SEARCH_PATH_MAX], parent_path[SEARCH_PATH_MAX];
+    const char *detail = it->snippet;
+    if (!app) {
+        compact_parent_path(it->path, st->home_dir, parent_path, sizeof parent_path);
+        detail = parent_path;
+    }
+    sanitize_display(it->name, clean, sizeof clean);
+    int width = avail;
+    if (detail[0] && avail > 20) {
+        int cap = base_clamp(avail * 55 / 100, 14, avail), cells = ui_cells(clean);
+        width = cells < cap ? cells : cap;
+    }
+    ui_fit(fit, SEARCH_NAME_MAX, clean, width, 0);
+    screen_text(col, row.row, fit, fg, bg);
+
+    int after = col + ui_cells(fit) + 2, detail_cols = end - after;
+    if (detail[0] && detail_cols > 4) {
+        ui_fit(fit, sizeof fit, detail, detail_cols, 0);
+        int right = end - ui_cells(fit);
+        screen_text(ui_cells(detail) < detail_cols && right > after ? right : after,
+                    row.row, fit, dim, bg);
+    }
+    if (row.rows >= 2 && avail > 5) ui_draw_fit(col, row.row + 1, it->snippet, avail - 1, 0, dim, bg);
 }
 
 static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
@@ -821,41 +827,39 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     const char *ime_tag = ime_mode() != IME_MODE_RAW ? ime_mode_label() : NULL;
     screen_bar(_("search"), ime_tag);
 
-    /* Fill card interior and draw crisp floating box border. */
+    int box_row = cy + framed, sep_row = box_row + 2;
+    int list_top = sep_row + 1, footer_top = cy + ch - (framed ? 3 : 2);
+    if (footer_top < list_top + 1) footer_top = list_top + 1;
+
+    /* Paint the border once, including the separator and the two surface rows. */
     screen_fill(cx, cy, cw, ch, BG);
-    if (framed) {
-        screen_text(cx, cy, "┌", BORDER, SURFACE);
-        screen_text(cx, cy + ch - 1, "└", BORDER, BG);
-        for (int c = 1; c < cw - 1; c++) {
-            screen_text(cx + c, cy, "─", BORDER, SURFACE);
-            screen_text(cx + c, cy + ch - 1, "─", BORDER, BG);
+    if (framed || !st->daemon_down) {
+        for (int row = cy; row < cy + ch; row++) {
+            int top = row == cy, bottom = row == cy + ch - 1;
+            int divider = row == sep_row && !st->daemon_down;
+            if (!framed && !divider) continue;
+            uint32_t bg = framed && (top || row == box_row || row == footer_top) ? SURFACE : BG;
+            if (framed) {
+                screen_text(cx, row, top ? "┌" : bottom ? "└" : divider ? "├" : "│", BORDER, bg);
+                screen_text(cx + cw - 1, row, top ? "┐" : bottom ? "┘" : divider ? "┤" : "│", BORDER, bg);
+            }
+            if ((framed && (top || bottom)) || divider)
+                for (int c = 1; c < cw - 1; c++) screen_text(cx + c, row, "─", BORDER, bg);
         }
-        screen_text(cx + cw - 1, cy, "┐", BORDER, SURFACE);
-        screen_text(cx + cw - 1, cy + ch - 1, "┘", BORDER, BG);
+    }
+    if (framed) {
         const char *title = _(" Search ");
         if (ui_cells(title) + 4 < cw) screen_text(cx + 2, cy, title, ACCENT_TEXT, SURFACE);
-        for (int row = cy + 1; row < cy + ch - 1; row++) {
-            screen_text(cx, row, "│", BORDER, BG);
-            screen_text(cx + cw - 1, row, "│", BORDER, BG);
-        }
     }
 
     /* Search input row at top of floating card. */
-    int box_row = framed ? cy + 1 : cy;
     screen_fill(ix, box_row, iw, 1, SURFACE);
-    if (framed) {
-        screen_text(cx, box_row, "│", BORDER, SURFACE);
-        screen_text(cx + cw - 1, box_row, "│", BORDER, SURFACE);
-    }
     const char *prompt = _("Search: ");
     int pcols = ui_cells(prompt);
     screen_text(ix + 1, box_row, prompt, ACCENT_TEXT, SURFACE);
 
-    int clear_w = 0;
     const char *clear_lbl = _("[x]");
-    if (st->q.text[0]) {
-        clear_w = ui_cells(clear_lbl) + 1;
-    }
+    int clear_w = st->q.text[0] ? ui_cells(clear_lbl) + 1 : 0;
 
     int input_col = ix + 1 + pcols;
     int input_w = iw - 2 - pcols - clear_w;
@@ -866,12 +870,9 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     ui_edit_draw(&st->q, (struct ui_rect){ input_col, box_row, input_w, 1 },
                  FG, CONTROL, active_caret ? ON_ACCENT : FG, active_caret ? ACCENT : CONTROL);
     ui_hit(input_col, box_row, input_w, 1, HIT_INPUT);
-    if (!st->q.text[0] && input_w > 2) {
-        char hint[128];
-        int at = !!st->cursor_on;
-        ui_fit(hint, sizeof hint, _("Type to search apps, files, and documents..."), input_w - 2, 0);
-        screen_text(input_col + at, box_row, hint, DIM, CONTROL);
-    }
+    if (!st->q.text[0])
+        ui_draw_fit(input_col + !!st->cursor_on, box_row,
+                    _("Type to search apps, files, and documents..."), input_w - 2, 0, DIM, CONTROL);
 
     if (st->q.text[0]) {
         int ccol = ix + iw - clear_w;
@@ -882,166 +883,77 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     /* Category filter pills + result counter right below the search bar. */
     int tab_row = box_row + 1;
     screen_fill(ix, tab_row, iw, 1, BG);
-    static const char *const tab_labels[TAB_COUNT] = {
-        N_("All"), N_("Apps"), N_("Files"), N_("Content")
-    };
     int tc = ix + 1;
     for (int t = 0; t < TAB_COUNT; t++) {
         char btn[48];
-        snprintf(btn, sizeof btn, "[%s]", _(tab_labels[t]));
+        snprintf(btn, sizeof btn, "[%s]", _(search_tabs[t].label));
         int bw = ui_cells(btn);
         if (tc + bw >= ix + iw) break;
-        int active = (st->tab == (enum search_tab)t);
-        screen_text(tc, tab_row, btn, active ? ON_ACCENT : FG, active ? ACCENT : SURFACE);
+        int active = st->tab == (enum search_tab)t;
+        ui_draw_fit(tc, tab_row, btn, bw, 0, active ? ON_ACCENT : FG, active ? ACCENT : SURFACE);
         ui_hit(tc, tab_row, bw, 1, HIT_TAB_BASE + t);
         tc += bw + 1;
     }
 
-    char count_lbl[96] = "";
-    if (st->query_inflight) {
+    if (st->query_inflight || st->view_count || st->q.text[0]) {
+        char count_lbl[96];
         snprintf(count_lbl, sizeof count_lbl,
-                 P_("%zu result (searching...)", "%zu results (searching...)", st->view_count),
-                 st->view_count);
-    } else if (st->view_count > 0 || st->q.text[0]) {
-        snprintf(count_lbl, sizeof count_lbl,
-                 P_("%zu result", "%zu results", st->view_count),
-                 st->view_count);
-    }
-    if (count_lbl[0]) {
-        int cw_lbl = ui_cells(count_lbl);
-        if (ix + iw - cw_lbl - 1 > tc + 1) {
-            screen_text(ix + iw - cw_lbl - 1, tab_row, count_lbl, DIM, BG);
-        }
+                 st->query_inflight ? P_("%zu result (searching...)", "%zu results (searching...)", st->view_count)
+                                    : P_("%zu result", "%zu results", st->view_count), st->view_count);
+        int col = ix + iw - ui_cells(count_lbl) - 1;
+        if (count_lbl[0] && col > tc + 1) screen_text(col, tab_row, count_lbl, DIM, BG);
     }
 
-    /* Divider / daemon status banner between search header and results. */
-    int sep_row = tab_row + 1;
-    if (st->daemon_down) {
-        screen_fill(ix, sep_row, iw, 1, BG);
-        char warn[256];
-        ui_fit(warn, sizeof warn,
-               _("Search index unavailable — showing programs only"), iw - 2, 0);
-        screen_text(ix + 1, sep_row, warn, ERROR, BG);
-    } else {
-        if (!framed) screen_fill(ix, sep_row, iw, 1, BG);
-        else {
-            screen_text(cx, sep_row, "├", BORDER, BG);
-            screen_text(cx + cw - 1, sep_row, "┤", BORDER, BG);
-        }
-        for (int c = 1; c < (framed ? cw : iw) - 1; c++)
-            screen_text((framed ? cx : ix) + c, sep_row, "─", BORDER, BG);
-    }
+    if (st->daemon_down)
+        ui_draw_fit(ix + 1, sep_row, _("Search index unavailable — showing programs only"), iw - 2, 0, ERROR, BG);
 
     /* Results list inside the floating card. */
-    int list_top = sep_row + 1;
-    int footer_top = cy + ch - (framed ? 3 : 2);
-    if (footer_top < list_top + 1) footer_top = list_top + 1;
-    int list_rows = footer_top - list_top;
-
     struct ui_list list = {
-        .area = { ix, list_top, iw, list_rows }, .count = (int)st->view_count,
-        .selected = st->sel, .top = st->top, .height = item_height, .arg = st,
+        .area = { ix, list_top, iw, footer_top - list_top }, .count = (int)st->view_count,
+        .selected = st->sel, .top = st->top, .hit_base = HIT_ROW_BASE,
+        .height = item_height, .draw = draw_result, .arg = st,
     };
-    int first, last;
-    ui_list_visible(&list, &first, &last);
+    ui_list_draw(&list);
     st->top = list.top;
     if (st->view_count) st->sel = list.selected;
+    else
+        ui_draw_fit(ix + 2, list_top + 1,
+                    st->query_inflight ? _("Searching...") :
+                    st->q.text[0] ? _("No matching apps, files, or documents.") :
+                                    _("Start typing to search apps, files, and document contents."),
+                    iw - 4, 0, DIM, BG);
 
-    if (st->view_count == 0) {
-        char cut[256];
-        const char *empty = st->query_inflight ? _("Searching...") :
-                            st->q.text[0]      ? _("No matching apps, files, or documents.") :
-                                                 _("Start typing to search apps, files, and document contents.");
-        ui_fit(cut, sizeof cut, empty, iw - 4, 0);
-        screen_text(ix + 2, list_top + 1, cut, DIM, BG);
-    } else {
-        struct ui_rect row = ui_list_item_rect(&list, first);
-        int r = row.row;
-        for (int i = first; i >= 0 && i < last; i++) {
-            const struct search_result *it = &st->view[i];
-            int is_sel = (i == st->sel), draw_h = i == first ? row.rows : item_height(i, st);
-            if (r + draw_h > footer_top) break;
-            uint32_t rbg = is_sel ? ACCENT : BG, rfg = is_sel ? ON_ACCENT : FG, dcol = is_sel ? ON_ACCENT : DIM;
-            screen_fill(ix, r, iw, draw_h, rbg);
-            ui_hit(ix, r, iw, draw_h, HIT_ROW_BASE + i);
-
-            size_t kidx = (unsigned)it->kind < sizeof search_kinds / sizeof search_kinds[0]
-                        ? (size_t)it->kind : SEARCH_KIND_FILE;
-            const char *badge = it->source == RES_APP ? _("[App]")
-                              : (it->layer == 2 && it->kind != SEARCH_KIND_DOC && it->kind != SEARCH_KIND_TEXT)
-                                ? _("[Match]") : _(search_kinds[kidx].badge);
-            uint32_t bcol = is_sel ? ON_ACCENT : it->source == RES_APP ? SUCCESS
-                          : (it->layer == 2 || it->kind == SEARCH_KIND_DOC) ? ACCENT_TEXT : DIM;
-            char badge_pad[24];
-            ui_pad(badge_pad, sizeof badge_pad, badge, 8);
-            screen_text(ix + 1, r, badge_pad, bcol, rbg);
-
-            int name_col = ix + 10, avail = (ix + iw) - name_col - 1;
-            if (avail > 0) {
-                char name_clean[SEARCH_NAME_MAX], name_fit[SEARCH_NAME_MAX], parent[SEARCH_PATH_MAX] = "";
-                sanitize_display(it->name, name_clean, sizeof name_clean);
-                if (it->source == RES_APP) base_copy_z(parent, sizeof parent, it->snippet);
-                else compact_parent_path(it->path, st->home_dir, parent, sizeof parent);
-
-                int nw = ui_cells(name_clean), pw = ui_cells(parent), max_name = avail;
-                if (parent[0] && avail > 20) {
-                    max_name = base_clamp(avail * 55 / 100, 14, avail);
-                    if (nw < max_name) max_name = nw;
-                }
-                ui_fit(name_fit, sizeof name_fit, name_clean, max_name, 0);
-                screen_text(name_col, r, name_fit, rfg, rbg);
-
-                int after_name = name_col + ui_cells(name_fit) + 2, p_avail = (ix + iw) - after_name - 1;
-                if (parent[0] && p_avail > 4) {
-                    char p_fit[SEARCH_PATH_MAX];
-                    ui_fit(p_fit, sizeof p_fit, parent, p_avail, 0);
-                    int draw_col = pw < p_avail && ix + iw - 1 - ui_cells(p_fit) > after_name
-                                   ? ix + iw - 1 - ui_cells(p_fit) : after_name;
-                    screen_text(draw_col, r, p_fit, dcol, rbg);
-                }
-            }
-            if (draw_h >= 2 && it->source == RES_CONTENT && it->snippet[0] && (ix + iw) - name_col - 2 > 4) {
-                char snip_fit[SEARCH_SNIPPET_MAX + 16];
-                ui_fit(snip_fit, sizeof snip_fit, it->snippet, (ix + iw) - name_col - 2, 0);
-                screen_text(name_col, r + 1, snip_fit, dcol, rbg);
-            }
-            r += draw_h;
-        }
-    }
-
-    /* Footer row 1: status message or index statistics. */
-    screen_fill(ix, footer_top, iw, 1, SURFACE);
-    if (framed) {
-        screen_text(cx, footer_top, "│", BORDER, SURFACE);
-        screen_text(cx + cw - 1, footer_top, "│", BORDER, SURFACE);
-    }
-    char status_line[256], sfit[256];
+    /* Footer rows: status message or index statistics, then key hints. */
+    char status_line[256];
     uint32_t status_fg = DIM;
+    const char *status = status_line;
     if (st->msg[0]) {
-        base_copy_z(status_line, sizeof status_line, st->msg);
+        status = st->msg;
         status_fg = st->msg_error ? ERROR : ACCENT_TEXT;
     } else if (st->stats.known) {
+        const struct daemon_stats *stats = &st->stats;
         char nums[2][32];
-        int64_t vals[2] = { st->stats.files, st->stats.docs };
+        int64_t vals[] = { stats->files, stats->docs };
         for (int k = 0; k < 2; k++) {
             char raw[32];
             snprintf(raw, sizeof raw, "%lld", (long long)(vals[k] < 0 ? 0 : vals[k]));
-            size_t rlen = strlen(raw), w = 0;
-            for (size_t i = 0; i < rlen && w + 2 < sizeof nums[k]; i++) {
-                if (i > 0 && (rlen - i) % 3 == 0) nums[k][w++] = ',';
-                nums[k][w++] = raw[i];
+            size_t len = strlen(raw);
+            char *p = nums[k];
+            for (size_t i = 0; i < len; i++) {
+                if (i && (len - i) % 3 == 0) *p++ = ',';
+                *p++ = raw[i];
             }
-            nums[k][w] = '\0';
+            *p = '\0'; /* at most 19 digits and 6 separators for an int64_t */
         }
-        if (st->stats.docs_off)
+        if (stats->docs_off)
             snprintf(status_line, sizeof status_line,
-                     st->stats.indexing ? _("%s files · document content off · indexing...")
-                                        : _("%s files · document content off"), nums[0]);
+                     stats->indexing ? _("%s files · document content off · indexing...")
+                                     : _("%s files · document content off"), nums[0]);
         else
             snprintf(status_line, sizeof status_line,
-                     st->stats.docs_paused ? _("%s files · %s docs · document scan paused on low battery") :
-                     st->stats.indexing    ? _("%s files · %s docs · indexing...")
-                                           : _("%s files · %s docs indexed"), nums[0], nums[1]);
+                     stats->docs_paused ? _("%s files · %s docs · document scan paused on low battery") :
+                     stats->indexing    ? _("%s files · %s docs · indexing...")
+                                        : _("%s files · %s docs indexed"), nums[0], nums[1]);
     } else {
         snprintf(status_line, sizeof status_line,
                  st->daemon_down ? P_("%zu program available", "%zu programs available", st->napp_entries)
@@ -1049,14 +961,13 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
                                       "%zu programs · search service connected", st->napp_entries),
                  st->napp_entries);
     }
-    ui_fit(sfit, sizeof sfit, status_line, iw - 2, 0);
-    screen_text(ix + 1, footer_top, sfit, status_fg, SURFACE);
-
-    /* Footer row 2: key hints. */
-    screen_fill(ix, footer_top + 1, iw, 1, BG);
     /* TRANSLATORS: key names (Enter, Ctrl+O, Tab, F1, Esc); keep them. */
-    ui_fit(sfit, sizeof sfit, _("Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close"), iw - 2, 0);
-    screen_text(ix + 1, footer_top + 1, sfit, DIM, BG);
+    const char *hints = _("Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close");
+    for (int i = 0; i < 2; i++) {
+        uint32_t bg = i ? BG : SURFACE;
+        screen_fill(ix, footer_top + i, iw, 1, bg);
+        ui_draw_fit(ix + 1, footer_top + i, i ? hints : status, iw - 2, 0, i ? DIM : status_fg, bg);
+    }
 
     if (ime_rows > 0) {
         int iy = rows - ime_rows;
@@ -1071,7 +982,7 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
 /* --- Input handling --- */
 
 enum search_action {
-    SA_CLEAR, SA_SET_TAB, SA_MOVE_SEL, SA_OPEN_SEL, SA_OPEN_PARENT, SA_DISMISS
+    SA_CLEAR, SA_SET_TAB, SA_MOVE_SEL, SA_OPEN_SEL, SA_OPEN_PARENT
 };
 
 static void search_do(struct search_state *st, enum search_action act, int arg)
@@ -1080,7 +991,7 @@ static void search_do(struct search_state *st, enum search_action act, int arg)
     case SA_CLEAR:
         if (st->q.text[0]) {
             ui_edit_reset(&st->q, "");
-            schedule_query(st, 1);
+            schedule_query(st, QUERY_NOW);
         } else if (arg) {
             st->quit = 1;
         }
@@ -1090,7 +1001,7 @@ static void search_do(struct search_state *st, enum search_action act, int arg)
             st->tab = (enum search_tab)arg;
             st->sel = 0;
             st->top = 0;
-            schedule_query(st, 1);
+            schedule_query(st, QUERY_NOW);
         }
         return;
     case SA_MOVE_SEL:
@@ -1102,97 +1013,90 @@ static void search_do(struct search_state *st, enum search_action act, int arg)
     case SA_OPEN_PARENT: {
         if (st->view_count == 0 || st->sel < 0 || (size_t)st->sel >= st->view_count) return;
         const struct search_result *res = &st->view[st->sel];
-        int parent_only = (act == SA_OPEN_PARENT), in_wl = wl_backend_requested() > 0, ok = 0;
+        int parent_only = act == SA_OPEN_PARENT, in_wl = wl_backend_requested() > 0;
+        char *seat_mode = NULL;
+        const char *program = NULL, *target = NULL, *opener = NULL, *label = res->name, *error;
+        char parent[SEARCH_PATH_MAX], with[OPEN_NAME + 16];
+        int container = 0, fallback_files = 0;
         if (res->source == RES_APP) {
             if (parent_only) {
-                set_status(st, 0, _("Applications do not have a parent folder."));
+                base_copy_z(st->msg, sizeof st->msg, _("Applications do not have a parent folder."));
+                st->msg_error = 0;
+                st->dirty = 1;
                 return;
             }
             if (res->app_idx < 0 || (size_t)res->app_idx >= st->napp_entries) return;
             const struct app_entry *app = &st->apps[res->app_idx];
-            if (app->kind == APP_CONTAINER) {
-                if (in_wl) {
-                    char *argv[] = { "locachy-seat", "--open", (char *)app->id, NULL };
-                    ok = base_child_run(&(struct base_child_spec){ .path = SEARCH_SEAT_BIN, .argv = argv,
-                            .flags = BASE_CHILD_SESSION | BASE_CHILD_DEFAULT_NULL }) == 0;
-                } else {
-                    char why[256] = "";
-                    ok = base_app_action("open", app->id, why, sizeof why) == 0;
-                }
-                if (!ok) set_status(st, 1, _("Cannot open container %s."), app->id);
+            program = app->id;
+            label = app->label;
+            container = app->kind == APP_CONTAINER;
+            if (container) {
+                if (in_wl) seat_mode = "--open";
+                label = program;
+                error = _("Cannot open container %s.");
             } else if (in_wl && app->has_window) {
-                char *argv[] = { "locachy-seat", "--window", (char *)app->id, NULL };
-                ok = base_child_run(&(struct base_child_spec){ .path = SEARCH_SEAT_BIN, .argv = argv,
-                        .flags = BASE_CHILD_SESSION | BASE_CHILD_DEFAULT_NULL }) == 0;
-                if (!ok) set_status(st, 1, _("Cannot open %s window."), app->label);
+                seat_mode = "--window";
+                error = _("Cannot open %s window.");
             } else {
-                if (strcmp(app->id, "files") == 0) {
-                    ok = (st->home_dir[0] && open_in_home(NULL, st->home_dir) == 0);
-                    if (!ok && access(SEARCH_FILES_BIN, X_OK) == 0) {
-                        char *argv[] = { SEARCH_FILES_BIN, st->home_dir[0] ? st->home_dir : NULL, NULL };
-                        ok = base_call(argv) >= 0;
-                    }
+                if (strcmp(program, "files") == 0) {
+                    target = st->home_dir[0] ? st->home_dir : NULL;
+                    fallback_files = 1;
                 } else {
-                    char with[OPEN_NAME + 16];
-                    snprintf(with, sizeof with, OPEN_PROGRAM "%s", app->id);
-                    ok = open_in_home(with, "") == 0;
+                    snprintf(with, sizeof with, OPEN_PROGRAM "%s", program);
+                    opener = with;
+                    target = "";
                 }
-                if (!ok) set_status(st, 1, _("Cannot launch %s."), app->label);
+                error = _("Cannot launch %s.");
             }
         } else {
-            char parent_dir[SEARCH_PATH_MAX];
-            const char *dir = NULL, *dir_label = NULL;
-            int fallback_files = 0;
+            target = res->path;
             if (parent_only) {
-                if (!res->path[0] || res->path[0] != '/' ||
-                    base_path_parent(res->path, parent_dir, sizeof parent_dir) != 0) return;
-                dir = dir_label = parent_dir;
+                if (target[0] != '/' || base_path_parent(target, parent, sizeof parent) != 0) return;
+                target = label = parent;
                 fallback_files = 1;
-            } else {
-                struct stat sb;
-                if (res->kind == SEARCH_KIND_DIR || (stat(res->path, &sb) == 0 && S_ISDIR(sb.st_mode))) {
-                    dir = res->path;
-                    dir_label = res->name;
-                }
             }
-            if (dir) {
-                if (in_wl) {
-                    char *argv[] = { "locachy-seat", "--window", "files", (char *)dir, NULL };
-                    ok = base_child_run(&(struct base_child_spec){ .path = SEARCH_SEAT_BIN, .argv = argv,
-                            .flags = BASE_CHILD_SESSION | BASE_CHILD_DEFAULT_NULL }) == 0;
-                } else if (open_in_home(NULL, dir) == 0) {
-                    ok = 1;
-                } else if (fallback_files && access(SEARCH_FILES_BIN, X_OK) == 0) {
-                    char *argv[] = { SEARCH_FILES_BIN, (char *)dir, NULL };
-                    ok = base_call(argv) >= 0;
-                }
-                if (!ok) set_status(st, 1, _("Cannot open folder %s."), dir_label);
+            struct stat sb;
+            if (parent_only || res->kind == SEARCH_KIND_DIR || (stat(target, &sb) == 0 && S_ISDIR(sb.st_mode))) {
+                if (in_wl) { seat_mode = "--window"; program = "files"; }
+                error = _("Cannot open folder %s.");
             } else {
-                ok = open_in_home(NULL, res->path) == 0;
-                if (!ok) set_status(st, 1, _("Cannot open %s."), res->name);
+                error = _("Cannot open %s.");
+            }
+        }
+        int ok;
+        if (seat_mode) {
+            char *argv[] = { "locachy-seat", seat_mode, (char *)program, (char *)target, NULL };
+            ok = base_child_run(&(struct base_child_spec){ .path = SEARCH_SEAT_BIN, .argv = argv,
+                    .flags = BASE_CHILD_SESSION | BASE_CHILD_DEFAULT_NULL }) == 0;
+        } else if (container) {
+            char why[256] = "";
+            ok = base_app_action("open", program, why, sizeof why) == 0;
+        } else {
+            ok = target && open_in_home(opener, target) == 0;
+            if (!ok && fallback_files && access(SEARCH_FILES_BIN, X_OK) == 0) {
+                char *argv[] = { SEARCH_FILES_BIN, (char *)target, NULL };
+                ok = base_call(argv) >= 0;
             }
         }
         if (ok) {
-            st->launched = 1;
-            st->quit = 1;
+            st->launched = st->quit = 1;
+        } else {
+            snprintf(st->msg, sizeof st->msg, error, label);
+            st->msg_error = st->dirty = 1;
         }
         return;
     }
-    case SA_DISMISS:
-        st->quit = 1;
-        return;
     }
 }
 
 static void handle_pointer(struct search_state *st)
 {
-    struct ui_input in = ui_input_decode(K_POINTER, 0, 0);
-    struct ui_pointer ptr = in.pointer;
-    enum ui_pointer_kind kind = in.pointer_kind;
+    struct ui_pointer ptr;
+    enum ui_pointer_kind kind = ui_pointer_event(K_POINTER, 0, &ptr);
     if (!ptr.event) return;
     if (ptr.hit == HIT_INPUT || st->q.dragging) {
         int edited = query_edit_key(&st->q, K_POINTER, 0, ACT_NONE);
-        if (edited == 2) schedule_query(st, 0);
+        if (edited == 2) schedule_query(st, QUERY_EDIT);
         else if (edited) st->dirty = 1;
         if (edited) return;
     }
@@ -1208,7 +1112,7 @@ static void handle_pointer(struct search_state *st)
     if (st->card_w > 0 && st->card_h > 0 &&
         (ptr.event->col < st->card_x || ptr.event->col >= st->card_x + st->card_w ||
          ptr.event->row < st->card_y || ptr.event->row >= st->card_y + st->card_h)) {
-        search_do(st, SA_DISMISS, 0);
+        st->quit = 1;
         return;
     }
     if (ptr.hit == HIT_CLEAR) {
@@ -1226,7 +1130,7 @@ static void handle_key(struct search_state *st, int key, int mods)
 {
     if (key == K_SHOWN || key == K_REPAINT) { st->dirty = 1; return; }
     if (key == K_ACT_HOME) return;
-    if (key == K_ACT_SEARCH) { search_do(st, SA_DISMISS, 0); return; }
+    if (key == K_ACT_SEARCH) { st->quit = 1; return; }
 
     st->msg[0] = '\0';
     st->msg_error = 0;
@@ -1237,64 +1141,64 @@ static void handle_key(struct search_state *st, int key, int mods)
 
     /* Window close, explicit quit, and F1 help take precedence over IME
      * composition so the user is never trapped in the search overlay. */
-    if (act == ACT_QUIT) { search_do(st, SA_DISMISS, 0); return; }
+    if (act == ACT_QUIT) { st->quit = 1; return; }
     if (act == ACT_HELP) {
         struct ui_command_set commands = { .commands = search_commands, .count = sizeof search_commands / sizeof search_commands[0] };
-        if (ui_command_help(&commands, _("Search keys")) == ACT_QUIT) search_do(st, SA_DISMISS, 0);
+        if (ui_command_help(&commands, _("Search keys")) == ACT_QUIT) st->quit = 1;
         st->dirty = 1;
         return;
     }
 
-    /* IME mode / punctuation keys on direct framebuffer. */
+    /* Mode / punctuation, width, then active composition before normal editing. */
     const char *ime_notice = NULL;
-    if (ime_action(key, &ime_notice)) {
+    int taken = ime_action(key, &ime_notice), read_commit = taken;
+    if (!taken) {
+        if (ime_mode() == IME_MODE_CN && ime_width_key(key, mods)) {
+            ime_notice = ime_toggle_width();
+            taken = 1;
+        } else if (ime_mode() != IME_MODE_RAW && key > 0) {
+            taken = ime_process_key(key);
+            read_commit = 1;
+            ime_notice = NULL;
+        }
+    }
+    if (read_commit) {
         const char *commit = ime_get_commit();
-        if (commit && *commit && ui_edit_replace(&st->q, commit)) schedule_query(st, 0);
-        if (ime_notice) set_status(st, 0, "%s", ime_notice);
+        if (commit && *commit && ui_edit_replace(&st->q, commit)) schedule_query(st, QUERY_EDIT);
+    }
+    if (taken) {
+        if (ime_notice) base_copy_z(st->msg, sizeof st->msg, ime_notice);
         st->dirty = 1;
         return;
-    }
-    if (ime_mode() == IME_MODE_CN && ime_width_key(key, mods)) {
-        const char *wmsg = ime_toggle_width();
-        if (wmsg) set_status(st, 0, "%s", wmsg);
-        st->dirty = 1;
-        return;
-    }
-
-    /* Feed through active IME before normal editing. */
-    if (ime_mode() != IME_MODE_RAW && key > 0) {
-        int taken = ime_process_key(key);
-        const char *commit = ime_get_commit();
-        if (commit && *commit && ui_edit_replace(&st->q, commit)) schedule_query(st, 0);
-        if (taken) { st->dirty = 1; return; }
     }
     if (act == ACT_CANCEL) { search_do(st, SA_CLEAR, 1); return; }
-    if (act == ACT_NEXT_FIELD || act == ACT_NEXT_TAB) {
-        search_do(st, SA_SET_TAB, ((int)st->tab + 1) % TAB_COUNT);
-        return;
-    }
-    if (act == ACT_PREV_FIELD || act == ACT_PREV_TAB) {
-        search_do(st, SA_SET_TAB, ((int)st->tab + TAB_COUNT - 1) % TAB_COUNT);
+    if (act == ACT_NEXT_FIELD || act == ACT_NEXT_TAB || act == ACT_PREV_FIELD || act == ACT_PREV_TAB) {
+        int step = act == ACT_NEXT_FIELD || act == ACT_NEXT_TAB ? 1 : TAB_COUNT - 1;
+        search_do(st, SA_SET_TAB, ((int)st->tab + step) % TAB_COUNT);
         return;
     }
     if (act == ACT_OPEN) { search_do(st, SA_OPEN_PARENT, 0); return; }
 
     /* Navigation and open in results list. */
-    int page = screen_rows() > 8 ? screen_rows() - 6 : 5;
-    if (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN) {
-        int delta = key == K_UP ? -1 : key == K_DOWN ? 1 : key == K_PGUP ? -page : page;
-        search_do(st, SA_MOVE_SEL, delta);
+    switch (key) {
+    case K_UP: case K_DOWN: case K_PGUP: case K_PGDN: {
+        int rows = screen_rows(), page = rows > 8 ? rows - 6 : 5;
+        int step = key == K_UP || key == K_DOWN ? 1 : page;
+        search_do(st, SA_MOVE_SEL, key == K_UP || key == K_PGUP ? -step : step);
         return;
     }
-    if (key == '\n' && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) {
-        search_do(st, SA_OPEN_SEL, 0);
-        return;
+    case '\n':
+        if (!(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) {
+            search_do(st, SA_OPEN_SEL, 0);
+            return;
+        }
+        break;
     }
 
     /* Query box text editing (UTF-8, cursor, Ctrl+A/U/K/W/C/X/V). */
-    int edit_rc = query_edit_key(&st->q, key, mods, act);
-    if (edit_rc == 2) schedule_query(st, 0);
-    else if (edit_rc == 1) st->dirty = 1;
+    int edited = query_edit_key(&st->q, key, mods, act);
+    if (edited == 2) schedule_query(st, QUERY_EDIT);
+    else if (edited) st->dirty = 1;
 }
 
 /* --- Lifecycle --- */
@@ -1309,7 +1213,7 @@ static void search_state_init(struct search_state *st, const char *containers_di
 {
     memset(st, 0, sizeof *st);
     ui_edit_init(&st->q, &query_spec, st->query, sizeof st->query, NULL);
-    st->input = (struct base_lines){ .buf = st->inbuf, .cap = sizeof st->inbuf - 1,
+    st->input = (struct base_lines){ .buf = st->inbuf, .cap = sizeof st->inbuf,
                                     .flags = BASE_LINES_LF | BASE_LINES_DROP,
                                     .line = daemon_line, .arg = st };
     st->requests = (struct base_lines){ .buf = st->request_buf, .cap = sizeof st->request_buf,
@@ -1334,7 +1238,7 @@ static void search_state_init(struct search_state *st, const char *containers_di
         e.has_window = builtin_programs[i].has_window;
         add_app_entry(st, &e);
     }
-    rc_read(on_rc_program, st);
+    base_programs_each(on_rc_program, st);
     const char *cdir = containers_dir;
     if (!cdir || !cdir[0]) {
         cdir = getenv("LOCACHY_CONTAINERS_CONF");
@@ -1374,14 +1278,14 @@ static int search_tick(struct ui_app *app, void *arg)
     struct search_state *st = arg;
     if (st->quit) return UI_APP_EXIT;
     int64_t now = base_monotonic_ms();
-    if (st->pending_query && now >= st->pending_at_ms) dispatch_daemon_query(st);
+    if (st->pending_at_ms && now >= st->pending_at_ms) schedule_query(st, QUERY_DUE);
     if (now - st->blink_ms >= SEARCH_BLINK_MS) {
         st->cursor_on = !st->cursor_on;
         st->blink_ms = now;
         st->dirty = 1;
     }
     int64_t next = st->blink_ms + SEARCH_BLINK_MS;
-    if (st->pending_query && st->pending_at_ms < next) next = st->pending_at_ms;
+    if (st->pending_at_ms && st->pending_at_ms < next) next = st->pending_at_ms;
     app->timeout_ms = (int)(next > now ? next - now : 0);
     size_t n = 0;
     if (st->sock_fd >= 0) {

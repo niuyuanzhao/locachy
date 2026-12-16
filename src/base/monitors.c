@@ -77,7 +77,8 @@ static int monitor_conf_format(char *out, size_t size, const struct monitor_conf
  * interpretation. This is matching metadata, not a security signature. */
 static void hash_bytes(const unsigned char *data, size_t n, uint64_t *a, uint64_t *b)
 {
-    for (size_t i = 0; i < n; i++) { *a = (*a ^ data[i]) * UINT64_C(1099511628211); *b = (*b ^ data[i]) * UINT64_C(14029467366897019727); }
+    *a = base_fnv1a(*a, data, n);
+    for (size_t i = 0; i < n; i++) *b = (*b ^ data[i]) * UINT64_C(14029467366897019727);
 }
 
 int drm_connected_each(const char *root, const char *card,
@@ -101,6 +102,24 @@ int drm_connected_each(const char *root, const char *card,
     }
     closedir(d);
     return count;
+}
+
+static int pick_internal(const char *entry, const char *name, void *arg)
+{
+    (void)entry;
+    char *best = arg;
+    if (monitor_internal(name) && (!best[0] || strcmp(name, best) < 0)) base_copy_z(best, NAME_MAX + 1, name);
+    return 0;
+}
+
+int monitor_internal_connected(const char *sysfs, char *out, size_t size)
+{
+    if (!sysfs || !out || !size) return 0;
+    char best[NAME_MAX + 1] = "";
+    drm_connected_each(sysfs, NULL, pick_internal, best);
+    if (!best[0] || strlen(best) >= size) { out[0] = '\0'; return 0; }
+    base_copy_z(out, size, best);
+    return 1;
 }
 
 static void monitor_identity_at(const char *entry, const char *connector, struct monitor_identity *out)

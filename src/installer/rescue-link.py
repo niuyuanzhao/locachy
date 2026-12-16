@@ -24,6 +24,7 @@ for _d in (str(Path(__file__).resolve().parent.parent / "link"), "/usr/local/lib
     if _d not in sys.path and os.path.isdir(_d):
         sys.path.append(_d)
 import locachy_config  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
 
 ROOT = Path("/run/locachy-rescue/link")
 STATE = ROOT / "state.json"
@@ -102,12 +103,14 @@ def save(state):
 
 
 def load():
-    if not STATE.exists():
+    missing = object()
+    state = locachy_config.read_json_record(STATE, default=missing, err_cls=LinkError,
+                                           policy=locachy_config.RecordPolicy(1 << 20, frozenset({0}), 0o077))
+    if state is missing:
         return None
-    info = STATE.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
-        raise LinkError("Unsafe rescue state file")
-    return json.loads(STATE.read_bytes())
+    if not isinstance(state, dict):
+        raise LinkError("Invalid rescue state file")
+    return state
 
 
 def valid_name(name):
@@ -141,15 +144,6 @@ def validate_password(password):
         raise LinkError("The session password cannot contain NUL or line breaks")
 
 
-def _write_bytes(path, data):
-    p = Path(path)
-    dir_fd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        locachy_config.atomic_write_bytes_at(dir_fd, p.name, data, mode=0o600)
-    finally:
-        os.close(dir_fd)
-
-
 def private_auth(password):
     # OpenSSL's random salt and stdin interface need neither a plaintext
     # password file nor the global account lock.
@@ -166,8 +160,8 @@ def private_auth(password):
         raise LinkError("The private session password was not hashed")
     # No inherited aging policy may prevent this temporary rescue account.
     replacement = b"root:" + hashed + b":::::::\n"
-    _write_bytes(auth / "etc/shadow", b"".join(
-        replacement if row.startswith(b"root:") else row + b"\n" for row in rows))
+    locachy_config.atomic_write_bytes(auth / "etc/shadow", b"".join(
+        replacement if row.startswith(b"root:") else row + b"\n" for row in rows), mode=0o600, parent_nofollow=True)
 
 
 def ssh_config(address, interface):
@@ -258,24 +252,21 @@ def start(interface, password):
             ip("netns", "add", NETNS)
             state["namespace"] = True
             save(state)
-            # Configure safe defaults before the physical device enters this namespace.
-            for key, value in (("net.ipv4.ip_forward", 0), ("net.ipv6.conf.all.forwarding", 0),
-                               ("net.ipv6.conf.default.accept_ra", 0),
-                               ("net.ipv6.conf.default.autoconf", 0),
-                               ("net.ipv6.conf.default.disable_ipv6", 0)):
-                command(["ip", "netns", "exec", NETNS, "sysctl", "-q", "-w", f"{key}={value}"])
+            # Namespace defaults must be set before the physical interface moves in.
+            ipv6 = "net.ipv6.conf."
+            sysctl = ["ip", "netns", "exec", NETNS, "sysctl", "-q", "-w"]
+            command([*sysctl, "net.ipv4.ip_forward=0", ipv6 + "all.forwarding=0", ipv6 + "default.accept_ra=0",
+                     ipv6 + "default.autoconf=0", ipv6 + "default.disable_ipv6=0"])
             ip("link", "set", "dev", interface, "down")
             ip("link", "set", "dev", interface, "netns", NETNS)
             state["moved"] = True
             save(state)
             ip("address", "flush", "dev", interface, ns=True)
             ip("-6", "address", "flush", "dev", interface, ns=True)
-            # The fresh namespace starts without routes; no host route is imported.
-            # Disable/enable regenerates only the kernel link-local address, with DAD.
-            for key, value in (("accept_ra", 0), ("autoconf", 0), ("forwarding", 0),
-                               ("disable_ipv6", 0), ("use_tempaddr", 0), ("addr_gen_mode", 0),
-                               ("disable_ipv6", 1), ("disable_ipv6", 0)):
-                command(["ip", "netns", "exec", NETNS, "sysctl", "-q", "-w", f"net.ipv6.conf.{interface}.{key}={value}"])
+            # Toggling IPv6 regenerates only the kernel link-local address, with DAD.
+            command([*sysctl, *(f"{ipv6}{interface}.{key}={value}" for key, value in (
+                ("accept_ra", 0), ("autoconf", 0), ("forwarding", 0), ("disable_ipv6", 0),
+                ("use_tempaddr", 0), ("addr_gen_mode", 0), ("disable_ipv6", 1), ("disable_ipv6", 0)))])
             ip("link", "set", "dev", "lo", "up", ns=True)
             ip("link", "set", "dev", interface, "up", ns=True)
             deadline = time.monotonic() + 12
@@ -295,7 +286,8 @@ def start(interface, password):
                     time.sleep(0.1)
             if not state["address"]:
                 raise LinkError("No usable IPv6 link-local address; check the selected cable")
-            _write_bytes(ROOT / "sshd_config", ssh_config(state["address"], interface).encode())
+            locachy_config.atomic_write_bytes(ROOT / "sshd_config", ssh_config(state["address"], interface).encode(),
+                                              mode=0o600, parent_nofollow=True)
             command(["ip", "netns", "exec", NETNS, "sshd", "-t", "-f", str(ROOT / "sshd_config")])
             state["state"] = "starting"
             save(state)
@@ -373,10 +365,7 @@ def cleanup():
         for path in ROOT.iterdir():
             if path.name in ("control.lock", "cleanup.lock", "state.json"):
                 continue
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path)
-            else:
-                path.unlink()
+            lsys.remove_path(path, missing_ok=False)
         STATE.unlink()
         return "Rescue cable stopped; the selected port was restored"
 

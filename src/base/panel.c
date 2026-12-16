@@ -22,9 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "file-io.h"
+#include "internal.h"
 #include "panel.h"
 #include "fontmatch.h"
 #include "psf.h"
@@ -174,13 +174,12 @@ void panel_containers_invalidate(void)
 
 int panel_containers(const char *name, unsigned long long *ram)
 {
-    static int cached_frozen, cached_had_name;
+    static int cached_frozen;
     static unsigned long long cached_ram;
     static char cached_name[200];
     double now = base_monotonic();
     int want_name = name && name[0];
-    if (now - panel_containers_cached_at < 1.0 && want_name == cached_had_name &&
-        (!want_name || !strcmp(name, cached_name))) {
+    if (now - panel_containers_cached_at < 1.0 && !strcmp(want_name ? name : "", cached_name)) {
         if (ram) *ram = cached_ram;
         return cached_frozen;
     }
@@ -192,13 +191,11 @@ int panel_containers(const char *name, unsigned long long *ram)
         char path[320], text[128];
         if (strncmp(e->d_name, "app_", 4)) continue;
         snprintf(path, sizeof path, "/sys/fs/cgroup/%.200s/cgroup.events", e->d_name);
-        frozen += cgroup_populated(path) && cgroup_frozen(path);
+        struct cgroup_events events;
+        frozen += cgroup_events_at(AT_FDCWD, path, &events) == 0 && events.populated == 1 && events.frozen == 1;
         if (want_name && !strcmp(e->d_name + 4, name)) {
             snprintf(path, sizeof path, "/sys/fs/cgroup/%.200s/memory.current", e->d_name);
-            int in = open(path, O_RDONLY | O_CLOEXEC);
-            ssize_t n = in >= 0 ? read(in, text, sizeof text - 1) : -1;
-            if (in >= 0) close(in);
-            text[n > 0 ? n : 0] = '\0';
+            if (base_read_text(path, text, sizeof text) < 0) text[0] = '\0';
             found_ram = strtoull(text, NULL, 10);
         }
     }
@@ -206,7 +203,6 @@ int panel_containers(const char *name, unsigned long long *ram)
     panel_containers_cached_at = now;
     cached_frozen = frozen;
     cached_ram = found_ram;
-    cached_had_name = want_name;
     base_copy_z(cached_name, sizeof cached_name, want_name ? name : "");
     if (ram) *ram = found_ram;
     return frozen;
@@ -369,36 +365,24 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
                 int need_right = (id == PANEL_BLOCK_TIME || id == PANEL_BLOCK_BATTERY ||
                                   id == PANEL_BLOCK_NETWORK || id == PANEL_BLOCK_BLUETOOTH) ? essential_reserve : 0;
                 int floor_x = left + min_taskbar + (need_right > 0 ? need_right + gap : 0);
-                if (x < floor_x) {
-                    if (id == PANEL_BLOCK_NONE && strcmp(blocks[i].bottom, "RAW") != 0) {
-                        /* Keep an active non-RAW IME indicator if it fits at all. */
-                    } else if (need_right > 0 || reserve > 0) {
-                        continue;
-                    }
-                }
-            }
-            if (x < left) {
-                blocked[side] = 1;
-                continue;
-            }
-        } else {
-            int keep = (reserve > 0 || left > left_start) ? reserve : 0;
-            if (x + width + gap > l->mid_x1 - keep) {
-                blocked[side] = 1;
-                continue;
+                /* Keep an active non-RAW IME indicator if it fits at all. */
+                int active_ime = id == PANEL_BLOCK_NONE && strcmp(blocks[i].bottom, "RAW") != 0;
+                if (x < floor_x && !active_ime && (need_right > 0 || reserve > 0)) continue;
             }
         }
-        const char *top_s = blocks[i].top, *bot_s = blocks[i].bottom;
-        char top_fit[128], bot_fit[128];
-        if (cap > 0) {
-            panel_text_fit(top_fit, sizeof top_fit, top_s, width, row);
-            panel_text_fit(bot_fit, sizeof bot_fit, bot_s, width, row);
-            top_s = top_fit;
-            bot_s = bot_fit;
+        int keep = (reserve > 0 || left > left_start) ? reserve : 0;
+        if (side == RIGHT ? x < left : x + width + gap > l->mid_x1 - keep) {
+            blocked[side] = 1;
+            continue;
         }
         hit(l, x, x + width, blocks[i].id);
-        panel_text(px, w, h, stride, x, y0, top_s, fg, bg, row);
-        panel_text(px, w, h, stride, x, y0 + rh, bot_s, s->palette.dim, bg, row);
+        const char *text[] = { blocks[i].top, blocks[i].bottom };
+        for (int r = 0; r < 2; r++) {
+            char fit[128];
+            if (cap > 0) panel_text_fit(fit, sizeof fit, text[r], width, row);
+            panel_text(px, w, h, stride, x, y0 + r * rh, cap > 0 ? fit : text[r],
+                       r ? s->palette.dim : fg, bg, row);
+        }
         if (side == RIGHT || left > lx)
             panel_fill(px, w, h, stride, x - (side == RIGHT ? gap - gap / 2 : gap / 2),
                        inset, 1, h - 2 * inset, s->palette.border);

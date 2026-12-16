@@ -10,6 +10,7 @@
 #include "base.h"
 #include "clipboard.h"
 #include "textsel.h"
+#include "ui-form.h"
 
 #define SHOWN_ROWS 160
 #define SHOWN_COLS 512
@@ -188,18 +189,22 @@ int textsel_pointer(const struct pointer_event *e, int may_start)
     return TEXTSEL_ON;
 }
 
-static int copy_status(int primary, const char *text, int status, char *msg, size_t size)
+int textsel_copy_is_error(int status)
 {
-    if (status == CLIPBOARD_TRUNCATED || status == CLIPBOARD_TERMINAL_ONLY) {
-        snprintf(msg, size, _("Partly copied: %s"), _(clipboard_error(status)));
-        return 2;
-    }
+    return status != CLIPBOARD_OK && status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY;
+}
+
+static int copy_status(int primary, const char *text, char *msg, size_t size)
+{
+    int status = text ? clipboard_set(primary, text, strlen(text)) : CLIPBOARD_FAILED;
+    if (!msg || !size) return status;
     if (status != CLIPBOARD_OK) {
-        snprintf(msg, size, _("Not copied: %s"), _(clipboard_error(status)));
-        return 1;
+        int error = textsel_copy_is_error(status);
+        snprintf(msg, size, error ? _("Not copied: %s") : _("Partly copied: %s"), _(clipboard_error(status)));
+        return status;
     }
     msg[0] = '\0';
-    if (primary) return 0;
+    if (primary) return status;
     /* Of several lines, how many and the first: a notice is one line. */
     int lines = 1;
     size_t first = strcspn(text, "\n");
@@ -212,12 +217,28 @@ static int copy_status(int primary, const char *text, int status, char *msg, siz
         snprintf(msg, size, P_("Copied %d line: %.*s ...", "Copied %d lines: %.*s ...", (unsigned long)lines), lines,
                  (int)(first < 200 ? first : 200), text);
     }
-    return 0;
+    return status;
 }
 
 int textsel_copy(int primary, const char *text, char *msg, size_t size)
 {
-    return copy_status(primary, text, clipboard_set(primary, text, strlen(text)), msg, size);
+    int status = copy_status(primary, text, msg, size);
+    return status == CLIPBOARD_OK ? 0 : textsel_copy_is_error(status) ? 1 : 2;
+}
+
+void textsel_copy_notice(int status, const char *msg, void *arg)
+{
+    struct ui_notice *n = arg;
+    if (n && msg)
+        ui_notice_set(n, textsel_copy_is_error(status) ? THEME_ERROR : THEME_ACCENT_TEXT, "%s", msg);
+}
+
+int textsel_copy_to_notice(int primary, const char *text, struct ui_notice *n)
+{
+    char msg[sizeof n->text];
+    int status = copy_status(primary, text, n ? msg : NULL, sizeof msg);
+    textsel_copy_notice(status, n ? msg : NULL, n);
+    return status == CLIPBOARD_OK;
 }
 
 int textsel_pointer_copy(const struct pointer_event *e, int may_start,
@@ -226,11 +247,8 @@ int textsel_pointer_copy(const struct pointer_event *e, int may_start,
     int result = textsel_pointer(e, may_start);
     if (result == TEXTSEL_MADE) {
         char *text = textsel_get(), msg[256];
-        int status = text ? clipboard_set(1, text, strlen(text)) : CLIPBOARD_FAILED;
-        if (notice) {
-            copy_status(1, text, status, msg, sizeof msg);
-            notice(status, msg, arg);
-        }
+        int status = copy_status(1, text, notice ? msg : NULL, sizeof msg);
+        if (notice) notice(status, msg, arg);
         free(text);
     }
     return result;

@@ -65,12 +65,14 @@ static int fixture_reboot(int);
 static int fixture_swapoff(const char *);
 static int fixture_sethostname(const char *, size_t);
 static int fixture_mount(const char *, const char *, const char *, unsigned long, const void *);
+static int fixture_event_each(int (*fn)(const char *, void *), void *arg);
 
 static char root[1024], tablet_state_path[1200], iio_dir[1200], runtime_dir[1200];
 #define TABLET_STATE_FILE tablet_state_path
 #define TABLET_STATE_TEST_ALLOW 1
 #define IIO_DEVICES_DIR iio_dir
 #define MONITOR_RUNTIME_DIR runtime_dir
+#define base_input_event_each fixture_event_each
 #define open fixture_open
 #define write fixture_write
 #define close fixture_close
@@ -137,6 +139,7 @@ static char root[1024], tablet_state_path[1200], iio_dir[1200], runtime_dir[1200
 #undef close
 #undef write
 #undef open
+#undef base_input_event_each
 
 #define STATE_FD 10001
 #define LID_FD 10020
@@ -265,6 +268,18 @@ int test_input_match_fd(const struct input_match_list *list, int fd)
 int test_input_suppressed_fd(int fd)
 {
     return test_input_match_fd(&test_suppressed, fd);
+}
+
+static int fixture_event_each(int (*fn)(const char *, void *), void *arg)
+{
+    for (int i = 0; i < MOCK_NDEV; i++) {
+        if (!devs[i].present) continue;
+        char path[32];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int rc = fn(path, arg);
+        if (rc) return rc;
+    }
+    return 0;
 }
 
 static int fixture_open(const char *path, int flags, ...)

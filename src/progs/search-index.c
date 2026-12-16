@@ -156,14 +156,19 @@ static sqlite3_stmt *stmt_bind(struct search_index *idx, enum stmt_id id, const 
     return st;
 }
 
-/* Step st once and reset it: column 0 of its row (want_row), or SEARCH_OK when
- * it finished (!want_row); SEARCH_ERR_SQLITE otherwise. */
-static int64_t stmt_run(struct search_index *idx, sqlite3_stmt *st, int want_row, const char *tag)
+/* Step and reset once. A row query returns column 0; a successful update
+ * returns SEARCH_OK, or a lookup with no row returns SEARCH_ERR_NOTFOUND. */
+enum stmt_result { STMT_UPDATE, STMT_ROW, STMT_LOOKUP };
+
+static int64_t stmt_run(struct search_index *idx, sqlite3_stmt *st, enum stmt_result result,
+                        const char *tag, int64_t *col1)
 {
     int rc = sqlite3_step(st);
     int64_t v = rc == SQLITE_ROW ? sqlite3_column_int64(st, 0) : SEARCH_OK;
+    if (rc == SQLITE_ROW && col1) *col1 = sqlite3_column_int64(st, 1);
     sqlite3_reset(st);
-    if (rc == (want_row ? SQLITE_ROW : SQLITE_DONE)) return v;
+    if (rc == SQLITE_ROW && result != STMT_UPDATE) return v;
+    if (rc == SQLITE_DONE && result != STMT_ROW) return result == STMT_LOOKUP ? SEARCH_ERR_NOTFOUND : SEARCH_OK;
     set_sql_err(idx, tag);
     return SEARCH_ERR_SQLITE;
 }
@@ -252,7 +257,7 @@ int search_index_open(const char *db_path, struct search_index **out)
             goto fail;
         }
     }
-    idx->current_gen = stmt_run(idx, idx->st[ST_GEN_GET], 1, "load generation");
+    idx->current_gen = stmt_run(idx, idx->st[ST_GEN_GET], STMT_ROW, "load generation", NULL);
     if (idx->current_gen < 0) goto fail;
     *out = idx;
     return SEARCH_OK;
@@ -326,25 +331,10 @@ static int purge(struct search_index *idx, const struct purge_spec *p, size_t n,
             dirs |= i == 3;
         }
     }
-    if (own_tx) {
-        if (rc == SEARCH_OK && search_index_commit(idx) != SEARCH_OK) rc = SEARCH_ERR_SQLITE;
-        if (rc != SEARCH_OK) (void)search_index_rollback(idx);
-    }
+    if (own_tx && (rc != SEARCH_OK || (rc = search_index_commit(idx)) != SEARCH_OK))
+        (void)search_index_rollback(idx);
     if (rc == SEARCH_OK && dirs) invalidate_path_cache(idx);
     return rc;
-}
-
-static int64_t find_by_parent_name(struct search_index *idx, enum stmt_id sid, int64_t parent_id,
-                                   const char *name, int64_t *col1_out, const char *tag)
-{
-    sqlite3_stmt *st = stmt_bind(idx, sid, "qs", parent_id, name);
-    int rc = sqlite3_step(st);
-    int64_t id = rc == SQLITE_ROW ? sqlite3_column_int64(st, 0) : SEARCH_ERR_NOTFOUND;
-    if (rc == SQLITE_ROW && col1_out) *col1_out = sqlite3_column_int64(st, 1);
-    sqlite3_reset(st);
-    if (rc == SQLITE_ROW || rc == SQLITE_DONE) return id;
-    set_sql_err(idx, tag);
-    return SEARCH_ERR_SQLITE;
 }
 
 int search_index_counts(struct search_index *idx, int64_t *files_out, int64_t *docs_out)
@@ -353,7 +343,7 @@ int search_index_counts(struct search_index *idx, int64_t *files_out, int64_t *d
     int64_t *outs[2] = { files_out, docs_out };
     for (int i = 0; i < 2; i++) {
         if (!outs[i]) continue;
-        int64_t v = stmt_run(idx, stmt_bind(idx, i ? ST_COUNT_DOCS : ST_COUNT_FILES, ""), 1, "count");
+        int64_t v = stmt_run(idx, idx->st[i ? ST_COUNT_DOCS : ST_COUNT_FILES], STMT_ROW, "count", NULL);
         if (v < 0) return SEARCH_ERR_SQLITE;
         *outs[i] = v;
     }
@@ -368,39 +358,41 @@ int64_t search_index_current_gen(const struct search_index *idx)
 int64_t search_index_next_gen(struct search_index *idx)
 {
     if (!idx || !idx->db) return SEARCH_ERR_INVAL;
-    if (stmt_run(idx, stmt_bind(idx, ST_GEN_SET, "q", idx->current_gen + 1), 0, "next_gen") != SEARCH_OK) {
-        return SEARCH_ERR_SQLITE;
-    }
-    return ++idx->current_gen;
+    int64_t rc = stmt_run(idx, stmt_bind(idx, ST_GEN_SET, "q", idx->current_gen + 1), STMT_UPDATE, "next_gen", NULL);
+    return rc == SEARCH_OK ? ++idx->current_gen : rc;
 }
 
-static int delete_doc_rows(struct search_index *idx, int64_t file_id)
+/* Replace both body rows, or only delete them when text is NULL. */
+static int write_doc_rows(struct search_index *idx, int64_t file_id, const char *text, size_t len)
 {
-    int rc = SEARCH_OK;
-    for (int i = 0; rc == SEARCH_OK && i < 2; i++) {
-        rc = (int)stmt_run(idx, stmt_bind(idx, ST_DOC_FTS_DEL + i, "q", file_id), 0, "delete docs");
+    for (int i = 0; i < (text ? 4 : 2); i++) {
+        sqlite3_stmt *st = i < 2 ? stmt_bind(idx, ST_DOC_FTS_DEL + i, "q", file_id)
+                                 : stmt_bind(idx, ST_DOC_FTS_INS + i - 2, "qn", file_id, text, (int)len);
+        int rc = (int)stmt_run(idx, st, STMT_UPDATE, i < 2 ? "delete docs" : "insert docs", NULL);
+        if (rc != SEARCH_OK) return rc;
     }
-    return rc;
+    return SEARCH_OK;
 }
 
 int64_t search_index_upsert_dir(struct search_index *idx, int64_t parent_id,
                                 const char *name, int64_t mtime, int64_t gen)
 {
     if (!idx || !idx->db || parent_id < 0 || !name || !name[0]) return SEARCH_ERR_INVAL;
-    return stmt_run(idx, stmt_bind(idx, ST_DIR_UPSERT, "qsqq", parent_id, name, mtime, gen), 1, "upsert_dir");
+    return stmt_run(idx, stmt_bind(idx, ST_DIR_UPSERT, "qsqq", parent_id, name, mtime, gen),
+                    STMT_ROW, "upsert_dir", NULL);
 }
 
 int64_t search_index_find_dir(struct search_index *idx, int64_t parent_id,
                               const char *name, int64_t *mtime_out)
 {
     if (!idx || !idx->db || parent_id < 0 || !name || !name[0]) return SEARCH_ERR_INVAL;
-    return find_by_parent_name(idx, ST_DIR_FIND, parent_id, name, mtime_out, "find_dir");
+    return stmt_run(idx, stmt_bind(idx, ST_DIR_FIND, "qs", parent_id, name), STMT_LOOKUP, "find_dir", mtime_out);
 }
 
 int64_t search_index_find_file(struct search_index *idx, int64_t dir_id, const char *name)
 {
     if (!idx || !idx->db || dir_id <= 0 || !name || !name[0]) return SEARCH_ERR_INVAL;
-    return find_by_parent_name(idx, ST_FILE_FIND, dir_id, name, NULL, "find_file");
+    return stmt_run(idx, stmt_bind(idx, ST_FILE_FIND, "qs", dir_id, name), STMT_LOOKUP, "find_file", NULL);
 }
 
 /* Move or rename a directory or file with one UPDATE, replacing an entry of
@@ -408,7 +400,8 @@ int64_t search_index_find_file(struct search_index *idx, int64_t dir_id, const c
 static int move_entry(struct search_index *idx, int is_dir, int64_t id, int64_t new_parent, const char *new_name)
 {
     if (!idx || !idx->db || id <= 0 || new_parent < !is_dir || !new_name || !new_name[0]) return SEARCH_ERR_INVAL;
-    int64_t under = is_dir ? stmt_run(idx, stmt_bind(idx, ST_DIR_UNDER, "qq", new_parent, id), 1, "move_dir") : 0;
+    int64_t under = is_dir ? stmt_run(idx, stmt_bind(idx, ST_DIR_UNDER, "qq", new_parent, id),
+                                      STMT_ROW, "move_dir", NULL) : 0;
     if (under != 0) return under > 0 ? SEARCH_ERR_INVAL : (int)under;
     int64_t existing = is_dir ? search_index_find_dir(idx, new_parent, new_name, NULL)
                               : search_index_find_file(idx, new_parent, new_name);
@@ -419,7 +412,7 @@ static int move_entry(struct search_index *idx, int is_dir, int64_t id, int64_t 
         return (int)existing;
     }
     int rc = (int)stmt_run(idx, stmt_bind(idx, is_dir ? ST_DIR_MOVE : ST_FILE_MOVE, "qqs", id, new_parent, new_name),
-                           0, "move");
+                           STMT_UPDATE, "move", NULL);
     if (rc == SEARCH_OK && sqlite3_changes(idx->db) == 0) rc = SEARCH_ERR_NOTFOUND;
     if (is_dir && rc != SEARCH_ERR_SQLITE) invalidate_path_cache(idx);
     return rc;
@@ -538,45 +531,35 @@ int64_t search_index_upsert_file(struct search_index *idx, int64_t dir_id,
             return SEARCH_ERR_SQLITE;
         }
         return stmt_run(idx, stmt_bind(idx, ST_FILE_INSERT, "qsqqiqi", dir_id, name, size, mtime, kind, gen,
-                                       initial_text_state), 1, "insert_file");
+                                       initial_text_state), STMT_ROW, "insert_file", NULL);
     }
     int64_t id = sqlite3_column_int64(st, 0);
     int changed = sqlite3_column_int64(st, 1) != size || sqlite3_column_int64(st, 2) != mtime;
     int state = sqlite3_column_int(st, 3);
     sqlite3_reset(st);
-    if (changed && (state == SEARCH_TEXT_INDEXED || state == SEARCH_TEXT_STALE)) {
-        state = initial_text_state == SEARCH_TEXT_SKIPPED ? SEARCH_TEXT_SKIPPED : SEARCH_TEXT_STALE;
-        if (state == SEARCH_TEXT_SKIPPED && delete_doc_rows(idx, id) != SEARCH_OK) return SEARCH_ERR_SQLITE;
-    } else if (changed) {
-        state = initial_text_state;
+    if (changed) {
+        int had_body = state == SEARCH_TEXT_INDEXED || state == SEARCH_TEXT_STALE;
+        state = had_body && initial_text_state != SEARCH_TEXT_SKIPPED ? SEARCH_TEXT_STALE : initial_text_state;
+        if (had_body && state == SEARCH_TEXT_SKIPPED && write_doc_rows(idx, id, NULL, 0) != SEARCH_OK)
+            return SEARCH_ERR_SQLITE;
     }
-    if (stmt_run(idx, stmt_bind(idx, ST_FILE_UPDATE, "qqqiqi", id, size, mtime, kind, gen, state), 0,
-                 "update_file") != SEARCH_OK) {
-        return SEARCH_ERR_SQLITE;
-    }
-    return id;
+    int64_t updated = stmt_run(idx, stmt_bind(idx, ST_FILE_UPDATE, "qqqiqi", id, size, mtime, kind, gen, state),
+                               STMT_UPDATE, "update_file", NULL);
+    return updated == SEARCH_OK ? id : updated;
 }
 
-/* Update files.text_state, clear old FTS body rows, and optionally insert new
- * body rows (set != 0) atomically. */
-static int update_file_text(struct search_index *idx, int64_t file_id, int state,
-                            int set, const char *text, size_t text_len)
+/* Update files.text_state and replace (or clear) the FTS body atomically. */
+static int update_file_text(struct search_index *idx, int64_t file_id, int state, const char *text, size_t text_len)
 {
     int own_tx = !idx->in_tx;
     if (own_tx && search_index_begin(idx) != SEARCH_OK) return SEARCH_ERR_SQLITE;
-    int rc = (int)stmt_run(idx, stmt_bind(idx, ST_FILE_TEXT_STATE, "qi", file_id, state), 0, "text state");
-    if (rc == SEARCH_OK && sqlite3_changes(idx->db) == 0) rc = set ? SEARCH_ERR_NOTFOUND : SEARCH_OK;
-    else if (rc == SEARCH_OK) {
-        rc = delete_doc_rows(idx, file_id);
-        for (int i = 0; set && rc == SEARCH_OK && i < 2; i++) {
-            rc = (int)stmt_run(idx, stmt_bind(idx, ST_DOC_FTS_INS + i, "qn", file_id, text ? text : "", (int)text_len),
-                               0, "insert docs");
-        }
+    int rc = (int)stmt_run(idx, stmt_bind(idx, ST_FILE_TEXT_STATE, "qi", file_id, state), STMT_UPDATE, "text state", NULL);
+    if (rc == SEARCH_OK) {
+        if (sqlite3_changes(idx->db) != 0) rc = write_doc_rows(idx, file_id, text, text_len);
+        else if (text) rc = SEARCH_ERR_NOTFOUND;
     }
-    if (own_tx) {
-        if (rc == SEARCH_OK && search_index_commit(idx) != SEARCH_OK) rc = SEARCH_ERR_SQLITE;
-        if (rc != SEARCH_OK) (void)search_index_rollback(idx);
-    }
+    if (own_tx && (rc != SEARCH_OK || (rc = search_index_commit(idx)) != SEARCH_OK))
+        (void)search_index_rollback(idx);
     return rc;
 }
 
@@ -586,13 +569,13 @@ int search_index_set_text(struct search_index *idx, int64_t file_id,
     if (!idx || !idx->db || file_id <= 0 || (!text && text_len > 0) || text_len > (size_t)INT_MAX) {
         return SEARCH_ERR_INVAL;
     }
-    return update_file_text(idx, file_id, SEARCH_TEXT_INDEXED, 1, text, text_len);
+    return update_file_text(idx, file_id, SEARCH_TEXT_INDEXED, text ? text : "", text_len);
 }
 
 int search_index_clear_text(struct search_index *idx, int64_t file_id, int new_text_state)
 {
     if (!idx || !idx->db || file_id <= 0) return SEARCH_ERR_INVAL;
-    return update_file_text(idx, file_id, new_text_state, 0, NULL, 0);
+    return update_file_text(idx, file_id, new_text_state, NULL, 0);
 }
 
 /* The full path of a row's (dir_id, name) into out: 0, or -1. */
@@ -642,32 +625,32 @@ static int cmp_hits_desc(const void *a, const void *b)
     return strcmp(ha->name, hb->name);
 }
 
-/* How a query statement's rows become hits: its layer, the name rank (col 6,
- * or a constant for statements without one), and the snippet column 7
- * (a body to window around the query, or the snippet itself). */
-enum hit_mode { NAMES_FTS, NAMES_PREFIX, NAMES_LIKE, DOCS_FTS, DOCS_UNI };
-
-static int collect_hits(struct search_index *idx, sqlite3_stmt *st, enum hit_mode mode,
+static int collect_hits(struct search_index *idx, enum stmt_id id, const char *match, const char *high,
                         const char *norm, size_t qlen, size_t limit, struct search_hit *out, size_t *n_io)
 {
+    int64_t lim = (int64_t)limit;
+    sqlite3_stmt *st = id == ST_QUERY_NAMES_PREFIX ? stmt_bind(idx, id, "ssq", match, high, lim)
+                     : id == ST_QUERY_NAMES_LIKE ? stmt_bind(idx, id, "sqq", match, lim, (int64_t)SHORT_LIKE_SCAN)
+                     : stmt_bind(idx, id, "sq", match, lim);
+    int docs = id == ST_QUERY_DOCS_FTS || id == ST_QUERY_DOCS_UNI;
     size_t n = *n_io;
     int rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < limit) {
         struct search_hit *h = &out[n];
         h->file_id = sqlite3_column_int64(st, 0);
         int dup = 0;
-        for (size_t i = 0; mode == NAMES_LIKE && i < n && !dup; i++) dup = out[i].file_id == h->file_id;
+        for (size_t i = 0; id == ST_QUERY_NAMES_LIKE && i < n && !dup; i++) dup = out[i].file_id == h->file_id;
         const char *name = (const char *)sqlite3_column_text(st, 2);
         h->dir_id = sqlite3_column_int64(st, 1);
-        if (dup || !name || row_path(idx, h->dir_id, name, h->path, sizeof h->path) != 0) continue;
+        if (dup || row_path(idx, h->dir_id, name, h->path, sizeof h->path) != 0) continue;
         h->size = sqlite3_column_int64(st, 3);
         h->mtime = sqlite3_column_int64(st, 4);
         h->kind = sqlite3_column_int(st, 5);
-        h->layer = mode >= DOCS_FTS ? 2 : 1;
-        snprintf(h->name, sizeof h->name, "%s", name);
-        const char *col7 = mode >= DOCS_FTS ? (const char *)sqlite3_column_text(st, 7) : NULL;
+        h->layer = docs ? 2 : 1;
+        base_copy_z(h->name, sizeof h->name, name);
+        const char *col7 = docs ? (const char *)sqlite3_column_text(st, 7) : NULL;
         char raw[SEARCH_SNIPPET_MAX + 16] = "";
-        if (mode == DOCS_FTS && col7 && col7[0]) {
+        if (id == ST_QUERY_DOCS_FTS && col7 && col7[0]) {
             /* About 40 bytes of body before the first match of query (or its first word). */
             const char *hit = str_find_ci(col7, norm);
             size_t tlen = strcspn(norm, " \t\n\v\f\r");
@@ -680,7 +663,7 @@ static int collect_hits(struct search_index *idx, sqlite3_stmt *st, enum hit_mod
             while (start > 0 && ((unsigned char)col7[start] & 0xC0u) == 0x80u) start++;
             snprintf(raw, sizeof raw, "%s%s", start ? "..." : "", col7 + start);
         }
-        const char *src = mode == DOCS_UNI && col7 ? col7 : raw;
+        const char *src = id == ST_QUERY_DOCS_UNI && col7 ? col7 : raw;
         size_t sw = 0;
         int prev_sp = 1;
         const unsigned char *p = (const unsigned char *)src, *end = p + strlen(src);
@@ -701,11 +684,11 @@ static int collect_hits(struct search_index *idx, sqlite3_stmt *st, enum hit_mod
         }
         while (sw > 0 && h->snippet[sw - 1] == ' ') sw--;
         h->snippet[sw] = '\0';
-        if (mode >= DOCS_FTS) {
+        if (docs) {
             h->score = -sqlite3_column_double(st, 6);
         } else {
-            double base_rank = mode == NAMES_FTS ? sqlite3_column_double(st, 6)
-                             : mode == NAMES_LIKE ? 5.0 : 0.0;
+            double base_rank = id == ST_QUERY_NAMES_FTS ? sqlite3_column_double(st, 6)
+                             : id == ST_QUERY_NAMES_LIKE ? 5.0 : 0.0;
             double score = 100.0 - base_rank;
             size_t nlen = strlen(name);
             const char *hit = str_find_ci(name, norm);
@@ -743,7 +726,6 @@ static int query_layer(struct search_index *idx, int layer, const char *query,
     memcpy(norm, query + start, qlen);
     norm[qlen] = '\0';
     if (limit == 0 || limit > SEARCH_MAX_RESULTS) limit = SEARCH_MAX_RESULTS;
-    int64_t lim = (int64_t)limit;
     size_t qcp = 0;
     for (size_t i = 0; i < qlen; i++) qcp += ((unsigned char)norm[i] & 0xC0u) != 0x80u;
     int rc = SEARCH_OK;
@@ -752,8 +734,8 @@ static int query_layer(struct search_index *idx, int layer, const char *query,
         /* Build an FTS5 MATCH expression: trigram mode emits each whitespace term
          * of >= 3 codepoints separately (else one quoted phrase); prefix mode
          * (layer 2, < 3 codepoints) emits each alnum/non-ASCII run as "t"*. */
-        int prefix_mode = (qcp < 3), whole = 0;
-        for (;;) {
+        int prefix_mode = qcp < 3;
+        for (int whole = 0;; whole = 1) {
             size_t w = 0, terms = 0;
             for (size_t i = 0; i < qlen;) {
                 size_t tstart;
@@ -776,14 +758,13 @@ static int query_layer(struct search_index *idx, int layer, const char *query,
                     }
                 }
                 if (i == tstart) continue;
-                size_t tlen = i - tstart;
-                size_t need = 4 + (size_t)(prefix_mode ? 1 : 0);
-                for (size_t k = 0; k < tlen; k++) need += norm[tstart + k] == '"' ? (size_t)(prefix_mode ? 0 : 2) : 1;
+                size_t need = 4 + (size_t)prefix_mode, quote_bytes = prefix_mode ? 0 : 2;
+                for (size_t k = tstart; k < i; k++) need += norm[k] == '"' ? quote_bytes : 1;
                 if (w + need > sizeof match) return prefix_mode ? SEARCH_OK : SEARCH_ERR_INVAL;
                 if (w > 0) match[w++] = ' ';
                 match[w++] = '"';
-                for (size_t k = 0; k < tlen; k++) {
-                    char c = norm[tstart + k];
+                for (size_t k = tstart; k < i; k++) {
+                    char c = norm[k];
                     if (c == '"' && prefix_mode) continue;
                     match[w++] = c;
                     if (c == '"') match[w++] = '"';
@@ -792,20 +773,14 @@ static int query_layer(struct search_index *idx, int layer, const char *query,
                 if (prefix_mode) match[w++] = '*';
                 terms++;
             }
-            if (prefix_mode) {
-                if (w == 0) return SEARCH_OK;
+            if (prefix_mode && !w) return SEARCH_OK;
+            if (prefix_mode || whole || terms >= 2) {
                 match[w] = '\0';
                 break;
             }
-            if (whole || terms >= 2) {
-                match[w] = '\0';
-                break;
-            }
-            whole = 1;
         }
         enum stmt_id sid = prefix_mode ? ST_QUERY_DOCS_UNI : layer == 1 ? ST_QUERY_NAMES_FTS : ST_QUERY_DOCS_FTS;
-        enum hit_mode hm = prefix_mode ? DOCS_UNI : layer == 1 ? NAMES_FTS : DOCS_FTS;
-        rc = collect_hits(idx, stmt_bind(idx, sid, "sq", match, lim), hm, norm, qlen, limit, out, &n);
+        rc = collect_hits(idx, sid, match, NULL, norm, qlen, limit, out, &n);
     } else {
         /* Short 1-2 char name query: NOCASE prefix range [match, high), then bounded LIKE. */
         int has_bounds = 0;
@@ -821,10 +796,7 @@ static int query_layer(struct search_index *idx, int layer, const char *query,
                 break;
             }
         }
-        if (has_bounds) {
-            rc = collect_hits(idx, stmt_bind(idx, ST_QUERY_NAMES_PREFIX, "ssq", match, high, lim),
-                              NAMES_PREFIX, norm, qlen, limit, out, &n);
-        }
+        if (has_bounds) rc = collect_hits(idx, ST_QUERY_NAMES_PREFIX, match, high, norm, qlen, limit, out, &n);
         if (rc == SEARCH_OK && n < limit) {
             size_t w = 0;
             match[w++] = '%';
@@ -835,8 +807,7 @@ static int query_layer(struct search_index *idx, int layer, const char *query,
             }
             match[w++] = '%';
             match[w] = '\0';
-            rc = collect_hits(idx, stmt_bind(idx, ST_QUERY_NAMES_LIKE, "sqq", match, lim, (int64_t)SHORT_LIKE_SCAN),
-                              NAMES_LIKE, norm, qlen, limit, out, &n);
+            rc = collect_hits(idx, ST_QUERY_NAMES_LIKE, match, NULL, norm, qlen, limit, out, &n);
         }
     }
     if (rc != SEARCH_OK) return rc;

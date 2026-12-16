@@ -6,7 +6,7 @@
 #include "extdisplay-protocol.h"
 #include "json-helpers.h"
 #include <errno.h>
-#include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,47 +76,32 @@ int extdisplay_parser_eof(const struct extdisplay_parser *p)
     return !p->failed && !p->header_used && !p->used ? 0 : -1;
 }
 
-/* A string field must not hide a NUL (json-c keeps the length). */
-static struct json_object *field(struct json_object *o, const char *name, enum json_type t)
-{
-    struct json_object *v = jobj_get(o, name);
-    if (!v || !json_object_is_type(v, t)) return NULL;
-    if (t == json_type_string && strlen(json_object_get_string(v)) != (size_t)json_object_get_string_len(v)) return NULL;
-    return v;
-}
-
-static int integer(struct json_object *o, const char *name, int64_t min, int64_t max, int64_t *out)
-{
-    struct json_object *v = field(o, name, json_type_int);
-    if (!v) return -1;
-    errno = 0;
-    int64_t x = json_object_get_int64(v);
-    if (errno || x < min || x > max) return -1;
-    *out = x;
-    return 0;
-}
+/* Required capabilities come first; the others carry negotiated bits. */
+static const struct { const char *name; uint32_t bit; } inputs[] = {
+    { "key", 0 }, { "button", 0 }, { "cancel", 0 }, { "pointer", 0 }, { "scroll", 0 },
+    { EXTDISPLAY_CAP_TOUCH_NAME, EXTDISPLAY_INPUT_TOUCH },
+    { EXTDISPLAY_CAP_TABLET_NAME, EXTDISPLAY_INPUT_TABLET },
+    { EXTDISPLAY_CAP_CAPS_LOCK_NAME, EXTDISPLAY_INPUT_CAPS_LOCK },
+};
 
 static int input_capabilities(struct json_object *o, uint32_t *caps_out)
 {
-    /* The whole input set, or no session: no mirror or touch-only fallback. */
-    struct json_object *v = field(o, "input", json_type_array);
+    struct json_object *v = jobj_arr(o, "input");
     if (!v || json_object_array_length(v) > 16) return -1;
-    static const char *const needed[] = { "key", "button", "cancel", "pointer", "scroll" };
-    unsigned mask = 0;
+    unsigned seen = 0;
     uint32_t extra = 0;
     for (size_t i = 0; i < json_object_array_length(v); i++) {
-        struct json_object *cap = json_object_array_get_idx(v, i);
-        if (!json_object_is_type(cap, json_type_string)) return -1;
-        const char *c = json_object_get_string(cap);
-        if (strlen(c) != (size_t)json_object_get_string_len(cap)) return -1;
-        for (unsigned k = 0; k < sizeof needed / sizeof needed[0]; k++) {
-            if (strcmp(c, needed[k]) == 0) mask |= 1u << k;
+        const char *name = jobj_str_strict(json_object_array_get_idx(v, i), NULL);
+        if (!name) return -1;
+        for (size_t k = 0; k < sizeof inputs / sizeof inputs[0]; k++) {
+            if (strcmp(name, inputs[k].name)) continue;
+            seen |= 1u << k;
+            extra |= inputs[k].bit;
+            break;
         }
-        if (strcmp(c, EXTDISPLAY_CAP_TOUCH_NAME) == 0) extra |= EXTDISPLAY_INPUT_TOUCH;
-        else if (strcmp(c, EXTDISPLAY_CAP_TABLET_NAME) == 0) extra |= EXTDISPLAY_INPUT_TABLET;
-        else if (strcmp(c, EXTDISPLAY_CAP_CAPS_LOCK_NAME) == 0) extra |= EXTDISPLAY_INPUT_CAPS_LOCK;
     }
-    if (mask != 31) return -1;
+    for (size_t k = 0; k < sizeof inputs / sizeof inputs[0]; k++)
+        if (!inputs[k].bit && !(seen & (1u << k))) return -1;
     *caps_out = extra;
     return 0;
 }
@@ -126,11 +111,26 @@ int extdisplay_hello_input_caps(const char *s, size_t n, uint32_t *caps)
     if (!s || !n || n > EXTDISPLAY_CONTROL_MAX || s[0] != '{' || memchr(s, 0, n)) return -1;
     struct json_object *o = jobj_parse_strict(s, n, 16, 1);
     if (!o) return -1;
-    struct json_object *type = field(o, "type", json_type_string);
-    int r = type && strcmp(json_object_get_string(type), "hello") == 0 ? input_capabilities(o, caps) : -1;
+    const char *type = jobj_str_strict(o, "type");
+    int r = type && strcmp(type, "hello") == 0 ? input_capabilities(o, caps) : -1;
     json_object_put(o);
     return r;
 }
+
+/* Decoder requirements per wire profile and mode. Automatic mode offers
+ * software H.264 even with VA-API, but no software HEVC profiles in that
+ * case. Legacy "hevc" may result in 4:4:4, never offered to 4:2:0-only GPUs. */
+enum video_mode { AUTO_SW, AUTO_HW, ONLY_SW, ONLY_HW };
+static const struct {
+    const char *name;
+    enum extdisplay_codec codec;
+    uint32_t bit, need[4]; /* Worker bits: software H.264/HEVC, hardware H.264/HEVC420/HEVC444. */
+} codecs[] = {
+    { "h264",    EXTDISPLAY_CODEC_H264, EXTDISPLAY_VCAP_H264,    { 1, 1,     1, 1 | 4 } },
+    { "hevc",    EXTDISPLAY_CODEC_HEVC, EXTDISPLAY_VCAP_HEVC,    { 0, 2 | 16, 2, 2 | 16 } },
+    { "hevc420", EXTDISPLAY_CODEC_HEVC, EXTDISPLAY_VCAP_HEVC420, { 2, 2 | 8,  2, 2 | 8 } },
+    { "hevc444", EXTDISPLAY_CODEC_HEVC, EXTDISPLAY_VCAP_HEVC444, { 0, 2 | 16, 2, 2 | 16 } },
+};
 
 int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay_control *out)
 {
@@ -156,216 +156,183 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
     struct json_object *o = jobj_parse_strict((const char *)s, n, 16, 1);
     if (!o) return -1;
     int r = -1;
-    struct json_object *v = field(o, "type", json_type_string);
-    const char *t = v ? json_object_get_string(v) : NULL;
-    if (!t) {
-        goto done;
-    } else if (strcmp(t, "welcome") == 0) {
-        int64_t version;
-        if (integer(o, "locachy", EXTDISPLAY_SENDER_VERSION, EXTDISPLAY_SENDER_VERSION, &version) < 0 ||
-            !(v = field(o, "extended", json_type_boolean)) || !json_object_get_boolean(v) ||
+    const char *name = jobj_str_strict(o, "type");
+    struct json_object *v;
+    if (!name) goto done;
+    static const char *const names[] = {
+        [EXTDISPLAY_MSG_WELCOME] = "welcome", [EXTDISPLAY_MSG_CONFIG] = "streamConfig",
+        [EXTDISPLAY_MSG_PING] = "ping", [EXTDISPLAY_MSG_PONG] = "pong",
+        [EXTDISPLAY_MSG_CLOSING] = "closing", [EXTDISPLAY_MSG_CAPS_LOCK_STATE] = "capsLockState",
+        [EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE] = "capsLockToggle",
+    };
+    enum extdisplay_message type = EXTDISPLAY_MSG_UNKNOWN;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (names[i] && !strcmp(name, names[i])) { type = (enum extdisplay_message)i; break; }
+    switch (type) {
+    case EXTDISPLAY_MSG_WELCOME: {
+        v = jobj_get(o, "extended");
+        if (jobj_int_range(o, "locachy", EXTDISPLAY_SENDER_VERSION, EXTDISPLAY_SENDER_VERSION, NULL) < 0 ||
+            !json_object_is_type(v, json_type_boolean) || !json_object_get_boolean(v) ||
             input_capabilities(o, &out->input_caps) < 0) goto done;
-        out->type = EXTDISPLAY_MSG_WELCOME;
-    } else if (strcmp(t, "streamConfig") == 0) {
+        break;
+    }
+    case EXTDISPLAY_MSG_CONFIG: {
         int64_t w, h, fps;
-        if (integer(o, "width", 1, EXTDISPLAY_DIM_MAX, &w) < 0 || integer(o, "height", 1, EXTDISPLAY_DIM_MAX, &h) < 0 ||
-            integer(o, "framesPerSecond", 1, EXTDISPLAY_FPS_MAX, &fps) < 0 ||
-            extdisplay_dimensions((uint32_t)w, (uint32_t)h, NULL) < 0 || !(v = field(o, "codec", json_type_string))) {
+        if (jobj_int_range(o, "width", 1, EXTDISPLAY_DIM_MAX, &w) < 0 || jobj_int_range(o, "height", 1, EXTDISPLAY_DIM_MAX, &h) < 0 ||
+            jobj_int_range(o, "framesPerSecond", 1, EXTDISPLAY_FPS_MAX, &fps) < 0 ||
+            extdisplay_dimensions((uint32_t)w, (uint32_t)h, NULL) < 0 || !(name = jobj_str_strict(o, "codec")))
             goto done;
-        }
-        const char *codec = json_object_get_string(v);
-        out->codec = strcmp(codec, "h264") == 0 ? EXTDISPLAY_CODEC_H264 :
-            (strcmp(codec, "hevc") == 0 || strcmp(codec, "hevc420") == 0 || strcmp(codec, "hevc444") == 0)
-                ? EXTDISPLAY_CODEC_HEVC
-                : EXTDISPLAY_CODEC_NONE;
+        for (size_t i = 0; i < sizeof codecs / sizeof codecs[0]; i++)
+            if (!strcmp(name, codecs[i].name)) { out->codec = codecs[i].codec; break; }
         if (out->codec == EXTDISPLAY_CODEC_NONE) goto done;
-        out->type = EXTDISPLAY_MSG_CONFIG;
         out->width = (uint32_t)w;
         out->height = (uint32_t)h;
         out->fps = (uint32_t)fps;
-    } else if (strcmp(t, "ping") == 0 || strcmp(t, "pong") == 0) {
-        out->type = strcmp(t, "ping") == 0 ? EXTDISPLAY_MSG_PING : EXTDISPLAY_MSG_PONG;
-        /* Present (a JSON null too): an integer. */
-        if (json_object_object_get_ex(o, "t", NULL) && integer(o, "t", 0, INT64_MAX, &out->timestamp) < 0) goto done;
-    } else if (strcmp(t, "capsLockState") == 0) {
-        if (!(v = field(o, "caps", json_type_boolean)) || json_object_object_length(o) != 2) goto done;
-        out->caps_lock = json_object_get_boolean(v);
-        out->type = EXTDISPLAY_MSG_CAPS_LOCK_STATE;
-    } else if (strcmp(t, "capsLockToggle") == 0) {
-        if (json_object_object_length(o) != 1) goto done;
-        out->type = EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE;
-    } else if (strcmp(t, "closing") == 0) {
-        out->type = EXTDISPLAY_MSG_CLOSING;
+        break;
     }
+    case EXTDISPLAY_MSG_PING: case EXTDISPLAY_MSG_PONG:
+        /* Present (a JSON null too): an integer. */
+        if (json_object_object_get_ex(o, "t", NULL) && jobj_int_range(o, "t", 0, INT64_MAX, &out->timestamp) < 0) goto done;
+        break;
+    case EXTDISPLAY_MSG_CAPS_LOCK_STATE:
+        if (!json_object_is_type(v = jobj_get(o, "caps"), json_type_boolean) || json_object_object_length(o) != 2) goto done;
+        out->caps_lock = json_object_get_boolean(v);
+        break;
+    case EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE:
+        if (json_object_object_length(o) != 1) goto done;
+        break;
+    default:
+        break;
+    }
+    out->type = type;
     r = 0;
 done:
     json_object_put(o);
     return r;
 }
 
-static int fits(int n, size_t size) { return n >= 0 && (size_t)n < size ? n : -1; }
-
-static int unit(double v) { return isfinite(v) && v >= 0 && v <= 1; }
-
-static void sanitize_label(const char *src, char *dst, size_t size)
+static int __attribute__((format(printf, 3, 4))) format_json(char *s, size_t size, const char *format, ...)
 {
-    size_t used = 0;
-    if (!src || !dst || !size) {
-        if (dst && size) dst[0] = '\0';
-        return;
-    }
-    for (const unsigned char *p = (const unsigned char *)src; *p && used + 1 < size; p++) {
-        unsigned char c = *p;
-        if (c < 0x20 || c > 0x7e || c == '"' || c == '\\') continue;
-        if (c == ' ' && (used == 0 || dst[used - 1] == ' ')) continue;
-        dst[used++] = (char)c;
-    }
-    while (used > 0 && dst[used - 1] == ' ') used--;
-    dst[used] = '\0';
+    va_list ap;
+    va_start(ap, format);
+    int n = vsnprintf(s, size, format, ap);
+    va_end(ap);
+    return n >= 0 && (size_t)n < size ? n : -1;
 }
+
+static int within(double value, double min, double max) { return value >= min && value <= max; }
 
 uint32_t extdisplay_select_video_caps(uint32_t worker_caps, const char *decode_mode)
 {
-    int sw_h264 = (worker_caps & 1u) != 0;
-    int sw_hevc = (worker_caps & 2u) != 0;
-    int hw_h264 = (worker_caps & 4u) != 0;
-    int hw_hevc420 = (worker_caps & 8u) != 0;
-    int hw_hevc444 = (worker_caps & 16u) != 0;
-    int any_hw = hw_h264 || hw_hevc420 || hw_hevc444;
+    enum video_mode mode = decode_mode && !strcmp(decode_mode, "sw") ? ONLY_SW :
+                           decode_mode && !strcmp(decode_mode, "hw") ? ONLY_HW :
+                           worker_caps & (4u | 8u | 16u) ? AUTO_HW : AUTO_SW;
     uint32_t out = 0;
-
-    if (decode_mode && strcmp(decode_mode, "sw") == 0) {
-        if (sw_h264) out |= EXTDISPLAY_VCAP_H264;
-        if (sw_hevc) out |= EXTDISPLAY_VCAP_HEVC | EXTDISPLAY_VCAP_HEVC420 | EXTDISPLAY_VCAP_HEVC444;
-        return out;
+    for (size_t i = 0; i < sizeof codecs / sizeof codecs[0]; i++) {
+        uint32_t need = codecs[i].need[mode];
+        if (need && (worker_caps & need) == need) out |= codecs[i].bit;
     }
-    if (decode_mode && strcmp(decode_mode, "hw") == 0) {
-        /* Hardware only: exactly the profiles VA-API decodes (FFmpeg drives
-         * them, so its decoder must be there too); none at all without VA-API,
-         * and the frontend then refuses the session with that reason. */
-        if (hw_h264 && sw_h264) out |= EXTDISPLAY_VCAP_H264;
-        if (hw_hevc420 && sw_hevc) out |= EXTDISPLAY_VCAP_HEVC420;
-        if (hw_hevc444 && sw_hevc) out |= EXTDISPLAY_VCAP_HEVC444 | EXTDISPLAY_VCAP_HEVC;
-        return out;
-    }
-    if (any_hw) {
-        /* Hardware decode active: advertise exact hardware-decoded profiles so
-         * senders never send HEVC 4:4:4 to a GPU that only decodes 4:2:0.
-         * Legacy "hevc" (which older senders answer with HEVC 4:4:4) is only
-         * offered when VA-API actually decodes HEVC 4:4:4. */
-        if (hw_h264 || sw_h264) out |= EXTDISPLAY_VCAP_H264;
-        if (hw_hevc420 && sw_hevc) out |= EXTDISPLAY_VCAP_HEVC420;
-        if (hw_hevc444 && sw_hevc) out |= EXTDISPLAY_VCAP_HEVC444 | EXTDISPLAY_VCAP_HEVC;
-        return out;
-    }
-    /* No VA-API available (e.g. VM or very old GPU): keep software H.264 and
-     * HEVC 4:2:0 available without triggering 4:4:4 on older senders. */
-    if (sw_h264) out |= EXTDISPLAY_VCAP_H264;
-    if (sw_hevc) out |= EXTDISPLAY_VCAP_HEVC420;
+    if (mode == AUTO_HW && (worker_caps & 4u)) out |= EXTDISPLAY_VCAP_H264;
     return out;
 }
 
 int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double scale,
                     uint32_t video_caps, const char *host, const char *model, uint32_t input_caps)
 {
-    if (extdisplay_dimensions(w, h, NULL) < 0 || !isfinite(scale) || scale < 0.5 || scale > 4 ||
-        !(video_caps & (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC | EXTDISPLAY_VCAP_HEVC420 | EXTDISPLAY_VCAP_HEVC444))) {
-        return -1;
+    if (extdisplay_dimensions(w, h, NULL) < 0 || !within(scale, 0.5, 4) ||
+        !video_caps) return -1;
+    char extra[192] = "", input[160] = "", vcaps[512] = "";
+    const struct { const char *key, *value; } labels[] = { { "host", host }, { "model", model } };
+    size_t epos = 0;
+    for (size_t i = 0; i < sizeof labels / sizeof labels[0]; i++) {
+        char safe[64];
+        size_t used = 0;
+        const unsigned char *p = (const unsigned char *)labels[i].value;
+        for (; p && *p && used + 1 < sizeof safe; p++) {
+            if (*p < 0x20 || *p > 0x7e || *p == '"' || *p == '\\') continue;
+            if (*p != ' ' || (used && safe[used - 1] != ' ')) safe[used++] = (char)*p;
+        }
+        if (used && safe[used - 1] == ' ') used--;
+        safe[used] = '\0';
+        if (!safe[0]) continue;
+        int n = format_json(extra + epos, sizeof extra - epos, ",\"%s\":\"%s\"", labels[i].key, safe);
+        if (n < 0) return -1;
+        epos += (size_t)n;
     }
-    char safe_host[64], safe_model[64], extra[192] = "", input[160] = "", vcaps[512] = "";
-    sanitize_label(host, safe_host, sizeof safe_host);
-    sanitize_label(model, safe_model, sizeof safe_model);
-    if (safe_host[0] && safe_model[0]) {
-        snprintf(extra, sizeof extra, ",\"host\":\"%s\",\"model\":\"%s\"", safe_host, safe_model);
-    } else if (safe_host[0]) {
-        snprintf(extra, sizeof extra, ",\"host\":\"%s\"", safe_host);
-    } else if (safe_model[0]) {
-        snprintf(extra, sizeof extra, ",\"model\":\"%s\"", safe_model);
-    }
-    static const struct { uint32_t bit; const char *name; } codecs[] = {
-        { EXTDISPLAY_VCAP_H264, "h264" },
-        { EXTDISPLAY_VCAP_HEVC, "hevc" },
-        { EXTDISPLAY_VCAP_HEVC420, "hevc420" },
-        { EXTDISPLAY_VCAP_HEVC444, "hevc444" },
-    };
     size_t vpos = 0;
     for (size_t i = 0; i < sizeof codecs / sizeof codecs[0]; i++) {
         if (!(video_caps & codecs[i].bit)) continue;
-        int added = snprintf(vcaps + vpos, sizeof vcaps - vpos,
-                             "%s{\"codec\":\"%s\",\"maxWidth\":4096,\"maxHeight\":4096,\"maxFrameRate\":60}",
-                             vpos ? "," : "", codecs[i].name);
-        if (added < 0 || (size_t)added >= sizeof vcaps - vpos) return -1;
+        int added = format_json(vcaps + vpos, sizeof vcaps - vpos,
+            "%s{\"codec\":\"%s\",\"maxWidth\":%u,\"maxHeight\":%u,\"maxFrameRate\":%d}",
+            vpos ? "," : "", codecs[i].name, EXTDISPLAY_DIM_MAX, EXTDISPLAY_DIM_MAX, EXTDISPLAY_FPS_MAX);
+        if (added < 0) return -1;
         vpos += (size_t)added;
     }
-    /* The five required inputs, then the optional ones this receiver can take. */
-    snprintf(input, sizeof input, ",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"%s%s%s",
-             "key", "button", "cancel", "pointer", "scroll",
-             input_caps & EXTDISPLAY_INPUT_TOUCH ? ",\"" EXTDISPLAY_CAP_TOUCH_NAME "\"" : "",
-             input_caps & EXTDISPLAY_INPUT_TABLET ? ",\"" EXTDISPLAY_CAP_TABLET_NAME "\"" : "",
-             input_caps & EXTDISPLAY_INPUT_CAPS_LOCK ? ",\"" EXTDISPLAY_CAP_CAPS_LOCK_NAME "\"" : "");
-    return fits(snprintf(s, size,
+    if (!vpos) return -1;
+    size_t ipos = 0;
+    for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+        if (inputs[i].bit && !(input_caps & inputs[i].bit)) continue;
+        int n = format_json(input + ipos, sizeof input - ipos, "%s\"%s\"", ipos ? "," : "", inputs[i].name);
+        if (n < 0) return -1;
+        ipos += (size_t)n;
+    }
+    return format_json(s, size,
         "{\"type\":\"hello\",\"pv\":3,\"locachy\":%d,\"device\":\"LOCachy\",\"extendedOnly\":true%s,"
         "\"pixelsWide\":%u,\"pixelsHigh\":%u,\"scale\":%.3f,"
         "\"panel\":{\"pixelsWide\":%u,\"pixelsHigh\":%u,\"scale\":%.3f},"
         "\"displayMaxFrameRate\":%d,\"maxEncodeWide\":%u,\"maxEncodeHigh\":%u,"
         "\"videoCaps\":[%s],\"input\":[%s]}",
         EXTDISPLAY_SENDER_VERSION, extra, w, h, scale, w, h, scale, EXTDISPLAY_FPS_MAX, EXTDISPLAY_DIM_MAX, EXTDISPLAY_DIM_MAX,
-        vcaps, input + 1), size);
+        vcaps, input);
 }
 
 int extdisplay_caps_lock_toggle_json(char *s, size_t size)
 {
-    return fits(snprintf(s, size, "{\"type\":\"capsLockToggle\"}"), size);
+    return format_json(s, size, "{\"type\":\"capsLockToggle\"}");
 }
 
 int extdisplay_key_json(char *s, size_t size, uint32_t device, uint32_t code, uint32_t sym, uint32_t mods,
                  uint32_t locks, int state)
 {
     if (!device || code > 767 || state < 0 || state > 2 || mods > 127 || locks > 3) return -1;
-    return fits(snprintf(s, size,
+    return format_json(s, size,
         "{\"type\":\"key\",\"device\":%u,\"code\":%u,\"keysym\":%u,\"modifiers\":%u,\"locks\":%u,"
-        "\"state\":%d,\"mapping\":\"logical\"}", device, code, sym, mods, locks, state), size);
+        "\"state\":%d,\"mapping\":\"logical\"}", device, code, sym, mods, locks, state);
 }
 
 int extdisplay_button_json(char *s, size_t size, uint32_t button, int pressed, double x, double y)
 {
-    if (button < 272 || button > 274 || (pressed != 0 && pressed != 1) || !unit(x) || !unit(y)) return -1;
-    return fits(snprintf(s, size, "{\"type\":\"button\",\"button\":%u,\"state\":%d,\"x\":%.6f,\"y\":%.6f}",
-                         button, pressed, x, y), size);
+    if (button < 272 || button > 274 || (pressed != 0 && pressed != 1) || !within(x, 0, 1) || !within(y, 0, 1)) return -1;
+    return format_json(s, size, "{\"type\":\"button\",\"button\":%u,\"state\":%d,\"x\":%.6f,\"y\":%.6f}",
+                         button, pressed, x, y);
 }
 
 int extdisplay_pointer_json(char *s, size_t size, double x, double y)
 {
-    if (!unit(x) || !unit(y)) return -1;
-    return fits(snprintf(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f}", x, y), size);
+    if (!within(x, 0, 1) || !within(y, 0, 1)) return -1;
+    return format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f}", x, y);
 }
 
 int extdisplay_pointer_delta_json(char *s, size_t size, double x, double y, double dx, double dy)
 {
-    if (!unit(x) || !unit(y) || !isfinite(dx) || !isfinite(dy) || fabs(dx) > 16384 || fabs(dy) > 16384) return -1;
-    return fits(snprintf(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f,\"dx\":%.4f,\"dy\":%.4f}", x, y, dx, dy), size);
+    if (!within(x, 0, 1) || !within(y, 0, 1) || !within(dx, -16384, 16384) || !within(dy, -16384, 16384)) return -1;
+    return format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f,\"dx\":%.4f,\"dy\":%.4f}", x, y, dx, dy);
 }
 
 int extdisplay_scroll_json(char *s, size_t size, double dx, double dy, int phase, int source)
 {
-    if (!isfinite(dx) || !isfinite(dy) || fabs(dx) > 100000 || fabs(dy) > 100000 ||
-        phase < EXTDISPLAY_PHASE_NONE || phase > EXTDISPLAY_PHASE_CANCEL || source < EXTDISPLAY_SOURCE_NONE || source > EXTDISPLAY_SOURCE_TOUCH) {
-        return -1;
-    }
-    return fits(snprintf(s, size, "{\"type\":\"scroll\",\"dx\":%.4f,\"dy\":%.4f,\"phase\":%d,\"source\":%d}",
-                         dx, dy, phase, source), size);
+    if (!within(dx, -100000, 100000) || !within(dy, -100000, 100000) ||
+        phase < EXTDISPLAY_PHASE_NONE || phase > EXTDISPLAY_PHASE_CANCEL || source < EXTDISPLAY_SOURCE_NONE || source > EXTDISPLAY_SOURCE_TOUCH) return -1;
+    return format_json(s, size, "{\"type\":\"scroll\",\"dx\":%.4f,\"dy\":%.4f,\"phase\":%d,\"source\":%d}",
+                         dx, dy, phase, source);
 }
 
 int extdisplay_cancel_json(char *s, size_t size)
 {
-    return fits(snprintf(s, size, "{\"type\":\"cancel\",\"scope\":\"all\"}"), size);
+    return format_json(s, size, "{\"type\":\"cancel\",\"scope\":\"all\"}");
 }
 
 /* ---- tablet tools and multi-touch (peer capabilities "tablet" and "touch") ---- */
-
-static int finite_within(double v, double limit) { return isfinite(v) && v >= -limit && v <= limit; }
-
-static double clean_zero(double v) { return v == 0 ? 0.0 : v; }
 
 const char *extdisplay_tablet_tool_name(enum extdisplay_tablet_tool tool)
 {
@@ -376,45 +343,43 @@ const char *extdisplay_tablet_tool_name(enum extdisplay_tablet_tool tool)
 int extdisplay_tablet_proximity_json(char *s, size_t size, int in, enum extdisplay_tablet_tool tool,
                                      uint64_t id, uint32_t caps, double x, double y)
 {
-    if (!unit(x) || !unit(y) || (unsigned)tool > EXTDISPLAY_TOOL_MOUSE) return -1;
-    return fits(snprintf(s, size,
+    if (!within(x, 0, 1) || !within(y, 0, 1) || (unsigned)tool > EXTDISPLAY_TOOL_MOUSE) return -1;
+    return format_json(s, size,
         "{\"type\":\"tablet\",\"event\":\"proximity\",\"in\":%s,\"tool\":\"%s\",\"id\":%llu,\"caps\":%u,"
         "\"x\":%.6f,\"y\":%.6f}",
         in ? "true" : "false", extdisplay_tablet_tool_name(tool), (unsigned long long)id, caps,
-        clean_zero(x), clean_zero(y)), size);
+        (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y));
 }
 
 int extdisplay_tablet_axis_json(char *s, size_t size, double x, double y, double pressure,
                                 double tilt_x, double tilt_y, double distance, double rotation,
                                 uint32_t buttons)
 {
-    if (!unit(x) || !unit(y) || !unit(pressure) || !unit(distance) || !finite_within(tilt_x, 90) ||
-        !finite_within(tilt_y, 90) || !finite_within(rotation, 360) || buttons > 0xffu) {
-        return -1;
-    }
-    return fits(snprintf(s, size,
+    if (!within(x, 0, 1) || !within(y, 0, 1) || !within(pressure, 0, 1) || !within(distance, 0, 1) || !within(tilt_x, -90, 90) ||
+        !within(tilt_y, -90, 90) || !within(rotation, -360, 360) || buttons > 0xffu) return -1;
+    return format_json(s, size,
         "{\"type\":\"tablet\",\"event\":\"axis\",\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,"
         "\"tiltX\":%.1f,\"tiltY\":%.1f,\"distance\":%.4f,\"rotation\":%.1f,\"buttons\":%u}",
-        clean_zero(x), clean_zero(y), clean_zero(pressure), clean_zero(tilt_x), clean_zero(tilt_y),
-        clean_zero(distance), clean_zero(rotation), buttons), size);
+        (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), (pressure == 0 ? 0.0 : pressure), (tilt_x == 0 ? 0.0 : tilt_x), (tilt_y == 0 ? 0.0 : tilt_y),
+        (distance == 0 ? 0.0 : distance), (rotation == 0 ? 0.0 : rotation), buttons);
 }
 
 int extdisplay_tablet_tip_json(char *s, size_t size, int down, double x, double y, double pressure,
                                uint32_t buttons)
 {
-    if ((down != 0 && down != 1) || !unit(x) || !unit(y) || !unit(pressure) || buttons > 0xffu) return -1;
-    return fits(snprintf(s, size,
+    if ((down != 0 && down != 1) || !within(x, 0, 1) || !within(y, 0, 1) || !within(pressure, 0, 1) || buttons > 0xffu) return -1;
+    return format_json(s, size,
         "{\"type\":\"tablet\",\"event\":\"tip\",\"down\":%s,\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,\"buttons\":%u}",
-        down ? "true" : "false", clean_zero(x), clean_zero(y), clean_zero(pressure), buttons), size);
+        down ? "true" : "false", (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), (pressure == 0 ? 0.0 : pressure), buttons);
 }
 
 int extdisplay_tablet_button_json(char *s, size_t size, uint32_t button, int state, double x, double y,
                                   uint32_t buttons)
 {
-    if (button < 0x100 || button > 0x2ff || (state != 0 && state != 1) || !unit(x) || !unit(y) || buttons > 0xffu) return -1;
-    return fits(snprintf(s, size,
+    if (button < 0x100 || button > 0x2ff || (state != 0 && state != 1) || !within(x, 0, 1) || !within(y, 0, 1) || buttons > 0xffu) return -1;
+    return format_json(s, size,
         "{\"type\":\"tablet\",\"event\":\"button\",\"button\":%u,\"state\":%d,\"x\":%.6f,\"y\":%.6f,\"buttons\":%u}",
-        button, state, clean_zero(x), clean_zero(y), buttons), size);
+        button, state, (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), buttons);
 }
 
 int extdisplay_touch_frame_add(struct extdisplay_touch_frame *f, int32_t id, enum extdisplay_touch_state state,
@@ -430,24 +395,22 @@ int extdisplay_touch_frame_json(char *s, size_t size, const struct extdisplay_to
 {
     static const char *const state_names[] = { "down", "move", "up", "cancel" };
     if (!points || !count || count > EXTDISPLAY_TOUCH_POINTS_MAX || !size) return -1;
-    int n = snprintf(s, size, "{\"type\":\"touch\",\"phase\":\"frame\",\"points\":[");
-    if (n < 0 || (size_t)n >= size) return -1;
+    int n = format_json(s, size, "{\"type\":\"touch\",\"phase\":\"frame\",\"points\":[");
+    if (n < 0) return -1;
     size_t used = (size_t)n;
     for (size_t i = 0; i < count; i++) {
         const struct extdisplay_touch_point *p = &points[i];
         if (p->id < 0 || p->id >= (int32_t)EXTDISPLAY_TOUCH_POINTS_MAX || (unsigned)p->state > EXTDISPLAY_TOUCH_CANCEL ||
-            !unit(p->x) || !unit(p->y) || !finite_within(p->xmm, 10000) || !finite_within(p->ymm, 10000)) {
-            return -1;
-        }
-        n = snprintf(s + used, size - used,
+            !within(p->x, 0, 1) || !within(p->y, 0, 1) || !within(p->xmm, -10000, 10000) || !within(p->ymm, -10000, 10000)) return -1;
+        n = format_json(s + used, size - used,
             "%s{\"id\":%d,\"state\":\"%s\",\"x\":%.6f,\"y\":%.6f,\"xmm\":%.1f,\"ymm\":%.1f}",
-            i ? "," : "", (int)p->id, state_names[p->state], clean_zero(p->x), clean_zero(p->y),
-            clean_zero(p->xmm), clean_zero(p->ymm));
-        if (n < 0 || (size_t)n >= size - used) return -1;
+            i ? "," : "", (int)p->id, state_names[p->state], (p->x == 0 ? 0.0 : p->x), (p->y == 0 ? 0.0 : p->y),
+            (p->xmm == 0 ? 0.0 : p->xmm), (p->ymm == 0 ? 0.0 : p->ymm));
+        if (n < 0) return -1;
         used += (size_t)n;
     }
-    n = snprintf(s + used, size - used, "]}");
-    if (n < 0 || (size_t)n >= size - used) return -1;
+    n = format_json(s + used, size - used, "]}");
+    if (n < 0) return -1;
     return (int)(used + (size_t)n);
 }
 
@@ -460,27 +423,23 @@ int extdisplay_touch_frame_droppable(const struct extdisplay_touch_point *points
     return 1;
 }
 
-/* Whether the n bytes at s contain the NUL-terminated needle. */
-static int contains(const char *s, size_t n, const char *needle)
-{
-    return memmem(s, n, needle, strlen(needle)) != NULL;
-}
-
-static int starts(const char *s, size_t n, const char *prefix)
-{
-    size_t m = strlen(prefix);
-    return n >= m && memcmp(s, prefix, m) == 0;
-}
-
 int extdisplay_input_droppable(const char *s, size_t n)
 {
-    if (!s) return 0;
-    if (starts(s, n, "{\"type\":\"pointer\"")) return 1;
-    if (starts(s, n, "{\"type\":\"scroll\"")) return contains(s, n, "\"phase\":2");
-    if (starts(s, n, "{\"type\":\"tablet\",\"event\":\"axis\"")) return 1;
-    if (starts(s, n, "{\"type\":\"touch\",\"phase\":\"frame\"")) {
-        return contains(s, n, "\"state\":\"move\"") && !contains(s, n, "\"state\":\"down\"") &&
-               !contains(s, n, "\"state\":\"up\"") && !contains(s, n, "\"state\":\"cancel\"");
+    static const struct { const char *prefix, *required; int touch; } motion[] = {
+        { "{\"type\":\"pointer\"", NULL, 0 }, { "{\"type\":\"tablet\",\"event\":\"axis\"", NULL, 0 },
+        { "{\"type\":\"scroll\"", "\"phase\":2", 0 },
+        { "{\"type\":\"touch\",\"phase\":\"frame\"", "\"state\":\"move\"", 1 },
+    };
+    for (size_t i = 0; s && i < sizeof motion / sizeof motion[0]; i++) {
+        size_t len = strlen(motion[i].prefix);
+        if (n < len || memcmp(s, motion[i].prefix, len)) continue;
+        const char *required = motion[i].required;
+        if (required && !memmem(s, n, required, strlen(required))) return 0;
+        if (!motion[i].touch) return 1;
+        static const char *const transitions[] = { "\"state\":\"down\"", "\"state\":\"up\"", "\"state\":\"cancel\"" };
+        for (size_t j = 0; j < sizeof transitions / sizeof transitions[0]; j++)
+            if (memmem(s, n, transitions[j], strlen(transitions[j]))) return 0;
+        return 1;
     }
     return 0;
 }

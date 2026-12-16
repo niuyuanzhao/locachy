@@ -99,13 +99,9 @@ int base_native_binary_has_flags(const char *binary, unsigned flags);
 enum base_cgroup_peer_kind { BASE_PEER_HOST, BASE_PEER_WINDOW, BASE_PEER_CONTAINER, BASE_PEER_UNKNOWN };
 enum base_cgroup_peer_kind base_cgroup_peer_kind(const char *cgroup);
 
-#ifdef CONFIG_GIO
-struct base_desktop_entry { char *name, *startup_wm_class; char **mime_types; };
-/* Open relative to dirfd (AT_FDCWD for a process-relative path). Result owns
- * strings and provides all three fields even for entries without Exec. */
-int base_desktop_load_at(int dirfd, const char *path, struct base_desktop_entry *out);
-void base_desktop_clear(struct base_desktop_entry *entry);
+#define OPEN_NAME 64 /* container names, with the NUL */
 
+#ifdef CONFIG_GIO
 struct base_window_ref {
     const char *app_id, *title;
     const struct base_window_ref *parent;
@@ -113,11 +109,11 @@ struct base_window_ref {
 int base_window_owner(const struct base_window_ref *window, char *out, size_t size);
 void base_window_owner_invalidate(void);
 
-struct base_open_candidate { char *name, *label; };
+struct base_open_candidate { char name[OPEN_NAME], label[256]; };
 struct base_open_choice {
     struct base_open_candidate *items;
     size_t count;
-    char *preferred; /* explicit rule, or the sole MIME candidate */
+    const char *preferred; /* rule or sole MIME candidate, owned by items */
     int rule, ask, all; /* rule: OPEN_*; all: listing all containers, not MIME matches */
 };
 /* max is the caller's display limit. all requests an expanded listing; an

@@ -156,7 +156,7 @@ static void child_launch(const struct base_child_spec *s, const struct base_chil
 failed:
     if (report >= 0) {
         int error = errno;
-        while (write(report, &error, sizeof error) < 0 && errno == EINTR) { }
+        while (base_write_no_sigpipe(report, &error, sizeof error) < 0 && errno == EINTR) { }
     }
     _exit(127);
 }
@@ -228,21 +228,6 @@ enum child_fd { CHILD_IN, CHILD_OUT, CHILD_ERR, CHILD_REPORT };
 /* Preserve base_run_io's historical 127 for failed exec/setup. */
 enum { CHILD_LEGACY_EXIT = 32u };
 
-static int child_pipe(int pipefd[2], int floor)
-{
-    if (pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) < 0) return -1;
-    /* Keep internal pipes clear of every target, including an inherited fd
-     * that was deliberately closed in the parent. */
-    for (int i = 0; i < 2; i++) {
-        if (pipefd[i] >= floor) continue;
-        int fd = fcntl(pipefd[i], F_DUPFD_CLOEXEC, floor);
-        if (fd < 0) return -1;
-        close(pipefd[i]);
-        pipefd[i] = fd;
-    }
-    return 0;
-}
-
 int base_child_start(struct base_child *c, const struct base_child_spec *s)
 {
     if (!c || !s || (!s->entry && (!s->argv || !s->argv[0])) || (!s->input && s->input_len) ||
@@ -281,7 +266,18 @@ int base_child_start(struct base_child *c, const struct base_child_spec *s)
     int pipes[BASE_CHILD_POLL_MAX][2] = { { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 } };
     int report = -1, error = 0;
     for (int i = 0; i < BASE_CHILD_POLL_MAX; i++) {
-        if (wanted[i] && child_pipe(pipes[i], floor) < 0) { error = errno; break; }
+        if (wanted[i]) {
+            /* Keep pipe ends above all caller fd-map targets. */
+            if (pipe2(pipes[i], O_CLOEXEC | O_NONBLOCK) < 0) { error = errno; break; }
+            for (int j = 0; j < 2; j++) {
+                if (pipes[i][j] >= floor) continue;
+                int fd = fcntl(pipes[i][j], F_DUPFD_CLOEXEC, floor);
+                if (fd < 0) { error = errno; break; }
+                close(pipes[i][j]);
+                pipes[i][j] = fd;
+            }
+            if (error) break;
+        }
         if (i == CHILD_REPORT) break;
         int fd = pipes[i][i != CHILD_IN];
         if (wanted[i] && fcntl(fd, F_SETFL, 0) < 0) { error = errno; break; }
@@ -457,7 +453,7 @@ int base_child_step(struct base_child *c, const struct pollfd *fds, size_t n)
         if (waitid(P_PID, (id_t)c->pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
             if (info.si_pid) { c->phase = BC_DRAINING; close_fd(&c->fd[CHILD_IN]); }
         } else if (errno != EINTR) {
-            c->error = errno; c->reaped = errno == ECHILD; goto finish;
+            goto wait_failed;
         }
     }
     int pending = 0;
@@ -465,14 +461,14 @@ int base_child_step(struct base_child *c, const struct pollfd *fds, size_t n)
     if (c->phase != BC_TERM_SENT && (!pending || c->phase == BC_KILL_SENT)) {
         pid_t pid = waitpid(c->pid, &c->status, WNOHANG);
         if (pid == c->pid) { c->reaped = 1; goto finish; }
-        if (pid < 0 && errno != EINTR) {
-            if (!c->error) c->error = errno;
-            c->reaped = errno == ECHILD;
-            goto finish;
-        }
+        if (pid < 0 && errno != EINTR) goto wait_failed;
     }
     if (c->phase != BC_KILL_SENT || now < c->phase_until) return 0;
     if (!c->error) c->error = ETIMEDOUT;
+    goto finish;
+wait_failed:
+    if (!c->error) c->error = errno;
+    c->reaped = errno == ECHILD;
 finish:
     child_end_io(c);
     c->phase = BC_DONE;
@@ -536,4 +532,59 @@ int base_run_io(char *const argv[], const void *stdin_data, size_t stdin_len,
         .deadline = timeout_ms > 0 ? &d : NULL,
     };
     return base_child_run(&s);
+}
+
+int base_notify(const struct base_notification *note, unsigned *id)
+{
+    static const char tool[] = "/usr/bin/gdbus";
+    if (id) *id = 0;
+    if (!note || !note->bus || !note->app || !note->summary || !note->body) { errno = EINVAL; return -1; }
+    if (access(note->bus, F_OK) < 0 || access(tool, X_OK) < 0) return -1;
+    char address[PATH_MAX + 16], replaces[16], ms[16], out[128];
+    int n = snprintf(address, sizeof address, "unix:path=%s", note->bus);
+    if (n < 0 || (size_t)n >= sizeof address) { errno = ENAMETOOLONG; return -1; }
+    snprintf(replaces, sizeof replaces, "%u", note->replaces);
+    snprintf(ms, sizeof ms, "%d", note->expire_ms);
+    const char *in[] = { note->app, note->summary, note->body };
+    char *strings[3] = { 0 };
+    int rc = -1;
+    for (size_t i = 0; i < sizeof strings / sizeof *strings; i++) {
+        size_t len = strlen(in[i]);
+        if (len > (SIZE_MAX - 3) / 2) { errno = EOVERFLOW; goto done; }
+        char *p = strings[i] = malloc(2 * len + 3);
+        if (!p) goto done;
+        *p++ = '\'';
+        for (const char *s = in[i]; *s; s++) {
+            switch (*s) {
+            case '\n': *p++ = '\\'; *p++ = 'n'; break;
+            case '\r': *p++ = '\\'; *p++ = 'r'; break;
+            case '\t': *p++ = '\\'; *p++ = 't'; break;
+            case '\'': case '\\': *p++ = '\\'; /* fall through */
+            default: *p++ = *s; break;
+            }
+        }
+        *p++ = '\'';
+        *p = '\0';
+    }
+    char *argv[] = { (char *)tool, "call", "--address", address, "--timeout", "2", "--dest",
+        "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications",
+        "--method", "org.freedesktop.Notifications.Notify", strings[0], replaces, "''",
+        strings[1], strings[2], "[]", note->critical ? "{'urgency': <byte 2>}" : "{}", ms, NULL };
+    if (note->spawn) {
+        const struct base_child_setup setup = { .fd = { BASE_CHILD_NULL, BASE_CHILD_INHERIT, BASE_CHILD_INHERIT },
+            .flags = BASE_CHILD_SESSION, .unblock = note->unblock };
+        rc = note->spawn(tool, argv, &setup) < 0 ? -1 : 0;
+    } else {
+        rc = base_run_capture(argv, out, sizeof out, NULL, 0, 2000);
+        if (rc > 0 || (rc == 0 && id && sscanf(out, "(uint32 %u,)", id) != 1 && sscanf(out, "(%u,)", id) != 1)) {
+            errno = EIO;
+            rc = -1;
+        }
+    }
+done: {
+    int error = errno;
+    for (size_t i = 0; i < sizeof strings / sizeof *strings; i++) free(strings[i]);
+    errno = error;
+    return rc;
+}
 }

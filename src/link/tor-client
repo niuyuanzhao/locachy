@@ -27,16 +27,10 @@
 set -u
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
-    # shellcheck source=locachy_rc.sh
-    . "$SELF_DIR/locachy_rc.sh"
-elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
-    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
-    . /usr/local/lib/locachy/locachy_rc.sh
-else
-    echo "tor-client: locachy_rc.sh is not installed" >&2
-    exit 1
-fi
+_rc_sh=$SELF_DIR/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+# shellcheck source=locachy_rc.sh
+. "$_rc_sh" || exit 1
 
 STATE=${LOCACHY_TOR_STATE:-/var/lib/locachy/tor}
 RUN=${LOCACHY_TOR_RUN:-/run/locachy/tor}
@@ -57,21 +51,6 @@ MIHOMO_TOR=127.0.0.1:$LOCACHY_CLASH_TOR_PORT
 # rc_clash_mode). When they cannot be read (said), what was read last stays:
 # nothing is started or ended on a failed read.
 rc_tor_on=0 rc_clash_on=0 rc_tor_front=none rc_clash_mode=tun
-read_rc_state() {
-    locachy_read_network_rc || :
-}
-
-on() {
-    local rc_tor_on=$rc_tor_on rc_clash_on=$rc_clash_on rc_tor_front=$rc_tor_front rc_clash_mode=$rc_clash_mode
-    read_rc_state
-    [ "$rc_tor_on" = 1 ]
-}
-
-front() {
-    local rc_tor_on=$rc_tor_on rc_clash_on=$rc_clash_on rc_tor_front=$rc_tor_front rc_clash_mode=$rc_clash_mode
-    read_rc_state
-    echo "$rc_tor_front"
-}
 
 # The bridge lines of FILE that Tor takes from us: obfs4 or WebTunnel ones
 # (with a leading "Bridge" or not), an address, a fingerprint, their
@@ -113,8 +92,9 @@ state() {
 }
 
 status() {
-    local pid comm last
-    if ! on; then
+    local pid comm last front_label
+    locachy_read_rc_state
+    if [ "$rc_tor_on" != 1 ]; then
         echo "off: the network goes direct"
         return
     fi
@@ -131,10 +111,15 @@ status() {
     if [ -n "$pid" ] && [ "$comm" = tor ]; then
         last=$(sed -n 's/.*\] Bootstrapped \([0-9]*%\) ([^)]*): \(.*\)$/\1 \2/p' "$RUN/notices.log" 2>/dev/null |
             tail -n 1)
+        case $rc_tor_front in
+            mihomo) front_label="Clash (mihomo)" ;;
+            bridges) front_label=bridges ;;
+            *) front_label="no front" ;;
+        esac
         case $last in
-        100%*) echo "connected through $(front_name)" ;;
-        "") echo "starting, through $(front_name)" ;;
-        *) echo "connecting through $(front_name): $last" ;;
+            100%*) echo "connected through $front_label" ;;
+            "") echo "starting, through $front_label" ;;
+            *) echo "connecting through $front_label: $last" ;;
         esac
         return
     fi
@@ -142,14 +127,6 @@ status() {
     case $last in
     waiting* | "no front"* | "starting tor") echo "$last: nothing goes out" ;;
     *) echo "not running (${last:-not started}): the kill switch holds the network, nothing goes out" ;;
-    esac
-}
-
-front_name() {
-    case $(front) in
-    mihomo) echo "Clash (mihomo)" ;;
-    bridges) echo "bridges" ;;
-    *) echo "no front" ;;
     esac
 }
 
@@ -167,27 +144,23 @@ esac
 
 umask 022
 install -d -m 0700 "$STATE" "$RUN"
-layer_claim tor || exit 1
-read_rc_state
-front=$rc_tor_front
 pid=
 route_mon_pid=
 route_mon_open=0
-idle_open=0
 on_exit() {
     layer_stop_child "$pid"
     layer_stop_child "$route_mon_pid"
     [ "$route_mon_open" = 0 ] || exec 7<&-
     layer_exit "" "$@"
 }
-trap on_exit EXIT
-trap 'exit 0' TERM INT
-idle_setup || exit 1
+layer_claim tor on_exit || exit 1
+locachy_read_rc_state
+front=$rc_tor_front
 
 # What it waits for, saying so (RUN/state): tor, its front, locachy-net.
 ready() {
     local rc_tor_on=$rc_tor_on rc_clash_on=$rc_clash_on rc_tor_front=$rc_tor_front rc_clash_mode=$rc_clash_mode
-    read_rc_state
+    locachy_read_rc_state
     if [ ! -x "$TOR" ] || ! id -u "$USER_" >/dev/null 2>&1; then
         echo "waiting for tor to be installed"
     elif [ "$front" = none ]; then
@@ -206,7 +179,7 @@ layer_watch_file "$STATE/bridges" "$POLICY_STATE/tor-bridges.$$.stamp"
 while why=$(ready) && [ -n "$why" ]; do
     state "$why"
     idle_wait 2
-    read_rc_state
+    locachy_read_rc_state
     if [ "$rc_tor_on" != 1 ] || [ "$rc_tor_front" != "$front" ] || layer_file_changed; then
         exit 0
     fi
@@ -235,14 +208,6 @@ state "starting tor"
 ip netns exec "$NS" setpriv --reuid="$USER_" --regid="$USER_" --init-groups --no-new-privs --inh-caps=-all \
     --bounding-set=-all --pdeathsig KILL "$TOR" -f "$RUN/torrc" 8<&- >/dev/null 2>&1 &
 pid=$!
-stop() {
-    layer_stop_child "$pid"
-    if on; then
-        state "tor-client ended"
-    else
-        state "off"
-    fi
-}
 printf '<6>tor-client: tor running in %s through %s (pid %d)\n' "$NS" "$front" "$pid" 2>/dev/null >/dev/kmsg
 echo "tor-client: tor running in $NS through $front (pid $pid)"
 
@@ -277,13 +242,15 @@ while kill -0 "$pid" 2>/dev/null; do
         route_event=1
     fi
     changed=
-    read_rc_state
+    locachy_read_rc_state
     [ "$rc_tor_on" = 1 ] || changed="Tor (off)"
     [ "$rc_tor_front" = "$front" ] || changed="its front"
     layer_file_changed && changed="the bridges"
     if [ -n "$changed" ]; then
         echo "tor-client: $changed changed: starting again"
-        stop
+        layer_stop_child "$pid"
+        locachy_read_rc_state
+        if [ "$rc_tor_on" = 1 ]; then state "tor-client ended"; else state off; fi
         pid=
         exit 0
     fi

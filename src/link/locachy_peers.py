@@ -21,14 +21,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+from functools import partial
 import hashlib
 import json
 import os
 import re
 import secrets
-import shutil
-import stat
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -36,7 +34,7 @@ from typing import Any, Iterable
 from urllib.parse import urlencode
 
 import locachy_config
-import locachy_sys
+import locachy_sys as lsys
 
 DEFAULT_PEERS_DIR = "/etc/locachy/peers"
 VALID_SCOPES = ("extdisplay", "compute")
@@ -54,9 +52,15 @@ class PeerStoreError(RuntimeError):
     """Raised when the peer store or requested operation is invalid."""
 
 
-def peers_dir_path(base: str | os.PathLike[str] | None = None) -> Path:
-    raw = str(base) if base is not None else os.environ.get("LOCACHY_PEERS_DIR", DEFAULT_PEERS_DIR)
-    if not raw or not os.path.isabs(raw):
+peers_dir_path = partial(lsys.env_path, "LOCACHY_PEERS_DIR", DEFAULT_PEERS_DIR,
+                         must_be_abs=True, err_cls=PeerStoreError, strip=False)
+
+
+def _store_path(base: str | os.PathLike[str] | None) -> Path:
+    if base is None:
+        return peers_dir_path()
+    raw = str(base)
+    if not os.path.isabs(raw):
         raise PeerStoreError(f"peers directory must be an absolute path: {raw!r}")
     return Path(raw)
 
@@ -69,20 +73,9 @@ def encode_pairing_code(key: bytes) -> str:
     return "-".join(symbols[i : i + 4] for i in range(0, 26, 4))
 
 
-def _ensure_private_dir(path: Path) -> None:
-    """A 0700 directory of this user (locachy_config.ensure_private_dir), errors as PeerStoreError."""
-    try:
-        locachy_config.ensure_private_dir(path)
-    except OSError as exc:
-        raise PeerStoreError(f"{exc.strerror or exc}: {exc.filename or path}") from None
-
-
 def _run_openssl(args: list[str], stdin_bytes: bytes | None = None) -> bytes:
-    openssl = shutil.which("openssl")
-    if not openssl:
-        raise PeerStoreError("openssl binary is required for peer certificates")
-    proc = subprocess.run([openssl, *args], input=stdin_bytes, capture_output=True, timeout=30, check=False)
-    if proc.returncode != 0:
+    proc = lsys.capture_tool(["openssl", *args], input_bytes=stdin_bytes, timeout=30, check=False, err_cls=PeerStoreError)
+    if proc.returncode:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise PeerStoreError(f"openssl {' '.join(args[:2])} failed: {err}")
     return proc.stdout
@@ -112,23 +105,9 @@ def generate_self_signed_cert(common_name: str, days: int = 7300) -> tuple[str, 
         return cert_pem, key_path.read_text(encoding="utf-8"), cert_fingerprint_sha256(cert_pem)
 
 
-def _validate_scopes(scopes: Iterable[str]) -> list[str]:
-    clean: list[str] = []
-    for item in scopes:
-        for part in str(item).split(","):
-            s = part.strip().lower()
-            if s and s not in VALID_SCOPES:
-                raise PeerStoreError(f"unknown scope {s!r}; expected one of {', '.join(VALID_SCOPES)}")
-            if s and s not in clean:
-                clean.append(s)
-    if not clean:
-        raise PeerStoreError("at least one scope (extdisplay, compute) is required")
-    return clean
-
-
 def _init_host_unlocked(base: Path) -> dict[str, Any]:
-    _ensure_private_dir(base)
-    _ensure_private_dir(base / "peers")
+    locachy_config.ensure_private_dir(base, err_cls=PeerStoreError)
+    locachy_config.ensure_private_dir(base / "peers", err_cls=PeerStoreError)
     host_json, cert_path, key_path = base / "host.json", base / "host-cert.pem", base / "host-key.pem"
     if host_json.is_file() and cert_path.is_file() and key_path.is_file():
         data = json.loads(host_json.read_text(encoding="utf-8"))
@@ -140,7 +119,7 @@ def _init_host_unlocked(base: Path) -> dict[str, Any]:
     # replaced whole (locachy_config.atomic_write_bytes, directory fsync).
     locachy_config.atomic_write_bytes(cert_path, cert_pem.encode("utf-8"), mode=0o600)
     locachy_config.atomic_write_bytes(key_path, key_pem.encode("utf-8"), mode=0o600)
-    data = {"version": 1, "host_id": host_id, "created_at": locachy_sys.utc_now(), "host_cert": str(cert_path),
+    data = {"version": 1, "host_id": host_id, "created_at": lsys.utc_now(), "host_cert": str(cert_path),
             "host_key": str(key_path), "host_cert_sha256": fp}
     locachy_config.write_json_atomic(host_json, data, mode=0o600, locked=False)
     return data
@@ -148,15 +127,15 @@ def _init_host_unlocked(base: Path) -> dict[str, Any]:
 
 def init_host(base: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """Ensure host identity & TLS keypair exist under the peer store (under its .lock)."""
-    root = peers_dir_path(base)
-    _ensure_private_dir(root)
+    root = _store_path(base)
+    locachy_config.ensure_private_dir(root, err_cls=PeerStoreError)
     with locachy_config.file_lock(root / ".lock"):
         return _init_host_unlocked(root)
 
 
 def load_host(base: str | os.PathLike[str] | None = None) -> dict[str, Any] | None:
     """Read host.json if initialized; returns None if not yet initialized."""
-    host_json = peers_dir_path(base) / "host.json"
+    host_json = _store_path(base) / "host.json"
     if not host_json.is_file():
         return None
     data = json.loads(host_json.read_text(encoding="utf-8"))
@@ -165,51 +144,33 @@ def load_host(base: str | os.PathLike[str] | None = None) -> dict[str, Any] | No
     return data
 
 
-def _validate_peer_record(rec: Any) -> dict[str, Any] | None:
-    if not isinstance(rec, dict) or rec.get("version") != 1:
-        return None
-    peer_id = str(rec.get("peer_id", ""))
-    scopes = rec.get("scopes")
-    psk_hex, ident, cert_fp = (str(rec.get(k, "")) for k in
-                               ("extdisplay_psk_hex", "extdisplay_identity", "client_cert_sha256"))
-    valid = (PEER_ID_RE.match(peer_id) and SAFE_NAME_RE.match(str(rec.get("name", "")))
-             and isinstance(scopes, list) and scopes and all(s in VALID_SCOPES for s in scopes)
-             and (not psk_hex or HEX32_RE.match(psk_hex))
-             and (not ident or ident == f"locachy-peer-{peer_id}")
-             and (not cert_fp or HEX64_RE.match(cert_fp)))
-    return rec if valid else None
-
-
 def list_peers(base: str | os.PathLike[str] | None = None, scope: str | None = None) -> list[dict[str, Any]]:
     """Return all valid paired peer records, optionally filtered by scope."""
-    pdir = peers_dir_path(base) / "peers"
+    pdir = _store_path(base) / "peers"
     if not pdir.is_dir():
         return []
+    policy = locachy_config.RecordPolicy(1 << 20, forbidden_mode=0o077)
     out: list[dict[str, Any]] = []
     for entry in sorted(pdir.iterdir()):
         if not entry.name.endswith(".json") or entry.name.startswith("."):
             continue
         try:
-            st = os.lstat(entry)
-        except OSError as exc:
-            print(f"locachy_peers: skipping unreadable peer file {entry}: {exc}", file=sys.stderr)
+            rec = locachy_config.read_json_record(entry, policy=policy)
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f"locachy_peers: skipping unsafe or malformed peer file {entry}: {exc}", file=sys.stderr)
             continue
-        if not stat.S_ISREG(st.st_mode):
-            print(f"locachy_peers: skipping non-regular peer file {entry}", file=sys.stderr)
-            continue
-        if st.st_mode & 0o077:
-            print(f"locachy_peers: skipping peer file {entry} with unsafe mode {stat.S_IMODE(st.st_mode):04o} "
-                  "(expected 0600)", file=sys.stderr)
-            continue
-        try:
-            rec = _validate_peer_record(json.loads(entry.read_text(encoding="utf-8")))
-        except (OSError, ValueError) as exc:
-            print(f"locachy_peers: skipping malformed peer file {entry}: {exc}", file=sys.stderr)
-            continue
-        if rec is None:
-            print(f"locachy_peers: skipping invalid peer record {entry}", file=sys.stderr)
-        elif not scope or scope in rec["scopes"]:
-            out.append(rec)
+        if isinstance(rec, dict) and rec.get("version") == 1:
+            peer_id, name, psk, ident, cert = (str(rec.get(k, "")) for k in
+                ("peer_id", "name", "extdisplay_psk_hex", "extdisplay_identity", "client_cert_sha256"))
+            scopes = rec.get("scopes")
+            if (PEER_ID_RE.match(peer_id) and SAFE_NAME_RE.match(name)
+                    and isinstance(scopes, list) and scopes and all(s in VALID_SCOPES for s in scopes)
+                    and (not psk or HEX32_RE.match(psk)) and (not ident or ident == f"locachy-peer-{peer_id}")
+                    and (not cert or HEX64_RE.match(cert))):
+                if not scope or scope in scopes:
+                    out.append(rec)
+                continue
+        print(f"locachy_peers: skipping invalid peer record {entry}", file=sys.stderr)
     return out
 
 
@@ -245,7 +206,13 @@ def add_peer(
     clean_name = name.strip()
     if not clean_name or not SAFE_NAME_RE.match(clean_name):
         raise PeerStoreError("peer name must be 1..64 printable ASCII characters")
-    clean_scopes = _validate_scopes(scopes)
+    clean_scopes = list(dict.fromkeys(part.strip().lower() for item in scopes
+                                     for part in str(item).split(",") if part.strip()))
+    for scope in clean_scopes:
+        if scope not in VALID_SCOPES:
+            raise PeerStoreError(f"unknown scope {scope!r}; expected one of {', '.join(VALID_SCOPES)}")
+    if not clean_scopes:
+        raise PeerStoreError("at least one scope (extdisplay, compute) is required")
     if peer_id is not None and not PEER_ID_RE.match(peer_id):
         raise PeerStoreError("peer_id must be 16..32 lowercase hex characters")
     pid = peer_id if peer_id is not None else secrets.token_hex(8)
@@ -261,15 +228,15 @@ def add_peer(
     elif "compute" in clean_scopes and generate_client_cert:
         cert_pem_final, client_key_pem, cert_fp = generate_self_signed_cert(f"locachy-peer-{pid}")
 
-    root = peers_dir_path(base)
-    _ensure_private_dir(root)
+    root = _store_path(base)
+    locachy_config.ensure_private_dir(root, err_cls=PeerStoreError)
     with locachy_config.file_lock(root / ".lock"):
         host = _init_host_unlocked(root)
         target = root / "peers" / f"{pid}.json"
         if target.exists():
             raise PeerStoreError(f"peer {pid} already exists")
         record: dict[str, Any] = {
-            "version": 1, "peer_id": pid, "name": clean_name, "created_at": locachy_sys.utc_now(),
+            "version": 1, "peer_id": pid, "name": clean_name, "created_at": lsys.utc_now(),
             "scopes": clean_scopes, "extdisplay_psk_hex": psk_hex, "extdisplay_identity": f"locachy-peer-{pid}",
             "client_cert_sha256": cert_fp, "client_cert_pem": cert_pem_final,
         }
@@ -289,8 +256,8 @@ def add_peer(
 
 def revoke_peer(peer_id_or_name: str, base: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """Permanently delete a paired peer's credential file."""
-    root = peers_dir_path(base)
-    _ensure_private_dir(root)
+    root = _store_path(base)
+    locachy_config.ensure_private_dir(root, err_cls=PeerStoreError)
     with locachy_config.file_lock(root / ".lock"):
         rec = get_peer(peer_id_or_name, root)
         if rec is None:
@@ -298,7 +265,7 @@ def revoke_peer(peer_id_or_name: str, base: str | os.PathLike[str] | None = None
         target = root / "peers" / f"{rec['peer_id']}.json"
         if target.exists():
             target.unlink()
-            locachy_sys.sync_directory(target.parent)
+            lsys.sync_directory(target.parent)
         return rec
 
 

@@ -13,6 +13,7 @@
 #include "fontmatch.h"
 
 #ifdef CONFIG_FREETYPE
+#include "base.h"
 #include FT_BITMAP_H
 #include <fontconfig/fontconfig.h>
 #include <limits.h>
@@ -113,7 +114,8 @@ void font_set_free(struct font_set *set)
 
 static int initialised; /* FcInit has read the configuration */
 
-int font_config_reload(void)
+/* Reload changed configuration; existing sets still hold the old fonts. */
+static int font_config_reload(void)
 {
     if (!initialised || FcConfigUptoDate(NULL)) return 0;
     return FcInitReinitialize() ? 1 : -1;
@@ -219,16 +221,6 @@ FT_Face font_set_face(struct font_set *set, uint32_t cp, int px, FT_UInt *glyph)
     return face;
 }
 
-static unsigned glyph_hash(FT_Face face, FT_UInt glyph, int px)
-{
-    uintptr_t fp = (uintptr_t)face;
-    uint64_t x = (uint64_t)(fp >> 3) ^ ((uint64_t)glyph * 2654435761ull) ^ ((uint64_t)(uint32_t)px * 40503ull);
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdull;
-    x ^= x >> 33;
-    return (unsigned)x & (GLYPH_CACHE - 1);
-}
-
 static int normalize_bitmap(FT_Library library, const FT_Bitmap *bm, uint8_t **out_buf)
 {
     *out_buf = NULL;
@@ -261,13 +253,6 @@ static int normalize_bitmap(FT_Library library, const FT_Bitmap *bm, uint8_t **o
     return 0;
 }
 
-static int16_t clamp_i16(int64_t v)
-{
-    if (v < INT16_MIN) return INT16_MIN;
-    if (v > INT16_MAX) return INT16_MAX;
-    return (int16_t)v;
-}
-
 const struct font_glyph *font_face_glyph(struct font_set *set, FT_Face face, FT_UInt glyph, int px)
 {
     if (!set || !face) return NULL;
@@ -276,7 +261,12 @@ const struct font_glyph *font_face_glyph(struct font_set *set, FT_Face face, FT_
         set->glyphs = calloc(GLYPH_CACHE, sizeof *set->glyphs);
         if (!set->glyphs) return NULL;
     }
-    unsigned h = glyph_hash(face, glyph, eff_px);
+    uintptr_t fp = (uintptr_t)face;
+    uint64_t x = (uint64_t)(fp >> 3) ^ ((uint64_t)glyph * 2654435761ull) ^ ((uint64_t)(uint32_t)eff_px * 40503ull);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    unsigned h = (unsigned)x & (GLYPH_CACHE - 1);
     struct glyph_entry *victim = &set->glyphs[h];
     for (unsigned step = 0; step < 4; step++) {
         struct glyph_entry *e = &set->glyphs[(h + step) & (GLYPH_CACHE - 1)];
@@ -311,9 +301,10 @@ const struct font_glyph *font_face_glyph(struct font_set *set, FT_Face face, FT_
     victim->alpha_buf = buf;
     victim->glyph.width = buf ? (uint16_t)bm->width : 0;
     victim->glyph.rows = buf ? (uint16_t)bm->rows : 0;
-    victim->glyph.left = clamp_i16(slot->bitmap_left);
-    victim->glyph.top = clamp_i16(slot->bitmap_top);
-    victim->glyph.advance_x = clamp_i16((slot->advance.x + 63) >> 6);
+    victim->glyph.left = base_clamp(slot->bitmap_left, INT16_MIN, INT16_MAX);
+    victim->glyph.top = base_clamp(slot->bitmap_top, INT16_MIN, INT16_MAX);
+    FT_Pos advance = slot->advance.x / 64 + (slot->advance.x % 64 > 0);
+    victim->glyph.advance_x = advance < INT16_MIN ? INT16_MIN : advance > INT16_MAX ? INT16_MAX : advance;
     victim->glyph.has_advance = slot->advance.x != 0 ? 1 : 0;
     victim->glyph.alpha = buf;
     return &victim->glyph;

@@ -17,8 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sched.h>
-#include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -38,16 +36,11 @@
 
 enum { PUMP_NETNS = 3, PUMP_PLAIN = 4, PUMP_STATUS = 5 };
 
-static void status_send(const char *text)
-{
-    (void)!send(PUMP_STATUS, text, strlen(text), MSG_NOSIGNAL);
-}
-
 static void __attribute__((noreturn)) fail(const char *what)
 {
     char line[128];
     snprintf(line, sizeof line, "error %s", what);
-    status_send(line);
+    (void)!send(PUMP_STATUS, line, strlen(line), MSG_NOSIGNAL);
     _exit(1);
 }
 
@@ -58,14 +51,9 @@ static void __attribute__((noreturn)) fail(const char *what)
  * writes, poll and memory. */
 static int seccomp_install_phase(int post_accept)
 {
-    if (post_accept) {
-        struct sock_filter filter[] = {
-            DENY(accept), DENY(accept4),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        };
-        return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
-    }
-    struct sock_filter filter[] = {
+    static const struct sock_filter accepted[] = {
+        DENY(accept), DENY(accept4), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    }, listening[] = {
         DENY(socket), DENY(socketpair), DENY(connect), DENY(bind), DENY(listen),
         DENY(execve), DENY(execveat), DENY(clone), DENY(clone3),
 #ifdef SYS_fork
@@ -81,7 +69,9 @@ static int seccomp_install_phase(int post_accept)
         DENY(setgroups), DENY(capset), DENY(sendmsg), DENY(sendmmsg), DENY(recvmsg), DENY(recvmmsg),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
-    return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
+    if (post_accept) return base_seccomp_install(accepted, sizeof accepted / sizeof *accepted);
+    const struct base_sandbox_limits lim = { .as = 256ul << 20, .nofile = 8 };
+    return base_sandbox_harden(&lim, listening, sizeof listening / sizeof *listening);
 }
 
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
@@ -105,7 +95,7 @@ static void probes(void)
     if (s >= 0) close(s);
     if (ns >= 0) close(ns);
     if (file >= 0) close(file);
-    status_send(line);
+    (void)!send(PUMP_STATUS, line, strlen(line), MSG_NOSIGNAL);
 }
 #endif
 
@@ -168,28 +158,17 @@ void pump_main(struct pump_args *a)
         fail("TLS setup failed");
     }
     OPENSSL_cleanse(warm, sizeof warm);
-    {
-        struct rlimit memory = { 256ul << 20, 256ul << 20 }, files = { 8, 8 }, lim_none = { 0, 0 };
-        if (base_sandbox_drop(a->uid, a->gid, a->parent) < 0 ||
-            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 ||
-            prctl(PR_SET_DUMPABLE, 0) < 0 || setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
-            setrlimit(RLIMIT_CORE, &lim_none) < 0 || setrlimit(RLIMIT_NPROC, &lim_none) < 0 ||
-            setrlimit(RLIMIT_FSIZE, &lim_none) < 0 || setrlimit(RLIMIT_MEMLOCK, &lim_none) < 0 ||
-            base_landlock_deny_all() < 0 || seccomp_install_phase(0) < 0)
-            fail("sandbox unavailable");
-    }
+    if (base_sandbox_drop(a->uid, a->gid, a->parent) < 0 || seccomp_install_phase(0) < 0)
+        fail("sandbox unavailable");
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
     probes();
 #endif
-    status_send("listening");
+    (void)!send(PUMP_STATUS, "listening", sizeof "listening" - 1, MSG_NOSIGNAL);
 
     for (;;) {
         long long left = a->deadline_ms - base_monotonic_ms();
         struct pollfd p = { listener, POLLIN, 0 };
-        if (left <= 0) {
-            status_send("timeout");
-            _exit(0);
-        }
+        if (left <= 0) goto timeout;
         int n = poll(&p, 1, left > 60000 ? 60000 : (int)left);
         if (n < 0 && errno != EINTR) fail("poll");
         if (n <= 0) continue;
@@ -200,10 +179,7 @@ void pump_main(struct pump_args *a)
     close(listener);
     if (seccomp_install_phase(1) < 0) fail("sandbox unavailable");
     if (peer.sin6_family != AF_INET6 || !IN6_IS_ADDR_LINKLOCAL(&peer.sin6_addr) ||
-        peer.sin6_scope_id != (uint32_t)a->ifindex) {
-        status_send("handshake-failed");
-        _exit(0);
-    }
+        peer.sin6_scope_id != (uint32_t)a->ifindex) goto handshake_failed;
     (void)setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     /* Abortive close: when this process dies (killed with the broker) the
      * connection is reset and freed at once, so no orphaned TCP socket
@@ -216,18 +192,24 @@ void pump_main(struct pump_args *a)
     OPENSSL_cleanse(&a->key, sizeof a->key);
     if (handshake < 0) {
         drain_peer_close(tcp);
-        status_send(base_monotonic_ms() >= a->deadline_ms ? "timeout" : "handshake-failed");
-        _exit(0);
+        if (base_monotonic_ms() >= a->deadline_ms) goto timeout;
+        goto handshake_failed;
     }
-    status_send("paired");
+    (void)!send(PUMP_STATUS, "paired", sizeof "paired" - 1, MSG_NOSIGNAL);
     /* The broker shuts its end of the status socket down to stop the pump. */
     char detail[128] = "", closed_msg[192];
     int pumped = extdisplay_broker_pump(ssl, tcp, PUMP_PLAIN, PUMP_STATUS, detail, sizeof detail);
     /* close_notify is queued: FIN after it, then up to 250 ms for the peer
      * to close too, so the reset of the abortive close cannot overtake it. */
     drain_peer_close(tcp);
-    if (detail[0]) snprintf(closed_msg, sizeof closed_msg, "closed %s", detail);
-    else snprintf(closed_msg, sizeof closed_msg, "%s", pumped == 0 ? "closed" : "closed error");
-    status_send(closed_msg);
+    const char *why = detail[0] ? detail : pumped == 0 ? "" : "error";
+    snprintf(closed_msg, sizeof closed_msg, "closed%s%s", *why ? " " : "", why);
+    (void)!send(PUMP_STATUS, closed_msg, strlen(closed_msg), MSG_NOSIGNAL);
+    _exit(0);
+timeout:
+    (void)!send(PUMP_STATUS, "timeout", sizeof "timeout" - 1, MSG_NOSIGNAL);
+    _exit(0);
+handshake_failed:
+    (void)!send(PUMP_STATUS, "handshake-failed", sizeof "handshake-failed" - 1, MSG_NOSIGNAL);
     _exit(0);
 }

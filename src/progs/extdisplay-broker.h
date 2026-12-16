@@ -68,8 +68,6 @@
 #endif
 #define HWADDR_MAX 32
 
-void broker_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
-
 /* extdisplay-broker-net.c */
 struct link_info {
     int ifindex;
@@ -83,9 +81,8 @@ struct link_info {
 };
 
 int nl_open(unsigned groups);
-int nl_link_get(int nl, int ifindex, struct link_info *info);
-/* Every link; at most max entries. Returns the count or -1. */
-int nl_link_list(int nl, struct link_info *links, int max);
+/* One interface or, for ifindex 0, a dump. Returns the count or -1. */
+int nl_links(int nl, int ifindex, struct link_info *links, int max);
 /* Into the namespace of netns_fd; pattern (with %d) only when the name is
  * taken there. Returns 0 or -errno. */
 int nl_link_move(int nl, int ifindex, int netns_fd, const char *pattern);
@@ -97,16 +94,10 @@ int nl_link_set(int nl, int ifindex, int up);
 int nl_linklocal(int nl, int ifindex, struct in6_addr *address, int *other);
 /* 1: a default route (IPv4 or IPv6) exists, 0: none, -1: error. */
 int nl_default_route(int nl);
-/* Reads RTM_NEWLINK/RTM_DELLINK events from a socket bound to RTMGRP_LINK:
- * 1 when ifindex lost its carrier or vanished, 0 otherwise, -1 on overrun
- * (the caller re-reads the link). */
-int nl_carrier_event(int nl, int ifindex);
-/* Drains link and IPv6-address events. Returns 1 when the selected link
- * changed, 0 when unrelated events were received, -1 on an overrun/error. */
-int nl_prepare_event(int nl, int ifindex);
-/* Drains a home-namespace link monitor. Returns 1 when a link event arrived,
- * 0 when there was nothing, and -1 when the kernel reported an overrun. */
-int nl_link_event(int nl);
+/* Separate monitor socket: 1 matching event, 0 none, -1 recheck the snapshot.
+ * ifindex 0 watches link events on all interfaces. */
+enum { NL_EV_LINK = 1, NL_EV_ADDRESS = 2, NL_EV_CARRIER_LOST = 4 };
+int nl_drain_events(int nl, int ifindex, unsigned mask);
 
 /* The identity that names a device whatever its name or namespace: its
  * permanent hardware address (or the current one when it has none) and the
@@ -119,7 +110,6 @@ int sysfs_driver(const char *name, char *driver, size_t size);
 int sysfs_carrier(const char *name);
 int sysfs_ifindex(const char *name);
 int identity_of(int nl, const char *name, int ifindex, struct identity *id);
-int identity_equal(const struct identity *a, const struct identity *b);
 int valid_ifname(const char *name);
 int format_hwaddr(const struct link_info *info, char *out, size_t size);
 

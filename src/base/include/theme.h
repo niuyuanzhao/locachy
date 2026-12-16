@@ -25,6 +25,8 @@ struct theme_palette {
     uint32_t ansi[16];
 };
 
+/* Mix two sRGB colors; amount255 is clamped to 0 (a) through 255 (b). */
+uint32_t theme_mix(uint32_t a, uint32_t b, int amount255);
 int theme_parse_accent(const char *value, uint32_t *rgb); /* 0 valid RGB, -1 invalid */
 void theme_resolve(const struct theme_config *config, struct theme_palette *palette);
 const struct theme_palette *theme_get(void);

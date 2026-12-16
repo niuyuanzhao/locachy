@@ -17,16 +17,7 @@ LEGACY_AUDIO = {"pipewire", "pipewire-alsa", "pipewire-pulse", "wireplumber", "w
 MARKER = "/var/lib/locachy/migrations/audio-sof-firmware"
 
 
-def config():
-    """locachy_config: the shared locked manifest editor."""
-    import locachy_config
-    return locachy_config
-
-
-def record(marker):
-    marker.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    config().atomic_write_bytes(os.path.abspath(marker),
-                                b"sof-firmware declared for the optional audio module\n", 0o644)
+import locachy_config as cfg  # noqa: E402
 
 
 def migrate(path, marker=MARKER):
@@ -35,26 +26,20 @@ def migrate(path, marker=MARKER):
         return False
     if path.is_symlink() or not stat.S_ISREG(path.stat().st_mode):
         raise ValueError("audio package manifest must be a regular file")
-    outcome = {"declared": False, "already": False}
+    found = False
 
     def complete(text):
-        if text is None:
-            return None
-        leaves = set(config().manifest_names(text))
-        if "sof-firmware" in leaves:
-            outcome["already"] = True
-            return None
-        if not LEGACY_AUDIO <= leaves:
-            return None
-        if text and not text.endswith("\n"):
-            text += "\n"
-        outcome["declared"] = True
-        return text + "\n# Optional audio firmware\nsof-firmware\n"
+        nonlocal found
+        leaves = set(cfg.manifest_names(text))
+        found = "sof-firmware" in leaves or LEGACY_AUDIO <= leaves
+        if found and "sof-firmware" not in leaves:
+            return text + ("\n" if not text.endswith("\n") else "") + "\n# Optional audio firmware\nsof-firmware\n"
+        return None
 
-    config().update_package_manifest(path.absolute(), transform=complete)
-    if outcome["declared"] or outcome["already"]:
-        record(marker)
-    return outcome["declared"]
+    changed = cfg.update_package_manifest(path, transform=complete)
+    if found:
+        cfg.atomic_write_bytes(marker, b"sof-firmware declared for the optional audio module\n", 0o644)
+    return changed
 
 
 def main():

@@ -12,10 +12,19 @@ static const char *fixture_touchpad_circular;
 static const char *fixture_middle_button_scroll;
 static int fixture_rc_read_fields(struct conf_field *fields, size_t count);
 #define rc_read_fields fixture_rc_read_fields
+/* Compile the real renderer against the settings fixture while keeping the
+ * other renderer symbols in the linked base library independent. */
+#define labwc_render_from_rc fixture_labwc_render_from_rc
+#define labwc_render fixture_labwc_render
+#define rc_idle_policy_read fixture_rc_idle_policy_read
+#include "../base/labwc-config.c"
+#undef rc_idle_policy_read
+#undef labwc_render
+#undef rc_read_fields
 #define main seat_main
 #include "../progs/seat.c"
 #undef main
-#undef rc_read_fields
+#undef labwc_render_from_rc
 
 static int fixture_rc_read_fields(struct conf_field *fields, size_t count)
 {

@@ -14,10 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -41,19 +39,13 @@ static AvahiSimplePoll *loop;
 static AvahiSEntryGroup *group;
 static int interface_index, failed, established, sandboxed, stopping;
 static char service_name[40], host_name[48], code_txt[48], hostid_txt[48];
-static int has_code, has_hostid, paired_only;
+static int paired_only;
 static AvahiAddress endpoint;
 
 static void quiet_log(AvahiLogLevel level, const char *text)
 {
     (void)level;
     (void)text; /* No untrusted network names or machine identity in logs. */
-}
-
-static void stop_error(void)
-{
-    failed = 1;
-    if (loop) avahi_simple_poll_quit(loop);
 }
 
 static void group_event(AvahiServer *s, AvahiSEntryGroup *g, AvahiEntryGroupState state, void *userdata)
@@ -63,35 +55,27 @@ static void group_event(AvahiServer *s, AvahiSEntryGroup *g, AvahiEntryGroupStat
     (void)userdata;
     if (state == AVAHI_ENTRY_GROUP_ESTABLISHED) {
         established = 1;
-        if (sandboxed && send(STATUS, "ready", 5, MSG_NOSIGNAL) != 5) stop_error();
-    } else if (state == AVAHI_ENTRY_GROUP_COLLISION || state == AVAHI_ENTRY_GROUP_FAILURE) stop_error();
+        failed |= sandboxed && send(STATUS, "ready", 5, MSG_NOSIGNAL) != 5;
+    } else failed |= state == AVAHI_ENTRY_GROUP_COLLISION || state == AVAHI_ENTRY_GROUP_FAILURE;
 }
 
 static void server_event(AvahiServer *s, AvahiServerState state, void *userdata)
 {
     (void)userdata;
-    if (state == AVAHI_SERVER_FAILURE || state == AVAHI_SERVER_COLLISION) {
-        stop_error();
-    } else if (state == AVAHI_SERVER_RUNNING && !group) {
-        AvahiStringList *txt = NULL;
-        txt = avahi_string_list_add(txt, "pv=3");
-        txt = avahi_string_list_add(txt, "extended=1");
-        txt = avahi_string_list_add(txt, "pair=psk128");
-        if (has_code) txt = avahi_string_list_add(txt, code_txt);
-        if (has_hostid) txt = avahi_string_list_add(txt, hostid_txt);
-        if (paired_only) txt = avahi_string_list_add(txt, "paired=1");
-        group = avahi_s_entry_group_new(s, group_event, NULL);
-        if (!group || !txt || avahi_server_add_address(s, group, interface_index, AVAHI_PROTO_INET6, 0,
-                                               host_name, &endpoint) < 0 ||
-            avahi_server_add_service_strlst(s, group, interface_index, AVAHI_PROTO_INET6, 0,
-                                            service_name, SERVICE, "local", host_name, EXTDISPLAY_BROKER_PORT, txt) < 0 ||
-            avahi_s_entry_group_commit(group) < 0) {
-            avahi_string_list_free(txt);
-            stop_error();
-            return;
-        }
-        avahi_string_list_free(txt);
-    }
+    failed |= state == AVAHI_SERVER_FAILURE || state == AVAHI_SERVER_COLLISION;
+    if (failed || state != AVAHI_SERVER_RUNNING || group) return;
+    const char *const entries[] = { "pv=3", "extended=1", "pair=psk128", code_txt, hostid_txt,
+                                    paired_only ? "paired=1" : "" };
+    AvahiStringList *txt = NULL;
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; i++)
+        if (entries[i][0]) txt = avahi_string_list_add(txt, entries[i]);
+    group = avahi_s_entry_group_new(s, group_event, NULL);
+    if (!group || !txt ||
+        avahi_server_add_address(s, group, interface_index, AVAHI_PROTO_INET6, 0, host_name, &endpoint) < 0 ||
+        avahi_server_add_service_strlst(s, group, interface_index, AVAHI_PROTO_INET6, 0,
+                                        service_name, SERVICE, "local", host_name, EXTDISPLAY_BROKER_PORT, txt) < 0 ||
+        avahi_s_entry_group_commit(group) < 0) failed = 1;
+    avahi_string_list_free(txt);
 }
 
 static void owner_event(AvahiWatch *watch, int fd, AvahiWatchEvent events, void *userdata)
@@ -111,14 +95,6 @@ static void goodbye_done(AvahiTimeout *timeout, void *userdata)
     avahi_simple_poll_quit(loop);
 }
 
-static long number(const char *text)
-{
-    char *end;
-    errno = 0;
-    long value = strtol(text, &end, 10);
-    return !errno && *text && !*end && value > 0 && value <= INT_MAX ? value : -1;
-}
-
 int main(int argc, char **argv)
 {
     struct in6_addr ip;
@@ -133,7 +109,6 @@ int main(int argc, char **argv)
             if (hid_len < 16 || hid_len > EXTDISPLAY_BROKER_HOST_ID_MAX - 1 || strspn(hid, "0123456789abcdef") != hid_len)
                 return 78;
             snprintf(hostid_txt, sizeof hostid_txt, "hostid=%s", hid);
-            has_hostid = 1;
             arg_idx += 2;
         } else if (!strcmp(argv[arg_idx], "--paired-only")) {
             paired_only = 1;
@@ -142,24 +117,28 @@ int main(int argc, char **argv)
             break;
         }
     }
-    if (argc - arg_idx != 6 || strcmp(argv[arg_idx], "--status-fd") || strcmp(argv[arg_idx + 1], "3") ||
-        (interface_index = (int)number(argv[arg_idx + 2])) <= 0 || strlen(argv[arg_idx + 3]) >= IFNAMSIZ ||
-        if_nametoindex(argv[arg_idx + 3]) != (unsigned)interface_index ||
-        inet_pton(AF_INET6, argv[arg_idx + 4], &ip) != 1 || !IN6_IS_ADDR_LINKLOCAL(&ip) ||
-        number(argv[arg_idx + 5]) != getppid() || geteuid() != 0 ||
-        !base_socket_is(STATUS, AF_UNIX, SOCK_SEQPACKET) ||
-        base_sandbox_nobody(&uid, &gid) < 0) return 78;
+    if (argc - arg_idx != 6 || strcmp(argv[arg_idx], "--status-fd") || strcmp(argv[arg_idx + 1], "3")) return 78;
     const char *ifname = argv[arg_idx + 3];
     pid_t parent = getppid();
+    char *end;
+    errno = 0;
+    long idx = strtol(argv[arg_idx + 2], &end, 10);
+    if (errno || *end || idx <= 0 || idx > INT_MAX || strlen(ifname) >= IFNAMSIZ || if_nametoindex(ifname) != (unsigned)idx)
+        return 78;
+    interface_index = (int)idx;
+    errno = 0;
+    long owner = strtol(argv[arg_idx + 5], &end, 10);
+    if (errno || *end || owner <= 0 || owner != parent || geteuid() != 0 ||
+        inet_pton(AF_INET6, argv[arg_idx + 4], &ip) != 1 || !IN6_IS_ADDR_LINKLOCAL(&ip) ||
+        !base_socket_is(STATUS, AF_UNIX, SOCK_SEQPACKET) || base_sandbox_nobody(&uid, &gid) < 0) return 78;
     char code[40];
     ssize_t code_len;
     if (syscall(SYS_close_range, 4, ~0U, 0) < 0 ||
-        (code_len = recv(STATUS, code, sizeof code - 1, MSG_TRUNC)) <= 0 ||
-        getrandom(token, sizeof token, 0) != sizeof token) return 78;
+        (code_len = recv(STATUS, code, sizeof code - 1, MSG_TRUNC)) <= 0 || code_len >= (ssize_t)sizeof code ||
+        getrandom(token, sizeof token, 0) != (ssize_t)sizeof token) return 78;
     code[code_len] = 0;
-    if (paired_only && !strcmp(code, "PAIRED-ONLY")) {
-        has_code = 0;
-    } else if ((size_t)code_len == EXTDISPLAY_BROKER_CODE_TEXT - 1) {
+    if (!(paired_only && code_len == (ssize_t)(sizeof "PAIRED-ONLY" - 1) && !strcmp(code, "PAIRED-ONLY"))) {
+        if (code_len != EXTDISPLAY_BROKER_CODE_TEXT - 1) return 78;
         for (size_t i = 0; i < (size_t)code_len; i++) {
             char c = code[i];
             if (i % (EXTDISPLAY_BROKER_CODE_GROUP + 1) == EXTDISPLAY_BROKER_CODE_GROUP
@@ -168,9 +147,6 @@ int main(int argc, char **argv)
                 return 78;
         }
         snprintf(code_txt, sizeof code_txt, "code=%s", code);
-        has_code = 1;
-    } else {
-        return 78;
     }
     explicit_bzero(code, sizeof code);
     snprintf(service_name, sizeof service_name, "LOCachy-%02x%02x%02x%02x%02x%02x%02x%02x",
@@ -185,8 +161,8 @@ int main(int argc, char **argv)
     loop = avahi_simple_poll_new();
     if (!loop) return 78;
     const AvahiPoll *api = avahi_simple_poll_get(loop);
-    AvahiWatch *owner = api->watch_new(api, STATUS, AVAHI_WATCH_IN | AVAHI_WATCH_HUP | AVAHI_WATCH_ERR,
-                                      owner_event, NULL);
+    AvahiWatch *watch = api->watch_new(api, STATUS, AVAHI_WATCH_IN | AVAHI_WATCH_HUP | AVAHI_WATCH_ERR,
+                                       owner_event, NULL);
     AvahiServerConfig config;
     avahi_server_config_init(&config);
     avahi_free(config.host_name);
@@ -203,17 +179,12 @@ int main(int argc, char **argv)
     endpoint.proto = AVAHI_PROTO_INET6;
     memcpy(&endpoint.data.ipv6, &ip, sizeof ip);
     int error;
-    AvahiServer *server = owner && config.host_name && config.allow_interfaces
+    AvahiServer *server = watch && config.host_name && config.allow_interfaces
         ? avahi_server_new(api, &config, server_event, NULL, &error) : NULL;
     avahi_server_config_free(&config);
     if (!server || failed) return 78;
     {
-        struct rlimit memory = { 128ul << 20, 128ul << 20 }, files = { 64, 64 }, zero = { 0, 0 };
-        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || prctl(PR_SET_DUMPABLE, 0) < 0 ||
-            setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
-            setrlimit(RLIMIT_CORE, &zero) < 0 || setrlimit(RLIMIT_NPROC, &zero) < 0 ||
-            setrlimit(RLIMIT_FSIZE, &zero) < 0 || setrlimit(RLIMIT_MEMLOCK, &zero) < 0 ||
-            base_landlock_deny_all() < 0) return 78;
+        const struct base_sandbox_limits lim = { .as = 128ul << 20, .nofile = 64 };
 #define ALLOW(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
                     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
         struct sock_filter filter[] = {
@@ -237,12 +208,12 @@ int main(int argc, char **argv)
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
         };
 #undef ALLOW
-        if (base_seccomp_install(filter, sizeof filter / sizeof filter[0]) < 0) return 78;
+        if (base_sandbox_harden(&lim, filter, sizeof filter / sizeof *filter) < 0) return 78;
     }
     sandboxed = 1;
     if (established && send(STATUS, "ready", 5, MSG_NOSIGNAL) != 5) failed = 1;
-    while (!failed && !stopping) if (avahi_simple_poll_iterate(loop, -1) < 0) failed = 1;
-    api->watch_free(owner);
+    while (!failed && !stopping) failed = avahi_simple_poll_iterate(loop, -1) < 0 || failed;
+    api->watch_free(watch);
     if (group) {
         avahi_s_entry_group_free(group);
         /* Cleanup can queue more than one immediate timer before the goodbye.

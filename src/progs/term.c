@@ -28,6 +28,7 @@
 #include "base.h"
 #include "ime.h"
 #include "clipboard.h"
+#include "file-io.h"
 
 /* The high byte distinguishes default/indexed colors from literal RGB.
  * Store these in the grid and history; only resolve them when drawing. */
@@ -121,10 +122,12 @@ static char toast_msg[64];
 static double toast_expire;
 static int toast_col, toast_row, toast_w;
 
-static void dirty_grid_row(int r)
+static void dirty_row_range(int r0, int r1)
 {
-    int vis = r + view;
-    if (vis >= 0 && vis < rows) dirty[vis] = 1;
+    if (r0 > r1) { int tmp = r0; r0 = r1; r1 = tmp; }
+    r0 = base_clamp(r0, 0, rows);
+    r1 = base_clamp(r1 + 1, 0, rows);
+    if (r1 > r0) memset(dirty + r0, 1, (size_t)(r1 - r0));
 }
 
 static void clear_span(int r, int c0, int c1)
@@ -134,7 +137,7 @@ static void clear_span(int r, int c0, int c1)
     c0 = base_clamp(c0, 0, cols);
     c1 = base_clamp(c1, 0, cols);
     for (int c = c0; c < c1; c++) grid[r * cols + c] = b;
-    dirty_grid_row(r);
+    dirty_row_range(r + view, r + view);
     selection.active = selection.dragging = 0;
     if (soft) soft[r] = 0;
 }
@@ -177,7 +180,7 @@ static void scroll_rows(int r0, int r1, int n, int up)
     if (keep > 0) memmove(&grid[to * cols], &grid[from * cols], sizeof *grid * (size_t)(keep * cols));
     for (int r = up ? r1 + 1 - n : r0; r < (up ? r1 + 1 : r0 + n); r++) clear_span(r, 0, cols);
     if (view_shifted || (view > 0 && r1 < rows - 1)) memset(dirty, 1, (size_t)rows);
-    else for (int r = r0; r <= r1; r++) dirty_grid_row(r);
+    else dirty_row_range(r0 + view, r1 + view);
 }
 
 static void newline(void)
@@ -198,7 +201,7 @@ static void put_cp(uint32_t cp)
     }
     uint32_t fg = rev ? cur_bg : cur_fg, bg = rev ? cur_fg : cur_bg;
     grid[cy * cols + cx] = (struct cell){ cp, fg, bg };
-    dirty_grid_row(cy);
+    dirty_row_range(cy + view, cy + view);
     if (wide && cx < cols - 1) grid[cy * cols + ++cx] = (struct cell){ 0, fg, bg }; /* wide placeholder */
     if (cx < cols - 1) cx++;
     else if (autowrap) wrap = 1;
@@ -233,19 +236,6 @@ static void reset_term(void)
     cur_fg = DEF_FG;
     cur_bg = DEF_BG;
     for (int r = 0; r < rows; r++) clear_span(r, 0, cols);
-}
-
-static void cursor_save_restore(int save, int attrs)
-{
-    if (save) {
-        saved_cx = cx; saved_cy = cy;
-        if (attrs) { saved_fg = cur_fg; saved_bg = cur_bg; saved_bold = bold; saved_rev = rev; }
-    } else {
-        cx = base_clamp(saved_cx, 0, cols - 1);
-        cy = base_clamp(saved_cy, 0, rows - 1);
-        wrap = 0;
-        if (attrs) { cur_fg = saved_fg; cur_bg = saved_bg; bold = saved_bold; rev = saved_rev; }
-    }
 }
 
 static void feed(uint8_t b)
@@ -286,7 +276,7 @@ static void feed(uint8_t b)
             if (cy == top) scroll_rows(top, bot, 1, 0);
             else if (cy > 0) cy--;
             break;
-        case '7': case '8': cursor_save_restore(b == '7', 1); break;
+        case '7': case '8': goto cursor_state;
         case 'c': reset_term(); break;
         }
         return;
@@ -366,7 +356,7 @@ static void feed(uint8_t b)
                 bot = base_clamp((p1 > 0 ? p1 : rows) - 1, top, rows - 1);
                 cx = cy = 0;
                 break;
-            case 's': case 'u': cursor_save_restore(b == 's', 0); break;
+            case 's': case 'u': goto cursor_state;
             case 'm':
                 if (nparam == 0) param[nparam++] = 0;
                 for (int i = 0; i < nparam; i++) {
@@ -420,6 +410,18 @@ static void feed(uint8_t b)
     if (more == 0) put_cp(b);
     else if (more > 0) { utf_seq[0] = b; utf_len = 1; utf_need = more; }
     else put_cp('?');
+    return;
+
+cursor_state:
+    if (b == '7' || b == 's') {
+        saved_cx = cx; saved_cy = cy;
+        if (b == '7') { saved_fg = cur_fg; saved_bg = cur_bg; saved_bold = bold; saved_rev = rev; }
+    } else {
+        cx = base_clamp(saved_cx, 0, cols - 1);
+        cy = base_clamp(saved_cy, 0, rows - 1);
+        wrap = 0;
+        if (b == '8') { cur_fg = saved_fg; cur_bg = saved_bg; bold = saved_bold; rev = saved_rev; }
+    }
 }
 
 /* An empty cell (a wide character's placeholder) is no bytes. */
@@ -441,10 +443,7 @@ static void show_toast(const char *msg)
 static const struct cell *shown_row(int r)
 {
     int line = hist_len - view + r;
-    if (view > 0 && line < hist_len) {
-        return &history[(size_t)((hist_head + line) % HISTORY) * hist_cols];
-    }
-    return &grid[(r - (view > 0 ? view : 0)) * cols];
+    return r < view ? history + (size_t)((hist_head + line) % HISTORY) * hist_cols : grid + (r - view) * cols;
 }
 
 static void scroll_view(int lines)
@@ -463,12 +462,6 @@ static struct paint_snapshot {
 } painted = { .y = -1, .mouse = -1 };
 
 static int sel_drawn, sel_drawn_a, sel_drawn_b;
-
-static void dirty_row_range(int r0, int r1)
-{
-    if (r0 > r1) { int tmp = r0; r0 = r1; r1 = tmp; }
-    for (int r = base_clamp(r0, 0, rows); r <= base_clamp(r1, -1, rows - 1); r++) dirty[r] = 1;
-}
 
 static void paint(int redraw)
 {
@@ -491,23 +484,23 @@ static void paint(int redraw)
         if (n) dirty_row_range(rows - n, rows - 1);
     }
     if (now.toast != painted.toast || (now.toast && now.toast_row != painted.toast_row)) {
-        if (painted.toast && painted.toast_row < rows) dirty[painted.toast_row] = 1;
-        if (now.toast && now.toast_row < rows) dirty[now.toast_row] = 1;
+        if (painted.toast && (unsigned)painted.toast_row < (unsigned)rows) dirty[painted.toast_row] = 1;
+        if (now.toast && (unsigned)now.toast_row < (unsigned)rows) dirty[now.toast_row] = 1;
     }
-    if (!redraw && now.mouse == painted.mouse && now.mode == painted.mode && !memchr(dirty, 1, (size_t)rows)) return;
-    screen_bar("term", ime_mode_label());
-    char buf[1024];
     if (sel_drawn && !selection.active) {
         dirty_row_range(sel_drawn_a / cols, sel_drawn_b / cols);
         sel_drawn = 0;
     }
+    if (!redraw && now.mouse == painted.mouse && now.mode == painted.mode && !memchr(dirty, 1, (size_t)rows)) return;
+    screen_bar("term", ime_mode_label());
+    char buf[1024];
     /* A program that follows the mouse gets the arrow; text, the beam. */
     if (now.mouse != painted.mouse) screen_cursor(now.mouse ? CURSOR_ARROW : CURSOR_TEXT);
     for (int r = 0; r < rows; r++) {
         if (!dirty[r]) continue;
         dirty[r] = 0;
         const struct cell *line = shown_row(r);
-        int c = 0, n = view > 0 && hist_len - view + r < hist_len ? (hist_cols < cols ? hist_cols : cols) : cols;
+        int c = 0, n = r < view ? base_clamp(hist_cols, 0, cols) : cols;
         if (n < cols) screen_fill(n, r + 1, cols - n, 1, terminal_rgb(DEF_BG));
         while (c < n) {
             struct cell first = line[c];
@@ -527,7 +520,7 @@ static void paint(int redraw)
         int b = selection.anchor > selection.end ? selection.anchor : selection.end;
         uint32_t fg = theme_rgb(THEME_FG, 0xFFFFFF), bg = theme_rgb(THEME_SELECTION, 0x305878);
         for (int i = a; i <= b; i++) {
-            int r = i / cols, n = view > 0 && hist_len - view + r < hist_len ? (hist_cols < cols ? hist_cols : cols) : cols;
+            int r = i / cols, n = r < view ? base_clamp(hist_cols, 0, cols) : cols;
             if (i % cols >= n) continue;
             struct cell cell = shown_row(r)[i % cols];
             if (!cell.ch) continue;
@@ -570,9 +563,9 @@ static char *selection_text(size_t *size)
     if (!text) return NULL;
     for (int r = a / cols; r <= b / cols; r++) {
         const struct cell *line = shown_row(r);
-        int in_hist = view > 0 && hist_len - view + r < hist_len;
-        int n = in_hist ? (hist_cols < cols ? hist_cols : cols) : cols;
-        int is_soft = in_hist ? history_soft[(hist_head + hist_len - view + r) % HISTORY] : soft[r - (view > 0 ? view : 0)];
+        int in_hist = r < view;
+        int n = in_hist ? base_clamp(hist_cols, 0, cols) : cols;
+        int is_soft = in_hist ? history_soft[(hist_head + hist_len - view + r) % HISTORY] : soft[r - view];
         int first = r == a / cols ? a % cols : 0;
         int last = r == b / cols ? b % cols : cols - 1;
         if (last >= n) last = n - 1;
@@ -585,49 +578,42 @@ static char *selection_text(size_t *size)
     return text;
 }
 
-static void copy_selection(int primary)
-{
-    size_t size;
-    char *text = selection_text(&size);
-    if (!text || !size) { free(text); if (!primary) show_toast(_("No selection")); return; }
-    int status = clipboard_set(primary, text, size);
-    free(text);
-    if (!primary || status != CLIPBOARD_OK) show_toast(status == CLIPBOARD_OK ? _("Copied") : _(clipboard_error(status)));
-}
-
 static int queue_paste(const char *text, size_t size)
 {
     size_t pending = output.size - output.offset;
     if (pending > OUTPUT_LIMIT - 12 || size > OUTPUT_LIMIT - pending - 12) return -1;
-    char *clean = malloc(size + 1);
-    if (!clean) return -1;
-    size_t n = 0;
+    char *packet = malloc(size + 12);
+    if (!packet) return -1;
+    size_t n = bracketed_paste ? 6 : 0;
+    if (n) memcpy(packet, "\033[200~", n);
     for (size_t i = 0; i < size; i++) {
         unsigned char c = (unsigned char)text[i];
         if (c == 0xc2 && i + 1 < size && (unsigned char)text[i + 1] >= 0x80 &&
             (unsigned char)text[i + 1] <= 0x9f) { i++; continue; }
         if (c == '\r') {
-            clean[n++] = bracketed_paste ? '\n' : '\r';
+            packet[n++] = bracketed_paste ? '\n' : '\r';
             if (i + 1 < size && text[i + 1] == '\n') i++;
-        } else if (c == '\n') clean[n++] = bracketed_paste ? '\n' : '\r';
-        else if (c == '\t' || (c >= 0x20 && c != 0x7f)) clean[n++] = (char)c;
+        } else if (c == '\n') packet[n++] = bracketed_paste ? '\n' : '\r';
+        else if (c == '\t' || (c >= 0x20 && c != 0x7f)) packet[n++] = (char)c;
     }
-    size_t total = n + (bracketed_paste ? 12 : 0);
-    char *packet = malloc(total ? total : 1);
-    if (!packet) { free(clean); return -1; }
-    if (bracketed_paste) {
-        memcpy(packet, "\033[200~", 6);
-        memcpy(packet + 6, clean, n);
-        memcpy(packet + 6 + n, "\033[201~", 6);
-    } else if (n) memcpy(packet, clean, n);
-    int ok = queue_output(packet, total);
+    if (bracketed_paste) { memcpy(packet + n, "\033[201~", 6); n += 6; }
+    int ok = queue_output(packet, n);
     free(packet);
-    free(clean);
     return ok;
 }
 
-static void paste_clipboard(int primary)
+static void selection_clipboard(int primary, int paste)
 {
+    if (!paste) {
+        size_t size;
+        char *text = selection_text(&size);
+        if (!text || !size) { free(text); if (!primary) show_toast(_("No selection")); return; }
+        int status = clipboard_set(primary, text, size);
+        free(text);
+        if (!primary || status != CLIPBOARD_OK)
+            show_toast(status == CLIPBOARD_OK ? _("Copied") : _(clipboard_error(status)));
+        return;
+    }
     int fd;
     size_t size;
     int status = clipboard_get(primary, &fd, &size);
@@ -648,19 +634,14 @@ static void paste_clipboard(int primary)
 }
 
 /* A word: letters, digits and these, or a run of anything else but spaces. */
-static int word_class(uint32_t cp)
-{
-    return cp == ' ' || cp == 0 ? 0 : (cp >= 0x80 || (cp >= '0' && cp <= '9') || ((cp | 0x20) >= 'a' &&
-           (cp | 0x20) <= 'z') || strchr("_-./~:@%+", (int)cp)) ? 1 : 2;
-}
-
 /* Returns 1 if local display/selection/scroll state changed, 0 otherwise. */
 static int pointer_input(const struct pointer_event *event)
 {
-    if (event->gesture || (event->hwheel && !event->wheel) ||
+    if (!event || cols <= 0 || rows <= 0 || event->gesture || (event->hwheel && !event->wheel) ||
         (!event->button && !event->buttons && !event->wheel && (event->x < 0 || event->y < 0))) return 0;
     int col = base_clamp(event->col, 0, cols - 1), row = base_clamp(event->row - 1, 0, rows - 1); /* row 0: the bar */
-    if (mouse_tracking && !(keys_modifiers() & KEYS_SHIFT)) {
+    int mods = keys_modifiers();
+    if (mouse_tracking && !(mods & KEYS_SHIFT)) {
         char sequence[64];
         int button = event->button == BTN_LEFT ? 0 : event->button == BTN_MIDDLE ? 1 : 2;
         if (event->wheel) button = event->wheel > 0 ? 64 : 65;
@@ -668,8 +649,8 @@ static int pointer_input(const struct pointer_event *event)
             if (mouse_tracking != 1003 && !(mouse_tracking == 1002 && event->buttons)) return 0;
             button = event->buttons & 1 ? 32 : event->buttons & 4 ? 33 : event->buttons & 2 ? 34 : 35;
         }
-        if (keys_modifiers() & KEYS_CTRL) button |= 16;
-        if (keys_modifiers() & KEYS_ALT) button |= 8;
+        if (mods & KEYS_CTRL) button |= 16;
+        if (mods & KEYS_ALT) button |= 8;
         for (int i = 0; i < (event->wheel ? abs(event->wheel) : 1); i++) {
             if (mouse_sgr) {
                 int n = snprintf(sequence, sizeof sequence, "\033[<%d;%d;%d%c", button, col + 1, row + 1,
@@ -695,17 +676,15 @@ static int pointer_input(const struct pointer_event *event)
     }
     if (event->wheel) {
         if (in_alt) { /* a full-screen program: the wheel is the arrow keys */
-            for (int i = 0; i < 3 * abs(event->wheel); i++) {
+            for (int i = 0; i < 3 * abs(event->wheel); i++)
                 queue_output(event->wheel > 0 ? "\033[A" : "\033[B", 3);
-            }
             return 0;
-        } else {
-            int prev_view = view;
-            scroll_view(3 * event->wheel);
-            return view != prev_view;
         }
+        int prev_view = view;
+        scroll_view(3 * event->wheel);
+        return view != prev_view;
     }
-    if (event->button == BTN_MIDDLE && event->pressed) { paste_clipboard(1); return toast_expire > 0; }
+    if (event->button == BTN_MIDDLE && event->pressed) { selection_clipboard(1, 1); return toast_expire > 0; }
     if (event->button == BTN_LEFT && event->pressed) {
         int was_active = selection.active;
         int old_a = selection.anchor < selection.end ? selection.anchor : selection.end;
@@ -714,20 +693,25 @@ static int pointer_input(const struct pointer_event *event)
         selection.dragging = 1;
         selection.anchor = selection.end = row * cols + col;
         const struct cell *line = shown_row(row);
-        int n = view > 0 && hist_len - view + row < hist_len ? (hist_cols < cols ? hist_cols : cols) : cols;
+        int n = row < view ? base_clamp(hist_cols, 0, cols) : cols;
         if (event->clicks == 2 && col < n) { /* a word, stepping over wide placeholders */
             if (col > 0 && !line[col].ch) col--;
-            int k = word_class(line[col].ch), a = col, b = col;
-            while (a > 0) {
-                int prev = a - 1;
-                if (prev > 0 && !line[prev].ch) prev--;
-                if (word_class(line[prev].ch) != k) break;
-                a = prev;
+            int bounds[2] = { col, col }, kind = -1;
+            for (int side = 0; side < 2; side++) {
+                int step = side ? 1 : -1;
+                for (int at = col; at >= 0 && at < n; at += step) {
+                    if (!side && at != col && at > 0 && !line[at].ch) at--;
+                    uint32_t cp = line[at].ch;
+                    int cls = cp == ' ' || !cp ? 0 :
+                              cp >= 0x80 || (cp >= '0' && cp <= '9') ||
+                              ((cp | 0x20) >= 'a' && (cp | 0x20) <= 'z') ||
+                              strchr("_-./~:@%+", (int)cp) ? 1 : 2;
+                    if (kind < 0) kind = cls;
+                    if (cls != kind && (!side || cp)) break;
+                    bounds[side] = at;
+                }
             }
-            for (int next = b + 1; next < n; next++) {
-                if (line[next].ch && word_class(line[next].ch) != k) break;
-                b = next;
-            }
+            int a = bounds[0], b = bounds[1];
             selection.anchor = row * cols + a;
             selection.end = row * cols + b;
             selection.active = 1;
@@ -737,35 +721,27 @@ static int pointer_input(const struct pointer_event *event)
             selection.active = 1;
         }
         if (event->clicks >= 2) selection.dragging = 0;
-        if (selection.active) copy_selection(1);
+        if (selection.active) selection_clipboard(1, 0);
         if (was_active) dirty_row_range(old_a / cols, old_b / cols);
         if (selection.active) dirty_row_range(selection.anchor / cols, selection.end / cols);
         return was_active || selection.active;
-    } else if (selection.dragging && (!event->button || event->button == BTN_LEFT)) {
-        int old_end = selection.end;
-        int was_active = selection.active;
-        int end = row * cols + col;
-        int changed = 0;
-        if (end != selection.end) {
-            selection.end = end;
-            if (end != selection.anchor) selection.active = 1;
-            dirty_row_range(old_end / cols, end / cols);
-            changed = 1;
-        }
-        if (event->button == BTN_LEFT && !event->pressed) {
-            selection.dragging = 0;
-            if (selection.active) copy_selection(1);
-            if (was_active || selection.active) {
-                dirty_row_range(selection.anchor / cols, selection.end / cols);
-                changed = 1;
-            }
-        } else if (!selection.active) {
-            return 0;
-        }
-        return changed;
-    } else {
-        return 0; /* a motion: the screen's cursor moved by itself */
     }
+    if (!selection.dragging || (event->button && event->button != BTN_LEFT)) return 0;
+    int end = row * cols + col, moved = end != selection.end;
+    if (moved) {
+        dirty_row_range(selection.end / cols, row);
+        selection.end = end;
+        selection.active |= end != selection.anchor;
+    }
+    if (event->button == BTN_LEFT) {
+        selection.dragging = 0;
+        if (selection.active) {
+            selection_clipboard(1, 0);
+            dirty_row_range(selection.anchor / cols, row);
+        }
+        return moved || selection.active;
+    }
+    return moved && selection.active;
 }
 
 /* What a key sends, as xterm sends it: a key that types nothing its CSI (or
@@ -818,6 +794,43 @@ static void send_key(int key)
     }
 }
 
+/* Leave the current terminal intact if a new grid cannot be allocated. */
+static int alloc_grids(int nc, int nr)
+{
+    struct cell *next[2] = { NULL, NULL }, **planes[] = { &grid, &alt_grid };
+    uint8_t *flags[3] = { NULL, NULL, NULL }, **lines[] = { &dirty, &soft, &alt_soft };
+    size_t cells = (size_t)nc * nr;
+    int shift = cy >= nr ? cy - nr + 1 : 0, keep = nc < cols ? nc : cols;
+    for (int i = 0; i < 2; i++) {
+        next[i] = calloc(cells, sizeof **next);
+        if (!next[i]) goto fail;
+        for (size_t j = 0; j < cells; j++) next[i][j] = (struct cell){ ' ', DEF_FG, DEF_BG };
+        for (int r = 0; r < nr && r + shift < rows; r++)
+            memcpy(next[i] + (size_t)r * nc, *planes[i] + (size_t)(r + shift) * cols,
+                   (size_t)keep * sizeof **next);
+    }
+    for (int i = 0; i < 3; i++) {
+        flags[i] = calloc((size_t)nr, 1);
+        if (!flags[i]) goto fail;
+        if (i && rows > shift) memcpy(flags[i], *lines[i] + shift, (size_t)base_clamp(rows - shift, 0, nr));
+    }
+    for (int i = 0; i < 2; i++) { free(*planes[i]); *planes[i] = next[i]; }
+    for (int i = 0; i < 3; i++) { free(*lines[i]); *lines[i] = flags[i]; }
+    if (nc != cols) view = 0;
+    else if (view > hist_len) view = hist_len;
+    cols = nc; rows = nr;
+    cy = base_clamp(cy - shift, 0, rows - 1); cx = base_clamp(cx, 0, cols - 1);
+    saved_cx = base_clamp(saved_cx, 0, cols - 1); saved_cy = base_clamp(saved_cy, 0, rows - 1);
+    alt_cx = base_clamp(alt_cx, 0, cols - 1); alt_cy = base_clamp(alt_cy, 0, rows - 1);
+    top = 0; bot = rows - 1; wrap = 0;
+    selection.active = selection.dragging = 0;
+    return 0;
+fail:
+    for (int i = 0; i < 2; i++) free(next[i]);
+    for (int i = 0; i < 3; i++) free(flags[i]);
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
     static char *default_argv[] = { "/bin/bash", "-l", NULL };
@@ -835,18 +848,9 @@ int main(int argc, char **argv)
         return 1;
     }
     keys_open();
-    cols = screen_cols();
-    rows = screen_rows() - 1;
-    if (cols <= 0 || rows <= 0) {
-        say("term: no screen");
-        return 1;
-    }
-    grid = calloc((size_t)(cols * rows), sizeof *grid);
-    alt_grid = calloc((size_t)(cols * rows), sizeof *alt_grid);
-    dirty = calloc((size_t)rows, 1);
-    soft = calloc((size_t)rows, 1);
-    alt_soft = calloc((size_t)rows, 1);
-    if (!grid || !alt_grid || !dirty || !soft || !alt_soft) return 1;
+    int nc = screen_cols(), nr = screen_rows() - 1;
+    if (nc <= 0 || nr <= 0) { say("term: no screen"); return 1; }
+    if (alloc_grids(nc, nr) < 0) { say("term: no memory for %dx%d", nc, nr); return 1; }
     reset_term();
 
     int pty;
@@ -907,39 +911,15 @@ int main(int argc, char **argv)
             return 0;
         }
         if (key == K_POINTER) {
-            if (pointer_input(pointer_last())) {
-                need_draw = 1;
-            }
+            need_draw = pointer_input(pointer_last());
         } else if (key == K_SHOWN || key == K_REPAINT) {
             if (key == K_SHOWN) {
                 say("term: shown %d (pid %d)", ++shown, (int)getpid());
                 int ncols = screen_cols(), nrows = screen_rows() - 1;
                 if ((ncols != cols || nrows != rows) && ncols > 0 && nrows > 0) {
-                    size_t cells = (size_t)ncols * (size_t)nrows;
-                    struct cell *ng = calloc(cells, sizeof *ng), *na = calloc(cells, sizeof *na);
-                    uint8_t *nd = calloc((size_t)nrows, 1), *ns = calloc((size_t)nrows, 1), *nas = calloc((size_t)nrows, 1);
-                    if (!ng || !na || !nd || !ns || !nas) {
-                        free(ng); free(na); free(nd); free(ns); free(nas);
+                    if (alloc_grids(ncols, nrows) < 0) {
                         say("term: no memory to resize to %dx%d", ncols, nrows);
                     } else {
-                        for (size_t i = 0; i < cells; i++) ng[i] = na[i] = (struct cell){ ' ', DEF_FG, DEF_BG };
-                        int shift = cy >= nrows ? cy - nrows + 1 : 0, keep = ncols < cols ? ncols : cols;
-                        for (int r = 0; r < nrows && r + shift < rows; r++) {
-                            memcpy(&ng[(size_t)r * ncols], &grid[(size_t)(r + shift) * cols], sizeof *ng * (size_t)keep);
-                            memcpy(&na[(size_t)r * ncols], &alt_grid[(size_t)(r + shift) * cols], sizeof *na * (size_t)keep);
-                            ns[r] = soft[r + shift]; nas[r] = alt_soft[r + shift];
-                        }
-                        int cols_changed = ncols != cols;
-                        free(grid); free(alt_grid); free(dirty); free(soft); free(alt_soft);
-                        grid = ng; alt_grid = na; dirty = nd; soft = ns; alt_soft = nas;
-                        cols = ncols; rows = nrows;
-                        cy = base_clamp(cy - shift, 0, rows - 1); cx = base_clamp(cx, 0, cols - 1);
-                        saved_cx = base_clamp(saved_cx, 0, cols - 1); saved_cy = base_clamp(saved_cy, 0, rows - 1);
-                        alt_cx = base_clamp(alt_cx, 0, cols - 1); alt_cy = base_clamp(alt_cy, 0, rows - 1);
-                        top = 0; bot = rows - 1; wrap = 0;
-                        if (cols_changed) view = 0;
-                        else if (view > hist_len) view = hist_len;
-                        selection.active = selection.dragging = 0;
                         ws = (struct winsize){ .ws_col = (unsigned short)cols, .ws_row = (unsigned short)rows };
                         ioctl(pty, TIOCSWINSZ, &ws);
                         say("term: resized to %dx%d", cols, rows);
@@ -948,37 +928,27 @@ int main(int argc, char **argv)
             }
             memset(dirty, 1, (size_t)rows);
             painted.mouse = -1;
-        } else if (ime_action(key, &ime_notice)) {
-            const char *commit = ime_get_commit(); /* English mode's word, as typed */
-            if (commit != NULL && commit[0] != '\0') {
-                queue_output(commit, strlen(commit));
-            }
-            if (ime_notice) {
-                show_toast(ime_notice);
-            }
-            say("term: ime mode %s", ime_mode_label());
-            need_draw = 1;
-        } else if (ime_mode() == IME_MODE_CN && ime_width_key(key, keys_modifiers())) {
-            const char *msg = ime_toggle_width(); /* Chinese mode's width */
-            if (msg) {
-                show_toast(msg);
+        } else {
+            int mods = keys_modifiers(), handled = ime_action(key, &ime_notice);
+            int commit = handled, send = 0;
+            if (handled) {
+                say("term: ime mode %s", ime_mode_label());
                 need_draw = 1;
+            } else if (ime_mode() == IME_MODE_CN && ime_width_key(key, mods)) {
+                ime_notice = ime_toggle_width();
+            } else if ((key == 3 || key == 22) && mods == (KEYS_CTRL | KEYS_SHIFT)) {
+                selection_clipboard(0, key == 22);
+                need_draw = key == 3 || toast_expire > 0;
+            } else if (key > 0) {
+                send = !ime_process_key(key);
+                commit = 1;
             }
-        } else if (key == 3 && keys_modifiers() == (KEYS_CTRL | KEYS_SHIFT)) {
-            copy_selection(0);
-            need_draw = 1;
-        } else if (key == 22 && keys_modifiers() == (KEYS_CTRL | KEYS_SHIFT)) {
-            paste_clipboard(0);
-            if (toast_expire) need_draw = 1;
-        } else if (key > 0) {
-            int taken = ime_process_key(key);
-            const char *commit = ime_get_commit(); /* before the key, if it passes on */
-            if (commit != NULL && commit[0] != '\0') {
-                queue_output(commit, strlen(commit));
+            if (commit) {
+                const char *text = ime_get_commit();
+                if (text && *text) queue_output(text, strlen(text));
             }
-            if (!taken) {
-                send_key(key);
-            }
+            if (ime_notice) { show_toast(ime_notice); need_draw = 1; }
+            if (send) send_key(key);
         }
         if (output.offset < output.size) flush_output(pty);
         pty_more = 0;
@@ -986,18 +956,12 @@ int main(int argc, char **argv)
         for (int reads = 0; reads < 16; reads++) {
             ssize_t n = read(pty, buf, sizeof buf);
             if (n > 0) {
-                for (ssize_t i = 0; i < n; i++) {
-                    feed(buf[i]);
-                }
+                for (ssize_t i = 0; i < n; i++) feed(buf[i]);
                 need_draw = 1;
-                if (reads == 15 && n == (ssize_t)sizeof buf) {
-                    pty_more = 1;
-                }
+                pty_more = reads == 15 && n == (ssize_t)sizeof buf;
                 continue;
             }
-            if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-                break;
-            }
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
             int status = 0;
             waitpid(pid, &status, 0);
             status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);

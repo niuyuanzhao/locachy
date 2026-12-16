@@ -186,8 +186,12 @@ def run_pty(prog, mode, expect_marker, label, send_px=None):
 
     os.close(master)
     if proc.poll() is None:
-        proc.kill()
-        raise AssertionError(f"{label}: timed out waiting for exit (len={len(out)}, tail={bytes(out[-300:])!r})")
+        try:
+            proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise AssertionError(f"{label}: timed out waiting for exit (len={len(out)}, tail={bytes(out[-300:])!r})")
     if proc.returncode != 0:
         raise AssertionError(f"{label}: exited {proc.returncode} (tail={bytes(out[-300:])!r})")
     if b"\x1b[?1049h" not in out or b"\x1b[?1049l" not in out:

@@ -1768,6 +1768,17 @@ check("env: set updates gpu/net/memory/cpu/workdir in place and reports settings
       f"rc={r_set.returncode} err={r_set.stderr!r} line={edit_line!r}")
 run_cli(COMPUTE, "env", "remove", "edit-me", check_rc=True)
 
+# TSV output keeps consecutive spaces inside path fields (only tabs/newlines/edge whitespace sanitized).
+r_sp = run_cli(COMPUTE, "env", "create", "space-env", "--image", "mini-ubuntu", "--no-gpu", "--net", "none",
+               "--workdir", "/data/my  project")
+r_sp_tsv = run_cli(COMPUTE, "status", "--tsv")
+sp_line = next((l for l in r_sp_tsv.stdout.splitlines() if l.startswith("env\tspace-env\t")), "")
+check("status: --tsv preserves consecutive spaces in workdir paths",
+      r_sp.returncode == r_sp_tsv.returncode == 0 and len(sp_line.split("\t")) > 9
+      and sp_line.split("\t")[9] == "/data/my  project",
+      f"rc={r_sp.returncode} line={sp_line!r}")
+run_cli(COMPUTE, "env", "remove", "space-env", check_rc=True)
+
 # 2. Data mount outside /home + security rejection of sensitive host paths
 data_dir = OUT / "nvme-dataset"
 data_dir.mkdir(parents=True)

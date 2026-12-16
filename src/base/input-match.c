@@ -3,6 +3,9 @@
  * match against Linux evdev struct input_id values. Bus names follow settings.c
  * and libinput quirks: usb, ps2 (alias i8042), i2c, spi, rmi, bluetooth. */
 #include <ctype.h>
+#include <dirent.h>
+#include <limits.h>
+#include <stdio.h>
 #include <errno.h>
 #include <linux/input.h>
 #include <stdint.h>
@@ -12,6 +15,43 @@
 #include <sys/ioctl.h>
 
 #include "internal.h"
+
+#ifndef INPUT_DEV_DIR
+#define INPUT_DEV_DIR "/dev/input"
+#endif
+
+static int event_entry_filter(const struct dirent *de)
+{
+    const char *name = de->d_name;
+    return !strncmp(name, "event", 5) && name[5] && !name[5 + strspn(name + 5, "0123456789")];
+}
+
+static int event_entry_order(const struct dirent **a, const struct dirent **b)
+{
+    const char *sa = (*a)->d_name + 5, *sb = (*b)->d_name + 5;
+    size_t la = strlen(sa), lb = strlen(sb);
+    if (la != lb) return la < lb ? -1 : 1;
+    return strcmp(sa, sb);
+}
+
+int base_input_event_each(int (*fn)(const char *path, void *arg), void *arg)
+{
+    const char *dir = INPUT_DEV_DIR;
+    struct dirent **entries = NULL;
+    int n = scandir(dir, &entries, event_entry_filter, event_entry_order);
+    if (n < 0) return errno == ENOENT ? 0 : -1;
+    int rc = 0;
+    for (int i = 0; i < n; i++) {
+        if (!rc) {
+            char path[PATH_MAX];
+            int len = snprintf(path, sizeof path, "%s/%s", dir, entries[i]->d_name);
+            if (len > 0 && (size_t)len < sizeof path) rc = fn(path, arg);
+        }
+        free(entries[i]);
+    }
+    free(entries);
+    return rc;
+}
 
 static const struct { const char *name; uint16_t bus; } input_buses[] = {
     { "usb", BUS_USB }, { "ps2", BUS_I8042 }, { "i8042", BUS_I8042 },
@@ -68,15 +108,7 @@ int input_match_parse(const char *spec, struct input_match_list *out)
                 (int)len, tok);
             continue;
         }
-        int dup = 0;
-        for (int i = 0; i < out->count; i++) {
-            if (out->rules[i].bustype == bus && out->rules[i].vendor == vendor &&
-                out->rules[i].product == product) {
-                dup = 1;
-                break;
-            }
-        }
-        if (dup) continue;
+        if (input_match_id(out, &(struct input_id){ .bustype = bus, .vendor = vendor, .product = product })) continue;
         if (out->count >= INPUT_MATCH_MAX) {
             say("input-match: internal_input exceeds %d rules; ignoring \"%.*s\"",
                 INPUT_MATCH_MAX, (int)len, tok);

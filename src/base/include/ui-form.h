@@ -17,6 +17,25 @@ struct ui_repeat { char *id, *snap; int action; };
 int ui_confirm_repeat(struct ui_repeat *st, int action, const char *id, const char *snap);
 void ui_repeat_clear(struct ui_repeat *st);
 
+struct ui_help_spec { const char *title; const struct ui_help_line *lines; };
+struct ui_notice { char text[512]; int role; };
+void ui_notice_set(struct ui_notice *n, int role, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+typedef void (*ui_pane_put_fn)(int col, int row, const char *s, uint32_t fg, uint32_t bg);
+void ui_put_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg);
+/* Same fitting policy with a caller-selected text sink. */
+void ui_put_fit_to(ui_pane_put_fn put, int col, int row, const char *s, int width, int pad,
+                   uint32_t fg, uint32_t bg);
+/* Source-including renderers retain a substituted screen_text sink. */
+static inline void ui_draw_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg)
+{
+#ifdef screen_text
+    ui_put_fit_to(screen_text, col, row, s, width, pad, fg, bg);
+#else
+    ui_put_fit(col, row, s, width, pad, fg, bg);
+#endif
+}
+
 struct ui_rect { int col, row, cols, rows; };
 enum ui_pointer_kind {
     UI_POINTER_NONE, UI_POINTER_CANCEL, UI_POINTER_MOTION, UI_POINTER_PRESS,
@@ -163,6 +182,8 @@ struct ui_log {
 int ui_log_init(struct ui_log *, const struct ui_log_spec *, void *arg);
 void ui_log_reset(struct ui_log *);
 int ui_log_tail_fd(struct ui_log *, int fd);
+/* A missing path (or NULL/empty path) clears the log. Other errors return -1. */
+int ui_log_tail_path(struct ui_log *l, const char *path);
 int ui_log_feed(struct ui_log *, const char *bytes, size_t size);
 const char *ui_log_text(struct ui_log *, int raw); /* borrowed until next read or update */
 const char *ui_log_line(const struct ui_log *, size_t index, uint32_t *color);
@@ -174,7 +195,6 @@ struct ui_kv_row {
     int key_width, indent, right_pad;
     enum ui_kv_kind kind;
 };
-typedef void (*ui_pane_put_fn)(int col, int row, const char *s, uint32_t fg, uint32_t bg);
 void ui_kv_draw(const struct ui_kv_row *row, struct ui_rect area, uint32_t fg,
                 uint32_t bg, ui_pane_put_fn put);
 
@@ -222,9 +242,12 @@ struct ui_prompt {
     int reveal_f2;        /* F2 reveals/hides password text; copy stays disabled */
     const char *notice;   /* optional live notice below the editor */
     int *quit_flag;       /* optional: set to 1 on UI_FORM_QUIT */
+    int (*on_quit)(void *); /* optional: return 0 to keep the prompt open */
 };
 
 int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size);
+int ui_prompt_ask(const struct ui_prompt *base, const char *title, char *buf, size_t size,
+                  unsigned extra_flags);
 
 /* --- Modal button dialog / confirm --- */
 enum ui_ask_flags { UI_ASK_OUTSIDE_CANCEL = 2, UI_ASK_CENTER = 4,
@@ -261,6 +284,12 @@ struct ui_yes_spec {
 int ui_ask_yes_run(const struct ui_yes_spec *s);
 
 /* --- Generic scrollable list picker (plain or live-filtered) --- */
+enum ui_pick_flags {
+    UI_PICK_WRAP_ARROWS = 1u << 0, /* other navigation clamps */
+    UI_PICK_TAB_DOWN = 1u << 1,   /* both Tab and Shift+Tab advance */
+    UI_PICK_BARE_OVERLAY = 1u << 2, /* the list occupies the whole overlay */
+    UI_PICK_LIMIT_POINTER = 1u << 3, /* outside press cancels, outside wheel ignored */
+};
 struct ui_pick {
     const char *bar_title;
     const char *title;
@@ -289,27 +318,24 @@ struct ui_pick {
     void (*draw_row)(int item, const char *label, int selected, int current,
                      struct ui_rect area, void *arg);
     int single_click; /* activate on first press instead of double click */
-    struct ui_rect bounds; /* positive cols/rows selects an overlay */
+    int click_selected; /* activate when left-clicking the already-selected row */
+    int wrap; /* wrap Up/Down movement between first and last rows */
+    int compact_overlay; /* compact overlay chrome: 1-row title, tight list, 1-row footer */
+    struct ui_rect bounds; /* non-zero cols/rows selects an overlay; negative values are right/bottom margins */
     struct ui_edit *query; /* optional caller-owned editor; implies filterable */
     ui_row_id (*id)(int item, void *arg);
     int (*on_event)(const struct ui_input *, int item, void *arg); /* on_key return contract, includes wake */
+    /* Runs if still open after input; nonzero cancels before the next frame. */
+    int (*after_step)(int item, void *arg);
+    unsigned flags; /* ui_pick_flags */
+    int wheel_rows; /* positive lines per notch; 0 uses the list default */
 };
-struct ui_pick_state {
-    const struct ui_pick *pick;
-    struct ui_list list;
-    struct ui_pick_row *items;
-    size_t capacity;
-    int initialized;
-    char filter[128];
-};
-/* Zero-initialize state; draw refreshes borrowed data. Dispose after use. */
-int ui_pick_draw(const struct ui_pick *, struct ui_pick_state *);
-/* 2 = keep open, 1 = chose item, 0 = cancel, UI_FORM_QUIT = quit. */
-int ui_pick_step(const struct ui_pick *, struct ui_pick_state *, const struct ui_input *, int *chosen);
-void ui_pick_dispose(struct ui_pick_state *);
-
 /* Returns 1 with *chosen set on selection, 0 on cancel, UI_FORM_QUIT on Quit/Close. */
 int ui_pick_run(const struct ui_pick *p, int *chosen);
+/* Fixed items, preserving base's callbacks and arg other than count_fn/label.
+ * Returns the zero-based index, -1 on cancel, or UI_FORM_QUIT on Quit/Close. */
+int ui_pick_strings(const struct ui_pick *base, const char *title,
+                    const char *const *items, int n, int initial);
 
 /* --- Generic interactive form engine --- */
 enum ui_field_kind {
@@ -332,6 +358,8 @@ struct ui_field_ops {
     int (*format)(const struct ui_field *, char *, size_t, void *);
     /* Return 0 to use the default, 1 handled, 2 save, -1 cancel, UI_FORM_QUIT quit. */
     int (*step)(struct ui_field *, enum ui_field_event, const struct ui_input *, void *);
+    /* Optional text-edit validator; return 0 to reject and preserve the previous text. */
+    int (*accept)(const struct ui_field *, const char *value, void *);
 };
 struct ui_field_spec {
     int id, group;
@@ -372,8 +400,6 @@ struct ui_field {
 };
 size_t ui_form_emit_fields(struct ui_field *out, size_t cap, const struct ui_field_spec *,
                            size_t count, void *draft, unsigned mode, void *arg);
-void ui_field_format(const struct ui_field *, int idx, int label_width, void *arg,
-                     char *out, size_t size, enum theme_role *);
 int ui_field_step(struct ui_field *, enum ui_field_event, const struct ui_input *,
                   const struct ui_prompt *prompt);
 
@@ -452,6 +478,8 @@ struct ui_aur_prov_pick {
     size_t notice_size;
     int *notice_error;
 };
+/* Display a dependency and its saved provider, or the available choices. */
+void ui_aur_provider_format(const struct aur_prov_need *need, char *out, size_t size);
 int ui_pick_aur_providers(const struct ui_aur_prov_pick *spec);
 
 #endif

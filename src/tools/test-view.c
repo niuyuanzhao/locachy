@@ -2900,14 +2900,38 @@ static void test_scrollbar_continuous(void)
     pointer(&ev);
     assert(!sb.drag.active);
 
-    /* Wheel over the scrollbar scrolls the document. */
+    /* Scrollbar drag preserves a pending multi-point line/polygon placement on release or cancel. */
+    ptr.drag = D_LINE;
+    g = sb_geom();
+    ev = (struct pointer_event){ .x = mid_x, .y = g.thumb_start + 2, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
+    pointer(&ev);
+    assert(ptr.drag == D_SCROLL && ptr.saved_drag == D_LINE);
+    ev = (struct pointer_event){ .x = mid_x, .y = g.thumb_start + 20, .button = BTN_LEFT, .pressed = 0 };
+    pointer(&ev);
+    assert(ptr.drag == D_LINE && !sb.drag.active);
+    ptr.drag = D_POLYGON;
+    ev = (struct pointer_event){ .x = mid_x, .y = g.thumb_start + 2, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
+    pointer(&ev);
+    assert(ptr.drag == D_SCROLL && ptr.saved_drag == D_POLYGON);
+    ev = (struct pointer_event){ .button = BTN_LEFT, .cancelled = 1 };
+    pointer(&ev);
+    assert(ptr.drag == D_POLYGON && !sb.drag.active);
+    ptr.drag = D_NONE;
+
+    /* Wheel over the scrollbar scrolls the document even during an active drag,
+     * and releasing right button on the scrollbar clears D_RIGHT. */
     v.sy = 0;
+    ptr.drag = D_SELECT;
     ev = (struct pointer_event){ .x = mid_x, .y = ay + 20, .wheel = -1 };
     pointer(&ev);
-    assert(v.sy == 3 * ch);
+    assert(v.sy == 3 * ch && ptr.drag == D_SELECT);
     ev = (struct pointer_event){ .x = mid_x, .y = ay + 20, .wheel = 1 };
     pointer(&ev);
     assert(v.sy == 0);
+    ptr.drag = D_RIGHT;
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + 20, .button = BTN_RIGHT, .pressed = 0 };
+    pointer(&ev);
+    assert(ptr.drag == D_NONE);
 
     /* When content fits vertically, scrollbar paints DESK and g.max == 0. */
     v.facing = VL_OVERVIEW;

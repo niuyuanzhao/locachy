@@ -235,18 +235,14 @@ static void load_winiso_status(void)
     }
 }
 
-static void winiso_check(void)
+static void winiso_done(const struct jobs_row *r, const char *log, int st)
 {
-    int st = poll_job(&winiso_job, load_winiso_status, NULL, N_("Windows ISO download failed: %.120s"), NULL);
+    (void)r; (void)log;
     if (st > 0) noticef(_("Windows 11 ISO (%s) downloaded and verified."), winiso_job_lang[0] ? winiso_job_lang : "en-US");
-    if (st) winiso_job_lang[0] = '\0';
+    winiso_job_lang[0] = '\0';
 }
 
-static int vm_find_str(const char *s, const char *const *vals, int n)
-{
-    for (int i = 0; i < n; i++) if (strcmp(s, vals[i]) == 0) return i;
-    return 0;
-}
+static inline void winiso_check(void) { poll_settings_jobs(&winiso_job); }
 
 /* Single interactive form for custom, winmaint, and compute VM apps on ui_form_run. */
 static const char *const vm_bus_vals[]    = { "", "virtio", "nvme", "sata" };
@@ -257,8 +253,8 @@ static const char *const vm_freeze_vals[] = { "qmp", "none" };
 static const int vm_tri_vals[]            = { -1, 1, 0 };
 
 enum {
-    VF_NAME = 1, VF_OS, VF_STOR, VF_BLANK, VF_BASE, VF_DISK, VF_ISO, VF_VIRTIO,
-    VF_MEM, VF_CPU, VF_UEFI, VF_TPM, VF_BUS, VF_NET, VF_NIC, VF_HOME,
+    VF_NAME = VMR_MICRO_CPU + 1, VF_OS, VF_STOR, VF_BLANK, VF_BASE, VF_DISK, VF_ISO, VF_VIRTIO,
+    VF_UEFI, VF_TPM, VF_BUS, VF_NET, VF_NIC, VF_HOME,
     VF_GPU_AUDIO, VF_DISP_FREEZE, VF_DISP, VF_FREEZE, VF_COMPUTE, VF_SUBMIT,
 };
 
@@ -267,13 +263,13 @@ struct vm_form_ctx {
     int editing, is_custom, is_winmaint;
     int os_i, stor_i, blank_gib, uefi_i, tpm_i, bus_i, nic_i, gpu_i, disp_i, freeze_i, net_on, net_init;
     char blank_mode_lbl[64], disk_unit[128], compute_lbl[144];
-    const char *stor_choices[3], *os_choices[2], *uefi_choices[3], *tpm_choices[3], *bus_choices[4], *nic_choices[3];
+    const struct ui_field_spec *fields;
 };
 
-static int vm_fmt_combo(int idx, char *buf, size_t size, void *arg)
+static int vm_fmt_combo(const struct ui_field *field, char *buf, size_t size, void *arg)
 {
     const struct vm_form_ctx *c = arg;
-    if (idx == 14) {
+    if (field->id == VF_GPU_AUDIO) {
         snprintf(buf, size, _("Graphics / Audio:   < %s > / audio %s  (Enter: toggle audio)"),
                  c->gpu_i == 0 ? _("auto") : c->gpu_i == 2 ? _("OpenGL (virgl)") : _("2D (virtio-vga)"),
                  c->cfg.vm_audio ? _("ON") : _("OFF"));
@@ -284,109 +280,52 @@ static int vm_fmt_combo(int idx, char *buf, size_t size, void *arg)
     return 0;
 }
 
-static int vm_pick_iso_file(char *dst, size_t dsz, const char *what)
+/* These choices reserve Enter (for the paired toggle, where present).
+ * Disk size has a nonuniform set of presets and is not typed. */
+static int vm_choice_step(struct ui_field *field, enum ui_field_event event, const struct ui_input *in, void *arg)
 {
-    char home[256] = "", dirs[256] = "", dir[512] = "", path[512] = "";
-    const char *keep = NULL;
-    struct stat st;
-    open_user_dirs(home, sizeof home, dirs, sizeof dirs);
-    if (dst[0] && strrchr(dst, '/')) {
-        const char *sl = strrchr(dst, '/');
-        snprintf(dir, sizeof dir, "%.*s", sl == dst ? 1 : (int)(sl - dst), dst);
-        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) keep = sl + 1;
-        else dir[0] = '\0';
+    (void)in;
+    struct vm_form_ctx *c = arg;
+    if (event == UI_FIELD_ENTER) {
+        if (field->id == VF_GPU_AUDIO) c->cfg.vm_audio = !c->cfg.vm_audio;
+        else if (field->id == VF_DISP_FREEZE) c->freeze_i = !c->freeze_i;
+        return 1;
     }
-    if (!dir[0] && home[0]) {
-        snprintf(dir, sizeof dir, "%.250s/Downloads", home);
-        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) dir[0] = '\0';
-    }
-    if (!dir[0] && stat("/var/lib/locachy/isos", &st) == 0 && S_ISDIR(st.st_mode))
-        base_copy_z(dir, sizeof dir, "/var/lib/locachy/isos");
-    if (!dir[0]) base_copy_z(dir, sizeof dir, home[0] ? home : "/");
-    if (!files_pick(dir, keep, "", what, path, sizeof path)) {
-        if (files_close_asked()) close_read(K_CLOSE);
-        return 0;
-    }
-    if (!vm_path_safe(path)) {
-        set_notice(_("Path must be absolute without '..' or quotes."));
-        return 0;
-    }
-    base_copy_z(dst, dsz, path);
+    int dir = (event == UI_FIELD_ADJUST_RIGHT) - (event == UI_FIELD_ADJUST_LEFT);
+    if (!dir) return 0;
+    if (field->id == VF_BLANK) c->blank_gib = cycle_numeric_choice(c->blank_gib, vm_disk_sizes_gib, NVM_DISK_SIZES, dir, 1);
+    else if (field->id == VF_GPU_AUDIO && c->os_i == 0)
+        set_notice(_("OpenGL (virgl) is Linux guests only; press Enter to toggle audio."));
+    else return 0;
     return 1;
 }
 
-static int vm_form_action(int id, int key, int mods, int dir, void *arg)
+static int vm_iso_action(int id, int key, int mods, int dir, void *arg)
 {
+    (void)mods; (void)dir;
+    if (id != VF_ISO && id != VF_VIRTIO) return 0;
     struct vm_form_ctx *c = arg;
-    (void)mods;
-    int iso_field = id == VF_ISO || id == VF_VIRTIO;
-    int act = key == '\n' || key == ' ' || key == K_POINTER;
-    int clear_iso = iso_field && (key == K_DEL || key == '\b' || key == 127);
-    int edit_iso = iso_field && (key == 'e' || key == 'E');
-    if (!act && !dir && !clear_iso && !edit_iso) return 0;
-    if (id == VF_OS || id == VF_STOR || id == VF_BUS || id == VF_NIC || id == VF_DISP ||
-        (id == VF_FREEZE && !c->is_winmaint)) return act ? 1 : 0;
-    if (id == VF_BLANK) {
-        if (dir) c->blank_gib = compute_cycle_int(c->blank_gib, vm_disk_sizes_gib, NVM_DISK_SIZES, dir);
-        return 1;
-    }
-    if (id == VF_MEM || id == VF_CPU) {
-        int is_mem = id == VF_MEM;
-        if (dir) {
-            int p[MAX_DYN_PRESETS];
-            if (is_mem) c->cfg.vm_memory = compute_cycle_int(c->cfg.vm_memory, p, compute_build_vm_mem_presets(p, MAX_DYN_PRESETS), dir);
-            else c->cfg.vm_cpus = compute_cycle_int(c->cfg.vm_cpus, p, compute_build_vm_cpu_presets(p, MAX_DYN_PRESETS), dir);
-            return 1;
-        }
-        int *val = is_mem ? &c->cfg.vm_memory : &c->cfg.vm_cpus;
-        int lo = is_mem ? (c->is_winmaint ? 1024 : 512) : 1, hi = is_mem ? 262144 : 128;
-        char buf[24];
-        snprintf(buf, sizeof buf, "%d", *val);
-        const char *plbl = is_mem ? (c->is_winmaint ? _("Memory in MiB (1024..262144): ") : _("Memory in MiB (512..262144): "))
-                                  : _("vCPU count (1..128): ");
-        if (prompt(plbl, buf, sizeof buf) && buf[0]) {
-            int v = atoi(buf);
-            if (v >= lo && v <= hi) *val = v;
-            else if (!c->is_winmaint) set_notice(is_mem ? _("Memory must be between 512 and 262144 MiB.") : _("vCPUs must be between 1 and 128."));
-        }
-        return close_due() ? UI_FORM_QUIT : 1;
-    }
-    if (id == VF_GPU_AUDIO || id == VF_DISP_FREEZE) {
-        if (id == VF_GPU_AUDIO) {
-            if (!dir) c->cfg.vm_audio = !c->cfg.vm_audio;
-            else if (c->os_i == 1) c->gpu_i = (c->gpu_i + (dir < 0 ? 2 : 1)) % 3;
-            else set_notice(_("OpenGL (virgl) is Linux guests only; press Enter to toggle audio."));
-        } else if (dir) c->disp_i = !c->disp_i;
-        else c->freeze_i = !c->freeze_i;
-        return 1;
-    }
-    char *dst = id == VF_NAME ? c->cfg.name : id == VF_BASE ? c->cfg.vm_base : id == VF_DISK ? c->cfg.vm_disk :
-                id == VF_ISO ? c->cfg.vm_iso : id == VF_VIRTIO ? c->cfg.vm_virtio : NULL;
-    if (!dst) return 0;
-    if (dir || (id == VF_NAME && c->editing)) return 1;
-    size_t dsz = id == VF_NAME ? sizeof c->cfg.name : sizeof c->cfg.vm_disk;
-    if (clear_iso) {
+    char *dst = id == VF_ISO ? c->cfg.vm_iso : c->cfg.vm_virtio;
+    if (key == K_DEL || key == '\b' || key == 127) {
         dst[0] = '\0';
         set_notice(id == VF_ISO ? _("Install ISO cleared (auto/none).") : _("virtio-win ISO cleared (auto/none)."));
         return 1;
     }
-    if (iso_field && !edit_iso) {
-        const char *what = id == VF_ISO ? _("Install ISO: Enter on an .iso file.")
-                                        : _("virtio-win ISO: Enter on an .iso file.");
-        vm_pick_iso_file(dst, dsz, what);
-        return close_due() ? UI_FORM_QUIT : 1;
-    }
-    const char *plbl = id == VF_NAME ? _("VM app name: ") :
-                       id == VF_BASE ? _("Base disk path (read-only qcow2/raw): ") :
-                       id == VF_DISK ? _("Writable disk path (qcow2/raw): ") :
-                       id == VF_ISO ? (c->is_winmaint ? _("Custom Windows ISO path (empty = auto): ") : _("Install ISO path (empty = auto/none): ")) :
-                       (c->is_winmaint ? _("Custom virtio-win ISO path (empty = auto): ") : _("virtio-win ISO path (empty = auto/none): "));
-    char buf[256];
-    base_copy_z(buf, sizeof buf, dst);
-    if (prompt(plbl, buf, dsz < sizeof buf ? dsz : sizeof buf) && (buf[0] || id != VF_NAME)) {
-        if (id == VF_NAME ? base_valid_app_name(buf, 0) : (!buf[0] || vm_path_safe(buf))) base_copy_z(dst, dsz, buf);
-        else set_notice(id == VF_NAME ? _("Invalid name: letters, digits, . _ - only.") :
-                        _("Path must be absolute without '..' or quotes."));
+    char path[512];
+    int chosen;
+    if (key == 'e' || key == 'E') {
+        const char *label = id == VF_ISO ?
+            (c->is_winmaint ? _("Custom Windows ISO path (empty = auto): ") : _("Install ISO path (empty = auto/none): ")) :
+            (c->is_winmaint ? _("Custom virtio-win ISO path (empty = auto): ") : _("virtio-win ISO path (empty = auto/none): "));
+        base_copy_z(path, sizeof path, dst);
+        chosen = prompt(label, path, sizeof c->cfg.vm_iso);
+    } else if (key == '\n' || key == ' ' || key == K_POINTER) {
+        const char *label = id == VF_ISO ? _("Install ISO: Enter on an .iso file.") : _("virtio-win ISO: Enter on an .iso file.");
+        chosen = pick_user_file(dst, "Downloads", "/var/lib/locachy/isos", "", label, path, sizeof path);
+    } else return 0;
+    if (chosen) {
+        if (!path[0] || vm_path_safe(path)) base_copy_z(dst, sizeof c->cfg.vm_iso, path);
+        else set_notice(_("Path must be absolute without '..' or quotes."));
     }
     return close_due() ? UI_FORM_QUIT : 1;
 }
@@ -396,77 +335,43 @@ static int vm_form_rebuild(struct ui_field *out, int max, void *arg)
     struct vm_form_ctx *c = arg;
     struct vm_app_cfg *g = &c->cfg;
     if (c->os_i == 0 && c->gpu_i == 2) c->gpu_i = 0;
-    c->os_choices[0] = _("Windows (UEFI + TPM + Hyper-V)"); c->os_choices[1] = _("Linux (virtio)");
-    c->uefi_choices[0] = _("auto"); c->uefi_choices[1] = _("ON (OVMF)"); c->uefi_choices[2] = _("OFF (SeaBIOS)");
-    c->tpm_choices[0]  = _("auto"); c->tpm_choices[1]  = _("ON");        c->tpm_choices[2]  = _("OFF");
-    c->bus_choices[0]  = _("auto"); c->bus_choices[1]  = "virtio"; c->bus_choices[2] = "nvme"; c->bus_choices[3] = "sata";
-    c->nic_choices[0]  = _("auto"); c->nic_choices[1]  = "virtio"; c->nic_choices[2] = "e1000e";
-    int n = 0, is_win = c->os_i == 0;
-    const struct ui_field f_mem = { .id = VF_MEM, .label = _("Memory:"), .kind = UI_FIELD_INT, .ival = &g->vm_memory, .min = c->is_winmaint ? 1024 : 512, .max = 262144, .unit = " MiB" };
-    const struct ui_field f_cpu = { .id = VF_CPU, .label = _("vCPUs:"), .kind = UI_FIELD_INT, .ival = &g->vm_cpus, .min = 1, .max = 128 };
-    const struct ui_field f_bus = { .id = VF_BUS, .label = _("Disk bus:"), .kind = UI_FIELD_CHOICE, .ival = &c->bus_i, .choices = c->bus_choices, .nchoices = c->is_winmaint ? 3 : 4 };
-    const struct ui_field f_nic = { .id = VF_NIC, .label = _("NIC model:"), .kind = UI_FIELD_CHOICE, .ival = &c->nic_i, .choices = c->nic_choices, .nchoices = 3 };
-    const struct ui_field f_net = { .id = VF_NET, .label = _("Network:"), .kind = UI_FIELD_TOGGLE, .ival = &c->net_on, .on_label = _("ON (locachy-net)"), .off_label = _("OFF (isolated)") };
-    const struct ui_field f_disp = { .id = VF_DISP, .label = _("Display backend:"), .kind = UI_FIELD_CHOICE, .ival = &c->disp_i, .choices = vm_disp_vals, .nchoices = 2 };
-    const struct ui_field f_frz = { .id = VF_FREEZE, .label = _("Freeze on switch:"), .kind = UI_FIELD_CHOICE, .ival = &c->freeze_i, .choices = vm_freeze_vals, .nchoices = 2 };
-    const struct ui_field f_iso = { .id = VF_ISO, .label = _("Install ISO:"), .kind = UI_FIELD_TEXT, .text = g->vm_iso, .text_size = sizeof g->vm_iso,
-        .empty_hint = (c->is_winmaint || is_win) ? _("(auto from locachy-winiso / Enter: pick, e: type, Del: clear)") : _("(none / Enter: pick .iso, e: type, Del: clear)") };
-    const struct ui_field f_vio = { .id = VF_VIRTIO, .label = _("virtio-win ISO:"), .kind = UI_FIELD_TEXT, .text = g->vm_virtio, .text_size = sizeof g->vm_virtio,
-        .empty_hint = (c->is_winmaint || is_win) ? _("(auto from locachy-winiso / Enter: pick, e: type, Del: clear)") : _("(none / Enter: pick .iso, e: type, Del: clear)") };
-    if (c->is_custom) {
-        int stor_mode = c->editing ? c->stor_i + 1 : c->stor_i;
-        snprintf(c->blank_mode_lbl, sizeof c->blank_mode_lbl, _("Create blank qcow2 (%d GiB)"), c->blank_gib);
-        c->stor_choices[0] = c->blank_mode_lbl;
-        c->stor_choices[1] = _("CoW overlay on read-only base (vm_base)");
-        c->stor_choices[2] = _("Direct writable disk image (vm_disk)");
-        snprintf(c->disk_unit, sizeof c->disk_unit, _(" GiB  (%.64s/%.32s.qcow2)"), VM_DISKS_DIR, g->name);
-        out[n++] = (struct ui_field){ .id = VF_NAME, .label = _("VM app name:"), .kind = UI_FIELD_TEXT, .text = g->name, .text_size = sizeof g->name, .readonly = c->editing };
-        out[n++] = (struct ui_field){ .id = VF_OS, .label = _("Guest OS profile:"), .kind = UI_FIELD_CHOICE, .ival = &c->os_i, .choices = c->os_choices, .nchoices = 2 };
-        out[n++] = (struct ui_field){ .id = VF_STOR, .label = _("Disk mode:"), .kind = UI_FIELD_CHOICE, .ival = &c->stor_i,
-                                      .choices = c->editing ? c->stor_choices + 1 : c->stor_choices, .nchoices = c->editing ? 2 : 3 };
-        if (stor_mode == 0)
-            out[n++] = (struct ui_field){ .id = VF_BLANK, .label = _("New disk size:"), .kind = UI_FIELD_INT, .ival = &c->blank_gib, .unit = c->disk_unit };
-        else if (stor_mode == 1)
-            out[n++] = (struct ui_field){ .id = VF_BASE, .label = _("Base disk path:"), .kind = UI_FIELD_TEXT, .text = g->vm_base, .text_size = sizeof g->vm_base, .empty_hint = _("(Enter: path to read-only qcow2/raw)") };
-        else
-            out[n++] = (struct ui_field){ .id = VF_DISK, .label = _("Writable disk path:"), .kind = UI_FIELD_TEXT, .text = g->vm_disk, .text_size = sizeof g->vm_disk, .empty_hint = _("(Enter: path to qcow2/raw disk)") };
-        out[n++] = f_iso; out[n++] = f_vio; out[n++] = f_mem; out[n++] = f_cpu;
-        out[n++] = (struct ui_field){ .id = VF_UEFI, .label = _("UEFI firmware:"), .kind = UI_FIELD_CHOICE, .ival = &c->uefi_i, .choices = c->uefi_choices, .nchoices = 3 };
-        out[n++] = (struct ui_field){ .id = VF_TPM, .label = _("TPM 2.0 (swtpm):"), .kind = UI_FIELD_CHOICE, .ival = &c->tpm_i, .choices = c->tpm_choices, .nchoices = 3 };
-        out[n++] = f_bus; out[n++] = f_net; out[n++] = f_nic;
-        out[n++] = (struct ui_field){ .id = VF_HOME, .label = _("Share Home (virtiofs):"), .kind = UI_FIELD_TOGGLE, .ival = &g->vm_share_home, .on_label = _("ON (tag: home)"), .off_label = _("OFF") };
-        out[n++] = (struct ui_field){ .id = VF_GPU_AUDIO, .kind = UI_FIELD_ACTION, .format = vm_fmt_combo };
-        out[n++] = (struct ui_field){ .id = VF_DISP_FREEZE, .kind = UI_FIELD_ACTION, .format = vm_fmt_combo };
-        out[n++] = (struct ui_field){ .id = VF_SUBMIT, .kind = UI_FIELD_SUBMIT, .label = c->editing ? _("Save VM App Settings") : _("Save & Register VM App in Home") };
-    } else if (c->is_winmaint) {
-        out[n++] = f_mem; out[n++] = f_cpu; out[n++] = f_bus; out[n++] = f_nic; out[n++] = f_net;
-        out[n++] = f_frz; out[n++] = f_disp; out[n++] = f_iso; out[n++] = f_vio;
-        out[n++] = (struct ui_field){ .id = VF_SUBMIT, .kind = UI_FIELD_SUBMIT, .label = _("Save Maintenance Windows VM Settings") };
-    } else {
-        snprintf(c->compute_lbl, sizeof c->compute_lbl, "%.64s -> %.64s", g->name, g->vm_name[0] ? g->vm_name : g->name);
-        out[n++] = (struct ui_field){ .id = VF_COMPUTE, .label = _("Compute VM app:"), .kind = UI_FIELD_TEXT, .text = c->compute_lbl, .readonly = 1 };
-        out[n++] = f_disp; out[n++] = f_frz; out[n++] = f_net;
-        out[n++] = (struct ui_field){ .id = VF_SUBMIT, .kind = UI_FIELD_SUBMIT, .label = _("Save Compute VM App Settings") };
+    static const int custom[] = { VF_NAME, VF_OS, VF_STOR, 0, VF_ISO, VF_VIRTIO, VMR_MEM, VMR_CPU,
+        VF_UEFI, VF_TPM, VF_BUS, VF_NET, VF_NIC, VF_HOME, VF_GPU_AUDIO, VF_DISP_FREEZE, VF_SUBMIT };
+    static const int winmaint[] = { VMR_MEM, VMR_CPU, VF_BUS, VF_NIC, VF_NET, VF_FREEZE, VF_DISP, VF_ISO, VF_VIRTIO, VF_SUBMIT };
+    static const int compute[] = { VF_COMPUTE, VF_DISP, VF_FREEZE, VF_NET, VF_SUBMIT };
+    int stor_mode = c->stor_i + c->editing;
+    const int *order = c->is_custom ? custom : c->is_winmaint ? winmaint : compute;
+    const char *iso_hint = c->is_winmaint || c->os_i == 0 ? _("(auto from locachy-winiso / Enter: pick, e: type, Del: clear)") :
+        _("(none / Enter: pick .iso, e: type, Del: clear)");
+    snprintf(c->blank_mode_lbl, sizeof c->blank_mode_lbl, _("Create blank qcow2 (%d GiB)"), c->blank_gib);
+    snprintf(c->disk_unit, sizeof c->disk_unit, _(" GiB  (%.64s/%.32s.qcow2)"), VM_DISKS_DIR, g->name);
+    int n = 0;
+    for (; n < max; n++) {
+        int id = order[n];
+        if (!id) id = stor_mode == 0 ? VF_BLANK : stor_mode == 1 ? VF_BASE : VF_DISK;
+        ui_form_emit_fields(&out[n], 1, &c->fields[id], 1, c, 0, c);
+        switch (id) {
+        case VF_BLANK: out[n].unit = c->disk_unit; break;
+        case VMR_MEM: out[n].unit = " MiB"; break;
+        case VF_ISO: case VF_VIRTIO: out[n].empty_hint = iso_hint; break;
+        case VF_NET: out[n].on_label = _("ON (locachy-net)"); out[n].off_label = _("OFF (isolated)"); break;
+        case VF_HOME: out[n].on_label = _("ON (tag: home)"); break;
+        }
+        if (id == VF_SUBMIT) return n + 1;
     }
-    return n < max ? n : max;
-}
-
-static int vm_form_validate(void *arg)
-{
-    struct vm_form_ctx *c = arg;
-    struct vm_app_cfg *g = &c->cfg;
-    if (!c->is_custom) return 1;
-    if (!base_valid_app_name(g->name, 0)) { set_notice(_("Invalid VM name.")); return 0; }
-    int stor_mode = c->editing ? c->stor_i + 1 : c->stor_i;
-    if (stor_mode == 1 && !vm_path_safe(g->vm_base)) { set_notice(_("Set a valid absolute base disk path first.")); return 0; }
-    if (stor_mode == 2 && !vm_path_safe(g->vm_disk)) { set_notice(_("Set a valid absolute writable disk path first.")); return 0; }
-    return 1;
+    return n;
 }
 
 static int vm_form_submit(void *arg)
 {
     struct vm_form_ctx *c = arg;
     struct vm_app_cfg *g = &c->cfg;
+    int stor_mode = c->stor_i + c->editing;
+    if (c->is_custom) {
+        if (!base_valid_app_name(g->name, 0)) { set_notice(_("Invalid VM name.")); return 0; }
+        if (stor_mode == 1 && !vm_path_safe(g->vm_base)) { set_notice(_("Set a valid absolute base disk path first.")); return 0; }
+        if (stor_mode == 2 && !vm_path_safe(g->vm_disk)) { set_notice(_("Set a valid absolute writable disk path first.")); return 0; }
+    }
     char why[160] = "";
     base_copy_z(g->vm_os, sizeof g->vm_os, c->os_i == 0 ? "windows" : "linux");
     base_copy_z(g->vm_disk_bus, sizeof g->vm_disk_bus, vm_bus_vals[c->bus_i]);
@@ -478,7 +383,6 @@ static int vm_form_submit(void *arg)
     g->vm_tpm = vm_tri_vals[c->tpm_i];
     if (!c->editing || c->net_on != c->net_init) g->network = c->net_on;
     if (c->is_custom) {
-        int stor_mode = c->editing ? c->stor_i + 1 : c->stor_i;
         if (stor_mode == 0) {
             char new_disk[256] = "", sz[24], run_out[256] = "";
             mkdir(VM_DISKS_DIR, 0755);
@@ -544,6 +448,16 @@ static int vm_form_submit(void *arg)
     return 1;
 }
 
+static int vm_path_accept(const struct ui_field *field, const char *value, void *arg)
+{
+    (void)field; (void)arg;
+    if (!value[0] || vm_path_safe(value)) return 1;
+    set_notice(_("Path must be absolute without '..' or quotes."));
+    return 0;
+}
+
+static const struct ui_field_ops vm_path_ops = { .accept = vm_path_accept };
+
 static int vm_app_form(const struct vm_app_cfg *existing)
 {
     struct vm_form_ctx ctx = { .editing = existing != NULL, .blank_gib = 64 };
@@ -561,11 +475,11 @@ static int vm_app_form(const struct vm_app_cfg *existing)
     ctx.stor_i = (ctx.editing && ctx.is_custom) ? !ctx.cfg.vm_base[0] : 0;
     ctx.uefi_i = ctx.cfg.vm_uefi < 0 ? 0 : ctx.cfg.vm_uefi ? 1 : 2;
     ctx.tpm_i = ctx.cfg.vm_tpm < 0 ? 0 : ctx.cfg.vm_tpm ? 1 : 2;
-    ctx.bus_i = vm_find_str(ctx.cfg.vm_disk_bus, vm_bus_vals, ctx.is_winmaint ? 3 : 4);
-    ctx.nic_i = vm_find_str(ctx.cfg.vm_nic, vm_nic_vals, 3);
-    ctx.gpu_i = vm_find_str(ctx.cfg.vm_gpu, vm_gpu_vals, 3);
-    ctx.disp_i = vm_find_str(ctx.cfg.vm_display, vm_disp_vals, 2);
-    ctx.freeze_i = vm_find_str(ctx.cfg.vm_freeze, vm_freeze_vals, 2);
+    ctx.bus_i = cycle_step(ctx.cfg.vm_disk_bus, vm_bus_vals, 0, ctx.is_winmaint ? 3 : 4, 0);
+    ctx.nic_i = cycle_step(ctx.cfg.vm_nic, vm_nic_vals, 0, 3, 0);
+    ctx.gpu_i = cycle_step(ctx.cfg.vm_gpu, vm_gpu_vals, 0, 3, 0);
+    ctx.disp_i = cycle_step(ctx.cfg.vm_display, vm_disp_vals, 0, 2, 0);
+    ctx.freeze_i = cycle_step(ctx.cfg.vm_freeze, vm_freeze_vals, 0, 2, 0);
     ctx.net_on = ctx.net_init = ctx.cfg.network > 0;
 
     char bar[128], iso_note[256];
@@ -592,6 +506,68 @@ static int vm_app_form(const struct vm_app_cfg *existing)
         info1 = _("Hardware limits (memory/vCPU/disk) belong to Compute Node Manager > Micro-VMs.");
     }
 
+    static const struct ui_field_ops arrows = { .step = vm_choice_step };
+    static const struct ui_field_ops combo = { .step = vm_choice_step, .format = vm_fmt_combo };
+    const char *const os[] = { _("Windows (UEFI + TPM + Hyper-V)"), _("Linux (virtio)") };
+    const char *const stor[] = { ctx.blank_mode_lbl, _("CoW overlay on read-only base (vm_base)"), _("Direct writable disk image (vm_disk)") };
+    const char *const uefi[] = { _("auto"), _("ON (OVMF)"), _("OFF (SeaBIOS)") };
+    const char *const tpm[] = { _("auto"), _("ON"), _("OFF") };
+    const char *const bus[] = { _("auto"), vm_bus_vals[1], vm_bus_vals[2], vm_bus_vals[3] };
+    const char *const nic[] = { _("auto"), vm_nic_vals[1], vm_nic_vals[2] };
+    snprintf(ctx.compute_lbl, sizeof ctx.compute_lbl, "%.64s -> %.64s", ctx.cfg.name, ctx.cfg.vm_name[0] ? ctx.cfg.vm_name : ctx.cfg.name);
+    const struct ui_field_spec fields[] = {
+        [VF_NAME] = { .id = VF_NAME, .kind = UI_FIELD_TEXT, .label = _("VM app name:"), .flags = ctx.editing ? UI_FIELD_READONLY : 0, .ops = &compute_name_ops,
+            .offset = offsetof(struct vm_form_ctx, cfg.name), .size = sizeof ctx.cfg.name },
+        [VF_OS] = { .id = VF_OS, .kind = UI_FIELD_CHOICE, .label = _("Guest OS profile:"), .ops = &arrows,
+            .offset = offsetof(struct vm_form_ctx, os_i), .size = sizeof ctx.os_i, .options = os, .noptions = 2 },
+        [VF_STOR] = { .id = VF_STOR, .kind = UI_FIELD_CHOICE, .label = _("Disk mode:"), .ops = &arrows,
+            .offset = offsetof(struct vm_form_ctx, stor_i), .size = sizeof ctx.stor_i, .options = stor + ctx.editing, .noptions = 3 - ctx.editing },
+        [VF_BLANK] = { .id = VF_BLANK, .kind = UI_FIELD_INT, .label = _("New disk size:"), .ops = &arrows,
+            .offset = offsetof(struct vm_form_ctx, blank_gib), .size = sizeof ctx.blank_gib },
+        [VF_BASE] = { .id = VF_BASE, .kind = UI_FIELD_TEXT, .label = _("Base disk path:"), .ops = &vm_path_ops,
+            .offset = offsetof(struct vm_form_ctx, cfg.vm_base), .size = sizeof ctx.cfg.vm_base, .hint = _("(Enter: path to read-only qcow2/raw)"),
+            .prompt = _("Base disk path (read-only qcow2/raw): ") },
+        [VF_DISK] = { .id = VF_DISK, .kind = UI_FIELD_TEXT, .label = _("Writable disk path:"), .ops = &vm_path_ops,
+            .offset = offsetof(struct vm_form_ctx, cfg.vm_disk), .size = sizeof ctx.cfg.vm_disk, .hint = _("(Enter: path to qcow2/raw disk)"),
+            .prompt = _("Writable disk path (qcow2/raw): ") },
+        [VF_ISO] = { .id = VF_ISO, .kind = UI_FIELD_TEXT, .label = _("Install ISO:"),
+            .offset = offsetof(struct vm_form_ctx, cfg.vm_iso), .size = sizeof ctx.cfg.vm_iso },
+        [VF_VIRTIO] = { .id = VF_VIRTIO, .kind = UI_FIELD_TEXT, .label = _("virtio-win ISO:"),
+            .offset = offsetof(struct vm_form_ctx, cfg.vm_virtio), .size = sizeof ctx.cfg.vm_virtio },
+        [VMR_MEM] = { .id = VMR_MEM, .kind = UI_FIELD_INT, .label = _("Memory:"), .ops = &compute_resource_ops,
+            .offset = offsetof(struct vm_form_ctx, cfg.vm_memory), .size = sizeof ctx.cfg.vm_memory, .min = ctx.is_winmaint ? 1024 : 512, .max = 262144,
+            .prompt = ctx.is_winmaint ? _("Memory in MiB (1024..262144): ") : _("Memory in MiB (512..262144): "),
+            .hint = ctx.is_winmaint ? NULL : _("Memory must be between 512 and 262144 MiB.") },
+        [VMR_CPU] = { .id = VMR_CPU, .kind = UI_FIELD_INT, .label = _("vCPUs:"), .ops = &compute_resource_ops,
+            .offset = offsetof(struct vm_form_ctx, cfg.vm_cpus), .size = sizeof ctx.cfg.vm_cpus, .min = 1, .max = 128,
+            .prompt = _("vCPU count (1..128): "), .hint = ctx.is_winmaint ? NULL : _("vCPUs must be between 1 and 128.") },
+        [VF_UEFI] = { .id = VF_UEFI, .kind = UI_FIELD_CHOICE, .label = _("UEFI firmware:"),
+            .offset = offsetof(struct vm_form_ctx, uefi_i), .size = sizeof ctx.uefi_i, .options = uefi, .noptions = 3 },
+        [VF_TPM] = { .id = VF_TPM, .kind = UI_FIELD_CHOICE, .label = _("TPM 2.0 (swtpm):"),
+            .offset = offsetof(struct vm_form_ctx, tpm_i), .size = sizeof ctx.tpm_i, .options = tpm, .noptions = 3 },
+        [VF_BUS] = { .id = VF_BUS, .kind = UI_FIELD_CHOICE, .label = _("Disk bus:"), .ops = &arrows,
+            .offset = offsetof(struct vm_form_ctx, bus_i), .size = sizeof ctx.bus_i, .options = bus, .noptions = ctx.is_winmaint ? 3 : 4 },
+        [VF_NET] = { .id = VF_NET, .kind = UI_FIELD_TOGGLE, .label = _("Network:"),
+            .offset = offsetof(struct vm_form_ctx, net_on), .size = sizeof ctx.net_on },
+        [VF_NIC] = { .id = VF_NIC, .kind = UI_FIELD_CHOICE, .label = _("NIC model:"), .ops = &arrows,
+            .offset = offsetof(struct vm_form_ctx, nic_i), .size = sizeof ctx.nic_i, .options = nic, .noptions = 3 },
+        [VF_HOME] = { .id = VF_HOME, .kind = UI_FIELD_TOGGLE, .label = _("Share Home (virtiofs):"),
+            .offset = offsetof(struct vm_form_ctx, cfg.vm_share_home), .size = sizeof ctx.cfg.vm_share_home },
+        [VF_GPU_AUDIO] = { .id = VF_GPU_AUDIO, .kind = UI_FIELD_CHOICE, .ops = &combo,
+            .offset = offsetof(struct vm_form_ctx, gpu_i), .size = sizeof ctx.gpu_i, .options = vm_gpu_vals, .noptions = 3 },
+        [VF_DISP_FREEZE] = { .id = VF_DISP_FREEZE, .kind = UI_FIELD_CHOICE, .ops = &combo,
+            .offset = offsetof(struct vm_form_ctx, disp_i), .size = sizeof ctx.disp_i, .options = vm_disp_vals, .noptions = 2 },
+        [VF_DISP] = { .id = VF_DISP, .kind = UI_FIELD_CHOICE, .label = _("Display backend:"), .ops = &arrows,
+            .offset = offsetof(struct vm_form_ctx, disp_i), .size = sizeof ctx.disp_i, .options = vm_disp_vals, .noptions = 2 },
+        [VF_FREEZE] = { .id = VF_FREEZE, .kind = UI_FIELD_CHOICE, .label = _("Freeze on switch:"), .ops = ctx.is_winmaint ? NULL : &arrows,
+            .offset = offsetof(struct vm_form_ctx, freeze_i), .size = sizeof ctx.freeze_i, .options = vm_freeze_vals, .noptions = 2 },
+        [VF_COMPUTE] = { .id = VF_COMPUTE, .kind = UI_FIELD_TEXT, .label = _("Compute VM app:"), .flags = UI_FIELD_READONLY,
+            .offset = offsetof(struct vm_form_ctx, compute_lbl), .size = sizeof ctx.compute_lbl },
+        [VF_SUBMIT] = { .id = VF_SUBMIT, .kind = UI_FIELD_SUBMIT, .label = ctx.is_custom ?
+            (ctx.editing ? _("Save VM App Settings") : _("Save & Register VM App in Home")) :
+            ctx.is_winmaint ? _("Save Maintenance Windows VM Settings") : _("Save Compute VM App Settings") },
+    };
+    ctx.fields = fields;
     notice[0] = '\0';
     struct ui_form f = {
         .bar_title = bar,
@@ -599,11 +575,13 @@ static int vm_app_form(const struct vm_app_cfg *existing)
         .footer = _("Up/Down: move   Left/Right: change   Enter: edit/save   Esc: cancel"),
         .label_width = 23, .initial_sel = ctx.editing ? 1 : 0, .show_back = 1, .tab_nav = 1,
         .notice = notice, .notice_size = sizeof notice,
-        .rebuild = vm_form_rebuild, .on_action = vm_form_action,
-        .validate = vm_form_validate, .on_submit = vm_form_submit,
+        .rebuild = vm_form_rebuild, .on_action = vm_iso_action,
+        .on_submit = vm_form_submit,
         .on_help = pick_wrap_help, .arg = &ctx,
     };
-    return settings_run_form(&f) == 1;
+    int result = ui_form_run(&f);
+    if (result == UI_FORM_QUIT) closing = 1;
+    return result == 1;
 }
 
 #ifndef LOCACHY_SEAT
@@ -705,15 +683,6 @@ static void winmaint_vm_row(void)
     else noticef(_("Cannot open Maintenance Windows on the desktop: %.100s"), why[0] ? why : _("desktop session unavailable"));
 }
 
-static void winmaint_conf_summary(char *out, size_t size)
-{
-    struct vm_app_cfg wcfg;
-    vm_load_winmaint_conf(&wcfg);
-    snprintf(out, size, _("%d MiB, %d vCPU, disk %s, NIC %s, freeze:%s  (Enter)"),
-             wcfg.vm_memory, wcfg.vm_cpus, wcfg.vm_disk_bus[0] ? wcfg.vm_disk_bus : _("auto"),
-             wcfg.vm_nic[0] ? wcfg.vm_nic : _("auto"), wcfg.vm_freeze);
-}
-
 static void winmaint_conf_row(void)
 {
     winmaint_load_targets();
@@ -743,7 +712,7 @@ static void winiso_cycle_lang(int dir)
                    _("locachy-winiso listed no languages."));
         return;
     }
-    int li = compute_cycle_str(winiso_lang_sel, &winiso_langs[0][0], sizeof winiso_langs[0], nwiniso_langs, dir);
+    int li = cycle_step(winiso_lang_sel, winiso_langs, sizeof winiso_langs[0], nwiniso_langs, dir);
     base_copy_z(winiso_lang_sel, sizeof winiso_lang_sel, winiso_langs[li]);
     noticef(_("Windows 11 ISO download language set to %s."), winiso_lang_sel);
 }
@@ -752,11 +721,10 @@ static void winiso_prompt_lang(void)
 {
     char buf[24];
     base_copy_z(buf, sizeof buf, winiso_lang_sel);
-    if (!prompt(_("Language tag (e.g. en-US, zh-CN): "), buf, sizeof buf) || !buf[0]) return;
-    if (vm_valid_tag(buf)) {
-        base_copy_z(winiso_lang_sel, sizeof winiso_lang_sel, buf);
-        noticef(_("Windows 11 ISO download language set to %s."), winiso_lang_sel);
-    } else set_notice(_("Invalid tag: expected e.g. en-US or zh-CN."));
+    if (!prompt_validated(_("Language tag (e.g. en-US, zh-CN): "), buf, sizeof buf, 0, NULL, NULL,
+                          vm_valid_tag, _("Invalid tag: expected e.g. en-US or zh-CN."))) return;
+    base_copy_z(winiso_lang_sel, sizeof winiso_lang_sel, buf);
+    noticef(_("Windows 11 ISO download language set to %s."), winiso_lang_sel);
 }
 
 static void winiso_fetch_row(void)
@@ -772,12 +740,8 @@ static void winiso_fetch_row(void)
 static void winiso_check_service_row(void)
 {
     if (access(LOCACHY_WINISO, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winiso"); return; }
-    char *const cmd[] = {
-        "/bin/sh", "-c",
-        LOCACHY_WINISO " check --lang \"$1\"; s=$?; printf '\\nExit %d. Enter: back. ' \"$s\"; read -r _; exit $s",
-        "sh", winiso_lang_sel, NULL
-    };
-    int st = in_term(cmd);
+    int st = run_in_term_tool((char *const[]){ winiso_lang_sel, NULL },
+                             LOCACHY_WINISO " check --lang \"$1\"", NULL, "Enter: back. ", "Exit %d. ");
     load_winiso_status();
     noticef(st == 0 ? _("Microsoft download check succeeded for %s.") : _("Microsoft download check failed for %s (exit %d)."),
             winiso_lang_sel, st);

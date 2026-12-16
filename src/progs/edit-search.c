@@ -341,7 +341,7 @@ int search_compile(struct search *s, const char *pattern, int mode, int match_ca
         free(text);
     }
     if (!p) {
-        snprintf(s->error, sizeof s->error, "%s", _("No memory"));
+        base_copy_z(s->error, sizeof s->error, _("No memory"));
         return -1;
     }
     int code;
@@ -351,14 +351,14 @@ int search_compile(struct search *s, const char *pattern, int mode, int match_ca
     if (!s->re) {
         PCRE2_UCHAR msg[120];
         pcre2_get_error_message(code, msg, sizeof msg);
-        snprintf(s->error, sizeof s->error, "%s", (char *)msg);
+        base_copy_z(s->error, sizeof s->error, (char *)msg);
         return -1;
     }
     pcre2_jit_compile(s->re, PCRE2_JIT_COMPLETE);
     s->match = pcre2_match_data_create_from_pattern(s->re, NULL);
     if (!s->match) {
         search_free(s);
-        snprintf(s->error, sizeof s->error, "%s", _("No memory"));
+        base_copy_z(s->error, sizeof s->error, _("No memory"));
         return -1;
     }
     uint32_t count = 0;
@@ -429,26 +429,21 @@ int search_find(struct search *s, struct buffer *b, size_t at, int backwards, si
     if (s->multiline) {
         /* The range as one subject. */
         found = backwards ? last_in(s, text, hi, lo, at, 0) : match_in(s, text, hi, at, hi + 1, 0);
-    } else if (!backwards) {
-        for (size_t l = line; !found && l < b->lines; l++) {
-            size_t ls = buffer_line_start(b, l), le = ls + buffer_line_length(b, l);
-            if (ls > hi) {
-                break;
-            }
-            size_t from = l == line ? at : ls, stop = le < hi ? le : hi;
-            from = from < ls ? ls : from;
-            /* The subject is the line: its start is ^, its end $. */
-            found = from <= stop && match_in(s, text + ls, stop - ls, from - ls, stop - ls + 1, ls);
-        }
     } else {
-        for (size_t l = line + 1; !found && l-- > 0;) {
+        for (size_t l = line; l < b->lines;) {
             size_t ls = buffer_line_start(b, l), le = ls + buffer_line_length(b, l);
-            if (le < lo) {
-                break;
+            if (ls > hi || (backwards && le < lo)) break;
+            size_t stop = le < hi ? le : hi;
+            /* Each subject is a line: its start is ^ and its end is $. */
+            if (backwards) {
+                size_t first = ls < lo ? lo : ls, limit = l == line ? at : stop;
+                found = first <= limit && last_in(s, text + ls, stop - ls, first - ls, limit - ls, ls);
+            } else {
+                size_t from = l == line && at > ls ? at : ls;
+                found = from <= stop && match_in(s, text + ls, stop - ls, from - ls, stop - ls + 1, ls);
             }
-            size_t first = ls < lo ? lo : ls, stop = le < hi ? le : hi;
-            size_t limit = l == line ? at : stop;
-            found = first <= limit && last_in(s, text + ls, stop - ls, first - ls, limit - ls, ls);
+            if (found || (backwards && !l)) break;
+            l = backwards ? l - 1 : l + 1;
         }
     }
     if (found) {

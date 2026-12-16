@@ -76,7 +76,8 @@ enum wl_overlay_global {
     WL_OVERLAY_SCALE = 1u << 9, WL_OVERLAY_VIEWPORTER = 1u << 10, WL_OVERLAY_OUTPUTS = 1u << 11,
 };
 enum { WL_OVERLAY_LIVE_CAPTURE = 1u << 0, WL_OVERLAY_CAPTURE_ONLY = 1u << 1,
-       WL_OVERLAY_THEME = 1u << 2, WL_OVERLAY_INPUT_CORNER_HOLE = 1u << 3 };
+       WL_OVERLAY_THEME = 1u << 2, WL_OVERLAY_INPUT_CORNER_HOLE = 1u << 3,
+       WL_OVERLAY_STOP_SIGNALS = 1u << 4 };
 
 struct wl_overlay_spec {
     const char *name;
@@ -105,9 +106,11 @@ struct wl_overlay_spec {
 /* Fresh globals: set seat device listeners, windows and auxiliary registry
  * hooks before calling. Each configured output is drawn when dirty and not
  * paced. Outputs are discovered at startup; removing one ends the run so
- * capture/layout cannot retain stale references. Returns 0, a ready
- * callback's result, or -1 on error. */
+ * capture/layout cannot retain stale references. Only one run may handle
+ * stop signals per process. Returns 0, a ready callback's result, or -1 on error. */
 int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *spec, void *arg);
+/* Whether the current WL_OVERLAY_STOP_SIGNALS run received SIGTERM or SIGINT. */
+int wl_overlay_stop_requested(void);
 
 /* First member of a window kept by an overlay; toplevel remains first. */
 struct wl_overlay_window {
@@ -129,6 +132,7 @@ struct wl_layer_spec {
     const char *ns;
     struct wl_output *output; /* NULL lets the compositor choose */
     uint32_t layer, anchors, keyboard, width, height;
+    uint32_t fallback_width; /* optional width if configure and requested width are zero */
     int32_t exclusive, margin[4]; /* top, right, bottom, left */
     unsigned flags;
     const struct wl_layer_ops *ops;
@@ -141,6 +145,11 @@ struct wl_layer_spec {
 int wl_layer_surface_open(struct wl_layer_output *o, const struct wl_overlay_globals *g,
                           const struct wl_layer_spec *spec);
 void wl_layer_surface_close(struct wl_layer_output *o);
+/* Commit a size change; a zone-only change goes with the next commit.
+ * Negative exclusive leaves the existing zone alone. */
+void wl_layer_surface_resize(struct wl_layer_output *o, uint32_t w, uint32_t h, int32_t exclusive);
+/* Update the input region for immediate commit or the caller's next frame. */
+void wl_layer_refresh_input(struct wl_layer_output *o, int commit);
 
 /* A screen's overlay: the first member of the program's struct output. The
  * program's screens are linked through next, in the order they came. */
@@ -160,7 +169,8 @@ struct wl_layer_output {
     const struct wl_layer_ops *ops;
     void *arg;
     unsigned flags;
-    uint32_t requested_w, requested_h;
+    uint32_t requested_w, requested_h, fallback_width;
+    int32_t requested_exclusive;
     uint32_t global;
     struct wl_output_watch watch;
 };
@@ -191,8 +201,8 @@ int wl_layer_frame_begin(struct wl_layer_output *o, struct wl_layer_frame *f, st
 void wl_layer_frame_end(struct wl_layer_output *o, struct wl_layer_frame *f);
 void wl_layer_frame_cancel(struct wl_layer_output *o, struct wl_shm_buf *pair);
 
-/* Listener data for shared enter/leave adapters. Motion and button policy
- * remain in the application. reset also runs when the seat loses its pointer. */
+/* Listener data for shared pointer coordinates, focus and cursor. Motion
+ * and button policy remain in the application. reset also runs on seat loss. */
 struct wl_layer_pointer {
     struct wl_overlay_globals *g;
     struct wl_cursor_state *cursor;
@@ -201,7 +211,10 @@ struct wl_layer_pointer {
     double x, y;
     void (*entered)(void);
     void (*reset)(void);
+    void (*motion)(struct wl_layer_pointer *lp, uint32_t time);
+    void (*button)(struct wl_layer_pointer *lp, uint32_t serial, uint32_t time, uint32_t button, uint32_t state);
 };
+extern const struct wl_pointer_listener wl_layer_pointer_listener;
 void wl_layer_pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s,
                             int32_t x, int32_t y);
 void wl_layer_pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s);

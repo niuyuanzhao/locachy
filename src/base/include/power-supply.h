@@ -41,13 +41,6 @@ const char *power_supply_root(void);
 /* Non-empty supply entry name with no path traversal or unsafe characters. */
 int power_supply_safe_name(const char *name);
 
-/* Read trimmed first line of <root>/<sub|->/<attr> into out. Returns 0 or -1. */
-int power_supply_read_line(const char *root, const char *sub, const char *attr,
-                           char *out, size_t size);
-
-/* Read strict base-10 integer from <root>/<sub|->/<attr>. Sets *ok to 1 on success, 0 on error. */
-long long power_supply_read_ll(const char *root, const char *sub, const char *attr, int *ok);
-
 /* True when a supply of the given type and scope is a system power input
  * (Mains, USB*, or Wireless, and scope != "Device"). */
 int power_supply_is_system_input(const char *type, const char *scope);

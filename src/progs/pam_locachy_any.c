@@ -47,15 +47,7 @@ extern const char *auth_confdir;
 
 static volatile sig_atomic_t stopped;
 
-static void on_stop(int sig)
-{
-    stopped = sig;
-}
-
-static void say_line(int tty, const char *text)
-{
-    dprintf(tty, "\r\n%s\r\n", text);
-}
+static void on_stop(int sig) { stopped = sig; }
 
 PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv)
 {
@@ -163,10 +155,8 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
                 won = 1;
                 break;
             }
-            if (a->message[0] && strcmp(a->message, said) != 0) {
-                say_line(tty, a->message); /* what its module says, as it says it */
-                dprintf(tty, "Password: ");
-            }
+            if (a->message[0] && strcmp(a->message, said) != 0)
+                dprintf(tty, "\r\n%s\r\nPassword: ", a->message); /* what its module says, as it says it */
             if (a->asking) {
                 auth_answer(a, ""); /* not a way that asks: a password is read above */
             }

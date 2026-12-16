@@ -69,11 +69,10 @@ struct key {
     char text[64], name[64];
 };
 
-static struct {
+static struct backend_state {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
-    uint32_t compositor_version;
     struct wl_shm *shm;
     struct xdg_wm_base *wm_base;
     struct zwlr_layer_shell_v1 *layer_shell;
@@ -518,7 +517,6 @@ static void touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t t
     w.events++;
 }
 
-static void touch_frame(void *data, struct wl_touch *t) { (void)data; (void)t; }
 static void touch_unfocus(void) { pointer_window_touch_cancel(); w.events++; }
 static void touch_cancel(void *data, struct wl_touch *t) { (void)data; (void)t; touch_unfocus(); }
 static void touch_shape(void *data, struct wl_touch *t, int32_t id, wl_fixed_t major, wl_fixed_t minor)
@@ -527,7 +525,7 @@ static void touch_orientation(void *data, struct wl_touch *t, int32_t id, wl_fix
 { (void)data; (void)t; (void)id; (void)orientation; }
 
 static const struct wl_touch_listener touch_listener = {
-    .down = touch_down, .motion = touch_motion, .up = touch_up, .frame = touch_frame,
+    .down = touch_down, .motion = touch_motion, .up = touch_up, .frame = wl_noop_touch_frame,
     .cancel = touch_cancel, .shape = touch_shape, .orientation = touch_orientation,
 };
 
@@ -540,11 +538,10 @@ static void apply_size(void)
 {
     /* Left to us: the last size, else a default that fits the bounds the
      * compositor recommends (the output less its panels). */
-    int def_w = w.floating ? FLOAT_W : DEFAULT_W, def_h = w.floating ? FLOAT_H : DEFAULT_H;
-    int first_w = w.bounds_w > 0 && w.bounds_w < def_w ? w.bounds_w : def_w;
-    int first_h = w.bounds_h > 0 && w.bounds_h < def_h ? w.bounds_h : def_h;
-    int lw = w.pending_w > 0 ? w.pending_w : w.logical_w > 0 ? w.logical_w : first_w;
-    int lh = w.pending_h > 0 ? w.pending_h : w.logical_h > 0 ? w.logical_h : first_h;
+    int lw = w.pending_w > 0 ? w.pending_w : w.logical_w;
+    int lh = w.pending_h > 0 ? w.pending_h : w.logical_h;
+    if (lw <= 0) lw = base_clamp(w.bounds_w > 0 ? w.bounds_w : DEFAULT_W, 1, w.floating ? FLOAT_W : DEFAULT_W);
+    if (lh <= 0) lh = base_clamp(w.bounds_h > 0 ? w.bounds_h : DEFAULT_H, 1, w.floating ? FLOAT_H : DEFAULT_H);
     uint32_t scale120 = w.viewport && w.fractional_scale120 ? w.fractional_scale120 : (uint32_t)w.integer_scale * 120;
     if (scale120 < 60 || scale120 > 960) scale120 = 120;
     double s = scale120 / 120.0;
@@ -649,23 +646,26 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
                             uint32_t version)
 {
     (void)data;
-    if (!strcmp(interface, wl_compositor_interface.name) && version >= 4 && !w.compositor) {
-        w.compositor_version = version < 6 ? version : 6;
-        w.cursor.compositor = w.compositor = wl_registry_bind(registry, name, &wl_compositor_interface, w.compositor_version);
-    } else if (wl_bind_once(registry, name, interface, version, &wl_shm_interface, 1, &w.shm, NULL, NULL) ||
-               wl_bind_once(registry, name, interface, version, &xdg_wm_base_interface, 5, &w.wm_base, &wm_listener, NULL) ||
-               wl_bind_once(registry, name, interface, version, &zwlr_layer_shell_v1_interface, 4, &w.layer_shell, NULL, NULL) ||
-               wl_bind_once(registry, name, interface, version, &wp_fractional_scale_manager_v1_interface, 1, &w.fractional, NULL, NULL) ||
-               wl_bind_once(registry, name, interface, version, &zxdg_decoration_manager_v1_interface, 1, &w.decorations, NULL, NULL) ||
-               wl_bind_once(registry, name, interface, version, &wp_viewporter_interface, 1, &w.viewporter, NULL, NULL)) {
-        w.cursor.viewporter = w.viewporter;
-    } else if (!w.seat && wl_bind_once(registry, name, interface, version, &wl_seat_interface, 8, &w.seat, NULL, NULL)) {
-        w.devices = (struct wl_seat_devices){
-            .pointer_listener = &pointer_listener, .on_pointer_lost = pointer_unfocus,
-            .keyboard_listener = &keyboard_listener, .on_keyboard_lost = keyboard_unfocus,
-            .touch_listener = &touch_listener, .on_touch_lost = touch_unfocus,
-        };
-        wl_seat_devices_attach(&w.devices, w.seat);
+    static const struct { const struct wl_interface *type; uint32_t max; void *slot; const void *listener; } globals[] = {
+        { &wl_compositor_interface, 6, &w.compositor, NULL },
+        { &wl_shm_interface, 1, &w.shm, NULL },
+        { &xdg_wm_base_interface, 5, &w.wm_base, &wm_listener },
+        { &zwlr_layer_shell_v1_interface, 4, &w.layer_shell, NULL },
+        { &wp_fractional_scale_manager_v1_interface, 1, &w.fractional, NULL },
+        { &zxdg_decoration_manager_v1_interface, 1, &w.decorations, NULL },
+        { &wp_viewporter_interface, 1, &w.viewporter, NULL },
+        { &wl_seat_interface, 8, &w.seat, NULL },
+    };
+    for (size_t i = 0; i < sizeof globals / sizeof *globals; i++) {
+        const struct wl_interface *type = globals[i].type;
+        if (type == &wl_compositor_interface && (w.compositor || version < 4)) continue;
+        if (type == &wl_seat_interface && w.seat) continue;
+        if (!wl_bind_once(registry, name, interface, version, type, globals[i].max,
+                          globals[i].slot, globals[i].listener, NULL)) continue;
+        if (type == &wl_compositor_interface) w.cursor.compositor = w.compositor;
+        else if (type == &wl_seat_interface) wl_seat_devices_attach(&w.devices, w.seat);
+        else if (type == &wp_viewporter_interface) w.cursor.viewporter = w.viewporter;
+        break;
     }
     wl_data_global(registry, name, interface, version);
 }
@@ -732,16 +732,11 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
     damage_union(&copy, rect);
     copy.x0 = base_clamp(copy.x0, 0, pw); copy.y0 = base_clamp(copy.y0, 0, ph);
     copy.x1 = base_clamp(copy.x1, 0, pw); copy.y1 = base_clamp(copy.y1, 0, ph);
-    if (copy.x0 == 0 && copy.x1 == pw) {
-        memcpy(b->px + (size_t)copy.y0 * (size_t)pw,
-               pixels + (size_t)copy.y0 * (size_t)pw,
-               (size_t)(copy.y1 - copy.y0) * (size_t)pw * 4);
-    } else {
-        size_t row_bytes = (size_t)(copy.x1 - copy.x0) * 4;
-        for (int y = copy.y0; y < copy.y1; y++) {
-            size_t off = (size_t)y * (size_t)pw + (size_t)copy.x0;
-            memcpy(b->px + off, pixels + off, row_bytes);
-        }
+    size_t row_bytes = (size_t)(copy.x1 - copy.x0) * 4;
+    int step = copy.x0 == 0 && copy.x1 == pw ? copy.y1 - copy.y0 : 1;
+    for (int y = copy.y0; y < copy.y1; y += step) {
+        size_t off = (size_t)y * (size_t)pw + (size_t)copy.x0;
+        memcpy(b->px + off, pixels + off, row_bytes * (size_t)step);
     }
     *dirty = (struct buffer_damage){0};
     if (!w.viewport && w.buffer_scale_set != w.integer_scale) {
@@ -777,6 +772,11 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         long fd = strtol(ready, NULL, 10);
         if (fd >= 3 && fd <= 1023) fcntl((int)fd, F_SETFD, FD_CLOEXEC);
     }
+    w.devices = (struct wl_seat_devices){
+        .pointer_listener = &pointer_listener, .on_pointer_lost = pointer_unfocus,
+        .keyboard_listener = &keyboard_listener, .on_keyboard_lost = keyboard_unfocus,
+        .touch_listener = &touch_listener, .on_touch_lost = touch_unfocus,
+    };
     w.resize = resize; w.on_frame = frame;
     w.xkb.ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     w.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
@@ -804,7 +804,8 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         goto fail;
     }
     w.surface = wl_compositor_create_surface(w.compositor);
-    if (w.compositor_version >= 6) wl_surface_add_listener(w.surface, &surface_events, NULL);
+    if (w.surface && wl_surface_get_version(w.surface) >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION)
+        wl_surface_add_listener(w.surface, &surface_events, NULL);
     if (w.viewporter) w.viewport = wp_viewporter_get_viewport(w.viewporter, w.surface);
     if (w.fractional && w.viewport) {
         w.scale_object = wp_fractional_scale_manager_v1_get_fractional_scale(w.fractional, w.surface);
@@ -962,11 +963,7 @@ void wl_backend_close(void)
     xkb_state_unref(w.xkb.st);
     xkb_keymap_unref(w.xkb.map);
     xkb_context_unref(w.xkb.ctx);
-    memset(&w, 0, sizeof w);
-    w.repeat_fd = -1;
-    w.theme_fd = -1;
-    w.integer_scale = 1;
-    w.cursor_shape = CURSOR_ARROW;
+    w = (struct backend_state){ .repeat_fd = -1, .theme_fd = -1, .integer_scale = 1, .cursor_shape = CURSOR_ARROW };
     khead = klen = 0;
 }
 #else

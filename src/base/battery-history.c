@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <time.h>
 
+#include "base.h"
 #include "battery-history.h"
 #include "file-io.h"
 #include "power-supply.h"
@@ -347,11 +348,9 @@ static void bat_scan_visit(const char *name, const struct power_supply_pack *p, 
 
     bat_decode_dynamic(p, b, s->now_ts);
 
-    int ok = 0;
-    long long cyc = power_supply_read_ll(root, name, "cycle_count", &ok);
-    if (ok && cyc > 0 && cyc < 60000) b->cycles = (int)cyc;
-    long long t10 = power_supply_read_ll(root, name, "temp", &ok);
-    if (ok && t10 > -400 && t10 < 1200) b->temp_c = (double)t10 / 10.0;
+    long long v;
+    if (base_read_attr_ll(root, name, "cycle_count", &v) == 0 && v > 0 && v < 60000) b->cycles = (int)v;
+    if (base_read_attr_ll(root, name, "temp", &v) == 0 && v > -400 && v < 1200) b->temp_c = (double)v / 10.0;
     struct power_supply_limits limits;
     if (power_supply_read_limits(root, name, &limits) == 0) {
         b->has_start_thresh = (limits.valid & POWER_LIMIT_START) != 0;
@@ -404,29 +403,29 @@ int bat_scan_live(struct bat_device *devs, int max, struct power_supply_ac *ac)
 
 /* --- Persistent Pack Metadata (.meta) for Removable Pack Tracking --- */
 
-/* Every pack recorded in a .meta file of the history directory, loaded, in
- * directory order; fn returns nonzero to stop early. */
+/* Every saved pack in directory order; a nonzero visitor result stops. */
 void bat_each_meta(int (*fn)(const struct bat_device *b, int inserted, void *arg), void *arg)
 {
-    DIR *hd = opendir(bat_history_dir());
+    const char *root = bat_history_dir();
+    DIR *hd = opendir(root);
     if (!hd) return;
     struct dirent *e;
     while ((e = readdir(hd)) != NULL) {
         size_t len = strlen(e->d_name);
-        char mpath[560], line[256];
-        if (len <= 5 || strcmp(e->d_name + len - 5, ".meta") != 0 ||
-            bat_path(mpath, sizeof mpath, "%s/%s", bat_history_dir(), e->d_name) != 0) continue;
-        FILE *f = fopen(mpath, "r");
+        char path[560], line[256];
+        if (len <= 5 || strcmp(e->d_name + len - 5, ".meta") ||
+            base_path_join(path, sizeof path, root, e->d_name) < 0) continue;
+        FILE *f = fopen(path, "r");
         if (!f) continue;
         struct bat_device b;
         bat_device_init(&b);
         int ins = 0;
-        const struct { const char *k; char *dst; size_t sz; } str_fields[] = {
+        const struct { const char *k; char *out; size_t sz; } strings[] = {
             { "pack_id", b.pack_id, sizeof b.pack_id }, { "slot", b.name, sizeof b.name },
             { "vendor", b.vendor, sizeof b.vendor }, { "model", b.model, sizeof b.model },
             { "serial", b.serial, sizeof b.serial }, { "technology", b.technology, sizeof b.technology },
         };
-        const struct { const char *k; double *dst; int min_v; } num_fields[] = {
+        const struct { const char *k; double *out; int min; } milli[] = {
             { "energy_now_mwh", &b.energy_now_wh, 0 }, { "energy_full_mwh", &b.energy_full_wh, 1 },
             { "energy_design_mwh", &b.energy_design_wh, 1 }, { "voltage_design_mv", &b.voltage_design_v, 1 },
         };
@@ -436,20 +435,22 @@ void bat_each_meta(int (*fn)(const struct bat_device *b, int inserted, void *arg
             if (!eq) continue;
             *eq++ = '\0';
             int v = atoi(eq), handled = 0;
-            for (size_t i = 0; !handled && i < sizeof str_fields / sizeof *str_fields; i++)
-                if (strcmp(line, str_fields[i].k) == 0) { snprintf(str_fields[i].dst, str_fields[i].sz, "%s", eq); handled = 1; }
-            for (size_t i = 0; !handled && i < sizeof num_fields / sizeof *num_fields; i++)
-                if (strcmp(line, num_fields[i].k) == 0) { if (v >= num_fields[i].min_v) *num_fields[i].dst = v / 1000.0; handled = 1; }
+            for (size_t i = 0; !handled && i < sizeof strings / sizeof *strings; i++)
+                if (!strcmp(line, strings[i].k)) { base_copy_z(strings[i].out, strings[i].sz, eq); handled = 1; }
+            for (size_t i = 0; !handled && i < sizeof milli / sizeof *milli; i++)
+                if (!strcmp(line, milli[i].k)) { if (v >= milli[i].min) *milli[i].out = v / 1000.0; handled = 1; }
             if (handled) continue;
-            if (strcmp(line, "inserted") == 0) ins = v;
-            else if (strcmp(line, "last_seen") == 0) b.last_seen_ts = strtoll(eq, NULL, 10);
-            else if (strcmp(line, "capacity_decipct") == 0 && v >= 0 && v <= 1000) { b.capacity_decipct = v; b.capacity_pct = (v + 5) / 10; }
-            else if (strcmp(line, "cycles") == 0 && v > 0) b.cycles = v;
+            if (!strcmp(line, "inserted")) ins = v;
+            else if (!strcmp(line, "last_seen")) b.last_seen_ts = strtoll(eq, NULL, 10);
+            else if (!strcmp(line, "capacity_decipct") && v >= 0 && v <= 1000) {
+                b.capacity_decipct = v;
+                b.capacity_pct = (v + 5) / 10;
+            } else if (!strcmp(line, "cycles") && v > 0) b.cycles = v;
         }
         fclose(f);
         if (!bat_safe_name(b.pack_id)) continue;
         b.health_pct = bat_health(b.energy_full_wh, b.energy_design_wh);
-        snprintf(b.status, sizeof b.status, "Removed");
+        base_copy_z(b.status, sizeof b.status, "Removed");
         b.is_offline_pack = 1;
         if (fn(&b, ins, arg)) break;
     }

@@ -414,7 +414,7 @@ static void test_scrollbar(void)
     CHECK(g.x == COLS - 6 && g.y == 3 && g.h == 26 && g.total == 301 && g.doc_rows == 26 && g.slider_a == 0);
     /* The mini-map: the visible part highlighted, the rest faded; text as
      * the colour of its characters. */
-    uint32_t slider = colour_mix(C_BG, C_FOCUS, 50);
+    uint32_t slider = theme_mix(C_BG, C_FOCUS, 50);
     CHECK(grid[g.y][g.x + 5].bg == slider || grid[g.y][g.x + 5].bg != C_BG);
     CHECK(grid[g.y + 10][g.x + 1].bg != C_BG && grid[g.y + 10][g.x + 5].bg == C_BG);
     CHECK(ui_hit_at(g.x + 2, g.y + 4) == HIT_SCROLL);
@@ -461,7 +461,7 @@ static void test_scrollbar(void)
     text_rows(0, &y0, &h);
     int brow = -1;
     for (int r = 0; r < h; r++) {
-        if (grid[y0 + r][gutter(t) + 2].bg == colour_mix(C_LINE, C_BOOKMARK, 26)) brow = r;
+        if (grid[y0 + r][gutter(t) + 2].bg == theme_mix(C_LINE, C_BOOKMARK, 26)) brow = r;
     }
     CHECK(brow >= 0);
     /* The marks move with their lines. */

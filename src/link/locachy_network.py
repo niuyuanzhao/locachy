@@ -36,8 +36,9 @@ generation, nothing touched; 4 failed and the block could not be loaded.
 """
 import argparse
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import errno
+from functools import partial
 import gettext
 import hashlib
 import hmac
@@ -97,8 +98,6 @@ def drain_fd(fd, bufsize=65536):
         try:
             if not os.read(fd, bufsize):
                 break
-        except BlockingIOError:
-            break
         except OSError as exc:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                 break
@@ -111,11 +110,6 @@ class Failed(Exception):
 
 class Unprotected(Exception):
     """Not even the block could be loaded."""
-
-
-def in_ns(*argv, text=None):
-    return subprocess.run(locachy_sys.netns_argv(argv, NS, required=True),
-                          input=text, text=True, capture_output=True, timeout=30, check=True)
 
 
 def https_argv(url, *, curl="curl", max_bytes=None, max_time=None, max_redirs=0,
@@ -153,12 +147,13 @@ class HttpsPolicy:
     fixture_file: bool = False
     cwd: str | None = None
     stderr_limit: int = 8192
+    transfer: tuple[str, ...] = ()
 
     def argv(self, url, max_bytes):
         return https_argv(url, curl=self.curl, max_bytes=max_bytes, max_time=self.max_time,
                           max_redirs=self.max_redirs, connect_timeout=self.connect_timeout,
                           netns_policy=self.netns_policy, drop=self.drop, fixture_file=self.fixture_file,
-                          transfer=("-o", "-"))
+                          transfer=self.transfer or ("-o", "-"))
 
 
 @dataclass(frozen=True)
@@ -169,6 +164,76 @@ class TransferResult:
 
 class TransferError(RuntimeError):
     pass
+
+
+class TransferTooLarge(TransferError):
+    """A transfer exceeded its byte budget and should not be retried."""
+
+
+def _https_capture(cmd, policy, limit, deadline, capture=None, **options):
+    try:
+        result = (capture or locachy_sys.capture_command)(
+            cmd, cwd=policy.cwd, max_output=limit, deadline=deadline, check=False,
+            stderr_limit=policy.stderr_limit, **options)
+        if not isinstance(result, (str, bytes)):
+            if result.returncode == 63 and limit is not None:  # curl's CURLE_FILESIZE_EXCEEDED
+                raise locachy_sys.OutputLimitExceeded(limit)
+            if result.returncode:
+                raise TransferError(locachy_sys.command_detail(result).splitlines()[-1])
+            result = result.stdout or b""
+        data = result.encode("utf-8") if isinstance(result, str) else result
+        if limit is not None and len(data) > limit:
+            raise locachy_sys.OutputLimitExceeded(limit)
+        return data
+    except locachy_sys.OutputLimitExceeded as exc:
+        raise TransferTooLarge(_("more than {limit} bytes").format(limit=exc.limit)) from exc
+
+
+def fetch_https(url, *, policy: HttpsPolicy | None = None, netns=NS, timeout=60, text=False,
+                capture=None, attempts=1, retry_delay=0, clock=time) -> bytes | str:
+    """Fetch bounded metadata, returning bytes or decoded UTF-8 text.
+
+    The default is 8 MiB, no redirects, and a required network namespace.
+    An explicit policy controls namespace and timing, and can cap the whole
+    retry budget with deadline. Root fetches run as nobody. Callers own
+    authority validation and fallback policy. A custom capture adapter accepts
+    capture_command kwargs and must enforce any required limit while reading.
+    """
+    if policy is None:
+        policy = HttpsPolicy(max_bytes=8 << 20, max_time=timeout, cwd="/",
+                             netns_policy=partial(locachy_sys.netns_argv, ns=netns, required=True))
+    if os.geteuid() == 0 and not policy.drop:
+        policy = replace(policy, drop=True)
+    limit = policy.max_bytes
+    if limit is None or limit <= 0 or attempts < 1 or retry_delay < 0:
+        raise ValueError(_("metadata fetch needs a positive byte limit and attempt budget"))
+    try:
+        cmd = policy.argv(url, limit)
+    except OSError as exc:
+        raise TransferError(str(exc)) from exc
+    max_time = 120 if policy.max_time is None else policy.max_time
+    per_attempt = max_time + (2 if policy.max_time is not None else 0)
+    for attempt in range(attempts):
+        if attempt and retry_delay:
+            if policy.deadline is not None and clock.monotonic() + retry_delay >= policy.deadline:
+                break
+            clock.sleep(retry_delay)
+        now = clock.monotonic()
+        deadline = now + per_attempt if policy.deadline is None else min(now + per_attempt, policy.deadline)
+        try:
+            data = _https_capture(cmd, policy, limit, deadline, capture)
+            return data.decode("utf-8") if text else data
+        except TransferTooLarge:
+            raise
+        except TransferError as exc:
+            error = exc
+        except subprocess.TimeoutExpired:
+            error = TransferError(_("no answer in {seconds:g} s").format(seconds=max_time))
+        except OSError as exc:
+            raise TransferError(str(exc)) from exc
+        if policy.deadline is not None and clock.monotonic() >= policy.deadline:
+            break
+    raise error
 
 
 def stream_https(url, out_fd_or_file, *, policy: HttpsPolicy, expected_size=None,
@@ -201,18 +266,15 @@ def stream_https(url, out_fd_or_file, *, policy: HttpsPolicy, expected_size=None
             progress(total)
 
     try:
-        locachy_sys.capture_command(policy.argv(url, limit), stdout=write, max_output=limit,
-                                    stderr_limit=policy.stderr_limit, cwd=policy.cwd,
-                                    deadline=deadline)
-    except locachy_sys.OutputLimitExceeded as exc:
+        _https_capture(policy.argv(url, limit), policy, limit, deadline, stdout=write)
+    except TransferTooLarge as exc:
         msg = (_("download exceeded expected size ({limit} bytes)") if limit == expected_size
                else _("download exceeded size limit ({limit} bytes)"))
-        raise TransferError(msg.format(limit=exc.limit)) from exc
+        raise TransferError(msg.format(limit=limit)) from exc
     except subprocess.TimeoutExpired as exc:
         raise TransferError(_("download timed out")) from exc
-    except subprocess.CalledProcessError as exc:
-        detail = locachy_sys.command_detail(exc).splitlines()[-1]
-        raise TransferError(_("download failed ({detail})").format(detail=detail)) from exc
+    except TransferError as exc:
+        raise TransferError(_("download failed ({detail})").format(detail=exc)) from exc
     if expected_size is not None and total != expected_size:
         raise TransferError(_("size mismatch (got {total}, expected {expected})").format(total=total, expected=expected_size))
     actual = hasher.hexdigest() if hasher is not None else None
@@ -305,22 +367,6 @@ def refused(target):
     return None
 
 
-def load_state():
-    try:
-        state = json.loads((STATE / "status.json").read_text())
-    except (FileNotFoundError, ValueError):
-        state = {}
-    for key, value in (("desired", None), ("applied", None), ("applied_boot", ""), ("phase", "unknown"),
-                       ("error", ""), ("generation", ""), ("guard", False), ("daemons", {})):
-        state.setdefault(key, value)
-    return state
-
-
-def save_state(state):
-    payload = (json.dumps(state, sort_keys=True) + "\n").encode("utf-8")
-    locachy_config.transaction(STATE / "status.json", lambda _original: payload)
-
-
 # Declaring a table first makes the delete valid whether or not it is there, inside the same batch.
 _DROP_TRANSITION = f"table inet {TRANSITION}\ndelete table inet {TRANSITION}\n"
 _DROP_TOR = "table inet locachy-tor\ndelete table inet locachy-tor\n"
@@ -340,19 +386,20 @@ GUARD = _DROP_TRANSITION + f"""table inet {TRANSITION} {{
 """
 
 
-def transition(target, commit):
+def transition(target, commit, *, state, save):
     """Enforce target (and commit it to rc.conf). Holds policy.lock."""
-    state = load_state()
+    nft = partial(locachy_sys.netns_argv, ("nft", "-f", "-"), NS, required=True)
+    run = partial(subprocess.run, text=True, capture_output=True, timeout=30, check=True)
     # The phase as the last transition left it, before this one's.
     if commit or state["desired"] is None or state["phase"] != "failed":
         state["desired"] = target
     state.update(generation=uuid.uuid4().hex, phase="applying", error="")
     pending = state["desired"]
-    save_state(state)
+    save()
     step = "the transition block"
     try:
         if Path("/run/netns", NS).exists():
-            in_ns("nft", "-f", "-", text=GUARD)
+            run(nft(), input=GUARD)
             state["guard"] = True
         if pending != target:
             # A failed set that never reached rc.conf: keep blocking rather
@@ -362,15 +409,13 @@ def transition(target, commit):
         if Path("/run/netns", NS).exists():
             step = "the layers' rules"
             if target["tor"] != "off":
-                rules = subprocess.run(["bash", TOR_ENFORCE, "rules", target["tor"]],
-                                       env=dict(os.environ, LOCACHY_TOR_NETNS=NS),
-                                       text=True, capture_output=True, timeout=30, check=True).stdout + _DROP_CLASH
+                rules = run(["bash", TOR_ENFORCE, "rules", target["tor"]],
+                            env=dict(os.environ, LOCACHY_TOR_NETNS=NS)).stdout + _DROP_CLASH
             elif target["clash"] == "tun":
-                rules = _DROP_TOR + subprocess.run(["bash", CLASH_CLIENT, "--rules"],
-                                                   text=True, capture_output=True, timeout=30, check=True).stdout
+                rules = _DROP_TOR + run(["bash", CLASH_CLIENT, "--rules"]).stdout
             else:
                 rules = _DROP_TOR + _DROP_CLASH
-            in_ns("nft", "-f", "-", text=rules)
+            run(nft(), input=rules)
         if commit:
             step = str(RC)
             changes = ({"service_tor": None} if target["tor"] == "off"
@@ -380,76 +425,71 @@ def transition(target, commit):
             locachy_config.update(RC, changes)
         if Path("/run/netns", NS).exists():
             step = "removing the transition block"
-            in_ns("nft", "-f", "-", text=_DROP_TRANSITION)
+            run(nft(), input=_DROP_TRANSITION)
             state.update(guard=False, applied=target,
                          applied_boot=locachy_sys.read_text_or("/proc/sys/kernel/random/boot_id"), phase="applied")
         else:
             state.update(applied=None, applied_boot="", phase="queued")
-        save_state(state)
+        save()
         return state
     except Failed as error:
         state.update(phase="failed", error=str(error))
-        save_state(state)
+        save()
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         err = (getattr(error, "stderr", "") or str(error)).strip().replace("\n", " ")[:400]
         state.update(phase="failed", error=f"{step}: {err}")
-        save_state(state)
+        save()
         if not state["guard"] and Path("/run/netns", NS).exists():
             raise Unprotected(state["error"]) from error
         raise Failed(state["error"]) from error
 
 
-def clean_routes():
-    """What mihomo's auto-route leaves when it is killed; only the current
-    generation, with its lifecycle lock held (no other mihomo exists)."""
-    if not Path("/run/netns", NS).exists():
-        return
-    table = shared("LOCACHY_CLASH_TABLE")
-    first_rule = int(shared("LOCACHY_CLASH_RULE"))
-    clash_rules = range(first_rule, first_rule + 100)
-    over_tor_rule = int(shared("LOCACHY_CLASH_OVER_TOR_RULE"))
-    for family in ("-4", "-6"):
-        for line in in_ns("ip", family, "rule", "show").stdout.splitlines():
-            priority = int(line.split(":", 1)[0])
-            if priority in clash_rules or priority == over_tor_rule:
-                in_ns("ip", family, "rule", "del", "priority", str(priority))
-        with contextlib.suppress(subprocess.CalledProcessError):
-            in_ns("ip", family, "route", "flush", "table", table)
-    with contextlib.suppress(subprocess.CalledProcessError):
-        in_ns("ip", "link", "del", shared("LOCACHY_CLASH_DEVICE"))
-
-
-def daemon(args):
+def daemon(args, state, save):
+    """Record a daemon generation while the caller holds policy.lock."""
     claim = args.operation == "claim"
-    with locachy_config.file_lock(STATE / "policy.lock"):
-        if not claim and load_state()["daemons"].get(args.layer, {}).get("token") != args.token:
-            return 3
-        # Reconcile the current configuration, not the one this generation started with.
-        try:
-            transition(configured(), commit=False)
-        except Failed as error:
-            # The guard is holding traffic. An Unprotected error must still abort.
-            print(f"network policy: daemon {args.operation} {args.layer}: keeping block: {error}", file=sys.stderr)
-        if not claim:
-            if args.layer == "clash":
-                clean_routes()
-            else:
-                (TOR_RUN / "tor.pid").unlink(missing_ok=True)
-        state = load_state()
-        token, error = (uuid.uuid4().hex, "") if claim else ("", args.failed)
-        state["daemons"][args.layer] = {"token": token, "state": "running" if claim else "failed" if error else "stopped",
-                                        "error": error}
-        save_state(state)
-        if claim:
-            if args.layer == "clash":
-                clean_routes()  # a killed predecessor's
-            print(token)
+    if not claim and state["daemons"].get(args.layer, {}).get("token") != args.token:
+        return 3
+    # Reconcile the current configuration, not the one this generation started with.
+    try:
+        transition(configured(), commit=False, state=state, save=save)
+    except Failed as error:
+        # The guard is holding traffic. An Unprotected error must still abort.
+        print(f"network policy: daemon {args.operation} {args.layer}: keeping block: {error}", file=sys.stderr)
+    if claim:
+        token = uuid.uuid4().hex
+        state["daemons"][args.layer] = {"token": token, "state": "running", "error": ""}
+        save()
+    # Clear stale routes of this generation (or a killed predecessor on claim).
+    # The lifecycle lock ensures no other daemon is using these rules.
+    if args.layer == "clash" and Path("/run/netns", NS).exists():
+        table = shared("LOCACHY_CLASH_TABLE")
+        first_rule = int(shared("LOCACHY_CLASH_RULE"))
+        clash_rules = range(first_rule, first_rule + 100)
+        over_tor_rule = int(shared("LOCACHY_CLASH_OVER_TOR_RULE"))
+        ip = locachy_sys.netns_argv(("ip",), NS, required=True)
+        run = partial(subprocess.run, text=True, capture_output=True, timeout=30, check=True)
+        for family in ("-4", "-6"):
+            for line in run([*ip, family, "rule", "show"]).stdout.splitlines():
+                priority = int(line.split(":", 1)[0])
+                if priority in clash_rules or priority == over_tor_rule:
+                    run([*ip, family, "rule", "del", "priority", str(priority)])
+            with contextlib.suppress(subprocess.CalledProcessError):
+                run([*ip, family, "route", "flush", "table", table])
+        with contextlib.suppress(subprocess.CalledProcessError):
+            run([*ip, "link", "del", shared("LOCACHY_CLASH_DEVICE")])
+    elif args.layer == "tor" and not claim:
+        (TOR_RUN / "tor.pid").unlink(missing_ok=True)
+    if claim:
+        print(token)
+    else:
+        state["daemons"][args.layer] = {"token": "", "state": "failed" if args.failed else "stopped",
+                                        "error": args.failed}
+        save()
     return 0
 
 
-def status(text):
-    state = load_state()
+def status(text, state):
     state["configured"] = configured()
     if state["applied"] is not None and state["applied_boot"] != locachy_sys.read_text_or("/proc/sys/kernel/random/boot_id"):
         state["applied"] = None  # tables of an earlier boot
@@ -484,26 +524,35 @@ def main():
     })
     args = parser.parse_args()
     try:
-        if args.command == "daemon":
-            return daemon(args)
         with locachy_config.file_lock(STATE / "policy.lock"):
-            if args.command == "status":
-                return status(args.text)
             if args.command == "lan":
                 # Refresh Tor's local networks without adding/removing tables.
                 if Path("/run/netns", NS).exists() and configured()["tor"] != "off":
                     subprocess.run(["bash", TOR_ENFORCE, "lan-locked"],
                                    env=dict(os.environ, LOCACHY_TOR_NETNS=NS), timeout=30, check=True)
                 return 0
-            target = configured()
-            if args.command == "set":
-                for layer in ("tor", "clash"):
-                    if getattr(args, layer) is not None:
-                        target[layer] = getattr(args, layer)
-                if why := refused(target):
-                    print(f"network policy: refused: {why}", file=sys.stderr)
-                    return 2
-            transition(target, commit=args.command == "set")
+            if args.command in ("set", "reconcile"):
+                target = configured()
+                if args.command == "set":
+                    for layer in ("tor", "clash"):
+                        if getattr(args, layer) is not None:
+                            target[layer] = getattr(args, layer)
+                    if why := refused(target):
+                        print(f"network policy: refused: {why}", file=sys.stderr)
+                        return 2
+            state_path = STATE / "status.json"
+            try:
+                state = locachy_config.read_json(state_path, {})
+            except ValueError:
+                state = {}
+            state = {"desired": None, "applied": None, "applied_boot": "", "phase": "unknown",
+                     "error": "", "generation": "", "guard": False, "daemons": {}, **state}
+            if args.command == "status":
+                return status(args.text, state)
+            save = partial(locachy_config.write_json_atomic, state_path, state, indent=None)
+            if args.command == "daemon":
+                return daemon(args, state, save)
+            transition(target, commit=args.command == "set", state=state, save=save)
             return 0
     except Failed as error:
         print(f"network policy: failed, the network is blocked: {error}", file=sys.stderr)

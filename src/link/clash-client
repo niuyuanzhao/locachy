@@ -34,16 +34,10 @@
 set -u
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
-    # shellcheck source=locachy_rc.sh
-    . "$SELF_DIR/locachy_rc.sh"
-elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
-    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
-    . /usr/local/lib/locachy/locachy_rc.sh
-else
-    echo "clash-client: locachy_rc.sh is not installed" >&2
-    exit 1
-fi
+_rc_sh=$SELF_DIR/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+# shellcheck source=locachy_rc.sh
+. "$_rc_sh" || exit 1
 
 STATE=${LOCACHY_CLASH_STATE:-/var/lib/locachy/clash}
 NS=${LOCACHY_CLASH_NETNS:-$LOCACHY_NETNS_DEFAULT}
@@ -78,10 +72,6 @@ DST-PORT,123,DIRECT"
 # they cannot be read (said), what was read last stays: nothing is restarted
 # on a failed read.
 rc_tor_on=0 rc_clash_on=0 rc_tor_front=none rc_clash_mode=tun
-read_rc_state() {
-    locachy_read_network_rc || return 0
-    [ "$rc_tor_on" = 1 ] || rc_tor_front=none
-}
 
 # The configuration from what the subscription gave (FILE): a Clash
 # configuration (it has proxies:) with LOCachy's keys in place of its own and
@@ -204,11 +194,7 @@ if [ "${1:-}" = --config ]; then
     exit 0
 fi
 
-in_ns() {
-    locachy_netns_run "$NS" "$@"
-}
-
-enforce_rules() {
+if [ "${1:-}" = --rules ]; then
     cat <<EOF
 table $ENFORCE_TABLE
 delete table $ENFORCE_TABLE
@@ -230,43 +216,29 @@ table $ENFORCE_TABLE {
     }
 }
 EOF
-}
-
-case "${1:-}" in
---rules) enforce_rules; exit 0 ;;
-esac
-
-layer_claim clash || exit 1
+    exit 0
+fi
 
 # The subscription, asked as a Clash client (which most give their
 # configuration to), into subscription.yaml.
 fetch() {
-    in_ns setpriv --regid="$CLASH_GID" --clear-groups -- \
+    locachy_netns_run "$NS" setpriv --regid="$CLASH_GID" --clear-groups -- \
         curl -fsSL --max-time 60 -A "clash.meta" -o "$STATE/subscription.yaml.new" "$(cat "$STATE/subscription")" &&
         [ -s "$STATE/subscription.yaml.new" ] && mv "$STATE/subscription.yaml.new" "$STATE/subscription.yaml"
 }
 
 pid=
-idle_open=0
-trap 'layer_exit "$pid"' EXIT
-trap 'exit 0' TERM INT
-idle_setup || exit 1
-
-epoch_now() {
-    if ! printf -v "$1" '%(%s)T' -1 2>/dev/null; then
-        printf -v "$1" '%s' "$(date +%s)"
-    fi
-}
+layer_claim clash 'layer_exit "$pid"' || exit 1
 
 until [ -e "/run/netns/$NS" ]; do
     idle_wait 1
 done
 layer_policy reconcile || exit 1
-read_rc_state
+locachy_read_rc_state active-front
 wait_policy="$rc_clash_mode:$rc_tor_front"
 
 until [ -x "$MIHOMO" ] && [ -s "$STATE/subscription" ]; do
-    read_rc_state
+    locachy_read_rc_state active-front
     if [ "$rc_clash_mode:$rc_tor_front" != "$wait_policy" ]; then
         layer_policy reconcile || exit 1
         wait_policy="$rc_clash_mode:$rc_tor_front"
@@ -278,7 +250,7 @@ mkdir -p "$STATE"
 [ -s "$STATE/secret" ] || od -An -tx1 -N16 /dev/urandom | tr -d ' \n' >"$STATE/secret"
 while :; do
     layer_policy reconcile || exit 1
-    read_rc_state
+    locachy_read_rc_state active-front
     mode=$rc_clash_mode
     tor=$rc_tor_front
     layer_watch_file "$STATE/subscription" "$POLICY_STATE/clash-sub.$$.stamp"
@@ -296,7 +268,7 @@ while :; do
         idle_wait 5
         continue
     fi
-    if ! in_ns timeout 120 setpriv --regid="$CLASH_GID" --clear-groups --no-new-privs -- \
+    if ! locachy_netns_run "$NS" timeout 120 setpriv --regid="$CLASH_GID" --clear-groups --no-new-privs -- \
         "$MIHOMO" -t -d "$STATE" -f "$STATE/config.yaml.new" >"$STATE/test.log" 2>&1; then
         rm -f "$STATE/config.yaml.new"
         prev_policy=
@@ -324,13 +296,13 @@ done
 
 layer_policy reconcile || exit 1
 if [ "$tor" = bridges ] && [ "$mode" = tun ]; then
-    if ! in_ns ip -4 rule add fwmark "$OVER_TOR_MARK" lookup main priority "$OVER_TOR_RULE"; then
+    if ! locachy_netns_run "$NS" ip -4 rule add fwmark "$OVER_TOR_MARK" lookup main priority "$OVER_TOR_RULE"; then
         echo "clash-client: failed to add policy rule $OVER_TOR_RULE in $NS" >&2
         layer_exit "$pid" --failed "failed to add policy rule $OVER_TOR_RULE"
         exit 1
     fi
 fi
-# Not through in_ns: in the background, a function is a shell of its own, and
+# Not through locachy_netns_run: in the background, a function is a shell of its own, and
 # $! would be that shell, not mihomo (ip netns exec and setpriv become mihomo).
 # --pdeathsig: mihomo dies with this shell, even when it is SIGKILLed. It
 # inherits the lifecycle lock (fd 9), so no next generation starts while it lives.
@@ -340,18 +312,18 @@ ip netns exec "$NS" setpriv --regid="$CLASH_GID" --clear-groups --no-new-privs -
 pid=$!
 echo "clash-client: mihomo running ($mode) in $NS (pid $pid)"
 
-epoch_now fetched
+locachy_epoch_now fetched
 while kill -0 "$pid" 2>/dev/null; do
     idle_wait 5
     changed=
-    read_rc_state
+    locachy_read_rc_state active-front
     [ "$rc_clash_mode" = "$mode" ] || changed="the mode"
     [ "$rc_tor_front" = "$tor" ] || changed="Tor's arrangement"
     if [ ! -r "$STATE/subscription" ] || layer_file_changed; then
         changed="the subscription"
     fi
     if [ -z "$changed" ]; then
-        epoch_now now_ts
+        locachy_epoch_now now_ts
         if [ $((now_ts - fetched)) -ge 86400 ]; then
             fetched=$now_ts
             old=$(sha256sum <"$STATE/subscription.yaml")
@@ -360,8 +332,7 @@ while kill -0 "$pid" 2>/dev/null; do
     fi
     if [ -n "$changed" ]; then
         echo "clash-client: $changed changed: starting again"
-        kill "$pid"
-        wait "$pid"
+        layer_stop_child "$pid"
         pid=
         layer_policy reconcile || exit 1
         exit 0

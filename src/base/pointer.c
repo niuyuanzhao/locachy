@@ -46,7 +46,6 @@
 #define CLICK_S 0.4        /* a second press within this is a double click */
 #define SCROLL_PIXELS 15.0 /* touchpad and TrackPoint scrolling per wheel step */
 #define TOUCHES 10
-#define HOLD_S 0.5         /* a touch held this long, unmoved, is a right click */
 #define SLOP_MM 3.0        /* a touch that moved less than this has not moved */
 #define DOUBLE_TAP_MM 6.0  /* a second tap within this of the first: a double click */
 #define PINCH_STEP 0.03    /* pinches are reported in steps of this much */
@@ -68,29 +67,39 @@ static int pointer_lend_match(const unsigned long *keys, const unsigned long *re
     return mouse || touch || tablet || keyboard;
 }
 
+struct pointer_lease_scan { int *fds; char (*paths)[POINTER_PATH]; size_t n, max; };
+
+static int pointer_lend_visit(const char *path, void *arg)
+{
+    struct pointer_lease_scan *s = arg;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    unsigned long keys[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
+    unsigned long rel[REL_MAX / (8 * sizeof(long)) + 1] = { 0 };
+    unsigned long abs[ABS_MAX / (8 * sizeof(long)) + 1] = { 0 };
+    ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+    ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel);
+    ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs);
+    if (!pointer_lend_match(keys, rel, abs) || input_suppressed_fd(fd)) { close(fd); return 0; }
+    int *p = realloc(s->fds, (s->n + 1) * sizeof *p);
+    if (!p) { int error = errno; close(fd); errno = error; return -1; }
+    s->fds = p;
+    base_copy_z(s->paths[s->n], POINTER_PATH, path);
+    s->fds[s->n++] = fd;
+    return s->n == s->max;
+}
+
 int *pointer_lend(size_t *count, char paths[][POINTER_PATH], size_t max)
 {
-    int *fds = NULL;
-    *count = 0;
-    for (int i = 0; i < 64 && *count < max; i++) {
-        char path[POINTER_PATH];
-        snprintf(path, sizeof path, "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) continue;
-        unsigned long keys[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
-        unsigned long rel[REL_MAX / (8 * sizeof(long)) + 1] = { 0 };
-        unsigned long abs[ABS_MAX / (8 * sizeof(long)) + 1] = { 0 };
-        ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
-        ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel);
-        ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs);
-        if (!pointer_lend_match(keys, rel, abs) || input_suppressed_fd(fd)) { close(fd); continue; }
-        int *p = realloc(fds, (*count + 1) * sizeof *p);
-        if (!p) { close(fd); pointer_take_back(fds, *count); *count = 0; return NULL; }
-        fds = p;
-        base_copy_z(paths[*count], POINTER_PATH, path);
-        fds[(*count)++] = fd;
+    struct pointer_lease_scan s = { .paths = paths, .max = max };
+    if (max && base_input_event_each(pointer_lend_visit, &s) < 0) {
+        say("pointer: scan /dev/input: %s", strerror(errno));
+        pointer_take_back(s.fds, s.n);
+        s.fds = NULL;
+        s.n = 0;
     }
-    return fds;
+    *count = s.n;
+    return s.fds;
 }
 
 void pointer_take_back(int *fds, size_t count)
@@ -141,14 +150,14 @@ static double touch_w_mm, touch_h_mm; /* the touch screen's size; ppmm follows t
 static struct touch { int down; double x, y, xmm, ymm; } touches[TOUCHES];
 static enum { TOUCH_IDLE, TOUCH_PENDING, TOUCH_SCROLL, TOUCH_TWO, TOUCH_DONE } touch_state;
 static int touch_first, touch_second; /* their slots */
-static double touch_x0, touch_y0, touch_xmm0, touch_ymm0; /* where the first went down */
+static struct touch touch_origin;   /* where the first finger went down */
 static int touch_col, touch_row;     /* the cell its scrolling has reached */
 static double pinch_last;            /* finger distance (mm), or libinput's scale, last reported */
 /* Direct-mode on-screen keyboard hit-testing (screen.c): weak so pointer-only
  * tests and process 1 link cleanly without screen.c. */
 __attribute__((weak)) int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y);
 static uint32_t osk_touch_slots;     /* touch slots currently owned by direct OSK */
-static int osk_mouse_grab;           /* the button (BTN_LEFT, BTN_MIDDLE) whose press the screen took */
+static uint32_t osk_mouse_grab;      /* the button (BTN_LEFT, BTN_MIDDLE) whose press the screen took */
 #define OSK_MOUSE_SLOT 30            /* synthetic slot id for mouse testing of direct OSK */
 
 /* The cell at (x, y) and its output: when extended, the output's own cells
@@ -189,9 +198,6 @@ static void push(struct pointer_event e)
     if (qlen == QUEUE) { qhead = (qhead + 1) % QUEUE; qlen--; } /* the oldest goes */
     queue[(qhead + qlen++) % QUEUE] = e;
 }
-
-/* What libinput's events become (unused where it is not built in: process 1). */
-#define EVENTS __attribute__((unused))
 
 static void scroll_boundary(int phase)
 {
@@ -248,43 +254,35 @@ static void touch_reset(void);
 
 static void raw_reset(int emit_cancel)
 {
-    raw_head = raw_len = 0;
+    raw_head = 0;
     raw_tablet_buttons = 0;
-    raw_wake = 0;
-    if (emit_cancel && raw_direct) {
-        /* All contacts and tool state ended: the consumer releases what it sent. */
-        raw_queue[0] = (struct pointer_raw_event){ .kind = POINTER_RAW_CANCEL, .slot = -1 };
-        raw_len = 1;
-        raw_wake = 1;
-    }
+    raw_len = raw_wake = emit_cancel && raw_direct;
+    /* Tell the consumer to release all contacts and tools it sent. */
+    if (raw_len) raw_queue[0] = (struct pointer_raw_event){ .kind = POINTER_RAW_CANCEL, .slot = -1 };
 }
 
 /* Shed droppable events first: oldest tablet axis, then oldest move-only touch
  * frame. Never drop proximity/tip/button or touch down/up/cancel silently. */
 static int raw_shed(void)
 {
-    int start = -1, count = 0;
+    int start = -1, count = 0, frame = 0, moves = 0;
     for (int i = 0; i < raw_len; i++) {
-        if (raw_queue[(raw_head + i) % RAW_QUEUE].kind == POINTER_RAW_TABLET_AXIS) {
+        enum pointer_raw_kind kind = raw_queue[(raw_head + i) % RAW_QUEUE].kind;
+        if (kind == POINTER_RAW_TABLET_AXIS) {
             start = i;
             count = 1;
             break;
         }
-    }
-    for (int s = 0; start < 0 && s < raw_len;) {
-        int end = s, only_move = 0, has_other = 0;
-        while (end < raw_len) {
-            enum pointer_raw_kind k = raw_queue[(raw_head + end++) % RAW_QUEUE].kind;
-            if (k == POINTER_RAW_TOUCH_FRAME) break;
-            if (k == POINTER_RAW_TOUCH_MOVE) only_move = 1;
-            else has_other = 1;
+        if (kind == POINTER_RAW_TOUCH_FRAME) {
+            if (start < 0 && moves > 0 && moves == i - frame) {
+                start = frame;
+                count = i + 1 - frame;
+            }
+            frame = i + 1;
+            moves = 0;
+        } else if (kind == POINTER_RAW_TOUCH_MOVE) {
+            moves++;
         }
-        if (only_move && !has_other && end > s &&
-            raw_queue[(raw_head + end - 1) % RAW_QUEUE].kind == POINTER_RAW_TOUCH_FRAME) {
-            start = s;
-            count = end - s;
-        }
-        s = end;
     }
     if (start < 0) return 0;
     for (int i = start; i + count < raw_len; i++) {
@@ -300,30 +298,25 @@ static void raw_push(struct pointer_raw_event e, double x, double y, int ax, int
 {
     if (!raw_direct) return;
     e.x = x; e.y = y; e.area_x = ax; e.area_y = ay; e.area_w = w; e.area_h = h;
-    if (raw_len > 0 && e.kind == POINTER_RAW_TABLET_AXIS) {
-        struct pointer_raw_event *tail = &raw_queue[(raw_head + raw_len - 1) % RAW_QUEUE];
-        if (tail->kind == POINTER_RAW_TABLET_AXIS) {
-            *tail = e; /* axis samples coalesce while unread */
-            raw_wake = 1;
-            return;
-        }
-    }
-    if (raw_len == RAW_QUEUE && !raw_shed()) {
+    int tail = (raw_head + raw_len - 1 + RAW_QUEUE) % RAW_QUEUE;
+    /* Axis samples coalesce while unread. */
+    if (raw_len && e.kind == POINTER_RAW_TABLET_AXIS && raw_queue[tail].kind == e.kind) {
+        raw_queue[tail] = e;
+    } else if (raw_len < RAW_QUEUE || raw_shed()) {
+        raw_queue[(raw_head + raw_len++) % RAW_QUEUE] = e;
+    } else {
         /* Only non-droppable transitions remain: collapse to cancel. */
         raw_reset(1);
-        return;
     }
-    raw_queue[(raw_head + raw_len++) % RAW_QUEUE] = e;
     raw_wake = 1;
 }
 
 int pointer_raw_direct(int on)
 {
     int old = raw_direct;
-    int next = on & (POINTER_RAW_TOUCH | POINTER_RAW_TABLET);
-    raw_direct = next;
+    raw_direct = on & (POINTER_RAW_TOUCH | POINTER_RAW_TABLET);
     raw_reset(0);
-    if ((old ^ next) & POINTER_RAW_TOUCH) touch_reset();
+    if ((old ^ raw_direct) & POINTER_RAW_TOUCH) touch_reset();
     return old;
 }
 
@@ -338,66 +331,78 @@ int pointer_raw_next(struct pointer_raw_event *out)
 
 int pointer_raw_pending(void) { return raw_direct && raw_len > 0; }
 
-EVENTS static void raw_touch_event(enum pointer_raw_kind kind, int32_t slot, double x, double y,
+__attribute__((unused))
+static void raw_touch_event(enum pointer_raw_kind kind, int32_t slot, double x, double y,
                                    double xmm, double ymm, int ax, int ay, int w, int h)
 {
     if (!(raw_direct & POINTER_RAW_TOUCH)) return;
     raw_push((struct pointer_raw_event){ .kind = kind, .slot = slot, .xmm = xmm, .ymm = ymm }, x, y, ax, ay, w, h);
 }
 
-/* Queue tablet event e (its kind and own fields set) with what every tablet
- * event carries: the tool, no touch slot, the buttons held now. */
-EVENTS static void raw_tablet_push(struct pointer_raw_event e, enum pointer_tablet_tool tool, uint64_t serial,
-                                   uint64_t tool_id, uint32_t caps, double x, double y, int ax, int ay, int w, int h)
+/* Apply the tablet transition before queuing the tool and its new button state. */
+static void raw_tablet_push(struct pointer_raw_event e, enum pointer_tablet_tool tool, uint64_t serial,
+                            uint64_t tool_id, uint32_t caps, double x, double y, int ax, int ay, int w, int h)
 {
     if (!(raw_direct & POINTER_RAW_TABLET)) return;
+    if (e.kind == POINTER_RAW_TABLET_PROXIMITY && !e.proximity_in) raw_tablet_buttons = 0;
+    if (e.kind == POINTER_RAW_TABLET_TIP || e.kind == POINTER_RAW_TABLET_BUTTON) {
+        int tip = e.kind == POINTER_RAW_TABLET_TIP;
+        uint32_t code = tip ? BTN_TOUCH : e.button;
+        uint32_t mask = code == BTN_TOUCH ? 1u << 0 : code == BTN_STYLUS ? 1u << 1 :
+                        code == BTN_STYLUS2 ? 1u << 2 : code == BTN_STYLUS3 ? 1u << 3 : 0;
+        int pressed = tip ? e.tip_down : e.button_state;
+        raw_tablet_buttons = pressed ? raw_tablet_buttons | mask : raw_tablet_buttons & ~mask;
+    }
     e.slot = -1; e.tool = tool; e.serial = serial; e.tool_id = tool_id;
     e.caps = caps; e.buttons = raw_tablet_buttons;
     raw_push(e, x, y, ax, ay, w, h);
 }
 
-EVENTS static void raw_tablet_proximity(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
-                                        uint32_t caps, int in, double x, double y, int ax, int ay, int w, int h)
+__attribute__((unused))
+static void raw_tablet_proximity(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
+                                 uint32_t caps, int in, double x, double y, int ax, int ay, int w, int h)
 {
-    if (!(raw_direct & POINTER_RAW_TABLET)) return;
-    if (!in) raw_tablet_buttons = 0;
     raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY, .proximity_in = !!in },
                     tool, serial, tool_id, caps, x, y, ax, ay, w, h);
 }
 
-EVENTS static void raw_tablet_axis(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
-                                   uint32_t caps, double x, double y, double pressure,
-                                   double tilt_x, double tilt_y, double distance, double rotation,
-                                   int ax, int ay, int w, int h)
+/* Sample injectors for the non-libinput tests. */
+static void raw_tablet_sample(enum pointer_raw_kind kind, int tip_down, enum pointer_tablet_tool tool,
+                              uint64_t serial, uint64_t tool_id, uint32_t caps, double x, double y,
+                              double pressure, double tilt_x, double tilt_y, double distance, double rotation,
+                              int ax, int ay, int w, int h)
 {
-    raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS, .pressure = pressure,
+    raw_tablet_push((struct pointer_raw_event){ .kind = kind, .tip_down = !!tip_down, .pressure = pressure,
                                                 .tilt_x = tilt_x, .tilt_y = tilt_y, .distance = distance,
                                                 .rotation = rotation },
                     tool, serial, tool_id, caps, x, y, ax, ay, w, h);
 }
 
-EVENTS static void raw_tablet_tip(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
-                                  uint32_t caps, int down, double x, double y, double pressure,
-                                  double tilt_x, double tilt_y, double distance, double rotation,
-                                  int ax, int ay, int w, int h)
+__attribute__((unused))
+static void raw_tablet_axis(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
+                            uint32_t caps, double x, double y, double pressure,
+                            double tilt_x, double tilt_y, double distance, double rotation,
+                            int ax, int ay, int w, int h)
 {
-    if (!(raw_direct & POINTER_RAW_TABLET)) return;
-    if (down) raw_tablet_buttons |= 1u << 0;
-    else raw_tablet_buttons &= ~(1u << 0);
-    raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_TIP, .tip_down = !!down,
-                                                .pressure = pressure, .tilt_x = tilt_x, .tilt_y = tilt_y,
-                                                .distance = distance, .rotation = rotation },
-                    tool, serial, tool_id, caps, x, y, ax, ay, w, h);
+    raw_tablet_sample(POINTER_RAW_TABLET_AXIS, 0, tool, serial, tool_id, caps, x, y,
+                      pressure, tilt_x, tilt_y, distance, rotation, ax, ay, w, h);
 }
 
-EVENTS static void raw_tablet_button(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
-                                     uint32_t caps, uint32_t code, int pressed, double x, double y,
-                                     int ax, int ay, int w, int h)
+__attribute__((unused))
+static void raw_tablet_tip(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
+                           uint32_t caps, int down, double x, double y, double pressure,
+                           double tilt_x, double tilt_y, double distance, double rotation,
+                           int ax, int ay, int w, int h)
 {
-    if (!(raw_direct & POINTER_RAW_TABLET)) return;
-    uint32_t mask = code == BTN_TOUCH ? 1u << 0 : code == BTN_STYLUS ? 1u << 1 :
-                    code == BTN_STYLUS2 ? 1u << 2 : code == BTN_STYLUS3 ? 1u << 3 : 0;
-    if (mask) raw_tablet_buttons = pressed ? (raw_tablet_buttons | mask) : (raw_tablet_buttons & ~mask);
+    raw_tablet_sample(POINTER_RAW_TABLET_TIP, down, tool, serial, tool_id, caps, x, y,
+                      pressure, tilt_x, tilt_y, distance, rotation, ax, ay, w, h);
+}
+
+__attribute__((unused))
+static void raw_tablet_button(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
+                              uint32_t caps, uint32_t code, int pressed, double x, double y,
+                              int ax, int ay, int w, int h)
+{
     raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON, .button = code,
                                                 .button_state = !!pressed },
                     tool, serial, tool_id, caps, x, y, ax, ay, w, h);
@@ -411,26 +416,10 @@ static void show_cursor(void)
 }
 
 /* The screen the pointer is on, framed when there are several. */
-static void hover(void)
+static void pointer_hover(void)
 {
     if (screen_desk_count() <= 1) return;
     screen_hover(away || nmice == 0 ? -1 : screen_is_extended() ? screen_output_at((int)px, (int)py, NULL, NULL) : 0);
-}
-
-/* The pointer went onto another program's screen, at (gx, gy) on the
- * desktop: process 1 gives it the devices; here it is gone until it comes
- * back (pointer_came) or the screen is taken again. */
-static void leave(int gx, int gy)
-{
-    char x[16], y[16];
-    snprintf(x, sizeof x, "%d", gx);
-    snprintf(y, sizeof y, "%d", gy);
-    const char *const fields[] = { "pointer-leave", x, y, NULL };
-    if (control_fd() < 0 || control_send_fields(control_fd(), fields) < 0) return;
-    scroll_finish(SCROLL_CANCEL);
-    away = 1;
-    show_cursor();
-    screen_hover(-1);
 }
 
 /* What absolute devices (touch screens, pens, absolute mice) point at, at
@@ -438,7 +427,8 @@ static void leave(int gx, int gy)
  * internal panel) in desktop coordinates, its native pixels over its scale,
  * whatever output is drawn on. *transform (optional) receives that output's
  * wl_output transform (0..3) so normalized device coordinates turn to match. */
-EVENTS static void absolute_area(int *x, int *y, int *w, int *h, int *transform)
+__attribute__((unused))
+static void absolute_area(int *x, int *y, int *w, int *h, int *transform)
 {
     struct screen_output o;
     int got = screen_output_get(0, &o) == 0;
@@ -453,7 +443,8 @@ EVENTS static void absolute_area(int *x, int *y, int *w, int *h, int *transform)
 
 /* Map normalized device coordinates (nx, ny in [0, 1]) through the target
  * output's transform before scaling into its area (ax, ay, w, h). */
-EVENTS static void absolute_map_norm(double nx, double ny, int ax, int ay, int w, int h, int transform,
+__attribute__((unused))
+static void absolute_map_norm(double nx, double ny, int ax, int ay, int w, int h, int transform,
                                      double *ox, double *oy)
 {
     monitor_transform_point(transform, &nx, &ny);
@@ -470,7 +461,7 @@ static void cursor_move_to(int x, int y)
 
 /* The pointer at (px, py), kept on the picture; onto another program's
  * screen, unless a button is held (a drag stays). */
-EVENTS static void moved_delta(double dx, double dy)
+static void moved_delta(double dx, double dy)
 {
     int w, h, gx, gy;
     if (away) return;
@@ -484,10 +475,23 @@ EVENTS static void moved_delta(double dx, double dy)
         px = px < 0 ? 0 : px > w - 1 ? w - 1 : px;
         py = py < 0 ? 0 : py > h - 1 ? h - 1 : py;
     }
-    if (crossing) { leave(gx, gy); return; }
+    if (crossing) {
+        /* Process 1 hands the devices to the other program. */
+        char x[16], y[16];
+        snprintf(x, sizeof x, "%d", gx);
+        snprintf(y, sizeof y, "%d", gy);
+        const char *const fields[] = { "pointer-leave", x, y, NULL };
+        if (control_fd() >= 0 && control_send_fields(control_fd(), fields) >= 0) {
+            scroll_finish(SCROLL_CANCEL);
+            away = 1;
+            show_cursor();
+            screen_hover(-1);
+        }
+        return;
+    }
     int ix = (int)px, iy = (int)py;
     cursor_move_to(ix, iy);
-    hover();
+    pointer_hover();
     if (osk_mouse_grab == BTN_LEFT && screen_osk_pointer) {
         screen_osk_pointer(SCREEN_OSK_MOVE, OSK_MOUSE_SLOT, ix, iy);
         return;
@@ -496,20 +500,21 @@ EVENTS static void moved_delta(double dx, double dy)
     push((struct pointer_event){ .x = ix, .y = iy, .dx = dx, .dy = dy });
 }
 
-EVENTS static void moved(void) { moved_delta(0, 0); }
+static void moved(void) { moved_delta(0, 0); }
 
-static int button_mask(int code)
-{
-    return code == BTN_LEFT ? 1 : code == BTN_RIGHT ? 2 : code == BTN_MIDDLE ? 4 : 0;
-}
+/* The array index is the bit in held, in cancelled-release order. */
+static const int pointer_buttons[] = { BTN_LEFT, BTN_RIGHT, BTN_MIDDLE };
 
 /* A press or release of an evdev button code; a second press within slack
  * pixels of the first (and soon) is a double click. */
-EVENTS static void press(int code, int pressed, int slack)
+static void press(int code, int pressed, int slack)
 {
-    int mask = button_mask(code);
+    size_t i = 0;
+    while (i < sizeof pointer_buttons / sizeof *pointer_buttons && pointer_buttons[i] != code) i++;
+    if (i == sizeof pointer_buttons / sizeof *pointer_buttons) return;
+    int mask = 1 << i;
     /* A release received after ownership was lost has no matching press. */
-    if (!mask || (!pressed && !(held & mask))) return;
+    if (!pressed && !(held & mask)) return;
     held = pressed ? held | mask : held & ~mask;
     struct pointer_event e = { .x = (int)px, .y = (int)py, .button = code, .pressed = pressed };
     if (pressed) {
@@ -533,13 +538,14 @@ EVENTS static void press(int code, int pressed, int slack)
     push(e);
 }
 
-EVENTS static void button(int code, int pressed)
+__attribute__((unused))
+static void button(int code, int pressed)
 {
     press(code, pressed, 4 * (int)(screen_scale() + 0.5));
 }
 
 /* Scrolling, in wheel steps positive down, as libinput gives it. */
-EVENTS static void scroll(double v, double h)
+static void scroll(double v, double h)
 {
     scroll_v += v;
     scroll_h += h;
@@ -556,103 +562,92 @@ EVENTS static void scroll(double v, double h)
 }
 
 /* Each zero-valued axis ends only that axis, not the other one's scroll. */
-EVENTS static void scroll_input(int source, double v, double h, int axes, void *device)
+__attribute__((unused))
+static void scroll_input(int source, double v, double h, int axes, void *device)
 {
     if (v != 0 || h != 0) scroll_begin(source, 0, (int)px, (int)py, device);
     else if (source != scroll_source || device != scroll_device) return;
-    if (axes & 1) scroll_axes = v != 0 ? scroll_axes | 1 : scroll_axes & ~1;
-    if (axes & 2) scroll_axes = h != 0 ? scroll_axes | 2 : scroll_axes & ~2;
+    int active = (v != 0 ? 1 : 0) | (h != 0 ? 2 : 0);
+    scroll_axes = (scroll_axes & ~(axes & 3)) | (active & axes);
     scroll(v, h);
     if (source != SCROLL_WHEEL && !scroll_axes) scroll_finish(SCROLL_END);
 }
 
-/* The touch screen's hold timer (none without libinput: tests call
- * touch_timer themselves); 0 disarms it. */
-EVENTS static void arm(double seconds)
+/* A touch held still for half a second is a right click. */
+static void arm_hold(int on)
 {
-    if (timer_fd < 0) return;
-    int want = seconds > 0;
-    if (!want && !timer_armed) return;
-    struct itimerspec t = { .it_value = { (time_t)seconds, (long)((seconds - (double)(time_t)seconds) * 1e9) } };
+    if (timer_fd < 0 || (!on && !timer_armed)) return;
+    struct itimerspec t = { .it_value.tv_nsec = on ? 500000000L : 0 };
     timerfd_settime(timer_fd, 0, &t, NULL);
-    timer_armed = want;
+    timer_armed = on;
 }
 
 /* A click where the touch went down; double taps by millimetres. */
-EVENTS static void tap(int code)
+static void tap(int code)
 {
     int slack = (int)(DOUBLE_TAP_MM * touch_ppmm);
-    px = touch_x0;
-    py = touch_y0;
+    px = touch_origin.x;
+    py = touch_origin.y;
     cursor_move_to((int)px, (int)py);
     press(code, 1, slack);
     press(code, 0, slack);
 }
 
-static double fingers_apart(void)
+/* The pair's centre in canvas pixels and its separation in millimetres. */
+static double touch_pair(double *x, double *y)
 {
     const struct touch *a = &touches[touch_first], *b = &touches[touch_second];
-    return sqrt((a->xmm - b->xmm) * (a->xmm - b->xmm) + (a->ymm - b->ymm) * (a->ymm - b->ymm));
+    double dx = a->xmm - b->xmm, dy = a->ymm - b->ymm;
+    *x = (a->x + b->x) / 2;
+    *y = (a->y + b->y) / 2;
+    return sqrt(dx * dx + dy * dy);
 }
 
-/* Scrolling by a finger at (x, y): a wheel step for each row (a horizontal
- * one for each column) it went, the content following the finger, reported
- * where the touch began. */
-EVENTS static void drag(double x, double y)
+static void emit_pinch(int x, int y, double metric)
 {
-    int col, row;
-    if (cell_at((int)x, (int)y, &col, &row) < 0) return;
-    if (row != touch_row || col != touch_col) {
-        scroll_begin(SCROLL_TOUCH, touch_state == TOUCH_TWO ? 2 : 1, (int)touch_x0, (int)touch_y0, NULL);
-        push((struct pointer_event){ .x = (int)touch_x0, .y = (int)touch_y0,
-                                     .wheel = row - touch_row, .hwheel = touch_col - col,
-                                     .scroll_source = SCROLL_TOUCH, .scroll_phase = SCROLL_UPDATE,
-                                     .scroll_fingers = scroll_fingers });
-        touch_row = row;
-        touch_col = col;
-    }
-}
-
-EVENTS static void emit_pinch(int x, int y, double metric)
-{
-    if (pinch_last > 0 && fabs(metric / pinch_last - 1) >= PINCH_STEP) {
-        push((struct pointer_event){ .x = x, .y = y, .gesture = GESTURE_PINCH, .scale = metric / pinch_last });
+    if (!(pinch_last > 0)) return;
+    double scale = metric / pinch_last;
+    if (fabs(scale - 1) >= PINCH_STEP) {
+        push((struct pointer_event){ .x = x, .y = y, .gesture = GESTURE_PINCH, .scale = scale });
         pinch_last = metric;
     }
 }
 
-EVENTS static void touch_down(int slot, double x, double y, double xmm, double ymm)
+__attribute__((unused))
+static void touch_down(int slot, double x, double y, double xmm, double ymm)
 {
     if (slot < 0 || slot >= TOUCHES) return;
-    if (!raw_direct && screen_osk_pointer && slot < 32 &&
-        screen_osk_pointer(SCREEN_OSK_DOWN, slot, (int)x, (int)y)) {
-        osk_touch_slots |= (1u << slot);
-        if (!touch_hid) { touch_hid = 1; show_cursor(); }
-        return;
-    }
-    touches[slot] = (struct touch){ 1, x, y, xmm, ymm };
+    int grabbed = !raw_direct && screen_osk_pointer && slot < 32 &&
+                  screen_osk_pointer(SCREEN_OSK_DOWN, slot, (int)x, (int)y);
+    struct touch contact = { 1, x, y, xmm, ymm };
+    if (grabbed) osk_touch_slots |= 1u << slot;
+    else touches[slot] = contact;
     if (!touch_hid) { touch_hid = 1; show_cursor(); }
+    if (grabbed) return;
     if (touch_state == TOUCH_IDLE) {
         touch_state = TOUCH_PENDING;
         touch_first = slot;
-        touch_x0 = x; touch_y0 = y; touch_xmm0 = xmm; touch_ymm0 = ymm;
+        touch_origin = contact;
         cell_at((int)x, (int)y, &touch_col, &touch_row);
-        arm(HOLD_S);
-    } else if ((touch_state == TOUCH_PENDING || touch_state == TOUCH_SCROLL) && slot != touch_first) {
-        if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_CANCEL);
-        touch_state = TOUCH_TWO;
-        touch_second = slot;
-        pinch_last = fingers_apart();
-        cell_at((int)((touches[touch_first].x + x) / 2), (int)((touches[touch_first].y + y) / 2),
-                &touch_col, &touch_row);
-        arm(0);
-    } else if (touch_state == TOUCH_TWO && slot != touch_first && slot != touch_second) {
-        if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_CANCEL);
-        touch_state = TOUCH_DONE;
+        arm_hold(1);
+        return;
     }
+    if (slot == touch_first || touch_state == TOUCH_DONE ||
+        (touch_state == TOUCH_TWO && slot == touch_second)) return;
+    if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_CANCEL);
+    if (touch_state == TOUCH_TWO) {
+        touch_state = TOUCH_DONE;
+        return;
+    }
+    touch_state = TOUCH_TWO;
+    touch_second = slot;
+    pinch_last = touch_pair(&x, &y);
+    cell_at((int)x, (int)y, &touch_col, &touch_row);
+    arm_hold(0);
 }
 
-EVENTS static void touch_motion(int slot, double x, double y, double xmm, double ymm)
+__attribute__((unused))
+static void touch_motion(int slot, double x, double y, double xmm, double ymm)
 {
     if (slot < 0 || slot >= TOUCHES) return;
     if (!raw_direct && slot < 32 && (osk_touch_slots & (1u << slot))) {
@@ -662,21 +657,31 @@ EVENTS static void touch_motion(int slot, double x, double y, double xmm, double
     if (!touches[slot].down) return;
     touches[slot] = (struct touch){ 1, x, y, xmm, ymm };
     if (touch_state == TOUCH_PENDING && slot == touch_first &&
-        hypot(xmm - touch_xmm0, ymm - touch_ymm0) >= SLOP_MM) {
+        hypot(xmm - touch_origin.xmm, ymm - touch_origin.ymm) >= SLOP_MM) {
         touch_state = TOUCH_SCROLL;
-        arm(0);
+        arm_hold(0);
     }
-    if (touch_state == TOUCH_SCROLL && slot == touch_first) {
-        drag(x, y);
-    } else if (touch_state == TOUCH_TWO && (slot == touch_first || slot == touch_second)) {
-        double mx = (touches[touch_first].x + touches[touch_second].x) / 2;
-        double my = (touches[touch_first].y + touches[touch_second].y) / 2;
-        emit_pinch((int)mx, (int)my, fingers_apart());
-        drag(mx, my);
+    if (touch_state == TOUCH_TWO && (slot == touch_first || slot == touch_second)) {
+        double distance = touch_pair(&x, &y);
+        emit_pinch((int)x, (int)y, distance);
+    } else if (touch_state != TOUCH_SCROLL || slot != touch_first) {
+        return;
     }
+    /* A wheel step for each cell crossed, reported where the touch began. */
+    int col, row;
+    if (cell_at((int)x, (int)y, &col, &row) < 0 || (row == touch_row && col == touch_col)) return;
+    int ox = (int)touch_origin.x, oy = (int)touch_origin.y;
+    scroll_begin(SCROLL_TOUCH, touch_state == TOUCH_TWO ? 2 : 1, ox, oy, NULL);
+    push((struct pointer_event){ .x = ox, .y = oy,
+                                 .wheel = row - touch_row, .hwheel = touch_col - col,
+                                 .scroll_source = SCROLL_TOUCH, .scroll_phase = SCROLL_UPDATE,
+                                 .scroll_fingers = scroll_fingers });
+    touch_row = row;
+    touch_col = col;
 }
 
-EVENTS static void touch_up(int slot)
+__attribute__((unused))
+static void touch_up(int slot)
 {
     if (slot < 0 || slot >= TOUCHES) return;
     if (slot < 32 && (osk_touch_slots & (1u << slot))) {
@@ -687,40 +692,43 @@ EVENTS static void touch_up(int slot)
     if (!touches[slot].down) return;
     touches[slot].down = 0;
     if (touch_state == TOUCH_PENDING && slot == touch_first) {
-        arm(0);
+        arm_hold(0);
         tap(BTN_LEFT);
-    } else if (touch_state == TOUCH_SCROLL && slot == touch_first) {
+    } else if (touch_state == TOUCH_TWO || (touch_state == TOUCH_SCROLL && slot == touch_first)) {
         if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_END);
-    } else if (touch_state == TOUCH_TWO) {
-        if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_END);
-        touch_state = TOUCH_DONE; /* the other finger lifting is no tap */
+        if (touch_state == TOUCH_TWO) touch_state = TOUCH_DONE; /* no tap on the other lift */
     }
-    int left = 0;
-    for (int i = 0; i < TOUCHES; i++) left += touches[i].down;
-    if (left == 0) touch_state = TOUCH_IDLE;
+    for (int i = 0; i < TOUCHES; i++) if (touches[i].down) return;
+    touch_state = TOUCH_IDLE;
 }
 
 /* Held still: a right click (a menu), and nothing more from this touch. */
-EVENTS static void touch_timer(void)
+static void touch_timer(void)
 {
     if (touch_state != TOUCH_PENDING) return;
     touch_state = TOUCH_DONE;
     tap(BTN_RIGHT);
 }
 
+/* Cancel only this owner: mouse release and touch reset have distinct ordering. */
+static void osk_cancel(uint32_t *grab)
+{
+    if (!*grab) return;
+    *grab = 0;
+    if (screen_osk_pointer) screen_osk_pointer(SCREEN_OSK_CANCEL, -1, 0, 0);
+}
+
 static void touch_reset(void)
 {
-    if (osk_touch_slots) {
-        osk_touch_slots = 0;
-        if (screen_osk_pointer) screen_osk_pointer(SCREEN_OSK_CANCEL, -1, 0, 0);
-    }
+    osk_cancel(&osk_touch_slots);
     if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_CANCEL);
     memset(touches, 0, sizeof touches);
     touch_state = TOUCH_IDLE;
-    arm(0);
+    arm_hold(0);
 }
 
-EVENTS static void drain_touch_timer(void)
+__attribute__((unused))
+static void drain_touch_timer(void)
 {
     if (!timer_armed || timer_fd < 0) return;
     uint64_t expired;
@@ -738,7 +746,8 @@ static void close_touch_timer(void)
 }
 
 /* A touchpad pinch: libinput's scale since it began, reported in steps. */
-EVENTS static void pinch(double scale_now)
+__attribute__((unused))
+static void pinch(double scale_now)
 {
     scroll_finish(SCROLL_CANCEL);
     emit_pinch((int)px, (int)py, scale_now);
@@ -746,7 +755,8 @@ EVENTS static void pinch(double scale_now)
 
 /* A swipe of three or more fingers ended: up goes home (as Super+Esc), left
  * and right to the next and previous task; process 1 does it. */
-EVENTS static void swipe(int fingers, double dx, double dy)
+__attribute__((unused))
+static void swipe(int fingers, double dx, double dy)
 {
     static const char *const home[] = { "home", NULL };
     static const char *const next[] = { "switch", "next", NULL }, *const prev[] = { "switch", "prev", NULL };
@@ -861,21 +871,6 @@ static void configure(struct libinput_device *d)
     }
 }
 
-static double axis(struct libinput_event_pointer *p, enum libinput_pointer_axis a, int v120, double per_step)
-{
-    if (!libinput_event_pointer_has_axis(p, a)) return 0;
-    return v120 ? libinput_event_pointer_get_scroll_value_v120(p, a) / 120.0 :
-                  libinput_event_pointer_get_scroll_value(p, a) / per_step;
-}
-
-static void apply_rel_motion(double dx, double dy)
-{
-    double s = screen_is_extended() ? 1.0 : screen_scale();
-    px += dx * s;
-    py += dy * s;
-    moved_delta(dx, dy);
-}
-
 #define TOOL_CACHE_CAP 8
 struct cached_tool {
     struct libinput_tablet_tool *tool;
@@ -921,22 +916,113 @@ static struct cached_tool tablet_tool_info(struct libinput_tablet_tool *tt)
     return info;
 }
 
-static void handle(struct libinput_event *ev)
+/* libinput gives no position for lift or cancellation: use the last contact. */
+static void raw_touch_end(enum pointer_raw_kind kind, int slot, int ax, int ay, int w, int h)
 {
-    enum libinput_event_type type = libinput_event_get_type(ev);
-    /* Each is asked of its own kind only: libinput reports any other ask. */
-    struct libinput_event_pointer *p =
-        type >= LIBINPUT_EVENT_POINTER_MOTION && type < LIBINPUT_EVENT_TOUCH_DOWN ? libinput_event_get_pointer_event(ev) : NULL;
-    struct libinput_event_touch *t =
-        type >= LIBINPUT_EVENT_TOUCH_DOWN && type < LIBINPUT_EVENT_TABLET_TOOL_AXIS ? libinput_event_get_touch_event(ev) : NULL;
-    struct libinput_event_gesture *g =
-        type >= LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN && type < LIBINPUT_EVENT_SWITCH_TOGGLE ? libinput_event_get_gesture_event(ev) : NULL;
-    struct libinput_device *d = libinput_event_get_device(ev);
-    enum libinput_pointer_axis v = LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL;
-    enum libinput_pointer_axis h = LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL;
+    struct touch *t = &touches[slot];
+    raw_touch_event(kind, slot, t->x, t->y, t->xmm, t->ymm, ax, ay, w, h);
+    t->down = 0;
+}
+
+/* Absolute devices share the target output and its transform. */
+static void handle_absolute(struct libinput_event *ev, enum libinput_event_type type)
+{
+    int ax, ay, w, h, tr;
+    absolute_area(&ax, &ay, &w, &h, &tr);
+    struct libinput_event_touch *touch = NULL;
+    struct libinput_event_tablet_tool *pen = NULL;
+    double nx, ny, x, y;
+    if (type == LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE) {
+        struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
+        nx = libinput_event_pointer_get_absolute_x_transformed(p, 1);
+        ny = libinput_event_pointer_get_absolute_y_transformed(p, 1);
+    } else if (type == LIBINPUT_EVENT_TOUCH_DOWN || type == LIBINPUT_EVENT_TOUCH_MOTION) {
+        touch = libinput_event_get_touch_event(ev);
+        nx = libinput_event_touch_get_x_transformed(touch, 1);
+        ny = libinput_event_touch_get_y_transformed(touch, 1);
+    } else {
+        pen = libinput_event_get_tablet_tool_event(ev);
+        nx = libinput_event_tablet_tool_get_x_transformed(pen, 1);
+        ny = libinput_event_tablet_tool_get_y_transformed(pen, 1);
+    }
+    absolute_map_norm(nx, ny, ax, ay, w, h, tr, &x, &y);
+    if (touch) {
+        int slot = libinput_event_touch_get_seat_slot(touch);
+        double xmm = libinput_event_touch_get_x(touch), ymm = libinput_event_touch_get_y(touch);
+        int down = type == LIBINPUT_EVENT_TOUCH_DOWN;
+        /* The picture's width spans the screen's other side when turned 90 or 270. */
+        if (down && touch_state == TOUCH_IDLE && touch_w_mm > 0)
+            touch_ppmm = w / ((tr & 1) ? touch_h_mm : touch_w_mm);
+        if (raw_direct & POINTER_RAW_TOUCH) {
+            /* Suppress palm touches while the stylus is near or has just left. */
+            if (pen_near || (pen_out_at > 0 && base_monotonic() - pen_out_at < PALM_GRACE_S)) return;
+            raw_touch_event(down ? POINTER_RAW_TOUCH_DOWN : POINTER_RAW_TOUCH_MOVE,
+                            slot, x, y, xmm, ymm, ax, ay, w, h);
+            if (slot >= 0 && slot < TOUCHES) touches[slot] = (struct touch){ 1, x, y, xmm, ymm };
+            if (!touch_hid) { touch_hid = 1; show_cursor(); }
+        } else {
+            (down ? touch_down : touch_motion)(slot, x, y, xmm, ymm);
+        }
+        return;
+    }
+    if (type == LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY) {
+        pen_near = libinput_event_tablet_tool_get_proximity_state(pen) == LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_IN;
+        pen_out_at = pen_near ? 0 : base_monotonic();
+        /* Cancel active palm touches before delivering pen proximity. */
+        if (pen_near && (raw_direct & POINTER_RAW_TOUCH)) {
+            int had = 0;
+            for (int i = 0; i < TOUCHES; i++) {
+                if (!touches[i].down) continue;
+                raw_touch_end(POINTER_RAW_TOUCH_CANCEL, i, ax, ay, w, h);
+                had = 1;
+            }
+            if (had) raw_touch_event(POINTER_RAW_TOUCH_FRAME, -1, 0, 0, 0, 0, ax, ay, w, h);
+        }
+        touch_hid = 0;
+        show_cursor();
+    }
+    if (pen && (raw_direct & POINTER_RAW_TABLET)) {
+        struct cached_tool ti = tablet_tool_info(libinput_event_tablet_tool_get_tool(pen));
+        struct pointer_raw_event e = { 0 };
+        if (type == LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY) {
+            e.kind = POINTER_RAW_TABLET_PROXIMITY;
+            e.proximity_in = pen_near;
+        } else if (type == LIBINPUT_EVENT_TABLET_TOOL_BUTTON) {
+            e.kind = POINTER_RAW_TABLET_BUTTON;
+            e.button = libinput_event_tablet_tool_get_button(pen);
+            e.button_state = libinput_event_tablet_tool_get_button_state(pen) == LIBINPUT_BUTTON_STATE_PRESSED;
+        } else {
+            e.pressure = libinput_event_tablet_tool_get_pressure(pen);
+            e.tilt_x = libinput_event_tablet_tool_get_tilt_x(pen);
+            e.tilt_y = libinput_event_tablet_tool_get_tilt_y(pen);
+            e.distance = libinput_event_tablet_tool_get_distance(pen);
+            e.rotation = libinput_event_tablet_tool_get_rotation(pen);
+            e.kind = POINTER_RAW_TABLET_AXIS;
+            if (type == LIBINPUT_EVENT_TABLET_TOOL_TIP) {
+                e.kind = POINTER_RAW_TABLET_TIP;
+                e.tip_down = libinput_event_tablet_tool_get_tip_state(pen) == LIBINPUT_TABLET_TOOL_TIP_DOWN;
+            }
+        }
+        raw_tablet_push(e, ti.kind, ti.serial, ti.tool_id, ti.caps, x, y, ax, ay, w, h);
+    } else if (type == LIBINPUT_EVENT_TABLET_TOOL_BUTTON) {
+        uint32_t code = libinput_event_tablet_tool_get_button(pen);
+        if (code == BTN_STYLUS || code == BTN_STYLUS2)
+            button(code == BTN_STYLUS ? BTN_RIGHT : BTN_MIDDLE,
+                   libinput_event_tablet_tool_get_button_state(pen) == LIBINPUT_BUTTON_STATE_PRESSED);
+    } else {
+        px = x; py = y; moved();
+        if (type == LIBINPUT_EVENT_TABLET_TOOL_TIP)
+            button(BTN_LEFT, libinput_event_tablet_tool_get_tip_state(pen) == LIBINPUT_TABLET_TOOL_TIP_DOWN);
+    }
+}
+
+/* Relative motions have already been consumed as a batch by pointer_dispatch. */
+static void handle(struct libinput_event *ev, enum libinput_event_type type)
+{
     switch (type) {
     case LIBINPUT_EVENT_DEVICE_ADDED:
     case LIBINPUT_EVENT_DEVICE_REMOVED: {
+        struct libinput_device *d = libinput_event_get_device(ev);
         int sign = type == LIBINPUT_EVENT_DEVICE_ADDED ? 1 : -1;
         int has_touch = libinput_device_has_capability(d, LIBINPUT_DEVICE_CAP_TOUCH);
         int has_tablet = libinput_device_has_capability(d, LIBINPUT_DEVICE_CAP_TABLET_TOOL);
@@ -958,33 +1044,21 @@ static void handle(struct libinput_event *ev)
         }
         nmice += sign * libinput_device_has_capability(d, LIBINPUT_DEVICE_CAP_POINTER);
         show_cursor();
-        hover(); /* the frame, once the pointer that came over has its devices */
-        break;
-    }
-    case LIBINPUT_EVENT_POINTER_MOTION:
-        /* Deltas are for a picture at scale 1, as on the shared display. */
-        apply_rel_motion(libinput_event_pointer_get_dx(p), libinput_event_pointer_get_dy(p));
-        break;
-    case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE: {
-        int ax, ay, w, hgt, tr;
-        absolute_area(&ax, &ay, &w, &hgt, &tr);
-        double nx = libinput_event_pointer_get_absolute_x_transformed(p, 1);
-        double ny = libinput_event_pointer_get_absolute_y_transformed(p, 1);
-        absolute_map_norm(nx, ny, ax, ay, w, hgt, tr, &px, &py);
-        moved();
+        pointer_hover(); /* the frame, once the pointer that came over has its devices */
         break;
     }
     case LIBINPUT_EVENT_POINTER_BUTTON: {
+        struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
         int code = (int)libinput_event_pointer_get_button(p);
         int pressed = libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED;
         /* A press the screen's bar, keyboard or Control Center takes keeps its release. */
         if (!raw_direct && screen_osk_pointer && (code == BTN_LEFT || code == BTN_MIDDLE)) {
             if (pressed && screen_osk_pointer(code == BTN_LEFT ? SCREEN_OSK_DOWN : SCREEN_OSK_MIDDLE, OSK_MOUSE_SLOT,
                                               (int)px, (int)py)) {
-                osk_mouse_grab = code;
+                osk_mouse_grab = (uint32_t)code;
                 break;
             }
-            if (!pressed && osk_mouse_grab == code) {
+            if (!pressed && osk_mouse_grab == (uint32_t)code) {
                 osk_mouse_grab = 0;
                 if (code == BTN_LEFT) screen_osk_pointer(SCREEN_OSK_UP, OSK_MOUSE_SLOT, (int)px, (int)py);
                 break;
@@ -996,146 +1070,72 @@ static void handle(struct libinput_event *ev)
     case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
     case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
     case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS: {
+        struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
+        static const enum libinput_pointer_axis axes[] = {
+            LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL,
+        };
         int wheel = type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL;
         int source = wheel ? SCROLL_WHEEL : type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER ?
                      SCROLL_FINGER : SCROLL_CONTINUOUS;
-        int axes = (libinput_event_pointer_has_axis(p, v) ? 1 : 0) |
-                   (libinput_event_pointer_has_axis(p, h) ? 2 : 0);
-        scroll_input(source, axis(p, v, wheel, wheel ? 1 : SCROLL_PIXELS),
-                     axis(p, h, wheel, wheel ? 1 : SCROLL_PIXELS), axes, d);
-        break;
-    }
-    case LIBINPUT_EVENT_TOUCH_DOWN:
-    case LIBINPUT_EVENT_TOUCH_MOTION: {
-        int ax, ay, w, hgt, tr;
-        absolute_area(&ax, &ay, &w, &hgt, &tr);
-        int32_t slot = libinput_event_touch_get_seat_slot(t);
-        double nx = libinput_event_touch_get_x_transformed(t, 1);
-        double ny = libinput_event_touch_get_y_transformed(t, 1);
-        double tx, ty;
-        absolute_map_norm(nx, ny, ax, ay, w, hgt, tr, &tx, &ty);
-        double xmm = libinput_event_touch_get_x(t), ymm = libinput_event_touch_get_y(t);
-        /* The picture's width spans the screen's other side when turned 90 or 270. */
-        if (type == LIBINPUT_EVENT_TOUCH_DOWN && touch_state == TOUCH_IDLE && touch_w_mm > 0)
-            touch_ppmm = w / ((tr & 1) ? touch_h_mm : touch_w_mm);
-        if (raw_direct & POINTER_RAW_TOUCH) {
-            /* Suppress palm touches while stylus is in proximity or just left. */
-            if (pen_near || (pen_out_at > 0 && base_monotonic() - pen_out_at < PALM_GRACE_S)) break;
-            raw_touch_event(type == LIBINPUT_EVENT_TOUCH_DOWN ? POINTER_RAW_TOUCH_DOWN : POINTER_RAW_TOUCH_MOVE,
-                            slot, tx, ty, xmm, ymm, ax, ay, w, hgt);
-            if (slot >= 0 && slot < TOUCHES) touches[slot] = (struct touch){ 1, tx, ty, xmm, ymm };
-            if (!touch_hid) { touch_hid = 1; show_cursor(); }
-        } else {
-            (type == LIBINPUT_EVENT_TOUCH_DOWN ? touch_down : touch_motion)(slot, tx, ty, xmm, ymm);
+        double steps[2] = { 0 };
+        int present = 0;
+        for (int i = 0; i < 2; i++) {
+            if (!libinput_event_pointer_has_axis(p, axes[i])) continue;
+            present |= 1 << i;
+            steps[i] = wheel ? libinput_event_pointer_get_scroll_value_v120(p, axes[i]) / 120.0 :
+                              libinput_event_pointer_get_scroll_value(p, axes[i]) / SCROLL_PIXELS;
         }
+        scroll_input(source, steps[0], steps[1], present, libinput_event_get_device(ev));
         break;
     }
     case LIBINPUT_EVENT_TOUCH_UP:
-    case LIBINPUT_EVENT_TOUCH_CANCEL: {
-        /* libinput gives no position for a lift: the contact's last one. */
-        int32_t slot = libinput_event_touch_get_seat_slot(t);
-        int is_up = type == LIBINPUT_EVENT_TOUCH_UP;
+    case LIBINPUT_EVENT_TOUCH_CANCEL:
+    case LIBINPUT_EVENT_TOUCH_FRAME: {
+        int frame = type == LIBINPUT_EVENT_TOUCH_FRAME;
+        int up = type == LIBINPUT_EVENT_TOUCH_UP;
+        int slot = frame ? -1 : libinput_event_touch_get_seat_slot(libinput_event_get_touch_event(ev));
         if (raw_direct & POINTER_RAW_TOUCH) {
-            if (slot >= 0 && slot < TOUCHES && touches[slot].down) {
-                int ax, ay, w, hgt;
-                absolute_area(&ax, &ay, &w, &hgt, NULL);
-                raw_touch_event(is_up ? POINTER_RAW_TOUCH_UP : POINTER_RAW_TOUCH_CANCEL, slot,
-                                touches[slot].x, touches[slot].y, touches[slot].xmm, touches[slot].ymm, ax, ay, w, hgt);
-                touches[slot].down = 0;
-            }
-        } else if (is_up) {
+            if (!frame && (slot < 0 || slot >= TOUCHES || !touches[slot].down)) break;
+            int ax, ay, w, h;
+            absolute_area(&ax, &ay, &w, &h, NULL);
+            if (frame) raw_touch_event(POINTER_RAW_TOUCH_FRAME, -1, 0, 0, 0, 0, ax, ay, w, h);
+            else raw_touch_end(up ? POINTER_RAW_TOUCH_UP : POINTER_RAW_TOUCH_CANCEL, slot, ax, ay, w, h);
+        } else if (up) {
             touch_up(slot);
-        } else {
+        } else if (!frame) {
             touch_reset();
         }
         break;
     }
-    case LIBINPUT_EVENT_TOUCH_FRAME:
-        if (raw_direct & POINTER_RAW_TOUCH) {
-            int ax, ay, w, hgt;
-            absolute_area(&ax, &ay, &w, &hgt, NULL);
-            raw_touch_event(POINTER_RAW_TOUCH_FRAME, -1, 0, 0, 0, 0, ax, ay, w, hgt);
-        }
+    case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
+        scroll_finish(SCROLL_CANCEL);
+        if (type == LIBINPUT_EVENT_GESTURE_PINCH_BEGIN) pinch_last = 1;
+        else swipe_dx = swipe_dy = 0;
         break;
-    case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN:  scroll_finish(SCROLL_CANCEL); pinch_last = 1; break;
-    case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE: pinch(libinput_event_gesture_get_scale(g)); break;
-    case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:  scroll_finish(SCROLL_CANCEL); swipe_dx = swipe_dy = 0; break;
+    case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE:
+        pinch(libinput_event_gesture_get_scale(libinput_event_get_gesture_event(ev)));
+        break;
     case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
-        swipe_dx += libinput_event_gesture_get_dx_unaccelerated(g);
-        swipe_dy += libinput_event_gesture_get_dy_unaccelerated(g);
-        break;
-    case LIBINPUT_EVENT_GESTURE_SWIPE_END:
-        if (!libinput_event_gesture_get_cancelled(g))
+    case LIBINPUT_EVENT_GESTURE_SWIPE_END: {
+        struct libinput_event_gesture *g = libinput_event_get_gesture_event(ev);
+        if (type == LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE) {
+            swipe_dx += libinput_event_gesture_get_dx_unaccelerated(g);
+            swipe_dy += libinput_event_gesture_get_dy_unaccelerated(g);
+        } else if (!libinput_event_gesture_get_cancelled(g)) {
             swipe(libinput_event_gesture_get_finger_count(g), swipe_dx, swipe_dy);
-        break;
-    case LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY:
-    case LIBINPUT_EVENT_TABLET_TOOL_AXIS:
-    case LIBINPUT_EVENT_TABLET_TOOL_TIP:
-    case LIBINPUT_EVENT_TABLET_TOOL_BUTTON: {
-        struct libinput_event_tablet_tool *pen = libinput_event_get_tablet_tool_event(ev);
-        int ax, ay, w, hgt, tr;
-        absolute_area(&ax, &ay, &w, &hgt, &tr);
-        double nx = libinput_event_tablet_tool_get_x_transformed(pen, 1);
-        double ny = libinput_event_tablet_tool_get_y_transformed(pen, 1);
-        double tx, ty;
-        absolute_map_norm(nx, ny, ax, ay, w, hgt, tr, &tx, &ty);
-        if (type == LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY) {
-            int in = libinput_event_tablet_tool_get_proximity_state(pen) == LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_IN;
-            pen_near = in;
-            pen_out_at = in ? 0 : base_monotonic();
-            /* Cancel any active palm touches when the pen enters proximity. */
-            if (in && (raw_direct & POINTER_RAW_TOUCH)) {
-                int had = 0;
-                for (int i = 0; i < TOUCHES; i++) {
-                    if (!touches[i].down) continue;
-                    raw_touch_event(POINTER_RAW_TOUCH_CANCEL, i, touches[i].x, touches[i].y,
-                                    touches[i].xmm, touches[i].ymm, ax, ay, w, hgt);
-                    touches[i].down = 0;
-                    had = 1;
-                }
-                if (had) raw_touch_event(POINTER_RAW_TOUCH_FRAME, -1, 0, 0, 0, 0, ax, ay, w, hgt);
-            }
-            touch_hid = 0;
-            show_cursor();
-        }
-        if (raw_direct & POINTER_RAW_TABLET) {
-            struct cached_tool ti = tablet_tool_info(libinput_event_tablet_tool_get_tool(pen));
-            if (type == LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY) {
-                int in = libinput_event_tablet_tool_get_proximity_state(pen) == LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_IN;
-                raw_tablet_proximity(ti.kind, ti.serial, ti.tool_id, ti.caps, in, tx, ty, ax, ay, w, hgt);
-            } else if (type == LIBINPUT_EVENT_TABLET_TOOL_BUTTON) {
-                uint32_t code = libinput_event_tablet_tool_get_button(pen);
-                int pressed = libinput_event_tablet_tool_get_button_state(pen) == LIBINPUT_BUTTON_STATE_PRESSED;
-                raw_tablet_button(ti.kind, ti.serial, ti.tool_id, ti.caps, code, pressed, tx, ty, ax, ay, w, hgt);
-            } else {
-                double pressure = libinput_event_tablet_tool_get_pressure(pen);
-                double tilt_x = libinput_event_tablet_tool_get_tilt_x(pen);
-                double tilt_y = libinput_event_tablet_tool_get_tilt_y(pen);
-                double distance = libinput_event_tablet_tool_get_distance(pen);
-                double rotation = libinput_event_tablet_tool_get_rotation(pen);
-                if (type == LIBINPUT_EVENT_TABLET_TOOL_TIP) {
-                    int down = libinput_event_tablet_tool_get_tip_state(pen) == LIBINPUT_TABLET_TOOL_TIP_DOWN;
-                    raw_tablet_tip(ti.kind, ti.serial, ti.tool_id, ti.caps, down, tx, ty, pressure,
-                                   tilt_x, tilt_y, distance, rotation, ax, ay, w, hgt);
-                } else {
-                    raw_tablet_axis(ti.kind, ti.serial, ti.tool_id, ti.caps, tx, ty, pressure,
-                                    tilt_x, tilt_y, distance, rotation, ax, ay, w, hgt);
-                }
-            }
-        } else if (type == LIBINPUT_EVENT_TABLET_TOOL_BUTTON) {
-            uint32_t code = libinput_event_tablet_tool_get_button(pen);
-            if (code == BTN_STYLUS || code == BTN_STYLUS2) {
-                button(code == BTN_STYLUS ? BTN_RIGHT : BTN_MIDDLE,
-                       libinput_event_tablet_tool_get_button_state(pen) == LIBINPUT_BUTTON_STATE_PRESSED);
-            }
-        } else {
-            px = tx; py = ty; moved();
-            if (type == LIBINPUT_EVENT_TABLET_TOOL_TIP) {
-                button(BTN_LEFT, libinput_event_tablet_tool_get_tip_state(pen) == LIBINPUT_TABLET_TOOL_TIP_DOWN);
-            }
         }
         break;
     }
+    case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
+    case LIBINPUT_EVENT_TOUCH_DOWN:
+    case LIBINPUT_EVENT_TOUCH_MOTION:
+    case LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY:
+    case LIBINPUT_EVENT_TABLET_TOOL_AXIS:
+    case LIBINPUT_EVENT_TABLET_TOOL_TIP:
+    case LIBINPUT_EVENT_TABLET_TOOL_BUTTON:
+        handle_absolute(ev, type);
+        break;
     default: break;
     }
 }
@@ -1224,26 +1224,22 @@ void pointer_came(int gx, int gy)
 
 static void cancel_held(void)
 {
-    static const int buttons[] = { BTN_LEFT, BTN_RIGHT, BTN_MIDDLE };
-    for (size_t i = 0; i < sizeof buttons / sizeof *buttons; i++) {
-        int mask = button_mask(buttons[i]);
+    for (size_t i = 0; i < sizeof pointer_buttons / sizeof *pointer_buttons; i++) {
+        int mask = 1 << i;
         if (!(held & mask)) continue;
         held &= ~mask;
-        push((struct pointer_event){ .x = (int)px, .y = (int)py, .button = buttons[i], .cancelled = 1 });
+        push((struct pointer_event){ .x = (int)px, .y = (int)py, .button = pointer_buttons[i], .cancelled = 1 });
     }
     click_button = 0;
+    scroll_finish(SCROLL_CANCEL);
 }
 
 /* From process 1: the pointer went to another program (it took the
  * devices), not across an edge of ours. */
 void pointer_went(void)
 {
-    if (osk_mouse_grab) {
-        osk_mouse_grab = 0;
-        if (screen_osk_pointer) screen_osk_pointer(SCREEN_OSK_CANCEL, -1, 0, 0);
-    }
+    osk_cancel(&osk_mouse_grab);
     cancel_held();
-    scroll_finish(SCROLL_CANCEL);
     touch_reset();
     raw_reset(1);
     away = 1;
@@ -1255,10 +1251,7 @@ void pointer_went(void)
 void pointer_release(void)
 {
     if (base_raw_cancel) base_raw_cancel();
-    if (osk_mouse_grab) {
-        osk_mouse_grab = 0;
-        if (screen_osk_pointer) screen_osk_pointer(SCREEN_OSK_CANCEL, -1, 0, 0);
-    }
+    osk_cancel(&osk_mouse_grab);
     qlen = 0;
     raw_reset(1);
     scroll_finish(SCROLL_CANCEL);
@@ -1329,25 +1322,30 @@ void pointer_dispatch(void)
     if (!li || libinput_dispatch(li) != 0) return;
     double acc_dx = 0, acc_dy = 0;
     int have_motion = 0;
-    struct libinput_event *ev;
-    while ((ev = libinput_get_event(li)) != NULL) {
-        if (libinput_event_get_type(ev) == LIBINPUT_EVENT_POINTER_MOTION) {
+    for (;;) {
+        struct libinput_event *ev = libinput_get_event(li);
+        enum libinput_event_type type = ev ? libinput_event_get_type(ev) : LIBINPUT_EVENT_NONE;
+        if (type == LIBINPUT_EVENT_POINTER_MOTION) {
             struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
             acc_dx += libinput_event_pointer_get_dx(p);
             acc_dy += libinput_event_pointer_get_dy(p);
             have_motion = 1;
-            libinput_event_destroy(ev);
-            continue;
+        } else {
+            /* Flush relative motion before the next event or at the end of the batch.
+             * The deltas are for a picture at scale 1, as on the shared display. */
+            if (have_motion) {
+                double scale = screen_is_extended() ? 1.0 : screen_scale();
+                px += acc_dx * scale;
+                py += acc_dy * scale;
+                moved_delta(acc_dx, acc_dy);
+                acc_dx = acc_dy = 0;
+                have_motion = 0;
+            }
+            if (!ev) break;
+            handle(ev, type);
         }
-        if (have_motion) {
-            apply_rel_motion(acc_dx, acc_dy);
-            acc_dx = acc_dy = 0;
-            have_motion = 0;
-        }
-        handle(ev);
         libinput_event_destroy(ev);
     }
-    if (have_motion) apply_rel_motion(acc_dx, acc_dy);
 #endif
 }
 
@@ -1394,7 +1392,6 @@ void pointer_window_scroll(int source, double v, double h, int axes)
 void pointer_window_leave(void)
 {
     cancel_held();
-    scroll_finish(SCROLL_CANCEL);
     /* End hover even if no button or scroll gesture was active. */
     pointer_window_motion(-1, -1);
 }

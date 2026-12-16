@@ -6,11 +6,16 @@
 #endif
 #define say test_say
 #include <assert.h>
+#include <fcntl.h>
 #include <linux/input.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+static char fixture_input_dir[256] = "/dev/input";
+#define INPUT_DEV_DIR fixture_input_dir
 #include "../base/input-match.c"
 
 static char said[4096];
@@ -115,12 +120,60 @@ static void test_capacity_limit(void)
     puts("PASS input-match: capacity limit enforced and overflow logged");
 }
 
+struct event_seen {
+    char names[8][32];
+    int count;
+    int stop_after;
+};
+
+static int record_event(const char *path, void *arg)
+{
+    struct event_seen *s = arg;
+    const char *base = strrchr(path, '/');
+    assert(base && s->count < 8);
+    snprintf(s->names[s->count++], sizeof s->names[0], "%s", base + 1);
+    return s->stop_after && s->count >= s->stop_after ? 42 : 0;
+}
+
+static void test_event_each_order(void)
+{
+    char dir[] = "/tmp/locachy-input-order-XXXXXX";
+    assert(mkdtemp(dir));
+    const char *files[] = { "event64", "event10", "mice", "event2", "event0", "event", "event2a", "mouse0" };
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s", dir, files[i]);
+        int fd = open(path, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+        assert(fd >= 0 && close(fd) == 0);
+    }
+    snprintf(fixture_input_dir, sizeof fixture_input_dir, "%s", dir);
+    struct event_seen seen = { 0 };
+    assert(base_input_event_each(record_event, &seen) == 0);
+    assert(seen.count == 4);
+    assert(!strcmp(seen.names[0], "event0") && !strcmp(seen.names[1], "event2") &&
+           !strcmp(seen.names[2], "event10") && !strcmp(seen.names[3], "event64"));
+    struct event_seen stopped = { .stop_after = 2 };
+    assert(base_input_event_each(record_event, &stopped) == 42);
+    assert(stopped.count == 2 && !strcmp(stopped.names[0], "event0") && !strcmp(stopped.names[1], "event2"));
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s", dir, files[i]);
+        assert(unlink(path) == 0);
+    }
+    assert(rmdir(dir) == 0);
+    snprintf(fixture_input_dir, sizeof fixture_input_dir, "%s/missing", dir);
+    struct event_seen empty = { 0 };
+    assert(base_input_event_each(record_event, &empty) == 0 && empty.count == 0);
+    puts("PASS input-match: base_input_event_each visits eventN in numeric order and stops on non-zero");
+}
+
 int main(void)
 {
     test_parse_and_match_buses();
     test_case_hex_and_dedup();
     test_malformed_tokens();
     test_capacity_limit();
+    test_event_each_order();
     puts("PASS tablet input matcher");
     return 0;
 }

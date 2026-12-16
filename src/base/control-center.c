@@ -57,32 +57,35 @@ struct cc_rc_probe {
     char disable_input[32];
     char internal_input[256];
     char osk[32];
-    int has_items;
 };
 
 static void cc_on_rc(const char *name, const char *value, void *arg)
 {
     struct cc_rc_probe *p = arg;
-    if (!strcmp(name, "control_center_items")) {
-        base_copy_z(p->items, sizeof p->items, value);
-        p->has_items = 1;
-    } else if (!strcmp(name, "auto_rotate")) {
-        base_copy_z(p->auto_rotate, sizeof p->auto_rotate, value);
-    } else if (!strcmp(name, "tablet_disable_input")) {
-        base_copy_z(p->disable_input, sizeof p->disable_input, value);
-    } else if (!strcmp(name, "internal_input")) {
-        base_copy_z(p->internal_input, sizeof p->internal_input, value);
-    } else if (!strcmp(name, "osk")) {
-        base_copy_z(p->osk, sizeof p->osk, value);
+    const struct { const char *key; char *value; size_t size; } fields[] = {
+        { "control_center_items", p->items, sizeof p->items },
+        { "auto_rotate", p->auto_rotate, sizeof p->auto_rotate },
+        { "tablet_disable_input", p->disable_input, sizeof p->disable_input },
+        { "internal_input", p->internal_input, sizeof p->internal_input },
+        { "osk", p->osk, sizeof p->osk },
+    };
+    for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
+        if (strcmp(name, fields[i].key)) continue;
+        base_copy_z(fields[i].value, fields[i].size, value);
+        break;
     }
+}
+
+static int cc_auto_rotate(const char *mode, int tablet_on)
+{
+    return !strcmp(mode, "on") || (!strcmp(mode, "tablet") && tablet_on);
 }
 
 int cc_rotation(int tablet_on, int *on, int toggle)
 {
-    struct cc_rc_probe p;
-    memset(&p, 0, sizeof p);
+    struct cc_rc_probe p = {0};
     (void)rc_read(cc_on_rc, &p);
-    *on = !strcmp(p.auto_rotate, "on") || (!strcmp(p.auto_rotate, "tablet") && tablet_on);
+    *on = cc_auto_rotate(p.auto_rotate, tablet_on);
     if (!base_dir_any_attr(CC_IIO_DIR, "in_accel_x_raw")) return 0;
     if (!toggle) return 1;
     /* Turned on in tablet mode, rotation follows tablet mode: a laptop held
@@ -106,24 +109,18 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
     if (!cc) return;
     if (host) cc->host = *host;
 
-    struct cc_rc_probe p;
-    memset(&p, 0, sizeof p);
+    struct cc_rc_probe p = {0};
     (void)rc_read(cc_on_rc, &p);
-    cc->items_mask = p.has_items ? cc_items_parse(p.items) : CC_ITEMS_DEFAULT;
+    cc->items_mask = cc_items_parse(p.items);
 
     int cap = 0, tab = 0;
-    if (base_tablet_state(TABLET_STATE, &cap, &tab) == 0) {
-        cc->tablet_capable = cap;
-        cc->tablet_on = tab;
-    } else {
-        cc->tablet_capable = 0;
-        cc->tablet_on = 0;
-    }
-
-    cc->has_accel = cc_rotation(cc->tablet_on, &cc->rotate_on, 0);
+    if (base_tablet_state(TABLET_STATE, &cap, &tab) != 0) cap = tab = 0;
+    cc->tablet_capable = cap;
+    cc->tablet_on = tab;
+    cc->rotate_on = cc_auto_rotate(p.auto_rotate, cc->tablet_on);
+    cc->has_accel = base_dir_any_attr(CC_IIO_DIR, "in_accel_x_raw");
 
     cc->has_internal_input = p.internal_input[strspn(p.internal_input, " \t")] != '\0';
-    if (!p.disable_input[0]) base_copy_z(p.disable_input, sizeof p.disable_input, "off");
     int suppressed = !strcmp(p.disable_input, "on") ||
                      (!strcmp(p.disable_input, "tablet") && cc->tablet_on);
     cc->input_enabled = !suppressed;
@@ -159,49 +156,6 @@ struct cc_btn_item {
     int on;
 };
 
-static int cc_collect_toggles(const struct cc_state *cc, struct cc_btn_item *out, int max)
-{
-    int n = 0;
-    uint32_t m = cc->items_mask;
-    if ((m & CC_ITEM_ROTATE) && cc->has_accel && n < max)
-        out[n++] = (struct cc_btn_item){ cc->rotate_on ? _("Rotate on") : _("Rotate lock"),
-                                         CC_HIT_TOGGLE_ROTATE, cc->rotate_on };
-    if ((m & CC_ITEM_INPUT) && cc->has_internal_input && n < max)
-        out[n++] = (struct cc_btn_item){ cc->input_enabled ? _("Kbd/Pad on") : _("Kbd/Pad off"),
-                                         CC_HIT_TOGGLE_INPUT, cc->input_enabled };
-    if ((m & CC_ITEM_TABLET) && cc->tablet_capable && n < max)
-        out[n++] = (struct cc_btn_item){ cc->tablet_on ? _("Tablet on") : _("Tablet off"),
-                                         CC_HIT_TOGGLE_TABLET, cc->tablet_on };
-    if ((m & CC_ITEM_OSK) && (cc->host.osk_available || cc->host.osk_open) && n < max)
-        out[n++] = (struct cc_btn_item){ cc->host.osk_open ? _("OSK on") : _("OSK off"),
-                                         CC_HIT_TOGGLE_OSK, cc->host.osk_open };
-    if ((m & CC_ITEM_BT) && cc->bt_pwr >= 0 && n < max)
-        out[n++] = (struct cc_btn_item){ cc->bt_pwr ? _("BT on") : _("BT off"),
-                                         CC_HIT_TOGGLE_BT, cc->bt_pwr > 0 };
-    return n;
-}
-
-static int cc_collect_actions(const struct cc_state *cc, struct cc_btn_item *out, int max)
-{
-    int n = 0;
-    uint32_t m = cc->items_mask;
-    if ((m & CC_ITEM_LOCK) && cc->host.can_lock && n < max)
-        out[n++] = (struct cc_btn_item){ _("Lock"), CC_HIT_ACT_LOCK, 0 };
-    if ((m & CC_ITEM_HOME) && cc->host.can_home && n < max)
-        out[n++] = (struct cc_btn_item){ C_("nav", "Home"), CC_HIT_ACT_HOME, 0 };
-    if ((m & CC_ITEM_OVERVIEW) && cc->host.can_overview && n < max)
-        out[n++] = (struct cc_btn_item){ _("Overview"), CC_HIT_TOOL_OVERVIEW, 0 };
-    if ((m & CC_ITEM_MIXER) && cc->host.can_tools && n < max)
-        out[n++] = (struct cc_btn_item){ _("Mixer"), CC_HIT_TOOL_MIXER, 0 };
-    if ((m & CC_ITEM_BT) && cc->host.can_tools && cc->bt_pwr >= 0 && n < max)
-        out[n++] = (struct cc_btn_item){ _("BT"), CC_HIT_TOOL_BT, 0 };
-    if ((m & CC_ITEM_NET) && cc->host.can_tools && n < max)
-        out[n++] = (struct cc_btn_item){ _("Net"), CC_HIT_TOOL_NET, 0 };
-    if ((m & CC_ITEM_SETTINGS) && cc->host.can_tools && n < max)
-        out[n++] = (struct cc_btn_item){ _("Settings"), CC_HIT_TOOL_SETTINGS, 0 };
-    return n;
-}
-
 void cc_layout_size(const struct cc_state *cc, uint32_t s120, int max_w_px, int max_h_px,
                     int *out_w_px, int *out_h_px)
 {
@@ -214,10 +168,12 @@ void cc_layout_size(const struct cc_state *cc, uint32_t s120, int max_w_px, int 
     if (out_h_px) *out_h_px = h;
 }
 
-static void cc_add_hit(struct cc_state *cc, int x0, int y0, int x1, int y1, enum cc_hit_kind kind, int index)
+static int cc_add_hit(struct cc_state *cc, int x0, int y0, int x1, int y1, enum cc_hit_kind kind, int index)
 {
-    if (cc->nhits >= CC_HITS_MAX || x1 <= x0 || y1 <= y0) return;
-    cc->hits[cc->nhits++] = (struct cc_hit){ x0, y0, x1, y1, kind, index };
+    int idx = cc->nhits;
+    if (idx < CC_HITS_MAX && x1 > x0 && y1 > y0)
+        cc->hits[cc->nhits++] = (struct cc_hit){ x0, y0, x1, y1, kind, index };
+    return cc->hover_idx == idx;
 }
 
 static int cc_hit_at(const struct cc_state *cc, int px, int py)
@@ -265,12 +221,10 @@ static void cc_draw_slider_row(struct cc_state *cc, uint32_t *px, int bw, int bh
     int step_w = row_h, gap = pad / 2;
     int m0 = pad, m1 = m0 + step_w, p1 = pw - pad, p0 = p1 - step_w;
     int t0 = m1 + gap, t1 = p0 - gap;
-    int idx_m = cc->nhits;
-    cc_add_hit(cc, m0, y, m1, y + row_h, minus_k, 0);
-    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, m0, y, m1, y + row_h, "-", 0, 0, cc->hover_idx == idx_m, f);
+    int hover_m = cc_add_hit(cc, m0, y, m1, y + row_h, minus_k, 0);
+    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, m0, y, m1, y + row_h, "-", 0, 0, hover_m, f);
 
-    int idx_s = cc->nhits;
-    cc_add_hit(cc, t0, y, t1, y + row_h, slider_k, 0);
+    int hover_s = cc_add_hit(cc, t0, y, t1, y + row_h, slider_k, 0);
     if (track_x0) *track_x0 = t0;
     if (track_x1) *track_x1 = t1;
     if (px && t1 > t0) {
@@ -278,7 +232,7 @@ static void cc_draw_slider_row(struct cc_state *cc, uint32_t *px, int bw, int bh
         uint32_t fill_c = muted ? theme_argb(THEME_DIM, 0xFF687890u)
                                 : theme_argb(THEME_ACCENT, 0xFF46669Au);
         uint32_t border = theme_argb(THEME_BORDER, 0xFF3A4C68u);
-        uint32_t knob_c = cc->hover_idx == idx_s ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu)
+        uint32_t knob_c = hover_s ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu)
                                                  : theme_argb(THEME_FG, 0xFFD0D0D0u);
         int bar_h = row_h / 2, by = y + (row_h - bar_h) / 2;
         panel_fill(px, bw, bh, stride, ox + t0, oy + by, t1 - t0, bar_h, track_bg);
@@ -291,16 +245,22 @@ static void cc_draw_slider_row(struct cc_state *cc, uint32_t *px, int bw, int bh
         panel_fill(px, bw, bh, stride, ox + kx, oy + y + row_h / 6, knob_w, row_h * 2 / 3, knob_c);
     }
 
-    int idx_p = cc->nhits;
-    cc_add_hit(cc, p0, y, p1, y + row_h, plus_k, 0);
-    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, p0, y, p1, y + row_h, "+", 0, 0, cc->hover_idx == idx_p, f);
+    int hover_p = cc_add_hit(cc, p0, y, p1, y + row_h, plus_k, 0);
+    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, p0, y, p1, y + row_h, "+", 0, 0, hover_p, f);
 }
+
+struct cc_grid_item { uint32_t mask; int available; struct cc_btn_item button; };
 
 static int cc_draw_grid(struct cc_state *cc, uint32_t *px, int bw, int bh, int stride,
                         int ox, int oy, int pw, int pad, int y, int max_y, int btn_h, int gap, int max_cols,
-                        const struct cc_btn_item *items, int count, const struct panel_font *f)
+                        const struct cc_grid_item *items, size_t n, const struct panel_font *f, int *sections)
 {
-    if (count <= 0) return y;
+    struct cc_btn_item visible[CC_HITS_MAX];
+    int count = 0;
+    for (size_t i = 0; i < n; i++)
+        if (items[i].available && (cc->items_mask & items[i].mask)) visible[count++] = items[i].button;
+    if (!count || y + btn_h > max_y) return y;
+    (*sections)++;
     int row_w = pw - 2 * pad, bgap = gap / 2 > 2 ? gap / 2 : 2;
     int rows = (count + max_cols - 1) / max_cols;
     int idx = 0;
@@ -312,10 +272,9 @@ static int cc_draw_grid(struct cc_state *cc, uint32_t *px, int bw, int bh, int s
         for (int c = 0; c < cols; c++, idx++) {
             int bx0 = pad + c * (tw + bgap);
             int bx1 = c == cols - 1 ? pw - pad : bx0 + tw;
-            int hidx = cc->nhits;
-            cc_add_hit(cc, bx0, y, bx1, y + btn_h, items[idx].kind, 0);
+            int hovered = cc_add_hit(cc, bx0, y, bx1, y + btn_h, visible[idx].kind, 0);
             if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, bx0, y, bx1, y + btn_h,
-                                items[idx].label, 0, items[idx].on, cc->hover_idx == hidx, f);
+                                visible[idx].label, 0, visible[idx].on, hovered, f);
         }
         y += btn_h + (r + 1 < rows ? bgap : gap);
     }
@@ -368,17 +327,15 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
     if (cc->host.can_tools) {
         int edit_w = cc_px(64, s120);
         int edit_x0 = close_x0 - gap / 2 - edit_w;
-        int idx_edit = cc->nhits;
-        cc_add_hit(cc, edit_x0, y, edit_x0 + edit_w, y + title_h, CC_HIT_EDIT, 0);
+        int hover_edit = cc_add_hit(cc, edit_x0, y, edit_x0 + edit_w, y + title_h, CC_HIT_EDIT, 0);
         if (px) cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, edit_x0, y, edit_x0 + edit_w, y + title_h,
-                            _("Edit"), 0, 0, cc->hover_idx == idx_edit, f);
+                            _("Edit"), 0, 0, hover_edit, f);
         right_edge = edit_x0 - gap / 2;
     }
     {
-        int idx_close = cc->nhits;
-        cc_add_hit(cc, close_x0, y, close_x0 + close_w, y + title_h, CC_HIT_CLOSE, 0);
+        int hover_close = cc_add_hit(cc, close_x0, y, close_x0 + close_w, y + title_h, CC_HIT_CLOSE, 0);
         if (px) cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, close_x0, y, close_x0 + close_w, y + title_h,
-                            "X", 0, 0, cc->hover_idx == idx_close, fb ? fb : f);
+                            "X", 0, 0, hover_close, fb ? fb : f);
     }
     if (px) {
         char fit[64];
@@ -393,11 +350,10 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
     if ((cc->items_mask & CC_ITEM_VOLUME) && cc->have_vol && y + hdr_h + slider_h <= panel_h - pad) {
         int mw = cc_px(72, s120);
         int mute_x0 = panel_w - pad - mw;
-        int idx_mute = cc->nhits;
-        cc_add_hit(cc, mute_x0, y, panel_w - pad, y + hdr_h, CC_HIT_VOL_MUTE, 0);
+        int hover_mute = cc_add_hit(cc, mute_x0, y, panel_w - pad, y + hdr_h, CC_HIT_VOL_MUTE, 0);
         if (px) {
             cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, mute_x0, y, panel_w - pad, y + hdr_h,
-                        cc->vol_muted ? _("Unmute") : _("Mute"), 0, cc->vol_muted, cc->hover_idx == idx_mute, f);
+                        cc->vol_muted ? _("Unmute") : _("Mute"), 0, cc->vol_muted, hover_mute, f);
             char vol_lbl[192], fit[192];
             if (cc->sink_count == 1 && cc->vol_sink_label[0]) {
                 if (cc->vol_muted) snprintf(vol_lbl, sizeof vol_lbl, _("Volume Muted · %s"), cc->vol_sink_label);
@@ -420,11 +376,11 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
             /* The output picker: collapsed to the current output, it opens the
              * list of outputs with the current one marked (GNOME's quick
              * settings output menu); a choice switches and closes the list. */
-            int chev = cc_px(24, s120), half = cc_px(4, s120), tidx = cc->nhits;
+            int chev = cc_px(24, s120), half = cc_px(4, s120);
             y += bgap;
-            cc_add_hit(cc, pad, y, panel_w - pad, y + bt_row_h, CC_HIT_AUDIO_TOGGLE, 0);
+            int hovered = cc_add_hit(cc, pad, y, panel_w - pad, y + bt_row_h, CC_HIT_AUDIO_TOGGLE, 0);
             if (px) {
-                int on = cc->sink_open || cc->hover_idx == tidx;
+                int on = cc->sink_open || hovered;
                 cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, pad, y, panel_w - pad, y + bt_row_h,
                             cc->vol_sink_label[0] ? cc->vol_sink_label : _("Output"), chev, on, 0, f);
                 for (int r = 0; r <= half; r++) { /* pointing down when closed, up when open */
@@ -437,10 +393,9 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
             y += bt_row_h;
             for (int i = 0; cc->sink_open && i < cc->sink_count && y + sink_row_h <= panel_h - pad; i++) {
                 const struct base_audio_sink *s = &cc->audio_sinks[i];
-                int hidx = cc->nhits;
-                cc_add_hit(cc, pad, y, panel_w - pad, y + sink_row_h, CC_HIT_AUDIO_SINK, i);
+                int hovered = cc_add_hit(cc, pad, y, panel_w - pad, y + sink_row_h, CC_HIT_AUDIO_SINK, i);
                 if (px) cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, pad, y, panel_w - pad, y + sink_row_h,
-                                    s->label[0] ? s->label : s->name, chev, s->is_default, cc->hover_idx == hidx, f);
+                                    s->label[0] ? s->label : s->name, chev, s->is_default, hovered, f);
                 y += sink_row_h;
             }
         }
@@ -462,13 +417,15 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
         sections++;
     }
 
-    struct cc_btn_item toggles[6];
-    int nt = cc_collect_toggles(cc, toggles, 6);
-    if (nt > 0 && y + btn_h <= panel_h - pad) {
-        y = cc_draw_grid(cc, px, buf_w, buf_h, stride, ox, oy, panel_w, pad, y, panel_h - pad, btn_h, gap, 3,
-                         toggles, nt, f);
-        sections++;
-    }
+    const struct cc_grid_item toggles[] = {
+        { CC_ITEM_ROTATE, cc->has_accel, { cc->rotate_on ? _("Rotate on") : _("Rotate lock"), CC_HIT_TOGGLE_ROTATE, cc->rotate_on } },
+        { CC_ITEM_INPUT, cc->has_internal_input, { cc->input_enabled ? _("Kbd/Pad on") : _("Kbd/Pad off"), CC_HIT_TOGGLE_INPUT, cc->input_enabled } },
+        { CC_ITEM_TABLET, cc->tablet_capable, { cc->tablet_on ? _("Tablet on") : _("Tablet off"), CC_HIT_TOGGLE_TABLET, cc->tablet_on } },
+        { CC_ITEM_OSK, cc->host.osk_available || cc->host.osk_open, { cc->host.osk_open ? _("OSK on") : _("OSK off"), CC_HIT_TOGGLE_OSK, cc->host.osk_open } },
+        { CC_ITEM_BT, cc->bt_pwr >= 0, { cc->bt_pwr ? _("BT on") : _("BT off"), CC_HIT_TOGGLE_BT, cc->bt_pwr > 0 } },
+    };
+    y = cc_draw_grid(cc, px, buf_w, buf_h, stride, ox, oy, panel_w, pad, y, panel_h - pad, btn_h, gap, 3,
+                     toggles, sizeof toggles / sizeof *toggles, f, &sections);
 
     if ((cc->items_mask & CC_ITEM_BT) && cc->bt_count > 0 && y + hdr_h + bt_row_h <= panel_h - pad) {
         if (px) panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (hdr_h - ch) / 2,
@@ -477,8 +434,7 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
         int act_w = cc_px(96, s120);
         for (int i = 0; i < cc->bt_count && y + bt_row_h <= panel_h - pad; i++) {
             const struct base_bt_device *d = &cc->bt_devs[i];
-            int hidx = cc->nhits;
-            cc_add_hit(cc, pad, y, panel_w - pad, y + bt_row_h, CC_HIT_BT_DEVICE, i);
+            int hovered = cc_add_hit(cc, pad, y, panel_w - pad, y + bt_row_h, CC_HIT_BT_DEVICE, i);
             if (px) {
                 char fit[64];
                 int name_w = panel_w - 2 * pad - act_w - gap;
@@ -486,7 +442,7 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
                 panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (bt_row_h - ch) / 2, fit, fg, bg, f);
                 cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, panel_w - pad - act_w, y, panel_w - pad, y + bt_row_h,
                             d->connected ? _("Disconnect") : _("Connect"), 0, d->connected,
-                            cc->hover_idx == hidx, f);
+                            hovered, f);
             }
             y += bt_row_h + gap / 2;
         }
@@ -494,13 +450,17 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
         sections++;
     }
 
-    struct cc_btn_item actions[8];
-    int na = cc_collect_actions(cc, actions, 8);
-    if (na > 0 && y + btn_h <= panel_h - pad) {
-        y = cc_draw_grid(cc, px, buf_w, buf_h, stride, ox, oy, panel_w, pad, y, panel_h - pad, btn_h, gap, 4,
-                         actions, na, f);
-        sections++;
-    }
+    const struct cc_grid_item actions[] = {
+        { CC_ITEM_LOCK, cc->host.can_lock, { _("Lock"), CC_HIT_ACT_LOCK, 0 } },
+        { CC_ITEM_HOME, cc->host.can_home, { C_("nav", "Home"), CC_HIT_ACT_HOME, 0 } },
+        { CC_ITEM_OVERVIEW, cc->host.can_overview, { _("Overview"), CC_HIT_TOOL_OVERVIEW, 0 } },
+        { CC_ITEM_MIXER, cc->host.can_tools, { _("Mixer"), CC_HIT_TOOL_MIXER, 0 } },
+        { CC_ITEM_BT, cc->host.can_tools && cc->bt_pwr >= 0, { _("BT"), CC_HIT_TOOL_BT, 0 } },
+        { CC_ITEM_NET, cc->host.can_tools, { _("Net"), CC_HIT_TOOL_NET, 0 } },
+        { CC_ITEM_SETTINGS, cc->host.can_tools, { _("Settings"), CC_HIT_TOOL_SETTINGS, 0 } },
+    };
+    y = cc_draw_grid(cc, px, buf_w, buf_h, stride, ox, oy, panel_w, pad, y, panel_h - pad, btn_h, gap, 4,
+                     actions, sizeof actions / sizeof *actions, f, &sections);
 
     if (!sections && px && y + hdr_h <= panel_h - pad) {
         char fit[96];
@@ -540,143 +500,6 @@ static int cc_apply_slider(struct cc_state *cc, enum cc_hit_kind kind, int px)
     return 0;
 }
 
-static int cc_activate_hit(struct cc_state *cc, const struct cc_hit *h)
-{
-    if (!h) return 0;
-    switch (h->kind) {
-    case CC_HIT_CLOSE:
-        cc_emit(cc, CC_ACT_CLOSE);
-        return 1;
-    case CC_HIT_EDIT:
-        cc_emit(cc, CC_ACT_TOOL_EDIT);
-        return 1;
-    case CC_HIT_VOL_MUTE: {
-        /* The button unmutes without the feedback sound the mute key plays,
-         * as a desktop volume applet's mute button does (plasma-pa). */
-        int vp = 0, vm = 0;
-        if (base_audio_get(&vp, &vm) == 0 && vm) base_audio_set(vp, 1);
-        else base_audio_key(K_VOL_MUTE, NULL, 0);
-        if (base_audio_get(&vp, &vm) == 0) {
-            cc->vol_pct = base_clamp(vp, 0, 100);
-            cc->vol_muted = vm != 0;
-        }
-        cc_emit(cc, CC_ACT_CHANGED);
-        return 1;
-    }
-    case CC_HIT_AUDIO_TOGGLE:
-        if (cc->sink_count > 1) {
-            cc->sink_open = !cc->sink_open;
-            cc->hover_idx = -1;
-            cc_emit(cc, CC_ACT_CHANGED);
-            return 1;
-        }
-        return 0;
-    case CC_HIT_AUDIO_SINK: {
-        if (h->index < 0 || h->index >= cc->sink_count || !base_audio_set_default) return 0;
-        char chosen[sizeof cc->audio_sinks[0].name];
-        base_copy_z(chosen, sizeof chosen, cc->audio_sinks[h->index].name);
-        if (base_audio_set_default(chosen) != 0) return 0;
-        int vp = 0, vm = 0;
-        if (base_audio_get(&vp, &vm) == 0) {
-            cc->vol_pct = base_clamp(vp, 0, 100);
-            cc->vol_muted = vm != 0;
-        }
-        cc_refresh_audio_extra(cc);
-        /* PipeWire may name the new default a moment later: show the choice now. */
-        for (int i = 0; i < cc->sink_count; i++) {
-            cc->audio_sinks[i].is_default = !strcmp(cc->audio_sinks[i].name, chosen);
-            if (cc->audio_sinks[i].is_default)
-                base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->audio_sinks[i].label);
-        }
-        cc->sink_open = 0;
-        cc->hover_idx = -1;
-        cc_emit(cc, CC_ACT_CHANGED);
-        return 1;
-    }
-    case CC_HIT_VOL_MINUS:
-    case CC_HIT_VOL_PLUS:
-        if (cc->have_vol) {
-            cc->vol_pct = base_clamp(cc->vol_pct + (h->kind == CC_HIT_VOL_PLUS ? 5 : -5), 0, 100);
-            cc->vol_muted = 0;
-            if (base_audio_set(cc->vol_pct, 1) == 0 && base_audio_feedback) base_audio_feedback();
-            cc_emit(cc, CC_ACT_CHANGED);
-            return 1;
-        }
-        return 0;
-    case CC_HIT_BRI_MINUS:
-    case CC_HIT_BRI_PLUS:
-        if (cc->have_bri) {
-            cc->bri_pct = base_clamp(cc->bri_pct + (h->kind == CC_HIT_BRI_PLUS ? 10 : -10), 1, 100);
-            base_brightness_set(cc->bri_pct, 100);
-            cc_emit(cc, CC_ACT_CHANGED);
-            return 1;
-        }
-        return 0;
-    case CC_HIT_TOGGLE_ROTATE:
-        if (cc->has_accel && cc_rotation(cc->tablet_on, &cc->rotate_on, 1)) {
-            cc_emit(cc, CC_ACT_CHANGED);
-            return 1;
-        }
-        return 0;
-    case CC_HIT_TOGGLE_INPUT:
-        if (cc->has_internal_input) {
-            int next_enabled = !cc->input_enabled;
-            if (rc_set("tablet_disable_input", next_enabled ? "off" : "on") == 0) {
-                cc->input_enabled = next_enabled;
-                cc_emit(cc, CC_ACT_RELOAD_INIT);
-                cc_emit(cc, CC_ACT_CHANGED);
-                return 1;
-            }
-        }
-        return 0;
-    case CC_HIT_TOGGLE_TABLET:
-        cc_emit(cc, CC_ACT_TABLET_TOGGLE);
-        return 1;
-    case CC_HIT_TOGGLE_OSK:
-        cc_emit(cc, CC_ACT_OSK_TOGGLE);
-        return 1;
-    case CC_HIT_TOGGLE_BT:
-        if (cc->bt_pwr >= 0) {
-            int next = !cc->bt_pwr;
-            if (base_bt_set_power(next) == 0) cc->bt_pwr = next;
-            cc_emit(cc, CC_ACT_CHANGED);
-            return 1;
-        }
-        return 0;
-    case CC_HIT_BT_DEVICE:
-        if (h->index >= 0 && h->index < cc->bt_count) {
-            struct base_bt_device *d = &cc->bt_devs[h->index];
-            int next = !d->connected;
-            if (base_bt_connect(d->path, next) == 0) d->connected = next;
-            cc_emit(cc, CC_ACT_CHANGED);
-            return 1;
-        }
-        return 0;
-    case CC_HIT_ACT_LOCK:
-        cc_emit(cc, CC_ACT_LOCK);
-        return 1;
-    case CC_HIT_ACT_HOME:
-        cc_emit(cc, CC_ACT_HOME);
-        return 1;
-    case CC_HIT_TOOL_OVERVIEW:
-        cc_emit(cc, CC_ACT_OVERVIEW);
-        return 1;
-    case CC_HIT_TOOL_MIXER:
-        cc_emit(cc, CC_ACT_TOOL_MIXER);
-        return 1;
-    case CC_HIT_TOOL_BT:
-        cc_emit(cc, CC_ACT_TOOL_BT);
-        return 1;
-    case CC_HIT_TOOL_NET:
-        cc_emit(cc, CC_ACT_TOOL_NET);
-        return 1;
-    case CC_HIT_TOOL_SETTINGS:
-        cc_emit(cc, CC_ACT_TOOL_SETTINGS);
-        return 1;
-    default:
-        return 0;
-    }
-}
 
 int cc_hover(struct cc_state *cc, int px, int py)
 {
@@ -699,7 +522,104 @@ int cc_press(struct cc_state *cc, int px, int py)
         return cc_apply_slider(cc, h->kind, px);
     }
     cc->drag_kind = CC_HIT_NONE;
-    return cc_activate_hit(cc, h);
+    static const enum cc_action actions[] = {
+        [CC_HIT_CLOSE] = CC_ACT_CLOSE,
+        [CC_HIT_EDIT] = CC_ACT_TOOL_EDIT,
+        [CC_HIT_TOGGLE_TABLET] = CC_ACT_TABLET_TOGGLE,
+        [CC_HIT_TOGGLE_OSK] = CC_ACT_OSK_TOGGLE,
+        [CC_HIT_ACT_LOCK] = CC_ACT_LOCK,
+        [CC_HIT_ACT_HOME] = CC_ACT_HOME,
+        [CC_HIT_TOOL_OVERVIEW] = CC_ACT_OVERVIEW,
+        [CC_HIT_TOOL_MIXER] = CC_ACT_TOOL_MIXER,
+        [CC_HIT_TOOL_BT] = CC_ACT_TOOL_BT,
+        [CC_HIT_TOOL_NET] = CC_ACT_TOOL_NET,
+        [CC_HIT_TOOL_SETTINGS] = CC_ACT_TOOL_SETTINGS,
+    };
+    if ((unsigned)h->kind < sizeof actions / sizeof *actions && actions[h->kind] != CC_ACT_NONE) {
+        cc_emit(cc, actions[h->kind]);
+        return 1;
+    }
+    switch (h->kind) {
+    case CC_HIT_VOL_MUTE: {
+        /* The button unmutes without the feedback sound the mute key plays,
+         * as a desktop volume applet's mute button does (plasma-pa). */
+        int vp = 0, vm = 0;
+        if (base_audio_get(&vp, &vm) == 0 && vm) base_audio_set(vp, 1);
+        else base_audio_key(K_VOL_MUTE, NULL, 0);
+        if (base_audio_get(&vp, &vm) == 0) {
+            cc->vol_pct = base_clamp(vp, 0, 100);
+            cc->vol_muted = vm != 0;
+        }
+        break;
+    }
+    case CC_HIT_AUDIO_TOGGLE:
+        if (cc->sink_count <= 1) return 0;
+        cc->sink_open = !cc->sink_open;
+        cc->hover_idx = -1;
+        break;
+    case CC_HIT_AUDIO_SINK: {
+        if (h->index < 0 || h->index >= cc->sink_count || !base_audio_set_default) return 0;
+        char chosen[sizeof cc->audio_sinks[0].name];
+        base_copy_z(chosen, sizeof chosen, cc->audio_sinks[h->index].name);
+        if (base_audio_set_default(chosen) != 0) return 0;
+        int vp = 0, vm = 0;
+        if (base_audio_get(&vp, &vm) == 0) {
+            cc->vol_pct = base_clamp(vp, 0, 100);
+            cc->vol_muted = vm != 0;
+        }
+        cc_refresh_audio_extra(cc);
+        /* PipeWire may name the new default a moment later: show the choice now. */
+        for (int i = 0; i < cc->sink_count; i++) {
+            cc->audio_sinks[i].is_default = !strcmp(cc->audio_sinks[i].name, chosen);
+            if (cc->audio_sinks[i].is_default)
+                base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->audio_sinks[i].label);
+        }
+        cc->sink_open = 0;
+        cc->hover_idx = -1;
+        break;
+    }
+    case CC_HIT_VOL_MINUS:
+    case CC_HIT_VOL_PLUS:
+        if (!cc->have_vol) return 0;
+        cc->vol_pct = base_clamp(cc->vol_pct + (h->kind == CC_HIT_VOL_PLUS ? 5 : -5), 0, 100);
+        cc->vol_muted = 0;
+        if (base_audio_set(cc->vol_pct, 1) == 0 && base_audio_feedback) base_audio_feedback();
+        break;
+    case CC_HIT_BRI_MINUS:
+    case CC_HIT_BRI_PLUS:
+        if (!cc->have_bri) return 0;
+        cc->bri_pct = base_clamp(cc->bri_pct + (h->kind == CC_HIT_BRI_PLUS ? 10 : -10), 1, 100);
+        base_brightness_set(cc->bri_pct, 100);
+        break;
+    case CC_HIT_TOGGLE_ROTATE:
+        if (!cc->has_accel || !cc_rotation(cc->tablet_on, &cc->rotate_on, 1)) return 0;
+        break;
+    case CC_HIT_TOGGLE_INPUT: {
+        if (!cc->has_internal_input) return 0;
+        int next = !cc->input_enabled;
+        if (rc_set("tablet_disable_input", next ? "off" : "on") != 0) return 0;
+        cc->input_enabled = next;
+        cc_emit(cc, CC_ACT_RELOAD_INIT);
+        break;
+    }
+    case CC_HIT_TOGGLE_BT: {
+        if (cc->bt_pwr < 0) return 0;
+        int next = !cc->bt_pwr;
+        if (base_bt_set_power(next) == 0) cc->bt_pwr = next;
+        break;
+    }
+    case CC_HIT_BT_DEVICE: {
+        if (h->index < 0 || h->index >= cc->bt_count) return 0;
+        struct base_bt_device *d = &cc->bt_devs[h->index];
+        int next = !d->connected;
+        if (base_bt_connect(d->path, next) == 0) d->connected = next;
+        break;
+    }
+    default:
+        return 0;
+    }
+    cc_emit(cc, CC_ACT_CHANGED);
+    return 1;
 }
 
 int cc_drag(struct cc_state *cc, int px, int py)

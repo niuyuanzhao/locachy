@@ -10,19 +10,12 @@
 set -eu
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
-    # shellcheck source=locachy_rc.sh
-    . "$SELF_DIR/locachy_rc.sh"
-elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
-    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
-    . /usr/local/lib/locachy/locachy_rc.sh
-else
-    echo "network-client: locachy_rc.sh is not installed" >&2
-    exit 1
-fi
+_rc_sh=$SELF_DIR/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+# shellcheck source=locachy_rc.sh
+. "$_rc_sh" || exit 1
 
 NS=${LOCACHY_NETWORK_NETNS:-$LOCACHY_NETNS_DEFAULT}
-NETWORK=${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}
 export LOCACHY_NETWORK_NETNS=$NS
 
 # What it reads of rc.conf, in one read (locachy-config rc get: rc_read's
@@ -429,11 +422,7 @@ case "${1:-}" in
     # programs its rules run get the nodes they may open; udevd logs to kmsg.
     mkdir /run/udev/dev
     mount -t tmpfs -o mode=0755,nosuid tmpfs /run/udev/dev
-    for d in null zero full random urandom kmsg; do
-        [ -e "/dev/$d" ] || continue
-        touch "/run/udev/dev/$d"
-        mount --bind "/dev/$d" "/run/udev/dev/$d"
-    done
+    locachy_bind_devices /run/udev/dev kmsg
     mount --move /run/udev/dev /dev
     rmdir /run/udev/dev
     exec /usr/lib/systemd/systemd-udevd
@@ -491,7 +480,7 @@ sync_tb_filter || :
 # Full-system network policy is reconciled by the common helper before any
 # interface is exposed. The helper installs its transition block first and
 # leaves it in place on failure; no service is allowed to go direct.
-python3 "$NETWORK" reconcile || {
+layer_policy reconcile || {
     printf '<3>network-client: network policy failed: no network\n' >/dev/kmsg
     exit 1
 }

@@ -23,24 +23,25 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
-#include <pwd.h>
 #include <shadow.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "internal.h"
 #include "duress.h"
 #include "auth.h"
+#include "config.h"
 #include "file-io.h"
 #include "osk.h"
+#include "session.h"
 #include "ui-app.h"
 
 #define FG           theme_rgb(THEME_FG, 0xD0D0D0)
@@ -72,7 +73,6 @@ enum { HIT_OSK = 1 };
 
 static char user[64];
 static int setting;          /* no usable password: setting one first */
-static int password_only;    /* rc.conf lock_mode="high": the password only, no biometrics (tools/DURESS.md) */
 static int duress_on;        /* rc.conf duress_enabled="1": check duress after PAM rejection */
 static char osk_setting[32] = "tablet"; /* rc.conf osk="off|manual|tablet|on" */
 static char typed[256];      /* the password as typed */
@@ -82,60 +82,24 @@ static struct ui_edit password = { .spec = &password_spec, .text = typed, .size 
 static int submitted;        /* Enter pressed: give it when the password is asked */
 static char status_line[256];
 
-static void on_rc(const char *name, const char *value, void *arg)
-{
-    (void)arg;
-    if (strcmp(name, "lock_mode") == 0) {
-        password_only = strcmp(value, "high") == 0;
-    } else if (strcmp(name, "duress_enabled") == 0) {
-        duress_on = strcmp(value, "1") == 0;
-    } else if (strcmp(name, "osk") == 0) {
-        base_copy_z(osk_setting, sizeof osk_setting, value);
-    }
-    for (int i = 0; i < NWAYS; i++) {
-        if (ways[i].rc && strcmp(name, ways[i].rc) == 0) {
-            ways[i].on = strcmp(value, "1") == 0;
-        }
-    }
-}
-
-/* No password, or one that cannot be used (locked, "!" or "*"). */
-static int no_usable_password(void)
-{
-    struct spwd *sp = getspnam(user);
-    return sp == NULL || sp->sp_pwdp == NULL || sp->sp_pwdp[0] == '\0' ||
-           sp->sp_pwdp[0] == '!' || sp->sp_pwdp[0] == '*';
-}
-
-/* The system bus takes connections: its daemon listens. */
-static int system_bus_up(void)
-{
-    struct sockaddr_un a = { .sun_family = AF_UNIX };
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), up = 0;
-    snprintf(a.sun_path, sizeof a.sun_path, "%s", system_bus);
-    if (fd >= 0) {
-        up = connect(fd, (struct sockaddr *)&a, sizeof a) == 0;
-        close(fd);
-    }
-    return up;
-}
-
 static void start_way(struct way *w)
 {
-    if (w->bus && !system_bus_up()) {
-        snprintf(w->a.message, sizeof w->a.message, "%s", _("waiting for the system bus"));
-        w->again_at = base_monotonic_ms() + 250;
-        return;
+    if (w->bus) {
+        int fd = base_unix_connect(system_bus, SOCK_STREAM | SOCK_CLOEXEC, NULL);
+        if (fd < 0) {
+            base_copy_z(w->a.message, sizeof w->a.message, _("waiting for the system bus"));
+            w->again_at = base_monotonic_ms() + 250;
+            return;
+        }
+        close(fd);
     }
     w->again_at = 0;
     w->answered = 0;
     w->started_at = base_monotonic_ms();
     if (auth_start(&w->a, setting && w == &ways[0] ? "passwd" : w->service, user,
                    setting && w == &ways[0] ? AUTH_CHANGE : AUTH_AUTHENTICATE) < 0) {
-        snprintf(w->a.message, sizeof w->a.message, "%s", _("cannot start (PAM)"));
-        if (w == &ways[0]) {
-            snprintf(status_line, sizeof status_line, "%s", w->a.message);
-        }
+        base_copy_z(w->a.message, sizeof w->a.message, _("cannot start (PAM)"));
+        if (w == &ways[0]) base_copy_z(status_line, sizeof status_line, w->a.message);
         w->again_at = base_monotonic_ms() + 2000;
     }
 }
@@ -153,16 +117,13 @@ static void draw_output(int output, int is_input, void *arg)
     char line[512], when[64];
     int rows = screen_rows(), width, height, devices = 0;
     screen_pixels(&width, &height);
-    if (is_input && height > 0) {
-        int osk_h = screen_osk_height();
-        if (osk_h > 0 && rows > 2) {
-            int cw = 0, ch = 0, top = 0;
-            screen_cells(&cw, &ch, &top);
-            int avail = height - osk_h - top;
-            int fit_rows = ch > 0 ? (avail > 0 ? avail / ch : 0) : (int)((int64_t)rows * (height - osk_h) / height);
-            if (fit_rows < 2) fit_rows = 2;
-            if (fit_rows < rows) rows = fit_rows;
-        }
+    int osk_h = is_input && height > 0 ? screen_osk_height() : 0;
+    if (osk_h > 0 && rows > 2) {
+        int cw = 0, ch = 0, top = 0;
+        screen_cells(&cw, &ch, &top);
+        int avail = height - osk_h - top;
+        int fit_rows = ch > 0 ? (avail > 0 ? avail / ch : 0) : (int)((int64_t)rows * (height - osk_h) / height);
+        rows = base_clamp(fit_rows, 2, rows);
     }
     for (int i = 1; i < NWAYS; i++) devices += ways[i].on != 0;
     /* Keep the password, device messages, error and keyboard button above the
@@ -184,12 +145,8 @@ static void draw_output(int output, int is_input, void *arg)
     ui_hits_clear();
     screen_fill_px(0, 0, width, height, BG);
     screen_bar(_("locked"), NULL);
-    if (show_clock) {
-        strftime(when, sizeof when, "%H:%M", &tm);
-        centered(r++, when, FG);
-    }
-    if (show_date) {
-        strftime(when, sizeof when, "%A %Y-%m-%d", &tm);
+    for (int i = 0; i < show_clock + show_date; i++) {
+        strftime(when, sizeof when, i == 0 ? "%H:%M" : "%A %Y-%m-%d", &tm);
         centered(r++, when, FG);
     }
     if (spacious) r++;
@@ -235,79 +192,31 @@ static void draw_output(int output, int is_input, void *arg)
              _("Enter: unlock   Esc: clear"), FG);
 }
 
-/* A way has ended: unlocked (1), or what to show and when to try again: the
- * password at once when it was typed; otherwise (pam_faillock refusing a
- * locked account before asking, a fingerprint not matched) after 2 s, or
- * after 30 s for a fingerprint or face that failed at once (no reader, none
- * enrolled: it says so). */
-static int way_ended(struct way *w)
-{
-    if (w->a.status == 0) {
-        explicit_bzero(pending_pw, sizeof pending_pw);
-        return 1;
-    }
-    if (w == &ways[0]) {
-        if (!setting && w->answered && duress_on && pending_pw[0] && duress_login_check(user, pending_pw) == 0 &&
-            duress_matches(pending_pw)) {
-            explicit_bzero(pending_pw, sizeof pending_pw);
-            duress_wipe();
-        }
-        explicit_bzero(pending_pw, sizeof pending_pw);
-        snprintf(status_line, sizeof status_line, "%s", w->a.message[0] && strcmp(w->a.message,
-                 "Authentication failure") != 0 ? w->a.message :
-                 setting ? _("Not set; again.") : _("Wrong password."));
-    }
-    if (w == &ways[0] && w->answered) {
-        start_way(w);
-    } else {
-        w->again_at = base_monotonic_ms() + (w != &ways[0] && base_monotonic_ms() - w->started_at < 2000 ? 30000 : 2000);
-    }
-    return 0;
-}
-
-static void type_key(int key)
-{
-    struct auth *p = &ways[0].a;
-    if (key == '\n') {
-        if (p->asking) {
-            snprintf(pending_pw, sizeof pending_pw, "%s", typed);
-            auth_answer(p, typed);
-            ways[0].answered = 1;
-            ui_edit_wipe(&password);
-            snprintf(status_line, sizeof status_line, "%s", _("Checking..."));
-        } else {
-            submitted = 1;
-        }
-    } else if (key == 27 || key == 0x15) { /* Esc, Ctrl+U */
-        ui_edit_wipe(&password);
-        submitted = 0;
-    } else {
-        /* Remain append-only, and do not accept a partial input commit. */
-        const char *input = keys_typed(key);
-        if (input && strlen(input) >= sizeof typed - password.caret) return;
-        if (input || key == '\b' || key == 0x7F) {
-            if (ui_edit_step(&password, &(struct ui_input){ .key = key }) && input)
-                status_line[0] = '\0';
-        }
-    }
-}
-
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
-    struct passwd *pw = getpwuid(1000);
-    snprintf(user, sizeof user, "%s", pw ? pw->pw_name : "");
-    rc_read(on_rc, NULL);
-    setting = user[0] && no_usable_password();
-    if (setting || password_only) {
-        for (int i = 1; i < NWAYS; i++) {
-            ways[i].on = 0;
-        }
+    struct base_user account;
+    base_copy_z(user, sizeof user, base_user(1000, &account) == 0 ? account.name : "");
+    struct spwd *sp = user[0] ? getspnam(user) : NULL;
+    /* No password, or one that cannot be used (locked, "!" or "*"). */
+    setting = user[0] && (!sp || !sp->sp_pwdp || !sp->sp_pwdp[0] ||
+                         sp->sp_pwdp[0] == '!' || sp->sp_pwdp[0] == '*');
+    {
+        char mode[16] = "";
+        struct conf_field fields[NWAYS + 2] = {
+            { "lock_mode", mode, sizeof mode, 0 },
+            { "duress_enabled", &duress_on, CONF_FIELD_BOOL, 0 },
+            { "osk", osk_setting, sizeof osk_setting, 0 },
+        };
+        for (int i = 1; i < NWAYS; i++)
+            fields[i + 2] = (struct conf_field){ ways[i].rc, &ways[i].on, CONF_FIELD_BOOL, 0 };
+        if (rc_read_fields(fields, sizeof fields / sizeof *fields) < 0)
+            say("lock: cannot read authentication settings: %s", strerror(errno));
+        if (setting || strcmp(mode, "high") == 0)
+            for (int i = 1; i < NWAYS; i++) ways[i].on = 0;
     }
     screen_direct_only();
-    if (!screen_open(BASE_FONT)) {
-        return 1;
-    }
+    if (!screen_open(BASE_FONT)) return 1;
     screen_extended(1); /* a failure keeps the safe mirrored canvas */
     keys_open();
     pointer_open();
@@ -317,20 +226,13 @@ int main(void)
          (strcmp(osk_setting, "manual") != 0 && base_tablet_state(TABLET_STATE, NULL, &tab) == 0 && tab))) {
         screen_osk_set(OSK_FULL);
     }
-    if (!user[0]) {
-        snprintf(status_line, sizeof status_line, "%s", _("There is no user (uid 1000) to unlock for."));
-    }
+    if (!user[0]) base_copy_z(status_line, sizeof status_line, _("There is no user (uid 1000) to unlock for."));
     active_at = base_monotonic_ms();
-    for (int i = 0; i < NWAYS && user[0]; i++) {
-        if (ways[i].on) {
-            start_way(&ways[i]);
-        }
-    }
+    for (int i = 0; i < NWAYS && user[0]; i++)
+        if (ways[i].on) start_way(&ways[i]);
     screen_draw_outputs(screen_output_current(), draw_output, NULL);
     int ctl = control_fd();
-    if (ctl >= 0) {
-        control_send(ctl, "locked", 6, NULL, 0); /* on the screen: process 1 may let the machine sleep */
-    }
+    if (ctl >= 0) control_send(ctl, "locked", 6, NULL, 0); /* process 1 may let the machine sleep */
     int last_minute = (int)(time(NULL) / 60);
     int last_osk_h = screen_osk_height();
     for (;;) {
@@ -348,10 +250,9 @@ int main(void)
             }
         }
         int key = key_poll_many(extra, n, wait);
-        int dirty = (key == K_SHOWN || key == K_REPAINT);
-        if (key != 0 && key != K_SHOWN && key != K_REPAINT) {
-            active_at = base_monotonic_ms();
-        }
+        int dirty = key == K_SHOWN || key == K_REPAINT;
+        int has_input = key && !dirty;
+        if (has_input) active_at = base_monotonic_ms();
         if (key == K_POINTER) {
             do {
                 const struct pointer_event *e = pointer_last();
@@ -369,46 +270,76 @@ int main(void)
         }
         for (size_t i = 0; i < n; i++) {
             struct way *w = of[i];
-            if (extra[i].revents && auth_read(&w->a)) {
-                dirty = 1;
-                if (w->a.done && way_ended(w)) {
-                    for (int k = 0; k < NWAYS; k++) {
-                        auth_stop(&ways[k].a);
-                    }
-                    ui_edit_wipe(&password);
-                    return 0;
+            if (!extra[i].revents || !auth_read(&w->a)) continue;
+            dirty = 1;
+            if (!w->a.done) continue;
+            if (w->a.status == 0) {
+                explicit_bzero(pending_pw, sizeof pending_pw);
+                for (int k = 0; k < NWAYS; k++) auth_stop(&ways[k].a);
+                ui_edit_wipe(&password);
+                return 0;
+            }
+            if (w == &ways[0]) {
+                if (!setting && w->answered && duress_on && pending_pw[0] &&
+                    duress_login_check(user, pending_pw) == 0 && duress_matches(pending_pw)) {
+                    explicit_bzero(pending_pw, sizeof pending_pw);
+                    duress_wipe();
+                }
+                explicit_bzero(pending_pw, sizeof pending_pw);
+                base_copy_z(status_line, sizeof status_line,
+                            w->a.message[0] && strcmp(w->a.message, "Authentication failure") != 0 ? w->a.message :
+                            setting ? _("Not set; again.") : _("Wrong password."));
+                if (w->answered) {
+                    start_way(w);
+                    continue;
                 }
             }
+            /* Allow fast retries after a mismatch, but back off if a biometric
+             * module fails before it can scan (no device or no enrollment). */
+            int64_t now = base_monotonic_ms();
+            w->again_at = now + (w != &ways[0] && now - w->started_at < 2000 ? 30000 : 2000);
         }
-        for (int i = 0; i < NWAYS; i++) {
+        for (int i = 0; i < NWAYS && user[0]; i++) {
             struct way *w = &ways[i];
-            if (!w->on || !user[0]) {
-                continue;
-            }
+            if (!w->on) continue;
             if (w != &ways[0] && base_monotonic_ms() - active_at >= idle_ms) {
-                if (!w->idle) {
-                    auth_stop(&w->a);
-                    w->again_at = 0;
-                    w->idle = 1;
-                    dirty = 1;
-                }
-            } else if (w->idle) {
+                if (w->idle) continue;
+                auth_stop(&w->a);
+                w->again_at = 0;
+                w->idle = 1;
+                dirty = 1;
+            } else if (w->idle || (!w->a.pid && w->again_at > 0 && base_monotonic_ms() >= w->again_at)) {
                 w->idle = 0;
                 start_way(w);
                 dirty = 1;
-            } else if (!w->a.pid && w->again_at > 0 && base_monotonic_ms() >= w->again_at) {
-                start_way(w);
-                dirty = 1;
             }
         }
-        if (submitted && ways[0].a.asking) {
-            submitted = 0;
-            type_key('\n');
+        /* A queued Enter is answered first; a key read in this poll follows it. */
+        int ready = submitted && ways[0].a.asking;
+        int input_keys[] = { ready ? '\n' : 0, has_input && key != K_POINTER ? key : 0 };
+        if (ready) submitted = 0;
+        for (size_t i = 0; i < sizeof input_keys / sizeof *input_keys; i++) {
+            int k = input_keys[i];
+            if (!k) continue;
             dirty = 1;
-        }
-        if (key != 0 && key != K_SHOWN && key != K_POINTER && key != K_REPAINT) {
-            type_key(key);
-            dirty = 1;
+            if (k == '\n' && ways[0].a.asking) {
+                base_copy_z(pending_pw, sizeof pending_pw, typed);
+                auth_answer(&ways[0].a, typed);
+                ways[0].answered = 1;
+                ui_edit_wipe(&password);
+                base_copy_z(status_line, sizeof status_line, _("Checking..."));
+            } else if (k == '\n') {
+                submitted = 1;
+            } else if (k == 27 || k == 0x15) { /* Esc, Ctrl+U */
+                ui_edit_wipe(&password);
+                submitted = 0;
+            } else {
+                /* Remain append-only, and do not accept a partial input commit. */
+                const char *input = keys_typed(k);
+                if ((!input || strlen(input) < sizeof typed - password.caret) && (input || k == '\b' || k == 0x7F) &&
+                    ui_edit_step(&password, &(struct ui_input){ .key = k }) && input)
+                    status_line[0] = '\0';
+            }
         }
         int now_minute = (int)(time(NULL) / 60);
         int cur_osk_h = screen_osk_height();

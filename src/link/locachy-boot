@@ -62,6 +62,7 @@ config=$(dirname "$0")/locachy_config.py
 rc_snapshot=$(python3 -I "$config" read-rc "$rc" "$machines_dir" --lines \
     boot_verbose boot_cmdline gpu_unlock_targets boot_kernel lock_mode duress_enabled)
 rc_value() { printf '%s\n' "$rc_snapshot" | sed -n "s/^$1=//p"; }
+
 # The running system: this root is process 1's root (a chroot, such as the
 # installer's or make-root.sh's, builds boot files offline and keeps the status
 # it always had), and the machine is booted with UEFI.
@@ -97,6 +98,13 @@ resolve_module() {
     fi
     builtin_has "$1"
 }
+
+# Emit parents first, once each, with recursion scoped in a subshell (POSIX sh).
+ensure_dir() (
+    case "$1" in */?*/*) ensure_dir "${1%/*}" ;; esac
+    grep -qxF "dir $1 0755 0 0" "$work/initramfs.list" ||
+        printf 'dir %s 0755 0 0\n' "$1" >>"$work/initramfs.list"
+)
 
 # intel_iommu=on: devices reach only the memory given to them (DMA through
 # ExpressCard or PCIe), when the firmware has VT-d on (AMD: on by default).
@@ -425,14 +433,7 @@ PY
         for conf in "$conf_dir"/*.conf; do
             [ -f "$conf" ] || [ -L "$conf" ] || continue
             if [ "$dir_made" = 0 ]; then
-                cur=
-                IFS=/
-                for part in ${conf_dir#/}; do
-                    cur="$cur/$part"
-                    grep -qxF "dir $cur 0755 0 0" "$work/initramfs.list" ||
-                        printf 'dir %s 0755 0 0\n' "$cur" >>"$work/initramfs.list"
-                done
-                unset IFS
+                ensure_dir "$conf_dir"
                 dir_made=1
             fi
             if [ -L "$conf" ]; then
@@ -444,22 +445,16 @@ PY
     done
 fi
 # The key table (make.sh: rc.conf's keymap), keyboards.conf, and boot policy.
-ensure_dir() {
-    for _d in "$@"; do
-        grep -qxF "dir $_d 0755 0 0" "$work/initramfs.list" || printf 'dir %s 0755 0 0\n' "$_d" >>"$work/initramfs.list"
-    done
-}
-if [ -f /usr/local/share/locachy/keymap.table ]; then
-    ensure_dir /usr /usr/local /usr/local/share /usr/local/share/locachy
-    printf 'file /usr/local/share/locachy/keymap.table /usr/local/share/locachy/keymap.table 0644 0 0\n' >>"$work/initramfs.list"
-fi
-if [ -f /etc/locachy/keyboards.conf ]; then
-    ensure_dir /etc /etc/locachy /usr /usr/local /usr/local/share /usr/local/share/locachy /usr/local/share/locachy/keymaps
-    printf 'file /etc/locachy/keyboards.conf /etc/locachy/keyboards.conf 0644 0 0\n' >>"$work/initramfs.list"
-    for t in /usr/local/share/locachy/keymaps/*.table; do
-        [ ! -f "$t" ] || printf 'file %s %s 0644 0 0\n' "$t" "$t" >>"$work/initramfs.list"
-    done
-fi
+keymap=/usr/local/share/locachy/keymap.table
+keyboards=/etc/locachy/keyboards.conf
+ensure_dir /etc/locachy
+[ ! -f "$keyboards" ] || ensure_dir /usr/local/share/locachy/keymaps
+for config in "$keymap" "$keyboards" /usr/local/share/locachy/keymaps/*.table; do
+    [ -f "$config" ] || continue
+    case "$config" in */keymaps/*) [ -f "$keyboards" ] || continue ;; esac
+    ensure_dir "${config%/*}"
+    printf 'file %s %s 0644 0 0\n' "$config" "$config" >>"$work/initramfs.list"
+done
 policy_mode=low
 [ "$(rc_value lock_mode)" != high ] || policy_mode=high
 policy_duress=0
@@ -467,7 +462,6 @@ if [ "$(rc_value duress_enabled)" = 1 ] && [ -f /etc/locachy/duress ]; then
     policy_duress=1
 fi
 printf 'lock_mode=%s\nduress=%s\n' "$policy_mode" "$policy_duress" >"$work/boot-policy"
-ensure_dir /etc /etc/locachy
 printf 'file /etc/locachy/boot-policy %s 0644 0 0\n' "$work/boot-policy" >>"$work/initramfs.list"
 [ "$policy_duress" != 1 ] || printf 'file /etc/locachy/duress /etc/locachy/duress 0600 0 0\n' >>"$work/initramfs.list"
 printf 'NAME="LOCachy initramfs"\n' >"$work/initrd-release"

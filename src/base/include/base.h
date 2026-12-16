@@ -20,6 +20,17 @@
 #include "session.h"
 #include "input-raw.h"
 
+/* One Unix SEQPACKET request and reply (base_packet_exchange in session.h)
+ * under a single deadline. Returns reply bytes excluding the added NUL, or -1. */
+int base_unix_exchange(const char *path, const void *req, size_t req_len,
+                       char *reply, size_t reply_size, int timeout_ms);
+/* Join an absolute XDG_RUNTIME_DIR and a socket name; no fallback. */
+int base_runtime_socket(const char *name, char *out, size_t size);
+
+/* Visit evdev paths in ascending numeric order until fn returns nonzero.
+ * Return that value, 0 on exhaustion (or missing directory), or -1 on scan error. */
+int base_input_event_each(int (*fn)(const char *path, void *arg), void *arg);
+
 /* Log a line to the console (the serial port in QEMU): printf format, no
  * newline needed. */
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -157,6 +168,8 @@ const char *base_label_lookup(const struct base_label *table, size_t n, const ch
  * file at events_path; 0 when absent or unreadable. */
 int cgroup_populated(const char *events_path);
 int cgroup_frozen(const char *events_path);
+/* One app cgroup snapshot: -1 on error, 0 empty, 1 running, 2 frozen. */
+int cgroup_app_state(const char *root, const char *name);
 
 /* Kernel events (uevent.c). open_uevent_socket: the kernel's own uevents
  * (netlink group 1), non-blocking, close-on-exec, 256 KiB receive buffer; -1
@@ -169,8 +182,8 @@ int open_uevent_socket(void);
 int open_uevent_socket_groups(unsigned int groups);
 int base_drain_uevents(int fd, const char *subsystem, int *overflow);
 struct inotify_event;
-/* Read at most max_reads batches from a nonblocking fd; visit every record
- * including watch loss/overflow (NULL visitor just discards records).
+/* Read at most max_reads batches from a nonblocking fd (0 drains until EAGAIN);
+ * visit every record including watch loss/overflow (NULL discards records).
  * Returns 1 if read, 0 if empty, -1 on error. */
 int base_inotify_drain(int fd, unsigned max_reads,
                        void (*visit)(const struct inotify_event *, void *), void *arg);
@@ -264,6 +277,12 @@ int monitor_internal(const char *name);
  * logs why. BASE_FONT is Terminus 16 bold (the initramfs has only that). */
 #define BASE_FONT "/usr/local/share/locachy/font.psf"
 int screen_open(const char *font_path);
+/* Switch a Linux VT to graphics with its keyboard off. Return 0 and save
+ * the keyboard mode on success, -1 if not a VT or if the transition fails. */
+int base_console_take(int fd, int *keyboard_mode);
+/* Restore text mode and flush input on a Linux VT. A negative fd is a
+ * no-op; a negative keyboard mode restores the default (Unicode). */
+void base_console_restore(int fd, int keyboard_mode);
 /* Prevent automatic terminal (SSH/PTY) backend selection for programs that
  * always drive physical DRM outputs (extdisplay, lock). Call before screen_open. */
 void screen_direct_only(void);
@@ -705,6 +724,9 @@ struct keys_keyboard {
     int own, missing;
 };
 int keys_keyboards(struct keys_keyboard *out, int max);
+/* List unique sorted console keymap names (up to max), without following
+ * symlinks. NULL dir uses the installed kbd directory. Count or -1 on error. */
+int keys_list_keymaps(const char *dir, char out[][48], int max);
 /* Keyboard id's own keymap into keyboards.conf, or none (keymap NULL); 0, or
  * -1 with errno. The programs read it at keys_reload. */
 int keys_set_keyboard(const char *id, const char *keymap);
@@ -836,6 +858,7 @@ void ui_hits_clear(void);
 void ui_hit(int col, int row, int ncols, int nrows, int id);
 int ui_hit_at(int col, int row);
 int ui_button(int col, int row, const char *label, int id);
+int ui_button_colored(int col, int row, const char *label, int id, uint32_t fg, uint32_t bg);
 /* Display cells of UTF-8 text (CJK: two), and s padded with spaces to cells:
  * for columns of text in any language (%-*s counts bytes). */
 int ui_cells(const char *s);
@@ -967,7 +990,6 @@ int base_app_open_own_tor(const char *name, const char *target, char *why, size_
  * where that is a kind of it), inode/directory, or x-scheme-handler/SCHEME.
  * A program that opens a type opens its subtypes too (text/plain: C source). */
 #define OPEN_RULES "/etc/locachy/open.conf"
-#define OPEN_NAME 64 /* container names, with the NUL */
 #define OPEN_TYPE 128 /* types, with the NUL */
 enum { OPEN_NO_RULE, OPEN_RULE_CONTAINER, OPEN_RULE_ASK };
 int open_normalize(const char *target, char *out, size_t size); /* file:// URL -> path */
@@ -990,12 +1012,11 @@ int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max);
  * named by the -name its launcher gives QEMU, in the title: "QEMU (TAG)"
  * (GTK, anything after it) or "QEMU (TAG-N)" (SDL), TAG "locachy-vm[NAME]",
  * "locachy-compute[VMNAME]" or "locachy-winmaint". A QEMU window with such a
- * title (open_window_vm_tagged) is that VM's alone: no app id claims it.
+ * title is that VM's alone: no app id claims it.
  * Other windows are matched by app id (open_window_ids), a VM's only if it
  * has a command. */
 int open_window_matches(const char *name, const char *app_id, const char *title);
 int open_window_qemu(const char *app_id);                          /* 1: QEMU's app id */
-int open_window_vm_tagged(const char *app_id, const char *title);  /* 1: a managed VM's title */
 void open_label(const char *name, const char *type, char *label, size_t size);
 int open_rule(const char *type, char *name, size_t size);       /* OPEN_NO_RULE...; name if CONTAINER */
 int open_set_rule(const char *type, const char *value);         /* a container, "ask", or NULL */

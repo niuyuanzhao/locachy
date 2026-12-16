@@ -29,26 +29,20 @@ def call(program, args, secret=None, timeout=240):
         return {"ok": False, "error": str(error), "output": ""}
 
 
-def combined(storage, link):
+def snapshot(actions=(), *, storage_action="status"):
+    storage, link = call(STORAGE, [storage_action]), call(LINK, ["interfaces"])
     target = {"state": "unknown", "device": "", "uuid": "", "mount": "", "swap": "", "esp": ""}
     cable = {"active": False, "state": "unknown", "interface": "", "address": "", "port": 2222, "fingerprint": ""}
     target.update(storage.get("target", {}))
     cable.update(link.get("link", {}))
-    reply = {"ok": bool(storage.get("ok") and link.get("ok")),
+    reply = {"ok": bool(storage.get("ok") and link.get("ok")) and all(action.get("ok") for action in actions),
              "target": target, "devices": storage.get("devices", []),
              "interfaces": link.get("interfaces", []), "link": cable}
     for name in ("error", "output"):
-        reply[name] = "\n".join(str(r[name]) for r in (storage, link) if r.get(name))
-    return reply
-
-
-def snapshot(actions=()):
-    reply = combined(call(STORAGE, ["status"]), call(LINK, ["interfaces"]))
-    reply["ok"] = reply["ok"] and all(action.get("ok") for action in actions)
-    for name in ("error", "output"):
         messages = [str(action[name]) for action in actions if action.get(name)]
-        if reply.get(name):
-            messages.append(reply[name])
+        status = "\n".join(str(r[name]) for r in (storage, link) if r.get(name))
+        if status:
+            messages.append(status)
         reply[name] = "\n".join(dict.fromkeys(messages))
     return reply
 
@@ -56,10 +50,8 @@ def snapshot(actions=()):
 def dispatch(args, secret=None):
     action = args[0] if args else "status"
     rest = args[1:]
-    if action == "status" and not rest:
-        return snapshot()
-    if action == "scan" and not rest:
-        return combined(call(STORAGE, ["scan"]), call(LINK, ["interfaces"]))
+    if action in ("status", "scan") and not rest:
+        return snapshot(storage_action=action)
     if action == "unlock-readonly" and len(rest) == 1:
         result = call(STORAGE, [action, rest[0]], secret)
     elif action == "enable-repair" and rest == ["--confirm"]:

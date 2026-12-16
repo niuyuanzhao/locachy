@@ -176,24 +176,16 @@ static int pw_audio_ready, pw_persistent;
 static int pw_socket_present(void)
 {
     const char *remote = getenv("PIPEWIRE_REMOTE");
-    if (remote && remote[0]) {
-        if (remote[0] == '/') return access(remote, F_OK) == 0;
-    }
-    const char *pw_dir = getenv("PIPEWIRE_RUNTIME_DIR");
-    if (pw_dir && pw_dir[0]) {
+    if (remote && remote[0] == '/') return access(remote, F_OK) == 0;
+    if (!remote || !remote[0]) remote = "pipewire-0";
+    const char *const dirs[] = { getenv("PIPEWIRE_RUNTIME_DIR"), getenv("XDG_RUNTIME_DIR") };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        if (!dirs[i] || !dirs[i][0]) continue;
         char path[256];
-        int n = snprintf(path, sizeof path, "%s/%s", pw_dir, (remote && remote[0]) ? remote : "pipewire-0");
+        int n = snprintf(path, sizeof path, "%s/%s", dirs[i], remote);
         if (n > 0 && (size_t)n < sizeof path && access(path, F_OK) == 0) return 1;
     }
-    const char *xdg = getenv("XDG_RUNTIME_DIR");
-    if (xdg && xdg[0]) {
-        char path[256];
-        int n = snprintf(path, sizeof path, "%s/%s", xdg, (remote && remote[0]) ? remote : "pipewire-0");
-        if (n > 0 && (size_t)n < sizeof path && access(path, F_OK) == 0) return 1;
-    }
-    if (access("/run/user/0/pipewire-0", F_OK) == 0) return 1;
-    if (access("/run/pipewire/pipewire-0", F_OK) == 0) return 1;
-    return 0;
+    return access("/run/user/0/pipewire-0", F_OK) == 0 || access("/run/pipewire/pipewire-0", F_OK) == 0;
 }
 
 static const struct audio_node *pw_default_node(enum audio_node_kind kind)
@@ -207,13 +199,10 @@ static const struct audio_node *pw_default_node(enum audio_node_kind kind)
 
 static void pw_apply_status_fields(void)
 {
-    const struct audio_node *sink = pw_default_node(AUDIO_NODE_SINK);
-    if (sink) audio_format_fields(0, audio_node_volume_pct(&pw_audio, sink), audio_node_is_muted(&pw_audio, sink));
-    else audio_reset_fields(0);
-    if (want_fields) {
-        const struct audio_node *src = pw_default_node(AUDIO_NODE_SOURCE);
-        if (src) audio_format_fields(1, audio_node_volume_pct(&pw_audio, src), audio_node_is_muted(&pw_audio, src));
-        else audio_reset_fields(1);
+    for (int mic = 0; mic <= !!want_fields; mic++) {
+        const struct audio_node *n = pw_default_node(mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
+        if (n) audio_format_fields(mic, audio_node_volume_pct(&pw_audio, n), audio_node_is_muted(&pw_audio, n));
+        else audio_reset_fields(mic);
     }
 }
 
@@ -247,56 +236,10 @@ static void pw_maybe_drop(int oneshot)
     if (oneshot && !pw_persistent) audio_disconnect(&pw_audio);
 }
 
-static void pw_status_step(double now)
-{
-    if (!pw_persistent) audio_event_sound_idle();
-    if (pw_audio_ready && pw_audio.connected) {
-        (void)audio_iterate(&pw_audio);
-        if (pw_audio.connected) {
-            pw_apply_status_fields();
-            last_audio_poll = now;
-            audio_dirty = 0;
-            return;
-        }
-    }
-    if (!audio_dirty && now - last_audio_poll < 5.0) return;
-    last_audio_poll = now;
-    audio_dirty = 0;
-    if (!pw_socket_present()) {
-        audio_reset_fields(0);
-        fields.mic[0] = '\0';
-        return;
-    }
-    int oneshot = 0;
-    if (pw_ensure_conn(&oneshot) == 0) {
-        pw_apply_status_fields();
-        pw_maybe_drop(oneshot);
-    } else {
-        audio_reset_fields(0);
-        fields.mic[0] = '\0';
-    }
-}
 #else
 /* Without PipeWire's library, as in process 1's static build: its volume
  * keys run wpctl, and nothing else here reads or sets the volume. */
 static const char *const wp_nodes[] = { "@DEFAULT_AUDIO_SINK@", "@DEFAULT_AUDIO_SOURCE@" };
-
-static int wpctl_parse(const char *out, int *pct_out, int *muted_out)
-{
-    double v = 0;
-    if (!out || sscanf(out, "Volume: %lf", &v) != 1) return -1;
-    int pct = (int)(v * 100.0 + 0.5);
-    if (pct_out) *pct_out = pct;
-    if (muted_out) *muted_out = strstr(out, "[MUTED]") != NULL;
-    return 0;
-}
-
-static void wpctl_apply(int which, const char *out)
-{
-    int pct = 0, muted = 0;
-    if (wpctl_parse(out, &pct, &muted) < 0) { audio_reset_fields(which); return; }
-    audio_format_fields(which, pct, muted);
-}
 
 /* Synchronously, so a key's toast shows the level just set. */
 static int wpctl_run(char *const argv[], char *out, size_t cap)
@@ -830,7 +773,20 @@ static void poll_status(void)
     }
     /* Always drain completed async audio/D-Bus replies without blocking. */
 #ifdef CONFIG_PIPEWIRE
-    pw_status_step(now);
+    if (!pw_persistent) audio_event_sound_idle();
+    if (pw_audio_ready && pw_audio.connected) (void)audio_iterate(&pw_audio);
+    if (pw_audio.connected || audio_dirty || now - last_audio_poll >= 5.0) {
+        last_audio_poll = now;
+        audio_dirty = 0;
+        int oneshot = 0;
+        if (pw_audio.connected || pw_ensure_conn(&oneshot) == 0) {
+            pw_apply_status_fields();
+            pw_maybe_drop(oneshot);
+        } else {
+            audio_reset_fields(0);
+            fields.mic[0] = '\0';
+        }
+    }
 #endif
 #ifdef CONFIG_NETWORKMANAGER
     if (bat_watch == -1 && (bat_watch = open_uevent_socket()) >= 0)
@@ -859,15 +815,11 @@ int base_audio_get(int *pct, int *muted)
     int oneshot = 0;
     if (pw_ensure_conn(&oneshot) < 0) return -1;
     const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
-    if (!s) {
-        pw_apply_status_fields();
-        pw_maybe_drop(oneshot);
-        return -1;
-    }
-    int p = base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100);
-    int m = audio_node_is_muted(&pw_audio, s) ? 1 : 0;
+    int p = s ? base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100) : 0;
+    int m = s && audio_node_is_muted(&pw_audio, s);
     pw_apply_status_fields();
     pw_maybe_drop(oneshot);
+    if (!s) return -1;
     if (pct) *pct = p;
     if (muted) *muted = m;
     return 0;
@@ -920,30 +872,17 @@ int base_audio_key(int action_key, char *toast, size_t size)
         pw_maybe_drop(oneshot);
         return -1;
     }
-    int rc = -1, feedback = 0;
-    switch (action_key) {
-    case K_VOL_UP: {
-        if (audio_node_is_muted(&pw_audio, n)) (void)audio_set_prop(&pw_audio, n->id, 1, 0);
-        int next = base_clamp(audio_node_volume_pct(&pw_audio, n) + 5, 0, 100);
+    int rc, feedback;
+    if (action_key == K_VOL_UP || action_key == K_VOL_DOWN) {
+        int up = action_key == K_VOL_UP;
+        if (up && audio_node_is_muted(&pw_audio, n)) (void)audio_set_prop(&pw_audio, n->id, 1, 0);
+        int next = base_clamp(audio_node_volume_pct(&pw_audio, n) + (up ? 5 : -5), 0, 100);
         rc = audio_set_prop(&pw_audio, n->id, 0, next);
         feedback = 1;
-        break;
-    }
-    case K_VOL_DOWN: {
-        int next = base_clamp(audio_node_volume_pct(&pw_audio, n) - 5, 0, 100);
-        rc = audio_set_prop(&pw_audio, n->id, 0, next);
-        feedback = 1;
-        break;
-    }
-    case K_VOL_MUTE:
-    case K_MIC_MUTE: {
+    } else {
         int unmute = audio_node_is_muted(&pw_audio, n);
-        rc = audio_set_prop(&pw_audio, n->id, 1, unmute ? 0 : 1);
+        rc = audio_set_prop(&pw_audio, n->id, 1, !unmute);
         feedback = unmute && !is_mic; /* the mute key sounds only when it unmutes the output */
-        break;
-    }
-    default:
-        break;
     }
     if (rc == 0 && feedback) pw_feedback(n->name);
     pw_apply_status_fields();
@@ -1095,8 +1034,10 @@ int base_audio_key(int action_key, char *toast, size_t size)
     }
     int rc = wpctl_run(argv, NULL, 0);
     char line[64];
-    if (wpctl_run((char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0)
-        wpctl_apply(which, line);
+    double v;
+    if (wpctl_run((char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0 &&
+        sscanf(line, "Volume: %lf", &v) == 1)
+        audio_format_fields(which, (int)(v * 100.0 + 0.5), strstr(line, "[MUTED]") != NULL);
     else
         audio_reset_fields(which);
     if (toast && size)

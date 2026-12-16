@@ -25,9 +25,13 @@
 #include "exec.h"
 #include "file-io.h"
 #include "internal.h"
+#ifdef CONFIG_JSONC
+#include "json-helpers.h"
+#endif
 #include "labwc-config.h"
 #include "png-write.h"
 #include "session.h"
+#include "ui-app.h"
 #include "ui-form.h"
 
 uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
@@ -36,6 +40,7 @@ void key_close_kept(void) {}
 int keys_modifiers(void) { return 0; }
 int screen_is_extended(void) { return 0; }
 int screen_output_current(void) { return 0; }
+int key_poll_many(struct pollfd *extra, size_t n, int timeout) { (void)extra; (void)n; (void)timeout; return 27; }
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 
 /* What the helpers call elsewhere in the base, as doubles. */
@@ -300,8 +305,23 @@ static void test_inotify_budget(const char *dir)
     CHECK(base_inotify_drain(fd, 8, count_inotify, counts) == 1);
     CHECK(counts[0] == 140 && counts[1] == 1);
     CHECK(base_inotify_drain(fd, 8, count_inotify, counts) == 0);
+
+    /* max_reads == 0 drains every queued batch until EAGAIN in a single call. */
+    wd = inotify_add_watch(fd, dir, IN_CLOSE_WRITE);
+    CHECK(wd >= 0);
+    for (unsigned i = 0; i < 140; i++) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/unbounded-%u", dir, i);
+        FILE *f = fopen(path, "w");
+        CHECK(f && fclose(f) == 0);
+    }
+    CHECK(inotify_rm_watch(fd, wd) == 0);
+    counts[0] = counts[1] = 0;
+    CHECK(base_inotify_drain(fd, 0, count_inotify, counts) == 1);
+    CHECK(counts[0] == 140 && counts[1] == 1);
+    CHECK(base_inotify_drain(fd, 0, count_inotify, counts) == 0);
     close(fd);
-    puts("PASS inotify drain: read budget leaves pending events, including watch removal");
+    puts("PASS inotify drain: bounded budget leaves pending events, 0 drains to EAGAIN");
 }
 
 static void test_listen(const char *dir)
@@ -548,7 +568,37 @@ static void test_ui_log(const char *root)
     CHECK(!strcmp(ui_log_text(&log, 0), "ab\nc"));
     CHECK(!strcmp(ui_log_text(&log, 1), "a\033b\n\033c"));
     ui_log_dispose(&log);
-    puts("PASS ui_log: CR modes, eviction, truncation, stat cache, borrowed fd and raw/sanitized text");
+
+    /* Non-blocking FIFO refusal (must never block waiting for a writer) and
+     * ui_app_sync_log_pane notice clearing without clobbering caller notices. */
+    char fifo[512];
+    snprintf(fifo, sizeof fifo, "%s/ui-fifo", root);
+    CHECK(mkfifo(fifo, 0600) == 0);
+    spec.flags = 0;
+    spec.on_record = NULL;
+    CHECK(ui_log_init(&log, &spec, NULL) == 0);
+    errno = 0;
+    CHECK(ui_log_tail_path(&log, fifo) == -1 && errno == EINVAL);
+
+    struct ui_pane pane = { .area = { 0, 0, 40, 4 } };
+    struct ui_notice notice = { 0 };
+    struct ui_app app = { .pane = &pane, .notice_buf = &notice };
+    ui_app_sync_log_pane(&app, &log, fifo, "Log");
+    CHECK(notice.text[0] && strstr(notice.text, "Cannot read") && app.dirty);
+    app.dirty = 0;
+    ui_app_sync_log_pane(&app, &log, path, "Log");
+    CHECK(!notice.text[0] && app.dirty);
+    app.dirty = 0;
+    ui_app_sync_log_pane(&app, &log, fifo, "Log");
+    CHECK(notice.text[0] && strstr(notice.text, "Cannot read"));
+    ui_notice_set(&notice, THEME_ACCENT_TEXT, "Caller notice");
+    app.dirty = 0;
+    ui_app_sync_log_pane(&app, &log, fifo, "Log");
+    CHECK(!strcmp(notice.text, "Caller notice"));
+    ui_app_sync_log_pane(&app, &log, path, "Log");
+    CHECK(!strcmp(notice.text, "Caller notice"));
+    ui_log_dispose(&log);
+    puts("PASS ui_log: CR modes, eviction, truncation, stat cache, FIFO nonblock and sync_log_pane notice");
 }
 
 static int one_modal_key(void *arg)
@@ -556,6 +606,24 @@ static int one_modal_key(void *arg)
     int *key = arg, next = *key;
     *key = 27; /* fall back to Cancel if the test key is not consumed */
     return next;
+}
+
+struct seq_keys {
+    const int *keys;
+    int pos, count;
+};
+
+static int seq_modal_key(void *arg)
+{
+    struct seq_keys *s = arg;
+    return s->pos < s->count ? s->keys[s->pos++] : 27;
+}
+
+static int accept_no_bang(const struct ui_field *fld, const char *val, void *arg)
+{
+    (void)fld;
+    (*(int *)arg)++;
+    return val && val[0] && !strchr(val, '!');
 }
 
 static void test_ui_form_fields(void)
@@ -568,6 +636,22 @@ static void test_ui_form_fields(void)
     key = 'n'; CHECK(ui_ask_yes_run(&yes) == 0 && !quit);
     key = K_CLOSE; CHECK(ui_ask_yes_run(&yes) == UI_FORM_QUIT && quit);
     puts("PASS yes/no dialog: Enter and No decline, uppercase Yes accepts, quit propagates");
+    static const char *const items[] = { "Alpha", "Beta", "Gamma" };
+    const int wrap_keys[] = { K_UP, '\n' };
+    struct seq_keys seq = { wrap_keys, 0, 2 };
+    struct ui_pick pick = {
+        .compact_overlay = 1, .wrap = 1, .click_selected = 1,
+        .bounds = { 2, 3, 30, 3 }, .arg = &seq, .modal = { .wait = seq_modal_key },
+    };
+    CHECK(ui_pick_strings(&pick, "Pick", items, 3, 0) == 2);
+    const int click_keys[] = { K_POINTER, 27 };
+    seq = (struct seq_keys){ click_keys, 0, 2 };
+    mouse = (struct pointer_event){ .col = 4, .row = 4, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
+    CHECK(ui_pick_strings(&pick, "Pick", items, 3, 0) == 0);
+    pick.click_selected = 0;
+    seq = (struct seq_keys){ click_keys, 0, 2 };
+    CHECK(ui_pick_strings(&pick, "Pick", items, 3, 0) == -1);
+    puts("PASS ui_pick: compact_overlay on 3 rows, wrap and click_selected");
     struct draft { int count; char name[16]; } draft = { .count = 2, .name = "item" };
     const struct ui_field_spec spec[] = {
         { .id = 7, .group = 1, .kind = UI_FIELD_INT, .offset = offsetof(struct draft, count),
@@ -581,7 +665,31 @@ static void test_ui_form_fields(void)
     CHECK(fields[0].id == 7 && fields[0].spec->group == 1 && fields[1].readonly);
     CHECK(ui_field_step(&fields[0], UI_FIELD_ADJUST_RIGHT, NULL, NULL) == 1 && draft.count == 4);
     CHECK(ui_field_step(&fields[0], UI_FIELD_ADJUST_RIGHT, NULL, NULL) == 1 && draft.count == 5);
-    puts("PASS ui_form_emit_fields: mode, offset, stable ID, readonly and bounded adjustment");
+
+    /* UI_FIELD_TEXT with ops->accept stages the edit and preserves prior text on rejection. */
+    static const struct ui_field_ops name_ops = { .accept = accept_no_bang };
+    int accept_calls = 0;
+    const struct ui_field_spec text_spec = {
+        .id = 11, .kind = UI_FIELD_TEXT, .ops = &name_ops,
+        .offset = offsetof(struct draft, name), .size = sizeof draft.name, .label = "Name",
+    };
+    struct ui_field tf;
+    CHECK(ui_form_emit_fields(&tf, 1, &text_spec, 1, &draft, 0, &accept_calls) == 1);
+    const int bad_keys[] = { '!', '\n' };
+    seq = (struct seq_keys){ bad_keys, 0, 2 };
+    struct ui_prompt pr = { .modal = { .wait = seq_modal_key }, .arg = &seq };
+    CHECK(ui_field_step(&tf, UI_FIELD_ENTER, NULL, &pr) == 1 && accept_calls == 1 && !strcmp(draft.name, "item"));
+    const int good_keys[] = { '2', '\n' };
+    seq = (struct seq_keys){ good_keys, 0, 2 };
+    CHECK(ui_field_step(&tf, UI_FIELD_ENTER, NULL, &pr) == 1 && accept_calls == 2 && !strcmp(draft.name, "item2"));
+#ifdef CONFIG_JSONC
+    /* jobj_parse_object accepts trailing whitespace/newlines and rejects trailing garbage. */
+    struct json_object *jo = jobj_parse_object("{\"a\":1}\r\n  ");
+    CHECK(jo != NULL && jobj_int64(jo, "a", 0) == 1);
+    json_object_put(jo);
+    CHECK(jobj_parse_object("{\"a\":1} extra\n") == NULL);
+#endif
+    puts("PASS ui_form_emit_fields: mode, offset, stable ID, readonly, accept validator and jobj_parse_object");
 }
 
 static int check_preset(const char *name, const char *path, void *arg)

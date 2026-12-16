@@ -24,6 +24,7 @@ pid_t extdisplay_worker_spawn_hw(int transport, int render_fd, int *ipc)
     int sv[2];
     uid_t uid;
     gid_t gid;
+    if (transport < 0) { errno = EBADF; return -1; }
     if (geteuid() != 0) {
         errno = EPERM; /* it could not drop to nobody */
         return -1;
@@ -38,25 +39,24 @@ pid_t extdisplay_worker_spawn_hw(int transport, int render_fd, int *ipc)
         (void)setsockopt(sv[i], SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
         (void)setsockopt(sv[i], SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
     }
-    pid_t pid = fork();
-    if (pid == 0) {
-        /* In the child, before exec: every step works, or it exits. */
-        const struct base_fd_map map[] = {
-            { BASE_FD_NULL, 0 }, { BASE_FD_NULL, 1 }, { BASE_FD_NULL, 2 },
-            { sv[1], EXTDISPLAY_IPC_FD }, { transport, EXTDISPLAY_TRANSPORT_FD },
-            { render_fd, EXTDISPLAY_RENDER_FD },
-        };
-        const struct base_child_sandbox sandbox = { .uid = uid, .gid = gid, .cwd = "/",
-            .flags = BASE_SANDBOX_SESSION | BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP };
-        sigset_t none;
-        sigemptyset(&none);
-        if (transport < 0 || base_child_prepare_fds(map, sizeof map / sizeof map[0] - (render_fd < 0), 3) < 0 ||
-            sigprocmask(SIG_SETMASK, &none, NULL) < 0 ||
-            base_child_apply_sandbox(&sandbox, 0) < 0 || setuid(0) == 0) _exit(127);
-        char *const argv[] = { "extdisplay-worker", NULL };
-        char *const env[] = { "LANG=C", "PATH=/usr/bin", NULL };
-        execve(EXTDISPLAY_WORKER_PATH, argv, env);
-        _exit(127);
+    const struct base_fd_map map[] = {
+        { sv[1], EXTDISPLAY_IPC_FD }, { transport, EXTDISPLAY_TRANSPORT_FD },
+        { render_fd, EXTDISPLAY_RENDER_FD },
+    };
+    const struct base_child_sandbox sandbox = { .uid = uid, .gid = gid, .cwd = "/",
+        .flags = BASE_SANDBOX_SESSION | BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS |
+                 BASE_SANDBOX_NNP | BASE_SANDBOX_NO_ROOT };
+    sigset_t none;
+    sigemptyset(&none);
+    char *const argv[] = { "extdisplay-worker", NULL }, *const env[] = { "LANG=C", "PATH=/usr/bin", NULL };
+    const struct base_child_spec spec = { .path = EXTDISPLAY_WORKER_PATH, .argv = argv, .envp = env,
+        .map = map, .nmaps = sizeof map / sizeof *map - (render_fd < 0), .mask = &none, .sandbox = &sandbox,
+        .flags = BASE_CHILD_CLOSE_FDS | BASE_CHILD_DEFAULT_NULL };
+    struct base_child process;
+    pid_t pid = base_child_start(&process, &spec) == 0 ? process.pid : -1;
+    if (pid > 0) {
+        struct pollfd fds[BASE_CHILD_POLL_MAX];
+        for (size_t n = base_child_pollfds(&process, fds, NULL); n;) close(fds[--n].fd);
     }
     close(sv[1]);
     if (pid < 0) {
@@ -71,9 +71,7 @@ int extdisplay_ipc_send(int fd, struct extdisplay_ipc *m)
 {
     m->magic = EXTDISPLAY_IPC_MAGIC;
     m->reserved = 0;
-    const struct iovec iov = { m, sizeof *m };
-    const struct base_packet_spec spec = { .max_bytes = sizeof *m, .flags = BP_NONBLOCK };
-    return base_packet_sendv(fd, &iov, 1, NULL, 0, &spec);
+    return base_packet_send(fd, m, sizeof *m, NULL, 0, MSG_DONTWAIT);
 }
 
 int extdisplay_ipc_recv_fds(int fd, struct extdisplay_ipc *m, int *fds, unsigned max_fds, unsigned *nfds_out)
@@ -98,22 +96,16 @@ int extdisplay_ipc_recv_fds(int fd, struct extdisplay_ipc *m, int *fds, unsigned
     int dmabuf_bad = 0;
     if (m->op == EXTDISPLAY_IPC_DMABUF) {
         struct extdisplay_dmabuf info;
-        if (m->length != sizeof info) {
-            dmabuf_bad = 1;
-        } else {
+        if (m->length != sizeof info) dmabuf_bad = 1;
+        else {
             memcpy(&info, m->text, sizeof info);
-            if (info.generation != 0 && info.slot >= EXTDISPLAY_DMABUF_SLOTS) {
-                dmabuf_bad = 1;
-            } else if (info.num_planes == 0 && info.num_objects == 0) {
-                /* Cached-slot fast path: requires valid slot/generation and zero fds. */
-                dmabuf_bad = !info.generation || info.slot >= EXTDISPLAY_DMABUF_SLOTS || nfds != 0;
-            } else {
-                dmabuf_bad = info.num_planes < 1 || info.num_planes > EXTDISPLAY_DMABUF_MAX_PLANES ||
-                             info.num_objects < 1 || info.num_objects > EXTDISPLAY_DMABUF_MAX_PLANES ||
-                             info.num_objects != nfds;
-                for (uint32_t i = 0; !dmabuf_bad && i < info.num_planes; i++)
-                    if (info.object_index[i] >= info.num_objects) dmabuf_bad = 1;
-            }
+            int cached = !info.num_planes && !info.num_objects;
+            dmabuf_bad = info.num_objects != nfds || (info.generation && info.slot >= EXTDISPLAY_DMABUF_SLOTS) ||
+                         (cached ? !info.generation : !info.num_objects || !info.num_planes ||
+                                   info.num_planes > EXTDISPLAY_DMABUF_MAX_PLANES ||
+                                   info.num_objects > EXTDISPLAY_DMABUF_MAX_PLANES);
+            for (uint32_t i = 0; !dmabuf_bad && i < info.num_planes; i++)
+                if (info.object_index[i] >= info.num_objects) dmabuf_bad = 1;
         }
     }
     if (m->magic != EXTDISPLAY_IPC_MAGIC || m->reserved || m->length > EXTDISPLAY_IPC_TEXT ||

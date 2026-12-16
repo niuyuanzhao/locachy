@@ -46,7 +46,6 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -170,6 +169,7 @@ enum files_cmd {
     CMD_OPEN, CMD_OPEN_WITH, CMD_CANCEL, CMD_QUIT,
     CMD_EXTRACT_HERE, CMD_EXTRACT_TRASH, CMD_EXTRACT_TO, CMD_COMPRESS_TGZ, CMD_COMPRESS_ZIP,
     CMD_COMPRESS_TO, CMD_EXTRACT_MENU, CMD_COMPRESS_MENU,
+    CMD_VIEW_ICONS, CMD_VIEW_COMPACT, CMD_VIEW_DETAILS,
 };
 
 enum { VIEW_ICONS, VIEW_COMPACT, VIEW_DETAILS, VIEWS };
@@ -185,8 +185,29 @@ enum {
     COL_PERM  = 1 << 4,
     COL_OWNER = 1 << 5,
 };
+enum { DETAIL_LOCATION = 5 };
+static const struct detail_column {
+    int bit, sort, min, width, gap;
+    const char *menu, *heading, *prefix;
+} detail_columns[] = {
+    { COL_SIZE, SORT_SIZE, 24, 12, 0, N_("Size / folder item count"), N_("Size"), "" },
+    { COL_MTIME, SORT_MTIME, 28, 16, 0, N_("Modified time"), N_("Modified"), "" },
+    { COL_EXT, SORT_EXT, 22, 9, 0, N_("Extension"), N_("Ext"), " " },
+    { COL_PERM, SORT_PERM, 24, 12, 0, N_("Permissions (rwx)"), N_("Perms"), " " },
+    { COL_OWNER, SORT_OWNER, 26, 14, 0, N_("Owner (user:group)"), N_("Owner"), " " },
+    [DETAIL_LOCATION] = { COL_TYPE, SORT_TYPE, 28, 24, 2, N_("Type / Location"), N_("Type"), "" },
+};
+enum { DETAIL_COLS = sizeof detail_columns / sizeof *detail_columns };
 enum { KIND_FOLDER, KIND_FILE, KIND_TEXT, KIND_IMAGE, KIND_AUDIO, KIND_VIDEO, KIND_PDF, KIND_ARCHIVE, KIND_EXEC };
-static const int zoom_max[VIEWS] = { 6, 2, 2 }, zoom_default[VIEWS] = { 2, 0, 0 };
+static const int zoom_default[VIEWS] = { 2, 0, 0 };
+static const struct view_geometry {
+    int zoom_max, horizontal, wheel_step;
+    int width[7], height[7];  /* width 0: use the entire pane */
+} view_geometry[VIEWS] = {
+    [VIEW_ICONS]   = { 6, 0, 1, { 10, 12, 14, 16, 20, 24, 28 }, { 4, 4, 5, 5, 6, 7, 8 } },
+    [VIEW_COMPACT] = { 2, 1, 1, { 22, 30, 38 }, { 1, 1, 2 } },
+    [VIEW_DETAILS] = { 2, 0, 3, { 0 }, { 1, 2, 3 } },
+};
 
 struct file {
     char name[256];   /* in trash://: its name in the Trash's files */
@@ -194,7 +215,7 @@ struct file {
     mode_t mode;
     uid_t uid;
     gid_t gid;
-    long long size, blocks;
+    long long size;
     time_t mtime;
     char type[OPEN_TYPE]; /* "" until it is needed */
     char *troot;      /* trash://: the Trash directory it is in */
@@ -217,8 +238,7 @@ struct pane {
     char filter[128];
     struct place_visit back[MAX_HISTORY], fwd[MAX_HISTORY];
     int nback, nfwd;
-    unsigned mark_gen, mark_cached_gen;
-    int mark_count;
+    int mark_valid, mark_count;
     long long mark_bytes;
     char vfs_dir[PATH_MAX];
     double vfs_time;
@@ -233,7 +253,7 @@ struct tab {
 
 static struct tab tabs[MAX_TABS];
 static int ntabs, cur_tab;
-static struct pane *P; /* the active pane of the shown tab */
+#define P (&tabs[cur_tab].pane[tabs[cur_tab].active]) /* shown tab's active pane */
 static int side, side_sel, side_hidden, hidden, error, msg_sticky;
 /* Bumped by report(), and by any change of a pane's list or marks: a frame
  * drawn with other values is not redrawn only in part. */
@@ -253,32 +273,12 @@ static int close_asked;
 /* files-main's program of its own, not home's file manager (files.h). */
 static int standalone;
 
-/* A managed window on the shared display, not a screen of home's.
- * Did process 1 run the program it was asked to open (base_open's why:
- * "back TASK", "shown TASK", "ended TASK STATUS")? Not with no process 1 to
- * ask, nor when it could not be started (-1) or run (127). */
-static int program_ran(const char *why)
-{
-    if (strncmp(why, "no process 1", 12) == 0) {
-        return 0;
-    }
-    const char *status = strrchr(why, ' ');
-    return strncmp(why, "ended ", 6) != 0 || !status || (strcmp(status, " -1") != 0 && strcmp(status, " 127") != 0);
-}
-
 struct cloud_mount {
     char name[256], path[PATH_MAX], state[32], reason[32];
 };
 static struct cloud_mount clouds[32];
 static int nclouds;
-static struct {
-    int seen, exists;
-    dev_t dev;
-    ino_t ino;
-    off_t size;
-    struct timespec mtim;
-} cloud_status_stat;
-static void rebuild_places(void);
+static struct stat cloud_status_stat;
 static struct {
     struct base_child child;
     int fd, stage, top, hidden;
@@ -287,8 +287,7 @@ static struct {
 } cloud_job;
 /* reload_all's passes (after an operation, whose result stays on the line:
  * its reads report a failure only), and whether one is reading. */
-static unsigned cloud_passes;
-static int cloud_reloading;
+static unsigned cloud_passes, cloud_reloading;
 enum { CLOUD_REFRESH = 1, CLOUD_READ, CLOUD_UNMOUNT };
 /* A drive being ejected by the drives service: its answers, and its name. */
 static struct {
@@ -299,10 +298,7 @@ static struct {
 #define PULL_STEPS 3
 static struct { int on, pane, steps; } pull;
 static void cloud_cancel(void);
-static int cloud_begin(struct pane *p, int stage);
-/* What cloud/drive polling changed on the screen, and whether
- * the pointer moved the input to another output: files_session draws then. */
-static int cloud_dirty, drive_dirty, output_switched;
+static void cloud_begin(struct pane *p, const char *path, int stage);
 struct frame_key {
     int output, cols, rows, cell_w, cell_h, top_px;
     int cur_tab, ntabs, split, active;
@@ -343,6 +339,7 @@ struct undo {
 static struct undo undos[MAX_UNDO];
 static int nundo;
 
+/* Copy polling reapplies the numeric filesystem IDs after drawing; this is not a nested scope. */
 static void as_user(int on) { setfsgid(on ? USER : 0); setfsuid(on ? USER : 0); }
 static int is_trash(const struct pane *p) { return strcmp(p->cwd, TRASH_URL) == 0; }
 static int is_search(const struct pane *p) { return strcmp(p->cwd, SEARCH_URL) == 0; }
@@ -354,8 +351,7 @@ static void vfs_invalidate_all(void)
 
 static void mark_touch(struct pane *p, int reset)
 {
-    if (++p->mark_gen == 0) p->mark_gen = 1;
-    p->mark_cached_gen = reset ? p->mark_gen : 0;
+    p->mark_valid = reset;
     if (reset) { p->mark_count = 0; p->mark_bytes = 0; }
     list_epoch++;
 }
@@ -384,8 +380,7 @@ static void cloud_discover(void)
 {
     last_frame.valid = 0;
     nclouds = 0;
-    cloud_status_stat.seen = 1;
-    cloud_status_stat.exists = 0;
+    cloud_status_stat.st_mode = 0;
     int fd = open(CLOUD_STATUS, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat st;
     if (fd < 0) return;
@@ -394,11 +389,7 @@ static void cloud_discover(void)
         close(fd);
         return;
     }
-    cloud_status_stat.exists = 1;
-    cloud_status_stat.dev = st.st_dev;
-    cloud_status_stat.ino = st.st_ino;
-    cloud_status_stat.size = st.st_size;
-    cloud_status_stat.mtim = st.st_mtim;
+    cloud_status_stat = st;
     FILE *in = fdopen(fd, "r");
     if (!in) { close(fd); return; }
     char line[PATH_MAX + 512], drives[PATH_MAX];
@@ -412,7 +403,7 @@ static void cloud_discover(void)
         if (base_path_join(expected, sizeof expected, drives, fields[0]) < 0 || strcmp(expected, fields[1])) continue;
         struct cloud_mount *c = &clouds[nclouds++];
         snprintf(c->name, sizeof c->name, "%.255s", fields[0]);
-        snprintf(c->path, sizeof c->path, "%s", expected);
+        base_copy_z(c->path, sizeof c->path, expected);
         snprintf(c->state, sizeof c->state, "%.31s", fields[2]);
         snprintf(c->reason, sizeof c->reason, "%.31s", n > 4 ? fields[4] : "");
     }
@@ -526,6 +517,25 @@ static int modal_wait_key(void *arg)
     return key;
 }
 
+enum confirm_mode { CONFIRM, STOP_COPY, CLOSE_COPY };
+static int confirm(enum confirm_mode mode, const char *question)
+{
+    const char *btns[] = { _("Y: yes"), _("N: no"), _("Esc: stay") };
+    static const int keys[] = { 'y', 'n', 27 };
+    int closing = mode == CLOSE_COPY;
+    int r = ui_ask_buttons_run(&(struct ui_buttons){
+        .title = mode == CONFIRM ? _("Confirm") : closing ? _("Copy in progress") : _("Stop copying?"),
+        .text = question, .buttons = btns, .n = closing ? 3 : 2, .def = 1, .cancel = closing ? 2 : 1,
+        .keys = keys, .arg = mode == CONFIRM ? NULL : &copy_wake[0],
+        .modal = { .wait = modal_wait_key, .underlay = modal_underlay },
+    });
+    if (mode == CONFIRM) {
+        last_frame.valid = 0;
+        if (r == UI_FORM_QUIT) close_asked = 1;
+    }
+    return r;
+}
+
 static void copy_on_term(int sig)
 {
     (void)sig;
@@ -606,16 +616,10 @@ static int copy_tick(void)
                     if (key == K_CLOSE) key_close_kept(); /* stays open until copy cleanup */
                     close_asked = 1;
                 }
-                const char *btns[3] = { _("Y: yes"), _("N: no"), _("Esc: stay") };
-                static const int keys[3] = { 'y', 'n', 27 };
-                int r = ui_ask_buttons_run(&(struct ui_buttons){
-                    .title = closing ? _("Copy in progress") : _("Stop copying?"),
-                    /* TRANSLATORS: y, n and Esc are keys; keep them. */
-                    .text = closing ? _("The copy is not finished. y: stop it now and close, n: close when it is done, Esc: stay.")
-                                    : _("Stop copying? What is not copied yet is not kept. y/N"),
-                    .buttons = btns, .n = closing ? 3 : 2, .def = 1, .cancel = closing ? 2 : 1, .keys = keys,
-                    .arg = &copy_wake[0], .modal = { .wait = modal_wait_key, .underlay = modal_underlay },
-                });
+                /* TRANSLATORS: y, n and Esc are keys; keep them. */
+                int r = confirm(closing ? CLOSE_COPY : STOP_COPY,
+                                closing ? _("The copy is not finished. y: stop it now and close, n: close when it is done, Esc: stay.")
+                                        : _("Stop copying? What is not copied yet is not kept. y/N"));
                 if (copy_terminated) copying.stop = COPY_TERMINATED;
                 else if (r == UI_FORM_QUIT) { close_asked = 1; copying.stop = COPY_STOPPED; }
                 else if (r == 0) copying.stop = COPY_STOPPED;
@@ -719,8 +723,22 @@ static int copy_tree(const char *from, const char *to)
     return failed ? -1 : 0;
 }
 
-/* Has dir's drive no atomic no-replace rename (RENAME_NOREPLACE: EINVAL or
- * ENOSYS, as FUSE without rename2, rclone's mounts)? Asked of the drive
+/* Never replace a name created meanwhile. A drive without the atomic
+ * primitive allows the exclusive copy path, but cannot safely rename/move
+ * on the same drive. EINVAL for a folder into itself is not that. */
+static int rename_unprotected;
+
+static int rename_new(const char *from, const char *to)
+{
+    size_t n = strlen(from);
+    int r = renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE);
+    rename_unprotected = r != 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS) &&
+                         !(strncmp(to, from, n) == 0 && to[n] == '/');
+    return r;
+}
+
+/* Has dir's drive no atomic no-replace rename (as with FUSE drives without
+ * rename2, including rclone's mounts)? Asked of the drive
  * itself, never by a racy look: an empty file of ours under a hidden name is
  * so renamed to another, then removed before it is closed (nothing of it
  * reaches a cloud). 0 too when that file cannot be made: the copy says why. */
@@ -730,33 +748,15 @@ static int no_rename2(const char *dir)
     const char *d = strcmp(dir, "/") == 0 ? "" : dir;
     unsigned k = copy_serial++;
     if (snprintf(a, sizeof a, "%s/" COPY_TEMP "%d-%u", d, (int)getpid(), k) >= (int)sizeof a ||
-        snprintf(b, sizeof b, "%s/" COPY_TEMP "%d-%u-probe", d, (int)getpid(), k) >= (int)sizeof b) {
-        return 0;
-    }
+        snprintf(b, sizeof b, "%s-probe", a) >= (int)sizeof b) return 0;
     int fd = open(a, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        return 0;
-    }
-    int r = renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_NOREPLACE);
-    int missing = r != 0 && (errno == EINVAL || errno == ENOSYS);
+    if (fd < 0) return 0;
+    int was = rename_unprotected;
+    int r = rename_new(a, b), missing = rename_unprotected;
+    rename_unprotected = was;
     unlink(r == 0 ? b : a);
     close(fd);
     return missing;
-}
-
-/* Never replace a name created meanwhile. A rename on a drive without the
- * atomic primitive (no_rename2) is refused, not emulated with a racy look
- * first; rename_unprotected then says so, for the notice. EINVAL for a
- * folder into itself is not that. */
-static int rename_unprotected;
-
-static int rename_new(const char *from, const char *to)
-{
-    size_t n = strlen(from);
-    int r = renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE);
-    rename_unprotected = r != 0 && (errno == EINVAL || errno == ENOSYS) &&
-                         !(strncmp(to, from, n) == 0 && to[n] == '/');
-    return r;
 }
 
 #define UNPROTECTED_NOTICE N_("This drive cannot rename without overwrite protection: nothing was changed.")
@@ -777,7 +777,7 @@ static int copy_item(const char *from, const char *to)
     if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) { errno = ENOTSUP; return -1; }
     base_path_parent(to, dir, sizeof dir);
     int in_place = no_rename2(dir);
-    if (in_place) snprintf(copying.temp, sizeof copying.temp, "%s", to);
+    if (in_place) base_copy_z(copying.temp, sizeof copying.temp, to);
     else do {
         if (snprintf(copying.temp, sizeof copying.temp, "%s/" COPY_TEMP "%d-%u", strcmp(dir, "/") == 0 ? "" : dir,
                      (int)getpid(), copy_serial++) >= (int)sizeof copying.temp) {
@@ -786,7 +786,7 @@ static int copy_item(const char *from, const char *to)
             return -1;
         }
     } while (lstat(copying.temp, &st) == 0);
-    snprintf(copying.name, sizeof copying.name, "%s", base_name(to));
+    base_copy_z(copying.name, sizeof copying.name, base_name(to));
     copying.done = 0;
     usage = (struct tree_usage){ 0 };
     nftw(from, count_one, 16, FTW_PHYS);
@@ -867,8 +867,8 @@ static int trash_roots(char roots[][PATH_MAX], int max)
 /* Where the trashed file of a .trashinfo is: root/files/NAME, root/info/NAME.trashinfo. */
 static int trash_paths(const char *root, const char *name, char *file, char *info, size_t size)
 {
-    return snprintf(file, size, "%s/files/%s", root, name) < (int)size &&
-           snprintf(info, size, "%s/info/%s.trashinfo", root, name) < (int)size ? 0 : -1;
+    return (!file || snprintf(file, size, "%s/files/%s", root, name) < (int)size) &&
+           (!info || snprintf(info, size, "%s/info/%s.trashinfo", root, name) < (int)size) ? 0 : -1;
 }
 
 static const char *shown_name(const struct file *f)
@@ -888,11 +888,11 @@ static const char *file_ext(const struct file *f)
 static int item_path(const struct pane *p, int i, char *out, size_t size)
 {
     const struct file *f = &p->list[i];
-    if (f->troot) {
-        return snprintf(out, size, "%s/files/%s", f->troot, f->name) < (int)size ? 0 : -1;
-    }
+    if (f->troot) return trash_paths(f->troot, f->name, out, NULL, size);
     if (is_search(p) && f->origin) {
-        return snprintf(out, size, "%s", f->origin) < (int)size ? 0 : -1;
+        size_t len = strlen(f->origin);
+        base_copy_z(out, size, f->origin);
+        return len < size ? 0 : -1;
     }
     return base_path_join(out, size, p->cwd, f->name);
 }
@@ -921,7 +921,7 @@ static void item_size(const struct pane *p, struct file *f, int i, char *out, si
         cnt = f->items;
     }
     if (cnt >= 0) snprintf(out, size, P_("%d item", "%d items", cnt), cnt);
-    else snprintf(out, size, "%s", _("Folder"));
+    else base_copy_z(out, size, _("Folder"));
 }
 
 /* The type of item i (open_type, as the user sees it), looked up once. */
@@ -952,7 +952,8 @@ static void clear_entries(struct pane *p)
     }
 }
 
-static struct file *new_entry(struct pane *p)
+static struct file *new_entry(struct pane *p, const char *name, int dir, int link, mode_t mode,
+                              uid_t uid, gid_t gid, long long size, time_t mtime, int exec)
 {
     if (p->nlist == p->cap) {
         int cap = p->cap ? p->cap * 2 : 256;
@@ -962,7 +963,9 @@ static struct file *new_entry(struct pane *p)
         p->cap = cap;
     }
     struct file *f = &p->list[p->nlist++];
-    memset(f, 0, sizeof *f);
+    *f = (struct file){ .dir = dir, .link = link, .mode = mode, .uid = uid, .gid = gid,
+                        .size = size, .mtime = mtime, .exec = exec, .items = -1 };
+    base_copy_z(f->name, sizeof f->name, name);
     return f;
 }
 
@@ -971,22 +974,17 @@ static int shown(const char *name, const char *filter)
     return (hidden || name[0] != '.') && (!filter[0] || strcasestr(name, filter));
 }
 
-static void stat_entry(struct file *f, const char *path)
+static struct file *stat_entry(struct pane *p, const char *name, const char *path)
 {
+    if (strlen(name) >= sizeof p->list[0].name) return NULL;
     struct stat st = { 0 }, lst = { 0 };
+    int link = 0;
     if (lstat(path, &lst) == 0) {
-        f->link = S_ISLNK(lst.st_mode);
-        if (!f->link || stat(path, &st) < 0) st = lst;
-    } else f->link = 0;
-    f->dir = S_ISDIR(st.st_mode);
-    f->exec = S_ISREG(st.st_mode) && (st.st_mode & 0111);
-    f->items = -1;
-    f->mode = f->link ? lst.st_mode : st.st_mode;
-    f->uid = st.st_uid;
-    f->gid = st.st_gid;
-    f->size = st.st_size;
-    f->blocks = st.st_blocks;
-    f->mtime = st.st_mtime;
+        link = S_ISLNK(lst.st_mode);
+        if (!link || stat(path, &st) < 0) st = lst;
+    }
+    return new_entry(p, name, S_ISDIR(st.st_mode), link, link ? lst.st_mode : st.st_mode,
+                     st.st_uid, st.st_gid, st.st_size, st.st_mtime, S_ISREG(st.st_mode) && (st.st_mode & 0111));
 }
 
 static struct pane *search_pane;
@@ -995,7 +993,6 @@ static int search_glob;
 static int search_visit(const char *path, const struct stat *st, int flag, struct FTW *ftw)
 {
     (void)st;
-    (void)flag;
     if (ftw->level == 0) return 0;
     const char *base = path + ftw->base;
     if (!hidden && base[0] == '.') {
@@ -1004,14 +1001,10 @@ static int search_visit(const char *path, const struct stat *st, int flag, struc
     if (search_pane->nlist >= 5000) return 1;
     int match = search_glob ? fnmatch(search_pane->search_query, base, FNM_CASEFOLD) == 0 :
                               strcasestr(base, search_pane->search_query) != NULL;
-    if (!match || !shown(base, search_pane->filter) || strlen(base) >= 256) {
-        return 0;
-    }
-    struct file *f = new_entry(search_pane);
+    if (!match || !shown(base, search_pane->filter) || strlen(base) >= sizeof search_pane->list[0].name) return 0;
+    struct file *f = stat_entry(search_pane, base, path);
     if (!f) return 1;
-    snprintf(f->name, sizeof f->name, "%s", base);
-    stat_entry(f, path);
-    if ((f->origin = strdup(path)) == NULL) search_pane->nlist--;
+    if (!(f->origin = strdup(path))) search_pane->nlist--;
     return 0;
 }
 
@@ -1024,11 +1017,11 @@ static int sort_key(const struct pane *p)
     return p->sort == SORT_DELETED ? SORT_MTIME : p->sort == SORT_ORIGIN ? SORT_TYPE : p->sort;
 }
 
-static int sort_by, sort_desc;
-
 /* Folders first unless mingle_dirs is on, then the sort's key, then the name. */
-static int compare(const void *a, const void *b)
+static int compare(const void *a, const void *b, void *arg)
 {
+    const int *sort = arg;
+    int sort_by = sort[0];
     const struct file *x = a, *y = b;
     if (!mingle_dirs && x->dir != y->dir) return y->dir - x->dir;
     int c = 0;
@@ -1050,22 +1043,19 @@ static int compare(const void *a, const void *b)
     }
     if (!c) c = natural_cmp(shown_name(x), shown_name(y), sort_case);
     if (!c) c = strcmp(x->name, y->name);
-    return sort_desc ? -c : c;
+    return sort[1] ? -c : c;
 }
 
 /* p sorted, keep (a name) selected if it is there. */
 static void sort_pane(struct pane *p, const char *keep)
 {
-    char name[256];
-    snprintf(name, sizeof name, "%s", keep ? keep : "");
-    sort_by = sort_key(p);
-    sort_desc = p->desc;
-    for (int i = 0; sort_by == SORT_TYPE && i < p->nlist; i++) item_type(p, i);
-    qsort(p->list, (size_t)p->nlist, sizeof *p->list, compare);
+    int sort[] = { sort_key(p), p->desc };
+    for (int i = 0; sort[0] == SORT_TYPE && i < p->nlist; i++) item_type(p, i);
+    qsort_r(p->list, (size_t)p->nlist, sizeof *p->list, compare, sort);
     list_epoch++;
     p->sel = 0;
-    for (int i = 0; name[0] && i < p->nlist; i++)
-        if (strcmp(p->list[i].name, name) == 0) p->sel = i;
+    for (int i = 0; keep && keep[0] && i < p->nlist; i++)
+        if (strcmp(p->list[i].name, keep) == 0) p->sel = i;
 }
 
 /* p's folder (or Trash, or Search) as the user sees it, the filter applied;
@@ -1073,9 +1063,9 @@ static void sort_pane(struct pane *p, const char *keep)
 static void load_pane(struct pane *p, const char *keep, int reset_top)
 {
     char name[256];
-    snprintf(name, sizeof name, "%s", keep ? keep : "");
+    base_copy_z(name, sizeof name, keep ? keep : "");
     p->vfs_valid = 0;
-    if (!is_trash(p) && !is_search(p) && cloud_at(p->cwd)) { cloud_begin(p, CLOUD_READ); return; }
+    if (!is_trash(p) && !is_search(p) && cloud_at(p->cwd)) { cloud_begin(p, p->cwd, CLOUD_READ); return; }
     if (drag.mode != DRAG_NONE && p == &tabs[cur_tab].pane[drag.pane]) drag_stop();
     clear_entries(p);
     p->nhidden = p->sel = 0;
@@ -1093,7 +1083,6 @@ static void load_pane(struct pane *p, const char *keep, int reset_top)
                 size_t len = strlen(e->d_name);
                 time_t deleted = 0;
                 struct stat st;
-                struct file *f;
                 if (len <= 10 || len - 10 >= sizeof tname || strcmp(e->d_name + len - 10, ".trashinfo") != 0) continue;
                 snprintf(tname, sizeof tname, "%.*s", (int)(len - 10), e->d_name);
                 if (trash_paths(roots[r], tname, file, info, sizeof file) < 0 || lstat(file, &st) < 0) continue;
@@ -1115,16 +1104,16 @@ static void load_pane(struct pane *p, const char *keep, int reset_top)
                 }
                 if (in) fclose(in);
                 int orig_ok = 0;
-                if (path[0] == '/') { snprintf(origin, sizeof origin, "%s", path); orig_ok = 1; }
+                if (path[0] == '/') { base_copy_z(origin, sizeof origin, path); orig_ok = 1; }
                 else if (path[0]) {
                     char top[PATH_MAX], up[PATH_MAX];
                     base_path_parent(roots[r], top, sizeof top);
-                    if (strcmp(base_name(top), ".Trash") == 0) { base_path_parent(top, up, sizeof up); snprintf(top, sizeof top, "%s", up); }
+                    if (strcmp(base_name(top), ".Trash") == 0) { base_path_parent(top, up, sizeof up); base_copy_z(top, sizeof top, up); }
                     orig_ok = base_path_join(origin, sizeof origin, top, path) == 0;
                 }
-                if (!orig_ok || !shown(base_name(origin), p->filter) || (f = new_entry(p)) == NULL) continue;
-                snprintf(f->name, sizeof f->name, "%s", tname);
-                stat_entry(f, file);
+                if (!orig_ok || !shown(base_name(origin), p->filter)) continue;
+                struct file *f = stat_entry(p, tname, file);
+                if (!f) continue;
                 f->troot = strdup(roots[r]);
                 f->origin = strdup(origin);
                 f->deleted = deleted;
@@ -1140,6 +1129,7 @@ static void load_pane(struct pane *p, const char *keep, int reset_top)
             as_user(1);
             nftw(p->search_root, search_visit, 16, FTW_PHYS | FTW_ACTIONRETVAL);
             as_user(0);
+            search_pane = NULL;
         }
     } else {
         as_user(1);
@@ -1149,15 +1139,11 @@ static void load_pane(struct pane *p, const char *keep, int reset_top)
             report(1, _("Cannot read %s."), p->cwd);
         } else {
             struct dirent *e;
-            struct file *f;
             while ((e = next_dir_entry(d))) {
                 char path[PATH_MAX];
                 if (!hidden && e->d_name[0] == '.') { p->nhidden++; continue; }
-                if (!shown(e->d_name, p->filter) ||
-                    base_path_join(path, sizeof path, p->cwd, e->d_name) < 0 || strlen(e->d_name) >= sizeof f->name ||
-                    (f = new_entry(p)) == NULL) continue;
-                snprintf(f->name, sizeof f->name, "%s", e->d_name);
-                stat_entry(f, path);
+                if (shown(e->d_name, p->filter) && base_path_join(path, sizeof path, p->cwd, e->d_name) == 0)
+                    stat_entry(p, e->d_name, path);
             }
             closedir(d);
             as_user(0);
@@ -1165,8 +1151,8 @@ static void load_pane(struct pane *p, const char *keep, int reset_top)
     }
     sort_pane(p, name);
     if (reset_top) {
-        if (!keep || !keep[0]) p->top = 0;
-        p->follow_sel = keep && keep[0];
+        if (!name[0]) p->top = 0;
+        p->follow_sel = name[0] != '\0';
     }
 }
 
@@ -1193,24 +1179,24 @@ static int cloud_entry(void *arg)
     return 127;
 }
 
-static int cloud_begin(struct pane *p, int stage)
+static void cloud_begin(struct pane *p, const char *path, int stage)
 {
-    unsigned pass = cloud_reloading && stage == CLOUD_READ ? cloud_passes : 0;
+    unsigned pass = stage == CLOUD_READ ? cloud_reloading : 0;
     if (cloud_job.child.pid) {
         /* The folder's read goes on, unless it began before this pass's operation. */
-        if (!strcmp(cloud_job.path, p->cwd) && stage == CLOUD_READ && (!pass || cloud_job.pass == pass)) return 0;
+        if (!strcmp(cloud_job.path, path) && stage == CLOUD_READ && (!pass || cloud_job.pass == pass)) return;
         cloud_cancel();
     }
     struct passwd *pw = getpwuid(USER);
-    if (!pw) return -1;
+    if (!pw) return;
     int fd = memfd_create("files-cloud", MFD_CLOEXEC);
-    if (fd < 0) { report(1, _("Cannot start the cloud drive operation.")); return -1; }
+    if (fd < 0) { report(1, _("Cannot start the cloud drive operation.")); return; }
     char env_home[PATH_MAX + 8], env_user[128];
     snprintf(env_home, sizeof env_home, "HOME=%s", pw->pw_dir);
     snprintf(env_user, sizeof env_user, "USER=%.120s", pw->pw_name);
     char *const env[] = { env_home, env_user, "PATH=/usr/bin", "LANG=C.UTF-8", NULL };
-    char *const read_args[] = { CLOUD_LIST, p->cwd, NULL };
-    char *const control_args[] = { CLOUD_CLIENT, stage == CLOUD_REFRESH ? "--refresh" : "--unmount", p->cwd, NULL };
+    char *const read_args[] = { CLOUD_LIST, (char *)path, NULL };
+    char *const control_args[] = { CLOUD_CLIENT, stage == CLOUD_REFRESH ? "--refresh" : "--unmount", (char *)path, NULL };
     struct cloud_launch launch = { stage == CLOUD_READ ? read_args : control_args, env, pw->pw_uid, pw->pw_gid };
     struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 40000 };
     sigset_t none;
@@ -1225,36 +1211,39 @@ static int cloud_begin(struct pane *p, int stage)
         cloud_job.child.pid = 0;
         close(fd);
         report(1, _("Cannot start the cloud drive operation."));
-        return -1;
+        return;
     }
     cloud_job.fd = fd;
     cloud_job.stage = stage;
-    cloud_job.top = p->top;
+    cloud_job.top = p ? p->top : 0;
     cloud_job.hidden = hidden;
     cloud_job.pass = pass;
-    snprintf(cloud_job.path, sizeof cloud_job.path, "%s", p->cwd);
-    snprintf(cloud_job.keep, sizeof cloud_job.keep, "%s", selected_name(p));
+    base_copy_z(cloud_job.path, sizeof cloud_job.path, path);
+    base_copy_z(cloud_job.keep, sizeof cloud_job.keep, p ? selected_name(p) : "");
     if (!pass) {
         report(0, "%s", stage == CLOUD_REFRESH ? _("Refreshing cloud drive...") :
                stage == CLOUD_READ ? _("Reading cloud drive...") : _("Unmounting cloud drive..."));
     }
-    return 0;
 }
 
-/* Every pane of every tab read again, each keeping its selected item. A
- * cloud folder's read keeps quiet unless it fails: what was done is told on
- * the line (Copied..., Moved...), not "Cloud drive list updated.". */
-static void reload_all(void)
+/* A quiet reload keeps the operation's notice, unless the cloud read fails.
+ * For an explicit refresh, the cloud worker refreshes before reading. */
+static void reload_all_mode(int refresh)
 {
-    vfs_invalidate_all();
     cloud_discover();
+    if (refresh && cloud_at(P->cwd)) { cloud_begin(P, P->cwd, CLOUD_REFRESH); return; }
+    vfs_invalidate_all();
     if (++cloud_passes == 0) cloud_passes = 1;
-    cloud_reloading = 1;
+    cloud_reloading = cloud_passes;
     for (int t = 0; t < ntabs; t++)
-        for (int k = 0; k <= tabs[t].split; k++)
-            load_pane(&tabs[t].pane[k], selected_name(&tabs[t].pane[k]), 0);
+        for (int k = 0; k <= tabs[t].split; k++) {
+            struct pane *p = &tabs[t].pane[k];
+            load_pane(p, selected_name(p), 0);
+        }
     cloud_reloading = 0;
 }
+
+static void reload_all(void) { reload_all_mode(0); }
 
 static void visit_free(struct place_visit *v)
 {
@@ -1281,12 +1270,12 @@ static int go_pane(struct pane *p, const char *dir, const char *keep, int record
 {
     char real[PATH_MAX];
     if (strcmp(dir, TRASH_URL) == 0 || strcmp(dir, SEARCH_URL) == 0) {
-        snprintf(real, sizeof real, "%s", dir);
+        base_copy_z(real, sizeof real, dir);
     } else if (cloud_at(dir)) {
         /* The user worker validates/reads the FUSE directory, never the UI. */
         if (strlen(dir) >= sizeof real || strstr(dir, "/../") || strstr(dir, "/./") ||
             !strcmp(base_name(dir), "..") || !strcmp(base_name(dir), ".")) return -1;
-        snprintf(real, sizeof real, "%s", dir);
+        base_copy_z(real, sizeof real, dir);
     } else {
         as_user(1);
         DIR *d = realpath(dir, real) ? opendir(real) : NULL;
@@ -1309,7 +1298,7 @@ static int go_pane(struct pane *p, const char *dir, const char *keep, int record
         p->sel = p->nhidden = 0;
         mark_touch(p, 1);
     }
-    snprintf(p->cwd, sizeof p->cwd, "%s", real);
+    base_copy_z(p->cwd, sizeof p->cwd, real);
     p->filter[0] = '\0';
     msg_sticky = 0;
     load_pane(p, keep, 0);
@@ -1320,20 +1309,14 @@ static int go_pane(struct pane *p, const char *dir, const char *keep, int record
 
 static int go(const char *dir, const char *keep) { return go_pane(P, dir, keep, 1); }
 
-/* Up (Alt+Up, Backspace): the folder above, as far as /. */
-static void go_up(void)
+static void open_place(void)
 {
-    char up[PATH_MAX], keep[256];
-    if (is_search(P) && P->search_root[0]) { go(P->search_root, NULL); return; }
-    if (is_trash(P)) {
-        /* TRANSLATORS: Alt+Left is the key; keep it. */
-        report(0, _("The Trash is a place of its own: Alt+Left goes back."));
-        return;
+    const char *path = places[side_sel];
+    if (strcmp(path, TRASH_URL) != 0 && !cloud_at(path)) {
+        as_user(1); mkdir(path, 0755); as_user(0);
     }
-    if (strcmp(P->cwd, "/") == 0) return;
-    snprintf(keep, sizeof keep, "%.255s", base_name(P->cwd));
-    base_path_parent(P->cwd, up, sizeof up);
-    go(up, keep);
+    go(path, NULL);
+    side = 0;
 }
 
 static void pane_free(struct pane *p)
@@ -1350,10 +1333,10 @@ static void pane_like(struct pane *to, const struct pane *p)
 {
     memset(to, 0, sizeof *to);
     to->view = p->view; to->sort = p->sort; to->desc = p->desc;
-    snprintf(to->search_root, sizeof to->search_root, "%s", p->search_root);
-    snprintf(to->search_query, sizeof to->search_query, "%s", p->search_query);
+    base_copy_z(to->search_root, sizeof to->search_root, p->search_root);
+    base_copy_z(to->search_query, sizeof to->search_query, p->search_query);
     memcpy(to->zoom, p->zoom, sizeof to->zoom);
-    if (go_pane(to, p->cwd, selected_name(p), 0) < 0) snprintf(to->cwd, sizeof to->cwd, "%s", p->cwd);
+    if (go_pane(to, p->cwd, selected_name(p), 0) < 0) base_copy_z(to->cwd, sizeof to->cwd, p->cwd);
     to->sel = p->sel < to->nlist ? p->sel : 0;
     to->top = p->top;
     to->follow_sel = 1;
@@ -1369,18 +1352,13 @@ static void tab_select(int which, int close)
         memmove(&tabs[which], &tabs[which + 1], (size_t)(ntabs - which - 1) * sizeof *tabs);
         memset(&tabs[--ntabs], 0, sizeof *tabs);
         if (cur_tab > which || cur_tab >= ntabs) cur_tab = cur_tab > 0 ? cur_tab - 1 : 0;
-        P = &tabs[cur_tab].pane[tabs[cur_tab].active];
         /* TRANSLATORS: first %d is the current tab number, second %d is the total number of tabs. */
         report(0, _("Tab closed; tab %d of %d."), cur_tab + 1, ntabs);
         return;
     }
     cur_tab = (which + ntabs) % ntabs;
-    P = &tabs[cur_tab].pane[tabs[cur_tab].active];
     load_pane(P, selected_name(P), 0);
 }
-
-static int yes(const char *question);
-static const char *prompt(const char *question, const char *initial, int select_all);
 
 static int marked(const struct pane *p)
 {
@@ -1389,12 +1367,15 @@ static int marked(const struct pane *p)
     return n;
 }
 
-/* The targets of an operation: the marked items, else the selected one. */
-static int targets(const struct pane *p, int *idx, int max)
+/* An unmarked dragged item is independent of the selection; otherwise use
+ * the marked items, or the cursor if none are marked. */
+static int targets(const struct pane *p, int *idx, int item)
 {
-    int n = 0, any = marked(p);
-    for (int i = 0; i < p->nlist && n < max; i++)
-        if (p->list[i].marked || (!any && i == p->sel)) idx[n++] = i;
+    if (item >= 0 && item < p->nlist && !p->list[item].marked) { idx[0] = item; return 1; }
+    int n = 0;
+    for (int i = 0; i < p->nlist && n < MAX_CLIP; i++)
+        if (p->list[i].marked) idx[n++] = i;
+    if (!n && p->sel >= 0 && p->sel < p->nlist) idx[n++] = p->sel;
     return n;
 }
 
@@ -1413,9 +1394,8 @@ static struct undo *undo_begin(int kind)
         memmove(undos, undos + 1, (MAX_UNDO - 1) * sizeof *undos);
         nundo--;
     }
-    struct undo *u = &undos[nundo++];
-    *u = (struct undo){ .kind = kind };
-    return u;
+    undos[nundo] = (struct undo){ .kind = kind };
+    return &undos[nundo++];
 }
 
 static void undo_add(struct undo *u, const char *from, const char *to, const char *info)
@@ -1470,13 +1450,10 @@ static void transfer(char *const *paths, int n, const char *dir, int cut)
     }
     as_user(0);
     if (u->n == 0) { undo_free(u); nundo--; }
+    int stopped = copy_state(-1);
     if (unprotected && !done && unprotected == failed) {
         report(1, "%s", cut ? _(MOVE_UNPROTECTED_NOTICE) : _(UNPROTECTED_NOTICE));
-        copy_state(-1);
-        return;
-    }
-    int stopped = copy_state(-1);
-    if (unprotected) {
+    } else if (unprotected) {
         /* TRANSLATORS: %d is the count of items left as they were. */
         report(1, P_("This drive cannot rename without overwrite protection: %d item was left as it was.",
                      "This drive cannot rename without overwrite protection: %d items were left as they were.",
@@ -1498,14 +1475,21 @@ static void transfer(char *const *paths, int n, const char *dir, int cut)
     }
 }
 
-/* Delete (outside trash://): the targets into the Trash, no question asked
- * (Dolphin's), recorded for undo. */
+static int restore_file(const char *file, const char *origin, const char *info)
+{
+    char up[PATH_MAX];
+    if (base_path_parent(origin, up, sizeof up) < 0 || base_mkdir_p(up, 0755) < 0 || move_path(file, origin) < 0) return -1;
+    unlink(info);
+    return 0;
+}
+
+/* Delete outside the Trash, without prompting (Dolphin), and record undo. */
 static void trash_items(struct pane *p, const int *idx, int n)
 {
     char what[300], why[128] = "";
     int done = 0;
     if (n == 0) return;
-    if (n == 1) snprintf(what, sizeof what, "%s", shown_name(&p->list[idx[0]]));
+    if (n == 1) base_copy_z(what, sizeof what, shown_name(&p->list[idx[0]]));
     else snprintf(what, sizeof what, P_("the %d item", "the %d items", n), n);
     struct undo *u = undo_begin(UNDO_TRASH);
     copy_state(1); /* into the home's Trash from another filesystem: whole or not at all */
@@ -1523,11 +1507,11 @@ static void trash_items(struct pane *p, const int *idx, int n)
                     if (st.st_dev != hs.st_dev && base_path_join(drives, sizeof drives, home, "Drives") == 0) {
                         char up[PATH_MAX], shared[PATH_MAX];
                         struct stat ust;
-                        snprintf(top, sizeof top, "%s", path);
+                        base_copy_z(top, sizeof top, path);
                         while (strcmp(top, "/") != 0) {
                             base_path_parent(top, up, sizeof up);
                             if (stat(up, &ust) < 0 || ust.st_dev != st.st_dev) break;
-                            snprintf(top, sizeof top, "%s", up);
+                            base_copy_z(top, sizeof top, up);
                         }
                         int tok = base_path_has_prefix(top, drives) && strcmp(top, path) != 0 &&
                                   ((base_path_join(shared, sizeof shared, top, ".Trash") == 0 && lstat(shared, &ust) == 0 &&
@@ -1547,11 +1531,9 @@ static void trash_items(struct pane *p, const int *idx, int n)
                         if (!dot || dot == base) dot = base + strlen(base);
                         for (int k = 1; k < 1000; k++) {
                             struct stat taken;
-                            int nn = k == 1 ? snprintf(name, sizeof name, "%s", base)
-                                            : snprintf(name, sizeof name, "%.*s.%d%s", (int)(dot - base), base, k, dot);
-                            if (nn >= (int)sizeof name ||
-                                snprintf(info, sizeof info, "%s/info/%s.trashinfo", root, name) >= (int)sizeof info ||
-                                snprintf(to, sizeof to, "%s/files/%s", root, name) >= (int)sizeof to) break;
+                            size_t nn = k == 1 ? strlen(base) : (size_t)snprintf(name, sizeof name, "%.*s.%d%s", (int)(dot - base), base, k, dot);
+                            if (k == 1 && nn < sizeof name) base_copy_z(name, sizeof name, base);
+                            if (nn >= sizeof name || trash_paths(root, name, to, info, sizeof to) < 0) break;
                             int fd = open(info, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
                             if (fd < 0 && errno == EEXIST) continue;
                             if (fd < 0) break;
@@ -1571,7 +1553,7 @@ static void trash_items(struct pane *p, const int *idx, int n)
             }
         }
         if (ok) { undo_add(u, path, to, info); done++; }
-        else snprintf(why, sizeof why, "%s", strerror(errno));
+        else base_copy_z(why, sizeof why, strerror(errno));
     }
     as_user(0);
     if (u->n == 0) { undo_free(u); nundo--; }
@@ -1586,32 +1568,6 @@ static void trash_items(struct pane *p, const int *idx, int n)
         /* TRANSLATORS: first %s is a file name or "the N items", second %s is the system error. */
         report(1, _("Cannot move %s to Trash: %s."), what, why);
     }
-    reload_all();
-}
-
-/* Shift+Delete (and Delete in trash://): the targets deleted, if the user
- * says so; in the Trash, with their .trashinfo. */
-static void delete_targets(void)
-{
-    int idx[MAX_CLIP], n = targets(P, idx, MAX_CLIP), failed = 0;
-    char question[512];
-    if (n == 0) return;
-    if (n == 1) snprintf(question, sizeof question, _("Delete %s permanently?"), shown_name(&P->list[idx[0]]));
-    else snprintf(question, sizeof question,
-                  P_("Delete the %d marked item permanently?", "Delete the %d marked items permanently?", n), n);
-    if (!yes(question)) { report(0, _("Nothing deleted.")); return; }
-    as_user(1);
-    for (int i = 0; i < n; i++) {
-        char path[PATH_MAX], file[PATH_MAX], info[PATH_MAX];
-        const struct file *f = &P->list[idx[i]];
-        if (item_path(P, idx[i], path, sizeof path) < 0 || base_remove_tree(path) != 0) failed++;
-        else if (f->troot && trash_paths(f->troot, f->name, file, info, sizeof file) == 0) unlink(info);
-    }
-    as_user(0);
-    vfs_invalidate_all();
-    report(failed != 0, failed ? P_("Deleted %d item; some could not be deleted.",
-                                    "Deleted %d items; some could not be deleted.", n - failed)
-                               : P_("Deleted %d item.", "Deleted %d items.", n - failed), n - failed);
     reload_all();
 }
 
@@ -1640,33 +1596,21 @@ static void drop(struct pane *from, const int *idx, int n, const char *dir, int 
     reload_all();
 }
 
-enum { CREATE_DIR, CREATE_FILE, CREATE_LINK };
-
-static void create_in_cwd(int kind, const char *question, const char *initial, int select_all,
-                          const char *target, const char *ok_fmt, const char *err_fmt)
+/* A managed window on the shared display, not a screen of home's.
+ * Did process 1 run the program it was asked to open (base_open's why:
+ * "back TASK", "shown TASK", "ended TASK STATUS")? Not with no process 1 to
+ * ask, nor when it could not be started (-1) or run (127). */
+enum { PROGRAM_FAILED, PROGRAM_OPEN, PROGRAM_ENDED };
+static int run_program(char *const argv[], char *why, size_t size)
 {
-    const char *name = prompt(question, initial, select_all);
-    if (!name || !name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) return;
-    char path[PATH_MAX], keep[256];
-    snprintf(keep, sizeof keep, "%s", name);
-    as_user(1);
-    int ok = 0;
-    if (base_path_join(path, sizeof path, P->cwd, keep) == 0) {
-        if (kind == CREATE_DIR) ok = mkdir(path, 0755) == 0;
-        else if (kind == CREATE_LINK) ok = symlink(target, path) == 0;
-        else {
-            int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-            if (fd >= 0) { close(fd); ok = 1; }
-        }
-    }
-    as_user(0);
-    if (ok) {
-        struct undo *u = undo_begin(kind == CREATE_DIR ? UNDO_MKDIR : UNDO_CREATE);
-        undo_add(u, NULL, path, NULL);
-        if (u->n == 0) { undo_free(u); nundo--; }
-    }
-    report(!ok, ok ? ok_fmt : err_fmt, keep);
-    load_pane(P, keep, 1);
+    last_frame.valid = 0;
+    base_open(argv, why, size);
+    if (strncmp(why, "no process 1", 12) == 0) return PROGRAM_FAILED;
+    if (strncmp(why, "shown ", 6) == 0 || strncmp(why, "back ", 5) == 0) return PROGRAM_OPEN;
+    const char *status = strrchr(why, ' ');
+    if (strncmp(why, "ended ", 6) == 0 && (strcmp(status, " -1") == 0 || strcmp(status, " 127") == 0))
+        return PROGRAM_FAILED;
+    return PROGRAM_ENDED;
 }
 
 static void open_terminal_here(void)
@@ -1689,28 +1633,49 @@ static void open_terminal_here(void)
         }
         return;
     }
-    last_frame.valid = 0;
-    base_open(argv, why, sizeof why);
     /* "shown": on one of several screens, home keeping the others; "back":
      * the terminal is still open behind home; "ended": it exited. */
-    if (!program_ran(why)) report(1, _("%s could not be started (%s)."), "term", why);
-    else if (strncmp(why, "shown ", 6) == 0 || strncmp(why, "back ", 5) == 0) report(0, _("Opened with %s."), "term");
+    int state = run_program(argv, why, sizeof why);
+    if (state == PROGRAM_FAILED) report(1, _("%s could not be started (%s)."), "term", why);
+    else if (state == PROGRAM_OPEN) report(0, _("Opened with %s."), "term");
     else report(0, _("Terminal closed (%s)."), base_name(dir));
 }
 
-static void save_prefs(void)
+static void file_prefs(struct pane *p, int save)
 {
-    char dir[PATH_MAX], path[PATH_MAX], data[256];
+    char dir[PATH_MAX], path[PATH_MAX], values[7][16], data[256];
     if (!home[0] || base_path_join(dir, sizeof dir, home, ".config/locachy") < 0 ||
         base_path_join(path, sizeof path, dir, "files.conf") < 0) return;
-    int len = snprintf(data, sizeof data,
-                       "view=%d\nsort=%d\ndesc=%d\ncols_mask=%d\nmingle_dirs=%d\nsort_case=%d\nside_hidden=%d\n",
-                       P ? P->view : VIEW_DETAILS, P ? P->sort : SORT_NAME, P ? P->desc : 0,
-                       cols_mask, mingle_dirs, sort_case, side_hidden);
-    if (len < 0 || (size_t)len >= sizeof data) return;
-    as_user(1);
-    if (base_mkdir_p(dir, 0700) == 0) conf_write_atomic(path, data, (size_t)len, 0600);
-    as_user(0);
+    const struct { const char *name; int *value, max, mask; } prefs[] = {
+        { "view", &p->view, VIEWS - 1, 0 }, { "sort", &p->sort, SORT_OWNER, 0 },
+        { "desc", &p->desc, 0, 0 }, { "cols_mask", &cols_mask, 0, 0x3F },
+        { "mingle_dirs", &mingle_dirs, 0, 0 }, { "sort_case", &sort_case, 0, 0 },
+        { "side_hidden", &side_hidden, 0, 0 },
+    };
+    size_t count = sizeof prefs / sizeof *prefs;
+    if (save) {
+        size_t len = 0;
+        for (size_t i = 0; i < count; i++) {
+            int n = snprintf(data + len, sizeof data - len, "%s=%d\n", prefs[i].name, *prefs[i].value);
+            if (n < 0 || (size_t)n >= sizeof data - len) return;
+            len += (size_t)n;
+        }
+        as_user(1);
+        if (base_mkdir_p(dir, 0700) == 0) conf_write_atomic(path, data, len, 0600);
+        as_user(0);
+    } else {
+        struct conf_field fields[sizeof prefs / sizeof *prefs];
+        for (size_t i = 0; i < count; i++)
+            fields[i] = (struct conf_field){ prefs[i].name, values[i], sizeof values[i], 0 };
+        as_user(1);
+        int rc = conf_read_fields(path, fields, count);
+        as_user(0);
+        for (size_t i = 0; rc >= 0 && i < count; i++) if (fields[i].found) {
+            int value = atoi(values[i]);
+            *prefs[i].value = prefs[i].max ? base_clamp(value, 0, prefs[i].max) :
+                              prefs[i].mask ? value & prefs[i].mask : value != 0;
+        }
+    }
 }
 
 static void rebuild_places(void)
@@ -1719,13 +1684,13 @@ static void rebuild_places(void)
     nplaces = 0;
     if (!home[0]) return;
     cloud_discover();
-    snprintf(places[nplaces++], PATH_MAX, "%s", home);
+    base_copy_z(places[nplaces++], PATH_MAX, home);
     char copy[256];
-    snprintf(copy, sizeof copy, "%s", dirs);
+    base_copy_z(copy, sizeof copy, dirs);
     for (char *d = strtok(copy, " "); d && nplaces < MAX_PLACES - 1; d = strtok(NULL, " "))
         snprintf(places[nplaces++], PATH_MAX, "%s/%s", home, d);
     for (int i = 0; i < nclouds && nplaces < MAX_PLACES - 1; i++)
-        snprintf(places[nplaces++], PATH_MAX, "%s", clouds[i].path);
+        base_copy_z(places[nplaces++], PATH_MAX, clouds[i].path);
     char bpath[PATH_MAX], line[PATH_MAX + 128];
     if (base_path_join(bpath, sizeof bpath, home, ".config/gtk-3.0/bookmarks") == 0) {
         as_user(1);
@@ -1739,11 +1704,11 @@ static void rebuild_places(void)
             if (strncmp(line, "file://", 7) != 0 || base_percent_path_decode(line + 7, dec, sizeof dec) < 0 || dec[0] != '/') continue;
             int dup = 0;
             for (int i = 0; i < nplaces; i++) if (strcmp(places[i], dec) == 0) { dup = 1; break; }
-            if (!dup) snprintf(places[nplaces++], PATH_MAX, "%s", dec);
+            if (!dup) base_copy_z(places[nplaces++], PATH_MAX, dec);
         }
         if (bf) fclose(bf);
     }
-    snprintf(places[nplaces++], PATH_MAX, "%s", TRASH_URL);
+    base_copy_z(places[nplaces++], PATH_MAX, TRASH_URL);
     if (side_sel >= nplaces) side_sel = nplaces - 1;
 }
 
@@ -1850,7 +1815,7 @@ static void select_output(int output)
     if (!screen_is_extended()) { files_output = 0; files_output_name[0] = '\0'; }
     else if (screen_output_select(output) >= 0 && screen_output_get(output, &info) == 0) {
         files_output = output;
-        snprintf(files_output_name, sizeof files_output_name, "%s", info.name);
+        base_copy_z(files_output_name, sizeof files_output_name, info.name);
     }
 }
 
@@ -1870,71 +1835,52 @@ static void pane_cols(int which, int *col, int *cols)
 {
     int sw = side_hidden ? 0 : SIDE, w = screen_cols() - sw;
     if (w < 4) w = 4;
-    int half = (w - 1) / 2;
-    *col = !tabs[cur_tab].split || which == 0 ? sw : sw + half + 1;
-    *cols = !tabs[cur_tab].split ? w : which == 0 ? half : w - 1 - half;
-    if (*cols < 2) *cols = 2;
+    int split = tabs[cur_tab].split, half = (w - 1) / 2;
+    *col = split && which ? sw + half + 1 : sw;
+    *cols = base_clamp(split ? (which ? w - 1 - half : half) : w, 2, w);
 }
 
 /* Unified view-mode layout descriptor for Icons, Compact, and Details:
  * horizontal (Compact: column-major) vs vertical (Icons/Details: row-major). */
 struct view_layout {
     int col, row, cols, nrows;
-    int gc, tc, tr, vr;
-    int horiz;          /* 1: Compact (scrolls by columns), 0: Icons/Details (scrolls by rows) */
+    int tc, tr, horiz;
     int unit, span;     /* items per scroll unit, visible scroll units */
-    int step_x, step_y; /* navigation index step for Left/Right and Up/Down */
-    int sx_cells, sy_cells; /* scroll offset in cells */
-    int name_w, size_w, mtime_w, ext_w, perm_w, owner_w, type_w;
+    int name_limit;
+    int name_w, detail_w[DETAIL_COLS];
 };
 
 static void pane_layout(const struct pane *p, int which, struct view_layout *l)
 {
     memset(l, 0, sizeof *l);
     pane_cols(which, &l->col, &l->cols);
-    int head = p->view == VIEW_DETAILS && rows() > 2 ? 1 : 0;
+    int body = rows(), head = p->view == VIEW_DETAILS && body > 2;
     l->row = (ntabs > 1 ? 3 : 2) + head;
-    l->nrows = rows() - head;
-    if (l->nrows < 1) l->nrows = 1;
-
-    int z = base_clamp(p->zoom[p->view], 0, zoom_max[p->view]);
-    if (p->view == VIEW_ICONS) {
-        static const int tw[] = { 10, 12, 14, 16, 20, 24, 28 }, th[] = { 4, 4, 5, 5, 6, 7, 8 };
-        l->tc = tw[z] < l->cols ? tw[z] : l->cols;
-        l->tr = th[z];
-    } else if (p->view == VIEW_COMPACT) {
-        static const int tw[] = { 22, 30, 38 };
-        l->tc = tw[z] < l->cols ? tw[z] : l->cols;
-        l->tr = z == 2 ? 2 : 1;
-    } else {
-        l->tc = l->cols;
-        l->tr = 1 + z;
-    }
-    l->gc = p->view == VIEW_DETAILS ? 1 : base_clamp(l->cols / l->tc, 1, l->cols);
-    l->vr = base_clamp(l->nrows / l->tr, 1, l->nrows);
-    l->horiz = p->view == VIEW_COMPACT;
-    l->unit = l->horiz ? l->vr : l->gc;
-    l->span = l->horiz ? l->gc : l->vr;
-    l->step_x = l->horiz ? l->vr : (p->view == VIEW_ICONS ? 1 : 0);
-    l->step_y = l->horiz ? 1 : l->gc;
-    l->sx_cells = l->horiz ? (p->top / l->unit) * l->tc : 0;
-    l->sy_cells = l->horiz ? 0 : (p->top / l->unit) * l->tr;
+    l->nrows = body - head;
+    const struct view_geometry *g = &view_geometry[p->view];
+    int z = base_clamp(p->zoom[p->view], 0, g->zoom_max);
+    l->tc = g->width[z] ? base_clamp(g->width[z], 1, l->cols) : l->cols;
+    l->tr = g->height[z];
+    int columns = base_clamp(l->cols / l->tc, 1, l->cols);
+    int lines = base_clamp(l->nrows / l->tr, 1, l->nrows);
+    l->horiz = g->horizontal;
+    l->unit = l->horiz ? lines : columns;
+    l->span = l->horiz ? columns : lines;
+    l->name_limit = l->tc > 6 ? l->tc - 5 : l->tc > 3 ? l->tc - 3 : 1;
 
     int rem = l->cols - 3;
-    if ((cols_mask & COL_SIZE) && rem >= 24)  { l->size_w = 12; rem -= 12; }
-    if ((cols_mask & COL_MTIME) && rem >= 28) { l->mtime_w = 16; rem -= 16; }
-    if ((cols_mask & COL_EXT) && rem >= 22)   { l->ext_w = 9; rem -= 9; }
-    if ((cols_mask & COL_PERM) && rem >= 24)  { l->perm_w = 12; rem -= 12; }
-    if ((cols_mask & COL_OWNER) && rem >= 26) { l->owner_w = 14; rem -= 14; }
-    if ((cols_mask & COL_TYPE) && rem >= 24) {
-        int tw = rem - 20 > 24 ? 24 : rem - 20;
-        if (tw >= 8) { l->type_w = tw; rem -= tw + 2; }
+    for (size_t i = 0; i < DETAIL_COLS; i++) {
+        const struct detail_column *col = &detail_columns[i];
+        if (!(cols_mask & col->bit) || rem < col->min) continue;
+        int width = col->bit == COL_TYPE ? base_clamp(rem - 20, 8, col->width) : col->width;
+        l->detail_w[i] = width;
+        rem -= width + col->gap;
     }
     l->name_w = rem >= 6 ? rem : (l->cols > 3 ? l->cols - 3 : 1);
 }
 
 /* Scroll by whole tiles; a partial tile is never drawn or hit. */
-static void scroll_pane_units(struct pane *p, int which, int delta)
+static struct view_layout scroll_pane_units(struct pane *p, int which, int delta)
 {
     struct view_layout l;
     pane_layout(p, which, &l);
@@ -1945,6 +1891,23 @@ static void scroll_pane_units(struct pane *p, int which, int delta)
     if (delta || follow) p->follow_sel = 0;
     ui_scroll_to_entry(follow ? p->sel / l.unit : -1, total, l.span, &first, NULL);
     p->top = first * l.unit;
+    return l;
+}
+
+/* Document origin in viewport cells. */
+static struct ui_rect pane_document(const struct view_layout *l, int top)
+{
+    int offset = top / l->unit;
+    return (struct ui_rect){ l->col - (l->horiz ? offset * l->tc : 0),
+                             l->row - (l->horiz ? 0 : offset * l->tr), l->cols, l->nrows };
+}
+
+/* Anchor projected into the output that owns the drag. */
+static struct ui_rect band_box(struct ui_rect doc)
+{
+    int x = doc.col * cell_w + drag.ax, y = top_px + doc.row * cell_h + drag.ay;
+    return (struct ui_rect){ x < drag.x ? x : drag.x, y < drag.y ? y : drag.y,
+                             abs(drag.x - x) + 1, abs(drag.y - y) + 1 };
 }
 
 /* The 1 pixel frame of (x, y, w, h). */
@@ -2018,143 +1981,137 @@ static void draw_icon(int col, int row, int cols, int rows_box, const struct fil
                     f->marked ? "*" : "@", on ? ON_ACCENT : ACCENT_TEXT, bg);
 }
 
-static const char *item_location_or_type(struct pane *p, int i, char *rel, size_t rsize)
-{
-    const struct file *f = &p->list[i];
-    if (is_trash(p)) return f->origin ? f->origin : "";
-    if (!is_search(p)) return item_type(p, i);
-    if (!f->origin) return "";
-    char dir[PATH_MAX];
-    base_path_parent(f->origin, dir, sizeof dir);
-    size_t rlen = strlen(p->search_root);
-    if (rlen > 1 && strncmp(dir, p->search_root, rlen) == 0) {
-        const char *sub = dir + rlen;
-        snprintf(rel, rsize, "%s", *sub == '/' ? sub + 1 : (*sub ? sub : "."));
-    } else snprintf(rel, rsize, "%s", dir);
-    return rel;
-}
+/* Active content in document cells; the label fit that determines its hit
+ * area is also used to draw it. Details' background still spans the pane. */
+struct item_text { char name[300], sub[32]; int icon_rows; };
 
-/* Item i's tile origin (tx, ty) and active content box (cx, cy, cw, ch) in
- * pane p's document cell coordinates, leaving surrounding cells as HIT_AREA. */
-static void item_box(struct pane *p, const struct view_layout *l,
-                     int i, int *tx, int *ty, int *cx, int *cy, int *cw, int *ch, char *sub_out, size_t sub_size)
+static struct ui_rect item_box(struct pane *p, const struct view_layout *l, int i, struct item_text *text)
 {
     struct file *f = &p->list[i];
-    char label[300], cut[300];
-    if (sub_out && sub_size > 0) sub_out[0] = '\0';
+    int major = i / l->unit, minor = i % l->unit;
+    struct ui_rect box = { (l->horiz ? major : minor) * l->tc,
+                           (l->horiz ? minor : major) * l->tr, l->tc, l->tr };
+    char label[300], fit[300];
     snprintf(label, sizeof label, "%s%s", shown_name(f), f->dir ? "/" : "");
-    *tx = (l->horiz ? i / l->vr : i % l->gc) * l->tc;
-    *ty = (l->horiz ? i % l->vr : i / l->gc) * l->tr;
-    *cx = p->view == VIEW_DETAILS ? 0 : *tx;
-    *cy = *ty;
-    *ch = l->tr;
     if (p->view == VIEW_ICONS) {
-        int pad_x = l->tc >= 6 ? 1 : 0, icon_rows = l->tr > 3 ? l->tr - 3 : 1;
-        *cx = *tx + pad_x;
-        *cw = l->tc - 2 * pad_x;
-        size_t split = ui_cut(label, *cw, (size_t)-1);
-        *ch = icon_rows + (label[split] && icon_rows + 2 <= l->tr - 1 ? 2 : 1);
+        int pad = l->tc >= 6, icon_rows = l->tr > 3 ? l->tr - 3 : 1;
+        box.col += pad;
+        box.cols -= 2 * pad;
+        size_t split = ui_cut(label, box.cols, (size_t)-1);
+        box.rows = icon_rows + (label[split] && icon_rows + 2 <= l->tr - 1 ? 2 : 1);
+        if (text) {
+            text->icon_rows = icon_rows;
+            base_copy_z(text->name, sizeof text->name, label);
+        }
     } else {
-        int max_lbl = p->view == VIEW_COMPACT ? (l->tc > 6 ? l->tc - 5 : l->tc > 3 ? l->tc - 3 : 1) : l->name_w;
-        int max_w = p->view == VIEW_COMPACT ? (l->tc > 2 ? l->tc - 2 : l->tc) : l->cols;
-        ui_fit(cut, sizeof cut, label, max_lbl, 0);
-        int w = ui_cells(cut);
-        if (p->view == VIEW_COMPACT && l->tr > 1) {
+        int limit = l->horiz ? l->name_limit : l->name_w;
+        int max_w = l->horiz && l->tc > 2 ? l->tc - 2 : l->tc;
+        ui_fit(fit, sizeof fit, label, limit, 0);
+        int width = ui_cells(fit);
+        if (l->horiz && l->tr > 1) {
             char sub[32], scut[32];
             item_size(p, f, i, sub, sizeof sub);
-            ui_fit(scut, sizeof scut, sub, max_lbl, 0);
-            if (ui_cells(scut) > w) w = ui_cells(scut);
-            if (sub_out && sub_size > 0) snprintf(sub_out, sub_size, "%s", scut);
+            ui_fit(scut, sizeof scut, sub, limit, 0);
+            int sw = ui_cells(scut);
+            if (sw > width) width = sw;
+            if (text) base_copy_z(text->sub, sizeof text->sub, scut);
         }
-        *cw = base_clamp(3 + w + 1, 4 < max_w ? 4 : max_w, max_w);
+        box.cols = base_clamp(4 + width, 4 < max_w ? 4 : max_w, max_w);
+        if (text) {
+            if (l->horiz) base_copy_z(text->name, sizeof text->name, fit);
+            else ui_fit(text->name, sizeof text->name, label, limit, 1);
+        }
     }
+    return box;
 }
 
 static void draw_item(struct pane *p, int which, int i, int active, uint32_t pane_bg,
                       const struct view_layout *l, int reg_hit)
 {
     struct file *f = &p->list[i];
-    int tx, ty, cx, cy, cw, ch;
-    char sub_fit[32] = "";
-    item_box(p, l, i, &tx, &ty, &cx, &cy, &cw, &ch, sub_fit, sizeof sub_fit);
-    int ix = l->col + tx - l->sx_cells, iy = l->row + ty - l->sy_cells;
-    int scx = l->col + cx - l->sx_cells, scy = l->row + cy - l->sy_cells;
-    int on = active && i == p->sel;
+    struct item_text text = { 0 };
+    struct ui_rect box = item_box(p, l, i, &text), doc = pane_document(l, p->top);
+    int x = doc.col + box.col, y = doc.row + box.row;
+    int on = active && i == p->sel, details = p->view == VIEW_DETAILS;
     uint32_t bg = on ? ACCENT : f->marked ? MARK : pane_bg;
     uint32_t fg = on ? ON_ACCENT : f->dir ? ACCENT_TEXT : f->exec ? theme_rgb(THEME_SUCCESS, 0x90E890) : FG;
-    char label[300], cut[300], line[1024];
-    snprintf(label, sizeof label, "%s%s", shown_name(f), f->dir ? "/" : "");
-
-    if (p->view == VIEW_ICONS) {
-        int icon_rows = l->tr > 3 ? l->tr - 3 : 1;
-        screen_fill(scx, scy, cw, ch, bg);
-        draw_icon(scx, scy, cw, icon_rows, f, bg, on);
-        size_t split = ui_cut(label, cw, (size_t)-1);
-        if (ch - icon_rows <= 1) {
-            ui_fit(cut, sizeof cut, label, cw, 0);
-            screen_text(scx + (cw - ui_cells(cut)) / 2, scy + icon_rows, cut, fg, bg);
-        } else {
-            char first[300];
-            snprintf(first, sizeof first, "%.*s", (int)split, label);
-            screen_text(scx + (cw - ui_cells(first)) / 2, scy + icon_rows, first, fg, bg);
-            ui_fit(cut, sizeof cut, label + split, cw, 0);
-            screen_text(scx + (cw - ui_cells(cut)) / 2, scy + icon_rows + 1, cut, fg, bg);
+    int paint_w = details ? l->cols : box.cols;
+    char cut[300], line[1024];
+    screen_fill(x, y, paint_w, box.rows, bg);
+    if (text.icon_rows) {
+        draw_icon(x, y, box.cols, text.icon_rows, f, bg, on);
+        char *label = text.name;
+        int n = box.rows - text.icon_rows;
+        for (int j = 0; j < n; j++) {
+            if (j == 0 && n == 2) {
+                size_t split = ui_cut(label, box.cols, (size_t)-1);
+                memcpy(cut, label, split);
+                cut[split] = '\0';
+                label += split;
+            } else ui_fit(cut, sizeof cut, label, box.cols, 0);
+            screen_text(x + (box.cols - ui_cells(cut)) / 2, y + text.icon_rows + j, cut, fg, bg);
         }
-    } else if (p->view == VIEW_COMPACT) {
-        int max_lbl = l->tc > 6 ? l->tc - 5 : (l->tc > 3 ? l->tc - 3 : 1);
-        screen_fill(scx, scy, cw, ch, bg);
-        draw_icon(scx, scy, 2 < cw ? 2 : cw, l->tr, f, bg, on);
-        ui_fit(cut, sizeof cut, label, max_lbl, 0);
-        snprintf(line, sizeof line, "%c %s", f->marked ? '*' : f->link ? '@' : ' ', cut);
-        screen_text(scx + 2, scy, line, fg, bg);
-        if (l->tr > 1) screen_text(scx + 3, scy + 1, sub_fit, on ? ON_ACCENT : DIM, bg);
     } else {
-        screen_fill(ix, iy, l->cols, l->tr, bg);
-        ui_fit(cut, sizeof cut, label, l->name_w, 1);
-        size_t len = (size_t)snprintf(line, sizeof line, "%c %s", f->marked ? '*' : ' ', cut);
-        if (l->size_w) {
-            char size[32] = "", sfit[32];
-            item_size(p, f, i, size, sizeof size);
-            ui_fit(sfit, sizeof sfit, size, 10, 0);
-            len += (size_t)snprintf(line + len, sizeof line - len, " %*s%s ", base_clamp(10 - ui_cells(sfit), 0, 10), "", sfit);
-        }
-        char date[24] = "", perm[16] = "", own[64] = "", rel[PATH_MAX];
-        if (l->mtime_w) {
-            time_t when = is_trash(p) && f->deleted ? f->deleted : f->mtime;
-            strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&when));
-        }
-        if (l->perm_w) mode_string(f->mode, perm);
-        if (l->owner_w) snprintf(own, sizeof own, "%.20s:%.20s", id_name(f->uid, 0), id_name(f->gid, 1));
-        const struct { int w; const char *sep, *val; } cols[] = {
-            { l->mtime_w, "", date },
-            { l->ext_w ? l->ext_w - 1 : 0, " ", file_ext(f) },
-            { l->perm_w ? l->perm_w - 1 : 0, " ", perm },
-            { l->owner_w ? l->owner_w - 1 : 0, " ", own },
-            { l->type_w, "  ", l->type_w > 0 ? item_location_or_type(p, i, rel, sizeof rel) : "" },
-        };
-        for (size_t c = 0; c < sizeof cols / sizeof *cols; c++) {
-            if (cols[c].w <= 0) continue;
-            char pad[256];
-            ui_fit(pad, sizeof pad, cols[c].val, cols[c].w, 1);
-            len += (size_t)snprintf(line + len, sizeof line - len, "%s%s", cols[c].sep, pad);
-        }
-        screen_text(ix + 1, iy, line, fg, bg);
-        if (l->tr > 1) {
-            const char *sub = is_trash(p) && !f->origin ? item_type(p, i) : item_location_or_type(p, i, rel, sizeof rel);
-            ui_fit(cut, sizeof cut, sub, l->cols - 4, 0);
-            screen_text(ix + 3, iy + 1, cut, on ? ON_ACCENT : DIM, bg);
+        char mark = f->marked ? '*' : !details && f->link ? '@' : ' ';
+        size_t len = (size_t)snprintf(line, sizeof line, "%c %s", mark, text.name);
+        if (l->horiz) {
+            draw_icon(x, y, box.cols > 2 ? 2 : box.cols, l->tr, f, bg, on);
+            screen_text(x + 2, y, line, fg, bg);
+            if (l->tr > 1) screen_text(x + 3, y + 1, text.sub, on ? ON_ACCENT : DIM, bg);
+        } else {
+            const char *location = "";
+            char rel[PATH_MAX];
+            if (l->detail_w[DETAIL_LOCATION] || l->tr > 1) {
+                if (is_trash(p)) location = f->origin ? f->origin : "";
+                else if (!is_search(p)) location = item_type(p, i);
+                else if (f->origin) {
+                    base_path_parent(f->origin, rel, sizeof rel);
+                    size_t rlen = strlen(p->search_root);
+                    const char *sub = rel + rlen;
+                    location = rlen > 1 && strncmp(rel, p->search_root, rlen) == 0
+                             ? (*sub == '/' ? sub + 1 : *sub ? sub : ".") : rel;
+                }
+            }
+            for (size_t c = 0; c < DETAIL_COLS; c++) {
+                int width = l->detail_w[c];
+                if (!width) continue;
+                char buf[64] = "", fit[256];
+                const char *value = buf, *sep = detail_columns[c].prefix;
+                switch (detail_columns[c].bit) {
+                case COL_SIZE: {
+                    char size[32], shown[32];
+                    item_size(p, f, i, size, sizeof size);
+                    ui_fit(shown, sizeof shown, size, width - 2, 0);
+                    len += (size_t)snprintf(line + len, sizeof line - len, " %*s%s ",
+                                            base_clamp(width - 2 - ui_cells(shown), 0, width - 2), "", shown);
+                    continue;
+                }
+                case COL_MTIME: {
+                    time_t when = is_trash(p) && f->deleted ? f->deleted : f->mtime;
+                    strftime(buf, sizeof buf, "%Y-%m-%d %H:%M", localtime(&when));
+                    break;
+                }
+                case COL_EXT: value = file_ext(f); break;
+                case COL_PERM: mode_string(f->mode, buf); break;
+                case COL_OWNER:
+                    snprintf(buf, sizeof buf, "%.20s:%.20s", id_name(f->uid, 0), id_name(f->gid, 1));
+                    break;
+                default: value = location; sep = "  "; break;
+                }
+                ui_fit(fit, sizeof fit, value, width - ui_cells(detail_columns[c].prefix), 1);
+                len += (size_t)snprintf(line + len, sizeof line - len, "%s%s", sep, fit);
+            }
+            screen_text(x + 1, y, line, fg, bg);
+            if (l->tr > 1)
+                ui_put_fit(x + 3, y + 1, is_trash(p) && !f->origin ? item_type(p, i) : location,
+                           l->cols - 4, 0, on ? ON_ACCENT : DIM, bg);
         }
     }
-    if (!active && i == p->sel) {
-        int details = p->view == VIEW_DETAILS;
-        frame_px((details ? ix : scx) * cell_w, top_px + (details ? iy : scy) * cell_h,
-                 (details ? l->cols : cw) * cell_w, (details ? l->tr : ch) * cell_h, BORDER);
-    }
-    if (reg_hit) ui_hit(scx, scy, cw, ch, HIT_FILE + which * HIT_PANE + i);
+    if (!active && i == p->sel)
+        frame_px(x * cell_w, top_px + y * cell_h, paint_w * cell_w, box.rows * cell_h, BORDER);
+    if (reg_hit) ui_hit(x, y, box.cols, box.rows, HIT_FILE + which * HIT_PANE + i);
 }
 
-/* Row 1: Back, Forward, Up, the clickable path (from / down) or trash://,
- * and the three view buttons at the right. */
 static void draw_toolbar(void)
 {
     static const char *const vname[VIEWS] = { N_("Icons"), N_("Compact"), N_("Details") };
@@ -2237,7 +2194,7 @@ static int vfs_update(struct pane *p)
     if (same && now >= p->vfs_time && now - p->vfs_time < VFS_CACHE_TTL) return 0;
     if (p->vfs_valid && p->vfs_ok) text_human_size(p->vfs_free, before, sizeof before);
     struct statvfs vfs = { 0 };
-    snprintf(p->vfs_dir, sizeof p->vfs_dir, "%s", fs_dir);
+    base_copy_z(p->vfs_dir, sizeof p->vfs_dir, fs_dir);
     p->vfs_time = now;
     p->vfs_valid = 1;
     p->vfs_ok = fs_dir[0] && !cloud_at(fs_dir) && statvfs(fs_dir, &vfs) == 0 && vfs.f_blocks > 0;
@@ -2249,7 +2206,7 @@ static int vfs_update(struct pane *p)
 static void format_status_line(struct pane *p, char *out, size_t size)
 {
     char left[320] = "", right[160] = "", free_str[32] = "";
-    if (!p->mark_gen || p->mark_cached_gen != p->mark_gen) {
+    if (!p->mark_valid) {
         p->mark_count = 0;
         p->mark_bytes = 0;
         for (int i = 0; i < p->nlist; i++) {
@@ -2258,8 +2215,7 @@ static void format_status_line(struct pane *p, char *out, size_t size)
             p->mark_count++;
             if (!f->dir) p->mark_bytes += f->size;
         }
-        if (!p->mark_gen) p->mark_gen = 1;
-        p->mark_cached_gen = p->mark_gen;
+        p->mark_valid = 1;
     }
     int nmark = p->mark_count;
     if (nmark > 0) {
@@ -2290,7 +2246,7 @@ static void format_status_line(struct pane *p, char *out, size_t size)
 
     int avail = screen_cols() - 2;
     if (avail < 10) {
-        snprintf(out, size, "%s", left[0] ? left : right);
+        base_copy_z(out, size, left[0] ? left : right);
         return;
     }
     int rw = ui_cells(right);
@@ -2367,6 +2323,14 @@ static int draw_buttons(int mode, int col, int row, int cols, int reserve)
 
 struct output_viewport { int top[2], follow[2]; };
 
+static void measure_cells(void)
+{
+    cell_w = cell_h = top_px = 0;
+    screen_cells(&cell_w, &cell_h, &top_px);
+    if (cell_w <= 0) cell_w = 8;
+    if (cell_h <= 0) cell_h = 16;
+}
+
 static void draw_output(int output, int is_input, void *arg)
 {
     (void)output;
@@ -2379,20 +2343,14 @@ static void draw_output(int output, int is_input, void *arg)
     }
     char line[256];
     int cols = screen_cols(), r = rows(), top_row = ntabs > 1 ? 3 : 2;
-    P = &tabs[cur_tab].pane[tabs[cur_tab].active];
-    cell_w = cell_h = top_px = 0;
-    screen_cells(&cell_w, &cell_h, &top_px);
-    if (cell_w <= 0) cell_w = 8;
-    if (cell_h <= 0) cell_h = 16;
+    measure_cells();
     if (last_frame.valid && !screen_is_extended() && !side && drag.mode == DRAG_NONE && P->nlist > 0) {
         int which = tabs[cur_tab].active;
-        scroll_pane_units(P, which, 0);
+        struct view_layout l = scroll_pane_units(P, which, 0);
         struct frame_key now;
         frame_snapshot(&now);
         if (memcmp(&now, &last_frame.key, sizeof now) == 0) {
             int old_sel = last_frame.sel, new_sel = P->sel;
-            struct view_layout l;
-            pane_layout(P, which, &l);
             int limit = P->top + l.span * l.unit;
             if (limit > P->nlist) limit = P->nlist;
             if (old_sel >= P->top && old_sel < limit && new_sel >= P->top && new_sel < limit) {
@@ -2462,38 +2420,34 @@ static void draw_output(int output, int is_input, void *arg)
         struct pane *p = &tabs[cur_tab].pane[wp];
         int active = !side && tabs[cur_tab].active == wp;
         uint32_t pane_bg = tabs[cur_tab].split && tabs[cur_tab].active != wp ? PANE_BG : BG;
-        struct view_layout l;
-        scroll_pane_units(p, wp, 0);
-        pane_layout(p, wp, &l);
+        struct view_layout l = scroll_pane_units(p, wp, 0);
         screen_fill(l.col, top_row, l.cols, r, pane_bg);
         ui_hit(l.col, l.row, l.cols, l.nrows, HIT_AREA + wp);
-        if (p->view == VIEW_DETAILS && r > 2) {
+        if (l.row > top_row) {
             int sk = sort_key(p), trash = is_trash(p), search = is_search(p), base = HIT_SORT + wp * 16;
             const char *arrow = p->desc ? " v" : " ^";
-            const struct { int w, gap, skey, hit, ralign; const char *prefix, *title; } hdrs[] = {
-                { l.name_w + 3, 0, SORT_NAME, SORT_NAME, 0, "  ", _("Name") },
-                { l.size_w,     0, SORT_SIZE, SORT_SIZE, 1, "",   _("Size") },
-                { l.mtime_w,    0, trash ? SORT_DELETED : SORT_MTIME, SORT_MTIME, 0, "", trash ? _("Deleted") : _("Modified") },
-                { l.ext_w,      0, SORT_EXT,   SORT_EXT,   0, " ", _("Ext") },
-                { l.perm_w,     0, SORT_PERM,  SORT_PERM,  0, " ", _("Perms") },
-                { l.owner_w,    0, SORT_OWNER, SORT_OWNER, 0, " ", _("Owner") },
-                { l.type_w,     2, (trash || search) ? SORT_ORIGIN : SORT_TYPE, SORT_TYPE, 0, "",
-                  trash ? _("Original Location") : search ? _("Location") : _("Type") },
-            };
             screen_fill(l.col, top_row, l.cols, 1, BAR_BG);
             int c = l.col;
-            for (size_t i = 0; i < sizeof hdrs / sizeof *hdrs; i++) {
-                if (!hdrs[i].w || c + hdrs[i].gap + hdrs[i].w > l.col + l.cols) continue;
-                c += hdrs[i].gap;
-                char buf[256], label[128], cut[64];
-                snprintf(label, sizeof label, "%s%s%s", hdrs[i].prefix, hdrs[i].title, sk == hdrs[i].skey ? arrow : "");
-                if (hdrs[i].ralign) {
-                    ui_fit(cut, sizeof cut, label, 10, 0);
-                    snprintf(buf, sizeof buf, "%*s%.40s  ", base_clamp(10 - ui_cells(cut), 0, 10), "", cut);
-                } else ui_fit(buf, sizeof buf, label, hdrs[i].w, 1);
-                screen_text(c, top_row, buf, sk == hdrs[i].skey ? ACCENT_TEXT : FG, BAR_BG);
-                ui_hit(c, top_row, hdrs[i].w, 1, base + hdrs[i].hit);
-                c += hdrs[i].w;
+            for (int i = -1; i < DETAIL_COLS; i++) {
+                const struct detail_column *col = i < 0 ? NULL : &detail_columns[i];
+                int width = col ? l.detail_w[i] : l.name_w + 3, gap = col ? col->gap : 0;
+                if (!width || c + gap + width > l.col + l.cols) continue;
+                c += gap;
+                int sort = col ? col->sort : SORT_NAME, key = sort;
+                const char *title = col ? _(col->heading) : _("Name");
+                if (sort == SORT_MTIME && trash) { key = SORT_DELETED; title = _("Deleted"); }
+                if (sort == SORT_TYPE && (trash || search)) { key = SORT_ORIGIN; title = trash ? _("Original Location") : _("Location"); }
+                char label[128];
+                snprintf(label, sizeof label, "%s%s%s", col ? col->prefix : "  ", title, sk == key ? arrow : "");
+                uint32_t fg = sk == key ? ACCENT_TEXT : FG;
+                if (sort == SORT_SIZE) {
+                    char cut[64], fit[64];
+                    ui_fit(cut, sizeof cut, label, width - 2, 0);
+                    snprintf(fit, sizeof fit, "%*s%.40s  ", base_clamp(width - 2 - ui_cells(cut), 0, width - 2), "", cut);
+                    screen_text(c, top_row, fit, fg, BAR_BG);
+                } else ui_put_fit(c, top_row, label, width, 1, fg, BAR_BG);
+                ui_hit(c, top_row, width, 1, base + sort);
+                c += width;
             }
         }
         if (p->nlist == 0) {
@@ -2511,17 +2465,13 @@ static void draw_output(int output, int is_input, void *arg)
             struct pane *p = &tabs[cur_tab].pane[drag.pane];
             struct view_layout l;
             pane_layout(p, drag.pane, &l);
-            int ox = l.col * cell_w, oy = top_px + l.row * cell_h;
-            int x0 = ox + drag.ax - l.sx_cells * cell_w, y0 = oy + drag.ay - l.sy_cells * cell_h;
-            int x1 = drag.x, y1 = drag.y;
-            int rx = x0 < x1 ? x0 : x1, ry = y0 < y1 ? y0 : y1;
-            int rw = abs(x1 - x0) + 1, rh = abs(y1 - y0) + 1;
-            int min_x = ox, max_x = ox + l.cols * cell_w, min_y = oy, max_y = oy + l.nrows * cell_h;
-            if (rx < min_x) { rw -= min_x - rx; rx = min_x; }
-            if (ry < min_y) { rh -= min_y - ry; ry = min_y; }
-            if (rx + rw > max_x) rw = max_x - rx;
-            if (ry + rh > max_y) rh = max_y - ry;
-            frame_px(rx, ry, rw, rh, BORDER);
+            struct ui_rect band = band_box(pane_document(&l, p->top));
+            int left = l.col * cell_w, top = top_px + l.row * cell_h;
+            int right = base_clamp(band.col + band.cols, left, left + l.cols * cell_w);
+            int bottom = base_clamp(band.row + band.rows, top, top + l.nrows * cell_h);
+            if (band.col < left) band.col = left;
+            if (band.row < top) band.row = top;
+            frame_px(band.col, band.row, right - band.col, bottom - band.row, BORDER);
         } else if (drag.mode == DRAG_ITEMS) {
             char tag[64];
             snprintf(tag, sizeof tag, " %s ", drag.mods & KEYS_CTRL ? _("+ copy") : _("-> move"));
@@ -2562,32 +2512,19 @@ static const char *prompt(const char *question, const char *initial, int select_
 {
     static char text[PATH_MAX];
     base_copy_z(text, sizeof text, initial);
-    int r = ui_prompt_line(&(struct ui_prompt){
-        .title = question, .line_flags = UI_LINE_SLASH_WORD, .select_all = select_all,
+    int r = ui_prompt_ask(&(struct ui_prompt){
+        .select_all = select_all, .quit_flag = &close_asked,
         .modal = { .wait = modal_wait_key, .underlay = modal_underlay },
-    }, text, sizeof text);
+    }, question, text, sizeof text, UI_LINE_SLASH_WORD);
     last_frame.valid = 0;
-    if (r == UI_FORM_QUIT) close_asked = 1;
     return r == 1 ? text : NULL;
-}
-
-static int yes(const char *question)
-{
-    const char *btns[2] = { _("Y: yes"), _("N: no") };
-    static const int keys[2] = { 'y', 'n' };
-    int r = ui_ask_buttons_run(&(struct ui_buttons){
-        .title = _("Confirm"), .text = question, .buttons = btns, .n = 2, .def = 1, .cancel = 1, .keys = keys,
-        .modal = { .wait = modal_wait_key, .underlay = modal_underlay },
-    });
-    last_frame.valid = 0;
-    if (r == UI_FORM_QUIT) { close_asked = 1; return 0; }
-    return r == 0;
 }
 
 /* The chooser: the containers that can open type (or all of them), via ui_pick_run. */
 struct choose_ctx {
     const struct base_open_choice *choice;
-    int rules, always, picked, expand, jump;
+    int rules, row;
+    enum { CHOOSE_DEFAULT, CHOOSE_JUMP, CHOOSE_ALWAYS } action;
 };
 
 static const char *choose_label(int i, char *buf, size_t size, void *arg)
@@ -2606,15 +2543,13 @@ static int choose_on_key(int key, int mods, int sel_item, void *arg)
     struct choose_ctx *c = arg;
     int total = (int)c->choice->count + !c->choice->all;
     if (key >= '1' && key <= '9' && key - '1' < total) {
-        c->jump = key - '1';
-        return -1;
+        c->row = key - '1';
+        c->action = CHOOSE_JUMP;
+    } else if (c->rules && (key == 'a' || key == 'A') && sel_item >= 0) {
+        c->row = sel_item;
+        c->action = CHOOSE_ALWAYS;
     }
-    if (c->rules && (key == 'a' || key == 'A') && sel_item >= 0) {
-        if ((size_t)sel_item == c->choice->count) c->expand = 1;
-        else { c->picked = sel_item; c->always = 1; }
-        return -1;
-    }
-    return 0;
+    return c->action == CHOOSE_DEFAULT ? 0 : -1;
 }
 
 /* locachy-seat --window PROGRAM TARGET, run by itself (no shell), as the
@@ -2628,12 +2563,12 @@ static int seat_window(const char *program, const char *target, char *why, size_
     int rc = base_run_capture(argv, NULL, 0, text, sizeof text, 5000);
     if (rc == 0) return 0;
     if (rc < 0) {
-        snprintf(why, size, "%s", errno == ETIMEDOUT ? _("no answer from locachy-seat") : strerror(errno));
+        base_copy_z(why, size, errno == ETIMEDOUT ? _("no answer from locachy-seat") : strerror(errno));
         return -1;
     }
     text[strcspn(text, "\n")] = '\0';
     const char *said = strncmp(text, "locachy-seat: ", 14) == 0 ? text + 14 : text;
-    snprintf(why, size, "%s", said[0] ? said : _("locachy-seat failed"));
+    base_copy_z(why, size, said[0] ? said : _("locachy-seat failed"));
     return -1;
 }
 
@@ -2649,7 +2584,7 @@ static void open_file(const char *path, int pick, const char *with)
     /* A folder is gone into here; what else opens folders only by Open with... */
     if (!pick && !with && strcmp(type, "inode/directory") == 0) { go(path, NULL); return; }
     if (with) {
-        snprintf(name, sizeof name, "%s", with);
+        base_copy_z(name, sizeof name, with);
     } else {
         struct base_open_choice choice;
         if (base_open_choose(type, 24, 0, &choice) < 0) {
@@ -2658,7 +2593,7 @@ static void open_file(const char *path, int pick, const char *with)
         }
         int chosen = 0;
         if (!pick && !choice.ask && choice.preferred) {
-            snprintf(name, sizeof name, "%s", choice.preferred);
+            base_copy_z(name, sizeof name, choice.preferred);
             chosen = 1;
         } else {
             struct choose_ctx ctx = { .choice = &choice, .rules = strcmp(type, "inode/directory") != 0 };
@@ -2671,8 +2606,7 @@ static void open_file(const char *path, int pick, const char *with)
                 int current = -1, count = (int)choice.count;
                 for (int i = 0; choice.rule == OPEN_RULE_CONTAINER && choice.preferred && i < count; i++)
                     if (strcmp(choice.items[i].name, choice.preferred) == 0) current = i;
-                ctx.picked = ctx.jump = -1;
-                ctx.always = ctx.expand = 0;
+                ctx.action = CHOOSE_DEFAULT;
                 int picked = -1;
                 int r = ui_pick_run(&(struct ui_pick){
                     .bar_title = "files", .title = title,
@@ -2683,19 +2617,19 @@ static void open_file(const char *path, int pick, const char *with)
                     .modal = { .wait = modal_wait_key },
                 }, &picked);
                 last_frame.valid = 0;
-                if (ctx.jump >= 0) { initial = ctx.jump; continue; }
-                if (ctx.expand || (r == 1 && picked == count)) {
+                if (ctx.action == CHOOSE_JUMP) { initial = ctx.row; continue; }
+                if (r == UI_FORM_QUIT) close_asked = 1;
+                int idx = ctx.action == CHOOSE_ALWAYS ? ctx.row : r == 1 ? picked : -1;
+                if (idx == count) {
                     base_open_choice_clear(&choice);
                     if (base_open_choose(type, 24, 1, &choice) < 0) { report(0, _("Not opened.")); break; }
                     initial = -1;
                     continue;
                 }
-                if (r == UI_FORM_QUIT) close_asked = 1;
-                int idx = ctx.picked >= 0 ? ctx.picked : r == 1 ? picked : -1;
                 if (idx < 0 || idx >= count) { report(0, _("Not opened.")); break; }
                 const char *target = choice.items[idx].name;
-                if (ctx.always) open_set_rule(type, target);
-                snprintf(name, sizeof name, "%s", target);
+                if (ctx.action == CHOOSE_ALWAYS) open_set_rule(type, target);
+                base_copy_z(name, sizeof name, target);
                 chosen = 1;
                 break;
             }
@@ -2722,10 +2656,9 @@ static void open_file(const char *path, int pick, const char *with)
             return;
         }
         say("home: open %s (%s) with %s", path, type, name);
-        last_frame.valid = 0;
-        base_open(argv, why, sizeof why);
+        int ran = run_program(argv, why, sizeof why);
         say("home: %s", why);
-        if (program_ran(why)) report(0, _("Opened with %s."), program);
+        if (ran) report(0, _("Opened with %s."), program);
         else report(1, _("%s could not be started (%s)."), program, why);
         return;
     }
@@ -2746,7 +2679,7 @@ static void open_file(const char *path, int pick, const char *with)
             char question[256];
             snprintf(question, sizeof question,
                      _("Full-system Tor is off: start %s with its own Tor without the host firewall?"), name);
-            if (!yes(question)) { report(0, "%s", _("Start cancelled.")); return; }
+            if (confirm(CONFIRM, question) != 0) { report(0, "%s", _("Start cancelled.")); return; }
         }
         say("home: open %s (%s) in %s", path, type, name);
         last_frame.valid = 0;
@@ -2785,8 +2718,9 @@ static int read_request(int dir, const char *name, int program, char *with, size
     data[n] = '\0';
     char *nl = strchr(data, '\n'), *end = nl ? strchr(nl + 1, '\n') : NULL;
     if (!nl || !end || end[1] || (size_t)(nl - data) >= wsize || (size_t)(end - nl - 1) >= tsize) return 0;
-    snprintf(with, wsize, "%.*s", (int)(nl - data), data);
-    snprintf(target, tsize, "%.*s", (int)(end - nl - 1), nl + 1);
+    *nl = *end = '\0';
+    base_copy_z(with, wsize, data);
+    base_copy_z(target, tsize, nl + 1);
     int is_prog = !target[0] && strncmp(with, OPEN_PROGRAM, strlen(OPEN_PROGRAM)) == 0 && with[strlen(OPEN_PROGRAM)];
     return is_prog == program;
 }
@@ -2829,7 +2763,7 @@ int files_program_request(char *name, size_t size, int take)
 {
     char with[OPEN_NAME + 16] = "", target[PATH_MAX + 1] = "";
     if (wl_backend_requested() > 0 || !next_request(1, take, with, sizeof with, target, sizeof target)) return 0;
-    snprintf(name, size, "%s", with + strlen(OPEN_PROGRAM));
+    base_copy_z(name, size, with + strlen(OPEN_PROGRAM));
     return 1;
 }
 
@@ -2841,8 +2775,7 @@ static int take_request(void)
     char *slash = path[0] == '/' ? strrchr(path, '/') : NULL;
     if (slash && slash != path) {
         char dir[PATH_MAX];
-        snprintf(dir, sizeof dir, "%.*s", (int)(slash - path), path);
-        go(dir, slash + 1);
+        if (base_path_parent(path, dir, sizeof dir) == 0) go(dir, slash + 1);
     }
     if (strcmp(with, "ask") == 0) open_file(path, 1, NULL);
     else open_file(path, 0, with[0] ? with : NULL);
@@ -2856,7 +2789,7 @@ int files_request(void)
 }
 
 enum { SORT_DESC_TOGGLE = SORT_OWNER + 1, SORT_MINGLE_TOGGLE, SORT_CASE_TOGGLE };
-static const struct { int id, alias; const char *name; } sort_options[] = {
+static const struct sort_option { int id, alias; const char *name; } sort_options[] = {
     { SORT_NAME, 0, N_("By Name (Ctrl+Alt+1)") },
     { SORT_MTIME, SORT_DELETED, N_("By Modification Time (Ctrl+Alt+2)") },
     { SORT_SIZE, 0, N_("By Size (Ctrl+Alt+3)") },
@@ -2871,14 +2804,14 @@ static const struct { int id, alias; const char *name; } sort_options[] = {
 static void apply_sort_choice(int id)
 {
     char keep[256];
-    snprintf(keep, sizeof keep, "%s", selected_name(P));
+    base_copy_z(keep, sizeof keep, selected_name(P));
     if (id == SORT_MINGLE_TOGGLE) mingle_dirs = !mingle_dirs;
     else if (id == SORT_CASE_TOGGLE) sort_case = !sort_case;
     else if (id == SORT_DESC_TOGGLE || P->sort == id) P->desc = !P->desc;
     else { P->sort = id; P->desc = 0; }
     sort_pane(P, keep);
     P->follow_sel = 1;
-    save_prefs();
+    file_prefs(P, 1);
 }
 
 /* Keep the raw menu's keys (Left is ignored) and its visible index, used
@@ -2901,22 +2834,25 @@ static int files_menu(int col, int row, const struct files_menu_row *rows, size_
     return rows[map[choice]].id;
 }
 
-static void columns_menu(int col, int row)
+static void layout_menu(int col, int row, int columns)
 {
-    static const struct { int id; const char *name; } cols[] = {
-        { COL_SIZE, N_("Size / folder item count") }, { COL_MTIME, N_("Modified time") },
-        { COL_EXT, N_("Extension") }, { COL_PERM, N_("Permissions (rwx)") },
-        { COL_OWNER, N_("Owner (user:group)") }, { COL_TYPE, N_("Type / Location") },
-    };
-    enum { N = sizeof cols / sizeof *cols };
-    struct files_menu_row menu[N];
-    char labels[N][96];
-    for (int i = 0; i < N; i++) {
-        snprintf(labels[i], sizeof labels[i], "[%c] %s", (cols_mask & cols[i].id) ? 'x' : ' ', _(cols[i].name));
-        menu[i] = (struct files_menu_row){ cols[i].id, labels[i] };
+    size_t n = columns ? DETAIL_COLS : sizeof sort_options / sizeof *sort_options;
+    struct files_menu_row menu[n];
+    char labels[n][96];
+    int sk = sort_key(P);
+    for (size_t i = 0; i < n; i++) {
+        int id = columns ? detail_columns[i].bit : sort_options[i].id, alias = columns ? 0 : sort_options[i].alias;
+        char mark = columns ? ((cols_mask & id) ? 'x' : ' ') :
+                    id == SORT_DESC_TOGGLE ? (P->desc ? 'x' : ' ') :
+                    id == SORT_MINGLE_TOGGLE ? (mingle_dirs ? 'x' : ' ') :
+                    id == SORT_CASE_TOGGLE ? (sort_case ? 'x' : ' ') :
+                    (sk == id || (alias && sk == alias)) ? (P->desc ? 'v' : '^') : ' ';
+        snprintf(labels[i], sizeof labels[i], "[%c] %s", mark, _(columns ? detail_columns[i].menu : sort_options[i].name));
+        menu[i] = (struct files_menu_row){ id, labels[i] };
     }
-    int id = files_menu(col, row, menu, N, NULL);
-    if (id > 0) { cols_mask ^= id; save_prefs(); }
+    int id = files_menu(col, row, menu, n, NULL);
+    if (!columns && id >= 0) apply_sort_choice(id);
+    if (columns && id > 0) { cols_mask ^= id; file_prefs(P, 1); }
 }
 
 /* Ark's Extract and Compress menus (Dolphin's, from Ark's plugins): done by
@@ -2936,7 +2872,7 @@ static void compress_name(const int *idx, int n, const char *suffix, char *out, 
     archive_name_for(names, n, _("Archive"), base, sizeof base);
     snprintf(want, sizeof want, "%s%s", base, suffix);
     as_user(1);
-    if (archive_suggest_name(P->cwd, want, out, size) < 0) snprintf(out, size, "%s", want);
+    if (archive_suggest_name(P->cwd, want, out, size) < 0) base_copy_z(out, size, want);
     as_user(0);
 }
 
@@ -2945,7 +2881,7 @@ static const struct archive_option {
     int here;
     const char *args[3]; /* suffix: insert the destination after --add-to */
 } archive_options[] = {
-    [CMD_EXTRACT_HERE - CMD_EXTRACT_HERE] = { N_("Extract here"), NULL, 1, { "--batch", "--autodestination", "--autosubfolder" } },
+    { N_("Extract here"), NULL, 1, { "--batch", "--autodestination", "--autosubfolder" } },
     [CMD_EXTRACT_TRASH - CMD_EXTRACT_HERE] = { N_("Extract and trash archive"), NULL, 1, { "--batch", "--autodestination", "--autosubfolder" } },
     [CMD_EXTRACT_TO - CMD_EXTRACT_HERE] = { N_("Extract to..."), NULL, 0, { "--batch", "--dialog" } },
     [CMD_COMPRESS_TGZ - CMD_EXTRACT_HERE] = { NULL, ".tar.gz", 1, { "--add-to", "--changetofirstpath" } },
@@ -2970,7 +2906,7 @@ static int archive_window_entry(void *arg)
  * Trash when all came out (Dolphin's plugin does it in Ark). */
 static void archive_action(int code)
 {
-    int idx[MAX_CLIP], n = targets(P, idx, MAX_CLIP), k = 0, status;
+    int idx[MAX_CLIP], n = targets(P, idx, -1), k = 0, status;
     char *argv[MAX_CLIP + 8], name[NAME_MAX + 16] = "", made[PATH_MAX];
     if (n == 0 || pick_type || is_trash(P) || is_search(P)) return;
     const struct archive_option *opt = &archive_options[code - CMD_EXTRACT_HERE];
@@ -3007,6 +2943,13 @@ static void archive_action(int code)
     else if (status == 2) report(1, "%s", _("Cancelled."));
     /* TRANSLATORS: %d is the program's exit status. */
     else report(1, _("archive did not finish (status %d)."), status);
+}
+
+static int selected_drive(char *path, size_t size)
+{
+    char drives[PATH_MAX];
+    return P->nlist > 0 && P->list[P->sel].dir && base_path_join(drives, sizeof drives, home, "Drives") == 0 &&
+           strcmp(P->cwd, drives) == 0 && item_path(P, P->sel, path, size) == 0;
 }
 
 /* The menu of the item or folder, returning a domain command ID. */
@@ -3049,15 +2992,14 @@ static int file_menu(int col, int row, int on_file)
                 (!pick_type && nundo ? UNDO : 0) | (!on_file && !trash && !search ? REFRESH : 0) |
                 (P->view == VIEW_DETAILS ? DETAILS : 0) | (dir && pick_type && strcmp(pick_type, "inode/directory") == 0 ? CHOOSE_FOLDER : 0);
     if (mode == ITEM) {
-        char path[PATH_MAX], drives[PATH_MAX];
+        char path[PATH_MAX];
         if (!dir && strncmp(item_type(P, P->sel), "image/", 6) == 0) facts |= IMAGE;
-        if (dir && base_path_join(drives, sizeof drives, home, "Drives") == 0 && strcmp(P->cwd, drives) == 0 &&
-            base_path_join(path, sizeof path, P->cwd, P->list[P->sel].name) == 0) {
+        if (selected_drive(path, sizeof path)) {
             facts |= EJECT;
             unmount = cloud_at(path) != NULL;
         }
         if (!search && access(ARCHIVE_PROGRAM, X_OK) == 0) {
-            int idx[MAX_CLIP], nt = targets(P, idx, MAX_CLIP), archives = 0;
+            int idx[MAX_CLIP], nt = targets(P, idx, -1), archives = 0;
             for (int k = 0; k < nt; k++) {
                 if (P->list[idx[k]].dir) continue;
                 char names[16][OPEN_NAME];
@@ -3086,7 +3028,7 @@ static int file_menu(int col, int row, int on_file)
         enum { AN = sizeof archive_options / sizeof *archive_options };
         struct files_menu_row amenu[AN];
         char labels[AN][NAME_MAX + 48], name[NAME_MAX + 16];
-        int idx[MAX_CLIP], nt = targets(P, idx, MAX_CLIP), extract = id == CMD_EXTRACT_MENU;
+        int idx[MAX_CLIP], nt = targets(P, idx, -1), extract = id == CMD_EXTRACT_MENU;
         struct stat st;
         as_user(1);
         int ok = stat(P->cwd, &st) == 0;
@@ -3114,7 +3056,7 @@ static int file_menu(int col, int row, int on_file)
 static void zoom_pane(struct pane *p, int step)
 {
     int v = p->view;
-    p->zoom[v] = step == 0 ? zoom_default[v] : base_clamp(p->zoom[v] + step, 0, zoom_max[v]);
+    p->zoom[v] = step == 0 ? zoom_default[v] : base_clamp(p->zoom[v] + step, 0, view_geometry[v].zoom_max);
     p->follow_sel = 1;
     static const int px[] = { 16, 22, 32, 48, 64, 96, 128 };
     if (v == VIEW_ICONS) report(0, _("Icons: %d px."), px[p->zoom[v]]);
@@ -3128,24 +3070,39 @@ static void drag_stop(void)
     memset(&drag, 0, sizeof drag);
 }
 
+static void drag_cancel(void)
+{
+    if (drag.mode == DRAG_BAND) {
+        struct pane *p = &tabs[cur_tab].pane[drag.pane];
+        for (int i = 0; i < drag.nbase; i++) p->list[i].marked = drag.base[i];
+        mark_touch(p, 0);
+        p->sel = drag.base_sel;
+    }
+    drag_stop();
+}
+
 /* The marks of drag.pane's items updated from the rubberband rectangle in
  * document pixels: Shift adds to the marks at the press, Ctrl toggles them,
  * a plain drag marks what the rectangle touches. */
-static void band_mark(void)
+static int band_mark(int scroll)
 {
     struct pane *p = &tabs[cur_tab].pane[drag.pane];
     struct view_layout l;
     pane_layout(p, drag.pane, &l);
-    int ox = l.col * cell_w, oy = top_px + l.row * cell_h;
-    int bx = drag.x - ox + l.sx_cells * cell_w, by = drag.y - oy + l.sy_cells * cell_h;
-    int x0 = drag.ax < bx ? drag.ax : bx, x1 = drag.ax > bx ? drag.ax : bx;
-    int y0 = drag.ay < by ? drag.ay : by, y1 = drag.ay > by ? drag.ay : by;
+    if (scroll) {
+        int cursor = l.horiz ? drag.col - l.col : drag.row - l.row;
+        int edge = l.horiz ? l.cols : l.nrows, prev = p->top;
+        scroll_pane_units(p, drag.pane, cursor <= 1 ? -1 : cursor >= edge - 2 ? 1 : 0);
+        if (p->top == prev) return 0;
+    }
+    struct ui_rect doc = pane_document(&l, p->top), band = band_box(doc);
+    int ox = doc.col * cell_w, oy = top_px + doc.row * cell_h;
     int first = -1, last = -1;
     for (int i = 0; i < p->nlist; i++) {
-        int tx, ty, cx, cy, cw, ch;
-        item_box(p, &l, i, &tx, &ty, &cx, &cy, &cw, &ch, NULL, 0);
-        int ix0 = cx * cell_w, iy0 = cy * cell_h, iw = cw * cell_w, ih = ch * cell_h;
-        int hit = ix0 <= x1 && ix0 + iw > x0 && iy0 <= y1 && iy0 + ih > y0;
+        struct ui_rect item = item_box(p, &l, i, NULL);
+        int x = ox + item.col * cell_w, y = oy + item.row * cell_h;
+        int hit = x < band.col + band.cols && x + item.cols * cell_w > band.col &&
+                  y < band.row + band.rows && y + item.rows * cell_h > band.row;
         int was = i < drag.nbase ? drag.base[i] : 0;
         p->list[i].marked = (drag.mods & KEYS_CTRL) ? (hit ? !was : was) :
                             (drag.mods & KEYS_SHIFT) ? (was || hit) : hit;
@@ -3154,25 +3111,10 @@ static void band_mark(void)
     }
     mark_touch(p, 0);
     if (last >= 0) {
-        int fwd = l.horiz ? (bx > drag.ax || (bx == drag.ax && by >= drag.ay)) : (by >= drag.ay);
+        int dx = drag.x - ox - drag.ax, dy = drag.y - oy - drag.ay;
+        int fwd = l.horiz && dx ? dx > 0 : dy >= 0;
         p->sel = fwd ? last : first;
     }
-}
-
-/* One auto-scroll step while the rubberband is held at or past the viewport's
- * scroll edge (left/right in Compact, top/bottom in Icons and Details). */
-static int band_autoscroll(void)
-{
-    struct pane *p = &tabs[cur_tab].pane[drag.pane];
-    struct view_layout l;
-    pane_layout(p, drag.pane, &l);
-    int delta = l.horiz
-        ? (drag.col <= l.col + 1 ? -1 : drag.col >= l.col + l.cols - 2 ? 1 : 0)
-        : (drag.row <= l.row + 1 ? -1 : drag.row >= l.row + l.nrows - 2 ? 1 : 0);
-    int prev = p->top;
-    scroll_pane_units(p, drag.pane, delta);
-    if (p->top == prev) return 0;
-    band_mark();
     return 1;
 }
 
@@ -3195,10 +3137,7 @@ static void docs_drag_ended(int finished, void *data)
 
 static void pointer_xy(const struct pointer_event *e, int *x, int *y)
 {
-    cell_w = cell_h = top_px = 0;
-    screen_cells(&cell_w, &cell_h, &top_px);
-    if (cell_w <= 0) cell_w = 8;
-    if (cell_h <= 0) cell_h = 16;
+    measure_cells();
     /* Extended pointer pixels are desktop logical coordinates; drawing and
      * rubberband anchors use the selected output's native pixels. */
     int cell_only = !e->x && !e->y && (e->col != 0 || e->row > 0);
@@ -3216,19 +3155,15 @@ static void mark_range(struct pane *p, int a, int b, int mark)
 }
 
 /* A pointer command, -1 to redraw only, or 0 for nothing. */
+static const struct ui_command_set files_commands;
+
 static int pointer_command(void)
 {
     const struct pointer_event *e = pointer_last();
     if (!e) return 0;
     if (e->cancelled) {
         if (e->button != BTN_LEFT || drag.mode == DRAG_NONE) return 0;
-        if (drag.mode == DRAG_BAND) {
-            struct pane *p = &tabs[cur_tab].pane[drag.pane];
-            for (int i = 0; i < drag.nbase; i++) p->list[i].marked = drag.base[i];
-            mark_touch(p, 0);
-            p->sel = drag.base_sel;
-        }
-        drag_stop();
+        drag_cancel();
         return -1;
     }
     int mods = keys_modifiers(), px, py;
@@ -3240,7 +3175,6 @@ static int pointer_command(void)
             select_output(e->output);
             scroll_pane_units(&tabs[cur_tab].pane[0], 0, 0);
             if (tabs[cur_tab].split) scroll_pane_units(&tabs[cur_tab].pane[1], 1, 0);
-            output_switched = 1;
         }
     }
     struct ui_pointer ptr;
@@ -3263,10 +3197,7 @@ static int pointer_command(void)
             pull.on = 0;
             if (e->scroll_phase == SCROLL_END && was) {
                 tabs[cur_tab].active = pull.pane;
-                P = &tabs[cur_tab].pane[tabs[cur_tab].active];
-                cloud_discover();
-                if (cloud_at(P->cwd)) cloud_begin(P, CLOUD_REFRESH);
-                else reload_all();
+                reload_all_mode(1);
             } else if (was) report(0, "%s", _("Refresh cancelled."));
             return -1;
         }
@@ -3296,11 +3227,11 @@ static int pointer_command(void)
             pane_cols(0, &c0, &w0);
             which = e->col > c0 + w0;
         }
-        if (!e->wheel && tabs[cur_tab].pane[which].view != VIEW_COMPACT) return 0;
+        const struct view_geometry *g = &view_geometry[tabs[cur_tab].pane[which].view];
+        if (!e->wheel && !g->horizontal) return 0;
         tabs[cur_tab].active = which;
-        P = &tabs[cur_tab].pane[tabs[cur_tab].active];
         if ((mods & KEYS_CTRL) && e->wheel) { zoom_pane(P, e->wheel > 0 ? 1 : -1); return -1; }
-        int delta = P->view == VIEW_COMPACT && e->hwheel ? e->hwheel : -(P->view == VIEW_DETAILS ? 3 : 1) * e->wheel;
+        int delta = g->horizontal && e->hwheel ? e->hwheel : -g->wheel_step * e->wheel;
         scroll_pane_units(P, which, delta);
         return -1;
     }
@@ -3321,8 +3252,7 @@ static int pointer_command(void)
                 if (!(wl_data_drag_active && wl_data_drag_active())) {
                     if (docs_drag.fd >= 0) docs_drag_ended(0, NULL);
                     struct pane *fp = &tabs[cur_tab].pane[drag.pane];
-                    int idx[MAX_CLIP], n = (drag.item < 0 || drag.item >= fp->nlist || fp->list[drag.item].marked)
-                                           ? targets(fp, idx, MAX_CLIP) : (idx[0] = drag.item, 1);
+                    int idx[MAX_CLIP], n = targets(fp, idx, drag.item);
                     char home_dir[PATH_MAX], shared[256];
                     open_user_dirs(home_dir, sizeof home_dir, shared, sizeof shared);
                     char (*real)[PATH_MAX] = n > 0 ? calloc((size_t)n, PATH_MAX) : NULL;
@@ -3342,8 +3272,8 @@ static int pointer_command(void)
                         refused = !ok;
                     }
                     char why[512] = "";
-                    if (refused) snprintf(why, sizeof why, "%s", _("Only files in the home folder can be dragged to other programs."));
-                    else if (nprivate > 0 && !wl_data_drag_start_key) { snprintf(why, sizeof why, "%s", _("The drag to other programs could not start.")); refused = 1; }
+                    if (refused) base_copy_z(why, sizeof why, _("Only files in the home folder can be dragged to other programs."));
+                    else if (nprivate > 0 && !wl_data_drag_start_key) { base_copy_z(why, sizeof why, _("The drag to other programs could not start.")); refused = 1; }
                     else if (nprivate > 0) {
                         /* Private home files go through the host document service (tools/DOCUMENTS.md). */
                         struct base_deadline connect_by = { CLOCK_MONOTONIC, base_monotonic_ms() + 5000 };
@@ -3395,7 +3325,7 @@ static int pointer_command(void)
                                     }
                                     char *line = ok ? reply + 3 : NULL, *next = line ? strchr(line, '\n') : NULL;
                                     if (ok && next) *next++ = '\0';
-                                    if (ok && first) snprintf(docs_drag.session, sizeof docs_drag.session, "%s", line);
+                                    if (ok && first) base_copy_z(docs_drag.session, sizeof docs_drag.session, line);
                                     ok = ok && line[0] && strcmp(line, docs_drag.session) == 0;
                                     for (int k = 0; ok && k < nfds; k++) {
                                         line = next;
@@ -3433,7 +3363,7 @@ static int pointer_command(void)
                         joined += plen + 1;
                     }
                     if (!refused && (!uris || !paths)) {
-                        snprintf(why, sizeof why, "%s", _("The drag to other programs could not start."));
+                        base_copy_z(why, sizeof why, _("The drag to other programs could not start."));
                         refused = 1;
                     }
                     if (!refused && nprivate > 0) {
@@ -3446,7 +3376,7 @@ static int pointer_command(void)
                         refused = wl_data_drag_start(uris, len, wl_data_press_serial()) < 0;
                     }
                     if (refused) {
-                        if (!why[0]) snprintf(why, sizeof why, "%s", _("The drag to other programs could not start."));
+                        if (!why[0]) base_copy_z(why, sizeof why, _("The drag to other programs could not start."));
                         if (docs_drag.fd >= 0) docs_drag_ended(0, NULL);
                         report(1, "%s", why);
                     }
@@ -3461,8 +3391,8 @@ static int pointer_command(void)
                 return -1;
             }
         }
-        if (drag.mode == DRAG_BAND) { band_mark(); band_autoscroll(); return -1; }
-        return drag.mode == DRAG_ITEMS ? -1 : 0;
+        if (drag.mode == DRAG_BAND) { band_mark(0); band_mark(1); }
+        return -1;
     }
     if (pk == UI_POINTER_RELEASE) {
         if (e->button != BTN_LEFT || drag.mode == DRAG_NONE) return 0;
@@ -3471,23 +3401,21 @@ static int pointer_command(void)
         drag_stop();
         if (mode == DRAG_PENDING && clear) { mark_range(fp, 0, fp->nlist - 1, 0); return -1; }
         if (mode != DRAG_ITEMS || pick_type) return -1;
-        int idx[MAX_CLIP], n = (item < 0 || item >= fp->nlist || fp->list[item].marked)
-                               ? targets(fp, idx, MAX_CLIP) : (idx[0] = item, 1);
+        int idx[MAX_CLIP], n = targets(fp, idx, item);
         int copy = (mods & KEYS_CTRL) != 0;
-        if (hit >= HIT_PLACE && hit - HIT_PLACE < nplaces) {
-            drop(fp, idx, n, places[hit - HIT_PLACE], copy);
-        } else if (hit >= HIT_AREA && hit < HIT_AREA + 2 && hit - HIT_AREA != from_pane) {
-            drop(fp, idx, n, tabs[cur_tab].pane[hit - HIT_AREA].cwd, copy);
-        } else if (hit >= HIT_FILE && hit < HIT_AREA) {
+        char dir[PATH_MAX];
+        const char *destination = NULL;
+        if (hit >= HIT_PLACE && hit - HIT_PLACE < nplaces) destination = places[hit - HIT_PLACE];
+        else if (hit >= HIT_AREA && hit < HIT_AREA + 2 && hit - HIT_AREA != from_pane)
+            destination = tabs[cur_tab].pane[hit - HIT_AREA].cwd;
+        else if (hit >= HIT_FILE && hit < HIT_AREA) {
             int tp = (hit - HIT_FILE) / HIT_PANE, ti = (hit - HIT_FILE) % HIT_PANE;
             struct pane *to = &tabs[cur_tab].pane[tp];
-            char dir[PATH_MAX];
             if (ti < to->nlist && to->list[ti].dir && !is_trash(to) && (tp != from_pane || ti != item)) {
-                if (item_path(to, ti, dir, sizeof dir) == 0) drop(fp, idx, n, dir, copy);
-            } else if (tp != from_pane) {
-                drop(fp, idx, n, to->cwd, copy);
-            }
+                if (item_path(to, ti, dir, sizeof dir) == 0) destination = dir;
+            } else if (tp != from_pane) destination = to->cwd;
         }
+        if (destination) drop(fp, idx, n, destination, copy);
         return -1;
     }
     if (!e->pressed) return 0;
@@ -3502,12 +3430,12 @@ static int pointer_command(void)
     if (e->button != BTN_LEFT && e->button != BTN_RIGHT) return 0;
     if (id >= HIT_COMMAND) return e->button == BTN_LEFT ? id - HIT_COMMAND : 0;
     if (id >= HIT_VIEW && id - HIT_VIEW < VIEWS) {
-        if (e->button == BTN_LEFT) { P->view = id - HIT_VIEW; P->follow_sel = 1; save_prefs(); }
+        if (e->button == BTN_LEFT) ui_command_invoke(&files_commands, CMD_VIEW_ICONS + id - HIT_VIEW);
         return -1;
     }
     if (id >= HIT_SORT && id < HIT_TAB) {
-        tabs[cur_tab].active = (id - HIT_SORT) / 16; side = 0; P = &tabs[cur_tab].pane[tabs[cur_tab].active];
-        if (e->button == BTN_RIGHT) { draw(); columns_menu(e->col + 1, e->row + 1); }
+        side = 0; tabs[cur_tab].active = (id - HIT_SORT) / 16;
+        if (e->button == BTN_RIGHT) { draw(); layout_menu(e->col + 1, e->row + 1, 1); }
         else apply_sort_choice((id - HIT_SORT) % 16);
         return -1;
     }
@@ -3525,24 +3453,25 @@ static int pointer_command(void)
     }
     if (id >= HIT_PLACE && id - HIT_PLACE < nplaces) {
         side_sel = id - HIT_PLACE; side = 1;
-        if (e->button == BTN_LEFT) {
-            if (strcmp(places[side_sel], TRASH_URL) != 0 && !cloud_at(places[side_sel])) {
-                as_user(1); mkdir(places[side_sel], 0755); as_user(0);
-            }
-            go(places[side_sel], NULL);
-            side = 0;
-        }
+        if (e->button == BTN_LEFT) open_place();
         return -1;
     }
-    if (id >= HIT_FILE && id < HIT_AREA) {
-        int which = (id - HIT_FILE) / HIT_PANE, i = (id - HIT_FILE) % HIT_PANE;
-        tabs[cur_tab].active = which; side = 0; P = &tabs[cur_tab].pane[tabs[cur_tab].active];
-        if (i >= P->nlist) return 0;
-        if (e->button == BTN_RIGHT) {
+    int file_hit = id >= HIT_FILE && id < HIT_AREA;
+    if (!file_hit && (id < HIT_AREA || id >= HIT_AREA + 2)) return 0;
+    int which = file_hit ? (id - HIT_FILE) / HIT_PANE : id - HIT_AREA;
+    side = 0;
+    tabs[cur_tab].active = which;
+    int i = (id - HIT_FILE) % HIT_PANE;
+    if (file_hit && i >= P->nlist) return 0;
+    if (e->button == BTN_RIGHT) {
+        if (file_hit) {
             if (!P->list[i].marked && marked(P)) mark_range(P, 0, P->nlist - 1, 0);
-            P->sel = i; draw();
-            return file_menu(e->col, e->row, 1);
+            P->sel = i;
         }
+        draw();
+        return file_menu(e->col, e->row, file_hit);
+    }
+    if (file_hit) {
         int clear = 0;
         if (mods & KEYS_SHIFT) mark_range(P, P->sel, i, 1);
         else if (mods & KEYS_CTRL) { P->list[i].marked = !P->list[i].marked; mark_touch(P, 0); }
@@ -3555,24 +3484,18 @@ static int pointer_command(void)
                                .ax = e->col, .ay = e->row, .apx = px, .apy = py, .col = e->col, .row = e->row };
         return -1;
     }
-    if (id >= HIT_AREA && id < HIT_AREA + 2) {
-        int which = id - HIT_AREA;
-        tabs[cur_tab].active = which; side = 0; P = &tabs[cur_tab].pane[tabs[cur_tab].active];
-        if (e->button == BTN_RIGHT) { draw(); return file_menu(e->col, e->row, 0); }
-        struct view_layout l;
-        pane_layout(P, which, &l);
-        char *base = P->nlist > 0 ? malloc((size_t)P->nlist) : NULL;
-        if (P->nlist > 0 && !base) return -1;
-        for (int k = 0; k < P->nlist; k++) base[k] = (char)P->list[k].marked;
-        drag = (typeof(drag)){ .mode = DRAG_BAND, .pane = which, .mods = mods,
-                               .ax = px - l.col * cell_w + l.sx_cells * cell_w,
-                               .ay = py - (top_px + l.row * cell_h) + l.sy_cells * cell_h,
-                               .x = px, .y = py, .col = e->col, .row = e->row,
-                               .base = base, .nbase = P->nlist, .base_sel = P->sel };
-        band_mark();
-        return -1;
-    }
-    return 0;
+    struct view_layout l;
+    pane_layout(P, which, &l);
+    struct ui_rect doc = pane_document(&l, P->top);
+    char *base = P->nlist > 0 ? malloc((size_t)P->nlist) : NULL;
+    if (P->nlist > 0 && !base) return -1;
+    for (int k = 0; k < P->nlist; k++) base[k] = (char)P->list[k].marked;
+    drag = (typeof(drag)){ .mode = DRAG_BAND, .pane = which, .mods = mods,
+                           .ax = px - doc.col * cell_w, .ay = py - (top_px + doc.row * cell_h),
+                           .x = px, .y = py, .col = e->col, .row = e->row,
+                           .base = base, .nbase = P->nlist, .base_sel = P->sel };
+    band_mark(0);
+    return -1;
 }
 
 /* F1: the file manager's own keys (ui_help adds every program's). */
@@ -3609,40 +3532,36 @@ static const struct ui_help_line files_help[] = {
 };
 
 static const struct ui_command commands[] = {
-#define BIND(cmd, act) .id = CMD_##cmd, .action = ACT_##act
-#define CHORD(...) .chords = (const struct ui_chord[]){ __VA_ARGS__ }, \
-    .nchords = sizeof((const struct ui_chord[]){ __VA_ARGS__ }) / sizeof(struct ui_chord)
-    { BIND(SORT_MENU, NONE), CHORD({ 's', 0 }, { 's', KEYS_SHIFT }) },
-    { BIND(COLS_MENU, NONE), CHORD({ 'C', 0 }, { 'C', KEYS_SHIFT }) },
-    { BIND(TOGGLE_SIDE, NONE), CHORD({ K_F1 + 8, 0 }, { K_F1 + 8, KEYS_SHIFT }) },
-    { BIND(ZOOM_IN, ZOOM_IN) }, { BIND(ZOOM_OUT, ZOOM_OUT) }, { BIND(ZOOM_RESET, ZOOM_RESET) },
-    { BIND(RELOAD, RELOAD) },
-    { BIND(SPLIT, FIND_NEXT) },
-    { BIND(TERMINAL, NONE), CHORD({ K_F1 + 3, KEYS_SHIFT }) },
-    { BIND(FIND_FILES, FIND_IN_FILES) },
-    { BIND(BOOKMARK, NONE), CHORD({ 'd' & 0x1F, KEYS_CTRL }) },
-    { BIND(COPY_PATHS, NONE), CHORD({ 'c' & 0x1F, KEYS_CTRL | KEYS_ALT }, { 'c' & 0x1F, KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
-    { BIND(NEW_TAB, NEW_TAB) }, { BIND(CLOSE_TAB, CLOSE_TAB) }, { BIND(NEXT_TAB, NEXT_TAB) }, { BIND(PREV_TAB, PREV_TAB) },
-    { BIND(BACK, BACK) }, { BIND(FORWARD, FORWARD) },
-    { BIND(UP, UP), CHORD({ '\b', 0 }, { 127, 0 }, { '\b', KEYS_SHIFT }, { 127, KEYS_SHIFT }) },
-    { BIND(LOCATION, NONE), CHORD({ 'l' & 0x1F, KEYS_CTRL }) },
-    { BIND(FILTER, FIND), CHORD({ '/', 0 }, { '/', KEYS_SHIFT }) },
-    { BIND(HIDDEN, HIDDEN), CHORD({ '.', 0 }, { '.', KEYS_SHIFT }) },
-    { BIND(PROPS, PROPERTIES), CHORD({ 'i', 0 }, { 'i', KEYS_SHIFT }) },
-    { BIND(FOLDER_PROPS, NONE), CHORD({ 'I', 0 }, { 'I', KEYS_SHIFT }) },
-    { BIND(SELECT_ALL, SELECT_ALL) }, { BIND(DESELECT, DESELECT) },
-    { BIND(COPY, COPY) }, { BIND(CUT, CUT) }, { BIND(PASTE, PASTE) }, { BIND(UNDO, UNDO) },
-    { BIND(NEW_FOLDER, NEW_FOLDER) },
-    { BIND(NEW_FILE, NONE), CHORD({ 'n' & 0x1F, KEYS_CTRL | KEYS_ALT }, { 'n' & 0x1F, KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
-    { BIND(SYMLINK, NONE), CHORD({ 'L', 0 }, { 'L', KEYS_SHIFT }) },
-    { BIND(DUPLICATE, NONE), CHORD({ 'u' & 0x1F, KEYS_CTRL }) },
-    { BIND(RESTORE, NONE), CHORD({ 'r', 0 }) },
-    { BIND(RENAME, RENAME) }, { BIND(DELETE_PERM, DELETE_PERMANENT) }, { BIND(DELETE, DELETE) },
-    { BIND(WALLPAPER, NONE), CHORD({ 'w', 0 }) }, { BIND(EJECT, NONE), CHORD({ 'e', 0 }) },
-    { BIND(INVERT, NONE) }, { BIND(EXTRACT_HERE, NONE) }, { BIND(EXTRACT_TRASH, NONE) }, { BIND(EXTRACT_TO, NONE) },
-    { BIND(COMPRESS_TGZ, NONE) }, { BIND(COMPRESS_ZIP, NONE) }, { BIND(COMPRESS_TO, NONE) },
-#undef CHORD
-#undef BIND
+    { .id = CMD_SORT_MENU, .chords = (const struct ui_chord[]){ { 's', 0 }, { 's', KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_COLS_MENU, .chords = (const struct ui_chord[]){ { 'C', 0 }, { 'C', KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_TOGGLE_SIDE, .chords = (const struct ui_chord[]){ { K_F1 + 8, 0 }, { K_F1 + 8, KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_ZOOM_IN, .action = ACT_ZOOM_IN }, { .id = CMD_ZOOM_OUT, .action = ACT_ZOOM_OUT }, { .id = CMD_ZOOM_RESET, .action = ACT_ZOOM_RESET },
+    { .id = CMD_RELOAD, .action = ACT_RELOAD },
+    { .id = CMD_SPLIT, .action = ACT_FIND_NEXT },
+    { .id = CMD_TERMINAL, .chords = (const struct ui_chord[]){ { K_F1 + 3, KEYS_SHIFT } }, .nchords = 1 },
+    { .id = CMD_FIND_FILES, .action = ACT_FIND_IN_FILES },
+    { .id = CMD_BOOKMARK, .chords = (const struct ui_chord[]){ { 'd' & 0x1F, KEYS_CTRL } }, .nchords = 1 },
+    { .id = CMD_COPY_PATHS, .chords = (const struct ui_chord[]){ { 'c' & 0x1F, KEYS_CTRL | KEYS_ALT }, { 'c' & 0x1F, KEYS_CTRL | KEYS_ALT | KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_NEW_TAB, .action = ACT_NEW_TAB }, { .id = CMD_CLOSE_TAB, .action = ACT_CLOSE_TAB }, { .id = CMD_NEXT_TAB, .action = ACT_NEXT_TAB }, { .id = CMD_PREV_TAB, .action = ACT_PREV_TAB },
+    { .id = CMD_BACK, .action = ACT_BACK }, { .id = CMD_FORWARD, .action = ACT_FORWARD },
+    { .id = CMD_UP, .action = ACT_UP, .chords = (const struct ui_chord[]){ { '\b', 0 }, { 127, 0 }, { '\b', KEYS_SHIFT }, { 127, KEYS_SHIFT } }, .nchords = 4 },
+    { .id = CMD_LOCATION, .chords = (const struct ui_chord[]){ { 'l' & 0x1F, KEYS_CTRL } }, .nchords = 1 },
+    { .id = CMD_FILTER, .action = ACT_FIND, .chords = (const struct ui_chord[]){ { '/', 0 }, { '/', KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_HIDDEN, .action = ACT_HIDDEN, .chords = (const struct ui_chord[]){ { '.', 0 }, { '.', KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_PROPS, .action = ACT_PROPERTIES, .chords = (const struct ui_chord[]){ { 'i', 0 }, { 'i', KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_FOLDER_PROPS, .chords = (const struct ui_chord[]){ { 'I', 0 }, { 'I', KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_SELECT_ALL, .action = ACT_SELECT_ALL }, { .id = CMD_DESELECT, .action = ACT_DESELECT },
+    { .id = CMD_COPY, .action = ACT_COPY }, { .id = CMD_CUT, .action = ACT_CUT }, { .id = CMD_PASTE, .action = ACT_PASTE }, { .id = CMD_UNDO, .action = ACT_UNDO },
+    { .id = CMD_NEW_FOLDER, .action = ACT_NEW_FOLDER },
+    { .id = CMD_NEW_FILE, .chords = (const struct ui_chord[]){ { 'n' & 0x1F, KEYS_CTRL | KEYS_ALT }, { 'n' & 0x1F, KEYS_CTRL | KEYS_ALT | KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_SYMLINK, .chords = (const struct ui_chord[]){ { 'L', 0 }, { 'L', KEYS_SHIFT } }, .nchords = 2 },
+    { .id = CMD_DUPLICATE, .chords = (const struct ui_chord[]){ { 'u' & 0x1F, KEYS_CTRL } }, .nchords = 1 },
+    { .id = CMD_RESTORE, .chords = (const struct ui_chord[]){ { 'r', 0 } }, .nchords = 1 },
+    { .id = CMD_RENAME, .action = ACT_RENAME }, { .id = CMD_DELETE_PERM, .action = ACT_DELETE_PERMANENT }, { .id = CMD_DELETE, .action = ACT_DELETE },
+    { .id = CMD_WALLPAPER, .chords = (const struct ui_chord[]){ { 'w', 0 } }, .nchords = 1 }, { .id = CMD_EJECT, .chords = (const struct ui_chord[]){ { 'e', 0 } }, .nchords = 1 },
+    { .id = CMD_INVERT }, { .id = CMD_EXTRACT_HERE }, { .id = CMD_EXTRACT_TRASH }, { .id = CMD_EXTRACT_TO },
+    { .id = CMD_COMPRESS_TGZ }, { .id = CMD_COMPRESS_ZIP }, { .id = CMD_COMPRESS_TO },
+    { .id = CMD_VIEW_ICONS }, { .id = CMD_VIEW_COMPACT }, { .id = CMD_VIEW_DETAILS },
 };
 
 static int run_cmd(int cmd, void *arg);
@@ -3654,47 +3573,31 @@ static const struct ui_command_set files_commands = {
 static int run_cmd(int cmd, void *arg)
 {
     (void)arg;
+    enum { EDITABLE = 1, HAS_SELECTION = 2 };
+    static const unsigned char needs[] = {
+        [CMD_COPY] = HAS_SELECTION, [CMD_CUT] = HAS_SELECTION, [CMD_SYMLINK] = HAS_SELECTION,
+        [CMD_DUPLICATE] = HAS_SELECTION, [CMD_RESTORE] = HAS_SELECTION, [CMD_RENAME] = HAS_SELECTION,
+        [CMD_DELETE_PERM] = HAS_SELECTION, [CMD_DELETE] = HAS_SELECTION, [CMD_WALLPAPER] = HAS_SELECTION,
+        [CMD_TERMINAL] = EDITABLE, [CMD_BOOKMARK] = EDITABLE, [CMD_COPY_PATHS] = EDITABLE, [CMD_INVERT] = EDITABLE,
+        [CMD_PASTE] = EDITABLE, [CMD_UNDO] = EDITABLE, [CMD_NEW_FOLDER] = EDITABLE,
+        [CMD_NEW_FILE] = EDITABLE, [CMD_EJECT] = EDITABLE,
+    };
+    unsigned need = (unsigned)cmd < sizeof needs ? needs[cmd] : 0;
+    if ((need && pick_type) || (need == HAS_SELECTION && !P->nlist)) return 0;
     switch (cmd) {
-    case CMD_COPY: case CMD_CUT: case CMD_SYMLINK: case CMD_DUPLICATE: case CMD_RESTORE:
-    case CMD_RENAME: case CMD_DELETE_PERM: case CMD_DELETE: case CMD_WALLPAPER:
-        if (!P->nlist || pick_type) return 0;
-        break;
-    case CMD_TERMINAL: case CMD_BOOKMARK: case CMD_COPY_PATHS: case CMD_INVERT:
-    case CMD_PASTE: case CMD_UNDO: case CMD_NEW_FOLDER: case CMD_NEW_FILE: case CMD_EJECT:
-        if (pick_type) return 0;
-        break;
-    default: break;
-    }
-    struct view_layout l;
-    pane_layout(P, tabs[cur_tab].active, &l);
-    switch (cmd) {
-    case CMD_SORT_MENU: {
-        enum { N = sizeof sort_options / sizeof *sort_options };
-        struct files_menu_row menu[N];
-        char labels[N][96];
-        int sk = sort_key(P);
-        for (int i = 0; i < N; i++) {
-            int id = sort_options[i].id, alias = sort_options[i].alias;
-            char mark = id == SORT_DESC_TOGGLE ? (P->desc ? 'x' : ' ') :
-                        id == SORT_MINGLE_TOGGLE ? (mingle_dirs ? 'x' : ' ') :
-                        id == SORT_CASE_TOGGLE ? (sort_case ? 'x' : ' ') :
-                        (sk == id || (alias && sk == alias)) ? (P->desc ? 'v' : '^') : ' ';
-            snprintf(labels[i], sizeof labels[i], "[%c] %s", mark, _(sort_options[i].name));
-            menu[i] = (struct files_menu_row){ id, labels[i] };
-        }
-        int id = files_menu(l.col + 2, l.row + 1, menu, N, NULL);
-        if (id >= 0) apply_sort_choice(id);
+    case CMD_SORT_MENU: case CMD_COLS_MENU: {
+        struct view_layout l;
+        pane_layout(P, tabs[cur_tab].active, &l);
+        int columns = cmd == CMD_COLS_MENU;
+        layout_menu(l.col + 2, l.row + 1, columns);
         break;
     }
-    case CMD_COLS_MENU: columns_menu(l.col + 2, l.row + 1); break;
-    case CMD_TOGGLE_SIDE: side_hidden = !side_hidden; if (side_hidden) side = 0; save_prefs(); break;
+    case CMD_TOGGLE_SIDE: side_hidden = !side_hidden; if (side_hidden) side = 0; file_prefs(P, 1); break;
     case CMD_ZOOM_IN: case CMD_ZOOM_OUT: case CMD_ZOOM_RESET:
         zoom_pane(P, cmd == CMD_ZOOM_RESET ? 0 : cmd == CMD_ZOOM_OUT ? -1 : 1); break;
-    case CMD_RELOAD:
-        cloud_discover();
-        if (cloud_at(P->cwd)) cloud_begin(P, CLOUD_REFRESH);
-        else reload_all();
-        break;
+    case CMD_VIEW_ICONS: case CMD_VIEW_COMPACT: case CMD_VIEW_DETAILS:
+        P->view = cmd - CMD_VIEW_ICONS; P->follow_sel = 1; file_prefs(P, 1); break;
+    case CMD_RELOAD: reload_all_mode(1); break;
     case CMD_SPLIT: {
         struct tab *t = &tabs[cur_tab];
         if (!t->split) {
@@ -3709,18 +3612,17 @@ static int run_cmd(int cmd, void *arg)
             t->split = t->active = 0;
             report(0, _("One pane."));
         }
-        P = &tabs[cur_tab].pane[tabs[cur_tab].active];
         break;
     }
     case CMD_TERMINAL: open_terminal_here(); break;
     case CMD_FIND_FILES: {
         const char *base_dir = is_search(P) && P->search_root[0] ? P->search_root : is_trash(P) ? home : P->cwd;
         char root_copy[PATH_MAX];
-        snprintf(root_copy, sizeof root_copy, "%s", base_dir);
+        base_copy_z(root_copy, sizeof root_copy, base_dir);
         const char *q = prompt(_("Find files (part of name or *glob*):"), P->search_query, 1);
         if (q && q[0]) {
-            snprintf(P->search_root, sizeof P->search_root, "%s", root_copy);
-            snprintf(P->search_query, sizeof P->search_query, "%s", q);
+            base_copy_z(P->search_root, sizeof P->search_root, root_copy);
+            base_copy_z(P->search_query, sizeof P->search_query, q);
             P->view = VIEW_DETAILS;
             go(SEARCH_URL, NULL);
             report(0, P_("Found %d match in %s.", "Found %d matches in %s.", P->nlist), P->nlist, base_name(root_copy));
@@ -3729,11 +3631,11 @@ static int run_cmd(int cmd, void *arg)
     }
     case CMD_BOOKMARK: toggle_bookmark(); break;
     case CMD_COPY_PATHS: {
-        int idx[MAX_CLIP], n = targets(P, idx, MAX_CLIP);
+        int idx[MAX_CLIP], n = targets(P, idx, -1);
         static char buf[MAX_CLIP * 512];
         size_t len = 0;
         if (n == 0) {
-            if (!is_trash(P) && !is_search(P)) len = (size_t)snprintf(buf, sizeof buf, "%s", P->cwd);
+            if (!is_trash(P) && !is_search(P)) len = base_copy_z(buf, sizeof buf, P->cwd);
         } else {
             for (int i = 0; i < n && len + PATH_MAX + 2 < sizeof buf; i++) {
                 char path[PATH_MAX];
@@ -3762,7 +3664,6 @@ static int run_cmd(int cmd, void *arg)
             memset(&tabs[ntabs], 0, sizeof tabs[ntabs]);
             pane_like(&tabs[ntabs].pane[0], P);
             cur_tab = ntabs++;
-            P = &tabs[cur_tab].pane[tabs[cur_tab].active];
             /* TRANSLATORS: first %d is the current tab number, second %d is the total number of tabs. */
             report(0, _("Tab %d of %d."), cur_tab + 1, ntabs);
         }
@@ -3778,14 +3679,27 @@ static int run_cmd(int cmd, void *arg)
         } else {
             struct place_visit v = from[--*nfrom];
             char here[PATH_MAX], keep[256];
-            snprintf(here, sizeof here, "%s", P->cwd);
-            snprintf(keep, sizeof keep, "%s", selected_name(P));
+            base_copy_z(here, sizeof here, P->cwd);
+            base_copy_z(keep, sizeof keep, selected_name(P));
             if (go_pane(P, v.path, v.keep, 0) == 0) visit_push(to, nto, here, keep);
             visit_free(&v);
         }
         break;
     }
-    case CMD_UP: go_up(); break;
+    case CMD_UP: {
+        char up[PATH_MAX], keep[256];
+        if (is_search(P) && P->search_root[0]) { go(P->search_root, NULL); break; }
+        if (is_trash(P)) {
+            /* TRANSLATORS: Alt+Left is the key; keep it. */
+            report(0, _("The Trash is a place of its own: Alt+Left goes back."));
+            break;
+        }
+        if (strcmp(P->cwd, "/") == 0) break;
+        base_copy_z(keep, sizeof keep, base_name(P->cwd));
+        base_path_parent(P->cwd, up, sizeof up);
+        go(up, keep);
+        break;
+    }
     case CMD_LOCATION: {
         const char *loc = prompt(_("Location:"), P->cwd, 1);
         if (loc && loc[0]) {
@@ -3797,13 +3711,13 @@ static int run_cmd(int cmd, void *arg)
     }
     case CMD_FILTER: {
         const char *f = prompt(_("Filter (part of the name):"), P->filter, 0);
-        snprintf(P->filter, sizeof P->filter, "%s", f ? f : "");
+        base_copy_z(P->filter, sizeof P->filter, f ? f : "");
         load_pane(P, NULL, 1);
         break;
     }
     case CMD_HIDDEN: {
         char keep[256];
-        snprintf(keep, sizeof keep, "%s", selected_name(P));
+        base_copy_z(keep, sizeof keep, selected_name(P));
         hidden = !hidden; reload_all(); load_pane(P, keep, 1);
         break;
     }
@@ -3816,7 +3730,7 @@ static int run_cmd(int cmd, void *arg)
             if (trash) break;
             const char *d = is_search(P) ? P->search_root : P->cwd;
             if (!d[0]) break;
-            snprintf(path, sizeof path, "%s", d);
+            base_copy_z(path, sizeof path, d);
             disp_name = base_name(path);
             is_dir = 1;
         } else {
@@ -3826,7 +3740,7 @@ static int run_cmd(int cmd, void *arg)
             disp_name = shown_name(f);
             is_dir = f->dir;
         }
-        if (trash) snprintf(loc_dir, sizeof loc_dir, "%s", TRASH_URL);
+        if (trash) base_copy_z(loc_dir, sizeof loc_dir, TRASH_URL);
         else base_path_parent(path, loc_dir, sizeof loc_dir);
         const char *origin = trash && f ? f->origin : NULL;
         usage = (struct tree_usage){ .max_children = 200000 };
@@ -3901,29 +3815,18 @@ static int run_cmd(int cmd, void *arg)
                 screen_text(sw + 1, r++, line, FG, BG);
             }
             int writable = !pick_type && !trash, regular = S_ISREG(st.st_mode);
-            enum { PROP_EXEC, PROP_MODE, PROP_CLOSE };
-            const struct { int key, visible; const char *label; } actions[] = {
-                /* TRANSLATORS: x is the key; keep it. */
-                [PROP_EXEC] = { 'x', writable && regular, (st.st_mode & 0111) ? _("x: -exec") : _("x: +exec") },
-                /* TRANSLATORS: m is the key; keep it. */
-                [PROP_MODE] = { 'm', writable && !S_ISLNK(lst.st_mode), _("m: chmod...") },
-                /* TRANSLATORS: Enter and Esc are keys; keep them. */
-                [PROP_CLOSE] = { 27, 1, _("Enter / Esc: close") },
-            };
-            int c = sw + 1;
-            for (size_t i = 0; i < sizeof actions / sizeof *actions; i++)
-                if (actions[i].visible) c = ui_button(c, r + 1, actions[i].label, HIT_PROPERTY + actions[i].key);
+            int exec = writable && regular, mode = writable && !S_ISLNK(lst.st_mode), c = sw + 1;
+            /* TRANSLATORS: x, m, Enter and Esc are keys; keep them. */
+            if (exec) c = ui_button(c, r + 1, (st.st_mode & 0111) ? _("x: -exec") : _("x: +exec"), HIT_PROPERTY + 'x');
+            if (mode) c = ui_button(c, r + 1, _("m: chmod..."), HIT_PROPERTY + 'm');
+            ui_button(c, r + 1, _("Enter / Esc: close"), HIT_PROPERTY + 27);
             screen_flush();
             int key = key_poll_timeout(-1, -1), mods = keys_modifiers();
             if (key == K_SHOWN || key == K_REPAINT) { refresh_canvas(key, 0); draw(); continue; }
-            if (key == K_POINTER) {
-                struct ui_pointer ptr;
-                enum ui_pointer_kind pk = ui_pointer_event(key, mods, &ptr);
-                key = (pk == UI_POINTER_CLICK || pk == UI_POINTER_DOUBLE) && ptr.hit >= HIT_PROPERTY
-                    ? ptr.hit - HIT_PROPERTY : 0;
-            }
-            if ((key == actions[PROP_EXEC].key && actions[PROP_EXEC].visible) ||
-                (key == actions[PROP_MODE].key && actions[PROP_MODE].visible)) {
+            struct ui_input in = ui_input_decode(key, mods, 1);
+            if ((in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE) && in.pointer.hit >= HIT_PROPERTY)
+                key = in.pointer.hit - HIT_PROPERTY;
+            if ((key == 'x' && exec) || (key == 'm' && mode)) {
                 mode_t next = st.st_mode & 07777;
                 if (key == 'x') next = (next & 0111) ? next & ~0111 : next | 0111;
                 else {
@@ -3943,7 +3846,7 @@ static int run_cmd(int cmd, void *arg)
                     f->mode = (f->mode & ~07777) | next;
                 }
             } else {
-                int act = key_list_action(key, mods);
+                int act = in.key == key ? in.action : key_list_action(key, mods);
                 if (act == ACT_QUIT) close_asked = 1;
                 if (act == ACT_QUIT || act == ACT_CANCEL || key == '\n' || key == 'i' || key == 'I') break;
             }
@@ -3963,7 +3866,7 @@ static int run_cmd(int cmd, void *arg)
             report(1, _("Items in the Trash are restored (r), not copied."));
             break;
         }
-        int n = targets(P, idx, MAX_CLIP);
+        int n = targets(P, idx, -1);
         for (int i = 0; i < n; i++) {
             char path[PATH_MAX];
             if (item_path(P, idx[i], path, sizeof path) == 0 && (clip[nclip] = strdup(path)) != NULL) nclip++;
@@ -3984,7 +3887,6 @@ static int run_cmd(int cmd, void *arg)
             break;
         }
         transfer(clip, nclip, P->cwd, clip_cut);
-        vfs_invalidate_all();
         if (clip_cut) while (nclip > 0) free(clip[--nclip]);
         reload_all();
         break;
@@ -4000,12 +3902,11 @@ static int run_cmd(int cmd, void *arg)
         snprintf(question, sizeof question,
                  P_("Undo the copy: delete the %d copied item permanently?",
                     "Undo the copy: delete the %d copied items permanently?", u->n), u->n);
-        if (u->kind == UNDO_COPY && !yes(question)) { report(0, _("Nothing undone.")); break; }
+        if (u->kind == UNDO_COPY && confirm(CONFIRM, question) != 0) { report(0, _("Nothing undone.")); break; }
         int done = 0, failed = 0;
         copy_state(1); /* moved back across filesystems: copied whole or not at all */
         as_user(1);
         for (int i = u->n - 1; i >= 0 && copying.stop == COPY_GOING; i--) {
-            char up[PATH_MAX];
             const struct undo_path *item = u->items[i];
             int ok;
             if (u->kind == UNDO_MKDIR) ok = rmdir(item->to) == 0;
@@ -4013,11 +3914,8 @@ static int run_cmd(int cmd, void *arg)
                 struct stat st;
                 ok = lstat(item->to, &st) == 0 && (S_ISLNK(st.st_mode) || st.st_size == 0) && unlink(item->to) == 0;
             } else if (u->kind == UNDO_COPY) ok = base_remove_tree(item->to) == 0;
-            else {
-                base_path_parent(item->from, up, sizeof up);
-                ok = (u->kind != UNDO_TRASH || base_mkdir_p(up, 0755) == 0) && move_path(item->to, item->from) == 0;
-                if (ok && u->kind == UNDO_TRASH) unlink(item->info);
-            }
+            else ok = (u->kind == UNDO_TRASH ? restore_file(item->to, item->from, item->info) :
+                        move_path(item->to, item->from)) == 0;
             done += ok;
             failed += !ok;
         }
@@ -4033,46 +3931,86 @@ static int run_cmd(int cmd, void *arg)
         reload_all();
         break;
     }
-    case CMD_NEW_FOLDER:
-        if (is_trash(P)) report(1, _("No folder is made in the Trash."));
-        else create_in_cwd(CREATE_DIR, _("New folder:"), NULL, 0, NULL, _("Made %s."), _("Cannot make %s."));
-        break;
-    case CMD_NEW_FILE:
-        if (is_trash(P) || is_search(P)) report(1, _("No file is created here."));
-        else create_in_cwd(CREATE_FILE, _("New empty file:"), NULL, 0, NULL,
-                           _("Created %s (Ctrl+Z to undo)."), _("Cannot create %s."));
-        break;
-    case CMD_SYMLINK: case CMD_DUPLICATE:
-        if (is_trash(P) || is_search(P)) break;
-        if (cmd == CMD_SYMLINK) {
-            char target[PATH_MAX], def_name[280];
-            if (item_path(P, P->sel, target, sizeof target) == 0) {
-                snprintf(def_name, sizeof def_name, "%.240s.link", P->list[P->sel].name);
-                create_in_cwd(CREATE_LINK, _("Symbolic link name:"), def_name, 1, target,
-                              _("Created link %s (Ctrl+Z to undo)."), _("Cannot create link %s."));
+    case CMD_NEW_FOLDER: case CMD_NEW_FILE: case CMD_SYMLINK: case CMD_RENAME: {
+        static const struct {
+            const char *question, *success, *failure, *refusal;
+            int undo;
+        } edit[] = {
+            [CMD_NEW_FOLDER - CMD_NEW_FOLDER] = {
+                N_("New folder:"), N_("Made %s."), N_("Cannot make %s."),
+                N_("No folder is made in the Trash."), UNDO_MKDIR },
+            [CMD_NEW_FILE - CMD_NEW_FOLDER] = {
+                N_("New empty file:"), N_("Created %s (Ctrl+Z to undo)."), N_("Cannot create %s."),
+                N_("No file is created here."), UNDO_CREATE },
+            [CMD_SYMLINK - CMD_NEW_FOLDER] = {
+                N_("Symbolic link name:"), N_("Created link %s (Ctrl+Z to undo)."), N_("Cannot create link %s."),
+                NULL, UNDO_CREATE },
+            [CMD_RENAME - CMD_NEW_FOLDER] = {
+                /* TRANSLATORS: %s is the new name; Ctrl+Z and r are keys. */
+                N_("Rename to:"), N_("Renamed to %s (Ctrl+Z to undo)."), N_("Cannot rename to %s (taken?)."),
+                N_("Items in the Trash are restored (r), not renamed."), UNDO_RENAME },
+        };
+        int kind = cmd - CMD_NEW_FOLDER, link = cmd == CMD_SYMLINK, rename = cmd == CMD_RENAME;
+        if (is_trash(P) || (is_search(P) && (link || cmd == CMD_NEW_FILE))) {
+            if (edit[kind].refusal) report(1, "%s", _(edit[kind].refusal));
+            break;
+        }
+        char target[PATH_MAX], initial[280] = "";
+        if (rename) base_copy_z(initial, sizeof initial, P->list[P->sel].name);
+        if (link) {
+            if (item_path(P, P->sel, target, sizeof target) < 0) break;
+            snprintf(initial, sizeof initial, "%.240s.link", P->list[P->sel].name);
+        }
+        const char *name = prompt(_(edit[kind].question), initial, link);
+        if (!name || !name[0] || strchr(name, '/') ||
+            (rename ? !strcmp(name, initial) : !strcmp(name, ".") || !strcmp(name, ".."))) break;
+        char path[PATH_MAX], keep[256];
+        base_copy_z(keep, sizeof keep, name);
+        if (rename) rename_unprotected = 0;
+        as_user(1);
+        int ok = 0;
+        if (base_path_join(path, sizeof path, P->cwd, keep) == 0) {
+            if (rename) ok = base_path_join(target, sizeof target, P->cwd, initial) == 0 && rename_new(target, path) == 0;
+            else if (cmd == CMD_NEW_FOLDER) ok = mkdir(path, 0755) == 0;
+            else if (link) ok = symlink(target, path) == 0;
+            else {
+                int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+                if (fd >= 0) { close(fd); ok = 1; }
             }
-        } else {
+        }
+        as_user(0);
+        if (ok) {
+            struct undo *u = undo_begin(edit[kind].undo);
+            undo_add(u, rename ? target : NULL, path, NULL);
+            if (u->n == 0) { undo_free(u); nundo--; }
+        }
+        if (rename && !ok && rename_unprotected) report(1, "%s", _(UNPROTECTED_NOTICE));
+        else report(!ok, _(ok ? edit[kind].success : edit[kind].failure), keep);
+        load_pane(P, rename && !ok ? initial : keep, 1);
+        break;
+    }
+    case CMD_DUPLICATE:
+        if (!is_trash(P) && !is_search(P)) {
             int idx[MAX_CLIP];
-            drop(P, idx, targets(P, idx, MAX_CLIP), NULL, 1);
+            drop(P, idx, targets(P, idx, -1), NULL, 1);
         }
         break;
     case CMD_RESTORE:
         if (is_trash(P)) {
-            int idx[MAX_CLIP], n = targets(P, idx, MAX_CLIP), done = 0;
+            int idx[MAX_CLIP], n = targets(P, idx, -1), done = 0;
             char why[PATH_MAX + 64] = "";
             copy_state(1); /* back to another filesystem: whole or not at all */
             as_user(1);
             for (int i = 0; i < n && copying.stop == COPY_GOING; i++) {
                 const struct file *f = &P->list[idx[i]];
-                char file[PATH_MAX], info[PATH_MAX], up[PATH_MAX];
+                char file[PATH_MAX], info[PATH_MAX];
                 struct stat st;
                 if (!f->troot || trash_paths(f->troot, f->name, file, info, sizeof file) < 0) continue;
-                base_path_parent(f->origin, up, sizeof up);
                 if (lstat(f->origin, &st) == 0) snprintf(why, sizeof why, _("%s is there already: not restored"), f->origin);
-                else if (base_mkdir_p(up, 0755) < 0 || move_path(file, f->origin) < 0)
+                else if (restore_file(file, f->origin, info) < 0)
                     /* TRANSLATORS: first %s is a path, second %s is the system error. */
                     snprintf(why, sizeof why, _("cannot restore %s: %s"), f->origin, strerror(errno));
-                else { unlink(info); done++; }
+                else done++;
             }
             as_user(0);
             copy_state(-1);
@@ -4085,43 +4023,29 @@ static int run_cmd(int cmd, void *arg)
             reload_all();
         }
         break;
-    case CMD_RENAME: {
-        char old[256];
-        if (is_trash(P)) {
-            /* TRANSLATORS: r is the key; keep it. */
-            report(1, _("Items in the Trash are restored (r), not renamed."));
-            break;
+    case CMD_DELETE: case CMD_DELETE_PERM: {
+        int idx[MAX_CLIP], n = targets(P, idx, -1), failed = 0;
+        if (cmd == CMD_DELETE && !is_trash(P)) { trash_items(P, idx, n); break; }
+        char question[512];
+        if (n == 0) break;
+        if (n == 1) snprintf(question, sizeof question, _("Delete %s permanently?"), shown_name(&P->list[idx[0]]));
+        else snprintf(question, sizeof question,
+                      P_("Delete the %d marked item permanently?", "Delete the %d marked items permanently?", n), n);
+        if (confirm(CONFIRM, question) != 0) { report(0, _("Nothing deleted.")); break; }
+        as_user(1);
+        for (int i = 0; i < n; i++) {
+            char path[PATH_MAX], info[PATH_MAX];
+            const struct file *f = &P->list[idx[i]];
+            if (item_path(P, idx[i], path, sizeof path) < 0 || base_remove_tree(path) != 0) failed++;
+            else if (f->troot && trash_paths(f->troot, f->name, NULL, info, sizeof info) == 0) unlink(info);
         }
-        snprintf(old, sizeof old, "%s", P->list[P->sel].name);
-        const char *name = prompt(_("Rename to:"), old, 0);
-        if (name && name[0] && !strchr(name, '/') && strcmp(name, old) != 0) {
-            char a[PATH_MAX], b[PATH_MAX], keep[256];
-            snprintf(keep, sizeof keep, "%s", name);
-            rename_unprotected = 0;
-            as_user(1);
-            int ok = base_path_join(a, sizeof a, P->cwd, old) == 0 && base_path_join(b, sizeof b, P->cwd, keep) == 0 &&
-                     rename_new(a, b) == 0;
-            as_user(0);
-            if (ok) {
-                struct undo *u = undo_begin(UNDO_RENAME);
-                undo_add(u, a, b, NULL);
-                if (u->n == 0) { undo_free(u); nundo--; }
-            }
-            if (!ok && rename_unprotected) {
-                report(1, "%s", _(UNPROTECTED_NOTICE));
-            } else {
-                /* TRANSLATORS: %s is the new name; Ctrl+Z is the key; keep it. */
-                report(!ok, ok ? _("Renamed to %s (Ctrl+Z to undo).") : _("Cannot rename to %s (taken?)."), keep);
-            }
-            load_pane(P, ok ? keep : old, 1);
-        }
+        as_user(0);
+        report(failed != 0, failed ? P_("Deleted %d item; some could not be deleted.",
+                                        "Deleted %d items; some could not be deleted.", n - failed)
+                                   : P_("Deleted %d item.", "Deleted %d items.", n - failed), n - failed);
+        reload_all();
         break;
     }
-    case CMD_DELETE_PERM: delete_targets(); break;
-    case CMD_DELETE:
-        if (is_trash(P)) delete_targets();
-        else { int idx[MAX_CLIP]; trash_items(P, idx, targets(P, idx, MAX_CLIP)); }
-        break;
     case CMD_WALLPAPER: {
         char path[PATH_MAX], type[128];
         if (P->list[P->sel].dir || is_trash(P)) break;
@@ -4137,7 +4061,7 @@ static int run_cmd(int cmd, void *arg)
         break;
     }
     case CMD_EJECT: {
-        char drives[PATH_MAX], path[PATH_MAX];
+        char path[PATH_MAX];
         if (is_trash(P)) {
             char roots[16][PATH_MAX], question[128];
             int count = 0, failed = 0;
@@ -4154,7 +4078,7 @@ static int run_cmd(int cmd, void *arg)
             snprintf(question, sizeof question,
                      P_("Empty the Trash: delete its %d item permanently?",
                         "Empty the Trash: delete its %d items permanently?", count), count);
-            if (!yes(question)) { report(0, _("Nothing deleted.")); break; }
+            if (confirm(CONFIRM, question) != 0) { report(0, _("Nothing deleted.")); break; }
             as_user(1);
             for (int r = 0; r < n; r++) {
                 for (int k = 0; k < 2; k++) {
@@ -4172,14 +4096,11 @@ static int run_cmd(int cmd, void *arg)
             report(failed != 0,
                    failed ? _("The Trash is emptied, but for what could not be deleted.") : _("The Trash is empty."));
             reload_all();
-        } else if (P->nlist > 0 && P->list[P->sel].dir && base_path_join(drives, sizeof drives, home, "Drives") == 0 &&
-                   strcmp(P->cwd, drives) == 0 && item_path(P, P->sel, path, sizeof path) == 0) {
+        } else if (selected_drive(path, sizeof path)) {
             const char *name = P->list[P->sel].name;
             const struct cloud_mount *cloud = cloud_at(path);
             if (cloud && !strcmp(path, cloud->path)) {
-                struct pane mount = { 0 };
-                snprintf(mount.cwd, sizeof mount.cwd, "%s", path);
-                cloud_begin(&mount, CLOUD_UNMOUNT);
+                cloud_begin(NULL, path, CLOUD_UNMOUNT);
             } else if (drive_job.fd >= 0) {
                 report(1, _("%s is still being ejected."), drive_job.name);
             } else {
@@ -4192,7 +4113,7 @@ static int run_cmd(int cmd, void *arg)
                     report(1, _("%s cannot be ejected: the drives service is not running."), name);
                 } else {
                     drive_job.fd = fd;
-                    snprintf(drive_job.name, sizeof drive_job.name, "%s", name);
+                    base_copy_z(drive_job.name, sizeof drive_job.name, name);
                     report(0, _("Ejecting %s..."), name);
                 }
             }
@@ -4208,6 +4129,114 @@ static int run_cmd(int cmd, void *arg)
     default: break;
     }
     return 0;
+}
+
+static int cloud_step(void)
+{
+    if (!cloud_job.child.pid) return 0;
+    int done = base_child_step(&cloud_job.child, NULL, 0);
+    if (!done) return 0;
+    if (done < 0 && errno == ETIMEDOUT) {
+        cloud_cancel();
+        report(1, _("Cloud drive timed out; the previous list is kept."));
+        return 1;
+    }
+    int stage = cloud_job.stage, status = cloud_job.child.status;
+    struct pane *p = NULL;
+    for (int t = 0; t < ntabs && !p; t++)
+        for (int k = 0; k <= tabs[t].split && !p; k++)
+            if (!strcmp(tabs[t].pane[k].cwd, cloud_job.path)) p = &tabs[t].pane[k];
+    if (!p && stage != CLOUD_UNMOUNT) { cloud_cancel(); return 0; }
+    int ok = done > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (ok && stage == CLOUD_REFRESH) {
+        cloud_cancel();
+        cloud_begin(p, p->cwd, CLOUD_READ);
+        return 1;
+    }
+    int dirty = 0;
+    if (ok && stage == CLOUD_READ && hidden == cloud_job.hidden) {
+        int fd = cloud_job.fd;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size < 0 || st.st_size % sizeof(struct cloud_entry) != 0 ||
+            (uint64_t)st.st_size / sizeof(struct cloud_entry) > CLOUD_LIST_MAX || lseek(fd, 0, SEEK_SET) < 0)
+            ok = 0;
+        struct pane next = { 0 };
+        struct cloud_entry row;
+        while (ok && read(fd, &row, sizeof row) == sizeof row) {
+            if (row.magic != CLOUD_LIST_MAGIC || !memchr(row.name, 0, sizeof row.name) ||
+                !memchr(row.type, 0, sizeof row.type) || !row.name[0] ||
+                strchr(row.name, '/') || !strcmp(row.name, ".") || !strcmp(row.name, "..")) { ok = 0; break; }
+            if (!hidden && row.name[0] == '.') { next.nhidden++; continue; }
+            if (!shown(row.name, p->filter)) continue;
+            struct file *f = new_entry(&next, row.name, row.dir, row.link, row.mode, row.uid, row.gid, row.size,
+                                       (time_t)row.mtime, S_ISREG(row.mode) && (row.mode & 0111));
+            if (!f) { ok = 0; break; }
+            base_copy_z(f->type, sizeof f->type, row.type);
+        }
+        if (ok) {
+            if (drag.mode != DRAG_NONE && p == &tabs[cur_tab].pane[drag.pane]) drag_stop();
+            clear_entries(p);
+            free(p->list);
+            p->list = next.list; p->cap = next.cap; p->nlist = next.nlist; p->nhidden = next.nhidden;
+            mark_touch(p, 1);
+            sort_pane(p, cloud_job.keep);
+            p->top = cloud_job.top;
+            if (!cloud_job.pass) report(0, _("Cloud drive list updated."));
+            dirty = 1;
+        } else {
+            clear_entries(&next);
+            free(next.list);
+        }
+    }
+    if (ok && stage == CLOUD_UNMOUNT) {
+        cloud_discover();
+        report(0, _("Cloud drive unmounted."));
+        dirty = 1;
+    }
+    cloud_cancel();
+    if (!ok) report(1, _("Cloud drive operation failed; the previous list is kept. See Settings > Cloud drives."));
+    return dirty || !ok;
+}
+
+static void drive_step(void)
+{
+    if (drive_job.fd < 0) return;
+    for (;;) {
+        char msg[PATH_MAX + 128], *fields[3];
+        ssize_t n = base_packet_recv(drive_job.fd, msg, sizeof msg - 1, NULL, 0, NULL, MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (n <= 0) break;
+        msg[n] = '\0';
+        if (base_split_tsv(msg, fields, 3) != 3) break;
+        const char *kind = fields[0], *name = fields[1], *detail = fields[2];
+        if (!strcmp(kind, "writing")) {
+            /* GVfs: "Writing data to %s\nDevice should not be unplugged." */
+            report(0, _("Writing data to %s. Don't unplug it yet."), name);
+            continue;
+        }
+        static const struct { const char *detail, *message; } errors[] = {
+            /* TRANSLATORS: Drives is the folder name ~/Drives; keep it. */
+            { "not-drive", N_("%s is not a drive (only those in Drives are ejected).") },
+            { "another", N_("Another drive is being ejected; try %s again when it is done.") },
+            { "held", N_("%s is still in use (a program has the device open); it was not ejected.") },
+        };
+        if (!strcmp(kind, "safe")) report(0, _("%s can be safely unplugged now."), name);
+        else if (!strcmp(kind, "busy")) {
+            if (detail[0]) report(1, _("%s is in use: files on it are open in %s."), name, detail);
+            else report(1, _("%s is in use: close the files open on it first."), name);
+        } else {
+            size_t i = 0;
+            while (i < sizeof errors / sizeof *errors && strcmp(detail, errors[i].detail) != 0) i++;
+            if (i < sizeof errors / sizeof *errors) report(1, _(errors[i].message), name);
+            else report(1, _("%s was not ejected: %s"), name, detail);
+        }
+        goto finished;
+    }
+    report(1, _("Ejecting %s failed: the drives service stopped. Do not unplug it yet."), drive_job.name);
+finished:
+    close(drive_job.fd);
+    drive_job.fd = -1;
+    reload_all();
 }
 
 /* The caller may be a single-output task, or home with every output.
@@ -4244,30 +4273,10 @@ static int files_session(const char *dir, const char *keep, const char *type,
         cur_tab = 0;
         tabs[0].pane[0].view = VIEW_DETAILS;
         memcpy(tabs[0].pane[0].zoom, zoom_default, sizeof zoom_default);
-        char ppath[PATH_MAX], v[7][16] = { 0 };
-        if (base_path_join(ppath, sizeof ppath, home, ".config/locachy/files.conf") == 0) {
-            struct conf_field fields[7] = {
-                { "view", v[0], sizeof v[0], 0 }, { "sort", v[1], sizeof v[1], 0 }, { "desc", v[2], sizeof v[2], 0 },
-                { "cols_mask", v[3], sizeof v[3], 0 }, { "mingle_dirs", v[4], sizeof v[4], 0 },
-                { "sort_case", v[5], sizeof v[5], 0 }, { "side_hidden", v[6], sizeof v[6], 0 },
-            };
-            as_user(1);
-            int rc = conf_read_fields(ppath, fields, 7);
-            as_user(0);
-            if (rc >= 0) {
-                if (fields[3].found) cols_mask = atoi(v[3]) & 0x3F;
-                if (fields[4].found) mingle_dirs = atoi(v[4]) != 0;
-                if (fields[5].found) sort_case = atoi(v[5]) != 0;
-                if (fields[6].found) side_hidden = atoi(v[6]) != 0;
-                if (fields[0].found) tabs[0].pane[0].view = base_clamp(atoi(v[0]), 0, VIEWS - 1);
-                if (fields[1].found) tabs[0].pane[0].sort = base_clamp(atoi(v[1]), 0, SORT_OWNER);
-                if (fields[2].found) tabs[0].pane[0].desc = atoi(v[2]) != 0;
-            }
-        }
+        file_prefs(&tabs[0].pane[0], 0);
     }
     rebuild_places();
     side = side_sel = 0;
-    P = &tabs[cur_tab].pane[tabs[cur_tab].active];
     msg[0] = '\0';
     msg_sticky = 0;
 
@@ -4291,19 +4300,18 @@ static int files_session(const char *dir, const char *keep, const char *type,
                 as_user(0);
                 if (!ok || !base_path_has_prefix(real, home)) {
                     report(1, _("Only the home (%s) is shown for a container."), home);
-                } else if (S_ISDIR(st.st_mode)) {
-                    if (go(real, NULL) == 0) {
-                        for (int i = 0; i < P->nlist; i++)
-                            if (!P->list[i].dir && (P->list[P->sel].dir || P->list[i].mtime > P->list[P->sel].mtime)) P->sel = i;
-                        P->follow_sel = 1;
+                } else {
+                    int folder_only = S_ISDIR(st.st_mode);
+                    if (!folder_only) base_path_parent(real, fdir, sizeof fdir);
+                    if (go(folder_only ? real : fdir, folder_only ? NULL : base_name(real)) == 0) {
+                        if (folder_only) {
+                            for (int i = 0; i < P->nlist; i++)
+                                if (!P->list[i].dir && (P->list[P->sel].dir || P->list[i].mtime > P->list[P->sel].mtime)) P->sel = i;
+                            P->follow_sel = 1;
+                        }
                         /* TRANSLATORS: Enter and o are keys; keep them. */
                         report(0, _("Shown for a container: Enter or o opens the selected file."));
                     }
-                } else {
-                    base_path_parent(real, fdir, sizeof fdir);
-                    if (go(fdir, base_name(real)) == 0)
-                        /* TRANSLATORS: Enter and o are keys; keep them. */
-                        report(0, _("Shown for a container: Enter or o opens the selected file."));
                 }
             }
         } else take_request();
@@ -4311,145 +4319,23 @@ static int files_session(const char *dir, const char *keep, const char *type,
     int scroll_events = pointer_scroll_events(1);
     int chosen = 0, show = 1;
     last_frame.valid = 0;
-    for (;;) {
-        if (close_asked) break;
-        P = &tabs[cur_tab].pane[tabs[cur_tab].active];
+    while (!close_asked) {
         unsigned seen_msg = msg_gen, seen_epoch = list_epoch;
-        if (cloud_job.child.pid) {
-            int done = base_child_step(&cloud_job.child, NULL, 0);
-            if (done) {
-                int status = cloud_job.child.status, cerr = done < 0 ? errno : 0;
-                if (cerr == ETIMEDOUT) {
-                    cloud_cancel();
-                    report(1, _("Cloud drive timed out; the previous list is kept."));
-                    cloud_dirty = 1;
-                } else {
-                    struct pane *cp = NULL;
-                    for (int t = 0; t < ntabs && !cp; t++)
-                        for (int k = 0; k <= tabs[t].split && !cp; k++)
-                            if (!strcmp(tabs[t].pane[k].cwd, cloud_job.path)) cp = &tabs[t].pane[k];
-                    if (!cp && cloud_job.stage != CLOUD_UNMOUNT) {
-                        cloud_cancel();
-                    } else {
-                        int stage = cloud_job.stage, fd = cloud_job.fd;
-                        char ckeep[256];
-                        snprintf(ckeep, sizeof ckeep, "%s", cloud_job.keep);
-                        int top = cloud_job.top, was_hidden = cloud_job.hidden, quiet = cloud_job.pass != 0;
-                        base_child_close(&cloud_job.child);
-                        cloud_job.child.pid = 0;
-                        int ok = !cerr && WIFEXITED(status) && WEXITSTATUS(status) == 0, restarted = 0;
-                        if (stage == CLOUD_READ && ok && hidden == was_hidden) {
-                            struct stat st;
-                            ok = fstat(fd, &st) == 0 && st.st_size >= 0 && st.st_size % sizeof(struct cloud_entry) == 0 &&
-                                 (uint64_t)st.st_size / sizeof(struct cloud_entry) <= CLOUD_LIST_MAX;
-                            struct pane next = { 0 };
-                            if (ok && lseek(fd, 0, SEEK_SET) < 0) ok = 0;
-                            struct cloud_entry row;
-                            while (ok && read(fd, &row, sizeof row) == sizeof row) {
-                                if (row.magic != CLOUD_LIST_MAGIC || !memchr(row.name, 0, sizeof row.name) ||
-                                    !memchr(row.type, 0, sizeof row.type) || !row.name[0] ||
-                                    strchr(row.name, '/') || !strcmp(row.name, ".") || !strcmp(row.name, "..")) { ok = 0; break; }
-                                if (!hidden && row.name[0] == '.') { next.nhidden++; continue; }
-                                if (!shown(row.name, cp->filter)) continue;
-                                struct file *f = new_entry(&next);
-                                if (!f) { ok = 0; break; }
-                                snprintf(f->name, sizeof f->name, "%s", row.name);
-                                snprintf(f->type, sizeof f->type, "%s", row.type);
-                                f->mode = row.mode; f->dir = row.dir; f->link = row.link;
-                                f->uid = row.uid; f->gid = row.gid; f->size = row.size; f->blocks = row.blocks;
-                                f->mtime = (time_t)row.mtime; f->items = -1;
-                                f->exec = S_ISREG(f->mode) && (f->mode & 0111);
-                            }
-                            if (ok) {
-                                if (drag.mode != DRAG_NONE && cp == &tabs[cur_tab].pane[drag.pane]) drag_stop();
-                                clear_entries(cp);
-                                free(cp->list);
-                                cp->list = next.list; cp->cap = next.cap; cp->nlist = next.nlist; cp->nhidden = next.nhidden;
-                                mark_touch(cp, 1);
-                                sort_pane(cp, ckeep);
-                                cp->top = top;
-                                if (!quiet) report(0, _("Cloud drive list updated."));
-                                cloud_dirty = 1;
-                            } else {
-                                clear_entries(&next);
-                                free(next.list);
-                            }
-                        } else if (stage == CLOUD_REFRESH && ok) {
-                            close(fd);
-                            cloud_begin(cp, CLOUD_READ);
-                            cloud_dirty = 1;
-                            restarted = 1;
-                        } else if (stage == CLOUD_UNMOUNT && ok) {
-                            cloud_discover();
-                            report(0, _("Cloud drive unmounted."));
-                            cloud_dirty = 1;
-                        }
-                        if (!restarted) {
-                            close(fd);
-                            memset(&cloud_job, 0, sizeof cloud_job);
-                            if (!ok) {
-                                report(1, _("Cloud drive operation failed; the previous list is kept. See Settings > Cloud drives."));
-                                cloud_dirty = 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (drive_job.fd >= 0) {
-            char dm[PATH_MAX + 128];
-            ssize_t dn;
-            int wait_more = 0;
-            while (drive_job.fd >= 0 && (dn = base_packet_recv(drive_job.fd, dm, sizeof dm - 1, NULL, 0, NULL, MSG_DONTWAIT)) != 0) {
-                if (dn < 0) { if (errno == EAGAIN || errno == EINTR) { wait_more = 1; break; } break; }
-                dm[dn] = '\0';
-                char *df[3];
-                if (base_split_tsv(dm, df, 3) != 3) break;
-                const char *kind = df[0], *dname = df[1], *detail = df[2];
-                if (!strcmp(kind, "writing")) {
-                    /* GVfs: "Writing data to %s\nDevice should not be unplugged." */
-                    report(0, _("Writing data to %s. Don't unplug it yet."), dname);
-                    drive_dirty = 1;
-                    continue;
-                }
-                if (!strcmp(kind, "safe")) report(0, _("%s can be safely unplugged now."), dname);
-                else if (!strcmp(kind, "busy") && detail[0]) report(1, _("%s is in use: files on it are open in %s."), dname, detail);
-                else if (!strcmp(kind, "busy")) report(1, _("%s is in use: close the files open on it first."), dname);
-                /* TRANSLATORS: Drives is the folder name ~/Drives; keep it. */
-                else if (!strcmp(detail, "not-drive")) report(1, _("%s is not a drive (only those in Drives are ejected)."), dname);
-                else if (!strcmp(detail, "another")) report(1, _("Another drive is being ejected; try %s again when it is done."), dname);
-                else if (!strcmp(detail, "held")) report(1, _("%s is still in use (a program has the device open); it was not ejected."), dname);
-                else report(1, _("%s was not ejected: %s"), dname, detail);
-                close(drive_job.fd);
-                drive_job.fd = -1;
-                reload_all();
-                drive_dirty = 1;
-                wait_more = 1;
-                break;
-            }
-            if (!wait_more && drive_job.fd >= 0) {
-                /* Ended without saying how: the service stopped. */
-                report(1, _("Ejecting %s failed: the drives service stopped. Do not unplug it yet."), drive_job.name);
-                close(drive_job.fd);
-                drive_job.fd = -1;
-                reload_all();
-                drive_dirty = 1;
-            }
-        }
-        if (cloud_dirty || drive_dirty || msg_gen != seen_msg || list_epoch != seen_epoch) show = 1;
-        cloud_dirty = drive_dirty = 0;
+        show |= cloud_step();
+        drive_step();
+        show |= msg_gen != seen_msg || list_epoch != seen_epoch;
         if (show) draw();
         show = 1;
         int key = key_poll_timeout(drive_job.fd, drag.mode == DRAG_BAND ? 40 : cloud_job.child.pid ? 100 : 2000);
         if (key == K_REPAINT) { last_frame.valid = 0; continue; }
         int mods = keys_modifiers(), cmd = CMD_NONE;
         if (key == K_POINTER) {
-            output_switched = 0;
+            int output = files_output;
             cmd = pointer_command();
-            if (cmd <= 0) { show = cmd < 0 || output_switched; continue; }
+            if (cmd <= 0) { show = cmd < 0 || output != files_output; continue; }
         }
         if (cmd == CMD_QUIT || key_action(key, mods) == ACT_QUIT) { close_asked = 1; continue; }
-        if (key == 0 && drag.mode == DRAG_BAND) { show = band_autoscroll(); continue; }
+        if (key == 0 && drag.mode == DRAG_BAND) { show = band_mark(1); continue; }
         if (key == K_SHOWN || key == 0) {
             if (key == K_SHOWN) refresh_canvas(key, 1);
             char program[OPEN_NAME];
@@ -4462,11 +4348,10 @@ static int files_session(const char *dir, const char *keep, const char *type,
                 struct stat st;
                 int exists = lstat(CLOUD_STATUS, &st) == 0 && S_ISREG(st.st_mode) &&
                              st.st_uid == geteuid() && !(st.st_mode & 022);
-                if (!cloud_status_stat.seen || exists != cloud_status_stat.exists ||
-                    (exists && (st.st_dev != cloud_status_stat.dev || st.st_ino != cloud_status_stat.ino ||
-                                st.st_size != cloud_status_stat.size ||
-                                st.st_mtim.tv_sec != cloud_status_stat.mtim.tv_sec ||
-                                st.st_mtim.tv_nsec != cloud_status_stat.mtim.tv_nsec))) {
+                const struct stat *old = &cloud_status_stat;
+                if (exists != !!old->st_mode ||
+                    (exists && (st.st_dev != old->st_dev || st.st_ino != old->st_ino || st.st_size != old->st_size ||
+                                st.st_mtim.tv_sec != old->st_mtim.tv_sec || st.st_mtim.tv_nsec != old->st_mtim.tv_nsec))) {
                     rebuild_places();
                     cloud_changed = 1;
                 }
@@ -4477,15 +4362,8 @@ static int files_session(const char *dir, const char *keep, const char *type,
         }
         int act = key_list_action(key, mods); /* a list: q is Esc */
         if (cmd == CMD_CANCEL || act == ACT_CANCEL) {
-            if (drag.mode != DRAG_NONE) {
-                if (drag.mode == DRAG_BAND) {
-                    struct pane *dp = &tabs[cur_tab].pane[drag.pane];
-                    for (int i = 0; i < drag.nbase; i++) dp->list[i].marked = drag.base[i];
-                    mark_touch(dp, 0);
-                    dp->sel = drag.base_sel;
-                }
-                drag_stop();
-            } else if (pull.on) { pull.on = 0; report(0, "%s", _("Refresh cancelled.")); }
+            if (drag.mode != DRAG_NONE) drag_cancel();
+            else if (pull.on) { pull.on = 0; report(0, "%s", _("Refresh cancelled.")); }
             else if (cloud_job.child.pid) { cloud_cancel(); report(0, "%s", _("Cancelled.")); }
             else if (P->filter[0]) { P->filter[0] = '\0'; load_pane(P, NULL, 1); }
             else if (marked(P) > 0) { mark_range(P, 0, P->nlist - 1, 0); msg_sticky = 0; }
@@ -4507,10 +4385,8 @@ static int files_session(const char *dir, const char *keep, const char *type,
             cmd = file_menu(l.col + 2, l.row + 1, P->nlist > 0);
             if (cmd < 0) continue;
         }
-        if (key >= K_CTRL_0 + 1 && key <= K_CTRL_0 + 3) {
-            P->view = key - (K_CTRL_0 + 1); P->follow_sel = 1; save_prefs();
-            continue;
-        }
+        if (key >= K_CTRL_0 + 1 && key <= K_CTRL_0 + 3)
+            cmd = CMD_VIEW_ICONS + key - (K_CTRL_0 + 1);
         if ((mods & (KEYS_CTRL | KEYS_ALT)) == (KEYS_CTRL | KEYS_ALT) && key >= '1' && key <= '5') {
             apply_sort_choice(sort_options[key - '1'].id);
             continue;
@@ -4523,23 +4399,15 @@ static int files_session(const char *dir, const char *keep, const char *type,
         if (cmd == CMD_OPEN || cmd == CMD_OPEN_WITH) key = cmd == CMD_OPEN ? '\n' : 'o';
         else if (cmd != CMD_NONE) { if (ui_command_invoke(&files_commands, cmd)) break; continue; }
         if (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD) {
-            if (side_hidden) {
-                if (tabs[cur_tab].split) tabs[cur_tab].active = !tabs[cur_tab].active;
-            } else if (tabs[cur_tab].split) {
-                int pos = ((side ? 0 : tabs[cur_tab].active + 1) + (act == ACT_PREV_FIELD ? 2 : 1)) % 3;
-                side = pos == 0;
-                if (!side) tabs[cur_tab].active = pos - 1;
-            } else side = !side;
+            int places_visible = !side_hidden, n = 1 + tabs[cur_tab].split + places_visible;
+            int pos = side && places_visible ? 0 : tabs[cur_tab].active + places_visible;
+            pos = (pos + (act == ACT_PREV_FIELD ? n - 1 : 1)) % n;
+            side = places_visible && pos == 0;
+            if (!side) tabs[cur_tab].active = pos - places_visible;
         } else if (side && !side_hidden) {
             if (key == K_UP && side_sel > 0) side_sel--;
             else if (key == K_DOWN && side_sel < nplaces - 1) side_sel++;
-            else if (key == '\n' || key == K_RIGHT) {
-                if (strcmp(places[side_sel], TRASH_URL) != 0 && !cloud_at(places[side_sel])) {
-                    as_user(1); mkdir(places[side_sel], 0755); as_user(0);
-                }
-                go(places[side_sel], NULL);
-                side = 0;
-            }
+            else if (key == '\n' || key == K_RIGHT) open_place();
         } else if (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN ||
                    key == K_BOL || key == K_EOL || (P->view != VIEW_DETAILS && (key == K_LEFT || key == K_RIGHT))) {
             struct view_layout l;
@@ -4547,9 +4415,12 @@ static int files_session(const char *dir, const char *keep, const char *type,
             int last_idx = P->nlist > 0 ? P->nlist - 1 : 0, next = P->sel, step = 0, clamp_lane = 0;
             if (key == K_BOL) next = 0;
             else if (key == K_EOL) next = last_idx;
-            else if (key == K_PGUP || key == K_PGDN) next = P->sel + (key == K_PGDN ? 1 : -1) * l.gc * l.vr;
-            else if (key == K_UP || key == K_DOWN) { step = (key == K_DOWN ? 1 : -1) * l.step_y; clamp_lane = !l.horiz; }
-            else if (key == K_LEFT || key == K_RIGHT) { step = (key == K_RIGHT ? 1 : -1) * l.step_x; clamp_lane = l.horiz; }
+            else if (key == K_PGUP || key == K_PGDN) next = P->sel + (key == K_PGDN ? 1 : -1) * l.unit * l.span;
+            else {
+                int horizontal = key == K_LEFT || key == K_RIGHT;
+                clamp_lane = horizontal == l.horiz;
+                step = (key == K_DOWN || key == K_RIGHT ? 1 : -1) * (clamp_lane ? l.unit : 1);
+            }
             if (step < 0) next = (!clamp_lane || P->sel >= -step) ? P->sel + step : P->sel;
             else if (step > 0) next = (!clamp_lane || P->sel / step < last_idx / step) ? P->sel + step : P->sel;
             next = base_clamp(next, 0, last_idx);
@@ -4558,7 +4429,7 @@ static int files_session(const char *dir, const char *keep, const char *type,
             P->follow_sel = 1;
             msg_sticky = 0;
         } else if (key == K_LEFT && P->view == VIEW_DETAILS) {
-            go_up();
+            ui_command_invoke(&files_commands, CMD_UP);
         } else if ((key == '\n' || (key == K_RIGHT && P->view == VIEW_DETAILS) || key == 'o') && P->nlist > 0) {
             if (pick_type && key == 'o' && strcmp(pick_type, "inode/directory") != 0) continue;
             char path[PATH_MAX];
@@ -4578,7 +4449,7 @@ static int files_session(const char *dir, const char *keep, const char *type,
                     /* TRANSLATORS: first %s is a file name, second %s is a MIME type prefix (e.g. "image/"). */
                     report(1, _("%s cannot be chosen here: not %s*."), P->list[P->sel].name, pick_type);
                 } else {
-                    snprintf(out, size, "%s", path);
+                    base_copy_z(out, size, path);
                     chosen = 1;
                     break;
                 }

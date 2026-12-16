@@ -18,11 +18,16 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "base.h"
+
 static int fixture_access(const char *path, int mode);
 static int fixture_rc_get(const char *key, char *out, size_t size);
+static int fixture_rc_read_fields(struct conf_field *fields, size_t count);
 #define access fixture_access
 #define rc_get fixture_rc_get
+#define rc_read_fields fixture_rc_read_fields
 #include "../base/ime.c"
+#undef rc_read_fields
 #undef rc_get
 #undef access
 
@@ -56,10 +61,13 @@ static int fixture_access(const char *path, int mode)
 
 static int rc_cn = 1, rc_en = 0;
 
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
+static int fixture_rc_read_fields(struct conf_field *fields, size_t count)
 {
-    fn("ime_chinese", rc_cn ? "1" : "0", arg);
-    fn("ime_english", rc_en ? "1" : "0", arg);
+    for (size_t i = 0; i < count; i++) {
+        int enabled = !strcmp(fields[i].name, "ime_chinese") ? rc_cn : rc_en;
+        snprintf(fields[i].out, fields[i].size, "%d", enabled);
+        fields[i].found = 1;
+    }
     return 0;
 }
 

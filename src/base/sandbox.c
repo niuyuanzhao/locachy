@@ -49,7 +49,9 @@ int base_child_apply_sandbox(const struct base_child_sandbox *s, pid_t parent)
     unsigned flags = s->flags;
     if ((flags & ~(BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_INITGROUPS |
                    BASE_SANDBOX_CLEAR_CAPS | BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NNP |
-                   BASE_SANDBOX_NETNS | BASE_SANDBOX_CGROUP | BASE_SANDBOX_GROUP | BASE_SANDBOX_SESSION)) ||
+                   BASE_SANDBOX_NETNS | BASE_SANDBOX_CGROUP | BASE_SANDBOX_GROUP | BASE_SANDBOX_SESSION |
+                   BASE_SANDBOX_NEWNET | BASE_SANDBOX_NO_ROOT | BASE_SANDBOX_NONDUMPABLE)) ||
+        ((flags & BASE_SANDBOX_NETNS) && (flags & BASE_SANDBOX_NEWNET)) ||
         ((flags & BASE_SANDBOX_IDS) &&
         (s->uid == (uid_t)-1 || s->gid == (gid_t)-1)) ||
         ((flags & BASE_SANDBOX_INITGROUPS) && (!s->user || !*s->user || (flags & BASE_SANDBOX_CLEAR_GROUPS))) ||
@@ -58,6 +60,7 @@ int base_child_apply_sandbox(const struct base_child_sandbox *s, pid_t parent)
         if (setsid() < 0) return -1;
     } else if ((flags & BASE_SANDBOX_GROUP) && setpgid(0, 0) < 0) return -1;
     if ((flags & BASE_SANDBOX_CGROUP) && cgroup_write(s->cgroup_dirfd, "cgroup.procs", "0\n") < 0) return -1;
+    if ((flags & BASE_SANDBOX_NEWNET) && unshare(CLONE_NEWNET) < 0) return -1;
     if ((flags & BASE_SANDBOX_NETNS) && setns(s->netns_fd, CLONE_NEWNET) < 0) return -1;
     if (flags & BASE_SANDBOX_CLEAR_CAPS) {
         for (int cap = 0; cap < 64; cap++) {
@@ -88,9 +91,11 @@ int base_child_apply_sandbox(const struct base_child_sandbox *s, pid_t parent)
     if ((flags & BASE_SANDBOX_NNP) && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
     /* Credential changes clear PDEATHSIG; arm and verify only after dropping privileges. */
     if (flags & BASE_SANDBOX_PDEATHSIG) {
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0) return -1;
+        if (prctl(PR_SET_PDEATHSIG, s->death_signal ? s->death_signal : SIGKILL, 0, 0, 0) < 0) return -1;
         if (getppid() != parent) { errno = ESRCH; return -1; }
     }
+    if ((flags & BASE_SANDBOX_NONDUMPABLE) && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0) return -1;
+    if ((flags & BASE_SANDBOX_NO_ROOT) && setuid(0) == 0) { errno = EPERM; return -1; }
     return s->cwd ? chdir(s->cwd) : 0;
 }
 
@@ -103,7 +108,8 @@ int base_sandbox_drop(uid_t uid, gid_t gid, pid_t parent)
     return base_child_apply_sandbox(&s, parent);
 }
 
-int base_landlock_deny_all(void)
+/* Deny all access the running Landlock ABI knows. Requires no_new_privs. */
+static int base_landlock_deny_all(void)
 {
     struct landlock_ruleset_attr rules = {
         .handled_access_fs =
@@ -170,4 +176,21 @@ int base_seccomp_install(const struct sock_filter *body, unsigned short n)
     int r = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
     free(all);
     return r;
+}
+
+int base_sandbox_harden(const struct base_sandbox_limits *lim, const struct sock_filter *bpf, unsigned short nbpf)
+{
+    if (!lim || !bpf || !nbpf) { errno = EINVAL; return -1; }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
+    if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) { errno = EPERM; return -1; }
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0) return -1;
+    const struct { int resource; rlim_t ceiling; } limits[] = {
+        { RLIMIT_AS, lim->as }, { RLIMIT_NOFILE, lim->nofile }, { RLIMIT_CORE, lim->core },
+        { RLIMIT_NPROC, lim->nproc }, { RLIMIT_FSIZE, lim->fsize }, { RLIMIT_MEMLOCK, lim->memlock },
+    };
+    for (size_t i = 0; i < sizeof limits / sizeof *limits; i++) {
+        rlim_t n = limits[i].ceiling;
+        if (n != RLIM_INFINITY && setrlimit(limits[i].resource, &(struct rlimit){ n, n }) < 0) return -1;
+    }
+    return base_landlock_deny_all() < 0 ? -1 : base_seccomp_install(bpf, nbpf);
 }

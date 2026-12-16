@@ -61,14 +61,15 @@ int ime_width_match(uint32_t unshifted_sym, int mods)
 #endif
 
 #ifdef CONFIG_IME
+#include <errno.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <rime_api.h>
 
-#include "ime.h"
 #include "base.h"
+#include "file-io.h"
 #include "wayland-backend.h"
 
 static RimeApi *rime;
@@ -102,31 +103,31 @@ static char width_descriptions[2][64] = { " [CN+Half] ASCII punctuation ", " [CN
 
 static const char *started_schema;
 
-static void mode_setting(const char *name, const char *value, void *arg)
-{
-    (void)arg;
-    if (strcmp(name, "ime_chinese") == 0) {
-        chinese_enabled = strcmp(value, "0") != 0 && strcmp(value, "no") != 0;
-    } else if (strcmp(name, "ime_english") == 0) {
-        english_enabled = strcmp(value, "1") == 0 || strcmp(value, "yes") == 0;
-    }
-}
-
 static void load_mode_settings(int check_schema)
 {
-    chinese_enabled = 1;
-    english_enabled = 0;
-    rc_read(mode_setting, NULL);
-    if (check_schema && !started_schema) chinese_enabled = 0;
+    char cn[16] = "", en[16] = "";
+    struct conf_field fields[] = { { "ime_chinese", cn, sizeof cn, 0 },
+                                   { "ime_english", en, sizeof en, 0 } };
+    rc_read_fields(fields, sizeof fields / sizeof *fields);
+    chinese_enabled = (!check_schema || started_schema) && strcmp(cn, "0") && strcmp(cn, "no");
+    english_enabled = !strcmp(en, "1") || !strcmp(en, "yes");
 }
 
 #ifndef IME_MODE_LABELS
 #define IME_MODE_LABELS "/usr/local/share/locachy/ime-mode-labels.conf"
 #endif
 
+struct ime_label { const char *key; char *dst; size_t cap; };
+
+static void read_mode_label(const char *key, const char *value, void *arg)
+{
+    for (const struct ime_label *f = arg; f->key; f++)
+        if (!strcmp(key, f->key)) { base_copy_z(f->dst, f->cap, value); break; }
+}
+
 static void load_mode_labels(void)
 {
-    static const struct { const char *key; char *dst; size_t cap; } fields[] = {
+    static struct ime_label fields[] = {
         { "raw_label",        mode_labels[0],        sizeof mode_labels[0] },
         { "raw_description",  mode_descriptions[0],  sizeof mode_descriptions[0] },
         { "cn_label",         mode_labels[1],        sizeof mode_labels[1] },
@@ -137,20 +138,9 @@ static void load_mode_labels(void)
         { "full_label",       width_labels[1],       sizeof width_labels[1] },
         { "half_description", width_descriptions[0], sizeof width_descriptions[0] },
         { "full_description", width_descriptions[1], sizeof width_descriptions[1] },
+        { NULL, NULL, 0 },
     };
-    FILE *in = fopen(IME_MODE_LABELS, "r");
-    char line[256];
-    while (in && fgets(line, sizeof line, in)) {
-        line[strcspn(line, "\r\n")] = '\0';
-        char *value = strchr(line, '=');
-        if (!value || line[0] == '#') continue;
-        *value++ = '\0';
-        for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
-            if (strcmp(line, fields[i].key) == 0)
-                base_copy_z(fields[i].dst, fields[i].cap, value);
-        }
-    }
-    if (in) fclose(in);
+    conf_kv_read(IME_MODE_LABELS, read_mode_label, fields);
     load_mode_settings(0);
 }
 
@@ -236,17 +226,12 @@ int ime_init(const char *shared_dir, const char *user_dir)
 
     if (!set_up) { rime->setup(&traits); set_up = 1; }
     rime->initialize(&traits);
-    char build_default[256], ver_dst[256], ver_tmp[280], saved[64];
+    char build_default[256], ver_dst[256], saved[64];
     snprintf(build_default, sizeof build_default, "%s/build/default.yaml", traits.user_data_dir);
     int have_ver_path = snprintf(ver_dst, sizeof ver_dst, "%s/build/.librime-version", traits.user_data_dir) < (int)sizeof ver_dst;
     const char *rime_ver = rime->get_version ? rime->get_version() : NULL;
-    int ver_matches = 0;
-    if (rime_ver && rime_ver[0] && have_ver_path) {
-        FILE *in = fopen(ver_dst, "r");
-        int ok = in && fgets(saved, sizeof saved, in) != NULL;
-        if (in) fclose(in);
-        if (ok) { saved[strcspn(saved, "\r\n")] = '\0'; ver_matches = strcmp(saved, rime_ver) == 0; }
-    }
+    int ver_matches = rime_ver && rime_ver[0] && have_ver_path &&
+                      base_read_line(ver_dst, saved, sizeof saved) >= 0 && !strcmp(saved, rime_ver);
     int need_default = access(build_default, R_OK) != 0;
     int stale_ver = rime_ver && rime_ver[0] && !ver_matches;
     if ((need_default || stale_ver) && access(traits.user_data_dir, W_OK) == 0) {
@@ -255,14 +240,11 @@ int ime_init(const char *shared_dir, const char *user_dir)
          * as Prism/4.0 -> Prism/5.0 even when default.yaml already exists. */
         rime->start_maintenance(stale_ver ? True : False);
         rime->join_maintenance_thread();
-        if (rime_ver && rime_ver[0] && have_ver_path && access(build_default, R_OK) == 0 &&
-            snprintf(ver_tmp, sizeof ver_tmp, "%s.tmp.%ld", ver_dst, (long)getpid()) < (int)sizeof ver_tmp) {
-            FILE *out = fopen(ver_tmp, "w");
-            if (out) {
-                int ok = fprintf(out, "%s\n", rime_ver) > 0 && fflush(out) == 0;
-                (void)fchmod(fileno(out), 0644);
-                if (fclose(out) != 0 || !ok || rename(ver_tmp, ver_dst) != 0) unlink(ver_tmp);
-            }
+        if (rime_ver && rime_ver[0] && have_ver_path && access(build_default, R_OK) == 0) {
+            int len = snprintf(saved, sizeof saved, "%s\n", rime_ver);
+            if (len >= (int)sizeof saved) say("Cannot record librime version: version string is too long");
+            else if (len > 0 && conf_write_atomic(ver_dst, saved, (size_t)len, 0644) < 0)
+                say("Cannot record librime version: %s", strerror(errno));
         }
         started_deploy = deploy_time(user_dir);
     }

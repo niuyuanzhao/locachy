@@ -14,6 +14,7 @@
 #endif
 #include <assert.h>
 #include <errno.h>
+#include <ftw.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>

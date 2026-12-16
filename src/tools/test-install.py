@@ -2140,6 +2140,55 @@ with backend.installation_lock(private=True) as inherited:
             i.check_choices(self.args("--features", "gaming", "--repos", "core,extra"))
         i.check_choices(self.args("--features", "gaming", "--repos", "core,extra,multilib"))
 
+    def test_main_partitioning_only_runs_for_disk_or_format_root(self):
+        """Unencrypted --disk enters partitioning; pre-mounted --encrypt (no --disk/--format-root) does not."""
+        pw = Path(self.tmp.name) / "part.pw"
+        pw.write_text("UserPass123\n")
+        luks = Path(self.tmp.name) / "part.luks"
+        luks.write_text("DiskPass123\n")
+
+        def run_main(argv):
+            part_calls, phases = [], []
+            def fake_prepare(a, passphrase=None):
+                part_calls.append((a.disk, a.format_root, passphrase))
+                return "/dev/vda3", "/dev/vda1", "/dev/vda2"
+            real_write = i.write_resume_record
+            def fake_record(*pargs, **kw):
+                phases.append(kw.get("phase"))
+                return real_write(*pargs, **kw)
+            with mock.patch.object(sys, "argv", ["locachy-install"] + argv), \
+                 mock.patch.object(i.os, "geteuid", lambda: 0), \
+                 mock.patch.object(i, "check_targets", lambda a: None), \
+                 mock.patch.object(i, "prepare_partitions", fake_prepare), \
+                 mock.patch.object(i, "write_resume_record", fake_record), \
+                 mock.patch.object(i, "validate", lambda r, e, install_id=None: (self.root, self.esp, self.root_fs, self.esp_fs)), \
+                 mock.patch.object(i, "target_identities", lambda r, e: ("r-id", "e-id")), \
+                 mock.patch.object(i, "tpm_advice", lambda st=None: (False, "passphrase", "no TPM")), \
+                 mock.patch.object(i, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0)), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = i.main()
+            return rc, part_calls, phases
+
+        rc, parts, phases = run_main(["--disk", "/dev/nvme0n1", "--yes", "--password-file", str(pw)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(parts, [("/dev/nvme0n1", None, None)])
+        self.assertIn("partitioning", phases)
+
+        rc, parts, phases = run_main(["--root", str(self.root), "--esp", str(self.esp), "--encrypt",
+                                      "--luks-passphrase-file", str(luks), "--yes", "--password-file", str(pw)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(parts, [])
+        self.assertNotIn("partitioning", phases)
+
+    def test_install_keys_cachyos_mirror_bases(self):
+        spec = importlib.util.spec_from_file_location("locachy_install_keys_test", SOURCE / "link/locachy_install_keys.py")
+        keys = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(keys)
+        fake_repos = type("R", (), {"cachyos_candidates": staticmethod(lambda: {"https://b/": 2, "https://a/": 1})})()
+        self.assertEqual(keys.cachyos_mirror_bases(fake_repos), ["https://a/", "https://b/"])
+        empty_repos = type("R", (), {"cachyos_candidates": staticmethod(lambda: {})})()
+        self.assertEqual(keys.cachyos_mirror_bases(empty_repos), [keys.CACHYOS_FALLBACK_MIRROR])
+
 
 if __name__ == "__main__":
     unittest.main()

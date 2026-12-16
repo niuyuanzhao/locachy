@@ -26,7 +26,6 @@ import gettext
 import glob
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -38,6 +37,9 @@ sys.dont_write_bytecode = True
 # normally wherever this module was loaded from.
 if os.path.dirname(os.path.realpath(__file__)) not in sys.path:
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+import locachy_config as cfg  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
 
 _ = gettext.gettext
 
@@ -51,7 +53,7 @@ LINE = re.compile(r'([a-z0-9_]+)="(.*)"')
 # No quote, backslash, $, backquote or control character: the shell reads
 # these values too (locachy-app).
 VALUE = re.compile(r'[^"\\$`\x00-\x1f\x7f]*')
-PACKAGE = re.compile(r"[A-Za-z0-9@_+][A-Za-z0-9@._+-]*") # as pacman takes it (locachy-pkg)
+PACKAGE = lsys.PACKAGE_NAME_RE
 DESKTOP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.desktop")
 META_KEYS = ("format", "origin", "repo", "branch", "commit", "installed", "system_commit")
 ORIGINS = ("repository", "medium", "bootstrap")
@@ -61,27 +63,19 @@ class CatalogError(ValueError):
     """Not a catalog this system takes; the message says why."""
 
 
-def config_helper():
-    """locachy_config: the shared locked transactions and writers."""
-    import locachy_config
-    return locachy_config
-
-
-def _path(value):
-    """An absolute path, no .. in it."""
-    return value.startswith("/") and len(value) > 1 and ".." not in value.split("/")
-
-
 # A preset requests access; saving it in packages grants that access only
 # after the user confirms it. Catalog updates never change a granted mode.
 GRANT_KEYS = frozenset(("host", "tor", "own_tor"))
 _BOOL = (lambda v: v in ("0", "1"), "0 or 1")
+# Accept slash-led paths with at least one other character and no parent segment.
+_PATH = re.compile(r"/(?!$)(?!(?:[^/]*/)*\.\.(?:/|$))[^\n]+")
+_COMMAND = (lambda v: " " not in v and _PATH.fullmatch(v), "an absolute path")
 CHECKS = {
     "host": _BOOL,
     "package": (lambda v: bool(PACKAGE.fullmatch(v)), "one package name"),
     "extras": (lambda v: all(PACKAGE.fullmatch(w) for w in v.split()), "package names separated by spaces"),
-    "command": (lambda v: _path(v) and " " not in v, "an absolute path"),
-    "wrapper": (lambda v: not v or (_path(v) and " " not in v), "an absolute path"),
+    "command": _COMMAND,
+    "wrapper": (lambda v: not v or _COMMAND[0](v), _COMMAND[1]),
     "arguments": (lambda v: True, ""),
     "network": _BOOL,
     "tor": _BOOL,
@@ -91,7 +85,7 @@ CHECKS = {
     "camera": _BOOL,
     "screencast": _BOOL,
     "x11": _BOOL,
-    "directories": (lambda v: not v or all(_path(d) for d in v.split(":")),
+    "directories": (lambda v: not v or all(_PATH.fullmatch(d) for d in v.split(":")),
                     "absolute paths separated by colons"),
     "desktop": (lambda v: all(DESKTOP.fullmatch(d) for d in v.split()), "desktop file names separated by spaces"),
 }
@@ -204,24 +198,21 @@ def read_meta(directory):
     return meta
 
 
-def read_catalog(directory):
-    """NAME -> path of an installed catalog's presets, validated with its
-    CATALOG; {} when there is none."""
+def _catalog(directory):
     if not os.path.lexists(directory):
-        return {}
+        return {}, {}
     if os.path.islink(directory) or not os.path.isdir(directory):
         raise CatalogError(f"{directory}: not a directory")
     meta = read_meta(directory)
     if not meta:
         raise CatalogError(f"{directory}: no CATALOG")
-    return {name: os.path.join(directory, name + ".conf") for name in _presets(directory, ("CATALOG",), meta["format"])}
+    return _presets(directory, ("CATALOG",), meta["format"]), meta
 
 
-def _directory(path):
-    """path, made (0755) when it is not there."""
-    if not os.path.isdir(path):
-        os.makedirs(path, exist_ok=True)
-        os.chmod(path, 0o755)
+def read_catalog(directory):
+    """NAME -> path of an installed catalog's validated presets."""
+    presets, _ = _catalog(directory)
+    return {name: os.path.join(directory, name + ".conf") for name in presets}
 
 
 def write_catalog(presets, dest, meta):
@@ -229,7 +220,6 @@ def write_catalog(presets, dest, meta):
     for key, value in meta.items():
         if key not in META_KEYS or not VALUE.fullmatch(value):
             raise CatalogError(f"CATALOG: {key} cannot be {value!r}")
-    cfg = config_helper()
     os.mkdir(dest)
     os.chmod(dest, 0o755)
     for name, data in presets.items():
@@ -245,36 +235,43 @@ def new_meta(fmt, origin, repo="", branch="", commit="", **more):
                 installed=time.strftime("%Y-%m-%d %H:%M"), **more)
 
 
-def _exchange(new, current):
-    """new and current change places in one step (renameat2's
-    RENAME_EXCHANGE): current is never missing or half written. Without a
-    current one, new is renamed."""
-    if not os.path.lexists(current):
-        os.rename(new, current)
-        return
-    config_helper().exchange_paths(new, current)
+_exchange = cfg.exchange_paths
 
 
-def switch(catalog, presets, meta, before=None):
+def _directory(path):
+    """Ensure path exists; set mode 0755 on any newly created directories regardless of umask."""
+    missing = []
+    cur = os.path.abspath(path)
+    while cur and not os.path.lexists(cur):
+        missing.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    os.makedirs(path, mode=0o755, exist_ok=True)
+    for d in reversed(missing):
+        os.chmod(d, 0o755)
+
+
+def switch(catalog, presets, meta):
     """presets and meta as the catalog at path catalog, switched in one step;
-    before(), once the new one is complete, before the switch. What an
-    interrupted switch left (catalog.new) is removed first."""
+    after removing any staging left by an interrupted switch."""
     _directory(os.path.dirname(catalog))
     staging = catalog + ".new"
-    shutil.rmtree(staging, ignore_errors=True)
+    lsys.remove_path(staging)
     write_catalog(presets, staging, meta)
-    if before:
-        before()
-    _exchange(staging, catalog)
-    shutil.rmtree(staging, ignore_errors=True)  # the one before, after an exchange
+    if os.path.lexists(catalog):
+        _exchange(staging, catalog)
+        lsys.remove_path(staging)  # the previous catalog
+    else:
+        os.rename(staging, catalog)
 
 
 def copy_catalog(src, dest):
     """An installed catalog (the live installer's) as a new system's (dest),
     validated and written whole. Never one made of nothing: a src that is not
     a catalog (missing, or without its CATALOG) is a CatalogError."""
-    presets = {name: _read(path) for name, path in read_catalog(src).items()}
-    meta = read_meta(src)
+    presets, meta = _catalog(src)
     if not meta:
         raise CatalogError(f"{src}: no catalog")
     switch(dest, presets, dict(meta, installed=time.strftime("%Y-%m-%d %H:%M")))
@@ -335,10 +332,10 @@ def _prepare_commit(apps_dir, commit, conf_dir, tmp_prefix):
         fmt, presets = validate_tree(tmp)
     catalog = os.path.join(apps_dir, "catalog")
     try:
-        old = {name: _read(path) for name, path in read_catalog(catalog).items()}
+        old, _ = _catalog(catalog)
     except (CatalogError, OSError):
         old = {}
-    new = {name: preset_values(name, data, fmt) for name, data in presets.items()}
+    new = {name: conf_values(data.decode("utf-8")) for name, data in presets.items()}
     todo = []
     for path in sorted(glob.glob(os.path.join(glob.escape(conf_dir), "*.conf"))):
         name = os.path.basename(path)[:-5]
@@ -349,17 +346,14 @@ def _prepare_commit(apps_dir, commit, conf_dir, tmp_prefix):
                 text = f.read()
         except (OSError, UnicodeDecodeError):
             continue
-        base = _preset_base(apps_dir, name, old)
+        base = _preset_base(os.path.join(apps_dir, "baseline", name + ".conf"), old.get(name))
         if base is None:
             continue
-        result, keys = merged(text, conf_values(base.decode("utf-8", "replace")), new[name])
-        todo.append((name, path, text, result, keys))
+        todo.append((name, path, text, conf_values(base.decode("utf-8", "replace"))))
     return fmt, presets, old, new, todo
 
 
-def conf_values(text):
-    """KEY -> VALUE of a configuration as locachy-app reads it."""
-    return config_helper().parse_conf_text(text)
+conf_values = cfg.parse_conf_text
 
 
 def packages(values):
@@ -378,14 +372,14 @@ def merged(text, base, new):
                if key not in GRANT_KEYS and current.get(key) == base.get(key) and new.get(key) != base.get(key)}
     if not changes:
         return text, []
-    return config_helper().edit_conf_bytes(text.encode(), changes).decode(), sorted(changes)
+    return cfg.edit_conf_bytes(text.encode(), changes).decode(), sorted(changes)
 
 
-def _preset_base(apps_dir, name, old):
+def _preset_base(path, old):
     try:
-        return _read(os.path.join(apps_dir, "baseline", name + ".conf"))
+        return _read(path)
     except (CatalogError, OSError):
-        return old.get(name)
+        return old
 
 
 def compare(apps_dir, commit, conf_dir, signers):
@@ -402,8 +396,9 @@ def compare(apps_dir, commit, conf_dir, signers):
         return None
     _fmt, _presets, _old, new, merged_list = _prepare_commit(apps_dir, commit, conf_dir, "locachy-apps-check-")
     preview, reviews, tor_reviews = [], [], []
-    for name, _, text, result, keys in merged_list:
+    for name, _, text, base in merged_list:
         current = conf_values(text)
+        result, keys = merged(text, base, new[name])
         if keys:
             preview.append((name, keys, packages(current), packages(conf_values(result))))
         for key in ("host", "tor", "own_tor"):
@@ -434,45 +429,38 @@ def apply(apps_dir, commit, conf_dir, signers, repo, branch):
     verify(apps_dir, commit, signers)
     fmt, presets, old, new, todo = _prepare_commit(apps_dir, commit, conf_dir, "locachy-apps-")
     baseline = os.path.join(apps_dir, "baseline")
-    config = config_helper()
 
-    def keep_bases():
-        # What each configuration followed stays its base, should the
-        # merges after the switch not all be done.
-        _directory(baseline)
-        for name, *_ in todo:
-            path = os.path.join(baseline, name + ".conf")
-            if name in old and not os.path.exists(path):
-                config.atomic_write_bytes(path, old[name], 0o644)
-
-    switch(os.path.join(apps_dir, "catalog"), presets, new_meta(fmt, "repository", repo, branch, commit), keep_bases)
+    # Keep the bases a configuration followed if the post-switch merge is interrupted.
+    _directory(baseline)
+    for name, *_ in todo:
+        path = os.path.join(baseline, name + ".conf")
+        if name in old and not os.path.exists(path):
+            cfg.atomic_write_bytes(path, old[name], 0o644)
+    switch(os.path.join(apps_dir, "catalog"), presets, new_meta(fmt, "repository", repo, branch, commit))
     changed = []
     runtime = os.environ.get("LOCACHY_APP_RUNTIME", "/run/locachy/apps")
     for name, path, *_ in todo:
         os.makedirs(os.path.join(runtime, name), mode=0o700, exist_ok=True)
-        with config.file_lock(os.path.join(runtime, name, "control.lock")):
-            base = _preset_base(apps_dir, name, old)
+        with cfg.file_lock(os.path.join(runtime, name, "control.lock")):
+            base_path = os.path.join(baseline, name + ".conf")
+            base = _preset_base(base_path, old.get(name))
             if base is None:
                 continue
-            keys = []
 
             def merge_current(original):
-                nonlocal keys
-                # The preview is not a grant snapshot. A revoke, another edit
-                # or removal since preview must never be overwritten by it.
-                try:
-                    text = original.decode("utf-8") if original is not None else None
-                except UnicodeDecodeError:
-                    text = None  # not one this merge reads: left as it is
-                if text is None:
-                    return config.UNCHANGED
-                result, keys = merged(text, conf_values(base.decode("utf-8", "replace")), new[name])
-                return result.encode() if keys else config.UNCHANGED
+                # A revoke or edit since preview must not be overwritten.
+                if original is not None:
+                    try:
+                        result, keys = merged(original.decode("utf-8"), conf_values(base.decode("utf-8", "replace")), new[name])
+                    except UnicodeDecodeError:
+                        return cfg.UNCHANGED
+                    if keys:
+                        changed.append((name, keys))
+                        return result.encode()
+                return cfg.UNCHANGED
 
-            config.transaction(path, merge_current)
-            if keys:
-                changed.append((name, keys))
-            config.atomic_write_bytes(os.path.join(baseline, name + ".conf"), presets[name], 0o644)
+            cfg.transaction(path, merge_current)
+            cfg.atomic_write_bytes(base_path, presets[name], 0o644)
     return changed
 
 
@@ -506,15 +494,12 @@ def bootstrap(legacy_dir, apps_dir=APPS_DIR, source_commit_file=SOURCE_COMMIT_FI
 
 def route_job(script, kind, args):
     """Route a fixed application job, returning 100 for the caller's inline path."""
-    from locachy_sys import load_helper
     try:
-        jobs = load_helper("locachy_jobs", script)
+        jobs = lsys.load_helper("locachy_jobs", script)
     except RuntimeError as exc:
         sys.exit(_("locachy-app: {error}").format(error=exc))
     try:
-        if jobs.execution_mode() in ("job", "offline"):
-            return 100
-        return jobs.submit(kind, args)
+        return jobs.route_application(kind, args)
     except (OSError, RuntimeError) as exc:
         msg = str(exc)
         if isinstance(exc, RuntimeError) and msg.startswith("job service: "):
@@ -529,18 +514,12 @@ def _gen_ino(cbase, name):
         return "-"
 
 
-def _recover_generation(cbase, state, cfg, sync_directory):
+def _recover_generation(cbase, state):
     try:
         with open(state, encoding="ascii") as f:
             fields = f.read().split()
     except FileNotFoundError:
         return
-    def _rm(name):
-        path = os.path.join(cbase, name)
-        if os.path.isdir(path) and not os.path.islink(path):
-            shutil.rmtree(path)
-        elif os.path.lexists(path):
-            os.unlink(path)
     if fields == ["build"]:
         for part in ("upper", "work", "built"):
             cur, new, old = (os.path.join(cbase, part + suf) for suf in ("", ".new", ".old"))
@@ -552,48 +531,44 @@ def _recover_generation(cbase, state, cfg, sync_directory):
                 os.rename(new, cur)
         if not all(os.path.lexists(os.path.join(cbase, part)) for part in ("upper", "work", "built")):
             raise RuntimeError(_("the pending build is incomplete"))
-        sync_directory(cbase)
+        lsys.sync_directory(cbase)
         for part in ("upper", "built"):
             old = os.path.join(cbase, part + ".old")
             if os.path.lexists(old):
-                _rm(part + ".prev")
+                lsys.remove_path(os.path.join(cbase, part + ".prev"))
                 os.rename(old, os.path.join(cbase, part + ".prev"))
-        _rm("work.old")
+        lsys.remove_path(os.path.join(cbase, "work.old"))
     elif len(fields) == 5 and fields[0] == "rollback":
-        upper, upper_prev, built, built_prev = fields[1:]
-        if (_gen_ino(cbase, "upper"), _gen_ino(cbase, "upper.prev")) == (upper, upper_prev):
-            (os.rename if upper == "-" else cfg.exchange_paths)(
-                os.path.join(cbase, "upper.prev" if upper == "-" else "upper"),
-                os.path.join(cbase, "upper" if upper == "-" else "upper.prev"))
-        elif _gen_ino(cbase, "upper") != upper_prev:
-            raise RuntimeError(_("upper does not match the pending rollback"))
-        cur_built = (_gen_ino(cbase, "built"), _gen_ino(cbase, "built.prev"))
-        if cur_built == (built, built_prev) and cur_built != (built_prev, built):
-            b, bp = os.path.join(cbase, "built"), os.path.join(cbase, "built.prev")
-            if built != "-" and built_prev != "-":
-                cfg.exchange_paths(b, bp)
-            else:
-                os.rename(b if built != "-" else bp, bp if built != "-" else b)
-        elif cur_built != (built_prev, built):
-            raise RuntimeError(_("build record does not match the pending rollback"))
-        _rm("work")
+        for part, (current, previous) in zip(("upper", "built"), (fields[1:3], fields[3:5])):
+            other = part + ".prev"
+            seen = (_gen_ino(cbase, part), _gen_ino(cbase, other))
+            if seen == (current, previous) and (part == "upper" or seen != (previous, current)):
+                a, b = (os.path.join(cbase, name) for name in (part, other))
+                if current == "-":
+                    os.rename(b, a)
+                elif part == "built" and previous == "-":
+                    os.rename(a, b)
+                else:
+                    cfg.exchange_paths(a, b)
+            elif seen[0] != previous or (part == "built" and seen[1] != current):
+                raise RuntimeError(_("build record does not match the pending rollback") if part == "built"
+                                   else _("upper does not match the pending rollback"))
+        lsys.remove_path(os.path.join(cbase, "work"))
         os.mkdir(os.path.join(cbase, "work"), 0o700)
     else:
         raise RuntimeError(_("unknown pending generation state"))
-    sync_directory(cbase)
+    lsys.sync_directory(cbase)
     os.unlink(state)
-    sync_directory(cbase)
+    lsys.sync_directory(cbase)
 
 
 def generation(operation, cbase):
     """Publish or recover a generation while the caller holds the app lock."""
     import ctypes
-    from locachy_sys import sync_directory
     if operation not in ("build", "rollback", "recover"):
         raise ValueError(_("unknown generation operation"))
-    cfg = config_helper()
     state = os.path.join(cbase, "generation.state")
-    _recover_generation(cbase, state, cfg, sync_directory)
+    _recover_generation(cbase, state)
     if operation == "recover":
         return
     if operation == "build":
@@ -604,15 +579,16 @@ def generation(operation, cbase):
             if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
                 error = ctypes.get_errno()
                 raise OSError(error, os.strerror(error), cbase)
-            sync_directory(fd)
+            lsys.sync_directory(fd)
         finally:
             os.close(fd)
         cfg.atomic_write_bytes(state, b"build\n", 0o600)
     else:
         if not os.path.isdir(os.path.join(cbase, "upper.prev")):
             raise RuntimeError(_("no previous build"))
-        cfg.atomic_write_bytes(state, f"rollback {_gen_ino(cbase, 'upper')} {_gen_ino(cbase, 'upper.prev')} {_gen_ino(cbase, 'built')} {_gen_ino(cbase, 'built.prev')}\n".encode(), 0o600)
-    _recover_generation(cbase, state, cfg, sync_directory)
+        identities = " ".join(_gen_ino(cbase, part) for part in ("upper", "upper.prev", "built", "built.prev"))
+        cfg.atomic_write_bytes(state, f"rollback {identities}\n".encode(), 0o600)
+    _recover_generation(cbase, state)
 
 
 def main(argv):

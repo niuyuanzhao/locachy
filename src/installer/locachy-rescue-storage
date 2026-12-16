@@ -9,6 +9,7 @@ No TPM enrollment/unlocking, filesystem repair, formatting or swap activation.
 """
 import argparse
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -56,52 +57,56 @@ def command(argv, secret=None, allowed=(0,)):
     return "" if secret is not None else result.stdout.decode("utf-8", errors="strict")
 
 
-def json_command(argv, key, allowed=(0,)):
-    text = command(argv, allowed=allowed)
-    try:
-        value = json.loads(text) if text.strip() else {key: []}
-        if not isinstance(value, dict) or not isinstance(value.get(key), list):
-            raise ValueError()
-        return value[key]
-    except (ValueError, TypeError):
-        raise RescueError(argv[0] + " returned invalid structured data.") from None
-
-
 def inventory():
     command(["udevadm", "settle", "--timeout=10"])
+    text = command(LSBLK)
     devices = {}
-    stack = [(json_command(LSBLK, "blockdevices"), "", "", "")]
-    while stack:
-        nodes, disk, parent, model = stack.pop()
-        for raw in reversed(nodes):
-            node = {k: v for k, v in raw.items() if k != "children"}
-            path = node.get("path", "")
-            if not isinstance(path, str) or not path.startswith("/dev/"):
+    try:
+        tree = json.loads(text).get("blockdevices") if text.strip() else []
+        if not isinstance(tree, list):
+            raise ValueError
+        ambiguous = set()
+        for node in lsys.flatten_blockdevices(tree):
+            path = node["path"]
+            if not path.startswith("/dev/"):
                 raise RescueError("lsblk returned an invalid device path.")
-            node["disk"] = path if node.get("type") == "disk" else disk
-            node["parent"] = parent
-            node["model"] = node.get("model") or model
-            # A device with multiple parents cannot be associated by disk.
+            parent = node.pop("_parent_path")
+            disk = path if node.get("type") == "disk" else devices.get(parent, {}).get("disk", "")
+            node.pop("_top_disk")
             if path in devices and devices[path]["parent"] != parent:
-                node["disk"] = ""
-            devices[path] = node
-            if raw.get("children"):
-                stack.append((raw["children"], node["disk"], path, node["model"]))
+                ambiguous.add(path)
+            devices[path] = dict(node, parent=parent, disk=disk,
+                                 model=node.get("model") or devices.get(parent, {}).get("model", ""))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise RescueError("lsblk returned invalid structured data.") from None
+    while ambiguous:
+        for path in ambiguous:
+            devices[path]["disk"] = ""
+        ambiguous = {n["path"] for n in devices.values() if n["disk"] and n["parent"] in ambiguous}
     return devices
 
 
 def probe(path):
-    text = command(["blkid", "-p", "-o", "export", path])
-    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    return lsys.probe_blkid(path, output=command)
 
 
-def mounts():
-    out, stack = [], list(reversed(json_command(FINDMNT, "filesystems")))
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        stack.extend(reversed(node.get("children") or []))
-    return out
+def find_mounts(argv, *, allowed=(0,)):
+    text = command(argv, allowed=allowed)
+    try:
+        nodes = json.loads(text).get("filesystems") if text.strip() else []
+        if not isinstance(nodes, list):
+            raise ValueError
+        out, stack = [], list(reversed(nodes))
+        while stack:
+            node = stack.pop()
+            out.append(node)
+            stack.extend(reversed(node.get("children") or []))
+        return out
+    except (AttributeError, TypeError, ValueError):
+        raise RescueError("findmnt returned invalid structured data.") from None
+
+
+mounts = partial(find_mounts, FINDMNT)
 
 
 def root_candidates(devices):
@@ -114,7 +119,7 @@ def public_device(node):
             "model": (node.get("model") or "").strip(), "size": int(node.get("size") or 0)}
 
 
-def unused(node, devices):
+def probe_unused(node, devices, *, luks_label=None, role=None):
     paths = {node["path"]}
     for _ in devices:
         paths.update(n["path"] for n in devices.values() if n["parent"] in paths)
@@ -127,20 +132,18 @@ def unused(node, devices):
     number = node.get("maj:min")
     if not number or any(m.get("maj:min") == number for m in mounts()):
         raise RescueError("Selected device is already mounted or has no stable identity.")
-
-
-def _check_luks_node(node, devices, label, role):
-    unused(node, devices)
     meta = probe(node["path"])
-    if (meta.get("TYPE"), meta.get("LABEL"), meta.get("VERSION")) != ("crypto_LUKS", label, "2"):
-        raise RescueError(f"{role} is not a LOCachy LUKS2 volume.")
-    uuid = meta.get("UUID", "")
-    if not UUID.fullmatch(uuid) or uuid != node.get("uuid"):
-        raise RescueError(f"{'Root' if label == 'locachy-crypt' else 'Swap'} LUKS UUID changed or is missing.")
-    if sum(n.get("uuid") == uuid for n in devices.values()) != 1:
-        raise RescueError("Root LUKS UUID is not unique; no device was guessed."
-                          if label == "locachy-crypt" else "Swap LUKS UUID is not unique.")
-    return uuid
+    if luks_label is not None:
+        if (meta.get("TYPE"), meta.get("LABEL"), meta.get("VERSION")) != ("crypto_LUKS", luks_label, "2"):
+            raise RescueError(f"{role} is not a LOCachy LUKS2 volume.")
+        uuid = meta.get("UUID", "")
+        kind = "Root" if luks_label == "locachy-crypt" else "Swap"
+        if not UUID.fullmatch(uuid) or uuid != node.get("uuid"):
+            raise RescueError(f"{kind} LUKS UUID changed or is missing.")
+        if sum(n.get("uuid") == uuid for n in devices.values()) != 1:
+            raise RescueError("Root LUKS UUID is not unique; no device was guessed."
+                              if kind == "Root" else "Swap LUKS UUID is not unique.")
+    return meta
 
 
 def private_directory(path):
@@ -366,22 +369,16 @@ class Storage:
         self.save()
         # unlock() opens the root mapper, mounts root, mounts the ESP, then
         # opens the swap mapper; undo exactly that backwards.
-        if identities["swap"]:
-            command(["cryptsetup", "close", self.data["swap"]["name"]])
-        self.data["swap"] = None
-        self.save()
-        if esp_mount:
-            command(["umount", "--", str(self.target / "efi")])
-        self.data["esp_mount"] = None
-        self.save()
-        if root_mount:
-            command(["umount", "--", str(self.target)])
-        self.data["mount"] = None
-        self.save()
-        if identities["root"]:
-            command(["cryptsetup", "close", self.data["root"]["name"]])
-        self.data["root"] = None
-        self.save()
+        for role, owned, command_prefix in (
+                ("swap", identities["swap"], ("cryptsetup", "close")),
+                ("esp_mount", esp_mount, ("umount", "--")),
+                ("mount", root_mount, ("umount", "--")),
+                ("root", identities["root"], ("cryptsetup", "close"))):
+            if owned:
+                field = "name" if role in identities else "target"
+                command([*command_prefix, self.data[role][field]])
+            self.data[role] = None
+            self.save()
         self.data = None
         self.save()
 
@@ -421,7 +418,7 @@ class Storage:
         node = next((n for n in candidates if n["path"] == device), None)
         if node is None:
             raise RescueError("Selected device is not a scanned LOCachy encrypted root.")
-        uuid = _check_luks_node(node, devices, "locachy-crypt", "Selected root")
+        uuid = probe_unused(node, devices, luks_label="locachy-crypt", role="Selected root")["UUID"]
         if expected and uuid != expected["uuid"]:
             raise RescueError("Root LUKS identity changed; repair was not enabled.")
         self.data = {"version": 1, "session": secrets.token_hex(16), "device": device, "uuid": uuid,
@@ -455,9 +452,8 @@ class Storage:
                 raise RescueError("Root mount access mode could not be verified.")
             self.check_identity()
             fstab = self.target_file("etc/fstab", optional=True)
-            entries = (json_command(["findmnt", "--fstab", "--tab-file", str(fstab), "--json", "--list",
-                                     "--output", "SOURCE,TARGET,FSTYPE"], "filesystems", allowed=(0, 1))
-                       if fstab else [])
+            entries = find_mounts(["findmnt", "--fstab", "--tab-file", str(fstab), "--json", "--list",
+                                   "--output", "SOURCE,TARGET,FSTYPE"], allowed=(0, 1)) if fstab else []
             related = {}
             for role, label in (("esp", "LOCACHY_EFI"), ("swap", "locachy-swap-crypt")):
                 refs = [e["source"] for e in entries if (e.get("target") == "/efi" if role == "esp"
@@ -493,8 +489,7 @@ class Storage:
             self.data["esp_reason"] = related.get("esp_reason", "No unique associated ESP was found.") if not esp else ""
             if esp:
                 try:
-                    unused(esp, devices)
-                    meta = probe(esp["path"])
+                    meta = probe_unused(esp, devices)
                     if (meta.get("TYPE") != "vfat" or not meta.get("UUID") or meta["UUID"] != esp.get("uuid")
                             or not esp.get("partuuid") or sum(n.get("uuid") == meta["UUID"] for n in devices.values()) != 1):
                         raise RescueError("Associated ESP identity is missing, changed or duplicated.")
@@ -534,7 +529,7 @@ class Storage:
             self.data["repair_blocked"] = not bool(esp)
             swap = related["swap"]
             if swap:
-                _check_luks_node(swap, devices, "locachy-swap-crypt", "Associated swap")
+                probe_unused(swap, devices, luks_label="locachy-swap-crypt", role="Associated swap")
                 swap_mapper = self.open_mapper("swap", swap, key, readonly=True)
                 inner_swap = probe(swap_mapper)
                 if inner_swap.get("TYPE") not in ("swap", "swsuspend") or inner_swap.get("LABEL") != "locachy-swap":
@@ -596,57 +591,6 @@ def read_key():
     return key
 
 
-def exec_target_terminal(target, term_env):
-    live_resolv = None
-    try:
-        if stat.S_ISREG(os.stat(UPSTREAM_RESOLV).st_mode):
-            with open(UPSTREAM_RESOLV, "r", encoding="utf-8", errors="ignore") as f:
-                if any(len(p) >= 2 and p[0] == "nameserver" for p in (line.split() for line in f)):
-                    live_resolv = UPSTREAM_RESOLV
-    except OSError:
-        pass
-    if not live_resolv:
-        try:
-            if stat.S_ISREG(os.stat(ETC_RESOLV).st_mode):
-                with open(ETC_RESOLV, "rb"):
-                    live_resolv = ETC_RESOLV
-        except OSError:
-            pass
-    binds = []
-    if live_resolv:
-        if live_resolv != ETC_RESOLV and os.path.isfile(ETC_RESOLV):
-            binds.append(ETC_RESOLV)
-        root = os.path.realpath(target)
-        cur = Path(root)
-        ok = True
-        for i, name in enumerate(("etc", "netns", "locachy-net", "resolv.conf")):
-            cur = cur / name
-            try:
-                mode = cur.lstat().st_mode
-            except OSError:
-                ok = False
-                break
-            want = stat.S_ISREG if i == 3 else stat.S_ISDIR
-            if stat.S_ISLNK(mode) or not want(mode):
-                ok = False
-                break
-        if ok and os.path.commonpath([root, os.path.realpath(cur)]) == root:
-            binds.append(str(cur))
-    if binds:
-        script = (
-            'src=$1; target=$2; shift 2; '
-            'for dst in "$@"; do /usr/bin/mount --bind -o ro -- "$src" "$dst" || exit 1; done; '
-            'exec /usr/bin/arch-chroot "$target" /bin/bash -l'
-        )
-        os.execve(
-            "/usr/bin/unshare",
-            ["unshare", "--mount", "--propagation", "private", "/bin/sh", "-c", script, "_",
-             live_resolv, str(target), *binds],
-            term_env,
-        )
-    os.execve("/usr/bin/arch-chroot", ["arch-chroot", str(target), "/bin/bash", "-l"], term_env)
-
-
 def main(argv=None):
     storage = Storage()
     try:
@@ -686,7 +630,53 @@ def main(argv=None):
                     "TERM": os.environ.get("TERM") or "xterm-256color",
                     "LOCACHY_RESCUE_TARGET": "1",
                 }
-                exec_target_terminal(storage.target, term_env)
+                target = storage.target
+                live_resolv = None
+                try:
+                    if stat.S_ISREG(os.stat(UPSTREAM_RESOLV).st_mode):
+                        with open(UPSTREAM_RESOLV, "r", encoding="utf-8", errors="ignore") as f:
+                            if any(len(p) >= 2 and p[0] == "nameserver" for p in (line.split() for line in f)):
+                                live_resolv = UPSTREAM_RESOLV
+                except OSError:
+                    pass
+                if not live_resolv:
+                    try:
+                        if stat.S_ISREG(os.stat(ETC_RESOLV).st_mode):
+                            with open(ETC_RESOLV, "rb"):
+                                live_resolv = ETC_RESOLV
+                    except OSError:
+                        pass
+                binds = []
+                if live_resolv:
+                    if live_resolv != ETC_RESOLV and os.path.isfile(ETC_RESOLV):
+                        binds.append(ETC_RESOLV)
+                    root = os.path.realpath(target)
+                    cur = Path(root)
+                    for name, want in (("etc", stat.S_ISDIR), ("netns", stat.S_ISDIR),
+                                       ("locachy-net", stat.S_ISDIR), ("resolv.conf", stat.S_ISREG)):
+                        cur = cur / name
+                        try:
+                            mode = cur.lstat().st_mode
+                        except OSError:
+                            break
+                        if not want(mode):
+                            break
+                    else:
+                        if os.path.commonpath([root, os.path.realpath(cur)]) == root:
+                            binds.append(str(cur))
+                if binds:
+                    script = (
+                        'src=$1; target=$2; shift 2; '
+                        'for dst in "$@"; do /usr/bin/mount --bind -o ro -- "$src" "$dst" || exit 1; done; '
+                        'exec /usr/bin/arch-chroot "$target" /bin/bash -l'
+                    )
+                    os.execve(
+                        "/usr/bin/unshare",
+                        ["unshare", "--mount", "--propagation", "private", "/bin/sh", "-c", script, "_",
+                         live_resolv, str(target), *binds],
+                        term_env,
+                    )
+                os.execve("/usr/bin/arch-chroot", ["arch-chroot", str(target), "/bin/bash", "-l"], term_env)
             result = storage.result(devices=devices)
     except RescueError as error:
         result = storage.result(ok=False, error=str(error))

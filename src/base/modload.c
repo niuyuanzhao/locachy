@@ -173,17 +173,10 @@ static char *name_of(const char *path)
     return name;
 }
 
-static unsigned int hash_str(const char *s)
-{
-    unsigned int h = 2166136261u;
-    for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
-    return h;
-}
-
 static struct module *find(const char *name)
 {
     if (mod_hash && mod_hash_size > 0) {
-        unsigned int mask = (unsigned int)(mod_hash_size - 1), slot = hash_str(name) & mask;
+        unsigned int mask = (unsigned int)(mod_hash_size - 1), slot = base_fnv1a(UINT64_C(14695981039346656037), name, strlen(name)) & mask;
         for (int probes = 0; probes < mod_hash_size; probes++, slot = (slot + 1) & mask) {
             int entry = mod_hash[slot];
             if (entry == 0) return NULL;
@@ -550,7 +543,7 @@ static int load_tables(void)
     if (table) {
         unsigned int mask = (unsigned int)(hsize - 1);
         for (int i = 0; i < nmodules; i++) {
-            unsigned int slot = hash_str(modules[i].name) & mask;
+            unsigned int slot = base_fnv1a(UINT64_C(14695981039346656037), modules[i].name, strlen(modules[i].name)) & mask;
             while (table[slot] != 0 && strcmp(modules[table[slot] - 1].name, modules[i].name) != 0)
                 slot = (slot + 1) & mask;
             if (table[slot] == 0) table[slot] = i + 1;

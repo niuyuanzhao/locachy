@@ -71,6 +71,7 @@ static int64_t test_monotonic_ms(void) { return fake_mono_ms; }
 #define base_tablet_state test_tablet_state
 #define panel_set_osk_state test_panel_set_osk_state
 #define rc_read test_rc_read
+#define rc_read_fields test_rc_read_fields
 #define rc_has test_rc_has
 #define rc_set test_rc_set
 #define say test_say
@@ -108,6 +109,7 @@ static int64_t test_monotonic_ms(void) { return fake_mono_ms; }
 #include <wayland-client.h>
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "file-io.h"
+#include "wl-layer.h"
 static void test_layer_set_size(struct zwlr_layer_surface_v1 *l, uint32_t w, uint32_t h)
 {
     (void)l; (void)w; (void)h;
@@ -124,6 +126,22 @@ static void test_surface_commit(struct wl_surface *s)
     (void)s;
     fake_commit_calls++;
 }
+static void test_layer_surface_resize(struct wl_layer_output *o, uint32_t w, uint32_t h, int32_t exclusive)
+{
+    if (!o || !o->surf || !o->layer) return;
+    int resized = w != o->requested_w || h != o->requested_h;
+    if (resized) {
+        o->requested_w = w;
+        o->requested_h = h;
+        test_layer_set_size(o->layer, w, h);
+    }
+    if (exclusive >= 0 && exclusive != o->requested_exclusive) {
+        o->requested_exclusive = exclusive;
+        test_layer_set_excl(o->layer, exclusive);
+    }
+    if (resized) test_surface_commit(o->surf);
+}
+#define wl_layer_surface_resize test_layer_surface_resize
 #define zwlr_layer_surface_v1_set_size test_layer_set_size
 #define zwlr_layer_surface_v1_set_exclusive_zone test_layer_set_excl
 #define wl_surface_commit test_surface_commit
@@ -134,6 +152,7 @@ static const char *const *fixture_rc;
 #include "../base/control-center-items.c"
 #include "../base/control-center.c"
 #include "../progs/bar.c"
+#undef wl_layer_surface_resize
 #undef zwlr_layer_surface_v1_set_size
 #undef zwlr_layer_surface_v1_set_exclusive_zone
 #undef wl_surface_commit
@@ -245,6 +264,19 @@ void say(const char *fmt, ...) { (void)fmt; }
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
     for (const char *const *p = fixture_rc; p && *p; p += 2) fn(p[0], p[1], arg);
+    return 0;
+}
+int rc_read_fields(struct conf_field *fields, size_t count)
+{
+    for (size_t i = 0; i < count; i++) fields[i].found = 0;
+    for (const char *const *p = fixture_rc; p && *p; p += 2) {
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(p[0], fields[i].name) != 0) continue;
+            if (fields[i].size == CONF_FIELD_BOOL) *(int *)fields[i].out = strcmp(p[1], "1") == 0;
+            else if (fields[i].size > 0) snprintf((char *)fields[i].out, fields[i].size, "%s", p[1]);
+            fields[i].found = 1;
+        }
+    }
     return 0;
 }
 int rc_has(const char *key)
@@ -704,8 +736,7 @@ static void test_overlay_stability_and_wait(void)
     ov.l.w = 1280;
     ov.l.h = 240;
     ov.l.configured = 1;
-    ov.excl = 240;
-    ov.excl_set = 1;
+    ov.l.requested_exclusive = 240;
     ov.mapped = 1;
 
     /* Same size and same exclusive zone: must NOT re-call set_exclusive_zone or set_size. */
@@ -713,13 +744,13 @@ static void test_overlay_stability_and_wait(void)
     int r = overlay_begin_px(&ov, NULL, 120, 0, 240, 240);
     assert(r == 0); /* no SHM global in test */
     assert(fake_set_size_calls == 0 && fake_set_excl_calls == 0 && fake_commit_calls == 0);
-    assert(ov.l.configured == 1 && ov.excl == 240 && ov.excl_set == 1);
+    assert(ov.l.configured == 1 && ov.l.requested_exclusive == 240);
 
     /* Same size, changed exclusive zone (dock -> float): updates exclusive zone once. */
     fake_set_excl_calls = 0;
     fake_last_excl = -999;
     overlay_begin_px(&ov, NULL, 120, 0, 240, 0);
-    assert(fake_set_excl_calls == 1 && fake_last_excl == 0 && ov.excl == 0 && ov.excl_set == 1);
+    assert(fake_set_excl_calls == 1 && fake_last_excl == 0 && ov.l.requested_exclusive == 0);
     overlay_begin_px(&ov, NULL, 120, 0, 240, 0);
     assert(fake_set_excl_calls == 1);
 

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-cursor.h>
@@ -73,13 +74,36 @@ void wl_noop_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint3
     (void)data; (void)p; (void)time; (void)axis; (void)value;
 }
 
-/* How far (x, y) lies into a rounded rectangle's corner circle: 0 outside
- * the corners' squares. */
-static int corner(int x, int y, int rx, int ry, int rw, int rh, int r, int *dx, int *dy)
+void wl_noop_touch_frame(void *data, struct wl_touch *t) { (void)data; (void)t; }
+
+struct wl_display *wl_display_connect_wait(int retries, int step_ms)
 {
-    *dx = x < rx + r ? rx + r - x : x >= rx + rw - r ? x - (rx + rw - r - 1) : 0;
-    *dy = y < ry + r ? ry + r - y : y >= ry + rh - r ? y - (ry + rh - r - 1) : 0;
-    return *dx && *dy;
+    if (retries < 1 || step_ms < 0) { errno = EINVAL; return NULL; }
+    for (int i = 0; i < retries; i++) {
+        struct wl_display *d = wl_display_connect(NULL);
+        if (d) return d;
+        if (i + 1 < retries && step_ms) {
+            struct timespec delay = { .tv_sec = step_ms / 1000, .tv_nsec = (step_ms % 1000) * 1000000L };
+            while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
+        }
+    }
+    return NULL;
+}
+
+/* The first pixel in a rounded row, using the same discrete circle on both edges. */
+static int rounded_inset(int row, int height, int radius)
+{
+    int edge = row < height - 1 - row ? row : height - 1 - row;
+    if (edge >= radius) return 0;
+    int64_t dy = radius - edge;
+    int64_t limit = (int64_t)radius * radius - dy * dy;
+    int lo = 0, hi = radius;
+    while (lo < hi) {
+        int mid = lo + (hi - lo + 1) / 2;
+        if ((int64_t)mid * mid <= limit) lo = mid;
+        else hi = mid - 1;
+    }
+    return radius - lo;
 }
 
 static void put_span(uint32_t *px, int W, int H, int x0, int x1, int y, uint32_t argb, int opaque)
@@ -98,79 +122,23 @@ static void put_span(uint32_t *px, int W, int H, int x0, int x1, int y, uint32_t
 
 void wl_draw_round_rect(uint32_t *px, int W, int H, int x, int y, int w, int h, int r, int line, uint32_t argb)
 {
-    if (w <= 0 || h <= 0) return;
-    uint32_t alpha = argb >> 24;
-    if (alpha == 0) return;
-    int opaque = alpha == 255;
-    if (r < 0) r = 0;
-    if (r * 2 > w) r = w / 2;
-    if (r * 2 > h) r = h / 2;
-    if (line > 0 && (2 * line >= w || 2 * line >= h)) line = 0;
-
-    if (line > 0) {
-        int ir = r > line ? r - line : 0;
-        int c = r > line ? r : line;
-        int r2 = r * r, ir2 = ir * ir;
-        /* Straight top and bottom strips between corners. */
-        for (int yy = y; yy < y + line; yy++) {
-            put_span(px, W, H, x + c, x + w - c, yy, argb, opaque);
-        }
-        for (int yy = y + h - line; yy < y + h; yy++) {
-            put_span(px, W, H, x + c, x + w - c, yy, argb, opaque);
-        }
-        /* Straight left and right strips between corners. */
-        for (int yy = y + c; yy < y + h - c; yy++) {
-            put_span(px, W, H, x, x + line, yy, argb, opaque);
-            put_span(px, W, H, x + w - line, x + w, yy, argb, opaque);
-        }
-        /* Four c x c corner boxes, clipped cleanly to [x, x+w) x [y, y+h). */
-        int cxs[2] = { x, x + w - c };
-        int cys[2] = { y, y + h - c };
-        for (int cyi = 0; cyi < 2; cyi++) {
-            int y0 = cys[cyi];
-            int y1 = cys[cyi] + c;
-            if (cyi == 1 && y0 < y + c) y0 = y + c;
-            if (y0 < 0) y0 = 0;
-            if (y1 > H) y1 = H;
-            for (int cxi = 0; cxi < 2; cxi++) {
-                int x0 = cxs[cxi];
-                int x1 = cxs[cxi] + c;
-                if (cxi == 1 && x0 < x + c) x0 = x + c;
-                if (x0 < 0) x0 = 0;
-                if (x1 > W) x1 = W;
-                for (int yy = y0; yy < y1; yy++) {
-                    uint32_t *row = px + (size_t)yy * (size_t)W;
-                    for (int xx = x0; xx < x1; xx++) {
-                        int dx, dy;
-                        if (corner(xx, yy, x, y, w, h, r, &dx, &dy) && dx * dx + dy * dy > r2) continue;
-                        int inside = xx >= x + line && xx < x + w - line && yy >= y + line && yy < y + h - line;
-                        int idx, idy;
-                        if (inside && !(corner(xx, yy, x + line, y + line, w - 2 * line, h - 2 * line, ir, &idx, &idy) &&
-                                        idx * idx + idy * idy > ir2)) {
-                            continue;
-                        }
-                        row[xx] = opaque ? argb : argb_blend(row[xx], argb);
-                    }
-                }
-            }
-        }
-        return;
-    }
-
+    if (w <= 0 || h <= 0 || !(argb >> 24)) return;
+    int max_r = (w < h ? w : h) / 2;
+    r = base_clamp(r, 0, max_r);
+    if (line <= 0 || line >= w - line || line >= h - line) line = 0;
+    int inner_r = r > line ? r - line : 0, opaque = (argb >> 24) == 255;
     int y0 = y < 0 ? 0 : y, y1 = y + h < H ? y + h : H;
-    int x0 = x < 0 ? 0 : x, x1 = x + w < W ? x + w : W;
-    int r2 = r * r;
     for (int yy = y0; yy < y1; yy++) {
-        if (yy >= y + r && yy < y + h - r) {
-            put_span(px, W, H, x0, x1, yy, argb, opaque);
-            continue;
+        int inset = rounded_inset(yy - y, h, r);
+        int left = x + inset, right = x + w - inset;
+        if (line && yy - y >= line && yy - y < h - line) {
+            int inner = line + rounded_inset(yy - y - line, h - 2 * line, inner_r);
+            if (inner > inset) {
+                put_span(px, W, H, left, x + inner, yy, argb, opaque);
+                left = x + w - inner;
+            } else continue; /* the inner row covers the entire outer row */
         }
-        uint32_t *row = px + (size_t)yy * (size_t)W;
-        for (int xx = x0; xx < x1; xx++) {
-            int dx, dy;
-            if (corner(xx, yy, x, y, w, h, r, &dx, &dy) && dx * dx + dy * dy > r2) continue;
-            row[xx] = opaque ? argb : argb_blend(row[xx], argb);
-        }
+        put_span(px, W, H, left, right, yy, argb, opaque);
     }
 }
 
@@ -179,14 +147,15 @@ void wl_draw_round_rect(uint32_t *px, int W, int H, int x, int y, int w, int h, 
 void wl_draw_text_over(uint32_t *px, int W, int H, int x, int y, const char *s, uint32_t fg,
                        const struct panel_font *f, int ch, int maxw)
 {
-    int tw = panel_text_width(s, f);
-    uint32_t *mask = tw > 0 && ch > 0 ? calloc((size_t)tw * (size_t)ch, 4) : NULL;
+    int tw = panel_text_width(s, f), cut = maxw < tw ? maxw : tw;
+    if (tw <= 0 || ch <= 0 || cut <= 0 || W <= 0 || H <= 0 || x >= W || y >= H ||
+        (int64_t)x + cut <= 0 || (int64_t)y + ch <= 0) return;
+    uint32_t *mask = calloc((size_t)tw * (size_t)ch, 4);
     if (!mask) return;
     panel_text(mask, tw, ch, tw, 0, 0, s, 0xFFFFFFFFu, 0xFF000000u, f);
     uint32_t rgb = fg & 0xFFFFFFu;
-    int cut = maxw < tw ? maxw : tw;
-    int y0 = y < 0 ? -y : 0, y1 = y + ch > H ? H - y : ch;
-    int x0 = x < 0 ? -x : 0, x1 = x + cut > W ? W - x : cut;
+    int y0 = y < 0 ? -y : 0, y1 = (int64_t)y + ch > H ? H - y : ch;
+    int x0 = x < 0 ? -x : 0, x1 = (int64_t)x + cut > W ? W - x : cut;
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *dst_row = px + (size_t)(y + yy) * (size_t)W;
         const uint32_t *m_row = mask + (size_t)yy * (size_t)tw;
@@ -260,8 +229,7 @@ static void shm_buf_free(struct wl_shm_buf *s)
 
 void wl_shm_buf_free_pair(struct wl_shm_buf bufs[2])
 {
-    shm_buf_free(&bufs[0]);
-    shm_buf_free(&bufs[1]);
+    for (int i = 0; i < 2; i++) shm_buf_free(&bufs[i]);
 }
 
 static int shm_pool_acquire(struct wl_shm *shm, struct wl_shm_buf *pool, size_t count, int w, int h,
@@ -305,13 +273,19 @@ int wl_shm_pool_acquire(struct wl_shm *shm, struct wl_shm_buf pair[2], int w, in
     return shm_pool_acquire(shm, pair, 2, w, h, format, label, out);
 }
 
-void wl_surface_commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
-                              int lw, int lh, int bw, int bh)
+static void commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
+                          int lw, int lh, const int damage[4])
 {
     wl_surface_attach(surf, buf, 0, 0);
     if (viewport) wp_viewport_set_destination(viewport, lw, lh);
-    wl_surface_damage_buffer(surf, 0, 0, bw, bh);
+    wl_surface_damage_buffer(surf, damage[0], damage[1], damage[2], damage[3]);
     wl_surface_commit(surf);
+}
+
+static void wl_surface_commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
+                                     int lw, int lh, int bw, int bh)
+{
+    commit_buffer(surf, viewport, buf, lw, lh, (int[]){ 0, 0, bw, bh });
 }
 
 static void shm_frame_done(void *data, struct wl_callback *cb, uint32_t time)
@@ -374,11 +348,9 @@ void wl_shm_frame_end(struct wl_shm_frame *frame, const int damage[4])
     } else {
         munmap(frame->px, frame->size);
     }
-    wl_surface_attach(frame->surface, frame->buffer, 0, 0);
-    if (frame->viewport) wp_viewport_set_destination(frame->viewport, frame->logical_w, frame->logical_h);
-    if (damage) wl_surface_damage_buffer(frame->surface, damage[0], damage[1], damage[2], damage[3]);
-    else wl_surface_damage_buffer(frame->surface, 0, 0, frame->w, frame->h);
-    wl_surface_commit(frame->surface);
+    const int full_damage[] = { 0, 0, frame->w, frame->h };
+    commit_buffer(frame->surface, frame->viewport, frame->buffer, frame->logical_w, frame->logical_h,
+                  damage ? damage : full_damage);
     *frame = (struct wl_shm_frame){0};
 }
 

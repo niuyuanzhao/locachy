@@ -139,22 +139,6 @@ struct bat_model {
  * Safe little-endian readers
  * -------------------------------------------------------------------------- */
 
-static uint32_t read_u32_le(const uint8_t *p)
-{
-    return (uint32_t)p[0] |
-           ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
-}
-
-static float read_f32_le(const uint8_t *p)
-{
-    uint32_t u = read_u32_le(p);
-    float f;
-    memcpy(&f, &u, sizeof f);
-    return f;
-}
-
 /* --------------------------------------------------------------------------
  * Safe FlatBuffer reader
  * -------------------------------------------------------------------------- */
@@ -172,17 +156,15 @@ struct fb_table {
 };
 
 /* Read 2 or 4 little-endian unsigned bytes from fb at off; -1 if out of bounds. */
-static int fb_read_le(const struct fb_buf *fb, size_t off, size_t n, uint32_t *out)
+static int fb_read_u(const struct fb_buf *fb, size_t off, size_t n, uint32_t *out)
 {
-    if (off > fb->len || n > fb->len - off)
-        return -1;
-    const uint8_t *p = fb->data + off;
-    *out = n == 2 ? (uint32_t)p[0] | ((uint32_t)p[1] << 8) : read_u32_le(p);
+    if (n > sizeof *out || off > fb->len || n > fb->len - off) return -1;
+    uint32_t value = 0;
+    for (size_t i = 0; i < n; i++) value |= (uint32_t)fb->data[off + i] << (8 * i);
+    *out = value;
     return 0;
 }
 
-/* Returns 1 and writes field's absolute offset if present, 0 if absent/default,
- * -1 if out of bounds. */
 static int fb_field_pos(const struct fb_buf *fb, const struct fb_table *t,
                         size_t field_idx, size_t field_size, size_t *out_pos)
 {
@@ -192,7 +174,7 @@ static int fb_field_pos(const struct fb_buf *fb, const struct fb_table *t,
     size_t vslot = 4 + 2 * field_idx;
     if (vslot + 2 > t->vtable_len)
         return 0;
-    if (fb_read_le(fb, t->vtable_pos + vslot, 2, &foff) < 0)
+    if (fb_read_u(fb, t->vtable_pos + vslot, 2, &foff) < 0)
         return -1;
     if (foff == 0)
         return 0;
@@ -203,47 +185,25 @@ static int fb_field_pos(const struct fb_buf *fb, const struct fb_table *t,
     return 1;
 }
 
-/* Dereference a uoffset32 stored at `slot_pos`. */
-static int fb_follow_uoff(const struct fb_buf *fb, size_t slot_pos, size_t *target)
-{
-    uint32_t rel;
-    if (fb_read_le(fb, slot_pos, 4, &rel) < 0 || rel == 0 || (size_t)rel > fb->len - slot_pos)
-        return -1;
-    *target = slot_pos + (size_t)rel;
-    return 0;
-}
-
-/* Read a vector field: returns 1 if present (setting data_pos and count),
- * 0 if absent, -1 if malformed/out of bounds. */
-static int fb_field_vector(const struct fb_buf *fb, const struct fb_table *t,
-                           size_t field_idx, size_t elem_size,
-                           size_t *data_pos, uint32_t *count)
-{
-    size_t slot, vec_pos, total_bytes;
-    uint32_t n;
-    int r = fb_field_pos(fb, t, field_idx, 4, &slot);
-    if (r <= 0)
-        return r;
-    if (fb_follow_uoff(fb, slot, &vec_pos) < 0 || fb_read_le(fb, vec_pos, 4, &n) < 0 ||
-        __builtin_mul_overflow((size_t)n, elem_size, &total_bytes) ||
-        vec_pos + 4 > fb->len || total_bytes > fb->len - (vec_pos + 4))
-        return -1;
-    *data_pos = vec_pos + 4;
-    *count = n;
-    return 1;
-}
-
-/* A vector field with min..max elements: 0 (setting data_pos and count);
- * -1 when absent (if min > 0), malformed, or outside [min, max].
- * With min == 0 and max == 0, verifies the vector is absent or empty. */
+/* Read a vector field with min..max elements: 0 (setting data_pos and count);
+ * -1 when absent (if min > 0), malformed, or outside [min, max]. */
 static int fb_vec_n(const struct fb_buf *fb, const struct fb_table *t, size_t field_idx, size_t elem_size,
                     uint32_t min, uint32_t max, size_t *data_pos, uint32_t *count)
 {
+    size_t slot, total_bytes;
+    uint32_t rel, n = 0;
+    int r = fb_field_pos(fb, t, field_idx, 4, &slot);
+    if (r < 0 || (!r && min > 0)) return -1;
     size_t pos = 0;
-    uint32_t n = 0;
-    int r = fb_field_vector(fb, t, field_idx, elem_size, &pos, &n);
-    if (r < 0 || (r == 0 && min > 0) || (r > 0 && (n < min || n > max)))
-        return -1;
+    if (r > 0) {
+        if (fb_read_u(fb, slot, 4, &rel) < 0 || !rel || (size_t)rel > fb->len - slot) return -1;
+        size_t vec_pos = slot + (size_t)rel;
+        if (fb_read_u(fb, vec_pos, 4, &n) < 0 || n < min || n > max ||
+            __builtin_mul_overflow((size_t)n, elem_size, &total_bytes) ||
+            vec_pos + 4 > fb->len || total_bytes > fb->len - (vec_pos + 4))
+            return -1;
+        pos = vec_pos + 4;
+    }
     if (data_pos) *data_pos = pos;
     if (count) *count = n;
     return 0;
@@ -258,8 +218,8 @@ static int fb_field_uint(const struct fb_buf *fb, const struct fb_table *t,
     int r = fb_field_pos(fb, t, field_idx, field_size, &pos);
     if (r < 0)
         return -1;
-    *out = !r ? 0 : field_size == 1 ? fb->data[pos] : read_u32_le(fb->data + pos);
-    return 0;
+    *out = 0;
+    return r ? fb_read_u(fb, pos, field_size, out) : 0;
 }
 
 /* Decode the table a uoffset32 at slot_pos refers to (a table field's slot,
@@ -269,7 +229,11 @@ static int fb_table_at(const struct fb_buf *fb, size_t slot_pos, struct fb_table
     size_t pos, vpos;
     uint32_t voff_u, vlen, tlen;
     int32_t voff;
-    if (fb_follow_uoff(fb, slot_pos, &pos) < 0 || fb_read_le(fb, pos, 4, &voff_u) < 0)
+    uint32_t rel;
+    if (fb_read_u(fb, slot_pos, 4, &rel) < 0 || !rel || (size_t)rel > fb->len - slot_pos)
+        return -1;
+    pos = slot_pos + (size_t)rel;
+    if (fb_read_u(fb, pos, 4, &voff_u) < 0)
         return -1;
     memcpy(&voff, &voff_u, sizeof voff);
     if (voff >= 0) {
@@ -282,7 +246,7 @@ static int fb_table_at(const struct fb_buf *fb, size_t slot_pos, struct fb_table
             return -1;
         vpos = pos + (size_t)neg;
     }
-    if (fb_read_le(fb, vpos, 2, &vlen) < 0 || fb_read_le(fb, vpos + 2, 2, &tlen) < 0 ||
+    if (fb_read_u(fb, vpos, 2, &vlen) < 0 || fb_read_u(fb, vpos + 2, 2, &tlen) < 0 ||
         vlen < 4 || (vlen & 1u) != 0 || tlen < 4 ||
         vpos > fb->len || (size_t)vlen > fb->len - vpos ||
         pos > fb->len || (size_t)tlen > fb->len - pos)
@@ -291,20 +255,11 @@ static int fb_table_at(const struct fb_buf *fb, size_t slot_pos, struct fb_table
     return 0;
 }
 
-/* A table field: 1 if present (decoded into *out), 0 if absent, -1 if malformed. */
-static int fb_field_table(const struct fb_buf *fb, const struct fb_table *t,
-                          size_t field_idx, struct fb_table *out)
-{
-    size_t slot;
-    int r = fb_field_pos(fb, t, field_idx, 4, &slot);
-    return r <= 0 ? r : fb_table_at(fb, slot, out) < 0 ? -1 : 1;
-}
-
 /* The int32 tensor index stored at pos: 0 if it names one of g's tensors. */
 static int fb_tensor_idx(const struct fb_buf *fb, const struct tfl_graph *g, size_t pos, int32_t *idx)
 {
     uint32_t u;
-    if (fb_read_le(fb, pos, 4, &u) < 0)
+    if (fb_read_u(fb, pos, 4, &u) < 0)
         return -1;
     memcpy(idx, &u, sizeof *idx);
     return *idx >= 0 && (size_t)*idx < g->n_tensors ? 0 : -1;
@@ -375,7 +330,7 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
         size_t unused;
         if (fb_table_at(&fb, bufs_pos + (size_t)i * 4, &bt) < 0 ||
             fb_field_pos(&fb, &bt, 1, 8, &unused) != 0 || fb_field_pos(&fb, &bt, 2, 8, &unused) != 0 ||
-            fb_field_vector(&fb, &bt, 0, 1, &raw_bufs[i].data_pos, &raw_bufs[i].data_len) < 0)
+            fb_vec_n(&fb, &bt, 0, 1, 0, UINT32_MAX, &raw_bufs[i].data_pos, &raw_bufs[i].data_len) < 0)
             goto fail;
     }
 
@@ -401,7 +356,9 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
             goto fail;
         /* Tensor.quantization (field 4): allow absent or empty table, reject
          * non-empty scale/zero_point/details. */
-        int rq = fb_field_table(&fb, &tt, 4, &qt);
+        size_t qslot;
+        int rq = fb_field_pos(&fb, &tt, 4, 4, &qslot);
+        if (rq > 0 && fb_table_at(&fb, qslot, &qt) < 0) goto fail;
         if (rq < 0 || (rq > 0 && (fb_vec_n(&fb, &qt, 2, 4, 0, 0, NULL, NULL) < 0 ||
                                   fb_vec_n(&fb, &qt, 3, 8, 0, 0, NULL, NULL) < 0 ||
                                   fb_field_uint(&fb, &qt, 4, 1, &qdt) < 0 || qdt != 0)))
@@ -412,7 +369,7 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
         ten->ndims = shape_n;
         for (uint32_t d = 0; d < shape_n; d++) {
             uint32_t dim_u;
-            if (fb_read_le(&fb, shape_pos + (size_t)d * 4, 4, &dim_u) < 0)
+            if (fb_read_u(&fb, shape_pos + (size_t)d * 4, 4, &dim_u) < 0)
                 goto fail;
             memcpy(&ten->dims[d], &dim_u, sizeof ten->dims[d]);
             if (ten->dims[d] <= 0 ||
@@ -432,7 +389,9 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
             !(ten->const_data = malloc(expected_bytes)))
             goto fail;
         for (size_t e = 0; e < elems; e++) {
-            ten->const_data[e] = read_f32_le(buf + rb->data_pos + e * 4);
+            uint32_t bits;
+            if (fb_read_u(&fb, rb->data_pos + e * 4, 4, &bits) < 0) goto fail;
+            memcpy(&ten->const_data[e], &bits, sizeof bits);
             if (!isfinite(ten->const_data[e]))
                 goto fail;
         }
@@ -478,12 +437,14 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
          * builtin_options_2 (field 11). */
         if (fb_table_at(&fb, opvec_pos + (size_t)i * 4, &opt) < 0 ||
             fb_field_uint(&fb, &opt, 0, 4, &oc_idx) < 0 || oc_idx >= n_opcodes ||
-            fb_field_vector(&fb, &opt, 1, 4, &ins_pos, &n_ins) <= 0 ||
+            fb_vec_n(&fb, &opt, 1, 4, 1, UINT32_MAX, &ins_pos, &n_ins) < 0 ||
             fb_vec_n(&fb, &opt, 2, 4, 1, 1, &outs_pos, &n_outs) < 0 ||
             fb_tensor_idx(&fb, g, outs_pos, &out_t) < 0 || g->tensors[out_t].const_data ||
             fb_field_uint(&fb, &opt, 3, 1, &opts_type) < 0)
             goto fail;
-        int has_opts = fb_field_table(&fb, &opt, 4, &bot);
+        size_t oslot;
+        int has_opts = fb_field_pos(&fb, &opt, 4, 4, &oslot);
+        if (has_opts > 0 && fb_table_at(&fb, oslot, &bot) < 0) goto fail;
         if (has_opts < 0 || (opts_type == TFL_OPTS_NONE) != (has_opts == 0) ||
             fb_vec_n(&fb, &opt, 5, 1, 0, 0, NULL, NULL) < 0 ||
             fb_field_uint(&fb, &opt, 11, 1, &opts2_type) < 0 || opts2_type != 0)
@@ -504,7 +465,7 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
             if (fb_tensor_idx(&fb, g, ins_pos + 4, &w_t) < 0 || !g->tensors[w_t].const_data)
                 goto fail;
             if (n_ins == 3) {
-                if (fb_read_le(&fb, ins_pos + 8, 4, &b_u) < 0)
+                if (fb_read_u(&fb, ins_pos + 8, 4, &b_u) < 0)
                     goto fail;
                 memcpy(&b_t, &b_u, sizeof b_t);
             }
@@ -625,15 +586,6 @@ static int pb_read_bytes(struct pb_slice *s, struct pb_slice *sub)
     return 0;
 }
 
-static int pb_read_fixed32(struct pb_slice *s, float *out)
-{
-    if (s->len - s->pos < 4)
-        return -1;
-    *out = read_f32_le(s->data + s->pos);
-    s->pos += 4;
-    return 0;
-}
-
 static int pb_skip_field(struct pb_slice *s, uint32_t wire_type)
 {
     uint64_t dummy;
@@ -644,34 +596,6 @@ static int pb_skip_field(struct pb_slice *s, uint32_t wire_type)
     if (!skip || s->len - s->pos < skip)
         return -1;
     s->pos += skip;
-    return 0;
-}
-
-static char *pb_dup_string(const struct pb_slice *sub)
-{
-    /* Reject embedded NUL bytes so C-string lookups stay exact. */
-    if (memchr(sub->data, '\0', sub->len) != NULL)
-        return NULL;
-    char *p = malloc(sub->len + 1);
-    if (!p)
-        return NULL;
-    if (sub->len > 0)
-        memcpy(p, sub->data, sub->len);
-    p[sub->len] = '\0';
-    return p;
-}
-
-static int grow_array(void **ptr, size_t *cap, size_t elem_size, size_t max_elems)
-{
-    size_t new_cap = *cap ? (*cap <= max_elems / 2 ? *cap * 2 : max_elems)
-                          : (max_elems < 16 ? max_elems : 16);
-    if (new_cap <= *cap)
-        return -1;
-    void *np = reallocarray(*ptr, new_cap, elem_size);
-    if (!np)
-        return -1;
-    *ptr = np;
-    *cap = new_cap;
     return 0;
 }
 
@@ -699,9 +623,11 @@ static int parse_map_entry(struct pb_slice s, uint32_t value_wt, struct pb_entry
         if (fn == 1 && wt == 2) {
             if (pb_read_bytes(&s, &sub) < 0)
                 return -1;
+            if (memchr(sub.data, '\0', sub.len)) return -1;
+            char *name = strndup((const char *)sub.data, sub.len);
+            if (!name) return -1;
             free(out->name);
-            if (!(out->name = pb_dup_string(&sub)))
-                return -1;
+            out->name = name;
         } else if (fn != 2 || wt != value_wt) {
             if (pb_skip_field(&s, wt) < 0)
                 return -1;
@@ -711,8 +637,12 @@ static int parse_map_entry(struct pb_slice s, uint32_t value_wt, struct pb_entry
             uint32_t lo = (uint32_t)raw;
             memcpy(&out->index, &lo, sizeof out->index);
         } else if (wt == 5) {
-            if (pb_read_fixed32(&s, &out->divisor) < 0 || !isfinite(out->divisor))
-                return -1;
+            uint32_t bits;
+            const struct fb_buf view = { s.data, s.len };
+            if (fb_read_u(&view, s.pos, 4, &bits) < 0) return -1;
+            s.pos += 4;
+            memcpy(&out->divisor, &bits, sizeof out->divisor);
+            if (!isfinite(out->divisor)) return -1;
         } else {
             /* Boundaries message: field 1 is repeated float (packed or unpacked,
              * finite only), merged across repeated submessages up to PB_MAX_BOUNDARIES. */
@@ -736,12 +666,24 @@ static int parse_map_entry(struct pb_slice s, uint32_t value_wt, struct pb_entry
                         return -1;
                     continue;
                 }
-                while (floats.pos < floats.len) {
+                size_t add = floats.len / 4;
+                if (add > PB_MAX_BOUNDARIES - out->count) return -1;
+                if (out->count + add > cap) {
+                    size_t next = cap ? 2 * cap : 16;
+                    if (next < out->count + add) next = out->count + add;
+                    if (next > PB_MAX_BOUNDARIES) next = PB_MAX_BOUNDARIES;
+                    float *nb = realloc(out->boundaries, next * sizeof *nb);
+                    if (!nb) return -1;
+                    out->boundaries = nb;
+                    cap = next;
+                }
+                const struct fb_buf view = { floats.data, floats.len };
+                for (size_t off = 0; off < floats.len; off += 4) {
+                    uint32_t bits;
                     float v;
-                    if (pb_read_fixed32(&floats, &v) < 0 || !isfinite(v) ||
-                        (out->count == cap &&
-                         grow_array((void **)&out->boundaries, &cap, sizeof *out->boundaries, PB_MAX_BOUNDARIES) < 0))
-                        return -1;
+                    if (fb_read_u(&view, off, 4, &bits) < 0) return -1;
+                    memcpy(&v, &bits, sizeof v);
+                    if (!isfinite(v)) return -1;
                     out->boundaries[out->count++] = v;
                 }
             }
@@ -770,9 +712,15 @@ static int parse_preproc(struct preproc_cfg *p, const uint8_t *buf, size_t len)
         if (pb_next_tag(&s, &fn, &wt) < 0 || fn > PB_LISTS || wt != 2 || pb_read_bytes(&s, &sub) < 0)
             return -1;
         struct pb_list *l = &p->list[fn - 1];
-        if ((value_wt[fn - 1] < 0 ? !(e.name = pb_dup_string(&sub))
-                                  : parse_map_entry(sub, (uint32_t)value_wt[fn - 1], &e) < 0) ||
-            (l->n == l->cap && grow_array((void **)&l->v, &l->cap, sizeof *l->v, PB_MAX_ENTRIES) < 0)) {
+        if (l->n == l->cap) {
+            size_t next = l->cap ? (l->cap <= PB_MAX_ENTRIES / 2 ? l->cap * 2 : PB_MAX_ENTRIES) : 16;
+            struct pb_entry *nv = next > l->cap ? realloc(l->v, next * sizeof *nv) : NULL;
+            if (!nv) return -1;
+            l->v = nv;
+            l->cap = next;
+        }
+        if (value_wt[fn - 1] < 0 ? (memchr(sub.data, '\0', sub.len) || !(e.name = strndup((const char *)sub.data, sub.len)))
+                                 : parse_map_entry(sub, (uint32_t)value_wt[fn - 1], &e) < 0) {
             free(e.name);
             free(e.boundaries);
             return -1;
@@ -852,30 +800,6 @@ struct work_feat {
     char str[32];
 };
 
-/* The index of the feature named name among wf[0..n), or n. */
-static size_t wf_find(const struct work_feat *wf, size_t n, const char *name)
-{
-    size_t j = 0;
-    while (j < n && strcmp(wf[j].name, name) != 0)
-        j++;
-    return j;
-}
-
-/* Set vec at the feature index of "prefix" or, with a non-empty suffix,
- * "prefix_suffix" (upstream FeatureFullname); a key with no index is ignored. */
-static int set_vector_key(const struct preproc_cfg *p, float *vec,
-                          const char *prefix, const char *suffix, float value)
-{
-    char *key = NULL;
-    if (suffix && *suffix && asprintf(&key, "%s_%s", prefix, suffix) < 0)
-        return -1;
-    const struct pb_entry *e = find_entry(p, PB_FEATURE_INDICES, key ? key : prefix);
-    if (e)
-        vec[e->index] = value;
-    free(key);
-    return 0;
-}
-
 static int preprocess_features(const struct preproc_cfg *p,
                                const struct bat_feature *feats, size_t n,
                                float *vec)
@@ -885,107 +809,78 @@ static int preprocess_features(const struct preproc_cfg *p,
     int ret = -1;
 
     memset(vec, 0, p->vec_size * sizeof *vec);
-
     if (n > 0) {
-        if (!feats)
+        if (!feats || !(wf = calloc(n, sizeof *wf)))
             return -1;
-        wf = calloc(n, sizeof *wf);
-        if (!wf)
-            return -1;
-        /* Deduplicate input features by name (last write wins, matching
-         * protobuf RankerExample map<string, Feature>). */
+        /* Deduplicate input features by name (last write wins). */
         for (size_t i = 0; i < n; i++) {
             const struct bat_feature *src = &feats[i];
-            if (!src->name || !isfinite(src->value))
-                goto out;
+            if (!src->name || !isfinite(src->value)) goto out;
             if (src->kind == BAT_FEAT_INT32
                     ? src->value < (double)INT32_MIN || src->value > (double)INT32_MAX
                     : src->kind != BAT_FEAT_FLOAT || src->value < -(double)FLT_MAX ||
                           src->value > (double)FLT_MAX)
                 goto out;
-            size_t slot = wf_find(wf, n_wf, src->name);
-            if (slot == n_wf)
-                n_wf++;
+            size_t slot = 0;
+            while (slot < n_wf && strcmp(wf[slot].name, src->name)) slot++;
+            if (slot == n_wf) n_wf++;
             wf[slot] = src->kind == BAT_FEAT_INT32
                            ? (struct work_feat){ .name = src->name, .kind = WF_INT32, .i32 = (int32_t)src->value }
                            : (struct work_feat){ .name = src->name, .kind = WF_FLOAT, .f32 = (float)src->value };
         }
     }
 
-    /* Step 1: AddMissingFeatures (example_preprocessing.cc lines 49-61).
-     * For every name in config.missing_features not present in the example,
-     * emit "_MissingFeature_<name>" = 1.0 if present in feature_indices. */
+    /* Missing features emit "_MissingFeature_<name>" = 1.0 when indexed. */
     const struct pb_list *missing = &p->list[PB_MISSING_FEATURES];
     for (size_t i = 0; i < missing->n; i++) {
-        if (wf_find(wf, n_wf, missing->v[i].name) == n_wf &&
-            set_vector_key(p, vec, "_MissingFeature", missing->v[i].name, 1.0f) < 0)
-            goto out;
+        size_t j = 0;
+        while (j < n_wf && strcmp(wf[j].name, missing->v[i].name)) j++;
+        if (j < n_wf) continue;
+        char *key = NULL;
+        const char *name = missing->v[i].name;
+        if (*name && asprintf(&key, "_MissingFeature_%s", name) < 0) goto out;
+        const struct pb_entry *e = find_entry(p, PB_FEATURE_INDICES, key ? key : "_MissingFeature");
+        if (e) vec[e->index] = 1.0f;
+        free(key);
     }
 
-    /* Step 2: NormalizeFeatures (example_preprocessing.cc lines 107-128).
-     * Runs before AddBucketizedFeatures in upstream ExamplePreprocessor::Process
-     * (lines 42-46). If present as int32 or float: divide by divisor (failing if
-     * divisor == 0, matching AcceptablePreprocessResult rejecting kNormalizerIsZero),
-     * clamp to [-1.0f, 1.0f], and replace the feature as float. */
+    /* Upstream ExamplePreprocessor::Process order per feature:
+     * Normalize -> Bucketize -> ConvertToString -> Vectorize. */
     for (size_t j = 0; j < n_wf; j++) {
-        const struct pb_entry *nr = find_entry(p, PB_NORMALIZERS, wf[j].name);
-        if (!nr)
-            continue;
-        if (nr->divisor == 0.0f)
-            goto out;
-        float val = (wf[j].kind == WF_INT32 ? (float)wf[j].i32 : wf[j].f32) / nr->divisor;
-        if (val < -1.0f)
-            val = -1.0f;
-        else if (val > 1.0f)
-            val = 1.0f;
-        wf[j].kind = WF_FLOAT;
-        wf[j].f32 = val;
-    }
-
-    /* Step 3: AddBucketizedFeatures (example_preprocessing.cc lines 63-105).
-     * For each present feature in config.bucketizers (int32 or float): find the
-     * first index where value < boundaries[index] (or boundaries.size() if none)
-     * and replace the feature with string(index). */
-    for (size_t j = 0; j < n_wf; j++) {
-        const struct pb_entry *b = find_entry(p, PB_BUCKETIZERS, wf[j].name);
-        if (!b)
-            continue;
-        float val = wf[j].kind == WF_INT32 ? (float)wf[j].i32 : wf[j].f32;
-        size_t idx = 0;
-        while (idx < b->count && !(val < b->boundaries[idx]))
-            idx++;
-        wf[j].kind = WF_STRING;
-        snprintf(wf[j].str, sizeof wf[j].str, "%zu", idx);
-    }
-
-    /* Step 4: ConvertToStringFeatures (example_preprocessing.cc lines 130-156).
-     * Int32 becomes decimal string; string stays string; float is rejected
-     * (upstream sets kNonConvertibleToStringFeatureType, which
-     * AcceptablePreprocessResult rejects). */
-    for (size_t j = 0; j < n_wf; j++) {
-        if (!find_entry(p, PB_CONVERT_TO_STRING, wf[j].name) || wf[j].kind == WF_STRING)
-            continue;
-        if (wf[j].kind != WF_INT32)
-            goto out;
-        wf[j].kind = WF_STRING;
-        snprintf(wf[j].str, sizeof wf[j].str, "%d", wf[j].i32);
-    }
-
-    /* Step 5: Vectorization via ExampleFloatIterator semantics
-     * (example_preprocessing.cc lines 158-231).
-     * - int32/float -> key is feature_name, value is float(value)
-     * - string      -> key is FeatureFullname(feature_name, string_value), value 1.0
-     * Missing feature_indices entries are ignored (kNoFeatureIndexFound is
-     * accepted by AcceptablePreprocessResult). */
-    for (size_t j = 0; j < n_wf; j++) {
-        int str = wf[j].kind == WF_STRING;
-        float num = wf[j].kind == WF_INT32 ? (float)wf[j].i32 : wf[j].f32;
-        if (set_vector_key(p, vec, wf[j].name, str ? wf[j].str : NULL, str ? 1.0f : num) < 0)
-            goto out;
+        struct work_feat *f = &wf[j];
+        const struct pb_entry *nr = find_entry(p, PB_NORMALIZERS, f->name);
+        if (nr) {
+            if (nr->divisor == 0.0f) goto out;
+            float val = (f->kind == WF_INT32 ? (float)f->i32 : f->f32) / nr->divisor;
+            f->kind = WF_FLOAT;
+            f->f32 = val < -1.0f ? -1.0f : val > 1.0f ? 1.0f : val;
+        }
+        const struct pb_entry *b = find_entry(p, PB_BUCKETIZERS, f->name);
+        if (b) {
+            float val = f->kind == WF_INT32 ? (float)f->i32 : f->f32;
+            size_t idx = 0;
+            while (idx < b->count && !(val < b->boundaries[idx])) idx++;
+            f->kind = WF_STRING;
+            snprintf(f->str, sizeof f->str, "%zu", idx);
+        }
+        if (find_entry(p, PB_CONVERT_TO_STRING, f->name) && f->kind != WF_STRING) {
+            if (f->kind != WF_INT32) goto out;
+            f->kind = WF_STRING;
+            snprintf(f->str, sizeof f->str, "%d", f->i32);
+        }
+        if (f->kind == WF_STRING) {
+            char *key = NULL;
+            if (asprintf(&key, "%s_%s", f->name, f->str) < 0) goto out;
+            const struct pb_entry *e = find_entry(p, PB_FEATURE_INDICES, key);
+            if (e) vec[e->index] = 1.0f;
+            free(key);
+        } else {
+            const struct pb_entry *e = find_entry(p, PB_FEATURE_INDICES, f->name);
+            if (e) vec[e->index] = f->kind == WF_INT32 ? (float)f->i32 : f->f32;
+        }
     }
 
     ret = 0;
-
 out:
     free(wf);
     return ret;
@@ -1002,6 +897,8 @@ static int run_graph(const struct tfl_graph *g, const float *input_vec,
     if (!slots)
         return -1;
     int ret = -1;
+    double *exp_values = NULL;
+    size_t exp_cap = 0;
 
     for (size_t i = 0; i < g->n_tensors; i++) {
         if (g->tensors[i].const_data) {
@@ -1046,6 +943,12 @@ static int run_graph(const struct tfl_graph *g, const float *input_vec,
             size_t dim = (size_t)op->in_dim;
             size_t batch = (size_t)op->batch_dim;
             double beta = (double)op->beta;
+            if (dim > exp_cap) {
+                double *grown = realloc(exp_values, dim * sizeof *grown);
+                if (!grown) goto out;
+                exp_values = grown;
+                exp_cap = dim;
+            }
 
             for (size_t n = 0; n < batch; n++) {
                 const float *xn = x + n * dim;
@@ -1058,14 +961,11 @@ static int run_graph(const struct tfl_graph *g, const float *input_vec,
                 double sum = 0.0;
                 for (size_t c = 0; c < dim; c++) {
                     double e = exp(((double)xn[c] - (double)max_val) * beta);
+                    exp_values[c] = e;
                     sum += e;
                 }
-                if (!(sum > 0.0) || !isfinite(sum))
-                    goto out;
-                for (size_t c = 0; c < dim; c++) {
-                    double e = exp(((double)xn[c] - (double)max_val) * beta);
-                    yn[c] = (float)(e / sum);
-                }
+                if (!(sum > 0.0) || !isfinite(sum)) goto out;
+                for (size_t c = 0; c < dim; c++) yn[c] = (float)(exp_values[c] / sum);
             }
         } else {
             goto out;
@@ -1086,6 +986,7 @@ out:
         if (slots[i] && slots[i] != g->tensors[i].const_data)
             free(slots[i]);
     }
+    free(exp_values);
     free(slots);
     return ret;
 }
