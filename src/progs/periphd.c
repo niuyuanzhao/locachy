@@ -27,10 +27,14 @@
 #include <unistd.h>
 
 #define PEER_MAX 24
+#define OUTGOING_RESERVE 8 /* slots incoming connections never take */
+#define SETUP_MAX 8        /* incoming connections not yet authenticated */
+#define SETUP_PER_SOURCE 2 /* of those, from one address */
 #define LISTENER_MAX 16
 #define CTL_MAX 16
 #define SETUP_MS 5000
 #define PING_MS 5000
+#define PING_MISSES 3 /* ping intervals without any pong before a live session is closed */
 #define TX_LIMIT (2u * (PERIPH_FRAME_MAX + PERIPH_WIRE_HEADER))
 #define HI_WATER PERIPH_CONTROL_MAX
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
@@ -66,6 +70,8 @@ struct peer {
     int64_t deadline, write_deadline, next_ping, ping_ns, mock_next;
     uint64_t generation;
     uint32_t clock_unc_us, mock_seq;
+    unsigned missed_pongs;
+    uint8_t source[20]; /* incoming: IPv6 (or v4-mapped) address and scope */
     enum kind kind;
     uint16_t slot, wire_slot;
     char dev_id[PERIPH_ID_MAX];
@@ -83,7 +89,8 @@ static struct daemon {
     uint16_t port;
     uid_t primary_uid;
     uint64_t next_generation;
-    int mock_cam, stop, reload, dirty;
+    int64_t refusal_logged;
+    int mock_cam, stop, reload, dirty, ping_ms;
     int control, sig, route, listeners[LISTENER_MAX];
     SSL_CTX *server;
     struct peer peers[PEER_MAX];
@@ -208,15 +215,45 @@ static void peer_close(struct peer *p, const char *reason)
     *p = (struct peer){ .fd = -1, .ctl = -1 };
 }
 
-static struct peer *peer_new(int fd, SSL_CTX *ctx, int outgoing)
+/* Outgoing when from is NULL. An incoming connection is unauthenticated
+ * until pin_peer() accepts its certificate: bound those per source address
+ * and in total, and leave OUTGOING_RESERVE slots to the sessions the operator
+ * starts, so connections that never finish TLS cannot hold every slot. */
+static struct peer *peer_new(int fd, SSL_CTX *ctx, const struct sockaddr_storage *from)
 {
-    for (size_t i = 0; i < ARRAY_LEN(d.peers); i++) {
+    int outgoing = !from;
+    uint8_t source[sizeof d.peers[0].source] = {0};
+    const char *refused = NULL;
+    if (from) {
+        if (from->ss_family == AF_INET6) {
+            const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)from;
+            memcpy(source, &v6->sin6_addr, sizeof v6->sin6_addr);
+            memcpy(source + sizeof v6->sin6_addr, &v6->sin6_scope_id, sizeof v6->sin6_scope_id);
+        } else if (from->ss_family == AF_INET) {
+            source[10] = source[11] = 0xff;
+            memcpy(source + 12, &((const struct sockaddr_in *)from)->sin_addr, 4);
+        }
+        unsigned incoming = 0, setups = 0, same = 0;
+        for (size_t i = 0; i < ARRAY_LEN(d.peers); i++) {
+            const struct peer *p = &d.peers[i];
+            if (p->fd < 0 || p->outgoing) continue;
+            incoming++;
+            if (p->phase > HANDSHAKE) continue;
+            setups++;
+            same += !memcmp(p->source, source, sizeof source);
+        }
+        refused = incoming >= PEER_MAX - OUTGOING_RESERVE ? "incoming session limit reached" :
+            setups >= SETUP_MAX ? "too many connections are still in the TLS handshake" :
+            same >= SETUP_PER_SOURCE ? "too many handshakes from one address" : NULL;
+    }
+    for (size_t i = 0; !refused && i < ARRAY_LEN(d.peers); i++) {
         struct peer *p = &d.peers[i];
         if (p->fd >= 0) continue;
         *p = (struct peer){ .fd = fd, .ctl = -1, .adapter_fd = -1, .outgoing = outgoing, .slot = (uint16_t)(i + 1),
                             .phase = HANDSHAKE, .deadline = base_monotonic_ms() + SETUP_MS,
                             .read_wait = outgoing ? POLLOUT : POLLIN, .write_wait = POLLOUT,
                             .clock_unc_us = UINT32_MAX, .generation = ++d.next_generation };
+        memcpy(p->source, source, sizeof source);
         p->ssl = SSL_new(ctx);
         if (!p->ssl || !SSL_set_fd(p->ssl, fd)) { peer_close(p, NULL); return NULL; }
         if (outgoing) SSL_set_connect_state(p->ssl);
@@ -224,6 +261,11 @@ static struct peer *peer_new(int fd, SSL_CTX *ctx, int outgoing)
         return p;
     }
     close(fd);
+    int64_t now = base_monotonic_ms();
+    if (from && now >= d.refusal_logged) {
+        d.refusal_logged = now + SETUP_MS; /* A flood must not flood the log. */
+        fprintf(stderr, "periphd: refusing incoming peer connections: %s\n", refused ? refused : "no free session slot");
+    }
     return NULL;
 }
 
@@ -256,8 +298,8 @@ static int record_read(int dir, const char *file, const char *id, int client, st
     struct json_object *j = read_object(dir, file);
     if (!j) return -1;
     const char *peer = jobj_str_strict(j, "peer_id"), *name = jobj_str_strict(j, "name");
-    const char *fp = jobj_str_strict(j, "client_cert_sha256");
-    if (client && jobj_get(j, "host_cert_sha256")) fp = jobj_str_strict(j, "host_cert_sha256");
+    /* Outgoing sessions pin the certificate the peer serves as a host. */
+    const char *fp = jobj_str_strict(j, client ? "host_cert_sha256" : "client_cert_sha256");
     struct json_object *scopes = jobj_arr(j, "scopes");
     size_t peer_len = peer ? strspn(peer, lowercase_hex) : 0;
     int rc = -1;
@@ -412,8 +454,10 @@ static void put_mode(struct json_object *j, const struct periph_cam_mode *m)
     if (m->fmt) json_object_object_add(j, "fmt", json_object_new_int64(m->fmt));
 }
 
-static const char *const hid_numbers[] = { "vid", "pid", "bustype", "version", "country", "has_gamepad_sibling" };
+static const char *const hid_numbers[] = { "vid", "pid", "bustype", "version", "country" };
 
+/* A peer's descriptor is judged by its fields alone (periph_hid_classify);
+ * no claim the peer makes about the device widens what is accepted. */
 static int get_hid(struct json_object *j, struct periph_hid_dev *h)
 {
     const char *name = jobj_str_strict(j, "name");
@@ -427,15 +471,9 @@ static int get_hid(struct json_object *j, struct periph_hid_dev *h)
         if (jobj_int_range(j, hid_numbers[i], 0, UINT16_MAX, &value)) return -1;
         *fields[i] = (uint16_t)value;
     }
-    const char *sibling = hid_numbers[ARRAY_LEN(fields)];
-    if (jobj_get(j, sibling)) {
-        if (jobj_int_range(j, sibling, 0, 1, &value)) return -1;
-        h->has_gamepad_sibling = (int)value;
-    }
     h->rdesc_len = (uint16_t)(hex_len / 2);
     struct periph_hid_info info;
-    if (periph_hid_classify(h->rdesc, h->rdesc_len, &info) ||
-        !periph_hid_controller_allowed(&info, h->has_gamepad_sibling)) return -1;
+    if (periph_hid_classify(h->rdesc, h->rdesc_len, &info) || !periph_hid_controller_allowed(&info, 1)) return -1;
     base_copy_z(h->name, sizeof h->name, name);
     return 0;
 }
@@ -558,6 +596,7 @@ static int control_frame(struct peer *p, struct json_object *j)
             if (rtt >= 0 && rtt / 2000 <= UINT32_MAX) p->clock_unc_us = (uint32_t)(rtt / 2000);
             p->ping_ns = 0;
         }
+        p->missed_pongs = 0; /* Any answer shows the peer is still processing. */
         return 0;
     }
     if (!strcmp(type, "detach") && live(p)) return 1;
@@ -593,7 +632,7 @@ static int control_frame(struct peer *p, struct json_object *j)
                 desc[2 * h->rdesc_len] = '\0';
                 json_object_object_add(res, "name", json_object_new_string(text_ok(h->name, sizeof h->name) ? h->name : h->id));
                 json_object_object_add(res, "rdesc", json_object_new_string(desc));
-                const uint16_t fields[] = { h->vid, h->pid, h->bustype, h->version, h->country, !!h->has_gamepad_sibling };
+                const uint16_t fields[] = { h->vid, h->pid, h->bustype, h->version, h->country };
                 for (size_t k = 0; k < ARRAY_LEN(fields); k++)
                     json_object_object_add(res, hid_numbers[k], json_object_new_int64(fields[k]));
                 rc = 0;
@@ -783,8 +822,15 @@ static void tick(struct peer *p, const struct pollfd *adapter, int64_t now)
     if (!live(p)) return;
     if (!adapter_ready && p->hid_import && periph_hid_import_expire(p->hid_import, now, EIO) < 0) { peer_close(p, "Local UHID adapter failed"); return; }
     if (now >= p->next_ping) {
+        /* TCP alone notices a vanished peer only after minutes, while an
+         * imported controller would keep its last buttons held. Closing
+         * destroys the UHID device, which releases them. */
+        if (p->ping_ns && ++p->missed_pongs >= PING_MISSES) {
+            peer_close(p, "Peer stopped answering keepalive pings");
+            return;
+        }
         p->ping_ns = realtime_ns();
-        p->next_ping = now + PING_MS;
+        p->next_ping = now + d.ping_ms;
         char ping[64];
         int pn = snprintf(ping, sizeof ping, "{\"type\":\"ping\",\"t_send_ns\":%" PRId64 "}", p->ping_ns);
         if (pn <= 0 || queue(p, PERIPH_MSG_JSON, ping, (uint32_t)pn)) { peer_close(p, "Peer transmit queue is full"); return; }
@@ -980,7 +1026,11 @@ static int admit_operator(const struct base_peer_id *id, const char *path, void 
            !strstr(path, "service_tailnet_ssh") && !strstr(path, "tailnet-ssh");
 }
 
-static void control(int fd)
+/* Called as soon as a connection is accepted, so a local process that is not
+ * the operator is refused at once and never holds a request slot. Returns 1
+ * if an admitted connection has not sent its request yet; otherwise the
+ * connection is answered and closed (or handed to a peer session). */
+static int control(int fd)
 {
     struct ucred cred;
     socklen_t len = sizeof cred;
@@ -996,6 +1046,7 @@ static void control(int fd)
 
     char req[2048], reply[PERIPH_CONTROL_MAX], *v[9];
     ssize_t size = base_packet_recv(fd, req, sizeof req - 1, NULL, 0, NULL, MSG_DONTWAIT);
+    if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
     int n = size > 0 ? base_packet_fields(req, (size_t)size, v, ARRAY_LEN(v)) : -1;
     const char *error = "Invalid control command";
     reply[0] = '\0';
@@ -1013,7 +1064,7 @@ static void control(int fd)
             if (!live(p)) continue;
             int w = snprintf(reply + used, sizeof reply - used, "%u\t%s\t%s\t%s\t%s\t%" PRIu32 "\n",
                 p->slot, p->outgoing ? "import" : "export", kind_names[p->kind], p->dev_id, p->record.name, p->clock_unc_us);
-            if (w < 0 || (size_t)w >= sizeof reply - used) { ctl_reply(fd, "error Session list is too large\n"); return; }
+            if (w < 0 || (size_t)w >= sizeof reply - used) { ctl_reply(fd, "error Session list is too large\n"); return 0; }
             used += (size_t)w;
         }
         error = NULL;
@@ -1071,7 +1122,8 @@ static void control(int fd)
             }
             if (!ctx) {
                 freeaddrinfo(a);
-                error = "No valid client identity and certificate pin for this paired peer";
+                error = "No valid client identity and certificate pin for this paired peer; "
+                        "save its pairing token with locachy-pair export-client";
             } else {
                 int sfd = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
                 enum address_class cls = address_class(a->ai_addr);
@@ -1100,7 +1152,7 @@ static void control(int fd)
                     SSL_CTX_free(ctx);
                     error = allowed ? "Cannot connect to paired peer" : "No permitted Tailscale or Thunderbolt route to peer";
                 } else {
-                    struct peer *p = peer_new(sfd, ctx, 1);
+                    struct peer *p = peer_new(sfd, ctx, NULL);
                     SSL_CTX_free(ctx);
                     if (!p) error = "Cannot create TLS session (connection limit or TLS setup failure)";
                     else {
@@ -1110,7 +1162,7 @@ static void control(int fd)
                         p->kind = kind;
                         p->mode = mode;
                         if (!list) base_copy_z(p->dev_id, sizeof p->dev_id, v[4]);
-                        return; /* The live TLS operation now owns fd. */
+                        return 0; /* The live TLS operation now owns fd. */
                     }
                 }
             }
@@ -1118,9 +1170,10 @@ static void control(int fd)
     }
     if (error) snprintf(reply, sizeof reply, "error %s\n", error);
     ctl_reply(fd, reply);
-    return;
+    return 0;
 denied:
     ctl_reply(fd, "error Only root and the local host operator may control peripheral sharing\n");
+    return 0;
 }
 
 static void signal_event(int sig, void *arg)
@@ -1186,6 +1239,9 @@ int main(int argc, const char **argv)
     for (size_t i = 0; i < ARRAY_LEN(env_dst); i++) *env_dst[i] = env_default(env_names[i], env_defs[i]);
     d.mock_hid = d.test ? env_default("LOCACHY_PERIPH_TEST_MOCK_HID", NULL) : NULL;
     d.mock_cam = d.test && !strcmp(env_default("LOCACHY_PERIPH_TEST_MOCK_CAM", "0"), "1");
+    /* A shorter keepalive lets the loopback test observe a silent peer. */
+    d.ping_ms = d.test ? decimal(env_default("LOCACHY_PERIPH_TEST_PING_MS", ""), 100, PING_MS) : PING_MS;
+    if (d.ping_ms < 0) d.ping_ms = PING_MS;
     d.primary_uid = d.test && geteuid() ? geteuid() : 1000;
     d.sig = d.route = d.control = -1;
     for (size_t i = 0; i < ARRAY_LEN(d.peers); i++) d.peers[i].fd = -1;
@@ -1241,15 +1297,17 @@ int main(int argc, const char **argv)
         int tls_pending[PEER_MAX] = {0};
         for (size_t i = 0; i < ARRAY_LEN(f); i++) f[i] = (struct pollfd){ .fd = -1 };
         f[SIGNAL] = (struct pollfd){ d.sig, POLLIN, 0 };
-        f[CONTROL] = (struct pollfd){ d.control, POLLIN, 0 };
         f[ROUTE] = (struct pollfd){ d.route, POLLIN, 0 };
         for (size_t i = 0; i < ARRAY_LEN(d.listeners); i++) f[LISTENER + i] = (struct pollfd){ d.listeners[i], POLLIN, 0 };
-        int timeout = -1;
+        int timeout = -1, free_cmd = 0;
         int64_t now = base_monotonic_ms();
         for (size_t i = 0; i < ARRAY_LEN(cmd); i++) if (cmd[i].fd >= 0) {
             f[CMD + i] = (struct pollfd){ cmd[i].fd, POLLIN, 0 };
             wait_until(&timeout, now, cmd[i].deadline);
-        }
+        } else free_cmd = 1;
+        /* With every slot waiting, new connections stay in the backlog rather
+         * than waking the loop; a slot frees within SETUP_MS. */
+        f[CONTROL] = (struct pollfd){ free_cmd ? d.control : -1, POLLIN, 0 };
         for (size_t i = 0; i < ARRAY_LEN(d.peers); i++) {
             struct peer *p = &d.peers[i];
             if (p->fd < 0) continue;
@@ -1281,7 +1339,7 @@ int main(int argc, const char **argv)
         if (f[SIGNAL].revents && base_signalfd_drain(d.sig, signal_event, NULL) < 0) { result = 1; break; }
         if (d.stop) break;
         for (size_t i = 0; i < ARRAY_LEN(cmd); i++) if (cmd[i].fd >= 0) {
-            if (f[CMD + i].revents & POLLIN) { control(cmd[i].fd); cmd[i].fd = -1; }
+            if (f[CMD + i].revents & POLLIN) { if (!control(cmd[i].fd)) cmd[i].fd = -1; }
             else if (f[CMD + i].revents || now >= cmd[i].deadline) { close(cmd[i].fd); cmd[i].fd = -1; }
         }
         /* Accept requests before servicing remote data; an already queued
@@ -1290,9 +1348,7 @@ int main(int argc, const char **argv)
             if (cmd[i].fd >= 0) continue;
             int cfd = accept4(d.control, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (cfd < 0) break;
-            struct pollfd ready = { cfd, POLLIN, 0 };
-            if (poll(&ready, 1, 0) > 0 && (ready.revents & POLLIN)) control(cfd);
-            else { cmd[i].fd = cfd; cmd[i].deadline = now + SETUP_MS; }
+            if (control(cfd)) { cmd[i].fd = cfd; cmd[i].deadline = now + SETUP_MS; }
         }
         if (d.reload) { reload(); d.reload = 0; }
         else if (f[ROUTE].revents & POLLIN) {
@@ -1300,8 +1356,10 @@ int main(int argc, const char **argv)
             for (int i = 0; i < 16 && recv(d.route, buf, sizeof buf, MSG_DONTWAIT) >= 0; i++) {}
             listeners_open();
         } else for (size_t i = 0; i < ARRAY_LEN(d.listeners); i++) if (f[LISTENER + i].revents & POLLIN) {
-            int lfd = accept4(d.listeners[i], NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-            if (lfd >= 0) (void)peer_new(lfd, d.server, 0);
+            struct sockaddr_storage from = {0};
+            socklen_t from_len = sizeof from;
+            int lfd = accept4(d.listeners[i], (struct sockaddr *)&from, &from_len, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            if (lfd >= 0) (void)peer_new(lfd, d.server, &from);
         }
         for (size_t i = 0; i < ARRAY_LEN(d.peers); i++) {
             struct peer *p = &d.peers[i];

@@ -3,6 +3,7 @@
 #include "base.h"
 #include "periph.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -42,6 +43,18 @@ static const uint8_t descriptor[] = {
     0x09, 0x31, 0x91, 0x02, /* Y output, one byte */
     0x09, 0x32, 0xb1, 0x02, /* Z feature, one byte, no Report ID item */
     0xc0
+};
+/* Well-formed descriptors that hid-input would map to KEY_POWER, and to
+ * BTN_LEFT..BTN_MIDDLE with REL_X/REL_Y. */
+static const uint8_t power_key[] = {
+    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x01, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x81, 0x81, 0x02, 0x75, 0x06, 0x95, 0x01,
+    0x81, 0x03, 0xc0,
+};
+static const uint8_t pointer[] = {
+    0x05, 0x01, 0x09, 0x00, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x11, 0x29, 0x13, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x75, 0x05, 0x95, 0x01, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30,
+    0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xc0,
 };
 
 static void terminate(pid_t *pid)
@@ -171,6 +184,7 @@ static void start(struct host *h)
         setenv("LOCACHY_PERIPH_TEST_LISTEN", "127.0.0.1:0", 1) ||
         setenv("LOCACHY_PERIPH_TEST_MOCK_HID", h == &a ? hid_fixture : "", 1) ||
         setenv("LOCACHY_PERIPH_TEST_MOCK_CAM", h == &a ? "1" : "0", 1) ||
+        setenv("LOCACHY_PERIPH_TEST_PING_MS", "1000", 1) ||
         setenv("LOCACHY_PERIPH_UHID_PATH", uhid_path, 1)) _exit(126);
     execl(program, "periphd", (char *)NULL);
     _exit(127);
@@ -340,6 +354,54 @@ static void absent(const char *name, const char *reason)
     check(lstat(name, &st) < 0 && errno == ENOENT, reason);
 }
 
+/* User plus system CPU time of a process, in clock ticks (proc(5) fields 14, 15). */
+static unsigned long long cpu_ticks(pid_t pid)
+{
+    char file[64], text[1024];
+    unsigned long long user = 0, sys = 0;
+    snprintf(file, sizeof file, "/proc/%ld/stat", (long)pid);
+    const char *end = base_read_text(file, text, sizeof text) >= 0 ? strrchr(text, ')') : NULL;
+    check(end && sscanf(end + 1, "%*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &user, &sys) == 2,
+          "read daemon CPU time");
+    return user + sys;
+}
+
+/* Idle local connections in all 16 request slots (periphd CTL_MAX) must
+ * neither make the daemon spin on its listening socket nor lose a request
+ * queued behind them. */
+static void control_slots(const struct host *h)
+{
+    int idle[16], fd = -1;
+    for (size_t i = 0; i < COUNT(idle); i++)
+        check((idle[i] = base_unix_connect(h->sock, SOCK_SEQPACKET, NULL)) >= 0, "open idle control connection");
+    poll(NULL, 0, 200);
+    char req[64], reply[256];
+    ssize_t len = base_packet_pack(req, sizeof req, (const char *const[]){ "status", NULL });
+    check(len > 0 && (fd = base_unix_connect(h->sock, SOCK_SEQPACKET, NULL)) >= 0 &&
+          !base_packet_send(fd, req, (size_t)len, NULL, 0, 0), "queue a request behind the full slots");
+    unsigned long long before = cpu_ticks(h->pid);
+    poll(NULL, 0, 1000);
+    check((cpu_ticks(h->pid) - before) * 4 < (unsigned long long)sysconf(_SC_CLK_TCK),
+          "daemon sleeps while every control slot is held");
+    for (size_t i = 0; i < COUNT(idle); i++) close(idle[i]);
+    check(wait_event(fd, base_monotonic_ms() + LIMIT_MS) &&
+          base_packet_recv(fd, reply, sizeof reply, NULL, 0, NULL, MSG_DONTWAIT) > 3 && !memcmp(reply, "ok\n", 3),
+          "queued request is served once a slot frees");
+    close(fd);
+}
+
+/* A TCP connection to the TLS port from 127.0.0.2 that never starts TLS. */
+static int silent_tcp(int port)
+{
+    const struct sockaddr_in from = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000002) };
+    const struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+                                    .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check(fd >= 0 && !bind(fd, (const struct sockaddr *)&from, sizeof from) &&
+          !connect(fd, (const struct sockaddr *)&to, sizeof to), "connect from 127.0.0.2 without TLS");
+    return fd;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) { fprintf(stderr, "Usage: %s PATH-TO-PERIPHD\n", argv[0]); return 2; }
@@ -358,7 +420,7 @@ int main(int argc, char **argv)
     hex(desc, descriptor, sizeof descriptor);
     snprintf(text, sizeof text, "{\"id\":\"hid-test\",\"name\":\"Test Controller\",\"path\":\"%s\","
              "\"vid\":4660,\"pid\":43981,\"bustype\":3,\"version\":258,\"country\":0,"
-             "\"rdesc\":\"%s\",\"has_gamepad_sibling\":0}\n", raw_path, desc);
+             "\"rdesc\":\"%s\"}\n", raw_path, desc);
     char valid_hid[sizeof text];
     snprintf(valid_hid, sizeof valid_hid, "%s", text);
     write_text(hid_fixture, valid_hid);
@@ -372,6 +434,8 @@ int main(int argc, char **argv)
     start(&b);
     int port = await_port(&a);
     check(port > 0 && await_port(&b) > 0, "both rootless TLS listeners publish their ephemeral ports");
+    control_slots(&b);
+    puts("PASS control requests wait without spinning while every request slot is held");
     char endpoint[32];
     snprintf(endpoint, sizeof endpoint, "127.0.0.1:%d", port);
     const char *const list[] = { "remote-list", a_id, endpoint, NULL };
@@ -381,14 +445,18 @@ int main(int argc, char **argv)
     expect_cli(&a, (const char *const[]){ "list", NULL }, text, sizeof text, 0, "local device list");
     check(strstr(text, "hid\thid-test\tTest Controller\n") && strstr(text, "camera\tcam-test\tTest Camera\t64x48@30\n"),
           "both local device classes are present");
-    const char *const bad_descs[] = { "", "050", "05010905A101C0" };
+    char power_hex[sizeof power_key * 2 + 1], pointer_hex[sizeof pointer * 2 + 1];
+    hex(power_hex, power_key, sizeof power_key);
+    hex(pointer_hex, pointer, sizeof pointer);
+    const char *const bad_descs[] = { "", "050", "05010905A101C0", power_hex, pointer_hex };
     for (size_t i = 0; i < COUNT(bad_descs); i++) {
         snprintf(text, sizeof text, "{\"id\":\"hid-test\",\"name\":\"Test Controller\",\"path\":\"%s\","
                  "\"vid\":4660,\"pid\":43981,\"bustype\":3,\"version\":258,\"country\":0,"
-                 "\"rdesc\":\"%s\",\"has_gamepad_sibling\":0}\n", raw_path, bad_descs[i]);
+                 "\"rdesc\":\"%s\"}\n", raw_path, bad_descs[i]);
         write_text(hid_fixture, text);
         expect_cli(&a, (const char *const[]){ "list", NULL }, text, sizeof text, 0, "list with invalid HID metadata");
-        check(!strstr(text, "hid\t") && strstr(text, "camera\t"), "HID requires nonempty even lowercase descriptor hex");
+        check(!strstr(text, "hid\t") && strstr(text, "camera\t"),
+              "HID requires nonempty even lowercase descriptor hex whose fields map only to controller events");
     }
     write_text(hid_fixture, valid_hid);
     expect_cli(&b, list, text, sizeof text, 0, "paired peer with extdisplay scope can request list");
@@ -419,13 +487,26 @@ int main(int argc, char **argv)
     check(strstr(text, "hid\thid-test\t") && !strstr(text, "camera\t"), "updated scope exposes only HID");
     puts("PASS client and server pin rejection; trust records reread without restart");
 
+    /* Two handshakes per source address may wait; a third is closed at once,
+     * long before SETUP_MS, and other addresses still connect. */
+    int silent[3];
+    for (size_t i = 0; i < COUNT(silent); i++) silent[i] = silent_tcp(port);
+    uint8_t byte;
+    check(wait_event(silent[2], base_monotonic_ms() + 2000) && recv(silent[2], &byte, 1, MSG_DONTWAIT) == 0,
+          "a third unauthenticated connection from one address is refused at once");
+    expect_cli(&b, list, text, sizeof text, 0, "a paired peer connects while another address holds handshakes");
+    for (size_t i = 0; i < COUNT(silent); i++) close(silent[i]);
+    puts("PASS unauthenticated connections are limited per source address");
+
     expect_cli(&b, hid, text, sizeof text, 0, "attach authorized controller");
     int raw = accept_device(raw_listener), uhid = accept_device(uhid_listener);
     struct uhid_event ev;
     recv_packet(uhid, &ev, sizeof ev, "receive UHID_CREATE2");
-    check(ev.type == UHID_CREATE2 && ev.u.create2.vendor == 4660 && ev.u.create2.product == 43981 &&
-          ev.u.create2.version == 258 && ev.u.create2.bus == 3 && ev.u.create2.rd_size == sizeof descriptor &&
-          !memcmp(ev.u.create2.rd_data, descriptor, sizeof descriptor), "UHID_CREATE2 preserves identity and exact descriptor");
+    check(ev.type == UHID_CREATE2 && ev.u.create2.vendor == 0 && ev.u.create2.product == 0 &&
+          ev.u.create2.version == 0 && ev.u.create2.bus == BUS_VIRTUAL &&
+          !strcmp((const char *)ev.u.create2.name, "LOCachy shared controller") && ev.u.create2.rd_size == sizeof descriptor &&
+          !memcmp(ev.u.create2.rd_data, descriptor, sizeof descriptor),
+          "UHID_CREATE2 keeps the exact descriptor under a neutral identity (no vendor driver, quirk or hwdb match)");
     ev = (struct uhid_event){ .type = UHID_START };
     send_packet(uhid, &ev, sizeof ev, "start mock UHID device");
     const uint8_t input[] = { 0x52 };
@@ -454,6 +535,23 @@ int main(int argc, char **argv)
     expect_cli(&b, (const char *const[]){ "sessions", NULL }, text, sizeof text, 0, "enumerate the attached session");
     check(strstr(text, "\timport\thid\thid-test\tHost A\t") != NULL, "session identifies HID direction, device and peer");
     puts("PASS HID descriptor, bidirectional reports, report-ID-zero request/reply, and live state");
+
+    /* A stopped exporter keeps its TCP connection open but answers nothing;
+     * the importer must not keep the controller with its last report. */
+    check(kill(a.pid, SIGSTOP) == 0, "stop the exporter without closing its connection");
+    recv_packet(uhid, &ev, sizeof ev, "receive UHID_DESTROY after missed keepalives");
+    check(ev.type == UHID_DESTROY, "importer destroys the controller of a silent peer");
+    expect_eof(uhid, "silent peer closes mock UHID");
+    check(await_text(b.state, "state=\"idle\""), "importer is idle after the silent peer");
+    check(kill(a.pid, SIGCONT) == 0, "resume the exporter");
+    expect_eof(raw, "resumed exporter closes the export the importer ended");
+    check(await_text(a.state, "state=\"idle\""), "exporter is idle after the importer ended the session");
+    expect_cli(&b, hid, text, sizeof text, 0, "attach the controller again after keepalive loss");
+    raw = accept_device(raw_listener);
+    uhid = accept_device(uhid_listener);
+    recv_packet(uhid, &ev, sizeof ev, "receive UHID_CREATE2 after keepalive loss");
+    check(ev.type == UHID_CREATE2, "reattach after keepalive loss creates a new virtual controller");
+    puts("PASS keepalive loss ends the session and destroys the imported controller");
 
     record(&a, b_id, b.fingerprint, "\"hid\",\"camera\"", 0);
     expect_cli(&b, cam, text, sizeof text, 0, "attach authorized camera with selected mode");

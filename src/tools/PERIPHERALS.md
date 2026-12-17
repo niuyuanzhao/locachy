@@ -25,6 +25,15 @@ On the machine that will share the devices, pair a new peer using `--scopes` (al
 sudo locachy-pair add --name "Capture computer" --scopes hid,camera
 ```
 
+`add` prints the new peer ID and a one-time token. On the computer that will use the devices, save the token as its client credentials under that peer ID:
+
+```sh
+sudo install -d -m 700 /etc/locachy/peers /etc/locachy/peers/client
+sudo locachy-pair export-client --token - --out-dir /etc/locachy/peers/client/<peer>
+```
+
+Paste the token, then press Ctrl+D. Use the same `<peer>` ID in the `locachy-periph` commands below. The peripheral service uses these files only if they and their directories belong to root and no other user can read them, which is why the directories are created first.
+
 To change an existing peer, first inspect its current scopes:
 
 ```sh
@@ -54,7 +63,9 @@ Use the peer identifier from pairing and an address on the allowed Thunderbolt o
 2. **Cross-platform protocol.** `locachy-periph-v1` carries HID descriptors and reports or camera frames with capture timestamps. It sends a defined byte format, not Linux kernel structures or USB bus traffic.
 3. **Native adapters.** Linux uses `/dev/hidraw` to read local controllers and `/dev/uhid` to present imported controllers. It captures local video via V4L2 and presents imported cameras as PipeWire `Video/Source` nodes when built with PipeWire support. Other operating systems need their own adapters for the same protocol; protocol compatibility alone does not verify a companion implementation.
 
-The controller path rejects keyboard, mouse, and system-control HID collections; it is not general USB forwarding or remote keyboard input. The camera path excludes infrared face-unlock cameras. Peripheral traffic is restricted to allowed Thunderbolt and Tailscale links and must obey the local network policy: if there is no permitted path, sharing fails rather than using a direct LAN or Internet connection or bypassing Tor.
+The controller path accepts a HID descriptor only if every field maps, under the Linux kernel's HID input rules (`hid-input`), to game controller buttons, absolute axes, hat switches or vendor data. Descriptors with keyboard or keypad keys, system controls (power, sleep, wake), consumer keys (media, Home, Back), relative axes, pointer, touch or pen buttons, or LEDs are refused on both computers. The computer that imports a controller decides from the descriptor alone and ignores anything the other computer says about the device. A controller that reports one of its buttons as a consumer key (some report Home, Back or Share this way) is therefore not shared. The imported controller appears under a neutral identity (a virtual bus, no vendor or product ID, the name "LOCachy shared controller") rather than the one the other computer reports, so only the kernel's generic HID driver handles it: vendor drivers, kernel quirks and udev key remaps that match an identity cannot turn its fields into keys or a pointer. Features those vendor drivers add (touchpads, motion sensors, rumble through the vendor driver) and games' recognition of the controller model by its IDs are therefore not available on the computer that imports it. This is not general USB forwarding or remote keyboard input. The camera path excludes infrared face-unlock cameras.
+
+A session ends when the other computer stops answering keepalive messages for 15 seconds (three missed answers at five-second intervals). An imported controller is then removed, which releases any button it was holding. Each computer accepts at most two unfinished connection setups from one address and eight in total, and keeps eight of its 24 session slots for sessions it starts itself, so connections that never finish the handshake cannot block sharing. Peripheral traffic is restricted to allowed Thunderbolt and Tailscale links and must obey the local network policy: if there is no permitted path, sharing fails rather than using a direct LAN or Internet connection or bypassing Tor.
 
 ## Combined secondary display and controller mode
 
@@ -69,8 +80,8 @@ If tighter agreement is needed, use `chrony` on the capture machines to align th
 ## Verification status
 
 - **Automated Linux regression coverage (`tools/test-interaction-regressions.sh`):**
-  - `periph-proto`: `locachy-periph-v1` framing, camera frame UTC metadata pack/unpack, HID 1.11 policy filtering (allowing gamepads/vendor controllers with verified sibling gamepad bits while rejecting keyboards, mice, system controls, nested blocked collections, and keyboard-page input items), and top-bar status parsing.
-  - `periphd`: real TLS 1.3 mTLS daemon-to-daemon tests (scope enforcement, HID mock `hidraw` <-> `uhid` round-trips including unnumbered `GET_REPORT` report ID 0 and timeout `EIO`, camera mock frame delivery and atomic UTC sidecar output, `stop-all`, and revocation).
+  - `periph-proto`: `locachy-periph-v1` framing, camera frame UTC metadata pack/unpack, HID report sizing, the HID field policy (an ordinary gamepad passes; descriptors with a power key, pointer buttons and relative axes, keyboard or consumer keys, a button under a mouse collection, codes pushed past the controller ranges by duplicate usages, vendor keys or a sensor collection are refused), and top-bar status parsing.
+  - `periphd`: real TLS 1.3 mTLS daemon-to-daemon tests (scope enforcement, refusal of unsafe descriptors on export, HID mock `hidraw` <-> `uhid` round-trips including unnumbered `GET_REPORT` report ID 0 and timeout `EIO`, keepalive loss destroying the imported controller, camera mock frame delivery and atomic UTC sidecar output, `stop-all`, revocation, control requests waiting without busy looping while every request slot is held, and the per-address limit on unauthenticated connections).
   - `peers`, `panel-hits`, `bar-tablet`, `settings`: opt-in `hid`/`camera` scope commands, live top-bar badge layout and hit-testing, Settings rows, defaults, persistence, SIGHUP reload, deep links, and the session management pane.
   - `extdisplay-encode`, `extdisplay-sender`: H.264/HEVC 4-byte Annex-B encode/decode round-trips with forced IDR and `locachy-extdisplay-send` TLS 1.2 PSK end-to-end tests.
-- **Still to verify on real hardware:** physical game controllers (including vendor HID report round-trips, trackpads, gyro, and rumble), multi-camera UTC alignment for 3D pose estimation or motion capture, real Thunderbolt and Tailscale peripheral sessions, and real DRM/VA-API/NVENC Linux-to-handheld secondary display streaming.
+- **Still to verify on real hardware:** physical game controllers (which ones pass the HID field policy, vendor HID report round-trips, trackpads, gyro, and rumble), multi-camera UTC alignment for 3D pose estimation or motion capture, real Thunderbolt and Tailscale peripheral sessions, and real DRM/VA-API/NVENC Linux-to-handheld secondary display streaming.

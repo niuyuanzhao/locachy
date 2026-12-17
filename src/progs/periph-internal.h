@@ -31,6 +31,8 @@ struct periph_hid_dev {
     uint32_t rdev_major, rdev_minor;
     uint8_t rdesc[PERIPH_HID_RDESC_MAX];
     uint16_t rdesc_len;
+    /* Local scan evidence only (never sent or read from a peer): an input
+     * device of the same physical device has gamepad buttons and no letters. */
     int has_gamepad_sibling;
 };
 

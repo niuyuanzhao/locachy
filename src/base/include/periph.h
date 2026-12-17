@@ -85,11 +85,9 @@ struct periph_cam_frame_hdr {
 /* Standard USB HID 1.11 report descriptor classification and report sizing. */
 struct periph_hid_info {
     int valid;
-    int has_gamepad;     /* Generic Desktop Joystick (0x04), Gamepad (0x05), Multi-axis (0x08) */
-    int has_keyboard;    /* Generic Desktop Keyboard (0x06) or Keypad (0x07) */
-    int has_mouse;       /* Generic Desktop Pointer (0x01) or Mouse (0x02) */
-    int has_system_ctrl; /* Generic Desktop System Control (0x80) */
-    int has_vendor;      /* Vendor-defined Usage Page (0xFF00..0xFFFF) */
+    int safe;            /* every application and field passes the controller allowlist */
+    int has_gamepad;     /* a Generic Desktop Joystick (0x04), Gamepad (0x05) or Multi-axis (0x08) application */
+    int has_vendor;      /* an application on a vendor-defined Usage Page (0xFF00..0xFFFF) */
     int uses_report_ids; /* 1 if descriptor declares any non-zero Report ID */
     uint16_t max_input_len;
     uint16_t max_output_len;
@@ -108,15 +106,19 @@ void periph_cam_hdr_pack(uint8_t out[PERIPH_CAM_FRAME_HDR_LEN], const struct per
 int periph_cam_hdr_unpack(const uint8_t in[PERIPH_CAM_FRAME_HDR_LEN], struct periph_cam_frame_hdr *h);
 
 /* Parse a raw USB HID report descriptor cleanly without dynamic allocation.
- * Returns 0 if valid and populates *out; -1 if malformed or oversized. */
+ * Returns 0 if valid and populates *out; -1 if malformed or oversized.
+ * info->safe is set only if, under the Linux hid-input mapping rules, no
+ * field can produce a keyboard, system-control, consumer or pointer key, a
+ * relative axis, an LED or a digitizer event (see periph.c). */
 int periph_hid_classify(const uint8_t *rdesc, size_t len, struct periph_hid_info *out);
 
-/* Return 1 if a HID descriptor is safe to export/import as a controller:
- * never allows keyboard, mouse, or system-control collections. Standard
- * gamepad/joystick descriptors are always allowed; vendor-defined interfaces
- * require has_gamepad_sibling=1 (verified BTN_SOUTH && !KEY_A child or
- * audited controller interface). */
-int periph_hid_controller_allowed(const struct periph_hid_info *info, int has_gamepad_sibling);
+/* Return 1 if a classified descriptor may be shared as a game controller: it
+ * must be safe and declare a joystick, gamepad or multi-axis application, or,
+ * when vendor_interface_ok is nonzero, only vendor-defined applications. An
+ * exporter passes local evidence that the same physical device is a game
+ * controller (so a peer cannot drive an unrelated local vendor interface); an
+ * importer passes 1 and decides from the descriptor alone. */
+int periph_hid_controller_allowed(const struct periph_hid_info *info, int vendor_interface_ok);
 
 /* Compute the exact byte length of report (rtype, rnum) from a HID report
  * descriptor, including the 1-byte report ID prefix when the descriptor uses

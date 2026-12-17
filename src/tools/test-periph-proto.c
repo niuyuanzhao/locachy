@@ -141,41 +141,108 @@ static void test_hid_sizes(void)
     puts("PASS: HID report sizing by type and ID, bit rounding, push/pop, long items and clamping");
 }
 
+/* Classify a descriptor that parses; return whether a peer may import it. */
+static int importable(const uint8_t *rdesc, size_t len, struct periph_hid_info *i)
+{
+    assert(!periph_hid_classify(rdesc, len, i) && i->valid);
+    return periph_hid_controller_allowed(i, 1);
+}
+
 static void test_hid_policy(void)
 {
-    uint8_t desktop[] = { 0x05, 1, 0x09, 0, 0xa1, 1, 0xc0 };
-    const uint8_t denied[] = { 1, 2, 6, 7, 0x80 };
-    const uint8_t composite[] = {
-        0x05, 1, 0x09, 5, 0xa1, 1, 0xc0, 0x09, 6, 0xa1, 1, 0xc0,
+    /* Ordinary gamepad: axes in a Pointer physical collection (as several
+     * controllers declare), hat, 16 buttons, Start (the same code as Button
+     * 12), vendor input and a vendor output report. */
+    const uint8_t gamepad[] = {
+        0x05, 1, 0x09, 5, 0xa1, 1, 0x85, 1, 0x09, 1, 0xa1, 0,
+        0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35,
+        0x15, 0, 0x26, 0xff, 0, 0x75, 8, 0x95, 4, 0x81, 2, 0xc0,
+        0x09, 0x39, 0x15, 0, 0x25, 7, 0x75, 4, 0x95, 1, 0x81, 0x42, 0x81, 3,
+        0x05, 9, 0x19, 1, 0x29, 0x10, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 0x10, 0x81, 2,
+        0x05, 1, 0x09, 0x3d, 0x95, 1, 0x81, 2, 0x75, 7, 0x81, 3,
+        0x06, 0, 0xff, 0x09, 0x20, 0x75, 8, 0x95, 8, 0x81, 2,
+        0x85, 2, 0x09, 0x21, 0x95, 4, 0x91, 2, 0xc0,
     };
-    const uint8_t nested_mouse[] = {
-        0x05, 1, 0x09, 5, 0xa1, 1, 0x09, 2, 0xa1, 0, 0xc0, 0xc0,
+    /* Attack: a gamepad with a System Power Down field (KEY_POWER). */
+    const uint8_t power_key[] = {
+        0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x01, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x81, 0x81, 0x02, 0x75, 0x06, 0x95, 0x01,
+        0x81, 0x03, 0xc0,
+    };
+    /* Attack: Buttons 17-19 (BTN_LEFT..BTN_MIDDLE) and relative X/Y. */
+    const uint8_t pointer[] = {
+        0x05, 0x01, 0x09, 0x00, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x11, 0x29, 0x13, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x75, 0x05, 0x95, 0x01, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30,
+        0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xc0,
+    };
+    uint8_t desktop[] = { 0x05, 1, 0x09, 0, 0xa1, 1, 0xc0 };
+    const uint8_t denied_apps[] = { 0, 1, 2, 6, 7, 0x80 };
+    const uint8_t composite[] = { 0x05, 1, 0x09, 5, 0xa1, 1, 0xc0, 0x09, 6, 0xa1, 1, 0xc0 };
+    /* Button 1 under a Mouse physical collection: BTN_LEFT in a multi-axis
+     * application, BTN_SOUTH once the application is a gamepad. */
+    uint8_t physical_mouse[] = {
+        0x05, 1, 0x09, 8, 0xa1, 1, 0x09, 2, 0xa1, 0, 0x05, 9, 0x09, 1, 0x15, 0, 0x25, 1,
+        0x75, 1, 0x95, 1, 0x81, 2, 0x95, 7, 0x81, 3, 0xc0, 0xc0,
     };
     const uint8_t keyboard_field[] = {
         0x05, 1, 0x09, 5, 0xa1, 1, 0x05, 7, 0x19, 4, 0x29, 9,
         0x75, 8, 0x95, 1, 0x81, 0, 0xc0,
     };
+    const uint8_t consumer_home[] = {
+        0x05, 1, 0x09, 5, 0xa1, 1, 0x05, 0x0c, 0x0a, 0x23, 0x02, 0x15, 0, 0x25, 1,
+        0x75, 1, 0x95, 1, 0x81, 2, 0x75, 7, 0x81, 3, 0xc0,
+    };
+    uint8_t axis[] = { 0x05, 1, 0x09, 5, 0xa1, 1, 0x09, 0x30, 0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 1, 0x81, 2, 0xc0 };
+    /* Repeating Button 16 past the gamepad block reaches BTN_DIGI under
+     * HID_QUIRK_INCREMENT_USAGE_ON_DUPLICATE. */
+    const uint8_t repeated[] = {
+        0x05, 1, 0x09, 5, 0xa1, 1, 0x05, 9, 0x09, 0x10, 0x15, 0, 0x25, 1,
+        0x75, 1, 0x95, 2, 0x81, 2, 0x75, 6, 0x95, 1, 0x81, 3, 0xc0,
+    };
+    /* One-bit fields on an unlisted vendor page become BTN_MISC + n. */
+    uint8_t vendor_bits[] = {
+        0x05, 1, 0x09, 5, 0xa1, 1, 0x06, 2, 0xff, 0x09, 1, 0x15, 0, 0x25, 1,
+        0x75, 1, 0x95, 16, 0x81, 2, 0x75, 8, 0x95, 1, 0x81, 3, 0xc0,
+    };
     const uint8_t vendor[] = { 0x06, 0, 0xff, 0x09, 1, 0xa1, 1, 0xc0 };
+    const uint8_t vendor_key[] = {
+        0x06, 0x7f, 0xff, 0x09, 1, 0xa1, 1, 0x09, 0x21, 0x75, 1, 0x95, 1, 0x81, 2, 0x75, 7, 0x81, 3, 0xc0,
+    };
+    const uint8_t sensor[] = { 0x05, 1, 0x09, 5, 0xa1, 1, 0x05, 0x20, 0xa1, 0, 0xc0, 0xc0 };
     const uint8_t late_page[] = { 0x06, 0, 0xff, 0x09, 6, 0x05, 1, 0xa1, 1, 0xc0 };
     struct periph_hid_info i;
-    for (size_t j = 0; j < sizeof denied; j++) {
-        desktop[3] = denied[j];
-        assert(!periph_hid_classify(desktop, sizeof desktop, &i));
-        assert(i.has_mouse == (j < 2) && i.has_keyboard == (j == 2 || j == 3) && i.has_system_ctrl == (j == 4));
-        assert(!periph_hid_controller_allowed(&i, 0) && !periph_hid_controller_allowed(&i, 1));
+
+    assert(importable(gamepad, sizeof gamepad, &i) && i.safe && i.has_gamepad && i.uses_report_ids);
+    assert(periph_hid_controller_allowed(&i, 0));
+    assert(!importable(power_key, sizeof power_key, &i) && i.has_gamepad && !i.safe);
+    assert(!importable(pointer, sizeof pointer, &i) && !i.safe);
+    puts("PASS: HID field policy keeps an ordinary gamepad and refuses power-key and pointer descriptors");
+
+    for (size_t j = 0; j < sizeof denied_apps; j++) {
+        desktop[3] = denied_apps[j];
+        assert(!importable(desktop, sizeof desktop, &i) && !i.safe);
     }
-    assert(!periph_hid_classify(composite, sizeof composite, &i) && i.has_keyboard && i.has_gamepad);
-    assert(!periph_hid_controller_allowed(&i, 1));
-    assert(!periph_hid_classify(nested_mouse, sizeof nested_mouse, &i) && i.has_mouse && i.has_gamepad);
-    assert(!periph_hid_controller_allowed(&i, 1));
-    assert(!periph_hid_classify(keyboard_field, sizeof keyboard_field, &i) && i.has_keyboard && i.has_gamepad);
-    assert(!periph_hid_controller_allowed(&i, 1));
-    assert(!periph_hid_classify(vendor, sizeof vendor, &i) && i.has_vendor && !i.has_gamepad);
-    assert(!periph_hid_controller_allowed(&i, 0) && periph_hid_controller_allowed(&i, 1));
-    assert(!periph_hid_classify(late_page, sizeof late_page, &i) && i.has_keyboard);
-    assert(!periph_hid_controller_allowed(&i, 1));
+    assert(!importable(composite, sizeof composite, &i) && i.has_gamepad && !i.safe);
+    assert(!importable(physical_mouse, sizeof physical_mouse, &i) && !i.safe);
+    physical_mouse[3] = 5;
+    assert(importable(physical_mouse, sizeof physical_mouse, &i));
+    assert(!importable(keyboard_field, sizeof keyboard_field, &i));
+    assert(!importable(consumer_home, sizeof consumer_home, &i));
+    assert(importable(axis, sizeof axis, &i));
+    axis[sizeof axis - 2] = 6; /* Relative: REL_X */
+    assert(!importable(axis, sizeof axis, &i));
+    assert(!importable(repeated, sizeof repeated, &i));
+    assert(importable(vendor_bits, sizeof vendor_bits, &i));
+    vendor_bits[18] = 17; /* The 17th becomes BTN_LEFT. */
+    assert(!importable(vendor_bits, sizeof vendor_bits, &i));
+    assert(importable(vendor, sizeof vendor, &i) && i.has_vendor && !i.has_gamepad);
+    assert(!periph_hid_controller_allowed(&i, 0));
+    assert(!importable(vendor_key, sizeof vendor_key, &i) && i.has_vendor);
+    assert(!importable(sensor, sizeof sensor, &i));
+    assert(!importable(late_page, sizeof late_page, &i));
     assert(!periph_hid_controller_allowed(NULL, 1));
-    puts("PASS: HID controller policy rejects keyboard, mouse, system control and composite input");
+    puts("PASS: HID field policy follows hid-input: applications, physical buttons, consumer keys, relative axes, "
+         "duplicate codes, vendor pages and sensor hubs");
 }
 
 static void test_hid_invalid(void)

@@ -346,9 +346,11 @@ struct periph_hid_import *periph_hid_import_open(const struct periph_hid_dev *me
                                                  int *poll_fd, periph_send_fn send_cb, void *send_ctx)
 {
     struct periph_hid_info info;
+    /* The descriptor alone decides: whatever the peer claims, only fields that
+     * Linux hid-input maps to controller buttons and absolute axes pass. */
     if (!meta || !poll_fd || !send_cb || meta->rdesc_len > sizeof meta->rdesc ||
         periph_hid_classify(meta->rdesc, meta->rdesc_len, &info) < 0 ||
-        !periph_hid_controller_allowed(&info, meta->has_gamepad_sibling)) {
+        !periph_hid_controller_allowed(&info, 1)) {
         errno = EINVAL;
         return NULL;
     }
@@ -361,11 +363,16 @@ struct periph_hid_import *periph_hid_import_open(const struct periph_hid_dev *me
     const char *path = getenv("LOCACHY_PERIPH_UHID_PATH");
     int override = path && *path;
     if (hid_open(&im->link, override ? path : "/dev/uhid", override) == 0) {
+        /* A neutral identity, not the peer's: the bus, vendor and product
+         * select kernel HID drivers and quirks (hid_match_device, hid_quirks)
+         * and udev hwdb key remaps match them and the name (60-keyboard.hwdb,
+         * evdev:input: and evdev:name:), any of which could turn a vetted
+         * field into a key or a pointer. hid-generic binds any bus, so the
+         * field policy above stays the whole of what the device can do. */
         struct uhid_event ev = { .type = UHID_CREATE2, .u.create2 = {
-            .rd_size = meta->rdesc_len, .bus = meta->bustype, .vendor = meta->vid,
-            .product = meta->pid, .version = meta->version, .country = meta->country,
+            .rd_size = meta->rdesc_len, .bus = BUS_VIRTUAL,
         } };
-        base_copy_z((char *)ev.u.create2.name, sizeof ev.u.create2.name, meta->name);
+        base_copy_z((char *)ev.u.create2.name, sizeof ev.u.create2.name, "LOCachy shared controller");
         memcpy(ev.u.create2.rd_data, meta->rdesc, meta->rdesc_len);
         if (hid_write(&im->link, &ev, sizeof ev) == 0) {
             *poll_fd = im->link.fd;
@@ -523,6 +530,9 @@ void periph_hid_import_close(struct periph_hid_import *im)
     if (!im) return;
     if (periph_hid_import_expire(im, INT64_MAX, ENODEV) < 0)
         say("periph-hid: ending pending UHID reports: %s", strerror(errno));
+    /* Unregistering the input device releases every held key and button
+     * (input_disconnect_device in drivers/input/input.c); closing the UHID
+     * descriptor destroys the device as well if this write fails. */
     const struct uhid_event ev = { .type = UHID_DESTROY };
     if (hid_write(&im->link, &ev, sizeof ev) < 0)
         say("periph-hid: destroying UHID device: %s", strerror(errno));
