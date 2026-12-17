@@ -522,6 +522,8 @@ struct panel_hit {
 #define K_TEXT       0x1FA /* a key typed text that is not one ASCII character (ä, €, a dead key's é): keys_text */
 #define K_ACT_LOCK   0x1FB /* key_lock: process 1 locks the screen */
 #define K_ACT_SEARCH 0x1EC /* key_search: global search (host framebuffer and Wayland) */
+#define K_ACT_OSK    0x1E9 /* toggle on-screen keyboard */
+#define K_ACT_CC     0x1EA /* toggle Control Center */
 #define K_ACT_TABLET 0x1EB /* key_tablet: process 1 turns tablet mode on or off */
 /* A button standing for a key of the table: a click comes without the
  * modifiers, so the button gives these and key_action reads them as the
@@ -541,6 +543,35 @@ struct panel_hit {
  * program (first, and again each time process 1 gives them back after a
  * switch). The picture is shown again as it was; check what needs it. */
 #define K_SHOWN 0x1FF
+/* Root-only host power socket owned by process 1 (power-dbus <-> PID 1). */
+#define LOCACHY_POWER_SOCK "/run/locachy/power.sock"
+
+/* Generic Linux evdev gamepad navigation (base/gamepad.c, glibc and musl).
+ * Matches standard BTN_SOUTH/BTN_GAMEPAD controllers (never keyboards), maps
+ * D-pad / discrete hat / left stick + face/shoulder buttons into LOCachy keys
+ * when gamepad_nav is enabled, and yields completely to exclusive seats. */
+struct input_event;
+struct gamepad_axis {
+    int min, max, flat;
+    int dir; /* -1, 0, +1 */
+};
+struct gamepad_state {
+    int active;           /* 1 if fd is a matched gamepad */
+    int hat_dpad;         /* 1 if ABS_HAT0X/Y is a discrete D-pad (max <= 2) */
+    struct gamepad_axis ax, ay;
+    int hold_key;         /* active repeating nav key (K_UP..K_RIGHT), 0 if none */
+    long long next_ms;    /* monotonic ms deadline for next repeat, 0 if idle */
+};
+int gamepad_match_bits(const unsigned long *keys, const unsigned long *abs);
+int gamepad_enabled(void);
+void gamepad_reload(void);
+int gamepad_present(void);
+void gamepad_init_fd(struct gamepad_state *g, int fd);
+void gamepad_reset(struct gamepad_state *g);
+int gamepad_event(struct gamepad_state *g, const struct input_event *ev, long long now_ms);
+int gamepad_tick(struct gamepad_state *g, long long now_ms);
+int gamepad_next_ms(const struct gamepad_state *g, long long now_ms);
+
 int keys_open(void);    /* the number of keyboards found */
 int key_get(void);      /* wait for the next key */
 int key_poll_timeout(int fd, int timeout_ms); /* with millisecond timeout */

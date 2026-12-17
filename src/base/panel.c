@@ -240,10 +240,11 @@ void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char
         s->osk_state = panel_osk_state;
         /* The keyboard's and rotation's shortcuts belong to tablet mode, as
          * Windows shows its touch keyboard button in tablet posture; an osk
-         * policy of manual or on keeps the keyboard's everywhere. */
+         * policy of manual or on, or a navigation gamepad, also exposes the keyboard. */
         char policy[32] = "";
         (void)rc_get("osk", policy, sizeof policy);
-        s->osk_capable = strcmp(policy, "off") && (s->tablet_on || !strcmp(policy, "manual") || !strcmp(policy, "on"));
+        s->osk_capable = strcmp(policy, "off") && (s->tablet_on || (gamepad_enabled() && gamepad_present()) ||
+                                                 !strcmp(policy, "manual") || !strcmp(policy, "on"));
         if (s->tablet_on && cc_rotation) s->rotate_capable = cc_rotation(1, &s->rotate_on, 0);
     } else if (base_status) {
         base_status(ime, s->compact, sizeof s->compact);

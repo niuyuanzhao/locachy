@@ -71,7 +71,7 @@ static inline int input_same(int a, int b)
  * Process 1 revokes the screen and keyboards after "release" whether or not
  * the answer comes, so a program that hangs cannot keep them.
  */
-#define CONTROL_MAX_FDS 9
+#define CONTROL_MAX_FDS 13
 #define CONTROL_MAX 16384
 int control_fd(void); /* -1 if this program was not started by process 1 */
 int control_send(int sock, const char *msg, size_t len, const int *fds, int nfds);

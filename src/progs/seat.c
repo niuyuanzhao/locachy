@@ -292,7 +292,7 @@ static void handle_client_msg(int cfd)
  * too, as it does for every program it lends them to. seat keeps a copy of
  * each, to give a bar started later, and the locks (Caps and Num Lock)
  * process 1 gave with them (-1: none given), passed on as it gave them. */
-#define MAX_KEYBOARDS 8
+#define MAX_KEYBOARDS 12
 static int keyboards[MAX_KEYBOARDS], nkeyboards, bar_keys = -1, lent_locks = -1;
 static int window_requests = -1;
 
@@ -438,6 +438,10 @@ static void keyboards_lent(int ctl, const int *fds, int n)
 {
     for (int i = 0; i < nkeyboards; i++) close(keyboards[i]);
     nkeyboards = 0;
+    if (!is_labwc) {
+        for (int i = 0; i < n; i++) close(fds[i]);
+        return;
+    }
     for (int i = 0; i < n; i++) {
         if (nkeyboards < MAX_KEYBOARDS) keyboards[nkeyboards++] = fds[i];
         else close(fds[i]);

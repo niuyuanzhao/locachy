@@ -42,7 +42,7 @@
 #define KEYS_SYSFS_INPUT "/sys/class/input"
 #endif
 
-#define MAX_KEYBOARDS 8
+#define MAX_KEYBOARDS 12
 #define MAX_BINDINGS  64
 #define MAX_HIGH      256 /* keys past code 255 with a keysym (KEY_VENDOR's XF86VendorLogo) */
 #define KEYSYM_NAME   32  /* a keysym name and its NUL (XF86MonBrightnessCycle) */
@@ -147,6 +147,7 @@ struct kbd_dev {
     char path[32];                /* process 1: to open them again */
     signed char table;            /* each one's table; -1: not looked up yet */
     unsigned char modifiers[256]; /* physical keys held on this device */
+    struct gamepad_state gp;
 };
 static struct kbd_dev kbd[MAX_KEYBOARDS];
 static int count;
@@ -154,6 +155,7 @@ static int count;
 #define KQ_CAP 64
 struct kq_item {
     struct key_queued q; /* first: keys_purge_repeats */
+    uint8_t injected;
     struct table *tb;
     char text[4 * MAX_RESULT + 1];
 };
@@ -219,6 +221,7 @@ static void show_locks(void)
         { .type = EV_SYN, .code = SYN_REPORT },
     };
     for (int i = 0; leds_shown && i < count; i++) {
+        if (kbd[i].gp.active) continue;
         while (write(keyboards[i], ev, sizeof ev) < 0 && errno == EINTR) {}
     }
 }
@@ -692,6 +695,8 @@ static void load_keybindings(struct table *tb)
 
 void keys_reload(void)
 {
+    gamepad_reload();
+    for (int i = 0; i < count; i++) gamepad_reset(&kbd[i].gp);
     nreported = 0;
     key_values_read = 0;
     tables[0].bindings_loaded = 0;
@@ -777,6 +782,7 @@ static void update_modifiers(void)
 static void kbd_add_slot(int fd, const char *path)
 {
     kbd[count] = (struct kbd_dev){ .rdev = fd_raw_id(fd), .table = -1 };
+    gamepad_init_fd(&kbd[count].gp, fd);
     if (path) base_copy_z(kbd[count].path, sizeof kbd[count].path, path);
     keyboards[count++] = fd;
 }
@@ -790,8 +796,9 @@ static int keyboard_visit(const char *path, void *arg)
     }
     unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
     if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) >= 0) {
-        int wanted = has(bits, KEY_A) && has(bits, KEY_ENTER);
-        for (int i = 0; !wanted && i < tables[0].nbindings; i++) {
+        int gamepad = gamepad_match_bits(bits, NULL);
+        int wanted = gamepad ? gamepad_enabled() : has(bits, KEY_A) && has(bits, KEY_ENTER);
+        for (int i = 0; !gamepad && !wanted && i < tables[0].nbindings; i++) {
             unsigned code = tables[0].bindings[i].code;
             wanted = code >= KEY_MUTE && has(bits, code);
         }
@@ -1170,17 +1177,20 @@ int keys_last_name(char *out, size_t size)
 
 static int process_input_event(int fd, int device, const struct input_event *ev)
 {
+    int gamepad = device >= 0 && kbd[device].gp.active;
     /* The queue overflowed (SYN_DROPPED): what follows up to the next
      * SYN_REPORT is dropped, then the keys are read again (event-codes.rst,
      * "SYN_DROPPED"). */
     if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
         if (device >= 0) dropping[device] = 1;
-        if (base_raw_cancel) base_raw_cancel();
+        if (gamepad) gamepad_reset(&kbd[device].gp);
+        else if (base_raw_cancel) base_raw_cancel();
         return 0;
     }
     if (device >= 0 && dropping[device]) {
         if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
             dropping[device] = 0;
+            if (gamepad) return 0;
             /* Resync held modifiers from the kernel, without typing a key. */
             unsigned long down[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
             if (ioctl(keyboards[device], EVIOCGKEY(sizeof down), down) >= 0) {
@@ -1195,6 +1205,18 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
             }
         }
         return 0;
+    }
+    if (gamepad) {
+        if (!gamepad_enabled() || (base_raw_exclusive && base_raw_exclusive())) {
+            gamepad_reset(&kbd[device].gp);
+            return 0;
+        }
+        int key = gamepad_event(&kbd[device].gp, ev, base_monotonic_ms());
+        if (key) {
+            last_code = 0;
+            last_table = &tables[0];
+        }
+        return key;
     }
     if (ev->type != EV_KEY || ev->value < 0 || ev->value > 2) return 0;
     read_table();
@@ -1251,7 +1273,13 @@ int keys_event(int fd)
     struct input_event ev;
     if (read(fd, &ev, sizeof ev) != sizeof ev) return 0;
     kq_has_mods = 0;
-    return process_input_event(fd, find_device(fd), &ev);
+    int device = find_device(fd);
+    int key = process_input_event(fd, device, &ev);
+    if (key && device >= 0 && kbd[device].gp.active) {
+        kq_has_mods = 1;
+        kq_mods = 0;
+    }
+    return key;
 }
 
 typedef int (*queued_control_fn)(int key, char *toast, size_t size);
@@ -1278,7 +1306,7 @@ int keys_purge_repeats(void *ring, size_t size, int cap, int head, int len, uint
     return kept;
 }
 
-static void kq_push_mods(int key, int mods, uint16_t code, uint8_t repeat)
+static void kq_push_mods(int key, int mods, uint16_t code, uint8_t repeat, uint8_t injected)
 {
     /* Coalesce navigation and hardware-control repeats, not printable keys. */
     if (repeat && ((key >= K_UP && key <= K_PGDN) || queued_control(key))) {
@@ -1293,6 +1321,7 @@ static void kq_push_mods(int key, int mods, uint16_t code, uint8_t repeat)
         .key = key, .mods = mods & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META), .code = code, .repeat = repeat
     };
     slot->tb = last_table;
+    slot->injected = injected;
     if (key == K_TEXT) memcpy(slot->text, typed_text, sizeof slot->text);
     else slot->text[0] = '\0';
 }
@@ -1302,14 +1331,14 @@ void keys_inject(int key, int mods, const char *utf8)
     if (utf8 && utf8[0]) {
         unsigned char c = (unsigned char)utf8[0];
         if (c >= 0x20 && c < 0x7F && utf8[1] == '\0') {
-            kq_push_mods((int)c, mods, 0, 0);
+            kq_push_mods((int)c, mods, 0, 0, 1);
         } else {
             base_copy_z(typed_text, sizeof typed_text, utf8);
-            kq_push_mods(K_TEXT, mods, 0, 0);
+            kq_push_mods(K_TEXT, mods, 0, 0, 1);
         }
         return;
     }
-    if (key != 0) kq_push_mods(key, mods, 0, 0);
+    if (key != 0) kq_push_mods(key, mods, 0, 0, 1);
 }
 
 static int kq_take_key(int *handled)
@@ -1332,7 +1361,7 @@ static int kq_take_key(int *handled)
     *handled = 1;
     queued_control_fn control = queued_control(item.q.key);
     if (!control) {
-        if (screen_cc_key && screen_cc_key(item.q.key)) return 0;
+        if (!item.injected && screen_cc_key && screen_cc_key(item.q.key)) return 0;
         return item.q.key;
     }
     control(item.q.key, NULL, 0);
@@ -1344,6 +1373,7 @@ static void keys_drain(int fd)
 {
     struct input_event evs[64];
     int device = find_device(fd);
+    int gamepad = device >= 0 && kbd[device].gp.active;
     for (int batch = 0; batch < 16; batch++) {
         ssize_t n = read(fd, evs, sizeof evs);
         if (n < (ssize_t)sizeof evs[0]) break;
@@ -1351,10 +1381,11 @@ static void keys_drain(int fd)
         for (int i = 0; i < nev; i++) {
             const struct input_event *ev = &evs[i];
             int key = process_input_event(fd, device, ev);
-            if (ev->type == EV_KEY && ev->value == 0) {
+            if (!gamepad && ev->type == EV_KEY && ev->value == 0) {
                 kq_len = keys_purge_repeats(kq, sizeof kq[0], KQ_CAP, kq_head, kq_len, ev->code);
             } else if (key != 0) {
-                kq_push_mods(key, mod_mask, ev->code, ev->value == 2);
+                kq_push_mods(key, gamepad ? 0 : mod_mask, gamepad ? 0 : ev->code,
+                             !gamepad && ev->value == 2, 0);
             }
         }
         if ((size_t)n < sizeof evs) break;
@@ -1490,19 +1521,20 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         int wait_ms = timeout_ms > 0 ? base_deadline_left_ms(&deadline) : timeout_ms;
         if (osk_ms >= 0 && (wait_ms < 0 || osk_ms < wait_ms)) wait_ms = osk_ms;
         if (bar_ms >= 0 && (wait_ms < 0 || bar_ms < wait_ms)) wait_ms = bar_ms;
+        int gamepad_allowed = gamepad_enabled() && !(base_raw_exclusive && base_raw_exclusive());
+        long long now = base_monotonic_ms();
+        for (int i = 0; i < count; i++) {
+            if (!kbd[i].gp.active) continue;
+            if (!gamepad_allowed) gamepad_reset(&kbd[i].gp);
+            int gp_ms = gamepad_next_ms(&kbd[i].gp, now);
+            if (gp_ms >= 0 && (wait_ms < 0 || gp_ms < wait_ms)) wait_ms = gp_ms;
+        }
         errno = 0;
         int r = poll(p, (nfds_t)((size_t)n + nextra), wait_ms), poll_errno = errno;
         if (screen_bar_poll_dispatch) screen_bar_poll_dispatch(p + bar_i, bar_n, r);
         /* A signal ends the wait with no key and errno EINTR, so a program
          * whose loop must see SIGTERM (ui_help during a lid close) can leave. */
         if (r < 0) { errno = poll_errno; result = 0; break; }
-        if (r == 0) {
-            if (screen_osk_tick_ms) (void)screen_osk_tick_ms();
-            queued = kq_take_key(&handled);
-            if (handled) { result = queued; break; }
-            if (timeout_ms == 0 || (timeout_ms > 0 && base_deadline_left_ms(&deadline) <= 0)) { result = 0; break; }
-            continue;
-        }
         if (ctl_i >= 0 && (p[ctl_i].revents & (POLLIN | POLLHUP))) {
             if (!control_service(NULL, 0, NULL)) pause();
             /* A take/release/pointer packet can replace extra input fds.
@@ -1516,15 +1548,22 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
             extra[i].revents = p[n + i].revents;
             ready |= extra[i].revents != 0;
         }
+        now = base_monotonic_ms();
         for (int i = 0; i < count; i++) {
-            if (!(p[i].revents & (POLLERR | POLLHUP)) && (p[i].revents & POLLIN)) keys_drain(keyboards[i]);
+            if (p[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                gamepad_reset(&kbd[i].gp);
+                continue;
+            }
+            if (p[i].revents & POLLIN) keys_drain(keyboards[i]);
+            int key = gamepad_allowed ? gamepad_tick(&kbd[i].gp, now) : 0;
+            if (key) kq_push_mods(key, 0, 0, 1, 0);
         }
         if (screen_osk_tick_ms) (void)screen_osk_tick_ms();
         queued = kq_take_key(&handled);
         if (handled) { result = queued; break; }
         if (base_raw_pending && base_raw_pending()) { result = K_RAW_KEY; break; }
         if (pointer_next()) { result = K_POINTER; break; }
-        if (ready || (timeout_ms > 0 && base_deadline_left_ms(&deadline) <= 0)) { result = 0; break; }
+        if (ready || (r == 0 && timeout_ms == 0) || (timeout_ms > 0 && base_deadline_left_ms(&deadline) <= 0)) { result = 0; break; }
     }
     int saved_errno = errno;
     if (p != stack_p) free(p);

@@ -32,8 +32,11 @@ static void on_method(GDBusConnection *c, const char *s, const char *p,
 {
     (void)c; (void)s; (void)p; (void)i; (void)params;
     struct state *st = data;
-    if (strcmp(method, "SwitchToDesktopMode") == 0)
-        (void)kill(st->target, SIGUSR1);
+    if (strcmp(method, "SwitchToDesktopMode") == 0 && kill(st->target, SIGUSR1) < 0) {
+        g_dbus_method_invocation_return_error(inv, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+            "Cannot switch to desktop: %s", g_strerror(errno));
+        return;
+    }
     g_dbus_method_invocation_return_value(inv, NULL);
 }
 
@@ -52,8 +55,11 @@ static gboolean on_set(GDBusConnection *c, const char *s, const char *p,
     struct state *st = data;
     const char *v = g_variant_get_string(val, NULL);
     if (strcmp(v, "game") == 0 || strcmp(v, "desktop") == 0) {
+        if (v[0] == 'd' && kill(st->target, SIGUSR1) < 0) {
+            g_set_error(err, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "Cannot switch to desktop: %s", g_strerror(errno));
+            return FALSE;
+        }
         st->mode = v[0] == 'd' ? "desktop" : "game";
-        if (v[0] == 'd') (void)kill(st->target, SIGUSR1);
         return TRUE;
     }
     g_set_error(err, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS, "invalid mode");

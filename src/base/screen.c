@@ -100,6 +100,7 @@ __attribute__((weak)) int osk_touch_move(struct osk *osk, int slot_id, int x, in
 __attribute__((weak)) int osk_touch_up(struct osk *osk, int slot_id, long long now_ms,
                                        osk_emit_fn emit, void *arg);
 __attribute__((weak)) int osk_touch_cancel(struct osk *osk);
+__attribute__((weak)) int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg);
 __attribute__((weak)) int osk_tick(struct osk *osk, long long now_ms, osk_emit_fn emit, void *arg);
 __attribute__((weak)) int osk_next_deadline_ms(const struct osk *osk, long long now_ms);
 __attribute__((weak)) void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_offset);
@@ -3641,22 +3642,49 @@ void screen_bar_poll_dispatch(const struct pollfd *fds, int n, int polled)
 
 int screen_cc_key(int key)
 {
-    if (!direct_cc_open || window_mode || tty_on()) return 0;
-    if (key == 27) {
-        direct_cc_close(1);
+    if (window_mode || tty_on()) return 0;
+    if (direct_cc_open) {
+        if (key == 27 || key == K_ACT_CC) {
+            direct_cc_close(1);
+            return 1;
+        }
+        if (key == K_SHOWN || key == K_REPAINT || key == K_POINTER) return 0;
+        int mods = keys_modifiers ? keys_modifiers() : 0;
+        int is_quit = key == K_CLOSE ||
+                      (key_action ? key_action(key, mods) == ACT_QUIT : key == ('q' & 0x1F));
+        if (is_quit || (key_action_is_system && key_action_is_system(key))) {
+            direct_cc_close(1);
+            return 0;
+        }
         return 1;
     }
-    if (key == K_SHOWN || key == K_REPAINT || key == K_POINTER) {
-        return 0;
+    if (key == K_ACT_CC) {
+        if (active_bar.valid) direct_cc_open_at(0);
+        return 1;
     }
-    int mods = keys_modifiers ? keys_modifiers() : 0;
-    int is_quit = key == K_CLOSE ||
-                  (key_action ? key_action(key, mods) == ACT_QUIT : key == ('q' & 0x1F));
-    if (is_quit || (key_action_is_system && key_action_is_system(key))) {
-        direct_cc_close(1);
-        return 0;
+    if (key == K_ACT_OSK) {
+        char policy[32] = "";
+        (void)rc_get("osk", policy, sizeof policy);
+        if (strcmp(policy, "off")) {
+            if (direct_osk_ready && direct_osk.vis != OSK_HIDDEN) {
+                direct_osk.nav_active = 0;
+                screen_osk_set(OSK_HIDDEN);
+            } else if (direct_osk_init()) {
+                direct_osk.nav_active = 1;
+                direct_osk.nav_row = 1;
+                direct_osk.nav_col = 4;
+                screen_osk_set(OSK_FULL);
+            }
+        }
+        return 1;
     }
-    return 1;
+    if (direct_osk_ready && direct_osk.vis == OSK_FULL && direct_osk.nav_active && osk_nav &&
+        osk_nav(&direct_osk, key, direct_osk_emit, NULL)) {
+        /* The visibility callback already repaints when navigation closes it. */
+        if (direct_osk.vis != OSK_HIDDEN) screen_flush();
+        return 1;
+    }
+    return 0;
 }
 
 int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)

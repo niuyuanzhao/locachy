@@ -155,6 +155,7 @@ static char apps_repo[256], apps_branch[128];
  * (boot_cmdline). */
 #define BOOT_IMAGE "/usr/local/lib/locachy/boot/locachy.efi"
 static int boot_verbose;
+static int boot_session;
 static char boot_cmdline[1024];
 static char boot_kernel[64] = "linux-cachyos-bore";
 #ifndef KERNEL_MANIFEST
@@ -425,6 +426,7 @@ static int cpu_opt_auto = -1; /* 1 auto native ISA, 0 baseline; -1 unset (read f
 /* rc.conf power_profile: CPU energy preference and ACPI platform profile. */
 enum { PPROF_AUTO, PPROF_POWER, PPROF_BALANCED, PPROF_PERF, NPPROFS };
 static int power_profile = PPROF_AUTO;
+static int power_button;
 /* NVIDIA DKMS driver, pre-driver GPU unlock and machine GPU power control. */
 #ifndef LOCACHY_NVIDIA
 #define LOCACHY_NVIDIA "/usr/local/bin/locachy-nvidia"
@@ -477,6 +479,7 @@ static int zram_on = 1;
 static int search_on;
 static int search_docs = 1;
 static int ime_en;            /* rc.conf's ime_english="1": optional English completion mode */
+static int gamepad_nav = 1;
 static char link_dev[32];     /* rc.conf's debug_link_interface: the port it reserves */
 static int clash_on;          /* rc.conf has service_clash */
 static int clash_proxy;       /* rc.conf's clash_mode is "proxy": its port only, no TUN */
@@ -1228,6 +1231,19 @@ static const struct setting_option power_options[] = {
     { .value = PPROF_AUTO, .wire = "auto", .label = N_("Auto (battery power-saving)") }, { .value = PPROF_POWER, .wire = "power", .label = N_("Power saver") },
     { .value = PPROF_BALANCED, .wire = "balanced", .label = N_("Balanced") }, { .value = PPROF_PERF, .wire = "performance", .label = N_("Performance") },
 };
+static const struct setting_option boot_session_options[] = {
+    { .value = 0, .wire = "home", .label = N_("Home screen"), .notice = N_("Start at Home after boot.") },
+    { .value = 1, .wire = "desktop", .label = N_("Desktop"), .notice = N_("Start the shared Wayland desktop after boot.") },
+    { .value = 2, .wire = "gaming", .label = N_("Gaming"), .notice = N_("Start the full-screen gaming session after boot.") },
+};
+static const struct setting_option power_button_options[] = {
+    { .value = 0, .wire = "poweroff", .label = N_("Power off"), .notice = N_("Short-pressing the power button powers off cleanly.") },
+    { .value = 1, .wire = "sleep", .label = N_("Sleep"), .notice = N_("Short-pressing the power button puts the computer to sleep.") },
+};
+static const struct setting_option gamepad_nav_options[] = {
+    { .wire = "0", .notice = N_("Gamepad UI navigation off.") },
+    { .value = 1, .wire = "1", .notice = N_("Gamepad UI navigation on (yields to gaming sessions).") },
+};
 
 /* Replay typed values in profile, then rc.conf order. A malformed overlay
  * with KEEP policy leaves the earlier valid value, not the compiled default. */
@@ -1308,6 +1324,7 @@ static const struct rc_binding rc_bindings[] = {
     { .key = "tor_front", .type = RC_STRING, .target = tor_front, .size = sizeof tor_front, .flags = RC_NETWORK }, { .key = "debug_link_interface", .type = RC_STRING, .target = link_dev, .size = sizeof link_dev }, { .key = "wallpaper", .type = RC_STRING, .target = wallpaper_path, .size = sizeof wallpaper_path },
     { .key = "control_center_items", .type = RC_STRING, .target = cc_items_cfg, .size = sizeof cc_items_cfg },
     { .key = "notifications_dnd", .type = RC_INT, .target = &notes_dnd, .flags = RC_LOGICAL },
+    { .key = "gamepad_nav", .type = RC_INT, .target = &gamepad_nav, .flags = RC_MACHINE | RC_LOGICAL, .def = 1 },
     { .key = "key_terminal", .type = RC_STRING, .target = terminal_key, .size = sizeof terminal_key }, { .key = "key_lock", .type = RC_STRING, .target = lock_key, .size = sizeof lock_key }, { .key = "key_home", .type = RC_STRING, .target = home_key, .size = sizeof home_key }, { .key = "key_search", .type = RC_STRING, .target = search_key, .size = sizeof search_key },
     { .key = "key_tablet", .type = RC_STRING, .target = tablet_key, .size = sizeof tablet_key }, { .key = "internal_input", .type = RC_STRING, .target = internal_input_cfg, .size = sizeof internal_input_cfg },
     { .key = "key_ime", .type = RC_STRING, .target = ime_keys[0], .size = sizeof ime_keys[0] }, { .key = "key_ime_cn", .type = RC_STRING, .target = ime_keys[1], .size = sizeof ime_keys[1] }, { .key = "key_ime_raw", .type = RC_STRING, .target = ime_keys[2], .size = sizeof ime_keys[2] }, { .key = "key_ime_width", .type = RC_STRING, .target = ime_keys[3], .size = sizeof ime_keys[3] },
@@ -1351,6 +1368,8 @@ static const struct rc_binding rc_bindings[] = {
     { .key = "touchpad_clicks", .type = RC_ENUM, .target = &clicks, .options = clicks_options, .count = sizeof clicks_options / sizeof *clicks_options, .def = CLICKS_TAP }, { .key = "power_profile", .type = RC_ENUM, .target = &power_profile, .options = power_options, .count = sizeof power_options / sizeof *power_options, .def = PPROF_AUTO },
     { .key = "extdisplay_decode", .type = RC_ENUM, .target = &extd_decode, .options = extd_options, .count = sizeof extd_options / sizeof *extd_options, .def = EXTD_AUTO }, { .key = "cpu_opt", .type = RC_ENUM, .target = &cpu_opt_auto, .options = cpu_options, .count = sizeof cpu_options / sizeof *cpu_options, .def = -1 },
     { .key = "nvidia_gsp", .type = RC_ENUM, .target = &gpu_gsp_mode, .options = gsp_options, .count = sizeof gsp_options / sizeof *gsp_options, .def = NVGSP_AUTO },
+    { .key = "boot_session", .type = RC_ENUM, .target = &boot_session, .options = boot_session_options, .count = sizeof boot_session_options / sizeof *boot_session_options },
+    { .key = "power_button", .type = RC_ENUM, .target = &power_button, .options = power_button_options, .count = sizeof power_button_options / sizeof *power_button_options, .flags = RC_MACHINE },
 };
 
 #define MAX_MOD_PKGS 8
@@ -3003,7 +3022,8 @@ enum setting_id {
     SR_GPU_DRIVER, SR_GPU_GSP, SR_GPU_UNLOCK, SR_GPU_POWER, SR_NVIDIA_POWERD, SR_GPU_GRAPHICS, SR_GPU_MUX, SR_GPU_DGPU,
     SR_STORAGE_VOLS, SR_STORAGE_DISKS, SR_SSH, SR_SSH_PORT, SR_SSH_PASSWORD, SR_SSH_KEYS, SR_SSH_HOST,
     SR_VM_APPS, SR_VM_NEW, SR_WINMAINT_CONF, SR_WINISO, SR_WINISO_LANG, SR_WINISO_CHECK,
-    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_RULE, SR_VOLUME_FEEDBACK, SR_COUNT
+    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_RULE, SR_VOLUME_FEEDBACK,
+    SR_BOOT_SESSION, SR_POWER_BUTTON, SR_GAMEPAD_NAV, SR_COUNT
 };
 
 /* The cloud service's status (rclone-client): name, path, state, last
@@ -5927,6 +5947,9 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_IMEK, .section = SS_KEYBOARD, .kind = SK_KEY_CAPTURE, .provider = SP_IME },
     { .id = SR_SYSTEM_KEYMAP, .section = SS_KEYBOARD, .kind = SK_FORM_OPEN, .label = N_("System keyboard layout") },
     { .id = SR_KB, .section = SS_KEYBOARD, .kind = SK_FORM_OPEN, .provider = SP_KEYBOARD },
+    { .id = SR_GAMEPAD_NAV, .section = SS_KEYBOARD, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Gamepad navigation"),
+      .key = "gamepad_nav", .target = &gamepad_nav, .options = gamepad_nav_options, .noptions = sizeof gamepad_nav_options / sizeof *gamepad_nav_options,
+      .flags = SF_HUP | SF_BAR, .hint = N_("Enter: use a standard game controller to navigate menus, lock screen and on-screen keyboard.") },
     { .id = SR_BRI, .section = SS_DISPLAY, .kind = SK_RANGE_RC, .view = SV_CHOICE, .label = N_("Screen brightness"),
       .refresh = refresh_brightness },
     { .id = SR_ARRANGE, .section = SS_DISPLAY, .kind = SK_SUBPAGE, .enter = arrange_screens, .hint = N_("Enter: arrange the screens with the direction buttons."),
@@ -5996,6 +6019,9 @@ static const struct setting_row setting_rows[] = {
       .target = &rc_battery_critical, .min = 0, .max = 50, .step = 1, .format = "%d%%", .zero = N_("off") },
     { .id = SR_POWER_PROFILE, .section = SS_POWER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Power profile"), .key = "power_profile",
       .target = &power_profile, .options = power_options, .noptions = sizeof power_options / sizeof *power_options, .flags = SF_HUP },
+    { .id = SR_POWER_BUTTON, .section = SS_POWER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Power button"),
+      .key = "power_button", .target = &power_button, .options = power_button_options, .noptions = sizeof power_button_options / sizeof *power_button_options,
+      .flags = SF_HUP, .hint = N_("Left/Right: action when the hardware power button is pressed.") },
     { .id = SR_ZRAM, .section = SS_POWER, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Compressed RAM swap (zram)"), .flags = SF_HUP, .key = "zram",
       .target = &zram_on, .noptions = 2, .options = (const struct setting_option[]){ { .wire = "0", .notice = N_("Compressed RAM swap (zram) off.") }, { .value = 1, .wire = "1", .notice = N_("Compressed RAM swap (zram) on.") } } },
     { .id = SR_GPU_POWER, .section = SS_GPU_POWER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("GPU power mode") },
@@ -6234,6 +6260,9 @@ static const struct setting_row setting_rows[] = {
       .note_fn = add_about_system_notes,
       .format = N_("(Enter: copy to clipboard)"),
       .hint = N_("Enter: copy system and hardware summary to clipboard.") },
+    { .id = SR_BOOT_SESSION, .section = SS_BOOT, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Start session"),
+      .key = "boot_session", .target = &boot_session, .options = boot_session_options, .noptions = sizeof boot_session_options / sizeof *boot_session_options,
+      .flags = SF_HUP, .hint = N_("Left/Right: session opened after boot (falls back to Home if unavailable).") },
     { .id = SR_BOOT, .section = SS_BOOT, .kind = SK_BOOL_RC, .view = SV_CHOICE, .label = N_("Boot messages"), .flags = SF_BOOT, .key = "boot_verbose",
       .target = &boot_verbose, .noptions = 2, .options = (const struct setting_option[]){ { .label = N_("hidden (quiet)") }, { .value = 1, .wire = "1", .label = N_("shown") } } },
     { .id = SR_BOOT_ARGS, .section = SS_BOOT, .kind = SK_FORM_OPEN, .label = N_("Kernel options"), .enter = change_boot_cmdline,

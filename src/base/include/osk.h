@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "ime.h"
+#include "ime-menu.h"
 
 /*
  * Shared three-state on-screen keyboard (base/osk.c), used by both the
@@ -141,6 +141,8 @@ struct osk {
     int cand_x0[OSK_CANDS_MAX + 2], cand_x1[OSK_CANDS_MAX + 2]; /* +2: prev, next (empty: none) */
 
     struct osk_slot slots[OSK_SLOTS_MAX];
+    int nav_active;       /* 1 when navigated by keyboard/gamepad focus highlight */
+    int nav_row, nav_col; /* highlighted key row (0..3) and col in current layer */
     int dirty;
 };
 
@@ -183,6 +185,8 @@ int osk_touch_up(struct osk *osk, int slot_id, long long now_ms,
                  osk_emit_fn emit, void *arg);
 int osk_touch_cancel(struct osk *osk);
 int osk_scroll_strip(struct osk *osk, int delta_px);
+/* Keyboard / gamepad 2D focus navigation when OSK_FULL is open: returns 1 if consumed. */
+int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg);
 
 /* Hold-repeat timer: returns 1 if anything was emitted or visual changed. */
 int osk_tick(struct osk *osk, long long now_ms, osk_emit_fn emit, void *arg);

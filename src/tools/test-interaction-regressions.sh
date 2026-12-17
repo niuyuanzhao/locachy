@@ -290,6 +290,7 @@ link=(-Wl,--gc-sections -Wl,--as-needed "$lib/liblocachy.a" "${base_libs[@]}")
 mapfile -t json_cflags < <(pkg --cflags json-c)
 mapfile -t json_libs < <(pkg --libs json-c)
 mapfile -t gio_cflags < <(pkg --cflags gio-2.0)
+mapfile -t gio_libs < <(pkg --libs gio-2.0)
 mapfile -t crypto_cflags < <(pkg --cflags libcrypto)
 mapfile -t crypto_libs < <(pkg --libs libcrypto)
 
@@ -343,7 +344,7 @@ SERIAL='SIGTERM to process IDs read back from fixture cgroup.procs files (a reus
 # The input method's keys per mode (English, Chinese, direct, a window) with a double of Rime's session.
 build ime-keys -DCONFIG_IME -I"$src/tools/rime-double" "$src/tools/test-ime-keys.c"
 run ime-keys "$out/ime-keys"
-for test in key-actions keys-name keyboard-devices term-clipboard screen-mirror modules-event monitor-modes lock-layout panel-hits bar-tablet tablet-input-match osk; do
+for test in key-actions keys-name keyboard-devices term-clipboard screen-mirror modules-event monitor-modes lock-layout panel-hits bar-tablet tablet-input-match osk gamepad; do
     build "$test" "$src/tools/test-$test.c"
     run "$test" "$out/$test"
 done
@@ -455,6 +456,8 @@ add run battery-sleep "$out/battery-sleep/battery-history" python3 -I "$src/tool
 build init-screen "$src/tools/test-init-screen.c"
 # frame.cgroup models the short production cgroup path, not a long result path.
 run init-screen bash -c 'cd "$1" && ./init-screen init-fixtures' init-screen "$out"
+build init-power "$src/tools/test-init-power.c"
+run init-power bash -c 'mkdir -p "$2" && exec "$1" "$2"' init-power "$out/init-power" "$out/init-power-fixtures"
 build init-lock "$src/tools/test-init-lock.c"
 # Process 1's lock screen: start()'s cgroups on a tmpfs over /sys/fs/cgroup, in user and mount namespaces.
 run init-lock bash -c 'cd "$1" && unshare --user --map-root-user --mount --propagation private \
@@ -477,6 +480,9 @@ run control-center "$out/control-center"
 check bar-corner bash "$src/tools/test-bar-corner.sh" "$out/bar-corner"
 build host-notify -DCONFIG_GIO "${gio_cflags[@]}" "$src/tools/test-host-notify.c" "${bar_libs[@]}"
 run host-notify timeout 30 dbus-run-session -- "$out/host-notify"
+build power-dbus-bridge -DCONFIG_GIO "${gio_cflags[@]}" "$src/progs/power-dbus.c" "${gio_libs[@]}"
+build power-dbus -DCONFIG_GIO "${gio_cflags[@]}" "$src/tools/test-power-dbus.c" "${gio_libs[@]}"
+run power-dbus timeout 30 "$out/power-dbus" "$out/power-dbus-bridge"
 build drives-state "$src/tools/test-drives-state.c" -lblkid
 run drives-state "$out/drives-state" "$out/drives-fixtures"
 build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c" -lblkid

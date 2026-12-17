@@ -47,7 +47,7 @@ run_as_user() {
     local drop=(setpriv --inh-caps=-sys_nice --ambient-caps=-sys_nice --)
     local dbus_pid= gdbus_pid= gs_pid= mango_pid= steam_pid=
     local exit_requested=0
-    local i rc steam_status gdbus_ready=0 own
+    local i rc steam_status gdbus_ready=0 own power_action= power_error
 
     if [ ! -L "$log_file" ] && [ -f "$log_file" ] && [ -w "$log_file" ]; then
         exec >>"$log_file" 2>&1
@@ -75,14 +75,16 @@ run_as_user() {
         [ "$reaped" = 1 ] || wait "$pid" 2>/dev/null || true
     }
 
-    trap '
+    cleanup() {
         stop_pid "$steam_pid" 50
-        stop_pid "$mango_pid" 0
+        stop_pid "$mango_pid" 50
         stop_pid "$gs_pid" 100 1
-        stop_pid "$gdbus_pid" 0
-        stop_pid "$dbus_pid" 0
-        rm -f "$pid_file" "$shutdown_sentinel" "$reboot_sentinel"
-    ' EXIT
+        stop_pid "$gdbus_pid" 50
+        stop_pid "$dbus_pid" 50
+        rm -f "$pid_file" "$shutdown_sentinel" "$reboot_sentinel" ||
+            report 0 "cannot remove session PID file or power sentinels"
+    }
+    trap cleanup EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
     trap 'exit_requested=1' USR1
@@ -178,7 +180,22 @@ run_as_user() {
         exit 0
     fi
 
-    if [ -e "$shutdown_sentinel" ] || [ -e "$reboot_sentinel" ]; then steam_status=0; fi
+    if [ -z "$steam_pid" ]; then
+        if [ -e "$shutdown_sentinel" ]; then power_action=PowerOff
+        elif [ -e "$reboot_sentinel" ]; then power_action=Reboot
+        fi
+    fi
+    if [ -n "$power_action" ]; then
+        cleanup
+        trap - EXIT
+        # The private mounts leave the host system bus socket visible.
+        if ! power_error=$(DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
+            dbus-send --system --print-reply --reply-timeout=5000 --dest=org.freedesktop.login1 \
+            /org/freedesktop/login1 "org.freedesktop.login1.Manager.$power_action" boolean:true 2>&1); then
+            report 0 "power action $power_action refused: $power_error"
+        fi
+        exit 0
+    fi
     exit "$steam_status"
 }
 

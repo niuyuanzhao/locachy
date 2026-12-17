@@ -365,16 +365,16 @@ PY
     # '/drivers/pci/controller/', '/drivers/ufs/' (its spi, regulator, mfd, clk
     # and phy are the glue of SoC boards, which these x86-64 images never
     # start). With LUKS2, its encrypt hook (dm-crypt, add_all_modules
-    # '/crypto/'), the TPM, and its keyboard hook for the passphrase: '/usb/host'
-    # as above, usbhid, '/hid/hid', '/input/(serio|keyboard)'. An image made
-    # offline (the installer's chroot, make-root.sh) so starts from whatever
-    # disk and keyboard the machine has; process 1 loads only those a device
+    # '/crypto/'), the TPM, and input drivers for entering the passphrase:
+    # keyboards, touchscreens and gamepads, including USB and I2C HID. An image
+    # made offline (the installer's chroot, make-root.sh) can then start with
+    # the disk and input devices present; process 1 loads only what a device
     # asks for (init.c boot_coldplug_start: modload's coldplug), and dm-crypt
     # and the ciphers as cryptsetup asks the kernel for them.
     tree='kernel/drivers/(ata|block|scsi|message/fusion|nvme|usb/storage|usb/host|firewire|mmc|virtio|nvdimm|pci/controller|ufs)/|kernel/drivers/misc/tifm_'
     if [ "$want_luks" = 1 ]; then
         tree="$tree|kernel/drivers/md/|kernel/crypto/|kernel/arch/[^/]+/crypto/|kernel/lib/crypto/|kernel/drivers/char/tpm/"
-        tree="$tree|kernel/drivers/hid/hid|kernel/drivers/hid/usbhid/|kernel/drivers/input/(serio|keyboard)/"
+        tree="$tree|kernel/drivers/hid/(hid|usbhid/|i2c-hid/)|kernel/drivers/i2c/busses/|kernel/drivers/input/(serio|keyboard|joystick|touchscreen)/"
     fi
     awk -v re="^($tree)" -v hosts='^kernel/drivers/usb/host/' -v skip='(_cs|sl811_hcd|isp116x_hcd)' \
         -v top="/lib/modules/$version/" '
@@ -455,6 +455,15 @@ for config in "$keymap" "$keyboards" /usr/local/share/locachy/keymaps/*.table; d
     ensure_dir "${config%/*}"
     printf 'file %s %s 0644 0 0\n' "$config" "$config" >>"$work/initramfs.list"
 done
+# The shared keyboard painter reads the installed Terminus sizes by name.
+if [ "$want_luks" = 1 ]; then
+    font_dir=/usr/local/share/locachy/terminus
+    ensure_dir "$font_dir"
+    for font in "$font_dir"/*.psf; do
+        [ -f "$font" ] || continue
+        printf 'file %s %s 0644 0 0\n' "$font" "$font" >>"$work/initramfs.list"
+    done
+fi
 policy_mode=low
 [ "$(rc_value lock_mode)" != high ] || policy_mode=high
 policy_duress=0

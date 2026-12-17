@@ -349,8 +349,13 @@ else
         "Wayland clients not built (desktop module not installed)"
 fi
 case " $BASE_HAVE " in
-*" CONFIG_GIO "*) build $CC -o "$lib/gaming-dbus" "$src/progs/gaming-dbus.c" $LIB ;;
-*) opt_drop "$lib/gaming-dbus" "gaming-dbus not built: gio-2.0 is not installed" ;;
+*" CONFIG_GIO "*)
+    build $CC -o "$lib/gaming-dbus" "$src/progs/gaming-dbus.c" $LIB
+    build $CC -o "$lib/power-dbus" "$src/progs/power-dbus.c" $LIB
+    ;;
+*)
+    opt_drop "$lib/gaming-dbus $lib/power-dbus" "gaming-dbus/power-dbus not built: gio-2.0 is not installed"
+    ;;
 esac
 if pkg-config --exists libcryptsetup json-c openssl; then
     install -d -m 755 "$cryptsetup"
@@ -649,6 +654,7 @@ for spec in \
     "644:portals.conf:/usr/local/share/locachy/container-config/xdg-desktop-portal/portals.conf" \
     "644:locachy.portal:/usr/local/share/locachy/container-data/xdg-desktop-portal/portals/locachy.portal" \
     "644:org.freedesktop.impl.portal.desktop.locachy.service:/usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.locachy.service" \
+    "644:org.freedesktop.login1.locachy.conf:/etc/dbus-1/system.d/org.freedesktop.login1.locachy.conf" \
     "644:NetworkManager.conf:/etc/NetworkManager/conf.d/30-locachy-network.conf" \
     "644:64-locachy-cjk-prefer.conf:/etc/fonts/conf.d/64-locachy-cjk-prefer.conf" \
     "644:50-locachy-foot-term.conf:/etc/ssh/ssh_config.d/50-locachy-foot-term.conf" \

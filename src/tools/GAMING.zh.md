@@ -18,7 +18,7 @@
 
 - **启用 multilib 仓库**：必须开启 `repo_multilib`（除非在 `/etc/locachy/rc.conf` 中设为 `"0"` 或在**设置 → 软件与更新 → 软件源**中关闭，否则默认开启）。`steam` 与 `lib32-*` Vulkan 驱动均来自 `multilib`。
 - **网络命名空间**：会话进入 `locachy-net` 运行；如果 `/run/netns/locachy-net` 不存在则直接拒绝启动，绝不回退到宿主直连网络。
-- **音频**：若可选的 `audio` 模块正在运行，包装脚本会把 `/run/pipewire/restricted` 和 `/run/pulse/restricted` 绑定进会话私有的运行时目录；若目录不存在，会在 stderr 给出提示并继续启动（不带对应音频 socket）。
+- **音频**：会话脚本使用可选 `audio` 模块提供的宿主套接字 `/run/pipewire/host` 和 `/run/pulse/host`。如果某个宿主套接字目录不存在，脚本会提示改用对应的受限套接字（不能调节音量）；如果两个目录都不存在，则不用该套接字，继续启动。
 
 ## 安装与启动
 
@@ -27,9 +27,36 @@
 3. 选择 `gaming` 即可进入全屏 `gamescope` 会话。1 号进程像管理其他画面一样管理它的 cgroup 与 seat 切换：
    - 1 号进程（开机挂载 `/tmp` 后）与 `locachy-seat`（拉起合成器前）都会将 `/tmp/.X11-unix` 维护为 root 所有的 `01777` 粘滞目录，并在共享 `labwc` 桌面停止时清理残留的 X11 锁与 socket 文件，因此无论先启动 `labwc` 还是先启动 `gamescope`，互相切换时都不会因 Xwayland 目录权限或残留锁文件而失败。
    - 独立 seat（如游戏会话）在前台且共享 `labwc` 桌面仍在运行时，1 号进程会先挂起正在运行的桌面应用（容器与受管 Wayland 窗口，遵循剪贴板冻结屏障、跳过活跃直连会话与配置了不冻结的虚拟机，且不改动用户手动冻结的应用），随后冻结后台 `labwc` 并回收其内存到 swap；切回共享桌面时再解冻 `labwc` 并仅恢复因进入独立 seat 而挂起的应用。
-   - 为避免游戏途中误触退出或把正在运行的 Vulkan 合成器冻结，游戏会话在前台时禁用主页键（`Super+Esc` / `key_home`）。可通过以下两种方式离开会话：
-   - **通过 Steam Big Picture 的电源菜单**：选择**切换到桌面**会经由私有会话总线上的 `com.steampowered.SteamOSManager1.SessionManagement1` 服务（`/usr/local/lib/locachy/gaming-dbus`）或 `steamos-session-select` 通知会话监管脚本，发起干净的 `steam -shutdown`、停止 `gamescope` 并返回主页；选择**关机**或**重启**则会写入 `STEAMOS_STEAM_SHUTDOWN_SENTINEL` 或 `STEAMOS_STEAM_REBOOT_SENTINEL` 指定的标记文件并正常退出 Steam，同样直接回到主页，不会把整台机器关机或重启。
-   - **从宿主侧强制返回**：`Super+L`（锁屏）与 `Ctrl+Alt+Del` 始终可用。若 Steam 或游戏卡死，可在 `Ctrl+Alt+Del` 界面按 `H`（结束会话并返回主页）直接终止前台会话并回到主页。
+   - 为避免游戏途中误触退出或冻结正在运行的 Vulkan 合成器，游戏会话在前台时停用主页键（`Super+Esc` / `key_home`），但仍可用 `Super+L` 锁屏，或按 `Ctrl+Alt+Del`。如果 Steam 或游戏无响应，在 `Ctrl+Alt+Del` 界面按 `H`，即可结束前台会话并回到主页。
+
+### Steam Big Picture 的电源菜单
+
+- **切换到桌面**通过私有会话总线上的 `com.steampowered.SteamOSManager1.SessionManagement1` 服务（`gaming-dbus`）或 `steamos-session-select` 发出请求，让 Steam 通过 `steam -shutdown` 正常退出。会话脚本随后停止 `gamescope` 并返回**主页**，可从那里进入共享桌面。
+- **关机**或**重启**时，Steam 先写入 `STEAMOS_STEAM_SHUTDOWN_SENTINEL` 或 `STEAMOS_STEAM_REBOOT_SENTINEL` 指定的请求文件，然后退出。会话脚本清理游戏会话后，通过宿主的 `org.freedesktop.login1` 服务（`power-dbus`）发出 `PowerOff` 或 `Reboot` 请求，由 1 号进程实际关机或重启。若请求被拒绝，日志会记下原因，系统继续运行。
+- **睡眠**也通过同一个宿主服务 `org.freedesktop.login1` 请求。1 号进程负责锁屏、睡眠和唤醒；`power-dbus` 在睡眠前转发 `PrepareForSleep(true)`，并在这一过程结束时转发 `PrepareForSleep(false)`。
+
+有系统任务运行时，1 号进程拒绝关机或重启；有会话需要保持运行时，则拒绝睡眠。`power-dbus` 也会遵守通过 D-Bus 提出的阻止请求。要求延迟的请求可以查询，但不会推迟操作。
+
+### 开机自动进入的会话和电源键
+
+- **设置 → 系统 → 启动 → 启动会话**对应 `/etc/locachy/rc.conf` 中的 `boot_session`。`"home"`（默认）进入主页，`"desktop"` 进入共享 Wayland 桌面，`"gaming"` 进入全屏游戏会话；如果需要解锁，会先等待解锁。所选会话不可用时留在主页。
+- **设置 → 电源与电池 → 电源管理 → 电源键**对应 `/etc/locachy/rc.conf` 中的 `power_button`。短按时，`"poweroff"`（通用默认值）正常关机，`"sleep"` 进入睡眠。未设置时可采用机型配置的硬件默认值；用户保存的选择优先。
+
+## 手柄操作与掌机
+
+**设置 → 输入与输出 → 键盘 → 手柄导航**对应 `/etc/locachy/rc.conf` 中的 `gamepad_nav`：`"1"`（默认）开启，`"0"` 关闭。标准手柄可操作 LOCachy 的菜单、锁屏和屏幕键盘。当独立的 `gamescope` 会话处于前台时，LOCachy 自动停止处理手柄导航，按键交给游戏。
+
+| 手柄按键 | 操作 |
+| --- | --- |
+| 方向键或左摇杆 | 上下左右移动 |
+| A / B | 确认 / 返回 |
+| X / Y | 屏幕键盘 / Tab |
+| LB / RB | 向上翻页 / 向下翻页 |
+| Select / Start / Guide | 帮助 / 控制中心 / 主页 |
+
+开机时，如果系统在初始内存文件系统（initramfs）阶段提示输入 LUKS 磁盘密码，可以用触摸、手柄或键盘方向键操作屏幕键盘；不需要实体键盘，也不必先打开共享桌面。
+
+`valve-steam-deck` 机型配置（**设置 → 系统 → 关于本机 → 机型配置**）适用于 Steam Deck LCD 和 OLED。它采用内核 DRM 提供的屏幕方向，不另外强制旋转。掌机没有实体键盘或合盖开关，因此配置设为 `power_button="sleep"`（短按电源键睡眠）、`mem_sleep="s2idle"`（轻度睡眠）和 `gamepad_nav="1"`（开启手柄导航）。
 
 ## 会话隔离与设备权限
 
@@ -41,7 +68,7 @@
 - 通过 `setpriv --reset-env` 仅附加系统中存在的 `video`、`render`、`input` 与 `pipewire` 组，绑定默认权限的宿主音频 socket（`/run/pipewire/host` 与 `/run/pulse/host`，容器的 `/run/*/restricted` 隔离不变）以支持 Steam 内的音量滑块与音频输出切换，并为 `video` 组赋予 `/sys/class/backlight/*/brightness` 写权限（同时安装通用规则 `link/94-locachy-backlight.rules`）；保留 `LANG`（优先取现有 `LANG`，否则读 `rc.conf` 的 `language=`，默认 `C.UTF-8`），设置 `XDG_CURRENT_DESKTOP=gamescope` 与 `XDG_SESSION_TYPE=wayland`，仅向 `gamescope` 授予 `CAP_SYS_NICE`（在拉起 `dbus-daemon`、`gaming-dbus`、`mangoapp` 和 `steam-launcher` 前撤回），导出 `STEAMOS_STEAM_SHUTDOWN_SENTINEL`、`STEAMOS_STEAM_REBOOT_SENTINEL` 和 `LOCACHY_GAMING_SESSION_PID`，写入权限为 `0600` 的 `$XDG_RUNTIME_DIR/gaming-session.pid`，以该用户身份在 `$XDG_RUNTIME_DIR/bus` 启动私有 `dbus-daemon --session`（不连接 root 的总线），并在其上运行 `/usr/local/lib/locachy/gaming-dbus` 提供 `com.steampowered.SteamOSManager1.SessionManagement1` 接口（启动后短暂确认其存活并注册到总线；缺失或提前退出时记录警告）。
 - 独立游戏会话在前台（无 `locachy-bar`）时，1 号进程直接响应硬件音量、静音、麦克风静音（通过非阻塞子进程调用 `base_audio_key`）和屏幕亮度按键（`base_brightness_key`）。
 - 运行时先检查 `gamescope --help`，仅在当前安装的 `gamescope` 支持时传入 `--force-composition-rotation`，使带物理旋转属性的内置屏幕（如竖屏横用）在 DRM 驱动不支持该修饰符硬件旋转扫描时仍能正常合成输出；未旋转的普通显示器不受影响（仍走直接扫描输出），不含该选项的旧版 `gamescope` 也能正常启动。
-- 在独立进程组中拉起 `/usr/lib/steamos/gamescope-session`（其 `read_gamescope_env` 启动超时亦为 30 秒），最多等待 30 秒直到 `$XDG_RUNTIME_DIR/gamescope-environment` 出现（核实为该用户所有的普通文件），逐行解析 `KEY=VALUE` 而不经 shell 求值；若已安装 `mangoapp` 则一并启动，随后运行 `/usr/lib/steamos/steam-launcher`。收到 `SIGUSR1`（由 `gaming-dbus` 或 `steamos-session-select` 在切换桌面时发出）后，脚本会在后台触发 `steam -shutdown` 并最多等待 10 秒让 `steam-launcher` 干净退出，再收尾并以 `0` 退出返回主页。当 `steam-launcher` 通过关机/重启标记文件自行退出或 `gamescope-session` 结束时，脚本同样依次停止 `mangoapp`、向 `gamescope-session` 进程组发送 `SIGTERM`（最多等待 10 秒，超时则 `SIGKILL`）、停止 `gaming-dbus` 与私有 `dbus-daemon`，清理 PID 与标记文件后返回主页。
+- 在独立进程组中拉起 `/usr/lib/steamos/gamescope-session`（其 `read_gamescope_env` 启动超时亦为 30 秒），最多等待 30 秒直到 `$XDG_RUNTIME_DIR/gamescope-environment` 出现（核实为该用户所有的普通文件），逐行解析 `KEY=VALUE` 而不经 shell 求值；若已安装 `mangoapp` 则一并启动，随后运行 `/usr/lib/steamos/steam-launcher`。收到 `SIGUSR1`（由 `gaming-dbus` 或 `steamos-session-select` 在切换桌面时发出）后，脚本会在后台触发 `steam -shutdown` 并最多等待 10 秒让 `steam-launcher` 干净退出，再收尾并以 `0` 退出返回主页。会话结束时，脚本依次停止 `mangoapp`、向 `gamescope-session` 进程组发送 `SIGTERM`（最多等待 10 秒，超时则 `SIGKILL`）、停止 `gaming-dbus` 与私有 `dbus-daemon`，并清理 PID 与请求文件。只有 Steam 启动器已经退出且留下关机或重启请求时，脚本才会在清理后将请求转交宿主。
 - 通用 udev 规则（`link/93-locachy-gamepads.rules`，安装到 `/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules`）为 `uinput` 与摇杆类的 `hidraw`/`event*` 设备节点授予 `GROUP="input"`、`MODE="0660"`，使手柄和 Steam Input 无需 `logind` 的 `uaccess` 标签，也不含任何厂商或设备 ID 表。
 
 ## 相对上游 CachyOS gamescope-session 的删减
@@ -56,11 +83,13 @@
 
 ## 验证状态
 
-以下内容尚未在真机或虚拟机中实际运行验证：
+**自动化测试覆盖范围：** `tools/test-settings-monitors.c` 检查设置项的位置、保存的值、机型默认值与用户设置的优先顺序，以及写入失败时的处理。`tools/test-gaming-session.py` 检查会话脚本在完成清理后转交 Steam 的关机和重启请求。`tools/test-power-dbus.c` 用模拟的 1 号进程检查 D-Bus 接口、请求与错误的转发、阻止电源操作的请求和 `PrepareForSleep` 通知。`tools/test-gamepad.c` 用模拟输入检查手柄按键与屏幕键盘操作。这些测试不使用真实硬件。
 
-- 在真实 GPU 上通过 `locachy-seat` 启动 `gamescope`（DRM master 交接、画面输出、与 `labwc` 双向切换及切回主页）。
-- 在 `locachy-net` 中登录并运行 Steam Big Picture、32 位 Vulkan 游戏与 MangoHud。
-- 通过受限音频 socket 进行 PipeWire/PulseAudio 声音输出。
-- 通过 `93-locachy-gamepads.rules` 识别实体手柄与 Steam Input。
+已有自动化测试还覆盖 X11 套接字的准备与清理、独立会话接管显示和屏蔽主页键、按需挂起与恢复 `labwc` 及其中的应用、显示会话套接字隔离、软件包配方与更新检查（包括屏幕旋转支持）、Vulkan 驱动和 multilib 依赖选择、`CAP_SYS_NICE` 权限范围，以及安全读取 `gamescope-environment`。
 
-目前的自动化测试（`tools/test-base-helpers.c`、`tools/test-app-registry.c`、`tools/test-gaming-session.py`、`tools/test-gamescope-session-locachy.sh`、`tools/test-init-screen.c`、`tools/test-seat-master.c`、`tools/test-pkg-sync.py`）覆盖了 `/tmp/.X11-unix` 粘滞目录准备与残留 X11 锁/socket 清理、1 号进程独立 seat 交接、后台 `labwc` 与应用挂起及选择性恢复、屏蔽 `Super+Esc`、按进程隔离的 seat socket、`gamescope-session-locachy` 配方裁剪（含 `--force-composition-rotation`）与安装后更新烟测、`vulkan`/`vulkan32` 与 `repo_multilib` 依赖解析、`CAP_SYS_NICE` 作用域限制以及 `gamescope-environment` 的安全解析。
+**仍待真机完整验证：**
+
+- 开机进入所选会话、无法进入时回到主页；用真实 GPU 通过 `locachy-seat` 启动 `gamescope`、与 `labwc` 来回切换并返回主页。
+- 在 `locachy-net` 内登录 Steam Big Picture、运行 32 位 Vulkan 游戏和 MangoHud，以及通过宿主音频套接字播放声音和调节音量。
+- Steam 电源菜单能否让宿主实际关机、重启、睡眠和唤醒；Steam Deck LCD 和 OLED 上短按电源键的表现与 `s2idle` 睡眠。
+- 识别实体手柄和 Steam Input，手柄控制权在 LOCachy 与 `gamescope` 之间的切换，以及开机时用触摸、手柄或方向键输入 LUKS 磁盘密码。

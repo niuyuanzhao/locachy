@@ -71,6 +71,7 @@ int apps_reap(pid_t pid, int status) { (void)pid; (void)status; return 0; }
 int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
 void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
 void apps_sessions_locked(int locked) { (void)locked; }
+int apps_sleep_inhibited(void) { return 0; }
 
 /* One screen, the built-in panel; its lease is lent to one program at a time
  * and what comes back is what was lent. */

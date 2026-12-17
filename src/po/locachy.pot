@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-16 22:12+0000\n"
+"POT-Creation-Date: 2026-12-16 23:27+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -7108,7 +7108,7 @@ msgid_plural ""
 msgstr[0] ""
 msgstr[1] ""
 
-#: progs/home.c progs/installer.c progs/rescue.c
+#: progs/home.c progs/installer.c progs/rescue.c progs/settings.c
 msgid "Power off"
 msgstr ""
 
@@ -13982,6 +13982,50 @@ msgid "Performance"
 msgstr ""
 
 #: progs/settings.c
+msgid "Home screen"
+msgstr ""
+
+#: progs/settings.c
+msgid "Start at Home after boot."
+msgstr ""
+
+#: progs/settings.c
+msgid "Desktop"
+msgstr ""
+
+#: progs/settings.c
+msgid "Start the shared Wayland desktop after boot."
+msgstr ""
+
+#: progs/settings.c
+msgid "Gaming"
+msgstr ""
+
+#: progs/settings.c
+msgid "Start the full-screen gaming session after boot."
+msgstr ""
+
+#: progs/settings.c
+msgid "Short-pressing the power button powers off cleanly."
+msgstr ""
+
+#: progs/settings.c
+msgid "Short-pressing the power button puts the computer to sleep."
+msgstr ""
+
+#: progs/settings.c
+msgid "Sleep"
+msgstr ""
+
+#: progs/settings.c
+msgid "Gamepad UI navigation off."
+msgstr ""
+
+#: progs/settings.c
+msgid "Gamepad UI navigation on (yields to gaming sessions)."
+msgstr ""
+
+#: progs/settings.c
 msgid "Auto"
 msgstr ""
 
@@ -16446,6 +16490,16 @@ msgid "English completion mode on."
 msgstr ""
 
 #: progs/settings.c
+msgid "Gamepad navigation"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: use a standard game controller to navigate menus, lock screen and on-"
+"screen keyboard."
+msgstr ""
+
+#: progs/settings.c
 msgid "Screen brightness"
 msgstr ""
 
@@ -16662,6 +16716,14 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Power profile"
+msgstr ""
+
+#: progs/settings.c
+msgid "Power button"
+msgstr ""
+
+#: progs/settings.c
+msgid "Left/Right: action when the hardware power button is pressed."
 msgstr ""
 
 #: progs/settings.c
@@ -17452,6 +17514,15 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Enter: copy system and hardware summary to clipboard."
+msgstr ""
+
+#: progs/settings.c
+msgid "Start session"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Left/Right: session opened after boot (falls back to Home if unavailable)."
 msgstr ""
 
 #: progs/settings.c

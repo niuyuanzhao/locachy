@@ -95,6 +95,51 @@ class GamingSessionStatic(unittest.TestCase):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, lower)
 
+    def test_power_sentinels_forward_after_session_cleanup(self):
+        text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
+        cleanup = text[text.index("    cleanup() {"):text.index("    trap cleanup EXIT")]
+        dispatch = text[text.index('    if [ -z "$steam_pid" ]; then'):text.index("\nrun_in_ns()")]
+        probe = r'''
+            pid_file=$1/session.pid
+            shutdown_sentinel=$1/shutdown
+            reboot_sentinel=$1/reboot
+            steam_pid= mango_pid=mango gs_pid=gamescope gdbus_pid=gaming-dbus dbus_pid=private-bus
+            steam_status=42 power_action= expected=$3
+            touch "$pid_file" "$1/$2"
+            exec 3>&1
+            stop_pid() { [ -z "$1" ] || printf 'stop %s %s\n' "$1" "${3:-0}"; }
+            dbus-send() {
+                if [ -e "$pid_file" ] || [ -e "$shutdown_sentinel" ] || [ -e "$reboot_sentinel" ]; then
+                    printf '%s\n' 'session was not cleaned up' >&2
+                    return 2
+                fi
+                printf 'call %s %s\n' "$DBUS_SYSTEM_BUS_ADDRESS" "$*" >&3
+                if [ "$expected" = refuse ]; then
+                    printf '%s\n' 'Error org.freedesktop.DBus.Error.Failed: system job running' >&2
+                    return 1
+                fi
+            }
+            report() { printf 'report %s %s\n' "$1" "$2" >&2; }
+        '''
+        probe += 'run_as_user() {\n' + cleanup + dispatch + '\nrun_as_user\n'
+        for sentinel, action in (("shutdown", "PowerOff"), ("reboot", "Reboot")):
+            for result in ("ok", "refuse"):
+                with self.subTest(sentinel=sentinel, result=result), tempfile.TemporaryDirectory() as tmp:
+                    out = subprocess.run(["bash", "-eu", "-c", probe, "probe", tmp, sentinel, result],
+                                         capture_output=True, text=True, timeout=5)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertEqual(out.stdout.splitlines(), [
+                        "stop mango 0", "stop gamescope 1", "stop gaming-dbus 0", "stop private-bus 0",
+                        "call unix:path=/run/dbus/system_bus_socket --system --print-reply --reply-timeout=5000 "
+                        "--dest=org.freedesktop.login1 /org/freedesktop/login1 "
+                        f"org.freedesktop.login1.Manager.{action} boolean:true",
+                    ])
+                    if result == "refuse":
+                        self.assertEqual(out.stderr, f"report 0 power action {action} refused: "
+                                         "Error org.freedesktop.DBus.Error.Failed: system job running\n")
+                    else:
+                        self.assertEqual(out.stderr, "")
+
     def test_locachy_net_keep_sys_contract_and_syntax(self):
         script = SOURCE / "link/locachy-net"
         res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)

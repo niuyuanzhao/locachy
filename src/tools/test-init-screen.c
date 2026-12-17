@@ -76,6 +76,7 @@ static const char *holding;
 int apps_session_holding(const char *cgroup) { return holding && cgroup && strcmp(cgroup, holding) == 0; }
 void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
 void apps_sessions_locked(int locked) { (void)locked; }
+int apps_sleep_inhibited(void) { return 0; }
 static const char *app_rows = ""; /* what apps_list gives: home's rows */
 void apps_list(char *buf, size_t size) { if (size) snprintf(buf, size, "%s", app_rows); }
 

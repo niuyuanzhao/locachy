@@ -177,11 +177,13 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
 #undef fopen
 #undef getpwuid
 
-/* Keep rc_read/rc_set doubles for other settings; appearance uses the real
- * transaction and parser against the fixture's rc.conf. rc_get and rc_has
- * are this test's too (below, over rc_read): rc.c's would call the reader
- * renamed here, the host's rc.conf. */
-#define rc_read fixture_unused_rc_read
+/* Keep rc_read/rc_set doubles for other settings; fixture-file mode uses
+ * the real parser and machine-profile layering, redirected below. */
+static FILE *fixture_rc_fopen(const char *, const char *);
+static int fixture_rc_stat(const char *, struct stat *);
+#define fopen fixture_rc_fopen
+#define stat(path, st) fixture_rc_stat(path, st)
+#define rc_read fixture_file_rc_read
 #define rc_set fixture_unused_rc_set
 #define rc_update fixture_unused_rc_update
 #define rc_get fixture_unused_rc_get
@@ -196,6 +198,8 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
 #undef rc_update
 #undef rc_set
 #undef rc_read
+#undef stat
+#undef fopen
 #include "../base/monitor-layout.c"
 
 static int rc_file_fixture; /* Route rc.conf reads and writes to the fixture file. */
@@ -443,6 +447,8 @@ static const char *map_path(const char *path, char *out, size_t size)
         snprintf(out, size, "%s/subscription", root);
     else if (strcmp(path, LOCALE_DIR) == 0) /* the Language row: no catalog here, English only */
         snprintf(out, size, "%s/locale", root);
+    else if (strcmp(path, RC_CONF) == 0)
+        snprintf(out, size, "%s/rc.conf", root);
     else if (strcmp(path, MACHINES_DIR) == 0)
         snprintf(out, size, "%s/machines", root);
     else if (strncmp(path, MACHINES_DIR "/", sizeof MACHINES_DIR) == 0)
@@ -558,6 +564,21 @@ static int fixture_fclose(FILE *f)
 static const char *fixture_path(const char *path, char *out, size_t size)
 {
     return root[0] && strncmp(path, root, strlen(root)) == 0 ? path : map_path(path, out, size);
+}
+
+/* Redirect only rc_read's logical paths; other base/rc.c callers already
+ * supply their fixture paths or use their normal file-reading contracts. */
+static FILE *fixture_rc_fopen(const char *path, const char *mode)
+{
+    return !strcmp(path, RC_CONF) || !strncmp(path, MACHINES_DIR "/", sizeof MACHINES_DIR)
+        ? fixture_fopen(path, mode) : fopen(path, mode);
+}
+
+static int fixture_rc_stat(const char *path, struct stat *st)
+{
+    char mapped[1400];
+    return stat(!strcmp(path, RC_CONF) || !strncmp(path, MACHINES_DIR "/", sizeof MACHINES_DIR)
+                ? map_path(path, mapped, sizeof mapped) : path, st);
 }
 
 int conf_read(const char *path, void (*fn)(const char *name, const char *value, void *arg), void *arg)
@@ -759,11 +780,7 @@ static int network_set(const char *tor, const char *clash, char *why, size_t siz
 }
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
-    if (rc_file_fixture) {
-        char path[1400];
-        snprintf(path, sizeof path, "%s/rc.conf", root);
-        return conf_read(path, fn, arg);
-    }
+    if (rc_file_fixture) return fixture_file_rc_read(fn, arg);
     if (rc_internal[0]) fn("internal_screen", rc_internal, arg);
     for (int i = 0; rc_policy && rc_policy[i]; i += 2) fn(rc_policy[i], rc_policy[i + 1], arg);
     if (net_clash_on) {
@@ -4450,6 +4467,79 @@ static void test_tablet_mode(void)
     puts("PASS Tablet Mode and Control Center settings: capable/uncapable state and control message, auto_rotate, tablet_disable_input (with/without internal_input), tablet_ignore_lid, key_tablet, osk, osk_dock, osk_height, runtime rotation clear on Automatic, and SR_CONTROL_CENTER");
 }
 
+static void test_session_power_gamepad(void)
+{
+    int pid1_before = hups, bar_before = bar_hups;
+    char value[16], line[512];
+    rc_file_fixture = 1;
+    rc_log[0] = '\0';
+    file_text("rc.conf", "");
+    assert(rc_read(on_rc, NULL) == 0 && boot_session == 0 && power_button == 0 && gamepad_nav == 1);
+
+    show_category(CAT_SYSTEM, 1);
+    assert(setting_category(SR_BOOT_SESSION) == CAT_SYSTEM && setting_spec(SR_BOOT_SESSION)->section == SS_BOOT);
+    assert(entry_of(SR_BOOT_SESSION) >= 0 && entry_of(SR_BOOT_SESSION) + 1 == entry_of(SR_BOOT));
+    selected = SR_BOOT_SESSION;
+    item_text(selected, line, sizeof line);
+    assert(strstr(line, "Start session") && strstr(line, "< Home screen >"));
+    assert(setting_dispatch('\n'));
+    static const char *const sessions[] = { "desktop", "gaming", "home" };
+    for (int i = 0; i < 3; i++) {
+        assert(setting_dispatch(K_RIGHT) && boot_session == (i + 1) % 3);
+        assert(rc_get("boot_session", value, sizeof value) && !strcmp(value, sessions[i]));
+        assert(hups == ++pid1_before && bar_hups == bar_before);
+    }
+    assert(setting_dispatch(K_LEFT) && boot_session == 2 && setting_dispatch('\n'));
+    assert(hups == ++pid1_before);
+    on_rc("boot_session", NULL, NULL);
+    assert(boot_session == 0 && rc_read(on_rc, NULL) == 0 && boot_session == 2);
+    puts("PASS Start session: Boot row, Home default, Desktop/Gaming/Home cycle, and saved choice reload");
+
+    /* Use the actual profile reader for inherited values and the user overlay. */
+    mkp("machines");
+    file_text("machines/power-test.conf", "power_button=\"sleep\"\ngamepad_nav=\"0\"\n");
+    file_text("rc.conf", "machine=\"power-test\"\n");
+    rc_reset_defaults(RC_MACHINE);
+    assert(rc_read(on_rc, NULL) == 0 && power_button == 1 && gamepad_nav == 0);
+    show_category(CAT_POWER, 1);
+    assert(setting_category(SR_POWER_BUTTON) == CAT_POWER && setting_spec(SR_POWER_BUTTON)->section == SS_POWER);
+    selected = SR_POWER_BUTTON;
+    item_text(selected, line, sizeof line);
+    assert(strstr(line, "Power button") && strstr(line, "< Sleep >"));
+    assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT) && setting_dispatch('\n'));
+    assert(power_button == 0 && hups == ++pid1_before && bar_hups == bar_before);
+    assert(rc_get("power_button", value, sizeof value) && !strcmp(value, "poweroff"));
+    rc_reset_defaults(RC_MACHINE);
+    assert(rc_read(on_rc, NULL) == 0 && power_button == 0 && gamepad_nav == 0);
+    assert(rc_set("power_button", NULL) == 0 && rc_read(on_rc, NULL) == 0 && power_button == 1);
+    file_text("rc.conf", "");
+    rc_reset_defaults(RC_MACHINE);
+    assert(rc_read(on_rc, NULL) == 0 && power_button == 0 && gamepad_nav == 1);
+    puts("PASS Power button: Power Management row, machine default, user override, and reset to generic defaults");
+
+    show_category(CAT_INPUT, 1);
+    assert(setting_category(SR_GAMEPAD_NAV) == CAT_INPUT && setting_spec(SR_GAMEPAD_NAV)->section == SS_KEYBOARD);
+    selected = SR_GAMEPAD_NAV;
+    item_text(selected, line, sizeof line);
+    assert(strstr(line, "Gamepad navigation") && strstr(line, "[ON ]"));
+    assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT));
+    assert(gamepad_nav == 0 && hups == ++pid1_before && bar_hups == ++bar_before);
+    assert(rc_get("gamepad_nav", value, sizeof value) && !strcmp(value, "0"));
+    rc_reset_defaults(RC_MACHINE);
+    assert(gamepad_nav == 1 && rc_read(on_rc, NULL) == 0 && gamepad_nav == 0);
+    fail_rc = 1;
+    assert(setting_dispatch(K_RIGHT));
+    fail_rc = 0;
+    assert(gamepad_nav == 0 && hups == pid1_before && bar_hups == bar_before && strstr(notice, "Cannot write"));
+    assert(rc_get("gamepad_nav", value, sizeof value) && !strcmp(value, "0"));
+    assert(setting_dispatch('\n'));
+    file_text("rc.conf", "");
+    rc_reset_defaults(RC_MACHINE);
+    on_rc("boot_session", NULL, NULL);
+    rc_file_fixture = 0;
+    puts("PASS Gamepad navigation: Keyboard row, default on, saved off reload, and failed write without reload signals");
+}
+
 int main(int argc, char **argv)
 {
     int generated = argc == 5 && strcmp(argv[1], "--fixture-dir") == 0 && strcmp(argv[3], "--place") == 0;
@@ -5487,6 +5577,7 @@ int main(int argc, char **argv)
     ui_line_edit_key('\b', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
     assert(!eall && edited[0] == '\0' && epos == 0);
     puts("PASS line editing: Ctrl+A selects it all, typing or Backspace replaces it; Home is the start");
+    test_session_power_gamepad();
     allow_rc = 0;
     puts("PASS faces: installing needs a camera; dlib on the CPU, or CUDA with NVIDIA's driver (rc.conf's face_dlib, "
          "swapped once installed); on only once howdy is installed; sudo's line names both ways");

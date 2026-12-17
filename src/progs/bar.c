@@ -1785,8 +1785,9 @@ static void render_bot_bar(void)
 }
 
 /* The keyboards (evdev), each with its layout. */
-#define MAX_KBDS 8
+#define MAX_KBDS 12
 static int kbds[MAX_KBDS];
+static struct gamepad_state kbd_gp[MAX_KBDS];
 static int nkbds;
 static int kbd_layout[MAX_KBDS];
 static volatile sig_atomic_t sig_regrab, sig_release, sig_reload, active = 1;
@@ -1947,7 +1948,7 @@ static void init_xkb(void)
     layouts[0] = fresh;
     nlayouts = 1;
     active_layout = cur_layout = 0;
-    for (int i = 0; i < nkbds; i++) kbd_layout[i] = layout_of(kbds[i]);
+    for (int i = 0; i < nkbds; i++) kbd_layout[i] = kbd_gp[i].active ? 0 : layout_of(kbds[i]);
     const char *locale = getenv("LC_ALL");
     if (!locale || !*locale) locale = getenv("LC_CTYPE");
     if (!locale || !*locale) locale = getenv("LANG");
@@ -2207,6 +2208,8 @@ static void reset_keyboard_state(void)
     }
     memset(kbd_down, 0, sizeof kbd_down);
     memset(kbd_caps, 0, sizeof kbd_caps);
+    memset(kbd_dropping, 0, sizeof kbd_dropping);
+    for (int i = 0; i < nkbds; i++) gamepad_reset(&kbd_gp[i]);
     keys_down = 0;
     if (compose_st) xkb_compose_state_reset(compose_st);
     update_xkb_modifiers();
@@ -2221,8 +2224,29 @@ static int forward_key(int layout, uint32_t time, unsigned int code, int down)
     return 1;
 }
 
+/* An asynchronous release must see a complete keyboard set, never a gamepad
+ * descriptor paired with another device's capabilities. */
+static void block_keyboard_release(sigset_t *previous)
+{
+    sigset_t release;
+    sigemptyset(&release);
+    sigaddset(&release, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &release, previous);
+}
+
+static void grab_keyboards(int on)
+{
+    for (int i = 0; i < nkbds; i++) {
+        if (!kbd_gp[i].active) ioctl(kbds[i], EVIOCGRAB, on ? (void *)1 : NULL);
+    }
+}
+
 static void reconcile_keyboards(const int *next, int nnext)
 {
+    sigset_t previous;
+    block_keyboard_release(&previous);
+    struct gamepad_state gp[MAX_KBDS];
+    uint8_t dropping[MAX_KBDS];
     int old[MAX_KBDS], old_layout[MAX_KBDS], nold = nkbds;
     struct stat identity[MAX_KBDS];
     uint8_t held[MAX_KBDS][KEY_MAX + 1], forwarded[MAX_KBDS][KEY_MAX + 1], capkeys[MAX_KBDS][KEY_MAX + 1];
@@ -2233,6 +2257,8 @@ static void reconcile_keyboards(const int *next, int nnext)
     memcpy(held, kbd_down, sizeof held);
     memcpy(forwarded, kbd_forwarded, sizeof forwarded);
     memcpy(capkeys, kbd_caps, sizeof capkeys);
+    memcpy(gp, kbd_gp, sizeof gp);
+    memcpy(dropping, kbd_dropping, sizeof dropping);
     /* As process 1 lends them: its keyboards include the separate brightness,
      * audio and vendor key devices. */
     nkbds = nnext > MAX_KBDS ? MAX_KBDS : nnext;
@@ -2253,6 +2279,8 @@ static void reconcile_keyboards(const int *next, int nnext)
                 memcpy(kbd_forwarded[j], forwarded[i], sizeof forwarded[i]);
                 memcpy(kbd_caps[j], capkeys[i], sizeof capkeys[i]);
                 kbd_layout[j] = old_layout[i];
+                kbd_gp[j] = gp[i];
+                kbd_dropping[j] = dropping[i];
                 kept[j] = found = 1;
                 break;
             }
@@ -2260,10 +2288,12 @@ static void reconcile_keyboards(const int *next, int nnext)
         if (!found) removed[i] = changed = 1;
     }
     for (int j = 0; j < nkbds; j++) {
-        if (!kept[j]) kbd_layout[j] = layout_of(kbds[j]);
+        if (kept[j]) continue;
+        gamepad_init_fd(&kbd_gp[j], kbds[j]);
+        kbd_layout[j] = kbd_gp[j].active ? 0 : layout_of(kbds[j]);
     }
     for (int i = 0; i < nold; i++) {
-        if (!removed[i]) continue;
+        if (!removed[i] || gp[i].active) continue;
         for (int code = 1; code <= KEY_MAX; code++) {
             if (held[i][code]) feed_key(old_layout[i], code, 0);
             forward_key(forwarded[i][code] - 1, (uint32_t)base_monotonic_ms(), (unsigned int)code, 0);
@@ -2274,16 +2304,20 @@ static void reconcile_keyboards(const int *next, int nnext)
         restore_passthrough_keymap();
         wl_display_flush(display);
     }
-    if (changed) say("locachy-bar: watching %d keyboard and function-key devices", nkbds);
+    if (changed) {
+        say("locachy-bar: watching %d lent input devices", nkbds);
+        bars_dirty = 1;
+    }
     keys_down = 0;
     for (int i = 0; i < nkbds; i++) {
         for (int code = 1; code <= KEY_MAX; code++) keys_down += kbd_down[i][code];
-        ioctl(kbds[i], EVIOCGRAB, grabbed ? (void *)1 : NULL);
     }
+    grab_keyboards(grabbed);
     want_grab = grab_wanted();
     if (keys_down == 0 && active && grabbed != want_grab) {
         set_grab(want_grab);
     }
+    sigprocmask(SIG_SETMASK, &previous, NULL);
 }
 
 /* The seat owns the waiting state. This surface and any press that began on
@@ -2543,16 +2577,12 @@ static void set_grab(int on)
     }
     /* A release arriving during acquisition must run after the whole set,
      * not ungrab its first device and leave a later one grabbed again. */
-    sigset_t release, previous;
-    sigemptyset(&release);
-    sigaddset(&release, SIGUSR2);
-    sigprocmask(SIG_BLOCK, &release, &previous);
+    sigset_t previous;
+    block_keyboard_release(&previous);
     on = on && active; /* a configuration reload never acquires a released seat */
     if (!on) clear_virtual_keys();
     if (grabbed != on) {
-        for (int i = 0; i < nkbds; i++) {
-            ioctl(kbds[i], EVIOCGRAB, on ? (void *)1 : NULL);
-        }
+        grab_keyboards(on);
         grabbed = on;
     }
     sigprocmask(SIG_SETMASK, &previous, NULL);
@@ -2561,11 +2591,11 @@ static void set_grab(int on)
 /* Consumed keys while grabbing (Chinese IME via zwp_input_method_v2, launcher,
  * volume/brightness) do not reach labwc's input handlers; report activity so
  * the compositor's idle-lock and blank timers wake and reset. */
-static void report_activity(void)
+static void report_activity(int consumed)
 {
     static uint32_t last;
     uint32_t now = (uint32_t)base_monotonic_ms();
-    if (keys_link < 0 || !active || !grabbed || (last && now - last < 2000)) return;
+    if (keys_link < 0 || !active || (!grabbed && !consumed) || (last && now - last < 2000)) return;
     last = now ? now : 1;
     control_send(keys_link, "activity", 8, NULL, 0);
 }
@@ -2580,7 +2610,7 @@ static void on_bar_signal(int sig)
 {
     int saved = errno;
     if (sig == SIGUSR2) { /* the seat was released (home is on the screen) */
-        for (int i = 0; i < nkbds; i++) ioctl(kbds[i], EVIOCGRAB, NULL);
+        grab_keyboards(0);
         grabbed = 0;
         sig_release = 1;
         active = 0;
@@ -2700,7 +2730,7 @@ static void keyboard_signals(void)
         base_language_reload();
         ime_reload(); /* Chinese Pinyin installed or removed (settings) */
         panel_fonts_reload(); /* and the CJK fonts it requires */
-        keys_reload();
+        keys_reload(); /* also invalidates gamepad_nav on SIGHUP */
         ime_width_reload();
         init_xkb();
         if (bar_locks >= 0) layouts_take_locks(bar_locks, -1); /* the new layouts keep the locks */
@@ -3227,6 +3257,8 @@ static void note_remove(int i, uint32_t reason, const char *action_key)
     struct note n = notes[i];
     memmove(&notes[i], &notes[i + 1], (size_t)(nnotes - i - 1) * sizeof notes[0]);
     nnotes--;
+    center_hits.count = popup_hits.count = 0;
+    center_hits.hover = popup_hits.hover = -1;
     bars_dirty = 1;
     if (action_key) {
         say("locachy-bar: %s: notification %u action %s", n.container, n.id, action_key);
@@ -3364,6 +3396,8 @@ static void notes_call(GDBusConnection *conn, const gchar *sender, const gchar *
             notes[0] = n;
             nnotes++;
         }
+        center_hits.count = popup_hits.count = 0;
+        center_hits.hover = popup_hits.hover = -1;
         /* Keep at most NOTES live popups on screen; excess oldest non-critical
          * popups move into Notification Center history instead of disappearing. */
         while (notes_stats(NULL, NULL) > NOTES) {
@@ -3501,7 +3535,7 @@ static void note_draw_box(uint32_t *px, int bw, int bh, int x, int y, int w, int
 static int note_card_paint(struct note *n, int idx, uint32_t *px, int bw, int bh,
                            int ox, int oy, int card_w, int cw, int ch,
                            const struct panel_font *freg, const struct panel_font *fbold,
-                           int in_center, struct note_hit_list *hl)
+                           int in_center, struct note_hit_list *hl, const struct note_hit *hovered)
 {
     int pad_x = cw > 4 ? cw : 4;
     int pad_y = ch / 3 > 3 ? ch / 3 : 3;
@@ -3539,7 +3573,8 @@ static int note_card_paint(struct note *n, int idx, uint32_t *px, int bw, int bh
     uint32_t ctrl_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
     uint32_t acc_bg = theme_argb(THEME_ACCENT, 0xFF46669Au);
     uint32_t on_acc = theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu);
-    note_draw_box(px, bw, bh, ox, oy, card_w, card_h, bg, border);
+    int card_hi = hovered && hovered->kind == NOTE_HIT_CARD && hovered->note_idx == idx;
+    note_draw_box(px, bw, bh, ox, oy, card_w, card_h, bg, card_hi ? acc_bg : border);
     if (stripe) {
         uint32_t sc = n->urgency == 2 ? theme_argb(THEME_WARNING, 0xFFFFD17Au) : acc_bg;
         panel_fill(px, bw, bh, bw, ox + 1, oy + 1, 3, card_h - 2, sc);
@@ -3547,8 +3582,7 @@ static int note_card_paint(struct note *n, int idx, uint32_t *px, int bw, int bh
 
     int close_w = cw * 3;
     int close_x = ox + card_w - pad_x - close_w;
-    int close_hi = hl && hl->hover >= 0 && hl->hover < hl->count &&
-                   hl->items[hl->hover].kind == NOTE_HIT_CLOSE && hl->items[hl->hover].note_idx == idx;
+    int close_hi = hovered && hovered->kind == NOTE_HIT_CLOSE && hovered->note_idx == idx;
     uint32_t xbg = close_hi ? acc_bg : bg;
     uint32_t xfg = close_hi ? on_acc : NOTE_DIM;
     panel_fill(px, bw, bh, bw, close_x, meta_y, close_w, ch, xbg);
@@ -3584,9 +3618,7 @@ static int note_card_paint(struct note *n, int idx, uint32_t *px, int bw, int bh
             int aw = panel_text_width(n->actions[k].label, freg) + 2 * cw;
             if (ax + aw > ox + card_w - pad_x) aw = ox + card_w - pad_x - ax;
             if (aw < 3 * cw) break;
-            int hi = hl && hl->hover >= 0 && hl->hover < hl->count &&
-                     hl->items[hl->hover].kind == NOTE_HIT_ACTION &&
-                     hl->items[hl->hover].note_idx == idx && hl->items[hl->hover].action_idx == k;
+            int hi = hovered && hovered->kind == NOTE_HIT_ACTION && hovered->note_idx == idx && hovered->action_idx == k;
             uint32_t abg = hi ? acc_bg : ctrl_bg, afg = hi ? on_acc : OVL_FG1;
             char fit[64];
             panel_text_fit(fit, sizeof fit, n->actions[k].label, aw - cw, freg);
@@ -3647,7 +3679,7 @@ static void render_notes(void)
     int total_h = 0, drawn = 0;
     for (int i = 0; i < nnotes && drawn < NOTES; i++) {
         if (!notes[i].popup) continue;
-        int ch_i = note_card_paint(&notes[i], i, NULL, 0, 0, 0, 0, card_w, cw, ch, freg, fbold, 0, NULL);
+        int ch_i = note_card_paint(&notes[i], i, NULL, 0, 0, 0, 0, card_w, cw, ch, freg, fbold, 0, NULL, NULL);
         if (drawn > 0 && total_h + gap + ch_i > max_h) break;
         total_h += (drawn ? gap : 0) + ch_i;
         drawn++;
@@ -3657,15 +3689,15 @@ static void render_notes(void)
     uint32_t want_h = logical_ceil((uint32_t)total_h, s120);
     if (!overlay_begin_px(o, out, s120, want_w, want_h, 0)) return;
     memset(o->frame.px, 0, o->frame.size);
-    int prev_hover = popup_hits.hover;
+    int hover = popup_hits.hover;
+    struct note_hit hovered = (hover >= 0 && hover < popup_hits.count) ? popup_hits.items[hover] : (struct note_hit){ .note_idx = -1 };
     popup_hits.count = 0;
-    popup_hits.hover = prev_hover;
     int y = 0, k = 0;
     for (int i = 0; i < nnotes && k < drawn; i++) {
         if (!notes[i].popup) continue;
         if (notes[i].shown_at == 0) notes[i].shown_at = uptime();
         int card_h = note_card_paint(&notes[i], i, o->frame.px, o->bw, o->bh,
-                                     0, y, o->bw, cw, ch, freg, fbold, 0, &popup_hits);
+                                     0, y, o->bw, cw, ch, freg, fbold, 0, &popup_hits, &hovered);
         y += card_h + gap;
         k++;
     }
@@ -3707,7 +3739,7 @@ static void render_notes_center(void)
         content_h = ch + 2 * pad;
     } else {
         for (int i = 0; i < nnotes; i++) {
-            card_hs[i] = note_card_paint(&notes[i], i, NULL, 0, 0, 0, 0, card_w, cw, ch, freg, fbold, 1, NULL);
+            card_hs[i] = note_card_paint(&notes[i], i, NULL, 0, 0, 0, 0, card_w, cw, ch, freg, fbold, 1, NULL, NULL);
             content_h += (i ? gap : 0) + card_hs[i];
         }
     }
@@ -3727,9 +3759,10 @@ static void render_notes_center(void)
     uint32_t acc_bg = theme_argb(THEME_ACCENT, 0xFF46669Au);
     uint32_t on_acc = theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu);
     note_draw_box(o->frame.px, o->bw, o->bh, 0, 0, o->bw, o->bh, bg, border);
-    int prev_hover = center_hits.hover;
+    struct note_hit hovered = { 0 };
+    int have_hover = center_hits.hover >= 0 && center_hits.hover < center_hits.count;
+    if (have_hover) hovered = center_hits.items[center_hits.hover];
     center_hits.count = 0;
-    center_hits.hover = prev_hover;
 
     /* Header: title + [DND] + [Clear] + [X] */
     int btn_y = pad, btn_h = hdr_h - 4;
@@ -3745,8 +3778,7 @@ static void render_notes_center(void)
         if (!hbtns[i].show) continue;
         int bw_i = panel_text_width(hbtns[i].lbl, freg) + 2 * cw;
         int bx = rx - bw_i;
-        int hi = center_hits.hover >= 0 && center_hits.hover < center_hits.count &&
-                 center_hits.items[center_hits.hover].kind == hbtns[i].kind;
+        int hi = have_hover && hovered.kind == hbtns[i].kind;
         uint32_t bbg = hbtns[i].active || hi ? acc_bg : ctrl_bg;
         uint32_t bfg = hbtns[i].active || hi ? on_acc : OVL_FG1;
         note_draw_box(o->frame.px, o->bw, o->bh, bx, btn_y, bw_i, btn_h, bbg, border);
@@ -3773,7 +3805,7 @@ static void render_notes_center(void)
                 /* Paint only cards fully inside the body band to keep borders crisp. */
                 if (y >= body_top && y + h_i <= o->bh - pad)
                     note_card_paint(&notes[i], i, o->frame.px, o->bw, o->bh,
-                                    pad, y, draw_w, cw, ch, freg, fbold, 1, &center_hits);
+                                    pad, y, draw_w, cw, ch, freg, fbold, 1, &center_hits, have_hover ? &hovered : NULL);
             }
             y += h_i + gap;
         }
@@ -3786,7 +3818,14 @@ static void render_notes_center(void)
             panel_fill(o->frame.px, o->bw, o->bh, o->bw, track_x, thumb_y, sb_w, thumb_h, acc_bg);
         }
     }
-    if (center_hits.hover >= center_hits.count) center_hits.hover = -1;
+    center_hits.hover = -1;
+    for (int i = 0; have_hover && i < center_hits.count; i++) {
+        const struct note_hit *h = &center_hits.items[i];
+        if (h->kind == hovered.kind && h->note_idx == hovered.note_idx && h->action_idx == hovered.action_idx) {
+            center_hits.hover = i;
+            break;
+        }
+    }
     overlay_end(o);
 }
 
@@ -3834,6 +3873,8 @@ static void notes_tick(void)
         render_notes();
 }
 
+static void notes_activate(const struct note_hit_list *hl, int hi, int in_center, uint32_t button);
+
 static void notes_pointer(struct overlay *o, int event, double x, double y, uint32_t button)
 {
     int in_center = o == &notes_center_ovl;
@@ -3854,7 +3895,12 @@ static void notes_pointer(struct overlay *o, int event, double x, double y, uint
         }
         return;
     }
-    if (hi < 0) return;
+    notes_activate(hl, hi, in_center, button);
+}
+
+static void notes_activate(const struct note_hit_list *hl, int hi, int in_center, uint32_t button)
+{
+    if (hi < 0 || hi >= hl->count) return;
     struct note_hit h = hl->items[hi];
     if (h.kind == NOTE_HIT_CENTER_CLOSE) { modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_NOTES }); return; }
     if (h.kind == NOTE_HIT_DND) {
@@ -3865,7 +3911,8 @@ static void notes_pointer(struct overlay *o, int event, double x, double y, uint
     }
     if (h.kind == NOTE_HIT_CLEAR) {
         for (int i = nnotes - 1; i >= 0; i--) note_emit_closed(&notes[i], 2);
-        nnotes = 0;
+        nnotes = center_hits.count = popup_hits.count = 0;
+        center_hits.hover = popup_hits.hover = -1;
         for (struct tray *t = trays; t; t = t->next) t->notified = 0;
         notes_center_scroll = 0;
         bars_dirty = notes_center_dirty = 1;
@@ -4670,12 +4717,18 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
     }
 }
 
-static void osk_bar_toggle(void)
+static void osk_toggle_focus(int nav)
 {
+    if (osk_policy == OSK_POLICY_OFF) return;
     osk_ensure_init();
     osk_hide_due = -1;
-    if (osk_toggle(&osk)) osk_sync_surface();
+    if (osk_toggle(&osk)) {
+        if (nav && osk.vis == OSK_FULL) osk_nav(&osk, K_DOWN, osk_emit_cb, NULL);
+        osk_sync_surface();
+    }
 }
+
+static void osk_bar_toggle(void) { osk_toggle_focus(0); }
 
 /* A pointer has one reserved slot; touch events keep their protocol IDs. */
 static int osk_input_step(enum osk_input event, int touch, int32_t id, double x, double y)
@@ -5152,6 +5205,126 @@ static void socket_request(int tray_request)
     base_open_choice_clear(&choice);
 }
 
+struct hit_center { int x, y; };
+
+/* Choose the nearest control in the requested direction, favoring its row
+ * or column. Invalid centers (e.g. a drag-only slider) are not focus targets. */
+static int popup_focus(const struct hit_center *hits, int n, int current, int code)
+{
+    if (code == KEY_ENTER || code == KEY_KPENTER)
+        return current >= 0 && current < n ? current : -1;
+    int horiz = code == KEY_LEFT || code == KEY_RIGHT;
+    if (!horiz && code != KEY_UP && code != KEY_DOWN) return -1;
+    int best = -1;
+    long long best_score = 0;
+    for (int i = 0; i < n; i++) {
+        if (hits[i].x < 0) continue;
+        if (current < 0 || current >= n || hits[current].x < 0) return i;
+        long long dx = hits[i].x - hits[current].x, dy = hits[i].y - hits[current].y;
+        long long along = horiz ? dx : dy, across = horiz ? dy : dx;
+        if (code == KEY_LEFT || code == KEY_UP) along = -along;
+        if (along <= 0) continue;
+        long long score = along * along + 4 * across * across;
+        if (best < 0 || score < best_score) best = i, best_score = score;
+    }
+    return best;
+}
+
+static void popup_key(int code)
+{
+    if (code == KEY_ESC) {
+        modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_POPUPS });
+        return;
+    }
+    int enter = code == KEY_ENTER || code == KEY_KPENTER;
+    int page = code == KEY_PAGEUP || code == KEY_PAGEDOWN;
+    if (!enter && !page && code != KEY_UP && code != KEY_DOWN && code != KEY_LEFT && code != KEY_RIGHT) return;
+    struct hit_center hits[NOTE_HITS_MAX > CC_HITS_MAX ? NOTE_HITS_MAX : CC_HITS_MAX];
+    if (quick_shown && bar_cc.drag_kind == CC_HIT_NONE) {
+        for (int i = 0; i < bar_cc.nhits; i++) {
+            const struct cc_hit *h = &bar_cc.hits[i];
+            hits[i] = (struct hit_center){ (h->x0 + h->x1) / 2, (h->y0 + h->y1) / 2 };
+            if (h->kind == CC_HIT_VOL_SLIDER || h->kind == CC_HIT_BRI_SLIDER) hits[i].x = -1;
+        }
+        int i = popup_focus(hits, bar_cc.nhits, bar_cc.hover_idx, code);
+        if (i < 0 || hits[i].x < 0) return;
+        int changed = enter ? cc_press(&bar_cc, hits[i].x, hits[i].y) : cc_hover(&bar_cc, hits[i].x, hits[i].y);
+        if (changed && quick_shown) quick_dirty = 1;
+    } else if (notes_center_shown) {
+        for (int i = 0; i < center_hits.count; i++) {
+            const struct note_hit *h = &center_hits.items[i];
+            hits[i] = (struct hit_center){ (h->x0 + h->x1) / 2, (h->y0 + h->y1) / 2 };
+        }
+        int i = popup_focus(hits, center_hits.count, center_hits.hover, code);
+        if (i >= 0) {
+            if (enter) notes_activate(&center_hits, i, 1, BTN_LEFT);
+            else if (i != center_hits.hover) { center_hits.hover = i; notes_center_dirty = 1; }
+        } else if (page || code == KEY_UP || code == KEY_DOWN) {
+            int step = notes_center_ovl.ch > 0 ? notes_center_ovl.ch * 3 : 48;
+            if (page) step *= 4;
+            int next = notes_center_scroll + (code == KEY_UP || code == KEY_PAGEUP ? -step : step);
+            if (next < 0) next = 0;
+            if (next != notes_center_scroll) {
+                notes_center_scroll = next;
+                center_hits.hover = -1;
+                notes_center_dirty = 1;
+            }
+        }
+    }
+}
+
+static int bar_nav_overlay(void)
+{
+    return question_active() || launcher_shown || quick_shown || notes_center_shown || osk.vis == OSK_FULL;
+}
+
+static void bar_gamepad_key(int key, int repeat)
+{
+    if (!key || !active) return;
+    if (key == K_ACT_HOME) {
+        set_grab(0);
+        kill(getppid(), SIGUSR1);
+        return;
+    }
+    if (key == K_ACT_OSK) {
+        if (!question_active() && osk_policy != OSK_POLICY_OFF) {
+            if (osk.vis == OSK_HIDDEN) modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_POPUPS });
+            report_activity(1);
+            osk_toggle_focus(1);
+        }
+        return;
+    }
+    if (key == K_ACT_CC) {
+        report_activity(1);
+        modal_step(quick_shown ? MODAL_CLOSE : MODAL_SHOW, (struct modal_payload){ .kind = MODAL_QUICK });
+        return;
+    }
+    /* No input is sent to desktop clients except an intentionally chosen
+     * on-screen key, via the same callback as touch. */
+    int question = question_active();
+    if (!question && !quick_shown && !launcher_shown && !notes_center_shown &&
+        osk.vis == OSK_FULL && osk_nav(&osk, key, osk_emit_cb, NULL)) {
+        report_activity(1);
+        if (osk.vis != OSK_HIDDEN) render_osk();
+        return;
+    }
+    int code;
+    switch (key) {
+    case K_UP: code = KEY_UP; break;
+    case K_DOWN: code = KEY_DOWN; break;
+    case K_LEFT: code = KEY_LEFT; break;
+    case K_RIGHT: code = KEY_RIGHT; break;
+    case K_PGUP: code = KEY_PAGEUP; break;
+    case K_PGDN: code = KEY_PAGEDOWN; break;
+    case '\n': code = KEY_ENTER; break;
+    case 27: code = KEY_ESC; break;
+    default: return;
+    }
+    if (question) { report_activity(1); chooser_key(code); }
+    else if (launcher_shown) { report_activity(1); launcher_key(code, XKB_KEY_NoSymbol, repeat ? 2 : 1); }
+    else if (quick_shown || notes_center_shown) { report_activity(1); popup_key(code); }
+}
+
 /* Every Rime event can commit, including a modifier or its release. Deliver
  * it now, before forwarding the event, and abandon stale work after handover. */
 static int drain_ime_commit(int epoch)
@@ -5168,6 +5341,21 @@ static void handle_kbd_event(int fd)
     struct input_event ev;
     int device = -1;
     for (int i = 0; i < nkbds; i++) if (kbds[i] == fd) device = i;
+    if (device >= 0 && kbd_gp[device].active) {
+        struct gamepad_state *gp = &kbd_gp[device];
+        while (read(fd, &ev, sizeof ev) == sizeof ev) {
+            if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                kbd_dropping[device] = 1;
+                gamepad_reset(gp);
+            } else if (kbd_dropping[device]) {
+                if (ev.type == EV_SYN && ev.code == SYN_REPORT) kbd_dropping[device] = 0;
+            } else if (active && gamepad_enabled()) {
+                bar_gamepad_key(gamepad_event(gp, &ev, base_monotonic_ms()), 0);
+                if (!bar_nav_overlay()) gamepad_reset(gp);
+            }
+        }
+        return;
+    }
     /* Drain queued SYN_DROPPED releases and read evdev events from fd. */
     for (;;) {
         if (nreleased > 0) ev = released[--nreleased];
@@ -5273,7 +5461,7 @@ static void handle_kbd_event(int fd)
         }
         if (act == K_ACT_TABLET) {
             if (ev.value == 1 && !was_down && grabbed) {
-                report_activity();
+                report_activity(0);
                 bar_cc_action(CC_ACT_TABLET_TOGGLE, NULL);
             }
             continue;
@@ -5281,7 +5469,7 @@ static void handle_kbd_event(int fd)
         if (question_active()) {
             if (!is_mod && ev.value == 1 && !was_down &&
                 (again.shown || choose.client >= 0)) {
-                report_activity();
+                report_activity(0);
                 chooser_key(ev.code);
             }
             continue;
@@ -5291,30 +5479,22 @@ static void handle_kbd_event(int fd)
          * that); while it is up, every key but rc.conf's is its own. */
         if (!act && ev.code == KEY_F1 && alt && !ctrl && !shift && !meta) {
             if (ev.value == 1) {
-                report_activity();
+                report_activity(0);
                 launcher_toggle(NULL);
             }
             continue;
         }
         if (launcher_shown && !act) {
             if (!is_mod) {
-                if (ev.value == 1) report_activity();
+                if (ev.value == 1) report_activity(0);
                 launcher_key(ev.code, sym_before, ev.value);
             }
             continue;
         }
         if ((quick_shown || notes_center_shown) && !act) {
             if (!is_mod && ev.value == 1) {
-                report_activity();
-                if (ev.code == KEY_ESC) modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_POPUPS });
-                else if (notes_center_shown && (ev.code == KEY_UP || ev.code == KEY_DOWN ||
-                                                ev.code == KEY_PAGEUP || ev.code == KEY_PAGEDOWN)) {
-                    int step = notes_center_ovl.ch > 0 ? notes_center_ovl.ch * 3 : 48;
-                    if (ev.code == KEY_PAGEUP || ev.code == KEY_PAGEDOWN) step *= 4;
-                    int next = notes_center_scroll + (ev.code == KEY_UP || ev.code == KEY_PAGEUP ? -step : step);
-                    if (next < 0) next = 0;
-                    if (next != notes_center_scroll) { notes_center_scroll = next; notes_center_dirty = 1; }
-                }
+                report_activity(0);
+                popup_key(ev.code);
             }
             continue;
         }
@@ -5324,14 +5504,14 @@ static void handle_kbd_event(int fd)
             int c = keys_device_char(fd, ev.code, shift);
             int key = keys_sym_to_key((uint32_t)c, ev.code, mods);
             if (key_action(key, mods) == ACT_QUIT && desktop_wait_input(ev.value == 1 && !was_down)) {
-                if (ev.value == 1 && !was_down) { report_activity(); desktop_wait_pressed = 0; }
+                if (ev.value == 1 && !was_down) { report_activity(0); desktop_wait_pressed = 0; }
                 continue;
             }
         }
         if (act == K_CTRL_SPACE || act == K_ACT_IME_CN || act == K_ACT_IME_RAW || act == K_ACT_IME_WIDTH) {
             const char *msg;
             int epoch = input_epoch;
-            if (ev.value == 1) report_activity();
+            if (ev.value == 1) report_activity(0);
             if (ev.value == 1 && ime_action(act, &msg)) {
                 /* English mode's word is committed when the mode changes:
                  * typed now, while the keyboard is still the bar's. */
@@ -5343,13 +5523,13 @@ static void handle_kbd_event(int fd)
         }
         if (act == K_VOL_UP || act == K_VOL_DOWN || act == K_VOL_MUTE || act == K_MIC_MUTE ||
             act == K_BRI_UP || act == K_BRI_DOWN) {
-            if (ev.value == 1) report_activity();
+            if (ev.value == 1) report_activity(0);
             bar_adjust(act, ev.value == 2);
             continue;
         }
         if (!grabbed) continue;
         if (is_mod || (role & KEYS_NUM)) {
-            if (ev.value == 1) report_activity();
+            if (ev.value == 1) report_activity(0);
             if (ime_dispatch(0, caps_key ? XKB_KEY_Caps_Lock : sym_before, mask_before, 0) < 0) continue;
             /* Forward non-lock modifier presses (Shift, Ctrl, AltGr) as real
              * virtual-keyboard key events too: raw-scancode clients like
@@ -5373,7 +5553,7 @@ static void handle_kbd_event(int fd)
         /* Chinese mode's width: key_ime_width_cn (Ctrl+. and Shift+Space, as in
          * Chinese input methods). */
         if (ime_mode() == IME_MODE_CN && width_key(dl, ev.code)) {
-            if (ev.value == 1) report_activity();
+            if (ev.value == 1) report_activity(0);
             const char *msg = ev.value == 1 ? ime_toggle_width() : NULL;
             if (msg) notice(msg);
             continue;
@@ -5394,7 +5574,7 @@ static void handle_kbd_event(int fd)
                 wl_display_flush(display);
             }
             if (status != XKB_COMPOSE_NOTHING) {
-                if (status != XKB_COMPOSE_COMPOSED) report_activity();
+                if (status != XKB_COMPOSE_COMPOSED) report_activity(0);
                 if (status != XKB_COMPOSE_COMPOSING) xkb_compose_state_reset(compose_st);
                 continue;
             }
@@ -5413,7 +5593,7 @@ static void handle_kbd_event(int fd)
         int taken = ime_dispatch(candidate, sym_before, mask_before, 0);
         if (taken < 0) continue;
         if (taken) {
-            if (ev.value == 1) report_activity();
+            if (ev.value == 1) report_activity(0);
             render_bot_bar();
             if (display) wl_display_flush(display);
         } else if (ev.code <= KEY_MAX && layout_vkbd(&layouts[dl])) {
@@ -5636,6 +5816,12 @@ static int wait_ms(void)
         int osk_ms = osk_next_deadline_ms(&osk, mono_ms);
         if (osk_ms >= 0 && (ms < 0 || osk_ms < ms)) ms = osk_ms;
     }
+    if (active && bar_nav_overlay() && gamepad_enabled()) {
+        for (int i = 0; i < nkbds; i++) {
+            int gp_ms = gamepad_next_ms(&kbd_gp[i], mono_ms);
+            if (gp_ms >= 0 && (ms < 0 || gp_ms < ms)) ms = gp_ms;
+        }
+    }
     if (active) {
         /* Align to 5-second wall-clock boundaries (also exact minute boundaries):
          * avoids 1 Hz wakeups and lets Intel eDP PSR stay engaged when status
@@ -5747,11 +5933,18 @@ int main(int argc, char **argv)
         if (p[2].revents & POLLIN) socket_request(1);
         int dead = 0, held = nkbds;
         for (int i = 0; i < held; i++) {
-            if (p[4 + i].revents & POLLIN) handle_kbd_event(kbds[i]);
-            dead |= (p[4 + i].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+            if (p[4 + i].revents & (POLLHUP | POLLERR | POLLNVAL)) dead = 1;
+            else if (p[4 + i].revents & POLLIN) handle_kbd_event(kbds[i]);
         }
         if (dead) drop_dead_keyboards();
         if (p[3].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) keyboards_message(); /* after queued keys */
+        if (active && gamepad_enabled()) {
+            long long now = base_monotonic_ms();
+            for (int i = 0; i < nkbds && active; i++) {
+                if (bar_nav_overlay()) bar_gamepad_key(gamepad_tick(&kbd_gp[i], now), 1);
+                else gamepad_reset(&kbd_gp[i]);
+            }
+        }
         if (choose.client >= 0 && !active)
             modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_CHOOSER,
                 .reply = "error the shared display left the screen" });

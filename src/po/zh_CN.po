@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-16 22:12+0000\n"
+"POT-Creation-Date: 2026-12-16 23:27+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -7162,7 +7162,7 @@ msgstr[0] ""
 "%s 已拒绝：%d 个系统任务正在运行或等待（任务 %d，%s）。请等待，或在系统任务"
 "（J）中停止它。"
 
-#: progs/home.c progs/installer.c progs/rescue.c
+#: progs/home.c progs/installer.c progs/rescue.c progs/settings.c
 msgid "Power off"
 msgstr "关机"
 
@@ -14062,6 +14062,50 @@ msgid "Performance"
 msgstr "性能"
 
 #: progs/settings.c
+msgid "Home screen"
+msgstr "主页"
+
+#: progs/settings.c
+msgid "Start at Home after boot."
+msgstr "开机后进入主页。"
+
+#: progs/settings.c
+msgid "Desktop"
+msgstr "桌面"
+
+#: progs/settings.c
+msgid "Start the shared Wayland desktop after boot."
+msgstr "开机后直接进入共享 Wayland 桌面。"
+
+#: progs/settings.c
+msgid "Gaming"
+msgstr "游戏模式"
+
+#: progs/settings.c
+msgid "Start the full-screen gaming session after boot."
+msgstr "开机后直接进入全屏游戏会话。"
+
+#: progs/settings.c
+msgid "Short-pressing the power button powers off cleanly."
+msgstr "短按电源键执行正常关机。"
+
+#: progs/settings.c
+msgid "Short-pressing the power button puts the computer to sleep."
+msgstr "短按电源键进入睡眠。"
+
+#: progs/settings.c
+msgid "Sleep"
+msgstr "睡眠"
+
+#: progs/settings.c
+msgid "Gamepad UI navigation off."
+msgstr "手柄界面导航已关闭。"
+
+#: progs/settings.c
+msgid "Gamepad UI navigation on (yields to gaming sessions)."
+msgstr "手柄界面导航已开启（进入游戏会话时自动让出）。"
+
+#: progs/settings.c
 msgid "Auto"
 msgstr "自动"
 
@@ -16540,6 +16584,16 @@ msgid "English completion mode on."
 msgstr "英文补全模式已开启。"
 
 #: progs/settings.c
+msgid "Gamepad navigation"
+msgstr "手柄导航"
+
+#: progs/settings.c
+msgid ""
+"Enter: use a standard game controller to navigate menus, lock screen and on-"
+"screen keyboard."
+msgstr "Enter: 使用标准游戏手柄导航菜单、锁屏与屏幕键盘。"
+
+#: progs/settings.c
 msgid "Screen brightness"
 msgstr "屏幕亮度"
 
@@ -16759,6 +16813,14 @@ msgstr "极低电量阈值"
 #: progs/settings.c
 msgid "Power profile"
 msgstr "电源模式"
+
+#: progs/settings.c
+msgid "Power button"
+msgstr "电源键"
+
+#: progs/settings.c
+msgid "Left/Right: action when the hardware power button is pressed."
+msgstr "左/右: 按下实体电源键时执行的操作。"
 
 #: progs/settings.c
 msgid "Compressed RAM swap (zram)"
@@ -17561,6 +17623,15 @@ msgstr "(Enter: 复制到剪贴板)"
 #: progs/settings.c
 msgid "Enter: copy system and hardware summary to clipboard."
 msgstr "Enter: 将系统与硬件摘要复制到剪贴板。"
+
+#: progs/settings.c
+msgid "Start session"
+msgstr "启动会话"
+
+#: progs/settings.c
+msgid ""
+"Left/Right: session opened after boot (falls back to Home if unavailable)."
+msgstr "左/右: 开机后进入的会话（不可用时回退至主页）。"
 
 #: progs/settings.c
 msgid "Boot messages"

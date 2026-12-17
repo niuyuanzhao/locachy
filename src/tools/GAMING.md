@@ -18,7 +18,7 @@ Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming=
 
 - **Multilib repository**: `repo_multilib` must be enabled (the default unless set to `"0"` in `/etc/locachy/rc.conf` or turned off under **Settings → Software & Updates → Software Sources**). Both `steam` and the `lib32-*` Vulkan packages come from `multilib`.
 - **Network namespace**: the session enters `locachy-net` and refuses to start if `/run/netns/locachy-net` is absent; it never falls back to a direct host connection.
-- **Audio**: if the optional `audio` module is running, the wrapper binds `/run/pipewire/restricted` and `/run/pulse/restricted` into the session's private runtime directory. If either directory is absent, it warns on stderr and continues without that audio socket.
+- **Audio**: the wrapper uses the optional `audio` module's host sockets at `/run/pipewire/host` and `/run/pulse/host`. If a host socket directory is missing, it reports the fallback to the corresponding restricted socket (without volume control), or continues without that socket if neither directory exists.
 
 ## Installing and starting
 
@@ -27,9 +27,36 @@ Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming=
 3. Select `gaming` to start the full-screen `gamescope` session. Process 1 manages its cgroup and seat transitions like any other frame:
    - Process 1 (at boot) and `locachy-seat` (before starting a compositor) keep `/tmp/.X11-unix` as a root-owned `01777` sticky directory, and process 1 cleans up stale X11 lock and socket files when the shared `labwc` display stops, so starting `gamescope` after `labwc` (or `labwc` after `gamescope`) does not fail on Xwayland socket permissions.
    - When an exclusive seat such as `gaming` is in front while the shared `labwc` desktop is running, process 1 suspends running desktop applications (containers and managed Wayland windows, respecting the clipboard freeze barrier, live held sessions, and non-freezing VMs, while leaving manually frozen applications untouched) and freezes `labwc` in the background with memory reclaim. Returning to the shared desktop thaws `labwc` and resumes only the applications suspended for the exclusive seat.
-   - To avoid accidental exits or freezing a live Vulkan compositor during gameplay, the home key (`Super+Esc` / `key_home`) is disabled while the gaming session is in front. Leave the session in either of two ways:
-   - **From Steam Big Picture's Power menu**: **Switch to Desktop** notifies the session supervisor (via the private `com.steampowered.SteamOSManager1.SessionManagement1` D-Bus service `/usr/local/lib/locachy/gaming-dbus` or `steamos-session-select`), triggers a clean `steam -shutdown`, stops `gamescope`, and returns to Home. **Shut Down** and **Restart** write the sentinel files pointed to by `STEAMOS_STEAM_SHUTDOWN_SENTINEL` and `STEAMOS_STEAM_REBOOT_SENTINEL` and exit Steam cleanly back to Home without powering off or rebooting the host.
-   - **From the host**: `Super+L` (lock) and `Ctrl+Alt+Del` remain available at all times. Pressing `H` ("end session and go home") on the `Ctrl+Alt+Del` screen ends the foreground session and returns to Home if Steam or a game stops responding.
+   - To avoid accidental exits or freezing a live Vulkan compositor during gameplay, the home key (`Super+Esc` / `key_home`) is disabled while the gaming session is in front. `Super+L` (lock) and `Ctrl+Alt+Del` remain available. If Steam or a game stops responding, press `H` ("end session and go home") on the `Ctrl+Alt+Del` screen to end the foreground session and return to Home.
+
+### Steam Big Picture's Power menu
+
+- **Switch to Desktop** requests a clean `steam -shutdown` through the private `com.steampowered.SteamOSManager1.SessionManagement1` service (`gaming-dbus`) or `steamos-session-select`. The supervisor stops `gamescope` and returns to **Home**, where you can open the shared desktop.
+- **Shut Down** and **Restart** have Steam write the request file named by `STEAMOS_STEAM_SHUTDOWN_SENTINEL` or `STEAMOS_STEAM_REBOOT_SENTINEL` and exit. After cleaning up the gaming session, the supervisor asks the host's `org.freedesktop.login1` service (`power-dbus`) for `PowerOff` or `Reboot`. Process 1 performs the actual shutdown or restart. If the request is refused, the reason is logged and the host stays up.
+- **Sleep** asks the same host service to suspend through `org.freedesktop.login1`. Process 1 locks the screen and controls suspend and resume; `power-dbus` relays `PrepareForSleep(true)` before suspend and `PrepareForSleep(false)` when that transition ends.
+
+Process 1 refuses shutdown or restart while a system job is running, and refuses sleep if an active session must stay awake. `power-dbus` also honors D-Bus block inhibitors for the requested action. Delay inhibitors can be listed but do not delay the transition.
+
+### Starting automatically and using the power button
+
+- **Settings → System → Boot → Start session** sets `boot_session` in `/etc/locachy/rc.conf`: `"home"` (default) opens Home, `"desktop"` starts the shared Wayland desktop, and `"gaming"` starts the full-screen gaming session after boot and any required unlock. The system stays at Home if the chosen session is unavailable.
+- **Settings → Power & Battery → Power Management → Power button** sets `power_button` in `/etc/locachy/rc.conf`: `"poweroff"` (generic default) shuts down cleanly and `"sleep"` suspends on a short press. With no user setting, a machine profile can supply the hardware default; a saved user setting overrides it.
+
+## Gamepad navigation and handhelds
+
+**Settings → Input & Output → Keyboard → Gamepad navigation** sets `gamepad_nav` in `/etc/locachy/rc.conf`: `"1"` (default) enables navigation and `"0"` disables it. A standard gamepad works in LOCachy menus, the lock screen and the on-screen keyboard. LOCachy stops handling controller navigation automatically while the exclusive `gamescope` session is in front, leaving input to the game.
+
+| Gamepad control | Action |
+| --- | --- |
+| D-pad or left stick | Move up, down, left or right |
+| A / B | Confirm / back |
+| X / Y | On-screen keyboard / Tab |
+| LB / RB | Page up / page down |
+| Select / Start / Guide | Help / Control Center / Home |
+
+When the initramfs asks for the LUKS disk passphrase, use the on-screen keyboard by touch, by the gamepad or with keyboard arrows. The early-boot keyboard does not require a physical keyboard or the shared desktop.
+
+The `valve-steam-deck` machine profile (**Settings → System → About This System → Machine profile**) applies to the Steam Deck LCD and OLED. It uses the kernel's DRM panel orientation instead of forcing a rotation. For the handheld, which has neither a physical keyboard nor a lid switch, the profile sets `power_button="sleep"`, `mem_sleep="s2idle"` (suspend-to-idle), and `gamepad_nav="1"`.
 
 ## Session isolation and device access
 
@@ -41,7 +68,7 @@ Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming=
 - Grants only the existing groups from `video`, `render`, `input`, and `pipewire` via `setpriv --reset-env`, binds default-access host audio sockets (`/run/pipewire/host` and `/run/pulse/host`, leaving container `/run/*/restricted` sockets isolated) so Steam's volume slider and output selector work, ensures `/sys/class/backlight/*/brightness` is writable by group `video` (also installed as `link/94-locachy-backlight.rules`), preserves `LANG` (from `LANG`, `rc.conf` `language=`, or `C.UTF-8`), sets `XDG_CURRENT_DESKTOP=gamescope` and `XDG_SESSION_TYPE=wayland`, grants `CAP_SYS_NICE` strictly to `gamescope` (dropped again before starting `dbus-daemon`, `gaming-dbus`, `mangoapp`, and `steam-launcher`), exports `STEAMOS_STEAM_SHUTDOWN_SENTINEL`, `STEAMOS_STEAM_REBOOT_SENTINEL`, and `LOCACHY_GAMING_SESSION_PID`, writes `$XDG_RUNTIME_DIR/gaming-session.pid` (`0600`), starts a private `dbus-daemon --session` at `$XDG_RUNTIME_DIR/bus` rather than connecting to root's bus, and runs `/usr/local/lib/locachy/gaming-dbus` on that private bus to serve `com.steampowered.SteamOSManager1.SessionManagement1` (briefly verifying it stays up / claims the bus name and warning if absent or exiting early).
 - While the exclusive gaming seat is in front, process 1 handles hardware volume, mute, mic-mute (non-blocking helper via `base_audio_key`), and brightness keys (`base_brightness_key`) directly since `locachy-bar` is not running.
 - Probes `gamescope --help` at runtime and passes `--force-composition-rotation` when supported by the installed `gamescope`, so rotated internal panels compose cleanly on DRM drivers whose planes advertise 90°/270° rotation but reject rotated modifiers (unrotated displays keep direct scanout unaffected, and older `gamescope` builds without that flag still launch).
-- Supervises `/usr/lib/steamos/gamescope-session` in its own process group (with a 30 s `read_gamescope_env` startup timeout), waits up to 30 s for `$XDG_RUNTIME_DIR/gamescope-environment` (verified as a regular file owned by the user), loads its `KEY=VALUE` entries line-by-line without shell evaluation, optionally starts `mangoapp` when installed, and runs `/usr/lib/steamos/steam-launcher`. On `SIGUSR1` (sent by `gaming-dbus` or `steamos-session-select` for desktop switches), the wrapper triggers a detached `steam -shutdown` and waits up to 10 s for `steam-launcher` to exit cleanly before tearing down the session and exiting `0`. When `steam-launcher` exits via either Steam shutdown/reboot sentinel or when `gamescope-session` exits, the wrapper stops `mangoapp`, sends `SIGTERM` to the `gamescope-session` process group (10 s wait, then `SIGKILL`), stops `gaming-dbus` and `dbus-daemon`, removes its runtime PID and sentinel files, and exits cleanly back to Home.
+- Supervises `/usr/lib/steamos/gamescope-session` in its own process group (with a 30 s `read_gamescope_env` startup timeout), waits up to 30 s for `$XDG_RUNTIME_DIR/gamescope-environment` (verified as a regular file owned by the user), loads its `KEY=VALUE` entries line-by-line without shell evaluation, optionally starts `mangoapp` when installed, and runs `/usr/lib/steamos/steam-launcher`. On `SIGUSR1` (sent by `gaming-dbus` or `steamos-session-select` for desktop switches), the wrapper triggers a detached `steam -shutdown` and waits up to 10 s for `steam-launcher` to exit cleanly before tearing down the session and exiting `0`. When the session ends, the wrapper stops `mangoapp`, sends `SIGTERM` to the `gamescope-session` process group (10 s wait, then `SIGKILL`), stops `gaming-dbus` and `dbus-daemon`, and removes its runtime PID and request files. Only a shutdown or restart request left by an exited Steam launcher is forwarded to the host after cleanup.
 - Generic udev rules (`link/93-locachy-gamepads.rules`, installed to `/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules`) grant `GROUP="input"`, `MODE="0660"` on `uinput` and joystick `hidraw`/`event*` nodes so gamepads and Steam Input work without `logind` `uaccess` tags and without vendor or product ID tables.
 
 ## Differences from upstream CachyOS gamescope-session
@@ -56,11 +83,13 @@ Upstream CachyOS `gamescope-session` assumes a systemd and KDE Plasma desktop en
 
 ## Verification status
 
-Not yet verified on real hardware or in a VM:
+**Unit and contract coverage:** `tools/test-settings-monitors.c` covers Settings placement, saved values, machine-profile precedence and a failed write. `tools/test-gaming-session.py` checks that the supervisor forwards Steam's shutdown and restart requests after cleanup. `tools/test-power-dbus.c` checks the D-Bus interface, request/error forwarding, block inhibitors and `PrepareForSleep` using a simulated process 1. `tools/test-gamepad.c` checks controller mapping and on-screen keyboard navigation with synthetic input. These checks do not exercise real hardware.
 
-- Launching `gamescope` under `locachy-seat` on a real GPU (DRM master handover, scanout, switching back and forth with `labwc`, and returning to Home).
-- Signing in and running Steam Big Picture, 32-bit Vulkan games, and MangoHud inside `locachy-net`.
-- PipeWire/PulseAudio sound playback through the bound restricted sockets.
-- Physical gamepad and Steam Input detection via `93-locachy-gamepads.rules`.
+Existing unit and contract coverage also includes X11 socket preparation and cleanup, exclusive-seat handoff and Home-key blocking, selective suspension and resumption of `labwc` and its apps, seat socket isolation, package recipe/update checks (including rotation support), Vulkan driver and multilib resolution, `CAP_SYS_NICE` scoping, and safe parsing of `gamescope-environment`.
 
-Automated unit and contract checks (`tools/test-base-helpers.c`, `tools/test-app-registry.c`, `tools/test-gaming-session.py`, `tools/test-gamescope-session-locachy.sh`, `tools/test-init-screen.c`, `tools/test-seat-master.c`, and `tools/test-pkg-sync.py`) cover `/tmp/.X11-unix` sticky-directory preparation and stale X11 lock/socket cleanup, process 1 exclusive-seat handoff, background `labwc`/app suspension and selective resume, exclusive-seat `Super+Esc` blocking, per-instance seat socket isolation, `gamescope-session-locachy` recipe adaptation (including `--force-composition-rotation`) and installed-package update smoke validation, `vulkan`/`vulkan32` and `repo_multilib` package resolution, `CAP_SYS_NICE` scoping, and safe `gamescope-environment` parsing.
+**Still to verify end to end on real hardware:**
+
+- Booting into the selected session and falling back to Home when unavailable; starting `gamescope` under `locachy-seat` on a real GPU, switching between it and `labwc`, and returning to Home.
+- Steam Big Picture sign-in, 32-bit Vulkan games, and MangoHud in `locachy-net`, plus sound playback and volume control through the host audio sockets.
+- The Steam Power menu's actual host shutdown, restart, and suspend/resume; short-press power behavior and `s2idle` on Steam Deck LCD and OLED.
+- Physical controller detection and Steam Input, handoff of the controller between LOCachy and `gamescope`, and LUKS passphrase entry by touch, gamepad, or arrow keys during boot.
