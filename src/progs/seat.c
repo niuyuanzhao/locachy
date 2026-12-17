@@ -770,6 +770,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "--window")) return window_client(argc - 2, argv + 2);
     int stop = !strcmp(argv[1], "--stop");
     if (stop || !strcmp(argv[1], "--open")) return app_client(stop, argc - 2, argv + 2);
+    is_labwc = strcmp(argv[1], "/usr/bin/labwc") == 0;
     if (pipe2(wake_pipe, O_NONBLOCK | O_CLOEXEC) < 0) {
         say("seat: no wake pipe: %s", strerror(errno));
     }
@@ -796,7 +797,6 @@ int main(int argc, char **argv)
     }
     seat_set_phase(ctl, SEAT_ACTIVE);
 
-    is_labwc = strcmp(argv[1], "/usr/bin/labwc") == 0;
     for (int i = 0; i < 100 && access("/run/udev/control", F_OK) != 0; i++) usleep(100000);
     if (access("/run/udev/control", F_OK) != 0) {
         say("seat: no udevd (service_udev): the compositor will find no keyboard or pointer");
