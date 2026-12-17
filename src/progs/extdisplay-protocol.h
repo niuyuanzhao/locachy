@@ -14,6 +14,7 @@
 #define LOCACHY_EXTDISPLAY_PROTOCOL_H
 #include <stddef.h>
 #include <stdint.h>
+#include "extdisplay-ipc.h"
 
 #define EXTDISPLAY_WIRE_MAX (8u * 1024u * 1024u) /* one payload */
 #define EXTDISPLAY_CONTROL_MAX 32767u            /* OpenDisplay's control demux limit */
@@ -143,8 +144,12 @@ int extdisplay_key_json(char *out, size_t size, uint32_t device, uint32_t code,
 int extdisplay_button_json(char *out, size_t size, uint32_t button, int pressed,
                     double x, double y);
 int extdisplay_pointer_json(char *out, size_t size, double x, double y);
-int extdisplay_pointer_delta_json(char *out, size_t size, double x, double y, double dx, double dy);
-int extdisplay_scroll_json(char *out, size_t size, double dx, double dy, int phase, int source);
+/* Classified input serializers also return the private IPC opcode (optional,
+ * valid only on success); it is never sent on the wire. */
+int extdisplay_pointer_input_json(char *out, size_t size, enum extdisplay_ipc_op *op,
+                                  double x, double y, int delta, double dx, double dy);
+int extdisplay_scroll_json(char *out, size_t size, enum extdisplay_ipc_op *op,
+                           double dx, double dy, int phase, int source);
 int extdisplay_cancel_json(char *out, size_t size);
 /* With capsLock negotiated, the Mac sends absolute capsLockState (after welcome,
  * before streamConfig, then on each change) and the receiver sends only
@@ -155,21 +160,21 @@ int extdisplay_caps_lock_toggle_json(char *out, size_t size);
  * welcome.input includes "tablet" or "touch"). Coordinates are normalized in
  * [0, 1]. Returns message length or -1 on invalid input or insufficient buffer. */
 const char *extdisplay_tablet_tool_name(enum extdisplay_tablet_tool tool);
-int extdisplay_tablet_proximity_json(char *out, size_t size, int in, enum extdisplay_tablet_tool tool,
+int extdisplay_tablet_proximity_json(char *out, size_t size, enum extdisplay_ipc_op *op,
+                                     int in, enum extdisplay_tablet_tool tool,
                                      uint64_t id, uint32_t caps, double x, double y);
-int extdisplay_tablet_axis_json(char *out, size_t size, double x, double y, double pressure,
+int extdisplay_tablet_axis_json(char *out, size_t size, enum extdisplay_ipc_op *op,
+                                double x, double y, double pressure,
                                 double tilt_x, double tilt_y, double distance, double rotation,
                                 uint32_t buttons);
-int extdisplay_tablet_tip_json(char *out, size_t size, int down, double x, double y, double pressure,
+int extdisplay_tablet_tip_json(char *out, size_t size, enum extdisplay_ipc_op *op,
+                               int down, double x, double y, double pressure,
                                uint32_t buttons);
-int extdisplay_tablet_button_json(char *out, size_t size, uint32_t button, int state, double x, double y,
+int extdisplay_tablet_button_json(char *out, size_t size, enum extdisplay_ipc_op *op,
+                                  uint32_t button, int state, double x, double y,
                                   uint32_t buttons);
 int extdisplay_touch_frame_json(char *out, size_t size, const struct extdisplay_touch_point *points,
                                 size_t count);
-/* 1 if a touch frame contains only "move" points (may be shed under backpressure),
- * 0 if it contains any down/up/cancel transition (never drop). */
-int extdisplay_touch_frame_droppable(const struct extdisplay_touch_point *points, size_t count);
-/* 1 if a serialized input message may be shed under backpressure (pointer motion,
- * scroll update, tablet axis, or move-only touch frame); 0 otherwise. */
-int extdisplay_input_droppable(const char *json, size_t len);
+int extdisplay_touch_input_json(char *out, size_t size, enum extdisplay_ipc_op *op,
+                                const struct extdisplay_touch_point *points, size_t count);
 #endif

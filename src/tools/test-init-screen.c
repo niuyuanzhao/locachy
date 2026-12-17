@@ -254,10 +254,9 @@ int control_send(int fd, const char *msg, size_t size, const int *fds, int n)
 /* Containers: none here (message's app requests are not sent). */
 static int app_action_result = -1;
 static char app_action_last[128];
-int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
-{ (void)name; (void)target; (void)own_tor; if (size) why[0] = 0; return -1; }
-int apps_action(const char *action, const char *name, char *why, size_t size)
+int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
 {
+    if (target) { if (size) why[0] = 0; return -1; }
     snprintf(app_action_last, sizeof app_action_last, "%s %s", action, name);
     snprintf(why, size, "%s", app_action_result == 0 ? "accepted" : "none");
     return app_action_result;
@@ -363,11 +362,11 @@ static void reset(int screens, int keyboards, int devices)
     seat_suspend_resumes = 0;
     app_watch_changes = app_watch_opens = app_watch_fail = 0;
     locked = 0;
-    lock_shown = 0;
     blank_after = blank_tried = direct_dark = shared_dark = lock_in_dark = 0;
     power_offs = power_ons = power_fail = 0;
     home_waits[0] = 0;
-    stay_on_display = 0;
+    arrange_pending = HANDOFF_NONE;
+    handoff_deadline = -1;
     nouts = 0;
     if (screens > 0) output("eDP-1", 0, 0, 1366, 768, 1);
     if (screens > 1) output("HDMI-A-1", 1366, 0, 1920, 1080, 0);
@@ -377,7 +376,7 @@ static void reset(int screens, int keyboards, int devices)
     available = 1;
     send_fail = restore_result = 0;
     frame(&home, "home");
-    arrange();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     order[0] = log_[0] = 0;
 }
 
@@ -386,7 +385,7 @@ static void hotplug(void)
     reset(1, 0, 0);
     assert(home.screens == 1);
     display_pending = 1; display_refresh_at = 0;
-    assert(refresh_display() == 1 && home.screens == 1 && !home.frozen);
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 1 && !home.frozen);
     assert(strcmp(order, "rKPBRLT") == 0);
     assert(!display_pending && display_refresh_at < 0);
     assert(strstr(log_, "home:screens eDP-1 0 0 1366 768\n"));
@@ -399,7 +398,7 @@ static void hotplug(void)
     display_front = &tasks[3];
     int before = refreshed;
     display_pending = 1; display_refresh_at = 0;
-    assert(refresh_display() == 0 && refreshed == before);
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 0 && refreshed == before);
     assert(display_pending && display_refresh_at < 0);
     tasks[3].f[0].screens = 0;
     display_front = NULL;
@@ -408,21 +407,21 @@ static void hotplug(void)
 
     available = 0;
     display_refresh_at = 0;
-    assert(refresh_display() == 1 && home.screens == 0 && !home.frozen && display_pending);
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 0 && !home.frozen && display_pending);
     available = 1;
     display_changed(); display_refresh_at = 0;
-    assert(refresh_display() == 1 && home.screens == 1 && !display_pending);
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 1 && !display_pending);
     puts("PASS disconnect keeps the program, and reconnect retries even with the same topology IDs");
 
-    take_back(&home);
+    release_screen(&home, 0, base_monotonic_ms());
     available = -1;
     display_changed(); display_refresh_at = 0;
-    assert(refresh_display() == 1 && display_pending && display_refresh_at > base_monotonic_ms());
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && display_pending && display_refresh_at > base_monotonic_ms());
     available = 1; display_refresh_at = 0;
-    assert(refresh_display() == 1 && home.screens == 1 && !display_pending);
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 1 && !display_pending);
     puts("PASS temporary master ownership failure schedules a bounded retry");
 
-    take_back(&home);
+    release_screen(&home, 0, base_monotonic_ms());
     send_fail = 1; kbd_count = 1;
     before = returns;
     assert(lend(&home, 1) == -1 && home.screens == 0 && home.lessee == 0 && home.nkbd == 0);
@@ -440,19 +439,19 @@ static void shared_hotplug(void)
     struct frame *display = task(2, "display");
     display->shared_display = 1;
     display_front = &tasks[2];
-    arrange();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     assert(display->screens == 3 && home.screens == 0 && !display->frozen);
     int before = refreshed;
     display_changed();
     display_refresh_at = 0;
-    assert(refresh_display() == 0 && refreshed == before);
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 0 && refreshed == before);
     /* The external output disappears. Master comes back, but restoring the
      * old two-output scanout reports stale geometry rather than EBUSY. */
     nouts = 1;
     restore_result = 1;
     display_pending = 0;
     display_refresh_at = -1;
-    take_back(display);
+    release_screen(display, 0, base_monotonic_ms());
     assert(display_pending && display_refresh_at >= 0);
     go_home(-1);
     assert(display->pid == 1000 && tasks[2].depth == 1 && !display->frozen);
@@ -469,12 +468,12 @@ static void shared_hotplug(void)
     display = task(2, "display");
     display->shared_display = 1;
     display_front = &tasks[2];
-    arrange();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     frame(&locker, "lock");
     locked = 1;
     nouts = 1;
     restore_result = 1;
-    arrange();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     assert(locked && locker.screens == 1 && locker.nkbd == 1 && nplaces == 1);
     assert(display->screens == 0 && display->nkbd == 0 && display->pid == 1000);
     snprintf(path, sizeof path, "%s/cgroup.kill", display->cgroup);
@@ -488,7 +487,7 @@ static void shared_hotplug(void)
     display = task(2, "display");
     display->shared_display = 1;
     display_front = &tasks[2];
-    arrange();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     nouts = 0;
     available = 0;
     restore_result = 1;
@@ -504,7 +503,7 @@ static void shared_hotplug(void)
     output("HDMI-A-1", 0, 0, 1920, 1080, 0);
     display_changed();
     display_refresh_at = 0;
-    assert(refresh_display() == 1 && home.screens == 1 && home.nkbd == 1);
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 1 && home.nkbd == 1);
     assert(display->pid == 1000 && tasks[2].depth == 1);
     puts("PASS losing every output preserves the shared display until reconnection restores home input and scanout");
 
@@ -514,7 +513,7 @@ static void shared_hotplug(void)
     display = task(2, "display");
     display->shared_display = 1;
     display_front = &tasks[2];
-    arrange();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     restore_result = -1;
     go_home(-1);
     snprintf(path, sizeof path, "%s/cgroup.kill", display->cgroup);
@@ -535,9 +534,9 @@ static void switching(void)
     do_switch(0, 1);
     assert(places[0].task == &tasks[0] && term->screens == 1 && home.frozen && !term->frozen);
     do_switch(0, 1);
-    assert(display_front == &tasks[2] && display->screens == 1 && term->frozen && stay_on_display);
+    assert(display_front == &tasks[2] && display->screens == 1 && term->frozen && display->stay_on_display);
     assert(!strstr(log_, "display:screens"));
-    stay_on_display = 0;
+    display_front->f[0].stay_on_display = 0;
     do_switch(0, 1);
     assert(display_front == NULL && places[0].task == NULL && home.screens == 1 && !home.frozen);
     assert(display->screens == 0 && !display->frozen); /* the shared display is only released */
@@ -563,7 +562,7 @@ static void several(void)
     assert(home.nkbd == 1 && focus_place == 0 && hover_place == 0);
     struct frame *term = task(0, "term");
     char *argv[] = { "term", NULL };
-    assert(do_open(place_named("HDMI-A-1"), argv) == 0);
+    assert(do_open(place_find(PLACE_NAME, "HDMI-A-1"), argv) == 0);
     home_wait(argv);
     assert(places[1].task == &tasks[0] && places[0].task == NULL);
     assert(home.screens == 1 && term->screens == 2 && !home.frozen && !term->frozen);
@@ -605,7 +604,7 @@ static void several(void)
     home_wait(argv);
     frame(&locker, "lock");
     locked = 1;
-    arrange();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     assert(locker.screens == 3 && home.frozen && term->frozen && home.screens == 0 && term->screens == 0);
     assert(focused() == &locker && locker.nkbd == 1);
     reclaim(&locker); /* it exited 0 */
@@ -618,11 +617,11 @@ static void several(void)
 
     nouts = 1; /* the external screen goes, its task on it */
     display_changed(); display_refresh_at = 0;
-    assert(refresh_display() == 1 && nplaces == 1 && places[0].task == &tasks[0]);
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && nplaces == 1 && places[0].task == &tasks[0]);
     assert(term->screens == 1 && home.frozen && home.screens == 0 && focus_place == 0);
     nouts = 2;
     display_changed(); display_refresh_at = 0;
-    assert(refresh_display() == 1 && nplaces == 2 && places[0].task == &tasks[0] && places[1].task == NULL);
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && nplaces == 2 && places[0].task == &tasks[0] && places[1].task == NULL);
     assert(term->screens == 1 && home.screens == 2 && !home.frozen);
     puts("PASS a task on a screen that goes moves to one that showed home; home takes the screen that comes");
 }
@@ -658,7 +657,7 @@ static void three(void)
     for (int i = 0; i < 3; i++) {
         opened[i] = task(i, programs[i]);
         char *argv[] = { (char *)programs[i], NULL };
-        assert(do_open(place_named(names[i]), argv) == 0);
+        assert(do_open(place_find(PLACE_NAME, names[i]), argv) == 0);
         home_wait(argv);
         assert(opened[i]->screens == (1u << i) && !opened[i]->frozen);
         assert(places[i].task == &tasks[i] && focus_place == i && opened[i]->nkbd == 1);
@@ -678,15 +677,15 @@ static void three(void)
     /* A direct program is one task: opening it on another output moves its
      * existing top, whether it was frozen or still shown somewhere else. */
     char *packages[] = { "packages", NULL };
-    assert(do_open(place_named("HDMI-A-1"), packages) == 0);
+    assert(do_open(place_find(PLACE_NAME, "HDMI-A-1"), packages) == 0);
     assert(places[1].task == &tasks[0] && opened[0]->screens == 2 && !opened[0]->frozen);
     assert(tasks[0].depth == 1 && strcmp(tasks[0].key, "packages") == 0);
-    assert(do_open(place_named("DP-1"), packages) == 0);
+    assert(do_open(place_find(PLACE_NAME, "DP-1"), packages) == 0);
     assert(places[1].task == NULL && places[2].task == &tasks[0] && opened[0]->screens == 4);
     assert(home.screens == 3 && focus_place == 2 && opened[0]->nkbd == 1);
     go_home(2);
     assert(opened[0]->frozen && home.screens == 7);
-    assert(do_open(place_named("eDP-1"), packages) == 0);
+    assert(do_open(place_find(PLACE_NAME, "eDP-1"), packages) == 0);
     assert(places[0].task == &tasks[0] && opened[0]->screens == 1 && !opened[0]->frozen);
     assert(home.screens == 6 && focus_place == 0 && tasks[0].depth == 1);
     go_home(0);
@@ -755,7 +754,7 @@ static void one_screen(void)
     task(0, "term");
     task(1, "settings");
     task(2, "packages");
-    assert(do_open(place_named("DP-1"), (char *[]){ "term", NULL }) == 0 && focus_place == 2);
+    assert(do_open(place_find(PLACE_NAME, "DP-1"), (char *[]){ "term", NULL }) == 0 && focus_place == 2);
     tell(&home, (const char *const[]){ "open", "settings", NULL });
     assert(places[0].task == &tasks[1] && places[1].task == NULL && places[2].task == &tasks[0]);
     assert(home.screens == 2 && focus_place == 0);
@@ -953,7 +952,7 @@ static void idle_power(void)
     pid_t graced = locker.pid;
     assert(poll(&(struct pollfd){ .fd = locker.ctl, .events = POLLIN }, 1, 2000) == 1);
     message(&locker);
-    assert(lock_shown && power_offs == 1);
+    assert(locked == LOCK_RENDERED && power_offs == 1);
     input_seen();
     assert(!locked && locker.pid == 0 && home.screens == 1 && !home.frozen && lock_grace_until < 0);
     assert(power_ons == 1 && !direct_dark && kill(graced, 0) != 0);
@@ -962,7 +961,7 @@ static void idle_power(void)
     /* Early input while lock is still starting (before "locked") also cancels it;
      * late input past lock_grace keeps the lock. */
     active_at = base_monotonic_ms() - 2500;
-    assert(idle_lock_check() == 1 && locked && !lock_shown && locker.pid > 0);
+    assert(idle_lock_check() == 1 && locked == LOCK_STARTING && locker.pid > 0);
     graced = locker.pid;
     input_seen();
     assert(!locked && locker.pid == 0 && kill(graced, 0) != 0 && home.screens == 1);
@@ -980,8 +979,8 @@ static void idle_power(void)
     unlock();
     puts("PASS early input during lock startup cancels idle lock; input after lock_grace keeps it");
 
-    /* Shared desktop idle-lock gets grace; manual lock() and lock_grace 0 do not,
-     * and manual/lid lock() cancels an active grace. */
+    /* Shared desktop idle-lock gets grace; manual lock_enter(0) and lock_grace 0 do not,
+     * and manual/lid lock_enter(0) cancels an active grace. */
     reset(1, 0, 0);
     seat = task(0, "locachy-seat");
     seat->shared_display = 1;
@@ -992,7 +991,7 @@ static void idle_power(void)
     lock_grace = 5;
     tell(seat, (const char *const[]){ "idle-lock", NULL });
     assert(locked && lock_grace_until > base_monotonic_ms() && locker.pid > 0);
-    lock(); /* lid/key_lock while already locked in grace ends the grace */
+    lock_enter(0); /* lid/key_lock while already locked in grace ends the grace */
     assert(locked && lock_grace_until < 0);
     input_seen();
     assert(locked && locker.pid > 0);
@@ -1054,7 +1053,7 @@ static struct frame *desktop_fixture(int slot)
 static void tell_close(struct frame *f, uint64_t generation)
 {
     char number[21];
-    desktop_number(number, generation);
+    snprintf(number, sizeof number, "%" PRIu64, generation);
     tell(f, (const char *const[]){ "desktop-close", number, NULL });
 }
 
@@ -1086,7 +1085,7 @@ static void desktop_session(void)
     idle_power_wake();
     frame(&locker, "lock");
     locked = 1;
-    arrange();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     tell_close(seat, before);
     assert(seat->display_retained && !seat->desktop_wait && !seat->screens);
     unlock();
@@ -1130,7 +1129,7 @@ static void desktop_session(void)
     assert(seat->desktop_wait > before); /* coalesced activity also invalidates Close */
     char events[96];
     snprintf(events, sizeof events, "%s/cgroup.events", seat->cgroup);
-    assert(write_file(events, "populated 0\nfrozen 0\n") == 0);
+    assert(base_write_file(AT_FDCWD, events, "populated 0\nfrozen 0\n") == 0);
     tell_close(seat, seat->desktop_wait);
     assert(!seat->pid && !display_front && desktop_watch == -1);
     assert(home.screens == 1 && other->screens == 2 && places[1].task == &tasks[0]);
@@ -1149,7 +1148,7 @@ static void desktop_session(void)
     assert(sync_display(0) == 0 && seat->screens); /* don't disrupt a live app */
     app_display = APPS_DISPLAY_STOPPED;
     snprintf(events, sizeof events, "%s/cgroup.events", seat->cgroup);
-    assert(write_file(events, "populated 0\nfrozen 0\n") == 0);
+    assert(base_write_file(AT_FDCWD, events, "populated 0\nfrozen 0\n") == 0);
     assert(sync_display(0) == 1 && !seat->pid && !display_front && home.screens);
     puts("PASS ordinary readiness returns Home and bar loss clears the pin without killing live apps");
 
@@ -1216,7 +1215,7 @@ static void bar_states(void)
     app_rows = "edge\tstopping\t0\t0\t\n";
     apps_publish();
     bar_states_sent(seat, NULL);
-    thaw(seat);
+    frame_set_frozen(seat, 0);
     assert(apps_publish_due);
     apps_publish();
     assert(!apps_publish_due);
@@ -1301,11 +1300,10 @@ static void nonblocking_release_test(void)
     reset(1, 0, 0);
     struct frame *t = task(0, "term");
     silent_release = 1;
-    in_main_loop = 1;
 
-    /* 1. Hung peer never replies "released": arrange() returns immediately,
+    /* 1. Hung peer never replies "released": the handoff returns immediately,
      *    home_wait() does NOT send premature "shown" while release is pending,
-     *    and release_tick() revokes and finishes the handoff at RELEASE_TIMEOUT_MS. */
+     *    and the timer step revokes and finishes the handoff at RELEASE_TIMEOUT_MS. */
     int before_returns = returns;
     char *argv[] = { "term", NULL };
     log_[0] = '\0';
@@ -1313,14 +1311,14 @@ static void nonblocking_release_test(void)
     home_wait(argv);
     assert(arrange_pending && home.release_deadline > 0 && returns == before_returns);
     assert(strcmp(home_waits, "term") == 0 && !strstr(log_, "home:shown"));
-    assert(home.screens == 1 && t->screens == 0 && release_next_deadline() == home.release_deadline);
-    assert(release_tick(home.release_deadline - 1.0) == 0 && arrange_pending && t->screens == 0);
-    assert(release_tick(home.release_deadline + 1.0) == 1);
+    assert(home.screens == 1 && t->screens == 0 && handoff_deadline == home.release_deadline);
+    assert(handoff_step(home.release_deadline - 1.0, HANDOFF_NONE) == 0 && arrange_pending && t->screens == 0);
+    assert(handoff_step(home.release_deadline + 1.0, HANDOFF_NONE) == 1);
     assert(!arrange_pending && home.release_deadline == 0 && home.screens == 0 && home.frozen);
     assert(strcmp(home_waits, "term") == 0 && !strstr(log_, "home:shown"));
     assert(t->screens == 1 && !t->frozen && returns == before_returns + 1);
 
-    /* 2. Slow peer replies "released" later: message() finishes arrange_finish()
+    /* 2. Slow peer replies "released" later: the release reply finishes the handoff
      *    immediately without waiting for the 500 ms deadline. */
     go_home(0);
     assert(arrange_pending && t->release_deadline > 0 && t->screens == 1 && home.screens == 0);
@@ -1329,7 +1327,7 @@ static void nonblocking_release_test(void)
     assert(!arrange_pending && t->release_deadline == 0 && t->screens == 0 && t->frozen);
     assert(home.screens == 1 && !home.frozen);
 
-    /* 3. Ctrl+Alt+Del during async release defers restart_show() until arrange_finish()
+    /* 3. Ctrl+Alt+Del during async release defers the prompt until PID 1
      *    owns the screen (not lost while DRM is still lent to home). */
     drawn_text[0] = '\0';
     asked_at = -1;
@@ -1341,7 +1339,6 @@ static void nonblocking_release_test(void)
     restart_key('n');
     assert(!restart_asked && home.screens == 1);
 
-    in_main_loop = 0;
     silent_release = 0;
     puts("PASS PID 1 screen release never blocks: slow reply finishes early, hung peer revokes, home_wait/restart_show defer cleanly");
 }
@@ -1397,7 +1394,7 @@ static void exclusive_seat_test(void)
 
     /* Switching back thaws and restores exclusive display_front without stay_on_display. */
     do_switch(0, 1);
-    assert(display_front == &tasks[0] && game->screens == 3 && !game->frozen && !stay_on_display);
+    assert(display_front == &tasks[0] && game->screens == 3 && !game->frozen && !game->stay_on_display);
 
     /* Handoff to shared display (labwc) releases and freezes the gaming seat cleanly. */
     struct frame *sh = desktop_fixture(1);
@@ -1462,19 +1459,19 @@ static void app_dispatch_roles_test(void)
     tell(st, (const char *const[]){ "app", "open", "winmaint", NULL });
     assert(strcmp(app_action_last, "open winmaint") == 0);
     assert(strstr(log_, "settings:app-result ok winmaint accepted") != NULL);
-    assert(display_front == &tasks[1] && stay_on_display == 1 && seat->screens == 1);
+    assert(display_front == &tasks[1] && seat->stay_on_display == 1 && seat->screens == 1);
 
     /* settings: app stop is accepted without raising the desktop. */
     go_home(0);
     assert(do_open(0, sargv) == 0);
     assert(display_front == NULL);
-    stay_on_display = 0;
+    seat->stay_on_display = 0;
     log_[0] = '\0';
     app_action_last[0] = '\0';
     tell(st, (const char *const[]){ "app", "stop", "winmaint", NULL });
     assert(strcmp(app_action_last, "stop winmaint") == 0);
     assert(strstr(log_, "settings:app-result ok winmaint accepted") != NULL);
-    assert(display_front == NULL && stay_on_display == 0);
+    assert(display_front == NULL && seat->stay_on_display == 0);
 
     /* settings: app start is accepted without raising the desktop. */
     log_[0] = '\0';

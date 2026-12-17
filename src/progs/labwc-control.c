@@ -18,6 +18,8 @@
  *   close NAME       ask the windows of container NAME to close cleanly:
  *                    "ok closed N" (0 when none is open)
  *   reload-monitors  apply MONITORS_CONF: "ok monitors" or "error ..."
+ *   virtual-add NAME add a transient EXTD-* output: "ok NAME" or "error ..."
+ *   virtual-remove NAME remove that output: "ok" or "error ..."
  *   focused          the container of the focused window: "ok NAME", or "ok"
  *                    when no container's window has the focus
  *   home, lock,      (labwc-control --action WHAT, from the touchpad's swipes)
@@ -29,7 +31,7 @@
  * window's (wlr-foreign-toplevel's parent: a dialog another program draws
  * for it, as a portal's file chooser).
  *
- * Screens: the exact connected display set selects a saved profile;
+ * Screens: the exact connected physical display set selects a saved profile;
  * MONITORS_CONF remains the unchanged legacy fallback. Selection runs at
  * start, on file changes, and when a head or its enabled/mode capabilities
  * change. A proposed configuration is tested before apply; refusal keeps
@@ -70,6 +72,7 @@
 #include "wl-client.h"
 #include "wl-output.h"
 #include "wl-toplevel.h"
+#include "../pkgbuilds/labwc-locachy/locachy-vout.h"
 
 #define MAX_IDS 16
 #define BAR_SOCKET "locachy-bar.sock"
@@ -178,9 +181,12 @@ static void change_windows(const char *name, char *reply, size_t size, enum wind
 
 /* Screens */
 
-static int reload_wanted;
-static double apply_at; /* apply MONITORS_CONF then (uptime), if not 0 */
-static enum power_phase { POWER_AWAKE, POWER_PROBING, POWER_BLANKING, POWER_DARK, POWER_WAKING } power_phase;
+static enum power_phase { POWER_AWAKE, POWER_PROBE, POWER_OFF, POWER_DARK, POWER_ON } power_phase;
+
+static int is_virtual_extd(const char *name)
+{
+    return strncmp(name, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN) == 0;
+}
 
 static struct wl_head_mode *pick_mode(struct wl_head *h, const struct monitor_conf *pl)
 {
@@ -197,54 +203,56 @@ static struct wl_head_mode *pick_mode(struct wl_head *h, const struct monitor_co
     return best ? best : h->current;
 }
 
-struct monitor_transaction {
+static struct monitor_transaction {
+    enum { LAYOUT_IDLE, LAYOUT_TEST, LAYOUT_APPLY } phase;
+    double scheduled; /* uptime deadline, 0 when not scheduled */
+    int reload;       /* a request deferred by a transaction, power or seat ownership */
     uint32_t serial;
-    int applying, n, transform_changed;
+    int n, transform_changed;
     struct wl_head *heads[16];
     struct wl_head_mode *modes[16];
     struct monitor_rect rects[16];
     double scales[16];
     int transforms[16];
-};
-static struct monitor_transaction *pending_monitors;
-static void send_monitor_transaction(struct monitor_transaction *t);
+} layout;
+static void send_monitor_transaction(void);
 
-/* Transaction t over (its configuration c gone); reselect: the layout chosen
- * again on an event deadline. */
-static void monitors_done(struct monitor_transaction *t, struct zwlr_output_configuration_v1 *c, int reselect)
+static void monitors_done(struct zwlr_output_configuration_v1 *c, int reselect)
 {
     zwlr_output_configuration_v1_destroy(c);
-    if (reselect) reload_wanted = 1;
-    pending_monitors = NULL;
-    if (reload_wanted) apply_at = uptime() + 0.1;
-    free(t);
+    layout.phase = LAYOUT_IDLE;
+    if (reselect) layout.reload = 1;
+    if (layout.reload) layout.scheduled = uptime() + 0.1;
 }
 
 static void config_succeeded(void *data, struct zwlr_output_configuration_v1 *c)
 {
-    struct monitor_transaction *t = data;
-    if (!t->applying && inventory.manager && t->serial == inventory.serial && !inventory.changed && seat_active) {
+    (void)data;
+    if (layout.phase == LAYOUT_TEST && inventory.manager && layout.serial == inventory.serial &&
+        !inventory.changed && seat_active) {
         zwlr_output_configuration_v1_destroy(c);
-        t->applying = 1;
-        send_monitor_transaction(t);
+        layout.phase = LAYOUT_APPLY;
+        send_monitor_transaction();
         return;
     }
-    if (t->applying) {
+    if (layout.phase == LAYOUT_APPLY) {
         say("labwc-control: screens configured");
-        if (t->transform_changed) base_signal_programs("gestures", SIGHUP);
+        if (layout.transform_changed) base_signal_programs("gestures", SIGHUP);
     }
-    monitors_done(t, c, !t->applying);
+    monitors_done(c, layout.phase == LAYOUT_TEST);
 }
 
 static void config_failed(void *data, struct zwlr_output_configuration_v1 *c)
 {
     say("labwc-control: the compositor refused the screen configuration; active layout kept");
-    monitors_done(data, c, 0);
+    (void)data;
+    monitors_done(c, 0);
 }
 
 static void config_cancelled(void *data, struct zwlr_output_configuration_v1 *c)
 {
-    monitors_done(data, c, 1);
+    (void)data;
+    monitors_done(c, 1);
 }
 
 static const struct zwlr_output_configuration_v1_listener config_listener = {
@@ -253,21 +261,27 @@ static const struct zwlr_output_configuration_v1_listener config_listener = {
     .cancelled = config_cancelled,
 };
 
-static void send_monitor_transaction(struct monitor_transaction *t)
+static void send_monitor_transaction(void)
 {
-    struct zwlr_output_configuration_v1 *c = zwlr_output_manager_v1_create_configuration(inventory.manager, t->serial);
-    zwlr_output_configuration_v1_add_listener(c, &config_listener, t);
+    struct zwlr_output_configuration_v1 *c = zwlr_output_manager_v1_create_configuration(inventory.manager, layout.serial);
+    zwlr_output_configuration_v1_add_listener(c, &config_listener, NULL);
+    /* wlroots copies current state on enable_head (including custom modes)
+     * and prepends each request. Restore transient positions after physical
+     * mode and scale changes have reflowed the compositor's auto layout. */
+    for (struct wl_head *hd = inventory.first; hd; hd = hd->next)
+        if (hd->enabled && is_virtual_extd(hd->name)) zwlr_output_configuration_v1_enable_head(c, hd->head);
     for (struct wl_head *hd = inventory.first; hd; hd = hd->next) {
+        if (hd->enabled && is_virtual_extd(hd->name)) continue;
         int i = 0;
-        while (i < t->n && t->heads[i] != hd) i++;
-        if (i == t->n) { zwlr_output_configuration_v1_disable_head(c, hd->head); continue; }
+        while (i < layout.n && layout.heads[i] != hd) i++;
+        if (i == layout.n) { zwlr_output_configuration_v1_disable_head(c, hd->head); continue; }
         struct zwlr_output_configuration_head_v1 *ch = zwlr_output_configuration_v1_enable_head(c, hd->head);
-        if (t->modes[i]) zwlr_output_configuration_head_v1_set_mode(ch, t->modes[i]->mode);
-        zwlr_output_configuration_head_v1_set_position(ch, t->rects[i].x, t->rects[i].y);
-        zwlr_output_configuration_head_v1_set_scale(ch, wl_fixed_from_double(t->scales[i]));
-        zwlr_output_configuration_head_v1_set_transform(ch, t->transforms[i]);
+        if (layout.modes[i]) zwlr_output_configuration_head_v1_set_mode(ch, layout.modes[i]->mode);
+        zwlr_output_configuration_head_v1_set_position(ch, layout.rects[i].x, layout.rects[i].y);
+        zwlr_output_configuration_head_v1_set_scale(ch, wl_fixed_from_double(layout.scales[i]));
+        zwlr_output_configuration_head_v1_set_transform(ch, layout.transforms[i]);
     }
-    if (t->applying) zwlr_output_configuration_v1_apply(c);
+    if (layout.phase == LAYOUT_APPLY) zwlr_output_configuration_v1_apply(c);
     else zwlr_output_configuration_v1_test(c);
     wl_display_flush(display);
 }
@@ -279,64 +293,64 @@ static int apply_monitors(void)
     if (!inventory.manager) return -1;
     /* Do not disable a powered-off head in the layout: its retained power
      * control can restore it only while the compositor still owns it. */
-    if (pending_monitors || power_phase != POWER_AWAKE || !seat_active) { reload_wanted = 1; return 0; }
-    struct monitor_transaction next = { .serial = inventory.serial };
+    if (layout.phase != LAYOUT_IDLE || power_phase != POWER_AWAKE || !seat_active) { layout.reload = 1; return 0; }
+    layout.reload = layout.n = layout.transform_changed = 0;
+    layout.serial = inventory.serial;
     int configured = 0;
     struct monitor_identity connected[MONITOR_PROFILE_MAX];
-    int nconnected = monitor_profiles_connected(connected, MONITOR_PROFILE_MAX);
+    int nconnected = 0, ndrm = monitor_profiles_connected(connected, MONITOR_PROFILE_MAX);
+    for (int i = 0; i < ndrm; i++) {
+        if (is_virtual_extd(connected[i].connector)) continue;
+        if (nconnected != i) connected[nconnected] = connected[i];
+        nconnected++;
+    }
     if (!nconnected) {
-        /* Headless tests and a host without DRM sysfs still have the
-         * complete output-manager set, including a not-yet-enabled head. */
+        /* Without DRM sysfs the output manager still lists connected heads,
+         * including not-yet-enabled ones. Transient outputs are not a profile. */
         for (struct wl_head *hd = inventory.first; hd && nconnected < MONITOR_PROFILE_MAX; hd = hd->next)
-            if (hd->name[0]) monitor_identity_sysfs(hd->name, &connected[nconnected++]);
+            if (hd->name[0] && !is_virtual_extd(hd->name)) monitor_identity_sysfs(hd->name, &connected[nconnected++]);
     }
     monitor_profiles_select(connected, nconnected);
-    for (struct wl_head *hd = inventory.first; hd && next.n < (int)(sizeof next.heads / sizeof *next.heads); hd = hd->next) {
-        if (!hd->enabled || !hd->name[0]) continue;
-        int i = next.n++;
+    for (struct wl_head *hd = inventory.first; hd && layout.n < (int)(sizeof layout.heads / sizeof *layout.heads); hd = hd->next) {
+        if (!hd->enabled || !hd->name[0] || is_virtual_extd(hd->name)) continue;
+        int i = layout.n++;
         struct monitor_conf conf;
         configured += monitor_conf(hd->name, &conf);
-        next.heads[i] = hd;
-        next.modes[i] = pick_mode(hd, &conf);
-        next.scales[i] = conf.scale > 0 ? conf.scale : hd->scale;
-        next.transforms[i] = monitor_transform(hd->name);
-        next.transform_changed |= next.transforms[i] != hd->transform;
+        layout.heads[i] = hd;
+        layout.modes[i] = pick_mode(hd, &conf);
+        layout.scales[i] = conf.scale > 0 ? conf.scale : hd->scale;
+        layout.transforms[i] = monitor_transform(hd->name);
+        layout.transform_changed |= layout.transforms[i] != hd->transform;
         int place = monitor_place_from_name(conf.place), w = 0, h = 0;
-        struct wl_head_mode *mode = next.modes[i];
-        if (mode) monitor_logical_size(mode->width, mode->height, next.scales[i], next.transforms[i], &w, &h);
-        next.rects[i] = (struct monitor_rect){ .name = hd->name, .place = place < 0 ? MONITOR_RIGHT : place,
+        struct wl_head_mode *mode = layout.modes[i];
+        if (mode) monitor_logical_size(mode->width, mode->height, layout.scales[i], layout.transforms[i], &w, &h);
+        layout.rects[i] = (struct monitor_rect){ .name = hd->name, .place = place < 0 ? MONITOR_RIGHT : place,
             .width = w, .height = h, .has_position = conf.has_position, .x = conf.x, .y = conf.y };
     }
     /* A transform alone can require rearranging even unconfigured heads. */
-    if (!configured && !next.transform_changed) return 0;
-    monitor_layout(next.rects, (size_t)next.n);
-    int changed = next.transform_changed;
-    for (int i = 0; !changed && i < next.n; i++) {
-        const struct wl_head *hd = next.heads[i];
-        double delta = next.scales[i] - hd->scale;
-        changed = next.modes[i] != hd->current || next.rects[i].x != hd->x || next.rects[i].y != hd->y ||
+    if (!configured && !layout.transform_changed) return 0;
+    monitor_layout(layout.rects, (size_t)layout.n);
+    int changed = layout.transform_changed;
+    for (int i = 0; !changed && i < layout.n; i++) {
+        const struct wl_head *hd = layout.heads[i];
+        double delta = layout.scales[i] - hd->scale;
+        changed = layout.modes[i] != hd->current || layout.rects[i].x != hd->x || layout.rects[i].y != hd->y ||
                   delta > 0.001 || delta < -0.001;
     }
     if (!changed) return 0;
-    struct monitor_transaction *t = malloc(sizeof *t);
-    if (!t) return -1;
-    *t = next;
-    for (int i = 0; i < t->n; i++) {
-        const struct wl_head_mode *mode = t->modes[i];
-        say("labwc-control: %s %dx%d scale %.2f transform %d at %d,%d", t->heads[i]->name,
-            mode ? mode->width : 0, mode ? mode->height : 0, t->scales[i], t->transforms[i], t->rects[i].x, t->rects[i].y);
+    for (int i = 0; i < layout.n; i++) {
+        const struct wl_head_mode *mode = layout.modes[i];
+        say("labwc-control: %s %dx%d scale %.2f transform %d at %d,%d", layout.heads[i]->name,
+            mode ? mode->width : 0, mode ? mode->height : 0, layout.scales[i], layout.transforms[i], layout.rects[i].x, layout.rects[i].y);
     }
-    pending_monitors = t;
-    send_monitor_transaction(t);
+    layout.phase = LAYOUT_TEST;
+    send_monitor_transaction();
     return 0;
 }
 
 static void outputs_done(struct wl_heads *inventory)
 {
-    if (inventory->changed || reload_wanted) {
-        reload_wanted = 0;
-        apply_monitors();
-    }
+    if (inventory->changed || layout.reload) apply_monitors();
 }
 
 /* Output power is separate from layout. Acquire the controls only for an
@@ -347,7 +361,8 @@ struct power_output {
     uint32_t name;
     struct wl_output *output;
     struct zwlr_output_power_v1 *control;
-    int known, on, requested_off, owned_off;
+    /* OFF may be observed already or acknowledged as our own request. */
+    enum { OUTPUT_UNKNOWN, OUTPUT_OFF, OUTPUT_ON, OUTPUT_OFF_PENDING, OUTPUT_OWNED_OFF } state;
     struct power_output *next;
 };
 
@@ -366,26 +381,25 @@ static void power_mode(void *data, struct zwlr_output_power_v1 *control, uint32_
 {
     (void)control;
     struct power_output *o = data;
-    if (mode != ZWLR_OUTPUT_POWER_V1_MODE_OFF && mode != ZWLR_OUTPUT_POWER_V1_MODE_ON) return;
-    o->known = 1;
-    o->on = mode == ZWLR_OUTPUT_POWER_V1_MODE_ON;
-    if (!o->on && o->requested_off) o->owned_off = 1;
-    if (o->on) {
-        o->owned_off = 0;
+    int ours = o->state == OUTPUT_OFF_PENDING || o->state == OUTPUT_OWNED_OFF;
+    if (mode == ZWLR_OUTPUT_POWER_V1_MODE_OFF) {
+        o->state = ours ? OUTPUT_OWNED_OFF : OUTPUT_OFF;
+    } else if (mode == ZWLR_OUTPUT_POWER_V1_MODE_ON) {
+        o->state = power_phase == POWER_OFF && ours ? OUTPUT_OFF_PENDING : OUTPUT_ON;
         /* The compositor re-enabled a dark head; restore the rest too. */
-        if (power_phase == POWER_DARK || (power_phase == POWER_WAKING && !power_barrier)) power_wake();
+        if (power_phase == POWER_DARK || (power_phase == POWER_ON && !power_barrier)) power_wake();
     }
 }
 
 static void power_failed(void *data, struct zwlr_output_power_v1 *control)
 {
     struct power_output *o = data;
-    if (o->owned_off) power_lost = 1;
-    o->known = o->owned_off = 0;
+    if (o->state == OUTPUT_OWNED_OFF) power_lost = 1;
+    o->state = OUTPUT_UNKNOWN;
     o->control = NULL;
     zwlr_output_power_v1_destroy(control);
-    if (power_phase == POWER_PROBING || power_phase == POWER_BLANKING) power_cancelled = 1;
-    if (power_phase == POWER_DARK || (power_phase == POWER_WAKING && !power_barrier)) power_wake();
+    if (power_phase == POWER_PROBE || power_phase == POWER_OFF) power_cancelled = 1;
+    if (power_phase == POWER_DARK || (power_phase == POWER_ON && !power_barrier)) power_wake();
 }
 
 static const struct zwlr_output_power_v1_listener power_listener = { power_mode, power_failed };
@@ -401,13 +415,13 @@ static void power_finish(void)
         struct power_output *o = *p;
         if (o->control) zwlr_output_power_v1_destroy(o->control);
         o->control = NULL;
-        o->known = o->on = o->requested_off = o->owned_off = 0;
+        o->state = OUTPUT_UNKNOWN;
         if (o->output) p = &o->next;
         else { *p = o->next; free(o); }
     }
-    if (reload_wanted && seat_active) {
-        reload_wanted = 0;
-        apply_at = uptime() + 0.1;
+    if (seat_active && layout.reload) {
+        layout.reload = 0;
+        layout.scheduled = uptime() + 0.1;
     }
 }
 
@@ -416,26 +430,25 @@ static void power_finish(void)
 static void power_batch(enum power_phase phase)
 {
     static const struct wl_callback_listener checked = { power_check };
-    int sent = 0;
+    int sent = 0, waking = phase == POWER_ON;
     power_phase = phase;
-    if (phase == POWER_WAKING) wake_at = 0;
+    if (waking) wake_at = 0;
     for (struct power_output *o = power_outputs; o; o = o->next) {
-        if (phase == POWER_PROBING) {
+        if (phase == POWER_PROBE) {
             o->control = zwlr_output_power_manager_v1_get_output_power(power_manager, o->output);
             if (o->control) zwlr_output_power_v1_add_listener(o->control, &power_listener, o);
             continue;
         }
-        int waking = phase == POWER_WAKING;
-        if (waking ? !o->owned_off : !o->on) continue;
+        if (o->state != (waking ? OUTPUT_OWNED_OFF : OUTPUT_ON)) continue;
         if (waking) {
             if (!seat_active) return;
             if (!o->control) { power_lost = 1; continue; }
-        } else o->requested_off = 1;
+        } else o->state = OUTPUT_OFF_PENDING;
         zwlr_output_power_v1_set_mode(o->control, waking ? ZWLR_OUTPUT_POWER_V1_MODE_ON : ZWLR_OUTPUT_POWER_V1_MODE_OFF);
         sent = 1;
     }
-    if (phase != POWER_PROBING && !sent) { power_finish(); return; }
-    if (phase == POWER_WAKING) wake_tries++;
+    if (phase != POWER_PROBE && !sent) { power_finish(); return; }
+    if (waking) wake_tries++;
     if (power_barrier) return;
     power_barrier = wl_display_sync(display);
     if (power_barrier) wl_callback_add_listener(power_barrier, &checked, NULL);
@@ -451,52 +464,56 @@ static void power_check(void *data, struct wl_callback *cb, uint32_t serial)
     (void)serial;
     wl_callback_destroy(cb);
     power_barrier = NULL;
-    if (power_phase == POWER_PROBING) {
-        for (struct power_output *o = power_outputs; o; o = o->next) {
-            if (!o->output || !o->known) power_cancelled = 1;
-        }
-        if (power_cancelled || !seat_active) { power_finish(); return; }
-        power_batch(POWER_BLANKING);
-    } else if (power_phase == POWER_BLANKING) {
+    switch (power_phase) {
+    case POWER_PROBE:
+        for (struct power_output *o = power_outputs; o; o = o->next)
+            if (!o->output || o->state == OUTPUT_UNKNOWN) power_cancelled = 1;
+        if (power_cancelled || !seat_active) break;
+        power_batch(POWER_OFF);
+        return;
+    case POWER_OFF: {
         int owned = 0;
         for (struct power_output *o = power_outputs; o; o = o->next) {
-            if (o->requested_off && !o->owned_off) power_cancelled = 1;
-            o->requested_off = 0;
-            owned |= o->owned_off;
+            if (o->state == OUTPUT_OFF_PENDING) {
+                o->state = OUTPUT_ON;
+                power_cancelled = 1;
+            }
+            owned |= o->state == OUTPUT_OWNED_OFF;
         }
-        if (!owned) { power_finish(); return; }
+        if (!owned) break;
         if (!power_cancelled && seat_active && seat_send("idle-blanked", sizeof "idle-blanked" - 1)) {
             power_phase = POWER_DARK;
             power_reported = 1;
-        } else {
-            power_wake(); /* partial OFF, activity or seat release raced the commit */
-        }
-    } else if (power_phase == POWER_WAKING) {
+        } else power_wake(); /* partial OFF, activity or seat release raced the commit */
+        return;
+    }
+    case POWER_ON:
         for (struct power_output *o = power_outputs; o; o = o->next) {
-            if (!o->owned_off) continue;
+            if (o->state != OUTPUT_OWNED_OFF) continue;
             if (seat_active && wake_tries < 4) {
                 wake_at = uptime() + 0.1 * wake_tries;
             } else if (seat_active) {
                 say("labwc-control: the compositor did not restore all idle-powered outputs");
                 if (!loss_reported) loss_reported = seat_send("idle-power-lost", sizeof "idle-power-lost" - 1);
-                /* Keep controls and defer layout changes. Try again on an
-                 * explicit wake or when the seat is taken back. */
+                /* Keep controls and defer layout until a wake or seat take. */
             }
             return;
         }
-        power_finish();
+        break;
+    default: return;
     }
+    power_finish();
 }
 
 static void power_wake(void)
 {
     if (power_phase == POWER_AWAKE) return;
     if (power_barrier) {
-        if (power_phase == POWER_PROBING || power_phase == POWER_BLANKING) power_cancelled = 1;
+        if (power_phase == POWER_PROBE || power_phase == POWER_OFF) power_cancelled = 1;
         return;
     }
     wake_tries = 0;
-    power_batch(POWER_WAKING);
+    power_batch(POWER_ON);
 }
 
 /* Idleness: the notifications that respect idle inhibitors ask for the lock
@@ -512,9 +529,9 @@ static void idled(void *data, struct ext_idle_notification_v1 *n)
         say("labwc-control: no input for %d minutes", idle_minutes);
     } else if (n == blank_idle) {
         if (!power_manager || !power_outputs || power_inventory_failed ||
-            pending_monitors || power_phase != POWER_AWAKE) return;
+            layout.phase != LAYOUT_IDLE || power_phase != POWER_AWAKE) return;
         power_cancelled = 0;
-        power_batch(POWER_PROBING);
+        power_batch(POWER_PROBE);
     } else if (n == idle) {
         say("labwc-control: no input for %d minutes, and nothing holds idleness off: asking for the lock",
             idle_minutes);
@@ -571,8 +588,8 @@ static void config_watch_event(const struct inotify_event *ev, void *arg)
     (void)arg;
     int lost = ev->mask & (IN_Q_OVERFLOW | IN_IGNORED);
     if (lost || (ev->len && (!strcmp(ev->name, strrchr(MONITORS_CONF, '/') + 1) ||
-                             !strcmp(ev->name, strrchr(MONITOR_PROFILES_CONF, '/') + 1)))) apply_at = uptime() + 0.3;
-    if (ev->len && !strcmp(ev->name, strrchr(MONITOR_RUNTIME_CONF, '/') + 1)) apply_at = uptime();
+                             !strcmp(ev->name, strrchr(MONITOR_PROFILES_CONF, '/') + 1)))) layout.scheduled = uptime() + 0.3;
+    if (ev->len && !strcmp(ev->name, strrchr(MONITOR_RUNTIME_CONF, '/') + 1)) layout.scheduled = uptime();
     if (lost || (ev->len && !strcmp(ev->name, strrchr(RC_CONF, '/') + 1))) watch_idle(0);
 }
 
@@ -594,7 +611,7 @@ static void seat_request(void)
         seat_active = 1;
         idle_minutes = blank_minutes = -1;
         watch_idle(0); /* also restores any retained OFF controls */
-        if (reload_wanted && power_phase == POWER_AWAKE) apply_at = uptime() + 0.1;
+        if (layout.reload && power_phase == POWER_AWAKE) layout.scheduled = uptime() + 0.1;
     } else if (n == 11 && memcmp(msg, "wake-screen", 11) == 0) {
         power_wake();
     } else if (n == 12 && memcmp(msg, "bar-activity", 12) == 0) {
@@ -698,14 +715,19 @@ malformed:
     snprintf(reply, size, "error malformed %s request", action ? "container" : "window");
 }
 
-static void window_request(const char *args, char *reply, size_t size)
+static void virtual_output_request(const char *action, const char *name, char *reply, size_t size)
 {
-    seat_forward_request(NULL, args, reply, size);
-}
-
-static void app_request(const char *action, const char *name, char *reply, size_t size)
-{
-    seat_forward_request(action, name, reply, size);
+    size_t len = strlen(name);
+    if (len <= LOCACHY_VOUT_PREFIX_LEN || len > LOCACHY_VOUT_NAME_MAX || !is_virtual_extd(name) ||
+        strspn(name, LOCACHY_VOUT_NAME_CHARS) != len) {
+        snprintf(reply, size, "error invalid output name");
+        return;
+    }
+    char path[sizeof control_path], request[sizeof "remove " + LOCACHY_VOUT_NAME_MAX];
+    snprintf(request, sizeof request, "%s %s", action, name);
+    int n = base_runtime_socket(LOCACHY_VOUT_SOCKET, path, sizeof path) < 0 ? -1 :
+        base_unix_exchange(path, request, strlen(request), reply, size, 1000);
+    if (n <= 0) snprintf(reply, size, "error no reply from virtual output control: %s", n < 0 ? strerror(errno) : "empty reply");
 }
 
 /* Real-time signals may be computed by libc, not integer constants. */
@@ -724,11 +746,12 @@ static void serve(int listener)
     if (n <= 0) { close(client); return; }
     request[n] = '\0';
 
-    enum dispatch { SHOW, RAISE, CLOSE, NATIVE, APP, FOCUSED, MONITORS };
+    enum dispatch { SHOW, RAISE, CLOSE, NATIVE, APP, FOCUSED, MONITORS, VIRTUAL };
     static const struct { const char *name; enum dispatch op; int takes_arg; } commands[] = {
         { "show", SHOW, 1 }, { "raise", RAISE, 1 }, { "close", CLOSE, 1 },
         { "window", NATIVE, 1 }, { "open", APP, 1 }, { "open-own-tor", APP, 1 }, { "stop", APP, 1 },
         { "focused", FOCUSED, 0 }, { "reload-monitors", MONITORS, 0 },
+        { "virtual-add", VIRTUAL, 1 }, { "virtual-remove", VIRTUAL, 1 },
     };
     int sig = 0;
     for (size_t i = 0; i < sizeof actions / sizeof *actions; i++) {
@@ -743,8 +766,13 @@ static void serve(int listener)
         if (strncmp(request, name, len) || request[len] != (commands[i].takes_arg ? ' ' : '\0')) continue;
         const char *args = request + len + commands[i].takes_arg;
         switch (commands[i].op) {
-        case NATIVE: window_request(args, reply, sizeof reply); break;
-        case APP: app_request(name, args, reply, sizeof reply); break;
+        case NATIVE: case APP:
+            seat_forward_request(commands[i].op == APP ? name : NULL, args, reply, sizeof reply);
+            break;
+        case VIRTUAL:
+            if (memchr(request, '\0', (size_t)n)) snprintf(reply, sizeof reply, "error invalid packet");
+            else virtual_output_request(name + sizeof "virtual-" - 1, args, reply, sizeof reply);
+            break;
         case SHOW: case RAISE: case CLOSE:
             wl_display_roundtrip(display);
             change_windows(args, reply, sizeof reply,
@@ -866,22 +894,28 @@ int main(int argc, char **argv)
 
     while (!stop) {
         struct pollfd p[] = {
-            { wl_display_get_fd(display), POLLIN, 0 }, { listener, POLLIN, 0 },
+            {0}, { listener, POLLIN, 0 },
             { watch, POLLIN, 0 }, { seat_requests, POLLIN, 0 },
         };
-        double next = apply_at > 0 && (wake_at <= 0 || apply_at < wake_at) ? apply_at : wake_at;
+        int prepared;
+        while ((prepared = wl_poll_prepare(display, &p[0])) > 0 && wl_display_dispatch_pending(display) >= 0) {}
+        if (prepared != 0) break;
+        double next = layout.scheduled > 0 && (wake_at <= 0 || layout.scheduled < wake_at) ? layout.scheduled : wake_at;
         double left = next - uptime();
         int timeout = next <= 0 ? -1 : left > 0 ? (int)(left * 1000) + 1 : 0;
-        if (wl_display_flush(display) < 0 && errno == EAGAIN) p[0].events |= POLLOUT;
-        if (poll(p, sizeof p / sizeof *p, timeout) < 0) { if (errno == EINTR) continue; break; }
+        int ready = poll(p, sizeof p / sizeof *p, timeout);
+        if (wl_poll_finish(display, p[0].revents, ready) < 0) {
+            if (ready < 0 && errno == EINTR) continue;
+            break;
+        }
         if (p[3].revents & (POLLIN | POLLHUP | POLLERR)) seat_request();
-        if ((p[0].revents & (POLLIN | POLLHUP | POLLERR)) && wl_display_dispatch(display) < 0) break;
+        if (wl_display_dispatch_pending(display) < 0) break;
         if (p[1].revents & POLLIN) serve(listener);
         if ((p[2].revents & POLLIN) && base_inotify_drain(watch, 1, config_watch_event, NULL) < 0)
             say("labwc-control: reading configuration events: %s", strerror(errno));
-        if (wake_at > 0 && uptime() >= wake_at && power_phase == POWER_WAKING) power_batch(POWER_WAKING);
-        if (apply_at > 0 && uptime() >= apply_at) {
-            apply_at = 0;
+        if (wake_at > 0 && uptime() >= wake_at && power_phase == POWER_ON) power_batch(POWER_ON);
+        if (layout.scheduled > 0 && uptime() >= layout.scheduled) {
+            layout.scheduled = 0;
             wl_display_roundtrip(display);
             apply_monitors();
         }

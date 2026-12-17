@@ -390,7 +390,7 @@ class LocalPackages(unittest.TestCase):
             if cmd[0] == "python3":  # declare-packages itself, its record in the scratch tree
                 result = subprocess.run([sys.executable] + cmd[1:] + [str(record)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            return True
+            return 0
         self.patch("run", run)
 
         def install_source(c):
@@ -420,7 +420,7 @@ class LocalPackages(unittest.TestCase):
         # declared library in the prepared transaction, the programs built.
         del update[:]
         applied = []
-        self.patch("apply_target", lambda target, rows: applied.append(target) or True)
+        self.patch("apply_target", lambda target, rows: applied.append(target) or 0)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_apply(["host", "locachy"], after_source=True), 0)
         self.assertEqual(contracts[1], ("libinput-circular-scroll-v2", "libinput-circular-scroll-v2", ["libraw"]))
@@ -444,10 +444,10 @@ class LocalPackages(unittest.TestCase):
             commands.append(command)
             if command[0] == helper and not failed[0]:
                 failed[0] = True
-                return False
+                return 1
             if command[0] == "python3":
                 self.manifest.write_text("labwc-locachy\nlibraw\n")
-            return True
+            return 0
         self.patch("run", run)
         self.patch("apply_source_update", lambda c: pkg.write_commit(pkg.SOURCE_PENDING_FILE, c))
         rows = [("host", "repo", "base", "1", "2"), ("locachy", "rebuild", "new source", "old", commit)]
@@ -489,7 +489,7 @@ class LocalPackages(unittest.TestCase):
         self.patch("checked_local_candidates", lambda *args: ({}, {}))
         self.patch("check_source_update", lambda: None)
         applied = []
-        self.patch("apply_target", lambda target, rows: applied.append(target) or True)
+        self.patch("apply_target", lambda target, rows: applied.append(target) or 0)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_apply([], after_source=True), 0)
         self.assertEqual(applied, ["host", "locachy"])
@@ -515,7 +515,7 @@ class LocalPackages(unittest.TestCase):
             # The initial phase-two refresh must not fetch another source.
             self.assertEqual(fetched, [])
             applied.append((target, rows))
-            return True
+            return 0
         self.patch("apply_target", apply)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_apply(["locachy"], after_source=True), 0)
@@ -533,17 +533,17 @@ class LocalPackages(unittest.TestCase):
         unbuilt.write_text("b" * 40 + "\n")
         self.assertEqual([r[:2] for r in pkg.plan()], [("locachy", "rebuild")])
         calls = []
-        self.patch("run", lambda cmd, net=False: calls.append(cmd) or True)
+        self.patch("run", lambda cmd, net=False: calls.append(cmd) or 0)
         self.patch("on_host_root", lambda: True)
         # The marker is cleared only for the tree the recorded commit names.
         self.patch("recorded_source_commit", lambda: "b" * 40)
-        self.patch("extract_commit_src", lambda commit, dest: shutil.copytree(self.src, dest, dirs_exist_ok=True))
+        self.patch("extract_commit_src", lambda commit, dest=None: True if dest is None else shutil.copytree(self.src, dest, dirs_exist_ok=True))
         self.assertTrue(pkg.rebuild_locachy())
         self.assertEqual(calls, [["sh", os.path.join(str(self.src), "make.sh"), "--boot", "x86-64-v2", "x86-64-v2"]])
         self.assertFalse(unbuilt.exists())
         # A different tree than the one the commit names keeps the marker.
         unbuilt.write_text("b" * 40 + "\n")
-        self.patch("extract_commit_src", lambda commit, dest: (os.makedirs(dest, exist_ok=True),
+        self.patch("extract_commit_src", lambda commit, dest=None: False if dest is None else (os.makedirs(dest, exist_ok=True),
                                                                Path(dest, "make.sh").write_text("other\n")))
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertFalse(pkg.rebuild_locachy())
@@ -558,7 +558,7 @@ class LocalPackages(unittest.TestCase):
                 ("locachy", "rebuild", "new source", "old", "c" * 40)]
         applied = []
         self.patch("read_plan", lambda path, **kwargs: (rows, "checked"))
-        self.patch("apply_target", lambda target, r: applied.append(target) or True)
+        self.patch("apply_target", lambda target, r: applied.append(target) or 0)
         self.patch("plan", lambda: [])
         self.patch("save_plan", lambda r: None)
         self.patch("install_source_first", lambda c: self.fail("the source was installed for a host-only apply"))
@@ -601,7 +601,7 @@ class LocalPackages(unittest.TestCase):
         calls = []
         self.patch("install_prepared_host", lambda reference, recipes: calls.append(recipes) or True)
         self.patch("repo_info", lambda name: self.fail("Apply re-resolved stable or target versions"))
-        self.assertTrue(pkg.apply_target("host", pkg.Plan([], prepared={})))
+        self.assertEqual(pkg.apply_target("host", pkg.Plan([], prepared={})), 0)
         self.assertEqual(calls, [{"labwc-locachy": str(self.recipe)}])
 
     def test_plan_recipe_change_same_version(self):
@@ -620,7 +620,7 @@ class LocalPackages(unittest.TestCase):
 
     def test_rebuild_locachy_only_on_the_host_and_when_the_host_changed(self):
         calls = []
-        self.patch("run", lambda cmd, net=False: calls.append(cmd) or True)
+        self.patch("run", lambda cmd, net=False: calls.append(cmd) or 0)
         self.patch("on_host_root", lambda: True)
         self.assertTrue(pkg.rebuild_locachy())
         self.assertEqual(calls, []) # built against the host as it is
@@ -636,7 +636,7 @@ class LocalPackages(unittest.TestCase):
         self.assertTrue(pkg.rebuild_locachy(force=True))
         self.assertEqual(calls, [make])
         self.built_host.write_text("host-older\n")
-        self.assertTrue(pkg.apply_target("locachy", [("locachy", "rebuild", "its programs", "", "")]))
+        self.assertEqual(pkg.apply_target("locachy", [("locachy", "rebuild", "its programs", "", "")]), 0)
         self.assertEqual(calls, [make, make])
         self.patch("on_host_root", lambda: False) # a container's or a build's root
         self.assertTrue(pkg.rebuild_locachy(force=True))
@@ -685,7 +685,7 @@ class LocalPackages(unittest.TestCase):
             events.append((target, os.environ.get(pkg.REBUILD_DEFER_ENV)))
             if target == "host":
                 self.built_host.write_text("host-before\n")  # the transaction changed the host
-            return True
+            return 0
         self.patch("read_plan", lambda path, **kwargs: (pkg.Plan(rows, prepared={}), "checked"))
         self.patch("apply_target", apply)
         self.patch("apply_optional_host_aur",
@@ -851,8 +851,8 @@ class LocalPackages(unittest.TestCase):
         self.assertTrue(any(r[:3] == ("host", "local", "labwc-locachy") for r in rows))
         calls = []
         self.patch("publish_merged", lambda: calls.append("publish the checked databases"))
-        self.patch("run", lambda cmd, net=False: calls.append((cmd, net)) or True)
-        self.assertTrue(pkg.apply_target("host", rows))
+        self.patch("run", lambda cmd, net=False: calls.append((cmd, net)) or 0)
+        self.assertEqual(pkg.apply_target("host", rows), 0)
         # Not -Syu: the checked databases as the stack resolves them, then -Su on them.
         self.assertEqual(calls[0], "publish the checked databases")
         self.assertEqual(calls[1], (["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"], True))
@@ -863,28 +863,28 @@ class LocalPackages(unittest.TestCase):
         def fail():
             raise RuntimeError("no checked repository databases; check for updates first")
         self.patch("publish_merged", fail)
-        self.patch("run", lambda cmd, net=False: calls.append(cmd) or True)
+        self.patch("run", lambda cmd, net=False: calls.append(cmd) or 0)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            self.assertFalse(pkg.apply_target("host", [("host", "repo", "base", "1", "2")]))
+            self.assertEqual(pkg.apply_target("host", [("host", "repo", "base", "1", "2")]), 1)
         self.assertEqual(calls, [])
         self.assertIn("repository databases not published", err.getvalue())
 
     def test_apply_rechecks_library_changes_not_in_plan(self):
         self.record(host="old")
         calls = []
-        self.patch("run", lambda cmd, net=False: calls.append(cmd) or True)
-        self.assertTrue(pkg.apply_target("host", []))
+        self.patch("run", lambda cmd, net=False: calls.append(cmd) or 0)
+        self.assertEqual(pkg.apply_target("host", []), 0)
         self.assertEqual(calls[-1], [pkg.BUILD_TOOL, "-i", "-r", "--local", "labwc-locachy"])
 
     def test_missing_recipe_never_falls_back_to_aur(self):
         self.record()
         (self.recipe / "PKGBUILD").unlink()
         calls = []
-        self.patch("run", lambda cmd, net=False: calls.append(cmd) or True)
+        self.patch("run", lambda cmd, net=False: calls.append(cmd) or 0)
         rows = [("host", "local", "labwc-locachy", "0.20.2-1.1", "patch changed")]
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse(pkg.apply_target("host", rows))
+            self.assertEqual(pkg.apply_target("host", rows), 1)
         self.assertEqual(calls, [["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]])
 
     def test_disappeared_recipe_stays_local_in_plan_and_info(self):
@@ -963,7 +963,7 @@ class LocalPackages(unittest.TestCase):
             self.assertEqual(pkg.cmd_plan([]), 0)  # Check: fetched, nothing installed
         self.assertEqual(self.source_commit.read_text(), c1 + "\n")
         self.assertFalse(Path(pkg.SOURCE_PENDING_FILE).exists())
-        self.patch("run", lambda cmd, net=False: True)  # install-pkg-tools, declare-packages
+        self.patch("run", lambda cmd, net=False: 0)  # install-pkg-tools, declare-packages
 
         class Exec(Exception):
             pass
@@ -984,7 +984,7 @@ class LocalPackages(unittest.TestCase):
         def stopped(target, rows):
             applied.append(target)
             print("Source key to trust: example 3C2C43D9447D5938EF4551EBE23B7E70B467F0BF")
-            return False
+            return 1
         self.patch("apply_target", stopped)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_apply([], after_source=True), 1)
@@ -1007,7 +1007,7 @@ class LocalPackages(unittest.TestCase):
                 self.record()
             elif target == "locachy":
                 unbuilt.unlink()  # make.sh --boot
-            return True
+            return 0
         self.patch("apply_target", apply)
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(pkg.cmd_apply([]), 0)
@@ -1061,10 +1061,10 @@ class LocalPackages(unittest.TestCase):
         rebuilt = []
         # Production order: the source and its helpers first (install_source_first),
         # then the programs, which clear the marker only for the checked tree.
-        self.patch("run", lambda cmd, net=False: True)
+        self.patch("run", lambda cmd, net=False: 0)
         self.patch("rebuild_locachy", lambda force=False: rebuilt.append(force) or pkg.source_built(str(self.src)) == 0)
         self.assertTrue(pkg.install_source_first(c2))
-        self.assertTrue(pkg.apply_target("locachy", [("locachy", "rebuild", "its programs", "", "")]))
+        self.assertEqual(pkg.apply_target("locachy", [("locachy", "rebuild", "its programs", "", "")]), 0)
         self.assertEqual(rebuilt, [False])  # the programs' own build, without a further source install
         self.assertTrue((self.src / "machines/x13.conf").is_file())
         self.assertEqual(self.source_commit.read_text().strip(), c1)  # in place, not yet all applied
@@ -1095,7 +1095,7 @@ class LocalPackages(unittest.TestCase):
         self.assertEqual(pkg.source_journal()["commit"], c4)
         self.assertEqual([p.name for p in self.src.parent.glob(".locachy-source-*")],
                          [Path(pkg.source_journal()["work"]).name])
-        self.assertTrue(pkg.apply_target("locachy", [("locachy", "rebuild", "its programs", "", "")]))
+        self.assertEqual(pkg.apply_target("locachy", [("locachy", "rebuild", "its programs", "", "")]), 0)
         self.assertEqual(pkg.settle_source_update(pkg.plan()), [])
         self.assertEqual(self.source_commit.read_text().strip(), c4)
         self.assertFalse(Path(pkg.SOURCE_PENDING_FILE).exists())
@@ -1127,7 +1127,7 @@ class LocalPackages(unittest.TestCase):
         for name in ("plan", "repo_updates", "checked_local_candidates", "aur_versions", "local_packages"):
             self.patch(name, refused(name))
         helpers = []
-        self.patch("run", lambda cmd, net=False: helpers.append(cmd) or True)
+        self.patch("run", lambda cmd, net=False: helpers.append(cmd) or 0)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_source_update([]), 0)
         self.assertEqual(helpers, [["sh", os.path.join(pkg.SRC, "link/install-pkg-tools"), pkg.SRC],
@@ -1200,7 +1200,7 @@ class LocalPackages(unittest.TestCase):
         self.signers.unlink()
 
         # Once installed, the earlier plan's input binding is rejected until Check runs again.
-        self.patch("run", lambda cmd, net=False: True)
+        self.patch("run", lambda cmd, net=False: 0)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_source_update([]), 0)
         with self.assertRaisesRegex(RuntimeError, "update plan inputs changed"):
@@ -1304,7 +1304,7 @@ class LocalPackages(unittest.TestCase):
         self.patch("load_manifest", lambda path=pkg.MANIFEST: ["labwc-locachy"])
         self.patch("load_installed_db", lambda: ({}, {}, set()))
         calls = []
-        self.patch("run", lambda cmd, net=False, **kwargs: calls.append(cmd) or False)
+        self.patch("run", lambda cmd, net=False, **kwargs: calls.append(cmd) or 1)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_sync(), 1)
         self.assertEqual(calls, [[pkg.BUILD_TOOL, "-i", "--local", "labwc-locachy"]])
@@ -1317,7 +1317,7 @@ class LocalPackages(unittest.TestCase):
             calls.append(list(command))
             self.host["sof-firmware"] = "1"
             return True
-        self.patch("run", lambda cmd, net=False: calls.append(cmd) or True)
+        self.patch("run", lambda cmd, net=False: calls.append(cmd) or 0)
         self.patch("run_pacman", pacman)
         query = lambda cmd, **kwargs: queries.append(cmd) or types.SimpleNamespace(returncode=0)
         with mock.patch.object(pkg.subprocess, "run", query), contextlib.redirect_stdout(io.StringIO()):
@@ -1337,7 +1337,7 @@ class LocalPackages(unittest.TestCase):
             pkg.print_plan(rows, "2026-10-28 10:00")
         self.assertIn("  install sof-firmware: declared, not installed\n", out.getvalue())
         calls, queries, result = self.apply_host(rows)
-        self.assertTrue(result)
+        self.assertEqual(result, 0)
         # The host update first, then the leaf through sync's own repository path.
         self.assertEqual(calls, [["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
                                  ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "sof-firmware"]])
@@ -1356,18 +1356,18 @@ class LocalPackages(unittest.TestCase):
         self.record()
         self.assertFalse(any(r[1] == "missing" for r in pkg.plan()))
         calls, queries, result = self.apply_host([("host", "repo", "base", "1", "2")])
-        self.assertTrue(result)
+        self.assertEqual(result, 0)
         self.assertEqual(calls, [["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]])
         self.assertEqual(queries, [])
         # Planned, then no longer declared (removed) or already installed: left alone.
         rows = [("host", "missing", "sof-firmware", "", "declared, not installed")]
         calls, queries, result = self.apply_host(rows)
-        self.assertTrue(result)
+        self.assertEqual(result, 0)
         self.assertEqual((calls, queries), ([["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]], []))
         self.manifest.write_text("labwc-locachy\nsof-firmware\n")
         self.host["sof-firmware"] = "1"
         calls, queries, result = self.apply_host(rows)
-        self.assertEqual((calls, queries, result), ([["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]], [], True))
+        self.assertEqual((calls, queries, result), ([["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]], [], 0))
 
     def test_prepared_host_installs_missing_leaf_only_after_its_transaction(self):
         (self.recipe / "upstream.json").write_text('{"schema":1}\n')
@@ -1377,13 +1377,13 @@ class LocalPackages(unittest.TestCase):
         done = []
         self.patch("install_prepared_host", lambda reference, recipes: done.append("prepared") or True)
         calls, queries, result = self.apply_host(rows)
-        self.assertTrue(result)
+        self.assertEqual(result, 0)
         self.assertEqual(done + calls, ["prepared",
                                         ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "sof-firmware"]])
         del self.host["sof-firmware"]
         self.patch("install_prepared_host", lambda reference, recipes: False)
         calls, queries, result = self.apply_host(rows)
-        self.assertEqual((calls, queries, result), ([], [], False))
+        self.assertEqual((calls, queries, result), ([], [], 1))
 
 
 LocalPackages.original_build_hash = staticmethod(pkg.build_host_hash)

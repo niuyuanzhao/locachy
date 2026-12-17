@@ -16,7 +16,7 @@ double uptime(void) { return 100; }
 static void request(int pair[2], const char *args, const char *reply_start, const char *msg, size_t len)
 {
     char reply[160], got[2048];
-    window_request(args, reply, sizeof reply);
+    seat_forward_request(NULL, args, reply, sizeof reply);
     assert(strncmp(reply, reply_start, strlen(reply_start)) == 0);
     ssize_t n = recv(pair[1], got, sizeof got, MSG_DONTWAIT);
     if (msg) {
@@ -54,17 +54,17 @@ static void idle_power_policy(void)
 
     struct power_output output = { 0 };
     power_mode(&output, NULL, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
-    assert(output.known && !output.on && !output.owned_off); /* pre-existing off is not ours */
-    output.requested_off = 1;
+    assert(output.state == OUTPUT_OFF); /* pre-existing off is not ours */
+    output.state = OUTPUT_OFF_PENDING;
     power_mode(&output, NULL, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
-    assert(output.owned_off);
+    assert(output.state == OUTPUT_OWNED_OFF);
     power_mode(&output, NULL, ZWLR_OUTPUT_POWER_V1_MODE_ON);
-    assert(!output.owned_off); /* compositor already restored it */
+    assert(output.state == OUTPUT_ON); /* compositor already restored it */
     {
         int sp[2];
         assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sp) == 0);
         seat_requests = sp[0];
-        power_phase = POWER_BLANKING;
+        power_phase = POWER_OFF;
         power_barrier = (struct wl_callback *)1;
         power_cancelled = 0;
         assert(send(sp[1], "bar-activity", 12, 0) == 12);
@@ -84,7 +84,7 @@ int main(void)
     idle_power_policy();
     int pair[2];
     char reply[160];
-    window_request("settings network", reply, sizeof reply);
+    seat_forward_request(NULL, "settings network", reply, sizeof reply);
     assert(strncmp(reply, "error no seat", 13) == 0); /* not started by a seat */
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
     seat_requests = pair[0];
@@ -93,15 +93,15 @@ int main(void)
     request(pair, "bluetooth", "ok", "window\0bluetooth", 16);
     request(pair, "network", "ok", "window\0network", 14);
     request(pair, "term", "ok", "window\0term", 11);
-    app_request("open", "edge", reply, sizeof reply);
+    seat_forward_request("open", "edge", reply, sizeof reply);
     assert(strncmp(reply, "ok", 2) == 0);
     { char got[64]; assert(recv(pair[1], got, sizeof got, MSG_DONTWAIT) == 13 && memcmp(got, "app\0open\0edge", 13) == 0); }
-    app_request("stop", "winmaint", reply, sizeof reply);
+    seat_forward_request("stop", "winmaint", reply, sizeof reply);
     assert(strcmp(reply, "ok stop requested") == 0);
     { char got[64]; assert(recv(pair[1], got, sizeof got, MSG_DONTWAIT) == 17 && memcmp(got, "app\0stop\0winmaint", 17) == 0); }
-    app_request("open", "window-view-1", reply, sizeof reply);
+    seat_forward_request("open", "window-view-1", reply, sizeof reply);
     assert(strncmp(reply, "error malformed", 15) == 0);
-    app_request("freeze", "edge", reply, sizeof reply);
+    seat_forward_request("freeze", "edge", reply, sizeof reply);
     assert(strncmp(reply, "error malformed", 15) == 0);
     request(pair, "view /home/u/a b.pdf", "ok", "window\0view\0/home/u/a b.pdf", 27);
     request(pair, "extdisplay", "error malformed", NULL, 0);

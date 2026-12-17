@@ -42,6 +42,20 @@ class State(unittest.TestCase):
         self.assertEqual(calls, [1, 3])
         self.assertEqual((self.directory / "state/stages.json").stat().st_mode & 0o777, 0o600)
 
+    def test_hardware_stages_do_not_reuse_failed_or_interrupted_records(self):
+        for stage in ("tpm", "secure-boot-keys", "secure-boot-enroll"):
+            inputs = {"enabled": True}
+            calls = []
+            with self.subTest(stage=stage), contextlib.redirect_stdout(io.StringIO()):
+                self.stages.begin(stage, state.digest(inputs))
+                stages = state.Stages(self.stages.path.parent)
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    stages.run(stage, inputs, lambda: (_ for _ in ()).throw(RuntimeError("interrupted")))
+                stages = state.Stages(self.stages.path.parent)
+                self.assertTrue(stages.run(stage, inputs, lambda: calls.append(stage)))
+                self.assertFalse(stages.run(stage, inputs, lambda: calls.append(stage)))
+            self.assertEqual(calls, [stage])
+
     def test_changed_software_stage_invalidates_downstream_not_account_or_hardware(self):
         for name in state.DEPENDENTS:
             self.stages.complete(name, name)

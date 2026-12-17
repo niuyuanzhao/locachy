@@ -366,13 +366,13 @@ int main(void)
     char tor_packages[160];
     snprintf(tor_packages, sizeof tor_packages, "%s %s", module_find("tor")->packages[0], module_find("tor")->packages[1]);
     assert(pkg_job && !strcmp(pkg_action, "install") && !strcmp(pkg_name, tor_packages) && !tor_on && net_calls == 0);
-    assert(!strcmp(pkg_title(), module_label(module_find("tor"))) && strstr(tor_status(), "installing"));
+    assert(!strcmp(pkg_title(), module_label(module_find("tor"))) && strstr(settings_net_status(NET_TOR, 1), "installing"));
     choose(+1);
     assert(!tor_on && strstr(notice, "still being installed"));
-    pkg_check();
+    poll_settings_jobs(&pkg_job);
     assert(!pkg_job && strstr(notice, module_label(module_find("tor"))) && strstr(notice, "installed"));
     fake_installed("tor", 0); /* tor; lyrebird, for bridges, not yet */
-    assert(!strcmp(tor_status(), "off: the network goes direct"));
+    assert(!strcmp(settings_net_status(NET_TOR, 1), "off: the network goes direct"));
     puts("PASS installing is apart from switching on");
 
     /* No front at all: refused, never direct; the network is not asked. */
@@ -391,7 +391,7 @@ int main(void)
     fake_installed("clash", 0);
     fake_clash_on = 1;
     snprintf(fake_mode, sizeof fake_mode, "tun");
-    load_network_policy();
+    reload_rc_policy(RC_NETWORK);
     reset();
     choose(+1);
     assert(tor_on && tor_choice() == 1 && hups == 1 && net_calls == 1 && !strcmp(net_last, "tor=mihomo clash=-") &&
@@ -435,7 +435,7 @@ int main(void)
     reset();
     choose(-1); /* off, Left: through bridges */
     assert(tor_on && tor_choice() == 2 && net_calls == 1 && !strcmp(net_last, "tor=bridges clash=-"));
-    assert(!strcmp(tor_status(), "connecting through bridges: 10% conn_pt"));
+    assert(!strcmp(settings_net_status(NET_TOR, 1), "connecting through bridges: 10% conn_pt"));
     /* Clash may go now (it is on, through its port only); the bridge lines may not. */
     reset();
     selected = SR_CL_MODE;
@@ -486,7 +486,7 @@ int main(void)
     fixture_commit(+1);
     fake_pkg_fork = 0;
     assert(pkg_job && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, tor_packages));
-    pkg_check();
+    poll_settings_jobs(&pkg_job);
     puts("PASS removing with Tor off");
     puts("settings: Tor's rows passed.");
     (void)done;

@@ -102,7 +102,7 @@ locachy-storage remove pool [--wipe] [--delete-key]
 
 `set-compute-storage NAME|none` selects the default compute storage location before the store is populated. `NAME` is a volume name; `none` selects the root disk. The command does not move data and refuses to change the location if the live store is populated or any compute workloads are active. See [Compute storage](COMPUTE.md#compute-storage).
 
-`create` accepts `--root TARGET_ROOT --no-mount` so the installer can partition, format, or attach volumes and write `TARGET_ROOT/etc/locachy/volumes.json` and `TARGET_ROOT/etc/locachy/keys/*.key` offline. `locachy_storage.parse_install_spec()` parses installer `--volume` specifications (`name=...,mode=format|attach|array,...`).
+`create` accepts `--root TARGET_ROOT --no-mount` so the installer can partition, format, or attach volumes and write `TARGET_ROOT/etc/locachy/volumes.json` and `TARGET_ROOT/etc/locachy/keys/*.key` offline. `locachy_storage.parse_volume_spec()` parses installer `--volume` specifications (`name=...,mode=format|attach|array,...`).
 
 ## Reserved tail for Maintenance Windows
 

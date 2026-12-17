@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
+from unittest import mock
 
 sys.dont_write_bytecode = True
 SOURCE = Path(__file__).resolve().parents[1]
@@ -68,9 +69,8 @@ class StableUpstream(unittest.TestCase):
                                    fetch=kwargs.pop("fetch", self.fetch), **kwargs)
 
     def test_candidate_is_immutable_and_host_executes_nothing(self):
-        def forbidden(*args, **kwargs):
-            self.fail("check executed a process")
-        lock_path = self.candidate(run=forbidden)
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("check executed a process")):
+            lock_path = self.candidate()
         lock = u.validate_candidate(lock_path, "labwc-locachy", self.baseline, self.state)
         self.assertEqual(lock["packaging_commit"], self.commit)
         self.assertEqual(lock["package_version"], "1:0.21.0-2")
@@ -251,8 +251,10 @@ package() { printf 'package:%s\\n' \"$pkgname\" >>\"$TEST_LOG\"; }
         (recipe / "src/labwc/include").mkdir()
         for name in ("clipboard-guard.patch", "inner-edge-hold.patch", "corner-edge-hold.patch",
                      "drop-gate.patch", "keyboard-locks.patch", "floating-usable-area.patch",
+                     "virtual-output-ipc.patch",
                      "locachy-clipboard.c", "locachy-clipboard.h",
-                     "locachy-drop.c", "locachy-drop.h"):
+                     "locachy-drop.c", "locachy-drop.h",
+                     "locachy-vout.c", "locachy-vout.h"):
             shutil.copyfile(recipe / name, recipe / "src" / name)
         binary = self.root / "bin"
         binary.mkdir()
@@ -265,7 +267,7 @@ srcdir=$PWD/src
 source ./PKGBUILD
 [[ $pkgname == labwc-locachy && $epoch == 1 && $pkgver == 0.21.0 && $pkgrel == 2 ]]
 [[ ${depends[*]} == 'new-wlroots cairo' && ${options[*]} == '!lto debug' ]]
-[[ ${#source[@]} == 11 && ${#sha256sums[@]} == 11 && ${sha256sums[0]} == upstream-sum ]]
+[[ ${#source[@]} == 14 && ${#sha256sums[@]} == 14 && ${sha256sums[0]} == upstream-sum ]]
 prepare
 build
 check
@@ -287,13 +289,18 @@ package
         self.assertIn("drop-gate.patch", lines)
         self.assertIn("keyboard-locks.patch", lines)
         self.assertIn("floating-usable-area.patch", lines)
-        self.assertEqual(sum(line.startswith("patch:") for line in lines.splitlines()), 6)
+        self.assertIn("virtual-output-ipc.patch", lines)
+        self.assertEqual(sum(line.startswith("patch:") for line in lines.splitlines()), 7)
         self.assertEqual((recipe / "src/labwc/src/locachy-clipboard.c").read_bytes(),
                          (self.baseline / "locachy-clipboard.c").read_bytes())
         self.assertEqual((recipe / "src/labwc/src/locachy-drop.c").read_bytes(),
                          (self.baseline / "locachy-drop.c").read_bytes())
         self.assertEqual((recipe / "src/labwc/include/locachy-drop.h").read_bytes(),
                          (self.baseline / "locachy-drop.h").read_bytes())
+        self.assertEqual((recipe / "src/labwc/src/locachy-vout.c").read_bytes(),
+                         (self.baseline / "locachy-vout.c").read_bytes())
+        self.assertEqual((recipe / "src/labwc/include/locachy-vout.h").read_bytes(),
+                         (self.baseline / "locachy-vout.h").read_bytes())
 
     def test_no_build_step_is_only_what_upstream_json_declares_and_the_recipe_checks_it(self):
         cfg = json.loads((self.baseline / "upstream.json").read_text())

@@ -135,10 +135,10 @@ static void filesearch_replace_checked(void)
     size_t count = edit_filesearch_count(search), checked = 0;
     for (size_t i = 0; i < count; i++) if (edit_filesearch_match(search, i)->checked) checked++;
     if (!checked) { error_box(_("No checked matches.")); return; }
-    struct field field = {0};
-    if (filesearch_ui.replace) field_set(&field, filesearch_ui.replace);
-    if (!prompt_line(_("Replace checked with:"), &field)) return;
-    char *next_rep = strdup(field.s);
+    char replacement[FIELD_SIZE];
+    base_copy_z(replacement, sizeof replacement, filesearch_ui.replace ? filesearch_ui.replace : "");
+    if (!prompt_line(_("Replace checked with:"), replacement, sizeof replacement, 0)) return;
+    char *next_rep = strdup(replacement);
     if (!next_rep) return;
     free(filesearch_ui.replace); filesearch_ui.replace = next_rep;
     char question[384]; snprintf(question, sizeof question,
@@ -204,77 +204,90 @@ static int filesearch_wait(void *arg)
     return key;
 }
 
+enum { FS_PAGE = 16, FS_PREV, FS_NEXT, FS_CHECK, FS_REPLACE, FS_CLOSE };
+
 struct filesearch_results {
-    size_t count;
-    int running, refresh;
-    int *focus;
+    struct edit_filesearch *search;
+    size_t first, count;
+    int rows;
+    char label[768];
 };
 
-static int filesearch_result_refresh(int item, void *arg)
+static int filesearch_result_count(void *arg)
 {
     struct filesearch_results *r = arg;
-    if (item >= 0) *r->focus = item;
-    r->refresh = r->count != edit_filesearch_count(filesearch_ui.search) || r->running != filesearch_active();
-    return r->refresh;
+    r->count = edit_filesearch_count(r->search);
+    r->rows = (int)MIN(r->count > r->first ? r->count - r->first : 0, (size_t)FS_PAGE);
+    return r->rows + 1 + FS_CLOSE - FS_PAGE;
 }
 
-static int filesearch_result_menu(const char *const *items, int n, int *focus)
+static const char *filesearch_result_label(int i, char *unused, size_t capacity, void *arg)
 {
-    struct filesearch_results r = {
-        .count = edit_filesearch_count(filesearch_ui.search), .running = filesearch_active(), .focus = focus,
-    };
-    if (screen_cols() - 2 <= 0 || screen_rows() - 4 < 1) return -1;
-    if (*focus < 0 || *focus >= n) *focus = 0;
-    struct ui_pick p = { .bounds = { 1, 3, -1, -1 }, .single_click = 1, .arg = &r, .wheel_rows = 1,
-        .flags = UI_PICK_BARE_OVERLAY | UI_PICK_WRAP_ARROWS | UI_PICK_TAB_DOWN | UI_PICK_LIMIT_POINTER,
-        .after_step = filesearch_result_refresh,
-        .modal = { .wait = filesearch_wait, .underlay = modal_underlay } };
-    int picked = ui_pick_strings(&p, NULL, items, n, *focus);
-    if (picked >= 0) return *focus = picked;
-    return r.refresh ? -2 : -1;
+    (void)unused; (void)capacity;
+    struct filesearch_results *r = arg;
+    char *buf = r->label; size_t size = sizeof r->label;
+    if (!i) {
+        const char *status = *edit_filesearch_error(r->search) ? edit_filesearch_error(r->search) :
+                             *edit_filesearch_warning(r->search) ? edit_filesearch_warning(r->search) :
+                             filesearch_active() ? _("Searching...") : _("Results");
+        snprintf(buf, size, P_("%.*s: %zu match", "%.*s: %zu matches", r->count),
+                 (int)ui_cut(status, INT_MAX, 255), status, r->count);
+    } else if (i <= r->rows) {
+        struct edit_filematch *m = edit_filesearch_match(r->search, r->first + (size_t)i - 1);
+        snprintf(buf, size, "[%c] %.*s:%zu:%zu  %.*s", m->checked ? 'x' : ' ',
+                 (int)ui_cut(m->path, INT_MAX, 300), m->path, m->line, m->column,
+                 (int)ui_cut(m->preview, INT_MAX, 300), m->preview);
+    } else {
+        static const char *const actions[] = {
+            N_("Previous page"), N_("Next page"), N_("Toggle all checked"), N_("Replace checked..."), N_("Close"),
+        };
+        return _(actions[i - r->rows - 1]);
+    }
+    return buf;
 }
+
+static ui_row_id filesearch_result_id(int i, void *arg)
+{
+    const struct filesearch_results *r = arg;
+    return (ui_row_id)(i <= r->rows ? i + 1 : FS_PAGE + 1 + i - r->rows);
+}
+
 static void filesearch_results_ui(void)
 {
     struct edit_filesearch *search = filesearch_ui.search;
     if (!search) { error_box(_("Start a Find in Files search first.")); return; }
-    /* Bounded pages keep scanning and refreshing during keyboard/mouse waits. */
-    int focus = 1;
+    if (screen_cols() <= 2 || screen_rows() <= 4) return;
+    struct filesearch_results r = { .search = search };
+    struct ui_pick picker = { .bounds = { 1, 3, -1, -1 }, .single_click = 1, .arg = &r, .wheel_rows = 1,
+        .flags = UI_PICK_BARE_OVERLAY | UI_PICK_WRAP_ARROWS | UI_PICK_TAB_DOWN | UI_PICK_LIMIT_POINTER,
+        .count_fn = filesearch_result_count, .label = filesearch_result_label, .id = filesearch_result_id,
+        .initial = 1, .modal = { .wait = filesearch_wait, .underlay = modal_underlay } };
     for (;;) {
         filesearch_tick();
-        size_t count = edit_filesearch_count(search), page = filesearch_ui.selected / 16, first = page * 16;
-        char labels[24][768]; const char *items[25]; int n = 0;
-        const char *status = *edit_filesearch_error(search) ? edit_filesearch_error(search) :
-                             *edit_filesearch_warning(search) ? edit_filesearch_warning(search) :
-                             filesearch_active() ? _("Searching...") : _("Results");
-        snprintf(labels[n], sizeof labels[n], P_("%.*s: %zu match", "%.*s: %zu matches", count), (int)ui_cut(status, INT_MAX, 255), status, count); items[n] = labels[n]; n++;
-        for (size_t i = first; i < count && i < first + 16; i++) {
-            struct edit_filematch *m = edit_filesearch_match(search, i);
-            snprintf(labels[n], sizeof labels[n], "[%c] %.*s:%zu:%zu  %.*s", m->checked ? 'x' : ' ', (int)ui_cut(m->path, INT_MAX, 300), m->path, m->line, m->column, (int)ui_cut(m->preview, INT_MAX, 300), m->preview);
-            items[n] = labels[n]; n++;
-        }
-        int prev = n; items[n++] = _("Previous page");
-        int next = n; items[n++] = _("Next page");
-        int toggle = n; items[n++] = _("Toggle all checked");
-        int replace = n; items[n++] = _("Replace checked...");
-        int close = n; items[n++] = _("Close"); items[n] = NULL;
-        int picked = filesearch_result_menu(items, n, &focus);
-        if (picked == -2) continue;
-        if (picked < 0 || picked == close || picked == 0) return;
-        if (picked == prev) { filesearch_ui.selected = first >= 16 ? first - 16 : 0; continue; }
-        if (picked == next) { if (first + 16 < count) filesearch_ui.selected = first + 16; continue; }
-        if (picked == toggle) {
+        size_t first = filesearch_ui.selected / FS_PAGE * FS_PAGE;
+        r.first = first;
+        int picked;
+        if (!edit_modal_result(ui_pick_run(&picker, &picked)) || !picked) return;
+        int action = picked <= r.rows ? 0 : FS_PAGE + picked - r.rows;
+        size_t count = r.count;
+        picker.initial = picked;
+        if (action == FS_CLOSE) return;
+        if (action == FS_PREV) { filesearch_ui.selected = first >= FS_PAGE ? first - FS_PAGE : 0; continue; }
+        if (action == FS_NEXT) { if (first + FS_PAGE < count) filesearch_ui.selected = first + FS_PAGE; continue; }
+        if (action == FS_CHECK) {
             int any = 0; for (size_t i = 0; i < count; i++) if (!edit_filesearch_match(search, i)->checked) any = 1;
             for (size_t i = 0; i < count; i++) edit_filesearch_match(search, i)->checked = any;
             continue;
         }
-        if (picked == replace) { filesearch_replace_checked(); continue; }
+        if (action == FS_REPLACE) { filesearch_replace_checked(); continue; }
         size_t index = first + (size_t)picked - 1;
-        if (picked > 0 && index < count && index < first + 16) {
+        if (picked > 0 && index < count && index < first + FS_PAGE) {
             struct edit_filematch *m = edit_filesearch_match(search, index); filesearch_ui.selected = index;
             const char *const actions[] = {_("Open result"), _("Toggle checked"), _("Cancel"), NULL};
-            int action = edit_menu(2, 3, actions);
-            if (action == 0) { filesearch_open_match(m); return; }
-            if (action == 1) m->checked = !m->checked;
+            int menu_act = ui_menu(2, 3, actions);
+            if (menu_act == UI_MENU_QUIT) edit_modal_result(menu_act);
+            else if (menu_act == 0) { filesearch_open_match(m); return; }
+            else if (menu_act == 1) m->checked = !m->checked;
         }
     }
 }
@@ -310,18 +323,6 @@ static void filesearch_form_sync_to_ui(const struct filesearch_form *f)
     filesearch_ui.follow_links = f->follow_links;
 }
 
-static int filesearch_text_step(struct ui_field *field, enum ui_field_event event, const struct ui_input *in, void *arg)
-{
-    (void)in; (void)arg;
-    if (event != UI_FIELD_ENTER) return 0;
-    struct field ef = {0};
-    field_set(&ef, field->text);
-    if (prompt_line(field->spec->prompt, &ef)) base_copy_z(field->text, field->text_size, ef.s);
-    return quit_requested ? UI_FORM_QUIT : 1;
-}
-
-static const struct ui_field_ops filesearch_text_ops = { .step = filesearch_text_step };
-
 static int filesearch_form_rebuild(struct ui_field *out, int max, void *arg)
 {
     struct filesearch_form *f = arg;
@@ -329,15 +330,15 @@ static int filesearch_form_rebuild(struct ui_field *out, int max, void *arg)
              edit_filesearch_count(filesearch_ui.search));
     const struct ui_field_spec spec[] = {
         { .id = FSF_FIND, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_form, pattern), .size = sizeof f->pattern,
-          .prompt = _("Find in Files:"), .label = _("Find"), .ops = &filesearch_text_ops },
+          .prompt = _("Find in Files:"), .label = _("Find"), .edit = &edit_prompt_spec },
         { .id = FSF_SCOPE, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct filesearch_form, scope), .size = sizeof(int),
           .options = f->scopes, .noptions = 3, .label = _("Scope") },
         { .id = FSF_FOLDER, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_form, root), .size = sizeof f->root,
-          .prompt = _("Search folder:"), .label = _("Folder"), .ops = &filesearch_text_ops },
+          .prompt = _("Search folder:"), .label = _("Folder"), .edit = &edit_prompt_spec },
         { .id = FSF_INCLUDE, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_form, include), .size = sizeof f->include,
-          .prompt = _("Include globs (; separated):"), .label = _("Include"), .ops = &filesearch_text_ops },
+          .prompt = _("Include globs (; separated):"), .label = _("Include"), .edit = &edit_prompt_spec },
         { .id = FSF_EXCLUDE, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_form, exclude), .size = sizeof f->exclude,
-          .prompt = _("Exclude globs (; separated):"), .label = _("Exclude"), .ops = &filesearch_text_ops },
+          .prompt = _("Exclude globs (; separated):"), .label = _("Exclude"), .edit = &edit_prompt_spec },
         { .id = FSF_MODE, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct filesearch_form, mode), .size = sizeof(int),
           .options = f->modes, .noptions = 4, .label = _("Mode") },
         { .id = FSF_CASE, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct filesearch_form, match_case), .size = sizeof(int), .label = _("Match case") },
@@ -412,7 +413,7 @@ static void filesearch_menu(void)
     base_copy_z(f.exclude, sizeof f.exclude, filesearch_ui.exclude ? filesearch_ui.exclude : "");
 
     preview_hide();
-    language_hover_cancel();
+    language_hover_set(NULL, 0);
     ime_set_focus(1);
     struct ui_form form = {
         .bar_title = "edit",

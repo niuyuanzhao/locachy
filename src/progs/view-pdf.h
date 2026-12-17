@@ -95,8 +95,7 @@ void view_pdf_update_annotation(view_pdf *pdf, view_pdf_id id, unsigned mask, co
  * A zero-area source/target rectangle is rejected, not silently approximated. */
 void view_pdf_transform_annotation(view_pdf *pdf, view_pdf_id id, fz_rect target);
 void view_pdf_delete_annotation(view_pdf *pdf, view_pdf_id id);
-void view_pdf_undo(view_pdf *pdf);
-void view_pdf_redo(view_pdf *pdf);
+void view_pdf_journal_step(view_pdf *pdf, int redo);
 /* Export values, not option labels. Text/check/radio/combo require one value;
  * multi-select list accepts zero or more. Off turns off a checkbox/radio unless
  * the radio has NoToggleToOff. Rejected event validation throws and rolls back.

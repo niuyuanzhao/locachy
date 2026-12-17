@@ -168,11 +168,9 @@ def verified(iso, *, rehash=False):
     needs_hash = rehash or any(type(record.get(k)) is not int or record[k] != v for k, v in identity.items())
     if needs_hash:
         try:
-            fd = os.open(iso, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            try:
-                digest = sha256_fd(fd) if stat.S_ISREG(os.fstat(fd).st_mode) else None
-            finally:
-                os.close(fd)
+            with os.fdopen(os.open(iso, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest() if stat.S_ISREG(
+                    os.fstat(stream.fileno()).st_mode) else None
         except OSError:
             return None
         if digest != expected:
@@ -319,18 +317,10 @@ def open_partial_ro(path):
             raise Failure(f"partial download is not a regular file, refused: {path}")
         if st.st_nlink != 1:
             raise Failure(f"partial download has {st.st_nlink} hard links, refused: {path}")
-        return fd, st
+        return fd
     except BaseException:
         os.close(fd)
         raise
-
-
-def sha256_fd(fd):
-    os.lseek(fd, 0, os.SEEK_SET)
-    h = hashlib.sha256()
-    while chunk := os.read(fd, 4 << 20):
-        h.update(chunk)
-    return h.hexdigest()
 
 
 def unlink_in_dir(path):
@@ -397,34 +387,26 @@ def curl_download(link, part):
     return proc.returncode, out.strip()
 
 
-def seal_partial(fd):
-    """Root takes the transferred file from nobody before hashing it: once owned
-    by root and mode 0600, nobody cannot open it for writing, and every write made
-    before this point is covered by the hash that follows."""
-    if real_root():
-        os.fchown(fd, 0, 0)
-    os.fchmod(fd, 0o600)
-
-
 def download(link, part):
-    """Run one resumable curl transfer into part, then open part safely, take it
-    from nobody, and return (fd, stat, sha256) of the opened inode. Caller closes
-    fd. A stopped transfer keeps part for a later fetch; it is not retried now."""
+    """Run one resumable curl transfer into part, take it from nobody, and return
+    (fd, sha256) of the opened inode. Caller closes fd."""
     status, code = curl_download(link, part)
     if status == 0 or code == "416":
         # 416: nothing past its end, so the partial file is complete already.
         try:
-            fd, st = open_partial_ro(part)
+            fd = open_partial_ro(part)
         except FileNotFoundError:
             raise Failure(f"partial download missing after curl finished: {part}") from None
         try:
-            seal_partial(fd)
-            digest = sha256_fd(fd)
-            st = os.fstat(fd)
+            if real_root():
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
         except BaseException:
             os.close(fd)
             raise
-        return fd, st, digest
+        return fd, digest
     if status == 33:
         unlink_in_dir(part)
         raise MicrosoftFailure("the download server does not continue partial files (curl status 33); "
@@ -562,25 +544,18 @@ def main(argv=None):
                     raise Failure(f"cannot use {ISO_DIR}: {e}") from None
                 # Remove leftover .session.*.cookies regular files in dl/ from an earlier interrupted fetch.
                 allowed_uids = {os.geteuid(), NOBODY} if root else {os.geteuid()}
-                try:
+                with suppress(OSError):
                     dfd = os.open(dl, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                except OSError:
-                    dfd = -1
-                if dfd >= 0:
                     try:
-                        with suppress(OSError):
-                            for stale in fnmatch.filter(os.listdir(dfd), ".session.*.cookies"):
-                                with suppress(OSError):
-                                    st = os.lstat(stale, dir_fd=dfd)
-                                    if stat.S_ISREG(st.st_mode) and st.st_uid in allowed_uids:
-                                        os.unlink(stale, dir_fd=dfd)
+                        for stale in fnmatch.filter(os.listdir(dfd), ".session.*.cookies"):
+                            with suppress(OSError):
+                                st = os.lstat(stale, dir_fd=dfd)
+                                if stat.S_ISREG(st.st_mode) and st.st_uid in allowed_uids:
+                                    os.unlink(stale, dir_fd=dfd)
                     finally:
                         os.close(dfd)
-
-                # The service ties the session cookies across steps.
                 jar = dl / f".session.{os.getpid()}.{uuid.uuid4().hex[:8]}.cookies"
             try:
-                # Read Microsoft's published SHA-256 before resolving any download link.
                 page = fetch_text(page_url, "Microsoft's download page", PAGE_MAX, cookie_jar=jar)
                 found = {m.lower() for m in re.findall(
                     r"<td[^>]*>\s*" + re.escape(row) + r"\s+64-bit\s*</td>\s*<td[^>]*>\s*([0-9A-Fa-f]{64})\s*</td>",
@@ -588,11 +563,9 @@ def main(argv=None):
                 if len(found) != 1:
                     raise MicrosoftFailure(f"Microsoft's download page lists no single SHA-256 for \"{row} 64-bit\" "
                                            f"({page_url}), so a download could not be verified")
-                expected = found.pop()
-                reused = False
+                expected, reused = found.pop(), False
                 if not checking:
-                    print(f'locachy-winiso: Microsoft publishes SHA-256 {expected} for "{row} 64-bit" ({page_url})',
-                          flush=True)
+                    print(f'locachy-winiso: Microsoft publishes SHA-256 {expected} for "{row} 64-bit" ({page_url})', flush=True)
                     final = ISO_DIR / f"windows-{WIN_VERSION}-{tag}.iso"
                     record = verified(final)
                     reused = bool(record and record["sha256"] == expected)
@@ -617,8 +590,6 @@ def main(argv=None):
                     raise MicrosoftFailure("Microsoft's download server did not answer within a minute") from None
                 fields = p.stdout.splitlines()
                 code = fields[0] if fields and re.fullmatch(r"[0-9]{3}", fields[0]) else "-"
-                # HTTP 200 ignored Range. A bare 206 without the correct Content-Range and size
-                # is not proof either. Never include curl's URL or response headers in the error.
                 if not (p.returncode == 0 and code == "206" and len(fields) == 3 and fields[1] == "1"
                         and re.fullmatch(r"bytes 0-0/[1-9][0-9]*", fields[2], re.IGNORECASE)):
                     raise MicrosoftFailure(f"Microsoft's download server: Range: bytes=0-0 returned HTTP {code} "
@@ -627,56 +598,43 @@ def main(argv=None):
                     local = ISO_DIR / f"windows-{WIN_VERSION}-{tag}.iso"
                     if not local.exists():
                         raise Failure(f"no ISO for {tag} at {local} to verify", UNAVAILABLE)
-                    rec = verified(local, rehash=True)
-                    if rec is None:
+                    if (rec := verified(local, rehash=True)) is None:
                         raise Failure(f"local ISO {local} failed SHA-256 verification against its record", 1)
                     if rec["sha256"] != expected:
-                        raise Failure(f"local ISO {local} was verified against {rec['sha256']}, but Microsoft now publishes "
-                                      f"{expected}", MISMATCH)
+                        raise Failure(f"local ISO {local} was verified against {rec['sha256']}, but Microsoft now publishes {expected}", MISMATCH)
                 print(f"ok: windows-{WIN_VERSION} {tag} {base} sha256={expected} range={code}", flush=True)
                 return 0
-
             if not reused:
                 print(f"locachy-winiso: downloading {base} from {LINK_PREFIX}", flush=True)
-
-                part = dl / (final.name + ".part")
-                meta = partial_dir / (final.name + ".part.json")
+                part, meta = dl / (final.name + ".part"), partial_dir / (final.name + ".part.json")
                 try:
                     before = json.loads(meta.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     before = None
                 if before != {"sha256": expected, "source": base}:
-                    # Another build (or nothing known of it): its bytes are not this ISO's.
                     unlink_in_dir(part)
                     locachy_config.write_json_record(meta, {"sha256": expected, "source": base}, indent=None, sort_keys=False)
                 else:
-                    try:
+                    with suppress(FileNotFoundError):
                         st = os.lstat(part)
-                    except FileNotFoundError:
-                        st = None
-                    if st is not None:
                         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                             raise Failure(f"existing partial download is not a regular single-linked file, refused: {part}")
                         print(f"locachy-winiso: continuing at {st.st_size >> 20} MiB", flush=True)
-
                 print("locachy-winiso: downloading; SHA-256 is checked at the end", flush=True)
-                fd, _, got = download(link, part)
+                fd, got = download(link, part)
                 try:
                     if got != expected:
                         unlink_in_dir(part)
                         meta.unlink(missing_ok=True)
-                        raise Failure(f"the download's SHA-256 is {got}, not the {expected} Microsoft publishes for "
-                                      f"\"{row} 64-bit\": deleted, not used", MISMATCH)
+                        raise Failure(f"the download's SHA-256 is {got}, not the {expected} Microsoft publishes for \"{row} 64-bit\": deleted, not used", MISMATCH)
                     link_verified_fd(fd, part, final)
                     final_st = os.fstat(fd)
                 finally:
                     os.close(fd)
                 locachy_config.write_json_record(final.with_name(final.name + ".json"), {
-                    "sha256": expected, "size": final_st.st_size,
-                    "mtime_ns": final_st.st_mtime_ns, "ino": final_st.st_ino, "dev": final_st.st_dev,
-                    "version": WIN_VERSION, "language": tag,
-                    "microsoft_name": base, "published_row": f"{row} 64-bit", "page": page_url,
-                    "verified": int(time.time())}, mode=0o644, indent=1)
+                    "sha256": expected, "size": final_st.st_size, "mtime_ns": final_st.st_mtime_ns, "ino": final_st.st_ino,
+                    "dev": final_st.st_dev, "version": WIN_VERSION, "language": tag, "microsoft_name": base,
+                    "published_row": f"{row} 64-bit", "page": page_url, "verified": int(time.time())}, mode=0o644, indent=1)
                 meta.unlink(missing_ok=True)
             tmp = ISO_DIR / ".windows.iso.new"
             tmp.unlink(missing_ok=True)

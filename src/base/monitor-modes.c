@@ -65,52 +65,6 @@ int monitor_mode_choose(const struct drm_mode_modeinfo *modes, unsigned count,
     return best;
 }
 
-static int connector_modes(int fd, uint32_t id, const char *name, struct monitor_mode *out, int max)
-{
-    for (int attempt = 0; attempt < 4; attempt++) {
-        struct drm_mode_get_connector c = { .connector_id = id };
-        if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) return -1;
-        char actual[64];
-        snprintf(actual, sizeof actual, "%s-%u", drm_connector_type_name(c.connector_type), c.connector_type_id);
-        if (strcmp(name, actual)) return -2;
-        if (c.connection != 1 || !c.count_modes) return 0;
-        uint32_t count = c.count_modes;
-        if (count > 4096) return -1;
-        struct drm_mode_modeinfo *modes = calloc(count, sizeof *modes);
-        if (!modes) return -1;
-        c.modes_ptr = (uintptr_t)modes;
-        c.count_props = c.count_encoders = 0;
-        int got = ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c);
-        if (got < 0 || c.connection != 1) { free(modes); return -1; }
-        if (c.count_modes > count) { free(modes); continue; }
-        struct drm_mode_modeinfo current = { 0 };
-        struct drm_mode_get_encoder enc = { .encoder_id = c.encoder_id };
-        if (c.encoder_id && ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) == 0 && enc.crtc_id) {
-            struct drm_mode_crtc crtc = { .crtc_id = enc.crtc_id };
-            if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && crtc.mode_valid) current = crtc.mode;
-        }
-        int n = 0;
-        for (uint32_t i = 0; i < c.count_modes; i++) {
-            const struct drm_mode_modeinfo *m = &modes[i];
-            if (!m->hdisplay || !m->vdisplay) continue;
-            int refresh = monitor_mode_millihz(m);
-            int j = 0;
-            while (j < n && (out[j].width != m->hdisplay || out[j].height != m->vdisplay ||
-                            out[j].refresh_mhz != refresh)) j++;
-            if (j == n) {
-                if (n == max) continue;
-                out[n++] = (struct monitor_mode){ .width = m->hdisplay, .height = m->vdisplay,
-                                                  .refresh_mhz = refresh };
-            }
-            out[j].preferred |= !!(m->type & DRM_MODE_TYPE_PREFERRED);
-            out[j].current |= current.hdisplay && monitor_mode_same(m, &current);
-        }
-        free(modes);
-        return n;
-    }
-    return -1;
-}
-
 const char *drm_read_resources(int fd, struct drm_mode_card_res *res,
                                uint32_t **connectors, uint32_t **crtcs, uint32_t cap)
 {
@@ -176,7 +130,46 @@ struct modes_arg { const char *name; struct monitor_mode *out; int max; };
 static int modes_of(int fd, uint32_t id, void *arg)
 {
     struct modes_arg *a = arg;
-    return connector_modes(fd, id, a->name, a->out, a->max);
+    for (int attempt = 0; attempt < 4; attempt++) {
+        struct drm_mode_get_connector c = { .connector_id = id };
+        if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) return -1;
+        char actual[64];
+        snprintf(actual, sizeof actual, "%s-%u", drm_connector_type_name(c.connector_type), c.connector_type_id);
+        if (strcmp(a->name, actual)) return -2;
+        if (c.connection != 1 || !c.count_modes) return 0;
+        uint32_t count = c.count_modes;
+        if (count > 4096) return -1;
+        struct drm_mode_modeinfo *modes = calloc(count, sizeof *modes);
+        if (!modes) return -1;
+        c.modes_ptr = (uintptr_t)modes;
+        c.count_props = c.count_encoders = 0;
+        int got = ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c);
+        if (got < 0 || c.connection != 1) { free(modes); return -1; }
+        if (c.count_modes > count) { free(modes); continue; }
+        struct drm_mode_modeinfo current = { 0 };
+        struct drm_mode_get_encoder enc = { .encoder_id = c.encoder_id };
+        if (c.encoder_id && ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) == 0 && enc.crtc_id) {
+            struct drm_mode_crtc crtc = { .crtc_id = enc.crtc_id };
+            if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && crtc.mode_valid) current = crtc.mode;
+        }
+        int n = 0;
+        for (uint32_t i = 0; i < c.count_modes; i++) {
+            const struct drm_mode_modeinfo *m = &modes[i];
+            if (!m->hdisplay || !m->vdisplay) continue;
+            int refresh = monitor_mode_millihz(m), j = 0;
+            while (j < n && (a->out[j].width != m->hdisplay || a->out[j].height != m->vdisplay ||
+                             a->out[j].refresh_mhz != refresh)) j++;
+            if (j == n) {
+                if (n == a->max) continue;
+                a->out[n++] = (struct monitor_mode){ .width = m->hdisplay, .height = m->vdisplay, .refresh_mhz = refresh };
+            }
+            a->out[j].preferred |= !!(m->type & DRM_MODE_TYPE_PREFERRED);
+            a->out[j].current |= current.hdisplay && monitor_mode_same(m, &current);
+        }
+        free(modes);
+        return n;
+    }
+    return -1;
 }
 
 int monitor_modes(const char *name, struct monitor_mode *out, int max)
@@ -219,9 +212,15 @@ int drm_object_property(int fd, uint32_t object, uint32_t type, const char *name
     return -1;
 }
 
-/* The name of enum property id's value (the kernel's own words). */
-static int property_enum_name(int fd, uint32_t id, uint64_t value, char *out, size_t size)
+int drm_panel_transform(int fd, uint32_t connector)
 {
+    /* drm_panel_orientation_enum_list (drm_connector.c), in the order of the
+     * transforms that turn each upright, as wlroots' backend/drm/drm.c. */
+    static const char *const names[] = { "Normal", "Left Side Up", "Upside Down", "Right Side Up" };
+    uint32_t id;
+    uint64_t value = 0;
+    if (drm_object_property(fd, connector, DRM_MODE_OBJECT_CONNECTOR, "panel orientation", &id, &value) < 0) return -1;
+    if (!id) return 0;
     struct drm_mode_get_property p = { .prop_id = id };
     if (DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_GETPROPERTY, &p) < 0 || !p.count_enum_blobs || p.count_enum_blobs > 64) return -1;
     struct drm_mode_property_enum enums[64];
@@ -232,25 +231,12 @@ static int property_enum_name(int fd, uint32_t id, uint64_t value, char *out, si
     if (DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_GETPROPERTY, &p) < 0 || p.count_enum_blobs > 64) return -1;
     for (uint32_t i = 0; i < p.count_enum_blobs; i++) {
         if (enums[i].value != value) continue;
-        snprintf(out, size, "%.*s", (int)sizeof enums[i].name, enums[i].name);
+        char name[sizeof enums[i].name + 1];
+        snprintf(name, sizeof name, "%.*s", (int)sizeof enums[i].name, enums[i].name);
+        for (int t = 0; t < 4; t++) if (!strcmp(name, names[t])) return t;
         return 0;
     }
     return -1;
-}
-
-int drm_panel_transform(int fd, uint32_t connector)
-{
-    /* drm_panel_orientation_enum_list (drm_connector.c), in the order of the
-     * transforms that turn each upright, as wlroots' backend/drm/drm.c. */
-    static const char *const names[] = { "Normal", "Left Side Up", "Upside Down", "Right Side Up" };
-    uint32_t id;
-    uint64_t value = 0;
-    char name[64];
-    if (drm_object_property(fd, connector, DRM_MODE_OBJECT_CONNECTOR, "panel orientation", &id, &value) < 0) return -1;
-    if (!id) return 0;
-    if (property_enum_name(fd, id, value, name, sizeof name) < 0) return -1;
-    for (int t = 0; t < 4; t++) if (!strcmp(name, names[t])) return t;
-    return 0;
 }
 
 static int panel_of(int fd, uint32_t id, void *arg)

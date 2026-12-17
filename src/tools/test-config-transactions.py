@@ -92,20 +92,57 @@ class PinnedFiles(unittest.TestCase):
     def test_bounded_record_does_not_hide_missing_or_malformed(self):
         policy = config.RecordPolicy(16, frozenset({os.geteuid()}), forbidden_mode=0o077)
         path = self.root / "record"
-        read = lambda: config.read_json_at(self.dirfd, path.name, policy=policy)
+        def read(**kw):
+            return config.read_json_record(path.name, dir_fd=self.dirfd, policy=policy, **kw)
+
         with self.assertRaises(FileNotFoundError):
             read()
+        self.assertEqual(read(default="missing"), "missing")
         path.write_bytes(b'{"ok": true}')
         path.chmod(0o600)
         self.assertEqual(read(), {"ok": True})
         for data in (b"\xff", b"{", b" " * 17):
             path.write_bytes(data)
             with self.subTest(data=data), self.assertRaises(ValueError):
-                read()
+                read(default="missing")
+        path.write_bytes(b'{"a": 1, "a": 2}')
+        self.assertEqual(read(object_pairs_hook=tuple), (("a", 1), ("a", 2)))
+        path.chmod(0o622)
+        with self.assertRaises(OSError):
+            read(default="missing")
         path.unlink()
         os.mkfifo(path)
         with self.assertRaises(OSError):
-            read()
+            read(default="missing")
+
+    def test_record_write_refuses_replaced_leaf_after_staging(self):
+        path = self.root / "record"
+        path.write_text('{"old": true}')
+        path.chmod(0o600)
+        before = path.stat()
+        replacement = self.root / "replacement"
+        replacement.write_text('{"replacement": true}')
+        fsync = os.fsync
+
+        def swap(fd):
+            fsync(fd)
+            os.replace(replacement, path)
+
+        with mock.patch.object(os, "fsync", side_effect=swap), self.assertRaises(config.ConflictError):
+            config.write_json_record(path.name, {"lost": False}, dir_fd=self.dirfd, locked=False, expected=before)
+        with self.assertRaises(config.ConflictError):
+            config.read_json_record(path.name, dir_fd=self.dirfd, expected=before)
+        self.assertEqual(config.read_json_record(path.name, dir_fd=self.dirfd), {"replacement": True})
+        self.assertFalse(list(self.root.glob(".record.tmp.*")))
+
+    def test_zero_write_keeps_original_and_reports_eio(self):
+        path = self.root / "record"
+        path.write_text("old")
+        with mock.patch.object(os, "write", side_effect=[InterruptedError(), 1, 0]), self.assertRaises(OSError) as err:
+            config.atomic_write_bytes_at(self.dirfd, path.name, b"replacement")
+        self.assertEqual((err.exception.errno, err.exception.filename), (errno.EIO, path.name))
+        self.assertEqual(path.read_text(), "old")
+        self.assertFalse(list(self.root.glob(".record.tmp.*")))
 
     def test_staged_name_replacement_cannot_validate_a_different_inode(self):
         path = self.root / "config"

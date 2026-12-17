@@ -1,71 +1,13 @@
 #!/usr/bin/env python3
-"""locachy-repos: LOCachy's pacman repositories and their mirror lists.
+"""locachy-repos: LOCachy's stacked pacman repositories, mirror ranking, and keyring repair.
 
-The repositories are stacked by what each includes, the most optimised
-first: CachyOS's optimised builds for this CPU and each level below it
-(znver4 on AMD Zen 4/5, x86-64-v4, x86-64-v3), then ALHP's (x86-64-v4, -v3,
--v2), then [cachyos] (CachyOS's kernel and pacman), then Arch's. Of a
-package, the newest version is taken; of the same version, the highest
-layer's build. pacman alone would take the first repository's, however old
-(a layer that has not rebuilt a release yet), so LOCachy reads the
-repositories only as locachy_stack resolves them: the update, a fresh root,
-the check below. Which sections are
-used is rc.conf's: core (repo_core), extra (repo_extra), multilib
-(repo_multilib), each on unless "0", in every layer that has it. No section
-is held on by name: turning one off is refused while a declared package
-(with what it needs) would have no repository then, as the repositories are
-at that moment (upstream may move packages between sections); its packages
-are to be dealt with first.
-
-  locachy-repos config [--level L] [--cpu C] [--mirrors DIR] [--rc FILE]
-      the pacman.conf, on standard output
-  locachy-repos apply [--set SECTION=on|off]...
-      /etc/pacman.conf again from rc.conf (with the sections set, which
-      rc.conf then keeps), when every declared package is still in the
-      repositories it lists; the next update moves packages
-  locachy-repos rank [--country CC] [--dir DIR] [--cachyos-levels v3,v4]
-      the mirror lists ranked from here: Arch's with reflector, CachyOS's
-      and ALHP's with rate-mirrors (one list for CachyOS, its v3/v4 copies
-      made from it). CachyOS's: every https mirror its mirror API lists at
-      most 10000 s behind is timed. A list is replaced only when its ranking gave
-      mirrors, and a list an earlier ranking wrote only by one with at least
-      half as many. Like all that goes out, it runs in
-      locachy-net, through the network layers that are on. The country is
-      where geoip.kde.org places this machine; while Tor or Clash's TUN is
-      on that would be their exit's, so the last ranking's country is kept.
-      ALHP's and CachyOS's lists: the mirrors at least half as fast as the
-      fastest come first, the newest data first (ALHP: the Last-Modified of
-      the database it timed; CachyOS: the API's sync delay); the others
-      follow by speed. --due: only when the last ranking
-      that gave every list mirrors is older than rc.conf's repos_rank_days
-      (1 when unset; 0: only by hand)
-  locachy-repos rank-timer                         (rc.conf service_repos_rank)
-      the periodic ranking: sleeps until the next ranking is due, then
-      submits the fixed system job repos-rank-due (rank --due); after a
-      failure, again an hour later. It also wakes when rc.conf or the
-      ranking record changes (a new repos_rank_days, a ranking by hand) and
-      reckons again from them; at the latest once a day
-  locachy-repos keyring [--config FILE] [--dir DIR] [--keyrings DIR]
-                        [--dbpath DIR] [--check-db DIR] [--no-wkd] [--no-refresh]
-      rebuild the pacman keyring from installed keyring packages, upgrade or
-      repair outdated or damaged *-keyring packages with strict PGP
-      verification, optionally run WKD sync, and verify every configured
-      repository before recording the repair in .locachy-keyring
-  locachy-repos status
-      the stack and the lists' ages, for settings: lines KEY TAB VALUE;
-      next: the next automatic ranking (local time, "now", or "off");
-      keyring: the last verified keyring refresh (local time, or empty)
-  locachy-repos cachyos-levels --level L --cpu C   (for make-root.sh)
-      the CachyOS mirror lists the stack uses: v3, v4
-  locachy-repos alhp-mirrors                       (for make-root.sh)
-      ALHP's mirror list as upstream publishes it (alhp_upstream), before
-      any ranking
-  locachy-repos fix-modes                          (for make.sh)
-      its files (pacman.conf, the mirror lists, rc.conf) 0644 again where an
-      earlier version left them root's alone; apply, rank and keyring do it too
-
-What it writes is 0644 whatever its caller's umask: pacman as the build user
-(makepkg) reads pacman.conf and the mirror lists it includes.
+Commands:
+  config [--level L] [--cpu C] [--mirrors DIR] [--rc FILE]  print generated pacman.conf
+  apply [--set SECTION=on|off]...                           write /etc/pacman.conf if leaves stay resolvable
+  rank [--country CC] [--dir DIR] [--cachyos-levels v3,v4] [--due]
+  rank-timer                                                periodic ranking daemon (service_repos_rank)
+  keyring [--config FILE] [--dir DIR] [--keyrings DIR] [--dbpath DIR] [--check-db DIR] [--no-wkd] [--no-refresh]
+  status | cachyos-levels --level L --cpu C | alhp-mirrors | fix-modes
 """
 import argparse
 import contextlib
@@ -278,15 +220,7 @@ def servers(text):
 
 
 def install_list(path, text, what):
-    """text replaces the list at path when it has mirrors (the old one is
-    kept as PATH.locachy-old). Returns True when text replaced the list; "kept"
-    when this ranking gave fewer than half the mirrors of the list an earlier
-    ranking wrote, so that list stays (it has mirrors, but this ranking is not a
-    fresh one: ranked_time does not count it); False when there were no mirrors.
-    A list an earlier ranking wrote stays when this ranking gave fewer than
-    half as many mirrors: one test round in which most mirrors timed out
-    once cut CachyOS's list from 16 mirrors to 1. A list from a package (no
-    header of ours) is replaced by any ranking that gave mirrors."""
+    """Replace mirrorlist at path if ranked mirrors are valid and >= half prior count; backup to .locachy-old."""
     count = len(servers(text))
     if not count:
         print(f"locachy-repos: {what}: no mirror ranked; {path} left as it is", file=sys.stderr)
@@ -323,12 +257,7 @@ CACHYOS_MAX_DELAY = 10000  # seconds behind the main mirror at most (cachyos-rat
 
 
 def cachyos_candidates():
-    """{mirror base URL: sync delay in seconds} of the https mirrors CachyOS's
-    API lists with a sync delay of at most CACHYOS_MAX_DELAY: the filter
-    rate-mirrors' cachyos mode applies to the API. A mirror that lags within
-    it (out of date, "partial": catching up after a push) stays; its delay only
-    ranks it lower in the window. Mirrors whose checks all fail have no delay
-    and are left out. Empty when no API source answered."""
+    """{mirror base URL: sync delay seconds} of https CachyOS mirrors within CACHYOS_MAX_DELAY."""
     for source in CACHYOS_API:
         try:
             cmd = locachy_network.https_argv(source, max_time=30, max_bytes=2 * 1024 * 1024,
@@ -402,14 +331,7 @@ def data_time(mirror):
 
 
 def window_order(lines, speeds, freshness):
-    """Server lines in the user's order, each after a comment with what
-    decided it. The mirrors at least ALHP_WINDOW of the fastest one's speed
-    come first, the newest data first (the same or unknown: the faster one);
-    the rest follow by speed, the fastest first. Only the order changes: every line
-    stays. freshness(mirror) is (key, note), a larger key newer data, None
-    unknown; it is asked for the mirrors in the window only. Without measured
-    speeds (rate-mirrors no longer printing them so) the order stays as
-    rate-mirrors gave it."""
+    """Order Server lines: mirrors >= ALHP_WINDOW of fastest by freshness then speed; rest by speed."""
     if not speeds:
         return lines
     mirror_of = {line: next((m for m in speeds if line.split("=", 1)[1].strip().startswith(m)), None)
@@ -606,13 +528,7 @@ def next_rank_time(days, ranked_at, failed_at, now):
 
 
 def rank_timer_step(jobs, d, failed_at, clock=time.time):
-    """One wake of the timer: (failed_at, when to wake next). rc.conf and the
-    record (d/.locachy-ranked, which a ranking by hand writes too) are read
-    each time; the timer wakes when either changes (change_watch), so a new
-    repos_rank_days or a ranking from settings counts at once. When it is
-    due, the fixed job repos-rank-due (rank --due: the same judgment, made
-    again in the job) is submitted and waited for; its output stays in the
-    job's log."""
+    """Run one timer wake: submit repos-rank-due if due, return (failed_at, next_wake)."""
     now = clock()
     days = rank_interval(read_conf(RC_CONF))
     due = next_rank_time(days, ranked_time(d), failed_at, now)
@@ -634,11 +550,7 @@ def rank_timer_step(jobs, d, failed_at, clock=time.time):
     return failed_at, now + RECHECK if due is None else min(due, now + RECHECK)
 
 
-IN_CLOSE_WRITE, IN_MOVED_TO, IN_DELETE = 0x8, 0x80, 0x200  # <sys/inotify.h>
-
-
-def change_watch(folders):
-    return lsys.inotify_open(folders, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE)
+RANK_WATCH_MASK = 0x8 | 0x80 | 0x200  # IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE
 
 
 def sleep_until(when, watch=None):
@@ -666,122 +578,83 @@ def next_text(d, rc, now=None):
     return "off" if due is None else "now" if due <= now else time.strftime("%Y-%m-%d %H:%M", time.localtime(due))
 
 
-def _upgrade_keyrings(sync_merged_dir, conf_path, kr_pkgs, damaged, dbpath, stack):
-    """Upgrade outdated or reinstall damaged *-keyring packages from sync_merged_dir.
-    Uses a private mount namespace (with_local) so host /var/lib/pacman/sync is never
-    overwritten. Returns the sorted list of packages upgraded/repaired."""
-    if not kr_pkgs:
-        return []
-    import locachy_transaction as tx
-    newest = locachy_stack.sync_versions(conf_path, sync_merged_dir, filter_names=kr_pkgs, compare=stack.vercmp)
-    installed = stack.local_db_records(os.path.join(dbpath, "local"))
-    to_install = [
-        pkg for pkg in kr_pkgs
-        if pkg in newest and (
-            pkg in damaged or (pkg in installed and stack.vercmp(newest[pkg], installed[pkg]["version"]) > 0)
-        )
-    ]
-    if not to_install:
-        return []
-    print("locachy-repos: updating keyring packages: " + " ".join(to_install), flush=True)
-    real_local = os.path.join(os.path.realpath(dbpath), "local")
-    private_local = os.path.join(sync_merged_dir, "local")
-    os.makedirs(private_local, mode=0o755, exist_ok=True)
-    # Only pass --needed when nothing is damaged; damaged packages must reinstall
-    # even at the same version to restore missing or corrupted files in keyrings/.
-    extra = [] if any(pkg in damaged for pkg in to_install) else ["--needed"]
-    pacman_cmd = ["pacman", "--config", conf_path, "--assume-installed", "initramfs",
-                  "-S", "--noconfirm", *extra, *to_install]
-    with tx.real_database_lock(dbpath):
-        res = subprocess.run(in_net(tx.with_local(pacman_cmd, real_local, private_local)),
-                             stdin=subprocess.DEVNULL)
-    if res.returncode != 0:
-        raise RuntimeError(f"pacman failed while updating keyring packages ({' '.join(to_install)})")
-    return sorted(to_install)
-
-
-def _bootstrap_keyring_upgrade(config_path, kr_pkgs, damaged, dbpath, gpgdir, work_dir, stack):
-    """When a full refresh fails (e.g. repo B rotated keys distributed via repo A's
-    *-keyring package), refresh each repository section individually with full PGP
-    verification, merge the verified subset, and upgrade keyring packages from it.
-    Each section is copied whole, its header line and every directive (SigLevel
-    too) untouched; what precedes the first section is none."""
-    with open(config_path, encoding="utf-8", errors="replace") as f:
-        conf_text = f.read()
-    names = [name for name, _ in locachy_stack.pacman_conf_sections(conf_text) if name is not None]
-    if "options" not in names or not (repos := [name for name in names if name != "options"]):
-        return []
-    partial_sync = os.path.join(work_dir, "partial-raw", "sync")
-    partial_merged = os.path.join(work_dir, "partial-merged")
-    os.makedirs(partial_sync, mode=0o755, exist_ok=True)
-    verified = []
-    for idx, repo_name in enumerate(repos):
-        single_conf = os.path.join(work_dir, f"single-{idx}.conf")
-        locachy_config.write_dropin(single_conf, locachy_stack.rewrite_pacman_conf_sections(
-            conf_text, drop={None, *repos} - {repo_name}))
-        one_raw = os.path.join(work_dir, f"single-{idx}", "raw")
-        try:
-            stack.fetch_merged(single_conf, os.path.join(work_dir, f"single-{idx}", "merged"), raw_dir=one_raw,
-                               gpgdir=gpgdir, net=in_net, timeout=300, disable_sandbox_filesystem=True,
-                               repos=[repo_name])
-        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-            print(f"locachy-repos: keyring bootstrap: {repo_name} failed verification ({e})",
-                  file=sys.stderr, flush=True)
-            continue
-        db_src = os.path.join(one_raw, "sync", repo_name + ".db")
-        if os.path.isfile(db_src):
-            stack.place_db_with_sig(db_src, os.path.join(partial_sync, repo_name + ".db"))
-            verified.append(repo_name)
-    if not verified:
-        return []
-    subset_conf = os.path.join(work_dir, "subset.conf")
-    locachy_config.write_dropin(subset_conf, locachy_stack.rewrite_pacman_conf_sections(
-        conf_text, drop={None, *repos} - set(verified)))
-    os.makedirs(os.path.join(partial_merged, "local"), mode=0o755, exist_ok=True)
-    stack.merge(partial_sync, os.path.join(partial_merged, "sync"), verified)
-    return _upgrade_keyrings(partial_merged, subset_conf, kr_pkgs, damaged, dbpath, stack)
-
-
 def cmd_keyring(args):
     """Keyring-package-driven repair and verification without ever weakening SigLevel."""
     import locachy_install_keys as install_keys
     import locachy_stack as stack
+    import locachy_transaction as tx
 
     gpgdir = "\n".join(locachy_stack.pacman_conf_values(args.config, "GPGDir", check=False)) or "/etc/pacman.d/gnupg"
-    # Step 2: restore ALHP keyring files if referenced by pacman.conf and missing.
     conf_text = lsys.read_text_or(args.config)
     if "alhp-mirrorlist" in conf_text and (
         not os.path.isfile(os.path.join(args.keyrings, "alhp.gpg")) or
         not os.path.isfile(os.path.join(args.keyrings, "alhp-trusted"))
     ):
-        print(f"locachy-repos: ALHP keyring files missing in {args.keyrings}; fetching verified ALHP keyring",
-              flush=True)
+        print(f"locachy-repos: ALHP keyring files missing in {args.keyrings}; fetching verified ALHP keyring", flush=True)
         install_keys.ensure_alhp_keyring(args.keyrings, net=in_net)
 
-    # Step 3: rebuild gpgdir from installed keyrings on disk.
-    populated = stack.rebuild_gpgdir(gpgdir, args.keyrings, net=in_net,
-                                     refresh=not args.no_refresh, lock_db=args.dbpath)
+    populated = stack.rebuild_gpgdir(gpgdir, args.keyrings, net=in_net, refresh=not args.no_refresh, lock_db=args.dbpath)
     print("locachy-repos: populated keyrings: " + (" ".join(populated) if populated else "(none)"), flush=True)
 
-    # Step 4: refresh databases cleanly and upgrade/repair installed *-keyring packages.
     kr_pkgs = stack.keyring_packages(args.dbpath, args.keyrings)
     damaged = set(stack.damaged_keyring_packages(kr_pkgs, args.dbpath, args.keyrings))
     upgraded_pkgs = []
     with tempfile.TemporaryDirectory(prefix="locachy-keyring-") as work:
-        work_raw = os.path.join(work, "raw")
-        work_merged = os.path.join(work, "merged")
+        work_raw, work_merged = os.path.join(work, "raw"), os.path.join(work, "merged")
+        upgrade_dir, upgrade_conf = work_merged, args.config
         try:
             stack.fetch_merged(args.config, work_merged, raw_dir=work_raw, gpgdir=gpgdir,
                                net=in_net, timeout=300, disable_sandbox_filesystem=True)
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             print(f"locachy-repos: initial full repository refresh failed: {e}", file=sys.stderr, flush=True)
+            upgrade_dir = None
             if kr_pkgs:
-                print("locachy-repos: checking repositories individually for keyring package updates",
-                      file=sys.stderr, flush=True)
-                upgraded_pkgs = _bootstrap_keyring_upgrade(
-                    args.config, kr_pkgs, damaged, args.dbpath, gpgdir, work, stack)
-        else:
-            upgraded_pkgs = _upgrade_keyrings(work_merged, args.config, kr_pkgs, damaged, args.dbpath, stack)
+                print("locachy-repos: checking repositories individually for keyring package updates", file=sys.stderr, flush=True)
+                names = [name for name, _ in locachy_stack.pacman_conf_sections(conf_text) if name is not None]
+                repos = [name for name in names if name != "options"] if "options" in names else []
+                partial_sync, partial_merged = os.path.join(work, "partial-raw", "sync"), os.path.join(work, "partial-merged")
+                os.makedirs(partial_sync, mode=0o755, exist_ok=True)
+                verified = []
+                for idx, repo_name in enumerate(repos):
+                    single_conf = os.path.join(work, f"single-{idx}.conf")
+                    locachy_config.write_dropin(single_conf, locachy_stack.rewrite_pacman_conf_sections(
+                        conf_text, drop={None, *repos} - {repo_name}))
+                    one_raw = os.path.join(work, f"single-{idx}", "raw")
+                    try:
+                        stack.fetch_merged(single_conf, os.path.join(work, f"single-{idx}", "merged"), raw_dir=one_raw,
+                                           gpgdir=gpgdir, net=in_net, timeout=300, disable_sandbox_filesystem=True, repos=[repo_name])
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+                        print(f"locachy-repos: keyring bootstrap: {repo_name} failed verification ({err})", file=sys.stderr, flush=True)
+                        continue
+                    db_src = os.path.join(one_raw, "sync", repo_name + ".db")
+                    if os.path.isfile(db_src):
+                        stack.place_db_with_sig(db_src, os.path.join(partial_sync, repo_name + ".db"))
+                        verified.append(repo_name)
+                if verified:
+                    upgrade_conf = os.path.join(work, "subset.conf")
+                    locachy_config.write_dropin(upgrade_conf, locachy_stack.rewrite_pacman_conf_sections(
+                        conf_text, drop={None, *repos} - set(verified)))
+                    os.makedirs(os.path.join(partial_merged, "local"), mode=0o755, exist_ok=True)
+                    stack.merge(partial_sync, os.path.join(partial_merged, "sync"), verified)
+                    upgrade_dir = partial_merged
+        if upgrade_dir and kr_pkgs:
+            newest = locachy_stack.sync_versions(upgrade_conf, upgrade_dir, filter_names=kr_pkgs, compare=stack.vercmp)
+            installed = stack.local_db_records(os.path.join(args.dbpath, "local"))
+            to_install = [pkg for pkg in kr_pkgs if pkg in newest and (
+                pkg in damaged or (pkg in installed and stack.vercmp(newest[pkg], installed[pkg]["version"]) > 0))]
+            if to_install:
+                print("locachy-repos: updating keyring packages: " + " ".join(to_install), flush=True)
+                real_local = os.path.join(os.path.realpath(args.dbpath), "local")
+                private_local = os.path.join(upgrade_dir, "local")
+                os.makedirs(private_local, mode=0o755, exist_ok=True)
+                extra = [] if any(pkg in damaged for pkg in to_install) else ["--needed"]
+                pacman_cmd = ["pacman", "--config", upgrade_conf, "--assume-installed", "initramfs",
+                              "-S", "--noconfirm", *extra, *to_install]
+                with tx.real_database_lock(args.dbpath):
+                    res = subprocess.run(in_net(tx.with_local(pacman_cmd, real_local, private_local)), stdin=subprocess.DEVNULL)
+                if res.returncode != 0:
+                    raise RuntimeError(f"pacman failed while updating keyring packages ({' '.join(to_install)})")
+                upgraded_pkgs = sorted(to_install)
 
     # Step 5: optionally run installed keyring WKD sync tools (a failure is reported, not fatal:
     # it may be one key's miss). stdin empty, as no person answers them here.
@@ -901,7 +774,7 @@ def main():
             return 0
         if args.command == "rank-timer":
             jobs, failed_at = jobs_helper(), None
-            watch = change_watch([os.path.dirname(RC_CONF), MIRRORS])
+            watch = lsys.inotify_open([os.path.dirname(RC_CONF), MIRRORS], RANK_WATCH_MASK)
             while True:
                 failed_at, wake = rank_timer_step(jobs, MIRRORS, failed_at)
                 sleep_until(wake, watch)

@@ -59,6 +59,8 @@ static char modules_json[1024]; /* the source's link/modules.json (main) */
 static char aur_providers_path[1200];
 #define AUR_PROVIDERS_FILE aur_providers_path
 #include "base.h"
+#include "periph.h"
+static int fixture_periph_status(const char *, const char *, struct periph_status *);
 static int fixture_save_transaction(const char *path, conf_transform transform, void *arg);
 static int fixture_conf_kv_set(const char *path, const char *key, const char *value);
 static int fixture_rc_fields(struct conf_field *fields, size_t count);
@@ -73,7 +75,9 @@ static int fixture_control_fd(void);
 static int fixture_control_send_fields(int sock, const char *const *fields);
 #define control_fd fixture_control_fd
 #define control_send_fields fixture_control_send_fields
+#define base_periph_status fixture_periph_status
 #include "../progs/settings.c"
+#undef base_periph_status
 #undef control_send_fields
 #undef control_fd
 #undef base_tablet_state
@@ -283,6 +287,7 @@ static const char *fake_storage_status; /* locachy-storage status --json (NULL: 
 static const char *fake_winmaint_status; /* locachy-winmaint status --json (NULL: unavailable) */
 static const char *fake_model_status; /* locachy-battery-model status --json (NULL: unavailable) */
 static int duress_clears, duress_term_calls;
+static char periph_commands[64];
 
 static void command_output(char *const argv[], char *buf, size_t size)
 {
@@ -336,6 +341,20 @@ static int run_command_status(char *const argv[], char *out, size_t size, int ti
     (void)timeout_ms;
     if (out && size) out[0] = '\0';
     if (!argv || !argv[0]) return -1;
+    if (!strcmp(argv[0], "/usr/local/bin/locachy-periph")) {
+        assert(argv[1] && !argv[2] && timeout_ms > 0);
+        size_t used = strlen(periph_commands);
+        int n = snprintf(periph_commands + used, sizeof periph_commands - used, "%s;", argv[1]);
+        assert(n > 0 && (size_t)n < sizeof periph_commands - used);
+        if (!strcmp(argv[1], "status")) snprintf(out, size, "idle\n");
+        else if (!strcmp(argv[1], "list")) snprintf(out, size, "hid\thid-0\tGamepad\n");
+        else if (strcmp(argv[1], "sessions")) {
+            assert(!strcmp(argv[1], "stop-all"));
+            snprintf(out, size, "Permission denied\n");
+            return 1;
+        }
+        return 0;
+    }
     if (!strcmp(argv[0], LOCACHY_BATTERY_MODEL)) {
         assert(argv[1] && !strcmp(argv[1], "status") && argv[2] && !strcmp(argv[2], "--json") && !argv[3]);
         assert(fake_model_status);
@@ -1347,7 +1366,7 @@ static void test_circular(void)
     /* Circular-only width/dwell rows are hidden unless circular mode is active. */
     int page_before = settings_page;
     settings_page = 1;
-    in_page = 1;
+    settings_focus = SETTINGS_ROW;
     entries_dirty = 1;
     draw();
     assert(category == CAT_INPUT && canvas_has("Mouse & Touchpad") && canvas_has("Touchpad Scrolling") &&
@@ -1358,7 +1377,7 @@ static void test_circular(void)
     draw();
     assert(canvas_has("< circular (outer ring) >") && canvas_has("Circular scroll range") &&
            canvas_has("Circular scroll dwell"));
-    in_page = 0;
+    settings_focus = SETTINGS_CATEGORY;
     settings_page = page_before;
     tp_scroll = LABWC_TP_SCROLL_AUTO;
     /* Middle-button scrolling cycles auto -> on -> off -> auto and renders <device> only. */
@@ -1440,13 +1459,13 @@ static void test_pointing_stick(void)
     input_device("event5", "SynPS/2 Synaptics TouchPad", "5", "0011", "0002", "0007");
     mkp("sys/class/input/event5/device/device");
     file_text("sys/class/input/event5/device/device/sensitivity", "128\n"); /* not a stick: passed over */
-    assert(!detect_pointing_stick() && ntp_dirs == 0);
+    assert(!scan_pointing_devices(1) && ntp_dirs == 0);
     mkp("sys/class/input/event6/device/device");
     file_text("sys/class/input/event6/device/device/sensitivity", "128\n");
     file_text("sys/class/input/event6/device/device/speed", "97\n");
-    assert(!detect_pointing_stick()); /* press_to_select missing: no rows */
+    assert(!scan_pointing_devices(1)); /* press_to_select missing: no rows */
     file_text("sys/class/input/event6/device/device/press_to_select", "0\n");
-    assert(detect_pointing_stick() && ntp_dirs == 1 && strstr(tp_dirs[0], "event6"));
+    assert(scan_pointing_devices(1) && ntp_dirs == 1 && strstr(tp_dirs[0], "event6"));
     tp_present = 1;
     tp_sens = 230;
     tp_speed = 190;
@@ -1623,10 +1642,10 @@ static void test_touchpad_clicks(void)
     assert(strstr(hint, "No standard touchpad detected; HID mouse-emulated touchpads handle tapping in hardware."));
     int page_before = settings_page;
     settings_page = 1;
-    in_page = 1;
+    settings_focus = SETTINGS_ROW;
     draw();
     assert(category == CAT_INPUT && canvas_has("Touchpad Clicks") && canvas_has("< pointing only >"));
-    in_page = 0;
+    settings_focus = SETTINGS_CATEGORY;
     settings_page = page_before;
     clicks = CLICKS_TAP;
     tp_scroll = LABWC_TP_SCROLL_AUTO;
@@ -1779,10 +1798,10 @@ static void test_ime_keys(void)
     assert(!strcmp(rc_log, "key_ime_cn=Hiragana_Katakana;key_ime_raw=Muhenkan;") && bar_hups == 2);
 
     selected = fixture_row(SR_IMEK, 1);
-    in_page = 1;
+    settings_focus = SETTINGS_ROW;
     draw();
     assert(category == CAT_INPUT && canvas_has("Chinese input key") && canvas_has("Hiragana_Katakana") && canvas_has("Punctuation width key"));
-    in_page = 0;
+    settings_focus = SETTINGS_CATEGORY;
     settings_page = page_before;
     snprintf(ime_keys[1], sizeof ime_keys[1], "Henkan_Mode");
     key_at = -1;
@@ -1884,7 +1903,7 @@ static void test_keyboards(void)
     int page_before = settings_page, hups_before = hups, bar_before = bar_hups;
     settings_page = 1;
     selected = fixture_row(SR_KB, 1);
-    in_page = 1;
+    settings_focus = SETTINGS_ROW;
     draw();
     assert(nkeyboards_seen == 2 && category == CAT_INPUT);
     assert(canvas_has("AT Translated Set 2 keyboard") && canvas_has("jp106, the system's"));
@@ -1907,7 +1926,7 @@ static void test_keyboards(void)
     assert(canvas_has("us, its own: no key table, types as the system's"));
     test_cols = 100;
     fake_keyboards[1].missing = 0;
-    in_page = 0;
+    settings_focus = SETTINGS_CATEGORY;
     settings_page = page_before;
     puts("PASS keyboards: a row each with the keymap it types in (the system's, its own, its own without a "
          "table); chosen or the system's again; process 1 and the bar told");
@@ -2330,7 +2349,7 @@ static void test_power_and_hwinfo(void)
     file_text("sys/class/dmi/id/bios_version", "V1.02L13\n");
     file_text("sys/class/dmi/id/ec_firmware_release", "1.02\n");
 
-    about_summary_loaded = 0;
+    about_os_ver[0] = '\0';
     show_category(CAT_SYSTEM, 1);
     draw();
     assert(canvas_has("Panasonic Corporation CF-FV1RDAVS") && canvas_has("Hardware & system information"));
@@ -2339,52 +2358,48 @@ static void test_power_and_hwinfo(void)
     copy_system_summary_action();
     assert(strstr(clip_buf, "CF-FV1RDAVS") && strstr(clip_buf, "i7-1185G7"));
 
-    /* Live categories (CPU, Memory, Sensors, Summary) stay uncached; static categories cache. */
-    assert(!hw_static_category(HWCAT_SUMMARY) && !hw_static_category(HWCAT_CPU) &&
-           !hw_static_category(HWCAT_MEMORY) && !hw_static_category(HWCAT_SENSORS));
-    assert(hw_live_category(HWCAT_CPU) && hw_live_category(HWCAT_MEMORY) && hw_live_category(HWCAT_SENSORS));
-    assert(hw_static_category(HWCAT_STORAGE) && hw_static_category(HWCAT_GRAPHICS) && hw_static_category(HWCAT_PCI));
-
-    /* Step through all 10 categories in hwinfo_page and verify parsed values */
+    /* Draw the collected rows using the hardware page renderer. */
+    hw_ui = hw_template;
+    hw_ui.sidebar_width = 22;
     hw_forget_readings();
     hw_populate_category(HWCAT_CPU);
-    assert(!hw_cache[HWCAT_CPU].valid);
-    hw_cat = HWCAT_CPU;
-    hwinfo_draw();
+    hw_ui.sidebar_sel = HWCAT_CPU;
+    ui_app_draw(&hw_ui);
+    assert(hw_ui.timeout_ms == 1000);
     assert(canvas_has("x86-64-v4") && canvas_has("48K") && canvas_has("intel_pstate"));
 
     hw_populate_category(HWCAT_MEMORY);
-    assert(!hw_cache[HWCAT_MEMORY].valid);
-    hw_cat = HWCAT_MEMORY;
-    hwinfo_draw();
+    hw_ui.sidebar_sel = HWCAT_MEMORY;
+    ui_app_draw(&hw_ui);
     assert(canvas_has("16 GiB LPDDR4 @ 4267") && canvas_has("Samsung K4U6E3S4AA-MGCL") && canvas_has("Empty"));
 
     hw_populate_category(HWCAT_STORAGE);
-    hw_cat = HWCAT_STORAGE;
-    hwinfo_draw();
+    hw_ui.sidebar_sel = HWCAT_STORAGE;
+    ui_app_draw(&hw_ui);
+    assert(hw_ui.timeout_ms == 5000);
     assert(canvas_has("SAMSUNG MZVL2512HCJQ") && canvas_has("97% remaining (3% endurance used") &&
            canvas_has("1850 hours"));
 
     hw_populate_category(HWCAT_GRAPHICS);
-    hw_cat = HWCAT_GRAPHICS;
-    hwinfo_draw();
+    hw_ui.sidebar_sel = HWCAT_GRAPHICS;
+    ui_app_draw(&hw_ui);
     assert(canvas_has("Iris Xe Graphics") && canvas_has("MEI (0xA096)") &&
            canvas_has("VVX14P048M00") && canvas_has("30 x 20 cm"));
 
     hw_populate_category(HWCAT_SENSORS);
-    hw_cat = HWCAT_SENSORS;
+    hw_ui.sidebar_sel = HWCAT_SENSORS;
     hw_update_sensor_spark();
-    hwinfo_draw();
+    ui_app_draw(&hw_ui);
     assert(canvas_has("Package id 0") && canvas_has("47.5") && canvas_has("2650 RPM"));
 
     hw_populate_category(HWCAT_PCI);
-    hw_cat = HWCAT_PCI;
-    hwinfo_draw();
+    hw_ui.sidebar_sel = HWCAT_PCI;
+    ui_app_draw(&hw_ui);
     assert(canvas_has("00:02.0") && canvas_has("16.0 GT/s x4"));
 
     hw_populate_category(HWCAT_USB);
-    hw_cat = HWCAT_USB;
-    hwinfo_draw();
+    hw_ui.sidebar_sel = HWCAT_USB;
+    ui_app_draw(&hw_ui);
     assert(canvas_has("04f2:b6d9") && canvas_has("Chicony") && canvas_has("Integrated IR Camera"));
 
     /* Full interactive loop navigation & copy */
@@ -2397,6 +2412,9 @@ static void test_power_and_hwinfo(void)
     keys[nkeys++] = 'q';    /* exit */
     hwinfo_page();
     assert(keypos == nkeys && strstr(clip_buf, "Samsung K4U6E3S4AA-MGCL"));
+
+    hw_ui = hw_template;
+    hw_ui.sidebar_width = 22;
 
     /* GPU discovery must not be capped at 96 PCI entries. */
     for (int d = 0; d < 105; d++) {
@@ -2416,15 +2434,14 @@ static void test_power_and_hwinfo(void)
     file_text("sys/bus/pci/devices/0000:ff:00.0/device", "0x9a49\n");
     hw_forget_readings();
     hw_populate_category(HWCAT_GRAPHICS);
-    assert(nhw_gpus == 2);
-    hw_cat = HWCAT_GRAPHICS;
-    hwinfo_draw();
+    hw_ui.sidebar_sel = HWCAT_GRAPHICS;
+    ui_app_draw(&hw_ui);
     assert(canvas_has("0000:00:02.0") && canvas_has("0000:ff:00.0"));
 
     power_now_override = 0;
     test_cols = 100;
     test_rows = 35;
-    in_page = 0;
+    settings_focus = SETTINGS_CATEGORY;
     settings_page = page_before;
     puts("PASS Hardware Information browser: CPU ISA/caches, SMBIOS Type 16/17 DIMMs, NVMe SMART, EDID panel, "
          "hwmon live sensors, PCIe link speed and USB hwdata");
@@ -2447,16 +2464,16 @@ static void test_adaptive_charging(void)
     jobs_double_last[0] = '\0';
     jobs_double_ended = 0;
     assert(setting_dispatch(K_RIGHT) && !rc_log[0] && hups == hup_before && jobs_double_count == jobs_before);
-    assert(setting_dispatch('\n') && editing && setting_dispatch(K_RIGHT));
+    assert(setting_dispatch('\n') && settings_focus == SETTINGS_EDIT && setting_dispatch(K_RIGHT));
     assert(rc_bat_adaptive && !strcmp(rc_log, "battery_charge_adaptive=1;") && hups == hup_before + 1);
     assert(bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-fetch") &&
            strstr(notice, "downloading model in background"));
     item_text(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(strstr(line, "Downloading model..."));
-    assert(setting_dispatch('\n') && !editing);
+    assert(setting_dispatch('\n') && settings_focus != SETTINGS_EDIT);
     jobs_double_ended = 1;
-    bat_model_check();
+    poll_settings_jobs(&bat_model_job);
     assert(!bat_model_job && strstr(notice, "downloaded and verified"));
     assert(rc_bat_start == 80 && rc_bat_end == 85);
     read_fixture(end_path, line, sizeof line);
@@ -2465,12 +2482,13 @@ static void test_adaptive_charging(void)
     char history_dir[1400];
     snprintf(history_dir, sizeof history_dir, "%s/battery", root);
     assert(setenv("LOCACHY_BATTERY_HISTORY_DIR", history_dir, 1) == 0);
-    int watch = power_charge_watch_open();
+    const struct base_watch_spec spec = { bat_history_dir(), IN_MOVED_TO | IN_DELETE };
+    int watch = base_inotify_open(&spec, 1, NULL);
     assert(watch >= 0);
     file_text(end_path, "60\n");
     file_text("battery/charge-status.tmp", "1 0 1\nBAT0 LGC_45N1111_4102 manual 60 60 0\n");
     assert(fixture_rename("/var/lib/locachy/battery/charge-status.tmp", "/var/lib/locachy/battery/charge-status") == 0);
-    assert(power_charge_watch_changed(watch) && !power_charge_watch_changed(watch));
+    assert(base_inotify_name_changed(watch, "charge-status") && !base_inotify_name_changed(watch, "charge-status"));
     close(watch);
     assert(unsetenv("LOCACHY_BATTERY_HISTORY_DIR") == 0);
     power_refresh_devices();
@@ -2597,7 +2615,7 @@ static void test_adaptive_charging(void)
     on_rc("battery_charge_start", "75", NULL);
     on_rc("battery_charge_end", "80", NULL);
     power_refresh_devices();
-    assert(power_can_manage_charge() && power_thresh_count() == 2);
+    assert(power_charge_supported && power_thresh_count() == 2);
     item_text(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(!strstr(line, "unsupported"));
     item_text(fixture_row(SR_BAT_THRESH, 0), line, sizeof line);
@@ -2624,7 +2642,7 @@ static void test_adaptive_charging(void)
     selected = SR_BAT_ADAPTIVE;
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
-    power_model_fetch_row();
+    power_model_job(0);
     assert(jobs_double_count == jobs_before && !jobs_double_last[0] && !bat_model_job &&
            strstr(notice, "Turn Adaptive Charging on first"));
 
@@ -2657,7 +2675,7 @@ static void test_adaptive_charging(void)
            bat_model_job != 0 && strstr(notice, "model status unknown") && strstr(notice, "downloading model") &&
            !strstr(notice, "verified"));
     jobs_double_ended = 1;
-    bat_model_check();
+    poll_settings_jobs(&bat_model_job);
     assert(!bat_model_job);
 
     /* Retry fetch: an unverified model, healthy or reported invalid, is fetched again. */
@@ -2665,20 +2683,20 @@ static void test_adaptive_charging(void)
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
     jobs_double_ended = 0;
-    power_model_fetch_row();
+    power_model_job(0);
     assert(bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-fetch"));
     jobs_double_ended = 1;
-    bat_model_check();
+    poll_settings_jobs(&bat_model_job);
     assert(!bat_model_job);
     file_text("battery/charge-status", "1 0 1\nBAT0 LGC_45N1111_4102 model-invalid 85 85 0\n");
     jobs_before = jobs_double_count;
     jobs_double_ended = 0;
-    power_model_fetch_row();
+    power_model_job(0);
     assert(bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-fetch"));
     jobs_double_ended = 1;
-    bat_model_check();
+    poll_settings_jobs(&bat_model_job);
     assert(!bat_model_job);
 
     /* The helper rejects actual symlinks in test-battery-model.py; Settings
@@ -2690,7 +2708,7 @@ static void test_adaptive_charging(void)
     file_text("battery/charge-status", "1 0 1\nBAT0 LGC_45N1111_4102 inactive 85 85 0\n");
     fake_model_status = "{\"state\":\"ready\"}";
     jobs_before = jobs_double_count;
-    power_model_fetch_row();
+    power_model_job(0);
     assert(!bat_model_job && jobs_double_count == jobs_before && strstr(notice, "already installed"));
 
     /* An invalid installation can still be removed. */
@@ -2698,18 +2716,18 @@ static void test_adaptive_charging(void)
     repeat_reset();
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
-    power_model_remove_row();
+    power_model_job(1);
     assert(settings_repeat.action == REP_BAT_MODEL_REMOVE && !bat_model_job && jobs_double_count == jobs_before &&
            strstr(notice, "Delete again"));
     jobs_double_ended = 0;
-    power_model_remove_row();
+    power_model_job(1);
     assert(!settings_repeat.action && bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-remove") &&
            strstr(notice, "Removing adaptive charging model"));
     item_text(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(strstr(line, "Removing model..."));
     jobs_double_ended = 1;
-    bat_model_check();
+    poll_settings_jobs(&bat_model_job);
     assert(!bat_model_job && strstr(notice, "Adaptive charging model removed."));
 
     /* adopt_jobs tracks active battery-model-fetch and battery-model-remove jobs. */
@@ -2734,7 +2752,7 @@ static void test_adaptive_charging(void)
     assert(fixture_unlink("/var/lib/locachy/battery/model/" BAT_MODEL_TFLITE_NAME) == 0);
     assert(fixture_unlink("/var/lib/locachy/battery/model/" BAT_MODEL_PREPROC_NAME) == 0);
     file_text("battery/model/manifest.installed.json", "{}\n");
-    power_model_remove_row();
+    power_model_job(1);
     assert(settings_repeat.action == REP_BAT_MODEL_REMOVE && strstr(notice, "Delete again"));
     repeat_reset();
     assert(unlink(metadata) == 0 && rmdir(model_dir) == 0);
@@ -2742,11 +2760,11 @@ static void test_adaptive_charging(void)
     /* Remove when absent submits nothing; clean up fixture state. */
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
-    power_model_remove_row();
+    power_model_job(1);
     assert(!bat_model_job && jobs_double_count == jobs_before && !jobs_double_last[0] &&
            strstr(notice, "not installed"));
     fake_model_status = NULL;
-    power_model_remove_row();
+    power_model_job(1);
     assert(!bat_model_job && jobs_double_count == jobs_before && strstr(notice, "Model status unknown"));
     repeat_reset();
     assert(fixture_unlink("/var/lib/locachy/battery/charge-status") == 0);
@@ -2771,7 +2789,7 @@ static void test_system_keymap(void)
     set_keyboard_keymap(&fake_keyboards[1], NULL);
     int before = keys_reloads, hup_before = hups, bar_before = bar_hups, labwc_before = labwc_hups;
     selected = SR_SYSTEM_KEYMAP;
-    in_page = 1;
+    settings_focus = SETTINGS_ROW;
     draw();
     assert(canvas_has("System keyboard layout") && setting_opens(setting_row_at(SR_SYSTEM_KEYMAP)));
     assert(fake_keyboards[0].own && !fake_keyboards[1].own);
@@ -2842,7 +2860,7 @@ static void test_system_keymap(void)
         unlink(path);
     }
     snprintf(system_keymap, sizeof system_keymap, "jp106");
-    in_page = 0;
+    settings_focus = SETTINGS_CATEGORY;
     settings_page = page_before;
     puts("PASS system keyboard layout: US default with explicit JIS, inherited USB, staged file/config failures "
          "leave input unchanged; labwc environment preserves user options and reloads");
@@ -2957,7 +2975,7 @@ static void security_job_ends(const char *const *rc, int status)
     rc_policy = rc;
     jobs_double_ended = 1;
     jobs_double_status = status;
-    security_check();
+    poll_settings_jobs(&security_job);
     jobs_double_status = 0;
     rc_policy = NULL;
 }
@@ -3161,8 +3179,7 @@ static void test_page_keys(void)
     fake_bluetooth = 0;
     packages_changed();
     bluetooth_on = 0;
-    in_page = 1;
-    editing = 0;
+    settings_focus = SETTINGS_ROW;
     selected = SR_BT;
     draw();
     assert(category == CAT_DEVICES);
@@ -3170,23 +3187,23 @@ static void test_page_keys(void)
     events[0] = rc_log[0] = '\0';
     assert(setting_dispatch(K_RIGHT) && forks == forks_before && !events[0] && strstr(notice, "Enter: install it"));
     assert(setting_dispatch('+') && setting_dispatch('-') && setting_dispatch('=') && setting_dispatch(' ') && forks == forks_before && !rc_log[0]);
-    assert(!editing && setting_dispatch(K_LEFT) && !in_page && forks == forks_before);
-    in_page = 1;
+    assert(settings_focus != SETTINGS_EDIT && setting_dispatch(K_LEFT) && settings_focus == SETTINGS_CATEGORY && forks == forks_before);
+    settings_focus = SETTINGS_ROW;
     assert(setting_dispatch(K_DEL) && forks == forks_before && strstr(notice, "Not installed"));
-    assert(setting_dispatch('\n') && forks == forks_before + 1 && !strcmp(pkg_action, "install") && !editing);
-    pkg_check();
+    assert(setting_dispatch('\n') && forks == forks_before + 1 && !strcmp(pkg_action, "install") && settings_focus != SETTINGS_EDIT);
+    poll_settings_jobs(&pkg_job);
     /* Installed: Enter only says so; Delete asks once, then removes. */
     fake_bluetooth = 7;
     packages_changed();
     forks_before = forks;
     assert(setting_dispatch('\n') && forks == forks_before && strstr(notice, "Installed"));
-    assert(setting_dispatch(K_RIGHT) && forks == forks_before && setting_dispatch(K_LEFT) && !in_page && forks == forks_before);
-    in_page = 1;
+    assert(setting_dispatch(K_RIGHT) && forks == forks_before && setting_dispatch(K_LEFT) && settings_focus == SETTINGS_CATEGORY && forks == forks_before);
+    settings_focus = SETTINGS_ROW;
     assert(setting_dispatch(K_DEL) && forks == forks_before && strstr(notice, "Delete again"));
     repeat_reset(); /* another key between them (main) asks again */
     assert(setting_dispatch(K_DEL) && forks == forks_before && strstr(notice, "Delete again"));
     assert(setting_dispatch(K_DEL) && forks == forks_before + 1 && !strcmp(pkg_action, "remove"));
-    pkg_check();
+    poll_settings_jobs(&pkg_job);
 
     /* A setting: closed, Right only says; Enter opens it (amber), Left/Right
      * change it, Enter closes it; Esc closes it, Esc again goes back. */
@@ -3195,22 +3212,22 @@ static void test_page_keys(void)
     rc_log[0] = '\0';
     hups_before = hups;
     assert(setting_dispatch(K_RIGHT) && !bluetooth_on && !rc_log[0] && hups == hups_before && strstr(notice, "Enter, then"));
-    assert(setting_dispatch('\n') && editing && strstr(notice, "Left/Right: change"));
+    assert(setting_dispatch('\n') && settings_focus == SETTINGS_EDIT && strstr(notice, "Left/Right: change"));
     draw();
     assert(colors[item_row(selected)][text_x()] == EDIT_BG);
-    assert(setting_dispatch(K_RIGHT) && bluetooth_on && editing && strstr(rc_log, "service_bluetooth=") &&
+    assert(setting_dispatch(K_RIGHT) && bluetooth_on && settings_focus == SETTINGS_EDIT && strstr(rc_log, "service_bluetooth=") &&
            strstr(rc_log, module_rc_value("bluetooth", "service_bluetooth")));
-    assert(setting_dispatch('\n') && !editing && in_page);
+    assert(setting_dispatch('\n') && settings_focus != SETTINGS_EDIT && settings_focus != SETTINGS_CATEGORY);
     draw();
     assert(colors[item_row(selected)][text_x()] == ACCENT);
     assert(setting_dispatch(K_RIGHT) && setting_dispatch('+') && bluetooth_on); /* closed again */
-    assert(setting_dispatch('\n') && setting_dispatch(K_LEFT) && !bluetooth_on && editing && in_page);
-    assert(setting_dispatch(27) && !editing && in_page);
-    assert(setting_dispatch(27) && !in_page);
-    in_page = 1;
+    assert(setting_dispatch('\n') && setting_dispatch(K_LEFT) && !bluetooth_on && settings_focus == SETTINGS_EDIT && settings_focus != SETTINGS_CATEGORY);
+    assert(setting_dispatch(27) && settings_focus != SETTINGS_EDIT && settings_focus != SETTINGS_CATEGORY);
+    assert(setting_dispatch(27) && settings_focus == SETTINGS_CATEGORY);
+    settings_focus = SETTINGS_ROW;
     /* Up/Down close it and move; Enter activates a row with its own action. */
-    assert(setting_dispatch('\n') && editing && setting_dispatch(K_DOWN) && !editing && selected == SR_BT_DEVICES);
-    assert(setting_dispatch('\n') && !editing && setting_dispatch(K_RIGHT) && strstr(notice, "Enter: open Bluetooth"));
+    assert(setting_dispatch('\n') && settings_focus == SETTINGS_EDIT && setting_dispatch(K_DOWN) && settings_focus != SETTINGS_EDIT && selected == SR_BT_DEVICES);
+    assert(setting_dispatch('\n') && settings_focus != SETTINGS_EDIT && setting_dispatch(K_RIGHT) && strstr(notice, "Enter: open Bluetooth"));
     fake_bluetooth = 0;
     packages_changed();
     bluetooth_on = 0;
@@ -3219,9 +3236,9 @@ static void test_page_keys(void)
     selected = SR_FP_ADD;
     int finger = fp_next;
     assert(setting_dispatch(K_RIGHT) && fp_next == finger && strstr(notice, "Enter, then Left/Right: choose"));
-    assert(setting_dispatch('\n') && editing && fp_next == finger && strstr(notice, "Enter: do it"));
+    assert(setting_dispatch('\n') && settings_focus == SETTINGS_EDIT && fp_next == finger && strstr(notice, "Enter: do it"));
     assert(setting_dispatch(K_RIGHT) && fp_next == (finger + 1) % NFINGERS);
-    assert(setting_dispatch('\n') && !editing);
+    assert(setting_dispatch('\n') && settings_focus != SETTINGS_EDIT);
     fp_next = finger;
     fake_fprintd = 1;
     packages_changed();
@@ -3231,7 +3248,7 @@ static void test_page_keys(void)
     mouse = (struct pointer_event){ .col = text_x() + 33, .row = picker_y,
                                     .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
     int key = fixture_settings_pointer();
-    assert(key == K_LEFT && editing && setting_dispatch(key));
+    assert(key == K_LEFT && settings_focus == SETTINGS_EDIT && setting_dispatch(key));
     assert(fp_next == (finger + NFINGERS - 1) % NFINGERS);
     draw();
     char picker_text[512];
@@ -3240,12 +3257,12 @@ static void test_page_keys(void)
     assert(arrow);
     mouse.col = text_x() + (int)(arrow - picker_text);
     key = fixture_settings_pointer();
-    assert(key == K_RIGHT && editing && setting_dispatch(key) && fp_next == finger);
+    assert(key == K_RIGHT && settings_focus == SETTINGS_EDIT && setting_dispatch(key) && fp_next == finger);
     mouse.clicks = 2;
     key = fixture_settings_pointer();
-    assert(key == '\n' && editing && setting_dispatch(key) && !editing);
+    assert(key == '\n' && settings_focus == SETTINGS_EDIT && setting_dispatch(key) && settings_focus != SETTINGS_EDIT);
     mouse.col = text_x() + 3;
-    assert(fixture_settings_pointer() == '\n' && editing && setting_dispatch('\n') && !editing);
+    assert(fixture_settings_pointer() == '\n' && settings_focus == SETTINGS_EDIT && setting_dispatch('\n') && settings_focus != SETTINGS_EDIT);
     fake_fprintd = 0;
     packages_changed();
 
@@ -3255,7 +3272,7 @@ static void test_page_keys(void)
         show_category(c, 1);
         for (int k = 0; k < nentries; k++) {
             int idx = entries[k].idx;
-            if (idx < 0 || setting_picker(idx) || !(setting_opens(setting_row_at(idx)) || setting_readonly(idx))) continue;
+            if (idx < 0 || setting_row_at(idx)->kind == SK_PICKER || !(setting_opens(setting_row_at(idx)) || setting_readonly(idx))) continue;
             selected = idx;
             int f = forks, h = hups, t = term_calls;
             events[0] = rc_log[0] = notice[0] = '\0';
@@ -3263,8 +3280,7 @@ static void test_page_keys(void)
             assert(forks == f && hups == h && term_calls == t && !events[0] && !rc_log[0] && notice[0]);
         }
     }
-    in_page = 1;
-    editing = 0;
+    settings_focus = SETTINGS_ROW;
     puts("PASS page keys: nothing changes before Enter; components install on Enter, go only on Delete twice; "
          "Left/Right change an open setting only; Left goes back to the categories");
 }
@@ -3293,7 +3309,7 @@ static void test_bluetooth(void)
     for (tp_present = 0; tp_present < 2; tp_present++) {
         assert(setting_category(SR_TR) == CAT_NETWORK && setting_category(SR_BT) == CAT_DEVICES);
         selected = SR_BT;
-        in_page = 1;
+        settings_focus = SETTINGS_ROW;
         notice[0] = '\0';
         draw();
         /* Its category's page (Connected Devices), under its group's title. */
@@ -3310,11 +3326,11 @@ static void test_bluetooth(void)
                                             .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
             assert(mouse.row >= settings_ui.layout.body.row &&
                    entries[settings_ui.list_top + mouse.row - settings_ui.layout.body.row].idx == rows[i]);
-            assert(fixture_settings_pointer() == (i == 1 ? K_RIGHT : -1) && editing == (i == 1));
+            assert(fixture_settings_pointer() == (i == 1 ? K_RIGHT : -1) && (settings_focus == SETTINGS_EDIT) == (i == 1));
             mouse.clicks = 2;
-            assert(fixture_settings_pointer() == (i == 1 ? K_RIGHT : '\n') && editing == (i == 1));
+            assert(fixture_settings_pointer() == (i == 1 ? K_RIGHT : '\n') && (settings_focus == SETTINGS_EDIT) == (i == 1));
         }
-        editing = 0;
+        settings_focus = SETTINGS_ROW;
     }
     tp_present = 0;
     int forks_before = forks, hups_before = hups;
@@ -3340,7 +3356,7 @@ static void test_bluetooth(void)
     selected = SR_BT_ENABLE;
     fixture_commit(+1);
     assert(!bluetooth_on && strstr(notice, bt_label) && strstr(notice, "is still being installed"));
-    pkg_check();
+    poll_settings_jobs(&pkg_job);
     assert(!pkg_job && strstr(notice, bt_label) && strstr(notice, "installed") && !strstr(notice, "Tailscale"));
     fake_bluetooth = 7;
     packages_changed();
@@ -3401,7 +3417,7 @@ static void test_bluetooth(void)
                !strcmp(rc_log, "service_bluetooth=(none);program_bluetooth=(none);"));
         assert(forks == forks_before + 1 && hups == hups_before + 2);
         assert(!strcmp(pkg_action, "remove") && !strcmp(pkg_name, module_packages("bluetooth")));
-        pkg_check();
+        poll_settings_jobs(&pkg_job);
         assert(!pkg_job && strstr(notice, bt_label) && strstr(notice, "removed"));
     }
     /* A stale service can still be switched off if a tool has gone missing. */
@@ -3426,13 +3442,13 @@ static void test_bluetooth(void)
     assert(strstr(rc_log, want_log));
     snprintf(want_log, sizeof want_log, "program_mixer=%s;", module_rc_value("audio", "program_mixer"));
     assert(strstr(rc_log, want_log));
-    pkg_check();
+    poll_settings_jobs(&pkg_job);
     fake_opt = 1 << audio;
     packages_changed();
     events[0] = rc_log[0] = '\0';
     fixture_commit(+1);
     assert(!strcmp(pkg_action, "remove") && strstr(rc_log, "service_audio=(none)") && strstr(rc_log, "program_mixer=(none)"));
-    pkg_check();
+    poll_settings_jobs(&pkg_job);
     fake_opt = 0;
     packages_changed();
     test_page_keys();
@@ -3676,7 +3692,7 @@ static void test_time_zone(void)
     assert(!strcmp(rc_log, "service_timezone=" TIMEZONE_SERVICE ";") && hups == hups_before + 1);
     assert(strstr(notice, "asked of ipinfo.io"));
     settings_page = 1;
-    in_page = 1;
+    settings_focus = SETTINGS_ROW;
     draw();
     assert(category == CAT_TIME && canvas_has("Automatic: ") && !canvas_has("paused") &&
            !canvas_has("ipinfo.io is not asked"));
@@ -3705,7 +3721,7 @@ static void test_time_zone(void)
     pick_zone();
     assert(canvas_has("Automatic: paused while Tor carries the network   (now)"));
     nkeys = keypos = 0;
-    in_page = 0;
+    settings_focus = SETTINGS_CATEGORY;
     settings_page = page_before;
     tz_auto = tor_on = clash_on = 0;
     puts("PASS time zone: automatic under Clash in either mode as without it; paused, the zone kept, while Tor "
@@ -3735,7 +3751,7 @@ static void test_colors(void)
                                     .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
     assert(fixture_settings_pointer() == -1);
     draw();
-    assert(category == CAT_APPEARANCE && in_page && selected == SR_SCHEME);
+    assert(category == CAT_APPEARANCE && settings_focus != SETTINGS_CATEGORY && selected == SR_SCHEME);
     assert(canvas_has("Colors") && canvas_has("LOCachy Dark") && canvas_has("Scheme default #80C0FF") &&
            canvas_has("Wallpaper") && canvas_has("Lake.jpg"));
     int swatch = text_x() + THEME_LABEL_CELLS + 1;
@@ -3841,7 +3857,7 @@ static void test_pages(void)
     int page_before = settings_page;
     settings_page = 1;
     fake_nmtui = 0;
-    assert(open_page("network") && category == CAT_NETWORK && in_page && selected == SR_NMTUI);
+    assert(open_page("network") && category == CAT_NETWORK && settings_focus != SETTINGS_CATEGORY && selected == SR_NMTUI);
     assert(setting_opens(setting_row_at(SR_NMTUI)) && setting_dispatch(K_RIGHT));
     draw();
     assert(canvas_has("Connections (Wi-Fi, Ethernet)") && canvas_has("not installed"));
@@ -4068,7 +4084,7 @@ static void test_power_profile_zram_search(void)
     show_category(CAT_POWER, 1);
     in_ui_loop = 1;
     static_text_dirty = opt_cache_dirty = rule_labels_dirty = 0;
-    keyboards_dirty = row_maps_dirty = entries_dirty = 0;
+    keyboards_dirty = entries_dirty = 0;
     full_redraw = 1;
     draw();
     int hits_after_full = nhits;
@@ -4092,7 +4108,7 @@ static void test_power_profile_zram_search(void)
     tpm_lang_dirty = users_lang_dirty = 0;
     static_text_dirty = opt_cache_dirty = rule_labels_dirty = 0;
 
-    in_page = 0;
+    settings_focus = SETTINGS_CATEGORY;
     settings_page = page_before;
     puts("PASS Global search: key_search (rc.conf, labwc SEARCH-KEY, conflict checks), service_search and search_docs");
     puts("PASS Perf invariants: fast partial repaint keeps ui_hits bounded, language switch invalidates cached strings");
@@ -4433,7 +4449,7 @@ static void test_tablet_mode(void)
     on_rc("control_center_items", "none", NULL);
     item_text(SR_CONTROL_CENTER, line, sizeof line);
     assert(strstr(line, "none"));
-    assert(open_page("control-center") && category == CAT_APPEARANCE && in_page && selected == SR_CONTROL_CENTER);
+    assert(open_page("control-center") && category == CAT_APPEARANCE && settings_focus != SETTINGS_CATEGORY && selected == SR_CONTROL_CENTER);
     on_rc("control_center_items", "", NULL);
 
     /* 10. Do not disturb sits after Control Center items and reloads only the bar on save. */
@@ -4538,6 +4554,92 @@ static void test_session_power_gamepad(void)
     on_rc("boot_session", NULL, NULL);
     rc_file_fixture = 0;
     puts("PASS Gamepad navigation: Keyboard row, default on, saved off reload, and failed write without reload signals");
+}
+
+static int periph_fixture_active;
+
+static int fixture_periph_status(const char *state, const char *pid, struct periph_status *out)
+{
+    assert(!state && !pid && out);
+    *out = (struct periph_status){ .active = periph_fixture_active };
+    return periph_fixture_active;
+}
+
+static void test_peripheral_sharing(void)
+{
+    static const struct {
+        enum setting_id id;
+        int *target;
+        const char *key, *on, *off;
+    } toggles[] = {
+        { SR_PERIPH_SVC, &periph_svc_on, "service_periph", "/usr/local/bin/locachy-net /usr/local/lib/locachy/periphd", NULL },
+        { SR_PERIPH_HID, &periph_hid_mode, "periph_share_hid", "controllers", "off" },
+        { SR_PERIPH_CAM, &periph_cam_on, "periph_share_camera", "1", "0" },
+    };
+    char value[128];
+    int hups_before = hups;
+    rc_file_fixture = 1;
+    rc_log[0] = '\0';
+    file_text("rc.conf", "");
+    assert(rc_read(on_rc, NULL) == 0 && !periph_svc_on && !periph_hid_mode && !periph_cam_on);
+    assert(open_page("peripherals") && category == CAT_DEVICES && settings_focus != SETTINGS_CATEGORY && selected == SR_PERIPH_SVC);
+    assert(SS_PERIPH == SS_PAIR + 1 && setting_sections[SS_PERIPH].category == CAT_DEVICES);
+    assert(!strcmp(setting_sections[SS_PERIPH].title, "Peripheral Sharing"));
+    int pair = entry_of(SR_PAIRED_DEVICES);
+    assert(pair >= 0 && entry_of(SR_PERIPH_SVC) == pair + 3); /* E_GAP and section heading in between. */
+    for (size_t i = 0; i < sizeof toggles / sizeof *toggles; i++) {
+        const char *key = toggles[i].key;
+        int *target = toggles[i].target;
+        selected = toggles[i].id;
+        assert(setting_category(selected) == CAT_DEVICES && setting_spec(selected)->section == SS_PERIPH);
+        assert(entry_of(selected) == pair + 3 + (int)i);
+        assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT));
+        assert(*target == 1 && hups == ++hups_before);
+        assert(rc_get(key, value, sizeof value) && !strcmp(value, toggles[i].on));
+        on_rc(key, NULL, NULL);
+        assert(*target == 0 && rc_read(on_rc, NULL) == 0 && *target == 1);
+        assert(setting_dispatch(K_LEFT) && setting_dispatch('\n'));
+        assert(*target == 0 && hups == ++hups_before);
+        if (toggles[i].off) {
+            assert(rc_get(key, value, sizeof value) && !strcmp(value, toggles[i].off));
+            on_rc(key, toggles[i].on, NULL);
+            assert(*target == 1 && rc_read(on_rc, NULL) == 0 && *target == 0);
+        } else {
+            assert(!rc_get(key, value, sizeof value));
+            on_rc(key, NULL, NULL);
+            assert(rc_read(on_rc, NULL) == 0 && *target == 0);
+        }
+    }
+    assert(entry_of(SR_PERIPH_MANAGE) == pair + 6 && setting_category(SR_PERIPH_MANAGE) == CAT_DEVICES);
+    assert(setting_spec(SR_PERIPH_MANAGE)->section == SS_PERIPH && setting_spec(SR_PERIPH_MANAGE)->kind == SK_SUBPAGE);
+    periph_fixture_active = 1;
+    assert(open_page("peripherals") && category == CAT_DEVICES && settings_focus != SETTINGS_CATEGORY && selected == SR_PERIPH_MANAGE);
+    periph_fixture_active = 0;
+    file_text("rc.conf", "");
+    rc_file_fixture = 0;
+    puts("PASS Peripheral sharing: Connected Devices rows, default off, persisted choices and SIGHUP, idle and active deep links");
+
+    int page_before = settings_page;
+    settings_page = 1;
+    nkeys = keypos = 0;
+    press('R', KEYS_SHIFT, NULL); press('q', 0, NULL);
+    assert(setting_dispatch('\n') && keypos == nkeys && !closing);
+    assert(!strcmp(periph_commands, "status;sessions;list;status;sessions;list;"));
+    assert(canvas_has("Peripheral sharing output") && canvas_has("idle") &&
+           canvas_has("No entries returned.") && canvas_has("hid hid-0 Gamepad"));
+    periph_commands[0] = '\0';
+    nkeys = keypos = 0;
+    press('S', KEYS_SHIFT, NULL); press(27, 0, NULL);
+    assert(setting_dispatch('\n') && keypos == nkeys && !closing);
+    assert(!strcmp(periph_commands, "status;sessions;list;stop-all;status;sessions;list;"));
+    assert(canvas_has("Command exited with status 1.") && canvas_has("Permission denied"));
+    periph_commands[0] = '\0';
+    nkeys = keypos = 0;
+    press('q' & 0x1f, KEYS_CTRL, NULL);
+    assert(setting_dispatch('\n') && keypos == nkeys && closing);
+    closing = 0;
+    settings_page = page_before;
+    puts("PASS Peripheral sharing pane: refresh, stop command and failure, Esc/q back, Ctrl+Q quit");
 }
 
 int main(int argc, char **argv)
@@ -4670,7 +4772,7 @@ int main(int argc, char **argv)
     assert(monitors[b].has_position && monitors[b].x == saved_x && monitors[b].y == saved_y);
     arrangement_selected = b;
     fail_open = 1;
-    arrangement_move(10, -10);
+    arrangement_edit_position(0, 10, -10);
     fail_open = 0;
     assert(monitors[b].x == saved_x && monitors[b].y == saved_y);
     file_text("monitors.conf", "HEADLESS-1=origin,1280x720,1.25,0,0\nHEADLESS-2=left,1280x720,1.5,-853,-120\n");
@@ -4733,7 +4835,7 @@ int main(int argc, char **argv)
     puts("PASS arrange screens: the window's close in its X,Y question leaves the view at once");
     /* The main page: a click selects a row, on its value it changes it, the
      * wheel moves; a double click is Enter only where Enter acts. */
-    build_row_maps();
+    refresh_keyboards();
     int scale_slot = nmonitors - 1;
     while (scale_slot >= 0 && !m_is_connected(&monitors[scale_slot])) scale_slot--;
     assert(scale_slot >= 0);
@@ -4741,19 +4843,19 @@ int main(int argc, char **argv)
     assert(scale_item > 0);
     settings_page = 1;
     selected = scale_item; /* the page of its category: Input & Output */
-    in_page = 1;
+    settings_focus = SETTINGS_ROW;
     draw();
     assert(category == CAT_INPUT && canvas_has("Display & Monitor") && canvas_has("Mouse & Touchpad"));
     int phys = item_row(scale_item);
     selected = SR_BRI;
     mouse = (struct pointer_event){ .col = text_x() + 3, .row = phys, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
     double scale_before = monitors[setting_ref(scale_item)->slot].scale;
-    assert(fixture_settings_pointer() == -1 && selected == scale_item && !editing);
+    assert(fixture_settings_pointer() == -1 && selected == scale_item && settings_focus != SETTINGS_EDIT);
     mouse.col = text_x() + 43; /* (text and windows) */
     selected = SR_BRI;
-    assert(fixture_settings_pointer() == -1 && selected == scale_item && !editing);
+    assert(fixture_settings_pointer() == -1 && selected == scale_item && settings_focus != SETTINGS_EDIT);
     mouse.col = screen_cols() - 1; /* blank past the hint */
-    assert(fixture_settings_pointer() == -1 && !editing);
+    assert(fixture_settings_pointer() == -1 && settings_focus != SETTINGS_EDIT);
     assert(monitors[setting_ref(scale_item)->slot].scale == scale_before);
     mouse.col = text_x() + 38;
     assert(fixture_settings_pointer() == K_RIGHT);
@@ -4776,7 +4878,7 @@ int main(int argc, char **argv)
     assert(!settings_ui.layout.sidebar.cols && canvas_has("[Esc: back]"));
     mouse = (struct pointer_event){ .col = 3, .row = screen_rows() - 1,
                                     .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
-    assert(fixture_settings_pointer() == 27 && setting_dispatch(27) && !in_page);
+    assert(fixture_settings_pointer() == 27 && setting_dispatch(27) && settings_focus == SETTINGS_CATEGORY);
     test_cols = 100;
     draw();
     puts("PASS settings clicks: labels, hints and blank space only select; controls change; double click enters; "
@@ -4786,7 +4888,7 @@ int main(int argc, char **argv)
     fixture_unique_rows();
     mouse = (struct pointer_event){ .col = 1, .row = sidebar_row(CAT_SYSTEM), .button = BTN_LEFT, .pressed = 1,
                                     .clicks = 1 };
-    assert(fixture_settings_pointer() == -1 && category == CAT_SYSTEM && in_page && selected == SR_HOST);
+    assert(fixture_settings_pointer() == -1 && category == CAT_SYSTEM && settings_focus != SETTINGS_CATEGORY && selected == SR_HOST);
     draw();
     assert(canvas_has("About This System") && canvas_has("Hostname") && !canvas_has("Mouse & Touchpad"));
     assert(colors[sidebar_row(CAT_SYSTEM)][1] != colors[sidebar_row(CAT_INPUT)][1]); /* selected category is marked */
@@ -4795,7 +4897,7 @@ int main(int argc, char **argv)
     assert(sidebar_cat_at(sidebar_row(CAT_NETWORK) - 1) == -1);
     mouse = (struct pointer_event){ .col = 1, .row = sidebar_row(CAT_NETWORK) - 1, .button = BTN_LEFT, .pressed = 1,
                                     .clicks = 1 };
-    assert(fixture_settings_pointer() == 0 && category == CAT_SYSTEM && in_page && selected == SR_HOST);
+    assert(fixture_settings_pointer() == 0 && category == CAT_SYSTEM && settings_focus != SETTINGS_CATEGORY && selected == SR_HOST);
     /* Short screen (< 21 rows): sidebar omits gaps and maps every category consecutively. */
     test_rows = 18;
     draw();
@@ -4816,14 +4918,14 @@ int main(int argc, char **argv)
     }
     test_rows = 35;
     draw();
-    in_page = 0;
+    settings_focus = SETTINGS_CATEGORY;
     sidebar_key(K_UP);
-    assert(category == CAT_SOFTWARE && !in_page && selected == SR_UPD);
+    assert(category == CAT_SOFTWARE && settings_focus == SETTINGS_CATEGORY && selected == SR_UPD);
     draw();
     assert(colors[sidebar_row(CAT_SOFTWARE)][1] == ACCENT && canvas_has("Software Update") &&
            canvas_has("Software Sources"));
     sidebar_key('\n');
-    assert(in_page);
+    assert(settings_focus != SETTINGS_CATEGORY);
     show_category(CAT_TIME, 1);
     assert(selected == SR_LANG);
     page_move(1);
@@ -5013,7 +5115,7 @@ int main(int argc, char **argv)
     connector("HEADLESS-1", "connected\n", "1280x720\n");
     load_monitors();
     puts("PASS settings saves each connected set independently; cable races do not save an incomplete topology");
-    build_row_maps();
+    refresh_keyboards();
     int h1 = monitor_index("HEADLESS-1"), scale_row = fixture_row(SR_MONITOR_SCALE, h1);
     assert(scale_row >= 0 && monitors[h1].scale == 1.25);
     selected = scale_row;
@@ -5036,7 +5138,7 @@ int main(int argc, char **argv)
     assert(save_monitors() == 0);
     load_monitors();
     assert(monitors[monitor_index("DP-3")].place == MONITOR_ORIGIN);
-    build_row_maps();
+    refresh_keyboards();
     test_rows = 10;
     settings_page = 1;
     int last = nmonitors - 1;
@@ -5319,10 +5421,10 @@ int main(int argc, char **argv)
     unlink(aur_providers_path);
     load_aur_providers();
     assert(naur_provs == 0);
-    int prov_cat_before = category, prov_page_before = settings_page, prov_in_page_before = in_page;
+    int prov_cat_before = category, prov_page_before = settings_page, prov_focus_before = settings_focus;
     settings_page = 1;
     show_category(CAT_SOFTWARE, 1);
-    in_page = 1;
+    settings_focus = SETTINGS_ROW;
     entries_dirty = 1;
     build_entries();
     draw();
@@ -5360,7 +5462,7 @@ int main(int argc, char **argv)
     unlink(aur_providers_path);
     show_category(prov_cat_before, 1);
     settings_page = prov_page_before;
-    in_page = prov_in_page_before;
+    settings_focus = prov_focus_before;
     puts("PASS Software: AUR Dependency Providers reads aur-providers.conf, shows empty note, and clears on Delete/Enter");
     /* Fingerprints: installed and on are two rows, as for Tailscale. */
     rc_log[0] = '\0';
@@ -5578,6 +5680,7 @@ int main(int argc, char **argv)
     assert(!eall && edited[0] == '\0' && epos == 0);
     puts("PASS line editing: Ctrl+A selects it all, typing or Backspace replaces it; Home is the start");
     test_session_power_gamepad();
+    test_peripheral_sharing();
     allow_rc = 0;
     puts("PASS faces: installing needs a camera; dlib on the CPU, or CUDA with NVIDIA's driver (rc.conf's face_dlib, "
          "swapped once installed); on only once howdy is installed; sudo's line names both ways");

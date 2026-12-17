@@ -642,8 +642,13 @@ int main(int argc, char **argv)
     scan();
     assert(!mounted_at("SD") && !mounted_at("ESATA"));
     assert(drive_at("SD") == NULL);
-    struct drive *sd = find("mmcblk1p1");
-    assert(sd && sd->ejected);
+    struct drive *sd = base_named_slot(drives, &ndrives, MAX_DRIVES, sizeof *drives,
+                                      offsetof(struct drive, dev), sizeof sd->dev, "mmcblk1p1", 0, NULL);
+    assert(sd && sd->ejected && sd->seq == 70);
+    /* An existing record remains visible while mounting is disabled, with its original diskseq. */
+    sd->seen = 0;
+    consider(NULL, sd->dev, &(struct disk){ .name = "mmcblk1", .seq = 71 }, 0);
+    assert(sd->seen && sd->seq == 70);
     scan();
     assert(!mounted_at("SD"));
     puts("PASS an ejected drive is not mounted again while it stays plugged in");

@@ -33,6 +33,7 @@ void init_session_caps_release(void) {}
 
 #include <assert.h>
 #include <stdarg.h>
+#include <sys/un.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <time.h>
@@ -311,7 +312,7 @@ static void app_setup(const char *name)
 static int act(const char *action, const char *name, char *why, size_t size)
 {
     reap_all();
-    int r = apps_action(action, name, why, size);
+    int r = apps_request(action, name, NULL, why, size);
     sync_all();
     return r;
 }
@@ -349,7 +350,7 @@ static int open_refused(const char *name)
 {
     char why[256] = "";
     reap_all();
-    int r = apps_open_mode(name, "/target", 0, why, sizeof why);
+    int r = apps_request("open", name, "/target", why, sizeof why);
     sync_all();
     if (r == -1 && !strcmp(why, busy)) return 1;
     printf("  open %s /target: %d \"%s\"\n", name, r, why);
@@ -476,7 +477,7 @@ static void stop_while_helper(const char *n, const char *how)
     pid_t launcher = running_app(n);
     gate(n, how);
     int ok = launcher && (freezing ? act("freeze", n, why, sizeof why) :
-                          apps_open_mode(n, "/target", 0, why, sizeof why)) == 0;
+                          apps_request("open", n, "/target", why, sizeof why)) == 0;
     pid_t job = wait_event(freezing ? "freeze" : "open-running", n, 1, 5000);
     ok = ok && job && wait_event(freezing ? "gate-freeze" : "gate-open", n, 1, 5000) &&
          is_state(n, freezing ? "freezing" : "opening");
@@ -694,20 +695,20 @@ static void nonblocking_peer_ipc(void)
     check(rc == 0 && dt < 0.1 && stub.show_fd >= 0 && peer >= 0,
           "show_window returns immediately when labwc-control has not replied yet");
     assert(send(peer, "ok raised", 9, 0) == 9);
-    show_window_tick(&stub, fixture_uptime());
-    check(stub.show_fd < 0, "show_window_tick consumes late ok reply and closes show_fd");
+    show_window_reply(&stub, fixture_uptime(), 1, NULL, 0);
+    check(stub.show_fd < 0, "show_window_reply consumes late ok reply and closes show_fd");
     close(peer);
 
     said[0] = '\0';
     assert(show_window(&stub, 1, why, sizeof why) == 0 && stub.show_fd >= 0);
     peer = accept4(srv, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     assert(peer >= 0);
-    show_window_tick(&stub, fixture_uptime());
-    check(stub.show_fd >= 0, "show_window_tick keeps waiting before the 150 ms deadline");
+    show_window_reply(&stub, fixture_uptime(), 1, NULL, 0);
+    check(stub.show_fd >= 0, "show_window_reply keeps waiting before the 150 ms deadline");
     clock_offset += 0.20;
-    show_window_tick(&stub, fixture_uptime());
+    show_window_reply(&stub, fixture_uptime(), 1, NULL, 0);
     check(stub.show_fd < 0 && strstr(said, "window control timed out") != NULL,
-          "show_window_tick times out a silent labwc-control after 150 ms without blocking");
+          "show_window_reply times out a silent labwc-control after 150 ms without blocking");
     close(peer);
     close(srv);
     unlink(addr.sun_path);

@@ -45,8 +45,5 @@ int search_each(struct search *s, struct buffer *b, size_t lo, size_t hi,
  * is. malloc'd, its length in *len; NULL without memory (never a shortened
  * text). */
 char *search_replacement(struct search *s, struct buffer *b, const char *replace, int counter, size_t *len);
-/* Kate's escape sequences in text (as its escape sequence mode reads a
- * pattern): malloc'd, its length in *len; NULL without memory. */
-char *search_unescape(const char *text, size_t *len);
 
 #endif

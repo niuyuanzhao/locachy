@@ -524,21 +524,16 @@ int open_window_qemu(const char *app_id)
  * locachy-compute's "locachy-compute[VMNAME]", locachy-winmaint's "locachy-winmaint". */
 static const char *const vm_tag_prefixes[] = { "locachy-vm[", "locachy-compute[", "locachy-winmaint" };
 
-/* 1: a QEMU window of a managed VM, by its app id and title (a VM's tag). Such
- * a window is that VM's alone; no app id claims it. */
-static int open_window_vm_tagged(const char *app_id, const char *title)
-{
-    if (!open_window_qemu(app_id) || !title || strncmp(title, "QEMU (", 6)) return 0;
-    for (size_t i = 0; i < sizeof vm_tag_prefixes / sizeof *vm_tag_prefixes; i++)
-        if (!strncmp(title + 6, vm_tag_prefixes[i], strlen(vm_tag_prefixes[i]))) return 1;
-    return 0;
-}
-
 int open_window_matches(const char *name, const char *app_id, const char *title)
 {
     struct base_container_conf c;
     if (!program_conf(name, &c)) return 0;
-    if (open_window_vm_tagged(app_id, title)) {
+    int vm_tagged = 0;
+    if (open_window_qemu(app_id) && title && !strncmp(title, "QEMU (", 6)) {
+        for (size_t i = 0; !vm_tagged && i < sizeof vm_tag_prefixes / sizeof *vm_tag_prefixes; i++)
+            vm_tagged = !strncmp(title + 6, vm_tag_prefixes[i], strlen(vm_tag_prefixes[i]));
+    }
+    if (vm_tagged) {
         /* A managed VM's window: that VM's alone, never an app id's.
          * Match GTK's "QEMU (TAG)" or SDL's "QEMU (TAG-N)" (closing bracket
          * ends a name, so debian never matches debian-12). */

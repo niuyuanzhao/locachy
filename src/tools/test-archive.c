@@ -145,15 +145,10 @@ static void run(const char *what, const int *keys)
     step = 0;
     quit = 0;
     while (script[step] != END && !quit) {
-        sync_app();
         ui_app_draw(&main_app);
-        sel = main_app.list_sel;
-        top = main_app.list_top;
         int key = key_get();
         int r = ui_app_step(&main_app, key, mods);
         if (r == UI_APP_QUIT) quit = 1;
-        sel = main_app.list_sel;
-        top = main_app.list_top;
     }
 }
 
@@ -187,6 +182,15 @@ int main(int argc, char **argv)
     sh("mkdir -p home src/docs/deep && echo alpha > src/docs/a.txt && echo beta > src/docs/deep/b.txt && "
        "echo top > src/top.txt && echo new > new.txt && cd src && bsdtar -czf ../multi.tar.gz docs top.txt");
 
+    char escaped[] = "line\\nbad\\x01" "\\\\" "\\x4z\\x4";
+    char shown[sizeof escaped];
+    archive_decode(escaped, shown, sizeof shown, 1);
+    check(!strcmp(shown, "line?bad?\\?4z?4"));
+    archive_decode(escaped, shown, 3, 1);
+    check(!strcmp(shown, "li"));
+    archive_decode(escaped, escaped, sizeof escaped, 0);
+    check(!strcmp(escaped, "line\nbad\x01\\x4zx4"));
+
     /* Opened: the top level, folders first; Right opens a folder. */
     check(load_archive(at("multi.tar.gz")) == 0);
     check(nrows == 2 && strcmp(nodes[rows[0]].name, "docs") == 0 && strcmp(arc.stem, "multi") == 0);
@@ -209,18 +213,18 @@ int main(int argc, char **argv)
                                       '\n', END });
     check(exists("multi/docs/deep/b.txt") && exists("multi/top.txt"));
     /* Only what is marked, into a subfolder typed for it. */
-    sel = row_named("deep");
+    main_app.list_sel = row_named("deep");
     run("extract marked", (const int[]){ ' ', KEY('e' & 0x1F, KEYS_CTRL), K_DOWN, '\n', KEY('a' & 0x1F, KEYS_CTRL), 'o', 'n',
                                          'l', 'y', '\n', K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END }); /* Ctrl+A: typed over */
     check(exists("only/docs/deep/b.txt") && !exists("only/top.txt") && !exists("only/docs/a.txt"));
     for (int i = 0; i < nnodes; i++) nodes[i].marked = 0;
 
     /* Remove from the archive, add into the selected folder. */
-    sel = row_named("top.txt");
+    main_app.list_sel = row_named("top.txt");
     run("remove", (const int[]){ K_DEL, 'y', END });
     check(row_named("top.txt") < 0 && find_node("docs/a.txt") > 0);
     snprintf(picked, sizeof picked, "%s", at("new.txt"));
-    sel = row_named("deep");
+    main_app.list_sel = row_named("deep");
     run("add a file", (const int[]){ KEY('a', KEYS_ALT), '\n', END });
     check(find_node("docs/deep/new.txt") > 0);
     run("test", (const int[]){ KEY('t', KEYS_ALT), END });
@@ -231,9 +235,9 @@ int main(int argc, char **argv)
     check(nrows == 3 && row_named("b.txt") == 2);
     run("find again: F3 to the next found, Shift+F3 none before it; q takes the find text away",
         (const int[]){ '/', KEY('a' & 0x1F, KEYS_CTRL), 'b', '.', 't', '\n', K_BOL, K_F1 + 2, END }); /* typed over */
-    check(nrows == 3 && sel == row_named("b.txt"));
+    check(nrows == 3 && main_app.list_sel == row_named("b.txt"));
     run("Shift+F3: none before it", (const int[]){ KEY(K_F1 + 2, KEYS_SHIFT), END });
-    check(sel == row_named("b.txt"));
+    check(main_app.list_sel == row_named("b.txt"));
     run("q: the find text away", (const int[]){ 'q', END });
     check(!quit && !filter[0] && row_named("b.txt") < 0);
     run("find gone", (const int[]){ '/', 'b', '.', 't', '\n', 27, END });
@@ -247,7 +251,7 @@ int main(int argc, char **argv)
     run("no quit but Ctrl+Q", (const int[]){ 27, 'q', KEY('q', KEYS_ALT), K_ACT_HOME, K_F1, 27, KEY('p' & 0x1F, KEYS_CTRL),
                                              END });
     check(!quit && !opened[0]);
-    sel = row_named("docs");
+    main_app.list_sel = row_named("docs");
     run("a question waits; Enter is no", (const int[]){ K_DEL, K_ACT_HOME, KEY('y', KEYS_ALT), '\n', END });
     check(!quit && find_node("docs") > 0);
     run("Ctrl+Q in a question: no, and quit", (const int[]){ K_DEL, KEY('q' & 0x1F, KEYS_CTRL), END });

@@ -101,7 +101,7 @@ class Sync(unittest.TestCase):
         self.calls.append((cmd, net))
         self.assertIn("libinput-tools", self.installed)
         self.installed["arbitrary-aur-name"] = []
-        return True
+        return 0
 
     def sync(self, first_install=False):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
@@ -150,12 +150,12 @@ class Sync(unittest.TestCase):
         self.assertNotIn("arbitrary-aur-name", self.installed)
 
     def test_aur_failure_never_prunes(self):
-        self.patch("run", lambda cmd, net=False: False)
+        self.patch("run", lambda cmd, net=False: 1)
         self.assertEqual(self.sync(), 1)
         self.assertIn("bootstrap-only", self.installed)
 
     def test_success_status_with_missing_package_never_prunes(self):
-        self.patch("run", lambda cmd, net=False: True)
+        self.patch("run", lambda cmd, net=False: 0)
         self.assertEqual(self.sync(), 1)
         self.assertIn("bootstrap-only", self.installed)
 
@@ -253,8 +253,9 @@ class Sync(unittest.TestCase):
         hooks = "".join(p.read_text() for p in (SOURCE / "link").glob("*.hook"))
         self.assertNotIn("--first-install", hooks)
         with mock.patch.object(pkg, "cmd_sync", lambda first=False: first), \
-                mock.patch.object(pkg, "job_route", lambda action, args: None), \
-                mock.patch.object(pkg, "acquire_pkg_lock", lambda: None), \
+                mock.patch.object(pkg, "helper_module", return_value=types.SimpleNamespace(execution_mode=lambda: "offline")), \
+                mock.patch.object(pkg.os, "geteuid", return_value=0), \
+                mock.patch.object(pkg.state, "hold_domain", return_value=-1), \
                 mock.patch.object(sys, "argv", ["locachy-pkg", "sync"]), self.assertRaises(SystemExit) as end:
             pkg.main()
         self.assertIs(end.exception.code, False)
@@ -319,7 +320,7 @@ class Sync(unittest.TestCase):
             self.leaves = sorted(pkg.locachy_config.manifest_names(updated))
         self.patch("write_manifest", mock_write_manifest)
         # cmd_sync reads the updated leaves through the load_manifest double in setUp.
-        self.patch("run", lambda cmd, net=False: self.calls.append((cmd, net)) or True)
+        self.patch("run", lambda cmd, net=False: self.calls.append((cmd, net)) or 0)
 
         def pacman(command, *, quiet=False):
             self.assertIsInstance(command, list)
@@ -416,7 +417,7 @@ class Sync(unittest.TestCase):
         def fake_run(cmd, net=False):
             events.append(("build", list(cmd), net))
             self.installed["git-pkg"] = []
-            return True
+            return 0
 
         self.patch("run", fake_run)
         self.assertEqual(self.sync(), 0)
@@ -437,7 +438,7 @@ class Sync(unittest.TestCase):
         self.baseline = {"git-pkg": str(git_dir)}
         self.patch("recipe_outputs", lambda recipes=None: {})
         builds = []
-        self.patch("run", lambda cmd, net=False: builds.append(cmd) or True)
+        self.patch("run", lambda cmd, net=False: builds.append(cmd) or 0)
 
         def broken_prepare(*args, **kwargs):
             raise RuntimeError("upstream fetch failed")
@@ -450,7 +451,7 @@ class Sync(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             ok = pkg.install_missing(["git-pkg"], {}, {"base"})
-        self.assertFalse(ok)
+        self.assertEqual(ok, 1)
         self.assertIn("git-pkg", err.getvalue())
         self.assertIn("upstream fetch failed", err.getvalue())
         self.assertEqual(builds, [])
@@ -461,13 +462,13 @@ class Sync(unittest.TestCase):
         self.baseline = {"plain-pkg": str(plain_dir)}
         self.patch("recipe_outputs", lambda recipes=None: {})
         builds = []
-        self.patch("run", lambda cmd, net=False: builds.append(list(cmd)) or True)
+        self.patch("run", lambda cmd, net=False: builds.append(list(cmd)) or 0)
         upstream = types.SimpleNamespace(
             is_git_tracked=lambda path: False,
             prepare_git_candidate=lambda *a, **k: self.fail("should not prepare non-git recipe"),
         )
         self.patch("helper_module", lambda name: upstream)
-        self.assertTrue(pkg.install_missing(["plain-pkg"], {}, {"base"}))
+        self.assertEqual(pkg.install_missing(["plain-pkg"], {}, {"base"}), 0)
         self.assertEqual(builds, [[pkg.BUILD_TOOL, "-i", "--local", "plain-pkg"]])
 
     def test_cmd_sync_propagates_aur_provider_choice_exit_4(self):
@@ -496,11 +497,11 @@ class Sync(unittest.TestCase):
             "gaming": {"packages": ["gamescope-session-locachy", "steam"], "multilib": True},
         })
         builds = []
-        self.patch("run", lambda cmd, net=False: builds.append(cmd) or True)
+        self.patch("run", lambda cmd, net=False: builds.append(cmd) or 0)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             ok = pkg.install_missing(["steam"], {}, {"base"})
-        self.assertFalse(ok)
+        self.assertEqual(ok, 1)
         self.assertIn("multilib", err.getvalue())
         self.assertIn("gaming", err.getvalue())
         self.assertEqual(builds, [])
@@ -551,10 +552,10 @@ class Sync(unittest.TestCase):
             validate_git_candidate=lambda lock, name, baseline, rec: events.append(("validate", name)),
         )
         self.patch("helper_module", lambda name: upstream if name == "locachy_upstream" else self.fail(name))
-        self.patch("run", lambda cmd, net=False: events.append(("build", list(cmd), net)) or True)
+        self.patch("run", lambda cmd, net=False: events.append(("build", list(cmd), net)) or 0)
         self.assertEqual(pkg.local_recipes(build=False), {})
         self.assertEqual(pkg.unknown_packages(["gamescope-session-locachy"]), [])
-        self.assertTrue(pkg.install_missing(["gamescope-session-locachy"], {}, {"base"}))
+        self.assertEqual(pkg.install_missing(["gamescope-session-locachy"], {}, {"base"}), 0)
         self.assertEqual(events, [
             ("prepare", "gamescope-session-locachy"),
             ("activate", "gamescope-session-locachy"),
@@ -626,6 +627,11 @@ class Sync(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(pkg.cmd_apply([]), pkg.PROVIDERS_NEEDED)
 
+    def test_sync_preserves_key_refusal_when_build_refuses_after_the_check(self):
+        with mock.patch.object(pkg, "run", return_value=pkg.KEYS_REFUSED):
+            self.assertEqual(self.sync(), pkg.KEYS_REFUSED)
+        self.assertIn("bootstrap-only", self.installed)
+
     def test_sync_purges_unmanaged_before_rebuilding_dirty_local_packages(self):
         plain_dir = self.root / "plain-local"
         plain_dir.mkdir()
@@ -647,7 +653,7 @@ class Sync(unittest.TestCase):
 
         def run_cmd(cmd, net=False):
             events.append(("build", list(cmd), "stale-compat" in self.installed))
-            return True
+            return 0
 
         self.patch("run_pacman", pacman)
         self.patch("run", run_cmd)
@@ -672,7 +678,7 @@ class Sync(unittest.TestCase):
                 mock.patch.object(pkg, "SOURCE_UNBUILT_FILE", str(self.root / "no-unbuilt")), \
                 mock.patch.object(pkg, "host_hash", lambda: "hash1"), \
                 mock.patch.object(pkg, "source_built", lambda src: 0), \
-                mock.patch.object(pkg, "run", lambda cmd, **kw: built.append(list(cmd)) or True), \
+                mock.patch.object(pkg, "run", lambda cmd, **kw: built.append(list(cmd)) or 0), \
                 contextlib.redirect_stdout(io.StringIO()):
             # Without LOCACHY_RESCUE_TARGET=1 and not on host root: skipped.
             with mock.patch.dict(os.environ, {}, clear=False):
@@ -797,7 +803,7 @@ class VulkanDriver(unittest.TestCase):
                 with mock.patch.object(pkg, "declared_missing", lambda h: []):
                     calls = []
                     with mock.patch.object(pkg, "run_pacman", lambda cmd: calls.append(cmd) or True):
-                        self.assertTrue(pkg.install_planned_missing([("host", "missing", "intel-media-driver", "", "GPU package for this machine (gpu-drivers.json)")], {}))
+                        self.assertEqual(pkg.install_planned_missing([("host", "missing", "intel-media-driver", "", "GPU package for this machine (gpu-drivers.json)")], {}), 0)
                     self.assertEqual(calls, [["pacman", "-S", "--needed", "--noconfirm", "--asdeps", "intel-media-driver"]])
 
     def test_vaapi_driver_in_keep_not_pruned_as_orphan(self):
@@ -839,7 +845,7 @@ class VulkanDriver(unittest.TestCase):
             self.assertIn("stale-orphan", pruned)
             sbuf = io.StringIO()
             with contextlib.redirect_stdout(sbuf), \
-                 mock.patch.object(pkg, "local_details", lambda db: {k: ("1", 0) for k in installed}):
+                 mock.patch.object(pkg.locachy_stack, "local_db_records", lambda db: {k: {"version": "1", "size": 0} for k in installed}):
                 self.assertEqual(pkg.cmd_status(machine=True), 0)
             self.assertNotIn("orphan\tlibva-nvidia-driver", sbuf.getvalue())
 
@@ -849,22 +855,45 @@ class VulkanDriver(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0 if satisfied else 127)
             return subprocess.CompletedProcess(cmd, 0, stdout="Name            : x\nDepends On      : " + repo_depends + "\n")
         with mock.patch.object(pkg.subprocess, "run", run), \
-                mock.patch.object(pkg, "aur_results", lambda names: [{"Name": n, "Depends": aur_depends} for n in names]), \
+                mock.patch.object(pkg, "aur_info", lambda names, **kw: [{"Name": n, "Depends": aur_depends} for n in names]), \
                 mock.patch.object(pkg, "gpu_packages", gpu_section("vulkan", ["vulkan-intel"])):
             return pkg.needed_vulkan_drivers(list(repo), list(aur))
 
     def test_only_when_needed_and_none_is_installed(self):
         self.assertEqual(self.needed(False, "None", ["gtk3", "vulkan-driver"]), ["vulkan-intel"])
-        self.assertEqual(self.needed(False, "glibc  vulkan-driver>=1", [], aur=()), ["vulkan-intel"])
+        self.assertEqual(self.needed(False, "glibc\n                  vulkan-driver>=1", [], aur=()), ["vulkan-intel"])
         self.assertEqual(self.needed(True, "None", ["vulkan-driver"]), [])
         self.assertEqual(self.needed(False, "glibc", ["gtk3", "vulkan-icd-loader"]), [])
         self.assertEqual(self.needed(False, "None", [], repo=(), aur=()), [])
 
+    def test_repo_info_and_dependencies_share_the_raw_and_merged_views(self):
+        with tempfile.TemporaryDirectory(prefix="pkg-repo-views-", dir=SCRATCH) as tmp:
+            raw, merged = Path(tmp) / "raw", Path(tmp) / "merged"
+            for view in (raw, merged):
+                (view / "sync").mkdir(parents=True)
+
+            def query(argv, **kwargs):
+                self.assertEqual(argv[:2], ["pacman", "-Si"])
+                self.assertEqual(kwargs["env"]["LC_ALL"], "C")
+                qualified = argv[-1] == "extra/demo"
+                self.assertEqual(argv[-4:], ["--dbpath", str(raw if qualified else merged), "--", argv[-1]])
+                repo = "extra" if qualified else "optimized"
+                return subprocess.CompletedProcess(argv, 0, stdout=(
+                    f"Repository : {repo}\nVersion : 2\nDescription : demo: description\n"
+                    "Depends On : glibc\n               vulkan-driver>=1\nOptional Deps : optional: text\n"
+                    "               another: optional description\n"))
+
+            with mock.patch.object(pkg, "CHECK_DB", str(raw)), mock.patch.object(pkg, "MERGED_DB", str(merged)), \
+                    mock.patch.object(pkg.subprocess, "run", side_effect=query):
+                for name, repo in (("extra/demo", "extra"), ("demo", "optimized")):
+                    self.assertEqual(pkg.repo_info(name), (repo, "2", "demo: description"))
+                    self.assertEqual(pkg.package_depends([name], []), ["glibc", "vulkan-driver"])
+
     def test_the_aur_not_answering_leaves_it_to_the_build(self):
-        def down(names):
+        def down(names, **kw):
             raise RuntimeError("the AUR did not answer")
         with mock.patch.object(pkg.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 127)), \
-                mock.patch.object(pkg, "aur_results", down):
+                mock.patch.object(pkg, "aur_info", down):
             self.assertEqual(pkg.needed_vulkan_drivers([], ["aur-program"]), [])
 
 
@@ -972,10 +1001,10 @@ class CdiRefresh(unittest.TestCase):
             installed_calls = []
             with mock.patch.object(pkg, "local_packages", lambda db: {"base": "1", "fprintd": "1"}), \
                     mock.patch.object(pkg, "needed_gpu_packages", lambda r, a, i=None: []), \
-                    mock.patch.object(pkg, "install_missing", lambda m, t, i: installed_calls.append(list(m)) or True):
+                    mock.patch.object(pkg, "install_missing", lambda m, t, i: installed_calls.append(list(m)) or 0):
                 rows = [("host", "missing", p, "", "machine profile package")
                         for p in ("focaltech-spi-dkms", "libfprint-ftexx00")]
-                self.assertTrue(pkg.install_planned_missing(rows, {}))
+                self.assertEqual(pkg.install_planned_missing(rows, {}), 0)
             self.assertEqual(installed_calls, [["focaltech-spi-dkms", "libfprint-ftexx00"]])
 
         # Both AUR sed patches apply cleanly without hardcoding pkgver or checksums.
@@ -1331,7 +1360,7 @@ class JobRoute(unittest.TestCase):
             submit=lambda kind, args=(), secret=None, wait=True, startup_wait=0: calls.append((kind, list(args), wait)) or 0)
         with mock.patch.object(pkg, "helper_module", lambda name: jobs), \
                 mock.patch.object(pkg.os, "geteuid", lambda: euid), \
-                mock.patch.object(pkg, "acquire_pkg_lock", lambda: self.fail("took the domain in the caller")), \
+                mock.patch.object(pkg.state, "hold_domain", side_effect=AssertionError("took the domain in the caller")), \
                 mock.patch.object(sys, "argv", ["locachy-pkg"] + argv), \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as end:
             pkg.main()
@@ -1339,7 +1368,9 @@ class JobRoute(unittest.TestCase):
 
     def test_each_mutation_is_its_fixed_job_and_waits_for_it(self):
         for argv, job in ((["install", "gimp"], ("pkg-install", ["gimp"])),
+                          (["add", "gimp"], ("pkg-install", ["gimp"])),
                           (["remove", "gimp"], ("pkg-remove", ["gimp"])),
+                          (["uninstall", "gimp"], ("pkg-remove", ["gimp"])),
                           (["sync"], ("pkg-sync", [])),
                           (["plan"], ("pkg-plan", [])),
                           (["apply", "host"], ("pkg-apply", ["host"])),
@@ -1366,12 +1397,8 @@ class DomainInheritance(unittest.TestCase):
     inherited open file description; an independent process is refused."""
 
     CHILD = ("import sys; sys.path.insert(0, sys.argv[1]);"
-             "import importlib.machinery, importlib.util;"
-             "loader = importlib.machinery.SourceFileLoader('pkg', sys.argv[2]);"
-             "spec = importlib.util.spec_from_loader('pkg', loader); m = importlib.util.module_from_spec(spec);"
-             "loader.exec_module(m); m.DOMAIN_LOCK_PATH = sys.argv[3]; m.domain_applies = lambda: True;"
-             "m.domain_mode = lambda: sys.argv[4];"
-             "m.acquire_pkg_lock(); print('domain held')")
+             "from locachy_transaction import route_domain;"
+             "route_domain(None, None, path=sys.argv[2], mode=sys.argv[3]); print('domain held')")
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "the inherited descriptor is found through /proc")
     def test_the_builder_drops_an_inherited_domain_before_it_starts_anything(self):
@@ -1415,21 +1442,17 @@ class DomainInheritance(unittest.TestCase):
     def test_no_environment_variable_moves_the_domain_of_locachy_pkg(self):
         """Behaviour, not a grep: with the override names set in the
         environment, the tool still takes the fixed domain path."""
-        taken = []
-
-        class Transaction:
-            @staticmethod
-            def hold_domain(path, inside_job=False):
-                taken.append(path)
-                return 9
+        jobs = types.SimpleNamespace(execution_mode=lambda: "offline")
         with mock.patch.dict(os.environ, {"LOCACHY_PKG_LOCK": "/nonexistent/elsewhere.lock",
                                           "JOBS_PKG_LOCK": "/nonexistent/jobs.lock"}), \
-                mock.patch.object(pkg, "domain_applies", lambda: True), \
-                mock.patch.object(pkg, "domain_mode", lambda: "offline"), \
-                mock.patch.object(pkg, "helper_module", lambda name: Transaction), \
-                mock.patch.object(pkg, "PKG_LOCK_FD", -1):
-            pkg.acquire_pkg_lock()
-        self.assertEqual(taken, ["/run/locachy/pkg.lock"])
+                mock.patch.object(pkg.os, "geteuid", return_value=0), \
+                mock.patch.object(pkg, "helper_module", return_value=jobs), \
+                mock.patch.object(pkg.state, "hold_domain", return_value=9) as hold, \
+                mock.patch.object(pkg, "cmd_sync", return_value=0), \
+                mock.patch.object(sys, "argv", ["locachy-pkg", "sync"]), self.assertRaises(SystemExit) as end:
+            pkg.main()
+        self.assertEqual(end.exception.code, 0)
+        hold.assert_called_once_with("/run/locachy/pkg.lock", inside_job=False)
 
     def test_production_code_has_no_runtime_override_of_the_domain(self):
         for name in ("link/locachy-pkg", "link/locachy-repos", "link/locachy_transaction.py",
@@ -1445,7 +1468,7 @@ class DomainInheritance(unittest.TestCase):
             holder = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
             fcntl.flock(holder, fcntl.LOCK_EX)
             command = [sys.executable, "-I", "-B", "-c", self.CHILD, str(SOURCE / "link"),
-                       str(SOURCE / "link/locachy-pkg"), lock, "offline"]
+                       lock, "offline"]
             inherited = subprocess.run(command, pass_fds=(holder,), capture_output=True, text=True, timeout=30)
             self.assertEqual(inherited.returncode, 0, inherited.stderr)
             self.assertIn("domain held", inherited.stdout)
@@ -1455,14 +1478,14 @@ class DomainInheritance(unittest.TestCase):
             os.close(holder)
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "the inherited descriptor is found through /proc")
-    def test_the_tool_in_a_job_reuses_the_inherited_domain_and_never_makes_one(self):
-        """The tool's own job branch (acquire_pkg_lock, mode 'job'), run as a
+    def test_a_job_reuses_the_inherited_domain_and_never_makes_one(self):
+        """The canonical router in job mode, run as a
         real process: refused without the runner's descriptor, with no lock file
         made; reused with it."""
         with tempfile.TemporaryDirectory(prefix="job-tool-", dir=SCRATCH) as tmp:
             lock = os.path.join(tmp, "pkg.lock")
             command = [sys.executable, "-I", "-B", "-c", self.CHILD, str(SOURCE / "link"),
-                       str(SOURCE / "link/locachy-pkg"), lock, "job"]
+                       lock, "job"]
             refused = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("does not hold", refused.stderr)
@@ -1583,11 +1606,13 @@ class QueryExitStatus(unittest.TestCase):
                 ("load_installed_db", lambda db_path=None: ({"base": []}, {"base": ["base"]}, {"base"})),
                 ("local_recipes", lambda build=True: {}),
                 ("local_names", lambda recipes=None: set()),
-                ("local_packages", lambda db=None: {}),
-                ("local_details", lambda db: {"base": ("1", 0)})):
+                ("local_packages", lambda db=None: {})):
             p = mock.patch.object(pkg, name, value)
             p.start()
             self.addCleanup(p.stop)
+        p = mock.patch.object(pkg.locachy_stack, "local_db_records", lambda db, name=None: {"base": {"version": "1", "size": 0}})
+        p.start()
+        self.addCleanup(p.stop)
 
     def failed(self, argv, code, stderr=""):
         return subprocess.CalledProcessError(code, argv, output="", stderr=stderr)
@@ -2020,8 +2045,8 @@ fi
                 mock.patch.object(pkg, "tracked_recipes", lambda b: {}), \
                 mock.patch.object(pkg, "install_prepared_host",
                                   lambda ref, b: applied.append((ref, b)) or True), \
-                mock.patch.object(pkg, "install_planned_missing", lambda mine, t: True):
-            self.assertTrue(pkg.apply_target("host", planned))
+                mock.patch.object(pkg, "install_planned_missing", lambda mine, t: 0):
+            self.assertEqual(pkg.apply_target("host", planned), 0)
         self.assertEqual(applied, [(planned.prepared, baselines)])
 
 

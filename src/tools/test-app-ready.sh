@@ -1,64 +1,72 @@
 #!/bin/bash
-# locachy-app wait_ready: the launcher's "ready" line on a FIFO held open both
-# ways, as locachy-app holds it. A line split across a read timeout is put
-# together; a launcher that ends first is told apart from one that never
-# answers; a line written just before the launcher ended still counts.
+# locachy-app readiness and exit, with ordinary files standing in for cgroups.
+# The same FIFO, handshake, and failure diagnostics run for either launch kind.
 set -euo pipefail
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 out=${1:?usage: test-app-ready.sh NEW_OUTPUT_DIRECTORY}
 [[ "$out" = /* && ! -e "$out" ]] || { echo 'Output must be a new absolute directory' >&2; exit 2; }
 mkdir -p "$out"
-# The function itself, from the script.
-sed -n '/^wait_ready() { # FD PID$/,/^}$/p' "$src/link/locachy-app" >"$out/wait_ready.sh"
-grep -q 'ready_why=ended' "$out/wait_ready.sh" || { echo 'FAIL wait_ready not found in locachy-app'; exit 1; }
-source "$out/wait_ready.sh"
-
-fifo() { # a fresh FIFO open both ways in FD
-    rm -f "$out/ready"
-    mkfifo "$out/ready"
-    exec {FD}<>"$out/ready"
+# Use the same private FIFO and handshake as a real launch.
+source "$src/link/locachy_rc.sh"
+sed -n -e '/^finish_launch() {/,/^}$/p' -e '/^read_nul_stream() {/,/^}$/p' \
+    -e '/^cleanup_runtime_files() {/,/^}$/p' "$src/link/locachy-app" >"$out/launch.sh"
+source "$out/launch.sh"
+declare -F finish_launch read_nul_stream cleanup_runtime_files >/dev/null
+APP_RUNTIME=$out name=probe cg=$out caller_cg=$out/outer host=0 want_tor=0 _is_vm=0
+mkdir "$caller_cg" "$out/$name"
+touch "$caller_cg/cgroup.procs"
+conf_value() { :; }
+unlock_app() { [ -f "$APP_RUNTIME/$name.ready" ] && touch "$out/unlocked"; }
+wait_event() {
+    [ "$(<"$cg/cgroup.kill")" = 1 ] && [ "$(<"$caller_cg/cgroup.procs")" = "$$" ] || exit 1
+    kill "$launcher" 2>/dev/null || true
+    wait "$launcher" 2>/dev/null || true
 }
-check() { # WANT_STATUS WANT_WHY MAX_SECONDS LABEL
-    local status=0 start=$SECONDS
-    wait_ready "$FD" "$launcher" || status=$?
-    exec {FD}>&-
-    if [ "$status" != "$1" ] || { [ "$1" != 0 ] && [ "$ready_why" != "$2" ]; } || ((SECONDS - start > $3)); then
-        printf 'FAIL %s: status %s, %s, %s s\n' "$4" "$status" "$ready_why" "$((SECONDS - start))"
+check() { # MODE STATUS DIAGNOSTIC MIN_SECONDS MAX_SECONDS
+    rm -f "$out/unlocked" "$cg/cgroup.kill"
+    local status=0 start=$SECONDS elapsed
+    (
+        locachy_idle_fd "$out/.start" 8
+        case $1 in
+        split) ( printf rea >&8; sleep 0.12; printf 'dy\n' >&8 ) & ;;
+        ended) ( sleep 0.2; exit 3 ) & ;;
+        tail) ( printf 'ready\n' >&8 ) & ;;
+        malformed) ( printf 'nope\n' >&8; sleep 2 ) & ;;
+        silent) sleep 8 & ;;
+        esac
+        launcher=$!
+        [ "$1" != tail ] || wait "$launcher"
+        finish_launch "$launcher"
+    ) >"$out/launch.log" 2>&1 || status=$?
+    elapsed=$((SECONDS - start))
+    if [ "$status" != "$2" ] || { [ -n "$3" ] && ! grep -Fq -- "$3" "$out/launch.log"; }; then
+        printf 'FAIL %s: status %s (expected %s)\n' "$1" "$status" "$2"
         exit 1
     fi
+    (( elapsed >= $4 && elapsed <= $5 )) || { printf 'FAIL %s: %s seconds\n' "$1" "$elapsed"; exit 1; }
+    if [ "$2" = 0 ]; then
+        [ -f "$out/unlocked" ] && [ ! -e "$cg/cgroup.kill" ] || exit 1
+    else
+        [ ! -e "$out/unlocked" ] && [ "$(<"$cg/cgroup.kill")" = 1 ] || exit 1
+    fi
+    [ ! -e "$APP_RUNTIME/$name.ready" ] || exit 1
 }
+check split 0 '' 0 1
+check ended 125 'ended before it was ready (status 3)' 0 1
+check tail 0 '' 0 1
+check malformed 125 'wrote a malformed readiness line' 0 1
+check silent 125 'failed to initialize within six seconds' 5 8
+echo 'PASS launch readiness: split/tail lines, early exit status, malformed and silent launches, ready marker and lock sequence'
 
-# Split by the timer: "rea", then "dy" after more than one 50 ms read.
-fifo
-( printf rea >&"$FD"; sleep 0.12; printf 'dy\n' >&"$FD"; sleep 2 ) & launcher=$!
-check 0 - 1 'a line split across a read timeout'
-kill "$launcher"; wait "$launcher" 2>/dev/null || true
-
-# Ended before writing anything: told at once, not as six seconds.
-fifo
-( sleep 0.2; exit 3 ) & launcher=$!
-check 1 ended 1 'a launcher that ended first'
-status=0; wait "$launcher" || status=$?
-[ "$status" = 3 ] || { echo "FAIL the ended launcher's status: $status"; exit 1; }
-
-# Ready, then gone at once: still ready.
-fifo
-( printf 'ready\n' >&"$FD" ) & launcher=$!
-wait "$launcher"
-check 0 - 1 'ready written just before the launcher ended'
-
-# Something else written.
-fifo
-( printf 'nope\n' >&"$FD"; sleep 2 ) & launcher=$!
-check 1 line 1 'a malformed line'
-kill "$launcher"; wait "$launcher" 2>/dev/null || true
-
-# Alive and silent: the full six seconds.
-fifo
-sleep 8 & launcher=$!
-start=$SECONDS
-check 1 timeout 8 'a silent launcher'
-((SECONDS - start >= 5)) || { echo 'FAIL a silent launcher was given up early'; exit 1; }
-kill "$launcher"; wait "$launcher" 2>/dev/null || true
-rm -f "$out/ready"
-echo 'PASS wait_ready: a line split by its read timeout is joined; a launcher that ends first is told with its status, not as a timeout; ready just before the end counts; malformed and silent are refused'
+read_nul_stream argv 1 printf 'first\0\0last\0'
+[[ ${#argv[@]} = 3 && ${argv[0]} = first && -z ${argv[1]} && ${argv[2]} = last ]]
+declare -A snapshot=([old]=value)
+for stream in 'key\0' 'key\0value' '\0value\0'; do
+    ! read_nul_stream snapshot 2 printf "$stream" || exit 1
+    [[ ${#snapshot[@]} = 1 && ${snapshot[old]} = value ]]
+done
+! read_nul_stream snapshot 2 bash -c 'printf "key\0value\0"; exit 7' || exit 1
+[[ ${#snapshot[@]} = 1 && ${snapshot[old]} = value ]]
+read_nul_stream snapshot 2 printf 'key\0\0'
+[[ ${#snapshot[@]} = 1 && -v snapshot[key] && -z ${snapshot[key]} ]]
+echo 'PASS read_nul_stream: empty arguments and values survive; incomplete or failed pairs cannot replace the snapshot'

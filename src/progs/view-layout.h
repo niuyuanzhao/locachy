@@ -34,19 +34,21 @@ struct vl_item {
     double zoom;                 /* pixels a point it is drawn at */
 };
 
-/* The n pages (pw[i] by ph[i] points) laid out into items, and the size of
- * the content; columns and rows as Okular's: a page fits in its cell, the
- * cells are at least the view's width (divided by the columns), facing
- * pages meet at the middle, and content lower than the view is centred. */
-void vl_layout(const struct vl_params *p, int n, const float *pw, const float *ph,
-               struct vl_item *items, int *full_w, int *full_h);
+struct vl_grid { int cols, offset, rows; };
+struct vl_grid vl_grid(struct vl_params p, int pages);
+int vl_page_row(struct vl_grid g, int page);
+int vl_row_page(struct vl_grid g, int row, int pages);
 
 struct vl_crop { double x0, y0, x1, y1; };
 /* Okular updateItemSize: rotate the normalized bounds, expand margins by
  * .04 * average dimension, clip, then enforce .5/.2 minimum dimensions. */
 struct vl_crop vl_crop_box(struct vl_crop box, int rotate, int margins);
+/* Lay out the pages, using full pages when crop is NULL. */
 void vl_layout_crop(const struct vl_params *p, int n, const float *pw, const float *ph,
                     const struct vl_crop *crop, struct vl_item *items, int *full_w, int *full_h);
+
+struct vl_fit { int w; double width, page, automatic; };
+struct vl_fit vl_fit(const struct vl_params *p, int cols, float w, float h);
 
 /* A page's size turned by rotate: *w by *h points. */
 void vl_rotated(int rotate, float pw, float ph, float *w, float *h);

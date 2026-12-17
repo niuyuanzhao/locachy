@@ -50,24 +50,19 @@
 #define ERROR        theme_rgb(THEME_ERROR, 0xFF9080)
 
 #define LOCK_BIOMETRIC_WAY(kind, rc, service, label, prompt, bus) \
-    { label, service, rc, 0, { 0 }, 0, 0, 0, bus, 0 },
+    { label, rc, 0, 0, { 0 }, 0, 0 },
 static struct way {
-    const char *label, *service, *rc; /* rc: the rc.conf switch; NULL: always */
-    int on;
+    const char *label, *rc; /* rc: NULL for the password; policy comes from auth_biometric_ways */
+    int on, idle;
     struct auth a;
-    int64_t again_at;                 /* start it again then (ms), after a failure */
-    int answered;                     /* the password typed in this transaction */
-    int64_t started_at;               /* this transaction (ms) */
-    int bus;                          /* its module needs the system bus */
-    int idle;                         /* a device stopped: nobody at the lock */
+    int64_t again_at, started_at;
 } ways[] = {
-    { N_("Password"), "locachy-lock", NULL, 1, { 0 }, 0, 0, 0, 0, 0 },
+    { N_("Password"), NULL, 1, 0, { 0 }, 0, 0 },
     AUTH_BIOMETRIC_WAYS(LOCK_BIOMETRIC_WAY)
 };
 #undef LOCK_BIOMETRIC_WAY
 static const char *system_bus = "/run/dbus/system_bus_socket"; /* D-Bus's default */
 static int64_t idle_ms = 2 * 60 * 1000; /* GNOME's IDLE_TIMEOUT (unlockDialog.js) */
-static int64_t active_at;               /* the lock's start or its last input (ms) */
 #define NWAYS ((int)(sizeof ways / sizeof ways[0]))
 enum { HIT_OSK = 1 };
 
@@ -84,7 +79,9 @@ static char status_line[256];
 
 static void start_way(struct way *w)
 {
-    if (w->bus) {
+    const struct auth_way *policy = w->rc ? &auth_biometric_ways[w - ways - 1] : NULL;
+    w->idle = 0;
+    if (policy && policy->bus) {
         int fd = base_unix_connect(system_bus, SOCK_STREAM | SOCK_CLOEXEC, NULL);
         if (fd < 0) {
             base_copy_z(w->a.message, sizeof w->a.message, _("waiting for the system bus"));
@@ -94,12 +91,11 @@ static void start_way(struct way *w)
         close(fd);
     }
     w->again_at = 0;
-    w->answered = 0;
     w->started_at = base_monotonic_ms();
-    if (auth_start(&w->a, setting && w == &ways[0] ? "passwd" : w->service, user,
-                   setting && w == &ways[0] ? AUTH_CHANGE : AUTH_AUTHENTICATE) < 0) {
+    if (auth_start(&w->a, policy ? policy->service : setting ? "passwd" : "locachy-lock", user,
+                   !policy && setting ? AUTH_CHANGE : AUTH_AUTHENTICATE) < 0) {
         base_copy_z(w->a.message, sizeof w->a.message, _("cannot start (PAM)"));
-        if (w == &ways[0]) base_copy_z(status_line, sizeof status_line, w->a.message);
+        if (!policy) base_copy_z(status_line, sizeof status_line, w->a.message);
         w->again_at = base_monotonic_ms() + 2000;
     }
 }
@@ -227,7 +223,8 @@ int main(void)
         screen_osk_set(OSK_FULL);
     }
     if (!user[0]) base_copy_z(status_line, sizeof status_line, _("There is no user (uid 1000) to unlock for."));
-    active_at = base_monotonic_ms();
+    int answered = 0;
+    int64_t active_at = base_monotonic_ms();
     for (int i = 0; i < NWAYS && user[0]; i++)
         if (ways[i].on) start_way(&ways[i]);
     screen_draw_outputs(screen_output_current(), draw_output, NULL);
@@ -237,22 +234,19 @@ int main(void)
     int last_osk_h = screen_osk_height();
     for (;;) {
         struct pollfd extra[NWAYS];
-        struct way *of[NWAYS];
-        size_t n = 0;
         int wait = 1000;
+        int64_t now = base_monotonic_ms();
         for (int i = 0; i < NWAYS; i++) {
-            if (ways[i].a.pid) {
-                of[n] = &ways[i];
-                extra[n++] = (struct pollfd){ .fd = ways[i].a.from, .events = POLLIN };
-            } else if (ways[i].on && ways[i].again_at > 0) {
-                int left = (int)(ways[i].again_at - base_monotonic_ms());
-                wait = left < wait ? (left > 0 ? left : 0) : wait;
-            }
+            struct way *w = &ways[i];
+            extra[i] = (struct pollfd){ .fd = w->a.pid ? w->a.from : -1, .events = POLLIN };
+            if (!w->a.pid && w->again_at > 0 && w->again_at - now < wait)
+                wait = w->again_at > now ? (int)(w->again_at - now) : 0;
         }
-        int key = key_poll_many(extra, n, wait);
+        int key = key_poll_many(extra, NWAYS, wait);
         int dirty = key == K_SHOWN || key == K_REPAINT;
         int has_input = key && !dirty;
-        if (has_input) active_at = base_monotonic_ms();
+        now = base_monotonic_ms();
+        if (has_input) active_at = now;
         if (key == K_POINTER) {
             do {
                 const struct pointer_event *e = pointer_last();
@@ -268,8 +262,8 @@ int main(void)
                 }
             } while (pointer_next());
         }
-        for (size_t i = 0; i < n; i++) {
-            struct way *w = of[i];
+        for (int i = 0; i < NWAYS; i++) {
+            struct way *w = &ways[i];
             if (!extra[i].revents || !auth_read(&w->a)) continue;
             dirty = 1;
             if (!w->a.done) continue;
@@ -279,8 +273,8 @@ int main(void)
                 ui_edit_wipe(&password);
                 return 0;
             }
-            if (w == &ways[0]) {
-                if (!setting && w->answered && duress_on && pending_pw[0] &&
+            if (!w->rc) {
+                if (!setting && answered && duress_on && pending_pw[0] &&
                     duress_login_check(user, pending_pw) == 0 && duress_matches(pending_pw)) {
                     explicit_bzero(pending_pw, sizeof pending_pw);
                     duress_wipe();
@@ -289,27 +283,28 @@ int main(void)
                 base_copy_z(status_line, sizeof status_line,
                             w->a.message[0] && strcmp(w->a.message, "Authentication failure") != 0 ? w->a.message :
                             setting ? _("Not set; again.") : _("Wrong password."));
-                if (w->answered) {
+                if (answered) {
+                    answered = 0;
                     start_way(w);
                     continue;
                 }
             }
             /* Allow fast retries after a mismatch, but back off if a biometric
              * module fails before it can scan (no device or no enrollment). */
-            int64_t now = base_monotonic_ms();
-            w->again_at = now + (w != &ways[0] && now - w->started_at < 2000 ? 30000 : 2000);
+            now = base_monotonic_ms();
+            w->again_at = now + (w->rc && now - w->started_at < 2000 ? 30000 : 2000);
         }
+        now = base_monotonic_ms();
         for (int i = 0; i < NWAYS && user[0]; i++) {
             struct way *w = &ways[i];
             if (!w->on) continue;
-            if (w != &ways[0] && base_monotonic_ms() - active_at >= idle_ms) {
+            if (w->rc && now - active_at >= idle_ms) {
                 if (w->idle) continue;
                 auth_stop(&w->a);
                 w->again_at = 0;
                 w->idle = 1;
                 dirty = 1;
-            } else if (w->idle || (!w->a.pid && w->again_at > 0 && base_monotonic_ms() >= w->again_at)) {
-                w->idle = 0;
+            } else if (w->idle || (!w->a.pid && w->again_at > 0 && now >= w->again_at)) {
                 start_way(w);
                 dirty = 1;
             }
@@ -325,7 +320,7 @@ int main(void)
             if (k == '\n' && ways[0].a.asking) {
                 base_copy_z(pending_pw, sizeof pending_pw, typed);
                 auth_answer(&ways[0].a, typed);
-                ways[0].answered = 1;
+                answered = 1;
                 ui_edit_wipe(&password);
                 base_copy_z(status_line, sizeof status_line, _("Checking..."));
             } else if (k == '\n') {

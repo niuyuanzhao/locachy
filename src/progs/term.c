@@ -202,7 +202,7 @@ static void put_cp(uint32_t cp)
     uint32_t fg = rev ? cur_bg : cur_fg, bg = rev ? cur_fg : cur_bg;
     grid[cy * cols + cx] = (struct cell){ cp, fg, bg };
     dirty_row_range(cy + view, cy + view);
-    if (wide && cx < cols - 1) grid[cy * cols + ++cx] = (struct cell){ 0, fg, bg }; /* wide placeholder */
+    if (wide && cx < cols - 1) grid[cy * cols + ++cx] = (struct cell){ 0, fg, bg };
     if (cx < cols - 1) cx++;
     else if (autowrap) wrap = 1;
 }
@@ -861,12 +861,11 @@ int main(int argc, char **argv)
         return 1;
     }
     if (pid == 0) {
-        unsetenv("LOCACHY_BACKEND");
-        unsetenv("LOCACHY_WINDOW_TITLE");
-        unsetenv("LOCACHY_WINDOW_APP_ID");
-        unsetenv("LOCACHY_WINDOW_READY_FD");
-        unsetenv("LOCACHY_REQUEST_FD");
-        unsetenv("LOCACHY_KEYMAP_TABLE");
+        static const char *const drop[] = {
+            "LOCACHY_BACKEND", "LOCACHY_WINDOW_TITLE", "LOCACHY_WINDOW_APP_ID",
+            "LOCACHY_WINDOW_READY_FD", "LOCACHY_REQUEST_FD", "LOCACHY_KEYMAP_TABLE",
+        };
+        for (size_t i = 0; i < sizeof drop / sizeof *drop; i++) unsetenv(drop[i]);
         setenv("TERM", "xterm-256color", 1); /* what this terminal is; the rest as process 1 set it */
         execvp(cmd[0], cmd);
         dprintf(2, "term: %s: %s\n", cmd[0], strerror(errno));

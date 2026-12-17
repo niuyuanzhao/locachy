@@ -127,25 +127,22 @@ flatten_blockdevices = lsys.flatten_blockdevices
 _run = partial(lsys.capture_tool, err_cls=StorageError)
 
 
-def _resolved_path(root: str | os.PathLike[str] | None, default: str, *env_vars: str) -> Path:
+def _resolved_path(root: str | os.PathLike[str] | None = None, default: str = "", *env_vars: str,
+                   env_tuple: tuple[str, ...] = ()) -> Path:
     if root is not None:
         target = Path(root)
         if not target.is_absolute():
             raise StorageError(f"target root must be an absolute path: {root!r}")
         if target != Path("/"):
             return target / default.lstrip("/")
-    for var in env_vars:
+    for var in (*env_vars, *env_tuple):
         if os.environ.get(var, "").strip():
             return _abs_env(var, default)
     return Path(default)
 
 
-def storage_root_path(root: str | os.PathLike[str] | None = None) -> Path:
-    return _resolved_path(root, DEFAULT_STORAGE_ROOT, "LOCACHY_STORAGE_ROOT")
-
-
-def rc_conf_path(root: str | os.PathLike[str] | None = None) -> Path:
-    return _resolved_path(root, DEFAULT_RC_CONF, "LOCACHY_STORAGE_RC", "LOCACHY_RC_CONF")
+storage_root_path = partial(_resolved_path, default=DEFAULT_STORAGE_ROOT, env_tuple=("LOCACHY_STORAGE_ROOT",))
+rc_conf_path = partial(_resolved_path, default=DEFAULT_RC_CONF, env_tuple=("LOCACHY_STORAGE_RC", "LOCACHY_RC_CONF"))
 
 
 def winmaint_part_uuids(root: str | os.PathLike[str] | None = None, *, strict: bool = True) -> set[str]:
@@ -174,10 +171,11 @@ def is_winmaint_partition(node: dict[str, Any], recorded: set[str] | frozenset[s
 
 
 def _drives_dir_path(root: str | os.PathLike[str] | None = None) -> Path:
-    if (root is None or str(Path(root)) == "/") and (env_val := os.environ.get("LOCACHY_DRIVES_DIR", "").strip()):
+    live = root is None or str(Path(root)) == "/"
+    if live and (env_val := os.environ.get("LOCACHY_DRIVES_DIR", "").strip()):
         return _abs_env("LOCACHY_DRIVES_DIR", env_val)
     home = ""
-    if root is not None and str(Path(root)) != "/":
+    if not live:
         passwd_file = _resolved_path(root, "/etc/passwd")
         if passwd_file.is_file():
             for line in passwd_file.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -186,10 +184,8 @@ def _drives_dir_path(root: str | os.PathLike[str] | None = None) -> Path:
                     home = parts[5]
                     break
     if not home:
-        try:
+        with suppress(KeyError):
             home = pwd.getpwuid(DEFAULT_USER_UID).pw_dir
-        except KeyError:
-            home = ""
     if not home:
         raise StorageError(f"cannot determine primary user home directory (uid {DEFAULT_USER_UID})")
     return _resolved_path(root, str(Path(home) / "Drives"))
@@ -474,7 +470,7 @@ def busy_nodes(node: dict[str, Any]) -> list[tuple[str, str, str]]:
     return found
 
 
-def _busy_reason(path, kind, detail, *, inventory=False):
+def busy_reason(path, kind, detail, *, inventory=False):
     if kind == "holder":
         reason = f"held by {detail} {path}".rstrip()
     elif detail == "[SWAP]":
@@ -486,11 +482,6 @@ def _busy_reason(path, kind, detail, *, inventory=False):
     else:
         reason = f"mounted at {detail}"
     return IN_USE_PREFIX + reason if inventory else reason
-
-
-def _node_volume_ids(node):
-    part, uuid = (str(node.get(k) or "").lower() for k in ("partuuid", "uuid"))
-    return (("part_uuid", part), ("luks_uuid", uuid), ("fs_uuid", uuid))
 
 
 def _volume_ids(volumes):
@@ -520,17 +511,27 @@ def _disk_system_reasons(
         if dev.get("type") != "disk":
             continue
         dpath = str(dev.get("path") or dev.get("name") or "")
-        seen = dict.fromkeys(_busy_reason(*item, inventory=True) for item in busy_nodes(dev))
+        seen = dict.fromkeys(busy_reason(*item, inventory=True) for item in busy_nodes(dev))
         stack = [dev]
         while stack:
             node = stack.pop()
-            seen.update((f"volume:{by_id[key]}", None) for key in _node_volume_ids(node) if key in by_id)
+            part, uuid = (str(node.get(k) or "").lower() for k in ("partuuid", "uuid"))
+            seen.update((f"volume:{by_id[key]}", None) for key in (("part_uuid", part), ("luks_uuid", uuid), ("fs_uuid", uuid)) if key in by_id)
             if is_winmaint_partition(node, winmaint_uuids):
                 seen[WINMAINT_REASON] = None
             stack.extend(reversed(node.get("children") or []))
         if seen:
             reasons[dpath] = list(seen)
     return reasons
+
+
+def block_ancestors(source, *, output, columns="MAJ:MIN"):
+    """All inverse lsblk rows, not just the first PKNAME of a stacked device."""
+    raw = output(["lsblk", "--inverse", "--noheadings", "--raw", "--output", columns, source])
+    rows = {row.strip() for row in raw.splitlines() if row.strip()}
+    if not rows:
+        raise ValueError(f"lsblk names no block device for {source}")
+    return rows
 
 
 def live_medium_disks() -> set[str]:
@@ -551,10 +552,8 @@ def live_medium_disks() -> set[str]:
         raise StorageError(f"live medium {mount} is mounted from {src!r}, not a block device; refusing to guess the disk")
     # Unlike inventory, this one-device probe has no fixture or enrichment fallback.
     try:
-        devs = lsys.lsblk_devices("PATH,TYPE,PKNAME", src, options=("--nodeps", "--paths"),
-                                 output=lambda argv: capture(argv).stdout)
-        disks = {disk for dev in devs if (disk := (dev.get("pkname") if dev.get("type") == "part" else None)
-                                         or dev.get("path"))}
+        rows = block_ancestors(src, output=lambda argv: capture(argv).stdout, columns="PATH,TYPE")
+        disks = {path for path, kind in (row.rsplit(None, 1) for row in rows) if kind == "disk"}
     except subprocess.CalledProcessError as exc:
         raise StorageError(f"lsblk could not name the live medium {src} ({lsys.command_detail(exc)})") from None
     except (ValueError, AttributeError, TypeError) as exc:
@@ -639,7 +638,7 @@ def list_disks(root: str | os.PathLike[str] | None = None, *,
         out.append({
             "path": dpath, "model": str(dev.get("model") or "").strip(), "serial": str(dev.get("serial") or "").strip(),
             "size": int(dev.get("size") or 0), "log_sec": int(dev.get("log-sec") or 512),
-            "free_tail_bytes": _free_tail_bytes(dev), "tran": str(dev.get("tran") or "").strip(),
+            "free_tail_bytes": free_tail_bytes(dev), "tran": str(dev.get("tran") or "").strip(),
             "ro": bool(dev.get("ro")), "system": is_system,
             "managed_volumes": sorted({r.split(":", 1)[1] for r in reasons if r.startswith("volume:")}),
             "maintenance_windows": WINMAINT_REASON in reasons, "in_use": bool(reasons),
@@ -958,53 +957,46 @@ def _find_dm_for_mapper(mapper: str) -> tuple[str, int, int] | None:
     return None
 
 
-def _ensure_mapper_node(mapper: str) -> str:
-    """Ensure /dev/dm-N and /dev/mapper/<mapper> exist when udev has not run yet."""
-    found = _find_dm_for_mapper(mapper)
-    if found is None:
-        return ""
-    dm_kname, maj, min_no = found
-    with suppress(OSError):
-        os.makedirs(DEV_MAPPER_DIR, mode=0o755, exist_ok=True)
-    dm_node, mapper_path, dev_id = os.path.join(DEV_DIR, dm_kname), os.path.join(DEV_MAPPER_DIR, mapper), os.makedev(maj, min_no)
-    for node in (dm_node, mapper_path):
-        if not os.path.exists(node):
-            with suppress(OSError):
-                os.mknod(node, stat.S_IFBLK | 0o600, dev_id)
-    return mapper_path if os.path.exists(mapper_path) else (dm_node if os.path.exists(dm_node) else "")
-
-
 def _unlock_luks_member(dev_path: str, mapper: str, keyfile: str, passphrase_file: str = "") -> str:
     mapper_path = os.path.join(DEV_MAPPER_DIR, mapper)
-    if os.path.exists(mapper_path):
-        return mapper_path
-    if existing := _ensure_mapper_node(mapper):
-        return existing
-    # Prepare device-mapper control node and lock dir before udev-client starts.
-    misc_dev = Path(SYS_DM_MISC_DEV)
-    if not misc_dev.is_file() and shutil.which("modprobe"):
-        for mod in ("dm_mod", "dm_crypt"):
-            with suppress(StorageError):
-                _run(["modprobe", mod], check=False, timeout=15)
-    for dpath, mode in ((DEV_MAPPER_DIR, 0o755), (RUN_CRYPTSETUP_DIR, 0o700)):
-        with suppress(OSError):
-            os.makedirs(dpath, mode=mode, exist_ok=True)
-            if mode == 0o700:
-                os.chmod(dpath, mode)
-    ctrl = os.path.join(DEV_MAPPER_DIR, "control")
-    if not os.path.exists(ctrl) and misc_dev.is_file():
-        parts = lsys.read_text_or(misc_dev).split(":", 1)
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+    for opened in (False, True):
+        if os.path.exists(mapper_path):
+            return mapper_path
+        if (found := _find_dm_for_mapper(mapper)) is not None:
+            dm_kname, maj, min_no = found
             with suppress(OSError):
-                os.mknod(ctrl, stat.S_IFCHR | 0o600, os.makedev(int(parts[0]), int(parts[1])))
-    key = next((p for p in (keyfile, passphrase_file) if p and Path(p).is_file()), None)
-    if key is None:
-        raise StorageError(f"LUKS keyfile missing for {mapper}: {keyfile!r}")
-    _run(["cryptsetup", "open", "--type", "luks2", "--allow-discards", "--disable-external-tokens",
-          "--key-file", key, dev_path, mapper], check=True, timeout=120)
-    # Before udev-client runs, libdevmapper creates no node: make it from sysfs.
-    if resolved := (mapper_path if os.path.exists(mapper_path) else _ensure_mapper_node(mapper)):
-        return resolved
+                os.makedirs(DEV_MAPPER_DIR, mode=0o755, exist_ok=True)
+            dm_node, dev_id = os.path.join(DEV_DIR, dm_kname), os.makedev(maj, min_no)
+            for node in (dm_node, mapper_path):
+                if not os.path.exists(node):
+                    with suppress(OSError):
+                        os.mknod(node, stat.S_IFBLK | 0o600, dev_id)
+            if resolved := next((n for n in (mapper_path, dm_node) if os.path.exists(n)), ""):
+                return resolved
+        if opened:
+            break
+        # Prepare device-mapper control node and lock dir before udev-client starts.
+        misc_dev = Path(SYS_DM_MISC_DEV)
+        if not misc_dev.is_file() and shutil.which("modprobe"):
+            for mod in ("dm_mod", "dm_crypt"):
+                with suppress(StorageError):
+                    _run(["modprobe", mod], check=False, timeout=15)
+        for dpath, mode in ((DEV_MAPPER_DIR, 0o755), (RUN_CRYPTSETUP_DIR, 0o700)):
+            with suppress(OSError):
+                os.makedirs(dpath, mode=mode, exist_ok=True)
+                if mode == 0o700:
+                    os.chmod(dpath, mode)
+        ctrl = os.path.join(DEV_MAPPER_DIR, "control")
+        if not os.path.exists(ctrl) and misc_dev.is_file():
+            parts = lsys.read_text_or(misc_dev).split(":", 1)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                with suppress(OSError):
+                    os.mknod(ctrl, stat.S_IFCHR | 0o600, os.makedev(int(parts[0]), int(parts[1])))
+        key = next((p for p in (keyfile, passphrase_file) if p and Path(p).is_file()), None)
+        if key is None:
+            raise StorageError(f"LUKS keyfile missing for {mapper}: {keyfile!r}")
+        _run(["cryptsetup", "open", "--type", "luks2", "--allow-discards", "--disable-external-tokens",
+              "--key-file", key, dev_path, mapper], check=True, timeout=120)
     raise StorageError(f"cryptsetup opened {mapper}, but {mapper_path} did not appear")
 
 
@@ -1013,24 +1005,17 @@ def _close_luks_member(mapper: str) -> None:
         _run(["cryptsetup", "close", mapper], check=True, timeout=60)
 
 
-def mount_volume(
-    name: str,
-    *,
-    degraded: bool = False,
-    passphrase_file: str = "",
-) -> dict[str, Any]:
+def mount_volume(name: str, *, degraded: bool = False, passphrase_file: str = "") -> dict[str, Any]:
     """Unlock (if LUKS), mount /srv/storage/<name>, and project to ~/Drives if role permits."""
     vol = get_volume(name)
     if vol is None:
         raise StorageError(f"volume not found: {name}")
-
     mp = volume_mountpoint(name)
     already_mounted = is_mountpoint(mp)
     if not already_mounted:
         resolved = resolve_volume_members(vol)
         present = [m for m in resolved if m["present"]]
         missing = [m for m in resolved if not m["present"]]
-
         if missing and not (vol["topology"] == "btrfs-array" and degraded and present):
             missing_ids = ", ".join(m["luks_uuid"] or m["part_uuid"] or f"#{m['index']}" for m in missing)
             hint = " (pass --degraded explicitly to mount a degraded btrfs array)" if vol["topology"] == "btrfs-array" and present else ""
@@ -1042,38 +1027,30 @@ def mount_volume(
             for m in present:
                 if vol["encrypt"] == "luks":
                     was_open = m["mapper_open"]
-                    mpath = _unlock_luks_member(m["device_path"], m["mapper"], m["keyfile"], passphrase_file=passphrase_file)
+                    dev_paths.append(_unlock_luks_member(m["device_path"], m["mapper"], m["keyfile"], passphrase_file=passphrase_file))
                     if not was_open:
                         newly_opened.append(m["mapper"])
-                    dev_paths.append(mpath)
                 else:
                     dev_paths.append(m["device_path"])
-
             if vol["topology"] == "btrfs-array":
                 _run(["btrfs", "device", "scan", *dev_paths], check=True, timeout=60)
-
             mp.mkdir(parents=True, exist_ok=True)
             os.chmod(mp, 0o755)
             fs = vol["fs"]
             uid, gid = _primary_user_uid_gid()
             uid_gid = [f"uid={uid}", f"gid={gid}"]
             fs_options = {
-                "btrfs": ["noatime", "compress=zstd", "discard=async"],
-                "ext4": ["noatime"], "xfs": ["noatime"],
+                "btrfs": ["noatime", "compress=zstd", "discard=async"], "ext4": ["noatime"], "xfs": ["noatime"],
                 "ntfs": [*uid_gid, "dmask=022", "fmask=133"], "exfat": [*uid_gid, "dmask=022", "fmask=133"],
                 "vfat": [*uid_gid, "umask=022", "showexec", "utf8", "shortname=mixed", "flush"],
             }
             if fs not in fs_options:
                 raise StorageError(f"unsupported filesystem type: {fs!r}")
-            fstype = "ntfs3" if fs == "ntfs" else fs
             opt_list = [*fs_options[fs], "nosuid", "nodev", *(["degraded"] if fs == "btrfs" and degraded else [])]
-            for tok in (t.strip() for t in vol.get("mount_options", "").split(",")):
-                if tok and tok not in opt_list:
-                    opt_list.append(tok)
-            _run(["mount", "-t", fstype, "-o", ",".join(opt_list), dev_paths[0], str(mp)], check=True, timeout=60)
+            opt_list.extend(tok for tok in (t.strip() for t in vol.get("mount_options", "").split(",")) if tok and tok not in opt_list)
+            _run(["mount", "-t", "ntfs3" if fs == "ntfs" else fs, "-o", ",".join(opt_list), dev_paths[0], str(mp)], check=True, timeout=60)
             if os.geteuid() == 0:
                 _syscall_mount(None, str(mp), None, MS_PRIVATE, None)
-
         role = vol["role"]
         projected = str(project_to_drives(name, mp)) if role in ("data", "shared") else ""
         if os.geteuid() == 0 and role in ("shared", "compute"):
@@ -1178,15 +1155,12 @@ def mount_all() -> dict[str, Any]:
     mounted, skipped, pending = [], [], []
     for vol in load_config()["volumes"]:
         (pending if vol.get("auto_mount", True) else skipped).append(vol["name"])
-
     try:
         retry_sleep = float(os.environ.get("LOCACHY_STORAGE_MOUNT_RETRY_S", "0.5"))
     except ValueError:
         retry_sleep = 0.5
-    max_attempts = 3 if retry_sleep > 0 else 1
-
     errors: dict[str, str] = {}
-    for attempt in range(max_attempts):
+    for attempt in range(3 if retry_sleep > 0 else 1):
         if not pending:
             break
         if attempt > 0:
@@ -1220,30 +1194,17 @@ def umount_all() -> dict[str, Any]:
 
 # ---- Partitioning, formatting, attachment, creation ----
 
-def _blkid_value(dev: str, tag: str) -> str:
-    return lsys.probe_blkid(dev, tag=tag, direct=False, output=_probe_output)
+_blkid_value = partial(lsys.probe_blkid, direct=False, output=_probe_output)
 
 
 def _ensure_safe_target_disks(
-    devs: list[str],
-    *,
-    mode: str,
-    cfg: dict[str, Any],
-    blockdevices: list[dict[str, Any]],
+    devs: list[str], *, mode: str, cfg: dict[str, Any], blockdevices: list[dict[str, Any]],
     winmaint_uuids: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, Any]], set[str]]:
-    """Validate that candidate devices are real, non-system, unmanaged, and distinct.
-
-    A disk holding Maintenance Windows partitions is never formatted, and those
-    partitions are never attached; its other partitions can be attached.
-    """
-    flat = flatten_blockdevices(blockdevices)
-    by_path = {d["path"]: d for d in flat if d.get("path")}
+    """Validate candidate devices are real, non-system, unmanaged, and distinct."""
+    by_path = {d["path"]: d for d in flatten_blockdevices(blockdevices) if d.get("path")}
     sys_reasons = _disk_system_reasons(blockdevices, cfg["volumes"], winmaint_uuids)
-
-    resolved_nodes: list[dict[str, Any]] = []
-    parent_disks: set[str] = set()
-    seen_devs: set[str] = set()
+    resolved_nodes, parent_disks, seen_devs = [], set(), set()
 
     for raw in devs:
         dpath = os.path.realpath(raw) if os.path.exists(raw) else raw
@@ -1254,17 +1215,13 @@ def _ensure_safe_target_disks(
         if canonical in seen_devs:
             raise StorageError(f"duplicate device specified: {canonical}")
         seen_devs.add(canonical)
-
         top_disk = node.get("_top_disk") or canonical
         reasons = sys_reasons.get(top_disk, [])
         if mode in ("format", "array"):
             if node.get("type") != "disk":
                 raise StorageError(f"mode={mode!r} requires a whole disk device, got {canonical} (type={node.get('type')})")
             if WINMAINT_REASON in reasons:
-                raise StorageError(
-                    f"refusing to format {canonical}: it holds Maintenance Windows partitions (locachy-winmaint); "
-                    "formatting would erase Windows"
-                )
+                raise StorageError(f"refusing to format {canonical}: it holds Maintenance Windows partitions (locachy-winmaint); formatting would erase Windows")
             if reasons:
                 raise StorageError(f"refusing to format protected/in-use disk {canonical}: {', '.join(reasons)}")
             if bool(node.get("ro")):
@@ -1272,32 +1229,21 @@ def _ensure_safe_target_disks(
         elif mode == "attach":
             if node.get("type") not in ("part", "disk"):
                 raise StorageError(f"mode='attach' requires a partition or disk, got {canonical} (type={node.get('type')})")
-            if is_winmaint_partition(node, winmaint_uuids) or (
-                node.get("type") == "disk" and WINMAINT_REASON in reasons
-            ):
-                raise StorageError(
-                    f"refusing to attach {canonical}: it is or holds a Maintenance Windows partition (locachy-winmaint)"
-                )
-            # Allow attaching an unrelated partition on a non-system disk only; refuse system disks & already-managed members.
-            non_vol_reasons = [r for r in reasons
-                               if not r.startswith(("volume:", IN_USE_PREFIX)) and r != WINMAINT_REASON]
-            if non_vol_reasons:
-                raise StorageError(f"refusing to attach partition on system disk {top_disk}: {', '.join(non_vol_reasons)}")
+            if is_winmaint_partition(node, winmaint_uuids) or (node.get("type") == "disk" and WINMAINT_REASON in reasons):
+                raise StorageError(f"refusing to attach {canonical}: it is or holds a Maintenance Windows partition (locachy-winmaint)")
+            if non_vol := [r for r in reasons if not r.startswith(("volume:", IN_USE_PREFIX)) and r != WINMAINT_REASON]:
+                raise StorageError(f"refusing to attach partition on system disk {top_disk}: {', '.join(non_vol)}")
             if busy := busy_nodes(node):
-                raise StorageError(f"refusing to attach {canonical}: {_busy_reason(*busy[0])}")
-            # Check if this specific partition is already registered in any volume.
-            identifiers = _node_volume_ids(node)
+                raise StorageError(f"refusing to attach {canonical}: {busy_reason(*busy[0])}")
+            part, nuuid = (str(node.get(k) or "").lower() for k in ("partuuid", "uuid"))
+            identifiers = (("part_uuid", part), ("luks_uuid", nuuid), ("fs_uuid", nuuid))
             for key, uuid, name in _volume_ids(cfg["volumes"]):
                 if (key, uuid) in identifiers:
                     raise StorageError(f"device {canonical} is already registered in volume {name!r}")
-
         if mode == "array" and top_disk in parent_disks:
-            raise StorageError(
-                f"refusing to put two members from the same physical disk ({top_disk}) into a btrfs-array"
-            )
+            raise StorageError(f"refusing to put two members from the same physical disk ({top_disk}) into a btrfs-array")
         parent_disks.add(top_disk)
         resolved_nodes.append(node)
-
     return resolved_nodes, parent_disks
 
 
@@ -1308,7 +1254,7 @@ def partition_tail(first_lba: int, last_lba: int, ends: Iterable[int], *, alignm
     return max(0, last_lba - start + 1), start
 
 
-def _free_tail_bytes(dev: dict[str, Any]) -> int | None:
+def free_tail_bytes(dev: dict[str, Any], *, alignment_bytes: int = 1) -> int | None:
     """Infer GPT bounds. lsblk START is in 512-byte units, not logical sectors."""
     log = int(dev.get("log-sec") or 512)
     entries = GPT_ENTRY_BYTES // log
@@ -1320,7 +1266,7 @@ def _free_tail_bytes(dev: dict[str, Any]) -> int | None:
             if child.get("start") is None:
                 return None
             ends.append(int(child["start"]) * 512 // log + int(child.get("size") or 0) // log - 1)
-    return partition_tail(first, total - entries - 2, ends)[0] * log
+    return partition_tail(first, total - entries - 2, ends, alignment=max(1, alignment_bytes // log))[0] * log
 
 
 def format_plan(size_bytes: int, log_sec: int | None, reserve_mib: int = 0) -> dict[str, Any]:
@@ -1408,22 +1354,10 @@ def _chown_fresh_filesystem(dev_path: str, fstype: str) -> None:
 
 
 def create_volume(
-    *,
-    name: str,
-    mode: str,
-    role: str,
-    devs: list[str],
-    fs: str = "ext4",
-    raid: str = "raid1",
-    encrypt: str = "auto",
-    passphrase_file: str = "",
-    keyfile: str = "",
-    root: str | os.PathLike[str] | None = None,
-    no_mount: bool = False,
-    auto_mount: bool = True,
-    mount_options: str = "",
-    blockdevices: list[dict[str, Any]] | None = None,
-    reserve_tail_mib: int = 0,
+    *, name: str, mode: str, role: str, devs: list[str], fs: str = "ext4", raid: str = "raid1",
+    encrypt: str = "auto", passphrase_file: str = "", keyfile: str = "",
+    root: str | os.PathLike[str] | None = None, no_mount: bool = False, auto_mount: bool = True,
+    mount_options: str = "", blockdevices: list[dict[str, Any]] | None = None, reserve_tail_mib: int = 0,
 ) -> dict[str, Any]:
     """Create (format/array) or attach an existing partition as a LOCachy storage volume."""
     validate_volume_name(name)
@@ -1441,46 +1375,33 @@ def create_volume(
         cfg = load_config(root=root)
         if any(v["name"] == name for v in cfg["volumes"]):
             raise StorageError(f"volume already exists: {name}")
-
         tree = blockdevices if blockdevices is not None else probe_lsblk()
         nodes, _tree = _ensure_safe_target_disks(devs, mode=mode, cfg=cfg, blockdevices=tree,
-                                             winmaint_uuids=winmaint_part_uuids(root))
-
-        enc_resolved = encrypt
-        if enc_resolved == "auto":
-            enc_resolved = "luks" if root_is_encrypted(tree) else "none"
+                                                 winmaint_uuids=winmaint_part_uuids(root))
+        enc_resolved = ("luks" if root_is_encrypted(tree) else "none") if encrypt == "auto" else encrypt
         if enc_resolved not in VALID_ENCRYPT:
             raise StorageError(f"invalid encrypt mode {encrypt!r}; expected none, luks, or auto")
-
         is_target_install = root is not None and str(Path(root)) != "/"
         kdir_host = _resolved_path(root, DEFAULT_KEYS_DIR, "LOCACHY_KEYS_DIR")
         opened_mappers: list[str] = []
-
         try:
-            record_dir = Path(DEFAULT_KEYS_DIR) if is_target_install else kdir_host
-            array = mode == "array"
+            record_dir, array = (Path(DEFAULT_KEYS_DIR) if is_target_install else kdir_host), mode == "array"
             if array:
-                meta_profile = btrfs_metadata_profile(raid, len(nodes))
-                fs = "btrfs"
+                meta_profile, fs = btrfs_metadata_profile(raid, len(nodes)), "btrfs"
             else:
                 if len(nodes) != 1:
-                    target = "partition/device" if mode == "attach" else "disk"
-                    raise StorageError(f"mode={mode!r} accepts exactly one {target}")
+                    raise StorageError(f"mode={mode!r} accepts exactly one {'partition/device' if mode == 'attach' else 'disk'}")
                 if mode == "format" and fs not in VALID_FORMAT_FS:
                     raise StorageError(f"mode='format' supports fs in {', '.join(VALID_FORMAT_FS)}, got {fs!r}")
             targets, members = [], []
             for idx, node in enumerate(nodes):
                 path, suffix = node["path"], (f"-{idx}" if array else "")
                 if mode == "attach":
-                    part_uuid = str(node.get("partuuid") or "")
-                    use_luks = node.get("fstype") == "crypto_LUKS"
+                    part_uuid, use_luks = str(node.get("partuuid") or ""), node.get("fstype") == "crypto_LUKS"
                 else:
                     use_luks = enc_resolved == "luks"
-                    if mode == "format":
-                        plan = format_plan(int(node.get("size") or 0), node.get("log-sec"), reserve_tail_mib)
-                        path, part_uuid = _partition_single_gpt(path, f"locachy-{name}", plan)
-                    else:
-                        path, part_uuid = _partition_single_gpt(path, f"locachy-{name}{suffix}")
+                    plan = format_plan(int(node.get("size") or 0), node.get("log-sec"), reserve_tail_mib) if mode == "format" else None
+                    path, part_uuid = _partition_single_gpt(path, f"locachy-{name}{suffix}", *(plan,) if plan is not None else ())
                 member = dict(part_uuid=part_uuid, luks_uuid="", mapper="", keyfile="")
                 if use_luks:
                     mapper, host_key = f"locachy-vol-{name}-{idx}", kdir_host / f"vol-{name}-{idx}.key"
@@ -1490,14 +1411,12 @@ def create_volume(
                         path = f"/dev/mapper/{mapper}"
                     else:
                         if keyfile:
-                            key = Path(keyfile)
-                            if not key.is_file():
+                            if not (key := Path(keyfile)).is_file():
                                 raise StorageError(f"keyfile not found: {keyfile}")
                             _write_keyfile(host_key, key.read_bytes())
                         elif passphrase_file:
                             if not Path(passphrase_file).is_file():
                                 raise StorageError(f"passphrase file not found: {passphrase_file}")
-                            # Enroll a fresh 64-byte auto-unlock key with the supplied passphrase.
                             _write_keyfile(host_key, secrets.token_bytes(64))
                             _run(["cryptsetup", "luksAddKey", "--batch-mode", "--key-file", passphrase_file,
                                   path, str(host_key)], check=True, timeout=180)
@@ -1520,38 +1439,24 @@ def create_volume(
                     if fs not in VALID_FS:
                         raise StorageError(f"cannot attach {target}: unsupported or missing filesystem ({fs!r})")
             else:
-                if fs == "ext4":
-                    cmd = ["mkfs.ext4", "-F", "-L", name[:16]]
-                else:
-                    cmd = ["mkfs.btrfs", "-f", "-L", name[:255]]
-                    if array:
-                        cmd += ["-d", raid, "-m", meta_profile]
+                cmd = (["mkfs.ext4", "-F", "-L", name[:16]] if fs == "ext4" else
+                       ["mkfs.btrfs", "-f", "-L", name[:255], *(["-d", raid, "-m", meta_profile] if array else [])])
                 _run([*cmd, *targets], check=True, timeout=300)
-                fs_uuid = _blkid_value(target, "UUID")
-                if not fs_uuid:
-                    kind = "btrfs filesystem" if array else "filesystem"
-                    raise StorageError(f"failed to read {kind} UUID on {target}")
+                if not (fs_uuid := _blkid_value(target, "UUID")):
+                    raise StorageError(f"failed to read {'btrfs filesystem' if array else 'filesystem'} UUID on {target}")
                 if array:
                     _run(["btrfs", "device", "scan", *targets], check=False, timeout=60)
                 _chown_fresh_filesystem(target, fs)
             vol = validate_volume_entry({
-                "name": name,
-                "topology": "btrfs-array" if mode == "array" else "single",
-                "fs": fs,
-                "raid": raid if mode == "array" else "",
-                "role": role,
-                "encrypt": "luks" if members[0]["mapper"] else "none",
-                "auto_mount": auto_mount,
-                "fs_uuid": fs_uuid,
-                "members": members,
-                "mount_options": mount_options,
-                "created_at": lsys.utc_now(),
+                "name": name, "topology": "btrfs-array" if array else "single", "fs": fs,
+                "raid": raid if array else "", "role": role,
+                "encrypt": "luks" if members[0]["mapper"] else "none", "auto_mount": auto_mount,
+                "fs_uuid": fs_uuid, "members": members, "mount_options": mount_options, "created_at": lsys.utc_now(),
             })
             cfg["volumes"].append(vol)
             save_config(cfg, root=root)
         except Exception as error:
-            # Keep the keys: a failed publish does not undo LUKS formatting
-            # or enrollment and the disks may already depend on those keys.
+            # Keep the keys: a failed publish does not undo LUKS formatting or enrollment.
             failures = []
             for mapper in opened_mappers:
                 try:
@@ -1562,10 +1467,6 @@ def create_volume(
                 raise StorageError(_("{error}; failed to close LUKS mappers: {failures}").format(
                     error=error, failures="; ".join(failures))) from error
             raise
-
-        # Close opened mappers when building into an offline install target or --no-mount.
-        # A mapper that will not close is an error: the volume is registered, and the
-        # caller must know a member is still open.
         if no_mount or is_target_install:
             for mapper in opened_mappers:
                 try:
@@ -1573,7 +1474,6 @@ def create_volume(
                 except StorageError as exc:
                     raise StorageError(_("volume {name} is registered, but LUKS mapper {mapper} did not close: {error}")
                                        .format(name=name, mapper=mapper, error=exc)) from exc
-
     if not no_mount and not is_target_install:
         mount_volume(name)
     return vol
@@ -1581,28 +1481,25 @@ def create_volume(
 
 # ---- Mutating operations ----
 
-def set_role(name: str, new_role: str, *, root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    return _set_volume(name, root=root, role=validate_role(new_role))
-
-
-def set_auto_mount(name: str, enabled: bool, *, root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    return _set_volume(name, root=root, auto_mount=bool(enabled))
-
-
-def _set_volume(name, *, root, **fields):
+def _set_volume(field, name, value, *, root=None):
     validate_volume_name(name)
+    val = validate_role(value) if field == "role" else bool(value)
     with _lock_volumes(root):
         cfg = load_config(root=root)
         target = next((vol for vol in cfg["volumes"] if vol["name"] == name), None)
         if target is None:
             raise StorageError(f"volume not found: {name}")
-        if fields.get("role") == "data" and read_rc_value("compute_storage", root=root) == name:
+        if field == "role" and val == "data" and read_rc_value("compute_storage", root=root) == name:
             raise StorageError(f"volume {name!r} is configured as compute_storage; clear or change compute_storage before setting role='data'")
-        target.update(fields)
+        target[field] = val
         save_config(cfg, root=root)
-    if (role := fields.get("role")) and (root is None or Path(root) == Path("/")) and is_mountpoint(mp := volume_mountpoint(name)):
-        project_to_drives(name, mp) if role in ("data", "shared") else unproject_from_drives(name)
+    if field == "role" and (root is None or Path(root) == Path("/")) and is_mountpoint(mp := volume_mountpoint(name)):
+        project_to_drives(name, mp) if val in ("data", "shared") else unproject_from_drives(name)
     return target
+
+
+set_role = partial(_set_volume, "role")
+set_auto_mount = partial(_set_volume, "auto_mount")
 
 
 def set_compute_storage(name: str, *, root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
@@ -1664,19 +1561,10 @@ def set_compute_storage(name: str, *, root: str | os.PathLike[str] | None = None
 
 
 def remove_volume(
-    name: str,
-    *,
-    wipe: bool = False,
-    delete_key: bool = False,
-    root: str | os.PathLike[str] | None = None,
-    blockdevices: list[dict[str, Any]] | None = None,
+    name: str, *, wipe: bool = False, delete_key: bool = False,
+    root: str | os.PathLike[str] | None = None, blockdevices: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Detach (or wipe) a registered volume.
-
-    By default (detach), LUKS keyfiles are PRESERVED on disk so the user cannot
-    accidentally lose access to encrypted data; pass wipe=True or delete_key=True
-    to delete keyfiles (and wipefs member partitions when wipe=True).
-    """
+    """Detach (or wipe) a registered volume; detach preserves LUKS keyfiles by default."""
     validate_volume_name(name)
     is_live = root is None or str(Path(root)) == "/"
     with _lock_volumes(root):
@@ -1685,15 +1573,10 @@ def remove_volume(
         if idx < 0:
             raise StorageError(f"volume not found: {name}")
         vol = cfg["volumes"][idx]
-        active_compute = read_rc_value("compute_storage", root=root)
-        if active_compute == name:
+        if read_rc_value("compute_storage", root=root) == name:
             if is_live:
-                raise StorageError(
-                    f"volume {name!r} is the active compute_storage; "
-                    "clear or change compute_storage before removing the volume"
-                )
+                raise StorageError(f"volume {name!r} is the active compute_storage; clear or change compute_storage before removing the volume")
             write_rc_value("compute_storage", None, root=root)
-
         resolved_before: list[dict[str, Any]] = []
         if wipe and is_live:
             tree = blockdevices if blockdevices is not None else probe_lsblk()
@@ -1704,40 +1587,27 @@ def remove_volume(
                 node = nodes.get(m["device_path"]) if m["present"] else None
                 if node and is_winmaint_partition(node, recorded):
                     raise StorageError(f"refusing to wipe {m['device_path']}: it is a Maintenance Windows partition")
-
         if is_live:
             umount_volume(name, close_luks=True, _locked=True)
-
-        wiped_devs: list[str] = []
+        wiped_devs, keys_deleted, keys_kept = [], [], []
         if wipe and is_live:
             for m in resolved_before:
                 if m["present"] and m["device_path"]:
                     _run(["wipefs", "--all", "--force", m["device_path"]], check=True, timeout=60)
                     wiped_devs.append(m["device_path"])
-
-        keys_deleted: list[str] = []
-        keys_kept: list[str] = []
         for mem in vol["members"]:
-            kf = mem.get("keyfile", "")
-            if not kf:
+            if not (kf := mem.get("keyfile", "")):
                 continue
-            kf_path = _resolved_path(root, kf) if not is_live else Path(kf)
+            kf_path = Path(kf) if is_live else _resolved_path(root, kf)
             if kf_path.is_file():
                 if wipe or delete_key:
                     kf_path.unlink()
                     keys_deleted.append(str(kf_path))
                 else:
                     keys_kept.append(str(kf_path))
-
         del cfg["volumes"][idx]
         save_config(cfg, root=root)
-        return {
-            "name": name,
-            "removed": True,
-            "wiped_devices": wiped_devs,
-            "keys_deleted": keys_deleted,
-            "keys_kept": keys_kept,
-        }
+        return {"name": name, "removed": True, "wiped_devices": wiped_devs, "keys_deleted": keys_deleted, "keys_kept": keys_kept}
 
 
 # ---- Status & health reporting ----
@@ -1753,12 +1623,11 @@ def _parse_btrfs_stats_json(raw: str) -> dict[str, Any] | None:
         return None
     stats: dict[str, dict[str, int]] = {}
     total_errors = 0
-    counter_keys = ("write_io_errs", "read_io_errs", "flush_io_errs", "corruption_errs", "generation_errs")
     for entry in entries:
         if not isinstance(entry, dict) or not (dev := str(entry.get("device") or entry.get("devid") or "")):
             return None
         counters: dict[str, int] = {}
-        for key in counter_keys:
+        for key in ("write_io_errs", "read_io_errs", "flush_io_errs", "corruption_errs", "generation_errs"):
             if (val := entry.get(key)) is None:
                 continue
             try:
@@ -2003,10 +1872,3 @@ def parse_volume_spec(raw: str, *, encrypt_root: bool = False) -> VolumeSpec:
         "mount_options": kv.get("mount_options", ""),
         "reserve_tail_mib": reserve_tail_mib,
     }
-
-
-def parse_install_spec(spec: str) -> dict[str, Any]:
-    """Compatibility projection of the canonical volume specification."""
-    parsed = dict(parse_volume_spec(spec))
-    del parsed["effective_encrypt"], parsed["compute_storage"]
-    return parsed

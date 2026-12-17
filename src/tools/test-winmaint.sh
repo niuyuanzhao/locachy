@@ -481,9 +481,14 @@ class WinmaintTests(unittest.TestCase):
             disk_a_head_before = f.read(4096)
 
         # Direct helper resolves swapped disk to disk_b by Disk GUID.
-        resolved, resolved_gpt = wm.resolve_state_disk(state, disk_candidates=[disk_a, disk_b])
+        resolved, resolved_gpt, triplet = wm.resolve_state_disk(state, disk_candidates=[disk_a, disk_b])
         self.assertEqual(resolved, str(disk_b))
         self.assertEqual(resolved_gpt["disk_guid"], state["disk_guid"])
+        self.assertEqual(triplet["esp"]["part_guid"], state["partitions"]["esp"]["part_guid"])
+        wrong = dict(state, partitions=dict(state["partitions"], esp=dict(
+            state["partitions"]["esp"], part_guid=state["partitions"]["msr"]["part_guid"])))
+        with self.assertRaisesRegex(RuntimeError, "Partition esp GUID mismatch"):
+            wm.resolve_state_disk(wrong, disk_candidates=[disk_a, disk_b])
 
         # Read-only status reports resolved_disk without mutating state.json.
         with mock.patch.object(wm, "STATE_FILE", state_file), \
@@ -493,7 +498,7 @@ class WinmaintTests(unittest.TestCase):
              mock.patch.object(wm, "detect_root_layout", side_effect=RuntimeError("no root")), \
              mock.patch.object(wm, "candidate_disks", return_value=[]), \
              mock.patch.object(wm, "_is_block_device_path", return_value=True), \
-             mock.patch.object(wm, "_scan_whole_disk_candidates", return_value=[str(disk_a), str(disk_b)]):
+             mock.patch.object(wm, "_whole_disks", return_value=[{"path": str(disk_a)}, {"path": str(disk_b)}]):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = wm.main(["status", "--json"])
@@ -514,7 +519,7 @@ class WinmaintTests(unittest.TestCase):
 
         with mock.patch.object(wm, "LOCK_PATH", TMP / "swap-boot.lock"), \
              mock.patch.object(wm, "_is_block_device_path", return_value=True), \
-             mock.patch.object(wm, "_scan_whole_disk_candidates", return_value=[str(disk_a), str(disk_b)]), \
+             mock.patch.object(wm, "_whole_disks", return_value=[{"path": str(disk_a)}, {"path": str(disk_b)}]), \
              mock.patch.object(wm, "run_cmd", side_effect=fake_run_cmd):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -885,8 +890,7 @@ class WinmaintTests(unittest.TestCase):
                      "--no-tpm", "--display", "none"]
         with mock.patch.object(wm, "STATE_FILE", state_file), \
              mock.patch.object(wm, "LOCK_PATH", TMP / "vm-cli.lock"), \
-             mock.patch.object(wm, "OVMF_CODE_CANDIDATES", (str(code),)), \
-             mock.patch.object(wm, "OVMF_VARS_CANDIDATES", (str(vars_tpl),)), \
+             mock.patch.object(wm.locachy_vm, "find_ovmf_pair", return_value=(str(code), str(vars_tpl))), \
              mock.patch.object(wm.locachy_vm, "qemu_device_names", return_value={"virtio-vga", "virtio-blk-pci"}), \
              mock.patch.object(wm.locachy_vm, "choose_netdev", return_value="passt"), \
              mock.patch.object(wm, "winiso_helper_path", return_value=None), \
@@ -935,8 +939,7 @@ class WinmaintTests(unittest.TestCase):
 
         if not shutil.which("qemu-system-x86_64") or not os.access("/dev/kvm", os.R_OK | os.W_OK):
             self.skipTest("needs qemu-system-x86_64 and /dev/kvm")
-        code = wm.locachy_vm.pick_first_existing(wm.OVMF_CODE_CANDIDATES)
-        vars_tpl = wm.locachy_vm.pick_first_existing(wm.OVMF_VARS_CANDIDATES)
+        code, vars_tpl = wm.locachy_vm.find_ovmf_pair(secure_boot=True)
         if not code or not vars_tpl:
             self.skipTest("no OVMF firmware")
         disk = TMP / "qemu-parse-disk.raw"
@@ -1275,6 +1278,8 @@ class WinmaintTests(unittest.TestCase):
             if cmd[0] == "cryptsetup":
                 return types.SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
             if cmd[0] == "lsblk":
+                if "--inverse" in cmd and cmd[-1] == "/dev/sda1":
+                    return types.SimpleNamespace(returncode=0, stdout="/dev/sda1 part\n/dev/sda disk\n", stderr="")
                 if "--inverse" in cmd:
                     # Nested children only come with --tree; without it lsblk lists flat rows.
                     if "--tree" not in cmd:
@@ -1299,12 +1304,6 @@ class WinmaintTests(unittest.TestCase):
                                 }],
                             }]
                         }),
-                        stderr="",
-                    )
-                if "--nodeps" in cmd and cmd[-1] == "/dev/sda1":
-                    return types.SimpleNamespace(
-                        returncode=0,
-                        stdout=json.dumps({"blockdevices": [{"path": "/dev/sda1", "type": "part", "pkname": "/dev/sda"}]}),
                         stderr="",
                     )
                 if "--nodeps" in cmd and cmd[-1] == "/dev/nvme0n1p2":
@@ -1401,9 +1400,10 @@ class WinmaintTests(unittest.TestCase):
             self.assertTrue(info["candidate_disks"][0]["is_root"])
             self.assertFalse(info["candidate_disks"][1]["is_root"])
             # The fallback names the disk and says its GPT came from lsblk, never from the raw header.
-            fallback_disk, fallback_gpt = wm.resolve_state_disk(state, allow_lsblk_fallback=True)
+            fallback_disk, fallback_gpt, triplet = wm.resolve_state_disk(state, allow_lsblk_fallback=True)
             self.assertEqual(fallback_disk, "/dev/nvme1n1")
             self.assertEqual(fallback_gpt["source"], "lsblk")
+            self.assertEqual(triplet["c"]["part_guid"], state["partitions"]["c"]["part_guid"])
 
             # Privileged resolve_state_disk() MUST NOT fall back to lsblk when raw GPT open is denied.
             with self.assertRaisesRegex(RuntimeError, "Disk GUID mismatch"):
@@ -1930,8 +1930,7 @@ Bezeichner {wf_id}
             out = io.StringIO()
             with mock.patch.object(wm, "STATE_FILE", state_file), \
                  mock.patch.object(wm, "LOCK_PATH", TMP / "r27.lock"), \
-                 mock.patch.object(wm, "OVMF_CODE_CANDIDATES", (str(code),)), \
-                 mock.patch.object(wm, "OVMF_VARS_CANDIDATES", (str(vars_tpl),)), \
+                 mock.patch.object(wm.locachy_vm, "find_ovmf_pair", return_value=(str(code), str(vars_tpl))), \
                  mock.patch.object(wm.locachy_vm, "qemu_device_names", return_value={"virtio-vga"}), \
                  mock.patch.object(wm.locachy_vm, "choose_netdev", return_value="user"), \
                  mock.patch.object(wm, "winiso_helper_path", return_value=helper_path), \
@@ -2063,14 +2062,15 @@ Bezeichner {wf_id}
         code.write_bytes(b"c")
         vars_tpl = TMP / "r28-vars.fd"
         vars_tpl.write_bytes(b"v")
-        common = dict(STATE_FILE=state_file, LOCK_PATH=TMP / "r28v.lock", OVMF_CODE_CANDIDATES=(str(code),),
-                      OVMF_VARS_CANDIDATES=(str(vars_tpl),))
+        common = dict(STATE_FILE=state_file, LOCK_PATH=TMP / "r28v.lock")
         for extra in (["--iso", str(iso_dir)], ["--iso", "/dev/null"], ["--virtio-iso", str(iso_dir)],
                       ["--virtio-iso", "/dev/null"]):
             err = io.StringIO()
             with contextlib.ExitStack() as stack:
                 for name, value in common.items():
                     stack.enter_context(mock.patch.object(wm, name, value))
+                stack.enter_context(mock.patch.object(wm.locachy_vm, "find_ovmf_pair",
+                                                      return_value=(str(code), str(vars_tpl))))
                 stack.enter_context(mock.patch.object(wm.locachy_vm, "qemu_device_names", return_value={"virtio-vga"}))
                 stack.enter_context(mock.patch.object(wm, "winiso_helper_path", return_value=None))
                 stack.enter_context(mock.patch.object(wm, "esp_boot_files", return_value={"removed": [], "bootmgfw_present": True}))
@@ -2459,8 +2459,8 @@ Bezeichner {wf_id}
         with contextlib.ExitStack() as stack:
             for name, value in paths.items():
                 stack.enter_context(mock.patch.object(wm, name, value))
-            stack.enter_context(mock.patch.object(wm, "OVMF_CODE_CANDIDATES", (str(code),)))
-            stack.enter_context(mock.patch.object(wm, "OVMF_VARS_CANDIDATES", (str(vars_tpl),)))
+            stack.enter_context(mock.patch.object(wm.locachy_vm, "find_ovmf_pair",
+                                                  return_value=(str(code), str(vars_tpl))))
             stack.enter_context(mock.patch.object(wm.os, "access", side_effect=access_with_kvm))
             esp_mock = stack.enter_context(
                 mock.patch.object(wm, "esp_boot_files", return_value={"removed": [], "bootmgfw_present": True}))
@@ -3199,6 +3199,8 @@ for tool in ("e2fsck", "resize2fs", "sfdisk", "partx"):
     assert tool in boot
 
 # Simulate initramfs.list generation snippet both with and without shrink plan.
+manifest_start = boot.index("manifest() {")
+manifest_fn = boot[manifest_start:boot.index("\n}\n", manifest_start) + 3]
 start = boot.index("want_winmaint_shrink=0")
 end = boot.index("    ldd $bins", start)
 snippet = boot[start:end]
@@ -3220,6 +3222,7 @@ def run_probe(plan_exists, arg1=""):
         "set -eu\n"
         f'work="{root}"\n'
         'bins=""\n'
+        + manifest_fn
         + s[block_start:s.index("if [ -x /usr/bin/kmod")]
         + s[if_start:if_end]
         + '\nprintf "BINS=%s\\n" "$bins"\n'

@@ -47,15 +47,6 @@ struct color_pick_ctx {
     uint32_t first[CUSTOM_ACCENT + 1], scheme_fg[2];
 };
 
-static const char *color_pick_label(int i, char *buf, size_t size, void *arg)
-{
-    const struct color_pick_ctx *c = arg;
-    if (c->scheme) return _(scheme_names[i]);
-    if (i == CUSTOM_ACCENT) snprintf(buf, size, "%s (#RRGGBB)", accent_label(i));
-    else snprintf(buf, size, "%s #%06X", accent_label(i), (unsigned)c->first[i]);
-    return buf;
-}
-
 static void color_pick_draw_row(int item, const char *label, int is_sel, int current,
                                 struct ui_rect area, void *arg)
 {
@@ -77,21 +68,29 @@ static void choose_colors(void)
         ctx.first[i] = preview.rgb[ctx.scheme ? THEME_BG : THEME_ACCENT];
         ctx.scheme_fg[i] = preview.rgb[THEME_FG];
     }
-    for (int i = 1; !ctx.scheme && i < CUSTOM_ACCENT; i++) ctx.first[i] = accent_presets[i - 1].rgb;
+    char labels[CUSTOM_ACCENT + 1][128];
+    const char *items[CUSTOM_ACCENT + 1];
+    int count = ctx.scheme ? 2 : CUSTOM_ACCENT + 1;
     ctx.first[CUSTOM_ACCENT] = config.accent;
-    struct ui_pick p = {
+    for (int i = 0; i < count; i++) {
+        if (ctx.scheme) { items[i] = _(scheme_names[i]); continue; }
+        if (i == CUSTOM_ACCENT) snprintf(labels[i], sizeof labels[i], "%s (#RRGGBB)", accent_label(i));
+        else {
+            if (i) ctx.first[i] = accent_presets[i - 1].rgb;
+            snprintf(labels[i], sizeof labels[i], "%s #%06X", accent_label(i), (unsigned)ctx.first[i]);
+        }
+        items[i] = labels[i];
+    }
+    const struct ui_pick p = {
         .bar_title = ctx.scheme ? _("Color scheme") : _("Accent color"),
-        /* TRANSLATORS: Up/Down, Enter and Esc are key names; keep them. */
-        .title = _("Up/Down: choose   Enter: select   Esc: back"),
-        .count = ctx.scheme ? 2 : CUSTOM_ACCENT + 1,
-        .initial = ctx.scheme ? (int)config.scheme : accent_choice(&config),
-        .show_back = 1, .single_click = 1,
-        .label = color_pick_label, .draw_row = color_pick_draw_row,
+        .show_back = 1, .single_click = 1, .draw_row = color_pick_draw_row,
         .on_help = pick_wrap_help, .arg = &ctx,
     };
-    int sel, result = ui_pick_run(&p, &sel);
-    if (result == UI_FORM_QUIT) closing = 1;
-    if (result != 1) return;
+    /* TRANSLATORS: Up/Down, Enter and Esc are key names; keep them. */
+    int sel = ui_pick_strings(&p, _("Up/Down: choose   Enter: select   Esc: back"), items, count,
+                              ctx.scheme ? (int)config.scheme : accent_choice(&config));
+    if (sel == UI_FORM_QUIT) closing = 1;
+    if (sel < 0) return;
     char rgb_text[64];
     if (!ctx.scheme && sel) {
         uint32_t rgb = ctx.first[sel];

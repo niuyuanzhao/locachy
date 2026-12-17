@@ -324,8 +324,34 @@ if pkg-config --exists $EXTDISPLAY_PKGS openssl; then
     build $CC $(pkg-config --cflags openssl) -o "$lib/extdisplay-broker" "$src/progs/extdisplay-broker.c" "$src/progs/extdisplay-broker-net.c" \
         "$src/progs/extdisplay-broker-pump.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-discovery.c" \
         $LIB $(pkg-config --libs openssl)
+    if [ -n "$BASE_WAYLAND" ]; then
+        build $CC $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS openssl xkbcommon wayland-client) \
+            -o "$bin/locachy-extdisplay-send" "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" \
+            "$src/progs/extdisplay-protocol.c" $LIB \
+            $(pkg-config --libs $EXTDISPLAY_PKGS openssl xkbcommon wayland-client) $VA_LIBS
+    else
+        opt_drop "$bin/locachy-extdisplay-send" "locachy-extdisplay-send not built: desktop module not installed"
+    fi
 else
-    rm -f "$lib/extdisplay-broker" "$lib/extdisplay-advertise"
+    rm -f "$lib/extdisplay-broker" "$lib/extdisplay-advertise" "$bin/locachy-extdisplay-send"
+fi
+
+# Cross-machine peripheral exchange daemon and CLI (tools/PERIPHERALS.md).
+if pkg-config --exists json-c openssl; then
+    PERIPH_CFLAGS=$(pkg-config --cflags json-c openssl)
+    PERIPH_LIBS=$(pkg-config --libs json-c openssl)
+    if pkg-config --exists libpipewire-0.3; then
+        PERIPH_CFLAGS="$PERIPH_CFLAGS -DCONFIG_PERIPH_PIPEWIRE $(pkg-config --cflags libpipewire-0.3)"
+        PERIPH_LIBS="$PERIPH_LIBS $(pkg-config --libs libpipewire-0.3)"
+    fi
+    if pkg-config --exists libavcodec libavutil libswscale; then
+        PERIPH_CFLAGS="$PERIPH_CFLAGS -DCONFIG_PERIPH_FFMPEG $(pkg-config --cflags libavcodec libavutil libswscale)"
+        PERIPH_LIBS="$PERIPH_LIBS $(pkg-config --libs libavcodec libavutil libswscale)"
+    fi
+    build $CC $PERIPH_CFLAGS -o "$lib/periphd" "$src/progs/periphd.c" "$src/progs/periph-hid.c" \
+        "$src/progs/periph-cam.c" $LIB $PERIPH_LIBS
+else
+    opt_drop "$lib/periphd $bin/locachy-periph" "periphd not built: json-c and openssl are not both installed"
 fi
 
 # Static musl container helpers: app-init (foreign distro PID 1) and xdg-open.
@@ -366,6 +392,7 @@ fi
 # Every build has ended before anything is installed or run.
 build_wait
 case " $failed " in *" poweroff "*) ;; *) ln -sfn poweroff "$bin/reboot" ;; esac
+case " $failed " in *" periphd "*) ;; *) [ ! -x "$lib/periphd" ] || ln -sfn /usr/local/lib/locachy/periphd "$bin/locachy-periph" ;; esac
 
 if [ -n "$check" ]; then
     if [ -n "$failed" ]; then
@@ -444,8 +471,7 @@ fi
 # The system's name, in place of the (unowned) symlink to Arch's.
 rm -f /etc/os-release
 install -m 644 "$src/link/os-release" /etc/os-release
-same_root() { [ "$(stat -L -c %d:%i / 2>/dev/null)" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null)" ]; }
-if [ "$rime_redeployed" = 1 ] && same_root; then
+if [ "$rime_redeployed" = 1 ] && [ "$(stat -L -c %d:%i / 2>/dev/null)" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null)" ]; then
     for _proc in /proc/[0-9]*; do
         [ -r "$_proc/comm" ] && [ "$(cat "$_proc/comm" 2>/dev/null || true)" = locachy-bar ] && kill -HUP "${_proc#/proc/}" 2>/dev/null || true
     done
@@ -595,9 +621,7 @@ for conf in /etc/locachy/containers/*.conf; do
 done
 install -m 644 "$src/base/rime/mode-labels.conf" /usr/local/share/locachy/ime-mode-labels.conf
 # The interface's translations: each catalog of po/LINGUAS,
-# checked and compiled, and its locale generated as the Arch Wiki's Locale
-# page does it (locale.gen, locale-gen): the programs choose the language by
-# LC_MESSAGES, which glibc's gettext needs to be a locale that is there.
+# checked and compiled, and its locale generated (locale.gen, locale-gen).
 rm -rf /usr/local/share/locachy/locale
 host_locale() {
     local lang=$1
@@ -608,10 +632,8 @@ host_locale() {
     fi
 }
 base_translations "" host_locale
-# No shell script is installed that bash cannot read (a quote in a comment
-# of an inner script would leave locachy-app unable to start containers).
 for script in "$src"/link/*; do
-    [ -f "$script" ] || continue # link/pam.d
+    [ -f "$script" ] || continue
     if head -n 1 "$script" | grep -q '^#!.*\(ba\)\?sh'; then
         bash -n "$script" || { echo "make: $script: syntax error; nothing of link/ installed" >&2; exit 1; }
     fi
@@ -673,9 +695,7 @@ for spec in \
     _mode=${spec%%:*}; _rest=${spec#*:}; _src=${_rest%%:*}; _dst=${_rest#*:}
     install -D -m "$_mode" "$src/link/$_src" "$_dst"
 done
-# The package helpers and Python helper modules (link/locachy_*.py).
 sh "$src/link/install-pkg-tools" "$src"
-# sudo for the user (uid 1000), with its own password (by name: app-init drops supplementary groups).
 user=$(getent passwd 1000 | cut -d: -f1 || true)
 if [ -n "$user" ]; then
     printf 'Defaults env_keep += "COLORTERM LOCACHY_TTY_MODE"\n%s ALL=(ALL:ALL) ALL\n' "$user" >/etc/sudoers.d/10-locachy-user.new
@@ -687,7 +707,6 @@ if [ -n "$user" ]; then
         echo "make: sudo for $user not set (visudo refused it)" >&2
     fi
 fi
-# Clean up legacy builder overlays and rootless-HOME leftovers.
 rm -rf /var/lib/locachy/builder/upper /var/lib/locachy/builder/work /var/lib/locachy/builder/merged \
     /var/lib/locachy/builder/host /.cache/mesa_shader_cache /.cache/dconf /.config/pikaur.conf /.config/pulse
 for d in /.cache/pikaur /root/.cache/pikaur; do
@@ -700,57 +719,22 @@ if [ -d /run/locachy/compute ] && [ ! -L /run/locachy/compute ] && [ ! -e /run/l
     python3 -I -c 'import os; fd = os.open("/run/locachy/compute/migrate.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644); os.fchmod(fd, 0o644); os.close(fd)'
 fi
 rm -f /etc/locachy/labwc/menu.xml
-# rc.conf and its defaults: what rc.conf of this source sets, the rc of each
-# module of link/modules.json whose anchor (its first package) is installed,
-# and program_NAME for each program of link/applications that is built (its
-# Exec). One transaction under rc.conf's lock (locachy_config), each default
-# offered once: one missing that was never offered is added; one the user or
-# settings removed stays removed (/var/lib/locachy/offered-rc.json keeps what
-# was offered, as declare-packages keeps what it declared). A default whose
-# value names programs or files (absolute paths) that are not installed is not
-# offered, and where rc.conf still has it as offered it is taken out, to be
-# offered again once they are there. A default whose value changed in this
-# source, and whose new target is installed, updates rc.conf where it still
-# holds the previous offered default (a person's own value stays). A default
-# this source no longer has is taken out where rc.conf still has it exactly as
-# offered (a person's own value stays), so that the machine profile's applies.
-# A system without rc.conf gets this source's. debug_link_mac: the debug cable link's port by its card's
-# permanent address (network-client), for a link turned on before that key,
-# from the card of its name on the host (process 1's network namespace: this
-# may run in locachy-net, from pacman).
+# Reconcile rc.conf defaults once per key (/var/lib/locachy/offered-rc.json).
 mkdir -p /etc/locachy /var/lib/locachy
 python3 -I - "$src" >"$b/rc-changes" <<'PY'
-import json
-import os
-import subprocess
-import sys
+import json, os, subprocess, sys
 from pathlib import Path
-
 import locachy_config as config
 
-src = Path(sys.argv[1])
-rc = Path(config.RC_CONF)
-RECORD = Path("/var/lib/locachy/offered-rc.json")
-# What make.sh added on every run before the record existed: on the first run
-# each is offered once more where missing, as that make.sh would have done;
-# every other default counts as offered already, there or not (one missing
-# then may be one the user removed).
+src, rc, RECORD = Path(sys.argv[1]), Path(config.RC_CONF), Path("/var/lib/locachy/offered-rc.json")
 BEFORE = {"service_session_bus", "service_system_bus", "service_clipboard", "service_documents",
           "program_firmware", "service_battery", "service_jobs", "service_search", "search_docs",
           "key_search", "power_profile", "zram", "program_view", "program_edit", "program_archive",
           "program_bluetooth", "gpu_graphics_policy", "repos_rank_days", "service_repos_rank"}
-# Defaults this source shipped before the record existed and no longer has,
-# with the exact value it shipped (later ones the record itself keeps).
 RETIRED = {"key_home": "Super+Esc Ctrl+Alt+Esc Ctrl+Alt+Super ThinkVantage"}
 
-
-def installed(value):
-    """The programs and files the value names (its absolute paths) are there."""
-    words = value.split()
-    if words and words[0].startswith("/") and not os.access(words[0], os.X_OK):
-        return False
-    return all(os.path.exists(word) for word in words if word.startswith("/"))
-
+installed = lambda val: (not (words := val.split()) or not words[0].startswith("/") or os.access(words[0], os.X_OK)) and all(
+    os.path.exists(word) for word in words if word.startswith("/"))
 
 shipped = (src / "rc.conf").read_bytes()
 offers = dict(config.parse_conf_text(shipped.decode("utf-8")))
@@ -764,98 +748,69 @@ for desktop in sorted((src / "link/applications").glob("*.desktop")):
         if line.startswith("Exec="):
             offers.setdefault("program_" + desktop.stem, line[5:].split()[0])
             break
-
 if not rc.exists():
     try:
         config.compare_exchange(rc, None, shipped)
         print("make: rc.conf: made from this source's")
     except config.ConflictError:
-        pass  # another writer made it first: its rc.conf is the one
+        pass
 try:
     known = json.loads(RECORD.read_text(encoding="utf-8"))["offered"]
 except FileNotFoundError:
     current = config.read_conf_file(rc)
-    known = {key: value for key, value in offers.items()
-             if key in current or (installed(value) and key not in BEFORE)}
+    known = {key: value for key, value in offers.items() if key in current or (installed(value) and key not in BEFORE)}
 except (ValueError, KeyError) as exc:
     sys.exit(f"make: {RECORD} cannot be read ({exc}); remove it to have every default offered once more")
 
-mac = None
-values = config.read_conf_file(rc)
-if "service_link" in values and "debug_link_mac" not in values:
-    dev = config.read_rc(rc).get("debug_link_interface", "")
-    if dev:
-        found = subprocess.run(["nsenter", "-t", "1", "-n", str(src / "link/network-client"), "--address", dev],
-                               capture_output=True, text=True)
-        mac = found.stdout.strip() if found.returncode == 0 else None
+mac, values = None, config.read_conf_file(rc)
+if "service_link" in values and "debug_link_mac" not in values and (dev := config.read_rc(rc).get("debug_link_interface", "")):
+    found = subprocess.run(["nsenter", "-t", "1", "-n", str(src / "link/network-client"), "--address", dev], capture_output=True, text=True)
+    mac = found.stdout.strip() if found.returncode == 0 else None
 
-for attempt in range(20):
+for _ in range(20):
     original = rc.read_bytes()
     current = config.parse_conf_text(original.decode("utf-8", "replace"))
-    adds = [(key, value) for key, value in offers.items()
-            if installed(value) and key not in current and key not in known]
-    updates = [(key, value) for key, value in offers.items()
-               if installed(value) and key in known and known[key] != value
-               and current.get(key) == known[key]]
-    removes = [key for key, value in offers.items()
-               if not installed(value) and key in known and current.get(key) in (value, known[key])]
-    # A default this source no longer has, still exactly as it was offered
-    # (a person's own value stays): taken out, so the machine profile's or the
-    # program's own default applies.
-    retired = sorted({key for key, value in list(known.items()) + list(RETIRED.items())
-                      if key not in offers and current.get(key) == value})
+    adds = [(k, v) for k, v in offers.items() if installed(v) and k not in current and k not in known]
+    updates = [(k, v) for k, v in offers.items() if installed(v) and k in known and known[k] != v and current.get(k) == known[k]]
+    removes = [k for k, v in offers.items() if not installed(v) and k in known and current.get(k) in (v, known[k])]
+    retired = sorted({k for k, v in [*known.items(), *RETIRED.items()] if k not in offers and current.get(k) == v})
     if mac and "service_link" in current and "debug_link_mac" not in current:
         adds.append(("debug_link_mac", mac))
-    if not adds and not updates and not removes and not retired:
+    if not (adds or updates or removes or retired):
         break
     try:
-        config.update(rc, adds + updates + [(key, None) for key in removes + retired], expected=original)
+        config.update(rc, adds + updates + [(k, None) for k in removes + retired], expected=original)
         break
     except config.ConflictError:
-        continue  # another writer changed rc.conf in between: read it again
+        continue
 else:
     sys.exit("make: rc.conf: changed by another writer 20 times in a row; its defaults were not applied")
 
-for key, value in adds + updates:
-    if key in offers:
-        known[key] = value
-for key in removes + retired:
-    known.pop(key, None)
-for key, value in offers.items():
-    if key in known and known[key] != value and installed(value) and current.get(key) != known[key]:
-        known[key] = value
-    if key in current and key not in removes:
-        known.setdefault(key, value)
+for k, v in adds + updates:
+    if k in offers:
+        known[k] = v
+for k in removes + retired:
+    known.pop(k, None)
+for k, v in offers.items():
+    if k in known and known[k] != v and installed(v) and current.get(k) != known[k]:
+        known[k] = v
+    if k in current and k not in removes:
+        known.setdefault(k, v)
 config.atomic_write_bytes(RECORD, (json.dumps({"offered": dict(sorted(known.items()))}, indent=1) + "\n").encode())
-for key, value in adds:
-    print(f"make: rc.conf: {key} added")
-for key, value in updates:
-    print(f"make: rc.conf: {key} updated")
-for key in removes:
-    print(f"make: rc.conf: {key} taken out ({offers[key]}: not installed)")
-for key in retired:
-    print(f"make: rc.conf: {key} taken out (no longer a default of this source)")
-if any(key.startswith("service_") for key in [k for k, _ in adds + updates] + removes + retired):
+for k, _ in adds: print(f"make: rc.conf: {k} added")
+for k, _ in updates: print(f"make: rc.conf: {k} updated")
+for k in removes: print(f"make: rc.conf: {k} taken out ({offers[k]}: not installed)")
+for k in retired: print(f"make: rc.conf: {k} taken out (no longer a default of this source)")
+if any(k.startswith("service_") for k in [k for k, _ in adds + updates] + removes + retired):
     print("services-changed")
 PY
 grep -v '^services-changed$' "$b/rc-changes" || true
-# Changed services: process 1 of this root (ours) reads rc.conf again (SIGHUP).
-if grep -qx services-changed "$b/rc-changes" && same_root; then
+if grep -qx services-changed "$b/rc-changes" && [ "$(stat -L -c %d:%i / 2>/dev/null)" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null)" ]; then
     p1=$(readlink /proc/1/exe 2>/dev/null || true)
     [ "$p1" != /init ] && [ "$p1" != "$lib/init" ] || kill -HUP 1
 fi
-# The framebuffer programs' text is Terminus of the screen's scale (screen.c);
-# font.psf, the size at scale 1, is used when those cannot be read, as in the
-# initramfs (its copy there belongs to --boot).
 base_fonts ""
 rm -f /usr/local/share/locachy/font-small.psf /usr/local/share/locachy/font-bar.psf
-# The key table of rc.conf's keymap (keytable): what each key types in the
-# direct programs, the lock and process 1's passphrase prompt (in the
-# initramfs, as the font: its copy there belongs to --boot), and the layout
-# locachy-seat gives the shared display. Its dead keys' sequences are the
-# compose table of the system's locale, as the shared display's programs
-# have them. A keymap it cannot read types US.
-# rc get prints NAME=VALUE (as locachy_rc_values reads it): the value alone.
 keymap=$("$lib/locachy-config" rc get --default us keymap)
 keymap=${keymap#keymap=}
 lang=$(sed -n 's/^LANG="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/locale.conf 2>/dev/null | tail -n 1)
@@ -863,9 +818,6 @@ if ! LC_ALL=${lang:-C} "$lib/keytable" "${keymap:-us}" /usr/local/share/locachy/
     rm -f /usr/local/share/locachy/keymap.table
     echo "make: no key table for keymap ${keymap:-us}: keys type US" >&2
 fi
-# The tables of the keymaps keyboards have of their own (settings writes
-# keyboards.conf; keys.c reads it), made again as the system's is. A keyboard
-# whose table cannot be made types as the system's (keys.c says so).
 mkdir -p /usr/local/share/locachy/keymaps
 rm -f /usr/local/share/locachy/keymaps/*.table
 if [ -f /etc/locachy/keyboards.conf ]; then
@@ -875,14 +827,9 @@ if [ -f /etc/locachy/keyboards.conf ]; then
             echo "make: no key table for keymap $k (keyboards.conf)" >&2
     done
 fi
-
 if [ "$boot_mode" -eq 1 ]; then
     /usr/local/bin/locachy-boot
-    # What all of it is built against: the packages as locachy-pkg hashes
-    # them (host_hash), so that it builds again only when they change.
     pacman -Q | sha256sum | cut -c1-16 >"$lib/built-host"
-    # source-unbuilt stays: locachy-pkg clears it under its own lock once the
-    # built tree matches the recorded source (never before that check).
     echo "make: $level: init, home, term, settings; boot files made"
 else
     echo "make: $level: home, term, settings and services (process 1 and boot files unchanged)"

@@ -121,7 +121,7 @@ static int session_apply(const struct edit_session_state *state)
     if (edit_layout_decode(&next_layout, state->layout, (int)state->nspaces) < 0) { e = EINVAL; goto fail; }
     for (size_t i = 0; i < state->ndocuments; i++) {
         const struct edit_session_document *from = &state->documents[i];
-        struct doc *d = alloc_doc();
+        struct doc *d = new_doc(0);
         if (!d) goto fail;
         prepared[i] = d;
         struct docui *u = ui_of(d);
@@ -200,16 +200,15 @@ static int session_apply(const struct edit_session_state *state)
     sidebar = state->sidebar;
     sidebar_width = state->sidebar_width;
     view_layout = next_layout;
-    split_drag = NULL;
-    sidebar_drag = tree_focus = tree_sel = tree_top = 0;
-    drag.mode = DRAG_NONE;
+    capture = CAP_NONE;
+    tree_focus = tree_sel = tree_top = 0;
     primary_pending = 0;
     bar_kind = BAR_NONE;
     bar.focus = FOCUS_VIEW;
     for (int i = 0; i < ndocs; i++) {
         struct doc *d = docs[i];
         update_name(d);
-        watch(d);
+        watch_doc(d, 1);
         language_opened(d);
         if (doc_modified(d))
             /* TRANSLATORS: %1$s is the document's path or "Untitled", %2$s is the session name. */
@@ -250,27 +249,13 @@ fail:
 /* Hash the live state without allocating another full set of buffer copies.
  * This also catches merged edits, mouse scroll, splitter drags and view-only
  * changes, not just key presses or the undo group's count. */
-static void session_hash_layout(GChecksum *sum, const struct edit_split *split)
-{
-    if (!split) {
-        const int missing = -2;
-        g_checksum_update(sum, (const guchar *)&missing, sizeof missing);
-        return;
-    }
-    g_checksum_update(sum, (const guchar *)&split->view, sizeof split->view);
-    if (split->view >= 0) return;
-    g_checksum_update(sum, (const guchar *)&split->vertical, sizeof split->vertical);
-    g_checksum_update(sum, (const guchar *)&split->ratio, sizeof split->ratio);
-    session_hash_layout(sum, split->first);
-    session_hash_layout(sum, split->second);
-}
-
 static void session_fingerprint(char digest[65])
 {
     GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
     const int workspace[] = { ndocs, nspaces, active, sidebar, sidebar_width };
     g_checksum_update(sum, (const guchar *)workspace, sizeof workspace);
-    session_hash_layout(sum, view_layout.root);
+    char *layout = edit_layout_encode(&view_layout);
+    if (layout) { g_checksum_update(sum, (const guchar *)layout, strlen(layout) + 1); free(layout); }
     for (int i = 0; i < ndocs; i++) {
         struct doc *d = docs[i];
         size_t length = doc_len(d);
@@ -414,42 +399,26 @@ static void session_startup(void)
     if (!e || e == ENOENT) (void)session_checkpoint(0, 1);
 }
 
-/* A clean session retains modified buffers, as Kate's session recovery does;
- * closing an individual document still uses its existing Save/Discard dialog. */
-static int session_quit(void)
+/* Ctrl+Q, Alt+F4 and the window's close: with a modified document, Kate's
+ * Save Documents question first, also with a session (Save, Discard,
+ * Cancel). Discarded changes are dropped from the clean exit session so the
+ * next launch does not offer to recover them; a crash still recovers from the
+ * last periodic checkpoint. */
+static int ask_quit(int confirm_modified)
 {
-    if (!session_enabled) return query_quit();
+    int mod = 0;
+    if (confirm_modified) for (int i = 0; i < ndocs; i++) mod |= doc_unsaved(docs[i]);
+    if ((mod || !session_enabled) && !query_quit()) return 0;
+    if (!session_enabled) return 1;
     if (session_blocked) {
         const char *const buttons[] = { _("&Quit Without Replacing Recovery"), _("&Cancel") };
         return ask(_("Protected Recovery"), _("This session's previous recovery is protected.\n"
                    "Use Save Session As to preserve current work in another session before quitting."),
                    buttons, 2, 1, 1) == 0;
     }
-    return session_checkpoint(1, 1) == 0;
-}
-
-/* Ctrl+Q, Alt+F4 and the window's close: with a modified document, Kate's
- * Save Documents question first, also with a session (Save, Discard,
- * Cancel). Discarded changes are dropped from the clean exit session so the
- * next launch does not offer to recover them; a crash still recovers from the
- * last periodic checkpoint. */
-static int ask_quit(void)
-{
-    int mod = 0;
-    for (int i = 0; i < ndocs; i++) mod |= doc_unsaved(docs[i]);
-    if (mod) {
-        if (!query_quit()) return 0;
-        mod = 0;
-        for (int i = 0; i < ndocs; i++) mod |= doc_unsaved(docs[i]);
-        if (mod) {
-            /* Discard: keep protected crash recovery intact, else save a clean
-             * session with discarded unsaved buffers stripped. */
-            if (!session_enabled) return 1;
-            if (session_blocked) return session_quit();
-            return session_checkpoint(1, 3) == 0;
-        }
-    }
-    return session_quit();
+    int discarded = 0;
+    if (mod) for (int i = 0; i < ndocs; i++) discarded |= doc_unsaved(docs[i]);
+    return session_checkpoint(1, discarded ? 3 : 1) == 0;
 }
 
 struct session_picker { const char *title; char **names; };
@@ -463,174 +432,120 @@ static const char *session_pick_label(int i, char *buf, size_t size, void *arg)
     return buf;
 }
 
-/* The window records NAME from now on, claimed as FD, and remembers it for
- * the next launch. With CHECKPOINT the restored state is recorded at once;
- * otherwise the next checkpoint follows the usual idle delay. */
-static void session_adopt(int fd, const char *name, int checkpoint, const char *toast)
-{
-    edit_session_disown(session_owner);
-    session_owner = fd;
-    session_enabled = 1;
-    session_last_error = 0;
-    base_copy_z(session_name, sizeof session_name, name);
-    session_next = uptime() + 2.0;
-    session_max_due = 0.0;
-    if (checkpoint) (void)session_checkpoint(0, 1);
-    int e = edit_session_select(session_name);
-    if (e) session_error(session_name, "remember selected", _("Could not remember selected session '%s': %s."), e, 1);
-    say_toast(toast);
-}
-
-/* New and Switch replace the window's documents: they must be recorded in
- * the current session first, or have nothing unsaved to lose. */
-static int session_may_replace(void)
-{
-    if (session_blocked) {
-        error_box(_("The previous recovery is protected. Use Save Session As to preserve current work first."));
-        return 0;
-    }
-    int mod = 0;
-    for (int i = 0; i < ndocs; i++) mod |= doc_unsaved(docs[i]);
-    if (!session_enabled && mod) {
-        error_box(_("This window does not record a session, so its unsaved changes would be lost.\n"
-                    "Use Save Session As to keep them in a new session first."));
-        return 0;
-    }
-    return 1;
-}
-
-static void session_create(int empty)
-{
-    struct field field = {0};
-    if (!prompt_line(_("Session name:"), &field)) return;
-    size_t len = strlen(field.s);
-    if (!len || len > EDIT_SESSION_MAX_NAME) {
-        error_box(_("A session name must contain 1 to 128 UTF-8 bytes."));
-        return;
-    }
-    char name[EDIT_SESSION_MAX_NAME + 1];
-    memcpy(name, field.s, len + 1);
-    char **names = NULL;
-    size_t count = 0;
-    int le = edit_session_list(&names, &count), exists = 0;
-    for (size_t i = 0; !le && i < count; i++) if (!strcmp(names[i], name)) exists = 1;
-    edit_session_list_free(names, count);
-    if (le) { session_error(name, "list", _("Could not list session '%s': %s."), le, 1); return; }
-    if (exists) { error_box(_("A session with that name already exists. Switch to it or choose another name.")); return; }
-    int owner = -1;
-    if ((empty && !session_may_replace()) || session_claim(name, &owner, _(SESSION_BUSY_KEPT))) return;
-    struct edit_session_space first = { .current = -1 };
-    struct edit_session_state state = {0};
-    int e;
-    if (empty) {
-        state = (struct edit_session_state){ .spaces = &first, .nspaces = 1, .sidebar = sidebar,
-                                            .sidebar_width = SIDE_DEFAULT, .layout = "0" };
-        e = session_enabled ? session_checkpoint(1, 1) : 0;
-    } else e = session_capture(&state, 0);
-    if (!e) e = edit_session_create(name, &state, 0);
-    if (empty) { if (!e) e = session_apply(&state); }
-    else edit_session_free(&state);
-    if (e) {
-        edit_session_disown(owner);
-        session_error(name, "create", _("Could not create session '%s': %s."), e, 1);
-        return;
-    }
-    if (!empty && !session_blocked && session_enabled && session_checkpoint(1, 1)) {
-        edit_session_disown(owner);
-        return;
-    }
-    session_blocked = 0;
-    session_fingerprint(session_digest);
-    session_adopt(owner, name, 0, empty ? _("New session") : _("Session saved under the new name"));
-}
-
-static void session_save_as(void)
-{
-    session_create(0);
-}
+enum session_action { SESSION_NEW, SESSION_SWITCH, SESSION_SAVE, SESSION_COPY, SESSION_DELETE };
 
 static int session_invoke(int id, void *arg)
 {
     (void)arg;
-    if (id == 0) { session_create(1); return 1; }
-    if (id == 3) { session_save_as(); return 1; }
-    if (id == 2) { if (!session_checkpoint(0, 1)) say_toast(_("Session saved")); return 1; }
-    /* Switch (id == 1) and Delete (id == 4) both pick a saved session and claim it. */
-    int remove = id == 4, picked = 0;
+    if (id == SESSION_SAVE) {
+        if (!session_checkpoint(0, 1)) say_toast(_("Session saved"));
+        return 1;
+    }
+    int create = id == SESSION_NEW || id == SESSION_COPY, remove = id == SESSION_DELETE;
+    char name[FIELD_SIZE] = "";
+    if (create) {
+        if (!prompt_line(_("Session name:"), name, sizeof name, 0)) return 1;
+        size_t len = strlen(name);
+        if (!len || len > EDIT_SESSION_MAX_NAME) {
+            error_box(_("A session name must contain 1 to 128 UTF-8 bytes."));
+            return 1;
+        }
+    }
     struct session_picker rows = { .title = remove ? _("Delete saved session") : _("Switch session") };
     size_t count = 0;
-    int le = edit_session_list(&rows.names, &count);
-    if (le) { session_error(NULL, "list", _("Could not list session '%s': %s."), le, 1); return 1; }
-    char *name = NULL;
-    if (!count) say_toast(_("No saved sessions"));
+    int e = edit_session_list(&rows.names, &count), exists = 0;
+    if (e) { session_error(create ? name : NULL, "list", _("Could not list session '%s': %s."), e, 1); return 1; }
+    if (create) {
+        for (size_t i = 0; i < count; i++) if (!strcmp(rows.names[i], name)) exists = 1;
+    } else if (!count) say_toast(_("No saved sessions"));
     else if (count >= INT_MAX / 2) session_error(NULL, "list", _("Could not list session '%s': %s."), EOVERFLOW, 1);
     else {
         /* Row zero retains the title; Down reaches the first saved session. */
+        int picked = 0;
         struct ui_pick picker = { .count = (int)count + 1, .label = session_pick_label, .arg = &rows,
             .single_click = 1, .modal.wait = edit_modal_wait, .bounds = { 2, 1, -2, -1 } };
-        if (edit_modal_result(ui_pick_run(&picker, &picked)) && picked) name = strdup(rows.names[picked - 1]);
+        if (edit_modal_result(ui_pick_run(&picker, &picked)) && picked) base_copy_z(name, sizeof name, rows.names[picked - 1]);
     }
     edit_session_list_free(rows.names, count);
-    if (!name) return 1;
-    int owner = -1;
-    if (session_enabled && !strcmp(name, session_name)) {
+    if (!*name) return 1;
+    if (exists) { error_box(_("A session with that name already exists. Switch to it or choose another name.")); return 1; }
+    if (!create && session_enabled && !strcmp(name, session_name)) {
         if (remove) error_box(_("The active session cannot be deleted. Switch to another session first."));
-        free(name);
         return 1;
+    }
+    if (id == SESSION_NEW || id == SESSION_SWITCH) {
+        int mod = 0;
+        for (int i = 0; i < ndocs; i++) mod |= doc_unsaved(docs[i]);
+        if (session_blocked || (!session_enabled && mod)) {
+            error_box(session_blocked
+                ? _("The previous recovery is protected. Use Save Session As to preserve current work first.")
+                : _("This window does not record a session, so its unsaved changes would be lost.\n"
+                    "Use Save Session As to keep them in a new session first."));
+            return 1;
+        }
     }
     const char *busy = remove
         ? _("Session '%s' is open in another edit window and cannot be deleted.\nClose that window first.")
         : _(SESSION_BUSY_KEPT);
-    if ((!remove && !session_may_replace()) || session_claim(name, &owner, busy)) {
-        free(name);
-        return 1;
-    }
+    int owner = -1;
+    if (session_claim(name, &owner, busy)) return 1;
     if (remove) {
         const char *const buttons[] = { _("&Delete Session"), _("&Cancel") };
         char text[512];
         snprintf(text, sizeof text, _("Delete session '%s', including its unsaved recovery buffers?\n"
                  "This does not delete any document files."), name);
         if (ask(_("Delete Session"), text, buttons, 2, 1, 1) == 0) {
-            int e = edit_session_remove(name);
+            e = edit_session_remove(name);
             if (e) session_error(name, "delete", _("Could not delete session '%s': %s."), e, 1);
             else say_toast(_("Session deleted"));
         }
-        edit_session_disown(owner);
     } else {
-        struct edit_session_state target = {0};
-        int e = edit_session_load(name, &target);
-        if (!e && target.recovered) {
+        struct edit_session_space first = { .current = -1 };
+        struct edit_session_state state = {0};
+        int confirmed = 1;
+        if (id == SESSION_NEW)
+            state = (struct edit_session_state){ .spaces = &first, .nspaces = 1, .sidebar = sidebar,
+                                                .sidebar_width = SIDE_DEFAULT, .layout = "0" };
+        else if (id == SESSION_COPY) e = session_capture(&state, 0);
+        else if (!(e = edit_session_load(name, &state)) && state.recovered) {
             const char *const buttons[] = { _("&Restore"), _("&Cancel") };
-            if (ask(_("Recover Session"), _("This session has an unclean checkpoint. Restore all its unsaved documents?"),
-                    buttons, 2, 0, 1) != 0) {
-                edit_session_free(&target);
-                edit_session_disown(owner);
-                free(name);
-                return 1;
-            }
+            confirmed = ask(_("Recover Session"), _("This session has an unclean checkpoint. Restore all its unsaved documents?"),
+                            buttons, 2, 0, 1) == 0;
         }
-        if (!e && session_enabled) e = session_checkpoint(1, 1);
-        if (!e) e = session_apply(&target);
-        edit_session_free(&target);
-        if (e) {
-            edit_session_disown(owner);
-            session_error(name, "switch", _("Could not switch session '%s': %s."), e, 1);
-        } else {
-            session_adopt(owner, name, 1, _("Session switched"));
+        if (confirmed && !e) {
+            if (id != SESSION_COPY && session_enabled) e = session_checkpoint(1, 1);
+            if (!e && create) e = edit_session_create(name, &state, 0);
+            if (!e && id != SESSION_COPY) e = session_apply(&state);
+        }
+        if (id != SESSION_NEW) edit_session_free(&state);
+        if (e) session_error(name, create ? "create" : "switch",
+            create ? _("Could not create session '%s': %s.") : _("Could not switch session '%s': %s."), e, 1);
+        else if (confirmed && (id != SESSION_COPY || session_blocked || !session_enabled || !session_checkpoint(1, 1))) {
+            if (create) { session_blocked = 0; session_fingerprint(session_digest); }
+            edit_session_disown(session_owner);
+            session_owner = owner; owner = -1;
+            session_enabled = 1; session_last_error = 0;
+            base_copy_z(session_name, sizeof session_name, name);
+            session_next = uptime() + 2.0; session_max_due = 0.0;
+            if (!create) (void)session_checkpoint(0, 1);
+            if ((e = edit_session_select(session_name)))
+                session_error(session_name, "remember selected", _("Could not remember selected session '%s': %s."), e, 1);
+            say_toast(id == SESSION_NEW ? _("New session") :
+                      create ? _("Session saved under the new name") : _("Session switched"));
         }
     }
-    free(name);
+    edit_session_disown(owner);
     return 1;
 }
 
 static void session_menu(void)
 {
     static const struct ui_command actions[] = {
-        { .id = 0, .projections = UI_CMD_MENU, .name = N_("New Session...") },
-        { .id = 1, .projections = UI_CMD_MENU, .name = N_("Switch Session...") },
-        { .id = 2, .projections = UI_CMD_MENU, .name = N_("Save Session") },
-        { .id = 3, .projections = UI_CMD_MENU, .name = N_("Save Session As...") },
-        { .id = 4, .projections = UI_CMD_MENU, .name = N_("Delete Session...") },
+        { .id = SESSION_NEW, .projections = UI_CMD_MENU, .name = N_("New Session...") },
+        { .id = SESSION_SWITCH, .projections = UI_CMD_MENU, .name = N_("Switch Session...") },
+        { .id = SESSION_SAVE, .projections = UI_CMD_MENU, .name = N_("Save Session") },
+        { .id = SESSION_COPY, .projections = UI_CMD_MENU, .name = N_("Save Session As...") },
+        { .id = SESSION_DELETE, .projections = UI_CMD_MENU, .name = N_("Delete Session...") },
     };
     edit_modal_result(ui_command_menu(&(struct ui_command_set){ actions, 5, session_invoke, NULL }, 2, 2));
 }

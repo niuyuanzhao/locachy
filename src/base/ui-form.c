@@ -483,11 +483,6 @@ static int ui_pick_step(const struct ui_pick *p, struct ui_pick_state *s, const 
     return 2;
 }
 
-static void ui_pick_dispose(struct ui_pick_state *s)
-{
-    free(s->items);
-}
-
 static int pick_run(const struct ui_pick *p, const char *const *strings, int *chosen)
 {
     if (!p || (!p->count_fn && p->count < 0)) return 0;
@@ -507,7 +502,7 @@ static int pick_run(const struct ui_pick *p, const char *const *strings, int *ch
             if (p->after_step(item, p->arg)) break;
         }
     }
-    ui_pick_dispose(&s);
+    free(s.items);
     return result;
 }
 

@@ -344,7 +344,7 @@ SERIAL='SIGTERM to process IDs read back from fixture cgroup.procs files (a reus
 # The input method's keys per mode (English, Chinese, direct, a window) with a double of Rime's session.
 build ime-keys -DCONFIG_IME -I"$src/tools/rime-double" "$src/tools/test-ime-keys.c"
 run ime-keys "$out/ime-keys"
-for test in key-actions keys-name keyboard-devices term-clipboard screen-mirror modules-event monitor-modes lock-layout panel-hits bar-tablet tablet-input-match osk gamepad; do
+for test in key-actions keys-name keyboard-devices term-clipboard screen-mirror modules-event monitor-modes lock-layout panel-hits bar-tablet tablet-input-match osk gamepad periph-proto; do
     build "$test" "$src/tools/test-$test.c"
     run "$test" "$out/$test"
 done
@@ -483,6 +483,30 @@ run host-notify timeout 30 dbus-run-session -- "$out/host-notify"
 build power-dbus-bridge -DCONFIG_GIO "${gio_cflags[@]}" "$src/progs/power-dbus.c" "${gio_libs[@]}"
 build power-dbus -DCONFIG_GIO "${gio_cflags[@]}" "$src/tools/test-power-dbus.c" "${gio_libs[@]}"
 run power-dbus timeout 30 "$out/power-dbus" "$out/power-dbus-bridge"
+if pkg-config --exists json-c openssl; then
+    mapfile -t ssl_cflags < <(pkg --cflags openssl)
+    mapfile -t ssl_libs < <(pkg --libs openssl)
+    periph_cflags=("${json_cflags[@]}" "${ssl_cflags[@]}")
+    periph_libs=("${json_libs[@]}" "${ssl_libs[@]}")
+    if pkg-config --exists libpipewire-0.3; then
+        mapfile -t pw_cflags < <(pkg --cflags libpipewire-0.3)
+        mapfile -t pw_libs < <(pkg --libs libpipewire-0.3)
+        periph_cflags+=(-DCONFIG_PERIPH_PIPEWIRE "${pw_cflags[@]}")
+        periph_libs+=("${pw_libs[@]}")
+    fi
+    if pkg-config --exists libavcodec libavutil libswscale; then
+        mapfile -t ff_cflags < <(pkg --cflags libavcodec libavutil libswscale)
+        mapfile -t ff_libs < <(pkg --libs libavcodec libavutil libswscale)
+        periph_cflags+=(-DCONFIG_PERIPH_FFMPEG "${ff_cflags[@]}")
+        periph_libs+=("${ff_libs[@]}")
+    fi
+    build periphd-bin "${periph_cflags[@]}" "$src/progs/periphd.c" "$src/progs/periph-hid.c" \
+        "$src/progs/periph-cam.c" "${periph_libs[@]}"
+    build periphd "${json_cflags[@]}" "${ssl_cflags[@]}" "$src/tools/test-periphd.c" "${json_libs[@]}" "${ssl_libs[@]}"
+    run periphd timeout 30 "$out/periphd" "$out/periphd-bin"
+else
+    skip periphd 'json-c and openssl are not both installed'
+fi
 build drives-state "$src/tools/test-drives-state.c" -lblkid
 run drives-state "$out/drives-state" "$out/drives-fixtures"
 build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c" -lblkid
@@ -575,6 +599,42 @@ SERIAL='TLS cases on loopback TCP ports 30000+PID%20000 and up, in the shared ne
 check extdisplay-discovery sh "$src/tools/test-extdisplay-discovery.sh" "$out/extdisplay-discovery"
 # Its touch and tablet input: capability negotiation, the JSON formatters, the droppable rules, the raw direct queue.
 check extdisplay-input sh "$src/tools/test-extdisplay-input.sh"
+if pkg-config --exists libavcodec libavutil libswscale json-c; then
+    mapfile -t enc_cflags < <(pkg --cflags libavcodec libavutil libswscale)
+    mapfile -t enc_libs < <(pkg --libs libavcodec libavutil libswscale)
+    build extdisplay-encode -I"$src/progs" "${enc_cflags[@]}" "${json_cflags[@]}" \
+        "$src/tools/test-extdisplay-encode.c" "$src/progs/extdisplay-encode.c" \
+        "$src/progs/extdisplay-decode.c" "$src/progs/extdisplay-protocol.c" \
+        "${enc_libs[@]}" "${json_libs[@]}"
+    run extdisplay-encode timeout 60 "$out/extdisplay-encode"
+    if pkg-config --exists libva libva-drm; then
+        mapfile -t va_cflags < <(pkg --cflags libva libva-drm)
+        mapfile -t va_libs < <(pkg --libs libva libva-drm)
+        build extdisplay-encode-vaapi -DCONFIG_VAAPI -I"$src/progs" "${enc_cflags[@]}" "${va_cflags[@]}" "${json_cflags[@]}" \
+            "$src/tools/test-extdisplay-encode.c" "$src/progs/extdisplay-encode.c" \
+            "$src/progs/extdisplay-decode.c" "$src/progs/extdisplay-protocol.c" \
+            "${enc_libs[@]}" "${va_libs[@]}" "${json_libs[@]}"
+        run extdisplay-encode-vaapi timeout 60 "$out/extdisplay-encode-vaapi"
+    fi
+    if pkg-config --exists openssl xkbcommon wayland-client; then
+        mapfile -t snd_ssl_cflags < <(pkg --cflags openssl)
+        mapfile -t snd_ssl_libs < <(pkg --libs openssl)
+        mapfile -t snd_wl_cflags < <(pkg --cflags xkbcommon wayland-client)
+        mapfile -t snd_wl_libs < <(pkg --libs xkbcommon wayland-client)
+        build extdisplay-sender-bin -I"$src/progs" "${enc_cflags[@]}" "${json_cflags[@]}" "${snd_ssl_cflags[@]}" "${snd_wl_cflags[@]}" \
+            "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-protocol.c" \
+            "${enc_libs[@]}" "${json_libs[@]}" "${snd_ssl_libs[@]}" "${snd_wl_libs[@]}"
+        build extdisplay-sender -pthread -I"$src/progs" "${json_cflags[@]}" "${snd_ssl_cflags[@]}" \
+            "$src/tools/test-extdisplay-sender.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-protocol.c" \
+            "${json_libs[@]}" "${snd_ssl_libs[@]}"
+        run extdisplay-sender timeout 60 "$out/extdisplay-sender" "$out/extdisplay-sender-bin"
+    else
+        skip extdisplay-sender 'openssl, xkbcommon and wayland-client are not all installed'
+    fi
+else
+    skip extdisplay-encode 'FFmpeg (libavcodec, libavutil, libswscale) and json-c are not all installed'
+    skip extdisplay-sender 'FFmpeg (libavcodec, libavutil, libswscale) and json-c are not all installed'
+fi
 SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root pass; compute uses it too)' \
     check peers bash "$src/tools/test-peers.sh" "$out/peers"
 SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root pass; peers uses it too)' \

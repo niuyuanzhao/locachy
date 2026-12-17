@@ -1,6 +1,6 @@
 /* Per-view folding, included after struct tab (which owns `folding`).
  * Geometry stays in edit.c: move_rows/draw_text consume fold_next/prev,
- * jumps call fold_reveal, and a gutter click calls fold_toggle. This is
+ * jumps call fold_reveal, and a gutter click calls fold_action. This is
  * deliberately not document-global: split views can fold independently.
  * No backend node pointer survives a syntax edit; snapshots own their data. */
 struct fold_hidden {
@@ -182,10 +182,17 @@ static inline int fold_marker(const struct tab *t, size_t line)
     return i == SIZE_MAX ? 0 : f->closed[i] ? '+' : '-';
 }
 
-static inline int fold_apply(struct tab *t, size_t index, int collapse, int recursive, int all)
+enum fold_target { FOLD_HEADER, FOLD_CARET, FOLD_TOP };
+enum fold_change { FOLD_TOGGLE = -1, FOLD_OPEN, FOLD_CLOSE };
+
+static inline int fold_action(struct tab *t, enum fold_target target, size_t line,
+                              enum fold_change collapse, int recursive)
 {
     struct edit_folding *f = fold_sync(t);
     if (!f || !f->live) return 0;
+    int all = target == FOLD_TOP;
+    size_t index = all ? 0 : target == FOLD_HEADER ? fold_find(f, line, 1) :
+                   syntax_fold_at(f->ranges, f->count, buffer_line_of(&t->doc->buf, t->cursor));
     if (!all && index >= f->count) return 0;
     if (collapse < 0) collapse = !f->closed[index];
     int changed = 0;
@@ -198,23 +205,6 @@ static inline int fold_apply(struct tab *t, size_t index, int collapse, int recu
     }
     fold_hidden_rebuild(f, t);
     return changed;
-}
-
-static inline int fold_toggle(struct tab *t, size_t line, int recursive)
-{
-    return fold_apply(t, fold_find(fold_sync(t), line, 1), -1, recursive, 0);
-}
-
-static inline int fold_current(struct tab *t, int collapse, int recursive)
-{
-    struct edit_folding *f = fold_sync(t);
-    size_t i = f && f->live ? syntax_fold_at(f->ranges, f->count, buffer_line_of(&t->doc->buf, t->cursor)) : SIZE_MAX;
-    return fold_apply(t, i, collapse, recursive, 0);
-}
-
-static inline int fold_top_level(struct tab *t, int collapse, int recursive)
-{
-    return fold_apply(t, 0, collapse, recursive, 1);
 }
 
 /* Search/goto/direct cursor positioning reveals exactly the ancestors

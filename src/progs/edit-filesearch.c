@@ -44,13 +44,14 @@ struct edit_filesearch {
     size_t used, count, capacity, bytes;
     struct edit_filematch *matches;
     struct edit_filesearch_stats stats;
-    char *pattern;
+    struct search pattern;
+    char *source_pattern;
     int mode, match_case;
 };
 struct worker {
     int fd, stopped, warned;
     const struct edit_filesearch_options *o;
-    struct search search;
+    struct search *search;
     struct edit_filesearch_stats stats;
     size_t matches, bytes;
     GHashTable *directories, *overlays;
@@ -138,13 +139,11 @@ static int load_snapshot(const char *path, int follow, struct edit_file_image *i
     if (fd < 0) return errno;
     int err = file_load_fd(fd, FILE_MAX, -1, 0, image);
     close(fd);
-    return err == EISDIR ? EINVAL : err;
-}
-static int binary_text(const char *text, size_t len)
-{
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)text[i];
-        if (c < 32 && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v') return 1;
+    if (err) return err == EISDIR ? EINVAL : err;
+    if (image->flags & FILE_BROKEN) return EILSEQ;
+    for (size_t i = 0; i < image->length; i++) {
+        unsigned char c = (unsigned char)image->text[i];
+        if (c < 32 && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v') return EILSEQ;
     }
     return 0;
 }
@@ -171,6 +170,58 @@ static int selected(struct worker *w, const char *rel, const char *name, int dir
     if (glob_list(w->o->exclude, rel, name, dir)) return 0;
     return dir || !w->o->include || !*w->o->include || glob_list(w->o->include, rel, name, 0);
 }
+struct file_matches {
+    struct worker *worker;
+    struct buffer *buf;
+    const char *path, *text;
+    const uint8_t *digest;
+    uint8_t text_digest[DIGEST_SIZE];
+    size_t len, cursor, line, col;
+    int overlay;
+};
+
+static int emit_file_match(struct search *search, size_t start, size_t end, void *arg)
+{
+    (void)search;
+    struct file_matches *m = arg;
+    struct worker *w = m->worker;
+    const char *path = m->path, *text = m->text;
+    size_t len = m->len;
+    while (m->cursor < start) {
+        size_t step;
+        uint32_t cp = text_decode(text + m->cursor, len - m->cursor, &step);
+        m->cursor += step;
+        if (cp == '\n') { m->line++; m->col = 1; } else m->col++;
+    }
+    size_t lno = buffer_line_of(m->buf, start);
+    size_t ls = buffer_line_start(m->buf, lno), le = ls + buffer_line_length(m->buf, lno);
+    size_t first = start - ls > 160 ? start - 160 : ls;
+    while (first < start && ((unsigned char)text[first] & 0xC0) == 0x80) first++;
+    size_t stop = le - first > PREVIEW_MAX ? first + PREVIEW_MAX : le;
+    while (stop > first && stop < len && ((unsigned char)text[stop] & 0xC0) == 0x80) stop--;
+    char preview[PREVIEW_MAX + 1];
+    size_t vn = stop - first, pn = strlen(path), n = 82 + pn + vn;
+    memcpy(preview, text + first, vn); preview[vn] = '\0';
+    for (size_t i = 0; i < vn; i++) if ((unsigned char)preview[i] < 32) preview[i] = ' ';
+    if (n > FRAME_MAX) { warning(w, path, ENAMETOOLONG); return 1; }
+    if (w->matches == RESULTS_MAX || n + sizeof(struct edit_filematch) > RESULTS_BYTES - w->bytes) {
+        text_frame(w->fd, MSG_ERROR, _("Search result limit reached (100000 matches / 64 MiB)"));
+        w->stopped = 1; return 1;
+    }
+    unsigned char *p = malloc(n);
+    if (!p) { w->stopped = 1; text_frame(w->fd, MSG_ERROR, _("No memory")); return 1; }
+    p[0] = MSG_MATCH; p[1] = m->overlay;
+    put32(p + 2, (uint32_t)pn); put32(p + 6, (uint32_t)vn);
+    put64(p + 10, start); put64(p + 18, end); put64(p + 26, m->line); put64(p + 34, m->col);
+    memcpy(p + 42, m->digest, 20); memcpy(p + 62, m->text_digest, 20);
+    memcpy(p + 82, path, pn); memcpy(p + 82 + pn, preview, vn);
+    int rc = frame(w->fd, p, n);
+    free(p);
+    w->matches++; w->bytes += n + sizeof(struct edit_filematch);
+    if (rc) { w->stopped = 1; return 1; }
+    return 0;
+}
+
 static void scan_file(struct worker *w, const char *path, const char *source, size_t source_len)
 {
     struct edit_file_image image = {0};
@@ -180,10 +231,8 @@ static void scan_file(struct worker *w, const char *path, const char *source, si
         file_blob_digest(source, source_len, image.digest);
     } else {
         int err = load_snapshot(path, w->o->follow_links, &image);
-        if (err) { w->stats.skipped++; warning(w, path, err); return; }
-        if ((image.flags & FILE_BROKEN) || binary_text(image.text, image.length)) {
-            w->stats.binary++; free(image.text); return;
-        }
+        if (err == EILSEQ) { w->stats.binary++; free(image.text); return; }
+        if (err) { w->stats.skipped++; warning(w, path, err); free(image.text); return; }
     }
     w->stats.files++;
     const char *text = source ? source : image.text;
@@ -192,45 +241,10 @@ static void scan_file(struct worker *w, const char *path, const char *source, si
     if (buffer_init(&b) < 0 || buffer_set(&b, text, len) < 0) {
         buffer_free(&b); warning(w, path, ENOMEM); free(image.text); return;
     }
-    uint8_t td[20]; file_blob_digest(text, len, td);
-    size_t at = 0, cursor = 0, line = 1, col = 1, start, end;
-    while (!w->stopped && search_find(&w->search, &b, at, 0, 0, len, &start, &end)) {
-        while (cursor < start) {
-            size_t step;
-            uint32_t cp = text_decode(text + cursor, len - cursor, &step);
-            cursor += step;
-            if (cp == '\n') { line++; col = 1; } else col++;
-        }
-        size_t lno = buffer_line_of(&b, start);
-        size_t ls = buffer_line_start(&b, lno), le = ls + buffer_line_length(&b, lno);
-        size_t first = start - ls > 160 ? start - 160 : ls;
-        while (first < start && ((unsigned char)text[first] & 0xC0) == 0x80) first++;
-        size_t stop = le - first > PREVIEW_MAX ? first + PREVIEW_MAX : le;
-        while (stop > first && stop < len && ((unsigned char)text[stop] & 0xC0) == 0x80) stop--;
-        char preview[PREVIEW_MAX + 1];
-        size_t vn = stop - first, pn = strlen(path), n = 82 + pn + vn;
-        memcpy(preview, text + first, vn); preview[vn] = '\0';
-        for (size_t i = 0; i < vn; i++) if ((unsigned char)preview[i] < 32) preview[i] = ' ';
-        if (n > FRAME_MAX) { warning(w, path, ENAMETOOLONG); break; }
-        if (w->matches == RESULTS_MAX || n + sizeof(struct edit_filematch) > RESULTS_BYTES - w->bytes) {
-            text_frame(w->fd, MSG_ERROR, _("Search result limit reached (100000 matches / 64 MiB)"));
-            w->stopped = 1; break;
-        }
-        unsigned char *p = malloc(n);
-        if (!p) { w->stopped = 1; text_frame(w->fd, MSG_ERROR, _("No memory")); break; }
-        p[0] = MSG_MATCH; p[1] = (unsigned char)(source != NULL);
-        put32(p + 2, (uint32_t)pn); put32(p + 6, (uint32_t)vn);
-        put64(p + 10, start); put64(p + 18, end); put64(p + 26, line); put64(p + 34, col);
-        memcpy(p + 42, image.digest, 20); memcpy(p + 62, td, 20);
-        memcpy(p + 82, path, pn); memcpy(p + 82 + pn, preview, vn);
-        int rc = frame(w->fd, p, n);
-        free(p);
-        w->matches++; w->bytes += n + sizeof(struct edit_filematch);
-        if (rc) { w->stopped = 1; break; }
-        if (end > start) at = end;
-        else if (start < len) at = buffer_next_char(&b, start);
-        else break;
-    }
+    struct file_matches m = { .worker = w, .buf = &b, .path = path, .text = text,
+        .digest = image.digest, .len = len, .line = 1, .col = 1, .overlay = source != NULL };
+    file_blob_digest(text, len, m.text_digest);
+    if (!w->stopped) search_each(w->search, &b, 0, len, emit_file_match, &m);
     buffer_free(&b);
     free(image.text);
 }
@@ -246,10 +260,11 @@ static void run_worker(int fd, const struct edit_filesearch_options *o)
     if (base_child_prepare_fds(&keep, 1, 0) < 0) return;
     fd = keep.dst;
     if (drop_user()) { text_frame(fd, MSG_ERROR, _("Cannot permanently switch file search to uid 1000")); return; }
-    struct worker w = {.fd = fd, .o = o};
-    if (search_compile(&w.search, o->pattern, o->mode, o->match_case) < 0) {
-        text_frame(fd, MSG_ERROR, w.search.error); search_free(&w.search); return;
+    struct search pattern = {0};
+    if (search_compile(&pattern, o->pattern, o->mode, o->match_case) < 0) {
+        text_frame(fd, MSG_ERROR, pattern.error); search_free(&pattern); return;
     }
+    struct worker w = {.fd = fd, .o = o, .search = &pattern};
     w.directories = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     w.overlays = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (size_t i = 0; i < o->noverlays; i++) {
@@ -351,7 +366,7 @@ static void run_worker(int fd, const struct edit_filesearch_options *o)
     put64(done + 1, w.stats.files); put64(done + 9, w.stats.binary);
     put64(done + 17, w.stats.skipped); put64(done + 25, w.stats.errors);
     if (!w.stopped) (void)frame(fd, done, sizeof done);
-    g_hash_table_unref(w.overlays); g_hash_table_unref(w.directories); search_free(&w.search);
+    g_hash_table_unref(w.overlays); g_hash_table_unref(w.directories); search_free(&pattern);
 }
 
 struct edit_filesearch *edit_filesearch_start(const struct edit_filesearch_options *o, char *error, size_t size)
@@ -389,8 +404,9 @@ struct edit_filesearch *edit_filesearch_start(const struct edit_filesearch_optio
     }
     struct edit_filesearch *s = calloc(1, sizeof *s);
     if (!s) { base_copy_z(error, size, _("No memory")); return NULL; }
-    s->fd = -1; s->pattern = strdup(o->pattern); s->mode = o->mode; s->match_case = o->match_case;
-    if (!s->pattern) { free(s); base_copy_z(error, size, _("No memory")); return NULL; }
+    s->fd = -1;
+    s->source_pattern = strdup(o->pattern); s->mode = o->mode; s->match_case = o->match_case;
+    if (!s->source_pattern) { free(s); base_copy_z(error, size, _("No memory")); return NULL; }
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0) {
         base_copy_z(error, size, strerror(errno)); edit_filesearch_free(s); return NULL;
@@ -407,27 +423,25 @@ struct edit_filesearch *edit_filesearch_start(const struct edit_filesearch_optio
     }
     return s;
 }
-static void reap(struct edit_filesearch *s)
+static void stop_or_reap(struct edit_filesearch *s, int kill_worker)
 {
     if (s->pid > 0) {
-        int status;
-        pid_t p = waitpid(s->pid, &status, WNOHANG);
-        if (p == s->pid || (p < 0 && errno == ECHILD)) s->pid = 0;
+        if (kill_worker) {
+            (void)kill(s->pid, SIGKILL);
+            while (waitpid(s->pid, NULL, 0) < 0 && errno == EINTR) {}
+            s->pid = 0;
+        } else {
+            int status;
+            pid_t p = waitpid(s->pid, &status, WNOHANG);
+            if (p == s->pid || (p < 0 && errno == ECHILD)) s->pid = 0;
+        }
     }
-}
-static void stop_worker(struct edit_filesearch *s)
-{
-    if (s->pid > 0) {
-        (void)kill(s->pid, SIGKILL);
-        while (waitpid(s->pid, NULL, 0) < 0 && errno == EINTR) {}
-        s->pid = 0;
-    }
-    if (s->fd >= 0) { close(s->fd); s->fd = -1; }
+    if (kill_worker && s->fd >= 0) { close(s->fd); s->fd = -1; }
 }
 int edit_filesearch_read(struct edit_filesearch *s)
 {
     if (!s) return -1;
-    reap(s);
+    stop_or_reap(s, 0);
     if (s->done) return *s->error ? -1 : 0;
     size_t budget = READ_BUDGET;
     int changed = 0;
@@ -486,12 +500,11 @@ int edit_filesearch_read(struct edit_filesearch *s)
         }
         s->used += (size_t)n; budget -= (size_t)n;
     }
-    reap(s);
-    if (s->done) stop_worker(s);
+    stop_or_reap(s, s->done);
     return *s->error ? -1 : changed;
 malformed:
     base_copy_z(s->error, sizeof s->error, _("Malformed or oversized file search result")); s->done = 1;
-    stop_worker(s);
+    stop_or_reap(s, 1);
     return -1;
 }
 int edit_filesearch_fd(const struct edit_filesearch *s) { return s ? s->fd : -1; }
@@ -500,16 +513,12 @@ const char *edit_filesearch_error(const struct edit_filesearch *s) { return s ? 
 const char *edit_filesearch_warning(const struct edit_filesearch *s) { return s ? s->warning : ""; }
 size_t edit_filesearch_count(const struct edit_filesearch *s) { return s ? s->count : 0; }
 struct edit_filematch *edit_filesearch_match(struct edit_filesearch *s, size_t i) { return s && i < s->count ? &s->matches[i] : NULL; }
-struct edit_filesearch_stats edit_filesearch_stats(const struct edit_filesearch *s)
-{
-    return s ? s->stats : (struct edit_filesearch_stats){0};
-}
 void edit_filesearch_free(struct edit_filesearch *s)
 {
     if (!s) return;
-    stop_worker(s);
+    stop_or_reap(s, 1);
     for (size_t i = 0; i < s->count; i++) { free(s->matches[i].path); free(s->matches[i].preview); }
-    free(s->matches); free(s->pattern); free(s);
+    free(s->matches); search_free(&s->pattern); free(s->source_pattern); free(s);
 }
 
 /* One-file preparation is explicit, separate from the asynchronous scan. The
@@ -543,7 +552,6 @@ static int user_snapshot(const char *path, char **text, size_t *len, struct file
         struct edit_file_image image = {0};
         int err = drop_user();
         if (!err) err = load_snapshot(path, 1, &image);
-        if (!err && ((image.flags & FILE_BROKEN) || binary_text(image.text, image.length))) err = EILSEQ;
         put32(header, (uint32_t)err); put64(header + 4, image.length);
         put32(header + 12, (uint32_t)image.format.encoding);
         put32(header + 16, (uint32_t)image.format.bom);
@@ -615,10 +623,12 @@ int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const c
     struct file_format format = {ENC_UTF8, 0, EOL_LF};
     uint8_t digest[20], td[20];
     int err = recheck(path, &current, &len, &owned, &format, first->digest, first->text_digest, digest, td);
-    struct buffer b = {0}; struct search search = {0};
+    struct buffer b = {0};
     struct replacement *r = NULL;
     if (!err && (buffer_init(&b) < 0 || buffer_set(&b, current, len) < 0)) err = ENOMEM;
-    if (!err && search_compile(&search, s->pattern, s->mode, s->match_case) < 0) err = EINVAL;
+    /* The worker compiles under the user's IDs. The editor only needs its
+     * own copy for checked replacements, and reuses it across files. */
+    if (!err && !s->pattern.re && search_compile(&s->pattern, s->source_pattern, s->mode, s->match_case) < 0) err = EINVAL;
     if (!err && !(r = calloc(count, sizeof *r))) err = ENOMEM;
     size_t used = 0, previous = 0, output_len = len;
     for (size_t i = 0; i < s->count && !err; i++) {
@@ -627,9 +637,9 @@ int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const c
         size_t start, end;
         if (memcmp(m->digest, digest, 20) || memcmp(m->text_digest, td, 20) || m->from_buffer != first->from_buffer ||
             m->start < previous || m->end < m->start || m->end > len ||
-            !search_find(&search, &b, m->start, 0, 0, len, &start, &end) || start != m->start || end != m->end) { err = ESTALE; break; }
+            !search_find(&s->pattern, &b, m->start, 0, 0, len, &start, &end) || start != m->start || end != m->end) { err = ESTALE; break; }
         size_t rn;
-        char *replacement = search_replacement(&search, &b, replace, (int)used + 1, &rn);
+        char *replacement = search_replacement(&s->pattern, &b, replace, (int)used + 1, &rn);
         if (!replacement) { err = ENOMEM; break; }
         if (rn > FILE_MAX - (output_len - (end - start))) { free(replacement); err = EFBIG; break; }
         output_len = output_len - (end - start) + rn;
@@ -645,7 +655,7 @@ int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const c
         }
     }
     for (size_t i = 0; i < used; i++) free((char *)r[i].text);
-    free(r); search_free(&search); buffer_free(&b); free(owned);
+    free(r); buffer_free(&b); free(owned);
     if (err) {
         edit_filesearch_plan_free(plan);
         base_copy_z(error, size, err == ESTALE ? _("File or buffer changed since the search; search again") : strerror(err));

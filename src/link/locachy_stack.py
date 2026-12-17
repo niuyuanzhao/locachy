@@ -1,36 +1,4 @@
-"""locachy_stack: LOCachy's stacked repositories, resolved by one rule.
-
-locachy-repos lists LOCachy's repositories as layers: CachyOS's optimised
-builds, then ALHP's, then [cachyos], then Arch's. pacman alone takes a package
-from the first repository that has it. So a layer that has not yet rebuilt a
-new release keeps the old one, and its sonames, in front of the newer one below
-it: ALHP's openssl 3 and the tor built on it, above Arch's openssl 4.
-
-The stack means something else. Of the same release, the optimised build wins;
-of different versions, the newer one; once a layer has caught up, it is on top
-again. Rebuild layers extend the pkgrel of the release they rebuild (3.6.5-1.1
-for Arch's 3.6.5-1). libalpm's own version comparison, with the layer order
-breaking only an exact tie, is therefore that rule.
-
-merge() reads the databases as pacman fetched them and writes a second set in
-which each repository holds only the packages it wins; pacman's own rule then
-picks exactly those. The fetched set stays as it is, so that pacman's next
-refresh still compares it with the mirrors. A database that loses nothing is
-copied with its signature and its time. One that is rewritten gets none:
-SigLevel's DatabaseOptional reads it unsigned, and it was verified when it was
-fetched. It is dated at the epoch, so that a refresh over it fetches it whole
-(merge).
-
-LOCachy reads the repositories only through such a set:
-- the update plan (locachy-pkg), and with it the transaction snapshot and the
-  databases published to the host;
-- the fresh root (make-root.sh);
-- the repository check (locachy-repos).
-
-record() notes the databases LOCachy published to the host.
-published_mismatch() tells locachy-pacman-guard when a pacman -Sy typed by hand
-has replaced them with the raw ones, on which pacman resolves the stack
-first-repository-first.
+"""locachy_stack: resolve LOCachy's stacked repositories newest-version-first (layer order breaks ties).
 
   python3 -I locachy_stack.py merge --config FILE --from SYNC_DIR --to SYNC_DIR
   python3 -I locachy_stack.py record --sync SYNC_DIR --file RECORD
@@ -413,16 +381,6 @@ def rewrite_pacman_conf_sections(text, *, drop=(), extra_sections=(), inject_opt
     return "".join(out)
 
 
-def _write_fallback_config(src_config, dst_config, overrides):
-    """Copy pacman.conf, replacing Server/Include lines only in overridden repo sections."""
-    text = Path(src_config).read_text(encoding="utf-8", errors="replace")
-    rewritten = rewrite_pacman_conf_sections(text, drop=dict.fromkeys(overrides, ("Server", "Include")),
-                                             inject_options={repo: [f"Server = {url}" for url in urls]
-                                                             for repo, urls in overrides.items()})
-    Path(dst_config).write_text(rewritten, encoding="utf-8")
-    os.chmod(dst_config, 0o644)
-
-
 def _fingerprints(directory):
     """{name: [sha256, mtime_ns]} of each regular file in directory, None for
     any other entry; {} when there is no such directory."""
@@ -430,46 +388,30 @@ def _fingerprints(directory):
         names = sorted(os.listdir(directory))
     except FileNotFoundError:
         return {}
-    found = {}
-    for name in names:
-        path = os.path.join(directory, name)
-        found[name] = ([locachy_config.sha256_file(path), os.stat(path).st_mtime_ns]
-                       if os.path.isfile(path) and not os.path.islink(path) else None)
-    return found
+    return {name: ([locachy_config.sha256_file(path), os.stat(path).st_mtime_ns]
+                   if os.path.isfile(path := os.path.join(directory, name)) and not os.path.islink(path) else None)
+            for name in names}
 
 
 def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
                  disable_sandbox_filesystem=False, repos=None,
                  local_db=None, gpgdir=None, show_output=False, merge_view=None):
-    """Refresh private raw databases in a fresh staging directory, then merge;
-    keep the raw view.
-
-    Staged first: each NAME.db (with its NAME.db.sig) exactly as the last
-    merge's record (stack-merge.json beside raw/sync) has it, bytes and mirror
-    time; never a .part or unrecorded file. pacman -Sy (not -Syy) then fetches
-    a database only when the mirror's is newer (If-Modified-Since) and verifies
-    every one, a kept one against the signature the mirror serves now. A
-    repository that fails verification with its kept copy is fetched again
-    whole; one whose fetched database has an invalid PGP signature (libalpm
-    does not fall back) is retried visibly on its next mirror(s), SigLevel
-    unchanged. When the databases, repositories, this module and the merged
-    view all match the record, the merge is skipped. merge_view must merge
-    raw/sync into dbpath/sync over the repositories of repos or config, as
-    merge_linked does.
-    """
+    """Refresh private raw databases in a fresh staging directory, then merge."""
     raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(dbpath, "raw")
     raw_sync, raw_local = os.path.join(raw, "sync"), os.path.join(raw, "local")
     target, local = os.path.join(dbpath, "sync"), os.path.join(dbpath, "local")
     os.makedirs(raw_sync, mode=0o755, exist_ok=True)
-    if local_db is None:
+    if local_db is not None:
+        local_db = os.fspath(local_db)
+        if not os.path.lexists(raw_local):
+            os.symlink(local_db, raw_local)
+        elif not os.path.islink(raw_local) or os.path.realpath(raw_local) != os.path.realpath(local_db):
+            raise RuntimeError(f"{raw_local} is not the checked view's local database link")
+    else:
         for path in (raw_local, local):
             os.makedirs(path, mode=0o755, exist_ok=True)
             if os.path.islink(path):
                 raise RuntimeError(f"{path} is not a private local database directory")
-    elif not os.path.lexists(raw_local):
-        os.symlink(local_db, raw_local)
-    elif not os.path.islink(raw_local) or os.path.realpath(raw_local) != os.path.realpath(local_db):
-        raise RuntimeError(f"{raw_local} is not the checked view's local database link")
 
     refreshed = repositories(config)
     order = list(repos) if repos is not None else refreshed
@@ -489,10 +431,10 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
         os.chmod(stage, 0o755)
         stage_sync, stage_local = os.path.join(stage, "sync"), os.path.join(stage, "local")
         os.makedirs(stage_sync, mode=0o755, exist_ok=True)
-        if local_db is None:
-            os.makedirs(stage_local, mode=0o755, exist_ok=True)
-        else:
+        if local_db is not None:
             os.symlink(local_db, stage_local)
+        else:
+            os.mkdir(stage_local, mode=0o755)
         # Staged: the database of each repository pacman refreshes whose pair
         # is the recorded one, with its time.
         present, seeded = _fingerprints(raw_sync), set()
@@ -554,8 +496,13 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
                     Path(stage_sync, name).unlink(missing_ok=True)
             if advanced:
                 active_config = os.path.join(stage, "pacman-retry.conf")
-                _write_fallback_config(config, active_config,
-                                       {r: servers_cache[r][n:] for r, n in skipped.items()})
+                overrides = {r: servers_cache[r][n:] for r, n in skipped.items()}
+                rewritten = rewrite_pacman_conf_sections(
+                    Path(config).read_text(encoding="utf-8", errors="replace"),
+                    drop=dict.fromkeys(overrides, ("Server", "Include")),
+                    inject_options={repo: [f"Server = {url}" for url in urls] for repo, urls in overrides.items()})
+                Path(active_config).write_text(rewritten, encoding="utf-8")
+                os.chmod(active_config, 0o644)
             # A retry has what is left of the one timeout.
             rem = None if deadline is None else max(1.0, deadline - time.monotonic())
 
@@ -601,6 +548,7 @@ def merge_linked(raw_sync, dbpath, local_db, config, repos=None):
     """Merge raw_sync into dbpath/sync and keep dbpath/local linked to local_db."""
     os.makedirs(dbpath, mode=0o755, exist_ok=True)
     local = os.path.join(dbpath, "local")
+    local_db = os.fspath(local_db)
     if not (os.path.islink(local) and os.readlink(local) == local_db):
         if os.path.islink(local) or os.path.isfile(local):
             os.unlink(local)
@@ -696,18 +644,14 @@ def rebuild_gpgdir(gpgdir, keyrings_dir="/usr/share/pacman/keyrings", *, net=Non
     os.chmod(stage, 0o755)
     env = dict(os.environ, LC_ALL="C")
 
-    def run_pk(args, *, timeout=180):
-        p = subprocess.run(["pacman-key", "--gpgdir", stage, *args],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           env=env, timeout=timeout)
-        if p.returncode != 0:
-            detail = "\n".join(x for x in (p.stdout, p.stderr) if x).strip()
-            raise RuntimeError(f"pacman-key {' '.join(args)} failed (exit {p.returncode})" +
-                               (f":\n{detail[-1000:]}" if detail else ""))
-
     try:
-        run_pk(["--init"], timeout=120)
-        run_pk(["--populate-from", os.fspath(kdir), "--populate"], timeout=180)
+        for pk_args, pk_timeout in ((["--init"], 120), (["--populate-from", os.fspath(kdir), "--populate"], 180)):
+            p = subprocess.run(["pacman-key", "--gpgdir", stage, *pk_args],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=pk_timeout)
+            if p.returncode != 0:
+                detail = "\n".join(x for x in (p.stdout, p.stderr) if x).strip()
+                raise RuntimeError(f"pacman-key {' '.join(pk_args)} failed (exit {p.returncode})" +
+                                   (f":\n{detail[-1000:]}" if detail else ""))
         if refresh:
             fprs = trusted_fingerprints(kdir)
             if fprs:

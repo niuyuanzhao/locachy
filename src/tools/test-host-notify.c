@@ -107,7 +107,7 @@ int main(void)
 {
     assert(getenv("DBUS_SESSION_BUS_ADDRESS"));
     active = 0; /* queue and standard protocol are real; overlays have no display */
-    host_notes_tick();
+    dbus_connect(&host_notes, NULL);
     for (int i = 0; !host_notes.notes_own && i < 4000; i++) pump();
     assert(host_notes.conn && host_notes.notes_object && host_notes.notes_own && !trays);
     GDBusConnection *client = connect_bus(getenv("DBUS_SESSION_BUS_ADDRESS"));
@@ -208,7 +208,7 @@ int main(void)
     assert(!host_notes.conn && notes_stats(NULL, NULL) == 0 && !host_notes.notes_own && !host_notes.notes_object);
     assert(nnotes == 1 && !notes[0].live);
     host_notes.retry_at = 0;
-    host_notes_tick();
+    dbus_connect(&host_notes, NULL);
     for (int i = 0; !host_notes.notes_own && i < 4000; i++) pump();
     assert(host_notes.conn && host_notes.notes_own);
     for (int i = 0; i < 50; i++) pump();
@@ -227,7 +227,7 @@ int main(void)
     struct tray app = { .name = "demo" };
     trays = &app;
     app.conn = connect_bus(g_test_dbus_get_bus_address(private_bus));
-    notes_serve(&app);
+    dbus_exports(&app, 1);
     client = connect_bus(g_test_dbus_get_bus_address(private_bus));
     for (int i = 0; i < 50; i++) pump();
     id = notify(client, 0, 0, 1, "Container notification");

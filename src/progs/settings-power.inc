@@ -46,17 +46,8 @@ static int bat_model_job;
 static char bat_model_what[16];
 int rc_bat_start = -1, rc_bat_end = -1;
 
-static int power_thresh_bat_index(void)
-{
-    int software = -1;
-    for (int i = 0; i < npower_devs; i++) {
-        const struct bat_device *b = &power_devs[i];
-        if (b->is_peripheral || b->is_offline_pack) continue;
-        if (b->has_start_thresh || b->has_end_thresh) return i;
-        if (software < 0 && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) software = i;
-    }
-    return software;
-}
+static const struct bat_device *power_thresh_bat;
+static int power_charge_supported;
 
 static void power_refresh_charge_status(void)
 {
@@ -77,6 +68,18 @@ static int power_charge_slot_for(const struct bat_device *b)
 static void power_refresh_devices(void)
 {
     npower_devs = bat_scan(power_devs, BAT_MAX_DEVICES, &power_ac);
+    const struct bat_device *hardware = NULL, *software = NULL, *pack = NULL;
+    int packs = 0;
+    for (int i = 0; i < npower_devs; i++) {
+        const struct bat_device *b = &power_devs[i];
+        if (b->is_peripheral || b->is_offline_pack) continue;
+        pack = b; packs++;
+        if (b->has_start_thresh || b->has_end_thresh) { if (!hardware) hardware = b; }
+        else if (!software && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) software = b;
+    }
+    power_thresh_bat = hardware ? hardware : software;
+    /* Use the daemon's eligibility policy (battery-history.h). */
+    power_charge_supported = packs == 1 && bat_charge_support(pack) == NULL;
     power_refresh_charge_status();
     power_loaded = 1;
     power_loaded_at = base_monotonic();
@@ -85,23 +88,11 @@ static void power_refresh_devices(void)
     entries_dirty = full_redraw = 1;
 }
 
-static int power_charge_watch_open(void)
-{
-    const struct base_watch_spec spec = { bat_history_dir(), IN_MOVED_TO | IN_DELETE };
-    return base_inotify_open(&spec, 1, NULL);
-}
-
-static int power_charge_watch_changed(int fd)
-{
-    return base_inotify_name_changed(fd, "charge-status");
-}
-
 static int power_thresh_count(void)
 {
     if (!power_loaded) power_refresh_devices();
-    int bi = power_thresh_bat_index();
-    if (bi < 0) return 0;
-    const struct bat_device *b = &power_devs[bi];
+    const struct bat_device *b = power_thresh_bat;
+    if (!b) return 0;
     int count = !!b->has_start_thresh + !!b->has_end_thresh;
     return count ? count : 2;
 }
@@ -111,22 +102,9 @@ static int power_thresh_is_end(const struct bat_device *b, int which)
     return !b || which == 1 || (b->has_end_thresh && !b->has_start_thresh);
 }
 
-static int power_can_manage_charge(void)
-{
-    const struct bat_device *pack = NULL;
-    for (int i = 0; i < npower_devs; i++) {
-        const struct bat_device *b = &power_devs[i];
-        if (b->is_peripheral || b->is_offline_pack) continue;
-        if (pack) return 0;
-        pack = b;
-    }
-    /* The daemon's own policy (battery-history.h), so both sides agree. */
-    return pack && bat_charge_support(pack) == NULL;
-}
-
 static const char *power_full_unavailable(void)
 {
-    if (!power_can_manage_charge()) return _("Charging control unsupported");
+    if (!power_charge_supported) return _("Charging control unsupported");
     if (power_ac.system != POWER_AC_ONLINE) return _("Plug in AC power first");
     return NULL;
 }
@@ -141,12 +119,6 @@ static int power_charge_has_state(const char *s1, const char *s2)
                         (s2 && !strcmp(power_charge.slots[si].state, s2)))) return 1;
     }
     return 0;
-}
-
-/* A full-charge override is running: its end is ahead and a battery reports it. */
-static int power_full_active(void)
-{
-    return power_charge_known && power_charge.full_until > bat_now_ts() && power_charge_has_state("full", NULL);
 }
 
 /* Format local time, with a date when the interval spans multiple days. */
@@ -195,7 +167,7 @@ static void power_charge_notes(void)
         int64_t now = bat_now_ts();
         if (rc_bat_adaptive && power_charge.adaptive && !power_full_pending &&
             power_ac.system == POWER_AC_ONLINE && !strcmp(s->state, "hold") &&
-            power_can_manage_charge() && now > 0 && s->release_ts > now && s->release_ts - now <= 24 * 60 * 60) {
+            power_charge_supported && now > 0 && s->release_ts > now && s->release_ts - now <= 24 * 60 * 60) {
             char when[24];
             if (power_fmt_ts(s->release_ts, 1, when, sizeof when)) {
                 snprintf(line, sizeof line, _("Expected to resume charging to full at %s"), when);
@@ -203,7 +175,7 @@ static void power_charge_notes(void)
             }
         }
     }
-    if (!nslots && power_can_manage_charge()) add_entry(E_NOTE, _("Charging status unavailable"));
+    if (!nslots && power_charge_supported) add_entry(E_NOTE, _("Charging status unavailable"));
     if (any_sw) add_entry(E_NOTE, _("Software limit: applies while running; charging resumes in sleep or off."));
 }
 
@@ -240,36 +212,6 @@ static void power_format_handoff(const struct bat_handoff_event *ev, char *out, 
         snprintf(out, size, remove ? _("%s %s removed: %.28s (%d%%)") : _("%s %s inserted: %.28s (%d%%)"),
                  tstr, ev->slot, remove ? ev->pack_a : ev->pack_b, ((remove ? ev->dpct_a : ev->dpct_b) + 5) / 10);
     } else snprintf(out, size, "%s %s %s", tstr, ev->kind, ev->slot);
-}
-
-static void power_summary_text(char *out, size_t size)
-{
-    if (!power_loaded) power_refresh_devices();
-    int live_cnt = 0, spare_cnt = 0;
-    const struct bat_device *first = NULL;
-    for (int i = 0; i < npower_devs; i++) {
-        if (power_devs[i].is_peripheral) continue;
-        if (power_devs[i].is_offline_pack) spare_cnt++;
-        else { if (!first) first = &power_devs[i]; live_cnt++; }
-    }
-    if (!first) {
-        if (spare_cnt > 0)
-            snprintf(out, size, _("AC power (%d removed pack on record)   (Enter: curves & health)"), spare_cnt);
-        else
-            snprintf(out, size, _("%s   (Enter: power & battery details)"),
-                     power_ac.online ? _("AC power, no battery detected") : _("No battery detected"));
-        return;
-    }
-    char hbuf[40] = "", pbuf[32] = "", sbuf[32] = "";
-    if (first->health_pct > 0) snprintf(hbuf, sizeof hbuf, _(", health %.1f%%"), first->health_pct);
-    if (first->power_w >= 0.05) snprintf(pbuf, sizeof pbuf, " %.1f W", first->power_w);
-    if (spare_cnt > 0) snprintf(sbuf, sizeof sbuf, _(" +%d spare"), spare_cnt);
-    if (live_cnt > 1)
-        snprintf(out, size, _("%d batteries%s (%s %d%%, %s%s%s)   (Enter: curves & health)"),
-                 live_cnt, sbuf, first->name, first->capacity_pct, power_state_label(first->status), pbuf, hbuf);
-    else
-        snprintf(out, size, _("%s%s %d%%, %s%s%s   (Enter: curves & health)"),
-                 first->name, sbuf, first->capacity_pct, power_state_label(first->status), pbuf, hbuf);
 }
 
 static void add_power_category_notes(void)
@@ -345,20 +287,11 @@ static enum power_model_state power_model_status(void)
     return status;
 }
 
-static inline void bat_model_check(void) { poll_settings_jobs(&bat_model_job); }
-
-static void bat_model_done(const struct jobs_row *r, const char *log, int st)
-{
-    (void)r; (void)log; (void)st;
-    bat_model_what[0] = '\0';
-    repeat_reset();
-}
-
 static void power_model_job(int remove)
 {
     if (!remove) {
         power_refresh_devices();
-        if (!power_can_manage_charge()) { set_notice(_("Charging control unsupported")); return; }
+        if (!power_charge_supported) { set_notice(_("Charging control unsupported")); return; }
         if (!rc_bat_adaptive) { set_notice(_("Turn Adaptive Charging on first to download the model.")); return; }
     }
     if (job_waiting(&bat_model_job)) return;
@@ -389,37 +322,16 @@ static void power_model_job(int remove)
                _("Downloading adaptive charging model in background."));
 }
 
-static void power_model_fetch_row(void) { power_model_job(0); }
-static void power_model_remove_row(void) { power_model_job(1); }
-
-static void adjust_adaptive_charging(void)
-{
-    power_refresh_devices();
-    if (!rc_bat_adaptive && !power_can_manage_charge()) { set_notice(_("Charging control unsupported")); return; }
-    int next = !rc_bat_adaptive;
-    if (rc_save_notice("battery_charge_adaptive", next ? "1" : "0") < 0) return;
-    rc_bat_adaptive = next;
-    int reloaded = power_notify_charge(NULL);
-    enum power_model_state status = next ? power_model_status() : MODEL_READY;
-    if (status != MODEL_READY) {
-        if (!(bat_model_job && strcmp(bat_model_what, "fetch") == 0) &&
-            submit_job("battery-model-fetch", NULL, &bat_model_job, status == MODEL_UNKNOWN ?
-                       _("Adaptive charging enabled; model status unknown; model download unavailable: %s") :
-                       _("Adaptive charging enabled; model download unavailable: %s"), NULL) < 0) return;
-        set_notice(status == MODEL_UNKNOWN ?
-            _("Adaptive charging enabled; model status unknown; downloading model in background.") :
-            _("Adaptive charging enabled; downloading model in background."));
-        return;
-    }
-    if (reloaded) set_notice(_("Adaptive charging setting saved."));
-}
 
 static void charge_to_full_now(void)
 {
     power_refresh_devices();
     const char *why = power_full_unavailable();
     if (why) { set_notice(why); return; }
-    if (power_full_active()) { set_notice(_("Full charge override active")); return; }
+    if (power_charge_known && power_charge.full_until > bat_now_ts() && power_charge_has_state("full", NULL)) {
+        set_notice(_("Full charge override active"));
+        return;
+    }
     int64_t until = bat_now_ts() + BAT_CHARGE_FULL_SECONDS;
     char val[32];
     snprintf(val, sizeof val, "%lld", (long long)until);
@@ -435,9 +347,8 @@ static void adjust_power_threshold(int which, int dir)
     power_refresh_charge_status();
     if (power_charge_managed())
         { set_notice(_("Manual thresholds are saved but not applied while charging is managed.")); return; }
-    int bi = power_thresh_bat_index();
-    if (bi < 0) return;
-    const struct bat_device *b = &power_devs[bi];
+    const struct bat_device *b = power_thresh_bat;
+    if (!b) return;
     int is_sw = bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR, is_end = power_thresh_is_end(b, which);
     int end = rc_bat_end >= 0 ? rc_bat_end : (is_sw ? 100 : b->end_thresh);
     int start = rc_bat_start >= 0 ? rc_bat_start : (is_sw ? bat_default_start(end) : b->start_thresh);
@@ -616,163 +527,6 @@ static int power_plot_sample(int dx, int width, int pixel, struct settings_plot_
     return 1;
 }
 
-static void power_draw_controls(int cols)
-{
-    int x = 2;
-    if (!npower_devs) screen_text(x, 2, _("No battery detected"), DIM, BG);
-    for (int i = 0; i < npower_devs; i++) {
-        const struct bat_device *b = &power_devs[i];
-        char tab[96];
-        if (b->is_peripheral)
-            snprintf(tab, sizeof tab, " %.18s (%s) %d%% ", b->model[0] ? b->model : b->name, _("Device"), b->capacity_pct);
-        else if (b->is_offline_pack)
-            snprintf(tab, sizeof tab, " %s: %.16s %d%% ", _("Spare"), b->model[0] ? b->model : b->pack_id, b->capacity_pct);
-        else if (b->model[0])
-            snprintf(tab, sizeof tab, " %s (%.14s) %d%% ", b->name, b->model, b->capacity_pct);
-        else snprintf(tab, sizeof tab, " %s %d%% ", b->name, b->capacity_pct);
-        int nx = power_pill(x, 2, cols - 20, tab, PHIT_DEV + i, i == power_sel_dev,
-                            settings_report_rgb(b->is_offline_pack ? THEME_WARNING : THEME_FG));
-        if (nx == x) break;
-        x = nx;
-    }
-    char ac_tag[64];
-    if (power_ac.online && power_ac.voltage_v > 0) snprintf(ac_tag, sizeof ac_tag, _("AC: On (%.1f V)"), power_ac.voltage_v);
-    else snprintf(ac_tag, sizeof ac_tag, "%s", power_ac.online ? _("AC: Online") : _("AC: Offline"));
-    int acw = ui_cells(ac_tag);
-    if (cols - 2 - acw > x)
-        screen_text(cols - 2 - acw, 2, ac_tag, settings_report_rgb(power_ac.online ? THEME_SUCCESS : THEME_DIM), BG);
-
-    x = 2;
-    const char *modes[] = { _(" Charge (%) "), _(" Power (W) ") };
-    for (int m = 0; m < 2; m++)
-        x = power_pill(x, 3, cols - 2, modes[m], PHIT_MODE + m, power_mode == m, FG);
-    x += 2;
-    screen_text(x, 3, _("Span:"), DIM, BG);
-    x += ui_cells(_("Span:")) + 1;
-    for (int s = 0; s < NPSPANS; s++) {
-        char btn[24];
-        snprintf(btn, sizeof btn, " %s ", _(power_spans[s].button));
-        int nx = power_pill(x, 3, cols - 2, btn, PHIT_SPAN + s, power_span == s, FG);
-        if (nx == x) break;
-        x = nx;
-    }
-    int nx = power_pill(x + 1, 3, cols - 3, _(" Refresh "), PHIT_REFRESH, 0, FG);
-    power_pill(nx == x + 1 ? x : nx, 3, cols - 2, _(" Copy "), PHIT_COPY, 0, FG);
-}
-
-static void power_draw_chart(int cols, int graph_top, int graph_rows, const struct bat_device *sel_bat)
-{
-    int card_x = 2, card_w = cols - 4, plot_x = card_x + 8, plot_w = card_w - 10;
-    int plot_y = graph_top + 1, plot_h = graph_rows - 2 < 3 ? 3 : graph_rows - 2;
-    power_plot_x = plot_x;
-    uint32_t card = SURFACE;
-    screen_fill(card_x, graph_top, card_w, graph_rows, card);
-    ui_hit(plot_x, plot_y, plot_w, plot_h, PHIT_GRAPH);
-
-    double max_y = power_mode == 0 ? 100.0 : 15.0, sum_w = 0.0, peak_w = 0.0;
-    int cnt_w = 0;
-    for (int i = 0; i < npower_samples; i++) {
-        if (power_samples[i].state == 'R') continue;
-        double w = (double)power_samples[i].power_mw / 1000.0;
-        if (w > peak_w) peak_w = w;
-        sum_w += w;
-        cnt_w++;
-    }
-    if (power_mode == 1 && peak_w > 12.0) max_y = ((int)(peak_w / 10.0) + 1) * 10.0;
-
-    int64_t end_ts = (power_now_override > 0 ? power_now_override : (int64_t)time(NULL)), span_sec = power_spans[power_span].secs, start_ts = end_ts - span_sec;
-    int64_t gap_sec = span_sec / 24 < 300 ? 300 : span_sec / 24;
-    if (power_cursor >= plot_w) power_cursor = plot_w - 1;
-    const struct bat_handoff_event *events[BAT_MAX_EVENTS];
-    int nevents = 0;
-    if (sel_bat && !sel_bat->is_peripheral)
-        for (int i = 0; i < npower_handoffs; i++) {
-            const struct bat_handoff_event *e = &power_handoffs[i];
-            if (!strcmp(e->pack_a, sel_bat->pack_id) || !strcmp(e->pack_b, sel_bat->pack_id) ||
-                (!sel_bat->is_offline_pack && !strncmp(e->slot, sel_bat->name, strlen(sel_bat->name))))
-                events[nevents++] = e;
-        }
-
-    char hdr[200];
-    if (!sel_bat) base_copy_z(hdr, sizeof hdr, _("No battery available"));
-    else if (sel_bat->is_peripheral)
-        snprintf(hdr, sizeof hdr, _("%s — Peripheral device (live battery level: %d%%, history not recorded)"),
-                 sel_bat->model[0] ? sel_bat->model : sel_bat->name, sel_bat->capacity_pct);
-    else if (power_cursor >= 0 && npower_samples > 0) {
-        int64_t q_ts = start_ts + (int64_t)((double)power_cursor / (double)(plot_w > 1 ? plot_w - 1 : 1) * (double)span_sec);
-        int64_t tol = span_sec / (plot_w > 1 ? plot_w : 1) + 60;
-        const struct bat_handoff_event *near_ev = NULL;
-        for (int i = 0; i < nevents; i++)
-            if (llabs(events[i]->ts - q_ts) <= tol) near_ev = events[i];
-        if (near_ev) {
-            char htxt[256];
-            power_format_handoff(near_ev, htxt, sizeof htxt);
-            snprintf(hdr, sizeof hdr, _("Handoff %.160s"), htxt);
-        } else {
-            struct bat_sample cs;
-            int gap_kind = 0;
-            char tstr[32];
-            power_fmt_ts(q_ts, span_sec > 86400, tstr, sizeof tstr);
-            if (!power_query_at(q_ts, gap_sec, &cs, &gap_kind))
-                snprintf(hdr, sizeof hdr, _("Cursor %s: no data recorded at this time"), tstr);
-            else if (gap_kind == 2)
-                snprintf(hdr, sizeof hdr, _("Cursor %s: [%s — last %d.%d%%]"),
-                         tstr, _("Removed from slot"), cs.decipct / 10, cs.decipct % 10);
-            else {
-                const char *st = cs.state == 'C' ? _("Charging") : cs.state == 'D' ? _("Discharging") :
-                    cs.state == 'F' ? _("Full") : cs.state == 'N' ? _("Not charging") :
-                    cs.state == 'R' ? _("Removed from slot") : _("Unknown");
-                snprintf(hdr, sizeof hdr, _("Cursor %s: %d.%d%%  %.2f W  %.2f V  [%s%s]"),
-                         tstr, cs.decipct / 10, cs.decipct % 10, (double)cs.power_mw / 1000.0,
-                         (double)cs.voltage_mv / 1000.0, st, gap_kind == 1 ? _(" — sleep/off gap") : "");
-            }
-        }
-    } else snprintf(hdr, sizeof hdr, cnt_w ? _("%s — %s [%s] (%d pts, avg %.1f W, peak %.1f W)") : _("%s — %s [%s]"),
-                    power_mode ? _("Energy Consumption") : _("Charge Percentage"),
-                    _(power_spans[power_span].title), sel_bat->pack_id, cnt_w, cnt_w ? sum_w / cnt_w : 0, peak_w);
-    ui_draw_fit(card_x + 2, graph_top, hdr, card_w - 3, 0, ACCENT_TEXT, card);
-
-    for (int tick = 0; tick <= 2; tick++) {
-        char ylab[16];
-        snprintf(ylab, sizeof ylab, power_mode == 0 ? "%3.0f%%" : "%4.0fW", max_y * (1.0 - tick * 0.5));
-        screen_text(card_x + 1, plot_y + (tick * (plot_h - 1)) / 2, ylab, DIM, card);
-    }
-
-    if (sel_bat && !sel_bat->is_peripheral && npower_samples > 0) {
-        struct power_plot_data data = { start_ts, span_sec, gap_sec, max_y,
-            .line = { theme_rgb(THEME_ACCENT_TEXT, SETTINGS_CHART_DISCHARGE_RGB),
-                      theme_rgb(THEME_SUCCESS, SETTINGS_CHART_CHARGE_RGB), theme_rgb(THEME_ERROR, SETTINGS_ERROR_RGB),
-                      theme_rgb(THEME_FG, 0x85C1E9), theme_rgb(THEME_DIM, 0x5D6D7E) } };
-        for (int i = 0; i < PLOT_GAP; i++) data.fill[i] = theme_mix(card, data.line[i], 34);
-        uint32_t cursor = theme_rgb(THEME_WARNING, 0xF7DC6F), handoff = theme_ansi(13, SETTINGS_CHART_HANDOFF_RGB);
-        struct settings_plot p = settings_draw_plot((struct ui_rect){ plot_x, plot_y, plot_w, plot_h },
-            8, plot_w, power_cursor, cursor, 1, theme_rgb(THEME_BORDER, SETTINGS_CHART_GRID_RGB), card, power_plot_sample, &data);
-        int bottom = p.y + p.h - 1;
-        for (int i = 0; i < nevents; i++) {
-            int64_t ts = events[i]->ts;
-            if (ts < start_ts || ts > end_ts) continue;
-            int x = p.x + (int)((double)(ts - start_ts) / span_sec * (p.w - 1) + 0.5);
-            if (p.pixel)
-                for (int y = p.y; y <= bottom; y += 4) screen_fill_px(x, y, 2, y + 2 <= bottom ? 2 : 1, handoff);
-            else screen_text(x, p.y, "H", handoff, card);
-        }
-        if (p.pixel && power_cursor >= 0)
-            screen_fill_px(p.x + power_cursor * p.cw + p.cw / 2, p.y, 1, p.h, cursor);
-    }
-
-    int axis_row = graph_top + graph_rows - 1;
-    for (int t = 0; t <= 4; t++) {
-        char xlbl[24];
-        if (t == 4) base_copy_z(xlbl, sizeof xlbl, _("Now"));
-        else power_fmt_ts(start_ts + (span_sec * t) / 4, span_sec > 86400, xlbl, sizeof xlbl);
-        int lw = ui_cells(xlbl);
-        int tx = plot_x + (t * (plot_w - 1)) / 4 - (t == 4 ? lw - 1 : (t == 0 ? 0 : lw / 2));
-        if (tx < plot_x) tx = plot_x;
-        if (tx + lw > card_x + card_w - 1) tx = card_x + card_w - 1 - lw;
-        screen_text(tx, axis_row, xlbl, DIM, card);
-    }
-}
-
 struct power_kv { const char *k; char v[160]; enum theme_role role; };
 struct power_details { struct power_kv rows[18]; int split[2], n; };
 
@@ -901,31 +655,6 @@ static void power_copy_report(void)
     free(text);
 }
 
-static void power_draw_details(int cols, int det_top, int det_rows, const struct bat_device *b)
-{
-    struct power_details d;
-    power_build_details(&d, b);
-    int sides = cols >= 108 ? 3 : 2, width = (cols - sides - 3) / sides;
-    int bounds[] = { 0, d.split[0], sides == 3 ? d.split[1] : d.n, d.n };
-    const char *titles[] = { _("Battery & Health"), sides == 3 ? _("Energy") : _("Energy & Handoff"),
-                             _("Thresholds & Handoff") };
-    for (int i = 0; i < sides; i++) {
-        int overflow = bounds[i + 1] - bounds[i] - det_rows + 1;
-        if (overflow > power_detail_max) power_detail_max = overflow;
-    }
-    power_detail_scroll = base_clamp(power_detail_scroll, 0, power_detail_max);
-    for (int i = 0; i < sides; i++) {
-        int col = 2 + i * (width + 1), kw = i == 1 || (i == 0 && sides == 3) ? 17 : 16;
-        ui_kv_draw(&(struct ui_kv_row){ .value = titles[i], .kind = UI_KV_HEADING },
-                   (struct ui_rect){ col, det_top, width, 1 }, FG, BG, NULL);
-        for (int r = 0, j = bounds[i] + power_detail_scroll; r < det_rows - 1 && j < bounds[i + 1]; r++, j++) {
-            ui_draw_fit(col, det_top + r + 1, d.rows[j].k, kw, 1, DIM, BG);
-            ui_draw_fit(col + kw + 1, det_top + r + 1, d.rows[j].v, width - kw - 1, 0,
-                        settings_report_rgb(d.rows[j].role), BG);
-        }
-    }
-}
-
 static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg)
 {
     (void)app; (void)arg;
@@ -939,15 +668,157 @@ static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg
         return;
     }
 
-    power_draw_controls(cols);
+    /* Controls bar: packs, AC status, mode, span, refresh/copy */
+    int x = 2;
+    if (!npower_devs) screen_text(x, 2, _("No battery detected"), DIM, BG);
+    for (int i = 0; i < npower_devs; i++) {
+        const struct bat_device *b = &power_devs[i];
+        char tab[96];
+        if (b->is_peripheral) snprintf(tab, sizeof tab, " %.18s (%s) %d%% ", b->model[0] ? b->model : b->name, _("Device"), b->capacity_pct);
+        else if (b->is_offline_pack) snprintf(tab, sizeof tab, " %s: %.16s %d%% ", _("Spare"), b->model[0] ? b->model : b->pack_id, b->capacity_pct);
+        else if (b->model[0]) snprintf(tab, sizeof tab, " %s (%.14s) %d%% ", b->name, b->model, b->capacity_pct);
+        else snprintf(tab, sizeof tab, " %s %d%% ", b->name, b->capacity_pct);
+        int nx = power_pill(x, 2, cols - 20, tab, PHIT_DEV + i, i == power_sel_dev,
+                            settings_report_rgb(b->is_offline_pack ? THEME_WARNING : THEME_FG));
+        if (nx == x) break;
+        x = nx;
+    }
+    char ac_tag[64];
+    if (power_ac.online && power_ac.voltage_v > 0) snprintf(ac_tag, sizeof ac_tag, _("AC: On (%.1f V)"), power_ac.voltage_v);
+    else snprintf(ac_tag, sizeof ac_tag, "%s", power_ac.online ? _("AC: Online") : _("AC: Offline"));
+    int acw = ui_cells(ac_tag);
+    if (cols - 2 - acw > x) screen_text(cols - 2 - acw, 2, ac_tag, settings_report_rgb(power_ac.online ? THEME_SUCCESS : THEME_DIM), BG);
+    x = 2;
+    const char *modes[] = { _(" Charge (%) "), _(" Power (W) ") };
+    for (int m = 0; m < 2; m++) x = power_pill(x, 3, cols - 2, modes[m], PHIT_MODE + m, power_mode == m, FG);
+    x += 2;
+    screen_text(x, 3, _("Span:"), DIM, BG);
+    x += ui_cells(_("Span:")) + 1;
+    for (int s = 0; s < NPSPANS; s++) {
+        char btn[24];
+        snprintf(btn, sizeof btn, " %s ", _(power_spans[s].button));
+        int nx = power_pill(x, 3, cols - 2, btn, PHIT_SPAN + s, power_span == s, FG);
+        if (nx == x) break;
+        x = nx;
+    }
+    int rnx = power_pill(x + 1, 3, cols - 3, _(" Refresh "), PHIT_REFRESH, 0, FG);
+    power_pill(rnx == x + 1 ? x : rnx, 3, cols - 2, _(" Copy "), PHIT_COPY, 0, FG);
+
+    /* History chart card */
     int graph_top = 5, graph_rows = base_clamp((rows - 8) / 2, 7, 16);
     if (graph_top + graph_rows > rows - 7) graph_rows = rows - 7 - graph_top;
-    const struct bat_device *sel_bat = (npower_devs > 0 && power_sel_dev >= 0 && power_sel_dev < npower_devs)
-                                       ? &power_devs[power_sel_dev] : NULL;
-    power_draw_chart(cols, graph_top, graph_rows, sel_bat);
+    const struct bat_device *sel_bat = (npower_devs > 0 && power_sel_dev >= 0 && power_sel_dev < npower_devs) ? &power_devs[power_sel_dev] : NULL;
+    int card_x = 2, card_w = cols - 4, plot_x = card_x + 8, plot_w = card_w - 10;
+    int plot_y = graph_top + 1, plot_h = graph_rows - 2 < 3 ? 3 : graph_rows - 2;
+    power_plot_x = plot_x;
+    uint32_t card = SURFACE;
+    screen_fill(card_x, graph_top, card_w, graph_rows, card);
+    ui_hit(plot_x, plot_y, plot_w, plot_h, PHIT_GRAPH);
+    double max_y = power_mode == 0 ? 100.0 : 15.0, sum_w = 0.0, peak_w = 0.0;
+    int cnt_w = 0;
+    for (int i = 0; i < npower_samples; i++) {
+        if (power_samples[i].state == 'R') continue;
+        double w = (double)power_samples[i].power_mw / 1000.0;
+        if (w > peak_w) peak_w = w;
+        sum_w += w; cnt_w++;
+    }
+    if (power_mode == 1 && peak_w > 12.0) max_y = ((int)(peak_w / 10.0) + 1) * 10.0;
+    int64_t end_ts = (power_now_override > 0 ? power_now_override : (int64_t)time(NULL)), span_sec = power_spans[power_span].secs, start_ts = end_ts - span_sec;
+    int64_t gap_sec = span_sec / 24 < 300 ? 300 : span_sec / 24;
+    if (power_cursor >= plot_w) power_cursor = plot_w - 1;
+    const struct bat_handoff_event *events[BAT_MAX_EVENTS];
+    int nevents = 0;
+    if (sel_bat && !sel_bat->is_peripheral)
+        for (int i = 0; i < npower_handoffs; i++) {
+            const struct bat_handoff_event *e = &power_handoffs[i];
+            if (!strcmp(e->pack_a, sel_bat->pack_id) || !strcmp(e->pack_b, sel_bat->pack_id) ||
+                (!sel_bat->is_offline_pack && !strncmp(e->slot, sel_bat->name, strlen(sel_bat->name)))) events[nevents++] = e;
+        }
+    char hdr[200];
+    if (!sel_bat) base_copy_z(hdr, sizeof hdr, _("No battery available"));
+    else if (sel_bat->is_peripheral)
+        snprintf(hdr, sizeof hdr, _("%s — Peripheral device (live battery level: %d%%, history not recorded)"),
+                 sel_bat->model[0] ? sel_bat->model : sel_bat->name, sel_bat->capacity_pct);
+    else if (power_cursor >= 0 && npower_samples > 0) {
+        int64_t q_ts = start_ts + (int64_t)((double)power_cursor / (double)(plot_w > 1 ? plot_w - 1 : 1) * (double)span_sec);
+        int64_t tol = span_sec / (plot_w > 1 ? plot_w : 1) + 60;
+        const struct bat_handoff_event *near_ev = NULL;
+        for (int i = 0; i < nevents; i++) if (llabs(events[i]->ts - q_ts) <= tol) near_ev = events[i];
+        if (near_ev) { char htxt[256]; power_format_handoff(near_ev, htxt, sizeof htxt); snprintf(hdr, sizeof hdr, _("Handoff %.160s"), htxt); }
+        else {
+            struct bat_sample cs; int gap_kind = 0; char tstr[32];
+            power_fmt_ts(q_ts, span_sec > 86400, tstr, sizeof tstr);
+            if (!power_query_at(q_ts, gap_sec, &cs, &gap_kind))
+                snprintf(hdr, sizeof hdr, _("Cursor %s: no data recorded at this time"), tstr);
+            else if (gap_kind == 2)
+                snprintf(hdr, sizeof hdr, _("Cursor %s: [%s — last %d.%d%%]"), tstr, _("Removed from slot"), cs.decipct / 10, cs.decipct % 10);
+            else {
+                const char *st = cs.state == 'C' ? _("Charging") : cs.state == 'D' ? _("Discharging") :
+                    cs.state == 'F' ? _("Full") : cs.state == 'N' ? _("Not charging") :
+                    cs.state == 'R' ? _("Removed from slot") : _("Unknown");
+                snprintf(hdr, sizeof hdr, _("Cursor %s: %d.%d%%  %.2f W  %.2f V  [%s%s]"),
+                         tstr, cs.decipct / 10, cs.decipct % 10, (double)cs.power_mw / 1000.0,
+                         (double)cs.voltage_mv / 1000.0, st, gap_kind == 1 ? _(" — sleep/off gap") : "");
+            }
+        }
+    } else snprintf(hdr, sizeof hdr, cnt_w ? _("%s — %s [%s] (%d pts, avg %.1f W, peak %.1f W)") : _("%s — %s [%s]"),
+                    power_mode ? _("Energy Consumption") : _("Charge Percentage"),
+                    _(power_spans[power_span].title), sel_bat->pack_id, cnt_w, cnt_w ? sum_w / cnt_w : 0, peak_w);
+    ui_draw_fit(card_x + 2, graph_top, hdr, card_w - 3, 0, ACCENT_TEXT, card);
+    for (int tick = 0; tick <= 2; tick++) {
+        char ylab[16]; snprintf(ylab, sizeof ylab, power_mode == 0 ? "%3.0f%%" : "%4.0fW", max_y * (1.0 - tick * 0.5));
+        screen_text(card_x + 1, plot_y + (tick * (plot_h - 1)) / 2, ylab, DIM, card);
+    }
+    if (sel_bat && !sel_bat->is_peripheral && npower_samples > 0) {
+        struct power_plot_data data = { start_ts, span_sec, gap_sec, max_y,
+            .line = { theme_rgb(THEME_ACCENT_TEXT, SETTINGS_CHART_DISCHARGE_RGB),
+                      theme_rgb(THEME_SUCCESS, SETTINGS_CHART_CHARGE_RGB), theme_rgb(THEME_ERROR, SETTINGS_ERROR_RGB),
+                      theme_rgb(THEME_FG, 0x85C1E9), theme_rgb(THEME_DIM, 0x5D6D7E) } };
+        for (int i = 0; i < PLOT_GAP; i++) data.fill[i] = theme_mix(card, data.line[i], 34);
+        uint32_t cursor = theme_rgb(THEME_WARNING, 0xF7DC6F), handoff = theme_ansi(13, SETTINGS_CHART_HANDOFF_RGB);
+        struct settings_plot p = settings_draw_plot((struct ui_rect){ plot_x, plot_y, plot_w, plot_h },
+            8, plot_w, power_cursor, cursor, 1, theme_rgb(THEME_BORDER, SETTINGS_CHART_GRID_RGB), card, power_plot_sample, &data);
+        int bottom = p.y + p.h - 1;
+        for (int i = 0; i < nevents; i++) {
+            int64_t ts = events[i]->ts;
+            if (ts < start_ts || ts > end_ts) continue;
+            int ex = p.x + (int)((double)(ts - start_ts) / span_sec * (p.w - 1) + 0.5);
+            if (p.pixel) for (int y = p.y; y <= bottom; y += 4) screen_fill_px(ex, y, 2, y + 2 <= bottom ? 2 : 1, handoff);
+            else screen_text(ex, p.y, "H", handoff, card);
+        }
+        if (p.pixel && power_cursor >= 0) screen_fill_px(p.x + power_cursor * p.cw + p.cw / 2, p.y, 1, p.h, cursor);
+    }
+    int axis_row = graph_top + graph_rows - 1;
+    for (int t = 0; t <= 4; t++) {
+        char xlbl[24];
+        if (t == 4) base_copy_z(xlbl, sizeof xlbl, _("Now"));
+        else power_fmt_ts(start_ts + (span_sec * t) / 4, span_sec > 86400, xlbl, sizeof xlbl);
+        int lw = ui_cells(xlbl), tx = base_clamp(plot_x + (t * (plot_w - 1)) / 4 - (t == 4 ? lw - 1 : (t == 0 ? 0 : lw / 2)), plot_x, card_x + card_w - 1 - lw);
+        screen_text(tx, axis_row, xlbl, DIM, card);
+    }
 
+    /* Multi-column battery details */
     int det_top = graph_top + graph_rows + 1, det_rows = rows - 3 - det_top;
-    if (det_rows >= 2 && sel_bat) power_draw_details(cols, det_top, det_rows, sel_bat);
+    if (det_rows >= 2 && sel_bat) {
+        struct power_details d;
+        power_build_details(&d, sel_bat);
+        int sides = cols >= 108 ? 3 : 2, width = (cols - sides - 3) / sides;
+        int bounds[] = { 0, d.split[0], sides == 3 ? d.split[1] : d.n, d.n };
+        const char *titles[] = { _("Battery & Health"), sides == 3 ? _("Energy") : _("Energy & Handoff"), _("Thresholds & Handoff") };
+        for (int i = 0; i < sides; i++) {
+            int overflow = bounds[i + 1] - bounds[i] - det_rows + 1;
+            if (overflow > power_detail_max) power_detail_max = overflow;
+        }
+        power_detail_scroll = base_clamp(power_detail_scroll, 0, power_detail_max);
+        for (int i = 0; i < sides; i++) {
+            int col = 2 + i * (width + 1), kw = i == 1 || (i == 0 && sides == 3) ? 17 : 16;
+            ui_kv_draw(&(struct ui_kv_row){ .value = titles[i], .kind = UI_KV_HEADING }, (struct ui_rect){ col, det_top, width, 1 }, FG, BG, NULL);
+            for (int r = 0, j = bounds[i] + power_detail_scroll; r < det_rows - 1 && j < bounds[i + 1]; r++, j++) {
+                ui_draw_fit(col, det_top + r + 1, d.rows[j].k, kw, 1, DIM, BG);
+                ui_draw_fit(col + kw + 1, det_top + r + 1, d.rows[j].v, width - kw - 1, 0, settings_report_rgb(d.rows[j].role), BG);
+            }
+        }
+    }
     if (!power_detail_max) power_detail_scroll = 0;
 
     /* TRANSLATORS: m, Tab, Left/Right, r, Ctrl+C and Esc are key names; keep them. */

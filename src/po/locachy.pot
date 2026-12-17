@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-16 23:27+0000\n"
+"POT-Creation-Date: 2026-12-17 02:48+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -558,6 +558,22 @@ msgstr ""
 
 #: base/panel.c base/status.c
 msgid "IME"
+msgstr ""
+
+#: base/periph.c
+#, c-format
+msgctxt "panel"
+msgid "Share %d"
+msgstr ""
+
+#: base/periph.c
+msgctxt "panel"
+msgid "Share CAM"
+msgstr ""
+
+#: base/periph.c
+msgctxt "panel"
+msgid "Share HID"
 msgstr ""
 
 #: base/screen.c progs/bar.c progs/home.c
@@ -4406,6 +4422,13 @@ msgstr ""
 
 #: progs/edit.c
 msgid "Edit keys"
+msgstr ""
+
+#: progs/extdisplay-sender.c
+msgid ""
+"Usage: locachy-extdisplay-send HOST[:PORT] (--peer PEER_ID | --code "
+"BASE32_CODE) [--output NAME] [--codec auto|h264|hevc] [--sw] [--gamepad "
+"HID_DEV_ID] [--peers-dir DIR] [--synthetic-frames N | --synthetic]"
 msgstr ""
 
 #: progs/extdisplay-setup.c
@@ -10308,6 +10331,21 @@ msgstr ""
 msgid "The last check is shown; c checks again."
 msgstr ""
 
+#: progs/periphd.c
+msgid ""
+"Usage: locachy-periph status | list | sessions | remote-list PEER HOST:PORT "
+"| attach PEER HOST:PORT hid|camera DEVICE [WIDTH HEIGHT FPS] | detach SLOT | "
+"stop-all"
+msgstr ""
+
+#: progs/periphd.c
+msgid "Control request is too long"
+msgstr ""
+
+#: progs/periphd.c
+msgid "Peripheral daemon did not reply"
+msgstr ""
+
 #: progs/poweroff.c
 #, c-format
 msgid "usage: %s [--force]\n"
@@ -14026,11 +14064,24 @@ msgid "Gamepad UI navigation on (yields to gaming sessions)."
 msgstr ""
 
 #: progs/settings.c
-msgid "Auto"
+msgid "Local controller sharing off."
 msgstr ""
 
 #: progs/settings.c
 msgid "Off"
+msgstr ""
+
+#: progs/settings.c
+msgid "Controllers"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Share local game controllers with paired peers (never keyboards or mice)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Auto"
 msgstr ""
 
 #: progs/settings.c
@@ -15395,6 +15446,73 @@ msgid "Paired devices did not finish."
 msgstr ""
 
 #: progs/settings.c
+msgid "Service status"
+msgstr ""
+
+#: progs/settings.c
+msgid "Stop all sharing"
+msgstr ""
+
+#: progs/settings.c
+msgid "Active sessions"
+msgstr ""
+
+#: progs/settings.c
+msgid "Slot / Direction / Type / Device / Peer / Clock uncertainty (µs)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Local devices"
+msgstr ""
+
+#: progs/settings.c
+msgid "Type / ID / Device / Camera mode"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Command failed: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "Command did not finish."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Command exited with status %d."
+msgstr ""
+
+#: progs/settings.c
+msgid "No entries returned."
+msgstr ""
+
+#: progs/settings.c
+msgid "Stop command completed."
+msgstr ""
+
+#: progs/settings.c
+msgid "Peripheral Sharing"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Cannot open peripheral sharing output: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "R: Refresh"
+msgstr ""
+
+#: progs/settings.c
+msgid "S: Stop all sharing"
+msgstr ""
+
+#: progs/settings.c
+msgid "Peripheral sharing output"
+msgstr ""
+
+#: progs/settings.c
 msgid "sshd port (1-65535): "
 msgstr ""
 
@@ -16306,11 +16424,11 @@ msgid "Sound"
 msgstr ""
 
 #: progs/settings.c
-msgid "Debug Cable"
+msgid "Paired Devices"
 msgstr ""
 
 #: progs/settings.c
-msgid "Paired Devices"
+msgid "Debug Cable"
 msgstr ""
 
 #: progs/settings.c
@@ -16692,6 +16810,58 @@ msgstr ""
 #: progs/settings.c
 msgid ""
 "Enter: list paired devices in a terminal (pair or revoke with locachy-pair)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Peripheral sharing service"
+msgstr ""
+
+#: progs/settings.c
+msgid "Peripheral sharing service off."
+msgstr ""
+
+#: progs/settings.c
+msgid "Peripheral sharing service on."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: enable cross-machine HID controller and camera exchange over paired "
+"TLS peers."
+msgstr ""
+
+#: progs/settings.c
+msgid "Share local controllers"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Left/Right: export local standard game controllers to peers granted the hid "
+"scope."
+msgstr ""
+
+#: progs/settings.c
+msgid "Share local cameras"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: export ordinary cameras with UTC timestamps to peers granted the "
+"camera scope (excludes IR face cameras)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Active sessions & devices"
+msgstr ""
+
+#: progs/settings.c
+msgid "Status, local devices, stop sharing...  [Enter]"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: inspect live sharing status, local devices, or stop all active "
+"peripheral sessions."
 msgstr ""
 
 #: progs/settings.c

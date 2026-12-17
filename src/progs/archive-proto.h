@@ -40,6 +40,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 
+#include "config.h"
 #include "file-io.h"
 
 #define ARCHIVE_WORKER_PATH "/usr/local/lib/locachy/archive-worker"
@@ -203,51 +204,28 @@ static inline void archive_escape(const char *s, char *out, size_t size)
     if (size) out[n] = '\0';
 }
 
-static inline int archive_hex(char c)
+/* Raw decoding can alias the input. Display mode never emits terminal controls
+ * and renders escaped bytes other than a literal backslash as '?'. */
+static inline void archive_decode(const char *s, char *out, size_t size, int display)
 {
-    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
-           c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-}
-
-/* The escaped s back as it was, in place. */
-static inline void archive_unescape(char *s)
-{
-    char *o = s;
-    for (char *p = s; *p; p++) {
-        if (*p != '\\' || !p[1]) {
-            *o++ = *p;
-            continue;
-        }
-        p++;
-        if (*p == 't') {
-            *o++ = '\t';
-        } else if (*p == 'n') {
-            *o++ = '\n';
-        } else if (*p == 'x' && archive_hex(p[1]) >= 0 && archive_hex(p[2]) >= 0) {
-            *o++ = (char)(archive_hex(p[1]) * 16 + archive_hex(p[2]));
-            p += 2;
-        } else {
-            *o++ = *p;
-        }
-    }
-    *o = '\0';
-}
-
-/* The escaped s as text to show: control characters as '?', so that what
- * the worker said cannot move the cursor or change colours. */
-static inline void archive_display(const char *s, char *out, size_t size)
-{
+    if (!size) return;
     size_t n = 0;
-    for (; *s && n + 1 < size; s++) {
-        if (*s == '\\' && s[1]) {
-            s++;
-            if (*s == 'x' && archive_hex(s[1]) >= 0 && archive_hex(s[2]) >= 0) s += 2;
-            out[n++] = *s == '\\' ? '\\' : '?';
-        } else {
-            out[n++] = (unsigned char)*s < 0x20 || *s == 0x7f ? '?' : *s;
+    while (*s && n < size - 1) {
+        unsigned char c = (unsigned char)*s++;
+        if (c == '\\' && *s) {
+            c = (unsigned char)*s++;
+            if (c == '\\') {
+                out[n++] = '\\';
+                continue;
+            }
+            if (c == 'x' && s[0] && s[1] && base_hex_decode((char[]){ s[0], s[1], 0 }, &c, 1) == 0) s += 2;
+            else if (c == 't') c = '\t';
+            else if (c == 'n') c = '\n';
+            if (display) c = '?';
         }
+        out[n++] = display && (c < 0x20 || c == 0x7f) ? '?' : (char)c;
     }
-    if (size) out[n] = '\0';
+    out[n] = '\0';
 }
 
 #endif

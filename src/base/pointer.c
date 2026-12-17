@@ -261,37 +261,6 @@ static void raw_reset(int emit_cancel)
     if (raw_len) raw_queue[0] = (struct pointer_raw_event){ .kind = POINTER_RAW_CANCEL, .slot = -1 };
 }
 
-/* Shed droppable events first: oldest tablet axis, then oldest move-only touch
- * frame. Never drop proximity/tip/button or touch down/up/cancel silently. */
-static int raw_shed(void)
-{
-    int start = -1, count = 0, frame = 0, moves = 0;
-    for (int i = 0; i < raw_len; i++) {
-        enum pointer_raw_kind kind = raw_queue[(raw_head + i) % RAW_QUEUE].kind;
-        if (kind == POINTER_RAW_TABLET_AXIS) {
-            start = i;
-            count = 1;
-            break;
-        }
-        if (kind == POINTER_RAW_TOUCH_FRAME) {
-            if (start < 0 && moves > 0 && moves == i - frame) {
-                start = frame;
-                count = i + 1 - frame;
-            }
-            frame = i + 1;
-            moves = 0;
-        } else if (kind == POINTER_RAW_TOUCH_MOVE) {
-            moves++;
-        }
-    }
-    if (start < 0) return 0;
-    for (int i = start; i + count < raw_len; i++) {
-        raw_queue[(raw_head + i) % RAW_QUEUE] = raw_queue[(raw_head + i + count) % RAW_QUEUE];
-    }
-    raw_len -= count;
-    return 1;
-}
-
 /* Queue raw event e (its kind and own fields set) at (x, y) on the area
  * (ax, ay, w, h) its device points at. */
 static void raw_push(struct pointer_raw_event e, double x, double y, int ax, int ay, int w, int h)
@@ -302,11 +271,28 @@ static void raw_push(struct pointer_raw_event e, double x, double y, int ax, int
     /* Axis samples coalesce while unread. */
     if (raw_len && e.kind == POINTER_RAW_TABLET_AXIS && raw_queue[tail].kind == e.kind) {
         raw_queue[tail] = e;
-    } else if (raw_len < RAW_QUEUE || raw_shed()) {
+    } else if (raw_len < RAW_QUEUE) {
         raw_queue[(raw_head + raw_len++) % RAW_QUEUE] = e;
     } else {
-        /* Only non-droppable transitions remain: collapse to cancel. */
-        raw_reset(1);
+        /* Shed oldest tablet axis, else oldest move-only touch frame. */
+        int start = -1, count = 0, frame = 0, moves = 0;
+        for (int i = 0; i < raw_len; i++) {
+            enum pointer_raw_kind kind = raw_queue[(raw_head + i) % RAW_QUEUE].kind;
+            if (kind == POINTER_RAW_TABLET_AXIS) { start = i; count = 1; break; }
+            if (kind == POINTER_RAW_TOUCH_FRAME) {
+                if (start < 0 && moves > 0 && moves == i - frame) { start = frame; count = i + 1 - frame; }
+                frame = i + 1; moves = 0;
+            } else if (kind == POINTER_RAW_TOUCH_MOVE) moves++;
+        }
+        if (start >= 0) {
+            for (int i = start; i + count < raw_len; i++)
+                raw_queue[(raw_head + i) % RAW_QUEUE] = raw_queue[(raw_head + i + count) % RAW_QUEUE];
+            raw_len -= count;
+            raw_queue[(raw_head + raw_len++) % RAW_QUEUE] = e;
+        } else {
+            /* Only non-droppable transitions remain: collapse to cancel. */
+            raw_reset(1);
+        }
     }
     raw_wake = 1;
 }
@@ -738,13 +724,6 @@ static void drain_touch_timer(void)
     }
 }
 
-static void close_touch_timer(void)
-{
-    if (timer_fd >= 0) close(timer_fd);
-    timer_fd = -1;
-    timer_armed = 0;
-}
-
 /* A touchpad pinch: libinput's scale since it began, reported in steps. */
 __attribute__((unused))
 static void pinch(double scale_now)
@@ -881,41 +860,6 @@ struct cached_tool {
 static struct cached_tool tool_cache[TOOL_CACHE_CAP];
 static int tool_cache_count, tool_cache_next;
 
-static struct cached_tool tablet_tool_info(struct libinput_tablet_tool *tt)
-{
-    if (!tt) return (struct cached_tool){ .kind = POINTER_TOOL_OTHER };
-    for (int i = 0; i < tool_cache_count; i++) {
-        if (tool_cache[i].tool == tt) return tool_cache[i];
-    }
-    enum libinput_tablet_tool_type t = libinput_tablet_tool_get_type(tt);
-    enum pointer_tablet_tool kind =
-        t == LIBINPUT_TABLET_TOOL_TYPE_PEN ? POINTER_TOOL_PEN :
-        t == LIBINPUT_TABLET_TOOL_TYPE_ERASER ? POINTER_TOOL_ERASER :
-        t == LIBINPUT_TABLET_TOOL_TYPE_BRUSH ? POINTER_TOOL_BRUSH :
-        t == LIBINPUT_TABLET_TOOL_TYPE_PENCIL ? POINTER_TOOL_PENCIL :
-        t == LIBINPUT_TABLET_TOOL_TYPE_AIRBRUSH ? POINTER_TOOL_AIRBRUSH :
-        t == LIBINPUT_TABLET_TOOL_TYPE_LENS ? POINTER_TOOL_LENS :
-        t == LIBINPUT_TABLET_TOOL_TYPE_MOUSE ? POINTER_TOOL_MOUSE : POINTER_TOOL_OTHER;
-    uint32_t caps = (libinput_tablet_tool_has_pressure(tt) ? POINTER_TABLET_CAP_PRESSURE : 0) |
-                    (libinput_tablet_tool_has_distance(tt) ? POINTER_TABLET_CAP_DISTANCE : 0) |
-                    (libinput_tablet_tool_has_tilt(tt) ? POINTER_TABLET_CAP_TILT : 0) |
-                    (libinput_tablet_tool_has_rotation(tt) ? POINTER_TABLET_CAP_ROTATION : 0) |
-                    (libinput_tablet_tool_has_slider(tt) ? POINTER_TABLET_CAP_SLIDER : 0) |
-                    (libinput_tablet_tool_has_size(tt) ? POINTER_TABLET_CAP_SIZE : 0) |
-                    (libinput_tablet_tool_has_wheel(tt) ? POINTER_TABLET_CAP_WHEEL : 0) |
-                    (libinput_tablet_tool_has_button(tt, BTN_STYLUS) ? POINTER_TABLET_CAP_STYLUS : 0) |
-                    (libinput_tablet_tool_has_button(tt, BTN_STYLUS2) ? POINTER_TABLET_CAP_STYLUS2 : 0) |
-                    (libinput_tablet_tool_has_button(tt, BTN_STYLUS3) ? POINTER_TABLET_CAP_STYLUS3 : 0) |
-                    (t == LIBINPUT_TABLET_TOOL_TYPE_ERASER ? POINTER_TABLET_CAP_ERASER : 0);
-    struct cached_tool info = {
-        .tool = tt, .kind = kind, .serial = libinput_tablet_tool_get_serial(tt),
-        .tool_id = libinput_tablet_tool_get_tool_id(tt), .caps = caps,
-    };
-    int slot = tool_cache_count < TOOL_CACHE_CAP ? tool_cache_count++ : (tool_cache_next++ % TOOL_CACHE_CAP);
-    tool_cache[slot] = info;
-    return info;
-}
-
 /* libinput gives no position for lift or cancellation: use the last contact. */
 static void raw_touch_end(enum pointer_raw_kind kind, int slot, int ax, int ay, int w, int h)
 {
@@ -982,7 +926,40 @@ static void handle_absolute(struct libinput_event *ev, enum libinput_event_type 
         show_cursor();
     }
     if (pen && (raw_direct & POINTER_RAW_TABLET)) {
-        struct cached_tool ti = tablet_tool_info(libinput_event_tablet_tool_get_tool(pen));
+        struct libinput_tablet_tool *tt = libinput_event_tablet_tool_get_tool(pen);
+        struct cached_tool ti = { .kind = POINTER_TOOL_OTHER };
+        if (tt) {
+            int found = 0;
+            for (int i = 0; i < tool_cache_count; i++)
+                if (tool_cache[i].tool == tt) { ti = tool_cache[i]; found = 1; break; }
+            if (!found) {
+                enum libinput_tablet_tool_type t = libinput_tablet_tool_get_type(tt);
+                ti = (struct cached_tool){
+                    .tool = tt,
+                    .kind = t == LIBINPUT_TABLET_TOOL_TYPE_PEN ? POINTER_TOOL_PEN :
+                            t == LIBINPUT_TABLET_TOOL_TYPE_ERASER ? POINTER_TOOL_ERASER :
+                            t == LIBINPUT_TABLET_TOOL_TYPE_BRUSH ? POINTER_TOOL_BRUSH :
+                            t == LIBINPUT_TABLET_TOOL_TYPE_PENCIL ? POINTER_TOOL_PENCIL :
+                            t == LIBINPUT_TABLET_TOOL_TYPE_AIRBRUSH ? POINTER_TOOL_AIRBRUSH :
+                            t == LIBINPUT_TABLET_TOOL_TYPE_LENS ? POINTER_TOOL_LENS :
+                            t == LIBINPUT_TABLET_TOOL_TYPE_MOUSE ? POINTER_TOOL_MOUSE : POINTER_TOOL_OTHER,
+                    .serial = libinput_tablet_tool_get_serial(tt),
+                    .tool_id = libinput_tablet_tool_get_tool_id(tt),
+                    .caps = (libinput_tablet_tool_has_pressure(tt) ? POINTER_TABLET_CAP_PRESSURE : 0) |
+                            (libinput_tablet_tool_has_distance(tt) ? POINTER_TABLET_CAP_DISTANCE : 0) |
+                            (libinput_tablet_tool_has_tilt(tt) ? POINTER_TABLET_CAP_TILT : 0) |
+                            (libinput_tablet_tool_has_rotation(tt) ? POINTER_TABLET_CAP_ROTATION : 0) |
+                            (libinput_tablet_tool_has_slider(tt) ? POINTER_TABLET_CAP_SLIDER : 0) |
+                            (libinput_tablet_tool_has_size(tt) ? POINTER_TABLET_CAP_SIZE : 0) |
+                            (libinput_tablet_tool_has_wheel(tt) ? POINTER_TABLET_CAP_WHEEL : 0) |
+                            (libinput_tablet_tool_has_button(tt, BTN_STYLUS) ? POINTER_TABLET_CAP_STYLUS : 0) |
+                            (libinput_tablet_tool_has_button(tt, BTN_STYLUS2) ? POINTER_TABLET_CAP_STYLUS2 : 0) |
+                            (libinput_tablet_tool_has_button(tt, BTN_STYLUS3) ? POINTER_TABLET_CAP_STYLUS3 : 0) |
+                            (t == LIBINPUT_TABLET_TOOL_TYPE_ERASER ? POINTER_TABLET_CAP_ERASER : 0),
+                };
+                tool_cache[tool_cache_count < TOOL_CACHE_CAP ? tool_cache_count++ : (tool_cache_next++ % TOOL_CACHE_CAP)] = ti;
+            }
+        }
         struct pointer_raw_event e = { 0 };
         if (type == LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY) {
             e.kind = POINTER_RAW_TABLET_PROXIMITY;
@@ -1270,7 +1247,8 @@ void pointer_release(void)
     epoll_fd = -1;
 #endif
     touch_reset();
-    close_touch_timer();
+    if (timer_fd >= 0) { close(timer_fd); timer_fd = -1; }
+    timer_armed = 0;
     for (size_t i = 0; i < ndevices; i++) {
         if (devices[i].fd >= 0) close(devices[i].fd);
     }
@@ -1434,7 +1412,8 @@ void pointer_window_touch_up(int slot) { touch_up(touch_slot(slot)); }
 void pointer_window_touch_cancel(void)
 {
     touch_reset();
-    close_touch_timer();
+    if (timer_fd >= 0) { close(timer_fd); timer_fd = -1; }
+    timer_armed = 0;
 }
 
 int pointer_window_touch_fd(void) { return timer_fd; }

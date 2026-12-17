@@ -44,11 +44,9 @@ struct extdisplay_decoder {
     uint32_t vpp_pitch[EXTDISPLAY_DMABUF_SLOTS];
     uint32_t vpp_offset[EXTDISPLAY_DMABUF_SLOTS];
     uint64_t vpp_modifier[EXTDISPLAY_DMABUF_SLOTS];
-    int vpp_using_scanout_bo;
     VAConfigID vpp_cfg;
     VAContextID vpp_ctx;
-    uint32_t vpp_gen;
-    int vpp_ready;
+    uint32_t vpp_gen; /* zero until every slot and its context are initialized */
 #endif
 };
 int extdisplay_vaapi_init(int render_fd, unsigned *hw_caps)
@@ -114,9 +112,7 @@ static const AVCodec *codec_for(enum extdisplay_codec codec)
 static enum AVPixelFormat pick_vaapi_or_sw(AVCodecContext *ctx, const enum AVPixelFormat *fmts)
 {
     (void)ctx;
-    for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
-        if (*p == AV_PIX_FMT_VAAPI) return *p;
-    }
+    for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) if (*p == AV_PIX_FMT_VAAPI) return *p;
     return fmts[0];
 }
 #endif
@@ -135,8 +131,7 @@ static int render_frame(struct extdisplay_decoder *d, const AVFrame *f, uint32_t
                              coefficients, 1, 0, 1 << 16, 1 << 16);
     uint8_t *dest[4] = { (uint8_t *)dst, NULL, NULL, NULL };
     int strides[4] = { (int)d->width * 4, 0, 0, 0 };
-    if (sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize, 0,
-                  f->height, dest, strides) != f->height) return -1;
+    if (sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize, 0, f->height, dest, strides) != f->height) return -1;
     for (size_t i = 0, end = (size_t)d->width * d->height; i < end; i++) dst[i] &= 0x00ffffff;
     return 0;
 }
@@ -147,19 +142,11 @@ int extdisplay_render_vuyx_for_test(const uint8_t *base, int linesize, int full,
                                     uint32_t *dst, int w, int h)
 {
 #if LIBAVUTIL_VERSION_MAJOR >= 58
-    struct extdisplay_decoder d;
-    memset(&d, 0, sizeof d);
-    d.width = (uint32_t)w;
-    d.height = (uint32_t)h;
-    AVFrame f;
-    memset(&f, 0, sizeof f);
-    f.width = w;
-    f.height = h;
-    f.format = AV_PIX_FMT_VUYX;
-    f.color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-    f.colorspace = bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG;
-    f.data[0] = (uint8_t *)base;
-    f.linesize[0] = linesize;
+    struct extdisplay_decoder d = { .width = (uint32_t)w, .height = (uint32_t)h };
+    AVFrame f = { .width = w, .height = h, .format = AV_PIX_FMT_VUYX,
+                  .color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG,
+                  .colorspace = bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG,
+                  .data = { (uint8_t *)base }, .linesize = { linesize } };
     int r = render_frame(&d, &f, dst);
     sws_freeContext(d.scale);
     return r;
@@ -170,11 +157,7 @@ int extdisplay_render_vuyx_for_test(const uint8_t *base, int linesize, int full,
 }
 #endif
 int extdisplay_decoder_available(enum extdisplay_codec codec) { return codec_for(codec) != NULL; }
-void extdisplay_decoder_disable_dmabuf(struct extdisplay_decoder *d)
-{
-    if (!d) return;
-    d->dmabuf_off = 1;
-}
+void extdisplay_decoder_disable_dmabuf(struct extdisplay_decoder *d) { if (d) d->dmabuf_off = 1; }
 #ifdef CONFIG_EXTDISPLAY_VAAPI
 static void destroy_vpp_resources(struct extdisplay_decoder *d);
 #endif
@@ -182,11 +165,9 @@ void extdisplay_decoder_close(struct extdisplay_decoder *d)
 {
     if (!d) return;
 #ifdef CONFIG_EXTDISPLAY_VAAPI
-    if (va_disp) {
-        for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
+    if (va_disp)
+        for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++)
             if (d->vpp_surf[i] != VA_INVALID_ID) (void)vaSyncSurface(va_disp, d->vpp_surf[i]);
-        }
-    }
     destroy_vpp_resources(d);
 #endif
     sws_freeContext(d->scale);
@@ -284,23 +265,7 @@ static void destroy_vpp_resources(struct extdisplay_decoder *d)
         d->vpp_pitch[i] = d->vpp_offset[i] = 0;
         d->vpp_modifier[i] = 0;
     }
-    d->vpp_using_scanout_bo = 0;
-}
-
-/* Allocate EXTDISPLAY_DMABUF_SLOTS scanout linear XRGB8888 BOs through libgbm
- * and import each into VA-API as a VPP BGRX destination via
- * VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2. libgbm asks the GPU's own DRM driver
- * for a scanout-capable linear buffer, so no vendor ioctl appears here. The
- * path is measured on Intel xe only; other drivers use the same calls but are
- * not verified by this code, and VA's refusal of an import falls back below.
- *
- * Returns 1 on success, 0 if libgbm is unavailable or VA import is rejected
- * (caller falls back to VA-allocated surfaces). */
-static int create_vpp_context(struct extdisplay_decoder *d)
-{
-    return vaCreateConfig(va_disp, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &d->vpp_cfg) == VA_STATUS_SUCCESS &&
-           vaCreateContext(va_disp, d->vpp_cfg, (int)d->width, (int)d->height, VA_PROGRESSIVE,
-                           d->vpp_surf, EXTDISPLAY_DMABUF_SLOTS, &d->vpp_ctx) == VA_STATUS_SUCCESS;
+    d->vpp_gen = 0;
 }
 #endif
 
@@ -311,82 +276,77 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
         d->ready->format != AV_PIX_FMT_VAAPI) {
         return 0;
     }
-    if (!d->vpp_ready) {
-        int scanout_ok = 0;
+    if (!d->vpp_gen) {
 #ifdef CONFIG_EXTDISPLAY_GBM
-        /* Allocate EXTDISPLAY_DMABUF_SLOTS scanout linear XRGB8888 BOs through libgbm
-         * and import each into VA-API as a VPP BGRX destination via
-         * VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2. */
-        if (va_gbm) {
-            scanout_ok = 1;
-            for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
-                struct gbm_bo *bo = gbm_bo_create(va_gbm, d->width, d->height, GBM_FORMAT_XRGB8888,
-                                                  GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR);
-                if (!bo) { scanout_ok = 0; break; }
-                int prime_fd = gbm_bo_get_plane_count(bo) == 1 ? gbm_bo_get_fd(bo) : -1;
-                uint32_t pitch = gbm_bo_get_stride(bo), offset = gbm_bo_get_offset(bo, 0);
-                uint64_t mod = gbm_bo_get_modifier(bo);
-                gbm_bo_destroy(bo);
-                if (prime_fd < 0 || !pitch) {
-                    if (prime_fd >= 0) close(prime_fd);
-                    scanout_ok = 0;
-                    break;
+        int gbm = va_gbm != NULL;
+#else
+        int gbm = 0;
+#endif
+        for (;; gbm = 0) {
+#ifdef CONFIG_EXTDISPLAY_GBM
+            /* Allocate linear XRGB8888 scanout BOs through libgbm and import
+             * them as VPP destinations. Keep each PRIME fd for re-export. */
+            if (gbm) {
+                for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
+                    struct gbm_bo *bo = gbm_bo_create(va_gbm, d->width, d->height, GBM_FORMAT_XRGB8888,
+                                                      GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR);
+                    if (!bo) goto alloc_failed;
+                    int prime_fd = d->vpp_prime_fd[i] = gbm_bo_get_plane_count(bo) == 1 ? gbm_bo_get_fd(bo) : -1;
+                    uint32_t pitch = gbm_bo_get_stride(bo), offset = gbm_bo_get_offset(bo, 0);
+                    uint64_t mod = gbm_bo_get_modifier(bo);
+                    gbm_bo_destroy(bo);
+                    if (prime_fd < 0 || !pitch) goto alloc_failed;
+                    if (mod == DRM_FORMAT_MOD_INVALID) mod = DRM_FORMAT_MOD_LINEAR;
+                    off_t bo_sz = lseek(prime_fd, 0, SEEK_END);
+                    uint64_t min_sz = (uint64_t)offset + (uint64_t)pitch * d->height;
+                    uint64_t size = (bo_sz > 0 && (uint64_t)bo_sz >= min_sz) ? (uint64_t)bo_sz : min_sz;
+                    if (size > UINT32_MAX) goto alloc_failed;
+                    d->vpp_pitch[i] = pitch;
+                    d->vpp_offset[i] = offset;
+                    d->vpp_modifier[i] = mod;
+                    VADRMPRIMESurfaceDescriptor desc = {
+                        .fourcc = VA_FOURCC_BGRX, .width = d->width, .height = d->height, .num_objects = 1,
+                        .objects = { { .fd = prime_fd, .size = (uint32_t)size, .drm_format_modifier = mod } },
+                        .num_layers = 1,
+                        .layers = { { .drm_format = DRM_FORMAT_XRGB8888, .num_planes = 1,
+                                      .object_index = { 0 }, .offset = { offset }, .pitch = { pitch } } },
+                    };
+                    VASurfaceAttrib attrs[2] = {
+                        { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+                          .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } } },
+                        { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+                          .value = { .type = VAGenericValueTypePointer, .value = { .p = &desc } } },
+                    };
+                    if (vaCreateSurfaces(va_disp, VA_RT_FORMAT_RGB32, d->width, d->height,
+                                         &d->vpp_surf[i], 1, attrs, 2) != VA_STATUS_SUCCESS) goto alloc_failed;
                 }
-                if (mod == DRM_FORMAT_MOD_INVALID) mod = DRM_FORMAT_MOD_LINEAR;
-                off_t bo_sz = lseek(prime_fd, 0, SEEK_END);
-                uint64_t min_sz = (uint64_t)offset + (uint64_t)pitch * d->height;
-                uint64_t size = (bo_sz > 0 && (uint64_t)bo_sz >= min_sz) ? (uint64_t)bo_sz : min_sz;
-                if (size > UINT32_MAX) { close(prime_fd); scanout_ok = 0; break; }
-                d->vpp_prime_fd[i] = prime_fd;
-                d->vpp_pitch[i] = pitch;
-                d->vpp_offset[i] = offset;
-                d->vpp_modifier[i] = mod;
-                VADRMPRIMESurfaceDescriptor desc = {
-                    .fourcc = VA_FOURCC_BGRX, .width = d->width, .height = d->height, .num_objects = 1,
-                    .objects = { { .fd = prime_fd, .size = (uint32_t)size, .drm_format_modifier = mod } },
-                    .num_layers = 1,
-                    .layers = { { .drm_format = DRM_FORMAT_XRGB8888, .num_planes = 1,
-                                  .object_index = { 0 }, .offset = { offset }, .pitch = { pitch } } },
-                };
+            } else
+#endif
+            {
+                /* Fallback to VA-allocated surfaces when libgbm is unavailable or
+                 * the VA driver refuses PRIME_2 import for scanout BOs. */
                 VASurfaceAttrib attrs[2] = {
-                    { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
-                      .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } } },
-                    { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
-                      .value = { .type = VAGenericValueTypePointer, .value = { .p = &desc } } },
+                    { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+                      .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_FOURCC_BGRX } } },
+                    { .type = VASurfaceAttribUsageHint, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+                      .value = { .type = VAGenericValueTypeInteger,
+                                 .value = { .i = VA_SURFACE_ATTRIB_USAGE_HINT_VPP_WRITE |
+                                                 VA_SURFACE_ATTRIB_USAGE_HINT_DISPLAY |
+                                                 VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT } } },
                 };
                 if (vaCreateSurfaces(va_disp, VA_RT_FORMAT_RGB32, d->width, d->height,
-                                     &d->vpp_surf[i], 1, attrs, 2) != VA_STATUS_SUCCESS) {
-                    scanout_ok = 0;
-                    break;
-                }
+                                     d->vpp_surf, EXTDISPLAY_DMABUF_SLOTS, attrs, 2) != VA_STATUS_SUCCESS)
+                    goto alloc_failed;
             }
-            if (scanout_ok && create_vpp_context(d)) d->vpp_using_scanout_bo = 1;
-            else { destroy_vpp_resources(d); scanout_ok = 0; }
-        }
-#endif
-        if (!scanout_ok) {
-            /* Fallback to VA-allocated surfaces when libgbm is unavailable or
-             * the VA driver refuses PRIME_2 import for scanout BOs. */
-            VASurfaceAttrib attrs[2] = {
-                { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
-                  .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_FOURCC_BGRX } } },
-                { .type = VASurfaceAttribUsageHint, .flags = VA_SURFACE_ATTRIB_SETTABLE,
-                  .value = { .type = VAGenericValueTypeInteger,
-                             .value = { .i = VA_SURFACE_ATTRIB_USAGE_HINT_VPP_WRITE |
-                                             VA_SURFACE_ATTRIB_USAGE_HINT_DISPLAY |
-                                             VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT } } },
-            };
-            if (vaCreateSurfaces(va_disp, VA_RT_FORMAT_RGB32, d->width, d->height,
-                                 d->vpp_surf, EXTDISPLAY_DMABUF_SLOTS, attrs, 2) != VA_STATUS_SUCCESS ||
-                !create_vpp_context(d)) {
-                destroy_vpp_resources(d);
-                d->dmabuf_off = 1;
-                return 0;
-            }
+            if (vaCreateConfig(va_disp, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &d->vpp_cfg) == VA_STATUS_SUCCESS &&
+                vaCreateContext(va_disp, d->vpp_cfg, (int)d->width, (int)d->height, VA_PROGRESSIVE,
+                                d->vpp_surf, EXTDISPLAY_DMABUF_SLOTS, &d->vpp_ctx) == VA_STATUS_SUCCESS) break;
+alloc_failed:
+            destroy_vpp_resources(d);
+            if (!gbm) goto disable_dmabuf;
         }
         if (++vpp_gen_seq == 0) vpp_gen_seq = 1;
         d->vpp_gen = vpp_gen_seq;
-        d->vpp_ready = 1;
     }
     VASurfaceID src = (VASurfaceID)(uintptr_t)d->ready->data[3];
     VASurfaceID dst = d->vpp_surf[slot];
@@ -404,10 +364,8 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
         },
     };
     VABufferID vbuf = VA_INVALID_ID;
-    if (vaCreateBuffer(va_disp, d->vpp_ctx, VAProcPipelineParameterBufferType, sizeof param, 1, &param, &vbuf) != VA_STATUS_SUCCESS) {
-        d->dmabuf_off = 1;
-        return 0;
-    }
+    if (vaCreateBuffer(va_disp, d->vpp_ctx, VAProcPipelineParameterBufferType, sizeof param, 1, &param, &vbuf) != VA_STATUS_SUCCESS)
+        goto disable_dmabuf;
     /* d->ready keeps the decoded surface alive through VPP submission and
      * explicit completion. Sync before scanout even without implicit dma_resv
      * fences; on failure keep the frame for CPU rendering. */
@@ -416,13 +374,14 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
     if (st == VA_STATUS_SUCCESS) st = vaEndPicture(va_disp, d->vpp_ctx);
     vaDestroyBuffer(va_disp, vbuf);
     if (st == VA_STATUS_SUCCESS) st = vaSyncSurface(va_disp, dst);
-    if (st != VA_STATUS_SUCCESS) {
-        d->dmabuf_off = 1;
-        return 0;
-    }
+    if (st != VA_STATUS_SUCCESS) goto disable_dmabuf;
     av_frame_unref(d->ready);
     d->has_ready = 0;
     return 1;
+disable_dmabuf:
+    /* A submitted or exported slot may still be in use; destroy at close. */
+    d->dmabuf_off = 1;
+    return 0;
 #else
     (void)d; (void)slot;
     return 0;
@@ -431,16 +390,13 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
 int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, int *fds, struct extdisplay_dmabuf *info)
 {
 #ifdef CONFIG_EXTDISPLAY_VAAPI
-    if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || d->dmabuf_off || !va_vpp_ok || !va_disp || !d->vpp_ready) {
+    if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || d->dmabuf_off || !va_vpp_ok || !va_disp || !d->vpp_gen) {
         return 0;
     }
     for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++) fds[i] = -1;
-    if (d->vpp_using_scanout_bo && d->vpp_prime_fd[slot] >= 0) {
+    if (d->vpp_prime_fd[slot] >= 0) {
         int dup_fd = fcntl(d->vpp_prime_fd[slot], F_DUPFD_CLOEXEC, 0);
-        if (dup_fd < 0) {
-            d->dmabuf_off = 1;
-            return 0;
-        }
+        if (dup_fd < 0) goto disable_dmabuf;
         *info = (struct extdisplay_dmabuf){
             .fourcc = DRM_FORMAT_XRGB8888, .num_planes = 1, .num_objects = 1,
             .slot = slot, .generation = d->vpp_gen,
@@ -452,10 +408,8 @@ int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, 
     }
     VADRMPRIMESurfaceDescriptor prime = {0};
     if (vaExportSurfaceHandle(va_disp, d->vpp_surf[slot], VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                              VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &prime) != VA_STATUS_SUCCESS) {
-        d->dmabuf_off = 1;
-        return 0;
-    }
+                              VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &prime) != VA_STATUS_SUCCESS)
+        goto disable_dmabuf;
     int valid = prime.num_objects >= 1 && prime.num_objects <= EXTDISPLAY_DMABUF_MAX_PLANES &&
                 prime.num_layers == 1 &&
                 prime.layers[0].num_planes >= 1 && prime.layers[0].num_planes <= EXTDISPLAY_DMABUF_MAX_PLANES;
@@ -466,8 +420,7 @@ int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, 
     if (!valid) {
         for (uint32_t i = 0; i < prime.num_objects && i < 4; i++)
             if (prime.objects[i].fd >= 0) close(prime.objects[i].fd);
-        d->dmabuf_off = 1;
-        return 0;
+        goto disable_dmabuf;
     }
     *info = (struct extdisplay_dmabuf){
         .fourcc = prime.layers[0].drm_format,
@@ -485,6 +438,9 @@ int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, 
         info->modifiers[i] = prime.objects[oi].drm_format_modifier;
     }
     return 1;
+disable_dmabuf:
+    d->dmabuf_off = 1;
+    return 0;
 #else
     (void)d; (void)slot; (void)fds; (void)info;
     return 0;
@@ -493,7 +449,7 @@ int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, 
 uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *d)
 {
 #ifdef CONFIG_EXTDISPLAY_VAAPI
-    return d && !d->dmabuf_off && d->vpp_ready ? d->vpp_gen : 0;
+    return d && !d->dmabuf_off ? d->vpp_gen : 0;
 #else
     (void)d;
     return 0;

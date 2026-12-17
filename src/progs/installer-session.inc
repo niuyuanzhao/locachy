@@ -36,19 +36,8 @@ static const struct session_field session_fields[] = {
     { "swap", offsetof(struct choices, swap), .size = sizeof c.swap },
     { "passphrase", offsetof(struct choices, passphrase), .size = sizeof c.passphrase },
     { "password", offsetof(struct choices, password), .size = sizeof c.password },
-    { "user", offsetof(struct choices, user), .size = sizeof c.user },
-    { "full_name", offsetof(struct choices, full_name), .size = sizeof c.full_name },
-    { "hostname", offsetof(struct choices, hostname), .size = sizeof c.hostname },
-    { "keymap", offsetof(struct choices, keymap), .size = sizeof c.keymap },
-    { "timezone", offsetof(struct choices, timezone), .size = sizeof c.timezone },
-    { "cpu", offsetof(struct choices, cpu), .size = sizeof c.cpu },
-    { "update_repo", offsetof(struct choices, update_repo), .size = sizeof c.update_repo },
-    { "update_branch", offsetof(struct choices, update_branch), .size = sizeof c.update_branch },
-    { "apps_repo", offsetof(struct choices, apps_repo), .size = sizeof c.apps_repo },
-    { "apps_branch", offsetof(struct choices, apps_branch), .size = sizeof c.apps_branch },
     { "array_name", offsetof(struct choices, array_name), .size = sizeof c.array_name, .fallback_text = "pool" },
     { "winmaint_disk", offsetof(struct choices, winmaint_disk), .size = sizeof c.winmaint_disk, .fallback_text = "" },
-    { "screen_rotation", offsetof(struct choices, screen_rotation), .size = sizeof c.screen_rotation, .fallback_text = "" },
     { "array_raid_name", offsetof(struct choices, array_raid), .vocab = &storage_raids, .optional = 1 },
     { "array_role_name", offsetof(struct choices, array_role), .vocab = &storage_roles, .optional = 1 },
 };
@@ -62,32 +51,17 @@ static const struct session_field extra_fields[] = {
     { "role_name", offsetof(struct extra_disk, role), .vocab = &storage_roles },
 };
 
-static const struct session_list {
-    const char *key;
-    const void *rows;
-    const int *count;
-    size_t stride, offset;
-    int reject_nul;
-} session_lists[] = {
-    { "modules", modules, &nmodules, sizeof modules[0], offsetof(struct choices, module_on), 1 },
-    { "containers", containers, &ncontainers, sizeof containers[0], offsetof(struct choices, container_on), 1 },
-    { "repos", repo_names, &nrepos, sizeof repo_names[0], offsetof(struct choices, repo_on), 0 },
-};
-
 /* json-c owns both the parsed strings and, after serialization, its output
  * buffer. Erase both before releasing a document that may contain secrets. */
 static void clear_session_json(struct json_object *value)
 {
     if (!value) return;
-    if (json_object_is_type(value, json_type_string)) {
+    if (json_object_is_type(value, json_type_string))
         explicit_bzero((void *)json_object_get_string(value), (size_t)json_object_get_string_len(value));
-    } else if (json_object_is_type(value, json_type_array)) {
+    else if (json_object_is_type(value, json_type_array))
         for (int i = 0; i < jlen(value); i++) clear_session_json(json_object_array_get_idx(value, (size_t)i));
-    } else if (json_object_is_type(value, json_type_object)) {
-        json_object_object_foreach(value, key, child) {
-            (void)key;
-            clear_session_json(child);
-        }
+    else if (json_object_is_type(value, json_type_object)) {
+        json_object_object_foreach(value, key, child) { (void)key; clear_session_json(child); }
     }
 }
 
@@ -105,23 +79,50 @@ static int session_fields_io(struct json_object *obj, const struct session_field
             continue;
         }
         void *p = (char *)dest + f->offset;
-        if (f->size || f->vocab) {
+        if (f->size) {
+            const struct json_field text = { f->key, JSON_F_STR, p, f->size,
+                f->fallback_text ? JSON_F_STRICT : JSON_F_REQUIRED };
+            if (f->fallback_text && !jobj_get(obj, f->key)) base_copy_z(p, f->size, f->fallback_text);
+            if (jobj_decode_fields(obj, &text, 1) < 0) return -1;
+        } else if (f->vocab) {
             const char *text = jobj_str_strict(obj, f->key);
-            if (!jobj_get(obj, f->key)) text = f->vocab && f->optional ? f->vocab->def : f->fallback_text;
+            if (!text && !jobj_get(obj, f->key) && f->optional) text = f->vocab->def;
             if (!text) return -1;
-            if (f->vocab) {
-                int index = find_text(f->vocab->word, sizeof f->vocab->word[0], f->vocab->n, text);
-                if (index < 0 && jobj_get(obj, f->key)) return -1;
-                *(int *)p = index < 0 ? 0 : index;
-            } else {
-                if (strlen(text) >= f->size) return -1;
-                base_copy_z(p, f->size, text);
-            }
+            int index = find_text(f->vocab->word, sizeof f->vocab->word[0], f->vocab->n, text);
+            if (index < 0 && jobj_get(obj, f->key)) return -1;
+            *(int *)p = index < 0 ? 0 : index;
         } else {
             int64_t n = f->fallback;
-            if ((!f->optional || jobj_get(obj, f->key)) && jobj_int_range(obj, f->key, f->min, f->max, &n) < 0)
-                return -1;
+            if ((!f->optional || jobj_get(obj, f->key)) && jobj_int_range(obj, f->key, f->min, f->max, &n) < 0) return -1;
             *(int *)p = (int)n;
+        }
+    }
+    return 0;
+}
+
+static int session_lists_io(struct json_object *state, struct choices *next)
+{
+    for (size_t k = 0; k < sizeof session_lists / sizeof *session_lists; k++) {
+        const struct session_list *list = &session_lists[k];
+        if (!next) {
+            const unsigned char *on = (const unsigned char *)&c + list->offset;
+            struct json_object *names = json_object_new_array();
+            for (int i = 0; i < *list->count; i++)
+                if (on[i]) json_object_array_add(names, json_object_new_string((const char *)list->rows + (size_t)i * list->stride));
+            json_object_object_add(state, list->key, names);
+            continue;
+        }
+        unsigned char *on = (unsigned char *)next + list->offset;
+        struct json_object *names = jobj_arr(state, list->key);
+        if (!names) return -1;
+        for (int i = 0; i < jlen(names); i++) {
+            struct json_object *value = json_object_array_get_idx(names, (size_t)i);
+            const char *name = jtext(names, i);
+            if (!json_object_is_type(value, json_type_string) ||
+                (list->reject_nul && (size_t)json_object_get_string_len(value) != strlen(name))) return -1;
+            int idx = find_text(list->rows, list->stride, *list->count, name);
+            if (idx < 0) return -1; /* never silently drop a choice */
+            on[idx] = 1;
         }
     }
     return 0;
@@ -135,15 +136,11 @@ static int session_fd(const char *action)
     json_object_object_add(state, "ui_lang", json_object_new_int(ui_lang));
     json_object_object_add(state, "recovered", json_object_new_boolean(recovered_installation));
     session_fields_io(state, session_fields, sizeof session_fields / sizeof *session_fields, &c, NULL);
+    for (size_t k = 0; k < sizeof text_opts / sizeof *text_opts; k++)
+        json_object_object_add(state, text_opts[k].wire_key,
+            json_object_new_string((const char *)&c + text_opts[k].offset));
     json_object_object_add(state, "winmaint_gib", json_object_new_int(c.winmaint_gib));
-    for (size_t k = 0; k < sizeof session_lists / sizeof *session_lists; k++) {
-        const struct session_list *list = &session_lists[k];
-        const unsigned char *on = (const unsigned char *)&c + list->offset;
-        struct json_object *names = json_object_new_array();
-        for (int i = 0; i < *list->count; i++)
-            if (on[i]) json_object_array_add(names, json_object_new_string((const char *)list->rows + (size_t)i * list->stride));
-        json_object_object_add(state, list->key, names);
-    }
+    session_lists_io(state, NULL);
     json_object_object_add(state, "ime_name", json_object_new_string(nimes ? imes[c.ime].name : "off"));
     json_object_object_add(state, "machine_name", json_object_new_string(c.machine > 0 ? machines[c.machine].name : ""));
     json_object_object_add(state, "level_name", json_object_new_string(c.level > 0 ? levels[c.level - 1] : "auto"));
@@ -184,35 +181,22 @@ static int restore_session(int fd, char *action, size_t action_size)
     explicit_bzero(text, (size_t)st.st_size);
     free(text);
     int ok = state && json_object_is_type(jobj_get(state, "format"), json_type_int) && jobj_int64(state, "format", 0) == 1;
-    if (!ok) {
-        clear_session_json(state);
-        if (state) json_object_put(state);
-        return -1;
-    }
+    if (!ok) { clear_session_json(state); if (state) json_object_put(state); return -1; }
     struct choices next = {0};
     /* Decode into a separate value. An incompatible catalog or malformed
      * field must never leave partial choices (especially secrets) in c. */
     ok = session_fields_io(state, session_fields, sizeof session_fields / sizeof *session_fields, NULL, &next) == 0;
+    struct json_field texts[sizeof text_opts / sizeof *text_opts];
+    for (size_t k = 0; k < sizeof texts / sizeof *texts; k++)
+        texts[k] = (struct json_field){ text_opts[k].wire_key, JSON_F_STR,
+            (char *)&next + text_opts[k].offset, text_opts[k].size,
+            k == SCREEN_ROTATION_OPT ? JSON_F_STRICT : JSON_F_REQUIRED };
+    ok &= jobj_decode_fields(state, texts, sizeof texts / sizeof *texts) == 0;
     int64_t winmaint_gib = winmaint_default_gib;
     if (jobj_get(state, "winmaint_gib"))
         ok &= jobj_int_range(state, "winmaint_gib", winmaint_min_gib, winmaint_max_gib, &winmaint_gib) == 0;
     next.winmaint_gib = (int)winmaint_gib;
-    for (size_t k = 0; k < sizeof session_lists / sizeof *session_lists; k++) {
-        const struct session_list *list = &session_lists[k];
-        unsigned char *on = (unsigned char *)&next + list->offset;
-        struct json_object *names = jobj_arr(state, list->key);
-        if (!names) ok = 0;
-        for (int i = 0; i < jlen(names); i++) {
-            struct json_object *value = json_object_array_get_idx(names, (size_t)i);
-            const char *name = jtext(names, i);
-            if (!json_object_is_type(value, json_type_string) ||
-                (list->reject_nul &&
-                 (size_t)json_object_get_string_len(value) != strlen(name))) { ok = 0; break; }
-            int idx = find_text(list->rows, list->stride, *list->count, name);
-            if (idx < 0) { ok = 0; break; } /* never silently drop a choice */
-            on[idx] = 1;
-        }
-    }
+    ok &= session_lists_io(state, &next) == 0;
     const char *ime = jobj_str(state, "ime_name", ""), *machine = jobj_str(state, "machine_name", "");
     const char *level = jobj_str(state, "level_name", "");
     int ime_i = find_text(imes, sizeof imes[0], nimes, ime), mach_i = find_text(machines, sizeof machines[0], nmachines, machine), lvl_i = find_text(levels, sizeof levels[0], nlevels, level);
@@ -323,7 +307,9 @@ static int refresh_installer(const char *action)
     arg(&a, "%s", INSTALL_CMD);
     arg(&a, "%s", "--refresh-live");
     append_text_args(&a, UPDATE_REPO_OPT, APPS_BRANCH_OPT);
-    screen_title(_("Updating the source and the installer..."));
+    screen_fill(0, 0, screen_cols(), screen_rows(), BG);
+    screen_bar(_("installer"), NULL);
+    screen_text(2, 2, _("Updating the source and the installer..."), ACCENT_TEXT, BG);
     screen_flush();
     static char diagnostic[64 * 1024];
     int status = base_run_io(a.v, NULL, 0, output, sizeof output, diagnostic, sizeof diagnostic, 0, BASE_RUN_ERR_TAIL);
@@ -357,12 +343,8 @@ static int refresh_installer(const char *action)
     if (!strcmp(action, "continue") && stopped_installation) {
         const char *saved = jobj_str(jobj_get(stopped_installation, "source"), "commit", "");
         if (!saved[0]) saved = jobj_str(stopped_installation, "source", ""); /* legacy resume record */
-        if (saved[0] && revision[0] && strcmp(saved, revision) != 0) {
-            /* A stopped run's target stays the authority for resume. The
-             * refreshed binary may continue it only after the person sees
-             * that the source revision changed. */
+        if (saved[0] && revision[0] && strcmp(saved, revision) != 0)
             ui_notice_set(&installer_notice, THEME_ACCENT_TEXT, "%s", _("The installer was updated; the stopped target will be checked again before continuing."));
-        }
     }
     enum { SNAPSHOT_ROOT, SNAPSHOT_COMMIT, INPUT_HASH, REVISION, SNAPSHOT };
     const struct { const char *name, *value; } env[] = {
@@ -385,17 +367,14 @@ static int refresh_installer(const char *action)
         rc = 0;
         goto out;
     }
-    fd = session_fd(action);
-    if (fd < 0) goto out;
+    if ((fd = session_fd(action)) < 0) goto out;
     size_t count = 0, used = 0;
     while (environ[count]) count++;
-    environment = calloc(count + n + 1, sizeof *environment);
-    if (!environment) goto out;
+    if (!(environment = calloc(count + n + 1, sizeof *environment))) goto out;
     for (size_t i = 0; i < n; i++)
         if (env[i].value && asprintf(&updates[i], "%s=%s", env[i].name, env[i].value) < 0) goto out;
     for (size_t i = 0; i < count; i++) {
-        size_t len = strcspn(environ[i], "=");
-        size_t k = 0;
+        size_t len = strcspn(environ[i], "="), k = 0;
         for (; k < n; k++) if (environ[i][len] == '=' && strlen(env[k].name) == len &&
                                 !strncmp(environ[i], env[k].name, len)) break;
         if (k == n) environment[used++] = environ[i];

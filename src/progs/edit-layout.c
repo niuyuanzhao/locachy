@@ -78,28 +78,6 @@ int edit_layout_remove(struct edit_layout *layout, int view)
     return 0;
 }
 
-static void halves(const struct edit_split *s, struct edit_rect area,
-                   struct edit_rect *a, struct edit_rect *b)
-{
-    int full = s->vertical ? area.w : area.h;
-    int usable = full > 0 ? full - 1 : 0;
-    int first = (int)((long long)usable * s->ratio / 10000);
-    if (usable >= 2) {
-        if (first < 1) first = 1;
-        if (first > usable - 1) first = usable - 1;
-    }
-    *a = *b = area;
-    if (s->vertical) {
-        a->w = first;
-        b->x += first + (full > 0);
-        b->w = usable - first;
-    } else {
-        a->h = first;
-        b->y += first + (full > 0);
-        b->h = usable - first;
-    }
-}
-
 static struct edit_split *locate(struct edit_split *s, struct edit_rect area, int view,
                                  int x, int y, struct edit_rect *out)
 {
@@ -109,8 +87,12 @@ static struct edit_split *locate(struct edit_split *s, struct edit_rect area, in
     if (s->view >= 0) {
         if (s->view != view) return NULL;
     } else {
-        struct edit_rect a, b;
-        halves(s, area, &a, &b);
+        int full = s->vertical ? area.w : area.h, usable = full > 0 ? full - 1 : 0;
+        int first = (int)((long long)usable * s->ratio / 10000);
+        if (usable >= 2) first = first < 1 ? 1 : first > usable - 1 ? usable - 1 : first;
+        struct edit_rect a = area, b = area;
+        if (s->vertical) { a.w = first; b.x += first + (full > 0); b.w = usable - first; }
+        else { a.h = first; b.y += first + (full > 0); b.h = usable - first; }
         if (!by_point || (s->vertical ? x != a.x + a.w : y != a.y + a.h)) {
             struct edit_split *found = locate(s->first, a, view, x, y, out);
             return found ? found : locate(s->second, b, view, x, y, out);

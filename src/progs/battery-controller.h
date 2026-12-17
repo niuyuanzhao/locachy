@@ -83,31 +83,12 @@ enum bat_ctrl_reason {
     BAT_CTRL_REASON_SUSPEND            = 5,
 };
 
-/* Action requested of the caller/daemon after a state update or prediction. */
+/* Hardware action after an update: leave unchanged, hold at the controller's
+ * sustain_percent, or clear sustain and resume charging. */
 enum bat_ctrl_action {
     BAT_CTRL_ACTION_NONE = 0,
     BAT_CTRL_ACTION_HOLD,
     BAT_CTRL_ACTION_RESUME,
-};
-
-/* Decision output from prediction evaluation or state transitions.
- *   action          - HOLD (apply sustain_percent), RESUME (clear sustain /
- *                     charge to full), or NONE (leave hardware as-is).
- *   sustain_percent - Target hold percent when action == HOLD, else -1.
- *   release_at      - Boot-time seconds at which to stop holding and begin
- *                     charging to full; -1.0 when unbounded (bucket 8) or no
- *                     release alarm is scheduled.
- *   target_full_at  - Boot-time seconds at which battery is expected to reach
- *                     full charge; -1.0 when unset, HUGE_VAL (INFINITY) when
- *                     unbounded (bucket 8).
- *   recheck_at      - Boot-time seconds for the next prediction recheck, or
- *                     -1.0 when no recheck alarm is running. */
-struct bat_ctrl_decision {
-    enum bat_ctrl_action action;
-    int sustain_percent;
-    double release_at;
-    double target_full_at;
-    double recheck_at;
 };
 
 /* Configuration parameters (upstream defaults via bat_ctrl_default_config). */
@@ -148,12 +129,15 @@ struct bat_charge_event {
     int64_t duration_sec;
 };
 
+/* Duration order in the v1 history format. */
+enum hist_day_field {
+    HIST_FIELD_ON_AC, HIST_FIELD_FULL, HIST_FIELD_HOLD, HIST_FIELDS,
+};
+
 /* Per-UTC-day summary (day_utc_sec is UTC midnight; durations 15-min floored). */
 struct bat_daily_summary {
     int64_t day_utc_sec;
-    int64_t time_on_ac_sec;
-    int64_t time_full_on_ac_sec;
-    int64_t hold_time_on_ac_sec;
+    int64_t duration_sec[HIST_FIELDS];
 };
 
 /* Serializable snapshot of ChargeHistory for daemon persistence. */
@@ -165,10 +149,6 @@ struct bat_history_snapshot {
 
     size_t day_count;
     struct bat_daily_summary days[BAT_CTRL_MAX_RETENTION_DAYS + 2];
-};
-
-enum hist_day_field {
-    HIST_FIELD_ON_AC, HIST_FIELD_FULL, HIST_FIELD_HOLD, HIST_FIELDS,
 };
 
 struct bat_hist_interval {
@@ -193,9 +173,6 @@ struct bat_charge_history {
      * Capacity allows temporary headroom before retention pruning. */
     size_t day_count;
     struct bat_daily_summary days[BAT_CTRL_MAX_RETENTION_DAYS + 2];
-
-    /* Running totals across currently retained days (15-min floored). */
-    int64_t totals[HIST_FIELDS];
 };
 
 /* Pure in-memory port of upstream AdaptiveChargingController. */
@@ -323,57 +300,53 @@ int bat_ctrl_deserialize_history(struct bat_ctrl *c,
                                  double boot_sec);
 
 /* Update runtime configuration (analogous to upstream HandlePolicyChange).
- * May stop/restart adaptive charging and return a hardware decision. */
-struct bat_ctrl_decision bat_ctrl_set_config(struct bat_ctrl *c,
-                                             const struct bat_ctrl_config *cfg,
-                                             int64_t wall_sec,
-                                             double boot_sec);
+ * May stop or restart adaptive charging. */
+void bat_ctrl_set_config(struct bat_ctrl *c, const struct bat_ctrl_config *cfg,
+                         int64_t wall_sec, double boot_sec);
 
 /* Supply a new power/battery snapshot (AC plug/unplug, pct, full state).
  * Updates ChargeHistory and state machine. If c->prediction_requested becomes
  * true, the caller should extract features via bat_ctrl_features(), run the
  * model, and pass the 9 outputs to bat_ctrl_on_prediction(). */
-struct bat_ctrl_decision bat_ctrl_on_power(struct bat_ctrl *c,
-                                           const struct bat_ctrl_power *power,
-                                           int64_t wall_sec,
-                                           double boot_sec);
+enum bat_ctrl_action bat_ctrl_on_power(struct bat_ctrl *c,
+                                       const struct bat_ctrl_power *power,
+                                       int64_t wall_sec,
+                                       double boot_sec);
 
 /* Advance timers / periodic tick (e.g., every 15 min or when an alarm is due).
  * Handles charge_alarm expiry (stops hold -> RESUME), recheck_alarm expiry
  * (sets prediction_requested with PERIODIC_LOG), clock jumps, and retention
  * pruning. */
-struct bat_ctrl_decision bat_ctrl_tick(struct bat_ctrl *c,
-                                       int64_t wall_sec,
-                                       double boot_sec);
+enum bat_ctrl_action bat_ctrl_tick(struct bat_ctrl *c,
+                                   int64_t wall_sec,
+                                   double boot_sec);
 
 /* Feed the ML model's 9-bucket output probabilities (or inference_done=false
  * on failure) back to the controller. Computes the hold/resume decision per
  * upstream AdaptiveChargingController::OnPredictionResponse. */
-struct bat_ctrl_decision bat_ctrl_on_prediction(struct bat_ctrl *c,
-                                                bool inference_done,
-                                                const double probs[BAT_ADAPTIVE_OUTPUTS],
-                                                int64_t wall_sec,
-                                                double boot_sec);
+enum bat_ctrl_action bat_ctrl_on_prediction(struct bat_ctrl *c,
+                                            bool inference_done,
+                                            const double probs[BAT_ADAPTIVE_OUTPUTS],
+                                            int64_t wall_sec,
+                                            double boot_sec);
 
 /* User clicked "Charge to Full Now": transitions ACTIVE -> USER_CANCELED,
  * stops holding, stays inactive until the next AC plug-in. */
-struct bat_ctrl_decision bat_ctrl_charge_now(struct bat_ctrl *c,
-                                             int64_t wall_sec,
-                                             double boot_sec);
+enum bat_ctrl_action bat_ctrl_charge_now(struct bat_ctrl *c,
+                                         int64_t wall_sec,
+                                         double boot_sec);
 
 /* Prepare for suspend: flushes history low-power durations and, if adaptive
  * charging is running, requests a synchronous SUSPEND prediction. */
-struct bat_ctrl_decision bat_ctrl_on_suspend(struct bat_ctrl *c,
-                                             int64_t wall_sec,
-                                             double boot_sec);
+void bat_ctrl_on_suspend(struct bat_ctrl *c, int64_t wall_sec, double boot_sec);
 
 /* Resume from suspend: checks clock step and prunes stale history. */
 void bat_ctrl_on_resume(struct bat_ctrl *c, int64_t wall_sec, double boot_sec);
 
 /* Enter shutdown: transitions to SHUTDOWN, clears hold state, flushes history. */
-struct bat_ctrl_decision bat_ctrl_on_shutdown(struct bat_ctrl *c,
-                                              int64_t wall_sec,
-                                              double boot_sec);
+enum bat_ctrl_action bat_ctrl_on_shutdown(struct bat_ctrl *c,
+                                          int64_t wall_sec,
+                                          double boot_sec);
 
 /* Extract the 201 RankerExample features matching upstream
  * AdaptiveChargingController::UpdateAdaptiveCharging.

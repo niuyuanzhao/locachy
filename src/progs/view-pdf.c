@@ -86,16 +86,7 @@ view_pdf_annotation_spec view_pdf_default_annotation(enum pdf_annot_type type, f
     s.line[0] = fz_make_point(rect.x0, rect.y0); s.line[1] = fz_make_point(rect.x1, rect.y1);
     return s;
 }
-static pdf_annot *find_annot(view_pdf *p, pdf_page *page, view_pdf_id id, int widget)
-{
-    fz_context *ctx = p->ctx;
-    for (pdf_annot *a = widget ? pdf_first_widget(ctx, page) : pdf_first_annot(ctx, page); a;
-         a = widget ? pdf_next_widget(ctx, a) : pdf_next_annot(ctx, a)) {
-        pdf_obj *obj = pdf_annot_obj(ctx, a);
-        if (pdf_to_num(ctx, obj) == id.object && pdf_to_gen(ctx, obj) == id.generation) return a;
-    }
-    argument(ctx, "annotation/widget no longer exists on this page"); return NULL;
-}
+
 static void require_annotation_rect(fz_context *ctx, fz_rect r, const char *error)
 {
     if (!isfinite(r.x0) || !isfinite(r.y0) || !isfinite(r.x1) || !isfinite(r.y1) || r.x1 <= r.x0 || r.y1 <= r.y0)
@@ -204,7 +195,14 @@ static view_pdf_id mutate_pdf(view_pdf *p, enum pdf_edit_kind kind, view_pdf_id 
         argument(ctx, form ? "PDF forbids filling forms" : "PDF forbids annotation editing");
     fz_try(ctx) {
         page = pdf_load_page(ctx, p->doc, id.page);
-        if (!creating) a = find_annot(p, page, id, form);
+        if (!creating) {
+            for (pdf_annot *it = form ? pdf_first_widget(ctx, page) : pdf_first_annot(ctx, page); it && !a;
+                 it = form ? pdf_next_widget(ctx, it) : pdf_next_annot(ctx, it)) {
+                pdf_obj *obj = pdf_annot_obj(ctx, it);
+                if (pdf_to_num(ctx, obj) == id.object && pdf_to_gen(ctx, obj) == id.generation) a = it;
+            }
+            if (!a) argument(ctx, "annotation/widget no longer exists on this page");
+        }
         pdf_obj *field = form ? pdf_annot_obj(ctx, a) : NULL;
         enum pdf_widget_type type = form ? pdf_widget_type(ctx, a) : 0;
         int choice = type == PDF_WIDGET_TYPE_COMBOBOX || type == PDF_WIDGET_TYPE_LISTBOX;
@@ -352,8 +350,13 @@ void view_pdf_transform_annotation(view_pdf *p, view_pdf_id id, fz_rect target)
     mutate_pdf(p, EDIT_TRANSFORM, id, (union pdf_edit_args){ .target = target });
 }
 void view_pdf_delete_annotation(view_pdf *p, view_pdf_id id) { mutate_pdf(p, EDIT_DELETE, id, (union pdf_edit_args){0}); }
-void view_pdf_undo(view_pdf *p) { pdf_undo(p->ctx, p->doc); p->signature_changes = 1; ++p->revision; }
-void view_pdf_redo(view_pdf *p) { pdf_redo(p->ctx, p->doc); p->signature_changes = 1; ++p->revision; }
+void view_pdf_journal_step(view_pdf *p, int redo)
+{
+    if (redo) pdf_redo(p->ctx, p->doc);
+    else pdf_undo(p->ctx, p->doc);
+    p->signature_changes = 1;
+    ++p->revision;
+}
 
 void view_pdf_set_widget(view_pdf *p, view_pdf_id id, int count, const char *const *values)
 {

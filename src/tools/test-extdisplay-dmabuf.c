@@ -374,15 +374,15 @@ static void test_shm_double_buffer(void)
     /* A TUI redraw (screen_flush) on a double-buffered output draws the whole
      * shadow into the back buffer (fb1/map1) and flips to it: the front (map0,
      * scanned out) is never written. */
-    for (int i = 0; i < 16 * 8; i++) shadow[i] = 0x00CC0000u | (uint32_t)i;
+    for (int i = 0; i < 16 * 8; i++) drawing_surface->pixels[i] = 0x00CC0000u | (uint32_t)i;
     touch(0, 0, 16, 8);
     flip_calls = 0;
     uint32_t front_before = *(uint32_t *)map0;
     screen_flush();
     assert(flip_calls == 1 && last_flip_fb == fb1);
     assert(*(uint32_t *)map0 == front_before);
-    assert(*(uint32_t *)map1 == shadow[0]);
-    assert(outputs[0].shm_flip_pending == 1);
+    assert(*(uint32_t *)map1 == drawing_surface->pixels[0]);
+    assert(outputs[0].pending.kind == FLIP_DUMB);
 
     /* A second redraw while that flip has no vblank: the target is settled
      * synchronously (SETCRTC to fb1, which becomes the front) and the new frame
@@ -406,9 +406,9 @@ static void test_shm_double_buffer(void)
 
     screen_release();
     assert(buffers == 0 && fbs == 0 && mappings == 0);
-    free(shadow);
-    shadow = NULL;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
+    free(drawing_surface->pixels);
+    drawing_surface->pixels = NULL;
+    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
     unlink(test_font);
     puts("PASS: SHM double-buffered PAGE_FLIP never writes into live scanout buffer");
 }
@@ -479,9 +479,9 @@ static void test_dmabuf_flip_sync(void)
 
     screen_release();
     assert(buffers == 0 && fbs == 0 && mappings == 0);
-    free(shadow);
-    shadow = NULL;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
+    free(drawing_surface->pixels);
+    drawing_surface->pixels = NULL;
+    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
     unlink(test_font);
     puts("PASS: DMA-BUF PAGE_FLIP sync, slot cache, user_data match, and dmabuf->SHM transition");
 }
@@ -497,7 +497,7 @@ static void test_dmabuf_turned_fallback(void)
     panel_orientation_val = 3; /* Right Side Up -> transform 3 (270) */
     fixture_turn = -1;
     assert(screen_take(8) && noutputs == 1);
-    assert(outputs[0].transform == 3 && width == 8 && height == 16);
+    assert(outputs[0].transform == 3 && drawing_surface->width == 8 && drawing_surface->height == 16);
     struct screen_output info;
     assert(screen_output_get(0, &info) == 0 && info.transform == 3 && info.width == 8 && info.height == 16);
 
@@ -535,7 +535,7 @@ static void test_dmabuf_turned_fallback(void)
     /* Explicit monitors.conf transform=0 overrides the panel's orientation and re-enables dma-buf. */
     screen_release();
     fixture_turn = 0;
-    assert(screen_take(8) && outputs[0].transform == 0 && width == 16 && height == 8);
+    assert(screen_take(8) && outputs[0].transform == 0 && drawing_surface->width == 16 && drawing_surface->height == 8);
     assert(screen_present_dmabuf_planes(&p0, 16, 8) == 1 && addfb2_calls == 1);
     queue_flip_event(last_flip_user_data);
     assert(screen_flip_complete() == 1);
@@ -544,9 +544,9 @@ static void test_dmabuf_turned_fallback(void)
     panel_orientation_val = -1;
     fixture_turn = -1;
     assert(buffers == 0 && fbs == 0 && mappings == 0);
-    free(shadow);
-    shadow = NULL;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
+    free(drawing_surface->pixels);
+    drawing_surface->pixels = NULL;
+    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
     unlink(test_font);
     puts("PASS: turned output refuses zero-copy dma-buf with ENOTSUP and rotates via SHM copy path");
 }

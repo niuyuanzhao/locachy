@@ -107,9 +107,7 @@ struct identity {
     char device[512];
 };
 int sysfs_driver(const char *name, char *driver, size_t size);
-int sysfs_carrier(const char *name);
 int sysfs_ifindex(const char *name);
-int identity_of(int nl, const char *name, int ifindex, struct identity *id);
 int valid_ifname(const char *name);
 int format_hwaddr(const struct link_info *info, char *out, size_t size);
 

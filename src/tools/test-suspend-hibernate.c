@@ -42,6 +42,7 @@
 #include <unistd.h>
 #include "file-io.h"
 static int fixture_open(const char *, int, ...);
+static int fixture_write_file(int, const char *, const char *);
 static int fixture_read_line(const char *, char *, size_t);
 static ssize_t fixture_write(int, const void *, size_t);
 static ssize_t fixture_read(int, void *, size_t);
@@ -66,6 +67,7 @@ static int fixture_mount(const char *, const char *, const char *, unsigned long
 static char root[1024], supply_root[1200];
 #define POWER_SUPPLY_CLASS supply_root
 #define open fixture_open
+#define base_write_file fixture_write_file
 #define base_read_line fixture_read_line
 #define write fixture_write
 #define read fixture_read
@@ -110,6 +112,7 @@ static char root[1024], supply_root[1200];
 #undef read
 #undef write
 #undef base_read_line
+#undef base_write_file
 #undef open
 
 #define STATE_FD 10001
@@ -188,6 +191,20 @@ static int fixture_open(const char *path, int flags, ...)
     if (!strncmp(path, root, strlen(root))) return open(path, flags & ~O_CREAT);
     errno = ENOENT;
     return -1;
+}
+static int fixture_write_file(int dirfd, const char *path, const char *text)
+{
+    if (!strcmp(path, "/sys/power/state") || !strcmp(path, "/sys/power/mem_sleep")) {
+        int fd = fixture_open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return -1;
+        size_t len = strlen(text);
+        ssize_t n = fixture_write(fd, text, len);
+        int err = n < 0 ? errno : (size_t)n != len ? EIO : 0;
+        fixture_close(fd);
+        if (err) { errno = err; return -1; }
+        return 0;
+    }
+    return base_write_file(dirfd, path, text);
 }
 static int fixture_read_line(const char *path, char *out, size_t size)
 {

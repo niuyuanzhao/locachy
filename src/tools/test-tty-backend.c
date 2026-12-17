@@ -650,7 +650,6 @@ int main(int argc, char **argv)
     test_ctrl_punctuation();
     test_osc52_cut();
     test_maybe_sudo(argv[0]);
-    tty_backend_reset_fds();
     printf("test-tty-backend: all checks passed.\n");
     return 0;
 }

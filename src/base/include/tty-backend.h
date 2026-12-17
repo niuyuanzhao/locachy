@@ -108,8 +108,6 @@ int tty_backend_clipboard_set(const char *text, size_t len);
  * TTY_MODE_PIXEL_SIXEL / TTY_MODE_CELL to skip probe and force that mode. */
 void tty_backend_use_fds(int in_fd, int out_fd, int cols, int rows,
                          int xpixel, int ypixel, int force_mode);
-/* Test hook: reset custom fd override back to normal stdio. */
-void tty_backend_reset_fds(void);
 #endif
 
 #endif

@@ -11,13 +11,13 @@
 #include "../base/screen.c"
 #include <assert.h>
 
-static uint32_t at(int x, int y) { return shadow[(size_t)y * width + (size_t)x]; }
+static uint32_t at(int x, int y) { return drawing_surface->pixels[(size_t)y * drawing_surface->width + (size_t)x]; }
 
 int main(void)
 {
-    width = 64;
-    height = 48;
-    shadow = calloc((size_t)width * height, 4);
+    drawing_surface->width = 64;
+    drawing_surface->height = 48;
+    drawing_surface->pixels = calloc((size_t)drawing_surface->width * drawing_surface->height, 4);
     uint32_t px[10 * 8];
     for (int i = 0; i < 10 * 8; i++) px[i] = 0xAB000000u | (uint32_t)(i + 1);
 
@@ -26,7 +26,7 @@ int main(void)
     assert(at(4, 6) == 0 && at(15, 6) == 0 && at(5, 5) == 0 && at(5, 14) == 0);
     puts("PASS a picture is drawn where it is put, without its alpha byte");
 
-    memset(shadow, 0, (size_t)width * height * 4);
+    memset(drawing_surface->pixels, 0, (size_t)drawing_surface->width * drawing_surface->height * 4);
     screen_blit(-3, -2, 10, 8, px, 10);
     assert(at(0, 0) == 2 * 10 + 4 && at(6, 5) == 7 * 10 + 10 && at(7, 0) == 0 && at(0, 6) == 0);
     screen_blit(60, 44, 10, 8, px, 10);
@@ -38,7 +38,7 @@ int main(void)
     puts("PASS pictures cut at the left, top, right and bottom; wholly outside or empty: nothing");
 
     uint32_t wide[4 * 2] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-    memset(shadow, 0, (size_t)width * height * 4);
+    memset(drawing_surface->pixels, 0, (size_t)drawing_surface->width * drawing_surface->height * 4);
     screen_blit(0, 0, 2, 2, wide, 4);
     assert(at(0, 0) == 1 && at(1, 0) == 2 && at(0, 1) == 5 && at(1, 1) == 6 && at(2, 0) == 0);
     puts("PASS the stride: a part of a wider picture");

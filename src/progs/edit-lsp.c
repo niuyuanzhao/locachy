@@ -45,6 +45,39 @@ struct EdLsp {
     JsonNode *settings;
 };
 
+enum request_shape { DOCUMENT, POSITION, RANGE, RESOLVE, QUERY, EXECUTE };
+enum result_family { RESULT_NONE, RESULT_COMPLETION, RESULT_SIGNATURE, RESULT_HOVER, RESULT_LOCATION,
+    RESULT_SYMBOL, RESULT_HIGHLIGHT, RESULT_ACTION, RESULT_WORKSPACE, RESULT_PREPARE, RESULT_FORMAT, RESULT_TEXT };
+
+static const struct lsp_method {
+    const char *name;
+    enum request_shape shape;
+    enum result_family result;
+    gboolean workspace_revision;
+} methods[] = {
+    [ED_LSP_COMPLETION] = { "textDocument/completion", POSITION, RESULT_COMPLETION, FALSE },
+    [ED_LSP_COMPLETION_RESOLVE] = { "completionItem/resolve", RESOLVE, RESULT_COMPLETION, FALSE },
+    [ED_LSP_SIGNATURE] = { "textDocument/signatureHelp", POSITION, RESULT_SIGNATURE, FALSE },
+    [ED_LSP_HOVER] = { "textDocument/hover", POSITION, RESULT_HOVER, FALSE },
+    [ED_LSP_DEFINITION] = { "textDocument/definition", POSITION, RESULT_LOCATION, FALSE },
+    [ED_LSP_DECLARATION] = { "textDocument/declaration", POSITION, RESULT_LOCATION, FALSE },
+    [ED_LSP_TYPE_DEFINITION] = { "textDocument/typeDefinition", POSITION, RESULT_LOCATION, FALSE },
+    [ED_LSP_IMPLEMENTATION] = { "textDocument/implementation", POSITION, RESULT_LOCATION, FALSE },
+    [ED_LSP_REFERENCES] = { "textDocument/references", POSITION, RESULT_LOCATION, FALSE },
+    [ED_LSP_DOCUMENT_SYMBOLS] = { "textDocument/documentSymbol", DOCUMENT, RESULT_SYMBOL, FALSE },
+    [ED_LSP_WORKSPACE_SYMBOLS] = { "workspace/symbol", QUERY, RESULT_SYMBOL, FALSE },
+    [ED_LSP_HIGHLIGHT] = { "textDocument/documentHighlight", POSITION, RESULT_HIGHLIGHT, FALSE },
+    [ED_LSP_CODE_ACTION] = { "textDocument/codeAction", RANGE, RESULT_ACTION, TRUE },
+    [ED_LSP_CODE_ACTION_RESOLVE] = { "codeAction/resolve", RESOLVE, RESULT_ACTION, TRUE },
+    [ED_LSP_RENAME] = { "textDocument/rename", POSITION, RESULT_WORKSPACE, TRUE },
+    [ED_LSP_PREPARE_RENAME] = { "textDocument/prepareRename", POSITION, RESULT_PREPARE, FALSE },
+    [ED_LSP_FORMAT] = { "textDocument/formatting", DOCUMENT, RESULT_FORMAT, FALSE },
+    [ED_LSP_RANGE_FORMAT] = { "textDocument/rangeFormatting", RANGE, RESULT_FORMAT, FALSE },
+    [ED_LSP_ON_TYPE_FORMAT] = { "textDocument/onTypeFormatting", POSITION, RESULT_FORMAT, FALSE },
+    [ED_LSP_EXECUTE_COMMAND] = { "workspace/executeCommand", EXECUTE, RESULT_NONE, TRUE },
+    [ED_LSP_SWITCH_SOURCE_HEADER] = { "textDocument/switchSourceHeader", DOCUMENT, RESULT_TEXT, FALSE },
+};
+
 static gboolean fail(GError **e, const char *message) { g_set_error_literal(e, g_quark_from_static_string("edit-lsp"), 1, message); return FALSE; }
 static JsonNode *jobj(const char *fmt, ...) {
     JsonNode *n = json_node_new(JSON_NODE_OBJECT); JsonObject *o = json_object_new(); json_node_take_object(n, o);
@@ -60,8 +93,8 @@ static JsonNode *jobj(const char *fmt, ...) {
     }
     va_end(ap); return n;
 }
-static JsonNode *get(JsonNode *o, const char *key) { return o && JSON_NODE_HOLDS_OBJECT(o) ? json_object_get_member(json_node_get_object(o), key) : NULL; }
-static const char *jstr(JsonNode *n) { return n && JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ? json_node_get_string(n) : ""; }
+JsonNode *ed_lsp_json_member(JsonNode *o, const char *key) { return o && JSON_NODE_HOLDS_OBJECT(o) ? json_object_get_member(json_node_get_object(o), key) : NULL; }
+const char *ed_lsp_json_string(JsonNode *n) { return n && JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ? json_node_get_string(n) : ""; }
 static int64_t jint(JsonNode *n, int64_t fallback, gboolean *is_int) {
     gboolean ok = n && JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_INT64;
     if (is_int) *is_int = ok;
@@ -69,15 +102,15 @@ static int64_t jint(JsonNode *n, int64_t fallback, gboolean *is_int) {
 }
 static gboolean truth(JsonNode *n) { return n && (JSON_NODE_HOLDS_OBJECT(n) || (JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_BOOLEAN && json_node_get_boolean(n))); }
 static guint arr_len(JsonNode *a) { return a && JSON_NODE_HOLDS_ARRAY(a) ? json_array_get_length(json_node_get_array(a)) : 0; }
-static JsonNode *parse(const char *text, gssize len, GError **error) {
+JsonNode *ed_lsp_json_parse(const char *text, gssize len, GError **error) {
     JsonParser *p = json_parser_new(); JsonNode *n = NULL;
-    if (json_parser_load_from_data(p, text, len, error)) n = json_node_copy(json_parser_get_root(p));
+    if (json_parser_load_from_data(p, text, len, error) && json_parser_get_root(p)) n = json_node_copy(json_parser_get_root(p));
     g_object_unref(p); return n;
 }
 static EdLspRange parse_range(JsonNode *n) {
     static const char *const ends[2] = {"start", "end"}; EdLspPosition ps[2];
     for (int i = 0; i < 2; i++) {
-        JsonNode *p = get(n, ends[i]); int64_t line = jint(get(p, "line"), -1, NULL), ch = jint(get(p, "character"), -1, NULL);
+        JsonNode *p = ed_lsp_json_member(n, ends[i]); int64_t line = jint(ed_lsp_json_member(p, "line"), -1, NULL), ch = jint(ed_lsp_json_member(p, "character"), -1, NULL);
         ps[i] = (line >= 0 && line <= INT32_MAX && ch >= 0 && ch <= INT32_MAX) ? (EdLspPosition){ (uint32_t)line, (uint32_t)ch } : (EdLspPosition){ UINT32_MAX, UINT32_MAX };
     }
     EdLspRange r = {ps[0], ps[1]};
@@ -121,7 +154,7 @@ static void free_symbol(EdLspSymbol *s) {
     for (guint i = 0; i < s->children->len; i++) free_symbol(g_ptr_array_index(s->children, i));
     g_ptr_array_unref(s->children); g_free(s);
 }
-static void free_lsp_owned(EdLspWorkspaceEdit *w, GPtrArray *diags) {
+static void free_owned(EdLspWorkspaceEdit *w, GPtrArray *diags, EdLspResult *r) {
     if (w) {
         for (guint i = 0; i < w->documents->len; i++) {
             EdLspDocumentEdit *d = g_ptr_array_index(w->documents, i);
@@ -140,102 +173,103 @@ static void free_lsp_owned(EdLspWorkspaceEdit *w, GPtrArray *diags) {
         }
         g_ptr_array_unref(diags);
     }
-}
-static void free_result(EdLspResult *r) {
     if (!r) return;
     for (guint i = 0; r->items && i < r->items->len; i++) {
         gpointer p = g_ptr_array_index(r->items, i);
-        switch (r->method) {
-        case ED_LSP_COMPLETION: case ED_LSP_COMPLETION_RESOLVE: {
+        switch (methods[r->method].result) {
+        case RESULT_COMPLETION: {
             EdLspCompletion *c = p;
             g_free(c->label); g_free(c->detail); g_free(c->documentation); g_free(c->sort_text); g_free(c->filter_text);
             g_free(c->insert_text); g_free(c->command); g_free(c->command_arguments_json); g_free(c->payload_json);
             for (guint j = 0; j < c->additional_edits->len; j++) { EdLspTextEdit *te = g_ptr_array_index(c->additional_edits, j); g_free(te->new_text); g_free(te->annotation_id); g_free(te); }
             g_ptr_array_unref(c->additional_edits); g_free(c); break;
         }
-        case ED_LSP_SIGNATURE: {
+        case RESULT_SIGNATURE: {
             EdLspSignature *s = p; g_free(s->label); g_free(s->documentation);
             for (guint j = 0; j < s->parameters->len; j++) { EdLspParameter *pr = g_ptr_array_index(s->parameters, j); g_free(pr->label); g_free(pr->documentation); g_free(pr); }
             g_ptr_array_unref(s->parameters); g_free(s); break;
         }
-        case ED_LSP_DEFINITION: case ED_LSP_DECLARATION: case ED_LSP_TYPE_DEFINITION: case ED_LSP_IMPLEMENTATION: case ED_LSP_REFERENCES:
-            g_free(((EdLspLocation *)p)->uri); g_free(p); break;
-        case ED_LSP_DOCUMENT_SYMBOLS: case ED_LSP_WORKSPACE_SYMBOLS: free_symbol(p); break;
-        case ED_LSP_CODE_ACTION: case ED_LSP_CODE_ACTION_RESOLVE: {
+        case RESULT_LOCATION: g_free(((EdLspLocation *)p)->uri); g_free(p); break;
+        case RESULT_SYMBOL: free_symbol(p); break;
+        case RESULT_ACTION: {
             EdLspCodeAction *a = p; g_free(a->title); g_free(a->kind); g_free(a->disabled_reason);
-            g_free(a->command); g_free(a->arguments_json); g_free(a->payload_json); free_lsp_owned(a->edit, a->diagnostics); g_free(a); break;
+            g_free(a->command); g_free(a->arguments_json); g_free(a->payload_json); free_owned(a->edit, a->diagnostics, NULL); g_free(a); break;
         }
-        case ED_LSP_HIGHLIGHT: g_free(p); break;
+        case RESULT_HIGHLIGHT: g_free(p); break;
         default: break;
         }
     }
     if (r->items) g_ptr_array_unref(r->items);
-    g_free(r->text); free_lsp_owned(r->edit, NULL); g_free(r);
+    g_free(r->text); free_owned(r->edit, NULL, NULL); g_free(r);
 }
-void ed_lsp_event_free(EdLspEvent *e) { if (e) { g_free(e->uri); g_free(e->message); free_result(e->result); free_lsp_owned(e->edit, e->diagnostics); g_free(e); } }
+void ed_lsp_event_free(EdLspEvent *e) { if (e) { g_free(e->uri); g_free(e->message); free_owned(e->edit, e->diagnostics, e->result); g_free(e); } }
 
-static void decode_text_edits(GPtrArray *out, JsonNode *a) {
+static GPtrArray *decode_text_edits(JsonNode *a) {
+    GPtrArray *out = g_ptr_array_new();
     for (guint i = 0; i < arr_len(a); i++) {
-        JsonNode *n = json_array_get_element(json_node_get_array(a), i), *text = get(n, "newText");
-        EdLspTextEdit *e = g_new0(EdLspTextEdit, 1); e->range = parse_range(get(n, "range"));
-        e->new_text = text && json_node_get_value_type(text) == G_TYPE_STRING ? g_strdup(jstr(text)) : NULL;
-        e->annotation_id = g_strdup(jstr(get(n, "annotationId"))); g_ptr_array_add(out, e);
+        JsonNode *n = json_array_get_element(json_node_get_array(a), i), *text = ed_lsp_json_member(n, "newText");
+        EdLspTextEdit *e = g_new0(EdLspTextEdit, 1); e->range = parse_range(ed_lsp_json_member(n, "range"));
+        e->new_text = text && json_node_get_value_type(text) == G_TYPE_STRING ? g_strdup(ed_lsp_json_string(text)) : NULL;
+        e->annotation_id = g_strdup(ed_lsp_json_string(ed_lsp_json_member(n, "annotationId"))); g_ptr_array_add(out, e);
     }
+    return out;
 }
 static EdLspWorkspaceEdit *workspace(JsonNode *n) {
     if (!n || !JSON_NODE_HOLDS_OBJECT(n)) return NULL;
     EdLspWorkspaceEdit *w = g_new0(EdLspWorkspaceEdit, 1);
     w->documents = g_ptr_array_new(); w->annotations = g_ptr_array_new();
-    JsonNode *changes = get(n, "changes");
+    JsonNode *changes = ed_lsp_json_member(n, "changes");
     /* The specification gives documentChanges precedence when both occur. */
-    if (!get(n, "documentChanges") && changes && JSON_NODE_HOLDS_OBJECT(changes)) {
+    if (!ed_lsp_json_member(n, "documentChanges") && changes && JSON_NODE_HOLDS_OBJECT(changes)) {
         GList *keys = json_object_get_members(json_node_get_object(changes));
         for (GList *k = keys; k; k = k->next) {
-            EdLspDocumentEdit *d = g_new0(EdLspDocumentEdit, 1); d->uri = g_strdup(k->data); d->version = -1; d->edits = g_ptr_array_new();
-            JsonNode *edits = get(changes, k->data);
+            EdLspDocumentEdit *d = g_new0(EdLspDocumentEdit, 1); d->uri = g_strdup(k->data); d->version = -1;
+            JsonNode *edits = ed_lsp_json_member(changes, k->data);
             if (!JSON_NODE_HOLDS_ARRAY(edits)) d->kind = ED_LSP_EDIT_INVALID;
-            decode_text_edits(d->edits, edits); g_ptr_array_add(w->documents, d);
+            d->edits = decode_text_edits(edits); g_ptr_array_add(w->documents, d);
         }
         g_list_free(keys);
     }
-    JsonNode *a = get(n, "documentChanges");
+    JsonNode *a = ed_lsp_json_member(n, "documentChanges");
     for (guint i = 0; i < arr_len(a); i++) {
-        JsonNode *v = json_array_get_element(json_node_get_array(a), i), *td = get(v, "textDocument");
+        JsonNode *v = json_array_get_element(json_node_get_array(a), i), *td = ed_lsp_json_member(v, "textDocument");
         EdLspDocumentEdit *d = g_new0(EdLspDocumentEdit, 1);
-        d->uri = g_strdup(td ? jstr(get(td, "uri")) : jstr(get(v, "uri"))); d->edits = g_ptr_array_new();
-        d->version = jint(get(td, "version"), -1, NULL); d->annotation_id = g_strdup(jstr(get(v, "annotationId")));
-        const char *kind = jstr(get(v, "kind"));
+        d->uri = g_strdup(td ? ed_lsp_json_string(ed_lsp_json_member(td, "uri")) : ed_lsp_json_string(ed_lsp_json_member(v, "uri")));
+        d->version = jint(ed_lsp_json_member(td, "version"), -1, NULL); d->annotation_id = g_strdup(ed_lsp_json_string(ed_lsp_json_member(v, "annotationId")));
+        const char *kind = ed_lsp_json_string(ed_lsp_json_member(v, "kind"));
         if (!strcmp(kind, "create")) d->kind = ED_LSP_EDIT_CREATE;
         else if (!strcmp(kind, "rename")) d->kind = ED_LSP_EDIT_RENAME;
         else if (!strcmp(kind, "delete")) d->kind = ED_LSP_EDIT_DELETE;
-        else if (*kind || !td || !JSON_NODE_HOLDS_ARRAY(get(v, "edits"))) d->kind = ED_LSP_EDIT_INVALID;
-        if (d->kind == ED_LSP_EDIT_CREATE || d->kind == ED_LSP_EDIT_RENAME || d->kind == ED_LSP_EDIT_DELETE) {
+        else if (*kind || !td || !JSON_NODE_HOLDS_ARRAY(ed_lsp_json_member(v, "edits"))) d->kind = ED_LSP_EDIT_INVALID;
+        int resource = d->kind == ED_LSP_EDIT_CREATE || d->kind == ED_LSP_EDIT_RENAME || d->kind == ED_LSP_EDIT_DELETE;
+        if (resource) {
             /* CreateFile, RenameFile, DeleteFile (LSP 3.17 "File Resource changes"):
              * create/rename take overwrite and ignoreIfExists, delete takes recursive and
              * ignoreIfNotExists. Missing URI or non-object/non-boolean option is malformed. */
-            d->version = -1; JsonNode *opts = get(v, "options"); gboolean ok = !opts || JSON_NODE_HOLDS_OBJECT(opts);
-            g_free(d->uri); d->uri = g_strdup(jstr(get(v, d->kind == ED_LSP_EDIT_RENAME ? "newUri" : "uri")));
-            if (d->kind == ED_LSP_EDIT_RENAME) { d->old_uri = g_strdup(jstr(get(v, "oldUri"))); ok = ok && *d->old_uri; }
-            const char *okeys[2] = { d->kind == ED_LSP_EDIT_DELETE ? "recursive" : "overwrite", d->kind == ED_LSP_EDIT_DELETE ? "ignoreIfNotExists" : "ignoreIfExists" };
-            gboolean *odst[2] = { d->kind == ED_LSP_EDIT_DELETE ? &d->recursive : &d->overwrite, d->kind == ED_LSP_EDIT_DELETE ? &d->ignore_if_not_exists : &d->ignore_if_exists };
+            int del = d->kind == ED_LSP_EDIT_DELETE;
+            d->version = -1; JsonNode *opts = ed_lsp_json_member(v, "options"); gboolean ok = !opts || JSON_NODE_HOLDS_OBJECT(opts);
+            g_free(d->uri); d->uri = g_strdup(ed_lsp_json_string(ed_lsp_json_member(v, d->kind == ED_LSP_EDIT_RENAME ? "newUri" : "uri")));
+            if (d->kind == ED_LSP_EDIT_RENAME) { d->old_uri = g_strdup(ed_lsp_json_string(ed_lsp_json_member(v, "oldUri"))); ok = ok && *d->old_uri; }
+            const char *okeys[2] = { del ? "recursive" : "overwrite", del ? "ignoreIfNotExists" : "ignoreIfExists" };
+            gboolean *odst[2] = { del ? &d->recursive : &d->overwrite, del ? &d->ignore_if_not_exists : &d->ignore_if_exists };
             for (int k = 0; k < 2 && ok; k++) {
-                JsonNode *ov = get(opts, okeys[k]); *odst[k] = FALSE;
+                JsonNode *ov = ed_lsp_json_member(opts, okeys[k]); *odst[k] = FALSE;
                 if (ov) { if (!JSON_NODE_HOLDS_VALUE(ov) || json_node_get_value_type(ov) != G_TYPE_BOOLEAN) ok = FALSE; else *odst[k] = json_node_get_boolean(ov); }
             }
             if (!ok || !*d->uri) d->kind = ED_LSP_EDIT_INVALID;
-            g_ptr_array_add(w->documents, d); continue;
+        } else {
+            JsonNode *vn = ed_lsp_json_member(td, "version"); gboolean is_int = FALSE; jint(vn, -1, &is_int);
+            if (vn && !JSON_NODE_HOLDS_NULL(vn) && (!is_int || d->version < 0 || d->version > INT32_MAX)) { d->kind = ED_LSP_EDIT_INVALID; d->version = -2; }
         }
-        JsonNode *vn = get(td, "version"); gboolean is_int = FALSE; jint(vn, -1, &is_int);
-        if (vn && !JSON_NODE_HOLDS_NULL(vn) && (!is_int || d->version < 0 || d->version > INT32_MAX)) { d->kind = ED_LSP_EDIT_INVALID; d->version = -2; }
-        decode_text_edits(d->edits, get(v, "edits")); g_ptr_array_add(w->documents, d);
+        d->edits = decode_text_edits(resource ? NULL : ed_lsp_json_member(v, "edits")); g_ptr_array_add(w->documents, d);
     }
-    JsonNode *annotations = get(n, "changeAnnotations");
+    JsonNode *annotations = ed_lsp_json_member(n, "changeAnnotations");
     if (annotations && JSON_NODE_HOLDS_OBJECT(annotations)) {
         GList *keys = json_object_get_members(json_node_get_object(annotations));
         for (GList *k = keys; k; k = k->next) {
-            JsonNode *v = get(annotations, k->data); EdLspAnnotation *x = g_new0(EdLspAnnotation, 1);
-            x->id = g_strdup(k->data); x->label = g_strdup(jstr(get(v, "label"))); x->description = g_strdup(jstr(get(v, "description")));
-            x->needs_confirmation = truth(get(v, "needsConfirmation")); g_ptr_array_add(w->annotations, x);
+            JsonNode *v = ed_lsp_json_member(annotations, k->data); EdLspAnnotation *x = g_new0(EdLspAnnotation, 1);
+            x->id = g_strdup(k->data); x->label = g_strdup(ed_lsp_json_string(ed_lsp_json_member(v, "label"))); x->description = g_strdup(ed_lsp_json_string(ed_lsp_json_member(v, "description")));
+            x->needs_confirmation = truth(ed_lsp_json_member(v, "needsConfirmation")); g_ptr_array_add(w->annotations, x);
         }
         g_list_free(keys);
     }
@@ -265,37 +299,37 @@ char *ed_lsp_apply_text_edits(const char *text, int64_t version, const EdLspDocu
 }
 
 static EdLspSymbol *symbol(JsonNode *n, const char *uri, unsigned depth) {
-    EdLspSymbol *s = g_new0(EdLspSymbol, 1); s->name = g_strdup(jstr(get(n, "name"))); s->detail = g_strdup(jstr(get(n, "detail")));
-    s->container_name = g_strdup(jstr(get(n, "containerName"))); s->kind = (int)jint(get(n, "kind"), 0, NULL); s->deprecated = truth(get(n, "deprecated"));
-    JsonNode *loc = get(n, "location"); s->uri = g_strdup(loc ? jstr(get(loc, "uri")) : uri);
-    s->range = parse_range(get(loc ? loc : n, "range")); s->selection_range = get(n, "selectionRange") ? parse_range(get(n, "selectionRange")) : s->range;
-    s->children = g_ptr_array_new(); JsonNode *a = get(n, "children");
+    EdLspSymbol *s = g_new0(EdLspSymbol, 1); s->name = g_strdup(ed_lsp_json_string(ed_lsp_json_member(n, "name"))); s->detail = g_strdup(ed_lsp_json_string(ed_lsp_json_member(n, "detail")));
+    s->container_name = g_strdup(ed_lsp_json_string(ed_lsp_json_member(n, "containerName"))); s->kind = (int)jint(ed_lsp_json_member(n, "kind"), 0, NULL); s->deprecated = truth(ed_lsp_json_member(n, "deprecated"));
+    JsonNode *loc = ed_lsp_json_member(n, "location"); s->uri = g_strdup(loc ? ed_lsp_json_string(ed_lsp_json_member(loc, "uri")) : uri);
+    s->range = parse_range(ed_lsp_json_member(loc ? loc : n, "range")); s->selection_range = ed_lsp_json_member(n, "selectionRange") ? parse_range(ed_lsp_json_member(n, "selectionRange")) : s->range;
+    s->children = g_ptr_array_new(); JsonNode *a = ed_lsp_json_member(n, "children");
     if (depth < 128) for (guint i = 0; i < arr_len(a); i++) g_ptr_array_add(s->children, symbol(json_array_get_element(json_node_get_array(a), i), uri, depth + 1));
     return s;
 }
 static GPtrArray *decode_diagnostics(JsonNode *a) {
     GPtrArray *out = g_ptr_array_new();
     for (guint i = 0; i < arr_len(a); i++) {
-        JsonNode *n = json_array_get_element(json_node_get_array(a), i), *code = get(n, "code"), *tags = get(n, "tags"), *rel = get(n, "relatedInformation");
-        EdLspDiagnostic *d = g_new0(EdLspDiagnostic, 1); d->range = parse_range(get(n, "range"));
-        d->message = g_strdup(jstr(get(n, "message"))); d->source = g_strdup(jstr(get(n, "source"))); d->severity = (int)jint(get(n, "severity"), 0, NULL);
+        JsonNode *n = json_array_get_element(json_node_get_array(a), i), *code = ed_lsp_json_member(n, "code"), *tags = ed_lsp_json_member(n, "tags"), *rel = ed_lsp_json_member(n, "relatedInformation");
+        EdLspDiagnostic *d = g_new0(EdLspDiagnostic, 1); d->range = parse_range(ed_lsp_json_member(n, "range"));
+        d->message = g_strdup(ed_lsp_json_string(ed_lsp_json_member(n, "message"))); d->source = g_strdup(ed_lsp_json_string(ed_lsp_json_member(n, "source"))); d->severity = (int)jint(ed_lsp_json_member(n, "severity"), 0, NULL);
         gboolean code_int = FALSE; int64_t code_num = jint(code, 0, &code_int);
-        d->code = code_int ? g_strdup_printf("%" G_GINT64_FORMAT, code_num) : g_strdup(jstr(code));
-        d->code_uri = g_strdup(jstr(get(get(n, "codeDescription"), "href"))); d->payload_json = json_to_string(n, FALSE);
+        d->code = code_int ? g_strdup_printf("%" G_GINT64_FORMAT, code_num) : g_strdup(ed_lsp_json_string(code));
+        d->code_uri = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ed_lsp_json_member(n, "codeDescription"), "href"))); d->payload_json = json_to_string(n, FALSE);
         for (guint j = 0; j < arr_len(tags); j++) { int64_t t = jint(json_array_get_element(json_node_get_array(tags), j), 0, NULL); d->unnecessary |= t == 1; d->deprecated |= t == 2; }
         d->related = g_ptr_array_new(); d->related_messages = g_ptr_array_new_with_free_func(g_free);
         for (guint j = 0; j < arr_len(rel); j++) {
-            JsonNode *ri = json_array_get_element(json_node_get_array(rel), j), *ln = get(ri, "location");
-            EdLspLocation *l = g_new0(EdLspLocation, 1); l->uri = g_strdup(jstr(get(ln, "uri"))); l->range = l->selection_range = parse_range(get(ln, "range"));
-            g_ptr_array_add(d->related, l); g_ptr_array_add(d->related_messages, g_strdup(jstr(get(ri, "message"))));
+            JsonNode *ri = json_array_get_element(json_node_get_array(rel), j), *ln = ed_lsp_json_member(ri, "location");
+            EdLspLocation *l = g_new0(EdLspLocation, 1); l->uri = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ln, "uri"))); l->range = l->selection_range = parse_range(ed_lsp_json_member(ln, "range"));
+            g_ptr_array_add(d->related, l); g_ptr_array_add(d->related_messages, g_strdup(ed_lsp_json_string(ed_lsp_json_member(ri, "message"))));
         }
         g_ptr_array_add(out, d);
     }
     return out;
 }
 static char *documentation(JsonNode *n, gboolean *markdown) {
-    if (n && JSON_NODE_HOLDS_OBJECT(n)) { *markdown = !strcmp(jstr(get(n, "kind")), "markdown") || *jstr(get(n, "language")); return g_strdup(jstr(get(n, "value"))); }
-    return g_strdup(jstr(n));
+    if (n && JSON_NODE_HOLDS_OBJECT(n)) { *markdown = !strcmp(ed_lsp_json_string(ed_lsp_json_member(n, "kind")), "markdown") || *ed_lsp_json_string(ed_lsp_json_member(n, "language")); return g_strdup(ed_lsp_json_string(ed_lsp_json_member(n, "value"))); }
+    return g_strdup(ed_lsp_json_string(n));
 }
 static void document_free(gpointer p) { Document *d = p; g_free(d->uri); g_free(d->language); g_free(d->text); g_free(d); }
 static void pending_free(gpointer p) { Pending *r = p; g_free(r->uri); g_free(r); }
@@ -310,105 +344,109 @@ static void result_event(EdLsp *c, Pending *p, EdLspStatus status, const char *m
     EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_RESULT; e->id = p->id; e->status = status; e->uri = g_strdup(p->uri);
     e->version = p->version; e->revision = p->revision; e->message = g_strdup(message); e->error_code = code;
     EdLspResult *r = g_new0(EdLspResult, 1); r->method = (EdLspMethod)p->method; r->active_signature = r->active_parameter = -1;
-    if (status == ED_LSP_OK) switch (r->method) {
-    case ED_LSP_COMPLETION: case ED_LSP_COMPLETION_RESOLVE: {
-        r->items = g_ptr_array_new(); gboolean single = r->method == ED_LSP_COMPLETION_RESOLVE;
-        JsonNode *a = single ? NULL : get(n, "items"), *defaults = single ? NULL : get(n, "itemDefaults");
-        r->incomplete = truth(get(n, "isIncomplete"));
-        if (!single && !a) a = n;
-        for (guint i = 0, cnt = single ? (n && JSON_NODE_HOLDS_OBJECT(n) ? 1 : 0) : arr_len(a); i < cnt; i++) {
-            JsonNode *ci = single ? n : json_array_get_element(json_node_get_array(a), i);
-            EdLspCompletion *it = g_new0(EdLspCompletion, 1); it->label = g_strdup(jstr(get(ci, "label"))); it->detail = g_strdup(jstr(get(ci, "detail")));
-            it->documentation = documentation(get(ci, "documentation"), &it->documentation_markdown);
-            it->sort_text = g_strdup(jstr(get(ci, "sortText"))); it->filter_text = g_strdup(jstr(get(ci, "filterText")));
-            JsonNode *te = get(ci, "textEdit"), *dr = get(defaults, "editRange"), *er = te ? te : dr;
-            it->insert_text = g_strdup(te ? jstr(get(te, "newText")) : get(ci, "textEditText") ? jstr(get(ci, "textEditText")) : get(ci, "insertText") ? jstr(get(ci, "insertText")) : it->label);
-            it->kind = (int)jint(get(ci, "kind"), 0, NULL); it->preselect = truth(get(ci, "preselect")); it->deprecated = truth(get(ci, "deprecated"));
-            it->snippet = jint(get(ci, "insertTextFormat"), jint(get(defaults, "insertTextFormat"), 1, NULL), NULL) == 2;
-            it->has_edit = er != NULL;
-            if (er) {
-                it->has_insert_range = get(er, "insert") != NULL;
-                it->edit_range = parse_range(it->has_insert_range ? get(er, "replace") : te ? get(te, "range") : dr);
-                it->insert_range = parse_range(get(er, "insert"));
-            }
-            it->additional_edits = g_ptr_array_new(); decode_text_edits(it->additional_edits, get(ci, "additionalTextEdits"));
-            JsonNode *cmd = get(ci, "command"), *args = get(cmd, "arguments");
-            it->command = g_strdup(jstr(get(cmd, "command"))); it->command_arguments_json = args ? json_to_string(args, FALSE) : g_strdup("[]");
-            JsonNode *payload = json_node_copy(ci);
-            if (!get(payload, "data") && get(defaults, "data")) json_object_set_member(json_node_get_object(payload), "data", json_node_copy(get(defaults, "data")));
-            it->payload_json = json_to_string(payload, FALSE); json_node_free(payload); g_ptr_array_add(r->items, it);
-        } break;
-    }
-    case ED_LSP_SIGNATURE: {
-        r->items = g_ptr_array_new(); JsonNode *sigs = get(n, "signatures");
-        for (guint i = 0; i < arr_len(sigs); i++) {
-            JsonNode *sn = json_array_get_element(json_node_get_array(sigs), i), *pa = get(sn, "parameters");
-            EdLspSignature *s = g_new0(EdLspSignature, 1); s->label = g_strdup(jstr(get(sn, "label")));
-            s->documentation = documentation(get(sn, "documentation"), &s->documentation_markdown);
-            s->active_parameter = (int)jint(get(sn, "activeParameter"), -1, NULL); s->parameters = g_ptr_array_new();
-            for (guint j = 0; j < arr_len(pa); j++) {
-                JsonNode *v = json_array_get_element(json_node_get_array(pa), j), *label = get(v, "label"); EdLspParameter *pr = g_new0(EdLspParameter, 1);
-                pr->label = g_strdup(jstr(label)); pr->has_label_offsets = arr_len(label) == 2;
-                if (pr->has_label_offsets) { JsonArray *la = json_node_get_array(label); pr->label_start = (uint32_t)jint(json_array_get_element(la, 0), 0, NULL); pr->label_end = (uint32_t)jint(json_array_get_element(la, 1), 0, NULL); }
-                pr->documentation = documentation(get(v, "documentation"), &pr->documentation_markdown); g_ptr_array_add(s->parameters, pr);
-            }
-            g_ptr_array_add(r->items, s);
+    enum result_family fam = methods[r->method].result;
+    gboolean is_resolve = methods[r->method].shape == RESOLVE;
+    gboolean one = n && JSON_NODE_HOLDS_OBJECT(n) && (is_resolve || fam == RESULT_LOCATION);
+    JsonNode *list = fam == RESULT_COMPLETION && !is_resolve && ed_lsp_json_member(n, "items") ? ed_lsp_json_member(n, "items") : n;
+    guint cnt = one ? 1 : is_resolve ? 0 : arr_len(list);
+    if (status == ED_LSP_OK) {
+        if (fam == RESULT_COMPLETION || fam == RESULT_SIGNATURE || fam == RESULT_LOCATION ||
+            fam == RESULT_SYMBOL || fam == RESULT_ACTION || fam == RESULT_HIGHLIGHT) r->items = g_ptr_array_new();
+        switch (fam) {
+        case RESULT_COMPLETION: {
+            JsonNode *defaults = is_resolve ? NULL : ed_lsp_json_member(n, "itemDefaults");
+            r->incomplete = truth(ed_lsp_json_member(n, "isIncomplete"));
+            for (guint i = 0; i < cnt; i++) {
+                JsonNode *ci = one ? n : json_array_get_element(json_node_get_array(list), i);
+                EdLspCompletion *it = g_new0(EdLspCompletion, 1); it->label = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ci, "label"))); it->detail = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ci, "detail")));
+                it->documentation = documentation(ed_lsp_json_member(ci, "documentation"), &it->documentation_markdown);
+                it->sort_text = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ci, "sortText"))); it->filter_text = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ci, "filterText")));
+                JsonNode *te = ed_lsp_json_member(ci, "textEdit"), *dr = ed_lsp_json_member(defaults, "editRange"), *er = te ? te : dr;
+                it->insert_text = g_strdup(te ? ed_lsp_json_string(ed_lsp_json_member(te, "newText")) : ed_lsp_json_member(ci, "textEditText") ? ed_lsp_json_string(ed_lsp_json_member(ci, "textEditText")) : ed_lsp_json_member(ci, "insertText") ? ed_lsp_json_string(ed_lsp_json_member(ci, "insertText")) : it->label);
+                it->kind = (int)jint(ed_lsp_json_member(ci, "kind"), 0, NULL); it->preselect = truth(ed_lsp_json_member(ci, "preselect")); it->deprecated = truth(ed_lsp_json_member(ci, "deprecated"));
+                it->snippet = jint(ed_lsp_json_member(ci, "insertTextFormat"), jint(ed_lsp_json_member(defaults, "insertTextFormat"), 1, NULL), NULL) == 2;
+                it->has_edit = er != NULL;
+                if (er) {
+                    it->has_insert_range = ed_lsp_json_member(er, "insert") != NULL;
+                    it->edit_range = parse_range(it->has_insert_range ? ed_lsp_json_member(er, "replace") : te ? ed_lsp_json_member(te, "range") : dr);
+                    it->insert_range = parse_range(ed_lsp_json_member(er, "insert"));
+                }
+                it->additional_edits = decode_text_edits(ed_lsp_json_member(ci, "additionalTextEdits"));
+                JsonNode *cmd = ed_lsp_json_member(ci, "command"), *args = ed_lsp_json_member(cmd, "arguments");
+                it->command = g_strdup(ed_lsp_json_string(ed_lsp_json_member(cmd, "command"))); it->command_arguments_json = args ? json_to_string(args, FALSE) : g_strdup("[]");
+                JsonNode *payload = json_node_copy(ci);
+                if (!ed_lsp_json_member(payload, "data") && ed_lsp_json_member(defaults, "data")) json_object_set_member(json_node_get_object(payload), "data", json_node_copy(ed_lsp_json_member(defaults, "data")));
+                it->payload_json = json_to_string(payload, FALSE); json_node_free(payload); g_ptr_array_add(r->items, it);
+            } break;
         }
-        r->active_signature = (int)jint(get(n, "activeSignature"), 0, NULL); r->active_parameter = (int)jint(get(n, "activeParameter"), 0, NULL); break;
-    }
-    case ED_LSP_HOVER: {
-        JsonNode *contents = get(n, "contents"); GString *text = g_string_new(NULL);
-        if (contents && JSON_NODE_HOLDS_ARRAY(contents)) {
-            for (guint i = 0; i < arr_len(contents); i++) { gboolean md = FALSE; char *s = documentation(json_array_get_element(json_node_get_array(contents), i), &md); if (i) g_string_append(text, "\n\n"); g_string_append(text, s); g_free(s); r->markdown |= md; }
-        } else { char *s = documentation(contents, &r->markdown); g_string_append(text, s); g_free(s); }
-        r->text = g_string_free(text, FALSE); r->has_range = get(n, "range") != NULL; r->range = parse_range(get(n, "range")); break;
-    }
-    case ED_LSP_DEFINITION: case ED_LSP_DECLARATION: case ED_LSP_TYPE_DEFINITION: case ED_LSP_IMPLEMENTATION: case ED_LSP_REFERENCES: {
-        r->items = g_ptr_array_new(); gboolean one = n && JSON_NODE_HOLDS_OBJECT(n);
-        for (guint i = 0, cnt = one ? 1 : arr_len(n); i < cnt; i++) {
-            JsonNode *ln = one ? n : json_array_get_element(json_node_get_array(n), i); gboolean link = get(ln, "targetUri") != NULL;
-            EdLspLocation *l = g_new0(EdLspLocation, 1); l->uri = g_strdup(jstr(get(ln, link ? "targetUri" : "uri")));
-            l->range = parse_range(get(ln, link ? "targetRange" : "range"));
-            l->selection_range = link ? parse_range(get(ln, "targetSelectionRange")) : l->range;
-            l->has_origin = get(ln, "originSelectionRange") != NULL; l->origin_range = parse_range(get(ln, "originSelectionRange"));
-            g_ptr_array_add(r->items, l);
-        } break;
-    }
-    case ED_LSP_DOCUMENT_SYMBOLS: case ED_LSP_WORKSPACE_SYMBOLS:
-        r->items = g_ptr_array_new();
-        for (guint i = 0; i < arr_len(n); i++) g_ptr_array_add(r->items, symbol(json_array_get_element(json_node_get_array(n), i), p->uri, 0));
-        break;
-    case ED_LSP_CODE_ACTION: case ED_LSP_CODE_ACTION_RESOLVE: {
-        r->items = g_ptr_array_new(); gboolean single = r->method == ED_LSP_CODE_ACTION_RESOLVE;
-        for (guint i = 0, cnt = single ? (n && JSON_NODE_HOLDS_OBJECT(n) ? 1 : 0) : arr_len(n); i < cnt; i++) {
-            JsonNode *an = single ? n : json_array_get_element(json_node_get_array(n), i);
-            EdLspCodeAction *a = g_new0(EdLspCodeAction, 1); a->title = g_strdup(jstr(get(an, "title"))); a->kind = g_strdup(jstr(get(an, "kind")));
-            a->disabled_reason = g_strdup(jstr(get(get(an, "disabled"), "reason"))); a->preferred = truth(get(an, "isPreferred")); a->edit = workspace(get(an, "edit"));
-            JsonNode *cn = get(an, "command"), *cmd = cn && JSON_NODE_HOLDS_OBJECT(cn) ? cn : an, *args = get(cmd, "arguments");
-            a->command = g_strdup(jstr(get(cmd, "command"))); a->arguments_json = args ? json_to_string(args, FALSE) : g_strdup("[]");
-            a->payload_json = json_to_string(an, FALSE); a->diagnostics = decode_diagnostics(get(an, "diagnostics")); g_ptr_array_add(r->items, a);
-        } break;
-    }
-    case ED_LSP_RENAME: r->edit = workspace(n); break;
-    case ED_LSP_FORMAT: case ED_LSP_RANGE_FORMAT: case ED_LSP_ON_TYPE_FORMAT: {
-        r->edit = g_new0(EdLspWorkspaceEdit, 1); r->edit->documents = g_ptr_array_new(); r->edit->annotations = g_ptr_array_new();
-        EdLspDocumentEdit *d = g_new0(EdLspDocumentEdit, 1); d->uri = g_strdup(p->uri); d->version = -1; d->edits = g_ptr_array_new();
-        decode_text_edits(d->edits, n); g_ptr_array_add(r->edit->documents, d); break;
-    }
-    case ED_LSP_PREPARE_RENAME:
-        r->has_range = n && JSON_NODE_HOLDS_OBJECT(n) && !truth(get(n, "defaultBehavior"));
-        r->range = parse_range(get(n, "range") ? get(n, "range") : n); r->text = g_strdup(jstr(get(n, "placeholder"))); break;
-    case ED_LSP_HIGHLIGHT:
-        r->items = g_ptr_array_new();
-        for (guint i = 0; i < arr_len(n); i++) {
-            JsonNode *hi = json_array_get_element(json_node_get_array(n), i);
-            EdLspHighlight *h = g_new0(EdLspHighlight, 1); h->range = parse_range(get(hi, "range")); h->kind = (int)jint(get(hi, "kind"), 1, NULL); g_ptr_array_add(r->items, h);
-        } break;
-    case ED_LSP_SWITCH_SOURCE_HEADER: r->text = g_strdup(jstr(n)); break;
-    case ED_LSP_EXECUTE_COMMAND: break;
+        case RESULT_SIGNATURE: {
+            JsonNode *sigs = ed_lsp_json_member(n, "signatures");
+            for (guint i = 0; i < arr_len(sigs); i++) {
+                JsonNode *sn = json_array_get_element(json_node_get_array(sigs), i), *pa = ed_lsp_json_member(sn, "parameters");
+                EdLspSignature *s = g_new0(EdLspSignature, 1); s->label = g_strdup(ed_lsp_json_string(ed_lsp_json_member(sn, "label")));
+                s->documentation = documentation(ed_lsp_json_member(sn, "documentation"), &s->documentation_markdown);
+                s->active_parameter = (int)jint(ed_lsp_json_member(sn, "activeParameter"), -1, NULL); s->parameters = g_ptr_array_new();
+                for (guint j = 0; j < arr_len(pa); j++) {
+                    JsonNode *v = json_array_get_element(json_node_get_array(pa), j), *label = ed_lsp_json_member(v, "label"); EdLspParameter *pr = g_new0(EdLspParameter, 1);
+                    pr->label = g_strdup(ed_lsp_json_string(label)); pr->has_label_offsets = arr_len(label) == 2;
+                    if (pr->has_label_offsets) { JsonArray *la = json_node_get_array(label); pr->label_start = (uint32_t)jint(json_array_get_element(la, 0), 0, NULL); pr->label_end = (uint32_t)jint(json_array_get_element(la, 1), 0, NULL); }
+                    pr->documentation = documentation(ed_lsp_json_member(v, "documentation"), &pr->documentation_markdown); g_ptr_array_add(s->parameters, pr);
+                }
+                g_ptr_array_add(r->items, s);
+            }
+            r->active_signature = (int)jint(ed_lsp_json_member(n, "activeSignature"), 0, NULL); r->active_parameter = (int)jint(ed_lsp_json_member(n, "activeParameter"), 0, NULL); break;
+        }
+        case RESULT_HOVER: {
+            JsonNode *contents = ed_lsp_json_member(n, "contents"); GString *text = g_string_new(NULL);
+            gboolean is_arr = contents && JSON_NODE_HOLDS_ARRAY(contents);
+            for (guint i = 0, hc = is_arr ? arr_len(contents) : 1; i < hc; i++) {
+                gboolean md = FALSE;
+                char *s = documentation(is_arr ? json_array_get_element(json_node_get_array(contents), i) : contents, &md);
+                if (i) g_string_append(text, "\n\n");
+                g_string_append(text, s); g_free(s); r->markdown |= md;
+            }
+            r->text = g_string_free(text, FALSE); r->has_range = ed_lsp_json_member(n, "range") != NULL; r->range = parse_range(ed_lsp_json_member(n, "range")); break;
+        }
+        case RESULT_LOCATION:
+            for (guint i = 0; i < cnt; i++) {
+                JsonNode *ln = one ? n : json_array_get_element(json_node_get_array(list), i); gboolean link = ed_lsp_json_member(ln, "targetUri") != NULL;
+                EdLspLocation *l = g_new0(EdLspLocation, 1); l->uri = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ln, link ? "targetUri" : "uri")));
+                l->range = parse_range(ed_lsp_json_member(ln, link ? "targetRange" : "range"));
+                l->selection_range = link ? parse_range(ed_lsp_json_member(ln, "targetSelectionRange")) : l->range;
+                l->has_origin = ed_lsp_json_member(ln, "originSelectionRange") != NULL; l->origin_range = parse_range(ed_lsp_json_member(ln, "originSelectionRange"));
+                g_ptr_array_add(r->items, l);
+            } break;
+        case RESULT_SYMBOL:
+            for (guint i = 0; i < cnt; i++) g_ptr_array_add(r->items, symbol(json_array_get_element(json_node_get_array(list), i), p->uri, 0));
+            break;
+        case RESULT_ACTION:
+            for (guint i = 0; i < cnt; i++) {
+                JsonNode *an = one ? n : json_array_get_element(json_node_get_array(list), i);
+                EdLspCodeAction *a = g_new0(EdLspCodeAction, 1); a->title = g_strdup(ed_lsp_json_string(ed_lsp_json_member(an, "title"))); a->kind = g_strdup(ed_lsp_json_string(ed_lsp_json_member(an, "kind")));
+                a->disabled_reason = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ed_lsp_json_member(an, "disabled"), "reason"))); a->preferred = truth(ed_lsp_json_member(an, "isPreferred")); a->edit = workspace(ed_lsp_json_member(an, "edit"));
+                JsonNode *cn = ed_lsp_json_member(an, "command"), *cmd = cn && JSON_NODE_HOLDS_OBJECT(cn) ? cn : an, *args = ed_lsp_json_member(cmd, "arguments");
+                a->command = g_strdup(ed_lsp_json_string(ed_lsp_json_member(cmd, "command"))); a->arguments_json = args ? json_to_string(args, FALSE) : g_strdup("[]");
+                a->payload_json = json_to_string(an, FALSE); a->diagnostics = decode_diagnostics(ed_lsp_json_member(an, "diagnostics")); g_ptr_array_add(r->items, a);
+            } break;
+        case RESULT_WORKSPACE: r->edit = workspace(n); break;
+        case RESULT_FORMAT: {
+            r->edit = g_new0(EdLspWorkspaceEdit, 1); r->edit->documents = g_ptr_array_new(); r->edit->annotations = g_ptr_array_new();
+            EdLspDocumentEdit *d = g_new0(EdLspDocumentEdit, 1); d->uri = g_strdup(p->uri); d->version = p->version;
+            d->edits = decode_text_edits(n); g_ptr_array_add(r->edit->documents, d); break;
+        }
+        case RESULT_PREPARE:
+            r->has_range = n && JSON_NODE_HOLDS_OBJECT(n) && !truth(ed_lsp_json_member(n, "defaultBehavior"));
+            r->range = parse_range(ed_lsp_json_member(n, "range") ? ed_lsp_json_member(n, "range") : n); r->text = g_strdup(ed_lsp_json_string(ed_lsp_json_member(n, "placeholder"))); break;
+        case RESULT_HIGHLIGHT:
+            for (guint i = 0; i < cnt; i++) {
+                JsonNode *hi = json_array_get_element(json_node_get_array(list), i);
+                EdLspHighlight *h = g_new0(EdLspHighlight, 1); h->range = parse_range(ed_lsp_json_member(hi, "range")); h->kind = (int)jint(ed_lsp_json_member(hi, "kind"), 1, NULL); g_ptr_array_add(r->items, h);
+            } break;
+        case RESULT_TEXT: r->text = g_strdup(ed_lsp_json_string(n)); break;
+        case RESULT_NONE: break;
+        }
     }
     e->result = r;
-    if (r->edit && p->method != ED_LSP_RENAME && r->edit->documents->len) ((EdLspDocumentEdit *)g_ptr_array_index(r->edit->documents, 0))->version = p->version;
     queue_event(c, e);
 }
 /* Queued events of kind (only uri's, unless uri is NULL) dropped unread. */
@@ -423,13 +461,18 @@ static void close_pipes(EdLsp *c) {
     int *fds[] = { &c->in_fd, &c->out_fd, &c->err_fd };
     for (size_t i = 0; i < G_N_ELEMENTS(fds); i++) { if (*fds[i] >= 0) close(*fds[i]); *fds[i] = -1; }
 }
+static void state_event(EdLsp *c, EdLspState state, const char *message) {
+    c->state = state;
+    EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_STATE; e->state = state; e->message = g_strdup(message);
+    queue_event(c, e);
+}
 static void abort_client(EdLsp *c, const char *message) {
     if (c->state == ED_LSP_FAILED || c->state == ED_LSP_EXITED) return;
     GHashTableIter it; gpointer value; g_hash_table_iter_init(&it, c->pending);
     while (g_hash_table_iter_next(&it, NULL, &value)) { result_event(c, value, ED_LSP_TRANSPORT_ERROR, message, 0, NULL); g_hash_table_iter_remove(&it); }
     if (c->pid > 0) { kill(-c->pid, SIGKILL); kill(c->pid, SIGKILL); }
     g_hash_table_remove_all(c->applies); close_pipes(c);
-    c->state = ED_LSP_FAILED; EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_STATE; e->state = ED_LSP_FAILED; e->message = g_strdup(message); queue_event(c, e);
+    state_event(c, ED_LSP_FAILED, message);
 }
 static gboolean rpc(EdLsp *c, const char *method, JsonNode *id, const char *field, JsonNode *payload) {
     JsonNode *message = jobj("s", "jsonrpc", "2.0");
@@ -447,9 +490,6 @@ static gboolean rpc(EdLsp *c, const char *method, JsonNode *id, const char *fiel
 static JsonNode *position_node(EdLspPosition p) {
     return jobj("ii", "line", (int64_t)p.line, "character", (int64_t)p.character);
 }
-static JsonNode *range_node(EdLspRange r) {
-    return jobj("nn", "start", position_node(r.start), "end", position_node(r.end));
-}
 static uint64_t request_node(EdLsp *c, int method, const char *name, JsonNode *params, Document *d) {
     Pending *p = g_new0(Pending, 1); p->id = ++c->next_id; p->method = method; p->deadline = base_monotonic_ms() + c->timeout_ms;
     p->uri = d ? g_strdup(d->uri) : NULL; p->version = d ? d->version : -1; p->revision = c->revision;
@@ -462,19 +502,18 @@ static gboolean send_open(EdLsp *c, Document *d) {
     JsonNode *td = jobj("siss", "uri", d->uri, "version", d->version, "languageId", d->language, "text", d->text);
     d->sent = rpc(c, "textDocument/didOpen", NULL, "params", jobj("n", "textDocument", td)); return d->sent;
 }
-static const unsigned ws_sensitive_mask = (1U << ED_LSP_RENAME) | (1U << ED_LSP_CODE_ACTION) | (1U << ED_LSP_CODE_ACTION_RESOLVE) | (1U << ED_LSP_EXECUTE_COMMAND);
 static void dispatch(EdLsp *c, JsonNode *message) {
-    if (!JSON_NODE_HOLDS_OBJECT(message) || strcmp(jstr(get(message, "jsonrpc")), "2.0")) { abort_client(c, _("Invalid JSON-RPC message")); return; }
-    const char *method = jstr(get(message, "method")); JsonNode *id = get(message, "id"), *params = get(message, "params");
+    if (!JSON_NODE_HOLDS_OBJECT(message) || strcmp(ed_lsp_json_string(ed_lsp_json_member(message, "jsonrpc")), "2.0")) { abort_client(c, _("Invalid JSON-RPC message")); return; }
+    const char *method = ed_lsp_json_string(ed_lsp_json_member(message, "method")); JsonNode *id = ed_lsp_json_member(message, "id"), *params = ed_lsp_json_member(message, "params");
     if (*method && id) {
         JsonNode *res = NULL; int err_code = 0; const char *err_msg = NULL;
         if (!strcmp(method, "workspace/configuration")) {
-            res = json_node_new(JSON_NODE_ARRAY); JsonNode *items = get(params, "items");
-            JsonArray *ja = json_array_new(); json_node_take_array(res, ja);
+            res = json_node_new(JSON_NODE_ARRAY); JsonArray *ja = json_array_new(); json_node_take_array(res, ja);
+            JsonNode *items = ed_lsp_json_member(params, "items");
             for (guint i = 0; i < arr_len(items); i++) {
-                JsonNode *v = c->settings; const char *section = jstr(get(json_array_get_element(json_node_get_array(items), i), "section"));
+                JsonNode *v = c->settings; const char *section = ed_lsp_json_string(ed_lsp_json_member(json_array_get_element(json_node_get_array(items), i), "section"));
                 char **parts = g_strsplit(section, ".", -1);
-                if (*section) for (guint k = 0; parts[k] && v; k++) v = get(v, parts[k]);
+                if (*section) for (guint k = 0; parts[k] && v; k++) v = ed_lsp_json_member(v, parts[k]);
                 json_array_add_element(ja, v ? json_node_copy(v) : json_node_new(JSON_NODE_NULL)); g_strfreev(parts);
             }
         } else if (!strcmp(method, "workspace/applyEdit")) {
@@ -483,7 +522,7 @@ static void dispatch(EdLsp *c, JsonNode *message) {
                 ApplyRequest *a = g_new0(ApplyRequest, 1); a->token = ++c->next_id; a->id = json_node_copy(id); a->deadline = base_monotonic_ms() + c->timeout_ms;
                 g_hash_table_insert(c->applies, &a->token, a);
                 EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_APPLY_EDIT; e->id = a->token; e->revision = c->revision;
-                e->edit = workspace(get(params, "edit")); e->message = g_strdup(jstr(get(params, "label"))); queue_event(c, e);
+                e->edit = workspace(ed_lsp_json_member(params, "edit")); e->message = g_strdup(ed_lsp_json_string(ed_lsp_json_member(params, "label"))); queue_event(c, e);
                 return;
             }
         } else if (!strcmp(method, "workspace/workspaceFolders") || !strcmp(method, "window/workDoneProgress/create") ||
@@ -496,14 +535,14 @@ static void dispatch(EdLsp *c, JsonNode *message) {
     }
     if (*method) {
         if (!strcmp(method, "textDocument/publishDiagnostics")) {
-            const char *uri = jstr(get(params, "uri")); Document *d = g_hash_table_lookup(c->documents, uri);
-            int64_t version = jint(get(params, "version"), -1, NULL);
+            const char *uri = ed_lsp_json_string(ed_lsp_json_member(params, "uri")); Document *d = g_hash_table_lookup(c->documents, uri);
+            int64_t version = jint(ed_lsp_json_member(params, "version"), -1, NULL);
             if (!d || (version >= 0 && version != d->version)) return;
             drop_events(c, ED_LSP_EVENT_DIAGNOSTICS, uri);
             EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_DIAGNOSTICS; e->uri = g_strdup(uri); e->version = version; e->revision = c->revision;
-            e->diagnostics = decode_diagnostics(get(params, "diagnostics")); queue_event(c, e);
+            e->diagnostics = decode_diagnostics(ed_lsp_json_member(params, "diagnostics")); queue_event(c, e);
         } else if (!strcmp(method, "window/logMessage") || !strcmp(method, "window/showMessage")) {
-            EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_MESSAGE; e->message = g_strdup(jstr(get(params, "message"))); e->error_code = (int)jint(get(params, "type"), 0, NULL); queue_event(c, e);
+            EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_MESSAGE; e->message = g_strdup(ed_lsp_json_string(ed_lsp_json_member(params, "message"))); e->error_code = (int)jint(ed_lsp_json_member(params, "type"), 0, NULL); queue_event(c, e);
         }
         return;
     }
@@ -511,13 +550,13 @@ static void dispatch(EdLsp *c, JsonNode *message) {
     if (!id_int) return;
     Pending *p = g_hash_table_lookup(c->pending, &key); if (!p) return;
     /* Steal before callbacks that can abort the client and clear the table. */
-    g_hash_table_steal(c->pending, &key); JsonNode *err = get(message, "error"), *result = get(message, "result");
+    g_hash_table_steal(c->pending, &key); JsonNode *err = ed_lsp_json_member(message, "error"), *result = ed_lsp_json_member(message, "result");
     if ((!err && !result) || (err && result)) { pending_free(p); abort_client(c, _("Invalid JSON-RPC response")); return; }
     if (p->method == INTERNAL_INITIALIZE) {
         if (err || !result) abort_client(c, _("Language server initialization failed"));
         else {
-            JsonNode *caps = get(result, "capabilities"), *encoding = get(caps, "positionEncoding");
-            if (!caps || (*jstr(encoding) && strcmp(jstr(encoding), "utf-16"))) { abort_client(c, _("Server did not negotiate UTF-16 positions")); pending_free(p); return; }
+            JsonNode *caps = ed_lsp_json_member(result, "capabilities"), *encoding = ed_lsp_json_member(caps, "positionEncoding");
+            if (!caps || (*ed_lsp_json_string(encoding) && strcmp(ed_lsp_json_string(encoding), "utf-16"))) { abort_client(c, _("Server did not negotiate UTF-16 positions")); pending_free(p); return; }
             static const struct { size_t off; const char *key, *sub; } cap_map[] = {
                 { offsetof(EdLspCapabilities, completion), "completionProvider", NULL }, { offsetof(EdLspCapabilities, signature), "signatureHelpProvider", NULL }, { offsetof(EdLspCapabilities, hover), "hoverProvider", NULL }, { offsetof(EdLspCapabilities, definition), "definitionProvider", NULL },
                 { offsetof(EdLspCapabilities, declaration), "declarationProvider", NULL }, { offsetof(EdLspCapabilities, type_definition), "typeDefinitionProvider", NULL }, { offsetof(EdLspCapabilities, implementation), "implementationProvider", NULL }, { offsetof(EdLspCapabilities, references), "referencesProvider", NULL },
@@ -525,7 +564,7 @@ static void dispatch(EdLsp *c, JsonNode *message) {
                 { offsetof(EdLspCapabilities, rename), "renameProvider", NULL }, { offsetof(EdLspCapabilities, formatting), "documentFormattingProvider", NULL }, { offsetof(EdLspCapabilities, range_formatting), "documentRangeFormattingProvider", NULL }, { offsetof(EdLspCapabilities, on_type_formatting), "documentOnTypeFormattingProvider", NULL },
                 { offsetof(EdLspCapabilities, prepare_rename), "renameProvider", "prepareProvider" }, { offsetof(EdLspCapabilities, completion_resolve), "completionProvider", "resolveProvider" }, { offsetof(EdLspCapabilities, action_resolve), "codeActionProvider", "resolveProvider" },
             };
-            for (size_t i = 0; i < G_N_ELEMENTS(cap_map); i++) { JsonNode *v = get(caps, cap_map[i].key); *(gboolean *)((char *)&c->caps + cap_map[i].off) = truth(cap_map[i].sub ? get(v, cap_map[i].sub) : v); }
+            for (size_t i = 0; i < G_N_ELEMENTS(cap_map); i++) { JsonNode *v = ed_lsp_json_member(caps, cap_map[i].key); *(gboolean *)((char *)&c->caps + cap_map[i].off) = truth(cap_map[i].sub ? ed_lsp_json_member(v, cap_map[i].sub) : v); }
             static const struct { size_t off; const char *prov, *first, *list; } trig_map[] = {
                 { offsetof(EdLspCapabilities, completion_triggers), "completionProvider", NULL, "triggerCharacters" },
                 { offsetof(EdLspCapabilities, signature_triggers), "signatureHelpProvider", NULL, "triggerCharacters" },
@@ -533,31 +572,31 @@ static void dispatch(EdLsp *c, JsonNode *message) {
                 { offsetof(EdLspCapabilities, format_triggers), "documentOnTypeFormattingProvider", "firstTriggerCharacter", "moreTriggerCharacter" },
             };
             for (size_t i = 0; i < G_N_ELEMENTS(trig_map); i++) {
-                JsonNode *pv = get(caps, trig_map[i].prov), *la = get(pv, trig_map[i].list);
-                GString *s = g_string_new(trig_map[i].first ? jstr(get(pv, trig_map[i].first)) : NULL);
-                for (guint j = 0; j < arr_len(la); j++) g_string_append(s, jstr(json_array_get_element(json_node_get_array(la), j)));
+                JsonNode *pv = ed_lsp_json_member(caps, trig_map[i].prov), *la = ed_lsp_json_member(pv, trig_map[i].list);
+                GString *s = g_string_new(trig_map[i].first ? ed_lsp_json_string(ed_lsp_json_member(pv, trig_map[i].first)) : NULL);
+                for (guint j = 0; j < arr_len(la); j++) g_string_append(s, ed_lsp_json_string(json_array_get_element(json_node_get_array(la), j)));
                 *(char **)((char *)&c->caps + trig_map[i].off) = g_string_free(s, FALSE);
             }
-            c->caps.server_name = g_strdup(jstr(get(get(result, "serverInfo"), "name"))); c->caps.server_version = g_strdup(jstr(get(get(result, "serverInfo"), "version")));
-            JsonNode *sync = get(caps, "textDocumentSync"); gboolean sync_int = FALSE;
-            c->caps.sync_kind = (int)jint(sync, jint(get(sync, "change"), 0, NULL), &sync_int);
+            c->caps.server_name = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ed_lsp_json_member(result, "serverInfo"), "name"))); c->caps.server_version = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ed_lsp_json_member(result, "serverInfo"), "version")));
+            JsonNode *sync = ed_lsp_json_member(caps, "textDocumentSync"); gboolean sync_int = FALSE;
+            c->caps.sync_kind = (int)jint(sync, jint(ed_lsp_json_member(sync, "change"), 0, NULL), &sync_int);
             if (c->caps.sync_kind < 0 || c->caps.sync_kind > 2) { abort_client(c, _("Invalid text document synchronization capability")); pending_free(p); return; }
-            c->open_close = sync_int ? c->caps.sync_kind != 0 : truth(get(sync, "openClose"));
-            JsonNode *save = get(sync, "save"); c->save_supported = truth(save); c->save_text = truth(get(save, "includeText"));
+            c->open_close = sync_int ? c->caps.sync_kind != 0 : truth(ed_lsp_json_member(sync, "openClose"));
+            JsonNode *save = ed_lsp_json_member(sync, "save"); c->save_supported = truth(save); c->save_text = truth(ed_lsp_json_member(save, "includeText"));
             gboolean ok = rpc(c, "initialized", NULL, "params", jobj(NULL)) &&
                           (!c->settings || rpc(c, "workspace/didChangeConfiguration", NULL, "params", jobj("n", "settings", json_node_copy(c->settings))));
             GHashTableIter it; gpointer value; g_hash_table_iter_init(&it, c->documents);
             while (ok && g_hash_table_iter_next(&it, NULL, &value)) ok = send_open(c, value);
-            if (ok) { c->state = ED_LSP_READY; EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_STATE; e->state = ED_LSP_READY; e->message = g_strdup(_("Language server initialized")); queue_event(c, e); }
+            if (ok) state_event(c, ED_LSP_READY, _("Language server initialized"));
         }
     } else if (p->method == INTERNAL_SHUTDOWN) {
         rpc(c, "exit", NULL, NULL, NULL); c->stop_deadline = base_monotonic_ms() + c->shutdown_ms;
     } else {
         Document *d = p->uri ? g_hash_table_lookup(c->documents, p->uri) : NULL;
-        gboolean stale = (p->uri && (!d || d->version != p->version)) || (((ws_sensitive_mask >> p->method) & 1U) && p->revision != c->revision);
+        gboolean stale = (p->uri && (!d || d->version != p->version)) || (methods[p->method].workspace_revision && p->revision != c->revision);
         result_event(c, p, stale ? ED_LSP_STALE : err ? ED_LSP_SERVER_ERROR : ED_LSP_OK,
-                     err ? jstr(get(err, "message")) : stale ? _("Document changed while request was pending") : NULL,
-                     (int)jint(get(err, "code"), 0, NULL), result);
+                     err ? ed_lsp_json_string(ed_lsp_json_member(err, "message")) : stale ? _("Document changed while request was pending") : NULL,
+                     (int)jint(ed_lsp_json_member(err, "code"), 0, NULL), result);
     }
     pending_free(p);
 }
@@ -568,7 +607,7 @@ static gboolean valid_wire_value(JsonNode *n, unsigned depth) {
         for (guint i = 0; i < arr_len(n); i++) if (!valid_wire_value(json_array_get_element(json_node_get_array(n), i), depth + 1)) return FALSE;
     } else if (JSON_NODE_HOLDS_OBJECT(n)) {
         GList *keys = json_object_get_members(json_node_get_object(n)); gboolean ok = TRUE;
-        for (GList *k = keys; k && ok; k = k->next) ok = valid_wire_value(get(n, k->data), depth + 1);
+        for (GList *k = keys; k && ok; k = k->next) ok = valid_wire_value(ed_lsp_json_member(n, k->data), depth + 1);
         g_list_free(keys); return ok;
     }
     return TRUE;
@@ -585,10 +624,10 @@ EdLsp *ed_lsp_new(const EdLspConfig *config, GError **error) {
     c->shutdown_ms = config->shutdown_timeout_ms ? MIN(config->shutdown_timeout_ms, 10000U) : 1500;
     c->max_message = config->max_message_bytes ? CLAMP(config->max_message_bytes, 1024, 64 * 1024 * 1024) : 16 * 1024 * 1024;
     JsonNode *options = NULL;
-    if (config->initialization_options_json && !(options = parse(config->initialization_options_json, -1, error))) { ed_lsp_free(c); return NULL; }
-    if (config->settings_json && !(c->settings = parse(config->settings_json, -1, error))) { if (options) json_node_free(options); ed_lsp_free(c); return NULL; }
-    if (!g_spawn_async_with_pipes(config->cwd, (char **)config->argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD,
-                                   child_setup, NULL, &c->pid, &c->in_fd, &c->out_fd, &c->err_fd, error)) {
+    if ((config->initialization_options_json && !(options = ed_lsp_json_parse(config->initialization_options_json, -1, error))) ||
+        (config->settings_json && !(c->settings = ed_lsp_json_parse(config->settings_json, -1, error))) ||
+        !g_spawn_async_with_pipes(config->cwd, (char **)config->argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD,
+                                  child_setup, NULL, &c->pid, &c->in_fd, &c->out_fd, &c->err_fd, error)) {
         if (options) json_node_free(options);
         ed_lsp_free(c); return NULL;
     }
@@ -599,11 +638,10 @@ EdLsp *ed_lsp_new(const EdLspConfig *config, GError **error) {
     }
     /* Advertise only data we decode and policies the editor can enforce. */
     const char *cap_json = "{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"workspace\":{\"applyEdit\":true,\"configuration\":true,\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[\"create\",\"rename\",\"delete\"],\"failureHandling\":\"undo\",\"changeAnnotationSupport\":{}},\"symbol\":{}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"completion\":{\"completionItem\":{\"snippetSupport\":false,\"documentationFormat\":[\"markdown\",\"plaintext\"],\"deprecatedSupport\":true,\"preselectSupport\":true,\"insertReplaceSupport\":true,\"resolveSupport\":{\"properties\":[\"documentation\",\"detail\",\"additionalTextEdits\"]}}},\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"signatureHelp\":{\"signatureInformation\":{\"documentationFormat\":[\"markdown\",\"plaintext\"],\"parameterInformation\":{\"labelOffsetSupport\":true},\"activeParameterSupport\":true},\"contextSupport\":true},\"definition\":{\"linkSupport\":true},\"declaration\":{\"linkSupport\":true},\"typeDefinition\":{\"linkSupport\":true},\"implementation\":{\"linkSupport\":true},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"publishDiagnostics\":{\"relatedInformation\":true,\"versionSupport\":true,\"tagSupport\":{\"valueSet\":[1,2]},\"codeDescriptionSupport\":true,\"dataSupport\":true},\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"\",\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.inline\",\"refactor.rewrite\",\"source\",\"source.organizeImports\"]}},\"isPreferredSupport\":true,\"disabledSupport\":true,\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\"]}},\"rename\":{\"prepareSupport\":true}}}";
-    JsonNode *p = jobj("innn", "processId", (int64_t)getpid(),
+    JsonNode *p = jobj(config->root_uri ? "innns" : "innn0", "processId", (int64_t)getpid(),
                        "clientInfo", jobj("ss", "name", "LOCachy edit", "version", "1"),
-                       "capabilities", parse(cap_json, -1, NULL), "initializationOptions", options);
-    if (config->root_uri) json_object_set_string_member(json_node_get_object(p), "rootUri", config->root_uri);
-    else json_object_set_null_member(json_node_get_object(p), "rootUri");
+                       "capabilities", ed_lsp_json_parse(cap_json, -1, NULL), "initializationOptions", options,
+                       "rootUri", config->root_uri);
     request_node(c, INTERNAL_INITIALIZE, "initialize", p, NULL); return c;
 }
 EdLspState ed_lsp_state(const EdLsp *c) { return c->state; }
@@ -623,15 +661,15 @@ void ed_lsp_cancel(EdLsp *c, uint64_t id) { retire(c, id, ED_LSP_CANCELLED, _("R
 static void invalidate(EdLsp *c, const char *uri) {
     c->revision++; GArray *ids = g_array_new(FALSE, FALSE, sizeof(uint64_t)); GHashTableIter it; gpointer value;
     g_hash_table_iter_init(&it, c->pending);
-    while (g_hash_table_iter_next(&it, NULL, &value)) { Pending *p = value; if (p->method >= 0 && (!g_strcmp0(p->uri, uri) || ((ws_sensitive_mask >> p->method) & 1U))) g_array_append_val(ids, p->id); }
+    while (g_hash_table_iter_next(&it, NULL, &value)) { Pending *p = value; if (p->method >= 0 && (!g_strcmp0(p->uri, uri) || methods[p->method].workspace_revision)) g_array_append_val(ids, p->id); }
     for (guint i = 0; i < ids->len; i++) retire(c, g_array_index(ids, uint64_t, i), ED_LSP_STALE, _("Document changed while request was pending"));
     g_array_unref(ids);
     /* Drop already queued responses too: the UI may not have consumed them yet. */
     drop_events(c, ED_LSP_EVENT_DIAGNOSTICS, uri);
     for (GList *l = c->events.head; l; l = l->next) {
         EdLspEvent *e = l->data;
-        if (e->kind == ED_LSP_EVENT_RESULT && e->status == ED_LSP_OK && (!g_strcmp0(e->uri, uri) || ((ws_sensitive_mask >> e->result->method) & 1U))) {
-            EdLspMethod m = e->result->method; free_result(e->result);
+        if (e->kind == ED_LSP_EVENT_RESULT && e->status == ED_LSP_OK && (!g_strcmp0(e->uri, uri) || methods[e->result->method].workspace_revision)) {
+            EdLspMethod m = e->result->method; free_owned(NULL, NULL, e->result);
             e->result = g_new0(EdLspResult, 1); e->result->method = m; e->status = ED_LSP_STALE;
         }
     }
@@ -656,7 +694,7 @@ gboolean ed_lsp_change(EdLsp *c, const char *uri, size_t start, size_t end, cons
     if (c->state != ED_LSP_READY || !d->sent || !c->caps.sync_kind) return TRUE;
     JsonNode *changes = json_node_new(JSON_NODE_ARRAY), *change = jobj("s", "text", c->caps.sync_kind == 2 ? replacement : d->text);
     json_node_take_array(changes, json_array_new());
-    if (c->caps.sync_kind == 2) json_object_set_member(json_node_get_object(change), "range", range_node(r));
+    if (c->caps.sync_kind == 2) json_object_set_member(json_node_get_object(change), "range", jobj("nn", "start", position_node(r.start), "end", position_node(r.end)));
     json_array_add_element(json_node_get_array(changes), change);
     return rpc(c, "textDocument/didChange", NULL, "params", jobj("nn", "textDocument", jobj("si", "uri", d->uri, "version", d->version), "contentChanges", changes));
 }
@@ -678,32 +716,30 @@ static gboolean document_notify(EdLsp *c, const char *uri, gboolean closing, GEr
 }
 gboolean ed_lsp_save(EdLsp *c, const char *uri, GError **error) { return document_notify(c, uri, FALSE, error); }
 gboolean ed_lsp_close(EdLsp *c, const char *uri, GError **error) { return document_notify(c, uri, TRUE, error); }
-static const char *method_names[] = {"textDocument/completion", "completionItem/resolve", "textDocument/signatureHelp", "textDocument/hover", "textDocument/definition", "textDocument/declaration", "textDocument/typeDefinition", "textDocument/implementation", "textDocument/references", "textDocument/documentSymbol", "workspace/symbol", "textDocument/documentHighlight", "textDocument/codeAction", "codeAction/resolve", "textDocument/rename", "textDocument/prepareRename", "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting", "workspace/executeCommand", "textDocument/switchSourceHeader"};
 uint64_t ed_lsp_request(EdLsp *c, const EdLspRequest *r, GError **error) {
-    if (!r || (unsigned)r->method >= G_N_ELEMENTS(method_names) || c->state != ED_LSP_READY || g_hash_table_size(c->pending) >= PENDING_LIMIT) { fail(error, _("Server is not ready or request limit reached")); return 0; }
-    gboolean resolve = r->method == ED_LSP_COMPLETION_RESOLVE || r->method == ED_LSP_CODE_ACTION_RESOLVE;
-    gboolean no_doc = r->method == ED_LSP_WORKSPACE_SYMBOLS || r->method == ED_LSP_EXECUTE_COMMAND || resolve;
+    if (!r || (unsigned)r->method >= G_N_ELEMENTS(methods) || c->state != ED_LSP_READY || g_hash_table_size(c->pending) >= PENDING_LIMIT) { fail(error, _("Server is not ready or request limit reached")); return 0; }
+    const struct lsp_method *m = &methods[r->method];
+    gboolean no_doc = m->shape == QUERY || m->shape == EXECUTE || m->shape == RESOLVE;
     Document *d = r->uri ? g_hash_table_lookup(c->documents, r->uri) : NULL; EdLspRange range_value = {0};
     if ((!no_doc && !d) || (r->uri && !d)) { fail(error, _("Document is not open")); return 0; }
-    gboolean has_pos = !no_doc && r->method != ED_LSP_DOCUMENT_SYMBOLS && r->method != ED_LSP_FORMAT && r->method != ED_LSP_SWITCH_SOURCE_HEADER;
+    gboolean has_range = m->shape == RANGE, has_pos = has_range || m->shape == POSITION;
     if (has_pos && !ed_lsp_utf8_position(d->text, r->offset, &range_value.start)) { fail(error, _("Invalid UTF-8 request offset")); return 0; }
-    gboolean has_range = r->method == ED_LSP_CODE_ACTION || r->method == ED_LSP_RANGE_FORMAT;
     if (has_range && (r->end_offset < r->offset || !ed_lsp_utf8_position(d->text, r->end_offset, &range_value.end))) { fail(error, _("Invalid UTF-8 request range")); return 0; }
     JsonNode *p = NULL;
-    if (resolve) {
-        p = r->payload_json ? parse(r->payload_json, -1, error) : NULL;
+    if (m->shape == RESOLVE) {
+        p = r->payload_json ? ed_lsp_json_parse(r->payload_json, -1, error) : NULL;
         if (!p || !JSON_NODE_HOLDS_OBJECT(p)) { if (p) json_node_free(p); if (!error || !*error) fail(error, _("Resolve requires an object payload")); return 0; }
-    } else if (r->method == ED_LSP_WORKSPACE_SYMBOLS) p = jobj("s", "query", r->text);
-    else if (r->method == ED_LSP_EXECUTE_COMMAND) {
+    } else if (m->shape == QUERY) p = jobj("s", "query", r->text);
+    else if (m->shape == EXECUTE) {
         if (!r->command || !*r->command) { fail(error, _("Command is required")); return 0; }
-        JsonNode *a = r->arguments_json ? parse(r->arguments_json, -1, error) : NULL;
-        if (!r->arguments_json) { a = json_node_new(JSON_NODE_ARRAY); json_node_take_array(a, json_array_new()); }
+        JsonNode *a = ed_lsp_json_parse(r->arguments_json ? r->arguments_json : "[]", -1, error);
         if (!a || !JSON_NODE_HOLDS_ARRAY(a)) { if (a) json_node_free(a); if (!error || !*error) fail(error, _("Command arguments must be an array")); return 0; }
         p = jobj("sn", "command", r->command, "arguments", a);
     } else {
+        if (r->method == ED_LSP_RENAME && (!r->text || !*r->text)) { fail(error, _("Rename requires a new name")); return 0; }
         p = jobj("n", "textDocument", jobj("s", "uri", d->uri));
         JsonObject *po = json_node_get_object(p);
-        if (has_range) json_object_set_member(po, "range", range_node(range_value));
+        if (has_range) json_object_set_member(po, "range", jobj("nn", "start", position_node(range_value.start), "end", position_node(range_value.end)));
         else if (has_pos) json_object_set_member(po, "position", position_node(range_value.start));
         if (r->method == ED_LSP_COMPLETION || r->method == ED_LSP_SIGNATURE) {
             JsonNode *ctx = jobj("i", "triggerKind", (int64_t)(r->trigger && *r->trigger ? 2 : r->retrigger ? 3 : 1));
@@ -712,11 +748,11 @@ uint64_t ed_lsp_request(EdLsp *c, const EdLspRequest *r, GError **error) {
             json_object_set_member(po, "context", ctx);
         }
         if (r->method == ED_LSP_REFERENCES) json_object_set_member(po, "context", jobj("b", "includeDeclaration", r->include_declaration));
-        if (r->method == ED_LSP_RENAME) { if (!r->text || !*r->text) { json_node_free(p); fail(error, _("Rename requires a new name")); return 0; } json_object_set_string_member(po, "newName", r->text); }
+        if (r->method == ED_LSP_RENAME) json_object_set_string_member(po, "newName", r->text);
         if (r->method == ED_LSP_CODE_ACTION) {
             JsonNode *a = json_node_new(JSON_NODE_ARRAY); JsonArray *ja = json_array_new(); json_node_take_array(a, ja);
             for (guint i = 0; r->diagnostics && i < r->diagnostics->len; i++) {
-                EdLspDiagnostic *diag = g_ptr_array_index(r->diagnostics, i); JsonNode *v = diag->payload_json ? parse(diag->payload_json, -1, NULL) : NULL; if (v) json_array_add_element(ja, v);
+                EdLspDiagnostic *diag = g_ptr_array_index(r->diagnostics, i); JsonNode *v = diag->payload_json ? ed_lsp_json_parse(diag->payload_json, -1, NULL) : NULL; if (v) json_array_add_element(ja, v);
             }
             JsonNode *ctx = jobj("ni", "diagnostics", a, "triggerKind", (int64_t)1);
             if (r->only_kind) {
@@ -725,12 +761,12 @@ uint64_t ed_lsp_request(EdLsp *c, const EdLspRequest *r, GError **error) {
             }
             json_object_set_member(po, "context", ctx);
         }
-        if (r->method == ED_LSP_FORMAT || r->method == ED_LSP_RANGE_FORMAT || r->method == ED_LSP_ON_TYPE_FORMAT) {
+        if (m->result == RESULT_FORMAT) {
             json_object_set_member(po, "options", jobj("ib", "tabSize", (int64_t)(r->tab_size ? r->tab_size : 4), "insertSpaces", r->insert_spaces));
             if (r->method == ED_LSP_ON_TYPE_FORMAT) json_object_set_string_member(po, "ch", r->text ? r->text : "");
         }
     }
-    return request_node(c, r->method, method_names[r->method], p, d);
+    return request_node(c, r->method, m->name, p, d);
 }
 gboolean ed_lsp_reply_apply_edit(EdLsp *c, uint64_t token, gboolean applied, const char *reason, GError **error) {
     ApplyRequest *a = g_hash_table_lookup(c->applies, &token); if (!a) return fail(error, _("Workspace edit request has expired"));
@@ -748,7 +784,7 @@ void ed_lsp_shutdown(EdLsp *c) {
     g_array_unref(tokens); drop_events(c, ED_LSP_EVENT_APPLY_EDIT, NULL);
     g_hash_table_iter_init(&it, c->pending);
     while (g_hash_table_iter_next(&it, NULL, &value)) { result_event(c, value, ED_LSP_CANCELLED, _("Server shutting down"), 0, NULL); g_hash_table_iter_remove(&it); }
-    c->state = ED_LSP_STOPPING; EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_STATE; e->state = ED_LSP_STOPPING; e->message = g_strdup(_("Language server shutting down")); queue_event(c, e);
+    state_event(c, ED_LSP_STOPPING, _("Language server shutting down"));
     c->stop_deadline = base_monotonic_ms() + c->shutdown_ms;
     request_node(c, INTERNAL_SHUTDOWN, "shutdown", json_node_new(JSON_NODE_NULL), NULL);
 }
@@ -825,7 +861,7 @@ void ed_lsp_step(EdLsp *c, unsigned wait_ms) {
                         }
                         if (memchr(c->input->data, 0, c->content_length) || nul_esc) { abort_client(c, _("NUL in JSON-RPC body")); break; }
                         GError *error = NULL;
-                        JsonNode *msg = parse((char *)c->input->data, (gssize)c->content_length, &error);
+                        JsonNode *msg = ed_lsp_json_parse((char *)c->input->data, (gssize)c->content_length, &error);
                         g_byte_array_remove_range(c->input, 0, (guint)c->content_length); c->have_header = FALSE;
                         if (!msg) { g_clear_error(&error); abort_client(c, _("Malformed JSON-RPC body")); break; }
                         if (!valid_wire_value(msg, 0)) { json_node_free(msg); abort_client(c, _("Invalid or excessively nested JSON-RPC value")); break; }
@@ -855,7 +891,7 @@ void ed_lsp_step(EdLsp *c, unsigned wait_ms) {
         int status; pid_t pid = waitpid(c->pid, &status, WNOHANG);
         if (pid > 0 || (pid < 0 && errno == ECHILD)) {
             gboolean normal = c->state == ED_LSP_STOPPING; g_spawn_close_pid(c->pid); c->pid = 0;
-            if (normal) { close_pipes(c); c->state = ED_LSP_EXITED; EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_STATE; e->state = ED_LSP_EXITED; e->message = g_strdup(_("Language server exited")); queue_event(c, e); }
+            if (normal) { close_pipes(c); state_event(c, ED_LSP_EXITED, _("Language server exited")); }
             else abort_client(c, _("Language server exited unexpectedly"));
         }
     }

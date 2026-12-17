@@ -50,40 +50,79 @@ void file_as_user(int on)
     setfsuid(on ? EDIT_USER : 0);
 }
 
-/* git's blob SHA-1: "blob SIZE" and a NUL, then the bytes. */
-static GChecksum *blob_start(size_t size)
+/* The file's digest (git blob SHA-1) from memory or from an open path. */
+static void blob_digest(const void *data, size_t len, const char *path, uint8_t out[DIGEST_SIZE], int *err_out)
 {
-    GChecksum *c = g_checksum_new(G_CHECKSUM_SHA1);
-    if (!c) return NULL;
-    char header[40];
-    int n = snprintf(header, sizeof header, "blob %zu", size);
-    g_checksum_update(c, (const guchar *)header, (gssize)n + 1);
-    return c;
-}
-
-static void blob_finish(GChecksum *c, uint8_t out[DIGEST_SIZE])
-{
-    gsize size = DIGEST_SIZE;
-    g_checksum_get_digest(c, out, &size);
-    g_checksum_free(c);
-}
-
-void file_blob_digest(const void *data, size_t len, uint8_t out[DIGEST_SIZE])
-{
-    GChecksum *c = blob_start(len);
-    if (!c) { memset(out, 0, DIGEST_SIZE); return; }
-    for (const unsigned char *p = data; len > 0;) {
-        size_t chunk = len > (size_t)G_MAXSSIZE ? (size_t)G_MAXSSIZE : len;
-        g_checksum_update(c, p, (gssize)chunk);
-        p += chunk;
-        len -= chunk;
+    int fd = -1, err = 0;
+    struct stat st;
+    if (path) {
+        file_as_user(1);
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+        if (fd < 0) err = errno;
+        else if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) err = EINVAL;
+        else len = (size_t)st.st_size;
     }
-    blob_finish(c, out);
+    GChecksum *c = err ? NULL : g_checksum_new(G_CHECKSUM_SHA1);
+    if (!err && !c) err = ENOMEM;
+    if (!err) {
+        char header[40];
+        int n = snprintf(header, sizeof header, "blob %zu", len);
+        g_checksum_update(c, (const guchar *)header, (gssize)n + 1);
+        if (path) {
+            char buf[65536];
+            size_t total = 0;
+            while (!err) {
+                ssize_t got = base_read_bytes_fd(fd, buf, sizeof buf);
+                if (got < 0) err = errno;
+                else if (got == 0) break;
+                else { g_checksum_update(c, (const guchar *)buf, (gssize)got); total += (size_t)got; }
+            }
+            if (!err && total != len) err = EAGAIN; /* changed while read */
+        } else {
+            for (const unsigned char *p = data; len > 0;) {
+                size_t chunk = len > (size_t)G_MAXSSIZE ? (size_t)G_MAXSSIZE : len;
+                g_checksum_update(c, p, (gssize)chunk);
+                p += chunk; len -= chunk;
+            }
+        }
+    }
+    if (path) { if (fd >= 0) close(fd); file_as_user(0); }
+    if (!err) { gsize size = DIGEST_SIZE; g_checksum_get_digest(c, out, &size); }
+    else if (!path) memset(out, 0, DIGEST_SIZE);
+    if (c) g_checksum_free(c);
+    if (err_out) *err_out = err;
 }
+
+void file_blob_digest(const void *data, size_t len, uint8_t out[DIGEST_SIZE]) { blob_digest(data, len, NULL, out, NULL); }
+int file_digest(const char *path, uint8_t digest[DIGEST_SIZE]) { int err = 0; blob_digest(NULL, 0, path, digest, &err); return err; }
 
 void file_digest_hex(const uint8_t d[DIGEST_SIZE], char out[2 * DIGEST_SIZE + 1])
 {
     for (int i = 0; i < DIGEST_SIZE; i++) snprintf(out + 2 * i, 3, "%02x", d[i]);
+}
+
+size_t file_normalize_lf(char *text, size_t n, int unicode_seps, int *eol_out)
+{
+    size_t o = 0;
+    int dos = 0, lf = 0, mac = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (text[i] == '\r') {
+            if (i + 1 < n && text[i + 1] == '\n') { dos = 1; i++; }
+            else mac = 1;
+            text[o++] = '\n';
+        } else if (unicode_seps && (unsigned char)text[i] == 0xE2 && i + 2 < n &&
+                   (unsigned char)text[i + 1] == 0x80 &&
+                   ((unsigned char)text[i + 2] == 0xA8 || (unsigned char)text[i + 2] == 0xA9)) {
+            text[o++] = '\n';
+            i += 2; /* U+2028, U+2029 */
+        } else {
+            lf |= text[i] == '\n';
+            text[o++] = text[i];
+        }
+    }
+    text[o] = '\0';
+    if (eol_out) *eol_out = dos ? EOL_CRLF : lf ? EOL_LF : mac ? EOL_CR : EOL_LF;
+    return o;
 }
 
 /* The BOM belongs to the caller. Do not accept partial conversions, which
@@ -145,16 +184,7 @@ int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, stru
     if (encoding > ENC_UTF8) {
         skip = mark = encoding == utf16 ? 2 : 0;
     } else {
-        /* GLib rejects embedded NUL in a byte-counted span; validate each segment
-         * independently so a NUL counts as a character, not a decode error. */
-        int utf8_ok = 1;
-        for (const char *s = (const char *)raw + skip, *end = (const char *)raw + n; s < end;) {
-            const char *nul = memchr(s, 0, (size_t)(end - s));
-            if (!g_utf8_validate(s, (gssize)((nul ? nul : end) - s), NULL)) { utf8_ok = 0; break; }
-            if (!nul) break;
-            s = nul + 1;
-        }
-        if (utf8_ok) {
+        if (base_utf8_valid(raw + skip, n - skip)) {
             format->bom = skip != 0; /* UTF-8, asked for or found */
             as_is = 1;
         } else if (encoding < 0 && (utf16 >= 0 || !skip)) {
@@ -180,21 +210,7 @@ int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, stru
     }
     free(raw);
     /* Every \r\n and \r as \n, in place: \r\n wins over \n, which wins over \r. */
-    size_t o = 0;
-    int dos = 0, lf = 0, mac = 0;
-    for (size_t i = 0; i < tl; i++) {
-        if (t[i] == '\r') {
-            if (i + 1 < tl && t[i + 1] == '\n') { dos = 1; i++; }
-            else mac = 1;
-            t[o++] = '\n';
-        } else {
-            lf |= t[i] == '\n';
-            t[o++] = t[i];
-        }
-    }
-    t[o] = '\0';
-    format->eol = dos ? EOL_CRLF : lf ? EOL_LF : mac ? EOL_CR : EOL_LF;
-    tl = o;
+    tl = file_normalize_lf(t, tl, 0, &format->eol);
     if (tl > max_bytes) { free(t); return EFBIG; }
     if (line_limit > 0) {
         /* Lines longer than line_limit characters wrapped after the last space or
@@ -246,35 +262,22 @@ int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, stru
     return 0;
 }
 
-int file_load_encoding(const char *path, char **text, size_t *len, struct file_format *format, int *flags,
-                       struct stat *st, uint8_t digest[DIGEST_SIZE], size_t limit, size_t *longest, int encoding)
+int file_load(const char *path, int encoding, size_t line_limit, struct edit_file_image *out)
 {
-    struct edit_file_image image = {0};
     file_as_user(1);
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
-    int err = fd < 0 ? errno : file_load_fd(fd, SIZE_MAX, encoding, limit, &image);
+    int err = fd < 0 ? errno : file_load_fd(fd, SIZE_MAX, encoding, line_limit, out);
     if (fd >= 0) close(fd);
-    else file_blob_digest("", 0, image.digest);
+    else {
+        *out = (struct edit_file_image){0};
+        file_blob_digest("", 0, out->digest);
+    }
     file_as_user(0);
     if (err == ENOENT) {
-        memset(&image.st, 0, sizeof image.st);
-        image.text = calloc(1, 1);
-        err = image.text ? 0 : ENOMEM;
+        out->text = calloc(1, 1);
+        err = out->text ? 0 : ENOMEM;
     }
-    *text = image.text;
-    *len = image.length;
-    *format = image.format;
-    *flags = image.flags;
-    *st = image.st;
-    *longest = image.longest;
-    memcpy(digest, image.digest, DIGEST_SIZE);
     return err;
-}
-
-int file_load(const char *path, char **text, size_t *len, struct file_format *format, int *flags, struct stat *st,
-              uint8_t digest[DIGEST_SIZE], size_t limit, size_t *longest)
-{
-    return file_load_encoding(path, text, len, format, flags, st, digest, limit, longest, -1);
 }
 
 void file_resolve(const char *path, char *out, size_t size)
@@ -350,31 +353,6 @@ int file_save(const char *path, const char *text, size_t len, const struct file_
     if (!err && stat(target, st) < 0) err = errno;
     file_as_user(0);
     free(bytes);
-    return err;
-}
-
-int file_digest(const char *path, uint8_t digest[DIGEST_SIZE])
-{
-    file_as_user(1);
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY), err = 0;
-    struct stat st;
-    GChecksum *c = NULL;
-    if (fd < 0) err = errno;
-    else if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) err = EINVAL;
-    else if (!(c = blob_start((size_t)st.st_size))) err = ENOMEM;
-    char buf[65536];
-    size_t total = 0;
-    while (!err) {
-        ssize_t got = base_read_bytes_fd(fd, buf, sizeof buf);
-        if (got < 0) err = errno;
-        else if (got == 0) break;
-        else { g_checksum_update(c, (const guchar *)buf, (gssize)got); total += (size_t)got; }
-    }
-    if (fd >= 0) close(fd);
-    file_as_user(0);
-    if (!err && total != (size_t)st.st_size) err = EAGAIN; /* changed while read */
-    if (!err) blob_finish(c, digest);
-    else if (c) g_checksum_free(c);
     return err;
 }
 

@@ -185,6 +185,12 @@ gboolean ed_lsp_change(EdLsp *, const char *uri, size_t start, size_t end,
 gboolean ed_lsp_save(EdLsp *, const char *uri, GError **error);
 gboolean ed_lsp_close(EdLsp *, const char *uri, GError **error);
 const char *ed_lsp_document(EdLsp *, const char *uri, int64_t *version);
+
+/* JSON-GLib accessors shared by the protocol and editor adapter. */
+typedef struct _JsonNode JsonNode;
+JsonNode *ed_lsp_json_member(JsonNode *, const char *key);
+const char *ed_lsp_json_string(JsonNode *);
+JsonNode *ed_lsp_json_parse(const char *text, gssize length, GError **error);
 uint64_t ed_lsp_request(EdLsp *, const EdLspRequest *, GError **error);
 void ed_lsp_cancel(EdLsp *, uint64_t id);
 gboolean ed_lsp_reply_apply_edit(EdLsp *, uint64_t token, gboolean applied,

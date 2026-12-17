@@ -1034,7 +1034,7 @@ class PreparedBuilder(m.LocalBuild):
         text = self.script.read_text()
         text = text.replace('keep_extra=/run/locachy-keep-extra', f'keep_extra={self.root / "keep-extra"}')
         text = text.replace('tx_run local-deps / ', f'tx_run local-deps {fake_root} ')
-        text = text.replace('tx_run unmanaged-in-root / ', f'tx_run unmanaged-in-root {fake_root} ')
+        text = text.replace('tx_run unmanaged-in-root "$root_dir" ', f'tx_run unmanaged-in-root {fake_root} ')
         self.script.write_text(text)
         self.command('pacman',
                      'echo "pacman $*" >>"$TEST_LOG"; '

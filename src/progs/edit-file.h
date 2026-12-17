@@ -42,18 +42,9 @@ int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, stru
 /* The file system calls that follow are the user's (on), or root's again. */
 void file_as_user(int on);
 
-/* Read path as the user: *text (malloc'd, a NUL after its *len bytes), its
- * format, flags and checksum, and its stat (st_ino 0: it is not there; then
- * *text is an empty text and 0 returned, for a new file). Lines longer than
- * limit characters (0: no limit) are wrapped, as KTextEditor's Line Length
- * Limit does, and *longest is the longest of them. 0, or an errno. */
-int file_load(const char *path, char **text, size_t *len, struct file_format *format, int *flags,
-              struct stat *st, uint8_t digest[DIGEST_SIZE], size_t limit, size_t *longest);
-
-/* As file_load, but encoding is explicit (no fallback). Invalid bytes are
- * retained and FILE_BROKEN is set; callers must keep the document protected. */
-int file_load_encoding(const char *path, char **text, size_t *len, struct file_format *format, int *flags,
-                       struct stat *st, uint8_t digest[DIGEST_SIZE], size_t limit, size_t *longest, int encoding);
+/* Read path as the user with the same encoding/line policy as file_load_fd.
+ * A missing path is an empty new file (st_ino == 0). */
+int file_load(const char *path, int encoding, size_t line_limit, struct edit_file_image *out);
 
 /* The text in format, written as the user to path, through symbolic links
  * to their target as Qt's QSaveFile follows them: a new file beside it,
@@ -75,6 +66,10 @@ void file_digest_hex(const uint8_t digest[DIGEST_SIZE], char out[2 * DIGEST_SIZE
 /* The path a link chain ends at, as QSaveFile follows it (up to 128 links;
  * the target need not exist). */
 void file_resolve(const char *path, char *out, size_t size);
+
+/* Normalize \r\n and \r (and U+2028/U+2029 when unicode_seps) to \n in place,
+ * NUL-terminating the result. Optionally records the dominant EOL_* style. */
+size_t file_normalize_lf(char *text, size_t len, int unicode_seps, int *eol_out);
 
 /* Name of an encoding and line end, as Kate's status bar shows them. */
 const char *file_encoding_name(const struct file_format *format);

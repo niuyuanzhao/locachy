@@ -82,7 +82,7 @@ class Install(unittest.TestCase):
     def test_preflight_unknown_keys_stop_before_partition_and_target_mutations(self):
         argv = ["locachy-install", "--disk=/dev/vdb", "--yes", "--features=howdy"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(i.os, "geteuid", return_value=0), \
-             mock.patch.object(i, "check_choices"), mock.patch.object(i, "check_targets"), \
+             mock.patch.object(i, "check_choices", return_value=[]), mock.patch.object(i, "check_targets"), \
              mock.patch.object(i, "preflight_keys", return_value=3), \
              mock.patch.object(i, "prepare_partitions") as partition, mock.patch.object(i, "run") as run, \
              contextlib.redirect_stdout(io.StringIO()) as out:
@@ -97,7 +97,7 @@ class Install(unittest.TestCase):
         # The record has no mounted target yet; a retry checks again, never
         # calls resumed_target or treats it as a partially installed disk.
         with mock.patch.object(sys, "argv", ["locachy-install", "--resume", "--yes"]), \
-             mock.patch.object(i.os, "geteuid", return_value=0), mock.patch.object(i, "check_choices"), \
+             mock.patch.object(i.os, "geteuid", return_value=0), mock.patch.object(i, "check_choices", return_value=[]), \
              mock.patch.object(i, "check_targets"), mock.patch.object(i, "preflight_keys", return_value=1), \
              mock.patch.object(i, "resumed_target") as target, mock.patch.object(i, "prepare_partitions") as partition, \
              contextlib.redirect_stdout(io.StringIO()):
@@ -108,7 +108,7 @@ class Install(unittest.TestCase):
     def test_preflight_exception_stops_before_target_write(self):
         argv = ["locachy-install", "--disk=/dev/vdb", "--yes"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(i.os, "geteuid", return_value=0), \
-             mock.patch.object(i, "check_choices"), mock.patch.object(i, "check_targets"), \
+             mock.patch.object(i, "check_choices", return_value=[]), mock.patch.object(i, "check_targets"), \
              mock.patch.object(i, "preflight_keys", side_effect=RuntimeError("network unavailable")), \
              mock.patch.object(i, "prepare_partitions") as partition, mock.patch.object(i, "run") as run, \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -189,7 +189,7 @@ with backend.installation_lock(private=True) as inherited:
     def test_preflight_success_is_read_only_and_trust_works_before_target_exists(self):
         argv = ["locachy-install", "--preflight", "--disk=/dev/vdb", "--yes"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(i.os, "geteuid", return_value=0), \
-             mock.patch.object(i, "check_choices"), mock.patch.object(i, "check_targets"), \
+             mock.patch.object(i, "check_choices", return_value=[]), mock.patch.object(i, "check_targets"), \
              mock.patch.object(i, "prepare_partitions") as partition, mock.patch.object(i, "run") as run, \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(i.main(), 0)
@@ -208,7 +208,7 @@ with backend.installation_lock(private=True) as inherited:
     def test_preflight_and_target_provider_choice_exit_4_and_set_provider(self):
         argv = ["locachy-install", "--disk=/dev/vdb", "--yes"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(i.os, "geteuid", return_value=0), \
-             mock.patch.object(i, "check_choices"), mock.patch.object(i, "check_targets"), \
+             mock.patch.object(i, "check_choices", return_value=[]), mock.patch.object(i, "check_targets"), \
              mock.patch.object(i, "preflight_keys", return_value=4), \
              mock.patch.object(i, "prepare_partitions") as partition, mock.patch.object(i, "run") as run, \
              contextlib.redirect_stdout(io.StringIO()) as out:
@@ -377,7 +377,7 @@ with backend.installation_lock(private=True) as inherited:
         t5 = make_target("rot-x230-internal")
         i.apply_customizations(type("A", (), dict(base, machine="x230-agan", screen_rotation="DP-3=180"))(), t5)
         rc5 = i.config_helper().read_conf_file(t5 / "etc/locachy/rc.conf")
-        self.assertEqual(rc5.get("boot_cmdline"), "video=DP-3:panel_orientation=upside_down")
+        self.assertEqual(rc5.get("boot_cmdline"), "video=LVDS-1:d video=DP-3:panel_orientation=upside_down")
         self.assertFalse((t5 / "etc/locachy/monitor-profiles.conf").exists())
 
         # 6. External display with matching live monitor-profiles.conf -> copies EDID profile to target.
@@ -439,7 +439,7 @@ with backend.installation_lock(private=True) as inherited:
     def test_complete_preflight_package_roots_include_modules_ime_and_selected_apps(self):
         self.make_catalog({"demo": 'package="demo-aur"\nextras="another-package"\ncommand="/usr/bin/demo"\n'}, fmt="2")
         args = self.args("--features=howdy", "--ime=zh", "--encrypt", "--containers=demo")
-        roots = i.selected_package_roots(args)
+        roots = self.selected_package_roots(args)
         for name in ("howdy-git", "python-dlib", "linux-enable-ir-emitter-git", "cryptsetup",
                      "demo-aur", "another-package", "librime", "rime-frost-git", "noto-fonts-cjk"):
             self.assertIn(name, roots)
@@ -588,6 +588,19 @@ with backend.installation_lock(private=True) as inherited:
             return json.dumps({"blockdevices": [node]})
         return self.output(command)
 
+    def check_targets(self, args):
+        return i.check_targets(args, i.parse_extra_volumes(args))
+
+    def selected_package_roots(self, args):
+        return i.selected_package_roots(args, i.parse_extra_volumes(args))
+
+    def record_test_volume(self, root, name):
+        st = i.storage()
+        data = st.load_config(root=root)
+        data["volumes"].append({"name": name, "topology": "single", "fs": "ext4", "role": "shared",
+                                "members": [{"part_uuid": "12345678-1234-1234-1234-123456789abc"}]})
+        st.save_config(data, root=root)
+
     def args(self, *argv):
         return i.make_parser().parse_args(list(argv))
 
@@ -648,7 +661,7 @@ with backend.installation_lock(private=True) as inherited:
 
     def test_targets_checked_before_anything_is_written(self):
         with mock.patch.object(i, "output", self.block_output):
-            i.check_targets(self.args("--disk", "/dev/sda"))
+            self.check_targets(self.args("--disk", "/dev/sda"))
             for argv, said in ((["--disk", "/dev/sdb"], "live medium"),
                                (["--disk", "/dev/sdc"], "at least 25 GiB"),
                                (["--disk", "/dev/sda1"], "not a whole disk"),
@@ -658,12 +671,12 @@ with backend.installation_lock(private=True) as inherited:
                                (["--format-esp", "/dev/sda1", "--format-root", "/dev/sda1"], "must be different"),
                                (["--format-esp", "/dev/sda", "--format-root", "/dev/sda3"], "not a partition")):
                 with self.assertRaisesRegex(ValueError, said, msg=argv):
-                    i.check_targets(self.args(*argv))
-            i.check_targets(self.args("--format-esp", "/dev/sda1", "--format-root", "/dev/sda3", "--format-swap", "/dev/sda2"))
+                    self.check_targets(self.args(*argv))
+            self.check_targets(self.args("--format-esp", "/dev/sda1", "--format-root", "/dev/sda3", "--format-swap", "/dev/sda2"))
             self.BLOCK["blockdevices"][0]["children"][2]["mountpoints"] = ["/mnt"]
             try:
-                with self.assertRaisesRegex(ValueError, r"/dev/sda3 is in use \(/mnt\)"):
-                    i.check_targets(self.args("--disk", "/dev/sda"))
+                with self.assertRaisesRegex(ValueError, r"/dev/sda3 is in use \(mounted at /mnt\)"):
+                    self.check_targets(self.args("--disk", "/dev/sda"))
             finally:
                 self.BLOCK["blockdevices"][0]["children"][2]["mountpoints"] = [None]
 
@@ -1200,7 +1213,8 @@ with backend.installation_lock(private=True) as inherited:
     def test_partitioning_luks2_and_customizations(self):
         calls = []
         part_target = self.root.parent / "part-target"
-        with mock.patch.object(i, "run", lambda cmd, **kw: calls.append((cmd, kw))):
+        with mock.patch.object(i, "run", lambda cmd, **kw: calls.append((cmd, kw))), \
+             mock.patch.object(i, "disk_size_bytes", return_value=64 << 30):
             args = type("Args", (), {
                 "disk": "/dev/nvme0n1", "swap_gib": 16, "encrypt": True,
                 "root": str(part_target), "esp": str(part_target / "efi"),
@@ -1388,14 +1402,14 @@ with backend.installation_lock(private=True) as inherited:
 
         with mock.patch.object(i, "output", self.multi_block_output):
             # Valid format + attach on distinct disks.
-            i.check_targets(self.args(
+            self.check_targets(self.args(
                 "--disk", "/dev/nvme0n1",
                 "--extra-volume", "name=archive,mode=attach,dev=/dev/nvme1n1p1,role=shared",
                 "--extra-volume", "name=projects,mode=attach,dev=/dev/nvme1n1p4,role=data",
                 "--extra-volume", "name=pool,mode=array,devs=/dev/nvme2n1+/dev/nvme3n1,raid=raid1,role=compute,compute_storage=1",
             ))
             # Valid raid10 with 4 distinct whole disks.
-            i.check_targets(self.args(
+            self.check_targets(self.args(
                 "--disk", "/dev/nvme0n1",
                 "--extra-volume", "name=pool10,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1+/dev/nvme3n1+/dev/nvme4n1,raid=raid10,role=compute",
             ))
@@ -1438,8 +1452,7 @@ with backend.installation_lock(private=True) as inherited:
             for argv, expected in bad_cases:
                 with self.assertRaisesRegex(ValueError, expected, msg=argv):
                     parsed = self.args(*argv)
-                    i.check_choices(parsed)
-                    i.check_targets(parsed)
+                    i.check_targets(parsed, i.check_choices(parsed))
 
             # Same-parent-disk array members rejected even when device paths differ (e.g. symlink / alias).
             def same_parent_output(command):
@@ -1450,7 +1463,7 @@ with backend.installation_lock(private=True) as inherited:
                 return self.multi_block_output(command)
             with mock.patch.object(i, "output", same_parent_output):
                 with self.assertRaisesRegex(ValueError, "shares a physical disk"):
-                    i.check_targets(self.args(
+                    self.check_targets(self.args(
                         "--disk", "/dev/nvme0n1",
                         "--extra-volume", "name=pool,mode=array,devs=/dev/nvme1n1+/dev/disk-alias,raid=raid1,role=compute",
                     ))
@@ -1468,23 +1481,23 @@ with backend.installation_lock(private=True) as inherited:
 
     def test_extra_volumes_packages_install_and_resume_idempotency(self):
         # selected_package_roots adds btrfs-progs for btrfs/array and cryptsetup for luks extra volume.
-        roots_btrfs = i.selected_package_roots(self.args(
+        roots_btrfs = self.selected_package_roots(self.args(
             "--extra-volume", "name=pool,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1,raid=raid1,role=compute,encrypt=luks",
         ))
         self.assertIn("btrfs-progs", roots_btrfs)
         self.assertIn("cryptsetup", roots_btrfs)
 
-        roots_ext4 = i.selected_package_roots(self.args(
+        roots_ext4 = self.selected_package_roots(self.args(
             "--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared,encrypt=none",
         ))
         self.assertNotIn("btrfs-progs", roots_ext4)
 
-        # Full install() path: invokes locachy-storage create --root ... --no-mount ..., writes
+        # Full install() path: calls storage with no_mount, writes
         # compute_storage to rc.conf, records extra_volumes in install.json, and skips on --resume.
         run_dir = Path(self.tmp.name) / "run-esp"
         run_dir.mkdir(parents=True)
         pass_file = Path(self.tmp.name) / "luks.pass"
-        pass_file.write_text("DiskPass123")
+        pass_file.write_text("DiskPass123\n")
         pw_file = Path(self.tmp.name) / "user.pass"
         pw_file.write_text("UserPass123")
 
@@ -1504,14 +1517,19 @@ with backend.installation_lock(private=True) as inherited:
                 for child in Path(cmd[1]).iterdir():
                     shutil.rmtree(child) if child.is_dir() else child.unlink()
                 return subprocess.CompletedProcess(cmd, 0)
-            if "locachy-storage" in str(cmd):
-                # Record created volume into target volumes.json as real locachy-storage does.
-                name = cmd[cmd.index("--name") + 1]
-                vf = self.root / "etc/locachy/volumes.json"
-                data = json.loads(vf.read_text()) if vf.is_file() else {"schema": 1, "volumes": []}
-                data["volumes"].append({"name": name})
-                vf.write_text(json.dumps(data))
             return subprocess.CompletedProcess(cmd, 0)
+
+        storage_calls = []
+
+        def fake_create(**kwargs):
+            storage_calls.append(kwargs)
+            self.assertEqual(kwargs["root"], self.root)
+            if kwargs["mode"] != "attach":
+                self.assertTrue(i.extra_volume_pending(self.root, kwargs["name"]).is_file())
+                key = Path(kwargs["passphrase_file"])
+                self.assertEqual(key.read_bytes(), b"DiskPass123")
+                self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            self.record_test_volume(self.root, kwargs["name"])
 
         class FakePopen:
             def __init__(self, cmd, **kw):
@@ -1526,6 +1544,7 @@ with backend.installation_lock(private=True) as inherited:
             "--extra-volume", "name=archive,mode=attach,dev=/dev/nvme1n1p1,role=data",
             "--extra-volume", "name=pool,mode=array,devs=/dev/nvme2n1+/dev/nvme3n1,raid=raid1,role=compute,encrypt=auto,compute_storage=1",
         )
+        volumes = i.parse_extra_volumes(args)
         esp_dirs = iter([run_dir / "esp-1", run_dir / "esp-2"])
 
         def fresh_dir(**kw):
@@ -1537,7 +1556,9 @@ with backend.installation_lock(private=True) as inherited:
             return self.esp_fs if Path(path).parent == run_dir else self.root_fs
 
         def install_once():
-            with mock.patch.object(i, "run", fake_run), \
+            with mock.patch.object(i.storage(), "create_volume", fake_create), \
+                 mock.patch.object(i, "parse_extra_volumes", side_effect=AssertionError("volume request was reparsed")), \
+                 mock.patch.object(i, "run", fake_run), \
                  mock.patch.object(i.subprocess, "Popen", FakePopen), \
                  mock.patch.object(i.tempfile, "mkdtemp", fresh_dir), \
                  mock.patch.object(i, "filesystem", fake_fs), \
@@ -1545,22 +1566,18 @@ with backend.installation_lock(private=True) as inherited:
                  mock.patch.object(i, "update_source", lambda a: ("off", "main", "")), \
                  mock.patch.object(i, "apps_source", lambda a: ("off", "main")), \
                  contextlib.redirect_stdout(io.StringIO()):
-                i.install(args, self.root, self.esp, self.root_fs, self.esp_fs, "x86-64-v3")
+                i.install(args, self.root, self.esp, self.root_fs, self.esp_fs, "x86-64-v3", volumes)
 
         install_once()
 
-        storage_calls = [c for c in calls if any("locachy-storage" in str(x) for x in c)]
-        self.assertEqual(len(storage_calls), 2)
-        self.assertEqual(storage_calls[0][2:], [
-            str(SOURCE / "link/locachy-storage"), "create", "--root", str(self.root), "--no-mount",
-            "--name", "archive", "--mode", "attach", "--role", "data", "--dev", "/dev/nvme1n1p1", "--encrypt", "none",
+        self.assertEqual([(c["name"], c["mode"], c["devs"], c["encrypt"], c["no_mount"])
+                          for c in storage_calls], [
+            ("archive", "attach", ["/dev/nvme1n1p1"], "none", True),
+            ("pool", "array", ["/dev/nvme2n1", "/dev/nvme3n1"], "luks", True),
         ])
-        self.assertEqual(storage_calls[1][2:], [
-            str(SOURCE / "link/locachy-storage"), "create", "--root", str(self.root), "--no-mount",
-            "--name", "pool", "--mode", "array", "--role", "compute",
-            "--devs", "/dev/nvme2n1,/dev/nvme3n1", "--raid", "raid1", "--encrypt", "luks",
-            "--passphrase-file", str(pass_file),
-        ])
+        self.assertEqual(storage_calls[0]["passphrase_file"], "")
+        self.assertEqual(storage_calls[1]["raid"], "raid1")
+        self.assertFalse(Path(storage_calls[1]["passphrase_file"]).exists())
         # rc.conf and packages manifest updated.
         rc_text = (self.root / "etc/locachy/rc.conf").read_text()
         self.assertIn('compute_storage="pool"', rc_text)
@@ -1576,12 +1593,12 @@ with backend.installation_lock(private=True) as inherited:
         stages_data = json.loads((self.root / ".locachy-installer/stages.json").read_text())
         self.assertTrue(stages_data["stages"]["extra-volumes"]["success"])
 
-        # Simulate --resume: the extra-volumes stage MUST NOT re-invoke locachy-storage.
-        calls.clear()
+        # Simulate --resume: the extra-volumes stage must not write the disks again.
+        storage_calls.clear()
         (self.root / "etc/passwd").write_text("user:x:1000:1000::/home/user:/bin/bash\n")
         args.resume = True
         install_once()
-        self.assertEqual([c for c in calls if any("locachy-storage" in str(x) for x in c)], [])
+        self.assertEqual(storage_calls, [])
 
         # Repeatable --extra-volume entries retain their order and values.
         safe = i.installation_argv(args, phase="target", root=self.root, esp=self.esp)
@@ -1601,22 +1618,22 @@ with backend.installation_lock(private=True) as inherited:
         rc_text = (SOURCE / "rc.conf").read_text(encoding="utf-8")
         self.assertEqual(int(re.search(r'^winmaint_size_gib="(\d+)"$', rc_text, re.M).group(1)), i.WINMAINT_DEFAULT_GIB)
 
-        roots = i.selected_package_roots(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme0n1"))
+        roots = self.selected_package_roots(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme0n1"))
         self.assertIn("dosfstools", roots)
         self.assertIn("mtools", roots)
         self.assertNotIn("qemu-desktop", roots)
 
         with mock.patch.object(i, "output", self.multi_block_output):
-            i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme0n1", "--winmaint-gib", "64"))
-            i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme2n1", "--winmaint-gib", "128"))
-            i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "64"))
+            self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme0n1", "--winmaint-gib", "64"))
+            self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme2n1", "--winmaint-gib", "128"))
+            self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "64"))
             # mode=format + --winmaint-disk on the same secondary disk is allowed (even when old
             # partitions occupy most of the disk, since mode=format wipes and reserves the tail).
-            i.check_targets(self.args(
+            self.check_targets(self.args(
                 "--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "48",
                 "--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared",
             ))
-            i.check_targets(self.args(
+            self.check_targets(self.args(
                 "--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "900",
                 "--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1,fs=btrfs,role=shared",
             ))
@@ -1628,14 +1645,13 @@ with backend.installation_lock(private=True) as inherited:
                 (["--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme0n1", "--winmaint-gib", "500"], "at least"),
                 (["--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "350"], "unallocated"),
                 (["--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "999",
-                  "--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared"], "at least"),
+                  "--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared"], "less than 1 GiB"),
                 (["--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme2n1", "--winmaint-gib", "64",
                   "--extra-volume", "name=pool,mode=array,devs=/dev/nvme2n1+/dev/nvme3n1,raid=raid1,role=compute"], "cannot share a disk"),
             ):
                 with self.assertRaisesRegex(ValueError, said, msg=argv):
                     parsed = self.args(*argv)
-                    i.check_choices(parsed)
-                    i.check_targets(parsed)
+                    i.check_targets(parsed, i.check_choices(parsed))
 
         sfdisk_calls = []
         part_target = self.root.parent / "wm-target"
@@ -1693,6 +1709,7 @@ with backend.installation_lock(private=True) as inherited:
             "--password-file", str(pw_file),
             "--winmaint-disk", "/dev/nvme0n1", "--winmaint-gib", "96",
         )
+        volumes = i.parse_extra_volumes(args)
         def run_install():
             with mock.patch.object(i, "run", fake_run), \
                  mock.patch.object(i.subprocess, "Popen", FakePopen), \
@@ -1703,7 +1720,7 @@ with backend.installation_lock(private=True) as inherited:
                  mock.patch.object(i, "update_source", lambda a: ("off", "main", "")), \
                  mock.patch.object(i, "apps_source", lambda a: ("off", "main")), \
                  contextlib.redirect_stdout(io.StringIO()):
-                i.install(args, self.root, self.esp, self.root_fs, self.esp_fs, "x86-64-v3")
+                i.install(args, self.root, self.esp, self.root_fs, self.esp_fs, "x86-64-v3", volumes)
 
         run_install()
         wm_calls = [c for c in calls if any("locachy-winmaint" in str(x) for x in c)]
@@ -1741,18 +1758,16 @@ with backend.installation_lock(private=True) as inherited:
             if cmd[0] == "umount" and Path(cmd[1]).is_dir():
                 for child in Path(cmd[1]).iterdir():
                     shutil.rmtree(child) if child.is_dir() else child.unlink()
-            if "locachy-storage" in str(cmd):
-                name = cmd[cmd.index("--name") + 1]
-                vf = shared_root / "etc/locachy/volumes.json"
-                data = json.loads(vf.read_text()) if vf.is_file() else {"schema": 1, "volumes": []}
-                data["volumes"].append({"name": name})
-                vf.write_text(json.dumps(data))
             if "locachy-winmaint" in str(cmd):
                 sf = shared_root / "var/lib/locachy/winmaint/state.json"
                 sf.parent.mkdir(parents=True, exist_ok=True)
                 sf.write_text(json.dumps({"schema": 1, "disk": "/dev/nvme1n1",
                                           "partitions": {"c": {"sectors": 48 * 2097152}}}) + "\n")
             return subprocess.CompletedProcess(cmd, 0)
+
+        def shared_create(**kwargs):
+            shared_calls.append(["storage-create", kwargs])
+            self.record_test_volume(shared_root, kwargs["name"])
 
         shared_esp_dir = run_dir / "esp-shared"
         def shared_fresh_dir(**kw):
@@ -1766,8 +1781,9 @@ with backend.installation_lock(private=True) as inherited:
             "--extra-volume", "name=other,mode=format,dev=/dev/nvme2n1,fs=btrfs,role=data,encrypt=none",
             "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "48",
         )
-        expected_tail_mib = str(48 * 1024 + i.WINMAINT_OVERHEAD_MIB)
-        with mock.patch.object(i, "run", shared_fake_run), \
+        expected_tail_mib = 48 * 1024 + i.WINMAINT_OVERHEAD_MIB
+        with mock.patch.object(i.storage(), "create_volume", shared_create), \
+             mock.patch.object(i, "run", shared_fake_run), \
              mock.patch.object(i.subprocess, "Popen", FakePopen), \
              mock.patch.object(i.tempfile, "mkdtemp", shared_fresh_dir), \
              mock.patch.object(i, "filesystem", fake_fs), \
@@ -1776,9 +1792,10 @@ with backend.installation_lock(private=True) as inherited:
              mock.patch.object(i, "update_source", lambda a: ("off", "main", "")), \
              mock.patch.object(i, "apps_source", lambda a: ("off", "main")), \
              contextlib.redirect_stdout(io.StringIO()):
-            i.install(shared_args, shared_root, shared_esp, self.root_fs, self.esp_fs, "x86-64-v3")
+            i.install(shared_args, shared_root, shared_esp, self.root_fs, self.esp_fs, "x86-64-v3",
+                      i.parse_extra_volumes(shared_args))
 
-        st_indices = [idx for idx, c in enumerate(shared_calls) if any("locachy-storage" in str(x) for x in c)]
+        st_indices = [idx for idx, c in enumerate(shared_calls) if c[0] == "storage-create"]
         wm_indices = [idx for idx, c in enumerate(shared_calls) if any("locachy-winmaint" in str(x) for x in c)]
         efi_indices = [idx for idx, c in enumerate(shared_calls) if any("locachy-efi" in str(x) for x in c)]
         self.assertEqual(len(st_indices), 2)
@@ -1787,15 +1804,10 @@ with backend.installation_lock(private=True) as inherited:
         # extra-volumes runs before winmaint, and winmaint runs after the boot image is written and registered.
         self.assertLess(max(st_indices), wm_indices[0])
         self.assertLess(efi_indices[0], wm_indices[0])
-        data_cmd = shared_calls[st_indices[0]]
-        other_cmd = shared_calls[st_indices[1]]
-        self.assertEqual(data_cmd[2:], [
-            str(SOURCE / "link/locachy-storage"), "create", "--root", str(shared_root), "--no-mount",
-            "--name", "data", "--mode", "format", "--role", "shared",
-            "--dev", "/dev/nvme1n1", "--fs", "ext4", "--encrypt", "none",
-            "--reserve-tail-mib", expected_tail_mib,
-        ])
-        self.assertNotIn("--reserve-tail-mib", other_cmd)
+        data_volume, other_volume = (shared_calls[index][1] for index in st_indices)
+        self.assertEqual(data_volume["devs"], ["/dev/nvme1n1"])
+        self.assertEqual(data_volume["reserve_tail_mib"], expected_tail_mib)
+        self.assertEqual(other_volume["reserve_tail_mib"], 0)
         self.assertEqual(shared_calls[wm_indices[0]][2:], [
             str(SOURCE / "link/locachy-winmaint"), "create",
             "--root", str(shared_root), "--disk", "/dev/nvme1n1", "--size-gib", "48",
@@ -1908,20 +1920,20 @@ with backend.installation_lock(private=True) as inherited:
     def test_winmaint_tail_is_measured_as_locachy_winmaint_create_measures_it(self):
         with mock.patch.object(i, "output", self.gap_output):
             with self.assertRaisesRegex(ValueError, "unallocated at the end of the disk"):
-                i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "40"))
-            i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme2n1", "--winmaint-gib", "48"))
+                self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "40"))
+            self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme2n1", "--winmaint-gib", "48"))
             with self.assertRaisesRegex(ValueError, "unallocated at the end of the disk"):
-                i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme3n1", "--winmaint-gib", "48"))
+                self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme3n1", "--winmaint-gib", "48"))
             with self.assertRaisesRegex(ValueError, "MBR"):
-                i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme5n1", "--winmaint-gib", "48"))
+                self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme5n1", "--winmaint-gib", "48"))
             with self.assertRaisesRegex(ValueError, "512-byte sectors"):
-                i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme4n1", "--winmaint-gib", "48"))
+                self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme4n1", "--winmaint-gib", "48"))
             with self.assertRaisesRegex(ValueError, "ext4 filesystem"):
-                i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme7n1", "--winmaint-gib", "48"))
-            i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme6n1", "--winmaint-gib", "48"))
+                self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme7n1", "--winmaint-gib", "48"))
+            self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme6n1", "--winmaint-gib", "48"))
             # Installed as its own disk, with no partition table, 4Kn disks are refused the same way.
             with self.assertRaisesRegex(ValueError, "512-byte sectors"):
-                i.check_targets(self.args("--winmaint-disk", "/dev/nvme4n1", "--winmaint-gib", "48"))
+                self.check_targets(self.args("--winmaint-disk", "/dev/nvme4n1", "--winmaint-gib", "48"))
         with mock.patch.object(i, "output", self.gap_output), \
              mock.patch.object(i, "cpu_model", lambda level: "ivybridge"), \
              mock.patch.object(i, "tpm_status", lambda: {"tpm_version": 0}), \
@@ -1938,7 +1950,7 @@ with backend.installation_lock(private=True) as inherited:
     def test_resume_rechecks_changed_winmaint_inputs_and_keeps_a_recorded_one(self):
         def check(*argv):
             with mock.patch.object(i, "output", self.gap_output):
-                i.check_targets(self.args("--root", str(self.root), "--resume", *argv))
+                self.check_targets(self.args("--root", str(self.root), "--resume", *argv))
         stages = self.root / ".locachy-installer"
         stages.mkdir(parents=True, exist_ok=True)
         # The journal says the winmaint stage succeeded with other inputs: the new ones are checked anyway.
@@ -1964,30 +1976,30 @@ with backend.installation_lock(private=True) as inherited:
         mounted["blockdevices"][2]["children"][0]["mountpoints"] = [str(self.root)]
         with mock.patch.object(i, "output", lambda cmd: self.tree_output(mounted, cmd)), \
              mock.patch.object(i, "filesystem", lambda p: {"source": "/dev/nvme2n1p1", "target": str(p)}):
-            i.check_targets(self.args("--root", str(self.root), "--esp", str(self.esp), "--resume",
+            self.check_targets(self.args("--root", str(self.root), "--esp", str(self.esp), "--resume",
                                       "--winmaint-disk", "/dev/nvme2n1", "--winmaint-gib", "48"))
             with self.assertRaisesRegex(ValueError, "unallocated at the end of the disk"):
-                i.check_targets(self.args("--root", str(self.root), "--esp", str(self.esp), "--resume",
+                self.check_targets(self.args("--root", str(self.root), "--esp", str(self.esp), "--resume",
                                           "--winmaint-disk", "/dev/nvme2n1", "--winmaint-gib", "49"))
 
     def test_installing_over_maintenance_windows_is_refused_before_any_write(self):
         with mock.patch.object(i, "output", self.gap_output):
             with self.assertRaisesRegex(ValueError, "holds Maintenance Windows partitions; installing here would erase them"):
-                i.check_targets(self.args("--disk", "/dev/nvme8n1"))
+                self.check_targets(self.args("--disk", "/dev/nvme8n1"))
             with self.assertRaisesRegex(ValueError, "nvme8n1p2: a Maintenance Windows partition"):
-                i.check_targets(self.args("--format-esp", "/dev/nvme8n1p2", "--format-root", "/dev/nvme8n1p1"))
+                self.check_targets(self.args("--format-esp", "/dev/nvme8n1p2", "--format-root", "/dev/nvme8n1p1"))
             with self.assertRaisesRegex(ValueError, "nvme8n1p4: a Maintenance Windows partition"):
-                i.check_targets(self.args("--format-esp", "/dev/nvme8n1p1", "--format-root", "/dev/nvme8n1p4"))
+                self.check_targets(self.args("--format-esp", "/dev/nvme8n1p1", "--format-root", "/dev/nvme8n1p4"))
             with self.assertRaisesRegex(ValueError, "holds Maintenance Windows partitions; locachy-storage never formats it"):
-                i.check_targets(self.args("--disk", "/dev/nvme0n1",
+                self.check_targets(self.args("--disk", "/dev/nvme0n1",
                                           "--extra-volume", "name=d,mode=format,dev=/dev/nvme8n1,fs=ext4,role=shared"))
             with self.assertRaisesRegex(ValueError, "is a Maintenance Windows partition"):
-                i.check_targets(self.args("--disk", "/dev/nvme0n1",
+                self.check_targets(self.args("--disk", "/dev/nvme0n1",
                                           "--extra-volume", "name=w,mode=attach,dev=/dev/nvme8n1p4,role=data"))
             with self.assertRaisesRegex(ValueError, "already holds Maintenance Windows partitions"):
-                i.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme8n1", "--winmaint-gib", "48"))
+                self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme8n1", "--winmaint-gib", "48"))
             with self.assertRaisesRegex(ValueError, "not a whole disk"):
-                i.check_targets(self.args("--disk", "/dev/nvme8n1p1"))
+                self.check_targets(self.args("--disk", "/dev/nvme8n1p1"))
 
     def test_failed_winmaint_leaves_a_bootable_target_and_resume_rechecks_after_extra_volumes(self):
         # A failure in Maintenance Windows happens after the boot image is published to the ESP.
@@ -2047,7 +2059,7 @@ with backend.installation_lock(private=True) as inherited:
                  mock.patch.object(i, "update_source", lambda a: ("off", "main", "")), \
                  mock.patch.object(i, "apps_source", lambda a: ("off", "main")), \
                  contextlib.redirect_stdout(io.StringIO()):
-                i.install(args, self.root, self.esp, self.root_fs, self.esp_fs, "x86-64-v3")
+                i.install(args, self.root, self.esp, self.root_fs, self.esp_fs, "x86-64-v3", [])
 
         with self.assertRaises(subprocess.CalledProcessError):
             run_once()
@@ -2084,12 +2096,11 @@ with backend.installation_lock(private=True) as inherited:
         (r2 / ".locachy-installer").mkdir(parents=True)
         (r2 / ".locachy-installer/stages.json").write_text(json.dumps({"schema": 1, "stages": {
             "extra-volumes": {"success": True}}}))
-        volume_file = r2 / "etc/locachy/volumes.json"
-        volume_file.parent.mkdir(parents=True)
-        volume_file.write_text(json.dumps({"schema": 1, "volumes": [{"name": "data"}]}))
+        (r2 / "etc/locachy").mkdir(parents=True)
+        self.record_test_volume(r2, "data")
         with mock.patch.object(i, "output", self.gap_output):
             with self.assertRaisesRegex(ValueError, "unallocated at the end of the disk"):
-                i.check_targets(self.args(
+                self.check_targets(self.args(
                     "--root", str(r2), "--resume",
                     "--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared",
                     "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "48",
@@ -2097,20 +2108,36 @@ with backend.installation_lock(private=True) as inherited:
 
     def test_unrecorded_extra_volume_failure_is_not_reformatted_on_resume(self):
         args = self.args("--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1")
-        with mock.patch.object(i, "run", side_effect=subprocess.CalledProcessError(1, "storage")) as run, \
+        volumes = i.parse_extra_volumes(args)
+        with mock.patch.object(i.storage(), "create_volume", side_effect=i.storage().StorageError("formatting failed")) as create, \
              contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(subprocess.CalledProcessError):
-                i.apply_extra_volumes(args, self.root)
+            with self.assertRaisesRegex(i.storage().StorageError, "formatting failed"):
+                i.apply_extra_volumes(args, self.root, volumes)
             with self.assertRaisesRegex(ValueError, "will not format them again"):
-                i.apply_extra_volumes(args, self.root)
-        run.assert_called_once()
+                i.apply_extra_volumes(args, self.root, volumes)
+        create.assert_called_once()
         self.assertTrue(i.extra_volume_pending(self.root, "data").is_file())
+
+    def test_completed_extra_volume_without_a_valid_record_is_not_reformatted(self):
+        args = self.args("--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1")
+        volumes = i.parse_extra_volumes(args)
+        stages = i.INSTALL_STATE.Stages(self.root / ".locachy-installer")
+        stages.complete("extra-volumes", "previous")
+        with mock.patch.object(i.storage(), "create_volume") as create:
+            with self.assertRaisesRegex(ValueError, "will not format them again"):
+                i.apply_extra_volumes(args, self.root, volumes)
+            manifest = self.root / "etc/locachy/volumes.json"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text('{"schema": 1, "volumes": [{"name": "data"}]}')
+            with self.assertRaisesRegex(ValueError, "Cannot read extra storage records"):
+                i.apply_extra_volumes(args, self.root, volumes)
+        create.assert_not_called()
 
     def test_system_disk_floor_includes_the_partition_slack(self):
         with mock.patch.object(i, "output", self.gap_output):
             with self.assertRaisesRegex(ValueError, "at least 25 GiB"):
-                i.check_targets(self.args("--disk", "/dev/nvme9n1"))
-            i.check_targets(self.args("--disk", "/dev/nvme10n1"))
+                self.check_targets(self.args("--disk", "/dev/nvme9n1"))
+            self.check_targets(self.args("--disk", "/dev/nvme10n1"))
         # The floor is what partitioning needs: 1 MiB before the first partition, 2 MiB kept at the end.
         self.assertEqual(i.DISK_SLACK_BYTES + i.ESP_BYTES + (8 << 30) + i.MIN_ROOT_BYTES, self.FLOOR)
         # With Maintenance Windows on the system disk, check_targets and prepare_partitions share the exact floor.
@@ -2120,8 +2147,8 @@ with backend.installation_lock(private=True) as inherited:
         tree["blockdevices"][10]["size"] = wm_floor
         with mock.patch.object(i, "output", lambda cmd: self.tree_output(tree, cmd)):
             with self.assertRaisesRegex(ValueError, "with Maintenance Windows"):
-                i.check_targets(self.args("--disk", "/dev/nvme9n1", "--winmaint-disk", "/dev/nvme9n1", "--winmaint-gib", "48"))
-            i.check_targets(self.args("--disk", "/dev/nvme10n1", "--winmaint-disk", "/dev/nvme10n1", "--winmaint-gib", "48"))
+                self.check_targets(self.args("--disk", "/dev/nvme9n1", "--winmaint-disk", "/dev/nvme9n1", "--winmaint-gib", "48"))
+            self.check_targets(self.args("--disk", "/dev/nvme10n1", "--winmaint-disk", "/dev/nvme10n1", "--winmaint-gib", "48"))
         part_target = self.root.parent / "floor-target"
         with mock.patch.object(i, "run", lambda cmd, **kw: None), \
              mock.patch.object(i, "disk_size_bytes", lambda d: wm_floor):
@@ -2158,7 +2185,7 @@ with backend.installation_lock(private=True) as inherited:
                 return real_write(*pargs, **kw)
             with mock.patch.object(sys, "argv", ["locachy-install"] + argv), \
                  mock.patch.object(i.os, "geteuid", lambda: 0), \
-                 mock.patch.object(i, "check_targets", lambda a: None), \
+                 mock.patch.object(i, "check_targets", lambda a, volumes: None), \
                  mock.patch.object(i, "prepare_partitions", fake_prepare), \
                  mock.patch.object(i, "write_resume_record", fake_record), \
                  mock.patch.object(i, "validate", lambda r, e, install_id=None: (self.root, self.esp, self.root_fs, self.esp_fs)), \

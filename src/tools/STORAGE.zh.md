@@ -102,7 +102,7 @@ locachy-storage remove pool [--wipe] [--delete-key]
 
 `set-compute-storage NAME|none` 用来在写入计算存储之前选择默认位置。`NAME` 是卷名，`none` 表示使用系统盘。这个命令不会搬动数据；如果当前存储已有内容，或者有计算容器或虚拟机在运行，就会拒绝更改。详见[计算存储](COMPUTE.zh.md#计算存储)。
 
-`create` 支持 `--root 目标根 --no-mount`，供安装器在离线目标根下完成分区、格式化或附加，并将配置与密钥写入 `目标根/etc/locachy/volumes.json` 与 `目标根/etc/locachy/keys/*.key`。`locachy_storage.parse_install_spec()` 用于解析安装器的 `--volume` 规格字符串（`name=...,mode=format|attach|array,...`）。
+`create` 支持 `--root 目标根 --no-mount`，供安装器在离线目标根下完成分区、格式化或附加，并将配置与密钥写入 `目标根/etc/locachy/volumes.json` 与 `目标根/etc/locachy/keys/*.key`。`locachy_storage.parse_volume_spec()` 用于解析安装器的 `--volume` 规格字符串（`name=...,mode=format|attach|array,...`）。
 
 ## 为维护用 Windows 预留的末尾空间
 

@@ -445,7 +445,7 @@ static void run(const char *what)
     out_pane.top = 0;
     memset(&app, 0, sizeof app);
     app.focus = UI_FOCUS_LIST;
-    notice[0] = '\0';
+    installer_notice.text[0] = '\0';
     unsetenv("LOCACHY_LANG");
     setenv("LOCACHY_INSTALLER_INPUT_HASH", "fixture", 1); /* this binary already matches the refreshed one */
     for (int i = 0; i < ROWS; i++) {
@@ -682,7 +682,9 @@ static void test_multi_disk_storage_and_winmaint(void)
      * Volume role -> Right ("data", hiding Compute storage toggle), Save. */
     k('\n');
     k(K_RIGHT);                                         /* action: Leave untouched -> Attach existing partition */
-    k(K_DOWN); k('\n'); k('\n');                        /* Partition -> pick part 0 (/dev/nvme1n1p1) */
+    k(K_DOWN); k(KEY('q' & 0x1F, KEYS_CTRL)); k('n');      /* Keep focus on Partition. */
+    k('\n'); type("nvme1n1p1"); k(K_CLOSE); k('n'); k(SNAP); /* Keep the picker's filter. */
+    k('\n');                                              /* Pick /dev/nvme1n1p1. */
     k(K_DOWN); k('\n'); k(KEY('a' & 0x1F, KEYS_CTRL)); type("archive"); k('\n'); /* Volume name */
     k(K_DOWN); k(K_RIGHT);                              /* Volume role: shared -> data */
     k(K_DOWN); k('\n');                                 /* Save */
@@ -710,6 +712,7 @@ static void test_multi_disk_storage_and_winmaint(void)
     assert(snapped("[S990-A]") && snapped("[WD-1]") && snapped("[WD-2]"));
     assert(snapped("( ) /dev/nvme0n1"));
     assert(snapped("Additional disks & arrays"));
+    assert(snapped("Filter: nvme1n1p1_"));
     assert(snapped("attach /dev/nvme1n1p1 (ntfs) as archive [data]"));
     assert(snapped("format (ext4, auto) as data [shared] *compute"));
     assert(snapped("attached (keep data, volume archive): /dev/nvme1n1p1"));
@@ -844,14 +847,14 @@ static void test_multi_disk_storage_and_winmaint(void)
 
         /* The system disk's least size has the 1 MiB before the first partition and the 2 MiB kept at the end. */
         long long least = (3LL << 20) + esp_bytes + (long long)c.swap_gib * (1LL << 30) + min_root_bytes;
-        assert(disk_needs() == least);
+        assert(winmaint_capacity(c.disk, s).need == least);
         long long size = s->size;
         s->size = least - 1;
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "is too small"));
         s->size = least;
         assert(!problem(S_DISK, why, sizeof why));
         base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/nvme0n1");
-        assert(disk_needs() == least + (48LL << 30) + (256LL << 20));
+        assert(winmaint_capacity(c.disk, s).need == least + (48LL << 30) + (256LL << 20));
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "is too small"));
         s->size = size;
         assert(!problem(S_DISK, why, sizeof why));
@@ -901,11 +904,11 @@ static void test_multi_disk_storage_and_winmaint(void)
         }
     }
     assert(saw_sum_tail && saw_sum_erased);
-    extra_clear_disk("/dev/nvme1n1");
+    extra_remove(find_text(c.extra, sizeof c.extra[0], c.nextra, "/dev/nvme1n1"));
     c.winmaint_disk[0] = '\0';
 
     act(R_DISK + 2, '\n'); /* switch primary to /dev/nvme2n1 -> clears its array membership */
-    assert(FIND(c.extra, c.nextra, "/dev/nvme2n1") < 0);
+    assert(find_text(c.extra, sizeof c.extra[0], c.nextra, "/dev/nvme2n1") < 0);
     assert(problem(S_DISK, why, sizeof why) && strstr(why, "at least 2 disks"));
     memset(&c, 0, sizeof c);
     set_defaults();

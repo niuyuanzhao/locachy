@@ -611,9 +611,7 @@ static void write_history_for_pack(const char *pack_id, int ndays, int on_ac_h,
     for (int i = 0; i < ndays; i++) {
         snap.days[snap.day_count++] = (struct bat_daily_summary){
             .day_utc_sec = today - (int64_t)(ndays - 1 - i) * BAT_CTRL_DAY_SEC,
-            .time_on_ac_sec = (int64_t)on_ac_h * 3600,
-            .time_full_on_ac_sec = (int64_t)full_h * 3600,
-            .hold_time_on_ac_sec = 0,
+            .duration_sec = { [HIST_FIELD_ON_AC] = (int64_t)on_ac_h * 3600, [HIST_FIELD_FULL] = (int64_t)full_h * 3600, [HIST_FIELD_HOLD] = 0 },
         };
     }
     for (int i = 0; i < 10; i++) {
@@ -785,6 +783,15 @@ static bool test_model_gate_fixtures(void)
     CHECK(!sha512_matches_hex(fm.tfl, fm.tfl_len, wrong_format));
     wrong_format[sizeof wrong_format - 2] = ':';
     CHECK(!sha512_matches_hex(fm.tfl, fm.tfl_len, wrong_format));
+
+    /* An invalid pin takes precedence over a missing one, even with a model cached. */
+    case_unlink("hist/model/" BAT_MODEL_TFLITE_NAME);
+    case_put_bin("hist/model/" BAT_MODEL_PREPROC_NAME, fm.pb, fm.pb_len - 1);
+    CHECK(model_gate_check(0) == MODEL_GATE_INVALID);
+    CHECK(adaptive_model == NULL && loaded_model_pins == NULL);
+    case_put_bin("hist/model/" BAT_MODEL_TFLITE_NAME, fm.tfl, fm.tfl_len);
+    case_put_bin("hist/model/" BAT_MODEL_PREPROC_NAME, fm.pb, fm.pb_len);
+    CHECK(model_gate_check(0) == MODEL_GATE_READY);
 
     /* 2c. Remove preprocessor only -> model-missing, cached model unloaded. */
     case_unlink("hist/model/" BAT_MODEL_PREPROC_NAME);

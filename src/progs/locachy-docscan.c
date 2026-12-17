@@ -177,72 +177,32 @@ static const char *file_extension(const char *path)
 
 /* ---- XML / HTML tag stripper + entity decoder + whitespace collapser ---- */
 
-enum xml_state {
-    XS_TEXT = 0,
-    XS_LT,          /* saw '<' */
-    XS_TAG,         /* inside <...> */
-    XS_TAG_QUOTE,    /* inside a quoted attribute */
-    XS_CDATA,       /* inside <![CDATA[ ... ]]> */
-    XS_ENTITY,      /* inside &...; */
-};
-
 struct xml_stripper {
     struct outbuf *out;
-    enum xml_state state;
-    int html_mode;          /* skip <script>/<style> bodies in EPUB HTML/XHTML */
-    const char *skip_tag;   /* HTML element whose body is suppressed */
-    int need_space;         /* pending collapsed whitespace */
-    int emitted_any;        /* whether any non-whitespace has been emitted */
-    char tag_name[32];
-    size_t tag_len;
-    int tag_closing;
-    int tag_self_closing;
-    int tag_name_done;
-    unsigned char quote;
-    size_t cdata_end, cdata_after;
-    char ent_buf[32];
-    size_t ent_len;
+    int html_mode;
+    int need_space, emitted_any;
 };
-
-static int xml_emit_utf8_bytes(struct xml_stripper *x, const unsigned char *p, size_t n)
-{
-    if (x->out->full || x->out->pipe_closed) return x->out->pipe_closed ? -1 : 0;
-    if ((n == 1 && p[0] && strchr(" \t\n\r\f\v", p[0])) ||
-        (n == 2 && p[0] == 0xC2u && p[1] == 0xA0u)) {
-        if (x->emitted_any) x->need_space = 1;
-        return 0;
-    }
-    if (x->need_space) {
-        static const unsigned char sp = ' ';
-        if (out_put_bytes(x->out, &sp, 1) < 0) return -1;
-        x->need_space = 0;
-        if (x->out->full) return 0;
-    }
-    x->emitted_any = 1;
-    return out_put_bytes(x->out, p, n);
-}
 
 static int xml_emit_rune(struct xml_stripper *x, uint32_t cp)
 {
-    char u[4];
-    if (cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
-    int n = base_utf8_encode(cp, u);
-    return xml_emit_utf8_bytes(x, (const unsigned char *)u, (size_t)n);
-}
-
-static int xml_flush_raw_entity(struct xml_stripper *x)
-{
-    if (!x->skip_tag) {
-        if (xml_emit_rune(x, '&') < 0) return -1;
-        for (size_t i = 0; i < x->ent_len; i++) {
-            if (xml_emit_rune(x, (unsigned char)x->ent_buf[i]) < 0) return -1;
-        }
+    if (x->out->full || x->out->pipe_closed) return x->out->pipe_closed ? -1 : 0;
+    if ((cp && cp < 0x80 && strchr(" \t\n\r\f\v", (int)cp)) || cp == 0xA0) {
+        x->need_space = x->emitted_any;
+        return 0;
     }
-    x->ent_len = 0;
-    return 0;
+    if (x->need_space) {
+        if (out_put_bytes(x->out, (const unsigned char *)" ", 1) < 0) return -1;
+        x->need_space = 0;
+        if (x->out->full) return 0;
+    }
+    char u[4];
+    if (!cp || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+    int n = base_utf8_encode(cp, u);
+    x->emitted_any = 1;
+    return out_put_bytes(x->out, (const unsigned char *)u, (size_t)n);
 }
 
-/* Feed one complete XML/XHTML member buffer (already bounded to MAX_MEMBER_BYTES). */
+/* Scan one complete XML/XHTML member (already bounded to MAX_MEMBER_BYTES). */
 static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, size_t n)
 {
     static const struct { const char *name; size_t len; uint32_t cp; } named_ents[] = {
@@ -254,188 +214,122 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
         "div", "li", "h", "h1", "h2", "h3", "h4", "h5", "h6",
         "blockquote", "pre", "section", "article", "header", "footer",
         "nav", "aside", "dt", "dd", "caption", "title", "hr",
-        "line-break", "table-row", "table-cell", "list-item",
-        NULL
+        "line-break", "table-row", "table-cell", "list-item", NULL,
     };
-    size_t i = (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) ? 3 : 0;
+    const unsigned char *p = buf, *end = buf + n;
+    const char *skip_tag = NULL;
+    if (n >= 3 && !memcmp(buf, "\xEF\xBB\xBF", 3)) p += 3;
 
-    while (i < n && !x->out->full && !x->out->pipe_closed) {
-        unsigned char c = buf[i];
-        switch (x->state) {
-        case XS_TEXT:
-        case XS_CDATA: {
-            size_t end = n;
-            if (x->state == XS_CDATA) {
-                if (i >= x->cdata_end) { i = x->cdata_after; x->state = XS_TEXT; break; }
-                end = x->cdata_end;
-            } else if (c == '<' || c == '&') {
-                x->state = c == '<' ? XS_LT : XS_ENTITY;
-                x->tag_len = x->ent_len = 0;
-                x->tag_closing = x->tag_self_closing = x->tag_name_done = 0;
-                i++;
-                break;
-            }
-            size_t len = x->skip_tag || !c ? 0 : c < 0x80u ? 1 : utf8_valid_seq(buf + i, end - i);
-            if (!x->skip_tag && xml_emit_utf8_bytes(x, len ? buf + i : utf8_replacement,
-                                                   len ? len : sizeof utf8_replacement) < 0) return -1;
-            i += len ? len : 1;
-            break;
-        }
-
-        case XS_ENTITY:
-            if (c == ';') {
-                if (!x->skip_tag) {
-                    uint32_t cp = 0;
-                    int ok = 0;
-                    if (x->ent_len > 0 && x->ent_buf[0] == '#') {
-                        size_t j = 1;
-                        unsigned base = 10u;
-                        if (j < x->ent_len && (x->ent_buf[j] == 'x' || x->ent_buf[j] == 'X')) { base = 16u; j++; }
-                        if (j < x->ent_len) {
-                            uint64_t v = 0;
-                            ok = 1;
-                            for (; j < x->ent_len; j++) {
-                                unsigned char ec = (unsigned char)x->ent_buf[j];
-                                unsigned d;
-                                if (ec >= '0' && ec <= '9') d = (unsigned)(ec - '0');
-                                else if (base == 16u && ec >= 'a' && ec <= 'f') d = (unsigned)(ec - 'a' + 10);
-                                else if (base == 16u && ec >= 'A' && ec <= 'F') d = (unsigned)(ec - 'A' + 10);
-                                else { ok = 0; break; }
-                                v = v * base + d;
-                                if (v > 0x10FFFFu) { ok = 0; break; }
-                            }
-                            if (ok) cp = (v == 0 || (v >= 0xD800u && v <= 0xDFFFu)) ? 0xFFFDu : (uint32_t)v;
-                        }
-                    } else {
-                        for (size_t j = 0; j < sizeof named_ents / sizeof named_ents[0]; j++) {
-                            if (x->ent_len == named_ents[j].len &&
-                                memcmp(x->ent_buf, named_ents[j].name, x->ent_len) == 0) {
-                                cp = named_ents[j].cp;
-                                ok = 1;
-                                break;
-                            }
-                        }
+    while (p < end && !x->out->full && !x->out->pipe_closed) {
+        if (*p == '&') {
+            const unsigned char *start = p++, *entity = p;
+            while (p < end && p - entity < 31 && *p != ';' && *p != '<' && *p != '&' && !isspace(*p)) p++;
+            int closed = p < end && *p == ';';
+            if (skip_tag) { p += closed; continue; }
+            uint32_t cp = UINT32_MAX;
+            if (closed) {
+                size_t len = (size_t)(p - entity);
+                if (len && *entity == '#') {
+                    const unsigned char *d = entity + 1;
+                    unsigned base = 10;
+                    if (d < p && (*d == 'x' || *d == 'X')) { base = 16; d++; }
+                    uint32_t v = 0;
+                    for (const unsigned char *digit = d; digit < p; digit++) {
+                        unsigned char c = *digit;
+                        unsigned val = c >= '0' && c <= '9' ? c - '0' :
+                                       base == 16 && c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+                                       base == 16 && c >= 'A' && c <= 'F' ? c - 'A' + 10 : 16;
+                        if (val >= base || (v = v * base + val) > 0x10FFFF) break;
+                        if (digit + 1 == p) cp = v;
                     }
-                    if (ok) {
-                        if (xml_emit_rune(x, cp) < 0) return -1;
-                    } else if (xml_flush_raw_entity(x) < 0 || xml_emit_rune(x, ';') < 0) {
-                        return -1;
-                    }
-                }
-                x->ent_len = 0;
-                x->state = XS_TEXT;
-                i++;
-            } else if (c == '<' || c == '&' || isspace(c) || x->ent_len >= sizeof(x->ent_buf) - 1) {
-                if (xml_flush_raw_entity(x) < 0) return -1;
-                x->state = XS_TEXT;
-                /* Reprocess current byte in XS_TEXT. */
-            } else {
-                x->ent_buf[x->ent_len++] = (char)c;
-                i++;
-            }
-            break;
-
-        case XS_LT:
-            if (c == '!' || c == '?') {
-                const char *opener = NULL, *terminator = NULL;
-                size_t skip = 1;
-                if (c == '?') terminator = "?>";
-                else if (n - i >= 3 && !memcmp(buf + i, "!--", 3)) {
-                    opener = "!--"; terminator = "-->";
-                } else if (n - i >= 8 && !memcmp(buf + i, "![CDATA[", 8)) {
-                    opener = "![CDATA["; terminator = "]]>";
-                }
-                if (!terminator) {
-                    size_t j = i + 1;
-                    if (j < n && buf[j] == '-') j++;
-                    else if (j < n && buf[j] == '[') {
-                        for (const char *prefix = "[CDATA["; *prefix && j < n && buf[j] == *prefix; prefix++) j++;
-                    }
-                    x->tag_name_done = 1;
-                    if (j == n) { i = n; break; }
-                    if (buf[j] == '>') { x->state = XS_TEXT; i = j + 1; }
-                    else { x->state = XS_TAG; i = j; }
-                    break;
-                }
-                if (opener) skip = strlen(opener);
-                const unsigned char *end = memmem(buf + i + skip, n - i - skip, terminator, strlen(terminator));
-                size_t stop = end ? (size_t)(end - buf) : n;
-                if (skip == 8) {
-                    i += skip;
-                    x->cdata_after = end ? stop + 3 : n;
-                    /* A truncated terminator's trailing brackets are pending, not text. */
-                    if (!end) for (int j = 0; j < 2 && stop > i && buf[stop - 1] == ']'; j++) stop--;
-                    x->cdata_end = stop;
-                    x->state = XS_CDATA;
                 } else {
-                    i = end ? stop + strlen(terminator) : n;
-                    x->state = XS_TEXT;
-                }
-                break;
-            } else if (c == '/' || isalpha(c) || c == '_' || c == ':') {
-                if (c == '/') x->tag_closing = 1;
-                else x->tag_name[x->tag_len++] = (char)c;
-                x->state = XS_TAG;
-            } else {
-                x->state = XS_TEXT;
-                if (c != '>') {
-                    /* Stray '<': emit it and reprocess c as text. */
-                    if (!x->skip_tag && xml_emit_rune(x, '<') < 0) return -1;
-                    break;
-                }
-            }
-            i++;
-            break;
-
-        case XS_TAG:
-            if (c == '>') {
-                x->tag_name[x->tag_len] = '\0';
-                const char *colon = strchr(x->tag_name, ':');
-                const char *local = colon ? colon + 1 : x->tag_name;
-                if (x->html_mode && !x->tag_closing && !x->tag_self_closing && !x->skip_tag) {
-                    static const char *const suppressed[] = { "script", "style" };
-                    for (size_t j = 0; j < sizeof suppressed / sizeof suppressed[0]; j++)
-                        if (!strcasecmp(local, suppressed[j])) { x->skip_tag = suppressed[j]; break; }
-                } else if (x->tag_closing && x->skip_tag && !strcasecmp(local, x->skip_tag)) {
-                    x->skip_tag = NULL;
-                }
-                /* Separate adjacent words on block/break tags without splitting inline spans. */
-                if (!x->skip_tag && x->emitted_any) {
-                    if (strcasecmp(x->tag_name, "text:s") == 0) {
-                        x->need_space = 1;
-                    } else {
-                        for (size_t j = 0; sep_tags[j]; j++) {
-                            if (strcasecmp(local, sep_tags[j]) == 0) { x->need_space = 1; break; }
+                    for (size_t i = 0; i < sizeof named_ents / sizeof named_ents[0]; i++)
+                        if (len == named_ents[i].len && !memcmp(entity, named_ents[i].name, len)) {
+                            cp = named_ents[i].cp;
+                            break;
                         }
-                    }
                 }
-                x->state = XS_TEXT;
-            } else if (c == '\'' || c == '"') {
-                x->tag_name_done = 1;
-                x->tag_self_closing = 0;
-                x->quote = c;
-                x->state = XS_TAG_QUOTE;
-            } else if (c == '/' || isspace(c)) {
-                if (x->tag_len > 0) x->tag_name_done = 1;
-                if (c == '/') x->tag_self_closing = 1;
-            } else {
-                x->tag_self_closing = 0;
-                if (!x->tag_name_done && x->tag_len < sizeof(x->tag_name) - 1)
-                    x->tag_name[x->tag_len++] = (char)c;
+                p++;
             }
-            i++;
-            break;
+            if (cp != UINT32_MAX) {
+                if (xml_emit_rune(x, cp) < 0) return -1;
+            } else {
+                /* Replay malformed entities byte for byte, including the delimiters. */
+                while (start < p) if (xml_emit_rune(x, *start++) < 0) return -1;
+            }
+        } else if (*p != '<') {
+            uint32_t cp = base_utf8_next(&p, end, BASE_UTF8_STRICT);
+            if (!skip_tag && xml_emit_rune(x, cp) < 0) return -1;
+        } else {
+            if (++p == end) break;
+            const char *terminator = NULL;
+            int cdata = 0, name_done = 0, closing = 0, self_closing = 0;
+            char name[32];
+            size_t len = 0;
+            if (*p == '?') { p++; terminator = "?>"; }
+            else if (*p == '!') {
+                if (end - p >= 3 && !memcmp(p, "!--", 3)) { p += 3; terminator = "-->"; }
+                else if (end - p >= 8 && !memcmp(p, "![CDATA[", 8)) { p += 8; terminator = "]]>"; cdata = 1; }
+                else {
+                    name_done = 1;
+                    p++;
+                    if (p < end && *p == '-') p++;
+                    else if (p < end && *p == '[')
+                        for (const char *q = "[CDATA["; *q && p < end && *p == *q; q++) p++;
+                }
+            } else if (*p == '/') { closing = 1; p++; }
+            else if (isalpha(*p) || *p == '_' || *p == ':') name[len++] = (char)*p++;
+            else {
+                if (*p == '>') p++;
+                else if (!skip_tag && xml_emit_rune(x, '<') < 0) return -1;
+                continue;
+            }
+            if (terminator) {
+                size_t width = strlen(terminator);
+                const unsigned char *stop = memmem(p, (size_t)(end - p), terminator, width);
+                const unsigned char *after = stop ? stop + width : end;
+                if (cdata && !skip_tag) {
+                    if (!stop) {
+                        stop = end;
+                        /* A partial CDATA terminator is not text. */
+                        for (int j = 0; j < 2 && stop > p && stop[-1] == ']'; j++) stop--;
+                    }
+                    while (p < stop && !x->out->full && !x->out->pipe_closed)
+                        if (xml_emit_rune(x, base_utf8_next(&p, stop, BASE_UTF8_STRICT)) < 0) return -1;
+                }
+                p = after;
+                continue;
+            }
 
-        case XS_TAG_QUOTE:
-            if (c == x->quote) x->state = XS_TAG;
-            i++;
-            break;
+            while (p < end && *p != '>') {
+                unsigned char c = *p++;
+                if (c == '\'' || c == '"') {
+                    name_done = 1;
+                    self_closing = 0;
+                    const unsigned char *quote = memchr(p, c, (size_t)(end - p));
+                    p = quote ? quote + 1 : end;
+                } else if (c == '/' || isspace(c)) {
+                    if (len) name_done = 1;
+                    if (c == '/') self_closing = 1;
+                } else {
+                    self_closing = 0;
+                    if (!name_done && len < sizeof name - 1) name[len++] = (char)c;
+                }
+            }
+            if (p == end) break;
+            p++;
+            name[len] = '\0';
+            const char *colon = strchr(name, ':'), *local = colon ? colon + 1 : name;
+            if (x->html_mode && !closing && !self_closing && !skip_tag) {
+                if (!strcasecmp(local, "script")) skip_tag = "script";
+                else if (!strcasecmp(local, "style")) skip_tag = "style";
+            } else if (closing && skip_tag && !strcasecmp(local, skip_tag)) skip_tag = NULL;
+            if (!skip_tag && x->emitted_any) {
+                if (!strcasecmp(name, "text:s")) x->need_space = 1;
+                for (size_t i = 0; !x->need_space && sep_tags[i]; i++)
+                    if (!strcasecmp(local, sep_tags[i])) x->need_space = 1;
+            }
         }
-    }
-
-    if (x->state == XS_ENTITY && !x->out->full && !x->out->pipe_closed) {
-        if (xml_flush_raw_entity(x) < 0) return -1;
-        x->state = XS_TEXT;
     }
     return x->out->pipe_closed ? -1 : 0;
 }

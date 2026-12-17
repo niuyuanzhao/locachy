@@ -170,34 +170,28 @@ class TransferTooLarge(TransferError):
     """A transfer exceeded its byte budget and should not be retried."""
 
 
-def _https_capture(cmd, policy, limit, deadline, capture=None, **options):
+def _https_capture(cmd, policy, limit, deadline, *, stdout=None):
     try:
-        result = (capture or locachy_sys.capture_command)(
-            cmd, cwd=policy.cwd, max_output=limit, deadline=deadline, check=False,
-            stderr_limit=policy.stderr_limit, **options)
-        if not isinstance(result, (str, bytes)):
-            if result.returncode == 63 and limit is not None:  # curl's CURLE_FILESIZE_EXCEEDED
-                raise locachy_sys.OutputLimitExceeded(limit)
-            if result.returncode:
-                raise TransferError(locachy_sys.command_detail(result).splitlines()[-1])
-            result = result.stdout or b""
-        data = result.encode("utf-8") if isinstance(result, str) else result
-        if limit is not None and len(data) > limit:
+        result = locachy_sys.capture_command(
+            cmd, stdout=stdout, cwd=policy.cwd, max_output=limit, deadline=deadline,
+            check=False, stderr_limit=policy.stderr_limit)
+        if result.returncode == 63 and limit is not None:  # curl's CURLE_FILESIZE_EXCEEDED
             raise locachy_sys.OutputLimitExceeded(limit)
-        return data
+        if result.returncode:
+            raise TransferError(locachy_sys.command_detail(result).splitlines()[-1])
+        return result.stdout
     except locachy_sys.OutputLimitExceeded as exc:
         raise TransferTooLarge(_("more than {limit} bytes").format(limit=exc.limit)) from exc
 
 
 def fetch_https(url, *, policy: HttpsPolicy | None = None, netns=NS, timeout=60, text=False,
-                capture=None, attempts=1, retry_delay=0, clock=time) -> bytes | str:
+                attempts=1, retry_delay=0, clock=time) -> bytes | str:
     """Fetch bounded metadata, returning bytes or decoded UTF-8 text.
 
     The default is 8 MiB, no redirects, and a required network namespace.
     An explicit policy controls namespace and timing, and can cap the whole
     retry budget with deadline. Root fetches run as nobody. Callers own
-    authority validation and fallback policy. A custom capture adapter accepts
-    capture_command kwargs and must enforce any required limit while reading.
+    authority validation and fallback policy.
     """
     if policy is None:
         policy = HttpsPolicy(max_bytes=8 << 20, max_time=timeout, cwd="/",
@@ -221,7 +215,7 @@ def fetch_https(url, *, policy: HttpsPolicy | None = None, netns=NS, timeout=60,
         now = clock.monotonic()
         deadline = now + per_attempt if policy.deadline is None else min(now + per_attempt, policy.deadline)
         try:
-            data = _https_capture(cmd, policy, limit, deadline, capture)
+            data = _https_capture(cmd, policy, limit, deadline)
             return data.decode("utf-8") if text else data
         except TransferTooLarge:
             raise

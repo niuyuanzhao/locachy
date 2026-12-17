@@ -140,7 +140,7 @@ static void incremental(void)
     const struct syntax_fold *f;
     CHECK(folds(s, &b, &f) == 2);
     uint64_t epoch = syntax_epoch(s);
-    CHECK(buffer_insert(&b, 0, "// prefix\n", 10) == 0);
+    CHECK(buffer_splice(&b, 0, 0, "// prefix\n", 10) == 0);
     syntax_edit(s, 0, 0, 10, 0, 0, 0, 0, 1, 0);
     CHECK(syntax_epoch(s) != epoch && syntax_pending(s));
     CHECK(syntax_folds(s, &b, &f) == 0 && f == NULL);
@@ -153,7 +153,7 @@ static void incremental(void)
     /* Delete the whole inner block; the old nested range must not escape
      * between the edit notification and completed incremental parse. */
     size_t start = buffer_line_start(&b, 2), end = buffer_line_start(&b, 5);
-    buffer_delete(&b, start, end - start);
+    buffer_splice(&b, start, end - start, NULL, 0);
     syntax_edit(s, start, end, start, 2, 0, 5, 0, 2, 0);
     CHECK(syntax_folds(s, &b, &f) == 0 && f == NULL);
     CHECK(syntax_parse(s, &b, 0) == 1);
@@ -214,9 +214,9 @@ static void style(const char *lang, const char *text, const char *word, uint8_t 
     uint32_t *before = malloc(len * sizeof *before), *after = malloc(len * sizeof *after);
     CHECK(all && before && after);
     memset(all, 0xAD, len + 2);
-    syntax_colours(s, &b, 0, len, before);
+    syntax_paint(s, &b, 0, len, before, NULL);
     syntax_paint(s, &b, 0, len, NULL, all + 1);
-    syntax_colours(s, &b, 0, len, after);
+    syntax_paint(s, &b, 0, len, after, NULL);
     CHECK(memcmp(before, after, len * sizeof *before) == 0 && all[0] == 0xAD && all[len + 1] == 0xAD);
     uint8_t one = 0xFF;
     syntax_paint(s, &b, at, at + 1, NULL, &one);

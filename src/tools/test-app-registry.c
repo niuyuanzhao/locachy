@@ -234,24 +234,24 @@ static void native_windows(void)
     assert(strcmp(text_of(ROOT "/cgroup/app_window-view-1/cgroup.kill"), "1") == 0);
     puts("PASS a closed window: its cgroup ended, the window forgotten");
 
-    assert(apps_action("freeze", "window-settings-1", why, sizeof why) == 0);
+    assert(apps_request("freeze", "window-settings-1", NULL, why, sizeof why) == 0);
     tick_for(300);
     contains("window-settings-1\tfrozen\t");
     assert(unlink(ROOT "/cgroup/app_window-settings-1/cgroup.freeze") == 0);
-    assert(apps_action("resume", "window-settings-1", why, sizeof why) == -1);
+    assert(apps_request("resume", "window-settings-1", NULL, why, sizeof why) == -1);
     assert(strstr(why, "cannot confirm window thaw"));
     contains("window-settings-1\tfrozen\t");
     put(ROOT "/cgroup/app_window-settings-1/cgroup.freeze", "1");
-    assert(apps_action("resume", "window-settings-1", why, sizeof why) == 0);
+    assert(apps_request("resume", "window-settings-1", NULL, why, sizeof why) == 0);
     assert(strcmp(text_of(ROOT "/cgroup/app_window-settings-1/cgroup.freeze"), "0") == 0);
     put(ROOT "/cgroup/app_window-settings-1/cgroup.events", "populated 1\nfrozen 0\n"); /* the kernel thaws */
     contains("window-settings-1\trunning\t");
     puts("PASS freeze through the clipboard service, resume through the freezer");
 
-    assert(apps_action("stop", "window-settings-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-view-2", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-files-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-files-2", why, sizeof why) == 0);
+    assert(apps_request("stop", "window-settings-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-view-2", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-files-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-files-2", NULL, why, sizeof why) == 0);
     tick_for(800);
     lacks("window-");
     assert(apps_display_state() == APPS_DISPLAY_STOPPED);
@@ -270,8 +270,8 @@ static void native_windows(void)
     contains("\tno window was shown; inspect " APP_RUN "/window-view-2.log\n");
     tick_for(1300); /* it ends by itself */
     contains("window-view-2\tfailed\t");
-    assert(apps_action("stop", "window-view-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-view-2", why, sizeof why) == 0);
+    assert(apps_request("stop", "window-view-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-view-2", NULL, why, sizeof why) == 0);
     lacks("window-");
     puts("PASS a window that never shows fails visibly; stopping it forgets it");
 
@@ -320,12 +320,12 @@ static void native_windows(void)
            strstr(text_of(ROOT "/runtime/window-monitor-1.env"), "title=System Monitor\n"));
     assert(strstr(text_of(ROOT "/runtime/window-term-1.env"), "args=/usr/local/lib/locachy/user-shell\n") &&
            strstr(text_of(ROOT "/runtime/window-term-1.env"), "title=Terminal\n"));
-    assert(apps_action("stop", "window-mixer-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-bluetooth-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-network-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-monitor-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-term-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-term-2", why, sizeof why) == 0);
+    assert(apps_request("stop", "window-mixer-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-bluetooth-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-network-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-monitor-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-term-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-term-2", NULL, why, sizeof why) == 0);
     tick_for(800);
 
     /* edit, archive, packages and firmware can also open as managed windows */
@@ -342,10 +342,10 @@ static void native_windows(void)
     assert(apps_window_open("firmware", "", why, sizeof why) == 0);
     lacks("window-packages-2");
     lacks("window-firmware-2");
-    assert(apps_action("stop", "window-edit-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-archive-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-packages-1", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-firmware-1", why, sizeof why) == 0);
+    assert(apps_request("stop", "window-edit-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-archive-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-packages-1", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-firmware-1", NULL, why, sizeof why) == 0);
     tick_for(800);
     lacks("window-");
     puts("PASS the first window waits for display-ready; single mixer/bluetooth/network, multiple user-shell terms");
@@ -363,7 +363,7 @@ static void native_windows(void)
     puts("PASS floating search overlay: LOCACHY_WINDOW_FLOATING=1 and second open toggles closed");
 
     /* A container may not be opened as a window, nor a window as one. */
-    assert(apps_open_mode("window-mixer-1", "/x", 0, why, sizeof why) == -1);
+    assert(apps_request("open", "window-mixer-1", "/x", why, sizeof why) == -1);
     unsetenv("LOCACHY_CONTROL");
 }
 
@@ -397,14 +397,14 @@ static void seat_suspend_tests(void)
     unlink(ROOT "/runtime/freeze.calls");
 
     /* Start alpha (running), manual (manually frozen), and a native files window. */
-    assert(apps_action("start", "alpha", why, sizeof why) == 0);
-    assert(apps_action("start", "manual", why, sizeof why) == 0);
+    assert(apps_request("start", "alpha", NULL, why, sizeof why) == 0);
+    assert(apps_request("start", "manual", NULL, why, sizeof why) == 0);
     assert(apps_window_open("files", "", why, sizeof why) == 0);
     tick_for(300);
     contains("alpha\trunning\t");
     contains("manual\trunning\t");
     contains("window-files-1\trunning\t");
-    assert(apps_action("freeze", "manual", why, sizeof why) == 0);
+    assert(apps_request("freeze", "manual", NULL, why, sizeof why) == 0);
     tick_for(200);
     contains("manual\tfrozen\t");
     unlink(ROOT "/runtime/freeze.calls");
@@ -442,16 +442,16 @@ static void seat_suspend_tests(void)
     assert(apps_seat_suspend(1) == 1);
     tick_for(300);
     contains("alpha\tfrozen\t");
-    assert(apps_action("resume", "alpha", why, sizeof why) == 0);
+    assert(apps_request("resume", "alpha", NULL, why, sizeof why) == 0);
     tick_for(200);
     contains("alpha\trunning\t");
-    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
-    assert(apps_action("stop", "manual", why, sizeof why) == 0);
-    assert(apps_action("stop", "window-files-1", why, sizeof why) == 0);
+    assert(apps_request("stop", "alpha", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "manual", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "window-files-1", NULL, why, sizeof why) == 0);
     tick_for(600);
 
-    assert(apps_action("start", "nofreeze", why, sizeof why) == 0);
-    assert(apps_action("start", "failfreeze", why, sizeof why) == 0);
+    assert(apps_request("start", "nofreeze", NULL, why, sizeof why) == 0);
+    assert(apps_request("start", "failfreeze", NULL, why, sizeof why) == 0);
     tick_for(300);
     unlink(ROOT "/runtime/freeze.calls");
     assert(apps_seat_suspend(1) == 1);
@@ -467,8 +467,8 @@ static void seat_suspend_tests(void)
     assert(apps_display_state() == APPS_DISPLAY_ACTIVE);
     /* Leaving exclusive seat clears skip state so a later exclusive seat retries once. */
     assert(apps_seat_suspend(-1) == 0);
-    assert(apps_action("stop", "nofreeze", why, sizeof why) == 0);
-    assert(apps_action("stop", "failfreeze", why, sizeof why) == 0);
+    assert(apps_request("stop", "nofreeze", NULL, why, sizeof why) == 0);
+    assert(apps_request("stop", "failfreeze", NULL, why, sizeof why) == 0);
     tick_for(400);
     assert(apps_display_state() == APPS_DISPLAY_STOPPED);
     puts("PASS apps_seat_suspend suppresses retries for non-freezing and failing containers without spinning");
@@ -480,9 +480,9 @@ int main(void)
     apps_init();
     display_watch();
     contains("alpha\tclosed\t");
-    assert(apps_action("start", "../invalid", why, sizeof why) == -1);
-    assert(apps_action("start", "alpha", why, sizeof why) == 0);
-    assert(apps_action("start", "alpha", why, sizeof why) == -1);
+    assert(apps_request("start", "../invalid", NULL, why, sizeof why) == -1);
+    assert(apps_request("start", "alpha", NULL, why, sizeof why) == 0);
+    assert(apps_request("start", "alpha", NULL, why, sizeof why) == -1);
     /* The display's sockets are there, but it has not said display-ready
      * (X11 not yet published): the program waits for it. */
     tick_for(200);
@@ -490,31 +490,31 @@ int main(void)
     apps_display_ready();
     tick_for(200);
     contains("alpha\trunning\t");
-    assert(apps_action("freeze", "alpha", why, sizeof why) == 0);
+    assert(apps_request("freeze", "alpha", NULL, why, sizeof why) == 0);
     tick_for(200);
     contains("alpha\tfrozen\t");
-    assert(apps_action("resume", "alpha", why, sizeof why) == 0);
+    assert(apps_request("resume", "alpha", NULL, why, sizeof why) == 0);
     tick_for(200);
     contains("alpha\trunning\t");
-    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
+    assert(apps_request("stop", "alpha", NULL, why, sizeof why) == 0);
     tick_for(300);
     contains("alpha\tclosed\t");
     assert(!apps_busy());
-    assert(apps_action("start", "broken", why, sizeof why) == 0);
+    assert(apps_request("start", "broken", NULL, why, sizeof why) == 0);
     tick_for(300);
     contains("broken\tfailed\t");
     /* The last line is the program's own: the status, and where to look. */
     contains("\tapplication exited with status 23; inspect " APP_RUN "/broken.log\n");
-    assert(apps_action("stop", "broken", why, sizeof why) == 0);
+    assert(apps_request("stop", "broken", NULL, why, sizeof why) == 0);
     contains("broken\tclosed\t");
     /* locachy-app refused the start (die): its reason is the failure, for
      * home to show. */
-    assert(apps_action("start", "refused", why, sizeof why) == 0);
+    assert(apps_request("start", "refused", NULL, why, sizeof why) == 0);
     tick_for(300);
     contains("refused\tfailed\t");
     contains("\trefused: it asks for X11 (x11=\"1\") and there is no shared X11 display: not started\n");
     puts("PASS a refused start: the reason locachy-app gave is the failure home shows");
-    assert(apps_action("stop", "refused", why, sizeof why) == 0);
+    assert(apps_request("stop", "refused", NULL, why, sizeof why) == 0);
     contains("refused\tclosed\t");
     /* A container whose configuration has gone is forgotten (APP_CONF/gamma.conf). */
     contains("gamma\tclosed\t");
@@ -523,17 +523,17 @@ int main(void)
     contains("alpha\tclosed\t");
     /* Open: a closed container starts with the target, a running one is
      * handed it; nothing to open or an unknown container is refused. */
-    assert(apps_open_mode("alpha", "", 0, why, sizeof why) == -1);
-    assert(apps_open_mode("nosuch", "/x", 0, why, sizeof why) == -1);
-    assert(apps_open_mode("alpha", "/home/u/Documents/a.txt", 0, why, sizeof why) == 0);
+    assert(apps_request("open", "alpha", "", why, sizeof why) == -1);
+    assert(apps_request("open", "nosuch", "/x", why, sizeof why) == -1);
+    assert(apps_request("open", "alpha", "/home/u/Documents/a.txt", why, sizeof why) == 0);
     tick_for(200);
     contains("alpha\trunning\t");
     opened("/home/u/Documents/a.txt\n");
-    assert(apps_open_mode("alpha", "https://example.org/", 0, why, sizeof why) == 0);
+    assert(apps_request("open", "alpha", "https://example.org/", why, sizeof why) == 0);
     tick_for(200);
     contains("alpha\trunning\t");
     opened("/home/u/Documents/a.txt\nhttps://example.org/\n");
-    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
+    assert(apps_request("stop", "alpha", NULL, why, sizeof why) == 0);
     tick_for(300);
     contains("alpha\tclosed\t");
     /* A later session's display (its socket made again) waits for its own
@@ -541,13 +541,13 @@ int main(void)
     assert(unlink(APP_DISPLAY_READY) == 0);
     int fd = open(APP_DISPLAY_READY, O_WRONLY | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && close(fd) == 0);
-    assert(apps_action("start", "alpha", why, sizeof why) == 0);
+    assert(apps_request("start", "alpha", NULL, why, sizeof why) == 0);
     tick_for(200);
     contains("alpha\tstarting\t");
     apps_display_ready();
     tick_for(200);
     contains("alpha\trunning\t");
-    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
+    assert(apps_request("stop", "alpha", NULL, why, sizeof why) == 0);
     tick_for(300);
     contains("alpha\tclosed\t");
     /* Confirmation is one launch, including a deferred first display start;
@@ -555,41 +555,41 @@ int main(void)
     assert(unlink(APP_DISPLAY_READY) == 0);
     fd = open(APP_DISPLAY_READY, O_WRONLY | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && close(fd) == 0);
-    assert(apps_action("open-own-tor", "alpha", why, sizeof why) == 0);
+    assert(apps_request("open-own-tor", "alpha", NULL, why, sizeof why) == 0);
     tick_for(100);
     contains("alpha\tstarting\t");
     apps_display_ready();
     tick_for(200);
     assert(strcmp(text_of(ROOT "/runtime/tool.argv"), "start\n--own-tor\nalpha\n") == 0);
-    assert(apps_open_mode("alpha", "https://example.org/reopen", 1, why, sizeof why) == 0);
+    assert(apps_request("open-own-tor", "alpha", "https://example.org/reopen", why, sizeof why) == 0);
     tick_for(200);
     assert(strcmp(text_of(ROOT "/runtime/tool.argv"), "open\nalpha\nhttps://example.org/reopen\n") == 0);
-    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
+    assert(apps_request("stop", "alpha", NULL, why, sizeof why) == 0);
     tick_for(300);
-    assert(apps_action("start-own-tor", "alpha", why, sizeof why) == 0);
+    assert(apps_request("start-own-tor", "alpha", NULL, why, sizeof why) == 0);
     tick_for(200);
     assert(strcmp(text_of(ROOT "/runtime/tool.argv"), "start\n--own-tor\nalpha\n") == 0);
-    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
+    assert(apps_request("stop", "alpha", NULL, why, sizeof why) == 0);
     tick_for(300);
     assert(unlink(APP_DISPLAY_READY) == 0);
     fd = open(APP_DISPLAY_READY, O_WRONLY | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && close(fd) == 0);
-    assert(apps_open_mode("alpha", "https://example.org/own", 1, why, sizeof why) == 0);
+    assert(apps_request("open-own-tor", "alpha", "https://example.org/own", why, sizeof why) == 0);
     apps_display_ready();
     tick_for(200);
     assert(strcmp(text_of(ROOT "/runtime/tool.argv"), "open\n--own-tor\nalpha\nhttps://example.org/own\n") == 0);
-    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
+    assert(apps_request("stop", "alpha", NULL, why, sizeof why) == 0);
     tick_for(300);
     assert(unlink(APP_DISPLAY_READY) == 0);
     fd = open(APP_DISPLAY_READY, O_WRONLY | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && close(fd) == 0);
-    assert(apps_open_mode("alpha", "https://example.org/cancelled", 1, why, sizeof why) == 0);
-    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
-    assert(apps_action("start", "alpha", why, sizeof why) == 0);
+    assert(apps_request("open-own-tor", "alpha", "https://example.org/cancelled", why, sizeof why) == 0);
+    assert(apps_request("stop", "alpha", NULL, why, sizeof why) == 0);
+    assert(apps_request("start", "alpha", NULL, why, sizeof why) == 0);
     apps_display_ready();
     tick_for(200);
     assert(strcmp(text_of(ROOT "/runtime/tool.argv"), "start\nalpha\n") == 0);
-    assert(apps_action("stop", "alpha", why, sizeof why) == 0);
+    assert(apps_request("stop", "alpha", NULL, why, sizeof why) == 0);
     tick_for(300);
     puts("PASS own-Tor immediate/deferred starts, target opens, reopens and cancellation isolation");
     native_windows();

@@ -136,7 +136,7 @@ static void test_json_formatters(void)
     struct json_object *o, *v;
 
     /* Tablet proximity. */
-    int n = extdisplay_tablet_proximity_json(s, sizeof s, 1, EXTDISPLAY_TOOL_PEN, 12345, 1991, 0.512345, 0.345678);
+    int n = extdisplay_tablet_proximity_json(s, sizeof s, NULL, 1, EXTDISPLAY_TOOL_PEN, 12345, 1991, 0.512345, 0.345678);
     CHECK(n > 0);
     o = parse_json(s, n);
     CHECK(o != NULL);
@@ -158,14 +158,14 @@ static void test_json_formatters(void)
     CHECK(strcmp(extdisplay_tablet_tool_name(EXTDISPLAY_TOOL_LENS), "lens") == 0);
     CHECK(strcmp(extdisplay_tablet_tool_name(EXTDISPLAY_TOOL_MOUSE), "mouse") == 0);
     CHECK(strcmp(extdisplay_tablet_tool_name(EXTDISPLAY_TOOL_OTHER), "other") == 0);
-    CHECK(extdisplay_tablet_proximity_json(s, sizeof s, 0, EXTDISPLAY_TOOL_ERASER, 0, 0, 0.0, 1.0) > 0 &&
+    CHECK(extdisplay_tablet_proximity_json(s, sizeof s, NULL, 0, EXTDISPLAY_TOOL_ERASER, 0, 0, 0.0, 1.0) > 0 &&
           strstr(s, "\"in\":false") && strstr(s, "\"tool\":\"eraser\""));
-    CHECK(extdisplay_tablet_proximity_json(s, sizeof s, 1, EXTDISPLAY_TOOL_PEN, 1, 0, -0.01, 0.5) < 0);
-    CHECK(extdisplay_tablet_proximity_json(s, sizeof s, 1, EXTDISPLAY_TOOL_PEN, 1, 0, 0.5, 1.01) < 0);
-    CHECK(extdisplay_tablet_proximity_json(s, 16, 1, EXTDISPLAY_TOOL_PEN, 1, 0, 0.5, 0.5) < 0);
+    CHECK(extdisplay_tablet_proximity_json(s, sizeof s, NULL, 1, EXTDISPLAY_TOOL_PEN, 1, 0, -0.01, 0.5) < 0);
+    CHECK(extdisplay_tablet_proximity_json(s, sizeof s, NULL, 1, EXTDISPLAY_TOOL_PEN, 1, 0, 0.5, 1.01) < 0);
+    CHECK(extdisplay_tablet_proximity_json(s, 16, NULL, 1, EXTDISPLAY_TOOL_PEN, 1, 0, 0.5, 0.5) < 0);
 
     /* Tablet axis (sub-pixel precision, pressure, tilt, distance, rotation, buttons). */
-    n = extdisplay_tablet_axis_json(s, sizeof s, 0.512437, 0.345719, 0.4821, 12.5, -8.0, -0.0, 0.0, 1);
+    n = extdisplay_tablet_axis_json(s, sizeof s, NULL, 0.512437, 0.345719, 0.4821, 12.5, -8.0, -0.0, 0.0, 1);
     CHECK(n > 0 && !strstr(s, "-0.0"));
     o = parse_json(s, n);
     CHECK(o != NULL);
@@ -182,12 +182,12 @@ static void test_json_formatters(void)
         CHECK(json_object_object_get_ex(o, "buttons", &v) && json_object_get_int64(v) == 1);
         json_object_put(o);
     }
-    CHECK(extdisplay_tablet_axis_json(s, sizeof s, 0.5, 0.5, 1.1, 0, 0, 0, 0, 0) < 0);
-    CHECK(extdisplay_tablet_axis_json(s, sizeof s, 0.5, 0.5, 0.5, 95.0, 0, 0, 0, 0) < 0);
-    CHECK(extdisplay_tablet_axis_json(s, sizeof s, NAN, 0.5, 0.5, 0, 0, 0, 0, 0) < 0);
+    CHECK(extdisplay_tablet_axis_json(s, sizeof s, NULL, 0.5, 0.5, 1.1, 0, 0, 0, 0, 0) < 0);
+    CHECK(extdisplay_tablet_axis_json(s, sizeof s, NULL, 0.5, 0.5, 0.5, 95.0, 0, 0, 0, 0) < 0);
+    CHECK(extdisplay_tablet_axis_json(s, sizeof s, NULL, NAN, 0.5, 0.5, 0, 0, 0, 0, 0) < 0);
 
     /* Tablet tip. */
-    n = extdisplay_tablet_tip_json(s, sizeof s, 1, 0.5124, 0.34571, 0.12, 1);
+    n = extdisplay_tablet_tip_json(s, sizeof s, NULL, 1, 0.5124, 0.34571, 0.12, 1);
     CHECK(n > 0);
     o = parse_json(s, n);
     CHECK(o != NULL);
@@ -198,10 +198,10 @@ static void test_json_formatters(void)
         CHECK(json_object_object_get_ex(o, "buttons", &v) && json_object_get_int64(v) == 1);
         json_object_put(o);
     }
-    CHECK(extdisplay_tablet_tip_json(s, sizeof s, 2, 0.5, 0.5, 0.1, 1) < 0);
+    CHECK(extdisplay_tablet_tip_json(s, sizeof s, NULL, 2, 0.5, 0.5, 0.1, 1) < 0);
 
     /* Tablet button (BTN_STYLUS = 331). */
-    n = extdisplay_tablet_button_json(s, sizeof s, BTN_STYLUS, 1, 0.5124, 0.34571, 2);
+    n = extdisplay_tablet_button_json(s, sizeof s, NULL, BTN_STYLUS, 1, 0.5124, 0.34571, 2);
     CHECK(n > 0);
     o = parse_json(s, n);
     CHECK(o != NULL);
@@ -212,8 +212,8 @@ static void test_json_formatters(void)
         CHECK(json_object_object_get_ex(o, "buttons", &v) && json_object_get_int64(v) == 2);
         json_object_put(o);
     }
-    CHECK(extdisplay_tablet_button_json(s, sizeof s, 10, 1, 0.5, 0.5, 0) < 0); /* not a BTN_* code */
-    CHECK(extdisplay_tablet_button_json(s, sizeof s, BTN_STYLUS, 2, 0.5, 0.5, 0) < 0);
+    CHECK(extdisplay_tablet_button_json(s, sizeof s, NULL, 10, 1, 0.5, 0.5, 0) < 0); /* not a BTN_* code */
+    CHECK(extdisplay_tablet_button_json(s, sizeof s, NULL, BTN_STYLUS, 2, 0.5, 0.5, 0) < 0);
 
     /* Multi-touch frame with two contacts (down + move) and mm resolution. */
     struct extdisplay_touch_frame f = { 0 };
@@ -252,63 +252,43 @@ static void test_json_formatters(void)
 
 static void test_droppable_rules(void)
 {
-    char s[1024];
-    int n;
+    char s[EXTDISPLAY_IPC_TEXT];
+    enum extdisplay_ipc_op op = 0;
 
-    /* Tablet: ONLY axis is droppable; proximity, tip, button are NEVER droppable. */
-    n = extdisplay_tablet_axis_json(s, sizeof s, 0.5, 0.5, 0.5, 0, 0, 0, 0, 1);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 1);
-    n = extdisplay_tablet_proximity_json(s, sizeof s, 1, EXTDISPLAY_TOOL_PEN, 1, 7, 0.5, 0.5);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 0);
-    n = extdisplay_tablet_tip_json(s, sizeof s, 1, 0.5, 0.5, 0.2, 1);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 0);
-    n = extdisplay_tablet_button_json(s, sizeof s, BTN_STYLUS, 1, 0.5, 0.5, 2);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 0);
+    CHECK(extdisplay_tablet_axis_json(s, sizeof s, &op, 0.5, 0.5, 0.5, 0, 0, 0, 0, 1) > 0 &&
+          op == EXTDISPLAY_IPC_INPUT_MOTION);
+    for (int state = 0; state <= 1; state++) {
+        CHECK(extdisplay_tablet_proximity_json(s, sizeof s, &op, state, EXTDISPLAY_TOOL_PEN, 1, 7, 0.5, 0.5) > 0 &&
+              op == EXTDISPLAY_IPC_INPUT);
+        CHECK(extdisplay_tablet_tip_json(s, sizeof s, &op, state, 0.5, 0.5, 0.2, 1) > 0 &&
+              op == EXTDISPLAY_IPC_INPUT);
+        CHECK(extdisplay_tablet_button_json(s, sizeof s, &op, BTN_STYLUS, state, 0.5, 0.5, 2) > 0 &&
+              op == EXTDISPLAY_IPC_INPUT);
+    }
 
-    /* Touch: ONLY move-only frames are droppable; any down/up/cancel makes it non-droppable. */
-    struct extdisplay_touch_point moves[2] = {
+    /* Any transition in a touch frame, even after a move, forbids shedding. */
+    struct extdisplay_touch_point points[] = {
         { 0, EXTDISPLAY_TOUCH_MOVE, 0.1, 0.2, 10.0, 20.0 },
         { 1, EXTDISPLAY_TOUCH_MOVE, 0.3, 0.4, 30.0, 40.0 },
     };
-    CHECK(extdisplay_touch_frame_droppable(moves, 2) == 1);
-    n = extdisplay_touch_frame_json(s, sizeof s, moves, 2);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 1);
+    for (enum extdisplay_touch_state state = EXTDISPLAY_TOUCH_DOWN; state <= EXTDISPLAY_TOUCH_CANCEL; state++) {
+        points[1].state = state;
+        CHECK(extdisplay_touch_input_json(s, sizeof s, &op, points, 2) > 0 &&
+              op == (state == EXTDISPLAY_TOUCH_MOVE ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT));
+    }
 
-    struct extdisplay_touch_point mixed_down[2] = {
-        { 0, EXTDISPLAY_TOUCH_MOVE, 0.1, 0.2, 10.0, 20.0 },
-        { 1, EXTDISPLAY_TOUCH_DOWN, 0.3, 0.4, 30.0, 40.0 },
-    };
-    CHECK(extdisplay_touch_frame_droppable(mixed_down, 2) == 0);
-    n = extdisplay_touch_frame_json(s, sizeof s, mixed_down, 2);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 0);
-
-    struct extdisplay_touch_point mixed_up[2] = {
-        { 0, EXTDISPLAY_TOUCH_MOVE, 0.1, 0.2, 10.0, 20.0 },
-        { 1, EXTDISPLAY_TOUCH_UP,   0.3, 0.4, 30.0, 40.0 },
-    };
-    CHECK(extdisplay_touch_frame_droppable(mixed_up, 2) == 0);
-    n = extdisplay_touch_frame_json(s, sizeof s, mixed_up, 2);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 0);
-
-    struct extdisplay_touch_point cancelled[1] = {
-        { 0, EXTDISPLAY_TOUCH_CANCEL, 0.1, 0.2, 10.0, 20.0 },
-    };
-    CHECK(extdisplay_touch_frame_droppable(cancelled, 1) == 0);
-    n = extdisplay_touch_frame_json(s, sizeof s, cancelled, 1);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 0);
-
-    /* Existing pointer/scroll/button/key/cancel rules agree. */
-    n = extdisplay_pointer_json(s, sizeof s, 0.5, 0.5);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 1);
-    n = extdisplay_scroll_json(s, sizeof s, 0, 10, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 1);
-    n = extdisplay_scroll_json(s, sizeof s, 0, 0, EXTDISPLAY_PHASE_END, EXTDISPLAY_SOURCE_FINGER);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 0);
-    n = extdisplay_button_json(s, sizeof s, BTN_LEFT, 1, 0.5, 0.5);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 0);
-    n = extdisplay_cancel_json(s, sizeof s);
-    CHECK(n > 0 && extdisplay_input_droppable(s, (size_t)n) == 0);
-    printf("%s: droppable rules for tablet, touch, and legacy input\n", failures ? "FAIL" : "PASS");
+    for (int delta = 0; delta <= 1; delta++) {
+        CHECK(extdisplay_pointer_input_json(s, sizeof s, &op, 0.5, 0.5, delta, 1.25, -2.5) > 0 &&
+              op == EXTDISPLAY_IPC_INPUT_MOTION);
+        CHECK(strcmp(s, delta ? "{\"type\":\"pointer\",\"x\":0.500000,\"y\":0.500000,\"dx\":1.2500,\"dy\":-2.5000}"
+                              : "{\"type\":\"pointer\",\"x\":0.500000,\"y\":0.500000}") == 0);
+    }
+    for (int phase = EXTDISPLAY_PHASE_NONE; phase <= EXTDISPLAY_PHASE_CANCEL; phase++) {
+        CHECK(extdisplay_scroll_json(s, sizeof s, &op, 0, 10, phase, EXTDISPLAY_SOURCE_FINGER) > 0 &&
+              op == (phase == EXTDISPLAY_PHASE_UPDATE ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT));
+    }
+    printf("%s: input opcodes shed only pointer motion, tablet axis, touch moves and scroll updates\n",
+           failures ? "FAIL" : "PASS");
 }
 
 static void test_pointer_lend_match(void)

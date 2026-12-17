@@ -88,7 +88,7 @@ static void check_sample(const struct sample *s)
         exit(1);
     }
     struct buffer b;
-    CHECK(buffer_init(&b) == 0 && buffer_insert(&b, 0, s->text, strlen(s->text)) == 0);
+    CHECK(buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, s->text, strlen(s->text)) == 0);
     CHECK(syntax_parse(sx, &b, 0) == 1);
     const char *w[2] = { s->word1, s->word2 }, *c[2] = { s->capture1, s->capture2 };
     uint32_t want[2] = { s->colour1, s->colour2 };
@@ -113,7 +113,7 @@ static void check_sample(const struct sample *s)
 static int detect(const char *path, const char *text)
 {
     struct buffer b;
-    CHECK(buffer_init(&b) == 0 && buffer_insert(&b, 0, text, strlen(text)) == 0);
+    CHECK(buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, text, strlen(text)) == 0);
     int lang = syntax_detect(path, &b);
     buffer_free(&b);
     return lang;
@@ -149,12 +149,12 @@ int main(int argc, char **argv)
     struct syntax *sx = syntax_new(c, why, sizeof why);
     struct buffer b;
     const char *code = "int FOO = 1; int foo = 2; /* if (x) */\n";
-    CHECK(sx && buffer_init(&b) == 0 && buffer_insert(&b, 0, code, strlen(code)) == 0 && syntax_parse(sx, &b, 0) == 1);
+    CHECK(sx && buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, code, strlen(code)) == 0 && syntax_parse(sx, &b, 0) == 1);
     CHECK(strcmp(syntax_capture_at(sx, &b, 4), "constant") == 0);
     CHECK(strcmp(syntax_capture_at(sx, &b, 17), "variable") == 0);
     CHECK(strcmp(syntax_capture_at(sx, &b, 30), "comment") == 0);
     /* An edit, parsed again from the tree (ts_tree_edit). */
-    buffer_insert(&b, 0, "\"s\";", 4);
+    buffer_splice(&b, 0, 0, "\"s\";", 4);
     syntax_edit(sx, 0, 0, 4, 0, 0, 0, 0, 0, 4);
     CHECK(syntax_pending(sx) && syntax_parse(sx, &b, 0) == 1 && strcmp(syntax_capture_at(sx, &b, 8), "constant") == 0);
     puts("PASS predicates (#match?), the innermost node and the last pattern win, an incremental edit");
@@ -183,7 +183,7 @@ int main(int argc, char **argv)
     double total = ms() - t0;
     CHECK(r == 1);
     uint32_t colour;
-    syntax_colours(sx, &b, buffer_length(&b) - unit, buffer_length(&b) - unit + 1, &colour);
+    syntax_paint(sx, &b, buffer_length(&b) - unit, buffer_length(&b) - unit + 1, &colour, NULL);
     printf("  7 MiB of C (%zu lines): parsed in %.0f ms as %d slices, the longest %.1f ms; RSS %ld -> %ld KiB\n", n,
            total, slices, worst, before, rss_kib("VmRSS:"));
     CHECK(worst < 250 && colour == 0xFFFFFF);

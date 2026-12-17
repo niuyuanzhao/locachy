@@ -144,14 +144,16 @@ esac
 
 umask 022
 install -d -m 0700 "$STATE" "$RUN"
-pid=
-route_mon_pid=
-route_mon_open=0
+pid= route_mon_pid= release=() restarting=0
 on_exit() {
     layer_stop_child "$pid"
     layer_stop_child "$route_mon_pid"
-    [ "$route_mon_open" = 0 ] || exec 7<&-
-    layer_exit "" "$@"
+    exec 7<&-
+    if [ "$restarting" = 1 ]; then
+        locachy_read_rc_state
+        if [ "$rc_tor_on" = 1 ]; then state 'tor-client ended'; else state off; fi
+    fi
+    layer_exit '' "${release[@]}"
 }
 layer_claim tor on_exit || exit 1
 locachy_read_rc_state
@@ -221,12 +223,11 @@ routes() {
 # so a change between the two is never missed.
 exec 7< <(exec ip netns exec "$NS" setpriv --pdeathsig KILL -- ip -4 -o monitor route 9>&- 8<&- 2>/dev/null)
 route_mon_pid=$!
-route_mon_open=1
 seen=$(routes)
 lan_dirty=0
 while kill -0 "$pid" 2>/dev/null; do
     route_event=0
-    if [ "$route_mon_open" = 1 ]; then
+    if [ -n "$route_mon_pid" ]; then
         rc_read=0
         IFS= read -r -t 5 -u 7 _ev || rc_read=$?
         if [ "$rc_read" -eq 0 ]; then
@@ -234,8 +235,8 @@ while kill -0 "$pid" 2>/dev/null; do
             while IFS= read -r -t 0.2 -u 7 _ev; do :; done
         elif [ "$rc_read" -le 128 ]; then
             exec 7<&-
-            route_mon_open=0
-            [ -z "$route_mon_pid" ] || { wait "$route_mon_pid" 2>/dev/null || true; route_mon_pid=; }
+            wait "$route_mon_pid" 2>/dev/null || true
+            route_mon_pid=
         fi
     else
         idle_wait 5
@@ -248,10 +249,7 @@ while kill -0 "$pid" 2>/dev/null; do
     layer_file_changed && changed="the bridges"
     if [ -n "$changed" ]; then
         echo "tor-client: $changed changed: starting again"
-        layer_stop_child "$pid"
-        locachy_read_rc_state
-        if [ "$rc_tor_on" = 1 ]; then state "tor-client ended"; else state off; fi
-        pid=
+        restarting=1
         exit 0
     fi
     if [ "$route_event" = 1 ] || [ "$lan_dirty" = 1 ]; then
@@ -270,10 +268,10 @@ while kill -0 "$pid" 2>/dev/null; do
     fi
 done
 wait "$pid"
-status=$?
+release=(--failed "tor ended (status $?)")
 pid=
-on_exit --failed "tor ended (status $status)"
-state "tor ended (status $status)"
-printf '<4>tor-client: tor ended (status %d); nothing goes out until it is back\n' "$status" 2>/dev/null >/dev/kmsg
-echo "tor-client: tor ended (status $status)" >&2
+on_exit
+state "${release[1]}"
+printf '<4>tor-client: %s; nothing goes out until it is back\n' "${release[1]}" 2>/dev/null >/dev/kmsg
+echo "tor-client: ${release[1]}" >&2
 exit 1

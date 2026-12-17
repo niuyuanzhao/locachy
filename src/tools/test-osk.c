@@ -98,11 +98,7 @@ static void test_policy_parse(void)
     assert(osk_policy_parse(NULL) == OSK_POLICY_TABLET);
     assert(osk_policy_parse("") == OSK_POLICY_TABLET);
     assert(osk_policy_parse("bogus") == OSK_POLICY_TABLET);
-    assert(strcmp(osk_policy_name(OSK_POLICY_OFF), "off") == 0);
-    assert(strcmp(osk_policy_name(OSK_POLICY_MANUAL), "manual") == 0);
-    assert(strcmp(osk_policy_name(OSK_POLICY_TABLET), "tablet") == 0);
-    assert(strcmp(osk_policy_name(OSK_POLICY_ON), "on") == 0);
-    puts("PASS osk policy parsing, defaults, and canonical names");
+    puts("PASS osk policy parsing and defaults");
 }
 
 static void test_visibility_and_autopopup(void)

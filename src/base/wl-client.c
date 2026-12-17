@@ -282,12 +282,6 @@ static void commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport,
     wl_surface_commit(surf);
 }
 
-static void wl_surface_commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
-                                     int lw, int lh, int bw, int bh)
-{
-    commit_buffer(surf, viewport, buf, lw, lh, (int[]){ 0, 0, bw, bh });
-}
-
 static void shm_frame_done(void *data, struct wl_callback *cb, uint32_t time)
 {
     struct wl_shm_frame_pace *pace = data;
@@ -416,7 +410,7 @@ void wl_cursor_apply(struct wl_cursor_state *st, struct wl_shm *shm, struct wl_p
     int x, y;
     scale = cursor_geometry(image, scale, logical, st->viewport != NULL, st->compositor != NULL, &x, &y);
     wl_surface_set_buffer_scale(st->surface, scale);
-    wl_surface_commit_buffer(st->surface, st->viewport, buffer, logical, logical, (int)image->width, (int)image->height);
+    commit_buffer(st->surface, st->viewport, buffer, logical, logical, (int[]){ 0, 0, (int)image->width, (int)image->height });
     wl_pointer_set_cursor(p, serial, st->surface, x, y);
 }
 

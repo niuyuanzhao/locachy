@@ -1,5 +1,5 @@
 /* The lid in process 1 (init.c's lid_changed: level read back, holdoff,
- * docked, refused sleeps), the lock before a sleep (lock_wait's 5 s, and the
+ * docked, refused sleeps), the lock before a sleep (the 5 s lock deadline, and the
  * lid failing closed without the lock program), the critical battery
  * (battery_check, battery_act, the trip point and the fallback look) and the
  * settings that steer them. The clocks, the lid switch (EVIOCGSW), the sleep
@@ -45,6 +45,7 @@
 #include "file-io.h"
 static int fixture_read_line(const char *, char *, size_t);
 static int fixture_open(const char *, int, ...);
+static int fixture_write_file(int, const char *, const char *);
 static ssize_t fixture_write(int, const void *, size_t);
 static int fixture_close(int);
 static int fixture_ioctl(int, unsigned long, ...);
@@ -66,6 +67,7 @@ static int fixture_mount(const char *, const char *, const char *, unsigned long
 static char root[1024], supply_root[1200];
 #define POWER_SUPPLY_CLASS supply_root
 #define open fixture_open
+#define base_write_file fixture_write_file
 #define base_read_line fixture_read_line
 #define write fixture_write
 #define close fixture_close
@@ -127,6 +129,7 @@ static char root[1024], supply_root[1200];
 #undef close
 #undef write
 #undef base_read_line
+#undef base_write_file
 #undef open
 
 #define STATE_FD 10001
@@ -152,7 +155,7 @@ void say(const char *fmt, ...)
         log_text[n + 1] = '\0';
     }
 }
-/* What arrange() reaches with no program on any screen. */
+/* What the handoff reaches with no program on any screen. */
 void screen_flush(void) {}
 int screen_refresh(void) { return 1; }
 int screen_places(struct screen_output *out, int max) { (void)out; (void)max; return 0; }
@@ -185,10 +188,8 @@ int apps_display_watch_open(void) { abort(); }
 int apps_display_watch_drain(int fd) { (void)fd; abort(); }
 void apps_display_ready(void) {}
 void apps_tick(void) {}
-int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
-{ (void)name; (void)target; (void)own_tor; if (size) why[0] = '\0'; return -1; }
-int apps_action(const char *action, const char *name, char *why, size_t size)
-{ (void)action; (void)name; (void)why; (void)size; return -1; }
+int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
+{ (void)action; (void)name; (void)target; if (size) why[0] = '\0'; return -1; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; return -1; }
 
@@ -240,6 +241,27 @@ static int fixture_open(const char *path, int flags, ...)
     errno = ENOENT;
     return -1;
 }
+static int fixture_write_file(int dirfd, const char *path, const char *text)
+{
+    static const char cg[] = "/sys/fs/cgroup/";
+    char mapped[1400];
+    if (!strcmp(path, "/sys/power/state") || !strcmp(path, "/sys/power/mem_sleep")) {
+        int fd = fixture_open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return -1;
+        size_t len = strlen(text);
+        ssize_t n = fixture_write(fd, text, len);
+        int err = n < 0 ? errno : (size_t)n != len ? EIO : 0;
+        fixture_close(fd);
+        if (err) { errno = err; return -1; }
+        return 0;
+    }
+    if (!strncmp(path, cg, sizeof cg - 1)) {
+        snprintf(mapped, sizeof mapped, "%s/%s", root, path + sizeof cg - 1);
+        return base_write_file(dirfd, mapped, text);
+    }
+    return base_write_file(dirfd, path, text);
+}
+
 static int fixture_read_line(const char *path, char *out, size_t size)
 {
     char mapped[1400];
@@ -340,6 +362,9 @@ static void reset_case(void)
     nplaces = 0;
     focus_place = 0;
     lock_due = 0;
+    pending_sleep = SLEEP_NONE;
+    pending_lock_deadline = handoff_deadline = -1;
+    arrange_pending = HANDOFF_NONE;
     open_on_sleep = 1;
     boot_s = 1000;
     mono_s = 100; /* past the boot holdoff */
@@ -439,58 +464,36 @@ int main(int argc, char **argv)
     assert(suspend_failures == 0 && lid_check_at < 0 && logged("the lid is open"));
     puts("PASS the lid opened: nothing due, the count of refusals cleared");
 
-    reset_case(); lid_holdoff = 0; lid_holdoff_until = 0;
-    {
-        /* The lock program there but silent: 5 s, then on. */
-        int pair[2];
-        assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
-        locked = 1;
-        lock_shown = 0;
-        locker.pid = 4242;
-        locker.ctl = pair[0];
-        double t0 = mono_s;
-        lock_wait();
-        assert(mono_s - t0 >= LOCK_WAIT_MS / 1e3 && polls >= 1 && logged("not on the screen after 5.0 s"));
-        locker.pid = 0;
-        close(pair[0]);
-        close(pair[1]);
-    }
-    puts("PASS before a sleep the lock gets 5 s (logind's InhibitDelayMaxSec), then the sleep goes on, said");
-
-    /* Under PID 1's main loop, lock_wait_begin never blocks on locker.ctl:
+    /* Under PID 1's main loop, queuing sleep never blocks on locker.ctl:
      * late "locked" triggers pending_sleep_step immediately; a hung locker
      * proceeds at pending_lock_deadline with zero blocking poll() calls. */
     {
         int pair[2];
         assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
         reset_case(); lid_holdoff = 0; lid_holdoff_until = 0; lid_shut = 1;
-        in_main_loop = 1;
-        locked = 1;
-        lock_shown = 0;
+        locked = LOCK_STARTING;
         locker.pid = 4243;
         locker.ctl = pair[0];
         polls = 0;
         lid_changed(1);
         assert(polls == 0 && sleeps == 0 && pending_sleep == SLEEP_LID && pending_lock_deadline > fixture_monotonic_ms());
-        assert(pending_sleep_step(fixture_monotonic_ms() + 100.0) == 0 && sleeps == 0);
+        assert(pending_sleep_step(fixture_monotonic_ms() + 100.0, SLEEP_NONE) == 0 && sleeps == 0);
         assert(send(pair[1], "locked", 6, 0) == 6);
         message(&locker);
-        assert(lock_shown == 1 && pending_sleep_step(fixture_monotonic_ms() + 100.0) == 1);
+        assert(locked == LOCK_RENDERED && pending_sleep_step(fixture_monotonic_ms() + 100.0, SLEEP_NONE) == 1);
         assert(sleeps == 1 && pending_sleep == SLEEP_NONE && polls == 0);
 
         reset_case(); lid_holdoff = 0; lid_holdoff_until = 0; lid_shut = 1;
-        locked = 1;
-        lock_shown = 0;
+        locked = LOCK_STARTING;
         locker.pid = 4244;
         locker.ctl = pair[0];
         polls = 0;
         lid_changed(1);
         assert(polls == 0 && sleeps == 0 && pending_sleep == SLEEP_LID);
         double dl = pending_lock_deadline;
-        assert(pending_sleep_step(dl - 1.0) == 0 && sleeps == 0);
-        assert(pending_sleep_step(dl + 1.0) == 1 && sleeps == 1 && pending_sleep == SLEEP_NONE && polls == 0);
+        assert(pending_sleep_step(dl - 1.0, SLEEP_NONE) == 0 && sleeps == 0);
+        assert(pending_sleep_step(dl + 1.0, SLEEP_NONE) == 1 && sleeps == 1 && pending_sleep == SLEEP_NONE && polls == 0);
         assert(logged("not on the screen after 5.0 s"));
-        in_main_loop = 0;
         locker.pid = 0;
         locker.ctl = -1;
         close(pair[0]);
@@ -634,12 +637,13 @@ int main(int argc, char **argv)
         assert(sigterm_count == 1 && last_killed_pid == 7777 && sigkill_count == 0);
         assert(!ext->holding && !ext->caps_owned && !caps_owner_state && ext->stop_deadline > fixture_monotonic_ms());
         assert(locked && sleeps == 0 && lid_check_at > fixture_monotonic_ms());
-        freeze(ext); /* must not freeze while stopping on lid close */
+        frame_set_frozen(ext, 1); /* must not freeze while stopping on lid close */
         assert(!ext->frozen && file_number("extcg/cgroup.freeze") == 0);
         /* Once extdisplay exits, the next lid check suspends cleanly. */
         ext->pid = 0;
         tasks[0].depth = 0;
         places[0].task = NULL;
+        handoff_step(fixture_monotonic_ms(), HANDOFF_ARRANGE);
         lid_changed(0);
         assert(sleeps == 1 && !lid_shut);
 

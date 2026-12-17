@@ -323,8 +323,8 @@ static void test_switcher(void)
     struct doc *c = open_text("sw-c.txt", "c\n")->doc;
     /* Ctrl+Tab: the last used ones first, the previous selected. */
     key('\t', KEYS_CTRL);
-    CHECK(switcher_open() && doc_switcher.n == 3 && doc_switcher.list[0] == c && doc_switcher.list[1] == b &&
-          doc_switcher.sel == 1);
+    CHECK(switcher_open() && doc_switcher.rows.count == 3 && doc_switcher.list[0] == c && doc_switcher.list[1] == b &&
+          doc_switcher.rows.selected == 1);
     draw();
     int row = row_from(4, "sw-b.txt"); /* below the tab bar: the list */
     CHECK(row >= 4 && grid[row][col_of(row, "sw-b.txt")].bg == C_FOCUS && row_from(4, "sw-c.txt") == row - 1);
@@ -333,27 +333,27 @@ static void test_switcher(void)
     /* Tab again with Ctrl held: on, round. */
     key('\t', KEYS_CTRL);
     key('\t', KEYS_CTRL);
-    CHECK(doc_switcher.sel == 2);
+    CHECK(doc_switcher.rows.selected == 2);
     key('\t', KEYS_CTRL);
-    CHECK(doc_switcher.sel == 0);
+    CHECK(doc_switcher.rows.selected == 0);
     key('\t', KEYS_CTRL | KEYS_SHIFT);
-    CHECK(doc_switcher.sel == 2);
+    CHECK(doc_switcher.rows.selected == 2);
     release_ctrl();
     CHECK(cur_tab()->doc == a);
     /* Ctrl+Shift+Tab opens at the one before the last. */
     key('\t', KEYS_CTRL | KEYS_SHIFT);
-    CHECK(doc_switcher.sel == 1);
+    CHECK(doc_switcher.rows.selected == 1);
     /* Up, Down, Home, End; a letter: the next whose name starts so. */
     key(K_EOL, KEYS_CTRL);
-    CHECK(doc_switcher.sel == 2);
+    CHECK(doc_switcher.rows.selected == 2);
     key(K_BOL, KEYS_CTRL);
-    CHECK(doc_switcher.sel == 0);
+    CHECK(doc_switcher.rows.selected == 0);
     key(K_DOWN, KEYS_CTRL);
-    CHECK(doc_switcher.sel == 1);
+    CHECK(doc_switcher.rows.selected == 1);
     key(K_UP, KEYS_CTRL);
-    CHECK(doc_switcher.sel == 0);
+    CHECK(doc_switcher.rows.selected == 0);
     key('s', KEYS_CTRL);
-    CHECK(doc_switcher.sel == 1);
+    CHECK(doc_switcher.rows.selected == 1);
     /* Esc: nothing switched. */
     key(27, KEYS_CTRL);
     CHECK(!switcher_open() && cur_tab()->doc == a);
@@ -361,9 +361,9 @@ static void test_switcher(void)
     CHECK(cur_tab()->doc == a);
     /* Ctrl+W closes the selected document; the list stays. */
     key('\t', KEYS_CTRL);
-    CHECK(doc_switcher.list[doc_switcher.sel] == b);
+    CHECK(doc_switcher.list[doc_switcher.rows.selected] == b);
     key('w', KEYS_CTRL);
-    CHECK(ndocs == 2 && switcher_open() && doc_switcher.n == 2 && !doc_for_path(at_dir("sw-b.txt")));
+    CHECK(ndocs == 2 && switcher_open() && doc_switcher.rows.count == 2 && !doc_for_path(at_dir("sw-b.txt")));
     release_ctrl();
     CHECK(cur_tab()->doc == c);
     /* A click on a row switches to it. */
@@ -380,7 +380,7 @@ static void test_switcher(void)
     CHECK(!switcher_open() && cur_tab()->doc == a && cur_tab()->cursor == 1);
     /* From View > Last Used Views: no Ctrl to release; Enter switches. */
     editor_dispatch(EA_LAST_USED, active, 0);
-    CHECK(switcher_open() && doc_switcher.sel == 1);
+    CHECK(switcher_open() && doc_switcher.rows.selected == 1);
     release_ctrl();
     CHECK(switcher_open());
     key('\n', 0);
@@ -440,7 +440,7 @@ static void test_scrollbar(void)
     pointer_at(g.x + 2, g.y + g.slider_a, BTN_LEFT, 1, 1, 1, 0, 0);
     pointer_at(g.x + 2, g.y + g.slider_a + 5, 0, 0, 0, 1, 0, 0);
     pointer_at(g.x + 2, g.y + g.slider_a + 5, BTN_LEFT, 0, 0, 0, 0, 0);
-    CHECK(line_of(d, t->top) > before + 50 && !scroll_drag.on && t->cursor == cursor);
+    CHECK(line_of(d, t->top) > before + 50 && capture == CAP_NONE && t->cursor == cursor);
     puts("PASS mini-map (Kate's default, 60 pixels): the document's text in its colours, the visible part "
          "highlighted, modified and saved lines in its margin, a click jumps there, the slider drags the view");
 
@@ -458,7 +458,7 @@ static void test_scrollbar(void)
     CHECK(t->cursor == line_start(d, 200));
     draw();
     int y0, h;
-    text_rows(0, &y0, &h);
+    { struct view_geom geom = view_geometry(0, tab_of(0)); y0 = geom.y; h = geom.rows; }
     int brow = -1;
     for (int r = 0; r < h; r++) {
         if (grid[y0 + r][gutter(t) + 2].bg == theme_mix(C_LINE, C_BOOKMARK, 26)) brow = r;
@@ -572,12 +572,12 @@ static void test_wrapped_scrollbar(void)
     size_t max = g.max;
     draw();
     click(g.x + 1, g.y + g.slider_a, BTN_LEFT, 1, 1);
-    CHECK(scroll_drag.on);
+    CHECK(capture == CAP_SCROLL);
     pointer_at(g.x + 1, g.y + g.slider_a + 2, 0, 0, 0, 1, 0, 0);
     scroll_geometry(0, t, &g);
     CHECK(g.max == max && g.value > 10 && t->top == 0 && t->sub == (int)g.value);
     click(g.x + 1, g.y + g.slider_a, BTN_LEFT, 0, 0);
-    CHECK(!scroll_drag.on);
+    CHECK(capture == CAP_NONE);
     puts("PASS wrapped mini-map: visual total, smooth subrow jumping and stable drag range");
 }
 
@@ -692,12 +692,14 @@ static void test_menus_views_zoom(void)
      * Esc closes it. */
     draw();
     CHECK(row_has(1, " File  Edit  Selection  Go  View  LSP Client  Tools  Sessions "));
-    CHECK(strcmp(EDITOR_MNEMONICS, "fecgvlti") == 0 && EDITOR_MENUS == 8);
+    const char *alt_keys = "fecgvlti";
+    CHECK(EDITOR_MENUS == 8);
     const char *items[] = { "Save As...", "Paste Selection", "Select All", "Quick Open", "Split View",
                             "Language Server...", "Reopen with Encoding", "Manage Sessions" };
     for (int i = 0; i < EDITOR_MENUS; i++) {
         push(27, 0, NULL);
-        key(EDITOR_MNEMONICS[i], KEYS_ALT);
+        CHECK(editor_titles[i].alt == alt_keys[i]);
+        key(alt_keys[i], KEYS_ALT);
         CHECK(qhead == qtail && on_screen(items[i]) >= 2);
         draw();
         CHECK(on_screen(items[i]) < 0);
@@ -759,7 +761,8 @@ static void test_menus_views_zoom(void)
         int found = 0;
         for (size_t k = 0; k < menu->count; k++) {
             const struct ui_command *c = &menu->commands[k];
-            found |= c->id == where[i].action && strcmp(command_label(menu, c), where[i].label) == 0 &&
+            const char *lbl = c->label ? c->label(c->id, menu->arg) : c->name ? _(c->name) : "";
+            found |= c->id == where[i].action && strcmp(lbl, where[i].label) == 0 &&
                      strcmp(c->shortcut, where[i].keys) == 0;
         }
         if (!found) printf("  %s is not in menu %d with %s\n", where[i].label, where[i].menu, where[i].keys);
@@ -791,8 +794,9 @@ static void test_menus_views_zoom(void)
     key('v', KEYS_ALT);
     CHECK(qhead == qtail && t->wrap != wrap);
     const struct ui_command_set *bookmarks = editor_menu_set(SUB_BOOKMARKS);
-    CHECK(bookmarks->count == 6 && strcmp(command_label(bookmarks, &bookmarks->commands[4]), "1 - \"one\"") == 0 &&
-          strcmp(command_label(bookmarks, &bookmarks->commands[5]), "4 - \"four\"") == 0);
+    const char *bm4 = bookmarks->commands[4].label ? bookmarks->commands[4].label(bookmarks->commands[4].id, bookmarks->arg) : "";
+    const char *bm5 = bookmarks->commands[5].label ? bookmarks->commands[5].label(bookmarks->commands[5].id, bookmarks->arg) : "";
+    CHECK(bookmarks->count == 6 && strcmp(bm4, "1 - \"one\"") == 0 && strcmp(bm5, "4 - \"four\"") == 0);
     for (int i = 0; i < 12; i++) push(K_DOWN, 0, NULL); /* to Bookmarks */
     push('\n', 0, NULL);
     for (int i = 0; i < 5; i++) push(K_DOWN, 0, NULL); /* to "4 - "four"" */
@@ -848,8 +852,8 @@ static void test_menus_views_zoom(void)
     pointer_at(10, 6, 0, 0, 0, 0, -1, KEYS_CTRL);
     pointer_at(10, 6, 0, 0, 0, 0, -1, KEYS_CTRL);
     CHECK(t->font_px == 16 && font_stub_px == 16);
-    int cw, ch, top;
-    CHECK(content_metrics(0, &cw, &ch, &top) && cw == 9 && ch == 18);
+    struct view_geom geom = view_geometry(0, t);
+    CHECK(geom.own_font && geom.cw == 9 && geom.ch == 18);
     /* Bold, italic and underline reach the font with the run they style. */
     nfont_runs = 0;
     draw();
@@ -894,13 +898,12 @@ static void test_default_tool_view(void)
     int row = row_from(4, "first.txt");
     CHECK(row_has(2, "Documents") && grid[2][1].bg == C_BORDER && row_has(3, "New") && row >= 4 &&
           grid[row][col_of(row, "first.txt")].bg == C_FOCUS);
-    int y0, h;
-    text_rows(0, &y0, &h);
+    int y0 = view_geometry(0, tab_of(0)).y;
     CHECK(space_rect(0).x == SIDE_W + 1 && grid[y0][SIDE_W + 1 + gutter(t)].cp == 'f');
     if (is_root) {
         /* Hidden (Show Sidebars), quit: the next start restores it hidden. */
         key('f', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT);
-        CHECK(!sidebar && session_quit());
+        CHECK(!sidebar && ask_quit(0));
         reset();
         sidebar = edit_defaults_sidebar;
         side_view = edit_defaults_side_view;
@@ -910,7 +913,7 @@ static void test_default_tool_view(void)
         CHECK(!session_blocked && ndocs == 1 && !sidebar);
         /* Shown again from View > Tool Views: so at the next start. */
         editor_dispatch(EA_DOCUMENTS, active, 0);
-        CHECK(sidebar && side_view == SIDE_DOCUMENTS && session_quit());
+        CHECK(sidebar && side_view == SIDE_DOCUMENTS && ask_quit(0));
         reset();
         sidebar = 0; /* whatever it was: the session's applies */
         side_view = edit_defaults_side_view;
@@ -940,8 +943,7 @@ static void test_icon_border(void)
     key(K_F1 + 5, 0); /* F6 */
     CHECK(t->icons && gutter(t) == 4 + ICON_COLS);
     draw();
-    int y0, h;
-    text_rows(0, &y0, &h);
+    int y0 = view_geometry(0, tab_of(0)).y;
     /* The icon border, then the folding markers' column, the numbers, the
      * modification markers' column, the text. */
     CHECK(grid[y0][0].bg == C_BORDER && grid[y0][1].bg == C_BORDER && grid[y0][4].cp == '1' && grid[y0][6].cp == 'z');
@@ -986,9 +988,9 @@ static void test_line_markers(void)
     CHECK(LINE_MODIFICATION == 1);
     struct tab *t = open_text("marks.txt", "a0\na1\na2\na3\na4\na5\na6\na7\na8\na9\n");
     struct doc *d = t->doc;
-    int y0, h, g = gutter(t);
+    int y0, g = gutter(t);
     draw();
-    text_rows(0, &y0, &h);
+    y0 = view_geometry(0, tab_of(0)).y;
     for (int r = 0; r < 10; r++) CHECK(grid[y0 + r][g - 1].cp != 0x258C);
     t->cursor = t->anchor = line_end(d, 2);
     keys("x");
@@ -1017,7 +1019,7 @@ static void test_line_markers(void)
     memset(long_line, 'w', 300);
     long_line[300] = '\0';
     t->cursor = t->anchor = line_end(d, 0);
-    type_text(active, t, long_line, 300);
+    mc_apply(t, &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = long_line, .len = 300 });
     t->cursor = t->anchor = 0;
     show_cursor(0, t, 0);
     draw();

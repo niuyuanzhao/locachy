@@ -55,106 +55,12 @@ static void on_bl_rc(const char *name, const char *value, void *arg)
     }
 }
 
-/* systemd's path_compare (src/basic/path-util.c): component by component,
- * a prefix and a shorter component first; the order udev enumerates in. */
-static int syspath_compare(const char *a, const char *b)
-{
-    for (;;) {
-        a += strspn(a, "/");
-        b += strspn(b, "/");
-        size_t j = strcspn(a, "/"), k = strcspn(b, "/");
-        if (j == 0 || k == 0) return (j != 0) - (k != 0);
-        int r = memcmp(a, b, j < k ? j : k);
-        if (r != 0) return r;
-        if (j != k) return j < k ? -1 : 1;
-        a += j;
-        b += k;
-    }
-}
-
 enum { BL_UNUSABLE, BL_RAW, BL_RAW_ENABLED, BL_PLATFORM, BL_FIRMWARE };
 
-static int backlight_rank(const char *name)
-{
-    char text[32];
-    if (base_read_attr(BACKLIGHT_CLASS_DIR, name, "type", text, sizeof text) != 0)
-        return BL_UNUSABLE;
-    if (strcmp(text, "firmware") == 0) return BL_FIRMWARE;
-    if (strcmp(text, "platform") == 0) return BL_PLATFORM;
-    if (strcmp(text, "raw") != 0) return BL_UNUSABLE;
-    /* The parent of a raw backlight a DRM driver registers is the connector. */
-    return base_read_attr(BACKLIGHT_CLASS_DIR, name, "device/enabled", text, sizeof text) == 0 &&
-           strcmp(text, "enabled") == 0 ? BL_RAW_ENABLED : BL_RAW;
-}
-
-/* The /sys/class/backlight device, ported from gnome-settings-daemon
- * plugins/power/gsd-backlight.c (gsd_backlight_udev_resolve,
- * gsd_backlight_udev_get_raw). It follows the kernel ABI
- * Documentation/ABI/stable/sysfs-class-backlight, attribute "type": "firmware
- * control should be preferred to platform control should be preferred to raw
- * control". So a firmware device, else a platform one, else a raw device whose
- * parent (the DRM connector, for backlights a GPU driver registers) reads
- * enabled == "enabled", which picks the lit panel on hybrid graphics, else the
- * first raw one. gsd takes the first match in udev's enumeration order, which
- * sorts by device path (systemd sd-device-enumerator, device_compare with
- * path_compare); here too the device whose resolved sysfs path sorts first
- * wins among equals. A device needs a readable max_brightness above 0. */
-static int find_sysfs_backlight(char *dir_out, size_t size, int *max_out)
-{
-    DIR *d = opendir(BACKLIGHT_CLASS_DIR);
-    struct dirent *e;
-    int best_rank = BL_UNUSABLE, best_max = 0;
-    char best_real[PATH_MAX] = "";
-    dir_out[0] = '\0';
-    while (d && (e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
-        int rank = backlight_rank(e->d_name);
-        char path[PATH_MAX], real[PATH_MAX];
-        if (rank == BL_UNUSABLE || rank < best_rank) continue;
-        long long mv;
-        if (base_read_attr_ll(BACKLIGHT_CLASS_DIR, e->d_name, "max_brightness", &mv) < 0 || mv <= 0 || mv > INT_MAX) continue;
-        int n = snprintf(path, sizeof path, "%s/%s", BACKLIGHT_CLASS_DIR, e->d_name);
-        if (n <= 0 || (size_t)n >= sizeof path || (size_t)n >= size || !realpath(path, real)) continue;
-        if (rank == best_rank && syspath_compare(real, best_real) >= 0) continue;
-        best_rank = rank;
-        best_max = (int)mv;
-        memcpy(best_real, real, sizeof best_real);
-        memcpy(dir_out, path, (size_t)n + 1);
-    }
-    if (d) closedir(d);
-    if (max_out) *max_out = best_max;
-    return best_max > 0 ? 0 : -1;
-}
-
-static int open_profile_hidraw(struct hidraw_bl_spec *sp_out)
-{
-    struct hidraw_bl_spec sp = { 0 };
-    rc_read(on_bl_rc, &sp);
-    if (!sp.valid) return -1;
-    DIR *d = opendir("/sys/class/hidraw");
-    struct dirent *e;
-    while (d && (e = readdir(d)) != NULL) {
-        if (strncmp(e->d_name, "hidraw", 6) != 0) continue;
-        char dev[96];
-        snprintf(dev, sizeof dev, "/dev/%.64s", e->d_name);
-        int fd = open(dev, O_RDWR | O_CLOEXEC);
-        if (fd < 0) continue;
-        struct hidraw_devinfo info = { 0 };
-        if (ioctl(fd, HIDIOCGRAWINFO, &info) == 0 &&
-            (uint16_t)info.vendor == (uint16_t)sp.vid &&
-            (uint16_t)info.product == (uint16_t)sp.pid) {
-            closedir(d);
-            if (sp_out) *sp_out = sp;
-            return fd;
-        }
-        close(fd);
-    }
-    if (d) closedir(d);
-    return -1;
-}
-
 /* The panel backlight: the profile's hidraw device (hidraw >= 0, the caller
- * closes it), or the sysfs device in dir. */
+ * closes it), or the sysfs device in dir (ported from gnome-settings-daemon
+ * gsd-backlight.c: firmware > platform > enabled raw > raw, tie-broken by
+ * resolved sysfs path order). */
 struct panel_backlight {
     int hidraw;
     struct hidraw_bl_spec spec;
@@ -165,12 +71,72 @@ struct panel_backlight {
 static int panel_backlight(struct panel_backlight *bl)
 {
     bl->dir[0] = '\0';
-    bl->hidraw = open_profile_hidraw(&bl->spec);
-    if (bl->hidraw >= 0) {
-        bl->max = (int)bl->spec.max_lvl;
-        return 0;
+    bl->hidraw = -1;
+    bl->spec = (struct hidraw_bl_spec){ 0 };
+    rc_read(on_bl_rc, &bl->spec);
+    if (bl->spec.valid) {
+        DIR *hd = opendir("/sys/class/hidraw");
+        struct dirent *e;
+        while (hd && (e = readdir(hd)) != NULL) {
+            if (strncmp(e->d_name, "hidraw", 6) != 0) continue;
+            char dev[96];
+            snprintf(dev, sizeof dev, "/dev/%.64s", e->d_name);
+            int fd = open(dev, O_RDWR | O_CLOEXEC);
+            if (fd < 0) continue;
+            struct hidraw_devinfo info = { 0 };
+            if (ioctl(fd, HIDIOCGRAWINFO, &info) == 0 &&
+                (uint16_t)info.vendor == (uint16_t)bl->spec.vid &&
+                (uint16_t)info.product == (uint16_t)bl->spec.pid) {
+                closedir(hd);
+                bl->hidraw = fd;
+                bl->max = (int)bl->spec.max_lvl;
+                return 0;
+            }
+            close(fd);
+        }
+        if (hd) closedir(hd);
     }
-    return find_sysfs_backlight(bl->dir, sizeof bl->dir, &bl->max);
+    DIR *d = opendir(BACKLIGHT_CLASS_DIR);
+    struct dirent *e;
+    int best_rank = BL_UNUSABLE, best_max = 0;
+    char best_real[PATH_MAX] = "";
+    while (d && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char text[32];
+        int rank = BL_UNUSABLE;
+        if (base_read_attr(BACKLIGHT_CLASS_DIR, e->d_name, "type", text, sizeof text) == 0) {
+            if (strcmp(text, "firmware") == 0) rank = BL_FIRMWARE;
+            else if (strcmp(text, "platform") == 0) rank = BL_PLATFORM;
+            else if (strcmp(text, "raw") == 0)
+                rank = base_read_attr(BACKLIGHT_CLASS_DIR, e->d_name, "device/enabled", text, sizeof text) == 0 &&
+                       strcmp(text, "enabled") == 0 ? BL_RAW_ENABLED : BL_RAW;
+        }
+        char path[PATH_MAX], real[PATH_MAX];
+        if (rank == BL_UNUSABLE || rank < best_rank) continue;
+        long long mv;
+        if (base_read_attr_ll(BACKLIGHT_CLASS_DIR, e->d_name, "max_brightness", &mv) < 0 || mv <= 0 || mv > INT_MAX) continue;
+        int n = snprintf(path, sizeof path, "%s/%s", BACKLIGHT_CLASS_DIR, e->d_name);
+        if (n <= 0 || (size_t)n >= sizeof path || !realpath(path, real)) continue;
+        if (rank == best_rank) {
+            const char *a = real, *b = best_real;
+            int cmp = 0;
+            for (;;) {
+                a += strspn(a, "/"); b += strspn(b, "/");
+                size_t j = strcspn(a, "/"), k = strcspn(b, "/");
+                if (!j || !k) { cmp = (j != 0) - (k != 0); break; }
+                cmp = memcmp(a, b, j < k ? j : k);
+                if (cmp || j != k) { if (!cmp) cmp = j < k ? -1 : 1; break; }
+                a += j; b += k;
+            }
+            if (cmp >= 0) continue;
+        }
+        best_rank = rank; best_max = (int)mv;
+        memcpy(best_real, real, sizeof best_real);
+        memcpy(bl->dir, path, (size_t)n + 1);
+    }
+    if (d) closedir(d);
+    bl->max = best_max;
+    return best_max > 0 ? 0 : -1;
 }
 
 int base_brightness_get(int *cur, int *max_val)
@@ -211,43 +177,35 @@ static int brightness_transform(const char *original, size_t length, int exists,
     return 0;
 }
 
-static void save_brightness_pct(int pct)
-{
-    if ((mkdir("/var/lib/locachy", 0755) < 0 && errno != EEXIST) ||
-        conf_transaction(SAVED_BRIGHTNESS, brightness_transform, &pct) < 0)
-        say("Cannot save brightness: %s", strerror(errno));
-}
-
 int base_brightness_set(int target, int max_ref)
 {
     struct panel_backlight bl;
     if (panel_backlight(&bl) < 0) return -1;
+    int mv = bl.max, v;
     if (bl.hidraw >= 0) {
-        int m = bl.max;
-        int lvl = max_ref > 0 && max_ref != m ? (target * m + max_ref / 2) / max_ref : target;
-        if (lvl < 0) lvl = 0;
-        if (lvl > m) lvl = m;
-        uint8_t cmd[2] = { (uint8_t)bl.spec.write_reg, (uint8_t)(lvl * (int)bl.spec.scale) };
+        v = max_ref > 0 && max_ref != mv ? (target * mv + max_ref / 2) / max_ref : target;
+        v = base_clamp(v, 0, mv);
+        uint8_t cmd[2] = { (uint8_t)bl.spec.write_reg, (uint8_t)(v * (int)bl.spec.scale) };
         ssize_t w = write(bl.hidraw, cmd, sizeof cmd);
         close(bl.hidraw);
         if (w != sizeof cmd) return -1;
-        save_brightness_pct((lvl * 100 + m / 2) / m);
-        return 0;
+    } else {
+        char bpath[PATH_MAX + 16], out[32];
+        v = max_ref > 0 && max_ref != mv ? (int)((long long)target * mv / max_ref) : target;
+        if (v < 1 && mv > 1) v = 1;
+        if (v > mv) v = mv;
+        snprintf(bpath, sizeof bpath, "%s/brightness", bl.dir);
+        int fd = open(bpath, O_WRONLY | O_CLOEXEC);
+        if (fd < 0) return -1;
+        int len = snprintf(out, sizeof out, "%d\n", v);
+        ssize_t w = write(fd, out, (size_t)len);
+        close(fd);
+        if (w <= 0) return -1;
     }
-
-    char bpath[PATH_MAX + 16], out[32];
-    int mv = bl.max;
-    int v = max_ref > 0 && max_ref != mv ? (int)((long long)target * mv / max_ref) : target;
-    if (v < 1 && mv > 1) v = 1;
-    if (v > mv) v = mv;
-    snprintf(bpath, sizeof bpath, "%s/brightness", bl.dir);
-    int fd = open(bpath, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    int len = snprintf(out, sizeof out, "%d\n", v);
-    ssize_t w = write(fd, out, (size_t)len);
-    close(fd);
-    if (w <= 0) return -1;
-    save_brightness_pct((v * 100 + mv / 2) / mv);
+    int pct = (v * 100 + mv / 2) / mv;
+    if ((mkdir("/var/lib/locachy", 0755) < 0 && errno != EEXIST) ||
+        conf_transaction(SAVED_BRIGHTNESS, brightness_transform, &pct) < 0)
+        say("Cannot save brightness: %s", strerror(errno));
     return 0;
 }
 

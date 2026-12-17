@@ -115,11 +115,9 @@ static void overlay_on_stop(int sig)
     errno = error;
 }
 
-int wl_overlay_stop_requested(void) { return overlay_stop != 0; }
-
 static int overlay_finished(const struct wl_overlay_globals *g)
 {
-    return *g->finished || ((g->run_spec->flags & WL_OVERLAY_STOP_SIGNALS) && wl_overlay_stop_requested());
+    return *g->finished || ((g->run_spec->flags & WL_OVERLAY_STOP_SIGNALS) && overlay_stop != 0);
 }
 
 static int wl_overlay_pump(struct wl_overlay_globals *g, double deadline, struct pollfd *extra, int stop_fd)
@@ -196,6 +194,7 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer, uin
     }
     o->configured = 1;
     if (o->ops && o->ops->configured) o->ops->configured(o, resized, o->arg);
+    else if (o->owner->configured) o->owner->configured(o, resized);
 }
 
 static void layer_closed(void *data, struct zwlr_layer_surface_v1 *layer)
@@ -204,6 +203,7 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *layer)
     (void)layer;
     o->configured = 0;
     if (o->ops && o->ops->closed) o->ops->closed(o, o->arg);
+    else if (o->owner->finished) *o->owner->finished = 1;
 }
 
 static void preferred_scale(void *data, struct wp_fractional_scale_v1 *scale, uint32_t scale120)
@@ -214,6 +214,7 @@ static void preferred_scale(void *data, struct wp_fractional_scale_v1 *scale, ui
     o->scale120 = scale120;
     o->dirty = 1;
     if (o->ops && o->ops->scaled) o->ops->scaled(o, o->arg);
+    else if (o->owner->scaled) o->owner->scaled(o);
 }
 
 int wl_layer_surface_open(struct wl_layer_output *o, const struct wl_overlay_globals *g,
@@ -296,24 +297,6 @@ void wl_layer_surface_resize(struct wl_layer_output *o, uint32_t w, uint32_t h, 
         zwlr_layer_surface_v1_set_exclusive_zone(o->layer, exclusive);
     }
     if (resized || exclusive_changed) wl_surface_commit(o->surf);
-}
-
-static void overlay_configured(struct wl_layer_output *o, int resized, void *arg)
-{
-    (void)arg;
-    if (o->owner->configured) o->owner->configured(o, resized);
-}
-
-static void overlay_scaled(struct wl_layer_output *o, void *arg)
-{
-    (void)arg;
-    if (o->owner->scaled) o->owner->scaled(o);
-}
-
-static void overlay_closed(struct wl_layer_output *o, void *arg)
-{
-    (void)arg;
-    if (o->owner->finished) *o->owner->finished = 1;
 }
 
 static void overlay_corner_hole(struct wl_layer_output *o, struct wl_region *region, void *arg)
@@ -430,12 +413,12 @@ int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s
     g->registry = g->display ? wl_display_get_registry(g->display) : NULL;
     if (!g->registry || wl_registry_add_listener(g->registry, &reg_listener, g) != 0 ||
         wl_display_roundtrip(g->display) < 0 || wl_display_roundtrip(g->display) < 0) {
-        if (stop_signals && wl_overlay_stop_requested()) { status = 0; goto done; }
+        if (stop_signals && overlay_stop) { status = 0; goto done; }
         say("%s: cannot connect to the compositor: %s", s->name, strerror(errno));
         goto done;
     }
     g->collecting_outputs = 0;
-    if (stop_signals && wl_overlay_stop_requested()) { status = 0; goto done; }
+    if (stop_signals && overlay_stop) { status = 0; goto done; }
     unsigned have = g->available;
     if (g->windows && g->windows->mgr) have |= WL_OVERLAY_WINDOWS;
     if (g->listed.list) have |= WL_OVERLAY_LISTED;
@@ -503,7 +486,6 @@ int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s
     if (status || overlay_finished(g) || (s->flags & WL_OVERLAY_CAPTURE_ONLY)) goto done;
     struct wl_layer_output *focus = s->focus ? s->focus(g, arg) : g->outputs;
     const struct wl_layer_ops layer_ops = {
-        .configured = overlay_configured, .scaled = overlay_scaled, .closed = overlay_closed,
         .input = (s->flags & WL_OVERLAY_INPUT_CORNER_HOLE) ? overlay_corner_hole : NULL,
     };
     int mapped = 0;

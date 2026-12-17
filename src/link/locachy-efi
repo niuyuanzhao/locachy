@@ -15,6 +15,7 @@ Normal boot-image updates keep the existing order (append if missing).
 import argparse
 import json
 from operator import itemgetter
+from functools import partial
 import os
 from pathlib import Path
 import re
@@ -186,7 +187,9 @@ def _entry_target(disk, partition, partuuid, loader):
     return disk, partition, guid, loader
 
 
-def _ensure_entry(target, label, order, found, *, prefer_ordered):
+def _parse_and_ensure(target, label, *, prefer_ordered, order=None, found=None):
+    if order is None or found is None:
+        order, _, found = parse_entries(command(["efibootmgr", "--verbose"]))
     disk, partition, guid, loader = target
     identity = (label, partition, guid, loader.lower())
     for attempt in range(2):
@@ -205,16 +208,14 @@ def _ensure_entry(target, label, order, found, *, prefer_ordered):
     return item["number"], order, found
 
 
-def register(esp, first=False):
-    with locachy_config.file_lock(EFI_LOCK_PATH):
-        return _register(esp, first)
-
-
-def _register(esp, first=False, strip_winmaint=False, winmaint_guid=None, keep_windows_first=False,
-              windows_first=None):
+def _register(esp="/efi", first=False, strip_winmaint=False, winmaint_guid=None, keep_windows_first=False,
+              windows_first=None, *, locked=False):
     """LOCachy's entries registered and placed. windows_first: a Boot#### placed
     before them (set_windows_first). keep_windows_first: keep the Windows-first
     entry before them while it still precedes LOCachy, else return RELEASED."""
+    if not locked:
+        with locachy_config.file_lock(EFI_LOCK_PATH):
+            return _register(esp, first, strip_winmaint, winmaint_guid, keep_windows_first, windows_first, locked=True)
     esp_path = Path(os.path.abspath(esp))
     disk, partition, guid = esp_target(esp_path)
     prev_file = esp_path / "EFI/locachy/locachy-prev.efi"
@@ -226,13 +227,10 @@ def _register(esp, first=False, strip_winmaint=False, winmaint_guid=None, keep_w
     target = _entry_target(disk, partition, guid, LOADER)
     prev_target = _entry_target(disk, partition, guid, PREV_LOADER)
     order, _, every_entry = parse_entries(command(["efibootmgr", "--verbose"]))
-    number, _, found = _ensure_entry(target, LABEL, order, every_entry, prefer_ordered=True)
-    prev_number = None
-    if want_prev:
-        prev_number, _, _ = _ensure_entry(prev_target, PREV_LABEL, order, found, prefer_ordered=True)
+    number, _, found = _parse_and_ensure(target, LABEL, prefer_ordered=True, order=order, found=every_entry)
+    prev_number = _parse_and_ensure(prev_target, PREV_LABEL, prefer_ordered=True, order=order, found=found)[0] if want_prev else None
 
-    drop = set()
-    wf_number = windows_first
+    drop, wf_number = set(), windows_first
     if strip_winmaint:
         wguid = winmaint_guid.lower() if winmaint_guid else None
         if wf_number is None and keep_windows_first:
@@ -243,9 +241,9 @@ def _register(esp, first=False, strip_winmaint=False, winmaint_guid=None, keep_w
             if ahead:
                 wf_number = min(ahead, key=order.index)
         for item in every_entry:
-            if item["label"] in (WINMAINT_LABEL, WINFIRST_LABEL) or (wguid and item["guid"] == wguid):
-                if item["number"] not in (number, prev_number, wf_number):
-                    drop.add(item["number"])
+            if (item["label"] in (WINMAINT_LABEL, WINFIRST_LABEL) or (wguid and item["guid"] == wguid)) and \
+                    item["number"] not in (number, prev_number, wf_number):
+                drop.add(item["number"])
 
     wanted = [n for n in order if n not in drop]
     if first:
@@ -275,59 +273,41 @@ def _register(esp, first=False, strip_winmaint=False, winmaint_guid=None, keep_w
     return 0
 
 
-def ensure_first(esp="/efi", winmaint_guid=None, keep_windows_first=False):
-    """Layer-4 heal: keep LOCachy first in BootOrder and strip Maintenance
-    Windows entries (and any Windows entry on winmaint_guid) from BootOrder.
-    keep_windows_first: the Windows-first entry stays first while it precedes
-    LOCachy (RELEASED, with LOCachy first, once it does not)."""
-    with locachy_config.file_lock(EFI_LOCK_PATH):
-        return _register(esp, first=True, strip_winmaint=True, winmaint_guid=winmaint_guid,
-                         keep_windows_first=keep_windows_first)
+register = _register
+ensure_first = partial(_register, first=True, strip_winmaint=True)
 
 
-def set_windows_first(disk, partition, partuuid, esp="/efi", loader=WINMAINT_LOADER):
-    """Create or reuse the Windows-first entry on the Maintenance Windows ESP
-    and put it first in BootOrder, LOCachy's entries right after it (never
-    removed); other Maintenance Windows entries leave BootOrder."""
-    target = _entry_target(disk, partition, partuuid, loader)
-    with locachy_config.file_lock(EFI_LOCK_PATH):
-        require_writable_efivars()
-        order, _, every = parse_entries(command(["efibootmgr", "--verbose"]))
-        number, _, _ = _ensure_entry(target, WINFIRST_LABEL, order, every, prefer_ordered=True)
-        _register(esp, first=True, strip_winmaint=True, winmaint_guid=target[2], windows_first=number)
-        _, _, actual = parse_entries(command(["efibootmgr", "--verbose"]))
-        if not any(i["active"] and (i["number"], *ENTRY_IDENTITY(i))
-                   == (number, WINFIRST_LABEL, target[1], target[2], loader.lower()) for i in actual):
-            raise RuntimeError(f"firmware did not retain the active {WINFIRST_LABEL} entry Boot{number}")
-        return number
-
-
-def set_bootnext_entry(disk, partition, partuuid, label=WINMAINT_LABEL, loader=WINMAINT_LOADER, esp=None):
-    """Register or reuse a Boot#### entry without placing it in BootOrder,
-    verify LOCachy stays first (when esp is given), and set BootNext once."""
+def set_windows_first(disk, partition, partuuid, esp="/efi", loader=WINMAINT_LOADER, *, bootnext=False, label=WINFIRST_LABEL):
+    """Create or reuse a Maintenance Windows entry: either first in BootOrder
+    ahead of LOCachy (default) or BootNext-only outside BootOrder (bootnext=True)."""
     target = _entry_target(disk, partition, partuuid, loader)
     disk, partition, guid, loader = target
     with locachy_config.file_lock(EFI_LOCK_PATH):
         require_writable_efivars()
-        if esp is not None:
-            _register(esp, first=True, strip_winmaint=True, winmaint_guid=guid)
-        order, _, every = parse_entries(command(["efibootmgr", "--verbose"]))
-        number, order, _ = _ensure_entry(target, label, order, every, prefer_ordered=False)
-        if number in order:
-            cleaned = [n for n in order if n != number]
-            if cleaned:
+        if bootnext:
+            if esp is not None:
+                _register(esp, first=True, strip_winmaint=True, winmaint_guid=guid, locked=True)
+            number, order, _ = _parse_and_ensure(target, label, prefer_ordered=False)
+            if number in order and (cleaned := [n for n in order if n != number]):
                 command(["efibootmgr", "--bootorder", ",".join(cleaned)])
-        command(["efibootmgr", "--bootnext", number])
+            command(["efibootmgr", "--bootnext", number])
+        else:
+            number, _, _ = _parse_and_ensure(target, label, prefer_ordered=True)
+            _register(esp, first=True, strip_winmaint=True, winmaint_guid=guid, windows_first=number, locked=True)
         after_order, after_next, actual = parse_entries(command(["efibootmgr", "--verbose"]))
         if not any(i["active"] and (i["number"], *ENTRY_IDENTITY(i))
                    == (number, label, partition, guid, loader.lower()) for i in actual):
             raise RuntimeError(f"firmware did not retain the active {label} entry Boot{number}")
-        if after_next != number:
-            raise RuntimeError(f"firmware did not retain BootNext={number}")
-        if number in after_order:
-            raise RuntimeError(f"entry Boot{number} must not remain in BootOrder")
-        print(f"locachy-efi: BootNext={number} ({label}, {disk} partition {partition} {loader}); BootOrder unchanged")
+        if bootnext:
+            if after_next != number:
+                raise RuntimeError(f"firmware did not retain BootNext={number}")
+            if number in after_order:
+                raise RuntimeError(f"entry Boot{number} must not remain in BootOrder")
+            print(f"locachy-efi: BootNext={number} ({label}, {disk} partition {partition} {loader}); BootOrder unchanged")
         return number
+
+
+set_bootnext_entry = partial(set_windows_first, esp=None, bootnext=True, label=WINMAINT_LABEL)
 
 
 def remove_entry(label=WINMAINT_LABEL, partuuid=None):

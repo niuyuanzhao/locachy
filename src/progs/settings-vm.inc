@@ -122,23 +122,14 @@ static int vm_path_safe(const char *p)
     return !(n >= 3 && strcmp(p + n - 3, "/..") == 0);
 }
 
-static void vm_cfg_init(struct vm_app_cfg *c, const char *kind, const char *os_name)
+/* A name is supplied for a new VM; loaded VMs retain their explicit keys. */
+static void vm_cfg_defaults(struct vm_app_cfg *c, const char *new_name)
 {
-    memset(c, 0, sizeof *c);
-    c->vm_uefi = c->vm_tpm = c->network = -1;
-    if (!kind) return;
-    c->is_vm = 1;
-    base_copy_z(c->vm_kind, sizeof c->vm_kind, kind[0] ? kind : "custom");
-    base_copy_z(c->vm_os, sizeof c->vm_os, (os_name && os_name[0]) ? os_name : "windows");
-    c->network = 1;
-    if (strcmp(c->vm_kind, "winmaint") == 0) {
-        base_copy_z(c->name, sizeof c->name, WINMAINT_APP);
-        base_copy_z(c->vm_os, sizeof c->vm_os, "windows");
+    if (new_name) {
+        *c = (struct vm_app_cfg){ .is_vm = 1, .vm_uefi = -1, .vm_tpm = -1, .network = 1,
+                                 .vm_os = "windows" };
+        base_copy_z(c->name, sizeof c->name, new_name);
     }
-}
-
-static void vm_cfg_fill_shown(struct vm_app_cfg *c)
-{
     if (!c->vm_kind[0]) base_copy_z(c->vm_kind, sizeof c->vm_kind, "custom");
     if (!c->vm_os[0]) base_copy_z(c->vm_os, sizeof c->vm_os,
                                   strcmp(c->vm_kind, "winmaint") == 0 ? "windows" : "linux");
@@ -180,21 +171,19 @@ static void load_vm_apps(void)
     int prev = nvm_apps;
     nvm_apps = 0;
     DIR *d = opendir(VM_CONF_DIR);
-    if (!d) { if (prev != nvm_apps) row_maps_dirty = entries_dirty = 1; return; }
+    if (!d) { if (prev != nvm_apps) entries_dirty = 1; return; }
     struct dirent *e;
     while ((e = readdir(d)) != NULL && nvm_apps < MAX_VM_APPS) {
         size_t len = strlen(e->d_name);
         if (len <= 5 || len - 5 >= sizeof vm_apps[0].name || strcmp(e->d_name + len - 5, ".conf") != 0) continue;
-        struct vm_app_cfg c;
-        vm_cfg_init(&c, NULL, NULL);
+        struct vm_app_cfg c = { .vm_uefi = -1, .vm_tpm = -1, .network = -1 };
         snprintf(c.name, sizeof c.name, "%.*s", (int)(len - 5), e->d_name);
         char path[600], rpath[512];
         snprintf(path, sizeof path, "%.320s/%s", VM_CONF_DIR, e->d_name);
         c.from_file = conf_read(path, on_vm_conf_kv, &c) == 0;
         if (!c.is_vm) continue;
-        if (!c.vm_kind[0]) base_copy_z(c.vm_kind, sizeof c.vm_kind, "custom");
         if (strcmp(c.vm_kind, "winmaint") == 0) continue;
-        vm_cfg_fill_shown(&c);
+        vm_cfg_defaults(&c, NULL);
         snprintf(rpath, sizeof rpath, "%.320s/%.63s.ready", VM_APPS_RUN_DIR, c.name);
         struct stat st;
         c.running = (stat(rpath, &st) == 0);
@@ -202,7 +191,7 @@ static void load_vm_apps(void)
     }
     closedir(d);
     if (nvm_apps > 1) qsort(vm_apps, (size_t)nvm_apps, sizeof vm_apps[0], by_name);
-    if (prev != nvm_apps) row_maps_dirty = entries_dirty = 1;
+    if (prev != nvm_apps) entries_dirty = 1;
 }
 
 static void load_winiso_status(void)
@@ -234,15 +223,6 @@ static void load_winiso_status(void)
         }
     }
 }
-
-static void winiso_done(const struct jobs_row *r, const char *log, int st)
-{
-    (void)r; (void)log;
-    if (st > 0) noticef(_("Windows 11 ISO (%s) downloaded and verified."), winiso_job_lang[0] ? winiso_job_lang : "en-US");
-    winiso_job_lang[0] = '\0';
-}
-
-static inline void winiso_check(void) { poll_settings_jobs(&winiso_job); }
 
 /* Single interactive form for custom, winmaint, and compute VM apps on ui_form_run. */
 static const char *const vm_bus_vals[]    = { "", "virtio", "nvme", "sata" };
@@ -448,21 +428,11 @@ static int vm_form_submit(void *arg)
     return 1;
 }
 
-static int vm_path_accept(const struct ui_field *field, const char *value, void *arg)
-{
-    (void)field; (void)arg;
-    if (!value[0] || vm_path_safe(value)) return 1;
-    set_notice(_("Path must be absolute without '..' or quotes."));
-    return 0;
-}
-
-static const struct ui_field_ops vm_path_ops = { .accept = vm_path_accept };
-
 static int vm_app_form(const struct vm_app_cfg *existing)
 {
     struct vm_form_ctx ctx = { .editing = existing != NULL, .blank_gib = 64 };
     if (ctx.editing) ctx.cfg = *existing;
-    else { vm_cfg_init(&ctx.cfg, "custom", "windows"); vm_cfg_fill_shown(&ctx.cfg); base_copy_z(ctx.cfg.name, sizeof ctx.cfg.name, "win11"); }
+    else vm_cfg_defaults(&ctx.cfg, "win11");
     ctx.orig = ctx.cfg;
     if (!ctx.cfg.from_file) {
         ctx.orig.is_vm = 0; ctx.orig.network = -1;
@@ -516,7 +486,7 @@ static int vm_app_form(const struct vm_app_cfg *existing)
     const char *const nic[] = { _("auto"), vm_nic_vals[1], vm_nic_vals[2] };
     snprintf(ctx.compute_lbl, sizeof ctx.compute_lbl, "%.64s -> %.64s", ctx.cfg.name, ctx.cfg.vm_name[0] ? ctx.cfg.vm_name : ctx.cfg.name);
     const struct ui_field_spec fields[] = {
-        [VF_NAME] = { .id = VF_NAME, .kind = UI_FIELD_TEXT, .label = _("VM app name:"), .flags = ctx.editing ? UI_FIELD_READONLY : 0, .ops = &compute_name_ops,
+        [VF_NAME] = { .id = VF_NAME, .kind = UI_FIELD_TEXT, .label = _("VM app name:"), .flags = ctx.editing ? UI_FIELD_READONLY : 0, .ops = &compute_text_ops,
             .offset = offsetof(struct vm_form_ctx, cfg.name), .size = sizeof ctx.cfg.name },
         [VF_OS] = { .id = VF_OS, .kind = UI_FIELD_CHOICE, .label = _("Guest OS profile:"), .ops = &arrows,
             .offset = offsetof(struct vm_form_ctx, os_i), .size = sizeof ctx.os_i, .options = os, .noptions = 2 },
@@ -524,10 +494,10 @@ static int vm_app_form(const struct vm_app_cfg *existing)
             .offset = offsetof(struct vm_form_ctx, stor_i), .size = sizeof ctx.stor_i, .options = stor + ctx.editing, .noptions = 3 - ctx.editing },
         [VF_BLANK] = { .id = VF_BLANK, .kind = UI_FIELD_INT, .label = _("New disk size:"), .ops = &arrows,
             .offset = offsetof(struct vm_form_ctx, blank_gib), .size = sizeof ctx.blank_gib },
-        [VF_BASE] = { .id = VF_BASE, .kind = UI_FIELD_TEXT, .label = _("Base disk path:"), .ops = &vm_path_ops,
+        [VF_BASE] = { .id = VF_BASE, .group = 3, .kind = UI_FIELD_TEXT, .label = _("Base disk path:"), .ops = &compute_text_ops,
             .offset = offsetof(struct vm_form_ctx, cfg.vm_base), .size = sizeof ctx.cfg.vm_base, .hint = _("(Enter: path to read-only qcow2/raw)"),
             .prompt = _("Base disk path (read-only qcow2/raw): ") },
-        [VF_DISK] = { .id = VF_DISK, .kind = UI_FIELD_TEXT, .label = _("Writable disk path:"), .ops = &vm_path_ops,
+        [VF_DISK] = { .id = VF_DISK, .group = 3, .kind = UI_FIELD_TEXT, .label = _("Writable disk path:"), .ops = &compute_text_ops,
             .offset = offsetof(struct vm_form_ctx, cfg.vm_disk), .size = sizeof ctx.cfg.vm_disk, .hint = _("(Enter: path to qcow2/raw disk)"),
             .prompt = _("Writable disk path (qcow2/raw): ") },
         [VF_ISO] = { .id = VF_ISO, .kind = UI_FIELD_TEXT, .label = _("Install ISO:"),
@@ -607,25 +577,17 @@ static int settings_app_action(const char *action, const char *name, char *why, 
     return base_app_action(action, name, why, size);
 }
 
-static void vm_app_action_row(int idx, const char *action, const char *ok_fmt, const char *err_fmt)
+static void vm_app_action_row(int idx, int stop)
 {
     if (idx < 0 || idx >= nvm_apps) return;
     char name[64], why[160] = "";
     base_copy_z(name, sizeof name, vm_apps[idx].name);
     repeat_reset();
-    if (settings_app_action(action, name, why, sizeof why) == 0) noticef(ok_fmt, name);
-    else noticef(err_fmt, name, why[0] ? why : _("desktop session unavailable"));
+    if (settings_app_action(stop ? "stop" : "open", name, why, sizeof why) == 0)
+        noticef(stop ? _("Requested graceful shutdown for VM '%.40s'.") : _("Opening VM app '%.40s' on desktop."), name);
+    else noticef(stop ? _("Cannot stop VM '%.40s': %.100s") : _("Cannot open VM app '%.40s': %.100s"),
+                 name, why[0] ? why : _("desktop session unavailable"));
     load_vm_apps();
-}
-
-static void vm_app_start_row(int idx)
-{
-    vm_app_action_row(idx, "open", _("Opening VM app '%.40s' on desktop."), _("Cannot open VM app '%.40s': %.100s"));
-}
-
-static void vm_app_stop_row(int idx)
-{
-    vm_app_action_row(idx, "stop", _("Requested graceful shutdown for VM '%.40s'."), _("Cannot stop VM '%.40s': %.100s"));
 }
 
 static void vm_app_remove_row(int idx)
@@ -648,20 +610,12 @@ static void vm_load_winmaint_conf(struct vm_app_cfg *wcfg)
 {
     char path[512];
     snprintf(path, sizeof path, "%.320s/%s.conf", VM_CONF_DIR, WINMAINT_APP);
-    vm_cfg_init(wcfg, NULL, NULL);
+    *wcfg = (struct vm_app_cfg){ .vm_uefi = -1, .vm_tpm = -1, .network = -1 };
     wcfg->from_file = conf_read(path, on_vm_conf_kv, wcfg) == 0;
-    if (!wcfg->from_file) vm_cfg_init(wcfg, "winmaint", "windows");
-    else base_copy_z(wcfg->vm_kind, sizeof wcfg->vm_kind, "winmaint");
-    vm_cfg_fill_shown(wcfg);
+    if (!wcfg->from_file) { wcfg->is_vm = 1; wcfg->network = 1; }
+    base_copy_z(wcfg->vm_kind, sizeof wcfg->vm_kind, "winmaint");
+    vm_cfg_defaults(wcfg, NULL);
     base_copy_z(wcfg->name, sizeof wcfg->name, WINMAINT_APP);
-}
-
-static int winmaint_has_iso(void)
-{
-    if (winiso_st.win_path[0]) return 1;
-    struct vm_app_cfg wcfg;
-    vm_load_winmaint_conf(&wcfg);
-    return wcfg.from_file && wcfg.vm_iso[0] != '\0';
 }
 
 static void winmaint_vm_row(void)
@@ -674,9 +628,13 @@ static void winmaint_vm_row(void)
     load_winiso_status();
     if (!winmaint_created) { set_notice(_("Maintenance Windows is not created yet.")); return; }
     if (!winmaint_tools_ready) { set_notice(_("Install Maintenance Windows packages above first.")); return; }
-    if (winmaint_win_installed == 0 && !winmaint_has_iso()) {
-        set_notice(_("Download the Windows 11 ISO below or choose an ISO in Maintenance VM settings first."));
-        return;
+    if (winmaint_win_installed == 0 && !winiso_st.win_path[0]) {
+        struct vm_app_cfg cfg;
+        vm_load_winmaint_conf(&cfg);
+        if (!cfg.from_file || !cfg.vm_iso[0]) {
+            set_notice(_("Download the Windows 11 ISO below or choose an ISO in Maintenance VM settings first."));
+            return;
+        }
     }
     if (settings_app_action("open", WINMAINT_APP, why, sizeof why) == 0)
         set_notice(_("Opening Maintenance Windows on the desktop (also available from Home)."));
@@ -703,30 +661,6 @@ static void winmaint_stop_vm_row(void)
     load_vm_apps();
 }
 
-static void winiso_cycle_lang(int dir)
-{
-    load_winiso_langs();
-    if (nwiniso_langs <= 0) {
-        set_notice(access(LOCACHY_WINISO, X_OK) != 0 ?
-                   _("locachy-winiso is not installed: it lists the languages Microsoft offers.") :
-                   _("locachy-winiso listed no languages."));
-        return;
-    }
-    int li = cycle_step(winiso_lang_sel, winiso_langs, sizeof winiso_langs[0], nwiniso_langs, dir);
-    base_copy_z(winiso_lang_sel, sizeof winiso_lang_sel, winiso_langs[li]);
-    noticef(_("Windows 11 ISO download language set to %s."), winiso_lang_sel);
-}
-
-static void winiso_prompt_lang(void)
-{
-    char buf[24];
-    base_copy_z(buf, sizeof buf, winiso_lang_sel);
-    if (!prompt_validated(_("Language tag (e.g. en-US, zh-CN): "), buf, sizeof buf, 0, NULL, NULL,
-                          vm_valid_tag, _("Invalid tag: expected e.g. en-US or zh-CN."))) return;
-    base_copy_z(winiso_lang_sel, sizeof winiso_lang_sel, buf);
-    noticef(_("Windows 11 ISO download language set to %s."), winiso_lang_sel);
-}
-
 static void winiso_fetch_row(void)
 {
     if (access(LOCACHY_WINISO, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winiso"); return; }
@@ -735,14 +669,4 @@ static void winiso_fetch_row(void)
     if (submit_job("winiso-fetch", args, &winiso_job, _("Could not start Windows ISO download: %.120s"), NULL) < 0) return;
     base_copy_z(winiso_job_lang, sizeof winiso_job_lang, winiso_lang_sel);
     noticef(_("Started Windows 11 ISO download (%s, job #%d). Closing Settings keeps it running."), winiso_lang_sel, winiso_job);
-}
-
-static void winiso_check_service_row(void)
-{
-    if (access(LOCACHY_WINISO, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winiso"); return; }
-    int st = run_in_term_tool((char *const[]){ winiso_lang_sel, NULL },
-                             LOCACHY_WINISO " check --lang \"$1\"", NULL, "Enter: back. ", "Exit %d. ");
-    load_winiso_status();
-    noticef(st == 0 ? _("Microsoft download check succeeded for %s.") : _("Microsoft download check failed for %s (exit %d)."),
-            winiso_lang_sel, st);
 }

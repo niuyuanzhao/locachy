@@ -449,7 +449,7 @@ static int session_json_decode(const char *data, size_t length, const struct ses
     /* json-glib's string API is NUL-terminated. This format never emits NUL
      * escapes (buffer bytes are base64), so reject them before parsing rather
      * than accidentally validating only a truncated path/member/string. */
-    if (memchr(data, 0, length) || !g_utf8_validate(data, (gssize)length, NULL)) return EINVAL;
+    if (memchr(data, 0, length) || !base_utf8_valid(data, length)) return EINVAL;
     for (size_t i = 0; i + 6 <= length; i++) {
         if (memcmp(data + i, "\\u0000", 6)) continue;
         size_t preceding = 0;
@@ -535,12 +535,21 @@ static int load_record(const char *file, int selection, void *out)
     return e;
 }
 
-/* Write a validated JSON record under its file lock, verifying any existing
- * bytes before replacing them (create refuses existing files). */
-static int write_locked_json(const char *file, const char *data, size_t length, int create, int is_selection)
+static int edit_session_write_record(const char *file, void *record, int selection, int create)
 {
+    JsonNode *root = json_node_new(JSON_NODE_OBJECT);
+    JsonObject *o = json_object_new();
+    json_node_take_object(root, o);
+    struct session_json_budget budget = {0};
+    int e = session_json_record(o, selection ? selection_fields : root_fields,
+        selection ? G_N_ELEMENTS(selection_fields) : G_N_ELEMENTS(root_fields), record, SESSION_WRITE, &budget);
+    char *data = e ? NULL : json_to_string(root, FALSE);
+    json_node_free(root);
+    if (e || !data) return e ? e : ENOMEM;
+    size_t length = strlen(data);
+    if (length > EDIT_SESSION_MAX_FILE) { g_free(data); return EFBIG; }
     int dir = -1, lock = -1;
-    int e = locked_file(1, file, 1, &dir, &lock);
+    e = locked_file(1, file, 1, &dir, &lock);
     char *previous = NULL;
     size_t previous_length = 0;
     if (!e && create) {
@@ -551,7 +560,7 @@ static int write_locked_json(const char *file, const char *data, size_t length, 
     if (!e) {
         e = read_checkpoint(dir, file, &previous, &previous_length, 1);
         if (e == ENOENT) e = 0;
-        else if (!e) e = decode_record(previous, previous_length, is_selection, NULL);
+        else if (!e) e = decode_record(previous, previous_length, selection, NULL);
     }
     if (!e) {
         char temp[80] = "", backup[80] = "";
@@ -574,7 +583,7 @@ static int write_locked_json(const char *file, const char *data, size_t length, 
                  * itself fails; never unlink the only remaining old copy. */
                 if (have_backup) {
                     if (!renameat(dir, backup, dir, file)) { have_backup = 0; (void)fsync(dir); }
-                    else { free(previous); unlock_file(dir, lock); return e; }
+                    else { free(previous); unlock_file(dir, lock); g_free(data); return e; }
                 } else { (void)unlinkat(dir, file, 0); (void)fsync(dir); }
             }
             (void)unlinkat(dir, temp, 0);
@@ -583,22 +592,6 @@ static int write_locked_json(const char *file, const char *data, size_t length, 
     }
     free(previous);
     unlock_file(dir, lock);
-    return e;
-}
-
-static int publish_record(const char *file, void *record, int selection, int create)
-{
-    JsonNode *root = json_node_new(JSON_NODE_OBJECT);
-    JsonObject *o = json_object_new();
-    json_node_take_object(root, o);
-    struct session_json_budget budget = {0};
-    int e = session_json_record(o, selection ? selection_fields : root_fields,
-        selection ? G_N_ELEMENTS(selection_fields) : G_N_ELEMENTS(root_fields), record, SESSION_WRITE, &budget);
-    char *data = e ? NULL : json_to_string(root, FALSE);
-    json_node_free(root);
-    if (e || !data) return e ? e : ENOMEM;
-    size_t length = strlen(data);
-    e = length > EDIT_SESSION_MAX_FILE ? EFBIG : write_locked_json(file, data, length, create, selection);
     g_free(data);
     return e;
 }
@@ -612,7 +605,7 @@ static int save_session(const char *name, const struct edit_session_state *state
     if (e) return e;
     struct edit_session_state snapshot = *state;
     snapshot.recovered = !clean;
-    return publish_record(namebuf, &snapshot, 0, create);
+    return edit_session_write_record(namebuf, &snapshot, 0, create);
 }
 
 int edit_session_save(const char *name, const struct edit_session_state *state, int clean)
@@ -710,7 +703,7 @@ int edit_session_select(const char *name)
     if (!name) name = "default";
     if (!valid_name(name)) return EINVAL;
     char *selected = (char *)name;
-    return publish_record(".selected", &selected, 1, 0);
+    return edit_session_write_record(".selected", &selected, 1, 0);
 }
 
 void edit_session_list_free(char **names, size_t count)

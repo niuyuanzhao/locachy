@@ -191,10 +191,11 @@ static void put_text(fz_buffer *out, const unsigned char *s, size_t n, const cha
 
 /* The 16- and 32-bit numbers at p, little endian when le, else big endian
  * (UTF-16, EXIF's TIFF, the boxes of PNG, HEIF and JPEG XL, CHM's tables). */
-static unsigned u16(const unsigned char *p, int le) { return le ? p[0] | p[1] << 8 : p[0] << 8 | p[1]; }
-static uint32_t u32(const unsigned char *p, int le)
+static uint32_t uget(const unsigned char *p, int n, int le)
 {
-    return le ? p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24 : (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++) v |= (uint32_t)p[le ? i : n - 1 - i] << (8 * i);
+    return v;
 }
 
 enum image_type { IMAGE_OTHER, IMAGE_RAW, IMAGE_WEBP, IMAGE_HEIF, IMAGE_JXL };
@@ -322,8 +323,7 @@ static fz_buffer *convert_pam(const unsigned char *data, size_t n, const char *n
             if (!done) fz_throw(ctx, FZ_ERROR_FORMAT, "broken or too large JPEG XL image");
             px = owned;
         } else {
-            const char *coder = magick_coder_content(data, n);
-            if (!coder && name) coder = magick_coder_name(name);
+            const char *coder = magick_coder(data, n, name ? extension(name) : NULL);
             if (!coder) fz_throw(ctx, FZ_ERROR_UNSUPPORTED, "unknown image type");
             char why[256];
             px = owned = magick_rgba(data, n, coder, VIEW_MAX_PIXELS, &w, &h, why, sizeof why);
@@ -388,16 +388,16 @@ static void exif_ifd(const unsigned char *t, size_t n, int le, uint32_t off, str
 {
     static const unsigned char sizes[] = { 0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8 };
     if (depth > 1 || off < 8 || (uint64_t)off + 2 > n) return;
-    unsigned count = u16(t + off, le);
+    unsigned count = uget(t + off, 2, le);
     for (unsigned i = 0; i < count && (uint64_t)off + 2 + 12 * (i + 1) <= n; i++) {
         const unsigned char *e = t + off + 2 + 12 * i;
-        unsigned tag = u16(e, le), type = u16(e + 2, le);
-        uint32_t cnt = u32(e + 4, le), at = u32(e + 8, le);
+        unsigned tag = uget(e, 2, le), type = uget(e + 2, 2, le);
+        uint32_t cnt = uget(e + 4, 4, le), at = uget(e + 8, 4, le);
         uint64_t size = type < sizeof sizes ? (uint64_t)sizes[type] * cnt : 0;
         const unsigned char *d = size <= 4 ? e + 8 : at + size <= n ? t + at : NULL;
         if (!size || !d) continue;
-        double ratio = type == 5 && u32(d + 4, le) ? (double)u32(d, le) / u32(d + 4, le) : 0;
-        unsigned short_value = type == 3 ? u16(d, le) : type == 4 ? u32(d, le) : 0;
+        double ratio = type == 5 && uget(d + 4, 4, le) ? (double)uget(d, 4, le) / uget(d + 4, 4, le) : 0;
+        unsigned short_value = type == 3 ? uget(d, 2, le) : type == 4 ? uget(d, 4, le) : 0;
         if (type == 2 && (tag == 0x010F || tag == 0x0110 || tag == 0x0132 || tag == 0x9003 || (tag == 0x9004 && depth))) {
             char *out = tag == 0x010F ? x->make : tag == 0x0110 ? x->model : tag == 0x0132 ? x->date_file :
                         tag == 0x9004 ? x->digitized : depth ? x->date : x->date_image;
@@ -421,8 +421,8 @@ static void exif_tiff(const unsigned char *t, size_t n, struct exif *x)
         n -= 6;
     }
     int le = n >= 8 && !memcmp(t, "II", 2);
-    if (n < 8 || (!le && memcmp(t, "MM", 2)) || u16(t + 2, le) != 42) return;
-    exif_ifd(t, n, le, u32(t + 4, le), x, 0);
+    if (n < 8 || (!le && memcmp(t, "MM", 2)) || uget(t + 2, 2, le) != 42) return;
+    exif_ifd(t, n, le, uget(t + 4, 4, le), x, 0);
 }
 
 /* Comic books, as Okular's comicbook generator reads them: the images of a
@@ -448,14 +448,7 @@ typedef struct {
     fz_image *image;
 } comic_page;
 
-/* An image by its name (view-proto.h's lists, ImageMagick's coders, camera RAW). */
-static int is_image_name(const char *name)
-{
-    const char *base = basename(name), *e = extension(name);
-    /* Hidden files, and the resource forks macOS adds, are not pages. */
-    if (base[0] == '.' || !strncmp(name, "__MACOSX/", 9)) return 0;
-    return ext_is(e, VIEW_CORE_IMAGE_EXTS) || ext_is(e, VIEW_RAW_EXTS) || magick_coder_name(name) != NULL;
-}
+
 
 static void fz_grow(fz_context *c, void **ptr, int *cap, int count, size_t elem)
 {
@@ -550,7 +543,8 @@ static void comic_list_dir(comic_doc *d, const char *dir, const char *prefix, in
             if (e->d_name[0] == '.' || snprintf(name, sizeof name, "%s%s%s", prefix, *prefix ? "/" : "", e->d_name) >= (int)sizeof name ||
                 snprintf(full, sizeof full, "%s/%s", dir, name) >= (int)sizeof full || stat(full, &st) < 0) continue;
             if (S_ISDIR(st.st_mode) && depth < max) comic_list_dir(d, dir, name, depth + 1, max);
-            else if (S_ISREG(st.st_mode) && is_image_name(name)) {
+            else if (S_ISREG(st.st_mode) && strncmp(name, "__MACOSX/", 9) &&
+                     (ext_is(extension(name), VIEW_CORE_IMAGE_EXTS " " VIEW_RAW_EXTS) || magick_coder(NULL, 0, extension(name)))) {
                 void *names = d->names;
                 fz_grow(ctx, &names, &d->cap, d->count, sizeof *d->names);
                 d->names = names; d->names[d->count] = fz_strdup(ctx, name); d->count++;
@@ -579,23 +573,6 @@ static void exif_time(char *out, size_t size, time_t t)
     if (!t || !localtime_r(&t, &tm) || !strftime(out, size, "%Y:%m:%d %H:%M:%S", &tm)) out[0] = '\0';
 }
 
-/* A RAW's metadata, as LibRaw has it, from its path or its bytes. */
-static void raw_info(const char *path, const unsigned char *s, size_t n, struct exif *x)
-{
-    libraw_data_t *lr = libraw_init(0);
-    if (!lr) return;
-    if ((path ? libraw_open_file(lr, path) : libraw_open_buffer(lr, s, n)) == LIBRAW_SUCCESS) {
-        exif_time(x->date, sizeof x->date, lr->other.timestamp);
-        snprintf(x->make, sizeof x->make, "%s", lr->idata.make);
-        snprintf(x->model, sizeof x->model, "%s", lr->idata.model);
-        x->exposure = lr->other.shutter > 0 ? lr->other.shutter : 0;
-        x->fnumber = lr->other.aperture > 0 ? lr->other.aperture : 0;
-        x->focal = lr->other.focal_len > 0 ? lr->other.focal_len : 0;
-        x->iso = lr->other.iso_speed > 0 ? (int)lroundf(lr->other.iso_speed) : 0;
-    }
-    libraw_close(lr);
-}
-
 /* Standalone images retain their full-file and first-page dimension checks.
  * Comic metadata is best effort, with a bounded probe for loose pages. */
 static void image_info(comic_doc *d, int i, const char *path, int stat_file, struct page_info *info)
@@ -607,15 +584,16 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
     *info = (struct page_info){ .size = -1, .x.flash = -1 };
     if (path && stat_file && stat(path, &st) == 0) { info->size = st.st_size; info->mtime = st.st_mtime; }
     int raw = ext_is(extension(name), VIEW_RAW_EXTS);
-    if (raw && path) { raw_info(path, NULL, 0, &info->x); return; }
     unsigned char *head = NULL, *whole = NULL;
     fz_buffer *b = NULL;
     fz_image *image = NULL;
     fz_var(head); fz_var(whole); fz_var(b); fz_var(image); fz_var(path);
     fz_try(ctx) {
-        unsigned char *s;
-        size_t n;
-        if (d && path) {
+        unsigned char *s = NULL;
+        size_t n = 0;
+        if (raw && path) {
+            /* Open directly from path below. */
+        } else if (d && path) {
             int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
             head = fd >= 0 ? malloc(INFO_HEAD) : NULL;
             ssize_t got = head ? pread(fd, head, INFO_HEAD, 0) : -1;
@@ -634,7 +612,22 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
             n = fz_buffer_storage(ctx, b, &s);
             if (d) info->size = (int64_t)n;
         }
-        if (raw) raw_info(NULL, s, n, &info->x);
+        if (raw) {
+            libraw_data_t *lr = libraw_init(0);
+            if (lr) {
+                if ((path ? libraw_open_file(lr, path) : libraw_open_buffer(lr, s, n)) == LIBRAW_SUCCESS) {
+                    struct exif *x = &info->x;
+                    exif_time(x->date, sizeof x->date, lr->other.timestamp);
+                    snprintf(x->make, sizeof x->make, "%s", lr->idata.make);
+                    snprintf(x->model, sizeof x->model, "%s", lr->idata.model);
+                    x->exposure = lr->other.shutter > 0 ? lr->other.shutter : 0;
+                    x->fnumber = lr->other.aperture > 0 ? lr->other.aperture : 0;
+                    x->focal = lr->other.focal_len > 0 ? lr->other.focal_len : 0;
+                    x->iso = lr->other.iso_speed > 0 ? (int)lroundf(lr->other.iso_speed) : 0;
+                }
+                libraw_close(lr);
+            }
+        }
         else {
             struct exif *x = &info->x;
             if (n >= 4 && (!memcmp(s, "II*\0", 4) || !memcmp(s, "MM\0*", 4))) {
@@ -650,7 +643,7 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
                 }
             } else if (n >= 8 && !memcmp(s, "\x89PNG\r\n\x1A\n", 8)) {
                 for (size_t i = 8; i + 12 <= n;) {
-                    uint32_t len = u32(s + i, 0);
+                    uint32_t len = uget(s + i, 4, 0);
                     if ((uint64_t)i + 12 + len > n) break;
                     if (!memcmp(s + i + 4, "eXIf", 4)) { exif_tiff(s + i + 8, len, x); break; }
                     if (!memcmp(s + i + 4, "IDAT", 4) || !memcmp(s + i + 4, "IEND", 4)) break;
@@ -676,8 +669,8 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
                         size_t size = heif_image_handle_get_metadata_size(handle, id);
                         unsigned char *d = size >= 4 ? malloc(size) : NULL;
                         /* After a 4-byte offset to the TIFF header (ISO/IEC 23008-12). */
-                        if (d && !heif_image_handle_get_metadata(handle, id, d).code && 4 + (uint64_t)u32(d, 0) < size) {
-                            exif_tiff(d + 4 + u32(d, 0), size - 4 - u32(d, 0), x);
+                        if (d && !heif_image_handle_get_metadata(handle, id, d).code && 4 + (uint64_t)uget(d, 4, 0) < size) {
+                            exif_tiff(d + 4 + uget(d, 4, 0), size - 4 - uget(d, 4, 0), x);
                         }
                         free(d);
                     }
@@ -685,10 +678,10 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
                     if (hc) heif_context_free(hc);
                 } else if (n >= 12 && !memcmp(s, "\0\0\0\x0CJXL \r\n\x87\n", 12)) {
                     for (size_t i = 0; i + 8 <= n;) {
-                        uint64_t len = u32(s + i, 0);
+                        uint64_t len = uget(s + i, 4, 0);
                         if (len < 8 || i + len > n) break;
-                        if (!memcmp(s + i + 4, "Exif", 4) && len >= 12 && 12 + (uint64_t)u32(s + i + 8, 0) < len) {
-                            exif_tiff(s + i + 12 + u32(s + i + 8, 0), len - 12 - u32(s + i + 8, 0), x);
+                        if (!memcmp(s + i + 4, "Exif", 4) && len >= 12 && 12 + (uint64_t)uget(s + i + 8, 4, 0) < len) {
+                            exif_tiff(s + i + 12 + uget(s + i + 8, 4, 0), len - 12 - uget(s + i + 8, 4, 0), x);
                             break;
                         }
                         i += len;
@@ -769,7 +762,9 @@ static void open_comic(const char *path, int how, int mode)
                     name = archive_entry_pathname_utf8(e);
                     if (!name) name = archive_entry_pathname(e);
                 } else name = fz_list_archive_entry(ctx, d->arch, i++);
-                if (!name || !is_image_name(name)) continue;
+                const char *ext = name ? extension(name) : "";
+                if (!name || basename(name)[0] == '.' || !strncmp(name, "__MACOSX/", 9) ||
+                    !(ext_is(ext, VIEW_CORE_IMAGE_EXTS " " VIEW_RAW_EXTS) || magick_coder(NULL, 0, ext))) continue;
                 if (la) {
                     la_int64_t size = archive_entry_size(e);
                     buf = fz_new_buffer(ctx, size > 0 ? (size_t)size : 65536);
@@ -931,9 +926,9 @@ struct runes { int *cp, *word, *index, n; };
 
 /* The boxes of characters from to to (a word's box divided evenly among
  * its characters), one a line, appended as view_rects of hit. */
-static int djvu_boxes(fz_buffer *out, const struct runes *s, int from, int to, int hit)
+static void djvu_boxes(fz_buffer *out, const struct runes *s, int from, int to, int hit)
 {
-    int count = 0, cur_line = -1;
+    int cur_line = -1;
     struct view_rect cur = { 0 };
     for (int i = from; i < to; i++) {
         int w = s->word[i];
@@ -943,7 +938,7 @@ static int djvu_boxes(fz_buffer *out, const struct runes *s, int from, int to, i
         float cw = (wd->box.x1 - wd->box.x0) / (len > 0 ? len : 1);
         fz_rect b = { wd->box.x0 + cw * s->index[i], wd->box.y0, wd->box.x0 + cw * (s->index[i] + 1), wd->box.y1 };
         if (wd->line != cur_line) {
-            if (cur_line >= 0) { fz_append_data(ctx, out, &cur, sizeof cur); count++; }
+            if (cur_line >= 0) fz_append_data(ctx, out, &cur, sizeof cur);
             cur = (struct view_rect){ b.x0, b.y0, b.x1, b.y1, hit };
             cur_line = wd->line;
         } else {
@@ -951,8 +946,7 @@ static int djvu_boxes(fz_buffer *out, const struct runes *s, int from, int to, i
             cur.x1 = fmaxf(cur.x1, b.x1); cur.y1 = fmaxf(cur.y1, b.y1);
         }
     }
-    if (cur_line >= 0) { fz_append_data(ctx, out, &cur, sizeof cur); count++; }
-    return count;
+    if (cur_line >= 0) fz_append_data(ctx, out, &cur, sizeof cur);
 }
 
 /* Words a to b of the page's text appended to out, a space between words and
@@ -967,19 +961,7 @@ static size_t djvu_join(fz_buffer *out, int a, int b)
     return fz_buffer_storage(ctx, out, NULL) - at;
 }
 
-static void words_reply(fz_buffer *boxes, fz_buffer *texts, struct view_reply *r, struct out *o)
-{
-    unsigned char *s;
-    size_t n = fz_buffer_storage(ctx, boxes, &s);
-    o->buf = fz_new_buffer(ctx, n + 16);
-    fz_append_data(ctx, o->buf, s, n);
-    r->count = (int)(n / sizeof(struct view_rect));
-    n = fz_buffer_storage(ctx, texts, &s);
-    fz_append_data(ctx, o->buf, s, n);
-    r->w = (int)n;
-}
-
-static void djvu_outline_walk(fz_buffer *out, miniexp_t items, int level, int *count)
+static void djvu_outline_walk(fz_buffer *out, miniexp_t items, int level)
 {
     for (; miniexp_consp(items) && level < 64; items = miniexp_cdr(items)) {
         /* ("title" "#page" children ...) */
@@ -990,145 +972,10 @@ static void djvu_outline_walk(fz_buffer *out, miniexp_t items, int level, int *c
         snprintf(v.title, sizeof v.title, "%s", miniexp_to_str(miniexp_car(item)));
         if (miniexp_stringp(url)) v.page = djvu_target(miniexp_to_str(url), 0);
         fz_append_data(ctx, out, &v, sizeof v);
-        (*count)++;
-        djvu_outline_walk(out, miniexp_cddr(item), level + 1, count);
+        djvu_outline_walk(out, miniexp_cddr(item), level + 1);
     }
 }
 
-/* DjVu query ops: SEARCH, SELECT, WORDS, LINKS, OUTLINE. */
-static void djvu_op(const struct view_request *q, struct view_reply *r, struct out *o)
-{
-    if (q->op == VIEW_OUTLINE) {
-        miniexp_t e;
-        while ((e = ddjvu_document_get_outline(djvu_doc)) == miniexp_dummy) djvu_messages(1);
-        o->buf = fz_new_buffer(ctx, 256);
-        fz_try(ctx) {
-            if (miniexp_consp(e) && miniexp_symbolp(miniexp_car(e)) && !strcmp(miniexp_to_name(miniexp_car(e)), "bookmarks"))
-                djvu_outline_walk(o->buf, miniexp_cdr(e), 0, &r->count);
-        }
-        fz_always(ctx) ddjvu_miniexp_release(djvu_doc, e);
-        fz_catch(ctx) fz_rethrow(ctx);
-        return;
-    }
-    if (q->op == VIEW_LINKS) {
-        ddjvu_pageinfo_t info = djvu_info(q->page);
-        miniexp_t anno;
-        while ((anno = ddjvu_document_get_pageanno(djvu_doc, q->page)) == miniexp_dummy) djvu_messages(1);
-        miniexp_t *links = ddjvu_anno_get_hyperlinks(anno);
-        o->buf = fz_new_buffer(ctx, 256);
-        fz_try(ctx) {
-            for (int i = 0; links && links[i]; i++) {
-                /* (maparea URL COMMENT AREA ...); URL is "href" or (url "href" "target"). */
-                miniexp_t url = miniexp_nth(1, links[i]), area = miniexp_nth(3, links[i]);
-                if (miniexp_consp(url)) url = miniexp_nth(1, url);
-                if (!miniexp_stringp(url) || !miniexp_consp(area)) continue;
-                int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN, k = 0, v[64];
-                const char *shape = miniexp_symbolp(miniexp_car(area)) ? miniexp_to_name(miniexp_car(area)) : "";
-                for (miniexp_t p = miniexp_cdr(area); miniexp_consp(p) && k < 64; p = miniexp_cdr(p))
-                    if (miniexp_numberp(miniexp_car(p))) v[k++] = miniexp_to_int(miniexp_car(p));
-                if (!strcmp(shape, "poly") || !strcmp(shape, "line")) {
-                    for (int j = 0; j + 1 < k; j += 2) {
-                        x0 = v[j] < x0 ? v[j] : x0; x1 = v[j] > x1 ? v[j] : x1;
-                        y0 = v[j + 1] < y0 ? v[j + 1] : y0; y1 = v[j + 1] > y1 ? v[j + 1] : y1;
-                    }
-                } else if (k >= 4) { x0 = v[0], y0 = v[1], x1 = v[0] + v[2], y1 = v[1] + v[3]; }
-                if (x0 > x1 || y0 > y1) continue;
-                float s = 72.0f / info.dpi;
-                fz_rect b = { x0 * s, (info.height - y1) * s, x1 * s, (info.height - y0) * s };
-                struct view_link l = { b.x0, b.y0, b.x1, b.y1, -1, 0, 0, "" };
-                const char *href = miniexp_to_str(url);
-                snprintf(l.uri, sizeof l.uri, "%s", href);
-                if (href[0] == '#' && (l.page = djvu_target(href, q->page)) < 0) continue;
-                fz_append_data(ctx, o->buf, &l, sizeof l);
-                r->count++;
-            }
-        }
-        fz_always(ctx) { free(links); ddjvu_miniexp_release(djvu_doc, anno); }
-        fz_catch(ctx) fz_rethrow(ctx);
-        return;
-    }
-    djvu_text(q->page);
-    if (q->op == VIEW_WORDS) {
-        fz_buffer *boxes = fz_new_buffer(ctx, 256), *texts = NULL;
-        fz_var(texts);
-        fz_try(ctx) {
-            texts = fz_new_buffer(ctx, 256);
-            for (int i = 0; i < dtext.count; i++) {
-                const struct djvu_word *w = &dtext.words[i];
-                if (!(w->box.x0 < fmaxf(q->ax, q->bx) && w->box.x1 > fminf(q->ax, q->bx) &&
-                      w->box.y0 < fmaxf(q->ay, q->by) && w->box.y1 > fminf(q->ay, q->by))) continue;
-                struct view_rect v = { w->box.x0, w->box.y0, w->box.x1, w->box.y1, w->line };
-                fz_append_data(ctx, boxes, &v, sizeof v);
-                fz_append_string(ctx, texts, w->text);
-                fz_append_byte(ctx, texts, 0);
-            }
-            words_reply(boxes, texts, r, o);
-        }
-        fz_always(ctx) { fz_drop_buffer(ctx, boxes); fz_drop_buffer(ctx, texts); }
-        fz_catch(ctx) fz_rethrow(ctx);
-        return;
-    }
-    int needle[VIEW_TEXT], m = 0, a = -1, b = -1;
-    if (q->op == VIEW_SEARCH) {
-        int c;
-        for (const char *t = q->text; *t && m < VIEW_TEXT;) {
-            t += fz_chartorune(&c, t);
-            needle[m++] = isspace(c) ? ' ' : fz_tolower(c);
-        }
-        if (m == 0) return;
-    } else {
-        o->buf = fz_new_buffer(ctx, 256);
-        float px[2] = { q->ax, q->bx }, py[2] = { q->ay, q->by };
-        int end[2] = { -1, -1 };
-        for (int k = 0; k < 2; k++) {
-            float bd = INFINITY;
-            for (int i = 0; i < dtext.count; i++) {
-                fz_rect bx = dtext.words[i].box;
-                float dx = px[k] < bx.x0 ? bx.x0 - px[k] : px[k] > bx.x1 ? px[k] - bx.x1 : 0;
-                float dy = py[k] < bx.y0 ? bx.y0 - py[k] : py[k] > bx.y1 ? py[k] - bx.y1 : 0;
-                if (dx * dx + dy * dy < bd) { bd = dx * dx + dy * dy; end[k] = i; }
-            }
-        }
-        a = end[0]; b = end[1];
-        if (a < 0 || b < 0) return;
-        if (a > b) { int t = a; a = b; b = t; }
-        if (q->mode == VIEW_SELECT_LINES) {
-            while (a > 0 && dtext.words[a - 1].line == dtext.words[a].line) a--;
-            while (b + 1 < dtext.count && dtext.words[b + 1].line == dtext.words[b].line) b++;
-        }
-    }
-    struct runes s = { 0 };
-    fz_var(s);
-    if (!o->buf) o->buf = fz_new_buffer(ctx, 256);
-    fz_try(ctx) {
-        size_t cap = 16;
-        for (int i = 0; i < dtext.count; i++) cap += strlen(dtext.words[i].text) + 1;
-        s.cp = fz_malloc_array(ctx, cap, int); s.word = fz_malloc_array(ctx, cap, int); s.index = fz_malloc_array(ctx, cap, int);
-        for (int i = 0; i < dtext.count; i++) {
-            if (i > 0) { s.cp[s.n] = ' '; s.word[s.n] = -1; s.index[s.n++] = 0; }
-            int k = 0, c;
-            for (const char *t = dtext.words[i].text; *t; k++) {
-                t += fz_chartorune(&c, t);
-                s.cp[s.n] = fz_tolower(c); s.word[s.n] = i; s.index[s.n++] = k;
-            }
-        }
-        if (q->op == VIEW_SEARCH) {
-            for (int i = 0, hit = 0; i + m <= s.n; i++) {
-                if (memcmp(&s.cp[i], needle, (size_t)m * sizeof *needle)) continue;
-                r->count += djvu_boxes(o->buf, &s, i, i + m, hit++);
-                i += m - 1;
-            }
-        } else {
-            int from = 0, to = 0;
-            while (from < s.n && s.word[from] != a) from++;
-            for (to = from; to < s.n && (s.word[to] < 0 || s.word[to] <= b); to++) {}
-            r->count = djvu_boxes(o->buf, &s, from, to, 0);
-            r->w = (int)djvu_join(o->buf, a, b); /* the selected text, after its boxes */
-        }
-    }
-    fz_always(ctx) { fz_free(ctx, s.cp); fz_free(ctx, s.word); fz_free(ctx, s.index); }
-    fz_catch(ctx) fz_rethrow(ctx);
-}
 
 /* PostScript and EPS, by libspectre (Ghostscript) as Okular's spectre
  * generator: pages drawn, no text. */
@@ -1247,7 +1094,7 @@ static int resolve(const char *uri, const fz_outline *item, float *x, float *y)
     return n;
 }
 
-struct hits { fz_buffer *buf; fz_point o; int hit, count; };
+struct hits { fz_buffer *buf; fz_point o; int hit; };
 
 static int on_hit(fz_context *c, void *opaque, int n, fz_quad *quads)
 {
@@ -1256,7 +1103,6 @@ static int on_hit(fz_context *c, void *opaque, int n, fz_quad *quads)
         fz_rect b = fz_rect_from_quad(quads[i]);
         struct view_rect v = { b.x0 - h->o.x, b.y0 - h->o.y, b.x1 - h->o.x, b.y1 - h->o.y, h->hit };
         fz_append_data(c, h->buf, &v, sizeof v);
-        h->count++;
     }
     h->hit++;
     return 0;
@@ -1279,7 +1125,7 @@ static int select_text(fz_stext_page *t, const struct view_request *q, int mode,
     return fz_highlight_selection(ctx, t, *a, *b, *quads, MAX_QUADS);
 }
 
-static void outline_walk(fz_buffer *out, fz_outline *item, int level, int *count)
+static void outline_walk(fz_buffer *out, fz_outline *item, int level)
 {
     for (; item && level < 64; item = item->next) {
         struct view_outline v = { level, -1, 0, "" };
@@ -1291,23 +1137,185 @@ static void outline_walk(fz_buffer *out, fz_outline *item, int level, int *count
             v.page = resolve(NULL, item, NULL, &v.y);
         }
         fz_append_data(ctx, out, &v, sizeof v);
-        (*count)++;
-        outline_walk(out, item->down, level + 1, count);
+        outline_walk(out, item->down, level + 1);
     }
 }
 
-/* Page queries: MuPDF and DjVu supply them; PostScript returns no payload. */
+/* Page queries (SEARCH, SELECT, WORDS, LINKS, OUTLINE): MuPDF and DjVu; PS returns no payload. */
 static void query_page(const struct view_request *q, struct view_reply *r, struct out *o)
 {
-    if (kind == DJVU) { djvu_op(q, r, o); return; }
+    if (q->op == VIEW_WORDS) {
+        if (kind != DJVU && kind != MUPDF) return;
+        fz_buffer *texts = fz_new_buffer(ctx, 256), *word = NULL;
+        fz_var(word);
+        fz_try(ctx) {
+            o->buf = fz_new_buffer(ctx, 256);
+            if (kind == DJVU) {
+                djvu_text(q->page);
+                for (int i = 0; i < dtext.count; i++) {
+                    const struct djvu_word *w = &dtext.words[i];
+                    if (!(w->box.x0 < fmaxf(q->ax, q->bx) && w->box.x1 > fminf(q->ax, q->bx) &&
+                          w->box.y0 < fmaxf(q->ay, q->by) && w->box.y1 > fminf(q->ay, q->by))) continue;
+                    struct view_rect v = { w->box.x0, w->box.y0, w->box.x1, w->box.y1, w->line };
+                    fz_append_data(ctx, o->buf, &v, sizeof v);
+                    fz_append_string(ctx, texts, w->text); fz_append_byte(ctx, texts, 0);
+                }
+            } else {
+                fz_stext_page *t = load_text(q->page);
+                word = fz_new_buffer(ctx, 64);
+                int line = 0;
+                for (fz_stext_block *b = t->first_block; b; b = b->next) {
+                    if (b->type != FZ_STEXT_BLOCK_TEXT) continue;
+                    for (fz_stext_line *l = b->u.t.first_line; l; l = l->next, line++) {
+                        fz_rect box = fz_empty_rect;
+                        for (fz_stext_char *c = l->first_char;; c = c->next) {
+                            int space = !c || c->c == ' ' || c->c == '\t' || c->c == 0xA0 || c->c == 0x3000;
+                            if (space && !fz_is_empty_rect(box)) {
+                                fz_rect at = fz_translate_rect(box, -page_box.x0, -page_box.y0);
+                                if (at.x0 < fmaxf(q->ax, q->bx) && at.x1 > fminf(q->ax, q->bx) &&
+                                    at.y0 < fmaxf(q->ay, q->by) && at.y1 > fminf(q->ay, q->by)) {
+                                    struct view_rect v = { at.x0, at.y0, at.x1, at.y1, line };
+                                    unsigned char *s;
+                                    size_t n = fz_buffer_storage(ctx, word, &s);
+                                    fz_append_data(ctx, o->buf, &v, sizeof v); fz_append_data(ctx, texts, s, n); fz_append_byte(ctx, texts, 0);
+                                }
+                                fz_clear_buffer(ctx, word); box = fz_empty_rect;
+                            }
+                            if (!c) break;
+                            if (space) continue;
+                            box = fz_union_rect(box, fz_rect_from_quad(c->quad));
+                            fz_append_rune(ctx, word, c->c);
+                        }
+                    }
+                }
+            }
+            unsigned char *data;
+            r->count = (int)(fz_buffer_storage(ctx, o->buf, NULL) / sizeof(struct view_rect));
+            size_t n = fz_buffer_storage(ctx, texts, &data);
+            fz_append_data(ctx, o->buf, data, n); r->w = (int)n;
+        }
+        fz_always(ctx) { fz_drop_buffer(ctx, texts); fz_drop_buffer(ctx, word); }
+        fz_catch(ctx) fz_rethrow(ctx);
+        return;
+    }
+    if (kind == DJVU) {
+        if (q->op == VIEW_OUTLINE) {
+            miniexp_t e;
+            while ((e = ddjvu_document_get_outline(djvu_doc)) == miniexp_dummy) djvu_messages(1);
+            o->buf = fz_new_buffer(ctx, 256);
+            fz_try(ctx) {
+                if (miniexp_consp(e) && miniexp_symbolp(miniexp_car(e)) && !strcmp(miniexp_to_name(miniexp_car(e)), "bookmarks"))
+                    djvu_outline_walk(o->buf, miniexp_cdr(e), 0);
+            }
+            fz_always(ctx) ddjvu_miniexp_release(djvu_doc, e);
+            fz_catch(ctx) fz_rethrow(ctx);
+            return;
+        }
+        if (q->op == VIEW_LINKS) {
+            ddjvu_pageinfo_t info = djvu_info(q->page);
+            miniexp_t anno;
+            while ((anno = ddjvu_document_get_pageanno(djvu_doc, q->page)) == miniexp_dummy) djvu_messages(1);
+            miniexp_t *links = ddjvu_anno_get_hyperlinks(anno);
+            o->buf = fz_new_buffer(ctx, 256);
+            fz_try(ctx) {
+                for (int i = 0; links && links[i]; i++) {
+                    /* (maparea URL COMMENT AREA ...); URL is "href" or (url "href" "target"). */
+                    miniexp_t url = miniexp_nth(1, links[i]), area = miniexp_nth(3, links[i]);
+                    if (miniexp_consp(url)) url = miniexp_nth(1, url);
+                    if (!miniexp_stringp(url) || !miniexp_consp(area)) continue;
+                    int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN, k = 0, v[64];
+                    const char *shape = miniexp_symbolp(miniexp_car(area)) ? miniexp_to_name(miniexp_car(area)) : "";
+                    for (miniexp_t p = miniexp_cdr(area); miniexp_consp(p) && k < 64; p = miniexp_cdr(p))
+                        if (miniexp_numberp(miniexp_car(p))) v[k++] = miniexp_to_int(miniexp_car(p));
+                    if (!strcmp(shape, "poly") || !strcmp(shape, "line")) {
+                        for (int j = 0; j + 1 < k; j += 2) {
+                            x0 = v[j] < x0 ? v[j] : x0; x1 = v[j] > x1 ? v[j] : x1;
+                            y0 = v[j + 1] < y0 ? v[j + 1] : y0; y1 = v[j + 1] > y1 ? v[j + 1] : y1;
+                        }
+                    } else if (k >= 4) { x0 = v[0], y0 = v[1], x1 = v[0] + v[2], y1 = v[1] + v[3]; }
+                    if (x0 > x1 || y0 > y1) continue;
+                    float s = 72.0f / info.dpi;
+                    fz_rect b = { x0 * s, (info.height - y1) * s, x1 * s, (info.height - y0) * s };
+                    struct view_link l = { b.x0, b.y0, b.x1, b.y1, -1, 0, 0, "" };
+                    const char *href = miniexp_to_str(url);
+                    snprintf(l.uri, sizeof l.uri, "%s", href);
+                    if (href[0] == '#' && (l.page = djvu_target(href, q->page)) < 0) continue;
+                    fz_append_data(ctx, o->buf, &l, sizeof l);
+                }
+            }
+            fz_always(ctx) { free(links); ddjvu_miniexp_release(djvu_doc, anno); }
+            fz_catch(ctx) fz_rethrow(ctx);
+            return;
+        }
+        djvu_text(q->page);
+        int needle[VIEW_TEXT], m = 0, a = -1, b = -1;
+        if (q->op == VIEW_SEARCH) {
+            int c;
+            for (const char *t = q->text; *t && m < VIEW_TEXT;) {
+                t += fz_chartorune(&c, t);
+                needle[m++] = isspace(c) ? ' ' : fz_tolower(c);
+            }
+            if (m == 0) return;
+        } else {
+            o->buf = fz_new_buffer(ctx, 256);
+            float px[2] = { q->ax, q->bx }, py[2] = { q->ay, q->by };
+            int end[2] = { -1, -1 };
+            for (int k = 0; k < 2; k++) {
+                float bd = INFINITY;
+                for (int i = 0; i < dtext.count; i++) {
+                    fz_rect bx = dtext.words[i].box;
+                    float dx = px[k] < bx.x0 ? bx.x0 - px[k] : px[k] > bx.x1 ? px[k] - bx.x1 : 0;
+                    float dy = py[k] < bx.y0 ? bx.y0 - py[k] : py[k] > bx.y1 ? py[k] - bx.y1 : 0;
+                    if (dx * dx + dy * dy < bd) { bd = dx * dx + dy * dy; end[k] = i; }
+                }
+            }
+            a = end[0]; b = end[1];
+            if (a < 0 || b < 0) return;
+            if (a > b) { int t = a; a = b; b = t; }
+            if (q->mode == VIEW_SELECT_LINES) {
+                while (a > 0 && dtext.words[a - 1].line == dtext.words[a].line) a--;
+                while (b + 1 < dtext.count && dtext.words[b + 1].line == dtext.words[b].line) b++;
+            }
+        }
+        struct runes s = { 0 };
+        fz_var(s);
+        if (!o->buf) o->buf = fz_new_buffer(ctx, 256);
+        fz_try(ctx) {
+            size_t cap = 16;
+            for (int i = 0; i < dtext.count; i++) cap += strlen(dtext.words[i].text) + 1;
+            s.cp = fz_malloc_array(ctx, cap, int); s.word = fz_malloc_array(ctx, cap, int); s.index = fz_malloc_array(ctx, cap, int);
+            for (int i = 0; i < dtext.count; i++) {
+                if (i > 0) { s.cp[s.n] = ' '; s.word[s.n] = -1; s.index[s.n++] = 0; }
+                int k = 0, c;
+                for (const char *t = dtext.words[i].text; *t; k++) {
+                    t += fz_chartorune(&c, t);
+                    s.cp[s.n] = fz_tolower(c); s.word[s.n] = i; s.index[s.n++] = k;
+                }
+            }
+            if (q->op == VIEW_SEARCH) {
+                for (int i = 0, hit = 0; i + m <= s.n; i++) {
+                    if (memcmp(&s.cp[i], needle, (size_t)m * sizeof *needle)) continue;
+                    djvu_boxes(o->buf, &s, i, i + m, hit++);
+                    i += m - 1;
+                }
+            } else {
+                int from = 0, to = 0;
+                while (from < s.n && s.word[from] != a) from++;
+                for (to = from; to < s.n && (s.word[to] < 0 || s.word[to] <= b); to++) {}
+                djvu_boxes(o->buf, &s, from, to, 0);
+                r->count = (int)(fz_buffer_storage(ctx, o->buf, NULL) / sizeof(struct view_rect));
+                r->w = (int)djvu_join(o->buf, a, b); /* the selected text, after its boxes */
+            }
+        }
+        fz_always(ctx) { fz_free(ctx, s.cp); fz_free(ctx, s.word); fz_free(ctx, s.index); }
+        fz_catch(ctx) fz_rethrow(ctx);
+        return;
+    }
     if (kind != MUPDF) return;
     static const int modes[] = { FZ_SELECT_CHARS, FZ_SELECT_WORDS, FZ_SELECT_LINES };
     if (q->op == VIEW_OUTLINE) {
         fz_outline *ol = fz_load_outline(ctx, doc);
-        fz_try(ctx) {
-            o->buf = fz_new_buffer(ctx, 256);
-            outline_walk(o->buf, ol, 0, &r->count);
-        }
+        fz_try(ctx) { o->buf = fz_new_buffer(ctx, 256); outline_walk(o->buf, ol, 0); }
         fz_always(ctx) fz_drop_outline(ctx, ol);
         fz_catch(ctx) fz_rethrow(ctx);
         return;
@@ -1324,7 +1332,6 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
                 copy_text(v.uri, sizeof v.uri, l->uri, 1);
                 if (!fz_is_external_link(ctx, l->uri) && (v.page = resolve(l->uri, NULL, &v.x, &v.y)) < 0) continue;
                 fz_append_data(ctx, o->buf, &v, sizeof v);
-                r->count++;
             }
         }
         fz_always(ctx) fz_drop_link(ctx, links);
@@ -1334,9 +1341,8 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
     fz_stext_page *t = load_text(q->page);
     if (q->op == VIEW_SEARCH) {
         o->buf = fz_new_buffer(ctx, 256);
-        struct hits h = { o->buf, { page_box.x0, page_box.y0 }, 0, 0 };
+        struct hits h = { o->buf, { page_box.x0, page_box.y0 }, 0 };
         if (q->text[0]) fz_search_stext_page_cb(ctx, t, q->text, on_hit, &h);
-        r->count = h.count;
         return;
     }
     if (q->op == VIEW_SELECT) {
@@ -1358,44 +1364,7 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
         }
         fz_always(ctx) { fz_free(ctx, quads); fz_free(ctx, text); }
         fz_catch(ctx) fz_rethrow(ctx);
-        return;
     }
-    /* VIEW_WORDS: characters between white space, on a line. */
-    fz_buffer *boxes = fz_new_buffer(ctx, 256), *texts = NULL, *word = NULL;
-    fz_var(texts); fz_var(word);
-    fz_try(ctx) {
-        texts = fz_new_buffer(ctx, 256);
-        word = fz_new_buffer(ctx, 64);
-        int line = 0;
-        for (fz_stext_block *b = t->first_block; b; b = b->next) {
-            if (b->type != FZ_STEXT_BLOCK_TEXT) continue;
-            for (fz_stext_line *l = b->u.t.first_line; l; l = l->next, line++) {
-                fz_rect box = fz_empty_rect;
-                for (fz_stext_char *c = l->first_char;; c = c->next) {
-                    int space = !c || c->c == ' ' || c->c == '\t' || c->c == 0xA0 || c->c == 0x3000;
-                    if (space && !fz_is_empty_rect(box)) {
-                        fz_rect at = fz_translate_rect(box, -page_box.x0, -page_box.y0);
-                        if (at.x0 < fmaxf(q->ax, q->bx) && at.x1 > fminf(q->ax, q->bx) &&
-                            at.y0 < fmaxf(q->ay, q->by) && at.y1 > fminf(q->ay, q->by)) {
-                            struct view_rect v = { at.x0, at.y0, at.x1, at.y1, line };
-                            unsigned char *s;
-                            size_t n = fz_buffer_storage(ctx, word, &s);
-                            fz_append_data(ctx, boxes, &v, sizeof v); fz_append_data(ctx, texts, s, n); fz_append_byte(ctx, texts, 0);
-                        }
-                        fz_clear_buffer(ctx, word);
-                        box = fz_empty_rect;
-                    }
-                    if (!c) break;
-                    if (space) continue;
-                    box = fz_union_rect(box, fz_rect_from_quad(c->quad));
-                    fz_append_rune(ctx, word, c->c);
-                }
-            }
-        }
-        words_reply(boxes, texts, r, o);
-    }
-    fz_always(ctx) { fz_drop_buffer(ctx, boxes); fz_drop_buffer(ctx, texts); fz_drop_buffer(ctx, word); }
-    fz_catch(ctx) fz_rethrow(ctx);
 }
 
 /* PDF fonts, as Okular's Properties > Fonts lists them (poppler's
@@ -1529,8 +1498,7 @@ static int vp_signatures, vp_signed; /* signature fields, and those signed */
 static void vp_request(const struct view_request *q, struct view_reply *r, struct out *o)
 {
     if (kind != MUPDF || !doc || locked || strcmp(format, "PDF") != 0 || !pdf_specifics(ctx, doc)) {
-        fail(r, ENOTSUP, "%s documents cannot be annotated or filled in", format[0] ? format : "These");
-        return;
+        fail(r, ENOTSUP, "%s documents cannot be annotated or filled in", format[0] ? format : "These"); return;
     }
     if (data_fd >= 0) { fail(r, ENOTSUP, "A compressed PDF cannot be annotated or filled in"); return; }
     if (!vp_session) {
@@ -1548,9 +1516,7 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
     view_pdf *p = vp_session;
     view_pdf_id id = { q->page, q->object, q->generation };
     const int op = q->op;
-    /* Comparisons reject infinities and NaNs, including unused wire fields. */
-    const float far = 1e5f;
-    const float geometry[] = { q->ax, q->ay, q->bx, q->by };
+    const float far = 1e5f, geometry[] = { q->ax, q->ay, q->bx, q->by };
     const unsigned all_fields = VIEW_SET_CONTENTS | VIEW_SET_AUTHOR | VIEW_SET_COLOR | VIEW_SET_OPACITY | VIEW_SET_WIDTH | VIEW_SET_ICON;
     const char *author_end = memchr(q->author, '\0', sizeof q->author);
     int ok = (q->color_n == 0 || q->color_n == 1 || q->color_n == 3 || q->color_n == 4) &&
@@ -1560,8 +1526,7 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
              base_utf8_valid((const unsigned char *)q->author, (size_t)(author_end - q->author));
     for (int k = 0; ok && k < 4; k++) ok = q->color[k] >= 0 && q->color[k] <= 1 && geometry[k] >= -far && geometry[k] <= far;
     for (const char *ic = q->icon; ok && *ic; ic++) ok = isalnum((unsigned char)*ic) != 0;
-    if (ok && (op == VIEW_PDF_CREATE || op == VIEW_PDF_WRITE ||
-               (op == VIEW_PDF_UPDATE && (q->mask & VIEW_SET_CONTENTS)))) {
+    if (ok && (op == VIEW_PDF_CREATE || op == VIEW_PDF_WRITE || (op == VIEW_PDF_UPDATE && (q->mask & VIEW_SET_CONTENTS)))) {
         const char *end = memchr(q->text, '\0', sizeof q->text);
         ok = end && base_utf8_valid((const unsigned char *)q->text, (size_t)(end - q->text));
     }
@@ -1578,9 +1543,7 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
 
     int edits = op == VIEW_PDF_CREATE || op == VIEW_PDF_UPDATE || op == VIEW_PDF_MOVE ||
                 op == VIEW_PDF_DELETE || op == VIEW_PDF_UNDO || op == VIEW_PDF_REDO || op == VIEW_PDF_SET;
-    fz_buffer *options = NULL;
-    fz_quad *quads = NULL;
-    fz_point *points = NULL;
+    fz_buffer *options = NULL; fz_quad *quads = NULL; fz_point *points = NULL;
     view_pdf_signatures sigs = { 0 };
     fz_var(options); fz_var(quads); fz_var(points); fz_var(sigs);
     fz_try(ctx) {
@@ -1603,12 +1566,10 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
             for (pdf_annot *a = fields ? pdf_first_widget(ctx, pg) : pdf_first_annot(ctx, pg); a;
                  a = fields ? pdf_next_widget(ctx, a) : pdf_next_annot(ctx, a)) {
                 enum pdf_annot_type type = fields ? PDF_ANNOT_WIDGET : pdf_annot_type(ctx, a);
-                /* Okular lists neither pop-up windows nor links and widgets as annotations. */
                 if (!fields && (type == PDF_ANNOT_POPUP || type == PDF_ANNOT_LINK || type == PDF_ANNOT_WIDGET)) continue;
                 if (r->count == VIEW_PDF_ITEMS) { r->flags |= VIEW_PDF_MORE; break; }
                 pdf_obj *obj = pdf_annot_obj(ctx, a);
-                fz_rect rect = fields ? pdf_bound_widget(ctx, a) :
-                               pdf_annot_has_rect(ctx, a) ? pdf_annot_rect(ctx, a) : pdf_bound_annot(ctx, a);
+                fz_rect rect = fields ? pdf_bound_widget(ctx, a) : pdf_annot_has_rect(ctx, a) ? pdf_annot_rect(ctx, a) : pdf_bound_annot(ctx, a);
                 int num = pdf_to_num(ctx, obj), gen = pdf_to_gen(ctx, obj);
                 float xy[] = { rect.x0 - orig.x, rect.y0 - orig.y, rect.x1 - orig.x, rect.y1 - orig.y };
                 for (int k = 0; k < 4; k++) if (!isfinite(xy[k])) xy[k] = 0;
@@ -1620,8 +1581,7 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
                     f.readonly = !!pdf_widget_is_readonly(ctx, a); f.required = !!(f.flags & PDF_FIELD_IS_REQUIRED);
                     if (f.type == VIEW_FIELD_TEXT) { int max = pdf_text_widget_max_len(ctx, a); f.max_length = max > 0 ? max : 0; }
                     char *name = pdf_load_field_name(ctx, obj);
-                    f.truncated = copy_text(f.name, sizeof f.name, name, 0);
-                    fz_free(ctx, name);
+                    f.truncated = copy_text(f.name, sizeof f.name, name, 0); fz_free(ctx, name);
                     f.truncated |= copy_text(f.value, sizeof f.value, pdf_annot_field_value(ctx, a), 0);
                     if (f.type == VIEW_FIELD_CHECKBOX || f.type == VIEW_FIELD_RADIO)
                         f.truncated |= copy_text(f.on_value, sizeof f.on_value, pdf_to_name(ctx, pdf_button_field_on_state(ctx, obj)), 0);
@@ -1630,20 +1590,18 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
                         f.multiselect = pdf_choice_widget_is_multiselect(ctx, a);
                         f.editable_choice = f.type == VIEW_FIELD_COMBO && (f.flags & PDF_CH_FIELD_IS_EDIT);
                         int n = pdf_choice_field_option_count(ctx, obj);
-                        pdf_obj *selected = pdf_dict_get_inheritable(ctx, obj, PDF_NAME(V));
-                        int array = pdf_is_array(ctx, selected), nv = array ? pdf_array_len(ctx, selected) : (pdf_is_string(ctx, selected) ? 1 : 0);
+                        pdf_obj *sel_v = pdf_dict_get_inheritable(ctx, obj, PDF_NAME(V));
+                        int arr = pdf_is_array(ctx, sel_v), nv = arr ? pdf_array_len(ctx, sel_v) : (pdf_is_string(ctx, sel_v) ? 1 : 0);
                         for (int k = 0; k < n; k++) {
                             if (r->w == VIEW_PDF_OPTIONS) { f.truncated = 1; r->flags |= VIEW_PDF_MORE; break; }
                             struct view_option v = { 0 };
-                            v.truncated = copy_text(v.label, sizeof v.label, pdf_choice_field_option(ctx, obj, 0, k), 0);
                             const char *val = pdf_choice_field_option(ctx, obj, 1, k);
-                            v.truncated |= copy_text(v.value, sizeof v.value, val, 0);
+                            v.truncated = copy_text(v.label, sizeof v.label, pdf_choice_field_option(ctx, obj, 0, k), 0) | copy_text(v.value, sizeof v.value, val, 0);
                             for (int si = 0; si < nv && !v.selected; si++) {
-                                const char *chosen = pdf_to_text_string(ctx, array ? pdf_array_get(ctx, selected, si) : selected);
+                                const char *chosen = pdf_to_text_string(ctx, arr ? pdf_array_get(ctx, sel_v, si) : sel_v);
                                 v.selected = !strcmp(chosen ? chosen : "", val ? val : "");
                             }
-                            fz_append_data(ctx, options, &v, sizeof v);
-                            f.options++; r->w++;
+                            fz_append_data(ctx, options, &v, sizeof v); f.options++; r->w++;
                         }
                     }
                     fz_append_data(ctx, o->buf, &f, sizeof f);
@@ -1654,8 +1612,7 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
                     pdf_annot_color(ctx, a, &nc, v.color);
                     v.color_n = nc >= 0 && nc <= 4 ? nc : 0;
                     for (int k = 0; k < 4; k++) if (!isfinite(v.color[k])) v.color[k] = 0;
-                    v.opacity = pdf_annot_opacity(ctx, a);
-                    if (!isfinite(v.opacity)) v.opacity = 0;
+                    v.opacity = pdf_annot_opacity(ctx, a); if (!isfinite(v.opacity)) v.opacity = 0;
                     if (pdf_annot_has_border(ctx, a)) v.width = pdf_annot_border_width(ctx, a);
                     if (!isfinite(v.width)) v.width = 0;
                     v.editable = v.type != VIEW_ANNOT_OTHER;
@@ -1679,32 +1636,26 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
                 for (int k = 0; k < 2; k++)
                     st[k] = st[k] == VIEW_PDF_SIGNATURE_UNAVAILABLE ? VIEW_SIG_UNAVAILABLE :
                             st[k] == PDF_SIGNATURE_ERROR_NOT_SIGNED ? VIEW_SIG_NOT_SIGNED : VIEW_SIG_UNKNOWN;
-                struct view_signature v = { .page = sg->id.page, .is_signed = sg->signed_value != 0,
-                    .digest = st[0], .certificate = st[1],
-                    .changes = sg->change_status >= -2 ? sg->change_status : -2, .modified = sg->document_modified };
+                struct view_signature v = { .page = sg->id.page, .is_signed = sg->signed_value != 0, .digest = st[0],
+                    .certificate = st[1], .changes = sg->change_status >= -2 ? sg->change_status : -2, .modified = sg->document_modified };
                 char date[64];
                 format_pdf_date(date, sizeof date, sg->date ? sg->date : "");
                 copy_text(v.field, sizeof v.field, sg->field, 0); copy_text(v.name, sizeof v.name, sg->name, 0);
                 copy_text(v.reason, sizeof v.reason, sg->reason, 0); copy_text(v.location, sizeof v.location, sg->location, 0);
                 copy_text(v.date, sizeof v.date, date, 0); copy_text(v.error, sizeof v.error, sg->error, 0);
-                fz_append_data(ctx, o->buf, &v, sizeof v);
-                r->count++;
+                fz_append_data(ctx, o->buf, &v, sizeof v); r->count++;
             }
             break;
         }
-        case VIEW_PDF_CREATE:
-        case VIEW_PDF_UPDATE:
-        case VIEW_PDF_MOVE: {
+        case VIEW_PDF_CREATE: case VIEW_PDF_UPDATE: case VIEW_PDF_MOVE: {
             int create = op == VIEW_PDF_CREATE, view_type = q->mode, n = q->count;
             enum pdf_annot_type type = create ? view_pdf_annotation_mupdf(view_type) : (enum pdf_annot_type)0;
             if (type == (enum pdf_annot_type)-1) { fail(r, EINVAL, "No such annotation type %d", view_type); break; }
-            fz_point at = {0};
-            fz_rect rect = {0};
+            fz_point at = {0}; fz_rect rect = {0};
             if (op != VIEW_PDF_UPDATE) {
                 load_page(q->page);
                 at = (fz_point){ page_box.x0, page_box.y0 };
-                rect = (fz_rect){ fminf(q->ax, q->bx) + at.x, fminf(q->ay, q->by) + at.y,
-                                  fmaxf(q->ax, q->bx) + at.x, fmaxf(q->ay, q->by) + at.y };
+                rect = (fz_rect){ fminf(q->ax, q->bx) + at.x, fminf(q->ay, q->by) + at.y, fmaxf(q->ax, q->bx) + at.x, fmaxf(q->ay, q->by) + at.y };
                 if (op == VIEW_PDF_MOVE) { view_pdf_transform_annotation(p, id, rect); break; }
             }
             view_pdf_annotation_spec sp = {0};
@@ -1713,13 +1664,10 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
                 points = fz_malloc_array(ctx, n > 0 ? n : 1, fz_point);
                 for (int i = 0; i < n; i++) points[i] = fz_make_point(q->points[2 * i] + at.x, q->points[2 * i + 1] + at.y);
                 if (view_type >= VIEW_ANNOT_HIGHLIGHT && view_type <= VIEW_ANNOT_STRIKE_OUT) {
-                    /* The text between the two ends, as a selection takes it. */
                     memset(&cookie, 0, sizeof cookie);
                     fz_point a, b;
                     int found = select_text(load_text(q->page), q, FZ_SELECT_CHARS, &a, &b, &quads);
-                    /* MuPDF snaps to the nearest text however far: only what the drag spans is marked. */
                     fz_rect span = fz_expand_rect(rect, 2);
-                    sp.quad_count = 0;
                     for (int i = 0; i < found; i++)
                         if (!fz_is_empty_rect(fz_intersect_rect(fz_rect_from_quad(quads[i]), span))) quads[sp.quad_count++] = quads[i];
                     if (sp.quad_count < 1) fz_throw(ctx, FZ_ERROR_ARGUMENT, "There is no text there to mark");
@@ -1730,14 +1678,13 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
                     if (n < least || (view_type == VIEW_ANNOT_LINE && n != 2)) fz_throw(ctx, FZ_ERROR_ARGUMENT, "Too few points");
                     sp.rect = fz_make_rect(points[0].x, points[0].y, points[0].x, points[0].y);
                     for (int i = 1; i < n; i++) sp.rect = fz_include_point_in_rect(sp.rect, points[i]);
-                    sp.rect = fz_expand_rect(sp.rect, q->width / 2 + 1); /* a rectangle with area */
+                    sp.rect = fz_expand_rect(sp.rect, q->width / 2 + 1);
                     if (view_type == VIEW_ANNOT_LINE) { sp.line[0] = points[0]; sp.line[1] = points[1]; }
                     else if (view_type == VIEW_ANNOT_INK) { sp.stroke_count = q->strokes ? q->strokes : 1; sp.stroke_sizes = q->strokes ? q->stroke : &n; sp.point_count = n; sp.points = points; }
                     else { sp.vertex_count = n; sp.vertices = points; }
-                } else if (!(rect.x1 > rect.x0 && rect.y1 > rect.y0)) {
+                } else if (!(rect.x1 > rect.x0 && rect.y1 > rect.y0))
                     fz_throw(ctx, FZ_ERROR_ARGUMENT, "An annotation needs a rectangle with an area");
-                }
-                if (view_type == VIEW_ANNOT_FREE_TEXT) sp.font_size = 10; /* Okular's tools: 10 points */
+                if (view_type == VIEW_ANNOT_FREE_TEXT) sp.font_size = 10;
             }
             unsigned fields = create ? all_fields : q->mask, mask = 0;
             if (fields & VIEW_SET_CONTENTS) mask |= VIEW_PDF_CONTENTS, sp.contents = q->text;
@@ -1749,20 +1696,17 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
                 if (q->icon[0]) mask |= VIEW_PDF_ICON, sp.icon = q->icon;
                 else if (!create) fz_throw(ctx, FZ_ERROR_ARGUMENT, "No icon given");
             }
-            if (create) {
-                view_pdf_id created = view_pdf_create_annotation(p, q->page, &sp);
-                r->w = created.object; r->h = created.generation;
-            } else view_pdf_update_annotation(p, id, mask, &sp);
+            if (create) { view_pdf_id created = view_pdf_create_annotation(p, q->page, &sp); r->w = created.object; r->h = created.generation; }
+            else view_pdf_update_annotation(p, id, mask, &sp);
             break;
         }
         case VIEW_PDF_DELETE: view_pdf_delete_annotation(p, id); break;
-        case VIEW_PDF_UNDO:
-        case VIEW_PDF_REDO: {
+        case VIEW_PDF_UNDO: case VIEW_PDF_REDO: {
             int redo = op == VIEW_PDF_REDO;
             pdf_document *pdf = pdf_specifics(ctx, doc);
             if (!(redo ? pdf_can_redo(ctx, pdf) : pdf_can_undo(ctx, pdf)))
                 fz_throw(ctx, FZ_ERROR_ARGUMENT, "There is nothing to %s", redo ? "redo" : "undo");
-            if (redo) view_pdf_redo(p); else view_pdf_undo(p);
+            view_pdf_journal_step(p, redo);
             break;
         }
         case VIEW_PDF_SET: {
@@ -1772,8 +1716,7 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
                 const char *end = at < VIEW_TEXT ? memchr(q->text + at, '\0', VIEW_TEXT - at) : NULL;
                 if (!end || !base_utf8_valid((const unsigned char *)q->text + at, (size_t)(end - (q->text + at))))
                     fz_throw(ctx, FZ_ERROR_ARGUMENT, "A malformed field value");
-                values[i] = q->text + at;
-                at = (size_t)(end - q->text) + 1;
+                values[i] = q->text + at; at = (size_t)(end - q->text) + 1;
             }
             view_pdf_set_widget(p, id, q->count, values);
             break;
@@ -1784,27 +1727,21 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
             fz_try(ctx) view_pdf_save(p, q->text, q->mode == VIEW_PDF_INVALIDATE_SIGNATURES ? VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION : 0);
             fz_catch(ctx) {
                 if (fz_caught(ctx) != FZ_ERROR_ARGUMENT || !strstr(fz_caught_message(ctx), "invalidation consent")) fz_rethrow(ctx);
-                consent = 1;
-                fz_ignore_error(ctx);
+                consent = 1; fz_ignore_error(ctx);
             }
             if (consent) fail(r, EPERM, "Saving the changes would invalidate the document's signatures");
             break;
         }
         }
     }
-    fz_always(ctx) {
-        fz_drop_buffer(ctx, options); fz_free(ctx, quads); fz_free(ctx, points);
-        view_pdf_drop_signatures(ctx, &sigs);
-        if (edits) drop_page();
-    }
+    fz_always(ctx) { fz_drop_buffer(ctx, options); fz_free(ctx, quads); fz_free(ctx, points); view_pdf_drop_signatures(ctx, &sigs); if (edits) drop_page(); }
     fz_catch(ctx) fz_rethrow(ctx);
     if (!r->status) {
         view_pdf_status st = view_pdf_get_status(p);
         pdf_document *pdf = pdf_specifics(ctx, doc);
-        r->flags |= (st.dirty ? VIEW_PDF_DIRTY : 0) | (st.can_undo ? VIEW_PDF_CAN_UNDO : 0) |
-                    (st.can_redo ? VIEW_PDF_CAN_REDO : 0) | (st.can_annotate ? VIEW_PDF_CAN_ANNOTATE : 0) |
-                    (st.can_fill_forms ? VIEW_PDF_CAN_FILL : 0) | (st.has_xfa ? VIEW_PDF_HAS_XFA : 0) |
-                    (vp_signed ? VIEW_PDF_HAS_SIGNED : 0);
+        r->flags |= (st.dirty ? VIEW_PDF_DIRTY : 0) | (st.can_undo ? VIEW_PDF_CAN_UNDO : 0) | (st.can_redo ? VIEW_PDF_CAN_REDO : 0) |
+                    (st.can_annotate ? VIEW_PDF_CAN_ANNOTATE : 0) | (st.can_fill_forms ? VIEW_PDF_CAN_FILL : 0) |
+                    (st.has_xfa ? VIEW_PDF_HAS_XFA : 0) | (vp_signed ? VIEW_PDF_HAS_SIGNED : 0);
         if (pdf_array_len(ctx, pdf_dict_getp(ctx, pdf_trailer(ctx, pdf), "Root/AcroForm/Fields")) > 0) r->flags |= VIEW_PDF_HAS_FORMS;
         r->revision = st.revision;
     }
@@ -1828,13 +1765,7 @@ static void close_document(void)
     data_fd = -1; kind = NONE; locked = npages = has_text = 0; format[0] = title[0] = '\0';
 }
 
-/* Takes the buffer reference, including on an open error. */
-static void open_buffer(const char *magic, fz_buffer *b)
-{
-    fz_try(ctx) doc = fz_open_document_with_buffer(ctx, magic, b);
-    fz_always(ctx) fz_drop_buffer(ctx, b);
-    fz_catch(ctx) fz_rethrow(ctx);
-}
+
 
 /* Plain text (in UTF-8), an image MuPDF cannot read (PAM) and a fax (PNG):
  * the file made what MuPDF reads. */
@@ -1860,7 +1791,7 @@ static void open_converted(const char *path, const char *name, int how)
                 int le = s[0] == 0xFF;
                 size_t i = 2;
                 for (; i + 2 <= n; i += 2) {
-                    unsigned u = u16(s + i, le), v = i + 4 <= n ? u16(s + i + 2, le) : 0;
+                    unsigned u = uget(s + i, 2, le), v = i + 4 <= n ? uget(s + i + 2, 2, le) : 0;
                     if (u >= 0xD800 && u <= 0xDBFF && v >= 0xDC00 && v <= 0xDFFF) {
                         fz_append_rune(ctx, conv, (int)(0x10000 + (((u - 0xD800) << 10) | (v - 0xDC00))));
                         i += 2;
@@ -1898,31 +1829,13 @@ static void open_converted(const char *path, const char *name, int how)
         fz_drop_buffer(ctx, raw);
     }
     fz_catch(ctx) { fz_drop_buffer(ctx, conv); fz_rethrow(ctx); }
-    open_buffer(magic[how], conv);
+    fz_try(ctx) doc = fz_open_document_with_buffer(ctx, magic[how], conv);
+    fz_always(ctx) fz_drop_buffer(ctx, conv);
+    fz_catch(ctx) fz_rethrow(ctx);
     snprintf(format, sizeof format, "%s", names[how]); has_text = how == CONV_TEXT;
 }
 
-/* A zip's entry (name, else the first ending in .ext) opened as magic:
- * FictionBook in a zip (Okular: application/x-zip-compressed-fb2,
- * *.fb2.zip), and OpenRaster's and Krita's merged image (kimageformats' ora
- * and kra plugins). */
-static void open_entry(const char *path, const char *name, const char *ext, const char *magic, const char *missing)
-{
-    fz_archive *zip = fz_open_archive(ctx, path);
-    fz_buffer *b = NULL;
-    fz_var(b);
-    fz_try(ctx) {
-        b = name ? fz_try_read_archive_entry(ctx, zip, name) : NULL;
-        for (int i = 0, n = ext ? fz_count_archive_entries(ctx, zip) : 0; i < n && !b; i++) {
-            const char *entry = fz_list_archive_entry(ctx, zip, i);
-            if (entry && !strcasecmp(extension(entry), ext)) b = fz_read_archive_entry(ctx, zip, entry);
-        }
-        if (!b) fz_throw(ctx, FZ_ERROR_FORMAT, "%s", missing);
-    }
-    fz_always(ctx) fz_drop_archive(ctx, zip);
-    fz_catch(ctx) { fz_drop_buffer(ctx, b); fz_rethrow(ctx); }
-    open_buffer(magic, b);
-}
+
 
 /* OpenDocument text, which Okular's ooo generator read (to Okular 19.12),
  * and its flat XML (.fodt): the text of content.xml made XHTML, reflowed
@@ -2425,13 +2338,7 @@ static void chm_add(struct chm_book *bk, int level, const char *name, int html, 
     }
 }
 
-static void chm_drop_toc(struct chm_book *bk)
-{
-    while (bk->ntoc) {
-        struct chm_entry *e = &bk->toc[--bk->ntoc];
-        fz_free(ctx, e->name); fz_free(ctx, e->path); fz_free(ctx, e->frag);
-    }
-}
+
 
 enum { CHM_TOCIDX, CHM_TOPICS, CHM_URLTBL, CHM_URLSTR, CHM_STRINGS };
 
@@ -2444,19 +2351,19 @@ static int chm_btoc(struct chm_book *bk, fz_buffer **t, fz_buffer **scratch, uin
     size_t ni = fz_buffer_storage(ctx, t[CHM_TOCIDX], &idx), nt = fz_buffer_storage(ctx, t[CHM_TOPICS], &top);
     size_t nu = fz_buffer_storage(ctx, t[CHM_URLTBL], &tbl);
     size_t ns = fz_buffer_storage(ctx, t[CHM_STRINGS], &strings), nl = fz_buffer_storage(ctx, t[CHM_URLSTR], &urls);
-    for (; off; off = u32(idx + off + 16, 1)) {
+    for (; off; off = uget(idx + off + 16, 4, 1)) {
         if ((uint64_t)off + 20 > ni) return 1;
         if (--bk->steps < 0 || level > 64) return 0;
-        uint32_t flags = u32(idx + off + 4, 1), index = u32(idx + off + 8, 1);
+        uint32_t flags = uget(idx + off + 4, 4, 1), index = uget(idx + off + 8, 4, 1);
         if (flags & 0x0C) {
             uint32_t title_off = index;
             const char *url = NULL;
             if (flags & 8) {
                 if ((uint64_t)index * 16 + 12 > nt) return 0;
-                title_off = u32(top + (size_t)index * 16 + 4, 1);
-                uint32_t u = u32(top + (size_t)index * 16 + 8, 1);
+                title_off = uget(top + (size_t)index * 16 + 4, 4, 1);
+                uint32_t u = uget(top + (size_t)index * 16 + 8, 4, 1);
                 if ((uint64_t)u + 12 > nu) return 0;
-                uint64_t off = (uint64_t)u32(tbl + u + 8, 1) + 8;
+                uint64_t off = (uint64_t)uget(tbl + u + 8, 4, 1) + 8;
                 if (off >= nl || !memchr(urls + off, 0, nl - off)) return 0;
                 url = (const char *)urls + off;
             }
@@ -2477,7 +2384,7 @@ static int chm_btoc(struct chm_book *bk, fz_buffer **t, fz_buffer **scratch, uin
         }
         if (flags & 4) {
             if ((uint64_t)off + 24 > ni) return 0;
-            uint32_t child = u32(idx + off + 20, 1);
+            uint32_t child = uget(idx + off + 20, 4, 1);
             if (child && !chm_btoc(bk, t, scratch, child, level + 1)) return 0;
         }
     }
@@ -2520,22 +2427,19 @@ static void open_chm(const char *path)
         chm->format = "chm"; chm->has_entry = chm_has_entry; chm->read_entry = chm_read_entry; chm->drop_archive = chm_drop_archive;
         struct chmFile *h = ((chm_archive *)chm)->chm = chm_open(path);
         if (!h) fz_throw(ctx, FZ_ERROR_FORMAT, "not a CHM file");
-
-        /* #SYSTEM: the table of contents' file, the home page, the title,
-         * the language, the name of the files it was made of. */
         char topics[CHM_MAX_PATHLEN + 1] = "", home[CHM_MAX_PATHLEN + 1] = "", chm_title[512] = "", hhc[CHM_MAX_PATHLEN + 1] = "";
         unsigned lcid = 0;
         unsigned char *s = NULL;
         size_t n = (b = chm_read(h, "#SYSTEM")) ? fz_buffer_storage(ctx, b, &s) : 0;
         for (size_t i = 4; i + 4 <= n;) {
-            unsigned code = u16(s + i, 1), len = u16(s + i + 2, 1);
+            unsigned code = uget(s + i, 2, 1), len = uget(s + i + 2, 2, 1);
             const char *v = (const char *)s + i + 4;
             if (len > n - i - 4) break;
             int vlen = (int)strnlen(v, len);
             if (code == 0 && !topics[0]) snprintf(topics, sizeof topics, "%.*s", vlen, v);
             else if (code == 2) snprintf(home, sizeof home, "%.*s", vlen, v);
             else if (code == 3) snprintf(chm_title, sizeof chm_title, "%.*s", vlen, v);
-            else if (code == 4 && len >= 2) lcid = u16(s + i + 4, 1);
+            else if (code == 4 && len >= 2) lcid = uget(s + i + 4, 2, 1);
             else if (code == 6) snprintf(hhc, sizeof hhc, "%.*s.hhc", vlen, v);
             i += 4 + len;
         }
@@ -2551,34 +2455,28 @@ static void open_chm(const char *path)
             { 0x1F, "CP1254" }, { 0x2A, "CP1258" }, { 0x49, "TSCII" },
         };
         const char *cp = "CP1252";
-        for (size_t i = 0; i < sizeof codepages / sizeof *codepages; i++) {
-            unsigned id = codepages[i].id;
-            if (id == (id > 0x3FF ? lcid : lcid & 0x3FF)) { cp = codepages[i].cp; break; }
-        }
+        for (size_t i = 0; i < sizeof codepages / sizeof *codepages; i++)
+            if (codepages[i].id == (codepages[i].id > 0x3FF ? lcid : lcid & 0x3FF)) { cp = codepages[i].cp; break; }
         bk.cp = ((chm_archive *)chm)->cp = cp;
         if (!chm_enumerate(h, CHM_ENUMERATE_NORMAL | CHM_ENUMERATE_FILES, chm_list, &bk))
             fz_throw(ctx, FZ_ERROR_FORMAT, "cannot list the files of this CHM file");
-        /* As Okular looks for the sitemap; then the first there is. */
         struct chmUnitInfo ui;
         if (!topics[0] && hhc[0] && chm_find(h, hhc, &ui)) memcpy(topics, hhc, sizeof topics);
         if (!topics[0] && chm_find(h, "toc.hhc", &ui)) snprintf(topics, sizeof topics, "toc.hhc");
         for (int i = 0; !topics[0] && i < bk.nfiles; i++)
             if (ext_is(extension(bk.files[i]), "hhc")) snprintf(topics, sizeof topics, "%s", bk.files[i]);
-
         fz_drop_buffer(ctx, b); b = NULL;
         int all = 1;
-        for (size_t i = 0; i < sizeof tables / sizeof *tables; i++) all &= (t[i] = chm_read(h, tables[i])) != NULL;
+        for (size_t i = 0; i < 5; i++) all &= (t[i] = chm_read(h, tables[i])) != NULL;
         scratch[0] = fz_new_buffer(ctx, 256);
         if (all && (n = fz_buffer_storage(ctx, t[CHM_TOCIDX], &s)) >= 4) {
-            bk.steps = (int)(n / 20 + 1);
-            scratch[1] = fz_new_buffer(ctx, 256);
-            if (!chm_btoc(&bk, t, scratch, u32(s, 1), 0)) chm_drop_toc(&bk);
+            bk.steps = (int)(n / 20 + 1); scratch[1] = fz_new_buffer(ctx, 256);
+            if (!chm_btoc(&bk, t, scratch, uget(s, 4, 1), 0))
+                while (bk.ntoc) { struct chm_entry *e = &bk.toc[--bk.ntoc]; fz_free(ctx, e->name); fz_free(ctx, e->path); fz_free(ctx, e->frag); }
         }
         if (!bk.ntoc && topics[0] && (b = chm_read(h, topics))) {
             n = fz_buffer_storage(ctx, b, &s);
-            fz_clear_buffer(ctx, scratch[0]);
-            put_text(scratch[0], s, n, bk.cp);
-            /* Parse .hhc sitemap (Okular's parseFileAndFillArray). */
+            fz_clear_buffer(ctx, scratch[0]); put_text(scratch[0], s, n, bk.cp);
             char name[1024] = "", url[1024] = "";
             int depth = 0, root = -1, in = 0;
             for (const char *p = fz_string_from_buffer(ctx, scratch[0]); (p = strchr(p, '<')) != NULL;) {
@@ -2587,8 +2485,7 @@ static void open_chm(const char *path)
                     if (*end == '"' || *end == '\'') {
                         const char *q = strchr(end + 1, *end);
                         if (!q) q = strchr(end + 1, '>');
-                        if (!q) q = end + strlen(end);
-                        end = q;
+                        end = q ? q : end + strlen(end);
                         if (*end != '"' && *end != '\'') break;
                     }
                     end++;
@@ -2597,31 +2494,25 @@ static void open_chm(const char *path)
                 while (w < len && (isalnum((unsigned char)tag[w]) || tag[w] == '/')) w++;
                 if (w == 6 && !strncasecmp(tag, "object", 6)) {
                     const size_t type_len = sizeof "text/sitemap" - 1;
-                    in = 0;
+                    in = 0; name[0] = url[0] = '\0';
                     for (size_t j = 0; !in && j + type_len <= len; j++) in = !strncasecmp(tag + j, "text/sitemap", type_len);
-                    name[0] = url[0] = '\0';
                 } else if (w == 7 && !strncasecmp(tag, "/object", 7) && in) {
-                    if (name[0] || url[0]) {
-                        if (root < 0) root = depth;
-                        chm_add(&bk, depth - root, name[0] ? name : url, 1, url);
-                    }
+                    if (name[0] || url[0]) { if (root < 0) root = depth; chm_add(&bk, depth - root, name[0] ? name : url, 1, url); }
                     in = 0;
                 } else if (w == 5 && !strncasecmp(tag, "param", 5) && in) {
-                    char param[32] = "", value[1024] = "";
-                    char *dst[] = { param, value };
+                    char param[32] = "", value[1024] = "", *dst[] = { param, value };
                     const size_t cap[] = { sizeof param, sizeof value };
                     const char *const attr[] = { "name", "value" };
                     int found = 0;
                     for (int a = 0; a < 2; a++) {
-                        size_t n = strlen(attr[a]);
-                        for (size_t j = 1; j + n < len; j++) {
-                            if (strncasecmp(tag + j, attr[a], n) || tag[j + n] != '=' || isalnum((unsigned char)tag[j - 1])) continue;
-                            const char *s = tag + j + n + 1;
-                            char quote = s < end && (*s == '"' || *s == '\'') ? *s++ : 0;
+                        size_t an = strlen(attr[a]);
+                        for (size_t j = 1; j + an < len; j++) {
+                            if (strncasecmp(tag + j, attr[a], an) || tag[j + an] != '=' || isalnum((unsigned char)tag[j - 1])) continue;
+                            const char *sv = tag + j + an + 1;
+                            char quote = sv < end && (*sv == '"' || *sv == '\'') ? *sv++ : 0;
                             size_t k = 0;
-                            for (; s < end && (quote ? *s != quote : !isspace((unsigned char)*s)) && k + 1 < cap[a]; s++) dst[a][k++] = *s;
-                            dst[a][k] = '\0'; found++;
-                            break;
+                            for (; sv < end && (quote ? *sv != quote : !isspace((unsigned char)*sv)) && k + 1 < cap[a]; sv++) dst[a][k++] = *sv;
+                            dst[a][k] = '\0'; found++; break;
                         }
                         if (found != a + 1) break;
                     }
@@ -2629,23 +2520,16 @@ static void open_chm(const char *path)
                         if ((!strcasecmp(param, "name") || !strcasecmp(param, "keyword")) && value[0]) snprintf(name, sizeof name, "%s", value);
                         else if (!strcasecmp(param, "local") && !url[0]) snprintf(url, sizeof url, "%s", value);
                     }
-                } else if (w == 2 && !strncasecmp(tag, "ul", 2)) {
-                    if (depth < 256) depth++;
-                } else if (w == 3 && !strncasecmp(tag, "/ul", 3)) {
-                    if (--depth < (root < 0 ? 0 : root)) depth = root < 0 ? 0 : root;
-                }
+                } else if (w == 2 && !strncasecmp(tag, "ul", 2)) { if (depth < 256) depth++; }
+                else if (w == 3 && !strncasecmp(tag, "/ul", 3)) { if (--depth < (root < 0 ? 0 : root)) depth = root < 0 ? 0 : root; }
                 if (!*end) break;
                 p = end + 1;
             }
         }
-
-        /* The pages: those of the table of contents, once each; the home page; the other HTML files. */
-        char *hp = home + strspn(home, "/");
-        hp[strcspn(hp, "#")] = '\0';
-        int ntoc = bk.ntoc;
+        char *hp = home + strspn(home, "/"); hp[strcspn(hp, "#")] = '\0';
+        int ntoc = bk.ntoc, chm_pages = 0;
         size_t candidates = (size_t)ntoc + 1 + (size_t)bk.nfiles;
         pages = fz_malloc_array(ctx, candidates, const char *);
-        int chm_pages = 0;
         for (size_t i = 0; i < candidates; i++) {
             const char *p = i < (size_t)ntoc ? bk.toc[i].path : i == (size_t)ntoc ? hp : bk.files[i - ntoc - 1] + 1;
             if (!p || (i >= (size_t)ntoc && !ext_is(extension(p), "htm html")) || (i <= (size_t)ntoc && !chm_find(h, p, &ui))) continue;
@@ -2654,50 +2538,40 @@ static void open_chm(const char *path)
             for (; p[j] && j + 1 < sizeof key; j++) key[j] = (char)tolower((unsigned char)p[j]);
             key[j] = '\0';
             if (!key[0] || fz_tree_lookup(ctx, seen, key)) continue;
-            seen = fz_tree_insert(ctx, seen, key, &bk); /* any non-NULL value */
+            seen = fz_tree_insert(ctx, seen, key, &bk);
             pages[chm_pages++] = p;
         }
         if (!chm_pages) fz_throw(ctx, FZ_ERROR_FORMAT, "no pages in this CHM file");
-
         opf = fz_new_buffer(ctx, 1024 + (size_t)chm_pages * 128);
         fz_append_string(ctx, opf, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" "
                          "version=\"2.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">");
         if (chm_title[0]) {
-            fz_clear_buffer(ctx, scratch[0]);
-            put_text(scratch[0], (const unsigned char *)chm_title, strlen(chm_title), bk.cp);
+            fz_clear_buffer(ctx, scratch[0]); put_text(scratch[0], (const unsigned char *)chm_title, strlen(chm_title), bk.cp);
             put_quoted(opf, "<dc:title>", fz_string_from_buffer(ctx, scratch[0]), "</dc:title>");
         }
         fz_append_string(ctx, opf, "</metadata><manifest><item id=\"ncx\" href=\"" CHM_NCX "\" media-type=\"application/x-dtbncx+xml\"/>");
         ncx = fz_new_buffer(ctx, 1024 + (size_t)ntoc * 128);
-        fz_append_string(ctx, ncx, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" "
-                         "version=\"2005-1\"><navMap>");
+        fz_append_string(ctx, ncx, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><navMap>");
         int open = 0;
-        /* Write the hrefs of both documents with the same escaping and fragment rules. */
         for (size_t i = 0; i < (size_t)chm_pages + (size_t)ntoc; i++) {
             fz_buffer *out = opf;
             const char *parts[2] = { NULL, NULL }, *suffix = "\" media-type=\"application/xhtml+xml\"/>";
-            if (i < (size_t)chm_pages) {
-                fz_append_printf(ctx, opf, "<item id=\"p%d\" href=\"", (int)i);
-                parts[0] = pages[i];
-            } else {
+            if (i < (size_t)chm_pages) { fz_append_printf(ctx, opf, "<item id=\"p%d\" href=\"", (int)i); parts[0] = pages[i]; }
+            else {
                 struct chm_entry *entry = &bk.toc[i - chm_pages];
                 int level = entry->level < open ? entry->level : open;
                 for (; open > level; open--) fz_append_string(ctx, ncx, "</navPoint>");
                 fz_append_printf(ctx, ncx, "<navPoint><navLabel><text>%s</text></navLabel><content src=\"", entry->name);
-                out = ncx; suffix = "\"/>";
-                parts[0] = entry->path; parts[1] = entry->frag;
-                open++;
+                out = ncx; suffix = "\"/>"; parts[0] = entry->path; parts[1] = entry->frag; open++;
             }
             for (int j = 0; j < 2 && parts[j]; j++) {
                 if (j) fz_append_byte(ctx, out, '#');
-                /* Paths fit a CHM unit; fragments can occupy an entire CHM table. */
-                for (const char *s = parts[j]; *s;) {
+                for (const char *pt = parts[j]; *pt;) {
                     char chunk[256], encoded[3 * (sizeof chunk - 1) + 1];
-                    size_t n = strnlen(s, sizeof chunk - 1);
-                    memcpy(chunk, s, n); chunk[n] = '\0';
+                    size_t cn = strnlen(pt, sizeof chunk - 1);
+                    memcpy(chunk, pt, cn); chunk[cn] = '\0';
                     (void)base_percent_path_encode(chunk, encoded, sizeof encoded);
-                    fz_append_string(ctx, out, encoded);
-                    s += n;
+                    fz_append_string(ctx, out, encoded); pt += cn;
                 }
             }
             fz_append_string(ctx, out, suffix);
@@ -2707,14 +2581,11 @@ static void open_chm(const char *path)
         fz_append_string(ctx, opf, "</spine></package>");
         for (; open > 0; open--) fz_append_string(ctx, ncx, "</navPoint>");
         fz_append_string(ctx, ncx, "</navMap></ncx>");
-
         made = fz_new_tree_archive(ctx, NULL);
         fz_tree_archive_add_data(ctx, made, "META-INF/container.xml", container, sizeof container - 1);
-        fz_tree_archive_add_buffer(ctx, made, CHM_OPF, opf);
-        fz_tree_archive_add_buffer(ctx, made, CHM_NCX, ncx);
+        fz_tree_archive_add_buffer(ctx, made, CHM_OPF, opf); fz_tree_archive_add_buffer(ctx, made, CHM_NCX, ncx);
         multi = fz_new_multi_archive(ctx);
-        fz_mount_multi_archive(ctx, multi, chm, NULL);
-        fz_mount_multi_archive(ctx, multi, made, NULL); /* the last mounted is looked in first */
+        fz_mount_multi_archive(ctx, multi, chm, NULL); fz_mount_multi_archive(ctx, multi, made, NULL);
         doc = epub_document_handler.open(ctx, &epub_document_handler, NULL, NULL, multi, NULL);
     }
     fz_always(ctx) {
@@ -2723,7 +2594,8 @@ static void open_chm(const char *path)
         fz_drop_buffer(ctx, scratch[0]); fz_drop_buffer(ctx, scratch[1]);
         for (int i = 0; i < 5; i++) fz_drop_buffer(ctx, t[i]);
         fz_drop_tree(ctx, seen, NULL); fz_free(ctx, pages);
-        chm_drop_toc(&bk); fz_free(ctx, bk.toc);
+        while (bk.ntoc) { struct chm_entry *e = &bk.toc[--bk.ntoc]; fz_free(ctx, e->name); fz_free(ctx, e->path); fz_free(ctx, e->frag); }
+        fz_free(ctx, bk.toc);
         for (int i = 0; i < bk.nfiles; i++) fz_free(ctx, bk.files[i]);
         fz_free(ctx, bk.files);
     }
@@ -2833,7 +2705,7 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
     if (un >= 40 && !memcmp(m, "PK\003\004", 4) && !m[8] && !m[9] && m[26] == 8 && !m[27] && !m[28] && !m[29] &&
         !memcmp(m + 30, "mimetype", 8)) {
         const char *const types[] = { ODT_TYPE, "image/openraster", "application/x-krita" };
-        uint32_t size = u32(m + 22, 1);
+        uint32_t size = uget(m + 22, 4, 1);
         for (size_t i = 0; i < sizeof types / sizeof *types; i++) {
             size_t len = strlen(types[i]);
             if (un >= 40 + len && (size == len || (m[6] & 8)) &&
@@ -2854,24 +2726,36 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
         open_special(path, r, MUPDF);
     } else if ((un >= 6 && !memcmp(m, "Rar!\x1A\x07", 6)) || (un >= 6 && !memcmp(m, "7z\xBC\xAF\x27\x1C", 6))) {
         open_comic(path, COMIC_LIBARCHIVE, q->mode);
-    } else if (zip_type == ZIP_IMAGE || ext_is(e, "ora kra krz")) {
-        open_entry(path, "mergedimage.png", NULL, "png", "no merged image (mergedimage.png) in this file");
-        snprintf(format, sizeof format, "%s", "Image"); has_text = 0;
+    } else if (zip_type == ZIP_IMAGE || ext_is(e, "ora kra krz") ||
+               (zip_type == ZIP_OTHER && strlen(name) > 8 && !strcasecmp(name + strlen(name) - 8, ".fb2.zip"))) {
+        int fb2 = zip_type != ZIP_IMAGE && !ext_is(e, "ora kra krz");
+        fz_archive *zip = fz_open_archive(ctx, path);
+        fz_buffer *b = NULL;
+        fz_var(b);
+        fz_try(ctx) {
+            if (!fb2) b = fz_try_read_archive_entry(ctx, zip, "mergedimage.png");
+            else for (int i = 0, ne = fz_count_archive_entries(ctx, zip); i < ne && !b; i++) {
+                const char *entry = fz_list_archive_entry(ctx, zip, i);
+                if (entry && !strcasecmp(extension(entry), "fb2")) b = fz_read_archive_entry(ctx, zip, entry);
+            }
+            if (!b) fz_throw(ctx, FZ_ERROR_FORMAT, "%s", fb2 ? "no .fb2 file in this zip" : "no merged image (mergedimage.png) in this file");
+            doc = fz_open_document_with_buffer(ctx, fb2 ? "fb2" : "png", b);
+        }
+        fz_always(ctx) { fz_drop_buffer(ctx, b); fz_drop_archive(ctx, zip); }
+        fz_catch(ctx) fz_rethrow(ctx);
+        snprintf(format, sizeof format, "%s", fb2 ? "FictionBook" : "Image"); has_text = fb2;
     } else if (zip_type == ZIP_ODT || ext_is(e, "odt")) {
         open_odt(path, 0);
     } else if (ext_is(e, "fodt") || (un >= 5 && !memcmp(m, "<?xml", 5) && memmem(m, un, "office:mimetype=\"" ODT_TYPE "\"", sizeof "office:mimetype=\"" ODT_TYPE "\"" - 1))) {
         open_odt(path, 1);
     } else if ((un >= 4 && !memcmp(m, "ITSF", 4)) || ext_is(e, "chm")) {
         open_chm(path);
-    } else if (image_type(m, un, name) != IMAGE_OTHER || magick_coder_content(m, un)) {
+    } else if (image_type(m, un, name) != IMAGE_OTHER || magick_coder(m, un, NULL)) {
         open_converted(path, name, CONV_IMAGE);
     } else if ((un >= 64 && !memcmp(m, FAX_MAGIC, sizeof FAX_MAGIC - 1)) || ext_is(e, "g3 fax")) {
         open_converted(path, name, ext_is(e, "g3") ? CONV_G3 : CONV_G4);
     } else if (ext_is(e, "txt")) {
         open_converted(path, name, CONV_TEXT);
-    } else if (strlen(name) > 8 && !strcasecmp(name + strlen(name) - 8, ".fb2.zip")) {
-        open_entry(path, NULL, "fb2", "fb2", "no .fb2 file in this zip");
-        snprintf(format, sizeof format, "%s", "FictionBook"); has_text = 1;
     } else {
         /* Markdown by its names (text/markdown's), not by MuPDF's guess from '#'. */
         int md = ext_is(e, "md markdown mkd mdown mkdn");
@@ -2922,7 +2806,7 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
         else if (ext_is(e, "djvu djv")) open_special(path, r, DJVU);
         else if (ext_is(e, "dvi")) open_special(path, r, MUPDF);
         else if (ext_is(e, VIEW_ARCHIVE_EXTS)) open_comic(path, COMIC_LIBARCHIVE, q->mode);
-        else if (magick_coder_name(name)) open_converted(path, name, CONV_IMAGE);
+        else if (magick_coder(NULL, 0, e)) open_converted(path, name, CONV_IMAGE);
         else if ((un >= 2 && (!memcmp(m, "\xFF\xFE", 2) || !memcmp(m, "\xFE\xFF", 2))) || (un > 0 && !memchr(m, 0, un)))
             open_converted(path, name, CONV_TEXT);
         else fail(r, ENOTSUP, "Unknown file type");
@@ -3092,16 +2976,13 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
             static const char *const keys[][2] = {
                 { "Title", FZ_META_INFO_TITLE }, { "Author", FZ_META_INFO_AUTHOR }, { "Subject", FZ_META_INFO_SUBJECT },
                 { "Keywords", FZ_META_INFO_KEYWORDS }, { "Creator", FZ_META_INFO_CREATOR }, { "Producer", FZ_META_INFO_PRODUCER },
-                { "Created", FZ_META_INFO_CREATIONDATE }, { "Modified", FZ_META_INFO_MODIFICATIONDATE },
-                { "Encryption", FZ_META_ENCRYPTION },
+                { "Created", FZ_META_INFO_CREATIONDATE }, { "Modified", FZ_META_INFO_MODIFICATIONDATE }, { "Encryption", FZ_META_ENCRYPTION },
             };
             char v[1024], d[64];
             for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
                 if (fz_lookup_metadata(ctx, doc, keys[i][1], v, sizeof v) <= 0 || !v[0]) continue;
-                if (!strcmp(keys[i][0], "Created") || !strcmp(keys[i][0], "Modified")) {
-                    format_pdf_date(d, sizeof d, v);
-                    put_info(o->buf, keys[i][0], d);
-                } else put_info(o->buf, keys[i][0], v);
+                if (!strcmp(keys[i][0], "Created") || !strcmp(keys[i][0], "Modified")) { format_pdf_date(d, sizeof d, v); put_info(o->buf, keys[i][0], d); }
+                else put_info(o->buf, keys[i][0], v);
             }
             if (fz_lookup_metadata(ctx, doc, FZ_META_FORMAT, v, sizeof v) > 0 && strcmp(v, format)) put_info(o->buf, "Version", v);
         } else if (kind == DJVU) {
@@ -3115,17 +2996,13 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
             for (size_t k = 0; k < sizeof keys / sizeof *keys; k++)
                 for (int i = 0; names && names[i]; i++)
                     if (!strcasecmp(miniexp_to_name(names[i]), keys[k][0])) put_info(o->buf, keys[k][1], ddjvu_anno_get_metadata(anno, names[i]));
-            free(names);
-            ddjvu_miniexp_release(djvu_doc, anno);
+            free(names); ddjvu_miniexp_release(djvu_doc, anno);
             fz_append_printf(ctx, o->buf, "Resolution\t%d dpi\n", djvu_info(0).dpi);
         } else if (kind == PS) {
-            put_info(o->buf, "Title", spectre_document_get_title(ps));
-            put_info(o->buf, "Author", spectre_document_get_for(ps));
-            put_info(o->buf, "Creator", spectre_document_get_creator(ps));
-            put_info(o->buf, "Created", spectre_document_get_creation_date(ps));
+            put_info(o->buf, "Title", spectre_document_get_title(ps)); put_info(o->buf, "Author", spectre_document_get_for(ps));
+            put_info(o->buf, "Creator", spectre_document_get_creator(ps)); put_info(o->buf, "Created", spectre_document_get_creation_date(ps));
             put_info(o->buf, "Document type", spectre_document_get_format(ps));
-            if (spectre_document_get_language_level(ps) > 0)
-                fz_append_printf(ctx, o->buf, "Language level\t%d\n", spectre_document_get_language_level(ps));
+            if (spectre_document_get_language_level(ps) > 0) fz_append_printf(ctx, o->buf, "Language level\t%d\n", spectre_document_get_language_level(ps));
         }
         fz_append_printf(ctx, o->buf, "Pages\t%d\n", npages);
         page_size(0, &pw, &ph, 0);
@@ -3136,8 +3013,7 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
             fz_var(s);
             fz_try(ctx) {
                 for (int i = 0; i < npages; i++) {
-                    pdf_obj *p = pdf_lookup_page_obj(ctx, pdf, i);
-                    pdf_obj *res = pdf_dict_get_inheritable(ctx, p, PDF_NAME(Resources));
+                    pdf_obj *res = pdf_dict_get_inheritable(ctx, pdf_lookup_page_obj(ctx, pdf, i), PDF_NAME(Resources));
                     if (!seen_before(&s, res)) scan_resources(o->buf, res, &s, 0);
                 }
             }
@@ -3156,20 +3032,13 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
         int w = info.w, h = info.h;
         exif_time(v, sizeof v, info.mtime);
         char *dates[] = { v, info.x.date, info.x.date_file };
-        for (size_t i = 0; i < sizeof dates / sizeof *dates; i++) {
-            char *d = dates[i];
-            if (strlen(d) >= 10 && d[4] == ':' && d[7] == ':') d[4] = d[7] = '-';
-        }
+        for (size_t i = 0; i < 3; i++) if (strlen(dates[i]) >= 10 && dates[i][4] == ':' && dates[i][7] == ':') dates[i][4] = dates[i][7] = '-';
         o->buf = fz_new_buffer(ctx, 512);
         put_info(o->buf, "Name", basename(name));
         if (info.size >= 0) fz_append_printf(ctx, o->buf, "File Size\t%lld\n", (long long)info.size);
         put_info(o->buf, "Date Modified", v);
         if (!w) {
-            fz_try(ctx) {
-                load_page(q->page);
-                w = (int)lroundf((page_box.x1 - page_box.x0) * 96 / 72);
-                h = (int)lroundf((page_box.y1 - page_box.y0) * 96 / 72);
-            }
+            fz_try(ctx) { load_page(q->page); w = (int)lroundf((page_box.x1 - page_box.x0) * 96 / 72); h = (int)lroundf((page_box.y1 - page_box.y0) * 96 / 72); }
             fz_catch(ctx) fz_report_error(ctx);
         }
         if (comic && page && page_no == q->page && ((comic_page *)page)->image) {
@@ -3178,13 +3047,10 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
             w = turn > 4 ? image->h : image->w; h = turn > 4 ? image->w : image->h;
         }
         if (w > 0 && h > 0) fz_append_printf(ctx, o->buf, "Image Size\t%dx%d\n", w, h);
-        put_info(o->buf, "Exif.Photo.DateTimeOriginal", info.x.date);
-        put_info(o->buf, "Exif.Image.DateTime", info.x.date_file);
-        put_info(o->buf, "Exif.Image.Make", info.x.make);
-        put_info(o->buf, "Exif.Image.Model", info.x.model);
+        put_info(o->buf, "Exif.Photo.DateTimeOriginal", info.x.date); put_info(o->buf, "Exif.Image.DateTime", info.x.date_file);
+        put_info(o->buf, "Exif.Image.Make", info.x.make); put_info(o->buf, "Exif.Image.Model", info.x.model);
         if (info.x.exposure > 0) {
-            if (info.x.exposure < 1) snprintf(v, sizeof v, "1/%.0f s", 1 / info.x.exposure);
-            else snprintf(v, sizeof v, "%.1f s", info.x.exposure);
+            if (info.x.exposure < 1) snprintf(v, sizeof v, "1/%.0f s", 1 / info.x.exposure); else snprintf(v, sizeof v, "%.1f s", info.x.exposure);
             put_info(o->buf, "Exif.Photo.ExposureTime", v);
         }
         if (info.x.fnumber > 0) { snprintf(v, sizeof v, "F%.1f", info.x.fnumber); put_info(o->buf, "Exif.Photo.FNumber", v); }
@@ -3196,21 +3062,16 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
     case VIEW_PAGE:
         r->page = q->page;
         page_size(q->page, &r->pw, &r->ph, 0);
-        if (kind == DJVU) {
-            djvu_text(q->page);
-            if (dtext.count) r->flags |= VIEW_HAS_TEXT;
-        } else if (kind == MUPDF && has_text) {
+        if (kind == DJVU) { djvu_text(q->page); if (dtext.count) r->flags |= VIEW_HAS_TEXT; }
+        else if (kind == MUPDF && has_text) {
             fz_stext_page *t = load_text(q->page);
-            int found = 0;
-            for (fz_stext_block *b = t->first_block; b && !found; b = b->next)
+            for (fz_stext_block *b = t->first_block; b && !(r->flags & VIEW_HAS_TEXT); b = b->next)
                 if (b->type == FZ_STEXT_BLOCK_TEXT)
-                    for (fz_stext_line *l = b->u.t.first_line; l && !found; l = l->next)
-                        if (l->first_char) found = 1;
-            if (found) r->flags |= VIEW_HAS_TEXT;
+                    for (fz_stext_line *l = b->u.t.first_line; l; l = l->next)
+                        if (l->first_char) { r->flags |= VIEW_HAS_TEXT; break; }
         }
         break;
     case VIEW_BBOX: {
-        /* Raster content bounds, including images and vector marks, excluding white paint. */
         struct view_request a = { .op = VIEW_RENDER, .page = q->page, .zoom = isfinite(q->zoom) && q->zoom > 0 ? q->zoom : 1 };
         struct view_reply rep = { 0 };
         struct out image = { .fd = -1 };
@@ -3222,7 +3083,6 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
                 int x0 = rep.w, y0 = rep.h, x1 = 0, y1 = 0;
                 const uint32_t *px = (const uint32_t *)image.map;
                 for (int y = 0; y < rep.h; y++) for (int x = 0; x < rep.w; x++) {
-                    /* Okular Utils::imageBoundingBox compares exact paper RGB; near-white marks are content. */
                     if ((px[(size_t)y * rep.w + x] & 0xFFFFFF) == 0xFFFFFF) continue;
                     if (x < x0) x0 = x;
                     if (y < y0) y0 = y;
@@ -3231,17 +3091,11 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
                 }
                 if (x1 > x0 && y1 > y0) {
                     struct view_rect b = { x0 / (float)rep.w, y0 / (float)rep.h, (x1 - 1) / (float)rep.w, (y1 - 1) / (float)rep.h, 0 };
-                    o->buf = fz_new_buffer(ctx, sizeof b);
-                    fz_append_data(ctx, o->buf, &b, sizeof b);
-                    r->count = 1;
+                    o->buf = fz_new_buffer(ctx, sizeof b); fz_append_data(ctx, o->buf, &b, sizeof b);
                 }
             }
         }
-        fz_always(ctx) {
-            if (image.map) munmap(image.map, image.size);
-            if (image.fd >= 0) close(image.fd);
-            fz_drop_buffer(ctx, image.buf);
-        }
+        fz_always(ctx) { if (image.map) munmap(image.map, image.size); if (image.fd >= 0) close(image.fd); fz_drop_buffer(ctx, image.buf); }
         fz_catch(ctx) fz_rethrow(ctx);
         break;
     }
@@ -3249,24 +3103,17 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
         o->buf = fz_new_buffer(ctx, 4096);
         for (int i = 0; i < npages; i++) {
             if (i > 0) fz_append_byte(ctx, o->buf, '\f');
-            if (kind == DJVU) {
-                djvu_text(i);
-                djvu_join(o->buf, 0, dtext.count - 1);
-                if (dtext.count) fz_append_byte(ctx, o->buf, '\n');
-            } else if (kind == MUPDF && has_text) {
+            if (kind == DJVU) { djvu_text(i); djvu_join(o->buf, 0, dtext.count - 1); if (dtext.count) fz_append_byte(ctx, o->buf, '\n'); }
+            else if (kind == MUPDF && has_text) {
                 fz_buffer *b = fz_new_buffer_from_stext_page(ctx, load_text(i));
-                unsigned char *s;
-                size_t n = fz_buffer_storage(ctx, b, &s);
+                unsigned char *s; size_t n = fz_buffer_storage(ctx, b, &s);
                 fz_try(ctx) fz_append_data(ctx, o->buf, s, n);
                 fz_always(ctx) fz_drop_buffer(ctx, b);
                 fz_catch(ctx) fz_rethrow(ctx);
             }
         }
         break;
-    case VIEW_EMBEDDED:
-        o->buf = fz_new_buffer(ctx, 256);
-        embedded(-1, &r->count, o->buf);
-        break;
+    case VIEW_EMBEDDED: o->buf = fz_new_buffer(ctx, 256); embedded(-1, &r->count, o->buf); break;
     case VIEW_SAVE: {
         int count;
         pdf_obj *fs = embedded(q->page, &count, NULL);
@@ -3275,15 +3122,10 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
         fz_var(c);
         fz_try(ctx) {
             c = pdf_load_embedded_file_contents(ctx, fs);
-            unsigned char *data;
-            size_t n = fz_buffer_storage(ctx, c, &data);
+            unsigned char *data; size_t n = fz_buffer_storage(ctx, c, &data);
             int fd = open(q->text, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0666);
             if (fd < 0) throw_errno(errno, q->text);
-            if (base_write_all(fd, data, n, 0) < 0) {
-                int err = errno;
-                close(fd);
-                throw_errno(err, q->text);
-            }
+            if (base_write_all(fd, data, n, 0) < 0) { int err = errno; close(fd); throw_errno(err, q->text); }
             if (close(fd) < 0) throw_errno(errno, q->text);
             r->size = 0;
         }
@@ -3291,35 +3133,26 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
         fz_catch(ctx) fz_rethrow(ctx);
         break;
     }
-    case VIEW_LAYOUT: {
+    case VIEW_LAYOUT: case VIEW_MARK: case VIEW_FIND_MARK: {
         if (kind != MUPDF || !fz_is_document_reflowable(ctx, doc)) { fail(r, EINVAL, "This document is not reflowable"); break; }
-        if (!(q->ax > 0 && q->ay > 0 && q->bx > 0) || !isfinite(q->ax) || !isfinite(q->ay) || !isfinite(q->bx)) { fail(r, EINVAL, "Bad layout"); break; }
-        int n = q->page < 0 ? 0 : q->page >= npages ? npages - 1 : q->page;
-        fz_bookmark mark = fz_make_bookmark(ctx, doc, fz_location_from_page_number(ctx, doc, n));
-        drop_page();
-        fz_layout_document(ctx, doc, q->ax, q->ay, q->bx);
-        npages = fz_count_pages(ctx, doc);
-        open_w = q->ax; open_h = q->ay; open_em = q->bx;
-        r->pages = npages;
-        r->page = fz_page_number_from_location(ctx, doc, fz_lookup_bookmark(ctx, doc, mark));
-        if (r->page < 0 || r->page >= npages) r->page = 0;
-        break;
-    }
-    case VIEW_MARK:
-    case VIEW_FIND_MARK: {
-        if (kind != MUPDF || !fz_is_document_reflowable(ctx, doc)) { fail(r, EINVAL, "This document is not reflowable"); break; }
-        if (q->op == VIEW_MARK) {
+        if (q->op == VIEW_LAYOUT) {
+            if (!(q->ax > 0 && q->ay > 0 && q->bx > 0) || !isfinite(q->ax) || !isfinite(q->ay) || !isfinite(q->bx)) { fail(r, EINVAL, "Bad layout"); break; }
+            int n = q->page < 0 ? 0 : q->page >= npages ? npages - 1 : q->page;
+            fz_bookmark mark = fz_make_bookmark(ctx, doc, fz_location_from_page_number(ctx, doc, n));
+            drop_page(); fz_layout_document(ctx, doc, q->ax, q->ay, q->bx);
+            npages = fz_count_pages(ctx, doc); open_w = q->ax; open_h = q->ay; open_em = q->bx;
+            r->pages = npages; r->page = fz_page_number_from_location(ctx, doc, fz_lookup_bookmark(ctx, doc, mark));
+            if (r->page < 0 || r->page >= npages) r->page = 0;
+        } else if (q->op == VIEW_MARK) {
             fz_bookmark mark = fz_make_bookmark(ctx, doc, fz_location_from_page_number(ctx, doc, q->page));
-            snprintf(r->text, sizeof r->text, "%lld", (long long)mark);
-            r->page = q->page;
-            break;
+            snprintf(r->text, sizeof r->text, "%lld", (long long)mark); r->page = q->page;
+        } else {
+            char *end; errno = 0;
+            long long mark = strtoll(q->text, &end, 10);
+            if (errno || end == q->text || *end) { fail(r, EINVAL, "Bad bookmark"); break; }
+            r->page = fz_page_number_from_location(ctx, doc, fz_lookup_bookmark(ctx, doc, (fz_bookmark)mark));
+            if (r->page < 0 || r->page >= npages) fail(r, ENOENT, "The bookmark is not in the document");
         }
-        char *end;
-        errno = 0;
-        long long mark = strtoll(q->text, &end, 10);
-        if (errno || end == q->text || *end) { fail(r, EINVAL, "Bad bookmark"); break; }
-        r->page = fz_page_number_from_location(ctx, doc, fz_lookup_bookmark(ctx, doc, (fz_bookmark)mark));
-        if (r->page < 0 || r->page >= npages) fail(r, ENOENT, "The bookmark is not in the document");
         break;
     }
     case VIEW_RESOLVE:
@@ -3337,24 +3170,25 @@ typedef void handler(const struct view_request *q, struct view_reply *r, struct 
 static const struct op {
     handler *fn;
     unsigned char page, text, cancel;
+    size_t record_size;
 } ops[] = {
-    [VIEW_PAGE] = { op_misc, 1, 0, 0 },
-    [VIEW_RENDER] = { render_page, 1, 0, 1 },
-    [VIEW_BBOX] = { op_misc, 1, 0, 1 },
-    [VIEW_SEARCH] = { query_page, 1, 1, 1 },
-    [VIEW_SELECT] = { query_page, 1, 1, 0 },
-    [VIEW_WORDS] = { query_page, 1, 1, 0 },
-    [VIEW_LINKS] = { query_page, 1, 0, 0 },
-    [VIEW_OUTLINE] = { query_page, 0, 0, 0 },
-    [VIEW_MARK] = { op_misc, 1, 0, 0 },
-    [VIEW_FIND_MARK] = { op_misc, 0, 0, 0 },
-    [VIEW_INFO] = { op_misc, 0, 0, 0 },
-    [VIEW_META] = { op_misc, 1, 0, 0 },
-    [VIEW_EXPORT] = { op_misc, 0, 1, 0 },
-    [VIEW_EMBEDDED] = { op_misc, 0, 0, 0 },
-    [VIEW_SAVE] = { op_misc, 0, 0, 0 },
-    [VIEW_LAYOUT] = { op_misc, 0, 0, 0 },
-    [VIEW_RESOLVE] = { op_misc, 0, 0, 0 },
+    [VIEW_PAGE] = { op_misc, 1, 0, 0, 0 },
+    [VIEW_RENDER] = { render_page, 1, 0, 1, 0 },
+    [VIEW_BBOX] = { op_misc, 1, 0, 1, sizeof(struct view_rect) },
+    [VIEW_SEARCH] = { query_page, 1, 1, 1, sizeof(struct view_rect) },
+    [VIEW_SELECT] = { query_page, 1, 1, 0, 0 },
+    [VIEW_WORDS] = { query_page, 1, 1, 0, 0 },
+    [VIEW_LINKS] = { query_page, 1, 0, 0, sizeof(struct view_link) },
+    [VIEW_OUTLINE] = { query_page, 0, 0, 0, sizeof(struct view_outline) },
+    [VIEW_MARK] = { op_misc, 1, 0, 0, 0 },
+    [VIEW_FIND_MARK] = { op_misc, 0, 0, 0, 0 },
+    [VIEW_INFO] = { op_misc, 0, 0, 0, 0 },
+    [VIEW_META] = { op_misc, 1, 0, 0, 0 },
+    [VIEW_EXPORT] = { op_misc, 0, 1, 0, 0 },
+    [VIEW_EMBEDDED] = { op_misc, 0, 0, 0, 0 },
+    [VIEW_SAVE] = { op_misc, 0, 0, 0, 0 },
+    [VIEW_LAYOUT] = { op_misc, 0, 0, 0, 0 },
+    [VIEW_RESOLVE] = { op_misc, 0, 0, 0, 0 },
 };
 
 static const uint16_t pdf_page_mask =
@@ -3463,6 +3297,8 @@ int main(int argc, char **argv)
         if (o.fd >= 0) close(o.fd);
         fz_drop_buffer(ctx, o.buf);
         if (r.status) r.size = r.count = 0;
+        else if (q.op < sizeof ops / sizeof *ops && ops[q.op].record_size)
+            r.count = (int)(r.size / ops[q.op].record_size);
         int sent = base_packet_send(VIEW_RENDER_FD, &r, sizeof r, &fd, fd >= 0, 0);
         if (fd >= 0) close(fd);
         if (sent < 0) break;

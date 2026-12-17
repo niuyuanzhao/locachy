@@ -435,14 +435,14 @@ int main(void)
 
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    assert(!setting_opens(setting_row_at(selected)) && !editing && setting_dispatch('\n') && editing);
+    assert(!setting_opens(setting_row_at(selected)) && settings_focus != SETTINGS_EDIT && setting_dispatch('\n') && settings_focus == SETTINGS_EDIT);
     assert(!storage_job && !jobs_double_last[0]);
     assert(setting_dispatch(K_RIGHT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute scratch") &&
            strstr(notice, "Setting default compute storage to scratch"));
     assert(setting_dispatch(K_LEFT) && !strcmp(jobs_double_last, "storage-set-compute scratch") &&
            strstr(notice, "storage job is still running"));
     jobs_double_ended = jobs_double_status = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     assert(!storage_job && !strcmp(compute_storage_cfg, "data") && strstr(notice, "Storage operation failed:"));
 
     jobs_double_ended = jobs_double_status = 0;
@@ -457,7 +457,7 @@ int main(void)
         "{\"name\":\"media\",\"role\":\"data\",\"mounted\":true}"
         "],\"available_disks\":[]}";
     jobs_double_ended = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     item_text(selected, line, sizeof line);
     assert(!storage_job && !compute_storage_cfg[0] && !compute_snap.storage_nosuid && nstorage_vols == 3 &&
            strstr(line, "root disk") && !strstr(line, "nosuid") && strstr(notice, "Default compute storage updated."));
@@ -466,11 +466,11 @@ int main(void)
     assert(setting_dispatch(K_LEFT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute scratch"));
     fake_compute_status = "meta\tstorage_mounted\t1\nmeta\tstorage_error\tnosuid check failed\n";
     jobs_double_status = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     jobs_double_status = 0;
     item_text(selected, line, sizeof line);
     assert(!storage_job && !compute_storage_cfg[0] && strstr(line, "Podman store: status unavailable"));
-    assert(setting_dispatch('\n') && !editing);
+    assert(setting_dispatch('\n') && settings_focus != SETTINGS_EDIT);
     puts("PASS compute storage cycles eligible volumes and root disk with single-argument jobs and reports store status");
 
     /* 5. Role cycling on volume row (shared -> data -> compute). */
@@ -480,7 +480,7 @@ int main(void)
     fixture_commit(+1);
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-role data data") == 0);
     jobs_double_ended = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     assert(storage_job == 0);
 
     selected = fixture_row(SR_STORAGE_VOLS, 0);
@@ -489,60 +489,60 @@ int main(void)
     fixture_commit(-1);
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-role data compute") == 0);
     jobs_double_ended = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     assert(storage_job == 0);
     puts("PASS volume role cycling submits storage-set-role jobs");
 
     /* 6. Mount / unmount toggle and auto-mount toggle. */
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    storage_toggle_vol(0, 0); /* data is mounted -> umount */
+    storage_volume_action(0, 'm'); /* data is mounted -> umount */
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-umount data") == 0);
     jobs_double_ended = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     assert(storage_job == 0 && strstr(notice, "unmounted"));
 
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    storage_toggle_vol(1, 0); /* scratch is unmounted -> mount */
+    storage_volume_action(1, 'm'); /* scratch is unmounted -> mount */
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-mount scratch") == 0);
     jobs_double_ended = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     assert(storage_job == 0 && strstr(notice, "mounted"));
 
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    storage_toggle_vol(0, 1); /* auto_mount=true -> off */
+    storage_volume_action(0, 'a'); /* auto_mount=true -> off */
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-auto data off") == 0);
     jobs_double_ended = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     assert(storage_job == 0 && strstr(notice, "auto-mount updated"));
 
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    storage_toggle_vol(1, 1); /* auto_mount=false -> on */
+    storage_volume_action(1, 'a'); /* auto_mount=false -> on */
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-auto scratch on") == 0);
     jobs_double_ended = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     assert(storage_job == 0);
     puts("PASS mount/unmount and auto-mount toggles submit exact jobs");
 
     /* 7. Two-press Delete confirmation before storage-remove (safe detach). */
     jobs_double_last[0] = '\0';
-    storage_remove_row(0);
+    storage_volume_action(0, K_DEL);
     assert(settings_repeat.action == REP_STORAGE_REMOVE && settings_repeat.id &&
            strcmp(settings_repeat.id, storage_vols[0].name) == 0 && storage_job == 0 && jobs_double_last[0] == '\0');
     assert(strstr(notice, "Delete again") && strstr(notice, "NOT wiped"));
     /* Pressing Delete on a different volume resets confirmation rather than firing. */
-    storage_remove_row(1);
+    storage_volume_action(1, K_DEL);
     assert(settings_repeat.action == REP_STORAGE_REMOVE && settings_repeat.id &&
            strcmp(settings_repeat.id, storage_vols[1].name) == 0 && storage_job == 0 && jobs_double_last[0] == '\0');
     /* Second Delete on the same volume submits storage-remove. */
     jobs_double_ended = 0;
-    storage_remove_row(1);
+    storage_volume_action(1, K_DEL);
     assert(settings_repeat.action == 0 && storage_job != 0 && strcmp(jobs_double_last, "storage-remove scratch") == 0);
     jobs_double_ended = 1;
-    storage_check();
+    poll_settings_jobs(&storage_job);
     assert(storage_job == 0 && strstr(notice, "detached"));
     puts("PASS double-Delete confirmation safely detaches volume via storage-remove");
 
@@ -610,7 +610,7 @@ int main(void)
     winmaint_status_row();
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-create --size-gib 48 --disk /dev/nvme1n1"));
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0);
 
     winmaint_disk_cfg[0] = '\0';
@@ -619,7 +619,7 @@ int main(void)
     winmaint_status_row();
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-create --size-gib 48"));
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0);
 
     /* Once created, the row names the disk the partition is on, and it cannot change. */

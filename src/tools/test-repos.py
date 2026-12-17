@@ -566,7 +566,7 @@ class RankTimer(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "timerfd_create"), "timerfd: Linux, Python 3.13+")
     def test_a_change_in_a_watched_folder_ends_the_sleep(self):
-        watch = r.change_watch([str(self.d)])
+        watch = r.lsys.inotify_open([self.d], r.RANK_WATCH_MASK)
         self.assertIsNotNone(watch)
         self.addCleanup(os.close, watch)
         threading.Timer(0.2, lambda: (self.d / "rc.conf").write_text('repos_rank_days="2"\n')).start()

@@ -75,54 +75,13 @@ struct seat_dev {
 
 static struct seat_dev devs[64];
 static int ndevs, next_dev_id = 1;
-static int active_seat = 1;
+static enum seat_phase { SEAT_RELEASED, SEAT_TAKING, SEAT_ACTIVE } seat_phase;
 static int disable_ack_received;
 static int is_labwc;
 static char seat_display_card[64];
 
 /* The input and display devices described by udevd (udev-client) before the
- * compositor looks for them: libinput takes only the devices udevd has
- * described. Then the pointer settings of rc.conf. */
-static void describe_devices(void)
-{
-    for (int i = 0; i < 100 && access("/run/udev/control", F_OK) != 0; i++) {
-        usleep(100000);
-    }
-    if (access("/run/udev/control", F_OK) != 0) {
-        say("seat: no udevd (service_udev): the compositor will find no keyboard or pointer");
-    } else {
-        /* Coldplug belongs to boot. If already done, wait only for the live queue. */
-        int settled = access("/run/udev/locachy-settled", F_OK) == 0;
-        char *settle[] = { "/usr/bin/udevadm", "settle", NULL };
-        char *trigger[] = { "/usr/bin/udevadm", "trigger", "--action=add", "--subsystem-match=input",
-                            "--subsystem-match=drm", "--settle", NULL };
-        struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + (settled ? 5000 : 30000) };
-        if (base_child_run(&(struct base_child_spec){ .argv = settled ? settle : trigger,
-                            .flags = BASE_CHILD_GROUP, .deadline = &deadline }) != 0)
-            say("seat: udevadm %s failed", settled ? "settle" : "trigger");
-    }
-    /* init already ran settings --apply at boot; skip duplicating it when the
-     * generated labwc config is already in place (only labwc uses it), except
-     * when touchpad_clicks="pointing": clickpads may have finished probing
-     * after init ran settings --apply, so re-apply after udevadm settle to
-     * populate /etc/libinput/local-overrides.quirks before labwc starts. */
-    if (is_labwc) {
-        int need_apply = access(LABWC_RC, R_OK) != 0;
-        if (!need_apply) {
-            char tc[32] = "";
-            if (rc_get("touchpad_clicks", tc, sizeof tc) && !strcmp(tc, "pointing"))
-                need_apply = 1;
-        }
-        if (need_apply) {
-            char *const argv[] = { "settings", "--apply", NULL };
-            int rc = base_child_run(&(struct base_child_spec){ .path = "/usr/local/bin/settings", .argv = argv });
-            if (rc < 0) say("seat: cannot run settings --apply: %s", strerror(errno));
-            else if (rc >= 128) say("seat: settings --apply terminated by signal %d", rc - 128);
-            else if (rc != 0) say("seat: settings --apply failed (exit %d)", rc);
-        }
-    }
-}
-
+ * compositor looks for them, and the pointer settings of rc.conf. */
 static void seat_socket_path(int labwc, pid_t pid, char *out, size_t size)
 {
     if (labwc) snprintf(out, size, "/run/user/0/seatd.sock");
@@ -137,12 +96,14 @@ static int send_fd(int sock, uint16_t opcode, const void *data, size_t len, int 
     return base_packet_sendv(sock, iov, len > 0 ? 2 : 1, &fd, fd >= 0, &spec) == 0 ? 0 : -1;
 }
 
-static void seat_control_message(int ctl, char *msg, int len, int *fds, int n, int taking);
+static void seat_set_phase(int ctl, enum seat_phase phase);
+static void seat_control_message(int ctl, char *msg, int len, int *fds, int n);
 
 /* DRM master from process 1, within 1.5 s; other messages (e.g. "keys" or
  * a fresh "desktop-wait") may precede the reply. */
 static int request_master(int ctl)
 {
+    seat_set_phase(ctl, SEAT_TAKING);
     if (ctl < 0) return 0;
     if (control_send(ctl, "master", 6, NULL, 0) < 0) return -1;
     double deadline = uptime() + 1.5;
@@ -160,7 +121,7 @@ static int request_master(int ctl)
             for (int i = 0; i < nfds; i++) close(fds[i]);
             break;
         }
-        seat_control_message(ctl, msg, len, fds, nfds, 1);
+        seat_control_message(ctl, msg, len, fds, nfds);
     }
     say("seat: process 1 did not hand over DRM master");
     return -1;
@@ -224,7 +185,7 @@ static void handle_client_msg(int cfd)
         memcpy(resp, &slen, 2);
         memcpy(resp + 2, seat_name, slen);
         send_fd(cfd, SERVER_SEAT_OPENED, resp, sizeof resp, -1);
-        if (active_seat) send_fd(cfd, SERVER_ENABLE_SEAT, NULL, 0, -1);
+        if (seat_phase == SEAT_ACTIVE) send_fd(cfd, SERVER_ENABLE_SEAT, NULL, 0, -1);
         break;
     }
     case CLIENT_OPEN_DEVICE: {
@@ -232,7 +193,7 @@ static void handle_client_msg(int cfd)
         if (hdr.size < sizeof plen || ndevs == 64) { error = EINVAL; break; }
         memcpy(&plen, payload, sizeof plen);
         if (plen == 0 || plen > hdr.size - sizeof plen || plen >= 128) { error = EINVAL; break; }
-        if (!active_seat) { error = EPERM; break; }
+        if (seat_phase != SEAT_ACTIVE) { error = EPERM; break; }
         char asked[128], path[PATH_MAX];
         snprintf(asked, sizeof asked, "%.*s", (int)plen, (char *)payload + 2);
         if (!realpath(asked, path)) { error = errno; break; }
@@ -250,7 +211,7 @@ static void handle_client_msg(int cfd)
         struct stat st;
         if (dev_fd >= 0 && (fstat(dev_fd, &st) < 0 || !S_ISCHR(st.st_mode))) { close(dev_fd); dev_fd = -1; errno = ENOENT; }
         if (dev_fd < 0) { error = errno; break; }
-        if (is_drm && active_seat && ioctl(dev_fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
+        if (is_drm && ioctl(dev_fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
             error = errno;
             close(dev_fd);
             break;
@@ -310,7 +271,6 @@ static int desktop_generation(const char *text, uint64_t *generation)
     return 1;
 }
 
-/* Production control_send_fields already retries EINTR in the packet layer. */
 static int desktop_wait_send(int fd, const char *verb, const uint64_t *generation)
 {
     char number[24];
@@ -318,47 +278,39 @@ static int desktop_wait_send(int fd, const char *verb, const uint64_t *generatio
     return fd < 0 ? 0 : control_send_fields(fd, (const char *const[]){ verb, generation ? number : NULL, NULL });
 }
 
-static void bar_link_lost(int ctl)
+/* Publish desktop_wait_generation to bar, or drop the bar link when lost. */
+static void bar_link_sync(int ctl, int lost)
 {
-    say("seat: locachy-bar's link is unavailable");
-    if (bar_keys >= 0) close(bar_keys);
-    bar_keys = -1;
-    desktop_wait_generation = 0;
-    desktop_wait_send(ctl, "desktop-wait-lost", NULL);
-}
-
-static void desktop_wait_publish(int ctl)
-{
+    if (lost) {
+        say("seat: locachy-bar's link is unavailable");
+        if (bar_keys >= 0) close(bar_keys);
+        bar_keys = -1;
+        desktop_wait_generation = 0;
+        desktop_wait_send(ctl, "desktop-wait-lost", NULL);
+        return;
+    }
     uint64_t generation = desktop_wait_generation;
     if (bar_keys < 0) {
-        /* Process 1 may have missed the loss before it captured the desktop. */
         if (generation) desktop_wait_send(ctl, "desktop-wait-lost", NULL);
         desktop_wait_generation = 0;
     } else if (desktop_wait_send(bar_keys, "desktop-wait", &generation) < 0) {
-        bar_link_lost(ctl);
+        bar_link_sync(ctl, 1);
     }
 }
 
-static void seat_activate(int ctl)
+static void seat_set_phase(int ctl, enum seat_phase phase)
 {
-    active_seat = 1;
-    if (desktop_wait_generation) desktop_wait_publish(ctl); /* only a new wait received during this take */
-}
-
-static void seat_release(int ctl)
-{
-    active_seat = 0;
-    if (desktop_wait_generation) {
-        desktop_wait_generation = 0;
-        desktop_wait_publish(ctl);
-    }
+    seat_phase = phase;
+    if (phase == SEAT_TAKING || !desktop_wait_generation) return;
+    if (phase == SEAT_RELEASED) desktop_wait_generation = 0;
+    bar_link_sync(ctl, 0);
 }
 
 static void seat_notify(int requests, const char *msg)
 {
     if (requests >= 0 && send(requests, msg, strlen(msg), MSG_NOSIGNAL | MSG_DONTWAIT) < 0) {
         say("seat: could not notify labwc-control (%s): %m", msg);
-        shutdown(requests, SHUT_RDWR); /* the helper stops watching idleness */
+        shutdown(requests, SHUT_RDWR);
     }
 }
 
@@ -366,14 +318,7 @@ static void bar_send(int ctl, const char *msg, size_t len, const int *fds, int n
 {
     if (bar_keys < 0 || !len || control_send(bar_keys, msg, len, fds, nfds) >= 0) return;
     say("seat: cannot pass %s to locachy-bar: %s", msg, strerror(errno));
-    bar_link_lost(ctl);
-}
-
-static void send_keyboards(int ctl)
-{
-    char msg[16] = "keys";
-    int len = lent_locks >= 0 ? snprintf(msg, sizeof msg, "keys%c%d", 0, lent_locks) : 4;
-    bar_send(ctl, msg, (size_t)len, keyboards, nkeyboards);
+    bar_link_sync(ctl, 1);
 }
 
 /* Process 1's container states for the bar's launcher: "apps" and the rows
@@ -399,7 +344,7 @@ static void bar_reports(int ctl)
         char *end = msg, *fields[3];
         int n = control_fields(msg, len, fields, 3);
         if (n == 1 && strcmp(fields[0], "activity") == 0) {
-            if (is_labwc && active_seat) seat_notify(window_requests, "bar-activity");
+            if (is_labwc && seat_phase == SEAT_ACTIVE) seat_notify(window_requests, "bar-activity");
             continue;
         }
         if (n == 1 && strcmp(fields[0], "released") == 0) {
@@ -407,7 +352,7 @@ static void bar_reports(int ctl)
             continue;
         }
         if (len == sizeof "desktop-wait?" - 1 && strcmp(fields[0], "desktop-wait?") == 0) {
-            if (active_seat && desktop_wait_generation) desktop_wait_publish(ctl);
+            if (seat_phase == SEAT_ACTIVE && desktop_wait_generation) bar_link_sync(ctl, 0);
             continue;
         }
         if (len == sizeof "apps?" - 1 && strcmp(fields[0], "apps?") == 0) {
@@ -416,7 +361,7 @@ static void bar_reports(int ctl)
         }
         if (n == 2 && strcmp(fields[0], "desktop-close") == 0) {
             uint64_t generation;
-            if (ctl >= 0 && active_seat && desktop_wait_generation &&
+            if (ctl >= 0 && seat_phase == SEAT_ACTIVE && desktop_wait_generation &&
                 desktop_generation(fields[1], &generation) && generation == desktop_wait_generation) {
                 desktop_wait_send(ctl, "desktop-close", &generation);
             }
@@ -431,27 +376,31 @@ static void bar_reports(int ctl)
                    (strcmp(fields[1], "on") && strcmp(fields[1], "off") && strcmp(fields[1], "toggle"))) continue;
         if (ctl >= 0) control_send_fields(ctl, (const char *const[]){ fields[0], fields[1], NULL });
     }
-    if (bar_keys >= 0 && (len == 0 || (len < 0 && errno != EAGAIN && errno != EINTR))) bar_link_lost(ctl);
+    if (bar_keys >= 0 && (len == 0 || (len < 0 && errno != EAGAIN && errno != EINTR))) bar_link_sync(ctl, 1);
 }
 
 static void keyboards_lent(int ctl, const int *fds, int n)
 {
-    for (int i = 0; i < nkeyboards; i++) close(keyboards[i]);
-    nkeyboards = 0;
-    if (!is_labwc) {
-        for (int i = 0; i < n; i++) close(fds[i]);
-        return;
+    if (n >= 0) {
+        for (int i = 0; i < nkeyboards; i++) close(keyboards[i]);
+        nkeyboards = 0;
+        if (!is_labwc) {
+            for (int i = 0; i < n; i++) close(fds[i]);
+            return;
+        }
+        for (int i = 0; i < n; i++) {
+            if (nkeyboards < MAX_KEYBOARDS) keyboards[nkeyboards++] = fds[i];
+            else close(fds[i]);
+        }
     }
-    for (int i = 0; i < n; i++) {
-        if (nkeyboards < MAX_KEYBOARDS) keyboards[nkeyboards++] = fds[i];
-        else close(fds[i]);
-    }
-    send_keyboards(ctl);
+    char msg[16] = "keys";
+    int len = lent_locks >= 0 ? snprintf(msg, sizeof msg, "keys%c%d", 0, lent_locks) : 4;
+    bar_send(ctl, msg, (size_t)len, keyboards, nkeyboards);
 }
 
 /* A "take"'s keyboards (after the unused screen lease) and a "keys"'s
  * belong to the bar. All other messages must have no descriptors. */
-static void seat_control_message(int ctl, char *msg, int len, int *fds, int n, int taking)
+static void seat_control_message(int ctl, char *msg, int len, int *fds, int n)
 {
     int take = strcmp(msg, "take") == 0;
     if ((take && n >= 1) || strcmp(msg, "keys") == 0) {
@@ -479,7 +428,7 @@ static void seat_control_message(int ctl, char *msg, int len, int *fds, int n, i
         lent_locks = (lent_locks & KEYS_LOCK_NUM) | (on ? KEYS_LOCK_CAPS : 0);
         if (bar_keys >= 0) {
             const char *const fwd[] = { "caps", fields[1], NULL };
-            if (control_send_fields(bar_keys, fwd) < 0) bar_link_lost(ctl);
+            if (control_send_fields(bar_keys, fwd) < 0) bar_link_sync(ctl, 1);
         }
         return;
     }
@@ -488,11 +437,9 @@ static void seat_control_message(int ctl, char *msg, int len, int *fds, int n, i
     char *fields[3];
     uint64_t generation;
     if (control_fields(msg, len, fields, 3) != 2 || !desktop_generation(fields[1], &generation)) return;
-    if (generation && bar_keys >= 0 && !active_seat && !taking) return;
+    if (generation && bar_keys >= 0 && seat_phase == SEAT_RELEASED) return;
     desktop_wait_generation = generation;
-    /* A fresh generation can arrive before "mastered". Hold it until the
-     * seat has finished taking over; release already discarded the old one. */
-    if (!taking || !generation || bar_keys < 0) desktop_wait_publish(ctl);
+    if (seat_phase != SEAT_TAKING || !generation || bar_keys < 0) bar_link_sync(ctl, 0);
 }
 
 /* The gestures (libinput-gestures, lisgd: link/gestures), in a process
@@ -684,13 +631,13 @@ static int window_forward(int requests, int ctl)
         msg[len] = '\0';
         if ((size_t)len == strlen(msg)) {
             if (strcmp(msg, "idle-blanked") == 0 || strcmp(msg, "idle-lock") == 0) {
-                if (!active_seat) continue;
+                if (seat_phase != SEAT_ACTIVE) continue;
                 if (strcmp(msg, "idle-blanked") == 0) idle_blanked = 1;
             } else if (strcmp(msg, "idle-unblanked") == 0) {
                 if (!idle_blanked) continue;
                 idle_blanked = 0;
             } else if (strcmp(msg, "idle-power-lost") == 0) {
-                if (!active_seat && !idle_blanked) continue;
+                if (seat_phase != SEAT_ACTIVE && !idle_blanked) continue;
                 idle_blanked = 0;
             } else {
                 continue;
@@ -780,10 +727,9 @@ static void start_labwc_clients(int ctl, pid_t *bar_pid, pid_t *control_pid)
         { "/usr/local/lib/locachy/labwc-control", "LOCACHY_SEAT_REQUESTS", "window request", &window_requests, control_pid },
         { "/usr/local/bin/locachy-bar", "LOCACHY_BAR_KEYS", "keyboard", &bar_keys, bar_pid },
     };
-    /* Set the display only once the compositor has forked. */
     if (setenv("WAYLAND_DISPLAY", "wayland-0", 1) < 0) {
         say("seat: cannot set the clients' display: %m");
-        bar_link_lost(ctl);
+        bar_link_sync(ctl, 1);
         return;
     }
     for (size_t i = 0; i < sizeof clients / sizeof *clients; i++) {
@@ -799,7 +745,6 @@ static void start_labwc_clients(int ctl, pid_t *bar_pid, pid_t *control_pid)
             close(pair[0]); close(pair[1]);
             pair[0] = pair[1] = -1;
         } else {
-            /* No intervening spawn; only this client inherits the peer end. */
             snprintf(number, sizeof number, "%d", pair[1]);
             setup.env_name = clients[i].env;
             setup.env_value = number;
@@ -811,9 +756,9 @@ static void start_labwc_clients(int ctl, pid_t *bar_pid, pid_t *control_pid)
         } else *clients[i].fd = pair[0];
         if (pair[1] >= 0) close(pair[1]);
     }
-    if (*bar_pid < 0 || bar_keys < 0) bar_link_lost(ctl);
-    send_keyboards(ctl); /* those of the first take */
-    if (active_seat && desktop_wait_generation) desktop_wait_publish(ctl);
+    if (*bar_pid < 0 || bar_keys < 0) bar_link_sync(ctl, 1);
+    keyboards_lent(ctl, NULL, -1); /* resend those of the first take */
+    if (seat_phase == SEAT_ACTIVE && desktop_wait_generation) bar_link_sync(ctl, 0);
 }
 
 int main(int argc, char **argv)
@@ -843,15 +788,38 @@ int main(int argc, char **argv)
             for (int i = 0; i < nfds; i++) close(fds[i]);
             return 1;
         }
-        seat_control_message(ctl, msg, len, fds, nfds, 0);
+        seat_control_message(ctl, msg, len, fds, nfds);
         if (strcmp(msg, "take") == 0) {
             if (request_master(ctl) < 0) return 1;
             break;
         }
     }
+    seat_set_phase(ctl, SEAT_ACTIVE);
 
     is_labwc = strcmp(argv[1], "/usr/bin/labwc") == 0;
-    describe_devices();
+    for (int i = 0; i < 100 && access("/run/udev/control", F_OK) != 0; i++) usleep(100000);
+    if (access("/run/udev/control", F_OK) != 0) {
+        say("seat: no udevd (service_udev): the compositor will find no keyboard or pointer");
+    } else {
+        int settled = access("/run/udev/locachy-settled", F_OK) == 0;
+        char *settle[] = { "/usr/bin/udevadm", "settle", NULL };
+        char *trigger[] = { "/usr/bin/udevadm", "trigger", "--action=add", "--subsystem-match=input",
+                            "--subsystem-match=drm", "--settle", NULL };
+        struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + (settled ? 5000 : 30000) };
+        if (base_child_run(&(struct base_child_spec){ .argv = settled ? settle : trigger,
+                            .flags = BASE_CHILD_GROUP, .deadline = &deadline }) != 0)
+            say("seat: udevadm %s failed", settled ? "settle" : "trigger");
+    }
+    if (is_labwc) {
+        char tc[32] = "";
+        if (access(LABWC_RC, R_OK) != 0 || (rc_get("touchpad_clicks", tc, sizeof tc) && !strcmp(tc, "pointing"))) {
+            char *const apply_argv[] = { "settings", "--apply", NULL };
+            int rc = base_child_run(&(struct base_child_spec){ .path = "/usr/local/bin/settings", .argv = apply_argv });
+            if (rc < 0) say("seat: cannot run settings --apply: %s", strerror(errno));
+            else if (rc >= 128) say("seat: settings --apply terminated by signal %d", rc - 128);
+            else if (rc != 0) say("seat: settings --apply failed (exit %d)", rc);
+        }
+    }
     seat_display_card[0] = '\0';
     const char *card_env = getenv("LOCACHY_DRM_CARD");
     if (card_env && *card_env) snprintf(seat_display_card, sizeof seat_display_card, "%s", card_env);
@@ -899,11 +867,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    int display_ready_sent = 0, clients_started = 0, cfd = -1, comp_status = 0;
+    enum { DISPLAY_OTHER, WAIT_WAYLAND, CLIENTS_STARTED, DISPLAY_READY } startup =
+        !is_labwc ? DISPLAY_OTHER : hybrid ? WAIT_WAYLAND : CLIENTS_STARTED;
+    int cfd = -1, comp_status = 0;
     double display_started = uptime();
     pid_t bar_pid = -1, control_pid = -1;
     window_requests = -1;
-    if (is_labwc && !hybrid) { start_labwc_clients(ctl, &bar_pid, &control_pid); clients_started = 1; }
+    if (startup == CLIENTS_STARTED) start_labwc_clients(ctl, &bar_pid, &control_pid);
 
     say("seat: started %s (pid %d), seatd socket %s", argv[1], (int)comp_pid, sock_path);
     int comp_fd = pidfd_open(comp_pid, 0);
@@ -911,34 +881,34 @@ int main(int argc, char **argv)
     int ready_fd = is_labwc ? base_inotify_open(&ready_spec, 1, NULL) : -1;
 
     for (;;) {
-        if (is_labwc && !clients_started && access("/run/user/0/wayland-0", F_OK) == 0) {
-            start_labwc_clients(ctl, &bar_pid, &control_pid);
-            clients_started = 1;
-        }
-        double elapsed = is_labwc && !display_ready_sent ? uptime() - display_started : 0;
-        if (is_labwc && !display_ready_sent && ctl >= 0 &&
-            access("/run/user/0/wayland-0", F_OK) == 0 &&
-            access("/run/user/0/locachy-0", F_OK) == 0 &&
-            (access(X11_RECORD, F_OK) == 0 || access(XWAYLAND, X_OK) != 0 || elapsed > X11_WAIT) &&
-            (bar_pid <= 0 || access(BAR_SOCKET, F_OK) == 0 || elapsed > BAR_WAIT)) {
-            if (access(X11_RECORD, F_OK) != 0 && access(XWAYLAND, X_OK) == 0) {
-                say("seat: Xwayland did not start within %d s: X11 programs cannot open windows", X11_WAIT);
+        int timeout = -1;
+        if (startup == WAIT_WAYLAND || startup == CLIENTS_STARTED) {
+            double elapsed = uptime() - display_started;
+            int wayland = access("/run/user/0/wayland-0", F_OK) == 0;
+            if (startup == WAIT_WAYLAND && wayland) {
+                start_labwc_clients(ctl, &bar_pid, &control_pid);
+                startup = CLIENTS_STARTED;
             }
-            if (bar_pid > 0 && access(BAR_SOCKET, F_OK) != 0)
-                say("seat: locachy-bar did not start within %d s: tray and notifications may be unavailable", BAR_WAIT);
-            display_ready_sent = 1;
-            control_send(ctl, "display-ready", 13, NULL, 0);
-            wallpaper(); /* swaybg needs wayland-0: it does not wait for it */
-            gestures(1);
-            if (ready_fd >= 0) {
-                close(ready_fd);
+            int x11 = access(X11_RECORD, F_OK) != 0 && access(XWAYLAND, X_OK) == 0;
+            int bar = bar_pid > 0 && access(BAR_SOCKET, F_OK) != 0;
+            if (wayland && ctl >= 0 && access("/run/user/0/locachy-0", F_OK) == 0 &&
+                (!x11 || elapsed > X11_WAIT) && (!bar || elapsed > BAR_WAIT)) {
+                if (x11) say("seat: Xwayland did not start within %d s: X11 programs cannot open windows", X11_WAIT);
+                if (bar) say("seat: locachy-bar did not start within %d s: tray and notifications may be unavailable", BAR_WAIT);
+                startup = DISPLAY_READY;
+                control_send(ctl, "display-ready", 13, NULL, 0);
+                wallpaper(); /* swaybg needs wayland-0: it does not wait for it */
+                gestures(1);
+                if (ready_fd >= 0) close(ready_fd);
                 ready_fd = -1;
+            } else if (elapsed > 15) {
+                say("seat: labwc startup timed out");
+                kill(comp_pid, SIGTERM);
+                break;
+            } else {
+                double left = (bar && elapsed <= BAR_WAIT ? BAR_WAIT : x11 && elapsed <= X11_WAIT ? X11_WAIT : 15) - elapsed;
+                timeout = ready_fd < 0 ? 1000 : (int)(left * 1000) + 10;
             }
-        }
-        if (is_labwc && !display_ready_sent && elapsed > 15) {
-            say("seat: labwc startup timed out");
-            kill(comp_pid, SIGTERM);
-            break;
         }
         if (want_home || want_lock) bar_reports(ctl);
         if (want_home) { want_home = 0; if (ctl >= 0) control_send(ctl, "home", 4, NULL, 0); }
@@ -958,13 +928,6 @@ int main(int argc, char **argv)
             { lfd, POLLIN, 0 }, { cfd, POLLIN, 0 }, { ctl, POLLIN, 0 }, { wake_pipe[0], POLLIN, 0 },
             { comp_fd, POLLIN, 0 }, { ready_fd, POLLIN, 0 }, { window_requests, POLLIN, 0 }, { bar_keys, POLLIN, 0 },
         };
-        int timeout = -1;
-        if (is_labwc && !display_ready_sent) {
-            int x11_pending = elapsed <= X11_WAIT && access(X11_RECORD, F_OK) != 0 && access(XWAYLAND, X_OK) == 0;
-            int bar_pending = elapsed <= BAR_WAIT && bar_pid > 0 && access(BAR_SOCKET, F_OK) != 0;
-            double left = (bar_pending ? BAR_WAIT : x11_pending ? X11_WAIT : 15) - elapsed;
-            timeout = ready_fd < 0 ? 1000 : left > 0 ? (int)(left * 1000) + 10 : 10;
-        }
         if (comp_fd < 0 && (timeout < 0 || timeout > 1000)) timeout = 1000;
 
         int r = poll(p, P_COUNT, timeout);
@@ -993,7 +956,7 @@ int main(int argc, char **argv)
                 for (int i = 0; i < nfds; i++) close(fds[i]);
                 break;
             }
-            seat_control_message(ctl, msg, len, fds, nfds, 0);
+            seat_control_message(ctl, msg, len, fds, nfds);
             if (strcmp(msg, "take") == 0) {
                 if (request_master(ctl) < 0 || acquire_drm_masters() < 0) {
                     say("seat: refusing to enable a compositor without DRM master");
@@ -1003,11 +966,11 @@ int main(int argc, char **argv)
                 if (cfd >= 0) send_fd(cfd, SERVER_ENABLE_SEAT, NULL, 0, -1);
                 if (is_labwc) seat_notify(window_requests, "seat-take");
                 if (bar_pid > 0) kill(bar_pid, SIGUSR1);
-                seat_activate(ctl);
-                if (is_labwc) { wallpaper(); gestures(display_ready_sent); }
+                seat_set_phase(ctl, SEAT_ACTIVE);
+                if (is_labwc) { wallpaper(); gestures(startup == DISPLAY_READY); }
             } else if (strcmp(msg, "release") == 0) {
                 double release_started = uptime();
-                seat_release(ctl);
+                seat_set_phase(ctl, SEAT_RELEASED);
                 gestures(0);
                 double gestures_stopped = uptime();
                 bar_reports(ctl);
@@ -1053,7 +1016,7 @@ int main(int argc, char **argv)
                     say("seat: released in %.0f ms (gestures %.0f ms)",
                         (uptime() - release_started) * 1000, (gestures_stopped - release_started) * 1000);
                 }
-            } else if (len == 11 && nfds == 0 && strcmp(msg, "wake-screen") == 0 && is_labwc && active_seat) {
+            } else if (len == 11 && nfds == 0 && strcmp(msg, "wake-screen") == 0 && is_labwc && seat_phase == SEAT_ACTIVE) {
                 seat_notify(window_requests, "wake-screen");
             }
         }
@@ -1078,7 +1041,7 @@ int main(int argc, char **argv)
             st = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
             comp_status = st;
             say("seat: %s (pid %d) exited with status %d", argv[1], (int)died, st);
-            if (hybrid && st != 0 && !clients_started && active_seat) {
+            if (hybrid && st != 0 && startup == WAIT_WAYLAND && seat_phase == SEAT_ACTIVE) {
                 hybrid = 0;
                 if (cfd >= 0) { close(cfd); cfd = -1; }
                 close_all_devices();

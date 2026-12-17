@@ -68,7 +68,7 @@ int main(void)
     /* Continuous, Single Page, 100% of a point: pages in one column, each
      * centred, rows as high as the page and Okular's 12-pixel margin. */
     struct vl_params p = params(800, 600, 0, 0, VL_FIXED, 1.0);
-    vl_layout(&p, 3, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 3, pw, ph, NULL, it, &fw, &fh);
     assert(fw == 800 && fh == 3 * (792 + 12));
     for (int i = 0; i < 3; i++) {
         assert(it[i].w == 612 && it[i].h == 792 && it[i].x == (800 - 612) / 2);
@@ -76,32 +76,32 @@ int main(void)
     }
     /* Wider than the screen: the content is the page and its margin. */
     p = params(500, 600, 0, 0, VL_FIXED, 1.0);
-    vl_layout(&p, 3, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 3, pw, ph, NULL, it, &fw, &fh);
     assert(fw == 618 && it[0].x == 3);
     /* Lower than the screen: centred (Okular's insertY). */
     p = params(800, 2000, 0, 0, VL_FIXED, 1.0);
-    vl_layout(&p, 1, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 1, pw, ph, NULL, it, &fw, &fh);
     assert(fh == 804 && it[0].y == (2000 - 804) / 2 + 6);
     puts("PASS continuous single page: centred columns, rows with margins, short content centred");
 
     /* Facing Pages: two to a row, meeting at the middle, the first on the left. */
     p = params(800, 600, 1, 0, VL_FIXED, 1.0);
-    vl_layout(&p, 4, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 4, pw, ph, NULL, it, &fw, &fh);
     assert(fw == 2 * 618 && fh == 2 * 804);
     assert(it[0].x == fw / 2 - 612 - 1 && it[1].x == fw / 2 + 1);
     assert(it[0].y == it[1].y && it[2].y == it[0].y + 804 && it[2].x == it[0].x && it[3].x == it[1].x);
     /* A wide screen: the cells are half of it each. */
     p = params(2000, 900, 1, 0, VL_FIXED, 1.0);
-    vl_layout(&p, 3, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 3, pw, ph, NULL, it, &fw, &fh);
     assert(fw == 2000 && it[0].x == 1000 - 612 - 1 && it[1].x == 1001 && it[2].x == it[0].x);
     assert(fh == 2 * 804 && it[2].y == 804 + 6);
     /* One page: as Okular's Facing of one page, it is centred alone. */
-    vl_layout(&p, 1, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 1, pw, ph, NULL, it, &fw, &fh);
     assert(fw == 2000 && it[0].x == (2000 - 612) / 2);
     /* A row of two different heights: as high as the highest, each centred in it. */
     ph[1] = 500;
     p = params(1400, 700, 1, 0, VL_FIXED, 1.0);
-    vl_layout(&p, 2, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 2, pw, ph, NULL, it, &fw, &fh);
     assert(fh == 804 && it[0].y == 6 && it[1].y == (804 - 500) / 2);
     letter();
     puts("PASS facing pages: pairs meeting at the middle, odd last page, a single page centred");
@@ -111,7 +111,7 @@ int main(void)
     for (int k = 0; k < 4; k++) {
         for (int facing = 0; facing < 2; facing++) {
             p = params(widths[k], 700, facing, 0, VL_FIT_WIDTH, 0);
-            vl_layout(&p, 4, pw, ph, it, &fw, &fh);
+            vl_layout_crop(&p, 4, pw, ph, NULL, it, &fw, &fh);
             int avail = widths[k] / (facing ? 2 : 1) - 6;
             assert(it[0].w == avail && near(it[0].zoom, avail / 612.0, 1e-9));
             assert(it[0].h == (int)(792 * it[0].zoom + 0.5));
@@ -121,31 +121,31 @@ int main(void)
     }
     /* Fit Page: the whole page in sight, whichever side limits it. */
     p = params(1000, 700, 0, 0, VL_FIT_PAGE, 0);
-    vl_layout(&p, 2, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 2, pw, ph, NULL, it, &fw, &fh);
     assert(near(it[0].zoom, 688 / 792.0, 1e-9) && it[0].h == 688 && it[0].w == (int)(612 * 688 / 792.0 + 0.5));
     assert(it[0].h + 12 <= 700);
     p = params(500, 1400, 0, 0, VL_FIT_PAGE, 0);
-    vl_layout(&p, 2, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 2, pw, ph, NULL, it, &fw, &fh);
     assert(near(it[0].zoom, 494 / 612.0, 1e-9) && it[0].w == 494);
     p = params(1366, 680, 1, 0, VL_FIT_PAGE, 0);
-    vl_layout(&p, 2, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 2, pw, ph, NULL, it, &fw, &fh);
     assert(near(it[0].zoom, fmin(677 / 612.0, 668 / 792.0), 1e-9) && it[0].y >= 0 && fh <= 680);
     puts("PASS fit width and fit page at 1366, 1920, 800 and 1024 pixels wide, single and facing");
     p = params(1000, 700, VL_FIRST_CENTERED, 0, VL_FIT_PAGE, 1);
-    vl_layout(&p, 4, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 4, pw, ph, NULL, it, &fw, &fh);
     assert(it[0].x == (fw - it[0].w) / 2 && it[3].x == (fw - it[3].w) / 2);
     assert(it[1].y == it[2].y && it[1].x < it[2].x && it[0].y < it[1].y && it[3].y > it[2].y);
     p.paged = 1; p.current = 2;
-    vl_layout(&p, 4, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 4, pw, ph, NULL, it, &fw, &fh);
     assert(it[0].hidden && !it[1].hidden && !it[2].hidden && it[3].hidden && fh <= 700);
     p = params(1200, 700, VL_OVERVIEW, 0, VL_FIT_WIDTH, 1);
-    vl_layout(&p, 5, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 5, pw, ph, NULL, it, &fw, &fh);
     assert(it[0].y == it[2].y && it[0].x < it[1].x && it[1].x < it[2].x && it[3].y > it[0].y);
     p = params(1200, 500, VL_SINGLE, 0, VL_FIT_AUTO, 1);
-    vl_layout(&p, 2, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 2, pw, ph, NULL, it, &fw, &fh);
     assert(near(it[0].zoom, 1194 / 612.0, 1e-9));
     p = params(500, 1200, VL_SINGLE, 0, VL_FIT_AUTO, 1); p.paged = 1;
-    vl_layout(&p, 2, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 2, pw, ph, NULL, it, &fw, &fh);
     assert(near(it[0].zoom, 1188 / 792.0, 1e-9));
     puts("PASS first-centered facing, overview three-column grid, independent continuous and exact 1.25-ratio auto fit");
 
@@ -154,36 +154,36 @@ int main(void)
     for (int cols = 1; cols <= 8; cols++) {
         p = params(1600, 700, VL_OVERVIEW, 0, VL_FIT_WIDTH, 1);
         p.overview_cols = cols;
-        vl_layout(&p, N, pw, ph, it, &fw, &fh);
+        vl_layout_crop(&p, N, pw, ph, NULL, it, &fw, &fh);
         for (int i = 1; i < N; i++) assert(i % cols ? it[i].y == it[i - 1].y && it[i].x > it[i - 1].x : it[i].y > it[i - 1].y);
         assert(it[0].w == 1600 / cols - 6);
         p.rtl = 1;
         struct vl_item ltr[N];
         for (int i = 0; i < N; i++) ltr[i] = it[i];
-        vl_layout(&p, N, pw, ph, it, &fw, &fh);
+        vl_layout_crop(&p, N, pw, ph, NULL, it, &fw, &fh);
         for (int i = 0; i < N; i++) assert(it[i].y == ltr[i].y && it[i].x == fw - ltr[i].x - ltr[i].w);
     }
     p = params(1600, 700, VL_OVERVIEW, 0, VL_FIXED, 0.5);
     p.overview_cols = 8;
-    vl_layout(&p, 3, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 3, pw, ph, NULL, it, &fw, &fh);
     assert(it[0].y == it[2].y && fw == 3 * (1600 / 3) && it[2].x > it[1].x);
     p = params(1400, 700, VL_FACING, 0, VL_FIXED, 1.0);
     p.rtl = 1;
-    vl_layout(&p, 4, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 4, pw, ph, NULL, it, &fw, &fh);
     assert(it[0].x == fw / 2 + 1 && it[1].x == fw / 2 - 612 - 1 && it[2].x == it[0].x);
     p.facing = VL_FIRST_CENTERED;
-    vl_layout(&p, 5, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, 5, pw, ph, NULL, it, &fw, &fh);
     assert(it[0].x == (fw - 612) / 2 && it[1].x == fw / 2 + 1 && it[2].x == fw / 2 - 612 - 1);
     puts("PASS overview columns 1 to 8 (pages fewer than columns: that many), right to left: facing sides swapped, columns mirrored");
 
     /* Rotation: 90 and 270 swap the width and the height; 180 does not. */
     for (int r = 0; r < 360; r += 90) {
         p = params(2000, 600, 0, r, VL_FIXED, 1.5);
-        vl_layout(&p, 1, pw, ph, it, &fw, &fh);
+        vl_layout_crop(&p, 1, pw, ph, NULL, it, &fw, &fh);
         int turned = r == 90 || r == 270;
         assert(it[0].w == (int)((turned ? 792 : 612) * 1.5 + 0.5) && it[0].h == (int)((turned ? 612 : 792) * 1.5 + 0.5));
         p = params(1000, 600, 0, r, VL_FIT_WIDTH, 0);
-        vl_layout(&p, 1, pw, ph, it, &fw, &fh);
+        vl_layout_crop(&p, 1, pw, ph, NULL, it, &fw, &fh);
         assert(near(it[0].zoom, 994.0 / (turned ? 792 : 612), 1e-9));
     }
     float w, h;
@@ -213,7 +213,7 @@ int main(void)
     for (int facing = 0; facing < 2; facing++) {
         for (int r = 0; r < 360; r += 90) {
             p = params(1200, 700, facing, r, VL_FIXED, 1.3);
-            vl_layout(&p, 6, pw, ph, it, &fw, &fh);
+            vl_layout_crop(&p, 6, pw, ph, NULL, it, &fw, &fh);
             int sx = fw > 1200 ? 40 : 0, sy = 900;
             for (int i = 0; i < 6; i++) {
                 double X, Y;
@@ -234,7 +234,7 @@ int main(void)
     /* What is seen, nearest the middle first, and the render order. */
     int out[16], nvis, n;
     p = params(800, 600, 0, 0, VL_FIXED, 1.0);
-    vl_layout(&p, N, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, N, pw, ph, NULL, it, &fw, &fh);
     n = vl_visible(N, it, 0, 804, 800, 600, out, 16);
     assert(n == 1 && out[0] == 1);
     n = vl_visible(N, it, 0, 1300, 800, 600, out, 16);
@@ -246,7 +246,7 @@ int main(void)
     n = vl_priority(N, it, 1, 0, 0, 800, 600, out, 16, &nvis);
     assert(nvis == 1 && out[0] == 0 && n == 2 && out[1] == 1); /* nothing before the first */
     p = params(800, 600, 1, 0, VL_FIXED, 1.0);
-    vl_layout(&p, N, pw, ph, it, &fw, &fh);
+    vl_layout_crop(&p, N, pw, ph, NULL, it, &fw, &fh);
     n = vl_priority(N, it, 2, 0, 804 + 100, 800, 600, out, 16, &nvis);
     assert(nvis == 2 && (out[0] == 2 || out[0] == 3) && n == 6);
     assert(out[2] + out[3] == 0 + 1 && out[4] + out[5] == 4 + 5); /* the rows before and after */

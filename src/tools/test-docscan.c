@@ -772,6 +772,19 @@ static void test_docx(const char *external_path)
     record(ok, "docx text, entities and whitespace", ok ? NULL : msg);
     run_result_free(&r);
 
+    const char malformed_xml[] = "<w:p data=\"a>b\">&bogus; &#x110000; &#xD800; &incomplete <![CDATA[raw &<]]";
+    const char literal[] = "&bogus; &#x110000; \xEF\xBF\xBD &incomplete raw &<";
+    const struct zip_entry_spec malformed[] = {
+        { "word/document.xml", malformed_xml, sizeof malformed_xml - 1 },
+    };
+    join_path(p, sizeof p, "bounded-member.docx");
+    make_zip_fixture(p, malformed, 1);
+    r = run_docscan(p);
+    ok = r.exit_code == 0 && r.err_len == 0 && r.out_len == sizeof literal - 1 &&
+         memcmp(r.out, literal, r.out_len) == 0;
+    record(ok, "docx literal malformed entities, quoted > and truncated CDATA", ok ? NULL : r.err);
+    run_result_free(&r);
+
     /* Corrupt / missing document.xml / oversized member checks */
     char bad[PATH_MAX];
     join_path(bad, sizeof bad, "missing-member.docx");

@@ -146,6 +146,8 @@ static void test_layer_surface_resize(struct wl_layer_output *o, uint32_t w, uin
 #define zwlr_layer_surface_v1_set_exclusive_zone test_layer_set_excl
 #define wl_surface_commit test_surface_commit
 #define base_monotonic_ms test_monotonic_ms
+static int test_shm_frame_begin(struct wl_shm_frame *, const struct wl_shm_frame_spec *, struct wl_shm_frame_pace *);
+#define wl_shm_frame_begin test_shm_frame_begin
 
 static const char *const *fixture_rc;
 
@@ -160,6 +162,17 @@ static const char *const *fixture_rc;
 #undef main
 #undef kill
 #include "i18n-stub.h"
+
+#undef wl_shm_frame_begin
+static int fail_frame, frame_attempts;
+static int test_shm_frame_begin(struct wl_shm_frame *frame, const struct wl_shm_frame_spec *spec,
+                                struct wl_shm_frame_pace *pace)
+{
+    if (!fail_frame) return wl_shm_frame_begin(frame, spec, pace);
+    frame_attempts++;
+    errno = ENOMEM;
+    return -1;
+}
 
 int base_audio_get(int *pct, int *muted)
 {
@@ -332,7 +345,7 @@ static const struct cc_hit *find_cc_hit(enum cc_hit_kind kind, int index)
 static void click_cc_hit(const struct cc_hit *h)
 {
     assert(h != NULL);
-    quick_press((double)(h->x0 + h->x1) / 2.0, (double)(h->y0 + h->y1) / 2.0, 0);
+    quick_input(CC_PRESS, (double)(h->x0 + h->x1) / 2.0, (double)(h->y0 + h->y1) / 2.0);
 }
 
 static void test_osk_policy_and_geometry(void)
@@ -349,7 +362,7 @@ static void test_osk_policy_and_geometry(void)
     assert(lh == 0 && excl == 0);
 
     /* Docked OSK_BAR and OSK_FULL have exclusive_zone == logical_h. */
-    osk_bar_toggle();
+    osk_toggle_focus(0);
     assert(osk.vis == OSK_FULL && fake_osk_panel_state == OSK_FULL);
     osk_logical_geometry(&osk, 1920, 1080, 120, &lh, &excl);
     assert(lh > 0 && excl == lh);
@@ -397,26 +410,26 @@ static void test_input_method_transitions(void)
 
     /* Laptop mode (tablet off): text-input activate does not pop up OSK. */
     bar_tablet_on = 0;
-    im_on_activate(NULL, NULL);
-    im_on_content_type(NULL, NULL, 0, 0);
-    im_on_done(NULL, NULL);
+    im_step("activate", 0);
+    im_step("content_type", 0);
+    im_step("done", 0);
     assert(osk.vis == OSK_HIDDEN && !im_password);
 
     /* Tablet mode: activate -> OSK_FULL; password/PIN purpose flags im_password. */
     bar_tablet_on = 1;
-    im_on_activate(NULL, NULL);
-    im_on_content_type(NULL, NULL, 0, BAR_TEXT_PURPOSE_PASSWORD);
-    im_on_done(NULL, NULL);
+    im_step("activate", 0);
+    im_step("content_type", BAR_TEXT_PURPOSE_PASSWORD);
+    im_step("done", 0);
     assert(osk.vis == OSK_FULL && im_password == 1 && fake_osk_panel_state == OSK_FULL);
 
     /* PIN purpose also sets im_password; normal clears it. */
-    im_on_activate(NULL, NULL);
-    im_on_content_type(NULL, NULL, 0, BAR_TEXT_PURPOSE_PIN);
-    im_on_done(NULL, NULL);
+    im_step("activate", 0);
+    im_step("content_type", BAR_TEXT_PURPOSE_PIN);
+    im_step("done", 0);
     assert(im_password == 1);
-    im_on_activate(NULL, NULL);
-    im_on_content_type(NULL, NULL, 0, 0);
-    im_on_done(NULL, NULL);
+    im_step("activate", 0);
+    im_step("content_type", 0);
+    im_step("done", 0);
     assert(im_password == 0);
 
     /* Collapse to OSK_BAR (1-row accessory bar), then test debounced auto-hide:
@@ -430,21 +443,21 @@ static void test_input_method_transitions(void)
     assert(lh_bar > 0 && excl_bar == lh_bar);
 
     fake_mono_ms = 5000;
-    im_on_deactivate(NULL, NULL);
-    im_on_done(NULL, NULL);
+    im_step("deactivate", 0);
+    im_step("done", 0);
     assert(osk.vis == OSK_BAR && osk_hide_due == 5000.0 + OSK_HIDE_DEBOUNCE_MS);
     osk_hide_tick(5100.0);
     assert(osk.vis == OSK_BAR && osk_hide_due >= 0);
-    im_on_activate(NULL, NULL);
-    im_on_content_type(NULL, NULL, 0, 0);
-    im_on_done(NULL, NULL);
+    im_step("activate", 0);
+    im_step("content_type", 0);
+    im_step("done", 0);
     assert(osk_hide_due < 0 && osk.vis == OSK_BAR);
     osk_hide_tick(6000.0);
     assert(osk.vis == OSK_BAR);
 
     fake_mono_ms = 7000;
-    im_on_deactivate(NULL, NULL);
-    im_on_done(NULL, NULL);
+    im_step("deactivate", 0);
+    im_step("done", 0);
     assert(osk.vis == OSK_BAR && osk_hide_due == 7000.0 + OSK_HIDE_DEBOUNCE_MS);
     osk_hide_tick(7199.0);
     assert(osk.vis == OSK_BAR);
@@ -582,43 +595,43 @@ static void test_quick_popover_geometry_and_sliders(void)
     }
 
     /* Simulate press + drag + release on volume and brightness sliders. */
-    quick_shown = 1;
+    visible_modal = MODAL_QUICK;
     quick_ovl.l.viewport = NULL;
     quick_ovl.scale120 = 120;
     int vmid_x = (bar_cc.vol_track_x0 + bar_cc.vol_track_x1) / 2;
     int vmid_y = (vslider->y0 + vslider->y1) / 2;
-    quick_press((double)vmid_x, (double)vmid_y, 1);
+    quick_input(CC_PRESS, (double)vmid_x, (double)vmid_y);
     assert(bar_cc.drag_kind == CC_HIT_VOL_SLIDER && fake_audio_pct == 50 && fake_audio_set_calls == 1);
-    quick_drag((double)bar_cc.vol_track_x1, (double)vmid_y);
+    quick_input(CC_DRAG, (double)bar_cc.vol_track_x1, (double)vmid_y);
     assert(fake_audio_pct == 100 && fake_audio_set_calls == 2);
-    quick_release((double)bar_cc.vol_track_x0, (double)vmid_y);
+    quick_input(CC_RELEASE, (double)bar_cc.vol_track_x0, (double)vmid_y);
     assert(bar_cc.drag_kind == CC_HIT_NONE && fake_audio_pct == 0);
 
     int bmid_x = (bar_cc.bri_track_x0 + bar_cc.bri_track_x1) / 2;
     int bmid_y = (bslider->y0 + bslider->y1) / 2;
-    quick_press((double)bmid_x, (double)bmid_y, 0);
+    quick_input(CC_PRESS, (double)bmid_x, (double)bmid_y);
     assert(bar_cc.drag_kind == CC_HIT_BRI_SLIDER && fake_bri_cur == 50 && fake_bri_set_calls == 1);
-    quick_release((double)bar_cc.bri_track_x1, (double)bmid_y);
+    quick_input(CC_RELEASE, (double)bar_cc.bri_track_x1, (double)bmid_y);
     assert(bar_cc.drag_kind == CC_HIT_NONE && fake_bri_cur == 100);
 
     /* Rotate, Kbd/Pad, and Tablet toggles stay inside Control Center without closing it. */
     fake_rc_set_calls = 0;
     click_cc_hit(rot_tog);
-    assert(quick_shown && fake_rc_set_calls == 1 &&
+    assert(visible_modal == MODAL_QUICK && fake_rc_set_calls == 1 &&
            strcmp(fake_rc_set_key, "auto_rotate") == 0 && strcmp(fake_rc_set_val, "off") == 0 &&
            bar_cc.rotate_on == 0);
     click_cc_hit(inp_tog);
-    assert(quick_shown && fake_rc_set_calls == 2 &&
+    assert(visible_modal == MODAL_QUICK && fake_rc_set_calls == 2 &&
            strcmp(fake_rc_set_key, "tablet_disable_input") == 0 && strcmp(fake_rc_set_val, "on") == 0 &&
            bar_cc.input_enabled == 0);
     keys_link = -1;
     click_cc_hit(tab_tog);
-    assert(quick_shown && bar_cc.tablet_on == 0);
+    assert(visible_modal == MODAL_QUICK && bar_cc.tablet_on == 0);
     int sv[2];
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0);
     keys_link = sv[0];
     click_cc_hit(tab_tog);
-    assert(quick_shown && bar_cc.tablet_on == 1);
+    assert(visible_modal == MODAL_QUICK && bar_cc.tablet_on == 1);
     char msg[64];
     int fds[CONTROL_MAX_FDS], nfds = 0;
     int n = control_recv(sv[1], msg, sizeof msg, fds, &nfds);
@@ -643,36 +656,36 @@ static void test_quick_popover_geometry_and_sliders(void)
 
     osk.vis = OSK_HIDDEN;
     click_cc_hit(osk_tog);
-    assert(!quick_shown && osk.vis == OSK_FULL);
+    assert(visible_modal != MODAL_QUICK && osk.vis == OSK_FULL);
     osk.vis = OSK_HIDDEN;
 
-    quick_shown = 1;
+    visible_modal = MODAL_QUICK;
     bar_cc.sink_open = 1;
     click_cc_hit(close_btn);
-    assert(!quick_shown && !bar_cc.sink_open);
+    assert(visible_modal != MODAL_QUICK && !bar_cc.sink_open);
 
-    quick_shown = 1;
+    visible_modal = MODAL_QUICK;
     fake_win_calls = 0;
     click_cc_hit(edit_btn);
-    assert(!quick_shown && fake_win_calls == 1 &&
+    assert(visible_modal != MODAL_QUICK && fake_win_calls == 1 &&
            strcmp(fake_win_prog, "settings") == 0 && strcmp(fake_win_target, "control-center") == 0);
 
-    quick_shown = 1;
+    visible_modal = MODAL_QUICK;
     click_cc_hit(lock_act);
-    assert(!quick_shown && fake_sig_last == SIGUSR2);
-    quick_shown = 1;
+    assert(visible_modal != MODAL_QUICK && fake_sig_last == SIGUSR2);
+    visible_modal = MODAL_QUICK;
     click_cc_hit(home_act);
-    assert(!quick_shown && fake_sig_last == SIGUSR1);
-    quick_shown = 1;
+    assert(visible_modal != MODAL_QUICK && fake_sig_last == SIGUSR1);
+    visible_modal = MODAL_QUICK;
     fake_overview_calls = 0;
     click_cc_hit(overview);
-    assert(!quick_shown && fake_overview_calls == 1);
-    quick_shown = 1;
+    assert(visible_modal != MODAL_QUICK && fake_overview_calls == 1);
+    visible_modal = MODAL_QUICK;
     fake_win_calls = 0;
     click_cc_hit(mixer); /* what the volume block opens: the mixer where it is installed */
     const char *vol_prog, *vol_page;
     assert(base_native_for_block(PANEL_BLOCK_VOLUME, &vol_prog, &vol_page));
-    assert(!quick_shown && fake_win_calls == 1 && strcmp(fake_win_prog, vol_prog) == 0);
+    assert(visible_modal != MODAL_QUICK && fake_win_calls == 1 && strcmp(fake_win_prog, vol_prog) == 0);
     assert(vol_page ? strcmp(fake_win_target, vol_page) == 0 : fake_win_target[0] == '\0');
 
     /* The tablet-mode top bar's Rotate block runs the Control Center's
@@ -687,12 +700,12 @@ static void test_quick_popover_geometry_and_sliders(void)
     rot_bar.status[0] = (struct panel_hit){ .x0 = 800, .x1 = 860, .id = PANEL_BLOCK_ROTATE };
     fake_rc_set_calls = 0;
     bar_click(&rot_bar, 820.0, 12.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
-    assert(!quick_shown && fake_rc_set_calls == 1 &&
+    assert(visible_modal != MODAL_QUICK && fake_rc_set_calls == 1 &&
            strcmp(fake_rc_set_key, "auto_rotate") == 0 && strcmp(fake_rc_set_val, "off") == 0);
     static const char *const rc_locked[] = { "osk", "tablet", "auto_rotate", "off", NULL };
     fixture_rc = rc_locked;
     bar_click(&rot_bar, 820.0, 12.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
-    assert(!quick_shown && fake_rc_set_calls == 2 &&
+    assert(visible_modal != MODAL_QUICK && fake_rc_set_calls == 2 &&
            strcmp(fake_rc_set_key, "auto_rotate") == 0 && strcmp(fake_rc_set_val, "tablet") == 0);
     bar_tablet_on = 0;
     fixture_rc = rc_full;
@@ -772,7 +785,7 @@ static void test_overlay_stability_and_wait(void)
     osk_inited = 1;
     osk.vis = OSK_FULL;
     osk_hide_due = -1;
-    host_notes.connecting = 1; /* avoid host_notes retry_at=0 immediate deadline */
+    host_notes.generation = 1; /* avoid host_notes retry_at=0 immediate deadline */
     osk_ovl.l.surf = (struct wl_surface *)&dummy_surf;
     osk_ovl.l.configured = 0;
     osk.dirty = 1;
@@ -793,7 +806,7 @@ static void test_overlay_stability_and_wait(void)
     osk_ovl.l.surf = NULL;
     osk_ovl.l.configured = 0;
     osk.dirty = 0;
-    host_notes.connecting = 0;
+    host_notes.generation = 0;
     active = 1;
     bars = saved_bars;
 
@@ -819,13 +832,16 @@ static void test_draw_windows_compact_switcher(void)
     b.l.h = 36;
     b.l.scale120 = 120;
 
+    struct taskbar_frame frame;
+    taskbar_collect(&b, &frame);
+
     /* cw == 9 from test panel_font_size; compressed span where 3 windows cannot fit at
      * BUTTON_MIN (6*cw) and scroll mode cannot fit >= 10*cw (avail = 9*cw = 81px):
-     * must emit one compact .overview = 1 switcher button instead of blank slivers. */
+     * must emit one compact Overview switcher button instead of blank slivers. */
     b.nbuttons = 0;
-    draw_windows(&b, NULL, 600, 36, 0, 36, 100, 100 + 11 * 9);
+    draw_windows(&b, &frame, NULL, 600, 36, 0, 36, 100, 100 + 11 * 9);
     assert(b.nbuttons == 1);
-    assert(b.buttons[0].overview == 1 && !b.buttons[0].win && !b.buttons[0].step);
+    assert(b.buttons[0].kind == BUTTON_OVERVIEW);
     assert(b.buttons[0].x1 > b.buttons[0].x0 && b.buttons[0].y0 == 0 && b.buttons[0].y1 == 36);
 
     /* Clicking the compact overview switcher invokes BAR_OVERVIEW_SPAWN(). */
@@ -836,16 +852,55 @@ static void test_draw_windows_compact_switcher(void)
 
     /* Narrower span (avail = 5*cw): still emits compact overview switcher (>= 4*cw). */
     b.nbuttons = 0;
-    draw_windows(&b, NULL, 600, 36, 0, 36, 100, 100 + 7 * 9);
-    assert(b.nbuttons == 1 && b.buttons[0].overview == 1);
+    draw_windows(&b, &frame, NULL, 600, 36, 0, 36, 100, 100 + 7 * 9);
+    assert(b.nbuttons == 1 && b.buttons[0].kind == BUTTON_OVERVIEW);
 
     /* Scroll mode (avail = 12*cw >= 10*cw): buttons are >= BUTTON_MIN*cw - 2*pad wide, never tiny slivers. */
     b.nbuttons = 0;
-    draw_windows(&b, NULL, 600, 36, 0, 36, 100, 100 + 14 * 9);
+    draw_windows(&b, &frame, NULL, 600, 36, 0, 36, 100, 100 + 14 * 9);
     assert(b.nbuttons == 3); /* 1 visible window button + 2 arrows */
-    assert(b.buttons[0].win != NULL && !b.buttons[0].overview);
+    assert(b.buttons[0].kind == BUTTON_WINDOW && b.buttons[0].win != NULL);
     int pad = 36 / 18 + 1;
     assert(b.buttons[0].x1 - b.buttons[0].x0 == BUTTON_MIN * 9 - 2 * pad);
+
+    struct window many[40] = { 0 };
+    for (int i = 0; i < 39; i++) many[i].tl.next = &many[i + 1].tl;
+    win_list.first = &many[0].tl;
+    many[39].tl.activated = 1;
+    taskbar_collect(&b, &frame);
+    assert(frame.count == 40 && frame.focused == 39);
+    b.nbuttons = 0;
+    draw_windows(&b, &frame, NULL, 600, 36, 0, 36, 100, 100 + 14 * 9);
+    assert(b.first == 39 && b.buttons[0].win == &many[39]);
+    bar_click(&b, (b.buttons[1].x0 + b.buttons[1].x1) * 0.5, 12, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    b.nbuttons = 0;
+    draw_windows(&b, &frame, NULL, 600, 36, 0, 36, 100, 100 + 14 * 9);
+    assert(b.first == 38 && b.buttons[0].win == &many[38]);
+
+    /* Allocation failure must leave the hit table for the committed frame intact. */
+    bars = &b;
+    b.l.configured = 1;
+    b.l.surf = (struct wl_surface *)&b;
+    layer_globals.shm = (struct wl_shm *)&b;
+    int attempts = frame_attempts;
+    fail_frame = 1;
+    render_bars();
+    fail_frame = 0;
+    assert(frame_attempts == attempts + 2 && b.first == 38 && b.nbuttons == 3 && b.buttons[0].win == &many[38]);
+    layer_globals.shm = NULL;
+    b.l.surf = NULL;
+
+    double win_x = (b.buttons[0].x0 + b.buttons[0].x1) * 0.5;
+    bar_click(&b, win_x, 12, BTN_MIDDLE, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(middle_pressed_win == &many[38]);
+    b.buttons[0].win = &many[37]; /* a different window was drawn at the coordinates */
+    bar_click(&b, win_x, 12, BTN_MIDDLE, WL_POINTER_BUTTON_STATE_RELEASED);
+    assert(!middle_pressed_win);
+    bar_click(&b, win_x, 12, BTN_MIDDLE, WL_POINTER_BUTTON_STATE_PRESSED);
+    bars = &b;
+    forget_buttons(&many[37].tl);
+    assert(!middle_pressed_win && !b.nbuttons && !b.last_hash_valid);
+    bars = NULL;
 
     win_list.first = NULL;
     puts("PASS draw_windows avoids sub-minimum buttons, emits clickable compact overview switcher, and preserves scroll mode");
@@ -900,23 +955,23 @@ static void test_two_row_tablet_and_narrow_bar(void)
     b.nstatus = 1;
     b.status[0] = (struct panel_hit){ .x0 = 640, .x1 = 710, .id = PANEL_BLOCK_CC };
     b.nbuttons = 1;
-    b.buttons[0] = (struct bar_button){ .overview = 1, .x0 = 620, .x1 = 710, .y0 = (int)h1, .y1 = (int)(h1 * 2) };
+    b.buttons[0] = (struct bar_button){ .kind = BUTTON_OVERVIEW, .x0 = 620, .x1 = 710, .y0 = (int)h1, .y1 = (int)(h1 * 2) };
 
-    quick_shown = 0;
+    visible_modal = MODAL_NONE;
     fake_overview_calls = 0;
     /* Click on Row 1 [Ctrl] opens Control Center and does not trigger Row 2 Overview. */
     bar_click(&b, 670.0, (double)h1 * 0.5, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
-    assert(quick_shown == 1 && fake_overview_calls == 0);
+    assert(visible_modal == MODAL_QUICK && fake_overview_calls == 0);
 
     /* Click on Row 2 at the same x closes Control Center and triggers Row 2 Overview. */
     bar_click(&b, 670.0, (double)h1 * 1.5, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
-    assert(quick_shown == 0 && fake_overview_calls == 1);
+    assert(visible_modal == MODAL_NONE && fake_overview_calls == 1);
 
     /* Click on Row 1 [Ctrl] again toggles it open, and clicking again toggles it closed. */
     bar_click(&b, 670.0, (double)h1 * 0.5, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
-    assert(quick_shown == 1);
+    assert(visible_modal == MODAL_QUICK);
     bar_click(&b, 670.0, (double)h1 * 0.5, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
-    assert(quick_shown == 0);
+    assert(visible_modal == MODAL_NONE);
 
     bar_tablet_on = 0;
     puts("PASS 2-row tablet/narrow bar height/exclusive zone sync and Row 1 Ctrl vs Row 2 Overview click routing");

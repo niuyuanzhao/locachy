@@ -4,7 +4,7 @@
 No mounts, root, packages or network: the host-access branch must install and
 register every declared package before recording a successful build. The
 configuration is read as locachy-app reads it: one snapshot under the shared
-configuration lock, parsed by link/locachy_config.py, which config_action
+configuration lock, parsed by link/locachy_config.py, which app_python
 finds beside the script (as in a source checkout).
 """
 import os
@@ -53,8 +53,8 @@ class HostBuild(unittest.TestCase):
         self.script.write_text(
             'set -euo pipefail\ndie() { printf "locachy-app: %s\\n" "$*" >&2; exit 1; }\n'
             + 'declare -A APP_CONF=()\n'
-            + '\n'.join(function(n) for n in ("py_helper", "config_action", "config_pairs", "load_config_snapshot", "conf_value",
-                                              "is_host", "saved_packages", "do_build"))
+            + '\n'.join(function(n) for n in ("py_helper", "app_python", "read_nul_stream", "load_config_snapshot", "conf_value",
+                                              "app_flag", "do_build"))
             + '\nCONT_CONF=$1\nCONT_BASE=$2\ndo_build example\n')
 
     @property

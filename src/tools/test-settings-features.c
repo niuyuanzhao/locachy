@@ -959,9 +959,8 @@ int main(void)
     int mgr_env = -1, mgr_new_env = -1, mgr_vm = -1, mgr_new_vm = -1;
     {
         struct compute_mgr_ctx mctx;
-        struct ui_field mf[UI_FORM_MAX_FIELDS];
         memset(&mctx, 0, sizeof mctx);
-        compute_mgr_rebuild(mf, UI_FORM_MAX_FIELDS, &mctx);
+        compute_mgr_rebuild(&mctx);
         for (int i = 0; i < mctx.nrows; i++) {
             int kind = mctx.rows[i].kind;
             if (kind == CMR_ENV && mgr_env < 0) mgr_env = i;
@@ -1128,10 +1127,9 @@ int main(void)
         "\t0\t0\t\t\t/dev/net/tun:/dev/net/tun\n";
     {
         struct compute_mgr_ctx mctx;
-        struct ui_field mf[UI_FORM_MAX_FIELDS];
         memset(&mctx, 0, sizeof mctx);
         load_compute_status();
-        compute_mgr_rebuild(mf, UI_FORM_MAX_FIELDS, &mctx);
+        compute_mgr_rebuild(&mctx);
         compute_mgr_format(mgr_env, line, sizeof line, &mctx);
         assert(strstr(line, "train1") && strstr(line, "RUNNING") && !strstr(line, "connection") &&
                strstr(line, "pid 4242 since 2026-11-29T10:00:00Z") && strstr(line, "dev=/dev/net/tun:/dev/net/tun"));
@@ -1213,9 +1211,8 @@ int main(void)
     load_compute_status();
     {
         struct compute_mgr_ctx mctx;
-        struct ui_field mf[UI_FORM_MAX_FIELDS];
         memset(&mctx, 0, sizeof mctx);
-        int nrows = compute_mgr_rebuild(mf, UI_FORM_MAX_FIELDS, &mctx), err = -1;
+        int nrows = compute_mgr_rebuild(&mctx), err = -1;
         for (int i = 0; i < nrows; i++) {
             if (mctx.rows[i].kind == CMR_ENV_ERROR) err = i;
         }
@@ -1226,7 +1223,8 @@ int main(void)
         clip_calls = 0;
         clip_last[0] = '\0';
         push_keys_str("\003", 27);
-        assert(compute_mgr_act(err, '\n', 0, &mctx) == 1);
+        struct ui_app app = { .list_sel = err };
+        assert(compute_mgr_event(&app, UI_APP_EV_ACTIVATE, err, 0, 0, NULL, &mctx) == UI_APP_REDRAW);
         assert(clip_calls == 1 && strstr(clip_last, "no boot unit: systemd is not running") &&
                fake_key_pos == nfake_keys);
     }
@@ -1325,7 +1323,7 @@ int main(void)
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"gpt_verified\": true, "
                            "\"resolved_disk\": \"/dev/nvme0n1\", \"boot_default\": \"locachy\", \"candidate_disks\": []}";
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0 && winmaint_created == 1 && winmaint_created_gib == 48);
     item_text(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "created, 48 GiB") && !strstr(line, "11111111"));
@@ -1339,27 +1337,27 @@ int main(void)
     winmaint_status_row();
     assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-reclaim"));
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0);
 
     /* Boot once requires two consecutive Enters (and created state). */
     jobs_double_last[0] = '\0';
-    winmaint_boot_once_row();
+    winmaint_boot_action(REP_WINMAINT_BOOT_ONCE);
     assert(settings_repeat.action == REP_WINMAINT_BOOT_ONCE && winmaint_job == 0 && jobs_double_last[0] == '\0');
     jobs_double_ended = 0;
-    winmaint_boot_once_row();
+    winmaint_boot_action(REP_WINMAINT_BOOT_ONCE);
     assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-once"));
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0);
 
     /* Heal boot queues winmaint-heal-boot immediately. */
     jobs_double_last[0] = '\0';
     jobs_double_ended = 0;
-    winmaint_heal_boot_row();
+    winmaint_boot_action(0);
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-heal-boot"));
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0);
 
     /* The Windows VM is a managed desktop app (open winmaint), never a terminal. */
@@ -1453,16 +1451,16 @@ int main(void)
 
     /* Off -> on takes two Enters. */
     jobs_double_ended = 0;
-    winmaint_default_row();
+    winmaint_boot_action(REP_WINMAINT_DEFAULT);
     assert(settings_repeat.action == REP_WINMAINT_DEFAULT && winmaint_job == 0 && jobs_double_last[0] == '\0');
-    winmaint_default_row();
+    winmaint_boot_action(REP_WINMAINT_DEFAULT);
     assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-default windows"));
     item_text(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "working..."));
     fake_winmaint_status = "{\"configured\": true, \"boot_default\": \"windows\", \"boot_default_overridden\": false, "
                            "\"boot_default_pending_reboot\": true, \"candidate_disks\": [], \"resolved_disk\": null}";
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0 && winmaint_windows_first == 1 && winmaint_first_pending == 1);
     assert(strstr(notice, "Windows starts first until switched back"));
     item_text(SR_WINMAINT_MODE, line, sizeof line);
@@ -1478,43 +1476,43 @@ int main(void)
     assert(strstr(hint, "LOCachy starts first again"));
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    winmaint_default_row();
+    winmaint_boot_action(REP_WINMAINT_DEFAULT);
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-default locachy"));
     fake_winmaint_status = "{\"configured\": true, \"boot_default\": \"locachy\", \"boot_default_overridden\": false, "
                            "\"boot_default_pending_reboot\": false, \"candidate_disks\": [], \"resolved_disk\": null}";
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0 && winmaint_windows_first == 0 && winmaint_first_overridden == 0);
     assert(!strcmp(notice, "LOCachy starts first again."));
 
     /* Reboot into Windows now: two Enters, then boot-default windows --reboot. */
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    winmaint_reboot_row();
+    winmaint_boot_action(REP_WINMAINT_REBOOT);
     assert(settings_repeat.action == REP_WINMAINT_REBOOT && winmaint_job == 0 && jobs_double_last[0] == '\0' &&
            strstr(notice, "restarts now"));
-    winmaint_reboot_row();
+    winmaint_boot_action(REP_WINMAINT_REBOOT);
     assert(settings_repeat.action == 0 && winmaint_job != 0 &&
            !strcmp(jobs_double_last, "winmaint-boot-default windows --reboot"));
     item_text(SR_WIN_REBOOT, line, sizeof line);
     assert(strstr(line, "working..."));
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0);
 
     /* A pending confirmation is dropped by another row's Enter; not created refuses. */
-    winmaint_default_row();
+    winmaint_boot_action(REP_WINMAINT_DEFAULT);
     assert(settings_repeat.action == REP_WINMAINT_DEFAULT);
-    winmaint_reboot_row();
+    winmaint_boot_action(REP_WINMAINT_REBOOT);
     assert(settings_repeat.action == REP_WINMAINT_REBOOT);
-    winmaint_heal_boot_row();
+    winmaint_boot_action(0);
     assert(settings_repeat.action == 0);
     jobs_double_ended = 1;
     fake_winmaint_status = "{\"configured\": false}";
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     jobs_double_last[0] = '\0';
-    winmaint_default_row();
-    winmaint_reboot_row();
+    winmaint_boot_action(REP_WINMAINT_DEFAULT);
+    winmaint_boot_action(REP_WINMAINT_REBOOT);
     assert(jobs_double_last[0] == '\0' && strstr(notice, "not created"));
     item_text(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "not created"));
@@ -1560,9 +1558,9 @@ int main(void)
 
     /* Open, stop, running-marker check (.ready blocks removal), then two-press remove. */
     fake_winmaint_app = 1;
-    vm_app_start_row(0);
+    vm_app_action_row(0, 0);
     assert(!strcmp(app_last, "open win11"));
-    vm_app_stop_row(0);
+    vm_app_action_row(0, 1);
     assert(!strcmp(app_last, "stop win11"));
     char ready_file[320];
     snprintf(ready_file, sizeof ready_file, "%s/win11.ready", fake_vm_run_dir);
@@ -1640,7 +1638,7 @@ int main(void)
     winmaint_status_row();
     assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-reclaim"));
     jobs_double_ended = 1;
-    winmaint_check();
+    poll_settings_jobs(&winmaint_job);
     assert(winmaint_job == 0);
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"lock_held\": true}";
     item_text(SR_WIN_VM, line, sizeof line);
@@ -1662,7 +1660,7 @@ int main(void)
     winmaint_load_targets();
     assert(!winmaint_created && !winmaint_vm_locked);
 
-    /* Windows Installation Media: language cycle, winiso-fetch submit, adopt_jobs, winiso_check. */
+    /* Windows Installation Media: language cycle, winiso-fetch submit, adopt_jobs and polling. */
     fake_winiso_installed = 1;
     fake_winiso_win_path = "";
     fake_winiso_virtio_path = "";
@@ -1732,7 +1730,7 @@ int main(void)
 
     /* 7b. The NVIDIA picker uses only the branch IDs advertised by the backend. */
     assert(setting_category(SR_GPU_DRIVER) == CAT_INPUT && setting_category(SR_GPU_GSP) == CAT_INPUT);
-    assert(setting_picker(SR_GPU_DRIVER) && setting_opens(setting_row_at(SR_GPU_DRIVER)));
+    assert(setting_row_at(SR_GPU_DRIVER)->kind == SK_PICKER && setting_opens(setting_row_at(SR_GPU_DRIVER)));
     assert(rc_set("nvidia_driver", "auto") == 0);
     fake_nvidia_status = "branches\tauto,open,580xx-open,proprietary,470xx,off\n"
                          "configured\tauto\ninstalled\toff\nrecommended\topen\ngpu_family\tGA103M\n";
@@ -1979,7 +1977,7 @@ int main(void)
     assert(gpu_graphics_job && !strcmp(jobs_double_last, "gpu-graphics-mux discrete"));
     fake_graphics_status = "mux\tdiscrete\ndgpu\ton\nreboot\t1\n";
     jobs_double_ended = 1;
-    gpu_graphics_check();
+    poll_settings_jobs(&gpu_graphics_job);
     item_text(SR_GPU_MUX, line, sizeof line);
     assert(!gpu_graphics_job && strstr(line, "direct NVIDIA") && strstr(line, "pending restart"));
     jobs_double_last[0] = '\0';

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The container generation publication of locachy-app (generation_tool):
+"""The container generation publication used by locachy-app:
 a build and a rollback publish upper, work and built as one state change, and
 an interrupted publication is completed or undone by recovery, never by an
 empty upper. Plain files and directories in a scratch folder: no mounts, root
@@ -21,7 +21,7 @@ def function(name):
     return text[start:text.index("\n}", start) + 2]
 
 
-GENERATION = function("generation_tool")
+GENERATION = function("app_python")
 
 
 class Generation(unittest.TestCase):
@@ -33,7 +33,7 @@ class Generation(unittest.TestCase):
 
     def tool(self, op):
         script = 'set -euo pipefail\npy_helper() { printf "%s/%s\\n" "$LOCACHY_TEST_LINK" "$1"; }\n'
-        script += GENERATION + '\ngeneration_tool "$@"\n'
+        script += GENERATION + '\napp_python apps generation "$@"\n'
         return subprocess.run(["bash", "-c", script, "bash", op, str(self.cbase)],
                               env=dict(os.environ, LOCACHY_TEST_LINK=str(SOURCE / "link")),
                               capture_output=True, text=True, timeout=30)

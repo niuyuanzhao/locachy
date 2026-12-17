@@ -95,7 +95,9 @@ def mutate(args):
         lsys.update_manifest(remove=packages, header=MANIFEST_HEADER, root=root)
         if present := [p for p in packages if lsys.installed_pkg_version(p, root=root)]:
             lsys.run_domain_cmd(["pacman", "-Rns", "--noconfirm", *present])
-    lsys.run_boot_rebuild(lsys.env_str("LOCACHY_GPU_UNLOCK_BOOT", "/usr/local/bin/locachy-boot"))
+    boot = lsys.env_str("LOCACHY_GPU_UNLOCK_BOOT", "/usr/local/bin/locachy-boot")
+    if boot and os.path.exists(boot):
+        lsys.run_domain_cmd([boot])
     message = (f"installed and enabled for targets={target}, commit={lock['packaging_commit']}" if installing else
                "removed and boot image rebuilt" if removing else
                f"enabled for targets={target} (boot image rebuilt)" if enabled else "disabled (boot image rebuilt)")

@@ -160,7 +160,7 @@ int main(void)
     start_pkg_job("install", "tailscale");
     assert(pkg_job == 7001 && !strcmp(jobs_double_last, "pkg-install tailscale"));
     assert(close_read(K_CLOSE) && closing && close_due() && kept == 0);
-    pkg_check();
+    poll_settings_jobs(&pkg_job);
     assert(pkg_job == 7001); /* still running: it is the queue's, not the window's */
     closing = 0;
     assert(ui_app_step(&settings_ui, K_CLOSE, 0) == UI_APP_QUIT && kept == 0 && pkg_job == 7001);
@@ -210,7 +210,7 @@ int main(void)
     assert(pkg_job == 7001 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, "tailscale"));
     assert(repos_job == 7006 && !strcmp(repos_what, "extra=off") && !boot_job); /* the boot image's has ended */
     jobs_double_ended = 1;
-    pkg_check();
+    poll_settings_jobs(&pkg_job);
     assert(!pkg_job && strstr(notice, "installed"));
     pkg_job = repos_job = boot_job = tpm_job = 0;
     repos_what[0] = '\0';

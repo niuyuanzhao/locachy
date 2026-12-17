@@ -111,7 +111,7 @@ class RootBoot(unittest.TestCase):
             self.skipTest("needs a Linux kernel's modules, kmod and cc (harness on the build host)")
         source = Path(__file__).resolve().parents[1]
         script = (source / "link/locachy-boot").read_text()
-        functions = script[script.index("# Whether kernel module $1 is built into"):script.index("# intel_iommu=on")]
+        functions = script[script.index("\nresolve_module() {"):script.index("# intel_iommu=on")]
         block = script[script.index("    # The kernel's modules in the image"):script.index("\nfi\n# The key table")]
         with tempfile.TemporaryDirectory(prefix="initramfs-modules-", dir=SCRATCH) as temp:
             temp = Path(temp)

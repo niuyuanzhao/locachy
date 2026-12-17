@@ -17,7 +17,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
-import locachy_config  # noqa: E402
+import locachy_config as cfg  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 RC_CONF = Path("/etc/locachy/rc.conf")
@@ -74,10 +74,6 @@ def read_values(path=None):
     return values
 
 
-def policy_lock():
-    return lsys.simple_flock(LOCK, check_reg=True)
-
-
 def ensure_tpm_allowed():
     values = read_values()
     if os.path.lexists(MARKER):
@@ -102,9 +98,8 @@ def _pam_transform(original, insert):
 
 
 def apply_policy(kind, value):
-    with policy_lock():
+    with cfg.file_lock(LOCK):
         values = read_values()
-        cfg = helper("locachy_config")
         missing = object()
         old = cfg.read_json_record(MARKER, default=missing,
                                    policy=cfg.RecordPolicy(1 << 20, frozenset({os.geteuid()}), 0o077))

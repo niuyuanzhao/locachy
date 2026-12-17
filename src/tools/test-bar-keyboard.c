@@ -410,38 +410,38 @@ static void layout_transition(void)
     assert(got.code == KEY_Y);
     set_grab(1); /* a delayed UI callback must not reacquire a released seat */
     assert(!grabbed && !grabs[0] && !grabs[1]);
-    on_sigusr1(SIGUSR1);
+    on_bar_signal(SIGUSR1);
     keyboard_signals();
     assert(active && grabbed && grabs[0] && grabs[1] && nlayouts == 2);
     key(KEY_F5, 1); key(KEY_F5, 0);
     okey(KEY_F6, 1); okey(KEY_F6, 0);
-    on_sigusr2(SIGUSR2);
+    on_bar_signal(SIGUSR2);
     own_us = 0;
-    on_sighup(SIGHUP);
+    on_bar_signal(SIGHUP);
     keyboard_signals();
     assert(!active && !grabbed && !grabs[0] && !grabs[1] && nlayouts == 1);
     own_us = 1;
-    on_sighup(SIGHUP);
+    on_bar_signal(SIGHUP);
     keyboard_signals();
     assert(!active && !grabbed && !grabs[0] && !grabs[1] && nlayouts == 2);
-    on_sigusr1(SIGUSR1);
+    on_bar_signal(SIGUSR1);
     keyboard_signals();
     assert(active && grabbed && grabs[0] && grabs[1]);
     key(KEY_F7, 1); key(KEY_F7, 0);
     okey(KEY_F8, 1); okey(KEY_F8, 0);
     set_grab(0);
-    void (*previous)(int) = signal(SIGUSR2, on_sigusr2);
+    void (*previous)(int) = signal(SIGUSR2, on_bar_signal);
     assert(previous != SIG_ERR);
     release_during_grab = 1;
     set_grab(1);
     assert(!release_during_grab && !active && !grabbed && !grabs[0] && !grabs[1]);
     assert(signal(SIGUSR2, previous) != SIG_ERR);
     keyboard_signals();
-    on_sigusr1(SIGUSR1);
+    on_bar_signal(SIGUSR1);
     keyboard_signals();
     assert(active && grabbed && grabs[0] && grabs[1]);
     own_us = 0;
-    on_sighup(SIGHUP);
+    on_bar_signal(SIGHUP);
     keyboard_signals();
     assert(active && !grabbed && !grabs[0] && !grabs[1] && nlayouts == 1);
     puts("PASS first per-keyboard setup, clear and re-enable never grab the direct program's keyboards; "
@@ -496,16 +496,16 @@ static void warning_targets(int base)
     key(KEY_ENTER, 1);
     assert(keys_down != 0);
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
-    ask_own_tor_target(pair[0], "tor-browser", "https://example.org/a b");
-    again_tick();
-    assert(again.shown && again.wait_release && opened_calls == 1);
+    modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://example.org/a b" });
+    warning_tick();
+    assert(visible_modal == MODAL_WARNING && again.wait_release && opened_calls == 1);
     key(KEY_ENTER, 2);
-    assert(again.shown && again.client == pair[0]);
+    assert(visible_modal == MODAL_WARNING && again.client == pair[0]);
     key(KEY_ENTER, 0);
-    again_tick();
-    assert(again.shown && grabbed && want_grab && !again.wait_release);
+    warning_tick();
+    assert(visible_modal == MODAL_WARNING && grabbed && want_grab && !again.wait_release);
     key(KEY_ESC, 1);
-    assert(!again.shown && !want_grab && grabbed); /* dismissal key still ours */
+    assert(visible_modal != MODAL_WARNING && !want_grab && grabbed); /* dismissal key still ours */
     key(KEY_ESC, 0);
     assert(grabbed == base && !layouts[0].down[KEY_ESC] && !layouts[0].down[KEY_ENTER]);
     reply_is(pair[1], "error cancelled");
@@ -514,13 +514,13 @@ static void warning_targets(int base)
      * new target when the picker closes or touches choose.target later. */
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, replacement) == 0);
-    ask_own_tor_target(pair[0], "tor-browser", "https://old.invalid/");
-    again_tick();
-    ask_own_tor_target(replacement[0], "tor-browser", "https://example.org/a b");
+    modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://old.invalid/" });
+    warning_tick();
+    modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = replacement[0], .name = "tor-browser", .target = "https://example.org/a b" });
     reply_is(pair[1], "error cancelled");
     snprintf(choose.target, sizeof choose.target, "https://changed.invalid/");
     key(KEY_ENTER, 1);
-    assert(again.client == -1 && !again.pending && !again.shown && grabbed);
+    assert(again.client == -1 && !again.pending && visible_modal != MODAL_WARNING && grabbed);
     key(KEY_ENTER, 0);
     assert(grabbed == base && !layouts[0].down[KEY_ENTER]);
     reply_is(replacement[1], "ok tor-browser");
@@ -536,29 +536,47 @@ static void warning_targets(int base)
     /* Seat release/lock cancels both pending and displayed warnings. */
     for (int shown = 0; shown < 2; shown++) {
         assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
-        ask_own_tor_target(pair[0], "tor-browser", "https://locked.invalid/");
-        if (shown) again_tick();
-        on_sigusr2(SIGUSR2);
+        modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://locked.invalid/" });
+        if (shown) warning_tick();
+        on_bar_signal(SIGUSR2);
         keyboard_signals();
-        again_tick();
-        assert(!again.pending && !again.shown && again.client == -1 && !grabbed);
+        warning_tick();
+        assert(!again.pending && visible_modal != MODAL_WARNING && again.client == -1 && !grabbed);
         reply_is(pair[1], "error cancelled");
-        on_sigusr1(SIGUSR1);
+        on_bar_signal(SIGUSR1);
         keyboard_signals();
         assert(active && grabbed == base && !question_active());
     }
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
-    ask_own_tor_target(pair[0], "tor-browser", "https://timeout.invalid/");
-    again_tick();
+    modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://timeout.invalid/" });
+    warning_tick();
     test_time += 61.0;
-    again_tick();
+    warning_tick();
     assert(!question_active() && grabbed == base);
     reply_is(pair[1], "error timed out");
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
-    ask_own_tor_target(pair[0], "tor-browser", "https://gone.invalid/");
+    modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://gone.invalid/" });
     close(pair[1]);
-    again_tick();
+    warning_tick();
     assert(!question_active() && again.client == -1 && grabbed == base);
+
+    /* The queued warning cannot steal the chooser's surface, selection or FD. */
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, replacement) == 0);
+    modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_CHOOSER, .client = pair[0] });
+    modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = replacement[0], .name = "tor-browser", .target = "https://queued.invalid/" });
+    warning_tick();
+    assert(visible_modal == MODAL_CHOOSER && choose.client == pair[0] && again.pending && again.client == replacement[0]);
+    key(KEY_ESC, 1);
+    key(KEY_ESC, 0);
+    reply_is(pair[1], "error cancelled");
+    warning_tick();
+    assert(visible_modal == MODAL_WARNING && choose.client == -1 && !again.pending && again.client == replacement[0]);
+    key(KEY_ESC, 1);
+    key(KEY_ESC, 0);
+    reply_is(replacement[1], "error cancelled");
+    assert(!question_active() && grabbed == base);
+
     unlink(app_command);
     puts("PASS own-Tor targets: held Enter/repeats cannot confirm; cancel/replacement/lock/timeout/disconnect close clients; confirmed target retained");
 }
@@ -702,6 +720,11 @@ static void launcher_keys(void)
         touch_up(NULL, NULL, 6, 7, 9);
         assert(win_calls == before_wins + 1 && !strcmp(win_prog, "settings") && !strcmp(win_target, "network"));
 
+        fake_bar.status[0].id = PANEL_BLOCK_PERIPH;
+        bar_click(&fake_bar, 1030.0, 12.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+        assert(win_calls == before_wins + 2 && !strcmp(win_prog, "settings") && !strcmp(win_target, "peripherals"));
+        fake_bar.status[0].id = PANEL_BLOCK_TABLET;
+
         /* Two-row bar height vs Quick Control Center max_h and rendered two_row
          * hit-testing across a 2->1 transition before reconfigure/repaint. */
         int saved_tablet = bar_tablet_on;
@@ -714,7 +737,7 @@ static void launcher_keys(void)
         fake_bar.two_row = 1;
         fake_bar.row1_px = 27;
         fake_bar.nbuttons = 1;
-        fake_bar.buttons[0] = (struct bar_button){ .step = 1, .x0 = 1000, .x1 = 1080, .y0 = 27, .y1 = 54 };
+        fake_bar.buttons[0] = (struct bar_button){ .kind = BUTTON_SCROLL, .step = 1, .x0 = 1000, .x1 = 1080, .y0 = 27, .y1 = 54 };
         bar_tablet_on = 1;
         int h_two = right_panel_max_h(fake_bar.output, 120, 720, quick_ovl.margin);
         int h_two_scaled = right_panel_max_h(fake_bar.output, 180, 720, quick_ovl.margin);
@@ -744,15 +767,15 @@ static void launcher_keys(void)
         puts("PASS quick Control Center max_h tracks actual bar height and rendered two_row protects Row 2 clicks until repaint");
     }
 
-    assert(active && keys_down == 0 && !launcher_shown);
+    assert(active && keys_down == 0 && visible_modal != MODAL_LAUNCHER);
     set_grab(grab_wanted());
     int base = grabbed; /* the keyboard's owner without the launcher */
     key(KEY_LEFTALT, 1);
     assert(!kbd_forwarded[0][KEY_LEFTALT] && !layouts[0].down[KEY_LEFTALT]);
     key(KEY_F1, 1);
-    assert(launcher_shown && grabbed == base && grabs[0] == base && !kbd_forwarded[0][KEY_LEFTALT]);
+    assert(visible_modal == MODAL_LAUNCHER && grabbed == base && grabs[0] == base && !kbd_forwarded[0][KEY_LEFTALT]);
     key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    assert(launcher_shown && grabbed && grabs[0] && keys_down == 0 && !kbd_forwarded[0][KEY_LEFTALT]);
+    assert(visible_modal == MODAL_LAUNCHER && grabbed && grabs[0] && keys_down == 0 && !kbd_forwarded[0][KEY_LEFTALT]);
     assert(launcher.list.selected == 0 && launcher.items[0].kind == LAUNCH_HOME && launcher.items[1].kind == LAUNCH_HEADER);
     /* Verify sections & exact order mirror home: Containers, Programs, System and hardware. */
     int hdr_cont = -1, hdr_prog = -1, hdr_sys = -1;
@@ -799,21 +822,21 @@ static void launcher_keys(void)
     }
     assert(launcher.list.selected == 0 && !layouts[0].down[KEY_DOWN] && !layouts[0].down[KEY_UP]);
     key(KEY_ESC, 1);
-    assert(!launcher_shown && grabbed); /* Esc held: the window never had its press */
+    assert(visible_modal != MODAL_LAUNCHER && grabbed); /* Esc held: the window never had its press */
     key(KEY_ESC, 0);
     assert(grabbed == base && grabs[0] == base && !layouts[0].down[KEY_ESC]);
     /* Power rows are requests to home, never direct signals; home owns Y/N. */
-    launcher_open(NULL);
+    modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     while (launcher.items[launcher.list.selected].kind != LAUNCH_REBOOT) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     signalled = asked = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
-    assert(!launcher_shown && signalled == SIGUSR1 && asked == 1 &&
+    assert(visible_modal != MODAL_LAUNCHER && signalled == SIGUSR1 && asked == 1 &&
            !strcmp(asked_with, "program:" HOME_REQUEST_REBOOT));
-    launcher_open(NULL);
+    modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     while (launcher.items[launcher.list.selected].kind != LAUNCH_POWEROFF) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     signalled = asked = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
-    assert(!launcher_shown && signalled == SIGUSR1 && asked == 1 &&
+    assert(visible_modal != MODAL_LAUNCHER && signalled == SIGUSR1 && asked == 1 &&
            !strcmp(asked_with, "program:" HOME_REQUEST_POWEROFF));
     puts("PASS desktop power entries ask home through reserved requests, never perform power actions directly");
     puts("PASS Alt+F1 opens launcher mirroring home's 3 sections, live container states and uniform details");
@@ -821,13 +844,13 @@ static void launcher_keys(void)
     signalled = 0;
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
     key(KEY_ENTER, 1);
-    assert(!launcher_shown && signalled == SIGUSR1);
+    assert(visible_modal != MODAL_LAUNCHER && signalled == SIGUSR1);
     key(KEY_ENTER, 0);
     assert(grabbed == base && !layouts[0].down[KEY_ENTER]);
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    assert(launcher_shown);
+    assert(visible_modal == MODAL_LAUNCHER);
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    assert(!launcher_shown && grabbed == base);
+    assert(visible_modal != MODAL_LAUNCHER && grabbed == base);
     puts("PASS Enter on home closes launcher and asks seat for home; Alt+F1 again toggles it closed");
 
     /* Enter on container opens it on desktop; Enter on window program opens window;
@@ -836,18 +859,18 @@ static void launcher_keys(void)
     while (strcmp(launcher.items[launcher.list.selected].name, "edge") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     opened_calls = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
-    assert(!launcher_shown && opened_calls == 1 && !strcmp(opened_container, "edge") && !opened_own_tor);
+    assert(visible_modal != MODAL_LAUNCHER && opened_calls == 1 && !strcmp(opened_container, "edge") && !opened_own_tor);
 
     /* Closed tor="1" container with service_tor off asks own-Tor confirmation on desktop. */
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
     while (strcmp(launcher.items[launcher.list.selected].name, "tor-browser") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     opened_calls = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
-    assert(!launcher_shown && opened_calls == 0 && again.pending && again.own_tor && !strcmp(again.name, "tor-browser"));
-    again_tick();
-    assert(again.shown && grabbed);
+    assert(visible_modal != MODAL_LAUNCHER && opened_calls == 0 && again.pending && again.own_tor && !strcmp(again.name, "tor-browser"));
+    warning_tick();
+    assert(visible_modal == MODAL_WARNING && grabbed);
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
-    assert(!again.shown && opened_calls == 1 && !strcmp(opened_container, "tor-browser") && opened_own_tor);
+    assert(visible_modal != MODAL_WARNING && opened_calls == 1 && !strcmp(opened_container, "tor-browser") && opened_own_tor);
     assert(grabbed == base && !want_grab);
     warning_targets(base);
 
@@ -857,13 +880,13 @@ static void launcher_keys(void)
         while (strcmp(launcher.items[launcher.list.selected].name, win_names[k]) != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
         win_calls = 0;
         key(KEY_ENTER, 1); key(KEY_ENTER, 0);
-        assert(!launcher_shown && win_calls == 1 && !strcmp(win_prog, win_names[k]));
+        assert(visible_modal != MODAL_LAUNCHER && win_calls == 1 && !strcmp(win_prog, win_names[k]));
 
         key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
         while (strcmp(launcher.items[launcher.list.selected].name, win_names[k]) != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
         signalled = asked = 0;
         key(KEY_F, 1); key(KEY_F, 0);
-        assert(!launcher_shown && signalled == SIGUSR1 && asked == 1);
+        assert(visible_modal != MODAL_LAUNCHER && signalled == SIGUSR1 && asked == 1);
         if (!strcmp(win_names[k], "files")) {
             assert(asked_with[0] == '\0' && !strcmp(asked_target, "/nonexistent/home"));
         } else {
@@ -876,24 +899,24 @@ static void launcher_keys(void)
     while (strcmp(launcher.items[launcher.list.selected].name, "htop") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     signalled = asked = win_calls = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
-    assert(!launcher_shown && win_calls == 0 && signalled == SIGUSR1 && asked == 1 && !strcmp(asked_with, "program:htop"));
+    assert(visible_modal != MODAL_LAUNCHER && win_calls == 0 && signalled == SIGUSR1 && asked == 1 && !strcmp(asked_with, "program:htop"));
 
     /* Scrolling on a short screen keeps selection + section header in view. */
-    launcher_open(NULL);
+    modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     launcher.list.area.rows = 6;
     launcher.list.top = 0;
-    launcher_key(KEY_END, XKB_KEY_End, 1);
+    modal_key(KEY_END, XKB_KEY_End, 1, 0, 0, 0);
     assert(launcher.list.top == launcher.list.count - 6 && launcher.list.selected >= launcher.list.top);
     launcher.list.selected = hdr_prog - 1;
-    launcher_key(KEY_DOWN, XKB_KEY_Down, 1);
+    modal_key(KEY_DOWN, XKB_KEY_Down, 1, 0, 0, 0);
     assert(launcher.list.top == hdr_prog);
     launcher.list.selected = 0;
     launcher.list.top = 0;
-    launcher_wheel(2 * SCROLL_STEP); /* two 15-unit wheel steps down without snapping back to sel=0 */
+    overlay_input_step(&launcher_ovl, OVERLAY_WHEEL, 0, 2 * SCROLL_STEP, 0); /* two 15-unit wheel steps down without snapping back to sel=0 */
     assert(launcher.list.top == 2);
-    launcher_wheel(-SCROLL_STEP);
+    overlay_input_step(&launcher_ovl, OVERLAY_WHEEL, 0, -SCROLL_STEP, 0);
     assert(launcher.list.top == 1);
-    launcher_close();
+    modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     puts("PASS Enter opens containers & desktop windows; F opens full screen in home; scrolling keeps header & item visible");
 
     /* Process 1's states through the seat's link ("apps" and home's rows):
@@ -908,11 +931,11 @@ static void launcher_keys(void)
     static const char pushed[] = "apps\0edge\tstopping\t1048576\t0\t\nfoot\topening\t0\t0\t\n"
                                  "tor-browser\tfailed\t0\t0\tapplication exited before becoming ready\n"
                                  "wechat\tfreezing\t0\t0\t\n";
-    launcher_open(NULL);
+    modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     launcher_dirty = 0;
     assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
     keyboards_message();
-    assert(launcher_dirty && launcher_shown);
+    assert(launcher_dirty && visible_modal == MODAL_LAUNCHER);
     assert(!strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "stopping") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 2]), "opening") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 3]), "failed") &&
@@ -934,10 +957,10 @@ static void launcher_keys(void)
            !strcmp(launch_detail(&launcher.items[hdr_cont + 2]), "closed") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 3]), "closed") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 4]), "frozen"));
-    launcher_close();
+    modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
     keyboards_message(); /* while it is closed: kept for its next opening */
-    launcher_open(NULL);
+    modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     assert(!strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "stopping") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 3]), "failed"));
     assert(control_send(sl[1], "apps", sizeof "apps", NULL, 0) == 0); /* no containers listed */
@@ -950,7 +973,7 @@ static void launcher_keys(void)
     assert(launcher_dirty && !app_states_known &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 4]), "frozen"));
-    launcher_close();
+    modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     keys_link = -1;
     close(sl[0]);
     close(sl[1]);
@@ -958,25 +981,25 @@ static void launcher_keys(void)
 
     test_containers = NULL;
     rc_programs = NULL;
-    launcher_toggle(NULL); /* a click on LOCachy */
-    assert(launcher_shown && grabbed);
-    launcher_tick();
-    assert(launcher_shown);
+    modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER }); /* a click on LOCachy */
+    assert(visible_modal == MODAL_LAUNCHER && grabbed);
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
+    assert(visible_modal == MODAL_LAUNCHER);
     focus_changes++; /* another window got the focus */
-    launcher_tick();
-    assert(!launcher_shown && grabbed == base);
-    launcher_toggle(NULL);
-    assert(launcher_shown);
-    on_sigusr2(SIGUSR2); /* home or the lock comes to the front */
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
+    assert(visible_modal != MODAL_LAUNCHER && grabbed == base);
+    modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
+    assert(visible_modal == MODAL_LAUNCHER);
+    on_bar_signal(SIGUSR2); /* home or the lock comes to the front */
     keyboard_signals();
-    launcher_tick();
-    assert(!launcher_shown && !active && !grabbed && !grabs[0]);
-    launcher_toggle(NULL);
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
+    assert(visible_modal != MODAL_LAUNCHER && !active && !grabbed && !grabs[0]);
+    modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    assert(!launcher_shown && !grabbed && !grabs[0]);
-    on_sigusr1(SIGUSR1);
+    assert(visible_modal != MODAL_LAUNCHER && !grabbed && !grabs[0]);
+    on_bar_signal(SIGUSR1);
     keyboard_signals();
-    assert(active && !launcher_shown);
+    assert(active && visible_modal != MODAL_LAUNCHER);
     puts("PASS the launcher closes when another window gets the focus or the seat is released (home, the lock), "
          "and opens neither from a click nor from Alt+F1 while it is released");
 
@@ -1031,7 +1054,6 @@ static int exec_child(char **argv)
     assert(xkb_ctx);
     init_xkb();
     bar_inherit();
-    open_listen();
     bar_listen();
     register_keyboard_signals();
     sigprocmask(SIG_SETMASK, NULL, &mask);
@@ -1472,11 +1494,11 @@ int main(int argc, char **argv)
         key(KEY_LEFTALT, 1);
         assert(!layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
         key(KEY_F1, 1);
-        assert(launcher_shown && !layouts[0].down[KEY_LEFTALT] && !layouts[0].down[KEY_F1]);
+        assert(visible_modal == MODAL_LAUNCHER && !layouts[0].down[KEY_LEFTALT] && !layouts[0].down[KEY_F1]);
         key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-        assert(launcher_shown && !layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        assert(visible_modal == MODAL_LAUNCHER && !layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
         key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-        assert(!launcher_shown && !layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        assert(visible_modal != MODAL_LAUNCHER && !layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
         key(KEY_LEFTALT, 1);
         assert(!layouts[0].down[KEY_LEFTALT]);
         key(KEY_F4, 1);
@@ -1694,7 +1716,7 @@ int main(int argc, char **argv)
     set_grab(0);
     assert(!layouts[0].down[KEY_LEFTMETA]);
     sig_release = 0;
-    on_sigusr2(SIGUSR2);
+    on_bar_signal(SIGUSR2);
     assert(sig_release && !active && !grabbed);
     clear_virtual_keys();
     assert(!layouts[0].down[KEY_LEFTMETA]);
@@ -1768,7 +1790,7 @@ int main(int argc, char **argv)
     assert(caps_locked() && got == 7 && !strcmp(msg + 6, "1"));
     assert(control_recv(link[1], msg, sizeof msg, rfds, &nfds) < 0 && errno == EAGAIN); /* once per change */
     puts("PASS each Caps Lock the bar sees is reported on the seat's link (locks 0, locks 1)");
-    on_sighup(SIGHUP);
+    on_bar_signal(SIGHUP);
     keyboard_signals();
     assert(caps_locked());
     puts("PASS the layouts made again (settings' reload) keep the locks");

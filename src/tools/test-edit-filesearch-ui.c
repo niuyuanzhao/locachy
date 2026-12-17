@@ -16,6 +16,15 @@ static void filesearch_test_wait(void)
     }
     CHECK(!filesearch_active()); CHECK(!*edit_filesearch_error(filesearch_ui.search));
 }
+/* Supply Escape only after the running picker repaints its final count. */
+static int leave_finished_results(void)
+{
+    static double deadline;
+    if (!deadline) deadline = ms() + 10000;
+    CHECK(ms() < deadline);
+    return !filesearch_active() && on_screen("Searching...") < 0 && on_screen("0 matches") >= 0 ? 27 : 0;
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2); setlocale(LC_CTYPE, "C.UTF-8"); is_root = geteuid() == 0;
@@ -68,11 +77,10 @@ int main(int argc, char **argv)
     push(27, 0, NULL); filesearch_results_ui(); CHECK(qhead == qtail);
     /* The results list: q cancels (the list rule, never a quit); Ctrl+Q and the
      * window's close cancel it and leave the quit question to the main loop. */
-    const char *const two[] = {"One", "Two"}; int at = 1;
-    push('q', 0, NULL); CHECK(filesearch_result_menu(two, 2, &at) == -1 && qhead == qtail && !quit_requested);
-    push('q' & 0x1F, KEYS_CTRL, NULL); CHECK(filesearch_result_menu(two, 2, &at) == -1 && qhead == qtail && quit_requested);
+    push('q', 0, NULL); filesearch_results_ui(); CHECK(qhead == qtail && !quit_requested);
+    push('q' & 0x1F, KEYS_CTRL, NULL); filesearch_results_ui(); CHECK(qhead == qtail && quit_requested);
     quit_requested = 0;
-    push(K_CLOSE, 0, NULL); CHECK(filesearch_result_menu(two, 2, &at) == -1 && qhead == qtail && quit_requested);
+    push(K_CLOSE, 0, NULL); filesearch_results_ui(); CHECK(qhead == qtail && quit_requested);
     quit_requested = 0;
     puts("PASS Find in Files results list: q cancels without quitting, Ctrl+Q and the window's close cancel and ask to quit");
     /* Kate's folder (SearchPlugin.cpp). openSearchView: an empty folder
@@ -139,11 +147,10 @@ int main(int argc, char **argv)
     /* Results view drains the real socket while waiting, then repaints without
      * blocking on the entire search or leaking keys into the open document. */
     CHECK(filesearch_start_ui());
-    const char *const progress[] = {"Searching", "Close"}; int focus = 0;
-    for (int i = 0; i < 1000 && filesearch_active(); i++) {
-        int result = filesearch_result_menu(progress, 2, &focus);
-        CHECK(result == -2);
-    }
+    poll_test_key = leave_finished_results;
+    filesearch_results_ui();
+    poll_test_key = NULL;
+    CHECK(qhead == qtail && on_screen("Searching...") < 0 && on_screen("0 matches") >= 0);
     CHECK(!filesearch_active() && edit_filesearch_count(filesearch_ui.search) == 0);
     /* Kate's startSearch: In Open Files without a document starts nothing. */
     kept = filesearch_ui.search; reset(); filesearch_ui.scope = 2;

@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -29,6 +30,7 @@
 #endif
 #include "exec.h"
 #include "file-io.h"
+#include "periph.h"
 #include "power-supply.h"
 
 static char cached_network[128] = N_("Network: --");
@@ -59,46 +61,6 @@ static void set_bt(const char *short_s, const char *dev_s, const char *line_s)
     snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", short_s);
     snprintf(fields.bt_device, sizeof fields.bt_device, "%s", dev_s);
     snprintf(cached_bt, sizeof cached_bt, "%s", line_s);
-}
-
-static void update_network(void)
-{
-#ifdef CONFIG_NETWORKMANAGER
-    static NMClient *client;
-    if (!client) client = nm_client_new(NULL, NULL);
-    drain_glib();
-    NMActiveConnection *active = client ? nm_client_get_primary_connection(client) : NULL;
-    if (!active) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(cached_network, sizeof cached_network, "%s", _("Network: disconnected"));
-        snprintf(fields.network, sizeof fields.network, "%s", _("Network"));
-        snprintf(fields.address, sizeof fields.address, "%s", _("disconnected"));
-        return;
-    }
-    const char *type = nm_active_connection_get_connection_type(active);
-    /* TRANSLATORS: status bar: keep short. */
-    const char *label = type && !strcmp(type, NM_SETTING_WIRED_SETTING_NAME) ? _("Ethernet") :
-                        type && !strcmp(type, NM_SETTING_WIRELESS_SETTING_NAME) ? _("Wi-Fi") : _("Network");
-    NMIPConfig *config = nm_active_connection_get_ip4_config(active);
-    const GPtrArray *addresses = config ? nm_ip_config_get_addresses(config) : NULL;
-    if (!addresses || !addresses->len) {
-        config = nm_active_connection_get_ip6_config(active);
-        addresses = config ? nm_ip_config_get_addresses(config) : NULL;
-    }
-    const char *address = addresses && addresses->len ?
-        nm_ip_address_get_address(g_ptr_array_index(addresses, 0)) : NULL;
-    const char *id = nm_active_connection_get_id(active);
-    if (address) snprintf(cached_network, sizeof cached_network, "%s: %.48s (%.45s)", label, id, address);
-    else snprintf(cached_network, sizeof cached_network, "%s: %.48s", label, id);
-    snprintf(fields.network, sizeof fields.network, "%s %.48s", label, id);
-    /* TRANSLATORS: status bar: keep short. */
-    snprintf(fields.address, sizeof fields.address, "%.48s", address ? address : _("no address"));
-#else
-    /* TRANSLATORS: status bar: keep short. */
-    snprintf(cached_network, sizeof cached_network, "%s", _("Network: --"));
-    snprintf(fields.network, sizeof fields.network, "%s", _("Network"));
-    snprintf(fields.address, sizeof fields.address, "%s", "--");
-#endif
 }
 
 /* Only the display may infer AC when none of the inputs provides an answer. */
@@ -257,36 +219,6 @@ static int wpctl_run(char *const argv[], char *out, size_t cap)
 
 #endif
 
-static void update_memory(void)
-{
-    FILE *in = fopen("/proc/meminfo", "re");
-    char line[128];
-    long long vals[4] = { -1, -1, -1, -1 }, v;
-    static const char *const fmts[4] = {
-        "MemTotal: %lld", "MemAvailable: %lld", "SwapTotal: %lld", "SwapFree: %lld"
-    };
-    while (in && fgets(line, sizeof line, in))
-        for (int i = 0; i < 4; i++)
-            if (sscanf(line, fmts[i], &v) == 1) { vals[i] = v; break; }
-    if (in) fclose(in);
-    const double gib = 1024.0 * 1024.0; /* the file is in KiB */
-    if (vals[0] > 0 && vals[1] >= 0) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.memory, sizeof fields.memory, _("RAM %.1f/%.1fG"),
-                 (vals[0] - vals[1]) / gib, vals[0] / gib);
-    } else {
-        snprintf(fields.memory, sizeof fields.memory, "%s", _("RAM --"));
-    }
-    if (vals[2] > 0 && vals[3] >= 0) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.swap, sizeof fields.swap, _("Swap %.1f/%.1fG"),
-                 (vals[2] - vals[3]) / gib, vals[2] / gib);
-    } else if (vals[2] == 0) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.swap, sizeof fields.swap, "%s", _("Swap none"));
-    }
-}
-
 #ifndef HWMON_CLASS_DIR
 #define HWMON_CLASS_DIR "/sys/class/hwmon"
 #endif
@@ -319,64 +251,6 @@ static long sysfs_index(const char *name, const char *prefix, const char *suffix
     return errno || strcmp(end, suffix) ? -1 : n;
 }
 
-/* The CPU package temperature has no vendor-neutral marker in the kernel ABI:
- * coretemp's platform device and the x86_pkg_temp thermal zone carry only
- * names their drivers chose. The channel labels the hwmon drivers write are
- * the narrowest data there is, the same ones htop's linux/LibSensors.c maps
- * to the CPU package:
- *  - "Package id N": the package sensor of drivers/hwmon/coretemp.c (its
- *    other channels are "Core N"); the first package wins;
- *  - "Tdie": the real die temperature of drivers/hwmon/k10temp.c, preferred
- *    to "Tctl", a control value that may carry an offset
- *    (Documentation/hwmon/k10temp.rst).
- * Chip names are not matched. Without such a label, a thermal zone whose type
- * contains "cpu" (device-tree CPU zones: cpu-thermal, cpu0-thermal) is used.
- * hwmon devices, channels and zones go in numeric order. */
-static void cpu_temp_probe(void)
-{
-    long best_rank = 0, best_dev = -1, best_chan = -1, best_zone = -1;
-    long long mdeg;
-    char dir[sizeof cpu_temp_dir], attr[sizeof cpu_temp_attr], text[64];
-    struct dirent *e, *f;
-    cpu_temp_dir[0] = '\0';
-    DIR *hwmon = opendir(HWMON_CLASS_DIR);
-    while (hwmon && (e = readdir(hwmon))) {
-        long dev = sysfs_index(e->d_name, "hwmon", "");
-        int n = snprintf(dir, sizeof dir, "%s/%s", HWMON_CLASS_DIR, e->d_name);
-        if (dev < 0 || n <= 0 || (size_t)n >= sizeof dir) continue;
-        DIR *chip = opendir(dir);
-        while (chip && (f = readdir(chip))) {
-            long chan = sysfs_index(f->d_name, "temp", "_label");
-            if (chan < 0 || base_read_attr(dir, NULL, f->d_name, text, sizeof text) != 0) continue;
-            long rank = !strncmp(text, "Package id ", 11) ? 3 : !strcmp(text, "Tdie") ? 2 :
-                        !strcmp(text, "Tctl") ? 1 : 0;
-            if (!rank || rank < best_rank ||
-                (rank == best_rank && (dev > best_dev || (dev == best_dev && chan > best_chan)))) continue;
-            int m = snprintf(attr, sizeof attr, "temp%ld_input", chan);
-            if (m <= 0 || (size_t)m >= sizeof attr || read_millidegrees(dir, attr, &mdeg) != 0) continue;
-            best_rank = rank; best_dev = dev; best_chan = chan;
-            memcpy(cpu_temp_dir, dir, (size_t)n + 1);
-            memcpy(cpu_temp_attr, attr, (size_t)m + 1);
-        }
-        if (chip) closedir(chip);
-    }
-    if (hwmon) closedir(hwmon);
-    if (cpu_temp_dir[0]) return;
-    DIR *thermal = opendir(THERMAL_CLASS_DIR);
-    while (thermal && (e = readdir(thermal))) {
-        long zone = sysfs_index(e->d_name, "thermal_zone", "");
-        if (zone < 0 || (best_zone >= 0 && zone > best_zone)) continue;
-        int n = snprintf(dir, sizeof dir, "%s/%s", THERMAL_CLASS_DIR, e->d_name);
-        if (n <= 0 || (size_t)n >= sizeof dir || base_read_attr(dir, NULL, "type", text, sizeof text) != 0 ||
-            !strstr(text, "cpu") || read_millidegrees(dir, "temp", &mdeg) != 0) continue;
-        best_zone = zone;
-        memcpy(cpu_temp_dir, dir, (size_t)n + 1);
-        snprintf(cpu_temp_attr, sizeof cpu_temp_attr, "%s", "temp");
-    }
-    if (thermal) closedir(thermal);
-}
-
-/* CPU use since the last poll, and the package temperature. */
 static void update_cpu(double now)
 {
     static unsigned long long last_total, last_idle;
@@ -402,7 +276,47 @@ static void update_cpu(double now)
     if (!cpu_temp_dir[0] && (!cpu_temp_probed || now - cpu_temp_probed_at >= 60.0)) {
         cpu_temp_probed = 1;
         cpu_temp_probed_at = now;
-        cpu_temp_probe();
+        long best_rank = 0, best_dev = -1, best_chan = -1, best_zone = -1;
+        long long pmdeg;
+        char dir[sizeof cpu_temp_dir], attr[sizeof cpu_temp_attr], text[64];
+        struct dirent *e, *f;
+        cpu_temp_dir[0] = '\0';
+        DIR *hwmon = opendir(HWMON_CLASS_DIR);
+        while (hwmon && (e = readdir(hwmon))) {
+            long dev = sysfs_index(e->d_name, "hwmon", "");
+            int n = snprintf(dir, sizeof dir, "%s/%s", HWMON_CLASS_DIR, e->d_name);
+            if (dev < 0 || n <= 0 || (size_t)n >= sizeof dir) continue;
+            DIR *chip = opendir(dir);
+            while (chip && (f = readdir(chip))) {
+                long chan = sysfs_index(f->d_name, "temp", "_label");
+                if (chan < 0 || base_read_attr(dir, NULL, f->d_name, text, sizeof text) != 0) continue;
+                long rank = !strncmp(text, "Package id ", 11) ? 3 : !strcmp(text, "Tdie") ? 2 :
+                            !strcmp(text, "Tctl") ? 1 : 0;
+                if (!rank || rank < best_rank ||
+                    (rank == best_rank && (dev > best_dev || (dev == best_dev && chan > best_chan)))) continue;
+                int m = snprintf(attr, sizeof attr, "temp%ld_input", chan);
+                if (m <= 0 || (size_t)m >= sizeof attr || read_millidegrees(dir, attr, &pmdeg) != 0) continue;
+                best_rank = rank; best_dev = dev; best_chan = chan;
+                memcpy(cpu_temp_dir, dir, (size_t)n + 1);
+                memcpy(cpu_temp_attr, attr, (size_t)m + 1);
+            }
+            if (chip) closedir(chip);
+        }
+        if (hwmon) closedir(hwmon);
+        if (!cpu_temp_dir[0]) {
+            DIR *thermal = opendir(THERMAL_CLASS_DIR);
+            while (thermal && (e = readdir(thermal))) {
+                long zone = sysfs_index(e->d_name, "thermal_zone", "");
+                if (zone < 0 || (best_zone >= 0 && zone > best_zone)) continue;
+                int n = snprintf(dir, sizeof dir, "%s/%s", THERMAL_CLASS_DIR, e->d_name);
+                if (n <= 0 || (size_t)n >= sizeof dir || base_read_attr(dir, NULL, "type", text, sizeof text) != 0 ||
+                    !strstr(text, "cpu") || read_millidegrees(dir, "temp", &pmdeg) != 0) continue;
+                best_zone = zone;
+                memcpy(cpu_temp_dir, dir, (size_t)n + 1);
+                snprintf(cpu_temp_attr, sizeof cpu_temp_attr, "%s", "temp");
+            }
+            if (thermal) closedir(thermal);
+        }
     }
     long long mdeg;
     if (cpu_temp_dir[0] && read_millidegrees(cpu_temp_dir, cpu_temp_attr, &mdeg) == 0) {
@@ -621,59 +535,6 @@ static void bt_call_done(GObject *source, GAsyncResult *res, gpointer user_data)
 }
 #endif
 
-static void update_bluetooth(double now)
-{
-    /* Whether Bluetooth is set up (rc.conf, bluetoothd installed), and without
-     * BlueZ's signals the adapter's state: looked at every 5 s. */
-    static int enabled;
-    int due = last_bt_poll < 0.0 || now - last_bt_poll >= 5.0;
-    if (due) {
-        last_bt_poll = now;
-        enabled = rc_has("service_bluetooth") && access(BLUETOOTHD, X_OK) == 0;
-    }
-    if (!enabled) {
-#ifdef CONFIG_NETWORKMANAGER
-        bt_wanted = 0;
-        bt_stale = 1;
-        bt_cache_clear();
-#endif
-        cached_bt[0] = fields.bluetooth[0] = fields.bt_device[0] = '\0';
-        return;
-    }
-#ifdef CONFIG_NETWORKMANAGER
-    drain_glib();
-    bt_wanted = 1;
-    bt_stale |= due && bt_failed;
-    if (bt_in_flight || !bt_stale) return;
-    if (!bt_get_bus()) {
-        bt_cache_clear();
-        /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT off"), _("starting"), _("BT: off"));
-        return;
-    }
-    bt_stale = 0;
-    bt_in_flight = 1;
-    g_dbus_connection_call(bt_bus, "org.bluez", "/",
-        "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", NULL,
-        G_VARIANT_TYPE("(a{oa{sa{sv}}})"), G_DBUS_CALL_FLAGS_NONE, 150, NULL,
-        bt_objects_ready, NULL);
-    drain_glib();
-#else
-    if (!due) return;
-    int has_adapter = 0, st = bt_sysfs_state(&has_adapter);
-    if (st == 1) {
-        /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT on"), _("enabled"), _("BT: on")); /* no BlueZ: devices unknown */
-    } else if (st == 0) {
-        /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT off"), has_adapter ? _("unpowered") : _("no adapter"), _("BT: off"));
-    } else {
-        /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT --"), "", _("BT: --"));
-    }
-#endif
-}
-
 int base_bt_powered(void)
 {
 #ifdef CONFIG_NETWORKMANAGER
@@ -801,15 +662,103 @@ static void poll_status(void)
         bat_watch = -2;
 #endif
     /* NetworkManager's cache and BlueZ's signals: read at once, as they change. */
-    update_network();
-    update_bluetooth(now);
+#ifdef CONFIG_NETWORKMANAGER
+    {
+        static NMClient *client;
+        if (!client) client = nm_client_new(NULL, NULL);
+        drain_glib();
+        NMActiveConnection *active = client ? nm_client_get_primary_connection(client) : NULL;
+        if (!active) {
+            snprintf(cached_network, sizeof cached_network, "%s", _("Network: disconnected"));
+            snprintf(fields.network, sizeof fields.network, "%s", _("Network"));
+            snprintf(fields.address, sizeof fields.address, "%s", _("disconnected"));
+        } else {
+            const char *type = nm_active_connection_get_connection_type(active);
+            const char *label = type && !strcmp(type, NM_SETTING_WIRED_SETTING_NAME) ? _("Ethernet") :
+                                type && !strcmp(type, NM_SETTING_WIRELESS_SETTING_NAME) ? _("Wi-Fi") : _("Network");
+            NMIPConfig *config = nm_active_connection_get_ip4_config(active);
+            const GPtrArray *addresses = config ? nm_ip_config_get_addresses(config) : NULL;
+            if (!addresses || !addresses->len) {
+                config = nm_active_connection_get_ip6_config(active);
+                addresses = config ? nm_ip_config_get_addresses(config) : NULL;
+            }
+            const char *address = addresses && addresses->len ?
+                nm_ip_address_get_address(g_ptr_array_index(addresses, 0)) : NULL;
+            const char *id = nm_active_connection_get_id(active);
+            if (address) snprintf(cached_network, sizeof cached_network, "%s: %.48s (%.45s)", label, id, address);
+            else snprintf(cached_network, sizeof cached_network, "%s: %.48s", label, id);
+            snprintf(fields.network, sizeof fields.network, "%s %.48s", label, id);
+            snprintf(fields.address, sizeof fields.address, "%.48s", address ? address : _("no address"));
+        }
+    }
+#else
+    snprintf(cached_network, sizeof cached_network, "%s", _("Network: --"));
+    snprintf(fields.network, sizeof fields.network, "%s", _("Network"));
+    snprintf(fields.address, sizeof fields.address, "%s", "--");
+#endif
+    {
+        static int bt_enabled;
+        int bt_due = last_bt_poll < 0.0 || now - last_bt_poll >= 5.0;
+        if (bt_due) {
+            last_bt_poll = now;
+            bt_enabled = rc_has("service_bluetooth") && access(BLUETOOTHD, X_OK) == 0;
+        }
+        if (!bt_enabled) {
+#ifdef CONFIG_NETWORKMANAGER
+            bt_wanted = 0; bt_stale = 1; bt_cache_clear();
+#endif
+            cached_bt[0] = fields.bluetooth[0] = fields.bt_device[0] = '\0';
+        } else {
+#ifdef CONFIG_NETWORKMANAGER
+            drain_glib();
+            bt_wanted = 1;
+            bt_stale |= bt_due && bt_failed;
+            if (!bt_in_flight && bt_stale) {
+                if (!bt_get_bus()) {
+                    bt_cache_clear();
+                    set_bt(_("BT off"), _("starting"), _("BT: off"));
+                } else {
+                    bt_stale = 0; bt_in_flight = 1;
+                    g_dbus_connection_call(bt_bus, "org.bluez", "/",
+                        "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", NULL,
+                        G_VARIANT_TYPE("(a{oa{sa{sv}}})"), G_DBUS_CALL_FLAGS_NONE, 150, NULL,
+                        bt_objects_ready, NULL);
+                    drain_glib();
+                }
+            }
+#else
+            if (bt_due) {
+                int has_adapter = 0, st = bt_sysfs_state(&has_adapter);
+                if (st == 1) set_bt(_("BT on"), _("enabled"), _("BT: on"));
+                else if (st == 0) set_bt(_("BT off"), has_adapter ? _("unpowered") : _("no adapter"), _("BT: off"));
+                else set_bt(_("BT --"), "", _("BT: --"));
+            }
+#endif
+        }
+    }
     if (last_bat_poll < 0.0 || now - last_bat_poll >= 10.0) {
         last_bat_poll = now;
         update_battery();
     }
     if (want_fields && now - last_poll >= 2.0) {
         last_poll = now;
-        update_memory();
+        FILE *in = fopen("/proc/meminfo", "re");
+        char line[128];
+        long long vals[4] = { -1, -1, -1, -1 }, v;
+        static const char *const fmts[4] = {
+            "MemTotal: %lld", "MemAvailable: %lld", "SwapTotal: %lld", "SwapFree: %lld"
+        };
+        while (in && fgets(line, sizeof line, in))
+            for (int i = 0; i < 4; i++)
+                if (sscanf(line, fmts[i], &v) == 1) { vals[i] = v; break; }
+        if (in) fclose(in);
+        const double gib = 1024.0 * 1024.0;
+        if (vals[0] > 0 && vals[1] >= 0)
+            snprintf(fields.memory, sizeof fields.memory, _("RAM %.1f/%.1fG"), (vals[0] - vals[1]) / gib, vals[0] / gib);
+        else snprintf(fields.memory, sizeof fields.memory, "%s", _("RAM --"));
+        if (vals[2] > 0 && vals[3] >= 0)
+            snprintf(fields.swap, sizeof fields.swap, _("Swap %.1f/%.1fG"), (vals[2] - vals[3]) / gib, vals[2] / gib);
+        else if (vals[2] == 0) snprintf(fields.swap, sizeof fields.swap, "%s", _("Swap none"));
         update_cpu(now);
     }
 }
@@ -1144,9 +1093,13 @@ int base_status_fields(struct status_fields *out)
         strftime(fields.date, sizeof fields.date, "%a %Y-%m-%d", tm);
     }
     *out = fields;
-    /* What changes by events, from the volume to the battery's power: the clock,
-     * memory, CPU and temperature are left to the reader's own clock. */
-    uint64_t sig = base_fnv1a(14695981039346656037ULL, &fields, offsetof(struct status_fields, memory));
+    struct periph_status ps = {0};
+    base_periph_status(NULL, NULL, &ps);
+    base_copy_z(out->periph, sizeof out->periph, ps.active == 1 ? ps.label : "");
+    base_copy_z(out->periph_detail, sizeof out->periph_detail, ps.active == 1 ? ps.detail : "");
+    /* Event-driven fields include peripheral sharing; the clock, memory, CPU
+     * and temperature are left to the reader's own clock. */
+    uint64_t sig = base_fnv1a(14695981039346656037ULL, out, offsetof(struct status_fields, memory));
     if (sig == shown) return 0;
     shown = sig;
     return 1;
@@ -1160,27 +1113,44 @@ static int status_ngfds, status_gctx_held;
 #ifdef CONFIG_PIPEWIRE
 static int status_audio_idx = -1;
 #endif
+static int status_periph_fd = -1, status_periph_idx = -1;
 
 /* The status's event sources in a caller's poll, as bar.c's loop and the
  * direct screens' (screen_bar_poll_prepare) wait: GLib's main context
- * (D-Bus tray/notifications, NetworkManager, BlueZ, power uevents) and PipeWire. */
+ * (D-Bus tray/notifications, NetworkManager, BlueZ, power uevents), PipeWire
+ * and the runtime peripheral sharing status. */
 int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
 {
     int n = 0;
     *timeout_ms = -1;
+    if (status_periph_fd == -1 && max > 0) {
+        char dir[sizeof LOCACHY_PERIPH_STATE];
+        struct stat st;
+        const struct base_watch_spec watch = { dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_ONLYDIR };
+        /* Process 1 creates this directory before starting the session. */
+        status_periph_fd = -2;
+        if (base_path_parent(LOCACHY_PERIPH_STATE, dir, sizeof dir) == 0 && stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            int fd = base_inotify_open(&watch, 1, NULL);
+            if (fd >= 0) status_periph_fd = fd;
+            else fprintf(stderr, "locachy status: cannot watch %s (%s); sharing is checked on regular bar refreshes\n",
+                         dir, strerror(errno));
+        }
+    }
+    int periph_ready = status_periph_fd >= 0 && max > 0;
 #if defined(CONFIG_NETWORKMANAGER) || defined(CONFIG_GIO)
     if (!status_gctx_held) status_gctx_held = g_main_context_acquire(NULL);
     g_main_context_prepare(NULL, &status_gmax);
     status_ngfds = g_main_context_query(NULL, status_gmax, timeout_ms, status_gfds, (int)G_N_ELEMENTS(status_gfds));
-    status_ngfds = base_clamp(status_ngfds, 0, base_clamp(max, 0, (int)G_N_ELEMENTS(status_gfds)));
+    status_ngfds = base_clamp(status_ngfds, 0, base_clamp(max - periph_ready, 0, (int)G_N_ELEMENTS(status_gfds)));
     for (; n < status_ngfds; n++) fds[n] = (struct pollfd){ .fd = status_gfds[n].fd, .events = (short)status_gfds[n].events };
 #endif
 #ifdef CONFIG_PIPEWIRE
     int afd = base_audio_fd();
-    status_audio_idx = afd >= 0 && n < max ? n : -1;
+    status_audio_idx = afd >= 0 && n < max - periph_ready ? n : -1;
     if (status_audio_idx >= 0) fds[n++] = (struct pollfd){ .fd = afd, .events = POLLIN };
 #endif
-    (void)fds, (void)max;
+    status_periph_idx = periph_ready ? n : -1;
+    if (periph_ready) fds[n++] = (struct pollfd){ .fd = status_periph_fd, .events = POLLIN };
     return n;
 }
 
@@ -1203,6 +1173,16 @@ int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int c
         (fds[status_audio_idx].revents & (POLLIN | POLLERR | POLLHUP)) && base_audio_poll_step())
         changed = 1;
 #endif
-    (void)fds, (void)n, (void)polled, (void)check_status;
+    if (polled > 0 && status_periph_idx >= 0 && status_periph_idx < n) {
+        short events = fds[status_periph_idx].revents;
+        if (events & (POLLERR | POLLHUP | POLLNVAL)) {
+            close(status_periph_fd);
+            status_periph_fd = -1;
+            changed = 1;
+        } else if (events & POLLIN) {
+            changed |= base_inotify_name_changed(status_periph_fd, strrchr(LOCACHY_PERIPH_STATE, '/') + 1);
+        }
+    }
+    (void)check_status;
     return changed;
 }

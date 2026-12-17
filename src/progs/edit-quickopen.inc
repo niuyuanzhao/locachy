@@ -27,21 +27,14 @@ static int fuzzy_recursive(const uint32_t *pat, size_t np, size_t pi, const uint
     while (pi < np && si < ns) {
         if (want == (uint32_t)towlower((wint_t)str[si])) {
             if (next >= FUZZY_MAX) return 0;
-            if (first && src) {
-                memcpy(m, src, (size_t)next * sizeof *m);
-                first = 0;
-            }
+            if (first && src) { memcpy(m, src, (size_t)next * sizeof *m); first = 0; }
             int sub[FUZZY_MAX], sub_score = 0;
             if (fuzzy_recursive(pat, np, pi, str, ns, si + 1, &sub_score, m, sub, next, total, count)) {
-                if (!recursive || sub_score > best_score) {
-                    memcpy(best, sub, sizeof best);
-                    best_score = sub_score;
-                }
+                if (!recursive || sub_score > best_score) { memcpy(best, sub, sizeof best); best_score = sub_score; }
                 recursive = 1;
             }
             m[next++] = (int)si;
-            pi++;
-            want = pi < np ? towlower((wint_t)pat[pi]) : 0;
+            want = ++pi < np ? towlower((wint_t)pat[pi]) : 0;
         }
         si++;
     }
@@ -49,50 +42,30 @@ static int fuzzy_recursive(const uint32_t *pat, size_t np, size_t pi, const uint
     if (matched) {
         int non_begin = 10, in_separator = 0, all_consecutive = 1;
         *score = 100 - ((int)ns - next); /* unmatchedLetterPenalty */
-        if (m[0] == 0) {
-            *score += 15 + 25; /* firstLetterBonus + separatorBonus */
-            in_separator = 1;
-        } else {
+        if (m[0] == 0) { *score += 40; in_separator = 1; }
+        else {
             uint32_t before = str[m[0] - 1], cur = str[m[0]];
             if (before == '_' || before == ' ' || (iswlower((wint_t)before) && iswupper((wint_t)cur))) {
-                *score += 15 - 3 + 25;
-                in_separator = 1;
-            } else {
-                non_begin += 4;
-            }
+                *score += 37; in_separator = 1;
+            } else non_begin += 4;
             *score -= m[0];
         }
         for (int i = 1; i < next; i++) {
             int at = m[i], prev = m[i - 1];
             if (at == prev + 1) {
-                if (i == at) {
-                    *score += 20; /* sequentialBonus */
-                } else if (in_separator) {
-                    *score += 20 - 3;
-                } else {
-                    *score += non_begin;
-                    non_begin += 4;
-                }
-            } else {
-                all_consecutive = 0;
-                *score += -(at - prev) - 2;
-                in_separator = 0;
-                non_begin = 10;
-            }
+                if (i == at) *score += 20;
+                else if (in_separator) *score += 17;
+                else { *score += non_begin; non_begin += 4; }
+            } else { all_consecutive = 0; *score += -(at - prev) - 2; in_separator = 0; non_begin = 10; }
             uint32_t before = str[at - 1], cur = str[at];
             if (before == '_' || before == ' ' || (iswlower((wint_t)before) && iswupper((wint_t)cur))) {
-                *score += 25;
-                in_separator = 1;
+                *score += 25; in_separator = 1;
             }
         }
         if (all_consecutive && next >= 4) *score *= 2;
     }
     *total = next;
-    if (recursive && (!matched || best_score > *score)) {
-        memcpy(m, best, sizeof best);
-        *score = best_score;
-        return 1;
-    }
+    if (recursive && (!matched || best_score > *score)) { memcpy(m, best, sizeof best); *score = best_score; return 1; }
     return matched;
 }
 
@@ -115,24 +88,16 @@ static int fuzzy_match(const char *pattern, const char *text, int *score, int *m
     int scratch[FUZZY_MAX], dummy;
     if (!m) m = scratch;
     if (!nm) nm = &dummy;
-    *nm = 0;
-    *score = 0;
+    *nm = 0; *score = 0;
     if (np == 0) return 1;
     if (np == 1) {
-        for (size_t i = 0; i < ns; i++) {
-            if (towlower((wint_t)str[i]) == towlower((wint_t)pat[0])) {
-                *score = 250 - (int)i + (pat[0] == str[i]);
-                m[0] = (int)i;
-                *nm = 1;
-                return 1;
-            }
+        for (size_t i = 0; i < ns; i++) if (towlower((wint_t)str[i]) == towlower((wint_t)pat[0])) {
+            *score = 250 - (int)i + (pat[0] == str[i]); m[0] = (int)i; *nm = 1; return 1;
         }
         return 0;
     }
     size_t pi = 0;
-    for (size_t si = 0; si < ns && pi < np; si++) {
-        pi += towlower((wint_t)str[si]) == towlower((wint_t)pat[pi]); /* the quick test first */
-    }
+    for (size_t si = 0; si < ns && pi < np; si++) pi += towlower((wint_t)str[si]) == towlower((wint_t)pat[pi]);
     if (pi < np) return 0;
     int count = 0;
     return fuzzy_recursive(pat, np, 0, str, ns, 0, score, NULL, m, 0, nm, &count);
@@ -284,16 +249,10 @@ static void qo_geometry(struct qo_box *b)
 {
     int cols = screen_cols(), rows = screen_rows() - 2, cw, ch, top;
     screen_cells(&cw, &ch, &top);
-    cw = cw > 0 ? cw : 10;
-    ch = ch > 0 ? ch : 20;
-    int min_w = 500 / cw, min_h = 250 / ch, w = (int)(cols / 2.4), h = rows / 2;
-    w = w < min_w ? min_w : w;
-    h = h < min_h ? min_h : h;
-    b->w = w > cols ? cols : w;
-    b->h = h > rows ? rows : h;
-    b->x = (cols - b->w) / 2;
-    b->y = 2;
-    b->list = b->h - 1;
+    cw = cw > 0 ? cw : 10; ch = ch > 0 ? ch : 20;
+    b->w = MIN(MAX((int)(cols / 2.4), 500 / cw), cols);
+    b->h = MIN(MAX(rows / 2, 250 / ch), rows);
+    b->x = (cols - b->w) / 2; b->y = 2; b->list = b->h - 1;
 }
 
 static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
@@ -311,7 +270,7 @@ static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
         size_t n;
         uint32_t cp = text_decode(p, strlen(p), &n);
         char one[8];
-        one[text_put(one, cp)] = '\0';
+        one[base_utf8_encode(cp, one)] = '\0';
         while (k < nm && m[k] < c) k++;
         uint32_t fg = k < nm && m[k] == c ? (on ? C_ON_FOCUS(0xFFFFFF) : C_LINK) :
                       on ? C_ON_FOCUS(0x2A2E32) : e->doc ? C_WTEXT : theme_rgb(THEME_DIM, 0xBDC3C7);
@@ -328,9 +287,10 @@ static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
 
 static void quick_open(void)
 {
-    struct field f = { 0 };
     struct qo_box b;
-    char pattern[sizeof f.s] = "";
+    char query[FIELD_SIZE] = "", pattern[FIELD_SIZE] = "";
+    struct ui_edit field;
+    ui_edit_init(&field, &edit_field_spec, query, sizeof query, NULL);
     qo_build();
     qo_filter(pattern);
     int total_views = 0;
@@ -347,7 +307,7 @@ static void quick_open(void)
         const char *slash = strrchr(pattern, '/');
         rows.arg = (void *)(slash ? slash + 1 : pattern);
         screen_fill(b.x, b.y, b.w, b.h, C_WINDOW);
-        draw_field(b.x + 1, b.y, b.w - 2, &f, 1, C_FIELD);
+        ui_edit_draw(&field, (struct ui_rect){ b.x + 1, b.y, b.w - 2, 1 }, C_WTEXT, C_FIELD, C_ON_FOCUS(0x2A2E32), C_FOCUS);
         ui_list_draw(&rows); screen_flush();
         int key = key_poll_timeout(-1, -1), mods = keys_modifiers();
         if (quit_key(key, mods) || key == 27) break;
@@ -366,22 +326,22 @@ static void quick_open(void)
         const char *commit = NULL, *notice = NULL;
         int taken = prompt_ime(&in, &commit, &notice, NULL), changed = commit && *commit;
         if (notice) say_toast(notice);
-        if (changed) ui_edit_replace(&f.edit, commit);
+        if (changed) ui_edit_replace(&field, commit);
         if (!taken) {
             if (key == '\n') { open_idx = rows.selected; break; }
             if (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN) {
                 ui_list_step(&rows, &in);
                 continue;
             }
-            field_key(&f, real_key(key, mods), mods, &changed);
+            field_key(&field, real_key(key, mods), mods, &changed);
         }
         if (changed) {
-            size_t len = strcspn(f.s, ":");
-            if (strlen(pattern) != len || strncmp(pattern, f.s, len)) {
-                snprintf(pattern, sizeof pattern, "%.*s", (int)len, f.s);
+            size_t len = strcspn(query, ":");
+            if (strlen(pattern) != len || strncmp(pattern, query, len)) {
+                snprintf(pattern, sizeof pattern, "%.*s", (int)len, query);
                 qo_filter(pattern);
             }
-            rows.selected = total_views > 1 && qo.nshown > 1 && !f.s[0];
+            rows.selected = total_views > 1 && qo.nshown > 1 && !query[0];
             rows.top = 0;
         }
     }
@@ -395,7 +355,7 @@ static void quick_open(void)
         if (alive) { show_doc(active, d); follow_project(); }
         else if (e->path[0]) d = open_file(e->path);
         struct tab *t = cur_tab();
-        const char *colon = strchr(f.s, ':');
+        const char *colon = strchr(query, ':');
         if (d && t && t->doc == d && colon) {
             char *end;
             long line = strtol(colon + 1, &end, 10), col = 1;

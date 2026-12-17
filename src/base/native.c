@@ -66,7 +66,7 @@ int base_native_validate(const struct base_native_program *p, const char *target
     }
     if (p->target == BASE_NATIVE_PAGE) {
         static const char *const pages[] = {
-            "network", "power", "devices", "date-time", "hardware", "control-center",
+            "network", "power", "devices", "peripherals", "date-time", "hardware", "control-center",
         };
         for (size_t i = 0; i < sizeof pages / sizeof pages[0]; i++)
             if (!strcmp(target, pages[i])) return 1;
@@ -119,6 +119,7 @@ int base_native_for_block(enum panel_block id, const char **program, const char 
     case PANEL_BLOCK_NETWORK: *page = "network"; return 1;
     case PANEL_BLOCK_BATTERY: *page = "power"; return 1;
     case PANEL_BLOCK_TIME: *page = "date-time"; return 1;
+    case PANEL_BLOCK_PERIPH: *page = "peripherals"; return 1;
     case PANEL_BLOCK_MONITOR:
         if (base_native_window_capable("monitor")) *program = "monitor";
         else *page = "hardware";

@@ -380,16 +380,18 @@ class Catalog(Base):
         real_switch = apps.switch
 
         def revoke_then_switch(*args, **kwargs):
+            self.assertEqual((self.apps_dir / "baseline/edge.conf").read_text(), EDGE)
             text = (self.conf / "edge.conf").read_text()
-            (self.conf / "edge.conf").write_text(text.replace('host="1"', 'host="0"'))
+            (self.conf / "edge.conf").write_text(text.replace('host="1"', 'host="0"').replace(
+                'arguments="--ozone-platform=wayland"', 'arguments="--ozone-platform=wayland --incognito"'))
             return real_switch(*args, **kwargs)
         with mock.patch.object(apps, "switch", revoke_then_switch):
             changed = apps.apply(str(self.apps_dir), commit, str(self.conf), str(self.signers),
                                  self.url, "main")
         values = apps.conf_values((self.conf / "edge.conf").read_text())
         self.assertEqual(values["host"], "0")
-        self.assertEqual(values["arguments"], "--ozone-platform=x11")
-        self.assertEqual(changed, [("edge", ["arguments"])])
+        self.assertEqual(values["arguments"], "--ozone-platform=wayland --incognito")
+        self.assertEqual(changed, [])
         print("PASS a grant revoked while the catalog is applied stays revoked")
 
     def test_catalog_updates_keep_host_permission_in_both_directions(self):
@@ -427,9 +429,8 @@ class Catalog(Base):
         self.install()
         self.assertIn('host="1"', (self.conf / "edge.conf").read_text())
         for current_host in ('host="0"\n', 'host="1"\n', ""):
-            text, keys = apps.merged(EDGE + current_host, {"host": "1"}, {})
-            self.assertEqual(text, EDGE + current_host)
-            self.assertEqual(keys, [])
+            current = apps.conf_values(EDGE + current_host)
+            self.assertEqual(apps.merge_changes(current, {"host": "1"}, {}), {})
 
     def test_copy_into_a_new_system(self):
         self.install()
@@ -656,7 +657,7 @@ class Updater(Base):
         self.assertIn("  merge gimp: extras as its new preset has them\n", out.getvalue())
         self.assertIn(f"  app presets from branch main ({self.c1[:7]} -> ", out.getvalue())
         built = []
-        self.patch("run", lambda command, net=False: built.append(command) or True)
+        self.patch("run", lambda command, net=False: built.append(command) or 0)
         pkg.save_plan(rows)
         with self.quiet()[0]:
             self.assertEqual(pkg.cmd_apply([]), 0)
@@ -681,7 +682,7 @@ class Updater(Base):
         self.assertIn(("hosty", "rebuild", pkg.PRESET_REBUILD, "hosty", "hosty git"), rows)
         self.assertEqual(pkg.targets_of(rows), ["apps", "hosty"])
         built = []
-        self.patch("run", lambda command, net=False: built.append(command) or True)
+        self.patch("run", lambda command, net=False: built.append(command) or 0)
         pkg.save_plan(rows)
         with self.quiet()[0]:
             self.assertEqual(pkg.cmd_apply([]), 0)
@@ -765,7 +766,7 @@ class Updater(Base):
         pkg.save_plan(rows)
         applied = []
         real = pkg.apply_target
-        self.patch("apply_target", lambda t, r: real(t, r) if t == "apps" else applied.append(t) or True)
+        self.patch("apply_target", lambda t, r: real(t, r) if t == "apps" else applied.append(t) or 0)
         refreshed = []
         self.patch("plan", lambda **kw: refreshed.append(kw) or [])
         stack, out, err = self.quiet()

@@ -109,8 +109,6 @@ struct wl_overlay_spec {
  * capture/layout cannot retain stale references. Only one run may handle
  * stop signals per process. Returns 0, a ready callback's result, or -1 on error. */
 int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *spec, void *arg);
-/* Whether the current WL_OVERLAY_STOP_SIGNALS run received SIGTERM or SIGINT. */
-int wl_overlay_stop_requested(void);
 
 /* First member of a window kept by an overlay; toplevel remains first. */
 struct wl_overlay_window {

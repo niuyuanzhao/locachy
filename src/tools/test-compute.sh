@@ -364,7 +364,7 @@ def t_podman_store_mount(mod, fixture):
           patch.object(mod, "_is_real_host_root", return_value=True), patch.object(mod, "_operator", return_value=owner),
           patch.object(Path, "read_text", new=read_mountinfo),
           patch.object(mod.storage_mod, "ensure_podman_suid_mount", side_effect=publish_mount) as ensure,
-          patch.object(mod, "_podman", side_effect=migrate), patch.object(mod, "_print_notes") as notes):
+          patch.object(mod, "_podman", side_effect=migrate), patch.object(mod, "_note") as notes):
         check("Podman store status: the graphroot submount overrides its nosuid backing mount",
               mod._podman_pause_pid() == os.getpid() and not mod._podman_store_has_nosuid(base))
         pause_mi.write_text(backing)
@@ -799,6 +799,33 @@ def t_store_paths(ra, op, compute, renv, root_cli):
     r = root_cli("env", "remove", "rlk")
     check("root: store paths: env remove as real root removes a mapped env through the store's directory fds",
           r.returncode == 0 and not os.path.lexists(envs / "rlk"), f"rc={r.returncode} out={r.stdout + r.stderr!r}")
+
+    # Replace a real env's name after the command has acquired its lifecycle lock.
+    made = root_cli("env", "create", "rset", "--image", "rimg", "--net", "none")
+    active, moved = envs / "rset", envs / ".rset-original"
+    original = (active / "env.json").read_bytes() if made.returncode == 0 else b""
+
+    def swap_env(*args, **kwargs):
+        active.rename(moved)
+        active.mkdir()
+        (active / "env.json").write_bytes(original)
+
+    denied = ""
+    if made.returncode == 0:
+        with patch.object(cm, "_check_writable_mounts", side_effect=swap_env):
+            try:
+                cm.env_set("rset", workdir="/other")
+            except (cm.ComputeError, OSError) as exc:
+                denied = str(exc)
+    check("root: env set refuses a replaced directory without publishing to either inode",
+          "changed" in denied and (active / "env.json").read_bytes() == original
+          and (moved / "env.json").read_bytes() == original and not (active / "env.lock").exists(),
+          made.stderr or denied)
+    if moved.exists():
+        shutil.rmtree(active)
+        moved.rename(active)
+    if made.returncode == 0:
+        root_cli("env", "remove", "rset")
 
     # Fetch's staging directory in images/ swapped for a symlink mid-download (the
     # operator renames it away): the download is written and read through its fd.
@@ -1772,6 +1799,10 @@ run_cli(COMPUTE, "env", "remove", "edit-me", check_rc=True)
 r_sp = run_cli(COMPUTE, "env", "create", "space-env", "--image", "mini-ubuntu", "--no-gpu", "--net", "none",
                "--workdir", "/data/my  project")
 r_sp_tsv = run_cli(COMPUTE, "status", "--tsv")
+r_sp_json = run_cli(COMPUTE, "status", "--tsv", "--json")
+check("status: JSON takes precedence when --tsv and --json are both supplied",
+      r_sp_json.returncode == 0 and any(it.get("workdir") == "/data/my  project"
+                                       for it in json.loads(r_sp_json.stdout)["envs"]), r_sp_json.stderr)
 sp_line = next((l for l in r_sp_tsv.stdout.splitlines() if l.startswith("env\tspace-env\t")), "")
 check("status: --tsv preserves consecutive spaces in workdir paths",
       r_sp.returncode == r_sp_tsv.returncode == 0 and len(sp_line.split("\t")) > 9
@@ -3944,11 +3975,6 @@ int main(void)
     assert(nmp >= 2 && mem_p[0][0] == '\0');
     assert(strcmp(mem_p[nmp - 1], "16G") == 0);
     for (int i = 1; i < nmp; i++) assert(atoi(mem_p[i]) <= 16);
-
-    char cpu_p[MAX_DYN_PRESETS][24];
-    int ncp = compute_build_cpu_presets(cpu_p, MAX_DYN_PRESETS);
-    assert(ncp >= 2 && cpu_p[0][0] == '\0');
-    assert(strcmp(cpu_p[ncp - 1], "800000 100000") == 0);
 
     int vm_m[MAX_DYN_PRESETS], vm_c[MAX_DYN_PRESETS];
     int nvmm = compute_build_vm_mem_presets(vm_m, MAX_DYN_PRESETS);

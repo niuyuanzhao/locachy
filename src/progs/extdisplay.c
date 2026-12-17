@@ -92,34 +92,29 @@ static int __attribute__((format(printf, 2, 3))) disconnected(const char *msg_de
     return -1;
 }
 
-static int send_worker(uint32_t op, uint32_t width, const char *text, int n, int droppable, const char *what)
+static int send_worker(uint32_t op, uint32_t width, const char *text, int n, const char *what)
 {
     char cancel_text[64];
-    if (op == EXTDISPLAY_IPC_INPUT) {
-        if (!text) {
+    int motion = op == EXTDISPLAY_IPC_INPUT_MOTION;
+    if (op == EXTDISPLAY_IPC_INPUT || motion) {
+        if (!text && op == EXTDISPLAY_IPC_INPUT) {
             outside_cancelled = 1;
             if (!active) return 0;
             text = cancel_text;
             n = extdisplay_cancel_json(cancel_text, sizeof cancel_text);
         } else if (n < 0 || !(base_session_fd() >= 0 ? base_session_input_allowed() : control_fd() >= 0)) return 0;
     }
-    if (ipc < 0 || n < 0 || n > (int)EXTDISPLAY_IPC_TEXT) {
-        errno = ipc < 0 ? EBADF : EINVAL;
-        return -1;
-    }
+    if (ipc < 0 || n < 0 || n > (int)EXTDISPLAY_IPC_TEXT) { errno = ipc < 0 ? EBADF : EINVAL; return -1; }
     struct extdisplay_ipc m = { .magic = EXTDISPLAY_IPC_MAGIC, .op = op, .width = width, .length = (uint32_t)n };
     if (n) memcpy(m.text, text, (size_t)n);
-    if (droppable) {
-        if (extdisplay_ipc_send(ipc, &m) == 0 || errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-        return -1;
-    }
     /* Only motion and scroll updates may be shed. Losing a transition would
      * leave the sender's input state out of sync until disconnect. */
     const struct iovec iov = { &m, sizeof m };
-    const struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + 250 };
-    const struct base_packet_spec spec = { .max_bytes = sizeof m, .deadline = &d };
+    const struct base_deadline d = { CLOCK_MONOTONIC, motion ? 0 : base_monotonic_ms() + 250 };
+    const struct base_packet_spec spec = { .max_bytes = sizeof m, .deadline = &d, .flags = motion ? BP_NONBLOCK : 0 };
     int rc = base_packet_sendv(ipc, &iov, 1, NULL, 0, &spec);
     if (rc < 0) {
+        if (motion && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
         if (errno == ETIMEDOUT) errno = EAGAIN;
         if (what) disconnected(N_("The decoder channel ended."), "extdisplay: %s send failed (%s)", what, strerror(errno));
     }
@@ -139,8 +134,7 @@ static int caps_reapply(void)
 static void viewport(void)
 {
     screen_pixels(&panel_w, &panel_h);
-    vx = 0;
-    vy = 0;
+    vx = vy = 0;
     vw = panel_w > 0 ? panel_w : 1;
     vh = panel_h > 0 ? panel_h : 1;
     if (frame_w && frame_h) {
@@ -192,13 +186,14 @@ static int draw(enum flip_kind kind)
 static int raw_pointer_input(void)
 {
     struct pointer_raw_event re;
-    char s[256];
+    char s[EXTDISPLAY_IPC_TEXT];
     while (pointer_raw_next(&re)) {
         if (!active || vw < 1 || vh < 1) continue;
         double x = vw <= 1 ? 0 : isnan(re.x) ? re.x : fmin(1, fmax(0, (re.x - vx) / (double)(vw - 1)));
         double y = vh <= 1 ? 0 : isnan(re.y) ? re.y : fmin(1, fmax(0, (re.y - vy) / (double)(vh - 1)));
         outside_cancelled = 0;
         int n = -1;
+        enum extdisplay_ipc_op op = EXTDISPLAY_IPC_INPUT;
         switch (re.kind) {
         case POINTER_RAW_TOUCH_DOWN: case POINTER_RAW_TOUCH_MOVE:
         case POINTER_RAW_TOUCH_UP: case POINTER_RAW_TOUCH_CANCEL: case POINTER_RAW_TOUCH_FRAME: {
@@ -206,102 +201,48 @@ static int raw_pointer_input(void)
             if (add && (re.slot < 0 || re.slot >= (int)EXTDISPLAY_TOUCH_POINTS_MAX)) break;
             enum extdisplay_touch_state st = (enum extdisplay_touch_state)(re.kind - POINTER_RAW_TOUCH_DOWN);
             if (add && extdisplay_touch_frame_add(&touch_frame, re.slot, st, x, y, re.xmm, re.ymm) == 0) break;
-            char batch[EXTDISPLAY_IPC_TEXT];
-            int len = extdisplay_touch_frame_json(batch, sizeof batch, touch_frame.points, touch_frame.count);
-            int droppable = extdisplay_touch_frame_droppable(touch_frame.points, touch_frame.count);
+            n = extdisplay_touch_input_json(s, sizeof s, &op, touch_frame.points, touch_frame.count);
             touch_frame.count = 0;
-            if (send_worker(EXTDISPLAY_IPC_INPUT, 0, batch, len, droppable, NULL) < 0) return -1;
             if (add) (void)extdisplay_touch_frame_add(&touch_frame, re.slot, st, x, y, re.xmm, re.ymm);
             break;
         }
         case POINTER_RAW_TABLET_PROXIMITY:
-            n = extdisplay_tablet_proximity_json(s, sizeof s, re.proximity_in, (enum extdisplay_tablet_tool)re.tool,
+            n = extdisplay_tablet_proximity_json(s, sizeof s, &op, re.proximity_in, (enum extdisplay_tablet_tool)re.tool,
                                                  re.serial ? re.serial : re.tool_id, re.caps, x, y);
             break;
         case POINTER_RAW_TABLET_AXIS:
-            n = extdisplay_tablet_axis_json(s, sizeof s, x, y, re.pressure, re.tilt_x, re.tilt_y,
+            n = extdisplay_tablet_axis_json(s, sizeof s, &op, x, y, re.pressure, re.tilt_x, re.tilt_y,
                                             re.distance, re.rotation, re.buttons);
             break;
         case POINTER_RAW_TABLET_TIP:
-            n = extdisplay_tablet_tip_json(s, sizeof s, re.tip_down, x, y, re.pressure, re.buttons);
+            n = extdisplay_tablet_tip_json(s, sizeof s, &op, re.tip_down, x, y, re.pressure, re.buttons);
             break;
         case POINTER_RAW_TABLET_BUTTON:
-            n = extdisplay_tablet_button_json(s, sizeof s, re.button, re.button_state, x, y, re.buttons);
+            n = extdisplay_tablet_button_json(s, sizeof s, &op, re.button, re.button_state, x, y, re.buttons);
             break;
         case POINTER_RAW_CANCEL:
             touch_frame.count = 0;
-            if (send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, 0, NULL) < 0) return -1;
+            if (send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, NULL) < 0) return -1;
             break;
-        default:
-            break;
+        default: break;
         }
-        if (n >= 0 && send_worker(EXTDISPLAY_IPC_INPUT, 0, s, n, extdisplay_input_droppable(s, (size_t)n), NULL) < 0) return -1;
+        if (n >= 0 && send_worker(op, 0, s, n, NULL) < 0) return -1;
     }
     return 0;
 }
 
 /* Pure pointer motion, coalesced: the latest position and the summed deltas. */
-struct motion {
-    int have, delta;
-    double x, y, dx, dy;
-};
+struct motion { int have, delta; double x, y, dx, dy; };
 
 /* Sends the coalesced motion when there is one (send), and starts anew: 0, or -1. */
 static int motion_flush(struct motion *m)
 {
     char s[256];
-    int n = !m->have ? -1
-            : m->delta ? extdisplay_pointer_delta_json(s, sizeof s, m->x, m->y, m->dx, m->dy)
-                       : extdisplay_pointer_json(s, sizeof s, m->x, m->y);
+    enum extdisplay_ipc_op op;
+    if (!m->have) return 0;
+    int n = extdisplay_pointer_input_json(s, sizeof s, &op, m->x, m->y, m->delta, m->dx, m->dy);
     *m = (struct motion){0};
-    return send_worker(EXTDISPLAY_IPC_INPUT, 0, s, n, 1, NULL);
-}
-
-/* Drain the current pointer_last() (if have_first) plus every remaining queued
- * pointer event in one pass, coalescing consecutive pure motion events so
- * relative dx/dy deltas sum into a single wire packet before any button,
- * scroll, cancel, or raw event. */
-static int pointer_drain_input(int have_first)
-{
-    struct motion m = { 0 };
-    for (;;) {
-        if (!have_first && !pointer_next()) break;
-        have_first = 0;
-        const struct pointer_event *p = pointer_last();
-        if (pointer_raw_pending() && (motion_flush(&m) < 0 || raw_pointer_input() < 0)) return -1;
-        if (!active || p->gesture == GESTURE_RAW) continue;
-        /* Focus loss must clear the peer's held buttons, not commit a click. */
-        if (p->cancelled || vw < 1 || vh < 1) {
-            m = (struct motion){0};
-            if ((p->cancelled || !outside_cancelled) && send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, 0, NULL) < 0)
-                return -1;
-            continue;
-        }
-        double x = vw > 1 ? fmin(1, fmax(0, (p->x - vx) / (double)(vw - 1))) : 0;
-        double y = vh > 1 ? fmin(1, fmax(0, (p->y - vy) / (double)(vh - 1))) : 0;
-        outside_cancelled = 0;
-        if (!p->button && !p->gesture && !p->wheel && !p->hwheel && !p->scroll_dx && !p->scroll_dy) {
-            int is_delta = p->dx != 0 || p->dy != 0;
-            if (m.have && (m.delta != is_delta || fabs(m.dx + p->dx) > 16000 || fabs(m.dy + p->dy) > 16000) &&
-                motion_flush(&m) < 0) return -1;
-            m = (struct motion){ 1, is_delta, x, y, m.dx + p->dx, m.dy + p->dy };
-            continue;
-        }
-        if (motion_flush(&m) < 0) return -1;
-        char s[256];
-        int n, droppable = 0;
-        if (p->button) {
-            n = extdisplay_button_json(s, sizeof s, (uint32_t)p->button, p->pressed, x, y);
-        } else if (p->scroll_dx || p->scroll_dy || (p->gesture == GESTURE_SCROLL && p->scroll_source != SCROLL_TOUCH)) {
-            double kx = frame_w ? (double)frame_w / vw : 1, ky = frame_h ? (double)frame_h / vh : 1;
-            n = extdisplay_scroll_json(s, sizeof s, -p->scroll_dx * kx, -p->scroll_dy * ky, p->scroll_phase, p->scroll_source);
-            droppable = p->scroll_phase == SCROLL_UPDATE;
-        } else {
-            continue;
-        }
-        if (n >= 0 && send_worker(EXTDISPLAY_IPC_INPUT, 0, s, n, droppable, NULL) < 0) return -1;
-    }
-    return motion_flush(&m) < 0 ? -1 : pointer_raw_pending() ? raw_pointer_input() : 0;
+    return n < 0 ? 0 : send_worker(op, 0, s, n, NULL);
 }
 
 /* The live session captures the keyboard exclusively. All raw keys go to
@@ -312,7 +253,7 @@ static int raw_input(void)
     while (base_raw_next(&e)) {
         /* A local binding is not forwarded: exclusive capture never sets LOCAL. */
         if (e.state == 3 || (e.flags & BASE_RAW_LOCAL)) {
-            if ((e.state == 3 || e.state == 1) && send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, 0, NULL) < 0) return -1;
+            if ((e.state == 3 || e.state == 1) && send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, NULL) < 0) return -1;
             continue;
         }
         /* Once stop is set (SIGTERM from the lid path), nothing new is sent; the
@@ -321,25 +262,20 @@ static int raw_input(void)
         /* In the negotiated mode Caps is a semantic lock owned by the peer.
          * Suppress the physical press/release (and any stale local lock bits).
          * A repeat never generates another toggle. */
-        if (e.keysym == 0xffe5 &&
-            (peer_input & EXTDISPLAY_INPUT_CAPS_LOCK)) {
+        if (e.keysym == 0xffe5 && (peer_input & EXTDISPLAY_INPUT_CAPS_LOCK)) {
             if (!(base_session_fd() >= 0 ? base_session_input_allowed() : control_fd() >= 0)) continue;
             if (e.state == 1) {
                 /* Keep local state on Mac's confirmed value until Mac replies. */
                 if (caps_remote_state >= 0) (void)base_session_caps(caps_remote_state);
-                if (send_worker(EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE, 0u, NULL, 0, 0, NULL) < 0) return -1;
+                if (send_worker(EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE, 0u, NULL, 0, NULL) < 0) return -1;
             }
             continue;
         }
-        uint32_t mods = e.modifiers;
-        uint32_t locks = e.locks;
-        if (peer_input & EXTDISPLAY_INPUT_CAPS_LOCK) {
-            mods &= ~EXTDISPLAY_MOD_CAPS;
-            locks &= ~EXTDISPLAY_LOCK_CAPS;
-        }
+        uint32_t mods = e.modifiers, locks = e.locks;
+        if (peer_input & EXTDISPLAY_INPUT_CAPS_LOCK) { mods &= ~EXTDISPLAY_MOD_CAPS; locks &= ~EXTDISPLAY_LOCK_CAPS; }
         char text[256];
         int n = extdisplay_key_json(text, sizeof text, e.device, e.code, e.keysym, mods, locks, (int)e.state);
-        if (n >= 0 && send_worker(EXTDISPLAY_IPC_INPUT, 0, text, n, 0, NULL) < 0) return -1;
+        if (n >= 0 && send_worker(EXTDISPLAY_IPC_INPUT, 0, text, n, NULL) < 0) return -1;
     }
     return 0;
 }
@@ -393,7 +329,7 @@ static int service_flip(enum flip_event event)
         (void)extdisplay_ipc_send(ipc, &ack);
         return 0;
     }
-    int result = send_worker(op, width, NULL, 0, 0, why);
+    int result = send_worker(op, width, NULL, 0, why);
     return why ? result : 0;
 }
 
@@ -402,11 +338,9 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
     struct extdisplay_ipc m;
     int fds[EXTDISPLAY_DMABUF_MAX_PLANES];
     unsigned nfds;
-    if (extdisplay_ipc_recv_fds(ipc, &m, fds, EXTDISPLAY_DMABUF_MAX_PLANES, &nfds) < 0) {
-        if (errno == EAGAIN) return 0;
-        return mode == REVOKE ? -1 :
+    if (extdisplay_ipc_recv_fds(ipc, &m, fds, EXTDISPLAY_DMABUF_MAX_PLANES, &nfds) < 0)
+        return errno == EAGAIN ? 0 : mode == REVOKE ? -1 :
                disconnected(N_("The decoder channel ended."), "extdisplay: ipc recv failed (%s)", strerror(errno));
-    }
     int result = -1;
     struct extdisplay_dmabuf info = {0};
     if (m.op == EXTDISPLAY_IPC_DMABUF && m.length == sizeof info) memcpy(&info, m.text, sizeof info);
@@ -414,16 +348,16 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
     if (m.op == EXTDISPLAY_IPC_CAPS_LOCK_STATE && m.width <= 1 &&
         (caps_offered || (peer_input & EXTDISPLAY_INPUT_CAPS_LOCK))) {
         caps_remote_state = (int)m.width;
-        if (mode == REVOKE || caps_reapply() == 0) result = 0;
-        else result = disconnected(N_("The authoritative Caps Lock state could not be updated."),
-                                   "extdisplay: authoritative Caps Lock update refused");
+        result = mode == REVOKE || caps_reapply() == 0 ? 0 :
+                 disconnected(N_("The authoritative Caps Lock state could not be updated."),
+                              "extdisplay: authoritative Caps Lock update refused");
         goto close_fds;
     }
     if (mode == REVOKE) {
         if (m.op == EXTDISPLAY_IPC_FRAME || m.op == EXTDISPLAY_IPC_DMABUF) {
             /* Discard the frame, but neither retire the scanout nor free an in-flight slot. */
-            struct extdisplay_ipc ack = { .op = EXTDISPLAY_IPC_FRAME_ACK };
-            if (slot >= 0 && slot != flip.scanning && slot != flip.slot) ack.width = (uint32_t)(slot + 1);
+            struct extdisplay_ipc ack = { .op = EXTDISPLAY_IPC_FRAME_ACK,
+                .width = slot >= 0 && slot != flip.scanning && slot != flip.slot ? (uint32_t)(slot + 1) : 0u };
             (void)extdisplay_ipc_send(ipc, &ack);
         }
         result = m.op == EXTDISPLAY_IPC_CANCELLED;
@@ -440,20 +374,15 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
         if (!host[0] || !strcmp(host, "(none)") || !strcmp(host, "localhost"))
             base_read_attr("/etc", NULL, "hostname", host, sizeof host);
         base_read_attr("/sys/class/dmi/id", NULL, "product_name", model, sizeof model);
-        if (!base_dmi_meaningful(model))
-            base_read_attr("/sys/class/dmi/id", NULL, "board_name", model, sizeof model);
+        if (!base_dmi_meaningful(model)) base_read_attr("/sys/class/dmi/id", NULL, "board_name", model, sizeof model);
         if (!base_dmi_meaningful(model)) model[0] = '\0';
         uint32_t vcaps = extdisplay_select_video_caps(m.width, decode_mode);
-        say("extdisplay: decoder ready (mode=%s, hw_caps=0x%x -> offer%s%s%s%s)",
-            decode_mode, (m.width >> 2) & 7u,
-            vcaps & EXTDISPLAY_VCAP_H264 ? " h264" : "",
-            vcaps & EXTDISPLAY_VCAP_HEVC420 ? " hevc420" : "",
-            vcaps & EXTDISPLAY_VCAP_HEVC444 ? " hevc444" : "",
-            vcaps & EXTDISPLAY_VCAP_HEVC ? " hevc" : "");
+        say("extdisplay: decoder ready (mode=%s, hw_caps=0x%x -> offer%s%s%s%s)", decode_mode, (m.width >> 2) & 7u,
+            vcaps & EXTDISPLAY_VCAP_H264 ? " h264" : "", vcaps & EXTDISPLAY_VCAP_HEVC420 ? " hevc420" : "",
+            vcaps & EXTDISPLAY_VCAP_HEVC444 ? " hevc444" : "", vcaps & EXTDISPLAY_VCAP_HEVC ? " hevc" : "");
         if (!vcaps) {
-            int hw_only = strcmp(decode_mode, "hw") == 0;
             say("extdisplay: no video codec to offer (mode=%s)", decode_mode);
-            notice = (struct session_notice){ N_("Unavailable"), hw_only ?
+            notice = (struct session_notice){ N_("Unavailable"), strcmp(decode_mode, "hw") == 0 ?
                       N_("GPU hardware decoding is selected, but VA-API decodes neither H.264 nor HEVC here. "
                          "Choose auto or CPU in Settings, Input & Output.") :
                       N_("The decoder offers no video codec."), 1 };
@@ -464,8 +393,8 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
         uint32_t offer_input = EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET |
                                (caps_offered ? EXTDISPLAY_INPUT_CAPS_LOCK : 0u);
         int n = extdisplay_hello_full(hello, sizeof hello, (uint32_t)(w > 0 ? w : 1), (uint32_t)(h > 0 ? h : 1),
-                          scale >= 0.5 && scale <= 4 ? scale : 1.0, vcaps, host, model, offer_input);
-        if (send_worker(EXTDISPLAY_IPC_HELLO, 0u, hello, n, 0, NULL) < 0) {
+                                      scale >= 0.5 && scale <= 4 ? scale : 1.0, vcaps, host, model, offer_input);
+        if (send_worker(EXTDISPLAY_IPC_HELLO, 0u, hello, n, NULL) < 0) {
             say("extdisplay: hello send failed (%s)", strerror(errno));
             break;
         }
@@ -474,17 +403,13 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
     case EXTDISPLAY_IPC_ACTIVE:
         active = 1;
         peer_input = (uint32_t)m.width & EXTDISPLAY_INPUT_ALL;
-        if (!(peer_input & EXTDISPLAY_INPUT_CAPS_LOCK)) {
-            caps_remote_state = -1;
+        keys_caps_owner((peer_input & EXTDISPLAY_INPUT_CAPS_LOCK) != 0);
+        if (!(peer_input & EXTDISPLAY_INPUT_CAPS_LOCK)) caps_remote_state = -1;
+        else if (caps_reapply() < 0) {
             keys_caps_owner(0);
-        } else {
-            keys_caps_owner(1);
-            if (caps_reapply() < 0) {
-                keys_caps_owner(0);
-                result = disconnected(N_("The authoritative Caps Lock state could not be updated."),
-                                      "extdisplay: authoritative Caps Lock update refused");
-                goto close_fds;
-            }
+            result = disconnected(N_("The authoritative Caps Lock state could not be updated."),
+                                  "extdisplay: authoritative Caps Lock update refused");
+            goto close_fds;
         }
         pointer_raw_direct(((peer_input & EXTDISPLAY_INPUT_TOUCH) ? POINTER_RAW_TOUCH : 0) |
                            ((peer_input & EXTDISPLAY_INPUT_TABLET) ? POINTER_RAW_TABLET : 0));
@@ -518,17 +443,14 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
         frame_w = m.width;
         frame_h = m.height;
         int flipped = draw(FLIP_SHM);
-        if (flipped == 1) { result = 0; goto close_fds; }
-        if (send_worker(EXTDISPLAY_IPC_FRAME_ACK, 0u, NULL, 0, 0, "frame ack") < 0) goto close_fds;
-        result = flipped < 0;
+        result = flipped == 1 ? 0 : send_worker(EXTDISPLAY_IPC_FRAME_ACK, 0u, NULL, 0, "frame ack") < 0 ? -1 : flipped < 0;
         goto close_fds;
     }
     case EXTDISPLAY_IPC_DMABUF: {
         if (m.length != sizeof info) break;
         struct screen_dmabuf_planes planes = {
-            .fourcc = info.fourcc, .num_planes = info.num_planes,
-            .slot = info.slot, .generation = info.generation,
-            .fds = { -1, -1, -1, -1 },
+            .fourcc = info.fourcc, .num_planes = info.num_planes, .slot = info.slot,
+            .generation = info.generation, .fds = { -1, -1, -1, -1 },
         };
         for (uint32_t i = 0; i < info.num_planes && i < SCREEN_DMABUF_MAX_PLANES; i++) {
             planes.fds[i] = info.object_index[i] < nfds ? fds[info.object_index[i]] : -1;
@@ -538,14 +460,11 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
         }
         (void)service_flip(DMA_FRAME);
         errno = 0;
-        int ok = screen_present_dmabuf_planes(&planes, m.width, m.height);
-        int err = errno;
+        int ok = screen_present_dmabuf_planes(&planes, m.width, m.height), err = errno;
         if (ok < 0) {
             if (err == ENOENT && slot >= 0 && info.num_planes == 0) {
-                /* Frontend DRM FB cache was cleared (e.g. lease/VT restore): ask
-                 * the worker to re-export PRIME fds without disabling dmabuf. */
                 flip = (struct pending_flip){ .slot = -1, .scanning = -1 };
-                result = send_worker(EXTDISPLAY_IPC_REFRESH, 0u, NULL, 0, 0, "refresh");
+                result = send_worker(EXTDISPLAY_IPC_REFRESH, 0u, NULL, 0, "refresh");
                 goto close_fds;
             }
             if (err != EAGAIN && err != EBUSY && err != EACCES && err != EPERM) {
@@ -553,28 +472,23 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
                     strerror(err), info.fourcc, info.num_planes, (unsigned long long)info.modifiers[0]);
                 dmabuf_active = 0;
                 flip.scanning = flip.slot = -1;
-                (void)send_worker(EXTDISPLAY_IPC_DMABUF_OFF, 0u, NULL, 0, 0, NULL);
+                (void)send_worker(EXTDISPLAY_IPC_DMABUF_OFF, 0u, NULL, 0, NULL);
             }
-            uint32_t released = slot >= 0 && slot != flip.scanning ? (uint32_t)(slot + 1) : 0u;
-            result = send_worker(EXTDISPLAY_IPC_FRAME_ACK, released, NULL, 0, 0, "frame ack");
+            result = send_worker(EXTDISPLAY_IPC_FRAME_ACK,
+                                 slot >= 0 && slot != flip.scanning ? (uint32_t)(slot + 1) : 0u, NULL, 0, "frame ack");
             goto close_fds;
         }
         dmabuf_active = 1;
         frame_w = m.width;
         frame_h = m.height;
         viewport();
-        if (frame) munmap(frame, frame_bytes);
-        frame = NULL;
-        if (ok == 1) {
-            flip = (struct pending_flip){ FLIP_DMABUF, slot, flip.scanning, uptime() };
-            result = 0;
-            goto close_fds;
+        if (frame) { munmap(frame, frame_bytes); frame = NULL; }
+        if (ok == 1) { flip = (struct pending_flip){ FLIP_DMABUF, slot, flip.scanning, uptime() }; result = 0; }
+        else {
+            uint32_t retired = flip.scanning >= 0 && flip.scanning != slot ? (uint32_t)(flip.scanning + 1) : 0;
+            flip = (struct pending_flip){ FLIP_NONE, -1, slot, 0 };
+            result = send_worker(EXTDISPLAY_IPC_FRAME_ACK, retired, NULL, 0, "frame ack");
         }
-        flip.kind = FLIP_NONE;
-        uint32_t retired = flip.scanning >= 0 && flip.scanning != slot ? (uint32_t)(flip.scanning + 1) : 0;
-        flip.scanning = slot;
-        flip.slot = -1;
-        result = send_worker(EXTDISPLAY_IPC_FRAME_ACK, retired, NULL, 0, 0, "frame ack");
         goto close_fds;
     }
     case EXTDISPLAY_IPC_UNAVAILABLE:
@@ -620,22 +534,14 @@ static void session_run(int transport)
                            (extdisplay_card_cfg[0] && strcmp(extdisplay_card_cfg, "auto") != 0) ? extdisplay_card_cfg :
                            (display_card_cfg[0] && strcmp(display_card_cfg, "auto") != 0) ? display_card_cfg : "auto";
     int hw_only = strcmp(decode_mode, "hw") == 0;
-    /* Automatic decoding uses the GPU with one output only, where its dma-bufs
-     * can be scanned out; "hw" decodes on the GPU whatever the outputs (the
-     * pictures are then copied to the screen). */
-    if (strcmp(decode_mode, "sw") != 0 && screen_output_count() != 1 && !hw_only) {
-        say("extdisplay: %d outputs: software decode (automatic GPU decoding needs one output)",
-            screen_output_count());
-    } else if (strcmp(decode_mode, "sw") != 0 &&
-               screen_render_node_for(card_sel, render_path, sizeof render_path) == 0) {
-        render_fd = open(render_path, O_RDWR | O_CLOEXEC);
-        if (render_fd < 0) {
+    /* Automatic decoding uses the GPU with one output only; "hw" always uses GPU. */
+    if (strcmp(decode_mode, "sw") != 0 && screen_output_count() != 1 && !hw_only)
+        say("extdisplay: %d outputs: software decode (automatic GPU decoding needs one output)", screen_output_count());
+    else if (strcmp(decode_mode, "sw") != 0 && screen_render_node_for(card_sel, render_path, sizeof render_path) == 0) {
+        if ((render_fd = open(render_path, O_RDWR | O_CLOEXEC)) < 0)
             say("extdisplay: cannot open render node %s (%s)%s", render_path, strerror(errno),
                 hw_only ? "" : "; falling back to software decode");
-        }
-    } else if (hw_only) {
-        say("extdisplay: no render node for card %s", card_sel);
-    }
+    } else if (hw_only) say("extdisplay: no render node for card %s", card_sel);
     const char *unavailable = !base_socket_is(transport, AF_UNIX, SOCK_STREAM)
         ? N_("The transport is not a local stream from the broker.") : NULL;
     notice = (struct session_notice){0};
@@ -660,8 +566,6 @@ static void session_run(int transport)
         return;
     }
     screen_cursor(CURSOR_NONE);
-    /* Remote mode needs input allowed: a managed session that starts locked or
-     * frozen stays in shared mode until its owner releases it (release_remote). */
     base_raw_enable(owner < 0 || base_session_input_allowed() ? BASE_RAW_EXCLUSIVE : BASE_RAW_SHARED);
     (void)base_session_hold(1);
     draw(FLIP_REPAINT);
@@ -671,8 +575,7 @@ static void session_run(int transport)
         int drm_fd = flip.kind ? screen_flip_fd() : -1;
         if (drm_fd < 0 && service_flip(FLIP_POLL) < 0) break;
         struct pollfd p[4] = { { ipc, POLLIN, 0 }, { owner, POLLIN, 0 }, { setup.fd, POLLIN, 0 }, { drm_fd, POLLIN, 0 } };
-        int key = key_poll_many(p, drm_fd >= 0 ? 4 : 3, 100);
-        int redraw = 0;
+        int key = key_poll_many(p, drm_fd >= 0 ? 4 : 3, 100), redraw = 0;
         /* Poll even when queued input made key_poll_many return early. */
         if (drm_fd >= 0 && ((p[3].revents & POLLIN) || key != 0 || uptime() - flip.sent_at >= 0.5) &&
             service_flip(FLIP_POLL) < 0) break;
@@ -688,7 +591,7 @@ static void session_run(int transport)
             int policy = base_session_service();
             if (policy < 0) {
                 owner = -1;
-                if (active) send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, 0, NULL);
+                if (active) send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, NULL);
                 disconnected(N_("The session owner has gone."), "extdisplay: session owner ended");
                 break;
             }
@@ -699,11 +602,8 @@ static void session_run(int transport)
                 /* Flush held keys and leave exclusive capture until input is allowed again. */
                 base_raw_enable(BASE_RAW_SHARED);
                 while (pointer_next()) { }
-                {
-                    struct pointer_raw_event discard;
-                    while (pointer_raw_next(&discard)) { }
-                    touch_frame.count = 0;
-                }
+                for (struct pointer_raw_event discard; pointer_raw_next(&discard);) { }
+                touch_frame.count = 0;
                 (void)service_flip(REVOKING);
                 if (worker > 0 && ipc >= 0) {
                     struct extdisplay_ipc m = { .op = EXTDISPLAY_IPC_CANCEL };
@@ -746,7 +646,7 @@ static void session_run(int transport)
                         break;
                     }
                     if (dmabuf_active && flip.kind != FLIP_DMABUF && ipc >= 0)
-                        (void)send_worker(EXTDISPLAY_IPC_REFRESH, (uint32_t)(flip.scanning + 1), NULL, 0, 0, NULL);
+                        (void)send_worker(EXTDISPLAY_IPC_REFRESH, (uint32_t)(flip.scanning + 1), NULL, 0, NULL);
                 } else if (worker < 0) break;
                 redraw |= !dmabuf_active;
             }
@@ -756,16 +656,54 @@ static void session_run(int transport)
             if (r < 0) break;
             redraw |= r > 0;
         }
-        if (raw_input() < 0 || pointer_drain_input(key == K_POINTER) < 0 ||
-            (key == K_SHOWN && (send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, 0, NULL) < 0 || caps_reapply() < 0))) {
+        /* Drain pointer_last() (if K_POINTER) plus queued pointer events,
+         * coalescing consecutive pure motion events into one wire packet. */
+        int input_err = raw_input() < 0;
+        if (!input_err) {
+            struct motion m = { 0 };
+            for (int have_first = key == K_POINTER; !input_err;) {
+                if (!have_first && !pointer_next()) break;
+                have_first = 0;
+                const struct pointer_event *pe = pointer_last();
+                if (pointer_raw_pending() && (motion_flush(&m) < 0 || raw_pointer_input() < 0)) { input_err = 1; break; }
+                if (!active || pe->gesture == GESTURE_RAW) continue;
+                /* Focus loss must clear the peer's held buttons, not commit a click. */
+                if (pe->cancelled || vw < 1 || vh < 1) {
+                    m = (struct motion){0};
+                    if ((pe->cancelled || !outside_cancelled) && send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, NULL) < 0)
+                        input_err = 1;
+                    continue;
+                }
+                double x = vw > 1 ? fmin(1, fmax(0, (pe->x - vx) / (double)(vw - 1))) : 0;
+                double y = vh > 1 ? fmin(1, fmax(0, (pe->y - vy) / (double)(vh - 1))) : 0;
+                outside_cancelled = 0;
+                if (!pe->button && !pe->gesture && !pe->wheel && !pe->hwheel && !pe->scroll_dx && !pe->scroll_dy) {
+                    int is_delta = pe->dx != 0 || pe->dy != 0;
+                    if (m.have && (m.delta != is_delta || fabs(m.dx + pe->dx) > 16000 || fabs(m.dy + pe->dy) > 16000) &&
+                        motion_flush(&m) < 0) { input_err = 1; break; }
+                    m = (struct motion){ 1, is_delta, x, y, m.dx + pe->dx, m.dy + pe->dy };
+                    continue;
+                }
+                if (motion_flush(&m) < 0) { input_err = 1; break; }
+                char s[256];
+                int n;
+                enum extdisplay_ipc_op op = EXTDISPLAY_IPC_INPUT;
+                if (pe->button) n = extdisplay_button_json(s, sizeof s, (uint32_t)pe->button, pe->pressed, x, y);
+                else if (pe->scroll_dx || pe->scroll_dy || (pe->gesture == GESTURE_SCROLL && pe->scroll_source != SCROLL_TOUCH)) {
+                    double kx = frame_w ? (double)frame_w / vw : 1, ky = frame_h ? (double)frame_h / vh : 1;
+                    n = extdisplay_scroll_json(s, sizeof s, &op, -pe->scroll_dx * kx, -pe->scroll_dy * ky,
+                                               pe->scroll_phase, pe->scroll_source);
+                } else continue;
+                if (n >= 0 && send_worker(op, 0, s, n, NULL) < 0) input_err = 1;
+            }
+            if (!input_err && (motion_flush(&m) < 0 || (pointer_raw_pending() && raw_pointer_input() < 0))) input_err = 1;
+        }
+        if (input_err || (key == K_SHOWN && (send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, NULL) < 0 || caps_reapply() < 0))) {
             disconnected(N_("Remote input could not be delivered."), "extdisplay: input delivery failed (%s)",
                          strerror(errno));
             break;
         }
-        if (key == K_SHOWN) {
-            (void)service_flip(FLIP_SHOWN);
-            redraw = 1;
-        }
+        if (key == K_SHOWN) { (void)service_flip(FLIP_SHOWN); redraw = 1; }
         if (redraw) draw(FLIP_REPAINT);
         if (worker > 0 && !active && uptime() - started > HANDSHAKE_S) {
             say("extdisplay: sender handshake timed out");
@@ -773,7 +711,7 @@ static void session_run(int transport)
             break;
         }
     }
-    if (active) send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, 0, NULL);
+    if (active) send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, NULL);
     active = caps_offered = dmabuf_active = 0;
     caps_remote_state = -1;
     peer_input = frame_w = frame_h = 0;
@@ -785,45 +723,13 @@ static void session_run(int transport)
     base_raw_enable(BASE_RAW_SHARED);
     (void)base_session_hold(0);
     if (inhibited) base_sleep_inhibit(0);
-    if (ipc >= 0) {
-        struct extdisplay_ipc end = { .op = EXTDISPLAY_IPC_STOP };
-        extdisplay_ipc_send(ipc, &end);
-    }
+    if (ipc >= 0) { struct extdisplay_ipc end = { .op = EXTDISPLAY_IPC_STOP }; extdisplay_ipc_send(ipc, &end); }
     if (worker > 0) (void)base_child_wait(worker, 200, 0, NULL);
     if (ipc >= 0) close(ipc);
     ipc = -1;
     if (frame) munmap(frame, frame_bytes);
     frame = NULL;
     if (setup.state == EXTDISPLAY_SETUP_PAIRED && !stop && !leaving) extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_CANCEL, -1);
-}
-
-static const char *setup_state_text(void)
-{
-    static const char *const labels[] = {
-        [EXTDISPLAY_SETUP_IDLE]       = N_("Idle"),
-        [EXTDISPLAY_SETUP_SCANNING]   = N_("Scanning"),
-        [EXTDISPLAY_SETUP_WAITING]    = N_("Waiting for the Mac to connect"),
-        [EXTDISPLAY_SETUP_PAIRED]     = N_("Connected"),
-        [EXTDISPLAY_SETUP_CANCELLING] = N_("Cancelling"),
-        [EXTDISPLAY_SETUP_RELEASING]  = N_("Releasing"),
-        [EXTDISPLAY_SETUP_RELEASED]   = N_("Released"),
-        [EXTDISPLAY_SETUP_BROKEN]     = N_("The pairing helper stopped"),
-    };
-    static const struct base_label progress_labels[] = {
-        { "carrier", N_("Waiting for the cable link") },
-        { "address", N_("Preparing the link-local address") },
-        { "discovery", N_("Making the receiver discoverable") },
-    };
-    if (setup.state == EXTDISPLAY_SETUP_LIST) {
-        if (auto_state.retry_at) return N_("Retrying cable setup");
-        if (setup.scan_error) return N_("Thunderbolt/USB4 scan failed");
-        return setup.count ? N_("Ready to connect") : N_("Waiting for a Thunderbolt/USB4 network");
-    }
-    if (setup.state == EXTDISPLAY_SETUP_PAIRING)
-        return base_label_lookup(progress_labels, sizeof progress_labels / sizeof progress_labels[0],
-                                 setup.progress, N_("Preparing the connection"));
-    return (unsigned)setup.state < sizeof labels / sizeof labels[0] && labels[setup.state]
-           ? labels[setup.state] : N_("Unknown");
 }
 
 static void setup_draw(void)
@@ -856,7 +762,33 @@ static void setup_draw(void)
     }
     int top = rows - 8;
     screen_fill(0, top, cols, 3, PANEL);
-    const char *status = _(setup_state_text());
+    static const char *const labels[] = {
+        [EXTDISPLAY_SETUP_IDLE]       = N_("Idle"),
+        [EXTDISPLAY_SETUP_SCANNING]   = N_("Scanning"),
+        [EXTDISPLAY_SETUP_WAITING]    = N_("Waiting for the Mac to connect"),
+        [EXTDISPLAY_SETUP_PAIRED]     = N_("Connected"),
+        [EXTDISPLAY_SETUP_CANCELLING] = N_("Cancelling"),
+        [EXTDISPLAY_SETUP_RELEASING]  = N_("Releasing"),
+        [EXTDISPLAY_SETUP_RELEASED]   = N_("Released"),
+        [EXTDISPLAY_SETUP_BROKEN]     = N_("The pairing helper stopped"),
+    };
+    static const struct base_label progress_labels[] = {
+        { "carrier", N_("Waiting for the cable link") },
+        { "address", N_("Preparing the link-local address") },
+        { "discovery", N_("Making the receiver discoverable") },
+    };
+    const char *status;
+    if (setup.state == EXTDISPLAY_SETUP_LIST)
+        status = auto_state.retry_at ? N_("Retrying cable setup") :
+                 setup.scan_error ? N_("Thunderbolt/USB4 scan failed") :
+                 setup.count ? N_("Ready to connect") : N_("Waiting for a Thunderbolt/USB4 network");
+    else if (setup.state == EXTDISPLAY_SETUP_PAIRING)
+        status = base_label_lookup(progress_labels, sizeof progress_labels / sizeof progress_labels[0],
+                                   setup.progress, N_("Preparing the connection"));
+    else
+        status = (unsigned)setup.state < sizeof labels / sizeof labels[0] && labels[setup.state]
+                 ? labels[setup.state] : N_("Unknown");
+    status = _(status);
     if (setup.state == EXTDISPLAY_SETUP_PAIRING) screen_text(1, top, status, FG, PANEL);
     if (setup.state == EXTDISPLAY_SETUP_WAITING) {
         screen_text(1, top, _("Waiting for the Mac service to connect automatically..."), ACCENT_TEXT, PANEL);
@@ -884,15 +816,10 @@ static void setup_draw(void)
 }
 
 static const struct ui_help_line setup_keys[] = {
-    { "Up, Down", N_("Choose the cable interface") },
-    { "Enter", N_("Connect the selected link") },
-    { "Esc", N_("Cancel waiting") },
-    { "F2", N_("Show interface and address details") },
-    { "F5", N_("Rescan cable interfaces") },
-    { "F1", N_("Help") },
-    { "Super+Esc", N_("Home") },
-    { "Ctrl+Q", N_("Quit") },
-    { NULL, NULL },
+    { "Up, Down", N_("Choose the cable interface") }, { "Enter", N_("Connect the selected link") },
+    { "Esc", N_("Cancel waiting") }, { "F2", N_("Show interface and address details") },
+    { "F5", N_("Rescan cable interfaces") }, { "F1", N_("Help") },
+    { "Super+Esc", N_("Home") }, { "Ctrl+Q", N_("Quit") }, { NULL, NULL },
 };
 
 int main(int argc, char **argv)

@@ -145,7 +145,7 @@ int key_get(void) { return key_poll_timeout(-1, -1); }
 
 int key_poll_many(struct pollfd *extra, size_t count, int timeout)
 {
-    for (size_t i = 0; i < count; i++) extra[i].revents = 0;
+    if (poll(extra, (nfds_t)count, 0) < 0) abort();
     return key_poll_timeout(-1, timeout);
 }
 
@@ -503,7 +503,20 @@ static void fake_disconnect(struct audio_state *st)
 }
 
 static int fake_poll_fd(const struct audio_state *st) { return st->connected ? fake_pfd[0] : -1; }
-static int fake_iterate(struct audio_state *st) { (void)st; fake_iterate_calls++; return 0; }
+static int fake_iterate(struct audio_state *st)
+{
+    fake_iterate_calls++;
+    struct pollfd p = { .fd = fake_pfd[0], .events = POLLIN };
+    if (poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) {
+        char event;
+        if (read(fake_pfd[0], &event, 1) == 1 && event == 's') {
+            struct audio_node node = st->nodes[0];
+            st->nodes[0] = st->nodes[1]; st->nodes[1] = node;
+            st->dirty = 1;
+        }
+    }
+    return 0;
+}
 
 static int fake_set_prop(struct audio_state *st, uint32_t node_id, int is_mute, int val)
 {
@@ -585,20 +598,18 @@ static void reset_ui_state(void)
     audio_init(&au);
     au.ops = saved_ops;
     cur_tab = TAB_OUTPUTS;
-    memset(tab_sel, 0, sizeof tab_sel);
-    memset(tab_top, 0, sizeof tab_top);
-    memset(tab_sel_id, 0, sizeof tab_sel_id);
+    memset(tab_list, 0, sizeof tab_list);
     mon_is_mic_test = mic_test_active = 0;
     mon_node_id = mic_test_id = 0;
     mic_test_until_ms = last_tick_ms = 0;
-    drag_row = -1;
+    drag_id = 0;
     notice = (struct ui_notice){0};
     pw_pfd = (struct pollfd){0};
     mixer_app = (struct ui_app){
         .bar_title = _("mixer"), .tab_count = NTABS, .tab_label = tab_label_cb,
         .header_rows = 2, .draw_header = draw_header_cb, .draw_row = draw_row_cb,
         .wheel_moves_sel = 1, .focus = UI_FOCUS_LIST, .timeout_ms = -1,
-        .on_tick = mixer_on_tick, .on_input = mixer_on_input,
+        .on_wake = mixer_on_wake, .on_tick = mixer_on_tick, .on_input = mixer_on_input,
         .on_event = mixer_on_event, .on_quit = mixer_quit, .on_sync = sync_app,
         .help = { _("Mixer keys"), mixer_keys }, .notice_buf = &notice,
     };
@@ -638,7 +649,7 @@ static void test_part2_hermetic_ui(void)
     /* 3. Cursor != default; Enter moves default sink */
     CHECK(ui_app_step(&mixer_app, K_DOWN, 0) == UI_APP_REDRAW);
     ui_app_draw(&mixer_app);
-    CHECK(tab_sel[TAB_OUTPUTS] == 1);
+    CHECK(tab_list[TAB_OUTPUTS].id == 102);
     CHECK(shown_row_contains(r0, "[DEFAULT]") && !shown_row_contains(r1, "[DEFAULT]"));
     CHECK(shown_row_contains(r1, "\xe2\x96\xb8") && !shown_row_contains(r0, "\xe2\x96\xb8"));
 
@@ -698,12 +709,17 @@ static void test_part2_hermetic_ui(void)
     mouse = (struct pointer_event){ .col = bar_c0, .row = r1, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
     CHECK(ui_app_step(&mixer_app, K_POINTER, 0) == UI_APP_REDRAW);
     ui_app_draw(&mixer_app);
-    CHECK(drag_row == 1 && audio_node_volume_pct(&au, audio_find_node(&au, 102)) == 0);
+    CHECK(drag_id == 102 && audio_node_volume_pct(&au, audio_find_node(&au, 102)) == 0);
 
     mouse = (struct pointer_event){ .col = bar_c1, .row = r1, .button = 0, .pressed = 0, .buttons = 1 };
     CHECK(ui_app_step(&mixer_app, K_POINTER, 0) == UI_APP_REDRAW);
     ui_app_draw(&mixer_app);
-    CHECK(drag_row == 1 && audio_node_volume_pct(&au, audio_find_node(&au, 102)) == 150);
+    CHECK(drag_id == 102 && audio_node_volume_pct(&au, audio_find_node(&au, 102)) == 150);
+
+    CHECK(write(fake_pfd[1], "s", 1) == 1);
+    CHECK(poll(&pw_pfd, 1, 0) == 1);
+    CHECK(mixer_on_wake(&mixer_app, UI_WAKE_FD, &pw_pfd, 1, NULL) == UI_APP_REDRAW);
+    CHECK(tab_list[TAB_OUTPUTS].row == 0 && drag_id == 102);
 
     int bar_mid = (bar_c0 + bar_c1) / 2;
     mouse = (struct pointer_event){ .col = bar_mid, .row = r1, .button = 0, .pressed = 0, .buttons = 1 };
@@ -714,11 +730,15 @@ static void test_part2_hermetic_ui(void)
 
     mouse = (struct pointer_event){ .col = bar_mid, .row = r1, .button = BTN_LEFT, .pressed = 0, .buttons = 0 };
     CHECK(ui_app_step(&mixer_app, K_POINTER, 0) == UI_APP_REDRAW);
-    CHECK(drag_row == -1);
+    CHECK(drag_id == 0);
 
     mouse = (struct pointer_event){ .col = bar_c0, .row = r1, .button = 0, .pressed = 0, .buttons = 0 };
     (void)ui_app_step(&mixer_app, K_POINTER, 0);
     CHECK(audio_node_volume_pct(&au, audio_find_node(&au, 102)) == mid_pct);
+    /* Restore the fixture's graph order for the remaining checks. */
+    CHECK(write(fake_pfd[1], "s", 1) == 1);
+    CHECK(poll(&pw_pfd, 1, 0) == 1);
+    CHECK(mixer_on_wake(&mixer_app, UI_WAKE_FD, &pw_pfd, 1, NULL) == UI_APP_REDRAW);
     puts("PASS mixer: keyboard volume/mute steps and pointer bar drag/mute click");
 
     /* 6. L->R speaker test on Outputs (unmuted, stage advance, Esc stops, muted warning) */
@@ -751,7 +771,7 @@ static void test_part2_hermetic_ui(void)
     puts("PASS mixer: L->R speaker test stages, muted warning, and Esc cancel without quit");
 
     /* 7. Inputs tab, default input, and live mic check */
-    CHECK(ui_app_step(&mixer_app, '2', 0) == UI_APP_REDRAW);
+    CHECK(ui_app_step(&mixer_app, '\t', 0) == UI_APP_REDRAW);
     ui_app_draw(&mixer_app);
     CHECK(cur_tab == TAB_INPUTS);
     CHECK(shown_row_contains(r0, "[DEFAULT]") && shown_row_contains(r0, "Built-in Mic"));
@@ -845,6 +865,15 @@ static void test_part2_hermetic_ui(void)
     CHECK(last_def_kind == AUDIO_NODE_SINK && strcmp(last_def_name, "usb-headphones") == 0);
     CHECK(last_prop_node == 102 && last_prop_val == 55);
     puts("PASS mixer: key contract (q/Esc stay, Ctrl+Q quits and cleans up) and full mixer_main run");
+
+    reset_fake_counters();
+    reset_ui_state();
+    CHECK(write(fake_pfd[1], "s", 1) == 1);
+    script = (const int[]){ K_DOWN, K_RIGHT, CTRL_Q, 0 };
+    step = 0;
+    CHECK(mixer_main(1, mixer_argv) == 0 && step == 3);
+    CHECK(fake_iterate_calls == 1 && last_prop_node == 101 && last_prop_val == 80);
+    puts("PASS mixer: ready graph is consumed once before a key from the same poll");
 
     /* 11. Disconnected state and 'r' reconnect */
     reset_fake_counters();

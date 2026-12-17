@@ -124,9 +124,9 @@ def _snapshot(target: str) -> tuple[Optional[bytes], Optional[os.stat_result]]:
 
 def _same(a: os.stat_result, b: os.stat_result) -> bool:
     return (a.st_dev, a.st_ino, a.st_mode, a.st_uid, a.st_gid, a.st_size,
-            a.st_mtime_ns, a.st_ctime_ns) == (b.st_dev, b.st_ino, b.st_mode,
-                                               b.st_uid, b.st_gid, b.st_size,
-                                               b.st_mtime_ns, b.st_ctime_ns)
+            a.st_mtime_ns, a.st_ctime_ns, a.st_nlink) == (b.st_dev, b.st_ino, b.st_mode,
+                                                         b.st_uid, b.st_gid, b.st_size,
+                                                         b.st_mtime_ns, b.st_ctime_ns, b.st_nlink)
 
 
 def transaction(path: Union[str, os.PathLike[str]],
@@ -209,13 +209,17 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
     (FileExistsError)."""
     if not name or name in (".", "..") or "/" in name:
         raise ValueError(_("not a file name: {name!r}").format(name=name))
-    try:
-        before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        before = None
-    if _expected is not ANY and not (before is _expected or (
-            isinstance(_expected, os.stat_result) and before is not None and _same(before, _expected))):
-        raise ConflictError(name)
+    def current():
+        try:
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if _expected is not ANY and info is not _expected and not (
+                isinstance(_expected, os.stat_result) and info is not None and _same(info, _expected)):
+            raise ConflictError(name)
+        return info
+
+    before = current()
     if before is not None and not stat.S_ISREG(before.st_mode):
         raise OSError(errno.EINVAL, "configuration target is not a regular file", name)
     if exclusive and before is not None:
@@ -231,12 +235,8 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
     else:
         raise FileExistsError(errno.EEXIST, "no free temporary name", name)
     try:
-        view = memoryview(bytes(data))
-        while view:
-            n = os.write(fd, view)
-            if n <= 0:
-                raise OSError(errno.EIO, "incomplete write", name)
-            view = view[n:]
+        from locachy_sys import sync_directory, write_all
+        write_all(fd, bytes(data), err_msg="incomplete write", filename=name)
         if owner is not None and (_expected is not ANY or os.geteuid() == 0):
             os.fchown(fd, *owner)
         os.fchmod(fd, mode)
@@ -250,17 +250,10 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
             os.unlink(temporary, dir_fd=dir_fd)
         else:
             if _expected is not ANY:
-                try:
-                    now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    now = None
-                if not (now is _expected or (
-                        isinstance(_expected, os.stat_result) and now is not None and _same(now, _expected))):
-                    raise ConflictError(name)
+                current()
             os.replace(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         temporary = ""
         if dir_fsync:
-            from locachy_sys import sync_directory
             sync_directory(dir_fd, ignore_errno=dir_sync_ignore)
     except BaseException:
         if fd >= 0:
@@ -654,24 +647,27 @@ def _open_record_at(dirfd, name, policy):
 DEFAULT_RECORD_POLICY = RecordPolicy(1 << 20)
 
 
-def read_json_at(dirfd, name, *, policy: RecordPolicy, object_pairs_hook=None):
-    """Read a bounded regular record; missing, unsafe and malformed raise."""
-    with _open_record_at(dirfd, name, policy) as (fd, _info):
-        with open(fd, "rb", closefd=False) as stream:
-            data = stream.read(policy.max_bytes + 1)
-    if len(data) > policy.max_bytes:
-        raise ValueError(_("record exceeds {limit} bytes: {name}").format(limit=policy.max_bytes, name=name))
-    return json.loads(data.decode("utf-8", errors="strict"), object_pairs_hook=object_pairs_hook)
-
-
 def read_json_record(path, *, policy=DEFAULT_RECORD_POLICY, err_cls=None,
-                     default=RAISE_IF_MISSING, dir_fd=None, object_pairs_hook=None):
-    """Read a bounded no-follow JSON record. Only absence uses default."""
+                     default=RAISE_IF_MISSING, dir_fd=None, object_pairs_hook=None, expected=None):
+    """Read a bounded no-follow JSON record, optionally matching a prior stat. Only absence uses default."""
     try:
-        return read_json_at(dir_fd, path, policy=policy, object_pairs_hook=object_pairs_hook)
+        with contextlib.ExitStack() as stack:
+            try:
+                fd, before = stack.enter_context(_open_record_at(dir_fd, path, policy))
+            except FileNotFoundError:
+                if expected is not None:
+                    raise ConflictError(path) from None
+                if default is RAISE_IF_MISSING:
+                    raise
+                return default
+            if expected is not None and not _same(before, expected):
+                raise ConflictError(path)
+            with open(fd, "rb", closefd=False) as stream:
+                data = stream.read(policy.max_bytes + 1)
+        if len(data) > policy.max_bytes:
+            raise ValueError(_("record exceeds {limit} bytes: {name}").format(limit=policy.max_bytes, name=path))
+        return json.loads(data.decode("utf-8", errors="strict"), object_pairs_hook=object_pairs_hook)
     except (OSError, ValueError, RecursionError) as exc:
-        if isinstance(exc, FileNotFoundError) and default is not RAISE_IF_MISSING:
-            return default
         if err_cls is None:
             raise
         raise err_cls(_("cannot read {path}: {error}").format(path=path, error=exc)) from exc
@@ -688,7 +684,7 @@ def validate_staged(dirfd, name, validator, *, expected=None, policy=None):
             raise ConflictError(name)
         result = validator(fd)
         after = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
-        if not _same(before, after) or after.st_nlink != before.st_nlink:
+        if not _same(before, after):
             raise ConflictError(name)
         return result
 
@@ -724,6 +720,7 @@ def write_json_atomic(
     dir_fd: Optional[int] = None,
     owner: Optional[tuple[int, int]] = None,
     dir_sync_ignore=(),
+    expected=ANY,
 ) -> bool:
     """Serialize obj as UTF-8 JSON and publish it atomically.
 
@@ -732,7 +729,11 @@ def write_json_atomic(
     already holding a domain lock), uses atomic_write_bytes(); with dir_fd as
     well, path is a name in that open directory (atomic_write_bytes_at). owner
     (unlocked writes, as atomic_write_bytes) is set before the file is renamed in.
+    With a dir_fd and non-exclusive write, expected may be the prior stat
+    (or None for absence), checked before preparing and publishing the replacement.
     """
+    if expected is not ANY and (dir_fd is None or exclusive):
+        raise ValueError("expected requires a non-exclusive dir_fd write")
     if locked and (dir_fd is not None or owner is not None):
         raise ValueError("dir_fd and owner apply to unlocked writes: pass locked=False")
     if parent_nofollow and (dir_fd is not None or (locked and not exclusive)):
@@ -742,7 +743,7 @@ def write_json_atomic(
     payload = json_bytes(obj, indent=indent, sort_keys=sort_keys, compact=compact)
     if dir_fd is not None:
         atomic_write_bytes_at(dir_fd, os.fspath(path), payload, mode, exclusive=exclusive, owner=owner,
-                              dir_sync_ignore=dir_sync_ignore)
+                              _expected=expected, dir_sync_ignore=dir_sync_ignore)
         return True
     raw = os.path.abspath(os.fspath(path))
     if not locked or exclusive:

@@ -176,33 +176,6 @@ static void base_program_name(const char *comm, char *out, size_t size)
     out[len] = '\0';
 }
 
-/* Active or queued jobs in the same domain are shared across the UIs that
- * touch that domain, whoever asked:
- * - When locachy-jobs supplies the 9th row field (row->domain from kinds[]),
- *   matching uses that server-declared domain ("firmware", "packages", or
- *   "system"): firmware sees "firmware" and "packages"; packages and settings
- *   see non-"firmware" active jobs.
- * - Until locachy-jobs emits the 9th field (empty row->domain), fall back to
- *   the legacy kind-prefix classification so existing tests and running daemons
- *   keep working across upgrades. Dead "tpm"/"security"/"locachy-securi"
- *   caller branches (audit a8ed83 #15) are removed. */
-static int shared_active_job(const char *me, const struct jobs_row *r)
-{
-    if (jobs_ended(r)) return 0;
-    int fw, pkg;
-    if (r->domain[0]) {
-        fw = strcmp(r->domain, "firmware") == 0;
-        pkg = strcmp(r->domain, "packages") == 0;
-    } else {
-        fw = strncmp(r->kind, "fw-", 3) == 0 || strncmp(r->kind, "spi-", 4) == 0 ||
-             strcmp(r->kind, "bios-set") == 0;
-        pkg = strncmp(r->kind, "pkg-", 4) == 0;
-    }
-    if (strcmp(me, "firmware") == 0) return fw || pkg;
-    if (strcmp(me, "packages") == 0 || strcmp(me, "settings") == 0) return !fw;
-    return 0;
-}
-
 int jobs_mine(struct jobs_row *rows, int max)
 {
     static struct jobs_row all[JOBS_ROWS_MAX];
@@ -212,9 +185,16 @@ int jobs_mine(struct jobs_row *rows, int max)
     int n = jobs_list(all, JOBS_ROWS_MAX, why, sizeof why), k = 0;
     for (int i = 0; i < n && k < max; i++) {
         base_program_name(all[i].from, from, sizeof from);
-        if (me[0] && (strcmp(from, me) == 0 || shared_active_job(me, &all[i]))) {
-            rows[k++] = all[i];
+        if (!me[0]) continue;
+        int match = strcmp(from, me) == 0;
+        if (!match && !jobs_ended(&all[i])) {
+            int fw = all[i].domain[0] ? strcmp(all[i].domain, "firmware") == 0 :
+                     (!strncmp(all[i].kind, "fw-", 3) || !strncmp(all[i].kind, "spi-", 4) || !strcmp(all[i].kind, "bios-set"));
+            int pkg = all[i].domain[0] ? strcmp(all[i].domain, "packages") == 0 : !strncmp(all[i].kind, "pkg-", 4);
+            match = !strcmp(me, "firmware") ? (fw || pkg) :
+                    (!strcmp(me, "packages") || !strcmp(me, "settings")) ? !fw : 0;
         }
+        if (match) rows[k++] = all[i];
     }
     return n < 0 ? -1 : k;
 }

@@ -39,8 +39,6 @@ int textsel_pointer_copy(const struct pointer_event *, int may_start,
 char *textsel_get(void);
 int textsel_active(void);
 void textsel_clear(void);
-/* True for a clipboard.h status that is neither success nor a partial copy. */
-int textsel_copy_is_error(int status);
 /* text to the primary selection (primary) or the clipboard (clipboard.h);
  * what to tell into msg: why not when it failed (1); what did and did not
  * get it when it was copied in part, over a terminal (2: copied, shown as a

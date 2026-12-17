@@ -65,6 +65,7 @@ static int fixture_reboot(int);
 static int fixture_swapoff(const char *);
 static int fixture_sethostname(const char *, size_t);
 static int fixture_mount(const char *, const char *, const char *, unsigned long, const void *);
+static int fixture_write_file(int, const char *, const char *);
 static int fixture_event_each(int (*fn)(const char *, void *), void *arg);
 
 static char root[1024], tablet_state_path[1200], iio_dir[1200], runtime_dir[1200];
@@ -73,6 +74,7 @@ static char root[1024], tablet_state_path[1200], iio_dir[1200], runtime_dir[1200
 #define IIO_DEVICES_DIR iio_dir
 #define MONITOR_RUNTIME_DIR runtime_dir
 #define base_input_event_each fixture_event_each
+#define base_write_file fixture_write_file
 #define open fixture_open
 #define write fixture_write
 #define close fixture_close
@@ -138,6 +140,7 @@ static char root[1024], tablet_state_path[1200], iio_dir[1200], runtime_dir[1200
 #undef ioctl
 #undef close
 #undef write
+#undef base_write_file
 #undef open
 #undef base_input_event_each
 
@@ -242,10 +245,8 @@ int apps_display_watch_open(void) { return -1; }
 int apps_display_watch_drain(int fd) { (void)fd; return 0; }
 void apps_display_ready(void) {}
 void apps_tick(void) {}
-int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
-{ (void)name; (void)target; (void)own_tor; if (size) why[0] = '\0'; return -1; }
-int apps_action(const char *action, const char *name, char *why, size_t size)
-{ (void)action; (void)name; (void)why; (void)size; return -1; }
+int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
+{ (void)action; (void)name; (void)target; if (size) why[0] = '\0'; return -1; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; return -1; }
 
@@ -306,6 +307,20 @@ static ssize_t fixture_write(int fd, const void *buf, size_t size)
     return write(fd, buf, size);
 }
 
+static int fixture_write_file(int dirfd, const char *path, const char *text)
+{
+    if (!strcmp(path, "/sys/power/state")) {
+        int fd = fixture_open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return -1;
+        size_t len = strlen(text);
+        ssize_t n = fixture_write(fd, text, len);
+        int err = n < 0 ? errno : (size_t)n != len ? EIO : 0;
+        fixture_close(fd);
+        if (err) { errno = err; return -1; }
+        return 0;
+    }
+    return base_write_file(dirfd, path, text);
+}
 static int fixture_close(int fd)
 {
     if (fd >= STATE_FD) return 0;
@@ -403,7 +418,7 @@ static void mock_add(int idx, uint16_t bus, uint16_t vendor, uint16_t product)
 
 static void mock_clear_all(void)
 {
-    suppressed_release_all();
+    while (nsuppressed) suppressed_drop_at(nsuppressed - 1);
     test_input_suppress_set(NULL);
     for (int i = 0; i < MOCK_NDEV; i++) {
         if (devs[i].present) {
@@ -480,9 +495,9 @@ static void test_system_inputs_and_accel(void)
     /* Place a second device past event31? Mock has 8 slots; verify SW_TABLET_MODE detection. */
     int fds[8];
     int n = system_inputs(fds, 8);
-    assert(n == 1 && ntablet_sw == 1 && tablet_switch_state() == 1);
+    assert(n == 1 && ntablet_sw == 1 && switch_active(tablet_sw_fds, ntablet_sw, SW_TABLET_MODE) == 1);
     devs[0].sw_val = 0;
-    assert(tablet_switch_state() == 0);
+    assert(switch_active(tablet_sw_fds, ntablet_sw, SW_TABLET_MODE) == 0);
     close(fds[0]);
 
     /* Accelerometer sysfs check */

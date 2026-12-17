@@ -55,6 +55,8 @@ static ssize_t fixture_send(int, const void *, size_t, int);
 #define open fixture_open
 #define write fixture_write
 #define close fixture_close
+static int fixture_write_file(int, const char *, const char *);
+#define base_write_file fixture_write_file
 #define base_read_line fixture_read_line
 #define rc_read fixture_rc_read
 #define rc_get fixture_rc_get
@@ -107,6 +109,7 @@ static ssize_t fixture_send(int, const void *, size_t, int);
 #undef rc_get
 #undef rc_read
 #undef base_read_line
+#undef base_write_file
 #undef close
 #undef write
 #undef open
@@ -115,7 +118,7 @@ static ssize_t fixture_send(int, const void *, size_t, int);
 
 static int64_t mono_ms = 2000;
 static double boot_s;
-static int suspends, reboots, how_last, sleep_fails, inhibits, starts;
+static int suspends, reboots, how_last, short_sleep_write, inhibits, starts;
 static const char *states = "freeze mem disk";
 static char log_text[8192];
 #define STATE_FD 10001
@@ -124,18 +127,33 @@ static double fixture_uptime(void) { return boot_s; }
 static int64_t fixture_monotonic_ms(void) { return mono_ms; }
 static int fixture_open(const char *path, int flags, ...)
 {
-    if (!strcmp(path, "/sys/power/state") && (flags & O_ACCMODE) == O_WRONLY) return STATE_FD;
+    if (!strcmp(path, "/sys/power/state") && (flags & O_ACCMODE) == O_WRONLY) {
+        assert((flags & (O_NOFOLLOW | O_CLOEXEC)) == (O_NOFOLLOW | O_CLOEXEC));
+        return STATE_FD;
+    }
     return errno = ENOENT, -1;
 }
 static ssize_t fixture_write(int fd, const void *p, size_t n)
 {
     assert(fd == STATE_FD && n == 3 && !memcmp(p, "mem", n));
     suspends++;
-    if (sleep_fails) return errno = EIO, -1;
+    if (short_sleep_write) return (ssize_t)n - 1;
     boot_s += 10;
     return (ssize_t)n;
 }
 static int fixture_close(int fd) { return fd == STATE_FD ? 0 : close(fd); }
+static int fixture_write_file(int dirfd, const char *path, const char *text)
+{
+    (void)dirfd;
+    int fd = fixture_open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    size_t len = strlen(text);
+    ssize_t n = fixture_write(fd, text, len);
+    int err = n < 0 ? errno : (size_t)n != len ? EIO : 0;
+    fixture_close(fd);
+    if (err) { errno = err; return -1; }
+    return 0;
+}
 static int fixture_read_line(const char *path, char *out, size_t size)
 {
     if (strcmp(path, "/sys/power/state")) { out[0] = '\0'; return errno = ENOENT, -1; }
@@ -220,10 +238,8 @@ int apps_display_watch_open(void) { return open("/dev/null", O_RDONLY | O_CLOEXE
 int apps_display_watch_drain(int fd) { (void)fd; return 0; }
 void apps_display_ready(void) {}
 void apps_tick(void) {}
-int apps_open_mode(const char *name, const char *target, int tor, char *why, size_t size)
-{ (void)name; (void)target; (void)tor; if (size) why[0] = '\0'; return -1; }
-int apps_action(const char *action, const char *name, char *why, size_t size)
-{ (void)action; (void)name; if (size) why[0] = '\0'; return -1; }
+int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
+{ (void)action; (void)name; (void)target; if (size) why[0] = '\0'; return -1; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; if (size) why[0] = '\0'; return -1; }
 
@@ -271,7 +287,7 @@ static void button_test(void)
     strcpy(power_button, "sleep");
     power_button_pressed();
     assert(pending_sleep == SLEEP_REQUEST && reboots == 0);
-    assert(pending_sleep_step(mono_ms) && suspends == 1);
+    assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 1);
     power_button_pressed();
     assert(pending_sleep == SLEEP_NONE && suspends == 1 && reboots == 0);
     mono_ms += AGAIN_MS;
@@ -329,12 +345,14 @@ static void socket_test(const char *job_events)
     exchange(subscriber[1], 1, "subscribe", "ok");
     exchange(request[1], 0, "sleep", "ok");
     exchange(request[1], 0, "sleep", "error sleep already in progress");
-    assert(suspends == 1 && pending_sleep_step(mono_ms) && suspends == 2);
+    assert(suspends == 1 && pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 2);
     expect_packet(subscriber[1], "prepare-sleep 1");
     expect_packet(subscriber[1], "prepare-sleep 0");
-    sleep_fails = 1;
+    short_sleep_write = 1;
+    log_text[0] = '\0';
     exchange(request[1], 0, "sleep", "ok");
-    assert(pending_sleep_step(mono_ms) && suspends == 3);
+    assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 3);
+    assert(strstr(log_text, "cannot sleep:") && !strstr(log_text, "woke up after"));
     expect_packet(subscriber[1], "prepare-sleep 1");
     expect_packet(subscriber[1], "prepare-sleep 0");
     assert(reboots == 1);
@@ -414,7 +432,6 @@ int main(int argc, char **argv)
     snprintf(job_events, sizeof job_events, "%s/cgroup.events", job);
     assert(mkdir(job_path, 0700) == 0 && mkdir(job, 0700) == 0);
     put_file(job_events, "populated 0\nfrozen 0\n");
-    in_main_loop = 1;
     settings_test();
     button_test();
     socket_test(job_events);

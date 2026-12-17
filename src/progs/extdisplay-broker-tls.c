@@ -54,10 +54,7 @@ int extdisplay_broker_code_encode(const unsigned char key[EXTDISPLAY_BROKER_KEY_
     return symbols == EXTDISPLAY_BROKER_CODE_SYMBOLS ? 0 : -1;
 }
 
-int extdisplay_broker_tls_init(void)
-{
-    return OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1 ? 0 : -1;
-}
+int extdisplay_broker_tls_init(void) { return OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1 ? 0 : -1; }
 
 /* Returns the matching 128-bit PSK for identity (ephemeral or paired peer), or NULL. */
 static const unsigned char *lookup_psk(const struct extdisplay_broker_key *key, const char *identity)
@@ -66,10 +63,8 @@ static const unsigned char *lookup_psk(const struct extdisplay_broker_key *key, 
     if (key->set && strcmp(identity, EXTDISPLAY_BROKER_IDENTITY) == 0) return key->key;
     int count = key->peer_count < 0 ? 0
               : key->peer_count > EXTDISPLAY_BROKER_MAX_PEERS ? EXTDISPLAY_BROKER_MAX_PEERS : key->peer_count;
-    for (int i = 0; i < count; i++) {
-        if (key->peers[i].identity[0] && strcmp(identity, key->peers[i].identity) == 0)
-            return key->peers[i].key;
-    }
+    for (int i = 0; i < count; i++)
+        if (key->peers[i].identity[0] && strcmp(identity, key->peers[i].identity) == 0) return key->peers[i].key;
     return NULL;
 }
 
@@ -82,8 +77,7 @@ static unsigned int psk_server(SSL *ssl, const char *identity, unsigned char *ps
     return EXTDISPLAY_BROKER_KEY_BYTES;
 }
 
-/* A ClientHello without ALPN never reaches the select callback below, so
- * its absence fails the handshake here. */
+/* A ClientHello without ALPN never reaches the select callback below. */
 static int client_hello(SSL *ssl, int *alert, void *arg)
 {
     const unsigned char *data;
@@ -100,8 +94,7 @@ static int alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outle
                        unsigned int inlen, void *arg)
 {
     size_t want = strlen(EXTDISPLAY_BROKER_ALPN);
-    (void)ssl;
-    (void)arg;
+    (void)ssl; (void)arg;
     for (unsigned int i = 0; i < inlen;) {
         unsigned int n = in[i++];
         if (n > inlen - i) break;
@@ -118,7 +111,6 @@ static int alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outle
 SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key)
 {
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-    STACK_OF(SSL_CIPHER) *ciphers;
     if (!ctx) return NULL;
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION |
                                  SSL_OP_NO_TLSv1_3 | SSL_OP_CIPHER_SERVER_PREFERENCE);
@@ -129,14 +121,10 @@ SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key)
     if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) ||
         !SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION) || !SSL_CTX_set_num_tickets(ctx, 0) ||
         !SSL_CTX_set_ciphersuites(ctx, "") || !SSL_CTX_set_cipher_list(ctx, EXTDISPLAY_BROKER_CIPHER) ||
-        !SSL_CTX_set_app_data(ctx, key)) {
-        goto fail;
-    }
-    ciphers = SSL_CTX_get_ciphers(ctx);
+        !SSL_CTX_set_app_data(ctx, key)) goto fail;
+    STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(ctx);
     if (!ciphers || sk_SSL_CIPHER_num(ciphers) != 1 ||
-        SSL_CIPHER_get_protocol_id(sk_SSL_CIPHER_value(ciphers, 0)) != EXTDISPLAY_BROKER_CIPHER_ID) {
-        goto fail;
-    }
+        SSL_CIPHER_get_protocol_id(sk_SSL_CIPHER_value(ciphers, 0)) != EXTDISPLAY_BROKER_CIPHER_ID) goto fail;
     SSL_CTX_set_psk_server_callback(ctx, psk_server);
     SSL_CTX_set_client_hello_cb(ctx, client_hello, NULL);
     SSL_CTX_set_alpn_select_cb(ctx, alpn_select, NULL);
@@ -159,13 +147,10 @@ int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms)
             unsigned int length = 0;
             const struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
             SSL_get0_alpn_selected(ssl, &alpn, &length);
-            if (SSL_version(ssl) != TLS1_2_VERSION || !cipher ||
-                SSL_CIPHER_get_protocol_id(cipher) != EXTDISPLAY_BROKER_CIPHER_ID || SSL_session_reused(ssl) ||
-                length != strlen(EXTDISPLAY_BROKER_ALPN) || !alpn || memcmp(alpn, EXTDISPLAY_BROKER_ALPN, length) != 0 ||
-                !lookup_psk(key, SSL_get_psk_identity(ssl))) {
-                return -1;
-            }
-            return 0;
+            return SSL_version(ssl) == TLS1_2_VERSION && cipher &&
+                   SSL_CIPHER_get_protocol_id(cipher) == EXTDISPLAY_BROKER_CIPHER_ID && !SSL_session_reused(ssl) &&
+                   length == strlen(EXTDISPLAY_BROKER_ALPN) && alpn && !memcmp(alpn, EXTDISPLAY_BROKER_ALPN, length) &&
+                   lookup_psk(key, SSL_get_psk_identity(ssl)) ? 0 : -1;
         }
         int e = SSL_get_error(ssl, r);
         short ev = e == SSL_ERROR_WANT_READ ? POLLIN : e == SSL_ERROR_WANT_WRITE ? POLLOUT : 0;
@@ -189,10 +174,8 @@ static void __attribute__((format(printf, 3, 4))) detail_set(char *detail, size_
     va_start(args, fmt);
     vsnprintf(detail, size, fmt, args);
     va_end(args);
-    for (size_t i = 0; detail[i]; i++) {
-        unsigned char c = (unsigned char)detail[i];
-        if (c < 0x20 || c > 0x7e) detail[i] = ' ';
-    }
+    for (size_t i = 0; detail[i]; i++)
+        if ((unsigned char)detail[i] < 0x20 || (unsigned char)detail[i] > 0x7e) detail[i] = ' ';
 }
 
 /* OpenSSL normally waits for the direction being serviced. When a read
@@ -204,11 +187,7 @@ static enum tls_want tls_retry(SSL *ssl, int result, int writing, int *end, char
     int saved = errno, error = SSL_get_error(ssl, result);
     if (error == SSL_ERROR_WANT_READ) return writing ? TLS_WRITE_NEEDS_READ : TLS_NORMAL;
     if (error == SSL_ERROR_WANT_WRITE) return writing ? TLS_NORMAL : TLS_READ_NEEDS_WRITE;
-    if (!writing && error == SSL_ERROR_ZERO_RETURN) {
-        *end = 1;
-        detail_set(detail, size, "peer-eof");
-        return TLS_NORMAL;
-    }
+    if (!writing && error == SSL_ERROR_ZERO_RETURN) { *end = 1; detail_set(detail, size, "peer-eof"); return TLS_NORMAL; }
     *end = -1;
     if (!detail || size == 0 || detail[0]) return TLS_NORMAL;
     const char *op = writing ? "ssl-write" : "ssl-read";
@@ -217,11 +196,8 @@ static enum tls_want tls_retry(SSL *ssl, int result, int writing, int *end, char
         else detail_set(detail, size, "%s-syscall: %s", op, strerror(saved));
     } else {
         unsigned long code = ERR_get_error();
-        if (code) {
-            char buf[128];
-            ERR_error_string_n(code, buf, sizeof buf);
-            detail_set(detail, size, "%s: %s", op, buf);
-        } else detail_set(detail, size, "%s: err=%d", op, error);
+        if (code) { char buf[128]; ERR_error_string_n(code, buf, sizeof buf); detail_set(detail, size, "%s: %s", op, buf); }
+        else detail_set(detail, size, "%s: err=%d", op, error);
     }
     return TLS_NORMAL;
 }

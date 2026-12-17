@@ -36,7 +36,7 @@ class KernelChoice(unittest.TestCase):
                             ("unknown_packages", lambda names: [n for n in names if n not in {
                                 "linux", "linux-headers", "linux-lts", "linux-lts-headers",
                                 "linux-cachyos-bore", "linux-cachyos-bore-headers"}]),
-                            ("run", lambda cmd: self.calls.append(cmd) or True)):
+                            ("run", lambda cmd: self.calls.append(cmd) or 0)):
             patch = mock.patch.object(pkg, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -109,7 +109,7 @@ class KernelChoice(unittest.TestCase):
         self.assertIn("linux-lts", self.leaves())
 
     def test_failed_image_restores_previous_selection(self):
-        with mock.patch.object(pkg, "run", return_value=False):
+        with mock.patch.object(pkg, "run", return_value=1):
             self.assertEqual(self.run_choice("select", "linux-lts"), 1)
         self.assertEqual(pkg.selected_kernel(), "linux-cachyos-bore")
 

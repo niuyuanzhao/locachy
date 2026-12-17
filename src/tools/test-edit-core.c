@@ -84,14 +84,14 @@ static void test_buffer(void)
 {
     struct buffer b;
     CHECK(buffer_init(&b) == 0);
-    CHECK(buffer_insert(&b, 0, "ab\n中文\ncd", strlen("ab\n中文\ncd")) == 0);
+    CHECK(buffer_splice(&b, 0, 0, "ab\n中文\ncd", strlen("ab\n中文\ncd")) == 0);
     CHECK(b.lines == 3 && buffer_line_start(&b, 1) == 3 && buffer_line_length(&b, 1) == 6);
     CHECK(buffer_line_start(&b, 2) == 10 && buffer_line_of(&b, 9) == 1 && buffer_line_of(&b, 10) == 2);
     /* Into the middle of the CJK line, a line break and more CJK. */
-    CHECK(buffer_insert(&b, 6, "X\n字", strlen("X\n字")) == 0);
+    CHECK(buffer_splice(&b, 6, 0, "X\n字", strlen("X\n字")) == 0);
     CHECK(text_is(&b, "ab\n中X\n字文\ncd") && b.lines == 4);
     /* Across lines: from inside line 0 to inside line 2. */
-    buffer_delete(&b, 1, 10);
+    buffer_splice(&b, 1, 10, NULL, 0);
     CHECK(text_is(&b, "a文\ncd") && b.lines == 2 && buffer_line_start(&b, 1) == 5);
     /* Many at once (replace all). */
     struct replacement r[] = { { 0, 1, "AAA", 3 }, { 5, 2, "", 0 } };
@@ -102,7 +102,7 @@ static void test_buffer(void)
     /* Characters: a 3-byte CJK, a 4-byte emoji, a byte that is none, and
      * clusters (e and a combining acute; a ZWJ emoji sequence). */
     const char *s = "中😀\xff" "e\xcc\x81" "x" "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb" "y";
-    CHECK(buffer_init(&b) == 0 && buffer_insert(&b, 0, s, strlen(s)) == 0);
+    CHECK(buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, s, strlen(s)) == 0);
     size_t at = 0, steps[16], n = 0;
     while (at < buffer_length(&b)) {
         at = buffer_next_char(&b, at);
@@ -201,7 +201,7 @@ static void test_search(void)
     struct buffer b;
     struct search s = { 0 };
     const char *text = "Foo foo food\nbar FOO\n  x = 12; y = 345;\n中文 search 中文\n";
-    CHECK(buffer_init(&b) == 0 && buffer_insert(&b, 0, text, strlen(text)) == 0);
+    CHECK(buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, text, strlen(text)) == 0);
     size_t x, y;
     CHECK(search_compile(&s, "foo", SEARCH_PLAIN, 0) == 0);
     find(&s, &b, 0, 0, &x, &y, 1);
@@ -290,19 +290,16 @@ static void round_trip(const char *name, const void *data, size_t n, int encodin
     char path[700], final[700];
     snprintf(path, sizeof path, "%s/%s", dir, name);
     put(path, data, n, 0644, 1);
-    char *text;
-    size_t len, longest, got;
-    struct file_format f;
-    int flags;
-    struct stat st;
-    uint8_t dg[DIGEST_SIZE], dg2[DIGEST_SIZE];
-    CHECK(file_load(path, &text, &len, &f, &flags, &st, dg, 10000, &longest) == 0);
-    CHECK(f.encoding == encoding && f.bom == bom && f.eol == eol && !(flags & FILE_BROKEN));
-    CHECK(file_save(path, text, len, &f, &st, final, sizeof final, dg2) == 0);
+    struct edit_file_image image;
+    size_t got;
+    uint8_t dg2[DIGEST_SIZE];
+    CHECK(file_load(path, -1, 10000, &image) == 0);
+    CHECK(image.format.encoding == encoding && image.format.bom == bom && image.format.eol == eol && !(image.flags & FILE_BROKEN));
+    CHECK(file_save(path, image.text, image.length, &image.format, &image.st, final, sizeof final, dg2) == 0);
     char *back = bytes_of(path, &got);
-    CHECK(got == n && memcmp(back, data, n) == 0 && memcmp(dg, dg2, DIGEST_SIZE) == 0);
+    CHECK(got == n && memcmp(back, data, n) == 0 && memcmp(image.digest, dg2, DIGEST_SIZE) == 0);
     free(back);
-    free(text);
+    free(image.text);
 }
 
 static void test_files(void)
@@ -326,30 +323,26 @@ static void test_files(void)
     round_trip("mac.txt", "a\rb\r", 4, ENC_UTF8, 0, EOL_CR);
     puts("PASS round trips byte for byte: CRLF, UTF-8 with BOM, UTF-16LE/BE with BOM, GB18030, CR");
 
-    char *text;
-    size_t len, longest;
-    struct file_format f;
-    int flags;
-    struct stat st;
+    struct edit_file_image image;
     snprintf(path, sizeof path, "%s/mixed.txt", dir);
     put(path, "a\nb\r\nc\rd", 8, 0644, 1);
-    CHECK(file_load(path, &text, &len, &f, &flags, &st, dg, 10000, &longest) == 0 && f.eol == EOL_CRLF);
-    CHECK(len == 7 && memcmp(text, "a\nb\nc\nd", 7) == 0);
-    free(text);
+    CHECK(file_load(path, -1, 10000, &image) == 0 && image.format.eol == EOL_CRLF);
+    CHECK(image.length == 7 && memcmp(image.text, "a\nb\nc\nd", 7) == 0);
+    free(image.text);
     snprintf(path, sizeof path, "%s/broken.txt", dir);
     put(path, "ok\x80\xff\xfe!", 7, 0644, 1);
-    CHECK(file_load(path, &text, &len, &f, &flags, &st, dg, 10000, &longest) == 0 && (flags & FILE_BROKEN));
-    CHECK(len == 7 && memcmp(text, "ok\x80\xff\xfe!", 7) == 0);
-    free(text);
+    CHECK(file_load(path, -1, 10000, &image) == 0 && (image.flags & FILE_BROKEN));
+    CHECK(image.length == 7 && memcmp(image.text, "ok\x80\xff\xfe!", 7) == 0);
+    free(image.text);
     /* NUL bytes: valid UTF-8, nothing special (KTextEditor's loader). */
     snprintf(path, sizeof path, "%s/binary", dir);
     put(path, "ELF\0\0\1abc", 9, 0644, 1);
-    CHECK(file_load(path, &text, &len, &f, &flags, &st, dg, 10000, &longest) == 0 && flags == 0);
-    CHECK(f.encoding == ENC_UTF8 && len == 9 && memcmp(text, "ELF\0\0\1abc", 9) == 0);
-    free(text);
+    CHECK(file_load(path, -1, 10000, &image) == 0 && image.flags == 0);
+    CHECK(image.format.encoding == ENC_UTF8 && image.length == 9 && memcmp(image.text, "ELF\0\0\1abc", 9) == 0);
+    free(image.text);
     snprintf(path, sizeof path, "%s/new.txt", dir);
-    CHECK(file_load(path, &text, &len, &f, &flags, &st, dg, 10000, &longest) == 0 && st.st_ino == 0 && len == 0);
-    free(text);
+    CHECK(file_load(path, -1, 10000, &image) == 0 && image.st.st_ino == 0 && image.length == 0);
+    free(image.text);
     puts("PASS loading: CRLF wins the line ends, broken bytes kept (read-only), NUL bytes as UTF-8, a new file");
 
     static const struct {
@@ -366,21 +359,20 @@ static void test_files(void)
     for (size_t i = 0; i < sizeof explicit / sizeof *explicit; i++) {
         snprintf(path, sizeof path, "%s/explicit-%zu", dir, i);
         put(path, explicit[i].bytes, explicit[i].len, 0644, 1);
-        CHECK(file_load_encoding(path, &text, &len, &f, &flags, &st, dg, 10000, &longest,
-                                 explicit[i].encoding) == 0);
-        CHECK(!flags && f.encoding == explicit[i].encoding && !f.bom);
-        CHECK(file_save(path, text, len, &f, &st, final, sizeof final, dg) == 0);
+        CHECK(file_load(path, explicit[i].encoding, 10000, &image) == 0);
+        CHECK(!image.flags && image.format.encoding == explicit[i].encoding && !image.format.bom);
+        CHECK(file_save(path, image.text, image.length, &image.format, &image.st, final, sizeof final, dg) == 0);
         size_t got;
         char *back = bytes_of(path, &got);
         CHECK(got == explicit[i].len && memcmp(back, explicit[i].bytes, got) == 0);
         free(back);
-        free(text);
+        free(image.text);
     }
     snprintf(path, sizeof path, "%s/explicit-invalid", dir);
     put(path, "bad \xff\n", 6, 0644, 1);
-    CHECK(file_load_encoding(path, &text, &len, &f, &flags, &st, dg, 10000, &longest, ENC_UTF8) == 0);
-    CHECK((flags & FILE_BROKEN) && f.encoding == ENC_UTF8 && len == 6);
-    free(text);
+    CHECK(file_load(path, ENC_UTF8, 10000, &image) == 0);
+    CHECK((image.flags & FILE_BROKEN) && image.format.encoding == ENC_UTF8 && image.length == 6);
+    free(image.text);
     puts("PASS explicit reopen encodings: UTF-16 without BOM, Latin1, Windows-1252 and GB18030 roundtrip; invalid UTF-8 stays protected");
 
     /* Line Length Limit: 25000 characters, a space at 9500 and a comma at 19000. */
@@ -391,11 +383,11 @@ static void test_files(void)
     line[25000] = '\n';
     snprintf(path, sizeof path, "%s/long.txt", dir);
     put(path, line, 25001, 0644, 1);
-    CHECK(file_load(path, &text, &len, &f, &flags, &st, dg, 10000, &longest) == 0 && (flags & FILE_WRAPPED));
-    CHECK(longest == 25000 && len == 25003 && text[9501] == '\n' && text[19002] == '\n');
-    free(text);
-    CHECK(file_load(path, &text, &len, &f, &flags, &st, dg, 32768, &longest) == 0 && !(flags & FILE_WRAPPED));
-    free(text);
+    CHECK(file_load(path, -1, 10000, &image) == 0 && (image.flags & FILE_WRAPPED));
+    CHECK(image.longest == 25000 && image.length == 25003 && image.text[9501] == '\n' && image.text[19002] == '\n');
+    free(image.text);
+    CHECK(file_load(path, -1, 32768, &image) == 0 && !(image.flags & FILE_WRAPPED));
+    free(image.text);
     free(line);
     puts("PASS line length limit: wrapped after a space or punctuation in the last tenth, as KTextEditor's loader");
 
@@ -409,7 +401,7 @@ static void test_files(void)
     }
     snprintf(path, sizeof path, "%s/notes.txt", home);
     put(path, "old\n", 4, 0640, 1);
-    struct stat before;
+    struct stat before, st;
     CHECK(stat(path, &before) == 0);
     int ino = inotify_init1(IN_NONBLOCK);
     CHECK(ino >= 0 && inotify_add_watch(ino, home, IN_CREATE | IN_MOVED_FROM | IN_MOVED_TO) >= 0);
@@ -462,7 +454,7 @@ static void test_files(void)
         char secret[700];
         snprintf(secret, sizeof secret, "%s/root-only", home);
         put(secret, "secret\n", 7, 0600, 0);
-        CHECK(file_load(secret, &text, &len, &f, &flags, &st, dg, 10000, &longest) == EACCES);
+        CHECK(file_load(secret, -1, 10000, &image) == EACCES);
         CHECK(file_save(secret, "pwned\n", 6, &plain, &st, final, sizeof final, dg) == EACCES);
         back = bytes_of(secret, &got);
         CHECK(got == 7 && memcmp(back, "secret\n", 7) == 0);

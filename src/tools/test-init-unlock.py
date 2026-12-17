@@ -75,8 +75,8 @@ static int is_mapper(const char *dev, const char *name) { (void)dev; (void)name;
 static int fixture_stat(const char *dev, struct stat *st) {
     (void)dev; st->st_rdev = makedev(253, 0); return 0;
 }
-static int write_file(const char *path, const char *value) {
-    (void)value; assert(!strcmp(path, "/sys/power/resume")); resume_writes++; return 0;
+int base_write_file(int dirfd, const char *path, const char *value) {
+    assert(dirfd == AT_FDCWD); (void)value; assert(!strcmp(path, "/sys/power/resume")); resume_writes++; return 0;
 }
 static int screen_open(const char *font) { (void)font; return 1; }
 static void console_graphics(void) {}
@@ -306,7 +306,8 @@ base_lib = os.environ.get("LOCACHY_BASE_LIB")
 if base_lib and (Path(base_lib) / "liblocachy.a").is_file():
     cmd_link = ["-flto=auto", "-Wl,--gc-sections", str(Path(base_lib) / "liblocachy.a"), "-lm"]
 else:
-    cmd_link = [str(SOURCE / "base/exec.c"), str(SOURCE / "base/sandbox.c"), str(SOURCE / "base/time.c"), "-lm"]
+    cmd_link = ["-Wl,--gc-sections", str(SOURCE / "base/exec.c"), str(SOURCE / "base/sandbox.c"),
+                str(SOURCE / "base/file-io.c"), str(SOURCE / "base/cgroup.c"), str(SOURCE / "base/time.c"), "-lm"]
 with tempfile.TemporaryDirectory(prefix="init-unlock-", dir=SCRATCH) as tmp:
     root = Path(tmp)
     c = root / "test.c"

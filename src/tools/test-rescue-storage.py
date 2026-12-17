@@ -229,18 +229,22 @@ class RescueStorage(unittest.TestCase):
         self.assertEqual(calls[0], ["udevadm", "settle", "--timeout=10"])
         self.assertEqual(calls[1], helper.LSBLK)
 
+    def run_main(self, argv):
+        # Exercise the real directory checks and locks with the harness uid.
+        from locachy_sys import load_helper
+        secure = load_helper("rescue-link.py", helper.__file__).secure_directory
+        uid = os.geteuid()
+        with mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.object(helper, "private_directory", lambda path: secure(path, uid=uid, exact=True)):
+            return helper.main(argv)
+
     def test_status_also_returns_current_inventory(self):
         output = io.StringIO()
         old_umask = os.umask(0o077)
         try:
-            with mock.patch.object(helper.os, "geteuid", return_value=os.getuid()), \
-                    mock.patch.object(helper, "read_key", side_effect=AssertionError("status read a key")), \
+            with mock.patch.object(helper, "read_key", side_effect=AssertionError("status read a key")), \
                     contextlib.redirect_stdout(output):
-                # main's root gate is separate from Storage's actual uid check.
-                with mock.patch.object(helper.os, "geteuid", return_value=0), \
-                        mock.patch.object(helper, "private_directory", lambda p: p.mkdir(mode=0o700, exist_ok=True)), \
-                        mock.patch.object(helper, "private_file", lambda p, flags: os.open(p, flags, 0o600)):
-                    self.assertEqual(helper.main(["status"]), 0)
+                self.assertEqual(self.run_main(["status"]), 0)
         finally:
             os.umask(old_umask)
         result = json.loads(output.getvalue())
@@ -438,9 +442,9 @@ class RescueStorage(unittest.TestCase):
 
     def test_failed_open_reports_both_the_open_and_the_cleanup_failure(self):
         self.d.fail_umount.add(str(self.runtime / "target"))
-        not_locachy = helper.RescueError("Mounted filesystem is not a LOCachy installation.")
-        with mock.patch.object(helper.Storage, "check_identity", side_effect=not_locachy), \
-                self.storage() as storage:
+        read_text = Path.read_text
+        with self.storage() as storage, mock.patch.object(Path, "read_text", lambda p, **kw:
+                'ID="other"\n' if p == storage.target / "etc/os-release" else read_text(p, **kw)):
             with self.assertRaises(helper.RescueError) as caught:
                 storage.unlock("/dev/sda3", b"first")
             journal = self.journal()
@@ -459,14 +463,11 @@ class RescueStorage(unittest.TestCase):
             captured["env"] = dict(env)
             raise SystemExit(0)
 
-        with mock.patch.object(helper.os, "geteuid", return_value=0), \
-                mock.patch.object(helper, "private_directory", lambda p: p.mkdir(mode=0o700, exist_ok=True)), \
-                mock.patch.object(helper, "private_file", lambda p, flags: os.open(p, flags, 0o600)), \
-                mock.patch.object(helper, "UPSTREAM_RESOLV", str(upstream_resolv)), \
+        with mock.patch.object(helper, "UPSTREAM_RESOLV", str(upstream_resolv)), \
                 mock.patch.object(helper, "ETC_RESOLV", str(etc_resolv)), \
                 mock.patch.object(helper.os, "execve", side_effect=fake_execve):
             with self.assertRaises(SystemExit) as caught:
-                helper.main(["target-terminal"])
+                self.run_main(["target-terminal"])
             self.assertEqual(caught.exception.code, 0)
         return captured
 

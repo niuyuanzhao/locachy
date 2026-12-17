@@ -51,35 +51,6 @@ static struct image_sample image_sample_at(int p, int src, int dst, enum wl_imag
     return (struct image_sample){ first, end, 0 };
 }
 
-static uint32_t image_filtered(const uint32_t *src, int stride, struct image_sample x, struct image_sample y,
-                               enum wl_image_filter filter)
-{
-    const uint32_t *row = src + (size_t)y.first * stride;
-    if (filter == WL_IMAGE_NEAREST) return row[x.first];
-    if (filter == WL_IMAGE_BILINEAR) {
-        const uint32_t *next = src + (size_t)y.end * stride;
-        uint32_t pixel = 0xFF000000u;
-        for (int shift = 0; shift < 24; shift += 8) {
-            unsigned a = ((row[x.first] >> shift & 255) * (256 - x.frac) +
-                          (row[x.end] >> shift & 255) * x.frac) >> 8;
-            unsigned b = ((next[x.first] >> shift & 255) * (256 - x.frac) +
-                          (next[x.end] >> shift & 255) * x.frac) >> 8;
-            pixel |= ((a * (256 - y.frac) + b * y.frac + 128) >> 8) << shift;
-        }
-        return pixel;
-    }
-    int dx = x.end - x.first, dy = y.end - y.first;
-    unsigned r = 0, g = 0, b = 0, n = 0;
-    /* Sample at most a small grid, even across a very large footprint. */
-    for (int64_t sy = 0; sy < (dy > 0 ? dy : 1); sy += 1 + dy / 4) {
-        for (int64_t sx = 0; sx < (dx > 0 ? dx : 1); sx += 1 + dx / 4) {
-            uint32_t p = row[(size_t)sy * stride + x.first + (size_t)sx];
-            r += p >> 16 & 255; g += p >> 8 & 255; b += p & 255; n++;
-        }
-    }
-    return 0xFF000000u | (r / n) << 16 | (g / n) << 8 | b / n;
-}
-
 int wl_image_blit(const struct wl_image *src, uint32_t *dst, int dst_w, int dst_h, int dst_stride,
                   const struct wl_blit *b)
 {
@@ -111,9 +82,33 @@ int wl_image_blit(const struct wl_image *src, uint32_t *dst, int dst_w, int dst_
             continue;
         }
         struct image_sample sy = image_sample_at(y - b->dy, b->sh, b->dh, b->filter);
+        const uint32_t *row = in + (size_t)sy.first * src->w;
+        const uint32_t *next = in + (size_t)sy.end * src->w;
+        int dy = sy.end - sy.first;
         for (int x = (int)x0; x < x1; x++) {
             struct image_sample sx = image_sample_at(x - b->dx, b->sw, b->dw, b->filter);
-            uint32_t p = image_filtered(in, src->w, sx, sy, b->filter);
+            uint32_t p;
+            if (b->filter == WL_IMAGE_NEAREST) {
+                p = row[sx.first];
+            } else if (b->filter == WL_IMAGE_BILINEAR) {
+                p = 0xFF000000u;
+                for (int shift = 0; shift < 24; shift += 8) {
+                    unsigned a = ((row[sx.first] >> shift & 255) * (256 - sx.frac) +
+                                  (row[sx.end] >> shift & 255) * sx.frac) >> 8;
+                    unsigned bv = ((next[sx.first] >> shift & 255) * (256 - sx.frac) +
+                                   (next[sx.end] >> shift & 255) * sx.frac) >> 8;
+                    p |= ((a * (256 - sy.frac) + bv * sy.frac + 128) >> 8) << shift;
+                }
+            } else {
+                int dx = sx.end - sx.first;
+                unsigned rv = 0, gv = 0, bv = 0, n = 0;
+                for (int64_t ky = 0; ky < (dy > 0 ? dy : 1); ky += 1 + dy / 4)
+                    for (int64_t kx = 0; kx < (dx > 0 ? dx : 1); kx += 1 + dx / 4) {
+                        uint32_t sp = row[(size_t)ky * src->w + sx.first + (size_t)kx];
+                        rv += sp >> 16 & 255; gv += sp >> 8 & 255; bv += sp & 255; n++;
+                    }
+                p = 0xFF000000u | (rv / n) << 16 | (gv / n) << 8 | bv / n;
+            }
             if (b->alpha < 255) p = argb_blend(out[x], (b->alpha << 24) | (p & 0xFFFFFFu));
             else if (b->flags & WL_BLIT_OPAQUE) p |= 0xFF000000u;
             out[x] = p;

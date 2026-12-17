@@ -264,6 +264,16 @@ int main(int argc, char **argv)
         int r = bat_model_predict(m, mixed, sizeof mixed / sizeof mixed[0], out);
         check(r == 0 && max_abs_diff(out, expected) < 1e-6 && fabs(sum_probs(out) - 1.0) < 1e-5,
               "convert-to-string DayOfWeek and mixed features (reference port, non-golden)");
+
+        const size_t n = sizeof mixed / sizeof *mixed;
+        struct bat_feature dup[sizeof mixed / sizeof *mixed + 1];
+        memcpy(dup, mixed, sizeof mixed);
+        dup[1] = (struct bat_feature){ "DayOfWeek", BAT_FEAT_FLOAT, 5.0 };
+        dup[n] = (struct bat_feature){ "DayOfWeek", BAT_FEAT_INT32, 3.9 };
+        double out_dup[BAT_ADAPTIVE_OUTPUTS] = {0};
+        check(bat_model_predict(m, dup, n + 1, out_dup) == 0 &&
+              max_abs_diff(out_dup, expected) < 1e-6,
+              "duplicate feature uses the last value and kind, truncating int32 before conversion");
     }
 
     /* 5. Runtime error checks on bat_model_predict. */

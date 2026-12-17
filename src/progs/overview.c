@@ -106,12 +106,14 @@ static const char *const cursor_names[] = { "left_ptr", "default", NULL };
 static struct wl_layer_pointer ptr = { .g = &g, .cursor = &cursor, .cursor_names = cursor_names,
     .reset = pointer_reset, .entered = pointer_hover, .motion = pointer_motion, .button = pointer_button };
 #define pointer_output ((struct output *)ptr.out)
-static struct {
-    uint32_t button;
-    struct output *output;
+enum hit_region { HIT_BACKGROUND, HIT_SEARCH, HIT_WINDOW, HIT_CLOSE };
+struct hit {
+    struct output *out;
     struct window *win;
-    int on_close, on_search;
-} pressed;
+    enum hit_region region;
+    int index; /* for hover/keyboard selection, not part of hit identity */
+};
+static struct { struct hit origin; uint32_t button; } pressed;
 static char search[128];
 static int finished; /* a window activated, or the overview closed */
 /* Touch, as KDE's overview takes it: a tap is a click, and once the screen
@@ -121,12 +123,11 @@ static int finished; /* a window activated, or the overview closed */
  * where it was pressed to the bottom of the windows' area, it is closed. */
 #define DRAG_START 10
 static struct {
-    int32_t id;                  /* the finger followed; -1: none */
-    struct output *o;
+    int32_t id;                  /* the finger followed while origin.out is set */
+    struct hit origin;
     double x0, y0, x, y;         /* where it was pressed and is, logical */
-    struct window *win;          /* the window pressed, or NULL */
-    int on_close, on_search, dragging;
-} touching = { .id = -1 };
+    int dragging;
+} touching;
 static int touched;
 
 /* A window belongs to the first screen it entered; if on none, the first screen. */
@@ -169,9 +170,6 @@ static void capture_failed(struct wl_capture *c) { capture_ready(c, -1); }
 
 static const struct wl_capture_ops capture_ops = { "locachy-overview", capture_ready, capture_failed };
 
-/* Windows, as the two protocols list them: wl-toplevel.c keeps their state
- * and list; here, their containers, captures and the layouts they change. */
-
 static void win_new(struct wl_toplevel *t)
 {
     ((struct window *)t)->ow.cap.done = 1;
@@ -181,8 +179,8 @@ static void win_new(struct wl_toplevel *t)
 static void win_closed(struct wl_toplevel *t)
 {
     struct window *w = (struct window *)t;
-    if (pressed.win == w) pressed.button = 0, pressed.win = NULL;
-    if (touching.win == w) touching.id = -1, touching.win = NULL;
+    if (pressed.origin.win == w) pressed.origin = (struct hit){0};
+    if (touching.origin.win == w) touching.origin = (struct hit){0};
     wl_capture_free(&w->ow.cap);
     wl_image_free(&w->ow.img);
     wl_image_free(&w->scaled);
@@ -332,7 +330,7 @@ static void label(uint32_t *px, int W, int H, int cx, int y, int width, const ch
  * at the bottom of the windows' area (KDE's downGestureProgress). */
 static double down_progress(void)
 {
-    struct output *o = touching.o;
+    struct output *o = touching.origin.out;
     double bottom = o->heap_bottom / (wl_layer_scale(&o->lo) / 120.0);
     double from = bottom - touching.y0, now = bottom - touching.y;
     return from <= 0 ? 0 : 1 - fmin(fmax(now / from, 0), 1);
@@ -373,7 +371,7 @@ static void draw(struct wl_layer_output *lo, void *arg)
     for (int pass = 0; pass < 2; pass++) { /* the window dragged over the others */
         for (int i = 0; i < n; i++) {
             struct window *w = o->shown[i];
-            int dragged = touching.id >= 0 && touching.dragging && touching.o == o && touching.win == w;
+            int dragged = touching.origin.out == o && touching.dragging && touching.origin.win == w;
             if (dragged != pass) continue;
             int dx = dragged ? (int)((touching.x - touching.x0) * sc) : 0;
             int dy = dragged ? (int)((touching.y - touching.y0) * sc) : 0;
@@ -429,28 +427,24 @@ static void draw(struct wl_layer_output *lo, void *arg)
 
 /* Input */
 
-static int window_at(struct output *o, double lx, double ly, int *on_close, int *on_search)
+static struct hit hit_at(struct output *o, double lx, double ly)
 {
     ensure_layout(o);
     uint32_t s120 = wl_layer_scale(&o->lo);
     double x = lx * s120 / 120.0, y = ly * s120 / 120.0;
-    *on_close = 0;
-    if (on_search) {
-        *on_search = x >= o->field_x && x < o->field_x + o->field_w &&
-                     y >= o->field_y && y < o->field_y + o->field_h;
-        if (*on_search) return -1;
-    }
+    if (x >= o->field_x && x < o->field_x + o->field_w && y >= o->field_y && y < o->field_y + o->field_h)
+        return (struct hit){ o, NULL, HIT_SEARCH, -1 };
     int row = text_px(s120 / 120.0), under = row * 2 + row / 2;
     for (int i = 0; i < o->nshown; i++) {
         struct window *w = o->shown[i];
         if (x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + w->h + under) {
             int cx, cy, r;
             close_button(w, row, &cx, &cy, &r);
-            *on_close = r > 0 && (x - cx) * (x - cx) + (y - cy) * (y - cy) <= (double)r * r;
-            return i;
+            int close = r > 0 && (x - cx) * (x - cx) + (y - cy) * (y - cy) <= (double)r * r;
+            return (struct hit){ o, w, close ? HIT_CLOSE : HIT_WINDOW, i };
         }
     }
-    return -1;
+    return (struct hit){ o, NULL, HIT_BACKGROUND, -1 };
 }
 
 static void choose_window(struct window *w, int close)
@@ -472,15 +466,30 @@ static void choose_window(struct window *w, int close)
     finished = 1;
 }
 
+/* Begin a press hit (from == NULL) or complete a release hit (from != NULL). */
+static struct hit hit_step(const struct hit *from, struct output *o, double x, double y, int close)
+{
+    if (!from) {
+        wl_layer_keyboard_to(g.outputs, &o->lo);
+        return hit_at(o, x, y);
+    }
+    struct hit to = o ? hit_at(o, x, y) : *from;
+    if (from->out && from->out == to.out && from->win == to.win && to.region != HIT_SEARCH &&
+        (from->region == to.region || (close && from->win)))
+        choose_window(from->win, close || to.region == HIT_CLOSE);
+    return to;
+}
+
 static void pointer_hover(void)
 {
     struct output *o = pointer_output;
     if (!o) return;
-    int on_close, i = window_at(o, ptr.x, ptr.y, &on_close, NULL);
-    if (i != o->hovered || on_close != o->hover_close) {
-        o->hovered = i;
-        o->hover_close = on_close;
-        if (i >= 0) o->selected = i;
+    struct hit h = hit_at(o, ptr.x, ptr.y);
+    int close = h.region == HIT_CLOSE;
+    if (h.index != o->hovered || close != o->hover_close) {
+        o->hovered = h.index;
+        o->hover_close = close;
+        if (h.index >= 0) o->selected = h.index;
         o->lo.dirty = 1;
     }
 }
@@ -494,17 +503,14 @@ static void pointer_reset(void)
         pointer_output->lo.dirty = 1;
     }
     ptr.out = NULL;
-    memset(&pressed, 0, sizeof pressed);
+    pressed.origin = (struct hit){0};
 }
 
 static void pointer_motion(struct wl_layer_pointer *lp, uint32_t time)
 {
     (void)time;
     if (!lp->out) return;
-    if (touched) { /* KDE: the close buttons only under the pointer again */
-        touched = 0;
-        wl_layer_dirty_all(g.outputs);
-    }
+    if (touched) { touched = 0; wl_layer_dirty_all(g.outputs); }
     pointer_hover();
 }
 
@@ -513,27 +519,17 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
     (void)serial; (void)time;
     if (finished || (button != BTN_LEFT && button != BTN_MIDDLE)) return;
     struct output *o = (struct output *)lp->out;
-    if (!o || !o->lo.layer || lp->x < 0 || lp->y < 0 || lp->x >= o->lo.w || lp->y >= o->lo.h) {
-        if (pressed.button == button) memset(&pressed, 0, sizeof pressed);
-        return;
+    int valid = o && o->lo.layer && lp->x >= 0 && lp->y >= 0 && lp->x < o->lo.w && lp->y < o->lo.h;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED && valid) {
+        if (!pressed.origin.out) {
+            pressed.origin = hit_step(NULL, o, lp->x, lp->y, 0);
+            pressed.button = button;
+        }
+    } else if (pressed.origin.out && pressed.button == button) {
+        struct hit from = pressed.origin;
+        pressed.origin = (struct hit){0};
+        if (valid) hit_step(&from, o, lp->x, lp->y, button == BTN_MIDDLE);
     }
-    int on_search = 0, on_close = 0, i = window_at(o, lp->x, lp->y, &on_close, &on_search);
-    struct window *w = i >= 0 ? o->shown[i] : NULL;
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        if (pressed.button) return;
-        wl_layer_keyboard_to(g.outputs, &o->lo);
-        pressed.button = button;
-        pressed.output = o;
-        pressed.win = w;
-        pressed.on_close = on_close;
-        pressed.on_search = on_search;
-        return;
-    }
-    if (pressed.button != button) return;
-    int same = pressed.output == o && pressed.win == w && pressed.on_search == on_search &&
-               (button == BTN_MIDDLE || pressed.on_close == on_close);
-    memset(&pressed, 0, sizeof pressed);
-    if (same && !on_search) choose_window(w, button == BTN_MIDDLE || on_close);
 }
 
 static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, struct wl_surface *s,
@@ -541,51 +537,43 @@ static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t
 {
     (void)data; (void)t; (void)serial; (void)time;
     struct output *o = (struct output *)wl_layer_output_of(g.outputs, s);
-    if (finished || touching.id >= 0 || !o || !o->lo.layer) return; /* one finger at a time */
-    wl_layer_keyboard_to(g.outputs, &o->lo);
+    if (finished || touching.origin.out || !o || !o->lo.layer) return;
     touched = 1;
     touching.id = id;
-    touching.o = o;
     touching.x0 = touching.x = wl_fixed_to_double(x);
     touching.y0 = touching.y = wl_fixed_to_double(y);
-    int i = window_at(o, touching.x, touching.y, &touching.on_close, &touching.on_search);
-    touching.win = i >= 0 ? o->shown[i] : NULL;
+    touching.origin = hit_step(NULL, o, touching.x, touching.y, 0);
     touching.dragging = 0;
     o->hovered = -1;
-    wl_layer_dirty_all(g.outputs); /* the close buttons */
+    wl_layer_dirty_all(g.outputs);
 }
 
 static void touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
     (void)data; (void)t; (void)time;
-    if (id != touching.id) return;
+    if (!touching.origin.out || id != touching.id) return;
     touching.x = wl_fixed_to_double(x);
     touching.y = wl_fixed_to_double(y);
-    if (!touching.dragging && touching.win &&
+    if (!touching.dragging && touching.origin.win &&
         hypot(touching.x - touching.x0, touching.y - touching.y0) > DRAG_START)
         touching.dragging = 1;
-    if (touching.dragging) touching.o->lo.dirty = 1;
+    if (touching.dragging) touching.origin.out->lo.dirty = 1;
 }
 
 static void touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id)
 {
     (void)data; (void)t; (void)serial; (void)time;
-    if (id != touching.id) return;
-    if (touching.dragging) {
-        if (touching.win && down_progress() > 0.6) choose_window(touching.win, 1);
-    } else if (!touching.on_search) {
-        choose_window(touching.win, touching.on_close);
-    }
-    touching.o->lo.dirty = 1; /* the window dragged back in its place */
-    touching.id = -1;
-    touching.dragging = 0;
+    if (!touching.origin.out || id != touching.id) return;
+    struct hit origin = touching.origin;
+    if (!touching.dragging || down_progress() > 0.6) hit_step(&origin, NULL, 0, 0, touching.dragging);
+    origin.out->lo.dirty = 1;
+    touching.origin = (struct hit){0};
 }
 
 static void touch_cancel(void *data, struct wl_touch *t)
 {
     (void)data; (void)t;
-    touching.id = -1;
-    touching.dragging = 0;
+    touching.origin = (struct hit){0};
     wl_layer_dirty_all(g.outputs);
 }
 
@@ -725,7 +713,7 @@ static struct wl_layer_output *overview_focus(struct wl_overlay_globals *globals
 static int test_input = 1;
 
 /* Tests only (no virtual touch screen in wlroots): touch from stdin:
- * "down WxH X Y", "motion X Y", "up". */
+ * "down WxH X Y", "motion X Y", "up", "cancel". */
 static void overview_events(const struct pollfd *extra, void *arg)
 {
     (void)arg;
@@ -749,6 +737,8 @@ static void overview_events(const struct pollfd *extra, void *arg)
             touch_motion(NULL, NULL, 0, 1, wl_fixed_from_double(x), wl_fixed_from_double(y));
         } else if (strcmp(line, "up") == 0) {
             touch_up(NULL, NULL, 0, 0, 1);
+        } else if (strcmp(line, "cancel") == 0) {
+            touch_cancel(NULL, NULL);
         }
         line = end + 1;
     }

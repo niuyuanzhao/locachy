@@ -431,11 +431,43 @@ static int enter_phase(enum attempt_state phase)
     return 0;
 }
 
-/* Fresh key, plaintext pair (made here, in the home namespace, so the end
- * extdisplay keeps never references the session namespace), and the pump.
- * Discovery advertises the code only once the listener exists. */
-static const char *start_attempt(void)
+/* A netlink event can advance preparation; expiry can also run one half of
+ * a carrier bounce. Always recheck identity before changing the link. */
+static const char *prepare_link(int expired)
 {
+    struct link_info info;
+    int carrier = L.state == WAIT_CARRIER, kicked = 0, other = 0;
+    if (!expired && carrier && L.link_bouncing) return NULL;
+    if (expired && !carrier) return phases[L.state].expiry;
+    for (;;) {
+        if (nl_links(L.nl_sess, L.sess_ifindex, &info, 1) <= 0 || !same_device(&info, L.id.address))
+            return EXTDISPLAY_BROKER_RETRY "the cable interface disappeared";
+        if (!expired || (!L.link_bouncing && (info.flags & IFF_LOWER_UP))) break;
+        int up = L.link_bouncing;
+        L.link_bouncing = 0;
+        if (!up) broker_log("bouncing %s to restart ThunderboltIP login (attempt %d)", L.name, L.carrier_kicks + 1);
+        if (nl_link_set(L.nl_sess, L.sess_ifindex, up) < 0)
+            return up ? "cannot bring the interface up" : "cannot reset the interface";
+        (void)nl_drain_events(L.nl_mon, L.sess_ifindex, NL_EV_LINK | NL_EV_ADDRESS);
+        L.link_bouncing = !up;
+        if (!up) {
+            L.deadline = base_monotonic_ms() + BROKER_CARRIER_BOUNCE_MS;
+            return NULL;
+        }
+        L.carrier_kicks++;
+        kicked = 1;
+        expired = 0; /* check the link again after bringing it up */
+    }
+    if (!(info.flags & IFF_LOWER_UP)) {
+        if (kicked) L.deadline = L.carrier_kicks < BROKER_CARRIER_MAX_KICKS ? base_monotonic_ms() + BROKER_CARRIER_KICK_MS : 0;
+        return carrier ? NULL : EXTDISPLAY_BROKER_RETRY "the cable link went down while preparing";
+    }
+    if (carrier) enter_phase(WAIT_ADDRESS);
+    int found = nl_linklocal(L.nl_sess, L.sess_ifindex, &L.linklocal, &other);
+    if (found < 0) return EXTDISPLAY_BROKER_RETRY "cannot read the interface addresses";
+    if (!L.shared && (other || nl_default_route(L.nl_sess) != 0))
+        return "the session namespace is not link-local only";
+    if (!found) return NULL;
     struct pump_args a;
     memset(&a, 0, sizeof a);
     int plain[2] = { -1, -1 }, status[2] = { -1, -1 };
@@ -464,7 +496,7 @@ static const char *start_attempt(void)
             struct json_object *rec = read_private_json(fpath);
             if (!rec) continue;
             /* Validate per locachy_peers.py _validate_peer_record. */
-            static const char *const scopes_known[] = { "extdisplay", "compute" };
+            static const char *const scopes_known[] = { "extdisplay", "compute", "hid", "camera" };
             struct extdisplay_broker_peer_key *pk = &a.key.peers[a.key.peer_count];
             struct json_object *scopes = jobj_arr(rec, "scopes");
             const char *peer_id = jobj_str_strict(rec, "peer_id"), *ident = jobj_str_strict(rec, "extdisplay_identity");
@@ -540,161 +572,63 @@ out:
     return error;
 }
 
-/* A netlink event can advance preparation; expiry can also run one half of
- * a carrier bounce. Always recheck identity before changing the link. */
-static const char *prepare_link(int expired)
+/* Read the address and carrier from one link snapshot. The parent path
+ * remains part of the identity used to return a moved interface. */
+static int read_link_identity(int nl, const char *name, int ifindex, struct identity *id, int *carrier)
 {
     struct link_info info;
-    int carrier = L.state == WAIT_CARRIER, kicked = 0, other = 0;
-    if (!expired && carrier && L.link_bouncing) return NULL;
-    if (expired && !carrier) return phases[L.state].expiry;
-    for (;;) {
-        if (nl_links(L.nl_sess, L.sess_ifindex, &info, 1) <= 0 || !same_device(&info, L.id.address))
-            return EXTDISPLAY_BROKER_RETRY "the cable interface disappeared";
-        if (!expired || (!L.link_bouncing && (info.flags & IFF_LOWER_UP))) break;
-        int up = L.link_bouncing;
-        L.link_bouncing = 0;
-        if (!up) broker_log("bouncing %s to restart ThunderboltIP login (attempt %d)", L.name, L.carrier_kicks + 1);
-        if (nl_link_set(L.nl_sess, L.sess_ifindex, up) < 0)
-            return up ? "cannot bring the interface up" : "cannot reset the interface";
-        (void)nl_drain_events(L.nl_mon, L.sess_ifindex, NL_EV_LINK | NL_EV_ADDRESS);
-        L.link_bouncing = !up;
-        if (!up) {
-            L.deadline = base_monotonic_ms() + BROKER_CARRIER_BOUNCE_MS;
-            return NULL;
-        }
-        L.carrier_kicks++;
-        kicked = 1;
-        expired = 0; /* check the link again after bringing it up */
-    }
-    if (!(info.flags & IFF_LOWER_UP)) {
-        if (kicked) L.deadline = L.carrier_kicks < BROKER_CARRIER_MAX_KICKS ? base_monotonic_ms() + BROKER_CARRIER_KICK_MS : 0;
-        return carrier ? NULL : EXTDISPLAY_BROKER_RETRY "the cable link went down while preparing";
-    }
-    if (carrier) enter_phase(WAIT_ADDRESS);
-    int found = nl_linklocal(L.nl_sess, L.sess_ifindex, &L.linklocal, &other);
-    if (found < 0) return EXTDISPLAY_BROKER_RETRY "cannot read the interface addresses";
-    if (!L.shared && (other || nl_default_route(L.nl_sess) != 0))
-        return "the session namespace is not link-local only";
-    if (!found) return NULL;
-    return start_attempt();
+    char path[PATH_MAX], real[PATH_MAX];
+    memset(id, 0, sizeof *id);
+    if (ifindex <= 0 || !valid_ifname(name) || nl_links(nl, ifindex, &info, 1) != 1 || strcmp(info.name, name)) return -1;
+    if (format_hwaddr(&info, id->address, sizeof id->address) < 0) return -1;
+    snprintf(path, sizeof path, "/sys/class/net/%s/device", name);
+    if (!realpath(path, real)) strcpy(id->device, "-");
+    else if (strlen(real) < sizeof id->device) strcpy(id->device, real);
+    else return -1;
+    if (carrier) *carrier = (info.flags & (IFF_UP | IFF_LOWER_UP)) == (IFF_UP | IFF_LOWER_UP);
+    return 0;
 }
 
-static const char *lease_start(const char *name, int expected_index, const char *expected_address)
+/* Run only in the selected session namespace: before moving a link into a
+ * fresh namespace (iface == NULL), or on the single link after selection.
+ * A shared namespace must never receive the all/default settings. */
+static int set_lease_sysctls(const char *iface)
 {
-    char driver[64];
-    struct link_info info, links[8];
-    int was_up_no_carrier = 0;
-    if (L.moved && L.nl_sess >= 0) {
-        if (!strcmp(name, L.name) && L.ifindex == expected_index && !strcmp(L.id.address, expected_address) &&
-            nl_links(L.nl_sess, L.sess_ifindex, &info, 1) > 0 && same_device(&info, L.id.address)) goto wait_carrier;
-        lease_release(NULL);
-    }
-    if (!valid_ifname(name) || sysfs_driver(name, driver, sizeof driver) < 0 || strcmp(driver, BROKER_DRIVER) != 0)
-        return "not a Thunderbolt/USB4 network interface";
-    memcpy(L.name, name, strlen(name) + 1); /* valid_ifname: below IFNAMSIZ */
-    if ((L.ifindex = sysfs_ifindex(name)) < 0 || identity_of(nl_home, name, L.ifindex, &L.id) < 0)
-        return "cannot identify the interface";
-    if (L.ifindex != expected_index || strcmp(L.id.address, expected_address))
-        return "the selected interface changed; choose it again";
-    stale_check();
-    char path[PATH_MAX]; /* an unfinished lease of this device on record */
-    if (record_path(L.id.address, path, sizeof path) == 0 && access(path, F_OK) == 0) {
-        return EXTDISPLAY_BROKER_RETRY "the previous lease of this device did not end cleanly; it is not back in locachy-net yet";
-    }
-    if (shared_netns_mode) {
-        /* Shared-link mode (Thunderbolt decoupling): leave the thunderbolt-net
-         * interface in locachy-net so service_compute and other host-to-host
-         * links continue using it concurrently. The TLS pump still binds
-         * strictly to fe80::%ifindex + SO_BINDTOIFINDEX inside its sandbox. */
-        L.shared = 1;
-        L.sess_ns = home_ns;
-        L.nl_sess = nl_home;
-        L.sess_ifindex = L.ifindex;
-        L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
-        if (L.nl_mon < 0) return "cannot monitor the link";
-        was_up_no_carrier = nl_links(L.nl_sess, L.sess_ifindex, &links[0], 1) > 0 &&
-                            (links[0].flags & IFF_UP) && !(links[0].flags & IFF_LOWER_UP);
-    } else {
-        /* Write the lease record atomically before moving the device out of locachy-net. */
-        char text[1024], record_lock[PATH_MAX + sizeof ".lock"];
-        int rn = snprintf(text, sizeof text, "extdisplay-broker-lease 1\nboot %s\nname %s\nifindex %d\naddress %s\ndevice %s\n",
-                          boot_id, L.name, L.ifindex, L.id.address, L.id.device);
-        if (rn <= 0 || (size_t)rn >= sizeof text || record_path(L.id.address, path, sizeof path) < 0)
-            return "cannot record the lease";
-        int rc = conf_write_atomic(path, text, (size_t)rn, 0600);
-        /* The broker holds the state-directory lock for its lifetime. No other
-         * broker can be waiting on this transaction's auxiliary lock. */
-        snprintf(record_lock, sizeof record_lock, "%s.lock", path);
-        if (unlink(record_lock) < 0 && errno != ENOENT) broker_log("cannot remove the lease record lock");
-        L.recorded = rc == 0 || access(path, F_OK) == 0;
-        if (rc < 0) return "cannot record the lease";
-        /* Create a fresh session network namespace with conservative sysctl defaults. */
-        if (unshare(CLONE_NEWNET) < 0) return "cannot create the session namespace";
-        L.sess_ns = open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC);
-        L.nl_sess = nl_open(0);
-        L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
-        int ok = L.sess_ns >= 0 && L.nl_sess >= 0 && L.nl_mon >= 0;
-        static const struct { const char *family, *key; int defaults_only; } sysctls[] = {
-            { "ipv4", "accept_redirects", 0 }, { "ipv6", "forwarding", 0 }, { "ipv6", "accept_ra", 0 },
-            { "ipv6", "autoconf", 0 }, { "ipv6", "accept_redirects", 0 },
-            { "ipv6", "router_solicitations", 1 }, { "ipv6", "use_tempaddr", 1 },
-        };
-        if (ok && base_write_file(AT_FDCWD, "/proc/sys/net/ipv4/ip_forward", "0") < 0) {
-            broker_log("cannot set /proc/sys/net/ipv4/ip_forward");
-            ok = 0;
-        }
-        for (size_t i = 0; ok && i < sizeof sysctls / sizeof sysctls[0]; i++) {
-            for (int d = sysctls[i].defaults_only; ok && d <= 1; d++) {
-                snprintf(path, sizeof path, "/proc/sys/net/%s/conf/%s/%s", sysctls[i].family,
-                         d ? "default" : "all", sysctls[i].key);
-                ok = base_write_file(AT_FDCWD, path, "0") == 0;
-                if (!ok) broker_log("cannot set %s", path);
+    enum { ALL = 1, DEFAULT = 2, IFACE = 4 };
+    enum { REDIRECTS4, FORWARD, RA, AUTOCONF, REDIRECTS6, SOLICITATIONS, TEMPADDR };
+    static const struct { const char *family, *key; unsigned scope; } sysctls[] = {
+        [REDIRECTS4]    = { "ipv4", "accept_redirects", ALL | DEFAULT },
+        [FORWARD]       = { "ipv6", "forwarding", ALL | DEFAULT | IFACE },
+        [RA]            = { "ipv6", "accept_ra", ALL | DEFAULT | IFACE },
+        [AUTOCONF]      = { "ipv6", "autoconf", ALL | DEFAULT | IFACE },
+        [REDIRECTS6]    = { "ipv6", "accept_redirects", ALL | DEFAULT | IFACE },
+        [SOLICITATIONS] = { "ipv6", "router_solicitations", DEFAULT },
+        [TEMPADDR]      = { "ipv6", "use_tempaddr", DEFAULT },
+    };
+    static const unsigned iface_order[] = { RA, AUTOCONF, FORWARD, REDIRECTS6 };
+    const struct { const char *name; unsigned bit; } scopes[] = {
+        { "all", ALL }, { "default", DEFAULT }, { iface, IFACE },
+    };
+    int ok = 1;
+    size_t first_scope = iface ? 2 : 0, end_scope = iface ? 3 : 2;
+    size_t count = iface ? sizeof iface_order / sizeof iface_order[0] : sizeof sysctls / sizeof sysctls[0];
+    for (size_t i = 0; i < count; i++) {
+        size_t row = iface ? iface_order[i] : i;
+        for (size_t j = first_scope; j < end_scope; j++) {
+            if (!(sysctls[row].scope & scopes[j].bit)) continue;
+            char path[PATH_MAX];
+            snprintf(path, sizeof path, "/proc/sys/net/%s/conf/%s/%s",
+                     sysctls[row].family, scopes[j].name, sysctls[row].key);
+            if (base_write_file(AT_FDCWD, path, "0") < 0) {
+                if (!iface) { broker_log("cannot set %s", path); return 0; }
+                ok = 0;
             }
         }
-        if (setns(home_ns, CLONE_NEWNET) < 0) goto stranded;
-        if (!ok) return "cannot create the session namespace";
-        if (nl_link_move(nl_home, L.ifindex, L.sess_ns, NULL) < 0) return "cannot move the interface";
-        L.moved = 1;
-        /* The only device there besides loopback, and still the same one. */
-        int n = nl_links(L.nl_sess, 0, links, 8);
-        for (int i = 0; i < n; i++) {
-            if (links[i].type == ARPHRD_LOOPBACK) continue;
-            if (L.sess_ifindex || !same_device(&links[i], L.id.address)) return "the interface changed while moving";
-            L.sess_ifindex = links[i].ifindex;
-        }
-        if (!L.sess_ifindex) return "the interface changed while moving";
     }
-    {
-        /* Per-device IPv6 settings inside the session namespace. */
-        static const char *const keys[] = { "accept_ra", "autoconf", "forwarding", "accept_redirects" };
-        int ok = 1;
-        if (setns(L.sess_ns, CLONE_NEWNET) < 0) return "cannot set the interface's IPv6 settings";
-        for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
-            snprintf(path, sizeof path, "/proc/sys/net/ipv6/conf/%s/%s", L.name, keys[i]);
-            if (base_write_file(AT_FDCWD, path, "0") < 0) ok = 0;
-        }
-        if (setns(home_ns, CLONE_NEWNET) < 0) goto stranded;
-        if (!ok) return "cannot set the interface's IPv6 settings";
-    }
-    if (nl_link_set(L.nl_sess, L.sess_ifindex, 1) < 0) return "cannot bring the interface up";
-wait_carrier:
-    (void)nl_drain_events(L.nl_mon, L.sess_ifindex, NL_EV_LINK | NL_EV_ADDRESS); /* discard our own move/up events */
-    L.link_bouncing = L.carrier_kicks = 0;
-    enter_phase(WAIT_CARRIER);
-    const char *error = prepare_link(0);
-    if (!error && L.state == WAIT_CARRIER)
-        L.deadline = base_monotonic_ms() + (was_up_no_carrier ? BROKER_CARRIER_BOUNCE_MS : BROKER_CARRIER_KICK_MS);
-    return error;
-stranded:
-    broker_log("cannot return to the home namespace");
-    _exit(1); /* Dying returns the device. */
+    return ok;
 }
 
-static int compare_names(const void *a, const void *b)
-{
-    return strcmp(*(char *const *)a, *(char *const *)b);
-}
+static int compare_names(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
 static int candidates(struct candidate *out)
 {
@@ -711,13 +645,11 @@ static int candidates(struct candidate *out)
     if (dir) closedir(dir);
     qsort(sorted, (size_t)count, sizeof sorted[0], compare_names);
     for (int i = 0; i < count; i++) {
-        struct candidate c;
-        memset(&c, 0, sizeof c);
+        struct candidate c = { 0 };
         c.ifindex = sysfs_ifindex(sorted[i]);
-        if (c.ifindex < 1 || identity_of(nl_home, sorted[i], c.ifindex, &c.id) < 0) continue;
+        if (c.ifindex < 1 || read_link_identity(nl_home, sorted[i], c.ifindex, &c.id, &c.carrier) < 0) continue;
         strcpy(c.name, sorted[i]);
-        c.carrier = sysfs_carrier(sorted[i]);
-        memcpy(&out[used++], &c, sizeof c);
+        out[used++] = c;
     }
     if (L.moved && L.nl_sess >= 0 && used < EXTDISPLAY_BROKER_SCAN_MAX) {
         struct link_info info;
@@ -732,8 +664,7 @@ static int candidates(struct candidate *out)
     return used;
 }
 
-/* 0 go on, -1 control is gone. */
-static int handle_control(void)
+static int lease_control(void)
 {
     char line[EXTDISPLAY_BROKER_LINE_MAX + 2];
     ssize_t n = recv(control, line, sizeof line - 1, MSG_TRUNC);
@@ -766,8 +697,108 @@ static int handle_control(void)
             lease_release("invalid pair request");
         else {
             long value = strtol(index, &end, 10);
-            const char *error = index[0] < '1' || index[0] > '9' || *end || value < 1 || value > INT_MAX
-                ? "invalid pair identity" : lease_start(name, (int)value, address);
+            const char *error = NULL;
+            if (index[0] < '1' || index[0] > '9' || *end || value < 1 || value > INT_MAX)
+                error = "invalid pair identity";
+            else {
+                int expected_index = (int)value;
+                char driver[64], path[PATH_MAX];
+                struct link_info info, links[8];
+                int was_up_no_carrier = 0;
+                if (L.moved && L.nl_sess >= 0) {
+                    if (!strcmp(name, L.name) && L.ifindex == expected_index && !strcmp(L.id.address, address) &&
+                        nl_links(L.nl_sess, L.sess_ifindex, &info, 1) > 0 && same_device(&info, L.id.address)) goto wait_carrier;
+                    lease_release(NULL);
+                }
+                if (!valid_ifname(name) || sysfs_driver(name, driver, sizeof driver) < 0 || strcmp(driver, BROKER_DRIVER) != 0)
+                    error = "not a Thunderbolt/USB4 network interface";
+                else {
+                    memcpy(L.name, name, strlen(name) + 1); /* valid_ifname: below IFNAMSIZ */
+                    if ((L.ifindex = sysfs_ifindex(name)) < 0 || read_link_identity(nl_home, name, L.ifindex, &L.id, NULL) < 0)
+                        error = "cannot identify the interface";
+                    else if (L.ifindex != expected_index || strcmp(L.id.address, address))
+                        error = "the selected interface changed; choose it again";
+                    else {
+                        stale_check();
+                        if (record_path(L.id.address, path, sizeof path) == 0 && access(path, F_OK) == 0)
+                            error = EXTDISPLAY_BROKER_RETRY "the previous lease of this device did not end cleanly; it is not back in locachy-net yet";
+                        else if (shared_netns_mode) {
+                            /* Shared-link mode (Thunderbolt decoupling): leave the thunderbolt-net
+                             * interface in locachy-net so service_compute and other host-to-host
+                             * links continue using it concurrently. The TLS pump still binds
+                             * strictly to fe80::%ifindex + SO_BINDTOIFINDEX inside its sandbox. */
+                            L.shared = 1;
+                            L.sess_ns = home_ns;
+                            L.nl_sess = nl_home;
+                            L.sess_ifindex = L.ifindex;
+                            L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
+                            if (L.nl_mon < 0) error = "cannot monitor the link";
+                            else was_up_no_carrier = nl_links(L.nl_sess, L.sess_ifindex, &links[0], 1) > 0 &&
+                                                     (links[0].flags & IFF_UP) && !(links[0].flags & IFF_LOWER_UP);
+                        } else {
+                            /* Write the lease record atomically before moving the device out of locachy-net. */
+                            char text[1024], record_lock[PATH_MAX + sizeof ".lock"];
+                            int rn = snprintf(text, sizeof text, "extdisplay-broker-lease 1\nboot %s\nname %s\nifindex %d\naddress %s\ndevice %s\n",
+                                              boot_id, L.name, L.ifindex, L.id.address, L.id.device);
+                            if (rn <= 0 || (size_t)rn >= sizeof text || record_path(L.id.address, path, sizeof path) < 0)
+                                error = "cannot record the lease";
+                            else {
+                                int rc = conf_write_atomic(path, text, (size_t)rn, 0600);
+                                snprintf(record_lock, sizeof record_lock, "%s.lock", path);
+                                if (unlink(record_lock) < 0 && errno != ENOENT) broker_log("cannot remove the lease record lock");
+                                L.recorded = rc == 0 || access(path, F_OK) == 0;
+                                if (rc < 0) error = "cannot record the lease";
+                                else if (unshare(CLONE_NEWNET) < 0) error = "cannot create the session namespace";
+                                else {
+                                    L.sess_ns = open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC);
+                                    L.nl_sess = nl_open(0);
+                                    L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
+                                    int ok = L.sess_ns >= 0 && L.nl_sess >= 0 && L.nl_mon >= 0;
+                                    if (ok && base_write_file(AT_FDCWD, "/proc/sys/net/ipv4/ip_forward", "0") < 0) {
+                                        broker_log("cannot set /proc/sys/net/ipv4/ip_forward");
+                                        ok = 0;
+                                    }
+                                    if (ok) ok = set_lease_sysctls(NULL);
+                                    if (setns(home_ns, CLONE_NEWNET) < 0) goto stranded;
+                                    if (!ok) error = "cannot create the session namespace";
+                                    else if (nl_link_move(nl_home, L.ifindex, L.sess_ns, NULL) < 0) error = "cannot move the interface";
+                                    else {
+                                        L.moved = 1;
+                                        int nl_n = nl_links(L.nl_sess, 0, links, 8);
+                                        for (int i = 0; i < nl_n; i++) {
+                                            if (links[i].type == ARPHRD_LOOPBACK) continue;
+                                            if (L.sess_ifindex || !same_device(&links[i], L.id.address)) {
+                                                error = "the interface changed while moving";
+                                                break;
+                                            }
+                                            L.sess_ifindex = links[i].ifindex;
+                                        }
+                                        if (!error && !L.sess_ifindex) error = "the interface changed while moving";
+                                    }
+                                }
+                            }
+                        }
+                        if (!error) {
+                            if (setns(L.sess_ns, CLONE_NEWNET) < 0) error = "cannot set the interface's IPv6 settings";
+                            else {
+                                int ok = set_lease_sysctls(L.name);
+                                if (setns(home_ns, CLONE_NEWNET) < 0) goto stranded;
+                                if (!ok) error = "cannot set the interface's IPv6 settings";
+                                else if (nl_link_set(L.nl_sess, L.sess_ifindex, 1) < 0) error = "cannot bring the interface up";
+                            }
+                        }
+                    }
+                }
+                if (!error) {
+wait_carrier:
+                    (void)nl_drain_events(L.nl_mon, L.sess_ifindex, NL_EV_LINK | NL_EV_ADDRESS);
+                    L.link_bouncing = L.carrier_kicks = 0;
+                    enter_phase(WAIT_CARRIER);
+                    error = prepare_link(0);
+                    if (!error && L.state == WAIT_CARRIER)
+                        L.deadline = base_monotonic_ms() + (was_up_no_carrier ? BROKER_CARRIER_BOUNCE_MS : BROKER_CARRIER_KICK_MS);
+                }
+            }
             if (error) lease_release(error);
         }
     } else if (!strcmp(line, "cancel")) {
@@ -782,6 +813,9 @@ static int handle_control(void)
         send_line(-1, EXTDISPLAY_BROKER_ERROR "unknown command");
     }
     return 0;
+stranded:
+    broker_log("cannot return to the home namespace");
+    _exit(1); /* Dying returns the device. */
 }
 
 static int check_carrier_lost(int allow_transient)
@@ -793,52 +827,6 @@ static int check_carrier_lost(int allow_transient)
     if (nl_links(L.nl_sess, L.sess_ifindex, &info, 1) <= 0 || (info.flags & up) != up) return 1;
     if (lost > 0) broker_log("transient carrier event on %s ignored (link is up)", L.name);
     return 0;
-}
-
-static void handle_status(void)
-{
-    char line[256];
-    ssize_t n = recv(L.status, line, sizeof line - 1, 0);
-    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
-    if (n <= 0) {
-        /* The pump is gone without saying why. */
-        end_attempt("error");
-        return;
-    }
-    line[n] = 0;
-    int pairing = L.state == ATTEMPT || L.state == DISCOVERY;
-    if (!strcmp(line, "listening") && L.state == STARTING) {
-        int started = extdisplay_discovery_start_ex(&L.discovery, L.sess_ns, L.sess_ifindex, L.name, &L.linklocal,
-                                                    L.code, host_id[0] ? host_id : NULL, L.paired_only);
-        OPENSSL_cleanse(L.code, sizeof L.code);
-        if (started < 0) lease_release("cannot start cable discovery");
-        else enter_phase(DISCOVERY);
-    } else if (pairing && !strcmp(line, "paired")) {
-        extdisplay_discovery_stop(&L.discovery);
-        /* The handshake can finish before the discovery-ready signal. */
-        if ((L.state == DISCOVERY && enter_phase(ATTEMPT) < 0) || L.front < 0 || send_line(L.front, "paired") < 0) {
-            end_attempt("error");
-            return;
-        }
-        close(L.front);
-        L.front = -1;
-        enter_phase(SESSION);
-    } else if (pairing && (!strcmp(line, "handshake-failed") || !strcmp(line, "timeout"))) {
-        end_attempt(line);
-    } else if (!strncmp(line, "closed", 6)) {
-        /* The peer closed, or the stream or TLS failed: extdisplay sees EOF on its
-         * stream too; the attempt's one "ended" says so and the device goes
-         * back now. The fixed reasons have no separate "closed". */
-        broker_log("session %s", line);
-        end_attempt("error");
-    } else if (!strncmp(line, "error ", 6)) {
-        broker_log("pump: %s", line + 6);
-        end_attempt("error");
-#ifdef EXTDISPLAY_BROKER_TEST_PROBES
-    } else if (!strncmp(line, "probe ", 6)) {
-        broker_log("pump %s", line);
-#endif
-    }
 }
 
 static void __attribute__((noreturn)) startup_fail(const char *text)
@@ -964,7 +952,7 @@ int main(int argc, char **argv)
         int quit = pending != 0 || (p[1].revents & (POLLHUP | POLLERR | POLLNVAL));
         if (pending < 0) broker_log("cannot read signals: %s", strerror(errno));
         if (!quit && (p[0].revents & (POLLIN | POLLHUP | POLLERR))) {
-            if (handle_control() == 0) continue; /* the lease may have changed */
+            if (lease_control() == 0) continue; /* the lease may have changed */
             quit = 1;
         }
         if (quit) {
@@ -983,7 +971,34 @@ int main(int argc, char **argv)
                 changed = count != previous_count || memcmp(now, previous, sizeof previous) != 0;
             }
         }
-        if (L.status >= 0 && p[2].fd == L.status && (p[2].revents & (POLLIN | POLLHUP | POLLERR))) handle_status();
+        if (L.status >= 0 && p[2].fd == L.status && (p[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char line[256];
+            ssize_t n = recv(L.status, line, sizeof line - 1, 0);
+            if (n <= 0) {
+                if (n == 0 || (errno != EINTR && errno != EAGAIN)) end_attempt("error");
+            } else {
+                line[n] = 0;
+                int pairing = L.state == ATTEMPT || L.state == DISCOVERY;
+                if (!strcmp(line, "listening") && L.state == STARTING) {
+                    int started = extdisplay_discovery_start_ex(&L.discovery, L.sess_ns, L.sess_ifindex, L.name, &L.linklocal,
+                                                                L.code, host_id[0] ? host_id : NULL, L.paired_only);
+                    OPENSSL_cleanse(L.code, sizeof L.code);
+                    if (started < 0) lease_release("cannot start cable discovery");
+                    else enter_phase(DISCOVERY);
+                } else if (pairing && !strcmp(line, "paired")) {
+                    extdisplay_discovery_stop(&L.discovery);
+                    if ((L.state == DISCOVERY && enter_phase(ATTEMPT) < 0) || L.front < 0 || send_line(L.front, "paired") < 0)
+                        end_attempt("error");
+                    else { close(L.front); L.front = -1; enter_phase(SESSION); }
+                } else if (pairing && (!strcmp(line, "handshake-failed") || !strcmp(line, "timeout")))
+                    end_attempt(line);
+                else if (!strncmp(line, "closed", 6)) { broker_log("session %s", line); end_attempt("error"); }
+                else if (!strncmp(line, "error ", 6)) { broker_log("pump: %s", line + 6); end_attempt("error"); }
+#ifdef EXTDISPLAY_BROKER_TEST_PROBES
+                else if (!strncmp(line, "probe ", 6)) broker_log("pump %s", line);
+#endif
+            }
+        }
         const char *prep_error = NULL;
         if (L.nl_mon >= 0 && p[3].fd == L.nl_mon && (p[3].revents & (POLLIN | POLLERR))) {
             if (L.state == WAIT_CARRIER || L.state == WAIT_ADDRESS) {

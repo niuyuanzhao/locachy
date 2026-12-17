@@ -17,16 +17,6 @@
 #include "wl-toplevel.h"
 #include "wl-client.h"
 
-static void wl_toplevel_decode_state(struct wl_array *states, int *activated, int *minimized)
-{
-    uint32_t *s;
-    *activated = *minimized = 0;
-    wl_array_for_each(s, states) {
-        if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) *activated = 1;
-        else if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) *minimized = 1;
-    }
-}
-
 static void wl_toplevel_resolve_owner(struct wl_toplevel *t)
 {
 #ifdef CONFIG_GIO
@@ -37,24 +27,6 @@ static void wl_toplevel_resolve_owner(struct wl_toplevel *t)
 #else
     (void)t;
 #endif
-}
-
-static void wl_toplevel_output_enter(struct wl_toplevel *t, struct wl_output *o)
-{
-    for (int i = 0; i < t->noutputs; i++) {
-        if (t->outputs[i] == o) return;
-    }
-    if (t->noutputs < WL_TOPLEVEL_OUTPUTS) t->outputs[t->noutputs++] = o;
-}
-
-static void wl_toplevel_output_leave(struct wl_toplevel *t, struct wl_output *o)
-{
-    for (int i = 0; i < t->noutputs; i++) {
-        if (t->outputs[i] == o) {
-            t->outputs[i] = t->outputs[--t->noutputs];
-            break;
-        }
-    }
 }
 
 void wl_toplevel_drop_output(struct wl_toplevel *first, struct wl_output *o)
@@ -118,14 +90,19 @@ static void handle_output_enter(void *data, struct zwlr_foreign_toplevel_handle_
 {
     struct wl_toplevel *t = data;
     (void)h;
-    wl_toplevel_output_enter(t, o);
+    int seen = 0;
+    for (int i = 0; i < t->noutputs && !seen; i++) seen = t->outputs[i] == o;
+    if (!seen && t->noutputs < WL_TOPLEVEL_OUTPUTS) t->outputs[t->noutputs++] = o;
     HOOK(t, on_output_enter, t, o);
 }
 
 static void handle_output_leave(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o)
 {
+    struct wl_toplevel *t = data;
     (void)h;
-    wl_toplevel_output_leave(data, o);
+    for (int i = 0; i < t->noutputs; i++) {
+        if (t->outputs[i] == o) { t->outputs[i] = t->outputs[--t->noutputs]; break; }
+    }
 }
 
 static void handle_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_array *states)
@@ -133,7 +110,12 @@ static void handle_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, 
     struct wl_toplevel *t = data;
     int was = t->activated;
     (void)h;
-    wl_toplevel_decode_state(states, &t->activated, &t->minimized);
+    uint32_t *s;
+    t->activated = t->minimized = 0;
+    wl_array_for_each(s, states) {
+        if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) t->activated = 1;
+        else if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) t->minimized = 1;
+    }
     HOOK(t, on_state, t, was);
 }
 

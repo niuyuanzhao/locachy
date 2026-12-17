@@ -1,0 +1,57 @@
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,6 +1,7 @@
+ labwc_sources = files(
+   'locachy-clipboard.c',
+   'locachy-drop.c',
++  'locachy-vout.c',
+   'action.c',
+   'buffer.c',
+   'debug.c',
+--- a/src/server.c
++++ b/src/server.c
+@@ -65,6 +65,7 @@
+ #include "labwc.h"
+ #include "locachy-clipboard.h"
+ #include "locachy-drop.h"
++#include "locachy-vout.h"
+ #include "layers.h"
+ #include "magnifier.h"
+ #include "menu/menu.h"
+@@ -492,6 +493,7 @@
+ 	wl_display_set_global_filter(server.wl_display, server_global_filter, NULL);
+ 	server.wl_event_loop = wl_display_get_event_loop(server.wl_display);
+ 	locachy_clipboard_init();
++	locachy_vout_init(server.wl_event_loop);
+
+ 	wlr_fixes_create(server.wl_display, 1);
+
+@@ -890,6 +892,7 @@
+ 	wl_event_source_remove(server.sigchld_source);
+
+ 	locachy_drop_finish();
++	locachy_vout_finish();
+ 	locachy_clipboard_finish();
+ 	wl_display_destroy_clients(server.wl_display);
+
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++#define _POSIX_C_SOURCE 200809L
+ #include <assert.h>
+ #include <stdbool.h>
++#include <string.h>
+ #include <strings.h>
+ #include <wlr/config.h>
+ #include <wlr/types/wlr_cursor.h>
+@@ -642,6 +644,9 @@ handle_new_virtual_pointer(struct wl_listener *listener, void *data)
+ 	device->data = input;
+ 	seat_add_device(seat, input);
+ 	if (event->suggested_output) {
++		if (!pointer->pointer.output_name && event->suggested_output->name) {
++			pointer->pointer.output_name = strdup(event->suggested_output->name);
++		}
+ 		wlr_cursor_map_input_to_output(seat->cursor, device,
+ 			event->suggested_output);
+ 	}

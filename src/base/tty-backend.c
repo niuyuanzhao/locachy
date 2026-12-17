@@ -311,8 +311,6 @@ void tty_backend_use_fds(int in_fd, int out_fd, int cols, int rows,
     T.custom_mode = force_mode;
 }
 
-void tty_backend_reset_fds(void) { T.custom_fds = T.custom_mode = 0; T.in_fd = T.out_fd = -1; }
-
 /* --- Terminal mode & geometry --- */
 
 static void query_winsize(void)
@@ -650,54 +648,7 @@ void tty_backend_close(void)
     sig_have_tio = sig_alt_screen = 0; sig_owner_pid = 0;
 }
 
-/* --- Pixel Framebuffer Flush: Kitty Graphics Protocol --- */
-
-static void kitty_send_image(const uint32_t *pixels, int w, int h, uint32_t img_id, uint32_t old_id)
-{
-    size_t npix = (size_t)w * (size_t)h, rgb_len = npix * 3;
-    uint8_t *dst = buf_grow(T.rgb_buf, &T.rgb_cap, rgb_len, 0);
-    if (!dst) return;
-    T.rgb_buf = dst;
-    for (size_t i = 0; i < npix; i++) {
-        uint32_t px = pixels[i];
-        *dst++ = (uint8_t)(px >> 16);
-        *dst++ = (uint8_t)(px >> 8);
-        *dst++ = (uint8_t)px;
-    }
-
-    const uint8_t *payload = T.rgb_buf;
-    size_t payload_len = rgb_len;
-    int compressed = 0;
-
-#ifdef CONFIG_ZLIB
-    uLongf zbound = compressBound((uLong)rgb_len);
-    uint8_t *zp = buf_grow(T.z_buf, &T.z_cap, zbound, 0);
-    if (zp) {
-        T.z_buf = zp;
-        uLongf zlen = (uLongf)T.z_cap;
-        if (compress2(T.z_buf, &zlen, T.rgb_buf, (uLong)rgb_len, Z_BEST_SPEED) == Z_OK && zlen < rgb_len) {
-            payload = T.z_buf; payload_len = (size_t)zlen; compressed = 1;
-        }
-    }
-#endif
-
-    /* Transmit in <= 3072 raw-byte chunks (= 4096 base64 chars, Kitty spec max chunk). */
-    const size_t chunk_raw = 3072;
-    size_t off = 0;
-    do {
-        size_t left = payload_len - off, take = left > chunk_raw ? chunk_raw : left;
-        int more = take < left;
-        if (off == 0)
-            out_printf("\x1b_Ga=T,f=24,t=d,i=%u,p=1,s=%d,v=%d,C=1,q=2%s,m=%d;",
-                       img_id, w, h, compressed ? ",o=z" : "", more);
-        else
-            out_printf("\x1b_Gm=%d;", more);
-        out_base64_chunk(payload + off, take);
-        out_puts("\x1b\\");
-        off += take;
-    } while (off < payload_len);
-    if (old_id) out_printf("\x1b_Ga=d,d=I,i=%u,q=2\x1b\\", old_id);
-}
+/* --- Pixel Framebuffer Flush: Kitty Graphics & Sixel --- */
 
 int tty_backend_flush_pixels(const uint32_t *pixels, int w, int h, int x0, int y0, int x1, int y1)
 {
@@ -711,17 +662,50 @@ int tty_backend_flush_pixels(const uint32_t *pixels, int w, int h, int x0, int y
         out_puts("\x1b[?2026h");
         int strips = T.cell_h_px > 0 && T.term_rows > 0 && T.term_rows <= MAX_STRIP_ROWS &&
                      h == T.term_rows * T.cell_h_px;
-        int first = strips ? y0 / T.cell_h_px : 0;
-        int last = strips ? (y1 - 1) / T.cell_h_px : 0;
+        int first = strips ? y0 / T.cell_h_px : 0, last = strips ? (y1 - 1) / T.cell_h_px : 0;
         int count = strips ? T.term_rows : 1, strip_h = strips ? T.cell_h_px : h;
         for (int r = first; r <= last && r < count; r++) {
-            unsigned id = strips ? 10u + (unsigned)r : 1u;
-            unsigned span = strips ? MAX_STRIP_ROWS : 1u;
+            unsigned id = strips ? 10u + (unsigned)r : 1u, span = strips ? MAX_STRIP_ROWS : 1u;
             uint8_t *image = &T.kitty_image[strips ? r : MAX_STRIP_ROWS];
             unsigned old = *image, next = old == 1 ? 2u : 1u;
+            uint32_t img_id = id + (next - 1) * span, old_id = old ? id + (old - 1) * span : 0;
             out_printf("\x1b[%d;1H", r + 1);
-            kitty_send_image(pixels + (size_t)r * (size_t)strip_h * (size_t)w, w, strip_h,
-                             id + (next - 1) * span, old ? id + (old - 1) * span : 0);
+            const uint32_t *sp = pixels + (size_t)r * (size_t)strip_h * (size_t)w;
+            size_t npix = (size_t)w * (size_t)strip_h, rgb_len = npix * 3;
+            uint8_t *dst = buf_grow(T.rgb_buf, &T.rgb_cap, rgb_len, 0);
+            if (dst) {
+                T.rgb_buf = dst;
+                for (size_t i = 0; i < npix; i++) {
+                    uint32_t px = sp[i];
+                    *dst++ = (uint8_t)(px >> 16); *dst++ = (uint8_t)(px >> 8); *dst++ = (uint8_t)px;
+                }
+                const uint8_t *payload = T.rgb_buf;
+                size_t payload_len = rgb_len;
+                int compressed = 0;
+#ifdef CONFIG_ZLIB
+                uLongf zbound = compressBound((uLong)rgb_len);
+                uint8_t *zp = buf_grow(T.z_buf, &T.z_cap, zbound, 0);
+                if (zp) {
+                    T.z_buf = zp;
+                    uLongf zlen = (uLongf)T.z_cap;
+                    if (compress2(T.z_buf, &zlen, T.rgb_buf, (uLong)rgb_len, Z_BEST_SPEED) == Z_OK && zlen < rgb_len) {
+                        payload = T.z_buf; payload_len = (size_t)zlen; compressed = 1;
+                    }
+                }
+#endif
+                for (size_t off = 0; off < payload_len || off == 0; ) {
+                    size_t left = payload_len - off, take = left > 3072u ? 3072u : left;
+                    int more = take < left;
+                    if (off == 0) out_printf("\x1b_Ga=T,f=24,t=d,i=%u,p=1,s=%d,v=%d,C=1,q=2%s,m=%d;",
+                                             img_id, w, strip_h, compressed ? ",o=z" : "", more);
+                    else out_printf("\x1b_Gm=%d;", more);
+                    out_base64_chunk(payload + off, take);
+                    out_puts("\x1b\\");
+                    off += take;
+                    if (!more) break;
+                }
+                if (old_id) out_printf("\x1b_Ga=d,d=I,i=%u,q=2\x1b\\", old_id);
+            }
             *image = (uint8_t)next;
         }
         out_puts("\x1b[?2026l");
@@ -1198,28 +1182,24 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
     /* Typeahead read during the capability probe (or left pending) is parsed
      * before anything else, so it is never lost behind the resize flag. */
     if (T.in_len > 0) parse_input(0);
-    if (T.shown || T.kq_len > 0) return 1;
-    if (T.eof) return -1;
-
-    int64_t deadline = timeout_ms > 0 ? base_monotonic_ms() + timeout_ms : 0;
-
+    const struct base_deadline deadline = { CLOCK_MONOTONIC, timeout_ms > 0 ? base_monotonic_ms() + timeout_ms : 0 };
+    int round = -1, extra_ready = 0, tty_event = 0;
     for (;;) {
-        if (T.shown || T.kq_len > 0) return 1;
-
-        int wait_ms = timeout_ms;
-        if (timeout_ms > 0) {
-            int64_t left = deadline - base_monotonic_ms();
-            wait_ms = left > 0 ? (int)left : 0;
+        int wait_ms = timeout_ms > 0 ? base_deadline_left_ms(&deadline) : timeout_ms;
+        int ready = T.kq_len > 0 || (T.shown && (round <= 0 || !T.eof)) ||
+                    (round > 0 && (T.mouse_ev || (!T.eof && tty_event)));
+        /* On a readable round, honor same-round fds before timers. On a
+         * timeout (or before polling), resolve an expired lone Esc first. */
+        if (!ready && !T.eof && !extra_ready && (round <= 0 || wait_ms != 0) && T.esc_since_ms > 0) {
+            const struct base_deadline esc = { CLOCK_MONOTONIC, T.esc_since_ms + ESC_TIMEOUT_MS };
+            int left = base_deadline_left_ms(&esc);
+            if (left == 0) { parse_input(1); ready = T.kq_len > 0; }
+            else if (left > 0 && (wait_ms < 0 || left < wait_ms)) wait_ms = left;
         }
-        if (T.esc_since_ms > 0) {
-            int64_t esc_left = (T.esc_since_ms + ESC_TIMEOUT_MS) - base_monotonic_ms();
-            if (esc_left <= 0) {
-                parse_input(1);
-                if (T.kq_len > 0) return 1;
-                continue;
-            }
-            if (wait_ms < 0 || esc_left < wait_ms) wait_ms = (int)esc_left;
-        }
+        if (ready) return 1;
+        if (T.eof) return -1;
+        if (extra_ready) return 2;
+        if (round >= 0 && wait_ms == 0) return 0;
 
         struct pollfd stack_pf[64];
         size_t base_n = (winch_pipe[0] >= 0) ? 2 : 1;
@@ -1231,13 +1211,12 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
         if (base_n == 2) pf[1] = (struct pollfd){ .fd = winch_pipe[0], .events = POLLIN };
         for (size_t i = 0; i < count; i++) pf[base_n + i] = extra[i];
 
-        int r = poll(pf, (nfds_t)total, wait_ms);
+        round = poll(pf, (nfds_t)total, wait_ms);
         int err = errno;
 
         short in_rev = pf[0].revents;
         short winch_rev = base_n == 2 ? pf[1].revents : 0;
-        int extra_ready = 0;
-        if (r > 0) {
+        if (round > 0) {
             for (size_t i = 0; i < count; i++) {
                 extra[i].revents = pf[base_n + i].revents;
                 if (extra[i].revents) extra_ready = 1;
@@ -1245,20 +1224,10 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
         }
         if (pf != stack_pf) free(pf);
 
-        if (r < 0) {
-            if (err == EINTR) continue;
-            return -1;
-        }
-        if (r == 0) {
-            if (T.esc_since_ms > 0 && base_monotonic_ms() >= T.esc_since_ms + ESC_TIMEOUT_MS) {
-                parse_input(1);
-                if (T.kq_len > 0) return 1;
-            }
-            if (timeout_ms == 0 || (timeout_ms > 0 && base_monotonic_ms() >= deadline)) return 0;
-            continue;
-        }
+        if (round < 0 && err != EINTR) return -1;
+        if (round <= 0) continue;
 
-        int tty_event = (winch_rev & POLLIN) != 0;
+        tty_event = (winch_rev & POLLIN) != 0;
         T.mouse_ev = 0;
         if (winch_rev & POLLIN) {
             char drain[32];
@@ -1288,12 +1257,7 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
         eof:
             if (T.in_len > 0) parse_input(1);
             T.eof = 1;
-            return (T.kq_len > 0 || T.mouse_ev) ? 1 : -1;
         }
-
-        if (T.shown || T.kq_len > 0 || T.mouse_ev || tty_event) return 1;
-        if (extra_ready) return 2;
-        if (timeout_ms == 0 || (timeout_ms > 0 && base_monotonic_ms() >= deadline)) return 0;
     }
 }
 

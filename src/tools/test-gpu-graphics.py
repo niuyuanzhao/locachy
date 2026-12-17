@@ -42,7 +42,9 @@ class GraphicsTest(unittest.TestCase):
         mock.patch.object(gpu, "FIRMWARE_LOCK", self.root / "run/firmware.lock").start()
         self.jobs = mock.patch.object(gpu, "jobs_helper").start().return_value
         self.jobs.execution_mode.return_value = "job"
-        self.uid = mock.patch.object(gpu.os, "geteuid", return_value=0).start()
+        # Stub the CLI's privilege check without inventing kernel ownership for lock files.
+        self.uid = mock.patch.object(gpu, "os", wraps=gpu.os).start().geteuid
+        self.uid.return_value = 0
         self.write = mock.patch.object(gpu, "write_value", side_effect=self.firmware_write).start()
         # base/screen.c's route (progs/gpu-route): a stand-in with its exit status.
         self.route_tool = self.root / "gpu-route"
@@ -142,6 +144,18 @@ class GraphicsTest(unittest.TestCase):
         self.jobs.submit.assert_called_once_with("gpu-graphics-dgpu", ["off"], wait=True)
         self.write.assert_not_called()
         self.assertFalse(gpu.FIRMWARE_LOCK.exists())
+
+    def test_firmware_job_refuses_aliased_lock(self):
+        self.setup_firmware()
+        lock = gpu.FIRMWARE_LOCK
+        lock.parent.mkdir()
+        lock.write_text("keep\n")
+        lock.with_suffix(".alias").hardlink_to(lock)
+        rc, _, err = self.cli("set-mux", "discrete")
+        self.assertEqual(rc, 1)
+        self.assertIn("unsafe lock file", err)
+        self.assertEqual(lock.read_text(), "keep\n")
+        self.write.assert_not_called()
 
     def test_identical_requests_are_noops_even_while_pending(self):
         self.setup_firmware(pending="1")

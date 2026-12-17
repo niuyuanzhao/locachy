@@ -523,7 +523,7 @@ static void test_rotation(void)
     single_output = 0;
     assert(screen_take(8) && noutputs == 2);
     assert(outputs[0].transform == 3 && outputs[1].transform == 1);
-    assert(width == 6 && height == 8); /* eDP-1 native 8x6 turned 270 -> 6x8 picture */
+    assert(drawing_surface->width == 6 && drawing_surface->height == 8); /* eDP-1 native 8x6 turned 270 -> 6x8 picture */
     struct screen_output out0;
     assert(screen_output_get(0, &out0) == 0 && out0.transform == 3 && out0.width == 6 && out0.height == 8);
     struct screen_output places[4];
@@ -553,7 +553,7 @@ static void test_rotation(void)
     screen_cursor_visible(0);
     screen_release();
     single_output = 1;
-    assert(screen_take(8) && noutputs == 1 && outputs[0].transform == 3 && width == 6 && height == 8);
+    assert(screen_take(8) && noutputs == 1 && outputs[0].transform == 3 && drawing_surface->width == 6 && drawing_surface->height == 8);
     screen_cursor_move(1, 2); /* picture (1,2) in 6x8 -> native (8-1-2, 1) = (5, 1) */
     screen_cursor_visible(1);
     assert(cursor_last_handle == cursor_bo[3].handle);
@@ -577,7 +577,7 @@ static void test_rotation(void)
 
     /* monitors.conf override takes precedence over kernel panel orientation. */
     internal_conf_transform = 2;
-    assert(screen_rescale() == 1 && outputs[0].transform == 2 && width == 8 && height == 6);
+    assert(screen_rescale() == 1 && outputs[0].transform == 2 && drawing_surface->width == 8 && drawing_surface->height == 6);
     assert(screen_output_get(0, &out0) == 0 && out0.transform == 2 && out0.width == 8 && out0.height == 6);
     /* Turned in place (180 -> 0, the picture's size unchanged): every pixel goes
      * out again; none is skipped as already shown. Picture (0, 0) is native (7, 5)
@@ -587,7 +587,7 @@ static void test_rotation(void)
     screen_flush();
     assert(*(uint32_t *)(outputs[0].map + 5 * outputs[0].pitch + 7 * 4) == 0x0000b0u);
     internal_conf_transform = 0;
-    assert(screen_rescale() == 1 && outputs[0].transform == 0 && width == 8 && height == 6);
+    assert(screen_rescale() == 1 && outputs[0].transform == 0 && drawing_surface->width == 8 && drawing_surface->height == 6);
     screen_flush();
     assert(*(uint32_t *)outputs[0].map == 0x0000b0u);
     assert(*(uint32_t *)(outputs[0].map + 5 * outputs[0].pitch + 7 * 4) == 0x00a000u);
@@ -617,10 +617,10 @@ static void test_rotation(void)
     extended_conf = 0;
     internal_panel_orient = external_panel_orient = -1;
     internal_conf_transform = external_conf_transform = -1;
-    free(shadow);
-    shadow = NULL;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
-    mirrored.presented = NULL;
+    drawing_surface = &mirrored;
+    free(drawing_surface->pixels);
+    drawing_surface->pixels = NULL;
+    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
     unlink(test_font);
     snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX"); /* mkstemp's template again */
     puts("PASS rotation lifecycle: panel orientation default, monitors.conf override, logical swap, HW/SW cursors, "
@@ -676,36 +676,36 @@ static void test_matching(void)
  * "b" covers two cells, as ui_cells counts it. The layout is put back. */
 static void combining_mark_cells(void)
 {
-    int cols_was = cols, rows_was = rows;
-    uint32_t top_was = top, bar_was = bar_h;
-    struct drm_clip_rect dirty_was = dirty;
-    layout();
-    dirty = (struct drm_clip_rect){ 0 };
+    int cols_was = drawing_surface->cols, rows_was = drawing_surface->rows;
+    uint32_t top_was = drawing_surface->top, bar_was = drawing_surface->bar_h;
+    struct drm_clip_rect dirty_was = drawing_surface->dirty;
+    layout(drawing_surface);
+    drawing_surface->dirty = (struct drm_clip_rect){ 0 };
     screen_text(0, 0, "a\xcc\x81" "b", 0xFFFFFF, 0);
-    assert(dirty.x1 == 0 && dirty.x2 == 2 * glyph_w);
-    screen_fill_px(0, 0, (int)width, (int)height, 0);
-    cols = cols_was;
-    rows = rows_was;
-    top = top_was;
-    bar_h = bar_was;
-    dirty = dirty_was;
+    assert(drawing_surface->dirty.x1 == 0 && drawing_surface->dirty.x2 == 2 * drawing_surface->glyph_w);
+    screen_fill_px(0, 0, (int)drawing_surface->width, (int)drawing_surface->height, 0);
+    drawing_surface->cols = cols_was;
+    drawing_surface->rows = rows_was;
+    drawing_surface->top = top_was;
+    drawing_surface->bar_h = bar_was;
+    drawing_surface->dirty = dirty_was;
     puts("PASS a combining mark is drawn in no cell of its own");
 }
 
 static void test_lifecycle(void)
 {
     write_test_font();
-    assert(prepare_outputs(7, PROBE_FORCE) == NULL && glyph_w == 2 && glyph_h == 2 && scale == 1.0);
-    assert(bar_h == 3 && top == 1 && cols == 4); /* one and a half rows of the 2x2 font */
+    assert(prepare_outputs(7, PROBE_FORCE) == NULL && drawing_surface->glyph_w == 2 && drawing_surface->glyph_h == 2 && drawing_surface->scale == 1.0);
+    assert(drawing_surface->bar_h == 3 && drawing_surface->top == 1 && drawing_surface->cols == 4); /* one and a half rows of the 2x2 font */
     assert(noutputs == 2 && outputs[0].conn_id == 102 && outputs[0].crtc_id == 201);
     assert(outputs[1].conn_id == 101 && outputs[1].crtc_id == 202);
-    assert(width == 8 && height == 6);
-    uint32_t *saved = shadow;
-    shadow[0] = 0x123456;
+    assert(drawing_surface->width == 8 && drawing_surface->height == 6);
+    uint32_t *saved = drawing_surface->pixels;
+    drawing_surface->pixels[0] = 0x123456;
     assert(show(7) == NULL && sets == 2 && frames == 2 && mappings == 2);
     assert(*(uint32_t *)outputs[0].map == 0x123456);
     dirties = 0;
-    shadow[1 * width + 1] = 0x654321;
+    drawing_surface->pixels[1 * drawing_surface->width + 1] = 0x654321;
     touch(1, 1, 2, 2);
     screen_flush();
     /* Scaled output 1 (8x6 -> 12x10, fit 12x9 at y=0..9) clips DIRTYFB to the mapped sub-rect. */
@@ -716,7 +716,7 @@ static void test_lifecycle(void)
     dirties = 0;
     touch(0, 0, 1, 1);
     screen_flush();
-    assert(dirties == 0 && dirty.x1 != dirty.x2);
+    assert(dirties == 0 && drawing_surface->dirty.x1 != drawing_surface->dirty.x2);
     int previous_sets = sets;
     assert(screen_take_back(lessee) == 0);
     assert(sets == previous_sets + 2 && dirties == 2 && !lent);
@@ -727,9 +727,9 @@ static void test_lifecycle(void)
     screen_take_back(lessee);
     screen_release();
     assert(!outputs && !noutputs && !buffers && !frames && !mappings && closes == 1);
-    assert(shadow == saved && shadow[0] == 0x123456);
+    assert(drawing_surface->pixels == saved && drawing_surface->pixels[0] == 0x123456);
     assert(screen_take(8));
-    assert(shadow == saved && width == 8 && height == 6);
+    assert(drawing_surface->pixels == saved && drawing_surface->width == 8 && drawing_surface->height == 6);
     screen_release();
     /* Topology errors cleanly fail; an individual output error preserves
      * the other scanout, whether the first or second allocation failed. */
@@ -747,7 +747,7 @@ static void test_lifecycle(void)
             assert(screen_take(8));
             int expected = requests[i] == DRM_IOCTL_MODE_SETCRTC ? 2 : 1;
             assert(noutputs == (uint32_t)expected && buffers == expected && frames == expected && mappings == expected);
-            assert(shadow == saved && shadow[0] == 0x123456);
+            assert(drawing_surface->pixels == saved && drawing_surface->pixels[0] == 0x123456);
             screen_release();
             assert(!outputs && !noutputs && card == -1 && !buffers && !frames && !mappings);
         }
@@ -773,28 +773,28 @@ static void test_lifecycle(void)
     single_output = 0;
     external_only = disconnected = 1;
     assert(screen_take(8) && noutputs == 1 && outputs[0].conn_id == 101);
-    assert(outputs[0].mode.hdisplay == 12 && width == 12 && height == 10);
-    assert(cols == 6 && rows == 4 && bar_h == 3 && shadow[0] == 0);
-    saved = shadow;
-    shadow[0] = 0x654321;
+    assert(outputs[0].mode.hdisplay == 12 && drawing_surface->width == 12 && drawing_surface->height == 10);
+    assert(drawing_surface->cols == 6 && drawing_surface->rows == 4 && drawing_surface->bar_h == 3 && drawing_surface->pixels[0] == 0);
+    saved = drawing_surface->pixels;
+    drawing_surface->pixels[0] = 0x654321;
     screen_release();
-    assert(screen_take(8) && shadow == saved && shadow[0] == 0x654321);
+    assert(screen_take(8) && drawing_surface->pixels == saved && drawing_surface->pixels[0] == 0x654321);
     screen_release();
     external_only = disconnected = 0;
     assert(screen_refresh() == 1 && card == 7 && noutputs == 2);
-    assert(width == 8 && height == 6 && cols == 4 && rows == 2 && shadow[0] == 0);
-    saved = shadow;
+    assert(drawing_surface->width == 8 && drawing_surface->height == 6 && drawing_surface->cols == 4 && drawing_surface->rows == 2 && drawing_surface->pixels[0] == 0);
+    saved = drawing_surface->pixels;
     puts("PASS canvas follows the leased output size and preserves unchanged geometry");
     screen_release();
     external_only = disconnected = 1;
     snprintf(font_fallback, sizeof font_fallback, "%s", "/nonexistent/font.psf");
-    assert(!screen_take(8) && width == 8 && height == 6 && shadow == saved && card == -1);
+    assert(!screen_take(8) && drawing_surface->width == 8 && drawing_surface->height == 6 && drawing_surface->pixels == saved && card == -1);
     snprintf(font_fallback, sizeof font_fallback, "%s", test_font);
-    assert(screen_take(8) && width == 12 && height == 10);
+    assert(screen_take(8) && drawing_surface->width == 12 && drawing_surface->height == 10);
     screen_release();
     external_only = disconnected = 0;
-    assert(screen_take(8) && width == 8 && height == 6);
-    saved = shadow;
+    assert(screen_take(8) && drawing_surface->width == 8 && drawing_surface->height == 6);
+    saved = drawing_surface->pixels;
     puts("PASS failed resize keeps the old canvas; a later take can retry safely");
     lease_calls = 0; reject_multi = 0;
     assert(screen_lend(&lessee) == 9 && active_lessee == 42);
@@ -815,7 +815,7 @@ static void test_lifecycle(void)
     scale_lines = 1;
     assert(screen_take(8) && strcmp(outputs[0].name, "eDP-1") == 0);
     assert(strcmp(outputs[1].name, "HDMI-A-0") == 0);
-    assert(scale == 1.5 && bar_h == 3 && shadow[0] == 0);
+    assert(drawing_surface->scale == 1.5 && drawing_surface->bar_h == 3 && drawing_surface->pixels[0] == 0);
     assert(screen_rescale() == 0);
     /* The cursor: one buffer on each output's cursor plane, moved alone; a
      * scaled output gets it where the picture is fitted. Hidden, it is taken
@@ -859,22 +859,22 @@ static void test_lifecycle(void)
         assert(text_px(rows[i].scale) == rows[i].px);
     serve_terminus = 1;
     nasked = 0;
-    assert(scaled_font(2.25) == NULL && glyph_mag == 2 && glyph_w == 4 && glyph_h == 4);
+    assert(scaled_font(drawing_surface, 2.25) == NULL && drawing_surface->glyph_mag == 2 && drawing_surface->glyph_w == 4 && drawing_surface->glyph_h == 4);
     assert(nasked == 1 && strstr(asked[0], "/ter-u20b.psf"));
-    uint32_t top_was = top;
-    top = 0;
+    uint32_t top_was = drawing_surface->top;
+    drawing_surface->top = 0;
     screen_text(0, 0, "A", 0xFFFFFF, 0);
-    top = top_was;
+    drawing_surface->top = top_was;
     for (uint32_t y = 0; y < 4; y++)
         for (uint32_t x = 0; x < 4; x++)
-            assert(shadow[y * width + x] == ((x < 2) == (y < 2) ? 0xFFFFFFu : 0u));
+            assert(drawing_surface->pixels[y * drawing_surface->width + x] == ((x < 2) == (y < 2) ? 0xFFFFFFu : 0u));
     nasked = 0;
-    assert(scaled_font(0.65) == NULL && glyph_mag == 1 && glyph_w == 2 && glyph_h == 2);
+    assert(scaled_font(drawing_surface, 0.65) == NULL && drawing_surface->glyph_mag == 1 && drawing_surface->glyph_w == 2 && drawing_surface->glyph_h == 2);
     assert(nasked == 2 && strstr(asked[0], "/ter-u12b.psf") && strstr(asked[1], "/ter-u12n.psf"));
     combining_mark_cells();
     serve_terminus = 0;
     scale_lines = 0;
-    saved = shadow;
+    saved = drawing_surface->pixels;
     assert(screen_extended(1) == 1 && screen_is_extended() && screen_output_count() == 2);
     assert(screen_output_current() == 0);
     extended_conf = 1;
@@ -977,7 +977,7 @@ static void test_lifecycle(void)
            outputs[1].surface->pixels == second_pixels);
     screen_release();
     puts("PASS extended outputs whose canvas cannot be made are dropped, never selected without one");
-    assert(screen_extended(0) == 1 && !screen_is_extended() && shadow == saved);
+    assert(screen_extended(0) == 1 && !screen_is_extended() && drawing_surface->pixels == saved);
     assert(screen_output_current() == -1);
     extended_conf = 0;
     while (surfaces) {
@@ -986,10 +986,10 @@ static void test_lifecycle(void)
         surfaces = next;
     }
     puts("PASS extended cursor belongs to one output and canvases survive lease release and hotplug");
-    free(shadow);
-    shadow = NULL;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
-    mirrored.presented = NULL;
+    drawing_surface = &mirrored;
+    free(drawing_surface->pixels);
+    drawing_surface->pixels = NULL;
+    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
     unlink(test_font);
 }
 
@@ -997,19 +997,19 @@ static void test_present_diff(void)
 {
     snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
     write_test_font();
-    assert(screen_take(8) && noutputs == 2 && width == 8 && height == 6);
+    assert(screen_take(8) && noutputs == 2 && drawing_surface->width == 8 && drawing_surface->height == 6);
     /* Initial full draw populates presented snapshot. */
     dirties = 0;
     screen_fill_px(0, 0, 8, 6, 0x101820);
     screen_flush();
     assert(dirties == 2 && clips[0].x1 == 0 && clips[0].y1 == 0 && clips[0].x2 == 8 && clips[0].y2 == 6);
-    assert(presented_valid && presented != NULL);
+    assert(drawing_surface->presented_valid && drawing_surface->presented != NULL);
 
     /* Identical full-frame redraw skips copy and DIRTYFB completely. */
     dirties = 0;
     screen_fill_px(0, 0, 8, 6, 0x101820);
     screen_flush();
-    assert(dirties == 0 && dirty.x1 == dirty.x2);
+    assert(dirties == 0 && drawing_surface->dirty.x1 == drawing_surface->dirty.x2);
 
     /* Full-frame fill + single-row / single-cell change tightens clip in both Y and X. */
     dirties = 0;
@@ -1119,10 +1119,10 @@ static void test_present_diff(void)
         free(surfaces->pixels); free(surfaces->presented); free(surfaces->psf.data); free(surfaces);
         surfaces = next;
     }
-    free(shadow);
-    shadow = NULL;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
-    mirrored.presented = NULL;
+    drawing_surface = &mirrored;
+    free(drawing_surface->pixels);
+    drawing_surface->pixels = NULL;
+    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
     unlink(test_font);
     puts("PASS row-wise present diff skips identical frames and tightens dirty rects in mirrored and extended modes");
 }
@@ -1137,7 +1137,7 @@ static void test_live_bar(void)
     write_test_font();
     assert(screen_take(8));
     screen_bar("files", NULL);
-    assert(snapshot_draws == 1 && active_bar.valid && audio_held == 1);
+    assert(snapshot_draws == 1 && drawing_surface->bar.valid && audio_held == 1);
     struct pollfd p[SCREEN_BAR_POLL_MAX];
     int ms, n = screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms);
     assert(ms >= 0 && ms <= 5000);
@@ -1145,7 +1145,7 @@ static void test_live_bar(void)
     int flushed = dirties;
     status_version = 1, status_events = 1;
     screen_bar_poll_dispatch(p, n, 1);
-    assert(snapshot_draws == 2 && dirties > flushed && shadow[0] == 1);
+    assert(snapshot_draws == 2 && dirties > flushed && drawing_surface->pixels[0] == 1);
     status_events = 0;
     n = screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms);
     for (int i = 0; i < n; i++) p[i].revents = 0;
@@ -1153,7 +1153,7 @@ static void test_live_bar(void)
     assert(snapshot_draws == 2);
     status_version = 2;
     screen_bar_poll_dispatch(NULL, 0, 1); /* a volume key, read at once */
-    assert(snapshot_draws == 3 && shadow[0] == 2);
+    assert(snapshot_draws == 3 && drawing_surface->pixels[0] == 2);
     test_control_fd = 5;
     assert(screen_osk_pointer(SCREEN_OSK_DOWN, 30, 1, 1) == 1);
     assert(!strcmp(sent[0], "call") && !strcmp(sent[1], "/usr/local/bin/settings") && !strcmp(sent[2], "--page=network"));
@@ -1163,9 +1163,8 @@ static void test_live_bar(void)
     test_control_fd = -1;
     screen_release();
     assert(audio_held == 0 && screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms) == 0 && ms == -1);
-    unlink(test_font); free(shadow); shadow = NULL;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
-    mirrored.presented = NULL;
+    unlink(test_font); free(drawing_surface->pixels); drawing_surface->pixels = NULL;
+    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
     puts("PASS direct bar: status events and the 5 s clock redraw and flush it between frames, blocks open their programs");
 }
 
@@ -1200,13 +1199,13 @@ int main(void)
     assert(mode_attempts == 2);
     puts("PASS all advertised modes refused: bounded attempts and no leaked framebuffer or stale output");
     bandwidth_limit = 30000; lower_resolution = 1;
-    assert(screen_take(8) && width == 4 && height == 3 && noutputs == 1);
+    assert(screen_take(8) && drawing_surface->width == 4 && drawing_surface->height == 3 && noutputs == 1);
     assert(outputs[0].mode.hdisplay == 4 && outputs[0].mode.vdisplay == 3);
     screen_release();
     puts("PASS lower-resolution fallback resizes the direct canvas and preserves output usability");
     assert(screen_extended(1) && screen_take(8));
     assert(screen_output_count() == 1 && outputs[0].surface->width == 4 && outputs[0].surface->height == 3);
-    assert(screen_output_select(0) >= 0 && width == 4 && height == 3);
+    assert(screen_output_select(0) >= 0 && drawing_surface->width == 4 && drawing_surface->height == 3);
     screen_fill_px(0, 0, 4, 3, 0); screen_flush();
     screen_release();
     assert(screen_extended(0));
@@ -1217,9 +1216,9 @@ int main(void)
     puts("PASS extended fallback rebuilds the native per-output canvas before scanout");
     request_refresh = single_output = bandwidth_limit = lower_resolution = 0;
     unlink(test_font);
-    free(shadow); shadow = NULL;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
-    mirrored.presented = NULL;
+    drawing_surface = &mirrored;
+    free(drawing_surface->pixels); drawing_surface->pixels = NULL;
+    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
     puts("PASS refused 60 Hz falls back to advertised 30 Hz; desired 60 Hz stays and a later take retries it");
     snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
     write_test_font();
@@ -1229,9 +1228,8 @@ int main(void)
     fail_request = 0;
     assert(screen_refresh() == 1);
     screen_release();
-    unlink(test_font); free(shadow); shadow = NULL;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
-    mirrored.presented = NULL;
+    unlink(test_font); free(drawing_surface->pixels); drawing_surface->pixels = NULL;
+    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
     puts("PASS master reclaimed with stale scanout returns rescan, distinct from master acquisition failure");
     test_live_bar();
     test_rotation(); /* last: it leaves the fixture's counters as its own takes do */

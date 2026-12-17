@@ -50,11 +50,6 @@ void syntax_reset(struct syntax *s);
 int syntax_parse(struct syntax *s, struct buffer *b, int budget_ms);
 /* A parse is under way (syntax_parse returned 0 for it). */
 int syntax_pending(const struct syntax *s);
-/* The colour of each byte of [start, end) of b, into colour (end - start of
- * them), by the query's captures of the nodes there (the innermost node,
- * and for one node its last pattern, as tree-sitter's highlighter), from
- * the last finished parse. */
-void syntax_colours(struct syntax *s, struct buffer *b, size_t start, size_t end, uint32_t *colour);
 /* Font metadata, independently of the existing foreground colours. Bits
  * follow Breeze Dark's default styles and Kate's Markdown overrides.
  * Comment/Documentation are NOT italic in Breeze Dark. */

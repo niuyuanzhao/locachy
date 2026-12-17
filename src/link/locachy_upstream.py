@@ -470,8 +470,8 @@ def prepare_git_candidate(name, baseline_dir, state_dir, *, repo_url="", branch=
     recipe = [(".locachy-upstream.PKGBUILD" if path == cfg["pkgbuild"] else posixpath.basename(path), data)
               for path, data in fetched.items()]
     head = ["# Generated from a pinned upstream commit; evaluated only by isolated makepkg.",
-            "_locachy_git_url=" + _shell_string(repo), "_locachy_git_commit=" + _shell_string(resolved),
-            "_locachy_packages=(" + " ".join(_shell_string(p) for p in cfg["packages"]) + ")"]
+            ("_locachy_git_url", repo), ("_locachy_git_commit", resolved),
+            ("_locachy_packages", tuple(cfg["packages"]))]
     lock = {
         "provider": "git", "packages": cfg["packages"], "source_authority": repo, "branch": ref_branch,
         "packaging_commit": resolved,
@@ -539,12 +539,6 @@ def _state(name, state_dir):
     return directory
 
 
-def _shell_string(value):
-    if "\n" in value or "\r" in value or "\0" in value:
-        raise UpstreamError("invalid shell metadata")
-    return "'" + value.replace("'", "'\\''") + "'"
-
-
 def _local_inputs(cfg, baseline_dir):
     """Read and hash the complete local overlay before fetching upstream."""
     inputs = _files(baseline_dir)
@@ -562,18 +556,24 @@ def _local_inputs(cfg, baseline_dir):
 
 
 def _seal_candidate(name, baseline_dir, state_dir, cfg, local, upstream, recipe, head, lock):
-    """A candidate: the upstream and recipe files ((path, bytes) pairs, each
-    written once), the adapter and extra inputs (local), a PKGBUILD of head
-    and their sources, and lock with the hashes of its inputs and trees, named
-    by the lock's own hash. One of that name already there is validated, never
-    replaced. Returns its lock.json Path."""
+    """Build and atomically store a validated candidate directory and its lock.json."""
     adapters, extras, local_hash = local
-    pkgbuild = head + ["_locachy_patch_revision=" + str(cfg["patch_revision"]),
-                       "_locachy_extra_sources=(" + " ".join(_shell_string(x) for x in extras) + ")"]
+    parts = [v for item in head if not isinstance(item, str) for v in (item[1] if isinstance(item[1], tuple) else (item[1],))] + list(extras)
+    if any("\n" in v or "\r" in v or "\0" in v for v in parts):
+        raise UpstreamError("invalid shell metadata")
+    q = lambda val: "'" + val.replace("'", "'\\''") + "'"
+    pkgbuild = [
+        line if isinstance(line, str) else
+        f"{line[0]}=({' '.join(q(x) for x in line[1])})" if isinstance(line[1], tuple) else
+        f"{line[0]}={q(line[1])}"
+        for line in head
+    ] + [
+        "_locachy_patch_revision=" + str(cfg["patch_revision"]),
+        "_locachy_extra_sources=(" + " ".join(q(x) for x in extras) + ")"]
     for algorithm in ALGORITHMS:
         make_hash = hashlib.blake2b if algorithm == "b2" else lambda data, a=algorithm: hashlib.new(a, data)
         pkgbuild.append(f"_locachy_extra_{algorithm}sums=(" +
-                        " ".join(_shell_string(make_hash(data).hexdigest()) for data in extras.values()) + ")")
+                        " ".join(q(make_hash(data).hexdigest()) for data in extras.values()) + ")")
     pkgbuild.extend(f'source "$startdir/{name}" || return' for name in adapters)
     if cfg.get("jobserver") == "none":
         # Checked where makepkg reads the recipe: a build() or check() fails it.
@@ -611,9 +611,7 @@ def _seal_candidate(name, baseline_dir, state_dir, cfg, local, upstream, recipe,
 
 
 def _intact_candidate(path):
-    """The lock of the candidate whose lock.json is path, when its record, its
-    identity and its protected trees are intact (the upstream one as sealed);
-    UpstreamError otherwise."""
+    """Return lock dict when candidate record, identity, and protected trees are intact."""
     policy = locachy_config.RecordPolicy(MAX_FILE_BYTES, frozenset({os.geteuid()}), 0o022)
     try:
         fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -642,93 +640,10 @@ def _intact_candidate(path):
     return lock
 
 
-def _sealed_upstream(state_dir, cfg, tag, commit):
-    """The upstream files a candidate of any recipe sealed from this tag and
-    packaging commit of this authority (a commit's tree never changes), or
-    None: an intact one spares fetching the tree again."""
-    root = locachy_config.ensure_private_dir(state_dir, forbidden_mode=0o022, err_cls=UpstreamError)
-    inventory = locachy_config.ensure_private_dir(root / "upstream", forbidden_mode=0o022, err_cls=UpstreamError)
-    for path in sorted(inventory.glob("*/candidates/*/lock.json")):
-        try:
-            lock = _intact_candidate(path)
-            if (lock.get("source_authority"), lock.get("upstream_tag"), lock.get("packaging_commit")) == \
-                    (cfg["repository"], tag, commit):
-                return _files(path.parent / "upstream")
-        except (UpstreamError, OSError):
-            continue  # never reused (one being sealed beside, say); sealing it again reports a change
-    return None
-
-
-def _remote_tree(cfg, commit, fetch):
-    files, total, page, seen = {}, 0, 1, set()
-    # Repository API pages are bounded by the total bytes and strictly grow:
-    # repeated/empty pages cannot turn an authority error into an infinite loop.
-    raw_url = lambda rel: cfg["api"] + f"/repository/files/{urllib.parse.quote(rel, safe='')}/raw?ref={commit}"
-    while True:
-        url = cfg["api"] + "/repository/tree?" + urllib.parse.urlencode({
-            "ref": commit, "recursive": "true", "per_page": 100, "page": page})
-        entries = _fetch(fetch, url, as_json=True)
-        if not isinstance(entries, list):
-            raise UpstreamError("invalid upstream tree listing")
-        if not entries:
-            break
-        fingerprint = hashlib.sha256(locachy_config.json_bytes(entries, indent=None, compact=True)).hexdigest()
-        if fingerprint in seen:
-            raise UpstreamError("upstream tree pagination did not advance")
-        seen.add(fingerprint)
-        for entry in entries:
-            name, mode, kind = entry.get("path", ""), entry.get("mode"), entry.get("type")
-            _relative(name)
-            if kind == "tree" and mode == "040000":
-                continue
-            if kind == "blob" and mode == "120000":
-                try:
-                    target_text = _fetch(fetch, raw_url(name), 1024).decode("utf-8").strip()
-                except UnicodeDecodeError as e:
-                    raise UpstreamError("upstream symlink target is not text") from e
-                if target_text.startswith("/") or not target_text or "\n" in target_text or "\0" in target_text:
-                    raise UpstreamError("upstream symlink target is unsafe")
-                source = posixpath.normpath(posixpath.join(posixpath.dirname(name), target_text))
-                _relative(source)
-                # Resolve only a regular target from this immutable tree. The
-                # link becomes a regular copy, so builder input has no links.
-                target_entry = next((x for x in entries if x.get("path") == source), None)
-                if not target_entry or target_entry.get("mode") not in ("100644", "100755"):
-                    raise UpstreamError("upstream symlink does not target a regular recipe file")
-            elif kind == "blob" and mode in ("100644", "100755"):
-                if name in files:
-                    raise UpstreamError("duplicate upstream file")
-                source = name
-            else:
-                raise UpstreamError("upstream submodules and special files are unsupported")
-            raw = _fetch(fetch, raw_url(source))
-            total += len(raw) + len(name.encode()) + 128
-            if total > MAX_TREE_BYTES:
-                raise UpstreamError("upstream recipe tree exceeds the input budget")
-            files[name] = raw
-        if len(entries) < 100:
-            break
-        page += 1
-        if len(files) * 128 > MAX_TREE_BYTES:
-            raise UpstreamError("upstream recipe has too many file names for its input budget")
-    if "PKGBUILD" not in files or ".SRCINFO" not in files:
-        raise UpstreamError("stable recipe lacks PKGBUILD or .SRCINFO")
-    return dict(sorted(files.items()))
-
-
-def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *, stable_version,
-                      source_repository=None, fetch=None, run=None):
-    """Return the immutable candidate lock.json Path; do not promote/install.
-
-    stable_version comes from the official Arch stable database in the fixed
-    Check snapshot. repo_name/repo_version describe only the target's chosen
-    package; they never select or rewrite the source recipe. fetch is injectable.
-    """
-    del run
+def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *, stable_version, fetch=None):
+    """Return the immutable candidate lock.json Path; do not promote/install."""
     cfg = _config(name, baseline_dir, "arch-gitlab")
-    src_repo = source_repository or cfg["source_repository"]
-    if not isinstance(src_repo, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", src_repo):
-        raise UpstreamError("unsupported upstream source repository")
+    src_repo = cfg["source_repository"]
     local = _local_inputs(cfg, baseline_dir)
     requested = stable_source_version(stable_version)
     fetch = fetch or fetch_bytes
@@ -738,7 +653,69 @@ def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *,
     commit = tag.get("commit", {}).get("id", "")
     if not COMMIT_RE.fullmatch(commit):
         raise UpstreamError("stable packaging tag lacks an immutable commit")
-    remote = _sealed_upstream(state_dir, cfg, requested["tag"], commit) or _remote_tree(cfg, commit, fetch)
+    root = locachy_config.ensure_private_dir(state_dir, forbidden_mode=0o022, err_cls=UpstreamError)
+    inventory = locachy_config.ensure_private_dir(root / "upstream", forbidden_mode=0o022, err_cls=UpstreamError)
+    remote = None
+    for path in sorted(inventory.glob("*/candidates/*/lock.json")):
+        try:
+            lock = _intact_candidate(path)
+            if (lock.get("source_authority"), lock.get("upstream_tag"), lock.get("packaging_commit")) == (
+                    cfg["repository"], requested["tag"], commit):
+                remote = _files(path.parent / "upstream")
+                break
+        except (UpstreamError, OSError):
+            continue
+    if remote is None:
+        files, total, page, seen = {}, 0, 1, set()
+        raw_url = lambda rel: cfg["api"] + f"/repository/files/{urllib.parse.quote(rel, safe='')}/raw?ref={commit}"
+        while True:
+            url = cfg["api"] + "/repository/tree?" + urllib.parse.urlencode({
+                "ref": commit, "recursive": "true", "per_page": 100, "page": page})
+            entries = _fetch(fetch, url, as_json=True)
+            if not isinstance(entries, list):
+                raise UpstreamError("invalid upstream tree listing")
+            if not entries:
+                break
+            fingerprint = hashlib.sha256(locachy_config.json_bytes(entries, indent=None, compact=True)).hexdigest()
+            if fingerprint in seen:
+                raise UpstreamError("upstream tree pagination did not advance")
+            seen.add(fingerprint)
+            for entry in entries:
+                ename, mode, kind = entry.get("path", ""), entry.get("mode"), entry.get("type")
+                _relative(ename)
+                if kind == "tree" and mode == "040000":
+                    continue
+                if kind == "blob" and mode == "120000":
+                    try:
+                        target_text = _fetch(fetch, raw_url(ename), 1024).decode("utf-8").strip()
+                    except UnicodeDecodeError as e:
+                        raise UpstreamError("upstream symlink target is not text") from e
+                    if target_text.startswith("/") or not target_text or "\n" in target_text or "\0" in target_text:
+                        raise UpstreamError("upstream symlink target is unsafe")
+                    source = posixpath.normpath(posixpath.join(posixpath.dirname(ename), target_text))
+                    _relative(source)
+                    target_entry = next((x for x in entries if x.get("path") == source), None)
+                    if not target_entry or target_entry.get("mode") not in ("100644", "100755"):
+                        raise UpstreamError("upstream symlink does not target a regular recipe file")
+                elif kind == "blob" and mode in ("100644", "100755"):
+                    if ename in files:
+                        raise UpstreamError("duplicate upstream file")
+                    source = ename
+                else:
+                    raise UpstreamError("upstream submodules and special files are unsupported")
+                raw = _fetch(fetch, raw_url(source))
+                total += len(raw) + len(ename.encode()) + 128
+                if total > MAX_TREE_BYTES:
+                    raise UpstreamError("upstream recipe tree exceeds the input budget")
+                files[ename] = raw
+            if len(entries) < 100:
+                break
+            page += 1
+            if len(files) * 128 > MAX_TREE_BYTES:
+                raise UpstreamError("upstream recipe has too many file names for its input budget")
+        if "PKGBUILD" not in files or ".SRCINFO" not in files:
+            raise UpstreamError("stable recipe lacks PKGBUILD or .SRCINFO")
+        remote = dict(sorted(files.items()))
     info = read_srcinfo(remote[".SRCINFO"])
     if len(info.get("pkgbase", ())) != 1:
         raise UpstreamError("expected one pkgbase in .SRCINFO")
@@ -767,12 +744,12 @@ def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *,
     recipe = [(path, data) for path, data in remote.items() if path not in ("PKGBUILD", ".SRCINFO")]
     recipe += [(".locachy-upstream.PKGBUILD", remote["PKGBUILD"]), (".locachy-upstream.SRCINFO", remote[".SRCINFO"])]
     head = ["# Generated from a locked stable recipe; evaluated only by isolated makepkg.",
-            "pkgname=" + _shell_string(cfg["name"]), "pkgbase=" + _shell_string(cfg["name"]),
-            "pkgver=" + _shell_string(actual["pkgver"]), "pkgrel=" + _shell_string(actual["pkgrel"]),
-            "epoch=" + str(int(actual["epoch"]) + 1), "pkgdesc=" + _shell_string(description),
-            "_locachy_upstream_pkgver=" + _shell_string(actual["pkgver"]),
-            "_locachy_upstream_pkgrel=" + _shell_string(actual["pkgrel"]),
-            "_locachy_upstream_epoch=" + _shell_string(actual["epoch"])]
+            ("pkgname", cfg["name"]), ("pkgbase", cfg["name"]),
+            ("pkgver", actual["pkgver"]), ("pkgrel", actual["pkgrel"]),
+            "epoch=" + str(int(actual["epoch"]) + 1), ("pkgdesc", description),
+            ("_locachy_upstream_pkgver", actual["pkgver"]),
+            ("_locachy_upstream_pkgrel", actual["pkgrel"]),
+            ("_locachy_upstream_epoch", actual["epoch"])]
     return _seal_candidate(name, baseline_dir, state_dir, cfg, local, remote.items(), recipe, head, {
         "upstream_package": cfg["package"], "upstream_pkgbase": cfg["pkgbase"], "repository": repo_name,
         "repository_version": repo_version, "source_repository": src_repo,

@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -766,10 +767,11 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     good_p = dl_dir / "fdlink-ok.part"
     good_p.write_bytes(b"verified-bytes-0123456789")
     good_ino = os.lstat(good_p).st_ino
-    fd, _st = mod.open_partial_ro(good_p)
+    with mock.patch.object(mod, "curl_download", return_value=(0, "200")):
+        fd, got_h = mod.download("unused", good_p)
     try:
-        mod.seal_partial(fd)
-        got_h = mod.sha256_fd(fd)
+        check("download leaves its hashed descriptor open at EOF",
+              os.lseek(fd, 0, os.SEEK_CUR) == os.fstat(fd).st_size)
         good_final = isos / "fdlink-ok-final.iso"
         mod.link_verified_fd(fd, good_p, good_final)
     finally:
@@ -787,7 +789,7 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     # so the swapped replacement is never installed.
     swap_p = dl_dir / "swap-check.part"
     swap_p.write_bytes(b"verified-bytes-0123456789")
-    fd, _st = mod.open_partial_ro(swap_p)
+    fd = mod.open_partial_ro(swap_p)
     swapped_final = isos / "swap-check-final.iso"
     try:
         swap_p.unlink()
@@ -808,7 +810,7 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     ren_p = dl_dir / "ren-check.part"
     ren_aside = dl_dir / "ren-aside.part"
     ren_p.write_bytes(b"verified-bytes-0123456789")
-    fd, _st = mod.open_partial_ro(ren_p)
+    fd = mod.open_partial_ro(ren_p)
     ren_final = isos / "ren-check-final.iso"
     try:
         ren_p.rename(ren_aside)

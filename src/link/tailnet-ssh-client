@@ -182,12 +182,8 @@ def _edit_user_keys(user, edit):
     return changed
 
 
-def _pubkey_lines(raw):
-    return (line for line in map(str.strip, raw.splitlines()) if line and not line.startswith("#"))
-
-
 def _iter_pubkeys(raw):
-    for line in _pubkey_lines(raw):
+    for line in (ln for ln in map(str.strip, raw.splitlines()) if ln and not ln.startswith("#")):
         try:
             yield _parse_pubkey_line(line, allow_tab=True)
         except (ValueError, subprocess.SubprocessError):
@@ -240,7 +236,7 @@ def keys_add_file(user, file_path):
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("SSH public key file is not valid UTF-8") from exc
-    key_lines = list(_pubkey_lines(text))
+    key_lines = [ln for ln in map(str.strip, text.splitlines()) if ln and not ln.startswith("#")]
     if len(key_lines) != 1:
         raise ValueError("SSH public key file must contain exactly one public key")
     return keys_add(user, key_lines[0])
@@ -347,18 +343,12 @@ def _select_receive_url(bound_sockets, token):
     return f"http://{host}:{port}/{token}"
 
 
-def _http_timeout(conn, deadline):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise socket.timeout(_("HTTP receive deadline expired"))
-    conn.settimeout(remaining)
-
-
 def _read_http_request(conn, expected_path, deadline):
-    buf = bytearray()
-    header_end = -1
+    buf, header_end = bytearray(), -1
     while header_end < 0:
-        _http_timeout(conn, deadline)
+        if (rem := deadline - time.monotonic()) <= 0:
+            raise socket.timeout(_("HTTP receive deadline expired"))
+        conn.settimeout(rem)
         chunk = conn.recv(min(4096, RECEIVE_MAX_HEADERS + 4 - len(buf)))
         if not chunk:
             return None, "400 Bad Request", "Incomplete HTTP request.\n"
@@ -382,7 +372,6 @@ def _read_http_request(conn, expected_path, deadline):
         lname = name.lower()
         if lname == "content-length" and lname in headers:
             return None, "400 Bad Request", "Duplicate Content-Length header.\n"
-        # Any Transfer-Encoding (including repeated headers) is rejected below.
         headers[lname] = value.strip(" \t")
 
     if method not in ("PUT", "POST"):
@@ -400,10 +389,14 @@ def _read_http_request(conn, expected_path, deadline):
 
     content_length = int(digits)
     if headers.get("expect", "").lower() == "100-continue" and len(body_buf) < content_length:
-        _http_timeout(conn, deadline)
+        if (rem := deadline - time.monotonic()) <= 0:
+            raise socket.timeout(_("HTTP receive deadline expired"))
+        conn.settimeout(rem)
         conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
     while len(body_buf) < content_length:
-        _http_timeout(conn, deadline)
+        if (rem := deadline - time.monotonic()) <= 0:
+            raise socket.timeout(_("HTTP receive deadline expired"))
+        conn.settimeout(rem)
         chunk = conn.recv(content_length - len(body_buf))
         if not chunk:
             return None, "400 Bad Request", "Incomplete request body.\n"
@@ -461,7 +454,7 @@ def receive_key(user, timeout):
                 os.fdopen(from_parent_fd, "r", encoding="utf-8") as from_parent:
             while (remaining := deadline - time.monotonic()) > 0:
                 try:
-                    ready, _, _ = select.select(listeners, [], [], min(remaining, 0.5))
+                    ready, _w, _x = select.select(listeners, [], [], min(remaining, 0.5))
                 except InterruptedError:
                     continue
                 except OSError:
@@ -501,7 +494,9 @@ def receive_key(user, timeout):
                             headers = (f"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n"
                                        f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n")
                             with suppress(OSError):
-                                _http_timeout(conn, request_deadline)
+                                if (rem := request_deadline - time.monotonic()) <= 0:
+                                    raise socket.timeout(_("HTTP receive deadline expired"))
+                                conn.settimeout(rem)
                                 conn.sendall(headers.encode("ascii") + data)
                         if accepted or failures >= RECEIVE_MAX_FAILURES:
                             return
@@ -556,10 +551,10 @@ def receive_key(user, timeout):
         if not bound_sockets:
             raise RuntimeError("failed to bind any SSH key receive socket")
 
-        token = "".join(secrets.choice(RECEIVE_TOKEN_ALPHABET) for _ in range(RECEIVE_TOKEN_LEN))
+        token = "".join(secrets.choice(RECEIVE_TOKEN_ALPHABET) for _n in range(RECEIVE_TOKEN_LEN))
         url = _select_receive_url(bound_sockets, token)
         if use_enroll_fw and _nft_sets_exist("ssh_enroll"):
-            _apply_filter("ssh_enroll", (entry[:3] for entry in bound_sockets), (DEVICE, "lo"))
+            checked(("nft", "-f", "-"), input=filter_set_rules("ssh_enroll", (entry[:3] for entry in bound_sockets), (DEVICE, "lo")), text=True)
 
         p2c_r, p2c_w = os.pipe()
         c2p_r, c2p_w = os.pipe()
@@ -578,7 +573,7 @@ def receive_key(user, timeout):
             for fd in (p2c_w, c2p_r):
                 os.close(fd)
             try:
-                receive_worker([s for _, _, _, s in bound_sockets], token, c2p_w, p2c_r, deadline)
+                receive_worker([s for _i, _a, _p, s in bound_sockets], token, c2p_w, p2c_r, deadline)
             finally:
                 os._exit(0)
 
@@ -601,7 +596,7 @@ def receive_key(user, timeout):
                     if remaining <= 0:
                         return 124
                     try:
-                        ready, _, _ = select.select([from_child], [], [], min(remaining, 0.1))
+                        ready, _w, _x = select.select([from_child], [], [], min(remaining, 0.1))
                     except InterruptedError:
                         continue
                     if not ready:
@@ -615,7 +610,7 @@ def receive_key(user, timeout):
                     req = json.loads(line)
                     peer_ip = str(req.get("peer_ip", "")).replace("\t", " ").replace("\n", " ")
                     try:
-                        key_lines = list(_pubkey_lines(req.get("body", "")))
+                        key_lines = [ln for ln in map(str.strip, req.get("body", "").splitlines()) if ln and not ln.startswith("#")]
                         if len(key_lines) != 1:
                             raise ValueError("expected exactly one SSH public key")
                         parsed = _parse_pubkey_line(key_lines[0], allow_tab=True)
@@ -627,19 +622,14 @@ def receive_key(user, timeout):
                         print(json.dumps({"accepted": True, "status": "200 OK",
                                           "body": f"Received {parsed['fingerprint']} — confirm on LOCachy screen.\n"}),
                               file=to_child, flush=True)
-                    # Wait briefly for the worker to flush its HTTP 200 reply before tearing down.
                     flush_deadline = time.monotonic() + 1.0
                     while time.monotonic() < flush_deadline:
-                        try:
-                            if os.waitpid(pid, os.WNOHANG)[0] == pid:
-                                pid = -1
-                                break
-                        except ChildProcessError:
-                            pid = -1
-                            break
-                        time.sleep(0.01)
-                    # The sender as Tailscale knows it, before the key itself;
-                    # absent when Tailscale has no device at that address.
+                        with suppress(ChildProcessError):
+                            if os.waitpid(pid, os.WNOHANG)[0] != pid:
+                                time.sleep(0.01)
+                                continue
+                        pid = -1
+                        break
                     host, login = tailnet_identity(peer_ip)
                     if host:
                         print(f"HOST\t{host}\t{login}", flush=True)
@@ -655,25 +645,24 @@ def receive_key(user, timeout):
                     os.kill(pid, signal.SIGTERM)
                 wait_deadline = time.monotonic() + 2.0
                 while True:
-                    try:
-                        if os.waitpid(pid, os.WNOHANG)[0] == pid:
-                            break
-                    except ChildProcessError:
-                        break
-                    if time.monotonic() >= wait_deadline:
-                        with suppress(ProcessLookupError):
-                            os.kill(pid, signal.SIGKILL)
-                        with suppress(ChildProcessError):
-                            os.waitpid(pid, 0)
-                        break
-                    time.sleep(0.02)
+                    with suppress(ChildProcessError):
+                        if os.waitpid(pid, os.WNOHANG)[0] != pid:
+                            if time.monotonic() >= wait_deadline:
+                                with suppress(ProcessLookupError):
+                                    os.kill(pid, signal.SIGKILL)
+                                with suppress(ChildProcessError):
+                                    os.waitpid(pid, 0)
+                                break
+                            time.sleep(0.02)
+                            continue
+                    break
     finally:
-        for _, _, _, sock in bound_sockets:
+        for _i, _a, _p, sock in bound_sockets:
             with suppress(OSError):
                 sock.close()
         if use_enroll_fw and _nft_sets_exist("ssh_enroll"):
             with suppress(OSError, subprocess.SubprocessError):
-                _apply_filter("ssh_enroll", (), (DEVICE, "lo"))
+                checked(("nft", "-f", "-"), input=filter_set_rules("ssh_enroll", (), (DEVICE, "lo")), text=True)
 
 
 def host_key_fingerprint():
@@ -771,14 +760,10 @@ def firewall_rules(bound=(), port=PORT):
     return text
 
 
-def _apply_filter(prefix, entries, skip):
-    checked(("nft", "-f", "-"), input=filter_set_rules(prefix, entries, skip), text=True)
-
-
 def firewall(bound=(), port=PORT):
     checked(("nft", "-f", "-"), input=firewall_rules(bound, port), text=True)
     if _nft_sets_exist("ssh_lan"):
-        _apply_filter("ssh_lan", ((ifname, addr, port) for ifname, addr in bound), (DEVICE,))
+        checked(("nft", "-f", "-"), input=filter_set_rules("ssh_lan", ((ifname, addr, port) for ifname, addr in bound), (DEVICE,)), text=True)
 
 
 def ssh_config(bound, port=PORT, password_auth=False):
@@ -837,19 +822,15 @@ def identity(path, *, with_meta=False):
 
 def write_ssh_config(text, target=None):
     """Stage sshd_config in the same directory, validate with sshd -t, then replace atomically."""
-    def validate(fd):
-        try:
-            # OpenSSH may close inherited descriptors at startup. The parent
-            # keeps this read-only descriptor pinned while sshd opens it.
-            lsys.capture_command((SSHD, "-t", "-f", f"/proc/{os.getpid()}/fd/{fd}"),
-                                 max_output=8192, timeout=5, text=True)
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(_("sshd config validation failed: {detail}").format(
-                detail=lsys.command_detail(exc))) from exc
-
     dest = CONFIG if target is None else Path(target).absolute()
-    cfg.transaction(dest, lambda _old: text.encode("utf-8"), mode=0o600,
-                               preserve_mode=False, validate_staged=validate)
+    try:
+        cfg.transaction(
+            dest, lambda _old: text.encode("utf-8"), mode=0o600, preserve_mode=False,
+            validate_staged=lambda fd: lsys.capture_command((SSHD, "-t", "-f", f"/proc/{os.getpid()}/fd/{fd}"),
+                                                            max_output=8192, timeout=5, text=True),
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(_("sshd config validation failed: {detail}").format(detail=lsys.command_detail(exc))) from exc
 
 
 def serve(*, enter_namespace=False):

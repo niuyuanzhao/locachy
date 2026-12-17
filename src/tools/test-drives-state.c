@@ -75,6 +75,8 @@ static DIR *fixture_opendir(const char *path)
 static struct passwd *fixture_user(uid_t uid)
 {
     assert(uid == USER);
+    user.pw_uid = uid;
+    user.pw_gid = 1234;
     user.pw_dir = scratch;
     return &user;
 }
@@ -156,6 +158,7 @@ int main(int argc, char **argv)
              "1 0 0:1 / / rw - tmpfs root rw\n2 1 0:77 / %s/Drives/Cloud rw - fuse.rclone cloud: rw\n", scratch);
     char *dargv[] = { "drives", NULL };
     assert(drives_main(1, dargv) == 0 && unmounts == 0 && removals == 0);
+    assert(user_uid == USER && user_gid == 1234);
     assert(mounts == 2 && bind_flags == (MS_BIND | MS_REC));
     puts("PASS startup preserves cloud mounts and empty user folders; recursive bind retains child mounts");
     struct stat cs;

@@ -55,25 +55,20 @@ enum { UNLINK_REL = 1, UNLINK_ALLOW_ENOENT = 2, UNLINK_SYNC_DIR = 4, UNLINK_WARN
 static int unlink_history(const char *target, int flags)
 {
     char buf[560];
-    const char *path = target;
     if (flags & UNLINK_REL) {
-        if (bat_path(buf, sizeof buf, "%s/%s", bat_history_dir(), target) != 0)
-            return -1;
-        path = buf;
+        if (bat_path(buf, sizeof buf, "%s/%s", bat_history_dir(), target) != 0) return -1;
+        target = buf;
     }
-    if (unlink(path) != 0 && (!(flags & UNLINK_ALLOW_ENOENT) || errno != ENOENT)) {
-        if (flags & UNLINK_WARN)
-            fprintf(stderr, "battery-history: cannot remove %s: %s\n", path, strerror(errno));
+    if (unlink(target) != 0 && (!(flags & UNLINK_ALLOW_ENOENT) || errno != ENOENT)) {
+        if (flags & UNLINK_WARN) fprintf(stderr, "battery-history: cannot remove %s: %s\n", target, strerror(errno));
         return -1;
     }
-    if (flags & UNLINK_SYNC_DIR) {
-        int fd = open(bat_history_dir(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (fd < 0) return -1;
-        int rc = fsync(fd);
-        close(fd);
-        if (rc != 0) return -1;
-    }
-    return 0;
+    if (!(flags & UNLINK_SYNC_DIR)) return 0;
+    int fd = open(bat_history_dir(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    close(fd);
+    return rc == 0 ? 0 : -1;
 }
 
 /* Write "auto" or "inhibit-charge" to charge_behaviour, skipping the write when
@@ -127,31 +122,19 @@ static int bat_append_tsv(const char *name, const char *text, size_t len, int64_
     if (ts < 946684800LL || pos <= cap) return 0;
 
     FILE *in = fopen(path, "r");
-    if (!in) return 0;
     struct stat st;
-    if (fstat(fileno(in), &st) != 0 || st.st_size < 0) {
-        fclose(in);
-        return 0;
-    }
-    size_t ccap = (size_t)st.st_size + 1, clen = 0;
-    char *buf = malloc(ccap), line[256];
-    if (!buf) {
-        fclose(in);
-        return 0;
-    }
+    if (!in) return 0;
+    size_t ccap = fstat(fileno(in), &st) == 0 && st.st_size >= 0 ? (size_t)st.st_size + 1 : 0, clen = 0;
+    char *buf = ccap ? malloc(ccap) : NULL, line[256];
     int64_t cutoff = ts - BAT_KEEP_SECONDS;
-    int ok = 1;
-    while (fgets(line, sizeof line, in)) {
+    int ok = buf != NULL;
+    while (ok && fgets(line, sizeof line, in)) {
         long long rts = 0;
         char kind[24];
-        int keep = (sscanf(line, "%lld", &rts) == 1 && rts >= cutoff) ||
-                   (sscanf(line, "%23[^\t]\t%lld", kind, &rts) == 2 && rts >= cutoff);
-        if (!keep) continue;
+        if ((sscanf(line, "%lld", &rts) != 1 || rts < cutoff) &&
+            (sscanf(line, "%23[^\t]\t%lld", kind, &rts) != 2 || rts < cutoff)) continue;
         size_t n = strlen(line);
-        if (clen + n >= ccap) { /* the file grew while compacting: keep it as it is */
-            ok = 0;
-            break;
-        }
+        if (clen + n >= ccap) { ok = 0; break; }
         memcpy(buf + clen, line, n);
         clen += n;
     }
@@ -166,9 +149,8 @@ static int bat_append_tsv(const char *name, const char *text, size_t len, int64_
 /* Append a batch of samples for pack_id in a single open/write/close. */
 static int bat_append_samples_batch(const char *pack_id, const struct bat_sample *samples, int count)
 {
-    if (!bat_safe_name(pack_id)) return -1;
+    if (!bat_safe_name(pack_id) || (count > 0 && !samples)) return -1;
     if (count <= 0) return 0;
-    if (!samples) return -1;
     char buf[BAT_BUF_MAX * 96];
     size_t len = 0;
     int64_t last_ts = 0;
@@ -190,19 +172,15 @@ static int bat_append_handoff(const char *kind, int64_t ts, const char *slot,
                               const char *pack_b, int dpct_b)
 {
     char row[384];
-    if (ts < 946684800LL) return -1;
-    int n = snprintf(row, sizeof row, "%s\t%lld\t%s\t%s\t%d\t%s\t%d\n",
-                     kind, (long long)ts,
-                     (slot && slot[0]) ? slot : "-",
-                     (pack_a && pack_a[0]) ? pack_a : "-", dpct_a,
-                     (pack_b && pack_b[0]) ? pack_b : "-", dpct_b);
+    int n = ts < 946684800LL ? -1 : snprintf(row, sizeof row, "%s\t%lld\t%s\t%s\t%d\t%s\t%d\n",
+                     kind, (long long)ts, (slot && *slot) ? slot : "-",
+                     (pack_a && *pack_a) ? pack_a : "-", dpct_a,
+                     (pack_b && *pack_b) ? pack_b : "-", dpct_b);
     return n > 0 && (size_t)n < sizeof row
          ? bat_append_tsv("events", row, (size_t)n, ts, BAT_COMPACT_BYTES / 4) : -1;
 }
 
-static volatile sig_atomic_t stop_flag;
-static volatile sig_atomic_t flush_flag;
-static volatile sig_atomic_t reload_flag;
+static volatile sig_atomic_t stop_flag, flush_flag, reload_flag;
 
 static void on_sig(int sig)
 {
@@ -211,16 +189,11 @@ static void on_sig(int sig)
     else stop_flag = 1;
 }
 
-static void dispatch_signal(int sig, void *arg)
-{
-    (void)arg;
-    on_sig(sig);
-}
+static void dispatch_signal(int sig, void *arg) { (void)arg; on_sig(sig); }
 
 struct slot_state {
     char slot[48];
     int occupied;
-    int ever_seen;
     struct bat_device dev;
     int64_t last_sample_ts;
     char last_state;
@@ -231,7 +204,6 @@ struct slot_state {
     int npending;
     int64_t last_flush_ts;
     struct bat_charge_slot_status charge_status;
-    int sw_target_end; /* active SW charge_behaviour cap (20..99) on AC, else -1 */
 };
 
 static struct slot_state slots[BAT_MAX_DEVICES];
@@ -336,28 +308,18 @@ static void on_charge_rc(const char *name, const char *value, void *arg)
     errno = 0;
     long long v = strtoll(value, &end, 10);
     if (errno || end == value || *end != '\0') return;
-    if (strcmp(name, "battery_charge_start") == 0 && v >= 0 && v <= 99) cfg->start = (int)v;
-    else if (strcmp(name, "battery_charge_end") == 0 && v >= 20 && v <= 100) cfg->end = (int)v;
-    else if (strcmp(name, "battery_charge_adaptive") == 0) cfg->adaptive = v == 1;
-    else if (strcmp(name, "battery_charge_full_until") == 0 && v >= 0) cfg->full_until = v;
+    if (!strcmp(name, "battery_charge_start") && v >= 0 && v <= 99) cfg->start = (int)v;
+    else if (!strcmp(name, "battery_charge_end") && v >= 20 && v <= 100) cfg->end = (int)v;
+    else if (!strcmp(name, "battery_charge_adaptive")) cfg->adaptive = v == 1;
+    else if (!strcmp(name, "battery_charge_full_until") && v >= 0) cfg->full_until = v;
 }
 
-/* A baseline belongs to this pack in this slot, not to whichever pack is
- * inserted next. Keep it separate from historical .meta files, which are
- * rewritten for ordinary samples and are only keyed by pack.
- *
- * Line 4 format (backwards-compatible):
- *   Hardware threshold:  <start> <end> <start_attr|-> charge_control_end_threshold
- *   Software behaviour:  -1 -1 <saved_behaviour> charge_behaviour */
+/* Baseline file <history>/.charge-<slot>.<pack> (line 4: "<start> <end> <start_attr|-> <end_attr>"). */
 static const char charge_start_attr[] = "charge_control_start_threshold";
 static const char charge_end_attr[] = "charge_control_end_threshold";
 
-struct charge_baseline {
-    int is_behaviour;
-    int start, end;
-};
+struct charge_baseline { int is_behaviour, start, end; };
 
-/* Is the pack in the slot still the one the baseline was saved for? */
 static int charge_identity_matches(const struct bat_device *b)
 {
     const char *root = power_supply_root();
@@ -371,17 +333,24 @@ static int charge_identity_matches(const struct bat_device *b)
 
 static int valid_saved_behaviour_token(const char *tok)
 {
-    if (!tok || !tok[0] || !isalnum((unsigned char)tok[0]) || strlen(tok) >= 32) return 0;
-    for (const unsigned char *p = (const unsigned char *)tok; *p; p++) {
-        if (!(isalnum(*p) || *p == '-' || *p == '_')) return 0;
-    }
+    size_t len = tok ? strlen(tok) : 0;
+    if (!len || len >= 32 || !isalnum((unsigned char)tok[0])) return 0;
+    for (size_t i = 0; i < len; i++)
+        if (!(isalnum((unsigned char)tok[i]) || tok[i] == '-' || tok[i] == '_')) return 0;
     return 1;
 }
 
-/* <history>/.charge-<slot>.<pack> into path, then the baseline in it:
- * 0 = not saved, 1 = valid saved baseline, -1 = unreadable/conflicting. */
-static int load_charge_baseline(const struct bat_device *b, char *path, size_t size, struct charge_baseline *saved)
+/* Write <start> <end> <a|-> <c> baseline when w_a != NULL; otherwise load and
+ * validate it: 0 = absent, 1 = valid saved baseline, -1 = error/conflict. */
+static int charge_baseline_io(const struct bat_device *b, char *path, size_t size,
+                              struct charge_baseline *saved, const char *w_a, const char *w_c)
 {
+    if (w_a) {
+        char buf[320];
+        int len = snprintf(buf, sizeof buf, "%s\n%s\n%s\n%d %d %s %s\n",
+                           b->vendor, b->model, b->serial, saved->start, saved->end, w_a, w_c);
+        return len > 0 && (size_t)len < sizeof buf ? conf_write_atomic(path, buf, (size_t)len, 0600) : -1;
+    }
     memset(saved, 0, sizeof *saved);
     if (!bat_safe_name(b->name) || !bat_safe_name(b->pack_id) ||
         bat_path(path, size, "%s/.charge-%s.%s", bat_history_dir(), b->name, b->pack_id) != 0)
@@ -393,8 +362,7 @@ static int load_charge_baseline(const struct bat_device *b, char *path, size_t s
     int ok = 1;
     for (int i = 0; ok && i < 3; i++) {
         char *nl = fgets(line, sizeof line, f) ? strchr(line, '\n') : NULL;
-        if (!nl) ok = 0;
-        else { *nl = '\0'; ok = strcmp(line, want[i]) == 0; }
+        ok = nl && ((*nl = '\0'), strcmp(line, want[i]) == 0);
     }
     if (ok && (ok = fscanf(f, "%d %d %39s %39s", &saved->start, &saved->end, start_attr, end_attr) == 4)) {
         saved->is_behaviour = strcmp(end_attr, "charge_behaviour") == 0;
@@ -406,16 +374,6 @@ static int load_charge_baseline(const struct bat_device *b, char *path, size_t s
     }
     fclose(f);
     return ok ? 1 : -1;
-}
-
-/* The one baseline writer: the identity lines, then "<start> <end> <a> <c>". */
-static int write_baseline(const struct bat_device *b, const char *path, int start, int end,
-                          const char *a, const char *c)
-{
-    char buf[320];
-    int len = snprintf(buf, sizeof buf, "%s\n%s\n%s\n%d %d %s %s\n",
-                       b->vendor, b->model, b->serial, start, end, a, c);
-    return len > 0 && (size_t)len < sizeof buf ? conf_write_atomic(path, buf, (size_t)len, 0600) : -1;
 }
 
 /* ---- Model verification gate (fail closed) ---- */
@@ -469,61 +427,52 @@ static ssize_t read_regular_file(int dirfd, const char *name, void *buf, size_t 
 static enum model_gate_state model_gate_check(int force_reload)
 {
     const struct bat_model_pin_spec *pins = active_model_pins;
-    char mdir[560];
-    enum model_gate_state r = MODEL_GATE_INVALID;
-    int dfd = bat_path(mdir, sizeof mdir, "%s/model", bat_history_dir()) == 0
-            ? open(mdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -2;
-    if (dfd < 0) {
-        if (dfd == -1 && errno == ENOENT) r = MODEL_GATE_MISSING;
-        goto fail;
-    }
-
-    const struct { const char *name; size_t size; const char *sha; } spec[2] = {
+    const struct { const char *name; size_t size; const char *sha512; } spec[] = {
         { pins->tflite_name, pins->tflite_size, pins->tflite_sha512 },
         { pins->preproc_name, pins->preproc_size, pins->preproc_sha512 },
     };
-    unsigned char *bufs[2] = { NULL, NULL };
+    unsigned char *bufs[sizeof spec / sizeof *spec] = {0};
+    enum model_gate_state r = MODEL_GATE_INVALID;
+    char mdir[560];
+    int dfd = -1;
+    if (bat_path(mdir, sizeof mdir, "%s/model", bat_history_dir()) != 0) goto out;
+    dfd = open(mdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        if (errno == ENOENT) r = MODEL_GATE_MISSING;
+        goto out;
+    }
+
     r = MODEL_GATE_READY;
-    for (int i = 0; i < 2; i++) {
+    for (size_t i = 0; i < sizeof spec / sizeof *spec; i++) {
         char why[96];
-        enum model_gate_state st = MODEL_GATE_INVALID;
-        if (spec[i].name && spec[i].name[0] && spec[i].size > 0) {
-            unsigned char *b = malloc(spec[i].size + 1);
-            /* Without a buffer, max 0 still tells a missing file from any other. */
-            ssize_t n = read_regular_file(dfd, spec[i].name, b, b ? spec[i].size : 0, 1, why, sizeof why);
-            if (n < 0 && errno == ENOENT) {
-                free(b);
-                st = MODEL_GATE_MISSING;
-            } else if (n == (ssize_t)spec[i].size && sha512_matches_hex(b, spec[i].size, spec[i].sha)) {
-                bufs[i] = b;
-                st = MODEL_GATE_READY;
-            } else {
-                free(b);
-            }
-        }
-        if (st == MODEL_GATE_INVALID) r = MODEL_GATE_INVALID;
-        else if (st == MODEL_GATE_MISSING && r == MODEL_GATE_READY) r = MODEL_GATE_MISSING;
-    }
-    close(dfd);
-
-    struct bat_model *loaded = NULL;
-    if (r == MODEL_GATE_READY && (force_reload || !adaptive_model || loaded_model_pins != pins)) {
-        if (bat_model_load(&loaded, bufs[0], pins->tflite_size, bufs[1], pins->preproc_size) != 0) {
+        if (!spec[i].name || !spec[i].name[0] || !spec[i].size) {
             r = MODEL_GATE_INVALID;
-        } else {
-            bat_model_free(adaptive_model);
-            adaptive_model = loaded;
-            loaded_model_pins = pins;
+            continue;
+        }
+        unsigned char *b = bufs[i] = malloc(spec[i].size + 1);
+        /* Even without a buffer, distinguish an absent file from a bad one. */
+        ssize_t n = read_regular_file(dfd, spec[i].name, b, spec[i].size, 1, why, sizeof why);
+        if (n < 0 && errno == ENOENT) {
+            if (r == MODEL_GATE_READY) r = MODEL_GATE_MISSING;
+        } else if (n < 0 || (size_t)n != spec[i].size || !sha512_matches_hex(b, spec[i].size, spec[i].sha512)) {
+            r = MODEL_GATE_INVALID;
         }
     }
-    free(bufs[0]);
-    free(bufs[1]);
-    if (r == MODEL_GATE_READY) return r;
 
-fail:
-    bat_model_free(adaptive_model);
-    adaptive_model = NULL;
-    loaded_model_pins = NULL;
+    if (r == MODEL_GATE_READY && (force_reload || !adaptive_model || loaded_model_pins != pins)) {
+        struct bat_model *loaded;
+        if (bat_model_load(&loaded, bufs[0], spec[0].size, bufs[1], spec[1].size) != 0) r = MODEL_GATE_INVALID;
+        else { bat_model_free(adaptive_model); adaptive_model = loaded; loaded_model_pins = pins; }
+    }
+
+out:
+    if (dfd >= 0) close(dfd);
+    for (size_t i = 0; i < sizeof spec / sizeof *spec; i++) free(bufs[i]);
+    if (r != MODEL_GATE_READY) {
+        bat_model_free(adaptive_model);
+        adaptive_model = NULL;
+        loaded_model_pins = NULL;
+    }
     return r;
 }
 
@@ -531,23 +480,14 @@ fail:
 
 static int save_ctrl_history(void)
 {
-    /* Persisted only while adaptive charging is opted in: users who have not
-     * opted in get no new files, and their curves and limits are unchanged. */
-    if (!charge_cfg.adaptive || !adaptive_ctrl_ready || !bat_safe_name(adaptive_ctrl_pack_id))
-        return 0;
-
+    if (!charge_cfg.adaptive || !adaptive_ctrl_ready || !bat_safe_name(adaptive_ctrl_pack_id)) return 0;
     int64_t buf[BAT_CTRL_SERIAL_MAX_I64];
     int n = bat_ctrl_serialize_history(&adaptive_ctrl, buf, BAT_CTRL_SERIAL_MAX_I64);
-    if (n <= 0)
-        return -1;
-    if (n == last_saved_hist_len &&
-        memcmp(buf, last_saved_hist, (size_t)n * sizeof(int64_t)) == 0)
-        return 0;
-
+    if (n <= 0) return -1;
+    if (n == last_saved_hist_len && memcmp(buf, last_saved_hist, (size_t)n * sizeof(int64_t)) == 0) return 0;
     char path[560];
     if (bat_path(path, sizeof path, "%s/charge-history-%s.bin", bat_history_dir(), adaptive_ctrl_pack_id) != 0)
         return -1;
-
     (void)mkdir(bat_history_dir(), 0755);
     if (conf_write_atomic(path, buf, (size_t)n * sizeof(int64_t), 0600) != 0) {
         fprintf(stderr, "battery-history: cannot save %s: %s\n", path, strerror(errno));
@@ -560,13 +500,11 @@ static int save_ctrl_history(void)
 
 static void reset_adaptive_controller(int save_before_reset)
 {
-    if (save_before_reset && adaptive_ctrl_ready)
-        (void)save_ctrl_history();
+    if (save_before_reset && adaptive_ctrl_ready) (void)save_ctrl_history();
     memset(&adaptive_ctrl, 0, sizeof adaptive_ctrl);
-    adaptive_ctrl_ready = 0;
+    adaptive_ctrl_ready = last_saved_hist_len = 0;
     adaptive_ctrl_pack_id[0] = '\0';
     plug_phase = PLUG_IDLE;
-    last_saved_hist_len = 0;
 }
 
 static void adaptive_cleanup(void)
@@ -577,20 +515,15 @@ static void adaptive_cleanup(void)
     loaded_model_pins = NULL;
 }
 
-/* Build the 201 ChromiumOS RankerExample features, run inference, and deliver
- * the result to adaptive_ctrl. Any failure calls bat_ctrl_on_prediction(false)
- * (controller stop path -> normal/manual charging, never hold). */
 static void run_adaptive_prediction(int64_t wall_sec, double boot_sec)
 {
     struct bat_ctrl_context ctx;
     bat_ctrl_default_context(&ctx);
     time_t tt = (time_t)wall_sec;
     struct tm tmv;
-    if ((int64_t)tt == wall_sec && localtime_r(&tt, &tmv) != NULL) {
-        ctx.local_hour = tmv.tm_hour;
-        ctx.local_minute = tmv.tm_min;
-        ctx.day_of_week = tmv.tm_wday;
-        ctx.day_of_month = tmv.tm_mday;
+    if ((int64_t)tt == wall_sec && localtime_r(&tt, &tmv)) {
+        ctx.local_hour = tmv.tm_hour; ctx.local_minute = tmv.tm_min;
+        ctx.day_of_week = tmv.tm_wday; ctx.day_of_month = tmv.tm_mday;
     }
     int cur = 0, max_val = 0;
     if (base_brightness_get(&cur, &max_val) == 0 && max_val > 0 && cur >= 0) {
@@ -598,15 +531,13 @@ static void run_adaptive_prediction(int64_t wall_sec, double boot_sec)
         ctx.screen_brightness_pct = (int)(((long long)cur * 100 + max_val / 2) / max_val);
     }
     ctx.reason = adaptive_ctrl.prediction_reason;
-
     struct bat_feature feats[BAT_CTRL_FEATURE_COUNT];
     int nf = bat_ctrl_features(&adaptive_ctrl, &ctx, wall_sec, boot_sec, feats, BAT_CTRL_FEATURE_COUNT);
     double probs[BAT_ADAPTIVE_OUTPUTS];
     bool ok = nf == BAT_CTRL_FEATURE_COUNT &&
               (bat_predict_override ? bat_predict_override(adaptive_model, feats, (size_t)nf, probs) == 0
                                     : adaptive_model && bat_model_predict(adaptive_model, feats, (size_t)nf, probs) == 0);
-
-    struct bat_ctrl_decision d = bat_ctrl_on_prediction(&adaptive_ctrl, ok, ok ? probs : NULL, wall_sec, boot_sec);
+    enum bat_ctrl_action action = bat_ctrl_on_prediction(&adaptive_ctrl, ok, ok ? probs : NULL, wall_sec, boot_sec);
     if (!ok) {
         plug_phase = PLUG_FAILED;
         static const char *const states[] = {
@@ -619,11 +550,11 @@ static void run_adaptive_prediction(int64_t wall_sec, double boot_sec)
         fprintf(stderr, "battery-history: adaptive prediction failed (controller=%s); "
                         "falling back to manual/baseline limits\n",
                 state < sizeof states / sizeof *states ? states[state] : "UNKNOWN");
-    } else if (d.action == BAT_CTRL_ACTION_RESUME && plug_phase == PLUG_HOLD) {
-        plug_phase = PLUG_TOP_UP;
-    }
+    } else if (action == BAT_CTRL_ACTION_RESUME && plug_phase == PLUG_HOLD) plug_phase = PLUG_TOP_UP;
 }
 
+/* Restore previously inserted packs per slot from .meta files so cold-swaps
+ * across hibernate/reboot are detected on startup. */
 static int restore_slot(const struct bat_device *b, int ins, void *arg)
 {
     (void)arg;
@@ -633,7 +564,6 @@ static int restore_slot(const struct bat_device *b, int ins, void *arg)
     struct slot_state *sl = base_named_slot(slots, &nslots, BAT_MAX_DEVICES, sizeof *slots,
                                             offsetof(struct slot_state, slot), sizeof sl->slot, b->name, 1, &created);
     if (created) sl->last_ac = -1;
-    if (sl) sl->ever_seen = 1;
     if (ins && sl && (!sl->occupied || b->last_seen_ts >= sl->dev.last_seen_ts)) {
         sl->occupied = 1;
         sl->dev = *b;
@@ -642,12 +572,7 @@ static int restore_slot(const struct bat_device *b, int ins, void *arg)
     return 0;
 }
 
-/* Restore previously inserted packs per slot from .meta files so cold-swaps
- * across hibernate/reboot are detected on startup. */
-static void load_previous_slots(void)
-{
-    bat_each_meta(restore_slot, NULL);
-}
+static void load_previous_slots(void) { bat_each_meta(restore_slot, NULL); }
 
 static void save_slot_meta(struct slot_state *sl, int inserted, int64_t ts)
 {
@@ -662,49 +587,45 @@ static void save_slot_meta(struct slot_state *sl, int inserted, int64_t ts)
                        "capacity_decipct=%d\nenergy_now_mwh=%d\nenergy_full_mwh=%d\n"
                        "energy_design_mwh=%d\nvoltage_design_mv=%d\ncycles=%d\n",
                        b->pack_id, b->name, inserted ? 1 : 0, (long long)ts,
-                       b->vendor, b->model, b->serial, b->technology,
-                       b->capacity_decipct,
+                       b->vendor, b->model, b->serial, b->technology, b->capacity_decipct,
                        bat_milli(b->energy_now_wh, 1, -1), bat_milli(b->energy_full_wh, 0, -1),
-                       bat_milli(b->energy_design_wh, 0, -1), bat_milli(b->voltage_design_v, 0, -1),
-                       b->cycles);
+                       bat_milli(b->energy_design_wh, 0, -1), bat_milli(b->voltage_design_v, 0, -1), b->cycles);
     if (len > 0 && (size_t)len < sizeof buf && conf_write_atomic(path, buf, (size_t)len, 0644) == 0) {
         sl->meta_written = inserted ? 1 : 0;
         sl->saved_meta = sl->dev;
     }
 }
 
-static void flush_slot_samples(struct slot_state *sl, int64_t now_ts)
+/* Flush sl's pending samples, or (when sl == NULL) flush every occupied slot,
+ * rewrite its .meta and persist the adaptive controller history. */
+static void flush_pending(struct slot_state *sl, int64_t now_ts)
 {
-    if (sl->npending <= 0) return;
-    if (bat_append_samples_batch(sl->dev.pack_id, sl->pending, sl->npending) == 0) {
-        sl->npending = 0;
-        sl->last_flush_ts = now_ts;
+    if (sl) {
+        if (sl->npending > 0 && bat_append_samples_batch(sl->dev.pack_id, sl->pending, sl->npending) == 0) {
+            sl->npending = 0;
+            sl->last_flush_ts = now_ts;
+        }
+        return;
     }
-}
-
-static void flush_all_pending(int64_t now_ts)
-{
     for (int j = 0; j < nslots; j++) {
-        struct slot_state *sl = &slots[j];
-        if (!sl->occupied) continue;
-        flush_slot_samples(sl, now_ts);
+        if (!slots[j].occupied) continue;
+        flush_pending(&slots[j], now_ts);
         if (now_ts >= 946684800LL)
-            save_slot_meta(sl, 1, sl->dev.last_seen_ts > 0 ? sl->dev.last_seen_ts : now_ts);
+            save_slot_meta(&slots[j], 1, slots[j].dev.last_seen_ts > 0 ? slots[j].dev.last_seen_ts : now_ts);
     }
     (void)save_ctrl_history();
 }
 
-/* Buffered in the daemon; written at once otherwise, when immediate, or when the
- * buffer stays full after a flush. */
+/* Buffered in the daemon; written at once otherwise, when immediate, or when full. */
 static void queue_slot_sample(struct slot_state *sl, const struct bat_sample *s, int immediate)
 {
     int buffered = daemon_mode && !immediate;
-    if (!buffered || sl->npending >= BAT_BUF_MAX) flush_slot_samples(sl, s->ts);
+    if (!buffered || sl->npending >= BAT_BUF_MAX) flush_pending(sl, s->ts);
     if (buffered && sl->npending < BAT_BUF_MAX) {
         sl->pending[sl->npending++] = *s;
         if (!sl->last_flush_ts) sl->last_flush_ts = s->ts;
         if (sl->npending >= BAT_BUF_MAX || s->ts - sl->last_flush_ts >= BAT_FLUSH_INTERVAL_SEC)
-            flush_slot_samples(sl, s->ts);
+            flush_pending(sl, s->ts);
     } else {
         if (s->ts < 946684800LL || bat_append_samples_batch(sl->dev.pack_id, s, 1) != 0) return;
         sl->last_flush_ts = s->ts;
@@ -719,14 +640,9 @@ static void queue_slot_sample(struct slot_state *sl, const struct bat_sample *s,
 static void write_history_text(const char *name, const char *text, const char *err_fmt)
 {
     char path[560];
-    const char *target = name;
-    int error = ENAMETOOLONG;
-    if (bat_path(path, sizeof path, "%s/%s", bat_history_dir(), name) == 0) {
-        if (conf_write_atomic(path, text, strlen(text), 0644) == 0) return;
-        target = path;
-        error = errno;
-    }
-    fprintf(stderr, err_fmt, target, strerror(error));
+    int ok = bat_path(path, sizeof path, "%s/%s", bat_history_dir(), name) == 0;
+    if (ok && conf_write_atomic(path, text, strlen(text), 0644) == 0) return;
+    fprintf(stderr, err_fmt, ok ? path : name, strerror(ok ? errno : ENAMETOOLONG));
 }
 
 /* Rewritten only when it changes. Slots are built zeroed, so equal bytes are
@@ -761,7 +677,7 @@ static void ctrl_disable_if_enabled(int supported, int64_t now_ts, double boot_s
         struct bat_ctrl_config cfg = adaptive_ctrl.cfg;
         cfg.supported = (supported != 0);
         cfg.enabled = false;
-        (void)bat_ctrl_set_config(&adaptive_ctrl, &cfg, now_ts, boot_sec);
+        bat_ctrl_set_config(&adaptive_ctrl, &cfg, now_ts, boot_sec);
     }
     plug_phase = PLUG_IDLE;
 }
@@ -827,7 +743,7 @@ static int release_all_sw_behaviour(void)
             continue;
         char path[560];
         struct charge_baseline saved = { 0 };
-        int have = load_charge_baseline(b, path, sizeof path, &saved);
+        int have = charge_baseline_io(b, path, sizeof path, &saved, NULL, NULL);
         if (have < 0 || (have && !saved.is_behaviour)) have = 0;
         if (sw_release_behaviour(b, have, &saved, path, have) != 0) {
             failures++;
@@ -836,7 +752,6 @@ static int release_all_sw_behaviour(void)
             snprintf(sl->charge_status.state, sizeof sl->charge_status.state, "error");
             sl->charge_status.actual_end = -1;
         }
-        sl->sw_target_end = -1;
     }
     return failures;
 }
@@ -920,25 +835,19 @@ static struct charge_plan charge_plan(const struct charge_snapshot *x)
     if (bound) {
         if (!full && !enabled) ctrl_disable_if_enabled(1, now, boot);
         bool enable = !full && enabled && (!adaptive_ctrl.cfg.enabled || !adaptive_ctrl.cfg.supported);
-        if (adaptive_ac && (enable || !adaptive_ctrl.power.ac_connected)) {
-            plug_phase = PLUG_IDLE;
-        }
-        struct bat_ctrl_decision power_dec = bat_ctrl_on_power(&adaptive_ctrl, &power, now, boot);
+        if (adaptive_ac && (enable || !adaptive_ctrl.power.ac_connected)) plug_phase = PLUG_IDLE;
+        enum bat_ctrl_action power_action = bat_ctrl_on_power(&adaptive_ctrl, &power, now, boot);
         if (enable) {
             struct bat_ctrl_config cfg;
             bat_ctrl_default_config(&cfg);
-            (void)bat_ctrl_set_config(&adaptive_ctrl, &cfg, now, boot);
-        } else if (adaptive_ac && power_dec.action == BAT_CTRL_ACTION_RESUME && plug_phase == PLUG_HOLD) {
+            bat_ctrl_set_config(&adaptive_ctrl, &cfg, now, boot);
+        } else if (adaptive_ac && power_action == BAT_CTRL_ACTION_RESUME && plug_phase == PLUG_HOLD)
             plug_phase = PLUG_TOP_UP;
-        }
-        if (!enable || !adaptive_ac) {
-            struct bat_ctrl_decision tick = bat_ctrl_tick(&adaptive_ctrl, now, boot);
-            if (adaptive_ac && tick.action == BAT_CTRL_ACTION_RESUME && plug_phase == PLUG_HOLD)
-                plug_phase = PLUG_TOP_UP;
-        }
-        if (full && adaptive_ctrl.state != BAT_CTRL_STATE_USER_CANCELED)
-            (void)bat_ctrl_charge_now(&adaptive_ctrl, now, boot);
+        if ((!enable || !adaptive_ac) && bat_ctrl_tick(&adaptive_ctrl, now, boot) == BAT_CTRL_ACTION_RESUME &&
+            adaptive_ac && plug_phase == PLUG_HOLD)
+            plug_phase = PLUG_TOP_UP;
         if (full) {
+            if (adaptive_ctrl.state != BAT_CTRL_STATE_USER_CANCELED) (void)bat_ctrl_charge_now(&adaptive_ctrl, now, boot);
             plug_phase = PLUG_IDLE;
         }
         if (adaptive_ac && adaptive_ctrl.prediction_requested) run_adaptive_prediction(now, boot);
@@ -960,9 +869,8 @@ static struct charge_plan charge_plan(const struct charge_snapshot *x)
     } else if (!adaptive_ac) {
         ctrl_disable_if_enabled(1, now, boot);
     } else if (adaptive_ctrl.state == BAT_CTRL_STATE_ACTIVE && adaptive_ctrl.is_sustain_set) {
-        int cap = x->software_cap ? adaptive_ctrl.sustain_percent : b->capacity_pct;
-        if (cap < adaptive_ctrl.cfg.hold_percent) cap = adaptive_ctrl.cfg.hold_percent;
-        if (cap > 100) cap = 100;
+        int cap = base_clamp(x->software_cap ? adaptive_ctrl.sustain_percent : b->capacity_pct,
+                             adaptive_ctrl.cfg.hold_percent, 100);
         int new_hold = plug_phase != PLUG_HOLD;
         plug_phase = PLUG_HOLD;
         static double alarm_wall_boot = -1.0;
@@ -992,13 +900,9 @@ static struct charge_plan charge_plan(const struct charge_snapshot *x)
         return (struct charge_plan){ "hold", CHARGE_CAP, bat_default_start(cap), cap, release_ts };
     } else if (adaptive_ctrl.state == BAT_CTRL_STATE_INACTIVE && plug_phase == PLUG_TOP_UP) {
         return (struct charge_plan){ "top-up", CHARGE_FINISH, 99, 100, 0 };
-    } else if (adaptive_ctrl.state == BAT_CTRL_STATE_HEURISTIC_DISABLED) {
-        state = "learning";
-    } else if (adaptive_ctrl.state == BAT_CTRL_STATE_USER_DISABLED) {
-        state = "manual";
-    } else if (adaptive_ctrl.state == BAT_CTRL_STATE_NOT_SUPPORTED) {
-        state = "unsupported";
-    }
+    } else if (adaptive_ctrl.state == BAT_CTRL_STATE_HEURISTIC_DISABLED) state = "learning";
+    else if (adaptive_ctrl.state == BAT_CTRL_STATE_USER_DISABLED) state = "manual";
+    else if (adaptive_ctrl.state == BAT_CTRL_STATE_NOT_SUPPORTED) state = "unsupported";
 manual:
     plan.state = state;
     if (x->software_cap) {
@@ -1027,16 +931,16 @@ manual:
     return plan;
 }
 
-static void update_charge_slot(struct slot_state *sl, const struct power_supply_ac *ac,
-                               int64_t now, double boot_sec, int64_t full_until,
-                               int manual, int force_model_reload, int clock_stepped, int single_pack)
+/* Returns whether this slot needs fast polling as it approaches a software cap. */
+static bool update_charge_slot(struct slot_state *sl, const struct power_supply_ac *ac,
+                               int64_t now, double boot_sec, int64_t full_until, int manual,
+                               int force_model_reload, int clock_stepped, int single_pack)
 {
     struct bat_device *b = &sl->dev;
     struct bat_charge_slot_status *s = &sl->charge_status;
     memset(s, 0, sizeof *s); /* publish_charge_status compares the complete slot. */
     snprintf(s->slot, sizeof s->slot, "%s", b->name);
     snprintf(s->pack_id, sizeof s->pack_id, "%s", b->pack_id);
-    sl->sw_target_end = -1;
 
     struct power_supply_limits limits;
     bool broken = !b->has_end_thresh &&
@@ -1044,7 +948,7 @@ static void update_charge_slot(struct slot_state *sl, const struct power_supply_
     bool sw = !broken && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR;
     char path[560];
     struct charge_baseline saved = {0};
-    int have = load_charge_baseline(b, path, sizeof path, &saved), actual = -1, rc = 0;
+    int have = charge_baseline_io(b, path, sizeof path, &saved, NULL, NULL), actual = -1, rc = 0;
     struct charge_snapshot snapshot = {
         .dev = b, .ac = ac, .wall = now, .full_until = full_until, .boot = boot_sec,
         .reload_model = force_model_reload, .clock_stepped = clock_stepped, .single_pack = single_pack,
@@ -1081,9 +985,10 @@ static void update_charge_slot(struct slot_state *sl, const struct power_supply_
                     if (pct >= plan.end || (pct > st && cur == BAT_BEHAV_INHIBIT)) {
                         if (cur != BAT_BEHAV_INHIBIT || !have) {
                             const char *pre = cur == BAT_BEHAV_INHIBIT ? "auto" : b->charge_behaviour_active;
+                            struct charge_baseline w = { .start = -1, .end = -1 };
                             if (!charge_identity_matches(b) ||
                                 (!have && (!valid_saved_behaviour_token(pre) ||
-                                           write_baseline(b, path, -1, -1, pre, "charge_behaviour") != 0)) ||
+                                           charge_baseline_io(b, path, 0, &w, pre, "charge_behaviour") != 0)) ||
                                 (cur != BAT_BEHAV_INHIBIT && bat_write_charge_behaviour(b, BAT_BEHAV_INHIBIT) != 0))
                                 rc = -1;
                         }
@@ -1093,7 +998,6 @@ static void update_charge_slot(struct slot_state *sl, const struct power_supply_
                     if (!rc) actual = plan.end;
                 }
             }
-            if (!rc && sw_behaviour_allow_inhibit && plan.end < 100) sl->sw_target_end = plan.end;
         }
     } else if (plan.effect == CHARGE_CAP || plan.effect == CHARGE_FINISH) {
         /* Apply a managed threshold pair (HOLD, TOP-UP, or FULL), saving the
@@ -1110,10 +1014,10 @@ static void update_charge_slot(struct slot_state *sl, const struct power_supply_
             b->start_thresh = cur_lim.start_pct;
             b->end_thresh = cur_lim.end_pct;
             if ((b->has_start_thresh && b->start_thresh != st) || b->end_thresh != plan.end) {
-                int saved_start = b->has_start_thresh ? b->start_thresh : -1;
+                struct charge_baseline w = { .start = b->has_start_thresh ? b->start_thresh : -1, .end = b->end_thresh };
                 if (!charge_identity_matches(b) || (have && ((saved.start >= 0) != b->has_start_thresh)) ||
-                    (!have && write_baseline(b, path, saved_start, b->end_thresh,
-                                             saved_start < 0 ? "-" : charge_start_attr, charge_end_attr) != 0) ||
+                    (!have && charge_baseline_io(b, path, 0, &w,
+                                                 w.start < 0 ? "-" : charge_start_attr, charge_end_attr) != 0) ||
                     apply_hw_limits(b, st, plan.end, NULL, NULL) != 0)
                     rc = -1;
             }
@@ -1130,6 +1034,9 @@ static void update_charge_slot(struct slot_state *sl, const struct power_supply_
     if (rc || (intent_error && charge_cfg.full_until)) plan.state = "error";
     s->actual_end = sw ? (strcmp(plan.state, "error") == 0 ? -1 : actual) : b->has_end_thresh ? b->end_thresh : -1;
     snprintf(s->state, sizeof s->state, "%s", plan.state);
+    return sw && plan.effect == CHARGE_CAP && actual >= 20 && actual < 100 &&
+           strcmp(b->status, "Charging") == 0 && b->charge_behaviour != BAT_BEHAV_INHIBIT &&
+           b->capacity_pct < actual && actual - b->capacity_pct <= 3;
 }
 
 /* A pack leaves its slot at rem_ts: its buffered rows are flushed, the removed
@@ -1138,7 +1045,7 @@ static void close_slot_pack(struct slot_state *sl, int64_t rem_ts, int64_t now_t
 {
     if (adaptive_ctrl_ready && strcmp(adaptive_ctrl_pack_id, sl->dev.pack_id) == 0)
         reset_adaptive_controller(1);
-    flush_slot_samples(sl, now_ts);
+    flush_pending(sl, now_ts);
     struct bat_sample rem = {
         .ts = rem_ts,
         .decipct = sl->dev.capacity_decipct,
@@ -1209,8 +1116,7 @@ static int record_snapshot(enum snapshot_mode mode)
         nlive = bat_scan_live(live, BAT_MAX_DEVICES, &ac);
     }
 
-    int manual_slots[BAT_MAX_DEVICES] = { 0 };
-    int slot_seen[BAT_MAX_DEVICES] = { 0 };
+    enum { SLOT_ABSENT, SLOT_UNCHANGED, SLOT_CHANGED } observed[BAT_MAX_DEVICES] = {0};
     int sys_bats = 0;
     int transition = 0;
     int idle_ac = (ac.system == POWER_AC_ONLINE);
@@ -1219,9 +1125,7 @@ static int record_snapshot(enum snapshot_mode mode)
     for (int i = 0; i < nlive; i++) {
         if (live[i].is_peripheral) continue;
         sys_bats++;
-        if (strcmp(live[i].status, "Full") != 0 && strcmp(live[i].status, "Not charging") != 0) {
-            idle_ac = 0;
-        }
+        if (strcmp(live[i].status, "Full") && strcmp(live[i].status, "Not charging")) idle_ac = 0;
         live[i].last_seen_ts = now_ts;
         int created;
         struct slot_state *sl = base_named_slot(slots, &nslots, BAT_MAX_DEVICES, sizeof *slots,
@@ -1229,66 +1133,48 @@ static int record_snapshot(enum snapshot_mode mode)
         if (created) sl->last_ac = -1;
         if (!sl) continue;
         int sl_idx = (int)(sl - slots);
-        slot_seen[sl_idx] = 1;
-
-        if (sl->occupied && strcmp(sl->dev.pack_id, live[i].pack_id) == 0) {
+        if (sl->occupied && !strcmp(sl->dev.pack_id, live[i].pack_id)) {
+            if (observed[sl_idx] == SLOT_ABSENT) observed[sl_idx] = SLOT_UNCHANGED;
             sl->dev = live[i];
             continue;
         }
         if (!sl->occupied) {
-            /* Newly inserted pack (emit INSERT unless this is initial cold discovery) */
-            if (sl->ever_seen || any_prior_pack)
-                bat_append_handoff("INSERT", now_ts, sl->slot,
-                                   "-", ac.online, live[i].pack_id, live[i].capacity_decipct);
-            sl->occupied = sl->ever_seen = any_prior_pack = 1;
+            if (any_prior_pack)
+                bat_append_handoff("INSERT", now_ts, sl->slot, "-", ac.online, live[i].pack_id, live[i].capacity_decipct);
+            sl->occupied = any_prior_pack = 1;
         } else {
-            /* Physical battery pack swapped in the same slot (hot-swap or hibernate cold-swap)! */
             close_slot_pack(sl, sl->dev.last_seen_ts > 0 && sl->dev.last_seen_ts < now_ts
                                 ? sl->dev.last_seen_ts + 1 : now_ts, now_ts, ac.online);
-            bat_append_handoff("SWAP", now_ts, sl->slot,
-                               sl->dev.pack_id, sl->dev.capacity_decipct,
+            bat_append_handoff("SWAP", now_ts, sl->slot, sl->dev.pack_id, sl->dev.capacity_decipct,
                                live[i].pack_id, live[i].capacity_decipct);
         }
-        manual_slots[sl_idx] = 1;
+        observed[sl_idx] = SLOT_CHANGED;
         sl->dev = live[i];
-        sl->last_sample_ts = 0;
-        sl->npending = 0;
-        sl->meta_written = 0;
+        sl->last_sample_ts = sl->npending = sl->meta_written = 0;
         transition = 1;
     }
 
     /* 2. Detect slots whose battery pack was removed (hot-unplug on AC or removed while off) */
     for (int j = 0; j < nslots; j++) {
-        if (!slots[j].occupied || slot_seen[j]) continue;
         struct slot_state *sl = &slots[j];
+        if (!sl->occupied || observed[j] != SLOT_ABSENT) continue;
         close_slot_pack(sl, now_ts, now_ts, ac.online);
-        bat_append_handoff("REMOVE", now_ts, sl->slot,
-                           sl->dev.pack_id, sl->dev.capacity_decipct, "-", ac.online);
-        if (strcmp(active_dis_slot, sl->slot) == 0) {
-            active_dis_slot[0] = '\0';
-            active_dis_pack[0] = '\0';
-        }
-        sl->occupied = 0;
-        sl->last_sample_ts = 0;
-        sl->npending = 0;
+        bat_append_handoff("REMOVE", now_ts, sl->slot, sl->dev.pack_id, sl->dev.capacity_decipct, "-", ac.online);
+        if (!strcmp(active_dis_slot, sl->slot)) active_dis_slot[0] = active_dis_pack[0] = '\0';
+        sl->occupied = sl->last_sample_ts = sl->npending = 0;
         transition = 1;
     }
 
     if (reapply_manual || transition || !daemon_mode) {
         struct charge_config cfg = { .start = -1, .end = -1 };
         const char *rc_path = getenv("LOCACHY_RC_CONF");
-        int rc = rc_path && *rc_path ? conf_read(rc_path, on_charge_rc, &cfg) : rc_read(on_charge_rc, &cfg);
-        if (rc == 0 || errno == ENOENT) charge_cfg = cfg;
+        if ((rc_path && *rc_path ? conf_read(rc_path, on_charge_rc, &cfg) : rc_read(on_charge_rc, &cfg)) == 0 ||
+            errno == ENOENT) charge_cfg = cfg;
     }
-    /* On startup/SIGHUP with adaptive opted in, also refresh the model gate even
-     * when no system battery slot is currently occupied. */
-    if (reapply_manual && charge_cfg.adaptive && sys_bats == 0)
-        (void)model_gate_check(1);
-    if (sys_bats != 1 && adaptive_ctrl_ready)
-        ctrl_disable_if_enabled(0, now_ts, boot_sec);
+    if (reapply_manual && charge_cfg.adaptive && sys_bats == 0) (void)model_gate_check(1);
+    if (sys_bats != 1 && adaptive_ctrl_ready) ctrl_disable_if_enabled(0, now_ts, boot_sec);
 
-    /* One-time Charge to Full Now: the writer never edits rc.conf, and a consumed
-     * request cannot re-arm after replug, restart, or clock step back. */
+    /* One-time Charge to Full Now: consumed requests never re-arm after replug/restart/clock step. */
     int64_t active_full_until = 0;
     if (charge_cfg.full_until) {
         char cpath[560];
@@ -1296,40 +1182,30 @@ static int record_snapshot(enum snapshot_mode mode)
             intent_error = 1;
         } else {
             if (!intent_loaded || intent_error) {
-                FILE *f = fopen(cpath, "r");
-                if (!f) {
-                    intent_error = errno != ENOENT;
-                } else {
-                    long long until;
-                    intent_error = fscanf(f, "%lld", &until) != 1 || until < 0;
-                    if (!intent_error && until > cancelled_full_until) cancelled_full_until = until;
-                    fclose(f);
-                }
+                long long until;
+                int rc = base_read_ll(cpath, &until);
+                intent_error = rc < 0 ? errno != ENOENT : until < 0;
+                if (rc == 0 && until > cancelled_full_until) cancelled_full_until = until;
                 intent_loaded = 1;
             }
             int64_t until = charge_cfg.full_until;
-            if (!intent_error && until > cancelled_full_until) {
-                if (until > now_ts && until - now_ts <= BAT_CHARGE_FULL_SECONDS && ac.system == POWER_AC_ONLINE) {
-                    active_full_until = until;
-                } else if (until - now_ts <= BAT_CHARGE_FULL_SECONDS) {
+            if (!intent_error && until > cancelled_full_until && until - now_ts <= BAT_CHARGE_FULL_SECONDS) {
+                if (until > now_ts && ac.system == POWER_AC_ONLINE) active_full_until = until;
+                else {
                     char text[32];
                     int len = snprintf(text, sizeof text, "%lld\n", (long long)until);
-                    int ok = len > 0 && (size_t)len < sizeof text &&
-                             conf_write_atomic(cpath, text, (size_t)len, 0600) == 0;
-                    if (ok) cancelled_full_until = until;
-                    intent_error = !ok;
+                    intent_error = len <= 0 || (size_t)len >= sizeof text ||
+                                   conf_write_atomic(cpath, text, (size_t)len, 0600) != 0;
+                    if (!intent_error) cancelled_full_until = until;
                 }
             }
         }
     }
 
-    struct bat_charge_status charge = {
-        .adaptive = charge_cfg.adaptive,
-        .full_until = active_full_until,
-    };
+    struct bat_charge_status charge = { .adaptive = charge_cfg.adaptive, .full_until = active_full_until };
     int sample_ac = ac.system == POWER_AC_UNKNOWN ? ac.online : ac.system == POWER_AC_ONLINE;
     int full_applied = 0;
-    int near_cap = 0;
+    bool near_cap = false;
     for (int j = 0; j < nslots; j++) {
         struct slot_state *sl = &slots[j];
         if (!sl->occupied) continue;
@@ -1339,19 +1215,10 @@ static int record_snapshot(enum snapshot_mode mode)
             gap.ac_verified = 0;
             queue_slot_sample(sl, &gap, 1);
         }
-        update_charge_slot(sl, &ac, now_ts, boot_sec, charge.full_until,
-                           reapply_manual || manual_slots[j],
-                           reapply_manual, continuity_break, sys_bats == 1);
+        near_cap |= update_charge_slot(sl, &ac, now_ts, boot_sec, charge.full_until,
+                                       reapply_manual || observed[j] == SLOT_CHANGED,
+                                       reapply_manual, continuity_break, sys_bats == 1);
         if (!strcmp(sl->charge_status.state, "full")) full_applied = 1;
-        if (ac.system == POWER_AC_ONLINE &&
-            bat_charge_control_kind(&sl->dev) == BAT_CTL_SW_BEHAVIOUR &&
-            sl->sw_target_end >= 20 && sl->sw_target_end <= 99 &&
-            strcmp(sl->dev.status, "Charging") == 0 &&
-            sl->dev.charge_behaviour != BAT_BEHAV_INHIBIT &&
-            sl->dev.capacity_pct < sl->sw_target_end &&
-            sl->sw_target_end - sl->dev.capacity_pct <= 3) {
-            near_cap = 1;
-        }
         charge.slots[charge.nslots++] = sl->charge_status;
     }
     if (!full_applied) charge.full_until = 0;
@@ -1360,55 +1227,42 @@ static int record_snapshot(enum snapshot_mode mode)
     /* 3. Detect dual-battery active discharge handoff (e.g. BAT1 empty -> BAT0 discharging) */
     if (!ac.online) {
         const struct bat_device *cur_dis = NULL;
-        for (int i = 0; i < nlive; i++) {
-            if (!live[i].is_peripheral && strcmp(live[i].status, "Discharging") == 0) {
-                cur_dis = &live[i];
-                break;
-            }
-        }
+        for (int i = 0; i < nlive && !cur_dis; i++)
+            if (!live[i].is_peripheral && !strcmp(live[i].status, "Discharging")) cur_dis = &live[i];
         if (cur_dis) {
-            if (active_dis_slot[0] && strcmp(active_dis_slot, cur_dis->name) != 0) {
+            if (active_dis_slot[0] && strcmp(active_dis_slot, cur_dis->name)) {
                 int old_dp = active_dis_dpct;
-                for (int i = 0; i < nlive; i++) {
-                    if (strcmp(live[i].name, active_dis_slot) == 0) {
-                        old_dp = live[i].capacity_decipct;
-                        break;
-                    }
-                }
+                for (int i = 0; i < nlive; i++)
+                    if (!strcmp(live[i].name, active_dis_slot)) { old_dp = live[i].capacity_decipct; break; }
                 char pair[96];
                 snprintf(pair, sizeof pair, "%s->%s", active_dis_slot, cur_dis->name);
-                bat_append_handoff("DISCHARGE", now_ts, pair,
-                                   active_dis_pack, old_dp,
+                bat_append_handoff("DISCHARGE", now_ts, pair, active_dis_pack, old_dp,
                                    cur_dis->pack_id, cur_dis->capacity_decipct);
                 transition = 1;
             }
-            snprintf(active_dis_slot, sizeof active_dis_slot, "%s", cur_dis->name);
-            snprintf(active_dis_pack, sizeof active_dis_pack, "%s", cur_dis->pack_id);
+            base_copy_z(active_dis_slot, sizeof active_dis_slot, cur_dis->name);
+            base_copy_z(active_dis_pack, sizeof active_dis_pack, cur_dis->pack_id);
             active_dis_dpct = cur_dis->capacity_decipct;
         }
-    } else {
-        active_dis_slot[0] = '\0';
-        active_dis_pack[0] = '\0';
-    }
+    } else active_dis_slot[0] = active_dis_pack[0] = '\0';
 
     /* 4. Buffer/append curve samples & write pack metadata only on change */
     if (now_ts >= 946684800LL) {
         bool force_all_samples = mode == SNAPSHOT_INITIAL || transition;
         for (int j = 0; j < nslots; j++) {
-            if (!slots[j].occupied) continue;
             struct slot_state *sl = &slots[j];
+            if (!sl->occupied) continue;
             struct bat_sample s;
             bat_sample_from_device(&sl->dev, sample_ac, now_ts, &s);
             s.ac_verified = ac.system != POWER_AC_UNKNOWN;
-            int changed = sl->last_sample_ts == 0 || sl->last_state != s.state ||
+            int changed = !sl->last_sample_ts || sl->last_state != s.state ||
                           sl->last_ac != s.ac || sl->last_ac_verified != s.ac_verified;
             int64_t dt = now_ts - sl->last_sample_ts;
             if (!force_all_samples && !changed && dt >= 0 && dt < 55) continue;
             queue_slot_sample(sl, &s, force_all_samples || changed);
             const struct bat_device *m = &sl->saved_meta, *b = &sl->dev;
-            if (!sl->meta_written || strcmp(m->pack_id, b->pack_id) != 0 ||
-                strcmp(m->name, b->name) != 0 || !bat_same_identity(m, b) ||
-                strcmp(m->technology, b->technology) != 0 ||
+            if (!sl->meta_written || strcmp(m->pack_id, b->pack_id) || strcmp(m->name, b->name) ||
+                !bat_same_identity(m, b) || strcmp(m->technology, b->technology) ||
                 bat_milli(m->energy_full_wh, 0, -1) != bat_milli(b->energy_full_wh, 0, -1) ||
                 bat_milli(m->energy_design_wh, 0, -1) != bat_milli(b->energy_design_wh, 0, -1) ||
                 bat_milli(m->voltage_design_v, 0, -1) != bat_milli(b->voltage_design_v, 0, -1) ||
@@ -1443,7 +1297,7 @@ static void handle_suspend_flush(void)
     int prev_allow = sw_behaviour_allow_inhibit;
     sw_behaviour_allow_inhibit = 0;
     if (adaptive_ctrl_ready) {
-        (void)bat_ctrl_on_suspend(&adaptive_ctrl, now_ts, boot_sec);
+        bat_ctrl_on_suspend(&adaptive_ctrl, now_ts, boot_sec);
         if (adaptive_ctrl.prediction_requested && charge_cfg.adaptive) {
             if (model_gate_check(0) == MODEL_GATE_READY) run_adaptive_prediction(now_ts, boot_sec);
             else ctrl_disable_if_enabled(1, now_ts, boot_sec);
@@ -1452,7 +1306,7 @@ static void handle_suspend_flush(void)
         (void)save_ctrl_history();
     }
     sw_behaviour_allow_inhibit = prev_allow;
-    flush_all_pending(now_ts);
+    flush_pending(NULL, now_ts);
     static unsigned long long suspend_ack_seq;
     char ack[96];
     snprintf(ack, sizeof ack, "%ld %llu %s\n", (long)getpid(), ++suspend_ack_seq,
@@ -1471,22 +1325,22 @@ static void handle_shutdown(void)
     double boot_sec = current_boot_sec(now_ts);
     (void)release_all_sw_behaviour();
     if (adaptive_ctrl_ready) {
-        struct bat_ctrl_decision d = bat_ctrl_on_shutdown(&adaptive_ctrl, now_ts, boot_sec);
+        enum bat_ctrl_action action = bat_ctrl_on_shutdown(&adaptive_ctrl, now_ts, boot_sec);
         (void)save_ctrl_history();
-        if (d.action == BAT_CTRL_ACTION_RESUME) {
+        if (action == BAT_CTRL_ACTION_RESUME) {
             for (int j = 0; j < nslots; j++) {
                 struct slot_state *sl = &slots[j];
                 if (!sl->occupied || strcmp(sl->dev.pack_id, adaptive_ctrl_pack_id) != 0) continue;
                 char path[560];
                 struct charge_baseline saved;
                 if (bat_charge_control_kind(&sl->dev) == BAT_CTL_HW_THRESHOLD &&
-                    load_charge_baseline(&sl->dev, path, sizeof path, &saved) == 1)
+                    charge_baseline_io(&sl->dev, path, sizeof path, &saved, NULL, NULL) == 1)
                     (void)apply_hw_limits(&sl->dev, -1, -1, &saved, path);
                 break;
             }
         }
     }
-    flush_all_pending(now_ts);
+    flush_pending(NULL, now_ts);
     adaptive_cleanup();
 }
 
@@ -1610,7 +1464,7 @@ int main(int argc, char **argv)
         if (reload_flag) {
             reload_flag = 0;
             sys_bats = record_snapshot(SNAPSHOT_RELOAD);
-            flush_all_pending(bat_now_ts());
+            flush_pending(NULL, bat_now_ts());
         } else if (next != SNAPSHOT_NONE) {
             sys_bats = record_snapshot(next);
         }

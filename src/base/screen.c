@@ -44,6 +44,7 @@
 #include <emmintrin.h>
 #endif
 
+#include "config.h"
 #include "control-center.h"
 #include "file-io.h"
 #include "fontmatch.h"
@@ -70,7 +71,7 @@ __attribute__((weak)) void base_audio_set_persistent(int on);
 __attribute__((weak)) int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms);
 __attribute__((weak)) int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int check_status);
 __attribute__((weak)) int base_brightness_key(int action_key, char *toast, size_t size);
-__attribute__((weak)) int rc_read(void (*fn)(const char *, const char *, void *), void *arg);
+__attribute__((weak)) int rc_read_fields(struct conf_field *fields, size_t count);
 __attribute__((weak)) int control_send_fields(int sock, const char *const *fields);
 __attribute__((weak)) void cc_init(struct cc_state *cc);
 __attribute__((weak)) void cc_refresh(struct cc_state *cc, const struct cc_host *host);
@@ -106,18 +107,18 @@ __attribute__((weak)) int osk_next_deadline_ms(const struct osk *osk, long long 
 __attribute__((weak)) void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_offset);
 
 struct output_surface;
-static uint32_t *shadow;             /* the current drawing target */
-static uint32_t width, height;
-static uint32_t *presented;          /* last flushed snapshot of shadow */
-static uint32_t presented_w, presented_h;
-static int presented_valid;
 static int extended, selected_output = -1;
-static struct output_surface *surfaces, *drawing_surface;
 static int card = -1;                /* the DRM fd the shadow is shown on */
 struct dumb_buffer {
     uint8_t *map;
     uint64_t map_size;
     uint32_t pitch, fb_id, handle;
+};
+enum flip_kind { FLIP_NONE, FLIP_DUMB, FLIP_PRIME };
+struct pending_flip {
+    enum flip_kind kind;
+    uint32_t fb_id;
+    int slot;                        /* PRIME cache slot, or -1 */
 };
 struct output {
     char name[32];                   /* as the kernel names it: DP-3, eDP-1, HDMI-A-1 */
@@ -142,15 +143,12 @@ struct output {
         struct dumb_buffer back;
         struct { uint8_t *back_map; uint64_t back_map_size; uint32_t back_pitch, back_fb_id, back_handle; };
     };
-    int shm_flip_pending;            /* 1 while a PAGE_FLIP to back_fb_id is in flight */
+    struct pending_flip pending;
     int shm_flip_broken;             /* 1 if driver refused PAGE_FLIP between dumb FBs */
     uint32_t dmabuf_fb_id;           /* zero-copy DRM PRIME scanout FB, currently on screen */
-    uint32_t dmabuf_pending_fb_id;   /* async PAGE_FLIP target FB, waiting for FLIP_COMPLETE */
     uint32_t dmabuf_cache_fb[SCREEN_DMABUF_SLOTS]; /* cached DRM FBs indexed by worker VPP slot */
     uint32_t dmabuf_cache_gen;       /* generation matching dmabuf_cache_fb[] */
     int dmabuf_active_slot;          /* currently scanning cached slot, or -1 */
-    int dmabuf_pending_slot;         /* in-flight cached slot, or -1 */
-    int dmabuf_flip_pending;         /* 1 while a DRM_IOCTL_MODE_PAGE_FLIP is in flight */
     int dmabuf_flip_broken;          /* 1 if driver refused PAGE_FLIP; fall back to SETCRTC */
     int soft_cursor;                 /* no cursor plane: drawn into the scanout */
     struct drm_clip_rect cursor_at;  /* where it was drawn there; empty if x1 == x2 */
@@ -167,15 +165,6 @@ static uint32_t active_lessee;       /* a revocable lease, distinct from raw mas
 #define MAX_DESK 8
 static struct desk { char name[32]; int x, y, w, h; } desk[MAX_DESK];
 static int ndesk, hover_output = -1;
-static struct drm_clip_rect dirty;   /* drawn since the last flush; empty if x1 == x2 */
-
-static struct psf_font psf;          /* the text font (psf.h); psf.data NULL until one is read */
-static uint32_t glyph_w, glyph_h;    /* a cell as drawn: the font's glyph times glyph_mag */
-static uint32_t glyph_mag = 1;       /* each font pixel drawn as mag x mag */
-static int cols, rows;
-static uint32_t top;                 /* pixels above row 0: bar_h - glyph_h, row 0 within the bar */
-static uint32_t bar_h = PANEL_H;     /* the top bar: one and a half text rows */
-static double scale;                 /* the first output's; 0 until it is known */
 static char font_fallback[256];      /* when no Terminus of the size can be read */
 
 struct bar_cache {
@@ -184,7 +173,6 @@ struct bar_cache {
     struct panel_layout layout;
     uint32_t bar_w, bar_h;
 };
-static struct bar_cache active_bar;
 
 /* A connector keeps its canvas while its lease is released or it disconnects. */
 struct output_surface {
@@ -203,23 +191,16 @@ struct output_surface {
     struct bar_cache bar;
     struct output_surface *next;
 };
-static struct output_surface mirrored;
+static struct output_surface mirrored = { .glyph_mag = 1, .bar_h = PANEL_H };
+static struct output_surface *surfaces, *drawing_surface = &mirrored;
 
 struct cc_rect { int x, y, w, h; };
-struct canvas_view {
-    uint32_t *pixels, w, h, bar_h;
-    double scale;
-    struct bar_cache *bar;
-    struct drm_clip_rect *dirty;
-};
-
 static int direct_cc_output;
 static uint32_t *direct_cc_under;
 
 static void touch(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
 static void hover_frame(struct output *o);
 static void cursor_put(int fd);
-static void cursor_drop(int fd);
 static void soft_cursor_flush(struct output *o, int draw);
 /* A scale as Wayland's fractional scale (120 = 1.0); 1.0 when unknown. */
 static int scale120(double s)
@@ -228,85 +209,76 @@ static int scale120(double s)
     return v > 0 ? v : 120;
 }
 
-static void direct_osk_paint_surface(struct canvas_view c);
-static struct cc_rect direct_cc_begin_frame(struct canvas_view canvas);
-static void direct_cc_close(int flush);
+/* Direct-mode overlay state (OSK and Control Center). */
+static struct osk direct_osk;
+static int direct_osk_ready, direct_osk_last_h;
+static struct cc_state direct_cc;
+static int direct_cc_ready, direct_cc_dirty, direct_cc_open, direct_cc_slot = -999;
+static int direct_cc_is_home, direct_cc_is_locked, direct_cc_is_settings;
+static struct cc_rect cc_rect, cc_previous;
+static size_t direct_cc_under_cap;
+static int direct_osk_strip(struct output_surface *c, int resize);
+static struct cc_rect direct_cc_geometry(struct output_surface *c);
 static int bar_show(int idx, const char *title, const char *ime);
+
+static void direct_cc_close(int flush);
 static void direct_bar_refresh(int flush_now);
 static void direct_cc_expand_rect(struct drm_clip_rect *d, int x0, int y0, int x1, int y1, uint32_t w, uint32_t h);
-static struct canvas_view saved_canvas(struct output_surface *s)
-{
-    return (struct canvas_view){ s->pixels, s->width, s->height, s->bar_h, s->scale, &s->bar, &s->dirty };
-}
-
-static struct canvas_view direct_canvas(int idx)
+static struct output_surface *direct_canvas(int idx)
 {
     if (extended && noutputs && idx >= 0) {
         struct output_surface *s = outputs[(uint32_t)idx < noutputs ? idx : 0].surface;
-        if (s && s != drawing_surface) return saved_canvas(s);
+        if (s) return s;
     }
-    return (struct canvas_view){ shadow, width, height, bar_h, screen_scale(), &active_bar, &dirty };
+    return drawing_surface;
 }
 static int direct_audio_held;
 static int direct_tablet_fd = -1;
 static int direct_poll_status_n = -1, direct_poll_tablet_idx = -1;
 static long long direct_bar_tick; /* the clock's 5 s (base_wall_period) the bars were last read in */
 
-/* The font in path; the current one stays if it cannot be used. */
-static const char *load_font(const char *path)
-{
-    struct psf_font next;
-    const char *why = psf_load(path, &next);
-    if (why != NULL) {
-        return why;
-    }
-    free(psf.data);
-    psf = next;
-    glyph_w = psf.w;
-    glyph_h = psf.h;
-    glyph_mag = 1;
-    return NULL;
-}
-
 int text_px(double scale)
 {
     int want = (int)(TEXT_H * scale + 0.5), best = psf_terminus_px(0);
     for (int i = 1; i < PSF_TERMINUS_SIZES; i++) {
-        if (abs(psf_terminus_px(i) - want) <= abs(best - want)) {
-            best = psf_terminus_px(i);
-        }
+        if (abs(psf_terminus_px(i) - want) <= abs(best - want)) best = psf_terminus_px(i);
     }
     return best;
 }
 
 /* Terminus text_px(s) high (above 32, one of half the size drawn twice as
  * large); else the fallback font (the initramfs has only that). */
-static const char *scaled_font(double s)
+static const char *scaled_font(struct output_surface *surface, double s)
 {
     int best = text_px(s);
     uint32_t mag = best > 32 ? 2 : 1;
-    char path[160];
-    snprintf(path, sizeof path, BASE_FONT_DIR "/ter-u%02db.psf", best / (int)mag);
-    if (load_font(path) != NULL) {
-        /* bold, or normal where there is none (Terminus at 12) */
-        snprintf(path, sizeof path, BASE_FONT_DIR "/ter-u%02dn.psf", best / (int)mag);
-        if (load_font(path) != NULL) {
-            return load_font(font_fallback);
+    char bold[160], norm[160];
+    snprintf(bold, sizeof bold, BASE_FONT_DIR "/ter-u%02db.psf", best / (int)mag);
+    snprintf(norm, sizeof norm, BASE_FONT_DIR "/ter-u%02dn.psf", best / (int)mag);
+    const char *tries[3] = { bold, norm, font_fallback }, *why = NULL;
+    struct psf_font next;
+    for (int i = 0; i < 3; i++) {
+        why = psf_load(tries[i], &next);
+        if (!why) {
+            uint32_t m = i < 2 ? mag : 1;
+            free(surface->psf.data);
+            surface->psf = next;
+            surface->glyph_mag = m;
+            surface->glyph_w = next.w * m;
+            surface->glyph_h = next.h * m;
+            return NULL;
         }
     }
-    glyph_mag = mag;
-    glyph_w *= mag;
-    glyph_h *= mag;
-    return NULL;
+    return why;
 }
 
-static void layout(void)
+static void layout(struct output_surface *surface)
 {
-    bar_h = glyph_h * 3 / 2; /* one and a half text rows of the current font */
-    top = bar_h > glyph_h ? bar_h - glyph_h : 0;
-    cols = (int)(width / glyph_w);
-    rows = height > top ? (int)((height - top) / glyph_h) : 0;
-    active_bar.valid = 0;
+    surface->bar_h = surface->glyph_h * 3 / 2; /* one and a half text rows of the current font */
+    surface->top = surface->bar_h > surface->glyph_h ? surface->bar_h - surface->glyph_h : 0;
+    surface->cols = (int)(surface->width / surface->glyph_w);
+    surface->rows = surface->height > surface->top ? (int)((surface->height - surface->top) / surface->glyph_h) : 0;
+    surface->bar.valid = 0;
 }
 
 static uint32_t *alloc_canvas(uint32_t w, uint32_t h)
@@ -333,30 +305,10 @@ static void drop_presented(uint32_t **buf, uint32_t *bw, uint32_t *bh, int *vali
 
 static void replace_canvas(uint32_t *pixels, uint32_t w, uint32_t h)
 {
-    free(shadow);
-    shadow = pixels; width = w; height = h;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
-}
-
-static void save_surface(struct output_surface *s)
-{
-    if (!s) s = drawing_surface ? drawing_surface : &mirrored;
-    s->pixels = shadow; s->width = width; s->height = height; s->scale = scale; s->dirty = dirty;
-    s->presented = presented; s->presented_w = presented_w; s->presented_h = presented_h;
-    s->presented_valid = presented_valid;
-    s->psf = psf; s->glyph_w = glyph_w; s->glyph_h = glyph_h; s->glyph_mag = glyph_mag;
-    s->cols = cols; s->rows = rows; s->top = top; s->bar_h = bar_h;
-    s->bar = active_bar;
-}
-
-static void use_surface(struct output_surface *s)
-{
-    shadow = s->pixels; width = s->width; height = s->height; scale = s->scale; dirty = s->dirty;
-    presented = s->presented; presented_w = s->presented_w; presented_h = s->presented_h;
-    presented_valid = s->presented_valid;
-    psf = s->psf; glyph_w = s->glyph_w; glyph_h = s->glyph_h; glyph_mag = s->glyph_mag;
-    cols = s->cols; rows = s->rows; top = s->top; bar_h = s->bar_h;
-    active_bar = s->bar;
+    struct output_surface *c = drawing_surface;
+    free(c->pixels);
+    c->pixels = pixels; c->width = w; c->height = h;
+    drop_presented(&c->presented, &c->presented_w, &c->presented_h, &c->presented_valid);
 }
 
 static void dirty_fb(uint32_t fb_id, const struct drm_clip_rect *clips, uint32_t nclips)
@@ -406,18 +358,10 @@ static const char *surface_for_output(struct output *o)
     }
     struct output_surface fresh = { .width = cw, .height = ch, .scale = s, .redraw = 1 };
     if (!(fresh.pixels = alloc_canvas(fresh.width, fresh.height))) return "no memory for the output canvas";
-    save_surface(NULL);
-    use_surface(&fresh);
-    const char *why = scaled_font(s);
-    if (why == NULL) {
-        layout();
-        dirty = (struct drm_clip_rect){ 0, 0, (unsigned short)width, (unsigned short)height };
-        save_surface(&fresh);
-    } else {
-        fresh.psf.data = psf.data;
-    }
-    use_surface(drawing_surface ? drawing_surface : &mirrored);
-    if (why != NULL) { free(fresh.pixels); free(fresh.psf.data); return why; }
+    const char *why = scaled_font(&fresh, s);
+    if (why != NULL) { free(fresh.pixels); return why; }
+    layout(&fresh);
+    fresh.dirty = (struct drm_clip_rect){ 0, 0, (unsigned short)cw, (unsigned short)ch };
     if (surface) {
         uint32_t copy_w = surface->width < fresh.width ? surface->width : fresh.width;
         uint32_t copy_h = surface->height < fresh.height ? surface->height : fresh.height;
@@ -434,7 +378,6 @@ static const char *surface_for_output(struct output *o)
     }
     base_copy_z(surface->name, sizeof surface->name, o->name);
     o->surface = surface;
-    if (drawing_surface == surface) use_surface(surface);
     return NULL;
 }
 
@@ -447,19 +390,15 @@ static const char *place_outputs(struct monitor_rect *rects)
         struct output *o = &outputs[i];
         struct monitor_conf conf;
         int configured = monitor_conf(o->name, &conf), place = i == 0 ? MONITOR_ORIGIN : MONITOR_RIGHT;
-        if (configured) {
-            place = monitor_place_from_name(conf.place);
-            if (place < 0) place = MONITOR_RIGHT;
-        }
+        if (configured && (place = monitor_place_from_name(conf.place)) < 0) place = MONITOR_RIGHT;
         if (o->logical_width < 1) o->logical_width = 1;
         if (o->logical_height < 1) o->logical_height = 1;
         if (configured && conf.has_position &&
             ((int64_t)conf.x + o->logical_width - 1 > INT_MAX ||
              (int64_t)conf.y + o->logical_height - 1 > INT_MAX)) return "output rectangle exceeds coordinate limits";
-        rects[i] = (struct monitor_rect){ .name = o->name, .width = o->logical_width,
-            .height = o->logical_height, .place = place,
-            .has_position = configured && conf.has_position, .x = configured ? conf.x : 0,
-            .y = configured ? conf.y : 0 };
+        rects[i] = (struct monitor_rect){ .name = o->name, .width = o->logical_width, .height = o->logical_height,
+            .place = place, .has_position = configured && conf.has_position,
+            .x = configured ? conf.x : 0, .y = configured ? conf.y : 0 };
     }
     monitor_layout(rects, noutputs);
     return NULL;
@@ -498,31 +437,24 @@ static const char *extended_layout(void)
 static void select_available_surface(void)
 {
     selected_output = noutputs ? 0 : -1;
-    if (drawing_surface) {
-        for (uint32_t i = 0; i < noutputs; i++) {
-            if (strcmp(drawing_surface->name, outputs[i].name) == 0) selected_output = (int)i;
-        }
-    }
-    if (selected_output >= 0) {
-        drawing_surface = outputs[selected_output].surface;
-        use_surface(drawing_surface);
-    }
+    for (uint32_t i = 0; i < noutputs; i++)
+        if (outputs[i].surface == drawing_surface) selected_output = (int)i;
+    if (selected_output >= 0) drawing_surface = outputs[selected_output].surface;
 }
 
 /* An imported FB can be retired only after it leaves scanout and the cache. */
 static void retire_dmabuf_fb(const struct output *o, uint32_t id)
 {
-    if (!id || id == o->dmabuf_fb_id || id == o->dmabuf_pending_fb_id) return;
+    if (!id || id == o->dmabuf_fb_id || (o->pending.kind == FLIP_PRIME && id == o->pending.fb_id)) return;
     for (int i = 0; i < SCREEN_DMABUF_SLOTS; i++) if (o->dmabuf_cache_fb[i] == id) return;
     (void)ioctl(card, DRM_IOCTL_MODE_RMFB, &id);
 }
 
 static int has_any_dmabuf_fb(const struct output *o)
 {
-    if (o->dmabuf_fb_id != 0 || o->dmabuf_pending_fb_id != 0) return 1;
-    for (int i = 0; i < SCREEN_DMABUF_SLOTS; i++) {
+    if (o->dmabuf_fb_id != 0 || o->pending.kind == FLIP_PRIME) return 1;
+    for (int i = 0; i < SCREEN_DMABUF_SLOTS; i++)
         if (o->dmabuf_cache_fb[i] != 0) return 1;
-    }
     return 0;
 }
 
@@ -534,25 +466,17 @@ static int set_crtc_fb(int fd, const struct output *o, uint32_t fb_id)
     return ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &set);
 }
 
-static int set_crtc(int fd, const struct output *o)
-{
-    return set_crtc_fb(fd, o, o->front.fb_id);
-}
-
-static int queue_flip(int fd, const struct output *o, uint32_t fb_id)
-{
-    struct drm_mode_crtc_page_flip flip = { .crtc_id = o->crtc_id, .fb_id = fb_id,
-        .flags = DRM_MODE_PAGE_FLIP_EVENT, .user_data = fb_id };
-    return ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip);
-}
+static int set_crtc(int fd, const struct output *o) { return set_crtc_fb(fd, o, o->front.fb_id); }
 
 /* Release any active, in-flight, or cached dma-buf framebuffers on output o.
  * restore_crtc != 0 restores the dumb framebuffer before RMFB. */
 static void clear_dmabuf_fbs(int fd, struct output *o, int restore_crtc)
 {
-    int had_scanout = o->dmabuf_fb_id != 0 || o->dmabuf_pending_fb_id != 0;
+    int had_scanout = o->dmabuf_fb_id != 0 || o->pending.kind == FLIP_PRIME;
     if (restore_crtc && had_scanout && o->fb_id && fd >= 0) (void)set_crtc(fd, o);
-    uint32_t ids[SCREEN_DMABUF_SLOTS + 2] = { o->dmabuf_pending_fb_id, o->dmabuf_fb_id };
+    uint32_t ids[SCREEN_DMABUF_SLOTS + 2] = {
+        o->pending.kind == FLIP_PRIME ? o->pending.fb_id : 0, o->dmabuf_fb_id
+    };
     memcpy(ids + 2, o->dmabuf_cache_fb, sizeof o->dmabuf_cache_fb);
     memset(o->dmabuf_cache_fb, 0, sizeof o->dmabuf_cache_fb);
     for (int i = 0; fd >= 0 && i < SCREEN_DMABUF_SLOTS + 2; i++) {
@@ -561,9 +485,9 @@ static void clear_dmabuf_fbs(int fd, struct output *o, int restore_crtc)
         while (k < i && ids[k] != ids[i]) k++;
         if (k == i) (void)ioctl(fd, DRM_IOCTL_MODE_RMFB, &ids[i]);
     }
-    o->dmabuf_pending_fb_id = o->dmabuf_fb_id = o->dmabuf_cache_gen = 0;
-    o->dmabuf_active_slot = o->dmabuf_pending_slot = -1;
-    o->dmabuf_flip_pending = 0;
+    if (o->pending.kind == FLIP_PRIME) o->pending = (struct pending_flip){0};
+    o->dmabuf_fb_id = o->dmabuf_cache_gen = 0;
+    o->dmabuf_active_slot = -1;
 }
 
 /* Swap front and back dumb framebuffer metadata once a back-buffer flip lands. */
@@ -578,9 +502,9 @@ static void swap_dumb_buffers(struct output *o)
  * old target can never land on the buffer that is being written next. */
 static void shm_settle_target(struct output *o)
 {
-    o->shm_flip_pending = 0;
-    if (card >= 0 && o->back_fb_id != 0 && set_crtc_fb(card, o, o->back_fb_id) == 0)
-        swap_dumb_buffers(o);
+    uint32_t target = o->pending.fb_id;
+    o->pending = (struct pending_flip){0};
+    if (card >= 0 && target && set_crtc_fb(card, o, target) == 0) swap_dumb_buffers(o);
 }
 
 static void dumb_destroy(int fd, struct dumb_buffer *b)
@@ -631,24 +555,28 @@ fail: {
     }
 }
 
-static const char *create_output(int fd, struct output *o)
-{
-    return dumb_create(fd, o->mode.hdisplay, o->mode.vdisplay, &o->front, 1);
-}
-
 static void destroy_output(int fd, struct output *o)
 {
     clear_dmabuf_fbs(fd, o, 1);
+    o->pending = (struct pending_flip){0};
     dumb_destroy(fd, &o->back);
-    o->shm_flip_pending = o->shm_flip_broken = 0;
+    o->shm_flip_broken = 0;
     dumb_destroy(fd, &o->front);
 }
 
+/* The cursor BO state (defined in cursor section below, reset by clear_outputs). */
+static uint32_t cursor_handle, cursor_bo_side[4];
+static uint32_t *cursor_map;
+static struct dumb_buffer cursor_bo[4]; /* per-transform cursor BOs (0..3) when outputs differ */
+static int cursor_put_on; /* on the outputs of card: to take off again */
+static int cursor_output = -1; /* extended mode: output currently holding the cursor */
+
 static void clear_outputs(int fd)
 {
-    if (extended) save_surface(NULL);
-    cursor_drop(fd);
+    for (int t = 0; t < 4; t++) { dumb_destroy(fd, &cursor_bo[t]); cursor_bo_side[t] = 0; }
+    cursor_handle = 0; cursor_map = NULL; cursor_put_on = 0; cursor_output = -1;
     for (uint32_t i = 0; i < noutputs; i++) {
+        outputs[i].cursor_at = (struct drm_clip_rect){ 0 };
         destroy_output(fd, &outputs[i]);
         free(outputs[i].modes);
     }
@@ -659,134 +587,22 @@ static void clear_outputs(int fd)
 
 enum connector_probe { PROBE_CACHED, PROBE_LEASE, PROBE_FORCE };
 
-/* 1: usable connector, 0: disconnected/unavailable, -1: allocation failed.
- * On a lease, GETENCODER filters possible_crtcs to the visible CRTC list.
- * Passing count_modes > 0 first uses DRM's cached mode list (drmModeGetConnectorCurrent
- * semantics), avoiding synchronous DDC/EDID probes on every task switch.
- * Probe immediately for discovery/refresh, try cached state for a lease
- * and fall back to probing, or use cached state only for the hybrid try. */
-static int read_output(int fd, uint32_t id, struct output *o, enum connector_probe probe)
-{
-    for (int retry = 0; retry < 4; retry++) {
-        struct drm_mode_modeinfo stack_modes[64];
-        uint32_t stack_encs[8];
-        struct drm_mode_get_connector c = { .connector_id = id };
-        int used_stack = probe != PROBE_FORCE;
-        if (used_stack) {
-            c.count_modes = sizeof stack_modes / sizeof *stack_modes;
-            c.count_encoders = sizeof stack_encs / sizeof *stack_encs;
-            c.modes_ptr = (uintptr_t)stack_modes;
-            c.encoders_ptr = (uintptr_t)stack_encs;
-        }
-        double t0 = base_monotonic();
-        int got = ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c);
-        double elapsed = base_monotonic() - t0;
-        if (elapsed >= 0.1) {
-            say("screen: connector %u: initial query %.0f ms (result %d, state %u)",
-                id, elapsed * 1000, got, c.connection);
-        }
-        if (got < 0) return 0;
-        if (used_stack && (c.connection == 3 || (c.connection == 1 && !c.count_modes))) {
-            /* A hybrid preference is speculative; leave unknown connectors
-             * to the existing fallback. On a lease, keep the old probe. */
-            if (probe == PROBE_CACHED) return 0;
-            c = (struct drm_mode_get_connector){ .connector_id = id };
-            used_stack = 0;
-            if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) return 0;
-        }
-        if (c.connection != 1 || !c.count_modes) return 0; /* 1 = connected */
-        uint32_t nm = c.count_modes, ne = c.count_encoders;
-        struct drm_mode_modeinfo *modes = calloc(nm, sizeof *modes);
-        uint32_t *encs = calloc(ne ? ne : 1, sizeof *encs);
-        if (modes == NULL || encs == NULL) {
-            free(modes);
-            free(encs);
-            return -1;
-        }
-        if (used_stack && nm <= sizeof stack_modes / sizeof *stack_modes &&
-            ne <= sizeof stack_encs / sizeof *stack_encs) {
-            memcpy(modes, stack_modes, nm * sizeof *modes);
-            memcpy(encs, stack_encs, ne * sizeof *encs);
-        } else {
-            c.modes_ptr = (uintptr_t)modes;
-            c.encoders_ptr = (uintptr_t)encs;
-            c.count_props = 0;
-            int ready = ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) >= 0 && c.connection == 1 && c.count_modes;
-            if (!ready || c.count_modes > nm || c.count_encoders > ne) {
-                free(modes);
-                free(encs);
-                if (ready) continue;
-                return 0;
-            }
-        }
-        *o = (struct output){ .conn_id = id, .dmabuf_active_slot = -1, .dmabuf_pending_slot = -1 };
-        snprintf(o->name, sizeof o->name, "%s-%u", drm_connector_type_name(c.connector_type),
-                 c.connector_type_id);
-        o->internal = monitor_internal(o->name);
-        struct monitor_conf conf;
-        int configured = monitor_conf(o->name, &conf);
-        int panel = drm_panel_transform(fd, id);
-        o->panel = panel > 0 ? panel & 3 : 0;
-        o->transform = output_resolve_transform(o, configured, &conf);
-        /* Consider every encoder, not just the currently attached one. */
-        for (uint32_t e = 0; e <= c.count_encoders; e++) {
-            uint32_t eid = e == c.count_encoders ? c.encoder_id : encs[e];
-            struct drm_mode_get_encoder enc = { .encoder_id = eid };
-            if (!eid || ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) != 0) continue;
-            o->possible_crtcs |= enc.possible_crtcs;
-            if (eid != c.encoder_id) continue;
-            o->preferred_crtc = enc.crtc_id;
-            struct drm_mode_crtc current = { .crtc_id = enc.crtc_id };
-            if (enc.crtc_id && ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &current) == 0 && current.mode_valid)
-                o->current_mode = current.mode;
-        }
-        int chosen = monitor_mode_choose(modes, c.count_modes, &o->current_mode,
-                                         configured ? conf.width : 0, configured ? conf.height : 0,
-                                         configured ? conf.refresh_mhz : 0);
-        if (chosen < 0) {
-            if (configured) say("screen: %s: saved mode %dx%d@%d mHz is not advertised; keeping an available mode",
-                                o->name, conf.width, conf.height, conf.refresh_mhz);
-            chosen = monitor_mode_choose(modes, c.count_modes, &o->current_mode, 0, 0, 0);
-        }
-        if (chosen >= 0) o->mode = modes[chosen];
-        free(encs);
-        if (!o->mode.hdisplay || !o->possible_crtcs) {
-            free(modes);
-            return 0;
-        }
-        o->modes = modes;
-        o->nmodes = c.count_modes;
-        return 1;
-    }
-    return 0;
-}
-
 /* Greedily use a free CRTC, then move earlier choices along augmenting paths.
- * This covers the maximum number of connectors without sharing a CRTC.
- * Internal panels have no matching priority; they only choose logical size. */
+ * This covers the maximum number of connectors without sharing a CRTC. */
 static int match_output(struct output *list, uint32_t index, const uint32_t *crtcs,
                         uint32_t count, uint32_t owners[32], uint32_t *seen)
 {
     struct output *o = &list[index];
     uint32_t first = 0;
-    for (uint32_t k = 0; k < count; k++) {
-        if (crtcs[k] == o->preferred_crtc) {
-            first = k;
-            break;
-        }
-    }
+    for (uint32_t k = 0; k < count; k++)
+        if (crtcs[k] == o->preferred_crtc) { first = k; break; }
     for (int pass = 0; pass < 2; pass++) {
         for (uint32_t j = 0; j < count; j++) {
             uint32_t k = (first + j) % count, bit = 1u << k;
-            if (!(o->possible_crtcs & bit) || (*seen & bit) ||
-                (pass == 0 && owners[k] != UINT32_MAX)) {
-                continue;
-            }
+            if (!(o->possible_crtcs & bit) || (*seen & bit) || (pass == 0 && owners[k] != UINT32_MAX)) continue;
             *seen |= bit;
-            if (owners[k] == UINT32_MAX ||
-                match_output(list, owners[k], crtcs, count, owners, seen)) {
-                owners[k] = index;
-                o->crtc_id = crtcs[k];
+            if (owners[k] == UINT32_MAX || match_output(list, owners[k], crtcs, count, owners, seen)) {
+                owners[k] = index; o->crtc_id = crtcs[k];
                 return 1;
             }
         }
@@ -799,48 +615,103 @@ static const char *find_outputs(int fd, enum connector_probe probe)
     struct drm_mode_card_res res;
     uint32_t *connectors, *crtcs;
     const char *why = drm_read_resources(fd, &res, &connectors, &crtcs, 0);
-    if (why != NULL) {
-        return why;
-    }
+    if (why != NULL) return why;
     struct output *list = calloc(res.count_connectors ? res.count_connectors : 1, sizeof *list);
     uint32_t count = 0;
-    if (list == NULL) {
-        why = "no memory for DRM outputs";
-        goto done;
-    }
+    if (!list) { why = "no memory for DRM outputs"; goto done; }
     for (uint32_t i = 0; i < res.count_connectors; i++) {
-        int found = read_output(fd, connectors[i], &list[count], probe);
-        if (found < 0) {
-            why = "no memory for connector modes";
-            goto done;
+        uint32_t id = connectors[i];
+        struct output *o = &list[count];
+        int found = 0;
+        for (int retry = 0; retry < 4; retry++) {
+            struct drm_mode_modeinfo stack_modes[64];
+            uint32_t stack_encs[8];
+            struct drm_mode_get_connector c = { .connector_id = id };
+            int used_stack = probe != PROBE_FORCE;
+            if (used_stack) {
+                c.count_modes = sizeof stack_modes / sizeof *stack_modes;
+                c.count_encoders = sizeof stack_encs / sizeof *stack_encs;
+                c.modes_ptr = (uintptr_t)stack_modes;
+                c.encoders_ptr = (uintptr_t)stack_encs;
+            }
+            double t0 = base_monotonic();
+            int got = ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c);
+            double elapsed = base_monotonic() - t0;
+            if (elapsed >= 0.1)
+                say("screen: connector %u: initial query %.0f ms (result %d, state %u)", id, elapsed * 1000, got, c.connection);
+            if (got < 0) break;
+            if (used_stack && (c.connection == 3 || (c.connection == 1 && !c.count_modes))) {
+                if (probe == PROBE_CACHED) break;
+                c = (struct drm_mode_get_connector){ .connector_id = id };
+                used_stack = 0;
+                if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) break;
+            }
+            if (c.connection != 1 || !c.count_modes) break;
+            uint32_t nm = c.count_modes, ne = c.count_encoders;
+            struct drm_mode_modeinfo *modes = calloc(nm, sizeof *modes);
+            uint32_t *encs = calloc(ne ? ne : 1, sizeof *encs);
+            if (!modes || !encs) { free(modes); free(encs); found = -1; break; }
+            if (used_stack && nm <= sizeof stack_modes / sizeof *stack_modes &&
+                ne <= sizeof stack_encs / sizeof *stack_encs) {
+                memcpy(modes, stack_modes, nm * sizeof *modes);
+                memcpy(encs, stack_encs, ne * sizeof *encs);
+            } else {
+                c.modes_ptr = (uintptr_t)modes; c.encoders_ptr = (uintptr_t)encs; c.count_props = 0;
+                int ready = ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) >= 0 && c.connection == 1 && c.count_modes;
+                if (!ready || c.count_modes > nm || c.count_encoders > ne) {
+                    free(modes); free(encs);
+                    if (ready) continue;
+                    break;
+                }
+            }
+            *o = (struct output){ .conn_id = id, .dmabuf_active_slot = -1 };
+            snprintf(o->name, sizeof o->name, "%s-%u", drm_connector_type_name(c.connector_type), c.connector_type_id);
+            o->internal = monitor_internal(o->name);
+            struct monitor_conf conf;
+            int configured = monitor_conf(o->name, &conf), panel = drm_panel_transform(fd, id);
+            o->panel = panel > 0 ? panel & 3 : 0;
+            o->transform = output_resolve_transform(o, configured, &conf);
+            for (uint32_t e = 0; e <= c.count_encoders; e++) {
+                uint32_t eid = e == c.count_encoders ? c.encoder_id : encs[e];
+                struct drm_mode_get_encoder enc = { .encoder_id = eid };
+                if (!eid || ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) != 0) continue;
+                o->possible_crtcs |= enc.possible_crtcs;
+                if (eid != c.encoder_id) continue;
+                o->preferred_crtc = enc.crtc_id;
+                struct drm_mode_crtc current = { .crtc_id = enc.crtc_id };
+                if (enc.crtc_id && ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &current) == 0 && current.mode_valid)
+                    o->current_mode = current.mode;
+            }
+            int chosen = monitor_mode_choose(modes, c.count_modes, &o->current_mode,
+                                             configured ? conf.width : 0, configured ? conf.height : 0,
+                                             configured ? conf.refresh_mhz : 0);
+            if (chosen < 0) {
+                if (configured) say("screen: %s: saved mode %dx%d@%d mHz is not advertised; keeping an available mode",
+                                    o->name, conf.width, conf.height, conf.refresh_mhz);
+                chosen = monitor_mode_choose(modes, c.count_modes, &o->current_mode, 0, 0, 0);
+            }
+            if (chosen >= 0) o->mode = modes[chosen];
+            free(encs);
+            if (!o->mode.hdisplay || !o->possible_crtcs) { free(modes); break; }
+            o->modes = modes; o->nmodes = c.count_modes;
+            found = 1;
+            break;
         }
+        if (found < 0) { why = "no memory for connector modes"; goto done; }
         count += found != 0;
     }
-    uint32_t owners[32]; /* possible_crtcs is a 32-bit mask, including on leases */
-    for (uint32_t k = 0; k < 32; k++) {
-        owners[k] = UINT32_MAX;
-    }
+    uint32_t owners[32];
+    for (uint32_t k = 0; k < 32; k++) owners[k] = UINT32_MAX;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t seen = 0;
-        match_output(list, i, crtcs, res.count_crtcs < 32 ? res.count_crtcs : 32,
-                     owners, &seen);
+        match_output(list, i, crtcs, res.count_crtcs < 32 ? res.count_crtcs : 32, owners, &seen);
     }
     uint32_t used = 0;
     for (uint32_t i = 0; i < count; i++) {
-        if (list[i].crtc_id != 0) {
-            list[used++] = list[i];
-        } else {
-            say("screen: connector %u has no available CRTC", list[i].conn_id);
-            free(list[i].modes);
-            list[i].modes = NULL;
-        }
+        if (list[i].crtc_id != 0) list[used++] = list[i];
+        else { say("screen: connector %u has no available CRTC", list[i].conn_id); free(list[i].modes); list[i].modes = NULL; }
     }
-    if (used == 0) {
-        why = "no connected output with a compatible CRTC";
-        goto done;
-    }
-    /* Prefer the first selected internal panel only for logical size and the
-     * single-output lease fallback. Keep resource order otherwise. */
+    if (used == 0) { why = "no connected output with a compatible CRTC"; goto done; }
     for (uint32_t i = 0; i < used; i++) {
         if (list[i].internal) {
             struct output first = list[i];
@@ -849,50 +720,11 @@ static const char *find_outputs(int fd, enum connector_probe probe)
             break;
         }
     }
-    outputs = list;
-    noutputs = used;
-    list = NULL;
-
+    outputs = list; noutputs = used; list = NULL;
 done:
-    if (list) {
-        for (uint32_t i = 0; i < count; i++) free(list[i].modes);
-    }
-    free(list);
-    free(connectors);
-    free(crtcs);
+    if (list) for (uint32_t i = 0; i < count; i++) free(list[i].modes);
+    free(list); free(connectors); free(crtcs);
     return why;
-}
-
-/* Log what a card is: its driver and every connector with its state, to see
- * why no output was found. */
-static void describe_card(int fd, const char *path)
-{
-    static const char *const states[] = { "?", "connected", "disconnected", "unknown" };
-    char name[32] = "";
-    struct drm_version v = { .name = name, .name_len = sizeof name - 1 };
-    struct drm_mode_card_res res = { 0 };
-    char line[400];
-    size_t len;
-
-    ioctl(fd, DRM_IOCTL_VERSION, &v);
-    len = (size_t)snprintf(line, sizeof line, "screen: %s is %s:", path, name[0] ? name : "?");
-    uint32_t *connectors;
-    const char *error = drm_read_resources(fd, &res, &connectors, NULL, 0);
-    if (error) {
-        say("%s %s", line, error);
-        return;
-    }
-    for (uint32_t i = 0; i < res.count_connectors && len < sizeof line; i++) {
-        struct drm_mode_get_connector c = { .connector_id = connectors[i] };
-        if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) {
-            continue;
-        }
-        len += (size_t)snprintf(line + len, sizeof line - len, " %s-%u %s (%u modes)",
-                                drm_connector_type_name(c.connector_type), c.connector_type_id, c.connection < 4 ? states[c.connection] : "?",
-                                c.count_modes);
-    }
-    say("%s%s", line, res.count_connectors ? "" : " no connectors");
-    free(connectors);
 }
 
 static void direct_bar_audio(int hold)
@@ -904,17 +736,11 @@ static void direct_bar_audio(int hold)
 
 static void mark_all(void)
 {
-    dirty = (struct drm_clip_rect){ 0, 0, (unsigned short)width, (unsigned short)height };
-    presented_valid = 0;
-    active_bar.valid = 0;
-    if (extended) {
-        for (uint32_t i = 0; i < noutputs; i++) {
-            struct output_surface *s = outputs[i].surface;
-            if (s) {
-                s->dirty = (struct drm_clip_rect){ 0, 0, (unsigned short)s->width, (unsigned short)s->height };
-                s->presented_valid = s->bar.valid = 0;
-            }
-        }
+    for (int i = -1; i < (extended ? (int)noutputs : 0); i++) {
+        struct output_surface *c = i < 0 ? drawing_surface : outputs[i].surface;
+        if (!c || (i >= 0 && c == drawing_surface)) continue;
+        c->dirty = (struct drm_clip_rect){ 0, 0, (unsigned short)c->width, (unsigned short)c->height };
+        c->presented_valid = c->bar.valid = 0;
     }
 }
 
@@ -927,36 +753,21 @@ static int present_diff(const uint32_t *src, uint32_t w, uint32_t h, struct drm_
                         const uint32_t *snap, uint32_t snap_w, uint32_t snap_h, int valid,
                         struct drm_clip_rect *out)
 {
-    uint32_t x0 = clip.x1 < w ? clip.x1 : w;
-    uint32_t y0 = clip.y1 < h ? clip.y1 : h;
-    uint32_t x1 = clip.x2 <= w ? clip.x2 : w;
-    uint32_t y1 = clip.y2 <= h ? clip.y2 : h;
-    if (x0 >= x1 || y0 >= y1) {
-        return 0;
-    }
+    uint32_t x0 = clip.x1 < w ? clip.x1 : w, y0 = clip.y1 < h ? clip.y1 : h;
+    uint32_t x1 = clip.x2 <= w ? clip.x2 : w, y1 = clip.y2 <= h ? clip.y2 : h;
+    if (x0 >= x1 || y0 >= y1) return 0;
     if (!valid || snap == NULL || snap_w != w || snap_h != h) {
-        *out = (struct drm_clip_rect){ (unsigned short)x0, (unsigned short)y0,
-                                       (unsigned short)x1, (unsigned short)y1 };
+        *out = (struct drm_clip_rect){ (unsigned short)x0, (unsigned short)y0, (unsigned short)x1, (unsigned short)y1 };
         return 1;
     }
     size_t row_bytes_n = (size_t)(x1 - x0) * sizeof *src;
-    uint32_t dy0 = y0;
-    while (dy0 < y1 &&
-           memcmp(src + (size_t)dy0 * w + x0, snap + (size_t)dy0 * w + x0, row_bytes_n) == 0) {
-        dy0++;
-    }
-    if (dy0 >= y1) {
-        return 0;
-    }
-    uint32_t dy1 = y1;
-    while (dy1 > dy0 + 1 &&
-           memcmp(src + (size_t)(dy1 - 1) * w + x0, snap + (size_t)(dy1 - 1) * w + x0, row_bytes_n) == 0) {
-        dy1--;
-    }
+    uint32_t dy0 = y0, dy1 = y1;
+    while (dy0 < y1 && memcmp(src + (size_t)dy0 * w + x0, snap + (size_t)dy0 * w + x0, row_bytes_n) == 0) dy0++;
+    if (dy0 >= y1) return 0;
+    while (dy1 > dy0 + 1 && memcmp(src + (size_t)(dy1 - 1) * w + x0, snap + (size_t)(dy1 - 1) * w + x0, row_bytes_n) == 0) dy1--;
     uint32_t dx0 = x1, dx1 = x0;
     for (uint32_t y = dy0; y < dy1; y++) {
-        const uint32_t *a = src + (size_t)y * w;
-        const uint32_t *b = snap + (size_t)y * w;
+        const uint32_t *a = src + (size_t)y * w, *b = snap + (size_t)y * w;
         if (dx0 > x0 && memcmp(a + x0, b + x0, (size_t)(dx0 - x0) * sizeof *src) != 0) {
             uint32_t x = x0;
             while (x < dx0 && a[x] == b[x]) x++;
@@ -967,41 +778,11 @@ static int present_diff(const uint32_t *src, uint32_t w, uint32_t h, struct drm_
             uint32_t x = x1;
             while (x > rlim && a[x - 1] == b[x - 1]) x--;
             if (x > dx1) dx1 = x;
-        } else if (dx1 <= dx0 && dx0 < x1) {
-            dx1 = dx0 + 1;
-        }
-        if (dx0 == x0 && dx1 == x1) {
-            break;
-        }
+        } else if (dx1 <= dx0 && dx0 < x1) dx1 = dx0 + 1;
+        if (dx0 == x0 && dx1 == x1) break;
     }
-    *out = (struct drm_clip_rect){ (unsigned short)dx0, (unsigned short)dy0,
-                                   (unsigned short)dx1, (unsigned short)dy1 };
+    *out = (struct drm_clip_rect){ (unsigned short)dx0, (unsigned short)dy0, (unsigned short)dx1, (unsigned short)dy1 };
     return 1;
-}
-
-static void present_commit(const uint32_t *src, uint32_t w, uint32_t h, struct drm_clip_rect rect,
-                           uint32_t **snap, uint32_t *snap_w, uint32_t *snap_h, int *valid)
-{
-    uint64_t total = (uint64_t)w * h;
-    if (!total || total > SIZE_MAX / sizeof *src) {
-        drop_presented(snap, snap_w, snap_h, valid);
-        return;
-    }
-    if (!*snap || *snap_w != w || *snap_h != h) {
-        uint32_t *buf = malloc((size_t)total * sizeof *src);
-        if (!buf) { drop_presented(snap, snap_w, snap_h, valid); return; }
-        free(*snap);
-        *snap = buf; *snap_w = w; *snap_h = h; *valid = 0;
-    }
-    if (!*valid) {
-        memcpy(*snap, src, (size_t)total * sizeof *src);
-        *valid = 1;
-        return;
-    }
-    /* The caller passes the same clipped damage produced by present_diff. */
-    uint32_t x0 = rect.x1, y0 = rect.y1, x1 = rect.x2, y1 = rect.y2;
-    size_t offset = (size_t)y0 * w + x0, pitch = w * sizeof *src;
-    copy_rows(*snap + offset, pitch, src + offset, pitch, (x1 - x0) * sizeof *src, y1 - y0);
 }
 
 /* Nonzero dimensions, aspect-preserving integer fit, centered in the output. */
@@ -1163,64 +944,57 @@ static uint64_t mode_cost(const struct drm_mode_modeinfo *m)
     return (uint64_t)m->hdisplay * m->vdisplay * (unsigned)monitor_mode_millihz(m);
 }
 
-static const char *enable_output(int fd, struct output *o)
-{
-    struct drm_mode_modeinfo requested = o->mode;
-    uint64_t below = mode_cost(&requested);
-    const char *error = NULL;
-    int active = 1;
-    for (uint32_t attempt = 0; attempt <= o->nmodes + 1; attempt++) {
-        error = extended ? surface_for_output(o) : NULL;
-        if (!error) error = create_output(fd, o);
-        if (error) { destroy_output(fd, o); return error; }
-        /* Never enable an unpopulated framebuffer, including fallback. */
-        struct canvas_view c = extended ? saved_canvas(o->surface) : direct_canvas(-1);
-        copy_picture(o->map, o->pitch, o->mode.hdisplay, o->mode.vdisplay,
-                     c.pixels, c.w, c.h, (struct drm_clip_rect){ 0, 0, c.w, c.h }, o->transform);
-        if (set_crtc(fd, o) == 0) {
-            if (!monitor_mode_same(&o->mode, &requested)) {
-                say("screen: %s: requested %ux%u@%d mHz unavailable; using %ux%u@%d mHz (saved setting kept)",
-                    o->name, requested.hdisplay, requested.vdisplay, monitor_mode_millihz(&requested),
-                    o->mode.hdisplay, o->mode.vdisplay, monitor_mode_millihz(&o->mode));
-            }
-            return NULL;
-        }
-        error = "DRM_IOCTL_MODE_SETCRTC failed";
-        destroy_output(fd, o);
-        int next = -1;
-        if (active && o->current_mode.hdisplay && !monitor_mode_same(&o->current_mode, &o->mode)) {
-            next = monitor_mode_choose(o->modes, o->nmodes, NULL, o->current_mode.hdisplay,
-                                       o->current_mode.vdisplay, monitor_mode_millihz(&o->current_mode));
-        }
-        if (next < 0) {
-            uint64_t cost = 0;
-            for (uint32_t i = 0; i < o->nmodes; i++) {
-                const struct drm_mode_modeinfo *m = &o->modes[i];
-                uint64_t demand = mode_cost(m);
-                if (!m->hdisplay || !m->vdisplay || monitor_mode_same(m, &o->mode) || demand >= below) continue;
-                if (next < 0 || demand > cost) { next = (int)i; cost = demand; }
-            }
-        }
-        active = 0;
-        if (next < 0) break;
-        o->mode = o->modes[next];
-        uint64_t demand = mode_cost(&o->mode);
-        if (demand < below) below = demand;
-    }
-    return error;
-}
-
 /* Show the current picture on the outputs of this fd (native per-output
  * canvases in extended mode, one fitted canvas otherwise). */
 static const char *show(int fd)
 {
+    struct output_surface *c = drawing_surface;
     const char *why = "no usable output buffers";
     uint32_t orig_noutputs = noutputs, used = 0;
     int resized_fallback = 0, any_mode_changed = 0;
     for (uint32_t i = 0; i < noutputs; i++) {
         struct output *o = &outputs[i];
         int old_w = o->mode.hdisplay, old_h = o->mode.vdisplay;
-        const char *error = enable_output(fd, o);
+        struct drm_mode_modeinfo requested = o->mode;
+        uint64_t below = mode_cost(&requested);
+        const char *error = NULL;
+        int active = 1;
+        for (uint32_t attempt = 0; attempt <= o->nmodes + 1; attempt++) {
+            error = extended ? surface_for_output(o) : NULL;
+            if (!error) error = dumb_create(fd, o->mode.hdisplay, o->mode.vdisplay, &o->front, 1);
+            if (error) { destroy_output(fd, o); break; }
+            struct output_surface *sc = extended ? o->surface : drawing_surface;
+            copy_picture(o->map, o->pitch, o->mode.hdisplay, o->mode.vdisplay, sc->pixels, sc->width, sc->height,
+                         (struct drm_clip_rect){ 0, 0, sc->width, sc->height }, o->transform);
+            if (set_crtc(fd, o) == 0) {
+                if (!monitor_mode_same(&o->mode, &requested))
+                    say("screen: %s: requested %ux%u@%d mHz unavailable; using %ux%u@%d mHz (saved setting kept)",
+                        o->name, requested.hdisplay, requested.vdisplay, monitor_mode_millihz(&requested),
+                        o->mode.hdisplay, o->mode.vdisplay, monitor_mode_millihz(&o->mode));
+                error = NULL;
+                break;
+            }
+            error = "DRM_IOCTL_MODE_SETCRTC failed";
+            destroy_output(fd, o);
+            int next = -1;
+            if (active && o->current_mode.hdisplay && !monitor_mode_same(&o->current_mode, &o->mode))
+                next = monitor_mode_choose(o->modes, o->nmodes, NULL, o->current_mode.hdisplay,
+                                           o->current_mode.vdisplay, monitor_mode_millihz(&o->current_mode));
+            if (next < 0) {
+                uint64_t cost = 0;
+                for (uint32_t m_i = 0; m_i < o->nmodes; m_i++) {
+                    const struct drm_mode_modeinfo *m = &o->modes[m_i];
+                    uint64_t demand = mode_cost(m);
+                    if (!m->hdisplay || !m->vdisplay || monitor_mode_same(m, &o->mode) || demand >= below) continue;
+                    if (next < 0 || demand > cost) { next = (int)m_i; cost = demand; }
+                }
+            }
+            active = 0;
+            if (next < 0) break;
+            o->mode = o->modes[next];
+            uint64_t demand = mode_cost(&o->mode);
+            if (demand < below) below = demand;
+        }
         if (error != NULL) {
             why = error;
             say("screen: connector %u unavailable: %s", o->conn_id, error);
@@ -1240,13 +1014,13 @@ static const char *show(int fd)
     if (!extended && resized_fallback) {
         uint32_t w, h;
         output_canvas_size(&outputs[0], &w, &h);
-        if (width != w || height != h) {
+        if (c->width != w || c->height != h) {
             uint32_t *picture = alloc_canvas(w, h);
             if (picture) {
-                copy_picture((uint8_t *)picture, w * 4u, w, h, shadow, width, height,
-                             (struct drm_clip_rect){ 0, 0, (unsigned short)width, (unsigned short)height }, 0);
+                copy_picture((uint8_t *)picture, w * 4u, w, h, c->pixels, c->width, c->height,
+                             (struct drm_clip_rect){ 0, 0, (unsigned short)c->width, (unsigned short)c->height }, 0);
                 replace_canvas(picture, w, h);
-                layout();
+                layout(c);
             } else {
                 say("screen: fallback canvas allocation failed; fitting the previous canvas");
             }
@@ -1269,6 +1043,7 @@ static const char *show(int fd)
  * A take is followed by K_SHOWN, so programs lay out and draw it again. */
 static const char *prepare_outputs(int fd, enum connector_probe probe)
 {
+    struct output_surface *c = drawing_surface;
     monitor_profiles_select_sysfs();
     const char *why = find_outputs(fd, probe);
     if (why != NULL) return why;
@@ -1294,14 +1069,14 @@ static const char *prepare_outputs(int fd, enum connector_probe probe)
     }
     uint32_t w, h;
     output_canvas_size(&outputs[0], &w, &h);
-    if (shadow == NULL || width != w || height != h) {
+    if (c->pixels == NULL || c->width != w || c->height != h) {
         uint32_t *picture = alloc_canvas(w, h);
         if (picture == NULL) { clear_outputs(fd); return "no memory for the shadow buffer"; }
         double s = output_config_scale(&outputs[0]);
-        if ((why = scaled_font(s)) != NULL) { free(picture); clear_outputs(fd); return why; }
+        if ((why = scaled_font(c, s)) != NULL) { free(picture); clear_outputs(fd); return why; }
         replace_canvas(picture, w, h);
-        scale = s;
-        layout();
+        c->scale = s;
+        layout(c);
     }
     return NULL;
 }
@@ -1354,22 +1129,23 @@ int screen_window_top(void)
  * hidden bar's height follows it. */
 static int pixel_resize(int w, int h, double s, int with_bar)
 {
+    struct output_surface *c = drawing_surface;
     if (w < 1 || h < 1 || w > 16384 || h > 16384) return -1;
     if (s < 0.5 || s > 8) s = 1.0;
-    if ((psf.data == NULL || s < scale - 0.001 || s > scale + 0.001) && scaled_font(s) != NULL &&
-        psf.data == NULL) {
+    if ((c->psf.data == NULL || s < c->scale - 0.001 || s > c->scale + 0.001) && scaled_font(c, s) != NULL &&
+        c->psf.data == NULL) {
         return -1; /* no font at all; one that cannot be scaled stays */
     }
-    uint32_t hidden = with_bar ? glyph_h * 3 / 2 : 0;
+    uint32_t hidden = with_bar ? c->glyph_h * 3 / 2 : 0;
     uint32_t *picture = calloc((size_t)w * ((size_t)h + hidden), sizeof *picture);
     if (picture == NULL) {
-        layout(); /* the old canvas, with the text as it is now */
+        layout(c); /* the old canvas, with the text as it is now */
         return -1;
     }
     replace_canvas(picture, (uint32_t)w, (uint32_t)h + hidden);
     window_hidden = hidden;
-    scale = s;
-    layout();
+    c->scale = s;
+    layout(c);
     mark_all();
     return 0;
 }
@@ -1383,13 +1159,14 @@ static int tty_pixel_resize(int w, int h, double s)
 
 static int tty_cell_resize(int c, int r)
 {
+    struct output_surface *s = drawing_surface;
     if (c < 1 || r < 1) return -1;
     replace_canvas(NULL, (uint32_t)c, (uint32_t)r);
-    window_hidden = glyph_w = glyph_h = top = bar_h = 0;
-    scale = 1.0;
-    cols = c;
-    rows = r;
-    active_bar.valid = 0;
+    window_hidden = s->glyph_w = s->glyph_h = s->top = s->bar_h = 0;
+    s->scale = 1.0;
+    s->cols = c;
+    s->rows = r;
+    s->bar.valid = 0;
     return 0;
 }
 #endif
@@ -1430,6 +1207,7 @@ static int drm_valid_card_name(const char *name)
     return *p == '\0' && (size_t)(p - name) < 16;
 }
 
+/* Return 1 if selector is NULL, empty, or "auto". */
 static int drm_selector_is_auto(const char *selector)
 {
     return !selector || !*selector || strcmp(selector, "auto") == 0;
@@ -1571,14 +1349,6 @@ int screen_select_card_path(const char *selector, char *out, size_t size)
     return screen_select_card_path_from("/sys/class/drm", selector, out, size);
 }
 
-static void read_display_card_selector(char *out, size_t size)
-{
-    out[0] = '\0';
-    const char *env = getenv("LOCACHY_DRM_CARD");
-    if (env && *env) base_copy_z(out, size, env);
-    else rc_get("display_card", out, size);
-}
-
 static int drm_hex_field(const char *s, size_t len)
 {
     return strspn(s, "0123456789abcdef") >= len;
@@ -1711,8 +1481,10 @@ int screen_hybrid_route(struct screen_hybrid_route *out)
      * is linked into PID 1 (before and after switch_root) and live tools. */
     struct stat st;
     if (stat("/usr/local/lib/locachy/level", &st) < 0 || !S_ISREG(st.st_mode)) return 0;
-    char selector[64];
-    read_display_card_selector(selector, sizeof selector);
+    char selector[64] = "";
+    const char *env = getenv("LOCACHY_DRM_CARD");
+    if (env && *env) base_copy_z(selector, sizeof selector, env);
+    else rc_get("display_card", selector, sizeof selector);
     if (!drm_selector_is_auto(selector)) return 0;
     char policy[32];
     int enabled = !rc_get("gpu_graphics_policy", policy, sizeof policy) || gpu_graphics_policy_auto(policy);
@@ -1765,7 +1537,9 @@ static int probe_direct(enum direct_probe policy)
 {
     int boot = policy == DIRECT_BOOT;
     char selector[64] = "";
-    read_display_card_selector(selector, sizeof selector);
+    const char *env = getenv("LOCACHY_DRM_CARD");
+    if (env && *env) base_copy_z(selector, sizeof selector, env);
+    else rc_get("display_card", selector, sizeof selector);
     int explicit_card = !drm_selector_is_auto(selector);
     if (explicit_card && !drm_selector_valid(selector)) {
         say("screen: invalid display_card=%s; using auto", selector);
@@ -1806,7 +1580,26 @@ static int probe_direct(enum direct_probe policy)
             int fd = drm_open_card_fd(path, !boot);
             if (fd < 0) continue;
             if (boot && attempt == tries - 1) {
-                describe_card(fd, path);
+                static const char *const states[] = { "?", "connected", "disconnected", "unknown" };
+                char name[32] = "", line[400];
+                struct drm_version v = { .name = name, .name_len = sizeof name - 1 };
+                struct drm_mode_card_res res = { 0 };
+                ioctl(fd, DRM_IOCTL_VERSION, &v);
+                size_t len = (size_t)snprintf(line, sizeof line, "screen: %s is %s:", path, name[0] ? name : "?");
+                uint32_t *connectors;
+                const char *err = drm_read_resources(fd, &res, &connectors, NULL, 0);
+                if (err) say("%s %s", line, err);
+                else {
+                    for (uint32_t i = 0; i < res.count_connectors && len < sizeof line; i++) {
+                        struct drm_mode_get_connector c = { .connector_id = connectors[i] };
+                        if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) >= 0)
+                            len += (size_t)snprintf(line + len, sizeof line - len, " %s-%u %s (%u modes)",
+                                                    drm_connector_type_name(c.connector_type), c.connector_type_id,
+                                                    c.connection < 4 ? states[c.connection] : "?", c.count_modes);
+                    }
+                    say("%s%s", line, res.count_connectors ? "" : " no connectors");
+                    free(connectors);
+                }
             } else {
                 double start = boot ? base_monotonic() : 0;
                 const char *why = prepare_outputs(fd, PROBE_FORCE);
@@ -1842,7 +1635,7 @@ static int probe_direct(enum direct_probe policy)
 
 int screen_open(const char *font_path)
 {
-    active_bar.valid = 0;
+    drawing_surface->bar.valid = 0;
     if (theme_reload) theme_reload();
     base_copy_z(font_fallback, sizeof font_fallback, font_path);
 
@@ -1856,8 +1649,8 @@ int screen_open(const char *font_path)
         if (backend > 0 && wl_backend_open) { /* only where the program links it (HOOK_WIN) */
             if (wl_backend_open(window_resize, screen_flush) == 0) {
                 window_mode = 1;
-                say("screen: a window of %ux%u pixels, scale %.2f, font %ux%u, %dx%d cells", width, height,
-                    scale, glyph_w, glyph_h, cols, rows);
+                say("screen: a window of %ux%u pixels, scale %.2f, font %ux%u, %dx%d cells", drawing_surface->width, drawing_surface->height,
+                    drawing_surface->scale, drawing_surface->glyph_w, drawing_surface->glyph_h, drawing_surface->cols, drawing_surface->rows);
                 return 1;
             }
             say("screen: LOCACHY_BACKEND=wayland, but no window from the compositor (WAYLAND_DISPLAY=%s)",
@@ -1874,7 +1667,7 @@ int screen_open(const char *font_path)
     if (tty_requested || tty_backend_wanted()) {
         if (tty_backend_open(tty_pixel_resize, tty_cell_resize) == 0) {
             say("screen: terminal backend (%s), %ux%u, %dx%d cells",
-                tty_backend_pixel_mode() ? "pixel-fb" : "ansi-cell", width, height, cols, rows);
+                tty_backend_pixel_mode() ? "pixel-fb" : "ansi-cell", drawing_surface->width, drawing_surface->height, drawing_surface->cols, drawing_surface->rows);
             return 1;
         }
         say("%s", tty_requested ? "screen: LOCACHY_BACKEND=tty, but stdin/stdout is not a usable terminal"
@@ -1890,7 +1683,7 @@ int screen_open(const char *font_path)
 
     if (control_fd() >= 0) {
         control_wait_take(); /* screen_take does the rest */
-        return shadow != NULL;
+        return drawing_surface->pixels != NULL;
     }
     return probe_direct(DIRECT_BOOT);
 }
@@ -1898,7 +1691,7 @@ int screen_open(const char *font_path)
 int screen_take(int lease)
 {
     screen_release();
-    active_bar.valid = 0;
+    drawing_surface->bar.valid = 0;
     const char *why = prepare_outputs(lease, PROBE_LEASE);
 
     if (why == NULL) {
@@ -1973,7 +1766,7 @@ void screen_release(void)
     }
     lent = 0;
     active_lessee = 0;
-    presented_valid = 0;
+    drawing_surface->presented_valid = 0;
     mirrored.presented_valid = 0;
     for (struct output_surface *s = surfaces; s; s = s->next) {
         s->presented_valid = 0;
@@ -2139,10 +1932,9 @@ int screen_take_back(uint32_t lessee)
         }
         if (extended && outputs[i].surface) {
             outputs[i].surface->presented_valid = 0;
-            if (drawing_surface == outputs[i].surface) presented_valid = 0;
         }
     }
-    if (!extended) presented_valid = 0;
+    if (!extended) drawing_surface->presented_valid = 0;
     if (!lent) { mark_all(); screen_flush(); }
     return result;
 }
@@ -2189,18 +1981,14 @@ int screen_extended(int on)
     direct_cc_close(0);
     for (uint32_t i = 0; i < noutputs; i++) soft_cursor_flush(&outputs[i], 0);
     if (on) {
-        save_surface(&mirrored);
         const char *why = extended_layout();
         if (why) { say("screen: cannot extend outputs: %s", why); return -1; }
         extended = 1;
-        drawing_surface = NULL;
         select_available_surface();
     } else {
-        save_surface(NULL);
         extended = 0;
         selected_output = -1;
-        drawing_surface = NULL;
-        use_surface(&mirrored);
+        drawing_surface = &mirrored;
     }
     mark_all();
     cursor_put(card);
@@ -2229,13 +2017,13 @@ int screen_output_get(int index, struct screen_output *out)
 {
     if (!out || index < 0 || index >= screen_output_count()) return -1;
     const struct output *o = window_mode || tty_on() ? NULL : &outputs[index];
-    const struct output_surface *s = extended && o ? o->surface : NULL;
+    const struct output_surface *s = direct_canvas(index);
     *out = (struct screen_output){
         .x = extended && o ? o->x : 0, .y = extended && o ? o->y : 0,
-        .width = extended && o ? o->logical_width : (int)width,
-        .height = extended && o ? o->logical_height : (int)height,
-        .pixel_width = s ? (int)s->width : (int)width, .pixel_height = s ? (int)s->height : (int)height,
-        .scale = s ? s->scale : scale, .cols = s ? s->cols : cols, .rows = s ? s->rows : rows,
+        .width = extended && o ? o->logical_width : (int)s->width,
+        .height = extended && o ? o->logical_height : (int)s->height,
+        .pixel_width = (int)s->width, .pixel_height = (int)s->height,
+        .scale = s->scale, .cols = s->cols, .rows = s->rows,
         .internal = o ? o->internal : 0, .transform = o ? o->transform : 0,
     };
     base_copy_z(out->name, sizeof out->name, o ? o->name : window_mode ? "window" : "tty");
@@ -2247,13 +2035,8 @@ int screen_output_select(int index)
     if (index < 0 || index >= screen_output_count()) return -1;
     int previous = extended ? selected_output : 0;
     if (extended) {
-        if (index == selected_output && drawing_surface == outputs[index].surface) {
-            return previous;
-        }
-        save_surface(NULL);
         selected_output = index;
         drawing_surface = outputs[index].surface;
-        use_surface(drawing_surface);
     }
     return previous;
 }
@@ -2277,13 +2060,6 @@ void screen_draw_outputs(int input_output, void (*paint)(int output, int is_inpu
     screen_flush();
 }
 
-static void pixel_to_cell(int x, int y, uint32_t gw, uint32_t gh, uint32_t tp, int *col, int *row)
-{
-    int64_t ry = (int64_t)y - tp;
-    *col = gw ? (int)((int64_t)x / gw - ((int64_t)x % gw < 0)) : 0;
-    *row = gh ? (int)(ry / gh - (ry % gh < 0)) : 0;
-}
-
 int screen_output_cell_at(int output, int lx, int ly, int *col, int *row)
 {
     if (!col || !row) return -1;
@@ -2294,22 +2070,28 @@ int screen_output_cell_at(int output, int lx, int ly, int *col, int *row)
     }
     if (output < 0 || (uint32_t)output >= noutputs || !outputs[output].surface) return -1;
     const struct output_surface *s = outputs[output].surface;
-    if (output == selected_output && drawing_surface == s) screen_cell_at(lx, ly, col, row);
-    else pixel_to_cell(lx, ly, s->glyph_w, s->glyph_h, s->top, col, row);
+    int64_t ry = (int64_t)ly - s->top;
+    *col = s->glyph_w ? (int)((int64_t)lx / s->glyph_w - ((int64_t)lx % s->glyph_w < 0)) : 0;
+    *row = s->glyph_h ? (int)(ry / s->glyph_h - (ry % s->glyph_h < 0)) : 0;
     return 0;
+}
+
+static int project_axis(int value, int from_origin, int from_span, int to_origin, int to_span)
+{
+    return to_origin + (int)(((int64_t)value - from_origin) * to_span / from_span);
 }
 
 static void output_local(const struct output *o, int x, int y, uint32_t w, uint32_t h, int *lx, int *ly)
 {
     if (o->logical_width <= 0 || o->logical_height <= 0) return;
-    if (lx) *lx = (int)(((int64_t)x - o->x) * w / o->logical_width);
-    if (ly) *ly = (int)(((int64_t)y - o->y) * h / o->logical_height);
+    if (lx) *lx = project_axis(x, o->x, o->logical_width, 0, (int)w);
+    if (ly) *ly = project_axis(y, o->y, o->logical_height, 0, (int)h);
 }
 
 int screen_output_at(int x, int y, int *local_x, int *local_y)
 {
     if (!extended) {
-        if (x < 0 || y < 0 || x >= (int)width || y >= (int)height) return -1;
+        if (x < 0 || y < 0 || x >= (int)drawing_surface->width || y >= (int)drawing_surface->height) return -1;
         if (local_x) *local_x = x;
         if (local_y) *local_y = y;
         return noutputs || window_mode || tty_on() ? 0 : -1;
@@ -2333,7 +2115,7 @@ void screen_output_project(int *x, int *y)
     for (uint32_t i = 0; i < (extended ? noutputs : 1); i++) {
         struct output *o = &outputs[i];
         int ox = extended ? o->x : 0, oy = extended ? o->y : 0;
-        int ow = extended ? o->logical_width : (int)width, oh = extended ? o->logical_height : (int)height;
+        int ow = extended ? o->logical_width : (int)drawing_surface->width, oh = extended ? o->logical_height : (int)drawing_surface->height;
         int64_t right = (int64_t)ox + ow - 1, bottom = (int64_t)oy + oh - 1;
         int px = *x < ox ? ox : (int64_t)*x > right ? (int)right : *x;
         int py = *y < oy ? oy : (int64_t)*y > bottom ? (int)bottom : *y;
@@ -2347,35 +2129,36 @@ void screen_output_project(int *x, int *y)
 
 int screen_cols(void)
 {
-    return cols;
+    return drawing_surface->cols;
 }
 
 int screen_rows(void)
 {
-    return rows;
+    return drawing_surface->rows;
 }
 
 void screen_describe(void)
 {
+    struct output_surface *c = drawing_surface;
     say("screen: %ux%u canvas (%s), scale %.2f, font %ux%u, %dx%d cells, %u %s outputs",
-        width, height, noutputs ? outputs[0].name : "-", scale, glyph_w, glyph_h, cols, rows, noutputs,
+        c->width, c->height, noutputs ? outputs[0].name : "-", c->scale, c->glyph_w, c->glyph_h, c->cols, c->rows, noutputs,
         extended ? "extended" : "mirrored");
 }
 
 int screen_rescale(void)
 {
+    struct output_surface *c = drawing_surface;
     direct_cc_close(0);
     base_language_reload(); /* settings changed the language, or anything else */
-    active_bar.valid = 0;
+    c->bar.valid = 0;
     for (uint32_t i = 0; extended && i < noutputs; i++)
         if (outputs[i].surface) outputs[i].surface->bar.valid = 0;
     if (theme_reload && theme_reload()) mark_all();
-    if (shadow == NULL || noutputs == 0) {
+    if (c->pixels == NULL || noutputs == 0) {
         return 0;
     }
     monitor_profiles_select_sysfs();
     int transform_changed = 0;
-    if (extended) save_surface(NULL);
     for (uint32_t i = 0; i < noutputs; i++) {
         struct output *o = &outputs[i];
         struct monitor_conf conf;
@@ -2404,24 +2187,24 @@ int screen_rescale(void)
     uint32_t want_w, want_h;
     output_canvas_size(&outputs[0], &want_w, &want_h);
     double s = output_config_scale(&outputs[0]);
-    int scale_changed = !(s > scale - 0.001 && s < scale + 0.001);
-    int size_changed = width != want_w || height != want_h;
+    int scale_changed = !(s > c->scale - 0.001 && s < c->scale + 0.001);
+    int size_changed = c->width != want_w || c->height != want_h;
     if (!scale_changed && !size_changed && !transform_changed) return 0;
     /* Turned in place (0 and 180, 90 and 270): the picture is the same, the
      * screen is not, so nothing may be skipped as already shown. */
-    if (transform_changed) presented_valid = 0;
+    if (transform_changed) c->presented_valid = 0;
     if (size_changed) {
         uint32_t *picture = alloc_canvas(want_w, want_h);
         if (picture == NULL) return 0;
         replace_canvas(picture, want_w, want_h);
     }
-    if (scale_changed && scaled_font(s) != NULL) {
+    if (scale_changed && scaled_font(c, s) != NULL) {
         if (!size_changed && !transform_changed) return 0; /* the current font stays */
     } else if (scale_changed) {
-        scale = s;
+        c->scale = s;
     }
-    layout();
-    if (scale_changed || size_changed) memset(shadow, 0, (size_t)width * height * sizeof *shadow);
+    layout(c);
+    if (scale_changed || size_changed) memset(c->pixels, 0, (size_t)c->width * c->height * sizeof *c->pixels);
     mark_all();
     cursor_put(card); /* its size and orientation follow scale and transform */
     return 1;
@@ -2429,7 +2212,7 @@ int screen_rescale(void)
 
 static void touch(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
-    direct_cc_expand_rect(&dirty, (int)x0, (int)y0, (int)x1, (int)y1, width, height);
+    direct_cc_expand_rect(&drawing_surface->dirty, (int)x0, (int)y0, (int)x1, (int)y1, drawing_surface->width, drawing_surface->height);
 }
 
 /* Name physical damage to drivers that show a copy (simpledrm); direct
@@ -2442,21 +2225,16 @@ static void copy_to_output(const struct output *o, const struct dumb_buffer *b,
     if (clip.x1 < clip.x2 && clip.y1 < clip.y2) dirty_fb(b->fb_id, &clip, 1);
 }
 
-struct flush_state {
-    struct drm_clip_rect *dirty;
-    uint32_t **snapshot, *w, *h;
-    int *valid;
-};
-
 /* Compare once per canvas. A backend holding the frame keeps damage queued;
  * a DRM mirror with no usable output clears damage without committing it. */
 static void flush_canvas(const uint32_t *pixels, uint32_t w, uint32_t h, struct drm_clip_rect want,
-                         struct flush_state state, struct output *output,
+                         struct output_surface *surface, struct output *output,
                          int (*submit)(const uint32_t *, int, int, int, int, int, int))
 {
     if (!pixels || !w || !h || want.x1 == want.x2) return;
     struct drm_clip_rect diff;
-    if (present_diff(pixels, w, h, want, *state.snapshot, *state.w, *state.h, *state.valid, &diff)) {
+    if (present_diff(pixels, w, h, want, surface->presented, surface->presented_w, surface->presented_h,
+                     surface->presented_valid, &diff)) {
         int copied = 0;
         if (submit) {
             if (submit(pixels, (int)w, (int)h, diff.x1, diff.y1, diff.x2, diff.y2) != 0) return;
@@ -2467,11 +2245,11 @@ static void flush_canvas(const uint32_t *pixels, uint32_t w, uint32_t h, struct 
             for (; i < end; i++) {
                 struct output *o = &outputs[i];
                 if (!o->map) continue;
-                if (!output && o->shm_flip_pending) {
+                if (!output && o->pending.kind == FLIP_DUMB) {
                     /* Drain or restore the front before a single-buffer redraw. */
                     (void)screen_flip_complete();
-                    if (o->shm_flip_pending) {
-                        o->shm_flip_pending = 0;
+                    if (o->pending.kind == FLIP_DUMB) {
+                        o->pending = (struct pending_flip){0};
                         (void)set_crtc(card, o);
                     }
                 }
@@ -2485,71 +2263,128 @@ static void flush_canvas(const uint32_t *pixels, uint32_t w, uint32_t h, struct 
                 copied = 1;
             }
         }
-        if (copied) present_commit(pixels, w, h, diff, state.snapshot, state.w, state.h, state.valid);
+        if (copied) {
+            uint64_t total = (uint64_t)w * h;
+            if (!total || total > SIZE_MAX / sizeof *pixels) {
+                drop_presented(&surface->presented, &surface->presented_w, &surface->presented_h, &surface->presented_valid);
+            } else {
+                if (!surface->presented || surface->presented_w != w || surface->presented_h != h) {
+                    uint32_t *buf = malloc((size_t)total * sizeof *pixels);
+                    if (!buf) {
+                        drop_presented(&surface->presented, &surface->presented_w, &surface->presented_h, &surface->presented_valid);
+                        goto committed;
+                    }
+                    free(surface->presented);
+                    surface->presented = buf; surface->presented_w = w; surface->presented_h = h; surface->presented_valid = 0;
+                }
+                if (!surface->presented_valid) {
+                    memcpy(surface->presented, pixels, (size_t)total * sizeof *pixels);
+                    surface->presented_valid = 1;
+                } else {
+                    size_t off = (size_t)diff.y1 * w + diff.x1, pitch = w * sizeof *pixels;
+                    copy_rows(surface->presented + off, pitch, pixels + off, pitch,
+                              (diff.x2 - diff.x1) * sizeof *pixels, diff.y2 - diff.y1);
+                }
+            }
+        committed:;
+        }
         if (output) {
             if (ndesk >= 2 && hover_output >= 0) hover_frame(output);
             soft_cursor_flush(output, 1);
         }
     }
-    state.dirty->x2 = state.dirty->x1;
+    surface->dirty.x2 = surface->dirty.x1;
 }
 
-static void flush_direct(struct canvas_view c, struct flush_state state, struct output *out, int osk, int cc)
+static void flush_direct(struct output_surface *c, struct output *out, int osk, int cc)
 {
-    if (osk) direct_osk_paint_surface(c);
-    struct cc_rect rest = cc ? direct_cc_begin_frame(c) : (struct cc_rect){ 0 };
-    int changed = c.pixels && c.dirty->x1 != c.dirty->x2, flipped = 0;
+    if (osk && osk_draw && osk_set_size && c->pixels) {
+        int kh = direct_osk_strip(c, 1), y0 = (int)c->height - kh;
+        if (kh && (direct_osk.dirty || (c->dirty.x1 != c->dirty.x2 && c->dirty.y2 > y0))) {
+            osk_draw(&direct_osk, c->pixels, (int)c->width, (int)c->height, (int)c->width, y0);
+            direct_osk.dirty = 0;
+            direct_cc_expand_rect(&c->dirty, 0, y0, (int)c->width, (int)c->height, c->width, c->height);
+        }
+    }
+    struct cc_rect rest = { 0 };
+    if (cc && direct_cc_open && cc_paint && cc_layout_size && c->pixels && c->width && c->height) {
+        struct cc_rect old = cc_previous, r = direct_cc_geometry(c);
+        struct drm_clip_rect *d = &c->dirty;
+        int rect_changed = old.x != r.x || old.y != r.y || old.w != r.w || old.h != r.h;
+        int damaged = d->x1 != d->x2;
+        int overlaps = damaged && d->x1 < r.x + r.w && d->x2 > r.x && d->y1 < r.y + r.h && d->y2 > r.y;
+        int full_flip = damaged && !extended && noutputs == 1 && outputs[0].back_map && !outputs[0].soft_cursor && ndesk < 2;
+        if (r.w > 0 && r.h > 0 && (direct_cc_dirty || rect_changed || overlaps || full_flip || old.w <= 0 || old.h <= 0)) {
+            cc_rect = r;
+            size_t need = (size_t)r.w * r.h;
+            uint32_t *buf = need > direct_cc_under_cap ? realloc(direct_cc_under, need * sizeof *buf) : direct_cc_under;
+            if (buf) {
+                direct_cc_under = buf;
+                if (need > direct_cc_under_cap) direct_cc_under_cap = need;
+                uint32_t *base = c->pixels + (size_t)r.y * c->width + r.x;
+                size_t bytes = (size_t)r.w * sizeof *base;
+                copy_rows(direct_cc_under, bytes, base, c->width * sizeof *base, bytes, (uint32_t)r.h);
+                cc_paint(&direct_cc, c->pixels, (int)c->width, (int)c->height, (int)c->width, r.x, r.y, r.w, r.h, (uint32_t)scale120(c->scale));
+                for (int y = 0; y < r.h; y++)
+                    for (int x = 0; x < r.w; x++) base[(size_t)y * c->width + x] &= 0xFFFFFFu;
+                direct_cc_expand_rect(d, r.x, r.y, r.x + r.w, r.y + r.h, c->width, c->height);
+                direct_cc_expand_rect(d, old.x, old.y, old.x + old.w, old.y + old.h, c->width, c->height);
+                cc_previous = rest = r;
+                direct_cc_dirty = 0;
+            }
+        } else if (r.w > 0 && r.h > 0) cc_rect = r;
+    }
+    int changed = c->pixels && c->dirty.x1 != c->dirty.x2, flipped = 0;
     if (changed && !out && noutputs == 1 && outputs[0].back_map && !outputs[0].soft_cursor && ndesk < 2) {
         struct output *o = &outputs[0];
         /* Avoid writing into a live front buffer during a synchronous redraw. */
-        if (o->shm_flip_pending && screen_flip_complete() <= 0 && o->shm_flip_pending) {
+        if (o->pending.kind == FLIP_DUMB && screen_flip_complete() <= 0 && o->pending.kind == FLIP_DUMB) {
             struct pollfd p = { .fd = card, .events = POLLIN };
             if (poll(&p, 1, 50) > 0 && (p.revents & POLLIN)) (void)screen_flip_complete();
         }
-        if (o->shm_flip_pending) shm_settle_target(o);
-        flipped = screen_present_shm_flip(c.pixels, c.w, c.h) >= 0;
+        if (o->pending.kind == FLIP_DUMB) shm_settle_target(o);
+        flipped = screen_present_shm_flip(c->pixels, c->width, c->height) >= 0;
     }
     if (changed && !flipped) {
         for (uint32_t i = 0; !out && i < noutputs; i++) {
-            if (has_any_dmabuf_fb(&outputs[i]) || outputs[i].shm_flip_pending) {
-                presented_valid = 0;
+            if (has_any_dmabuf_fb(&outputs[i]) || outputs[i].pending.kind == FLIP_DUMB) {
+                c->presented_valid = 0;
                 break;
             }
         }
-        flush_canvas(c.pixels, c.w, c.h, *c.dirty, state, out, NULL);
+        flush_canvas(c->pixels, c->width, c->height, c->dirty, c, out, NULL);
     }
     if (rest.w && direct_cc_under) {
-        uint32_t *dst = c.pixels + (size_t)rest.y * c.w + rest.x;
+        uint32_t *dst = c->pixels + (size_t)rest.y * c->width + rest.x;
         size_t bytes = rest.w * sizeof *dst;
-        copy_rows(dst, c.w * sizeof *dst, direct_cc_under, bytes, bytes, rest.h);
+        copy_rows(dst, c->width * sizeof *dst, direct_cc_under, bytes, bytes, rest.h);
     }
 }
 
 void screen_flush(void)
 {
-    struct flush_state state = { &dirty, &presented, &presented_w, &presented_h, &presented_valid };
+    struct output_surface *c = drawing_surface;
 #ifdef CONFIG_TTY
     if (tty_on()) {
         if (tty_cell_mode()) tty_cell_flush();
-        else flush_canvas(shadow, width, height, dirty, state, NULL, tty_backend_flush_pixels);
+        else flush_canvas(c->pixels, c->width, c->height, c->dirty, c, NULL, tty_backend_flush_pixels);
         return;
     }
 #endif
 #ifdef CONFIG_WAYLAND
     if (window_mode) {
         /* Only rows below the hidden bar are submitted to the window. */
-        if (!wl_backend_flush || !shadow || dirty.x1 == dirty.x2 || height <= window_hidden) return;
-        uint32_t vh = height - window_hidden;
-        uint32_t y0 = dirty.y1 > window_hidden ? dirty.y1 - window_hidden : 0;
-        uint32_t y1 = dirty.y2 > window_hidden ? dirty.y2 - window_hidden : 0;
+        if (!wl_backend_flush || !c->pixels || c->dirty.x1 == c->dirty.x2 || c->height <= window_hidden) return;
+        uint32_t vh = c->height - window_hidden;
+        uint32_t y0 = c->dirty.y1 > window_hidden ? c->dirty.y1 - window_hidden : 0;
+        uint32_t y1 = c->dirty.y2 > window_hidden ? c->dirty.y2 - window_hidden : 0;
         if (y1 > vh) y1 = vh;
-        if (y1 <= y0) { dirty.x2 = dirty.x1; return; }
-        struct drm_clip_rect want = { dirty.x1, (unsigned short)y0, dirty.x2, (unsigned short)y1 };
-        flush_canvas(shadow + (size_t)window_hidden * width, width, vh, want, state, NULL, wl_backend_flush);
+        if (y1 <= y0) { c->dirty.x2 = c->dirty.x1; return; }
+        struct drm_clip_rect want = { c->dirty.x1, (unsigned short)y0, c->dirty.x2, (unsigned short)y1 };
+        flush_canvas(c->pixels + (size_t)window_hidden * c->width, c->width, vh, want, c, NULL, wl_backend_flush);
         return;
     }
 #endif
-    if (extended) save_surface(NULL);
     if (card < 0 || !noutputs || lent) return;
     if (extended) {
         int osk_target = selected_output >= 0 && (uint32_t)selected_output < noutputs ? selected_output : 0;
@@ -2557,21 +2392,11 @@ void screen_flush(void)
             struct output *o = &outputs[i];
             struct output_surface *s = o->surface;
             if (!o->map || !s) continue;
-            struct canvas_view c = saved_canvas(s);
-            struct flush_state per_output = { &s->dirty, &s->presented, &s->presented_w,
-                                               &s->presented_h, &s->presented_valid };
-            flush_direct(c, per_output, o, (int)i == osk_target, (int)i == direct_cc_output);
-        }
-        if (drawing_surface) {
-            dirty = drawing_surface->dirty;
-            presented = drawing_surface->presented;
-            presented_w = drawing_surface->presented_w;
-            presented_h = drawing_surface->presented_h;
-            presented_valid = drawing_surface->presented_valid;
+            flush_direct(s, o, (int)i == osk_target, (int)i == direct_cc_output);
         }
         return;
     }
-    flush_direct(direct_canvas(-1), state, NULL, 1, 1);
+    flush_direct(c, NULL, 1, 1);
 }
 
 /* The green frame around output o, when the pointer is on it and the desktop
@@ -2623,15 +2448,15 @@ void screen_hover(int output)
         /* Restore only the 4 thin border strips of the previous output from its shadow buffer. */
         struct output *o = &outputs[was];
         struct drm_clip_rect clips[4];
-        struct canvas_view c = extended && o->surface ? saved_canvas(o->surface) : direct_canvas(-1);
-        if (o->map && hover_strips(o, clips) && c.pixels && c.w && c.h) {
+        struct output_surface *c = direct_canvas((int)(o - outputs));
+        if (o->map && hover_strips(o, clips) && c->pixels && c->width && c->height) {
             soft_cursor_flush(o, 0);
             uint32_t pw, ph;
             output_canvas_size(o, &pw, &ph);
-            struct drm_clip_rect fit = fit_rect(c.w, c.h, pw, ph);
+            struct drm_clip_rect fit = fit_rect(c->width, c->height, pw, ph);
             for (int k = 0; k < 4; k++)
                 copy_fit_clip_turned(o->map, o->pitch, o->mode.hdisplay, o->mode.vdisplay,
-                                     c.pixels, c.w, c.h, fit, clips[k], o->transform);
+                                     c->pixels, c->width, c->height, fit, clips[k], o->transform);
             dirty_fb(o->fb_id, clips, 4);
             soft_cursor_flush(o, 1);
         }
@@ -2662,32 +2487,29 @@ int screen_desk_count(void)
     return ndesk;
 }
 
-int screen_to_desk(int x, int y, int *gx, int *gy)
+static int desk_project(int to_desk, int x, int y, int *ox, int *oy)
 {
     if (extended) {
-        *gx = x;
-        *gy = y;
+        *ox = x;
+        *oy = y;
         return 0;
     }
     const struct desk *d = noutputs ? find_desk(outputs[0].name) : NULL;
-    if (!d || !width || !height) return -1;
-    *gx = d->x + (int)((int64_t)x * d->w / (int64_t)width);
-    *gy = d->y + (int)((int64_t)y * d->h / (int64_t)height);
+    if (!d || (to_desk && (!drawing_surface->width || !drawing_surface->height))) return -1;
+    int sw = (int)drawing_surface->width, sh = (int)drawing_surface->height;
+    *ox = to_desk ? project_axis(x, 0, sw, d->x, d->w) : project_axis(x, d->x, d->w, 0, sw);
+    *oy = to_desk ? project_axis(y, 0, sh, d->y, d->h) : project_axis(y, d->y, d->h, 0, sh);
     return 0;
+}
+
+int screen_to_desk(int x, int y, int *gx, int *gy)
+{
+    return desk_project(1, x, y, gx, gy);
 }
 
 int screen_from_desk(int gx, int gy, int *x, int *y)
 {
-    if (extended) {
-        *x = gx;
-        *y = gy;
-        return 0;
-    }
-    const struct desk *d = noutputs ? find_desk(outputs[0].name) : NULL;
-    if (!d) return -1;
-    *x = (int)((int64_t)(gx - d->x) * (int64_t)width / d->w);
-    *y = (int)((int64_t)(gy - d->y) * (int64_t)height / d->h);
-    return 0;
+    return desk_project(0, gx, gy, x, y);
 }
 
 int screen_desk_foreign(int gx, int gy)
@@ -2707,23 +2529,24 @@ int screen_desk_foreign(int gx, int gy)
 
 void screen_fill(int col, int row, int ncols, int nrows, uint32_t rgb)
 {
+    struct output_surface *c = drawing_surface;
 #ifdef CONFIG_TTY
     if (tty_cell_mode()) {
         tty_cell_fill(col, row, ncols, nrows, rgb);
         return;
     }
 #endif
-    if (shadow == NULL || col < 0 || row < 0 || col >= cols || row >= rows || ncols <= 0 || nrows <= 0) {
+    if (c->pixels == NULL || col < 0 || row < 0 || col >= c->cols || row >= c->rows || ncols <= 0 || nrows <= 0) {
         return;
     }
-    if (col + ncols > cols) {
-        ncols = cols - col;
+    if (col + ncols > c->cols) {
+        ncols = c->cols - col;
     }
-    if (row + nrows > rows) {
-        nrows = rows - row;
+    if (row + nrows > c->rows) {
+        nrows = c->rows - row;
     }
-    uint32_t x0 = (uint32_t)col * glyph_w, x1 = x0 + (uint32_t)ncols * glyph_w;
-    uint32_t y0 = top + (uint32_t)row * glyph_h, y1 = y0 + (uint32_t)nrows * glyph_h;
+    uint32_t x0 = (uint32_t)col * c->glyph_w, x1 = x0 + (uint32_t)ncols * c->glyph_w;
+    uint32_t y0 = c->top + (uint32_t)row * c->glyph_h, y1 = y0 + (uint32_t)nrows * c->glyph_h;
     screen_fill_px((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0), rgb);
 }
 
@@ -2733,13 +2556,13 @@ __attribute__((optimize("O3")))
 #endif
 static void paint_pixels(int x, int y, int w, int h, const uint32_t *px, int stride, uint32_t rgb)
 {
-    if (!shadow || w <= 0 || h <= 0) return;
+    if (!drawing_surface->pixels || w <= 0 || h <= 0) return;
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
     int64_t right = (int64_t)x + w, bottom = (int64_t)y + h;
-    int x1 = right > width ? (int)width : (int)right;
-    int y1 = bottom > height ? (int)height : (int)bottom;
+    int x1 = right > drawing_surface->width ? (int)drawing_surface->width : (int)right;
+    int y1 = bottom > drawing_surface->height ? (int)drawing_surface->height : (int)bottom;
     if (x0 >= x1 || y0 >= y1) return;
-    if (y0 < (int)bar_h) active_bar.valid = 0;
+    if (y0 < (int)drawing_surface->bar_h) drawing_surface->bar.valid = 0;
     touch((uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1);
     if (px) px += (size_t)((int64_t)y0 - y) * (size_t)stride + (size_t)((int64_t)x0 - x);
     w = x1 - x0;
@@ -2750,7 +2573,7 @@ static void paint_pixels(int x, int y, int w, int h, const uint32_t *px, int str
     const __m128i mask = _mm_set1_epi32(0xFFFFFF), fill = _mm_set1_epi32((int)rgb);
 #endif
     for (int r = y0; r < y1; r++) {
-        uint32_t *to = shadow + (size_t)r * width + x0;
+        uint32_t *to = drawing_surface->pixels + (size_t)r * drawing_surface->width + x0;
         const uint32_t *from = px ? px + (size_t)(r - y0) * (size_t)stride : NULL;
         int c = 0;
 #if defined(__AVX2__)
@@ -2778,8 +2601,8 @@ void screen_fill_px(int x, int y, int w, int h, uint32_t rgb)
 #ifdef CONFIG_TTY
     if (tty_cell_mode()) {
         /* Cell terminals support a full-canvas clear via the pixel API. */
-        if (x <= 0 && y <= 0 && (int64_t)x + w >= cols && (int64_t)y + h >= rows)
-            tty_cell_fill(0, 0, cols, rows, rgb);
+        if (x <= 0 && y <= 0 && (int64_t)x + w >= drawing_surface->cols && (int64_t)y + h >= drawing_surface->rows)
+            tty_cell_fill(0, 0, drawing_surface->cols, drawing_surface->rows, rgb);
         return;
     }
 #endif
@@ -2853,7 +2676,7 @@ static struct output *single_flip_output(void)
 int screen_flip_fd(void)
 {
     struct output *o = single_flip_output();
-    return o && (o->dmabuf_flip_pending || o->shm_flip_pending) ? card : -1;
+    return o && (o->pending.kind != FLIP_NONE) ? card : -1;
 }
 
 int screen_flip_complete(void)
@@ -2880,23 +2703,19 @@ int screen_flip_complete(void)
             if (ev.type == DRM_EVENT_FLIP_COMPLETE && ev.length >= sizeof(struct drm_event_vblank)) {
                 struct drm_event_vblank vb;
                 memcpy(&vb, buf + pos, sizeof vb);
-                if (o->dmabuf_flip_pending &&
-                    (vb.user_data == 0 || vb.user_data == (uint64_t)o->dmabuf_pending_fb_id)) {
-                    uint32_t previous = o->dmabuf_fb_id;
-                    o->dmabuf_fb_id = o->dmabuf_pending_fb_id;
-                    o->dmabuf_pending_fb_id = 0;
-                    o->dmabuf_active_slot = o->dmabuf_pending_slot;
-                    o->dmabuf_pending_slot = -1;
-                    o->dmabuf_flip_pending = 0;
-                    retire_dmabuf_fb(o, previous);
-                    completed = 1;
-                } else if (o->shm_flip_pending &&
-                           (vb.user_data == 0 || vb.user_data == (uint64_t)o->back_fb_id)) {
-                    /* The back dumb buffer is now actively scanning out; swap so
-                     * map/fb_id always tracks the front buffer and back_* is safe
-                     * to render the next frame into. */
-                    swap_dumb_buffers(o);
-                    o->shm_flip_pending = 0;
+                struct pending_flip flip = o->pending;
+                if (flip.kind != FLIP_NONE && (vb.user_data == 0 || vb.user_data == flip.fb_id)) {
+                    o->pending = (struct pending_flip){0};
+                    if (flip.kind == FLIP_PRIME) {
+                        uint32_t previous = o->dmabuf_fb_id;
+                        o->dmabuf_fb_id = flip.fb_id;
+                        o->dmabuf_active_slot = flip.slot;
+                        retire_dmabuf_fb(o, previous);
+                    } else {
+                        /* The back dumb buffer now scans out, and the former
+                         * front is safe to write for the next frame. */
+                        swap_dumb_buffers(o);
+                    }
                     completed = 1;
                 }
             }
@@ -2909,12 +2728,9 @@ int screen_flip_complete(void)
 void screen_flip_reset(void)
 {
     struct output *o = single_flip_output();
-    if (!o || (!o->dmabuf_flip_pending && !o->shm_flip_pending)) return;
-    if (screen_flip_complete() > 0) return;
-    o->dmabuf_flip_pending = 0;
-    o->dmabuf_pending_fb_id = 0;
-    o->dmabuf_pending_slot = -1;
-    if (o->shm_flip_pending) shm_settle_target(o);
+    if (!o || o->pending.kind == FLIP_NONE || screen_flip_complete() > 0) return;
+    if (o->pending.kind == FLIP_DUMB) shm_settle_target(o);
+    else o->pending = (struct pending_flip){0};
 }
 
 static struct output *flip_prepare_output(int valid, uint32_t w, uint32_t h, int need_dumb)
@@ -2931,9 +2747,28 @@ static struct output *flip_prepare_output(int valid, uint32_t w, uint32_t h, int
         return NULL;
     }
     if (need_dumb && (o->map == NULL || o->fb_id == 0)) { errno = ENOTSUP; return NULL; }
-    if (o->dmabuf_flip_pending || o->shm_flip_pending) (void)screen_flip_complete();
-    if (o->dmabuf_flip_pending || o->shm_flip_pending) { errno = EBUSY; return NULL; }
+    if (o->pending.kind != FLIP_NONE) (void)screen_flip_complete();
+    if (o->pending.kind != FLIP_NONE) { errno = EBUSY; return NULL; }
     return o;
+}
+
+static int submit_page_flip(struct output *o, enum flip_kind kind, uint32_t fb_id, int slot,
+                            int *broken, const char *label)
+{
+    if (*broken) return 0;
+    struct drm_mode_crtc_page_flip flip = { .crtc_id = o->crtc_id, .fb_id = fb_id,
+        .flags = DRM_MODE_PAGE_FLIP_EVENT, .user_data = fb_id };
+    if (ioctl(card, DRM_IOCTL_MODE_PAGE_FLIP, &flip) == 0) {
+        o->pending = (struct pending_flip){ kind, fb_id, slot };
+        return 1;
+    }
+    int flip_err = errno;
+    if (flip_err == EBUSY || flip_err == EACCES || flip_err == EPERM) { errno = flip_err; return -1; }
+    if (kind == FLIP_DUMB || o->dmabuf_fb_id != 0) {
+        *broken = 1;
+        say("screen: %s (%s); using synchronous SETCRTC", label, strerror(flip_err));
+    }
+    return 0;
 }
 
 int screen_present_dmabuf_planes(const struct screen_dmabuf_planes *p, uint32_t w, uint32_t h)
@@ -3001,22 +2836,9 @@ int screen_present_dmabuf_planes(const struct screen_dmabuf_planes *p, uint32_t 
 
     /* Keep the previous FB until the non-blocking flip completes. */
     int slot = use_cache ? (int)p->slot : -1;
-    if (!o->dmabuf_flip_broken && queue_flip(card, o, fb_id) == 0) {
-        o->dmabuf_pending_fb_id = fb_id;
-        o->dmabuf_pending_slot = slot;
-        o->dmabuf_flip_pending = 1;
-    } else {
-        if (!o->dmabuf_flip_broken) {
-            int flip_err = errno;
-            if (flip_err == EBUSY || flip_err == EACCES || flip_err == EPERM) {
-                retire_dmabuf_fb(o, fb_id); errno = flip_err; return -1;
-            }
-            /* The first flip between linear and tiled buffers may require a modeset. */
-            if (o->dmabuf_fb_id != 0) {
-                o->dmabuf_flip_broken = 1;
-                say("screen: DRM page flip refused (%s); using synchronous SETCRTC", strerror(flip_err));
-            }
-        }
+    int flipped = submit_page_flip(o, FLIP_PRIME, fb_id, slot, &o->dmabuf_flip_broken, "DRM page flip refused");
+    if (flipped < 0) { int err = errno; retire_dmabuf_fb(o, fb_id); errno = err; return -1; }
+    if (!flipped) {
         if (set_crtc_fb(card, o, fb_id) < 0) {
             int set_err = errno;
             if (use_cache && o->dmabuf_cache_fb[p->slot] == fb_id) o->dmabuf_cache_fb[p->slot] = 0;
@@ -3028,84 +2850,69 @@ int screen_present_dmabuf_planes(const struct screen_dmabuf_planes *p, uint32_t 
         o->dmabuf_fb_id = fb_id;
         retire_dmabuf_fb(o, previous);
         o->dmabuf_active_slot = slot;
-        o->dmabuf_pending_slot = -1;
     }
-    active_bar.valid = 0; presented_valid = 0; dirty.x2 = dirty.x1;
-    return o->dmabuf_flip_pending;
+    drawing_surface->bar.valid = 0; drawing_surface->presented_valid = 0; drawing_surface->dirty.x2 = drawing_surface->dirty.x1;
+    return o->pending.kind == FLIP_PRIME;
 }
 
 /* Tear-free double-buffered CPU presentation for single-output mirrored mode.
  * Writes directly into the inactive back dumb buffer and flips via
  * DRM_IOCTL_MODE_PAGE_FLIP + DRM_MODE_PAGE_FLIP_EVENT, bypassing shadow,
- * present_diff, and present_commit: for a 60 Hz full-screen video stream,
- * full-frame memcmp + memcpy against a shadow snapshot costs ~29 MB/frame of
- * extra memory bandwidth at 2560x1440 with no partial-damage benefit, because
- * every back buffer must hold a complete frame before the CRTC scans it out.
- * Never writes into the currently scanned-out front buffer. */
+ * present_diff, and present_commit. Never writes into the scanned-out front. */
 int screen_present_shm_flip(const uint32_t *pixels, uint32_t w, uint32_t h)
 {
     struct output *o = flip_prepare_output(pixels && w > 0 && h > 0, w, h, 1);
     if (!o) return -1;
     if (!o->back.map || !o->back.fb_id) {
         dumb_destroy(card, &o->back);
-        o->shm_flip_pending = o->shm_flip_broken = 0;
+        o->shm_flip_broken = 0;
         if (dumb_create(card, o->mode.hdisplay, o->mode.vdisplay, &o->back, 1) != NULL) return -1;
     }
-    /* Copy the full frame (aspect-preserving fit with black borders when sizes
-     * differ, or direct row memcpy when 1:1) into the inactive back buffer. */
     copy_to_output(o, &o->back, pixels, w, h, (struct drm_clip_rect){ 0, 0, (unsigned short)w, (unsigned short)h });
-    /* Leaving dma-buf scanout: transition onto the populated back dumb FB with
-     * SETCRTC first so cached/active dma-buf FBs can be safely removed without
-     * blanking the CRTC or racing with an in-flight flip off a dma-buf FB. */
     int leaving_dmabuf = has_any_dmabuf_fb(o);
-    if (!leaving_dmabuf && !o->shm_flip_broken) {
-        if (queue_flip(card, o, o->back_fb_id) == 0) {
-            o->shm_flip_pending = 1;
-        } else {
-            int flip_err = errno;
-            if (flip_err == EBUSY || flip_err == EACCES || flip_err == EPERM) { errno = flip_err; return -1; }
-            o->shm_flip_broken = 1;
-            say("screen: SHM DRM page flip refused (%s); using synchronous SETCRTC", strerror(flip_err));
-        }
+    if (!leaving_dmabuf) {
+        int flipped = submit_page_flip(o, FLIP_DUMB, o->back_fb_id, -1, &o->shm_flip_broken, "SHM DRM page flip refused");
+        if (flipped < 0) return -1;
     }
-    if (!o->shm_flip_pending) {
+    if (o->pending.kind != FLIP_DUMB) {
         if (set_crtc_fb(card, o, o->back_fb_id) < 0) return -1;
         swap_dumb_buffers(o);
         if (leaving_dmabuf) clear_dmabuf_fbs(card, o, 0);
     }
-    if (pixels != shadow) active_bar.valid = 0;
-    presented_valid = 0; dirty.x2 = dirty.x1;
-    return o->shm_flip_pending;
+    if (pixels != drawing_surface->pixels) drawing_surface->bar.valid = 0;
+    drawing_surface->presented_valid = 0; drawing_surface->dirty.x2 = drawing_surface->dirty.x1;
+    return o->pending.kind == FLIP_DUMB;
 }
 
-void screen_cells(int *w, int *h, int *t) { *w = (int)glyph_w; *h = (int)glyph_h; *t = (int)top; }
+void screen_cells(int *w, int *h, int *t) { *w = (int)drawing_surface->glyph_w; *h = (int)drawing_surface->glyph_h; *t = (int)drawing_surface->top; }
 
 void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 {
+    struct output_surface *c = drawing_surface;
 #ifdef CONFIG_TTY
     if (tty_cell_mode()) { tty_cell_text(col, row, s, fg, bg); return; }
 #endif
-    if (shadow == NULL || row < 0 || row >= rows || s == NULL) return;
+    if (c->pixels == NULL || row < 0 || row >= c->rows || s == NULL) return;
     uint32_t fg_rgb = fg & 0xFFFFFFu, bg_rgb = bg & 0xFFFFFFu;
     const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
     int span_start = -1, span_end = -1;
-    uint32_t y = top + (uint32_t)row * glyph_h;
-    for (; p < end && col < cols; col++) {
+    uint32_t y = c->top + (uint32_t)row * c->glyph_h;
+    for (; p < end && col < c->cols; col++) {
         uint32_t cp = base_utf8_decode(&p, end);
         int cells = screen_char_cells(cp);
         if (cells == 0) { col--; continue; } /* no space for a combining mark or format character */
         if (col < 0) { col += cells - 1; continue; }
-        if (cells > cols - col) continue;
+        if (cells > c->cols - col) continue;
         if (span_start < 0) span_start = col;
-        uint32_t plain = cp, x = (uint32_t)col * glyph_w;
+        uint32_t plain = cp, x = (uint32_t)col * c->glyph_w;
         if (cp == 0x2018 || cp == 0x2019) plain = '\'';
         else if (cp == 0x201C || cp == 0x201D) plain = '"';
         else if (cp >= 0x2010 && cp <= 0x2015) plain = '-';
         else if (cp == 0x00A0) plain = ' ';
 #ifdef CONFIG_FREETYPE
-        uint32_t g = cells > 1 || cp >= 0x2500 ? PSF_NO_GLYPH : psf_glyph_find(&psf.uni, psf.count, plain);
+        uint32_t g = cells > 1 || cp >= 0x2500 ? PSF_NO_GLYPH : psf_glyph_find(&c->psf.uni, c->psf.count, plain);
         if (g == PSF_NO_GLYPH) {
-            int cell_w = cells * (int)glyph_w, gh = (int)glyph_h;
+            int cell_w = cells * (int)c->glyph_w, gh = (int)c->glyph_h;
             /* Fontconfig's monospace fallbacks leave one pixel above and below. */
             int ft_px = gh > 2 ? gh - 2 : gh;
             struct font_set *fs = ft_px > 0 ? font_mono_set() : NULL;
@@ -3114,11 +2921,11 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
             if (fallback && fallback->alpha && fallback->width && fallback->rows) {
                 int left = cells > 1 ? (cell_w - (int)fallback->width) / 2 : (int)fallback->left;
                 int baseline = (int)y + gh - gh / 5;
-                struct glyph_clip r = glyph_mask_blit(shadow, (int)width,
-                    (struct glyph_clip){ 0, row > 0 ? (int)bar_h : 0, (int)width, (int)height },
+                struct glyph_clip r = glyph_mask_blit(c->pixels, (int)c->width,
+                    (struct glyph_clip){ 0, row > 0 ? (int)c->bar_h : 0, (int)c->width, (int)c->height },
                     fallback, (int)x + (left > 0 ? left : 0), baseline - (int)fallback->top, fg_rgb, &bg_rgb, 0);
                 if (r.x0 != r.x1) {
-                    if (r.y0 < (int)bar_h) active_bar.valid = 0;
+                    if (r.y0 < (int)c->bar_h) c->bar.valid = 0;
                     if (r.x0 < (int)x || r.x1 > (int)x + cell_w || r.y0 < (int)y || r.y1 > (int)y + gh)
                         touch(r.x0, r.y0, r.x1, r.y1);
                 }
@@ -3128,16 +2935,16 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
             continue;
         }
 #else
-        uint32_t g = psf_glyph_find(&psf.uni, psf.count, plain);
-        if (g == PSF_NO_GLYPH) g = psf_glyph(&psf.uni, psf.count, '?');
+        uint32_t g = psf_glyph_find(&c->psf.uni, c->psf.count, plain);
+        if (g == PSF_NO_GLYPH) g = psf_glyph(&c->psf.uni, c->psf.count, '?');
 #endif
-        psf_blit(shadow + (size_t)y * width + x, width, psf.glyphs + (size_t)g * psf.bytes, psf.row_bytes,
-                 glyph_mag, 0, glyph_w, glyph_h, fg_rgb, bg_rgb);
+        psf_blit(c->pixels + (size_t)y * c->width + x, c->width, c->psf.glyphs + (size_t)g * c->psf.bytes, c->psf.row_bytes,
+                 c->glyph_mag, 0, c->glyph_w, c->glyph_h, fg_rgb, bg_rgb);
         span_end = col + 1;
     }
     if (span_end > span_start) {
-        if (y < bar_h) active_bar.valid = 0;
-        touch((uint32_t)span_start * glyph_w, y, (uint32_t)span_end * glyph_w, y + glyph_h);
+        if (y < c->bar_h) c->bar.valid = 0;
+        touch((uint32_t)span_start * c->glyph_w, y, (uint32_t)span_end * c->glyph_w, y + c->glyph_h);
     }
 }
 
@@ -3155,23 +2962,23 @@ int screen_char_cells(uint32_t cp)
 #endif
 }
 
-void screen_pixels(int *w, int *h) { *w = (int)width; *h = (int)height; }
+void screen_pixels(int *w, int *h) { *w = (int)drawing_surface->width; *h = (int)drawing_surface->height; }
 
 void screen_cell_at(int x, int y, int *col, int *row)
 {
     if (tty_cell_mode()) { *col = x; *row = y; return; }
-    pixel_to_cell(x, y, glyph_w, glyph_h, top, col, row);
+    int64_t ry = (int64_t)y - drawing_surface->top;
+    uint32_t gw = drawing_surface->glyph_w, gh = drawing_surface->glyph_h;
+    *col = gw ? (int)((int64_t)x / gw - ((int64_t)x % gw < 0)) : 0;
+    *row = gh ? (int)(ry / gh - (ry % gh < 0)) : 0;
 }
-
-static int direct_cc_is_home, direct_cc_is_locked, direct_cc_is_settings;
-static int direct_cc_open;
 
 void screen_bar(const char *title, const char *ime)
 {
 #ifdef CONFIG_TTY
     if (tty_cell_mode()) { tty_cell_bar(title, ime); return; }
 #endif
-    if (shadow == NULL || height < bar_h || window_mode) return; /* a window: the desktop's bar shows all this */
+    if (drawing_surface->pixels == NULL || drawing_surface->height < drawing_surface->bar_h || window_mode) return; /* a window: the desktop's bar shows all this */
     if (!tty_on() && card >= 0 && !lent) {
         direct_bar_audio(1);
         direct_bar_tick = base_wall_period(5, NULL);
@@ -3179,37 +2986,28 @@ void screen_bar(const char *title, const char *ime)
     bar_show(-1, title ? title : "", ime);
 }
 
-double screen_scale(void) { return scale > 0 ? scale : 1.0; }
+double screen_scale(void) { return drawing_surface->scale > 0 ? drawing_surface->scale : 1.0; }
 
 /*
  * Direct KMS on-screen keyboard overlay (base/osk.c).
  * Active only in direct framebuffer mode (never in Wayland windows or TTY).
  */
-static struct osk direct_osk;
-static int direct_osk_ready;
-struct direct_osk_config { int dock, row_px; };
-static int direct_osk_last_h;
-
-static void direct_osk_on_rc(const char *name, const char *value, void *arg)
-{
-    struct direct_osk_config *config = arg;
-    if (strcmp(name, "osk_dock") == 0) {
-        config->dock = strcmp(value, "0") != 0 && strcmp(value, "float") != 0;
-    } else if (strcmp(name, "osk_height") == 0 && value && value[0]) {
-        int v = atoi(value);
-        if (v > 0) config->row_px = base_clamp(v, OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX);
-    }
-}
-
 static int direct_osk_init(void)
 {
     if (!osk_init) return 0;
     if (direct_osk_ready) return 1;
     direct_osk_ready = 1;
-    struct direct_osk_config config = { 1, OSK_ROW_HEIGHT_DEF };
-    if (rc_read) rc_read(direct_osk_on_rc, &config);
-    osk_init(&direct_osk, config.dock);
-    if (osk_set_row_height) osk_set_row_height(&direct_osk, config.row_px);
+    char dock_s[32] = "", h_s[32] = "";
+    struct conf_field cf[2] = {
+        { "osk_dock", dock_s, sizeof dock_s, 0 },
+        { "osk_height", h_s, sizeof h_s, 0 },
+    };
+    if (rc_read_fields) (void)rc_read_fields(cf, 2);
+    int dock = !cf[0].found || (strcmp(dock_s, "0") != 0 && strcmp(dock_s, "float") != 0);
+    int row_px = cf[1].found && atoi(h_s) > 0 ? base_clamp(atoi(h_s), OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX)
+                                              : OSK_ROW_HEIGHT_DEF;
+    osk_init(&direct_osk, dock);
+    if (osk_set_row_height) osk_set_row_height(&direct_osk, row_px);
     if (panel_set_osk_state) panel_set_osk_state((int)direct_osk.vis);
     return 1;
 }
@@ -3225,26 +3023,15 @@ static void direct_send_cmd(const char *cmd, int fallback_key)
 }
 
 /* The same strip supplies reserved space, painted pixels, and input coordinates. */
-static int direct_osk_strip(struct canvas_view c, int resize)
+static int direct_osk_strip(struct output_surface *c, int resize)
 {
-    if (!direct_osk_ready || direct_osk.vis == OSK_HIDDEN || !osk_height || !c.w || !c.h) return 0;
-    int s120 = scale120(c.scale);
-    int kh = base_clamp(osk_height(&direct_osk, (int)c.w, (int)c.h, s120), 0, (int)c.h);
+    if (!direct_osk_ready || direct_osk.vis == OSK_HIDDEN || !osk_height || !c->width || !c->height) return 0;
+    int s120 = scale120(c->scale);
+    int kh = base_clamp(osk_height(&direct_osk, (int)c->width, (int)c->height, s120), 0, (int)c->height);
     if (kh && resize && osk_set_size &&
-        (direct_osk.width != (int)c.w || direct_osk.height != kh || direct_osk.scale120 != s120))
-        osk_set_size(&direct_osk, (int)c.w, kh, s120);
+        (direct_osk.width != (int)c->width || direct_osk.height != kh || direct_osk.scale120 != s120))
+        osk_set_size(&direct_osk, (int)c->width, kh, s120);
     return kh;
-}
-
-static void direct_osk_paint_surface(struct canvas_view c)
-{
-    if (!osk_draw || !osk_set_size || !c.pixels) return;
-    int kh = direct_osk_strip(c, 1), y0 = (int)c.h - kh;
-    if (kh && (direct_osk.dirty || (c.dirty->x1 != c.dirty->x2 && c.dirty->y2 > y0))) {
-        osk_draw(&direct_osk, c.pixels, (int)c.w, (int)c.h, (int)c.w, y0);
-        direct_osk.dirty = 0;
-        direct_cc_expand_rect(c.dirty, 0, y0, (int)c.w, (int)c.h, c.w, c.h);
-    }
 }
 
 static void direct_osk_vis_updated(int prev_h)
@@ -3305,7 +3092,7 @@ int screen_osk_height(void)
 void screen_osk_set(int state)
 {
     if (window_mode || tty_on() || !direct_osk_init()) return;
-    if (!shadow && (!extended || !noutputs)) return;
+    if (!drawing_surface->pixels && (!extended || !noutputs)) return;
     int prev_h = screen_osk_height();
     enum osk_vis vis = state <= OSK_HIDDEN ? OSK_HIDDEN : state == OSK_BAR ? OSK_BAR : OSK_FULL;
     int (*set_vis)(struct osk *) = vis == OSK_HIDDEN ? osk_hide : vis == OSK_BAR ? osk_collapse : osk_expand;
@@ -3335,13 +3122,6 @@ void screen_osk_toggle(void)
  * Rendered non-destructively in screen_flush() by saving the pixels beneath it and
  * restoring them immediately after scanout upload so shadow never retains overlay pixels.
  */
-static struct cc_state direct_cc;
-static int direct_cc_ready;
-static int direct_cc_dirty;
-static int direct_cc_slot = -999;
-static struct cc_rect cc_rect, cc_previous;
-static size_t direct_cc_under_cap;
-
 static void direct_cc_on_action(enum cc_action act, void *arg);
 
 static struct cc_host direct_cc_host_spec(void)
@@ -3378,11 +3158,11 @@ static void direct_cc_expand_rect(struct drm_clip_rect *d, int x0, int y0, int x
     if ((uint32_t)y1 > d->y2) d->y2 = (unsigned short)y1;
 }
 
-static struct cc_rect direct_cc_geometry(struct canvas_view c)
+static struct cc_rect direct_cc_geometry(struct output_surface *c)
 {
-    uint32_t w = c.w, h = c.h, tbar_h = c.bar_h;
-    double eff = c.scale > 0 ? c.scale : 1.0;
-    int s120 = scale120(c.scale), margin = (int)(6.0 * eff + 0.5);
+    uint32_t w = c->width, h = c->height, tbar_h = c->bar_h;
+    double eff = c->scale > 0 ? c->scale : 1.0;
+    int s120 = scale120(c->scale), margin = (int)(6.0 * eff + 0.5);
     if (margin < 4) margin = 4;
     int max_w = (int)w - 2 * margin, max_h = (int)h - (int)tbar_h - 2 * margin;
     if (max_w < 1) max_w = (int)w;
@@ -3401,9 +3181,9 @@ static struct cc_rect direct_cc_geometry(struct canvas_view c)
  * changed. Returns 1 if it was drawn. */
 static int bar_show(int idx, const char *title, const char *ime)
 {
-    struct canvas_view c = direct_canvas(idx);
-    struct bar_cache *tbar = c.bar;
-    if (!c.pixels || !c.w || c.h < c.bar_h || (!title && !tbar->valid)) return 0;
+    struct output_surface *c = direct_canvas(idx);
+    struct bar_cache *tbar = &c->bar;
+    if (!c->pixels || !c->width || c->height < c->bar_h || (!title && !tbar->valid)) return 0;
     struct panel_snapshot snap;
     char kept_title[sizeof snap.title], kept_ime[sizeof snap.ime], sub[32] = "";
     if (!title) {
@@ -3419,18 +3199,18 @@ static int bar_show(int idx, const char *title, const char *ime)
     unsigned long long ram;
     int frozen = panel_containers(NULL, &ram);
     if (frozen) snprintf(sub, sizeof sub, P_("%d frozen", "%d frozen", frozen), frozen); /* TRANSLATORS: status bar: keep short. */
-    panel_snapshot_take(&snap, title, sub, ime, !panel_font((int)c.bar_h / 2, 0));
+    panel_snapshot_take(&snap, title, sub, ime, !panel_font((int)c->bar_h / 2, 0));
     snap.can_home = snap.can_close = control_fd() >= 0 && !direct_cc_is_home && !direct_cc_is_locked;
     snap.can_cc = !direct_cc_is_locked && cc_paint != NULL;
     snap.cc_open = direct_cc_open;
-    if (tbar->valid && tbar->bar_w == c.w && tbar->bar_h == c.bar_h && !memcmp(&tbar->snap, &snap, sizeof snap))
+    if (tbar->valid && tbar->bar_w == c->width && tbar->bar_h == c->bar_h && !memcmp(&tbar->snap, &snap, sizeof snap))
         return 0;
     tbar->snap = snap;
-    panel_snapshot_draw(&snap, c.pixels, (int)c.w, (int)c.bar_h, (int)c.w, 0, &tbar->layout);
-    tbar->bar_w = c.w;
-    tbar->bar_h = c.bar_h;
+    panel_snapshot_draw(&snap, c->pixels, (int)c->width, (int)c->bar_h, (int)c->width, 0, &tbar->layout);
+    tbar->bar_w = c->width;
+    tbar->bar_h = c->bar_h;
     tbar->valid = 1;
-    direct_cc_expand_rect(c.dirty, 0, 0, (int)c.w, (int)c.bar_h, c.w, c.h);
+    direct_cc_expand_rect(&c->dirty, 0, 0, (int)c->width, (int)c->bar_h, c->width, c->height);
     return 1;
 }
 
@@ -3441,41 +3221,6 @@ static void direct_bar_refresh(int flush_now)
     for (int i = 0; i < (extended && noutputs > 0 ? (int)noutputs : 1); i++) drawn |= bar_show(i, NULL, NULL);
     if (flush_now && (drawn || direct_cc_dirty) && card >= 0 && noutputs && !lent && !window_mode && !tty_on())
         screen_flush();
-}
-
-static struct cc_rect direct_cc_begin_frame(struct canvas_view c)
-{
-    struct cc_rect empty = { 0 }, old = cc_previous;
-    if (!direct_cc_open || !cc_paint || !cc_layout_size || !c.pixels || !c.w || !c.h) return empty;
-    struct cc_rect r = direct_cc_geometry(c);
-    if (r.w <= 0 || r.h <= 0) return empty;
-    cc_rect = r;
-    struct drm_clip_rect *d = c.dirty;
-    int rect_changed = old.x != r.x || old.y != r.y || old.w != r.w || old.h != r.h;
-    int damaged = d->x1 != d->x2;
-    int overlaps = damaged && d->x1 < r.x + r.w && d->x2 > r.x && d->y1 < r.y + r.h && d->y2 > r.y;
-    int full_flip = damaged && !extended && noutputs == 1 && outputs[0].back_map && !outputs[0].soft_cursor && ndesk < 2;
-    if (!direct_cc_dirty && !rect_changed && !overlaps && !full_flip && old.w > 0 && old.h > 0) return empty;
-
-    size_t need = (size_t)r.w * r.h;
-    if (need > direct_cc_under_cap) {
-        uint32_t *buf = realloc(direct_cc_under, need * sizeof *buf);
-        if (!buf) return empty;
-        direct_cc_under = buf;
-        direct_cc_under_cap = need;
-    }
-    uint32_t *base = c.pixels + (size_t)r.y * c.w + r.x;
-    size_t bytes = r.w * sizeof *base;
-    copy_rows(direct_cc_under, bytes, base, c.w * sizeof *base, bytes, r.h);
-    cc_paint(&direct_cc, c.pixels, (int)c.w, (int)c.h, (int)c.w, r.x, r.y, r.w, r.h, (uint32_t)scale120(c.scale));
-    /* Match the shadow's 0x00RRGGBB representation. */
-    for (int y = 0; y < r.h; y++)
-        for (int x = 0; x < r.w; x++) base[(size_t)y * c.w + x] &= 0xFFFFFFu;
-    direct_cc_expand_rect(d, r.x, r.y, r.x + r.w, r.y + r.h, c.w, c.h);
-    direct_cc_expand_rect(d, old.x, old.y, old.x + old.w, old.y + old.h, c.w, c.h);
-    cc_previous = r;
-    direct_cc_dirty = 0;
-    return r;
 }
 
 static void direct_cc_close(int flush)
@@ -3492,8 +3237,8 @@ static void direct_cc_close(int flush)
     direct_cc_under_cap = 0;
     if (was_open && flush) {
         direct_bar_refresh(0);
-        struct canvas_view c = direct_canvas(direct_cc_output);
-        if (c.pixels) direct_cc_expand_rect(c.dirty, r.x, r.y, r.x + r.w, r.y + r.h, c.w, c.h);
+        struct output_surface *c = direct_canvas(direct_cc_output);
+        if (c->pixels) direct_cc_expand_rect(&c->dirty, r.x, r.y, r.x + r.w, r.y + r.h, c->width, c->height);
         if (card >= 0 && noutputs && !lent && !window_mode && !tty_on()) screen_flush();
     }
     direct_cc_output = 0;
@@ -3514,11 +3259,11 @@ static void direct_cc_open_at(int out_idx)
     if (card >= 0 && noutputs && !lent) {
         screen_flush();
     } else {
-        struct canvas_view c = direct_canvas(direct_cc_output);
-        if (c.w && c.h) {
+        struct output_surface *c = direct_canvas(direct_cc_output);
+        if (c->width && c->height) {
             struct cc_rect r = cc_rect = direct_cc_geometry(c);
             if (r.w > 0 && r.h > 0)
-                cc_paint(&direct_cc, NULL, (int)c.w, (int)c.h, (int)c.w, r.x, r.y, r.w, r.h, (uint32_t)scale120(c.scale));
+                cc_paint(&direct_cc, NULL, (int)c->width, (int)c->height, (int)c->width, r.x, r.y, r.w, r.h, (uint32_t)scale120(c->scale));
         }
     }
 }
@@ -3580,8 +3325,8 @@ int screen_bar_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
     direct_poll_tablet_idx = -1;
     direct_bar_shown = 0;
     for (int i = 0; !window_mode && !tty_on() && card >= 0 && !lent && i < (extended ? (int)noutputs : !!noutputs); i++) {
-        struct canvas_view c = direct_canvas(i);
-        direct_bar_shown |= c.bar->valid && c.pixels && c.h >= c.bar_h;
+        struct output_surface *c = direct_canvas(i);
+        direct_bar_shown |= c->bar.valid && c->pixels && c->height >= c->bar_h;
     }
     direct_bar_audio(direct_bar_shown);
     if (!direct_bar_shown) return 0;
@@ -3659,7 +3404,7 @@ int screen_cc_key(int key)
         return 1;
     }
     if (key == K_ACT_CC) {
-        if (active_bar.valid) direct_cc_open_at(0);
+        if (drawing_surface->bar.valid) direct_cc_open_at(0);
         return 1;
     }
     if (key == K_ACT_OSK) {
@@ -3744,9 +3489,9 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
             if (o->surface) output_local(o, x, y, o->surface->width, o->surface->height, &lx, &ly);
         }
     }
-    struct canvas_view c = direct_canvas(click_out);
-    struct bar_cache *tbar = c.bar;
-    if (is_click && ly >= 0 && ly < (int)c.bar_h && tbar->valid) {
+    struct output_surface *c = direct_canvas(click_out);
+    struct bar_cache *tbar = &c->bar;
+    if (is_click && ly >= 0 && ly < (int)c->bar_h && tbar->valid) {
         const struct panel_layout *pl = &tbar->layout;
         for (int i = 0; i < pl->nhits; i++) {
             if (lx < pl->hits[i].x0 || lx >= pl->hits[i].x1) continue;
@@ -3800,7 +3545,7 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
     if (extended && noutputs > 0 && ev == SCREEN_OSK_DOWN && click_out != target) return 0;
     int kh = direct_osk_strip(c, 1);
     if (!kh) return 0;
-    int y0 = (int)c.h - kh;
+    int y0 = (int)c->height - kh;
     direct_osk_last_h = kh;
     int changed = 0;
     if (ev == SCREEN_OSK_CANCEL) {
@@ -3854,12 +3599,6 @@ int screen_osk_tick_ms(void)
 static int cursor_shape = CURSOR_ARROW, cursor_on, cursor_x, cursor_y;
 static uint32_t cursor_image[CURSOR_MAX * CURSOR_MAX]; /* premultiplied ARGB */
 static int cursor_w, cursor_h, hot_x, hot_y, cursor_loaded = -1;
-static uint32_t cursor_handle;
-static uint32_t *cursor_map;
-static struct dumb_buffer cursor_bo[4]; /* per-transform cursor BOs (0..3) when outputs differ */
-static uint32_t cursor_bo_side[4];
-static int cursor_put_on; /* on the outputs of card: to take off again */
-static int cursor_output = -1; /* extended mode: output currently holding the cursor */
 
 static const char *const arrow[] = {
     "X          ", "XX         ", "X.X        ", "X..X       ", "X...X      ", "X....X     ",
@@ -3952,73 +3691,60 @@ static int cursor_find(const char *theme, const char *name, char *path, size_t s
     return 0;
 }
 
-/* An Xcursor file's image of the nominal size nearest want. */
-static int xcursor(const char *name, int want)
-{
-    char path[256], visited[CURSOR_THEME_DEPTH * 4][64];
-    int nvisited = 0;
-    const char *theme = getenv("XCURSOR_THEME");
-    if (!cursor_find(theme && theme[0] ? theme : "default", name, path, sizeof path, visited, &nvisited, 0)) return 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    off_t size = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
-    uint8_t *buf = size >= 16 && size <= (4 << 20) ? malloc((size_t)size) : NULL;
-    int ok = buf && pread(fd, buf, (size_t)size, 0) == size;
-    if (fd >= 0) close(fd);
-    uint32_t h[4], best = 0, best_size = 0;
-    if (ok) memcpy(h, buf, sizeof h);
-    if (!ok || h[0] != 0x72756358u || h[3] > 4096 || h[1] + (uint64_t)h[3] * 12 > (uint64_t)size) {
-        free(buf);
-        return 0;
-    }
-    for (uint32_t i = 0; i < h[3]; i++) {
-        uint32_t toc[3];
-        memcpy(toc, buf + h[1] + i * 12, sizeof toc);
-        if (toc[0] != 0xFFFD0002u) continue; /* an image */
-        if (!best || abs((int)toc[1] - want) < abs((int)best_size - want)) {
-            best = toc[2];
-            best_size = toc[1];
-        }
-    }
-    uint32_t c[9];
-    if (!best || best + sizeof c > (uint64_t)size) { free(buf); return 0; }
-    memcpy(c, buf + best, sizeof c); /* header, type, size, version, w, h, xhot, yhot, delay */
-    if (c[4] == 0 || c[5] == 0 || c[4] > CURSOR_MAX || c[5] > CURSOR_MAX || c[6] >= c[4] || c[7] >= c[5] ||
-        best + c[0] + (uint64_t)c[4] * c[5] * 4 > (uint64_t)size) {
-        free(buf);
-        return 0;
-    }
-    cursor_w = (int)c[4]; cursor_h = (int)c[5]; hot_x = (int)c[6]; hot_y = (int)c[7];
-    memcpy(cursor_image, buf + best + c[0], (size_t)cursor_w * cursor_h * 4);
-    free(buf);
-    return 1;
-}
-
 static void load_cursor_at(double s)
 {
     if (s <= 0) s = 1.0;
     int key = cursor_shape * 1000 + (int)(s * 100);
     if (key == cursor_loaded) return;
     cursor_loaded = key;
-    const char *env = getenv("XCURSOR_SIZE");
+    const char *env = getenv("XCURSOR_SIZE"), *theme = getenv("XCURSOR_THEME");
     int base = env ? atoi(env) : 0;
     int want = (int)((base > 0 && base <= 128 ? base : 24) * s + 0.5), text = cursor_shape == CURSOR_TEXT;
-    if (!xcursor(text ? "xterm" : "left_ptr", want) && !xcursor(text ? "text" : "default", want)) {
-        const char *const *rows_of = text ? beam : arrow;
-        int n = text ? (int)(sizeof beam / sizeof beam[0]) : (int)(sizeof arrow / sizeof arrow[0]);
-        int w = (int)strlen(rows_of[0]), k = (int)(s * 1.4 + 0.5);
-        if (k < 1) k = 1;
-        if (w * k > CURSOR_MAX || n * k > CURSOR_MAX) k = CURSOR_MAX / (n > w ? n : w);
-        cursor_w = w * k;
-        cursor_h = n * k;
-        hot_x = text ? cursor_w / 2 : 0;
-        hot_y = text ? cursor_h / 2 : 0;
-        for (int y = 0; y < cursor_h; y++) {
-            for (int x = 0; x < cursor_w; x++) {
-                char c = rows_of[y / k][x / k];
-                cursor_image[y * cursor_w + x] = c == 'X' ? 0xFF000000u : c == '.' ? 0xFFFFFFFFu : 0;
+    const char *names[2] = { text ? "xterm" : "left_ptr", text ? "text" : "default" };
+    for (int ni = 0; ni < 2; ni++) {
+        char path[256], visited[CURSOR_THEME_DEPTH * 4][64];
+        int nvisited = 0;
+        if (!cursor_find(theme && theme[0] ? theme : "default", names[ni], path, sizeof path, visited, &nvisited, 0)) continue;
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        off_t size = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
+        uint8_t *buf = size >= 16 && size <= (4 << 20) ? malloc((size_t)size) : NULL;
+        int ok = buf && pread(fd, buf, (size_t)size, 0) == size;
+        if (fd >= 0) close(fd);
+        uint32_t h[4], best = 0, best_size = 0, c[9];
+        if (ok) memcpy(h, buf, sizeof h);
+        if (ok && h[0] == 0x72756358u && h[3] <= 4096 && h[1] + (uint64_t)h[3] * 12 <= (uint64_t)size) {
+            for (uint32_t i = 0; i < h[3]; i++) {
+                uint32_t toc[3];
+                memcpy(toc, buf + h[1] + i * 12, sizeof toc);
+                if (toc[0] == 0xFFFD0002u && (!best || abs((int)toc[1] - want) < abs((int)best_size - want))) {
+                    best = toc[2]; best_size = toc[1];
+                }
             }
         }
+        if (best && best + sizeof c <= (uint64_t)size) {
+            memcpy(c, buf + best, sizeof c);
+            if (c[4] && c[5] && c[4] <= CURSOR_MAX && c[5] <= CURSOR_MAX && c[6] < c[4] && c[7] < c[5] &&
+                best + c[0] + (uint64_t)c[4] * c[5] * 4 <= (uint64_t)size) {
+                cursor_w = (int)c[4]; cursor_h = (int)c[5]; hot_x = (int)c[6]; hot_y = (int)c[7];
+                memcpy(cursor_image, buf + best + c[0], (size_t)cursor_w * cursor_h * 4);
+                free(buf);
+                return;
+            }
+        }
+        free(buf);
     }
+    const char *const *rows_of = text ? beam : arrow;
+    int n = text ? (int)(sizeof beam / sizeof beam[0]) : (int)(sizeof arrow / sizeof arrow[0]);
+    int w = (int)strlen(rows_of[0]), k = (int)(s * 1.4 + 0.5);
+    if (k < 1) k = 1;
+    if (w * k > CURSOR_MAX || n * k > CURSOR_MAX) k = CURSOR_MAX / (n > w ? n : w);
+    cursor_w = w * k; cursor_h = n * k;
+    hot_x = text ? cursor_w / 2 : 0; hot_y = text ? cursor_h / 2 : 0;
+    for (int y = 0; y < cursor_h; y++)
+        for (int x = 0; x < cursor_w; x++) {
+            char ch = rows_of[y / k][x / k];
+            cursor_image[y * cursor_w + x] = ch == 'X' ? 0xFF000000u : ch == '.' ? 0xFFFFFFFFu : 0;
+        }
 }
 
 /* Turned cursor image dimensions and hotspot in native buffer coordinates. */
@@ -4039,10 +3765,11 @@ static void cursor_place(const struct output *o, int *x, int *y)
     int tx = cursor_x, ty = cursor_y;
     if (extended) {
         output_local(o, tx, ty, pw, ph, &tx, &ty);
-    } else if (pw != width || ph != height) {
-        struct drm_clip_rect fit = fit_rect(width, height, pw, ph);
-        tx = fit.x1 + (int)((int64_t)cursor_x * (fit.x2 - fit.x1) / (int64_t)width);
-        ty = fit.y1 + (int)((int64_t)cursor_y * (fit.y2 - fit.y1) / (int64_t)height);
+    } else if (drawing_surface->width && drawing_surface->height &&
+               (pw != drawing_surface->width || ph != drawing_surface->height)) {
+        struct drm_clip_rect fit = fit_rect(drawing_surface->width, drawing_surface->height, pw, ph);
+        tx = project_axis(tx, 0, (int)drawing_surface->width, fit.x1, fit.x2 - fit.x1);
+        ty = project_axis(ty, 0, (int)drawing_surface->height, fit.y1, fit.y2 - fit.y1);
     }
     *x = tx;
     *y = ty;
@@ -4058,9 +3785,9 @@ static void soft_cursor_flush(struct output *o, int draw)
     uint32_t dw = o->mode.hdisplay, dh = o->mode.vdisplay;
     uint32_t pw, ph;
     output_canvas_size(o, &pw, &ph);
-    struct canvas_view c = extended && o->surface ? saved_canvas(o->surface) : direct_canvas(-1);
-    const uint32_t *src = c.pixels;
-    uint32_t sw = c.w, sh = c.h;
+    struct output_surface *c = direct_canvas((int)(o - outputs));
+    const uint32_t *src = c->pixels;
+    uint32_t sw = c->width, sh = c->height;
     struct drm_clip_rect fit = sw && sh ? fit_rect(sw, sh, pw, ph) : (struct drm_clip_rect){0};
     struct drm_clip_rect strips[4];
     uint32_t hborder = ndesk >= 2 && !lent && (int)(o - outputs) == hover_output ? hover_strips(o, strips) : 0;
@@ -4129,17 +3856,6 @@ static void soft_cursor_flush(struct output *o, int draw)
     }
     *r = (struct drm_clip_rect){ x1, y1, x2, y2 };
     dirty_fb(o->fb_id, r, 1);
-}
-
-static void cursor_drop(int fd)
-{
-    for (uint32_t i = 0; i < noutputs; i++) outputs[i].cursor_at = (struct drm_clip_rect){ 0 };
-    for (int t = 0; t < 4; t++) {
-        dumb_destroy(fd, &cursor_bo[t]);
-        cursor_bo_side[t] = 0;
-    }
-    cursor_handle = 0; cursor_map = NULL;
-    cursor_put_on = 0; cursor_output = -1;
 }
 
 /* The cursor as it should be on every output of fd: its image, or none. */

@@ -169,8 +169,7 @@ double uptime(void) { return 100; }
 
 static void drop_pending(void)
 {
-    free(pending_monitors);
-    pending_monitors = NULL;
+    memset(&layout, 0, sizeof layout);
 }
 
 int main(void)
@@ -192,23 +191,30 @@ int main(void)
     mode_size(&low,NULL,1280,720);assert(inventory.changed);
     inventory.changed=0;mode_refresh(&low,NULL,25000);assert(inventory.changed);
     puts("PASS a late enabled head, transform change, and new mode capabilities mark layout selection dirty");
-    for (int applying=0; applying<2; applying++) {
-        struct monitor_transaction *t=calloc(1,sizeof *t); assert(t); t->applying=applying;
-        pending_monitors=t;apply_at=0;reload_wanted=0;
-        config_failed(t,(void *)1);
-        assert(!pending_monitors && apply_at==0 && h.current==&low);
+    for (int phase = LAYOUT_TEST; phase <= LAYOUT_APPLY; phase++) {
+        memset(&layout, 0, sizeof layout);
+        layout.phase = phase;
+        config_failed(NULL, (void *)1);
+        assert(layout.phase == LAYOUT_IDLE && layout.scheduled == 0 && h.current == &low);
     }
     puts("PASS failed test or commit leaves active mode unchanged with no identical retry loop");
-    struct monitor_transaction *t=calloc(1,sizeof *t);pending_monitors=t;
-    inventory.serial=9;t->serial=8;inventory.changed=0;reload_wanted=0;apply_at=0;
-    config_succeeded(t,(void *)1);assert(!pending_monitors&&reload_wanted&&apply_at>0);
-    t=calloc(1,sizeof *t);pending_monitors=t;reload_wanted=0;apply_at=0;
-    config_cancelled(t,(void *)1);assert(!pending_monitors&&reload_wanted&&apply_at>0);
-    t=calloc(1,sizeof *t);pending_monitors=t;t->serial=inventory.serial;
-    t->heads[0]=(struct wl_head *)1;t->modes[0]=(struct wl_head_mode *)1;t->n=1;
-    inventory.changed=1;reload_wanted=0;apply_at=0;
-    config_succeeded(t,(void *)1);assert(!pending_monitors&&reload_wanted&&apply_at>0);
-    assert(destroyed==5);
+    memset(&layout, 0, sizeof layout);
+    layout.phase = LAYOUT_TEST;
+    inventory.serial = 9; layout.serial = 8; inventory.changed = 0;
+    config_succeeded(NULL, (void *)1);
+    assert(layout.phase == LAYOUT_IDLE && layout.reload && layout.scheduled > 0);
+    memset(&layout, 0, sizeof layout);
+    layout.phase = LAYOUT_TEST;
+    config_cancelled(NULL, (void *)1);
+    assert(layout.phase == LAYOUT_IDLE && layout.reload && layout.scheduled > 0);
+    memset(&layout, 0, sizeof layout);
+    layout.phase = LAYOUT_TEST;
+    layout.serial = inventory.serial;
+    layout.heads[0] = (struct wl_head *)1; layout.modes[0] = (struct wl_head_mode *)1; layout.n = 1;
+    inventory.changed = 1;
+    config_succeeded(NULL, (void *)1);
+    assert(layout.phase == LAYOUT_IDLE && layout.reload && layout.scheduled > 0);
+    assert(destroyed == 5);
     puts("PASS stale tested topology and compositor cancellation discard pending state and reselect on an event deadline");
 
     /* Unconfigured screens: untouched when every enabled head matches its
@@ -232,7 +238,7 @@ int main(void)
 
     mock_reset();
     assert(apply_monitors() == 0);
-    assert(mock_transactions == 0 && !pending_monitors);
+    assert(mock_transactions == 0 && layout.phase == LAYOUT_IDLE);
     puts("PASS unconfigured outputs stay untouched when desired transform equals current transform");
 
     /* Sideways panel (e.g. handheld DSI-1 800x1280 with panel orientation 90)
@@ -241,7 +247,7 @@ int main(void)
     mock_transforms[0] = 1;
     mock_reset();
     assert(apply_monitors() == 0);
-    assert(mock_transactions == 1 && pending_monitors && mock_sent_n == 2 && mock_disabled_n == 0);
+    assert(mock_transactions == 1 && layout.phase == LAYOUT_TEST && mock_sent_n == 2 && mock_disabled_n == 0);
     assert(mock_sent[0].head == &h1 && mock_sent[0].mode == m1.mode &&
            mock_sent[0].transform == 1 && mock_sent[0].x == 0 && mock_sent[0].y == 0 && mock_sent[0].scale == 1.0);
     assert(mock_sent[1].head == &h2 && mock_sent[1].mode == m2.mode &&
@@ -254,7 +260,7 @@ int main(void)
     h1.transform = 1; h2.x = 1280;
     mock_reset();
     assert(apply_monitors() == 0);
-    assert(mock_transactions == 0 && !pending_monitors);
+    assert(mock_transactions == 0 && layout.phase == LAYOUT_IDLE);
 
     /* Configured monitors: transform=270 (3) swaps logical size at fractional
      * scale (1280x720 at scale 1.25 -> 576x1024) and triggers a transaction
@@ -268,32 +274,32 @@ int main(void)
     mock_transforms[0] = 3; mock_transforms[1] = 0;
     mock_reset();
     assert(apply_monitors() == 0);
-    assert(mock_transactions == 1 && pending_monitors && mock_sent_n == 2);
+    assert(mock_transactions == 1 && layout.phase == LAYOUT_TEST && mock_sent_n == 2);
     assert(mock_sent[0].transform == 3 && mock_sent[0].x == 0 && mock_sent[0].y == 0);
     assert(mock_sent[1].transform == 0 && mock_sent[1].x == 576 && mock_sent[1].y == 0);
     /* Applying a transaction with a transform change signals gestures once (after apply succeeds, not test). */
-    assert(pending_monitors->transform_changed == 1 && !pending_monitors->applying);
-    config_succeeded(pending_monitors, (void *)1); /* test succeeded -> now applying */
-    assert(pending_monitors && pending_monitors->applying && mock_gesture_signals == 0);
-    config_succeeded(pending_monitors, (void *)1); /* apply succeeded -> signals gestures */
-    assert(!pending_monitors && mock_gesture_signals == 1);
+    assert(layout.transform_changed == 1 && layout.phase == LAYOUT_TEST);
+    config_succeeded(NULL, (void *)1); /* test succeeded -> now applying */
+    assert(layout.phase == LAYOUT_APPLY && mock_gesture_signals == 0);
+    config_succeeded(NULL, (void *)1); /* apply succeeded -> signals gestures */
+    assert(layout.phase == LAYOUT_IDLE && mock_gesture_signals == 1);
     puts("PASS configured transform=270 triggers transaction, uses swapped logical size, and signals gestures on apply");
 
     /* Applying a transaction without a transform change (only position changed) does not signal gestures. */
     h1.transform = 3;
     h2.x = 700;
     mock_reset();
-    assert(apply_monitors() == 0 && pending_monitors && pending_monitors->transform_changed == 0);
-    config_succeeded(pending_monitors, (void *)1);
-    config_succeeded(pending_monitors, (void *)1);
-    assert(!pending_monitors && mock_gesture_signals == 0);
+    assert(apply_monitors() == 0 && layout.phase == LAYOUT_TEST && layout.transform_changed == 0);
+    config_succeeded(NULL, (void *)1);
+    config_succeeded(NULL, (void *)1);
+    assert(layout.phase == LAYOUT_IDLE && mock_gesture_signals == 0);
     puts("PASS non-transform layout apply does not signal gestures");
 
-    /* monitor-runtime watch event schedules an immediate apply (apply_at == uptime()). */
-    apply_at = 0;
+    /* monitor-runtime watch event schedules an immediate apply (layout.scheduled == uptime()). */
+    layout.scheduled = 0;
     struct { struct inotify_event ev; char name[32]; } rtev = { .ev = { .mask = IN_MOVED_TO, .len = 16 }, .name = "monitor-runtime" };
     config_watch_event(&rtev.ev, NULL);
-    assert(apply_at == 100);
+    assert(layout.scheduled == 100);
     puts("PASS monitor-runtime inotify event triggers prompt monitor re-apply");
     return 0;
 }

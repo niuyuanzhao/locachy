@@ -149,7 +149,6 @@ struct osk {
 typedef void (*osk_emit_fn)(const struct osk_event *ev, void *arg);
 
 enum osk_policy osk_policy_parse(const char *s);
-const char *osk_policy_name(enum osk_policy p);
 
 #define OSK_ROW_HEIGHT_MIN  28
 #define OSK_ROW_HEIGHT_MAX  88

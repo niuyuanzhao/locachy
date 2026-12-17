@@ -322,8 +322,11 @@ static void push(int key, int mods, const char *name)
 {
     queue[qtail++ % 256] = (struct event){ key, mods, name, { 0 } };
 }
+static int (*poll_test_key)(void);
+
 static int pop(int may_wait)
 {
+    if (poll_test_key) { int key = poll_test_key(); if (key) return key; }
     if (qhead == qtail) {
         if (may_wait) {
             printf("FAIL a question waited for a key the script does not have\n");
@@ -577,7 +580,7 @@ static void row_text(int row, char *out, size_t size)
     size_t o = 0;
     for (int c = 0; c < COLS && o + 5 < size; c++) {
         if (grid[row][c].cp) {
-            o += (size_t)text_put(out + o, grid[row][c].cp);
+            o += (size_t)base_utf8_encode(grid[row][c].cp, out + o);
         }
     }
     out[o] = '\0';
@@ -647,21 +650,17 @@ static void reset(void)
     active = 0;
     edit_layout_free(&view_layout);
     CHECK(edit_layout_init(&view_layout) == 0);
-    split_drag = NULL;
-    sidebar_drag = 0;
     sidebar_width = SIDE_DEFAULT;
     spaces[0] = (struct space){ .cur = -1 };
     bar_kind = BAR_NONE;
     bar.focus = FOCUS_VIEW;
-    field_set(&bar.find, "");
+    ui_edit_reset(&bar.find, "");
     sidebar = tree_focus = 0; /* the layout these suites check: no tool view shown */
     side_view = SIDE_PROJECTS;
     docs_top = 0;
-    scroll_drag.on = 0;
-    icon_press.on = 0;
     preview_hide();
     if (switcher_open()) switcher_close(0);
-    drag.mode = DRAG_NONE;
+    capture = CAP_NONE;
     qhead = qtail = 0;
     pick_result[0] = '\0';
     mods_now = 0;
@@ -708,8 +707,7 @@ static void test_cursor(void)
         CHECK(t->cursor == want[i]);
     }
     draw();
-    int y0, h;
-    text_rows(0, &y0, &h);
+    int y0 = view_geometry(0, tab_of(0)).y;
     /* The gutter is 4 columns; a 1, a wide character 2, b 1, its accent 1, c 1. */
     CHECK(grid[y0][4].cp == 'a' && grid[y0][5].cp == 0x4E2D && grid[y0][6].cp == 0 && grid[y0][7].cp == 'b');
     CHECK(grid[y0][8].cp == 0x301 && grid[y0][9].cp == 'c');
@@ -728,7 +726,7 @@ static void test_cursor(void)
     key('\b', 0); /* Backspace takes a code point: the accent only */
     CHECK(text_is(d, "abc\n"));
     key(K_LEFT, 0);
-    type_text(active, t, "e\xcc\x81", 3); /* as Rime would commit it */
+    mc_apply(t, &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "e\xcc\x81", .len = 3 }); /* as Rime would commit it */
     CHECK(text_is(d, "ae\xcc\x81" "bc\n"));
     key(K_LEFT, 0);
     key(K_DEL, 0); /* Delete takes the cluster */
@@ -833,8 +831,7 @@ static void test_brackets_comments(void)
     t->cursor = t->anchor = 10; /* after [1: the one before the cursor */
     CHECK(bracket_pair(t, &a, &b) && a == 10 && b == 8);
     draw();
-    int y0, h;
-    text_rows(0, &y0, &h);
+    int y0 = view_geometry(0, tab_of(0)).y;
     CHECK(grid[y0][4 + 8].bg == C_BRACKET && grid[y0][4 + 10].bg == C_BRACKET);
     puts("PASS brackets: after the cursor then before it, the same colour only, Ctrl+6 and Ctrl+Shift+6, drawn");
     /* The colours on the screen: f( black on the bracket, "(" a string. */
@@ -871,8 +868,8 @@ static void test_light_theme(void)
     parse_syntax(d);
     t->scrollbar = t->minimap = 1;
     draw();
-    int y, h, x = gutter(t);
-    text_rows(0, &y, &h);
+    int y, x = gutter(t);
+    y = view_geometry(0, tab_of(0)).y;
     CHECK(grid[y][x].fg == 0x2980B9 && grid[y][x].bg == 0x2A2E32);
     CHECK(minimap_cache[0].cells && minimap_cache[0].cells[0] == 0x232629);
 
@@ -898,10 +895,10 @@ static void test_search_ui(void)
     struct tab *t = open_text("s.txt", "foo bar foo\nFoo baz\nlast line here\n");
     struct doc *d = t->doc;
     key('f', KEYS_CTRL);
-    CHECK(bar_kind == BAR_FIND && strcmp(bar.find.s, "foo") == 0 &&
-          bar.find.edit.anchor == 0 && bar.find.edit.caret == strlen(bar.find.s));
+    CHECK(bar_kind == BAR_FIND && strcmp(bar.find.text, "foo") == 0 &&
+          bar.find.anchor == 0 && bar.find.caret == strlen(bar.find.text));
     keys("baz");
-    CHECK(strcmp(bar.find.s, "baz") == 0 && t->anchor == 16 && t->cursor == 19 && bar.match == MATCH_FOUND);
+    CHECK(strcmp(bar.find.text, "baz") == 0 && t->anchor == 16 && t->cursor == 19 && bar.match == MATCH_FOUND);
     key('\n', 0);
     CHECK(t->anchor == 16 && bar.match == MATCH_WRAPPED_BOTTOM);
     draw();
@@ -978,7 +975,7 @@ static void test_search_ui(void)
 
     key(27, 0);
     key('g', KEYS_CTRL);
-    CHECK(bar_kind == BAR_GOTO && strcmp(bar.line.s, "1") == 0);
+    CHECK(bar_kind == BAR_GOTO && strcmp(bar.line.text, "1") == 0);
     keys("-1");
     key('\n', 0);
     CHECK(bar_kind == BAR_NONE && t->cursor == line_start(d, 3));
@@ -996,7 +993,9 @@ static void test_search_ui(void)
     t = open_text("empty-matches.txt", "文x");
     d = t->doc;
     key('r', KEYS_CTRL);
-    set_mode(SEARCH_REGEX);
+    for (int i = 0; i < 3 && bar.mode != SEARCH_REGEX; i++) key('m', KEYS_ALT);
+    CHECK(bar.mode == SEARCH_REGEX);
+    key('d', KEYS_ALT);
     keys("(?=.)|$");
     key('l', KEYS_ALT);
     key('a', KEYS_CTRL);
@@ -1027,8 +1026,7 @@ static void test_view(void)
     n = layout(t, text_width(0, t), 1, row_buf, MAX_ROWS, &shift);
     CHECK(n == 2 && shift == 4 && byte_at(t->doc, row_buf[1]) == 'w' && byte_at(t->doc, row_buf[1] - 1) == ' ');
     draw();
-    int y0, h;
-    text_rows(0, &y0, &h);
+    int y0 = view_geometry(0, tab_of(0)).y;
     CHECK(grid[y0 + 1][4].cp == 0x4E2D && grid[y0 + 3][4 + 4].cp == 'w'); /* indented as the line is */
     CHECK(grid[y0 + 1][0].cp == ' ' && grid[y0 + 2][2].cp == '2'); /* numbers only on a line's first row */
     t->cursor = t->anchor = 3 + 64 * 3;
@@ -1166,11 +1164,10 @@ static void test_split(void)
     keys("Y");
     CHECK(tab_of(0)->cursor == 1 && tab_of(1)->cursor == 10); /* the other view's cursor moves with the text */
     draw();
-    int x1, w1, x0, w0;
-    space_cols(0, &x0, &w0);
-    space_cols(1, &x1, &w1);
-    int y, h;
-    text_rows(0, &y, &h);
+    int x1, x0, w0;
+    x0 = space_rect(0).x; w0 = space_rect(0).w;
+    x1 = space_rect(1).x;
+    int y = view_geometry(0, tab_of(0)).y;
     CHECK(x0 == 0 && x1 == w0 + 1 && grid[y][x0 + 4].cp == 'Y' && grid[y][x1 + 4].cp == 'Y');
     int asked = picks;
     key('o', KEYS_CTRL);
@@ -1329,8 +1326,7 @@ static void test_ime_mouse(void)
     reset();
     t = open_text("mouse.txt", "hello world foo\nline two\n");
     draw();
-    int y0, h;
-    text_rows(0, &y0, &h);
+    int y0 = view_geometry(0, tab_of(0)).y;
     click(4 + 7, y0, BTN_LEFT, 1, 2); /* in "world" */
     CHECK(t->anchor == 6 && t->cursor == 11 && strcmp(clip[1], "world") == 0);
     ptr_now = (struct pointer_event){ .x = (4 + 13) * 10 + 2, .col = 4 + 13, .row = y0,
@@ -1444,8 +1440,7 @@ static void test_correctness(const char *which)
         editor_dispatch(EA_WRAP, active, 0); /* View > Dynamic Word Wrap: F10 alone is no key */
         key(K_EOL, 0);
         draw();
-        int y, h;
-        text_rows(active, &y, &h);
+        int y = view_geometry(active, tab_of(active)).y;
         CHECK(!t->wrap && t->left > 0);
         CHECK(grid[y][gutter(t)].cp == 'a');
         CHECK(grid[y][gutter(t) + 10].cp == 'a');
@@ -1661,7 +1656,7 @@ static void test_correctness(const char *which)
         key('d', KEYS_ALT); /* the Find field again */
         key('a', KEYS_CTRL);
         keys("^");
-        CHECK(strcmp(bar.find.s, "^") == 0);
+        CHECK(strcmp(bar.find.text, "^") == 0);
         key('\n', 0);
         CHECK(bar.match == MATCH_MISMATCH && t->cursor == 0 && t->anchor == 0);
         key('f', KEYS_ALT);

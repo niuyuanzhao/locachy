@@ -66,11 +66,7 @@ static struct service *find(const char *command)
 /* What the main loop does with services that are not running. */
 static void start_waiting(void)
 {
-    for (size_t i = 0; i < nservices; i++) {
-        if (service_due(&services[i], base_monotonic_ms())) {
-            service_start(&services[i]);
-        }
-    }
+    reconcile_services(NULL, 0, 0, base_monotonic_ms(), 1);
 }
 
 static int alive(pid_t pid)
@@ -245,7 +241,7 @@ static int sleep_hooks_run(const char *dir)
     char cmd[1400];
     snprintf(hook_dir, sizeof hook_dir, "%s/no-such-hooks", dir);
     double t0 = base_monotonic_ms();
-    sleep_hooks("pre", "suspend", "suspend"); /* none there: at once */
+    run_hooks(SLEEP_HOOK_DIR, "sleep", SLEEP_HOOK_MS, 0, "pre", "suspend", "suspend"); /* none there: at once */
     int ok = base_monotonic_ms() - t0 < 100;
     snprintf(hook_dir, sizeof hook_dir, "%s/system-sleep", dir);
     assert(mkdir(hook_dir, 0700) == 0);
@@ -259,7 +255,7 @@ static int sleep_hooks_run(const char *dir)
     snprintf(cmd, sizeof cmd, "touch %s/record-plain", dir);
     hook("40-plain", cmd, 0644);
     t0 = base_monotonic_ms();
-    sleep_hooks("pre", "suspend-then-hibernate", "suspend");
+    run_hooks(SLEEP_HOOK_DIR, "sleep", SLEEP_HOOK_MS, 0, "pre", "suspend-then-hibernate", "suspend");
     double took = base_monotonic_ms() - t0;
     char pre[256] = "";
     const char *record = text_of(dir, "record-10"), *child;
@@ -274,7 +270,7 @@ static int sleep_hooks_run(const char *dir)
     ok = ok && record && strcmp(record, "pre suspend-then-hibernate suspend\n") == 0 && took >= 380 && took < 2000 &&
          hung > 0 && kill(hung, 0) != 0 && !text_of(dir, "record-hidden") && !text_of(dir, "record-plain");
     if (!ok) printf("  record \"%s\", %.0f ms, hung child %d\n", record ? record : "(none)", took, (int)hung);
-    sleep_hooks("post", "suspend-then-hibernate", "suspend");
+    run_hooks(SLEEP_HOOK_DIR, "sleep", SLEEP_HOOK_MS, 0, "post", "suspend-then-hibernate", "suspend");
     record = text_of(dir, "record-10");
     return ok && record && strcmp(record, "post suspend-then-hibernate suspend\n") == 0;
 }
@@ -430,9 +426,10 @@ int main(int argc, char **argv)
     for (int i = 0; i < MANY; i++) {
         assert(find(commands[i]) && find(commands[i])->pid == 0);
     }
-    /* Reap and restart a service at the end of the grown list. */
+    /* Reap and restart just the service at the end of the grown list. */
+    for (size_t i = 0; i + 1 < nservices; i++) services[i].restart_at = base_monotonic_ms() + 60000;
     struct service *last = find(commands[MANY - 1]);
-    service_start(last);
+    start_waiting();
     pid_t first_pid = last->pid;
     for (int i = 0; last->pid != 0 && i < 100; i++) {
         usleep(10000);
@@ -479,10 +476,10 @@ int main(int argc, char **argv)
     assert(keep > 0 && alive(keep));
     use_rc(e);
     read_settings();
-    assert(find("sleep 104") && find("sleep 104")->retiring && find("sleep 104")->pid == keep);
+    assert(find("sleep 104") && find("sleep 104")->state == SERVICE_RETIRING && find("sleep 104")->pid == keep);
     use_rc(d);
     read_settings();
-    assert(find("sleep 104") && !find("sleep 104")->retiring && find("sleep 104")->pid == keep);
+    assert(find("sleep 104") && find("sleep 104")->state == SERVICE_RETIRING_WANTED && find("sleep 104")->pid == keep);
     kill(-keep, SIGTERM);
     kill(keep, SIGTERM);
     for (int i = 0; find("sleep 104")->pid != 0 && i < 100; i++) {

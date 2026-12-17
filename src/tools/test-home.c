@@ -324,8 +324,8 @@ int main(int argc, char **argv)
     refresh();
     home_app = (struct ui_app){
         .bar_title = _("home"), .header_rows = 1, .draw_header = draw_header_cb,
-        .draw_body = draw_body_cb, .focus = UI_FOCUS_LIST, .timeout_ms = REFRESH_MS,
-        .on_tick = home_on_tick, .on_event = home_on_event, .on_input = home_on_input, .on_quit = home_on_quit,
+        .draw_body = draw_body_cb, .focus = UI_FOCUS_LIST, .timeout_ms = REFRESH_MS, .raw_pointer = 1,
+        .on_tick = home_on_tick, .on_event = home_on_event, .on_quit = home_on_quit,
     };
     assert(napps == 2 && nentries == 4 && entries[0].builtin == BUILTIN_DESKTOP &&
            strcmp(entries[0].name, DESKTOP_NAME) == 0 && !entries[0].argv[0] &&
@@ -336,33 +336,33 @@ int main(int argc, char **argv)
     running = 1;
     refresh();
     assert(marked_count() == 2);
-    act("start");
+    act(APP_START, 0);
     assert(start_calls == 2 && opens == 0);
-    act("freeze");
+    act(APP_FREEZE, 0);
     assert(freeze_calls == 2 && opens == 0);
-    confirm_stop();
+    act(APP_STOP, 0);
     assert(confirming == CONF_STOP && nstop == 2 && stop_calls == 0);
     confirm_key(K_ACT_HOME); /* process 1's home key: the question waits */
     assert(confirming == CONF_STOP && nstop == 2 && stop_calls == 0);
     confirm_key('n');
     assert(confirming == CONF_NONE && stop_calls == 0);
-    confirm_stop();
+    act(APP_STOP, 0);
     confirm_key('\n');
     assert(stop_calls == 0 && poweroffs == 0);
-    confirm_stop();
+    act(APP_STOP, 0);
+    apps[0].marked = apps[1].marked = 0;
     confirm_key('y');
     assert(stop_calls == 2 && opens == 0 && poweroffs == 0);
-    apps[0].marked = apps[1].marked = 0;
     selected = 1;
-    act("freeze");
+    act(APP_FREEZE, 0);
     assert(freeze_calls == 3);
     assert(request("show", "alpha"));
     assert(show_calls == 1 && opens == 0);
     selected = napps; /* Graphical Session: fixed built-in, nothing to close */
-    confirm_stop();
+    act(APP_STOP, 0);
     assert(confirming == CONF_NONE && kills == 0 && strstr(last, "Graphical Session"));
     selected = napps + 1; /* files: part of home, nothing to close */
-    confirm_stop();
+    act(APP_STOP, 0);
     assert(confirming == CONF_NONE && strstr(last, "part of home"));
     /* Reboot and power off rows: both require Y confirmation, Enter/N cancel. */
     selected = napps + nentries;
@@ -449,13 +449,14 @@ int main(int argc, char **argv)
     draw(0);
     assert(press(button_hit('r'), BTN_LEFT, 1, 0) == 'r');
     assert(press(button_hit('r'), BTN_RIGHT, 1, 0) == 0);
-    confirm_stop();
+    act(APP_STOP, 0);
     assert(confirming == CONF_STOP);
     draw(0);
     mouse = (struct pointer_event){ .col = 10, .row = 4, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
     assert(pointer_key() == 0 && selected == 0);
-    assert(press(button_hit('n'), BTN_LEFT, 1, 0) == 'n');
-    confirm_key('n');
+    hit_cell(button_hit('n'), &col, &row);
+    mouse = (struct pointer_event){ .col = col, .row = row, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
+    assert(ui_app_step(&home_app, K_POINTER, 0) == UI_APP_CONT && confirming == CONF_NONE);
     mouse = (struct pointer_event){ .col = 5, .row = 5 };
     assert(pointer_key() == 0 && stop_calls == 2);
     puts("Host UI pointer: rows, boxes, double clicks, row menus, the wheel and buttons passed.");
@@ -865,7 +866,7 @@ int main(int argc, char **argv)
         assert(selected == bottom_left);
     }
     selected = sys; /* settings, a host program: K asks to close */
-    confirm_stop();
+    act(APP_STOP, 0);
     assert(confirming == CONF_PROGRAM && strcmp(entries[stop_program].name, "settings") == 0);
     confirm_key('n');
     selected = 0;
@@ -956,27 +957,30 @@ int main(int argc, char **argv)
     running = 0;
     refresh();
     selected = 0;
-    assert(prepare_own_tor(1) && confirming == CONF_OWN_TOR);
+    assert(!act(APP_OPEN, 0) && confirming == CONF_OWN_TOR);
     confirm_key('n');
     assert(confirming == CONF_NONE && own_tor_open_calls == 0);
-    assert(prepare_own_tor(1) && confirming == CONF_OWN_TOR);
+    assert(!act(APP_OPEN, 0) && confirming == CONF_OWN_TOR);
     confirm_key('\n');
     assert(confirming == CONF_NONE && own_tor_open_calls == 1);
-    act("start");
+    act(APP_START, 0);
     assert(confirming == CONF_OWN_TOR);
     confirm_key('y');
     assert(confirming == CONF_NONE && own_tor_start_calls == 1);
     apps[0].marked = apps[1].marked = 1;
     int regular_before = start_calls, own_before = own_tor_start_calls;
-    assert(prepare_own_tor(0) && nstop == 2 && own_tor_count == 1);
+    act(APP_START, 0);
+    assert(confirming == CONF_OWN_TOR && nstop == 2 && own_tor_count == 1);
+    apps[0].marked = apps[1].marked = 0;
+    selected = 1;
     confirm_key('y');
     assert(confirming == CONF_NONE && own_tor_count == 0 &&
            own_tor_start_calls == own_before + 1 && start_calls == regular_before + 1);
-    apps[0].marked = apps[1].marked = 0;
-    puts("PASS a mixed selection counts only the affected Tor Browser and preserves ordinary resume actions");
+    puts("PASS mixed Tor confirmation keeps its original targets and preserves ordinary resume actions");
+    selected = 0;
     static const char *const tor_on_rc[] = { "service_tor", "/usr/local/lib/locachy/tor-client", NULL };
     use_rc(tor_on_rc);
-    assert(!prepare_own_tor(1));
+    assert(act(APP_OPEN, 0) && confirming == CONF_NONE);
     use_rc(default_settings);
     unlink(alpha_conf);
     puts("PASS Tor container with service_tor off warns in home and sends open-own-tor / start-own-tor on Y or Enter");

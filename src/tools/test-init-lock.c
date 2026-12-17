@@ -1,4 +1,4 @@
-/* The lock screen in process 1 (init.c's lock, unlock, lock_wait, and gone
+/* The lock screen in process 1 (init.c's lock, unlock, and gone
  * and message while locked), without DRM, inputs, or PID 1. Home and the
  * tasks are frames on socketpairs as in test-init-screen, their release
  * acknowledgements answered at once; the one screen and the one keyboard are
@@ -57,10 +57,8 @@ void say(const char *fmt, ...)
 void apps_list(char *buf, size_t size) { if (size) buf[0] = 0; }
 int apps_display_state(void) { return APPS_DISPLAY_ACTIVE; }
 int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
-int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
-{ (void)name; (void)target; (void)own_tor; (void)why; (void)size; abort(); }
-int apps_action(const char *action, const char *name, char *why, size_t size)
-{ (void)action; (void)name; (void)why; (void)size; abort(); }
+int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
+{ (void)action; (void)name; (void)target; (void)why; (void)size; abort(); }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; abort(); }
 int apps_display_watch_open(void) { abort(); }
@@ -283,22 +281,23 @@ int main(int argc, char **argv)
     int hp, tp, dp;
 
     frame(&home, "home", &hp);
-    arrange();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     assert(nplaces == 1 && only(&home) && !home.frozen);
 
     lock_argv[0] = "/nonexistent/lock";
     said[0] = 0;
-    lock();
+    lock_enter(0);
     assert(!locked && locker.pid == 0 && only(&home) && !home.frozen && strstr(said, "not installed; not locking"));
     assert(access(LOCK_STATE_FILE, F_OK) != 0);
-    puts("PASS without the lock program lock() does not lock (the lid fails closed: the last check)");
+    puts("PASS without the lock program a manual lock is refused (the lid fails closed: the last check)");
 
     lock_argv[0] = "/proc/self/exe";
-    lock_wait();
-    assert(locked && lock_shown && locker.pid > 0 && only(&locker) && home.frozen);
+    lock_enter(LOCK_FAIL_CLOSED);
+    assert(poll(&(struct pollfd){ .fd = locker.ctl, .events = POLLIN }, 1, 2000) == 1);
+    message(&locker);
+    assert(locked == LOCK_RENDERED && locker.pid > 0 && only(&locker) && home.frozen);
     assert(access(LOCK_STATE_FILE, F_OK) == 0);
-    puts("PASS from home: home released and frozen, the lock alone on the screen with the keyboard when lock_wait "
-         "returns (the lid)");
+    puts("PASS from home: home released and frozen, the lock alone on the screen with the keyboard after the locker reports ready");
     drain(hp);
     from(&home, hp, (const char *[]){ "open", "/usr/bin/x", NULL });
     assert(strcmp(last_told(hp, "ended"), "ended /usr/bin/x -1") == 0);
@@ -323,7 +322,9 @@ int main(int argc, char **argv)
      * not 0. Then a lock that exited 0 but whose status was taken where it
      * was not kept: gone() reads 255, never 0. Both times still locked,
      * nothing on the screen until the lock is started again. */
-    lock_wait();
+    lock_enter(LOCK_FAIL_CLOSED);
+    assert(poll(&(struct pollfd){ .fd = locker.ctl, .events = POLLIN }, 1, 2000) == 1);
+    message(&locker);
     assert(locked && only(&locker));
     pid_t killed = locker.pid;
     cgroup_file(locker.cgroup, "cgroup.events", "populated 0\n");
@@ -373,7 +374,7 @@ int main(int argc, char **argv)
     assert(!locked && places[0].task == &tasks[0] && only(&tasks[0].f[0]) && !tasks[0].f[0].frozen && home.frozen);
     puts("PASS a task asks (key_lock); the lock ending otherwise starts it again; unlocked, back to the task");
 
-    lock();
+    lock_enter(0);
     assert(locked && only(&locker) && tasks[0].f[0].frozen);
     cgroup_file(tasks[0].f[0].cgroup, "cgroup.events", "populated 0\n");
     tasks[0].f[0].reaped = 1;
@@ -426,8 +427,8 @@ int main(int argc, char **argv)
      * again (no lock_start_at), whatever input comes: until a restart. */
     lock_argv[0] = "/nonexistent/lock";
     said[0] = 0;
-    lock_wait();
-    assert(locked && !lock_shown && locker.pid == 0 && lock_start_at < 0 && only(NULL) && home.frozen);
+    lock_enter(LOCK_FAIL_CLOSED);
+    assert(locked == LOCK_CLOSED && locker.pid == 0 && lock_start_at < 0 && only(NULL) && home.frozen);
     assert(strstr(said, "SECURITY") && access(LOCK_STATE_FILE, F_OK) == 0);
     input_seen();
     assert(locked && only(NULL));

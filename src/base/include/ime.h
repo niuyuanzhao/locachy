@@ -98,7 +98,6 @@ static inline void ime_done(void) {}
 static inline int ime_reload(void) { return 0; }
 static inline void ime_set_focus(int f) { (void)f; }
 static inline int ime_cycle_mode(void) { return 0; }
-static inline void ime_set_mode(int m) { (void)m; }
 static inline int ime_mode(void) { return 0; }
 static inline const char *ime_mode_label(void) { return "RAW"; }
 static inline const char *ime_mode_desc(void) { return " [RAW] Direct input "; }
@@ -106,7 +105,6 @@ static inline const char *ime_toggle_width(void) { return NULL; }
 static inline int ime_width_key(int k, int m) { (void)k; (void)m; return 0; }
 static inline int ime_process_key(int k) { (void)k; return 0; }
 static inline int ime_key_event(unsigned int s, unsigned int m) { (void)s; (void)m; return 0; }
-static inline void ime_caps_key(int p, int l) { (void)p; (void)l; }
 static inline void ime_set_caps(int l) { (void)l; }
 static inline const char *ime_get_commit(void) { return NULL; }
 static inline int ime_action(int key, const char **notice)

@@ -46,7 +46,7 @@ static void mc_creation_test(void)
     CHECK(mc_count(t) == 3);
     mc_check_caret(t, 1, 1); mc_check_caret(t, 6, 6); mc_check_caret(t, 11, 11);
     mc_fixture_caret_paints = 0; draw(); CHECK(mc_fixture_caret_paints == 3);
-    int y, h; text_rows(0, &y, &h);
+    int y = view_geometry(0, tab_of(0)).y;
     mc_pointer(gutter(t) + 1, y + 1, KEYS_ALT, BTN_LEFT, 1, 1);
     mc_pointer(gutter(t) + 1, y + 1, KEYS_ALT, BTN_LEFT, 0, 0);
     CHECK(mc_count(t) == 2);
@@ -62,7 +62,7 @@ static void mc_creation_test(void)
     mc_key(K_RIGHT, 0); mc_key(K_DOWN, KEYS_CTRL | KEYS_ALT);
     mc_key(K_RIGHT, 0); mc_key(K_DOWN, KEYS_CTRL | KEYS_ALT);
     mc_check_caret(t, 12, 12); /* column must follow horizontal movement */
-    t = mc_fixture("abc\nabc\n"); draw(); text_rows(0, &y, &h);
+    t = mc_fixture("abc\nabc\n"); draw(); y = view_geometry(0, tab_of(0)).y;
     mc_pointer(gutter(t) + 1, y + 1, KEYS_ALT, BTN_LEFT, 1, 1);
     mc_pointer(gutter(t) + 3, y + 1, KEYS_ALT, 0, 0, 1);
     mc_pointer(gutter(t) + 3, y + 1, KEYS_ALT, BTN_LEFT, 0, 0);
@@ -85,7 +85,7 @@ static void mc_edit_test(void)
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc\nabc\n"));
     mc_key(K_RIGHT, KEYS_SHIFT); mc_key('c', KEYS_CTRL);
     CHECK(strcmp(clip[0], "b\nb") == 0);
-    draw(); int text_y, text_h; text_rows(0, &text_y, &text_h);
+    draw(); int text_y = view_geometry(0, tab_of(0)).y;
     CHECK(grid[text_y][gutter(t) + 1].bg == C_SELECT);
     CHECK(grid[text_y + 1][gutter(t) + 1].bg == C_SELECT);
     keys("Q"); CHECK(text_is(d, "aQc\naQc\n"));
@@ -130,7 +130,7 @@ static void mc_unicode_test(void)
     mc_key(K_DEL, 0); CHECK(text_is(d, "a中z\na中z\n"));
     mc_key('z', KEYS_CTRL); mc_key(K_RIGHT, KEYS_SHIFT);
     mc_check_caret(t, 7, 4); mc_check_caret(t, 16, 13);
-    type_text(0, t, "好", strlen("好")); CHECK(text_is(d, "a中好z\na中好z\n"));
+    mc_apply(t, &(struct mc_request){ .operation = MC_TYPE, .s = 0, .text = "好", .len = strlen("好") }); CHECK(text_is(d, "a中好z\na中好z\n"));
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "a中e\xcc\x81z\na中e\xcc\x81z\n"));
     t = mc_fixture("  a\n  b\n"); d = t->doc;
     t->cursor = t->anchor = 3; mc_key(K_DOWN, KEYS_CTRL | KEYS_ALT);
@@ -139,7 +139,7 @@ static void mc_unicode_test(void)
     mc_key('\n', KEYS_SHIFT); CHECK(text_is(d, "  a\n  \n  b\n  \n"));
     t = mc_fixture("(a)\n(b)\n"); d = t->doc;
     mc_key(K_DOWN, KEYS_CTRL | KEYS_ALT);
-    to_bracket(0, t, 1); mc_check_caret(t, 3, 0); mc_check_caret(t, 7, 4);
+    mc_apply(t, &(struct mc_request){ .operation = MC_BRACKET, .s = 0, .arg = 1 }); mc_check_caret(t, 3, 0); mc_check_caret(t, 7, 4);
     CHECK(mc_count(t) == 2);
     puts("PASS Unicode: wide glyphs, combining-cluster movement/selection/Delete, matching-bracket selections and IME-style UTF-8 commit at every caret");
 }
@@ -182,7 +182,7 @@ static void mc_block_mouse_tabs_test(void)
 {
     struct tab *t = mc_fixture("\tleft\n\tright\nx\n"); struct doc *d = t->doc;
     mc_key('b', KEYS_CTRL | KEYS_SHIFT); draw();
-    int y, h; text_rows(0, &y, &h);
+    int y = view_geometry(0, tab_of(0)).y;
     mc_pointer(gutter(t) + 1, y, 0, BTN_LEFT, 1, 1);
     mc_pointer(gutter(t) + 3, y + 2, 0, 0, 0, 1);
     mc_pointer(gutter(t) + 3, y + 2, 0, BTN_LEFT, 0, 0);
@@ -247,7 +247,7 @@ static void mc_views_test(void)
     mc_key(K_DOWN, KEYS_CTRL | KEYS_ALT); CHECK(mc_count(t) == 2);
     split_direction(1); struct tab *other = cur_tab();
     CHECK(other->doc == d && mc_count(other) == 1);
-    type_text(active, other, "Q", 1);
+    mc_apply(other, &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "Q", .len = 1 });
     active = 0; t = cur_tab();
     CHECK(mc_count(t) == 2); mc_check_caret(t, 0, 0); mc_check_caret(t, 5, 5);
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc\nabc\n"));

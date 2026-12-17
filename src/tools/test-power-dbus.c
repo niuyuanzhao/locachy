@@ -258,6 +258,9 @@ int main(int argc, char **argv)
         action(methods[i], g_variant_new("(b)", TRUE), SLEEP + (int)i, NULL, NULL);
         g_autofree char *flags = g_strconcat(methods[i], "WithFlags", NULL);
         action(flags, g_variant_new("(t)", (guint64)0), SLEEP + (int)i, NULL, NULL);
+        action(flags, g_variant_new("(t)", (guint64)1), SLEEP + (int)i, NULL, NULL);
+        action(flags, g_variant_new("(t)", (guint64)2), -1,
+               "org.freedesktop.DBus.Error.NotSupported", "Unsupported power operation flags");
         g_atomic_int_set(&reject, 1);
         action(methods[i], g_variant_new("(b)", TRUE), SLEEP + (int)i,
                "org.freedesktop.DBus.Error.Failed", i ? "system job running" : "inhibited");

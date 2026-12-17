@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""locachy-pair: manage once-forever paired devices for extdisplay and compute.
+"""locachy-pair: manage once-forever paired devices and their permissions.
 
 Default is OFF (no paired devices, no open pairing window). Pairing requires
 explicit user action and saves credentials under /etc/locachy/peers/ (0700 dir,
@@ -21,6 +21,14 @@ _CLIENT_META_KEYS = ("host_id", "host_cert_sha256", "peer_id", "name", "scopes",
                      "extdisplay_psk_hex", "extdisplay_code", "client_cert_sha256")
 
 
+def confirm(yes: bool, action: str, question: str) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise peers.PeerStoreError(f"refusing to {action} without --yes (not an interactive terminal)")
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="locachy-pair", description="Manage LOCachy once-forever paired peers.")
     p.add_argument("--dir", default=None, help="Override peer store directory (default /etc/locachy/peers)")
@@ -32,9 +40,16 @@ def main(argv: list[str] | None = None) -> int:
         "show": {"help": "Show non-secret metadata for one peer", "json": True, "args": (("peer",),)},
         **{name: {"help": "Revoke and remove a paired peer", "json": True, "args": (("peer",),)}
            for name in ("revoke", "remove", "rm")},
+        "scopes": {"help": "Replace the scopes of a paired peer", "json": True, "args": (
+            ("peer",), ("scopes", {"nargs": "+", "metavar": "scope", "help": ", ".join(peers.VALID_SCOPES)}),
+            ("--yes", {"action": "store_true", "help": "Confirm the change without the terminal question"}),
+        )},
         "add": {"help": "Add a once-forever paired peer", "args": (
             ("--name", {"required": True, "help": "Human-readable device label"}),
-            ("--scope", {"action": "append", "default": [], "help": "Scope(s): extdisplay, compute (default: both)"}),
+            ("--scope", {"action": "append", "help": "Add a scope (or a comma-separated list)"}),
+            ("--scopes", {"dest": "scope", "action": "extend", "nargs": "+",
+                          "help": f"Allowed: {', '.join(peers.VALID_SCOPES)} "
+                                  f"(default: {', '.join(peers.DEFAULT_SCOPES)})"}),
             *((flag, {"help": help_text}) for flag, help_text in (
                 ("--peer-id", "Explicit 16..32 hex peer ID"), ("--psk-hex", "Explicit 32-hex-char extdisplay PSK"),
                 ("--cert-file", "Existing client X.509 PEM certificate to pin"),
@@ -52,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     })
     args = p.parse_args(argv)
     try:
-        if args.cmd in ("init", "status", "list", "show", "revoke", "remove", "rm"):
+        if args.cmd in ("init", "status", "list", "show", "scopes", "revoke", "remove", "rm"):
             if args.cmd == "init":
                 data = peers.init_host(args.dir)
                 lines = [f"host_id={data['host_id']}", f"host_cert_sha256={data['host_cert_sha256']}"]
@@ -72,6 +87,17 @@ def main(argv: list[str] | None = None) -> int:
                     if rec is None:
                         raise peers.PeerStoreError(f"peer not found: {args.peer}")
                     records = [rec]
+                elif args.cmd == "scopes":
+                    scopes = peers.normalize_scopes(args.scopes)
+                    rec = peers.get_peer(args.peer, args.dir)
+                    if rec is None:
+                        raise peers.PeerStoreError(f"peer not found: {args.peer}")
+                    if not confirm(args.yes, "change scopes",
+                                   f"Change scopes for '{rec['name']}' ({rec['peer_id']}) from "
+                                   f"[{','.join(rec['scopes'])}] to [{','.join(scopes)}]?"):
+                        print("Scopes unchanged.", file=sys.stderr)
+                        return 1
+                    records = [peers.set_peer_scopes(rec["peer_id"], scopes, args.dir)]
                 else:
                     records = [peers.revoke_peer(args.peer, args.dir)]
                 items = [{k: rec.get(k, "") for k in _PUBLIC_KEYS} for rec in records]
@@ -86,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
                         lines = [f"{it['peer_id']}  {it['name']}  [{','.join(it['scopes'])}]  "
                                  f"cert={it['client_cert_sha256'][:16] or '-'}  created={it['created_at']}"
                                  for it in items] or ["No paired devices."]
-                elif args.cmd == "show":
+                elif args.cmd in ("show", "scopes"):
                     data = items[0]
                     lines = [f"{k}={','.join(v) if isinstance(v, list) else v}" for k, v in data.items()]
                 else:
@@ -103,14 +129,11 @@ def main(argv: list[str] | None = None) -> int:
             bundle = peers.decode_bundle_token(sys.stdin.read() if args.token == "-" else args.token)
         else:
             # Pairing trusts the device until revoked; require confirmation.
-            scopes = args.scope or list(peers.VALID_SCOPES)
-            if not args.yes:
-                if not sys.stdin.isatty():
-                    raise peers.PeerStoreError("refusing to pair without --yes (not an interactive terminal)")
-                answer = input(f"Pair '{args.name}' with scopes [{','.join(scopes)}]? It stays trusted until revoked. [y/N] ")
-                if answer.strip().lower() not in ("y", "yes"):
-                    print("Not paired.", file=sys.stderr)
-                    return 1
+            scopes = peers.normalize_scopes(args.scope or peers.DEFAULT_SCOPES)
+            if not confirm(args.yes, "pair", f"Pair '{args.name}' with scopes [{','.join(scopes)}]? "
+                           "It stays trusted until revoked."):
+                print("Not paired.", file=sys.stderr)
+                return 1
             cert_pem = Path(args.cert_file).read_text(encoding="utf-8") if args.cert_file else None
             rec, bundle = peers.add_peer(
                 name=args.name, scopes=scopes, peer_id=args.peer_id, extdisplay_psk_hex=args.psk_hex,

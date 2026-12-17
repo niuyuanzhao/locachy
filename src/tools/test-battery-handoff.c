@@ -416,9 +416,7 @@ static void write_mature_ctrl_history(const char *pack_id, int64_t now_ts)
     for (int i = 0; i < 15; i++) {
         snap.days[snap.day_count++] = (struct bat_daily_summary){
             .day_utc_sec = today - (int64_t)(14 - i) * BAT_CTRL_DAY_SEC,
-            .time_on_ac_sec = 4 * 3600,
-            .time_full_on_ac_sec = 3 * 3600,
-            .hold_time_on_ac_sec = 0,
+            .duration_sec = { [HIST_FIELD_ON_AC] = 4 * 3600, [HIST_FIELD_FULL] = 3 * 3600, [HIST_FIELD_HOLD] = 0 },
         };
     }
     for (int i = 0; i < 10; i++) {

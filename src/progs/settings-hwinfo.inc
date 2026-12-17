@@ -37,12 +37,6 @@ enum {
     HWCAT_SUMMARY, HWCAT_CPU, HWCAT_MEMORY, HWCAT_STORAGE, HWCAT_GRAPHICS,
     HWCAT_SENSORS, HWCAT_PCI, HWCAT_USB, HWCAT_NETWORK, HWCAT_FIRMWARE, NHWCATS
 };
-static const char *const hwcat_names[NHWCATS] = {
-    N_("Summary"), N_("Processor"), N_("Memory & Slots"), N_("Storage & SMART"),
-    N_("Graphics & Displays"), N_("Sensors (Live)"), N_("PCI & PCIe Bus"),
-    N_("USB Devices"), N_("Network Adapters"), N_("Firmware & DMI"),
-};
-
 #define HW_MAX_ROWS    384
 #define HW_MAX_SENSORS 192
 #define HW_SPARK_LEN   120
@@ -55,7 +49,7 @@ struct hw_cat_cache { struct hw_row rows[HW_MAX_ROWS]; int nrows, valid; };
 
 static struct hw_cat_cache hw_cache[NHWCATS];
 static struct hw_row *hw_rows = hw_cache[0].rows;
-static int nhw_rows, nhw_sensors, nhw_gpus, hw_spark_n, hw_cat, hw_pending, about_summary_loaded;
+static int nhw_rows, nhw_sensors, hw_spark_n, hw_pending;
 static struct hw_sensor hw_sensors[HW_MAX_SENSORS];
 static double hw_spark[HW_SPARK_LEN];
 static char hw_spark_key[120];
@@ -64,21 +58,20 @@ static struct ui_app hw_ui;
 
 /* --- Hardware report rows and upstream readers --- */
 
-static struct hw_row *hw_push(int kind, const char *key, const char *val, enum theme_role role)
+static struct hw_row *hw_push(int kind, const char *key, enum theme_role role, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+static struct hw_row *hw_push(int kind, const char *key, enum theme_role role, const char *fmt, ...)
 {
-    if (nhw_rows >= HW_MAX_ROWS || ((kind == HWROW_KV || kind == HWROW_NOTE) && (!val || !val[0]))) return NULL;
-    struct hw_row *r = &hw_rows[nhw_rows++];
+    if (nhw_rows >= HW_MAX_ROWS) return NULL;
+    struct hw_row *r = &hw_rows[nhw_rows];
     *r = (struct hw_row){ .kind = kind, .value_role = role, .sensor_idx = -1 };
+    if (fmt) {
+        va_list ap; va_start(ap, fmt); vsnprintf(r->val, sizeof r->val, fmt, ap); va_end(ap);
+    }
+    if (!r->val[0] && (kind == HWROW_KV || kind == HWROW_NOTE)) return NULL;
     base_copy_z(r->key, sizeof r->key, key);
-    base_copy_z(r->val, sizeof r->val, val);
+    nhw_rows++;
     return r;
-}
-
-static void hw_kvf(enum theme_role role, const char *key, const char *fmt, ...)
-{
-    char val[160];
-    va_list ap; va_start(ap, fmt); vsnprintf(val, sizeof val, fmt, ap); va_end(ap);
-    hw_push(HWROW_KV, key, val, role);
 }
 
 static void hw_read_link_basename(const char *path, char *out, size_t size)
@@ -213,12 +206,11 @@ static void load_about_summary(void)
     if (base_read_attr("", NULL, HW_SOURCE_COMMIT, commit, sizeof commit) == 0 && strlen(commit) >= 7)
         snprintf(about_os_ver, sizeof about_os_ver, "%.64s (%.7s)", pv, commit);
     else base_copy_z(about_os_ver, sizeof about_os_ver, pv);
-    about_summary_loaded = 1;
 }
 
 static void add_about_system_notes(void)
 {
-    if (!about_summary_loaded) load_about_summary();
+    if (!about_os_ver[0]) load_about_summary();
     char line[128];
     if (about_os_ver[0] && about_kernel_ver[0])
         snprintf(line, sizeof line, _("System: %.52s, Linux %.44s"), about_os_ver, about_kernel_ver);
@@ -236,14 +228,13 @@ static void add_about_system_notes(void)
 static void hw_collect_cpu(void)
 {
     struct hw_cpuinfo ci; hw_read_cpuinfo(&ci);
-    hw_push(HWROW_SECTION, _("Processor Identification"), "", 0);
-    hw_push(HWROW_KV, _("Model"), ci.model[0] ? ci.model : _("Unknown"), THEME_FG); hw_push(HWROW_KV, _("Vendor"), ci.vendor, THEME_FG);
+    hw_push(HWROW_SECTION, _("Processor Identification"), 0, NULL);
+    hw_push(HWROW_KV, _("Model"), THEME_FG, "%s", ci.model[0] ? ci.model : _("Unknown")); hw_push(HWROW_KV, _("Vendor"), THEME_FG, "%s", ci.vendor);
     if (ci.fam[0] || ci.mod_id[0])
-        hw_kvf(THEME_FG, _("Signature"), _("Family %s, Model %s, Stepping %s"),
-               ci.fam[0] ? ci.fam : "?", ci.mod_id[0] ? ci.mod_id : "?", ci.step[0] ? ci.step : "?");
-    hw_push(HWROW_KV, _("Microcode"), ci.ucode, THEME_FG);
-    if (ci.phys_cores > 0) hw_kvf(THEME_FG, _("Topology"), _("%d physical cores, %d hardware threads"), ci.phys_cores, ci.logical);
-    else if (ci.logical > 0) hw_kvf(THEME_FG, _("Topology"), _("%d hardware threads"), ci.logical);
+        hw_push(HWROW_KV, _("Signature"), THEME_FG, _("Family %s, Model %s, Stepping %s"), ci.fam[0] ? ci.fam : "?", ci.mod_id[0] ? ci.mod_id : "?", ci.step[0] ? ci.step : "?");
+    hw_push(HWROW_KV, _("Microcode"), THEME_FG, "%s", ci.ucode);
+    if (ci.phys_cores > 0) hw_push(HWROW_KV, _("Topology"), THEME_FG, _("%d physical cores, %d hardware threads"), ci.phys_cores, ci.logical);
+    else if (ci.logical > 0) hw_push(HWROW_KV, _("Topology"), THEME_FG, _("%d hardware threads"), ci.logical);
 
     if (ci.flags[0]) {
         static char isa[32]; static int isa_asked;
@@ -259,7 +250,7 @@ static void hw_collect_cpu(void)
                 }
             }
         }
-        hw_push(HWROW_KV, _("x86-64 ISA level"), isa, THEME_SUCCESS);
+        hw_push(HWROW_KV, _("x86-64 ISA level"), THEME_SUCCESS, "%s", isa);
         static const char *const notable[] = {
             "aes", "vaes", "pclmulqdq", "sha_ni", "avx", "avx2", "fma", "avx512f",
             "avx_vnni", "bmi1", "bmi2", "popcnt", "rdrand", "rdseed", "vmx", "svm", "smap", "smep", "ibt", "shstk"
@@ -273,7 +264,7 @@ static void hw_collect_cpu(void)
                     break;
                 }
         }
-        hw_push(HWROW_KV, _("Key extensions"), feat, THEME_FG);
+        hw_push(HWROW_KV, _("Key extensions"), THEME_FG, "%s", feat);
     }
 
     for (int idx = 0; idx < 6; idx++) {
@@ -284,10 +275,10 @@ static void hw_collect_cpu(void)
         base_read_attr(HW_SYS_ROOT, sub, "size", csize, sizeof csize);
         base_read_attr(HW_SYS_ROOT, sub, "ways_of_associativity", ways, sizeof ways);
         base_read_attr(HW_SYS_ROOT, sub, "shared_cpu_list", shared, sizeof shared);
-        if (!idx) hw_push(HWROW_SECTION, _("Cache Hierarchy"), "", 0);
+        if (!idx) hw_push(HWROW_SECTION, _("Cache Hierarchy"), 0, NULL);
         snprintf(k, sizeof k, "L%s %s", lvl, ctype);
-        if (ways[0] && shared[0]) hw_kvf(THEME_FG, k, _("%s (%s-way, CPUs %s)"), csize, ways, shared);
-        else hw_push(HWROW_KV, k, csize, THEME_FG);
+        if (ways[0] && shared[0]) hw_push(HWROW_KV, k, THEME_FG, _("%s (%s-way, CPUs %s)"), csize, ways, shared);
+        else hw_push(HWROW_KV, k, THEME_FG, "%s", csize);
     }
 
     char drv[64], gov[64], epp[64];
@@ -296,9 +287,11 @@ static void hw_collect_cpu(void)
     base_read_attr(HW_SYS_ROOT, freq, "scaling_governor", gov, sizeof gov);
     base_read_attr(HW_SYS_ROOT, freq, "energy_performance_preference", epp, sizeof epp);
     if (drv[0] || gov[0]) {
-        hw_push(HWROW_SECTION, _("Frequency & Power Scaling"), "", 0);
-        if (drv[0] && gov[0])
-            hw_kvf(THEME_FG, _("Scaling driver"), epp[0] ? _("%s (governor: %s, EPP: %s)") : _("%s (governor: %s)"), drv, gov, epp);
+        hw_push(HWROW_SECTION, _("Frequency & Power Scaling"), 0, NULL);
+        if (drv[0] && gov[0]) {
+            if (epp[0]) hw_push(HWROW_KV, _("Scaling driver"), THEME_FG, _("%s (governor: %s, EPP: %s)"), drv, gov, epp);
+            else hw_push(HWROW_KV, _("Scaling driver"), THEME_FG, _("%s (governor: %s)"), drv, gov);
+        }
         for (int c = 0, shown = 0; c < ci.logical && c < 32 && shown < 16; c++) {
             char sub[64]; long long cur, mn, mx;
             snprintf(sub, sizeof sub, "devices/system/cpu/cpu%d/cpufreq", c);
@@ -306,8 +299,8 @@ static void hw_collect_cpu(void)
             int range = base_read_attr_ll(HW_SYS_ROOT, sub, "cpuinfo_min_freq", &mn) == 0 &&
                         base_read_attr_ll(HW_SYS_ROOT, sub, "cpuinfo_max_freq", &mx) == 0 && mx > 0;
             char k[32]; snprintf(k, sizeof k, "CPU %d", c);
-            if (range) hw_kvf(THEME_FG, k, _("%.0f MHz  (range %.0f - %.0f MHz)"), cur / 1000.0, mn / 1000.0, mx / 1000.0);
-            else hw_kvf(THEME_FG, k, "%.0f MHz", cur / 1000.0);
+            if (range) hw_push(HWROW_KV, k, THEME_FG, _("%.0f MHz  (range %.0f - %.0f MHz)"), cur / 1000.0, mn / 1000.0, mx / 1000.0);
+            else hw_push(HWROW_KV, k, THEME_FG, "%.0f MHz", cur / 1000.0);
             shown++;
         }
     }
@@ -319,8 +312,8 @@ static void hw_collect_cpu(void)
         if (!e) { closedir(vd); break; }
         char st[160];
         if (e->d_name[0] == '.' || base_read_attr(path, NULL, e->d_name, st, sizeof st) != 0) continue;
-        if (first) { hw_push(HWROW_SECTION, _("CPU Security Mitigations"), "", 0); first = 0; }
-        hw_push(HWROW_KV, e->d_name, st, !strncasecmp(st, "Vulnerable", 10) ? THEME_ERROR : !strncasecmp(st, "Not affected", 12) ? THEME_SUCCESS : THEME_FG);
+        if (first) { hw_push(HWROW_SECTION, _("CPU Security Mitigations"), 0, NULL); first = 0; }
+        hw_push(HWROW_KV, e->d_name, !strncasecmp(st, "Vulnerable", 10) ? THEME_ERROR : !strncasecmp(st, "Not affected", 12) ? THEME_SUCCESS : THEME_FG, "%s", st);
     }
 }
 
@@ -329,7 +322,7 @@ static void hw_collect_cpu(void)
 static void hw_collect_memory(void)
 {
     unsigned long long mem[10]; hw_read_meminfo(mem);
-    hw_push(HWROW_SECTION, _("System Memory Usage"), "", 0);
+    hw_push(HWROW_SECTION, _("System Memory Usage"), 0, NULL);
     const struct { const char *k; unsigned long long total, free_b; } bars[2] = {
         { _("Physical RAM"), mem[0], mem[1] }, { _("Swap"), mem[6], mem[7] },
     };
@@ -339,17 +332,16 @@ static void hw_collect_memory(void)
             int pct = (int)((double)used * 100.0 / (double)bars[i].total + 0.5);
             char v[128];
             snprintf(v, sizeof v, _("%.2f / %.2f GiB (%d%%)"), (double)used / (1ULL << 30), (double)bars[i].total / (1ULL << 30), pct);
-            struct hw_row *r = hw_push(HWROW_BAR, bars[i].k, v, 0);
+            struct hw_row *r = hw_push(HWROW_BAR, bars[i].k, 0, "%s", v);
             if (r) r->bar_pct = base_clamp(pct, 0, 100);
             if (i == 0) {
-                hw_kvf(THEME_FG, _("Breakdown"), _("%.2f GiB available, %.2f GiB page cache, %.1f MiB shared"),
-                       (double)mem[1] / (1ULL << 30), (double)(mem[2] + mem[3] + mem[4]) / (1ULL << 30), (double)mem[5] / (1ULL << 20));
-                if (mem[9] > (1ULL << 20)) hw_kvf(THEME_FG, _("Dirty pages"), "%.1f MiB", (double)mem[9] / (1ULL << 20));
-            } else if (mem[8] > 0) hw_kvf(THEME_FG, _("Zswap compressed"), "%.1f MiB", (double)mem[8] / (1ULL << 20));
-        } else if (i == 1) hw_push(HWROW_KV, _("Swap"), _("Not configured"), THEME_DIM);
+                hw_push(HWROW_KV, _("Breakdown"), THEME_FG, _("%.2f GiB available, %.2f GiB page cache, %.1f MiB shared"), (double)mem[1] / (1ULL << 30), (double)(mem[2] + mem[3] + mem[4]) / (1ULL << 30), (double)mem[5] / (1ULL << 20));
+                if (mem[9] > (1ULL << 20)) hw_push(HWROW_KV, _("Dirty pages"), THEME_FG, "%.1f MiB", (double)mem[9] / (1ULL << 20));
+            } else if (mem[8] > 0) hw_push(HWROW_KV, _("Zswap compressed"), THEME_FG, "%.1f MiB", (double)mem[8] / (1ULL << 20));
+        } else if (i == 1) hw_push(HWROW_KV, _("Swap"), THEME_DIM, "%s", _("Not configured"));
     }
 
-    hw_push(HWROW_SECTION, _("Physical Memory Modules"), "", 0);
+    hw_push(HWROW_SECTION, _("Physical Memory Modules"), 0, NULL);
     const char *missing = _("dmidecode is not installed.");
     char *buf = hw_tool_capture((char *const[]){ HW_DMIDECODE, "-t", "memory", NULL }, 65536, &missing, NULL);
     int slots = 0, mode = 0;
@@ -371,14 +363,13 @@ static void hw_collect_memory(void)
             }
         }
         if (end_rec && mode == 1 && (flds[0][0] || flds[1][0])) {
-            hw_kvf(THEME_FG, _("Controller array"), "%s%s%s%s%s%s", flds[1], flds[1][0] ? " slots, max " : "",
-                   flds[0][0] ? flds[0] : "?", flds[2][0] ? " (" : "", flds[2], flds[2][0] ? ")" : "");
+            hw_push(HWROW_KV, _("Controller array"), THEME_FG, "%s%s%s%s%s%s", flds[1], flds[1][0] ? " slots, max " : "", flds[0][0] ? flds[0] : "?", flds[2][0] ? " (" : "", flds[2], flds[2][0] ? ")" : "");
         } else if (end_rec && mode == 2) {
             char sn[72], desc[160]; slots++;
             if (flds[3][0] && base_dmi_meaningful(flds[4])) snprintf(sn, sizeof sn, "%.32s (%.28s)", flds[3], flds[4]);
             else if (flds[3][0]) base_copy_z(sn, sizeof sn, flds[3]);
             else snprintf(sn, sizeof sn, _("Slot %d"), slots);
-            if (!flds[5][0] || !strncasecmp(flds[5], "No Module", 9)) hw_push(HWROW_KV, sn, _("Empty"), THEME_DIM);
+            if (!flds[5][0] || !strncasecmp(flds[5], "No Module", 9)) hw_push(HWROW_KV, sn, THEME_DIM, "%s", _("Empty"));
             else {
                 size_t dp = (size_t)snprintf(desc, sizeof desc, "%.24s%s%.16s", flds[5], flds[6][0] ? " " : "", flds[6]);
                 if (base_dmi_meaningful(flds[7]) && dp + 28 < sizeof desc)
@@ -390,7 +381,7 @@ static void hw_collect_memory(void)
                     dp += (size_t)snprintf(desc + dp, sizeof desc - dp, " [%.28s]", flds[9]);
                 if (base_dmi_meaningful(flds[10]) && dp + 20 < sizeof desc)
                     snprintf(desc + dp, sizeof desc - dp, " %.16s", flds[10]);
-                hw_push(HWROW_KV, sn, desc, THEME_FG);
+                hw_push(HWROW_KV, sn, THEME_FG, "%s", desc);
             }
         }
         if (end_rec) { mode = 0; memset(flds, 0, sizeof flds); }
@@ -398,7 +389,7 @@ static void hw_collect_memory(void)
         else if (!strcmp(s, "Memory Device")) mode = 2;
     }
     free(buf);
-    if (!slots) hw_push(HWROW_NOTE, "", missing ? missing : _("SMBIOS Type 17 memory slots are not exposed on this machine."), 0);
+    if (!slots) hw_push(HWROW_NOTE, "", 0, "%s", missing ? missing : _("SMBIOS Type 17 memory slots are not exposed on this machine."));
 }
 
 /* --- 3. Storage & Unified SMART via smartctl -n standby -a -l devstat -j --- */
@@ -407,7 +398,7 @@ static void hw_collect_storage(void)
 {
     char broot[128], names[32][48]; snprintf(broot, sizeof broot, "%s/block", HW_SYS_ROOT);
     DIR *d = opendir(broot);
-    if (!d) { hw_push(HWROW_SECTION, _("Block Devices"), "", 0); hw_push(HWROW_NOTE, "", _("No block devices found in /sys/block."), 0); return; }
+    if (!d) { hw_push(HWROW_SECTION, _("Block Devices"), 0, NULL); hw_push(HWROW_NOTE, "", 0, "%s", _("No block devices found in /sys/block.")); return; }
     int ndisks = 0, shown = 0;
     for (struct dirent *e; (e = readdir(d)) != NULL && ndisks < 32;) {
         const char *nm = e->d_name;
@@ -426,7 +417,7 @@ static void hw_collect_storage(void)
         if (!strncmp(nm, "dm-", 3)) {
             base_read_attr(broot, nm, "dm/name", dm_name, sizeof dm_name);
             snprintf(sec, sizeof sec, "/dev/mapper/%.48s (%.32s)", dm_name[0] ? dm_name : nm, nm);
-            hw_push(HWROW_KV, sec, sz, THEME_FG); continue;
+            hw_push(HWROW_KV, sec, THEME_FG, "%s", sz); continue;
         }
         shown++;
         base_read_attr(broot, nm, "device/model", model, sizeof model);
@@ -437,10 +428,10 @@ static void hw_collect_storage(void)
         if (vendor[0] && strcasecmp(vendor, "ATA") != 0 && model[0]) snprintf(sec, sizeof sec, "/dev/%.32s — %.32s %.56s", nm, vendor, model);
         else if (model[0]) snprintf(sec, sizeof sec, "/dev/%.32s — %.80s", nm, model);
         else snprintf(sec, sizeof sec, "/dev/%.47s", nm);
-        hw_push(HWROW_SECTION, sec, "", 0); hw_push(HWROW_KV, _("Capacity"), sz, THEME_FG);
-        hw_push(HWROW_KV, _("Type"), !strncmp(nm, "nvme", 4) ? "NVMe SSD" : !strncmp(nm, "mmcblk", 6) ? "MMC / SD" :
-                  (rot_ok && rot == 0) ? "Solid State Drive (SSD)" : (rot_ok && rot == 1) ? "Rotational HDD" : "Block device", THEME_FG);
-        hw_push(HWROW_KV, _("Firmware"), rev, THEME_FG);
+        hw_push(HWROW_SECTION, sec, 0, NULL); hw_push(HWROW_KV, _("Capacity"), THEME_FG, "%s", sz);
+        hw_push(HWROW_KV, _("Type"), THEME_FG, "%s", !strncmp(nm, "nvme", 4) ? "NVMe SSD" : !strncmp(nm, "mmcblk", 6) ? "MMC / SD" :
+                  (rot_ok && rot == 0) ? "Solid State Drive (SSD)" : (rot_ok && rot == 1) ? "Rotational HDD" : "Block device");
+        hw_push(HWROW_KV, _("Firmware"), THEME_FG, "%s", rev);
         if (strncmp(nm, "nvme", 4) && strncmp(nm, "sd", 2)) continue;
 
         char devpath[96]; snprintf(devpath, sizeof devpath, "/dev/%.47s", nm);
@@ -451,8 +442,8 @@ static void hw_collect_storage(void)
         struct json_object *root = (rc & 0x03) == 0 ? jobj_parse_object(buf) : NULL;
         free(buf);
         if (!root) {
-            hw_push(HWROW_KV, _("SMART"), missing ? missing : standby ?
-                    _("drive in standby (not woken)") : _("not available from this drive"), THEME_DIM);
+            hw_push(HWROW_KV, _("SMART"), THEME_DIM, "%s", missing ? missing : standby ?
+                    _("drive in standby (not woken)") : _("not available from this drive"));
             continue;
         }
 
@@ -506,28 +497,26 @@ static void hw_collect_storage(void)
         if (pct_used >= 0) {
             int left = pct_used >= 100 ? 0 : 100 - pct_used;
             enum theme_role rl = (crit || left < 20) ? THEME_ERROR : left < 60 ? THEME_WARNING : THEME_SUCCESS;
-            if (avail_spare >= 0) hw_kvf(rl, _("SMART health"), _("%d%% remaining (%d%% endurance used, spare %d%%)"), left, pct_used, avail_spare);
-            else hw_kvf(rl, nv ? _("SMART health") : _("SMART SSD life"), _("%d%% remaining (%d%% endurance used)"), left, pct_used);
-        } else if (rot_ok && rot == 0) hw_push(HWROW_KV, _("SMART SSD life"), _("not reported by the drive"), THEME_DIM);
-        if (temp_c > -100) hw_kvf(THEME_FG, _("Temperature"), "%d °C", temp_c);
-        if (b_wr > 0) { text_human_size((long long)b_wr, hv, sizeof hv); hw_push(HWROW_KV, _("Total data written"), hv, THEME_FG); }
-        if (b_rd > 0) { text_human_size((long long)b_rd, hv, sizeof hv); hw_push(HWROW_KV, _("Total data read"), hv, THEME_FG); }
+            if (avail_spare >= 0) hw_push(HWROW_KV, _("SMART health"), rl, _("%d%% remaining (%d%% endurance used, spare %d%%)"), left, pct_used, avail_spare);
+            else hw_push(HWROW_KV, nv ? _("SMART health") : _("SMART SSD life"), rl, _("%d%% remaining (%d%% endurance used)"), left, pct_used);
+        } else if (rot_ok && rot == 0) hw_push(HWROW_KV, _("SMART SSD life"), THEME_DIM, "%s", _("not reported by the drive"));
+        if (temp_c > -100) hw_push(HWROW_KV, _("Temperature"), THEME_FG, "%d °C", temp_c);
+        if (b_wr > 0) { text_human_size((long long)b_wr, hv, sizeof hv); hw_push(HWROW_KV, _("Total data written"), THEME_FG, "%s", hv); }
+        if (b_rd > 0) { text_human_size((long long)b_rd, hv, sizeof hv); hw_push(HWROW_KV, _("Total data read"), THEME_FG, "%s", hv); }
         if (poh >= 0) {
-            if (unsafe >= 0) hw_kvf(THEME_FG, _("Lifetime counters"), _("%lld hours, %lld power cycles, %lld unsafe shutdowns"),
-                                    poh, pcyc >= 0 ? pcyc : 0LL, unsafe);
-            else hw_kvf(THEME_FG, _("Lifetime counters"), _("%lld hours, %lld power cycles"), poh, pcyc >= 0 ? pcyc : 0LL);
+            if (unsafe >= 0) hw_push(HWROW_KV, _("Lifetime counters"), THEME_FG, _("%lld hours, %lld power cycles, %lld unsafe shutdowns"), poh, pcyc >= 0 ? pcyc : 0LL, unsafe);
+            else hw_push(HWROW_KV, _("Lifetime counters"), THEME_FG, _("%lld hours, %lld power cycles"), poh, pcyc >= 0 ? pcyc : 0LL);
         }
-        if (media_err >= 0) hw_kvf(media_err ? THEME_ERROR : THEME_SUCCESS, _("Media / integrity errors"), "%lld", media_err);
+        if (media_err >= 0) hw_push(HWROW_KV, _("Media / integrity errors"), media_err ? THEME_ERROR : THEME_SUCCESS, "%lld", media_err);
         else if (realloc_s >= 0 || pend_s >= 0)
-            hw_kvf(((realloc_s > 0 ? realloc_s : 0) + (pend_s > 0 ? pend_s : 0)) > 0 ? THEME_ERROR : THEME_SUCCESS,
-                   _("Sector health"), _("reallocated %lld, pending %lld"), realloc_s >= 0 ? realloc_s : 0LL, pend_s >= 0 ? pend_s : 0LL);
+            hw_push(HWROW_KV, _("Sector health"), ((realloc_s > 0 ? realloc_s : 0) + (pend_s > 0 ? pend_s : 0)) > 0 ? THEME_ERROR : THEME_SUCCESS, _("reallocated %lld, pending %lld"), realloc_s >= 0 ? realloc_s : 0LL, pend_s >= 0 ? pend_s : 0LL);
     }
-    if (!shown) { hw_push(HWROW_SECTION, _("Block Devices"), "", 0); hw_push(HWROW_NOTE, "", _("No physical disks detected."), 0); }
+    if (!shown) { hw_push(HWROW_SECTION, _("Block Devices"), 0, NULL); hw_push(HWROW_NOTE, "", 0, "%s", _("No physical disks detected.")); }
 }
 
 /* --- 4. PCI, Graphics & USB via lspci / lsusb --- */
 
-static int hw_scan_lspci(int gpus_only)
+static void hw_scan_lspci(int gpus_only)
 {
     const char *missing = _("lspci (pciutils) is not installed.");
     char *buf = hw_tool_capture((char *const[]){ HW_LSPCI, "-Dmm", NULL }, 65536, &missing, NULL);
@@ -562,7 +551,7 @@ static int hw_scan_lspci(int gpus_only)
                     snprintf(v, sizeof v, "%.48s %.64s%s%.24s%s", fld[1], fld[2][0] ? fld[2] : _("Display controller"),
                              drv[0] ? "  [driver: " : "", drv, drv[0] ? "]" : "");
                 } else {
-                    if (count++ == 0) hw_push(HWROW_SECTION, _("PCI & PCIe Devices"), "", 0);
+                    if (count++ == 0) hw_push(HWROW_SECTION, _("PCI & PCIe Devices"), 0, NULL);
                     const char *sbdf = !strncmp(bdf, "0000:", 5) ? bdf + 5 : bdf;
                     base_read_attr(HW_SYS_ROOT, sub, "current_link_speed", sp, sizeof sp);
                     base_read_attr(HW_SYS_ROOT, sub, "current_link_width", wd, sizeof wd);
@@ -574,23 +563,22 @@ static int hw_scan_lspci(int gpus_only)
                         snprintf(v + vp, sizeof v - vp, " (%.12s x%.4s)", sp, wd);
                     }
                 }
-                hw_push(HWROW_KV, k, v, THEME_FG);
+                hw_push(HWROW_KV, k, THEME_FG, "%s", v);
             }
         }
     }
     free(buf);
     if (!count) {
-        if (!gpus_only) hw_push(HWROW_SECTION, _("PCI Devices"), "", 0);
-        hw_push(HWROW_NOTE, "", missing ? missing : gpus_only ?
-                _("No display controller reported.") : _("No PCI devices reported by lspci."), 0);
+        if (!gpus_only) hw_push(HWROW_SECTION, _("PCI Devices"), 0, NULL);
+        hw_push(HWROW_NOTE, "", 0, "%s", missing ? missing : gpus_only ?
+                _("No display controller reported.") : _("No PCI devices reported by lspci."));
     }
-    return count;
 }
 
 static void hw_collect_graphics(void)
 {
-    hw_push(HWROW_SECTION, _("Graphics Adapters"), "", 0);
-    nhw_gpus = hw_scan_lspci(1);
+    hw_push(HWROW_SECTION, _("Graphics Adapters"), 0, NULL);
+    hw_scan_lspci(1);
 
     char pdir[128]; snprintf(pdir, sizeof pdir, "%s/class/drm", HW_SYS_ROOT);
     DIR *dd = opendir(pdir);
@@ -600,7 +588,7 @@ static void hw_collect_graphics(void)
         char status[32], mode[64], sec[120], mpath[1024];
         if (base_read_attr(pdir, e->d_name, "status", status, sizeof status) != 0 || strcmp(status, "connected") != 0) continue;
         mon++;
-        snprintf(sec, sizeof sec, _("Display — %.64s"), e->d_name); hw_push(HWROW_SECTION, sec, "", 0);
+        snprintf(sec, sizeof sec, _("Display — %.64s"), e->d_name); hw_push(HWROW_SECTION, sec, 0, NULL);
         base_read_attr(pdir, e->d_name, "modes", mode, sizeof mode);
         uint8_t b[128]; snprintf(mpath, sizeof mpath, "%s/%.255s/edid", pdir, e->d_name);
         FILE *ef = fopen(mpath, "rb"); size_t elen = ef ? fread(b, 1, sizeof b, ef) : 0; if (ef) fclose(ef);
@@ -617,13 +605,13 @@ static void hw_collect_graphics(void)
                     name[k] = '\0';
                 }
             }
-            hw_kvf(THEME_FG, _("Panel / Monitor"), "%s (0x%04X)%s%s", mc, (unsigned)(b[10] | (b[11] << 8)), name[0] ? " — " : "", name);
-            if (b[21] > 0 && b[22] > 0) hw_kvf(THEME_FG, _("Physical size"), _("%d x %d cm"), b[21], b[22]);
+            hw_push(HWROW_KV, _("Panel / Monitor"), THEME_FG, "%s (0x%04X)%s%s", mc, (unsigned)(b[10] | (b[11] << 8)), name[0] ? " — " : "", name);
+            if (b[21] > 0 && b[22] > 0) hw_push(HWROW_KV, _("Physical size"), THEME_FG, _("%d x %d cm"), b[21], b[22]);
         }
-        hw_push(HWROW_KV, _("Preferred mode"), mode[0] ? mode : _("connected"), THEME_FG);
+        hw_push(HWROW_KV, _("Preferred mode"), THEME_FG, "%s", mode[0] ? mode : _("connected"));
     }
     if (dd) closedir(dd);
-    if (!mon) { hw_push(HWROW_SECTION, _("Connected Displays"), "", 0); hw_push(HWROW_NOTE, "", _("No connected DRM output reported."), 0); }
+    if (!mon) { hw_push(HWROW_SECTION, _("Connected Displays"), 0, NULL); hw_push(HWROW_NOTE, "", 0, "%s", _("No connected DRM output reported.")); }
 }
 
 /* --- 5. Live Sensors (sensors -j via lm_sensors + RAPL package power) --- */
@@ -679,14 +667,14 @@ static void hw_collect_sensors(void)
     }
 
     if (nhw_sensors == 0) {
-        hw_push(HWROW_SECTION, _("Hardware Sensors"), "", 0);
-        hw_push(HWROW_NOTE, "", missing ? missing : _("No hardware sensors reported."), 0);
+        hw_push(HWROW_SECTION, _("Hardware Sensors"), 0, NULL);
+        hw_push(HWROW_NOTE, "", 0, "%s", missing ? missing : _("No hardware sensors reported."));
         return;
     }
     char cur_chip[48] = "";
     for (int i = 0; i < nhw_sensors && nhw_rows < HW_MAX_ROWS; i++) {
         const struct hw_sensor *s = &hw_sensors[i];
-        if (strcmp(cur_chip, s->chip) != 0) { base_copy_z(cur_chip, sizeof cur_chip, s->chip); hw_push(HWROW_SECTION, cur_chip, "", 0); }
+        if (strcmp(cur_chip, s->chip) != 0) { base_copy_z(cur_chip, sizeof cur_chip, s->chip); hw_push(HWROW_SECTION, cur_chip, 0, NULL); }
         char val[160]; enum theme_role role = THEME_FG;
         if (s->kind == 'T') {
             if (s->has_crit) snprintf(val, sizeof val, _("%.1f °C   (crit %.0f °C)"), s->val, s->crit_v);
@@ -695,7 +683,7 @@ static void hw_collect_sensors(void)
         } else if (s->kind == 'F') snprintf(val, sizeof val, "%.0f RPM", s->val);
         else if (s->kind == 'P') { snprintf(val, sizeof val, "%.2f W", s->val); role = THEME_SUCCESS; }
         else snprintf(val, sizeof val, "%.3f V", s->val);
-        struct hw_row *r = hw_push(HWROW_SENSOR, s->label, val, role);
+        struct hw_row *r = hw_push(HWROW_SENSOR, s->label, role, "%s", val);
         if (r) r->sensor_idx = i;
     }
 }
@@ -706,16 +694,16 @@ static void hw_add_net_rows(const char *ifn, const char *ns, const char *st, lon
                             const char *drv, const char *mac, long long rx, long long tx)
 {
     char title[96], line[140];
-    snprintf(title, sizeof title, "%.48s (%.24s)", ifn, ns); hw_push(HWROW_SECTION, title, "", 0);
+    snprintf(title, sizeof title, "%.48s (%.24s)", ifn, ns); hw_push(HWROW_SECTION, title, 0, NULL);
     int w = snprintf(line, sizeof line, "%s", st && st[0] ? st : "unknown");
     size_t sp = (size_t)base_clamp(w, 0, sizeof line - 1);
     if (mbps > 0 && sp + 24 < sizeof line) sp += (size_t)snprintf(line + sp, sizeof line - sp, ", %lld Mbps", mbps);
     if (drv && drv[0] && strcmp(drv, "-") != 0 && sp + 20 < sizeof line) snprintf(line + sp, sizeof line - sp, "  [driver: %.32s]", drv);
-    hw_push(HWROW_KV, _("Link & driver"), line, st && !strcmp(st, "up") ? THEME_SUCCESS : THEME_FG);
-    if (mac && mac[0] && strcmp(mac, "-") != 0) hw_push(HWROW_KV, _("MAC address"), mac, THEME_FG);
+    hw_push(HWROW_KV, _("Link & driver"), st && !strcmp(st, "up") ? THEME_SUCCESS : THEME_FG, "%s", line);
+    if (mac && mac[0] && strcmp(mac, "-") != 0) hw_push(HWROW_KV, _("MAC address"), THEME_FG, "%s", mac);
     if (rx > 0 || tx > 0) {
         char rxs[48], txs[48]; text_human_size(rx, rxs, sizeof rxs); text_human_size(tx, txs, sizeof txs);
-        hw_kvf(THEME_FG, _("Traffic"), _("RX %s  /  TX %s"), rxs, txs);
+        hw_push(HWROW_KV, _("Traffic"), THEME_FG, _("RX %s  /  TX %s"), rxs, txs);
     }
 }
 
@@ -772,7 +760,7 @@ static void hw_collect_network(void)
 #endif
     char hnet[128]; snprintf(hnet, sizeof hnet, "%s/class/net", HW_SYS_ROOT);
     hw_walk_net_sysfs(hnet, "host", NULL);
-    if (nhw_rows == before) { hw_push(HWROW_SECTION, _("Network Interfaces"), "", 0); hw_push(HWROW_NOTE, "", _("No active network adapters found."), 0); }
+    if (nhw_rows == before) { hw_push(HWROW_SECTION, _("Network Interfaces"), 0, NULL); hw_push(HWROW_NOTE, "", 0, "%s", _("No active network adapters found.")); }
 }
 
 /* --- 7. Firmware & DMI + Summary --- */
@@ -787,48 +775,49 @@ static void hw_collect_firmware(void)
         { "bios_vendor", N_("BIOS vendor") }, { "bios_version", N_("BIOS version") },
         { "bios_date", N_("BIOS release date") }, { "ec_firmware_release", N_("EC firmware release") },
     };
-    hw_push(HWROW_SECTION, _("System & Firmware DMI"), "", 0);
+    hw_push(HWROW_SECTION, _("System & Firmware DMI"), 0, NULL);
     int any = 0;
     for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
         char val[160]; base_read_attr(HW_SYS_ROOT, "class/dmi/id", fields[i].file, val, sizeof val);
-        if (base_dmi_meaningful(val)) { hw_push(HWROW_KV, _(fields[i].label), val, THEME_FG); any = 1; }
+        if (base_dmi_meaningful(val)) { hw_push(HWROW_KV, _(fields[i].label), THEME_FG, "%s", val); any = 1; }
     }
-    if (!any) hw_push(HWROW_NOTE, "", _("No DMI firmware strings reported."), 0);
-    hw_push(HWROW_SECTION, _("Boot & Platform Security"), "", 0);
+    if (!any) hw_push(HWROW_NOTE, "", 0, "%s", _("No DMI firmware strings reported."));
+    hw_push(HWROW_SECTION, _("Boot & Platform Security"), 0, NULL);
     char path[256], val[160];
     base_read_attr(HW_SYS_ROOT, NULL, "firmware/efi/fw_platform_size", val, sizeof val);
-    hw_kvf(THEME_FG, _("Boot mode"), val[0] ? _("UEFI (%.16s-bit)") : _("Legacy BIOS / non-EFI"), val);
+    if (val[0]) hw_push(HWROW_KV, _("Boot mode"), THEME_FG, _("UEFI (%.16s-bit)"), val);
+    else hw_push(HWROW_KV, _("Boot mode"), THEME_FG, "%s", _("Legacy BIOS / non-EFI"));
     if (base_read_attr(HW_SYS_ROOT, NULL, "class/tpm/tpm0/tpm_version_major", val, sizeof val) == 0 && val[0])
-        hw_kvf(THEME_FG, _("TPM hardware"), "TPM %.16s.0", val);
-    if (base_read_attr(HW_PROC_ROOT, NULL, "cmdline", val, sizeof val) == 0 && val[0]) hw_push(HWROW_KV, _("Kernel cmdline"), val, THEME_FG);
+        hw_push(HWROW_KV, _("TPM hardware"), THEME_FG, "TPM %.16s.0", val);
+    if (base_read_attr(HW_PROC_ROOT, NULL, "cmdline", val, sizeof val) == 0 && val[0]) hw_push(HWROW_KV, _("Kernel cmdline"), THEME_FG, "%s", val);
     snprintf(path, sizeof path, "%s/modules", HW_PROC_ROOT);
     FILE *fm = fopen(path, "r");
     if (!fm) return;
     int nmods = 0;
     for (char ln[256]; fgets(ln, sizeof ln, fm);) nmods++;
-    fclose(fm); hw_kvf(THEME_FG, _("Kernel modules"), _("%d loaded modules"), nmods);
+    fclose(fm); hw_push(HWROW_KV, _("Kernel modules"), THEME_FG, _("%d loaded modules"), nmods);
 }
 
 static void hw_collect_summary(void)
 {
     load_about_summary(); power_refresh_devices();
-    hw_push(HWROW_SECTION, _("System Overview"), "", 0);
-    hw_push(HWROW_KV, _("Operating system"), about_os_ver[0] ? about_os_ver : "LOCachy", THEME_FG);
+    hw_push(HWROW_SECTION, _("System Overview"), 0, NULL);
+    hw_push(HWROW_KV, _("Operating system"), THEME_FG, "%s", about_os_ver[0] ? about_os_ver : "LOCachy");
     char hn[64] = "", kver[128], upbuf[64];
-    base_read_attr("/etc", NULL, "hostname", hn, sizeof hn); hw_push(HWROW_KV, _("Hostname"), hn, THEME_FG);
+    base_read_attr("/etc", NULL, "hostname", hn, sizeof hn); hw_push(HWROW_KV, _("Hostname"), THEME_FG, "%s", hn);
     struct utsname u;
     if (base_read_attr(HW_PROC_ROOT, NULL, "sys/kernel/osrelease", kver, sizeof kver) < 0 && uname(&u) == 0)
         snprintf(kver, sizeof kver, "%.80s (%.32s)", u.release, u.machine);
-    hw_push(HWROW_KV, _("Linux kernel"), kver, THEME_FG);
+    hw_push(HWROW_KV, _("Linux kernel"), THEME_FG, "%s", kver);
     if (base_read_attr(HW_PROC_ROOT, NULL, "uptime", upbuf, sizeof upbuf) == 0) {
         long s = (long)atof(upbuf);
-        hw_kvf(THEME_FG, _("Uptime"), _("%ldd %02ldh %02ldm"), s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
+        hw_push(HWROW_KV, _("Uptime"), THEME_FG, _("%ldd %02ldh %02ldm"), s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
     }
-    if (base_read_attr(HW_PROC_ROOT, NULL, "loadavg", upbuf, sizeof upbuf) == 0) hw_push(HWROW_KV, _("Load average"), upbuf, THEME_FG);
+    if (base_read_attr(HW_PROC_ROOT, NULL, "loadavg", upbuf, sizeof upbuf) == 0) hw_push(HWROW_KV, _("Load average"), THEME_FG, "%s", upbuf);
 
-    hw_push(HWROW_SECTION, _("Hardware Summary"), "", 0);
-    hw_push(HWROW_KV, _("Computer"), about_hw_model[0] ? about_hw_model : _("Generic x86_64 system"), THEME_FG);
-    hw_push(HWROW_KV, _("Processor"), about_cpu_brand, THEME_FG); hw_push(HWROW_KV, _("Memory"), about_mem_total, THEME_FG);
+    hw_push(HWROW_SECTION, _("Hardware Summary"), 0, NULL);
+    hw_push(HWROW_KV, _("Computer"), THEME_FG, "%s", about_hw_model[0] ? about_hw_model : _("Generic x86_64 system"));
+    hw_push(HWROW_KV, _("Processor"), THEME_FG, "%s", about_cpu_brand); hw_push(HWROW_KV, _("Memory"), THEME_FG, "%s", about_mem_total);
     for (int i = 0; i < npower_devs; i++) {
         const struct bat_device *b = &power_devs[i];
         if (b->is_peripheral) continue;
@@ -836,46 +825,57 @@ static void hw_collect_summary(void)
         if (b->is_offline_pack) snprintf(k, sizeof k, _("Spare pack (%.36s)"), b->model[0] ? b->model : b->pack_id);
         else snprintf(k, sizeof k, _("Battery %.36s"), b->name);
         if (b->health_pct > 0)
-            hw_kvf(THEME_FG, k, _("%d.%d%% (%s), health %.1f%% (%.1f / %.1f Wh)"),
-                   b->capacity_decipct / 10, b->capacity_decipct % 10, power_state_label(b->status),
-                   b->health_pct, b->energy_full_wh, b->energy_design_wh);
-        else hw_kvf(THEME_FG, k, "%d%% (%s)", b->capacity_pct, power_state_label(b->status));
+            hw_push(HWROW_KV, k, THEME_FG, _("%d.%d%% (%s), health %.1f%% (%.1f / %.1f Wh)"), b->capacity_decipct / 10, b->capacity_decipct % 10, power_state_label(b->status), b->health_pct, b->energy_full_wh, b->energy_design_wh);
+        else hw_push(HWROW_KV, k, THEME_FG, "%d%% (%s)", b->capacity_pct, power_state_label(b->status));
     }
 }
 
 /* --- Category cache, clipboard & ui_app shell (base/ui-app.c) --- */
 
-static int hw_live_category(int cat) { return cat == HWCAT_SENSORS || cat == HWCAT_CPU || cat == HWCAT_MEMORY; }
-static int hw_static_category(int cat) { return cat != HWCAT_SUMMARY && !hw_live_category(cat); }
+static void hw_collect_usb(void)
+{
+    const char *missing = _("lsusb (usbutils) is not installed.");
+    char *buf = hw_tool_capture((char *const[]){ HW_LSUSB, NULL }, 32768, &missing, NULL);
+    int count = 0;
+    hw_push(HWROW_SECTION, _("USB Bus & Devices"), 0, NULL);
+    for (char *rest = buf, *line; rest && *rest && (line = strsep(&rest, "\n"));) {
+        unsigned bus = 0, dev = 0, vid = 0, pid = 0; int off = 0;
+        if (sscanf(line, "Bus %u Device %u: ID %x:%x%n", &bus, &dev, &vid, &pid, &off) == 4) {
+            const char *desc = line + off + strspn(line + off, " \t");
+            char k[72]; snprintf(k, sizeof k, "Bus %03u:%03u %04x:%04x", bus, dev, vid, pid);
+            hw_push(HWROW_KV, k, THEME_FG, "%s", desc[0] ? desc : _("USB device")); count++;
+        }
+    }
+    free(buf);
+    if (!count) hw_push(HWROW_NOTE, "", 0, "%s", missing ? missing : _("No USB devices reported by lsusb."));
+}
+
+static const struct {
+    const char *title;
+    void (*collect)(void);
+    enum { HW_ON_OPEN, HW_LIVE, HW_CACHED } refresh;
+} hw_categories[NHWCATS] = {
+    [HWCAT_SUMMARY] = { N_("Summary"), hw_collect_summary, HW_ON_OPEN },
+    [HWCAT_CPU] = { N_("Processor"), hw_collect_cpu, HW_LIVE },
+    [HWCAT_MEMORY] = { N_("Memory & Slots"), hw_collect_memory, HW_LIVE },
+    [HWCAT_STORAGE] = { N_("Storage & SMART"), hw_collect_storage, HW_CACHED },
+    [HWCAT_GRAPHICS] = { N_("Graphics & Displays"), hw_collect_graphics, HW_CACHED },
+    [HWCAT_SENSORS] = { N_("Sensors (Live)"), hw_collect_sensors, HW_LIVE },
+    [HWCAT_PCI] = { N_("PCI & PCIe Bus"), NULL, HW_CACHED },
+    [HWCAT_USB] = { N_("USB Devices"), hw_collect_usb, HW_CACHED },
+    [HWCAT_NETWORK] = { N_("Network Adapters"), hw_collect_network, HW_CACHED },
+    [HWCAT_FIRMWARE] = { N_("Firmware & DMI"), hw_collect_firmware, HW_CACHED },
+};
+
 static void hw_forget_readings(void) { for (int i = 0; i < NHWCATS; i++) hw_cache[i].valid = 0; }
 
 static void hw_populate_category(int cat)
 {
-    static void (*const collectors[NHWCATS])(void) = {
-        hw_collect_summary, hw_collect_cpu, hw_collect_memory, hw_collect_storage, hw_collect_graphics,
-        hw_collect_sensors, NULL, NULL, hw_collect_network, hw_collect_firmware,
-    };
     struct hw_cat_cache *c = &hw_cache[cat]; hw_rows = c->rows;
     nhw_rows = c->valid ? c->nrows : 0;
     if (c->valid) return;
-    if (cat == HWCAT_PCI) hw_scan_lspci(0);
-    else if (cat == HWCAT_USB) {
-        const char *missing = _("lsusb (usbutils) is not installed.");
-        char *buf = hw_tool_capture((char *const[]){ HW_LSUSB, NULL }, 32768, &missing, NULL);
-        int count = 0;
-        hw_push(HWROW_SECTION, _("USB Bus & Devices"), "", 0);
-        for (char *rest = buf, *line; rest && *rest && (line = strsep(&rest, "\n"));) {
-            unsigned bus = 0, dev = 0, vid = 0, pid = 0; int off = 0;
-            if (sscanf(line, "Bus %u Device %u: ID %x:%x%n", &bus, &dev, &vid, &pid, &off) == 4) {
-                const char *desc = line + off + strspn(line + off, " \t");
-                char k[72]; snprintf(k, sizeof k, "Bus %03u:%03u %04x:%04x", bus, dev, vid, pid);
-                hw_push(HWROW_KV, k, desc[0] ? desc : _("USB device"), THEME_FG); count++;
-            }
-        }
-        free(buf);
-        if (!count) hw_push(HWROW_NOTE, "", missing ? missing : _("No USB devices reported by lsusb."), 0);
-    } else collectors[cat]();
-    if ((c->valid = hw_static_category(cat))) c->nrows = nhw_rows;
+    if (hw_categories[cat].collect) hw_categories[cat].collect(); else hw_scan_lspci(0);
+    if ((c->valid = hw_categories[cat].refresh == HW_CACHED)) c->nrows = nhw_rows;
 }
 
 static void copy_system_summary_action(void)
@@ -898,7 +898,7 @@ static void copy_system_summary_action(void)
 
 static void hw_update_sensor_spark(void)
 {
-    if (hw_cat != HWCAT_SENSORS || nhw_sensors <= 0) return;
+    if (hw_ui.sidebar_sel != HWCAT_SENSORS || nhw_sensors <= 0) return;
     int sel = hw_ui.list_sel;
     const struct hw_sensor *s = &hw_sensors[(sel >= 0 && sel < nhw_rows && hw_rows[sel].sensor_idx >= 0) ? hw_rows[sel].sensor_idx : 0];
     char id[120]; snprintf(id, sizeof id, "%.47s:%.63s", s->chip, s->label);
@@ -908,7 +908,7 @@ static void hw_update_sensor_spark(void)
 }
 
 static const char *hw_ui_sidebar_label(int i, char *buf, size_t size, void *arg)
-{ (void)buf; (void)size; (void)arg; return _(hwcat_names[i]); }
+{ (void)buf; (void)size; (void)arg; return _(hw_categories[i].title); }
 
 struct hw_plot_range { double lo, hi; uint32_t color; };
 static int hw_plot_sample(int x, int width, int pixel, struct settings_plot_point *pt, const void *arg)
@@ -922,7 +922,7 @@ static int hw_plot_sample(int x, int width, int pixel, struct settings_plot_poin
 static void hw_ui_draw_spark(struct ui_rect area, void *arg)
 {
     (void)arg;
-    if (hw_cat != HWCAT_SENSORS || nhw_sensors <= 0 || area.rows < 2 || area.cols < 30) return;
+    if (hw_ui.sidebar_sel != HWCAT_SENSORS || nhw_sensors <= 0 || area.rows < 2 || area.cols < 30) return;
     int sel = hw_ui.list_sel;
     const struct hw_sensor *s = &hw_sensors[(sel >= 0 && sel < nhw_rows && hw_rows[sel].sensor_idx >= 0) ? hw_rows[sel].sensor_idx : 0];
     uint32_t curve = theme_rgb(THEME_SUCCESS, SETTINGS_CHART_CHARGE_RGB);
@@ -973,31 +973,15 @@ static void hw_ui_sync_app(struct ui_app *app, void *arg)
 {
     (void)arg;
     app->list_count = nhw_rows;
-    app->timeout_ms = hw_pending ? 150 : hw_live_category(hw_cat) ? 1000 : 5000;
-    app->header_rows = (hw_cat == HWCAT_SENSORS && nhw_sensors > 0 && screen_rows() >= 22) ? 5 : 0;
-}
-
-static void hwinfo_draw(void)
-{
-    int sw = 22;
-    for (int i = 0; i < NHWCATS; i++) { int c = ui_cells(_(hwcat_names[i])) + 3; if (c > sw) sw = c; }
-    static struct ui_app_button btns[] = { { HW_BTN_BACK, NULL, 0 }, { HW_BTN_COPY, NULL, 0 }, { HW_BTN_REFRESH, NULL, 0 } };
-    btns[0].label = _("Back"); btns[1].label = _("Copy Report"); btns[2].label = _("Refresh");
-    hw_ui.bar_title = _("settings — Hardware Information"); hw_ui.sidebar_width = sw;
-    hw_ui.sidebar_count = NHWCATS; hw_ui.sidebar_sel = hw_cat; hw_ui.sidebar_label = hw_ui_sidebar_label;
-    hw_ui.draw_header = hw_ui_draw_spark; hw_ui.wheel_moves_sel = 1; hw_ui.draw_row = hw_ui_draw_row;
-    hw_ui.notice = notice; hw_ui.buttons = btns; hw_ui.nbuttons = sizeof btns / sizeof *btns; hw_ui.esc_exits = 1;
-    /* TRANSLATORS: Tab, r, Ctrl+C and Esc are key names; keep them. */
-    hw_ui.footer = _("Up/Down: select   Tab: pane   r: refresh   Ctrl+C: copy   Esc: back");
-    hw_ui.on_sync = hw_ui_sync_app;
-    ui_app_draw(&hw_ui);
+    app->timeout_ms = hw_pending ? 150 : hw_categories[app->sidebar_sel].refresh == HW_LIVE ? 1000 : 5000;
+    app->header_rows = (app->sidebar_sel == HWCAT_SENSORS && nhw_sensors > 0 && screen_rows() >= 22) ? 5 : 0;
 }
 
 static int hw_ui_on_tick(struct ui_app *app, void *arg)
 {
-    (void)app; (void)arg;
-    if (!hw_pending && !hw_live_category(hw_cat)) return UI_APP_CONT;
-    hw_pending = 0; hw_populate_category(hw_cat); hw_update_sensor_spark();
+    (void)arg;
+    if (!hw_pending && hw_categories[app->sidebar_sel].refresh != HW_LIVE) return UI_APP_CONT;
+    hw_pending = 0; hw_populate_category(app->sidebar_sel); hw_update_sensor_spark();
     return UI_APP_REDRAW;
 }
 
@@ -1006,10 +990,10 @@ static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
 {
     (void)ptr;
     if (ev == UI_APP_EV_SIDEBAR) {
-        hw_cat = index; app->list_sel = app->list_top = 0;
+        app->list_sel = app->list_top = 0;
         hw_pending = 1;
-        if (!hw_static_category(hw_cat) || hw_cache[hw_cat].valid) return hw_ui_on_tick(app, arg);
-        hw_rows = hw_cache[hw_cat].rows; nhw_rows = 0;
+        if (hw_categories[index].refresh != HW_CACHED || hw_cache[index].valid) return hw_ui_on_tick(app, arg);
+        hw_rows = hw_cache[index].rows; nhw_rows = 0;
         return UI_APP_REDRAW;
     }
     if (ev == UI_APP_EV_SELECT) { hw_update_sensor_spark(); return UI_APP_REDRAW; }
@@ -1017,7 +1001,7 @@ static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
     if (ev == UI_APP_EV_BUTTON && index == HW_BTN_REFRESH) { key = 'r'; ev = UI_APP_EV_KEY; }
     if ((ev == UI_APP_EV_BUTTON && index == HW_BTN_COPY) || (ev == UI_APP_EV_KEY && key_list_action(key, mods) == ACT_COPY)) {
         if (hw_pending) hw_ui_on_tick(app, arg);
-        char buf[16384]; size_t pos = (size_t)snprintf(buf, sizeof buf, "=== %s ===\n", _(hwcat_names[hw_cat]));
+        char buf[16384]; size_t pos = (size_t)snprintf(buf, sizeof buf, "=== %s ===\n", _(hw_categories[app->sidebar_sel].title));
         for (int i = 0; i < nhw_rows && pos + 200 < sizeof buf; i++) {
             const struct hw_row *r = &hw_rows[i];
             pos += (size_t)(r->kind == HWROW_SECTION ? snprintf(buf + pos, sizeof buf - pos, "\n[%s]\n", r->key) :
@@ -1025,7 +1009,7 @@ static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
                             snprintf(buf + pos, sizeof buf - pos, "  %-28s %s\n", r->key, r->val));
         }
         char msg[sizeof notice];
-        snprintf(msg, sizeof msg, _("Copied %s to clipboard."), _(hwcat_names[hw_cat]));
+        snprintf(msg, sizeof msg, _("Copied %s to clipboard."), _(hw_categories[app->sidebar_sel].title));
         settings_copy_clipboard(buf, pos, msg);
         return UI_APP_REDRAW;
     }
@@ -1039,13 +1023,29 @@ static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
     return UI_APP_CONT;
 }
 
+static const struct ui_app hw_template = {
+    .sidebar_count = NHWCATS, .sidebar_label = hw_ui_sidebar_label, .draw_header = hw_ui_draw_spark,
+    .wheel_moves_sel = 1, .draw_row = hw_ui_draw_row, .notice = notice, .esc_exits = 1,
+    .focus = UI_FOCUS_SIDEBAR, .on_sync = hw_ui_sync_app, .on_tick = hw_ui_on_tick,
+    .on_event = hw_ui_on_event, .on_help = pick_wrap_help,
+};
+
 static void hwinfo_page(void)
 {
-    hw_cat = HWCAT_SUMMARY; hw_spark_n = hw_pending = 0; hw_spark_key[0] = notice[0] = '\0';
-    hw_forget_readings(); hw_populate_category(hw_cat);
-    hw_ui = (struct ui_app){ .focus = UI_FOCUS_SIDEBAR, .on_tick = hw_ui_on_tick, .on_event = hw_ui_on_event,
-                             .on_help = pick_wrap_help };
-    hwinfo_draw();
+    struct ui_app_button btns[] = { { HW_BTN_BACK, _("Back"), 0 }, { HW_BTN_COPY, _("Copy Report"), 0 },
+                                    { HW_BTN_REFRESH, _("Refresh"), 0 } };
+    hw_spark_n = hw_pending = 0; hw_spark_key[0] = notice[0] = '\0';
+    hw_ui = hw_template;
+    hw_ui.sidebar_width = 22;
+    for (int i = 0; i < NHWCATS; i++) {
+        int width = ui_cells(_(hw_categories[i].title)) + 3;
+        if (width > hw_ui.sidebar_width) hw_ui.sidebar_width = width;
+    }
+    hw_ui.bar_title = _("settings — Hardware Information");
+    /* TRANSLATORS: Tab, r, Ctrl+C and Esc are key names; keep them. */
+    hw_ui.footer = _("Up/Down: select   Tab: pane   r: refresh   Ctrl+C: copy   Esc: back");
+    hw_ui.buttons = btns; hw_ui.nbuttons = sizeof btns / sizeof *btns;
+    hw_forget_readings(); hw_populate_category(hw_ui.sidebar_sel);
     if (ui_app_run(&hw_ui) == UI_FORM_QUIT) closing = 1;
     else if (!closing) notice[0] = '\0';
 }

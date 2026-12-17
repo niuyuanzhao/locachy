@@ -115,9 +115,9 @@ static void configure(void)
 }
 static void pattern(uint32_t seed)
 {
-    for (uint32_t y = 0; y < height; y++)
-        for (uint32_t x = 0; x < width; x++)
-            shadow[(uint64_t)y * width + x] =
+    for (uint32_t y = 0; y < drawing_surface->height; y++)
+        for (uint32_t x = 0; x < drawing_surface->width; x++)
+            drawing_surface->pixels[(uint64_t)y * drawing_surface->width + x] =
                 ((x * 7u + seed) & 255u) << 16 |
                 ((y * 11u + seed) & 255u) << 8 | ((x ^ y ^ seed) & 255u);
     mark_all();
@@ -134,17 +134,18 @@ static void verify_outputs(unsigned expected)
         CHECK(c.mode.hdisplay == o->mode.hdisplay && c.mode.vdisplay == o->mode.vdisplay);
         uint32_t dw = o->mode.hdisplay, dh = o->mode.vdisplay;
         uint32_t fw = dw, fh = dh;
-        if ((uint64_t)dw * height < (uint64_t)dh * width) fh = (uint64_t)dw * height / width;
-        else fw = (uint64_t)dh * width / height;
+        if ((uint64_t)dw * drawing_surface->height < (uint64_t)dh * drawing_surface->width)
+            fh = (uint64_t)dw * drawing_surface->height / drawing_surface->width;
+        else fw = (uint64_t)dh * drawing_surface->width / drawing_surface->height;
         uint32_t x0 = (dw - fw) / 2, y0 = (dh - fh) / 2;
         for (uint32_t y = 0; y < dh; y++) {
             const uint32_t *line = (const uint32_t *)(o->map + (uint64_t)y * o->pitch);
             for (uint32_t x = 0; x < dw; x++) {
                 uint32_t want = 0;
                 if (x >= x0 && x < x0 + fw && y >= y0 && y < y0 + fh) {
-                    uint32_t sx = (uint64_t)(x - x0) * width / fw;
-                    uint32_t sy = (uint64_t)(y - y0) * height / fh;
-                    want = shadow[(uint64_t)sy * width + sx];
+                    uint32_t sx = (uint64_t)(x - x0) * drawing_surface->width / fw;
+                    uint32_t sy = (uint64_t)(y - y0) * drawing_surface->height / fh;
+                    want = drawing_surface->pixels[(uint64_t)sy * drawing_surface->width + sx];
                 }
                 CHECK(line[x] == want);
             }
@@ -232,7 +233,7 @@ static void alternate_mode(void)
     destroy_output(card, &outputs[1]);
     outputs[1].mode = modes[k];
     free(modes);
-    CHECK(create_output(card, &outputs[1]) == NULL);
+    CHECK(dumb_create(card, outputs[1].mode.hdisplay, outputs[1].mode.vdisplay, &outputs[1].front, 1) == NULL);
     pattern(23);
     CHECK(set_crtc(card, &outputs[1]) == 0);
     verify_outputs(2);
@@ -371,15 +372,15 @@ static void resize_leases(void)
         card = -1;
         clear_outputs(-1);
         CHECK(screen_take(lease) && noutputs == 1);
-        uint32_t old_width = width, old_height = height;
-        CHECK(width == outputs[0].mode.hdisplay && height == outputs[0].mode.vdisplay);
+        uint32_t old_width = drawing_surface->width, old_height = drawing_surface->height;
+        CHECK(drawing_surface->width == outputs[0].mode.hdisplay && drawing_surface->height == outputs[0].mode.vdisplay);
         snprintf(resized_output, sizeof resized_output, "%s", outputs[0].name);
         resized_width = 1280;
         resized_height = 720;
         CHECK(old_width != 1280 || old_height != 720);
         int again = dup(card);
         CHECK(again >= 0 && screen_take(again));
-        CHECK(width == 1280 && height == 720);
+        CHECK(drawing_surface->width == 1280 && drawing_surface->height == 720);
         CHECK(screen_cols() == 160 && screen_rows() == 44);
         pattern(109);
         verify_outputs(1);
@@ -436,7 +437,7 @@ static void three_programs(void)
             clear_outputs(-1);
             for (int j = 0; j < 3; j++) if (j != i) close(leases[j]);
             CHECK(screen_take(leases[i]) && noutputs == 1);
-            CHECK(width == outputs[0].mode.hdisplay && height == outputs[0].mode.vdisplay);
+            CHECK(drawing_surface->width == outputs[0].mode.hdisplay && drawing_surface->height == outputs[0].mode.vdisplay);
             pattern((uint32_t)(31 + i * 71));
             verify_outputs(1);
             CHECK(write(ready[i][1], "R", 1) == 1);
@@ -531,7 +532,7 @@ int main(void)
     close(module);
     configure();
     CHECK(!screen_open("/font.psf"));
-    CHECK(card < 0 && shadow == NULL);
+    CHECK(card < 0 && drawing_surface->pixels == NULL);
     CHECK(screen_refresh() == 0);
     put("/config/vkms/mirror/connectors/o0/status", "1");
     put("/config/vkms/mirror/connectors/o1/status", "1");
@@ -540,7 +541,7 @@ int main(void)
     char name[32] = { 0 };
     struct drm_version v = { .name = name, .name_len = sizeof name - 1 };
     CHECK(ioctl(card, DRM_IOCTL_VERSION, &v) == 0 && strcmp(name, "vkms") == 0);
-    say("real DRM driver=%s logical=%ux%u", name, width, height);
+    say("real DRM driver=%s logical=%ux%u", name, drawing_surface->width, drawing_surface->height);
     pattern(11);
     verify_outputs(2);
     char crc[2][128];
@@ -555,24 +556,24 @@ int main(void)
     packages_kms();
     side_by_side();
     replay_event(events);
-    uint32_t *original = shadow;
-    uint32_t w = width, h = height;
+    uint32_t *original = drawing_surface->pixels;
+    uint32_t w = drawing_surface->width, h = drawing_surface->height;
     status(events, 1, "2", 1);
     status(events, 0, "2", 0);
-    CHECK(card >= 0 && shadow == original && width == w && height == h);
+    CHECK(card >= 0 && drawing_surface->pixels == original && drawing_surface->width == w && drawing_surface->height == h);
     status(events, 1, "1", 1);
     status(events, 0, "1", 2);
-    CHECK(shadow == original && width == w && height == h);
+    CHECK(drawing_surface->pixels == original && drawing_surface->width == w && drawing_surface->height == h);
     screen_release();
     CHECK(screen_refresh() == 1);
     verify_outputs(2);
-    CHECK(shadow == original && width == w && height == h);
+    CHECK(drawing_surface->pixels == original && drawing_surface->width == w && drawing_surface->height == h);
     close(events);
     CHECK(screen_extended(1) == 1 && screen_output_count() == 2);
     CHECK(screen_output_select(0) >= 0);
-    screen_fill_px(0, 0, (int)width, (int)height, 0xCC2200);
+    screen_fill_px(0, 0, (int)drawing_surface->width, (int)drawing_surface->height, 0xCC2200);
     CHECK(screen_output_select(1) >= 0);
-    screen_fill_px(0, 0, (int)width, (int)height, 0x0066CC);
+    screen_fill_px(0, 0, (int)drawing_surface->width, (int)drawing_surface->height, 0x0066CC);
     screen_flush();
     for (uint32_t i = 0; i < noutputs; i++) {
         uint32_t want = i == 0 ? 0xCC2200 : 0x0066CC;

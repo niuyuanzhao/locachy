@@ -42,17 +42,11 @@ static char service_name[40], host_name[48], code_txt[48], hostid_txt[48];
 static int paired_only;
 static AvahiAddress endpoint;
 
-static void quiet_log(AvahiLogLevel level, const char *text)
-{
-    (void)level;
-    (void)text; /* No untrusted network names or machine identity in logs. */
-}
+static void quiet_log(AvahiLogLevel level, const char *text) { (void)level; (void)text; }
 
 static void group_event(AvahiServer *s, AvahiSEntryGroup *g, AvahiEntryGroupState state, void *userdata)
 {
-    (void)s;
-    (void)g;
-    (void)userdata;
+    (void)s; (void)g; (void)userdata;
     if (state == AVAHI_ENTRY_GROUP_ESTABLISHED) {
         established = 1;
         failed |= sandboxed && send(STATUS, "ready", 5, MSG_NOSIGNAL) != 5;
@@ -81,19 +75,12 @@ static void server_event(AvahiServer *s, AvahiServerState state, void *userdata)
 static void owner_event(AvahiWatch *watch, int fd, AvahiWatchEvent events, void *userdata)
 {
     char byte;
-    (void)watch;
-    (void)events;
-    (void)userdata;
+    (void)watch; (void)events; (void)userdata;
     /* A byte or EOF asks the responder to withdraw its records. */
     if (recv(fd, &byte, 1, MSG_DONTWAIT) >= 0 || errno != EAGAIN) stopping = 1;
 }
 
-static void goodbye_done(AvahiTimeout *timeout, void *userdata)
-{
-    (void)timeout;
-    (void)userdata;
-    avahi_simple_poll_quit(loop);
-}
+static void goodbye_done(AvahiTimeout *timeout, void *userdata) { (void)timeout; (void)userdata; avahi_simple_poll_quit(loop); }
 
 int main(int argc, char **argv)
 {

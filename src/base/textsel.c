@@ -189,17 +189,12 @@ int textsel_pointer(const struct pointer_event *e, int may_start)
     return TEXTSEL_ON;
 }
 
-int textsel_copy_is_error(int status)
-{
-    return status != CLIPBOARD_OK && status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY;
-}
-
 static int copy_status(int primary, const char *text, char *msg, size_t size)
 {
     int status = text ? clipboard_set(primary, text, strlen(text)) : CLIPBOARD_FAILED;
     if (!msg || !size) return status;
     if (status != CLIPBOARD_OK) {
-        int error = textsel_copy_is_error(status);
+        int error = status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY;
         snprintf(msg, size, error ? _("Not copied: %s") : _("Partly copied: %s"), _(clipboard_error(status)));
         return status;
     }
@@ -223,14 +218,16 @@ static int copy_status(int primary, const char *text, char *msg, size_t size)
 int textsel_copy(int primary, const char *text, char *msg, size_t size)
 {
     int status = copy_status(primary, text, msg, size);
-    return status == CLIPBOARD_OK ? 0 : textsel_copy_is_error(status) ? 1 : 2;
+    return status == CLIPBOARD_OK ? 0 :
+           (status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY) ? 1 : 2;
 }
 
 void textsel_copy_notice(int status, const char *msg, void *arg)
 {
     struct ui_notice *n = arg;
+    int error = status != CLIPBOARD_OK && status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY;
     if (n && msg)
-        ui_notice_set(n, textsel_copy_is_error(status) ? THEME_ERROR : THEME_ACCENT_TEXT, "%s", msg);
+        ui_notice_set(n, error ? THEME_ERROR : THEME_ACCENT_TEXT, "%s", msg);
 }
 
 int textsel_copy_to_notice(int primary, const char *text, struct ui_notice *n)

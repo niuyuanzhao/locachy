@@ -155,10 +155,6 @@ static void wipe_secrets(void) { explicit_bzero(secret, sizeof secret); explicit
 static void close_fd(int *fd) { if (*fd >= 0) close(*fd); *fd = -1; }
 static int windowed(void) { const char *b = getenv("LOCACHY_BACKEND"); return b && !strcmp(b, "wayland"); }
 static void on_signal(int sig) { interrupted = sig; }
-static void console_take(void)
-{
-    if (base_console_take(STDIN_FILENO, &console_kb) == 0) console_fd = STDIN_FILENO;
-}
 static void restore(void)
 {
     wipe_secrets();
@@ -182,15 +178,22 @@ static int session_lock(void)
     lock_fd = fd;
     return 0;
 }
-static void take_pointer(void)
+static int take_screen(int open_screen)
 {
-    if (windowed()) return;
-    char paths[32][POINTER_PATH];
-    size_t n = 0;
-    pointer_open();
-    int *fds = pointer_lend(&n, paths, 32);
-    for (size_t i = 0; i < n; i++) pointer_take(fds[i], paths[i]);
-    free(fds);
+    if (base_console_take(STDIN_FILENO, &console_kb) == 0) console_fd = STDIN_FILENO;
+    if (!screen_open(BASE_FONT)) return 0;
+    if (open_screen) keys_leds(1);
+    keys_open();
+    if (!windowed()) {
+        char paths[32][POINTER_PATH];
+        size_t n = 0;
+        pointer_open();
+        int *fds = pointer_lend(&n, paths, 32);
+        for (size_t i = 0; i < n; i++) pointer_take(fds[i], paths[i]);
+        free(fds);
+    }
+    handed_screen = 0;
+    return 1;
 }
 /* A whole message: its last line is logged even without a newline. */
 static void log_text(const char *text)
@@ -200,8 +203,14 @@ static void log_text(const char *text)
     output_pane.top = (int)output_log.count;
 }
 /* Commit snapshot atomically; malformed replies never authorize repair. */
-static int read_snapshot(struct json_object *reply)
+static int parse_reply(const char *data, size_t len, int code)
 {
+    while (len > 0 && isspace((unsigned char)data[len - 1])) len--;
+    struct json_object *reply = jobj_parse_strict(data, len, 32, 1);
+    if (!reply) return 0;
+    struct json_object *ok = jobj_get(reply, "ok"), *out = jobj_get(reply, "output"), *err = jobj_get(reply, "error");
+    if (out && json_object_is_type(out, json_type_string)) log_text(json_object_get_string(out));
+    if (err && json_object_is_type(err, json_type_string) && json_object_get_string_len(err)) log_text(json_object_get_string(err));
     static struct snapshot next;
     memset(&next, 0, sizeof next);
     struct json_object *t = jobj_obj(reply, "target"), *l = jobj_obj(reply, "link");
@@ -224,43 +233,33 @@ static int read_snapshot(struct json_object *reply)
         { "active", JSON_F_BOOL, &next.active, 0, req },
         { "port", JSON_F_INT, &next.port, 0, req },
     };
-    if (!d || !a || jobj_decode_fields(t, target, sizeof target / sizeof *target) < 0 ||
-        jobj_decode_fields(l, link, sizeof link / sizeof *link) < 0 ||
-        (strcmp(next.state, "closed") && strcmp(next.state, "readonly") && strcmp(next.state, "readwrite")) ||
-        next.port < 0 || next.port > 65535 || (next.active && (!next.port || !next.address[0] || !next.fingerprint[0]))) return 0;
-    size_t nd = json_object_array_length(d), ni = json_object_array_length(a);
-    if (nd > ITEMS_MAX || ni > ITEMS_MAX) return 0;
+    size_t nd = d ? json_object_array_length(d) : ITEMS_MAX + 1, ni = a ? json_object_array_length(a) : ITEMS_MAX + 1;
+    int snap_ok = d && a && nd <= ITEMS_MAX && ni <= ITEMS_MAX &&
+                  jobj_decode_fields(t, target, sizeof target / sizeof *target) == 0 &&
+                  jobj_decode_fields(l, link, sizeof link / sizeof *link) == 0 &&
+                  (!strcmp(next.state, "closed") || !strcmp(next.state, "readonly") || !strcmp(next.state, "readwrite")) &&
+                  next.port >= 0 && next.port <= 65535 && (!next.active || (next.port && next.address[0] && next.fingerprint[0]));
     next.ndevices = (int)nd; next.ninterfaces = (int)ni;
-    for (size_t i = 0; i < nd; i++) {
+    for (size_t i = 0; snap_ok && i < nd; i++) {
         struct device *v = &next.devices[i];
         const struct json_field fields[] = {
             { "path", JSON_F_STR, v->path, sizeof v->path, text }, { "label", JSON_F_STR, v->label, sizeof v->label, text },
             { "uuid", JSON_F_STR, v->uuid, sizeof v->uuid, text }, { "model", JSON_F_STR, v->model, sizeof v->model, text },
             { "size", JSON_F_I64, &v->size, 0, req },
         };
-        if (jobj_decode_fields(json_object_array_get_idx(d, i), fields, sizeof fields / sizeof *fields) < 0 ||
-            strncmp(v->path, "/dev/", 5) || v->size < 0) return 0;
+        snap_ok = jobj_decode_fields(json_object_array_get_idx(d, i), fields, sizeof fields / sizeof *fields) == 0 &&
+                  !strncmp(v->path, "/dev/", 5) && v->size >= 0;
     }
-    for (size_t i = 0; i < ni; i++) {
+    for (size_t i = 0; snap_ok && i < ni; i++) {
         struct interface *v = &next.interfaces[i];
         const struct json_field fields[] = {
             { "name", JSON_F_STR, v->name, sizeof v->name, text }, { "address", JSON_F_STR, v->address, sizeof v->address, text },
             { "carrier", JSON_F_BOOL, &v->carrier, 0, req },
         };
-        if (jobj_decode_fields(json_object_array_get_idx(a, i), fields, sizeof fields / sizeof *fields) < 0 || !v->name[0]) return 0;
+        snap_ok = jobj_decode_fields(json_object_array_get_idx(a, i), fields, sizeof fields / sizeof *fields) == 0 && v->name[0];
     }
-    state = next;
-    return 1;
-}
-static int parse_reply(const char *data, size_t len, int code)
-{
-    while (len > 0 && isspace((unsigned char)data[len - 1])) len--;
-    struct json_object *reply = jobj_parse_strict(data, len, 32, 1);
-    if (!reply) return 0;
-    struct json_object *ok = jobj_get(reply, "ok"), *out = jobj_get(reply, "output"), *err = jobj_get(reply, "error");
-    if (out && json_object_is_type(out, json_type_string)) log_text(json_object_get_string(out));
-    if (err && json_object_is_type(err, json_type_string) && json_object_get_string_len(err)) log_text(json_object_get_string(err));
-    known = read_snapshot(reply);
+    if (snap_ok) state = next;
+    known = snap_ok;
     int success = ok && json_object_is_type(ok, json_type_boolean) && out && json_object_is_type(out, json_type_string) &&
                   err && json_object_is_type(err, json_type_string) && known && json_object_get_boolean(ok) && code == 0;
     if (success) tell(0, _("%s completed."), child.command);
@@ -296,12 +295,6 @@ static int launch_helper(void *opaque)
     execv(launch->argv[0], launch->argv);
     dprintf(STDERR_FILENO, "rescue: %s: %s\n", launch->argv[0], strerror(errno));
     return 127;
-}
-
-static void take_screen_back(void)
-{
-    if (!handed_screen) return;
-    console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0;
 }
 
 static int start_helper(const char *command, const char *argument, const char *password)
@@ -352,7 +345,7 @@ fail: {
     int error = errno;
     free(child.reply); child.reply = NULL;
     explicit_bzero(child.input, sizeof child.input);
-    take_screen_back();
+    if (handed_screen) take_screen(0);
     tell(1, terminal ? _("Cannot start %s: %s") : _("Cannot start rescue helper (%s): %s"), command, strerror(error));
     return 0;
 }
@@ -416,7 +409,7 @@ static void pump_child(void)
             tell(0, _("Rescue keyboard layout: %s. F2 can show a passphrase to check it."), keyboard);
         } else tell(1, "%s", _("Keyboard layout was not changed; check keytable output."));
     } else if (kind == HELPER_TERMINAL) {
-        take_screen_back();
+        if (handed_screen) take_screen(0);
         if (code != 0 || failed) { tell(1, _("%s failed (status %d); Rescue remains open."), child.command, code); log_text(notice); }
     } else {
         known = 0; notice_error = 0;
@@ -518,15 +511,6 @@ static int prompt_secret(const char *title, const char *subtitle, char *out, siz
     explicit_bzero(buf, sizeof buf);
     return ok;
 }
-static void apply_layout_name(const char *name)
-{
-    if (!name || !name[0] || strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.+") != strlen(name)) {
-        tell(1, "%s", _("Enter a standard console or XKB layout name.")); return;
-    }
-    snprintf(next_keyboard, sizeof next_keyboard, "%s", name);
-    unlink(RESCUE_KEYMAP_TMP);
-    start_helper("keytable", next_keyboard, NULL);
-}
 static const char *pick_label_cb(int i, char *buf, size_t size, void *arg)
 {
     if (!*(const int *)arg) {
@@ -566,123 +550,6 @@ static int run_confirm_yes(const char *title, const char *text, const char *yes_
     });
     if (r == UI_FORM_QUIT) { begin_exit(); return -1; }
     return r;
-}
-static void do_action(int which)
-{
-    if (which == A_EXIT) { begin_exit(); return; }
-    if (child.pid) { tell(1, "%s", _("Wait for the current operation, or Exit to stop it and clean up.")); return; }
-    if (which == A_SCAN || which == A_STATUS) { start_helper(which == A_SCAN ? "scan" : "status", NULL, NULL); return; }
-    if (which == A_NETWORK) {
-        start_helper("nmtui", _("Network configuration (nmtui) is open. Exit it to return to Rescue."), NULL);
-        return;
-    }
-    if (which == A_KEYMAP) {
-        if (windowed()) {
-            tell(0, "%s", _("In a Wayland window, change the keyboard layout in desktop settings; Rescue uses that window's keys."));
-            return;
-        }
-        static char keymap_names[KEYMAPS_MAX][KEYMAP_NAME_MAX];
-        static int nkeymap_names = -1;
-        if (nkeymap_names < 0) {
-            const char *dir = getenv("LOCACHY_KEYMAPS_DIR");
-            nkeymap_names = keys_list_keymaps(dir && dir[0] ? dir : RESCUE_KBD_KEYMAPS,
-                                              keymap_names, KEYMAPS_MAX - 1);
-            if (nkeymap_names < 0) nkeymap_names = 0;
-            int pos = 0;
-            while (pos < nkeymap_names && strcmp(keymap_names[pos], "us") < 0) pos++;
-            if (pos == nkeymap_names || strcmp(keymap_names[pos], "us")) {
-                memmove(keymap_names + pos + 1, keymap_names + pos, (size_t)(nkeymap_names - pos) * sizeof *keymap_names);
-                strcpy(keymap_names[pos], "us");
-                nkeymap_names++;
-            }
-        }
-        int init = 0, current = -1;
-        const char *items[KEYMAPS_MAX];
-        for (int i = 0; i < nkeymap_names; i++) {
-            items[i] = keymap_names[i];
-            if (!strcmp(items[i], keyboard)) init = current = i;
-        }
-        struct keymap_pick_ctx ctx = { 0 };
-        struct ui_edit query;
-        ui_edit_init(&query, NULL, ctx.typed, sizeof ctx.typed, NULL);
-        int chosen = ui_pick_strings(&(struct ui_pick){
-            .bar_title = _("Rescue"),
-            .subtitle = _("Type to filter; F2: US   F3: Japanese JIS   F4: custom   Enter: apply   Esc: cancel"),
-            .query = &query, .filterable = 1, .show_back = 1, .current = &current,
-            .on_key = keymap_key_cb, .on_help = help_cb, .arg = &ctx, .modal = { .wait = modal_wait_cb },
-        }, _("Keyboard layout"), items, nkeymap_names, init);
-        if (chosen == UI_FORM_QUIT) { begin_exit(); return; }
-        if (ctx.quick) apply_layout_name(ctx.quick);
-        else if (chosen >= 0) {
-            const char *pick = items[chosen];
-            for (int i = 0; ctx.typed[0] && i < nkeymap_names; i++)
-                if (!strcmp(items[i], ctx.typed)) { pick = items[i]; break; }
-            apply_layout_name(pick);
-        } else tell(0, "%s", _("Cancelled; nothing was requested."));
-        return;
-    }
-    if (!known) { tell(1, "%s", _("State is not verified. Rescan or inspect status first.")); return; }
-    if (which == A_CLOSE) { start_helper("close-target", NULL, NULL); return; }
-    if (which == A_STOP_LINK) { start_helper("stop-link", NULL, NULL); return; }
-    if (which == A_UNLOCK || which == A_START_LINK) {
-        int link = which == A_START_LINK, chosen = -1;
-        if (link ? state.active : strcmp(state.state, "closed") != 0) {
-            tell(1, "%s", link ? _("The debug link is already active. Stop it before selecting another interface.") :
-                                 _("Close the current target before selecting another."));
-            return;
-        }
-        int count = link ? state.ninterfaces : state.ndevices;
-        if (!count) {
-            tell(1, "%s", link ? _("No eligible wired interface was found. Rescan after attaching one.") :
-                                 _("No encrypted target was found. Rescan after attaching its disk."));
-            return;
-        }
-        int r = ui_pick_run(&(struct ui_pick){
-            .bar_title = _("Rescue"), .title = link ? _("Choose the dedicated wired debug interface") :
-                                                       _("Choose the encrypted target (read-only unlock)"),
-            .count = count, .filterable = 1, .show_back = 1, .label = pick_label_cb,
-            .on_help = help_cb, .arg = &link, .modal = { .wait = modal_wait_cb },
-        }, &chosen);
-        if (r == UI_FORM_QUIT) { begin_exit(); return; }
-        count = link ? state.ninterfaces : state.ndevices;
-        if (r != 1 || chosen < 0 || chosen >= count) { tell(0, "%s", _("Cancelled; nothing was requested.")); return; }
-        char pending[256];
-        snprintf(pending, sizeof pending, "%s", link ? state.interfaces[chosen].name : state.devices[chosen].path);
-        notice[0] = '\0';
-        if (!link) {
-            if (prompt_secret(_("Disk passphrase (read-only unlock)"), pending, secret, sizeof secret, 0)) {
-                start_helper("unlock-readonly", pending, secret); wipe_secrets();
-            }
-            return;
-        }
-        for (;;) {
-            if (!prompt_secret(_("New debug-link password (at least 12 characters)"), pending, first_secret, sizeof first_secret, 12) ||
-                !prompt_secret(_("Repeat the debug-link password"), pending, secret, sizeof secret, 0)) { wipe_secrets(); return; }
-            if (strcmp(secret, first_secret) == 0) { start_helper("start-link", pending, secret); wipe_secrets(); return; }
-            wipe_secrets();
-            tell(1, "%s", _("The passwords did not match. Set the debug-link password again."));
-        }
-    } else if (which == A_REPAIR) {
-        if (state.repair_blocked) {
-            tell(1, _("Repair is blocked: %s"), state.esp_reason[0] ? state.esp_reason : _("the target ESP is not uniquely identified"));
-            return;
-        }
-        if (strcmp(state.state, "readonly")) { tell(1, "%s", _("First unlock and inspect the target read-only.")); return; }
-        char body[768];
-        snprintf(body, sizeof body, "%s | UUID %s\n\n%s\n%s", state.device, state.uuid,
-                 _("The read-only target will close and reopen read/write."),
-                 _("The next screen asks for the disk passphrase again. Y explicitly authorizes writes."));
-        int ok = run_confirm_yes(_("Enable write repairs on this target?"), body, _("Y: enable repair"), _("N: cancel"));
-        if (ok < 0) return;
-        if (!ok) { tell(0, "%s", _("Cancelled; nothing was requested.")); return; }
-        notice[0] = '\0';
-        if (prompt_secret(_("Disk passphrase (confirmed write repair)"), state.device, secret, sizeof secret, 0)) {
-            start_helper("enable-repair", "--confirm", secret); wipe_secrets();
-        }
-    } else if (which == A_TERMINAL) {
-        if (strcmp(state.state, "readwrite")) { tell(1, "%s", _("Target terminal requires explicitly enabled read/write repair.")); return; }
-        start_helper("target-terminal", _("Target terminal is open. Exit it to return to Rescue."), NULL);
-    }
 }
 __attribute__((format(printf, 2, 3)))
 static void status_line(int width, const char *fmt, ...)
@@ -867,7 +734,119 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
         return done ? UI_APP_EXIT : UI_APP_REDRAW;
     }
     if (ev == UI_APP_EV_ACTIVATE || (app->focus == UI_FOCUS_LIST && (key == '\n' || key == ' '))) {
-        do_action(ev == UI_APP_EV_ACTIVATE ? index : app->list_sel);
+        int which = ev == UI_APP_EV_ACTIVATE ? index : app->list_sel;
+        if (which == A_EXIT) begin_exit();
+        else if (child.pid) tell(1, "%s", _("Wait for the current operation, or Exit to stop it and clean up."));
+        else if (which == A_SCAN || which == A_STATUS) start_helper(which == A_SCAN ? "scan" : "status", NULL, NULL);
+        else if (which == A_NETWORK) start_helper("nmtui", _("Network configuration (nmtui) is open. Exit it to return to Rescue."), NULL);
+        else if (which == A_KEYMAP) {
+            if (windowed()) {
+                tell(0, "%s", _("In a Wayland window, change the keyboard layout in desktop settings; Rescue uses that window's keys."));
+            } else {
+                static char keymap_names[KEYMAPS_MAX][KEYMAP_NAME_MAX];
+                static int nkeymap_names = -1;
+                if (nkeymap_names < 0) {
+                    const char *dir = getenv("LOCACHY_KEYMAPS_DIR");
+                    nkeymap_names = keys_list_keymaps(dir && dir[0] ? dir : RESCUE_KBD_KEYMAPS, keymap_names, KEYMAPS_MAX - 1);
+                    if (nkeymap_names < 0) nkeymap_names = 0;
+                    int pos = 0;
+                    while (pos < nkeymap_names && strcmp(keymap_names[pos], "us") < 0) pos++;
+                    if (pos == nkeymap_names || strcmp(keymap_names[pos], "us")) {
+                        memmove(keymap_names + pos + 1, keymap_names + pos, (size_t)(nkeymap_names - pos) * sizeof *keymap_names);
+                        strcpy(keymap_names[pos], "us");
+                        nkeymap_names++;
+                    }
+                }
+                int init = 0, current = -1;
+                const char *items[KEYMAPS_MAX];
+                for (int i = 0; i < nkeymap_names; i++) {
+                    items[i] = keymap_names[i];
+                    if (!strcmp(items[i], keyboard)) init = current = i;
+                }
+                struct keymap_pick_ctx ctx = { 0 };
+                struct ui_edit query;
+                ui_edit_init(&query, NULL, ctx.typed, sizeof ctx.typed, NULL);
+                int chosen = ui_pick_strings(&(struct ui_pick){
+                    .bar_title = _("Rescue"),
+                    .subtitle = _("Type to filter; F2: US   F3: Japanese JIS   F4: custom   Enter: apply   Esc: cancel"),
+                    .query = &query, .filterable = 1, .show_back = 1, .current = &current,
+                    .on_key = keymap_key_cb, .on_help = help_cb, .arg = &ctx, .modal = { .wait = modal_wait_cb },
+                }, _("Keyboard layout"), items, nkeymap_names, init);
+                if (chosen == UI_FORM_QUIT) begin_exit();
+                else {
+                    const char *pick = ctx.quick ? ctx.quick : chosen >= 0 ? items[chosen] : NULL;
+                    for (int i = 0; !ctx.quick && chosen >= 0 && ctx.typed[0] && i < nkeymap_names; i++)
+                        if (!strcmp(items[i], ctx.typed)) { pick = items[i]; break; }
+                    if (!pick) tell(0, "%s", _("Cancelled; nothing was requested."));
+                    else if (!pick[0] || strspn(pick, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.+") != strlen(pick))
+                        tell(1, "%s", _("Enter a standard console or XKB layout name."));
+                    else {
+                        snprintf(next_keyboard, sizeof next_keyboard, "%s", pick);
+                        unlink(RESCUE_KEYMAP_TMP);
+                        start_helper("keytable", next_keyboard, NULL);
+                    }
+                }
+            }
+        } else if (!known) tell(1, "%s", _("State is not verified. Rescan or inspect status first."));
+        else if (which == A_CLOSE || which == A_STOP_LINK)
+            start_helper(which == A_CLOSE ? "close-target" : "stop-link", NULL, NULL);
+        else if (which == A_UNLOCK || which == A_START_LINK) {
+            int link = which == A_START_LINK, chosen = -1, count = link ? state.ninterfaces : state.ndevices;
+            if (link ? state.active : strcmp(state.state, "closed") != 0)
+                tell(1, "%s", link ? _("The debug link is already active. Stop it before selecting another interface.") :
+                                     _("Close the current target before selecting another."));
+            else if (!count)
+                tell(1, "%s", link ? _("No eligible wired interface was found. Rescan after attaching one.") :
+                                     _("No encrypted target was found. Rescan after attaching its disk."));
+            else {
+                int r = ui_pick_run(&(struct ui_pick){
+                    .bar_title = _("Rescue"), .title = link ? _("Choose the dedicated wired debug interface") :
+                                                               _("Choose the encrypted target (read-only unlock)"),
+                    .count = count, .filterable = 1, .show_back = 1, .label = pick_label_cb,
+                    .on_help = help_cb, .arg = &link, .modal = { .wait = modal_wait_cb },
+                }, &chosen);
+                count = link ? state.ninterfaces : state.ndevices;
+                if (r == UI_FORM_QUIT) begin_exit();
+                else if (r != 1 || chosen < 0 || chosen >= count) tell(0, "%s", _("Cancelled; nothing was requested."));
+                else {
+                    char pending[256];
+                    snprintf(pending, sizeof pending, "%s", link ? state.interfaces[chosen].name : state.devices[chosen].path);
+                    notice[0] = '\0';
+                    if (!link) {
+                        if (prompt_secret(_("Disk passphrase (read-only unlock)"), pending, secret, sizeof secret, 0)) {
+                            start_helper("unlock-readonly", pending, secret); wipe_secrets();
+                        }
+                    } else for (;;) {
+                        if (!prompt_secret(_("New debug-link password (at least 12 characters)"), pending, first_secret, sizeof first_secret, 12) ||
+                            !prompt_secret(_("Repeat the debug-link password"), pending, secret, sizeof secret, 0)) { wipe_secrets(); break; }
+                        if (!strcmp(secret, first_secret)) { start_helper("start-link", pending, secret); wipe_secrets(); break; }
+                        wipe_secrets();
+                        tell(1, "%s", _("The passwords did not match. Set the debug-link password again."));
+                    }
+                }
+            }
+        } else if (which == A_REPAIR) {
+            if (state.repair_blocked)
+                tell(1, _("Repair is blocked: %s"), state.esp_reason[0] ? state.esp_reason : _("the target ESP is not uniquely identified"));
+            else if (strcmp(state.state, "readonly")) tell(1, "%s", _("First unlock and inspect the target read-only."));
+            else {
+                char body[768];
+                snprintf(body, sizeof body, "%s | UUID %s\n\n%s\n%s", state.device, state.uuid,
+                         _("The read-only target will close and reopen read/write."),
+                         _("The next screen asks for the disk passphrase again. Y explicitly authorizes writes."));
+                int ok = run_confirm_yes(_("Enable write repairs on this target?"), body, _("Y: enable repair"), _("N: cancel"));
+                if (ok == 0) tell(0, "%s", _("Cancelled; nothing was requested."));
+                else if (ok > 0) {
+                    notice[0] = '\0';
+                    if (prompt_secret(_("Disk passphrase (confirmed write repair)"), state.device, secret, sizeof secret, 0)) {
+                        start_helper("enable-repair", "--confirm", secret); wipe_secrets();
+                    }
+                }
+            }
+        } else if (which == A_TERMINAL) {
+            if (strcmp(state.state, "readwrite")) tell(1, "%s", _("Target terminal requires explicitly enabled read/write repair."));
+            else start_helper("target-terminal", _("Target terminal is open. Exit it to return to Rescue."), NULL);
+        }
         if (handed_screen) { app->dirty = 0; return UI_APP_CONT; }
         return done ? UI_APP_EXIT : UI_APP_REDRAW;
     }
@@ -902,8 +881,7 @@ int main(void)
     if (session_lock() < 0) { fprintf(stderr, "rescue: cannot lock the private UI session (another Rescue may be running)\n"); return 1; }
     atexit(restore); signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_signal); signal(SIGINT, on_signal); signal(SIGHUP, on_signal); signal(SIGQUIT, on_signal);
-    base_language_reload(); console_take();
-    if (!screen_open(BASE_FONT)) { fprintf(stderr, "rescue: no screen to use\n"); restore(); return 1; }
+    base_language_reload();
     if (ui_log_init(&output_log, &(struct ui_log_spec){
             .max_lines = LOG_MAX, .max_line = LINE_MAXIMUM - 1,
             .flags = UI_LOG_CR_RECORD | UI_LOG_SANITIZE,
@@ -912,7 +890,7 @@ int main(void)
         restore();
         return 1;
     }
-    keys_leds(1); keys_open(); take_pointer();
+    if (!take_screen(1)) { fprintf(stderr, "rescue: no screen to use\n"); ui_log_dispose(&output_log); restore(); return 1; }
     const char *layout_name = keys_layout_name("console");
     snprintf(keyboard, sizeof keyboard, "%s", windowed() ? _("desktop window layout") : layout_name ? layout_name : "us");
     say("rescue: started"); start_helper("status", NULL, NULL);

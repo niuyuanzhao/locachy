@@ -45,41 +45,6 @@ static int map_has_dst(const struct base_fd_map *map, size_t n, int dst)
     return 0;
 }
 
-static int close_unmapped(const struct base_fd_map *map, size_t n, int from, int protected)
-{
-    if (from < 0) return 0;
-#ifdef SYS_close_range
-    for (unsigned first = (unsigned)from;;) {
-        unsigned next = protected >= 0 && (unsigned)protected >= first ? (unsigned)protected : UINT_MAX;
-        for (size_t i = 0; i < n; i++) {
-            unsigned dst = (unsigned)map[i].dst;
-            if (dst >= first && dst < next) next = dst;
-        }
-        if (next > first && syscall(SYS_close_range, first, next == UINT_MAX ? next : next - 1, 0) < 0) {
-            if (errno != ENOSYS && errno != EINVAL) return -1;
-            break;
-        }
-        if (next == UINT_MAX) return 0;
-        first = next + 1;
-    }
-#endif
-    DIR *d = opendir("/proc/self/fd");
-    if (!d) return -1;
-    int error = 0, scan = dirfd(d);
-    for (;;) {
-        errno = 0;
-        struct dirent *e = readdir(d);
-        if (!e) { error = errno; break; }
-        char *end;
-        long fd = strtol(e->d_name, &end, 10);
-        if (end == e->d_name || *end || fd < from || fd > INT_MAX || fd == scan || fd == protected) continue;
-        if (!map_has_dst(map, n, (int)fd)) close((int)fd);
-    }
-    closedir(d);
-    if (error) { errno = error; return -1; }
-    return 0;
-}
-
 static int prepare_fds(const struct base_fd_map *map, size_t n, int from, int protected)
 {
     int floor = map_ceiling(map, n);
@@ -118,7 +83,37 @@ done: {
     while (saved) if (copies[--saved] >= 0) close(copies[saved]);
     free(copies);
     if (rc < 0) { errno = error; return -1; }
-    return close_unmapped(map, n, from, protected);
+    if (from < 0) return 0;
+#ifdef SYS_close_range
+    for (unsigned first = (unsigned)from;;) {
+        unsigned next = protected >= 0 && (unsigned)protected >= first ? (unsigned)protected : UINT_MAX;
+        for (size_t i = 0; i < n; i++) {
+            unsigned dst = (unsigned)map[i].dst;
+            if (dst >= first && dst < next) next = dst;
+        }
+        if (next > first && syscall(SYS_close_range, first, next == UINT_MAX ? next : next - 1, 0) < 0) {
+            if (errno != ENOSYS && errno != EINVAL) return -1;
+            break;
+        }
+        if (next == UINT_MAX) return 0;
+        first = next + 1;
+    }
+#endif
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int derr = 0, scan = dirfd(d);
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) { derr = errno; break; }
+        char *end;
+        long fd = strtol(e->d_name, &end, 10);
+        if (end == e->d_name || *end || fd < from || fd > INT_MAX || fd == scan || fd == protected) continue;
+        if (!map_has_dst(map, n, (int)fd)) close((int)fd);
+    }
+    closedir(d);
+    if (derr) { errno = derr; return -1; }
+    return 0;
 }
 }
 

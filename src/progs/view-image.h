@@ -8,10 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The ImageMagick coder of an image: by its first n bytes, or else by its
- * name; NULL if it is none of these. */
-const char *magick_coder_content(const unsigned char *m, size_t n);
-const char *magick_coder_name(const char *name);
+/* Allowlisted coder by optional magic bytes, then optional split suffix. */
+const char *magick_coder(const unsigned char *m, size_t n, const char *suffix);
 
 /* ImageMagick started with view-render's security policy: 1, or 0 if the
  * policy could not be set (then nothing is read). */

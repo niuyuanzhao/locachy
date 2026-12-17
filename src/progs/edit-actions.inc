@@ -9,25 +9,12 @@
  * under the menu and submenu those files give it. Items edit has that Kate
  * keeps out of its menus (they only have shortcuts there) are put with their
  * kind, so that each stays reachable. */
-/* Their Alt keys are EDITOR_MNEMONICS (edit.c): &File, &Edit, Sele&ction,
- * &Go, &View, &LSP Client, &Tools, Sess&ions. */
-enum { MENU_FILE, MENU_EDIT, MENU_SELECTION, MENU_GO, MENU_VIEW, MENU_LSP, MENU_TOOLS, MENU_SESSIONS,
-       EDITOR_MENUS,
-       /* The submenus. */
-       SUB_FIND_VARIANTS = EDITOR_MENUS, SUB_BOOKMARKS, SUB_SPLIT_VIEW, SUB_TOOL_VIEWS, SUB_WORD_WRAP, SUB_BORDERS,
-       SUB_CODE_FOLDING, FIRST_SHORTCUTS };
-
-static const char *const editor_titles[] = {
-    [MENU_FILE] = N_("File"), [MENU_EDIT] = N_("Edit"), [MENU_SELECTION] = N_("Selection"),
-    [MENU_LSP] = N_("LSP Client"), [MENU_TOOLS] = N_("Tools"), [MENU_SESSIONS] = N_("Sessions"),
+static const struct { const char *title; int alt; } editor_titles[] = {
+    [MENU_FILE] = { N_("File"), 'f' }, [MENU_EDIT] = { N_("Edit"), 'e' },
+    [MENU_SELECTION] = { N_("Selection"), 'c' }, [MENU_GO] = { NULL, 'g' },
+    [MENU_VIEW] = { NULL, 'v' }, [MENU_LSP] = { N_("LSP Client"), 'l' },
+    [MENU_TOOLS] = { N_("Tools"), 't' }, [MENU_SESSIONS] = { N_("Sessions"), 'i' },
 };
-
-static const char *editor_menu_title(int menu)
-{
-    if (menu == MENU_GO) return C_("menu", "Go");
-    if (menu == MENU_VIEW) return C_("menu", "View");
-    return _(editor_titles[menu]);
-}
 
 /* These constraints describe menu availability; key handlers retain their own focus rules. */
 static unsigned editor_command_state(int id, void *arg)
@@ -83,8 +70,8 @@ static const struct ui_command sub_find_variants_rows[] = {
 static const struct ui_command sub_bookmarks_rows[] = {
     { .id = EA_SET_BOOKMARK, .name = N_("Toggle Bookmark"), .shortcut = "Ctrl+B", .state = editor_command_state, .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { 'b', KEYS_CTRL } }, .nchords = 1 },
     { .id = EA_CLEAR_BOOKMARKS, .name = N_("Clear All Bookmarks"), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
-    { .id = EA_PREV_BOOKMARK, .shortcut = "Alt+PgUp", .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_PGUP, KEYS_ALT } }, .nchords = 1 },
-    { .id = EA_NEXT_BOOKMARK, .shortcut = "Alt+PgDown", .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_PGDN, KEYS_ALT } }, .nchords = 1 },
+    { .id = EA_PREV_BOOKMARK, .name = N_("Previous Bookmark"), .shortcut = "Alt+PgUp", .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_PGUP, KEYS_ALT } }, .nchords = 1 },
+    { .id = EA_NEXT_BOOKMARK, .name = N_("Next Bookmark"), .shortcut = "Alt+PgDown", .projections = UI_CMD_MENU, .chords = (const struct ui_chord[]){ { K_PGDN, KEYS_ALT } }, .nchords = 1 },
 };
 static const struct ui_command sub_split_view_rows[] = {
     { .id = EA_PREV_VIEW, .name = N_("Previous Split View"), .shortcut = "Shift+F8", .state = editor_command_state, .projections = UI_CMD_MENU | EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_F1 + 7, KEYS_SHIFT } }, .nchords = 1 },
@@ -197,15 +184,15 @@ static const struct ui_command menu_sessions_rows[] = {
     { .id = EA_SESSION_MANAGE, .name = N_("Manage Sessions..."), .shortcut = "", .state = editor_command_state, .projections = UI_CMD_MENU },
 };
 static const struct ui_command editor_keys_rows[] = {
-    { .id = EA_LSP_METHOD + ED_LSP_COMPLETION, .projections = EDITOR_WINDOW,
+    { .id = EA_LSP_METHOD + ED_LSP_COMPLETION, .name = N_("Code Completion"), .shortcut = "Ctrl+Alt+Space", .projections = EDITOR_WINDOW,
       .chords = (const struct ui_chord[]){ { ' ', KEYS_CTRL | KEYS_ALT }, { ' ', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT } }, .nchords = 2 },
-    { .id = EA_LSP_METHOD + ED_LSP_DEFINITION, .projections = EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_F1 + 11, 0 } }, .nchords = 1 },
-    { .id = EA_LSP_METHOD + ED_LSP_DECLARATION, .projections = EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_F1 + 11, KEYS_SHIFT } }, .nchords = 1 },
-    { .id = EA_LSP_METHOD + ED_LSP_RENAME, .projections = EDITOR_WINDOW,
+    { .id = EA_LSP_METHOD + ED_LSP_DEFINITION, .name = N_("Go to Definition"), .shortcut = "F12", .projections = EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_F1 + 11, 0 } }, .nchords = 1 },
+    { .id = EA_LSP_METHOD + ED_LSP_DECLARATION, .name = N_("Go to Declaration"), .shortcut = "Shift+F12", .projections = EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { K_F1 + 11, KEYS_SHIFT } }, .nchords = 1 },
+    { .id = EA_LSP_METHOD + ED_LSP_RENAME, .name = N_("Rename Symbol"), .shortcut = "Ctrl+F2", .projections = EDITOR_WINDOW,
       .chords = (const struct ui_chord[]){ { K_F1 + 1, KEYS_CTRL }, { K_F1 + 1, KEYS_CTRL | KEYS_ALT }, { K_F1 + 1, KEYS_CTRL | KEYS_SHIFT }, { K_F1 + 1, KEYS_CTRL | KEYS_ALT | KEYS_SHIFT } }, .nchords = 4 },
-    { .id = EA_LSP_METHOD + ED_LSP_CODE_ACTION, .projections = EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { '.', KEYS_CTRL } }, .nchords = 1 },
-    { .id = EA_DELETE_LINES, .chords = (const struct ui_chord[]){ { 'k', KEYS_CTRL }, { 'k', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 2 },
-    { .id = EA_CONTEXT_MENU, .projections = EDITOR_WINDOW, .action = ACT_CONTEXT_MENU },
+    { .id = EA_LSP_METHOD + ED_LSP_CODE_ACTION, .name = N_("Code Actions"), .shortcut = "Ctrl+.", .projections = EDITOR_WINDOW, .chords = (const struct ui_chord[]){ { '.', KEYS_CTRL } }, .nchords = 1 },
+    { .id = EA_DELETE_LINES, .name = N_("Delete the Line"), .shortcut = "Ctrl+K", .chords = (const struct ui_chord[]){ { 'k', KEYS_CTRL }, { 'k', KEYS_CTRL | KEYS_SHIFT } }, .nchords = 2 },
+    { .id = EA_CONTEXT_MENU, .name = N_("The Edit menu"), .shortcut = "Shift+F10", .projections = EDITOR_WINDOW, .action = ACT_CONTEXT_MENU },
 };
 
 static const struct ui_command_set editor_sets[] = {
@@ -273,7 +260,27 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     struct tab *t = tab_of(space);
     switch (action) {
     case EA_NEW: new_document(); break;
-    case EA_OPEN: open_dialog(); break;
+    case EA_OPEN: {
+        char dir[PATH_MAX], path[PATH_MAX];
+        picker_start_dir(t ? t->doc : NULL, dir, sizeof dir);
+        /* TRANSLATORS: (Enter) is the key to choose a file in the file picker; keep it. */
+        if (!files_pick(dir, NULL, "", _("Open File: choose a file (Enter)."), path, sizeof path)) break;
+        struct stat st;
+        file_as_user(1);
+        int big = stat(path, &st) == 0 && st.st_size > 10L * 1024 * 1024;
+        file_as_user(0);
+        if (big) {
+            const char *const go[] = { _("C&ontinue"), _("Stop") };
+            char text[PATH_MAX + 300];
+            snprintf(text, sizeof text,
+                     _("You are attempting to open one or more large files:\n  %s (%lldMB)\nDo you want to proceed?\n"
+                       "Beware that edit may stop responding for some time when opening large files."),
+                     strrchr(path, '/') + 1, (long long)(st.st_size / 1024 / 1024));
+            if (ask(_("Opening Large File"), text, go, 2, 0, 1) != 0) break;
+        }
+        open_file(path);
+        break;
+    }
     case EA_SAVE: if (t) save(t->doc); break;
     case EA_SAVE_AS: if (t) save_as(t->doc); break;
     case EA_SAVE_ALL: for (int i = 0; i < ndocs; i++) if (doc_modified(docs[i])) save(docs[i]); break;
@@ -291,7 +298,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_COPY: if (t) copy_selection(t, 0, 0); break;
     case EA_PASTE: case EA_PASTE_SELECTION: if (t) paste(space, t, action == EA_PASTE_SELECTION); break;
     case EA_OVERWRITE: if (t) t->doc->overwrite = !t->doc->overwrite; break;
-    case EA_SELECT_ALL: if (t) { mc_clear(t); t->anchor = 0; t->cursor = doc_len(t->doc); set_primary(t); } break;
+    case EA_SELECT_ALL: if (t) { mc_clear(t); t->anchor = 0; t->cursor = doc_len(t->doc); copy_selection(t, 0, 1); } break;
     case EA_DESELECT: if (t) mc_deselect(t); break;
     case EA_SPLIT_V: case EA_SPLIT_H: split_direction(action == EA_SPLIT_V); break;
     case EA_TOGGLE_SPLIT: edit_layout_toggle(&view_layout, active); break;
@@ -318,18 +325,36 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_MINIMAP: if (t) { t->minimap = !t->minimap; show_cursor(active, t, 0); } break;
     case EA_FIND: case EA_REPLACE: if (t) open_search(action == EA_REPLACE); break;
     case EA_NEXT_MATCH: case EA_PREV_MATCH:
-        if (t) { if (!bar.find.s[0]) open_search(0); else find_or_replace(active, action == EA_PREV_MATCH, NULL); }
+        if (t) { if (!bar.find.text[0]) open_search(0); else find_or_replace(active, action == EA_PREV_MATCH, NULL); }
         break;
-    case EA_FIND_SELECTED: case EA_FIND_SELECTED_BACK: if (t) find_selected(active, action == EA_FIND_SELECTED_BACK); break;
+    case EA_FIND_SELECTED: case EA_FIND_SELECTED_BACK:
+        if (t) {
+            struct doc *d = t->doc;
+            if (!has_sel(t)) { word_at(d, t->cursor, &t->anchor, &t->cursor); break; }
+            size_t a, b;
+            sel_range(t, &a, &b);
+            char *text = buffer_dup(&d->buf, a, b - a);
+            if (!text) break;
+            struct search one = { 0 };
+            if (search_compile(&one, text, SEARCH_PLAIN, 1) == 0) {
+                int back = action == EA_FIND_SELECTED_BACK;
+                size_t len = doc_len(d);
+                search_select(active, t, &one, back, back ? (a ? a : SIZE_MAX) : b, 0, len, back ? a : len, WRAP_SILENT, 0);
+            }
+            search_free(&one);
+            free(text);
+        }
+        break;
     case EA_GOTO: if (t) open_goto(); break;
     case EA_COMMENT: case EA_UNCOMMENT: case EA_TOGGLE_COMMENT:
-        if (t) comment(space, t, action == EA_COMMENT ? COMMENT : action == EA_UNCOMMENT ? UNCOMMENT : TOGGLE_COMMENT);
+        if (t) mc_apply(t, &(struct mc_request){ .operation = MC_COMMENT, .s = space,
+            .arg = action == EA_COMMENT ? COMMENT : action == EA_UNCOMMENT ? UNCOMMENT : TOGGLE_COMMENT });
         break;
     case EA_INDENT: case EA_UNINDENT:
-        if (t) { indent_selection(t, action == EA_INDENT ? 1 : -1); if (origin != EDITOR_MENU) show_cursor(space, t, 0); }
+        if (t) { mc_apply(t, &(struct mc_request){ .operation = MC_INDENT, .s = space, .arg = action == EA_INDENT ? 1 : -1 }); if (origin != EDITOR_MENU) show_cursor(space, t, 0); }
         break;
-    case EA_DELETE_LINES: if (t) delete_text(space, t, MC_LINES, 0); break;
-    case EA_MATCH_BRACKET: case EA_SELECT_BRACKET: if (t) to_bracket(active, t, action == EA_SELECT_BRACKET); break;
+    case EA_DELETE_LINES: if (t) mc_apply(t, &(struct mc_request){ .operation = MC_LINES, .s = space }); break;
+    case EA_MATCH_BRACKET: case EA_SELECT_BRACKET: if (t) mc_apply(t, &(struct mc_request){ .operation = MC_BRACKET, .s = active, .arg = action == EA_SELECT_BRACKET }); break;
     case EA_READONLY: if (t) toggle_readonly(t->doc); break;
     case EA_REOPEN_ENCODING: if (t) reopen_encoding(t->doc); break;
     case EA_FONT_UP: case EA_FONT_DOWN: case EA_FONT_RESET:
@@ -353,7 +378,34 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_LANGUAGE: if (origin != EDITOR_MENU && !t) return 0; language_menu(); break;
     case EA_SESSION_MANAGE: session_menu(); break;
     case EA_ADD_ABOVE: case EA_ADD_BELOW: if (t) mc_add_vertical(space, t, action == EA_ADD_ABOVE ? -1 : 1); break;
-    case EA_LINE_CARETS: if (t) mc_line_ends(space, t); break;
+    case EA_LINE_CARETS:
+        if (t) {
+            struct edit_multicursor *m = mc_state(t);
+            if (!m) break;
+            int selection = m->rectangle;
+            for (size_t i = 0; !selection && i < m->n; i++) selection = m->carets[i].cursor != m->carets[i].anchor;
+            if (!selection) break;
+            size_t primary_line = line_of(t->doc, t->cursor), n = m->n;
+            struct mc_caret *original = malloc(n * sizeof *original);
+            if (!original) break;
+            memcpy(original, m->carets, n * sizeof *original);
+            m->n = 0; m->rectangle = 0;
+            for (size_t i = 0; i < n; i++) {
+                size_t a = MIN(original[i].cursor, original[i].anchor), b = MAX(original[i].cursor, original[i].anchor);
+                for (size_t line = line_of(t->doc, a), last = line_of(t->doc, b); line <= last; line++) {
+                    size_t at = line_end(t->doc, line);
+                    if (!mc_reserve(m, m->n + 1)) break;
+                    m->carets[m->n++] = (struct mc_caret){ at, at, -1, -1, -1 };
+                }
+            }
+            free(original);
+            if (!m->n) { m->n = 1; m->carets[0] = (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 }; }
+            for (size_t i = 0; i < m->n; i++) if (line_of(t->doc, m->carets[i].cursor) == primary_line) { mc_promote(t, m, i); break; }
+            mc_promote(t, m, 0);
+            mc_normalize(t);
+            doc_safe_point(t->doc); show_cursor(space, t, 0);
+        }
+        break;
     case EA_NEXT_OCCURRENCE: case EA_ALL_OCCURRENCES: if (t) mc_occurrence(space, t, action == EA_ALL_OCCURRENCES); break;
     case EA_SKIP_OCCURRENCE: {
         struct edit_multicursor *m = t ? mc_state(t) : NULL;
@@ -373,9 +425,9 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     }
     case EA_REMOVE_EMPTY: if (t) mc_remove_empty(t); break;
     case EA_CLEAR_CARETS: if (t) mc_clear(t); break;
-    case EA_FOLD_CURRENT: case EA_UNFOLD_CURRENT: if (t) fold_current(t, action == EA_FOLD_CURRENT, 0); break;
+    case EA_FOLD_CURRENT: case EA_UNFOLD_CURRENT: if (t) fold_action(t, FOLD_CARET, 0, action == EA_FOLD_CURRENT, 0); break;
     case EA_FOLD_TOP: case EA_UNFOLD_TOP: case EA_FOLD_ALL: case EA_UNFOLD_ALL:
-        if (t) fold_top_level(t, action == EA_FOLD_TOP || action == EA_FOLD_ALL, action == EA_FOLD_ALL || action == EA_UNFOLD_ALL);
+        if (t) fold_action(t, FOLD_TOP, 0, action == EA_FOLD_TOP || action == EA_FOLD_ALL, action == EA_FOLD_ALL || action == EA_UNFOLD_ALL);
         break;
     case EA_FIND_FILES: filesearch_menu(); break;
     case EA_FILE_RESULTS: filesearch_results_ui(); break;
@@ -386,7 +438,17 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
             doc_switcher.held = origin == EDITOR_HELD_CTRL;
         }
         break;
-    case EA_PREV_DOCUMENT: case EA_NEXT_DOCUMENT: docs_step(action == EA_PREV_DOCUMENT ? -1 : 1); break;
+    case EA_PREV_DOCUMENT: case EA_NEXT_DOCUMENT: {
+        docs_build(1, NULL);
+        int count = 0, at = -1;
+        struct doc *order[DOCS_MAX_ROWS], *a = cur_tab() ? cur_tab()->doc : NULL;
+        for (int i = 0; i < ndocs_rows; i++) if (docs_rows[i].doc) {
+            if (docs_rows[i].doc == a) at = count;
+            order[count++] = docs_rows[i].doc;
+        }
+        if (count) docs_activate(order[at < 0 ? 0 : (at + (action == EA_PREV_DOCUMENT ? -1 : 1) + count) % count]);
+        break;
+    }
     case EA_NEXT_TAB: case EA_PREV_TAB: {
         struct space *sp = &spaces[active];
         if (sp->ntabs > 0) {
@@ -408,8 +470,23 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
         }
         break;
     case EA_PREV_BOOKMARK: case EA_NEXT_BOOKMARK: case EA_PREV_MODIFIED: case EA_NEXT_MODIFIED:
-        if (t) marked_line_step(active, t, action == EA_PREV_BOOKMARK || action == EA_PREV_MODIFIED ? -1 : 1,
-                               action == EA_PREV_BOOKMARK || action == EA_NEXT_BOOKMARK);
+        if (t) {
+            struct doc *d = t->doc;
+            struct docui *u = ui_of(d);
+            int bookmark = action == EA_PREV_BOOKMARK || action == EA_NEXT_BOOKMARK;
+            int dir = action == EA_PREV_BOOKMARK || action == EA_PREV_MODIFIED ? -1 : 1;
+            if (!bookmark) lines_sync(d);
+            struct anchors *a = bookmark ? &u->bookmarks : &u->lines;
+            unsigned char flags = bookmark ? 1 : LINE_MODIFIED | LINE_SAVED;
+            size_t cur = line_start(d, line_of(d, t->cursor)), i = anchors_find(a, cur);
+            if (dir > 0) i += i < a->n && a->at[i] == cur;
+            for (size_t tried = 0; tried < a->n; tried++) {
+                if (dir < 0) { if (!i && !bookmark) break; i = i ? i - 1 : a->n - 1; }
+                else if (i == a->n) { if (!bookmark) break; i = 0; }
+                if (a->flag[i] & flags) { move_to(active, t, a->at[i], 0, 0); break; }
+                if (dir > 0) i++;
+            }
+        }
         break;
     case EA_CONTEXT_MENU: editor_menu(MENU_EDIT); break;
     default:
@@ -449,22 +526,19 @@ static int editor_shortcut(int window, int key, int mods, int action)
 /* menu < 0: draw the menu bar; menu >= 0: open that menu dropdown. */
 static void editor_menu(int menu)
 {
-    int x = 1;
-    if (menu < 0) {
-        screen_fill(0, 1, screen_cols(), 1, C_WINDOW);
-        for (int i = 0; i < EDITOR_MENUS; i++) {
-            const char *title = editor_menu_title(i);
-            int w = ui_cells(title) + 2;
+    if (menu < 0) screen_fill(0, 1, screen_cols(), 1, C_WINDOW);
+    for (int i = 0, x = 1; i < EDITOR_MENUS; i++) {
+        if (menu == i) { edit_modal_result(ui_command_menu(editor_menu_set(i), x, 2)); return; }
+        const char *title = i == MENU_GO ? C_("menu", "Go") : i == MENU_VIEW ? C_("menu", "View") : _(editor_titles[i].title);
+        int w = ui_cells(title) + 2;
+        if (menu < 0) {
             ui_put_fit(x, 1, title, screen_cols() - x, 0, C_WTEXT, C_WINDOW);
             ui_hit(x - 1, 1, w, 1, HIT_MENU + i);
-            x += w;
         }
-        if (sidebar && SIDE_W > 2 && screen_rows() > 2) {
-            screen_text(SIDE_W - 2, 2, "x", C_WTEXT, C_WINDOW);
-            ui_hit(SIDE_W - 2, 2, 1, 1, HIT_TREE_CLOSE);
-        }
-        return;
+        x += w;
     }
-    for (int i = 0; i < menu; i++) x += ui_cells(editor_menu_title(i)) + 2;
-    edit_modal_result(ui_command_menu(editor_menu_set(menu), x, 2));
+    if (menu < 0 && sidebar && SIDE_W > 2 && screen_rows() > 2) {
+        screen_text(SIDE_W - 2, 2, "x", C_WTEXT, C_WINDOW);
+        ui_hit(SIDE_W - 2, 2, 1, 1, HIT_TREE_CLOSE);
+    }
 }

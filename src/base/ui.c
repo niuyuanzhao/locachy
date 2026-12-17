@@ -912,12 +912,6 @@ static unsigned command_state(const struct ui_command_set *set, const struct ui_
     return (cmd->state ? cmd->state(cmd->id, set->arg) : 0) | (cmd->submenu ? UI_CMD_SUBMENU : 0);
 }
 
-static const char *command_label(const struct ui_command_set *set, const struct ui_command *cmd)
-{
-    const char *label = cmd->label ? cmd->label(cmd->id, set->arg) : NULL;
-    return label ? label : cmd->name ? _(cmd->name) : "";
-}
-
 const struct ui_command *ui_command_match(const struct ui_command_set *set, int key, int mods, int list)
 {
     int action = list ? key_list_action(key, mods) : key_action(key, mods);
@@ -952,10 +946,11 @@ int ui_command_invoke(const struct ui_command_set *set, int id)
 static void command_caption(const struct ui_command_set *set, const struct ui_command *c,
                             unsigned state, int toolbar, char *out, size_t size)
 {
+    const char *label = c->label ? c->label(c->id, set->arg) : NULL;
     const char *mark = state & UI_CMD_RADIO ? (state & UI_CMD_CHECKED ? "(*) " : "( ) ") :
                        state & UI_CMD_CHECKED ? "[x] " : "";
     snprintf(out, size, "%s%s%s%s%s", toolbar ? " " : "", mark,
-             command_label(set, c), (state & UI_CMD_SUBMENU) ? " >" : "", toolbar ? " " : "");
+             label ? label : c->name ? _(c->name) : "", (state & UI_CMD_SUBMENU) ? " >" : "", toolbar ? " " : "");
 }
 
 int ui_command_menu(const struct ui_command_set *set, int col, int row)

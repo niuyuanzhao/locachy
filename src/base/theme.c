@@ -75,22 +75,12 @@ static int readable(uint32_t a, uint32_t b)
     return (x > y ? x : y) * 2 >= (x < y ? x : y) * 9;
 }
 
-static uint32_t blend(uint32_t from, uint32_t to, int percent)
-{
-    return theme_mix(from, to, (percent * 255 + 50) / 100);
-}
-
 int theme_parse_accent(const char *s, uint32_t *rgb)
 {
     uint8_t bytes[3];
     if (!s || *s != '#' || base_hex_decode(s + 1, bytes, sizeof bytes) < 0) return -1;
     if (rgb) *rgb = (uint32_t)bytes[0] << 16 | (uint32_t)bytes[1] << 8 | bytes[2];
     return 0;
-}
-
-static uint32_t default_accent(enum theme_scheme scheme)
-{
-    return scheme == THEME_LIGHT ? 0x275c9f : 0x80c0ff;
 }
 
 static void read_setting(const char *name, const char *value, void *data)
@@ -102,13 +92,6 @@ static void read_setting(const char *name, const char *value, void *data)
         p->custom_accent = theme_parse_accent(value, &p->accent) == 0;
 }
 
-static void theme_read(struct theme_config *config)
-{
-    *config = (struct theme_config){ .scheme = THEME_DARK };
-    rc_read(read_setting, config);
-    if (!config->custom_accent) config->accent = default_accent(config->scheme);
-}
-
 void theme_resolve(const struct theme_config *config, struct theme_palette *p)
 {
     p->config = *config;
@@ -116,7 +99,7 @@ void theme_resolve(const struct theme_config *config, struct theme_palette *p)
     uint32_t *c = p->rgb;
     memcpy(c, is_light ? light : dark, sizeof p->rgb);
     memcpy(p->ansi, is_light ? ansi_light : ansi_dark, sizeof p->ansi);
-    uint32_t accent = config->custom_accent ? config->accent & 0xffffffu : default_accent(config->scheme);
+    uint32_t accent = config->custom_accent ? config->accent & 0xffffffu : (is_light ? 0x275c9fu : 0x80c0ffu);
     p->config.accent = c[THEME_ACCENT] = accent;
     /* Use the better of black and white on an exact user-selected fill. */
     c[THEME_ON_ACCENT] = luminance(accent) >= 179129 ? 0 : 0xffffff;
@@ -126,7 +109,7 @@ void theme_resolve(const struct theme_config *config, struct theme_palette *p)
                                                THEME_INACTIVE, THEME_OUTPUT, THEME_DESKTOP };
     c[THEME_ACCENT_TEXT] = c[THEME_FG];
     for (unsigned i = 0; i < 100; i += 4) {
-        uint32_t text = blend(accent, c[THEME_FG], i);
+        uint32_t text = theme_mix(accent, c[THEME_FG], (int)((i * 255u + 50u) / 100u));
         int all = 1;
         for (size_t j = 0; j < sizeof grounds / sizeof *grounds; j++)
             all &= readable(text, c[grounds[j]]);
@@ -134,15 +117,16 @@ void theme_resolve(const struct theme_config *config, struct theme_palette *p)
     }
     c[THEME_SELECTION] = c[THEME_SURFACE];
     for (unsigned i = 32; i > 0; i -= 4) {
-        uint32_t bg = blend(c[THEME_SURFACE], accent, i);
+        uint32_t bg = theme_mix(c[THEME_SURFACE], accent, (int)((i * 255u + 50u) / 100u));
         if (readable(c[THEME_FG], bg)) { c[THEME_SELECTION] = bg; break; }
     }
 }
 
 int theme_reload(void)
 {
-    struct theme_config config;
-    theme_read(&config);
+    struct theme_config config = { .scheme = THEME_DARK };
+    rc_read(read_setting, &config);
+    if (!config.custom_accent) config.accent = config.scheme == THEME_LIGHT ? 0x275c9fu : 0x80c0ffu;
     int changed = !loaded || config.scheme != current.config.scheme ||
                   config.custom_accent != current.config.custom_accent || config.accent != current.config.accent;
     if (changed) theme_resolve(&config, &current);

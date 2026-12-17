@@ -8,6 +8,7 @@ and size/AC-checked write).
 """
 import argparse
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from gettext import gettext as _
 import hashlib
 import html
@@ -148,7 +149,7 @@ def run_mutation(kind, args, body, *, copy_input=None):
         status, mode = route_mutation(kind, args)
         if status is not None:
             return status
-        with lsys.simple_flock(FIRMWARE_LOCK_PATH):
+        with locachy_config.file_lock(os.path.abspath(FIRMWARE_LOCK_PATH)):
             if copy_input is not None:
                 ns, attr, suffix = copy_input
                 with private_snapshot(getattr(ns, attr), mode, suffix) as snapshot:
@@ -540,7 +541,7 @@ def backup_owner(path):
     return st.st_uid, st.st_gid
 
 
-def _run_spi(op, args):
+def _cmd_spi(op, args):
     exe = _tool_bin("flashrom")
     if not exe:
         print("flashrom is not installed" + ("; install flashrom first." if op == "backup" else ""), file=sys.stderr)
@@ -668,40 +669,32 @@ def _run_spi(op, args):
         return subprocess.call([*flash_cmd, "-w", str(img)])
 
 
-def cmd_spi_probe(args):
-    return run_mutation("spi-probe", spi_job_args(args, [args.programmer]), lambda _mode: _run_spi("probe", args))
-
-
-def cmd_spi_backup(args):
-    return run_mutation("spi-backup", spi_job_args(args, [args.programmer, args.out_dir]),
-                        lambda _mode: _run_spi("backup", args))
-
-
-def cmd_spi_write(args):
-    verify = getattr(args, "cmd", None) == "spi-verify"
-    if not verify and not _tool_bin("flashrom"):
+def _spi_dispatch(op, args):
+    if op == "write" and getattr(args, "cmd", None) == "spi-verify":
+        op = "verify"
+    if op == "write" and not _tool_bin("flashrom"):
         print("flashrom is not installed", file=sys.stderr)
         return 10
-    op = "verify" if verify else "write"
-    return run_mutation(f"spi-{op}", spi_job_args(args, [args.programmer, args.image]),
-                        lambda ns: _run_spi(op, ns), copy_input=(args, "image", ".bin"))
+    positional = [args.programmer] + ([args.out_dir] if op == "backup" else [args.image] if op in ("verify", "write") else [])
+    copy = (args, "image", ".bin") if op in ("verify", "write") else None
+    return run_mutation(f"spi-{op}", spi_job_args(args, positional),
+                        lambda ns: _cmd_spi(op, ns if copy else args), copy_input=copy)
+
+
+cmd_spi_probe = partial(_spi_dispatch, "probe")
+cmd_spi_backup = partial(_spi_dispatch, "backup")
+cmd_spi_write = partial(_spi_dispatch, "write")
 
 
 def _check_trusted_path(path: Path, *, want_dir: bool, label: str) -> None:
     check, kind = (stat.S_ISDIR, "directory") if want_dir else (stat.S_ISREG, "regular file")
-
-    def diagnostic(info):
-        if stat.S_ISLNK(info.st_mode):
-            return f"{label} must not be a symlink"
-        if not check(info.st_mode):
-            return f"{label} is not a {kind}"
-        if info.st_uid not in DEVICE_FW_TRUST_OWNERS:
-            return f"{label} is owned by untrusted uid {info.st_uid}"
-        return f"{label} is group- or world-writable (mode {stat.S_IMODE(info.st_mode):04o})"
-
+    diag = lambda info: (f"{label} must not be a symlink" if stat.S_ISLNK(info.st_mode) else
+                         f"{label} is not a {kind}" if not check(info.st_mode) else
+                         f"{label} is owned by untrusted uid {info.st_uid}" if info.st_uid not in DEVICE_FW_TRUST_OWNERS else
+                         f"{label} is group- or world-writable (mode {stat.S_IMODE(info.st_mode):04o})")
     try:
         lsys.check_trusted_path(path, want_dir=want_dir, owners=DEVICE_FW_TRUST_OWNERS,
-                                err_cls=ValueError, diagnostic=diagnostic)
+                                err_cls=ValueError, diagnostic=diag)
     except OSError as exc:
         raise ValueError(f"{label} is not accessible ({exc})") from exc
 
@@ -979,49 +972,42 @@ def cmd_device_info(args):
     return 0
 
 
-def cmd_device_import(args, *, staged=False):
+def cmd_device_action(op, args, *, staged=False):
     if not staged:
-        return run_mutation("fw-device-import", [args.pkg, args.image],
-                            lambda ns: cmd_device_import(ns, staged=True), copy_input=(args, "image", ".bin"))
+        if op == "import":
+            return run_mutation("fw-device-import", [args.pkg, args.image],
+                                lambda ns: cmd_device_action(op, ns, staged=True), copy_input=(args, "image", ".bin"))
+        job_args = [args.pkg] if op == "check" else [args.pkg, args.variant]
+        return run_mutation(f"fw-device-{op}", job_args, lambda _mode: cmd_device_action(op, args, staged=True))
     meta = _load_device_pkg(args.pkg, declared=True)
-    snap = Path(args.image)
-    _, reason, matched = _device_stock_state(meta, snapshot=snap)
-    if not matched:
-        print(f"fw-device-import: {reason}", file=sys.stderr)
-        return 1
-    rc = subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--dry-run", str(snap)])
-    if rc != 0:
-        print(f"fw-device-import: flasher --dry-run rejected image (exit {rc})", file=sys.stderr)
+    if op == "check":
+        rc, hw_id = _probe_device_hw(meta)
+        if rc == 0 and hw_id:
+            _, _, matched = _device_stock_state(meta)
+            kind, desc = _describe_device_hw_id(meta, hw_id, matched)
+            if desc:
+                print(f"Live device check: {desc}", file=sys.stderr if kind == "unknown" else sys.stdout, flush=True)
         return rc
-    pkg_state_dir = _device_state_dir(meta["pkg"], create=True)
-    dest = pkg_state_dir / "stock.bin"
-    dirfd = os.open(pkg_state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        locachy_config.atomic_write_bytes_at(dirfd, dest.name, snap.read_bytes(), mode=0o600)
-    finally:
-        os.close(dirfd)
-    rev_tag = f" ({matched['label']})" if matched["label"] else ""
-    print(f"Imported stock firmware for {meta['pkg']}{rev_tag} -> {dest} (SHA-256 {matched['sha256']})", flush=True)
-    return 0
-
-
-def cmd_device_check(args, *, in_job=False):
-    if not in_job:
-        return run_mutation("fw-device-check", [args.pkg], lambda _mode: cmd_device_check(args, in_job=True))
-    meta = _load_device_pkg(args.pkg, declared=True)
-    rc, hw_id = _probe_device_hw(meta)
-    if rc == 0 and hw_id:
-        _, _, matched = _device_stock_state(meta)
-        kind, desc = _describe_device_hw_id(meta, hw_id, matched)
-        if desc:
-            print(f"Live device check: {desc}", file=sys.stderr if kind == "unknown" else sys.stdout, flush=True)
-    return rc
-
-
-def cmd_device_flash(args, *, in_job=False):
-    if not in_job:
-        return run_mutation("fw-device-flash", [args.pkg, args.variant], lambda _mode: cmd_device_flash(args, in_job=True))
-    meta = _load_device_pkg(args.pkg, declared=True)
+    if op == "import":
+        snap = Path(args.image)
+        _, reason, matched = _device_stock_state(meta, snapshot=snap)
+        if not matched:
+            print(f"fw-device-import: {reason}", file=sys.stderr)
+            return 1
+        rc = subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--dry-run", str(snap)])
+        if rc != 0:
+            print(f"fw-device-import: flasher --dry-run rejected image (exit {rc})", file=sys.stderr)
+            return rc
+        pkg_state_dir = _device_state_dir(meta["pkg"], create=True)
+        dest = pkg_state_dir / "stock.bin"
+        dirfd = os.open(pkg_state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            locachy_config.atomic_write_bytes_at(dirfd, dest.name, snap.read_bytes(), mode=0o600)
+        finally:
+            os.close(dirfd)
+        rev_tag = f" ({matched['label']})" if matched["label"] else ""
+        print(f"Imported stock firmware for {meta['pkg']}{rev_tag} -> {dest} (SHA-256 {matched['sha256']})", flush=True)
+        return 0
     if args.variant not in meta["variant_meta"]:
         print(f"fw-device-flash: unknown variant {args.variant!r} for {args.pkg}", file=sys.stderr)
         return 2
@@ -1034,57 +1020,52 @@ def cmd_device_flash(args, *, in_job=False):
     state, reason, matched = _device_stock_state(meta)
     if state != "ready" or matched is None:
         detail = f" ({reason})" if reason else ""
-        print(f"fw-device-flash: stock image for {meta['pkg']} is {state}{detail}; import the stock image first.",
-              file=sys.stderr)
+        print(f"fw-device-flash: stock image for {meta['pkg']} is {state}{detail}; import the stock image first.", file=sys.stderr)
         return 1
     vspec = matched["variants"][args.variant]
     expected_hw_ids = {v: spec["hw_id"] for v, spec in matched["variants"].items() if spec["hw_id"]}
     if expected_hw_ids:
         chk_rc, live_id = _probe_device_hw(meta)
         if chk_rc != 0 or not live_id:
-            print(f"fw-device-flash: pre-flash hardware version check failed (exit {chk_rc}, HW_ID={live_id!r}); "
-                  "refusing to flash.", file=sys.stderr)
+            print(f"fw-device-flash: pre-flash hardware version check failed (exit {chk_rc}, HW_ID={live_id!r}); refusing to flash.", file=sys.stderr)
             return chk_rc or 1
-        allowed = set(expected_hw_ids.values())
-        if args.variant == "stock":
-            allowed |= meta["hw_id_recovery"]
+        allowed = set(expected_hw_ids.values()) | (meta["hw_id_recovery"] if args.variant == "stock" else set())
         if live_id not in allowed:
             rev_name = matched["label"] or matched["id"]
-            print(f"fw-device-flash: live hardware ID {live_id!r} does not match expected IDs "
-                  f"({', '.join(sorted(allowed))}) for {meta['pkg']} ({rev_name}); refusing to flash.", file=sys.stderr)
+            print(f"fw-device-flash: live hardware ID {live_id!r} does not match expected IDs ({', '.join(sorted(allowed))}) for {meta['pkg']} ({rev_name}); refusing to flash.", file=sys.stderr)
             return 1
         _kind, desc = _describe_device_hw_id(meta, live_id, matched)
         print(f"Pre-flash hardware check: {desc} [OK]", flush=True)
-
     stock_path = Path(DEVICE_FW_STATE_DIR) / meta["pkg"] / "stock.bin"
     locachy_config.ensure_private_dir(SNAPSHOT_DIR, err_cls=RuntimeError)
     with tempfile.TemporaryDirectory(prefix="locachy-devfw-", dir=SNAPSHOT_DIR, ignore_cleanup_errors=True) as tdir:
-        staged = Path(tdir) / f"{meta['pkg']}-{args.variant}.bin"
+        staged_img = Path(tdir) / f"{meta['pkg']}-{args.variant}.bin"
         patch_args = [item for spec in vspec["patches"] for item in ("--patch", spec)]
-        rc = subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--prepare",
-                              str(stock_path), str(staged), *patch_args])
-        if rc != 0 or not staged.is_file():
+        rc = subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--prepare", str(stock_path), str(staged_img), *patch_args])
+        if rc != 0 or not staged_img.is_file():
             print(f"fw-device-flash: flasher --prepare failed (exit {rc}); nothing flashed.", file=sys.stderr)
             return rc or 1
-        actual_sha = locachy_config.sha256_file(staged)
+        actual_sha = locachy_config.sha256_file(staged_img)
         if actual_sha != vspec["sha256"]:
-            print(f"fw-device-flash: staged {args.variant} SHA-256 {actual_sha} does not match expected "
-                  f"{vspec['sha256']}; refusing to flash.", file=sys.stderr)
+            print(f"fw-device-flash: staged {args.variant} SHA-256 {actual_sha} does not match expected {vspec['sha256']}; refusing to flash.", file=sys.stderr)
             return 1
         rev_tag = f" [{matched['label']}]" if matched["label"] else ""
         print(f"Verified staged {meta['pkg']}:{args.variant}{rev_tag} (SHA-256 {actual_sha}); flashing...", flush=True)
-        flash_rc = subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--flash", str(staged)])
+        flash_rc = subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--flash", str(staged_img)])
         if flash_rc != 0:
             return flash_rc
         if vspec["hw_id"]:
             post_rc, post_id = _probe_device_hw(meta)
             if post_rc != 0 or post_id != vspec["hw_id"]:
-                print(f"fw-device-flash: post-flash hardware ID {post_id!r} does not match expected "
-                      f"{vspec['hw_id']!r} for {args.variant} (check exit {post_rc}).", file=sys.stderr)
+                print(f"fw-device-flash: post-flash hardware ID {post_id!r} does not match expected {vspec['hw_id']!r} for {args.variant} (check exit {post_rc}).", file=sys.stderr)
                 return post_rc or 1
-            print(f"Post-flash hardware check: PASS — live hardware reports HW ID {post_id} ({args.variant}).",
-                  flush=True)
+            print(f"Post-flash hardware check: PASS — live hardware reports HW ID {post_id} ({args.variant}).", flush=True)
         return 0
+
+
+cmd_device_import = partial(cmd_device_action, "import")
+cmd_device_check = partial(cmd_device_action, "check")
+cmd_device_flash = partial(cmd_device_action, "flash")
 
 
 def main():

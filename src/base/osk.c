@@ -272,8 +272,7 @@ static const char *osk_key_label(const struct osk *osk, const struct osk_key *k,
 
 static int osk_measure_text(const char *s, const struct panel_font *f, int fallback_cw)
 {
-    if (!s || !s[0]) return 0;
-    return f ? panel_text_width(s, f) : base_utf8_cells(s, BASE_UTF8_TOLERANT) * fallback_cw;
+    return (!s || !s[0]) ? 0 : f ? panel_text_width(s, f) : base_utf8_cells(s, BASE_UTF8_TOLERANT) * fallback_cw;
 }
 
 static int osk_strip_key_h(const struct osk *osk)
@@ -589,11 +588,6 @@ enum osk_policy osk_policy_parse(const char *s)
     return OSK_POLICY_TABLET;
 }
 
-const char *osk_policy_name(enum osk_policy p)
-{
-    return (unsigned)p < sizeof policy_names / sizeof policy_names[0] ? policy_names[p] : "tablet";
-}
-
 static int osk_set_vis(struct osk *osk, enum osk_vis vis, int dismissed, int auto_val)
 {
     if (!osk || osk->vis == vis) return 0;
@@ -757,14 +751,6 @@ void osk_set_size(struct osk *osk, int width, int height, int scale120)
     osk_layout_update(osk);
 }
 
-static struct osk_slot *find_slot(struct osk *osk, int slot_id)
-{
-    for (int i = 0; i < OSK_SLOTS_MAX; i++) {
-        if (osk->slots[i].active && osk->slots[i].id == slot_id) return &osk->slots[i];
-    }
-    return NULL;
-}
-
 static void release_slot_mod(struct osk *osk, struct osk_slot *s)
 {
     if (s->mod_idx >= 0 && s->mod_idx < OSK_MOD_COUNT) {
@@ -773,141 +759,10 @@ static void release_slot_mod(struct osk *osk, struct osk_slot *s)
     s->mod_idx = -1;
 }
 
-int osk_touch_down(struct osk *osk, int slot_id, int x, int y, long long now_ms,
-                   osk_emit_fn emit, void *arg)
+static void osk_set_vis_emit(struct osk *osk, int vis_changed, osk_emit_fn emit, void *arg)
 {
-    (void)emit;
-    (void)arg;
-    if (!osk || osk->vis == OSK_HIDDEN) return 0;
-    int changed = osk->nav_active;
-    osk->nav_active = 0;
-    if (changed) osk->dirty = 1;
-    if (osk->row_h <= 0 && osk->width > 0 && osk->height > 0) osk_layout_update(osk);
-    if (x < 0 || x >= osk->width || y < 0 || y >= osk->height) return changed;
-
-    struct osk_slot *s = find_slot(osk, slot_id);
-    if (s) {
-        release_slot_mod(osk, s);
-    } else {
-        for (int i = 0; i < OSK_SLOTS_MAX; i++) {
-            if (!osk->slots[i].active) { s = &osk->slots[i]; break; }
-        }
-    }
-    if (!s || osk->row_h <= 0) return changed;
-
-    int pad = px_scale(OSK_PAD_LOGICAL_PX, osk->scale120);
-    int strip_y0 = pad;
-    int region = OSK_REG_NONE, key_idx = -1;
-
-    if (y >= strip_y0 && y < strip_y0 + osk->row_h) {
-        int strip_end = osk->width - osk->pinned_w;
-        int key_h = osk_strip_key_h(osk), count = 0;
-        int in_view = x >= osk->strip_vp_x0 && x < osk->strip_vp_x1;
-        if (x >= strip_end) {
-            region = OSK_REG_PINNED; count = 2;
-        } else if (osk->cand_h > 0) {
-            region = OSK_REG_CAND; count = OSK_CANDS_MAX + 2;
-        } else if (!in_view && osk->strip_nav_w > 0 && y < strip_y0 + key_h) {
-            region = OSK_REG_STRIP_NAV; count = 2;
-        } else if (in_view) {
-            int max_scroll = osk_strip_max_scroll(osk);
-            if (osk->strip_sb_h > 0 && max_scroll > 0 && y >= strip_y0 + key_h) {
-                osk_set_scroll(osk, x, 1);
-                region = OSK_REG_STRIP_NAV;
-                key_idx = 2;
-            } else {
-                region = OSK_REG_STRIP; count = STRIP_COUNT;
-            }
-        }
-        for (int i = 0; i < count; i++) {
-            int bx0, bx1;
-            osk_rect(osk, region, i, &bx0, NULL, &bx1, NULL);
-            if (x >= bx0 && x < bx1) { key_idx = i; break; }
-        }
-    } else if (osk->vis == OSK_FULL) {
-        for (int r = 0; r < 4 && key_idx < 0; r++) {
-            for (int c = 0; c < layers[osk->layer][r].count; c++) {
-                int bx0, by0, bx1, by1;
-                osk_rect(osk, OSK_REG_MAIN, (r << 4) | c, &bx0, &by0, &bx1, &by1);
-                if (y >= by0 && y < by1 && x >= bx0 && x < bx1) {
-                    region = OSK_REG_MAIN; key_idx = (r << 4) | c; break;
-                }
-            }
-        }
-    }
-    if (key_idx < 0 && region != OSK_REG_STRIP) return changed;
-
-    memset(s, 0, sizeof *s);
-    s->active = 1;
-    s->id = slot_id;
-    s->start_x = s->cur_x = x;
-    s->start_y = s->cur_y = y;
-    s->region = region;
-    s->key_idx = key_idx;
-    s->armed = key_idx >= 0;
-    s->mod_idx = -1;
-
-    if (s->armed) {
-        const struct osk_key *k = osk_key_for(osk, region, key_idx);
-        if (k && k->type == K_MOD && k->arg >= 0 && k->arg < OSK_MOD_COUNT) {
-            s->mod_idx = k->arg;
-            osk->mod_held[k->arg]++;
-        } else if (k && (k->flags & KFLAG_REPEAT)) {
-            s->next_ms = (now_ms < 0 ? 0 : now_ms) + OSK_REPEAT_DELAY_MS;
-        }
-    }
-    osk->dirty = 1;
-    return 1;
-}
-
-int osk_touch_move(struct osk *osk, int slot_id, int x, int y, long long now_ms,
-                   osk_emit_fn emit, void *arg)
-{
-    (void)now_ms;
-    (void)emit;
-    (void)arg;
-    if (!osk || osk->vis == OSK_HIDDEN) return 0;
-    struct osk_slot *s = find_slot(osk, slot_id);
-    if (!s) return 0;
-
-    int dx_prev = x - s->cur_x;
-    int dx_tot = x - s->start_x;
-    int dy_tot = y - s->start_y;
-    s->cur_x = x;
-    s->cur_y = y;
-    int slop = px_scale(OSK_SLOP_LOGICAL_PX, osk->scale120);
-
-    if (s->region == OSK_REG_STRIP_NAV && s->key_idx == 2) return osk_set_scroll(osk, x, 1);
-
-    if (s->region == OSK_REG_STRIP && (s->scrolling || abs(dx_tot) > slop)) {
-        int entered = !s->scrolling;
-        int delta = entered ? -dx_tot : -dx_prev;
-        if (entered) {
-            s->scrolling = 1;
-            s->armed = 0;
-            s->key_idx = -1;
-            s->next_ms = 0;
-            release_slot_mod(osk, s);
-        }
-        int moved = osk_set_scroll(osk, osk->strip_scroll + delta, 0);
-        if (entered) osk->dirty = 1;
-        return entered || moved;
-    }
-
-    if (s->armed && (abs(dx_tot) > slop || abs(dy_tot) > slop)) {
-        s->armed = 0;
-        s->next_ms = 0;
-        release_slot_mod(osk, s);
-        osk->dirty = 1;
-        return 1;
-    }
-    return 0;
-}
-
-static void osk_emit_vis(const struct osk *osk, osk_emit_fn emit, void *arg)
-{
-    if (emit) emit(&(struct osk_event){ .kind = OSK_EV_ACTION, .action = OSK_ACT_VIS_CHANGED,
-                                      .arg = (int)osk->vis }, arg);
+    if (vis_changed && emit)
+        emit(&(struct osk_event){ .kind = OSK_EV_ACTION, .action = OSK_ACT_VIS_CHANGED, .arg = (int)osk->vis }, arg);
 }
 
 static void osk_activate(struct osk *osk, int region, int key_idx, osk_emit_fn emit, void *arg)
@@ -956,29 +811,134 @@ static void osk_activate(struct osk *osk, int region, int key_idx, osk_emit_fn e
             if (emit && ev.kind != 0) emit(&ev, arg);
         }
     }
-    if (vis_changed) osk_emit_vis(osk, emit, arg);
+    osk_set_vis_emit(osk, vis_changed, emit, arg);
+}
+
+enum touch_phase { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP, TOUCH_CANCEL };
+
+static int touch_step(struct osk *osk, enum touch_phase phase, int id, int x, int y, long long now_ms,
+                      osk_emit_fn emit, void *arg)
+{
+    if (!osk || (osk->vis == OSK_HIDDEN && (phase == TOUCH_DOWN || phase == TOUCH_MOVE))) return 0;
+    struct osk_slot *slot = NULL, *free_slot = NULL;
+    struct osk_slot ended = {0};
+    int any = 0, fired = 0;
+    for (int i = 0; i < OSK_SLOTS_MAX; i++) {
+        struct osk_slot *s = &osk->slots[i];
+        if (phase == TOUCH_CANCEL || (s->active && s->id == id && phase == TOUCH_UP)) {
+            if (s->active) {
+                ended = *s;
+                any = 1;
+                fired |= s->fired;
+                release_slot_mod(osk, s);
+            }
+            *s = (struct osk_slot){ .key_idx = -1, .mod_idx = -1 };
+            if (phase == TOUCH_UP) break;
+        } else if (s->active && s->id == id) {
+            slot = s;
+            break;
+        } else if (!s->active && !free_slot) free_slot = s;
+    }
+    if (phase == TOUCH_DOWN) {
+        struct osk_slot *s = slot ? slot : free_slot;
+        int changed = osk->nav_active;
+        osk->nav_active = 0;
+        if (changed) osk->dirty = 1;
+        if (osk->row_h <= 0 && osk->width > 0 && osk->height > 0) osk_layout_update(osk);
+        if (!s || osk->row_h <= 0 || x < 0 || x >= osk->width || y < 0 || y >= osk->height) return changed;
+        if (s->active) release_slot_mod(osk, s);
+        int pad = px_scale(OSK_PAD_LOGICAL_PX, osk->scale120), region = OSK_REG_NONE, key_idx = -1;
+        if (y >= pad && y < pad + osk->row_h) {
+            int strip_end = osk->width - osk->pinned_w, key_h = osk_strip_key_h(osk), count = 0;
+            int in_view = x >= osk->strip_vp_x0 && x < osk->strip_vp_x1;
+            if (x >= strip_end) { region = OSK_REG_PINNED; count = 2; }
+            else if (osk->cand_h > 0) { region = OSK_REG_CAND; count = OSK_CANDS_MAX + 2; }
+            else if (!in_view && osk->strip_nav_w > 0 && y < pad + key_h) { region = OSK_REG_STRIP_NAV; count = 2; }
+            else if (in_view) {
+                if (osk->strip_sb_h > 0 && osk_strip_max_scroll(osk) > 0 && y >= pad + key_h) {
+                    osk_set_scroll(osk, x, 1);
+                    region = OSK_REG_STRIP_NAV; key_idx = 2;
+                } else { region = OSK_REG_STRIP; count = STRIP_COUNT; }
+            }
+            for (int i = 0; i < count; i++) {
+                int bx0, bx1;
+                osk_rect(osk, region, i, &bx0, NULL, &bx1, NULL);
+                if (x >= bx0 && x < bx1) { key_idx = i; break; }
+            }
+        } else if (osk->vis == OSK_FULL) {
+            for (int r = 0; r < 4 && key_idx < 0; r++)
+                for (int c = 0; c < layers[osk->layer][r].count; c++) {
+                    int bx0, by0, bx1, by1;
+                    osk_rect(osk, OSK_REG_MAIN, (r << 4) | c, &bx0, &by0, &bx1, &by1);
+                    if (y >= by0 && y < by1 && x >= bx0 && x < bx1) { region = OSK_REG_MAIN; key_idx = (r << 4) | c; break; }
+                }
+        }
+        if (key_idx < 0 && region != OSK_REG_STRIP) return changed;
+        *s = (struct osk_slot){ .active = 1, .id = id, .start_x = x, .cur_x = x, .start_y = y,
+                                .region = region, .key_idx = key_idx, .armed = key_idx >= 0, .mod_idx = -1 };
+        if (s->armed) {
+            const struct osk_key *k = osk_key_for(osk, region, key_idx);
+            if (k && k->type == K_MOD && k->arg >= 0 && k->arg < OSK_MOD_COUNT) {
+                s->mod_idx = k->arg;
+                osk->mod_held[k->arg]++;
+            } else if (k && (k->flags & KFLAG_REPEAT)) {
+                s->next_ms = (now_ms < 0 ? 0 : now_ms) + OSK_REPEAT_DELAY_MS;
+            }
+        }
+        osk->dirty = 1;
+        return 1;
+    }
+    if (phase == TOUCH_MOVE) {
+        if (!slot) return 0;
+        int dx_prev = x - slot->cur_x, dx_tot = x - slot->start_x, dy_tot = y - slot->start_y;
+        slot->cur_x = x;
+        int slop = px_scale(OSK_SLOP_LOGICAL_PX, osk->scale120);
+        if (slot->region == OSK_REG_STRIP_NAV && slot->key_idx == 2) return osk_set_scroll(osk, x, 1);
+        if (slot->region == OSK_REG_STRIP && (slot->scrolling || abs(dx_tot) > slop)) {
+            int entered = !slot->scrolling, delta = entered ? -dx_tot : -dx_prev;
+            if (entered) {
+                slot->scrolling = 1; slot->armed = 0; slot->key_idx = -1; slot->next_ms = 0;
+                release_slot_mod(osk, slot);
+                osk->dirty = 1;
+            }
+            return osk_set_scroll(osk, osk->strip_scroll + delta, 0) || entered;
+        }
+        if (slot->armed && (abs(dx_tot) > slop || abs(dy_tot) > slop)) {
+            slot->armed = 0; slot->next_ms = 0;
+            release_slot_mod(osk, slot);
+            osk->dirty = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (!any) return 0;
+    /* Release the capture before activation: changing visibility may rebuild
+     * the keyboard synchronously in the Dock callback. */
+    if (fired) osk_consume_armed(osk);
+    else if (phase == TOUCH_UP && ended.armed && ended.key_idx >= 0 && (ended.mod_idx < 0 || !ended.mod_used))
+        osk_activate(osk, ended.region, ended.key_idx, emit, arg);
+    osk->dirty = 1;
+    return 1;
+}
+
+int osk_touch_down(struct osk *osk, int slot_id, int x, int y, long long now_ms, osk_emit_fn emit, void *arg)
+{
+    return touch_step(osk, TOUCH_DOWN, slot_id, x, y, now_ms, emit, arg);
+}
+
+int osk_touch_move(struct osk *osk, int slot_id, int x, int y, long long now_ms, osk_emit_fn emit, void *arg)
+{
+    return touch_step(osk, TOUCH_MOVE, slot_id, x, y, now_ms, emit, arg);
 }
 
 int osk_touch_up(struct osk *osk, int slot_id, long long now_ms, osk_emit_fn emit, void *arg)
 {
-    (void)now_ms;
-    if (!osk) return 0;
-    struct osk_slot *s = find_slot(osk, slot_id);
-    if (!s) return 0;
+    return touch_step(osk, TOUCH_UP, slot_id, 0, 0, now_ms, emit, arg);
+}
 
-    int region = s->region, key_idx = s->key_idx;
-    int armed = s->armed, fired = s->fired;
-    int mod_idx = s->mod_idx, mod_used = s->mod_used;
-
-    release_slot_mod(osk, s);
-    *s = (struct osk_slot){ .key_idx = -1, .mod_idx = -1 };
-
-    if (fired) osk_consume_armed(osk);
-    else if (armed && key_idx >= 0 && (mod_idx < 0 || !mod_used))
-        osk_activate(osk, region, key_idx, emit, arg);
-
-    osk->dirty = 1;
-    return 1;
+int osk_touch_cancel(struct osk *osk)
+{
+    return touch_step(osk, TOUCH_CANCEL, 0, 0, 0, 0, NULL, NULL);
 }
 
 int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg)
@@ -1004,7 +964,7 @@ int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg)
         break;
     case '\t': osk->layer = (enum osk_layer)((osk->layer + 1) % (OSK_LAYER_FN + 1)); break;
     case 27: case K_ACT_OSK:
-        if (osk_hide(osk)) osk_emit_vis(osk, emit, arg);
+        osk_set_vis_emit(osk, osk_hide(osk), emit, arg);
         return 1;
     case '\n': osk_activate(osk, OSK_REG_MAIN, (*row << 4) | *col, emit, arg); break;
     default: return 0;
@@ -1012,24 +972,6 @@ int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg)
     *col = base_clamp(*col, 0, layers[osk->layer][*row].count - 1);
     osk->dirty = 1;
     return 1;
-}
-
-int osk_touch_cancel(struct osk *osk)
-{
-    if (!osk) return 0;
-    int any = 0, had_fired = 0;
-    for (int i = 0; i < OSK_SLOTS_MAX; i++) {
-        struct osk_slot *s = &osk->slots[i];
-        if (s->active) {
-            any = 1;
-            if (s->fired) had_fired = 1;
-            release_slot_mod(osk, s);
-        }
-        *s = (struct osk_slot){ .key_idx = -1, .mod_idx = -1 };
-    }
-    if (had_fired) osk_consume_armed(osk);
-    if (any) osk->dirty = 1;
-    return any;
 }
 
 int osk_scroll_strip(struct osk *osk, int delta_px)
@@ -1120,8 +1062,8 @@ static void draw_keycap(uint32_t *px, int w, int h, int stride,
     }
     if (nf == 2) panel_fill(px, w, h, stride, x0 + 4, y0 + bh - 5, bw - 8, 3, lock_frame);
     if (f && label && label[0]) {
-        int fw = 0, fh = 0;
-        panel_font_size(f, &fw, &fh);
+        int fh;
+        panel_font_size(f, &(int){0}, &fh);
         char fitted[64]; /* a candidate (struct ime_menu) and the ellipsis */
         panel_text_fit(fitted, sizeof fitted, label, bw > 6 ? bw - 6 : bw, f);
         int tw = panel_text_width(fitted, f);
@@ -1212,8 +1154,8 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
 
     if (osk->cand_h > 0) {
         const struct panel_font *cf = osk_pick_font(osk->cand_h, 55, 0);
-        int cfw = 0, cfh = 0;
-        panel_font_size(cf, &cfw, &cfh);
+        int cfh;
+        panel_font_size(cf, &(int){0}, &cfh);
         if (strip_end > 0)
             panel_fill(dst, draw_w, draw_h, stride, 0, strip_y0, strip_end, osk->cand_h, pal.surface);
         if (cf && osk->menu.preedit[0]) {

@@ -307,22 +307,27 @@ int extdisplay_button_json(char *s, size_t size, uint32_t button, int pressed, d
                          button, pressed, x, y);
 }
 
+int extdisplay_pointer_input_json(char *s, size_t size, enum extdisplay_ipc_op *op,
+                                  double x, double y, int delta, double dx, double dy)
+{
+    if (!within(x, 0, 1) || !within(y, 0, 1) ||
+        (delta && (!within(dx, -16384, 16384) || !within(dy, -16384, 16384)))) return -1;
+    if (op) *op = EXTDISPLAY_IPC_INPUT_MOTION;
+    return delta ? format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f,\"dx\":%.4f,\"dy\":%.4f}", x, y, dx, dy)
+                 : format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f}", x, y);
+}
+
 int extdisplay_pointer_json(char *s, size_t size, double x, double y)
 {
-    if (!within(x, 0, 1) || !within(y, 0, 1)) return -1;
-    return format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f}", x, y);
+    return extdisplay_pointer_input_json(s, size, NULL, x, y, 0, 0, 0);
 }
 
-int extdisplay_pointer_delta_json(char *s, size_t size, double x, double y, double dx, double dy)
-{
-    if (!within(x, 0, 1) || !within(y, 0, 1) || !within(dx, -16384, 16384) || !within(dy, -16384, 16384)) return -1;
-    return format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f,\"dx\":%.4f,\"dy\":%.4f}", x, y, dx, dy);
-}
-
-int extdisplay_scroll_json(char *s, size_t size, double dx, double dy, int phase, int source)
+int extdisplay_scroll_json(char *s, size_t size, enum extdisplay_ipc_op *op,
+                           double dx, double dy, int phase, int source)
 {
     if (!within(dx, -100000, 100000) || !within(dy, -100000, 100000) ||
         phase < EXTDISPLAY_PHASE_NONE || phase > EXTDISPLAY_PHASE_CANCEL || source < EXTDISPLAY_SOURCE_NONE || source > EXTDISPLAY_SOURCE_TOUCH) return -1;
+    if (op) *op = phase == EXTDISPLAY_PHASE_UPDATE ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
     return format_json(s, size, "{\"type\":\"scroll\",\"dx\":%.4f,\"dy\":%.4f,\"phase\":%d,\"source\":%d}",
                          dx, dy, phase, source);
 }
@@ -340,10 +345,12 @@ const char *extdisplay_tablet_tool_name(enum extdisplay_tablet_tool tool)
     return (unsigned)tool < sizeof names / sizeof names[0] ? names[tool] : "other";
 }
 
-int extdisplay_tablet_proximity_json(char *s, size_t size, int in, enum extdisplay_tablet_tool tool,
+int extdisplay_tablet_proximity_json(char *s, size_t size, enum extdisplay_ipc_op *op,
+                                     int in, enum extdisplay_tablet_tool tool,
                                      uint64_t id, uint32_t caps, double x, double y)
 {
     if (!within(x, 0, 1) || !within(y, 0, 1) || (unsigned)tool > EXTDISPLAY_TOOL_MOUSE) return -1;
+    if (op) *op = EXTDISPLAY_IPC_INPUT;
     return format_json(s, size,
         "{\"type\":\"tablet\",\"event\":\"proximity\",\"in\":%s,\"tool\":\"%s\",\"id\":%llu,\"caps\":%u,"
         "\"x\":%.6f,\"y\":%.6f}",
@@ -351,12 +358,14 @@ int extdisplay_tablet_proximity_json(char *s, size_t size, int in, enum extdispl
         (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y));
 }
 
-int extdisplay_tablet_axis_json(char *s, size_t size, double x, double y, double pressure,
+int extdisplay_tablet_axis_json(char *s, size_t size, enum extdisplay_ipc_op *op,
+                                double x, double y, double pressure,
                                 double tilt_x, double tilt_y, double distance, double rotation,
                                 uint32_t buttons)
 {
     if (!within(x, 0, 1) || !within(y, 0, 1) || !within(pressure, 0, 1) || !within(distance, 0, 1) || !within(tilt_x, -90, 90) ||
         !within(tilt_y, -90, 90) || !within(rotation, -360, 360) || buttons > 0xffu) return -1;
+    if (op) *op = EXTDISPLAY_IPC_INPUT_MOTION;
     return format_json(s, size,
         "{\"type\":\"tablet\",\"event\":\"axis\",\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,"
         "\"tiltX\":%.1f,\"tiltY\":%.1f,\"distance\":%.4f,\"rotation\":%.1f,\"buttons\":%u}",
@@ -364,44 +373,63 @@ int extdisplay_tablet_axis_json(char *s, size_t size, double x, double y, double
         (distance == 0 ? 0.0 : distance), (rotation == 0 ? 0.0 : rotation), buttons);
 }
 
-int extdisplay_tablet_tip_json(char *s, size_t size, int down, double x, double y, double pressure,
-                               uint32_t buttons)
+static int format_tablet_xy(char *s, size_t size, enum extdisplay_ipc_op *op,
+                            const char *head, double x, double y, double pressure,
+                            int has_pressure, uint32_t buttons)
 {
-    if ((down != 0 && down != 1) || !within(x, 0, 1) || !within(y, 0, 1) || !within(pressure, 0, 1) || buttons > 0xffu) return -1;
-    return format_json(s, size,
-        "{\"type\":\"tablet\",\"event\":\"tip\",\"down\":%s,\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,\"buttons\":%u}",
-        down ? "true" : "false", (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), (pressure == 0 ? 0.0 : pressure), buttons);
+    if (!within(x, 0, 1) || !within(y, 0, 1) || (has_pressure && !within(pressure, 0, 1)) || buttons > 0xffu)
+        return -1;
+    if (op) *op = EXTDISPLAY_IPC_INPUT;
+    return has_pressure
+        ? format_json(s, size, "%s,\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,\"buttons\":%u}",
+            head, (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), (pressure == 0 ? 0.0 : pressure), buttons)
+        : format_json(s, size, "%s,\"x\":%.6f,\"y\":%.6f,\"buttons\":%u}",
+            head, (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), buttons);
 }
 
-int extdisplay_tablet_button_json(char *s, size_t size, uint32_t button, int state, double x, double y,
+int extdisplay_tablet_tip_json(char *s, size_t size, enum extdisplay_ipc_op *op,
+                               int down, double x, double y, double pressure,
+                               uint32_t buttons)
+{
+    if (down != 0 && down != 1) return -1;
+    return format_tablet_xy(s, size, op,
+        down ? "{\"type\":\"tablet\",\"event\":\"tip\",\"down\":true"
+             : "{\"type\":\"tablet\",\"event\":\"tip\",\"down\":false",
+        x, y, pressure, 1, buttons);
+}
+
+int extdisplay_tablet_button_json(char *s, size_t size, enum extdisplay_ipc_op *op,
+                                  uint32_t button, int state, double x, double y,
                                   uint32_t buttons)
 {
-    if (button < 0x100 || button > 0x2ff || (state != 0 && state != 1) || !within(x, 0, 1) || !within(y, 0, 1) || buttons > 0xffu) return -1;
-    return format_json(s, size,
-        "{\"type\":\"tablet\",\"event\":\"button\",\"button\":%u,\"state\":%d,\"x\":%.6f,\"y\":%.6f,\"buttons\":%u}",
-        button, state, (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), buttons);
+    if (button < 0x100 || button > 0x2ff || (state != 0 && state != 1)) return -1;
+    char head[96];
+    snprintf(head, sizeof head, "{\"type\":\"tablet\",\"event\":\"button\",\"button\":%u,\"state\":%d", button, state);
+    return format_tablet_xy(s, size, op, head, x, y, 0.0, 0, buttons);
 }
 
 int extdisplay_touch_frame_add(struct extdisplay_touch_frame *f, int32_t id, enum extdisplay_touch_state state,
                                double x, double y, double xmm, double ymm)
 {
     if (!f || f->count >= EXTDISPLAY_TOUCH_POINTS_MAX) return -1;
-    f->points[f->count++] = (struct extdisplay_touch_point){ .id = id, .state = state, .x = x, .y = y,
-                                                             .xmm = xmm, .ymm = ymm };
+    f->points[f->count++] = (struct extdisplay_touch_point){ .id = id, .state = state, .x = x, .y = y, .xmm = xmm, .ymm = ymm };
     return 0;
 }
 
-int extdisplay_touch_frame_json(char *s, size_t size, const struct extdisplay_touch_point *points, size_t count)
+int extdisplay_touch_input_json(char *s, size_t size, enum extdisplay_ipc_op *op,
+                                const struct extdisplay_touch_point *points, size_t count)
 {
     static const char *const state_names[] = { "down", "move", "up", "cancel" };
     if (!points || !count || count > EXTDISPLAY_TOUCH_POINTS_MAX || !size) return -1;
     int n = format_json(s, size, "{\"type\":\"touch\",\"phase\":\"frame\",\"points\":[");
     if (n < 0) return -1;
     size_t used = (size_t)n;
+    int all_move = 1;
     for (size_t i = 0; i < count; i++) {
         const struct extdisplay_touch_point *p = &points[i];
         if (p->id < 0 || p->id >= (int32_t)EXTDISPLAY_TOUCH_POINTS_MAX || (unsigned)p->state > EXTDISPLAY_TOUCH_CANCEL ||
             !within(p->x, 0, 1) || !within(p->y, 0, 1) || !within(p->xmm, -10000, 10000) || !within(p->ymm, -10000, 10000)) return -1;
+        all_move &= p->state == EXTDISPLAY_TOUCH_MOVE;
         n = format_json(s + used, size - used,
             "%s{\"id\":%d,\"state\":\"%s\",\"x\":%.6f,\"y\":%.6f,\"xmm\":%.1f,\"ymm\":%.1f}",
             i ? "," : "", (int)p->id, state_names[p->state], (p->x == 0 ? 0.0 : p->x), (p->y == 0 ? 0.0 : p->y),
@@ -411,35 +439,9 @@ int extdisplay_touch_frame_json(char *s, size_t size, const struct extdisplay_to
     }
     n = format_json(s + used, size - used, "]}");
     if (n < 0) return -1;
+    if (op) *op = all_move ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
     return (int)(used + (size_t)n);
 }
 
-int extdisplay_touch_frame_droppable(const struct extdisplay_touch_point *points, size_t count)
-{
-    if (!points || !count) return 0;
-    for (size_t i = 0; i < count; i++) {
-        if (points[i].state != EXTDISPLAY_TOUCH_MOVE) return 0;
-    }
-    return 1;
-}
-
-int extdisplay_input_droppable(const char *s, size_t n)
-{
-    static const struct { const char *prefix, *required; int touch; } motion[] = {
-        { "{\"type\":\"pointer\"", NULL, 0 }, { "{\"type\":\"tablet\",\"event\":\"axis\"", NULL, 0 },
-        { "{\"type\":\"scroll\"", "\"phase\":2", 0 },
-        { "{\"type\":\"touch\",\"phase\":\"frame\"", "\"state\":\"move\"", 1 },
-    };
-    for (size_t i = 0; s && i < sizeof motion / sizeof motion[0]; i++) {
-        size_t len = strlen(motion[i].prefix);
-        if (n < len || memcmp(s, motion[i].prefix, len)) continue;
-        const char *required = motion[i].required;
-        if (required && !memmem(s, n, required, strlen(required))) return 0;
-        if (!motion[i].touch) return 1;
-        static const char *const transitions[] = { "\"state\":\"down\"", "\"state\":\"up\"", "\"state\":\"cancel\"" };
-        for (size_t j = 0; j < sizeof transitions / sizeof transitions[0]; j++)
-            if (memmem(s, n, transitions[j], strlen(transitions[j]))) return 0;
-        return 1;
-    }
-    return 0;
-}
+int extdisplay_touch_frame_json(char *s, size_t size, const struct extdisplay_touch_point *points, size_t count)
+{ return extdisplay_touch_input_json(s, size, NULL, points, count); }

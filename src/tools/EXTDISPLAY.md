@@ -57,6 +57,21 @@ While the link is active:
 - While `extdisplay` is open, an attempt that ends (cancel, timeout, a failed handshake, a closed session) while the cable keeps carrier keeps the interface in its session namespace for the next attempt; quitting `extdisplay`, unplugging the cable, or a lease that fails while it is prepared returns it to `locachy-net`. The firewall's Thunderbolt port is the one `extdisplay-broker --print-port` prints, the same definition the listener uses. The broker classes each refusal: `error retry TEXT` is one the frontend repeats on its own in a short burst (a lease still settling, a link not ready yet), `error TEXT` is final and shown.
 - While `extdisplay` is open, its broker keeps the Thunderbolt/USB4 host controllers out of automatic suspend (`power/control` is `on`), so a replug is not missed while a controller sleeps; it returns them to `auto` when it exits. Nothing is held while `extdisplay` is closed. Separately, when a Type-C partner appears (`90-locachy-network.rules`) and a background Thunderbolt mode is on (`extdisplay_tb_shared="1"`, or `service_compute` with `compute_bind_tb="1"`), `network-client --wake-tb` makes one read-only wake of the host controllers through their sysfs attributes; it never writes `power/control`.
 
+## Linux Host Sender (`locachy-extdisplay-send`)
+
+Any LOCachy desktop can also act as the **sender** for another LOCachy receiver (such as a handheld or secondary laptop), using the exact same `locachy-extdisplay-v1` wire protocol (TLS 1.2 `PSK-AES128-GCM-SHA256`, ALPN `locachy-extdisplay-v1`):
+
+- **Virtual display creation**: `labwc-locachy` (`locachy-vout`) exposes a root-only `$XDG_RUNTIME_DIR/locachy-vout.sock` interface forwarded via `labwc-control` (`virtual-add EXTD-...` / `virtual-remove EXTD-...`) so `locachy-extdisplay-send` creates a transient headless output beside existing physical displays without overwriting saved physical monitor profiles. You may also target an existing output with `--output NAME`.
+- **Capture & low-latency encode**: captures the virtual output via `ext-image-copy-capture-v1` (`base/wl-capture.c`) and encodes 4-byte Annex-B H.264/HEVC access units (`progs/extdisplay-encode.c`, preferring VA-API → NVENC → software `libx264`/`libx265` with zero B-frames and inline parameter sets on every IDR).
+- **Output-pinned remote input**: `zwlr_virtual_pointer_manager_v1` (pinned to the virtual output name across layout reloads by `labwc-locachy`'s `virtual-output-ipc.patch`) handles pointer, scroll, and single-finger touch input strictly clamped inside the virtual display; `zwp_virtual_keyboard_manager_v1` tracks held keys and releases all keys/buttons on `cancel` or disconnect.
+- **Combined secondary display + native controller mode**: pass `--gamepad <hid-id>` with `--peer <peer_id>` to attach the receiver's native UHID controller over `locachy-periph` (`tools/PERIPHERALS.md`) for the lifetime of the display session (turning a paired handheld into a secondary touch screen with full controller, trackpad, gyro, and haptic feedback).
+
+```sh
+# Pair once with locachy-pair, or use the receiver's one-time 26-char Base32 code:
+locachy-extdisplay-send <host[:27183]> --peer <peer_id> [--codec auto|h264|hevc] [--gamepad hid-0]
+locachy-extdisplay-send <host[:27183]> --code XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XX
+```
+
 ## Tests
 
 ```sh
@@ -64,4 +79,8 @@ src/tools/test-extdisplay.sh
 src/tools/test-extdisplay-input.sh
 src/tools/test-extdisplay-discovery.sh
 src/tools/test-extdisplay-broker.sh
+# Also wired in test-interaction-regressions.sh:
+# extdisplay-encode (H.264/HEVC encode->decode round-trip), extdisplay-sender (TLS 1.2 PSK E2E)
 ```
+
+Real DRM/compositor multi-display + VA-API/NVENC streaming from a Linux host to a physical handheld receiver remains to be verified on real hardware.

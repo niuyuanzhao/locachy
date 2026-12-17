@@ -40,7 +40,7 @@ else
     note FAIL "peers: unexpected default status: $status_init"
 fi
 
-token=$(python3 "$src/link/locachy-pair" add --yes --name "MacBook Pro" --scope extdisplay,compute --token)
+token=$(python3 "$src/link/locachy-pair" add --yes --name "MacBook Pro" --token)
 if echo "$token" | grep -q '^locachy-pair-v1:'; then
     note PASS "peers: locachy-pair add generates one-time pairing token"
 else
@@ -102,6 +102,85 @@ if ! python3 "$src/link/locachy-pair" list --json | grep -q '"Second Mac"'; then
     note PASS "peers: revoke removes peer immediately"
 else
     note FAIL "peers: revoked peer still present"
+fi
+
+if python3 -B - "$src" "$client_dir" <<'PYEOF'
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+src, client = map(Path, sys.argv[1:])
+sys.path.insert(0, str(src / "link"))
+import locachy_peers as peers
+
+
+def pair(*args):
+    return subprocess.run([sys.executable, str(src / "link/locachy-pair"), *args],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+
+
+def show(*args):
+    result = pair(*args, "--json")
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+meta = json.loads((client / "peer.json").read_text())
+assert peers.DEFAULT_SCOPES == ("extdisplay", "compute")
+assert meta["scopes"] == show("show", meta["peer_id"])["scopes"] == ["extdisplay", "compute"]
+print("PASS: peer defaults grant extdisplay and compute only")
+
+hid, bundle = peers.add_peer("HID test", ("hid",))
+camera = show("add", "--yes", "--name", "Camera test", "--scopes", "camera", "--scope", "camera")
+assert hid["scopes"] == ["hid"] and camera["scopes"] == ["camera"]
+for peer, scope in ((hid, "hid"), (camera, "camera")):
+    assert len(peer["client_cert_sha256"]) == 64
+    assert peers.cert_fingerprint_sha256(peer["client_cert_pem"]) == peer["client_cert_sha256"]
+    assert [row["peer_id"] for row in show("list", "--scope", scope)] == [peer["peer_id"]]
+assert "client_key_pem" not in hid and bundle["client_key_pem"] and camera["client_key_pem"]
+assert show("status")["camera_peers"] == 1 and show("status")["hid_peers"] == 1
+result = pair("add", "--yes", "--name", "No certificate", "--scope", "hid", "--no-client-cert")
+assert result.returncode and "client certificate" in result.stderr and peers.get_peer("No certificate") is None
+print("PASS: HID and camera are opt-in and require pinned client certificates")
+
+before = peers.get_peer("HID test")
+assert before == hid
+record = Path(os.environ["LOCACHY_PEERS_DIR"]) / "peers" / f"{hid['peer_id']}.json"
+old_inode = record.stat().st_ino
+updated = peers.set_peer_scopes("HID test", ("extdisplay,hid", "camera", "hid"))
+assert updated == {**before, "scopes": ["extdisplay", "hid", "camera"]}
+assert peers.get_peer(hid["peer_id"]) == updated
+assert record.stat().st_ino != old_inode and stat.S_IMODE(record.stat().st_mode) == 0o600
+for invalid in ((), ("unknown",)):
+    try:
+        peers.set_peer_scopes(hid["peer_id"], invalid)
+    except peers.PeerStoreError:
+        pass
+    else:
+        raise AssertionError("invalid scopes were stored")
+    assert peers.get_peer(hid["peer_id"]) == updated
+print("PASS: set_peer_scopes atomically replaces scopes and preserves credentials")
+
+result = pair("scopes", hid["peer_id"], "compute")
+assert result.returncode and "without --yes" in result.stderr and peers.get_peer(hid["peer_id"]) == updated
+changed = show("scopes", "HID test", "compute", "hid", "--yes")
+assert changed["scopes"] == ["compute", "hid"] and changed["client_cert_sha256"] == hid["client_cert_sha256"]
+assert "client_cert_pem" not in changed and "extdisplay_psk_hex" not in changed
+a, _ = peers.add_peer("Display only", ("extdisplay",))
+result = pair("scopes", a["peer_id"], "camera", "--yes")
+assert result.returncode and "no valid pinned client certificate" in result.stderr
+assert peers.get_peer(a["peer_id"]) == a
+print("PASS: scope CLI requires confirmation and refuses mTLS scopes without a valid certificate")
+for peer in (hid, camera, a):
+    peers.revoke_peer(peer["peer_id"])
+PYEOF
+then
+    :
+else
+    note FAIL "peers: peripheral scope checks failed"
 fi
 
 # 2. Broker persistent PSK identity + shared-netns Thunderbolt decoupling test

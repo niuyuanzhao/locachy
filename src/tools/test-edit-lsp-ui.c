@@ -147,7 +147,7 @@ static void lsp_ui_resources(struct language_server *s, struct doc *d)
     puts("LSP UI: rollback");
     put_file(at_dir("keep.txt"), "keep\n");
     struct language_document *binding = language_binding(d); char *before = text_of(d); size_t done = d->done;
-    EdLspDocumentEdit *text = ui_change(ED_LSP_EDIT_TEXT, "sample.cpp", NULL); text->version = binding->version; ui_edit(text, start, "// rolled back\n");
+    EdLspDocumentEdit *text = ui_change(ED_LSP_EDIT_TEXT, "sample.cpp", NULL); CHECK(ed_lsp_document(binding->server->client, binding->uri, &text->version)); ui_edit(text, start, "// rolled back\n");
     ui_change(ED_LSP_EDIT_DELETE, "keep.txt", NULL); ui_change(ED_LSP_EDIT_RENAME, "c.txt", "b.txt");
     ui_change(ED_LSP_EDIT_CREATE, "exists.txt", NULL); ui_change(ED_LSP_EDIT_CREATE, "never.txt", NULL);
     CHECK(!ui_apply(s, d)); CHECK(strstr(language_failure, "already exists"));
@@ -159,7 +159,7 @@ static void lsp_ui_resources(struct language_server *s, struct doc *d)
     ui_change(ED_LSP_EDIT_CREATE, "later.txt", NULL); ui_edit(ui_change(ED_LSP_EDIT_TEXT, "later.txt", NULL), (EdLspRange){{3, 0}, {3, 0}}, "x");
     CHECK(!ui_apply(s, d)); CHECK(strstr(language_failure, "Invalid workspace edit")); CHECK(!ui_exists("later.txt") && !ui_doc("later.txt"));
     /* A stale versioned text edit is found before any file changes. */
-    text = ui_change(ED_LSP_EDIT_TEXT, "sample.cpp", NULL); text->version = binding->version + 7; ui_edit(text, start, "x");
+    text = ui_change(ED_LSP_EDIT_TEXT, "sample.cpp", NULL); CHECK(ed_lsp_document(binding->server->client, binding->uri, &text->version)); text->version += 7; ui_edit(text, start, "x");
     ui_change(ED_LSP_EDIT_RENAME, "c.txt", "b.txt"); ui_change(ED_LSP_EDIT_RENAME, "b.txt", "c.txt");
     CHECK(!ui_apply(s, d)); CHECK(strstr(language_failure, "Stale")); CHECK(ui_exists("b.txt") && !ui_exists("c.txt"));
     /* Malformed operations are refused before anything changes. */
@@ -188,15 +188,15 @@ static void lsp_ui_settings(struct doc *d)
     show_doc(active, d); CHECK(language_show_diagnostics == 1);
     toggle_diagnostics(); CHECK(language_show_diagnostics == 0);
     JsonParser *p = json_parser_new(); CHECK(json_parser_load_from_file(p, cfg, NULL) && json_parser_get_root(p) && JSON_NODE_HOLDS_OBJECT(json_parser_get_root(p)));
-    JsonNode *root = json_parser_get_root(p), *options = language_member(root, "options");
-    JsonNode *command = language_member(language_member(language_member(root, "servers"), "python"), "command");
-    CHECK(language_member(root, "extra") && json_node_get_int(language_member(root, "extra")) == 1);
-    CHECK(language_member(options, "hover") && !json_node_get_boolean(language_member(options, "hover")));
-    CHECK(language_member(options, "diagnostics") && !json_node_get_boolean(language_member(options, "diagnostics")));
+    JsonNode *root = json_parser_get_root(p), *options = ed_lsp_json_member(root, "options");
+    JsonNode *command = ed_lsp_json_member(ed_lsp_json_member(ed_lsp_json_member(root, "servers"), "python"), "command");
+    CHECK(ed_lsp_json_member(root, "extra") && json_node_get_int(ed_lsp_json_member(root, "extra")) == 1);
+    CHECK(ed_lsp_json_member(options, "hover") && !json_node_get_boolean(ed_lsp_json_member(options, "hover")));
+    CHECK(ed_lsp_json_member(options, "diagnostics") && !json_node_get_boolean(ed_lsp_json_member(options, "diagnostics")));
     CHECK(command && JSON_NODE_HOLDS_ARRAY(command) && json_array_get_length(json_node_get_array(command)) == 2 &&
           !strcmp(json_array_get_string_element(json_node_get_array(command), 1), "-v"));
     g_object_unref(p);
-    JsonNode *memory = language_member(language_member(language_settings, "options"), "diagnostics");
+    JsonNode *memory = ed_lsp_json_member(ed_lsp_json_member(language_settings, "options"), "diagnostics");
     CHECK(memory && !json_node_get_boolean(memory));
     struct stat st; CHECK(stat(lock, &st) == 0 && S_ISREG(st.st_mode)); /* the shared transaction's lock */
     /* Not JSON: byte for byte as it was, the value in use unchanged, the reason shown. */
@@ -288,11 +288,14 @@ int main(int argc, char **argv)
     GPtrArray *documents = g_ptr_array_new(), *annotations = g_ptr_array_new(), *first_edits = g_ptr_array_new(), *other_edits = g_ptr_array_new();
     EdLspTextEdit first_edit = {.range = {{1, 4}, {1, 7}}, .new_text = "sum"}; EdLspTextEdit other_edit = {.range = {{0, 4}, {0, 8}}, .new_text = "gamma"};
     g_ptr_array_add(first_edits, &first_edit); g_ptr_array_add(other_edits, &other_edit);
-    EdLspDocumentEdit first_change = {.uri = binding->uri, .version = binding->version, .edits = first_edits};
-    EdLspDocumentEdit other_change = {.uri = other_binding->uri, .version = other_binding->version, .edits = other_edits};
+    int64_t first_version, other_version;
+    CHECK(ed_lsp_document(binding->server->client, binding->uri, &first_version));
+    CHECK(ed_lsp_document(other_binding->server->client, other_binding->uri, &other_version));
+    EdLspDocumentEdit first_change = {.uri = binding->uri, .version = first_version, .edits = first_edits};
+    EdLspDocumentEdit other_change = {.uri = other_binding->uri, .version = other_version, .edits = other_edits};
     g_ptr_array_add(documents, &first_change); g_ptr_array_add(documents, &other_change); EdLspWorkspaceEdit workspace = {.documents = documents, .annotations = annotations};
     push('\n', 0, NULL); CHECK(language_apply(binding->server, &workspace, ed_lsp_revision(binding->server->client), d));
-    CHECK(strstr(binding->snapshot, "int sum")); CHECK(strstr(other_binding->snapshot, "int gamma"));
+    CHECK(strstr(ed_lsp_document(binding->server->client, binding->uri, NULL), "int sum")); CHECK(strstr(ed_lsp_document(other_binding->server->client, other_binding->uri, NULL), "int gamma"));
     size_t c, a; CHECK(doc_undo(d, &c, &a)); CHECK(doc_undo(other, &c, &a)); language_changed(d); language_changed(other);
     CHECK(text_is(d, code)); CHECK(text_is(other, "int beta;\n"));
     g_ptr_array_unref(documents); g_ptr_array_unref(annotations); g_ptr_array_unref(first_edits); g_ptr_array_unref(other_edits); show_doc(active, d);

@@ -1,5 +1,5 @@
 /* Process 1's power off and reboot with a system job running (init.c's
- * shutdown_request, shutdown_look, person_asked, battery_power_off): none
+ * shutdown_request, shutdown_look, person_asked): none
  * runs, it goes at once; one runs, it waits, watching the job cgroups'
  * cgroup.events (inotify, no timer), sees the next queued one start, goes on
  * when none has run for JOBS_QUIET_MS; asked again it goes ahead at once; the
@@ -52,6 +52,7 @@
 static int fixture_open(const char *, int, ...);
 static ssize_t fixture_write(int, const void *, size_t);
 static int fixture_close(int);
+static int fixture_write_file(int, const char *, const char *);
 static int64_t fixture_monotonic_ms(void);
 static int fixture_klogctl(int, char *, int);
 static void fixture_sync(void);
@@ -70,6 +71,7 @@ static char root[1024], supply_root[1200], jobs_cgroup[1200], jobs_dir[1200];
 #define open fixture_open
 #define write fixture_write
 #define close fixture_close
+#define base_write_file fixture_write_file
 #define base_monotonic_ms fixture_monotonic_ms
 #define uptime fixture_uptime
 #define klogctl fixture_klogctl
@@ -119,6 +121,7 @@ static char root[1024], supply_root[1200], jobs_cgroup[1200], jobs_dir[1200];
 #undef sync
 #undef klogctl
 #undef uptime
+#undef base_write_file
 #undef close
 #undef write
 #undef open
@@ -155,7 +158,7 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 int screen_cols(void) { return 170; }
 int screen_rows(void) { return 48; }
 void screen_flush(void) {}
-/* What arrange() reaches with no program on any screen. */
+/* What the handoff reaches with no program on any screen. */
 int screen_refresh(void) { refreshes++; return 1; }
 int screen_places(struct screen_output *out, int max) { (void)out; (void)max; return 0; }
 int screen_lend(uint32_t *lessee) { (void)lessee; abort(); }
@@ -182,10 +185,8 @@ int apps_display_watch_open(void) { abort(); }                /* nor its watch *
 int apps_display_watch_drain(int fd) { (void)fd; abort(); }
 void apps_display_ready(void) {}
 void apps_tick(void) {}
-int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
-{ (void)name; (void)target; (void)own_tor; if (size) why[0] = 0; return -1; }
-int apps_action(const char *action, const char *name, char *why, size_t size)
-{ (void)action; (void)name; (void)why; (void)size; return -1; }
+int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
+{ (void)action; (void)name; (void)target; if (size) why[0] = 0; return -1; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; return -1; }
 int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
@@ -210,6 +211,19 @@ static ssize_t fixture_write(int fd, const void *bytes, size_t size)
     return (ssize_t)size;
 }
 static int fixture_close(int fd) { return fd == STATE_FD ? 0 : close(fd); }
+static int fixture_write_file(int dirfd, const char *path, const char *value)
+{
+    if (dirfd == AT_FDCWD && (!strcmp(path, "/sys/power/state") || !strcmp(path, "/sys/power/mem_sleep"))) {
+        int fd = fixture_open(path, O_WRONLY | O_CLOEXEC);
+        if (fd < 0) return -1;
+        ssize_t n = fixture_write(fd, value, strlen(value));
+        int err = errno;
+        fixture_close(fd);
+        errno = err;
+        return n == (ssize_t)strlen(value) ? 0 : -1;
+    }
+    return base_write_file(dirfd, path, value);
+}
 static int64_t fixture_monotonic_ms(void) { return (int64_t)(mono_s * 1e3 + 0.5); }
 static int fixture_klogctl(int action, char *buf, int size) { (void)action; (void)buf; (void)size; return -1; }
 static void fixture_sync(void) {}
@@ -378,21 +392,21 @@ int main(int argc, char **argv)
     job_state(7, "pkg-install");
 
     reset_case();
-    power_off();
+    shutdown_request(RB_POWER_OFF, 0, -1);
     assert(reboots == 1 && last_how == RB_POWER_OFF && terms == 1 && shutdown_how < 0 && jobs_watch < 0);
     assert(!screen_lines[0] && !logged("waiting"));
     reset_case(); job(3, 0); /* an ended job's cgroup, not yet removed */
-    restart();
+    shutdown_request(RB_AUTOBOOT, 0, -1);
     assert(reboots == 1 && last_how == RB_AUTOBOOT && terms == 1 && !screen_lines[0]);
     reset_case(); snprintf(jobs_cgroup, sizeof jobs_cgroup, "%s/none", root); /* no service ever ran */
-    power_off();
+    shutdown_request(RB_POWER_OFF, 0, -1);
     assert(reboots == 1 && terms == 1);
     snprintf(jobs_cgroup, sizeof jobs_cgroup, "%s/cgroup", root);
     puts("PASS no system job runs (none, an ended one's cgroup still there, no job folder at all): power off "
          "and reboot go at once, as before");
 
     reset_case(); job(7, 1);
-    restart();
+    shutdown_request(RB_AUTOBOOT, 0, -1);
     assert(reboots == 0 && terms == 0 && shutdown_how == RB_AUTOBOOT && jobs_watch >= 0 && shutdown_at == 100e3);
     home.pid = 4242;
     assert(showing(0) == NULL);
@@ -406,7 +420,7 @@ int main(int argc, char **argv)
     puts("PASS a job runs: the reboot waits, nothing gets the screens, process 1's own and the log name the job "
          "and how to go ahead; its cgroup.events watched, no timer");
     mono_s += 3;
-    power_off(); /* poweroff without --force, while it waits */
+    shutdown_request(RB_POWER_OFF, 0, -1); /* poweroff without --force, while it waits */
     assert(reboots == 0 && shutdown_how == RB_POWER_OFF && logged("power off asked for, once no system job runs"));
     shutdown_look();
     assert(shown("LOCachy: powering off once the system job ends.") && shutdown_at < 0);
@@ -444,7 +458,7 @@ int main(int argc, char **argv)
 
     reset_case(); job(7, 1);
     job(10, 1);
-    power_off();
+    shutdown_request(RB_POWER_OFF, 0, -1);
     shutdown_look();
     assert(shown("System job 7 runs: pkg-install.")); /* numeric, not lexical order */
     job_gone(10);
@@ -463,7 +477,7 @@ int main(int argc, char **argv)
     puts("PASS unknown job state never advances the quiet window");
 
     reset_case(); job(7, 1);
-    restart();
+    shutdown_request(RB_AUTOBOOT, 0, -1);
     shutdown_look();
     person_asked(RB_AUTOBOOT); /* Ctrl+Alt+Del */
     assert(reboots == 1 && last_how == RB_AUTOBOOT && logged("init: Ctrl+Alt+Del"));
@@ -500,7 +514,7 @@ int main(int argc, char **argv)
 
     reset_case(); job(7, 1);
     person_asked(RB_AUTOBOOT);
-    battery_power_off(); /* the critical battery's power off takes the question's place */
+    shutdown_request(RB_POWER_OFF, 0, BATTERY_JOB_WAIT_MS); /* the critical battery's power off takes the question's place */
     assert(!restart_asked && reboots == 0 && shutdown_how == RB_POWER_OFF);
     shutdown_request(RB_POWER_OFF, 1, -1); /* poweroff --force ends the wait */
     assert(reboots == 1 && last_how == RB_POWER_OFF && shutdown_how < 0);
@@ -510,13 +524,13 @@ int main(int argc, char **argv)
     locked = 0;
     puts("PASS the question is none while locked, and the critical battery's power off replaces it");
     reset_case(); job(7, 1);
-    restart();
+    shutdown_request(RB_AUTOBOOT, 0, -1);
     person_asked(RB_POWER_OFF); /* the power button while the reboot waits */
     assert(reboots == 1 && last_how == RB_POWER_OFF && logged("init: power button"));
     puts("PASS a person asks again while it waits (Ctrl+Alt+Del, the power button): at once, its own action; "
          "not for the same press held or seen twice");
     reset_case(); job(7, 1);
-    power_off();
+    shutdown_request(RB_POWER_OFF, 0, -1);
     shutdown_request(RB_POWER_OFF, 1, -1); /* SIG_POWEROFF_NOW: poweroff --force */
     assert(reboots == 1 && last_how == RB_POWER_OFF && logged("power off now, without waiting: system job 7"));
     reset_case(); job(7, 1);
@@ -561,8 +575,8 @@ int main(int argc, char **argv)
     battery_act();
     assert(reboots == 1 && last_how == RB_POWER_OFF);
     reset_case(); job(7, 1);
-    power_off(); /* a person's, without a bound */
-    battery_power_off();
+    shutdown_request(RB_POWER_OFF, 0, -1); /* a person's, without a bound */
+    shutdown_request(RB_POWER_OFF, 0, BATTERY_JOB_WAIT_MS);
     assert(reboots == 0 && shutdown_by == mono_s * 1e3 + BATTERY_JOB_WAIT_MS);
     mono_s += 60;
     shutdown_look();

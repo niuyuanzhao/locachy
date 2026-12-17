@@ -6,7 +6,6 @@ directory so source-tree runs work without installation).
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 import datetime
 import errno
@@ -333,7 +332,9 @@ def capture_command(argv, *, input_data=None, input=None, stdout=None, stderr_li
 
 
 def command_detail(result) -> str:
-    """A diagnostic from a completed command or CalledProcessError; never prints."""
+    """A diagnostic from a completed command or exception; never prints."""
+    if isinstance(result, BaseException) and not isinstance(result, subprocess.CalledProcessError):
+        return str(result)
     for value in (result.stderr, result.stdout):
         if isinstance(value, bytes):
             value = value.decode("utf-8", errors="replace")
@@ -363,12 +364,6 @@ def run_domain_cmd(cmd: Iterable[Any], *, check: bool = True, **kwargs):
     if fds:
         kwargs["pass_fds"] = fds
     return run_cmd(cmd, check=check, **kwargs)
-
-
-def run_boot_rebuild(boot_cmd: str) -> None:
-    """Invoke boot_cmd under the inherited domain lock if it exists."""
-    if boot_cmd and os.path.exists(boot_cmd):
-        run_domain_cmd([boot_cmd])
 
 
 def inotify_open(paths, mask):
@@ -427,10 +422,11 @@ def is_real_host_root(min_range=65536) -> bool:
     return False
 
 
-def open_dir_nofollow(base, *parts, err_cls=OSError, search_ancestors=False) -> int:
+def open_dir_nofollow(base, *parts, err_cls=OSError, search_ancestors=False, path_only=False) -> int:
     """Pin an absolute directory component by component; caller owns the fd.
 
-    search_ancestors does not require listing permission above the given base.
+    search_ancestors skips listing permission for ancestors within base.
+    path_only also skips it for the last directory; the fd supports *at operations but not listing or fsync.
     """
     path = Path(base)
     if not path.is_absolute():
@@ -441,10 +437,10 @@ def open_dir_nofollow(base, *parts, err_cls=OSError, search_ancestors=False) -> 
     components = parts if search_ancestors else (*path.parts[1:], *parts)
     try:
         fd = os.open(path if search_ancestors else path.anchor,
-                     flags | (os.O_PATH if search_ancestors and components else os.O_RDONLY))
+                     flags | (os.O_PATH if path_only or (search_ancestors and components) else os.O_RDONLY))
         for index, part in enumerate(components, 1):
             try:
-                mode = os.O_PATH if search_ancestors and index < len(components) else os.O_RDONLY
+                mode = os.O_PATH if path_only or (search_ancestors and index < len(components)) else os.O_RDONLY
                 opened = os.open(part, flags | mode, dir_fd=fd)
             finally:
                 os.close(fd)
@@ -566,22 +562,10 @@ def flock_at(dirfd: int | None, name, spec: LockSpec, *, deadline: float | None 
         raise
 
 
-@contextmanager
-def simple_flock(path: Union[str, os.PathLike[str]], *, check_reg: bool = False):
-    """Exclusive flock on a 0600 O_NOFOLLOW lock file (creating parent dir)."""
-    p = Path(path)
-    p.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    try:
-        if check_reg and not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise RuntimeError(f"lock is not a regular file: {p}")
-        flock_wait(fd)
-        yield fd
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+def simple_flock(path: Union[str, os.PathLike[str]]):
+    """Compatibility entry point; use the shared configuration lock."""
+    from locachy_config import file_lock
+    return file_lock(path)
 
 
 _CGROUP_GONE = (errno.ENOENT, errno.ENODEV)
@@ -671,7 +655,7 @@ def write_sysfs_attr(path: Union[str, os.PathLike[str]], text: str, *, encoding:
 
 
 def write_all(fd: int, data: Union[bytes, bytearray, memoryview], *, err_cls: type[Exception] = OSError,
-              err_msg: str = "short write") -> None:
+              err_msg: str = "short write", filename: str | None = None) -> None:
     """Write every byte of data to fd, retrying EINTR."""
     view = memoryview(data)
     while view:
@@ -680,6 +664,8 @@ def write_all(fd: int, data: Union[bytes, bytearray, memoryview], *, err_cls: ty
         except InterruptedError:
             continue
         if n <= 0:
+            if err_cls is OSError:
+                raise OSError(errno.EIO, err_msg, filename)
             raise err_cls(err_msg)
         view = view[n:]
 

@@ -2239,7 +2239,7 @@ int main(int argc, char **argv)
     assert(!take_request() && spool_count() == 1); /* home's, left for it */
     spool_clear();
     error = 0;
-    open_terminal_here();
+    ui_command_invoke(&files_commands, CMD_TERMINAL);
     assert(!error && strstr(msg, "Opened with term in a window") && !strcmp(text_of(seat_calls), "--window term\n"));
     unlink(seat_calls);
     char archive_client[PATH_MAX], archive_log[PATH_MAX], archive_fail[PATH_MAX], archive_want[PATH_MAX * 2 + 128];

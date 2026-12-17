@@ -94,16 +94,10 @@ static void test_orientation_math(void)
      *   bottom-up: y > 0 (y = +1024) -> landscape_rotation = +90 -> BOTTOM_UP -> transform 2
      *   left-up:   x > 0 (x = +1024) -> portrait_rotation  = +90 -> LEFT_UP -> transform 1
      *   right-up:  x < 0 (x = -1024) -> portrait_rotation  = -90 -> RIGHT_UP -> transform 3 */
-    assert(orientation_calc(ORIENT_UNDEFINED, 0, -1024, 0, sc) == ORIENT_NORMAL);
-    assert(orientation_calc(ORIENT_UNDEFINED, 0, 1024, 0, sc) == ORIENT_BOTTOM_UP);
-    assert(orientation_calc(ORIENT_UNDEFINED, 1024, 0, 0, sc) == ORIENT_LEFT_UP);
-    assert(orientation_calc(ORIENT_UNDEFINED, -1024, 0, 0, sc) == ORIENT_RIGHT_UP);
-
-    assert(orient_to_transform(ORIENT_UNDEFINED) == -1);
-    assert(orient_to_transform(ORIENT_NORMAL) == 0);
-    assert(orient_to_transform(ORIENT_LEFT_UP) == 1);
-    assert(orient_to_transform(ORIENT_BOTTOM_UP) == 2);
-    assert(orient_to_transform(ORIENT_RIGHT_UP) == 3);
+    assert(orientation_calc(-1, 0, -1024, 0, sc) == 0);
+    assert(orientation_calc(-1, 0, 1024, 0, sc) == 2);
+    assert(orientation_calc(-1, 1024, 0, 0, sc) == 1);
+    assert(orientation_calc(-1, -1024, 0, 0, sc) == 3);
 
     /* Flat on table (1G along Z): neither angle exceeds 35 deg -> keeps prev. */
     assert(orientation_calc(ORIENT_UNDEFINED, 0, 0, 1024, sc) == ORIENT_UNDEFINED);
@@ -332,37 +326,33 @@ static void test_discovery_and_runtime_conf(void)
     mkdirs(c_dsi);
     write_attr(c_hdmi, "status", "connected\n");
     write_attr(c_dsi, "status", "connected\n");
-    assert(find_internal_connector(conn, sizeof conn) == 1 && strcmp(conn, "DSI-1") == 0);
+    assert(monitor_internal_connected(fx_drm, conn, sizeof conn) == 1 && strcmp(conn, "DSI-1") == 0);
 
     /* Active policy (RC_CONF is compiled to fixture path; TABLET_STATE is fx_tablet). */
     write_text(RC_CONF, "auto_rotate=\"off\"\n");
     write_text(fx_tablet, "tablet=\"1\"\ncapable=\"1\"\n");
     assert(orientation_policy() == ORIENT_OFF);
-    assert(orientation_should_clear_on_stop(ORIENT_OFF) == 0);
-    assert(orientation_should_be_active() == 0);
+    assert(orientation_should_be_active(orientation_policy()) == 0);
 
     write_text(RC_CONF, "auto_rotate=\"on\"\n");
     write_text(fx_tablet, "tablet=\"0\"\ncapable=\"1\"\n");
     assert(orientation_policy() == ORIENT_ON);
-    assert(orientation_should_clear_on_stop(ORIENT_ON) == 1);
-    assert(orientation_should_be_active() == 1);
+    assert(orientation_should_be_active(orientation_policy()) == 1);
 
     write_text(RC_CONF, "auto_rotate=\"tablet\"\n");
     write_text(fx_tablet, "tablet=\"0\"\ncapable=\"1\"\n");
     assert(orientation_policy() == ORIENT_TABLET);
-    assert(orientation_should_clear_on_stop(ORIENT_TABLET) == 1);
-    assert(orientation_should_be_active() == 0);
+    assert(orientation_should_be_active(orientation_policy()) == 0);
 
     write_text(fx_tablet, "tablet=\"1\"\ncapable=\"1\"\n");
-    assert(orientation_should_be_active() == 1);
+    assert(orientation_should_be_active(orientation_policy()) == 1);
 
     /* Default (key absent) behaves as "off" (decoupled from tablet mode). */
     write_text(RC_CONF, "\n");
     assert(orientation_policy() == ORIENT_OFF);
-    assert(orientation_should_clear_on_stop(ORIENT_OFF) == 0);
-    assert(orientation_should_be_active() == 0);
+    assert(orientation_should_be_active(orientation_policy()) == 0);
     unlink(fx_tablet);
-    assert(orientation_should_be_active() == 0);
+    assert(orientation_should_be_active(orientation_policy()) == 0);
 
     /* Rotation lock: turning auto_rotate="off" preserves the locked runtime transform,
      * and monitor_runtime_transform() reads it back so re-enabling seeds the filter without flicker. */
@@ -370,19 +360,18 @@ static void test_discovery_and_runtime_conf(void)
     assert(monitor_runtime_transform("DSI-1") == 1);
     assert(monitor_runtime_transform("eDP-1") == 3);
     assert(monitor_runtime_transform("HDMI-A-1") == -1);
-    assert(transform_to_orient(0) == ORIENT_NORMAL);
-    assert(transform_to_orient(1) == ORIENT_LEFT_UP);
-    assert(transform_to_orient(2) == ORIENT_BOTTOM_UP);
-    assert(transform_to_orient(3) == ORIENT_RIGHT_UP);
-    assert(transform_to_orient(-1) == ORIENT_UNDEFINED);
+    struct orient_filter filter;
+    orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
+    filter.settled = monitor_runtime_transform("DSI-1");
+    assert(filter.settled == ORIENT_LEFT_UP);
 
     write_text(RC_CONF, "auto_rotate=\"off\"\n");
     assert(orientation_policy() == ORIENT_OFF);
-    assert(orientation_should_clear_on_stop(orientation_policy()) == 0);
     assert(monitor_runtime_transform("DSI-1") == 1);
     /* Exiting tablet mode while policy is "tablet" DOES clear the runtime transform. */
     write_text(RC_CONF, "auto_rotate=\"tablet\"\n");
-    assert(orientation_should_clear_on_stop(orientation_policy()) == 1);
+    assert(orientation_policy() == ORIENT_TABLET);
+    assert(!orientation_should_be_active(ORIENT_TABLET));
     assert(write_runtime_transform("DSI-1", -1) == 0);
     assert(monitor_runtime_transform("DSI-1") == -1);
 

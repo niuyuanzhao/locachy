@@ -40,26 +40,42 @@ struct vl_crop vl_crop_box(struct vl_crop b, int rotate, int margins)
     return b;
 }
 
-void vl_layout(const struct vl_params *p, int n, const float *pw, const float *ph,
-               struct vl_item *items, int *full_w, int *full_h)
+struct vl_grid vl_grid(struct vl_params p, int n)
 {
-    vl_layout_crop(p, n, pw, ph, NULL, items, full_w, full_h);
+    int centered = p.facing == VL_FIRST_CENTERED && n >= 3;
+    int cols = p.facing == VL_OVERVIEW ? (p.overview_cols > 0 ? p.overview_cols : 3) :
+        (p.facing == VL_FACING && n > 1) || centered ? 2 : 1;
+    if (cols > 8) cols = 8;
+    if (n > 0 && n < cols) cols = n;
+    int offset = centered ? cols - 1 : 0;
+    return (struct vl_grid){ cols, offset, (n + offset + cols - 1) / cols };
+}
+
+int vl_page_row(struct vl_grid g, int page) { return (page + g.offset) / g.cols; }
+int vl_row_page(struct vl_grid g, int row, int pages)
+{
+    int page = row * g.cols - g.offset;
+    return page < 0 ? 0 : page >= pages ? pages - 1 : page;
+}
+
+struct vl_fit vl_fit(const struct vl_params *p, int cols, float w, float h)
+{
+    int aw = p->view_w / cols - p->col_margin, ah = p->view_h - p->row_margin;
+    aw = aw < 1 ? 1 : aw;
+    ah = ah < 1 ? 1 : ah;
+    double zw = aw / (double)w, zh = ah / (double)h, rel = ((double)ah / aw) / ((double)h / w);
+    double page = fmin(zw, zh);
+    return (struct vl_fit){ aw, zw, page, p->paged && rel > 1.25 ? zh : rel < 1 / 1.25 ? zw : page };
 }
 
 void vl_layout_crop(const struct vl_params *p, int n, const float *pw, const float *ph,
                     const struct vl_crop *crop, struct vl_item *items, int *full_w, int *full_h)
 {
-    int centered = p->facing == VL_FIRST_CENTERED && n >= 3;
-    int cols = p->facing == VL_OVERVIEW ? (p->overview_cols > 0 ? p->overview_cols : 3) :
-        (p->facing == VL_FACING && n > 1) || centered ? 2 : 1;
-    if (cols > 8) cols = 8;
-    if (p->facing == VL_OVERVIEW && n > 0 && n < cols) cols = n; /* Okular's viewColumns() */
-    int offset = centered ? cols - 1 : 0, rows = (n + offset + cols - 1) / cols;
-    int *rh = calloc((size_t)(rows > 0 ? rows : 1), sizeof *rh);
-    int colw[8], avail_w = p->view_w / cols - p->col_margin, avail_h = p->view_h - p->row_margin;
+    struct vl_grid g = vl_grid(*p, n);
+    int cols = g.cols;
+    int *rh = calloc((size_t)(g.rows > 0 ? g.rows : 1), sizeof *rh);
+    int colw[8];
     if (!rh) { *full_w = *full_h = 0; return; }
-    if (avail_w < 1) avail_w = 1;
-    if (avail_h < 1) avail_h = 1;
     for (int c = 0; c < cols; c++) colw[c] = p->view_w / cols;
     for (int i = 0; i < n; i++) {
         float w, h;
@@ -67,19 +83,15 @@ void vl_layout_crop(const struct vl_params *p, int n, const float *pw, const flo
         float fullw = w, fullh = h;
         struct vl_crop b = crop ? crop[i] : (struct vl_crop){ 0, 0, 1, 1 };
         w *= b.x1 - b.x0; h *= b.y1 - b.y0;
-        double z = p->zoom, zw = avail_w / (double)w, zh = avail_h / (double)h;
-        if (p->mode == VL_FIT_WIDTH) z = zw;
-        else if (p->mode == VL_FIT_PAGE) z = fmin(zw, zh);
-        else if (p->mode == VL_FIT_AUTO) {
-            double rel = ((double)avail_h / avail_w) / ((double)h / w);
-            z = p->paged && rel > 1.25 ? zh : rel < 1 / 1.25 ? zw : fmin(zw, zh);
-        }
+        struct vl_fit fit = vl_fit(p, cols, w, h);
+        double z = p->mode == VL_FIT_WIDTH ? fit.width : p->mode == VL_FIT_PAGE ? fit.page :
+                   p->mode == VL_FIT_AUTO ? fit.automatic : p->zoom;
         if (!(z > 1e-4)) z = 1e-4;
         float zf = (float)z;
         items[i].zoom = z;
         items[i].ox = (int)lround(b.x0 * fullw * zf);
         items[i].oy = (int)lround(b.y0 * fullh * zf);
-        items[i].w = p->mode == VL_FIT_WIDTH ? avail_w : (int)(w * zf + .5f);
+        items[i].w = p->mode == VL_FIT_WIDTH ? fit.w : (int)(w * zf + .5f);
         items[i].h = (int)(h * zf + .5f);
         if (items[i].w < 1) items[i].w = 1;
         if (items[i].h < 1) items[i].h = 1;
@@ -88,26 +100,26 @@ void vl_layout_crop(const struct vl_params *p, int n, const float *pw, const flo
         if (items[i].oy + items[i].h > rendered_h) items[i].oy = rendered_h - items[i].h;
         if (items[i].ox < 0) items[i].ox = 0;
         if (items[i].oy < 0) items[i].oy = 0;
-        int c = (i + offset) % cols, r = (i + offset) / cols;
+        int c = (i + g.offset) % cols, r = vl_page_row(g, i);
         if (items[i].w + p->col_margin > colw[c]) colw[c] = items[i].w + p->col_margin;
         if (items[i].h + p->row_margin > rh[r]) rh[r] = items[i].h + p->row_margin;
     }
     *full_w = 0;
     for (int c = 0; c < cols; c++) *full_w += colw[c];
     int current = p->current < 0 ? 0 : p->current >= n ? n - 1 : p->current;
-    int selected_row = (current + offset) / cols, total = 0;
+    int selected_row = n ? vl_page_row(g, current) : 0, total = 0;
     if (p->paged) total = rh[selected_row];
-    else for (int r = 0; r < rows; r++) total += rh[r];
+    else for (int r = 0; r < g.rows; r++) total += rh[r];
     *full_h = total;
     int y0 = total < p->view_h ? (p->view_h - total) / 2 : 0, y = y0;
     for (int i = 0; i < n; i++) {
-        int c = (i + offset) % cols, r = (i + offset) / cols;
+        int c = (i + g.offset) % cols, r = vl_page_row(g, i);
         items[i].hidden = p->paged && r != selected_row;
         int x = 0;
         for (int k = 0; k < c; k++) x += colw[k];
         /* Right to left (Okular's slotRelayoutPages): the facing pages swap
          * sides, the other columns are mirrored. */
-        if (centered && (i == 0 || (i == n - 1 && n % 2 == 0)))
+        if (g.offset && (i == 0 || (i == n - 1 && n % 2 == 0)))
             items[i].x = (*full_w - items[i].w) / 2;
         else if (cols == 2 && p->facing != VL_OVERVIEW)
             items[i].x = (c == 0) != (p->rtl != 0) ? *full_w / 2 - items[i].w - 1 : *full_w / 2 + 1;
@@ -256,20 +268,12 @@ int vl_priority(int n, const struct vl_item *items, int cols, int sx, int sy, in
 
 double vl_zoom_step(double cur, double fit_width, double fit_page, int in, int *mode)
 {
-    double v[18];
-    for (int i = 0; i < 16; i++) v[i] = vl_zoom_values[i];
-    v[16] = fit_width;
-    v[17] = fit_page;
-    for (int i = 16; i < 18; i++) {
-        double x = v[i];
-        int j = i;
-        while (j > 0 && v[j - 1] > x) { v[j] = v[j - 1]; j--; }
-        v[j] = x;
+    double next = in ? INFINITY : -INFINITY;
+    for (int i = 0; i < 18; i++) {
+        double z = i < 16 ? vl_zoom_values[i] : i == 16 ? fit_width : fit_page;
+        if (in ? z > cur && z < next : z < cur && z > next) next = z;
     }
-    if ((!in && cur <= v[0]) || (in && cur >= v[17])) { *mode = -1; return cur; }
-    int i = 0;
-    while (i < 18 && (in ? v[i] <= cur : v[i] < cur)) i++;
-    double next = v[in ? i : i - 1];
+    if (!isfinite(next)) { *mode = -1; return cur; }
     if (next == fit_width) *mode = VL_FIT_WIDTH;
     else if (next == fit_page) *mode = VL_FIT_PAGE;
     else {

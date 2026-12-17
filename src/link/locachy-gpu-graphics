@@ -10,6 +10,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
+import locachy_config  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 FIRMWARE_CLASS = Path("/sys/class/firmware-attributes")
@@ -148,7 +149,7 @@ def run_mutation(name, wanted):
         return jobs.submit(CONTROLS[name][2], [wanted], wait=True)
     if mode not in ("job", "offline"):
         raise RuntimeError("could not determine system job execution mode")
-    with lsys.simple_flock(FIRMWARE_LOCK):
+    with locachy_config.file_lock(FIRMWARE_LOCK):
         return Graphics().change(name, wanted)
 
 

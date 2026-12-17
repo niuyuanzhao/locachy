@@ -2,8 +2,7 @@
  * view-image: the rest of kimgio's types for view-render, read by
  * ImageMagick (MagickWand): ICO, CUR, MNG, PCX, SGI (image/x-rgb), TGA,
  * XBM, XCF, XPM, DDS, OpenEXR and Radiance HDR. The coder is named for each
- * file, from the content where that tells (magick_coder_content) or else the
- * name (magick_coder_name), and view-render's security policy lets
+ * file, from the content or suffix (magick_coder), and the security policy lets
  * ImageMagick read with those coders only and run no delegate programs.
  * What it reads is made 8-bit sRGB, as Okular converts what kimgio reads.
  */
@@ -28,7 +27,7 @@ static const char POLICY[] =
     "<policy domain=\"coder\" rights=\"read\" pattern=\"{CUR,DDS,EXR,HDR,ICO,MNG,PCX,PNG,SGI,TGA,XBM,XCF,XPM}\"/>"
     "</policymap>";
 
-const char *magick_coder_content(const unsigned char *m, size_t n)
+const char *magick_coder(const unsigned char *m, size_t n, const char *suffix)
 {
     static const struct { const char *sig; size_t len; const char *coder; } sigs[] = {
         { "\x8AMNG\r\n\x1A\n", 8, "MNG" }, { "gimp xcf ", 9, "XCF" }, { "/* XPM */", 9, "XPM" },
@@ -37,21 +36,15 @@ const char *magick_coder_content(const unsigned char *m, size_t n)
         { "#?RADIANCE\n", 11, "HDR" }, { "#?RGBE\n", 7, "HDR" },
     };
     for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++)
-        if (n >= sigs[i].len && !memcmp(m, sigs[i].sig, sigs[i].len)) return sigs[i].coder;
-    if (n >= 4 && m[0] == 0x01 && m[1] == 0xDA && m[2] <= 1 && m[3] >= 1 && m[3] <= 2) return "SGI";
-    return NULL;
-}
-
-const char *magick_coder_name(const char *name)
-{
+        if (m && n >= sigs[i].len && !memcmp(m, sigs[i].sig, sigs[i].len)) return sigs[i].coder;
+    if (m && n >= 4 && m[0] == 0x01 && m[1] == 0xDA && m[2] <= 1 && m[3] >= 1 && m[3] <= 2) return "SGI";
+    if (!suffix) return NULL;
     static const char *const coders[][2] = {
         { "ico", "ICO" }, { "cur", "CUR" }, { "mng", "MNG" }, { "pcx", "PCX" }, { "sgi", "SGI" }, { "rgb", "SGI" },
         { "rgba", "SGI" }, { "bw", "SGI" }, { "tga", "TGA" }, { "icb", "TGA" }, { "vda", "TGA" }, { "vst", "TGA" },
         { "xbm", "XBM" }, { "xcf", "XCF" }, { "xpm", "XPM" }, { "dds", "DDS" }, { "exr", "EXR" }, { "hdr", "HDR" },
     };
-    const char *slash = strrchr(name, '/'), *dot = strrchr(name, '.');
-    const char *e = dot && (!slash || dot > slash) ? dot + 1 : "";
-    for (size_t i = 0; i < sizeof coders / sizeof *coders; i++) if (!strcasecmp(e, coders[i][0])) return coders[i][1];
+    for (size_t i = 0; i < sizeof coders / sizeof *coders; i++) if (!strcasecmp(suffix, coders[i][0])) return coders[i][1];
     return NULL;
 }
 

@@ -348,7 +348,7 @@ class UpdateTransaction(unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             manifest = tx.preview_manifest("Update notice: keep this visible\nLOCACHY-PACKAGE package 1-1\n")
-        self.assertEqual(manifest, "package 1-1\n")
+        self.assertEqual(manifest, {"package": "1-1"})
         self.assertIn("keep this visible", output.getvalue())
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(tx.TransactionError):
             tx.preview_manifest("Update notice: no package records\n")
@@ -411,6 +411,31 @@ class UpdateTransaction(unittest.TestCase):
             tx.prepare(self.reference, "builder", lambda: self.host, run)
         self.assertFalse((self.directory / "prepared/example/result.json").exists())
         self.assertEqual(calls, [self.batch_command()])
+
+    def test_install_rechecks_staged_evidence_under_database_lock(self):
+        result = self.result()
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command[0])
+            self.assertEqual(command[0], "repo-add")
+            Path(command[1]).write_bytes(b"candidate repository")
+            return subprocess.CompletedProcess(command, 0)
+
+        lock = tx.real_database_lock
+
+        @contextlib.contextmanager
+        def mutate_when_locked(db_path):
+            with lock(db_path):
+                Path(result["artifact"]).write_bytes(b"changed after repo-add")
+                yield
+
+        with mock.patch.object(tx, "real_database_lock", mutate_when_locked):
+            with self.assertRaisesRegex(tx.TransactionError, "candidate artifact hash changed"):
+                tx.install(self.reference, self.directory, self.data, {"example": result},
+                           lambda: self.host, str(self.db), run)
+        self.assertEqual(calls, ["repo-add"])
+        self.assertFalse((self.db / "db.lck").exists())
 
     def test_one_fixed_snapshot_transaction_holds_actual_lock(self):
         result = self.result()
@@ -596,7 +621,7 @@ class UpdateTransaction(unittest.TestCase):
         ), mock.patch.object(pkg.locachy_stack, "keyring_packages", lambda *a, **k: ["fixture-keyring"], create=True), \
                 mock.patch.object(pkg.subprocess, "run", fail_keyring), \
                 contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(pkg.apply_target("host", pkg.Plan(rows)))
+            self.assertEqual(pkg.apply_target("host", pkg.Plan(rows)), 1)
         self.assertEqual(calls, [
             "publish databases",
             ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "fixture-keyring"],
@@ -631,15 +656,15 @@ class UpdateTransaction(unittest.TestCase):
         local = self.db / "local"
         (local / "example-2-1").mkdir()
         with self.assertRaisesRegex(tx.TransactionError, "did not record example 2-1"):
-            tx.verify_recorded("example 2-1\n", local)
+            tx.verify_recorded(tx.package_versions("example 2-1\n"), local)
         (local / "example-2-1/desc").write_text("entry")
         (local / "example-2-1/files").write_text("entry")
         (local / "example-1-1").mkdir()
         (local / "example-extra-1-1").mkdir()
         with self.assertRaisesRegex(tx.TransactionError, "old local database entries remain: example-1-1"):
-            tx.verify_recorded("example 2-1\n", local)
+            tx.verify_recorded(tx.package_versions("example 2-1\n"), local)
         (local / "example-1-1").rmdir()
-        tx.verify_recorded("example 2-1\n", local)
+        tx.verify_recorded(tx.package_versions("example 2-1\n"), local)
 
     def test_existing_real_lock_is_never_removed(self):
         result = self.result()
@@ -678,7 +703,7 @@ class UpdateTransaction(unittest.TestCase):
     def test_install_rejects_dependency_versions_not_in_test_root(self):
         result = self.result()
         with self.assertRaisesRegex(tx.TransactionError, "was not tested"):
-            tx.verify_install_versions("runtime 3-1\nexample 2-1\n", self.directory, {"example": result})
+            tx.verify_install_versions(tx.package_versions("runtime 3-1\nexample 2-1\n"), self.directory, {"example": result})
         target = self.directory / "prepared/example/target-packages.txt"
         target.write_text("runtime 9-1\nexample 2-1\n")
         with self.assertRaisesRegex(tx.TransactionError, "dependency manifest changed"):
@@ -712,7 +737,7 @@ class UpdateTransaction(unittest.TestCase):
         result = self.result()
         # A library the contracts' root did not have is refused at install.
         with self.assertRaisesRegex(tx.TransactionError, "libraw=0.22-1 was not tested"):
-            tx.verify_install_versions("libraw 0.22-1\nexample 2-1\n", self.directory, {"example": result})
+            tx.verify_install_versions(tx.package_versions("libraw 0.22-1\nexample 2-1\n"), self.directory, {"example": result})
         target = self.directory / "prepared/example/target-packages.txt"
         target.write_text("runtime 2-1\nchmlib 0.40-1\nlibraw 0.22-1\nexample 2-1\n")
         result["target_packages_sha256"] = tx.file_hash(target)
@@ -744,7 +769,7 @@ class UpdateTransaction(unittest.TestCase):
         calls = []
         with mock.patch.object(pkg, "read_plan", return_value=(rows, "checked")), \
                 mock.patch.object(pkg, "containers", return_value=["demo"]), \
-                mock.patch.object(pkg, "apply_target", side_effect=lambda target, _: calls.append(target) or False), \
+                mock.patch.object(pkg, "apply_target", side_effect=lambda target, _: calls.append(target) or 1), \
                 mock.patch.object(pkg, "plan", side_effect=AssertionError("must not overwrite failed plan")), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_apply([]), 1)
@@ -2125,12 +2150,14 @@ class ContainerParallelApply(unittest.TestCase):
             try:
                 if name in ("alpha", "beta"):
                     barrier.wait()  # proves true concurrent execution
+                log = f"log-start-{name}\nlog-end-{name}\n"
                 buf = kwargs.get("stdout")
                 if buf and hasattr(buf, "write"):
-                    buf.write(f"log-start-{name}\nlog-end-{name}\n".encode("utf-8"))
+                    buf.write(log.encode("utf-8"))
                 with lock:
                     built.append(name)
-                return subprocess.CompletedProcess(cmd, 1 if name == "delta" else 0)
+                return subprocess.CompletedProcess(cmd, 1 if name == "delta" else 0,
+                                                   stdout=log if kwargs.get("merge") else None)
             finally:
                 with lock:
                     active -= 1
@@ -2381,21 +2408,21 @@ class UnmanagedClosureAndPruning(unittest.TestCase):
         results = {"example": {"version": "2-1", "pruned_unmanaged_sha256": pruned_hash}}
 
         # Exact matching version in authenticated pruned-unmanaged.txt (and not in results) is accepted.
-        tx.verify_install_versions("runtime 2-1\nold-compat 5.4-2\nexample 2-1\n", plan_dir, results)
+        tx.verify_install_versions(tx.package_versions("runtime 2-1\nold-compat 5.4-2\nexample 2-1\n"), plan_dir, results)
 
         # Unauthenticated pruned-unmanaged.txt (absent pruned_unmanaged_sha256 in result.json) is ignored/rejected.
         unauthenticated = {"example": {"version": "2-1"}}
         with self.assertRaisesRegex(tx.TransactionError, "old-compat=5.4-2 was not tested"):
-            tx.verify_install_versions("runtime 2-1\nold-compat 5.4-2\nexample 2-1\n", plan_dir, unauthenticated)
+            tx.verify_install_versions(tx.package_versions("runtime 2-1\nold-compat 5.4-2\nexample 2-1\n"), plan_dir, unauthenticated)
 
         # Wrong version of the pruned unmanaged package is rejected.
         with self.assertRaisesRegex(tx.TransactionError, "old-compat=5.4-3 was not tested"):
-            tx.verify_install_versions("runtime 2-1\nold-compat 5.4-3\nexample 2-1\n", plan_dir, results)
+            tx.verify_install_versions(tx.package_versions("runtime 2-1\nold-compat 5.4-3\nexample 2-1\n"), plan_dir, results)
 
         # A package in results cannot be excused via pruned-unmanaged.txt.
         (prepared / "target-packages.txt").write_text("runtime 2-1\n", encoding="utf-8")
         with self.assertRaisesRegex(tx.TransactionError, "example=2-1 was not tested"):
-            tx.verify_install_versions("runtime 2-1\nexample 2-1\n", plan_dir, results)
+            tx.verify_install_versions(tx.package_versions("runtime 2-1\nexample 2-1\n"), plan_dir, results)
 
     def test_prepared_result_rejects_unauthenticated_pruned_unmanaged_manifest(self):
         sync = self.root / "sync-pruned"

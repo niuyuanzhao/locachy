@@ -31,6 +31,8 @@ LOCACHY_TAILNET_V6="fd7a:115c:a1e0::/48"
 # default) is not a port: what locachy-compute listens on then, and what
 # network-client opens.
 LOCACHY_COMPUTE_DEFAULT_PORT="27184"
+# Likewise for the cross-machine peripheral service.
+LOCACHY_PERIPH_DEFAULT_PORT="27185"
 
 # The startup file is read by locachy-config rc get, which is base/rc.c's
 # rc_read (the machine profile first, rc.conf over it, an explicit KEY=""

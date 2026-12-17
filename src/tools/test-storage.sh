@@ -342,27 +342,27 @@ check("safety: flatten_blockdevices maps sibling partitions to identical _top_di
 # Verify root_is_encrypted detects LUKS-backed root
 check("root-encrypt: detects LUKS2-backed root filesystem", st.root_is_encrypted(fixture_a["blockdevices"]))
 
-# 3. parse_install_spec tests
-s_fmt = st.parse_install_spec("name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared,encrypt=auto")
+# 3. parse_volume_spec tests
+s_fmt = st.parse_volume_spec("name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared,encrypt=auto")
 check("install-spec: parses format spec",
       s_fmt["name"] == "data" and s_fmt["mode"] == "format" and s_fmt["devs"] == ["/dev/nvme1n1"]
       and s_fmt["fs"] == "ext4" and s_fmt["role"] == "shared" and s_fmt["encrypt"] == "auto")
 
-s_att = st.parse_install_spec("name=archive,mode=attach,dev=/dev/nvme1n1p1,role=shared")
+s_att = st.parse_volume_spec("name=archive,mode=attach,dev=/dev/nvme1n1p1,role=shared")
 check("install-spec: parses attach spec",
       s_att["name"] == "archive" and s_att["mode"] == "attach" and s_att["devs"] == ["/dev/nvme1n1p1"]
       and s_att["role"] == "shared" and s_att["encrypt"] == "none")
 
-s_arr = st.parse_install_spec("name=pool,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1,raid=raid1,role=compute,encrypt=auto")
+s_arr = st.parse_volume_spec("name=pool,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1,raid=raid1,role=compute,encrypt=auto")
 check("install-spec: parses btrfs array spec",
       s_arr["name"] == "pool" and s_arr["mode"] == "array"
       and s_arr["devs"] == ["/dev/nvme1n1", "/dev/nvme2n1"]
       and s_arr["fs"] == "btrfs" and s_arr["raid"] == "raid1" and s_arr["role"] == "compute")
 
 expect_error("install-spec: rejects unknown key",
-             lambda: st.parse_install_spec("name=x,mode=format,dev=/dev/nvme1n1,bogus=1"), "unknown key")
+             lambda: st.parse_volume_spec("name=x,mode=format,dev=/dev/nvme1n1,bogus=1"), "unknown key")
 expect_error("install-spec: rejects raid10 with only 2 devices",
-             lambda: st.parse_install_spec("name=x,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1,raid=raid10"), "at least 4")
+             lambda: st.parse_volume_spec("name=x,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1,raid=raid10"), "at least 4")
 
 volume_spec = st.parse_volume_spec("name=data,mode=format,dev=/dev/vdb,compute_storage=1,auto_mount=no,"
                                    "mount_options=noatime,reserve_tail_mib=1024", encrypt_root=True)
@@ -1050,9 +1050,9 @@ expect_error("reserve-tail: rejects negative --reserve-tail-mib",
 expect_error("reserve-tail: rejects reservation leaving < 1 GiB for volume",
              lambda: st.format_plan(2 * 1024**3, 512, 1500), "less than 1 GiB")
 expect_error("reserve-tail: install spec refuses reserve_tail_mib on attach",
-             lambda: st.parse_install_spec("name=a,mode=attach,dev=/dev/nvme1n1p1,reserve_tail_mib=1024"), "mode=format")
-s_rt = st.parse_install_spec("name=d,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared,reserve_tail_mib=51200")
-check("reserve-tail: parse_install_spec reads reserve_tail_mib",
+             lambda: st.parse_volume_spec("name=a,mode=attach,dev=/dev/nvme1n1p1,reserve_tail_mib=1024"), "mode=format")
+s_rt = st.parse_volume_spec("name=d,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared,reserve_tail_mib=51200")
+check("reserve-tail: parse_volume_spec reads reserve_tail_mib",
       s_rt["reserve_tail_mib"] == 51200)
 
 # CLI refuses --reserve-tail-mib on --mode attach before touching any disk
@@ -1077,7 +1077,7 @@ if shutil.which("sfdisk"):
     pt = json.loads(p_dump.stdout)["partitiontable"] if p_dump.returncode == 0 else {}
     parts = pt.get("partitions") or []
     p1 = parts[0] if parts else {}
-    free_after = st._free_tail_bytes({
+    free_after = st.free_tail_bytes({
         "size": tail_size,
         "log-sec": 512,
         "children": [{"type": "part", "start": p1.get("start"), "size": int(p1.get("size", 0)) * 512}],
@@ -1092,10 +1092,19 @@ if shutil.which("sfdisk"):
 else:
     print("SKIP: sfdisk not installed", flush=True)
 
-# _free_tail_bytes returns None when a partition lacks START, and exact unallocated bytes on a blank disk
+# free_tail_bytes returns None when a partition lacks START, and exact unallocated bytes on a blank disk
 check("free-tail: blank disk reports usable bytes; missing START reports None",
-      (st._free_tail_bytes({"size": 10 * 1024**3, "log-sec": 512, "children": []}) or 0) > 9 * 1024**3
-      and st._free_tail_bytes({"size": 10 * 1024**3, "log-sec": 512, "children": [{"type": "part", "size": 1024**3}]}) is None)
+      (st.free_tail_bytes({"size": 10 * 1024**3, "log-sec": 512, "children": []}) or 0) > 9 * 1024**3
+      and st.free_tail_bytes({"size": 10 * 1024**3, "log-sec": 512, "children": [{"type": "part", "size": 1024**3}]}) is None)
+
+# The live-medium probe must protect all physical ancestors, not only one PKNAME.
+def live_probe(argv, **kwargs):
+    raw = "/dev/mapper/live\n" if argv[0] == "findmnt" else (
+        "/dev/mapper/live crypt\n/dev/sda1 part\n/dev/sda disk\n/dev/sdb1 part\n/dev/sdb disk\n")
+    return subprocess.CompletedProcess(argv, 0, raw, "")
+
+with patch.object(st.lsys, "capture_command", side_effect=live_probe):
+    check("live medium: protect every underlying disk", st.live_medium_disks() == {"/dev/sda", "/dev/sdb"})
 
 # 5.6 Maintenance Windows partitions (locachy-winmaint): never formatted, never attached.
 def wm_part(path, uid, label, fstype, size, start, uuid=None):

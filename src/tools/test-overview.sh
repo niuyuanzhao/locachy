@@ -25,7 +25,7 @@
 #  10. touch (from standard input: built with OVERVIEW_TEST, as wlroots has
 #      no virtual touch screen): touched, every window shows its close button;
 #      a tap activates; a window dragged most of the way down is closed and
-#      the overview stays, dragged a little it comes back; a tap on nothing
+#      the overview stays, dragged a little or cancelled it comes back; a tap on nothing
 #      ends it
 #  11. --show and --hide (the gestures'): only show, only close
 # OVERVIEW_RENDERER=gles2 runs labwc on the GPU (a render node) instead of
@@ -376,6 +376,11 @@ echo up >&7
 shot 0.5
 check "dragged a little: not closed, back in its place ($(blobs 1))" \
     "[ \"\$(count 1)\" = 3 ] && [ \$(grep -c close $out/win-three) = $closes ]"
+read -r cx cy <<<"$(centre 3)"
+printf 'down 1280x720 %s %s\nmotion %s 710\ncancel\nup\n' "$cx" "$cy" "$cx" >&7
+shot 0.5
+check "cancelling a drag past the close threshold restores the window; the later up does nothing" \
+    "up && [ \"\$(count 1)\" = 3 ] && [ \$(grep -c close $out/win-three) = $closes ]"
 echo "down 1280x720 100 650" >&7
 echo up >&7
 sleep 0.5

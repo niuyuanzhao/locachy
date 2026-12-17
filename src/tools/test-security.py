@@ -30,7 +30,6 @@ def load(name, filename):
 
 
 security = load("locachy_security", "locachy-security")
-config = load("locachy_config", "locachy_config.py")
 
 PAM = "#%PAM-1.0\nauth\t\tinclude\t\tsystem-auth\naccount\t\tinclude\t\tsystem-auth\n"
 
@@ -89,7 +88,7 @@ class SecurityTest(unittest.TestCase):
                                       'if [ "$1" = status ]; then echo "$DURESS_STATUS"; fi')
         security.RC_CONF.write_text('keymap="us"\n')
         security.SUDO_PAM.write_text(PAM)
-        modules = {"locachy_config": config, "locachy-tpm": self.tpm, "locachy_jobs": self.jobs}
+        modules = {"locachy-tpm": self.tpm, "locachy_jobs": self.jobs}
         security.helper = lambda name: modules[name]
 
     def script(self, path, name, body=""):
@@ -106,6 +105,15 @@ class SecurityTest(unittest.TestCase):
 
     def ran(self):
         return [line.strip() for line in self.calls.read_text().splitlines()]
+
+    def test_policy_refuses_aliased_lock_before_changing_state(self):
+        security.LOCK.write_text("keep\n")
+        security.LOCK.with_suffix(".alias").hardlink_to(security.LOCK)
+        with self.assertRaisesRegex(OSError, "unsafe lock file"):
+            self.apply("login-skip", "on")
+        self.assertNotIn("login_skip", self.rc())
+        self.assertFalse(security.MARKER.exists())
+        self.assertEqual(self.ran(), [])
 
     def test_boot_lock_skip_refused_while_tpm_unlock_or_high(self):
         self.tpm.tokens["/dev/root"] = [{"type": "systemd-tpm2"}]

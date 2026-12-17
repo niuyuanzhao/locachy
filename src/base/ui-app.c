@@ -33,11 +33,6 @@ static int has_sidebar(const struct ui_app *app, int cols, int for_focus)
             (app->sidebar_single_pane && (for_focus || app->focus == UI_FOCUS_SIDEBAR)));
 }
 
-static const char *app_notice_text(const struct ui_app *app)
-{
-    return app->notice_buf ? app->notice_buf->text : app->notice;
-}
-
 static int app_result(struct ui_app *app, int r, int *result)
 {
     if (result && (r == UI_APP_EXIT || r == UI_APP_BACK || r == UI_APP_QUIT)) {
@@ -54,7 +49,7 @@ void ui_app_layout_calc(struct ui_app *app, int cols, int rows)
     struct ui_app_layout l = { .cols = cols, .rows = rows };
     int sb = has_sidebar(app, cols, 0), top = app->content_top > 0 ? app->content_top : 1;
     int bottom = rows > 2 ? rows - 1 : rows, mx = 0, mw = cols, pr = 0;
-    const char *notice = app_notice_text(app);
+    const char *notice = app->notice_buf ? app->notice_buf->text : app->notice;
     if ((app->reserve_notice || (notice && notice[0])) && bottom > top + 1)
         l.notice = (struct ui_rect){ 0, --bottom, cols, 1 };
     if (rows > 1) l.footer = (struct ui_rect){ 0, rows - 1, cols, 1 };
@@ -217,7 +212,7 @@ notice:
     if (l->notice.rows > 0) {
         struct ui_rect r = l->notice;
         screen_fill(r.col, r.row, r.cols, r.rows, bg);
-        const char *notice = app_notice_text(app);
+        const char *notice = app->notice_buf ? app->notice_buf->text : app->notice;
         if (notice && notice[0]) {
             int role = app->notice_buf ? app->notice_buf->role : app->notice_role;
             if (role <= 0 || role >= THEME_ROLE_COUNT) role = THEME_ACCENT_TEXT;

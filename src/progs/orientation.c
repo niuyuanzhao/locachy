@@ -70,22 +70,22 @@
  * (Copyright (c) 2011, 2014 Bastien Nocera; orientation_calc from Nokia's
  * sensorfw 2009-2010):
  *   RADIANS_TO_DEGREES = 180.0 / M_PI
- *   SAME_AXIS_LIMIT    = 5
  *   THRESHOLD_LANDSCAPE = 35
  *   THRESHOLD_PORTRAIT  = 35
  *   SCALE(a) = (int)((double)in_a * scale_a * 256.0 / 9.81)
  */
 #define ORIENT_RAD_TO_DEG (180.0 / 3.14159265358979323846)
-#define ORIENT_SAME_AXIS_LIMIT 5
 #define ORIENT_THRESHOLD_LANDSCAPE 35
 #define ORIENT_THRESHOLD_PORTRAIT 35
 
-enum orient_up {
-    ORIENT_UNDEFINED = 0,
-    ORIENT_NORMAL,
-    ORIENT_BOTTOM_UP,
-    ORIENT_LEFT_UP,
-    ORIENT_RIGHT_UP,
+/* ACCEL_MOUNT_MATRIX aligns the sensor axes to the display's native axes.
+ * These are wl_output transforms; do not add the panel's built-in rotation. */
+enum orient_transform {
+    ORIENT_UNDEFINED = -1,
+    ORIENT_NORMAL = 0,
+    ORIENT_LEFT_UP = 1,
+    ORIENT_BOTTOM_UP = 2,
+    ORIENT_RIGHT_UP = 3,
 };
 
 enum accel_location {
@@ -112,52 +112,17 @@ static const struct accel_vec3 id_matrix[3] = {
 };
 
 /*
- * Map iio-sensor-proxy orientation to wl_output transform 0..3.
- * Per systemd hwdb.d/60-sensor.hwdb, ACCEL_MOUNT_MATRIX aligns the sensor's
- * x/y axes to the display's native axes (not the casing), so the panel's
- * built-in orientation is NOT added here:
- *   normal    -> 0 ("normal")
- *   left-up   -> 1 ("90")
- *   bottom-up -> 2 ("180")
- *   right-up  -> 3 ("270")
- */
-static int orient_to_transform(enum orient_up o)
-{
-    static const int8_t map[] = {
-        [ORIENT_UNDEFINED] = -1,
-        [ORIENT_NORMAL]    = 0,
-        [ORIENT_BOTTOM_UP] = 2,
-        [ORIENT_LEFT_UP]   = 1,
-        [ORIENT_RIGHT_UP]  = 3,
-    };
-    return (unsigned)o < sizeof map / sizeof map[0] ? map[o] : -1;
-}
-
-static enum orient_up transform_to_orient(int transform)
-{
-    static const enum orient_up map[4] = {
-        [0] = ORIENT_NORMAL,
-        [1] = ORIENT_LEFT_UP,
-        [2] = ORIENT_BOTTOM_UP,
-        [3] = ORIENT_RIGHT_UP,
-    };
-    return transform >= 0 && transform < 4 ? map[transform] : ORIENT_UNDEFINED;
-}
-
-/*
  * Ported from iio-sensor-proxy src/orientation.c::orientation_calc().
  * Keeps prev when both portrait and landscape angles exceed 35 deg (common
- * border), when neither exceeds 35 deg (e.g. lying flat), or under the
- * SAME_AXIS_LIMIT guard.
+ * border) or when neither exceeds 35 deg (e.g. lying flat).
  */
-static enum orient_up orientation_calc(enum orient_up prev,
-                                       double in_x, double in_y, double in_z,
-                                       struct accel_vec3 scale)
+static enum orient_transform orientation_calc(enum orient_transform prev,
+                                              double in_x, double in_y, double in_z,
+                                              struct accel_vec3 scale)
 {
     int x = (int)(in_x * scale.x * 256.0 / 9.81);
     int y = (int)(in_y * scale.y * 256.0 / 9.81);
     int z = (int)(in_z * scale.z * 256.0 / 9.81);
-    enum orient_up ret = prev;
 
     /* Portrait rotation angle around the display X axis (degrees). */
     int portrait_rotation = (int)round(atan2((double)x, sqrt((double)y * y + (double)z * z)) * ORIENT_RAD_TO_DEG);
@@ -169,18 +134,11 @@ static enum orient_up orientation_calc(enum orient_up prev,
         abs(landscape_rotation) > ORIENT_THRESHOLD_LANDSCAPE)
         return prev;
 
-    if (abs(portrait_rotation) > ORIENT_THRESHOLD_PORTRAIT) {
-        ret = (portrait_rotation > 0) ? ORIENT_LEFT_UP : ORIENT_RIGHT_UP;
-        if ((prev == ORIENT_LEFT_UP || prev == ORIENT_RIGHT_UP) &&
-            abs(portrait_rotation) < ORIENT_SAME_AXIS_LIMIT)
-            ret = prev;
-    } else if (abs(landscape_rotation) > ORIENT_THRESHOLD_LANDSCAPE) {
-        ret = (landscape_rotation > 0) ? ORIENT_BOTTOM_UP : ORIENT_NORMAL;
-        if ((prev == ORIENT_BOTTOM_UP || prev == ORIENT_NORMAL) &&
-            abs(landscape_rotation) < ORIENT_SAME_AXIS_LIMIT)
-            ret = prev;
-    }
-    return ret;
+    if (abs(portrait_rotation) > ORIENT_THRESHOLD_PORTRAIT)
+        return portrait_rotation > 0 ? ORIENT_LEFT_UP : ORIENT_RIGHT_UP;
+    if (abs(landscape_rotation) > ORIENT_THRESHOLD_LANDSCAPE)
+        return landscape_rotation > 0 ? ORIENT_BOTTOM_UP : ORIENT_NORMAL;
+    return prev;
 }
 
 /*
@@ -399,8 +357,8 @@ struct orient_filter {
     struct accel_vec3 ring[3];
     int count;
     int pos;
-    enum orient_up settled;
-    enum orient_up candidate;
+    enum orient_transform settled;
+    enum orient_transform candidate;
     int64_t candidate_since_ms;
     int settle_ms;
 };
@@ -444,7 +402,7 @@ static int orient_filter_step(struct orient_filter *f, const struct accel_vec3 m
     struct accel_vec3 v = { med[0], med[1], med[2] };
     apply_mount_matrix(m, &v);
 
-    enum orient_up next = orientation_calc(f->settled, v.x, v.y, v.z, scale);
+    enum orient_transform next = orientation_calc(f->settled, v.x, v.y, v.z, scale);
     if (next == ORIENT_UNDEFINED || next == f->settled) {
         f->candidate = ORIENT_UNDEFINED;
         f->candidate_since_ms = 0;
@@ -462,11 +420,6 @@ static int orient_filter_step(struct orient_filter *f, const struct accel_vec3 m
     f->candidate = ORIENT_UNDEFINED;
     f->candidate_since_ms = 0;
     return 1;
-}
-
-static int find_internal_connector(char *out, size_t size)
-{
-    return monitor_internal_connected(ORIENTATION_DRM_SYSFS, out, size);
 }
 
 static int write_runtime_transform(const char *connector, int transform)
@@ -501,20 +454,14 @@ static enum orient_policy orientation_policy(void)
     return ORIENT_OFF;
 }
 
-static int orientation_should_clear_on_stop(enum orient_policy pol)
-{
-    return pol != ORIENT_OFF;
-}
-
 /*
  * Active policy:
  *   auto_rotate == "on"                       -> active
  *   auto_rotate == "tablet" and tablet=="1"   -> active
  *   auto_rotate == "off" (default, or other)  -> inactive
  */
-static int orientation_should_be_active(void)
+static int orientation_should_be_active(enum orient_policy policy)
 {
-    enum orient_policy policy = orientation_policy();
     if (policy == ORIENT_ON) return 1;
     int tablet = 0;
     return policy == ORIENT_TABLET && base_tablet_state(ORIENTATION_TABLET_STATE, NULL, &tablet) == 0 && tablet;
@@ -563,7 +510,7 @@ int main(void)
     int has_accel = discover_accelerometer(&accel);
     char connector[64] = "";
     int active = 0;
-    int applied_transform = -1;
+    int applied_transform = ORIENT_UNDEFINED;
     struct orient_filter filter;
     orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
 
@@ -577,30 +524,30 @@ int main(void)
     while (!stop) {
         if (check_policy) {
             check_policy = 0;
-            int want = orientation_should_be_active();
+            enum orient_policy policy = orientation_policy();
+            int want = orientation_should_be_active(policy);
             if (want && !has_accel) has_accel = discover_accelerometer(&accel);
             if (want && has_accel && !active) {
-                if (!find_internal_connector(connector, sizeof connector)) {
+                if (!monitor_internal_connected(ORIENTATION_DRM_SYSFS, connector, sizeof connector)) {
                     fprintf(stderr, "orientation: no connected internal screen found under %s\n",
                             ORIENTATION_DRM_SYSFS);
                 } else {
                     active = 1;
                     applied_transform = monitor_runtime_transform(connector);
                     orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
-                    filter.settled = transform_to_orient(applied_transform);
+                    filter.settled = applied_transform;
                     next_sample_ms = base_monotonic_ms();
                 }
             } else if (!want) {
-                int clear = orientation_should_clear_on_stop(orientation_policy()) &&
-                            (active ? (connector[0] != '\0') : find_internal_connector(connector, sizeof connector));
+                int clear = policy != ORIENT_OFF &&
+                            (active ? connector[0] != '\0' :
+                             monitor_internal_connected(ORIENTATION_DRM_SYSFS, connector, sizeof connector));
                 if (active) {
                     active = 0;
                     orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
                 }
-                if (clear) {
-                    write_runtime_transform(connector, -1);
-                    applied_transform = -1;
-                }
+                if (clear && write_runtime_transform(connector, ORIENT_UNDEFINED) == 0)
+                    applied_transform = ORIENT_UNDEFINED;
             }
         }
 
@@ -612,12 +559,12 @@ int main(void)
                     fprintf(stderr, "orientation: %s: cannot read accelerometer: %s\n",
                             accel.name, strerror(errno));
                 } else if (orient_filter_step(&filter, accel.matrix, accel.scale, raw, now)) {
-                    int t = orient_to_transform(filter.settled);
-                    if (t >= 0 && t != applied_transform) {
+                    int t = filter.settled;
+                    if (t != applied_transform) {
                         char cur_conn[64];
-                        if (find_internal_connector(cur_conn, sizeof cur_conn)) {
+                        if (monitor_internal_connected(ORIENTATION_DRM_SYSFS, cur_conn, sizeof cur_conn)) {
                             if (connector[0] && strcmp(connector, cur_conn) != 0 && applied_transform >= 0)
-                                write_runtime_transform(connector, -1);
+                                write_runtime_transform(connector, ORIENT_UNDEFINED);
                             base_copy_z(connector, sizeof connector, cur_conn);
                         }
                         if (connector[0] && write_runtime_transform(connector, t) == 0)
@@ -652,8 +599,8 @@ int main(void)
         }
     }
 
-    if (applied_transform >= 0 && connector[0] && orientation_should_clear_on_stop(orientation_policy()))
-        write_runtime_transform(connector, -1);
+    if (applied_transform >= 0 && connector[0] && orientation_policy() != ORIENT_OFF)
+        write_runtime_transform(connector, ORIENT_UNDEFINED);
     if (watch >= 0) close(watch);
     return 0;
 }

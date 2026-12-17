@@ -32,11 +32,11 @@
 #define ALNUM_CHARS "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 #define IFNAME_CHARS ALNUM_CHARS "._-"
 
-/* s is min to max bytes, every one of them in chars. */
-static int token_ok(const char *s, size_t min, size_t max, const char *chars)
+/* s fits the destination including NUL; chars restricts its alphabet if set. */
+static int token_ok(const char *s, size_t min, size_t capacity, const char *chars)
 {
     size_t n = strlen(s);
-    return n >= min && n <= max && strspn(s, chars) == n;
+    return n >= min && n < capacity && (!chars || strspn(s, chars) == n);
 }
 
 static enum extdisplay_setup_event broken(struct extdisplay_setup *s, const int *fds, int nfds)
@@ -217,11 +217,11 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         snprintf(s->progress, sizeof s->progress, "%s", tok[2]);
         return EXTDISPLAY_SETUP_EV_PROGRESS;
     case REPLY_IFACE: {
-        size_t driver = strlen(tok[2]);
-        if (!token_ok(tok[1], 1, 15, IFNAME_CHARS) || driver < 1 || driver > 32) return broken(s, fds, nfds);
+        if (!token_ok(tok[1], 1, sizeof s->ifaces[0].name, IFNAME_CHARS) ||
+            !token_ok(tok[2], 1, sizeof s->ifaces[0].driver, NULL)) return broken(s, fds, nfds);
         int up = strcmp(tok[3], "up") == 0, down = strcmp(tok[3], "down") == 0;
         if (!up && !down) return broken(s, fds, nfds);
-        if (!token_ok(tok[5], 2, sizeof s->ifaces[0].address - 1, "0123456789abcdef:"))
+        if (!token_ok(tok[5], 2, sizeof s->ifaces[0].address, "0123456789abcdef:"))
             return broken(s, fds, nfds);
         for (int j = 0; j < s->count; j++)
             if (!strcmp(s->ifaces[j].name, tok[1])) return broken(s, fds, nfds);
@@ -244,7 +244,7 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         break;
     /* Replies crossing cancel/release are still checked but not kept. */
     case REPLY_READY:
-        if (strcmp(tok[1], s->pairing) || !token_ok(tok[2], 1, 64, IFNAME_CHARS ":%"))
+        if (strcmp(tok[1], s->pairing) || !token_ok(tok[2], 1, sizeof s->linklocal, IFNAME_CHARS ":%"))
             return broken(s, fds, nfds);
         if (crossing) return EXTDISPLAY_SETUP_EV_NONE;
         snprintf(s->linklocal, sizeof s->linklocal, "%s", tok[2]);
@@ -278,10 +278,7 @@ enum extdisplay_setup_event extdisplay_setup_read(struct extdisplay_setup *s)
     int stream;
     if (s->state == EXTDISPLAY_SETUP_BROKEN) return EXTDISPLAY_SETUP_EV_BROKEN;
     ssize_t n = base_packet_recv(s->fd, buf, EXTDISPLAY_SETUP_LINE, &stream, 1, &nfds, MSG_DONTWAIT);
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return EXTDISPLAY_SETUP_EV_NONE;
-        return broken(s, NULL, 0);
-    }
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? EXTDISPLAY_SETUP_EV_NONE : broken(s, NULL, 0);
     if (n == 0) { /* the broker closed its end: released, or gone */
         if (nfds || (s->state != EXTDISPLAY_SETUP_RELEASING && s->state != EXTDISPLAY_SETUP_RELEASED))
             return broken(s, &stream, (int)nfds);
@@ -295,32 +292,23 @@ enum extdisplay_setup_event extdisplay_setup_read(struct extdisplay_setup *s)
 }
 
 const char *extdisplay_setup_reason_text(const char *reason)
-{
-    return base_label_lookup(reasons, sizeof reasons / sizeof reasons[0], reason, N_("The broker ended the pairing."));
-}
+{ return base_label_lookup(reasons, sizeof reasons / sizeof reasons[0], reason, N_("The broker ended the pairing.")); }
 
 static int same_iface(const struct extdisplay_iface *a, const struct extdisplay_iface *b)
-{
-    return a->ifindex == b->ifindex && strcmp(a->address, b->address) == 0;
-}
+{ return a->ifindex == b->ifindex && strcmp(a->address, b->address) == 0; }
 
 /* Only the refusals the broker classes as retry are repeated automatically
  * (extdisplay-broker-protocol.h), never identity, isolation or configuration
  * refusals. Only finite bursts: never poll an idle, empty watch indefinitely. */
 static const double retry_delays[] = { 0.5, 1.0, 2.0 };
 
-void extdisplay_auto_init(struct extdisplay_auto *a)
-{
-    memset(a, 0, sizeof *a);
-    a->enabled = 1;
-}
+void extdisplay_auto_init(struct extdisplay_auto *a) { memset(a, 0, sizeof *a); a->enabled = 1; }
 
 void extdisplay_auto_pause(struct extdisplay_auto *a, int suppress)
 {
-    a->enabled = 0;
+    a->enabled = a->automatic_attempt = a->recovering = 0;
     a->suppressed = suppress;
     a->suppressed_iface = a->selection;
-    a->automatic_attempt = a->recovering = 0;
     a->scan_retries = a->preparation_retries = 0;
     a->retry_at = 0;
 }

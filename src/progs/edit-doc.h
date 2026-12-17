@@ -32,7 +32,6 @@ struct undo_group {
 struct doc {
     struct buffer buf;
     char path[PATH_MAX];      /* "" while it has none (Untitled) */
-    int untitled;             /* its number among the documents without a path */
     struct file_format format;
     int flags;                /* FILE_BROKEN, FILE_WRAPPED */
     int readonly;
@@ -45,7 +44,6 @@ struct doc {
     size_t done, count, size; /* groups [0, done) are done, [done, count) can be redone */
     long saved;               /* done when it was last saved (or loaded); -1: none */
     struct undo_group *open;  /* the edit being made (doc_begin .. doc_end) */
-    int merge;                /* the next edit may merge into the last group */
     struct stat st;           /* the file as last read or written (st_ino 0: none) */
     uint8_t digest[DIGEST_SIZE]; /* of its bytes then (KTextEditor's checksum) */
     int watch;                /* inotify's (of its folder), or -1 */

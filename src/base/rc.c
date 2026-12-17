@@ -31,15 +31,10 @@ static int ascii_alnum(unsigned char c)
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 }
 
-static int conf_key_char(unsigned char c)
-{
-    return ascii_alnum(c) || c == '_';
-}
-
 int conf_valid_key(const char *name)
 {
     if (!name || !*name) return 0;
-    for (; *name; name++) if (!conf_key_char((unsigned char)*name)) return 0;
+    for (; *name; name++) if (!ascii_alnum((unsigned char)*name) && *name != '_') return 0;
     return 1;
 }
 
@@ -57,7 +52,7 @@ static int conf_read_stream(FILE *f, const char *file,
         line[strcspn(line, "\r\n")] = '\0';
         char *s = line + strspn(line, " \t"), *name = s;
         if (!*s || *s == '#') continue;
-        while (conf_key_char((unsigned char)*s)) s++;
+        while (ascii_alnum((unsigned char)*s) || *s == '_') s++;
         char *value = s + 1;
         if (s == name || *s != '=') {
             say("%s: cannot read \"%s\"", file, line);
@@ -421,156 +416,146 @@ int rc_has(const char *key)
     return rc_get(key, v, sizeof v) && v[strspn(v, " \t")] != '\0';
 }
 
-struct path_info {
-    char dir[PATH_MAX], name[NAME_MAX + 1], path[PATH_MAX], lock[PATH_MAX];
-};
+struct conf_bytes { const void *data; size_t length; };
 
-static int open_target_lock(const char *path, struct path_info *out)
+static int transaction_inner(const char *path, mode_t mode, const struct conf_bytes *expected,
+                             conf_transform transform, void *arg, struct conf_bytes output)
 {
     if (!path || path[0] != '/') { errno = EINVAL; return -1; }
     const char *slash = strrchr(path, '/');
     if (!slash || !slash[1] || strlen(slash + 1) > NAME_MAX ||
         !strcmp(slash + 1, ".") || !strcmp(slash + 1, "..")) { errno = EINVAL; return -1; }
-    char parent[PATH_MAX];
-    if (base_path_parent(path, parent, sizeof parent) < 0 || !realpath(parent, out->dir)) return -1;
-    if (snprintf(out->name, sizeof out->name, "%s", slash + 1) >= (int)sizeof out->name ||
-        snprintf(out->path, sizeof out->path, "%s/%s", out->dir, out->name) >= (int)sizeof out->path ||
-        snprintf(out->lock, sizeof out->lock, "%s/%s.lock", out->dir, out->name) >= (int)sizeof out->lock) {
+    char parent[PATH_MAX], dir[PATH_MAX], name[NAME_MAX + 1], real_path[PATH_MAX], lock_path[PATH_MAX];
+    if (base_path_parent(path, parent, sizeof parent) < 0 || !realpath(parent, dir)) return -1;
+    if (snprintf(name, sizeof name, "%s", slash + 1) >= (int)sizeof name ||
+        snprintf(real_path, sizeof real_path, "%s/%s", dir, name) >= (int)sizeof real_path ||
+        snprintf(lock_path, sizeof lock_path, "%s/%s.lock", dir, name) >= (int)sizeof lock_path) {
         errno = ENAMETOOLONG;
         return -1;
     }
-    int fd = open(out->lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return -1;
+    int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock < 0) return -1;
     struct stat st;
-    /* Match filesystem uid so a root program writing as the user (setfsuid) owns its lock. */
 #ifdef __linux__
     uid_t owner = (uid_t)setfsuid((uid_t)-1);
 #else
     uid_t owner = geteuid();
 #endif
-    int err = fstat(fd, &st) < 0 ? errno :
+    int err = fstat(lock, &st) < 0 ? errno :
               (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != owner) ? EINVAL :
-              (fchmod(fd, 0600) < 0 || flock(fd, LOCK_EX) < 0) ? errno : 0;
-    if (err) { close(fd); errno = err; return -1; }
-    return fd;
-}
+              (fchmod(lock, 0600) < 0 || flock(lock, LOCK_EX) < 0) ? errno : 0;
+    if (err) { close(lock); errno = err; return -1; }
 
-static int read_target(const struct path_info *info, char **data, size_t *length,
-                       int *exists, struct stat *before)
-{
-    *data = NULL; *length = 0; *exists = 0;
-    if (lstat(info->path, before) < 0) return errno == ENOENT ? 0 : -1;
-    if (!S_ISREG(before->st_mode)) { errno = EINVAL; return -1; }
-    int fd = open(info->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return -1;
-    struct stat opened = { 0 };
-    char *buf = NULL;
-    int err = 0;
-    if (fstat(fd, &opened) < 0) err = errno;
-    else if (opened.st_dev != before->st_dev || opened.st_ino != before->st_ino) err = ESTALE;
-    size_t cap = !err && opened.st_size > 0 && (uintmax_t)opened.st_size < SIZE_MAX - 1 ?
-                 (size_t)opened.st_size + 1 : 4096, used = 0;
-    if (!err && !(buf = malloc(cap ? cap : 1))) err = errno;
-    while (!err) {
-        if (used == cap) {
-            size_t next = cap < 4096 ? 4096 : cap > SIZE_MAX / 2 ? SIZE_MAX : cap * 2;
-            char *larger = next > cap ? realloc(buf, next) : NULL;
-            if (!larger) { err = next > cap ? errno : EFBIG; break; }
-            buf = larger; cap = next;
-        }
-        ssize_t n = read(fd, buf + used, cap - used);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { err = errno; break; }
-        if (!n) break;
-        used += (size_t)n;
-    }
-    close(fd);
-    if (!err && memchr(buf, '\0', used)) err = EINVAL;
-    if (err) { free(buf); errno = err; return -1; }
-    buf[used] = '\0';
-    *data = buf; *length = used; *exists = 1;
-    return 0;
-}
-
-static int write_published(const struct path_info *info, const char *data, size_t length,
-                           int existed, const struct stat *before, mode_t create_mode)
-{
-    struct stat now;
-    if (lstat(info->path, &now) < 0) {
-        if (existed || errno != ENOENT) return -1;
-    } else if (!existed || !same_stat(before, &now, 1)) {
-        errno = ESTALE;
-        return -1;
-    }
-    int dirfd = open(info->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (dirfd < 0) return -1;
-    static unsigned serial;
-    char tmp[PATH_MAX];
-    int fd = -1, saved = 0;
-    for (unsigned tries = 0; tries < 100; tries++) {
-        if (snprintf(tmp, sizeof tmp, ".%s.tmp.%ld.%u", info->name, (long)getpid(), serial++) >= (int)sizeof tmp) {
-            saved = ENAMETOOLONG; break;
-        }
-        fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd >= 0) break;
-        if (errno != EEXIST) { saved = errno; break; }
-    }
-    if (fd < 0) { close(dirfd); errno = saved ? saved : EEXIST; return -1; }
-    if (base_write_all(fd, data, length, 0) < 0) saved = errno;
-    if (!saved && existed && fchown(fd, before->st_uid, before->st_gid) < 0) saved = errno;
-    if (!saved && fchmod(fd, existed ? before->st_mode & 07777 : create_mode & 07777) < 0) saved = errno;
-    if (!saved && fsync(fd) < 0) saved = errno;
-    if (close(fd) < 0 && !saved) saved = errno;
-    if (!saved) {
-        if (fstatat(dirfd, info->name, &now, AT_SYMLINK_NOFOLLOW) < 0) {
-            if (existed || errno != ENOENT) saved = ESTALE;
-        } else if (!existed || !same_stat(before, &now, 1)) saved = ESTALE;
-    }
-    if (!saved && renameat(dirfd, tmp, dirfd, info->name) < 0) saved = errno;
-    if (!saved && fsync(dirfd) < 0) saved = errno;
-    if (saved) unlinkat(dirfd, tmp, 0);
-    close(dirfd);
-    if (saved) { errno = saved; return -1; }
-    return 0;
-}
-
-static int transaction_inner(const char *path, const char *expected, size_t expected_length,
-                             int expected_exists, mode_t mode, conf_transform transform, void *arg)
-{
-    struct path_info info;
-    int lock = open_target_lock(path, &info);
-    if (lock < 0) return -1;
     char *original = NULL, *replacement = NULL;
-    size_t length = 0, replacement_length = 0;
+    size_t length = 0;
     int exists = 0, result = -1;
-    struct stat before = { 0 };
-    if (read_target(&info, &original, &length, &exists, &before) < 0) goto done;
-    if (expected_exists != -1 && (exists != expected_exists ||
-        (exists && (length != expected_length || memcmp(original, expected, length) != 0)))) {
+    struct stat before = { 0 }, now;
+    if (lstat(real_path, &before) < 0) {
+        if (errno != ENOENT) goto done;
+    } else if (!S_ISREG(before.st_mode)) {
+        errno = EINVAL; goto done;
+    } else {
+        exists = 1;
+        if (transform || expected) {
+            int rfd = open(real_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (rfd < 0) goto done;
+            struct stat opened = { 0 };
+            int rerr = 0;
+            if (fstat(rfd, &opened) < 0) rerr = errno;
+            else if (opened.st_dev != before.st_dev || opened.st_ino != before.st_ino) rerr = ESTALE;
+            size_t cap = !rerr && opened.st_size > 0 && (uintmax_t)opened.st_size < SIZE_MAX - 1 ?
+                         (size_t)opened.st_size + 1 : 4096, used = 0;
+            char *buf = !rerr ? malloc(cap ? cap : 1) : NULL;
+            if (!rerr && !buf) rerr = errno;
+            while (!rerr) {
+                if (used == cap) {
+                    size_t next = cap < 4096 ? 4096 : cap > SIZE_MAX / 2 ? SIZE_MAX : cap * 2;
+                    char *larger = next > cap ? realloc(buf, next) : NULL;
+                    if (!larger) { rerr = next > cap ? errno : EFBIG; break; }
+                    buf = larger; cap = next;
+                }
+                ssize_t n = read(rfd, buf + used, cap - used);
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0) { rerr = errno; break; }
+                if (!n) break;
+                used += (size_t)n;
+            }
+            close(rfd);
+            if (!rerr && memchr(buf, '\0', used)) rerr = EINVAL;
+            if (rerr) { free(buf); errno = rerr; goto done; }
+            buf[used] = '\0';
+            original = buf; length = used;
+        }
+    }
+    if (expected && (exists != (expected->data != NULL) ||
+        (exists && (length != expected->length || memcmp(original, expected->data, length))))) {
         errno = ESTALE;
         goto done;
     }
-    int action = transform(original ? original : "", length, exists, &replacement, &replacement_length, arg);
-    if (action < 0) goto done;
-    if (action == 1) { result = 0; goto done; }
-    if (action != 0 || (replacement_length && !replacement) ||
-        (replacement && memchr(replacement, '\0', replacement_length))) {
+    if (transform) {
+        int action = transform(original ? original : "", length, exists, &replacement, &output.length, arg);
+        if (action < 0) goto done;
+        if (action == 1) { result = 0; goto done; }
+        if (action != 0) { errno = EINVAL; goto done; }
+        output.data = replacement;
+    }
+    if ((output.length && !output.data) ||
+        ((transform || expected) && output.length && memchr(output.data, '\0', output.length))) {
         errno = EINVAL;
         goto done;
     }
     if (!strcmp(path, RC_CONF)) rc_cache_invalidate();
-    result = write_published(&info, replacement ? replacement : "", replacement_length, exists, &before, mode);
-done:
-    free(original);
-    free(replacement);
-    { int saved = errno; flock(lock, LOCK_UN); close(lock); errno = saved; }
-    return result;
+    if (lstat(real_path, &now) < 0) {
+        if (exists || errno != ENOENT) goto done;
+    } else if (!exists || !same_stat(&before, &now, 1)) {
+        errno = ESTALE;
+        goto done;
+    }
+    int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dirfd < 0) goto done;
+    static unsigned serial;
+    char tmp[PATH_MAX];
+    int tfd = -1, saved = 0;
+    for (unsigned tries = 0; tries < 100; tries++) {
+        if (snprintf(tmp, sizeof tmp, ".%s.tmp.%ld.%u", name, (long)getpid(), serial++) >= (int)sizeof tmp) {
+            saved = ENAMETOOLONG; break;
+        }
+        tfd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (tfd >= 0) break;
+        if (errno != EEXIST) { saved = errno; break; }
+    }
+    if (tfd < 0) { close(dirfd); errno = saved ? saved : EEXIST; goto done; }
+    if (base_write_all(tfd, output.length ? output.data : "", output.length, 0) < 0) saved = errno;
+    if (!saved && exists && fchown(tfd, before.st_uid, before.st_gid) < 0) saved = errno;
+    if (!saved && fchmod(tfd, exists ? before.st_mode & 07777 : mode & 07777) < 0) saved = errno;
+    if (!saved && fsync(tfd) < 0) saved = errno;
+    if (close(tfd) < 0 && !saved) saved = errno;
+    if (!saved) {
+        if (fstatat(dirfd, name, &now, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (exists || errno != ENOENT) saved = ESTALE;
+        } else if (!exists || !same_stat(&before, &now, 1)) saved = ESTALE;
+    }
+    if (!saved && renameat(dirfd, tmp, dirfd, name) < 0) saved = errno;
+    if (!saved && fsync(dirfd) < 0) saved = errno;
+    if (saved) unlinkat(dirfd, tmp, 0);
+    close(dirfd);
+    if (saved) { errno = saved; goto done; }
+    result = 0;
+done: {
+        int saved_err = errno;
+        free(original);
+        free(replacement);
+        flock(lock, LOCK_UN);
+        close(lock);
+        errno = saved_err;
+        return result;
+    }
 }
 
 int conf_transaction_mode(const char *path, mode_t mode, conf_transform transform, void *arg)
 {
     if (!transform) { errno = EINVAL; return -1; }
-    return transaction_inner(path, NULL, 0, -1, mode, transform, arg);
+    return transaction_inner(path, mode, NULL, transform, arg, (struct conf_bytes){0});
 }
 
 int conf_transaction(const char *path, conf_transform transform, void *arg)
@@ -581,75 +566,74 @@ int conf_transaction(const char *path, conf_transform transform, void *arg)
 int conf_write_atomic(const char *path, const void *data, size_t length, mode_t create_mode)
 {
     if (length && !data) { errno = EINVAL; return -1; }
-    struct path_info info;
-    int lock = open_target_lock(path, &info);
-    if (lock < 0) return -1;
-    struct stat before = { 0 };
-    int existed = 0, result = -1;
-    if (lstat(info.path, &before) == 0) existed = 1;
-    else if (errno != ENOENT) goto done;
-    if (existed && !S_ISREG(before.st_mode)) { errno = EINVAL; goto done; }
-    if (!strcmp(path, RC_CONF)) rc_cache_invalidate();
-    result = write_published(&info, length ? data : "", length, existed, &before, create_mode);
-done:
-    { int saved = errno; flock(lock, LOCK_UN); close(lock); errno = saved; }
-    return result;
+    return transaction_inner(path, create_mode, NULL, NULL, NULL, (struct conf_bytes){ data, length });
 }
 
 struct batch_arg { const struct conf_change *changes; size_t count; };
 
-static int append_assignment(struct conf_buf *out, const struct conf_change *c)
+static int append_assignment(struct conf_buf *out, const struct conf_change *c, int raw)
 {
-    return conf_buf_add(out, c->name, strlen(c->name)) < 0 || conf_buf_add(out, "=\"", 2) < 0 ||
-           conf_buf_add(out, c->value, strlen(c->value)) < 0 || conf_buf_add(out, "\"\n", 2) < 0 ? -1 : 0;
+    return conf_buf_add(out, c->name, strlen(c->name)) < 0 || conf_buf_add(out, raw ? "=" : "=\"", raw ? 1 : 2) < 0 ||
+           conf_buf_add(out, c->value, strlen(c->value)) < 0 || conf_buf_add(out, raw ? "\n" : "\"\n", raw ? 1 : 2) < 0 ? -1 : 0;
+}
+
+static int changes_apply(const char *original, size_t length, int exists, const struct conf_change *changes,
+                         size_t count, int raw, char **replacement, size_t *replacement_length)
+{
+    struct conf_buf out = { 0 };
+    unsigned char single = 0, *done = count <= 1 ? &single : calloc(count, 1);
+    if (!done) return -1;
+    for (size_t at = 0; at < length;) {
+        const char *line = original + at, *end = memchr(line, '\n', length - at);
+        size_t len = end ? (size_t)(end - line) : length - at;
+        size_t span = len + (end != NULL), start = 0;
+        while (start < len && (line[start] == ' ' || line[start] == '\t')) start++;
+        const char *eq = memchr(line + start, '=', len - start);
+        size_t i = 0, key_len = eq ? (size_t)(eq - (line + start)) : 0;
+        for (; key_len && i < count; i++)
+            if (strlen(changes[i].name) == key_len && !memcmp(changes[i].name, line + start, key_len)) break;
+        if (!key_len || i == count) {
+            if (conf_buf_add(&out, line, span) < 0) goto fail;
+        } else if (!done[i]) {
+            done[i] = 1;
+            if (changes[i].value && append_assignment(&out, &changes[i], raw) < 0) goto fail;
+        }
+        at += span;
+    }
+    /* Shell assignments always end with a newline; raw updates add one only
+     * before an appended value, and leave unchanged files alone. */
+    for (size_t i = 0; i < count; i++) {
+        if (done[i] || !changes[i].value) continue;
+        if ((out.len && out.data[out.len - 1] != '\n' && conf_buf_add(&out, "\n", 1) < 0) ||
+            append_assignment(&out, &changes[i], raw) < 0) goto fail;
+    }
+    if (!raw && out.len && out.data[out.len - 1] != '\n' && conf_buf_add(&out, "\n", 1) < 0) goto fail;
+    if (done != &single) free(done);
+    if ((!exists && !out.len) ||
+        (raw && exists && out.len == length && (!length || !memcmp(original, out.data, length)))) {
+        free(out.data);
+        return 1;
+    }
+    *replacement = out.data; *replacement_length = out.len;
+    return 0;
+fail:
+    if (done != &single) free(done);
+    free(out.data);
+    return -1;
 }
 
 int conf_changes_apply(const char *original, size_t length, int exists, const struct conf_change *changes,
                        size_t count, char **replacement, size_t *replacement_length)
 {
     if (count && !changes) { errno = EINVAL; return -1; }
-    struct conf_buf out = { 0 };
-    unsigned char *done = calloc(count ? count : 1, 1);
-    if (!done) return -1;
     for (size_t i = 0; i < count; i++) {
         if (!conf_valid_key(changes[i].name) || (changes[i].value && strpbrk(changes[i].value, "\"\r\n"))) {
-            errno = EINVAL; goto fail;
+            errno = EINVAL; return -1;
         }
-        for (size_t j = i + 1; j < count; j++)
-            if (!strcmp(changes[i].name, changes[j].name)) { errno = EINVAL; goto fail; }
+        for (size_t j = 0; j < i; j++)
+            if (!strcmp(changes[i].name, changes[j].name)) { errno = EINVAL; return -1; }
     }
-    for (size_t at = 0; at < length;) {
-        size_t end = at;
-        while (end < length && original[end] != '\n') end++;
-        size_t line_end = end < length ? end + 1 : end, s = at;
-        while (s < end && (original[s] == ' ' || original[s] == '\t')) s++;
-        size_t name_end = s;
-        while (name_end < end && conf_key_char((unsigned char)original[name_end])) name_end++;
-        int idx = -1;
-        if (name_end > s && name_end < end && original[name_end] == '=')
-            for (size_t i = 0; i < count; i++)
-                if (strlen(changes[i].name) == name_end - s &&
-                    !memcmp(changes[i].name, original + s, name_end - s)) { idx = (int)i; break; }
-        if (idx < 0) {
-            if (conf_buf_add(&out, original + at, line_end - at) < 0) goto fail;
-        } else if (!done[idx]) {
-            done[idx] = 1;
-            if (changes[idx].value && append_assignment(&out, &changes[idx]) < 0) goto fail;
-        }
-        at = line_end;
-    }
-    if (out.len && out.data[out.len - 1] != '\n' && conf_buf_add(&out, "\n", 1) < 0) goto fail;
-    for (size_t i = 0; i < count; i++)
-        if (!done[i] && changes[i].value && append_assignment(&out, &changes[i]) < 0) goto fail;
-    free(done);
-    if (!exists && !out.len) {
-        free(out.data);
-        return 1; /* only removals from an absent file: nothing to create */
-    }
-    *replacement = out.data; *replacement_length = out.len;
-    return 0;
-fail:
-    free(done); free(out.data); return -1;
+    return changes_apply(original, length, exists, changes, count, 0, replacement, replacement_length);
 }
 
 static int batch_transform(const char *original, size_t length, int exists, char **replacement,
@@ -677,28 +661,16 @@ int conf_compare_update(const char *path, const char *expected, size_t expected_
 {
     if ((expected_length && !expected) || (count && !changes)) { errno = EINVAL; return -1; }
     struct batch_arg arg = { changes, count };
-    return transaction_inner(path, expected, expected_length, expected ? 1 : 0, 0644, batch_transform, &arg);
-}
-
-struct exchange_arg { const char *data; size_t length; };
-static int exchange_transform(const char *original, size_t length, int exists, char **replacement,
-                              size_t *replacement_length, void *arg)
-{
-    (void)original; (void)length; (void)exists;
-    struct exchange_arg *x = arg;
-    *replacement = x->length ? malloc(x->length) : NULL;
-    if (x->length && !*replacement) return -1;
-    if (x->length) memcpy(*replacement, x->data, x->length);
-    *replacement_length = x->length;
-    return 0;
+    return transaction_inner(path, 0644, &(struct conf_bytes){ expected, expected_length },
+                             batch_transform, &arg, (struct conf_bytes){0});
 }
 
 int conf_compare_exchange(const char *path, const char *expected, size_t expected_length,
                           const char *replacement, size_t replacement_length)
 {
     if ((expected_length && !expected) || (replacement_length && !replacement)) { errno = EINVAL; return -1; }
-    struct exchange_arg arg = { replacement, replacement_length };
-    return transaction_inner(path, expected, expected_length, expected ? 1 : 0, 0644, exchange_transform, &arg);
+    return transaction_inner(path, 0644, &(struct conf_bytes){ expected, expected_length },
+                             NULL, NULL, (struct conf_bytes){ replacement, replacement_length });
 }
 
 /* Compatibility wrapper. It now has the shared lock and durable publish. */
@@ -736,39 +708,10 @@ int conf_kv_read(const char *path, void (*fn)(const char *key, const char *value
     return rc;
 }
 
-struct kv_change { const char *key, *value; };
-
 static int change_kv_line(const char *original, size_t length, int exists,
                           char **replacement, size_t *replacement_length, void *arg)
 {
-    const struct kv_change *change = arg;
-    if (!exists && !change->value) return 1;
-    FILE *out = open_memstream(replacement, replacement_length);
-    if (!out) return -1;
-    size_t klen = strlen(change->key), at = 0;
-    int ok = 1, newline = 1, matched = 0;
-    while (at < length) {
-        size_t end = at, key = at;
-        while (end < length && original[end] != '\n') end++;
-        if (end < length) end++;
-        while (key < end && (original[key] == ' ' || original[key] == '\t')) key++;
-        if (end - key > klen && !memcmp(original + key, change->key, klen) && original[key + klen] == '=') {
-            if (!matched && change->value) {
-                if (fprintf(out, "%s=%s\n", change->key, change->value) < 0) ok = 0;
-                newline = 1;
-            }
-            matched = 1;
-        } else {
-            if (fwrite(original + at, 1, end - at, out) != end - at) ok = 0;
-            newline = original[end - 1] == '\n';
-        }
-        at = end;
-    }
-    if (!matched && change->value && ((!newline && fputc('\n', out) == EOF) ||
-        fprintf(out, "%s=%s\n", change->key, change->value) < 0)) ok = 0;
-    if (fclose(out) != 0) ok = 0;
-    if (ok && exists && *replacement_length == length && (!length || !memcmp(original, *replacement, length))) return 1;
-    return ok ? 0 : -1;
+    return changes_apply(original, length, exists, arg, 1, 1, replacement, replacement_length);
 }
 
 int conf_kv_set(const char *path, const char *key, const char *value)
@@ -777,7 +720,7 @@ int conf_kv_set(const char *path, const char *key, const char *value)
         errno = EINVAL;
         return -1;
     }
-    struct kv_change change = { key, value };
+    struct conf_change change = { key, value };
     return conf_transaction(path, change_kv_line, &change);
 }
 

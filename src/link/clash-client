@@ -227,8 +227,8 @@ fetch() {
         [ -s "$STATE/subscription.yaml.new" ] && mv "$STATE/subscription.yaml.new" "$STATE/subscription.yaml"
 }
 
-pid=
-layer_claim clash 'layer_exit "$pid"' || exit 1
+pid= release=()
+layer_claim clash 'layer_exit "$pid" "${release[@]}"' || exit 1
 
 until [ -e "/run/netns/$NS" ]; do
     idle_wait 1
@@ -255,52 +255,44 @@ while :; do
     tor=$rc_tor_front
     layer_watch_file "$STATE/subscription" "$POLICY_STATE/clash-sub.$$.stamp"
     # As Tor's front, a fetch now would wait for Tor, which waits for mihomo.
-    if [ "$tor" = mihomo ] && [ -s "$STATE/subscription.yaml" ]; then
-        :
-    elif ! fetch && [ ! -s "$STATE/subscription.yaml" ]; then
-        echo "clash-client: the subscription gave nothing; again in a while" >&2
-        idle_wait 5
-        continue
-    fi
-    if ! make_config "$STATE/subscription.yaml" "$mode" "$(cat "$STATE/secret")" "$tor" >"$STATE/config.yaml.new"; then
-        rm -f "$STATE/config.yaml.new"
-        echo "clash-client: failed to generate configuration for $mode/$tor; retrying" >&2
-        idle_wait 5
-        continue
-    fi
-    if ! locachy_netns_run "$NS" timeout 120 setpriv --regid="$CLASH_GID" --clear-groups --no-new-privs -- \
-        "$MIHOMO" -t -d "$STATE" -f "$STATE/config.yaml.new" >"$STATE/test.log" 2>&1; then
-        rm -f "$STATE/config.yaml.new"
+    candidate=$STATE/config.yaml.new
+    if ! { [ "$tor" = mihomo ] && [ -s "$STATE/subscription.yaml" ]; } &&
+       ! fetch && [ ! -s "$STATE/subscription.yaml" ]; then
+        why='the subscription gave nothing'
+    elif ! make_config "$STATE/subscription.yaml" "$mode" "$(cat "$STATE/secret")" "$tor" >"$candidate"; then
+        why="failed to generate configuration for $mode/$tor"
+    elif ! locachy_netns_run "$NS" timeout 120 setpriv --regid="$CLASH_GID" --clear-groups --no-new-privs -- \
+        "$MIHOMO" -t -d "$STATE" -f "$candidate" >"$STATE/test.log" 2>&1; then
         prev_policy=
-        [ -r "$STATE/config.policy" ] && IFS= read -r prev_policy <"$STATE/config.policy" || true
+        [ ! -r "$STATE/config.policy" ] || IFS= read -r prev_policy <"$STATE/config.policy" || true
+        why="mihomo refuses the configuration for $mode/$tor (see $STATE/test.log)"
         if [ -s "$STATE/config.yaml" ] && [ "$prev_policy" = "$mode:$tor" ]; then
-            echo "clash-client: mihomo refuses the new configuration (see $STATE/test.log); keeping previous $mode/$tor configuration" >&2
-        else
-            echo "clash-client: mihomo refuses the configuration for $mode/$tor (see $STATE/test.log); refusing stale configuration and retrying" >&2
-            idle_wait 5
-            continue
+            rm -f "$candidate"
+            echo "clash-client: $why; keeping previous $mode/$tor configuration" >&2
+            break
         fi
-    else
-        if ! mv "$STATE/config.yaml.new" "$STATE/config.yaml"; then
-            rm -f "$STATE/config.yaml.new"
-            echo "clash-client: failed to install $STATE/config.yaml; retrying" >&2
-            idle_wait 5
-            continue
-        fi
+        why="$why; refusing stale configuration"
+    # Forget the old tag before replacing its config, so an interrupted
+    # install cannot make a different mode/front eligible for fallback.
+    elif rm -f "$STATE/config.policy" && mv "$candidate" "$STATE/config.yaml"; then
         printf '%s\n' "$mode:$tor" >"$STATE/config.policy.new" &&
             mv "$STATE/config.policy.new" "$STATE/config.policy" ||
-            rm -f "$STATE/config.policy.new"
+            { rm -f "$STATE/config.policy.new"; echo 'clash-client: cannot record the configuration policy; fallback disabled' >&2; }
+        break
+    else
+        why="failed to install $STATE/config.yaml"
     fi
-    break
+    rm -f "$candidate"
+    echo "clash-client: $why; retrying" >&2
+    idle_wait 5
 done
 
 layer_policy reconcile || exit 1
-if [ "$tor" = bridges ] && [ "$mode" = tun ]; then
-    if ! locachy_netns_run "$NS" ip -4 rule add fwmark "$OVER_TOR_MARK" lookup main priority "$OVER_TOR_RULE"; then
-        echo "clash-client: failed to add policy rule $OVER_TOR_RULE in $NS" >&2
-        layer_exit "$pid" --failed "failed to add policy rule $OVER_TOR_RULE"
-        exit 1
-    fi
+if [ "$tor" = bridges ] && [ "$mode" = tun ] &&
+   ! locachy_netns_run "$NS" ip -4 rule add fwmark "$OVER_TOR_MARK" lookup main priority "$OVER_TOR_RULE"; then
+    release=(--failed "failed to add policy rule $OVER_TOR_RULE in $NS")
+    echo "clash-client: ${release[1]}" >&2
+    exit 1
 fi
 # Not through locachy_netns_run: in the background, a function is a shell of its own, and
 # $! would be that shell, not mihomo (ip netns exec and setpriv become mihomo).
@@ -339,8 +331,7 @@ while kill -0 "$pid" 2>/dev/null; do
     fi
 done
 wait "$pid"
-status=$?
+release=(--failed "mihomo ended (status $?)")
 pid=
-layer_exit "$pid" --failed "mihomo ended (status $status)"
-echo "clash-client: mihomo ended (status $status)" >&2
+echo "clash-client: ${release[1]}" >&2
 exit 1

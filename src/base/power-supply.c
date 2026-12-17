@@ -51,28 +51,6 @@ int power_supply_is_system_input(const char *type, const char *scope)
            strcmp(type, "Wireless") == 0;
 }
 
-static int observe_adapter(struct power_supply_ac *ac, const char *root,
-                                 const char *name, const char *type, int *incomplete)
-{
-    char scope[32] = "";
-    (void)base_read_attr(root, name, "scope", scope, sizeof scope);
-    if (!power_supply_is_system_input(type, scope)) return 0;
-
-    long long on;
-    if (base_read_attr_ll(root, name, "online", &on) < 0 || on < 0) {
-        if (incomplete) *incomplete = 1;
-        return 0;
-    }
-    ac->any_adapter = 1;
-    if (on > 0) {
-        ac->system = POWER_AC_ONLINE;
-        ac->online = 1;
-        return 1;
-    }
-    if (ac->system == POWER_AC_UNKNOWN) ac->system = POWER_AC_OFFLINE;
-    return 0;
-}
-
 static const struct {
     const char *attr;
     unsigned bit;
@@ -324,13 +302,24 @@ int power_supply_snapshot(const char *root, unsigned flags, struct power_supply_
             }
             if (p.power_uw >= 0) { s->power_uw += p.power_uw; s->powers++; }
             if (visit) visit(name, &p, arg);
-        } else if (observe_adapter(&s->ac, root, name, type, &incomplete) && (flags & POWER_SCAN_AC_TELEMETRY)) {
-            long long uv, ua;
-            if (base_read_attr_ll(root, name, "voltage_now", &uv) == 0 && uv > 0)
-                s->ac.voltage_v = (double)uv / 1e6;
-            if ((base_read_attr_ll(root, name, "current_now", &ua) == 0 ||
-                 base_read_attr_ll(root, name, "current_max", &ua) == 0) && ua > 0)
-                s->ac.current_a = (double)ua / 1e6;
+        } else {
+            char scope[32] = "";
+            (void)base_read_attr(root, name, "scope", scope, sizeof scope);
+            if (!power_supply_is_system_input(type, scope)) continue;
+            long long on;
+            if (base_read_attr_ll(root, name, "online", &on) < 0 || on < 0) { incomplete = 1; continue; }
+            s->ac.any_adapter = 1;
+            if (on <= 0) { if (s->ac.system == POWER_AC_UNKNOWN) s->ac.system = POWER_AC_OFFLINE; continue; }
+            s->ac.system = POWER_AC_ONLINE;
+            s->ac.online = 1;
+            if (flags & POWER_SCAN_AC_TELEMETRY) {
+                long long uv, ua;
+                if (base_read_attr_ll(root, name, "voltage_now", &uv) == 0 && uv > 0)
+                    s->ac.voltage_v = (double)uv / 1e6;
+                if ((base_read_attr_ll(root, name, "current_now", &ua) == 0 ||
+                     base_read_attr_ll(root, name, "current_max", &ua) == 0) && ua > 0)
+                    s->ac.current_a = (double)ua / 1e6;
+            }
         }
     }
     closedir(d);

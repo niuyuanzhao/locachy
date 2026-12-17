@@ -15,13 +15,12 @@
 #define _GNU_SOURCE
 #endif
 /* the doubles below stand in for the base library's own (it is linked too) */
-#define apps_action test_apps_action
 #define apps_display_ready test_apps_display_ready
 #define apps_display_state test_apps_display_state
 #define apps_display_watch_drain test_apps_display_watch_drain
 #define apps_display_watch_open test_apps_display_watch_open
 #define apps_list test_apps_list
-#define apps_open_mode test_apps_open_mode
+#define apps_request test_apps_request
 #define apps_seat_suspend test_apps_seat_suspend
 #define apps_session_holding test_apps_session_holding
 #define apps_sessions_locked test_apps_sessions_locked
@@ -237,10 +236,8 @@ void apps_display_ready(void) { abort(); }
 int apps_display_watch_open(void) { abort(); }
 int apps_display_watch_drain(int fd) { (void)fd; abort(); }
 void apps_list(char *buf, size_t size) { (void)buf; (void)size; abort(); }
-int apps_action(const char *action, const char *name, char *why, size_t size)
-{ (void)action; (void)name; (void)why; (void)size; abort(); }
-int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
-{ (void)name; (void)target; (void)own_tor; if (size) why[0] = 0; return -1; }
+int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
+{ (void)action; (void)name; (void)target; (void)why; (void)size; abort(); }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; abort(); }
 int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }

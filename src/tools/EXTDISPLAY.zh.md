@@ -57,6 +57,21 @@ Thunderbolt/USB4 网络支持线缆直连，或经过兼容的雷电／USB4 Hub�
 - `extdisplay` 打开期间，若一次尝试结束（取消、超时、握手失败、会话关闭）时线缆仍有载波，接口留在其会话网络命名空间中供下一次尝试使用；退出 `extdisplay`、拔出线缆或租用在准备阶段失败时，接口回到 `locachy-net`。防火墙为雷电链路开放的端口取自 `extdisplay-broker --print-port` 的输出，与监听端口是同一处定义。broker 对每个拒绝标明类别：`error retry TEXT` 表示前端可在短时间内自行重试（上次租用尚未结束、链路尚未就绪），`error TEXT` 表示最终拒绝，原样显示。
 - `extdisplay` 打开期间，其 broker 让雷电／USB4 主控制器不进入自动休眠（`power/control` 设为 `on`），避免控制器休眠时漏掉线缆重插事件；退出时恢复为 `auto`。`extdisplay` 关闭时不保持任何控制器唤醒。Type-C 设备接入时（`90-locachy-network.rules`），若后台雷电模式开启（`extdisplay_tb_shared="1"`，或 `service_compute` 且 `compute_bind_tb="1"`），`network-client --wake-tb` 会通过 sysfs 属性对主控制器做一次只读唤醒，从不写入 `power/control`。
 
+## Linux 主机发送端（`locachy-extdisplay-send`）
+
+任意一台运行桌面会话的 LOCachy 主机也可以作为**发送端**，把一块虚拟副屏推给另一台 LOCachy 接收端（例如掌机或副屏笔记本），完整沿用同一套与系统无关的 `locachy-extdisplay-v1` 线协议（TLS 1.2 `PSK-AES128-GCM-SHA256`、ALPN `locachy-extdisplay-v1`）：
+
+- **虚拟副屏生命周期**：`labwc-locachy`（`locachy-vout`）提供仅限 root 访问的 `$XDG_RUNTIME_DIR/locachy-vout.sock`，经 `labwc-control`（`virtual-add EXTD-...` / `virtual-remove EXTD-...`）按会话创建和销毁临时虚拟输出，并在重排物理显示器时保留该输出、绝不覆盖已保存的物理屏配置；也可通过 `--output NAME` 指定既有输出。
+- **实时采集与低延迟编码**：复用 `base/wl-capture.c`（`ext-image-copy-capture-v1`）抓取虚拟输出，经 `progs/extdisplay-encode.c` 按 VA-API → NVENC → 软件 `libx264`/`libx265` 顺序编码（零 B 帧、每次 IDR 内联参数集、严格规范为 4 字节 Annex-B 起始码）。
+- **锁定在虚拟屏内的远端输入**：`zwlr_virtual_pointer_manager_v1`（由 `labwc-locachy` 的 `virtual-output-ipc.patch` 持久记录目标输出名，重排不漂移）接收指针、滚轮与单指触控，坐标严格钳制在虚拟副屏内；`zwp_virtual_keyboard_manager_v1` 跟踪已按下的键，在收到 `cancel` 或断连时释放全部按键。
+- **副屏 + 原生手柄联动模式**：配合 `--peer <peer_id>` 传入 `--gamepad <hid-id>` 时，会话启动自动调用 `locachy-periph`（见 `tools/PERIPHERALS.zh.md`）挂载对端原生 UHID 控制器，退出自动卸载，使已配对掌机同时充当主机的触控副屏与完整原生手柄（含陀螺仪、双触控板与震动）。
+
+```sh
+# 使用 locachy-pair 持久配对凭据，或接收端的一次性 26 位 Base32 配对码：
+locachy-extdisplay-send <主机[:27183]> --peer <peer_id> [--codec auto|h264|hevc] [--gamepad hid-0]
+locachy-extdisplay-send <主机[:27183]> --code XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XX
+```
+
 ## 测试
 
 ```sh
@@ -64,4 +79,8 @@ src/tools/test-extdisplay.sh
 src/tools/test-extdisplay-input.sh
 src/tools/test-extdisplay-discovery.sh
 src/tools/test-extdisplay-broker.sh
+# test-interaction-regressions.sh 同时运行：
+# extdisplay-encode（H.264/HEVC 编码→解码回环）、extdisplay-sender（TLS 1.2 PSK 端到端）
 ```
+
+在真实 GPU 与实体掌机之间开启虚拟输出、硬件编码推流及跨屏输入边界仍待真机实测验证。

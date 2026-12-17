@@ -1,21 +1,8 @@
 """Prepared repository/local-package transactions for LOCachy.
 
-Check copies sync databases and the complete pacman configuration into an
-immutable plan directory. Apply builds and gates every tracked local output
-before touching the host, then installs those outputs and repository updates
-in one pacman -Su transaction using that exact snapshot (never -y). Once it
-has, the snapshot's sync databases become the host's: what is installed now
-matches them, and later installs and AUR builds (whose roots use the host's)
-resolve against it, not against an older state the mirrors no longer serve.
-
-The real pacman database lock is held while an alternate DBPath has the
-actual local database bind-mounted as its local, in a private mount
-namespace; afterwards every package of the transaction must have a complete
-entry there. This blocks ordinary pacman callers;
-the child additionally takes its own alternate-DBPath lock. A killed
-coordinator may leave the real lock behind: fail closed, never remove a lock
-belonging to another process. This is dependency-consistent packaging, not
-filesystem rollback or an atomic guarantee about arbitrary package hooks.
+Check snapshots sync DBs and flattened pacman.conf; Apply builds and validates all
+pinned local/AUR outputs in disposable roots before running one host pacman -Su
+under the real database lock and publishing the verified sync databases.
 """
 import argparse
 import contextlib
@@ -381,7 +368,10 @@ def seal_build(run, plan_dir, name, kind):
     shutil.copyfile(run / "sealed/BUILDINFO", out / "BUILDINFO")
     item = dict(artifacts.pop(name), source_host_sha256=plan["host_sha256"], target_base_sha256=file_hash(out / base))
     if kind == "aur":
-        aur = aur_entries(plan).get(name)
+        aur_map = plan.get("aur", {})
+        if not isinstance(aur_map, dict):
+            raise TransactionError("invalid AUR update metadata")
+        aur = aur_map.get(name)
         if not isinstance(aur, dict):
             raise TransactionError(f"{name}: not a pinned AUR package in plan.json")
         item.update(kind="aur", aur=aur, patch_sha256=aur.get("patch_sha256"), extra_artifacts=list(artifacts.values()))
@@ -451,22 +441,20 @@ PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._+\-]*")
 AUR_SMOKE_GATE = "aur-coinstall-smoke-v1"
 
 
-def aur_entries(data):
+def prepared_names(data):
+    """All packages built before the host transaction: local recipes plus AUR rebuilds."""
     aur = data.get("aur", {})
     if not isinstance(aur, dict):
         raise TransactionError("invalid AUR update metadata")
-    return aur
+    return sorted(data.get("recipes", {}).keys() | aur.keys())
 
 
-def prepared_names(data):
-    """All packages built before the host transaction: local recipes plus AUR rebuilds."""
-    return sorted(data.get("recipes", {}).keys() | aur_entries(data).keys())
-
-
-def build_inputs(plan_path, *, name=None):
+def build_inputs(plan_path, *, name=None, print_fields=None):
     """Project the pinned plan for the builder without evaluating any recipe."""
     plan = read_json(Path(plan_path))
-    recipes, aur = plan.get("recipes", {}), aur_entries(plan)
+    recipes, aur = plan.get("recipes", {}), plan.get("aur", {})
+    if not isinstance(aur, dict):
+        raise TransactionError("invalid AUR update metadata")
     if name is not None:
         return recipes[name] if name in recipes else aur[name]
     names = sorted(recipes.keys() | aur.keys())
@@ -485,9 +473,19 @@ def build_inputs(plan_path, *, name=None):
         assume.append((package, entry.get("target_version") or entry.get("installed_version")))
         assume.extend((p, None) for p in entry.get("provides", ()) if p)
     constraints = [f"{package}={version}" if version else package for package, version in assume]
-    return {"names": names, "providers": providers, "assume": constraints, "missing": missing,
-            "keep_roots": list(plan.get("keep_roots", ())),
-            "recipes": sorted(recipes), "aur": sorted(aur), "test_source": plan.get("test_source", {}).get("snapshot")}
+    out = {"names": names, "providers": providers, "assume": constraints, "missing": missing,
+           "keep_roots": list(plan.get("keep_roots", ())),
+           "recipes": sorted(recipes), "aur": sorted(aur), "test_source": plan.get("test_source", {}).get("snapshot")}
+    if print_fields is not None:
+        for field in print_fields:
+            value = out[field]
+            if value is None:
+                raise ValueError(f"missing build input: {field}")
+            for item in ([value] if isinstance(value, str) else value):
+                print(item)
+            print()
+        return 0
+    return out
 
 
 def _stage_local_recipe(run, recipes, records, name, plan):
@@ -622,7 +620,10 @@ def load_snapshot(reference, expected_host=None):
             raise TransactionError(f"{name}: local patch inputs changed; check again")
         if tree_hash(entry["recipe_dir"]) != entry.get("recipe_sha256"):
             raise TransactionError(f"{name}: effective recipe changed; check again")
-    for name, entry in aur_entries(data).items():
+    aur = data.get("aur", {})
+    if not isinstance(aur, dict):
+        raise TransactionError("invalid AUR update metadata")
+    for name, entry in aur.items():
         if not PACKAGE_NAME.fullmatch(name):
             raise TransactionError(f"invalid AUR package name: {name}")
         if name in data.get("recipes", {}):
@@ -666,7 +667,9 @@ def read_build_evidence(directory, name, plan, *, filename="build.json", rebound
         result = read_json(filename, dirfd=dirfd, owner=owner)
         if result.get("name") != name or result.get("source_host_sha256") != plan["host_sha256"]:
             raise TransactionError(f"{name}: prepared result is for a different host")
-        aur = aur_entries(plan)
+        aur = plan.get("aur", {})
+        if not isinstance(aur, dict):
+            raise TransactionError("invalid AUR update metadata")
         if name in aur:
             if result.get("kind") != "aur":
                 raise TransactionError(f"{name}: AUR result metadata is invalid")
@@ -728,7 +731,7 @@ def prepared_result(directory, name, data):
             package_versions(text)
     # An AUR rebuild must pass the co-install smoke gate; a local package its
     # pinned candidate's gate, when it has a candidate.
-    aur = name in aur_entries(data)
+    aur = name in (data.get("aur") or {})
     candidate = None if aur else data["recipes"][name].get("candidate")
     if aur and not result.get("version"):
         raise TransactionError(f"{name}: AUR build version is missing")
@@ -746,17 +749,18 @@ def prepared_result(directory, name, data):
     return result
 
 
-def reusable_results(directory, data):
-    """Reuse results only if every build still matches the snapshot and passed joint validation."""
-    names = prepared_names(data)
-    if not names:
-        return None
+def reusable_results(directory, data, *, strict=False):
+    """Validate all prepared results together; return None on mismatch unless strict=True."""
     try:
-        results = {name: prepared_result(directory, name, data) for name in names}
+        results = {name: prepared_result(directory, name, data) for name in prepared_names(data)}
+        if not results:
+            raise TransactionError("prepared update has no packages")
         verify_combined_results(results)
-    except (TransactionError, OSError, ValueError, KeyError, TypeError):
+        return results
+    except (OSError, ValueError, KeyError, TypeError, TransactionError):
+        if strict:
+            raise
         return None
-    return results
 
 
 def build_resources(workspace):
@@ -791,13 +795,6 @@ def build_resources(workspace):
     except (StopIteration, OSError, ValueError):
         return 1, 0, 0
     return max(1, limit), available, free
-
-
-def build_slots(workspace):
-    """The build pool: one job slot per CPU this process may use and per GiB
-    of memory it may take. make.sh's compiles share it (build-slots)."""
-    cpus, available, _ = build_resources(workspace)
-    return max(1, min(cpus, available // 1024 ** 3))
 
 
 @contextlib.contextmanager
@@ -928,7 +925,10 @@ def build_batch(build_tool, directory, digest, workspace):
         raw = locachy_upstream.recipe_declaration(baseline).get('build_weight', 0) if isinstance(baseline, str) and baseline else 0
         weights[name] = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0
     local_names = sorted(recipes_map, key=lambda name: (-weights[name], name))
-    aur_names = order_aur_names(aur_entries(data))
+    aur_map = data.get('aur', {})
+    if not isinstance(aur_map, dict):
+        raise TransactionError("invalid AUR update metadata")
+    aur_names = order_aur_names(aur_map)
     names = local_names + aur_names
     if not names:
         raise TransactionError('prepared update has no packages')
@@ -942,17 +942,15 @@ def build_batch(build_tool, directory, digest, workspace):
         if active_limit < 1:
             raise TransactionError('LOCACHY_BUILD_WORKERS must be a positive integer')
     gib = 1024 ** 3
+    cpus, available, free = build_resources(workspace)
     # Each package build root also takes up to 2 GiB of disk.
-    slots = max(1, min(build_slots(workspace), shutil.disk_usage(workspace).free // (2 * gib)))
+    slots = max(1, min(cpus, available // gib, free // (2 * gib)))
     logs = directory / 'build-logs'
     logs.mkdir(mode=0o700, exist_ok=True)
     print(f'===> prepare: up to {min(slots, active_limit)} package build worker(s), '
           f'{slots} shared job slot(s), separate target roots', flush=True)
 
     processes, process_lock, cancelled = set(), RLock(), False
-    # The pinned repository base, made once by the first stage; every later
-    # stage's root stacks on its read-only view (mounted by that stage in this
-    # coordinator's own mount namespace) until the batch ends.
     base = workspace / 'base'
 
     def stop(_signum, _frame):
@@ -998,8 +996,7 @@ def build_batch(build_tool, directory, digest, workspace):
             finally:
                 with process_lock:
                     processes.discard(child)
-        print(f'===> prepare: {name} {"done" if code == 0 else "stopped"} '
-              f'({time.monotonic() - started:.1f} s, exit {code})', flush=True)
+        print(f'===> prepare: {name} {"done" if code == 0 else "stopped"} ({time.monotonic() - started:.1f} s, exit {code})', flush=True)
         if code:
             with log.open('rb') as stream:
                 stream.seek(max(0, log.stat().st_size - 6000))
@@ -1048,8 +1045,8 @@ def build_batch(build_tool, directory, digest, workspace):
                 load_snapshot(reference, host_hash())
                 if run_stage('contracts') or cancelled:
                     return 130 if cancelled else 1
-                load_snapshot(reference, host_hash())
-                verify_combined_results({name: prepared_result(directory, name, data) for name in names})
+                directory, data = load_snapshot(reference, host_hash())
+                reusable_results(directory, data, strict=True)
                 return 0
             # Trust requests take priority over provider choices and generic failures.
             keys = set()
@@ -1090,10 +1087,8 @@ def prepare(reference, build_tool, host_hash, run=subprocess.run):
         # Old results that do not hold for this snapshot cannot survive a failed replacement build.
         (directory / "prepared" / name / "result.json").unlink(missing_ok=True)
     _invoke(run, [build_tool, "--prepare-batch", str(directory), reference["sha256"]])
-    load_snapshot(reference, host_hash())
-    results = {name: prepared_result(directory, name, data) for name in names}
-    verify_combined_results(results)
-    return directory, data, results
+    directory, data = load_snapshot(reference, host_hash())
+    return directory, data, reusable_results(directory, data, strict=True)
 
 
 def verify_combined_results(results):
@@ -1140,18 +1135,14 @@ def preview_manifest(output):
             rows.append(line.removeprefix(tag))
         elif line.strip():
             print(line, flush=True)
-    manifest = "\n".join(rows) + "\n"
-    package_versions(manifest)  # Reject empty, duplicate or malformed records.
-    return manifest
+    return package_versions("\n".join(rows))
 
 
-def verify_install_versions(transaction_output, directory, results):
+def verify_install_versions(selected, directory, results):
     """Install only tested versions, except recorded pruned unmanaged packages.
 
     The exception applies only to non-candidates absent from the test root.
     """
-    lines = transaction_output.decode() if isinstance(transaction_output, bytes) else transaction_output
-    selected = package_versions(lines)
     for name, result in results.items():
         prepared = Path(directory) / "prepared" / name
         tested = package_versions((prepared / "target-packages.txt").read_text())
@@ -1179,10 +1170,9 @@ def with_local(command, real_local, private_local):
             str(real_local), str(private_local)] + command
 
 
-def verify_recorded(transaction_output, real_local):
+def verify_recorded(selected, real_local):
     """Every package of the transaction has a complete entry, and only one
     version of it, in the real local database."""
-    selected = package_versions(transaction_output)
     for name, version in selected.items():
         entry = Path(real_local) / (name + "-" + version)
         if not (entry / "desc").is_file() or not (entry / "files").is_file():
@@ -1264,8 +1254,7 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
     if set(results) != set(prepared_names(data)):
         raise TransactionError("package transaction omits a prepared local output")
     state = Path(directory)
-    results = {name: prepared_result(directory, name, data) for name in sorted(results)}
-    verify_combined_results(results)
+    results = reusable_results(directory, data, strict=True)
     workspace = Path(tempfile.mkdtemp(prefix="install-", dir=state))
     try:
         repo = workspace / "repo"
@@ -1307,8 +1296,8 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
                     if PACKAGE_NAME.fullmatch(name)]
         with real_database_lock(db_path):
             load_snapshot(reference, host_hash())
-            checked = {name: prepared_result(directory, name, data) for name in results}
-            verify_combined_results(checked)
+            if reusable_results(directory, data, strict=True) != results:
+                raise TransactionError("prepared results changed while staging the package transaction")
             # The system builds its own initramfs once reconciliation ends;
             # preview and install must resolve the same kernel dependency.
             # Use the standard database location inside the private namespace.
@@ -1321,9 +1310,8 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
                 capture_output=True, text=True)
             if not hasattr(preview, "stdout") or preview.stdout is None:
                 raise TransactionError("package manager returned no pinned transaction preview")
-            selected_manifest = preview_manifest(preview.stdout)
-            verify_install_versions(selected_manifest, directory, results)
-            selected_names = package_versions(selected_manifest)
+            selected_names = preview_manifest(preview.stdout)
+            verify_install_versions(selected_names, directory, results)
             keyrings = sorted(selected_names.keys() & set(locachy_stack.keyring_packages(db_path)))
             if keyrings and len(keyrings) < len(selected_names):
                 print(f"===> install: keyring packages first ({' '.join(keyrings)})", flush=True)
@@ -1337,7 +1325,7 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
                 status = "done"
             finally:
                 print(f"===> {label}: {status} ({time.monotonic() - started:.1f} s)", flush=True)
-            verify_recorded(selected_manifest, real_local)
+            verify_recorded(selected_names, real_local)
             publish_sync(state / "sync", Path(db_path) / "sync")
             record_published(Path(db_path) / "sync", record)
         return True
@@ -1572,19 +1560,6 @@ def _local_deps(root, names):
     return 0
 
 
-def _check_coinstall_deps(root):
-    """Verify every recorded dependency in root's local pacman DB (other than initramfs)."""
-    deps = {dep for desc in glob.glob(os.path.join(root, "var/lib/pacman/local/*/desc"))
-            for line in locachy_stack.parse_desc_file(desc).get("DEPENDS", ())
-            if (dep := line.strip()) and locachy_stack.dep_name(dep) != "initramfs"}
-    if not deps:
-        return 0
-    p = subprocess.run(["chroot", root, "pacman", "-T", *sorted(deps)], capture_output=True, text=True)
-    if p.returncode:
-        sys.stderr.write((p.stdout or "") + (p.stderr or ""))
-    return p.returncode
-
-
 def _aur_elf_info(hp):
     b = os.path.basename(hp)
     if b.endswith(".ko") or ".ko." in b or os.path.islink(hp) or not os.path.isfile(hp):
@@ -1645,18 +1620,17 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
                                           if e.get("name"))]))
     in_root = lambda base_real, path: os.path.commonpath([base_real, os.path.realpath(path)]) == base_real
 
+    # Note: keep _check_pkg_elfs clean and flat where possible.
     soname_re = re.compile(r"([^\s=<>/]+\.so(?:\.[^\s=<>/]+)?)(?:=([^\s=<>/]+))?")
-
-    def parse_loader(result):
-        trace_re = re.compile(r"(?:(\S+)\s+=>\s+/[^:]*|(?:\S+\s+=>\s+)?(?:/[^:]*|\S+))\s+\(0x[0-9a-fA-F]+\)")
-        missing_re = re.compile(r"(\S+)\s+=>\s+not found")
-        missing_err_re = re.compile(r".*error while loading shared libraries: ([^:\s]+): cannot open shared object file: No such file or directory")
-        traces = [(line, trace_re.fullmatch(line)) for raw in (result.stdout + "\n" + result.stderr).splitlines()
-                  if (line := raw.strip()) and not line.startswith("ldd: warning: you do not have execution permission for ")]
-        details = [line for line, match in traces if not match]
-        misses = [missing_re.fullmatch(line) or missing_err_re.fullmatch(line) for line in details]
-        return details, {m[1] for m in misses if m}, bool(misses) and all(misses), {m[1] for _, m in traces if m and m[1]}
-
+    trace_re = re.compile(r"(?:(\S+)\s+=>\s+/[^:]*|(?:\S+\s+=>\s+)?(?:/[^:]*|\S+))\s+\(0x[0-9a-fA-F]+\)")
+    missing_re = re.compile(r"(\S+)\s+=>\s+not found")
+    missing_err_re = re.compile(r".*error while loading shared libraries: ([^:\s]+): cannot open shared object file: No such file or directory")
+    parse_loader = lambda result: (lambda traces: (lambda details: (lambda misses: (
+        details, {m[1] for m in misses if m}, bool(misses) and all(misses), {m[1] for _, m in traces if m and m[1]},
+    ))([missing_re.fullmatch(line) or missing_err_re.fullmatch(line) for line in details]))(
+        [line for line, match in traces if not match]
+    ))([(line, trace_re.fullmatch(line)) for raw in (result.stdout + "\n" + result.stderr).splitlines()
+        if (line := raw.strip()) and not line.startswith("ldd: warning: you do not have execution permission for ")])
 
     def inspect_linkage(base_root, guest_path=None):
         """Read the dependency names and SONAME of an ELF, or the root's cached SONAMEs."""
@@ -1672,17 +1646,11 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
         return set(re.findall(r"Shared library: \[([^\n]+)\]", res.stdout)), soname[1] if soname else None
 
     avail_sonames = lambda br, p, ns, c: c | {n for n in ns if n == os.path.basename(n) and in_root(br, sib := os.path.join(os.path.dirname(p), n)) and os.path.isfile(sib)}
-
-    def provided_soname(entry, *, ei_class=None):
-        m = soname_re.fullmatch(entry.strip().removeprefix("lib:"))
-        if not m:
-            return None
-        base, ver = m.groups()
-        if ver and ver.endswith(("-32", "-64")):
-            if ei_class is not None and (1 if ver.endswith("-32") else 2) != ei_class:
-                return None
-            ver = ver[:-3]
-        return f"{base}.{ver}" if ver else base
+    provided_soname = lambda entry, ei_class=None: (
+        None if not (m := soname_re.fullmatch(entry.strip().removeprefix("lib:"))) else
+        None if (m[2] and m[2].endswith(("-32", "-64")) and ei_class is not None and (1 if m[2].endswith("-32") else 2) != ei_class) else
+        (f"{m[1]}.{ver}" if (ver := m[2][:-3] if (m[2] and m[2].endswith(("-32", "-64"))) else m[2]) else m[1])
+    )
 
     elfs, failures, pkg_needed, metadata_complete = [], [], set(), True
     for target_pkg in pkg_names:
@@ -1806,7 +1774,7 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
                         opt_provides[names] = " ".join(re.findall(
                             r"^Provides[^\S\n]*:[ \t]*(.*(?:\n[ \t]+\S[^\n]*)*)", query.stdout, re.M)).split()
                     declared.extend(opt_provides.get(names, ()))
-                    if missing_all <= {sn for dep in declared if (sn := provided_soname(dep, ei_class=ei_class))}:
+                    if missing_all <= {sn for dep in declared if (sn := provided_soname(dep, ei_class))}:
                         proof = "uninstalled optdepend backend"
                 if proof is not None:
                     checked -= 1
@@ -1831,9 +1799,9 @@ def _cli(argv=None):
         "validate-builds": (validate_builds, "plan", "run", "base_manifest"),
         "seal-build": (seal_build, "run", "plan", "name", kind),
         "cache-build": (cache_build, "run", "cache", "record", ("names", {"nargs": "*"})),
-        "build-slots": (lambda workspace: print(build_slots(workspace)), "workspace"),
+        "build-slots": (lambda workspace: (lambda c, a, _f: print(max(1, min(c, a // 1024 ** 3))))(*build_resources(workspace)), "workspace"),
         "build-batch": (build_batch, "build_tool", "plan", "digest", "workspace"),
-        "build-inputs": (None, "plan", ("fields", {"nargs": "+"})),
+        "build-inputs": (lambda plan, fields: build_inputs(plan, print_fields=fields), "plan", ("fields", {"nargs": "+"})),
         "recipe-dir": (lambda plan, name: print(build_inputs(plan, name=name)["recipe_dir"]), "plan", "name"),
         "stage-local-recipe": (_stage_local_recipe, "run", "recipes", "records", "name", ("plan", {"nargs": "?"})),
         "write-aur-gate": (lambda name, receipt: write_json(receipt, dict(name=name, id=AUR_SMOKE_GATE, passed=True)),
@@ -1857,28 +1825,28 @@ def _cli(argv=None):
                              f"{name}\n" for name in locachy_stack.keyring_packages(available=names)),
                              ("names", {"nargs": "+"})),
         "local-deps": (_local_deps, "root", ("names", {"nargs": "*"})),
-        "check-coinstall-deps": (_check_coinstall_deps, "root"),
+        "check-coinstall-deps": (lambda root: (
+            (deps := {dep for desc in glob.glob(os.path.join(root, "var/lib/pacman/local/*/desc"))
+                      for line in locachy_stack.parse_desc_file(desc).get("DEPENDS", ())
+                      if (dep := line.strip()) and locachy_stack.dep_name(dep) != "initramfs"}),
+            0 if not deps else (
+                (p := subprocess.run(["chroot", root, "pacman", "-T", *sorted(deps)], capture_output=True, text=True)),
+                sys.stderr.write((p.stdout or "") + (p.stderr or "")) if p.returncode else None,
+                p.returncode,
+            )[2],
+        )[1], "root"),
         "check-pkg-elfs": (_check_pkg_elfs, "root", "pkg", ("builds_json", {"nargs": "?"})),
     }
-    specs = {name: dict(args=tuple((arg,) if isinstance(arg, str) else arg for arg in fields),
-                        defaults={"command": name}) for name, (_, *fields) in commands.items()}
+    specs = {}
+    for name, (func, *fields) in commands.items():
+        options = tuple((field,) if isinstance(field, str) else field for field in fields)
+        specs[name] = dict(args=options, func=func, defaults={
+            "argument_names": tuple(option[0].lstrip("-").replace("-", "_") for option in options)
+        })
     specs["check-pkg-elfs"]["aliases"] = ["check-aur-elfs"]
     lsys.add_subcommands(sub, specs)
     args = parser.parse_args(argv)
-    func, *_ = commands[args.command]
-    values = [getattr(args, arg[0].lstrip("-").replace("-", "_")) for arg in specs[args.command]["args"]]
-    if args.command == "build-inputs":
-        def func(plan, fields):
-            inputs = build_inputs(plan)
-            for field in fields:
-                value = inputs[field]
-                if value is None:
-                    raise ValueError(f"missing build input: {field}")
-                for item in ([value] if isinstance(value, str) else value):
-                    print(item)
-                print()
-            return 0
-    return lsys.run_cli("locachy-build", lambda _: func(*values), args, exc_types=(
+    return lsys.run_cli("locachy-build", lambda ns: ns.func(*(getattr(ns, name) for name in ns.argument_names)), args, exc_types=(
         OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, RuntimeError))
 
 

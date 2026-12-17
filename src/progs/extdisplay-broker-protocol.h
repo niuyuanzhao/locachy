@@ -90,7 +90,6 @@ SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key);
  * monotonic deadline in milliseconds. 0 when the handshake finished and the
  * negotiated version, suite, ALPN and identity are the profile's. */
 int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms);
-int extdisplay_broker_tls_verify(SSL *ssl);
 /* Bytes both ways between the TLS session and the plaintext stream until
  * either side ends, or stop (-1: none) becomes readable or hangs up, which
  * sends close_notify; bounded buffers. 0 on an orderly end.

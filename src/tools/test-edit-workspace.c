@@ -35,7 +35,7 @@ int main(int argc, char **argv)
     struct edit_rect upper = space_rect(0), lower = space_rect(1);
     CHECK(upper.y == 2 && lower.y == upper.y + upper.h + 1 && upper.x == lower.x);
     int top, height;
-    text_rows(1, &top, &height);
+    { struct view_geom geom = view_geometry(1, tab_of(1)); top = geom.y; height = geom.rows; }
     CHECK(top > lower.y && top + height <= lower.y + lower.h - 1);
     draw();
     CHECK(ui_hit_at(lower.x + 1, lower.y) >= HIT_TAB);
@@ -45,7 +45,7 @@ int main(int argc, char **argv)
     point(5, lower.y - 1, BTN_LEFT, 1, 1);
     point(5, lower.y + 2, 0, 0, 1);
     point(5, lower.y + 2, BTN_LEFT, 0, 0);
-    CHECK(separator->ratio > old && !split_drag);
+    CHECK(separator->ratio > old && capture == CAP_NONE);
     editor_dispatch(EA_SPLIT_V, active, 0);
     CHECK(nspaces == 3);
     struct edit_rect left = space_rect(1), right = space_rect(2);
@@ -63,7 +63,7 @@ int main(int argc, char **argv)
     point(SIDE_W, 8, BTN_LEFT, 1, 1);
     point(old + 7, 8, 0, 0, 1);
     point(old + 7, 8, BTN_LEFT, 0, 0);
-    CHECK(sidebar_width == old + 7 && !sidebar_drag);
+    CHECK(sidebar_width == old + 7 && capture == CAP_NONE);
     draw();
     point(SIDE_W - 2, 2, BTN_LEFT, 1, 1);
     CHECK(!sidebar && !tree_focus);

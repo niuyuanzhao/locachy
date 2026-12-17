@@ -108,32 +108,38 @@ int main(void)
     apps_init();
 
     frozen_again("c1");
-    int r = apps_action("resume", "c1", why, sizeof why);
+    int r = apps_request("resume", "c1", NULL, why, sizeof why);
     reap_jobs();
     check(r == 0 && strcmp(text_of(FX "/tool.argv"), "resume\nc1\n") == 0 &&
           strcmp(text_of(APP_CGROUP_ROOT "/app_c1/cgroup.freeze"), "1\n") == 0,
           "resume of a frozen container: locachy-app resume, apps.c writes no cgroup.freeze");
 
     frozen_again("c1");
-    r = apps_action("open", "c1", why, sizeof why);
+    r = apps_request("open", "c1", NULL, why, sizeof why);
     reap_jobs();
     check(r == 0 && strcmp(text_of(FX "/tool.argv"), "resume\nc1\n") == 0 &&
           strcmp(text_of(APP_CGROUP_ROOT "/app_c1/cgroup.freeze"), "1\n") == 0,
           "open of a frozen container: locachy-app resume (a paused VM continues), then its window raised");
 
     frozen_again("c1");
-    r = apps_action("show", "c1", why, sizeof why);
+    r = apps_request("show", "c1", NULL, why, sizeof why);
     reap_jobs();
     check(strcmp(text_of(FX "/tool.argv"), "resume\nc1\n") == 0 &&
           strcmp(text_of(APP_CGROUP_ROOT "/app_c1/cgroup.freeze"), "1\n") == 0,
           "show of a frozen container: locachy-app resume, apps.c writes no cgroup.freeze");
 
+    put(APP_CGROUP_ROOT "/app_c1/cgroup.events", "populated 1\n");
+    char list[2048];
+    apps_list(list, sizeof list);
+    check(apps_display_state() == APPS_DISPLAY_ACTIVE && apps_seat_suspend(1) == 1 &&
+          strstr(list, "c1\tfailed\t") && strstr(list, "cgroup state is unknown"),
+          "unknown freezer state does not look closed, frozen, or safe for exclusive seat handoff");
+
     frozen_again("c1");
     put(APP_TOOL, "#!/bin/sh\nprintf '%s\\n' \"$@\" >>" FX "/tool.argv\n"
                   "echo 'locachy-app: c1: QMP cont failed while resuming'\nexit 1\n");
-    r = apps_action("resume", "c1", why, sizeof why);
+    r = apps_request("resume", "c1", NULL, why, sizeof why);
     reap_jobs();
-    char list[2048];
     apps_list(list, sizeof list);
     check(r == 0 && strstr(list, "c1\tfailed\t") && strstr(list, "QMP cont failed while resuming"),
           "a resume locachy-app refuses: the container failed, with locachy-app's reason for home");

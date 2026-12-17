@@ -519,11 +519,6 @@ def cmd_secure_boot(args):
     return 0
 
 
-def drop_pending():
-    """Drop waiting bindings; missing disks or failed removals stay for retry."""
-    cmd_pending(drop=True)
-
-
 def cmd_pending(*, drop=False):
     """Complete pending bindings under own Secure Boot, or retire them without enrolling."""
     request = pending_request()
@@ -568,6 +563,9 @@ def cmd_pending(*, drop=False):
     if drop and failed:
         raise RuntimeError("pending cleanup incomplete; retry locachy-tpm clear when the disks are available")
     return int(not drop and (failed or rebuild_boot("--luks") != 0))
+
+
+drop_pending = partial(cmd_pending, drop=True)
 
 
 def main():
@@ -622,7 +620,7 @@ def main():
         if mode == "offline":
             print("locachy-tpm: offline root; executing inline", file=sys.stderr)
         security = security_helper()
-        with security.policy_lock():
+        with locachy_config.file_lock(security.LOCK):
             if args.cmd in ("enroll", "prepare"):
                 if not (args.cmd == "enroll" and args.pending and pending_request() is None):
                     security.ensure_tpm_allowed()

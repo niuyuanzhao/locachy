@@ -54,9 +54,7 @@ int apps_seat_suspend(int suspend);
 int apps_display_watch_open(void);
 int apps_display_watch_drain(int fd);
 void apps_list(char *buf, size_t size);
-/* Process 1 may stop a native window on a power/lid boundary. */
-int apps_action(const char *action, const char *name, char *why, size_t size);
-int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size);
+int apps_request(const char *action, const char *name, const char *target, char *why, size_t size);
 /* Open an authorized program from the shared native catalog as a managed
  * window. Process 1 validates the filesystem target and controls the launch;
  * repeated settings requests update the page without a second instance. */

@@ -28,6 +28,7 @@
 #include <wayland-cursor.h>
 #include "file-io.h"
 #include "wl-client.h"
+#include "wl-layer.h"
 #include "wl-output.h"
 #include "wl-xkb.h"
 #include <xkbcommon/xkbcommon.h>
@@ -81,16 +82,12 @@ static struct backend_state {
     struct zxdg_decoration_manager_v1 *decorations;
     struct wl_seat *seat;
 
-    struct wl_surface *surface;
+    struct wl_layer_output content;  /* shared surface, scale and frame ownership */
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *toplevel;
-    struct zwlr_layer_surface_v1 *layer_surface;
     struct zxdg_toplevel_decoration_v1 *decoration;
     int decoration_mode;      /* the compositor's answer: 0 none yet, 1 client side, 2 server side */
     int floating;             /* 1: centered always-on-top overlay (LOCACHY_WINDOW_FLOATING=1) */
-    struct wp_viewport *viewport;
-    struct wp_fractional_scale_v1 *scale_object;
-    struct wl_callback *frame;
     struct wl_shm_buf buffers[2];
     struct buffer_damage damage[2];
 
@@ -496,7 +493,7 @@ static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t
                        struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
     (void)data; (void)t; (void)time;
-    if (surface != w.surface) return;
+    if (surface != w.content.surf) return;
     w.button_serial = serial;
     pointer_window_touch_down(id, picture_coord(x, w.logical_w, w.pixel_w), picture_coord(y, w.logical_h, w.pixel_h));
     w.events++;
@@ -542,7 +539,7 @@ static void apply_size(void)
     int lh = w.pending_h > 0 ? w.pending_h : w.logical_h;
     if (lw <= 0) lw = base_clamp(w.bounds_w > 0 ? w.bounds_w : DEFAULT_W, 1, w.floating ? FLOAT_W : DEFAULT_W);
     if (lh <= 0) lh = base_clamp(w.bounds_h > 0 ? w.bounds_h : DEFAULT_H, 1, w.floating ? FLOAT_H : DEFAULT_H);
-    uint32_t scale120 = w.viewport && w.fractional_scale120 ? w.fractional_scale120 : (uint32_t)w.integer_scale * 120;
+    uint32_t scale120 = w.content.viewport && w.fractional_scale120 ? w.fractional_scale120 : (uint32_t)w.integer_scale * 120;
     if (scale120 < 60 || scale120 > 960) scale120 = 120;
     double s = scale120 / 120.0;
     int pw = base_clamp(wl_scale_pixels(lw, scale120), 1, MAX_SIDE);
@@ -679,7 +676,7 @@ static const struct wl_registry_listener registry_listener = { .global = registr
 
 static void buffer_available(void)
 {
-    if (w.held && !w.frame) w.frame_due = 1;
+    if (w.held && !w.content.frame_cb) w.frame_due = 1;
 }
 
 static void damage_union(struct buffer_damage *dst, struct buffer_damage add)
@@ -696,11 +693,11 @@ static void damage_union(struct buffer_damage *dst, struct buffer_damage add)
 
 int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int x1, int y1)
 {
-    if (!w.display || !w.surface || w.closed || !pixels || pw < 1 || ph < 1 || pw > MAX_SIDE || ph > MAX_SIDE)
+    if (!w.display || !w.content.surf || w.closed || !pixels || pw < 1 || ph < 1 || pw > MAX_SIDE || ph > MAX_SIDE)
         return -1;
-    static struct wl_shm_frame_pace pace = { .pending = &w.frame, .ready = buffer_available };
+    static struct wl_shm_frame_pace pace = { .pending = &w.content.frame_cb, .ready = buffer_available };
     const struct wl_shm_frame_spec spec = {
-        .shm = w.shm, .surface = w.surface, .viewport = w.viewport, .pool = w.buffers, .pool_count = 2,
+        .shm = w.shm, .surface = w.content.surf, .viewport = w.content.viewport, .pool = w.buffers, .pool_count = 2,
         .logical_w = w.logical_w, .logical_h = w.logical_h, .w = pw, .h = ph,
         .format = WL_SHM_FORMAT_XRGB8888, .flags = WL_SHM_FRAME_THROTTLE, .label = "locachy-window",
     };
@@ -739,8 +736,8 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
         memcpy(b->px + off, pixels + off, row_bytes * (size_t)step);
     }
     *dirty = (struct buffer_damage){0};
-    if (!w.viewport && w.buffer_scale_set != w.integer_scale) {
-        wl_surface_set_buffer_scale(w.surface, w.integer_scale);
+    if (!w.content.viewport && w.buffer_scale_set != w.integer_scale) {
+        wl_surface_set_buffer_scale(w.content.surf, w.integer_scale);
         w.buffer_scale_set = w.integer_scale;
     }
     wl_shm_frame_end(&frame, (int[]){ x0, y0, x1 - x0, y1 - y0 });
@@ -803,33 +800,32 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         say("window: the compositor lacks wl_compositor 4, wl_shm or shell");
         goto fail;
     }
-    w.surface = wl_compositor_create_surface(w.compositor);
-    if (w.surface && wl_surface_get_version(w.surface) >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION)
-        wl_surface_add_listener(w.surface, &surface_events, NULL);
-    if (w.viewporter) w.viewport = wp_viewporter_get_viewport(w.viewporter, w.surface);
-    if (w.fractional && w.viewport) {
-        w.scale_object = wp_fractional_scale_manager_v1_get_fractional_scale(w.fractional, w.surface);
-        wp_fractional_scale_v1_add_listener(w.scale_object, &fractional_listener, NULL);
-    }
+    w.content.surf = wl_scaled_surface_create(w.compositor, w.fractional, w.viewporter,
+                                              &w.content.fscale, &w.content.viewport, &fractional_listener, NULL);
+    if (!w.content.surf) goto fail;
+    if (wl_surface_get_version(w.content.surf) >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION)
+        wl_surface_add_listener(w.content.surf, &surface_events, NULL);
+    /* Integer scale still uses a viewport when fractional scale is absent. */
+    if (!w.content.viewport && w.viewporter) w.content.viewport = wp_viewporter_get_viewport(w.viewporter, w.content.surf);
     const char *title = getenv("LOCACHY_WINDOW_TITLE"), *app_id = getenv("LOCACHY_WINDOW_APP_ID");
     if (w.floating && w.layer_shell) {
         /* Centered always-on-top overlay on the focused output (anchor 0 = centered),
          * with exclusive keyboard focus so typing starts immediately without a click. */
-        w.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-            w.layer_shell, w.surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+        w.content.layer = zwlr_layer_shell_v1_get_layer_surface(
+            w.layer_shell, w.content.surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
             app_id && *app_id ? app_id : "locachy");
-        zwlr_layer_surface_v1_set_size(w.layer_surface, FLOAT_W, FLOAT_H);
-        zwlr_layer_surface_v1_set_anchor(w.layer_surface, 0);
-        zwlr_layer_surface_v1_set_exclusive_zone(w.layer_surface, 0);
+        zwlr_layer_surface_v1_set_size(w.content.layer, FLOAT_W, FLOAT_H);
+        zwlr_layer_surface_v1_set_anchor(w.content.layer, 0);
+        zwlr_layer_surface_v1_set_exclusive_zone(w.content.layer, 0);
         zwlr_layer_surface_v1_set_keyboard_interactivity(
-            w.layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
-        zwlr_layer_surface_v1_add_listener(w.layer_surface, &layer_surface_listener, NULL);
+            w.content.layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        zwlr_layer_surface_v1_add_listener(w.content.layer, &layer_surface_listener, NULL);
     } else {
         if (w.floating) {
             say("window: LOCACHY_WINDOW_FLOATING=1, but the compositor has no zwlr_layer_shell_v1: "
                 "an ordinary window with the compositor's frame instead of an overlay");
         }
-        w.xdg_surface = xdg_wm_base_get_xdg_surface(w.wm_base, w.surface);
+        w.xdg_surface = xdg_wm_base_get_xdg_surface(w.wm_base, w.content.surf);
         xdg_surface_add_listener(w.xdg_surface, &surface_listener, NULL);
         w.toplevel = xdg_surface_get_toplevel(w.xdg_surface);
         xdg_toplevel_add_listener(w.toplevel, &toplevel_listener, NULL);
@@ -845,8 +841,8 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         xdg_toplevel_set_app_id(w.toplevel, app_id && *app_id ? app_id : "locachy");
         xdg_toplevel_set_min_size(w.toplevel, 320, 200);
     }
-    if (w.seat) wl_data_init(w.display, w.seat, w.surface);
-    wl_surface_commit(w.surface); /* no buffer: asks for the first configure */
+    if (w.seat) wl_data_init(w.display, w.seat, w.content.surf);
+    wl_surface_commit(w.content.surf); /* no buffer: asks for the first configure */
     struct base_deadline dl = { .clock = CLOCK_MONOTONIC, .at_ms = base_monotonic_ms() + 10000 };
     while (!w.configured && !w.closed) {
         int left = base_deadline_left_ms(&dl);
@@ -926,19 +922,15 @@ void wl_backend_close(void)
 {
     if (w.display) wl_data_close();
     stop_repeat();
-    if (w.frame) wl_callback_destroy(w.frame);
     wl_shm_buf_free_pair(w.buffers);
     if (w.cursor.viewport) wp_viewport_destroy(w.cursor.viewport);
     if (w.cursor.surface) wl_surface_destroy(w.cursor.surface);
     if (w.cursor.theme) wl_cursor_theme_destroy(w.cursor.theme);
     wl_seat_devices_clear(&w.devices);
-    if (w.layer_surface) zwlr_layer_surface_v1_destroy(w.layer_surface);
     if (w.decoration) zxdg_toplevel_decoration_v1_destroy(w.decoration); /* before its toplevel */
     if (w.toplevel) xdg_toplevel_destroy(w.toplevel);
     if (w.xdg_surface) xdg_surface_destroy(w.xdg_surface);
-    if (w.scale_object) wp_fractional_scale_v1_destroy(w.scale_object);
-    if (w.viewport) wp_viewport_destroy(w.viewport);
-    if (w.surface) wl_surface_destroy(w.surface);
+    wl_layer_surface_close(&w.content);
     if (w.seat) {
         if (wl_seat_get_version(w.seat) >= WL_SEAT_RELEASE_SINCE_VERSION) wl_seat_release(w.seat);
         else wl_seat_destroy(w.seat);

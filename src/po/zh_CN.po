@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-16 23:27+0000\n"
+"POT-Creation-Date: 2026-12-17 02:48+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -554,6 +554,22 @@ msgstr "锁定"
 #: base/panel.c base/status.c
 msgid "IME"
 msgstr "输入法"
+
+#: base/periph.c
+#, c-format
+msgctxt "panel"
+msgid "Share %d"
+msgstr "共享 %d"
+
+#: base/periph.c
+msgctxt "panel"
+msgid "Share CAM"
+msgstr "共享相机"
+
+#: base/periph.c
+msgctxt "panel"
+msgid "Share HID"
+msgstr "共享手柄"
 
 #: base/screen.c progs/bar.c progs/home.c
 msgid "home"
@@ -4473,6 +4489,16 @@ msgstr "书签"
 #: progs/edit.c
 msgid "Edit keys"
 msgstr "编辑器快捷键"
+
+#: progs/extdisplay-sender.c
+msgid ""
+"Usage: locachy-extdisplay-send HOST[:PORT] (--peer PEER_ID | --code "
+"BASE32_CODE) [--output NAME] [--codec auto|h264|hevc] [--sw] [--gamepad "
+"HID_DEV_ID] [--peers-dir DIR] [--synthetic-frames N | --synthetic]"
+msgstr ""
+"用法：locachy-extdisplay-send 主机[:端口] (--peer 对端ID | --code BASE32配对码) "
+"[--output 输出名] [--codec auto|h264|hevc] [--sw] [--gamepad HID设备ID] "
+"[--peers-dir 目录] [--synthetic-frames 帧数 | --synthetic]"
 
 #: progs/extdisplay-setup.c
 msgid "Disconnected."
@@ -10365,6 +10391,24 @@ msgstr "尚未检查更新：按 c 检查更新。"
 msgid "The last check is shown; c checks again."
 msgstr "当前显示上次检查结果；按 c 重新检查更新。"
 
+#: progs/periphd.c
+msgid ""
+"Usage: locachy-periph status | list | sessions | remote-list PEER HOST:PORT "
+"| attach PEER HOST:PORT hid|camera DEVICE [WIDTH HEIGHT FPS] | detach SLOT | "
+"stop-all"
+msgstr ""
+"用法：locachy-periph status | list | sessions | remote-list PEER HOST:PORT | "
+"attach PEER HOST:PORT hid|camera DEVICE [WIDTH HEIGHT FPS] | detach SLOT | "
+"stop-all"
+
+#: progs/periphd.c
+msgid "Control request is too long"
+msgstr "控制请求过长"
+
+#: progs/periphd.c
+msgid "Peripheral daemon did not reply"
+msgstr "外设共享服务未响应"
+
 #: progs/poweroff.c
 #, c-format
 msgid "usage: %s [--force]\n"
@@ -14106,12 +14150,25 @@ msgid "Gamepad UI navigation on (yields to gaming sessions)."
 msgstr "手柄界面导航已开启（进入游戏会话时自动让出）。"
 
 #: progs/settings.c
-msgid "Auto"
-msgstr "自动"
+msgid "Local controller sharing off."
+msgstr "本机手柄共享已关闭。"
 
 #: progs/settings.c
 msgid "Off"
 msgstr "关闭"
+
+#: progs/settings.c
+msgid "Controllers"
+msgstr "游戏手柄"
+
+#: progs/settings.c
+msgid ""
+"Share local game controllers with paired peers (never keyboards or mice)."
+msgstr "向已配对设备共享本机游戏手柄（绝不共享键盘或鼠标）。"
+
+#: progs/settings.c
+msgid "Auto"
+msgstr "自动"
 
 #: progs/settings.c
 msgid "On"
@@ -15482,6 +15539,73 @@ msgid "Paired devices did not finish."
 msgstr "已配对设备管理未能完成。"
 
 #: progs/settings.c
+msgid "Service status"
+msgstr "服务状态"
+
+#: progs/settings.c
+msgid "Stop all sharing"
+msgstr "停止全部共享"
+
+#: progs/settings.c
+msgid "Active sessions"
+msgstr "活动会话"
+
+#: progs/settings.c
+msgid "Slot / Direction / Type / Device / Peer / Clock uncertainty (µs)"
+msgstr "槽位 / 方向 / 类型 / 设备 / 对端 / 时钟不确定度（µs）"
+
+#: progs/settings.c
+msgid "Local devices"
+msgstr "本机设备"
+
+#: progs/settings.c
+msgid "Type / ID / Device / Camera mode"
+msgstr "类型 / 编号 / 设备 / 摄像头模式"
+
+#: progs/settings.c
+#, c-format
+msgid "Command failed: %s"
+msgstr "命令执行失败：%s"
+
+#: progs/settings.c
+msgid "Command did not finish."
+msgstr "命令未正常结束。"
+
+#: progs/settings.c
+#, c-format
+msgid "Command exited with status %d."
+msgstr "命令以状态 %d 退出。"
+
+#: progs/settings.c
+msgid "No entries returned."
+msgstr "没有返回条目。"
+
+#: progs/settings.c
+msgid "Stop command completed."
+msgstr "停止命令已完成。"
+
+#: progs/settings.c
+msgid "Peripheral Sharing"
+msgstr "外设共享"
+
+#: progs/settings.c
+#, c-format
+msgid "Cannot open peripheral sharing output: %s"
+msgstr "无法打开外设共享输出：%s"
+
+#: progs/settings.c
+msgid "R: Refresh"
+msgstr "R: 刷新"
+
+#: progs/settings.c
+msgid "S: Stop all sharing"
+msgstr "S: 停止全部共享"
+
+#: progs/settings.c
+msgid "Peripheral sharing output"
+msgstr "外设共享输出"
+
+#: progs/settings.c
 msgid "sshd port (1-65535): "
 msgstr "sshd 端口（1-65535）："
 
@@ -16400,12 +16524,12 @@ msgid "Sound"
 msgstr "声音"
 
 #: progs/settings.c
-msgid "Debug Cable"
-msgstr "调试线缆"
-
-#: progs/settings.c
 msgid "Paired Devices"
 msgstr "已配对设备"
+
+#: progs/settings.c
+msgid "Debug Cable"
+msgstr "调试线缆"
 
 #: progs/settings.c
 msgid "NVIDIA GPU power"
@@ -16789,6 +16913,60 @@ msgstr "已配对设备"
 msgid ""
 "Enter: list paired devices in a terminal (pair or revoke with locachy-pair)."
 msgstr "Enter：在终端中列出已配对设备（可用 locachy-pair 配对或撤销）。"
+
+#: progs/settings.c
+msgid "Peripheral sharing service"
+msgstr "外设共享服务"
+
+#: progs/settings.c
+msgid "Peripheral sharing service off."
+msgstr "外设共享服务已关闭。"
+
+#: progs/settings.c
+msgid "Peripheral sharing service on."
+msgstr "外设共享服务已开启。"
+
+#: progs/settings.c
+msgid ""
+"Enter: enable cross-machine HID controller and camera exchange over paired "
+"TLS peers."
+msgstr "Enter：启用通过已配对 TLS 设备进行的跨机手柄与摄像头共享。"
+
+#: progs/settings.c
+msgid "Share local controllers"
+msgstr "共享本机手柄"
+
+#: progs/settings.c
+msgid ""
+"Left/Right: export local standard game controllers to peers granted the hid "
+"scope."
+msgstr "左/右：向获得 hid 授权的已配对设备共享本机标准游戏手柄。"
+
+#: progs/settings.c
+msgid "Share local cameras"
+msgstr "共享本机摄像头"
+
+#: progs/settings.c
+msgid ""
+"Enter: export ordinary cameras with UTC timestamps to peers granted the "
+"camera scope (excludes IR face cameras)."
+msgstr ""
+"Enter：向获得 camera 授权的已配对设备共享普通摄像头及 UTC 时间戳（排除红外人"
+"脸摄像头）。"
+
+#: progs/settings.c
+msgid "Active sessions & devices"
+msgstr "活动会话与设备"
+
+#: progs/settings.c
+msgid "Status, local devices, stop sharing...  [Enter]"
+msgstr "查看状态、本机设备、停止共享...  [Enter]"
+
+#: progs/settings.c
+msgid ""
+"Enter: inspect live sharing status, local devices, or stop all active "
+"peripheral sessions."
+msgstr "Enter：查看实时共享状态、本机可共享设备，或立即停止全部外设共享会话。"
 
 #: progs/settings.c
 msgid "Debug cable link"

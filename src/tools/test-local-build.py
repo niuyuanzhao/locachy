@@ -344,7 +344,7 @@ class LocalBuild(unittest.TestCase):
         trust operation, and no variable or option that skips the lookup."""
         text = SOURCE.read_text()
         start = text.index("\ncheck_keys() {")
-        helpers = text[start:text.index("\naur_patched()", start)]
+        helpers = text[start:text.index("\n# Capture output of an AUR helper call", start)]
         capture = text[text.index("\nrun_aur_capture() {"):]
         capture = capture[:capture.index("\n}\n") + 3]
         aur_module = (SOURCE.parent / "locachy_aur.py").read_text()
@@ -360,7 +360,9 @@ class LocalBuild(unittest.TestCase):
         self.assertIn("gpg --batch --list-keys", helpers)
         # The lookup's answer: exit 4 (a provider to choose) passes through,
         # any other failure stops the run; only an answer is checked.
-        self.assertIn('run_aur_capture keys "$failed" aur_keys "${lookup[@]}" "${providers_opt[@]}" "$@"', mode)
+        self.assertIn('run_aur_capture keys "$failed" keys "${lookup[@]}" "${providers_opt[@]}" "$@"', mode)
+        self.assertIn('keys) cmd=(aur_keys) ;;', capture)
+        self.assertIn('_out=$("${cmd[@]}" "$@") || _rc=$?', capture)
         self.assertIn('if [ "$_rc" -eq 4 ]; then', capture)
         self.assertIn('[ "$_rc" -eq 0 ] || die "$_msg"', capture)
 
@@ -490,7 +492,7 @@ class LocalBuild(unittest.TestCase):
         # Execute only the real installation tail, not mounts or a build.
         # The namespace/file paths are private fixtures in this script.
         text = SOURCE.read_text()
-        marker = '\nif [ "$local_recipe" = 1 ]; then\n    name=$2\n    if [ "$inst" = 1 ]; then'
+        marker = '\nif [ "$request" = local ]; then\n    name=$2\n    if [ "$inst" = 1 ]; then'
         # The script's own way to the network (its net, set at the top), then the tail.
         net = re.search(r"^net=\(\)\n[^\n]*\n", text, re.M).group(0)
         tail = net + marker + text.split(marker, 1)[1]
@@ -503,7 +505,7 @@ class LocalBuild(unittest.TestCase):
         artifact.write_text("package")
         install_script = self.root / "install-local"
         install_script.write_text('#!/bin/bash\nset -euo pipefail\n'
-                                  f'local_recipe=1; inst=1; artifact={artifact}; artifacts=({artifact}); '
+                                  f'request=local; inst=1; artifact={artifact}; artifacts=({artifact}); '
                                   f'outputs=(example); records={records}; out={self.handover}\n'
                                   'set -- --local example\n' + tail)
         self.command("bsdtar", 'printf "pkgname = example\\npkgver = 1-1\\ndepend = installed\\ndepend = repo-tool>=2\\n"')
@@ -659,7 +661,8 @@ class LocalBuild(unittest.TestCase):
 class KeyringPath(unittest.TestCase):
     def test_installer_key_root_uses_the_already_open_home(self):
         text = SOURCE.read_text()
-        function = text[text.index("\nkeyring_open() {"):].split("\n}\n", 1)[0] + "\n}\n"
+        functions = ''.join(text[text.index(f"\n{name}() {{"):].split("\n}\n", 1)[0] + "\n}\n"
+                            for name in ("keyring_open", "keyring_close"))
         with tempfile.TemporaryDirectory(prefix="keyring-path-", dir=SCRATCH) as temp:
             home = Path(temp) / "home"
             home.mkdir()
@@ -677,7 +680,7 @@ as_builder() {
         fi
     fi
 }
-''' + function + "keyring_open\n"
+''' + functions + "keyring_open\n"
             for key_uid in ("123", ""):
                 with self.subTest(key_uid=key_uid):
                     result = subprocess.run(["bash", "-c", script, "keyring-path", str(home), key_uid],
@@ -1464,7 +1467,8 @@ class AurProvidesResolution(unittest.TestCase):
             "    return json.dumps({'version': 5, 'type': 'multiinfo', 'results': [catalog[n] for n in names if n in catalog]})\n"
             f"sys.argv = [{aur_py!r}, 'keys', '--providers', {str(conf)!r}, 'demo']\n"
             "with m.patch.object(locachy_network, 'https_argv', side_effect=lambda url, **kw: [url]), \\\n"
-            "     m.patch.object(subprocess, 'run', side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=fake_fetch(cmd[0]), stderr='') if cmd[0].startswith('https://') else subprocess.CompletedProcess(cmd, 1, stdout='', stderr='')):\n"
+            "     m.patch.object(locachy_network.locachy_sys, 'capture_command', side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=fake_fetch(cmd[0]).encode(), stderr=b'')), \\\n"
+            "     m.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, stdout='', stderr='')):\n"
             f"    runpy.run_path({aur_py!r}, run_name='__main__')\n"
         )
         locachy_aur.set_provider("rt", "rt-stale", conf)

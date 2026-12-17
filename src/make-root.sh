@@ -237,16 +237,6 @@ repos=$here/link/locachy-repos
 cachy=$(python3 -I "$repos" cachyos-levels --level "$level" --cpu "$cpu") || die "locachy-repos failed"
 alhp=
 [ "$level" = x86-64 ] || alhp=1
-# The sections chosen (rc.conf's repo_core, repo_extra, repo_multilib).
-repo_choice() {
-    local s
-    for s in core extra multilib; do
-        case ",${WITH_REPOS:-core,extra,multilib}," in
-        *",$s,"*) ;;
-        *) printf 'repo_%s="0"\n' "$s" ;;
-        esac
-    done
-}
 # Only enough to run the normal package tools. The complete leaf manifest
 # is reconciled by locachy-pkg inside the new root, never classified here.
 packages=(base base-devel git python curl pacman-contrib cachyos-keyring cachyos-mirrorlist)
@@ -256,7 +246,6 @@ grep -q '^Server' /etc/pacman.d/mirrorlist || die "/etc/pacman.d/mirrorlist has 
 
 if [ -n "$resume" ]; then
     echo "== $level: build on mounted target $root, where the installation stopped (work: $work)"
-    # Refresh the signed databases (-Syy): the system's own pacman may have replaced them.
 elif [ -n "$target" ]; then
     echo "== $level: build mounted target $root (work: $work)"
 else
@@ -267,10 +256,6 @@ else
 fi
 mkdir -p "$root" "$cache" "$out/esp" "$work/mirrors"
 
-# This build's mirror lists: this machine's (the installer ranks the live
-# system's first), else locachy-repos discovery (with locachy_install_keys.py's
-# single last-resort fallback for CachyOS), its levels' lists made from it as
-# cachyos-rate-mirrors makes them. Only CachyOS's pacman knows $arch_v3 and $arch_v4.
 cp /etc/pacman.d/mirrorlist "$work/mirrors/mirrorlist"
 if grep -qs '^Server' /etc/pacman.d/cachyos-mirrorlist; then
     cp /etc/pacman.d/cachyos-mirrorlist "$work/mirrors/"
@@ -285,18 +270,14 @@ PY
 fi
 for lv in $cachy; do
     m=/etc/pacman.d/cachyos-$lv-mirrorlist
-    if grep -qs '^Server' "$m"; then
-        grep '^Server' "$m" | sed "s/\\\$arch_$lv/x86_64_$lv/"
-    else
-        sed -n 's|/\$arch/|/x86_64_'"$lv"'/|p' "$work/mirrors/cachyos-mirrorlist"
-    fi >"$work/mirrors/cachyos-$lv-mirrorlist"
+    if grep -qs '^Server' "$m"; then grep '^Server' "$m" | sed "s/\\\$arch_$lv/x86_64_$lv/"
+    else sed -n 's|/\$arch/|/x86_64_'"$lv"'/|p' "$work/mirrors/cachyos-mirrorlist"; fi >"$work/mirrors/cachyos-$lv-mirrorlist"
 done
-if grep -qs '^Server' /etc/pacman.d/alhp-mirrorlist; then
-    grep '^Server' /etc/pacman.d/alhp-mirrorlist >"$work/mirrors/alhp-mirrorlist"
-else
-    python3 -I "$repos" alhp-mirrors >"$work/mirrors/alhp-mirrorlist"
-fi
-repo_choice >"$work/repos.rc"
+if grep -qs '^Server' /etc/pacman.d/alhp-mirrorlist; then grep '^Server' /etc/pacman.d/alhp-mirrorlist >"$work/mirrors/alhp-mirrorlist"
+else python3 -I "$repos" alhp-mirrors >"$work/mirrors/alhp-mirrorlist"; fi
+for s in core extra multilib; do
+    case ",${WITH_REPOS:-core,extra,multilib}," in *",$s,"*) ;; *) printf 'repo_%s="0"\n' "$s" ;; esac
+done >"$work/repos.rc"
 python3 -I "$repos" config --level "$level" --cpu "$cpu" --mirrors "$work/mirrors" --rc "$work/repos.rc" \
     >"$work/pacman.conf" || die "locachy-repos failed"
 
@@ -356,8 +337,7 @@ track_mount "$root" --bind "$root"
 mkdir -p "$root"/{dev,dev/shm,proc,sys,run,tmp,etc/pacman.d/hooks,var/lib/pacman,var/log,var/cache/pacman/pkg}
 if [ -n "$target" ]; then
     mkdir -p "$root/efi"
-    mount -t tmpfs -o mode=0755,nosuid,nodev,noexec installer-esp "$root/efi"
-    owned_mounts+=("$root/efi")
+    track_mount "$root/efi" -t tmpfs -o mode=0755,nosuid,nodev,noexec installer-esp
 fi
 track_mount "$root/var/cache/pacman/pkg" --bind "$cache"
 track_mount "$root/proc" -t proc proc -o nosuid,noexec,nodev

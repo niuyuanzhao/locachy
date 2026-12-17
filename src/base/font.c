@@ -42,56 +42,7 @@ struct content_font {
 
 #define IDEOGRAPH 0x4E00 /* the first CJK unified ideograph, whose fallback the line fits */
 
-static FT_Face open_face(FT_Library library, const char *path)
-{
-    FT_Face face = NULL;
-    if (FT_New_Face(library, path, 0, &face)) return NULL;
-    if (!FT_IS_FIXED_WIDTH(face) || FT_Select_Charmap(face, FT_ENCODING_UNICODE)) {
-        FT_Done_Face(face);
-        return NULL;
-    }
-    return face;
-}
-
 static int pixels_up(FT_Pos value) { return (int)((value + 63) / 64); }
-
-/* A cell: a fixed-width face's advance; else (a monospace family whose own
- * flag says otherwise, as Noto Sans Mono's does) its widest printable ASCII
- * character. */
-static int cell_width(FT_Face face)
-{
-    if (FT_IS_FIXED_WIDTH(face)) return pixels_up(face->size->metrics.max_advance);
-    int width = 0;
-    for (FT_ULong c = 0x21; c < 0x7F; c++) {
-        FT_Fixed advance;
-        FT_UInt glyph = FT_Get_Char_Index(face, c);
-        if (glyph && !FT_Get_Advance(face, glyph, FT_LOAD_DEFAULT, &advance)) {
-            int w = (int)((advance + 0xFFFF) >> 16);
-            if (w > width) width = w;
-        }
-    }
-    return width;
-}
-
-static void measure(struct content_font *font)
-{
-    int ascent = 0, descent = 0, height = 0, width = 0;
-    for (int i = 0; i < 6; i++) {
-        FT_Face face = i < 4 ? font->faces[i] : font->cjk[i - 4];
-        if (!face) continue;
-        FT_Size_Metrics *m = &face->size->metrics;
-        int a = pixels_up(m->ascender), d = pixels_up(-m->descender);
-        int h = pixels_up(m->height), w = i < 4 ? cell_width(face) : 0;
-        if (a > ascent) ascent = a;
-        if (d > descent) descent = d;
-        if (h > height) height = h;
-        if (w > width) width = w;
-    }
-    if (height < ascent + descent) height = ascent + descent;
-    font->cell_w = width > 0 ? width : 1;
-    font->cell_h = height > 0 ? height : 1;
-    font->baseline = ascent + (font->cell_h - ascent - descent) / 2;
-}
 
 int content_font_set_size_px(struct content_font *font, int size_px)
 {
@@ -114,7 +65,32 @@ int content_font_set_size_px(struct content_font *font, int size_px)
         FT_UInt glyph;
         font->cjk[i] = font_set_face(font->sets[i], IDEOGRAPH, size_px, &glyph);
     }
-    measure(font);
+    int ascent = 0, descent = 0, height = 0, width = 0;
+    for (int i = 0; i < 6; i++) {
+        FT_Face face = i < 4 ? font->faces[i] : font->cjk[i - 4];
+        if (!face) continue;
+        FT_Size_Metrics *m = &face->size->metrics;
+        int a = pixels_up(m->ascender), d = pixels_up(-m->descender), h = pixels_up(m->height), w = 0;
+        if (i < 4) {
+            if (FT_IS_FIXED_WIDTH(face)) w = pixels_up(m->max_advance);
+            else for (FT_ULong c = 0x21; c < 0x7F; c++) {
+                FT_Fixed adv;
+                FT_UInt g = FT_Get_Char_Index(face, c);
+                if (g && !FT_Get_Advance(face, g, FT_LOAD_DEFAULT, &adv)) {
+                    int cw = (int)((adv + 0xFFFF) >> 16);
+                    if (cw > w) w = cw;
+                }
+            }
+        }
+        if (a > ascent) ascent = a;
+        if (d > descent) descent = d;
+        if (h > height) height = h;
+        if (w > width) width = w;
+    }
+    if (height < ascent + descent) height = ascent + descent;
+    font->cell_w = width > 0 ? width : 1;
+    font->cell_h = height > 0 ? height : 1;
+    font->baseline = ascent + (font->cell_h - ascent - descent) / 2;
     return 0;
 }
 
@@ -127,7 +103,11 @@ struct content_font *content_font_new(const char *path, int size_px)
         return NULL;
     }
     if (path && *path) {
-        font->own = font->faces[0] = open_face(font->library, path);
+        FT_Face face = NULL;
+        if (!FT_New_Face(font->library, path, 0, &face)) {
+            if (FT_IS_FIXED_WIDTH(face) && !FT_Select_Charmap(face, FT_ENCODING_UNICODE)) font->own = font->faces[0] = face;
+            else FT_Done_Face(face);
+        }
         if (font->own) {
             font->sets[0] = font_set_new(font->library, font->own->family_name ?
                                          font->own->family_name : "monospace", 0, 0);

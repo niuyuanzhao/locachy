@@ -113,14 +113,14 @@ static int client(const char *dir, int argc, char **argv, const char *answer, ch
 static int open_client_wrap(int argc, char **argv) { return app_client(0, argc, argv); }
 static int stop_client_wrap(int argc, char **argv) { return app_client(1, argc, argv); }
 
-static void wait_command(const char *packet, size_t len, int taking)
+static void wait_command(const char *packet, size_t len)
 {
     char msg[64];
     assert(len < sizeof msg);
     memcpy(msg, packet, len);
     msg[len] = '\0';
     forwarded[0] = '\0';
-    seat_control_message(fake_ctl, msg, (int)len, NULL, 0, taking);
+    seat_control_message(fake_ctl, msg, (int)len, NULL, 0);
 }
 
 static void expect_packet(int fd, const char *packet, size_t len)
@@ -148,10 +148,10 @@ static void desktop_bridge(void)
     int bp[2];
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, bp) == 0);
     bar_keys = bp[0];
-    active_seat = 1;
-    wait_command(visible, sizeof visible - 1, 0);
+    seat_phase = SEAT_ACTIVE;
+    wait_command(visible, sizeof visible - 1);
     expect_packet(bp[1], visible, sizeof visible - 1);
-    wait_command(overflow, sizeof overflow - 1, 0);
+    wait_command(overflow, sizeof overflow - 1);
     expect_packet(bp[1], NULL, 0);
     desktop_report(bp[1], query, sizeof query - 1, "");
     expect_packet(bp[1], visible, sizeof visible - 1);
@@ -159,23 +159,26 @@ static void desktop_bridge(void)
     desktop_report(bp[1], extra, sizeof extra - 1, "");
     desktop_report(bp[1], close_max, sizeof close_max - 1, "desktop-close|18446744073709551615");
 
-    seat_release(fake_ctl);
+    seat_set_phase(fake_ctl, SEAT_RELEASED);
     expect_packet(bp[1], hide, sizeof hide - 1);
     desktop_report(bp[1], query, sizeof query - 1, "");
     desktop_report(bp[1], close_max, sizeof close_max - 1, "");
     expect_packet(bp[1], NULL, 0);
-    seat_activate(fake_ctl);
+    seat_set_phase(fake_ctl, SEAT_ACTIVE);
     expect_packet(bp[1], NULL, 0);
     desktop_report(bp[1], close_max, sizeof close_max - 1, "");
-    seat_release(fake_ctl);
-    wait_command(fresh, sizeof fresh - 1, 1); /* fresh wait queued before DRM master's reply */
+    seat_set_phase(fake_ctl, SEAT_RELEASED);
+    wait_command(fresh, sizeof fresh - 1); /* stale while released */
+    assert(desktop_wait_generation == 0);
+    seat_set_phase(fake_ctl, SEAT_TAKING);
+    wait_command(fresh, sizeof fresh - 1); /* fresh wait queued before DRM master's reply */
     expect_packet(bp[1], NULL, 0);
     desktop_report(bp[1], query, sizeof query - 1, "");
     desktop_report(bp[1], stale, sizeof stale - 1, "");
     expect_packet(bp[1], NULL, 0);
-    seat_activate(fake_ctl);
+    seat_set_phase(fake_ctl, SEAT_ACTIVE);
     expect_packet(bp[1], fresh, sizeof fresh - 1);
-    wait_command(hide, sizeof hide - 1, 0);
+    wait_command(hide, sizeof hide - 1);
     expect_packet(bp[1], hide, sizeof hide - 1);
     desktop_report(bp[1], stale, sizeof stale - 1, "");
     puts("PASS private desktop wait validates uint64, replays after exec, and gates close across handover");
@@ -183,14 +186,14 @@ static void desktop_bridge(void)
     close(bp[1]); /* before capture: report loss now, and on every later nonzero wait */
     bar_reports(fake_ctl);
     assert(bar_keys == -1 && strcmp(forwarded, "desktop-wait-lost") == 0);
-    wait_command(fresh, sizeof fresh - 1, 0);
+    wait_command(fresh, sizeof fresh - 1);
     assert(desktop_wait_generation == 0 && strcmp(forwarded, "desktop-wait-lost") == 0);
-    wait_command(hide, sizeof hide - 1, 0);
+    wait_command(hide, sizeof hide - 1);
     assert(forwarded[0] == '\0');
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, bp) == 0);
     bar_keys = bp[0];
     close(bp[1]); /* peer closed before polling: publishing must still detect failure */
-    wait_command(fresh, sizeof fresh - 1, 0);
+    wait_command(fresh, sizeof fresh - 1);
     assert(bar_keys == -1 && desktop_wait_generation == 0 && strcmp(forwarded, "desktop-wait-lost") == 0);
     puts("PASS private desktop wait reports closed or unavailable bar without restarting it");
 }
@@ -205,7 +208,7 @@ static void apps_command(const char *packet, size_t len, int fd)
     memcpy(msg, packet, len);
     msg[len] = '\0';
     forwarded[0] = '\0';
-    seat_control_message(fake_ctl, msg, (int)len, fds, fd >= 0, 0);
+    seat_control_message(fake_ctl, msg, (int)len, fds, fd >= 0);
 }
 
 static void apps_bridge(void)
@@ -220,15 +223,15 @@ static void apps_bridge(void)
     assert(bar_apps_len == (int)sizeof rows - 1 && forwarded[0] == '\0');
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, bp) == 0);
     bar_keys = bp[0];
-    active_seat = 1;
+    seat_phase = SEAT_ACTIVE;
     desktop_report(bp[1], query, sizeof query - 1, "");
     expect_packet(bp[1], rows, sizeof rows - 1);
     apps_command(stopping, sizeof stopping - 1, -1);
     expect_packet(bp[1], stopping, sizeof stopping - 1);
-    seat_release(fake_ctl);
+    seat_set_phase(fake_ctl, SEAT_RELEASED);
     desktop_report(bp[1], query, sizeof query - 1, "");
     expect_packet(bp[1], stopping, sizeof stopping - 1); /* not the seat's: replayed while released */
-    seat_activate(fake_ctl);
+    seat_set_phase(fake_ctl, SEAT_ACTIVE);
     expect_packet(bp[1], NULL, 0);
     apps_command(empty, sizeof empty, -1); /* no containers: "apps" and its NUL */
     expect_packet(bp[1], empty, sizeof empty);
@@ -312,14 +315,14 @@ int main(void)
     forward(pair, "window\0settings\0network\0x", 25, "");
     puts("PASS the seat passes on only valid window requests to process 1");
 
-    active_seat = 1;
+    seat_phase = SEAT_ACTIVE;
     idle_blanked = 0;
     forward(pair, "idle-lock", sizeof("idle-lock") - 1, "idle-lock");
     forward(pair, "idle-blanked", sizeof("idle-blanked") - 1, "idle-blanked");
     assert(idle_blanked);
-    active_seat = 0;
+    seat_phase = SEAT_RELEASED;
     forward(pair, "idle-lock", sizeof("idle-lock") - 1, "");
-    active_seat = 1;
+    seat_phase = SEAT_ACTIVE;
     forward(pair, "idle-power-lost", sizeof("idle-power-lost") - 1, "idle-power-lost");
     assert(!idle_blanked);
     forward(pair, "idle-unblanked", sizeof("idle-unblanked") - 1, "");
@@ -329,11 +332,11 @@ int main(void)
         char got[32] = "";
         assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, bp) == 0);
         assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, rp) == 0);
-        bar_keys = bp[0]; window_requests = rp[0]; is_labwc = 1; active_seat = 1;
+        bar_keys = bp[0]; window_requests = rp[0]; is_labwc = 1; seat_phase = SEAT_ACTIVE;
         assert(send(bp[1], "activity", 8, 0) == 8);
         bar_reports(-1);
         assert(recv(rp[1], got, sizeof got - 1, MSG_DONTWAIT) == 12 && strcmp(got, "bar-activity") == 0);
-        active_seat = 0;
+        seat_phase = SEAT_RELEASED;
         assert(send(bp[1], "activity", 8, 0) == 8);
         bar_reports(-1);
         assert(recv(rp[1], got, sizeof got - 1, MSG_DONTWAIT) < 0);

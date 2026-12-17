@@ -337,59 +337,39 @@ int duress_luks_paths(char paths[][160], int max)
     return path_n;
 }
 
-/* Where the encrypted data starts: segment 0's "offset" in the header's
- * JSON (at 4096), at least 16 MiB (LUKS2's default) and at most 1 GiB. All
- * key slots lie before it; everything up to it is overwritten. */
-static uint64_t data_offset(int fd)
-{
-    static char json[12288];
-    uint64_t offset = 16u * 1024u * 1024u;
-    ssize_t n = pread(fd, json, sizeof json - 1, 4096);
-    if (n > 0) {
-        json[n] = '\0';
-        const char *seg = strstr(json, "\"segments\"");
-        const char *at = seg ? strstr(seg, "\"offset\":\"") : NULL;
-        if (at) {
-            unsigned long long v = strtoull(at + 10, NULL, 10);
-            if (v > offset && v <= 1024ull * 1024u * 1024u) offset = v;
-        }
-    }
-    return offset;
-}
-
 static void destroy_header(const char *dev)
 {
     int fd = open(dev, O_RDWR | O_CLOEXEC);
     if (fd < 0) return;
-    uint64_t size = 0, end = data_offset(fd);
-    struct stat st;
-    if (ioctl(fd, BLKGETSIZE64, &size) < 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-        size = (uint64_t)st.st_size;
+    static char json[12288];
+    uint64_t size = 0, end = 16u * 1024u * 1024u;
+    ssize_t n = pread(fd, json, sizeof json - 1, 4096);
+    if (n > 0) {
+        json[n] = '\0';
+        const char *seg = strstr(json, "\"segments\""), *at = seg ? strstr(seg, "\"offset\":\"") : NULL;
+        if (at) {
+            unsigned long long v = strtoull(at + 10, NULL, 10);
+            if (v > end && v <= 1024ull * 1024u * 1024u) end = v;
+        }
     }
+    struct stat st;
+    if (ioctl(fd, BLKGETSIZE64, &size) < 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) size = (uint64_t)st.st_size;
     if (size && end > size) end = size;
     uint64_t range[2] = { 0, end };
-    if (ioctl(fd, BLKDISCARD, range) < 0) {
-        /* not every device discards; the overwrite below is what counts */
-    }
+    (void)ioctl(fd, BLKDISCARD, range);
     static uint8_t buf[65536];
     for (int pass = 0; pass < 2; pass++) {
         for (uint64_t off = 0; off < end; off += sizeof buf) {
             size_t chunk = (size_t)(end - off < sizeof buf ? end - off : sizeof buf);
             if (pass == 0) {
                 if (fill_random(buf, chunk) < 0) memset(buf, 0xA5, chunk);
-            } else {
-                memset(buf, 0, chunk);
-            }
+            } else memset(buf, 0, chunk);
             if (pwrite(fd, buf, chunk, (off_t)off) < 0) break;
         }
-        if (fdatasync(fd) < 0) {
-            /* a device without a cache to flush */
-        }
+        (void)fdatasync(fd);
     }
     explicit_bzero(buf, sizeof buf);
-    if (ioctl(fd, BLKFLSBUF, 0) < 0) {
-        /* a regular file in tests */
-    }
+    (void)ioctl(fd, BLKFLSBUF, 0);
     close(fd);
 }
 

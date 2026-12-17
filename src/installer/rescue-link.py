@@ -6,7 +6,6 @@ no action prints them. The service owns sshd's cgroup and private shadow mount.
 Only this service's network interface and files are cleaned up, never targets.
 """
 import contextlib
-import fcntl
 import ipaddress
 import json
 import os
@@ -58,11 +57,9 @@ def ip(*args, ns=False, check=True):
     return command(["ip", *(["-n", NETNS] if ns else []), *args], check=check)
 
 
-def secure_directory(path, *, uid=0, exact=False, error=None):
-    try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
+def secure_directory(path, *, uid=0, exact=False, error=None, create=True):
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
@@ -77,35 +74,35 @@ def secure_directory(path, *, uid=0, exact=False, error=None):
 
 @contextlib.contextmanager
 def locked(name):
-    for path in (ROOT.parent, ROOT):
-        fd = secure_directory(path)
-        if isinstance(fd, int):
-            os.close(fd)
-    fd = os.open(ROOT / name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    os.close(secure_directory(ROOT.parent))
+    dir_fd = secure_directory(ROOT)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        with lsys.flock_at(dir_fd, name, lsys.LockSpec(owners=frozenset({0}), forbidden_mode=0o7177)):
+            yield
     finally:
-        os.close(fd)
+        os.close(dir_fd)
 
 
 def save(state):
-    dir_fd = os.open(STATE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    dir_fd = secure_directory(STATE.parent, create=False)
     try:
-        info = os.fstat(dir_fd)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise LinkError("Unsafe rescue runtime directory")
-        locachy_config.write_json_atomic(
-            STATE.name, state, mode=0o600, locked=False,
-            indent=None, sort_keys=False, dir_fd=dir_fd)
+        locachy_config.write_json_record(STATE.name, state, locked=False, err_cls=LinkError,
+                                         indent=None, sort_keys=False, dir_fd=dir_fd)
     finally:
         os.close(dir_fd)
 
 
 def load():
+    try:
+        dir_fd = secure_directory(STATE.parent, create=False)
+    except FileNotFoundError:
+        return None
     missing = object()
-    state = locachy_config.read_json_record(STATE, default=missing, err_cls=LinkError,
-                                           policy=locachy_config.RecordPolicy(1 << 20, frozenset({0}), 0o077))
+    try:
+        state = locachy_config.read_json_record(STATE.name, dir_fd=dir_fd, default=missing, err_cls=LinkError,
+                                               policy=locachy_config.RecordPolicy(1 << 20, frozenset({0}), 0o077))
+    finally:
+        os.close(dir_fd)
     if state is missing:
         return None
     if not isinstance(state, dict):
@@ -149,9 +146,7 @@ def private_auth(password):
     # password file nor the global account lock.
     auth = ROOT / "auth"
     for path in (auth, auth / "etc"):
-        fd = secure_directory(path)
-        if isinstance(fd, int):
-            os.close(fd)
+        os.close(secure_directory(path))
     rows = Path("/etc/shadow").read_bytes().splitlines()
     if sum(row.startswith(b"root:") for row in rows) != 1:
         raise LinkError("The live root account is not uniquely defined")

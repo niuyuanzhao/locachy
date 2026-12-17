@@ -16,7 +16,8 @@
 #      300x200, owned by uid 1000
 #   4c. A drag that ends inside the toolbar still follows the pointer: the
 #      toolbar is hidden while the drag lasts, as in Spectacle
-#   5. Escape clears selection first, second Escape cancels without writing a
+#   4d. Moving a captured window keeps its pixels; resizing exports a screen crop
+#   5. Escape clears the tool, then selection, then cancels without writing a
 #      file
 # Tested with both pixman and gles2 (XBGR8888) renderers.
 set -u
@@ -372,23 +373,32 @@ run_suite() {
         "[ \"${inside1%% *}\" -gt 0 ] && [ \"${inside1##* }\" = 0 ] && [ \"${inside2##* }\" = 0 ]"
     # Click the top border of the HUD, where there is no button. The same
     # 300x200 selection below must still be exported.
-    read -r hud_x hud_y <<<"$(python3 - "$out/hud-$SHOT_RENDERER-HEADLESS-1.ppm" <<"EOF"
+    read -r hud_x hud_y region_x region_y <<<"$(python3 - "$out/hud-$SHOT_RENDERER-HEADLESS-1.ppm" <<"EOF"
 import sys
 p = open(sys.argv[1], "rb").read().split(b"\n", 3)
 w, h = map(int, p[1].split())
+accent = bytes.fromhex("3daee9") * 50
 for y in range(304, h):  # below the selection frame (rows 299-302)
     row = p[3][y * w * 3:(y + 1) * w * 3]
-    b = bytes.fromhex("3daee9") * 50
-    x = row.find(b)
+    x = row.find(accent)
     if x >= 0 and x % 3 == 0:
-        print(x // 3 + 25, y + 2)
+        print(x // 3 + 25, y + 2, end=" ")
+        # The active Region button is the first wide accent fill inside the HUD.
+        for by in range(y + 6, min(y + 80, h)):
+            bx = p[3][by * w * 3:(by + 1) * w * 3].find(accent)
+            if bx >= 0 and bx % 3 == 0:
+                print(bx // 3 + 12, by + 3)
+                break
         break
 EOF
 )"
-    check "HUD padding has a test point" "[ -n \"$hud_x\" ] && [ -n \"$hud_y\" ]"
+    check "HUD padding and Region button have test points" \
+        "[ -n \"$hud_x\" ] && [ -n \"$hud_y\" ] && [ -n \"$region_x\" ] && [ -n \"$region_y\" ]"
     if [ -n "$hud_x" ] && [ -n "$hud_y" ]; then click "$hud_x" "$hud_y" $L; fi
-    # Press 1 to select Arrow annotation tool, drag inside region from (150, 150) to (300, 250)
+    # Clicking Region clears the tool, but pressing R after re-enabling it does not.
     keys 1
+    if [ -n "$region_x" ] && [ -n "$region_y" ]; then click "$region_x" "$region_y" $L; fi
+    keys 1 r
     sleep 0.2
     drag 150 150 300 250 $L
     sleep 0.3
@@ -500,20 +510,48 @@ EOF
         pkill -x locachy-shot
     fi
 
-    echo "-- 5. Escape clears selection, second Escape cancels without writing file"
+    echo "-- 4d. Moving a window capture keeps its pixels; resizing switches to a screen crop"
+    for op in move resize; do
+        rm -f "$out/shot-$op.png"
+        /usr/local/bin/locachy-shot -r -o "$out/shot-$op.png" >>$out/shot-ui.log 2>&1 &
+        for i in $(seq 30); do up && break; sleep 0.1; done
+        sleep 0.6
+        click 640 360 $L move # select the 1280x720 output before centering the 160x100 window
+        keys a
+        sleep 0.3
+        drag 640 360 740 440 $L
+        sleep 0.3
+        if [ "$op" = resize ]; then
+            drag 820 440 860 440 $L # move the right handle 40 pixels
+            sleep 0.3
+        fi
+        keys Ctrl+s
+        for i in $(seq 30); do ! up && break; sleep 0.1; done
+        check "$op exports the window or crop without leaving the overlay up" "! up && [ -s $out/shot-$op.png ]"
+        if up; then pkill -x locachy-shot; fi
+    done
+    info=$($out/png-info $out/shot-move.png 4488cc 2>/dev/null || echo "none 0")
+    check "moving preserves the exact window image ($info)" "[ \"$info\" = \"160x100 16000\" ]"
+    info=$($out/png-info $out/shot-resize.png 4488cc 2>/dev/null || echo "none 0")
+    check "resizing exports a 200x100 desktop crop ($info)" "[ \"${info%% *}\" = 200x100 ]"
+
+    echo "-- 5. Escape clears tool, then selection, then leaves without writing a file"
     rm -rf "$user_home/Pictures/Screenshots"
     /usr/local/bin/locachy-shot -r >>$out/shot-ui.log 2>&1 &
     for i in $(seq 30); do up && break; sleep 0.1; done
     sleep 0.6
     drag 120 120 320 260 $L
     sleep 0.3
+    keys 1 Escape
+    sleep 0.4
+    check "first Escape clears the tool and keeps overlay up" "up"
     keys Escape
     sleep 0.4
-    check "first Escape clears selection and keeps overlay up" "up"
+    check "second Escape clears the selection and keeps overlay up" "up"
     keys Escape
     for i in $(seq 30); do ! up && break; sleep 0.1; done
     leftover=$(ls "$user_home"/Pictures/Screenshots/Screenshot_*.png 2>/dev/null | wc -l)
-    check "second Escape exits without saving a file (files: $leftover)" "! up && [ \"$leftover\" = 0 ]"
+    check "third Escape exits without saving a file (files: $leftover)" "! up && [ \"$leftover\" = 0 ]"
 
     echo "-- 6. Turned output (transform 90): full, current, active window and region are upright"
     pkill -f "$out/test-window" 2>/dev/null || true

@@ -112,15 +112,12 @@ struct link_list {
 static int link_each(struct nlmsghdr *h, void *context)
 {
     struct link_list *list = context;
-    if (h->nlmsg_type != RTM_NEWLINK || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return 0;
-    if (list->count >= list->max) return 0;
+    if (h->nlmsg_type != RTM_NEWLINK || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)) ||
+        list->count >= list->max) return 0;
     struct link_info *info = &list->links[list->count++];
     struct ifinfomsg *ifi = NLMSG_DATA(h);
     int length = (int)h->nlmsg_len - (int)NLMSG_LENGTH(sizeof *ifi);
-    memset(info, 0, sizeof *info);
-    info->ifindex = ifi->ifi_index;
-    info->flags = ifi->ifi_flags;
-    info->type = ifi->ifi_type;
+    *info = (struct link_info){ .ifindex = ifi->ifi_index, .flags = ifi->ifi_flags, .type = ifi->ifi_type };
     for (struct rtattr *a = IFLA_RTA(ifi); length > 0 && RTA_OK(a, length); a = RTA_NEXT(a, length)) {
         size_t size = RTA_PAYLOAD(a);
         if (a->rta_type == IFLA_IFNAME && size > 0 && size <= IFNAMSIZ) {
@@ -137,12 +134,9 @@ static int link_each(struct nlmsghdr *h, void *context)
 
 static void link_req_init(struct request *r, unsigned short type, unsigned short flags, int ifindex)
 {
-    memset(r, 0, sizeof *r);
-    r->header.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
-    r->header.nlmsg_type = type;
-    r->header.nlmsg_flags = flags;
-    r->link.ifi_family = AF_UNSPEC;
-    r->link.ifi_index = ifindex;
+    *r = (struct request){ .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
+                                       .nlmsg_type = type, .nlmsg_flags = flags },
+                           .link = { .ifi_family = AF_UNSPEC, .ifi_index = ifindex } };
 }
 
 /* ifindex 0 dumps the namespace, otherwise request one link. */
@@ -179,45 +173,35 @@ int nl_link_set(int nl, int ifindex, int up)
     return nl_exchange(nl, &r, 0, NULL, NULL) == 0 ? 0 : -1;
 }
 
-struct address_scan {
-    int ifindex, found, other;
-    struct in6_addr address;
-};
+struct address_scan { int ifindex, found, other; struct in6_addr address; };
 
 static int address_each(struct nlmsghdr *h, void *context)
 {
     struct address_scan *scan = context;
     struct ifaddrmsg *ifa = NLMSG_DATA(h);
     int length = (int)h->nlmsg_len - (int)NLMSG_LENGTH(sizeof *ifa);
-    unsigned flags;
     const struct in6_addr *local = NULL;
-    if (h->nlmsg_type != RTM_NEWADDR || length < 0) return 0;
-    if (ifa->ifa_scope == RT_SCOPE_HOST) return 0; /* loopback's own */
-    flags = ifa->ifa_flags;
+    if (h->nlmsg_type != RTM_NEWADDR || length < 0 || ifa->ifa_scope == RT_SCOPE_HOST) return 0;
+    unsigned flags = ifa->ifa_flags;
     for (struct rtattr *a = IFA_RTA(ifa); RTA_OK(a, length); a = RTA_NEXT(a, length)) {
         if (a->rta_type == IFA_FLAGS && RTA_PAYLOAD(a) >= sizeof(unsigned)) memcpy(&flags, RTA_DATA(a), sizeof flags);
         if (a->rta_type == IFA_ADDRESS && ifa->ifa_family == AF_INET6 && RTA_PAYLOAD(a) == sizeof(struct in6_addr))
             local = RTA_DATA(a);
     }
-    if (ifa->ifa_family != AF_INET6 || !local || (int)ifa->ifa_index != scan->ifindex ||
-        !IN6_IS_ADDR_LINKLOCAL(local)) {
+    if (ifa->ifa_family != AF_INET6 || !local || (int)ifa->ifa_index != scan->ifindex || !IN6_IS_ADDR_LINKLOCAL(local)) {
         scan->other = 1;
         return 0;
     }
-    if (flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED)) return 0;
-    if (!scan->found) {
-        scan->address = *local;
-        scan->found = 1;
-    }
+    if (!(flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED)) && !scan->found) { scan->address = *local; scan->found = 1; }
     return 0;
 }
 
 int nl_linklocal(int nl, int ifindex, struct in6_addr *address, int *other)
 {
     struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)),
-                                     .nlmsg_type = RTM_GETADDR, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP } };
+                                     .nlmsg_type = RTM_GETADDR, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP },
+                         .address = { .ifa_family = AF_UNSPEC } };
     struct address_scan scan = { .ifindex = ifindex };
-    r.address.ifa_family = AF_UNSPEC;
     if (nl_exchange(nl, &r, 1, address_each, &scan) < 0) return -1;
     *other = scan.other;
     if (scan.found) *address = scan.address;
@@ -227,10 +211,8 @@ int nl_linklocal(int nl, int ifindex, struct in6_addr *address, int *other)
 static int route_each(struct nlmsghdr *h, void *context)
 {
     struct rtmsg *rt = NLMSG_DATA(h);
-    if (h->nlmsg_type == RTM_NEWROUTE && h->nlmsg_len >= NLMSG_LENGTH(sizeof *rt) && rt->rtm_dst_len == 0 &&
-        rt->rtm_type == RTN_UNICAST) {
-        *(int *)context = 1;
-    }
+    if (h->nlmsg_type == RTM_NEWROUTE && h->nlmsg_len >= NLMSG_LENGTH(sizeof *rt) &&
+        rt->rtm_dst_len == 0 && rt->rtm_type == RTN_UNICAST) *(int *)context = 1;
     return 0;
 }
 
@@ -240,8 +222,8 @@ int nl_default_route(int nl)
     int found = 0;
     for (size_t i = 0; i < sizeof families; i++) {
         struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)),
-                                         .nlmsg_type = RTM_GETROUTE, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP } };
-        r.route.rtm_family = families[i];
+                                         .nlmsg_type = RTM_GETROUTE, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP },
+                             .route = { .rtm_family = families[i] } };
         if (nl_exchange(nl, &r, 1, route_each, &found) < 0) return -1;
     }
     return found;
@@ -322,13 +304,6 @@ int sysfs_driver(const char *name, char *driver, size_t size)
 #endif
 }
 
-int sysfs_carrier(const char *name)
-{
-    char value[16];
-    return valid_ifname(name) && base_read_attr("/sys/class/net", name, "carrier", value, sizeof value) == 0 &&
-           !strcmp(value, "1");
-}
-
 int sysfs_ifindex(const char *name)
 {
     long long v;
@@ -349,19 +324,5 @@ int format_hwaddr(const struct link_info *info, char *out, size_t size)
     size_t used = 0;
     out[0] = 0;
     for (int i = 0; i < length; i++) used += (size_t)sprintf(out + used, i ? ":%02x" : "%02x", a[i]);
-    return 0;
-}
-
-int identity_of(int nl, const char *name, int ifindex, struct identity *id)
-{
-    struct link_info info;
-    char path[PATH_MAX], real[PATH_MAX];
-    memset(id, 0, sizeof *id);
-    if (ifindex <= 0 || !valid_ifname(name) || nl_links(nl, ifindex, &info, 1) != 1 || strcmp(info.name, name)) return -1;
-    if (format_hwaddr(&info, id->address, sizeof id->address) < 0) return -1;
-    snprintf(path, sizeof path, "/sys/class/net/%s/device", name);
-    if (!realpath(path, real)) strcpy(id->device, "-");
-    else if (strlen(real) < sizeof id->device) strcpy(id->device, real);
-    else return -1;
     return 0;
 }

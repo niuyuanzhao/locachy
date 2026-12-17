@@ -27,6 +27,7 @@
 #include "internal.h"
 #include "panel.h"
 #include "fontmatch.h"
+#include "periph.h"
 #include "psf.h"
 
 /* A Terminus font as the bar draws it: glyphs, count, bytes and row_bytes as
@@ -211,6 +212,8 @@ int panel_containers(const char *name, unsigned long long *ram)
 /* Optional: production panels pull status.c in with HOOK_BAR. */
 extern int base_status_fields(struct status_fields *out) __attribute__((weak));
 extern void base_status(const char *ime_tag, char *out, size_t size) __attribute__((weak));
+extern int base_periph_status(const char *state_path, const char *pid_path,
+                              struct periph_status *out) __attribute__((weak));
 
 /* The Control Center's view of automatic rotation (control-center.c). */
 extern int cc_rotation(int tablet_on, int *on, int toggle) __attribute__((weak));
@@ -246,8 +249,11 @@ void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char
         s->osk_capable = strcmp(policy, "off") && (s->tablet_on || (gamepad_enabled() && gamepad_present()) ||
                                                  !strcmp(policy, "manual") || !strcmp(policy, "on"));
         if (s->tablet_on && cc_rotation) s->rotate_capable = cc_rotation(1, &s->rotate_on, 0);
-    } else if (base_status) {
-        base_status(ime, s->compact, sizeof s->compact);
+    } else {
+        if (base_status) base_status(ime, s->compact, sizeof s->compact);
+        struct periph_status ps = {0};
+        if (base_periph_status) base_periph_status(NULL, NULL, &ps);
+        if (ps.active == 1) base_copy_z(s->status_fields.periph, sizeof s->status_fields.periph, ps.label);
     }
 }
 
@@ -272,17 +278,15 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
     int lx = panel_text_width("LOCachy", big) + 2 * bw;
     hit(l, 0, lx < w ? lx : w, PANEL_BLOCK_LOCACHY); /* with the space on each side of it */
     l->mid_x0 = l->mid_x1 = lx;
-    if (!row || s->compact[0]) {
-        int x = w - panel_text_width(s->compact, big) - 2 * bw;
-        if (s->compact[0] && x > lx) {
-            panel_text(px, w, h, stride, x, (h - bh) / 2, s->compact, fg, bg, big);
-            l->mid_x1 = x;
-        }
-        return;
-    }
+    const struct status_fields *f = &s->status_fields;
+    int compact = !row || s->compact[0], full = !compact && s->have_status;
+    if (compact) row = big;
     panel_font_size(row, &rw, &rh);
-    int y0 = (h - 2 * rh) / 2, right = w - rw, left = lx, blocked[2] = {0};
-    if (s->tablet_on || s->can_cc || s->can_notes) {
+    int nrows = compact ? 1 : 2;
+    int y0 = (h - nrows * rh) / 2, right = w - (compact ? 2 * rw : rw), left = lx, blocked[2] = {0};
+    int sharing_width = (full || compact) && f->periph[0] ? panel_text_width(f->periph, row) : 0;
+    int keep_share = sharing_width ? sharing_width + gap : 0;
+    if (!compact && (s->tablet_on || s->can_cc || s->can_notes)) {
         const struct panel_font *btnf = panel_font(h / 2, 1);
         if (!btnf) btnf = row;
         int bfw = rw, bfh = rh, by = inset > 1 ? inset : 1, bh_box = h - 2 * by;
@@ -329,7 +333,10 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
             }
             int nbw = panel_text_width(btns[i].label, btnf) + 2 * pad_b;
             int bx = btns[i].at_right ? right - nbw : left;
-            if (btns[i].at_right ? bx <= left : left + nbw + gap > right) { nav_full = !btns[i].at_right; continue; }
+            if (btns[i].at_right ? bx <= left || bx - left < keep_share : left + nbw + gap + keep_share > right) {
+                nav_full = !btns[i].at_right;
+                continue;
+            }
             panel_fill(px, w, h, stride, bx, by, nbw, bh_box, btns[i].bg);
             panel_fill(px, w, h, stride, bx, by, nbw, 1, s->palette.border);
             panel_fill(px, w, h, stride, bx, by + bh_box - 1, nbw, 1, s->palette.border);
@@ -342,39 +349,42 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         }
         if (left > lx && l->mid_x0 == lx) { left += gap > 4 ? gap / 4 : 2; l->mid_x0 = left; }
     }
-    const struct status_fields *f = &s->status_fields;
     char res_top[80] = "", res_bot[80] = "";
-    int mc = base_utf8_cells(f->memory, BASE_UTF8_TOLERANT);
-    int sc = base_utf8_cells(f->swap, BASE_UTF8_TOLERANT);
-    int col1 = mc > sc ? mc : sc;
-    if (f->memory[0] && f->cpu[0])
-        snprintf(res_top, sizeof res_top, "%s%*s%s", f->memory, col1 - mc + 2, "", f->cpu);
-    else base_copy_z(res_top, sizeof res_top, f->memory[0] ? f->memory : f->cpu);
-    if (f->swap[0] && f->temp[0])
-        snprintf(res_bot, sizeof res_bot, "%s%*s%s", f->swap, col1 - sc + 2, "", f->temp);
-    else if (f->temp[0] && col1 > 0)
-        snprintf(res_bot, sizeof res_bot, "%*s%s", col1 + 2, "", f->temp);
-    else base_copy_z(res_bot, sizeof res_bot, f->swap[0] ? f->swap : f->temp);
+    if (full) {
+        int mc = base_utf8_cells(f->memory, BASE_UTF8_TOLERANT);
+        int sc = base_utf8_cells(f->swap, BASE_UTF8_TOLERANT);
+        int col1 = mc > sc ? mc : sc;
+        if (f->memory[0] && f->cpu[0])
+            snprintf(res_top, sizeof res_top, "%s%*s%s", f->memory, col1 - mc + 2, "", f->cpu);
+        else base_copy_z(res_top, sizeof res_top, f->memory[0] ? f->memory : f->cpu);
+        if (f->swap[0] && f->temp[0])
+            snprintf(res_bot, sizeof res_bot, "%s%*s%s", f->swap, col1 - sc + 2, "", f->temp);
+        else if (f->temp[0] && col1 > 0)
+            snprintf(res_bot, sizeof res_bot, "%*s%s", col1 + 2, "", f->temp);
+        else base_copy_z(res_bot, sizeof res_bot, f->swap[0] ? f->swap : f->temp);
+    }
     enum { RIGHT, LEFT };
-    /* Placement order is also overflow priority: start at the right edge
-     * with the clock, then fill the left from the logo towards the middle. */
+    /* Placement order is also overflow priority: keep live sharing ahead of
+     * routine status. The compact layout uses the same badge and hit box. */
     const struct {
         const char *top, *bottom;
         int side, min, max, visible, essential; /* min/max in cells (0 = uncapped) */
         enum panel_block id;
     } blocks[] = {
-        { f->time, f->date, RIGHT, 14, 0, s->have_status, 0, PANEL_BLOCK_TIME },
-        { f->battery, f->power, RIGHT, 12, 0, s->have_status, 0, PANEL_BLOCK_BATTERY },
-        { f->network, f->address, RIGHT, 14, 18, s->have_status, 0, PANEL_BLOCK_NETWORK },
-        { f->bluetooth, f->bt_device, RIGHT, 7, 0, s->have_status && f->bluetooth[0], 0, PANEL_BLOCK_BLUETOOTH },
-        { f->volume, f->mic, RIGHT, 9, 0, s->have_status, 1, PANEL_BLOCK_VOLUME },
+        { f->periph, compact ? "" : f->periph_detail, RIGHT, 0, 18, (s->have_status || compact) && f->periph[0], 1, PANEL_BLOCK_PERIPH },
+        { s->compact, "", RIGHT, 0, 0, compact && s->compact[0], 0, PANEL_BLOCK_NONE },
+        { f->time, f->date, RIGHT, 14, 0, full, 0, PANEL_BLOCK_TIME },
+        { f->battery, f->power, RIGHT, 12, 0, full, 0, PANEL_BLOCK_BATTERY },
+        { f->network, f->address, RIGHT, 14, 18, full, 0, PANEL_BLOCK_NETWORK },
+        { f->bluetooth, f->bt_device, RIGHT, 7, 0, full && f->bluetooth[0], 0, PANEL_BLOCK_BLUETOOTH },
+        { f->volume, f->mic, RIGHT, 9, 0, full, 1, PANEL_BLOCK_VOLUME },
         /* TRANSLATORS: status bar: keep short. */
-        { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 4, 0, s->have_status && s->osk_capable, s->tablet_on, PANEL_BLOCK_OSK },
+        { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 4, 0, full && s->osk_capable, s->tablet_on, PANEL_BLOCK_OSK },
         /* TRANSLATORS: status bar block in tablet mode: screen rotation, then auto or lock below it; keep short. */
-        { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 6, 0, s->have_status && s->rotate_capable && s->can_cc, s->tablet_on, PANEL_BLOCK_ROTATE },
-        { _("IME"), s->ime, RIGHT, 3, 0, s->ime[0], 0, PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
-        { s->title, s->sub, LEFT, 0, 18, s->title[0] || s->sub[0], 0, PANEL_BLOCK_NONE },
-        { res_top, res_bot, LEFT, 0, 32, s->have_status && (res_top[0] || res_bot[0]), 0, PANEL_BLOCK_MONITOR },
+        { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 6, 0, full && s->rotate_capable && s->can_cc, s->tablet_on, PANEL_BLOCK_ROTATE },
+        { _("IME"), s->ime, RIGHT, 3, 0, !compact && s->ime[0], 0, PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
+        { s->title, s->sub, LEFT, 0, 18, !compact && (s->title[0] || s->sub[0]), 0, PANEL_BLOCK_NONE },
+        { res_top, res_bot, LEFT, 0, 32, full && (res_top[0] || res_bot[0]), 0, PANEL_BLOCK_MONITOR },
     };
     int left_start = left, widths[sizeof blocks / sizeof *blocks], essential_reserve = 0;
     int min_taskbar = reserve > 0 ? (reserve < 16 * rw ? reserve : 16 * rw) : 0;
@@ -391,10 +401,17 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
     for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
         int side = blocks[i].side;
         if (!blocks[i].visible || blocked[side]) continue;
+        enum panel_block id = blocks[i].id;
+        int sharing = id == PANEL_BLOCK_PERIPH;
         int width = widths[i], cap = blocks[i].max > 0 ? blocks[i].max * rw : 0;
+        if (sharing) {
+            /* Prefer the badge to its details or the right-hand margin. */
+            if (right - left < sharing_width && w - left >= sharing_width) right = w;
+            if (right - left < sharing_width) continue;
+            width = base_clamp(width, sharing_width, right - left);
+        }
         int x = side == RIGHT ? right - width : left;
         if (side == RIGHT) {
-            enum panel_block id = blocks[i].id;
             if (!blocks[i].essential && (s->tablet_on || reserve > 0)) {
                 int need_right = (id == PANEL_BLOCK_TIME || id == PANEL_BLOCK_BATTERY ||
                                   id == PANEL_BLOCK_NETWORK || id == PANEL_BLOCK_BLUETOOTH) ? essential_reserve : 0;
@@ -405,19 +422,22 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
             }
         }
         int keep = (reserve > 0 || left > left_start) ? reserve : 0;
-        if (side == RIGHT ? x < left : x + width + gap > l->mid_x1 - keep) {
+        if (side == RIGHT ? x < left || (compact && x == left && !sharing) : x + width + gap > l->mid_x1 - keep) {
             blocked[side] = 1;
             continue;
         }
-        hit(l, x, x + width, blocks[i].id);
+        hit(l, x, x + width, id);
         const char *text[] = { blocks[i].top, blocks[i].bottom };
-        for (int r = 0; r < 2; r++) {
+        uint32_t fill = sharing ? theme_argb(THEME_ACCENT, 0xFF46669Au) : bg;
+        uint32_t ink = sharing ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : fg;
+        if (sharing) panel_fill(px, w, h, stride, x, y0, width, nrows * rh, fill);
+        for (int r = 0; r < nrows; r++) {
             char fit[128];
             if (cap > 0) panel_text_fit(fit, sizeof fit, text[r], width, row);
             panel_text(px, w, h, stride, x, y0 + r * rh, cap > 0 ? fit : text[r],
-                       r ? s->palette.dim : fg, bg, row);
+                       r && !sharing ? s->palette.dim : ink, fill, row);
         }
-        if (side == RIGHT || left > lx)
+        if (!compact && (side == RIGHT || left > lx))
             panel_fill(px, w, h, stride, x - (side == RIGHT ? gap - gap / 2 : gap / 2),
                        inset, 1, h - 2 * inset, s->palette.border);
         if (side == RIGHT) { l->mid_x1 = x; right = x - gap; }

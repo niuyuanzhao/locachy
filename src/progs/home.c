@@ -63,7 +63,7 @@ enum builtin_entry { BUILTIN_NONE, BUILTIN_DESKTOP, BUILTIN_FILES };
 enum confirmation { CONF_NONE, CONF_STOP, CONF_PROGRAM, CONF_REBOOT, CONF_POWEROFF, CONF_JOB, CONF_OWN_TOR };
 enum confirmation_input { RESET_CONFIRMATION = -1 };
 enum home_page { HOME_GRID, HOME_LOGS, HOME_JOBS };
-enum app_confirmation { ASK_START, ASK_OPEN, ASK_STOP };
+enum app_operation { APP_START, APP_OPEN, APP_STOP, APP_FREEZE };
 
 static const struct confirmation_meta {
     const char *prompt, *cancel, *yes_label, *no_label;
@@ -103,7 +103,7 @@ static uint64_t last_refresh_hash;
 static struct {
     enum confirmation kind;
     union {
-        struct { char (*names)[OPEN_NAME]; int count, tor_open, tor_count; } apps;
+        struct { char (*names)[OPEN_NAME]; int count, tor_count; enum app_operation op; } apps;
         struct { int id, running; } job;
         int program;
     } payload;
@@ -111,7 +111,6 @@ static struct {
 #define confirming        question.kind
 #define stop_names        question.payload.apps.names
 #define nstop             question.payload.apps.count
-#define own_tor_open      question.payload.apps.tor_open
 #define own_tor_count     question.payload.apps.tor_count
 #define stop_program      question.payload.program
 #define job_asked         question.payload.job.id
@@ -753,76 +752,77 @@ static int request(const char *action, const char *name)
     return rc == 0;
 }
 
-/* ASK_START and ASK_OPEN only prompt if a target needs its own Tor. */
-static int prepare_own_tor(enum app_confirmation mode)
+static int app_needs_tor(const struct app *a)
 {
-    int stopping = mode == ASK_STOP;
-    int marked = mode == ASK_OPEN ? 0 : marked_count(), count = 0;
-    if (!stopping && own_tor_service_on()) return 0;
-    for (int i = 0; !stopping && i < napps; i++) {
-        const struct app *a = &apps[i];
-        if ((marked ? a->marked : i == selected) &&
-            (!strcmp(a->state, "closed") || !strcmp(a->state, "failed")) &&
-            base_valid_app_name(a->name, 0) && own_tor_needed(HOME_CONT_CONF, NULL, a->name)) count++;
-    }
-    if (!stopping && !count) return 0;
-
-    confirm_key(RESET_CONFIRMATION);
-    stop_names = calloc((size_t)(marked ? marked : 1), sizeof *stop_names);
-    if (!stop_names) {
-        base_copy_z(action_error, sizeof action_error, stopping ? _("Cannot prepare stop confirmation: out of memory.") :
-                    _("Cannot prepare confirmation: out of memory."));
-        return 1;
-    }
-    for (int i = 0; i < napps; i++)
-        if (marked ? apps[i].marked : i == selected)
-            base_copy_z(stop_names[nstop++], sizeof *stop_names, apps[i].name);
-    confirming = stopping ? CONF_STOP : CONF_OWN_TOR;
-    own_tor_open = mode == ASK_OPEN;
-    own_tor_count = count;
-    return 1;
+    return (!strcmp(a->state, "closed") || !strcmp(a->state, "failed")) &&
+           base_valid_app_name(a->name, 0) && own_tor_needed(HOME_CONT_CONF, NULL, a->name);
 }
 
-static void act(const char *action)
+/* Use live selection before asking, fixed names (but current states) after Yes.
+ * Return true only for a successful open, which needs no immediate redraw. */
+static int act(enum app_operation op, int confirmed)
 {
-    refresh();
-    int marked = marked_count(), accepted = 0, errors = 0;
-    if (!marked && selected >= napps) {
-        base_copy_z(last, sizeof last, _("Select a container or mark containers first."));
-        return;
-    }
-    if (!strcmp(action, "start") && prepare_own_tor(ASK_START)) return;
-    action_error[0] = '\0';
-    for (int i = 0; i < napps; i++) {
-        if (marked ? apps[i].marked : i == selected) {
-            const char *verb = !strcmp(action, "start") && !strcmp(apps[i].state, "frozen") ? "resume" : action;
-            if (request(verb, apps[i].name)) accepted++; else errors++;
+    static const struct { const char *verb, *summary; } ops[] = {
+        [APP_START] = { "start", N_("Start/resume: %d accepted, %d error(s); state is refreshed from base.") },
+        [APP_OPEN] = { "open", NULL },
+        [APP_STOP] = { "stop", N_("Stop: %d accepted, %d error(s); state is refreshed from base.") },
+        [APP_FREEZE] = { "freeze", N_("Freeze: %d accepted, %d error(s); state is refreshed from base.") },
+    };
+    int marked = 0;
+    if (!confirmed) {
+        refresh();
+        marked = op == APP_OPEN ? 0 : marked_count();
+        if (!marked && selected >= napps) {
+            int host = selected - napps;
+            if (op == APP_STOP) {
+                if (host >= nentries) base_copy_z(last, sizeof last, _("K does not power off the host."));
+                else if (entries[host].builtin)
+                    snprintf(last, sizeof last, _("%s is part of home: nothing to close."),
+                             entries[host].builtin == BUILTIN_DESKTOP ? _(desktop_label) : entries[host].name);
+                else { confirm_key(RESET_CONFIRMATION); stop_program = host; confirming = CONF_PROGRAM; }
+            } else if (op != APP_OPEN) base_copy_z(last, sizeof last, _("Select a container or mark containers first."));
+            return 0;
         }
-    }
-    snprintf(last, sizeof last, !strcmp(action, "start") ?
-             _("Start/resume: %d accepted, %d error(s); state is refreshed from base.") :
-             _("Freeze: %d accepted, %d error(s); state is refreshed from base."), accepted, errors);
-    refresh();
-}
-
-static void confirm_stop(void)
-{
-    refresh();
-    int marked = marked_count();
-    if (!marked && selected >= napps) {
-        int host = selected - napps;
-        if (host < nentries && entries[host].builtin) {
-            snprintf(last, sizeof last, _("%s is part of home: nothing to close."),
-                     entries[host].builtin == BUILTIN_DESKTOP ? _(desktop_label) : entries[host].name);
-        } else if (host < nentries) {
+        int tor_count = 0, stopping = op == APP_STOP, ask = stopping;
+        if (!stopping && op != APP_FREEZE && !own_tor_service_on()) {
+            for (int i = 0; i < napps; i++)
+                if ((marked ? apps[i].marked : i == selected) && app_needs_tor(&apps[i])) tor_count++;
+            ask = tor_count > 0;
+        }
+        if (ask) {
             confirm_key(RESET_CONFIRMATION);
-            stop_program = host; confirming = CONF_PROGRAM;
-        } else {
-            base_copy_z(last, sizeof last, _("K does not power off the host."));
+            stop_names = calloc((size_t)(marked ? marked : 1), sizeof *stop_names);
+            if (!stop_names) {
+                base_copy_z(action_error, sizeof action_error, stopping ? _("Cannot prepare stop confirmation: out of memory.") :
+                            _("Cannot prepare confirmation: out of memory."));
+                return 0;
+            }
+            for (int i = 0; i < napps; i++)
+                if (marked ? apps[i].marked : i == selected)
+                    base_copy_z(stop_names[nstop++], sizeof *stop_names, apps[i].name);
+            confirming = stopping ? CONF_STOP : CONF_OWN_TOR;
+            question.payload.apps.op = op;
+            own_tor_count = tor_count;
+            return 0;
         }
-        return;
     }
-    prepare_own_tor(ASK_STOP);
+    action_error[0] = '\0';
+    int accepted = 0, count = 0, limit = confirmed ? nstop : napps;
+    for (int i = 0; i < limit; i++) {
+        if (!confirmed && !(marked ? apps[i].marked : i == selected)) continue;
+        const char *name = confirmed ? stop_names[i] : apps[i].name, *verb = ops[op].verb;
+        if (op == APP_START) {
+            int k = i;
+            if (confirmed) for (k = 0; k < napps && strcmp(apps[k].name, name); k++) {}
+            if (k < napps && !strcmp(apps[k].state, "frozen")) verb = "resume";
+            else if (confirmed && k < napps && app_needs_tor(&apps[k])) verb = "start-own-tor";
+        } else if (op == APP_OPEN && confirmed) verb = "open-own-tor";
+        accepted += request(verb, name);
+        count++;
+    }
+    if (ops[op].summary) snprintf(last, sizeof last, _(ops[op].summary), accepted, count - accepted);
+    if (!confirmed && !(op == APP_OPEN && accepted)) refresh();
+    return op == APP_OPEN && accepted;
 }
 
 static void confirm_job(void)
@@ -847,30 +847,12 @@ static void confirm_key(int key)
         goto done;
     }
     refresh_after = 1;
-    action_error[0] = '\0';
+    if (!meta->owns_names) action_error[0] = '\0';
     switch (confirming) {
     case CONF_OWN_TOR:
-    case CONF_STOP: {
-        int stopping = confirming == CONF_STOP, accepted = 0;
-        if (!stopping && own_tor_open && nstop == 1) {
-            refresh_after = !request("open-own-tor", stop_names[0]);
-            break;
-        }
-        for (int i = 0; i < nstop; i++) {
-            const char *name = stop_names[i], *verb = stopping ? "stop" : "start";
-            for (int k = 0; !stopping && k < napps; k++) {
-                if (strcmp(apps[k].name, name) != 0) continue;
-                if (!strcmp(apps[k].state, "frozen")) verb = "resume";
-                else if ((!strcmp(apps[k].state, "closed") || !strcmp(apps[k].state, "failed")) &&
-                         base_valid_app_name(name, 0) && own_tor_needed(HOME_CONT_CONF, NULL, name)) verb = "start-own-tor";
-                break;
-            }
-            accepted += request(verb, name);
-        }
-        snprintf(last, sizeof last, stopping ? _("Stop: %d accepted, %d error(s); state is refreshed from base.") :
-                 _("Start/resume: %d accepted, %d error(s); state is refreshed from base."), accepted, nstop - accepted);
+    case CONF_STOP:
+        refresh_after = !act(question.payload.apps.op, 1);
         break;
-    }
     case CONF_JOB: {
         char why[256] = "";
         int r = jobs_cancel(job_asked, job_asked_running, why, sizeof why);
@@ -912,53 +894,6 @@ done:
 
 static int menu_key(int id, void *arg) { (void)arg; return id; }
 
-/* ui_log sanitizes control code points, not whole ANSI sequences;
- * keep the preview's escape stripping and truncated-window behavior here. */
-static int log_last_line(const char *path, char *out, size_t size)
-{
-    if (!size) return 0;
-    out[0] = '\0';
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return 0;
-    char raw[4096];
-    off_t end = lseek(fd, 0, SEEK_END);
-    if (end > (off_t)(sizeof raw - 1)) lseek(fd, end - (off_t)(sizeof raw - 1), SEEK_SET);
-    else lseek(fd, 0, SEEK_SET);
-    ssize_t got = read(fd, raw, sizeof raw - 1);
-    close(fd);
-    if (got <= 0) return 0;
-    raw[got] = '\0';
-    char *p = raw + got;
-    while (p > raw) {
-        while (p > raw && (p[-1] == '\n' || p[-1] == '\r')) p--;
-        char *line = p;
-        while (line > raw && line[-1] != '\n' && line[-1] != '\r') line--;
-        size_t w = 0;
-        for (const unsigned char *s = (const unsigned char *)line; s < (const unsigned char *)p && w + 1 < size;) {
-            if (*s == 0x1b) {
-                s++;
-                if (s < (const unsigned char *)p && *s == '[') {
-                    s++;
-                    while (s < (const unsigned char *)p && !(*s >= 0x40 && *s <= 0x7e)) s++;
-                    if (s < (const unsigned char *)p) s++;
-                }
-                continue;
-            }
-            if (*s >= 0x20 && *s != 0x7f) out[w++] = (char)*s;
-            else if (*s == '\t') out[w++] = ' ';
-            s++;
-        }
-        while (w > 0 && out[w - 1] == ' ') w--;
-        out[w] = '\0';
-        size_t lead = 0;
-        while (out[lead] == ' ') lead++;
-        if (lead) memmove(out, out + lead, w - lead + 1);
-        if (out[0]) return 1;
-        p = line;
-    }
-    return 0;
-}
-
 static void open_entry(int host)
 {
     const struct entry *e = &entries[host];
@@ -979,13 +914,46 @@ static void open_entry(int host)
         char *ep = NULL;
         long st = sp ? strtol(sp + 1, &ep, 10) : 0;
         if (sp && ep && *ep == '\0' && st != 0) {
-            char detail[256];
-            if (log_last_line(HOME_GAMING_LOG, detail, sizeof detail))
-                snprintf(action_error, sizeof action_error, _("%s exited (%ld): %s (press L for logs)"),
-                         e->name, st, detail);
-            else
-                snprintf(action_error, sizeof action_error, _("%s exited (%ld); press L for logs."),
-                         e->name, st);
+            char detail[256] = "", raw[4096];
+            int fd = open(HOME_GAMING_LOG, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+            if (fd >= 0) {
+                off_t end = lseek(fd, 0, SEEK_END);
+                lseek(fd, end > (off_t)(sizeof raw - 1) ? end - (off_t)(sizeof raw - 1) : 0, SEEK_SET);
+                ssize_t got = read(fd, raw, sizeof raw - 1);
+                close(fd);
+                if (got > 0) {
+                    raw[got] = '\0';
+                    char *p = raw + got;
+                    while (p > raw) {
+                        while (p > raw && (p[-1] == '\n' || p[-1] == '\r')) p--;
+                        char *line = p;
+                        while (line > raw && line[-1] != '\n' && line[-1] != '\r') line--;
+                        size_t w = 0;
+                        for (const unsigned char *s = (const unsigned char *)line; s < (const unsigned char *)p && w + 1 < sizeof detail;) {
+                            if (*s == 0x1b) {
+                                s++;
+                                if (s < (const unsigned char *)p && *s == '[') {
+                                    s++;
+                                    while (s < (const unsigned char *)p && !(*s >= 0x40 && *s <= 0x7e)) s++;
+                                    if (s < (const unsigned char *)p) s++;
+                                }
+                                continue;
+                            }
+                            if (*s >= 0x20 && *s != 0x7f) detail[w++] = (char)*s;
+                            else if (*s == '\t') detail[w++] = ' ';
+                            s++;
+                        }
+                        while (w > 0 && detail[w - 1] == ' ') w--;
+                        detail[w] = '\0';
+                        size_t lead = strspn(detail, " ");
+                        if (lead) memmove(detail, detail + lead, w - lead + 1);
+                        if (detail[0]) break;
+                        p = line;
+                    }
+                }
+            }
+            if (detail[0]) snprintf(action_error, sizeof action_error, _("%s exited (%ld): %s (press L for logs)"), e->name, st, detail);
+            else snprintf(action_error, sizeof action_error, _("%s exited (%ld); press L for logs."), e->name, st);
         }
     }
 }
@@ -1115,34 +1083,18 @@ static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, in
     } else if (key == K_UP || key == K_DOWN || key == K_LEFT || key == K_RIGHT ||
                key == K_PGUP || key == K_PGDN || key == K_BOL || key == K_EOL) move_selection(key);
     else if (key == ' ' && selected < napps) apps[selected].marked = !apps[selected].marked;
-    else if (key == 'r' || key == 'R') act("start");
-    else if (key == 'f' || key == 'F') act("freeze");
-    else if (cancel_job || (key == 'x' && !marked_count() && selected >= napps && selected < napps + nentries)) confirm_stop();
+    else if (key == 'r' || key == 'R') act(APP_START, 0);
+    else if (key == 'f' || key == 'F') act(APP_FREEZE, 0);
+    else if (cancel_job || (key == 'x' && !marked_count() && selected >= napps && selected < napps + nentries)) act(APP_STOP, 0);
     else if (key == '\n') {
-        if (selected < napps) {
-            refresh();
-            if (selected < napps && !prepare_own_tor(ASK_OPEN)) {
-                action_error[0] = '\0';
-                if (request("open", apps[selected].name)) return UI_APP_CONT;
-                refresh();
-            }
-        } else if (selected >= napps + nentries) confirming = selected == napps + nentries ? CONF_REBOOT : CONF_POWEROFF;
+        if (selected < napps) { if (act(APP_OPEN, 0)) return UI_APP_CONT; }
+        else if (selected >= napps + nentries) confirming = selected == napps + nentries ? CONF_REBOOT : CONF_POWEROFF;
         else open_entry(selected - napps);
     }
 redraw:
     draw(0);
     return UI_APP_CONT;
 }
-
-/* test-home.c drives a fixture ui_app through the legacy input hook. */
-#ifdef main
-static int home_on_input(struct ui_app *app, const struct ui_input *in, void *arg)
-{
-    if (in->key != K_POINTER) return UI_APP_PASS;
-    int r = home_on_event(app, UI_APP_EV_POINTER, in->pointer.hit, in->key, in->mods, &in->pointer, arg);
-    return r == UI_APP_CONT ? UI_APP_TAKEN : r;
-}
-#endif
 
 int main(void)
 {

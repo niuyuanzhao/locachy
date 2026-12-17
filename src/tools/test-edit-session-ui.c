@@ -107,7 +107,7 @@ static void test_live_restore(void)
     check_doc_bytes(t->doc, untitled_data, sizeof(untitled_data) - 1);
     CHECK(!t->doc->path[0] && doc_modified(t->doc) && t->font_px == 18);
     CHECK(t->doc->format.encoding == ENC_GB18030 && t->doc->format.eol == EOL_CR);
-    CHECK(session_quit() == 1);
+    CHECK(ask_quit(0) == 1);
     fresh_session_ui();
     session_startup();
     CHECK(ndocs == 2 && qhead == qtail && !session_blocked);
@@ -130,7 +130,7 @@ static void test_external_change(void)
     snprintf(session_name, sizeof session_name, "external");
     session_enabled = 1;
     struct tab *t = open_text("conflict.txt", "base\n");
-    type_text(active, t, "mine ", 5);
+    mc_apply(t, &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "mine ", .len = 5 });
     CHECK(doc_modified(t->doc));
     CHECK(session_checkpoint(0, 1) == 0);
     /* Unchanged disk: restored modified, no conflict. */
@@ -158,7 +158,7 @@ static void test_external_change(void)
     CHECK(save(d) == 0);
     CHECK(!strcmp(file_bytes(at_dir("conflict.txt")), "mine base\n"));
     /* Deleted disk file: flagged deleted, still modified, nothing written. */
-    type_text(active, cur_tab(), "x", 1);
+    mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "x", .len = 1 });
     CHECK(session_checkpoint(0, 1) == 0);
     CHECK(unlink(at_dir("conflict.txt")) == 0);
     fresh_session_ui();
@@ -184,7 +184,7 @@ static void test_live_actions(void)
     session_menu();
     CHECK(!strcmp(session_name, "beta") && ndocs == 0 && nspaces == 1 && spaces[0].cur == -1);
     new_document();
-    type_text(active, cur_tab(), "beta work", 9);
+    mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "beta work", .len = 9 });
     choose(1);
     choose(1); /* title, alpha, beta, default */
     session_menu();
@@ -199,7 +199,7 @@ static void test_live_actions(void)
     edit_session_free(&state);
     /* The real editor's Sessions menu (Kate's: after Tools) exposes this menu. */
     const struct ui_command_set *menu = editor_menu_set(MENU_SESSIONS);
-    CHECK(strcmp(editor_menu_title(MENU_SESSIONS), "Sessions") == 0 && MENU_SESSIONS == EDITOR_MENUS - 1);
+    CHECK(strcmp(editor_titles[MENU_SESSIONS].title, "Sessions") == 0 && MENU_SESSIONS == EDITOR_MENUS - 1);
     int session_action = 0;
     for (size_t i = 0; i < menu->count; i++) if (menu->commands[i].id == EA_SESSION_MANAGE) session_action = 1;
     CHECK(session_action);
@@ -253,7 +253,7 @@ static void test_recovery_protection(void)
     session_startup();
     CHECK(session_blocked && ndocs == 0);
     new_document();
-    type_text(active, cur_tab(), "new work", 8);
+    mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "new work", .len = 8 });
     clock_now += 3;
     session_tick();
     struct edit_session_state state = {0};
@@ -261,9 +261,9 @@ static void test_recovery_protection(void)
     CHECK(state.ndocuments == 1 && state.documents[0].length == 9 && !memcmp(state.documents[0].text, "beta work", 9));
     edit_session_free(&state);
     answer("safe\n");
-    session_save_as();
+    session_invoke(SESSION_COPY, NULL);
     CHECK(!session_blocked && !strcmp(session_name, "safe") && text_is(cur_tab()->doc, "new work"));
-    CHECK(session_quit() == 1);
+    CHECK(ask_quit(0) == 1);
     fresh_session_ui();
     session_startup();
     CHECK(!strcmp(session_name, "safe") && text_is(cur_tab()->doc, "new work"));
@@ -290,7 +290,7 @@ static void test_discard_named_file(void)
     session_enabled = 1;
     CHECK(edit_session_select("discard-named") == 0);
     struct tab *t = open_text("discard-me.txt", "clean disk\n");
-    type_text(active, t, "dropped ", 8);
+    mc_apply(t, &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "dropped ", .len = 8 });
     CHECK(doc_modified(t->doc));
     CHECK(session_checkpoint(0, 1) == 0); /* periodic dirty crash checkpoint */
     answer("d");
@@ -327,7 +327,7 @@ static void test_owned_elsewhere(void)
     CHECK(on_screen("Session 'elsewhere' is open in another edit window.") >= 0);
     CHECK(on_screen("This window does not record a session") >= 0);
     new_document();
-    type_text(active, cur_tab(), "second window", 13);
+    mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "second window", .len = 13 });
     clock_now += 3;
     session_tick();
     CHECK(session_timeout(-1) == -1);

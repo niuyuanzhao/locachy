@@ -21,8 +21,10 @@ export LOCACHY_NETWORK_NETNS=$NS
 # What it reads of rc.conf, in one read (locachy-config rc get: rc_read's
 # values, the machine profile under them). Unreadable (said by the library):
 # all unset, so every card goes to locachy-net and no Thunderbolt port opens.
-rc_service_link='' rc_debug_link_mac='' rc_extdisplay_tb_shared='' rc_compute_bind_tb='' rc_service_compute='' rc_compute_port=''
-locachy_rc_values service_link debug_link_mac extdisplay_tb_shared compute_bind_tb service_compute compute_port || :
+rc_service_link='' rc_debug_link_mac='' rc_extdisplay_tb_shared='' rc_compute_bind_tb=''
+rc_service_compute='' rc_compute_port='' rc_service_periph='' rc_periph_port=''
+locachy_rc_values service_link debug_link_mac extdisplay_tb_shared compute_bind_tb \
+    service_compute compute_port service_periph periph_port || :
 
 # The debug link's port, while service_link is on: the card whose permanent
 # address is debug_link_mac (locachy-setup debug-link on records it), as
@@ -33,16 +35,8 @@ link_on=
 [ -z "$rc_service_link" ] || link_on=1
 debug_mac=${rc_debug_link_mac,,}
 
-# The index of interface $1 here; nothing when it is not here.
-ifindex() {
-    ip -o link show dev "$1" 2>/dev/null | sed -n 's/^\([0-9]*\): .*/\1/p'
-}
-
 # The permanent address of interface $1, the one NetworkManager matches a
-# mac-address with (nm-device-ethernet.c): the kernel's IFLA_PERM_ADDRESS,
-# which ip shows (permaddr) only while the address differs from it
-# (ip/ipaddress.c); else the address itself, as NetworkManager takes it
-# when the card has none (nm-device.c).
+# mac-address with (nm-device-ethernet.c): IFLA_PERM_ADDRESS (permaddr), else link/ether.
 perm_address() {
     ip -o link show dev "$1" 2>/dev/null |
         sed -n 's/.* permaddr \([0-9a-f:]*\).*/\1/p;t;s/.* link\/ether \([0-9a-f:]*\) .*/\1/p'
@@ -53,17 +47,16 @@ debug_port() {
         [ "$(perm_address "$1")" = "$debug_mac" ]
 }
 
-# Thunderbolt/USB4 host-to-host sharing (tools/COMPUTE.md): when shared mode
-# is enabled (extdisplay_tb_shared="1", or service_compute with
-# compute_bind_tb="1"), verified thunderbolt-net interfaces stay in locachy-net
-# and receive narrow link-local IPv6 inbound rules for extdisplay and/or
-# compute. Non-TB interfaces (Wi-Fi, Ethernet) are never added to @tb_ifaces.
+# Thunderbolt/USB4 host-to-host sharing: verified thunderbolt-net interfaces
+# receive link-local IPv6 inbound rules for enabled sharing services only.
 tb_compute_enabled() {
     [ -n "$rc_service_compute" ] && [ "$rc_compute_bind_tb" = 1 ]
 }
 
-valid_tcp_port() {
-    [[ "${1:-}" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+tcp_port() {
+    [[ "$1" =~ ^0*([1-9][0-9]{0,4})$ ]] || return 1
+    local port=${BASH_REMATCH[1]}
+    [ "$port" -le 65535 ] && printf '%s\n' "$port"
 }
 
 EXTDISPLAY_BROKER=${LOCACHY_EXTDISPLAY_BROKER:-/usr/local/lib/locachy/extdisplay-broker}
@@ -71,43 +64,46 @@ EXTDISPLAY_BROKER=${LOCACHY_EXTDISPLAY_BROKER:-/usr/local/lib/locachy/extdisplay
 sync_tb_filter() {
     [ -e /run/netns/"$NS" ] || return 0
     local override_port=${1:-}
-    if [ -n "$override_port" ] && ! valid_tcp_port "$override_port"; then
+    if [ -n "$override_port" ] && ! tcp_port "$override_port" >/dev/null; then
         echo "network-client: invalid compute port for --sync-tb-filter: $override_port" >&2
         return 2
     fi
-    local want_ext=0 want_comp=0 comp_port='' ext_port='' raw
+    local comp_port='' ext_port='' periph_port='' raw
     if [ "$rc_extdisplay_tb_shared" = 1 ] || { [ "$rc_extdisplay_tb_shared" != 0 ] && tb_compute_enabled; }; then
         raw=$("$EXTDISPLAY_BROKER" --print-port 2>/dev/null) || raw=
-        if valid_tcp_port "$raw"; then
-            ext_port=$raw
-            want_ext=1
-        else
+        if ! ext_port=$(tcp_port "$raw"); then
             printf '<4>network-client: %s gives no port: the extended display port stays closed on Thunderbolt\n' \
                 "$EXTDISPLAY_BROKER" >/dev/kmsg
         fi
     fi
     if tb_compute_enabled; then
         raw=${override_port:-$rc_compute_port}
-        if valid_tcp_port "$raw"; then
-            comp_port=$raw
-        else
+        if ! comp_port=$(tcp_port "$raw"); then
             printf '<4>network-client: compute_port is not a port (%s): the default %s is opened on Thunderbolt, as locachy-compute listens on it\n' \
                 "${raw:-unset}" "$LOCACHY_COMPUTE_DEFAULT_PORT" >/dev/kmsg
             comp_port=$LOCACHY_COMPUTE_DEFAULT_PORT
         fi
-        want_comp=1
+    fi
+    if [ -n "$rc_service_periph" ]; then
+        if ! periph_port=$(tcp_port "$rc_periph_port"); then
+            printf '<4>network-client: periph_port is not a port (%s): the default %s is opened on Thunderbolt, as periphd listens on it\n' \
+                "${rc_periph_port:-unset}" "$LOCACHY_PERIPH_DEFAULT_PORT" >/dev/kmsg
+            periph_port=$LOCACHY_PERIPH_DEFAULT_PORT
+        fi
     fi
     locachy_netns_run "$NS" bash -euc '
-        want_ext=$1; want_comp=$2; ext_port=$3; comp_port=$4
+        ext_port=$1
+        tcp_ports=() udp_ports=()
+        [ -z "$ext_port" ] || udp_ports+=(5353)
+        for port; do
+            [ -z "$port" ] || [[ " ${tcp_ports[*]} " == *" $port "* ]] || tcp_ports+=("$port")
+        done
         nft list table inet locachy-filter >/dev/null 2>&1 || exit 0
         warn() {
             printf "network-client: warning: %s\n" "$1" >&2
-            if [ -w /dev/kmsg ]; then
-                printf "<4>network-client: warning: %s\n" "$1" >/dev/kmsg 2>/dev/null || true
-            fi
+            [ ! -w /dev/kmsg ] || printf "<4>network-client: warning: %s\n" "$1" >/dev/kmsg 2>/dev/null || true
         }
-        status=0
-        ifaces=()
+        status=0 ifaces=()
         for p in /sys/class/net/*; do
             [ -e "$p" ] || continue
             dev=${p##*/}
@@ -115,75 +111,38 @@ sync_tb_filter() {
             drv=$(readlink -f "$p/device/driver" 2>/dev/null || true)
             [ "${drv##*/}" = thunderbolt-net ] || continue
             if [[ ! "$dev" =~ ^[A-Za-z0-9_.-]+$ ]] || [ "$dev" = . ] || [ "$dev" = .. ]; then
-                warn "refusing unsafe interface name: $dev"
-                status=1
-                continue
+                warn "refusing unsafe interface name: $dev"; status=1; continue
             fi
             sysctl_ok=1
-            if [ "$want_ext" = 1 ] || [ "$want_comp" = 1 ]; then
+            if [ -n "${tcp_ports[0]:-}" ]; then
                 for key in accept_ra autoconf forwarding accept_redirects; do
-                    if [[ "$dev" == *.* ]]; then
-                        sysctl_key="net/ipv6/conf/$dev/$key"
-                    else
-                        sysctl_key="net.ipv6.conf.$dev.$key"
-                    fi
+                    [[ "$dev" == *.* ]] && sysctl_key="net/ipv6/conf/$dev/$key" || sysctl_key="net.ipv6.conf.$dev.$key"
                     if ! sysctl -q -w "$sysctl_key=0"; then
                         warn "cannot set $sysctl_key=0"
-                        if [ "$key" = accept_ra ] || [ "$key" = autoconf ] || [ "$key" = forwarding ]; then
-                            sysctl_ok=0
-                            status=1
-                        fi
+                        [ "$key" = accept_redirects ] || { sysctl_ok=0; status=1; }
                     fi
                 done
-                if [ "$sysctl_ok" = 1 ]; then
-                    ip link set dev "$dev" up || {
-                        warn "cannot bring interface $dev up"
-                        status=1
-                    }
-                fi
+                [ "$sysctl_ok" != 1 ] || ip link set dev "$dev" up || { warn "cannot bring interface $dev up"; status=1; }
             fi
-            if [ "$sysctl_ok" = 1 ]; then
-                ifaces+=("$dev")
-            fi
+            [ "$sysctl_ok" != 1 ] || ifaces+=("$dev")
         done
-        tcp_ports=()
-        udp_ports=()
-        if [ "$want_ext" = 1 ]; then
-            tcp_ports+=("$ext_port")
-            udp_ports+=(5353)
-        fi
-        if [ "$want_comp" = 1 ]; then
-            if [ "$want_ext" != 1 ] || [ "$comp_port" != "$ext_port" ]; then
-                tcp_ports+=("$comp_port")
-            fi
-        fi
-        emit_set() { # SET_NAME QUOTED(0|1) ELEM...
-            local set=$1 q=$2 elems=
-            shift 2
+        emit_set() {
+            local set=$1 q=$2 elems=; shift 2
             echo "flush set inet locachy-filter $set"
             [ "$#" -gt 0 ] || return 0
-            if [ "$q" = 1 ]; then elems=$(printf "\"%s\", " "$@"); else elems=$(printf "%s, " "$@"); fi
+            [ "$q" = 1 ] && elems=$(printf "\"%s\", " "$@") || elems=$(printf "%s, " "$@")
             echo "add element inet locachy-filter $set { ${elems%, } }"
         }
-        {
-            emit_set tb_ifaces 1 "${ifaces[@]}"
-            emit_set tb_tcp_ports 0 "${tcp_ports[@]}"
-            emit_set tb_udp_ports 0 "${udp_ports[@]}"
-        } | nft -f -
+        { emit_set tb_ifaces 1 "${ifaces[@]}"; emit_set tb_tcp_ports 0 "${tcp_ports[@]}"; emit_set tb_udp_ports 0 "${udp_ports[@]}"; } | nft -f -
         exit "$status"
-    ' bash "$want_ext" "$want_comp" "$ext_port" "$comp_port"
+    ' bash "$ext_port" "$comp_port" "$periph_port"
 }
 
-# Interface dev of the host to locachy-net: a wireless one with its phy
-# (cfg80211 renames it wlan%d there when its name is taken there:
-# net/wireless/core.c, cfg80211_switch_netns), any other of a device
-# whatever its type (Ethernet, a modem's raw IP, InfiniBand), but the debug
-# link's port. Virtual ones stay in the namespace software made them in, as
-# the rule leaves them. Fails, saying so, when the interface stays here.
+# Interface dev of the host to locachy-net; fails saying so if it stays on host.
 move_interface() {
     local dev=$1 path=/sys/class/net/$1 index phy pattern err=
     [ -e "$path" ] && [ "$dev" != lo ] || return 0
-    index=$(ifindex "$dev")
+    index=$(ip -o link show dev "$dev" 2>/dev/null | sed -n 's/^\([0-9]*\): .*/\1/p')
     [ -n "$index" ] || return 0
     if [ -d "$path/phy80211" ]; then
         phy=$(readlink -f "$path/phy80211")
@@ -198,19 +157,12 @@ move_interface() {
                 return 0
             fi
         fi
-        # The kernel keeps its name, and refuses when locachy-net has one of
-        # that name (EEXIST: net/core/dev.c, __dev_change_net_namespace);
-        # then with the pattern of its name (eth%d), as cfg80211 does: ip
-        # link ... name sends it as IFLA_IFNAME, and the kernel gives it a
-        # free name of the pattern there, under the rtnl lock that it holds
-        # (rtnetlink.c, do_setlink). Only then: a pattern always renames.
         pattern=${dev%"${dev##*[!0-9]}"}
         pattern="${pattern:0:13}%d"
         err=$(ip link set dev "$dev" netns "$NS" 2>&1) ||
             err=$(ip link set dev "$dev" netns "$NS" name "$pattern" 2>&1) || :
     fi
-    # Moved, or gone (a move of it by another of these, or unplugged).
-    if [ "$(ifindex "$dev")" != "$index" ]; then
+    if [ "$(ip -o link show dev "$dev" 2>/dev/null | sed -n 's/^\([0-9]*\): .*/\1/p')" != "$index" ]; then
         sync_tb_filter || :
         return 0
     fi
@@ -220,43 +172,27 @@ move_interface() {
     return 1
 }
 
-# Every interface of the host to locachy-net; one that stays does not keep
-# the others here, it fails the whole.
 move_interfaces() {
     local path status=0
-    for path in /sys/class/net/*; do
-        move_interface "${path##*/}" || status=1
-    done
+    for path in /sys/class/net/*; do move_interface "${path##*/}" || status=1; done
     return "$status"
 }
 
-# On the host, with locachy-net there (before locachy-net is made, its start
-# moves them all).
-on_host() {
-    [ -e /run/netns/"$NS" ] && ! locachy_in_netns "$NS"
-}
+on_host() { [ -e /run/netns/"$NS" ] && ! locachy_in_netns "$NS"; }
 
-# Wireless cards unblocked (rfkill soft), as at the start; a card that
-# refuses is said, never the end of the caller.
 unblock_wlan() {
     local r
     for r in /sys/class/rfkill/rfkill*; do
         [ "$(cat "$r/type" 2>/dev/null)" = wlan ] || continue
-        printf '0\n' 2>/dev/null >"$r/soft" ||
-            printf '<4>network-client: cannot unblock %s\n' "${r##*/}" >/dev/kmsg
+        printf '0\n' 2>/dev/null >"$r/soft" || printf '<4>network-client: cannot unblock %s\n' "${r##*/}" >/dev/kmsg
     done
 }
 
-# NetworkManager's sleep state (its D-Bus Sleep method, for suspend and
-# resume tracking): true, its devices deactivated; false, available again.
-# Already in that state is success; so is no NetworkManager (not started).
 nm_sleep() {
     local out
     out=$(dbus-send --system --print-reply --reply-timeout=5000 --dest=org.freedesktop.NetworkManager \
         /org/freedesktop/NetworkManager org.freedesktop.NetworkManager.Sleep "boolean:$1" 2>&1) && return 0
-    case $out in
-    *AlreadyAsleepOrAwake* | *ServiceUnknown* | *NameHasNoOwner*) return 0 ;;
-    esac
+    case $out in *AlreadyAsleepOrAwake* | *ServiceUnknown* | *NameHasNoOwner*) return 0 ;; esac
     printf 'network-client: NetworkManager Sleep %s: %s\n' "$1" "${out//$'\n'/ }" >&2
     return 1
 }

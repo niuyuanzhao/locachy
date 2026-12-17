@@ -614,6 +614,18 @@ def run_tests(scratch):
           transfer.size == len(payload) and transfer.hexdigest == digest and receipt.getvalue() == payload
           and progress[-1:] == [len(payload)])
 
+    url = "https://fixture.invalid/metadata"
+    with mock.patch.object(net.os, "geteuid", return_value=1000):
+        check("metadata fetch decodes bounded stdout as UTF-8",
+              net.fetch_https(url, policy=net.HttpsPolicy(curl=str(streamer), max_bytes=len(payload), max_time=5),
+                              text=True) == payload.decode())
+        try:
+            net.fetch_https(url, policy=net.HttpsPolicy(curl=str(streamer), max_bytes=32, max_time=5))
+        except net.TransferTooLarge as exc:
+            check("metadata fetch enforces its byte cap even if curl does not", "32 bytes" in str(exc))
+        else:
+            check("metadata fetch enforces its byte cap even if curl does not", False)
+
     bad_manifests = [
         ("dot-prefixed filename", dict(model_spec, filename=".hidden.tflite"), preproc_spec),
         ("path separator filename", dict(model_spec, filename="sub/model.tflite"), preproc_spec),

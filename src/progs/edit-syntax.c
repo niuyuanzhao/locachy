@@ -61,26 +61,52 @@ struct lang {
     const char *line_mark; /* as Kate's syntax definitions have them */
     int after_space;
     const char *start_mark, *end_mark;
+    /* Grammar node kinds (e.g. Python statements including their headers,
+     * and whole Markdown sections with subordinate headings). */
+    const char *folds;
 };
 
 static const struct lang langs[] = {
     { "Bash", "bash", "bash",
       "*.sh *.bash *.ebuild *.eclass *.exlib *.exheres-0 .bashrc .bash_profile .bash_login .profile .envrc PKGBUILD APKBUILD",
-      "sh bash dash ksh", "sh bash", "#", 1, NULL, NULL },
-    { "C", "c", "c", "*.c *.h", "", "c", "//", 1, "/*", "*/" },
+      "sh bash dash ksh", "sh bash", "#", 1, NULL, NULL,
+      "function_definition if_statement for_statement while_statement case_statement case_item "
+      "compound_statement subshell do_group heredoc_body array comment" },
+    { "C", "c", "c", "*.c *.h", "", "c", "//", 1, "/*", "*/",
+      "compound_statement field_declaration_list enumerator_list initializer_list "
+      "preproc_if preproc_ifdef comment argument_list parameter_list" },
     { "C++", "cpp", "cpp",
       "*.c++ *.cxx *.cpp *.cc *.C *.cu *.hh *.H *.h++ *.hxx *.hpp *.hcc *.cuh *.inl *.ino *.pde *.moc *.mpp *.ixx *.cppm *.cxxm *.c++m *.ccm",
-      "", "cpp", "//", 1, "/*", "*/" },
+      "", "cpp", "//", 1, "/*", "*/",
+      "compound_statement field_declaration_list enumerator_list initializer_list declaration_list "
+      "preproc_if preproc_ifdef comment argument_list parameter_list template_parameter_list "
+      "raw_string_literal requires_expression" },
     { "JavaScript", "javascript", "javascript", "*.js *.mjs *.cjs *.kwinscript *.julius", "node nodejs gjs",
-      "javascript javascriptreact", "//", 1, "/*", "*/" },
-    { "Lua", "lua", "lua", "*.lua *.rockspec", "lua luajit", "lua", "--", 0, "--[[", "]]" },
-    { "Markdown", "markdown", "markdown", "*.md *.mmd *.markdown *.md.html", "", "markdown", NULL, 0, "<!--", "-->" },
+      "javascript javascriptreact", "//", 1, "/*", "*/",
+      "statement_block class_body switch_body object object_pattern array array_pattern "
+      "arguments formal_parameters template_string comment" },
+    { "Lua", "lua", "lua", "*.lua *.rockspec", "lua luajit", "lua", "--", 0, "--[[", "]]",
+      "function_declaration function_definition if_statement elseif_statement else_statement "
+      "for_statement while_statement repeat_statement do_statement table_constructor comment string" },
+    { "Markdown", "markdown", "markdown", "*.md *.mmd *.markdown *.md.html", "", "markdown", NULL, 0, "<!--", "-->",
+      "section list_item fenced_code_block indented_code_block block_quote html_block" },
     { "Python", "python", "python", "*.py *.pyw *.pyi SConstruct SConscript *.FCMacro *.sage", "python python2 python3",
-      "python", "#", 1, NULL, NULL },
-    { "Tree-sitter Query", "query", "query", "*.scm", "", "query", ";", 0, NULL, NULL },
-    { "Rust", "rust", "rust", "*.rs", "", "rust", "//", 1, "/*", "*/" },
-    { "Vim", "vim", "vim", "*.vim .vimrc .gvimrc _vimrc .exrc", "", "vim", "\"", 0, NULL, NULL },
-    { "Vim Help", "vimdoc", "vimdoc", "", "", "help vimdoc", NULL, 0, NULL, NULL },
+      "python", "#", 1, NULL, NULL,
+      "function_definition class_definition if_statement elif_clause else_clause for_statement "
+      "while_statement try_statement except_clause finally_clause with_statement match_statement "
+      "case_clause list list_comprehension dictionary dictionary_comprehension set set_comprehension "
+      "tuple argument_list parameters parenthesized_expression string" },
+    { "Tree-sitter Query", "query", "query", "*.scm", "", "query", ";", 0, NULL, NULL,
+      "named_node predicate grouping list" },
+    { "Rust", "rust", "rust", "*.rs", "", "rust", "//", 1, "/*", "*/",
+      "block declaration_list field_declaration_list enum_variant_list match_block "
+      "use_list token_tree struct_expression array_expression tuple_expression arguments "
+      "parameters type_arguments type_parameters block_comment raw_string_literal" },
+    { "Vim", "vim", "vim", "*.vim .vimrc .gvimrc _vimrc .exrc", "", "vim", "\"", 0, NULL, NULL,
+      "function_definition if_statement for_statement while_statement try_statement "
+      "augroup_statement lua_statement python_statement ruby_statement" },
+    { "Vim Help", "vimdoc", "vimdoc", "", "", "help vimdoc", NULL, 0, NULL, NULL,
+      "section block codeblock column_heading" },
 };
 #define NLANGS ((int)(sizeof langs / sizeof langs[0]))
 #define MARKDOWN_INLINE NLANGS /* the loaded[] slot of markdown's inline grammar */
@@ -193,7 +219,6 @@ struct syntax {
     TSTree *tree;
     int dirty, off, partial;
     char off_why[128];
-    const char *last_capture;
     TSParser *inline_parser;   /* Markdown's */
     char *scratch;             /* a read across the buffer's gap */
     struct syntax_fold *folds;
@@ -659,38 +684,6 @@ static int holds(const struct loaded *l, const struct buffer *b, const TSQueryMa
     return 1;
 }
 
-/* Deliberately explicit: these are node kinds of the grammars in langs[],
- * not a promise that uninstalled KSyntaxHighlighting languages have parsers.
- * Python folds its statements (whose starts include the header), not `block`
- * nodes starting on the first body line. Markdown sections are grammar nodes
- * including their subordinate headings, not a textual heading/brace scan. */
-static const char *fold_types[] = {
-    /* Bash */ "function_definition if_statement for_statement while_statement case_statement case_item "
-               "compound_statement subshell do_group heredoc_body array comment",
-    /* C */ "compound_statement field_declaration_list enumerator_list initializer_list "
-            "preproc_if preproc_ifdef comment argument_list parameter_list",
-    /* C++ */ "compound_statement field_declaration_list enumerator_list initializer_list declaration_list "
-              "preproc_if preproc_ifdef comment argument_list parameter_list template_parameter_list "
-              "raw_string_literal requires_expression",
-    /* JavaScript */ "statement_block class_body switch_body object object_pattern array array_pattern "
-                     "arguments formal_parameters template_string comment",
-    /* Lua */ "function_declaration function_definition if_statement elseif_statement else_statement "
-              "for_statement while_statement repeat_statement do_statement table_constructor comment string",
-    /* Markdown */ "section list_item fenced_code_block indented_code_block block_quote html_block",
-    /* Python */ "function_definition class_definition if_statement elif_clause else_clause for_statement "
-                 "while_statement try_statement except_clause finally_clause with_statement match_statement "
-                 "case_clause list list_comprehension dictionary dictionary_comprehension set set_comprehension "
-                 "tuple argument_list parameters parenthesized_expression string",
-    /* Tree-sitter Query */ "named_node predicate grouping list",
-    /* Rust */ "block declaration_list field_declaration_list enum_variant_list match_block "
-               "use_list token_tree struct_expression array_expression tuple_expression arguments "
-               "parameters type_arguments type_parameters block_comment raw_string_literal",
-    /* Vim */ "function_definition if_statement for_statement while_statement try_statement "
-              "augroup_statement lua_statement python_statement ruby_statement",
-    /* Vim Help */ "section block codeblock column_heading",
-};
-_Static_assert(sizeof fold_types / sizeof fold_types[0] == NLANGS, "fold rules must match the grammar map");
-
 struct folding { struct syntax_fold *v; size_t n, cap; int failed; };
 
 static void add_fold(struct folding *f, struct buffer *b, size_t start, size_t end)
@@ -755,7 +748,7 @@ size_t syntax_folds(struct syntax *s, struct buffer *b, const struct syntax_fold
                 TSNode node = ts_tree_cursor_current_node(&walk);
                 const char *type = ts_node_type(node);
                 if (ts_node_is_named(node) && !ts_node_is_error(node) && !ts_node_is_missing(node) &&
-                    word_in(type, strlen(type), fold_types[s->lang], ' '))
+                    word_in(type, strlen(type), langs[s->lang].folds, ' '))
                     add_fold(&f, b, ts_node_start_byte(node), ts_node_end_byte(node));
                 if (f.failed) break;
                 if (ts_tree_cursor_goto_first_child(&walk)) continue;
@@ -806,21 +799,22 @@ static int by_place(const void *a, const void *b)
     return place ? place : x->seq < y->seq ? -1 : x->seq > y->seq;
 }
 
-/* The spans of query l over the tree's root in [start, end), node by node
- * the last pattern's, in the order to paint them. */
-static struct span *spans_of(const struct loaded *l, TSNode root, const struct buffer *b, size_t start, size_t end,
-                             size_t *count)
+/* Query and paint the root or an included Markdown inline tree. Capture
+ * order and clipping are identical; output is indexed from the view range. */
+static void paint_tree(const struct loaded *l, const TSTree *tree, const struct buffer *b,
+                       size_t from, size_t to, size_t start, size_t end, uint32_t *colour,
+                       uint8_t *styles, const char **names)
 {
     TSQueryCursor *cur = ts_query_cursor_new();
     size_t n = 0, size = 256;
     struct span *spans = malloc(size * sizeof *spans);
     if (!cur || !spans) {
         if (cur) ts_query_cursor_delete(cur);
-        free(spans); *count = 0;
-        return NULL;
+        free(spans);
+        return;
     }
-    ts_query_cursor_set_byte_range(cur, (uint32_t)start, (uint32_t)end);
-    ts_query_cursor_exec(cur, l->query, root);
+    ts_query_cursor_set_byte_range(cur, (uint32_t)from, (uint32_t)to);
+    ts_query_cursor_exec(cur, l->query, ts_tree_root_node(tree));
     TSQueryMatch m;
     uint32_t ci;
     while (ts_query_cursor_next_capture(cur, &m, &ci)) {
@@ -847,13 +841,6 @@ static struct span *spans_of(const struct loaded *l, TSNode root, const struct b
     }
     ts_query_cursor_delete(cur);
     qsort(spans, n, sizeof *spans, by_place);
-    *count = n;
-    return spans;
-}
-
-static void paint(const struct span *spans, size_t n, size_t start, size_t end, uint32_t *colour,
-                  uint8_t *styles, const char **names)
-{
     int light = colour && theme_is_light();
     uint32_t normal = light ? theme_rgb(THEME_FG, COLOUR_NORMAL) : COLOUR_NORMAL;
     for (size_t i = 0; i < n; i++) {
@@ -870,6 +857,7 @@ static void paint(const struct span *spans, size_t n, size_t start, size_t end, 
             if (names) names[k - start] = spans[i].name;
         }
     }
+    free(spans);
 }
 
 /* Markdown's inline nodes under the cursor's node in [start, end), each
@@ -894,10 +882,7 @@ static void paint_inline(struct syntax *s, const struct buffer *b, TSTreeCursor 
         TSInput input = { .payload = &r, .read = read_text, .encoding = TSInputEncodingUTF8 };
         TSTree *t = ts_parser_parse(s->inline_parser, NULL, input);
         if (t) {
-            size_t count;
-            struct span *spans = spans_of(in, ts_tree_root_node(t), b, MAX(ns, start), MIN(ne, end), &count);
-            paint(spans, count, start, end, colour, styles, names);
-            free(spans);
+            paint_tree(in, t, b, MAX(ns, start), MIN(ne, end), start, end, colour, styles, names);
             ts_tree_delete(t);
         }
     } while (ts_tree_cursor_goto_next_sibling(walk));
@@ -908,10 +893,7 @@ static int syntax_range(struct syntax *s, const struct buffer *buf, size_t from,
                         uint32_t *colour, unsigned char *styles, const char **names)
 {
     if (!s || s->off || !s->tree || !buf) return 0;
-    size_t count;
-    struct span *spans = spans_of(&loaded[s->lang], ts_tree_root_node(s->tree), buf, from, to, &count);
-    paint(spans, count, from, to, colour, styles, names);
-    free(spans);
+    paint_tree(&loaded[s->lang], s->tree, buf, from, to, from, to, colour, styles, names);
     if (s->inline_parser && loaded[MARKDOWN_INLINE].query) {
         TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
         paint_inline(s, buf, &walk, from, to, colour, styles, names);
@@ -930,11 +912,6 @@ int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t
         if (styles) styles[i] = 0;
     }
     return syntax_range(s, buf, from, to, colour, styles, NULL);
-}
-
-void syntax_colours(struct syntax *s, struct buffer *b, size_t start, size_t end, uint32_t *colour)
-{
-    syntax_paint(s, b, start, end, colour, NULL);
 }
 
 const char *syntax_capture_at(struct syntax *s, struct buffer *b, size_t at)

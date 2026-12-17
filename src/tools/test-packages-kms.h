@@ -65,7 +65,7 @@ static void packages_kms(void)
         snprintf(leaves[0], sizeof leaves[0], "libraw");
         snprintf(leaves[1], sizeof leaves[1], "chmlib");
         page = HOST;
-        draw();
+        ui_app_draw(&main_app);
         CHECK(ui_hit_at(2, screen_rows() - 2) == HIT_KEY + '/');
         int lit = 0;
         for (uint32_t y = top + 4 * glyph_h; y < top + 5 * glyph_h; y++) {
@@ -83,7 +83,7 @@ static void packages_kms(void)
         verify_outputs(1);
 
         kms_ui_mode(1024, 768);
-        draw();
+        ui_app_draw(&main_app);
         kms_keys[0] = K_SHOWN; kms_keys[1] = 'y'; kms_key_at = 0;
         CHECK(yes("Apply?"));
         CHECK(kms_has_hit(HIT_BTN_BASE + 0));
@@ -98,14 +98,14 @@ static void packages_kms(void)
         active_form = &f;
         kms_keys[0] = 'x'; kms_keys[1] = K_SHOWN; kms_keys[2] = 'y'; kms_keys[3] = '\n';
         kms_key_at = 0;
-        CHECK(pkg_form_action(FID(F_ARGUMENTS, 0), '\n', 0, 0, &f) == 1 && strcmp(f.arguments, "xy") == 0);
+        CHECK(pkg_form_action(FID(F_ARGUMENTS, 0), '\n', 0, 0, &f) == 1 && strcmp(f.config.arguments, "xy") == 0);
         active_form = NULL;
         CHECK(width == 1280 && height == 720);
         verify_outputs(1);
         resized_scale = 1.5;
         int scaled = dup(card);
         CHECK(scaled >= 0 && screen_take(scaled));
-        draw();
+        ui_app_draw(&main_app);
         say("packages scale: %.2f, font %ux%u, bar %u, cells %dx%d", scale, glyph_w, glyph_h, bar_h, cols, rows);
         CHECK(width == 1280 && height == 720 && glyph_h == 28 && bar_h == 42);
         CHECK(screen_cols() == 91 && screen_rows() == 25);

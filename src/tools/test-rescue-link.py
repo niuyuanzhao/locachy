@@ -92,7 +92,9 @@ class LinkTests(unittest.TestCase):
             def cmd(args, **kwargs):
                 seen.append((args, kwargs))
                 return subprocess.CompletedProcess(args, 0, hashed + b"\n", b"")
-            with patch.object(link, "ROOT", root), patch.object(link, "secure_directory", lambda p: p.mkdir(exist_ok=True)), \
+            secure_directory = link.secure_directory
+            with patch.object(link, "ROOT", root), \
+                    patch.object(link, "secure_directory", lambda p: secure_directory(p, uid=os.geteuid())), \
                     patch.object(Path, "read_bytes", read), patch.object(link, "command", cmd):
                 link.private_auth(b" exact-password ")
             self.assertEqual(seen[0][0], ["openssl", "passwd", "-6", "-stdin"])

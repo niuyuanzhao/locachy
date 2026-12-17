@@ -123,8 +123,13 @@ int main(int argc, char **argv)
     char socket_path[512];
     snprintf(socket_path, sizeof socket_path, "%s/ipc.sock", argv[2]);
     assert(setenv("LOCACHY_CLIPBOARD_SOCKET", socket_path, 1) == 0);
-    assert(setenv("XDG_RUNTIME_DIR", argv[2], 1) == 0);
-    assert(setenv("WAYLAND_DISPLAY", "does-not-exist", 1) == 0);
+    /* Keep this pathname within sockaddr_un even when the runner's output directory is deep. */
+    char wayland_dir[] = "/tmp/locachy-clipboard-test.XXXXXX";
+    assert(mkdtemp(wayland_dir));
+    struct sockaddr_un wayland = { .sun_family = AF_UNIX };
+    snprintf(wayland.sun_path, sizeof wayland.sun_path, "%s/display", wayland_dir);
+    assert(unsetenv("XDG_RUNTIME_DIR") == 0);
+    assert(setenv("WAYLAND_DISPLAY", wayland.sun_path, 1) == 0);
     pid_t pid = fork();
     if (!pid) { execl(argv[1], argv[1], "--limit", "1048576", (char *)NULL); _exit(127); }
     assert(pid > 0);
@@ -170,6 +175,21 @@ int main(int argc, char **argv)
     text_is("recovered", 9, 0);
     puts("PASS oversized input is rejected without poisoning the local service");
     terminal(socket_path);
+
+    /* Create the absolute Wayland endpoint after the service has gone offline. */
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(listener >= 0 && bind(listener, (struct sockaddr *)&wayland, sizeof wayland) == 0 &&
+           listen(listener, 1) == 0);
+    struct pollfd watching = { .fd = listener, .events = POLLIN };
+    assert(poll(&watching, 1, 3000) == 1 && (watching.revents & POLLIN));
+    int peer = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    assert(peer >= 0);
+    close(peer);
+    close(listener);
+    assert(unlink(wayland.sun_path) == 0 && rmdir(wayland_dir) == 0);
+    text_is("no terminal", 11, 0);
+    puts("PASS offline IPC survives a late absolute Wayland socket and disconnect");
+
     assert(kill(pid, SIGTERM) == 0);
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);

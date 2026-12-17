@@ -319,7 +319,7 @@ class Registration(unittest.TestCase):
         self.assertIn("no FAT ESP mounted", result.stdout)
         self.assertNotIn("UNSAFE-WRITE", result.stdout)
         self.assertEqual(self.image.read_bytes(), b"MZ\x00test")
-        self.assertLess(boot.index('# An old directory under /efi'), boot.index('cp -p "$esp/locachy/locachy.efi"'))
+        self.assertLess(boot.index('# An old directory under /efi'), boot.index('set -- -p "$esp/locachy/locachy.efi"'))
 
     def windows_first(self):
         with contextlib.redirect_stdout(io.StringIO()):

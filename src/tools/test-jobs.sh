@@ -418,9 +418,14 @@ check "security, TPM and Secure Boot steps inherited the domain" \
     sh -c "grep -qx $sp \"$t/domains\" && grep -qx $tp \"$t/domains\" && grep -qx $sb \"$t/domains\""
 
 # One at a time, in order.
-a=$(id_of "$(J submit pkg-install slow)")
-b=$(id_of "$(J submit pkg-remove fail)")
-c=$(id_of "$(J submit repos-rank)")
+a_reply=$(J submit pkg-install slow)
+a=$(id_of "$a_reply")
+b_reply=$(J submit pkg-remove fail)
+b=$(id_of "$b_reply")
+c_reply=$(J submit repos-rank)
+c=$(id_of "$c_reply")
+check "submit replies report immediate dispatch and queue position" \
+    test "$a_reply / $b_reply / $c_reply" = "ok $a 0 / ok $b 1 / ok $c 2"
 check "the first runs at once, the others wait in order" \
     test "$(field "$a" 3) $(field "$a" 5) $(field "$b" 3) $(field "$b" 5) $(field "$c" 5)" = "running 0 queued 1 2"
 repeat=$(id_of "$(J submit pkg-remove fail)")
@@ -557,6 +562,30 @@ check "started again after its job ended" start_service
 check "the job that ended meanwhile is done" wait_state "$s" done
 u=$(id_of "$(J submit pkg-install fail)")
 check "and the queue runs again" wait_state "$u" failed
+# Deliver SIGTERM and SIGCHLD in the same signal drain: the completion is
+# recorded, but the queue must not advance until the service starts again.
+term_job=$(id_of "$(J submit pkg-install slow)")
+term_next=$(id_of "$(J submit pkg-sync)")
+started "$term_job"
+runner=$(grep "^runner=" "$t/jobs/$term_job.state" | cut -d= -f2)
+kill -STOP "$svc"
+touch "$t/release-$term_job"
+runner_stat=
+for _ in $(seq 100); do
+    IFS= read -r runner_stat <"/proc/$runner/stat" || break
+    [[ $runner_stat == *") Z "* ]] && break
+    sleep 0.05
+done
+runner_status=${runner_stat#*) }
+check "SIGCHLD is pending before SIGTERM" test "${runner_status%% *}" = Z
+kill -TERM "$svc"; kill -CONT "$svc"; wait "$svc"; st=$?
+check "the service ends cleanly with SIGTERM and SIGCHLD pending" test "$st" = 0
+check "the exiting service saved the completion without dispatching" \
+    sh -c "grep -qx state=done \"$t/jobs/$term_job.state\" && grep -qx state=queued \"$t/jobs/$term_next.state\""
+check "the next job did not start before restart" test "$(lines "^start $term_next ")" = 0
+check "the service restarts and dispatches the pending job" start_service
+check "the pending job runs only after restart" wait_state "$term_next" done
+
 # Images: copied at acceptance. The tool runs on the copy and the digest is the
 # one accepted; a copy changed afterwards does not run; a cancelled copy leaves
 # nothing; a link, or a file over 64 MiB, is refused.

@@ -119,8 +119,8 @@ static void protocol(void)
     CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 0.5, 1.0) > 0 && extdisplay_button_json(s, sizeof s, 275, 1, 0, 0) < 0);
     CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 1.5, 0) < 0);
     CHECK(extdisplay_pointer_json(s, sizeof s, 0, 1) > 0 && extdisplay_pointer_json(s, sizeof s, -0.1, 0) < 0);
-    CHECK(extdisplay_scroll_json(s, sizeof s, -7.5, 0.25, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER) > 0 && strstr(s, "\"dx\":-7.5000"));
-    CHECK(extdisplay_scroll_json(s, sizeof s, 0, 0, 5, 1) < 0 && extdisplay_scroll_json(s, sizeof s, 1e9, 0, 2, 1) < 0);
+    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, -7.5, 0.25, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER) > 0 && strstr(s, "\"dx\":-7.5000"));
+    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, 0, 0, 5, 1) < 0 && extdisplay_scroll_json(s, sizeof s, NULL, 1e9, 0, 2, 1) < 0);
     CHECK(extdisplay_cancel_json(s, sizeof s) > 0 && strcmp(s, "{\"type\":\"cancel\",\"scope\":\"all\"}") == 0);
     /* capsLock is offered in hello.input (and only then), and the offer reads back exactly. */
     uint32_t offered = 0;
@@ -137,9 +137,6 @@ static void protocol(void)
                                       &offered) < 0);
     CHECK(extdisplay_caps_lock_toggle_json(s, sizeof s) > 0 && strcmp(s, "{\"type\":\"capsLockToggle\"}") == 0);
     CHECK(extdisplay_caps_lock_toggle_json(s, 8) < 0);
-    CHECK(extdisplay_input_droppable("{\"type\":\"capsLockState\",\"caps\":true}",
-                                     sizeof "{\"type\":\"capsLockState\",\"caps\":true}" - 1) == 0);
-    CHECK(extdisplay_input_droppable("{\"type\":\"capsLockToggle\"}", sizeof "{\"type\":\"capsLockToggle\"}" - 1) == 0);
     CHECK(extdisplay_dimensions(4096, 4096, NULL) == 0 && extdisplay_dimensions(4097, 1, NULL) < 0);
 }
 
@@ -728,6 +725,15 @@ static void worker_caps(const char *path)
                         "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\"]}") == 0);
     CHECK(peer_send(&w, cfg) == 0);
     CHECK(ipc_expect(&w, EXTDISPLAY_IPC_ACTIVE, &m) == 0 && m.width == 0);
+    /* Both private input opcodes forward the same JSON payload bytes to the peer. */
+    enum extdisplay_ipc_op op;
+    char input[EXTDISPLAY_IPC_TEXT];
+    CHECK(extdisplay_pointer_input_json(input, sizeof input, &op, 0.5, 0.5, 0, 0, 0) > 0 &&
+          op == EXTDISPLAY_IPC_INPUT_MOTION);
+    CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_INPUT_MOTION, input, 0) == 0);
+    CHECK(peer_next(&w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, input) == 0);
+    CHECK(extdisplay_cancel_json(input, sizeof input) > 0 && ipc_send_op(&w, EXTDISPLAY_IPC_INPUT, input, 0) == 0);
+    CHECK(peer_next(&w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, input) == 0);
     CHECK(peer_send(&w, "{\"type\":\"capsLockState\",\"caps\":true}") == 0);
     CHECK(ipc_expect_failed(&w, "parse-err") == 0);
     rig_stop(&w);
@@ -752,7 +758,7 @@ int main(int argc, char **argv)
 #ifdef __linux__
     } else if (argc == 3 && strcmp(argv[1], "worker") == 0) {
         worker_caps(argv[2]);
-        printf("%s: extdisplay worker Caps Lock cases\n", failures ? "FAIL" : "PASS");
+        printf("%s: extdisplay worker handshake and input cases\n", failures ? "FAIL" : "PASS");
 #endif
     } else {
         protocol();

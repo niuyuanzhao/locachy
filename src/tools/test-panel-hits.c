@@ -1,11 +1,11 @@
-/* The status blocks' click areas from the real panel_draw. Fonts are made
- * in memory (no font files are read); status text is fixed.
- * gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Isrc/base/include -Isrc/base src/tools/test-panel-hits.c */
+/* The status blocks' click areas from the real panel draw, run by
+ * test-interaction-regressions.sh. Fonts are made in memory; status text is fixed. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "base.h"
+#include "session.h"
 #undef TABLET_STATE
 #define TABLET_STATE "/nonexistent"
 #include "../base/panel.c"
@@ -14,8 +14,20 @@
 #include "../base/psf.c"
 #include "../base/text.c"
 
-static int with_bluetooth = 1;
+static int with_bluetooth = 1, with_sharing;
 static int fields_calls, compact_calls;
+
+int base_periph_status(const char *state_path, const char *pid_path, struct periph_status *s)
+{
+    assert(!state_path && !pid_path);
+    *s = (struct periph_status){0};
+    if (with_sharing) {
+        s->active = 1;
+        base_copy_z(s->label, sizeof s->label, "Share HID");
+        base_copy_z(s->detail, sizeof s->detail, "Exporting to a paired controller client");
+    }
+    return 0;
+}
 
 void base_status(const char *ime, char *out, size_t size)
 {
@@ -44,6 +56,10 @@ int base_status_fields(struct status_fields *s)
     snprintf(s->temp, sizeof s->temp, "52C");
     snprintf(s->time, sizeof s->time, "03:18:51");
     snprintf(s->date, sizeof s->date, "Tue 2026-10-20");
+    struct periph_status ps;
+    base_periph_status(NULL, NULL, &ps);
+    base_copy_z(s->periph, sizeof s->periph, ps.label);
+    base_copy_z(s->periph_detail, sizeof s->periph_detail, ps.detail);
     return 0;
 }
 
@@ -247,5 +263,39 @@ int main(void)
     int tm_ni = find(cc_narrow.hits, cc_narrow.nhits, PANEL_BLOCK_TIME);
     if (tm_ni >= 0) assert(cc_narrow.hits[tm_ni].x1 < cc_narrow.hits[cc_ni].x0);
     puts("PASS can_cc = 1 places PANEL_BLOCK_CC at the far-right edge (right of TIME) on wide and 420px bars");
+
+    struct panel_snapshot share_snap;
+    struct panel_layout share_layout;
+    assert(!cc_snap.status_fields.periph[0]);
+    assert(find(cc_wide.hits, cc_wide.nhits, PANEL_BLOCK_PERIPH) < 0);
+    assert(find(cc_narrow.hits, cc_narrow.nhits, PANEL_BLOCK_PERIPH) < 0);
+    with_sharing = 1;
+    const struct { int w, h, compact; } share_cases[] = {
+        { 1920, 36, 0 }, { 420, 36, 0 }, { 420, 60, 0 }, { 420, 36, 1 },
+    };
+    for (size_t i = 0; i < sizeof share_cases / sizeof *share_cases; i++) {
+        int w = share_cases[i].w, h = share_cases[i].h;
+        panel_snapshot_take(&share_snap, "home", "", "RAW", share_cases[i].compact);
+        assert(strcmp(share_snap.status_fields.periph, "Share HID") == 0);
+        share_snap.can_cc = share_snap.can_notes = 1;
+        panel_snapshot_draw(&share_snap, px, w, h, w, 0, &share_layout);
+        int k = find(share_layout.hits, share_layout.nhits, PANEL_BLOCK_PERIPH);
+        assert(k >= 0);
+        const struct panel_hit *badge = &share_layout.hits[k];
+        assert(badge->x0 >= share_layout.mid_x1 && badge->x0 < badge->x1 && badge->x1 <= w);
+        assert(px[(h / 2) * w + badge->x0] == theme_argb(THEME_ACCENT, 0xFF46669Au));
+        for (int j = 0; j < share_layout.nhits; j++)
+            if (j != k) assert(share_layout.hits[j].x1 <= badge->x0 || share_layout.hits[j].x0 >= badge->x1);
+    }
+    with_sharing = 0;
+    panel_snapshot_take(&share_snap, "home", "", "RAW", 1);
+    panel_snapshot_draw(&share_snap, px, 420, 36, 420, 0, &share_layout);
+    assert(share_layout.nhits == 1 && find(share_layout.hits, share_layout.nhits, PANEL_BLOCK_PERIPH) < 0);
+    puts("PASS live sharing has a highlighted click area on wide, narrow, large-font and compact bars; idle has none");
+    const char *program, *page;
+    assert(base_native_for_block(PANEL_BLOCK_PERIPH, &program, &page));
+    assert(strcmp(program, "settings") == 0 && strcmp(page, "peripherals") == 0);
+    assert(base_native_validate(base_native_find(program), page, 0));
+    puts("PASS peripheral sharing clicks target the allowed Settings peripherals page");
     return 0;
 }

@@ -1,13 +1,13 @@
 """AUR metadata lookup only; package recipes are never evaluated here."""
 import argparse
 import heapq
+from itertools import chain
 import json
 from pathlib import Path
 import os
 import re
 import subprocess
 import sys
-import time
 from urllib.parse import quote, urlencode
 
 sys.dont_write_bytecode = True
@@ -48,10 +48,7 @@ def fetch(url, net=None):
     policy = network.HttpsPolicy(max_time=30, max_bytes=upstream.MAX_FILE_BYTES, cwd="/",
                                  netns_policy=lsys.in_net if net is None and os.geteuid() == 0 else net)
     try:
-        # curl enforces the byte cap; the subprocess adapter enforces the outer deadline.
-        return network.fetch_https(url, policy=policy, text=True, capture=lambda cmd, *, cwd, deadline, **_:
-                                   subprocess.run(cmd, capture_output=True, cwd=cwd,
-                                                  timeout=max(0, deadline - time.monotonic())))
+        return network.fetch_https(url, policy=policy, text=True)
     except network.TransferError as exc:
         raise RuntimeError(f"the AUR did not answer: {exc}") from exc
 
@@ -86,32 +83,21 @@ def format_provider_choices(ambiguous):
     return ("\n".join(lines) + "\n") if lines else ""
 
 
-def parse_dep(dep):
+def dep_satisfied_by(dep, pkg_name, pkg_version="", provides=()):
     text = dep.strip()
     match = _DEP_RE.fullmatch(text)
-    if match:
-        return match[1], match[2] or "", match[3] or ""
-    return re.split(r"[<>=]", text, maxsplit=1)[0], "", ""
-
-
-def dep_satisfied_by(dep, pkg_name, pkg_version="", provides=()):
-    dep_name, op, req_ver = parse_dep(dep)
-    versions = [pkg_version] if pkg_name == dep_name else []
-    for entry in provides or ():
-        p_name, _, p_ver = entry.partition("=")
-        if p_name == dep_name:
-            versions.append(p_ver)
-    if not versions:
-        return False
-    if not op:
-        return True
-    for cand in versions:
-        if not cand:
+    name, op, required = match.groups() if match else (re.split(r"[<>=]", text, maxsplit=1)[0], None, None)
+    aliases = ((offered, version) for offered, _, version in (p.partition("=") for p in provides or ()))
+    for offered, version in chain(((pkg_name, pkg_version),), aliases):
+        if offered != name:
             continue
-        ver = cand.split("-", 1)[0] if ("-" not in req_ver and "-" in cand) else cand
-        cmp = vercmp(ver, req_ver)
-        if {">=": cmp >= 0, "<=": cmp <= 0, "=": cmp == 0, ">": cmp > 0, "<": cmp < 0}[op]:
+        if not op:
             return True
+        if version:
+            candidate = version if "-" in required else version.split("-", 1)[0]
+            cmp = vercmp(candidate, required)
+            if {">=": cmp >= 0, "<=": cmp <= 0, "=": cmp == 0, ">": cmp > 0, "<": cmp < 0}[op]:
+                return True
     return False
 
 
@@ -124,7 +110,14 @@ def _rpc_results(url, net, get):
     return results
 
 
-def rpc_info(names, *, strict=False, net=None, get=None):
+def rpc_info(names, *, strict=False, net=None, get=None, by_provides=False):
+    if by_provides:
+        if len(names) < 2:
+            return []
+        results = _rpc_results(f"{AUR}/rpc/v5/search/{quote(names, safe='')}?by=provides", net, get)
+        return sorted({pkg["Name"] for pkg in results
+                       if isinstance(pkg, dict) and isinstance(pkg.get("Name"), str)
+                       and upstream.NAME_RE.fullmatch(pkg["Name"])})
     names = sorted(set(names))
     answers = []
     for i in range(0, len(names), 100):
@@ -141,15 +134,6 @@ def rpc_info(names, *, strict=False, net=None, get=None):
     return answers
 
 
-def rpc_provides(dep_name, *, net=None, get=None):
-    if len(dep_name) < 2:
-        return []
-    results = _rpc_results(f"{AUR}/rpc/v5/search/{quote(dep_name, safe='')}?by=provides", net, get)
-    return sorted({pkg["Name"] for pkg in results
-                   if isinstance(pkg, dict) and isinstance(pkg.get("Name"), str)
-                   and upstream.NAME_RE.fullmatch(pkg["Name"])})
-
-
 def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None, known_roots=(), net=None, get=None):
     spec_list = list(dict.fromkeys(specs))
     if not spec_list:
@@ -163,7 +147,7 @@ def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None,
             continue
         to_fetch.add(bare)
         if bare not in root_bares and bare not in provides_cache:
-            provides_cache[bare] = rpc_provides(bare, net=net, get=get)
+            provides_cache[bare] = rpc_info(bare, net=net, get=get, by_provides=True)
             to_fetch.update(provides_cache[bare])
     info_by_name = {pkg["Name"]: pkg for pkg in rpc_info(to_fetch, net=net, get=get)}
     # An exact root its own package satisfies resolves to it; the providers of
@@ -180,7 +164,7 @@ def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None,
             resolved[spec] = pkg
             explicit_by_name[pkg["Name"]] = pkg
         elif bare not in provides_cache:
-            provides_cache[bare] = rpc_provides(bare, net=net, get=get)
+            provides_cache[bare] = rpc_info(bare, net=net, get=get, by_provides=True)
             fallback_fetch.update(n for n in provides_cache[bare] if n not in info_by_name)
     info_by_name.update((pkg["Name"], pkg) for pkg in rpc_info(fallback_fetch, net=net, get=get))
     explicit_pool = explicit_by_name.values()
@@ -189,16 +173,13 @@ def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None,
         if spec in resolved:
             continue
         bare = dependency_name(spec)
-        explicit_matches = [
-            p for p in explicit_pool
-            if dep_satisfied_by(spec, p["Name"], p.get("Version", ""), p.get("Provides", ()))
-        ]
+        satisfies = lambda p, s=spec: dep_satisfied_by(s, p["Name"], p.get("Version", ""), p.get("Provides", ()))
+        explicit_matches = list(filter(satisfies, explicit_pool))
         if len(explicit_matches) == 1:
             resolved[spec] = explicit_matches[0]
             continue
-        candidates = [info_by_name[n] for n in ({bare} | set(provides_cache.get(bare, ()))) if n in info_by_name]
-        matches = [p for p in candidates
-                   if dep_satisfied_by(spec, p["Name"], p.get("Version", ""), p.get("Provides", ()))]
+        candidates = {bare, *provides_cache.get(bare, ())} & info_by_name.keys()
+        matches = list(filter(satisfies, (info_by_name[n] for n in candidates)))
         if not matches:
             missing.append(spec)
             continue

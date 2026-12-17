@@ -683,7 +683,7 @@ static void run(const char *what, const int *keys)
     nwanted = 0;
     pending_prov.count = 0;
     prov_auto_open = 0;
-    job = job_watch.id = 0;
+    job_watch.id = 0;
     job_watch.next = 0;
     job_kind[0] = job_log[0] = '\0';
     job_argv[0] = NULL;
@@ -767,7 +767,7 @@ int main(int argc, char **argv)
         .flags = UI_LOG_CR_REPLACE | UI_LOG_SANITIZE | UI_LOG_KEEP_RAW_COPY,
     }, NULL) == 0);
     snprintf(job_log, sizeof job_log, "%s", D("jobs/progress.log"));
-    assert(refresh_log() == 1 && refresh_log() == 0);
+    assert(ui_log_tail_path(&job_output, job_log) == 1 && ui_log_tail_path(&job_output, job_log) == 0);
     assert(!strcmp(ui_log_text(&job_output, 1), "new progress\nfinal partial"));
     ui_log_dispose(&job_output);
     job_log[0] = '\0';
@@ -1177,19 +1177,19 @@ int main(int argc, char **argv)
         .flags = UI_LOG_CR_REPLACE | UI_LOG_SANITIZE | UI_LOG_KEEP_RAW_COPY,
     }, NULL) == 0);
     snprintf(job_log, sizeof job_log, "%s", D("jobs/long.log"));
-    assert(refresh_log() == 1);
+    assert(ui_log_tail_path(&job_output, job_log) == 1);
     const char *got_long = ui_log_line(&job_output, 0, NULL);
     assert(got_long && strlen(got_long) == 315 && strstr(got_long, "TAIL_MARKER_320") != NULL);
-    /* Also render through pkg_draw_body into textsel (SHOWN_COLS == 512) and
+    /* Also render through the package pane into textsel (SHOWN_COLS == 512) and
      * triple-click the log line to verify textsel_put received all 315 bytes. */
     terminal_new(340, ROWS);
     screen_open(BASE_FONT);
     show_log = 1;
     nwanted = 0;
     pending_prov.count = 0;
-    job = 0;
+    job_watch.id = 0;
     job_result = 0;
-    draw();
+    ui_app_draw(&main_app);
     int long_row = -1;
     for (int r = 0; r < ROWS; r++) {
         struct pointer_event pe = { .col = 4, .row = r, .button = BTN_LEFT, .pressed = 1, .clicks = 3 };
@@ -1760,7 +1760,7 @@ int main(int argc, char **argv)
                             '\n', K_DOWN, K_DOWN, '\n', END };
     step = 0;
     edit_container_with("racer", NULL);
-    assert(notice_error && strstr(notice, "changed since this form was opened") &&
+    assert(pkg_notice.role == THEME_ERROR && strstr(pkg_notice.text, "changed since this form was opened") &&
            has("conf/racer.conf", "command=\"/usr/bin/other\"") && !has("conf/racer.conf", "/usr/bin/sl\"\n"));
     puts("PASS a Save over a change made since the form was opened: refused, the other writer's bytes kept");
 
@@ -1771,7 +1771,7 @@ int main(int argc, char **argv)
                             '\n', K_DOWN, K_DOWN, '\n', END };
     step = 0;
     edit_container_with("racer", NULL);
-    assert(notice_error && strstr(notice, "is being started or built") && has("conf/racer.conf", racer));
+    assert(pkg_notice.role == THEME_ERROR && strstr(pkg_notice.text, "is being started or built") && has("conf/racer.conf", racer));
     assert(flock(busy, LOCK_UN) == 0 && close(busy) == 0);
     puts("PASS a Save while the container's control.lock is held: told so, nothing written");
 
@@ -1779,7 +1779,7 @@ int main(int argc, char **argv)
                             '\n', END };
     step = 0;
     edit_container_with("racer", NULL);
-    assert(!notice_error && strstr(notice, "racer saved") && has("conf/racer.conf", "package=\"sl\""));
+    assert(pkg_notice.role != THEME_ERROR && strstr(pkg_notice.text, "racer saved") && has("conf/racer.conf", "package=\"sl\""));
     puts("PASS an unchanged configuration saved over its snapshot");
     unlink(D("conf/racer.conf"));
 

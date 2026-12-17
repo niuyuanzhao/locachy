@@ -51,7 +51,6 @@ void edit_filesearch_free(struct edit_filesearch *); /* kill + reap worker if ac
  * Files over 64 MiB and searches over 100000 matches / 64 MiB of results stop
  * or skip with a visible diagnostic. Paths are never silently truncated. */
 struct edit_filesearch_stats { size_t files, binary, skipped, errors; };
-struct edit_filesearch_stats edit_filesearch_stats(const struct edit_filesearch *);
 const char *edit_filesearch_warning(const struct edit_filesearch *);
 
 #include "edit-file.h"

@@ -390,20 +390,20 @@ static void test_app_matching(void)
     snprintf(st.q.text, st.q.size, "FIRE");
     st.tab = TAB_APPS;
     rebuild_view(&st);
-    CHECK(st.view_count == 1);
+    CHECK(st.list.count == 1);
     CHECK(st.view[0].source == RES_APP);
     CHECK(strcmp(st.apps[st.view[0].app_idx].id, "firefox") == 0);
 
     /* Keyword match ("pdf" -> View). */
     snprintf(st.q.text, st.q.size, "pdf");
     rebuild_view(&st);
-    CHECK(st.view_count >= 1);
+    CHECK(st.list.count >= 1);
     CHECK(strcmp(st.apps[st.view[0].app_idx].id, "view") == 0);
 
     /* Exact match ranks above substring match ("set" -> Settings). */
     snprintf(st.q.text, st.q.size, "Settings");
     rebuild_view(&st);
-    CHECK(st.view_count >= 1);
+    CHECK(st.list.count >= 1);
     CHECK(strcmp(st.apps[st.view[0].app_idx].id, "settings") == 0);
 
     search_state_free(&st);
@@ -451,16 +451,16 @@ static void test_deduplication(void)
     snprintf(st.q.text, st.q.size, "budget");
     st.tab = TAB_ALL;
     rebuild_view(&st);
-    CHECK(st.view_count == 2);
+    CHECK(st.list.count == 2);
 
     st.tab = TAB_FILES;
     rebuild_view(&st);
-    CHECK(st.view_count == 1);
+    CHECK(st.list.count == 1);
     CHECK(strcmp(st.view[0].name, "budget.pdf") == 0);
 
     st.tab = TAB_CONTENT;
     rebuild_view(&st);
-    CHECK(st.view_count == 2);
+    CHECK(st.list.count == 2);
 
     search_state_free(&st);
     printf("PASS layer 1/2 deduplication and filter tabs\n");
@@ -569,12 +569,12 @@ static void pump_socket_until(struct search_state *st, int (*done_fn)(const stru
 
 static int done_has_layer1(const struct search_state *st)
 {
-    return st->daemon_count >= 2 && st->query_inflight == 1;
+    return st->daemon_count >= 2 && st->request == REQUEST_QUERY;
 }
 
 static int done_query_finished(const struct search_state *st)
 {
-    return !st->query_inflight;
+    return st->request != REQUEST_QUERY;
 }
 
 static int done_has_any_hit(const struct search_state *st)
@@ -607,20 +607,21 @@ static void test_live_socket_streaming(void)
     struct search_state st;
     search_state_init(&st, "/nonexistent-dir-search-ui-test");
     snprintf(st.home_dir, sizeof st.home_dir, "/home/u");
+    struct ui_app app = { .custom_frame = 1, .on_frame = draw_search, .on_input = search_input, .arg = &st };
 
     /* 1. Stream Layer 1 first, verify immediate visibility before Layer 2 arrives. */
     snprintf(st.q.text, st.q.size, "report");
     st.q.caret = strlen(st.q.text);
-    schedule_query(&st, 1);
+    schedule_query(&st, QUERY_NOW);
 
     pump_socket_until(&st, done_has_layer1, 1000);
     CHECK(st.daemon_count == 2);
-    CHECK(st.query_inflight == 1);
+    CHECK(st.request == REQUEST_QUERY);
     CHECK(st.stats.known == 1 && st.stats.files == 12480 && st.stats.docs == 640);
 
     /* Now let Layer 2 + E finish streaming. */
     pump_socket_until(&st, done_query_finished, 1000);
-    CHECK(!st.query_inflight);
+    CHECK(st.request != REQUEST_QUERY);
     CHECK(st.daemon_count == 3); /* report.pdf deduplicated + report-raw.bin + summary.md */
     int saw_enriched_report = 0, saw_summary = 0;
     for (size_t i = 0; i < st.daemon_count; i++) {
@@ -637,7 +638,7 @@ static void test_live_socket_streaming(void)
     CHECK(saw_summary == 1);
 
     /* Render frame with live results to exercise drawing + compact path logic. */
-    ui_app_draw(&(struct ui_app){ .custom_frame = 1, .on_frame = draw_search, .arg = &st });
+    ui_app_draw(&app);
     CHECK(g_flush_count > 0);
     CHECK(strcmp(g_last_bar, "search") == 0);
 
@@ -645,17 +646,22 @@ static void test_live_socket_streaming(void)
      * then immediately type "fast" and confirm stale hits are discarded. */
     snprintf(st.q.text, st.q.size, "slow");
     st.q.caret = 4;
-    schedule_query(&st, 1);
+    schedule_query(&st, QUERY_NOW);
     pump_socket_until(&st, done_has_any_hit, 1000);
     CHECK(st.daemon_count == 1 && strcmp(st.daemon_hits[0].name, "stale-slow.txt") == 0);
 
-    /* Supersede with "fast" while "slow" is still in flight on the server. */
+    /* Supersede "slow" during debounce: keep the visible partial results but
+     * disconnect before the old daemon can stream another line. */
     snprintf(st.q.text, st.q.size, "fast");
     st.q.caret = 4;
-    schedule_query(&st, 1);
+    st.last_edit_ms = base_monotonic_ms();
+    schedule_query(&st, QUERY_EDIT);
+    CHECK(st.pending_at_ms && st.request == REQUEST_IDLE && st.sock_fd == -1);
+    CHECK(st.daemon_count == 1 && strcmp(st.daemon_hits[0].name, "stale-slow.txt") == 0);
+    schedule_query(&st, QUERY_DUE);
     pump_socket_until(&st, done_query_finished, 1000);
 
-    CHECK(!st.query_inflight);
+    CHECK(st.request != REQUEST_QUERY);
     CHECK(st.daemon_count == 1);
     CHECK(strcmp(st.daemon_hits[0].name, "fast-hit.txt") == 0);
 
@@ -674,12 +680,12 @@ static void test_live_socket_streaming(void)
 
     search_state_init(&st, "/nonexistent-dir-search-ui-test");
     snprintf(st.q.text, st.q.size, "set");
-    schedule_query(&st, 1);
+    schedule_query(&st, QUERY_NOW);
     CHECK(st.daemon_down == 1);
-    CHECK(st.view_count >= 1);
+    CHECK(st.list.count >= 1);
     CHECK(st.view[0].source == RES_APP);
     CHECK(strcmp(st.apps[st.view[0].app_idx].id, "settings") == 0);
-    ui_app_draw(&(struct ui_app){ .custom_frame = 1, .on_frame = draw_search, .arg = &st });
+    ui_app_draw(&app);
     search_state_free(&st);
 
     unsetenv("LOCACHY_SEARCH_SOCK");
@@ -697,6 +703,7 @@ static void test_interaction_and_keys(void)
     struct search_state st;
     search_state_init(&st, "/nonexistent-dir-search-ui-test");
     snprintf(st.home_dir, sizeof st.home_dir, "/home/u");
+    struct ui_app app = { .custom_frame = 1, .on_frame = draw_search, .on_input = search_input, .arg = &st };
 
     /* Compact parent path helper check. */
     char cp[256];
@@ -709,38 +716,41 @@ static void test_interaction_and_keys(void)
 
     /* Tab / Shift+Tab cycles All -> Apps -> Files -> Content -> All. */
     CHECK(st.tab == TAB_ALL);
-    handle_key(&st, '\t', 0);
+    ui_app_step(&app, '\t', 0);
     CHECK(st.tab == TAB_APPS);
-    handle_key(&st, '\t', 0);
+    ui_app_step(&app, '\t', 0);
     CHECK(st.tab == TAB_FILES);
-    handle_key(&st, '\t', 0);
+    ui_app_step(&app, '\t', 0);
     CHECK(st.tab == TAB_CONTENT);
-    handle_key(&st, '\t', 0);
+    ui_app_step(&app, '\t', 0);
     CHECK(st.tab == TAB_ALL);
-    handle_key(&st, '\t', KEYS_SHIFT);
+    ui_app_step(&app, '\t', KEYS_SHIFT);
     CHECK(st.tab == TAB_CONTENT);
-    handle_key(&st, '\t', 0);
+    ui_app_step(&app, '\t', 0);
     CHECK(st.tab == TAB_ALL);
 
     /* Type query -> Esc clears query without quitting; second Esc closes. */
-    handle_key(&st, 'a', 0);
-    handle_key(&st, 'b', 0);
+    ui_app_step(&app, 'a', 0);
+    ui_app_step(&app, 'b', 0);
     CHECK(strcmp(st.q.text, "ab") == 0);
-    handle_key(&st, 27, 0);
+    ui_app_step(&app, K_BOL, 0);
+    ui_app_step(&app, 'q', 0);
+    CHECK(strcmp(st.q.text, "qab") == 0 && !st.quit);
+    ui_app_step(&app, K_EOL, 0);
+    CHECK(st.q.caret == strlen(st.q.text));
+    ui_app_step(&app, 27, 0);
     CHECK(st.q.text[0] == '\0' && !st.quit);
-    handle_key(&st, 27, 0);
+    ui_app_step(&app, 27, 0);
     CHECK(st.quit == 1);
 
     /* Reset and verify Ctrl+Q and K_CLOSE quit immediately even with non-empty query. */
     st.quit = 0;
-    handle_key(&st, 'x', 0);
+    ui_app_step(&app, 'x', 0);
     CHECK(st.q.text[0] == 'x');
-    handle_key(&st, 'q' & 0x1F, KEYS_CTRL);
-    CHECK(st.quit == 1);
+    CHECK(ui_app_step(&app, 'q' & 0x1F, KEYS_CTRL) == UI_APP_QUIT);
 
     st.quit = 0;
-    handle_key(&st, K_CLOSE, 0);
-    CHECK(st.quit == 1);
+    CHECK(ui_app_step(&app, K_CLOSE, 0) == UI_APP_QUIT);
 
     /* Verify F1 help overlay opens and returns cleanly when Esc is pressed inside it. */
     st.quit = 0;
@@ -748,7 +758,7 @@ static void test_interaction_and_keys(void)
     g_script_len = 1;
     g_script_pos = 0;
     g_help_calls = 0;
-    handle_key(&st, K_F1, 0);
+    ui_app_step(&app, K_F1, 0);
     CHECK(!st.quit);
     CHECK(g_script_pos == 1);
 
@@ -759,15 +769,15 @@ static void test_interaction_and_keys(void)
     snprintf(st.q.text, st.q.size, "doc");
     struct search_result fh;
     CHECK(search_parse_line("R 1 doc\t/home/u/Work/spec.pdf\tspec.pdf\t", &fh, NULL) == PROTO_HIT);
-    daemon_hits_clear(&st);
+    st.daemon_count = 0;
     CHECK(daemon_hits_add(&st, &fh) == 1);
     st.tab = TAB_FILES;
     rebuild_view(&st);
-    CHECK(st.view_count == 1);
+    CHECK(st.list.count == 1);
 
     g_open_calls = 0;
     g_opened_target[0] = '\0';
-    handle_key(&st, 'o' & 0x1F, KEYS_CTRL);
+    ui_app_step(&app, 'o' & 0x1F, KEYS_CTRL);
     CHECK(g_open_calls == 1);
     CHECK(strcmp(g_opened_target, "/home/u/Work") == 0);
     CHECK(st.quit == 1);
@@ -776,7 +786,7 @@ static void test_interaction_and_keys(void)
     st.quit = 0;
     g_open_calls = 0;
     g_opened_target[0] = '\0';
-    handle_key(&st, '\n', 0);
+    ui_app_step(&app, '\n', 0);
     CHECK(g_open_calls == 1);
     CHECK(strcmp(g_opened_target, "/home/u/Work/spec.pdf") == 0);
     CHECK(st.quit == 1);
@@ -788,7 +798,7 @@ static void test_interaction_and_keys(void)
     st.tab = TAB_ALL;
     st.q.text[0] = '\0';
     rebuild_view(&st);
-    ui_app_draw(&(struct ui_app){ .custom_frame = 1, .on_frame = draw_search, .arg = &st });
+    ui_app_draw(&app);
     CHECK(st.card_x > 0 && st.card_y > 1 && st.card_w == 86);
 
     /* Click on [Apps] tab inside the centered card (tab_row = card_y + 2, after "[All] "). */
@@ -798,15 +808,29 @@ static void test_interaction_and_keys(void)
     g_ptr.button = BTN_LEFT;
     g_ptr.pressed = 1;
     g_ptr.clicks = 1;
-    handle_pointer(&st);
+    ui_app_step(&app, K_POINTER, 0);
     CHECK(st.tab == TAB_APPS);
 
     /* Mouse wheel down moves selection forward. */
-    int before_sel = st.sel;
+    int before_sel = st.list.selected;
     memset(&g_ptr, 0, sizeof g_ptr);
     g_ptr.wheel = -1;
-    handle_pointer(&st);
-    CHECK(st.sel > before_sel);
+    ui_app_step(&app, K_POINTER, 0);
+    CHECK(st.list.selected == before_sel + 3);
+
+    /* A double click opens the visible result. */
+    st.tab = TAB_CONTENT;
+    ui_edit_reset(&st.q, "doc");
+    CHECK(search_parse_line("R 2 doc\t/home/u/Work/spec.pdf\tspec.pdf\tsnippet", &fh, NULL) == PROTO_HIT);
+    CHECK(daemon_hits_add(&st, &fh) == 1);
+    rebuild_view(&st);
+    ui_app_draw(&app);
+    struct ui_rect hit = ui_list_item_rect(&st.list, 0);
+    CHECK(hit.rows == 2);
+    g_ptr = (struct pointer_event){ .col = hit.col, .row = hit.row + 1, .button = BTN_LEFT, .pressed = 1, .clicks = 2 };
+    g_open_calls = 0;
+    CHECK(ui_app_step(&app, K_POINTER, 0) == UI_APP_EXIT);
+    CHECK(g_open_calls == 1 && !strcmp(g_opened_target, "/home/u/Work/spec.pdf"));
 
     /* Click outside the centered card on framebuffer dismisses search. */
     st.quit = 0;
@@ -816,13 +840,13 @@ static void test_interaction_and_keys(void)
     g_ptr.button = BTN_LEFT;
     g_ptr.pressed = 1;
     g_ptr.clicks = 1;
-    handle_pointer(&st);
+    ui_app_step(&app, K_POINTER, 0);
     CHECK(st.quit == 1);
 
     /* On Wayland, the floating layer surface is already centered; card fills window area. */
     setenv("LOCACHY_BACKEND", "wayland", 1);
     st.quit = 0;
-    ui_app_draw(&(struct ui_app){ .custom_frame = 1, .on_frame = draw_search, .arg = &st });
+    ui_app_draw(&app);
     CHECK(st.card_x == 0 && st.card_y == 1 && st.card_w == g_cols && st.card_h == g_rows - 1);
     unsetenv("LOCACHY_BACKEND");
 
