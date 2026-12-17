@@ -63,8 +63,9 @@ if [ -f "$runtime/usr/include/rime_api.h" ] && [ -f "$runtime/usr/lib/librime.so
         -o "$out/bin/ime"
     for test in ime-width ime; do
         cp -a "$runtime/var/lib/locachy/rime" "$out/$test-user"
-        cp "$src/base/rime/default.custom.yaml" "$src/base/rime/easy_en.schema.yaml" \
-           "$src/base/rime/rime_frost.custom.yaml" "$out/$test-user/"
+        python3 -I "$src/link/locachy-ime-deploy" --prepare-only --source "$src" \
+            --user-dir "$out/$test-user" --shared-dir "$runtime/usr/share/rime-data" \
+            --words "$runtime/usr/share/dict/words"
         rm -f "$out/$test-user/build/default.yaml"
         bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --ro-bind "$out/en-rc.conf" /etc/locachy/rc.conf \
             --proc /proc --dev /dev --tmpfs /tmp --bind "$out" /tmp/work /tmp/work/bin/$test /tmp/work/$test-user

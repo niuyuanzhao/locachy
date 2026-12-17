@@ -625,22 +625,41 @@ class LocalPackages(unittest.TestCase):
         self.assertTrue(pkg.rebuild_locachy())
         self.assertEqual(calls, []) # built against the host as it is
         make = ["sh", os.path.join(str(self.src), "make.sh"), "--boot", "x86-64-v2", "x86-64-v2"]
+        make_force = ["sh", os.path.join(str(self.src), "make.sh"), "--boot", "--force", "x86-64-v2", "x86-64-v2"]
         self.assertTrue(pkg.rebuild_locachy(force=True))
-        self.assertEqual(calls, [make]) # no CPU recorded: the level's
+        self.assertEqual(calls, [make_force]) # no CPU recorded: the level's
         calls.clear()
         self.cpu.write_text("ivybridge\n")
         self.assertTrue(pkg.rebuild_locachy(force=True))
-        self.assertEqual(calls, [make[:-1] + ["ivybridge"]])
+        self.assertEqual(calls, [make_force[:-1] + ["ivybridge"]])
         calls.clear()
         self.cpu.unlink()
         self.assertTrue(pkg.rebuild_locachy(force=True))
-        self.assertEqual(calls, [make])
+        self.assertEqual(calls, [make_force])
         self.built_host.write_text("host-older\n")
         self.assertEqual(pkg.apply_target("locachy", [("locachy", "rebuild", "its programs", "", "")]), 0)
-        self.assertEqual(calls, [make, make])
+        self.assertEqual(calls, [make_force, make])
         self.patch("on_host_root", lambda: False) # a container's or a build's root
         self.assertTrue(pkg.rebuild_locachy(force=True))
         self.assertEqual(len(calls), 2)
+
+    def test_ime_deploy_subcommand_forces_redeploy_and_requires_root(self):
+        calls = []
+        self.patch("run", lambda cmd, net=False: calls.append(cmd) or 0)
+        with mock.patch.object(os, "geteuid", return_value=0), \
+             mock.patch.object(sys, "argv", ["locachy-pkg", "ime-deploy"]), \
+             self.assertRaises(SystemExit) as ended:
+            pkg.main()
+        self.assertEqual(ended.exception.code, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], ["python3", "-I"])
+        self.assertTrue(calls[0][2].endswith("/locachy-ime-deploy"))
+        self.assertEqual(calls[0][3:], ["--force"])
+        with mock.patch.object(os, "geteuid", return_value=1000), \
+             mock.patch.object(sys, "argv", ["locachy-pkg", "ime-deploy"]), \
+             self.assertRaises(SystemExit) as refused:
+            pkg.main()
+        self.assertIn("needs root", str(refused.exception))
 
     def test_rebuild_cli_is_queued_and_external_hook_does_not_wait(self):
         accepted = []

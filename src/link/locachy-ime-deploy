@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""locachy-ime-deploy: atomic Rime deployment and reload for LOCachy.
+
+Filters schema_list in default.custom.yaml to schemas actually installed in
+shared_dir/user_dir so deployment never fails on an uninstalled schema, stages
+rime_deployer in a private sibling directory, swaps build/ atomically, and
+signals locachy-bar on the live host root.
+"""
+import argparse
+import errno
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+_HERE = Path(__file__).resolve().parent
+sys.path[:0] = [d for d in (str(_HERE), "/usr/local/lib/locachy") if d not in sys.path]
+import locachy_config as cfg  # noqa: E402
+import locachy_jobs  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
+
+_SCHEMA_RE = re.compile(r"^(\s*-\s*schema:\s*)([A-Za-z0-9_.-]+)(\s*(?:#.*)?)$")
+_DICT_RE = re.compile(r"^\s*dictionary:\s*([A-Za-z0-9_.-]+)\s*(?:#.*)?$", re.M)
+
+
+def _write_if_changed(dst: Path, data: bytes) -> None:
+    try:
+        if dst.is_file() and not dst.is_symlink() and dst.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    cfg.atomic_write_bytes(dst, data, mode=0o644)
+
+
+def sync_sources(rime_src: Path, user_dir: Path, shared_dir: Path, words_file: Path) -> list[tuple[str, bool, bool]]:
+    """Sync shipped schemas/customs and render default.custom.yaml for installed schemas."""
+    user_dir.mkdir(parents=True, exist_ok=True)
+    for src_schema in sorted(rime_src.glob("*.schema.yaml")):
+        dst_schema = user_dir / src_schema.name
+        m_dict = _DICT_RE.search(src_schema.read_text(encoding="utf-8"))
+        dict_name = m_dict.group(1) if m_dict else ""
+        dict_ok = not dict_name or (shared_dir / f"{dict_name}.dict.yaml").is_file() or (
+            shared_dir / "build" / f"{dict_name}.table.bin").is_file()
+        if dict_name and not dict_ok:
+            dst_dict = user_dir / f"{dict_name}.dict.yaml"
+            if words_file.is_file():
+                stale = not (dst_dict.is_file() and not dst_dict.is_symlink()
+                             and dst_dict.stat().st_mtime >= words_file.stat().st_mtime)
+                if stale:
+                    seen, entries = set(), []
+                    with words_file.open(encoding="utf-8", errors="ignore") as f:
+                        for raw in f:
+                            w = raw.strip()
+                            wl = w.lower()
+                            if w.isalpha() and len(w) >= 2 and wl not in seen:
+                                seen.add(wl)
+                                weight = max(100, 100000 - len(wl) * 1500) + (5000 if w.islower() else 0)
+                                entries.append(f"{wl}\t{w}\t{weight}")
+                    hdr = f'---\nname: {dict_name}\nversion: "0.1"\nsort: by_weight\nuse_preset_vocabulary: false\n...\n'
+                    cfg.atomic_write_bytes(dst_dict, (hdr + "\n".join(entries) + "\n").encode("utf-8"), mode=0o644)
+                dict_ok = True
+            elif dst_dict.is_file():
+                dict_ok = True
+        if dict_ok:
+            _write_if_changed(dst_schema, src_schema.read_bytes())
+        else:
+            dst_schema.unlink(missing_ok=True)
+    for src_custom in sorted(rime_src.glob("*.custom.yaml")):
+        if src_custom.name == "default.custom.yaml":
+            continue
+        dst_custom = user_dir / src_custom.name
+        if (shared_dir / f"{src_custom.name[:-len('.custom.yaml')]}.schema.yaml").is_file():
+            _write_if_changed(dst_custom, src_custom.read_bytes())
+        else:
+            dst_custom.unlink(missing_ok=True)
+    out_lines, active, in_list, picked_shared = [], [], False, False
+    for line in (rime_src / "default.custom.yaml").read_text(encoding="utf-8").splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped == "schema_list:":
+            in_list = True
+            out_lines.append(line)
+            continue
+        if in_list:
+            if m := _SCHEMA_RE.match(line.rstrip("\r\n")):
+                sid = m.group(2)
+                is_local = (user_dir / f"{sid}.schema.yaml").is_file()
+                if is_local or ((shared_dir / f"{sid}.schema.yaml").is_file() and not picked_shared):
+                    picked_shared = picked_shared or not is_local
+                    active.append((sid, is_local, (user_dir / f"{sid}.custom.yaml").is_file()))
+                    out_lines.append(line)
+                continue
+            if stripped and not stripped.startswith("#"):
+                in_list = False
+        out_lines.append(line)
+    _write_if_changed(user_dir / "default.custom.yaml", "".join(out_lines).encode("utf-8"))
+    return active
+
+
+def compute_stamp(user_dir: Path, shared_dir: Path, librime: Path, deployer: Path, plugins_dir: Path) -> str:
+    """Hash librime, deployer, plugins, shared Rime data, and user YAML inputs."""
+    entries = []
+    if librime.exists() and (real := librime.resolve()).is_file():
+        st = real.stat()
+        entries.append(f"engine:{real} {st.st_size} {st.st_mtime_ns}")
+    if deployer.exists():
+        st = deployer.stat()
+        entries.append(f"deployer:{st.st_size} {st.st_mtime_ns}")
+    if plugins_dir.is_dir():
+        for p in plugins_dir.iterdir():
+            if p.name.endswith(".so") and p.is_file():
+                st = p.stat()
+                entries.append(f"plugin:{p.name} {st.st_size} {st.st_mtime_ns}")
+    if shared_dir.is_dir():
+        for p in shared_dir.rglob("*"):
+            if p.is_file():
+                st = p.stat()
+                entries.append(f"data:{p.relative_to(shared_dir).as_posix()} {st.st_size} {st.st_mtime_ns}")
+    for p in user_dir.glob("*.yaml"):
+        if p.is_file() and not p.is_symlink():
+            entries.append(f"user:{p.name} {cfg.sha256_file(p)}")
+    entries.sort()
+    return hashlib.sha256(("\n".join(entries) + "\n").encode("utf-8")).hexdigest()
+
+
+def _missing_outputs(build_dir: Path, shared_dir: Path, active: list[tuple[str, bool, bool]]) -> list[str]:
+    missing = [] if (build_dir / "default.yaml").is_file() else ["default.yaml"]
+    for sid, is_local, has_custom in active:
+        built_schema = build_dir / f"{sid}.schema.yaml"
+        if not built_schema.is_file():
+            missing.append(f"{sid}.schema.yaml")
+            continue
+        in_tr, prism, dic = False, "", ""
+        for line in built_schema.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if not line[0].isspace():
+                in_tr = s == "translator:"
+            elif in_tr:
+                if s.startswith("prism:"):
+                    prism = s.split(":", 1)[1].split("#", 1)[0].strip().strip("'\"")
+                elif s.startswith("dictionary:"):
+                    dic = s.split(":", 1)[1].split("#", 1)[0].strip().strip("'\"")
+        prism_name = prism or dic
+        if not prism_name:
+            continue
+        has_prism = (build_dir / f"{prism_name}.prism.bin").is_file() or (
+            not is_local and not has_custom and (shared_dir / "build" / f"{prism_name}.prism.bin").is_file())
+        if not has_prism:
+            missing.append(f"{prism_name}.prism.bin")
+    return missing
+
+
+def _signal_bar() -> None:
+    try:
+        here, pid1 = os.stat("/"), os.stat("/proc/1/root")
+    except OSError:
+        return
+    if (here.st_dev, here.st_ino) != (pid1.st_dev, pid1.st_ino):
+        return
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit() and lsys.read_text_or(entry / "comm") == "locachy-bar":
+            try:
+                p_root = os.stat(entry / "root")
+                if (p_root.st_dev, p_root.st_ino) == (here.st_dev, here.st_ino):
+                    os.kill(int(entry.name), signal.SIGHUP)
+            except OSError:
+                pass
+
+
+def deploy(args) -> int:
+    """Sync, atomically build/swap /var/lib/locachy/rime/build, and signal locachy-bar."""
+    os.umask(0o022)
+    if args.hook:
+        try:
+            on_host = os.environ.get("LOCACHY_RESCUE_TARGET") == "1" or locachy_jobs.execution_mode() != "offline"
+        except (OSError, RuntimeError, ValueError):
+            on_host = False
+        if not on_host:
+            return 0
+    deployer = Path(args.deployer)
+    if not args.prepare_only and not (deployer.is_file() and os.access(deployer, os.X_OK)):
+        if args.force:
+            print(f"locachy-ime-deploy: {deployer} is not installed", file=sys.stderr)
+            return 1
+        return 0
+    rime_src = Path(args.source) / "base/rime"
+    if not (rime_src / "default.custom.yaml").is_file():
+        print(f"locachy-ime-deploy: missing Rime templates in {rime_src}", file=sys.stderr)
+        return 1
+    user_dir, shared_dir = Path(args.user_dir), Path(args.shared_dir)
+    user_dir.mkdir(parents=True, exist_ok=True)
+    deployed = False
+    with cfg.file_lock(user_dir / ".deploy.lock"):
+        active = sync_sources(rime_src, user_dir, shared_dir, Path(args.words))
+        if args.prepare_only:
+            return 0
+        if not active:
+            print(f"locachy-ime-deploy: no installed Rime schemas in {shared_dir}; skipping build", file=sys.stderr)
+            return 0
+        stamp = compute_stamp(user_dir, shared_dir, Path(args.librime), deployer, Path(args.plugins_dir))
+        ver = next((ln.split(":", 1)[1].strip() for ln in lsys.read_text_or(args.rime_pc).splitlines()
+                    if ln.startswith("Version:")), "")
+        build_dir = user_dir / "build"
+        need = (args.force or bool(_missing_outputs(build_dir, shared_dir, active))
+                or lsys.read_text_or(build_dir / ".shared-stamp") != stamp
+                or (bool(ver) and lsys.read_text_or(build_dir / ".librime-version") != ver))
+        if need:
+            stage = Path(tempfile.mkdtemp(prefix=".deploy.", dir=user_dir))
+            try:
+                for p in user_dir.glob("*.yaml"):
+                    if p.is_file() and not p.is_symlink():
+                        shutil.copy2(p, stage / p.name)
+                res = subprocess.run([str(deployer), "--build", str(stage), str(shared_dir)],
+                                     capture_output=True, text=True)
+                if res.returncode != 0:
+                    detail = (res.stderr or res.stdout or "").strip()
+                    print(f"locachy-ime-deploy: rime_deployer --build failed (exit {res.returncode})"
+                          + (f":\n{detail}" if detail else ""), file=sys.stderr)
+                    return 1
+                stage_build = stage / "build"
+                for sid, is_local, _ in active:
+                    if is_local and not (stage_build / f"{sid}.prism.bin").is_file():
+                        cres = subprocess.run([str(deployer), "--compile", str(stage / f"{sid}.schema.yaml"),
+                                               str(stage), str(shared_dir)], capture_output=True, text=True)
+                        if cres.returncode != 0:
+                            detail = (cres.stderr or cres.stdout or "").strip()
+                            print(f"locachy-ime-deploy: rime_deployer --compile {sid} failed (exit {cres.returncode})"
+                                  + (f":\n{detail}" if detail else ""), file=sys.stderr)
+                            return 1
+                if missing := _missing_outputs(stage_build, shared_dir, active):
+                    print("locachy-ime-deploy: incomplete build (missing: " + ", ".join(missing) + ")", file=sys.stderr)
+                    return 1
+                (stage_build / ".shared-stamp").write_text(stamp + "\n", encoding="utf-8")
+                if ver:
+                    (stage_build / ".librime-version").write_text(ver + "\n", encoding="utf-8")
+                os.chmod(stage_build, 0o755)
+                for p in stage_build.iterdir():
+                    if p.is_file() and not p.is_symlink():
+                        os.chmod(p, 0o644)
+                if not build_dir.exists():
+                    os.rename(stage_build, build_dir)
+                else:
+                    try:
+                        cfg.exchange_paths(stage_build, build_dir)
+                    except (OSError, RuntimeError) as exc:
+                        if isinstance(exc, OSError) and exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                            raise
+                        backup = stage / "build.old"
+                        os.rename(build_dir, backup)
+                        try:
+                            os.rename(stage_build, build_dir)
+                        except OSError:
+                            os.rename(backup, build_dir)
+                            raise
+                lsys.sync_directory(user_dir)
+                deployed = True
+                print("locachy-ime-deploy: deployed " + ", ".join(sid for sid, _, _ in active), flush=True)
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+    if not args.no_signal and (deployed or args.force):
+        _signal_bar()
+    return 0
+
+
+def main(argv=None) -> int:
+    default_src = str(_HERE.parent) if (_HERE.parent / "base/rime/default.custom.yaml").is_file() else "/usr/local/src/locachy"
+    p = argparse.ArgumentParser(prog="locachy-ime-deploy")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--hook", action="store_true")
+    p.add_argument("--prepare-only", action="store_true")
+    p.add_argument("--no-signal", action="store_true")
+    p.add_argument("--source", default=default_src)
+    p.add_argument("--user-dir", default="/var/lib/locachy/rime")
+    p.add_argument("--shared-dir", default="/usr/share/rime-data")
+    p.add_argument("--words", default="/usr/share/dict/words")
+    p.add_argument("--deployer", default="/usr/bin/rime_deployer")
+    p.add_argument("--librime", default="/usr/lib/librime.so")
+    p.add_argument("--plugins-dir", default="/usr/lib/rime-plugins")
+    p.add_argument("--rime-pc", default="/usr/lib/pkgconfig/rime.pc")
+    return deploy(p.parse_args(argv))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

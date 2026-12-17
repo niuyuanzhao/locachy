@@ -98,9 +98,21 @@ commits the letters exactly as typed, or the completion Tab moved to, and is
 then typed itself. Digits never select in English; Chinese mode keeps its
 digit selection. Switching the mode or locking Caps commits the word too.
 A window on the shared display (term, view) starts no Rime of its own: the
-bar is the input method of every window there. `tools/test-ime-keys.c` covers
+bar is the input method of every window there. `link/locachy-ime-deploy`
+generates `/var/lib/locachy/rime/default.custom.yaml` from the schemas actually
+installed (picking the first installed Chinese schema plus `easy_en` when a
+word list is available), builds Rime's compiled data in a private staging
+directory, swaps `/var/lib/locachy/rime/build` atomically, and sends `SIGHUP`
+to `locachy-bar`; on failure the previous build stays intact and `rime_deployer`
+errors are reported. It runs during `make.sh` and from pacman's
+`93-locachy-ime-deploy.hook` whenever Rime data, plugins, `librime` or the word
+list change on the live host. To force a manual redeploy and reload at any
+time, run `sudo locachy-pkg ime-deploy` (or `sudo locachy-pkg rebuild --force`
+for a full rebuild plus forced redeploy). `tools/test-ime-keys.c` covers
 the modes with a double of Rime's session; `test-ime.c` and the bar's
-`test-bar-keyboard.c` (in `test-input-delivery.sh`) with real Rime.
+`test-bar-keyboard.c` (in `test-input-delivery.sh`) with real Rime;
+`tools/test-ime-deploy.py` covers deployment, schema filtering, atomic failure
+preservation, and the hook.
 
 ## Who reads the keyboard
 

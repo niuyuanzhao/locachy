@@ -64,6 +64,8 @@
 #                                              by pacman after any package changes
 #   /etc/pacman.d/hooks/92-locachy-runtime.hook  udev and system D-Bus reload their
 #                                              configuration after a package changes it
+#   /etc/pacman.d/hooks/93-locachy-ime-deploy.hook  Rime input method data deployed
+#                                              atomically after Rime/word-list changes
 # With --boot, also process 1, and then the boot files (locachy-boot: in
 # /usr/local/lib/locachy/boot/, and on the ESP if it is mounted; only needed
 # when init/ or base/ as linked into process 1 change; they take effect at
@@ -75,11 +77,12 @@ set -eu
 # mode explicitly.
 umask 022
 
-level= cpu= check=
+level= cpu= check= force_mode=
 boot_mode=0
 while [ $# -gt 0 ]; do
     case $1 in
     --boot) boot_mode=1 ;;
+    --force) force_mode=1 ;;
     --check)
         [ $# -ge 2 ] || { echo "usage: make.sh --check OUT [LEVEL [CPU]]" >&2; exit 2; }
         check=$2
@@ -91,7 +94,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -z "$check" ] || level=${level:-x86-64}
-[ -n "$level" ] || { echo "usage: make.sh [--boot] LEVEL [CPU] | make.sh --check OUT [LEVEL [CPU]]" >&2; exit 2; }
+[ -n "$level" ] || { echo "usage: make.sh [--boot] [--force] LEVEL [CPU] | make.sh --check OUT [LEVEL [CPU]]" >&2; exit 2; }
 cpu=${cpu:-$level}
 
 src=$(cd "$(dirname "$0")" && pwd)
@@ -418,64 +421,9 @@ if [ -x /usr/local/bin/edit ]; then
     install -m 644 "$src/progs/edit-languages.json" /usr/local/share/locachy/edit/languages.json
 fi
 
-# The input method's data (Rime), deployed again when it or Rime changed.
-rime_redeployed=0
-if [ -n "$IME_CFLAGS" ] && [ -x /usr/bin/rime_deployer ]; then
-    rime_dir=/var/lib/locachy/rime rime_data=/usr/share/rime-data rime_changed=0
-    mkdir -p "$rime_dir"
-    for rf in default.custom.yaml easy_en.schema.yaml; do
-        cmp -s "$src/base/rime/$rf" "$rime_dir/$rf" 2>/dev/null || { cp "$src/base/rime/$rf" "$rime_dir/$rf"; rime_changed=1; }
-    done
-    if [ -f "$rime_data/rime_frost.schema.yaml" ]; then
-        cmp -s "$src/base/rime/rime_frost.custom.yaml" "$rime_dir/rime_frost.custom.yaml" 2>/dev/null ||
-            { cp "$src/base/rime/rime_frost.custom.yaml" "$rime_dir/rime_frost.custom.yaml"; rime_changed=1; }
-    elif [ -f "$rime_dir/rime_frost.custom.yaml" ]; then
-        rm -f "$rime_dir/rime_frost.custom.yaml"
-        rime_changed=1
-    fi
-    if [ ! -f "$rime_dir/easy_en.dict.yaml" ] && [ -f /usr/share/dict/words ]; then
-        python3 "$src/base/rime/build_dict.py" /usr/share/dict/words "$rime_dir/easy_en.dict.yaml"
-    fi
-    # Redeploy whenever our config, /usr/share/rime-data, or librime/plugins changed.
-    rime_shared_stamp=$({
-        rime_so=$(readlink -f /usr/lib/librime.so 2>/dev/null || true)
-        [ -z "$rime_so" ] || [ ! -f "$rime_so" ] || stat -c 'engine:%n %s %Y' "$rime_so" 2>/dev/null || true
-        stat -L -c 'deployer:%s %Y' /usr/bin/rime_deployer 2>/dev/null || true
-        [ ! -d /usr/lib/rime-plugins ] || find -L /usr/lib/rime-plugins -maxdepth 1 -type f -name '*.so' -printf 'plugin:%f %s %T@\n' 2>/dev/null || true
-        [ ! -d "$rime_data" ] || find "$rime_data" -type f \( -name '*.bin' -o -name '*.yaml' -o -name '*.gram' -o -name '*.lua' \) -printf 'data:%P %s %T@\n' 2>/dev/null || true
-    } | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)
-    [ -z "$rime_shared_stamp" ] || [ "$rime_shared_stamp" = "$(cat "$rime_dir/build/.shared-stamp" 2>/dev/null || true)" ] || rime_changed=1
-    [ ! -f "$rime_data/rime_frost.schema.yaml" ] || [ -f "$rime_dir/build/rime_frost.prism.bin" ] || rime_changed=1
-    if [ "$rime_changed" = 1 ] || [ ! -f "$rime_dir/build/default.yaml" ] || [ ! -f "$rime_dir/build/easy_en.prism.bin" ]; then
-        rm -rf "$rime_dir/build"
-        rime_deployer --build "$rime_dir" "$rime_data" >/dev/null || true
-        rime_deployer --compile "$rime_dir/easy_en.schema.yaml" "$rime_dir" "$rime_data" >/dev/null || true
-        rime_ok=1
-        for check_pair in "default.yaml:" "easy_en.prism.bin:$rime_dir/easy_en.dict.yaml" "rime_frost.prism.bin:$rime_data/rime_frost.schema.yaml"; do
-            _out=${check_pair%%:*} _req=${check_pair#*:}
-            if { [ -z "$_req" ] || [ -f "$_req" ]; } && [ ! -f "$rime_dir/build/$_out" ]; then
-                rime_ok=0; echo "make: Rime: build/$_out was not made" >&2
-            fi
-        done
-        if [ "$rime_ok" = 1 ]; then
-            [ -z "$rime_shared_stamp" ] || printf '%s\n' "$rime_shared_stamp" >"$rime_dir/build/.shared-stamp"
-            rime_ver=$(sed -n 's/^Version:[[:space:]]*//p' /usr/lib/pkgconfig/rime.pc 2>/dev/null | head -n 1)
-            [ -z "$rime_ver" ] || printf '%s\n' "$rime_ver" >"$rime_dir/build/.librime-version"
-        else
-            echo "make: Rime's deployment is incomplete: the input method may offer no candidates until the next build" >&2
-        fi
-        rime_redeployed=1
-    fi
-fi
-
 # The system's name, in place of the (unowned) symlink to Arch's.
 rm -f /etc/os-release
 install -m 644 "$src/link/os-release" /etc/os-release
-if [ "$rime_redeployed" = 1 ] && [ "$(stat -L -c %d:%i / 2>/dev/null)" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null)" ]; then
-    for _proc in /proc/[0-9]*; do
-        [ -r "$_proc/comm" ] && [ "$(cat "$_proc/comm" 2>/dev/null || true)" = locachy-bar ] && kill -HUP "${_proc#/proc/}" 2>/dev/null || true
-    done
-fi
 # The framebuffer programs that open files (open.c's program:NAME): the
 # .desktop file of each that is built (its Exec). rc.conf's program_NAME
 # entries for them are offered with its defaults below.
@@ -642,7 +590,7 @@ done
 for f in link-client user-shell network-client audio-client bluetooth-client \
     tailscale-client tailnet-ssh-client clash-client tor-client tor-enforce rclone-client \
     udev-client bus-client ntp-client timezone-client code-oss compute-client \
-    locachy-pacman-guard locachy-runtime-hook gestures gaming-session; do
+    locachy-pacman-guard locachy-runtime-hook locachy-ime-deploy gestures gaming-session; do
     install -m 755 "$src/link/$f" "$lib/$f"
 done
 for f in locachy-tpm locachy-security locachy-firmware locachy-app locachy-net \
@@ -684,6 +632,7 @@ for spec in \
     "644:90-locachy-boot.hook:/etc/pacman.d/hooks/90-locachy-boot.hook" \
     "644:91-locachy-rebuild.hook:/etc/pacman.d/hooks/91-locachy-rebuild.hook" \
     "644:92-locachy-runtime.hook:/etc/pacman.d/hooks/92-locachy-runtime.hook" \
+    "644:93-locachy-ime-deploy.hook:/etc/pacman.d/hooks/93-locachy-ime-deploy.hook" \
     "644:89-locachy-pacman-guard.hook:/etc/pacman.d/hooks/89-locachy-pacman-guard.hook" \
     "644:pam.d/locachy-lock:/etc/pam.d/locachy-lock" \
     "644:pam.d/locachy-lock-fingerprint:/etc/pam.d/locachy-lock-fingerprint" \
@@ -827,10 +776,24 @@ if [ -f /etc/locachy/keyboards.conf ]; then
             echo "make: no key table for keymap $k (keyboards.conf)" >&2
     done
 fi
+# The input method's data (Rime), deployed atomically via the shared helper.
+ime_rc=0
+if [ -n "$IME_CFLAGS" ] && [ -x /usr/bin/rime_deployer ]; then
+    python3 -I "$src/link/locachy-ime-deploy" ${force_mode:+--force} --source "$src" --no-signal || ime_rc=$?
+fi
+root_id=$(stat -L -c %d:%i / 2>/dev/null || true)
+if [ -x /usr/local/bin/locachy-bar ] && [ -n "$root_id" ] && [ "$root_id" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null || true)" ]; then
+    for _proc in /proc/[0-9]*; do
+        [ -r "$_proc/comm" ] && [ "$(cat "$_proc/comm" 2>/dev/null || true)" = locachy-bar ] &&
+            [ "$(stat -L -c %d:%i "$_proc/root" 2>/dev/null || true)" = "$root_id" ] &&
+            kill -HUP "${_proc#/proc/}" 2>/dev/null || true
+    done
+fi
 if [ "$boot_mode" -eq 1 ]; then
     /usr/local/bin/locachy-boot
-    pacman -Q | sha256sum | cut -c1-16 >"$lib/built-host"
+    [ "$ime_rc" -ne 0 ] || pacman -Q | sha256sum | cut -c1-16 >"$lib/built-host"
     echo "make: $level: init, home, term, settings; boot files made"
 else
     echo "make: $level: home, term, settings and services (process 1 and boot files unchanged)"
 fi
+[ "$ime_rc" -eq 0 ] || exit "$ime_rc"

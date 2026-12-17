@@ -360,7 +360,8 @@ refused for that reason until its first update writes one.
 
 A build root (`locachy-build`) is a disposable copy of the host, not the
 installation, so the host's own hooks in `/etc/pacman.d/hooks` (this guard, the
-boot image, the rebuild, and `92-locachy-runtime.hook`) never run in it: a
+boot image, the rebuild, `92-locachy-runtime.hook` and `93-locachy-ime-deploy.hook`)
+never run in it: a
 build's own pacman, installing build dependencies such as `dkms` for an AUR
 package, neither takes the host's package domain nor touches host services or
 rebuilds the host. On the live host (where LOCachy's PID 1 runs without
@@ -372,6 +373,11 @@ tmpfiles and modules-load files that packages ship are not applied, by this hook
 or at boot: process 1 applies only LOCachy's own
 `/usr/local/lib/sysctl.d/50-locachy.conf`, and widening what runs or changes at
 boot is a person's decision, not something a package update does.
+`93-locachy-ime-deploy.hook` (`locachy-ime-deploy --hook`) atomically deploys
+`/var/lib/locachy/rime` and signals `locachy-bar` when Rime schemas, plugins,
+`librime` or `/usr/share/dict/words` change; `sudo locachy-pkg ime-deploy`
+forces the same redeploy and reload on demand, and `sudo locachy-pkg rebuild --force`
+passes `--force` through to `make.sh`.
 
 ## Package keyring maintenance
 

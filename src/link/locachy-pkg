@@ -12,8 +12,9 @@ Commands:
   apply [TARGET...]             apply last plan (exits 3 on untrusted keys, 4 on ambiguous AUR provider)
   update [--yes]                plan, confirm once, apply all
   source-update                 update LOCachy source and package tools alone
-  rebuild [--force]             rebuild LOCachy programs (make.sh --boot); cdi-refresh if compute on
+  rebuild [--force]             rebuild LOCachy programs (make.sh --boot [--force]); cdi-refresh if compute on
   cdi-refresh                   regenerate GPU CDI specs per gpu-drivers.json
+  ime-deploy                    force atomic Rime input-method deployment and reload locachy-bar
   info PKG... | commands NAME | search TERM...   package/preset inspection
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -2026,7 +2027,7 @@ def rebuild_locachy(force=False):
         return False
     cpu_opt = read_conf(RC_CONF).get("cpu_opt", "")
     cpu = "auto" if cpu_opt == "auto" else (level if cpu_opt == "baseline" else (lsys.read_text_or(CPU_FILE) or level))
-    if run(["sh", os.path.join(SRC, "make.sh"), "--boot", level, cpu]):
+    if run(["sh", os.path.join(SRC, "make.sh"), "--boot", *(["--force"] if force else []), level, cpu]):
         return False
     try:
         source_built(SRC)
@@ -2034,6 +2035,13 @@ def rebuild_locachy(force=False):
         print(f"locachy-pkg: {e}", file=sys.stderr)
         return False
     return True
+
+
+def deploy_ime(force=True):
+    """Run the shared Rime deployment helper (locachy-ime-deploy)."""
+    here = os.path.join(os.path.dirname(os.path.realpath(__file__)), "locachy-ime-deploy")
+    tool = here if os.path.isfile(here) else "/usr/local/lib/locachy/locachy-ime-deploy"
+    return run(["python3", "-I", tool, *(["--force"] if force else [])])
 
 
 def refresh_cdi(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
@@ -2465,10 +2473,12 @@ def main():
         (("commands",), (lambda a: cmd_commands(a[0])) if len(args) == 1 else None, False, None),
         (("rebuild",), "rebuild", False, ("locachy-rebuild", args)),
         (("cdi-refresh",), (lambda a: int(not refresh_cdi())) if not args else None, False, None),
+        (("ime-deploy",), (lambda a: deploy_ime(True)) if args in ([], ["--force"]) else None, False, None),
     )
     _, handler, mutating, request = next((r for r in routes if requested in r[0]), ((), None, False, None))
-    if requested == "cdi-refresh" and handler and os.geteuid() != 0:
-        sys.exit("locachy-pkg: cdi-refresh needs root (it writes the CDI specs)")
+    if requested in ("cdi-refresh", "ime-deploy") and handler and os.geteuid() != 0:
+        what = "CDI specs" if requested == "cdi-refresh" else "Rime input method data"
+        sys.exit(f"locachy-pkg: {requested} needs root (it writes the {what})")
     if mutating and os.geteuid() != 0:
         sys.exit("locachy-pkg: must run as root; nothing changed")
     rebuild = requested == "rebuild"

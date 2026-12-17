@@ -259,14 +259,18 @@ LOCachy 发布的那一份（例如手动执行过 `pacman -Sy`），且不做�
 被拒绝。
 
 构建根（`locachy-build`）是宿主的一次性副本，不是已安装的系统，所以宿主自己的
-`/etc/pacman.d/hooks`（这个 guard、启动映像、重建以及 `92-locachy-runtime.hook`）不会在其中运行：
+`/etc/pacman.d/hooks`（这个 guard、启动映像、重建、`92-locachy-runtime.hook`
+以及 `93-locachy-ime-deploy.hook`）不会在其中运行：
 构建自身的 pacman 为 AUR 包装构建依赖（例如 `dkms`）时，既不会占用宿主的软件包域，也不会影响宿主服务或重建宿主。
 在运行 LOCachy 进程 1（无 systemd）的实机宿主上，`92-locachy-runtime.hook`（`locachy-runtime-hook`）
 让 LOCachy 已经在运行的服务重新读取这次事务改动的配置：udev 规则变了就 `udevadm control --reload`
 （未禁用时再触发并等待），系统 D-Bus 配置变了就 `ReloadConfig`。它只做这两件事。软件包自带的
 sysctl、binfmt、tmpfiles 和 modules-load 文件，无论这个钩子还是开机流程都不会套用：进程 1 只套用
 LOCachy 自己的 `/usr/local/lib/sysctl.d/50-locachy.conf`；开机时要多执行或多改什么，由人决定，
-不随软件包更新自动发生。
+不随软件包更新自动发生。`93-locachy-ime-deploy.hook`（`locachy-ime-deploy --hook`）会在
+Rime 方案、插件、`librime` 或 `/usr/share/dict/words` 变动后原子部署 `/var/lib/locachy/rime`
+并向 `locachy-bar` 发送重载信号；`sudo locachy-pkg ime-deploy` 可随时手动强制重部署并重载，
+`sudo locachy-pkg rebuild --force` 也会把 `--force` 传给 `make.sh`。
 
 ## 软件包密钥环维护
 

@@ -23,6 +23,8 @@ mv -f "$site/locachy.pth.new" "$site/locachy.pth"
 install -m 755 "$src/link/local-package-gate" "$lib/local-package-gate"
 install -m 755 "$src/link/locachy-runtime-hook" "$lib/locachy-runtime-hook"
 install -D -m 644 "$src/link/92-locachy-runtime.hook" /etc/pacman.d/hooks/92-locachy-runtime.hook
+install -m 755 "$src/link/locachy-ime-deploy" "$lib/locachy-ime-deploy"
+install -D -m 644 "$src/link/93-locachy-ime-deploy.hook" /etc/pacman.d/hooks/93-locachy-ime-deploy.hook
 # pacman.conf and the mirror lists readable by the build user again, where an
 # earlier locachy-repos left them root's alone.
 python3 -I /usr/local/bin/locachy-repos fix-modes || echo "install-pkg-tools: locachy-repos fix-modes failed" >&2

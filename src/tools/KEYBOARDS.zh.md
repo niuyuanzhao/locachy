@@ -77,8 +77,18 @@ Caps Lock 状态变化识别，不再假定其未按 Shift 时就是锁定键。
 标点、方向键、Ctrl/Alt/Super 组合键）先按原样提交所输入的字母（或 Tab 移到的补全），
 再输入该键本身。英文模式下数字从不选词；中文模式保留数字选词。切换模式或锁定
 Caps 也会提交该单词。共享显示上的窗口（term、view）不再启动自己的 Rime：该显示上
-所有窗口的输入法都是状态栏。`tools/test-ime-keys.c` 用 Rime 会话替身覆盖各模式；
-`test-ime.c` 与状态栏的 `test-bar-keyboard.c`（在 `test-input-delivery.sh` 中）使用真实 Rime。
+所有窗口的输入法都是状态栏。`link/locachy-ime-deploy` 按当前已安装的方案
+生成 `/var/lib/locachy/rime/default.custom.yaml`（选用首个已安装的中文方案，
+有词表时再加入 `easy_en`），在同级私密暂存目录中调用 `rime_deployer` 编译，
+通过原子交换替换 `/var/lib/locachy/rime/build` 并向 `locachy-bar` 发送
+`SIGHUP`；编译失败时保留原有构建产物并报告错误。它在 `make.sh` 中执行，也会在
+实机宿主上由 pacman 钩子 `93-locachy-ime-deploy.hook` 在 Rime 数据、插件、
+`librime` 或词表变动后自动触发。需要随时手动强制重部署并重载状态栏时，运行
+`sudo locachy-pkg ime-deploy`（`sudo locachy-pkg rebuild --force` 也会把
+`--force` 传入 `make.sh` 一并强制重部署）。`tools/test-ime-keys.c` 用 Rime
+会话替身覆盖各模式；`test-ime.c` 与状态栏的 `test-bar-keyboard.c`（在
+`test-input-delivery.sh` 中）使用真实 Rime；`tools/test-ime-deploy.py` 覆盖
+方案过滤、原子失败保留与钩子触发。
 
 ## 谁读取键盘
 

@@ -1,0 +1,19 @@
+# /etc/pacman.d/hooks/93-locachy-ime-deploy.hook (make.sh): after a package
+# transaction changes Rime schemas, dictionaries, plugins, librime or the
+# word list, deploy /var/lib/locachy/rime atomically and reload locachy-bar.
+# Runs only on the live LOCachy host root (locachy-ime-deploy --hook).
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = usr/share/rime-data/*
+Target = usr/lib/librime.so*
+Target = usr/lib/rime-plugins/*
+Target = usr/bin/rime_deployer
+Target = usr/share/dict/words
+
+[Action]
+Description = LOCachy: deploying input method data (Rime)...
+When = PostTransaction
+Exec = /usr/local/lib/locachy/locachy-ime-deploy --hook

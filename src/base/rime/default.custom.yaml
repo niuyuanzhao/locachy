@@ -1,6 +1,8 @@
 patch:
   schema_list:
     - schema: rime_frost
+    - schema: pinyin_simp
+    - schema: luna_pinyin_simp
     - schema: easy_en
   menu/page_size: 20
   # Rime's switcher (F4, Control+grave) is off: LOCachy's own keys choose the

@@ -517,7 +517,7 @@ for test in gestures libinput audio-packages audio-client audio-isolation face-c
     # firmware (python): the C test above is the step firmware.
     check "${test/#firmware/firmware (python)}" python3 -B "$src/tools/test-$test.py" "$out"
 done
-for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link prepared-builder gaming-session runtime-hook; do # no scratch directory
+for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link prepared-builder gaming-session runtime-hook ime-deploy; do # no scratch directory
     # prepared-builder: locachy-build refuses regression inputs below a group- or world-writable
     # directory (/tmp among them), so without XDG_RUNTIME_DIR its scratch (TMPDIR) is under OUT.
     base=
