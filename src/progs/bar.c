@@ -4820,24 +4820,17 @@ static void handle_kbd_event(int fd)
     struct input_event ev;
     int device = -1;
     for (int i = 0; i < nkbds; i++) if (kbds[i] == fd) device = i;
-    if (device >= 0 && kbd_gp[device].active) {
-        struct gamepad_state *gp = &kbd_gp[device];
-        while (read(fd, &ev, sizeof ev) == sizeof ev) {
-            if (ev.type == EV_SYN && ev.code == SYN_DROPPED) { kbd_dropping[device] = 1; gamepad_reset(gp); }
-            else if (kbd_dropping[device]) { if (ev.type == EV_SYN && ev.code == SYN_REPORT) kbd_dropping[device] = 0; }
-            else if (active && gamepad_enabled()) {
-                bar_gamepad_key(gamepad_event(gp, &ev, base_monotonic_ms()), 0);
-                if (visible_modal == MODAL_NONE && !again.pending && osk.vis != OSK_FULL) gamepad_reset(gp);
-            }
-        }
-        return;
-    }
+    struct gamepad_state *gp = device >= 0 && kbd_gp[device].active ? &kbd_gp[device] : NULL;
     /* Drain queued SYN_DROPPED releases and read evdev events from fd. */
     for (;;) {
         if (nreleased > 0) ev = released[--nreleased];
         else {
             if (read(fd, &ev, sizeof ev) != sizeof ev) break;
-            if (device >= 0 && ev.type == EV_SYN && ev.code == SYN_DROPPED) { kbd_dropping[device] = 1; continue; }
+            if (device >= 0 && ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                kbd_dropping[device] = 1;
+                if (gp) gamepad_reset(gp);
+                continue;
+            }
             if (device >= 0 && kbd_dropping[device]) {
                 if (ev.type != EV_SYN || ev.code != SYN_REPORT) continue;
                 kbd_dropping[device] = 0;
@@ -4846,6 +4839,13 @@ static void handle_kbd_event(int fd)
                     for (int code = 1; code <= KEY_MAX; code++)
                         if (kbd_down[device][code] && !((down[code / (8 * sizeof(long))] >> (code % (8 * sizeof(long)))) & 1))
                             released[nreleased++] = (struct input_event){ .type = EV_KEY, .code = (unsigned short)code };
+                continue;
+            }
+            if (gp && gamepad_owns(&ev)) { /* a KEY_* on the pad (volume, record) is a key */
+                if (active && gamepad_enabled()) {
+                    bar_gamepad_key(gamepad_event(gp, &ev, base_monotonic_ms()), 0);
+                    if (visible_modal == MODAL_NONE && !again.pending && osk.vis != OSK_FULL) gamepad_reset(gp);
+                }
                 continue;
             }
         }
@@ -5097,6 +5097,9 @@ static void bar_exec(void)
     sigprocmask(SIG_BLOCK, &seat_signals, &previous);
     say("locachy-bar: %s is a new build: running it in place (pid %d)", exe_path, (int)getpid());
     set_grab(0); ime_done();
+    /* Queued signals (ActionInvoked, NotificationClosed) reach their apps first. */
+    for (struct tray *t = trays; t; t = t->next) if (t->conn) g_dbus_connection_flush_sync(t->conn, NULL, NULL);
+    if (host_notes.conn) g_dbus_connection_flush_sync(host_notes.conn, NULL, NULL);
     if (display) wl_display_flush(display);
     char number[16], list[MAX_KBDS * 12] = "";
     size_t used = 0;

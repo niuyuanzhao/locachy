@@ -1234,13 +1234,13 @@ static void pkg_post_paint(struct ui_app *app, void *arg)
         if (log) color = (!strncmp(text, "==>", 3) || !strncmp(text, "::", 2)) ? ACCENT_TEXT :
                          (strcasestr(text, "error") || strcasestr(text, "failed") || strcasestr(text, "fatal")) ? ERROR :
                          strcasestr(text, "warning") ? WARN : FG;
-        ui_put_fit_to(textsel_put, area.col + 2, area.row + i, text, area.cols - 2, 0, color, PANE);
+        textsel_put_fit(area.col + 2, area.row + i, text, area.cols - 2, 0, color, PANE);
     }
     if (l->pane_bar.rows > 0) {
         struct ui_rect bar = l->pane_bar;
         uint32_t bg = theme_rgb(THEME_PANEL, 0x203048);
         if (pinned) screen_fill(bar.col, bar.row, bar.cols, 1, bg);
-        ui_put_fit_to(textsel_put, bar.col + 1, bar.row, lower_title, bar.cols - 2, 0, ACCENT_TEXT, bg);
+        textsel_put_fit(bar.col + 1, bar.row, lower_title, bar.cols - 2, 0, ACCENT_TEXT, bg);
     }
     /* The package actions precede the selectable status, retaining their historical hit IDs. */
     if (l->notice.rows > 0) {
@@ -1256,7 +1256,7 @@ static void pkg_post_paint(struct ui_app *app, void *arg)
     }
     if (l->footer.rows > 0) {
         screen_fill(0, l->footer.row, l->cols, 1, BG);
-        ui_put_fit_to(textsel_put, 1, l->footer.row, pkg_notice.text, l->cols - 2, 0,
+        textsel_put_fit(1, l->footer.row, pkg_notice.text, l->cols - 2, 0,
                       pkg_notice.role == THEME_ERROR ? ERROR : ACCENT_TEXT, BG);
     }
     textsel_draw(ON_ACCENT, ACCENT);

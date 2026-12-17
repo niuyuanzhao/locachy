@@ -574,11 +574,14 @@ MAKE
     fi
     # Recipes that compute depends+=() inside package() emit runtime dependencies
     # in .PKGINFO that were absent from .SRCINFO / AUR RPC. Resolve and build any
-    # unsatisfied AUR runtime dependencies before leaving the disposable root.
-    for _pass in 1 2 3 4; do
-        missing_out=$(tx_run missing-pkg-deps "$handover" "${built[@]}") ||
+    # unsatisfied AUR runtime dependencies before leaving the disposable root:
+    # those of the requested packages and the built outputs they need, never of
+    # split outputs nobody asked for. Four passes resolve; the fifth only checks.
+    for _pass in 1 2 3 4 5; do
+        missing_out=$(tx_run missing-pkg-deps "${built[@]/#/--extra=}" -- "$handover" "$@") ||
             die "cannot read runtime dependencies of built AUR packages"
         [ -n "$missing_out" ] || break
+        [ "$_pass" -lt 5 ] || die "unresolved runtime AUR dependencies after build: $(tr '\n' ' ' <<<"$missing_out")"
         mapfile -t dyn_missing <<<"$missing_out"
         echo "== locachy-build: resolving runtime dependencies from built .PKGINFO: ${dyn_missing[*]}"
         run_aur_capture dyn_resolved "the AUR did not answer for runtime dependencies: ${dyn_missing[*]}" \
@@ -607,9 +610,6 @@ MAKE
             done
         fi
     done
-    missing_out=$(tx_run missing-pkg-deps "$handover" "${built[@]}") ||
-        die "cannot read runtime dependencies of built AUR packages"
-    [ -z "$missing_out" ] || die "unresolved runtime AUR dependencies after build: $(tr '\n' ' ' <<<"$missing_out")"
     printf '== locachy-build: %s: aur build end %s\n' "$*" "$(date +%s.%N)"
     echo "== locachy-build: $*: AUR build complete ($((SECONDS - build_started)) s)"
     exit 0

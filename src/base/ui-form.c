@@ -247,7 +247,9 @@ int ui_ask_buttons_run(const struct ui_buttons *d)
         if ((d->flags & UI_ASK_OUTSIDE_CANCEL) && e && !e->cancelled && e->button && e->pressed &&
             (e->output != output || e->col < box.col || e->col >= box.col + box.cols ||
              e->row < box.row || e->row >= bottom)) return safe;
-        if ((in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE) &&
+        /* Only a fresh single click answers: the second press of a double
+         * click that opened the dialog may land on a button drawn under it. */
+        if (in.pointer_kind == UI_POINTER_CLICK && e && e->clicks <= 1 &&
             ptr.hit >= HIT_BTN_BASE && ptr.hit - HIT_BTN_BASE < n)
             return ptr.hit - HIT_BTN_BASE;
         if (!d->keys) {

@@ -394,6 +394,24 @@ check "--wake-tb wakes ICM router+boot_acl, USB4 router and PCI config without t
 : >"$out/rc.conf"
 check "--wake-tb is a no-op when background Thunderbolt modes are off" \
     "timeout 5 env LOCACHY_TB_BUS_DIR=$out/tb-bus LOCACHY_TB_PCI_DIR=$out/tb-pci bash $NC --wake-tb"
+# The peripheral service listens on Thunderbolt too (sync_tb_filter opens its port).
+printf 'service_periph="/usr/local/bin/locachy-net /usr/local/lib/locachy/periphd"\n' >"$out/rc.conf"
+(printf 'M' >"$out/tb-bus/0-0/nvm_active0/nvmem" && : >"$out/wake-periph") &
+wp0=$!
+(printf ',' >"$out/tb-bus/domain0/boot_acl") &
+wp1=$!
+(printf 'N' >"$out/tb-bus/1-0/nvm_active0/nvmem") &
+wp2=$!
+(printf '1234' >"$out/tb-pci/0000:07:00.0/config") &
+wp3=$!
+timeout 5 env LOCACHY_TB_BUS_DIR="$out/tb-bus" LOCACHY_TB_PCI_DIR="$out/tb-pci" bash "$NC" --wake-tb
+wake_rc=$?
+for _ in $(seq 1 40); do [ -e "$out/wake-periph" ] && break; sleep 0.05; done
+kill "$wp0" "$wp1" "$wp2" "$wp3" 2>/dev/null || :
+wait "$wp0" "$wp1" "$wp2" "$wp3" 2>/dev/null || :
+check "--wake-tb wakes the host routers when only the peripheral service is on" \
+    "[ $wake_rc = 0 ] && [ -e $out/wake-periph ]"
+: >"$out/rc.conf"
 check "--wake-tb never modifies power/control" \
     "[ \"\$(cat $out/tb-bus/0-0/power/control)\" = auto ] && [ \"\$(cat $out/tb-bus/1-0/power/control)\" = auto ] && [ \"\$(cat $out/tb-pci/0000:07:00.0/power/control)\" = auto ]"
 printf 'extdisplay_tb_shared="1"\n' >"$out/rc.conf"

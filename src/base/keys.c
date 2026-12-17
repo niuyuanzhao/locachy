@@ -777,7 +777,7 @@ static int keyboard_visit(const char *path, void *arg)
     if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) >= 0) {
         int gamepad = gamepad_match_bits(bits, NULL);
         int wanted = gamepad ? gamepad_enabled() : has(bits, KEY_A) && has(bits, KEY_ENTER);
-        for (int i = 0; !gamepad && !wanted && i < tables[0].nbindings; i++) {
+        for (int i = 0; !wanted && i < tables[0].nbindings; i++) {
             unsigned code = tables[0].bindings[i].code;
             wanted = code >= KEY_MUTE && has(bits, code);
         }
@@ -1160,7 +1160,7 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
         }
         return 0;
     }
-    if (gamepad) {
+    if (gamepad && gamepad_owns(ev)) {
         if (!gamepad_enabled() || (base_raw_exclusive && base_raw_exclusive())) {
             gamepad_reset(&kbd[device].gp);
             return 0;

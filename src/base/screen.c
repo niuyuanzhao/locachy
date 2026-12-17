@@ -3724,7 +3724,7 @@ static void load_cursor_at(double s)
         if (best && best + sizeof c <= (uint64_t)size) {
             memcpy(c, buf + best, sizeof c);
             if (c[4] && c[5] && c[4] <= CURSOR_MAX && c[5] <= CURSOR_MAX && c[6] < c[4] && c[7] < c[5] &&
-                best + c[0] + (uint64_t)c[4] * c[5] * 4 <= (uint64_t)size) {
+                (uint64_t)best + c[0] + (uint64_t)c[4] * c[5] * 4 <= (uint64_t)size) {
                 cursor_w = (int)c[4]; cursor_h = (int)c[5]; hot_x = (int)c[6]; hot_y = (int)c[7];
                 memcpy(cursor_image, buf + best + c[0], (size_t)cursor_w * cursor_h * 4);
                 free(buf);

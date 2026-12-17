@@ -838,8 +838,9 @@ static void draw(struct wl_layer_output *lo, void *arg)
             py0 = below + ph <= H - margin ? below : above >= margin ? above : H - margin - ph;
             px0 = target.x + target.w / 2 - pw / 2;
         } else { px0 = (W - pw) / 2; py0 = H - ph - row; }
-        px0 = base_clamp(px0, margin, W - margin - pw);
-        py0 = base_clamp(py0, margin, H - margin - ph);
+        /* On an output smaller than the HUD, its top-left (title, buttons) stays shown. */
+        px0 = base_clamp(px0, margin, W - margin - pw > margin ? W - margin - pw : margin);
+        py0 = base_clamp(py0, margin, H - margin - ph > margin ? H - margin - ph : margin);
         o->hud_x = px0; o->hud_y = py0; o->hud_w = pw; o->hud_h = ph;
         wl_draw_round_rect(px, W, H, px0, py0, pw, ph, ch / 3, 0, HUD_BG);
         wl_draw_round_rect(px, W, H, px0, py0, pw, ph, ch / 3, 1, HIGHLIGHT);

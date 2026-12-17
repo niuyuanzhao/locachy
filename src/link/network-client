@@ -309,9 +309,10 @@ case "${1:-}" in
     # through it, the NHI. Both call pm_runtime_get_sync, then put the device back
     # with an autosuspend delay. The PCI config read resumes only a D3cold device
     # (pci_config_pm_runtime_get), so a D3hot NHI is woken by the two above.
-    # Only while a background Thunderbolt mode is on (tools/COMPUTE.md): nothing
-    # else needs the controllers awake, and a USB-C charger's plug would wake them.
-    [ "$rc_extdisplay_tb_shared" = 1 ] || tb_compute_enabled || exit 0
+    # Only while a background Thunderbolt service is on (tools/COMPUTE.md,
+    # tools/PERIPHERALS.md): nothing else needs the controllers awake, and a
+    # USB-C charger's plug would wake them.
+    [ "$rc_extdisplay_tb_shared" = 1 ] || tb_compute_enabled || [ -n "$rc_service_periph" ] || exit 0
     tb_bus=${LOCACHY_TB_BUS_DIR:-/sys/bus/thunderbolt/devices}
     tb_pci=${LOCACHY_TB_PCI_DIR:-/sys/bus/pci/drivers/thunderbolt}
     for _s in "$tb_bus"/*-0; do

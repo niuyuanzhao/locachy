@@ -562,8 +562,15 @@ int main(int argc, char **argv)
     run("power question: home's key and Alt+y wait; Enter is no");
     assert(strstr(history, "Power off this computer?") && strstr(history, "remains closed"));
     assert(!strstr(slurp("calls"), "systemctl|poweroff"));
+    /* A double click on Power off opens the question; its second press, on
+     * the Y button drawn under the pointer, is not an answer. */
+    reset(); setenv("LOCACHY_RESCUE_BOOT", "1", 1);
+    k(WAIT_JOB); k(CTRL_Q); k(WAIT_JOB); click(4, 6, 1); click(4, 6, 2); k(SNAP); k(27); k(SNAP); k(STOP_UI);
+    run("power question: the second press of a double click does not answer it");
+    assert(strstr(history, "Power off this computer?") && strstr(history, "remains closed"));
+    assert(!strstr(slurp("calls"), "systemctl|poweroff"));
     unsetenv("LOCACHY_RESCUE_BOOT");
-    puts("PASS rescue: the power question waits for y, n, Esc or Enter (no)");
+    puts("PASS rescue: the power question waits for y, n, Esc or Enter (no), not a double click's second press");
 
     /* In a line typed, q is a letter (not Esc): it goes into the passphrase,
      * and into the device filter; Esc takes the filter first, then the dialog. */

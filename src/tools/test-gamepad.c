@@ -25,6 +25,17 @@ static void match_bits(void)
     assert(!gamepad_match_bits(bits, NULL));
     assert(!gamepad_match_bits(NULL, NULL));
     puts("PASS gamepad capability match excludes keyboards and plain mice");
+    /* The pad's buttons and axes navigate; a volume, home or record key on the
+     * same node stays an ordinary key, bound like any keyboard's. */
+    static const struct { unsigned short type, code; int owned; } events[] = {
+        { EV_ABS, ABS_X, 1 }, { EV_ABS, ABS_HAT0Y, 1 }, { EV_KEY, BTN_SOUTH, 1 }, { EV_KEY, BTN_MODE, 1 },
+        { EV_KEY, BTN_DPAD_UP, 1 }, { EV_KEY, BTN_TRIGGER_HAPPY1, 1 }, { EV_KEY, KEY_VOLUMEUP, 0 },
+        { EV_KEY, KEY_MUTE, 0 }, { EV_KEY, KEY_RECORD, 0 }, { EV_KEY, KEY_HOMEPAGE, 0 }, { EV_SYN, SYN_REPORT, 0 },
+        { EV_MSC, MSC_SCAN, 0 },
+    };
+    for (size_t i = 0; i < sizeof events / sizeof *events; i++)
+        assert(gamepad_owns(&(struct input_event){ .type = events[i].type, .code = events[i].code }) == events[i].owned);
+    puts("PASS gamepad owns its axes and BTN_* buttons, not the KEY_* keys on the same node");
 }
 
 static void buttons(void)

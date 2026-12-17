@@ -546,10 +546,10 @@ static void show_details(const char *title, const struct ui_kv_row *kv, int n, c
         screen_bar(_("archive"), NULL);
         screen_text(1, 1, title, j ? ERROR : ACCENT_TEXT, BG);
         if (j) {
-            if (j->error[0]) ui_put_fit_to(textsel_put, 1, 2, j->error, cols - 2, 1, ERROR, BG);
+            if (j->error[0]) textsel_put_fit(1, 2, j->error, cols - 2, 1, ERROR, BG);
             int r = 4;
             for (int i = 0; i < j->nwarnings && r < rows_n - 2; i++, r++)
-                ui_put_fit_to(textsel_put, 3, r, j->warnings[i], cols - 4, 1, FG, BG);
+                textsel_put_fit(3, r, j->warnings[i], cols - 4, 1, FG, BG);
             if (j->more_warnings) {
                 char line[128];
                 snprintf(line, sizeof line, P_("and %d more", "and %d more", j->more_warnings), j->more_warnings);

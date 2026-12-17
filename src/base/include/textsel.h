@@ -17,6 +17,9 @@ enum { TEXTSEL_NONE, TEXTSEL_ON, TEXTSEL_MADE };
 void textsel_frame(void); /* a new picture: nothing shown yet */
 /* screen_text, and the text kept where it is shown. */
 void textsel_put(int col, int row, const char *s, uint32_t fg, uint32_t bg);
+/* ui_put_fit on the screen (cut to width cells with an ellipsis), with the
+ * whole of s kept: selecting the line copies all of it, as before the cut. */
+void textsel_put_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg);
 /* Wrap a shell command across rows at space boundaries with " \" continuations
  * so every argument stays visible and selectable within cols cells. Line 1
  * starts at col and continuation lines at cont_col. When bottom < 0, dry-run

@@ -124,11 +124,13 @@ struct task {
 };
 
 enum service_state { SERVICE_SCHEDULED, SERVICE_RUNNING, SERVICE_RETIRING, SERVICE_RETIRING_WANTED };
+enum { SERVICE_STOP_MS = 90000 }; /* SIGTERM to SIGKILL, as systemd's DefaultTimeoutStopSec */
 struct service {
     char command[256];
     pid_t pid;              /* 0: not running */
     pid_t tree;             /* its session and group (its pid at its start): what it runs; 0: never ran */
     double restart_at;      /* when to start it again, monotonic ms */
+    double kill_at;         /* its tree, sent SIGTERM, gets SIGKILL then; 0: no deadline; monotonic ms */
     enum service_state state;
 };
 
@@ -3276,6 +3278,7 @@ static void reconcile_services(struct settings_read *next, pid_t ended, int stat
                 say("init: service no longer in %s: %s", RC_CONF, svc.command);
                 if (svc.tree > 0) kill(-svc.tree, SIGTERM);
                 if (svc.pid > 0) kill(svc.pid, SIGTERM);
+                svc.kill_at = now + SERVICE_STOP_MS;
             }
             if (k == wanted) svc.state = SERVICE_RETIRING;
             else if (svc.state == SERVICE_RETIRING) svc.state = SERVICE_RETIRING_WANTED;
@@ -3284,10 +3287,25 @@ static void reconcile_services(struct settings_read *next, pid_t ended, int stat
             say("init: service ended (pid %d, status %d): %s", (int)ended,
                 WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), svc.command);
             svc.pid = 0;
-            if (svc.state != SERVICE_RETIRING) svc.restart_at = now + 5000;
+            if (svc.state != SERVICE_RETIRING) {
+                /* What it left behind ends before it starts again, so no
+                 * second copy runs beside the old one. */
+                if (svc.tree > 0) kill(-svc.tree, SIGTERM);
+                svc.restart_at = now + 5000;
+                if (!svc.kill_at) svc.kill_at = now + SERVICE_STOP_MS;
+            }
             if (svc.state == SERVICE_RUNNING) svc.state = SERVICE_SCHEDULED;
         }
         if (!svc.pid && svc.tree > 0 && kill(-svc.tree, 0) < 0 && errno == ESRCH) svc.tree = 0;
+        if (!svc.tree) svc.kill_at = 0;
+        /* Its tree's processes are reaped here as they end (they are process
+         * 1's children by then): no polling. Only one that outlives SIGTERM
+         * by the stop deadline is killed, once. */
+        if (start_due && !svc.pid && svc.tree > 0 && svc.kill_at && now >= svc.kill_at) {
+            say("init: service processes outlived SIGTERM by %d s; killing them: %s", SERVICE_STOP_MS / 1000, svc.command);
+            kill(-svc.tree, SIGKILL);
+            svc.kill_at = 0;
+        }
         if (!svc.pid && !svc.tree) {
             if (svc.state == SERVICE_RETIRING) continue;
             if (svc.state == SERVICE_RETIRING_WANTED) svc.state = SERVICE_SCHEDULED;
@@ -4543,7 +4561,9 @@ static void lid_changed(int edge)
         lid_check_at = base_monotonic_ms() + 100;
         return;
     }
-    if (pending_sleep == SLEEP_NONE) pending_sleep_step(now, SLEEP_LID);
+    /* A requested sleep still waiting for the lock becomes the lid's: it
+     * sleeps again if woken with the lid closed and arms the hibernate timer. */
+    if (pending_sleep == SLEEP_NONE || pending_sleep == SLEEP_REQUEST) pending_sleep_step(now, SLEEP_LID);
 }
 
 /* The critical-battery action, due BATTERY_ACTION_MS into the critical state:
@@ -4853,7 +4873,7 @@ int main(void)
         };
         for (size_t i = 0; i < nservices + sizeof timers / sizeof *timers; i++) {
             double at = i >= nservices ? timers[i - nservices] :
-                        services[i].pid > 0 ? -1 : services[i].tree > 0 ? top_now + 100 :
+                        services[i].pid > 0 ? -1 : services[i].tree > 0 ? (services[i].kill_at ? services[i].kill_at : -1) :
                         services[i].state == SERVICE_SCHEDULED ? services[i].restart_at : -1;
             if (at >= 0 && (next < 0 || at < next)) next = at;
         }

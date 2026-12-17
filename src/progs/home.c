@@ -638,7 +638,7 @@ draw_status:
     /* Put selectable status/error text into textsel on the notice row (same cell as ui_app notice). */
     if (is_active) {
         if (notice_buf[0] && home_app.layout.notice.rows > 0) {
-            ui_put_fit_to(textsel_put, 1, home_app.layout.notice.row, notice_buf, cols > 2 ? cols - 2 : 1, 0,
+            textsel_put_fit(1, home_app.layout.notice.row, notice_buf, cols > 2 ? cols - 2 : 1, 0,
                           home_app.notice_role == THEME_ERROR ? ERROR : ACCENT_TEXT, BG);
             ui_hit(0, home_app.layout.notice.row, cols, 1, HIT_MSG);
         }

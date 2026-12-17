@@ -588,6 +588,37 @@ class LocalBuild(unittest.TestCase):
         self.assertLess(calls.index(pre_leaf), calls.index(pre_mid))
         self.assertLess(calls.index(pre_mid), calls.index(main_sw))
 
+    def test_aur_build_checks_runtime_deps_of_requested_packages_only(self):
+        """pikaur hands over every split output; a sibling nobody requested (a
+        lib32-* output while multilib is off) must not fail the AUR build with
+        its runtime depends, while a missing one of the requested package still does."""
+        if not shutil.which("bsdtar"):
+            self.skipTest("bsdtar not on PATH")
+        self.command("gpgconf", ":")
+        fixtures = self.root / "fixtures"
+        fixtures.mkdir()
+        write_pkg = AurProvidesResolution.write_pkg
+        write_pkg(self, fixtures, "lib32-demo-app-1-1-x86_64.pkg.tar.zst", "lib32-demo-app", "1-1", depends=["lib32-gone"])
+        self.env["TEST_FIXTURES"] = str(fixtures)
+        self.command("pikaur", 'echo "pikaur $*" >>"$TEST_LOG"; mkdir -p "$TEST_HOME/.cache/pikaur/pkg"; '
+                               'cp "$TEST_FIXTURES"/*.pkg.tar.zst "$TEST_HOME/.cache/pikaur/pkg/"')
+        self.command("pacman", 'echo "pacman $*" >>"$TEST_LOG"; '
+                               'case "$1:$*" in -T:*) exit 127 ;; -Sp:*-gone*) exit 1 ;; *) exit 0 ;; esac')
+        for depends, status in ((["repo-lib"], 0), (["repo-lib", "demo-gone"], 1)):
+            with self.subTest(depends=depends):
+                write_pkg(self, fixtures, "demo-app-1-1-x86_64.pkg.tar.zst", "demo-app", "1-1", depends=depends)
+                self.log.unlink(missing_ok=True)
+                result = subprocess.run(["bash", str(self.script), "demo-app"], stdin=subprocess.DEVNULL,
+                                        env=self.env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                calls = self.log.read_text()
+                self.assertNotIn("lib32-gone", calls + result.stdout + result.stderr)
+                if status:
+                    self.assertIn("resolve-deps --include-roots demo-gone", calls)
+                    self.assertIn("unresolved runtime AUR dependencies after build: demo-gone", result.stderr)
+                else:
+                    self.assertNotIn("--include-roots", calls)
+
     def test_local_build_resolves_virtual_aur_dep_before_keys_and_pikaur(self):
         self.info.write_text("pkgbase = example\npkgver = 1\npkgrel = 1\n"
                              "\tdepends = virt-rt>=2\npkgname = example\n")
@@ -1655,13 +1686,13 @@ class AurProvidesResolution(unittest.TestCase):
         with mock.patch.object(locachy_aur, "pacman_found", side_effect=fake_pacman):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", str(built), str(extra)]), 0)
+                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", "--extra", str(extra), str(built), "dyn-app"]), 0)
             self.assertEqual(buf.getvalue().splitlines(), ["dyn-rt"])
 
             # Without extra_dirs (as during --prepare), cached-rt is also reported.
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", str(built)]), 0)
+                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", str(built), "dyn-app"]), 0)
             self.assertEqual(buf.getvalue().splitlines(), ["dyn-rt", "cached-rt"])
 
             # Once a provider for dyn-rt is built into built_dir, nothing remains missing with extra_dirs.
@@ -1669,8 +1700,43 @@ class AurProvidesResolution(unittest.TestCase):
                            provides=["dyn-rt=2.0"], depends=["repo-lib"])
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", str(built), str(extra)]), 0)
+                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", "--extra", str(extra), str(built), "dyn-app"]), 0)
             self.assertEqual(buf.getvalue().splitlines(), [])
+
+    def test_missing_pkg_deps_checks_only_what_requested_packages_need(self):
+        """Split outputs nobody requested (a lib32-* sibling while multilib is
+        off) add no runtime dependencies. The requested package's, and those of
+        the built outputs it needs (the closure _seal_staging seals), still count."""
+        if not shutil.which("bsdtar"):
+            self.skipTest("bsdtar not on PATH")
+        built = self.root / "built"
+        built.mkdir()
+        app = self.write_pkg(built, "split-app-1-1-x86_64.pkg.tar.zst", "split-app", "1-1",
+                             depends=["repo-lib", "split-data"], provides=["split-alias=1"])
+        data = self.write_pkg(built, "split-data-1-1-any.pkg.tar.zst", "split-data", "1-1", depends=["data-rt"])
+        self.write_pkg(built, "lib32-split-app-1-1-x86_64.pkg.tar.zst", "lib32-split-app", "1-1",
+                       depends=["lib32-gone"])
+
+        def missing(*names, repo=("repo-lib", "data-rt")):
+            found = lambda action, dep, view=(): action == "-Sp" and dep in repo
+            buf = io.StringIO()
+            with mock.patch.object(locachy_aur, "pacman_found", side_effect=found), contextlib.redirect_stdout(buf):
+                self.assertEqual(locachy_transaction._cli(["missing-pkg-deps", "--", str(built), *names]), 0)
+            return buf.getvalue().splitlines()
+
+        self.assertEqual(missing("split-app"), [])
+        self.assertEqual(missing("split-alias"), [])  # requested under a name the built output provides
+        self.assertEqual(missing("split-app", "lib32-split-app"), ["lib32-gone"])  # requested: checked
+        self.assertEqual(missing("split-app", repo=("repo-lib",)), ["data-rt"])  # a needed sibling's depend
+        self.write_pkg(built, app.name, "split-app", "1-1", depends=["repo-lib", "split-data", "app-gone"])
+        self.assertEqual(missing("split-app"), ["app-gone"])
+        # The prepared build seals the same closure.
+        run = self.root / "run"
+        shutil.copytree(built, run / "out")
+        (run / "sealed").mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            locachy_transaction._seal_staging(run, "aur", "split-app")
+        self.assertEqual(sorted(p.name for p in (run / "sealed").iterdir()), sorted([app.name, data.name]))
 
     def test_installation_db_keys_skips_git_tracked_and_split_local_recipes(self):
         """Source-key preflight must never query the AUR for provider 'git'

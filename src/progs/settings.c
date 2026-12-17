@@ -5076,7 +5076,7 @@ static void pick_machine(void)
 enum setting_kind { SK_BOOL_RC, SK_CYCLE_RC, SK_RANGE_RC, SK_SERVICE_COMPONENT, SK_ACTION,
                     SK_SUBPAGE, SK_PICKER, SK_FORM_OPEN, SK_KEY_CAPTURE, SK_READONLY_INFO };
 enum setting_view { SV_TEXT, SV_SWITCH, SV_CHOICE, SV_METER, SV_SWATCH };
-enum { SF_IND = 1, SF_HUP = 2, SF_SEARCH = 4, SF_SSH = 8, SF_TB = 16, SF_BOOT = 32, SF_TRACKPOINT = 64,
+enum { SF_IND = 1, SF_HUP = 2, SF_SSH = 8, SF_TB = 16, SF_BOOT = 32, SF_TRACKPOINT = 64,
        SF_BRANCH = 128, SF_INVERT = 256, SF_CIRCULAR = 512, SF_BAR = 1024, SF_LABWC = 2048, SF_DECIMAL = 4096, SF_TIME = 8192, SF_SECURITY_BOOT = 16384 };
 enum setting_provider { SP_SINGLE, SP_NET, SP_IME, SP_KEYBOARD, SP_OUTPUT, SP_THRESHOLD, SP_VOLUME, SP_VM, SP_REPO, SP_MODULE, SP_RULE, SP_AUR_PROVIDER };
 struct row_ref { enum setting_id id; int slot; char identity[KEYS_ID_SIZE]; };
@@ -5123,6 +5123,7 @@ struct setting_row {
     enum static_text_id cache, extra_cache;
     const int *loaded;
     void (*refresh)(void);
+    const char *reload; /* the running program (its comm) that rereads the key on SIGHUP */
 };
 
 static int component_installed(const struct module_row *s)
@@ -5379,9 +5380,9 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_BT_ENABLE, .section = SS_BT, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Bluetooth service"), .module_id = "bluetooth", .flags = SF_IND },
     { .id = SR_BT_DEVICES, .section = SS_BT, .kind = SK_SUBPAGE, .label = N_("Bluetooth devices"), .flags = SF_IND, .tool = &(const struct term_tool){ .argv = (char *const[]){ "/usr/bin/bluetui", NULL }, .ok = N_("Bluetooth devices: bluetui closed."), .fail = N_("Bluetooth devices: bluetui did not finish.") }, .hint = N_("Enter: open Bluetooth devices in bluetui (the service must be on).") },
     { .id = SR_PAIRED_DEVICES, .section = SS_PAIR, .kind = SK_SUBPAGE, .label = N_("Paired devices"), .enter = manage_paired_devices, .hint = N_("Enter: list paired devices in a terminal (pair or revoke with locachy-pair).") },
-    { .id = SR_PERIPH_SVC, .section = SS_PERIPH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Peripheral sharing service"), .rc = &rc_bindings[RB_PERIPH_SVC], .flags = SF_HUP, .changed = { N_("Peripheral sharing service off."), N_("Peripheral sharing service on.") }, .hint = N_("Enter: enable cross-machine HID controller and camera exchange over paired TLS peers.") },
-    { .id = SR_PERIPH_HID, .section = SS_PERIPH, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Share local controllers"), .rc = &rc_bindings[RB_PERIPH_HID], .flags = SF_HUP, .hint = N_("Left/Right: export local standard game controllers to peers granted the hid scope.") },
-    { .id = SR_PERIPH_CAM, .section = SS_PERIPH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Share local cameras"), .rc = &rc_bindings[RB_PERIPH_CAM], .flags = SF_HUP, .hint = N_("Enter: export ordinary cameras with UTC timestamps to peers granted the camera scope (excludes IR face cameras).") },
+    { .id = SR_PERIPH_SVC, .section = SS_PERIPH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Peripheral sharing service"), .rc = &rc_bindings[RB_PERIPH_SVC], .flags = SF_HUP | SF_TB, .changed = { N_("Peripheral sharing service off."), N_("Peripheral sharing service on.") }, .hint = N_("Enter: enable cross-machine HID controller and camera exchange over paired TLS peers.") },
+    { .id = SR_PERIPH_HID, .section = SS_PERIPH, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Share local controllers"), .rc = &rc_bindings[RB_PERIPH_HID], .reload = "periphd", .hint = N_("Left/Right: export local standard game controllers to peers granted the hid scope.") },
+    { .id = SR_PERIPH_CAM, .section = SS_PERIPH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Share local cameras"), .rc = &rc_bindings[RB_PERIPH_CAM], .reload = "periphd", .hint = N_("Enter: export ordinary cameras with UTC timestamps to peers granted the camera scope (excludes IR face cameras).") },
     { .id = SR_PERIPH_MANAGE, .section = SS_PERIPH, .kind = SK_SUBPAGE, .label = N_("Active sessions & devices"), .format = N_("Status, local devices, stop sharing...  [Enter]"), .hint = N_("Enter: inspect live sharing status, local devices, or stop all active peripheral sessions.") },
     { .id = SR_LINK, .section = SS_LINK, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Debug cable link") },
     { .id = SR_HIBERNATE, .section = SS_POWER, .kind = SK_RANGE_RC, .view = SV_METER, .label = N_("Hibernate Timeout"), .target = &hib_after, .min = 10, .max = 600, .step = 10, .format = "%3d s" },
@@ -5455,7 +5456,7 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_SEARCH_KEY, .section = SS_KEYS, .kind = SK_KEY_CAPTURE, .label = N_("Global search key"), .key = "key_search", .target = search_key, .size = sizeof search_key, .apply = reread_keys, .hint = N_("Enter: press a new global search key   Delete: none"), .note = N_("No global search key") },
     { .id = SR_TABLET_KEY, .section = SS_KEYS, .kind = SK_KEY_CAPTURE, .label = N_("Tablet mode key"), .key = "key_tablet", .target = tablet_key, .size = sizeof tablet_key, .apply = reread_ime_keys, .hint = N_("Enter: press a new tablet mode key   Delete: none"), .note = N_("No tablet mode key") },
     { .id = SR_SEARCH_SVC, .section = SS_SEARCH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Search index service"), .rc = &rc_bindings[RB_SEARCH_SVC], .flags = SF_HUP, .changed = { N_("Global search index service off."), N_("Global search index service on.") } },
-    { .id = SR_SEARCH_DOCS, .section = SS_SEARCH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Document content indexing"), .rc = &rc_bindings[RB_SEARCH_DOCS], .flags = SF_IND | SF_HUP | SF_SEARCH, .available_flag = &search_on, .unavailable_note = N_("  (search service off)"), .changed = { N_("Document content indexing off (file names only)."), N_("Document content indexing on.") } },
+    { .id = SR_SEARCH_DOCS, .section = SS_SEARCH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Document content indexing"), .rc = &rc_bindings[RB_SEARCH_DOCS], .flags = SF_IND | SF_HUP, .reload = "locachy-searchd", .available_flag = &search_on, .unavailable_note = N_("  (search service off)"), .changed = { N_("Document content indexing off (file names only)."), N_("Document content indexing on.") } },
     { .id = SR_LANG, .section = SS_LANG, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Language") },
     { .id = SR_TZ, .section = SS_TIME, .kind = SK_FORM_OPEN, .label = N_("Time zone"), .enter = pick_zone, .cache = ST_ZONE },
     { .id = SR_NTP, .section = SS_TIME, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Network time"), .rc = &rc_bindings[RB_NTP], .flags = SF_HUP, .changed = { N_("Network time off: Enter on Date and time sets the clock."), N_("Network time on: the clock is set from the network.") } },
@@ -6427,6 +6428,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
             entries_dirty = 1;
         }
         if (flags & SF_HUP) kill(1, SIGHUP);
+        if (r->reload) base_signal_programs(r->reload, SIGHUP);
         if ((flags & SF_CIRCULAR) && apply_circular() < 0) { noticef(_("Cannot write %s."), LOCAL_QUIRKS); return; }
         if (flags & SF_LABWC) apply_labwc();
         /* Boolean rows announce the save before any follow-up; enum rows
@@ -6435,7 +6437,6 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         if (next->notice && (!(flags & SF_TB) || submit_tb_sync())) set_notice(_(next->notice));
         if (flags & SF_BOOT) make_boot_image();
         else if (flags & SF_SSH) ssh_reload_service();
-        else if (flags & SF_SEARCH) base_signal_programs("locachy-searchd", SIGHUP);
         else if (is_bool && (flags & SF_BAR)) base_signal_programs("locachy-bar", SIGHUP);
         else if (is_bool && !(flags & SF_TB) && !changed[0] && !changed[1]) noticef(_("Saved to %s."), RC_CONF);
         if (b == &service_binding) static_text_dirty = 1;

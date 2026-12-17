@@ -558,6 +558,8 @@ def live_medium_disks() -> set[str]:
         raise StorageError(f"lsblk could not name the live medium {src} ({lsys.command_detail(exc)})") from None
     except (ValueError, AttributeError, TypeError) as exc:
         raise StorageError(f"lsblk gave no usable answer for the live medium {src}: {exc}") from None
+    if not disks and rows:
+        disks = {src}  # an optical disc or loop file has no disk above it: it is its own whole device
     if not disks:
         raise StorageError(f"lsblk names no disk for the live medium {src}")
     return disks

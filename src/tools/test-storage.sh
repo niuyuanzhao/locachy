@@ -1106,6 +1106,13 @@ def live_probe(argv, **kwargs):
 with patch.object(st.lsys, "capture_command", side_effect=live_probe):
     check("live medium: protect every underlying disk", st.live_medium_disks() == {"/dev/sda", "/dev/sdb"})
 
+# archiso started from an optical drive keeps /dev/srN mounted: lsblk names a rom, no disk.
+def live_rom(argv, **kwargs):
+    return subprocess.CompletedProcess(argv, 0, "/dev/sr0\n" if argv[0] == "findmnt" else "/dev/sr0 rom\n", "")
+
+with patch.object(st.lsys, "capture_command", side_effect=live_rom):
+    check("live medium: an optical disc is its own whole device", st.live_medium_disks() == {"/dev/sr0"})
+
 # 5.6 Maintenance Windows partitions (locachy-winmaint): never formatted, never attached.
 def wm_part(path, uid, label, fstype, size, start, uuid=None):
     return {"path": path, "type": "part", "partuuid": uid, "partlabel": label, "uuid": uuid, "fstype": fstype,

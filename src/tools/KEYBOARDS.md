@@ -104,7 +104,9 @@ installed (picking the first installed Chinese schema plus `easy_en` when a
 word list is available), builds Rime's compiled data in a private staging
 directory, swaps `/var/lib/locachy/rime/build` atomically, and sends `SIGHUP`
 to `locachy-bar`; on failure the previous build stays intact and `rime_deployer`
-errors are reported. It runs during `make.sh` and from pacman's
+errors are reported. It runs during `make.sh`, where a failure is reported
+with its reason and the redeploy command but does not fail the build (an input
+method problem must not block installs and updates), and from pacman's
 `93-locachy-ime-deploy.hook` whenever Rime data, plugins, `librime` or the word
 list change on the live host. To force a manual redeploy and reload at any
 time, run `sudo locachy-pkg ime-deploy` (or `sudo locachy-pkg rebuild --force`

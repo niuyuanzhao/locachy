@@ -494,12 +494,24 @@ int main(int argc, char **argv)
         assert(pending_sleep_step(dl - 1.0, SLEEP_NONE) == 0 && sleeps == 0);
         assert(pending_sleep_step(dl + 1.0, SLEEP_NONE) == 1 && sleeps == 1 && pending_sleep == SLEEP_NONE && polls == 0);
         assert(logged("not on the screen after 5.0 s"));
+
+        /* A requested sleep (home, power button, login1) waiting for the lock
+         * when the lid closes becomes the lid's, so the lid rules apply. */
+        reset_case(); lid_holdoff = 0; lid_holdoff_until = 0; lid_shut = 0;
+        locked = LOCK_STARTING;
+        locker.pid = 4245;
+        locker.ctl = pair[0];
+        assert(pending_sleep_step(fixture_monotonic_ms(), SLEEP_REQUEST) == 0 && pending_sleep == SLEEP_REQUEST);
+        lid_shut = 1;
+        lid_changed(1);
+        assert(pending_sleep == SLEEP_LID && sleeps == 0);
         locker.pid = 0;
         locker.ctl = -1;
         close(pair[0]);
         close(pair[1]);
     }
-    puts("PASS main-loop lid sleep never blocks on locker: late locked acts immediately and hung locker proceeds at 5 s");
+    puts("PASS main-loop lid sleep never blocks on locker: late locked acts immediately and hung locker proceeds at 5 s; "
+         "a lid closed while a requested sleep waits makes it the lid's");
 
     reset_case(); battery("Discharging", 4);
     battery_check();

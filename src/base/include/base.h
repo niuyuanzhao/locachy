@@ -131,7 +131,7 @@ int base_tsv_next(char **cursor, char **fields, int cap);
 /* Copy at most size-1 bytes, NUL-terminate if size > 0, and return bytes copied.
  * NULL src means an empty string. */
 size_t base_copy_z(char *dst, size_t size, const char *src);
-/* v limited to lo..hi (lo wins when hi < lo). */
+/* v limited to lo..hi; callers keep lo <= hi (if hi < lo: lo when v < lo, else hi). */
 int base_clamp(int v, int lo, int hi);
 /* Path bytes only (no scheme/authority). Encode all but RFC 3986 unreserved
  * bytes and '/'. Decode nonhex/incomplete escapes literally. Return 0, or
@@ -565,6 +565,7 @@ struct gamepad_state {
     long long next_ms;    /* monotonic ms deadline for next repeat, 0 if idle */
 };
 int gamepad_match_bits(const unsigned long *keys, const unsigned long *abs);
+int gamepad_owns(const struct input_event *ev); /* axis or BTN_* button, not a KEY_* on the pad */
 int gamepad_enabled(void);
 void gamepad_reload(void);
 int gamepad_present(void);

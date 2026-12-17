@@ -21,6 +21,17 @@ int gamepad_match_bits(const unsigned long *keys, const unsigned long *abs)
            !(keys[KEY_A / width] & (1UL << (KEY_A % width)));
 }
 
+/* The pad's own events: axes and BTN_* buttons (input-event-codes.h). Other
+ * keys on the same node, such as volume or record, stay ordinary keys. */
+int gamepad_owns(const struct input_event *ev)
+{
+    if (ev->type == EV_ABS) return 1;
+    unsigned code = ev->code;
+    return ev->type == EV_KEY && ((code >= BTN_MISC && code < KEY_OK) ||
+                                  (code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) ||
+                                  (code >= BTN_TRIGGER_HAPPY && code <= BTN_TRIGGER_HAPPY40));
+}
+
 int gamepad_enabled(void)
 {
     if (enabled < 0) {

@@ -45,6 +45,9 @@ enum { HELLO_MS = 5000, PING_MS = 2000, IDLE_MS = 8000, OUTPUT_MS = 3000,
        QUEUE_MAX = 32, POINTER_EXTENT = 65535 };
 enum phase { WAIT_HELLO, STARTING, STREAMING };
 enum close_reason { RUNNING, PEER_CLOSING, TLS_EOF, FRAME_LIMIT };
+/* What the receiver still lacks, cleared once an access unit is encoded: nothing,
+ * the newest capture (wl.latest), or a keyframe ("kf"). */
+enum owed { OWE_NONE, OWE_LATEST, OWE_KEYFRAME };
 enum input_type { POINTER, BUTTON, SCROLL, TOUCH, KEY, CANCEL, INPUT_COUNT };
 static const char *const input_names[INPUT_COUNT] = { "pointer", "button", "scroll", "touch", "key", "cancel" };
 
@@ -113,7 +116,7 @@ struct sender {
     struct extdisplay_encode_cfg config;
     double scale;
     struct extdisplay_encoder *encoder;
-    int force_idr;
+    enum owed owed;
     unsigned frames;
     struct desktop wl;
     struct { uint32_t device, code, injected; } keys[32];
@@ -318,9 +321,9 @@ static int encode(struct sender *s, const struct wl_image *image)
 {
     const unsigned char *data;
     size_t len;
-    int r = extdisplay_encode_frame(s->encoder, image->px, image->w, s->force_idr, &data, &len);
+    int r = extdisplay_encode_frame(s->encoder, image->px, image->w, s->owed == OWE_KEYFRAME, &data, &len);
     if (r <= 0) return r ? error("Video encoding failed") : 0;
-    s->force_idr = 0;
+    s->owed = OWE_NONE;
     if (queue_frame(s, data, len, 1) < 0) return -1;
     if (s->options.synthetic) s->frames++;
     return 0;
@@ -416,6 +419,8 @@ static void capture_ready(struct wl_capture *c, int resized)
         im = scaled;
     }
     s->wl.latest = im;
+    /* One video frame is written at a time: a capture arriving during a write stays owed. */
+    if (s->owed == OWE_NONE) s->owed = OWE_LATEST;
     if (!s->video_pending && encode(s, im) < 0) s->wl.failed = 1;
 }
 
@@ -636,7 +641,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             }
         }
     } else if (!strcmp(type, "closing")) s->closing = PEER_CLOSING;
-    else if (!strcmp(type, "kf")) s->force_idr = 1;
+    else if (!strcmp(type, "kf")) s->owed = OWE_KEYFRAME;
     else if (!strcmp(type, "ping") || !strcmp(type, "pong")) {
         int64_t t = 0;
         if (json_object_object_get_ex(j, "t", NULL)) r = jobj_int_range(j, "t", 0, INT64_MAX, &t);
@@ -881,7 +886,7 @@ static int session_loop(struct sender *s)
                 s->next_ping = now + PING_MS;
             }
             if (s->next_ping < wake) wake = s->next_ping;
-            int can_capture = s->options.synthetic || !s->wl.capture.frame || (s->force_idr && s->wl.image.px);
+            int can_capture = s->options.synthetic || !s->wl.capture.frame || (s->owed && s->wl.latest);
             if (!s->video_pending && !at_limit && can_capture) {
                 frame_due = now >= s->next_frame;
                 if (s->next_frame < wake) wake = s->next_frame;
@@ -943,8 +948,11 @@ static int session_loop(struct sender *s)
         if (frame_due && !s->video_pending) {
             s->next_frame = base_monotonic_ms() + 1000 / s->config.fps;
             if (!s->options.synthetic) {
-                if (!s->wl.capture.frame && !s->capture_until) wl_capture_next_frame(&s->wl.capture);
-                else if (s->force_idr && s->wl.latest && encode(s, s->wl.latest) < 0) return -1;
+                /* What is owed of the newest capture goes out before a newer one is asked for;
+                 * on a static screen that newer one may not come at all. */
+                if (s->owed && s->wl.latest) {
+                    if (encode(s, s->wl.latest) < 0) return -1;
+                } else if (!s->wl.capture.frame && !s->capture_until) wl_capture_next_frame(&s->wl.capture);
             } else {
                 struct wl_image *im = &s->wl.image;
                 unsigned shift = s->frames * 5u;

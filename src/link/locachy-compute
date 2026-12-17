@@ -3874,8 +3874,8 @@ def build_parser() -> argparse.ArgumentParser:
         pos, kw = fields.split(), {**{k: k for k in options}, **aliases}
         def run_cmd(a):
             data = func(*(getattr(a, k) for k in pos), **{d: getattr(a, k) for k, d in kw.items()})
-            if not output:
-                return 0
+            if not output:  # an exit status (vm run's QEMU, stop-all's errors) is the command's
+                return data if isinstance(data, int) else 0
             return text(data, a) if (text is not None and not a.json) else locachy_sys.print_json(data, indent=None if text is None else 2)
         return run_cmd
     list_command = lambda kind, **spec: dict(

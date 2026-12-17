@@ -693,7 +693,7 @@ static int fixture_sethostname(const char *name, size_t len)
     return 0;
 }
 
-static int gestures_hups;
+static int gestures_hups, periphd_hups;
 
 static int fixture_kill(pid_t pid, int signal)
 {
@@ -708,6 +708,10 @@ static int fixture_kill(pid_t pid, int signal)
     }
     if (pid == 4244 && signal == SIGHUP) { /* the fixture's gestures daemon */
         gestures_hups++;
+        return 0;
+    }
+    if (pid == 4245 && signal == SIGHUP) { /* the fixture's periphd */
+        periphd_hups++;
         return 0;
     }
     if (!allow_rc || pid != 1 || signal != SIGHUP) abort();
@@ -4567,17 +4571,23 @@ static int fixture_periph_status(const char *state, const char *pid, struct peri
 
 static void test_peripheral_sharing(void)
 {
+    /* The service row restarts periphd through process 1 and refreshes the
+     * Thunderbolt filter (its port); the share rows make the running periphd
+     * reread them, so sharing turned off ends live exports at once. */
     static const struct {
         enum setting_id id;
         int *target;
         const char *key, *on, *off;
+        int service;
     } toggles[] = {
-        { SR_PERIPH_SVC, &periph_svc_on, "service_periph", "/usr/local/bin/locachy-net /usr/local/lib/locachy/periphd", NULL },
-        { SR_PERIPH_HID, &periph_hid_mode, "periph_share_hid", "controllers", "off" },
-        { SR_PERIPH_CAM, &periph_cam_on, "periph_share_camera", "1", "0" },
+        { SR_PERIPH_SVC, &periph_svc_on, "service_periph", "/usr/local/bin/locachy-net /usr/local/lib/locachy/periphd", NULL, 1 },
+        { SR_PERIPH_HID, &periph_hid_mode, "periph_share_hid", "controllers", "off", 0 },
+        { SR_PERIPH_CAM, &periph_cam_on, "periph_share_camera", "1", "0", 0 },
     };
     char value[128];
-    int hups_before = hups;
+    int hups_before = hups, periphd_before = periphd_hups, forks_before = forks;
+    mkp("proc/4245");
+    file_text("proc/4245/comm", "periphd\n");
     rc_file_fixture = 1;
     rc_log[0] = '\0';
     file_text("rc.conf", "");
@@ -4593,13 +4603,16 @@ static void test_peripheral_sharing(void)
         selected = toggles[i].id;
         assert(setting_category(selected) == CAT_DEVICES && setting_spec(selected)->section == SS_PERIPH);
         assert(entry_of(selected) == pair + 3 + (int)i);
+        int service = toggles[i].service;
         assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT));
-        assert(*target == 1 && hups == ++hups_before);
+        assert(*target == 1 && hups == (hups_before += service) && periphd_hups == (periphd_before += !service));
+        assert(forks == (forks_before += service)); /* the tb-sync job */
         assert(rc_get(key, value, sizeof value) && !strcmp(value, toggles[i].on));
         on_rc(key, NULL, NULL);
         assert(*target == 0 && rc_read(on_rc, NULL) == 0 && *target == 1);
         assert(setting_dispatch(K_LEFT) && setting_dispatch('\n'));
-        assert(*target == 0 && hups == ++hups_before);
+        assert(*target == 0 && hups == (hups_before += service) && periphd_hups == (periphd_before += !service));
+        assert(forks == (forks_before += service));
         if (toggles[i].off) {
             assert(rc_get(key, value, sizeof value) && !strcmp(value, toggles[i].off));
             on_rc(key, toggles[i].on, NULL);

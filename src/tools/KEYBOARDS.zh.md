@@ -81,7 +81,8 @@ Caps 也会提交该单词。共享显示上的窗口（term、view）不再启�
 生成 `/var/lib/locachy/rime/default.custom.yaml`（选用首个已安装的中文方案，
 有词表时再加入 `easy_en`），在同级私密暂存目录中调用 `rime_deployer` 编译，
 通过原子交换替换 `/var/lib/locachy/rime/build` 并向 `locachy-bar` 发送
-`SIGHUP`；编译失败时保留原有构建产物并报告错误。它在 `make.sh` 中执行，也会在
+`SIGHUP`；编译失败时保留原有构建产物并报告错误。它在 `make.sh` 中执行，失败时
+给出原因和重部署命令，但不让整个构建失败（输入法的问题不应挡住安装和更新）；也会在
 实机宿主上由 pacman 钩子 `93-locachy-ime-deploy.hook` 在 Rime 数据、插件、
 `librime` 或词表变动后自动触发。需要随时手动强制重部署并重载状态栏时，运行
 `sudo locachy-pkg ime-deploy`（`sudo locachy-pkg rebuild --force` 也会把

@@ -3387,8 +3387,10 @@ static void pointer(const struct pointer_event *e)
     } else if (id >= HIT_TREE) {
         tree_focus = 1;
         if (ui_list_step(&sidebar_rows, &(struct ui_input){ .key = K_POINTER, .pointer_kind = UI_POINTER_CLICK, .pointer.hit = id })) {
+            /* The rows as drawn may be gone: a project change read in the
+             * same wakeup frees the nodes of deleted entries. */
             int row = tree_sel = sidebar_rows.selected;
-            if (side_row_opens(e, tree_nodes[row]->dir, tree_depth[row])) tree_open(row);
+            if (row < tree_clamp(0) && side_row_opens(e, tree_nodes[row]->dir, tree_depth[row])) tree_open(row);
         }
     } else if (id >= HIT_CLOSE) close_tab((id - HIT_CLOSE) / 1000, (id - HIT_CLOSE) % 1000);
     else if (id >= HIT_TAB) {

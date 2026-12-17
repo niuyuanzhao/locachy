@@ -44,7 +44,7 @@ Process 1 refuses shutdown or restart while a system job is running, and refuses
 
 ## Gamepad navigation and handhelds
 
-**Settings → Input & Output → Keyboard → Gamepad navigation** sets `gamepad_nav` in `/etc/locachy/rc.conf`: `"1"` (default) enables navigation and `"0"` disables it. A standard gamepad works in LOCachy menus, the lock screen and the on-screen keyboard. LOCachy stops handling controller navigation automatically while the exclusive `gamescope` session is in front, leaving input to the game.
+**Settings → Input & Output → Keyboard → Gamepad navigation** sets `gamepad_nav` in `/etc/locachy/rc.conf`: `"1"` (default) enables navigation and `"0"` disables it. A standard gamepad works in LOCachy menus, the lock screen and the on-screen keyboard. LOCachy stops handling controller navigation automatically while the exclusive `gamescope` session is in front, leaving input to the game. Navigation takes only the controller's buttons and sticks: other keys on the same device, such as volume, home or record, are ordinary keys bound like a keyboard's, with navigation on or off.
 
 | Gamepad control | Action |
 | --- | --- |

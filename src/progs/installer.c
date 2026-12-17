@@ -2691,9 +2691,12 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
 {
     (void)ptr; (void)arg;
     switch (ev) {
-    case UI_APP_EV_SIDEBAR:
+    case UI_APP_EV_SIDEBAR: { /* moving through the steps keeps the focus where it is */
+        enum ui_app_focus focus = a->focus;
         go_page(M_STEPS, index);
+        a->focus = focus;
         return UI_APP_REDRAW;
+    }
     case UI_APP_EV_SELECT:
         if (index >= 0 && index < nentries) selected = entries[index].id;
         for (int k = 0; k < nentries; k++) {

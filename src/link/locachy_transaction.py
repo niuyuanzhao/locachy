@@ -1415,6 +1415,23 @@ def _verify_aur_patch(name, entry, path, *, changed="pinned AUR patch disappeare
     return ""
 
 
+def _built_closure(built, roots):
+    """Names in built ({name: (path, .PKGINFO fields)}, as package_outputs maps
+    them) that roots need: each root built under its own name, else every built
+    provider of it, then every built provider of their depends, transitively.
+    Built outputs no root needs (split siblings nobody asked for) stay out."""
+    providers_of = lambda entry: {entry[1]["name"], *(locachy_stack.dep_name(p) for p in entry[1].get("provides", []))}
+    unbuilt = set(roots) - built.keys()
+    selected = (set(roots) & built.keys()) | {cand for cand, entry in built.items() if unbuilt & providers_of(entry)}
+    todo = list(selected)
+    for cur in todo:
+        deps = {locachy_stack.dep_name(dep) for dep in built[cur][1].get("depend", ())}
+        pending = {cand for cand in built.keys() - selected if deps & providers_of(built[cand])}
+        selected.update(pending)
+        todo.extend(pending)
+    return selected
+
+
 def _seal_staging(run_dir, kind, name):
     """Copy the requested output from run/out into run/sealed (0600), with the
     other outputs of an AUR build it depends on, and print its path. A local
@@ -1424,14 +1441,7 @@ def _seal_staging(run_dir, kind, name):
     built = package_outputs([run / "out"], names=[name] if kind == "local" else ())
     if name not in built:
         raise TransactionError(f"prepared {'AUR ' if kind == 'aur' else ''}build did not produce {name}")
-    providers_of = lambda entry: {entry[1]["name"], *(locachy_stack.dep_name(p) for p in entry[1].get("provides", []))}
-    selected, todo = {name}, [name]
-    for cur in todo:
-        deps = {locachy_stack.dep_name(dep) for dep in built[cur][1].get("depend", ())}
-        pending = {cand for cand in built.keys() - selected if deps & providers_of(built[cand])}
-        selected.update(pending)
-        todo.extend(pending)
-    for package in sorted(selected):
+    for package in sorted(_built_closure(built, [name])):
         path = built[package][0]
         shutil.copyfile(path, target := sealed / path.name)
         target.chmod(0o600)
@@ -1513,13 +1523,16 @@ def _cached_files(cache_dir, root_dir, names, *, providers=None):
         print(path)
 
 
-def _missing_pkg_deps(built_dir, extra_dirs=()):
-    """Print runtime depends in built_dir archives not satisfied by pacman or built/extra archives."""
+def _missing_pkg_deps(built_dir, names, extra=()):
+    """Print the runtime depends of the built_dir archives that the requested
+    names need (the closure _seal_staging seals) that neither pacman nor a
+    built or extra archive satisfies. Unrequested split outputs add none."""
     import locachy_aur
     built = package_outputs([built_dir], newest=True, strict=False)
-    available = package_outputs([*extra_dirs, built_dir], newest=True, strict=False)
+    available = package_outputs([*extra, built_dir], newest=True, strict=False)
+    needed = _built_closure(built, names)
     missing = []
-    for _, info in built.values():
+    for _, info in (entry for name, entry in built.items() if name in needed):
         for dep in info.get("depend", ()):
             if dep in missing:
                 continue
@@ -1815,7 +1828,8 @@ def _cli(argv=None):
                               sealed=Path(run) / "sealed"), "plan", "run", "manifest"),
         "verify-regression": (_verify_regression, "plan", "sha256"),
         "cached-files": (_cached_files, "cache", "root", ("names", {"nargs": "+"})),
-        "missing-pkg-deps": (_missing_pkg_deps, "built_dir", ("extra_dirs", {"nargs": "*"})),
+        "missing-pkg-deps": (_missing_pkg_deps, "built_dir", ("names", {"nargs": "+"}),
+                             ("--extra", {"action": "append", "default": []})),
         "newest-built": (lambda name, dirs: (tuple(print(p) for p, _ in package_outputs(
                          dirs, newest=True, strict=False, names=[name]).values()), 0)[1], "name", ("dirs", {"nargs": "+"})),
         "write-untrusted": (lambda dest, src, quiet: write_untrusted_keys(dest, Path(src).read_text().splitlines(),

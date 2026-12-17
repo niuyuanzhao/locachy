@@ -3375,7 +3375,8 @@ static void scroll_by(int dx, int dy)
 static void screen_step(int dir)
 {
     int limit = doc.full_h - ah > 0 ? doc.full_h - ah : 0;
-    if (settings.paged && (dir > 0 ? v.sy >= limit : v.sy <= 0)) {
+    /* No pages to step through before a document is open. */
+    if (settings.paged && doc.open && doc.pages > 0 && (dir > 0 ? v.sy >= limit : v.sy <= 0)) {
         struct vl_grid g = vl_grid(params(), doc.pages);
         go(pos_point(vl_row_page(g, vl_page_row(g, current_page()) + dir, doc.pages), 0, -1));
     } else scroll_by(0, dir * (int)(ah * 0.9));

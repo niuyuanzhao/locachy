@@ -777,9 +777,12 @@ if [ -f /etc/locachy/keyboards.conf ]; then
     done
 fi
 # The input method's data (Rime), deployed atomically via the shared helper.
-ime_rc=0
-if [ -n "$IME_CFLAGS" ] && [ -x /usr/bin/rime_deployer ]; then
-    python3 -I "$src/link/locachy-ime-deploy" ${force_mode:+--force} --source "$src" --no-signal || ime_rc=$?
+# Its failure is said, not fatal: LOCachy itself is built, and an input method
+# problem must not hold every later install, update or rebuild.
+if [ -n "$IME_CFLAGS" ] && [ -x /usr/bin/rime_deployer ] &&
+    ! python3 -I "$src/link/locachy-ime-deploy" ${force_mode:+--force} --source "$src" --no-signal; then
+    echo "make: the input method data was not deployed (the reason is above); the last good build stays in use." \
+        "After fixing the reason: sudo locachy-pkg ime-deploy" >&2
 fi
 root_id=$(stat -L -c %d:%i / 2>/dev/null || true)
 if [ -x /usr/local/bin/locachy-bar ] && [ -n "$root_id" ] && [ "$root_id" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null || true)" ]; then
@@ -791,9 +794,8 @@ if [ -x /usr/local/bin/locachy-bar ] && [ -n "$root_id" ] && [ "$root_id" = "$(s
 fi
 if [ "$boot_mode" -eq 1 ]; then
     /usr/local/bin/locachy-boot
-    [ "$ime_rc" -ne 0 ] || pacman -Q | sha256sum | cut -c1-16 >"$lib/built-host"
+    pacman -Q | sha256sum | cut -c1-16 >"$lib/built-host"
     echo "make: $level: init, home, term, settings; boot files made"
 else
     echo "make: $level: home, term, settings and services (process 1 and boot files unchanged)"
 fi
-[ "$ime_rc" -eq 0 ] || exit "$ime_rc"
