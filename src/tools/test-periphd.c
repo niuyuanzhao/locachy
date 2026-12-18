@@ -1,13 +1,13 @@
 /* Rootless Linux integration test: real TLS 1.3 between two daemon processes,
- * with Unix packet sockets in place of the hidraw and UHID kernel endpoints. */
+ * with Unix packet sockets in place of the evdev and uinput kernel endpoints. */
 #include "base.h"
-#include "periph.h"
+#include "../progs/periph-internal.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <linux/uhid.h>
+#include <linux/uinput.h>
 #include <openssl/pem.h>
 #include <poll.h>
 #include <signal.h>
@@ -34,28 +34,30 @@ static struct host a, b;
 static char root[] = "/tmp/periphd-test.XXXXXX";
 static int working_dir;
 static const char *program;
-static char raw_path[PATH_CAP], uhid_path[PATH_CAP], hid_fixture[PATH_CAP], dev_path[PATH_CAP];
+static char pad_path[PATH_CAP], motion_path[PATH_CAP], uinput_path[PATH_CAP], hid_fixture[PATH_CAP], dev_path[PATH_CAP];
 static const char a_id[] = "a000000000000001", b_id[] = "b000000000000001";
-static const uint8_t descriptor[] = {
-    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, /* Generic Desktop gamepad */
-    0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x01,
-    0x09, 0x30, 0x81, 0x02, /* X input, one byte */
-    0x09, 0x31, 0x91, 0x02, /* Y output, one byte */
-    0x09, 0x32, 0xb1, 0x02, /* Z feature, one byte, no Report ID item */
-    0xc0
-};
-/* Well-formed descriptors that hid-input would map to KEY_POWER, and to
- * BTN_LEFT..BTN_MIDDLE with REL_X/REL_Y. */
-static const uint8_t power_key[] = {
-    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x01, 0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x81, 0x81, 0x02, 0x75, 0x06, 0x95, 0x01,
-    0x81, 0x03, 0xc0,
-};
-static const uint8_t pointer[] = {
-    0x05, 0x01, 0x09, 0x00, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x11, 0x29, 0x13, 0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x75, 0x05, 0x95, 0x01, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30,
-    0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xc0,
-};
+/* A pad with four buttons, a stick axis, a hat and four rumble effects, and
+ * its motion sensors, as evdev reports them. */
+static const char pad_keys[] = "304,305,307,308,316";
+static const char pad_axes[] =
+    "{\"code\":0,\"value\":0,\"min\":-32768,\"max\":32767,\"fuzz\":16,\"flat\":128,\"res\":0},"
+    "{\"code\":16,\"value\":0,\"min\":-1,\"max\":1,\"fuzz\":0,\"flat\":0,\"res\":0}";
+static const char motion_axes[] =
+    "{\"code\":0,\"value\":0,\"min\":-32768,\"max\":32767,\"fuzz\":0,\"flat\":0,\"res\":8192},"
+    "{\"code\":3,\"value\":0,\"min\":-2097152,\"max\":2097152,\"fuzz\":0,\"flat\":0,\"res\":1024}";
+
+/* The test fixture: the pad's keys, axes, accel flag and rumble count, and
+ * the motion part's keys and flag, so each refusal case changes one field. */
+static void controller(char *out, size_t cap, const char *keys, const char *axes, const char *accel,
+                       int rumble, const char *motion_keys, const char *motion_accel)
+{
+    snprintf(out, cap, "{\"id\":\"hid-test\",\"bustype\":3,\"vid\":4660,\"pid\":43981,\"version\":258,\"parts\":["
+             "{\"name\":\"Test Controller\",\"path\":\"%s\",\"keys\":[%s],\"axes\":[%s],\"accel\":%s,"
+             "\"timestamp\":false,\"rumble\":%d},"
+             "{\"name\":\"Test Controller Motion Sensors\",\"path\":\"%s\",\"keys\":[%s],\"axes\":[%s],"
+             "\"accel\":%s,\"timestamp\":true,\"rumble\":0}]}\n",
+             pad_path, keys, axes, accel, rumble, motion_path, motion_keys, motion_axes, motion_accel);
+}
 
 static void terminate(pid_t *pid)
 {
@@ -180,12 +182,12 @@ static void start(struct host *h)
     if (setenv("LOCACHY_PERIPH_PEERS_DIR", h->root, 1) || setenv("LOCACHY_PERIPH_SOCK_PATH", h->sock, 1) ||
         setenv("LOCACHY_PERIPH_STATE_PATH", h->state, 1) || setenv("LOCACHY_PERIPH_PID_PATH", h->pidfile, 1) ||
         setenv("LOCACHY_PERIPH_META_DIR", h->root, 1) || setenv("LOCACHY_PERIPH_RC_PATH", h->rc, 1) ||
-        setenv("LOCACHY_PERIPH_DEV_ROOT", dev_path, 1) || setenv("LOCACHY_PERIPH_SYSFS_HIDRAW", dev_path, 1) ||
+        setenv("LOCACHY_PERIPH_DEV_ROOT", dev_path, 1) || setenv("LOCACHY_PERIPH_SYSFS_INPUT", dev_path, 1) ||
         setenv("LOCACHY_PERIPH_TEST_LISTEN", "127.0.0.1:0", 1) ||
         setenv("LOCACHY_PERIPH_TEST_MOCK_HID", h == &a ? hid_fixture : "", 1) ||
         setenv("LOCACHY_PERIPH_TEST_MOCK_CAM", h == &a ? "1" : "0", 1) ||
         setenv("LOCACHY_PERIPH_TEST_PING_MS", "1000", 1) ||
-        setenv("LOCACHY_PERIPH_UHID_PATH", uhid_path, 1)) _exit(126);
+        setenv("LOCACHY_PERIPH_UINPUT_PATH", uinput_path, 1)) _exit(126);
     execl(program, "periphd", (char *)NULL);
     _exit(127);
 }
@@ -311,6 +313,70 @@ static void expect_eof(int fd, const char *reason)
     close(fd);
 }
 
+static int bit_set(const unsigned long *bits, unsigned n)
+{
+    return (bits[n / PERIPH_LONG_BITS] >> (n % PERIPH_LONG_BITS)) & 1;
+}
+
+static void send_events(int fd, const struct input_event *evs, size_t n, const char *reason)
+{
+    check(!base_packet_send(fd, evs, n * sizeof *evs, NULL, 0, MSG_DONTWAIT), reason);
+}
+
+/* The uinput endpoint receives each frame as events ending in SYN_REPORT. */
+static void expect_events(int fd, const struct input_event *want, size_t n, const char *reason)
+{
+    struct input_event got[8];
+    check(n < COUNT(got), reason);
+    check(wait_event(fd, base_monotonic_ms() + LIMIT_MS) &&
+          base_packet_recv(fd, got, sizeof got, NULL, 0, NULL, MSG_DONTWAIT) == (ssize_t)((n + 1) * sizeof *got), reason);
+    for (size_t i = 0; i < n; i++)
+        check(got[i].type == want[i].type && got[i].code == want[i].code && got[i].value == want[i].value, reason);
+    check(got[n].type == EV_SYN && got[n].code == SYN_REPORT, reason);
+}
+
+/* The rumble request the exporter's test endpoint receives: 0xfe, then the message. */
+static void expect_rumble(int fd, unsigned part, unsigned effect, unsigned op, unsigned strong, unsigned length,
+                          int32_t count, const char *reason)
+{
+    uint8_t msg[1 + PERIPH_PAD_RUMBLE_LEN];
+    recv_packet(fd, msg, sizeof msg, reason);
+    check(msg[0] == 0xfe && msg[3] == part && msg[4] == effect && msg[5] == op &&
+          periph_get_be(msg + 6, 2) == strong && periph_get_be(msg + 10, 2) == length &&
+          (int32_t)periph_get_be(msg + 14, 4) == count, reason);
+}
+
+struct controller_links { int pad, motion, upad, umotion; };
+
+/* Accept the exporter's two parts and the importer's two uinput devices,
+ * checking what the importer would create. */
+static struct controller_links attach_links(int pad_listener, int motion_listener, int uinput_listener)
+{
+    struct controller_links l = {
+        accept_device(pad_listener), accept_device(motion_listener), accept_device(uinput_listener), -1,
+    };
+    struct periph_pad_part part;
+    recv_packet(l.upad, &part, sizeof part, "receive the pad's uinput description");
+    check(!strcmp(part.name, "Test Controller") && bit_set(part.keys, BTN_SOUTH) && bit_set(part.keys, BTN_MODE) &&
+          !bit_set(part.keys, KEY_A) && bit_set(part.abs, ABS_X) && bit_set(part.abs, ABS_HAT0X) &&
+          part.absinfo[ABS_X].minimum == -32768 && part.absinfo[ABS_X].flat == 128 && part.effects == 4 && !part.accel,
+          "the pad's uinput device carries exactly its buttons, axes and rumble effects");
+    l.umotion = accept_device(uinput_listener);
+    recv_packet(l.umotion, &part, sizeof part, "receive the motion sensors' uinput description");
+    check(!strcmp(part.name, "Test Controller Motion Sensors") && part.accel && part.timestamp && !part.effects &&
+          bit_set(part.abs, ABS_RX) && part.absinfo[ABS_RX].resolution == 1024,
+          "the motion sensors' uinput device is an accelerometer with sample times");
+    return l;
+}
+
+static void expect_detached(struct controller_links *l, const char *why)
+{
+    expect_eof(l->upad, why);
+    expect_eof(l->umotion, why);
+    expect_eof(l->pad, why);
+    expect_eof(l->motion, why);
+}
+
 static int number(const char *s, uint64_t *out)
 {
     if (!*s || s[strspn(s, "0123456789")]) return 0;
@@ -411,22 +477,19 @@ int main(int argc, char **argv)
     working_dir = 1;
     fixture(&a, "a");
     fixture(&b, "b");
-    path(raw_path, root, "hidraw.sock");
-    path(uhid_path, root, "uhid.sock");
+    path(pad_path, root, "pad.sock");
+    path(motion_path, root, "motion.sock");
+    path(uinput_path, root, "uinput.sock");
     path(hid_fixture, root, "hid.json");
     path(dev_path, root, "empty");
     check(mkdir(dev_path, 0700) == 0, "isolate device scans from hardware");
-    char desc[sizeof descriptor * 2 + 1], text[4096];
-    hex(desc, descriptor, sizeof descriptor);
-    snprintf(text, sizeof text, "{\"id\":\"hid-test\",\"name\":\"Test Controller\",\"path\":\"%s\","
-             "\"vid\":4660,\"pid\":43981,\"bustype\":3,\"version\":258,\"country\":0,"
-             "\"rdesc\":\"%s\"}\n", raw_path, desc);
-    char valid_hid[sizeof text];
-    snprintf(valid_hid, sizeof valid_hid, "%s", text);
+    char text[4096], valid_hid[sizeof text];
+    controller(valid_hid, sizeof valid_hid, pad_keys, pad_axes, "false", 4, "", "true");
     write_text(hid_fixture, valid_hid);
-    int raw_listener = base_unix_listen(raw_path, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
-    int uhid_listener = base_unix_listen(uhid_path, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
-    check(raw_listener >= 0 && uhid_listener >= 0, "listen on mock devices");
+    int pad_listener = base_unix_listen(pad_path, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
+    int motion_listener = base_unix_listen(motion_path, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
+    int uinput_listener = base_unix_listen(uinput_path, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
+    check(pad_listener >= 0 && motion_listener >= 0 && uinput_listener >= 0, "listen on mock devices");
 
     record(&a, b_id, b.fingerprint, "\"extdisplay\"", 0);
     record(&b, a_id, a.fingerprint, "\"hid\",\"camera\"", 1);
@@ -445,20 +508,34 @@ int main(int argc, char **argv)
     expect_cli(&a, (const char *const[]){ "list", NULL }, text, sizeof text, 0, "local device list");
     check(strstr(text, "hid\thid-test\tTest Controller\n") && strstr(text, "camera\tcam-test\tTest Camera\t64x48@30\n"),
           "both local device classes are present");
-    char power_hex[sizeof power_key * 2 + 1], pointer_hex[sizeof pointer * 2 + 1];
-    hex(power_hex, power_key, sizeof power_key);
-    hex(pointer_hex, pointer, sizeof pointer);
-    const char *const bad_descs[] = { "", "050", "05010905A101C0", power_hex, pointer_hex };
-    for (size_t i = 0; i < COUNT(bad_descs); i++) {
-        snprintf(text, sizeof text, "{\"id\":\"hid-test\",\"name\":\"Test Controller\",\"path\":\"%s\","
-                 "\"vid\":4660,\"pid\":43981,\"bustype\":3,\"version\":258,\"country\":0,"
-                 "\"rdesc\":\"%s\"}\n", raw_path, bad_descs[i]);
+    /* One refused field each: a letter key, a mouse button, a touch
+     * button, a multitouch axis, a pad without gamepad buttons, a pad
+     * marked as a motion sensor, too many rumble effects, an inverted
+     * range, buttons on the motion part, a motion part without its flag. */
+    static const char mt_axis[] = "{\"code\":53,\"value\":0,\"min\":0,\"max\":100,\"fuzz\":0,\"flat\":0,\"res\":0}";
+    static const char inverted[] = "{\"code\":0,\"value\":0,\"min\":5,\"max\":1,\"fuzz\":0,\"flat\":0,\"res\":0}";
+    const struct { const char *keys, *axes, *accel; int rumble; const char *motion_keys, *motion_accel; } bad[] = {
+        { "304,30", pad_axes, "false", 4, "", "true" },
+        { "304,272", pad_axes, "false", 4, "", "true" },
+        { "304,330", pad_axes, "false", 4, "", "true" },
+        { pad_keys, mt_axis, "false", 4, "", "true" },
+        { "544,545", pad_axes, "false", 4, "", "true" },
+        { pad_keys, pad_axes, "true", 4, "", "true" },
+        { pad_keys, pad_axes, "false", 17, "", "true" },
+        { pad_keys, inverted, "false", 4, "", "true" },
+        { pad_keys, pad_axes, "false", 4, "304", "true" },
+        { pad_keys, pad_axes, "false", 4, "", "false" },
+    };
+    for (size_t i = 0; i < COUNT(bad); i++) {
+        controller(text, sizeof text, bad[i].keys, bad[i].axes, bad[i].accel, bad[i].rumble,
+                   bad[i].motion_keys, bad[i].motion_accel);
         write_text(hid_fixture, text);
-        expect_cli(&a, (const char *const[]){ "list", NULL }, text, sizeof text, 0, "list with invalid HID metadata");
+        expect_cli(&a, (const char *const[]){ "list", NULL }, text, sizeof text, 0, "list with a refused controller");
         check(!strstr(text, "hid\t") && strstr(text, "camera\t"),
-              "HID requires nonempty even lowercase descriptor hex whose fields map only to controller events");
+              "a controller with any code outside the allowlist, or misplaced motion sensors, is not offered");
     }
     write_text(hid_fixture, valid_hid);
+    puts("PASS controller allowlist refuses keyboard, pointer, touch and multitouch codes");
     expect_cli(&b, list, text, sizeof text, 0, "paired peer with extdisplay scope can request list");
     check(!*text, "extdisplay scope exposes neither HID nor camera");
     expect_cli(&b, hid, text, sizeof text, 1, "extdisplay scope cannot attach HID");
@@ -499,59 +576,69 @@ int main(int argc, char **argv)
     puts("PASS unauthenticated connections are limited per source address");
 
     expect_cli(&b, hid, text, sizeof text, 0, "attach authorized controller");
-    int raw = accept_device(raw_listener), uhid = accept_device(uhid_listener);
-    struct uhid_event ev;
-    recv_packet(uhid, &ev, sizeof ev, "receive UHID_CREATE2");
-    check(ev.type == UHID_CREATE2 && ev.u.create2.vendor == 0 && ev.u.create2.product == 0 &&
-          ev.u.create2.version == 0 && ev.u.create2.bus == BUS_VIRTUAL &&
-          !strcmp((const char *)ev.u.create2.name, "LOCachy shared controller") && ev.u.create2.rd_size == sizeof descriptor &&
-          !memcmp(ev.u.create2.rd_data, descriptor, sizeof descriptor),
-          "UHID_CREATE2 keeps the exact descriptor under a neutral identity (no vendor driver, quirk or hwdb match)");
-    ev = (struct uhid_event){ .type = UHID_START };
-    send_packet(uhid, &ev, sizeof ev, "start mock UHID device");
-    const uint8_t input[] = { 0x52 };
-    send_packet(raw, input, sizeof input, "mock hidraw input");
-    recv_packet(uhid, &ev, sizeof ev, "receive UHID_INPUT2");
-    check(ev.type == UHID_INPUT2 && ev.u.input2.size == sizeof input &&
-          !memcmp(ev.u.input2.data, input, sizeof input), "input report crosses TLS unmodified");
-    ev = (struct uhid_event){ .type = UHID_OUTPUT, .u.output = { .data = { 0, 0x87 }, .size = 2, .rtype = UHID_OUTPUT_REPORT } };
-    send_packet(uhid, &ev, sizeof ev, "mock UHID output");
-    uint8_t output[2];
-    recv_packet(raw, output, sizeof output, "receive hidraw output");
-    check(!memcmp(output, ev.u.output.data, sizeof output), "output report crosses TLS unmodified");
-    ev = (struct uhid_event){ .type = UHID_GET_REPORT, .u.get_report = { .id = UINT32_C(0xf1234567), .rnum = 0, .rtype = UHID_FEATURE_REPORT } };
-    send_packet(uhid, &ev, sizeof ev, "request HID report number zero");
-    uint8_t req[3];
-    recv_packet(raw, req, sizeof req, "receive hidraw GET_REPORT");
-    check(req[0] == 0xfe && req[1] == PERIPH_HID_RT_FEATURE && req[2] == 0, "GET_REPORT request retains report ID zero");
-    const uint8_t report[] = { 0, 0x37 };
-    send_packet(raw, report, sizeof report, "reply to hidraw GET_REPORT");
-    recv_packet(uhid, &ev, sizeof ev, "receive UHID_GET_REPORT_REPLY");
-    check(ev.type == UHID_GET_REPORT_REPLY && ev.u.get_report_reply.id == UINT32_C(0xf1234567) && !ev.u.get_report_reply.err &&
-          ev.u.get_report_reply.size == sizeof report && !memcmp(ev.u.get_report_reply.data, report, sizeof report),
-          "GET_REPORT reply preserves the leading zero byte and request ID");
+    struct controller_links l = attach_links(pad_listener, motion_listener, uinput_listener);
+    /* The exporter passes declared events and drops the rest (MSC_SCAN, a
+     * letter key, a mouse button); each part keeps its own frames. */
+    const struct input_event pad_in[] = {
+        { .type = EV_KEY, .code = BTN_SOUTH, .value = 1 }, { .type = EV_MSC, .code = MSC_SCAN, .value = 9 },
+        { .type = EV_KEY, .code = KEY_A, .value = 1 }, { .type = EV_KEY, .code = BTN_LEFT, .value = 1 },
+        { .type = EV_ABS, .code = ABS_X, .value = -1234 }, { .type = EV_SYN, .code = SYN_REPORT },
+    };
+    send_events(l.pad, pad_in, COUNT(pad_in), "send pad events");
+    expect_events(l.upad, (const struct input_event[]){ pad_in[0], pad_in[4] }, 2,
+                  "only the pad's declared button and axis reach its uinput device, then SYN_REPORT");
+    const struct input_event motion_in[] = {
+        { .type = EV_ABS, .code = ABS_RX, .value = 4096 }, { .type = EV_MSC, .code = MSC_TIMESTAMP, .value = 1000 },
+        { .type = EV_SYN, .code = SYN_REPORT },
+    };
+    send_events(l.motion, motion_in, COUNT(motion_in), "send motion sensor events");
+    expect_events(l.umotion, motion_in, 2, "motion samples and their timestamps reach the motion uinput device");
+    /* A program stores, plays and erases a rumble effect on the imported
+     * pad; uinput asks periphd, which answers and forwards each step. */
+    struct input_event req = { .type = EV_UINPUT, .code = UI_FF_UPLOAD, .value = 7 };
+    struct uinput_ff_upload up = { .request_id = 7, .effect = { .type = FF_RUMBLE, .id = 0, .replay = { .length = 500 },
+                                   .u.rumble = { .strong_magnitude = 0x8000, .weak_magnitude = 0x4000 } } };
+    send_events(l.upad, &req, 1, "uinput asks to store a rumble effect");
+    send_packet(l.upad, &up, sizeof up, "send the stored effect");
+    recv_packet(l.upad, &up, sizeof up, "receive the upload answer");
+    check(up.request_id == 7 && up.retval == 0, "periphd accepts a rumble effect within the declared count");
+    expect_rumble(l.pad, 0, 0, PERIPH_RUMBLE_SET, 0x8000, 500, 0, "the exporter receives the stored effect");
+    req = (struct input_event){ .type = EV_FF, .code = 0, .value = 1 };
+    send_events(l.upad, &req, 1, "a program plays the effect");
+    expect_rumble(l.pad, 0, 0, PERIPH_RUMBLE_PLAY, 0, 0, 1, "the exporter plays the effect once");
+    req = (struct input_event){ .type = EV_UINPUT, .code = UI_FF_UPLOAD, .value = 8 };
+    up.request_id = 8;
+    up.effect.id = 4;
+    send_events(l.upad, &req, 1, "uinput asks to store an effect past the declared count");
+    send_packet(l.upad, &up, sizeof up, "send the out-of-range effect");
+    recv_packet(l.upad, &up, sizeof up, "receive the refusal");
+    check(up.request_id == 8 && up.retval == -EINVAL, "an effect past the declared count is refused locally");
+    req = (struct input_event){ .type = EV_UINPUT, .code = UI_FF_ERASE, .value = 9 };
+    struct uinput_ff_erase er = { .request_id = 9, .effect_id = 0 };
+    send_events(l.upad, &req, 1, "uinput asks to erase the effect");
+    send_packet(l.upad, &er, sizeof er, "send the erased effect");
+    recv_packet(l.upad, &er, sizeof er, "receive the erase answer");
+    check(er.request_id == 9 && er.retval == 0, "periphd erases the effect");
+    expect_rumble(l.pad, 0, 0, PERIPH_RUMBLE_ERASE, 0, 0, 0, "the exporter erases the effect");
     check(await_text(a.state, "state=\"active\"\nexports_hid=\"1\"") &&
-          await_text(b.state, "imports_hid=\"1\""), "both daemon state files record live HID");
+          await_text(b.state, "imports_hid=\"1\""), "both daemon state files record the live controller");
     expect_cli(&b, (const char *const[]){ "sessions", NULL }, text, sizeof text, 0, "enumerate the attached session");
-    check(strstr(text, "\timport\thid\thid-test\tHost A\t") != NULL, "session identifies HID direction, device and peer");
-    puts("PASS HID descriptor, bidirectional reports, report-ID-zero request/reply, and live state");
+    check(strstr(text, "\timport\thid\thid-test\tHost A\t") != NULL, "session identifies the controller direction, device and peer");
+    puts("PASS controller events, motion sensors, rumble requests and live state");
 
     /* A stopped exporter keeps its TCP connection open but answers nothing;
-     * the importer must not keep the controller with its last report. */
+     * the importer must not keep the controller with its last buttons held. */
     check(kill(a.pid, SIGSTOP) == 0, "stop the exporter without closing its connection");
-    recv_packet(uhid, &ev, sizeof ev, "receive UHID_DESTROY after missed keepalives");
-    check(ev.type == UHID_DESTROY, "importer destroys the controller of a silent peer");
-    expect_eof(uhid, "silent peer closes mock UHID");
+    expect_eof(l.upad, "the importer removes the pad of a silent peer");
+    expect_eof(l.umotion, "the importer removes the motion sensors of a silent peer");
     check(await_text(b.state, "state=\"idle\""), "importer is idle after the silent peer");
     check(kill(a.pid, SIGCONT) == 0, "resume the exporter");
-    expect_eof(raw, "resumed exporter closes the export the importer ended");
+    expect_eof(l.pad, "resumed exporter releases the pad the importer stopped using");
+    expect_eof(l.motion, "resumed exporter releases the motion sensors");
     check(await_text(a.state, "state=\"idle\""), "exporter is idle after the importer ended the session");
     expect_cli(&b, hid, text, sizeof text, 0, "attach the controller again after keepalive loss");
-    raw = accept_device(raw_listener);
-    uhid = accept_device(uhid_listener);
-    recv_packet(uhid, &ev, sizeof ev, "receive UHID_CREATE2 after keepalive loss");
-    check(ev.type == UHID_CREATE2, "reattach after keepalive loss creates a new virtual controller");
-    puts("PASS keepalive loss ends the session and destroys the imported controller");
+    l = attach_links(pad_listener, motion_listener, uinput_listener);
+    puts("PASS keepalive loss ends the session and removes the imported controller");
 
     record(&a, b_id, b.fingerprint, "\"hid\",\"camera\"", 0);
     expect_cli(&b, cam, text, sizeof text, 0, "attach authorized camera with selected mode");
@@ -566,24 +653,15 @@ int main(int argc, char **argv)
     puts("PASS TLS camera streaming, UTC capture, clock uncertainty and atomic timestamp sidecar");
 
     expect_cli(&b, stop, text, sizeof text, 0, "stop all active imports in one request");
-    recv_packet(uhid, &ev, sizeof ev, "receive UHID_DESTROY on emergency stop");
-    check(ev.type == UHID_DESTROY, "emergency stop destroys the virtual controller");
-    expect_eof(uhid, "emergency stop closes mock UHID");
-    expect_eof(raw, "emergency stop closes exported HID on the peer");
+    expect_detached(&l, "emergency stop removes the controller on both computers");
     absent(meta, "emergency stop unlinks live camera sidecar");
     check(await_text(a.state, "state=\"idle\"") && await_text(b.state, "state=\"idle\""), "emergency stop leaves both peers idle");
 
     expect_cli(&b, hid, text, sizeof text, 0, "export may be reattached after emergency stop");
-    raw = accept_device(raw_listener);
-    uhid = accept_device(uhid_listener);
-    recv_packet(uhid, &ev, sizeof ev, "receive UHID_CREATE2 after reattach");
-    check(ev.type == UHID_CREATE2, "reattach creates a new virtual controller");
+    l = attach_links(pad_listener, motion_listener, uinput_listener);
     policy(&a, 0, 1);
     check(kill(a.pid, SIGHUP) == 0, "reload exporter after disabling HID");
-    recv_packet(uhid, &ev, sizeof ev, "receive UHID_DESTROY on policy reload");
-    check(ev.type == UHID_DESTROY, "revoking export policy destroys the peer virtual controller");
-    expect_eof(uhid, "policy reload closes mock UHID");
-    expect_eof(raw, "policy reload closes exported HID");
+    expect_detached(&l, "revoking export policy removes the controller on both computers");
     expect_cli(&b, hid, text, sizeof text, 1, "local policy refuses new HID despite granted scope");
     check(strstr(text, "not authorized") != NULL, "reload refusal identifies authorization");
     expect_cli(&b, list, text, sizeof text, 0, "query allowed devices after HID policy reload");
@@ -615,8 +693,9 @@ int main(int argc, char **argv)
         path(tmp, hosts[i]->root, "periph-state.tmp");
         absent(tmp, "no unfinished state publication");
     }
-    close(raw_listener);
-    close(uhid_listener);
+    close(pad_listener);
+    close(motion_listener);
+    close(uinput_listener);
     check(base_remove_tree(root) == 0, "remove complete test fixture tree");
     working_dir = 0;
     puts("PASS graceful daemon shutdown, child reaping and runtime cleanup");

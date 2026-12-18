@@ -1,10 +1,10 @@
 /*
- * OS-agnostic cross-machine peripheral exchange protocol (locachy-periph-v1),
- * USB HID report descriptor classifier/sizing, and live sharing state reader.
+ * OS-agnostic cross-machine peripheral exchange protocol (locachy-periph-v2),
+ * the shared game controller event allowlist, and live sharing state reader.
  *
  * Pure C99/POSIX (glibc and static musl clean): zero OS kernel structs appear
  * on the wire. Each operating system adapts this wire format to its native
- * subsystem (Linux: /dev/hidraw <-> /dev/uhid, V4L2 <-> PipeWire Video/Source;
+ * subsystem (Linux: evdev <-> uinput, V4L2 <-> PipeWire Video/Source;
  * macOS/Windows companions speak the exact same wire framing).
  */
 #ifndef LOCACHY_PERIPH_H
@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define LOCACHY_PERIPH_ALPN         "locachy-periph-v1"
+#define LOCACHY_PERIPH_ALPN         "locachy-periph-v2"
 #define LOCACHY_PERIPH_DEFAULT_PORT 27185
 #define LOCACHY_PERIPH_SOCK         "/run/locachy/periph.sock"
 #define LOCACHY_PERIPH_STATE        "/run/locachy/periph-state"
@@ -23,26 +23,26 @@
 #define PERIPH_WIRE_HEADER  5u
 #define PERIPH_CONTROL_MAX  32768u
 #define PERIPH_FRAME_MAX    (4u * 1024u * 1024u)
-#define PERIPH_HID_RDESC_MAX 4096u
-#define PERIPH_HID_DATA_MAX  4096u
+
+/* A shared game controller crosses as the events its own driver produces on
+ * the computer it is plugged into, numbered as linux/input-event-codes.h
+ * numbers them (other systems' adapters translate to and from these). One
+ * controller has up to PERIPH_PAD_PARTS parts: the pad and its motion sensors. */
+#define PERIPH_PAD_PARTS      4u
+#define PERIPH_PAD_EVENTS_MAX 128u /* events in one PERIPH_MSG_PAD_EVENTS frame */
+#define PERIPH_PAD_EFFECTS    16u  /* rumble effects one part can hold */
 
 enum periph_msg_type {
-    PERIPH_MSG_JSON                 = 1,
-    PERIPH_MSG_HID_INPUT            = 2, /* [u16 slot][u8 rtype][u16 len][bytes] */
-    PERIPH_MSG_HID_OUTPUT           = 3, /* [u16 slot][u8 rtype][u16 len][bytes] */
-    PERIPH_MSG_HID_GET_REPORT       = 4, /* [u16 slot][u32 req_id][u8 rtype][u8 rnum][u16 max_len] */
-    PERIPH_MSG_HID_GET_REPORT_REPLY = 5, /* [u16 slot][u32 req_id][u16 status][u16 len][bytes] */
-    PERIPH_MSG_HID_SET_REPORT       = 6, /* [u16 slot][u32 req_id][u8 rtype][u8 rnum][u16 len][bytes] */
-    PERIPH_MSG_HID_SET_REPORT_REPLY = 7, /* [u16 slot][u32 req_id][u16 status] */
-    PERIPH_MSG_CAM_FRAME            = 8, /* [u16 slot][u32 seq][i64 capture_ns_utc][u32 clock_unc_us][u16 w][u16 h][u8 fmt][u8 flags][u32 len][bytes] */
+    PERIPH_MSG_JSON       = 1,
+    PERIPH_MSG_PAD_EVENTS = 2, /* [u16 slot][u8 part][u8 n][n x ([u16 type][u16 code][i32 value])], one input frame */
+    PERIPH_MSG_PAD_RUMBLE = 3, /* [u16 slot][u8 part][u8 effect][u8 op][u16 strong][u16 weak][u16 length_ms][u16 delay_ms][i32 count] */
+    PERIPH_MSG_CAM_FRAME  = 4, /* [u16 slot][u32 seq][i64 capture_ns_utc][u32 clock_unc_us][u16 w][u16 h][u8 fmt][u8 flags][u32 len][bytes] */
 };
 
-/* HID report types on the wire (matches USB HID 1.11, independent of Linux UHID). */
-enum periph_hid_rtype {
-    PERIPH_HID_RT_INPUT   = 1,
-    PERIPH_HID_RT_OUTPUT  = 2,
-    PERIPH_HID_RT_FEATURE = 3,
-};
+/* Rumble requests go from the computer using the controller to the one it is
+ * plugged into: SET stores effect (strong, weak, length, delay), PLAY starts
+ * it count times (0 stops it), ERASE drops it. */
+enum periph_rumble_op { PERIPH_RUMBLE_SET = 1, PERIPH_RUMBLE_PLAY = 2, PERIPH_RUMBLE_ERASE = 3 };
 
 /* Camera pixel / bitstream formats on the wire. */
 enum periph_cam_fmt {
@@ -57,13 +57,12 @@ enum periph_cam_fmt {
 #define PERIPH_CAM_FLAG_KEYFRAME     (1u << 1)
 #define PERIPH_CAM_FLAG_CLOCK_SYNCED (1u << 2) /* peer clock verified within sub-ms / NTP */
 
-/* Encoded binary header sizes (excluding the 5-byte wire frame header). */
-#define PERIPH_HID_IO_HDR_LEN        5u  /* u16 slot + u8 rtype + u16 len */
-#define PERIPH_HID_GET_HDR_LEN       10u /* u16 slot + u32 req_id + u8 rtype + u8 rnum + u16 max_len */
-#define PERIPH_HID_GET_REPLY_HDR_LEN 10u /* u16 slot + u32 req_id + u16 status + u16 len */
-#define PERIPH_HID_SET_HDR_LEN       10u /* u16 slot + u32 req_id + u8 rtype + u8 rnum + u16 len */
-#define PERIPH_HID_SET_REPLY_HDR_LEN 8u  /* u16 slot + u32 req_id + u16 status */
-#define PERIPH_CAM_FRAME_HDR_LEN     28u /* u16 slot + u32 seq + i64 ns + u32 unc + u16 w + u16 h + u8 fmt + u8 flags + u32 len */
+/* Encoded binary sizes (excluding the 5-byte wire frame header). */
+#define PERIPH_PAD_EVENTS_HDR_LEN 4u  /* u16 slot + u8 part + u8 n */
+#define PERIPH_PAD_EVENT_LEN      8u  /* u16 type + u16 code + i32 value */
+#define PERIPH_PAD_EVENTS_MAX_LEN (PERIPH_PAD_EVENTS_HDR_LEN + PERIPH_PAD_EVENTS_MAX * PERIPH_PAD_EVENT_LEN)
+#define PERIPH_PAD_RUMBLE_LEN     17u /* u16 slot + u8 part + u8 effect + u8 op + 4 x u16 + i32 count */
+#define PERIPH_CAM_FRAME_HDR_LEN  28u /* u16 slot + u32 seq + i64 ns + u32 unc + u16 w + u16 h + u8 fmt + u8 flags + u32 len */
 
 struct periph_frame_hdr {
     uint32_t len;
@@ -82,18 +81,6 @@ struct periph_cam_frame_hdr {
     uint32_t data_len;
 };
 
-/* Standard USB HID 1.11 report descriptor classification and report sizing. */
-struct periph_hid_info {
-    int valid;
-    int safe;            /* every application and field passes the controller allowlist */
-    int has_gamepad;     /* a Generic Desktop Joystick (0x04), Gamepad (0x05) or Multi-axis (0x08) application */
-    int has_vendor;      /* an application on a vendor-defined Usage Page (0xFF00..0xFFFF) */
-    int uses_report_ids; /* 1 if descriptor declares any non-zero Report ID */
-    uint16_t max_input_len;
-    uint16_t max_output_len;
-    uint16_t max_feature_len;
-};
-
 /* Read or write a big-endian integer at an unaligned address (1-8 bytes). */
 void periph_put_be(uint8_t *p, size_t n, uint64_t value);
 uint64_t periph_get_be(const uint8_t *p, size_t n);
@@ -105,25 +92,18 @@ int periph_wire_get_hdr(const uint8_t in[PERIPH_WIRE_HEADER], struct periph_fram
 void periph_cam_hdr_pack(uint8_t out[PERIPH_CAM_FRAME_HDR_LEN], const struct periph_cam_frame_hdr *h);
 int periph_cam_hdr_unpack(const uint8_t in[PERIPH_CAM_FRAME_HDR_LEN], struct periph_cam_frame_hdr *h);
 
-/* Parse a raw USB HID report descriptor cleanly without dynamic allocation.
- * Returns 0 if valid and populates *out; -1 if malformed or oversized.
- * info->safe is set only if, under the Linux hid-input mapping rules, no
- * field can produce a keyboard, system-control, consumer or pointer key, a
- * relative axis, an LED or a digitizer event (see periph.c). */
-int periph_hid_classify(const uint8_t *rdesc, size_t len, struct periph_hid_info *out);
+/* 1 if a shared controller may carry event (type, code): EV_KEY joystick,
+ * gamepad, wheel shifter, d-pad and extra trigger buttons; EV_ABS stick,
+ * trigger, throttle, rudder, wheel, pedal and hat axes; EV_MSC MSC_TIMESTAMP;
+ * EV_FF FF_RUMBLE. Never a keyboard, system, consumer, pointer, touch or
+ * tool button, a relative, multitouch, pressure or tilt axis, a switch or an
+ * LED. Both computers apply it: the one the controller is plugged into to
+ * what it offers, the one using it to what it accepts. */
+int periph_pad_allowed(unsigned type, unsigned code);
 
-/* Return 1 if a classified descriptor may be shared as a game controller: it
- * must be safe and declare a joystick, gamepad or multi-axis application, or,
- * when vendor_interface_ok is nonzero, only vendor-defined applications. An
- * exporter passes local evidence that the same physical device is a game
- * controller (so a peer cannot drive an unrelated local vendor interface); an
- * importer passes 1 and decides from the descriptor alone. */
-int periph_hid_controller_allowed(const struct periph_hid_info *info, int vendor_interface_ok);
-
-/* Compute the exact byte length of report (rtype, rnum) from a HID report
- * descriptor, including the 1-byte report ID prefix when the descriptor uses
- * numbered reports. Returns 0 if not declared or malformed. */
-size_t periph_hid_report_len(const uint8_t *rdesc, size_t len, uint8_t rtype, uint8_t rnum);
+/* 1 if an event node's EV_KEY bitmap (KEY_CNT bits) makes it a game
+ * controller: a joystick or gamepad button, and no letter keys. */
+int periph_pad_eligible(const unsigned long *keys);
 
 /* Runtime live sharing state written atomically by periphd and read by the top
  * bar (base/status.c) and settings. Always checks daemon PID liveness so a

@@ -454,28 +454,103 @@ static void put_mode(struct json_object *j, const struct periph_cam_mode *m)
     if (m->fmt) json_object_object_add(j, "fmt", json_object_new_int64(m->fmt));
 }
 
-static const char *const hid_numbers[] = { "vid", "pid", "bustype", "version", "country" };
+static const char *const hid_numbers[] = { "bustype", "vid", "pid", "version" };
+static const char *const axis_fields[] = { "value", "min", "max", "fuzz", "flat", "res" };
+static const char *const part_flags[] = { "accel", "timestamp" };
 
-/* A peer's descriptor is judged by its fields alone (periph_hid_classify);
- * no claim the peer makes about the device widens what is accepted. */
-static int get_hid(struct json_object *j, struct periph_hid_dev *h)
+static int json_code(struct json_object *c, unsigned type, unsigned count, unsigned *out)
 {
-    const char *name = jobj_str_strict(j, "name");
-    const char *desc = jobj_str_strict(j, "rdesc");
-    size_t hex_len = desc ? strspn(desc, lowercase_hex) : 0;
-    if (!text_ok(name, sizeof h->name) || !hex_len || hex_len % 2 || hex_len / 2 > sizeof h->rdesc ||
-        base_hex_decode(desc, h->rdesc, hex_len / 2) < 0) return -1;
-    uint16_t *fields[] = { &h->vid, &h->pid, &h->bustype, &h->version, &h->country };
-    int64_t value;
-    for (size_t i = 0; i < ARRAY_LEN(fields); i++) {
-        if (jobj_int_range(j, hid_numbers[i], 0, UINT16_MAX, &value)) return -1;
-        *fields[i] = (uint16_t)value;
-    }
-    h->rdesc_len = (uint16_t)(hex_len / 2);
-    struct periph_hid_info info;
-    if (periph_hid_classify(h->rdesc, h->rdesc_len, &info) || !periph_hid_controller_allowed(&info, 1)) return -1;
-    base_copy_z(h->name, sizeof h->name, name);
+    int64_t code = json_object_is_type(c, json_type_int) ? json_object_get_int64(c) : -1;
+    if (code < 0 || code >= count || !periph_pad_allowed(type, (unsigned)code)) return -1;
+    *out = (unsigned)code;
     return 0;
+}
+
+/* A controller description from a peer, or with "path"s from the test
+ * fixture. It names each part's buttons, axes, motion sensor flags and rumble
+ * effects; one code periph_pad_allowed refuses rejects it, and the
+ * description alone decides what the uinput devices can send. */
+static int get_hid(struct json_object *j, struct periph_hid_dev *h, int with_paths)
+{
+    struct json_object *parts = jobj_arr(j, "parts");
+    size_t n = parts ? json_object_array_length(parts) : 0;
+    uint16_t *ids[] = { &h->bustype, &h->vid, &h->pid, &h->version };
+    int64_t v;
+    if (!n || n > PERIPH_PAD_PARTS) return -1;
+    for (size_t i = 0; i < ARRAY_LEN(ids); i++) {
+        if (jobj_int_range(j, hid_numbers[i], 0, UINT16_MAX, &v)) return -1;
+        *ids[i] = (uint16_t)v;
+    }
+    for (size_t i = 0; i < n; i++) {
+        struct periph_pad_part *p = &h->part[i];
+        struct json_object *o = json_object_array_get_idx(parts, i), *keys = jobj_arr(o, "keys"), *axes = jobj_arr(o, "axes");
+        const char *name = jobj_str_strict(o, "name"), *path = with_paths ? jobj_str_strict(o, "path") : "";
+        size_t nkeys = keys ? json_object_array_length(keys) : 0, naxes = axes ? json_object_array_length(axes) : 0;
+        if (!text_ok(name, sizeof p->name) || !keys || !axes || nkeys > KEY_CNT || naxes > ABS_CNT ||
+            (with_paths && (!text_ok(path, sizeof p->path) || path[0] != '/')) ||
+            jobj_int_range(o, "rumble", 0, PERIPH_PAD_EFFECTS, &v)) return -1;
+        p->effects = (unsigned)v;
+        base_copy_z(p->name, sizeof p->name, name);
+        base_copy_z(p->path, sizeof p->path, path);
+        int *flags[] = { &p->accel, &p->timestamp };
+        for (size_t k = 0; k < ARRAY_LEN(flags); k++) {
+            struct json_object *b = jobj_get(o, part_flags[k]);
+            if (!json_object_is_type(b, json_type_boolean)) return -1;
+            *flags[k] = json_object_get_boolean(b);
+        }
+        for (size_t k = 0; k < nkeys; k++) {
+            unsigned code;
+            if (json_code(json_object_array_get_idx(keys, k), EV_KEY, KEY_CNT, &code)) return -1;
+            p->keys[code / PERIPH_LONG_BITS] |= 1UL << (code % PERIPH_LONG_BITS);
+        }
+        for (size_t k = 0; k < naxes; k++) {
+            struct json_object *a = json_object_array_get_idx(axes, k);
+            unsigned code;
+            if (json_code(jobj_get(a, "code"), EV_ABS, ABS_CNT, &code)) return -1;
+            int32_t *fields[] = { &p->absinfo[code].value, &p->absinfo[code].minimum, &p->absinfo[code].maximum,
+                                  &p->absinfo[code].fuzz, &p->absinfo[code].flat, &p->absinfo[code].resolution };
+            for (size_t f = 0; f < ARRAY_LEN(fields); f++) {
+                if (jobj_int_range(a, axis_fields[f], INT32_MIN, INT32_MAX, &v)) return -1;
+                *fields[f] = (int32_t)v;
+            }
+            p->abs[code / PERIPH_LONG_BITS] |= 1UL << (code % PERIPH_LONG_BITS);
+        }
+    }
+    h->nparts = (unsigned)n;
+    return periph_hid_dev_valid(h) ? 0 : -1;
+}
+
+static void put_hid(struct json_object *res, const struct periph_hid_dev *h)
+{
+    const uint16_t ids[] = { h->bustype, h->vid, h->pid, h->version };
+    struct json_object *parts = json_object_new_array();
+    for (size_t i = 0; i < ARRAY_LEN(ids); i++) json_object_object_add(res, hid_numbers[i], json_object_new_int64(ids[i]));
+    for (unsigned i = 0; i < h->nparts; i++) {
+        const struct periph_pad_part *p = &h->part[i];
+        struct json_object *o = json_object_new_object(), *keys = json_object_new_array(), *axes = json_object_new_array();
+        const int flags[] = { p->accel, p->timestamp };
+        json_object_object_add(o, "name", json_object_new_string(p->name));
+        for (unsigned code = 0; code < KEY_CNT; code++)
+            if (p->keys[code / PERIPH_LONG_BITS] >> (code % PERIPH_LONG_BITS) & 1)
+                json_object_array_add(keys, json_object_new_int64(code));
+        for (unsigned code = 0; code < ABS_CNT; code++) {
+            if (!(p->abs[code / PERIPH_LONG_BITS] >> (code % PERIPH_LONG_BITS) & 1)) continue;
+            const struct input_absinfo *a = &p->absinfo[code];
+            const int32_t values[] = { a->value, a->minimum, a->maximum, a->fuzz, a->flat, a->resolution };
+            struct json_object *axis = json_object_new_object();
+            json_object_object_add(axis, "code", json_object_new_int64(code));
+            for (size_t f = 0; f < ARRAY_LEN(values); f++)
+                json_object_object_add(axis, axis_fields[f], json_object_new_int64(values[f]));
+            json_object_array_add(axes, axis);
+        }
+        json_object_object_add(o, "keys", keys);
+        json_object_object_add(o, "axes", axes);
+        for (size_t k = 0; k < ARRAY_LEN(flags); k++)
+            json_object_object_add(o, part_flags[k], json_object_new_boolean(flags[k]));
+        json_object_object_add(o, "rumble", json_object_new_int64(p->effects));
+        json_object_array_add(parts, o);
+    }
+    json_object_object_add(res, "parts", parts);
 }
 
 static int scan_hid(struct periph_hid_dev out[PERIPH_MAX_DEVS])
@@ -483,12 +558,10 @@ static int scan_hid(struct periph_hid_dev out[PERIPH_MAX_DEVS])
     if (!d.mock_hid) return periph_hid_scan(d.sysfs, d.dev, out, PERIPH_MAX_DEVS);
     struct json_object *j = read_object(AT_FDCWD, d.mock_hid);
     out[0] = (struct periph_hid_dev){0};
-    const char *id = jobj_str_strict(j, "id"), *path = jobj_str_strict(j, "path");
-    int valid = dev_id_ok(id) && text_ok(path, sizeof out[0].path) && path[0] == '/' && !get_hid(j, out);
-    if (valid) {
-        base_copy_z(out[0].id, sizeof out[0].id, id);
-        base_copy_z(out[0].path, sizeof out[0].path, path);
-    } else fprintf(stderr, "periphd: invalid mock controller fixture %s\n", d.mock_hid);
+    const char *id = jobj_str_strict(j, "id");
+    int valid = dev_id_ok(id) && !get_hid(j, out, 1);
+    if (valid) base_copy_z(out[0].id, sizeof out[0].id, id);
+    else fprintf(stderr, "periphd: invalid mock controller fixture %s\n", d.mock_hid);
     json_object_put(j);
     return valid ? 1 : -1;
 }
@@ -509,7 +582,7 @@ static struct json_object *devices(unsigned scopes)
             struct json_object *j = json_object_new_object();
             json_object_object_add(j, "kind", json_object_new_string(kind_names[HID]));
             json_object_object_add(j, "id", json_object_new_string(hid[i].id));
-            json_object_object_add(j, "name", json_object_new_string(text_ok(hid[i].name, PERIPH_NAME_MAX) ? hid[i].name : hid[i].id));
+            json_object_object_add(j, "name", json_object_new_string(hid[i].part[0].name));
             json_object_array_add(a, j);
         }
     }
@@ -567,7 +640,7 @@ static int control_frame(struct peer *p, struct json_object *j)
     const char *type = jobj_str_strict(j, "type");
     if (!type) return -1;
     if (p->phase == HELLO) {
-        if (strcmp(type, "hello") || jobj_int_range(j, "v", 1, 1, NULL) || !jobj_arr(j, "caps")) return -1;
+        if (strcmp(type, "hello") || jobj_int_range(j, "v", 2, 2, NULL) || !jobj_arr(j, "caps")) return -1;
         p->phase = REQUEST;
         if (!p->outgoing) return 0;
         if (p->kind == NONE) return queue(p, PERIPH_MSG_JSON, "{\"type\":\"list\"}", 15);
@@ -622,19 +695,11 @@ static int control_frame(struct peer *p, struct json_object *j)
             struct periph_hid_dev hid[PERIPH_MAX_DEVS];
             for (int i = 0, n = scan_hid(hid); i < n; i++) {
                 if (strcmp(hid[i].id, id)) continue;
-                if (!(p->hid_export = periph_hid_export_open(&hid[i], p->slot, &p->adapter_fd, queue, p))) break;
-                const struct periph_hid_dev *h = &hid[i];
-                char desc[PERIPH_HID_RDESC_MAX * 2 + 1];
-                for (size_t k = 0; k < h->rdesc_len; k++) {
-                    desc[2 * k] = lowercase_hex[h->rdesc[k] >> 4];
-                    desc[2 * k + 1] = lowercase_hex[h->rdesc[k] & 15];
+                if (!(p->hid_export = periph_hid_export_open(&hid[i], p->slot, &p->adapter_fd, queue, p))) {
+                    if (errno == EBUSY) error = "Device is held by another program";
+                    break;
                 }
-                desc[2 * h->rdesc_len] = '\0';
-                json_object_object_add(res, "name", json_object_new_string(text_ok(h->name, sizeof h->name) ? h->name : h->id));
-                json_object_object_add(res, "rdesc", json_object_new_string(desc));
-                const uint16_t fields[] = { h->vid, h->pid, h->bustype, h->version, h->country };
-                for (size_t k = 0; k < ARRAY_LEN(fields); k++)
-                    json_object_object_add(res, hid_numbers[k], json_object_new_int64(fields[k]));
+                put_hid(res, &hid[i]);
                 rc = 0;
                 break;
             }
@@ -682,7 +747,7 @@ static int control_frame(struct peer *p, struct json_object *j)
         p->wire_slot = (uint16_t)slot;
         if (p->kind == HID) {
             struct periph_hid_dev meta = {0};
-            if (get_hid(j, &meta) || !(p->hid_import = periph_hid_import_open(&meta, p->wire_slot, &p->adapter_fd, queue, p)))
+            if (get_hid(j, &meta, 0) || !(p->hid_import = periph_hid_import_open(&meta, p->wire_slot, &p->adapter_fd, queue, p)))
                 return -1;
         } else {
             struct periph_cam_mode mode;
@@ -725,7 +790,7 @@ static void service_tls(struct peer *p, short events)
         if (pin_peer(p)) { reason = "Peer certificate or ALPN did not match the paired identity"; goto fail; }
         p->phase = HELLO;
         p->read_wait = POLLIN;
-        static const char hello[] = "{\"type\":\"hello\",\"v\":1,\"caps\":[\"hid\",\"camera\"]}";
+        static const char hello[] = "{\"type\":\"hello\",\"v\":2,\"caps\":[\"hid\",\"camera\"]}";
         if (!queue(p, PERIPH_MSG_JSON, hello, sizeof hello - 1)) return;
         reason = "Cannot queue protocol hello";
         goto fail;
@@ -770,7 +835,7 @@ static void service_tls(struct peer *p, short events)
                 if (periph_wire_get_hdr(p->header, &p->frame) ||
                     (p->frame.type != PERIPH_MSG_JSON && (!live(p) ||
                      (p->frame.type == PERIPH_MSG_CAM_FRAME ? !p->cam_import :
-                      p->frame.len > PERIPH_HID_SET_HDR_LEN + PERIPH_HID_DATA_MAX))) ||
+                      p->frame.len > PERIPH_PAD_EVENTS_MAX_LEN))) ||
                     !(p->rx = malloc(p->frame.len))) { rc = -1; break; }
             } else {
                 if (p->frame.type == PERIPH_MSG_JSON) {
@@ -814,17 +879,16 @@ static void tick(struct peer *p, const struct pollfd *adapter, int64_t now)
         adapter->revents && p->queued < HI_WATER;
     if (adapter_ready) {
         int rc = p->hid_export ? periph_hid_export_poll(p->hid_export) :
-                 p->hid_import ? periph_hid_import_poll(p->hid_import, now) :
+                 p->hid_import ? periph_hid_import_poll(p->hid_import) :
                  periph_cam_export_poll(p->cam_export, p->clock_unc_us);
         if (rc < 0 || (adapter->revents & (POLLERR | POLLHUP | POLLNVAL))) { peer_close(p, "Local peripheral disconnected"); return; }
     }
     if ((!live(p) && now >= p->deadline) || (p->head && now >= p->write_deadline)) { peer_close(p, "Peer timed out"); return; }
     if (!live(p)) return;
-    if (!adapter_ready && p->hid_import && periph_hid_import_expire(p->hid_import, now, EIO) < 0) { peer_close(p, "Local UHID adapter failed"); return; }
     if (now >= p->next_ping) {
         /* TCP alone notices a vanished peer only after minutes, while an
          * imported controller would keep its last buttons held. Closing
-         * destroys the UHID device, which releases them. */
+         * removes the uinput device, which releases them. */
         if (p->ping_ns && ++p->missed_pongs >= PING_MISSES) {
             peer_close(p, "Peer stopped answering keepalive pings");
             return;
@@ -1228,7 +1292,7 @@ int main(int argc, const char **argv)
     if (!strcmp(name ? name + 1 : argv[0], "locachy-periph")) return cli(argc - 1, argv + 1);
     static const char *const env_names[] = {
         "LOCACHY_PERIPH_PEERS_DIR", "LOCACHY_PERIPH_SOCK_PATH", "LOCACHY_PERIPH_STATE_PATH",
-        "LOCACHY_PERIPH_PID_PATH", "LOCACHY_PERIPH_META_DIR", "LOCACHY_PERIPH_SYSFS_HIDRAW",
+        "LOCACHY_PERIPH_PID_PATH", "LOCACHY_PERIPH_META_DIR", "LOCACHY_PERIPH_SYSFS_INPUT",
         "LOCACHY_PERIPH_DEV_ROOT", "LOCACHY_PERIPH_TEST_LISTEN",
     };
     static const char *const env_defs[] = {
@@ -1326,7 +1390,6 @@ int main(int argc, const char **argv)
                 f[ADAPTER + i] = (struct pollfd){ p->adapter_fd, POLLIN, 0 };
                 if (d.mock_cam && !p->outgoing && p->kind == CAMERA) wait_until(&timeout, now, p->mock_next);
             }
-            if (p->hid_import) wait_until(&timeout, now, periph_hid_import_deadline(p->hid_import));
         }
         int rc = poll(f, ARRAY_LEN(f), timeout);
         if (rc < 0) {

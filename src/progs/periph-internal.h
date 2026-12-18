@@ -4,6 +4,7 @@
 
 #include "periph.h"
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -20,31 +21,51 @@ typedef int (*periph_send_fn)(void *ctx, uint8_t type, const void *payload, uint
 /* Adapter open calls with poll_fd store a borrowed descriptor on success.
  * The adapter owns it and closes it when destroyed. */
 
-/* -------- HID controller adapter (periph-hid.c) -------- */
+/* -------- Game controller adapter (periph-hid.c) -------- */
 
-struct periph_hid_dev {
-    char id[PERIPH_ID_MAX];       /* stable runtime id, e.g. "hid-0" */
-    char path[PERIPH_PATH_MAX];   /* /dev/hidrawN */
+#include <linux/input.h>
+
+enum { PERIPH_LONG_BITS = CHAR_BIT * sizeof(long) };
+
+/* One input event node of a controller, holding only what periph_pad_allowed
+ * passes: its buttons, its axes with their ranges and current values,
+ * whether it is a motion sensor (INPUT_PROP_ACCELEROMETER) that stamps its
+ * samples (MSC_TIMESTAMP), and how many rumble effects it holds. */
+struct periph_pad_part {
     char name[PERIPH_NAME_MAX];
-    uint16_t bustype;             /* BUS_USB=3, BUS_BLUETOOTH=5, BUS_I2C=24 */
-    uint16_t vid, pid, version, country;
-    uint32_t rdev_major, rdev_minor;
-    uint8_t rdesc[PERIPH_HID_RDESC_MAX];
-    uint16_t rdesc_len;
-    /* Local scan evidence only (never sent or read from a peer): an input
-     * device of the same physical device has gamepad buttons and no letters. */
-    int has_gamepad_sibling;
+    char path[PERIPH_PATH_MAX];    /* exporter: /dev/input/eventN, or a test socket */
+    uint32_t rdev_major, rdev_minor; /* exporter: the node's device number (0 for a test socket) */
+    unsigned long keys[KEY_CNT / PERIPH_LONG_BITS];
+    unsigned long abs[ABS_CNT / PERIPH_LONG_BITS];
+    struct input_absinfo absinfo[ABS_HAT3Y + 1]; /* allowed axes end at ABS_HAT3Y */
+    int accel, timestamp;
+    unsigned effects;               /* FF_RUMBLE effects, at most PERIPH_PAD_EFFECTS; 0 without rumble */
+};
+
+/* A controller: its first part is the pad, the others its motion sensors. */
+struct periph_hid_dev {
+    char id[PERIPH_ID_MAX];         /* stable runtime id, "hid-N" after /dev/input/eventN */
+    uint16_t bustype, vid, pid, version;
+    struct periph_pad_part part[PERIPH_PAD_PARTS];
+    unsigned nparts;
 };
 
 struct periph_hid_export;
 struct periph_hid_import;
 
-/* Scan local physical HID devices and return safe exportable controllers.
- * Respects sysfs root override (NULL -> "/sys/class/hidraw") for testing. */
-int periph_hid_scan(const char *sysfs_hidraw, const char *dev_root,
+/* 1 if every part holds only allowed codes, the first is a pad and the
+ * others motion sensors without buttons or rumble. */
+int periph_hid_dev_valid(const struct periph_hid_dev *dev);
+
+/* Scan local controllers: event nodes with joystick or gamepad buttons and
+ * no letter keys, each with the motion sensor nodes of the same physical
+ * device. Uinput devices (other programs' virtual controllers and those this
+ * computer imports) are left out. NULL roots mean "/sys/class/input", "/dev/input". */
+int periph_hid_scan(const char *sysfs_input, const char *dev_root,
                     struct periph_hid_dev *out, int max);
 
-/* Export side (reads local /dev/hidrawN, writes output/feature reports). */
+/* Export side: grabs the nodes while lent, sends their allowed events and
+ * plays the rumble the other computer asks for. */
 struct periph_hid_export *periph_hid_export_open(const struct periph_hid_dev *dev,
                                                  uint16_t slot,
                                                  int *poll_fd, periph_send_fn send_cb, void *send_ctx);
@@ -53,14 +74,12 @@ int periph_hid_export_on_msg(struct periph_hid_export *e, uint8_t type,
                              const uint8_t *payload, uint32_t len);
 void periph_hid_export_close(struct periph_hid_export *e);
 
-/* Import side (creates virtual /dev/uhid device from OS-agnostic descriptor). */
+/* Import side: one uinput device per part, accepting only the events each
+ * part declared, and sending rumble requests back. */
 struct periph_hid_import *periph_hid_import_open(const struct periph_hid_dev *meta,
                                                  uint16_t slot,
                                                  int *poll_fd, periph_send_fn send_cb, void *send_ctx);
-int periph_hid_import_poll(struct periph_hid_import *im, int64_t now_ms);
-int periph_hid_import_expire(struct periph_hid_import *im, int64_t now_ms, uint16_t status);
-/* Absolute monotonic milliseconds; INT64_MAX when no report is pending. */
-int64_t periph_hid_import_deadline(const struct periph_hid_import *im);
+int periph_hid_import_poll(struct periph_hid_import *im);
 int periph_hid_import_on_msg(struct periph_hid_import *im, uint8_t type,
                              const uint8_t *payload, uint32_t len);
 void periph_hid_import_close(struct periph_hid_import *im);

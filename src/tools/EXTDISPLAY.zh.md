@@ -64,7 +64,7 @@ Thunderbolt/USB4 网络支持线缆直连，或经过兼容的雷电／USB4 Hub�
 - **虚拟副屏生命周期**：`labwc-locachy`（`locachy-vout`）提供仅限 root 访问的 `$XDG_RUNTIME_DIR/locachy-vout.sock`，经 `labwc-control`（`virtual-add EXTD-...` / `virtual-remove EXTD-...`）按会话创建和销毁临时虚拟输出，并在重排物理显示器时保留该输出、绝不覆盖已保存的物理屏配置；也可通过 `--output NAME` 指定既有输出。
 - **实时采集与低延迟编码**：复用 `base/wl-capture.c`（`ext-image-copy-capture-v1`）抓取虚拟输出，经 `progs/extdisplay-encode.c` 按 VA-API → NVENC → 软件 `libx264`/`libx265` 顺序编码（零 B 帧、每次 IDR 内联参数集、严格规范为 4 字节 Annex-B 起始码）。
 - **锁定在虚拟屏内的远端输入**：`zwlr_virtual_pointer_manager_v1`（由 `labwc-locachy` 的 `virtual-output-ipc.patch` 持久记录目标输出名，重排不漂移）接收指针、滚轮与单指触控，坐标严格钳制在虚拟副屏内；`zwp_virtual_keyboard_manager_v1` 跟踪已按下的键，在收到 `cancel` 或断连时释放全部按键。
-- **副屏 + 原生手柄联动模式**：配合 `--peer <peer_id>` 传入 `--gamepad <hid-id>` 时，会话启动自动调用 `locachy-periph`（见 `tools/PERIPHERALS.zh.md`）挂载对端原生 UHID 控制器，退出自动卸载，使已配对掌机同时充当主机的触控副屏与完整原生手柄（含陀螺仪、双触控板与震动）。
+- **副屏 + 原生手柄联动模式**：配合 `--peer <peer_id>` 传入 `--gamepad <hid-id>` 时，会话启动自动调用 `locachy-periph`（见 `tools/PERIPHERALS.zh.md`）挂载对端手柄，退出自动卸载，使已配对掌机同时充当主机的触控副屏与手柄（按键、摇杆、体感和震动由掌机自己的驱动提供；触控板不共享）。
 
 ```sh
 # 使用 locachy-pair 持久配对凭据，或接收端的一次性 26 位 Base32 配对码：

@@ -298,6 +298,8 @@ def decode_bundle_token(token: str) -> dict[str, Any]:
         raise PeerStoreError("unsupported pairing token version")
     if missing := [key for key in _BUNDLE_KEYS if key not in parsed]:
         raise PeerStoreError(f"pairing token lacks {', '.join(missing)}")
+    if not PEER_ID_RE.match(str(parsed["peer_id"])):  # it names the client directory
+        raise PeerStoreError("pairing token has an invalid peer ID")
     return parsed
 
 

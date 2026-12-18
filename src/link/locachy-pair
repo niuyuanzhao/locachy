@@ -62,7 +62,8 @@ def main(argv: list[str] | None = None) -> int:
         )},
         "export-client": {"help": "Unpack a pairing token into a client credential directory", "args": (
             ("--token", {"required": True, "help": "locachy-pair-v1:... token (or '-' for stdin)"}),
-            ("--out-dir", {"required": True, "help": "Output directory for client credentials"}),
+            ("--out-dir", {"help": "Output directory for client credentials "
+                                   "(default: client/PEER_ID in the peer store, where the peripheral service reads them)"}),
         )},
     })
     args = p.parse_args(argv)
@@ -140,8 +141,14 @@ def main(argv: list[str] | None = None) -> int:
                 client_cert_pem=cert_pem, generate_client_cert=not args.no_client_cert, base=args.dir,
             )
         if export or args.out_dir:
-            out = Path(args.out_dir)
-            locachy_config.ensure_private_dir(out, err_cls=peers.PeerStoreError)
+            store = peers._store_path(args.dir)
+            out = Path(args.out_dir) if args.out_dir else store / "client" / bundle["peer_id"]
+            # Every directory from the store down is private, as the peripheral
+            # service requires (root-owned, no access for others); elsewhere
+            # only the credential directory itself is.
+            between = [d for d in reversed(out.parents) if d == store or store in d.parents]
+            for directory in (*between, out):
+                locachy_config.ensure_private_dir(directory, err_cls=peers.PeerStoreError)
             for key, fname in (("host_cert_pem", "host-cert.pem"), ("client_cert_pem", "client-cert.pem"),
                                ("client_key_pem", "client-key.pem")):
                 if bundle.get(key):
@@ -149,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
             meta = {"version": 1, **{k: bundle.get(k, "") for k in _CLIENT_META_KEYS}}
             locachy_config.write_json_atomic(out / "peer.json", meta, mode=0o600, locked=False)
         if export:
-            print(f"Saved client credentials for host {bundle['host_id']} to {out}")
+            print(f"Saved client credentials for peer {bundle['peer_id']} (host {bundle['host_id']}) to {out}")
             return 0
 
         has_ext = "extdisplay" in rec.get("scopes", [])

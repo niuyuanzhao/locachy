@@ -73,6 +73,24 @@ else
     note FAIL "peers: export-client bundle missing or wrong mode"
 fi
 
+# Without --out-dir the credentials go where the peripheral service reads
+# them (client/PEER_ID in the store), and every directory from the store down
+# ends up private under a permissive umask, an existing loose one included.
+peer_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["peer_id"])' "$client_dir/peer.json")
+mkdir -m 755 "$peers_dir/client"
+saved=$(umask 022; python3 "$src/link/locachy-pair" export-client --token - <<EOF
+$token
+EOF
+)
+default_dir="$peers_dir/client/$peer_id"
+if [ -s "$default_dir/peer.json" ] && [ "$(stat -c '%a' "$peers_dir")" = 700 ] \
+        && [ "$(stat -c '%a' "$peers_dir/client")" = 700 ] && [ "$(stat -c '%a' "$default_dir")" = 700 ] \
+        && [ "$(stat -c '%a' "$default_dir/peer.json")" = 600 ] && echo "$saved" | grep -q "peer $peer_id"; then
+    note PASS "peers: export-client without --out-dir saves to client/PEER_ID with private directories"
+else
+    note FAIL "peers: default export-client location or modes wrong: $saved $(ls -ld "$peers_dir" "$peers_dir/client" "$default_dir" 2>&1)"
+fi
+
 # List must not print secrets.
 psk_hex=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["extdisplay_psk_hex"])' "$client_dir/peer.json")
 list_out=$(python3 "$src/link/locachy-pair" list --json)
