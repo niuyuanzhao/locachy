@@ -39,6 +39,7 @@
 #include "clipboard.h"
 #include "control-center.h"
 #include "exec.h"
+#include "extdisplay-setup.h"
 #include "file-io.h"
 #include "files.h"
 #include "fontmatch.h"
@@ -305,7 +306,11 @@ static char extdisplay_card_cfg[64] = "auto";
 static struct screen_card_info drm_cards[8];
 static int ndrm_cards;
 static int extd_tb_shared = -1;
-static int extd_paired_only;
+static int extd_paired_only, extd_lan;
+static const char extd_choose_key[] = "extdisplay_choose_seconds", extd_host_key[] = "extdisplay_default_host";
+static int extd_choose_seconds = EXTDISPLAY_CHOOSE_SECONDS_DEFAULT;
+static char extd_default_host[EXTDISPLAY_SETUP_PEER_ID + 1], extd_default_name[EXTDISPLAY_BROKER_HOST_NAME];
+static int extd_hosts_checked; /* the last peer list read succeeded */
 /* Headless compute node: service_compute, compute_bind_tb, compute_gpu, compute_storage. */
 #define COMPUTE_SERVICE "/usr/local/lib/locachy/compute-client"
 static int compute_on;
@@ -1121,7 +1126,7 @@ static const struct setting_option periph_hid_options[] = {
 enum rc_type { RC_PRESENT, RC_NONEMPTY, RC_TOKEN, RC_NOT0, RC_STRING, RC_INT,
                RC_SCALED_INT, RC_ENUM, RC_DOUBLE, RC_INT64 };
 enum { RC_SECURITY = 1, RC_NETWORK = 2, RC_SAVE = 4, RC_TRACKPOINT = 8,
-       RC_KEEP = 16, RC_SKIP_EMPTY = 32, RC_CLAMP = 64, RC_LOGICAL = 128, RC_STRICT = 256, RC_MACHINE = 512, RC_GPU_POWER = 1024, RC_GPU_UNLOCK = 2048, RC_STORAGE = 4096 };
+       RC_KEEP = 16, RC_SKIP_EMPTY = 32, RC_CLAMP = 64, RC_LOGICAL = 128, RC_STRICT = 256, RC_MACHINE = 512, RC_GPU_POWER = 1024, RC_GPU_UNLOCK = 2048, RC_STORAGE = 4096, RC_EXTD_LOBBY = 8192 };
 struct rc_binding {
     const char *key;
     enum rc_type type;
@@ -1185,7 +1190,7 @@ enum {
     RB_CLICKS, RB_CIRC, RB_MID_SCROLL, RB_GAMEPAD_NAV, RB_EXTD,
     RB_EXTD_TB_SHARED, RB_AUTO_ROTATE, RB_TABLET_INPUT, RB_OSK, RB_OSK_DOCK,
     RB_PERIPH_HID, RB_POWER_PROFILE, RB_POWER_BUTTON, RB_BOOT_SESSION, RB_GPU_GSP,
-    RB_IME_EN, RB_EXTD_PAIRED_ONLY, RB_TABLET_LID, RB_GPU_GRAPHICS, RB_VOLUME_FEEDBACK,
+    RB_IME_EN, RB_EXTD_PAIRED_ONLY, RB_EXTD_LAN, RB_TABLET_LID, RB_GPU_GRAPHICS, RB_VOLUME_FEEDBACK,
     RB_PERIPH_SVC, RB_PERIPH_CAM, RB_ZRAM, RB_BLANK, RB_SSH_PASSWORD,
     RB_TNET, RB_COMPUTE, RB_COMPUTE_TB, RB_COMPUTE_GPU, RB_NOTES_DND,
     RB_SEARCH_SVC, RB_SEARCH_DOCS, RB_NTP, RB_BOOT,
@@ -1208,6 +1213,7 @@ static const struct rc_binding rc_bindings[] = {
     [RB_GPU_GSP] = { .key = "nvidia_gsp", .type = RC_ENUM, .target = &gpu_gsp_mode, .options = gsp_options, .count = sizeof gsp_options / sizeof *gsp_options, .def = NVGSP_AUTO },
     [RB_IME_EN] = { .key = "ime_english", .type = RC_TOKEN, .target = &ime_en },
     [RB_EXTD_PAIRED_ONLY] = { .key = "extdisplay_paired_only", .type = RC_TOKEN, .target = &extd_paired_only },
+    [RB_EXTD_LAN] = { .key = "extdisplay_lan", .type = RC_TOKEN, .target = &extd_lan },
     [RB_TABLET_LID] = { .key = "tablet_ignore_lid", .type = RC_TOKEN, .target = &tablet_ignore_lid },
     [RB_GPU_GRAPHICS] = { .key = "gpu_graphics_policy", .type = RC_TOKEN, .target = &gpu_graphics_auto, .token = "auto", .write = { "off", "auto" } },
     [RB_VOLUME_FEEDBACK] = { .key = "volume_feedback", .type = RC_NOT0, .target = &volume_feedback, .def = 1 },
@@ -1242,6 +1248,8 @@ static const struct rc_binding rc_bindings[] = {
     { .key = "key_tablet", .type = RC_STRING, .target = tablet_key, .size = sizeof tablet_key }, { .key = "internal_input", .type = RC_STRING, .target = internal_input_cfg, .size = sizeof internal_input_cfg },
     { .key = "key_ime", .type = RC_STRING, .target = ime_keys[0], .size = sizeof ime_keys[0] }, { .key = "key_ime_cn", .type = RC_STRING, .target = ime_keys[1], .size = sizeof ime_keys[1] }, { .key = "key_ime_raw", .type = RC_STRING, .target = ime_keys[2], .size = sizeof ime_keys[2] }, { .key = "key_ime_width", .type = RC_STRING, .target = ime_keys[3], .size = sizeof ime_keys[3] },
     { .key = "display_card", .type = RC_STRING, .target = display_card_cfg, .size = sizeof display_card_cfg, .empty = "auto", .flags = RC_MACHINE }, { .key = "extdisplay_card", .type = RC_STRING, .target = extdisplay_card_cfg, .size = sizeof extdisplay_card_cfg, .empty = "auto", .flags = RC_MACHINE },
+    { .key = extd_choose_key, .type = RC_INT, .target = &extd_choose_seconds, .flags = RC_STRICT | RC_EXTD_LOBBY, .max = EXTDISPLAY_CHOOSE_SECONDS_MAX, .def = EXTDISPLAY_CHOOSE_SECONDS_DEFAULT },
+    { .key = extd_host_key, .type = RC_STRING, .target = extd_default_host, .size = sizeof extd_default_host, .flags = RC_EXTD_LOBBY },
     { .key = "compute_default_env", .type = RC_STRING, .target = compute_default_env, .size = sizeof compute_default_env }, { .key = "compute_storage", .type = RC_STRING, .target = compute_storage_cfg, .size = sizeof compute_storage_cfg, .skip = "none", .flags = RC_STORAGE },
     { .key = "gpu_power_method", .type = RC_STRING, .target = gpu_power_method, .size = sizeof gpu_power_method, .flags = RC_MACHINE }, { .key = "gpu_power_mode", .type = RC_STRING, .target = gpu_power_mode, .size = sizeof gpu_power_mode, .empty = "auto", .flags = RC_GPU_POWER | RC_MACHINE }, { .key = "face_dlib", .type = RC_STRING, .target = face_dlib, .size = sizeof face_dlib },
     { .key = "nvidia_driver", .type = RC_STRING, .target = gpu_driver_cfg, .size = sizeof gpu_driver_cfg, .accept = gpu_driver_branch_ok }, { .key = "gpu_unlock_targets", .type = RC_STRING, .target = gpu_unlock_cfg, .size = sizeof gpu_unlock_cfg, .skip = "0", .empty = "off", .flags = RC_GPU_UNLOCK | RC_MACHINE },
@@ -2771,7 +2779,8 @@ enum setting_id {
     SR_TS, SR_TS_ENABLE, SR_TS_ACCOUNT, SR_CL, SR_CL_MODE, SR_CL_URL, SR_CL_STATUS,
     SR_TR, SR_TR_MODE, SR_TR_BRIDGES, SR_TR_STATUS, SR_BT, SR_BT_ENABLE, SR_BT_DEVICES, SR_NW, SR_MAC_DEFAULT,
     SR_WP, SR_CONTROL_CENTER, SR_NOTES_DND, SR_SCHEME, SR_ACCENT, SR_TK, SR_TZ, SR_NTP, SR_CLOCK, SR_DISPLAY_CARD, SR_EXTD_CARD,
-    SR_EXTD_TB_SHARED, SR_EXTD_PAIRED_ONLY, SR_PAIRED_DEVICES, SR_COMPUTE, SR_COMPUTE_TB, SR_COMPUTE_GPU,
+    SR_EXTD_TB_SHARED, SR_EXTD_PAIRED_ONLY, SR_EXTD_LAN, SR_EXTD_CHOOSE_SECONDS, SR_EXTD_DEFAULT_HOST,
+    SR_PAIRED_DEVICES, SR_COMPUTE, SR_COMPUTE_TB, SR_COMPUTE_GPU,
     SR_COMPUTE_STORAGE, SR_COMPUTE_MANAGER, SR_COMPUTE_SSH, SR_WINMAINT_PKG, SR_WINMAINT_MODE, SR_WIN_REBOOT,
     SR_WINMAINT, SR_WIN_STATUS, SR_WIN_BOOT_ONCE, SR_WIN_HEAL, SR_WIN_VM, SR_WIN_DISK, SR_LINK,
     SR_SEC, SR_AUTO_LOCK, SR_LOGIN, SR_LOCK_KEY, SR_LOCK_AFTER, SR_LOCK_GRACE,
@@ -3959,17 +3968,68 @@ static int submit_tb_sync(void)
     return submit_job("tb-sync", NULL, &tb_sync_job, _("Saved, but could not refresh Thunderbolt filter: %s"), NULL) == 0;
 }
 
-static void load_paired_peers(void)
+/* One public peer snapshot serves the count and the extended display picker.
+ * Peer IDs are stored in rc.conf; names are only labels and may repeat. */
+static void paired_hosts(int choose)
 {
-    char buf[8192], *cur = buf, *f[2];
-    paired_peers_count = -1;
-    if (access(LOCACHY_PAIR, X_OK) != 0) return;
-    char *const argv[] = { LOCACHY_PAIR, "list", "--machine", NULL };
-    command_output(argv, buf, sizeof buf);
-    int count = 0;
-    while (base_tsv_next(&cur, f, 2) >= 2) count++;
-    paired_peers_count = count;
+    reload_rc_policy(RC_EXTD_LOBBY); /* extdisplay's D key may have changed the default */
+    char buf[8192] = "", err[256] = "", labels[sizeof buf], *label = labels;
+    char *const argv[] = { LOCACHY_PAIR, "list", "--machine", choose ? "--scope" : NULL, "extdisplay", NULL };
+    /* Output and diagnostics share buf; only exact five-field TSV rows are hosts. */
+    errno = 0;
+    int rc = access(LOCACHY_PAIR, X_OK) < 0 ? -1 : run_command_status(argv, buf, sizeof buf, 1500);
+    if (!rc && strlen(buf) == sizeof buf - 1) {
+        rc = -1;
+        base_copy_z(err, sizeof err, _("Paired host list is too large."));
+    } else if (rc) {
+        size_t n = strlen(buf);
+        while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+        const char *last = strrchr(buf, '\n');
+        base_copy_z(err, sizeof err, last ? last + 1 : buf[0] ? buf : rc < 0 && errno ? strerror(errno) : _("command failed"));
+    }
+
+    /* Each accepted TSV row is longer than its label and has a 16+ byte ID. */
+    const char *items[sizeof buf / 16 + 1] = { _("None") };
+    const char *ids[sizeof items / sizeof *items] = { "" }, *names[sizeof items / sizeof *items] = { "" };
+    int count = 1, current = extd_default_host[0] ? -1 : 0;
+    if (!choose) paired_peers_count = rc == 0 ? 0 : -1;
+    extd_hosts_checked = rc == 0;
+    extd_default_name[0] = '\0';
+    char *cur = buf, *f[6];
+    for (int n; !rc && (n = base_tsv_next(&cur, f, 6)) > 0;) {
+        if (n != 5) continue;
+        if (!choose) paired_peers_count++;
+        size_t len = strlen(f[0]);
+        if (len < 16 || len >= EXTDISPLAY_SETUP_PEER_ID || strspn(f[0], "0123456789abcdef") != len ||
+            !f[1][0] || strlen(f[1]) >= sizeof extd_default_name) continue;
+        char *scope, *scopes = f[2];
+        do { scope = strsep(&scopes, ","); } while (scope && strcmp(scope, "extdisplay"));
+        if (!scope) continue;
+        if (!strcmp(extd_default_host, f[0])) {
+            current = count;
+            base_copy_z(extd_default_name, sizeof extd_default_name, f[1]);
+        }
+        if (!choose) continue;
+        ids[count] = f[0];
+        names[count] = f[1];
+        items[count++] = label;
+        label += snprintf(label, sizeof labels - (size_t)(label - labels), "%s (%s)", f[1], f[0]) + 1;
+    }
+    if (!choose) return;
+
+    char detail[320] = "";
+    if (rc != 0) snprintf(detail, sizeof detail, _("Cannot list paired hosts: %s"), err);
+    int picked = settings_pick_list((struct ui_pick){ .subtitle = rc ? detail : NULL },
+                                    _("Extended display default host"), items, count, current);
+    if (picked >= 0 && rc_save_notice(extd_host_key, ids[picked]) == 0) {
+        base_copy_z(extd_default_host, sizeof extd_default_host, ids[picked]);
+        base_copy_z(extd_default_name, sizeof extd_default_name, names[picked]);
+        noticef(_("Saved to %s."), RC_CONF);
+    } else if (picked < 0 && rc) set_notice(detail);
 }
+
+static void pick_extdisplay_host(void) { paired_hosts(1); }
+static void load_paired_peers(void) { paired_hosts(0); }
 
 static void manage_paired_devices(void)
 {
@@ -5362,6 +5422,9 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_EXTD_CARD, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display GPU"), .key = "extdisplay_card", .target = extdisplay_card_cfg, .size = sizeof extdisplay_card_cfg, .refresh = load_drm_cards },
     { .id = SR_EXTD_TB_SHARED, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Thunderbolt shared link"), .rc = &rc_bindings[RB_EXTD_TB_SHARED], .flags = SF_TB },
     { .id = SR_EXTD_PAIRED_ONLY, .section = SS_DISPLAY, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Extended display paired only"), .rc = &rc_bindings[RB_EXTD_PAIRED_ONLY], .changed = { N_("Extended display allows one-time pairing codes; applies on next session."), N_("Extended display accepts paired devices only; applies on next session.") } },
+    { .id = SR_EXTD_LAN, .section = SS_DISPLAY, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Extended display over the network"), .rc = &rc_bindings[RB_EXTD_LAN], .changed = { N_("Extended display listens on the cable only."), N_("Extended display also listens on the local network while it is open (not while full-system Tor is on).") } },
+    { .id = SR_EXTD_CHOOSE_SECONDS, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display countdown (s)"), .key = extd_choose_key, .target = &extd_choose_seconds, .max = EXTDISPLAY_CHOOSE_SECONDS_MAX, .step = 1, .format = "%d", .saved = N_("Extended display countdown saved: %d s.") },
+    { .id = SR_EXTD_DEFAULT_HOST, .section = SS_DISPLAY, .kind = SK_FORM_OPEN, .label = N_("Extended display default host"), .enter = pick_extdisplay_host, .hint = N_("Enter: choose a paired host or None.") },
     { .id = SR_TABLET_MODE, .section = SS_TABLET, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Tablet mode"), .target = &tablet_on },
     { .id = SR_AUTO_ROTATE, .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Automatic rotation"), .rc = &rc_bindings[RB_AUTO_ROTATE], .flags = SF_HUP | SF_BAR },
     { .id = SR_TABLET_INPUT, .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Built-in keyboard and touchpad"), .rc = &rc_bindings[RB_TABLET_INPUT], .flags = SF_HUP | SF_BAR },
@@ -6025,6 +6088,15 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         break;
     case SR_LANG: snprintf(vbuf, vsize, "%.60s", settings_language_step(0, NULL)); break;
     case SR_HOST: snprintf(vbuf, vsize, "%.63s   %s", hostname_text, _("(Enter: change)")); break;
+    case SR_EXTD_LAN:
+        if (extd_lan && tor_on) snprintf(v->note, sizeof v->note, "  %s", _("(off while full-system Tor is on)"));
+        break;
+    case SR_EXTD_DEFAULT_HOST:
+        if (extd_default_name[0]) snprintf(vbuf, vsize, "%s (%s)", extd_default_name, extd_default_host);
+        else if (extd_default_host[0])
+            snprintf(vbuf, vsize, extd_hosts_checked ? _("%.33s (not listed)") : _("%.33s (not checked)"), extd_default_host);
+        else base_copy_z(vbuf, vsize, _("None"));
+        break;
     case SR_TPM: describe_value(v, SV_TEXT, NULL, lock_high ? _("off at high threat level (the passphrase at power-on)") : tpm_summary, NULL); break;
     case SR_DURESS: describe_value(v, SV_TEXT, NULL, duress_pw_set ? _("set") : _("not set"), NULL); break;
     case SR_BRI: if (bri_ok) snprintf(vbuf, vsize, "%d%%", (bri_cur * 100 + bri_max / 2) / bri_max); else describe_value(v, SV_TEXT, NULL, _("not supported"), NULL); break;

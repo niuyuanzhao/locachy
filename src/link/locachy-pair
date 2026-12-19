@@ -29,6 +29,18 @@ def confirm(yes: bool, action: str, question: str) -> bool:
     return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
 
+def read_psk_line(stream) -> str:
+    """The extdisplay PSK of --psk-stdin: one line of 32 hex characters, nothing after it."""
+    raw = stream.buffer.readline(66)
+    rest = b"" if stream.isatty() else stream.buffer.read(1)
+    line = raw[:-1] if raw.endswith(b"\n") else raw
+    if not raw:
+        raise peers.PeerStoreError("--psk-stdin: no PSK on stdin")
+    if rest or not peers.HEX32_RE.fullmatch(line.decode("ascii", errors="replace").lower()):
+        raise peers.PeerStoreError("--psk-stdin: stdin must be exactly one line of 32 hex characters (16 bytes)")
+    return line.decode("ascii").lower()
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="locachy-pair", description="Manage LOCachy once-forever paired peers.")
     p.add_argument("--dir", default=None, help="Override peer store directory (default /etc/locachy/peers)")
@@ -55,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
                 ("--cert-file", "Existing client X.509 PEM certificate to pin"),
                 ("--out-dir", "Write unpacked client credentials (0600) to DIR"))),
             *((flag, {"action": "store_true", "help": help_text}) for flag, help_text in (
+                ("--psk-stdin", "Read the extdisplay PSK as one line of 32 hex characters from stdin "
+                                "(it never appears in the command line)"),
                 ("--no-client-cert", "Do not generate a client mTLS certificate"),
                 ("--token", "Print only the one-time locachy-pair-v1 token"),
                 ("--uri", "Print only the compact locachy-pair://v1 URI for extdisplay"),
@@ -131,13 +145,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             # Pairing trusts the device until revoked; require confirmation.
             scopes = peers.normalize_scopes(args.scope or peers.DEFAULT_SCOPES)
+            if args.psk_stdin and args.psk_hex is not None:
+                raise peers.PeerStoreError("--psk-stdin and --psk-hex cannot be used together")
+            psk_hex = read_psk_line(sys.stdin) if args.psk_stdin else args.psk_hex
             if not confirm(args.yes, "pair", f"Pair '{args.name}' with scopes [{','.join(scopes)}]? "
                            "It stays trusted until revoked."):
                 print("Not paired.", file=sys.stderr)
                 return 1
             cert_pem = Path(args.cert_file).read_text(encoding="utf-8") if args.cert_file else None
             rec, bundle = peers.add_peer(
-                name=args.name, scopes=scopes, peer_id=args.peer_id, extdisplay_psk_hex=args.psk_hex,
+                name=args.name, scopes=scopes, peer_id=args.peer_id, extdisplay_psk_hex=psk_hex,
                 client_cert_pem=cert_pem, generate_client_cert=not args.no_client_cert, base=args.dir,
             )
         if export or args.out_dir:

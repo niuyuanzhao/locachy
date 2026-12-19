@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-18 21:02-0500\n"
+"POT-Creation-Date: 2026-12-19 04:56-0500\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -4428,15 +4428,72 @@ msgstr "“文件”菜单；其他菜单按各自的字母键"
 msgid "Edit keys"
 msgstr "编辑器快捷键"
 
+#. TRANSLATORS: Leave the --request option name unchanged.
+#: progs/extdisplay-sender.c
+#, c-format
+msgid "Receiver is showing %s; waiting (--request to take over)"
+msgstr "接收端正在显示 %s 的画面；本机等候中（加 --request 可要求切换）"
+
+#. TRANSLATORS: Leave the --request option name unchanged.
+#: progs/extdisplay-sender.c
+msgid "Receiver is waiting to choose a host (--request to take over)"
+msgstr "接收端正在等候选择主机（加 --request 可要求显示本机画面）"
+
+#: progs/extdisplay-sender.c
+#, c-format
+msgid "Receiver switched to %s"
+msgstr "接收端已切换到 %s 的画面"
+
+#: progs/extdisplay-sender.c
+msgid "Receiver switched to another host"
+msgstr "接收端已切换到另一台主机的画面"
+
+#. TRANSLATORS: %1$s is the receiver's name, %2$s the peer ID for --peer.
+#: progs/extdisplay-sender.c
+#, c-format
+msgid "Remembered by %1$s (peer %2$s)"
+msgstr "%1$s 已记住本机（对端标识 %2$s）"
+
+#: progs/extdisplay-sender.c
+msgid "Waiting for the receiver to accept the pairing"
+msgstr "正在等待接收端确认配对"
+
+#. TRANSLATORS: %1$s is the receiver's name, %2$s the peer ID for --peer.
+#: progs/extdisplay-sender.c
+#, c-format
+msgid "Paired with %1$s (peer %2$s)"
+msgstr "已与 %1$s 配对（对端标识 %2$s）"
+
 #: progs/extdisplay-sender.c
 msgid ""
 "Usage: locachy-extdisplay-send HOST[:PORT] (--peer PEER_ID | --code "
 "BASE32_CODE) [--output NAME] [--codec auto|h264|hevc] [--sw] [--gamepad "
-"HID_DEV_ID] [--peers-dir DIR] [--synthetic-frames N | --synthetic]"
-msgstr ""
-"用法：locachy-extdisplay-send 主机[:端口] (--peer 对端ID | --code BASE32配对"
-"码) [--output 输出名] [--codec auto|h264|hevc] [--sw] [--gamepad HID设备ID] "
-"[--peers-dir 目录] [--synthetic-frames 帧数 | --synthetic]"
+"HID_DEV_ID] [--peers-dir DIR] [--name NAME] [--request] [--synthetic-frames "
+"N | --synthetic]"
+msgstr "用法：locachy-extdisplay-send 主机[:端口] (--peer 对端ID | --code Base32 连接码) [--output 输出名] [--codec auto|h264|hevc] [--sw] [--gamepad HID设备ID] [--peers-dir 目录] [--name 名称] [--request] [--synthetic-frames 帧数 | --synthetic]"
+
+#. TRANSLATORS: Leave the option names unchanged; the 8 digits are read from standard input.
+#: progs/extdisplay-sender.c
+msgid ""
+"       locachy-extdisplay-send HOST[:PORT] --pair-code - --pair-nonce N_HEX "
+"--peers-dir DIR [--name NAME]"
+msgstr "       locachy-extdisplay-send 主机[:端口] --pair-code - --pair-nonce N_HEX --peers-dir 目录 [--name 名称]"
+
+#: progs/extdisplay-setup.c
+msgid "The host stopped sharing its display."
+msgstr "主机已停止共享画面。"
+
+#: progs/extdisplay-setup.c
+msgid "The host disconnected."
+msgstr "主机已断开连接。"
+
+#: progs/extdisplay-setup.c
+msgid "Another host took over the display."
+msgstr "扩展屏已切换到另一台主机。"
+
+#: progs/extdisplay-setup.c
+msgid "The connection ended, or the broker failed."
+msgstr "连接已结束，或中转进程失败。"
 
 #: progs/extdisplay-setup.c
 msgid "Disconnected."
@@ -4459,8 +4516,24 @@ msgid "The cable was unplugged. Waiting for the cable."
 msgstr "线缆已拔出。正在等待重新接上线缆。"
 
 #: progs/extdisplay-setup.c
-msgid "The connection ended, or the broker failed."
-msgstr "连接已结束，或中转进程失败。"
+msgid "the time to type the code ran out"
+msgstr "输入配对码的时间已到"
+
+#: progs/extdisplay-setup.c
+msgid "pairing was stopped here"
+msgstr "已在本机停止配对"
+
+#: progs/extdisplay-setup.c
+msgid "the host was refused"
+msgstr "已拒绝这台主机"
+
+#: progs/extdisplay-setup.c
+msgid "too many wrong codes were typed"
+msgstr "配对码输错次数过多"
+
+#: progs/extdisplay-setup.c
+msgid "the receiver stopped listening on the network"
+msgstr "接收端已停止在网络上等待连接"
 
 #: progs/extdisplay-setup.c
 msgid "The broker ended the pairing."
@@ -4535,6 +4608,10 @@ msgid "The decoder worker could not be started."
 msgstr "无法启动解码工作进程。"
 
 #: progs/extdisplay.c
+msgid "The pairing helper stopped"
+msgstr "配对辅助进程已停止"
+
+#: progs/extdisplay.c
 msgid "The session owner has gone."
 msgstr "会话所有者已退出。"
 
@@ -4555,8 +4632,66 @@ msgid "The sender handshake timed out."
 msgstr "与发送端握手超时。"
 
 #: progs/extdisplay.c
+msgid "Could not release the display. Reopen Extended display to try again."
+msgstr "无法结束画面共享。请重新打开扩展屏后再试。"
+
+#: progs/extdisplay.c
+msgid ""
+"Connect a Thunderbolt/USB4 cable, or connect from a host on the same network."
+msgstr "连接雷电／USB4 线缆，或从同一网络中的主机连接。"
+
+#: progs/extdisplay.c
 msgid "Connect a Thunderbolt/USB4 link to the host."
 msgstr "请连接通往主机的雷电／USB4 线缆。"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Type this code on the host within %d:%02d"
+msgstr "请在 %d:%02d 内在主机上输入此码"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Wrong code (%d of %d)"
+msgstr "配对码错误（已错 %d 次，最多 %d 次）"
+
+#: progs/extdisplay.c
+msgid "Esc: stop pairing"
+msgstr "Esc：停止配对"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Pair with %s? Enter: pair   Esc: refuse"
+msgstr "与 %s 配对？Enter：配对   Esc：拒绝"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Saving %s..."
+msgstr "正在保存 %s……"
+
+#: progs/extdisplay.c
+msgid "Opening a pairing window..."
+msgstr "正在开始配对……"
+
+#: progs/extdisplay.c
+msgid "Closing the pairing window..."
+msgstr "正在结束配对……"
+
+#: progs/extdisplay.c
+msgid "cable"
+msgstr "线缆"
+
+#: progs/extdisplay.c
+msgid "network"
+msgstr "网络"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s · default"
+msgstr "%s · 默认"
+
+#: progs/extdisplay.c
+msgid "New host"
+msgstr "新主机"
 
 #: progs/extdisplay.c
 msgid "Looking for a Thunderbolt/USB4 network..."
@@ -4607,10 +4742,6 @@ msgid "Waiting for the host to connect"
 msgstr "正在等待主机连接"
 
 #: progs/extdisplay.c
-msgid "Connected"
-msgstr "已连接"
-
-#: progs/extdisplay.c
 msgid "Cancelling"
 msgstr "正在取消"
 
@@ -4621,10 +4752,6 @@ msgstr "正在释放"
 #: progs/extdisplay.c
 msgid "Released"
 msgstr "已释放"
-
-#: progs/extdisplay.c
-msgid "The pairing helper stopped"
-msgstr "配对辅助进程已停止"
 
 #: progs/extdisplay.c
 msgid "Waiting for the cable link"
@@ -4661,6 +4788,40 @@ msgstr "未知"
 
 #: progs/extdisplay.c
 #, c-format
+msgid "Remember %s? Enter: remember   Esc: don't"
+msgstr "记住 %s？Enter：记住   Esc：不记住"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Remembering %s..."
+msgstr "正在记住 %s……"
+
+#: progs/extdisplay.c
+msgid "Asking the new host for its name...   Esc: don't"
+msgstr "正在询问新主机的名字……   Esc：不记住"
+
+#: progs/extdisplay.c
+#, c-format
+msgid ""
+"New host on the cable — showing it in %d s.  R: remember it   Enter: show it "
+"now"
+msgstr "线缆上有新主机，%d 秒后显示它的画面。R：记住它   Enter：立即显示"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Connecting to %s in %d s — press any key to choose"
+msgstr "%2$d 秒后连接 %1$s，按任意键可手动选择"
+
+#: progs/extdisplay.c
+msgid "Choose a host to show its display."
+msgstr "选择要显示哪台主机的画面。"
+
+#: progs/extdisplay.c
+msgid "Connecting..."
+msgstr "正在连接……"
+
+#: progs/extdisplay.c
+#, c-format
 msgid "Waiting for %s or a new host to connect automatically..."
 msgstr "正在等待 %s 或新的主机自动连接……"
 
@@ -4685,28 +4846,128 @@ msgstr "接口 %s   地址 %s   端口 %s"
 
 #: progs/extdisplay.c
 #, c-format
+msgid "Network: %s  Port %d"
+msgstr "网络：%s  端口 %d"
+
+#: progs/extdisplay.c
+msgid "Starting the local network listener."
+msgstr "正在启动局域网监听。"
+
+#: progs/extdisplay.c
+msgid "Waiting for a local network with IPv6 (Ethernet or Wi-Fi)."
+msgstr "正在等待可用的局域网（以太网或 Wi-Fi，需 IPv6）。"
+
+#: progs/extdisplay.c
+msgid "Also listening on the local network."
+msgstr "同时在局域网上等待连接。"
+
+#: progs/extdisplay.c
+msgid "Not listening on the local network: full-system Tor is on."
+msgstr "全系统 Tor 已开启，不在局域网上监听。"
+
+#: progs/extdisplay.c
+msgid "Stopping the local network listener."
+msgstr "正在停止局域网监听。"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Not listening on the local network: %s"
+msgstr "未在局域网上监听：%s"
+
+#: progs/extdisplay.c
+#, c-format
 msgid "Status: %s"
 msgstr "状态：%s"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Paired with %s"
+msgstr "已与 %s 配对"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Remembered %s"
+msgstr "已记住 %s"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Pairing closed: %s"
+msgstr "配对已结束：%s"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Pairing failed: %s"
+msgstr "配对失败：%s"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Could not remember the host: %s"
+msgstr "未能记住这台主机：%s"
 
 #: progs/extdisplay.c
 msgid "The broker is busy: a pairing is still active."
 msgstr "中转进程忙：配对仍在进行中。"
 
 #: progs/extdisplay.c
-msgid "Enter connect   Esc cancel   F2 details   F1 help   Ctrl+Q quit"
-msgstr "Enter 连接   Esc 取消   F2 详情   F1 帮助   Ctrl+Q 退出"
+msgid "Enter pair   Esc refuse   F1 help   Ctrl+Q quit"
+msgstr "Enter 配对   Esc 拒绝   F1 帮助   Ctrl+Q 退出"
 
 #: progs/extdisplay.c
-msgid "Choose the cable interface"
-msgstr "选择线缆接口"
+msgid "Esc stop pairing   F1 help   Ctrl+Q quit"
+msgstr "Esc 停止配对   F1 帮助   Ctrl+Q 退出"
 
 #: progs/extdisplay.c
-msgid "Connect the selected link"
-msgstr "连接选中的链路"
+msgid "Enter remember   Esc don't   F1 help   Ctrl+Q quit"
+msgstr "Enter 记住   Esc 不记住   F1 帮助   Ctrl+Q 退出"
 
 #: progs/extdisplay.c
-msgid "Cancel waiting"
-msgstr "取消等待"
+msgid "Esc don't   F1 help   Ctrl+Q quit"
+msgstr "Esc 不记住   F1 帮助   Ctrl+Q 退出"
+
+#: progs/extdisplay.c
+msgid ""
+"Enter connect   D set or clear default   P pair by code   Esc cancel   F1 "
+"help   Ctrl+Q quit"
+msgstr ""
+"Enter 连接   D 设为默认或取消   P 用配对码配对   Esc 取消   F1 帮助   Ctrl+Q "
+"退出"
+
+#: progs/extdisplay.c
+msgid ""
+"Enter connect   P pair by code   Esc cancel   F2 details   F1 help   Ctrl+Q "
+"quit"
+msgstr ""
+"Enter 连接   P 用配对码配对   Esc 取消   F2 详情   F1 帮助   Ctrl+Q 退出"
+
+#: progs/extdisplay.c
+msgid "Select a cable interface or a waiting host"
+msgstr "选择线缆接口或正在等候的主机"
+
+#: progs/extdisplay.c
+msgid "Connect the selected link or show the selected host"
+msgstr "使用选中的连接，或显示选中主机的画面"
+
+#: progs/extdisplay.c
+msgid "Set or clear the selected paired host as default"
+msgstr "将选中的已配对主机设为默认，或取消默认"
+
+#: progs/extdisplay.c
+msgid "Pair a new host over the network with a code"
+msgstr "在网络上用配对码配对新主机"
+
+#: progs/extdisplay.c
+msgid ""
+"Remember the selected new host on the cable, so it connects as paired next "
+"time"
+msgstr "记住选中的线缆新主机，下次它会以已配对主机的身份连接"
+
+#: progs/extdisplay.c
+msgid "Copy the selected text, or the message"
+msgstr "复制选中的文字，或界面上的提示"
+
+#: progs/extdisplay.c
+msgid "Cancel waiting, stop pairing, or refuse the host asking"
+msgstr "停止等待、停止配对，或拒绝正在请求配对的主机"
 
 #: progs/extdisplay.c
 msgid "Show interface and address details"
@@ -4717,12 +4978,24 @@ msgid "Help"
 msgstr "帮助"
 
 #: progs/extdisplay.c
-msgid "Rescan cable interfaces"
-msgstr "重新扫描线缆接口"
+msgid "Rescan cable interfaces and listen on the network again"
+msgstr "重新扫描线缆接口并恢复网络监听"
 
 #: progs/extdisplay.c
 msgid "Extended display keys"
 msgstr "扩展屏快捷键"
+
+#: progs/extdisplay.c
+msgid "Only a new host on the cable can be remembered."
+msgstr "只有线缆上的新主机可以记住。"
+
+#: progs/extdisplay.c
+msgid "Only a paired host can be the default."
+msgstr "只有已配对的主机才能设为默认。"
+
+#: progs/extdisplay.c
+msgid "Could not save the default host. Try again in Settings."
+msgstr "无法保存默认主机。请到设置中重试。"
 
 #: progs/files.c
 msgid "Size / folder item count"
@@ -8516,7 +8789,7 @@ msgstr "格式化整块磁盘（ext4）"
 msgid "Follow system disk (auto)"
 msgstr "跟随系统盘（自动）"
 
-#: progs/installer.c
+#: progs/installer.c progs/settings.c
 msgid "None"
 msgstr "不加密"
 
@@ -15205,6 +15478,28 @@ msgid "Saved, but could not refresh Thunderbolt filter: %s"
 msgstr "已保存，但未能刷新雷电接口防火墙规则：%s"
 
 #: progs/settings.c
+msgid "Paired host list is too large."
+msgstr "已配对的主机太多，无法全部列出。"
+
+#: progs/settings.c
+msgid "command failed"
+msgstr "命令执行失败"
+
+#: progs/settings.c
+#, c-format
+msgid "Cannot list paired hosts: %s"
+msgstr "无法列出已配对的主机：%s"
+
+#: progs/settings.c
+msgid "Extended display default host"
+msgstr "扩展屏默认主机"
+
+#: progs/settings.c
+#, c-format
+msgid "Saved to %s."
+msgstr "已保存至 %s。"
+
+#: progs/settings.c
 msgid "Paired devices closed."
 msgstr "已配对设备管理已关闭。"
 
@@ -15287,10 +15582,6 @@ msgstr ""
 #, c-format
 msgid "Cannot regenerate sshd host key: %.120s"
 msgstr "无法重新生成 sshd 主机密钥：%.120s"
-
-#: progs/settings.c
-msgid "command failed"
-msgstr "命令执行失败"
 
 #: progs/settings.c
 #, c-format
@@ -16389,6 +16680,33 @@ msgstr "扩展屏允许一次性配对码；下次会话生效。"
 #: progs/settings.c
 msgid "Extended display paired only"
 msgstr "扩展屏仅允许已配对设备"
+
+#: progs/settings.c
+msgid ""
+"Extended display also listens on the local network while it is open (not "
+"while full-system Tor is on)."
+msgstr "扩展屏打开时也在局域网上等待连接（全系统 Tor 开启时除外）。"
+
+#: progs/settings.c
+msgid "Extended display listens on the cable only."
+msgstr "扩展屏只等待线缆连接。"
+
+#: progs/settings.c
+msgid "Extended display over the network"
+msgstr "通过网络使用扩展显示"
+
+#: progs/settings.c
+msgid "Extended display countdown (s)"
+msgstr "扩展屏连接倒计时（秒）"
+
+#: progs/settings.c
+#, c-format
+msgid "Extended display countdown saved: %d s."
+msgstr "扩展屏连接倒计时已设为 %d 秒。"
+
+#: progs/settings.c
+msgid "Enter: choose a paired host or None."
+msgstr "按 Enter 选择已配对的主机，或不指定。"
 
 #: progs/settings.c
 msgid "Automatic rotation"
@@ -18006,6 +18324,20 @@ msgid "linux-enable-ir-emitter not installed"
 msgstr "linux-enable-ir-emitter 未安装"
 
 #: progs/settings.c
+msgid "(off while full-system Tor is on)"
+msgstr "（全系统 Tor 开启时停用）"
+
+#: progs/settings.c
+#, c-format
+msgid "%.33s (not checked)"
+msgstr "%.33s（未核对）"
+
+#: progs/settings.c
+#, c-format
+msgid "%.33s (not listed)"
+msgstr "%.33s（不在列表中）"
+
+#: progs/settings.c
 msgid "off at high threat level (the passphrase at power-on)"
 msgstr "高烈度下关闭（开机时输入口令）"
 
@@ -18302,11 +18634,6 @@ msgid ""
 "No standard touchpad detected; HID mouse-emulated touchpads handle tapping "
 "in hardware."
 msgstr "未检测到标准触摸板；HID 鼠标模拟式触摸板的轻触由硬件固件自行处理。"
-
-#: progs/settings.c
-#, c-format
-msgid "Saved to %s."
-msgstr "已保存至 %s。"
 
 #: progs/settings.c
 #, c-format
@@ -20735,6 +21062,25 @@ msgstr "正在查找批注..."
 msgid "No annotations"
 msgstr "无批注"
 
+#~ msgid ""
+#~ "The host keeps no credential, so it is shown without being remembered."
+#~ msgstr "这台主机不能保存凭据，因此直接显示，不记住它。"
+
+#~ msgid "Cancel waiting"
+#~ msgstr "取消等待"
+
+#~ msgid "Ending the session"
+#~ msgstr "正在结束连接"
+
+#~ msgid "Rescan cable interfaces"
+#~ msgstr "重新扫描线缆接口"
+
+#~ msgid "Connected"
+#~ msgstr "已连接"
+
+#~ msgid "Choose the cable interface"
+#~ msgstr "选择线缆接口"
+
 #~ msgid "New, open, save"
 #~ msgstr "新建、打开、保存"
 
@@ -20845,9 +21191,6 @@ msgstr "无批注"
 #~ msgid "Mode: %s"
 #~ msgstr "模式：%s"
 
-#~ msgid "Connecting"
-#~ msgstr "正在连接"
-
 #~ msgid "Waiting for the sender."
 #~ msgstr "正在等待发送端。"
 
@@ -20900,9 +21243,6 @@ msgstr "无批注"
 
 #~ msgid "Test"
 #~ msgstr "测试"
-
-#~ msgid "Tablet"
-#~ msgstr "平板"
 
 #, c-format
 #~ msgid "Cannot start target terminal: %s"
@@ -21556,9 +21896,6 @@ msgstr "无批注"
 #~ msgid ""
 #~ "Container: %.24s%s   image=%.24s   memory=%s   cpu=%s   workdir=%.40s"
 #~ msgstr "容器：%.24s%s   镜像=%.24s   内存=%s   CPU=%s   工作目录=%.40s"
-
-#~ msgid "  [default]"
-#~ msgstr "  [默认]"
 
 #, c-format
 #~ msgid "Volumes: %.80s   Extra mounts: %.80s"

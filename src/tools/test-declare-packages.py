@@ -205,9 +205,12 @@ class DeclarePackages(unittest.TestCase):
         only rc.conf's program_ keys: the module carries both, and settings' row
         installs the same packages and sets the same key."""
         module = json.loads((SOURCE / "link/modules.json").read_text())["extdisplay"]
-        self.assertLessEqual({"ffmpeg", "json-c", "avahi"}, set(module["packages"]))
+        self.assertLessEqual({"ffmpeg", "json-c", "avahi", "botan"}, set(module["packages"]))
         make = (SOURCE / "make.sh").read_text()
         self.assertIn('EXTDISPLAY_PKGS="json-c libavcodec libavutil libswscale avahi-core"', make)
+        # Pairing by code (Botan's SPAKE2+) in the broker and the sender.
+        self.assertIn("pkg-config --exists $EXTDISPLAY_PKGS openssl botan-3", make)
+        self.assertIn('"$src/progs/extdisplay-pair.c"', make)
         self.assertIn('"$lib/extdisplay-advertise"', make)
         self.assertIn('"$src/progs/extdisplay-discovery.c"', make)
         self.assertIn('"$src/progs/extdisplay-advertise.c"', make)

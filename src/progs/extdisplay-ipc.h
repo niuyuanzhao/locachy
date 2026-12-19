@@ -42,6 +42,7 @@ enum extdisplay_ipc_op {
     EXTDISPLAY_IPC_DMABUF,           /* width, height, text=extdisplay_dmabuf; 1..4 fds, or 0 fds for cached slot */
     EXTDISPLAY_IPC_CAPS_LOCK_STATE,  /* worker to frontend; width: absolute boolean (0 or 1), no fd */
     EXTDISPLAY_IPC_SCREEN_STATE,     /* worker to frontend; width: the sender's screen is on (1) or off (0), no fd */
+    EXTDISPLAY_IPC_RELEASE,          /* peer released; no payload or fds. Drop with broker before stopping worker. */
 };
 #define EXTDISPLAY_DMABUF_MAX_PLANES 4u
 #define EXTDISPLAY_DMABUF_SLOTS 3u

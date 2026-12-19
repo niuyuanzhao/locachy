@@ -261,6 +261,13 @@ void *base_named_slot(void *items, int *count, int max, size_t stride,
     return item;
 }
 
+void base_hex_encode(const uint8_t *data, size_t len, char *hex)
+{
+    static const char digits[] = "0123456789abcdef";
+    while (len--) { *hex++ = digits[*data >> 4]; *hex++ = digits[*data++ & 15]; }
+    *hex = 0;
+}
+
 int base_hex_decode(const char *hex, uint8_t *out, size_t len)
 {
     if (!hex || len > SIZE_MAX / 2 || strlen(hex) != len * 2 || (len && !out)) return -1;

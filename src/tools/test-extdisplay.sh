@@ -29,6 +29,27 @@ fi
 $cc $cflags $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay.c" \
     "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $extra $link $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay"
 "$out/test-extdisplay"
+# The test streams, made by the installed ffmpeg's encoders: known RGB values well
+# away from the chroma boundary, with I and P frames. The worker's frameShown cases
+# and the decoding cases below both use them.
+h264= hevc=
+lavfi="color=red:size=320x240:rate=30,drawbox=x=160:y=0:w=160:h=240:color=blue:t=fill"
+if ! command -v ffmpeg >/dev/null 2>&1; then
+    echo "SKIP: no ffmpeg to make the test streams" >&2
+else
+    if ffmpeg -hide_banner -loglevel error -f lavfi -i "$lavfi" -frames:v 12 -an -c:v libx264 -bf 0 -g 6 \
+        -pix_fmt yuv420p -f h264 "$out/test.h264"; then
+        h264="$out/test.h264"
+    else
+        echo "SKIP: ffmpeg has no libx264"
+    fi
+    if ffmpeg -hide_banner -loglevel error -f lavfi -i "$lavfi" -frames:v 12 -an -c:v libx265 \
+        -x265-params log-level=error:bframes=0:keyint=6 -pix_fmt yuv420p -f hevc "$out/test.hevc"; then
+        hevc="$out/test.hevc"
+    else
+        echo "SKIP: ffmpeg has no libx265"
+    fi
+fi
 if [ "$(uname -s)" = Linux ]; then
     va_flags= va_libs=
     if pkg-config --exists libva libva-drm; then
@@ -43,12 +64,12 @@ if [ "$(uname -s)" = Linux ]; then
         "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $link $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker"
     $cc $cflags $prog -c "$src/progs/extdisplay-client.c" -o "$out/extdisplay-client.o"
     echo "PASS: extdisplay-worker and extdisplay-client build"
-    # The worker's Caps Lock and framing cases: the same worker built for tests only (no
-    # sandbox, so an unprivileged runner can start it), driven over real channels.
+    # The worker's Caps Lock, framing and frameShown cases: the same worker built for tests
+    # only (no sandbox, so an unprivileged runner can start it), driven over real channels.
     $cc $cflags $prog -O2 -DEXTDISPLAY_WORKER_TEST_NO_SANDBOX $va_flags $(pkg-config --cflags $pkgs) \
         "$src/progs/extdisplay-worker.c" "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" \
         $link $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker-test"
-    "$out/test-extdisplay" worker "$out/extdisplay-worker-test"
+    "$out/test-extdisplay" worker "$out/extdisplay-worker-test" ${h264:+"$h264"}
     # The pairing client against a stub broker: a real child process, fd 3 only.
     $cc $cflags "$src/tools/test-extdisplay-setup.c" "$src/progs/extdisplay-setup.c" $link \
         -o "$out/test-extdisplay-setup"
@@ -244,21 +265,9 @@ EOF
 else
     echo "SKIP: extdisplay-worker, extdisplay-client and the IPC cases need Linux (Landlock, seccomp, memfd seals)"
 fi
-if ! command -v ffmpeg >/dev/null 2>&1; then
-    echo "SKIP: no ffmpeg to make the test streams" >&2
-    exit 0
+if [ -n "$h264" ]; then
+    "$out/test-extdisplay" h264 320 240 "$h264"
 fi
-# Known RGB values well away from the chroma boundary, with I and P frames.
-lavfi="color=red:size=320x240:rate=30,drawbox=x=160:y=0:w=160:h=240:color=blue:t=fill"
-if ffmpeg -hide_banner -loglevel error -f lavfi -i "$lavfi" -frames:v 12 -an -c:v libx264 -bf 0 -g 6 \
-    -pix_fmt yuv420p -f h264 "$out/test.h264"; then
-    "$out/test-extdisplay" h264 320 240 "$out/test.h264"
-else
-    echo "SKIP: ffmpeg has no libx264"
-fi
-if ffmpeg -hide_banner -loglevel error -f lavfi -i "$lavfi" -frames:v 12 -an -c:v libx265 \
-    -x265-params log-level=error:bframes=0:keyint=6 -pix_fmt yuv420p -f hevc "$out/test.hevc"; then
-    "$out/test-extdisplay" hevc 320 240 "$out/test.hevc"
-else
-    echo "SKIP: ffmpeg has no libx265"
+if [ -n "$hevc" ]; then
+    "$out/test-extdisplay" hevc 320 240 "$hevc"
 fi

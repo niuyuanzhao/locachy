@@ -11,6 +11,8 @@
  * appends a zeroed item; names must fit without truncation. */
 void *base_named_slot(void *items, int *count, int max, size_t stride,
                       size_t name_off, size_t name_sz, const char *name, int create, int *created);
+/* Write 2 * len lowercase ASCII hex digits and a terminating NUL. */
+void base_hex_encode(const uint8_t *data, size_t len, char *hex);
 /* Decode exactly 2 * len ASCII hex digits. 0 on success, -1 on malformed
  * input (which may leave a partial result). */
 int base_hex_decode(const char *hex, uint8_t *out, size_t len);

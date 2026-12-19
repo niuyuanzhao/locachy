@@ -35,6 +35,8 @@ if ! unshare --user --map-auto --map-root-user --net --mount true >/dev/null 2>&
     exit 77
 fi
 unshare --user --map-auto --map-root-user --net --mount python3 -I - "$out" <<'PY'
+import hashlib
+import hmac
 import json
 from pathlib import Path
 import queue
@@ -98,7 +100,10 @@ try:
     expect(vq, 'BROWSING')
     expect(hq, 'BROWSING')
     advert_log = (work / 'advertise.log').open('w')
-    advert = launch([peer, 'advertise', netns, str(index), 'fe80::1'],
+    nonce = bytes(range(16))
+    tags = [hmac.new(bytes([i]) * 16, b'locachy-extdisplay-tag' + nonce, hashlib.sha256).hexdigest()[:16]
+            for i in range(32)]
+    advert = launch([peer, 'advertise', netns, str(index), 'fe80::1', nonce.hex(), *tags],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=advert_log, text=True)
     aq = lines(advert)
     ready = expect(aq, 'READY ')
@@ -110,9 +115,12 @@ try:
     assert fields['Seccomp'].strip() == '2'
     assert int(fields['CapEff'].strip(), 16) == 0
     print('PASS: DNS-SD responder is nobody, capability-free, no_new_privs and seccomp filtered', flush=True)
-    match = expect(vq, 'FOUND ')
-    assert match.endswith('valid=1'), match
-    print('PASS: real DNS-SD resolves link-local endpoint and the expected four TXT fields', flush=True)
+    match = expect(vq, 'FOUND ').split()
+    assert match[:2] == ['FOUND', 'fe80::1'] and match[3:5] == ['AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA', nonce.hex()], match
+    assert match[5:] == [''.join(tags[:15]), ''.join(tags[15:30]), ''.join(tags[30:])], match
+    instance = expect(vq, 'INSTANCE ')
+    assert instance == 'INSTANCE LOCachy-0102030405060708', instance
+    print('PASS: DNS-SD pv=4 carries exactly n, code and the 32 tags in 15/15/2 groups, with no hostid', flush=True)
     advert.stdin.write('stop\n')
     advert.stdin.flush()
     expect(aq, 'STOPPED')
@@ -124,6 +132,36 @@ try:
     assert 'found=0' in hidden_result and 'invalid=0' in hidden_result, hidden_result
     print('PASS: no advertisement is visible on the unselected interface', flush=True)
     assert visible.wait(timeout=5) == 0, visible.stderr.read()
+
+    def lookup(iface):
+        return launch([peer, 'lookup', iface, '12'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    restarted = launch(advert.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=advert_log, text=True)
+    rq = lines(restarted)
+    expect(rq, 'READY ')
+    output, error = lookup('tx').communicate(timeout=13)
+    assert instance in output.splitlines() and ' '.join(match) in output.splitlines(), (output, error)
+    restarted.stdin.write('stop\n')
+    restarted.stdin.flush()
+    expect(rq, 'STOPPED')
+    assert restarted.wait(timeout=5) == 0
+    print('PASS: restarting discovery with the same offer preserves the service instance and TXT', flush=True)
+
+    other_index = json.loads(run(*enter, 'ip', '-j', 'link', 'show', 'other'))[0]['ifindex']
+    dual = launch([*advert.args[:6], '--second', str(other_index), 'fe80::2', *tags],
+                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=advert_log, text=True)
+    dq = lines(dual)
+    expect(dq, 'READY ')
+    for iface, address in [('tx', 'fe80::1'), ('txother', 'fe80::2')]:
+        output, error = lookup(iface).communicate(timeout=13)
+        found, seen_instance = output.splitlines()[-2:]
+        assert found.split() == ['FOUND', address, match[2], '-', *match[4:]], (found, error)
+        assert seen_instance == instance, (seen_instance, instance)
+    dual.stdin.write('stop\n')
+    dual.stdin.flush()
+    expect(dq, 'STOPPED')
+    assert dual.wait(timeout=5) == 0
+    print('PASS: one responder advertises the matching link-local address on each interface without a code', flush=True)
     print('PASS: scoped discovery lifecycle (no system daemon, unicast DNS or default route)', flush=True)
 except Exception:
     if (work / 'packets.log').exists():

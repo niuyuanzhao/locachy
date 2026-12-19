@@ -4,12 +4,14 @@
 #define _GNU_SOURCE /* memmem */
 #endif
 #include "extdisplay-protocol.h"
+#include "file-io.h"
 #include "json-helpers.h"
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int extdisplay_dimensions(uint32_t w, uint32_t h, size_t *bytes)
 {
@@ -61,6 +63,7 @@ int extdisplay_parser_feed(struct extdisplay_parser *p, const void *buffer, size
             p->size = 0;
             p->used = p->header_used = 0;
             if (r < 0) goto fail;
+            if (r > 0) return r;
         }
     }
     return 0;
@@ -165,6 +168,7 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         [EXTDISPLAY_MSG_PING] = "ping", [EXTDISPLAY_MSG_PONG] = "pong",
         [EXTDISPLAY_MSG_CLOSING] = "closing", [EXTDISPLAY_MSG_CAPS_LOCK_STATE] = "capsLockState",
         [EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE] = "capsLockToggle", [EXTDISPLAY_MSG_SCREEN_STATE] = "screenState",
+        [EXTDISPLAY_MSG_RELEASE] = "release", [EXTDISPLAY_MSG_FRAME_SHOWN] = "frameShown",
     };
     enum extdisplay_message type = EXTDISPLAY_MSG_UNKNOWN;
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -203,7 +207,7 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         *(screen ? &out->screen_on : &out->caps_lock) = json_object_get_boolean(v);
         break;
     }
-    case EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE:
+    case EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE: case EXTDISPLAY_MSG_RELEASE: case EXTDISPLAY_MSG_FRAME_SHOWN:
         if (json_object_object_length(o) != 1) goto done;
         break;
     default:
@@ -241,6 +245,28 @@ uint32_t extdisplay_select_video_caps(uint32_t worker_caps, const char *decode_m
     return out;
 }
 
+size_t extdisplay_label(const char *text, char *out, size_t size)
+{
+    size_t used = 0;
+    if (!out || !size) return 0;
+    for (const unsigned char *p = (const unsigned char *)text; p && *p && used + 1 < size; p++) {
+        if (*p < 0x20 || *p > 0x7e || *p == '"' || *p == '\\') continue;
+        if (*p != ' ' || (used && out[used - 1] != ' ')) out[used++] = (char)*p;
+    }
+    if (used && out[used - 1] == ' ') used--;
+    out[used] = '\0';
+    return used;
+}
+
+size_t extdisplay_host_name(char *out, size_t size)
+{
+    char host[EXTDISPLAY_HOST_NAME_MAX + 1] = "";
+    if (gethostname(host, sizeof host) == 0) host[sizeof host - 1] = '\0';
+    if (!host[0] || !strcmp(host, "(none)") || !strcmp(host, "localhost"))
+        base_read_attr("/etc", NULL, "hostname", host, sizeof host);
+    return extdisplay_label(host, out, size);
+}
+
 int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double scale,
                     uint32_t video_caps, const char *host, const char *model, uint32_t input_caps)
 {
@@ -250,16 +276,8 @@ int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double s
     const struct { const char *key, *value; } labels[] = { { "host", host }, { "model", model } };
     size_t epos = 0;
     for (size_t i = 0; i < sizeof labels / sizeof labels[0]; i++) {
-        char safe[64];
-        size_t used = 0;
-        const unsigned char *p = (const unsigned char *)labels[i].value;
-        for (; p && *p && used + 1 < sizeof safe; p++) {
-            if (*p < 0x20 || *p > 0x7e || *p == '"' || *p == '\\') continue;
-            if (*p != ' ' || (used && safe[used - 1] != ' ')) safe[used++] = (char)*p;
-        }
-        if (used && safe[used - 1] == ' ') used--;
-        safe[used] = '\0';
-        if (!safe[0]) continue;
+        char safe[EXTDISPLAY_HOST_NAME_MAX];
+        if (!extdisplay_label(labels[i].value, safe, sizeof safe)) continue;
         int n = format_json(extra + epos, sizeof extra - epos, ",\"%s\":\"%s\"", labels[i].key, safe);
         if (n < 0) return -1;
         epos += (size_t)n;
@@ -282,7 +300,7 @@ int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double s
         ipos += (size_t)n;
     }
     return format_json(s, size,
-        "{\"type\":\"hello\",\"pv\":3,\"locachy\":%d,\"device\":\"LOCachy\",\"extendedOnly\":true%s,"
+        "{\"type\":\"hello\",\"pv\":3,\"locachy\":%d,\"device\":\"LOCachy\",\"extendedOnly\":true,\"frameAck\":true%s,"
         "\"pixelsWide\":%u,\"pixelsHigh\":%u,\"scale\":%.3f,"
         "\"panel\":{\"pixelsWide\":%u,\"pixelsHigh\":%u,\"scale\":%.3f},"
         "\"displayMaxFrameRate\":%d,\"maxEncodeWide\":%u,\"maxEncodeHigh\":%u,"

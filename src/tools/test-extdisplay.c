@@ -4,6 +4,8 @@
  * decoding of an Annex-B stream an encoder made (test-extdisplay.sh). Usage:
  *   test-extdisplay                      the protocol cases
  *   test-extdisplay h264|hevc W H FILE   decode FILE through the receiver's path
+ *   test-extdisplay worker WORKER [H264] the real worker (Linux); with an H.264
+ *                                        320x240 stream also its frameShown cases
  */
 #include "extdisplay-decode.h"
 #include "extdisplay-protocol.h"
@@ -61,8 +63,16 @@ static void protocol(void)
     CHECK(parse("{\"type\":\"screenState\",\"caps\":true}", &c) < 0);
     CHECK(parse("{\"type\":\"screenState\",\"on\":true,\"locked\":true}", &c) < 0);
     CHECK(parse("{\"type\":\"screenState\"}", &c) < 0);
+    CHECK(parse("{\"type\":\"release\"}", &c) == 0 && c.type == EXTDISPLAY_MSG_RELEASE);
+    CHECK(parse("{ \"type\": \"release\" }", &c) == 0 && c.type == EXTDISPLAY_MSG_RELEASE);
+    CHECK(parse("{\"type\":\"release\",\"slot\":0}", &c) < 0);
+    CHECK(parse("{\"type\":\"release\"}{}", &c) < 0);
     CHECK(parse("{\"type\":\"capsLockToggle\"}", &c) == 0 && c.type == EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE);
     CHECK(parse("{\"type\":\"capsLockToggle\",\"caps\":true}", &c) < 0);
+    /* frameShown: exactly the receiver's bytes, nothing else. */
+    CHECK(parse(EXTDISPLAY_FRAME_SHOWN_JSON, &c) == 0 && c.type == EXTDISPLAY_MSG_FRAME_SHOWN);
+    CHECK(parse("{\"type\":\"frameShown\",\"n\":1}", &c) < 0);
+    CHECK(EXTDISPLAY_FRAME_WINDOW == 2u);
     CHECK(parse("{\"type\":\"streamConfig\",\"codec\":\"h264\",\"width\":1920,\"height\":1080,\"framesPerSecond\":60}", &c) == 0 &&
           c.type == EXTDISPLAY_MSG_CONFIG && c.codec == EXTDISPLAY_CODEC_H264 && c.width == 1920);
     CHECK(parse("{\"type\":\"streamConfig\",\"codec\":\"hevc\",\"width\":4096,\"height\":4096,\"framesPerSecond\":60}", &c) == 0);
@@ -90,7 +100,7 @@ static void protocol(void)
     char s[2048];
     const uint32_t h264_hevc = EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC;
     CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.25, h264_hevc, NULL, NULL, 0) > 0 &&
-          strstr(s, "\"extendedOnly\":true") && strstr(s, "\"panel\":{\"pixelsWide\":1920") &&
+          strstr(s, "\"extendedOnly\":true") && strstr(s, "\"frameAck\":true") && strstr(s, "\"panel\":{\"pixelsWide\":1920") &&
           strstr(s, "\"codec\":\"hevc\"") && !strstr(s, "\"host\""));
     CHECK(extdisplay_hello_full(s, sizeof s, 2160, 1440, 2.0, h264_hevc, "cf-fv1\n", "CF-\"FV1\\R ", 0) > 0 &&
           strstr(s, "\"host\":\"cf-fv1\"") && strstr(s, "\"model\":\"CF-FV1R\""));
@@ -110,6 +120,11 @@ static void protocol(void)
     /* Ice Lake / Gen11+ (hw H.264 + hw HEVC 4:2:0 + hw HEVC 4:4:4) advertises all three + legacy hevc. */
     uint32_t icl_caps = extdisplay_select_video_caps(1u | 2u | 4u | 8u | 16u, "auto");
     CHECK(icl_caps == (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC420 | EXTDISPLAY_VCAP_HEVC444 | EXTDISPLAY_VCAP_HEVC));
+    /* The longest hello (every codec and input, full labels) still fits one IPC message. */
+    char longest[EXTDISPLAY_HOST_NAME_MAX + 1];
+    memset(longest, 'x', EXTDISPLAY_HOST_NAME_MAX);
+    longest[EXTDISPLAY_HOST_NAME_MAX] = '\0';
+    CHECK(extdisplay_hello_full(s, EXTDISPLAY_IPC_TEXT, 4096, 4096, 4.0, icl_caps, longest, longest, EXTDISPLAY_INPUT_ALL) > 0);
     /* Software-only fallback (no VA-API) keeps h264 + hevc420 in auto mode, never legacy 4:4:4 hevc. */
     CHECK(extdisplay_select_video_caps(1u | 2u, "auto") == (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC420));
     /* Explicit sw mode keeps full software codecs including legacy hevc. */
@@ -188,16 +203,45 @@ static void kind(int hevc, const unsigned char *u, size_t len, int *vcl, int *fi
     *leading = hevc ? (type >= 32 && type <= 35) || type == 39 : type == 6 || type == 7 || type == 8 || type == 9;
 }
 
+/* A stream file as the sender's wire payloads: unit i is stream_aus[stream_at[i]]
+ * up to stream_at[i + 1], each NAL after a four-byte start code. */
+static unsigned char stream_aus[(8u << 20) + 4 * 4096];
+static size_t stream_at[4097];
+
+/* FILE's access units into stream_aus: their count, or 0. */
+static size_t load_units(const char *path, int hevc)
+{
+    static unsigned char data[8u << 20];
+    static struct nal list[4096];
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(data, 1, sizeof data, f), units = 0, used = 0;
+    fclose(f);
+    size_t count = nals(data, n, list, 4096);
+    int has_vcl = 0;
+    stream_at[0] = 0;
+    for (size_t i = 0; i < count; i++) {
+        int vcl = 0, first = 0, leading = 0;
+        kind(hevc, data + list[i].at, list[i].len, &vcl, &first, &leading);
+        if (has_vcl && (leading || first)) {
+            if (units + 2 >= sizeof stream_at / sizeof stream_at[0]) return 0;
+            stream_at[++units] = used;
+            has_vcl = 0;
+        }
+        if (used - stream_at[units] + 4 + list[i].len > EXTDISPLAY_WIRE_MAX) return 0;
+        memcpy(stream_aus + used, "\0\0\0\1", 4);
+        memcpy(stream_aus + used + 4, data + list[i].at, list[i].len);
+        used += 4 + list[i].len;
+        has_vcl |= vcl;
+    }
+    if (used > stream_at[units]) stream_at[++units] = used;
+    return units;
+}
+
 static int decode(const char *codec, uint32_t w, uint32_t h, const char *path)
 {
     int hevc = strcmp(codec, "hevc") == 0;
-    FILE *f = fopen(path, "rb");
-    if (!f) return 1;
-    static unsigned char data[8u << 20], au[EXTDISPLAY_WIRE_MAX + 4];
-    size_t n = fread(data, 1, sizeof data, f);
-    fclose(f);
-    static struct nal list[4096];
-    size_t count = nals(data, n, list, 4096);
+    size_t count = load_units(path, hevc);
 
     char config[256];
     snprintf(config, sizeof config,
@@ -211,55 +255,46 @@ static int decode(const char *codec, uint32_t w, uint32_t h, const char *path)
     struct extdisplay_decoder *d = extdisplay_decoder_open(selected, w, h);
     struct extdisplay_decoder *wrong = extdisplay_decoder_open(selected, w * 2, h * 2);
     uint32_t *direct = malloc(out_bytes);
-    size_t used = 0, units = 0, got = 0;
-    int has_vcl = 0, mismatch = 0, result = 1;
-    if (!d || !wrong || !direct) goto out;
+    size_t units = 0, got = 0;
+    int mismatch = 0, result = 1;
+    if (!count || !d || !wrong || !direct) goto out;
     CHECK(extdisplay_decoder_size(d, NULL, NULL) == 0);
-    for (size_t i = 0; i <= count; i++) {
-        int vcl = 0, first = 0, leading = 0;
-        if (i < count) kind(hevc, data + list[i].at, list[i].len, &vcl, &first, &leading);
-        if (i == count || (has_vcl && (leading || first))) {
-            /* One wire payload per access unit, through the worker's demux. */
-            if (extdisplay_control_parse(au, used, &c) < 0 || c.type != EXTDISPLAY_MSG_VIDEO) goto out;
-            unsigned char *video = au + c.video_offset;
-            size_t bytes = used - c.video_offset;
-            if (!mismatch) {
-                int step = extdisplay_decoder_step(wrong, video, bytes);
-                CHECK(step <= 0 && extdisplay_decoder_size(wrong, NULL, NULL) == 0);
-                mismatch = step < 0;
-            }
-            int step = extdisplay_decoder_step(d, video, bytes);
-            CHECK(step >= 0);
-            units++;
-            if (step > 0) {
-                uint32_t rw = 0, rh = 0;
-                CHECK(extdisplay_decoder_size(d, &rw, &rh) == 1 && rw == w && rh == h);
-                /* Without VA-API initialized, 3-slot dmabuf helpers cleanly report software fallback. */
-                int dfds[EXTDISPLAY_DMABUF_MAX_PLANES] = { -1, -1, -1, -1 };
-                struct extdisplay_dmabuf dinfo = { 0 };
-                CHECK(extdisplay_decoder_prepare_dmabuf(d, 0) == 0);
-                CHECK(extdisplay_decoder_prepare_dmabuf(d, EXTDISPLAY_DMABUF_SLOTS) == 0);
-                CHECK(extdisplay_decoder_export_slot(d, 0, dfds, &dinfo) == 0);
-                CHECK(extdisplay_decoder_dmabuf_gen(d) == 0);
-                if (extdisplay_decoder_render(d, direct) < 0) goto out;
-                CHECK(extdisplay_decoder_size(d, &rw, &rh) == 0);
-                /* The fixed source is red on the left and blue on the right.
-                 * Leave headroom for different encoder/rounding versions. */
-                uint32_t red = direct[(size_t)(h / 2) * w + w / 4];
-                uint32_t blue = direct[(size_t)(h / 2) * w + w * 3 / 4];
-                CHECK(red <= 0xffffff && (red >> 16) >= 230 && ((red >> 8) & 0xff) <= 24 && (red & 0xff) <= 24);
-                CHECK((blue >> 16) <= 24 && ((blue >> 8) & 0xff) <= 24 && (blue & 0xff) >= 230);
-                CHECK(direct[0] <= 0xffffff && direct[(size_t)w * h - 1] <= 0xffffff);
-                got++;
-            }
-            used = 0; has_vcl = 0;
+    for (size_t i = 0; i < count; i++) {
+        /* One wire payload per access unit, through the worker's demux. */
+        const unsigned char *au = stream_aus + stream_at[i];
+        size_t used = stream_at[i + 1] - stream_at[i];
+        if (extdisplay_control_parse(au, used, &c) < 0 || c.type != EXTDISPLAY_MSG_VIDEO) goto out;
+        const unsigned char *video = au + c.video_offset;
+        size_t bytes = used - c.video_offset;
+        if (!mismatch) {
+            int step = extdisplay_decoder_step(wrong, video, bytes);
+            CHECK(step <= 0 && extdisplay_decoder_size(wrong, NULL, NULL) == 0);
+            mismatch = step < 0;
         }
-        if (i == count) break;
-        if (used + 4 + list[i].len > EXTDISPLAY_WIRE_MAX) goto out;
-        memcpy(au + used, "\0\0\0\1", 4);
-        memcpy(au + used + 4, data + list[i].at, list[i].len);
-        used += 4 + list[i].len;
-        has_vcl |= vcl;
+        int step = extdisplay_decoder_step(d, video, bytes);
+        CHECK(step >= 0);
+        units++;
+        if (step > 0) {
+            uint32_t rw = 0, rh = 0;
+            CHECK(extdisplay_decoder_size(d, &rw, &rh) == 1 && rw == w && rh == h);
+            /* Without VA-API initialized, 3-slot dmabuf helpers cleanly report software fallback. */
+            int dfds[EXTDISPLAY_DMABUF_MAX_PLANES] = { -1, -1, -1, -1 };
+            struct extdisplay_dmabuf dinfo = { 0 };
+            CHECK(extdisplay_decoder_prepare_dmabuf(d, 0) == 0);
+            CHECK(extdisplay_decoder_prepare_dmabuf(d, EXTDISPLAY_DMABUF_SLOTS) == 0);
+            CHECK(extdisplay_decoder_export_slot(d, 0, dfds, &dinfo) == 0);
+            CHECK(extdisplay_decoder_dmabuf_gen(d) == 0);
+            if (extdisplay_decoder_render(d, direct) < 0) goto out;
+            CHECK(extdisplay_decoder_size(d, &rw, &rh) == 0);
+            /* The fixed source is red on the left and blue on the right.
+             * Leave headroom for different encoder/rounding versions. */
+            uint32_t red = direct[(size_t)(h / 2) * w + w / 4];
+            uint32_t blue = direct[(size_t)(h / 2) * w + w * 3 / 4];
+            CHECK(red <= 0xffffff && (red >> 16) >= 230 && ((red >> 8) & 0xff) <= 24 && (red & 0xff) <= 24);
+            CHECK((blue >> 16) <= 24 && ((blue >> 8) & 0xff) <= 24 && (blue & 0xff) >= 230);
+            CHECK(direct[0] <= 0xffffff && direct[(size_t)w * h - 1] <= 0xffffff);
+            got++;
+        }
     }
     CHECK(units == 12 && got >= units - 1 && got <= units);
     CHECK(mismatch);
@@ -485,40 +520,35 @@ static void ipc(void)
     CHECK(extdisplay_ipc_send(sv[0], &failed) == 0);
     CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_FAILED &&
           r.length == strlen(why) && memcmp(r.text, why, r.length) == 0 && fd < 0);
-    /* capsLock: the worker's state is one absolute boolean without a descriptor, and the
-     * frontend's toggle has no payload; anything else is refused. */
-    struct extdisplay_ipc caps = { .op = EXTDISPLAY_IPC_CAPS_LOCK_STATE, .width = 1 };
-    CHECK(extdisplay_ipc_send(sv[0], &caps) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_STATE && r.width == 1 && fd < 0);
-    caps.width = 0;
-    CHECK(extdisplay_ipc_send(sv[0], &caps) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_STATE && r.width == 0 && fd < 0);
-    caps.width = 2;
-    CHECK(extdisplay_ipc_send(sv[0], &caps) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
-    caps.width = 1;
-    CHECK(send_raw(sv[0], &caps, &sealed, 1) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
-    /* The sender's screen state: the same absolute boolean, no descriptor. */
-    struct extdisplay_ipc screen = { .op = EXTDISPLAY_IPC_SCREEN_STATE, .width = 0 };
-    CHECK(extdisplay_ipc_send(sv[0], &screen) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_SCREEN_STATE && r.width == 0 && fd < 0);
-    screen.width = 2;
-    CHECK(extdisplay_ipc_send(sv[0], &screen) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
-    screen.width = 1;
-    screen.length = 1;
-    CHECK(extdisplay_ipc_send(sv[0], &screen) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
-    screen.length = 0;
-    CHECK(send_raw(sv[0], &screen, &sealed, 1) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
-    struct extdisplay_ipc toggle = { .op = EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE };
-    CHECK(extdisplay_ipc_send(sv[0], &toggle) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE && fd < 0);
-    toggle.width = 1;
-    CHECK(extdisplay_ipc_send(sv[0], &toggle) == 0);
-    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
+    /* Worker state is an absolute boolean; toggle and release are empty events. */
+    static const struct { uint32_t op, max_width; } controls[] = {
+        { EXTDISPLAY_IPC_CAPS_LOCK_STATE, 1 }, { EXTDISPLAY_IPC_SCREEN_STATE, 1 },
+        { EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE, 0 }, { EXTDISPLAY_IPC_RELEASE, 0 },
+    };
+    for (size_t i = 0; i < sizeof controls / sizeof controls[0]; i++) {
+        struct extdisplay_ipc event = { .magic = EXTDISPLAY_IPC_MAGIC, .op = controls[i].op };
+        for (; event.width <= controls[i].max_width; event.width++) {
+            CHECK(extdisplay_ipc_send(sv[0], &event) == 0);
+            CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == event.op && r.width == event.width && fd < 0);
+        }
+        CHECK(send_raw(sv[0], &event, NULL, 0) == 0);
+        CHECK(recv_one(sv[1], &r, &fd) < 0 && errno == EPROTO && fd < 0);
+        event.width = 0;
+        event.height = 1;
+        CHECK(send_raw(sv[0], &event, NULL, 0) == 0);
+        CHECK(recv_one(sv[1], &r, &fd) < 0 && errno == EPROTO && fd < 0);
+        event.height = 0;
+        event.length = 1;
+        CHECK(send_raw(sv[0], &event, NULL, 0) == 0);
+        CHECK(recv_one(sv[1], &r, &fd) < 0 && errno == EPROTO && fd < 0);
+        event.length = 0;
+        event.bytes = 1;
+        CHECK(send_raw(sv[0], &event, NULL, 0) == 0);
+        CHECK(recv_one(sv[1], &r, &fd) < 0 && errno == EPROTO && fd < 0);
+        event.bytes = 0;
+        CHECK(send_raw(sv[0], &event, &sealed, 1) == 0);
+        CHECK(recv_one(sv[1], &r, &fd) < 0 && errno == EPROTO && fd < 0);
+    }
     /* Malformed dma-buf metadata (wrong length or nonzero bytes) is refused. */
     struct extdisplay_ipc bad_dma = dmabuf;
     bad_dma.length = 4;
@@ -628,18 +658,17 @@ static int ipc_expect_failed(struct rig *w, const char *reason)
     return -1;
 }
 
-static int peer_send(struct rig *w, const char *json)
+/* One framed payload to the worker as the peer: a control or a video access unit. */
+static int peer_frame(struct rig *w, const void *payload, size_t n)
 {
-    size_t n = strlen(json);
-    unsigned char frame[4 + 1024];
-    if (n == 0 || n > 1024) return -1;
-    frame[0] = (unsigned char)(n >> 24);
-    frame[1] = (unsigned char)(n >> 16);
-    frame[2] = (unsigned char)(n >> 8);
-    frame[3] = (unsigned char)n;
-    memcpy(frame + 4, json, n);
-    return send(w->peer, frame, n + 4, MSG_NOSIGNAL) == (ssize_t)(n + 4) ? 0 : -1;
+    const unsigned char head[4] = { (unsigned char)(n >> 24), (unsigned char)(n >> 16), (unsigned char)(n >> 8),
+                                    (unsigned char)n };
+    if (n == 0 || n > EXTDISPLAY_WIRE_MAX) return -1;
+    return send(w->peer, head, 4, MSG_NOSIGNAL) == 4 &&
+           send(w->peer, payload, n, MSG_NOSIGNAL) == (ssize_t)n ? 0 : -1;
 }
+
+static int peer_send(struct rig *w, const char *json) { return peer_frame(w, json, strlen(json)); }
 
 static int read_full(int fd, unsigned char *buf, size_t n)
 {
@@ -654,17 +683,26 @@ static int read_full(int fd, unsigned char *buf, size_t n)
     return 0;
 }
 
+/* The worker's next message toward the peer: 1 for a keepalive ping, 0 for
+ * anything else (in text), or -1. */
+static int peer_message(struct rig *w, char *text, size_t size)
+{
+    unsigned char head[4];
+    if (read_full(w->peer, head, 4) < 0) return -1;
+    size_t n = (size_t)head[0] << 24 | (size_t)head[1] << 16 | (size_t)head[2] << 8 | head[3];
+    if (n == 0 || n >= size || read_full(w->peer, (unsigned char *)text, n) < 0) return -1;
+    text[n] = '\0';
+    return strncmp(text, "{\"type\":\"ping\"", 14) == 0;
+}
+
 /* The worker's next message toward the peer, skipping its keepalive pings:
  * its length, or -1. */
 static ssize_t peer_next(struct rig *w, char *text, size_t size)
 {
     for (int i = 0; i < 8; i++) {
-        unsigned char head[4];
-        if (read_full(w->peer, head, 4) < 0) return -1;
-        size_t n = (size_t)head[0] << 24 | (size_t)head[1] << 16 | (size_t)head[2] << 8 | head[3];
-        if (n == 0 || n >= size || read_full(w->peer, (unsigned char *)text, n) < 0) return -1;
-        text[n] = '\0';
-        if (strncmp(text, "{\"type\":\"ping\"", 14) != 0) return (ssize_t)n;
+        int r = peer_message(w, text, size);
+        if (r < 0) return -1;
+        if (!r) return (ssize_t)strlen(text);
     }
     return -1;
 }
@@ -673,7 +711,8 @@ static int rig_hello(const char *path, struct rig *w, uint32_t offer_caps, const
 {
     struct extdisplay_ipc m;
     char hello[EXTDISPLAY_IPC_TEXT], peer_buf[EXTDISPLAY_IPC_TEXT];
-    if (rig_start(path, w) < 0 || ipc_expect(w, EXTDISPLAY_IPC_READY, &m) < 0) return -1;
+    if (w->pid < 0 && rig_start(path, w) < 0) return -1;
+    if (ipc_expect(w, EXTDISPLAY_IPC_READY, &m) < 0) return -1;
     uint32_t vcaps = (m.width & 1u) ? EXTDISPLAY_VCAP_H264 : (m.width & 2u) ? EXTDISPLAY_VCAP_HEVC : 0u;
     if (!vcaps) return -1;
     if (codec_out) *codec_out = (vcaps & EXTDISPLAY_VCAP_H264) ? "h264" : "hevc";
@@ -809,6 +848,137 @@ static void worker_caps(const char *path)
     CHECK(peer_send(&w, "{\"type\":\"screenState\",\"on\":false}") == 0);
     CHECK(ipc_expect_failed(&w, "parse-err") == 0);
     rig_stop(&w);
+
+    /* A held request may cross the activation, before hello or while the stream starts. */
+    CHECK(rig_start(path, &w) == 0);
+    CHECK(peer_send(&w, EXTDISPLAY_REQUEST_JSON) == 0);
+    CHECK(rig_hello(path, &w, EXTDISPLAY_INPUT_SCREEN_STATE, &codec) == 0);
+    CHECK(peer_send(&w, screen_welcome) == 0);
+    CHECK(peer_send(&w, EXTDISPLAY_REQUEST_JSON) == 0);
+    CHECK(peer_send(&w, cfg) == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_ACTIVE, &m) == 0 && m.width == EXTDISPLAY_INPUT_SCREEN_STATE);
+    CHECK(peer_send(&w, "{\"type\":\"screenState\",\"on\":false}") == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_SCREEN_STATE, &m) == 0 && m.width == 0);
+    CHECK(peer_send(&w, "{\"type\":\"release\"}") == 0);
+    CHECK(peer_send(&w, "{\"type\":\"release\"}") == 0); /* no second event, even in the same read */
+    close(w.peer); /* the sender can close without waiting for the broker */
+    w.peer = -1;
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_RELEASE, &m) == 0 && !m.width && !m.height && !m.length && !m.bytes);
+    CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_STOP, NULL, 0) == 0);
+    struct pollfd ended = { w.ipc, POLLIN, 0 };
+    CHECK(poll(&ended, 1, 5000) == 1 && (ended.revents & POLLHUP));
+    /* EOF, not a duplicate release or a subsequent FAILED packet. */
+    if (ended.revents & POLLHUP) {
+        CHECK(recv(w.ipc, &m, sizeof m, MSG_DONTWAIT) == 0);
+        int status;
+        CHECK(waitpid(w.pid, &status, 0) == w.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        w.pid = -1;
+    }
+    rig_stop(&w);
+
+    /* The peer can release after hello, including before sending welcome, without a capability. */
+    CHECK(rig_hello(path, &w, 0, &codec) == 0);
+    CHECK(peer_send(&w, "{\"type\":\"release\"}") == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_RELEASE, &m) == 0);
+    rig_stop(&w);
+
+    /* Unlike a crossed request, release before hello or from the frontend is invalid. */
+    CHECK(rig_start(path, &w) == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_READY, &m) == 0);
+    CHECK(peer_send(&w, "{\"type\":\"release\"}") == 0);
+    CHECK(ipc_expect_failed(&w, "parse-err") == 0);
+    rig_stop(&w);
+    CHECK(rig_hello(path, &w, 0, &codec) == 0);
+    CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_RELEASE, NULL, 0) == 0);
+    CHECK(ipc_expect_failed(&w, "frontend-err") == 0);
+    rig_stop(&w);
+}
+
+/* What the worker sends the peer until quiet_ms pass without a message (the first
+ * may take first_ms), pings skipped: frameShown and kf counted, 0; anything else -1. */
+static int peer_tally(struct rig *w, int first_ms, int quiet_ms, int *shown, int *kf)
+{
+    char text[256];
+    for (int ms = first_ms;; ms = quiet_ms) {
+        struct pollfd p = { w->peer, POLLIN, 0 };
+        int r = poll(&p, 1, ms);
+        if (r == 0) return 0;
+        if (r < 0 || (r = peer_message(w, text, sizeof text)) < 0) return -1;
+        if (r) continue;
+        if (!strcmp(text, EXTDISPLAY_FRAME_SHOWN_JSON)) ++*shown;
+        else if (!strcmp(text, "{\"type\":\"kf\"}")) ++*kf;
+        else return -1;
+    }
+}
+
+/* The worker's next picture for the frontend (its memfd closed unread): 0, or -1. */
+static int ipc_picture(struct rig *w)
+{
+    struct extdisplay_ipc m;
+    int fd = -1;
+    if (wait_readable(w->ipc) < 0 || recv_one(w->ipc, &m, &fd) < 0) return -1;
+    if (fd >= 0) close(fd);
+    return m.op == EXTDISPLAY_IPC_FRAME && fd >= 0 ? 0 : -1;
+}
+
+/* Receiver-paced frames: N video messages in, exactly N frameShown out, in order,
+ * each only once its picture was presented (the frontend's FRAME_ACK) or dropped:
+ * a decode failure, a picture replaced before it could go, and pictures the frontend
+ * drops at once while the sender's screen is off. STREAM: H.264 320x240, I and P. */
+static int worker_frames(const char *path, const char *stream)
+{
+    enum { QUIET_MS = 300, ARRIVE_MS = 3000 };
+    static const char welcome[] = "{\"type\":\"welcome\",\"locachy\":1,\"extended\":true,"
+        "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\",\"screenState\"]}";
+    static const char wrong[] = "{\"type\":\"streamConfig\",\"codec\":\"h264\",\"width\":640,\"height\":480,\"framesPerSecond\":30}";
+    static const char right[] = "{\"type\":\"streamConfig\",\"codec\":\"h264\",\"width\":320,\"height\":240,\"framesPerSecond\":30}";
+    const char *codec = NULL;
+    struct extdisplay_ipc m;
+    struct rig w = { .pid = -1, .ipc = -1, .peer = -1 };
+    int shown = 0, kf = 0, sent = 0;
+    size_t units = load_units(stream, 0);
+    CHECK(units >= 5);
+    if (units < 5) return 0;
+#define VIDEO(i) (peer_frame(&w, stream_aus + stream_at[(i)], stream_at[(i) + 1] - stream_at[(i)]) == 0 && ++sent)
+    int hello = rig_hello(path, &w, EXTDISPLAY_INPUT_SCREEN_STATE, &codec);
+    CHECK(hello == 0);
+    if (hello || strcmp(codec, "h264")) {
+        if (!hello) puts("SKIP: extdisplay worker frameShown cases: no H.264 decoder");
+        rig_stop(&w);
+        return hello ? 0 : 1;
+    }
+    /* A stream configured at another size: its pictures fail to decode (dropped, kf asked). */
+    CHECK(peer_send(&w, welcome) == 0 && peer_send(&w, wrong) == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_ACTIVE, &m) == 0);
+    CHECK(VIDEO(0) && VIDEO(1));
+    CHECK(peer_tally(&w, ARRIVE_MS, QUIET_MS, &shown, &kf) == 0 && shown == 2 && kf >= 1);
+    /* The right size: a picture in flight to the frontend is not shown yet. */
+    CHECK(peer_send(&w, right) == 0 && ipc_expect(&w, EXTDISPLAY_IPC_ACTIVE, &m) == 0);
+    CHECK(VIDEO(0) && ipc_picture(&w) == 0);
+    CHECK(peer_tally(&w, QUIET_MS, QUIET_MS, &shown, &kf) == 0 && shown == 2);
+    /* Two more while it is in flight: the second replaces the first (dropped), whose
+     * frameShown still waits for the older one in flight. */
+    CHECK(VIDEO(1) && VIDEO(2));
+    CHECK(peer_tally(&w, QUIET_MS, QUIET_MS, &shown, &kf) == 0 && shown == 2);
+    /* Presented: that one and the replaced one are done; the newest goes to the frontend. */
+    CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_FRAME_ACK, NULL, 0) == 0 && ipc_picture(&w) == 0);
+    CHECK(peer_tally(&w, ARRIVE_MS, QUIET_MS, &shown, &kf) == 0 && shown == 4);
+    CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_FRAME_ACK, NULL, 0) == 0);
+    CHECK(peer_tally(&w, ARRIVE_MS, QUIET_MS, &shown, &kf) == 0 && shown == 5);
+    /* The sender's screen is off: the frontend drops each picture at once (FRAME_ACK). */
+    CHECK(peer_send(&w, "{\"type\":\"screenState\",\"on\":false}") == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_SCREEN_STATE, &m) == 0 && m.width == 0);
+    for (size_t i = 3; i <= 4; i++) {
+        CHECK(VIDEO(i) && ipc_picture(&w) == 0 && ipc_send_op(&w, EXTDISPLAY_IPC_FRAME_ACK, NULL, 0) == 0);
+        CHECK(peer_tally(&w, ARRIVE_MS, QUIET_MS, &shown, &kf) == 0 && shown == sent);
+    }
+    /* Exactly one per video message, and none more. */
+    CHECK(peer_tally(&w, QUIET_MS, QUIET_MS, &shown, &kf) == 0 && shown == sent && sent == 7);
+    /* frameShown is the receiver's own; from the peer it is a protocol error. */
+    CHECK(peer_send(&w, EXTDISPLAY_FRAME_SHOWN_JSON) == 0 && ipc_expect_failed(&w, "parse-err") == 0);
+#undef VIDEO
+    rig_stop(&w);
+    return 0;
 }
 #endif
 
@@ -817,9 +987,15 @@ int main(int argc, char **argv)
     if (argc == 5) {
         if (decode(argv[1], (uint32_t)atoi(argv[2]), (uint32_t)atoi(argv[3]), argv[4]) != 0) failures++;
 #ifdef __linux__
-    } else if (argc == 3 && strcmp(argv[1], "worker") == 0) {
+    } else if ((argc == 3 || argc == 4) && strcmp(argv[1], "worker") == 0) {
         worker_caps(argv[2]);
         printf("%s: extdisplay worker handshake and input cases\n", failures ? "FAIL" : "PASS");
+        if (argc == 4) {
+            int before = failures;
+            if (worker_frames(argv[2], argv[3]) == 0)
+                printf("%s: extdisplay worker frameShown cases (one per video message, after presentation or drop)\n",
+                       failures > before ? "FAIL" : "PASS");
+        } else puts("SKIP: extdisplay worker frameShown cases: no H.264 test stream");
 #endif
     } else {
         protocol();

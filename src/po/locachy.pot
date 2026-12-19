@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-18 21:02-0500\n"
+"POT-Creation-Date: 2026-12-19 04:58-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -4362,11 +4362,71 @@ msgstr ""
 msgid "Edit keys"
 msgstr ""
 
+#. TRANSLATORS: Leave the --request option name unchanged.
+#: progs/extdisplay-sender.c
+#, c-format
+msgid "Receiver is showing %s; waiting (--request to take over)"
+msgstr ""
+
+#. TRANSLATORS: Leave the --request option name unchanged.
+#: progs/extdisplay-sender.c
+msgid "Receiver is waiting to choose a host (--request to take over)"
+msgstr ""
+
+#: progs/extdisplay-sender.c
+#, c-format
+msgid "Receiver switched to %s"
+msgstr ""
+
+#: progs/extdisplay-sender.c
+msgid "Receiver switched to another host"
+msgstr ""
+
+#. TRANSLATORS: %1$s is the receiver's name, %2$s the peer ID for --peer.
+#: progs/extdisplay-sender.c
+#, c-format
+msgid "Remembered by %1$s (peer %2$s)"
+msgstr ""
+
+#: progs/extdisplay-sender.c
+msgid "Waiting for the receiver to accept the pairing"
+msgstr ""
+
+#. TRANSLATORS: %1$s is the receiver's name, %2$s the peer ID for --peer.
+#: progs/extdisplay-sender.c
+#, c-format
+msgid "Paired with %1$s (peer %2$s)"
+msgstr ""
+
 #: progs/extdisplay-sender.c
 msgid ""
 "Usage: locachy-extdisplay-send HOST[:PORT] (--peer PEER_ID | --code "
 "BASE32_CODE) [--output NAME] [--codec auto|h264|hevc] [--sw] [--gamepad "
-"HID_DEV_ID] [--peers-dir DIR] [--synthetic-frames N | --synthetic]"
+"HID_DEV_ID] [--peers-dir DIR] [--name NAME] [--request] [--synthetic-frames "
+"N | --synthetic]"
+msgstr ""
+
+#. TRANSLATORS: Leave the option names unchanged; the 8 digits are read from standard input.
+#: progs/extdisplay-sender.c
+msgid ""
+"       locachy-extdisplay-send HOST[:PORT] --pair-code - --pair-nonce N_HEX "
+"--peers-dir DIR [--name NAME]"
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "The host stopped sharing its display."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "The host disconnected."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "Another host took over the display."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "The connection ended, or the broker failed."
 msgstr ""
 
 #: progs/extdisplay-setup.c
@@ -4390,7 +4450,23 @@ msgid "The cable was unplugged. Waiting for the cable."
 msgstr ""
 
 #: progs/extdisplay-setup.c
-msgid "The connection ended, or the broker failed."
+msgid "the time to type the code ran out"
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "pairing was stopped here"
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "the host was refused"
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "too many wrong codes were typed"
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "the receiver stopped listening on the network"
 msgstr ""
 
 #: progs/extdisplay-setup.c
@@ -4462,6 +4538,10 @@ msgid "The decoder worker could not be started."
 msgstr ""
 
 #: progs/extdisplay.c
+msgid "The pairing helper stopped"
+msgstr ""
+
+#: progs/extdisplay.c
 msgid "The session owner has gone."
 msgstr ""
 
@@ -4482,7 +4562,65 @@ msgid "The sender handshake timed out."
 msgstr ""
 
 #: progs/extdisplay.c
+msgid "Could not release the display. Reopen Extended display to try again."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"Connect a Thunderbolt/USB4 cable, or connect from a host on the same network."
+msgstr ""
+
+#: progs/extdisplay.c
 msgid "Connect a Thunderbolt/USB4 link to the host."
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Type this code on the host within %d:%02d"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Wrong code (%d of %d)"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Esc: stop pairing"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Pair with %s? Enter: pair   Esc: refuse"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Saving %s..."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Opening a pairing window..."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Closing the pairing window..."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "cable"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "network"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s · default"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "New host"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4534,10 +4672,6 @@ msgid "Waiting for the host to connect"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Connected"
-msgstr ""
-
-#: progs/extdisplay.c
 msgid "Cancelling"
 msgstr ""
 
@@ -4547,10 +4681,6 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "Released"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "The pairing helper stopped"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4588,6 +4718,40 @@ msgstr ""
 
 #: progs/extdisplay.c
 #, c-format
+msgid "Remember %s? Enter: remember   Esc: don't"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Remembering %s..."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Asking the new host for its name...   Esc: don't"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid ""
+"New host on the cable — showing it in %d s.  R: remember it   Enter: show it "
+"now"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Connecting to %s in %d s — press any key to choose"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Choose a host to show its display."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Connecting..."
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
 msgid "Waiting for %s or a new host to connect automatically..."
 msgstr ""
 
@@ -4612,7 +4776,62 @@ msgstr ""
 
 #: progs/extdisplay.c
 #, c-format
+msgid "Network: %s  Port %d"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Starting the local network listener."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Waiting for a local network with IPv6 (Ethernet or Wi-Fi)."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Also listening on the local network."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Not listening on the local network: full-system Tor is on."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Stopping the local network listener."
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Not listening on the local network: %s"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
 msgid "Status: %s"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Paired with %s"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Remembered %s"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Pairing closed: %s"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Pairing failed: %s"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Could not remember the host: %s"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4620,19 +4839,61 @@ msgid "The broker is busy: a pairing is still active."
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Enter connect   Esc cancel   F2 details   F1 help   Ctrl+Q quit"
+msgid "Enter pair   Esc refuse   F1 help   Ctrl+Q quit"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Choose the cable interface"
+msgid "Esc stop pairing   F1 help   Ctrl+Q quit"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Connect the selected link"
+msgid "Enter remember   Esc don't   F1 help   Ctrl+Q quit"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Cancel waiting"
+msgid "Esc don't   F1 help   Ctrl+Q quit"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"Enter connect   D set or clear default   P pair by code   Esc cancel   F1 "
+"help   Ctrl+Q quit"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"Enter connect   P pair by code   Esc cancel   F2 details   F1 help   Ctrl+Q "
+"quit"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Select a cable interface or a waiting host"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Connect the selected link or show the selected host"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Set or clear the selected paired host as default"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Pair a new host over the network with a code"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"Remember the selected new host on the cable, so it connects as paired next "
+"time"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Copy the selected text, or the message"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Cancel waiting, stop pairing, or refuse the host asking"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4644,11 +4905,23 @@ msgid "Help"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Rescan cable interfaces"
+msgid "Rescan cable interfaces and listen on the network again"
 msgstr ""
 
 #: progs/extdisplay.c
 msgid "Extended display keys"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Only a new host on the cable can be remembered."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Only a paired host can be the default."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Could not save the default host. Try again in Settings."
 msgstr ""
 
 #: progs/files.c
@@ -8455,7 +8728,7 @@ msgstr ""
 msgid "Follow system disk (auto)"
 msgstr ""
 
-#: progs/installer.c
+#: progs/installer.c progs/settings.c
 msgid "None"
 msgstr ""
 
@@ -15111,6 +15384,28 @@ msgid "Saved, but could not refresh Thunderbolt filter: %s"
 msgstr ""
 
 #: progs/settings.c
+msgid "Paired host list is too large."
+msgstr ""
+
+#: progs/settings.c
+msgid "command failed"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Cannot list paired hosts: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "Extended display default host"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Saved to %s."
+msgstr ""
+
+#: progs/settings.c
 msgid "Paired devices closed."
 msgstr ""
 
@@ -15191,10 +15486,6 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Cannot regenerate sshd host key: %.120s"
-msgstr ""
-
-#: progs/settings.c
-msgid "command failed"
 msgstr ""
 
 #: progs/settings.c
@@ -16289,6 +16580,33 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Extended display paired only"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Extended display also listens on the local network while it is open (not "
+"while full-system Tor is on)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Extended display listens on the cable only."
+msgstr ""
+
+#: progs/settings.c
+msgid "Extended display over the network"
+msgstr ""
+
+#: progs/settings.c
+msgid "Extended display countdown (s)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Extended display countdown saved: %d s."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: choose a paired host or None."
 msgstr ""
 
 #: progs/settings.c
@@ -17894,6 +18212,20 @@ msgid "linux-enable-ir-emitter not installed"
 msgstr ""
 
 #: progs/settings.c
+msgid "(off while full-system Tor is on)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%.33s (not checked)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%.33s (not listed)"
+msgstr ""
+
+#: progs/settings.c
 msgid "off at high threat level (the passphrase at power-on)"
 msgstr ""
 
@@ -18187,11 +18519,6 @@ msgstr ""
 msgid ""
 "No standard touchpad detected; HID mouse-emulated touchpads handle tapping "
 "in hardware."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Saved to %s."
 msgstr ""
 
 #: progs/settings.c

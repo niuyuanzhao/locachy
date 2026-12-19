@@ -12,17 +12,36 @@
 #define EXTDISPLAY_BROKER_NO_OPENSSL /* only the control line's constants */
 #endif
 #include "extdisplay-broker-protocol.h"
+#include "extdisplay-pair.h" /* the code's digits, window and attempts; peer ID bounds */
 
 #define EXTDISPLAY_SETUP_LINE EXTDISPLAY_BROKER_LINE_MAX
 #define EXTDISPLAY_SETUP_IFACES EXTDISPLAY_BROKER_SCAN_MAX
 #define EXTDISPLAY_SETUP_NAME 16   /* an interface name with its NUL */
 #define EXTDISPLAY_SETUP_HOSTS 4   /* paired hosts' names kept for the waiting screen */
+#define EXTDISPLAY_SETUP_PEER_ID (EXTDISPLAY_PAIR_ID_MAX + 1)
+#define EXTDISPLAY_SETUP_SESSION "session"
+#define EXTDISPLAY_SETUP_GRACE_SECONDS 10
+#define EXTDISPLAY_CHOOSE_SECONDS_DEFAULT 3
+#define EXTDISPLAY_CHOOSE_SECONDS_MAX 30
 
 enum extdisplay_setup_command {
     EXTDISPLAY_SETUP_SNAPSHOT,
     EXTDISPLAY_SETUP_PAIR,
     EXTDISPLAY_SETUP_CANCEL,
     EXTDISPLAY_SETUP_RELEASE,
+    EXTDISPLAY_SETUP_CHOOSE,
+    EXTDISPLAY_SETUP_DROP,
+    EXTDISPLAY_SETUP_LAN_START,
+    EXTDISPLAY_SETUP_LAN_STOP,
+    /* A new host: paired by code over the network ("pair open|cancel|accept|decline"),
+     * or an unpaired cable guest remembered ("remember [accept|decline] SLOT"). */
+    EXTDISPLAY_SETUP_PAIR_OPEN,
+    EXTDISPLAY_SETUP_PAIR_CANCEL,
+    EXTDISPLAY_SETUP_PAIR_ACCEPT,
+    EXTDISPLAY_SETUP_PAIR_DECLINE,
+    EXTDISPLAY_SETUP_REMEMBER,
+    EXTDISPLAY_SETUP_REMEMBER_ACCEPT,
+    EXTDISPLAY_SETUP_REMEMBER_DECLINE,
 };
 
 enum extdisplay_setup_state {
@@ -30,12 +49,20 @@ enum extdisplay_setup_state {
     EXTDISPLAY_SETUP_SCANNING,   /* scan sent, iface lines coming */
     EXTDISPLAY_SETUP_LIST,       /* candidates known */
     EXTDISPLAY_SETUP_PAIRING,    /* pair sent, ready coming */
-    EXTDISPLAY_SETUP_WAITING,    /* endpoint ready, waiting for the sender */
-    EXTDISPLAY_SETUP_PAIRED,     /* the stream arrived */
+    EXTDISPLAY_SETUP_READY,      /* the cable endpoint is ready */
     EXTDISPLAY_SETUP_CANCELLING, /* cancel sent */
     EXTDISPLAY_SETUP_RELEASING,  /* release sent */
     EXTDISPLAY_SETUP_RELEASED,   /* the broker has gone */
     EXTDISPLAY_SETUP_BROKEN,     /* protocol error or EOF */
+};
+
+enum extdisplay_lobby_state { LOBBY_CLOSED, LOBBY_WAITING, LOBBY_PAIRED };
+enum extdisplay_wait_action { EXTDISPLAY_WAIT_RUN, EXTDISPLAY_WAIT_PAUSE, EXTDISPLAY_WAIT_REFUSAL, EXTDISPLAY_WAIT_RESUME };
+
+enum extdisplay_lan_state {
+    EXTDISPLAY_LAN_OFF, EXTDISPLAY_LAN_STARTING, EXTDISPLAY_LAN_WAITING,
+    EXTDISPLAY_LAN_LISTENING, EXTDISPLAY_LAN_REFUSED, EXTDISPLAY_LAN_FAILED,
+    EXTDISPLAY_LAN_STOPPING,
 };
 
 enum extdisplay_setup_event {
@@ -44,11 +71,45 @@ enum extdisplay_setup_event {
     EXTDISPLAY_SETUP_EV_CHANGED, /* subscribed candidates changed; rescan when idle */
     EXTDISPLAY_SETUP_EV_PROGRESS,/* carrier/address/discovery preparation changed */
     EXTDISPLAY_SETUP_EV_READY,   /* the cable endpoint is ready */
+    EXTDISPLAY_SETUP_EV_LAN,     /* LAN status changed; may close the lobby */
     EXTDISPLAY_SETUP_EV_SCAN_ERROR, /* the snapshot was refused: error[] */
     EXTDISPLAY_SETUP_EV_ERROR,   /* the pair was refused: error[] */
+    EXTDISPLAY_SETUP_EV_CANDIDATE,  /* a held host arrived at candidate_slot */
+    EXTDISPLAY_SETUP_EV_CANDIDATES, /* a held host requested or left */
     EXTDISPLAY_SETUP_EV_PAIRED,  /* stream is the plaintext stream, now the caller's */
-    EXTDISPLAY_SETUP_EV_ENDED,   /* reason[] */
+    EXTDISPLAY_SETUP_EV_SESSION_ENDED, /* session_reason[] and ended_host */
+    EXTDISPLAY_SETUP_EV_ENDED,   /* cable reason[], or the broker released the channel */
+    EXTDISPLAY_SETUP_EV_TRUST,   /* the pairing window or the remembering of a guest changed: trust */
     EXTDISPLAY_SETUP_EV_BROKEN,  /* the channel is unusable */
+};
+
+/* Trusting a new host is the person's decision, one at a time: pairing by a
+ * code over the network (EXTDISPLAY_PAIR_*), or remembering an unpaired cable
+ * guest. */
+enum extdisplay_trust_kind { TRUST_NONE, TRUST_CODE, TRUST_CABLE };
+enum extdisplay_trust_state {
+    TRUST_IDLE,     /* nothing open; outcome says how the last one ended */
+    TRUST_ASKING,   /* pair open or remember SLOT sent: the code or the host's name is coming */
+    TRUST_OPEN,     /* the code is shown until a host types it (code only) */
+    TRUST_CONFIRM,  /* a host is named: the person accepts or refuses it */
+    TRUST_SAVING,   /* accept sent: saved or failed is coming */
+    TRUST_REFUSING, /* pair decline sent: the window closes (code only) */
+    TRUST_STOPPING, /* pair cancel sent: the window closes (code only) */
+};
+enum extdisplay_trust_outcome { TRUST_NO_OUTCOME, TRUST_SAVED, TRUST_CLOSED, TRUST_FAILED, TRUST_DECLINED };
+struct extdisplay_trust {
+    enum extdisplay_trust_kind kind;
+    enum extdisplay_trust_state state;
+    enum extdisplay_trust_outcome outcome;
+    int slot;           /* the cable guest of this or the last remember; else -1 */
+    int show;           /* the guest is still to be shown after the decision (extdisplay_auto_step) */
+    int unanswered;     /* refused before it named itself: its name or failure may still cross */
+    int seconds, wrong; /* the code's window as the broker gave it, and the wrong codes so far */
+    double deadline;    /* monotonic end of the window; extdisplay_auto_on_event sets it */
+    char code[EXTDISPLAY_PAIR_DIGITS + 1];
+    char name[EXTDISPLAY_BROKER_HOST_NAME]; /* the host asking, then the name it was saved under */
+    char reason[16];    /* TRUST_CLOSED: the broker's reason (extdisplay_setup_reason_text, 2) */
+    char text[EXTDISPLAY_SETUP_LINE + 1]; /* TRUST_FAILED: the broker's reason */
 };
 
 struct extdisplay_iface {
@@ -58,27 +119,52 @@ struct extdisplay_iface {
     char address[96]; /* permanent hardware address */
 };
 
+enum extdisplay_link { EXTDISPLAY_LINK_NONE, EXTDISPLAY_LINK_CABLE, EXTDISPLAY_LINK_LAN };
+
+struct extdisplay_candidate {
+    enum extdisplay_link link;
+    char peer_id[EXTDISPLAY_SETUP_PEER_ID], name[EXTDISPLAY_BROKER_HOST_NAME];
+    double seen_at; /* monotonic seconds; set by extdisplay_auto_on_event */
+    int requested;
+};
+
 struct extdisplay_setup {
     int fd;
     enum extdisplay_setup_state state;
+    enum extdisplay_lobby_state lobby;
+    enum extdisplay_lan_state lan;
+    char lan_ifaces[EXTDISPLAY_BROKER_LAN_MAX * (EXTDISPLAY_SETUP_NAME + 1)]; /* joined for F2 */
+    char lan_error[EXTDISPLAY_SETUP_LINE + 1];
     struct extdisplay_iface ifaces[EXTDISPLAY_SETUP_IFACES];
-    int count, scanned, scanning, changed;
+    int count, scanned, changed;
+    int scanning_on_release; /* snapshot replies crossing release */
     int scan_error; /* clear this diagnostic when a later snapshot succeeds */
     char progress[16]; /* carrier, address, discovery or listener */
     char pairing[EXTDISPLAY_SETUP_NAME];  /* the interface asked for */
-    char linklocal[65], port[8]; /* diagnostics while waiting; cleared after */
+    char linklocal[65], port[8]; /* diagnostics for this attempt */
     /* Who may connect in this attempt: the first paired hosts' names, how many
      * the broker named, and whether a new host may pair with the code. */
     char hosts[EXTDISPLAY_SETUP_HOSTS][EXTDISPLAY_BROKER_HOST_NAME];
     int host_count, host_code;
-    char reason[24], error[201];
+    struct extdisplay_candidate candidates[EXTDISPLAY_BROKER_SLOTS];
+    int active_slot, pending_slot, candidate_slot, ended_slot;
+    enum extdisplay_wait_action wait; /* local control of whether choices may start */
+    int dropping;        /* active host releasing */
+    int implicit_end;     /* this source update also ended the active slot */
+    int moved_to_cable;   /* the latest session end was a same-host handoff */
+    int lan_requested;    /* accept asynchronous LAN reports after any LAN command */
+    struct extdisplay_candidate ended_host; /* identity retained for late worker release */
+    struct extdisplay_trust trust;
+    char reason[24], session_reason[24], error[EXTDISPLAY_SETUP_LINE + 1];
     int error_retry;               /* error[] came with the broker's retry class */
     int stream;                    /* EXTDISPLAY_SETUP_EV_PAIRED: its descriptor */
 };
 
 void extdisplay_setup_init(struct extdisplay_setup *s, int fd);
-/* For PAIR, selected is an index in the current snapshot; otherwise ignored.
- * Returns -1 if the command is not allowed in this state or was not sent. */
+/* For PAIR, selected indexes the snapshot; for CHOOSE/DROP/REMEMBER it is a
+ * slot (REMEMBER: an unpaired cable guest); REMEMBER_ACCEPT/DECLINE answer for
+ * trust.slot. Returns -1 if the command is not allowed in this state or was
+ * not sent. */
 int extdisplay_setup_request(struct extdisplay_setup *s, enum extdisplay_setup_command command, int selected);
 /* Index of the only candidate, or the only one with carrier, otherwise -1. */
 int extdisplay_setup_automatic(const struct extdisplay_setup *s);
@@ -87,8 +173,9 @@ enum extdisplay_setup_event extdisplay_setup_read(struct extdisplay_setup *s);
 /* The same for a line already received, with the descriptors it carried
  * (owned by the call: kept as the stream or closed). For tests. */
 enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, const char *line, const int *fds, int nfds);
-/* "carrier lost" and the like, for the status line; NULL if unknown. */
-const char *extdisplay_setup_reason_text(const char *reason);
+/* Why something ended, untranslated (N_): kind 0 a cable attempt (with a
+ * fallback), 1 a session, 2 a pairing window (NULL if unknown). */
+const char *extdisplay_setup_reason_text(const char *reason, int kind);
 
 /* Frontend auto-pair and hot-plug policy layered over extdisplay_setup. */
 struct extdisplay_auto {
@@ -97,9 +184,20 @@ struct extdisplay_auto {
     int selected;
     struct extdisplay_iface selection;
     struct extdisplay_iface suppressed_iface;
-    int automatic_attempt, recovering;
+    int automatic_attempt, recovering, manual_pair;
     unsigned scan_retries, preparation_retries;
     double retry_at;
+    int choose_seconds, countdown_stopped;
+    char default_host[EXTDISPLAY_SETUP_PEER_ID];
+    /* One set: released and replaced identities have identical eligibility. */
+    char (*excluded)[EXTDISPLAY_SETUP_PEER_ID]; /* owned; free when the frontend exits */
+    size_t n_excluded;
+    double grace_until;
+    struct extdisplay_choice {
+        enum { EXTDISPLAY_CHOICE_NONE, EXTDISPLAY_CHOICE_COUNTDOWN, EXTDISPLAY_CHOICE_NOW } action;
+        int slot;
+        double deadline;
+    } countdown;
 };
 
 void extdisplay_auto_init(struct extdisplay_auto *a);
@@ -109,9 +207,23 @@ void extdisplay_auto_pause(struct extdisplay_auto *a, int suppress);
 /* now is monotonic time in seconds. */
 void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup *s,
                              enum extdisplay_setup_event ev, double now);
-void extdisplay_auto_after_session(struct extdisplay_auto *a, struct extdisplay_setup *s);
-/* Advances a pending rescan or automatic pair. Returns 1 if it attempted to
- * send either command, 0 otherwise. */
+/* Pause both sources (Esc or local refusal), or resume LAN and rescan cable
+ * unless a scan or cable attempt is already in progress. A pending LAN stop
+ * must answer first. Only a final local refusal can resume on cable change. */
+void extdisplay_auto_wait(struct extdisplay_auto *a, struct extdisplay_setup *s, enum extdisplay_wait_action action);
+/* Pure lobby policy over held slots (an unpaired cable guest on an idle screen
+ * counts down so it can be remembered). Pass -1 for no active slot; now is
+ * monotonic seconds. */
+struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
+                                               const struct extdisplay_candidate candidates[EXTDISPLAY_BROKER_SLOTS],
+                                               int active_slot, double now);
+/* Record a worker release, including one that races the broker's peer-closed.
+ * Returns -1 if remembering the host or sending the drop fails. */
+int extdisplay_auto_release(struct extdisplay_auto *a, struct extdisplay_setup *s, int slot);
+/* Advances a rescan, automatic pair or lobby choice; no automatic choice while
+ * the person decides about a new host, and a guest is shown once remembered or
+ * refused. Returns 1 if a command was attempted or the countdown changed,
+ * otherwise 0. */
 int extdisplay_auto_step(struct extdisplay_auto *a, struct extdisplay_setup *s, double now);
 
 /* The broker is a child of extdisplay: "extdisplay-broker --control-fd 3", with stdio on

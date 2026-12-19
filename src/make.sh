@@ -321,22 +321,25 @@ if pkg-config --exists $EXTDISPLAY_PKGS; then
 else
     opt_drop "$bin/extdisplay $lib/extdisplay-worker" "extdisplay not built: json-c, Avahi and FFmpeg (libavcodec, libavutil, libswscale) are not all installed"
 fi
-if pkg-config --exists $EXTDISPLAY_PKGS openssl; then
+# Pairing by code (SPAKE2+) uses Botan's C FFI (extdisplay-pair.c) in both the
+# broker and the sender.
+if pkg-config --exists $EXTDISPLAY_PKGS openssl botan-3; then
     build $CC $(pkg-config --cflags avahi-core) -o "$lib/extdisplay-advertise" "$src/progs/extdisplay-advertise.c" \
         $LIB $(pkg-config --libs avahi-core)
-    build $CC $(pkg-config --cflags openssl) -o "$lib/extdisplay-broker" "$src/progs/extdisplay-broker.c" "$src/progs/extdisplay-broker-net.c" \
+    build $CC $(pkg-config --cflags openssl botan-3) -o "$lib/extdisplay-broker" "$src/progs/extdisplay-broker.c" "$src/progs/extdisplay-broker-net.c" \
         "$src/progs/extdisplay-broker-pump.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-discovery.c" \
-        $LIB $(pkg-config --libs openssl)
+        "$src/progs/extdisplay-pair.c" "$src/progs/extdisplay-protocol.c" $LIB $(pkg-config --libs openssl botan-3)
     if [ -n "$BASE_WAYLAND" ]; then
-        build $CC $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS openssl xkbcommon wayland-client) \
-            -o "$bin/locachy-extdisplay-send" "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" \
-            "$src/progs/extdisplay-protocol.c" $LIB \
-            $(pkg-config --libs $EXTDISPLAY_PKGS openssl xkbcommon wayland-client) $VA_LIBS
+        build $CC $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS openssl botan-3 xkbcommon wayland-client) \
+            -o "$bin/locachy-extdisplay-send" "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-broker-tls.c" \
+            "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-pair.c" $LIB \
+            $(pkg-config --libs $EXTDISPLAY_PKGS openssl botan-3 xkbcommon wayland-client) $VA_LIBS
     else
         opt_drop "$bin/locachy-extdisplay-send" "locachy-extdisplay-send not built: desktop module not installed"
     fi
 else
-    rm -f "$lib/extdisplay-broker" "$lib/extdisplay-advertise" "$bin/locachy-extdisplay-send"
+    opt_drop "$lib/extdisplay-broker $lib/extdisplay-advertise $bin/locachy-extdisplay-send" \
+        "extdisplay-broker not built: json-c, Avahi, FFmpeg, OpenSSL and Botan 3 are not all installed"
 fi
 
 # Cross-machine peripheral exchange daemon and CLI (tools/PERIPHERALS.md).

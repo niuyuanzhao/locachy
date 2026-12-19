@@ -382,7 +382,8 @@ ip netns exec "$NS" resolvconf -u
 ip netns exec "$NS" ip link set lo up
 # Inbound filter: unsolicited traffic from local networks is dropped; loopback,
 # Tailscale, replies to our own connections, ICMP, DHCP client replies, and
-# configured link-local services on verified thunderbolt-net interfaces pass.
+# configured services pass. The extended-display broker owns the contents of
+# the two timed LAN display sets.
 ip netns exec "$NS" nft -f - <<'EOF'
 table inet locachy-filter
 delete table inet locachy-filter
@@ -394,6 +395,8 @@ table inet locachy-filter {
     set ssh_lan_v6 { type ifname . ipv6_addr . inet_service; }
     set ssh_enroll_v4 { type ifname . ipv4_addr . inet_service; }
     set ssh_enroll_v6 { type ifname . ipv6_addr . inet_service; }
+    set extdisplay_lan_tcp { type ifname . ipv6_addr . inet_service; flags timeout; }
+    set extdisplay_lan_udp { type ifname . inet_service; flags timeout; }
     chain input {
         type filter hook input priority filter; policy drop;
         iif "lo" accept
@@ -409,6 +412,9 @@ table inet locachy-filter {
         ip6 daddr fe80::/10 udp sport 547 udp dport 546 accept
         iifname @tb_ifaces ip6 saddr fe80::/10 ip6 daddr fe80::/10 tcp dport @tb_tcp_ports accept
         iifname @tb_ifaces ip6 saddr fe80::/10 ip6 daddr { fe80::/10, ff02::fb } udp dport @tb_udp_ports accept
+        iifname . ip6 daddr . tcp dport @extdisplay_lan_tcp ip6 saddr fe80::/10 accept
+        iifname . udp dport @extdisplay_lan_udp ip6 saddr fe80::/10 ip6 daddr fe80::/10 accept
+        iifname . udp dport @extdisplay_lan_udp ip6 daddr ff02::fb ip6 hoplimit 255 accept
     }
     chain forward { type filter hook forward priority filter; policy drop; }
 }

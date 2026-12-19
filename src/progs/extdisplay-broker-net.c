@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,7 +57,9 @@ int nl_open(unsigned groups)
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0) return -1;
     if (bind(fd, (struct sockaddr *)&local, sizeof local) < 0) {
+        int error = errno;
         close(fd);
+        errno = error;
         return -1;
     }
     return fd;
@@ -71,6 +74,7 @@ static int nl_exchange(int nl, struct request *r, int dump, visit_fn visit, void
     struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
     r->header.nlmsg_seq = ++sequence;
     r->header.nlmsg_pid = 0;
+    int interrupted = 0;
     for (;;) {
         ssize_t n = sendto(nl, r, r->header.nlmsg_len, 0, (struct sockaddr *)&kernel, sizeof kernel);
         if (n == (ssize_t)r->header.nlmsg_len) break;
@@ -84,21 +88,29 @@ static int nl_exchange(int nl, struct request *r, int dump, visit_fn visit, void
             int ready = poll(&p, 1, 3000);
             if (ready < 0 && errno == EINTR) continue;
             if (ready <= 0) return -ETIMEDOUT;
-            got = recv(nl, buffer, sizeof buffer, 0);
+            got = recv(nl, buffer, sizeof buffer, MSG_TRUNC);
             if (got < 0 && errno == EINTR) continue;
             break;
         }
         if (got <= 0) return got < 0 ? -errno : -EIO;
+        if ((size_t)got > sizeof buffer) return -EMSGSIZE;
         int n = (int)got;
         for (struct nlmsghdr *h = (struct nlmsghdr *)buffer; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
             if (h->nlmsg_seq != r->header.nlmsg_seq) continue; /* an event or a late reply */
-            if (h->nlmsg_type == NLMSG_DONE) return 0;
+            if (h->nlmsg_flags & NLM_F_DUMP_INTR) interrupted = 1;
+            if (h->nlmsg_type == NLMSG_DONE) {
+                if (interrupted) return -EAGAIN;
+                int rc = 0;
+                if (h->nlmsg_len >= NLMSG_LENGTH(sizeof rc)) memcpy(&rc, NLMSG_DATA(h), sizeof rc);
+                return rc <= 0 ? rc : -EIO;
+            }
             if (h->nlmsg_type == NLMSG_ERROR) {
                 struct nlmsgerr *e = NLMSG_DATA(h);
                 if (h->nlmsg_len < NLMSG_LENGTH(sizeof *e)) return -EIO;
                 return e->error;
             }
-            if (visit && visit(h, context) < 0) return -EIO;
+            int rc = visit ? visit(h, context) : 0;
+            if (rc < 0) return rc;
             if (!dump) return 0;
         }
     }
@@ -106,14 +118,22 @@ static int nl_exchange(int nl, struct request *r, int dump, visit_fn visit, void
 
 struct link_list {
     struct link_info *links;
-    int count, max;
+    int count, max, grow;
 };
 
 static int link_each(struct nlmsghdr *h, void *context)
 {
     struct link_list *list = context;
-    if (h->nlmsg_type != RTM_NEWLINK || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)) ||
-        list->count >= list->max) return 0;
+    if (h->nlmsg_type != RTM_NEWLINK || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return 0;
+    if (list->count == list->max) {
+        if (!list->grow) return 0;
+        if (list->max > INT_MAX / 2) return -EOVERFLOW;
+        int max = list->max ? list->max * 2 : 16;
+        struct link_info *more = reallocarray(list->links, (size_t)max, sizeof *more);
+        if (!more) return -errno;
+        list->links = more;
+        list->max = max;
+    }
     struct link_info *info = &list->links[list->count++];
     struct ifinfomsg *ifi = NLMSG_DATA(h);
     int length = (int)h->nlmsg_len - (int)NLMSG_LENGTH(sizeof *ifi);
@@ -123,6 +143,8 @@ static int link_each(struct nlmsghdr *h, void *context)
         if (a->rta_type == IFLA_IFNAME && size > 0 && size <= IFNAMSIZ) {
             memcpy(info->name, RTA_DATA(a), size);
             info->name[IFNAMSIZ - 1] = 0;
+        } else if (a->rta_type == IFLA_MASTER) {
+            info->enslaved = 1;
         } else if ((a->rta_type == IFLA_ADDRESS || a->rta_type == IFLA_PERM_ADDRESS) && size <= HWADDR_MAX) {
             int permanent = a->rta_type == IFLA_PERM_ADDRESS;
             memcpy(permanent ? info->perm : info->address, RTA_DATA(a), size);
@@ -143,7 +165,7 @@ static void link_req_init(struct request *r, unsigned short type, unsigned short
 int nl_links(int nl, int ifindex, struct link_info *links, int max)
 {
     struct request r;
-    struct link_list list = { links, 0, max };
+    struct link_list list = { .links = links, .max = max };
     int dump = ifindex == 0;
     link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST | (dump ? NLM_F_DUMP : 0), ifindex);
     int e = nl_exchange(nl, &r, dump, link_each, &list);
@@ -173,7 +195,7 @@ int nl_link_set(int nl, int ifindex, int up)
     return nl_exchange(nl, &r, 0, NULL, NULL) == 0 ? 0 : -1;
 }
 
-struct address_scan { int ifindex, found, other; struct in6_addr address; };
+struct address_scan { struct extdisplay_endpoint *links; int count, other; };
 
 static int address_each(struct nlmsghdr *h, void *context)
 {
@@ -188,24 +210,119 @@ static int address_each(struct nlmsghdr *h, void *context)
         if (a->rta_type == IFA_ADDRESS && ifa->ifa_family == AF_INET6 && RTA_PAYLOAD(a) == sizeof(struct in6_addr))
             local = RTA_DATA(a);
     }
-    if (ifa->ifa_family != AF_INET6 || !local || (int)ifa->ifa_index != scan->ifindex || !IN6_IS_ADDR_LINKLOCAL(local)) {
-        scan->other = 1;
-        return 0;
+    if (local && IN6_IS_ADDR_LINKLOCAL(local)) {
+        for (int i = 0; i < scan->count; i++) {
+            struct extdisplay_endpoint *link = &scan->links[i];
+            if ((unsigned)link->ifindex != ifa->ifa_index) continue;
+            if (!(flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED)) &&
+                (IN6_IS_ADDR_UNSPECIFIED(&link->address) || memcmp(local, &link->address, sizeof *local) < 0))
+                link->address = *local;
+            return 0;
+        }
     }
-    if (!(flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED)) && !scan->found) { scan->address = *local; scan->found = 1; }
+    scan->other = 1;
+    return 0;
+}
+
+static int scan_addresses(int nl, int family, struct address_scan *scan)
+{
+    struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)),
+                                     .nlmsg_type = RTM_GETADDR, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP },
+                         .address = { .ifa_family = family } };
+    int rc = nl_exchange(nl, &r, 1, address_each, scan);
+    if (rc < 0) { errno = -rc; return -1; }
     return 0;
 }
 
 int nl_linklocal(int nl, int ifindex, struct in6_addr *address, int *other)
 {
-    struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)),
-                                     .nlmsg_type = RTM_GETADDR, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP },
-                         .address = { .ifa_family = AF_UNSPEC } };
-    struct address_scan scan = { .ifindex = ifindex };
-    if (nl_exchange(nl, &r, 1, address_each, &scan) < 0) return -1;
+    struct extdisplay_endpoint link = { .ifindex = ifindex };
+    struct address_scan scan = { &link, 1, 0 };
+    if (scan_addresses(nl, AF_UNSPEC, &scan) < 0) return -1;
     *other = scan.other;
-    if (scan.found) *address = scan.address;
-    return scan.found;
+    if (IN6_IS_ADDR_UNSPECIFIED(&link.address)) return 0;
+    *address = link.address;
+    return 1;
+}
+
+static int compare_ifindices(const void *a, const void *b)
+{
+    int x = ((const struct extdisplay_endpoint *)a)->ifindex, y = ((const struct extdisplay_endpoint *)b)->ifindex;
+    return (x > y) - (x < y);
+}
+
+static int lan_links_once(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
+                          void (*log)(const char *, ...))
+{
+    const unsigned required = IFF_UP | IFF_LOWER_UP | IFF_MULTICAST;
+    struct request r;
+    struct link_list list = { .grow = 1 };
+    link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 0);
+    int rc = nl_exchange(nl, &r, 1, link_each, &list);
+    if (rc < 0) { free(list.links); errno = -rc; return -1; }
+    struct address_scan scan = { .links = calloc((size_t)list.count + 1, sizeof *scan.links) };
+    if (!scan.links) { free(list.links); return -1; }
+    for (int i = 0; i < list.count; i++) {
+        const struct link_info *link = &list.links[i];
+        char driver[64];
+        if (link->type != ARPHRD_ETHER || (link->flags & required) != required ||
+            (link->flags & (IFF_LOOPBACK | IFF_POINTOPOINT | IFF_NOARP)) || link->enslaved ||
+            sysfs_ifindex(link->name) != link->ifindex || sysfs_driver(link->name, driver, sizeof driver) < 0 ||
+            !strcmp(driver, BROKER_DRIVER)) continue;
+        struct extdisplay_endpoint *out = &scan.links[scan.count++];
+        out->ifindex = link->ifindex;
+        strcpy(out->name, link->name);
+    }
+    free(list.links);
+    rc = scan_addresses(nl, AF_INET6, &scan);
+    if (rc == 0) {
+        qsort(scan.links, (size_t)scan.count, sizeof scan.links[0], compare_ifindices);
+        for (int i = 0; i < scan.count; i++) {
+            if (!IN6_IS_ADDR_LINKLOCAL(&scan.links[i].address)) continue;
+            if (rc < EXTDISPLAY_BROKER_LAN_MAX) links[rc++] = scan.links[i];
+            else log("LAN interface %s skipped: listener limit reached", scan.links[i].name);
+        }
+    }
+    free(scan.links);
+    return rc;
+}
+
+/* A change can interrupt either dump; take the next consistent snapshot. */
+int nl_lan_links(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
+                 void (*log)(const char *, ...))
+{
+    for (int attempt = 0;; attempt++) {
+        int rc = lan_links_once(nl, links, log);
+        if (rc >= 0 || errno != EAGAIN || attempt == 2) return rc;
+    }
+}
+
+int listener_open(int netns, int home_ns, const struct extdisplay_endpoint *link, int *stranded)
+{
+    *stranded = 0;
+    if (link->ifindex <= 0 || !IN6_IS_ADDR_LINKLOCAL(&link->address)) { errno = EINVAL; return -1; }
+    if (netns >= 0 && setns(netns, CLONE_NEWNET) < 0) return -1;
+    int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), one = 1;
+    if (netns >= 0 && setns(home_ns, CLONE_NEWNET) < 0) {
+        int error = errno;
+        *stranded = 1;
+        if (fd >= 0) close(fd);
+        errno = error;
+        return -1;
+    }
+    if (fd < 0) return -1;
+    struct sockaddr_in6 address = { .sin6_family = AF_INET6, .sin6_port = htons(EXTDISPLAY_BROKER_PORT),
+                                   .sin6_addr = link->address, .sin6_scope_id = (unsigned)link->ifindex };
+    if (setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &link->ifindex, sizeof link->ifindex) < 0 ||
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
+        bind(fd, (struct sockaddr *)&address, sizeof address) < 0 || listen(fd, EXTDISPLAY_BROKER_SLOTS) < 0) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return -1;
+    }
+    return fd;
 }
 
 static int route_each(struct nlmsghdr *h, void *context)
@@ -252,7 +369,7 @@ int nl_drain_events(int nl, int ifindex, unsigned mask)
                 const struct ifaddrmsg *a = NLMSG_DATA(h);
                 if (!(mask & NL_EV_ADDRESS)) break;
                 if (h->nlmsg_len < NLMSG_LENGTH(sizeof *a)) return -1;
-                if ((int)a->ifa_index == ifindex) events |= NL_EV_ADDRESS;
+                if (!ifindex || (int)a->ifa_index == ifindex) events |= NL_EV_ADDRESS;
                 break;
             }
             case NLMSG_OVERRUN: case NLMSG_ERROR: return -1;

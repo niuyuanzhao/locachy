@@ -616,20 +616,21 @@ if pkg-config --exists libavcodec libavutil libswscale json-c; then
             "${enc_libs[@]}" "${va_libs[@]}" "${json_libs[@]}"
         run extdisplay-encode-vaapi timeout 60 "$out/extdisplay-encode-vaapi"
     fi
-    if pkg-config --exists openssl xkbcommon wayland-client; then
-        mapfile -t snd_ssl_cflags < <(pkg --cflags openssl)
-        mapfile -t snd_ssl_libs < <(pkg --libs openssl)
-        mapfile -t snd_wl_cflags < <(pkg --cflags xkbcommon wayland-client)
-        mapfile -t snd_wl_libs < <(pkg --libs xkbcommon wayland-client)
+    # The sender pairs by code (Botan 3's SPAKE2+) and finds a pairing offer by DNS-SD (Avahi-core).
+    if pkg-config --exists openssl botan-3 avahi-core xkbcommon wayland-client; then
+        mapfile -t snd_ssl_cflags < <(pkg --cflags openssl botan-3)
+        mapfile -t snd_ssl_libs < <(pkg --libs openssl botan-3)
+        mapfile -t snd_wl_cflags < <(pkg --cflags avahi-core xkbcommon wayland-client)
+        mapfile -t snd_wl_libs < <(pkg --libs avahi-core xkbcommon wayland-client)
         build extdisplay-sender-bin -I"$src/progs" "${enc_cflags[@]}" "${json_cflags[@]}" "${snd_ssl_cflags[@]}" "${snd_wl_cflags[@]}" \
-            "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-protocol.c" \
-            "${enc_libs[@]}" "${json_libs[@]}" "${snd_ssl_libs[@]}" "${snd_wl_libs[@]}"
+            "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-protocol.c" \
+            "$src/progs/extdisplay-pair.c" "${enc_libs[@]}" "${json_libs[@]}" "${snd_ssl_libs[@]}" "${snd_wl_libs[@]}"
         build extdisplay-sender -pthread -I"$src/progs" "${json_cflags[@]}" "${snd_ssl_cflags[@]}" \
             "$src/tools/test-extdisplay-sender.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-protocol.c" \
-            "${json_libs[@]}" "${snd_ssl_libs[@]}"
-        run extdisplay-sender timeout 60 "$out/extdisplay-sender" "$out/extdisplay-sender-bin"
+            "$src/progs/extdisplay-pair.c" "${json_libs[@]}" "${snd_ssl_libs[@]}"
+        run extdisplay-sender timeout 90 "$out/extdisplay-sender" "$out/extdisplay-sender-bin"
     else
-        skip extdisplay-sender 'openssl, xkbcommon and wayland-client are not all installed'
+        skip extdisplay-sender 'openssl, botan-3, avahi-core, xkbcommon and wayland-client are not all installed'
     fi
 else
     skip extdisplay-encode 'FFmpeg (libavcodec, libavutil, libswscale) and json-c are not all installed'

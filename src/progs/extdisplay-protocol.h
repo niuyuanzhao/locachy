@@ -23,6 +23,16 @@
 #define EXTDISPLAY_PIXELS_MAX (16u * 1024u * 1024u)
 #define EXTDISPLAY_FPS_MAX 60
 #define EXTDISPLAY_SENDER_VERSION 1
+#define EXTDISPLAY_REQUEST_JSON "{\"type\":\"request\"}" /* lobby requests must use these exact bytes */
+/* Receiver-paced frames (like RFB's pull pacing, RFC 6143 7.5.3): the receiver's
+ * hello carries "frameAck":true, and it sends exactly one frameShown per video
+ * message, in order, once that picture was presented (page flip or plane commit
+ * done) or dropped (failed to decode, replaced by a newer one, screen off). A
+ * sender that saw frameAck keeps at most EXTDISPLAY_FRAME_WINDOW video messages
+ * unacknowledged: the pipeline depth (one on the wire or decoding, one queued),
+ * not a tuning value. Control messages are never paced. */
+#define EXTDISPLAY_FRAME_WINDOW 2u
+#define EXTDISPLAY_FRAME_SHOWN_JSON "{\"type\":\"frameShown\"}"
 
 /* Input enums on the wire (numbers): base.h's values, fixed here. */
 enum { EXTDISPLAY_PHASE_NONE, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_PHASE_END, EXTDISPLAY_PHASE_CANCEL };
@@ -87,7 +97,8 @@ enum extdisplay_tablet_tool {
 enum extdisplay_codec { EXTDISPLAY_CODEC_NONE, EXTDISPLAY_CODEC_H264, EXTDISPLAY_CODEC_HEVC };
 enum extdisplay_message { EXTDISPLAY_MSG_UNKNOWN, EXTDISPLAY_MSG_WELCOME, EXTDISPLAY_MSG_CONFIG,
                    EXTDISPLAY_MSG_PING, EXTDISPLAY_MSG_PONG, EXTDISPLAY_MSG_CLOSING, EXTDISPLAY_MSG_VIDEO,
-                   EXTDISPLAY_MSG_CAPS_LOCK_STATE, EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE, EXTDISPLAY_MSG_SCREEN_STATE };
+                   EXTDISPLAY_MSG_CAPS_LOCK_STATE, EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE, EXTDISPLAY_MSG_SCREEN_STATE,
+                   EXTDISPLAY_MSG_RELEASE, EXTDISPLAY_MSG_FRAME_SHOWN };
 struct extdisplay_control {
     enum extdisplay_message type;
     enum extdisplay_codec codec;
@@ -100,7 +111,8 @@ struct extdisplay_control {
 };
 
 /* A callback consumes its borrowed buffer synchronously. Returning -1 poisons
- * the parser: a malformed connection is never resumed. */
+ * the parser; returning 1 stops at that frame (feed returns 1 and discards the
+ * remainder of that buffer). */
 typedef int (*extdisplay_frame_fn)(void *, const unsigned char *, size_t);
 struct extdisplay_parser {
     unsigned char header[4], *payload;
@@ -140,9 +152,17 @@ int extdisplay_hello_input_caps(const char *data, size_t size, uint32_t *caps);
  * VA-API decodes none), "sw" (every software codec). */
 uint32_t extdisplay_select_video_caps(uint32_t worker_caps, const char *decode_mode);
 
-/* The receiver's messages: their length, or -1 (invalid or does not fit). */
+/* The receiver's messages: their length, or -1 (invalid or does not fit).
+ * hello always announces frameAck (EXTDISPLAY_FRAME_WINDOW above). */
 int extdisplay_hello_full(char *out, size_t size, uint32_t width, uint32_t height, double scale,
                     uint32_t video_caps, const char *host, const char *model, uint32_t input_caps);
+/* A label as hello carries it: printable ASCII without quotes or backslashes,
+ * runs of spaces collapsed, trimmed. Returns its length (0: nothing left). */
+#define EXTDISPLAY_HOST_NAME_MAX 64
+size_t extdisplay_label(const char *text, char *out, size_t size);
+/* This machine's name as a label: gethostname, else /etc/hostname. The one
+ * source for hello "host", the LAN TXT name= and pairing records. */
+size_t extdisplay_host_name(char *out, size_t size);
 int extdisplay_key_json(char *out, size_t size, uint32_t device, uint32_t code,
                  uint32_t keysym, uint32_t mods, uint32_t locks, int state);
 int extdisplay_button_json(char *out, size_t size, uint32_t button, int pressed,

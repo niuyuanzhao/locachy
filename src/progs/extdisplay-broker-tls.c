@@ -1,327 +1,242 @@
 /* extdisplay-broker-tls.c: the parts of the extended-display broker that need no
- * namespace (extdisplay-broker-protocol.h): the pairing code, the cable TLS profile
- * on OpenSSL and the pump between the TLS session and the plaintext stream.
- * Shared by extdisplay-broker and its tests. */
+ * namespace (extdisplay-broker-protocol.h): the session code, TLS profile
+ * and nonblocking handshake on OpenSSL.
+ * Shared by the broker, sender and tests. */
 #include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
 #include <poll.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 
+#include "config.h"
 #include "extdisplay-broker-protocol.h"
 #include "file-io.h"
-
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
-#endif
 
 static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 int extdisplay_broker_code_encode(const unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES], char *text, size_t size)
 {
-    unsigned buffer = 0;
-    int bits = 0, symbols = 0;
-    size_t out = 0;
     if (!key || !text || size < EXTDISPLAY_BROKER_CODE_TEXT) return -1;
-    for (int i = 0; i <= EXTDISPLAY_BROKER_KEY_BYTES; i++) {
-        if (i < EXTDISPLAY_BROKER_KEY_BYTES) {
-            buffer = (buffer << 8) | key[i];
-            bits += 8;
-        } else if (bits > 0) {
-            /* 128 = 25 * 5 + 3: the last symbol's two low bits are zero. */
-            buffer <<= 5 - bits;
-            bits = 5;
-        }
-        while (bits >= 5) {
-            if (symbols && symbols % EXTDISPLAY_BROKER_CODE_GROUP == 0) text[out++] = '-';
-            text[out++] = alphabet[(buffer >> (bits - 5)) & 31];
-            symbols++;
-            bits -= 5;
-            buffer &= (1u << bits) - 1;
-        }
+    /* Read a five-bit window, zero-padding the last two bits. */
+    unsigned word;
+    for (unsigned i = 0; i < EXTDISPLAY_BROKER_CODE_SYMBOLS; i++) {
+        unsigned bit = 5 * i, byte = bit / 8;
+        word = (unsigned)key[byte] << 8;
+        if (byte + 1 < EXTDISPLAY_BROKER_KEY_BYTES) word |= key[byte + 1];
+        if (i && !(i % EXTDISPLAY_BROKER_CODE_GROUP)) *text++ = '-';
+        *text++ = alphabet[(word >> (11 - bit % 8)) & 31];
     }
-    text[out] = 0;
-    OPENSSL_cleanse(&buffer, sizeof buffer);
-    return symbols == EXTDISPLAY_BROKER_CODE_SYMBOLS ? 0 : -1;
+    *text = 0;
+    OPENSSL_cleanse(&word, sizeof word);
+    return 0;
 }
 
 int extdisplay_broker_tls_init(void) { return OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1 ? 0 : -1; }
 
-/* Returns the matching 128-bit PSK for identity (ephemeral or paired peer), or NULL. */
-static const unsigned char *lookup_psk(const struct extdisplay_broker_key *key, const char *identity)
+static int hmac_nonce(const unsigned char *key, const unsigned char *nonce, const char *label,
+                      unsigned char *out, size_t out_len)
 {
-    if (!key || !identity) return NULL;
-    if (key->set && strcmp(identity, EXTDISPLAY_BROKER_IDENTITY) == 0) return key->key;
-    int count = key->peer_count < 0 ? 0
-              : key->peer_count > EXTDISPLAY_BROKER_MAX_PEERS ? EXTDISPLAY_BROKER_MAX_PEERS : key->peer_count;
-    for (int i = 0; i < count; i++)
-        if (key->peers[i].identity[0] && strcmp(identity, key->peers[i].identity) == 0) return key->peers[i].key;
-    return NULL;
+    unsigned char message[sizeof EXTDISPLAY_BROKER_IDENTITY_LABEL - 1 + EXTDISPLAY_BROKER_NONCE_BYTES];
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    size_t len = strlen(label);
+    memcpy(message, label, len);
+    memcpy(message + len, nonce, EXTDISPLAY_BROKER_NONCE_BYTES);
+    int ok = EVP_Q_mac(NULL, "HMAC", NULL, "SHA256", NULL, key, EXTDISPLAY_BROKER_KEY_BYTES,
+                       message, len + EXTDISPLAY_BROKER_NONCE_BYTES, digest, sizeof digest, NULL) != NULL;
+    if (ok) memcpy(out, digest, out_len);
+    OPENSSL_cleanse(digest, sizeof digest);
+    return ok ? 0 : -1;
+}
+
+int extdisplay_broker_identity(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
+                               const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
+                               char out[EXTDISPLAY_BROKER_IDENTITY_LEN + 1])
+{
+    unsigned char mac[EXTDISPLAY_BROKER_NONCE_BYTES];
+    if (hmac_nonce(psk, nonce, EXTDISPLAY_BROKER_IDENTITY_LABEL, mac, sizeof mac) < 0) return -1;
+    out[0] = 'p';
+    base_hex_encode(nonce, EXTDISPLAY_BROKER_NONCE_BYTES, out + 1);
+    base_hex_encode(mac, sizeof mac, out + 1 + 2 * EXTDISPLAY_BROKER_NONCE_BYTES);
+    return 0;
+}
+
+int extdisplay_broker_tag(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
+                          const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
+                          unsigned char out[EXTDISPLAY_BROKER_TAG_BYTES])
+{
+    return hmac_nonce(psk, nonce, EXTDISPLAY_BROKER_TAG_LABEL, out, EXTDISPLAY_BROKER_TAG_BYTES);
+}
+
+int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, const char *identity)
+{
+    if (!key || !identity) return EXTDISPLAY_BROKER_NO_MATCH;
+    if (key->set && !strcmp(identity, EXTDISPLAY_BROKER_SESSION_IDENTITY)) return EXTDISPLAY_BROKER_SESSION;
+    if (*identity != 'p' || strlen(identity) != EXTDISPLAY_BROKER_IDENTITY_LEN ||
+        strspn(identity + 1, "0123456789abcdef") != EXTDISPLAY_BROKER_IDENTITY_LEN - 1 || key->peer_count < 0 ||
+        key->peer_count > EXTDISPLAY_BROKER_MAX_PEERS) return EXTDISPLAY_BROKER_NO_MATCH;
+    unsigned char decoded[2 * EXTDISPLAY_BROKER_NONCE_BYTES], mac[EXTDISPLAY_BROKER_NONCE_BYTES];
+    if (base_hex_decode(identity + 1, decoded, sizeof decoded) < 0) return EXTDISPLAY_BROKER_NO_MATCH;
+    /* Visit every peer and select the first match without branching on it. */
+    int peer = EXTDISPLAY_BROKER_NO_MATCH;
+    for (int i = key->peer_count; i-- > 0;) {
+        if (hmac_nonce(key->peers[i], decoded, EXTDISPLAY_BROKER_IDENTITY_LABEL, mac, sizeof mac) < 0)
+            return EXTDISPLAY_BROKER_NO_MATCH;
+        int mask = -(CRYPTO_memcmp(decoded + EXTDISPLAY_BROKER_NONCE_BYTES, mac, sizeof mac) == 0);
+        peer = (peer & ~mask) | (i & mask);
+    }
+    return peer;
+}
+
+/* OpenSSL's PSK callback takes a C string and can lose a NUL suffix. Read
+ * the actual length from the TLS 1.2 ClientKeyExchange handshake message. */
+static void handshake_message(int outgoing, int version, int type, const void *buf, size_t len, SSL *ssl, void *arg)
+{
+    struct extdisplay_broker_handshake *match = SSL_get_app_data(ssl);
+    const unsigned char *p = buf;
+    (void)version; (void)arg;
+    if (match && !outgoing && type == SSL3_RT_HANDSHAKE && len >= SSL3_HM_HEADER_LENGTH + 2 &&
+        p[0] == SSL3_MT_CLIENT_KEY_EXCHANGE) {
+        p += SSL3_HM_HEADER_LENGTH;
+        match->wire_len = ((size_t)p[0] << 8) | p[1];
+    }
 }
 
 static unsigned int psk_server(SSL *ssl, const char *identity, unsigned char *psk, unsigned int max)
 {
+    struct extdisplay_broker_handshake *match = SSL_get_app_data(ssl);
     const struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
-    const unsigned char *found = max >= EXTDISPLAY_BROKER_KEY_BYTES ? lookup_psk(key, identity) : NULL;
-    if (!found) return 0;
-    memcpy(psk, found, EXTDISPLAY_BROKER_KEY_BYTES);
+    if (!match || !identity || strlen(identity) != match->wire_len || max < EXTDISPLAY_BROKER_KEY_BYTES ||
+        (match->peer = extdisplay_broker_match_identity(key, identity)) == EXTDISPLAY_BROKER_NO_MATCH) return 0;
+    memcpy(psk, match->peer == EXTDISPLAY_BROKER_SESSION ? key->key : key->peers[match->peer], EXTDISPLAY_BROKER_KEY_BYTES);
     return EXTDISPLAY_BROKER_KEY_BYTES;
 }
 
 /* A ClientHello without ALPN never reaches the select callback below. */
 static int client_hello(SSL *ssl, int *alert, void *arg)
 {
-    const unsigned char *data;
-    size_t length;
     (void)arg;
-    if (!SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &data, &length)) {
+    if (!SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, NULL, NULL)) {
         *alert = SSL_AD_NO_APPLICATION_PROTOCOL;
         return SSL_CLIENT_HELLO_ERROR;
     }
     return SSL_CLIENT_HELLO_SUCCESS;
 }
 
+static const struct { unsigned char len, name[sizeof EXTDISPLAY_BROKER_ALPN]; } alpn = {
+    sizeof EXTDISPLAY_BROKER_ALPN - 1, EXTDISPLAY_BROKER_ALPN
+};
+
 static int alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
                        unsigned int inlen, void *arg)
 {
-    size_t want = strlen(EXTDISPLAY_BROKER_ALPN);
+    unsigned char *selected;
     (void)ssl; (void)arg;
-    for (unsigned int i = 0; i < inlen;) {
-        unsigned int n = in[i++];
-        if (n > inlen - i) break;
-        if (n == want && memcmp(in + i, EXTDISPLAY_BROKER_ALPN, n) == 0) {
-            *out = in + i;
-            *outlen = (unsigned char)n;
-            return SSL_TLSEXT_ERR_OK;
-        }
-        i += n;
-    }
-    return SSL_TLSEXT_ERR_ALERT_FATAL;
+    if (SSL_select_next_proto(&selected, outlen, (const unsigned char *)&alpn, sizeof alpn - 1, in, inlen) !=
+        OPENSSL_NPN_NEGOTIATED) return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = selected;
+    return SSL_TLSEXT_ERR_OK;
 }
 
-SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key)
+SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key, SSL_psk_client_cb_func callback)
 {
-    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!!key == !!callback) return NULL;
+    SSL_CTX *ctx = SSL_CTX_new(key ? TLS_server_method() : TLS_client_method());
     if (!ctx) return NULL;
-    SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION |
-                                 SSL_OP_NO_TLSv1_3 | SSL_OP_CIPHER_SERVER_PREFERENCE);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
-    /* 128-bit suites without forward secrecy are allowed at level 2. */
-    SSL_CTX_set_security_level(ctx, 2);
-    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) ||
-        !SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION) || !SSL_CTX_set_num_tickets(ctx, 0) ||
-        !SSL_CTX_set_ciphersuites(ctx, "") || !SSL_CTX_set_cipher_list(ctx, EXTDISPLAY_BROKER_CIPHER) ||
-        !SSL_CTX_set_app_data(ctx, key)) goto fail;
+    SSL_CTX_set_security_level(ctx, 2); /* 128-bit security with either group. */
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) || !SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION) ||
+        !SSL_CTX_set_num_tickets(ctx, 0) || !SSL_CTX_set1_groups_list(ctx, EXTDISPLAY_BROKER_GROUPS) ||
+        !SSL_CTX_set_ciphersuites(ctx, "") || !SSL_CTX_set_cipher_list(ctx, EXTDISPLAY_BROKER_CIPHER)) goto fail;
     STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(ctx);
     if (!ciphers || sk_SSL_CIPHER_num(ciphers) != 1 ||
         SSL_CIPHER_get_protocol_id(sk_SSL_CIPHER_value(ciphers, 0)) != EXTDISPLAY_BROKER_CIPHER_ID) goto fail;
-    SSL_CTX_set_psk_server_callback(ctx, psk_server);
-    SSL_CTX_set_client_hello_cb(ctx, client_hello, NULL);
-    SSL_CTX_set_alpn_select_cb(ctx, alpn_select, NULL);
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    if (key) {
+        if (!SSL_CTX_set_app_data(ctx, key)) goto fail;
+        SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
+        SSL_CTX_set_psk_server_callback(ctx, psk_server);
+        SSL_CTX_set_client_hello_cb(ctx, client_hello, NULL);
+        SSL_CTX_set_alpn_select_cb(ctx, alpn_select, NULL);
+    } else {
+        if (SSL_CTX_set_alpn_protos(ctx, (const unsigned char *)&alpn, sizeof alpn - 1)) goto fail;
+        SSL_CTX_set_psk_client_callback(ctx, callback);
+    }
     return ctx;
 fail:
     SSL_CTX_free(ctx);
     return NULL;
 }
 
-int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms)
+int extdisplay_broker_tls_check(SSL *ssl)
 {
-    if (!SSL_set_fd(ssl, fd)) return -1;
-    for (;;) {
-        ERR_clear_error();
-        int r = SSL_accept(ssl);
-        if (r == 1) {
-            const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
-            const unsigned char *alpn = NULL;
-            unsigned int length = 0;
-            const struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
-            SSL_get0_alpn_selected(ssl, &alpn, &length);
-            return SSL_version(ssl) == TLS1_2_VERSION && cipher &&
-                   SSL_CIPHER_get_protocol_id(cipher) == EXTDISPLAY_BROKER_CIPHER_ID && !SSL_session_reused(ssl) &&
-                   length == strlen(EXTDISPLAY_BROKER_ALPN) && alpn && !memcmp(alpn, EXTDISPLAY_BROKER_ALPN, length) &&
-                   lookup_psk(key, SSL_get_psk_identity(ssl)) ? 0 : -1;
-        }
+    const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
+    const unsigned char *selected = NULL;
+    unsigned int len = 0;
+    SSL_get0_alpn_selected(ssl, &selected, &len);
+    return SSL_is_init_finished(ssl) && SSL_version(ssl) == TLS1_2_VERSION && cipher &&
+           SSL_CIPHER_get_protocol_id(cipher) == EXTDISPLAY_BROKER_CIPHER_ID && !SSL_session_reused(ssl) &&
+           !SSL_get0_peer_certificate(ssl) && len == sizeof EXTDISPLAY_BROKER_ALPN - 1 &&
+           selected && !memcmp(selected, EXTDISPLAY_BROKER_ALPN, len) ? 0 : -1;
+}
+
+int extdisplay_broker_tls_begin(SSL *ssl, int fd, struct extdisplay_broker_handshake *match)
+{
+    *match = (struct extdisplay_broker_handshake){ .peer = EXTDISPLAY_BROKER_NO_MATCH };
+    if (!SSL_set_fd(ssl, fd) || !SSL_set_app_data(ssl, match)) return -1;
+    SSL_set_msg_callback(ssl, handshake_message);
+    return 0;
+}
+
+int extdisplay_broker_tls_step(SSL *ssl, struct extdisplay_broker_handshake *match, const char **reason)
+{
+    ERR_clear_error();
+    int r = SSL_accept(ssl);
+    if (r != 1) {
         int e = SSL_get_error(ssl, r);
-        short ev = e == SSL_ERROR_WANT_READ ? POLLIN : e == SSL_ERROR_WANT_WRITE ? POLLOUT : 0;
-        if (!ev) return -1;
-        for (;;) {
-            long long left = deadline_ms < 0 ? -1 : deadline_ms - base_monotonic_ms();
-            struct pollfd p = { fd, ev, 0 };
-            if (deadline_ms >= 0 && left <= 0) return -1;
-            int n = poll(&p, 1, left < 0 ? -1 : left > INT_MAX ? INT_MAX : (int)left);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0 || (p.revents & POLLNVAL)) return -1;
+        if (e == SSL_ERROR_WANT_READ) return POLLIN;
+        if (e == SSL_ERROR_WANT_WRITE) return POLLOUT;
+        /* Error reason codes, not the queue's extra data (which could contain
+         * the peer's PSK identity). */
+        *reason = ERR_reason_error_string(ERR_peek_last_error());
+        if (!*reason) *reason = "transport error during TLS handshake";
+    } else if (match->peer == EXTDISPLAY_BROKER_NO_MATCH || extdisplay_broker_tls_check(ssl) < 0) {
+        *reason = "TLS profile or authentication mismatch";
+    } else {
+        SSL_set_msg_callback(ssl, NULL);
+        (void)SSL_set_app_data(ssl, NULL);
+        return 0;
+    }
+    return -1;
+}
+
+int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms, int *authenticated)
+{
+    struct extdisplay_broker_handshake match;
+    void *saved = SSL_get_app_data(ssl);
+    if (extdisplay_broker_tls_begin(ssl, fd, &match) < 0) return -1;
+    const struct base_deadline deadline = { CLOCK_MONOTONIC, deadline_ms };
+    const char *reason;
+    int result = -1;
+    for (;;) {
+        int ev = extdisplay_broker_tls_step(ssl, &match, &reason), n;
+        if (ev <= 0) {
+            result = ev;
+            if (ev == 0 && authenticated) *authenticated = match.peer;
             break;
         }
+        struct pollfd p = { fd, (short)ev, 0 };
+        do {
+            int left = base_deadline_left_ms(deadline_ms < 0 ? NULL : &deadline);
+            n = deadline_ms >= 0 && left <= 0 ? 0 : poll(&p, 1, left);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0 || (p.revents & POLLNVAL)) break;
     }
-}
-
-static void __attribute__((format(printf, 3, 4))) detail_set(char *detail, size_t size, const char *fmt, ...)
-{
-    if (!detail || size == 0 || detail[0]) return;
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(detail, size, fmt, args);
-    va_end(args);
-    for (size_t i = 0; detail[i]; i++)
-        if ((unsigned char)detail[i] < 0x20 || (unsigned char)detail[i] > 0x7e) detail[i] = ' ';
-}
-
-/* OpenSSL normally waits for the direction being serviced. When a read
- * needs a write (or vice versa), retry that operation before its opposite. */
-enum tls_want { TLS_NORMAL, TLS_READ_NEEDS_WRITE, TLS_WRITE_NEEDS_READ };
-
-static enum tls_want tls_retry(SSL *ssl, int result, int writing, int *end, char *detail, size_t size)
-{
-    int saved = errno, error = SSL_get_error(ssl, result);
-    if (error == SSL_ERROR_WANT_READ) return writing ? TLS_WRITE_NEEDS_READ : TLS_NORMAL;
-    if (error == SSL_ERROR_WANT_WRITE) return writing ? TLS_NORMAL : TLS_READ_NEEDS_WRITE;
-    if (!writing && error == SSL_ERROR_ZERO_RETURN) { *end = 1; detail_set(detail, size, "peer-eof"); return TLS_NORMAL; }
-    *end = -1;
-    if (!detail || size == 0 || detail[0]) return TLS_NORMAL;
-    const char *op = writing ? "ssl-write" : "ssl-read";
-    if (error == SSL_ERROR_SYSCALL) {
-        if (!saved) detail_set(detail, size, "%s-eof", op);
-        else detail_set(detail, size, "%s-syscall: %s", op, strerror(saved));
-    } else {
-        unsigned long code = ERR_get_error();
-        if (code) { char buf[128]; ERR_error_string_n(code, buf, sizeof buf); detail_set(detail, size, "%s: %s", op, buf); }
-        else detail_set(detail, size, "%s: err=%d", op, error);
-    }
-    return TLS_NORMAL;
-}
-
-/* Down: TLS to plaintext; up: plaintext to TLS. Each direction holds at most
- * one buffer; a side that does not take its bytes stops the other side from
- * being read (TCP and the socket buffers push back). */
-int extdisplay_broker_pump(SSL *ssl, int tcp, int plain, int stop, char *detail, size_t detail_size)
-{
-    unsigned char *down = malloc(EXTDISPLAY_BROKER_PUMP_BUFFER), *up = malloc(EXTDISPLAY_BROKER_PUMP_BUFFER);
-    size_t down_len = 0, down_off = 0, up_len = 0, up_off = 0;
-    int tls_end = 0, plain_end = 0, status = 0;
-    enum tls_want want = TLS_NORMAL;
-    if (detail && detail_size > 0) detail[0] = 0;
-    int f0 = fcntl(tcp, F_GETFL), f1 = fcntl(plain, F_GETFL);
-    if (!down || !up || f0 < 0 || fcntl(tcp, F_SETFL, f0 | O_NONBLOCK) < 0 ||
-        f1 < 0 || fcntl(plain, F_SETFL, f1 | O_NONBLOCK) < 0) {
-        detail_set(detail, detail_size, "pump-init: %s", strerror(errno));
-        status = -1;
-        goto done;
-    }
-    for (;;) {
-        int read_skipped = want == TLS_WRITE_NEEDS_READ;
-        if (!tls_end && down_len == 0 && !read_skipped) {
-            size_t got = 0;
-            ERR_clear_error();
-            errno = 0;
-            int r = SSL_read_ex(ssl, down, EXTDISPLAY_BROKER_PUMP_BUFFER, &got);
-            want = TLS_NORMAL;
-            if (r == 1) down_len = got;
-            else {
-                want = tls_retry(ssl, r, 0, &tls_end, detail, detail_size);
-                if (tls_end < 0) goto failed;
-            }
-        }
-        while (down_off < down_len) {
-            ssize_t n = send(plain, down + down_off, down_len - down_off, MSG_NOSIGNAL);
-            if (n > 0) down_off += (size_t)n;
-            else if (n < 0 && errno == EINTR) continue;
-            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            else {
-                detail_set(detail, detail_size, "plain-write: %s", n < 0 ? strerror(errno) : "eof");
-                goto failed;
-            }
-        }
-        if (down_off == down_len) down_len = down_off = 0;
-
-        if (!plain_end && up_len == 0) {
-            ssize_t n = read(plain, up, EXTDISPLAY_BROKER_PUMP_BUFFER);
-            if (n > 0) {
-                up_len = (size_t)n;
-                up_off = 0;
-            } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                plain_end = 1;
-                if (n == 0) detail_set(detail, detail_size, "worker-eof");
-                else {
-                    detail_set(detail, detail_size, "plain-read: %s", strerror(errno));
-                    status = -1;
-                }
-            }
-        }
-        while (up_off < up_len && want != TLS_READ_NEEDS_WRITE) {
-            size_t wrote = 0;
-            ERR_clear_error();
-            errno = 0;
-            int r = SSL_write_ex(ssl, up + up_off, up_len - up_off, &wrote);
-            want = TLS_NORMAL;
-            if (r == 1) up_off += wrote;
-            else {
-                int error = 0;
-                want = tls_retry(ssl, r, 1, &error, detail, detail_size);
-                if (error < 0) goto failed;
-                break;
-            }
-        }
-        if (up_off == up_len) up_len = up_off = 0;
-
-        int tls_done = tls_end && down_len == 0;
-        if (tls_done || (plain_end && up_len == 0)) {
-            if (tls_done && status != 0) goto done;
-            detail_set(detail, detail_size, tls_done ? "peer-eof" : "worker-eof");
-            goto notify;
-        }
-        /* Decrypted plaintext bytes buffered inside OpenSSL never wake poll.
-         * SSL_has_pending also returns 1 for partial undecrypted records,
-         * which would spin without waiting for more TCP bytes. */
-        if (!tls_end && down_len == 0 && want == TLS_NORMAL &&
-            (SSL_pending(ssl) > 0 || read_skipped)) {
-            continue;
-        }
-
-        struct pollfd p[3] = { { tcp, 0, 0 }, { plain, 0, 0 }, { stop, POLLIN, 0 } };
-        if ((!tls_end && down_len == 0 && want != TLS_READ_NEEDS_WRITE) || want == TLS_WRITE_NEEDS_READ) p[0].events |= POLLIN;
-        if ((up_len > 0 && want != TLS_WRITE_NEEDS_READ) || want == TLS_READ_NEEDS_WRITE) p[0].events |= POLLOUT;
-        if (down_len > 0) p[1].events |= POLLOUT;
-        if (!plain_end && up_len == 0) p[1].events |= POLLIN;
-        /* A side with nothing wanted is left out, so a hang-up there cannot
-         * spin this loop; the next read or write reports it. One side always
-         * has something wanted while the pump runs. */
-        for (int i = 0; i < 2; i++)
-            if (!p[i].events) p[i].fd = -1;
-        if (poll(p, 3, -1) < 0 && errno != EINTR) {
-            detail_set(detail, detail_size, "poll-error: %s", strerror(errno));
-            goto failed;
-        }
-        if ((p[0].revents | p[1].revents | p[2].revents) & POLLNVAL) {
-            detail_set(detail, detail_size, "poll-error");
-            goto failed;
-        }
-        if (p[2].revents & (POLLIN | POLLHUP | POLLERR)) {
-            detail_set(detail, detail_size, "stopped");
-            goto notify;
-        }
-    }
-notify:
-    ERR_clear_error();
-    (void)SSL_shutdown(ssl); /* close_notify, best effort */
-    goto done;
-failed:
-    status = -1;
-done:
-    if (down) OPENSSL_cleanse(down, EXTDISPLAY_BROKER_PUMP_BUFFER);
-    if (up) OPENSSL_cleanse(up, EXTDISPLAY_BROKER_PUMP_BUFFER);
-    free(down);
-    free(up);
-    return status;
+    SSL_set_msg_callback(ssl, NULL);
+    (void)SSL_set_app_data(ssl, saved);
+    return result;
 }

@@ -5,7 +5,10 @@
  * privileges, a Landlock ruleset that grants no path, resource limits and a
  * seccomp filter against new sockets, processes and signals; it refuses to
  * run without them. Pictures go to extdisplay as sealed memfds, one in flight; a
- * newer picture replaces an unsent one, never queues behind it.
+ * newer picture replaces an unsent one, never queues behind it. Every video
+ * message is answered with one frameShown, in order, once extdisplay acknowledged
+ * its picture (FRAME_ACK after the page flip, or after dropping it) or the picture
+ * was dropped here (decode failure, replaced, new streamConfig).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -42,14 +45,20 @@ static struct {
     unsigned char tx[TX_MAX];
     size_t tx_start, tx_end;
     double last_rx, last_ping;
-    enum { WAIT_HELLO, WAIT_WELCOME, WAIT_CAPS, WAIT_CONFIG, STREAMING } phase;
+    enum { WAIT_HELLO, WAIT_WELCOME, WAIT_CAPS, WAIT_CONFIG, STREAMING, RELEASE_PENDING, WAIT_DROP } phase;
     int frame_pending, dmabuf_off;
     int pending_caps, pending_screen; /* latest unsent Caps Lock and sender screen state: -1/0/1 */
     int decode_errors;
     struct dmabuf_slots {
         unsigned char busy[EXTDISPLAY_DMABUF_SLOTS], exported[EXTDISPLAY_DMABUF_SLOTS];
         int ready, sent;
+        uint64_t seq; /* the video message whose picture is in the ready slot, or 0 */
     } slots;
+    /* Receiver pacing (EXTDISPLAY_FRAME_WINDOW): video messages received, frameShown
+     * sent, and the message whose picture the decoder holds (decoded) or the
+     * frontend has not acknowledged yet (flight, while frame_pending); 0: none.
+     * A message no picture holds was presented or dropped. */
+    struct { uint64_t received, shown, decoded, flight; } seq;
     uint32_t width, height;
     unsigned hw_caps;
     uint32_t offer_caps, input_caps;
@@ -163,20 +172,41 @@ static int send_cancel(void)
     return 0;
 }
 
+/* One frameShown per video message, in order: every message older than the
+ * oldest one a picture still stands for is done (presented or dropped). Never
+ * skipped, never sent before that. */
+static int frames_shown(void)
+{
+    const uint64_t held[] = { session.seq.decoded, session.slots.seq, session.frame_pending ? session.seq.flight : 0 };
+    uint64_t done = session.seq.received;
+    for (size_t i = 0; i < sizeof held / sizeof held[0]; i++)
+        if (held[i] && held[i] <= done) done = held[i] - 1;
+    for (; session.seq.shown < done; session.seq.shown++)
+        if (enqueue(EXTDISPLAY_FRAME_SHOWN_JSON, sizeof EXTDISPLAY_FRAME_SHOWN_JSON - 1) < 0) return -1;
+    return 0;
+}
+
 static int prepare_dmabuf_slot(void)
 {
     if (session.dmabuf_off || !session.decoder) return 0;
     int slot = session.slots.ready;
     /* Defensive guard: never write into a slot owned by the frontend. */
-    if (slot >= 0 && session.slots.busy[slot]) slot = session.slots.ready = -1;
+    if (slot >= 0 && session.slots.busy[slot]) {
+        slot = session.slots.ready = -1;
+        session.slots.seq = 0;
+    }
     for (int s = 0; slot < 0 && s < (int)EXTDISPLAY_DMABUF_SLOTS; s++)
         if (!session.slots.busy[s]) slot = s;
     if (slot < 0) return -1; /* all slots currently owned by frontend; wait for ACK */
     if (extdisplay_decoder_prepare_dmabuf(session.decoder, (uint32_t)slot) <= 0) {
         session.slots.ready = -1;
+        session.slots.seq = 0;
         return 0;
     }
+    /* The decoder's picture moved into the slot, replacing any older one there. */
     session.slots.ready = slot;
+    session.slots.seq = session.seq.decoded;
+    session.seq.decoded = 0;
     return 1;
 }
 
@@ -188,6 +218,7 @@ static int send_latest(void)
     int fds[EXTDISPLAY_DMABUF_MAX_PLANES];
     unsigned nfds = 0;
     int slot = -1;
+    uint64_t picture = 0; /* the video message it stands for (0: one already done) */
     if (!session.dmabuf_off) {
         if (session.slots.ready < 0 &&
             (!extdisplay_decoder_size(session.decoder, NULL, NULL) || prepare_dmabuf_slot() < 0)) return 0;
@@ -195,7 +226,11 @@ static int send_latest(void)
         if (slot >= 0) {
             struct extdisplay_dmabuf info = { .slot = (uint32_t)slot,
                 .generation = extdisplay_decoder_dmabuf_gen(session.decoder) };
-            if (!info.generation) { session.slots.ready = -1; return 0; }
+            if (!info.generation) {
+                session.slots.ready = -1;
+                session.slots.seq = 0;
+                return 0;
+            }
             if (!session.slots.exported[slot]) {
                 for (unsigned i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++) fds[i] = -1;
                 if (extdisplay_decoder_export_slot(session.decoder, (uint32_t)slot, fds, &info) <= 0 ||
@@ -211,6 +246,7 @@ static int send_latest(void)
                 m = (struct extdisplay_ipc){ .op = EXTDISPLAY_IPC_DMABUF, .width = session.width,
                                              .height = session.height, .length = sizeof info };
                 memcpy(m.text, &info, sizeof info);
+                picture = session.slots.seq;
                 goto send;
             }
         }
@@ -226,6 +262,8 @@ static int send_latest(void)
     if (dest == MAP_FAILED) { close(fd); return -1; }
     (void)madvise(dest, size, MADV_HUGEPAGE);
     int rendered = extdisplay_decoder_render(session.decoder, dest);
+    picture = session.seq.decoded; /* the decoder no longer holds it: shown or dropped */
+    session.seq.decoded = 0;
     munmap(dest, size);
     if (rendered < 0 || fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) < 0) {
         close(fd);
@@ -237,11 +275,13 @@ static int send_latest(void)
 send:
     if (ipc_out(&m, fds, nfds) < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
     session.frame_pending = 1;
+    session.seq.flight = picture; /* done when the frontend acknowledges it */
     if (slot >= 0) {
         if (nfds) session.slots.exported[slot] = 1;
         session.slots.busy[slot] = 1;
         session.slots.sent = slot;
         session.slots.ready = -1;
+        session.slots.seq = 0;
     }
     return 0;
 }
@@ -250,8 +290,9 @@ static int receive(void *unused, const unsigned char *data, size_t n)
 {
     (void)unused;
     struct extdisplay_control c;
+    /* A held host's request can cross activation. The broker already chose it. */
+    if (n == sizeof EXTDISPLAY_REQUEST_JSON - 1 && memcmp(data, EXTDISPLAY_REQUEST_JSON, n) == 0) return 0;
     if (session.phase == WAIT_HELLO || extdisplay_control_parse(data, n, &c) < 0) goto parse_err;
-    session.last_rx = base_monotonic();
     switch (c.type) {
     case EXTDISPLAY_MSG_WELCOME:
         if (session.phase != WAIT_WELCOME) goto parse_err;
@@ -261,20 +302,25 @@ static int receive(void *unused, const unsigned char *data, size_t n)
     case EXTDISPLAY_MSG_CAPS_LOCK_STATE:
         if (session.phase < WAIT_CAPS || !(session.input_caps & EXTDISPLAY_INPUT_CAPS_LOCK)) goto parse_err;
         if (session.phase == WAIT_CAPS) session.phase = WAIT_CONFIG;
-        session.pending_caps = c.caps_lock ? 1 : 0;
+        session.pending_caps = c.caps_lock;
         return session.phase == STREAMING ? flush_pending(0) : 0;
     case EXTDISPLAY_MSG_SCREEN_STATE: /* negotiated, after streamConfig */
         if (session.phase != STREAMING || !(session.input_caps & EXTDISPLAY_INPUT_SCREEN_STATE)) goto parse_err;
-        session.pending_screen = c.screen_on ? 1 : 0;
+        session.pending_screen = c.screen_on;
         return flush_pending(0);
-    case EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE:
+    case EXTDISPLAY_MSG_RELEASE:
+        session.phase = RELEASE_PENDING; /* also valid during startup after hello */
+        return 1; /* this is the final frame; the frontend, not the worker, drops the slot */
+    case EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE: case EXTDISPLAY_MSG_FRAME_SHOWN:
         goto parse_err; /* receiver-to-sender only */
     case EXTDISPLAY_MSG_CONFIG:
         if (session.phase < WAIT_CONFIG) goto config_err;
         session.phase = WAIT_CONFIG;
+        /* Every picture of the old stream is dropped (frames_shown below acknowledges them). */
         session.frame_pending = 0;
         session.decode_errors = 0;
         session.slots = (struct dmabuf_slots){ .ready = -1, .sent = -1 };
+        session.seq.decoded = 0;
         extdisplay_decoder_close(session.decoder);
         if (!(session.decoder = extdisplay_decoder_open(c.codec, c.width, c.height))) goto config_err;
         if (session.dmabuf_off) extdisplay_decoder_disable_dmabuf(session.decoder);
@@ -284,29 +330,32 @@ static int receive(void *unused, const unsigned char *data, size_t n)
         if (flush_pending(1) < 0) return -1;
         session.phase = STREAMING;
         if (status(EXTDISPLAY_IPC_ACTIVE, NULL) < 0) goto frontend_err;
-        return 0;
+        return frames_shown();
     case EXTDISPLAY_MSG_VIDEO: {
         if (session.phase != STREAMING) goto parse_err; /* video before streamConfig */
+        session.seq.received++;
         int r = extdisplay_decoder_step(session.decoder, data + c.video_offset, n - c.video_offset);
         if (r < 0) {
-            if (++session.decode_errors <= DECODE_ERRORS_MAX) {
-                static const char kf[] = "{\"type\":\"kf\"}";
-                return enqueue(kf, sizeof kf - 1) < 0 ? -1 : flush();
+            /* Dropped: it failed to decode. */
+            static const char kf[] = "{\"type\":\"kf\"}";
+            if (++session.decode_errors > DECODE_ERRORS_MAX) {
+                fail_reason = "video-decode-err";
+                return -1;
             }
-            fail_reason = "video-decode-err";
-            return -1;
-        }
-        if (r > 0) {
+            if (enqueue(kf, sizeof kf - 1) < 0) return -1;
+        } else if (r > 0) {
+            /* Its picture replaces an older one the decoder still held (dropped). */
             session.decode_errors = 0;
-            if (!session.dmabuf_off && prepare_dmabuf_slot() < 0) return 0;
-            if (!session.frame_pending && send_latest() < 0) goto frontend_err;
+            session.seq.decoded = session.seq.received;
+            if ((session.dmabuf_off || prepare_dmabuf_slot() >= 0) && !session.frame_pending && send_latest() < 0)
+                goto frontend_err;
         }
-        return 0;
+        return frames_shown(); /* without a picture (r == 0) it is done too */
     }
     case EXTDISPLAY_MSG_PING: {
         char pong[64];
         int pn = snprintf(pong, sizeof pong, "{\"type\":\"pong\",\"t\":%lld}", (long long)c.timestamp);
-        return enqueue(pong, (size_t)pn) < 0 ? -1 : flush();
+        return enqueue(pong, (size_t)pn);
     }
     case EXTDISPLAY_MSG_CLOSING:
         fail_reason = "peer-closing";
@@ -376,21 +425,29 @@ int main(void)
         goto unavailable;
     if (status(EXTDISPLAY_IPC_READY, NULL) < 0) return 1;
     session.last_rx = session.last_ping = base_monotonic();
+    int exit_code = 0, transport_ended = 0;
     for (;;) {
-        int ipc_want_out = session.phase == STREAMING &&
-                           (session.pending_caps >= 0 || session.pending_screen >= 0 ||
-                            (!session.frame_pending &&
-                             (session.slots.ready >= 0 ||
-                              (session.dmabuf_off && extdisplay_decoder_size(session.decoder, NULL, NULL)))));
+        int releasing = session.phase >= RELEASE_PENDING;
+        int ipc_want_out = session.phase == RELEASE_PENDING ||
+                           (session.phase == STREAMING &&
+                            (session.pending_caps >= 0 || session.pending_screen >= 0 ||
+                             (!session.frame_pending && (session.slots.ready >= 0 ||
+                              (session.dmabuf_off && extdisplay_decoder_size(session.decoder, NULL, NULL))))));
         struct pollfd p[2] = {
             { EXTDISPLAY_IPC_FD, (short)(POLLIN | (ipc_want_out ? POLLOUT : 0)), 0 },
-            { EXTDISPLAY_TRANSPORT_FD, POLLIN | (session.tx_end > session.tx_start ? POLLOUT : 0), 0 },
+            { releasing ? -1 : EXTDISPLAY_TRANSPORT_FD,
+              POLLIN | (session.tx_end > session.tx_start ? POLLOUT : 0), 0 },
         };
-        int r = poll(p, 2, 100);
+        int r = poll(p, 2, releasing ? -1 : transport_ended ? 0 : 100);
         if (r < 0 && errno == EINTR) continue;
-        if (r < 0 || (p[1].revents & (POLLERR | POLLNVAL))) { fail_reason = "transport-poll-err"; break; }
-        if (p[0].revents & (POLLHUP | POLLERR | POLLNVAL)) { fail_reason = "ipc-poll-err"; break; }
-        if (p[0].revents & POLLIN) {
+        if (r < 0 || (p[1].revents & POLLNVAL)) { fail_reason = "transport-poll-err"; break; }
+        if (p[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            if (session.phase == WAIT_DROP && (p[0].revents & POLLHUP)) goto done;
+            fail_reason = "ipc-poll-err";
+            break;
+        }
+        transport_ended |= !!(p[1].revents & (POLLHUP | POLLERR));
+        if ((releasing || !transport_ended) && (p[0].revents & POLLIN)) {
             for (int count = 0; count < 128; count++) {
                 struct extdisplay_ipc m;
                 /* recv, not recvmsg: a descriptor from the frontend is never taken. */
@@ -399,15 +456,23 @@ int main(void)
                 if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
                 if (n != (ssize_t)sizeof m || m.magic != EXTDISPLAY_IPC_MAGIC || m.reserved ||
                     m.length > EXTDISPLAY_IPC_TEXT || m.bytes) { fail_reason = "frontend-err"; goto ended; }
+                if (releasing) {
+                    /* The peer no longer accepts input. Do not acknowledge an unwritten cancel. */
+                    if (m.op == EXTDISPLAY_IPC_STOP) goto done;
+                    continue;
+                }
                 switch (m.op) {
                 case EXTDISPLAY_IPC_STOP:
                     send_cancel();
                     fail_reason = "frontend-stop";
                     goto ended;
                 case EXTDISPLAY_IPC_CANCEL:
-                    /* Answered only once the cancel is in the stream; else the stream
-                     * ends here, which the peer treats as a release as well. */
-                    if (send_cancel() != 0) goto ended;
+                    /* Answer only once written. A concurrent peer close can carry release. */
+                    if (send_cancel() < 0) {
+                        if (errno != EPIPE && errno != ECONNRESET) goto ended;
+                        transport_ended = 1;
+                        goto read_transport;
+                    }
                     if (status(EXTDISPLAY_IPC_CANCELLED, NULL) != 0) { fail_reason = "frontend-err"; goto ended; }
                     break;
                 case EXTDISPLAY_IPC_FRAME_ACK:
@@ -425,7 +490,9 @@ int main(void)
                 case EXTDISPLAY_IPC_REFRESH: {
                     if (session.phase != STREAMING || session.dmabuf_off) break;
                     int target = session.slots.ready >= 0 ? session.slots.ready : session.slots.sent;
-                    session.slots = (struct dmabuf_slots){ .ready = -1, .sent = -1 };
+                    /* The frontend gave up the picture it had (dropped); the ready one keeps its
+                     * message, and a resent old one stands for none. */
+                    session.slots = (struct dmabuf_slots){ .ready = -1, .sent = -1, .seq = session.slots.seq };
                     session.frame_pending = 0;
                     if (m.width >= 1 && m.width <= EXTDISPLAY_DMABUF_SLOTS && (int)(m.width - 1) != target)
                         session.slots.busy[m.width - 1] = 1;
@@ -467,29 +534,37 @@ int main(void)
                 }
             }
         }
-        if ((p[0].revents & POLLOUT) && session.phase == STREAMING) {
+        if (!transport_ended && (p[0].revents & POLLOUT) && session.phase == STREAMING) {
             if (flush_pending(0) < 0) break;
             if (!session.frame_pending && (session.slots.ready >= 0 || session.dmabuf_off) && send_latest() < 0) {
                 fail_reason = "frontend-err";
                 break;
             }
         }
-        /* Flush outbound input/control to the broker before spending time decoding inbound video. */
-        if (session.tx_end > session.tx_start && flush() < 0) break;
-        if (p[1].revents & (POLLIN | POLLHUP)) {
+        if (releasing) goto notify_release;
+        /* The frontend's acknowledgements (presented or dropped) become frameShown. */
+        if (frames_shown() < 0) break;
+read_transport:
+        /* Prefer low-latency output, but read buffered frames even if the peer closed. */
+        if (!transport_ended && flush() < 0) {
+            if (errno != EPIPE && errno != ECONNRESET) break;
+            transport_ended = 1;
+        }
+        if (transport_ended || (p[1].revents & POLLIN)) {
             for (int reads = 0; reads < 8; reads++) {
                 unsigned char data[65536];
                 ssize_t n = recv(EXTDISPLAY_TRANSPORT_FD, data, sizeof data, MSG_DONTWAIT);
                 if (n < 0 && errno == EINTR) continue;
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !transport_ended) break;
                 if (n <= 0) { fail_reason = n ? "transport-read-err" : "transport-eof"; goto ended; }
                 session.last_rx = base_monotonic();
                 fail_reason = "parse-err";
-                if (extdisplay_parser_feed(&session.parser, data, (size_t)n, receive, NULL) < 0) goto ended;
-                fail_reason = "unknown";
-                if (flush() < 0) goto ended;
+                int parsed = extdisplay_parser_feed(&session.parser, data, (size_t)n, receive, NULL);
+                if (parsed < 0) goto ended;
+                if (parsed > 0) goto notify_release;
             }
         }
+        if (transport_ended) continue;
         double t = base_monotonic();
         if (t - session.last_rx > TIMEOUT_S) { fail_reason = "peer-timeout"; break; }
         if (session.phase != WAIT_HELLO && t - session.last_ping >= PING_S) {
@@ -498,13 +573,24 @@ int main(void)
             if (enqueue(ping, (size_t)n) < 0) break;
             session.last_ping = t;
         }
-        if (flush() < 0) break;
+        continue;
+notify_release:
+        /* A full IPC socket leaves the terminal event pending for POLLOUT. */
+        if (session.phase == RELEASE_PENDING) {
+            if (status(EXTDISPLAY_IPC_RELEASE, NULL) == 0) session.phase = WAIT_DROP;
+            else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                fail_reason = "frontend-err";
+                break;
+            }
+        }
     }
 ended:
+    exit_code = 1;
     status(EXTDISPLAY_IPC_FAILED, fail_reason);
+done:
     extdisplay_decoder_close(session.decoder);
     extdisplay_parser_clear(&session.parser);
-    return 1;
+    return exit_code;
 unavailable:
     if (render_fd >= 0) close(render_fd);
     status(EXTDISPLAY_IPC_UNAVAILABLE, NULL);

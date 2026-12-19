@@ -137,7 +137,7 @@ scp locachy-gpu:/srv/storage/experiments/work/probe-001/out/probe.txt .
 | `link/compute-client` | `service_compute` 启动脚本（容器必需）。用 `nsenter --net` 进入 `locachy-net`，再运行 `locachy-compute serve --port "$(locachy-compute port)"`。 |
 | `link/locachy-pair` | 一次配对、永久信任：添加、列出、查看、撤销已配对设备，并导出令牌。 |
 | `link/locachy_peers.py` | 共享的对端存储（`/etc/locachy/peers`），由 `locachy-pair`、`locachy-compute` 和 `extdisplay-broker` 共用。 |
-| `link/network-client` | `locachy-net` 的入站过滤规则，包括雷电（Thunderbolt）允许名单（`tb_ifaces`、`tb_tcp_ports`、`tb_udp_ports`）以及局域网 SSH 与密钥接收集合（`ssh_lan_v4`、`ssh_lan_v6`、`ssh_enroll_v4`、`ssh_enroll_v6`）。 |
+| `link/network-client` | `locachy-net` 的入站过滤规则，包括雷电（Thunderbolt）允许名单（`tb_ifaces`、`tb_tcp_ports`、`tb_udp_ports`）、局域网 SSH 与密钥接收集合（`ssh_lan_v4`、`ssh_lan_v6`、`ssh_enroll_v4`、`ssh_enroll_v6`），以及会过期的局域网扩展显示放行条目（`extdisplay_lan_tcp` 用于连接，`extdisplay_lan_udp` 用于发现）。 |
 | `progs/extdisplay-broker*.c`、`progs/extdisplay-advertise.c` | 扩展显示代理：持久对端 PSK、仅已配对模式、共享链路模式。 |
 
 ## 原生容器
@@ -443,6 +443,7 @@ locachy-pair revoke "工作用 Mac"
 
 - 存储位于 `/etc/locachy/peers/`（目录权限 `0700`，文件权限 `0600`）。`host.json` 保存稳定的 `host_id`；`host-cert.pem` 与 `host-key.pem` 保存节点的 ECDSA P-256 身份（自签名，有效期 20 年）。每个 `peers/对端ID.json` 保存一台已配对设备的信息：它的权限范围、扩展显示用的 PSK（16 字节），以及在 `compute` 范围下它出示的证书。
 - `add` 只打印一次 `locachy-pair-v1:` 令牌。对于 `compute` 范围，令牌中包含客户端证书和私钥，因此只需把它复制到客户端一次。节点本身不保存这把私钥。
+- `add --psk-stdin` 从标准输入读取扩展显示 PSK（一行，32 个十六进制字符），代替 `--psk-hex`，这样密钥不会出现在任何命令行中。标准输入中有其他内容时会拒绝并说明原因。主机输入配对码后经你同意，或你在线缆上选择记住它时，扩展显示接收端就用这种方式保存该主机（`--scope extdisplay --no-client-cert`），并立即生效。
 - 已配对设备一直有效，直到 `revoke` 删除它的文件。不会自动重新配对。撤销在下一次连接时生效：计算服务器在存储变化时重建信任列表，扩展显示代理则在每次尝试时重新读取存储。
 - 权限范围彼此独立。只有 `extdisplay` 范围的设备会被计算接口拒绝；只有 `compute` 范围的设备无法打开扩展显示会话。
 

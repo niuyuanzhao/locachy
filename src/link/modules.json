@@ -129,7 +129,8 @@
     "packages": [
       "ffmpeg",
       "json-c",
-      "avahi"
+      "avahi",
+      "botan"
     ],
     "rc": {
       "program_extdisplay": "/usr/local/bin/extdisplay"

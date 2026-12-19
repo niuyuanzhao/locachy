@@ -21,6 +21,7 @@ static char fake_vm_run_dir[256] = "/tmp/nonexistent-vm-run";
 #define VM_DISKS_DIR fake_vm_disks_dir
 #define VM_APPS_RUN_DIR fake_vm_run_dir
 #define SETTINGS_COMMAND_OUTPUT
+#define SETTINGS_RUN_COMMAND_STATUS
 #define SETTINGS_SSH_ADMIN
 #define SETTINGS_COMPUTE_RUN
 int settings_access(const char *path, int mode);
@@ -163,7 +164,8 @@ static int ssh_admin_fail_next;
 static char ssh_last_user[64], ssh_last_added[256], ssh_last_removed[16];
 static char fake_ssh_keys_list[2048];
 static char fake_ssh_host_fp[128];
-static const char *fake_pair_output = "";
+static const char *fake_pair_output = "", *fake_extdisplay_hosts = "";
+static int fake_extdisplay_list_status, extdisplay_list_calls;
 static const char *fake_winmaint_status = "";
 static const char *fake_graphics_status = "";
 static const char *fake_nvidia_status = "";
@@ -347,10 +349,6 @@ int screen_list_cards(struct screen_card_info *out, int max)
 static void command_output(char *const argv[], char *buf, size_t size)
 {
     buf[0] = '\0';
-    if (argv[0] && strcmp(argv[0], LOCACHY_PAIR) == 0 && argv[1] && strcmp(argv[1], "list") == 0 &&
-        argv[2] && strcmp(argv[2], "--machine") == 0 && argv[3] == NULL) {
-        snprintf(buf, size, "%s", fake_pair_output);
-    }
     if (argv[0] && strcmp(argv[0], LOCACHY_WINMAINT) == 0 && argv[1] && strcmp(argv[1], "status") == 0 &&
         argv[2] && strcmp(argv[2], "--json") == 0 && argv[3] == NULL) {
         snprintf(buf, size, "%s", fake_winmaint_status);
@@ -380,6 +378,20 @@ static void command_output(char *const argv[], char *buf, size_t size)
         if (strcmp(argv[2], "windows") == 0) snprintf(buf, size, "%s", fake_winiso_win_path);
         else if (strcmp(argv[2], "virtio-win") == 0) snprintf(buf, size, "%s", fake_winiso_virtio_path);
     }
+}
+
+static int run_command_status(char *const argv[], char *out, size_t size, int timeout_ms)
+{
+    if (strcmp(argv[0], LOCACHY_PAIR)) { if (size) out[0] = '\0'; return -1; }
+    assert(!strcmp(argv[1], "list") && !strcmp(argv[2], "--machine") && timeout_ms > 0);
+    if (!argv[3]) {
+        snprintf(out, size, "%s", fake_pair_output);
+        return 0;
+    }
+    assert(!strcmp(argv[3], "--scope") && !strcmp(argv[4], "extdisplay") && !argv[5]);
+    extdisplay_list_calls++;
+    snprintf(out, size, "%s", fake_extdisplay_hosts);
+    return fake_extdisplay_list_status;
 }
 
 int rc_set(const char *name, const char *value)
@@ -545,6 +557,9 @@ int main(void)
     assert(setting_category(SR_EXTD_CARD) == CAT_INPUT);
     assert(setting_category(SR_EXTD_TB_SHARED) == CAT_INPUT);
     assert(setting_category(SR_EXTD_PAIRED_ONLY) == CAT_INPUT);
+    assert(setting_category(SR_EXTD_LAN) == CAT_INPUT);
+    assert(setting_category(SR_EXTD_CHOOSE_SECONDS) == CAT_INPUT);
+    assert(setting_category(SR_EXTD_DEFAULT_HOST) == CAT_INPUT);
     assert(setting_category(SR_PAIRED_DEVICES) == CAT_DEVICES);
     assert(setting_category(SR_COMPUTE) == CAT_COMPUTE);
     assert(setting_category(SR_WINMAINT) == CAT_COMPUTE);
@@ -615,6 +630,127 @@ int main(void)
     fixture_commit(-1);
     assert(extd_paired_only == 0 && !strcmp(test_rc("extdisplay_paired_only"), "0"));
     puts("PASS extdisplay_tb_shared triggers tb-sync and extdisplay_paired_only toggles cleanly");
+
+    /* 3b. Lobby rows: one place in Display & Monitor, bounded countdown, peer ID as host. */
+    fixture_category(CAT_INPUT);
+    int paired_only_k = entry_of(SR_EXTD_PAIRED_ONLY);
+    assert(paired_only_k >= 0 && entry_of(SR_EXTD_LAN) == paired_only_k + 1 &&
+           entry_of(SR_EXTD_CHOOSE_SECONDS) == paired_only_k + 2 && entry_of(SR_EXTD_DEFAULT_HOST) == paired_only_k + 3);
+    const char *lan_key = rc_bindings[RB_EXTD_LAN].key;
+    /* The runner compiles this source by absolute path. Read the shipped rc.conf,
+     * not the settings default in memory or the fixture's runtime rc store. */
+    char rc_template[1024], lan_default[16] = "";
+    const char *file_name = strrchr(__FILE__, '/');
+    int path_len = snprintf(rc_template, sizeof rc_template, "%.*s/../rc.conf",
+                            file_name ? (int)(file_name - __FILE__) : 1, file_name ? __FILE__ : ".");
+    assert(path_len > 0 && (size_t)path_len < sizeof rc_template);
+    struct conf_field lan_field[] = { { lan_key, lan_default, sizeof lan_default, 0 } };
+    assert(conf_read_fields(rc_template, lan_field, 1) == 0 && !strcmp(lan_default, "0"));
+    on_rc(lan_key, lan_default, NULL);
+    assert(!extd_lan);
+    selected = SR_EXTD_LAN;
+    fixture_commit(+1);
+    assert(extd_lan == 1 && !strcmp(test_rc(lan_key), "1"));
+    int tor_saved = tor_on;
+    tor_on = 1;
+    item_text(SR_EXTD_LAN, line, sizeof line);
+    assert(strstr(line, "(off while full-system Tor is on)"));
+    tor_on = 0;
+    item_text(SR_EXTD_LAN, line, sizeof line);
+    assert(!strstr(line, "full-system Tor"));
+    fixture_commit(-1);
+    assert(extd_lan == 0 && !strcmp(test_rc(lan_key), "0"));
+    tor_on = tor_saved;
+    puts("PASS extdisplay_lan defaults to off, toggles both ways and shows the Tor note");
+    static const struct { const char *value; int want; } choose_values[] = {
+        { NULL, 3 }, { "0", 0 }, { "30", 30 }, { "31", 3 }, { "-1", 3 }, { "2x", 3 }, { "", 3 },
+    };
+    for (size_t i = 0; i < sizeof choose_values / sizeof *choose_values; i++) {
+        on_rc("extdisplay_choose_seconds", choose_values[i].value, NULL);
+        assert(extd_choose_seconds == choose_values[i].want);
+    }
+    on_rc("extdisplay_choose_seconds", "0", NULL);
+    item_text(SR_EXTD_CHOOSE_SECONDS, line, sizeof line);
+    assert(strstr(line, "Extended display countdown (s)") && strstr(line, "< 0 >"));
+    selected = SR_EXTD_CHOOSE_SECONDS;
+    fixture_commit(-1);
+    assert(extd_choose_seconds == 0 && !strcmp(test_rc("extdisplay_choose_seconds"), "0"));
+    fixture_commit(+1);
+    assert(extd_choose_seconds == 1 && !strcmp(test_rc("extdisplay_choose_seconds"), "1") &&
+           strstr(notice, "Extended display countdown saved: 1 s."));
+    on_rc("extdisplay_choose_seconds", "30", NULL);
+    fixture_commit(+1);
+    assert(extd_choose_seconds == 30 && !strcmp(test_rc("extdisplay_choose_seconds"), "30"));
+    fail_rc = 1;
+    fixture_commit(-1);
+    assert(extd_choose_seconds == 30 && !strcmp(test_rc("extdisplay_choose_seconds"), "30") && strstr(notice, "Cannot write"));
+    fail_rc = 0;
+
+    fake_pair_installed = 1;
+    fake_pair_output = "locachy_peers: skipping invalid peer record /fixture/bad.json\n"
+                       "1111111111111111\tMac\textdisplay\t2026-12-19T00:00:00Z\taa\n"
+                       "2222222222222222\tMac\tcompute,extdisplay\t2026-12-19T01:00:00Z\tbb\n"
+                       "3333333333333333\tStudio\tcompute\t2026-12-19T02:00:00Z\tcc\n";
+    on_rc("extdisplay_default_host", "", NULL);
+    load_paired_peers();
+    item_text(SR_EXTD_DEFAULT_HOST, line, sizeof line);
+    assert(paired_peers_count == 3 && strstr(line, "Extended display default host") && strstr(line, "None"));
+    on_rc("extdisplay_default_host", "2222222222222222", NULL);
+    load_paired_peers();
+    item_text(SR_EXTD_DEFAULT_HOST, line, sizeof line);
+    assert(strstr(line, "Mac (2222222222222222)"));
+    on_rc("extdisplay_default_host", "3333333333333333", NULL); /* paired, but not for extended display */
+    load_paired_peers();
+    item_text(SR_EXTD_DEFAULT_HOST, line, sizeof line);
+    assert(strstr(line, "3333333333333333 (not listed)"));
+    fake_pair_installed = 0;
+    load_paired_peers();
+    item_text(SR_EXTD_DEFAULT_HOST, line, sizeof line);
+    assert(paired_peers_count == -1 && strstr(line, "3333333333333333 (not checked)"));
+
+    fake_pair_installed = 1;
+    fake_extdisplay_hosts = "locachy_peers: skipping invalid peer record /fixture/bad.json\n"
+                            "1111111111111111\tMac\textdisplay\t2026-12-19T00:00:00Z\taa\n"
+                            "2222222222222222\tMac\tcompute,extdisplay\t2026-12-19T01:00:00Z\tbb\n"
+                            "4444444444444444\t\textdisplay\t2026-12-19T03:00:00Z\tdd\n";
+    on_rc("extdisplay_default_host", "", NULL);
+    nfake_keys = fake_key_pos = 0;
+    fake_keys[nfake_keys++] = K_DOWN;
+    fake_keys[nfake_keys++] = K_DOWN;
+    fake_keys[nfake_keys++] = '\n';
+    selected = SR_EXTD_DEFAULT_HOST;
+    settings_focus_to(SETTINGS_ROW, 0);
+    assert(setting_dispatch('\n') && extdisplay_list_calls == 1 && fake_key_pos == nfake_keys);
+    assert(!strcmp(test_rc("extdisplay_default_host"), "2222222222222222") && !strcmp(extd_default_name, "Mac"));
+    item_text(SR_EXTD_DEFAULT_HOST, line, sizeof line);
+    assert(strstr(line, "Mac (2222222222222222)") && !strstr(line, "psk") && !strstr(notice, "psk"));
+
+    nfake_keys = fake_key_pos = 0;
+    fake_keys[nfake_keys++] = 27;
+    assert(setting_dispatch('\n') && extdisplay_list_calls == 2 &&
+           !strcmp(test_rc("extdisplay_default_host"), "2222222222222222"));
+    nfake_keys = fake_key_pos = 0;
+    fake_keys[nfake_keys++] = K_UP;
+    fake_keys[nfake_keys++] = K_UP;
+    fake_keys[nfake_keys++] = '\n';
+    assert(setting_dispatch('\n') && extdisplay_list_calls == 3);
+    assert(test_rc("extdisplay_default_host") && !test_rc("extdisplay_default_host")[0] && !extd_default_host[0]);
+    item_text(SR_EXTD_DEFAULT_HOST, line, sizeof line);
+    assert(strstr(line, "None"));
+
+    fake_extdisplay_list_status = 1;
+    fake_extdisplay_hosts = "locachy-pair: test peer store unreadable\n";
+    nfake_keys = fake_key_pos = 0;
+    fake_keys[nfake_keys++] = 27;
+    assert(setting_dispatch('\n') && extdisplay_list_calls == 4 && !test_rc("extdisplay_default_host")[0]);
+    assert(strstr(notice, "Cannot list paired hosts: locachy-pair: test peer store unreadable"));
+    fake_extdisplay_list_status = 0;
+    fake_pair_installed = 0;
+    rc_set("extdisplay_choose_seconds", NULL);
+    rc_set("extdisplay_default_host", NULL);
+    on_rc("extdisplay_choose_seconds", NULL, NULL);
+    on_rc("extdisplay_default_host", NULL, NULL);
+    puts("PASS extdisplay countdown is bounded and default host stores a live extdisplay peer ID or None");
 
     /* 4. Paired devices: count parsing + terminal launch (no secrets). */
     fake_pair_installed = 0;

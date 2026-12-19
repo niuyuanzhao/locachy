@@ -127,6 +127,55 @@ else
     note FAIL "peers: revoked peer still present"
 fi
 
+# --psk-stdin (the extended-display broker's save path): the PSK comes as one
+# stdin line and never on the command line; anything else is refused with
+# its reason and stores nothing.
+if python3 -B - "$src" <<'PYEOF'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+src, store = Path(sys.argv[1]), Path(os.environ["LOCACHY_PEERS_DIR"])
+psk = "00112233445566778899AABBCCDDEEFF"
+
+
+def add(peer, data, *extra):
+    argv = [sys.executable, str(src / "link/locachy-pair"), "add", "--yes", "--name", "Stdin " + peer[:4],
+            "--scope", "extdisplay", "--no-client-cert", "--peer-id", peer, "--psk-stdin", "--json", *extra]
+    return argv, subprocess.run(argv, input=data, capture_output=True, timeout=30)
+
+
+argv, ok = add("a1" * 16, (psk + "\n").encode())
+assert ok.returncode == 0, ok.stderr
+record = json.loads((store / "peers" / ("a1" * 16 + ".json")).read_text())
+assert record["extdisplay_psk_hex"] == psk.lower() == json.loads(ok.stdout)["extdisplay_psk_hex"], record
+assert not any(psk.lower() in arg.lower() for arg in argv)
+print("PASS: peers: --psk-stdin stores the PSK from one stdin line, with nothing of it in argv", flush=True)
+for n, (data, extra, reason) in enumerate((
+        (b"", (), "no PSK on stdin"),
+        (psk[:31].encode() + b"\n", (), "exactly one line of 32 hex characters"),
+        (b"zz" + psk[2:].encode() + b"\n", (), "exactly one line of 32 hex characters"),
+        ((psk + "\n" + psk + "\n").encode(), (), "exactly one line of 32 hex characters"),
+        ((psk + "\r\n").encode(), (), "exactly one line of 32 hex characters"),
+        ((psk + "\n").encode(), ("--psk-hex", psk), "cannot be used together"))):
+    peer = f"b{n}" * 16
+    _, refused = add(peer, data, *extra)
+    assert refused.returncode == 1 and reason in refused.stderr.decode(), (data, extra, refused.stderr)
+    assert not (store / "peers" / (peer + ".json")).exists(), (data, extra)
+print("PASS: peers: --psk-stdin refuses empty, short, non-hex, CRLF, extra input and --psk-hex with the reason",
+      flush=True)
+result = subprocess.run([sys.executable, str(src / "link/locachy-pair"), "revoke", "a1" * 16],
+                        capture_output=True, timeout=30)
+assert result.returncode == 0, result.stderr
+PYEOF
+then
+    :
+else
+    note FAIL "peers: --psk-stdin checks failed"
+fi
+
 if python3 -B - "$src" "$client_dir" <<'PYEOF'
 import json
 import os
@@ -211,6 +260,8 @@ if ! python3 -I -c 'import ssl, sys; sys.exit(0 if hasattr(ssl.SSLContext, "set_
     echo "SKIP: broker persistent-peer test requires Python 3.13+ TLS PSK support"
 elif ! unshare --user --map-auto --map-root-user --net --mount true >/dev/null 2>&1; then
     echo "SKIP: broker persistent-peer test requires unprivileged user/net/mount namespaces"
+elif ! pkg-config --exists botan-3; then
+    echo "SKIP: broker persistent-peer test: Botan 3 development files (botan) are not installed"
 else
     # As tools/test-extdisplay-broker.sh builds them: with the flags make.sh
     # gives them, linking the base library (tools/base-library.sh), and json-c
@@ -218,7 +269,7 @@ else
     . "$src/tools/base-library.sh"
     base_for_tests "$out/base-lib"
     cflags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_SEC $BASE_LTO -I$src/base/include -I$src/base -I$BASE_TEST_PROTO $BASE_CFLAGS"
-    broker_src="$src/progs/extdisplay-broker.c $src/progs/extdisplay-broker-net.c $src/progs/extdisplay-broker-pump.c $src/progs/extdisplay-broker-tls.c $src/progs/extdisplay-discovery.c"
+    broker_src="$src/progs/extdisplay-broker.c $src/progs/extdisplay-broker-net.c $src/progs/extdisplay-broker-pump.c $src/progs/extdisplay-broker-tls.c $src/progs/extdisplay-discovery.c $src/progs/extdisplay-pair.c $src/progs/extdisplay-protocol.c"
     lw="$out/broker-shared"
     mkdir -p "$lw"
     rc_file="$lw/rc.conf"
@@ -226,7 +277,7 @@ else
 extdisplay_tb_shared="1"
 EOF
     LOCACHY_BASE_LIB="${LOCACHY_BASE_LIB:-$out/base-lib}" sh "$src/tools/test-extdisplay-discovery.sh" --build-only "$lw"
-    gcc $cflags $(pkg-config --cflags openssl json-c) \
+    gcc $cflags $(pkg-config --cflags openssl json-c botan-3) \
         -DEXTDISPLAY_DISCOVERY_PATH=\"$lw/extdisplay-advertise\" \
         -DEXTDISPLAY_BROKER_TEST_DRIVER=\"veth\" \
         -DEXTDISPLAY_BROKER_TEST_HOME_NETNS=\"$lw/home\" \
@@ -234,22 +285,25 @@ EOF
         -DEXTDISPLAY_BROKER_TEST_PEERS_DIR=\"$peers_dir\" \
         -DEXTDISPLAY_BROKER_TEST_RC_CONF=\"$rc_file\" \
         -DEXTDISPLAY_BROKER_TEST_ATTEMPT_SECONDS=12 \
-        -o "$lw/extdisplay-broker" $broker_src $BASE_TEST_LINK $(pkg-config --libs openssl json-c)
+        -o "$lw/extdisplay-broker" $broker_src $BASE_TEST_LINK $(pkg-config --libs openssl json-c botan-3)
     gcc $cflags -o "$lw/test-extdisplay-broker-ctl" "$src/tools/test-extdisplay-broker-ctl.c" $BASE_TEST_LINK
 
     cat >"$lw/shared-driver.py" <<'PYEOF'
+import hashlib
+import hmac
 import json
 import os
 import queue
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-W, SRC, PEERS_DIR, CLIENT_DIR = sys.argv[1:5]
+W, SRC, PEERS_DIR, CLIENT_DIR, LAN_LL = sys.argv[1:]
 CTL = W + "/test-extdisplay-broker-ctl"
 BROKER = W + "/extdisplay-broker"
 COMPUTE = SRC + "/link/locachy-compute"
@@ -293,6 +347,15 @@ class Broker:
         self.p.stdin.write("plain " + text + "\n")
         self.p.stdin.flush()
 
+    def choose(self, meta):
+        fields = self.expect("< candidate ").split(maxsplit=5)
+        assert fields[3:] == ["cable", meta["peer_id"], "MacBook Pro"], fields
+        slot = int(fields[2])
+        self.send(f"choose {slot}")
+        assert self.expect("< paired") == "< paired +fd"
+        return slot
+
+
     def expect(self, prefix, timeout=15):
         deadline = time.time() + timeout
         while True:
@@ -327,21 +390,32 @@ def advertise(b, addr, port, paired_only):
     rc, reply = sh(W + "/discovery-peer", "lookup", "extdisplaypeer", "5")
     fields = next((x.split() for x in reply.splitlines() if x.startswith("FOUND ")), [])
     check("shared-tb: scoped DNS-SD %s a code" % ("omits" if paired_only else "offers"),
-          rc == 0 and len(fields) == 4 and fields[1:3] == [addr, port] and (fields[3] == "-") == paired_only)
+          rc == 0 and len(fields) == 6 and fields[1:3] == [addr, port] and (fields[3] == "-") == paired_only)
+    nonce = bytes.fromhex(fields[4]) if len(fields) == 6 else b""
+    expected = hmac.new(bytes.fromhex(meta["extdisplay_psk_hex"]), b"locachy-extdisplay-tag" + nonce,
+                        hashlib.sha256).digest()[:8].hex()
+    check("shared-tb: pv=4 contains only the expected known peer tag and no hostid",
+          len(nonce) == 16 and fields[5:] == [expected], str(fields[4:]))
     want = ["peer MacBook Pro"] + ([] if paired_only else ["code"])
     check("shared-tb: the frontend is told the paired host by name%s" % ("" if paired_only else " and that a new host may pair"),
           b.hosts == want, str(b.hosts))
+    return nonce
 
 
-def tls_connect(addr, ifname, port, key_hex, identity):
+def tls_connect(addr, ifname, port, key_hex, identity=None):
+    key = bytes.fromhex(key_hex)
+    if identity is None:
+        nonce = os.urandom(16)
+        mac = hmac.new(key, b"locachy-extdisplay-identity" + nonce, hashlib.sha256).digest()[:16]
+        identity = "p" + nonce.hex() + mac.hex()
     scope = socket.if_nametoindex(ifname)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
-    ctx.set_ciphers("PSK-AES128-GCM-SHA256")
-    ctx.set_psk_client_callback(lambda hint: (identity.encode(), bytes.fromhex(key_hex)))
-    ctx.set_alpn_protocols(["locachy-extdisplay-v1"])
+    ctx.set_ciphers("ECDHE-PSK-CHACHA20-POLY1305")
+    ctx.set_psk_client_callback(lambda hint: (identity, key))
+    ctx.set_alpn_protocols(["locachy-extdisplay-v2"])
     raw = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
     raw.settimeout(10)
     raw.connect((addr, int(port), 0, scope))
@@ -389,15 +463,15 @@ try:
     # Now start extdisplay-broker in shared-netns mode on the SAME interface!
     b = Broker()
     addr, port = b.pair()
-    advertise(b, addr, port, paired_only=False)
+    first_nonce = advertise(b, addr, port, paired_only=False)
 
     # Crucial: extdisplay0 MUST STILL BE in the home netns (NOT ripped away!)
     check("shared-tb: extdisplay0 remains in home netns during active lease", sh("ip", "-o", "link", "show", "dev", "extdisplay0")[0] == 0)
 
-    # Connect to extdisplay-broker using the PERSISTENT paired peer identity & PSK (NO ephemeral code needed!)
-    conn = tls_connect(addr, "extdisplaypeer", port, meta["extdisplay_psk_hex"], meta["extdisplay_identity"])
-    paired = b.expect("< paired")
-    check("shared-tb: persistent peer PSK authenticates without typing ephemeral code", paired == "< paired +fd", paired)
+    # Connect to extdisplay-broker using the per-connection identity derived from the persistent PSK (NO ephemeral code needed!)
+    conn = tls_connect(addr, "extdisplaypeer", port, meta["extdisplay_psk_hex"])
+    slot = b.choose(meta)
+    check("shared-tb: persistent peer PSK authenticates without typing ephemeral code", 0 <= slot < 8)
     conn.sendall(b"persistent-hello")
     check("shared-tb: persistent extdisplay plaintext reaches broker", b.expect("plain< ") == "plain< persistent-hello")
 
@@ -409,36 +483,61 @@ try:
     check("shared-tb: compute mTLS succeeds concurrently with active extdisplay session on same TB link",
           r.returncode == 0 and meta["peer_id"] in r.stdout, r.stdout + r.stderr)
 
-    # The shipped locachy-filter: a port outside the TB allow-list is dropped on the
-    # TB link (a timeout, not a refusal), and a non-TB link never reaches 27183.
-    def dropped(addr_ll, peer_if, port, scope_if):
-        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        s.settimeout(2)
-        try:
-            s.connect((addr_ll, port, 0, socket.if_nametoindex(scope_if)))
-            return False
-        except TimeoutError:
-            return True
-        except OSError:
-            return False
-        finally:
-            s.close()
+    # Probe TCP without TLS: only a timeout counts as a firewall drop.
+    def tcp_probe(addr_ll, port, ifname):
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            try:
+                s.connect((addr_ll, port, 0, socket.if_nametoindex(ifname)))
+            except TimeoutError:
+                return "timeout"
+            except OSError as e:
+                return str(e)
+            return "connected"
 
-    check("filter: TB link port outside the allow-list is dropped", dropped(tb_ll, "extdisplaypeer", 2222, "extdisplaypeer"))
-    xnet_ll = ""
-    rc, out = sh("ip", "-j", "-6", "addr", "show", "dev", "xnet0")
-    for item in json.loads(out) if rc == 0 else []:
-        for ai in item.get("addr_info", []):
-            if ai.get("local", "").startswith("fe80:") and not ai.get("tentative"):
-                xnet_ll = ai["local"]
-    check("filter: non-TB link has link-local address for the test", bool(xnet_ll), xnet_ll)
-    check("filter: non-TB link never reaches the TB ports (27183)", dropped(xnet_ll, "xnetpeer", 27183, "xnetpeer"))
+    result = tcp_probe(tb_ll, 2222, "extdisplaypeer")
+    check("filter: TB link port outside the allow-list is dropped", result == "timeout", result)
+    xnet_port = int(port)
+    with (
+        socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as listener,
+        open(W + "/home", "rb") as home,
+        open(W + "/lan-peer-net", "rb") as peer,
+    ):
+        listener.bind((LAN_LL, xnet_port, 0, socket.if_nametoindex("xnet0")))
+        listener.listen()
 
-    b.plain("persistent-ack")
-    got = conn.recv(64)
-    check("shared-tb: extdisplay stream remains healthy after concurrent compute call", got == b"persistent-ack", repr(got))
+        def lan_probe(expected, condition):
+            # A separate sender namespace makes packets enter on xnet0, not lo.
+            os.setns(peer.fileno(), os.CLONE_NEWNET)
+            try:
+                result = tcp_probe(LAN_LL, xnet_port, "xnetpeer")
+            finally:
+                os.setns(home.fileno(), os.CLONE_NEWNET)
+            check("filter: LAN extended-display TCP " + condition, result == expected, result)
+
+        lan_probe("timeout", "is dropped with empty sets")
+        ttl = 4
+        rc, detail = sh("nft", "add", "element", "inet", "locachy-filter", "extdisplay_lan_tcp",
+                        f'{{ "xnet0" . {LAN_LL} . {xnet_port} timeout {ttl}s }}')
+        check("filter: LAN TCP timeout element can be installed", rc == 0, detail)
+        if rc == 0:
+            lan_probe("connected", "is reachable with a matching element")
+            time.sleep(ttl)
+            lan_probe("timeout", "is dropped after the element expires")
+
+    b.plain('{"type":"persistent-ack"}')
+    with conn.makefile("rb") as stream:
+        while True:
+            length, = struct.unpack("!I", stream.read(4))
+            assert 0 < length < 32768, length
+            got = json.loads(stream.read(length))
+            if got["type"] != "held":
+                break
+    check("shared-tb: extdisplay stream remains healthy after concurrent compute call",
+          got == {"type": "persistent-ack"}, repr(got))
     conn.close()
-    b.expect("< ended ")
+    check("shared-tb: closing the peer leaves the attempt running",
+          b.expect("< session-ended ") == f"< session-ended {slot} peer-closed")
     b.send("release")
     b.expect("< ended ")
     b.expect("exit ")
@@ -448,19 +547,19 @@ try:
     Path(W + "/rc.conf").write_text('extdisplay_tb_shared="1"\nextdisplay_paired_only="1"\n')
     b2 = Broker()
     addr2, port2 = b2.pair()
-    advertise(b2, addr2, port2, paired_only=True)
+    second_nonce = advertise(b2, addr2, port2, paired_only=True)
+    check("shared-tb: each attempt gets a fresh discovery nonce", bool(first_nonce and second_nonce and first_nonce != second_nonce))
     refused = False
     try:
-        bad = tls_connect(addr2, "extdisplaypeer", port2, "00" * 16, "locachy-extdisplay-v1")
+        bad = tls_connect(addr2, "extdisplaypeer", port2, "00" * 16, "locachy-session")
         bad.close()
     except (ssl.SSLError, OSError):
         refused = True
     check("paired-only: ephemeral identity refused when paired_only=1", refused)
-    check("paired-only: failed ephemeral handshake is reported", b2.expect("< ended ") == "< ended handshake-failed")
-    addr2, port2 = b2.pair()
-    with tls_connect(addr2, "extdisplaypeer", port2, meta["extdisplay_psk_hex"], meta["extdisplay_identity"]):
-        check("paired-only: persistent peer PSK still authenticates", b2.expect("< paired") == "< paired +fd")
-    b2.expect("< ended ")
+    with tls_connect(addr2, "extdisplaypeer", port2, meta["extdisplay_psk_hex"]):
+        slot = b2.choose(meta)
+        check("paired-only: persistent peer still authenticates in the same attempt", 0 <= slot < 8)
+    b2.expect("< session-ended ")
     b2.send("release")
     b2.expect("< ended ")
     b2.expect("exit ")
@@ -484,22 +583,30 @@ mount --bind /proc/self/ns/net "$W/home"
 ip link add extdisplay0 type veth peer name extdisplaypeer
 ip link set extdisplay0 up
 ip link set extdisplaypeer up
-# A non-Thunderbolt link (stands in for Ethernet or Wi-Fi): never allow-listed.
-ip link add xnet0 type veth peer name xnetpeer
+# A non-Thunderbolt link (stands in for Ethernet or Wi-Fi) with a separate sender.
+touch "$W/lan-peer-net"
+unshare --net="$W/lan-peer-net" true
+ip link add xnet0 type veth peer name xnetpeer netns "$W/lan-peer-net"
+lan_ll=fe80::1
 ip link set xnet0 up
-ip link set xnetpeer up
+ip -6 addr add "$lan_ll/64" dev xnet0 nodad
+nsenter --net="$W/lan-peer-net" ip link set xnetpeer up
+nsenter --net="$W/lan-peer-net" ip -6 addr add fe80::2/64 dev xnetpeer nodad
 # The shipped inbound filter, verbatim from network-client, with the sets that
 # sync_tb_filter fills for a verified thunderbolt-net interface.
 awk '/^ip netns exec "\$NS" nft -f - <<.EOF.$/{f=1;next} /^EOF$/{if(f)exit} f' "$SRC/link/network-client" >"$W/locachy-filter.nft"
 test -s "$W/locachy-filter.nft"
 nft -f "$W/locachy-filter.nft"
+ext_port=$("$W/extdisplay-broker" --print-port)
+mdns_port=$(awk '$1 == "#define" && $2 == "EXTDISPLAY_DISCOVERY_PORT" {print $3; exit}' \
+    "$SRC/progs/extdisplay-broker-protocol.h")
 nft add element inet locachy-filter tb_ifaces '{ "extdisplay0" }'
-nft add element inet locachy-filter tb_tcp_ports '{ 27183, 27184 }'
-nft add element inet locachy-filter tb_udp_ports '{ 5353 }'
+nft add element inet locachy-filter tb_tcp_ports "{ $ext_port, 27184 }"
+nft add element inet locachy-filter tb_udp_ports "{ $mdns_port }"
 # The synthetic Mac-facing end shares this namespace; admit only its mDNS replies.
-nft insert rule inet locachy-filter input iifname extdisplaypeer ip6 saddr fe80::/10 ip6 daddr '{ fe80::/10, ff02::fb }' udp dport 5353 accept
+nft insert rule inet locachy-filter input iifname extdisplaypeer ip6 saddr fe80::/10 ip6 daddr '{ fe80::/10, ff02::fb }' udp dport "$mdns_port" accept
 rm -rf "$W/state"
-exec python3 "$W/shared-driver.py" "$W" "$SRC" "$PEERS" "$CLIENT"
+exec python3 "$W/shared-driver.py" "$W" "$SRC" "$PEERS" "$CLIENT" "$lan_ll"
 SHEOF
 
     run_rc=0

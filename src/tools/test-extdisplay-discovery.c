@@ -1,12 +1,14 @@
 /* Real Avahi-core peer and production lifecycle wrapper for namespace tests.
  * No system avahi-daemon is contacted. `lookup IFACE SECONDS` prints one
- * `FOUND ADDRESS PORT CODE` (or '-' for CODE in paired-only mode). */
+ * `FOUND ADDRESS PORT CODE NONCE [TAGS...]` (or '-' for an absent code),
+ * then `PAIR NAME` while the record carries pair=1, then `INSTANCE NAME`. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #define EXTDISPLAY_BROKER_NO_OPENSSL
 #include "extdisplay-broker-protocol.h"
 #include "extdisplay-discovery.h"
+#include "config.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
@@ -59,41 +61,58 @@ static void resolve(AvahiSServiceResolver *r, AvahiIfIndex interface, AvahiProto
         char ip_text[INET6_ADDRSTRLEN];
         struct in6_addr ip = { 0 };
         if (address && address->proto == AVAHI_PROTO_INET6) memcpy(&ip, &address->data.ipv6, sizeof ip);
-        int count = 0, pv = 0, extended = 0, pair = 0, code_count = 0, paired = 0, hostid = 0;
-        const unsigned char *code = NULL;
-        for (AvahiStringList *item = txt; item; item = avahi_string_list_get_next(item)) {
-            size_t n = avahi_string_list_get_size(item);
-            const unsigned char *text = avahi_string_list_get_text(item);
-            count++;
-            pv += n == sizeof "pv=3" - 1 && !memcmp(text, "pv=3", n);
-            extended += n == sizeof "extended=1" - 1 && !memcmp(text, "extended=1", n);
-            pair += n == sizeof "pair=psk128" - 1 && !memcmp(text, "pair=psk128", n);
-            paired += n == sizeof "paired=1" - 1 && !memcmp(text, "paired=1", n);
-            if (n > 5 && !memcmp(text, "code=", 5) && valid_code(text + 5, n - 5)) {
-                code = text + 5;
-                code_count++;
-            }
-            if (n >= 7 + 16 && n <= 7 + EXTDISPLAY_BROKER_HOST_ID_MAX - 1 && !memcmp(text, "hostid=", 7)) {
-                size_t i = 7;
-                while (i < n && memchr("0123456789abcdef", text[i], 16)) i++;
-                hostid += i == n;
-            }
-        }
+        static const char *const keys[] = { "pv=", "n=", "code=", "t0=", "t1=", "t2=", "pair=", "name=" };
+        enum { PV, NONCE, CODE, T0, T1, T2, PAIR, NAME, KEYS };
+        const unsigned char *value[KEYS] = { 0 };
+        size_t length[KEYS] = { 0 }, tags = 0;
         int valid = interface == peer->ifindex && protocol == AVAHI_PROTO_INET6 && IN6_IS_ADDR_LINKLOCAL(&ip) &&
                     inet_ntop(AF_INET6, &ip, ip_text, sizeof ip_text) && port == EXTDISPLAY_BROKER_PORT &&
-                    name && host && !strncmp(name, "LOCachy-", 8) && !strncmp(host, "LOCachy-", 8) &&
-                    pv == 1 && extended == 1 && pair == 1 && code_count + paired == 1 && hostid <= 1 && count == 4 + hostid;
-        if (peer->lookup) {
-            if (valid) {
-                peer->found++;
-                printf("FOUND %s %u %.*s\n", ip_text, (unsigned)port,
-                       code ? EXTDISPLAY_BROKER_CODE_TEXT - 1 : 1, code ? (const char *)code : "-");
+                    name && host && !strncmp(name, "LOCachy-", 8) && !strncmp(host, "LOCachy-", 8);
+        for (AvahiStringList *item = txt; valid && item; item = avahi_string_list_get_next(item)) {
+            size_t n = avahi_string_list_get_size(item), prefix = 0;
+            const unsigned char *text = avahi_string_list_get_text(item);
+            size_t i;
+            for (i = 0; i < KEYS; i++) {
+                prefix = strlen(keys[i]);
+                if (n >= prefix && !memcmp(text, keys[i], prefix)) break;
             }
-        } else {
-            static const char expected[] = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA";
-            if (!valid || count != 4 || !code || memcmp(code, expected, sizeof expected - 1)) peer->invalid = 1;
+            if (i == KEYS || value[i]) { valid = 0; break; }
+            value[i] = text + prefix;
+            length[i] = n - prefix;
+            if (i == PV) valid = n == sizeof EXTDISPLAY_DISCOVERY_VERSION - 1 &&
+                                 !memcmp(text, EXTDISPLAY_DISCOVERY_VERSION, n);
+            else if (i == CODE) valid = valid_code(value[i], length[i]);
+            else if (i == PAIR) valid = length[i] == 1 && value[i][0] == '1';
+            else if (i == NAME) {
+                valid = length[i] && length[i] < EXTDISPLAY_BROKER_HOST_NAME;
+                for (size_t j = 0; valid && j < length[i]; j++) valid = value[i][j] >= 0x20 && value[i][j] <= 0x7e;
+            } else {
+                for (size_t j = 0; valid && j < length[i]; j++)
+                    valid = memchr("0123456789abcdef", value[i][j], 16) != NULL;
+                if (i == NONCE) valid &= length[i] == 2 * EXTDISPLAY_BROKER_NONCE_BYTES;
+                else valid &= length[i] && !(length[i] % EXTDISPLAY_BROKER_TAG_HEX_LEN) &&
+                              length[i] <= EXTDISPLAY_DISCOVERY_TAGS_PER_KEY * EXTDISPLAY_BROKER_TAG_HEX_LEN;
+            }
+        }
+        for (size_t i = T0; valid && i <= T2; i++) {
+            if (i > T0 && value[i] && length[i - 1] != EXTDISPLAY_DISCOVERY_TAGS_PER_KEY * EXTDISPLAY_BROKER_TAG_HEX_LEN)
+                valid = 0;
+            tags += length[i] / EXTDISPLAY_BROKER_TAG_HEX_LEN;
+        }
+        /* pair and name come together, and never with a code (cable). */
+        valid &= value[PV] && value[NONCE] && tags <= EXTDISPLAY_BROKER_MAX_PEERS &&
+                 !value[PAIR] == !value[NAME] && !(value[PAIR] && value[CODE]);
+        if (valid) {
             peer->found++;
-            printf("FOUND %d %u valid=%d\n", interface, (unsigned)port, !peer->invalid);
+            printf("FOUND %s %u %.*s %.*s", ip_text, (unsigned)port,
+                   value[CODE] ? (int)length[CODE] : 1, value[CODE] ? (const char *)value[CODE] : "-",
+                   (int)length[NONCE], (const char *)value[NONCE]);
+            for (size_t i = T0; i <= T2; i++)
+                if (value[i]) printf(" %.*s", (int)length[i], (const char *)value[i]);
+            if (value[PAIR]) printf("\nPAIR %.*s", (int)length[NAME], (const char *)value[NAME]);
+            printf("\nINSTANCE %s\n", name);
+        } else if (!peer->lookup) {
+            peer->invalid = 1;
         }
         fflush(stdout);
     }
@@ -147,7 +166,7 @@ static int browser(const char *name, int seconds, int lookup)
     peer.server = config.allow_interfaces ? avahi_server_new(avahi_simple_poll_get(loop), &config, server_state, &peer, NULL) : NULL;
     avahi_server_config_free(&config);
     AvahiSServiceBrowser *b = peer.server ? avahi_s_service_browser_new(peer.server, peer.ifindex, AVAHI_PROTO_INET6,
-        "_locachy-ext._tcp", "local", AVAHI_LOOKUP_USE_MULTICAST, browse, &peer) : NULL;
+        EXTDISPLAY_DISCOVERY_SERVICE, "local", AVAHI_LOOKUP_USE_MULTICAST, browse, &peer) : NULL;
     if (b) {
         if (!lookup) {
             puts("BROWSING");
@@ -188,12 +207,26 @@ int main(int argc, char **argv)
         }
         return browser(argv[2], (int)seconds, !strcmp(argv[1], "lookup"));
     }
-    if (argc != 5 || strcmp(argv[1], "advertise")) return 2;
-    struct in6_addr ip;
+    if (argc < 6 || strcmp(argv[1], "advertise")) return 2;
+    struct extdisplay_endpoint links[2] = { { .name = "rx" }, { .name = "other" } };
+    int count = 1, tag_start = 6;
+    links[0].ifindex = atoi(argv[3]);
+    if (inet_pton(AF_INET6, argv[4], &links[0].address) != 1) return 2;
+    if (argc >= 9 && !strcmp(argv[6], "--second")) {
+        count = 2;
+        tag_start = 9;
+        links[1].ifindex = atoi(argv[7]);
+        if (inet_pton(AF_INET6, argv[8], &links[1].address) != 1) return 2;
+    }
+    if (argc - tag_start > EXTDISPLAY_BROKER_MAX_PEERS) return 2;
     struct extdisplay_discovery d = { .pid = -1, .status = -1 };
+    struct extdisplay_discovery_offer offer = { .count = argc - tag_start, .instance = { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    if (count == 1) strcpy(offer.code, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA");
+    if (base_hex_decode(argv[5], offer.nonce, sizeof offer.nonce) < 0) return 2;
+    for (int i = 0; i < offer.count; i++)
+        if (base_hex_decode(argv[tag_start + i], offer.tags[i], sizeof offer.tags[i]) < 0) return 2;
     int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
-    if (fd < 0 || inet_pton(AF_INET6, argv[4], &ip) != 1 ||
-        extdisplay_discovery_start_ex(&d, fd, atoi(argv[3]), "rx", &ip, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA", NULL, 0) < 0) return 1;
+    if (fd < 0 || extdisplay_discovery_start(&d, fd, links, (size_t)count, &offer) < 0) return 1;
     close(fd);
     int ready = 0;
     for (int i = 0; i < 100 && !ready; i++) {

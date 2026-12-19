@@ -1,6 +1,6 @@
-/* A keyless, IPv6-only Avahi-core responder in one leased session namespace.
+/* A keyless, IPv6-only Avahi-core responder on selected interfaces in one namespace.
  * No daemon, D-Bus, system hostname, unicast DNS or reflector is involved.
- * The broker execs this before it generates the TLS pairing key. */
+ * Only DNS-SD values, never persistent PSKs, arrive on the private fd. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -15,12 +15,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #define EXTDISPLAY_BROKER_NO_OPENSSL
-#include "extdisplay-broker-protocol.h"
+#include "extdisplay-discovery.h"
+#include "config.h"
 #include "sandbox.h"
 #include "session.h"
 #include <linux/seccomp.h>
@@ -33,14 +33,13 @@
 #include <avahi-core/publish.h>
 
 #define STATUS 3
-#define SERVICE "_locachy-ext._tcp"
 
 static AvahiSimplePoll *loop;
 static AvahiSEntryGroup *group;
-static int interface_index, failed, established, sandboxed, stopping;
-static char service_name[40], host_name[48], code_txt[48], hostid_txt[48];
-static int paired_only;
-static AvahiAddress endpoint;
+static int failed, established, sandboxed, stopping, port_count;
+static char service_name[40], host_name[48];
+static struct extdisplay_discovery_offer offer;
+static struct { int index; const char *name; AvahiAddress address; } ports[EXTDISPLAY_BROKER_LAN_MAX];
 
 static void quiet_log(AvahiLogLevel level, const char *text) { (void)level; (void)text; }
 
@@ -58,17 +57,40 @@ static void server_event(AvahiServer *s, AvahiServerState state, void *userdata)
     (void)userdata;
     failed |= state == AVAHI_SERVER_FAILURE || state == AVAHI_SERVER_COLLISION;
     if (failed || state != AVAHI_SERVER_RUNNING || group) return;
-    const char *const entries[] = { "pv=3", "extended=1", "pair=psk128", code_txt, hostid_txt,
-                                    paired_only ? "paired=1" : "" };
+    char nonce[3 + 2 * EXTDISPLAY_BROKER_NONCE_BYTES] = "n=", code[5 + EXTDISPLAY_BROKER_CODE_TEXT] = "code=";
+    char tags[EXTDISPLAY_DISCOVERY_TAG_KEYS][4 + EXTDISPLAY_DISCOVERY_TAGS_PER_KEY * EXTDISPLAY_BROKER_TAG_HEX_LEN] = {{ 0 }};
+    char name[5 + EXTDISPLAY_BROKER_HOST_NAME] = "name=";
+    base_hex_encode(offer.nonce, sizeof offer.nonce, nonce + 2);
+    memcpy(code + 5, offer.code, sizeof offer.code);
+    memcpy(name + 5, offer.name, sizeof offer.name);
+    for (unsigned i = 0; i < offer.count; i += EXTDISPLAY_DISCOVERY_TAGS_PER_KEY) {
+        unsigned slot = i / EXTDISPLAY_DISCOVERY_TAGS_PER_KEY, count = offer.count - i;
+        if (count > EXTDISPLAY_DISCOVERY_TAGS_PER_KEY) count = EXTDISPLAY_DISCOVERY_TAGS_PER_KEY;
+        memcpy(tags[slot], "t0=", 3);
+        tags[slot][1] += slot;
+        base_hex_encode((const unsigned char *)&offer.tags + i * EXTDISPLAY_BROKER_TAG_BYTES,
+                        count * EXTDISPLAY_BROKER_TAG_BYTES, tags[slot] + 3);
+    }
+    const char *const values[] = { EXTDISPLAY_DISCOVERY_VERSION, nonce, tags[0], tags[1], tags[2], offer.code[0] ? code : "",
+                                   offer.pair ? "pair=1" : "", offer.pair ? name : "" };
     AvahiStringList *txt = NULL;
-    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; i++)
-        if (entries[i][0]) txt = avahi_string_list_add(txt, entries[i]);
+    for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+        if (!values[i][0]) continue;
+        AvahiStringList *next = avahi_string_list_add(txt, values[i]);
+        if (!next) { failed = 1; break; }
+        txt = next;
+    }
+    explicit_bzero(offer.code, sizeof offer.code);
+    explicit_bzero(code, sizeof code);
     group = avahi_s_entry_group_new(s, group_event, NULL);
-    if (!group || !txt ||
-        avahi_server_add_address(s, group, interface_index, AVAHI_PROTO_INET6, 0, host_name, &endpoint) < 0 ||
-        avahi_server_add_service_strlst(s, group, interface_index, AVAHI_PROTO_INET6, 0,
-                                        service_name, SERVICE, "local", host_name, EXTDISPLAY_BROKER_PORT, txt) < 0 ||
-        avahi_s_entry_group_commit(group) < 0) failed = 1;
+    failed |= !group || !txt;
+    for (int i = 0; i < port_count && !failed; i++) {
+        failed |= avahi_server_add_address(s, group, ports[i].index, AVAHI_PROTO_INET6, 0, host_name, &ports[i].address) < 0 ||
+                  avahi_server_add_service_strlst(s, group, ports[i].index, AVAHI_PROTO_INET6, AVAHI_PUBLISH_NO_COOKIE,
+                                                  service_name, EXTDISPLAY_DISCOVERY_SERVICE, "local", host_name,
+                                                  EXTDISPLAY_BROKER_PORT, txt) < 0;
+    }
+    if (!failed && avahi_s_entry_group_commit(group) < 0) failed = 1;
     avahi_string_list_free(txt);
 }
 
@@ -84,60 +106,48 @@ static void goodbye_done(AvahiTimeout *timeout, void *userdata) { (void)timeout;
 
 int main(int argc, char **argv)
 {
-    struct in6_addr ip;
     uid_t uid = 0;
     gid_t gid = 0;
-    unsigned char token[8];
-    int arg_idx = 1;
-    while (arg_idx < argc) {
-        if (!strcmp(argv[arg_idx], "--host-id") && arg_idx + 1 < argc) {
-            const char *hid = argv[arg_idx + 1]; /* lowercase hex, 16 to HOST_ID_MAX - 1 */
-            size_t hid_len = strlen(hid);
-            if (hid_len < 16 || hid_len > EXTDISPLAY_BROKER_HOST_ID_MAX - 1 || strspn(hid, "0123456789abcdef") != hid_len)
-                return 78;
-            snprintf(hostid_txt, sizeof hostid_txt, "hostid=%s", hid);
-            arg_idx += 2;
-        } else if (!strcmp(argv[arg_idx], "--paired-only")) {
-            paired_only = 1;
-            arg_idx += 1;
-        } else {
-            break;
-        }
-    }
-    if (argc - arg_idx != 6 || strcmp(argv[arg_idx], "--status-fd") || strcmp(argv[arg_idx + 1], "3")) return 78;
-    const char *ifname = argv[arg_idx + 3];
+    if (argc < 7 || argc > 4 + 3 * EXTDISPLAY_BROKER_LAN_MAX || (argc - 4) % 3 ||
+        strcmp(argv[1], "--status-fd") || strcmp(argv[2], "3")) return 78;
+    port_count = (argc - 4) / 3;
     pid_t parent = getppid();
     char *end;
     errno = 0;
-    long idx = strtol(argv[arg_idx + 2], &end, 10);
-    if (errno || *end || idx <= 0 || idx > INT_MAX || strlen(ifname) >= IFNAMSIZ || if_nametoindex(ifname) != (unsigned)idx)
-        return 78;
-    interface_index = (int)idx;
-    errno = 0;
-    long owner = strtol(argv[arg_idx + 5], &end, 10);
+    long owner = strtol(argv[3], &end, 10);
     if (errno || *end || owner <= 0 || owner != parent || geteuid() != 0 ||
-        inet_pton(AF_INET6, argv[arg_idx + 4], &ip) != 1 || !IN6_IS_ADDR_LINKLOCAL(&ip) ||
         !base_socket_is(STATUS, AF_UNIX, SOCK_SEQPACKET) || base_sandbox_nobody(&uid, &gid) < 0) return 78;
-    char code[40];
-    ssize_t code_len;
-    if (syscall(SYS_close_range, 4, ~0U, 0) < 0 ||
-        (code_len = recv(STATUS, code, sizeof code - 1, MSG_TRUNC)) <= 0 || code_len >= (ssize_t)sizeof code ||
-        getrandom(token, sizeof token, 0) != (ssize_t)sizeof token) return 78;
-    code[code_len] = 0;
-    if (!(paired_only && code_len == (ssize_t)(sizeof "PAIRED-ONLY" - 1) && !strcmp(code, "PAIRED-ONLY"))) {
-        if (code_len != EXTDISPLAY_BROKER_CODE_TEXT - 1) return 78;
-        for (size_t i = 0; i < (size_t)code_len; i++) {
-            char c = code[i];
-            if (i % (EXTDISPLAY_BROKER_CODE_GROUP + 1) == EXTDISPLAY_BROKER_CODE_GROUP
-                    ? c != '-'
-                    : !((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7')))
-                return 78;
-        }
-        snprintf(code_txt, sizeof code_txt, "code=%s", code);
+    for (int i = 0; i < port_count; i++) {
+        struct in6_addr ip;
+        int at = 4 + 3*i;
+        const char *ifname = argv[at + 1];
+        errno = 0;
+        long idx = strtol(argv[at], &end, 10);
+        if (errno || *end || idx <= 0 || idx > INT_MAX || strlen(ifname) >= IFNAMSIZ ||
+            if_nametoindex(ifname) != (unsigned)idx || inet_pton(AF_INET6, argv[at + 2], &ip) != 1 ||
+            !IN6_IS_ADDR_LINKLOCAL(&ip)) return 78;
+        for (int j = 0; j < i; j++) if (ports[j].index == idx) return 78;
+        ports[i].index = (int)idx;
+        ports[i].name = ifname;
+        ports[i].address.proto = AVAHI_PROTO_INET6;
+        memcpy(&ports[i].address.data.ipv6, &ip, sizeof ip);
     }
-    explicit_bzero(code, sizeof code);
-    snprintf(service_name, sizeof service_name, "LOCachy-%02x%02x%02x%02x%02x%02x%02x%02x",
-             token[0], token[1], token[2], token[3], token[4], token[5], token[6], token[7]);
+    if (syscall(SYS_close_range, 4, ~0U, 0) < 0 ||
+        recv(STATUS, &offer, sizeof offer, MSG_TRUNC) != (ssize_t)sizeof offer || offer.count > EXTDISPLAY_BROKER_MAX_PEERS ||
+        offer.code[sizeof offer.code - 1] || (port_count > 1 && offer.code[0])) return 78;
+    /* A pairing offer is the LAN's (never with a code) and names the receiver. */
+    if (offer.pair > 1 || offer.name[sizeof offer.name - 1] || (offer.pair && offer.code[0]) ||
+        !offer.pair != !offer.name[0]) return 78;
+    for (size_t i = 0; offer.name[i]; i++)
+        if (offer.name[i] < 0x20 || offer.name[i] > 0x7e) return 78;
+    for (size_t i = 0; offer.code[0] && i < sizeof offer.code - 1; i++) {
+        unsigned char c = offer.code[i];
+        const char *allowed = i % (EXTDISPLAY_BROKER_CODE_GROUP + 1) == EXTDISPLAY_BROKER_CODE_GROUP
+            ? "-" : i == sizeof offer.code - 2 ? "AEIMQUY4" : "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        if (!c || !strchr(allowed, c)) return 78;
+    }
+    memcpy(service_name, "LOCachy-", sizeof "LOCachy-");
+    base_hex_encode(offer.instance, sizeof offer.instance, service_name + sizeof "LOCachy-" - 1);
     snprintf(host_name, sizeof host_name, "%s.local", service_name);
     sigset_t empty;
     sigemptyset(&empty);
@@ -156,17 +166,20 @@ int main(int argc, char **argv)
     config.host_name = avahi_strdup(service_name);
     config.use_ipv4 = 0;
     config.use_ipv6 = 1;
-    config.allow_interfaces = avahi_string_list_new(ifname, NULL);
+    int all_interfaces = 1;
+    for (int i = 0; i < port_count; i++) {
+        AvahiStringList *next = avahi_string_list_add(config.allow_interfaces, ports[i].name);
+        if (!next) { all_interfaces = 0; break; }
+        config.allow_interfaces = next;
+    }
     config.publish_addresses = config.publish_hinfo = config.publish_workstation = config.publish_domain = 0;
     config.enable_reflector = config.enable_wide_area = 0;
     config.publish_a_on_ipv6 = config.publish_aaaa_on_ipv4 = 0;
     config.n_cache_entries_max = 32;
     config.ratelimit_interval = 1000000;
     config.ratelimit_burst = 50;
-    endpoint.proto = AVAHI_PROTO_INET6;
-    memcpy(&endpoint.data.ipv6, &ip, sizeof ip);
     int error;
-    AvahiServer *server = watch && config.host_name && config.allow_interfaces
+    AvahiServer *server = watch && config.host_name && all_interfaces
         ? avahi_server_new(api, &config, server_event, NULL, &error) : NULL;
     avahi_server_config_free(&config);
     if (!server || failed) return 78;

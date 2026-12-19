@@ -200,7 +200,7 @@ scp locachy-gpu:/srv/storage/experiments/work/probe-001/out/probe.txt .
 | `link/compute-client` | `service_compute` launcher (required for containers). Runs `locachy-compute serve --port "$(locachy-compute port)"` with `nsenter --net` into `locachy-net`. |
 | `link/locachy-pair` | Once-forever pairing: add, list, show, revoke, and token export for paired devices. |
 | `link/locachy_peers.py` | The shared peer store (`/etc/locachy/peers`), used by `locachy-pair`, `locachy-compute`, and `extdisplay-broker`. |
-| `link/network-client` | Inbound filter for `locachy-net`, including the Thunderbolt allow-lists (`tb_ifaces`, `tb_tcp_ports`, `tb_udp_ports`) and LAN SSH / key-enrollment sets (`ssh_lan_v4`, `ssh_lan_v6`, `ssh_enroll_v4`, `ssh_enroll_v6`). |
+| `link/network-client` | Inbound filter for `locachy-net`, including the Thunderbolt allow-lists (`tb_ifaces`, `tb_tcp_ports`, `tb_udp_ports`), LAN SSH / key-enrollment sets (`ssh_lan_v4`, `ssh_lan_v6`, `ssh_enroll_v4`, `ssh_enroll_v6`), and expiring LAN extended-display entries (`extdisplay_lan_tcp` for connections, `extdisplay_lan_udp` for discovery). |
 | `progs/extdisplay-broker*.c`, `progs/extdisplay-advertise.c` | Extended-display broker: persistent peer PSKs, paired-only mode, and shared-link mode. |
 
 ## Native containers
@@ -570,6 +570,7 @@ locachy-pair revoke "Work Mac"
 
 - The store is `/etc/locachy/peers/` (directory `0700`, files `0600`). `host.json` holds the stable `host_id`. `host-cert.pem` and `host-key.pem` hold the node's ECDSA P-256 identity (self-signed, 20 years). Each `peers/PEER_ID.json` holds one paired device: its scopes, its extdisplay PSK (16 bytes), and, for `compute`, the certificate it presents.
 - `add` prints a `locachy-pair-v1:` token once. It contains the client's certificate and private key (for `compute`), so copy it to the client once. The node does not keep the private key.
+- `add --psk-stdin` reads the extdisplay PSK from standard input, as one line of 32 hex characters, instead of `--psk-hex`, so the key never appears on a command line. Anything else on standard input is refused with the reason. The extended display's receiver saves a host this way (`--scope extdisplay --no-client-cert`) when you accept it after it typed the pairing code, or when you remember it on the cable, and uses it at once.
 - A paired device stays trusted until `revoke` removes its file. Nothing re-pairs automatically. Revocation takes effect at the next connection: the compute server rebuilds its trust store when the store changes, and the extended-display broker reads the store on each attempt.
 - Scopes are separate. An `extdisplay`-only device is refused by the compute API, and a `compute`-only device cannot open an extended-display session.
 

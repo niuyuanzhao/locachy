@@ -1,23 +1,39 @@
-/* The extended-display broker (extdisplay-broker, tools/EXTDISPLAY.md): its control lines
- * with the frontend, the frozen cable TLS profile, the pairing code and the
- * TLS pump. extdisplay-broker-tls.c implements everything below that does not touch
- * namespaces, so the tests can run it on loopback. */
+/* Extended-display control lines, TLS profile v2 and DNS-SD values.
+ * The broker, sender and loopback tests share extdisplay-broker-tls.c. */
 #ifndef LOCACHY_EXTDISPLAY_BROKER_PROTOCOL_H
 #define LOCACHY_EXTDISPLAY_BROKER_PROTOCOL_H
 
 #include <stddef.h>
 
-/* Same-version parent/child control: one ASCII line per SOCK_SEQPACKET.
- * Request: snapshot (subscribes on first use), pair NAME INDEX ADDRESS,
- * cancel, release. Snapshot reply: iface NAME DRIVER CARRIER INDEX ADDRESS
- * (zero or more), end. A changed notification calls for another snapshot.
- * Pair progress: preparing NAME STEP; then who may connect, before ready:
- * host peer HOSTNAME for each paired host (the rest of the line, its stored
- * name) and host code when a new host may pair with the advertised code;
- * ready NAME LINKLOCAL PORT before paired (one SCM_RIGHTS stream). Attempt
- * end: ended REASON. */
+/* Same-version frontend → broker, one ASCII line per SOCK_SEQPACKET:
+ *   snapshot (subscribes), pair NAME INDEX ADDRESS, choose SLOT,
+ *   drop SLOT released, cancel (cable only), release, lan start, lan stop;
+ *   pair open, pair cancel, pair accept, pair decline (the LAN pairing window);
+ *   remember SLOT, remember accept SLOT, remember decline SLOT (a cable guest
+ *   that authenticated with the session code).
+ * Broker → frontend:
+ *   iface NAME DRIVER CARRIER INDEX ADDRESS (zero or more), end, changed;
+ *   preparing NAME STEP, host peer HOSTNAME, host code, ready NAME LINKLOCAL PORT;
+ *   lan off, lan waiting, lan listening IFNAME[ IFNAME…], lan refused tor,
+ *   lan failed TEXT;
+ *   candidate SLOT cable PEERID NAME, candidate SLOT cable session,
+ *   or candidate SLOT lan PEERID NAME;
+ *   candidate-request SLOT, candidate-gone SLOT, paired (one SCM_RIGHTS stream),
+ *   session-ended SLOT peer-closed|released|replaced|error;
+ *   ended REASON (cable only), error TEXT, error retry TEXT;
+ *   pair code DIGITS SECONDS (the window is open: its 8 digits and the whole
+ *   seconds left; sent again when a sender waiting for the person leaves),
+ *   pair wrong N (1 to 4), pair name NAME (a sender typed the code: accept or
+ *   decline), pair saved PEERID NAME, pair closed timeout|cancelled|declined|
+ *   limit|lan-off, pair failed TEXT (each of the last three ends the window);
+ *   remember name SLOT NAME, remember saved SLOT PEERID NAME,
+ *   remember failed SLOT TEXT.
+ * Names at the end of a line may contain spaces. Pairing commands that cross
+ * the end of a window or of their slot are ignored, like choose. */
 #define EXTDISPLAY_BROKER_LINE_MAX 512
 #define EXTDISPLAY_BROKER_SCAN_MAX 16
+#define EXTDISPLAY_BROKER_SLOTS 8
+#define EXTDISPLAY_BROKER_LAN_MAX 4
 
 /* A refusal is "error TEXT". Its class comes first: a refusal the frontend
  * may retry on its own (a lease still settling, a link not ready yet) is
@@ -28,15 +44,27 @@
 #define EXTDISPLAY_BROKER_ERROR "error "
 #define EXTDISPLAY_BROKER_RETRY "retry "
 
-/* The listener's TCP port inside the session namespace. The sender is run
- * with --port; this is the value the frontend shows next to the address. */
+/* Link-local TCP listener and multicast DNS ports, on either link. */
 #define EXTDISPLAY_BROKER_PORT 27183
+#define EXTDISPLAY_DISCOVERY_PORT 5353
+#define EXTDISPLAY_DISCOVERY_INSTANCE_BYTES 8
 
-/* TLS 1.2, TLS_PSK_WITH_AES_128_GCM_SHA256 (0x00A8), identity and ALPN. */
-#define EXTDISPLAY_BROKER_IDENTITY "locachy-extdisplay-v1"
-#define EXTDISPLAY_BROKER_ALPN "locachy-extdisplay-v1"
-#define EXTDISPLAY_BROKER_CIPHER "PSK-AES128-GCM-SHA256"
-#define EXTDISPLAY_BROKER_CIPHER_ID 0x00A8
+/* TLS 1.2 only: forward-secret PSK, no certificates or resumption. */
+#define EXTDISPLAY_BROKER_ALPN "locachy-extdisplay-v2"
+#define EXTDISPLAY_BROKER_CIPHER "ECDHE-PSK-CHACHA20-POLY1305"
+#define EXTDISPLAY_BROKER_CIPHER_ID 0xCCAC
+#define EXTDISPLAY_BROKER_GROUPS "X25519:P-256"
+#define EXTDISPLAY_BROKER_SESSION_IDENTITY "locachy-session"
+#define EXTDISPLAY_BROKER_IDENTITY_LABEL "locachy-extdisplay-identity"
+#define EXTDISPLAY_BROKER_TAG_LABEL "locachy-extdisplay-tag"
+#define EXTDISPLAY_BROKER_NONCE_BYTES 16
+#define EXTDISPLAY_BROKER_IDENTITY_LEN 65 /* p + 32 nonce hex + 32 HMAC hex */
+#define EXTDISPLAY_BROKER_TAG_HEX_LEN 16
+#define EXTDISPLAY_BROKER_TAG_BYTES (EXTDISPLAY_BROKER_TAG_HEX_LEN / 2)
+#define EXTDISPLAY_DISCOVERY_SERVICE "_locachy-ext._tcp"
+#define EXTDISPLAY_DISCOVERY_VERSION "pv=4"
+#define EXTDISPLAY_DISCOVERY_TAGS_PER_KEY 15
+#define EXTDISPLAY_DISCOVERY_TAG_KEYS 3
 
 /* The pairing secret: 16 random bytes as RFC 4648 base32, 26 symbols (the
  * last carries 3 bits and two zero bits), uppercase, in groups of 4. */
@@ -48,10 +76,9 @@
 /* Long-term paired peers loaded from /etc/locachy/peers/peers/ JSON files. */
 #define EXTDISPLAY_BROKER_MAX_PEERS 32
 #define EXTDISPLAY_BROKER_PEER_ID_MAX 48 /* "locachy-peer-" + up to 32 hex + NUL */
-#define EXTDISPLAY_BROKER_HOST_ID_MAX 33 /* up to 32 hex + NUL */
 #define EXTDISPLAY_BROKER_HOST_NAME 65 /* a paired host's name: 1..64 printable ASCII + NUL */
 
-/* Waiting for the sender: from the listener starting to a finished handshake. */
+/* Idle timeout: from listener start, or the last authenticated slot leaving. */
 #ifdef EXTDISPLAY_BROKER_TEST_ATTEMPT_SECONDS
 #define EXTDISPLAY_BROKER_ATTEMPT_SECONDS EXTDISPLAY_BROKER_TEST_ATTEMPT_SECONDS
 #else
@@ -63,43 +90,51 @@
 /* Pump buffers, per direction. */
 #define EXTDISPLAY_BROKER_PUMP_BUFFER (64 * 1024)
 
-/* Encode the advertised code; 0 on success. The macOS sender decodes it. */
+/* Encode the advertised code; 0 on success. */
 int extdisplay_broker_code_encode(const unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES], char *text, size_t size);
 
 #ifndef EXTDISPLAY_BROKER_NO_OPENSSL
 #include <openssl/ssl.h>
 
-/* One persistent paired peer's PSK identity and 128-bit key. */
-struct extdisplay_broker_peer_key {
-    char identity[EXTDISPLAY_BROKER_PEER_ID_MAX];
-    unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES];
-};
-
-/* The key of the current attempt (plus any long-term paired peers), held by
- * the server context (app data). Zero-initialized structs remain valid. */
+/* The current session key (if set) and validated paired peers' PSKs.
+ * Peer indices refer to load order, not discovery tag order. */
 struct extdisplay_broker_key {
     unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES];
     int set;
-    struct extdisplay_broker_peer_key peers[EXTDISPLAY_BROKER_MAX_PEERS];
+    unsigned char peers[EXTDISPLAY_BROKER_MAX_PEERS][EXTDISPLAY_BROKER_KEY_BYTES];
     int peer_count;
 };
 
-/* Library setup without the system openssl.cnf, so the profile is exactly
- * the one below whatever the distribution configures. */
+enum { EXTDISPLAY_BROKER_NO_MATCH = -1, EXTDISPLAY_BROKER_SESSION = -2 };
+/* Derive a NUL-terminated paired identity or the binary tag for a nonce.
+ * Both return 0 on success, -1 on crypto failure. */
+int extdisplay_broker_identity(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
+                               const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
+                               char out[EXTDISPLAY_BROKER_IDENTITY_LEN + 1]);
+int extdisplay_broker_tag(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
+                          const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
+                          unsigned char out[EXTDISPLAY_BROKER_TAG_BYTES]);
+/* Return the matching peer index, SESSION for the enabled session key, or
+ * NO_MATCH. A well-formed paired identity is compared against every peer. */
+int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, const char *identity);
+
+/* Library setup without the system openssl.cnf. */
 int extdisplay_broker_tls_init(void);
-/* A server context for exactly the cable profile; key stays owned by the
- * caller and must outlive the context. NULL on any failure. */
-SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key);
-/* Server handshake on a connected non-blocking socket, bounded by the
- * monotonic deadline in milliseconds. 0 when the handshake finished and the
- * negotiated version, suite, ALPN and identity are the profile's. */
-int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms);
-/* Bytes both ways between the TLS session and the plaintext stream until
- * either side ends, or stop (-1: none) becomes readable or hangs up, which
- * sends close_notify; bounded buffers. 0 on an orderly end.
- * When detail is non-NULL and detail_size > 0, records a short ASCII reason
- * describing why the pump ended. */
-int extdisplay_broker_pump(SSL *ssl, int tcp, int plain, int stop, char *detail, size_t detail_size);
+/* Pass exactly one of key (server, must outlive the context) or callback (client). */
+SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key, SSL_psk_client_cb_func callback);
+/* Check the negotiated profile before any application I/O; 0 on success. */
+int extdisplay_broker_tls_check(SSL *ssl);
+/* Bounded server handshake on a nonblocking socket. On success return 0 and,
+ * when non-NULL, store the matched peer index or SESSION in authenticated.
+ * Use a fresh SSL from the server context; this operation owns its message callback. */
+int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms, int *authenticated);
+/* Nonblocking form of tls_accept. Initialize a fresh SSL on a nonblocking
+ * fd, then step it with stable per-handshake storage until completion.
+ * The step returns POLLIN/POLLOUT to retry, 0 when authenticated, -1 on
+ * failure (with a reason that never contains data from the peer). */
+struct extdisplay_broker_handshake { int peer; size_t wire_len; };
+int extdisplay_broker_tls_begin(SSL *ssl, int fd, struct extdisplay_broker_handshake *handshake);
+int extdisplay_broker_tls_step(SSL *ssl, struct extdisplay_broker_handshake *handshake, const char **reason);
 #endif
 
 #endif

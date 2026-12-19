@@ -8,7 +8,13 @@
 #include <netinet/in.h>
 #include <sys/types.h>
 
-#include "extdisplay-broker-protocol.h"
+#include "extdisplay-discovery.h"
+
+#ifndef SO_BINDTOIFINDEX
+#define SO_BINDTOIFINDEX 62
+#endif
+
+enum { BROKER_LISTENERS = 1 + EXTDISPLAY_BROKER_LAN_MAX }; /* cable is ID 0 */
 
 /* glibc's net/if.h stops at IFF_DYNAMIC; linux/if.h, which has the rest,
  * conflicts with it. The kernel's value (include/uapi/linux/if.h). */
@@ -59,6 +65,20 @@
 #else
 #define BROKER_TB_PCI_DIR "/sys/bus/pci/drivers/thunderbolt"
 #endif
+/* The one save path for pairing and remember (link/locachy-pair). */
+#ifdef EXTDISPLAY_BROKER_TEST_PAIR_TOOL
+#define BROKER_PAIR_TOOL EXTDISPLAY_BROKER_TEST_PAIR_TOOL
+#elif defined(EXTDISPLAY_BROKER_TEST_DRIVER)
+#define BROKER_PAIR_TOOL "/nonexistent/locachy-test-pair"
+#else
+#define BROKER_PAIR_TOOL "/usr/local/bin/locachy-pair"
+#endif
+/* How long a pairing window stays open (extdisplay-pair.h). */
+#ifdef EXTDISPLAY_BROKER_TEST_PAIR_SECONDS
+#define BROKER_PAIR_SECONDS EXTDISPLAY_BROKER_TEST_PAIR_SECONDS
+#else
+#define BROKER_PAIR_SECONDS EXTDISPLAY_PAIR_SECONDS
+#endif
 #ifdef EXTDISPLAY_BROKER_TEST_TB_BUS_DIR
 #define BROKER_TB_BUS_DIR EXTDISPLAY_BROKER_TEST_TB_BUS_DIR
 #elif defined(EXTDISPLAY_BROKER_TEST_DRIVER)
@@ -70,7 +90,7 @@
 
 /* extdisplay-broker-net.c */
 struct link_info {
-    int ifindex;
+    int ifindex, enslaved;
     unsigned flags;     /* IFF_* */
     unsigned short type; /* ARPHRD_* */
     char name[IFNAMSIZ];
@@ -81,6 +101,12 @@ struct link_info {
 };
 
 int nl_open(unsigned groups);
+/* Qualifying link-local LAN endpoints in ascending ifindex. Returns count or -1. */
+int nl_lan_links(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
+                 void (*log)(const char *, ...));
+/* netns is -1 when already in the owning namespace. Returns fd or -1; a
+ * separate stranded result means the caller must terminate without using it. */
+int listener_open(int netns, int home_ns, const struct extdisplay_endpoint *link, int *stranded);
 /* One interface or, for ifindex 0, a dump. Returns the count or -1. */
 int nl_links(int nl, int ifindex, struct link_info *links, int max);
 /* Into the namespace of netns_fd; pattern (with %d) only when the name is
@@ -111,20 +137,48 @@ int sysfs_ifindex(const char *name);
 int valid_ifname(const char *name);
 int format_hwaddr(const struct link_info *info, char *out, size_t size);
 
-/* extdisplay-broker-pump.c */
+/* extdisplay-broker-pump.c
+ *
+ * Pairing and remember lines, one per SOCK_SEQPACKET packet, besides the
+ * listen/hold/activate/drop/forget lobby lines. Hex is lowercase; NAME is the
+ * rest of the line, 1-64 printable ASCII.
+ * Broker → pump:
+ *   pair-open NONCEHEX RECORDHEX: open the window, or replace its record; the
+ *     record is the SPAKE2+ registration record for the offer nonce NONCEHEX,
+ *     the only nonce a pairing frame may carry (else pair-refused stale);
+ *   pair-close: the window ended: refuse new pairing frames (closed) and end
+ *     every pairing slot not yet told pair-done or pair-decline;
+ *   pair-done SLOT HOSTID PEERID PSKHEX NAME, pair-decline SLOT: the person's
+ *     answer for the slot of pair-name (NAME is the receiver's); that slot
+ *     writes its sealed pair-done frame, closes and frees itself;
+ *   remember SLOT: write {"type":"remember"} to that held session-code slot;
+ *   remembered SLOT HOSTID PEERID PSKHEX NAME: write the remembered frame;
+ *   peers + SCM_RIGHTS of a sealed memfd: the full PSK table in load order,
+ *     16 bytes per peer; it only grows, so earlier indices keep their peer.
+ * Pump → broker:
+ *   pair-name SLOT NAME: the code matched and the box opened; at most one
+ *     slot at a time (others are refused busy);
+ *   pair-wrong SLOT: a slot that received pair-verify ended without a valid
+ *     confirmation (a wrong confirmP, end of stream or its deadline), before
+ *     its pair-gone. It counts toward the window's EXTDISPLAY_PAIR_ATTEMPTS,
+ *     not toward the per-source handshake limit;
+ *   pair-gone SLOT REASON: a pairing slot ended before pair-done or
+ *     pair-decline (exactly once per such slot); the broker answers
+ *     forget SLOT, as for gone;
+ *   remember-name SLOT NAME: the held slot's answer to remember; an empty
+ *     NAME (or none) is a sender that cannot store a credential. */
 struct pump_args {
-    int netns;      /* session namespace */
-    int ifindex;    /* the leased device there */
-    struct in6_addr linklocal;
-    int plain;      /* plaintext stream end */
     int status;     /* SOCK_SEQPACKET to the broker */
     uid_t uid;
     gid_t gid;
     pid_t parent;
-    long long deadline_ms;
     struct extdisplay_broker_key key;
 };
 /* Runs in the forked child and never returns. */
 void pump_main(struct pump_args *args) __attribute__((noreturn));
+#ifdef EXTDISPLAY_BROKER_TEST_LOOPBACK
+/* Run the real pump loop without sandboxing for the local TLS relay test. */
+int extdisplay_broker_pump_test(struct extdisplay_broker_key *key, int status);
+#endif
 
 #endif

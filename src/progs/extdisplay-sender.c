@@ -1,4 +1,4 @@
-/* The Linux extended-display sender: one paired TLS stream, one output. */
+/* The Linux extended-display sender: one paired TLS connection, one active output. */
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -15,14 +15,24 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <avahi-common/error.h>
+#include <avahi-common/simple-watch.h>
+#include <avahi-core/core.h>
+#include <avahi-core/log.h>
+#include <avahi-core/lookup.h>
+#include <net/if.h>
 #include <openssl/err.h>
+#include <openssl/rand.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include "base.h"
+#include "config.h"
 #include "exec.h"
 #include "extdisplay-broker-protocol.h"
 #include "extdisplay-encode.h"
+#include "extdisplay-pair.h"
+#include "extdisplay-protocol.h"
 #include "file-io.h"
 #include "json-helpers.h"
 #include "monitor-layout.h"
@@ -43,8 +53,8 @@
 
 enum { HELLO_MS = 5000, PING_MS = 2000, IDLE_MS = 8000, OUTPUT_MS = 3000,
        QUEUE_MAX = 32, POINTER_EXTENT = 65535 };
-enum phase { WAIT_HELLO, STARTING, STREAMING };
-enum close_reason { RUNNING, PEER_CLOSING, TLS_EOF, FRAME_LIMIT };
+enum phase { WAIT_HELLO, HELD, STARTING, STREAMING };
+enum close_reason { RUNNING, PEER_CLOSING, TLS_EOF, FRAME_LIMIT, REPLACED };
 /* What the receiver still lacks, cleared once an access unit is encoded: nothing,
  * the newest capture (wl.latest), or a keyframe ("kf"). */
 enum owed { OWE_NONE, OWE_LATEST, OWE_KEYFRAME };
@@ -54,15 +64,19 @@ static const char *const input_names[INPUT_COUNT] = { "pointer", "button", "scro
 struct options {
     char host[NI_MAXHOST];
     char port[6];
-    char *peer, *code, *output, *gamepad;
-    const char *peers;
+    char *peer, *code, *output, *gamepad, *pair;
+    const char *peers, *nonce, *name;
     enum extdisplay_codec codec;
-    int sw, synthetic;
+    int sw, synthetic, request, peers_given;
     unsigned frames;
 };
 
+/* The held-phase remember exchange: asked (a name was sent, remembered may
+ * follow) or answered (done, or answered without a name). */
+enum remember { REMEMBER_NONE, REMEMBER_NAMED, REMEMBER_DONE };
+
 struct credentials {
-    char identity[PSK_MAX_IDENTITY_LEN + 1];
+    char identity[EXTDISPLAY_BROKER_IDENTITY_LEN + 1];
     unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES];
 };
 
@@ -104,6 +118,7 @@ struct sender {
     struct credentials credentials;
     enum phase phase;
     enum close_reason closing;
+    enum remember remember;
     int fd, sig, stop;
     SSL *ssl;
     struct extdisplay_parser parser;
@@ -117,7 +132,12 @@ struct sender {
     double scale;
     struct extdisplay_encoder *encoder;
     enum owed owed;
-    unsigned frames;
+    /* The receiver's hello had "frameAck":true: at most EXTDISPLAY_FRAME_WINDOW
+     * video frames go out without its frameShown (unacked). */
+    int frame_ack;
+    unsigned unacked;
+    /* --synthetic: frames encoded, pictures made, and the picture the last frame carried. */
+    unsigned frames, pictures, last_picture;
     struct desktop wl;
     struct { uint32_t device, code, injected; } keys[32];
     size_t nkeys;
@@ -188,34 +208,18 @@ static unsigned int psk_client(SSL *ssl, const char *hint, char *identity, unsig
     return sizeof cred->psk;
 }
 
-static int connect_tls(struct sender *s)
+/* A nonblocking TCP connection to HOST:PORT in s->fd, within deadline. */
+static int connect_tcp(struct sender *s, const struct base_deadline *deadline)
 {
-    /* ALPN is a length-prefixed vector. Derive the length from the broker name. */
-    unsigned char alpn[] = "\0" EXTDISPLAY_BROKER_ALPN;
-    alpn[0] = sizeof alpn - 2;
-    if (OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) != 1) return tls_error("initialize TLS");
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) return tls_error("initialize TLS");
-    SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
-    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
-    SSL_CTX_set_security_level(ctx, 2);
-    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) ||
-        !SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION) || !SSL_CTX_set_ciphersuites(ctx, "") ||
-        !SSL_CTX_set_cipher_list(ctx, EXTDISPLAY_BROKER_CIPHER) || SSL_CTX_set_alpn_protos(ctx, alpn, sizeof alpn - 1)) {
-        SSL_CTX_free(ctx);
-        return tls_error("configure TLS 1.2 PSK");
-    }
-    SSL_CTX_set_psk_client_callback(ctx, psk_client);
-    struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + HELLO_MS };
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV }, *list;
     int r = getaddrinfo(s->options.host, s->options.port, &hints, &list);
-    if (r) { SSL_CTX_free(ctx); return error(gai_strerror(r)); }
+    if (r) return error(gai_strerror(r));
     int saved = ECONNREFUSED;
-    for (struct addrinfo *a = list; a && !s->stop && base_deadline_left_ms(&deadline) > 0; a = a->ai_next) {
+    for (struct addrinfo *a = list; a && !s->stop && base_deadline_left_ms(deadline) > 0; a = a->ai_next) {
         int fd = socket(a->ai_family, a->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a->ai_protocol);
         if (fd < 0) { saved = errno; continue; }
         r = connect(fd, a->ai_addr, a->ai_addrlen);
-        if (r < 0 && errno == EINPROGRESS && wait_socket(s, fd, POLLOUT, &deadline) == 0) {
+        if (r < 0 && errno == EINPROGRESS && wait_socket(s, fd, POLLOUT, deadline) == 0) {
             int status;
             socklen_t len = sizeof status;
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &status, &len) == 0) { errno = status; r = status ? -1 : 0; }
@@ -225,12 +229,27 @@ static int connect_tls(struct sender *s)
         close(fd);
     }
     freeaddrinfo(list);
-    if (s->fd >= 0) s->ssl = SSL_new(ctx);
+    if (s->fd >= 0) return 0;
+    if (!s->stop) fprintf(stderr, TAG ": cannot connect to %s: %s\n", s->options.host, strerror(saved));
+    return -1;
+}
+
+static int connect_tls(struct sender *s)
+{
+    if (extdisplay_broker_tls_init() < 0) return tls_error("initialize TLS");
+    SSL_CTX *ctx = extdisplay_broker_tls_context(NULL, psk_client);
+    if (!ctx) return tls_error("configure TLS 1.2 PSK");
+    struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + HELLO_MS };
+    int r;
+    if (connect_tcp(s, &deadline) == 0) s->ssl = SSL_new(ctx);
     SSL_CTX_free(ctx);
-    if (s->fd < 0) {
-        if (!s->stop) fprintf(stderr, TAG ": cannot connect to %s: %s\n", s->options.host, strerror(saved));
-        return -1;
-    }
+    if (s->fd < 0) return -1;
+    if (s->options.peer) {
+        unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES];
+        if (RAND_bytes(nonce, sizeof nonce) != 1 ||
+            extdisplay_broker_identity(s->credentials.psk, nonce, s->credentials.identity) < 0)
+            return tls_error("derive the paired TLS identity");
+    } else strcpy(s->credentials.identity, EXTDISPLAY_BROKER_SESSION_IDENTITY);
     if (!s->ssl || !SSL_set_fd(s->ssl, s->fd) || !SSL_set_app_data(s->ssl, &s->credentials)) return tls_error("set up TLS connection");
     for (;;) {
         ERR_clear_error();
@@ -242,13 +261,8 @@ static int connect_tls(struct sender *s)
         if (!wanted || wait_socket(s, s->fd, wanted, &deadline) < 0)
             return s->stop ? -1 : tls_error("TLS handshake");
     }
-    const SSL_CIPHER *cipher = SSL_get_current_cipher(s->ssl);
-    const unsigned char *selected = NULL;
-    unsigned n = 0;
-    SSL_get0_alpn_selected(s->ssl, &selected, &n);
-    if (SSL_version(s->ssl) != TLS1_2_VERSION || !cipher || SSL_session_reused(s->ssl) ||
-        strcmp(SSL_CIPHER_get_name(cipher), EXTDISPLAY_BROKER_CIPHER) || !selected ||
-        n != alpn[0] || memcmp(selected, alpn + 1, n)) return error("Receiver did not negotiate the extended-display TLS profile");
+    if (extdisplay_broker_tls_check(s->ssl) < 0)
+        return error("Receiver did not negotiate the extended-display TLS profile");
     s->read_wait = POLLIN;
     s->write_wait = POLLOUT;
     return 0;
@@ -257,7 +271,9 @@ static int connect_tls(struct sender *s)
 static int queue_frame(struct sender *s, const void *data, size_t len, int video)
 {
     if (!video) len = strlen(data);
-    if (!len || len > (video ? EXTDISPLAY_WIRE_MAX : EXTDISPLAY_CONTROL_MAX) || s->queued >= QUEUE_MAX)
+    /* Leave room for release/closing even when the running queue is full. */
+    if (!len || len > (video ? EXTDISPLAY_WIRE_MAX : EXTDISPLAY_CONTROL_MAX) ||
+        s->queued >= QUEUE_MAX + (unsigned)(s->stop || s->closing))
         return error("Invalid or backed-up outgoing frame queue");
     struct out_frame *f = malloc(sizeof *f + 4 + len);
     if (!f) return error("Cannot allocate outgoing frame");
@@ -307,6 +323,40 @@ static int write_tls(struct sender *s)
     return 0;
 }
 
+/* This sender's name for a receiver: --name, else this machine's name as a
+ * label (the one source, extdisplay-protocol.c). -1 when nothing is left. */
+static int own_name(const struct sender *s, char name[EXTDISPLAY_BROKER_HOST_NAME])
+{
+    if (!s->options.name) return extdisplay_host_name(name, EXTDISPLAY_BROKER_HOST_NAME) ? 0 : -1;
+    base_copy_z(name, EXTDISPLAY_BROKER_HOST_NAME, s->options.name);
+    return 0;
+}
+
+/* A pairing or remember result, stored where --peer reads it:
+ * DIR/client/PEER_ID/peer.json (private directories, written atomically). */
+static int store_credential(const struct sender *s, const struct extdisplay_pair_credential *c, const char *own)
+{
+    char dir[PATH_MAX], path[PATH_MAX], self[2 * EXTDISPLAY_BROKER_HOST_NAME + 2], host[sizeof self], text[1024];
+    int n = -1;
+    errno = ENAMETOOLONG;
+    if (s->options.peers[0] != '/') errno = EINVAL;
+    else if ((size_t)snprintf(dir, sizeof dir, "%s/client/%s", s->options.peers, c->peer) < sizeof dir &&
+             base_path_join(path, sizeof path, dir, "peer.json") == 0 &&
+             extdisplay_pair_quote(own, self, sizeof self) == 0 && extdisplay_pair_quote(c->name, host, sizeof host) == 0)
+        n = snprintf(text, sizeof text, "{\"version\":1,\"host_id\":\"%s\",\"host_cert_sha256\":\"\",\"peer_id\":\"%s\","
+                     "\"name\":%s,\"scopes\":[\"extdisplay\"],\"extdisplay_identity\":\"locachy-peer-%s\","
+                     "\"extdisplay_psk_hex\":\"%s\",\"extdisplay_code\":\"\",\"client_cert_sha256\":\"\",\"host_name\":%s}\n",
+                     c->host, c->peer, self, c->peer, c->psk, host);
+    int rc = n > 0 && (size_t)n < sizeof text && base_mkdir_p(dir, 0700) == 0 &&
+             conf_write_atomic(path, text, (size_t)n, 0600) == 0 ? 0 : -1;
+    int saved = errno;
+    OPENSSL_cleanse(text, sizeof text);
+    if (rc < 0)
+        fprintf(stderr, TAG ": cannot store the credential under %s: %s\n", s->options.peers,
+                saved == EINVAL ? "the peers directory must be an absolute path" : strerror(saved));
+    return rc;
+}
+
 static int number(struct json_object *j, const char *name, double min, double max, double *out)
 {
     struct json_object *v = jobj_get(j, name);
@@ -317,15 +367,25 @@ static int number(struct json_object *j, const char *name, double min, double ma
     return 0;
 }
 
-static int encode(struct sender *s, const struct wl_image *image)
+/* The owed picture (the newest; a keyframe when one was asked for) is encoded and
+ * queued when a frame may go: none is being written, the window has room, and the
+ * synthetic frame limit is not reached. Otherwise it stays owed, replaced by newer ones. */
+static int send_owed(struct sender *s)
 {
     const unsigned char *data;
     size_t len;
-    int r = extdisplay_encode_frame(s->encoder, image->px, image->w, s->owed == OWE_KEYFRAME, &data, &len);
+    if (s->phase != STREAMING || !s->owed || !s->wl.latest || s->video_pending ||
+        (s->frame_ack && s->unacked >= EXTDISPLAY_FRAME_WINDOW) ||
+        (s->options.frames && s->frames == s->options.frames)) return 0;
+    int r = extdisplay_encode_frame(s->encoder, s->wl.latest->px, s->wl.latest->w, s->owed == OWE_KEYFRAME, &data, &len);
     if (r <= 0) return r ? error("Video encoding failed") : 0;
     s->owed = OWE_NONE;
     if (queue_frame(s, data, len, 1) < 0) return -1;
-    if (s->options.synthetic) s->frames++;
+    if (s->frame_ack) s->unacked++;
+    if (s->options.synthetic) {
+        s->frames++;
+        s->last_picture = s->pictures;
+    }
     return 0;
 }
 
@@ -419,9 +479,9 @@ static void capture_ready(struct wl_capture *c, int resized)
         im = scaled;
     }
     s->wl.latest = im;
-    /* One video frame is written at a time: a capture arriving during a write stays owed. */
+    /* A capture arriving during a write or with the window full stays owed, until a newer one. */
     if (s->owed == OWE_NONE) s->owed = OWE_LATEST;
-    if (!s->video_pending && encode(s, im) < 0) s->wl.failed = 1;
+    if (send_owed(s) < 0) s->wl.failed = 1;
 }
 
 static void capture_failed(struct wl_capture *c) { ((struct sender *)c->ctx)->wl.failed = 1; }
@@ -611,10 +671,67 @@ static int receive(void *data, const unsigned char *payload, size_t len)
     int r = 0;
     s->last_rx = base_monotonic_ms();
     if (!type) r = -1;
-    else if (s->phase == WAIT_HELLO) {
+    else if (!strcmp(type, "held") || !strcmp(type, "replaced")) {
+        int held = !strcmp(type, "held");
+        const char *name = jobj_str_strict(j, held ? "showing" : "by");
+        size_t n = name ? strlen(name) : 0;
+        if (!name || n >= EXTDISPLAY_BROKER_HOST_NAME || json_object_object_length(j) != 2 ||
+            held != (s->phase < STARTING)) r = -1;
+        for (size_t i = 0; !r && i < n; i++)
+            if (name[i] < 0x20 || name[i] > 0x7e) r = -1;
+        if (!r && held) {
+            /* TRANSLATORS: Leave the --request option name unchanged. */
+            if (n) fprintf(stderr, _("Receiver is showing %s; waiting (--request to take over)"), name);
+            /* TRANSLATORS: Leave the --request option name unchanged. */
+            else fputs(_("Receiver is waiting to choose a host (--request to take over)"), stderr);
+            fputc('\n', stderr);
+            if (s->phase == WAIT_HELLO && s->options.request)
+                r = queue_frame(s, EXTDISPLAY_REQUEST_JSON, 0, 0);
+            s->phase = HELD;
+        } else if (!r) {
+            if (n) fprintf(stderr, _("Receiver switched to %s"), name);
+            else fputs(_("Receiver switched to another host"), stderr);
+            fputc('\n', stderr);
+            s->closing = REPLACED;
+        }
+    } else if (!strcmp(type, "remember")) {
+        /* Held, once: our name when a peers directory was given (we can store
+         * the result), else the empty name (we cannot). */
+        char name[EXTDISPLAY_BROKER_HOST_NAME] = "", quoted[2 * EXTDISPLAY_BROKER_HOST_NAME + 2];
+        char text[sizeof quoted + sizeof "{\"type\":\"remember-name\",\"name\":}"];
+        if (s->phase != HELD || s->remember != REMEMBER_NONE || json_object_object_length(j) != 1) r = -1;
+        else {
+            if (s->options.peers_given && own_name(s, name) < 0)
+                fputs(TAG ": no printable host name to be remembered by; use --name NAME\n", stderr);
+            r = extdisplay_pair_quote(name, quoted, sizeof quoted) < 0 ? -1 :
+                snprintf(text, sizeof text, "{\"type\":\"remember-name\",\"name\":%s}", quoted) >= (int)sizeof text ? -1 :
+                queue_frame(s, text, 0, 0);
+            s->remember = name[0] ? REMEMBER_NAMED : REMEMBER_DONE;
+        }
+    } else if (!strcmp(type, "remembered")) {
+        /* Stored like a pairing result; this connection stays a session-code one. */
+        struct extdisplay_pair_credential c;
+        char name[EXTDISPLAY_BROKER_HOST_NAME];
+        if (s->remember != REMEMBER_NAMED || extdisplay_pair_credential_parse(j, &c) < 0 || own_name(s, name) < 0) r = -1;
+        else {
+            s->remember = REMEMBER_DONE;
+            if (store_credential(s, &c, name) == 0) {
+                /* TRANSLATORS: %1$s is the receiver's name, %2$s the peer ID for --peer. */
+                fprintf(stderr, _("Remembered by %1$s (peer %2$s)"), c.name, c.peer);
+                fputc('\n', stderr);
+            }
+        }
+        OPENSSL_cleanse(&c, sizeof c);
+    } else if (!strcmp(type, "frameShown")) {
+        /* The receiver is done with one more video frame: presented or dropped. */
+        if (json_object_object_length(j) != 1) r = error("Invalid frameShown from the receiver");
+        else if (!s->frame_ack) r = error("Receiver sent frameShown without announcing frameAck in its hello");
+        else if (!s->unacked) r = error("Receiver acknowledged more video frames than were sent");
+        else s->unacked--;
+    } else if (s->phase < STARTING) {
         int64_t width, height, fps;
-        struct json_object *codecs = jobj_arr(j, "videoCaps");
-        if (jobj_int_range(j, "pv", 3, 3, NULL) ||
+        struct json_object *codecs = jobj_arr(j, "videoCaps"), *ack = jobj_get(j, "frameAck");
+        if ((ack && !json_object_is_type(ack, json_type_boolean)) || jobj_int_range(j, "pv", 3, 3, NULL) ||
             jobj_int_range(j, "locachy", EXTDISPLAY_SENDER_VERSION, EXTDISPLAY_SENDER_VERSION, NULL) ||
             jobj_int_range(j, "pixelsWide", 1, UINT32_MAX, &width) || jobj_int_range(j, "pixelsHigh", 1, UINT32_MAX, &height) ||
             jobj_int_range(j, "displayMaxFrameRate", 1, UINT32_MAX, &fps) || number(j, "scale", 0.5, 4, &s->scale) ||
@@ -630,6 +747,8 @@ static int receive(void *data, const unsigned char *payload, size_t len)
                     s->codecs |= EXTDISPLAY_VCAP_HEVC;
             }
             if (!r) {
+                /* Without it, today's pacing: one frame written at a time, at the frame rate. */
+                s->frame_ack = ack && json_object_get_boolean(ack);
                 s->config = (struct extdisplay_encode_cfg){
                     .width = (uint32_t)(width > EXTDISPLAY_DIM_MAX ? EXTDISPLAY_DIM_MAX : width < 64 ? 64 : width) & ~1u,
                     .height = (uint32_t)(height > EXTDISPLAY_DIM_MAX ? EXTDISPLAY_DIM_MAX : height < 64 ? 64 : height) & ~1u,
@@ -867,14 +986,14 @@ static int session_loop(struct sender *s)
         if (display && wl_display_dispatch_pending(display) < 0) return error("Host Wayland connection failed");
         if (s->wl.failed || (display && !s->wl.capture.session)) return error("Host output capture or output was lost");
         if (s->phase == STARTING) {
-            if (start_stream(s) < 0) return -1;
+            if (start_stream(s) < 0 && !s->stop) return -1;
             continue;
         }
         int64_t now = base_monotonic_ms(), wake = hello_until;
-        int frame_due = 0;
+        int picture_due = 0;
         if (s->phase == WAIT_HELLO) {
-            if (now >= hello_until) return error("Timed out waiting for receiver hello");
-        } else {
+            if (now >= hello_until) return error("Timed out waiting for receiver hello or lobby status");
+        } else if (s->phase == STREAMING) {
             int at_limit = s->options.frames && s->frames == s->options.frames;
             if (at_limit && !s->first) { s->closing = FRAME_LIMIT; break; }
             wake = s->last_rx + IDLE_MS;
@@ -886,13 +1005,14 @@ static int session_loop(struct sender *s)
                 s->next_ping = now + PING_MS;
             }
             if (s->next_ping < wake) wake = s->next_ping;
-            int can_capture = s->options.synthetic || !s->wl.capture.frame || (s->owed && s->wl.latest);
-            if (!s->video_pending && !at_limit && can_capture) {
-                frame_due = now >= s->next_frame;
+            /* A new picture at the frame rate, whether or not a frame may go now (a write
+             * or a full window): only the newest is kept, owed until it may. */
+            if (!at_limit && (s->options.synthetic || (!s->wl.capture.frame && !s->capture_until))) {
+                picture_due = now >= s->next_frame;
                 if (s->next_frame < wake) wake = s->next_frame;
             }
         }
-        int timeout = wake > now ? (int)(wake - now) : 0;
+        int timeout = s->phase == HELD ? -1 : wake > now ? (int)(wake - now) : 0;
         int retry_write = s->first && s->write_wait == POLLIN;
         int retry_read = s->read_wait == POLLOUT;
         fds[TLS].events = retry_write ? POLLIN : retry_read ? POLLOUT : POLLIN | (s->first ? POLLOUT : 0);
@@ -910,10 +1030,13 @@ static int session_loop(struct sender *s)
             if (prep < 0) return error("Cannot prepare host Wayland events");
         }
         int n = wait_fds(s, fds, CHILD + nchild, timeout);
-        if (display && wl_poll_finish(display, fds[WAYLAND].revents, n) < 0) return error("Cannot read host Wayland events");
-        if (n < 0) return error("Polling extended-display session failed");
+        int wl_result = display ? wl_poll_finish(display, fds[WAYLAND].revents, n) : 0;
         if (s->stop) break;
+        if (n < 0) return error("Polling extended-display session failed");
+        if (wl_result < 0) return error("Cannot read host Wayland events");
         gamepad_step(s, fds + CHILD, nchild);
+        unsigned unacked = s->unacked;
+        int writing = s->video_pending;
         /* Read first on ordinary readiness so kf/input precede the next frame. */
         short ready = fds[TLS].revents;
         if (ready & POLLNVAL) return error("Extended-display socket was lost");
@@ -943,42 +1066,307 @@ static int session_loop(struct sender *s)
                     return error("Malformed or unserviceable receiver frame");
             }
         }
-        if (s->phase != STREAMING || s->closing) continue;
+        if (s->closing) break;
         if (s->first && s->write_wait == POLLOUT && s->read_wait != POLLOUT && (ready & POLLOUT) && write_tls(s) < 0) return -1;
-        if (frame_due && !s->video_pending) {
+        /* A frameShown or the end of a write lets the owed picture go now; on a static
+         * screen no newer capture may come at all. */
+        if ((s->unacked < unacked || (writing && !s->video_pending)) && send_owed(s) < 0) return -1;
+        if (picture_due) {
             s->next_frame = base_monotonic_ms() + 1000 / s->config.fps;
-            if (!s->options.synthetic) {
-                /* What is owed of the newest capture goes out before a newer one is asked for;
-                 * on a static screen that newer one may not come at all. */
-                if (s->owed && s->wl.latest) {
-                    if (encode(s, s->wl.latest) < 0) return -1;
-                } else if (!s->wl.capture.frame && !s->capture_until) wl_capture_next_frame(&s->wl.capture);
-            } else {
+            if (!s->options.synthetic) wl_capture_next_frame(&s->wl.capture); /* capture_ready sends or keeps it */
+            else {
                 struct wl_image *im = &s->wl.image;
-                unsigned shift = s->frames * 5u;
+                unsigned shift = ++s->pictures * 5u;
                 for (int y = 0; y < im->h; y++) for (int x = 0; x < im->w; x++)
                     im->px[(size_t)y * im->w + x] = 0xff000000u | (((x + shift) & 255u) << 16) |
                                                     (((y + shift) & 255u) << 8) | ((x ^ y) & 255u);
-                if (encode(s, im) < 0) return -1;
+                s->wl.latest = im;
+                if (s->owed == OWE_NONE) s->owed = OWE_LATEST;
+                if (send_owed(s) < 0) return -1;
             }
         }
     }
+    if (s->closing == REPLACED) return 0;
     if (s->phase != STREAMING && !s->stop) return error("Receiver closed before the video stream started");
     if (s->closing == TLS_EOF) return 0;
 
-    struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + 350 };
-    if (queue_frame(s, "{\"type\":\"closing\"}", 0, 0) < 0) return -1;
-    /* A latched stop must not prevent the final write. */
-    while (s->first) {
-        if (write_tls(s) < 0) return s->closing == PEER_CLOSING ? 0 : -1;
-        if (!s->first) break;
-        struct pollfd p = { s->fd, s->write_wait, 0 };
-        int left = base_deadline_left_ms(&d);
-        if (left <= 0 || poll(&p, 1, left) <= 0)
-            return s->closing == PEER_CLOSING ? 0 : error("Cannot flush closing frame");
+    if (s->phase >= STARTING) {
+        const char *end = s->stop ? "{\"type\":\"release\"}" : "{\"type\":\"closing\"}";
+        struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + 350 };
+        if (queue_frame(s, end, 0, 0) < 0) return -1;
+        /* Preserve any in-flight write; a latched stop must not prevent the final write. */
+        while (s->first) {
+            if (write_tls(s) < 0) return s->closing == PEER_CLOSING ? 0 : -1;
+            if (!s->first) break;
+            struct pollfd p = { s->fd, s->write_wait, 0 };
+            int left = base_deadline_left_ms(&d);
+            if (left <= 0 || poll(&p, 1, left) <= 0)
+                return s->closing == PEER_CLOSING ? 0 : error(s->stop ? "Cannot flush release frame" : "Cannot flush closing frame");
+        }
     }
     (void)SSL_shutdown(s->ssl);
     return 0;
+}
+
+/* Pairing frames (extdisplay-pair.h): a u32 big-endian length, then JSON. */
+static int pair_write(struct sender *s, const char *json, const struct base_deadline *deadline)
+{
+    unsigned char frame[sizeof(uint32_t) + EXTDISPLAY_PAIR_FRAME_MAX + 1];
+    ssize_t n = extdisplay_pair_frame(frame, sizeof frame, "%s", json), sent = 0;
+    if (n < 0) return error("Cannot encode a pairing frame");
+    while (sent < n) {
+        ssize_t w = send(s->fd, frame + sent, (size_t)(n - sent), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w > 0) sent += w;
+        else if (w < 0 && errno != EAGAIN && errno != EINTR) break;
+        else if (wait_socket(s, s->fd, POLLOUT, deadline) < 0) break;
+    }
+    if (sent == n) return 0;
+    if (!s->stop) fprintf(stderr, TAG ": cannot send to the receiver: %s\n", strerror(errno));
+    return -1;
+}
+
+/* The next frame as a JSON object with a type. NULL with *closed set when
+ * the receiver closed between frames; otherwise NULL is reported here. */
+static struct json_object *pair_read(struct sender *s, const struct base_deadline *deadline, int *closed)
+{
+    unsigned char frame[sizeof(uint32_t) + EXTDISPLAY_PAIR_FRAME_MAX];
+    size_t want = sizeof(uint32_t), got = 0;
+    *closed = 0;
+    while (got < want) {
+        ssize_t n = recv(s->fd, frame + got, want - got, MSG_DONTWAIT);
+        if (n > 0 && (got += (size_t)n) == sizeof(uint32_t) && want == sizeof(uint32_t)) {
+            uint32_t length;
+            memcpy(&length, frame, sizeof length);
+            length = ntohl(length);
+            if (!length || length > EXTDISPLAY_PAIR_FRAME_MAX) break;
+            want += length;
+        } else if ((!n || (n < 0 && errno == ECONNRESET)) && !got) {
+            *closed = 1;
+            return NULL;
+        } else if (!n || (n < 0 && errno != EAGAIN && errno != EINTR)) break;
+        else if (n < 0 && wait_socket(s, s->fd, POLLIN, deadline) < 0) {
+            if (!s->stop) error(errno == ETIMEDOUT ? "The receiver did not answer the pairing in time" : strerror(errno));
+            return NULL;
+        }
+    }
+    struct json_object *o = got == want ? extdisplay_pair_parse(frame + sizeof(uint32_t), want - sizeof(uint32_t), NULL, 0) : NULL;
+    if (!o) error("The receiver sent an invalid pairing frame");
+    return o;
+}
+
+/* The pairing offer's nonce (n) from the receiver's own DNS-SD record with
+ * pair=1: the instance on the dialed link-local address's interface whose
+ * address and port are the dialed ones. Avahi-core in this process, IPv6 on
+ * that interface only, like the receiver's advertiser; no system daemon. */
+struct offer_lookup {
+    AvahiServer *server;
+    AvahiIfIndex ifindex;
+    struct in6_addr address;
+    uint16_t port;
+    unsigned char *nonce;
+    int found, failed;
+};
+
+static void avahi_quiet(AvahiLogLevel level, const char *text) { (void)level; (void)text; }
+
+static int txt_is(AvahiStringList *item, const char *text)
+{
+    return item && avahi_string_list_get_size(item) == strlen(text) &&
+           !memcmp(avahi_string_list_get_text(item), text, strlen(text));
+}
+
+static void offer_resolved(AvahiSServiceResolver *r, AvahiIfIndex interface, AvahiProtocol protocol,
+                           AvahiResolverEvent event, const char *name, const char *type, const char *domain,
+                           const char *host, const AvahiAddress *address, uint16_t port, AvahiStringList *txt,
+                           AvahiLookupResultFlags flags, void *userdata)
+{
+    struct offer_lookup *l = userdata;
+    AvahiStringList *n = avahi_string_list_find(txt, "n");
+    char hex[2 * EXTDISPLAY_BROKER_NONCE_BYTES + 1];
+    (void)name; (void)type; (void)domain; (void)host; (void)flags;
+    if (event == AVAHI_RESOLVER_FOUND && !l->found && interface == l->ifindex && protocol == AVAHI_PROTO_INET6 &&
+        address && address->proto == AVAHI_PROTO_INET6 && port == l->port &&
+        !memcmp(&address->data.ipv6, &l->address, sizeof l->address) &&
+        txt_is(avahi_string_list_find(txt, "pv"), EXTDISPLAY_DISCOVERY_VERSION) &&
+        txt_is(avahi_string_list_find(txt, "pair"), EXTDISPLAY_PAIR_TXT) &&
+        n && avahi_string_list_get_size(n) == 2 + sizeof hex - 1) {
+        memcpy(hex, avahi_string_list_get_text(n) + 2, sizeof hex - 1);
+        hex[sizeof hex - 1] = '\0';
+        l->found = strspn(hex, "0123456789abcdef") == sizeof hex - 1 &&
+                   base_hex_decode(hex, l->nonce, EXTDISPLAY_BROKER_NONCE_BYTES) == 0;
+    }
+    avahi_s_service_resolver_free(r);
+}
+
+static void offer_browsed(AvahiSServiceBrowser *b, AvahiIfIndex interface, AvahiProtocol protocol,
+                          AvahiBrowserEvent event, const char *name, const char *type, const char *domain,
+                          AvahiLookupResultFlags flags, void *userdata)
+{
+    struct offer_lookup *l = userdata;
+    (void)b; (void)flags;
+    if (event == AVAHI_BROWSER_NEW &&
+        !avahi_s_service_resolver_new(l->server, interface, protocol, name, type, domain, AVAHI_PROTO_INET6,
+                                      AVAHI_LOOKUP_USE_MULTICAST, offer_resolved, l)) l->failed = 1;
+    else if (event == AVAHI_BROWSER_FAILURE) l->failed = 1;
+}
+
+static void offer_server(AvahiServer *server, AvahiServerState state, void *userdata)
+{
+    (void)server;
+    if (state == AVAHI_SERVER_FAILURE) ((struct offer_lookup *)userdata)->failed = 1;
+}
+
+static int pair_offer(struct sender *s, unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES])
+{
+    struct addrinfo hints = { .ai_family = AF_INET6, .ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV };
+    struct addrinfo *list = NULL;
+    struct offer_lookup l = { .nonce = nonce };
+    char ifname[IF_NAMESIZE];
+    int code = 0;
+    const struct sockaddr_in6 *to = getaddrinfo(s->options.host, s->options.port, &hints, &list) ? NULL :
+                                    (const struct sockaddr_in6 *)list->ai_addr;
+    if (to && IN6_IS_ADDR_LINKLOCAL(&to->sin6_addr) && to->sin6_scope_id && if_indextoname(to->sin6_scope_id, ifname)) {
+        l.ifindex = (AvahiIfIndex)to->sin6_scope_id;
+        l.address = to->sin6_addr;
+        l.port = ntohs(to->sin6_port);
+    }
+    if (list) freeaddrinfo(list);
+    if (!l.ifindex) return error("Pairing needs the receiver's link-local address and interface (fe80::...%IF), or --pair-nonce");
+    avahi_set_log_function(avahi_quiet);
+    AvahiSimplePoll *loop = avahi_simple_poll_new();
+    AvahiServerConfig config;
+    avahi_server_config_init(&config);
+    config.use_ipv4 = 0;
+    config.use_ipv6 = 1;
+    config.disable_publishing = 1;
+    config.enable_reflector = config.enable_wide_area = 0;
+    config.allow_interfaces = avahi_string_list_new(ifname, NULL);
+    l.server = loop && config.allow_interfaces ? avahi_server_new(avahi_simple_poll_get(loop), &config, offer_server, &l, &code) : NULL;
+    avahi_server_config_free(&config);
+    AvahiSServiceBrowser *b = l.server ? avahi_s_service_browser_new(l.server, l.ifindex, AVAHI_PROTO_INET6,
+        EXTDISPLAY_DISCOVERY_SERVICE, "local", AVAHI_LOOKUP_USE_MULTICAST, offer_browsed, &l) : NULL;
+    const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + HELLO_MS };
+    while (b && !l.found && !l.failed && !s->stop && base_deadline_left_ms(&deadline) > 0) {
+        struct pollfd stop = { s->sig, POLLIN, 0 };
+        if (avahi_simple_poll_iterate(loop, 100) < 0) l.failed = 1;
+        if (poll(&stop, 1, 0) > 0 && base_signalfd_drain(s->sig, NULL, NULL) == 0) s->stop = 1;
+    }
+    if (b) avahi_s_service_browser_free(b);
+    if (l.server) avahi_server_free(l.server);
+    if (loop) avahi_simple_poll_free(loop);
+    if (l.found || s->stop) return l.found ? 0 : -1;
+    fprintf(stderr, TAG ": cannot find the receiver's pairing offer on %s: %s\n", ifname,
+            !b ? (code ? avahi_strerror(code) : "DNS-SD lookup could not start") : l.failed ? "DNS-SD lookup failed" :
+            "no offer with pair=1 from that address; open pairing on the receiver");
+    return -1;
+}
+
+/* A pair-refused frame, or the receiver closing, as the person reads it. */
+static int pair_refused(struct json_object *o)
+{
+    const char *reason = jobj_str_strict(o, "reason");
+    if (o && json_object_object_length(o) != 2) reason = NULL;
+    return error(!o || (reason && !strcmp(reason, "closed")) ? "The pairing window on the receiver closed" :
+                 reason && !strcmp(reason, "stale") ? "The receiver's pairing offer changed; use its current nonce" :
+                 reason && !strcmp(reason, "busy") ? "Another host is pairing; try again" :
+                 "The receiver refused the pairing for an unknown reason");
+}
+
+/* --pair-code -: SPAKE2+ as the prover (extdisplay-pair.h), then the
+ * credential stored where --peer reads it. The secret is derived (Argon2id)
+ * before connecting. A wrong code shows in confirmV: close without sending
+ * pair-confirm. */
+static int pair_with(struct sender *s)
+{
+    char line[64] = "", code[EXTDISPLAY_PAIR_DIGITS + 1], name[EXTDISPLAY_BROKER_HOST_NAME];
+    char text[EXTDISPLAY_PAIR_FRAME_MAX + 1], quoted[2 * EXTDISPLAY_BROKER_HOST_NAME + 2];
+    char a[2 * EXTDISPLAY_PAIR_SHARE_BYTES + 1], b[2 * (EXTDISPLAY_PAIR_BOX_MAX + EXTDISPLAY_PAIR_TAG_BYTES) + 1];
+    unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES], secret[EXTDISPLAY_PAIR_SECRET_MAX];
+    unsigned char share[EXTDISPLAY_PAIR_SHARE_BYTES], reply[EXTDISPLAY_PAIR_SHARE_BYTES + EXTDISPLAY_PAIR_CONFIRM_BYTES];
+    unsigned char confirm[EXTDISPLAY_PAIR_CONFIRM_BYTES];
+    struct extdisplay_pair_session pair = { 0 };
+    struct extdisplay_pair_credential c = { 0 };
+    const char *why = extdisplay_pair_init();
+    if (why) return error(why);
+    if (s->options.peers[0] != '/') return error("--peers-dir must be an absolute path");
+    if (own_name(s, name) < 0) return error("No printable host name to pair as; use --name NAME");
+    if (!s->options.nonce) {
+        if (pair_offer(s, nonce) < 0) return -1;
+    } else if (strlen(s->options.nonce) != 2 * sizeof nonce ||
+               strspn(s->options.nonce, "0123456789abcdef") != 2 * sizeof nonce ||
+               base_hex_decode(s->options.nonce, nonce, sizeof nonce) < 0)
+        return error("--pair-nonce needs the 32 lowercase hexadecimal digits of the receiver's n");
+    int bad = !fgets(line, sizeof line, stdin);
+    line[strcspn(line, "\r\n")] = '\0';
+    bad = bad || extdisplay_pair_code_parse(line, code) < 0;
+    OPENSSL_cleanse(line, sizeof line);
+    if (bad) return error("The pairing code must be 8 digits on standard input");
+    int n = extdisplay_pair_secret(code, nonce, secret, sizeof secret);
+    OPENSSL_cleanse(code, sizeof code);
+    int rc = n > 0 && extdisplay_pair_start(&pair, 1, secret, (size_t)n, nonce, NULL, share) == 0 ? 0 :
+             error("Botan could not derive the pairing secret");
+    OPENSSL_cleanse(secret, sizeof secret);
+    struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + HELLO_MS };
+    struct json_object *o = NULL;
+    int closed = 0;
+    if (!rc) rc = connect_tcp(s, &deadline);
+    if (!rc) {
+        char hex[2 * sizeof nonce + 1];
+        base_hex_encode(nonce, sizeof nonce, hex);
+        base_hex_encode(share, sizeof share, a);
+        snprintf(text, sizeof text, "{\"type\":\"pair\",\"n\":\"%s\",\"share\":\"%s\"}", hex, a);
+        rc = pair_write(s, text, &deadline);
+    }
+    if (!rc && !(o = pair_read(s, &deadline, &closed))) rc = closed ? pair_refused(NULL) : -1;
+    else if (!rc && !strcmp(jobj_str_strict(o, "type"), "pair-refused")) rc = pair_refused(o);
+    else if (!rc) {
+        int r = !strcmp(jobj_str_strict(o, "type"), "pair-verify") && json_object_object_length(o) == 3 &&
+                extdisplay_pair_hex(o, "share", reply, EXTDISPLAY_PAIR_SHARE_BYTES) == 0 &&
+                extdisplay_pair_hex(o, "confirm", reply + EXTDISPLAY_PAIR_SHARE_BYTES, EXTDISPLAY_PAIR_CONFIRM_BYTES) == 0
+                ? extdisplay_pair_prover_finish(&pair, reply, confirm) : -1;
+        if (r > 0) rc = error("The code did not match");
+        else if (r < 0) rc = error("The receiver's pairing reply is invalid");
+        else {
+            snprintf(text, sizeof text, "{\"name\":%s}",
+                     extdisplay_pair_quote(name, quoted, sizeof quoted) == 0 ? quoted : "\"\"");
+            base_hex_encode(confirm, sizeof confirm, a);
+            rc = extdisplay_pair_seal(&pair, "pair-confirm", text, b, sizeof b) < 0 ? error("Cannot seal the pairing name") :
+                 snprintf(text, sizeof text, "{\"type\":\"pair-confirm\",\"confirm\":\"%s\",\"box\":\"%s\"}", a, b) >= (int)sizeof text
+                 ? error("Cannot encode a pairing frame") : pair_write(s, text, &deadline);
+        }
+    }
+    json_object_put(o);
+    o = NULL;
+    if (!rc) {
+        /* The receiver's person decides within its window. */
+        fputs(_("Waiting for the receiver to accept the pairing"), stderr);
+        fputc('\n', stderr);
+        deadline.at_ms = base_monotonic_ms() + (EXTDISPLAY_PAIR_SECONDS + 10) * 1000LL;
+        if (!(o = pair_read(s, &deadline, &closed))) rc = closed ? pair_refused(NULL) : -1;
+        else if (!strcmp(jobj_str_strict(o, "type"), "pair-refused")) rc = pair_refused(o);
+        else {
+            char plain[EXTDISPLAY_PAIR_BOX_MAX + 1];
+            int len = !strcmp(jobj_str_strict(o, "type"), "pair-done") && json_object_object_length(o) == 2
+                      ? extdisplay_pair_open(&pair, "pair-done", jobj_str_strict(o, "box"), plain, sizeof plain) : -1;
+            struct json_object *box = len > 0 ? jobj_parse_strict(plain, (size_t)len, 2, 1) : NULL;
+            const char *result = jobj_str_strict(box, "result");
+            OPENSSL_cleanse(plain, sizeof plain);
+            if (result && !strcmp(result, "declined") && json_object_object_length(box) == 1)
+                rc = error("The receiver refused the pairing");
+            else if (!result || strcmp(result, "paired") || extdisplay_pair_credential_parse(box, &c) < 0)
+                rc = error("The receiver's pairing result is invalid");
+            else if ((rc = store_credential(s, &c, name)) == 0) {
+                /* TRANSLATORS: %1$s is the receiver's name, %2$s the peer ID for --peer. */
+                printf(_("Paired with %1$s (peer %2$s)"), c.name, c.peer);
+                putchar('\n');
+            }
+            json_object_put(box);
+        }
+    }
+    json_object_put(o);
+    OPENSSL_cleanse(&c, sizeof c);
+    extdisplay_pair_end(&pair);
+    return rc;
 }
 
 int main(int argc, char **argv)
@@ -988,7 +1376,10 @@ int main(int argc, char **argv)
         { "peer", required_argument, NULL, 'p' }, { "code", required_argument, NULL, 'c' },
         { "output", required_argument, NULL, 'o' }, { "codec", required_argument, NULL, 'v' },
         { "sw", no_argument, NULL, 'w' }, { "gamepad", required_argument, NULL, 'g' },
-        { "peers-dir", required_argument, NULL, 'd' }, { "synthetic-frames", required_argument, NULL, 'n' },
+        { "peers-dir", required_argument, NULL, 'd' }, { "request", no_argument, NULL, 'r' },
+        { "synthetic-frames", required_argument, NULL, 'n' },
+        { "pair-code", required_argument, NULL, 'P' }, { "pair-nonce", required_argument, NULL, 'N' },
+        { "name", required_argument, NULL, 'm' },
         { "synthetic", no_argument, NULL, 's' }, { "help", no_argument, NULL, 'h' }, { NULL, 0, NULL, 0 }
     };
     struct options *o = &s.options;
@@ -1007,7 +1398,11 @@ int main(int argc, char **argv)
             break;
         case 'w': o->sw = 1; break;
         case 'g': o->gamepad = optarg; break;
-        case 'd': o->peers = optarg; break;
+        case 'd': o->peers = optarg; o->peers_given = 1; break;
+        case 'r': o->request = 1; break;
+        case 'P': o->pair = optarg; break;
+        case 'N': o->nonce = optarg; break;
+        case 'm': o->name = optarg; break;
         case 'n':
             if (unsigned_arg(optarg, 0, UINT_MAX, &o->frames)) r = -1;
             else o->synthetic = 1;
@@ -1019,8 +1414,12 @@ int main(int argc, char **argv)
         if (r) break;
     }
     if (!r) {
-        if (argc - optind != 1 || !!o->peer == !!o->code || (o->gamepad && !o->peer) ||
-            (o->peer && !base_valid_app_name(o->peer, 0)) || (o->output && (!*o->output || o->synthetic))) r = -1;
+        /* Pairing only pairs: the code comes from standard input, never argv. */
+        int pairing = o->pair != NULL;
+        if (argc - optind != 1 || !!o->peer + !!o->code + pairing != 1 || (o->gamepad && !o->peer) ||
+            (o->peer && !base_valid_app_name(o->peer, 0)) || (o->output && (!*o->output || o->synthetic)) ||
+            (o->name && !extdisplay_pair_name_valid(o->name, 1)) || (o->nonce && !pairing) ||
+            (pairing && (strcmp(o->pair, "-") || !o->peers_given || o->request || o->output || o->synthetic))) r = -1;
         else {
             const char *text = argv[optind], *host = text, *end = text + strlen(text), *port = NULL;
             if (*host == '[') {
@@ -1042,12 +1441,19 @@ int main(int argc, char **argv)
         }
     }
     if (r) {
-        fprintf(r > 0 ? stdout : stderr, "%s\n", _("Usage: locachy-extdisplay-send HOST[:PORT] (--peer PEER_ID | --code BASE32_CODE) "
-            "[--output NAME] [--codec auto|h264|hevc] [--sw] [--gamepad HID_DEV_ID] [--peers-dir DIR] "
-            "[--synthetic-frames N | --synthetic]"));
+        fprintf(r > 0 ? stdout : stderr, "%s\n%s\n", _("Usage: locachy-extdisplay-send HOST[:PORT] (--peer PEER_ID | --code BASE32_CODE) "
+            "[--output NAME] [--codec auto|h264|hevc] [--sw] [--gamepad HID_DEV_ID] [--peers-dir DIR] [--name NAME] "
+            "[--request] [--synthetic-frames N | --synthetic]"),
+            /* TRANSLATORS: Leave the option names unchanged; the 8 digits are read from standard input. */
+            _("       locachy-extdisplay-send HOST[:PORT] --pair-code - --peers-dir DIR [--name NAME] [--pair-nonce N_HEX]"));
         return r > 0 ? 0 : 2;
     }
-    if (s.options.peer) {
+    if (s.options.pair) {
+        const int sigs[] = { SIGINT, SIGTERM };
+        s.sig = base_signalfd_open(sigs, COUNT(sigs), 1, NULL);
+        r = s.sig < 0 || signal(SIGPIPE, SIG_IGN) == SIG_ERR ? error("Cannot set up signal handling") : pair_with(&s);
+        goto done;
+    } else if (s.options.peer) {
         char path[PATH_MAX], text[8192];
         /* Only an absent record permits the other layout, not a broken/denied record. */
         int fd = -1;
@@ -1072,10 +1478,8 @@ int main(int argc, char **argv)
             else {
                 const char *identity = jobj_str_strict(obj, "extdisplay_identity");
                 const char *hex = jobj_str_strict(obj, "extdisplay_psk_hex");
-                int valid = identity && *identity && strlen(identity) < sizeof s.credentials.identity &&
-                    hex && strlen(hex) == 2 * sizeof s.credentials.psk &&
-                    base_hex_decode(hex, s.credentials.psk, sizeof s.credentials.psk) == 0;
-                if (valid) strcpy(s.credentials.identity, identity);
+                int valid = identity && *identity && strlen(identity) <= PSK_MAX_IDENTITY_LEN &&
+                    hex && base_hex_decode(hex, s.credentials.psk, sizeof s.credentials.psk) == 0;
                 if (hex) OPENSSL_cleanse((char *)hex, strlen(hex));
                 json_object_put(obj);
                 r = valid ? 0 : error("Peer record needs an extended-display identity and a 16-byte hexadecimal PSK");
@@ -1099,10 +1503,7 @@ int main(int argc, char **argv)
                 value &= (1u << bits) - 1;
             }
         }
-        if (symbols == EXTDISPLAY_BROKER_CODE_SYMBOLS && size == sizeof s.credentials.psk && value == 0) {
-            strcpy(s.credentials.identity, EXTDISPLAY_BROKER_IDENTITY);
-            r = 0;
-        }
+        if (symbols == EXTDISPLAY_BROKER_CODE_SYMBOLS && size == sizeof s.credentials.psk && value == 0) r = 0;
         OPENSSL_cleanse(&value, sizeof value);
         OPENSSL_cleanse(s.options.code, strlen(s.options.code));
         if (r < 0) error("Pairing code must be a 26-symbol Base32 PSK");
@@ -1176,6 +1577,8 @@ done:;
         fprintf(stderr, "synthetic input:");
         for (size_t i = 0; i < COUNT(input_names); i++) fprintf(stderr, " %s=%u", input_names[i], s.inputs[i]);
         fputc('\n', stderr);
+        /* Pictures are made at the frame rate and numbered; last is the one the last frame carried. */
+        fprintf(stderr, "synthetic video: pictures=%u frames=%u last=%u\n", s.pictures, s.frames, s.last_picture);
     }
     return r < 0 && !s.stop ? 1 : 0;
 }

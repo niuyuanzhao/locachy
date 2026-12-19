@@ -1,26 +1,40 @@
-/* Scoped DNS-SD advertisement for one extdisplay pairing attempt.
- *
- * The child is started only after the interface has been moved into the
- * session namespace and has a link-local address. It has no pairing key and
- * never handles the TLS or plaintext stream. */
+/* Scoped DNS-SD advertisement for a cable or LAN source. The keyless
+ * child never touches the TLS or plaintext stream. */
 #ifndef LOCACHY_EXTDISPLAY_DISCOVERY_H
 #define LOCACHY_EXTDISPLAY_DISCOVERY_H
 
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/types.h>
+
+#include "extdisplay-broker-protocol.h"
 
 struct extdisplay_discovery {
     pid_t pid;
     int status; /* nonblocking status socket; -1 when stopped */
 };
 
-/* Start an IPv6-only _locachy-ext._tcp advertisement in netns. The service is
- * limited to ifindex, carries the current attempt's Base32 pairing code over
- * the dedicated Thunderbolt/USB4 link (omitted when paired_only != 0), and an
- * optional stable host_id, and is removed when stop is called or the child dies. */
-int extdisplay_discovery_start_ex(struct extdisplay_discovery *d, int netns, int ifindex,
-                                  const char *name, const struct in6_addr *address,
-                                  const char *code, const char *host_id, int paired_only);
+struct extdisplay_endpoint {
+    int ifindex;
+    char name[IFNAMSIZ];
+    struct in6_addr address;
+};
+
+/* One packet over the private status fd; no persistent credentials. */
+struct extdisplay_discovery_offer {
+    unsigned char instance[EXTDISPLAY_DISCOVERY_INSTANCE_BYTES];
+    unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES];
+    unsigned char tags[EXTDISPLAY_BROKER_MAX_PEERS][EXTDISPLAY_BROKER_TAG_BYTES];
+    unsigned char count;
+    unsigned char pair; /* LAN only: 1 while a pairing window is open (TXT pair=1) */
+    char code[EXTDISPLAY_BROKER_CODE_TEXT]; /* empty when no session key is accepted */
+    char name[EXTDISPLAY_BROKER_HOST_NAME]; /* the receiver's name with pair, else empty */
+};
+
+/* Publish the same offer on each selected interface in netns. */
+int extdisplay_discovery_start(struct extdisplay_discovery *d, int netns,
+                               const struct extdisplay_endpoint *links, size_t count,
+                               const struct extdisplay_discovery_offer *offer);
 /* 1: advertisement established, 0: still starting, -1: failed or gone. */
 int extdisplay_discovery_status(struct extdisplay_discovery *d);
 void extdisplay_discovery_stop(struct extdisplay_discovery *d);
