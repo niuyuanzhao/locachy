@@ -204,4 +204,4 @@ Each program's own keys (edit's folding on Ctrl+Shift+[ and ], view's Ctrl+G to 
 
 A text field takes its editing keys before the table: Ctrl+W deletes the word before the cursor (a field has no tab to close), Ctrl+U deletes to the start and Ctrl+K to the end; Home and End go to the start and the end (Ctrl+A selects all).
 
-Where the table does not apply: the terminal hands every key to its shell except home and the window's close; the extended display's session hands every key to the Mac, and nothing leaves it while the link is up (EXTDISPLAY.md); the installer cannot be left while it installs (on its steps Ctrl+Q asks first, since the choices made would be lost); the lock neither quits nor goes home.
+Where the table does not apply: the terminal hands every key to its shell except home and the window's close; the extended display's session hands every key to the sender, and nothing leaves it while the link is up (EXTDISPLAY.md); the installer cannot be left while it installs (on its steps Ctrl+Q asks first, since the choices made would be lost); the lock neither quits nor goes home.

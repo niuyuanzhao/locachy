@@ -260,7 +260,7 @@ revoke_peer = lambda peer_id_or_name, base=None: _mutate_peer(peer_id_or_name, b
 
 
 def encode_extdisplay_uri(bundle: dict[str, Any]) -> str:
-    """Encode a compact ``locachy-pair://v1?...`` URI for macOS/extdisplay pairing."""
+    """Encode a compact ``locachy-pair://v1?...`` URI for an extended-display sender."""
     host_id, identity, code = (str(bundle.get(k, "")) for k in ("host_id", "extdisplay_identity", "extdisplay_code"))
     if not code and bundle.get("extdisplay_psk_hex"):
         raw = bytes.fromhex(str(bundle["extdisplay_psk_hex"]))

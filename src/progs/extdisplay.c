@@ -765,7 +765,7 @@ static void setup_draw(void)
     screen_bar(_("Extended display"), NULL);
     int rows = screen_rows(), cols = screen_cols();
     if (auto_state.selected >= setup.count) auto_state.selected = setup.count ? setup.count - 1 : 0;
-    screen_text(1, 2, _("Connect a Thunderbolt/USB4 link to the Mac."), ACCENT_TEXT, BG);
+    screen_text(1, 2, _("Connect a Thunderbolt/USB4 link to the host."), ACCENT_TEXT, BG);
     if (setup.count == 0) {
         const char *hint = setup.state == EXTDISPLAY_SETUP_SCANNING ? _("Looking for a Thunderbolt/USB4 network...") :
                            auto_state.retry_at ? _("Retrying cable setup") :
@@ -790,7 +790,7 @@ static void setup_draw(void)
     static const char *const labels[] = {
         [EXTDISPLAY_SETUP_IDLE]       = N_("Idle"),
         [EXTDISPLAY_SETUP_SCANNING]   = N_("Scanning"),
-        [EXTDISPLAY_SETUP_WAITING]    = N_("Waiting for the Mac to connect"),
+        [EXTDISPLAY_SETUP_WAITING]    = N_("Waiting for the host to connect"),
         [EXTDISPLAY_SETUP_PAIRED]     = N_("Connected"),
         [EXTDISPLAY_SETUP_CANCELLING] = N_("Cancelling"),
         [EXTDISPLAY_SETUP_RELEASING]  = N_("Releasing"),
@@ -816,7 +816,18 @@ static void setup_draw(void)
     status = _(status);
     if (setup.state == EXTDISPLAY_SETUP_PAIRING) screen_text(1, top, status, FG, PANEL);
     if (setup.state == EXTDISPLAY_SETUP_WAITING) {
-        screen_text(1, top, _("Waiting for the Mac service to connect automatically..."), ACCENT_TEXT, PANEL);
+        /* Who the broker lets in: the paired hosts by name, and a new host while the code is offered. */
+        char names[200] = "";
+        size_t used = 0;
+        for (int i = 0; i < setup.host_count && i < EXTDISPLAY_SETUP_HOSTS && used < sizeof names; i++)
+            used += (size_t)snprintf(names + used, sizeof names - used, "%s%s", i ? ", " : "", setup.hosts[i]);
+        if (setup.host_count > EXTDISPLAY_SETUP_HOSTS && used < sizeof names)
+            snprintf(names + used, sizeof names - used, ", ...");
+        if (setup.host_count)
+            snprintf(text, sizeof text, setup.host_code ? _("Waiting for %s or a new host to connect automatically...") :
+                     setup.host_count == 1 ? _("Waiting for %s to connect automatically...") :
+                     _("Waiting for one of %s to connect automatically..."), names);
+        screen_text(1, top, setup.host_count ? text : _("Waiting for a host to connect automatically..."), ACCENT_TEXT, PANEL);
         if (diagnostics) {
             snprintf(text, sizeof text, _("Interface %s   Address %s   Port %s"), setup.pairing, setup.linklocal, setup.port);
             screen_text(1, top + 1, text, DIM, PANEL);

@@ -159,6 +159,8 @@ static struct lease {
     int status, front;
     struct extdisplay_discovery discovery;
     char code[EXTDISPLAY_BROKER_CODE_TEXT]; /* only until the listener reports ready */
+    char hosts[EXTDISPLAY_BROKER_MAX_PEERS][EXTDISPLAY_BROKER_HOST_NAME]; /* the paired hosts' names */
+    int host_count;
     long long deadline;
 } L = { .sess_ns = -1, .nl_sess = -1, .nl_mon = -1, .status = -1, .front = -1,
         .pump = -1, .discovery = { .pid = -1, .status = -1 } };
@@ -422,7 +424,10 @@ static int enter_phase(enum attempt_state phase)
 {
     if (phase == ATTEMPT && L.state == DISCOVERY) {
         char address[INET6_ADDRSTRLEN];
-        if (!inet_ntop(AF_INET6, &L.linklocal, address, sizeof address) ||
+        for (int i = 0; i < L.host_count; i++)
+            if (send_line(-1, "host peer %s", L.hosts[i]) < 0) return -1;
+        if ((!L.paired_only && send_line(-1, "host code") < 0) ||
+            !inet_ntop(AF_INET6, &L.linklocal, address, sizeof address) ||
             send_line(-1, "ready %s %s %d", L.name, address, EXTDISPLAY_BROKER_PORT) < 0) return -1;
     }
     L.state = phase;
@@ -472,8 +477,9 @@ static const char *prepare_link(int expired)
     memset(&a, 0, sizeof a);
     int plain[2] = { -1, -1 }, status[2] = { -1, -1 };
     const char *error = "cannot create the stream";
-    /* Load host_id and persistent extdisplay peer PSKs from BROKER_PEERS_DIR. */
+    /* Load host_id and persistent extdisplay peer PSKs and names from BROKER_PEERS_DIR. */
     host_id[0] = 0;
+    L.host_count = 0;
     if (is_private_dir(BROKER_PEERS_DIR)) {
         char ppath[PATH_MAX];
         snprintf(ppath, sizeof ppath, "%s/host.json", BROKER_PEERS_DIR);
@@ -500,10 +506,14 @@ static const char *prepare_link(int expired)
             struct extdisplay_broker_peer_key *pk = &a.key.peers[a.key.peer_count];
             struct json_object *scopes = jobj_arr(rec, "scopes");
             const char *peer_id = jobj_str_strict(rec, "peer_id"), *ident = jobj_str_strict(rec, "extdisplay_identity");
-            const char *psk_hex = jobj_str_strict(rec, "extdisplay_psk_hex");
+            const char *psk_hex = jobj_str_strict(rec, "extdisplay_psk_hex"), *name = jobj_str_strict(rec, "name");
             char want[EXTDISPLAY_BROKER_PEER_ID_MAX];
+            size_t name_len = name ? strlen(name) : 0;
             int ok_rec = jobj_int_range(rec, "version", 1, 1, NULL) == 0 && peer_id && lower_hex(peer_id, 16, 32) &&
-                         ident && psk_hex && scopes && json_object_array_length(scopes) > 0;
+                         ident && psk_hex && scopes && json_object_array_length(scopes) > 0 &&
+                         name_len > 0 && name_len < EXTDISPLAY_BROKER_HOST_NAME;
+            for (size_t i = 0; ok_rec && i < name_len; i++)
+                if (name[i] < 0x20 || name[i] > 0x7e) ok_rec = 0; /* SAFE_NAME_RE, sent on a control line */
             int has_ext = 0;
             for (size_t i = 0; ok_rec && i < json_object_array_length(scopes); i++) {
                 const char *sv = jobj_str_strict(json_object_array_get_idx(scopes, i), NULL);
@@ -520,6 +530,7 @@ static const char *prepare_link(int expired)
                 lower_hex(psk_hex, 2 * sizeof pk->key, 2 * sizeof pk->key) &&
                 OPENSSL_hexstr2buf_ex(pk->key, sizeof pk->key, NULL, psk_hex, '\0') == 1) {
                 memcpy(pk->identity, want, strlen(want) + 1);
+                memcpy(L.hosts[L.host_count++], name, name_len + 1);
                 a.key.peer_count++;
             }
             struct json_object *psk = jobj_get(rec, "extdisplay_psk_hex");

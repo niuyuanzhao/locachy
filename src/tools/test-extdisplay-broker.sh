@@ -364,7 +364,10 @@ def scenario_lease():
     check("non-fixture driver refused", reply == "< error not a Thunderbolt/USB4 network interface", reply)
     check("refused pair leaves the device alone", home_has("dum0"))
     select(b, listing=listing)
-    ready = b.expect("< ready ")
+    before = b.collect("< ready ")
+    ready = before[-1]
+    check("with no paired host, the frontend is told only that a new host may pair",
+          [x for x in before if x.startswith("< host ")] == ["< host code"], str(before))
     parts = ready.split()
     check("ready names device, link-local and port",
           len(parts) == 5 and parts[2] == "extdisplay0" and parts[3].startswith("fe80:") and parts[4] == "27183", ready)
@@ -739,7 +742,7 @@ def scenario_hotplug():
             if left <= 0:
                 return "timeout"
             line = br.expect("< ", timeout=left)
-            if line.startswith("< preparing "):
+            if line.startswith("< preparing ") or line.startswith("< host "):
                 continue
             return line
 

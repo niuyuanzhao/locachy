@@ -114,7 +114,12 @@ else
     note FAIL "peers: export-client URI refusal unclear: $(cat "$out/uri.err")"
 fi
 python3 "$src/link/locachy-pair" revoke "URI Mac" >/dev/null
-python3 "$src/link/locachy-pair" add --yes --name "Second Mac" --scope extdisplay --no-client-cert --out-dir "$client2_dir" >/dev/null
+second_out=$(python3 "$src/link/locachy-pair" add --yes --name "Second Mac" --scope extdisplay --no-client-cert --out-dir "$client2_dir")
+if echo "$second_out" | grep -q '^Sender URI:    locachy-pair://'; then
+    note PASS "peers: the pairing summary labels the extended display URI by its role (sender), not by a machine"
+else
+    note FAIL "peers: pairing summary lacks the sender URI line: $second_out"
+fi
 python3 "$src/link/locachy-pair" revoke "Second Mac" >/dev/null
 if ! python3 "$src/link/locachy-pair" list --json | grep -q '"Second Mac"'; then
     note PASS "peers: revoke removes peer immediately"
@@ -307,15 +312,25 @@ class Broker:
         fields = self.expect("< iface extdisplay0 ").split()
         self.expect("< end")
         self.send("pair " + " ".join((fields[2], fields[5], fields[6])))
-        _, _, _, addr, port = self.expect("< ready ").split()
+        # Who may connect (the paired hosts' names, the code) comes before ready.
+        self.hosts = []
+        while not (line := self.expect("< ")).startswith("< ready "):
+            if line.startswith("< paired"):
+                raise RuntimeError("broker sent paired before ready")
+            if line.startswith("< host "):
+                self.hosts.append(line[len("< host "):])
+        _, _, _, addr, port = line.split()
         return addr, port
 
 
-def advertise(addr, port, paired_only):
+def advertise(b, addr, port, paired_only):
     rc, reply = sh(W + "/discovery-peer", "lookup", "extdisplaypeer", "5")
     fields = next((x.split() for x in reply.splitlines() if x.startswith("FOUND ")), [])
     check("shared-tb: scoped DNS-SD %s a code" % ("omits" if paired_only else "offers"),
           rc == 0 and len(fields) == 4 and fields[1:3] == [addr, port] and (fields[3] == "-") == paired_only)
+    want = ["peer MacBook Pro"] + ([] if paired_only else ["code"])
+    check("shared-tb: the frontend is told the paired host by name%s" % ("" if paired_only else " and that a new host may pair"),
+          b.hosts == want, str(b.hosts))
 
 
 def tls_connect(addr, ifname, port, key_hex, identity):
@@ -374,7 +389,7 @@ try:
     # Now start extdisplay-broker in shared-netns mode on the SAME interface!
     b = Broker()
     addr, port = b.pair()
-    advertise(addr, port, paired_only=False)
+    advertise(b, addr, port, paired_only=False)
 
     # Crucial: extdisplay0 MUST STILL BE in the home netns (NOT ripped away!)
     check("shared-tb: extdisplay0 remains in home netns during active lease", sh("ip", "-o", "link", "show", "dev", "extdisplay0")[0] == 0)
@@ -433,7 +448,7 @@ try:
     Path(W + "/rc.conf").write_text('extdisplay_tb_shared="1"\nextdisplay_paired_only="1"\n')
     b2 = Broker()
     addr2, port2 = b2.pair()
-    advertise(addr2, port2, paired_only=True)
+    advertise(b2, addr2, port2, paired_only=True)
     refused = False
     try:
         bad = tls_connect(addr2, "extdisplaypeer", port2, "00" * 16, "locachy-extdisplay-v1")

@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"Host ID:       {bundle['host_id']}\nIdentity:      {bundle['extdisplay_identity']}\n"
                   f"Extdisplay:    {bundle['extdisplay_code']}")
             if has_ext:
-                print(f"Mac URI:       {peers.encode_extdisplay_uri(bundle)}")
+                print(f"Sender URI:    {peers.encode_extdisplay_uri(bundle)}")
             if bundle.get("client_cert_sha256"):
                 print(f"Client cert:   {bundle['client_cert_sha256']}")
             if args.out_dir:

@@ -78,7 +78,13 @@ static void flow(void)
     CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, -1) == -1);         /* invalid selection */
     CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0 && s.state == EXTDISPLAY_SETUP_PAIRING);
     CHECK(strcmp(request(sv[1]), "pair eth0 2 02:00:00:00:00:01") == 0);
+    /* Who may connect comes before ready: a paired host's name keeps its spaces. */
+    CHECK(reply(sv[1], "host peer Office Mac") == 0);
+    CHECK(reply(sv[1], "host code") == 0);
     CHECK(reply(sv[1], "ready eth0 fe80::a8bb:ccff:fedd:eeff 27183") == 0);
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE && s.state == EXTDISPLAY_SETUP_PAIRING);
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE && s.host_count == 1 && s.host_code == 1);
+    CHECK(strcmp(s.hosts[0], "Office Mac") == 0);
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_READY && s.state == EXTDISPLAY_SETUP_WAITING);
     CHECK(strcmp(s.linklocal, "fe80::a8bb:ccff:fedd:eeff") == 0 && strcmp(s.port, "27183") == 0);
     int pair[2];
@@ -293,6 +299,30 @@ static void refusals(void)
         snprintf(s.pairing, sizeof s.pairing, "%s", "eth0");
         CHECK(extdisplay_setup_line(&s, lease_bad[i].line, NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     }
+
+    /* host lines: a 1..64 character name or the code, only while pairing; more
+     * names than kept are counted; one crossing a cancel is checked, not kept. */
+    static const char *const host_bad[] = { "host", "host ", "host peer ", "host peers x", "host code x", "host other",
+        "host peer 01234567890123456789012345678901234567890123456789012345678901234" };
+    for (size_t i = 0; i < sizeof host_bad / sizeof host_bad[0]; i++) {
+        extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING;
+        CHECK(extdisplay_setup_line(&s, host_bad[i], NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
+    }
+    extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_LIST;
+    CHECK(extdisplay_setup_line(&s, "host code", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
+    extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING;
+    for (int i = 0; i < EXTDISPLAY_SETUP_HOSTS + 2; i++) {
+        char line[32];
+        snprintf(line, sizeof line, "host peer h%d", i);
+        CHECK(extdisplay_setup_line(&s, line, NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
+    }
+    CHECK(s.host_count == EXTDISPLAY_SETUP_HOSTS + 2 && s.host_code == 0);
+    CHECK(strcmp(s.hosts[EXTDISPLAY_SETUP_HOSTS - 1], "h3") == 0);
+    CHECK(extdisplay_setup_line(&s, "host peer 0123456789012345678901234567890123456789012345678901234567890123", NULL, 0) ==
+          EXTDISPLAY_SETUP_EV_NONE);
+    extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_CANCELLING;
+    CHECK(extdisplay_setup_line(&s, "host peer Office Mac", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE && s.host_count == 0);
+    CHECK(extdisplay_setup_line(&s, "host code", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE && s.host_code == 0);
 
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING; snprintf(s.pairing, sizeof s.pairing, "%s", "eth0");
     CHECK(extdisplay_setup_line(&s, "code ABCDE-FGHIJ", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);

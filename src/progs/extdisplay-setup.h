@@ -16,6 +16,7 @@
 #define EXTDISPLAY_SETUP_LINE EXTDISPLAY_BROKER_LINE_MAX
 #define EXTDISPLAY_SETUP_IFACES EXTDISPLAY_BROKER_SCAN_MAX
 #define EXTDISPLAY_SETUP_NAME 16   /* an interface name with its NUL */
+#define EXTDISPLAY_SETUP_HOSTS 4   /* paired hosts' names kept for the waiting screen */
 
 enum extdisplay_setup_command {
     EXTDISPLAY_SETUP_SNAPSHOT,
@@ -66,6 +67,10 @@ struct extdisplay_setup {
     char progress[16]; /* carrier, address, discovery or listener */
     char pairing[EXTDISPLAY_SETUP_NAME];  /* the interface asked for */
     char linklocal[65], port[8]; /* diagnostics while waiting; cleared after */
+    /* Who may connect in this attempt: the first paired hosts' names, how many
+     * the broker named, and whether a new host may pair with the code. */
+    char hosts[EXTDISPLAY_SETUP_HOSTS][EXTDISPLAY_BROKER_HOST_NAME];
+    int host_count, host_code;
     char reason[24], error[201];
     int error_retry;               /* error[] came with the broker's retry class */
     int stream;                    /* EXTDISPLAY_SETUP_EV_PAIRED: its descriptor */

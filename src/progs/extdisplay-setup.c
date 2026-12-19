@@ -78,6 +78,7 @@ int extdisplay_setup_request(struct extdisplay_setup *s, enum extdisplay_setup_c
         text = line;
         memcpy(s->pairing, i->name, sizeof s->pairing);
         s->progress[0] = '\0';
+        s->host_count = s->host_code = 0;
     } else if (command == EXTDISPLAY_SETUP_SNAPSHOT) {
         s->count = s->scanned = s->changed = 0;
         s->scanning = 1;
@@ -102,10 +103,12 @@ int extdisplay_setup_automatic(const struct extdisplay_setup *s)
     return choice;
 }
 
-enum { REPLY_ERROR, REPLY_PAIRED, REPLY_CHANGED, REPLY_PREPARING, REPLY_IFACE,
+/* The first two keep the rest of the line as one value (spaces allowed). */
+enum { REPLY_ERROR, REPLY_HOST, REPLY_PAIRED, REPLY_CHANGED, REPLY_PREPARING, REPLY_IFACE,
        REPLY_END, REPLY_READY, REPLY_ENDED };
 static const struct { const char *verb; unsigned phases; int arity, fds; } replies[] = {
     [REPLY_ERROR]     = { EXTDISPLAY_BROKER_ERROR, PHASE(PAIRING) | CROSSING | PHASE(SCANNING), 0, 0 },
+    [REPLY_HOST]      = { "host ", PHASE(PAIRING) | CROSSING, 0, 0 },
     [REPLY_PAIRED]    = { "paired", PHASE(WAITING) | CROSSING, 1, 1 },
     [REPLY_CHANGED]   = { "changed", ~0u, 1, 0 },
     [REPLY_PREPARING] = { "preparing", PHASE(PAIRING) | CROSSING, 3, 0 },
@@ -135,7 +138,8 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
 
     size_t cmd = REPLY_ERROR;
     int arity = 0;
-    if (strncmp(text, replies[cmd].verb, strlen(replies[cmd].verb))) {
+    while (cmd <= REPLY_HOST && strncmp(text, replies[cmd].verb, strlen(replies[cmd].verb))) cmd++;
+    if (cmd > REPLY_HOST) {
         memcpy(line, text, n + 1);
         for (char *p = line; arity < 8;) {
             char *e = strchr(p, ' ');
@@ -146,7 +150,7 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
             p = e + 1;
         }
         if (arity == 8) return broken(s, fds, nfds);
-        for (++cmd; cmd < sizeof replies / sizeof replies[0]; cmd++)
+        for (; cmd < sizeof replies / sizeof replies[0]; cmd++)
             if (!strcmp(tok[0], replies[cmd].verb)) break;
     }
     unsigned phase = 1u << s->state;
@@ -189,6 +193,17 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
                     s->scan_error ? EXTDISPLAY_SETUP_EV_SCAN_ERROR : EXTDISPLAY_SETUP_EV_ERROR;
         }
         break;
+    }
+    case REPLY_HOST: {
+        /* "host peer NAME" (a paired host's stored name) or "host code". */
+        const char *host = text + strlen(replies[cmd].verb);
+        int peer = strncmp(host, "peer ", 5) == 0;
+        if (peer ? !token_ok(host + 5, 1, sizeof s->hosts[0], NULL) : strcmp(host, "code")) return broken(s, fds, nfds);
+        if (crossing) return EXTDISPLAY_SETUP_EV_NONE;
+        if (!peer) s->host_code = 1;
+        else if (s->host_count++ < EXTDISPLAY_SETUP_HOSTS)
+            snprintf(s->hosts[s->host_count - 1], sizeof s->hosts[0], "%s", host + 5);
+        return EXTDISPLAY_SETUP_EV_NONE;
     }
     case REPLY_PAIRED: {
         int stream = fds[0];

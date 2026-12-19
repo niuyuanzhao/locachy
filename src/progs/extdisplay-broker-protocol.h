@@ -11,8 +11,11 @@
  * Request: snapshot (subscribes on first use), pair NAME INDEX ADDRESS,
  * cancel, release. Snapshot reply: iface NAME DRIVER CARRIER INDEX ADDRESS
  * (zero or more), end. A changed notification calls for another snapshot.
- * Pair progress: preparing NAME STEP; ready NAME LINKLOCAL PORT before
- * paired (one SCM_RIGHTS stream). Attempt end: ended REASON. */
+ * Pair progress: preparing NAME STEP; then who may connect, before ready:
+ * host peer HOSTNAME for each paired host (the rest of the line, its stored
+ * name) and host code when a new host may pair with the advertised code;
+ * ready NAME LINKLOCAL PORT before paired (one SCM_RIGHTS stream). Attempt
+ * end: ended REASON. */
 #define EXTDISPLAY_BROKER_LINE_MAX 512
 #define EXTDISPLAY_BROKER_SCAN_MAX 16
 
@@ -46,6 +49,7 @@
 #define EXTDISPLAY_BROKER_MAX_PEERS 32
 #define EXTDISPLAY_BROKER_PEER_ID_MAX 48 /* "locachy-peer-" + up to 32 hex + NUL */
 #define EXTDISPLAY_BROKER_HOST_ID_MAX 33 /* up to 32 hex + NUL */
+#define EXTDISPLAY_BROKER_HOST_NAME 65 /* a paired host's name: 1..64 printable ASCII + NUL */
 
 /* Waiting for the sender: from the listener starting to a finished handshake. */
 #ifdef EXTDISPLAY_BROKER_TEST_ATTEMPT_SECONDS
