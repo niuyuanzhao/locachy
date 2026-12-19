@@ -51,6 +51,10 @@ static struct pending_flip {
 } flip = { .slot = -1, .scanning = -1 };
 static uint32_t peer_input;
 static int caps_offered, caps_remote_state = -1;
+/* The sender's screen is off (its displays sleep or its session is locked):
+ * this panel is off too (DPMS on the leased outputs) and pictures are not
+ * shown, while input keeps going to the sender, whose wake turns it on. */
+static int panel_dark;
 static struct extdisplay_touch_frame touch_frame;
 static int vx, vy, vw, vh, panel_w, panel_h;
 static char decode_mode[16] = "auto";
@@ -151,6 +155,7 @@ static void viewport(void)
 static int draw(enum flip_kind kind)
 {
     viewport();
+    if (panel_dark) return 0;
     if (frame && frame_w && frame_h) {
         if (flip.kind) return 1;
         int result = screen_present_shm_flip(frame, frame_w, frame_h);
@@ -353,8 +358,9 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
                               "extdisplay: authoritative Caps Lock update refused");
         goto close_fds;
     }
-    if (mode == REVOKE) {
-        if (m.op == EXTDISPLAY_IPC_FRAME || m.op == EXTDISPLAY_IPC_DMABUF) {
+    int picture = m.op == EXTDISPLAY_IPC_FRAME || m.op == EXTDISPLAY_IPC_DMABUF;
+    if (mode == REVOKE || (picture && panel_dark)) {
+        if (picture) {
             /* Discard the frame, but neither retire the scanout nor free an in-flight slot. */
             struct extdisplay_ipc ack = { .op = EXTDISPLAY_IPC_FRAME_ACK,
                 .width = slot >= 0 && slot != flip.scanning && slot != flip.slot ? (uint32_t)(slot + 1) : 0u };
@@ -390,7 +396,7 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
         }
         caps_offered = base_session_caps(-1) >= 0;
         caps_remote_state = -1;
-        uint32_t offer_input = EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET |
+        uint32_t offer_input = EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_SCREEN_STATE |
                                (caps_offered ? EXTDISPLAY_INPUT_CAPS_LOCK : 0u);
         int n = extdisplay_hello_full(hello, sizeof hello, (uint32_t)(w > 0 ? w : 1), (uint32_t)(h > 0 ? h : 1),
                                       scale >= 0.5 && scale <= 4 ? scale : 1.0, vcaps, host, model, offer_input);
@@ -428,6 +434,21 @@ static int handle_worker(enum worker_mode mode, int *inhibited, double *started)
         goto redraw;
     case EXTDISPLAY_IPC_CAPS_LOCK_STATE: /* invalid or not negotiated */
         break;
+    case EXTDISPLAY_IPC_SCREEN_STATE:
+        if (!(peer_input & EXTDISPLAY_INPUT_SCREEN_STATE)) break; /* not negotiated */
+        result = 0;
+        if ((int)m.width == !panel_dark) goto close_fds;
+        panel_dark = !m.width;
+        say("extdisplay: the sender's screen is %s", panel_dark ? "off; this panel follows" : "on");
+        /* screen_idle_power says why a connector refused; the panel then keeps its last picture. */
+        if (panel_dark) {
+            if (screen_idle_power(0) < 0) say("extdisplay: the panel stays on with its last picture");
+            goto close_fds;
+        }
+        /* Refused (said above) or not shown now: the next picture or K_SHOWN draws. */
+        if (screen_idle_power(1) < 0) goto close_fds;
+        (void)service_flip(FLIP_SHOWN);
+        goto redraw;
     case EXTDISPLAY_IPC_FRAME: {
         void *pixels = extdisplay_frame_map(nfds ? fds[0] : -1, &m);
         if (!pixels) {
@@ -703,7 +724,10 @@ static void session_run(int transport)
                          strerror(errno));
             break;
         }
-        if (key == K_SHOWN) { (void)service_flip(FLIP_SHOWN); redraw = 1; }
+        /* A new lease lights its outputs; a dark panel stays dark. */
+        if (key == K_SHOWN && panel_dark) {
+            if (screen_idle_power(0) < 0) say("extdisplay: the panel stays on with its last picture");
+        } else if (key == K_SHOWN) { (void)service_flip(FLIP_SHOWN); redraw = 1; }
         if (redraw) draw(FLIP_REPAINT);
         if (worker > 0 && !active && uptime() - started > HANDSHAKE_S) {
             say("extdisplay: sender handshake timed out");
@@ -712,7 +736,8 @@ static void session_run(int transport)
         }
     }
     if (active) send_worker(EXTDISPLAY_IPC_INPUT, 0, NULL, 0, NULL);
-    active = caps_offered = dmabuf_active = 0;
+    if (panel_dark) (void)screen_idle_power(1); /* the setup screen is shown lit */
+    active = caps_offered = dmabuf_active = panel_dark = 0;
     caps_remote_state = -1;
     peer_input = frame_w = frame_h = 0;
     touch_frame.count = 0;

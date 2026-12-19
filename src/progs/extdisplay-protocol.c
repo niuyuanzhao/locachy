@@ -82,6 +82,7 @@ static const struct { const char *name; uint32_t bit; } inputs[] = {
     { EXTDISPLAY_CAP_TOUCH_NAME, EXTDISPLAY_INPUT_TOUCH },
     { EXTDISPLAY_CAP_TABLET_NAME, EXTDISPLAY_INPUT_TABLET },
     { EXTDISPLAY_CAP_CAPS_LOCK_NAME, EXTDISPLAY_INPUT_CAPS_LOCK },
+    { EXTDISPLAY_CAP_SCREEN_STATE_NAME, EXTDISPLAY_INPUT_SCREEN_STATE },
 };
 
 static int input_capabilities(struct json_object *o, uint32_t *caps_out)
@@ -163,7 +164,7 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         [EXTDISPLAY_MSG_WELCOME] = "welcome", [EXTDISPLAY_MSG_CONFIG] = "streamConfig",
         [EXTDISPLAY_MSG_PING] = "ping", [EXTDISPLAY_MSG_PONG] = "pong",
         [EXTDISPLAY_MSG_CLOSING] = "closing", [EXTDISPLAY_MSG_CAPS_LOCK_STATE] = "capsLockState",
-        [EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE] = "capsLockToggle",
+        [EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE] = "capsLockToggle", [EXTDISPLAY_MSG_SCREEN_STATE] = "screenState",
     };
     enum extdisplay_message type = EXTDISPLAY_MSG_UNKNOWN;
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -194,10 +195,14 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         /* Present (a JSON null too): an integer. */
         if (json_object_object_get_ex(o, "t", NULL) && jobj_int_range(o, "t", 0, INT64_MAX, &out->timestamp) < 0) goto done;
         break;
-    case EXTDISPLAY_MSG_CAPS_LOCK_STATE:
-        if (!json_object_is_type(v = jobj_get(o, "caps"), json_type_boolean) || json_object_object_length(o) != 2) goto done;
-        out->caps_lock = json_object_get_boolean(v);
+    case EXTDISPLAY_MSG_CAPS_LOCK_STATE: case EXTDISPLAY_MSG_SCREEN_STATE: {
+        /* Two keys: the type and one absolute boolean. */
+        int screen = type == EXTDISPLAY_MSG_SCREEN_STATE;
+        if (!json_object_is_type(v = jobj_get(o, screen ? "on" : "caps"), json_type_boolean) ||
+            json_object_object_length(o) != 2) goto done;
+        *(screen ? &out->screen_on : &out->caps_lock) = json_object_get_boolean(v);
         break;
+    }
     case EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE:
         if (json_object_object_length(o) != 1) goto done;
         break;

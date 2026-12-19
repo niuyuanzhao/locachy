@@ -42,10 +42,13 @@ enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER
 #define EXTDISPLAY_CAP_TOUCH_NAME  "touch"
 #define EXTDISPLAY_CAP_TABLET_NAME "tablet"
 #define EXTDISPLAY_CAP_CAPS_LOCK_NAME "capsLock"
-#define EXTDISPLAY_INPUT_TOUCH     (1u << 0)
-#define EXTDISPLAY_INPUT_TABLET    (1u << 1)
-#define EXTDISPLAY_INPUT_CAPS_LOCK (1u << 2)
-#define EXTDISPLAY_INPUT_ALL (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_CAPS_LOCK)
+#define EXTDISPLAY_CAP_SCREEN_STATE_NAME "screenState"
+#define EXTDISPLAY_INPUT_TOUCH        (1u << 0)
+#define EXTDISPLAY_INPUT_TABLET       (1u << 1)
+#define EXTDISPLAY_INPUT_CAPS_LOCK    (1u << 2)
+#define EXTDISPLAY_INPUT_SCREEN_STATE (1u << 3)
+#define EXTDISPLAY_INPUT_ALL (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_CAPS_LOCK | \
+                              EXTDISPLAY_INPUT_SCREEN_STATE)
 
 /* Touch point states on the wire (strings: "down", "move", "up", "cancel"). */
 enum extdisplay_touch_state {
@@ -84,13 +87,14 @@ enum extdisplay_tablet_tool {
 enum extdisplay_codec { EXTDISPLAY_CODEC_NONE, EXTDISPLAY_CODEC_H264, EXTDISPLAY_CODEC_HEVC };
 enum extdisplay_message { EXTDISPLAY_MSG_UNKNOWN, EXTDISPLAY_MSG_WELCOME, EXTDISPLAY_MSG_CONFIG,
                    EXTDISPLAY_MSG_PING, EXTDISPLAY_MSG_PONG, EXTDISPLAY_MSG_CLOSING, EXTDISPLAY_MSG_VIDEO,
-                   EXTDISPLAY_MSG_CAPS_LOCK_STATE, EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE };
+                   EXTDISPLAY_MSG_CAPS_LOCK_STATE, EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE, EXTDISPLAY_MSG_SCREEN_STATE };
 struct extdisplay_control {
     enum extdisplay_message type;
     enum extdisplay_codec codec;
     uint32_t width, height, fps;
     uint32_t input_caps; /* welcome and hello: EXTDISPLAY_INPUT_* bitmask */
     int caps_lock;      /* EXTDISPLAY_MSG_CAPS_LOCK_STATE: 0 or 1 */
+    int screen_on;      /* EXTDISPLAY_MSG_SCREEN_STATE: 0 or 1 */
     int64_t timestamp;
     size_t video_offset; /* EXTDISPLAY_MSG_VIDEO: the first start code, after any prefix */
 };
@@ -155,6 +159,11 @@ int extdisplay_cancel_json(char *out, size_t size);
  * before streamConfig, then on each change) and the receiver sends only
  * capsLockToggle. Neither is ever dropped under backpressure. */
 int extdisplay_caps_lock_toggle_json(char *out, size_t size);
+/* With screenState negotiated, the sender reports its own screen after
+ * streamConfig with absolute {"type":"screenState","on":BOOL}: off while its
+ * displays sleep or its session is locked, on again when they are back. The
+ * receiver's panel follows it; input keeps flowing to the sender either way.
+ * A receiver never sends it. */
 
 /* Additive tablet and multi-touch wire formatters (used only when the peer's
  * welcome.input includes "tablet" or "touch"). Coordinates are normalized in

@@ -40,7 +40,7 @@ Thunderbolt/USB4 网络支持线缆直连，或经过兼容的雷电／USB4 Hub�
 
 1. `extdisplay-broker` 将已验证的 `thunderbolt-net` 接口移入独立网络命名空间，配置 IPv6 链路本地地址，并启动 `extdisplay-advertise` 在该链路上发布携带当次会话随机 128 位 PSK 的 `_locachy-ext._tcp.local.` 服务。
 2. macOS 后台服务在雷电链路上自动发现该广播，并使用 `TLS_PSK_WITH_AES_128_GCM_SHA256`（身份与 ALPN 为 `locachy-extdisplay-v1`）自动建立连接。
-3. 接收端在已认证的 `hello` 中上报其面板物理像素尺寸（`pixelsWide × pixelsHigh`）、缩放系数、脱敏后的 `host` 与 `model` 机器标识、精确硬件解码能力（`h264`、`hevc420`、`hevc444`、`hevc`）及输入能力（在 5 项基础输入之外协商 `"touch"` 与 `"tablet"`）。
+3. 接收端在已认证的 `hello` 中上报其面板物理像素尺寸（`pixelsWide × pixelsHigh`）、缩放系数、脱敏后的 `host` 与 `model` 机器标识、精确硬件解码能力（`h264`、`hevc420`、`hevc444`、`hevc`）及输入能力（在 5 项基础输入之外协商 `"touch"`、`"tablet"`、`"capsLock"` 与 `"screenState"`）。
 4. 发送端根据上报面板尺寸自动推导适用于任意主流分辨率和纵横比的 5 档 HiDPI 缩放比例与对应物理尺寸提示（涵盖“更大文字 ↔ 更多空间”及 `1:1` HiDPI／原生档），并按 `(host, model, pixelsWide × pixelsHigh)` 记入 `~/Library/Application Support/LOCachy/display-modes.json` 供重连自动恢复。处于 `1:1` 档位时零缩放直出；其余缩放档位通过 Apple `MetalPerformanceShaders`（`MPSImageLanczosScale`）采样至面板物理像素后编码传输。
 
 ## 会话行为
@@ -49,6 +49,7 @@ Thunderbolt/USB4 网络支持线缆直连，或经过兼容的雷电／USB4 Hub�
 
 - 所有键盘按键事件（含 `Super+Space`、`Super+Esc`、`Super+L`、`Ctrl+Alt+Del`、`Ctrl+Q`、`Esc`、`q`、音量／亮度键及 `Ctrl+Alt+F12`）、触摸板手势与鼠标移动均通过独占原始键盘路由（`BASE_RAW_EXCLUSIVE`）转发给发送端，不保留任何本机键位例外，也不会退出或断开 `extdisplay`。
 - 协商启用 `"capsLock"` 后，以 Mac 真实系统的 Caps Lock 状态为唯一权威：发送端通过 `capsLockState` 向所有已连接接收端广播状态（同步更新接收端 Caps Lock 与指示灯，不影响 Num Lock），接收端按下 Caps Lock 只发送 `capsLockToggle`，不在 Mac 确认前本地抢先翻转。
+- 协商启用 `"screenState"` 后，发送端在 `streamConfig` 之后报告自己的屏幕：Mac 显示器睡眠或会话锁定时发 `{"type":"screenState","on":false}`，恢复后发 `"on":true`。接收端屏幕跟随：面板关闭（对租用的输出设置连接器 DPMS），不显示画面；键盘、指针、触摸和笔的输入照常发往发送端，所以在这里按键就能唤醒 Mac，面板随之亮起。连接、睡眠抑制和空闲锁屏的推迟都不变。连接器拒绝 DPMS 时，接收端记录原因并保留最后一帧画面。任一端不支持时不会协商启用，面板照旧保留最后一帧。
 - 当发送端支持 `"touch"` 与 `"tablet"` 时，触摸屏多点手势（单指点击／拖拽／长按右键、双指平移滚动、双指捏合缩放）和主动手写笔（接近／离开、笔与橡皮擦切换、亚像素定位、压感、X/Y 倾斜角、悬停距离、旋转、笔身按键及提笔手掌防误触）严格映射到扩展屏范围，同时相对鼠标／触控板仍可跨全部屏幕自由移动。
 - 活动扩展屏获得焦点期间，本机键盘全局动作（回首页、全局搜索、锁屏、`Ctrl+Alt+Del`）与三指首页/切换手势均被屏蔽（`base_session_hold`）；物理电源键与合盖开关仍由进程 1 带外处理。
 - 合盖会强制退出 `extdisplay`（在挂起前先结束解码工作进程并归还雷电接口租约，不再自动重连），锁屏策略取合盖与拔线退出既有规则的并集。

@@ -110,7 +110,8 @@ int extdisplay_ipc_recv_fds(int fd, struct extdisplay_ipc *m, int *fds, unsigned
     }
     if (m->magic != EXTDISPLAY_IPC_MAGIC || m->reserved || m->length > EXTDISPLAY_IPC_TEXT ||
         (m->op != EXTDISPLAY_IPC_FRAME && m->bytes) || fd_bad || dmabuf_bad ||
-        (m->op == EXTDISPLAY_IPC_CAPS_LOCK_STATE && (m->width > 1 || m->height || m->length)) ||
+        ((m->op == EXTDISPLAY_IPC_CAPS_LOCK_STATE || m->op == EXTDISPLAY_IPC_SCREEN_STATE) &&
+         (m->width > 1 || m->height || m->length)) ||
         (m->op == EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE && (m->width || m->height || m->length))) {
         for (unsigned i = 0; i < nfds; i++) {
             close(fds[i]);

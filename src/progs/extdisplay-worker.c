@@ -43,7 +43,8 @@ static struct {
     size_t tx_start, tx_end;
     double last_rx, last_ping;
     enum { WAIT_HELLO, WAIT_WELCOME, WAIT_CAPS, WAIT_CONFIG, STREAMING } phase;
-    int frame_pending, dmabuf_off, pending_caps; /* pending Caps value: -1/0/1 */
+    int frame_pending, dmabuf_off;
+    int pending_caps, pending_screen; /* latest unsent Caps Lock and sender screen state: -1/0/1 */
     int decode_errors;
     struct dmabuf_slots {
         unsigned char busy[EXTDISPLAY_DMABUF_SLOTS], exported[EXTDISPLAY_DMABUF_SLOTS];
@@ -52,7 +53,7 @@ static struct {
     uint32_t width, height;
     unsigned hw_caps;
     uint32_t offer_caps, input_caps;
-} session = { .pending_caps = -1, .slots = { .ready = -1, .sent = -1 } };
+} session = { .pending_caps = -1, .pending_screen = -1, .slots = { .ready = -1, .sent = -1 } };
 
 static const char *fail_reason = "unknown";
 
@@ -86,21 +87,29 @@ static int status(uint32_t op, const char *reason)
     return ipc_out(&m, NULL, 0);
 }
 
-/* The Mac's latest absolute Caps Lock state, for the frontend. Only the newest
- * value is kept: every message is absolute, so a later state replaces an unsent
- * one and the frontend ends on the Mac's final state. strict: it must go now
- * (before ACTIVE), or the stream fails, as ACTIVE itself must. */
-static int flush_pending_caps(int strict)
+/* The sender's latest absolute states (Caps Lock, its screen), for the
+ * frontend. Only the newest value of each is kept: every message is absolute,
+ * so a later state replaces an unsent one and the frontend ends on the sender's
+ * final state. strict: they must go now (before ACTIVE), or the stream fails,
+ * as ACTIVE itself must. */
+static int flush_pending(int strict)
 {
-    if (session.pending_caps < 0) return 0;
-    struct extdisplay_ipc m = { .op = EXTDISPLAY_IPC_CAPS_LOCK_STATE, .width = (uint32_t)session.pending_caps };
-    if (ipc_out(&m, NULL, 0) == 0) {
-        session.pending_caps = -1;
-        return 0;
+    const struct { int *value; uint32_t op; } latest[] = {
+        { &session.pending_caps, EXTDISPLAY_IPC_CAPS_LOCK_STATE },
+        { &session.pending_screen, EXTDISPLAY_IPC_SCREEN_STATE },
+    };
+    for (size_t i = 0; i < sizeof latest / sizeof latest[0]; i++) {
+        if (*latest[i].value < 0) continue;
+        struct extdisplay_ipc m = { .op = latest[i].op, .width = (uint32_t)*latest[i].value };
+        if (ipc_out(&m, NULL, 0) == 0) {
+            *latest[i].value = -1;
+            continue;
+        }
+        if (!strict && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        fail_reason = "frontend-err";
+        return -1;
     }
-    if (!strict && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
-    fail_reason = "frontend-err";
-    return -1;
+    return 0;
 }
 
 static int enqueue(const void *data, size_t n)
@@ -253,7 +262,11 @@ static int receive(void *unused, const unsigned char *data, size_t n)
         if (session.phase < WAIT_CAPS || !(session.input_caps & EXTDISPLAY_INPUT_CAPS_LOCK)) goto parse_err;
         if (session.phase == WAIT_CAPS) session.phase = WAIT_CONFIG;
         session.pending_caps = c.caps_lock ? 1 : 0;
-        return session.phase == STREAMING ? flush_pending_caps(0) : 0;
+        return session.phase == STREAMING ? flush_pending(0) : 0;
+    case EXTDISPLAY_MSG_SCREEN_STATE: /* negotiated, after streamConfig */
+        if (session.phase != STREAMING || !(session.input_caps & EXTDISPLAY_INPUT_SCREEN_STATE)) goto parse_err;
+        session.pending_screen = c.screen_on ? 1 : 0;
+        return flush_pending(0);
     case EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE:
         goto parse_err; /* receiver-to-sender only */
     case EXTDISPLAY_MSG_CONFIG:
@@ -268,7 +281,7 @@ static int receive(void *unused, const unsigned char *data, size_t n)
         session.width = c.width;
         session.height = c.height;
         /* The Mac's state is with the frontend before ACTIVE opens its input. */
-        if (flush_pending_caps(1) < 0) return -1;
+        if (flush_pending(1) < 0) return -1;
         session.phase = STREAMING;
         if (status(EXTDISPLAY_IPC_ACTIVE, NULL) < 0) goto frontend_err;
         return 0;
@@ -365,7 +378,7 @@ int main(void)
     session.last_rx = session.last_ping = base_monotonic();
     for (;;) {
         int ipc_want_out = session.phase == STREAMING &&
-                           (session.pending_caps >= 0 ||
+                           (session.pending_caps >= 0 || session.pending_screen >= 0 ||
                             (!session.frame_pending &&
                              (session.slots.ready >= 0 ||
                               (session.dmabuf_off && extdisplay_decoder_size(session.decoder, NULL, NULL)))));
@@ -401,7 +414,7 @@ int main(void)
                     session.frame_pending = 0;
                     if (m.width == EXTDISPLAY_DMABUF_RELEASE_ALL) memset(session.slots.busy, 0, sizeof session.slots.busy);
                     else if (m.width >= 1 && m.width <= EXTDISPLAY_DMABUF_SLOTS) session.slots.busy[m.width - 1] = 0;
-                    if (session.phase == STREAMING && flush_pending_caps(0) < 0) goto ended;
+                    if (session.phase == STREAMING && flush_pending(0) < 0) goto ended;
                     if (send_latest() < 0) { fail_reason = "frontend-err"; goto ended; }
                     break;
                 case EXTDISPLAY_IPC_DMABUF_OFF:
@@ -455,7 +468,7 @@ int main(void)
             }
         }
         if ((p[0].revents & POLLOUT) && session.phase == STREAMING) {
-            if (flush_pending_caps(0) < 0) break;
+            if (flush_pending(0) < 0) break;
             if (!session.frame_pending && (session.slots.ready >= 0 || session.dmabuf_off) && send_latest() < 0) {
                 fail_reason = "frontend-err";
                 break;

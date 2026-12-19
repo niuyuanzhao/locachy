@@ -54,6 +54,13 @@ static void protocol(void)
     CHECK(parse("{\"type\":\"capsLockState\",\"caps\":\"true\"}", &c) < 0);
     CHECK(parse("{\"type\":\"capsLockState\",\"caps\":true,\"state\":true}", &c) < 0);
     CHECK(parse("{\"type\":\"capsLockState\"}", &c) < 0);
+    /* The sender's screen: one absolute boolean "on", nothing else. */
+    CHECK(parse("{\"type\":\"screenState\",\"on\":false}", &c) == 0 && c.type == EXTDISPLAY_MSG_SCREEN_STATE && c.screen_on == 0);
+    CHECK(parse("{\"type\":\"screenState\",\"on\":true}", &c) == 0 && c.type == EXTDISPLAY_MSG_SCREEN_STATE && c.screen_on == 1);
+    CHECK(parse("{\"type\":\"screenState\",\"on\":1}", &c) < 0);
+    CHECK(parse("{\"type\":\"screenState\",\"caps\":true}", &c) < 0);
+    CHECK(parse("{\"type\":\"screenState\",\"on\":true,\"locked\":true}", &c) < 0);
+    CHECK(parse("{\"type\":\"screenState\"}", &c) < 0);
     CHECK(parse("{\"type\":\"capsLockToggle\"}", &c) == 0 && c.type == EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE);
     CHECK(parse("{\"type\":\"capsLockToggle\",\"caps\":true}", &c) < 0);
     CHECK(parse("{\"type\":\"streamConfig\",\"codec\":\"h264\",\"width\":1920,\"height\":1080,\"framesPerSecond\":60}", &c) == 0 &&
@@ -130,6 +137,11 @@ static void protocol(void)
           offered == EXTDISPLAY_INPUT_CAPS_LOCK);
     CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, "h", "m", 0) > 0 &&
           !strstr(s, "capsLock") && extdisplay_hello_input_caps(s, strlen(s), &offered) == 0 && offered == 0);
+    /* screenState is offered the same way, after capsLock. */
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, "h", "m",
+                                EXTDISPLAY_INPUT_ALL) > 0 &&
+          strstr(s, "\"capsLock\",\"screenState\"]}") && extdisplay_hello_input_caps(s, strlen(s), &offered) == 0 &&
+          offered == EXTDISPLAY_INPUT_ALL);
     CHECK(extdisplay_hello_input_caps("{\"type\":\"welcome\",\"input\":[\"key\"]}",
                                       sizeof "{\"type\":\"welcome\",\"input\":[\"key\"]}" - 1, &offered) < 0);
     CHECK(extdisplay_hello_input_caps("{\"type\":\"hello\",\"input\":[\"key\",\"button\",\"cancel\",\"pointer\"]}",
@@ -487,6 +499,20 @@ static void ipc(void)
     caps.width = 1;
     CHECK(send_raw(sv[0], &caps, &sealed, 1) == 0);
     CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
+    /* The sender's screen state: the same absolute boolean, no descriptor. */
+    struct extdisplay_ipc screen = { .op = EXTDISPLAY_IPC_SCREEN_STATE, .width = 0 };
+    CHECK(extdisplay_ipc_send(sv[0], &screen) == 0);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_SCREEN_STATE && r.width == 0 && fd < 0);
+    screen.width = 2;
+    CHECK(extdisplay_ipc_send(sv[0], &screen) == 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
+    screen.width = 1;
+    screen.length = 1;
+    CHECK(extdisplay_ipc_send(sv[0], &screen) == 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
+    screen.length = 0;
+    CHECK(send_raw(sv[0], &screen, &sealed, 1) == 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
     struct extdisplay_ipc toggle = { .op = EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE };
     CHECK(extdisplay_ipc_send(sv[0], &toggle) == 0);
     CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE && fd < 0);
@@ -747,6 +773,41 @@ static void worker_caps(const char *path)
     CHECK(ipc_expect(&w, EXTDISPLAY_IPC_ACTIVE, &m) == 0 && m.width == 0);
     CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE, NULL, 0) == 0);
     CHECK(ipc_expect_failed(&w, "frontend-err") == 0);
+    rig_stop(&w);
+
+    /* 8. Negotiated screenState after streamConfig: each absolute state reaches the frontend
+     * in order, input still reaches the peer while it is off, and a frontend may not send it. */
+    static const char screen_welcome[] = "{\"type\":\"welcome\",\"locachy\":1,\"extended\":true,"
+        "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\",\"screenState\"]}";
+    CHECK(rig_hello(path, &w, EXTDISPLAY_INPUT_SCREEN_STATE, &codec) == 0);
+    CHECK(peer_send(&w, screen_welcome) == 0);
+    CHECK(peer_send(&w, cfg) == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_ACTIVE, &m) == 0 && m.width == EXTDISPLAY_INPUT_SCREEN_STATE);
+    CHECK(peer_send(&w, "{\"type\":\"screenState\",\"on\":false}") == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_SCREEN_STATE, &m) == 0 && m.width == 0);
+    CHECK(extdisplay_cancel_json(input, sizeof input) > 0 && ipc_send_op(&w, EXTDISPLAY_IPC_INPUT, input, 0) == 0);
+    CHECK(peer_next(&w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, input) == 0);
+    CHECK(peer_send(&w, "{\"type\":\"screenState\",\"on\":true}") == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_SCREEN_STATE, &m) == 0 && m.width == 1);
+    CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_SCREEN_STATE, NULL, 1) == 0);
+    CHECK(ipc_expect_failed(&w, "frontend-err") == 0);
+    rig_stop(&w);
+
+    /* 9. A screen state before streamConfig is a protocol error. */
+    CHECK(rig_hello(path, &w, EXTDISPLAY_INPUT_SCREEN_STATE, &codec) == 0);
+    CHECK(peer_send(&w, screen_welcome) == 0);
+    CHECK(peer_send(&w, "{\"type\":\"screenState\",\"on\":false}") == 0);
+    CHECK(ipc_expect_failed(&w, "parse-err") == 0);
+    rig_stop(&w);
+
+    /* 10. Not negotiated (an older frontend's hello omits it, the peer lists it): the
+     * intersection clears it and an unsolicited screen state is a protocol error. */
+    CHECK(rig_hello(path, &w, 0, &codec) == 0);
+    CHECK(peer_send(&w, screen_welcome) == 0);
+    CHECK(peer_send(&w, cfg) == 0);
+    CHECK(ipc_expect(&w, EXTDISPLAY_IPC_ACTIVE, &m) == 0 && m.width == 0);
+    CHECK(peer_send(&w, "{\"type\":\"screenState\",\"on\":false}") == 0);
+    CHECK(ipc_expect_failed(&w, "parse-err") == 0);
     rig_stop(&w);
 }
 #endif

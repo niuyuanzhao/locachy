@@ -1714,11 +1714,11 @@ int screen_take(int lease)
     return 1;
 }
 
-/* Output idle power (internal.h's screen_idle_power): the DPMS property of
- * each connector this process owns as DRM master. Nothing here sets a mode,
- * disables a CRTC or touches a framebuffer or the backlight; an atomic driver
- * marks the CRTC inactive, keeping its mode and framebuffer, and active again
- * on DPMS on, with no mode set from here. */
+/* Output power (internal.h's screen_idle_power): the DPMS property of each
+ * connector this process owns as DRM master or holds in its lease. Nothing
+ * here sets a mode, disables a CRTC or touches a framebuffer or the backlight;
+ * an atomic driver marks the CRTC inactive, keeping its mode and framebuffer,
+ * and active again on DPMS on, with no mode set from here. */
 #ifndef SCREEN_POWER_IOCTL
 #define SCREEN_POWER_IOCTL ioctl /* tools/test-screen-power.c: a recording fake */
 #endif
