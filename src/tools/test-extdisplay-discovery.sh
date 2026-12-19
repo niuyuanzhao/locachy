@@ -118,9 +118,15 @@ try:
     match = expect(vq, 'FOUND ').split()
     assert match[:2] == ['FOUND', 'fe80::1'] and match[3:5] == ['AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA', nonce.hex()], match
     assert match[5:] == [''.join(tags[:15]), ''.join(tags[15:30]), ''.join(tags[30:])], match
-    instance = expect(vq, 'INSTANCE ')
+    extra = []
+    while True:
+        instance = vq.get(timeout=10)
+        if instance is None or instance.startswith('INSTANCE '):
+            break
+        extra.append(instance)
     assert instance == 'INSTANCE LOCachy-0102030405060708', instance
-    print('PASS: DNS-SD pv=4 carries exactly n, code and the 32 tags in 15/15/2 groups, with no hostid', flush=True)
+    assert extra == [], extra  # neither PAIR nor WIRELESS on the cable
+    print('PASS: DNS-SD pv=4 carries exactly n, code and the 32 tags in 15/15/2 groups, with no hostid and no w', flush=True)
     advert.stdin.write('stop\n')
     advert.stdin.flush()
     expect(aq, 'STOPPED')
@@ -148,20 +154,27 @@ try:
     print('PASS: restarting discovery with the same offer preserves the service instance and TXT', flush=True)
 
     other_index = json.loads(run(*enter, 'ip', '-j', 'link', 'show', 'other'))[0]['ifindex']
-    dual = launch([*advert.args[:6], '--second', str(other_index), 'fe80::2', *tags],
+    dual = launch([*advert.args[:6], '--second-wireless', str(other_index), 'fe80::2', *tags],
                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=advert_log, text=True)
     dq = lines(dual)
     expect(dq, 'READY ')
-    for iface, address in [('tx', 'fe80::1'), ('txother', 'fe80::2')]:
+    # The wireless interface publishes under its own name: the offer's token
+    # complemented (01..08 -> fe..f7).
+    wireless_instance = 'INSTANCE LOCachy-' + bytes(0xff - b for b in range(1, 9)).hex()
+    for iface, address, wireless, want in [('tx', 'fe80::1', False, instance),
+                                           ('txother', 'fe80::2', True, wireless_instance)]:
         output, error = lookup(iface).communicate(timeout=13)
-        found, seen_instance = output.splitlines()[-2:]
+        reply = output.splitlines()
+        found = next((x for x in reply if x.startswith('FOUND ')), '')
         assert found.split() == ['FOUND', address, match[2], '-', *match[4:]], (found, error)
-        assert seen_instance == instance, (seen_instance, instance)
+        assert ('WIRELESS' in reply) == wireless, (iface, reply)
+        assert [x for x in reply if x.startswith('INSTANCE ')] == [want], (reply, want)
     dual.stdin.write('stop\n')
     dual.stdin.flush()
     expect(dq, 'STOPPED')
     assert dual.wait(timeout=5) == 0
     print('PASS: one responder advertises the matching link-local address on each interface without a code', flush=True)
+    print('PASS: only the wireless interface publishes w=1, under its own instance and host name', flush=True)
     print('PASS: scoped discovery lifecycle (no system daemon, unicast DNS or default route)', flush=True)
 except Exception:
     if (work / 'packets.log').exists():

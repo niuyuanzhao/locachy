@@ -61,7 +61,8 @@ Enable **Extended display over the network** under **Settings → Input & Output
 - The firewall opens TCP port 27183 and mDNS only on those interfaces while listening. On a clean stop the openings are removed immediately; if the broker crashes, they expire within 60 seconds.
 - Full-system Tor blocks LAN listening, including during an existing LAN session. The setup screen shows the refusal; when Tor turns off, listening can resume automatically if still enabled.
 - Only hosts already paired for Extended display can connect over the network. The cable code is never published or accepted there. A new host can be paired there with an 8-digit code (see [Pairing a New Host](#pairing-a-new-host)).
-- If the same paired host is reachable both ways, the cable is preferred. A host already showing over the network moves to the cable without another countdown.
+- If the same paired host is reachable several ways, the cable is preferred, then a wired network interface, then a wireless one (listed as **cable**, **network** and **wireless network**). A host already showing moves to its better link without another countdown; a different host on a better network interface does not take over, only one on the cable does.
+- On a wireless interface (one with `phy80211` or `wireless` under `/sys/class/net/IF`) the receiver publishes under an instance name of its own and adds `w=1`, so a sender that reaches the same receiver several ways uses the cable first, then a wired interface, then a wireless one.
 - Every eligible network is used, including untrusted ones. Leave the switch off on networks where you do not want the receiver to advertise or accept connections.
 
 ## Choosing a Host

@@ -36,9 +36,9 @@ struct extdisplay_decoder {
 #ifdef CONFIG_EXTDISPLAY_VAAPI
     VASurfaceID vpp_surf[EXTDISPLAY_DMABUF_SLOTS];
     /* Non-negative when VPP destination slots are backed by driver-agnostic
-     * scanout BOs allocated through libgbm and imported via
-     * VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2. Keeping the PRIME fd open
-     * preserves the BO for re-export (e.g. VT/lease restore) after
+     * scanout BOs allocated through libgbm and imported with the memory type
+     * the driver advertises (extdisplay_vpp_import_type). Keeping the PRIME fd
+     * open preserves the BO for re-export (e.g. VT/lease restore) after
      * gbm_bo_destroy(). */
     int vpp_prime_fd[EXTDISPLAY_DMABUF_SLOTS];
     uint32_t vpp_pitch[EXTDISPLAY_DMABUF_SLOTS];
@@ -169,6 +169,7 @@ void extdisplay_decoder_close(struct extdisplay_decoder *d)
         for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++)
             if (d->vpp_surf[i] != VA_INVALID_ID) (void)vaSyncSurface(va_disp, d->vpp_surf[i]);
     destroy_vpp_resources(d);
+    if (va_disp && d->vpp_cfg != VA_INVALID_ID) vaDestroyConfig(va_disp, d->vpp_cfg);
 #endif
     sws_freeContext(d->scale);
     av_frame_free(&d->sw_frame);
@@ -248,12 +249,12 @@ int extdisplay_decoder_size(const struct extdisplay_decoder *d, uint32_t *w, uin
     return 1;
 }
 #ifdef CONFIG_EXTDISPLAY_VAAPI
+/* The slots and their context; the VPP config stays until extdisplay_decoder_close. */
 static void destroy_vpp_resources(struct extdisplay_decoder *d)
 {
     if (va_disp) {
         if (d->vpp_ctx != VA_INVALID_ID) vaDestroyContext(va_disp, d->vpp_ctx);
-        if (d->vpp_cfg != VA_INVALID_ID) vaDestroyConfig(va_disp, d->vpp_cfg);
-        d->vpp_ctx = d->vpp_cfg = VA_INVALID_ID;
+        d->vpp_ctx = VA_INVALID_ID;
         for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
             if (d->vpp_surf[i] != VA_INVALID_ID) vaDestroySurfaces(va_disp, &d->vpp_surf[i], 1);
             d->vpp_surf[i] = VA_INVALID_ID;
@@ -267,6 +268,24 @@ static void destroy_vpp_resources(struct extdisplay_decoder *d)
     }
     d->vpp_gen = 0;
 }
+
+/* The memory type a linear one-plane DRM PRIME buffer is imported as, for a VPP
+ * target, from the VASurfaceAttribMemoryType bits the driver advertises for the
+ * VPP config (vaQuerySurfaceAttributes, libva va.h): DRM_PRIME_2, with a
+ * VADRMPRIMESurfaceDescriptor; else the old DRM_PRIME, with a
+ * VASurfaceAttribExternalBuffers ("only single objects with restricted memory
+ * layout", va_drmcommon.h); else 0: no import, the driver's own surfaces are
+ * exported instead. Each type has its own descriptor, and a driver reads the
+ * descriptor as the type it knows (intel-vaapi-driver i965_CreateSurfaces2 takes
+ * KERNEL_DRM and DRM_PRIME with VASurfaceAttribExternalBuffers only, and its
+ * i965_QuerySurfaceAttributes advertises VA | KERNEL_DRM | DRM_PRIME), so a type
+ * the driver did not advertise is never passed. This choice is unit-tested; the
+ * import itself runs only on a GPU whose driver takes it. */
+uint32_t extdisplay_vpp_import_type(uint32_t memory_types)
+{
+    return (memory_types & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 :
+           (memory_types & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME) ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME : 0;
+}
 #endif
 
 int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slot)
@@ -277,54 +296,88 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
         return 0;
     }
     if (!d->vpp_gen) {
+        /* The VPP config first: the memory types its targets can be imported as are its own. */
+        if (d->vpp_cfg == VA_INVALID_ID &&
+            vaCreateConfig(va_disp, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &d->vpp_cfg) != VA_STATUS_SUCCESS) {
+            d->vpp_cfg = VA_INVALID_ID;
+            goto disable_dmabuf;
+        }
+        uint32_t import = 0;
 #ifdef CONFIG_EXTDISPLAY_GBM
-        int gbm = va_gbm != NULL;
-#else
-        int gbm = 0;
+        if (va_gbm) {
+            /* The memory types the driver takes for this config's surfaces (settable);
+             * a NULL list asks for the count (va.h). */
+            unsigned n = 0;
+            uint32_t types = 0;
+            VASurfaceAttrib *list = NULL;
+            if (vaQuerySurfaceAttributes(va_disp, d->vpp_cfg, NULL, &n) == VA_STATUS_SUCCESS && n && n <= 256)
+                list = calloc(n, sizeof *list);
+            if (list && vaQuerySurfaceAttributes(va_disp, d->vpp_cfg, list, &n) == VA_STATUS_SUCCESS)
+                for (unsigned i = 0; i < n; i++)
+                    if (list[i].type == VASurfaceAttribMemoryType && (list[i].flags & VA_SURFACE_ATTRIB_SETTABLE) &&
+                        list[i].value.type == VAGenericValueTypeInteger) types |= (uint32_t)list[i].value.value.i;
+            free(list);
+            import = extdisplay_vpp_import_type(types);
+        }
 #endif
-        for (;; gbm = 0) {
+        for (;; import = 0) {
+            uint32_t made = 0;
 #ifdef CONFIG_EXTDISPLAY_GBM
-            /* Allocate linear XRGB8888 scanout BOs through libgbm and import
-             * them as VPP destinations. Keep each PRIME fd for re-export. */
-            if (gbm) {
-                for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
-                    struct gbm_bo *bo = gbm_bo_create(va_gbm, d->width, d->height, GBM_FORMAT_XRGB8888,
-                                                      GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR);
-                    if (!bo) goto alloc_failed;
-                    int prime_fd = d->vpp_prime_fd[i] = gbm_bo_get_plane_count(bo) == 1 ? gbm_bo_get_fd(bo) : -1;
-                    uint32_t pitch = gbm_bo_get_stride(bo), offset = gbm_bo_get_offset(bo, 0);
-                    uint64_t mod = gbm_bo_get_modifier(bo);
-                    gbm_bo_destroy(bo);
-                    if (prime_fd < 0 || !pitch) goto alloc_failed;
-                    if (mod == DRM_FORMAT_MOD_INVALID) mod = DRM_FORMAT_MOD_LINEAR;
-                    off_t bo_sz = lseek(prime_fd, 0, SEEK_END);
-                    uint64_t min_sz = (uint64_t)offset + (uint64_t)pitch * d->height;
-                    uint64_t size = (bo_sz > 0 && (uint64_t)bo_sz >= min_sz) ? (uint64_t)bo_sz : min_sz;
-                    if (size > UINT32_MAX) goto alloc_failed;
-                    d->vpp_pitch[i] = pitch;
-                    d->vpp_offset[i] = offset;
-                    d->vpp_modifier[i] = mod;
-                    VADRMPRIMESurfaceDescriptor desc = {
-                        .fourcc = VA_FOURCC_BGRX, .width = d->width, .height = d->height, .num_objects = 1,
-                        .objects = { { .fd = prime_fd, .size = (uint32_t)size, .drm_format_modifier = mod } },
-                        .num_layers = 1,
-                        .layers = { { .drm_format = DRM_FORMAT_XRGB8888, .num_planes = 1,
-                                      .object_index = { 0 }, .offset = { offset }, .pitch = { pitch } } },
-                    };
-                    VASurfaceAttrib attrs[2] = {
-                        { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
-                          .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } } },
-                        { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
-                          .value = { .type = VAGenericValueTypePointer, .value = { .p = &desc } } },
-                    };
-                    if (vaCreateSurfaces(va_disp, VA_RT_FORMAT_RGB32, d->width, d->height,
-                                         &d->vpp_surf[i], 1, attrs, 2) != VA_STATUS_SUCCESS) goto alloc_failed;
+            /* Linear XRGB8888 scanout BOs from libgbm, imported as VPP targets with
+             * that memory type. Each PRIME fd is kept for re-export. */
+            for (; import && made < EXTDISPLAY_DMABUF_SLOTS; made++) {
+                uint32_t i = made;
+                struct gbm_bo *bo = gbm_bo_create(va_gbm, d->width, d->height, GBM_FORMAT_XRGB8888,
+                                                  GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR);
+                if (!bo) break;
+                int prime_fd = d->vpp_prime_fd[i] = gbm_bo_get_plane_count(bo) == 1 ? gbm_bo_get_fd(bo) : -1;
+                uint32_t pitch = gbm_bo_get_stride(bo), offset = gbm_bo_get_offset(bo, 0);
+                uint64_t mod = gbm_bo_get_modifier(bo);
+                gbm_bo_destroy(bo);
+                if (prime_fd < 0 || !pitch) break;
+                if (mod == DRM_FORMAT_MOD_INVALID) mod = DRM_FORMAT_MOD_LINEAR;
+                off_t bo_sz = lseek(prime_fd, 0, SEEK_END);
+                uint64_t min_sz = (uint64_t)offset + (uint64_t)pitch * d->height;
+                uint64_t size = (bo_sz > 0 && (uint64_t)bo_sz >= min_sz) ? (uint64_t)bo_sz : min_sz;
+                /* The old descriptor's one plane starts the buffer: i965_suface_external_memory
+                 * derives it from pitches[0] and data_size and never reads offsets[0]. */
+                if (size > UINT32_MAX || (import == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME && offset)) break;
+                d->vpp_pitch[i] = pitch;
+                d->vpp_offset[i] = offset;
+                d->vpp_modifier[i] = mod;
+                VADRMPRIMESurfaceDescriptor prime_2 = {
+                    .fourcc = VA_FOURCC_BGRX, .width = d->width, .height = d->height, .num_objects = 1,
+                    .objects = { { .fd = prime_fd, .size = (uint32_t)size, .drm_format_modifier = mod } },
+                    .num_layers = 1,
+                    .layers = { { .drm_format = DRM_FORMAT_XRGB8888, .num_planes = 1,
+                                  .object_index = { 0 }, .offset = { offset }, .pitch = { pitch } } },
+                };
+                /* VA_FOURCC_BGRX is DRM_FORMAT_XRGB8888's byte order (B, G, R, X in memory). */
+                uintptr_t handle = (uintptr_t)prime_fd;
+                VASurfaceAttribExternalBuffers prime = {
+                    .pixel_format = VA_FOURCC_BGRX, .width = d->width, .height = d->height,
+                    .data_size = (uint32_t)size, .num_planes = 1, .pitches = { pitch }, .offsets = { offset },
+                    .buffers = &handle, .num_buffers = 1,
+                };
+                VASurfaceAttrib attrs[2] = {
+                    { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+                      .value = { .type = VAGenericValueTypeInteger, .value = { .i = (int32_t)import } } },
+                    { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+                      .value = { .type = VAGenericValueTypePointer,
+                                 .value = { .p = import == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 ?
+                                                 (void *)&prime_2 : (void *)&prime } } },
+                };
+                if (vaCreateSurfaces(va_disp, VA_RT_FORMAT_RGB32, d->width, d->height,
+                                     &d->vpp_surf[i], 1, attrs, 2) != VA_STATUS_SUCCESS) {
+                    d->vpp_surf[i] = VA_INVALID_ID; /* none was made */
+                    break;
                 }
-            } else
+            }
 #endif
-            {
-                /* Fallback to VA-allocated surfaces when libgbm is unavailable or
-                 * the VA driver refuses PRIME_2 import for scanout BOs. */
+            if (!import) {
+                /* The driver's own surfaces, exported in the layout it chose: without
+                 * libgbm, without an advertised DRM PRIME import, or after the driver
+                 * refused one. */
                 VASurfaceAttrib attrs[2] = {
                     { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
                       .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_FOURCC_BGRX } } },
@@ -335,15 +388,16 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
                                                  VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT } } },
                 };
                 if (vaCreateSurfaces(va_disp, VA_RT_FORMAT_RGB32, d->width, d->height,
-                                     d->vpp_surf, EXTDISPLAY_DMABUF_SLOTS, attrs, 2) != VA_STATUS_SUCCESS)
-                    goto alloc_failed;
+                                     d->vpp_surf, EXTDISPLAY_DMABUF_SLOTS, attrs, 2) == VA_STATUS_SUCCESS)
+                    made = EXTDISPLAY_DMABUF_SLOTS;
+                else
+                    for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) d->vpp_surf[i] = VA_INVALID_ID;
             }
-            if (vaCreateConfig(va_disp, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &d->vpp_cfg) == VA_STATUS_SUCCESS &&
+            if (made == EXTDISPLAY_DMABUF_SLOTS &&
                 vaCreateContext(va_disp, d->vpp_cfg, (int)d->width, (int)d->height, VA_PROGRESSIVE,
                                 d->vpp_surf, EXTDISPLAY_DMABUF_SLOTS, &d->vpp_ctx) == VA_STATUS_SUCCESS) break;
-alloc_failed:
             destroy_vpp_resources(d);
-            if (!gbm) goto disable_dmabuf;
+            if (!import) goto disable_dmabuf;
         }
         if (++vpp_gen_seq == 0) vpp_gen_seq = 1;
         d->vpp_gen = vpp_gen_seq;

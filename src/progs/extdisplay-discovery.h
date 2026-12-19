@@ -18,6 +18,7 @@ struct extdisplay_endpoint {
     int ifindex;
     char name[IFNAMSIZ];
     struct in6_addr address;
+    unsigned char wireless; /* LAN only: published with EXTDISPLAY_DISCOVERY_WIRELESS */
 };
 
 /* One packet over the private status fd; no persistent credentials. */
@@ -31,7 +32,8 @@ struct extdisplay_discovery_offer {
     char name[EXTDISPLAY_BROKER_HOST_NAME]; /* the receiver's name with pair, else empty */
 };
 
-/* Publish the same offer on each selected interface in netns. */
+/* Publish the same offer on each selected interface in netns; a wireless
+ * endpoint's publication adds EXTDISPLAY_DISCOVERY_WIRELESS. */
 int extdisplay_discovery_start(struct extdisplay_discovery *d, int netns,
                                const struct extdisplay_endpoint *links, size_t count,
                                const struct extdisplay_discovery_offer *offer);

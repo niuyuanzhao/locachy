@@ -669,6 +669,17 @@ static const char *slot_name(int slot)
     return peer >= 0 ? P.hosts[peer].name : "";
 }
 
+/* One host's links, best first, each with its candidate LINK. */
+enum link_rank { RANK_CABLE, RANK_WIRED, RANK_WIRELESS };
+static const char *const rank_links[] = { [RANK_CABLE] = "cable", [RANK_WIRED] = "lan", [RANK_WIRELESS] = "wlan" };
+
+/* The listener of a live slot is installed (removing it retires its slots),
+ * and a LAN interface whose wireless mark changes gets a new listener. */
+static enum link_rank listener_rank(int id)
+{
+    return !id ? RANK_CABLE : N.ifaces[id - 1].link.wireless ? RANK_WIRELESS : RANK_WIRED;
+}
+
 static int hold_slot(int slot)
 {
     return packet_line(P.status, -1, "hold %d %s", slot, P.showing ? slot_name(P.showing - 1) : "");
@@ -681,7 +692,8 @@ static int announce_slot(int id)
         (slot->listener ? N.state != LAN_LISTENING : L.state != READY)) return 0;
     int peer = slot->peer;
     int rc = peer == EXTDISPLAY_BROKER_SESSION ? packet_line(control, -1, "candidate %d cable session", id)
-        : packet_line(control, -1, "candidate %d %s %s %s", id, slot->listener ? "lan" : "cable", P.hosts[peer].id, slot_name(id));
+        : packet_line(control, -1, "candidate %d %s %s %s", id, rank_links[listener_rank(slot->listener)],
+                      P.hosts[peer].id, slot_name(id));
     if (rc < 0) return -1;
     slot->announced = 1;
     return slot->requested ? packet_line(control, -1, "candidate-request %d", id) : 0;
@@ -923,14 +935,20 @@ static int pump_reply(char *line)
         if (!(P.acked & bit)) return P.removed & bit ? 0 : -1; /* crossed unlisten */
         if (peer == EXTDISPLAY_BROKER_SESSION && !L.code_accepted) return -1;
         *slot = (struct lobby_slot){ .state = HELD, .peer = (int)peer, .listener = listener };
+        /* The same paired host on several links is one host, on its best link:
+         * a new slot on a worse link than one it has is dropped; on a better
+         * link, its held slots on worse links go first. An activating or
+         * active one stays: the frontend's choice moves the session. */
+        enum link_rank rank = listener_rank(listener);
         for (int other = 0; peer >= 0 && other < EXTDISPLAY_BROKER_SLOTS; other++) {
             const struct lobby_slot *old = &P.slots[other];
             if (i == other || old->peer != peer || old->state < HELD || old->state >= RETIRING) continue;
-            if (listener && !old->listener) {
+            enum link_rank held = listener_rank(old->listener);
+            if (rank > held) {
                 if (packet_line(P.status, -1, "drop %d released", i) < 0) return -1;
                 return retire_slot(i, "released", 0);
             }
-            if (!listener && old->listener && old->state == HELD) {
+            if (rank < held && old->state == HELD) {
                 if (packet_line(P.status, -1, "drop %d released", other) < 0 ||
                     retire_slot(other, "released", 1) < 0) return -1;
             }
@@ -1181,7 +1199,8 @@ static void lan_reconcile(int force, int refresh)
         if (!old->fd) continue;
         for (int j = 0; j < count; j++) {
             if (old->link.ifindex != links[j].ifindex || strcmp(old->link.name, links[j].name) ||
-                memcmp(&old->link.address, &links[j].address, sizeof links[j].address)) continue;
+                memcmp(&old->link.address, &links[j].address, sizeof links[j].address) ||
+                old->link.wireless != links[j].wireless) continue;
             keep |= 1u << (i + 1);
             matched |= 1u << j;
         }
@@ -1860,7 +1879,8 @@ static void pump_event(void)
         P.removed &= ~bit;
         if (id) lan_open_advertiser();
         else {
-            struct extdisplay_endpoint link = { .ifindex = L.sess_ifindex, .address = L.linklocal };
+            /* The cable advertisement never carries w=1. */
+            struct extdisplay_endpoint link = { .ifindex = L.sess_ifindex, .address = L.linklocal, .wireless = 0 };
             strcpy(link.name, L.name);
             int started = extdisplay_discovery_start(&L.discovery, L.sess_ns, &link, 1, &L.offer);
             OPENSSL_cleanse(L.offer.code, sizeof L.offer.code);

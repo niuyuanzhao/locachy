@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-19 04:56-0500\n"
+"POT-Creation-Date: 2026-12-19 08:16-0500\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -4470,14 +4470,20 @@ msgid ""
 "BASE32_CODE) [--output NAME] [--codec auto|h264|hevc] [--sw] [--gamepad "
 "HID_DEV_ID] [--peers-dir DIR] [--name NAME] [--request] [--synthetic-frames "
 "N | --synthetic]"
-msgstr "用法：locachy-extdisplay-send 主机[:端口] (--peer 对端ID | --code Base32 连接码) [--output 输出名] [--codec auto|h264|hevc] [--sw] [--gamepad HID设备ID] [--peers-dir 目录] [--name 名称] [--request] [--synthetic-frames 帧数 | --synthetic]"
+msgstr ""
+"用法：locachy-extdisplay-send 主机[:端口] (--peer 对端ID | --code Base32 连接"
+"码) [--output 输出名] [--codec auto|h264|hevc] [--sw] [--gamepad HID设备ID] "
+"[--peers-dir 目录] [--name 名称] [--request] [--synthetic-frames 帧数 | --"
+"synthetic]"
 
 #. TRANSLATORS: Leave the option names unchanged; the 8 digits are read from standard input.
 #: progs/extdisplay-sender.c
 msgid ""
-"       locachy-extdisplay-send HOST[:PORT] --pair-code - --pair-nonce N_HEX "
-"--peers-dir DIR [--name NAME]"
-msgstr "       locachy-extdisplay-send 主机[:端口] --pair-code - --pair-nonce N_HEX --peers-dir 目录 [--name 名称]"
+"       locachy-extdisplay-send HOST[:PORT] --pair-code - --peers-dir DIR [--"
+"name NAME] [--pair-nonce N_HEX]"
+msgstr ""
+"       locachy-extdisplay-send 主机[:端口] --pair-code - --peers-dir 目录 [--"
+"name 名称] [--pair-nonce N_HEX]"
 
 #: progs/extdisplay-setup.c
 msgid "The host stopped sharing its display."
@@ -4683,6 +4689,10 @@ msgstr "线缆"
 #: progs/extdisplay.c
 msgid "network"
 msgstr "网络"
+
+#: progs/extdisplay.c
+msgid "wireless network"
+msgstr "无线网络"
 
 #: progs/extdisplay.c
 #, c-format

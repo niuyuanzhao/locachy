@@ -1,7 +1,10 @@
 /* Real Avahi-core peer and production lifecycle wrapper for namespace tests.
  * No system avahi-daemon is contacted. `lookup IFACE SECONDS` prints one
  * `FOUND ADDRESS PORT CODE NONCE [TAGS...]` (or '-' for an absent code),
- * then `PAIR NAME` while the record carries pair=1, then `INSTANCE NAME`. */
+ * then `PAIR NAME` while the record carries pair=1, `WIRELESS` while it
+ * carries w=1, then `INSTANCE NAME`; `browse` prints that for each one.
+ * `advertise NETNS IFINDEX ADDRESS NONCE [--second|--second-wireless IFINDEX
+ * ADDRESS] [TAGS...]` publishes through the production wrapper. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -61,8 +64,8 @@ static void resolve(AvahiSServiceResolver *r, AvahiIfIndex interface, AvahiProto
         char ip_text[INET6_ADDRSTRLEN];
         struct in6_addr ip = { 0 };
         if (address && address->proto == AVAHI_PROTO_INET6) memcpy(&ip, &address->data.ipv6, sizeof ip);
-        static const char *const keys[] = { "pv=", "n=", "code=", "t0=", "t1=", "t2=", "pair=", "name=" };
-        enum { PV, NONCE, CODE, T0, T1, T2, PAIR, NAME, KEYS };
+        static const char *const keys[] = { "pv=", "n=", "code=", "t0=", "t1=", "t2=", "pair=", "name=", "w=" };
+        enum { PV, NONCE, CODE, T0, T1, T2, PAIR, NAME, WIRELESS, KEYS };
         const unsigned char *value[KEYS] = { 0 };
         size_t length[KEYS] = { 0 }, tags = 0;
         int valid = interface == peer->ifindex && protocol == AVAHI_PROTO_INET6 && IN6_IS_ADDR_LINKLOCAL(&ip) &&
@@ -81,6 +84,8 @@ static void resolve(AvahiSServiceResolver *r, AvahiIfIndex interface, AvahiProto
             length[i] = n - prefix;
             if (i == PV) valid = n == sizeof EXTDISPLAY_DISCOVERY_VERSION - 1 &&
                                  !memcmp(text, EXTDISPLAY_DISCOVERY_VERSION, n);
+            else if (i == WIRELESS) valid = n == sizeof EXTDISPLAY_DISCOVERY_WIRELESS - 1 &&
+                                            !memcmp(text, EXTDISPLAY_DISCOVERY_WIRELESS, n);
             else if (i == CODE) valid = valid_code(value[i], length[i]);
             else if (i == PAIR) valid = length[i] == 1 && value[i][0] == '1';
             else if (i == NAME) {
@@ -99,9 +104,9 @@ static void resolve(AvahiSServiceResolver *r, AvahiIfIndex interface, AvahiProto
                 valid = 0;
             tags += length[i] / EXTDISPLAY_BROKER_TAG_HEX_LEN;
         }
-        /* pair and name come together, and never with a code (cable). */
+        /* pair and name come together; neither they nor w come with a code (cable). */
         valid &= value[PV] && value[NONCE] && tags <= EXTDISPLAY_BROKER_MAX_PEERS &&
-                 !value[PAIR] == !value[NAME] && !(value[PAIR] && value[CODE]);
+                 !value[PAIR] == !value[NAME] && !((value[PAIR] || value[WIRELESS]) && value[CODE]);
         if (valid) {
             peer->found++;
             printf("FOUND %s %u %.*s %.*s", ip_text, (unsigned)port,
@@ -110,6 +115,7 @@ static void resolve(AvahiSServiceResolver *r, AvahiIfIndex interface, AvahiProto
             for (size_t i = T0; i <= T2; i++)
                 if (value[i]) printf(" %.*s", (int)length[i], (const char *)value[i]);
             if (value[PAIR]) printf("\nPAIR %.*s", (int)length[NAME], (const char *)value[NAME]);
+            if (value[WIRELESS]) printf("\nWIRELESS");
             printf("\nINSTANCE %s\n", name);
         } else if (!peer->lookup) {
             peer->invalid = 1;
@@ -212,9 +218,10 @@ int main(int argc, char **argv)
     int count = 1, tag_start = 6;
     links[0].ifindex = atoi(argv[3]);
     if (inet_pton(AF_INET6, argv[4], &links[0].address) != 1) return 2;
-    if (argc >= 9 && !strcmp(argv[6], "--second")) {
+    if (argc >= 9 && (!strcmp(argv[6], "--second") || !strcmp(argv[6], "--second-wireless"))) {
         count = 2;
         tag_start = 9;
+        links[1].wireless = !strcmp(argv[6], "--second-wireless");
         links[1].ifindex = atoi(argv[7]);
         if (inet_pton(AF_INET6, argv[8], &links[1].address) != 1) return 2;
     }

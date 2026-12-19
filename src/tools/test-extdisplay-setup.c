@@ -895,6 +895,7 @@ static void bad_lobby_lines(void)
         "candidate 1 cable " HOST_A " 01234567890123456789012345678901234567890123456789012345678901234",
         "candidate 1 cable " HOST_A " bad\tname", "candidate-gone 1", "candidate-request 1", "candidate-request 0 extra",
         "candidate-gone 0 ", "session-ended 0 peer-closed", CABLE_A,
+        "candidate 1 lan " HOST_A " Host", "candidate 1 wlan " HOST_A " Host", /* the LAN is not listening */
     };
     struct extdisplay_setup s;
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
@@ -984,7 +985,7 @@ static void lan_lobby(void)
     auto_reply(&a, &s, CABLE_A, EXTDISPLAY_SETUP_EV_CANDIDATE, 6);
     auto_request(&a, &s, sv[1], 6, "choose 0");
     auto_reply(&a, &s, "session-ended 1 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 7);
-    CHECK(s.moved_to_cable && !a.n_excluded && s.pending_slot == 0 && s.lobby == LOBBY_WAITING);
+    CHECK(s.handoff && !a.n_excluded && s.pending_slot == 0 && s.lobby == LOBBY_WAITING);
     CHECK(stream_pair(stream) == 0);
     CHECK(extdisplay_setup_line(&s, "paired", &stream[1], 1) == EXTDISPLAY_SETUP_EV_PAIRED && s.active_slot == 0);
     close(s.stream);
@@ -1057,6 +1058,8 @@ static void bad_lan_lines(void)
         "lan listening a b c d e", "lan refused proxy", "lan failed ", "lan off extra",
         "candidate 1 lan session", "candidate 1 lan session Guest", "candidate 1 lan " HOST_A,
         "candidate 1 lan " HOST_A " ", "host code",
+        "candidate 1 wlan session", "candidate 1 wlan session Guest", "candidate 1 wlan " HOST_A,
+        "candidate 1 wlan " HOST_A " ", "candidate 1 WLAN " HOST_A " Host", "candidate 1 wifi " HOST_A " Host",
     };
     struct extdisplay_setup s;
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
@@ -1067,6 +1070,51 @@ static void bad_lan_lines(void)
     }
     extdisplay_setup_init(&s, -1);
     CHECK(extdisplay_setup_line(&s, "lan listening lan0", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
+}
+
+/* A host shown over a wireless interface whose wired candidate arrives, as
+ * the sender moves it: chosen at once and not demoted. Another host's wired
+ * candidate waits; when the person shows it, that is a takeover. */
+static void rank_lobby(void)
+{
+    int sv[2], stream[2];
+    CHECK(channel(sv) == 0);
+    if (failures) return;
+    struct extdisplay_setup s;
+    struct extdisplay_auto a;
+    extdisplay_setup_init(&s, sv[0]);
+    extdisplay_auto_init(&a);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_LAN_START, -1) == 0 && !strcmp(request(sv[1]), "lan start"));
+    auto_reply(&a, &s, "lan listening eth0 wlan0", EXTDISPLAY_SETUP_EV_LAN, 0);
+    auto_reply(&a, &s, "candidate 3 wlan " HOST_A " Office Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 0);
+    CHECK(s.candidates[3].link == EXTDISPLAY_LINK_WLAN && !strcmp(s.candidates[3].peer_id, HOST_A) &&
+          !strcmp(s.candidates[3].name, "Office Host"));
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CHOOSE, 3) == 0 && !strcmp(request(sv[1]), "choose 3"));
+    CHECK(stream_pair(stream) == 0);
+    CHECK(extdisplay_setup_line(&s, "paired", &stream[1], 1) == EXTDISPLAY_SETUP_EV_PAIRED && s.active_slot == 3);
+    extdisplay_auto_on_event(&a, &s, EXTDISPLAY_SETUP_EV_PAIRED, 1);
+    close(s.stream);
+    s.stream = -1;
+    close(stream[0]);
+    auto_reply(&a, &s, "candidate 4 lan " HOST_B " Lab Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 2);
+    auto_request(&a, &s, sv[1], 2, "");
+    auto_reply(&a, &s, "candidate 5 lan " HOST_A " Office Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 3);
+    auto_request(&a, &s, sv[1], 3, "choose 5");
+    auto_reply(&a, &s, "session-ended 3 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 3);
+    CHECK(s.handoff && !a.n_excluded && s.pending_slot == 5 && s.lobby == LOBBY_WAITING);
+    CHECK(stream_pair(stream) == 0);
+    CHECK(extdisplay_setup_line(&s, "paired", &stream[1], 1) == EXTDISPLAY_SETUP_EV_PAIRED && s.active_slot == 5);
+    extdisplay_auto_on_event(&a, &s, EXTDISPLAY_SETUP_EV_PAIRED, 3);
+    close(s.stream);
+    s.stream = -1;
+    close(stream[0]);
+    auto_request(&a, &s, sv[1], 4, "");
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CHOOSE, 4) == 0 && !strcmp(request(sv[1]), "choose 4"));
+    auto_reply(&a, &s, "session-ended 5 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 5);
+    CHECK(!s.handoff && a.n_excluded == 1 && !strcmp(a.excluded[0], HOST_A));
+    close(sv[0]);
+    close(sv[1]);
+    free(a.excluded);
 }
 
 /* The pure policy over the candidates c with the state a, both in scope. */
@@ -1175,6 +1223,47 @@ static void guest_policy(void)
     a.n_excluded = 1;
     a.choose_seconds = 3;
     CHOICE(-1, 20, NOW, 2); /* a released guest stays held; the network default is chosen */
+}
+
+/* The links rank cable, wired, wireless: the shown host's own better link is
+ * chosen at once; another host's only when it is the cable. */
+static void rank_policy(void)
+{
+    struct extdisplay_auto a;
+    extdisplay_auto_init(&a);
+    struct extdisplay_candidate c[EXTDISPLAY_BROKER_SLOTS] = {0};
+    c[0] = (struct extdisplay_candidate){ .link = EXTDISPLAY_LINK_WLAN, .peer_id = HOST_A, .seen_at = 1 };
+    c[1] = (struct extdisplay_candidate){ .link = EXTDISPLAY_LINK_LAN, .peer_id = HOST_B, .seen_at = 2 };
+    strcpy(a.default_host, HOST_B);
+    CHOICE(0, 9, NONE, -1); /* another host's wired link, even the default's, does not take over */
+    c[2] = (struct extdisplay_candidate){ .link = EXTDISPLAY_LINK_LAN, .peer_id = HOST_A, .seen_at = 3 };
+    a.grace_until = 10;
+    a.countdown_stopped = 1;
+    CHOICE(0, 4, NOW, 2); /* the shown host's own wired link: at once, through grace and a stopped countdown */
+    c[0].link = EXTDISPLAY_LINK_LAN;
+    CHOICE(0, 4, NONE, -1); /* the same link is no move */
+    c[2].link = EXTDISPLAY_LINK_WLAN;
+    CHOICE(0, 4, NONE, -1); /* nor is a worse one */
+    c[2].link = EXTDISPLAY_LINK_CABLE;
+    CHOICE(0, 4, NOW, 2); /* from wired to its own cable */
+    c[0].link = EXTDISPLAY_LINK_WLAN;
+    CHOICE(0, 4, NOW, 2); /* and from wireless */
+    c[2].link = EXTDISPLAY_LINK_LAN;
+    c[1] = (struct extdisplay_candidate){ .link = EXTDISPLAY_LINK_CABLE, .peer_id = HOST_C, .seen_at = 5 };
+    a.default_host[0] = '\0';
+    CHOICE(0, 5, NOW, 1); /* the better link first: a later cable host before the shown host's wired link */
+    c[0].link = EXTDISPLAY_LINK_CABLE;
+    c[2].link = EXTDISPLAY_LINK_CABLE;
+    CHOICE(0, 5, NONE, -1); /* beside a cable session, nothing moves on its own */
+    c[0].link = EXTDISPLAY_LINK_WLAN;
+    c[1].link = EXTDISPLAY_LINK_NONE;
+    c[2].link = EXTDISPLAY_LINK_LAN;
+    char excluded[][EXTDISPLAY_SETUP_PEER_ID] = { HOST_A };
+    a.excluded = excluded;
+    a.n_excluded = 1;
+    CHOICE(0, 5, NONE, -1); /* a released or replaced host's better link waits for its request */
+    c[2].requested = 1;
+    CHOICE(0, 5, NOW, 2);
 }
 #undef CHOICE
 
@@ -1514,8 +1603,10 @@ int main(int argc, char **argv)
     bad_lobby_lines();
     lan_lobby();
     bad_lan_lines();
+    rank_lobby();
     lobby_policy();
     guest_policy();
+    rank_policy();
     pairing_window();
     remember_guest();
     bad_trust_lines();

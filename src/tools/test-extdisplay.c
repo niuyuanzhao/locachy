@@ -2,7 +2,8 @@
  * The extended-display receiver's protocol and decoder (progs/extdisplay-*.c):
  * bounded framing, the sender handshake, input encoding, and real FFmpeg
  * decoding of an Annex-B stream an encoder made (test-extdisplay.sh). Usage:
- *   test-extdisplay                      the protocol cases
+ *   test-extdisplay                      the protocol cases, the decoder's scanout
+ *                                        import type (built with libva), IPC (Linux)
  *   test-extdisplay h264|hevc W H FILE   decode FILE through the receiver's path
  *   test-extdisplay worker WORKER [H264] the real worker (Linux); with an H.264
  *                                        320x240 stream also its frameShown cases
@@ -166,6 +167,32 @@ static void protocol(void)
     CHECK(extdisplay_caps_lock_toggle_json(s, 8) < 0);
     CHECK(extdisplay_dimensions(4096, 4096, NULL) == 0 && extdisplay_dimensions(4097, 1, NULL) < 0);
 }
+
+#ifdef CONFIG_EXTDISPLAY_VAAPI
+#include <va/va.h>
+#include <va/va_drmcommon.h>
+/* The memory type the decoder imports its scanout buffers as (VPP targets),
+ * from the VASurfaceAttribMemoryType bits a driver reports for the VPP config:
+ * only a type the driver advertised, DRM_PRIME_2 before the old DRM_PRIME. */
+static void vpp_import(void)
+{
+    const uint32_t va = VA_SURFACE_ATTRIB_MEM_TYPE_VA, prime = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME,
+                   prime_2 = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, flink = VA_SURFACE_ATTRIB_MEM_TYPE_KERNEL_DRM;
+    /* intel-vaapi-driver's i965_QuerySurfaceAttributes: VA | KERNEL_DRM | DRM_PRIME, no DRM_PRIME_2. */
+    CHECK(extdisplay_vpp_import_type(va | flink | prime) == prime);
+    /* Drivers that take both: the descriptor with modifiers and objects. */
+    CHECK(extdisplay_vpp_import_type(va | prime | prime_2) == prime_2);
+    CHECK(extdisplay_vpp_import_type(va | flink | prime | prime_2 | VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR) == prime_2);
+    CHECK(extdisplay_vpp_import_type(prime_2) == prime_2);
+    CHECK(extdisplay_vpp_import_type(prime) == prime);
+    /* No PRIME import advertised (or the query failed: 0): the driver's own surfaces. */
+    CHECK(extdisplay_vpp_import_type(va) == 0);
+    CHECK(extdisplay_vpp_import_type(va | flink) == 0);
+    CHECK(extdisplay_vpp_import_type(0) == 0);
+    /* Every other bit, newer types included, is never taken for these two. */
+    CHECK(extdisplay_vpp_import_type(~(prime | prime_2)) == 0);
+}
+#endif
 
 /* ---- decoding: the encoder's stream as the sender's access units ---- */
 
@@ -1000,6 +1027,13 @@ int main(int argc, char **argv)
     } else {
         protocol();
         printf("%s: extdisplay protocol cases\n", failures ? "FAIL" : "PASS");
+#ifdef CONFIG_EXTDISPLAY_VAAPI
+        int before = failures;
+        vpp_import();
+        printf("%s: extdisplay VPP scanout import type cases\n", failures > before ? "FAIL" : "PASS");
+#else
+        puts("SKIP: extdisplay VPP scanout import type cases: built without libva");
+#endif
 #ifdef __linux__
         ipc();
         printf("%s: extdisplay IPC boundary cases\n", failures ? "FAIL" : "PASS");

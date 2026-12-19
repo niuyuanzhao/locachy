@@ -13,7 +13,9 @@
 #            that took the name meanwhile, the pump's sandbox, and remembering
 #            a cable session guest through locachy-pair;
 #   lan      discovery, paired TLS, live policy and link changes, cable priority,
-#            idle rotation and the real inbound filter in isolated namespaces;
+#            wired and wireless publications on one segment (a fixture tree
+#            stands in for the sysfs wireless marks), idle rotation and the
+#            real inbound filter in isolated namespaces;
 #            pairing by code with the real Linux sender (window, wrong codes,
 #            limit, stale nonce, decline, timeout, lan stop, live peers).
 # usage: test-extdisplay-broker.sh [WORK_DIRECTORY]
@@ -248,6 +250,7 @@ import json
 import os
 import queue
 import select as io_select
+import shutil
 import signal
 import socket
 import ssl
@@ -273,7 +276,9 @@ SHARE = ("04" + "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c29
 RECORDS = [("ab" * 8, bytes(range(16)), 'Host "A" \\ display'),
            ("cd" * 8, bytes(range(16, 32)), "Host B")]
 LAN_ADDR = "fe80::101"
+LAN_WIRELESS_ADDR = "fe80::104"  # lan1 in lan_wireless
 LAN_GLOBAL_SOURCE = "fd00::102"
+WIRELESS_SYSFS = W + "/wireless-sysfs"  # EXTDISPLAY_BROKER_TEST_WIRELESS_DIR
 results = []
 brokers = []
 sender_ns = None
@@ -627,6 +632,23 @@ def discovery_offer(iface, addr, port, seconds=5):
     instance = next((x.split(" ", 1)[1] for x in reply.splitlines() if x.startswith("INSTANCE ")), "")
     pair = next((x.split(" ", 1)[1] for x in reply.splitlines() if x.startswith("PAIR ")), None)
     return instance, fields[3], fields[4], "".join(fields[5:]), pair
+
+
+def publications(iface, seconds=4):
+    """Every advertisement the scoped DNS-SD peer resolves on iface within seconds."""
+    prefix = ("nsenter", "--net=" + sender_ns, "--") if sender_ns else ()
+    reply = run(*prefix, W + "/discovery-peer", "browse", iface, str(seconds))
+    found = []
+    for line in reply.splitlines():
+        if line.startswith("FOUND "):
+            words = line.split()
+            found.append(dict(address=words[1], code=words[3], nonce=words[4], tags="".join(words[5:]),
+                              wireless=False, instance=None))
+        elif line == "WIRELESS" and found:
+            found[-1]["wireless"] = True
+        elif line.startswith("INSTANCE ") and found:
+            found[-1]["instance"] = line.split(" ", 1)[1]
+    return found
 
 
 def discovery_code(addr, port):
@@ -1448,6 +1470,109 @@ def scenario_lan_listen():
         check_lan_firewall("release flushes both LAN firewall sets", False)
 
 
+def scenario_lan_wireless():
+    """A second LAN interface on the same segment, lan1, which the test build's
+    stand-in for the sysfs wireless marks calls wireless; one paired host on
+    both is one candidate on its better link, lan0."""
+    shutil.rmtree(WIRELESS_SYSFS, ignore_errors=True)
+    phy = os.path.join(WIRELESS_SYSFS, "lan1", "phy80211")
+    with peer_records(RECORDS), contextlib.ExitStack() as stack:
+        stack.callback(shutil.rmtree, WIRELESS_SYSFS, True)
+        os.makedirs(os.path.join(WIRELESS_SYSFS, "phy0"))
+        os.makedirs(os.path.dirname(phy))
+        os.symlink("../phy0", phy)
+        # The cable's interface is marked too: its advertisement never asks.
+        os.makedirs(os.path.join(WIRELESS_SYSFS, "extdisplay0", "wireless"))
+        run("ip", "link", "add", "link", "lanlink", "name", "lan1", "type", "macvlan", "mode", "bridge")
+        stack.callback(sh, "ip", "link", "del", "lan1")
+        run("ip", "link", "set", "dev", "lan1", "addrgenmode", "none")
+        run("ip", "link", "set", "dev", "lan1", "up")
+        run("ip", "-6", "address", "add", LAN_WIRELESS_ADDR + "/64", "dev", "lan1", "nodad")
+        b = Broker()
+        b.send("lan start")
+        lines = b.collect("< lan ", timeout=12)
+        check("both LAN interfaces on the segment listen", lines[-1] == "< lan listening lan0 lan1", str(lines))
+        # A host held on lan0 for the whole scenario keeps the idle deadline
+        # (and with it offer rotation and the cable timeout) disarmed.
+        _, keeper = open_peer(stack, b, RECORDS[1])
+        assert expect_frame(keeper, "held") == {"type": "held", "showing": ""}
+        sets = lan_nft()
+        actual = [sorted(tuple(item["elem"]["val"]["concat"]) for item in items) for items in sets]
+        check("the firewall opens both LAN interfaces",
+              actual == [[("lan0", LAN_ADDR, int(PORT)), ("lan1", LAN_WIRELESS_ADDR, int(PORT))],
+                         [("lan0", int(MDNS_PORT)), ("lan1", int(MDNS_PORT))]], str(sets))
+
+        def check_publications(mark):
+            found = publications("lanpeer")
+            wired = [x for x in found if x["address"] == LAN_ADDR]
+            wireless = [x for x in found if x["address"] == LAN_WIRELESS_ADDR]
+            ok = len(found) == 2 and len(wired) == 1 and len(wireless) == 1
+            if ok:
+                wired, wireless = wired[0], wireless[0]
+                ok = (not wired["wireless"] and wireless["wireless"] and wired["instance"] != wireless["instance"] and
+                      wired["code"] == wireless["code"] == "-" and
+                      (wired["nonce"], wired["tags"]) == (wireless["nonce"], wireless["tags"]))
+            check(f"{mark}: on one segment the wired interface publishes without w and the wireless one with w=1, "
+                  "each under its own instance, with the same nonce and tags and no code", ok, repr(found))
+            return (wired["instance"], wireless["instance"]) if ok else None
+
+        first = check_publications("phy80211 mark")
+        record = RECORDS[0]
+        # One host, ranked cable > wired > wireless, as the sender moves it.
+        with contextlib.ExitStack() as peers:
+            wireless = peers.enter_context(connect_peer(record, LAN_WIRELESS_ADDR, PORT, iface="lanpeer"))
+            held = candidate_slot(b.expect("< candidate "), "wlan", record)
+            check("a paired host reaches the receiver at the wireless interface's address, announced as wlan",
+                  expect_frame(wireless, "held") == {"type": "held", "showing": ""})
+            wired = peers.enter_context(connect_peer(record, LAN_ADDR, PORT, iface="lanpeer"))
+            lines = b.collect("< candidate ")
+            better = candidate_slot(lines[-1], "lan", record)
+            check("the same host's held wireless slot is removed before its wired candidate",
+                  [x for x in lines if x.startswith("< candidate")] == [f"< candidate-gone {held}", lines[-1]], str(lines))
+            check("the superseded wireless connection closes without a frame", tls_closed(wireless))
+            assert expect_frame(wired, "held")["showing"] == ""
+            with connect_peer(record, LAN_WIRELESS_ADDR, PORT, iface="lanpeer") as redundant:
+                check("a wireless auth from a host held on the wired interface is dropped", tls_closed(redundant))
+            check("the dropped wireless auth publishes no candidate",
+                  not any(x.startswith("< candidate ") for x in b.during(0.3)))
+            wired.close()
+            assert b.expect("< candidate-gone ") == f"< candidate-gone {better}"
+        with contextlib.ExitStack() as peers:
+            wireless = peers.enter_context(connect_peer(record, LAN_WIRELESS_ADDR, PORT, iface="lanpeer"))
+            active = candidate_slot(b.expect("< candidate "), "wlan", record)
+            b.choose(active)
+            wired = peers.enter_context(connect_peer(record, LAN_ADDR, PORT, iface="lanpeer"))
+            better = candidate_slot(b.expect("< candidate "), "lan", record)
+            check("a host shown over the wireless interface keeps its session while its wired candidate is announced",
+                  not any(x.startswith("< session-ended ") for x in b.during(0.3)))
+            lines = b.choose(better)
+            check("choosing the same host's wired slot reports replaced before the new fd",
+                  [x for x in lines if x.startswith(("< session-ended ", "< paired"))] ==
+                  [f"< session-ended {active} replaced", "< paired +fd"], str(lines))
+            check("the wireless connection receives replaced and closes",
+                  expect_frame(wireless, "replaced") == {"type": "replaced", "by": record[2]} and tls_closed(wireless))
+            check_stream(b, wired)
+            wired.close()
+            assert b.expect("< session-ended ") == f"< session-ended {better} peer-closed"
+        # The other kernel mark, read when lan1 leaves and rejoins the set.
+        os.unlink(phy)
+        os.mkdir(os.path.join(WIRELESS_SYSFS, "lan1", "wireless"))
+        run("ip", "-6", "address", "del", LAN_WIRELESS_ADDR + "/64", "dev", "lan1")
+        lines = b.collect("< lan ", timeout=12)
+        check("lan1 without its address leaves the listening set", lines[-1] == "< lan listening lan0", str(lines))
+        run("ip", "-6", "address", "add", LAN_WIRELESS_ADDR + "/64", "dev", "lan1", "nodad")
+        lines = b.collect("< lan ", timeout=12)
+        check("lan1 with its address back rejoins the set", lines[-1] == "< lan listening lan0 lan1", str(lines))
+        second = check_publications("wireless mark")
+        check("restarting the advertiser keeps both instance names", first and second == first, repr((first, second)))
+        addr, _, _ = lease_and_code(b)
+        cable = publications("extdisplaypeer")
+        check("the cable advertisement never carries w, even on an interface with a wireless mark",
+              len(cable) == 1 and cable[0]["address"] == addr and cable[0]["code"] != "-" and not cable[0]["wireless"],
+              repr(cable))
+        finish(b, "extdisplay0")
+
+
 def scenario_lan_cable():
     record = RECORDS[0]
     with peer_records([record]), contextlib.ExitStack() as stack:
@@ -2001,6 +2126,7 @@ EOF
         -DEXTDISPLAY_BROKER_TEST_PAIR_SECONDS="$pair_seconds" \
         -DEXTDISPLAY_BROKER_TEST_CARRIER_KICK_MS=600 -DEXTDISPLAY_BROKER_TEST_CARRIER_BOUNCE_MS=150 \
         -DEXTDISPLAY_BROKER_TEST_TB_PCI_DIR=\"$lw/tb-pci\" -DEXTDISPLAY_BROKER_TEST_TB_BUS_DIR=\"$lw/tb-bus\" \
+        -DEXTDISPLAY_BROKER_TEST_WIRELESS_DIR=\"$lw/wireless-sysfs\" \
         -DEXTDISPLAY_BROKER_TEST_PROBES -o "$lw/extdisplay-broker-test" $broker_src $BASE_TEST_LINK $(pkg-config --libs $pkgs)
     cp "$out/test-extdisplay-broker-ctl" "$lw/test-extdisplay-broker-ctl"
     run_group() {
@@ -2024,7 +2150,7 @@ EOF
     }
     run_group lease lease pair refuse lobby cancel_paired timeout carrier eof protocol watch kill rename hotplug carrier_kick tb_pm \
         remember
-    run_group lan lan_listen lan_cable lan_iface lan_tor lan_rotate lan_setting lan_pair lan_pair_close lan_kill
+    run_group lan lan_listen lan_wireless lan_cable lan_iface lan_tor lan_rotate lan_setting lan_pair lan_pair_close lan_kill
 fi
 echo "extdisplay-broker tests: $fails failed"
 [ "$fails" -eq 0 ]

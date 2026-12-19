@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -550,6 +552,9 @@ static int heard(int status, const char *verb, char *rest, size_t size)
     return line[len + 1] - '0';
 }
 
+/* One command line. It returns once the pump has read the line (nothing left
+ * in this end's send queue): the pump applies a command before its next poll,
+ * so a connection dialed afterwards cannot overtake it. */
 static int __attribute__((format(printf, 2, 3))) tell(int status, const char *format, ...)
 {
     char line[EXTDISPLAY_BROKER_LINE_MAX + 1];
@@ -557,7 +562,14 @@ static int __attribute__((format(printf, 2, 3))) tell(int status, const char *fo
     va_start(ap, format);
     int n = vsnprintf(line, sizeof line, format, ap);
     va_end(ap);
-    return n > 0 && (size_t)n < sizeof line ? base_packet_send(status, line, (size_t)n, NULL, 0, 0) : -1;
+    if (n <= 0 || (size_t)n >= sizeof line || base_packet_send(status, line, (size_t)n, NULL, 0, 0) < 0) return -1;
+    for (long long until = base_monotonic_ms() + 5000; base_monotonic_ms() < until;) {
+        int queued;
+        if (ioctl(status, SIOCOUTQ, &queued) < 0) return -1;
+        if (!queued) return 0;
+        nanosleep(&(struct timespec){ 0, 1000 * 1000L }, NULL);
+    }
+    return -1;
 }
 
 /* A slot that ends before pair-done: pair-wrong first when it was a guess,
@@ -835,8 +847,20 @@ static int pump_pairing_test(void)
     if (fd >= 0) close(fd);
     check_in("pair", ok, "five wrong codes from one address do not block it, and then the pump refuses closed");
 
+    /* A new window after the spent one; pair-close ends a pairing that waits
+     * for confirmP without counting a wrong code. */
+    ok = tell(status[0], "pair-close") == 0 && tell(status[0], "pair-open %s %s", nonce_hex, hex) == 0;
+    fd = ok ? pair_dial(&a, lan_port, 7, right, (size_t)right_len, nonce) : -1;
+    ok = fd >= 0 && pair_reply(&a, fd, confirm, refused, sizeof refused) == 0 && tell(status[0], "pair-close") == 0 &&
+         !frame_take_plain(fd, &eof) && eof;
+    extdisplay_pair_end(&a);
+    if (fd >= 0) close(fd);
+    fd = -1;
+    ok = ok && gone(status[0], 0, "closed") == 0;
+    check_in("pair", ok, "pair-close ends a pairing that waits for confirmP as closed, not as a wrong code");
+
     /* No window: a pairing frame fails like a handshake. */
-    ok = tell(status[0], "pair-close") == 0 && (fd = dial_from(lan_port, 12)) >= 0 &&
+    ok = (fd = dial_from(lan_port, 12)) >= 0 &&
          write_all_fd(fd, (const unsigned char *)"\0\0\0\100", 4, base_monotonic_ms() + 5000) == 0 &&
          !frame_take_plain(fd, &eof) && eof && (slot = heard(status[0], "gone", rest, sizeof rest)) >= 0 &&
          !strcmp(rest, "pairing frame while no pairing window is open") && tell(status[0], "forget %d", slot) == 0;

@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-19 04:58-0500\n"
+"POT-Creation-Date: 2026-12-19 08:16-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -4409,8 +4409,8 @@ msgstr ""
 #. TRANSLATORS: Leave the option names unchanged; the 8 digits are read from standard input.
 #: progs/extdisplay-sender.c
 msgid ""
-"       locachy-extdisplay-send HOST[:PORT] --pair-code - --pair-nonce N_HEX "
-"--peers-dir DIR [--name NAME]"
+"       locachy-extdisplay-send HOST[:PORT] --pair-code - --peers-dir DIR [--"
+"name NAME] [--pair-nonce N_HEX]"
 msgstr ""
 
 #: progs/extdisplay-setup.c
@@ -4612,6 +4612,10 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "network"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "wireless network"
 msgstr ""
 
 #: progs/extdisplay.c

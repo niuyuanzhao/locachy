@@ -37,9 +37,14 @@
 static AvahiSimplePoll *loop;
 static AvahiSEntryGroup *group;
 static int failed, established, sandboxed, stopping, port_count;
-static char service_name[40], host_name[48];
+/* Index 1 is for wireless interfaces: their own instance and host name, so
+ * that on a segment a wired and a wireless interface both reach, each name
+ * resolves to one TXT and one address. One shared name would be one record
+ * set whose TXT and address flip with the last announcement (mDNS cache
+ * flush), and no sender could tell wired from wireless. */
+static char service_name[2][40], host_name[2][48];
 static struct extdisplay_discovery_offer offer;
-static struct { int index; const char *name; AvahiAddress address; } ports[EXTDISPLAY_BROKER_LAN_MAX];
+static struct { int index, wireless; const char *name; AvahiAddress address; } ports[EXTDISPLAY_BROKER_LAN_MAX];
 
 static void quiet_log(AvahiLogLevel level, const char *text) { (void)level; (void)text; }
 
@@ -71,27 +76,36 @@ static void server_event(AvahiServer *s, AvahiServerState state, void *userdata)
         base_hex_encode((const unsigned char *)&offer.tags + i * EXTDISPLAY_BROKER_TAG_BYTES,
                         count * EXTDISPLAY_BROKER_TAG_BYTES, tags[slot] + 3);
     }
+    /* The last value is only in txt[1], the wireless interfaces' record. */
     const char *const values[] = { EXTDISPLAY_DISCOVERY_VERSION, nonce, tags[0], tags[1], tags[2], offer.code[0] ? code : "",
-                                   offer.pair ? "pair=1" : "", offer.pair ? name : "" };
-    AvahiStringList *txt = NULL;
-    for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
-        if (!values[i][0]) continue;
-        AvahiStringList *next = avahi_string_list_add(txt, values[i]);
-        if (!next) { failed = 1; break; }
-        txt = next;
+                                   offer.pair ? "pair=1" : "", offer.pair ? name : "", EXTDISPLAY_DISCOVERY_WIRELESS };
+    const size_t n_values = sizeof values / sizeof values[0];
+    AvahiStringList *txt[2] = { NULL, NULL };
+    int used[2] = { 0, 0 };
+    for (int i = 0; i < port_count; i++) used[ports[i].wireless] = 1;
+    for (int w = 0; w < 2 && !failed; w++) {
+        for (size_t i = 0; used[w] && i < n_values - !w; i++) {
+            if (!values[i][0]) continue;
+            AvahiStringList *next = avahi_string_list_add(txt[w], values[i]);
+            if (!next) { failed = 1; break; }
+            txt[w] = next;
+        }
     }
     explicit_bzero(offer.code, sizeof offer.code);
     explicit_bzero(code, sizeof code);
     group = avahi_s_entry_group_new(s, group_event, NULL);
-    failed |= !group || !txt;
+    failed |= !group;
     for (int i = 0; i < port_count && !failed; i++) {
-        failed |= avahi_server_add_address(s, group, ports[i].index, AVAHI_PROTO_INET6, 0, host_name, &ports[i].address) < 0 ||
+        int w = ports[i].wireless;
+        failed |= !txt[w] ||
+                  avahi_server_add_address(s, group, ports[i].index, AVAHI_PROTO_INET6, 0, host_name[w], &ports[i].address) < 0 ||
                   avahi_server_add_service_strlst(s, group, ports[i].index, AVAHI_PROTO_INET6, AVAHI_PUBLISH_NO_COOKIE,
-                                                  service_name, EXTDISPLAY_DISCOVERY_SERVICE, "local", host_name,
-                                                  EXTDISPLAY_BROKER_PORT, txt) < 0;
+                                                  service_name[w], EXTDISPLAY_DISCOVERY_SERVICE, "local", host_name[w],
+                                                  EXTDISPLAY_BROKER_PORT, txt[w]) < 0;
     }
     if (!failed && avahi_s_entry_group_commit(group) < 0) failed = 1;
-    avahi_string_list_free(txt);
+    avahi_string_list_free(txt[0]);
+    avahi_string_list_free(txt[1]);
 }
 
 static void owner_event(AvahiWatch *watch, int fd, AvahiWatchEvent events, void *userdata)
@@ -108,9 +122,11 @@ int main(int argc, char **argv)
 {
     uid_t uid = 0;
     gid_t gid = 0;
-    if (argc < 7 || argc > 4 + 3 * EXTDISPLAY_BROKER_LAN_MAX || (argc - 4) % 3 ||
+    /* --status-fd 3 OWNER, then IFINDEX IFNAME LINKLOCAL wired|wireless per interface. */
+    if (argc < 8 || argc > 4 + 4 * EXTDISPLAY_BROKER_LAN_MAX || (argc - 4) % 4 ||
         strcmp(argv[1], "--status-fd") || strcmp(argv[2], "3")) return 78;
-    port_count = (argc - 4) / 3;
+    port_count = (argc - 4) / 4;
+    int any_wireless = 0;
     pid_t parent = getppid();
     char *end;
     errno = 0;
@@ -119,22 +135,24 @@ int main(int argc, char **argv)
         !base_socket_is(STATUS, AF_UNIX, SOCK_SEQPACKET) || base_sandbox_nobody(&uid, &gid) < 0) return 78;
     for (int i = 0; i < port_count; i++) {
         struct in6_addr ip;
-        int at = 4 + 3*i;
+        int at = 4 + 4*i;
         const char *ifname = argv[at + 1];
         errno = 0;
         long idx = strtol(argv[at], &end, 10);
         if (errno || *end || idx <= 0 || idx > INT_MAX || strlen(ifname) >= IFNAMSIZ ||
             if_nametoindex(ifname) != (unsigned)idx || inet_pton(AF_INET6, argv[at + 2], &ip) != 1 ||
-            !IN6_IS_ADDR_LINKLOCAL(&ip)) return 78;
+            !IN6_IS_ADDR_LINKLOCAL(&ip) || (strcmp(argv[at + 3], "wired") && strcmp(argv[at + 3], "wireless"))) return 78;
         for (int j = 0; j < i; j++) if (ports[j].index == idx) return 78;
         ports[i].index = (int)idx;
+        ports[i].wireless = !strcmp(argv[at + 3], "wireless");
+        any_wireless |= ports[i].wireless;
         ports[i].name = ifname;
         ports[i].address.proto = AVAHI_PROTO_INET6;
         memcpy(&ports[i].address.data.ipv6, &ip, sizeof ip);
     }
     if (syscall(SYS_close_range, 4, ~0U, 0) < 0 ||
         recv(STATUS, &offer, sizeof offer, MSG_TRUNC) != (ssize_t)sizeof offer || offer.count > EXTDISPLAY_BROKER_MAX_PEERS ||
-        offer.code[sizeof offer.code - 1] || (port_count > 1 && offer.code[0])) return 78;
+        offer.code[sizeof offer.code - 1] || ((port_count > 1 || any_wireless) && offer.code[0])) return 78;
     /* A pairing offer is the LAN's (never with a code) and names the receiver. */
     if (offer.pair > 1 || offer.name[sizeof offer.name - 1] || (offer.pair && offer.code[0]) ||
         !offer.pair != !offer.name[0]) return 78;
@@ -146,9 +164,15 @@ int main(int argc, char **argv)
             ? "-" : i == sizeof offer.code - 2 ? "AEIMQUY4" : "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
         if (!c || !strchr(allowed, c)) return 78;
     }
-    memcpy(service_name, "LOCachy-", sizeof "LOCachy-");
-    base_hex_encode(offer.instance, sizeof offer.instance, service_name + sizeof "LOCachy-" - 1);
-    snprintf(host_name, sizeof host_name, "%s.local", service_name);
+    /* The wireless name's token is the offer's complemented: as random,
+     * and kept across a restart with the same offer, like the wired one. */
+    for (int w = 0; w < 2; w++) {
+        unsigned char token[sizeof offer.instance];
+        for (size_t i = 0; i < sizeof token; i++) token[i] = w ? (unsigned char)~offer.instance[i] : offer.instance[i];
+        memcpy(service_name[w], "LOCachy-", sizeof "LOCachy-");
+        base_hex_encode(token, sizeof token, service_name[w] + sizeof "LOCachy-" - 1);
+        snprintf(host_name[w], sizeof host_name[w], "%s.local", service_name[w]);
+    }
     sigset_t empty;
     sigemptyset(&empty);
     sigprocmask(SIG_SETMASK, &empty, NULL);
@@ -163,7 +187,7 @@ int main(int argc, char **argv)
     AvahiServerConfig config;
     avahi_server_config_init(&config);
     avahi_free(config.host_name);
-    config.host_name = avahi_strdup(service_name);
+    config.host_name = avahi_strdup(service_name[0]);
     config.use_ipv4 = 0;
     config.use_ipv6 = 1;
     int all_interfaces = 1;

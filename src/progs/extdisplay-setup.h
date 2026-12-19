@@ -119,7 +119,9 @@ struct extdisplay_iface {
     char address[96]; /* permanent hardware address */
 };
 
-enum extdisplay_link { EXTDISPLAY_LINK_NONE, EXTDISPLAY_LINK_CABLE, EXTDISPLAY_LINK_LAN };
+/* After NONE in rank order, best first: the broker's LINK cable, lan (a wired
+ * network interface) and wlan (a wireless one). */
+enum extdisplay_link { EXTDISPLAY_LINK_NONE, EXTDISPLAY_LINK_CABLE, EXTDISPLAY_LINK_LAN, EXTDISPLAY_LINK_WLAN };
 
 struct extdisplay_candidate {
     enum extdisplay_link link;
@@ -151,7 +153,7 @@ struct extdisplay_setup {
     enum extdisplay_wait_action wait; /* local control of whether choices may start */
     int dropping;        /* active host releasing */
     int implicit_end;     /* this source update also ended the active slot */
-    int moved_to_cable;   /* the latest session end was a same-host handoff */
+    int handoff;          /* the latest session end was the same host moving to a better link */
     int lan_requested;    /* accept asynchronous LAN reports after any LAN command */
     struct extdisplay_candidate ended_host; /* identity retained for late worker release */
     struct extdisplay_trust trust;
@@ -211,9 +213,11 @@ void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup
  * unless a scan or cable attempt is already in progress. A pending LAN stop
  * must answer first. Only a final local refusal can resume on cable change. */
 void extdisplay_auto_wait(struct extdisplay_auto *a, struct extdisplay_setup *s, enum extdisplay_wait_action action);
-/* Pure lobby policy over held slots (an unpaired cable guest on an idle screen
- * counts down so it can be remembered). Pass -1 for no active slot; now is
- * monotonic seconds. */
+/* Pure lobby policy over held slots: a request, then a move to a better link
+ * (the cable from nothing or from a network session, or the shown host's own
+ * better link), then the default or sole host. An unpaired cable guest on an
+ * idle screen counts down so it can be remembered. Pass -1 for no active slot;
+ * now is monotonic seconds. */
 struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
                                                const struct extdisplay_candidate candidates[EXTDISPLAY_BROKER_SLOTS],
                                                int active_slot, double now);

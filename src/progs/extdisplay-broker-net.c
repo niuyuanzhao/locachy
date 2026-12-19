@@ -251,6 +251,25 @@ static int compare_ifindices(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/* The kernel's own marks of a wireless interface: cfg80211 links the netdev
+ * to its wiphy as phy80211 (net/wireless/core.c), and net/core/net-sysfs.c
+ * adds the "wireless" group for cfg80211 and wireless-extensions devices.
+ * Both are entries to test for, with no value to read; NetworkManager's
+ * nm_wifi_utils_is_wifi tests phy80211 the same way.
+ * 1: wireless, 0: wired, -1: cannot tell (errno). */
+static int sysfs_wireless(const char *name)
+{
+    static const char *const marks[] = { "phy80211", "wireless" };
+    for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) {
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof path, "%s/%s/%s", BROKER_WIRELESS_DIR, name, marks[i]);
+        if (n < 0 || (size_t)n >= sizeof path) { errno = ENAMETOOLONG; return -1; }
+        if (access(path, F_OK) == 0) return 1;
+        if (errno != ENOENT && errno != ENOTDIR) return -1;
+    }
+    return 0;
+}
+
 static int lan_links_once(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
                           void (*log)(const char *, ...))
 {
@@ -269,8 +288,14 @@ static int lan_links_once(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BR
             (link->flags & (IFF_LOOPBACK | IFF_POINTOPOINT | IFF_NOARP)) || link->enslaved ||
             sysfs_ifindex(link->name) != link->ifindex || sysfs_driver(link->name, driver, sizeof driver) < 0 ||
             !strcmp(driver, BROKER_DRIVER)) continue;
+        int wireless = sysfs_wireless(link->name);
+        if (wireless < 0) {
+            log("LAN interface %s skipped: cannot tell whether it is wireless: %s", link->name, strerror(errno));
+            continue;
+        }
         struct extdisplay_endpoint *out = &scan.links[scan.count++];
         out->ifindex = link->ifindex;
+        out->wireless = (unsigned char)wireless;
         strcpy(out->name, link->name);
     }
     free(list.links);

@@ -21,7 +21,7 @@ int extdisplay_discovery_start(struct extdisplay_discovery *d, int netns,
 {
     int pair[2];
     char index[EXTDISPLAY_BROKER_LAN_MAX][16], ip[EXTDISPLAY_BROKER_LAN_MAX][INET6_ADDRSTRLEN], parent[24];
-    char *args[5 + 3 * EXTDISPLAY_BROKER_LAN_MAX] = { EXTDISPLAY_DISCOVERY_PATH, "--status-fd", "3", parent };
+    char *args[5 + 4 * EXTDISPLAY_BROKER_LAN_MAX] = { EXTDISPLAY_DISCOVERY_PATH, "--status-fd", "3", parent };
     if (!d || d->pid > 0 || netns < 0 || !links || !count || count > EXTDISPLAY_BROKER_LAN_MAX ||
         !offer || offer->count > EXTDISPLAY_BROKER_MAX_PEERS) { errno = EINVAL; return -1; }
     for (size_t i = 0; i < count; i++) {
@@ -32,9 +32,10 @@ int extdisplay_discovery_start(struct extdisplay_discovery *d, int netns,
             return -1;
         }
         snprintf(index[i], sizeof index[i], "%d", link->ifindex);
-        args[4 + 3*i] = index[i];
-        args[5 + 3*i] = (char *)link->name;
-        args[6 + 3*i] = ip[i];
+        args[4 + 4*i] = index[i];
+        args[5 + 4*i] = (char *)link->name;
+        args[6 + 4*i] = ip[i];
+        args[7 + 4*i] = link->wireless ? "wireless" : "wired";
     }
     d->pid = -1;
     d->status = -1;

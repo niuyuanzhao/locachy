@@ -14,7 +14,7 @@ if ! pkg-config --exists $pkgs; then
     exit 77
 fi
 cflags="-std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I$src/progs -I$src/base/include"
-cc=cc extra= link=
+cc=cc extra= link= va_flags= va_libs=
 if [ "$(uname -s)" = Linux ]; then
     # The base library (tools/base-library.sh): every program and test here
     # links it, the programs with the flags make.sh gives them ($prog).
@@ -25,9 +25,20 @@ if [ "$(uname -s)" = Linux ]; then
     prog="$BASE_SEC $BASE_CFLAGS"
     extra="$src/progs/extdisplay-client.c"
     link=$BASE_TEST_LINK
+    # The decoder's VA-API and libgbm parts, as make.sh builds them.
+    if pkg-config --exists libva libva-drm; then
+        va_flags="-DCONFIG_EXTDISPLAY_VAAPI $(pkg-config --cflags libva libva-drm)"
+        va_libs="$(pkg-config --libs libva libva-drm)"
+        if pkg-config --exists gbm; then
+            va_flags="$va_flags -DCONFIG_EXTDISPLAY_GBM $(pkg-config --cflags gbm)"
+            va_libs="$va_libs $(pkg-config --libs gbm)"
+        fi
+    fi
 fi
-$cc $cflags $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay.c" \
-    "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $extra $link $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay"
+# With libva also the decoder's VPP scanout import choice (its cases SKIP without).
+$cc $cflags $va_flags $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay.c" \
+    "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $extra $link $(pkg-config --libs $pkgs) \
+    $va_libs -lm -o "$out/test-extdisplay"
 "$out/test-extdisplay"
 # The test streams, made by the installed ffmpeg's encoders: known RGB values well
 # away from the chroma boundary, with I and P frames. The worker's frameShown cases
@@ -51,15 +62,6 @@ else
     fi
 fi
 if [ "$(uname -s)" = Linux ]; then
-    va_flags= va_libs=
-    if pkg-config --exists libva libva-drm; then
-        va_flags="-DCONFIG_EXTDISPLAY_VAAPI $(pkg-config --cflags libva libva-drm)"
-        va_libs="$(pkg-config --libs libva libva-drm)"
-        if pkg-config --exists gbm; then
-            va_flags="$va_flags -DCONFIG_EXTDISPLAY_GBM $(pkg-config --cflags gbm)"
-            va_libs="$va_libs $(pkg-config --libs gbm)"
-        fi
-    fi
     $cc $cflags $prog -O3 $va_flags $(pkg-config --cflags $pkgs) "$src/progs/extdisplay-worker.c" \
         "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $link $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker"
     $cc $cflags $prog -c "$src/progs/extdisplay-client.c" -o "$out/extdisplay-client.o"

@@ -14,6 +14,12 @@ int extdisplay_decoder_size(const struct extdisplay_decoder *, uint32_t *width, 
  * before returning so DRM never scans out an unfinished frame; export_slot
  * exports that slot's PRIME fds once so the frontend can cache the DRM FB. */
 int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *, uint32_t slot);
+#ifdef CONFIG_EXTDISPLAY_VAAPI
+/* The VA memory type prepare_dmabuf imports its scanout buffers as, from the
+ * VASurfaceAttribMemoryType bits the driver advertises: DRM_PRIME_2, else
+ * DRM_PRIME, else 0 (the driver's own surfaces, exported). */
+uint32_t extdisplay_vpp_import_type(uint32_t memory_types);
+#endif
 int extdisplay_decoder_export_slot(struct extdisplay_decoder *, uint32_t slot, int *fds, struct extdisplay_dmabuf *info);
 uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *);
 int extdisplay_decoder_render(struct extdisplay_decoder *, uint32_t *dst);

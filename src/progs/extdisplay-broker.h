@@ -86,6 +86,15 @@ enum { BROKER_LISTENERS = 1 + EXTDISPLAY_BROKER_LAN_MAX }; /* cable is ID 0 */
 #else
 #define BROKER_TB_BUS_DIR "/sys/bus/thunderbolt/devices"
 #endif
+/* Where a LAN interface's wireless marks (IFNAME/phy80211, IFNAME/wireless)
+ * are looked up. A test build marks fixture interfaces in a tree of its own. */
+#ifdef EXTDISPLAY_BROKER_TEST_WIRELESS_DIR
+#define BROKER_WIRELESS_DIR EXTDISPLAY_BROKER_TEST_WIRELESS_DIR
+#elif defined(EXTDISPLAY_BROKER_TEST_DRIVER)
+#define BROKER_WIRELESS_DIR "/nonexistent/locachy-test-wireless"
+#else
+#define BROKER_WIRELESS_DIR "/sys/class/net"
+#endif
 #define HWADDR_MAX 32
 
 /* extdisplay-broker-net.c */
@@ -101,7 +110,8 @@ struct link_info {
 };
 
 int nl_open(unsigned groups);
-/* Qualifying link-local LAN endpoints in ascending ifindex. Returns count or -1. */
+/* Qualifying link-local LAN endpoints in ascending ifindex, each marked
+ * wired or wireless from sysfs. Returns count or -1. */
 int nl_lan_links(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
                  void (*log)(const char *, ...));
 /* netns is -1 when already in the owning namespace. Returns fd or -1; a

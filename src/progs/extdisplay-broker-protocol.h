@@ -16,8 +16,10 @@
  *   preparing NAME STEP, host peer HOSTNAME, host code, ready NAME LINKLOCAL PORT;
  *   lan off, lan waiting, lan listening IFNAME[ IFNAME…], lan refused tor,
  *   lan failed TEXT;
- *   candidate SLOT cable PEERID NAME, candidate SLOT cable session,
- *   or candidate SLOT lan PEERID NAME;
+ *   candidate SLOT LINK PEERID NAME, where LINK is cable, lan (a wired LAN
+ *   interface) or wlan (a wireless one), or candidate SLOT cable session; the
+ *   links rank in that order, and one paired host is one candidate on its
+ *   best link (its held slot on a worse link goes first with candidate-gone);
  *   candidate-request SLOT, candidate-gone SLOT, paired (one SCM_RIGHTS stream),
  *   session-ended SLOT peer-closed|released|replaced|error;
  *   ended REASON (cable only), error TEXT, error retry TEXT;
@@ -63,6 +65,10 @@
 #define EXTDISPLAY_BROKER_TAG_BYTES (EXTDISPLAY_BROKER_TAG_HEX_LEN / 2)
 #define EXTDISPLAY_DISCOVERY_SERVICE "_locachy-ext._tcp"
 #define EXTDISPLAY_DISCOVERY_VERSION "pv=4"
+/* LAN only: on a wireless interface's publication, absent on a wired one and
+ * never on the cable. A sender ranks one receiver's endpoints cable, then
+ * wired, then wireless. */
+#define EXTDISPLAY_DISCOVERY_WIRELESS "w=1"
 #define EXTDISPLAY_DISCOVERY_TAGS_PER_KEY 15
 #define EXTDISPLAY_DISCOVERY_TAG_KEYS 3
 

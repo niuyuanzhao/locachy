@@ -1156,8 +1156,11 @@ static struct json_object *pair_read(struct sender *s, const struct base_deadlin
 
 /* The pairing offer's nonce (n) from the receiver's own DNS-SD record with
  * pair=1: the instance on the dialed link-local address's interface whose
- * address and port are the dialed ones. Avahi-core in this process, IPv6 on
- * that interface only, like the receiver's advertiser; no system daemon. */
+ * address and port are the dialed ones (a receiver's wired and wireless
+ * interfaces publish distinct instances, so the dialed address picks one).
+ * Only pv, pair and n are read; the tags and w=1 are not needed to pair.
+ * Avahi-core in this process, IPv6 on that interface only, like the
+ * receiver's advertiser; no system daemon. */
 struct offer_lookup {
     AvahiServer *server;
     AvahiIfIndex ifindex;

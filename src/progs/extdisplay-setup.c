@@ -74,12 +74,14 @@ static void lobby_reset(struct extdisplay_setup *s)
     s->active_slot = s->pending_slot = s->candidate_slot = -1;
 }
 
-/* If another source remains, its lobby must already have seen the removals. */
+/* If another source remains, its lobby must already have seen the removals.
+ * link names the source that ended: the cable, or the network (lan and wlan). */
 static int source_ended(struct extdisplay_setup *s, enum extdisplay_link link, int other_ready)
 {
     if (other_ready) {
         for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++)
-            if (s->candidates[i].link == link) return -1;
+            if (s->candidates[i].link &&
+                (s->candidates[i].link == EXTDISPLAY_LINK_CABLE) == (link == EXTDISPLAY_LINK_CABLE)) return -1;
     } else {
         if (s->lobby == LOBBY_PAIRED) {
             end_session(s, "peer-closed");
@@ -398,11 +400,11 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
     }
     case REPLY_CANDIDATE: {
         struct extdisplay_candidate *c = &s->candidates[slot];
-        enum extdisplay_link link;
-        if (!strcmp(tok[2], "lan") && s->lan_ifaces[0]) link = EXTDISPLAY_LINK_LAN;
-        else if (!strcmp(tok[2], "cable") && s->port[0]) link = EXTDISPLAY_LINK_CABLE;
-        else return broken(s, fds, nfds);
-        if (c->link ||
+        /* The cable only while it is ready, the network links only while the LAN listens. */
+        enum extdisplay_link link = !strcmp(tok[2], "cable") ? EXTDISPLAY_LINK_CABLE :
+                                    !strcmp(tok[2], "lan") ? EXTDISPLAY_LINK_LAN :
+                                    !strcmp(tok[2], "wlan") ? EXTDISPLAY_LINK_WLAN : EXTDISPLAY_LINK_NONE;
+        if (!link || !(link == EXTDISPLAY_LINK_CABLE ? s->port[0] : s->lan_ifaces[0]) || c->link ||
             (arity == 4 ? link != EXTDISPLAY_LINK_CABLE || strcmp(tok[3], EXTDISPLAY_SETUP_SESSION) :
              !token_ok(tok[3], EXTDISPLAY_PAIR_ID_MIN, sizeof c->peer_id, "0123456789abcdef") ||
              !token_ok(tok[4], 1, sizeof c->name, NULL))) return broken(s, fds, nfds);
@@ -693,11 +695,19 @@ static int exclude_peer(struct extdisplay_auto *a, const char *peer, int on)
     return 0;
 }
 
+/* 1 when to is from's own paired host on a better link: a move, not a takeover.
+ * Session-code guests are on the cable only, where nothing is better. */
+static int link_upgrade(const struct extdisplay_candidate *from, const struct extdisplay_candidate *to)
+{
+    return to->link && to->link < from->link && !strcmp(to->peer_id, from->peer_id);
+}
+
 struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
                                                const struct extdisplay_candidate candidates[EXTDISPLAY_BROKER_SLOTS],
                                                int active_slot, double now)
 {
-    int request = -1, cable = -1, cable_rank = -1, def = -1, sole = -1, count = 0;
+    const struct extdisplay_candidate *active = active_slot >= 0 ? &candidates[active_slot] : NULL;
+    int request = -1, move = -1, move_rank = -1, def = -1, sole = -1, count = 0;
     for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++) {
         const struct extdisplay_candidate *c = &candidates[i];
         if (i == active_slot || !c->link) continue;
@@ -705,26 +715,32 @@ struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
         if (excluded_index(a, c->peer_id) < a->n_excluded) continue;
         int is_default = !strcmp(c->peer_id, a->default_host);
         if (is_default && (def < 0 || c->seen_at < candidates[def].seen_at)) def = i;
-        /* On the cable the default comes first, then paired hosts, then unpaired guests (rank 0); then the earliest. */
+        /* The picture moves at once to the cable from nothing or from a network
+         * session, or to the shown host's own better link; never between two
+         * hosts on the network. Of these the better link comes first, then the
+         * default, then paired hosts, then unpaired guests (rank 0); then the earliest. */
+        int moves = c->link == EXTDISPLAY_LINK_CABLE ? !active || active->link != EXTDISPLAY_LINK_CABLE
+                                                      : active && link_upgrade(active, c);
         int rank = 2 * is_default + (strcmp(c->peer_id, EXTDISPLAY_SETUP_SESSION) != 0);
-        if (c->link == EXTDISPLAY_LINK_CABLE &&
-            (rank > cable_rank || (rank == cable_rank && c->seen_at < candidates[cable].seen_at))) {
-            cable = i;
-            cable_rank = rank;
+        const struct extdisplay_candidate *m = move >= 0 ? &candidates[move] : NULL;
+        if (moves && (!m || c->link < m->link ||
+                      (c->link == m->link && (rank > move_rank || (rank == move_rank && c->seen_at < m->seen_at))))) {
+            move = i;
+            move_rank = rank;
         }
         sole = i;
         count++;
     }
     if (request >= 0) return (struct extdisplay_choice){ EXTDISPLAY_CHOICE_NOW, request, 0 };
     int target;
-    if (cable >= 0 && (active_slot < 0 || candidates[active_slot].link == EXTDISPLAY_LINK_LAN)) {
-        /* A paired cable host, or any cable host beside a network session, is shown
-         * at once; an unpaired guest on an idle screen counts down, so the person
+    if (move >= 0) {
+        /* A paired host, or any host beside a session, is shown at once; an
+         * unpaired cable guest on an idle screen counts down, so the person
          * can remember it first. */
-        if (active_slot >= 0 || !a->choose_seconds || cable_rank)
-            return (struct extdisplay_choice){ EXTDISPLAY_CHOICE_NOW, cable, 0 };
-        target = cable;
-    } else if (active_slot >= 0 || now < a->grace_until || (def < 0 && count != 1)) {
+        if (active || !a->choose_seconds || move_rank)
+            return (struct extdisplay_choice){ EXTDISPLAY_CHOICE_NOW, move, 0 };
+        target = move;
+    } else if (active || now < a->grace_until || (def < 0 && count != 1)) {
         return (struct extdisplay_choice){ .slot = -1 };
     } else {
         target = def >= 0 ? def : sole;
@@ -772,12 +788,10 @@ void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup
         ((ev == EXTDISPLAY_SETUP_EV_ENDED || ev == EXTDISPLAY_SETUP_EV_LAN) && s->implicit_end)) {
         a->grace_until = now + EXTDISPLAY_SETUP_GRACE_SECONDS;
         a->countdown_stopped = 0;
-        /* The same paired host moving from LAN to cable is not demoted. */
+        /* The same paired host moving to a better link is not demoted. */
         int replaced = !strcmp(s->session_reason, "replaced");
-        s->moved_to_cable = replaced && s->ended_host.link == EXTDISPLAY_LINK_LAN && s->pending_slot >= 0 &&
-                            s->candidates[s->pending_slot].link == EXTDISPLAY_LINK_CABLE &&
-                            !strcmp(s->candidates[s->pending_slot].peer_id, s->ended_host.peer_id);
-        if ((!strcmp(s->session_reason, "released") || (replaced && !s->moved_to_cable)) &&
+        s->handoff = replaced && s->pending_slot >= 0 && link_upgrade(&s->ended_host, &s->candidates[s->pending_slot]);
+        if ((!strcmp(s->session_reason, "released") || (replaced && !s->handoff)) &&
             exclude_peer(a, s->ended_host.peer_id, 1) < 0) {
             say("extdisplay: cannot remember an excluded host (%s)", strerror(errno));
             broken(s, NULL, 0);

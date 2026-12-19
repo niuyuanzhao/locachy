@@ -654,7 +654,7 @@ static void session_run(int transport)
                 int cable_end = ev == EXTDISPLAY_SETUP_EV_ENDED;
                 const char *reason = cable_end ? setup.reason : setup.session_reason;
                 read_after_close = !strcmp(setup.session_reason, "peer-closed");
-                if (setup.moved_to_cable) say("extdisplay: the host moved from the local network to the cable");
+                if (setup.handoff) say("extdisplay: the host moved to a better link");
                 else disconnected(extdisplay_setup_reason_text(reason, !cable_end), "extdisplay: broker ended (%s)", reason);
             }
         }
@@ -918,7 +918,8 @@ static void setup_draw(double now)
             const struct extdisplay_candidate *c = &setup.candidates[slots[i]];
             struct ui_rect row = ui_list_item_rect(&lobby, i);
             char name[EXTDISPLAY_BROKER_HOST_NAME * 4], tag[128];
-            const char *link = c->link == EXTDISPLAY_LINK_CABLE ? _("cable") : _("network");
+            const char *link = c->link == EXTDISPLAY_LINK_CABLE ? _("cable") :
+                               c->link == EXTDISPLAY_LINK_LAN ? _("network") : _("wireless network");
             if (!strcmp(c->peer_id, auto_state.default_host)) snprintf(tag, sizeof tag, _("%s · default"), link);
             else snprintf(tag, sizeof tag, "%s", link);
             int width = row.cols - ui_cells(tag) - 4;
@@ -1129,7 +1130,7 @@ int main(int argc, char **argv)
             redraw = 1;
             extdisplay_auto_on_event(&auto_state, &setup, ev, uptime());
             if (ev == EXTDISPLAY_SETUP_EV_SESSION_ENDED || setup.implicit_end) {
-                if (!notice.final && !setup.moved_to_cable) disconnected(extdisplay_setup_reason_text(setup.session_reason, 1),
+                if (!notice.final && !setup.handoff) disconnected(extdisplay_setup_reason_text(setup.session_reason, 1),
                                                 "extdisplay: session ended (%s)", setup.session_reason);
             } else if (ev == EXTDISPLAY_SETUP_EV_PAIRED) {
                 int stream = setup.stream;
