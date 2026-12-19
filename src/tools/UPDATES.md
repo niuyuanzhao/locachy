@@ -549,7 +549,9 @@ GNU Make, Ninja 1.13+ and Cargo 1.69+ share CPU slots through a GNU Make FIFO
 jobserver. Each active root has one implicit slot; every additional job claims
 a slot from the shared pool. Workers are not pinned to a static CPU set, and
 explicit upstream `-j1` is preserved. Compression and tests that do not use the
-jobserver are limited per worker.
+jobserver are limited per worker. When every build has ended the pool counts its
+slots; a tool that kept or returned one is reported as a warning, as GNU make
+does for its own jobserver, and each package is judged by its own result.
 
 Recipes that declare no `jobserver`, unsupported build tools and dependencies
 that require AUR use the original serial phase, which has all of the pool's slots: Make, Meson, CMake and Cargo

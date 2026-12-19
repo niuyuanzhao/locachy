@@ -876,14 +876,19 @@ def run_build_workers(names, slots, active_limit, fd, launch, cancelled, has_hea
             if not active:
                 break
             wait(active, timeout=timeout, return_when=FIRST_COMPLETED)
-    # With no live clients all tokens must be accounted for.
+    # Every worker has ended, so every token should be back. A build tool that
+    # exited holding one, or returned one it never took, changes the count; as
+    # GNU make does for its own jobserver, that is reported, not a failed batch:
+    # each package's own status decides, and the pool is seeded afresh.
     if not cancelled():
         remaining = b''
         with contextlib.suppress(BlockingIOError):
-            remaining = os.read(fd, slots + 1)
+            remaining = os.read(fd, slots + os.sysconf('SC_PAGESIZE'))
         if remaining != b'+' * slots:
-            raise TransactionError('build jobserver slot inventory changed')
-        os.write(fd, remaining)
+            print(f'locachy-build: warning: the build jobserver ended with {len(remaining)} of {slots} job '
+                  f'slot(s){" (unexpected tokens)" if remaining.strip(b"+") else ""}: a build tool kept or '
+                  'returned a slot; the packages are judged by their own results', file=sys.stderr, flush=True)
+        os.write(fd, b'+' * slots)
     return codes
 
 

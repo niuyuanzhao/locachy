@@ -273,7 +273,9 @@ class UpdateTransaction(unittest.TestCase):
                              {'a': 7, 'b': 7})
         self.assertCountEqual(finished, ['a', 'b'])
 
-    def test_pool_refuses_lost_or_extra_client_tokens(self):
+    def test_pool_reports_lost_or_extra_client_tokens_and_reseeds(self):
+        # Every package finished: a tool that kept or returned a slot is
+        # reported, the batch keeps its results and the pool is whole again.
         fifo = self.root / 'jobserver'
         os.mkfifo(fifo, 0o600)
         fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
@@ -289,8 +291,11 @@ class UpdateTransaction(unittest.TestCase):
                         os.write(fd, b'+')
                     return 0
 
-                with self.assertRaisesRegex(tx.TransactionError, 'slot inventory changed'):
-                    tx.run_build_workers(['one'], 2, 1, fd, launch, lambda: False)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(tx.run_build_workers(['one'], 2, 1, fd, launch, lambda: False), {})
+                self.assertIn(f'ended with {1 if missing else 3} of 2 job slot(s)', err.getvalue())
+                self.assertEqual(os.read(fd, 8), b'++')
 
     def test_worker_cancellation_stops_dispatch_and_returns_slot(self):
         cancelled = False

@@ -390,6 +390,8 @@ libinput 包在两种模式中使用同样的已安装检查。
 GNU Make、Ninja 1.13 及以上版本和 Cargo 1.69 及以上版本通过 GNU Make FIFO jobserver 共享 CPU 槽位。
 每个活动构建根自带一个隐式槽位，每个额外任务从共享池领取一个槽位。不为 worker
 静态绑核，保留上游显式指定的 `-j1`。不使用 jobserver 的压缩和测试按 worker 限制并发。
+所有构建结束后，池子会清点槽位；某个工具多拿或多还了槽位时只给出警告（GNU make 对自己的
+jobserver 也是这样处理），每个包按它自己的结果判定。
 
 配方没有声明 `jobserver`、工具不受支持或依赖需要从 AUR 获取时，走原来的串行阶段。这一阶段拥有池子的全部槽位：
 Make、Meson、CMake 和 Cargo 都按这个数并行。编译或签名失败不会触发回退。
