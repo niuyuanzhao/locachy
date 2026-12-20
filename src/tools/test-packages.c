@@ -58,6 +58,7 @@ static void put(const char *rel, const char *text);
 #define UNTRUSTED_KEYS D("untrusted-keys")
 #define RECIPES D("pkgbuilds")
 #define APP_RUNTIME D("run")
+#define UPDATE_STATE D("update-state")
 static int typed_key_poll_timeout(int fd, int timeout_ms);
 static int typed_key_get(void);
 #define key_poll_timeout typed_key_poll_timeout
@@ -183,6 +184,10 @@ static struct jobs_row *queue_look(int id)
         snprintf(r->state, sizeof r->state, "%s", r->status == 0 ? "done" :
                  r->status == 4 ? "choices" :
                  stat(D("untrusted-keys"), &keys) == 0 && keys.st_size > 0 ? "keys" : "failed");
+        /* Process 1 looks for what a job left stale once it has ended: DIR/update-after, if there,
+         * is the update state it then writes (update-state.h), written now. */
+        if (rename(D("update-after"), D("update-state")) == 0)
+            assert(utimensat(AT_FDCWD, D("update-state"), NULL, 0) == 0);
     }
     return r;
 }
@@ -688,6 +693,9 @@ static void run(const char *what, const int *keys)
     job_kind[0] = job_log[0] = '\0';
     job_argv[0] = NULL;
     job_result = -1;
+    update_line[0] = '\0';
+    update_after_job = 0;
+    update_job_seen = (struct timespec){ 0 };
     textsel_clear();
     char *argv[] = { "packages", NULL };
     assert(packages_main(1, argv) == 0);
@@ -909,6 +917,51 @@ int main(int argc, char **argv)
         (const int[]){ K_DOWN, K_DOWN, K_DOWN, ' ', 'a', 'y', WAIT, WAIT, WAIT, END });
     assert(has("calls", "pkg apply host locachy\n"));
     assert(on_screen("done"));
+    /* That job ended without an update state at all: said so, not guessed. */
+    assert(on_screen("After the update: no update state recorded") && !on_screen("Update failed"));
+
+    /* How the update takes effect (process 1's update-state.h): a line above
+     * the plan while something is pending; none for no file or idle; after
+     * an Apply, still being checked until process 1 writes after the job,
+     * then its outcome. */
+    put("update-state", "state=failed\nerror=re-exec check failed: exit 139\n");
+    run("a failed update: its reason above the plan", (const int[]){ END });
+    assert(on_screen("Update failed: re-exec check failed: exit 139") && on_screen("[x] host") &&
+           on_screen("checked 2026-10-20 09:57"));
+    put("update-state", "state=services\nrestarted=network\nstale_programs=foot,firefox\n");
+    run("programs still on old files: named above the plan", (const int[]){ END });
+    assert(on_screen("Update: services restarted (network). Still on the old version until reopened: foot, firefox."));
+    put("update-state", "garbage without a state\n");
+    run("a garbled update state: said to be unknown", (const int[]){ END });
+    assert(on_screen("Update state unknown: its file has no state line or cannot be read."));
+    put("update-state", "state=idle\n");
+    run("idle: no update line", (const int[]){ END });
+    assert(!on_screen("Update:") && !on_screen("Update state") && !on_screen("After the update") && on_screen("[x] host"));
+    unlink(D("update-state"));
+    run("no update state: no update line", (const int[]){ END });
+    assert(!on_screen("Update:") && !on_screen("Update state") && !on_screen("After the update"));
+    puts("PASS packages update line: failed, services and garbled shown above the plan; none for idle or no file");
+
+    put("update-state", "state=idle\n");
+    time_t hour_ago = time(NULL) - 3600;
+    assert(utimensat(AT_FDCWD, D("update-state"), (const struct timespec[]){ { hour_ago, 0 }, { hour_ago, 0 } }, 0) == 0);
+    run("after an Apply, before process 1 has looked: still being checked",
+        (const int[]){ 'a', 'y', WAIT, WAIT, WAIT, END });
+    assert(has("calls", "pkg apply host locachy edge\n"));
+    assert(on_screen("After the update: still being checked (process 1 looks once the job has ended)."));
+    put("update-after", "state=services\nrestarted=network,udev\nstale_programs=foot\n");
+    run("after an Apply: the services restarted and the programs on old files",
+        (const int[]){ 'a', 'y', WAIT, WAIT, WAIT, END });
+    assert(on_screen("Update: services restarted (network, udev). Still on the old version until reopened: foot."));
+    put("update-after", "state=idle\n");
+    run("after an Apply: all of it in effect", (const int[]){ 'a', 'y', WAIT, WAIT, WAIT, END });
+    assert(on_screen("After the update: all of it is in effect; nothing waits."));
+    put("update-after", "state=failed\nerror=execve failed: No such file or directory\n");
+    run("after an Apply: the failure's reason", (const int[]){ 'a', 'y', WAIT, WAIT, WAIT, END });
+    assert(on_screen("Update failed: execve failed: No such file or directory"));
+    unlink(D("update-state"));
+    unlink(D("update-after"));
+    puts("PASS packages after an Apply: still being checked until process 1 writes after the job, then its outcome");
 
     /* Esc, q and Alt+q at the top: nothing; F1: the keys (Esc closes them);
      * only Ctrl+Q (the script's end) quits. Shift+Tab: the page before.

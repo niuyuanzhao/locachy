@@ -173,9 +173,11 @@ def main():
         guest.wait_for(br"init: unlocked")
         guest.wait_for(br"home> ")
         screenshots["home"] = guest.shot("home")
-        # files is always the first builtin; term is the first configured
-        # host program. The fixture contains no containers to change indices.
-        guest.key("down")
+        # graphical-session and files are the two builtins before term; right
+        # steps linearly across tiles regardless of grid columns. The fixture
+        # contains no containers to change indices.
+        guest.key("right")
+        guest.key("right")
         guest.key("ret")
         guest.wait_for(br"term: started /bin/bash")
         guest.wait_for(br"term: shown 1")

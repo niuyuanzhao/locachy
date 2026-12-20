@@ -127,22 +127,22 @@ flatten_blockdevices = lsys.flatten_blockdevices
 _run = partial(lsys.capture_tool, err_cls=StorageError)
 
 
-def _resolved_path(root: str | os.PathLike[str] | None = None, default: str = "", *env_vars: str,
-                   env_tuple: tuple[str, ...] = ()) -> Path:
+def _resolved_path(root: str | os.PathLike[str] | None = None, default: str = "", *, env_vars: tuple[str, ...] = ()) -> Path:
     if root is not None:
         target = Path(root)
         if not target.is_absolute():
             raise StorageError(f"target root must be an absolute path: {root!r}")
         if target != Path("/"):
             return target / default.lstrip("/")
-    for var in (*env_vars, *env_tuple):
+    for var in env_vars:
         if os.environ.get(var, "").strip():
             return _abs_env(var, default)
     return Path(default)
 
 
-storage_root_path = partial(_resolved_path, default=DEFAULT_STORAGE_ROOT, env_tuple=("LOCACHY_STORAGE_ROOT",))
-rc_conf_path = partial(_resolved_path, default=DEFAULT_RC_CONF, env_tuple=("LOCACHY_STORAGE_RC", "LOCACHY_RC_CONF"))
+storage_root_path = partial(_resolved_path, default=DEFAULT_STORAGE_ROOT, env_vars=("LOCACHY_STORAGE_ROOT",))
+rc_conf_path = partial(_resolved_path, default=DEFAULT_RC_CONF, env_vars=("LOCACHY_STORAGE_RC", "LOCACHY_RC_CONF"))
+_volumes_path = partial(_resolved_path, default=DEFAULT_VOLUMES_FILE, env_vars=("LOCACHY_VOLUMES_FILE",))
 
 
 def winmaint_part_uuids(root: str | os.PathLike[str] | None = None, *, strict: bool = True) -> set[str]:
@@ -201,7 +201,7 @@ def _primary_user_uid_gid() -> tuple[int, int]:
 
 def _lock_volumes(root=None):
     # Keep the original lock name so older volume tools serialize with us.
-    vfile = _resolved_path(root, DEFAULT_VOLUMES_FILE, "LOCACHY_VOLUMES_FILE")
+    vfile = _volumes_path(root)
     return locachy_config.file_lock(vfile.with_name(f".{vfile.name}.lock"))
 
 
@@ -326,7 +326,7 @@ def _validate_config(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_config(root: str | os.PathLike[str] | None = None, *, manifest: Path | None = None) -> dict[str, Any]:
-    vfile = manifest if manifest is not None else _resolved_path(root, DEFAULT_VOLUMES_FILE, "LOCACHY_VOLUMES_FILE")
+    vfile = manifest if manifest is not None else _volumes_path(root)
     raw = locachy_config.read_json_record(
         vfile, policy=locachy_config.RecordPolicy(VOLUMES_MAX_BYTES, single_link=False),
         default={"schema": SCHEMA_VERSION, "volumes": []}, err_cls=StorageError,
@@ -339,7 +339,7 @@ def load_config(root: str | os.PathLike[str] | None = None, *, manifest: Path | 
 
 def save_config(cfg: dict[str, Any], root: str | os.PathLike[str] | None = None) -> Path:
     validated = _validate_config(cfg)
-    vfile = _resolved_path(root, DEFAULT_VOLUMES_FILE, "LOCACHY_VOLUMES_FILE")
+    vfile = _volumes_path(root)
     locachy_config.write_json_record(vfile, validated, mode=0o644, locked=False, sort_keys=False,
                                      dir_sync_ignore=(errno.EINVAL, errno.EROFS))
     return vfile
@@ -353,8 +353,6 @@ def get_volume(name: str, root: str | os.PathLike[str] | None = None) -> dict[st
 def volume_mountpoint(name: str, root: str | os.PathLike[str] | None = None) -> Path:
     return storage_root_path(root=root) / validate_volume_name(name)
 
-
-# ---- rc.conf helpers ----
 
 def read_rc_value(key: str, root: str | os.PathLike[str] | None = None) -> str:
     """KEY from rc.conf layered over its machine profile (locachy_config.read_rc).
@@ -402,19 +400,16 @@ def _probe_sfdisk_parts(disk_path: str) -> dict[str, dict[str, str]]:
     return {}
 
 
-def _enrich_blockdevices_blkid(tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # init runs mount-all before udev, so prefer udev data but fill its gaps.
-    return lsys.enrich_blockdevices(tree, blkid=_probe_blkid_export, sfdisk=_probe_sfdisk_parts, sys_block=SYS_BLOCK_DIR)
-
-
 def probe_lsblk(fixture_path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
-    """Return the lsblk tree, with pre-udev enrichment (opt-in for fixtures)."""
+    """Return the lsblk tree, filling gaps in udev data (opt-in for fixtures)."""
     fixture = fixture_path or os.environ.get("LOCACHY_STORAGE_LSBLK_JSON", "").strip()
     tree = lsys.lsblk_devices(
         "PATH,NAME,KNAME,TYPE,PKNAME,PARTUUID,PARTLABEL,UUID,FSTYPE,LABEL,SIZE,START,LOG-SEC,MODEL,SERIAL,TRAN,"
         "MOUNTPOINTS,RO,RM", fixture=fixture, output=partial(_probe_output, timeout=30, check=True),
     )
-    return _enrich_blockdevices_blkid(tree) if not fixture or os.environ.get("LOCACHY_STORAGE_ENRICH_FIXTURE") == "1" else tree
+    if fixture and os.environ.get("LOCACHY_STORAGE_ENRICH_FIXTURE") != "1":
+        return tree
+    return lsys.enrich_blockdevices(tree, blkid=_probe_blkid_export, sfdisk=_probe_sfdisk_parts, sys_block=SYS_BLOCK_DIR)
 
 
 def is_mountpoint(path: Path | str) -> bool:
@@ -1147,51 +1142,45 @@ def umount_volume(
         return {"name": name, "unmounted": True}
 
 
-def mount_all() -> dict[str, Any]:
-    """Mount all volumes with auto_mount=True; non-fatal per volume.
-
-    Retries briefly (bounded, default 2 x 0.5 s) only when a volume reports a
-    missing member device, covering slow async NVMe/SATA namespace discovery
-    right after init loads kernel modules.
-    """
-    mounted, skipped, pending = [], [], []
-    for vol in load_config()["volumes"]:
-        (pending if vol.get("auto_mount", True) else skipped).append(vol["name"])
-    try:
-        retry_sleep = float(os.environ.get("LOCACHY_STORAGE_MOUNT_RETRY_S", "0.5"))
-    except ValueError:
-        retry_sleep = 0.5
-    errors: dict[str, str] = {}
+def _mount_batch(*, shutdown: bool) -> dict[str, Any]:
+    """Mount auto volumes or unmount all in reverse order; collect per-volume errors."""
+    vols = load_config()["volumes"]
+    done, skipped, pending, errors = [], [], [], {}
+    if shutdown:
+        action = partial(umount_volume, close_luks=True, _for_shutdown=True)
+        pending = [vol["name"] for vol in reversed(vols)]
+        retry_sleep = 0
+    else:
+        action = mount_volume
+        for vol in vols:
+            (pending if vol.get("auto_mount", True) else skipped).append(vol["name"])
+        # Give asynchronously discovered member devices up to two short retries.
+        try:
+            retry_sleep = float(os.environ.get("LOCACHY_STORAGE_MOUNT_RETRY_S", "0.5"))
+        except ValueError:
+            retry_sleep = 0.5
     for attempt in range(3 if retry_sleep > 0 else 1):
         if not pending:
             break
-        if attempt > 0:
+        if attempt:
             time.sleep(retry_sleep)
-        next_pending: list[str] = []
-        for vname in pending:
+        batch, pending = pending, []
+        for name in batch:
             try:
-                mount_volume(vname)
-                errors.pop(vname, None)
-                mounted.append(vname)
-            except MissingMembersError as exc:
-                errors[vname] = str(exc)
-                next_pending.append(vname)
+                action(name)
+                errors.pop(name, None)
+                done.append(name)
             except Exception as exc:
-                errors[vname] = str(exc)
-        pending = next_pending
-    return {"mounted": mounted, "skipped": skipped, "errors": errors}
+                errors[name] = str(exc)
+                if not shutdown and isinstance(exc, MissingMembersError):
+                    pending.append(name)
+    return {"unmounted": done, "errors": errors} if shutdown else {
+        "mounted": done, "skipped": skipped, "errors": errors,
+    }
 
 
-def umount_all() -> dict[str, Any]:
-    """Unmount all managed volumes and close their LUKS mappers; best-effort per volume."""
-    unmounted, errors = [], {}
-    for vol in reversed(load_config()["volumes"]):
-        try:
-            umount_volume(vol["name"], close_luks=True, _for_shutdown=True)
-            unmounted.append(vol["name"])
-        except Exception as exc:
-            errors[vol["name"]] = str(exc)
-    return {"unmounted": unmounted, "errors": errors}
+mount_all = partial(_mount_batch, shutdown=False)
+umount_all = partial(_mount_batch, shutdown=True)
 
 
 # ---- Partitioning, formatting, attachment, creation ----
@@ -1384,7 +1373,7 @@ def create_volume(
         if enc_resolved not in VALID_ENCRYPT:
             raise StorageError(f"invalid encrypt mode {encrypt!r}; expected none, luks, or auto")
         is_target_install = root is not None and str(Path(root)) != "/"
-        kdir_host = _resolved_path(root, DEFAULT_KEYS_DIR, "LOCACHY_KEYS_DIR")
+        kdir_host = _resolved_path(root, DEFAULT_KEYS_DIR, env_vars=("LOCACHY_KEYS_DIR",))
         opened_mappers: list[str] = []
         try:
             record_dir, array = (Path(DEFAULT_KEYS_DIR) if is_target_install else kdir_host), mode == "array"

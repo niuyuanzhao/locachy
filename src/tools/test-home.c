@@ -12,8 +12,10 @@
 #define _GNU_SOURCE
 #endif
 static char fixture_dir[256] = "/tmp";
+static char update_state_path[300] = "/nonexistent/update-state"; /* process 1's update state, a fixture file */
 #define HOME_APP_RUN fixture_dir
 #define HOME_CONT_CONF fixture_dir
+#define HOME_UPDATE_STATE update_state_path
 #define klogctl fixture_klogctl /* the kernel ring buffer's fixture (klog_fixture) */
 #define main home_program_main
 #include "../progs/home.c"
@@ -984,6 +986,82 @@ int main(int argc, char **argv)
     use_rc(default_settings);
     unlink(alpha_conf);
     puts("PASS Tor container with service_tor off warns in home and sends open-own-tor / start-own-tor on Y or Enter");
+
+    /* An update taking effect: process 1's state file as home shows it, a
+     * second header line with the pending step and what it waits for; none
+     * when there is no file or it is idle; a garbled one said to be unknown. */
+    static const struct { const char *file, *line; } updates[] = {
+        { NULL, "" },
+        { "state=idle\nrestarted=\nblockers=\n", "" },
+        { "state=services\nrestarted=network,udev\nstale_programs=foot,,firefox\n",
+          "Update: services restarted (network, udev). Still on the old version until reopened: foot, firefox." },
+        { "state=services\nrestarted=\nstale_programs=foot\n", "Update: still on the old version until reopened: foot." },
+        { "state=waiting_init\nblockers=job:pkg-apply,handover:extdisplay,lock:starting\n",
+          "Update: process 1 is replaced in place once these end; nothing closes. Waiting for: system job pkg-apply, "
+          "screen handover (extdisplay), lock screen (starting)." },
+        { "state=waiting_init\nblockers=\n", "Update: process 1 is replaced in place; nothing closes." },
+        { "# process 1's\nstate=waiting_restart\nkernel=6.14.2 6.14.3\nrestart_why=kernel\nmethod=kexec\nmethod_reason=\n"
+          "blockers=program:foot,container:firefox,ssh:nyz,compute:env-dev,tunnel:x\nfuture_key=ignored\n",
+          "Update: kernel 6.14.3 installed (running 6.14.2); a fast switch once nothing of yours is open. Waiting for: "
+          "program foot, container firefox, SSH session (nyz), compute environment env-dev, tunnel:x." },
+        { "state=waiting_restart\nrestart_why=service:session_bus\nmethod=reboot\n"
+          "method_reason=the disk unlocks through the TPM with PCR 11\nblockers=\n",
+          "Update: service session_bus changed (it does not restart while you work); a full restart (the disk unlocks "
+          "through the TPM with PCR 11) as soon as nothing of yours is open." },
+        { "state=swapping\nkernel=6.14.2 6.14.3\nrestart_why=kernel\nmethod=kexec\n", "Update: restarting now, by a fast switch." },
+        { "state=swapping\n", "Update: replacing process 1 in place now; nothing closes." },
+        { "state=failed\nerror=re-exec check failed: exit 139\n", "Update failed: re-exec check failed: exit 139" },
+        { "state=failed\nerror=\n", "Update failed; no reason was recorded." },
+        { "state=later\n", "Update state unknown: \"later\" is not a state this version knows." },
+        { "garbled \x01 bytes\nno equals sign\n", "Update state unknown: its file has no state line or cannot be read." },
+    };
+    snprintf(update_state_path, sizeof update_state_path, "%s/update-state", fixture_dir);
+    test_cols = 250; test_rows = 25; selected = scroll = 0; page = HOME_GRID;
+    for (size_t i = 0; i < sizeof updates / sizeof *updates; i++) {
+        unlink(update_state_path);
+        if (updates[i].file) {
+            FILE *uf = fopen(update_state_path, "w");
+            assert(uf && fputs(updates[i].file, uf) >= 0 && fclose(uf) == 0);
+        }
+        refresh();
+        if (strcmp(update_line, updates[i].line)) {
+            printf("FAIL home update line %zu: got \"%s\", expected \"%s\"\n", i, update_line, updates[i].line);
+            return 1;
+        }
+        draw(0);
+        int header = -1;
+        for (int r = 0; r < test_rows && header < 0; r++) if (strstr(canvas[r], "marked (operation targets only)")) header = r;
+        assert(header >= 0 && home_app.header_rows == (updates[i].line[0] ? 2 : 1));
+        assert(updates[i].line[0] ? strstr(canvas[header + 1], updates[i].line) != NULL : !canvas_has("Update"));
+        int col, row;
+        hit_cell(HIT_ROW, &col, &row); /* the grid is still there, below the header */
+        assert(row > header + (updates[i].line[0] ? 1 : 0));
+    }
+    puts("PASS home update line: none without a file or idle; services, waiting_init, waiting_restart, swapping, "
+         "failed with their names and blockers as words; an unknown state or a garbled file said so");
+    static const char *const manual_rc[] = {
+        "program_term", "/usr/local/bin/term", "program_network", "/usr/local/bin/term /usr/bin/nmtui",
+        "update_apply", "services", NULL
+    };
+    use_rc(manual_rc);
+    FILE *uf = fopen(update_state_path, "w");
+    assert(uf && fputs("state=waiting_restart\nkernel=6.14.2 6.14.3\nrestart_why=kernel\nmethod=kexec\n"
+                       "blockers=program:foot\n", uf) >= 0 && fclose(uf) == 0);
+    refresh();
+    assert(!strcmp(update_line, "Update: kernel 6.14.3 installed (running 6.14.2); it takes effect when you restart "
+                                "(automatic restart is off: Settings, Software Update)."));
+    uf = fopen(update_state_path, "w");
+    assert(uf && fputs("state=waiting_init\nblockers=job:pkg-apply\n", uf) >= 0 && fclose(uf) == 0);
+    refresh();
+    assert(!strcmp(update_line, "Update: a new process 1 is installed; it takes effect when you restart "
+                                "(automatic restart is off: Settings, Software Update)."));
+    use_rc(default_settings);
+    refresh();
+    assert(strstr(update_line, "Update: process 1 is replaced in place once these end") == update_line);
+    unlink(update_state_path);
+    refresh();
+    assert(!update_line[0]);
+    puts("PASS home update line: with update_apply=\"services\" the pending process 1 or kernel waits for a restart by hand");
     free(apps);
     free(app_data);
     return 0;

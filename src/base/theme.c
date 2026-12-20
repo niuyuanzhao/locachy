@@ -158,28 +158,17 @@ const struct theme_palette *theme_get(void)
     return &current;
 }
 
-static int appearance_file(const char *old, size_t size, int exists, char **new, size_t *n, void *data)
-{
-    const struct theme_config *config = data;
-    char text[96];
-    int len = snprintf(text, sizeof text, "color_scheme=\"%s\"\naccent_color=\"#%06X\"\n",
-                       config->scheme == THEME_LIGHT ? "light" : "dark", (unsigned)config->accent);
-    if (exists && size == (size_t)len && memcmp(old, text, size) == 0) return 1;
-    *new = strdup(text);
-    if (!*new) return -1;
-    *n = (size_t)len;
-    return 0;
-}
-
 int theme_publish_appearance(void)
 {
 #if defined(__linux__)
     const struct theme_palette *p = theme_get();
     if (mkdir("/run/locachy", 0755) < 0 && errno != EEXIST) return -1;
     if (mkdir(THEME_APPEARANCE_DIR, 0755) < 0 && errno != EEXIST) return -1;
-    return conf_transaction(THEME_APPEARANCE_DIR "/settings", appearance_file, (void *)&p->config);
+    char text[96];
+    snprintf(text, sizeof text, "color_scheme=\"%s\"\naccent_color=\"#%06X\"\n",
+             p->config.scheme == THEME_LIGHT ? "light" : "dark", (unsigned)p->config.accent);
+    return conf_transaction(THEME_APPEARANCE_DIR "/settings", conf_replace_text, text);
 #else
-    (void)appearance_file;
     return -1;
 #endif
 }

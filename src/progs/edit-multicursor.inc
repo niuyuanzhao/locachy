@@ -533,7 +533,7 @@ static void undo_redo(int s, struct tab *t, int redo)
     if (group >= d->count) return;
     const struct undo_item *token = d->groups[group].items;
     size_t cursor, anchor;
-    if (!(redo ? doc_redo : doc_undo)(d, &cursor, &anchor)) return;
+    if (!doc_history_step(d, redo ? DOC_REDO : DOC_UNDO, &cursor, &anchor)) return;
     t->cursor = cursor; t->anchor = anchor;
     for (int sp = 0; sp < nspaces; sp++) for (int i = 0; i < spaces[sp].ntabs; i++) {
         struct tab *v = &spaces[sp].tabs[i];

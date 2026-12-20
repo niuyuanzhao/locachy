@@ -20,7 +20,7 @@ from __future__ import annotations
 import argparse, errno, hashlib, http.client, ipaddress, json, os, pwd, re, select, shlex, shutil
 import signal, socket, socketserver, ssl, stat, struct, subprocess, sys, tarfile, tempfile, termios
 import threading, time, tty, urllib.parse, uuid
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from functools import partial, wraps
 from gettext import gettext as _
@@ -176,24 +176,15 @@ _configured_tcp_port = lambda key, default, rc=None: (
     and 1 <= (port := int(raw)) <= 65535 else default)
 
 
-def validate_name(name: str, kind: str = "name") -> str:
-    if not NAME_RE.fullmatch(name) or name in (".", ".."):
+def validate_name(name: str, kind: str = "name", *, pattern: re.Pattern[str] = NAME_RE, allow_empty: bool = False) -> str:
+    if not name and allow_empty:
+        return name
+    if not pattern.fullmatch(name) or name in (".", ".."):
         raise ComputeError(f"invalid {kind}: {name!r}")
     return name
 
 
 _compute_netns = partial(os.environ.get, "LOCACHY_COMPUTE_NETNS", locachy_network.NS)
-
-
-def netns_prefix(*, required: bool) -> list[str]:
-    """The argv prefix that runs a command in the compute network namespace."""
-    ns = _compute_netns()
-    try:
-        return locachy_sys.netns_argv([], ns, required=required)
-    except OSError as exc:
-        raise ComputeError(f"network namespace {ns} is not active ({exc.filename}); "
-                           "start the network service, or use --net none") from None
-
 
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -206,12 +197,6 @@ def env_assignment(item: str) -> tuple[str, str]:
     if "\0" in value:
         raise ComputeError(f"environment variable {key} holds a NUL byte")
     return key, value
-
-
-def validate_ssh_user(user: str) -> str:
-    if user and (not SSH_USER_RE.match(user) or user in (".", "..") or user.startswith("-")):
-        raise ComputeError(f"invalid SSH user: {user!r}")
-    return user
 
 
 class _MaintenanceBusy(ComputeError):
@@ -244,12 +229,9 @@ def _maintenance_guard(*, exclusive: bool = False):
     except BlockingIOError:
         message = "compute store maintenance is in progress"
         if exclusive:
-            try:
-                with locachy_sys.flock_at(None, path, locachy_sys.LockSpec(shared=True, create=False,
-                                                                          writable=False), deadline=now):
-                    message = "compute store operations are in progress; retry maintenance when they finish"
-            except BlockingIOError:
-                pass
+            with suppress(BlockingIOError), locachy_sys.flock_at(
+                    None, path, locachy_sys.LockSpec(shared=True, create=False, writable=False), deadline=now):
+                message = "compute store operations are in progress; retry maintenance when they finish"
         raise _MaintenanceBusy(message) from None
     except OSError as exc:
         hint = (_("; run 'locachy-compute repair-modes' as root or reboot")
@@ -326,12 +308,9 @@ def _acquire_state_lock(kind: str, name: str, *, deadline: float | None = None):
                 deadline=until if deadline is None else min(until, deadline)))
         except BlockingIOError:
             holder = None
-            try:
+            with suppress(OSError):
                 holder = _read_runtime_record(lock_name, dir_fd=dir_fd, single_link=True, as_pid=True)
-            except OSError:
-                pass  # The PID is optional; the lock was busy regardless.
-            info = f" (held by pid {holder})" if holder is not None else ""
-            raise ComputeError(f"{kind} busy: {name}{info}") from None
+            raise ComputeError(f"{kind} busy: {name}{f' (held by pid {holder})' if holder is not None else ''}") from None
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ComputeError(f"refusing symlink lock file: {lock_path}") from exc
@@ -362,8 +341,9 @@ def _store_lock():
     base, owner = compute_base(), (_operator() if _is_real_host_root() else None)
     _ensure_public_dir(base, 0o755, owner=owner)
     owners = frozenset({0, os.geteuid(), owner[0] if owner is not None else _app_uid()})
-    dir_fd = os.open(base, _DIR_FLAGS)
-    try:
+    with ExitStack() as stack:
+        dir_fd = os.open(base, _DIR_FLAGS)
+        stack.callback(os.close, dir_fd)
         try:
             try:
                 lock = locachy_sys.flock_at(dir_fd, "images.lock", locachy_sys.LockSpec(owners=owners))
@@ -377,8 +357,6 @@ def _store_lock():
             if (os.geteuid() == 0 or lock.stat.st_uid == os.geteuid()) and stat.S_IMODE(lock.stat.st_mode) != 0o600:
                 os.fchmod(lock.fd, 0o600)
             yield
-    finally:
-        os.close(dir_fd)
 
 
 def _check_writable_mounts(env_name: str | None, mounts: list[dict[str, str]], *,
@@ -401,9 +379,9 @@ def _check_writable_mounts(env_name: str | None, mounts: list[dict[str, str]], *
                     if kind == "vm":
                         continue
                     raise ComputeError(f"cannot verify writable host mount exclusivity: {label} record {meta_path} is not an object")
-                if exclude is not None and (other_name := str(rec.get("name") or entry)) == exclude:
-                    continue
                 other_name = str(rec.get("name") or entry)
+                if exclude is not None and other_name == exclude:
+                    continue
                 other_hosts = [os.path.realpath(str(item["host"])) for item in rec.get(bind_key) or []
                                if isinstance(item, dict) and item.get("mode") == "rw" and item.get("host")]
                 for vol in rec.get("volumes") or []:
@@ -670,26 +648,23 @@ def node_status() -> dict:
     with suppress(OSError, peers_mod.PeerStoreError):
         paired_peers = len(peers_mod.list_peers(peers_mod.peers_dir_path(), scope="compute"))
     pfile, me, candidates, daemon_running = compute_run() / "serve.pid", os.getpid(), [], False
-    try:
-        with locachy_sys.flock_at(None, pfile, locachy_sys.LockSpec(create=False, writable=False), deadline=time.monotonic()):
-            pass
-    except BlockingIOError:
-        with suppress(OSError):
+    with suppress(OSError):
+        try:
+            with locachy_sys.flock_at(None, pfile, locachy_sys.LockSpec(create=False, writable=False), deadline=time.monotonic()):
+                pass
+        except BlockingIOError:
             if (pid := _read_runtime_record(pfile, single_link=True, as_pid=True)) is None:
                 daemon_running = True
             else:
                 candidates.append(pid)
-    except OSError:
-        pass
     if not daemon_running:
         with suppress(OSError):
             candidates.extend(int(e) for e in os.listdir("/proc") if e.isdigit())
-        for pid in candidates:
-            if pid != me:
-                with suppress(OSError):
-                    if _argv_is_compute_serve([p.decode("utf-8", errors="replace") for p in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00") if p]):
-                        daemon_running = True
-                        break
+        for pid in (p for p in candidates if p != me):
+            with suppress(OSError):
+                if _argv_is_compute_serve([p.decode("utf-8", errors="replace") for p in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00") if p]):
+                    daemon_running = True
+                    break
     mem_bytes, cpus = _host_resources()
     return {
         "service_enabled": bool(rc_vals.get("service_compute", "").strip()),
@@ -751,17 +726,16 @@ def parse_cdi_spec(obj: dict, origin: str = "spec") -> list[dict]:
             for node in raw.get("deviceNodes") or []:
                 if not isinstance(node, dict):
                     raise ComputeError(f"{where}: invalid deviceNodes entry {node!r}")
-                cpath = _cdi_path(node.get("path"), f"{where} device path", target=True)
-                hpath = _cdi_path(node.get("hostPath") or node.get("path"), f"{where} device hostPath")
-                edits["devices"].append(dict(host=hpath, path=cpath))
+                edits["devices"].append(dict(
+                    host=_cdi_path(node.get("hostPath") or node.get("path"), f"{where} device hostPath"),
+                    path=_cdi_path(node.get("path"), f"{where} device path", target=True)))
             for mnt in raw.get("mounts") or []:
                 if not isinstance(mnt, dict):
                     raise ComputeError(f"{where}: invalid mounts entry {mnt!r}")
                 opts = mnt.get("options") or []
                 if not isinstance(opts, list) or not all(isinstance(o, str) and CDI_MOUNT_OPT_RE.match(o) for o in opts):
                     raise ComputeError(f"{where}: invalid mount options {opts!r}")
-                mtype = mnt.get("type") or "bind"
-                if mtype not in ("bind", "none") and "bind" not in opts and "rbind" not in opts:
+                if (mtype := mnt.get("type") or "bind") not in ("bind", "none") and "bind" not in opts and "rbind" not in opts:
                     edits["skipped"].append(f"{where}: mount of type {mtype} at {mnt.get('containerPath')!r} (only bind mounts)")
                     continue
                 edits["mounts"].append({"host": _cdi_path(mnt.get("hostPath"), f"{where} mount hostPath"),
@@ -791,11 +765,10 @@ def discover_cdi_devices(dirs: list[Path] | None = None) -> dict:
                         raise ComputeError(f"{path}: not valid JSON") from None
                     try:
                         import yaml  # python-yaml: CDI generators write YAML by default
+                        obj = yaml.safe_load(text)
                     except ImportError:
                         raise ComputeError(f"{path}: a YAML CDI spec needs python-yaml (install it, or generate the spec as JSON)") from None
-                    try:
-                        obj = yaml.safe_load(text)
-                    except yaml.YAMLError as exc:
+                    except Exception as exc:
                         raise ComputeError(f"{path}: not valid YAML: {exc}") from None
                 if not isinstance(obj, dict):
                     raise ComputeError(f"{path}: a CDI spec is a mapping")
@@ -806,17 +779,12 @@ def discover_cdi_devices(dirs: list[Path] | None = None) -> dict:
 
 
 def select_gpu_devices(devices: list[dict]) -> list[dict]:
-    """What --gpu passes: for each CDI kind of class gpu, its "all" device
-    when the spec has one, else every device of that kind."""
+    """What --gpu passes: for each CDI kind of class gpu, its "all" device when present, else every device."""
     kinds: dict[str, list[dict]] = {}
     for dev in devices:
         if dev["kind"].split("/", 1)[1] == "gpu":
             kinds.setdefault(dev["kind"], []).append(dev)
-    chosen: list[dict] = []
-    for kind in sorted(kinds):
-        alls = [d for d in kinds[kind] if d["device"] == "all"]
-        chosen.extend(alls or kinds[kind])
-    return chosen
+    return [d for kind in sorted(kinds) for d in ([x for x in kinds[kind] if x["device"] == "all"] or kinds[kind])]
 
 
 def resolve_gpu_edits() -> dict:
@@ -855,41 +823,42 @@ def resolve_gpu_edits() -> dict:
 
 
 def gpu_probe() -> dict:
-    """What gpu-probe and status report: the spec directories, every CDI device,
-    the ones --gpu selects, and spec errors."""
+    """Report CDI spec directories, all discovered devices, --gpu selections, and spec errors."""
     found = discover_cdi_devices()
     chosen = select_gpu_devices(found["devices"])
-    return {
-        "cdi_dirs": [str(d) for d in _cdi_dirs()],
-        "devices": [d["name"] for d in found["devices"]],
-        "gpu_devices": [d["name"] for d in chosen],
-        "gpu_kinds": sorted({d["kind"] for d in chosen}),
-        "errors": found["errors"],
-    }
+    return {"cdi_dirs": [str(d) for d in _cdi_dirs()], "devices": [d["name"] for d in found["devices"]],
+            "gpu_devices": [d["name"] for d in chosen], "gpu_kinds": sorted({d["kind"] for d in chosen}),
+            "errors": found["errors"]}
 
 
 GUEST_INIT_PATHS = ("/sbin/init", "/usr/sbin/init")  # a rootfs's own init: the first one present
 
 
 @contextmanager
-def _image_stage(name, prefix, *, check_existing=False):
-    """Pin a private stage in the image store; remove it unless published."""
-    images_fd = _open_store_kind("images")
-    stage = f".{prefix}-{name}-{uuid.uuid4().hex}"
-    try:
+def _new_store_dir(kind: str, name: str, *, parent: int | None = None, prefix: str = "", check_existing: bool = False):
+    """Create a private (0700) store or staging directory; roll back its inode unless committed."""
+    with ExitStack() as stack:
+        parent_fd = _open_store_kind(f"{kind}s") if parent is None else parent
+        if parent is None:
+            stack.callback(os.close, parent_fd)
         if check_existing:
-            _require_unused_name(images_fd, name, "image")
-        stage_fd = _ensure_public_dir(Path("images", stage), 0o700, images_fd, new=True)
-
-        pending = [stage]
-        try:
-            yield images_fd, stage_fd, pending
-        finally:
-            if pending:
-                _remove_tree(images_fd, pending[0], Path(pending[0]), fresh_fd=stage_fd)
-            os.close(stage_fd)
-    finally:
-        os.close(images_fd)
+            _require_unused_name(parent_fd, name, _RECORD_LABEL[kind])
+        entry = f".{prefix}-{name}-{uuid.uuid4().hex}" if prefix else name
+        fd = _ensure_public_dir(Path(f"{kind}s", entry), 0o700, parent_fd, new=True)
+        stack.callback(os.close, fd)
+        if prefix:
+            pending = [entry]
+            try:
+                yield parent_fd, fd, pending
+            finally:
+                if pending:
+                    _remove_tree(parent_fd, pending[0], Path(pending[0]), fresh_fd=fd)
+        else:
+            try:
+                yield fd
+            except BaseException:
+                _remove_tree(parent_fd, entry, Path(entry), fresh_fd=fd)
+                raise
 
 
 def _require_unused_name(dirfd, name, kind):
@@ -905,7 +874,7 @@ def image_import(name: str, source: str, *, source_label: str | None = None,
     if not SHA256_RE.fullmatch(expected_sha256):
         raise ComputeError("image import requires --sha256 with the trusted archive's 64-hex SHA-256")
     label = source_label or os.path.abspath(source)
-    with _image_stage(name, "img") as (images_fd, stage_fd, pending):
+    with _new_store_dir("image", name, prefix="img") as (images_fd, stage_fd, pending):
         # An open regular source file prevents rename/FIFO attacks, but cannot
         # prevent another writer mutating it. Hash and load the same anonymous
         # snapshot, on the selected volume, never the source path.
@@ -918,15 +887,16 @@ def image_import(name: str, source: str, *, source_label: str | None = None,
         finally:
             os.close(source_fd)
         with src, tempfile.TemporaryFile(dir=f"/proc/self/fd/{stage_fd}") as archive:
-            remaining = st.st_size
+            remaining, hasher = st.st_size, hashlib.sha256()
             while remaining:
                 chunk = src.read(min(1 << 20, remaining))
                 if not chunk:
                     raise ComputeError(f"image source {label} became shorter while reading it")
                 archive.write(chunk)
+                hasher.update(chunk)
                 remaining -= len(chunk)
             archive.flush()
-            computed_sha = config_mod.sha256_file(f"/proc/self/fd/{archive.fileno()}")
+            computed_sha = hasher.hexdigest()
             if expected_sha256.lower() != computed_sha:
                 raise ComputeError(f"SHA-256 mismatch for {label}: expected {expected_sha256.lower()}, got {computed_sha}")
             archive.seek(0)
@@ -972,6 +942,7 @@ def image_import(name: str, source: str, *, source_label: str | None = None,
                     if not todo and "/".join([*done, "init"]) in inits:
                         guest_init = path
                         break
+                kind = "image" if image_archive else "rootfs"
                 if image_archive:
                     loaded = _podman("image", "load", "--quiet", stdin=archive, timeout=DOWNLOAD_MAX_SECONDS)
                     lines = (loaded or "").splitlines()
@@ -982,10 +953,8 @@ def image_import(name: str, source: str, *, source_label: str | None = None,
                     if len(ids) != 1:
                         raise ComputeError(f"{label} loaded multiple images; save a single image archive and import it again")
                     result = ids.pop()
-                    kind = "image"
                 else:
                     result = _podman("image", "import", "--quiet", "-", stdin=archive, timeout=DOWNLOAD_MAX_SECONDS)
-                    kind = "rootfs"
                 image_id = (result or "").removeprefix("sha256:")
                 if not re.fullmatch(r"[0-9a-f]{64}", image_id):
                     raise ComputeError(f"Podman did not return a full image ID for {label}: {result!r}")
@@ -1070,29 +1039,26 @@ def parse_simplestreams_catalog(
             if not path or not SHA256_RE.match(digest := str(item.get("sha256") or "").strip().lower()):
                 artifacts.append(None)
                 continue
-            try:
+            size = 0
+            with suppress(TypeError, ValueError):
                 size = max(0, int(item.get("size") or 0))
-            except (TypeError, ValueError):
-                size = 0
             artifacts.append((f"{clean_base}/{path}", digest, size))
         rootfs, vm_disk = artifacts
         if rootfs is None:
             continue
-        item_url, item_sha, item_size = rootfs
         aliases = [alias for raw in str(prod.get("aliases") or "").split(",") if (alias := raw.strip())]
         os_name, release = str(prod.get("os") or "").strip(), str(prod.get("release") or "").strip()
-        release_title = str(prod.get("release_title") or release).strip()
-        primary_alias = (min(aliases, key=lambda a: a.count("/")) if aliases
-                         else (f"{os_name.lower()}/{release}" if os_name and release else product_key))
         vm_url, vm_sha, vm_size = vm_disk or ("", "", 0)
         prefix = product_key.split(":", 1)[0].lower()
         rel_ver = release if release[:1].isdigit() else next(
             (p[1] for a in aliases if len(p := a.split("/")) >= 2 and p[0].lower() == prefix and p[1][:1].isdigit()), "")
-        entries.append(dict(id=product_key, os=os_name, release=release, release_title=release_title,
-                            release_version=rel_ver, arch=p_arch, variant=p_variant, aliases=aliases,
-                            primary_alias=primary_alias, version=latest_ver, size=item_size, sha256=item_sha,
-                            url=item_url, catalog_url=clean_base, has_vm_disk=vm_disk is not None,
-                            vm_disk_url=vm_url, vm_disk_sha256=vm_sha, vm_disk_size=vm_size))
+        entries.append(dict(
+            id=product_key, os=os_name, release=release, release_title=str(prod.get("release_title") or release).strip(),
+            release_version=rel_ver, arch=p_arch, variant=p_variant, aliases=aliases,
+            primary_alias=(min(aliases, key=lambda a: a.count("/")) if aliases
+                           else (f"{os_name.lower()}/{release}" if os_name and release else product_key)),
+            version=latest_ver, url=rootfs[0], sha256=rootfs[1], size=rootfs[2], catalog_url=clean_base,
+            has_vm_disk=vm_disk is not None, vm_disk_url=vm_url, vm_disk_sha256=vm_sha, vm_disk_size=vm_size))
     entries.sort(key=lambda e: (
         e["os"].lower(), 0 if e["release_version"] else 1,
         (*(-int(n) for n in re.findall(r"\d+", e["release_version"])), 1) if e["release_version"] else (),
@@ -1115,7 +1081,7 @@ def fetch_catalog(
         cpath = compute_base() / "catalog-cache.json"
     images_obj = None
     if not refresh and cpath is not None:
-        try:
+        with suppress(OSError, ValueError):
             # Only a cache this uid wrote is trusted (never followed or waited on).
             obj = config_mod.read_json_record(cpath, policy=config_mod.RecordPolicy(
                 max_bytes=64 << 20, owners=frozenset({os.geteuid()}), forbidden_mode=0o022))
@@ -1123,8 +1089,6 @@ def fetch_catalog(
                     and isinstance(obj.get("fetched_at"), (int, float)) and time.time() - float(obj["fetched_at"]) <= ttl
                     and isinstance(imgs := obj.get("images"), dict) and isinstance(imgs.get("products"), dict)):
                 images_obj = imgs
-        except (OSError, ValueError):
-            pass
     if images_obj is None:
         dl = download_fn or _download_https
         with tempfile.TemporaryDirectory(prefix="locachy-catalog-") as tmp:
@@ -1149,9 +1113,9 @@ def fetch_catalog(
                     config_mod.write_json_record(cpath, {"version": 1, "catalog_url": base_url,
                                                          "fetched_at": time.time(), "images": images_obj}, mode=0o644, locked=False)
     entries = parse_simplestreams_catalog(base_url, None, images_obj, arch=arch, variant=variant, all_variants=all_variants)
-    q = search.strip().lower()
-    fields = ("id", "os", "release", "release_title", "primary_alias")
-    return [e for e in entries if q in " ".join([*(e[k] for k in fields), *e["aliases"]]).lower()] if q else entries
+    if not (q := search.strip().lower()):
+        return entries
+    return [e for e in entries if q in " ".join([*(e[k] for k in ("id", "os", "release", "release_title", "primary_alias")), *e["aliases"]]).lower()]
 
 
 # Bounds of one download: a rootfs or catalog document larger, slower or more
@@ -1167,12 +1131,17 @@ def _download_https(url: str, dest: Path, *, progress: bool = False) -> None:
         raise ComputeError(f"only https:// URLs are allowed for image fetch: {url!r}")
     if not (curl := shutil.which("curl")):
         raise ComputeError("curl is required to fetch base rootfs images")
-    cmd = locachy_network.https_argv(
-        url, curl=curl, max_redirs=DOWNLOAD_MAX_REDIRS, max_bytes=DOWNLOAD_MAX_BYTES,
-        max_time=DOWNLOAD_MAX_SECONDS, connect_timeout=20, transfer=("--retry", "2"),
-        display=("--progress-bar",) if progress else ("-sS",), drop=_is_real_host_root(),
-        netns_policy=lambda argv: netns_prefix(required=True) + argv,
-    )
+    ns = _compute_netns()
+    try:
+        cmd = locachy_network.https_argv(
+            url, curl=curl, max_redirs=DOWNLOAD_MAX_REDIRS, max_bytes=DOWNLOAD_MAX_BYTES,
+            max_time=DOWNLOAD_MAX_SECONDS, connect_timeout=20, transfer=("--retry", "2"),
+            display=("--progress-bar",) if progress else ("-sS",), drop=_is_real_host_root(),
+            netns_policy=partial(locachy_sys.netns_argv, ns=ns, required=True),
+        )
+    except OSError as exc:
+        raise ComputeError(f"network namespace {ns} is not active ({exc.filename}); "
+                           "start the network service, or use --net none") from None
     with open(dest, "wb") as out:
         res = subprocess.run(cmd, stdout=out, cwd="/", check=False)
     if res.returncode != 0:
@@ -1235,7 +1204,7 @@ def image_fetch(
         if not expected_sha:
             raise ComputeError("fetching a custom image URL requires --sha256 from a trusted source")
     validate_name(img_name, "image name")
-    with _image_stage(img_name, "fetch", check_existing=True) as (_images_fd, stage_fd, _pending):
+    with _new_store_dir("image", img_name, prefix="fetch", check_existing=True) as (_images_fd, stage_fd, _pending):
         fname = os.path.basename(urllib.parse.urlparse(dl_url).path) or "rootfs.tar.xz"
         if not fname.lower().endswith((".tar.zst", ".zst", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tar")):
             fname = "rootfs.tar.gz"
@@ -1279,9 +1248,8 @@ def _list_records(kind: str, *, raw=False, enrich=False) -> list:
             except OSError:
                 continue  # not a directory (a symlink is not one)
             try:
-                found.append((entry, config_mod.read_json_record(filename, dir_fd=fd, policy=policy)))
-            except FileNotFoundError:
-                pass
+                with suppress(FileNotFoundError):
+                    found.append((entry, config_mod.read_json_record(filename, dir_fd=fd, policy=policy)))
             except (OSError, ValueError) as exc:
                 found.append((entry, exc))
             finally:
@@ -1310,19 +1278,17 @@ def _list_records(kind: str, *, raw=False, enrich=False) -> list:
             rec["running"] = bool(NAME_RE.match(name) and _vm_pidfd(name, check=True))
         else:
             valid = NAME_RE.fullmatch(name)
-            instance = {"running": None, "error": "invalid environment record name"}
-            if valid:
-                try:
-                    inst = _instance_running(name)
-                    if inst:
-                        instance = dict(running=True, connections=None, **{
-                            k: inst[k] for k in ("pid", "started_at", "gpu", "net")})
-                    elif _reserved_mounts(name):
-                        instance["error"] = "start in progress or interrupted; check env stop"
-                    else:
-                        instance = {"running": False}
-                except (OSError, ValueError, ComputeError) as exc:
-                    instance = {"running": None, "error": str(exc)}
+            try:
+                if not valid:
+                    instance = {"running": None, "error": "invalid environment record name"}
+                elif inst := _instance_running(name):
+                    instance = dict(running=True, connections=None, **{k: inst[k] for k in ("pid", "started_at", "gpu", "net")})
+                elif _reserved_mounts(name):
+                    instance = {"running": None, "error": "start in progress or interrupted; check env stop"}
+                else:
+                    instance = {"running": False}
+            except (OSError, ValueError, ComputeError) as exc:
+                instance = {"running": None, "error": str(exc)}
             rec.update(instance=instance, autostart=rec.get("autostart") is True,
                        autostart_error=_autostart_note(name) if valid else "")
     return records
@@ -1350,18 +1316,6 @@ def image_remove(name: str) -> None:
 
 
 _RECORD_LABEL = {"image": "image", "env": "compute env", "vm": "compute VM"}
-
-
-@contextmanager
-def _new_guest_dir(parent, kind, name):
-    fd = _ensure_public_dir(Path(f"{kind}s", name), 0o700, parent, new=True)
-    try:
-        yield fd
-    except BaseException:
-        _remove_tree(parent, name, Path(name), fresh_fd=fd)
-        raise
-    finally:
-        os.close(fd)
 
 
 def _check_state_dir(kind, name, fd):
@@ -1507,7 +1461,7 @@ def env_create(
         try:
             _require_unused_name(envs_fd, name, "compute env")
             _check_writable_mounts(name, changes["mounts"])
-            with _new_guest_dir(envs_fd, "env", name) as env_fd:
+            with _new_store_dir("env", name, parent=envs_fd) as env_fd:
                 now = locachy_sys.utc_now()
                 meta = {"version": 1, "name": name, "image": image, "created_at": now, "reset_at": now,
                         **changes, "env": env_map, "init": init}
@@ -1587,19 +1541,19 @@ def _autostart_envs(stop_event: threading.Event) -> None:
             if now < when:
                 continue
             try:
-                waiting = ""
                 if _load_record("env", name).get("gpu") and _read_rc("compute_gpu") != "0":
                     try:
                         resolve_gpu_edits()
                     except ComputeError as exc:
-                        waiting = str(exc)
-                if waiting and now < deadline:
-                    continue
-                if not waiting:
-                    env_start(name)
-                    del pending[name]
-                    continue
-                error = f"what it needs was not there after {wait} s: {waiting}"
+                        if now < deadline:
+                            continue
+                        error = f"what it needs was not there after {wait} s: {exc}"
+                        raise StopIteration(error)
+                env_start(name)
+                del pending[name]
+                continue
+            except StopIteration as exc:
+                error = str(exc)
             except Exception as exc:  # one env's failure is reported and never stops the others
                 if tries > 1:
                     pending[name] = [tries - 1, now + 5.0]
@@ -1628,6 +1582,16 @@ def _cgroup_prepare(group: str) -> Path | None:
         raise ComputeError(f"cannot create cgroup {cg}: {exc}") from exc
 
 
+def _cgroup_enter(rel: str, pid: int) -> None:
+    """Move pid into the compute group rel, which the caller has checked. The
+    shared Podman client group is made on first use; an env's or VM's exists."""
+    if rel == _PODMAN_CLIENTS:
+        # Traversable as _cgroup_controllers_enable leaves it, whatever the umask.
+        _ensure_public_dir(_cgroup_root(), 0o755)
+        _cgroup_prepare(rel)
+    (_cgroup_root() / rel / "cgroup.procs").write_text(f"{pid}\n", encoding="utf-8")
+
+
 def _cgroup_set_limits(cg: Path, memory: str = "", cpu: str = "") -> None:
     """Write the limits given to cg's memory.max and cpu.max. A limit that cannot be
     applied is an error, never skipped: a missing file means the group lacks that
@@ -1645,11 +1609,18 @@ def _cgroup_set_limits(cg: Path, memory: str = "", cpu: str = "") -> None:
             raise ComputeError(f"cannot apply {option} {value!r} to {cg / node}: {exc}") from exc
 
 
-def _enable_subtree(path, controllers, *, missing=(), propagate=True):
+def _enable_subtree(path, controllers, *, propagate=True, optional=()):
     value = " ".join(f"+{c}" for c in controllers) + "\n"
-    if propagate and not set(missing or controllers) <= set((path / "cgroup.controllers").read_text(encoding="utf-8").split()):
+    if propagate and not set(controllers) <= set((path / "cgroup.controllers").read_text(encoding="utf-8").split()):
         (path.parent / "cgroup.subtree_control").write_text(value, encoding="utf-8")
     (path / "cgroup.subtree_control").write_text(value, encoding="utf-8")
+    if optional:
+        parents = (path, path.parent, path.parent.parent) if not propagate else (path.parent,)
+        ctrl_file = next((p / "cgroup.controllers" for p in parents if (p / "cgroup.controllers").is_file()), None)
+        avail = set(ctrl_file.read_text(encoding="utf-8").split()) if ctrl_file else set()
+        if opt := [c for c in optional if c in avail]:
+            with suppress(OSError):
+                _enable_subtree(path, (*controllers, *opt), propagate=propagate)
 
 
 def _cgroup_controllers_enable() -> None:
@@ -1663,16 +1634,10 @@ def _cgroup_controllers_enable() -> None:
             if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") == "1":
                 return
             raise ComputeError(f"{root} is not a cgroup v2 directory")
-        _enable_subtree(root, _CGROUP_CONTROLLERS)
+        _enable_subtree(root, _CGROUP_CONTROLLERS, optional=_CGROUP_OPTIONAL_CONTROLLERS)
     except OSError as exc:
         raise ComputeError(f"cannot enable the {' and '.join(_CGROUP_CONTROLLERS)} controllers on {root}: "
                            f"{exc}") from exc
-    parent_ctrl = root.parent / "cgroup.controllers"
-    parent_avail = set(parent_ctrl.read_text(encoding="utf-8").split()) if parent_ctrl.is_file() else set()
-    opt = [ctrl for ctrl in _CGROUP_OPTIONAL_CONTROLLERS if ctrl in parent_avail]
-    if opt:
-        with suppress(OSError):
-            _enable_subtree(root, (*_CGROUP_CONTROLLERS, *opt), missing=opt)
 
 
 def _cgroup_wait_empty(cg: Path, timeout: float) -> bool:
@@ -1682,75 +1647,60 @@ def _cgroup_wait_empty(cg: Path, timeout: float) -> bool:
         raise OSError(errno.EINVAL, str(exc), cg / "cgroup.events") from exc
 
 
-def _cgroup_members(cg, stack, *, comm=None):
-    """Only signal pidfds whose PID is still listed in the same cgroup."""
-    for top, _dirs, _files in os.walk(cg):
-        procs = Path(top) / "cgroup.procs"
-        try:
-            current = [int(tok) for tok in procs.read_text(encoding="utf-8").split()]
-        except OSError as exc:
-            if exc.errno in _CGROUP_GONE:
-                continue
-            raise
-        with ExitStack() as group_fds:
-            opened = {}
-            for pid in current:
-                try:
-                    fd = os.pidfd_open(pid)
-                except OSError:
-                    continue
-                (stack if comm is not None else group_fds).callback(os.close, fd)
-                if comm is None:
-                    opened[pid] = fd
-                else:
-                    with suppress(ProcessLookupError, FileNotFoundError, PermissionError):
-                        actual = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").rstrip("\n")
-                        live = [int(tok) for tok in procs.read_text(encoding="utf-8").split()] if procs.is_file() else []
-                        if actual == comm[:15] and pid in live and not _pidfd_exited(fd):
-                            yield fd
-            if comm is None:
-                try:
-                    live = [int(tok) for tok in procs.read_text(encoding="utf-8").split()]
-                except OSError as exc:
-                    if exc.errno not in _CGROUP_GONE:
-                        raise
-                    live = []
-                yield from (opened[pid] for pid in live if pid in opened)
-
-
 def _cgroup_tree_remove(cg: Path, timeout: float, *, comm: str | None = None) -> bool | None:
     """Stop and reap a cgroup tree, or stop only the named processes without removing it."""
-    if comm is not None:
-        waiting, pending = select.poll(), set()
-        with ExitStack() as fds, closing(_cgroup_members(cg, fds, comm=comm)) as members:
-            for fd in members:
-                try:
-                    signal.pidfd_send_signal(fd, signal.SIGTERM)
-                    signal.pidfd_send_signal(fd, signal.SIGCONT)
-                except (ProcessLookupError, PermissionError):
-                    continue
-                waiting.register(fd, select.POLLIN)
-                pending.add(fd)
-            deadline = time.monotonic() + timeout
-            while pending:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    return False
-                for fd, _ev in waiting.poll(int(left * 1000) + 1):
-                    waiting.unregister(fd)
-                    pending.remove(fd)
-            return True
-    deadline: float | None = None
-    graceful = True
+    deadline, graceful = None, True
     while True:
-        if not _cgroup_wait_empty(cg, 0):
+        if comm is not None or not _cgroup_wait_empty(cg, 0):
             emptied = False
-            if graceful:
-                for sig in (signal.SIGTERM, signal.SIGCONT):
-                    with closing(_cgroup_members(cg, None)) as members:
-                        for fd in members:
-                            with suppress(ProcessLookupError, PermissionError):
-                                signal.pidfd_send_signal(fd, sig)
+            if comm is not None or graceful:
+                waiting, pending = (select.poll(), set()) if comm is not None else (None, None)
+                with ExitStack() as fds:
+                    for top, _dirs, _files in os.walk(cg):
+                        procs = Path(top) / "cgroup.procs"
+                        try:
+                            current = [int(tok) for tok in procs.read_text(encoding="utf-8").split()]
+                        except OSError as exc:
+                            if exc.errno in _CGROUP_GONE:
+                                continue
+                            raise
+                        with ExitStack() as group_fds:
+                            opened = {}
+                            for pid in current:
+                                with suppress(OSError):
+                                    opened[pid] = fd = os.pidfd_open(pid)
+                                    (fds if comm is not None else group_fds).callback(os.close, fd)
+                            try:
+                                live = [int(tok) for tok in procs.read_text(encoding="utf-8").split()]
+                            except OSError as exc:
+                                if exc.errno not in _CGROUP_GONE:
+                                    raise
+                                live = []
+                            for pid in live:
+                                if (fd := opened.get(pid)) is None:
+                                    continue
+                                if comm is not None:
+                                    try:
+                                        actual = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").rstrip("\n")
+                                    except (ProcessLookupError, FileNotFoundError, PermissionError):
+                                        continue
+                                    if actual != comm[:15] or _pidfd_exited(fd):
+                                        continue
+                                with suppress(ProcessLookupError, PermissionError):
+                                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                                    signal.pidfd_send_signal(fd, signal.SIGCONT)
+                                    if pending is not None:
+                                        waiting.register(fd, select.POLLIN)
+                                        pending.add(fd)
+                    if comm is not None:
+                        wait_until = time.monotonic() + timeout
+                        while pending:
+                            if (left := wait_until - time.monotonic()) <= 0:
+                                return False
+                            for fd, _ev in waiting.poll(int(left * 1000) + 1):
+                                waiting.unregister(fd)
+                                pending.remove(fd)
+                        return True
                 emptied = _cgroup_wait_empty(cg, _CGROUP_STOP_GRACE)
             if not emptied:
                 try:
@@ -1777,7 +1727,14 @@ def _cgroup_tree_remove(cg: Path, timeout: float, *, comm: str | None = None) ->
         time.sleep(0.05)
 
 
-_CGROUP_LAUNCHER_RE = re.compile(r"env-[A-Za-z0-9][A-Za-z0-9._-]{0,63}/podman/launcher")
+# Every Podman client runs in a compute group, never in its caller's (an SSH
+# session, a frame): an env's launcher for its instance's start and exec, else
+# the one shared client group. Without systemd, rootless Podman leaves its
+# pause process (catatonit -P, which keeps the operator's user namespace) in
+# the cgroup of the client that made it. This group is no env's or VM's, so
+# it never counts as compute work (env-*, vm-*).
+_PODMAN_CLIENTS = "podman"
+_CGROUP_CLIENT_RE = re.compile(_PODMAN_CLIENTS + r"|env-[A-Za-z0-9][A-Za-z0-9._-]{0,63}/podman/launcher")
 # A VM's cgroup gets this grace after TERM before cgroup.kill.
 _CGROUP_STOP_GRACE = 2.0
 # Required controllers for limits; optional controllers delegated when offered by the parent.
@@ -1835,15 +1792,15 @@ def _control_listen(stop_event: threading.Event | None, conn=None) -> None:
                     elif req.get("op") == "prepare":
                         _delegate_instance(str(req.get("name", "")))
                         reply = {"ok": True}
-                    elif req.get("op") != "enter" or not _CGROUP_LAUNCHER_RE.fullmatch(name := str(req.get("name", ""))):
-                        reply = {"error": "not a compute launcher request"}
+                    elif req.get("op") != "enter" or not _CGROUP_CLIENT_RE.fullmatch(name := str(req.get("name", ""))):
+                        reply = {"error": "not a compute launcher or Podman client request"}
                     else:
                         fd = os.pidfd_open(pid)
                         try:
                             if os.stat(f"/proc/{pid}").st_uid != uid or _pidfd_exited(fd):
                                 reply = {"error": f"pid {pid} is no longer uid {uid} or has exited"}
                             else:
-                                (_cgroup_root() / name / "cgroup.procs").write_text(f"{pid}\n", encoding="utf-8")
+                                _cgroup_enter(name, pid)
                                 reply = {"ok": True}
                         finally:
                             os.close(fd)
@@ -1855,25 +1812,24 @@ def _control_listen(stop_event: threading.Event | None, conn=None) -> None:
     path = compute_run() / "control"
     _ensure_public_dir(path.parent, 0o711)
     path.unlink(missing_ok=True)
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
     try:
-        srv.bind(str(path))
-        os.chmod(path, 0o666)
-        srv.listen(16)
-        srv.settimeout(1.0)
-        if not stop_event.is_set():
-            threading.Thread(target=_autostart_envs, args=(stop_event,), name="compute-autostart", daemon=True).start()
-        while not stop_event.is_set():
-            try:
-                client, _addr = srv.accept()
-            except OSError:
-                continue
-            try:
-                threading.Thread(target=_control_listen, args=(None, client), name="compute-control", daemon=True).start()
-            except RuntimeError:  # no thread to be had: served here, in turn
-                _control_listen(None, client)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC) as srv:
+            srv.bind(str(path))
+            os.chmod(path, 0o666)
+            srv.listen(16)
+            srv.settimeout(1.0)
+            if not stop_event.is_set():
+                threading.Thread(target=_autostart_envs, args=(stop_event,), name="compute-autostart", daemon=True).start()
+            while not stop_event.is_set():
+                try:
+                    client, _addr = srv.accept()
+                except OSError:
+                    continue
+                try:
+                    threading.Thread(target=_control_listen, args=(None, client), name="compute-control", daemon=True).start()
+                except RuntimeError:  # no thread to be had: served here, in turn
+                    _control_listen(None, client)
     finally:
-        srv.close()
         path.unlink(missing_ok=True)
 
 
@@ -1960,18 +1916,11 @@ def _prepare_instance(name: str, opts: LaunchOverrides) -> tuple[dict, list[str]
     if len({m["target"] for m in mounts}) != len(mounts) or any(
             m["target"] == "/" or (net != "none" and m["target"] == "/etc/resolv.conf") for m in mounts):
         raise ComputeError(f"env {name}: duplicate or reserved bind target")
-    for m in mounts:
-        if ":" in m["host"] or ":" in m["target"]:
-            raise ComputeError("Podman volume paths cannot contain ':'")
-        args.extend(["--volume", f"{m['host']}:{m['target']}:{m['mode']},rprivate"])
-    for node in devices:
-        args.extend(["--device", f"{node['host']}:{node['path']}"])
-    for device in cdi:
-        args.extend(["--device", device])
-
-    for name_, value_ in (meta.get("env") or {}).items():
-        key, value = env_assignment(f"{name_}={value_}")
-        args.extend(["--env", f"{key}={value}"])
+    if any(":" in m["host"] or ":" in m["target"] for m in mounts):
+        raise ComputeError("Podman volume paths cannot contain ':'")
+    args.extend(tok for m in mounts for tok in ("--volume", f"{m['host']}:{m['target']}:{m['mode']},rprivate"))
+    args.extend(tok for dev in (*(f"{d['host']}:{d['path']}" for d in devices), *cdi) for tok in ("--device", dev))
+    args.extend(tok for k, v in (env_assignment(f"{k}={v}") for k, v in (meta.get("env") or {}).items()) for tok in ("--env", f"{k}={v}"))
     # Do not pull on a miss or synthesize a command from an image's filesystem.
     args.extend(["--pull=never", "--image-volume=ignore", *init_args, "--", image_id])
     fingerprint = hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest()
@@ -2020,11 +1969,8 @@ def _podman_pause_pid() -> int | None:
 
 def _podman_store_has_nosuid(base: Path, *, pause_only: bool = False) -> bool:
     root = base if pause_only else base / "podman"
-    if not pause_only:
-        if not root.is_dir():
-            return storage_mod.path_has_nosuid(base)
-        if storage_mod.path_has_nosuid(root):
-            return True
+    if not pause_only and (not root.is_dir() or storage_mod.path_has_nosuid(root)):
+        return storage_mod.path_has_nosuid(base) if not root.is_dir() else True
     if (pid := _podman_pause_pid()) is None:
         return False
     try:
@@ -2103,7 +2049,8 @@ _stage_env = lambda: {"PATH": INSTANCE_PATH, **{k: v for k, v in os.environ.item
 
 def _podman_argv(*args: str, net_prefix: list[str] | None = None, cg: Path | None = None,
                  operator_child: bool = False) -> list[str]:
-    """One daemonless operator-owned storage/runtime, started in the operator's home."""
+    """One daemonless operator-owned storage/runtime, started in the operator's home
+    in the compute group cg, else in the shared Podman client group."""
     uid, gid = _operator()
     root = _is_real_host_root()
     if uid == 0 or (not root and os.geteuid() != uid):
@@ -2121,7 +2068,7 @@ def _podman_argv(*args: str, net_prefix: list[str] | None = None, cg: Path | Non
     finally:
         os.close(fd)
     home = pwd.getpwuid(uid).pw_dir
-    enter = [*_self_argv, "_enter-cgroup", str(cg)] if cg is not None else []
+    enter = [*_self_argv, "_enter-cgroup", str(_cgroup_root() / _PODMAN_CLIENTS if cg is None else cg)]
     drop = [] if operator_child else _operator_argv()
     return [*(net_prefix or []), *enter, *drop, "/usr/bin/env", "-i", "-C", home,
             f"PATH={INSTANCE_PATH}", f"HOME={home}", f"XDG_RUNTIME_DIR={runtime}",
@@ -2179,17 +2126,9 @@ def _delegate_instance(name: str) -> None:
     if not isinstance(memory, str) or not MEM_RE.fullmatch(memory):
         raise ComputeError(f"invalid instance memory limit: {memory!r}")
     _cgroup_set_limits(cg.parent, memory, parse_cpu_limit(meta.get("cpu_max")) or "max 100000")
-    ctrl_file = cg.parent / "cgroup.controllers"
-    if not ctrl_file.is_file():
-        ctrl_file = cg.parent.parent / "cgroup.controllers"
-    avail = set(ctrl_file.read_text(encoding="utf-8").split()) if ctrl_file.is_file() else set()
-    _enable_subtree(cg.parent, _CGROUP_CONTROLLERS, propagate=False)
+    _enable_subtree(cg.parent, _CGROUP_CONTROLLERS, propagate=False, optional=_CGROUP_OPTIONAL_CONTROLLERS)
     cg.mkdir(exist_ok=True)
-    _enable_subtree(cg, _CGROUP_CONTROLLERS, propagate=False)
-    if opt := tuple(c for c in _CGROUP_OPTIONAL_CONTROLLERS if c in avail):
-        for group in (cg.parent, cg):
-            with suppress(OSError):
-                _enable_subtree(group, (*_CGROUP_CONTROLLERS, *opt), propagate=False)
+    _enable_subtree(cg, _CGROUP_CONTROLLERS, propagate=False, optional=_CGROUP_OPTIONAL_CONTROLLERS)
     (cg / "launcher").mkdir(exist_ok=True)
     if _is_real_host_root():
         uid, gid = _operator()
@@ -2425,23 +2364,15 @@ def env_start(name: str, opts: LaunchOverrides | None = None) -> dict:
     if inst["net"] != "none":
         _instance_network(inst["pid"])
     gpu, net = bool(inst.get("gpu")), inst.get("net")
-    mismatch: tuple[str, str] | None = None
-    if opts.gpu is not None and bool(opts.gpu) != gpu:
-        mismatch = ("--gpu" if opts.gpu else "--no-gpu", "GPU on" if gpu else "GPU off")
-    elif opts.net is not None and opts.net != net:
-        mismatch = (f"--net {opts.net}", f"--net {net}")
-    else:
-        have = {(m["host"], m["target"], m["mode"]) for m in inst.get("mounts") or []}
-        running = ", ".join(f"{h}:{t}:{m}" for h, t, m in sorted(have)) or "no host mounts"
-        for flag, specs, parse in (("--mount", opts.mounts, parse_mount_spec),
-                                   ("--volume", opts.volumes, resolve_volume_mount_spec)):
-            for spec in specs:
-                m = parse(spec)
-                if (m["host"], m["target"], m["mode"]) not in have:
-                    mismatch = (f"{flag} {spec}", f"mounts {running}")
-                    break
-            if mismatch:
-                break
+    have = {(m["host"], m["target"], m["mode"]) for m in inst.get("mounts") or []}
+    running = ", ".join(f"{h}:{t}:{m}" for h, t, m in sorted(have)) or "no host mounts"
+    mismatch = (
+        ("--gpu" if opts.gpu else "--no-gpu", "GPU on" if gpu else "GPU off") if opts.gpu is not None and bool(opts.gpu) != gpu else
+        (f"--net {opts.net}", f"--net {net}") if opts.net is not None and opts.net != net else
+        next(((f"{flag} {spec}", f"mounts {running}")
+              for flag, specs, parse in (("--mount", opts.mounts, parse_mount_spec), ("--volume", opts.volumes, resolve_volume_mount_spec))
+              for spec in specs if (m := parse(spec)) and (m["host"], m["target"], m["mode"]) not in have), None)
+    )
     if mismatch:
         raise ComputeError(f"env {name} is already running (pid {inst['pid']}, since "
                            f"{inst.get('started_at', '?')}) with {mismatch[1]}; {mismatch[0]} changes the instance "
@@ -2500,9 +2431,8 @@ def _stop_all(timeout: int) -> int:
     # A starter not yet visible here publishes its reservation before checking
     # the marker again; it cannot proceed to Podman start. Do not wait on the
     # store lock, which can also cover unrelated image management.
-    records = _list_records("env", raw=True)
     errors = []
-    for name, record in records:
+    for name, record in _list_records("env", raw=True):
         try:
             _remaining(deadline, timeout)
             if not isinstance(record, dict):
@@ -2511,8 +2441,7 @@ def _stop_all(timeout: int) -> int:
             # stopping marker later. Do not wait for it: it has not reserved.
             if not (_reserved_mounts(name) or _instance_running(name, deadline=deadline)):
                 continue
-            result = env_stop(name, deadline=deadline)
-            if result["stopped_pid"]:
+            if env_stop(name, deadline=deadline)["stopped_pid"]:
                 print(f"locachy-compute: env {name} shut down", flush=True)
         except (OSError, ValueError, ComputeError) as exc:
             errors.append(f"env {name}: {exc}")
@@ -2642,7 +2571,7 @@ def vm_create(
         raise ComputeError("cpus must be between 1 and 256")
     if net not in ("user", "none"):
         raise ComputeError("vm network must be 'user' or 'none'")
-    ssh_user_clean = validate_ssh_user(ssh_user)
+    ssh_user_clean = validate_name(ssh_user, "SSH user", pattern=SSH_USER_RE, allow_empty=True)
     if ssh_port is not None and ssh_port != 0 and net != "user":
         raise ComputeError("--ssh-port requires --net user")
     base_path = Path(base_disk)
@@ -2661,12 +2590,11 @@ def vm_create(
             mode = parts[2] if len(parts) == 3 and (parts[2] or not is_vol) else ("rw" if is_vol else "ro")
             if mode not in ("ro", "rw"):
                 raise ComputeError(f"invalid --{'volume' if is_vol else 'share'} mode {mode!r}; expected ro or rw")
+            validate_name(tag, "share tag")
             if is_vol:
-                validate_name(tag, "share tag")
                 entry = {"name": resolve_volume_mount_spec(src)["volume"], "tag": tag, "mode": mode}
             else:
                 m = parse_mount_spec(f"{src}:/share/{tag}:{mode}")
-                validate_name(tag, "share tag")
                 if not os.path.isdir(m["host"]):
                     raise ComputeError(f"share path must be a directory: {m['host']}")
                 entry = {"host": m["host"], "tag": tag, "mode": mode}
@@ -2690,29 +2618,24 @@ def vm_create(
                     if (port := int(vm.get("ssh_port") or 0)) > 0:
                         used[port] = vm["name"]
             if ssh_port is None and net == "user":
-                ssh_port = next((p for p in range(VM_SSH_PORT_MIN, VM_SSH_PORT_MAX + 1) if p not in used), None)
-                if ssh_port is None:
+                if (ssh_port := next((p for p in range(VM_SSH_PORT_MIN, VM_SSH_PORT_MAX + 1) if p not in used), None)) is None:
                     raise ComputeError(f"no free VM SSH port left in {VM_SSH_PORT_MIN}..{VM_SSH_PORT_MAX}; pass --ssh-port explicitly")
             resolved_ssh_port = 0 if ssh_port is None else int(ssh_port)
-            if resolved_ssh_port:
-                if not 1024 <= resolved_ssh_port <= 65535:
-                    raise ComputeError("--ssh-port must be 0 or between 1024 and 65535")
-                if resolved_ssh_port in used:
-                    raise ComputeError(f"SSH port {resolved_ssh_port} is already assigned to VM {used[resolved_ssh_port]!r}")
+            if resolved_ssh_port and not 1024 <= resolved_ssh_port <= 65535:
+                raise ComputeError("--ssh-port must be 0 or between 1024 and 65535")
+            if resolved_ssh_port in used:
+                raise ComputeError(f"SSH port {resolved_ssh_port} is already assigned to VM {used[resolved_ssh_port]!r}")
             _check_writable_mounts(None, parsed_shares, exclude_vm=name)
-            with _new_guest_dir(vms_fd, "vm", name) as vm_fd:
+            with _new_store_dir("vm", name, parent=vms_fd) as vm_fd:
                 if os.geteuid() == 0 and (_is_real_host_root() or os.environ.get("LOCACHY_COMPUTE_APP_UID")):
                     os.fchown(vm_fd, _app_uid(), -1)
                 _create_vm_overlay(name, base_real, vm_fd)
                 now = locachy_sys.utc_now()
-                meta = {
-                    "version": 1, "name": name, "base_disk": str(base_real),
-                    "overlay_disk": str((compute_base() / "vms" / validate_name(name, "vm name")) / VM_OVERLAY),
-                    "memory_mb": int(memory_mb), "cpus": int(cpus),
-                    "shares": parsed_shares, "volumes": parsed_volumes, "cloud_init": ci_real,
-                    "net": net, "ssh_port": resolved_ssh_port, "ssh_user": ssh_user_clean,
-                    "created_at": now, "reset_at": now,
-                }
+                meta = {"version": 1, "name": name, "base_disk": str(base_real),
+                        "overlay_disk": str(compute_base() / "vms" / name / VM_OVERLAY),
+                        "memory_mb": int(memory_mb), "cpus": int(cpus), "shares": parsed_shares, "volumes": parsed_volumes,
+                        "cloud_init": ci_real, "net": net, "ssh_port": resolved_ssh_port, "ssh_user": ssh_user_clean,
+                        "created_at": now, "reset_at": now}
                 _write_state_record("vm", meta, vm_fd)
                 return meta
         finally:
@@ -2745,122 +2668,108 @@ def vm_build_argv(meta: dict, *, kvm: bool | None = None, display: str = "none",
         raise ComputeError(str(exc)) from exc
 
 
-def _run_vm(name: str, meta: dict, *, display: str, qmp_sock: str | None, detach_lock=None):
-    if _vm_pidfd(name, check=True):
-        raise ComputeError(f"VM {name} is already running")
-    if not shutil.which("qemu-system-x86_64"):
-        raise ComputeError("qemu-system-x86_64 is not installed")
-    rdir = compute_run() / f"vm-{name}"
-    shares = _vm_resolve_shares(meta)  # refuse malformed shares before creating anything
-    cg = _cgroup_prepare(f"vm-{name}") if detach_lock is not None else None
-    if meta.get("shares"):
-        with _store_lock():
-            _check_writable_mounts(None, list(meta["shares"]), exclude_vm=name)
-    try:
-        endpoints = vm_mod.virtiofs_endpoints(shares, rdir, "vfs")
-    except ValueError as exc:
-        raise ComputeError(str(exc)) from exc
-    argv = vm_build_argv(meta, display=display, qmp_sock=qmp_sock, share_socks=endpoints)
-    if cg is not None and not (cg / "cgroup.procs").is_file():
-        if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") != "1":
-            raise ComputeError(f"not a cgroup v2 directory: {cg} (no cgroup.procs)")
-        cg = None
-    prefix = [*([*_self_argv, "_enter-cgroup", str(cg)] if cg is not None else []), *_operator_argv(vm=True)]
-    sockets = [sock for _tag, sock in endpoints]
-    try:
-        rdir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        rfd = os.open(rdir, _DIR_FLAGS)
-    except OSError as exc:
-        raise ComputeError(f"VM run directory {rdir} cannot be created by uid {os.geteuid()}: {exc}") from exc
-    try:
-        if _is_real_host_root():
-            os.fchown(rfd, 0, _operator()[1])
-            os.fchmod(rfd, 0o1770)
-        elif os.fstat(rfd).st_uid != os.geteuid():
-            raise ComputeError(f"VM run directory {rdir} is not owned by uid {os.geteuid()}")
-        else:
-            os.fchmod(rfd, 0o700)
-        try:
-            for entry in ("qemu.log", "qmp.sock", "serial.sock", "monitor.sock"):
-                with suppress(FileNotFoundError):
-                    os.unlink(entry, dir_fd=rfd)
-        except OSError as exc:
-            raise ComputeError(f"cannot prepare the VM run directory {rdir}: {exc}") from exc
-    except BaseException:
-        os.close(rfd)
-        raise
-
-    detach, detached, log_holder = detach_lock is not None, False, [None]
-
-    def _wait_ready(proc, _helpers):
-        try:
-            vm_mod.wait_socket(rdir / "qmp.sock", proc=proc, timeout=10.0,
-                               require_socket_mode=True, label=f"QEMU of VM {name}")
-        except RuntimeError as exc:
-            if proc.poll() is None:
-                raise ComputeError(f"VM {name} did not start: {exc}; see {rdir / 'qemu.log'}") from None
-        time.sleep(0.2)
-        if proc.poll() is not None:
-            log_holder[0].seek(0)
-            raise ComputeError(f"VM {name} exited immediately ({proc.returncode}): {log_holder[0].read().decode('utf-8', errors='replace').strip()}")
-
-    with ExitStack() as stack:
-        stack.callback(os.close, rfd)
-        try:
-            binary = None
-            if shares:
-                try:
-                    binary = vm_mod.find_virtiofsd(
-                        missing_msg="virtiofsd is required for VM shares; install the virtiofsd package")
-                except (RuntimeError, ValueError) as exc:
-                    raise ComputeError(str(exc)) from exc
-            result = vm_mod.run_vm_session(
-                argv, shares=shares, share_sockets=sockets, run_fd=rfd, prefix=prefix, virtiofs_binary=binary,
-                sandbox=os.environ.get("LOCACHY_VIRTIOFSD_SANDBOX", "namespace").strip() or "namespace",
-                helper_error=ComputeError,
-                on_helpers=lambda helpers: (
-                    config_mod.atomic_write_bytes_at(
-                        rfd, "virtiofsd.pids", "".join(_process_record(p.pid) for p in helpers).encode("utf-8"),
-                        0o644, dir_fsync=False)
-                    if detach and helpers else None),
-                on_start=lambda proc: (
-                    detach and _write_lock_pid(detach_lock.fd, proc.pid),
-                    config_mod.atomic_write_bytes_at(rfd, "qemu.pid", _process_record(proc.pid).encode("utf-8"),
-                                                     0o644, dir_fsync=False)),
-                qemu_options=(lambda: dict(
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_holder.__setitem__(0, stack.enter_context(open(os.open(
-                        "qemu.log", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                        0o644, dir_fd=rfd), "w+b"))) or log_holder[0],
-                    stderr=subprocess.STDOUT, pass_fds=(detach_lock.fd,))
-                ) if detach else dict(stdin=subprocess.DEVNULL),
-                ready=_wait_ready if detach else None, detach=detach,
-                helper_grace=2.0, signals_after_helpers=True)
-            if not detach:
-                return result
-            proc, helpers = result
-            detached = True
-        finally:
-            if not detached:
-                with suppress(FileNotFoundError):
-                    os.unlink("virtiofsd.pids" if detach else "qemu.pid", dir_fd=rfd)
-    if threading.active_count() > 1:
-        for child in (*helpers, proc):
-            threading.Thread(target=child.wait, name=f"reap-vm-{name}", daemon=True).start()
-    return {"name": name, "pid": proc.pid, "serial_sock": str(rdir / "serial.sock"), "cgroup": str(cg or "")}
-
-
 @_store_operation
 def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", foreground=False):
     with _acquire_state_lock("vm", name) as (vm_lock, fd, record):
         meta = _load_record("vm", name, dir_fd=fd, expected=record)
         _check_state_dir("vm", name, fd)
-        if foreground:
-            return _run_vm(name, meta, display=display, qmp_sock=qmp_sock or None)
-        result = _run_vm(name, meta, display="none", qmp_sock=None, detach_lock=vm_lock)
+        detach = not foreground
+        if _vm_pidfd(name, check=True):
+            raise ComputeError(f"VM {name} is already running")
+        if not shutil.which("qemu-system-x86_64"):
+            raise ComputeError("qemu-system-x86_64 is not installed")
+        rdir = compute_run() / f"vm-{name}"
+        shares = _vm_resolve_shares(meta)  # refuse malformed shares before creating anything
+        cg = _cgroup_prepare(f"vm-{name}") if detach else None
+        if meta.get("shares"):
+            with _store_lock():
+                _check_writable_mounts(None, list(meta["shares"]), exclude_vm=name)
+        try:
+            endpoints = vm_mod.virtiofs_endpoints(shares, rdir, "vfs")
+        except ValueError as exc:
+            raise ComputeError(str(exc)) from exc
+        argv = vm_build_argv(meta, display="none" if detach else display,
+                             qmp_sock=None if detach else (qmp_sock or None), share_socks=endpoints)
+        if cg is not None and not (cg / "cgroup.procs").is_file():
+            if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") != "1":
+                raise ComputeError(f"not a cgroup v2 directory: {cg} (no cgroup.procs)")
+            cg = None
+        prefix = [*([*_self_argv, "_enter-cgroup", str(cg)] if cg is not None else []), *_operator_argv(vm=True)]
+        detached, log_holder = False, [None]
+
+        def _wait_ready(proc, _helpers):
+            try:
+                vm_mod.wait_socket(rdir / "qmp.sock", proc=proc, timeout=10.0, require_socket_mode=True, label=f"QEMU of VM {name}")
+            except RuntimeError as exc:
+                if proc.poll() is None:
+                    raise ComputeError(f"VM {name} did not start: {exc}; see {rdir / 'qemu.log'}") from None
+            time.sleep(0.2)
+            if proc.poll() is not None:
+                log_holder[0].seek(0)
+                raise ComputeError(f"VM {name} exited immediately ({proc.returncode}): {log_holder[0].read().decode('utf-8', errors='replace').strip()}")
+
+        with ExitStack() as stack:
+            try:
+                rdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+                rfd = os.open(rdir, _DIR_FLAGS)
+            except OSError as exc:
+                raise ComputeError(f"VM run directory {rdir} cannot be created by uid {os.geteuid()}: {exc}") from exc
+            stack.callback(os.close, rfd)
+            if _is_real_host_root():
+                os.fchown(rfd, 0, _operator()[1])
+                os.fchmod(rfd, 0o1770)
+            elif os.fstat(rfd).st_uid != os.geteuid():
+                raise ComputeError(f"VM run directory {rdir} is not owned by uid {os.geteuid()}")
+            else:
+                os.fchmod(rfd, 0o700)
+            try:
+                for entry in ("qemu.log", "qmp.sock", "serial.sock", "monitor.sock"):
+                    with suppress(FileNotFoundError):
+                        os.unlink(entry, dir_fd=rfd)
+            except OSError as exc:
+                raise ComputeError(f"cannot prepare the VM run directory {rdir}: {exc}") from exc
+            try:
+                try:
+                    binary = vm_mod.find_virtiofsd(missing_msg="virtiofsd is required for VM shares; install the virtiofsd package") if shares else None
+                except (RuntimeError, ValueError) as exc:
+                    raise ComputeError(str(exc)) from exc
+                result = vm_mod.run_vm_session(
+                    argv, shares=shares, share_sockets=[sock for _tag, sock in endpoints], run_fd=rfd, prefix=prefix,
+                    virtiofs_binary=binary,
+                    sandbox=os.environ.get("LOCACHY_VIRTIOFSD_SANDBOX", "namespace").strip() or "namespace",
+                    helper_error=ComputeError,
+                    on_helpers=lambda helpers: (
+                        config_mod.atomic_write_bytes_at(
+                            rfd, "virtiofsd.pids", "".join(_process_record(p.pid) for p in helpers).encode("utf-8"),
+                            0o644, dir_fsync=False)
+                        if detach and helpers else None),
+                    on_start=lambda proc: (
+                        detach and _write_lock_pid(vm_lock.fd, proc.pid),
+                        config_mod.atomic_write_bytes_at(rfd, "qemu.pid", _process_record(proc.pid).encode("utf-8"),
+                                                         0o644, dir_fsync=False)),
+                    qemu_options=(lambda: dict(
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_holder.__setitem__(0, stack.enter_context(open(os.open(
+                            "qemu.log", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            0o644, dir_fd=rfd), "w+b"))) or log_holder[0],
+                        stderr=subprocess.STDOUT, pass_fds=(vm_lock.fd,))
+                    ) if detach else dict(stdin=subprocess.DEVNULL),
+                    ready=_wait_ready if detach else None, detach=detach,
+                    helper_grace=2.0, signals_after_helpers=True)
+                if not detach:
+                    return result
+                proc, helpers = result
+                detached = True
+            finally:
+                if not detached:
+                    with suppress(FileNotFoundError):
+                        os.unlink("virtiofsd.pids" if detach else "qemu.pid", dir_fd=rfd)
+        if threading.active_count() > 1:
+            for child in (*helpers, proc):
+                threading.Thread(target=child.wait, name=f"reap-vm-{name}", daemon=True).start()
         # Close only our reference; QEMU holds the same locked file description.
         os.close(vm_lock.detach())
-        return result
+        return {"name": name, "pid": proc.pid, "serial_sock": str(rdir / "serial.sock"), "cgroup": str(cg or "")}
 
 
 vm_run = partial(vm_start, foreground=True)
@@ -2876,14 +2785,11 @@ def vm_stop(name: str) -> dict:
     result: dict = {"name": name, "running": False}
     qemu_wait = 5.0
     if not _is_real_host_root() and (rdir / "qmp.sock").is_socket():
-        try:
+        with suppress(OSError, RuntimeError, ValueError):
             vm_mod.qmp_shutdown(rdir / "qmp.sock", wait_s=qemu_wait, quit_after=True, timeout=2.0)
-        except (OSError, RuntimeError, ValueError):
-            pass
     if (cg / "cgroup.procs").is_file():
         try:
-            stopped = _cgroup_tree_remove(cg, qemu_wait, comm="qemu-system-x86_64")
-            if not stopped:
+            if not (stopped := _cgroup_tree_remove(cg, qemu_wait, comm="qemu-system-x86_64")):
                 result["killed"] = (f"QEMU of VM {name} did not exit within {qemu_wait:g} s of SIGTERM: its cgroup "
                                     f"{cg} was killed (cgroup.kill), so guest writes it had not flushed are lost")
             else:
@@ -3022,14 +2928,13 @@ def _ensure_operator_subids() -> None:
                     raise ComputeError(str(exc)) from exc
                 _note(str(exc))
                 return
-            runtime = (compute_run() / "envs") / "podman"
-            if extend and runtime.is_dir() and any((runtime / key).exists() for key in ("storage", "libpod", "pause.pid")):
-                root = compute_base() / "podman"
-                if root.is_dir() and any(root.iterdir()):
-                    try:
-                        _podman("system", "migrate")
-                    except (ComputeError, OSError) as exc:
-                        _note(f"could not refresh the Podman namespace after extending subordinate IDs: {exc}")
+            runtime, root = (compute_run() / "envs") / "podman", compute_base() / "podman"
+            if (extend and runtime.is_dir() and any((runtime / key).exists() for key in ("storage", "libpod", "pause.pid"))
+                    and root.is_dir() and any(root.iterdir())):
+                try:
+                    _podman("system", "migrate")
+                except (ComputeError, OSError) as exc:
+                    _note(f"could not refresh the Podman namespace after extending subordinate IDs: {exc}")
     except _MaintenanceBusy as exc:
         if not all(initial.values()):
             raise ComputeError(f"cannot allocate subordinate IDs for uid {uid} now: {exc}") from exc
@@ -3140,19 +3045,15 @@ def vm_export_app(
         original = None
     except OSError as exc:
         raise ComputeError(f"cannot read {path}: {exc}") from exc
+    net_val = None if network is None else ("1" if network else "0")
     if original is None:
         changes = {"vm": "1", "vm_kind": "compute", "vm_name": name,
-                   "vm_display": display or "gtk", "vm_freeze": freeze or "qmp",
-                   "network": "1" if network else "0"}
+                   "vm_display": display or "gtk", "vm_freeze": freeze or "qmp", "network": net_val or "0"}
     else:
         have = config_mod.read_rc(str(path))
         if have.get("vm") != "1" or have.get("vm_kind") != "compute" or (have.get("vm_name") or app) != name:
             raise ComputeError(f"{path} exists and is not the Home app of VM {name}; choose another --app-name")
-        changes = {"vm_name": name}
-        for key, val in (("vm_display", display), ("vm_freeze", freeze),
-                         ("network", None if network is None else ("1" if network else "0"))):
-            if val is not None:
-                changes[key] = val
+        changes = {"vm_name": name, **{k: v for k, v in (("vm_display", display), ("vm_freeze", freeze), ("network", net_val)) if v is not None}}
     try:
         config_mod.update(str(path), changes, expected=original)
     except config_mod.ConflictError as exc:
@@ -3196,9 +3097,8 @@ def _change_guest_state(name: str, *, kind: str, remove=False) -> dict | None:
             if kind == "vm":
                 rdir = compute_run() / f"vm-{name}"
                 try:
-                    shutil.rmtree(rdir)
-                except FileNotFoundError:
-                    pass
+                    with suppress(FileNotFoundError):
+                        shutil.rmtree(rdir)
                 except OSError as exc:
                     print(f"locachy-compute: VM {name} is removed, its run directory {rdir} is not: {exc}", file=sys.stderr, flush=True)
             return None
@@ -3214,71 +3114,6 @@ env_reset = partial(_change_guest_state, kind="env")
 env_remove = partial(_change_guest_state, kind="env", remove=True)
 vm_reset = partial(_change_guest_state, kind="vm")
 vm_remove = partial(_change_guest_state, kind="vm", remove=True)
-
-
-def shell_vm(name: str, command: list[str] | None = None, *, console: bool = False, user: str = "", identity: str = "") -> int:
-    """Connect interactively to a running micro-VM via SSH over loopback or serial console."""
-    meta = _load_record("vm", name)
-    if not _vm_pidfd(name, check=True):
-        raise ComputeError(f"VM {name!r} is not running; start it with 'locachy-compute vm start {name}'")
-    if console:
-        if command:
-            raise ComputeError("cannot pass a command with --console; serial console is interactive")
-        validate_name(name, "vm name")
-        sock_path = compute_run() / f"vm-{name}" / "serial.sock"
-        sock, fd = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM), -1
-        try:
-            fd = os.open(sock_path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
-            if not stat.S_ISSOCK(os.fstat(fd).st_mode):
-                raise OSError(errno.ENOTSOCK, "not a socket (a symlink or another file there is refused)")
-            sock.connect(f"/proc/self/fd/{fd}")
-        except OSError as exc:
-            sock.close()
-            if exc.errno == errno.ENOENT:
-                raise ComputeError(f"VM {name!r} serial console socket not found: {sock_path}") from None
-            raise ComputeError(f"cannot connect to VM {name!r} serial console ({sock_path}): {exc.strerror or exc}") from exc
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        stdin_fd, stdout_fd, old_tty = sys.stdin.fileno(), sys.stdout.fileno(), None
-        print(f"Connected to VM '{name}' serial console (press Ctrl+] to detach).", file=sys.stderr, flush=True)
-        try:
-            if sys.stdin.isatty():
-                old_tty = termios.tcgetattr(stdin_fd)
-                tty.setraw(stdin_fd)
-            sock_fd = sock.fileno()
-            while (readable := select.select([stdin_fd, sock_fd], [], [])[0]):
-                try:
-                    if stdin_fd in readable:
-                        if not (data := os.read(stdin_fd, 4096)):
-                            break
-                        detach_idx = data.find(b"\x1d")
-                        if payload := (data[:detach_idx] if detach_idx >= 0 else data):
-                            sock.sendall(payload)
-                        if detach_idx >= 0:
-                            break
-                    if sock_fd in readable:
-                        if not (data := sock.recv(4096)):
-                            break
-                        locachy_sys.write_all(stdout_fd, data)
-                except (BrokenPipeError, ConnectionResetError):
-                    break
-        finally:
-            if old_tty is not None:
-                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
-                print("", file=sys.stderr, flush=True)
-            sock.close()
-        return 0
-    ssh_port = int(meta.get("ssh_port") or 0)
-    if meta.get("net") != "user" or ssh_port <= 0:
-        raise ComputeError(f"VM {name!r} has no SSH port forwarding (net={meta.get('net')!r}, ssh_port={ssh_port}); "
-                           "use --console or recreate the VM with --net user --ssh-port <port>")
-    if not (ssh_bin := shutil.which("ssh")):
-        raise ComputeError("ssh client is not installed")
-    ssh_user = validate_ssh_user(user or str(meta.get("ssh_user") or ""))
-    argv = [ssh_bin, "-p", str(ssh_port), *(["-l", ssh_user] if ssh_user else []),
-            *(["-i", identity] if identity else []), "127.0.0.1", *(command or [])]
-    return subprocess.run(argv, check=False).returncode
 
 
 # ---- OpenSSH ProxyJump Config Generator ----
@@ -3305,7 +3140,7 @@ def _ssh_fields(host: str, user: str, port: int | None, prefix: str) -> dict:
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             _note(_("cannot discover host SSH addresses: {error}").format(error=exc))
         host = ts_ip
-        if not host and (net_prefix := netns_prefix(required=False)):
+        if not host and (net_prefix := locachy_sys.netns_argv([], _compute_netns(), required=False)):
             try:
                 ns_ts, ns_lan = json.loads(locachy_sys.capture_command(
                     [*net_prefix, *_self_argv, "_ssh-host-addresses"], text=True, deadline=time.monotonic() + 10).stdout)
@@ -3319,17 +3154,13 @@ def _ssh_fields(host: str, user: str, port: int | None, prefix: str) -> dict:
     if host != "<node-ip>" and not re.fullmatch(r"[A-Za-z0-9._:\[\]%-]+", host):
         raise ComputeError(f"invalid --host value: {host!r}")
     if user:
-        user = validate_ssh_user(user.strip()) or "user"
+        user = validate_name(user.strip(), "SSH user", pattern=SSH_USER_RE, allow_empty=True) or "user"
     else:
         candidates = [os.environ.get("SUDO_USER", "").strip()]
         with suppress(KeyError, ComputeError):
             candidates.append(pwd.getpwuid(_app_uid()).pw_name)
         candidates.append(os.environ.get("USER", "").strip())
-        user = "user"
-        for cand in filter(None, candidates):
-            with suppress(ComputeError):
-                user = validate_ssh_user(cand)
-                break
+        user = next((c for c in candidates if c and SSH_USER_RE.fullmatch(c)), "user")
     port = _configured_tcp_port("ssh_port", 22) if port is None else int(port)
     if not 1 <= port <= 65535:
         raise ComputeError(f"invalid SSH port: {port}")
@@ -3347,7 +3178,7 @@ def ssh_config_generate(*, host: str = "", user: str = "", port: int | None = No
         with suppress(TypeError, ValueError):
             if (vm_port := int(vm_rec.get("ssh_port") or 0)) > 0:
                 entry = dict(name=vm_rec["name"], host_alias=f"{pfx}-{vm_rec['name']}", hostname="127.0.0.1", port=vm_port, proxy_jump=pfx)
-                if vm_user := validate_ssh_user(str(vm_rec.get("ssh_user") or "")):
+                if vm_user := validate_name(str(vm_rec.get("ssh_user") or ""), "SSH user", pattern=SSH_USER_RE, allow_empty=True):
                     entry["user"] = vm_user
                 vms.append(entry)
     stanza = lambda entry, dirs: "\n".join([f"Host {entry['host_alias']}", *(f"    {lbl} {entry[k]}" for lbl, k in dirs if k in entry)])
@@ -3533,18 +3364,17 @@ def serve_daemon(*, port: int = DEFAULT_PORT, explicit_binds: list[str] | None =
             pdir, entries, keys = pbase / "peers", [], [0, 0]
             for e in sorted(pdir.glob("*.json")) if pdir.is_dir() else ():
                 with suppress(OSError):
-                    st = e.stat()
-                    entries.append((e.name, st.st_mtime_ns, st.st_size))
+                    entries.append((e.name, (st := e.stat()).st_mtime_ns, st.st_size))
             for i, part in enumerate(("cert", "key")):
                 with suppress(OSError):
                     keys[i] = (pbase / f"host-{part}.pem").stat().st_mtime_ns
-            stamp = (*keys, tuple(entries))
-            if ssl_state[1] is not None and stamp == ssl_state[0]:
+            if ssl_state[1] is not None and (stamp := (*keys, tuple(entries))) == ssl_state[0]:
                 return ssl_state[1]
             host = peers_mod.load_host(pbase)
             certs = [p["client_cert_pem"].strip() for p in peers_mod.list_peers(pbase, scope="compute") if p.get("client_cert_pem")] if host else []
-            ssl_state[:] = [stamp, _mtls_context(ssl.PROTOCOL_TLS_SERVER, certfile=host["host_cert"],
-                                                 keyfile=host["host_key"], cadata="\n".join(certs) + "\n") if host and certs else None]
+            ssl_state[:] = [(*keys, tuple(entries)), _mtls_context(
+                ssl.PROTOCOL_TLS_SERVER, certfile=host["host_cert"], keyfile=host["host_key"],
+                cadata="\n".join(certs) + "\n") if host and certs else None]
             return ssl_state[1]
 
     stop_event = threading.Event()
@@ -3596,10 +3426,7 @@ def serve_daemon(*, port: int = DEFAULT_PORT, explicit_binds: list[str] | None =
                     config_mod.write_json_record(Path(ready_file), {"pid": os.getpid(), "bound": [
                         {"family": fam, "address": list(addr)} for fam, addr in servers]}, locked=False)
                 first = False
-            stop_event.wait(2.0)
-            if explicit_binds:
-                while not stop_event.is_set():
-                    stop_event.wait(2.0)
+            stop_event.wait(None if explicit_binds else 2.0)
     finally:
         stop_event.set()
         for srv in servers.values():
@@ -3623,22 +3450,14 @@ def remote_request(creds_dir: Path, host: str, port: int, method: str, path: str
     connect_host, sep, zone = host.partition("%")
     zone = zone if sep else scope_iface
     scope_id = int(zone) if zone.isdigit() else socket.if_nametoindex(zone) if sep or zone else 0
-    if scope_id:
-        raw_sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        raw_sock.settimeout(15.0)
-        try:
+    with ExitStack() as stack:
+        if scope_id:
+            raw_sock = stack.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_STREAM))
+            raw_sock.settimeout(15.0)
             raw_sock.connect((connect_host, port, 0, scope_id))
-        except BaseException:
-            raw_sock.close()
-            raise
-    else:
-        raw_sock = socket.create_connection((connect_host, port), 15.0)
-    try:
-        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=None)
-    except BaseException:
-        raw_sock.close()
-        raise
-    try:
+        else:
+            raw_sock = stack.enter_context(socket.create_connection((connect_host, port), 15.0))
+        tls_sock = stack.enter_context(ctx.wrap_socket(raw_sock, server_hostname=None))
         der = tls_sock.getpeercert(binary_form=True)
         if not der:
             raise ComputeError("server provided no TLS certificate")
@@ -3656,9 +3475,6 @@ def remote_request(creds_dir: Path, host: str, port: int, method: str, path: str
         except ValueError:
             parsed = {"raw": raw}
         return resp.status, parsed
-    finally:
-        with suppress(OSError):
-            tls_sock.close()
 
 
 # ---- CLI ----
@@ -3752,7 +3568,8 @@ def _emit_text(kind: str, data, args) -> None:
 def _repair_modes(_args=None):
     hand = os.environ.get("LOCACHY_COMPUTE_USERNS") != "root" and _is_real_host_root()
     if hand:
-        _prepare_store(instances=False)
+        _ensure_operator_subids()
+        _ensure_podman_store_mount()
     if os.geteuid() == 0:
         owner = None
         try:
@@ -3807,14 +3624,6 @@ def _repair_modes(_args=None):
         _cgroup_controllers_enable()
 
 
-def _prepare_store(*, instances=True):
-    _ensure_operator_subids()
-    _ensure_podman_store_mount()
-    if instances:
-        with _maintenance_guard():
-            _instances_dir_ready()
-
-
 def _cli_shell(args, *, run=False):
     cmd = args.command or None
     overrides = dict(gpu=args.gpu, net=args.net, mounts=args.mount, volumes=args.volume,
@@ -3840,7 +3649,59 @@ def _cli_shell(args, *, run=False):
         return shell_container(name, cmd, LaunchOverrides(**overrides))
     if any(value is not None and value != [] for value in overrides.values()):
         raise ComputeError("container options (--gpu, --net, --mount, --volume, --workdir, --env, --memory, --cpu) apply to env shells only")
-    return shell_vm(name, cmd, console=args.console, user=args.user, identity=args.identity)
+    meta = _load_record("vm", name)
+    if not _vm_pidfd(name, check=True):
+        raise ComputeError(f"VM {name!r} is not running; start it with 'locachy-compute vm start {name}'")
+    if args.console:
+        if cmd:
+            raise ComputeError("cannot pass a command with --console; serial console is interactive")
+        sock_path = compute_run() / f"vm-{name}" / "serial.sock"
+        with ExitStack() as stack:
+            sock = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            try:
+                fd = os.open(sock_path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+                        raise OSError(errno.ENOTSOCK, "not a socket (a symlink or another file there is refused)")
+                    sock.connect(f"/proc/self/fd/{fd}")
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    raise ComputeError(f"VM {name!r} serial console socket not found: {sock_path}") from None
+                raise ComputeError(f"cannot connect to VM {name!r} serial console ({sock_path}): {exc.strerror or exc}") from exc
+            stdin_fd, stdout_fd, sock_fd = sys.stdin.fileno(), sys.stdout.fileno(), sock.fileno()
+            print(f"Connected to VM '{name}' serial console (press Ctrl+] to detach).", file=sys.stderr, flush=True)
+            if sys.stdin.isatty():
+                old_tty = termios.tcgetattr(stdin_fd)
+                tty.setraw(stdin_fd)
+                stack.callback(lambda: (termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty), print("", file=sys.stderr, flush=True)))
+            while (readable := select.select([stdin_fd, sock_fd], [], [])[0]):
+                try:
+                    if stdin_fd in readable:
+                        if not (data := os.read(stdin_fd, 4096)):
+                            break
+                        detach_idx = data.find(b"\x1d")
+                        if payload := (data[:detach_idx] if detach_idx >= 0 else data):
+                            sock.sendall(payload)
+                        if detach_idx >= 0:
+                            break
+                    if sock_fd in readable:
+                        if not (data := sock.recv(4096)):
+                            break
+                        locachy_sys.write_all(stdout_fd, data)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+        return 0
+    ssh_port = int(meta.get("ssh_port") or 0)
+    if meta.get("net") != "user" or ssh_port <= 0:
+        raise ComputeError(f"VM {name!r} has no SSH port forwarding (net={meta.get('net')!r}, ssh_port={ssh_port}); "
+                           "use --console or recreate the VM with --net user --ssh-port <port>")
+    if not (ssh_bin := shutil.which("ssh")):
+        raise ComputeError("ssh client is not installed")
+    ssh_user = validate_name(args.user or str(meta.get("ssh_user") or ""), "SSH user", pattern=SSH_USER_RE, allow_empty=True)
+    return subprocess.run([ssh_bin, "-p", str(ssh_port), *(["-l", ssh_user] if ssh_user else []),
+                           *(["-i", args.identity] if args.identity else []), "127.0.0.1", *(cmd or [])], check=False).returncode
 
 
 def _cli_storage(args):
@@ -4005,10 +3866,10 @@ def main(argv: list[str] | None = None) -> int:
         cg = Path(argv[0])
         try:
             rel = str(cg.relative_to(_cgroup_root()))
-            if not (_CGROUP_LAUNCHER_RE.fullmatch(rel) or (rel.startswith("vm-") and NAME_RE.fullmatch(rel[3:]))):
-                raise ComputeError("not a compute launcher or VM group")
+            if not (_CGROUP_CLIENT_RE.fullmatch(rel) or (rel.startswith("vm-") and NAME_RE.fullmatch(rel[3:]))):
+                raise ComputeError("not a compute launcher, Podman client or VM group")
             if _cgroup_direct():
-                (cg / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="utf-8")
+                _cgroup_enter(rel, os.getpid())
             else:
                 _control_request({"op": "enter", "name": rel})
             os.execvp(argv[1], argv[1:])
@@ -4035,7 +3896,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.command[:1] == ["--"]:
                 args.command = args.command[1:]
         if args.prepare_store and _is_real_host_root():
-            _prepare_store()
+            _ensure_operator_subids()
+            _ensure_podman_store_mount()
+            with _maintenance_guard():
+                _instances_dir_ready()
         return args.func(args) or 0
     except (ComputeError, peers_mod.PeerStoreError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"locachy-compute: {exc}", file=sys.stderr)

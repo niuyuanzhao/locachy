@@ -155,9 +155,8 @@ static int flush(void)
 
 static int send_cancel(void)
 {
-    char cancel[64];
     if (session.phase == WAIT_HELLO) return 0; /* nothing can have been sent */
-    if (enqueue(cancel, (size_t)extdisplay_cancel_json(cancel, sizeof cancel)) != 0) return -1;
+    if (enqueue(EXTDISPLAY_CANCEL_JSON, sizeof EXTDISPLAY_CANCEL_JSON - 1) != 0) return -1;
     double deadline = base_monotonic() + FLUSH_MS / 1000.0;
     while (session.tx_start < session.tx_end) {
         if (flush() < 0) return -1;
@@ -509,17 +508,14 @@ int main(void)
                     session.phase = WAIT_WELCOME;
                     session.last_rx = base_monotonic();
                     break;
-                case EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE: {
+                case EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE:
                     if (m.length || m.height || m.width ||
                         session.phase != STREAMING || !(session.input_caps & EXTDISPLAY_INPUT_CAPS_LOCK)) {
                         fail_reason = "frontend-err";
                         goto ended;
                     }
-                    char text[64];
-                    int len = extdisplay_caps_lock_toggle_json(text, sizeof text);
-                    if (len < 0 || enqueue(text, (size_t)len) < 0) goto ended;
+                    if (enqueue(EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON, sizeof EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON - 1) < 0) goto ended;
                     break;
-                }
                 case EXTDISPLAY_IPC_INPUT:
                 case EXTDISPLAY_IPC_INPUT_MOTION:
                     if (!m.length) { fail_reason = "frontend-err"; goto ended; }

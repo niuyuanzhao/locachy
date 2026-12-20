@@ -752,7 +752,7 @@ static void launcher_keys(void)
          * still hit Row 2 buttons instead of Row 1 status blocks at the same x. */
         fake_bar.l.layer = NULL;
         bar_sync_height(&fake_bar);
-        assert(fake_bar.two_row == 1 && !bar_wants_two_rows(&fake_bar));
+        assert(fake_bar.two_row == 1 && bar_total_height(&fake_bar, 120) == bar_height(120));
         int first_before = fake_bar.first;
         bar_click(&fake_bar, 1020.0, 40.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
         assert(fake_bar.first == first_before + 1);
@@ -969,7 +969,8 @@ static void launcher_keys(void)
     assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
     keyboards_message();
     launcher_dirty = 0;
-    app_states_forget(); /* as when the seat's link ends */
+    napp_states = app_states_known = 0;
+    if (visible_modal == MODAL_LAUNCHER) launcher_refresh_states(0); /* as when the seat's link ends */
     assert(launcher_dirty && !app_states_known &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 4]), "frozen"));

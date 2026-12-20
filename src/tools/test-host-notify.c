@@ -216,10 +216,8 @@ int main(void)
     assert(id && notes_stats(NULL, NULL) == 1);
     puts("PASS a closed host bus connection clears live popups, keeps history non-live, and reconnects");
 
-    notes_drop(&host_notes);
+    dbus_closed(host_notes.conn, FALSE, NULL, &host_notes);
     nnotes = 0;
-    g_object_unref(host_notes.conn);
-    host_notes.conn = NULL;
     g_object_unref(client);
 
     GTestDBus *private_bus = g_test_dbus_new(G_TEST_DBUS_NONE);
@@ -237,8 +235,7 @@ int main(void)
     g_variant_unref(result);
     assert(nnotes == 0);
     puts("PASS container-private notification ownership, replacement and close remain unchanged");
-    notes_drop(&app);
-    g_object_unref(app.conn);
+    dbus_closed(app.conn, FALSE, NULL, &app);
     g_object_unref(client);
     trays = NULL;
     for (int i = 0; i < 50; i++) pump();

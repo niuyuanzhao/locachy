@@ -6,9 +6,16 @@
 # Code that needs an optional library is guarded by its CONFIG_* inside base/;
 # the archive is compiled with the CONFIG_* of the libraries installed.
 #
-# Sourced (POSIX sh) by make.sh, installer/make-live.sh and
-# tools/test-interaction-regressions.sh, with $src the source tree. It only
-# defines functions and variables:
+# Sourced (POSIX sh) by make.sh, installer/make-live.sh,
+# tools/test-interaction-regressions.sh and link/install-pkg-tools, with $src
+# the source tree. It only defines functions and variables:
+#   install_file [--keep-prev] MODE SOURCE DEST
+#                                    DEST a copy of SOURCE in one rename,
+#                                    left as it is when it has those bytes,
+#                                    mode and owner already (see below)
+#   install_tree [--keep] SOURCE DEST
+#                                    the folder DEST a copy of SOURCE, each
+#                                    file through install_file
 #   base_features FEATURE... | all   the CONFIG_* and pkg-config flags of the
 #                                    optional libraries installed: BASE_CFLAGS,
 #                                    BASE_LIBS (and IME_CFLAGS, IME_LIBS for ime)
@@ -28,6 +35,53 @@
 #   pool_run, pool_wait              compiles in the build pool (see below)
 
 [ -n "${src:-}" ] || { echo "base-library.sh: \$src is not set" >&2; exit 2; }
+
+# install_file [--keep-prev] MODE SOURCE DEST: DEST becomes a copy of SOURCE
+# with MODE, owned by whoever installs, in one rename (DEST.new beside it, then
+# mv -f), its folder made when missing. A DEST that has those bytes, that mode
+# and that owner already is left as it is, its inode and ctime too: process 1's
+# update scan takes a replaced file for a changed one (a program, a script, a
+# module a running service imported). --keep-prev keeps the DEST it replaces
+# as DEST.prev (a hard link). Every file make.sh and install-pkg-tools install
+# goes through here (install_tree for a whole folder).
+install_owner="$(id -u):$(id -g)"
+install_file() {
+    _keep=
+    [ "$1" != --keep-prev ] || { _keep=1; shift; }
+    if [ -f "$3" ] && [ ! -L "$3" ] && [ "$(stat -c '%a %u:%g' "$3")" = "${1#0} $install_owner" ] &&
+        cmp -s "$2" "$3"; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$3")"
+    install -m "$1" "$2" "$3.new"
+    if [ -n "$_keep" ] && [ -f "$3" ] && ! [ "$3" -ef "$3.prev" ]; then
+        ln -f "$3" "$3.prev"
+    fi
+    mv -f "$3.new" "$3"
+}
+# install_tree [--keep] SOURCE DEST: the folder DEST becomes a copy of SOURCE:
+# folders 755, each file through install_file with its mode in SOURCE, and
+# what SOURCE does not have removed (with --keep, left: DEST has files of
+# others too).
+install_tree() {
+    _prune=1
+    [ "$1" != --keep ] || { _prune=; shift; }
+    _to=${2%/}
+    (cd "$1" && find . -type d) | while IFS= read -r _p; do
+        [ -d "$_to/${_p#./}" ] || install -d -m 755 "$_to/${_p#./}"
+    done
+    (cd "$1" && find . -type f) | while IFS= read -r _p; do
+        install_file "$(stat -c %a "$1/$_p")" "$1/$_p" "$_to/${_p#./}"
+    done
+    [ -n "$_prune" ] || return 0
+    (cd "$_to" && find . -depth ! -name .) | while IFS= read -r _p; do
+        if [ -d "$_to/$_p" ] && [ ! -L "$_to/$_p" ]; then
+            [ -d "$1/$_p" ] || rm -rf "$_to/$_p"
+        elif [ ! -f "$1/$_p" ] || [ -L "$_to/$_p" ]; then
+            rm -f "$_to/$_p"
+        fi
+    done
+}
 
 # The build pool: compiles run beside each other, each holding a slot of the
 # GNU make jobserver (the POSIX one, a named pipe of one-byte tokens:
@@ -106,9 +160,6 @@ pool_wait() {
     _pool_seq=0 _pool_shown=0
 }
 
-# gcc's archiver with the LTO plugin: an archive of LTO objects made by plain
-# ar has no symbol index, and nothing links from it.
-command -v gcc-ar >/dev/null 2>&1 || { echo "base-library.sh: gcc-ar (gcc's LTO archiver) is not installed" >&2; exit 1; }
 BASE_SEC="-ffunction-sections -fdata-sections"
 BASE_LTO="-flto=auto"
 BASE_LINK="-Wl,--gc-sections -Wl,--as-needed"
@@ -189,10 +240,16 @@ base_program_flags() { # OUT
 }
 
 # _base_archive NAME OBJ AR ARCHIVE CC...: every base/*.c compiled (CC... -c)
-# in the build pool into OBJ, then archived with AR (gcc-ar for LTO objects).
+# in the build pool into OBJ, then archived with AR (gcc-ar for LTO objects:
+# gcc's archiver with the LTO plugin; an archive of LTO objects made by plain
+# ar has no symbol index, and nothing links from it). Checked here, where a
+# build needs it, not when this file is sourced: install-pkg-tools sources it
+# too, and builds nothing.
 _base_archive() {
     _name=$1 _obj=$2 _ar=$3 _lib=$4
     shift 4
+    command -v "$_ar" >/dev/null 2>&1 ||
+        { echo "base-library.sh: $_ar (the archiver of the base library, $_name) is not installed" >&2; return 1; }
     # Every file is compiled, so one run names every one that fails.
     for _c in "$src"/base/*.c; do
         pool_run "${_c##*/}" "$@" -c "$_c" -o "$_obj/$(basename "$_c" .c).o"

@@ -426,78 +426,53 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
             if (s->trust.kind == TRUST_CABLE && s->trust.slot == slot) s->trust = (struct extdisplay_trust){ .slot = -1 };
         }
         return releasing ? EXTDISPLAY_SETUP_EV_NONE : EXTDISPLAY_SETUP_EV_CANDIDATES;
-    case REPLY_PAIR: {
-        /* The pairing window, after pair open: its code and seconds left, wrong
-         * codes, the host that typed it, then saved, closed or failed. The code
-         * comes again when the host asking leaves (also across pair accept):
-         * the window is open for the next. A code or name that crosses pair
-         * cancel or decline is checked, not shown; the broker ignores a cancel,
-         * accept or decline once the window is closed or nobody is asking. */
+    case REPLY_PAIR: case REPLY_REMEMBER: {
+        /* Both trust flows report name/saved/failed. Code pairing also has
+         * code/wrong/closed; remembering has a slot before the arguments. */
         struct extdisplay_trust *t = &s->trust;
-        const char *what = tok[1];
+        int cable = cmd == REPLY_REMEMBER, first = 2 + cable;
+        const char *what = tok[1], *arg = tok[first];
+        int one = arity == first + 1, two = arity == first + 2;
         int closing = t->state == TRUST_STOPPING || t->state == TRUST_REFUSING;
-        if (t->kind != TRUST_CODE || t->state == TRUST_IDLE) return broken(s, fds, nfds);
-        if (!strcmp(what, "code") && arity == 4) {
-            if (!token_ok(tok[2], EXTDISPLAY_PAIR_DIGITS, sizeof t->code, "0123456789")) return broken(s, fds, nfds);
-            if (closing) return EXTDISPLAY_SETUP_EV_NONE;
-            memcpy(t->code, tok[2], sizeof t->code);
-            t->seconds = (int)number;
-            t->deadline = 0;
-            t->state = TRUST_OPEN;
-        } else if (!strcmp(what, "wrong") && arity == 3 && t->state != TRUST_ASKING) {
-            t->wrong = (int)number;
-        } else if (!strcmp(what, "name") && arity == 3) {
-            if (!token_ok(tok[2], 1, sizeof t->name, NULL) || (t->state != TRUST_OPEN && !closing))
-                return broken(s, fds, nfds);
-            if (closing) return EXTDISPLAY_SETUP_EV_NONE;
-            snprintf(t->name, sizeof t->name, "%s", tok[2]);
-            t->state = TRUST_CONFIRM;
-        } else if (!strcmp(what, "saved") && arity == 4 && t->state == TRUST_SAVING &&
-                   token_ok(tok[2], EXTDISPLAY_PAIR_ID_MIN, EXTDISPLAY_SETUP_PEER_ID, "0123456789abcdef") &&
-                   token_ok(tok[3], 1, sizeof t->name, NULL)) {
-            snprintf(t->name, sizeof t->name, "%s", tok[3]);
-            t->outcome = TRUST_SAVED;
-            t->state = TRUST_IDLE;
-        } else if (!strcmp(what, "closed") && arity == 3 && extdisplay_setup_reason_text(tok[2], 2)) {
-            snprintf(t->reason, sizeof t->reason, "%s", tok[2]);
-            t->outcome = TRUST_CLOSED;
-            t->state = TRUST_IDLE;
-        } else if (!strcmp(what, "failed") && arity == 3) {
-            snprintf(t->text, sizeof t->text, "%s", tok[2]);
-            t->outcome = TRUST_FAILED;
-            t->state = TRUST_IDLE;
-        } else return broken(s, fds, nfds);
-        return releasing ? EXTDISPLAY_SETUP_EV_NONE : EXTDISPLAY_SETUP_EV_TRUST;
-    }
-    case REPLY_REMEMBER: {
-        /* Remembering the guest at trust.slot, after remember SLOT: its name,
-         * then saved, or failed at any step (a host that keeps no credential
-         * fails with that reason). One name or failure crossing a refusal sent
-         * before the name is checked, not shown. */
-        struct extdisplay_trust *t = &s->trust;
-        const char *what = tok[1];
-        int named = !strcmp(what, "name") && arity == 4 && token_ok(tok[3], 1, sizeof t->name, NULL);
-        int failed = !strcmp(what, "failed") && arity == 4;
-        if (t->kind != TRUST_CABLE || slot != t->slot) return broken(s, fds, nfds);
-        if (t->state == TRUST_IDLE && t->unanswered && (named || failed)) {
+        if (t->kind != (cable ? TRUST_CABLE : TRUST_CODE) || (cable && slot != t->slot))
+            return broken(s, fds, nfds);
+        int named = one && !strcmp(what, "name") && token_ok(arg, 1, sizeof t->name, NULL);
+        int failed = one && !strcmp(what, "failed");
+        if (t->state == TRUST_IDLE) {
+            /* A late name or failure can cross an unanswered cable refusal. */
+            if (!cable || !t->unanswered || !(named || failed)) return broken(s, fds, nfds);
             t->unanswered = 0;
             return EXTDISPLAY_SETUP_EV_NONE;
         }
-        if (t->state == TRUST_IDLE) return broken(s, fds, nfds);
-        if (named && t->state == TRUST_ASKING) {
-            snprintf(t->name, sizeof t->name, "%s", tok[3]);
+        if (named && (cable ? t->state == TRUST_ASKING : t->state == TRUST_OPEN || closing)) {
+            if (!cable && closing) return EXTDISPLAY_SETUP_EV_NONE;
+            snprintf(t->name, sizeof t->name, "%s", arg);
             t->state = TRUST_CONFIRM;
-        } else if (!strcmp(what, "saved") && arity == 5 && t->state == TRUST_SAVING &&
-                   token_ok(tok[3], EXTDISPLAY_PAIR_ID_MIN, EXTDISPLAY_SETUP_PEER_ID, "0123456789abcdef") &&
-                   token_ok(tok[4], 1, sizeof t->name, NULL)) {
-            snprintf(t->name, sizeof t->name, "%s", tok[4]);
+        } else if (two && !strcmp(what, "saved") && t->state == TRUST_SAVING &&
+                   token_ok(arg, EXTDISPLAY_PAIR_ID_MIN, EXTDISPLAY_SETUP_PEER_ID, "0123456789abcdef") &&
+                   token_ok(tok[first + 1], 1, sizeof t->name, NULL)) {
+            snprintf(t->name, sizeof t->name, "%s", tok[first + 1]);
             t->outcome = TRUST_SAVED;
-            t->show = 1;
+            if (cable) t->show = 1;
             t->state = TRUST_IDLE;
         } else if (failed) {
-            snprintf(t->text, sizeof t->text, "%s", tok[3]);
+            snprintf(t->text, sizeof t->text, "%s", arg);
             t->outcome = TRUST_FAILED;
-            t->show = 1;
+            if (cable) t->show = 1;
+            t->state = TRUST_IDLE;
+        } else if (!cable && two && !strcmp(what, "code")) {
+            if (!token_ok(arg, EXTDISPLAY_PAIR_DIGITS, sizeof t->code, "0123456789")) return broken(s, fds, nfds);
+            /* The code comes again if the host asking leaves, even across accept. */
+            if (closing) return EXTDISPLAY_SETUP_EV_NONE;
+            memcpy(t->code, arg, sizeof t->code);
+            t->seconds = (int)number;
+            t->deadline = 0;
+            t->state = TRUST_OPEN;
+        } else if (!cable && one && !strcmp(what, "wrong") && t->state != TRUST_ASKING) {
+            t->wrong = (int)number;
+        } else if (!cable && one && !strcmp(what, "closed") && extdisplay_setup_reason_text(arg, 2)) {
+            snprintf(t->reason, sizeof t->reason, "%s", arg);
+            t->outcome = TRUST_CLOSED;
             t->state = TRUST_IDLE;
         } else return broken(s, fds, nfds);
         return releasing ? EXTDISPLAY_SETUP_EV_NONE : EXTDISPLAY_SETUP_EV_TRUST;

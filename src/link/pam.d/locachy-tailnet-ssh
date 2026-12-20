@@ -1,0 +1,13 @@
+# /etc/pam.d/locachy-tailnet-ssh (make.sh): the managed OpenSSH server's PAM
+# service (tailnet-ssh-client writes PAMServiceName locachy-tailnet-ssh into
+# its sshd_config). Authentication, account and session are OpenSSH's own
+# sshd service, as its package ships it. Then, at session open, pam_exec runs
+# the client as root: the session's privileged sshd process moves from the
+# listener's cgroup into the sessions cgroup, so a listener restart leaves the
+# session running and process 1 sees it open. Its reason, if that fails, is
+# shown to the person logging in (stdout).
+auth      include   sshd
+account   include   sshd
+password  include   sshd
+session   include   sshd
+session   required  pam_exec.so type=open_session stdout /usr/local/lib/locachy/tailnet-ssh-client --session-open

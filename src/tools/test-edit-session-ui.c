@@ -60,7 +60,7 @@ static void test_live_restore(void)
     struct tab *t = open_text("session-file.txt", "disk\nold\n");
     CHECK(t);
     static const char data[] = "\xe4\xb8\xad\xe6\x96\x87\0\xf0\x9f\x8c\x8d\nsecond\nlast\n";
-    CHECK(doc_set_text(t->doc, data, sizeof(data) - 1) == 0);
+    CHECK(doc_set_text(t->doc, data, sizeof(data) - 1, DOC_TEXT_COPY) == 0);
     t->doc->saved = -1;
     t->doc->format = (struct file_format){ENC_UTF16BE, 1, EOL_CRLF};
     t->cursor = 11;
@@ -81,7 +81,7 @@ static void test_live_restore(void)
     new_document();
     struct doc *untitled = cur_tab()->doc;
     static const char untitled_data[] = "unsaved\n\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n";
-    CHECK(doc_set_text(untitled, untitled_data, sizeof(untitled_data) - 1) == 0);
+    CHECK(doc_set_text(untitled, untitled_data, sizeof(untitled_data) - 1, DOC_TEXT_COPY) == 0);
     untitled->saved = -1;
     untitled->format = (struct file_format){ENC_GB18030, 0, EOL_CR};
     cur_tab()->cursor = 8;

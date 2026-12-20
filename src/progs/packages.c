@@ -43,6 +43,10 @@
  * validpgpkeys name it) and the command that trusts them, which Ctrl+C copies; a
  * person checks them and runs it as root, and g then continues the job: a
  * new job, queued, with what is left of it.
+ * How an update takes effect (process 1's state, update-state.h) is a line
+ * above the plan while something is pending, and after a job this program
+ * followed (a check aside) the outcome: still being checked until process 1
+ * writes the state after the job, then what it says.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -71,6 +75,7 @@
 #include "tty-backend.h"
 #include "ui-app.h"
 #include "ui-form.h"
+#include "update-state.h"
 
 #define FG          theme_rgb(THEME_FG, 0xD0D0D0)
 #define BG           theme_rgb(THEME_BG, 0x101820)
@@ -96,6 +101,7 @@
 #define UNTRUSTED_KEYS "/var/lib/locachy/builder/untrusted-keys" /* locachy-build's: the keys not trusted yet */
 #define RECIPES "/usr/local/src/locachy/pkgbuilds" /* LOCachy's own recipes */
 #define APP_RUNTIME "/run/locachy/apps" /* locachy-app's: NAME/control.lock */
+#define UPDATE_STATE UPDATE_STATE_FILE /* process 1's: how the last update takes effect */
 #endif
 #ifndef AUR_PROVIDERS_FILE
 #define AUR_PROVIDERS_FILE AUR_PROVIDERS
@@ -207,6 +213,14 @@ static int nwanted, wanted_cap;
 static struct aur_prov_list pending_prov;
 static int prov_auto_open; /* one-shot: auto-open provider picker on live job->choices transition */
 static struct ui_log job_output;
+/* How the last update takes effect: the line above the plan ("" when nothing
+ * is pending and no job ended here); after_job: a job this program followed
+ * ended, its outcome is shown even when nothing is pending; job_seen: when
+ * that job was last seen not ended (process 1's state written before then
+ * is from before it). */
+static char update_line[1024];
+static int update_after_job, update_failed;
+static struct timespec update_job_seen;
 
 static char said[512]; /* the notice to copy: the last one said, not what a copy says of itself */
 
@@ -458,6 +472,36 @@ static void keep_args(const char *kind, char *const args[])
     job_argv[n] = NULL;
 }
 
+/* A job not ended yet, seen now: process 1's update state written before
+ * now cannot be the outcome of that job. */
+static void update_job_running(void)
+{
+    update_after_job = 0;
+    clock_gettime(CLOCK_REALTIME, &update_job_seen);
+}
+
+/* Process 1's update state read again: 1 when its line changed. */
+static int update_refresh(void)
+{
+    struct update_state s;
+    char line[sizeof update_line];
+    (void)base_update_state(UPDATE_STATE, &s);
+    int fresh = s.written.tv_sec > update_job_seen.tv_sec ||
+                (s.written.tv_sec == update_job_seen.tv_sec && s.written.tv_nsec >= update_job_seen.tv_nsec);
+    base_update_line(&s, line, sizeof line);
+    if (update_after_job && s.step != UPDATE_NONE && !fresh)
+        /* TRANSLATORS: packages, after a job: process 1 has not written the update's state since. */
+        base_copy_z(line, sizeof line, _("After the update: still being checked (process 1 looks once the job has ended)."));
+    else if (update_after_job && s.step == UPDATE_IDLE)
+        base_copy_z(line, sizeof line, _("After the update: all of it is in effect; nothing waits."));
+    else if (update_after_job && s.step == UPDATE_NONE)
+        snprintf(line, sizeof line, _("After the update: no update state recorded (%s is missing)."), UPDATE_STATE);
+    update_failed = s.step == UPDATE_FAILED || s.step == UPDATE_UNREADABLE;
+    int changed = strcmp(line, update_line) != 0;
+    base_copy_z(update_line, sizeof update_line, line);
+    return changed;
+}
+
 static void reset_job_view(int id, const char *state)
 {
     jobs_log_path(id, job_log, sizeof job_log);
@@ -466,6 +510,7 @@ static void reset_job_view(int id, const char *state)
     job_result = -1;
     nwanted = pending_prov.count = prov_auto_open = 0;
     base_copy_z(job_state, sizeof job_state, state);
+    update_job_running();
 }
 
 /* A system job of kind with args (continued: what was left of one that
@@ -636,6 +681,7 @@ static int check_job(int force, int startup)
     if (ev.kind == JOBS_WATCH_ACTIVE) {
         changed |= strcmp(job_state, r->state) != 0;
         base_copy_z(job_state, sizeof job_state, r->state);
+        update_job_running();
         return changed;
     }
     if (ev.kind != JOBS_WATCH_ATTACH && ev.kind != JOBS_WATCH_END) return changed;
@@ -645,6 +691,11 @@ static int check_job(int force, int startup)
     if (live_end) {
         job_result = ok ? 0 : (fl & JOBS_STATE_CANCELLED) ? 2 : 1;
         ui_log_reset(&job_output);
+        /* Process 1 looks for what the job left stale once it has ended; a
+         * check changes nothing, and one stopped for keys or providers is
+         * continued (its pane is theirs). */
+        update_after_job = strcmp(r->kind, "pkg-plan") != 0 && !(fl & (JOBS_STATE_KEYS | JOBS_STATE_CHOICES));
+        update_refresh();
     }
     int read_keys = !ok && (live_end || (fl & JOBS_STATE_KEYS));
     int read_providers = !ok && (live_end || (fl & JOBS_STATE_CHOICES));
@@ -1021,6 +1072,10 @@ static void pkg_draw_header(struct ui_rect area, void *arg)
         r++;
         ui_fit(fit, sizeof fit, apps_line, cols > 3 ? cols - 3 : 1, 0);
         screen_text(2, r++, fit, apps_missing ? WARN : DIM, BG);
+        if (update_line[0] && r < area.row + area.rows) {
+            ui_fit(fit, sizeof fit, update_line, cols > 3 ? cols - 3 : 1, 0);
+            screen_text(2, r++, fit, update_failed ? ERROR : WARN, BG);
+        }
     }
 }
 
@@ -1060,7 +1115,7 @@ static void pkg_sync(struct ui_app *app, void *arg)
     app->bar_title = _("packages");
     app->help = (struct ui_help_spec){ _("Packages keys"), packages_keys };
     app->tab_sel = page;
-    app->header_rows = page == UPDATES ? 3 : page == HOST ? 2 : 1;
+    app->header_rows = page == UPDATES ? 3 + !!update_line[0] : page == HOST ? 2 : 1;
     app->list_count = *page_counts[page];
     app->list_sel = sel[page] = base_clamp(sel[page], 0, app->list_count > 0 ? app->list_count - 1 : 0);
     app->empty_msg = page == CONTAINERS ? _("No container yet: n makes one.") : _("(nothing)");
@@ -2475,7 +2530,7 @@ static int pkg_tick(struct ui_app *app, void *arg)
 static int pkg_wake(struct ui_app *app, enum ui_wake_reason why, const struct pollfd *fds, size_t n, void *arg)
 {
     (void)app; (void)why; (void)fds; (void)n; (void)arg;
-    return check_job(1, 0) ? UI_APP_REDRAW : UI_APP_CONT;
+    return (check_job(1, 0) | update_refresh()) ? UI_APP_REDRAW : UI_APP_CONT;
 }
 
 static int pkg_input(struct ui_app *app, const struct ui_input *in, void *arg)
@@ -2519,6 +2574,7 @@ int main(int argc, char **argv)
     keys_open();
     load_all();
     check_job(1, 1); /* after the containers: a build's label says whether it installs on the host */
+    update_refresh();
     if (!pkg_notice.text[0]) {
         if (plan_failed || status_failed) {
             say_notice(1, "%s", plan_failed && status_failed ?

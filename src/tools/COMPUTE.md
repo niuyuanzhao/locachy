@@ -22,8 +22,15 @@ for GPU experiments.
    and a Tailscale `ssh` rule does not enroll an OpenSSH user key.
 2. In Settings (**Networking → SSH Server (sshd)**), choose **Tailscale only**
    (or **LAN & Tailscale** when LAN access is wanted). The opt-in
-   `service_tailnet_ssh` runs OpenSSH inside `locachy-net` in its own cgroup
-   (`locachy-tailnet-ssh`), following the addresses of `tailscale0` (and, in
+   `service_tailnet_ssh` runs OpenSSH inside `locachy-net`: the listener in
+   the cgroup `locachy-tailnet-ssh/daemon`, and each logged-in session, moved
+   there at session open by PAM (service `locachy-tailnet-ssh`: sshd's own stack
+   plus that step), in `locachy-tailnet-ssh/sessions`. Restarting the listener
+   (after an update or a setting change) leaves open sessions running; turning
+   the SSH server off ends them. Because logins go through PAM, key logins also
+   pass PAM's account and session checks (`limits.conf`, `/etc/environment`,
+   `nologin`, `access.conf`), as on a stock Arch sshd. It follows the
+   addresses of `tailscale0` (and, in
    `lan` mode, global addresses of active non-`lo`, non-`mihomo`,
    non-`thunderbolt-net` interfaces). Per-interface nftables rules drop traffic
    arriving on any other interface (including loopback), and in `lan` mode only
@@ -556,6 +563,17 @@ Failure to obtain the required cgroup or apply a configured limit is an error.
 
 The existing service and VM groups (`service` and `vm-NAME` under
 `/sys/fs/cgroup/locachy-compute/`) remain separate from desktop `app_*` groups.
+
+Every Podman client that `locachy-compute` starts runs in the shared group
+`podman` under `/sys/fs/cgroup/locachy-compute/`. Rootless Podman keeps a pause
+process for the operator's user namespace. It stays in the cgroup of whatever
+started it, so starting the client here keeps that process out of an SSH
+session or a program's group. The group holds no environment work: instances
+stay in `env-NAME` and VMs in `vm-NAME`. It does not count as something open
+when an update waits for a restart. Root moves itself there. The operator is
+moved by the compute service, so operator commands that call Podman (`status`,
+`env list`, `env stop`, `env reset`, `env remove`, image import and removal)
+need `service_compute` running and otherwise say so.
 
 ## Pairing
 

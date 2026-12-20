@@ -102,30 +102,27 @@ int base_native_window_capable(const char *name)
 /* What a top bar's status block opens, the same on both bars: a program of
  * this catalog and the settings page it opens there, or 0 for a block that
  * opens none. Volume opens the mixer and Bluetooth (its service on) its own
- * program where they are installed, else their settings page. */
+ * program where they are installed, else their settings page; a pending
+ * update opens packages. */
 int base_native_for_block(enum panel_block id, const char **program, const char **page)
 {
     *program = "settings";
     *page = NULL;
-    switch (id) {
-    case PANEL_BLOCK_VOLUME:
-        if (base_native_window_capable("mixer")) *program = "mixer";
-        else *page = "devices";
-        return 1;
-    case PANEL_BLOCK_BLUETOOTH:
-        if (rc_has("service_bluetooth") && base_native_window_capable("bluetooth")) *program = "bluetooth";
-        else *page = "devices";
-        return 1;
-    case PANEL_BLOCK_NETWORK: *page = "network"; return 1;
-    case PANEL_BLOCK_BATTERY: *page = "power"; return 1;
-    case PANEL_BLOCK_TIME: *page = "date-time"; return 1;
-    case PANEL_BLOCK_PERIPH: *page = "peripherals"; return 1;
-    case PANEL_BLOCK_MONITOR:
-        if (base_native_window_capable("monitor")) *program = "monitor";
-        else *page = "hardware";
-        return 1;
-    default: return 0;
-    }
+    static const struct { const char *page, *app, *enable_key; } blocks[] = {
+        [PANEL_BLOCK_VOLUME] = { "devices", "mixer", NULL },
+        [PANEL_BLOCK_BLUETOOTH] = { "devices", "bluetooth", "service_bluetooth" },
+        [PANEL_BLOCK_NETWORK] = { .page = "network" },
+        [PANEL_BLOCK_BATTERY] = { .page = "power" },
+        [PANEL_BLOCK_TIME] = { .page = "date-time" },
+        [PANEL_BLOCK_PERIPH] = { .page = "peripherals" },
+        [PANEL_BLOCK_UPDATE] = { .app = "packages" },
+        [PANEL_BLOCK_MONITOR] = { "hardware", "monitor", NULL },
+    };
+    if ((unsigned)id >= sizeof blocks / sizeof *blocks) return 0;
+    const char *app = blocks[id].app, *fallback = blocks[id].page, *key = blocks[id].enable_key;
+    if (app && (!fallback || ((!key || rc_has(key)) && base_native_window_capable(app)))) *program = app;
+    else *page = fallback;
+    return app || fallback;
 }
 
 int base_native_window_name(const char *name)

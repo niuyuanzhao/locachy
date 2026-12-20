@@ -253,7 +253,6 @@ static void source_cancelled(void *data, struct wl_data_source *src)
 {
     struct offered *o = data;
     if (o->source != src) return;
-    if (o == &ds.drag) ds.drag_active = 0; /* refused, or dropped where nothing takes it */
     offered_clear(o);
 }
 
@@ -408,7 +407,6 @@ static void devices_release(void)
         ds.observed_revision[i]++;
     }
     offered_clear(&ds.drag);
-    ds.drag_active = 0;
     if (ds.device) {
         if (wl_proxy_get_version((struct wl_proxy *)ds.device) >= 2) wl_data_device_release(ds.device);
         else wl_data_device_destroy(ds.device);
@@ -812,13 +810,7 @@ int wl_data_drag_active(void) { return ds.drag_active; }
 #else
 
 /* Direct/musl stubs */
-void wl_data_global(struct wl_registry *r, uint32_t n, const char *i, uint32_t v) { (void)r;(void)n;(void)i;(void)v; }
-void wl_data_init(struct wl_display *d, struct wl_seat *s, struct wl_surface *surf) { (void)d;(void)s;(void)surf; }
-void wl_data_close(void) {}
 int wl_data_active(void) { return 0; }
-int wl_data_poll(struct pollfd *o, size_t m) { (void)o; (void)m; return 0; }
-void wl_data_dispatch(const struct pollfd *f, size_t c) { (void)f; (void)c; }
-int wl_data_timeout(void) { return -1; }
 int wl_data_clipboard_get(int p, const char *m, int *f, size_t *s) { (void)p;(void)m;*f=-1;*s=0; return CLIPBOARD_FAILED; }
 int wl_data_clipboard_set(int p, const char *m, const void *d, size_t s) { (void)p;(void)m;(void)d;(void)s; return CLIPBOARD_FAILED; }
 int wl_data_clipboard_clear(int p) { (void)p; return CLIPBOARD_FAILED; }

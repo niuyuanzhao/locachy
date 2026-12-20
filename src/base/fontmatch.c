@@ -20,22 +20,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static inline unsigned div255_round(unsigned c)
-{
-    unsigned v = c + 128u;
-    return (v + (v >> 8)) >> 8;
-}
-
-uint32_t glyph_mask_mix(uint32_t fg, uint32_t bg, unsigned a)
-{
-    if (a == 255u) return fg & 0xFFFFFFu;
-    unsigned inv = 255u - a;
-    unsigned r = div255_round(((fg >> 16) & 255u) * a + ((bg >> 16) & 255u) * inv);
-    unsigned g = div255_round(((fg >> 8) & 255u) * a + ((bg >> 8) & 255u) * inv);
-    unsigned b = div255_round((fg & 255u) * a + (bg & 255u) * inv);
-    return (r << 16) | (g << 8) | b;
-}
-
 struct glyph_clip glyph_mask_blit(uint32_t *dst, int stride, struct glyph_clip clip,
                                   const struct font_glyph *g, int64_t x, int64_t y,
                                   uint32_t fg, const uint32_t *bg, uint32_t alpha_bits)
@@ -49,7 +33,7 @@ struct glyph_clip glyph_mask_blit(uint32_t *dst, int stride, struct glyph_clip c
         const uint8_t *mask = g->alpha + (size_t)(py - y) * g->width + (size_t)(l - x);
         uint32_t *line = dst + (size_t)py * (size_t)stride + (size_t)l;
         for (int64_t i = 0; i < r - l; i++)
-            if (mask[i]) line[i] = alpha_bits | glyph_mask_mix(fg, bg ? *bg : line[i], mask[i]);
+            if (mask[i]) line[i] = alpha_bits | theme_mix(bg ? *bg : line[i], fg, mask[i]);
     }
     return (struct glyph_clip){ (int)l, (int)t, (int)r, (int)b };
 }
@@ -114,13 +98,6 @@ void font_set_free(struct font_set *set)
 
 static int initialised; /* FcInit has read the configuration */
 
-/* Reload changed configuration; existing sets still hold the old fonts. */
-static int font_config_reload(void)
-{
-    if (!initialised || FcConfigUptoDate(NULL)) return 0;
-    return FcInitReinitialize() ? 1 : -1;
-}
-
 static int sorted(struct font_set *set)
 {
     if (set->sorted) return set->fonts != NULL;
@@ -173,51 +150,37 @@ static FT_Face open_font(struct font_set *set, int i)
     return set->faces[i] = face;
 }
 
-FT_Face font_set_primary(struct font_set *set)
-{
-    if (!set || !sorted(set)) return NULL;
-    for (int i = 0; i < set->fonts->nfont; i++) {
-        FT_Face face = open_font(set, i);
-        if (face) return face;
-    }
-    return NULL;
-}
-
 FT_Face font_set_face(struct font_set *set, uint32_t cp, int px, FT_UInt *glyph)
 {
-    *glyph = 0;
+    if (glyph) *glyph = 0;
     if (!set || !sorted(set)) return NULL;
     uint32_t key = cp + 1u;
     unsigned slot = cp % SEEN;
     int found = -1;
     FT_UInt gid = 0;
-    if (set->seen[slot].key == key) {
+    if (glyph && set->seen[slot].key == key) {
         found = set->seen[slot].font;
         gid = set->seen[slot].glyph;
     } else {
-        for (int i = 0; i < set->fonts->nfont && found < 0; i++) {
-            FcCharSet *chars;
-            if (FcPatternGetCharSet(set->fonts->fonts[i], FC_CHARSET, 0, &chars) != FcResultMatch ||
-                !FcCharSetHasChar(chars, cp)) {
-                continue;
+        for (int i = 0; i < set->fonts->nfont; i++) {
+            if (glyph) {
+                FcCharSet *chars;
+                if (FcPatternGetCharSet(set->fonts->fonts[i], FC_CHARSET, 0, &chars) != FcResultMatch ||
+                    !FcCharSetHasChar(chars, cp)) continue;
             }
             FT_Face face = open_font(set, i);
-            if (face) {
-                FT_UInt g = FT_Get_Char_Index(face, cp);
-                if (g) {
-                    found = i;
-                    gid = g;
-                }
-            }
+            if (face && (!glyph || (gid = FT_Get_Char_Index(face, cp)))) { found = i; break; }
         }
-        set->seen[slot].key = key;
-        set->seen[slot].font = found;
-        set->seen[slot].glyph = gid;
+        if (glyph) {
+            set->seen[slot].key = key;
+            set->seen[slot].font = found;
+            set->seen[slot].glyph = gid;
+        }
     }
     if (found < 0) return NULL;
     FT_Face face = set->faces[found];
     if (px > 0 && face->size->metrics.y_ppem != px && FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px) != 0) return NULL;
-    *glyph = gid;
+    if (glyph) *glyph = gid;
     return face;
 }
 
@@ -334,7 +297,7 @@ struct font_set *font_mono_set(void)
 
 int font_mono_reload(void)
 {
-    if (mono_set && font_config_reload() > 0) {
+    if (mono_set && initialised && !FcConfigUptoDate(NULL) && FcInitReinitialize()) {
         struct font_set *fresh = font_set_new(mono_lib, "monospace", 0, 0);
         if (fresh) {
             font_set_free(mono_set);

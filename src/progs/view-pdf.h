@@ -87,21 +87,21 @@ view_pdf_status view_pdf_get_status(view_pdf *pdf);
  * (enum pdf_annot_type)-1, respectively. */
 int view_pdf_annotation_wire(enum pdf_annot_type type);
 enum pdf_annot_type view_pdf_annotation_mupdf(int wire_type);
-int view_pdf_annotation_supported(enum pdf_annot_type type);
 view_pdf_annotation_spec view_pdf_default_annotation(enum pdf_annot_type type, fz_rect rect);
-view_pdf_id view_pdf_create_annotation(view_pdf *pdf, int page, const view_pdf_annotation_spec *spec);
-void view_pdf_update_annotation(view_pdf *pdf, view_pdf_id id, unsigned mask, const view_pdf_annotation_spec *spec);
-/* Affine move/resize also transforms quads, ink strokes, vertices and line ends.
- * A zero-area source/target rectangle is rejected, not silently approximated. */
-void view_pdf_transform_annotation(view_pdf *pdf, view_pdf_id id, fz_rect target);
-void view_pdf_delete_annotation(view_pdf *pdf, view_pdf_id id);
+enum view_pdf_edit_kind {
+    VIEW_PDF_EDIT_CREATE, VIEW_PDF_EDIT_UPDATE, VIEW_PDF_EDIT_TRANSFORM,
+    VIEW_PDF_EDIT_DELETE, VIEW_PDF_EDIT_FORM
+};
+union view_pdf_edit_args {
+    struct { const view_pdf_annotation_spec *spec; unsigned mask; };
+    fz_rect target;
+    struct { const char *const *values; int count; };
+};
+/* Create/update/transform/delete an annotation or set a form widget's export
+ * value(s). Transform rejects zero-area source/target rects; widget edits reject
+ * option labels, invalid toggles, failed JS validation, and multi-select with JS. */
+view_pdf_id view_pdf_edit(view_pdf *pdf, enum view_pdf_edit_kind kind, view_pdf_id id, union view_pdf_edit_args args);
 void view_pdf_journal_step(view_pdf *pdf, int redo);
-/* Export values, not option labels. Text/check/radio/combo require one value;
- * multi-select list accepts zero or more. Off turns off a checkbox/radio unless
- * the radio has NoToggleToOff. Rejected event validation throws and rolls back.
- * Multi-selection with validation/keystroke JS is explicitly unsupported by
- * MuPDF's array setter and rejected here rather than bypassing those events. */
-void view_pdf_set_widget(view_pdf *pdf, view_pdf_id id, int count, const char *const *values);
 view_pdf_signatures view_pdf_list_signatures(view_pdf *pdf);
 void view_pdf_drop_signatures(fz_context *ctx, view_pdf_signatures *list);
 

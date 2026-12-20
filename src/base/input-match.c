@@ -20,6 +20,12 @@
 #define INPUT_DEV_DIR "/dev/input"
 #endif
 
+int base_input_bit(const unsigned long *bits, unsigned code)
+{
+    const unsigned width = CHAR_BIT * sizeof *bits;
+    return (bits[code / width] >> (code % width)) & 1;
+}
+
 static int event_entry_filter(const struct dirent *de)
 {
     const char *name = de->d_name;
@@ -71,13 +77,9 @@ static int parse_hex16(const char *s, size_t len, uint16_t *out)
     if (len == 0 || len > 4) return -1;
     uint32_t v = 0;
     for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        uint32_t d;
-        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
-        else return -1;
-        v = (v << 4) | d;
+        int d = base_hex_nibble(s[i]);
+        if (d < 0) return -1;
+        v = (v << 4) | (unsigned)d;
     }
     *out = (uint16_t)v;
     return 0;

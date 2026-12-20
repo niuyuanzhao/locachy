@@ -69,7 +69,7 @@ static int session_capture(struct edit_session_state *out, int discard_modified)
         } else {
             to->length = doc_len(d);
             to->modified = mod;
-            if (to->modified && d->path[0] && d->st.st_ino) file_digest_hex(d->digest, to->base);
+            if (to->modified && d->path[0] && d->st.st_ino) base_hex_encode(d->digest, DIGEST_SIZE, to->base);
             if ((to->modified || !d->path[0]) && !(to->text = buffer_dup(&d->buf, 0, to->length))) goto memory;
         }
     }
@@ -128,7 +128,7 @@ static int session_apply(const struct edit_session_state *state)
         u->reopen_encoding = from->format.encoding + 1;
         if (from->path) base_copy_z(d->path, sizeof d->path, from->path);
         if (from->text) {
-            if (doc_set_text(d, from->text, from->length) < 0) goto fail;
+            if (doc_set_text(d, from->text, from->length, DOC_TEXT_COPY) < 0) goto fail;
             if (d->path[0] && from->modified) {
                 /* The recovered edits are relative to the bytes recorded at
                  * checkpoint time, never to whatever the disk holds now. */
@@ -139,14 +139,8 @@ static int session_apply(const struct edit_session_state *state)
                 file_resolve(d->path, target, sizeof target);
                 int there = stat(target, &st) == 0;
                 file_as_user(0);
-                if (there && !file_digest(target, now_digest)) file_digest_hex(now_digest, now_hex);
-                if (from->base[0]) {
-                    for (int k = 0; k < DIGEST_SIZE; k++) {
-                        unsigned byte;
-                        sscanf(from->base + 2 * k, "%2x", &byte);
-                        d->digest[k] = (uint8_t)byte;
-                    }
-                }
+                if (there && !file_digest(target, now_digest)) base_hex_encode(now_digest, DIGEST_SIZE, now_hex);
+                if (from->base[0]) base_hex_decode(from->base, d->digest, DIGEST_SIZE);
                 if (there) d->st = st;
                 if (!there) d->disk = from->base[0] ? DISK_DELETED : DISK_NONE;
                 else if (!from->base[0]) d->disk = DISK_CREATED;
@@ -209,7 +203,7 @@ static int session_apply(const struct edit_session_state *state)
         struct doc *d = docs[i];
         update_name(d);
         watch_doc(d, 1);
-        language_opened(d);
+        language_sync_doc(d);
         if (doc_modified(d))
             /* TRANSLATORS: %1$s is the document's path or "Untitled", %2$s is the session name. */
             post(d, NOTE_INFO, 1, 0, _("Unsaved changes to %s were restored from session '%s'."),
@@ -408,7 +402,7 @@ static int ask_quit(int confirm_modified)
 {
     int mod = 0;
     if (confirm_modified) for (int i = 0; i < ndocs; i++) mod |= doc_unsaved(docs[i]);
-    if ((mod || !session_enabled) && !query_quit()) return 0;
+    if ((mod || !session_enabled) && !query_close(NULL)) return 0;
     if (!session_enabled) return 1;
     if (session_blocked) {
         const char *const buttons[] = { _("&Quit Without Replacing Recovery"), _("&Cancel") };
@@ -419,17 +413,6 @@ static int ask_quit(int confirm_modified)
     int discarded = 0;
     if (mod) for (int i = 0; i < ndocs; i++) discarded |= doc_unsaved(docs[i]);
     return session_checkpoint(1, discarded ? 3 : 1) == 0;
-}
-
-struct session_picker { const char *title; char **names; };
-
-static const char *session_pick_label(int i, char *buf, size_t size, void *arg)
-{
-    const struct session_picker *rows = arg;
-    if (!i) return rows->title;
-    const char *name = rows->names[i - 1];
-    snprintf(buf, size, "%c %s", session_enabled && !strcmp(name, session_name) ? '*' : ' ', name);
-    return buf;
 }
 
 enum session_action { SESSION_NEW, SESSION_SWITCH, SESSION_SAVE, SESSION_COPY, SESSION_DELETE };
@@ -451,22 +434,26 @@ static int session_invoke(int id, void *arg)
             return 1;
         }
     }
-    struct session_picker rows = { .title = remove ? _("Delete saved session") : _("Switch session") };
+    char **names;
     size_t count = 0;
-    int e = edit_session_list(&rows.names, &count), exists = 0;
+    int e = edit_session_list(&names, &count), exists = 0;
     if (e) { session_error(create ? name : NULL, "list", _("Could not list session '%s': %s."), e, 1); return 1; }
     if (create) {
-        for (size_t i = 0; i < count; i++) if (!strcmp(rows.names[i], name)) exists = 1;
+        for (size_t i = 0; i < count; i++) if (!strcmp(names[i], name)) exists = 1;
     } else if (!count) say_toast(_("No saved sessions"));
     else if (count >= INT_MAX / 2) session_error(NULL, "list", _("Could not list session '%s': %s."), EOVERFLOW, 1);
     else {
         /* Row zero retains the title; Down reaches the first saved session. */
-        int picked = 0;
-        struct ui_pick picker = { .count = (int)count + 1, .label = session_pick_label, .arg = &rows,
-            .single_click = 1, .modal.wait = edit_modal_wait, .bounds = { 2, 1, -2, -1 } };
-        if (edit_modal_result(ui_pick_run(&picker, &picked)) && picked) base_copy_z(name, sizeof name, rows.names[picked - 1]);
+        GPtrArray *rows = g_ptr_array_new_with_free_func(g_free);
+        g_ptr_array_add(rows, g_strdup(remove ? _("Delete saved session") : _("Switch session")));
+        for (size_t i = 0; i < count; i++)
+            g_ptr_array_add(rows, g_strdup_printf("%c %s", session_enabled && !strcmp(names[i], session_name) ? '*' : ' ', names[i]));
+        struct ui_pick picker = { .single_click = 1, .modal.wait = edit_modal_wait, .bounds = { 2, 1, -2, -1 } };
+        int picked = edit_modal_result(ui_pick_strings(&picker, NULL, (const char *const *)rows->pdata, (int)rows->len, 0));
+        if (picked > 0) base_copy_z(name, sizeof name, names[picked - 1]);
+        g_ptr_array_unref(rows);
     }
-    edit_session_list_free(rows.names, count);
+    edit_session_list_free(names, count);
     if (!*name) return 1;
     if (exists) { error_box(_("A session with that name already exists. Switch to it or choose another name.")); return 1; }
     if (!create && session_enabled && !strcmp(name, session_name)) {

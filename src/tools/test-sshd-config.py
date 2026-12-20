@@ -2,6 +2,7 @@
 """Device-free unit tests for managed OpenSSH server support in tailnet-ssh-client."""
 import importlib.machinery
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -129,7 +130,8 @@ class SshdConfigTests(unittest.TestCase):
         self.assertEqual(default_cfg.count("ListenAddress 192.168.10.2:22\n"), 1)
         for expected in (
             "Port 22",
-            "UsePAM no",
+            "UsePAM yes",
+            "PAMServiceName locachy-tailnet-ssh",
             "PasswordAuthentication no",
             "AuthenticationMethods publickey",
             "PermitRootLogin no",
@@ -161,6 +163,7 @@ class SshdConfigTests(unittest.TestCase):
         self.assertIn("ListenAddress [fd7a:115c:a1e0::17]:2222\n", pwd_cfg)
         self.assertIn("Port 2222\n", pwd_cfg)
         self.assertIn("UsePAM yes\n", pwd_cfg)
+        self.assertIn(f"PAMServiceName {mod.PAM_SERVICE}\n", pwd_cfg)
         self.assertIn("PasswordAuthentication yes\n", pwd_cfg)
         self.assertIn("PermitRootLogin no\n", pwd_cfg)
         self.assertIn("PermitEmptyPasswords no\n", pwd_cfg)
@@ -176,6 +179,93 @@ class SshdConfigTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, f"sshd -t failed for {name}: {res.stderr}")
                 mod.write_ssh_config(text, target=cfg_path)
                 self.assertEqual(cfg_path.read_text(), text)
+
+    def test_pam_service_moves_each_opened_session(self):
+        # The service file make.sh installs is the one sshd_config names: OpenSSH's own
+        # sshd stack, then the client's session move, run as root by pam_exec at
+        # session open only, its failure reason shown to the person logging in.
+        pam = SOURCE.parent / "pam.d" / mod.PAM_SERVICE
+        self.assertEqual(mod.PAM_FILE, Path("/etc/pam.d") / pam.name)
+        rules = [line.split() for line in pam.read_text(encoding="utf-8").splitlines()
+                 if line.strip() and not line.startswith("#")]
+        self.assertEqual(rules, [
+            ["auth", "include", "sshd"],
+            ["account", "include", "sshd"],
+            ["password", "include", "sshd"],
+            ["session", "include", "sshd"],
+            ["session", "required", "pam_exec.so", "type=open_session", "stdout", mod.CLIENT, "--session-open"],
+        ])
+        self.assertEqual(mod.WRITE_ARITY["--session-open"], (0,))
+
+    def _fake_cgroups(self):
+        """The service's cgroup, daemon/ and sessions/ as plain directories with the
+        files drain and session_open use, each empty (populated 0)."""
+        group = self.root / "locachy-tailnet-ssh"
+        for path in (group, group / "daemon", group / "sessions"):
+            path.mkdir()
+            for name in ("cgroup.kill", "cgroup.procs"):
+                (path / name).write_text("")
+            (path / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        return group, group / "daemon", group / "sessions"
+
+    def test_session_open_moves_only_a_listener_connection(self):
+        group, daemon, sessions = self._fake_cgroups()
+        (daemon / "cgroup.procs").write_text("4100\n4242\n")
+        with patch.object(mod, "GROUP", group), patch.object(mod, "DAEMON", daemon), \
+                patch.object(mod, "SESSIONS", sessions):
+            # pam_exec's child: its parent is the connection's privileged sshd.
+            with patch.object(mod.os, "getppid", return_value=4242):
+                mod.session_open()
+            self.assertEqual((sessions / "cgroup.procs").read_text(), "4242\n")
+            (sessions / "cgroup.procs").write_text("")
+            # A caller whose parent is not in daemon/ (a root shell, a process in a
+            # session, a pid that is a prefix of a listed one) moves nothing.
+            for parent in (4243, 424, 1):
+                with self.subTest(parent=parent), patch.object(mod.os, "getppid", return_value=parent):
+                    with self.assertRaisesRegex(RuntimeError, "not a connection of the SSH listener"):
+                        mod.session_open()
+            self.assertEqual((sessions / "cgroup.procs").read_text(), "")
+            # As pam_exec runs it: root, the command word alone.
+            with patch.object(mod.os, "getppid", return_value=4100), \
+                    patch.object(mod.os, "geteuid", return_value=0), patch.object(mod.os, "umask"):
+                self.assertEqual(mod.main(["--session-open"]), 0)
+                with self.assertRaisesRegex(RuntimeError, "run as root"):
+                    mod.main(["--session-open", "extra"])
+            self.assertEqual((sessions / "cgroup.procs").read_text(), "4100\n")
+            self.assertEqual((group / "cgroup.procs").read_text(), "")
+
+    def test_listener_stop_keeps_sessions_unless_ssh_is_turned_off(self):
+        group, daemon, sessions = self._fake_cgroups()
+        cases = (
+            # rc.conf still starts the service: process 1 restarting it (an update), a failed listener.
+            (f'service_tailnet_ssh="{mod.CLIENT}"\nssh_listen="lan"\n', False),
+            # The person turned SSH off: settings removed the key, or wrote it empty over a machine profile's.
+            ('ssh_listen="lan"\n', True),
+            ('service_tailnet_ssh=""\n', True),
+            (None, True),   # no rc.conf
+            ("dir", True),  # rc.conf unreadable: said so, then as when turned off
+        )
+        for index, (text, ended) in enumerate(cases):
+            rc = self.root / f"rc-{index}.conf"
+            if text == "dir":
+                rc.mkdir()
+            elif text is not None:
+                rc.write_text(text, encoding="utf-8")
+            for path in (group, daemon, sessions):
+                (path / "cgroup.kill").write_text("")
+            server = Mock()
+            server.poll.return_value = None
+            err = io.StringIO()
+            with self.subTest(rc=text), patch.object(mod, "GROUP", group), patch.object(mod, "DAEMON", daemon), \
+                    patch.object(mod, "SESSIONS", sessions), patch.object(mod, "RC", rc), \
+                    patch.object(mod.sys, "stderr", err):
+                self.assertEqual(mod.stop_listener(server), ended)
+                server.terminate.assert_called_once_with()
+                server.wait.assert_called_once_with(timeout=5)
+                # cgroup.kill on the parent ends sessions/ with daemon/; on daemon/ alone, it leaves them.
+                killed = [path.name for path in (group, daemon, sessions) if (path / "cgroup.kill").read_text() == "1\n"]
+                self.assertEqual(killed, [group.name] if ended else ["daemon"])
+                self.assertEqual("ending the open SSH sessions" in err.getvalue(), text == "dir")
 
     def test_addresses_filtering(self):
         links = [

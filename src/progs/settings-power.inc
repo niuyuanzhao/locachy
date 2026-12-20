@@ -301,7 +301,7 @@ static void power_model_job(int remove)
         char mpath[640];
         struct stat st;
         if (!(bat_path(mpath, sizeof mpath, "%s/model/manifest.installed.json", bat_history_dir()) == 0 && lstat(mpath, &st) == 0)) {
-            repeat_reset();
+            ui_repeat_clear(&settings_repeat);
             set_notice(_("Adaptive charging model is not installed."));
             return;
         }

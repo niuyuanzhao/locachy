@@ -404,7 +404,7 @@ static void zoomed_in(void)
 {
     int w = red_width();
     assert(v.mode == VL_FIXED && w > red_before && abs(w - (int)lround(100 * doc.item[0].zoom)) <= 2);
-    zoom_pct = zoom_percent();
+    zoom_pct = (int)lround(zoom_now() * 100);
     printf("PASS zoom in (Ctrl++): red square %d -> %d px, %d%%\n", red_before, w, zoom_pct);
     red_before = w;
 }
@@ -412,8 +412,8 @@ static void zoomed_in(void)
 static void zoomed_out(void)
 {
     int w = red_width();
-    assert(w < red_before && zoom_percent() < zoom_pct && abs(w - (int)lround(100 * doc.item[0].zoom)) <= 2);
-    printf("PASS zoom out (Ctrl+-): red square %d -> %d px, %d%%\n", red_before, w, zoom_percent());
+    assert(w < red_before && (int)lround(zoom_now() * 100) < zoom_pct && abs(w - (int)lround(100 * doc.item[0].zoom)) <= 2);
+    printf("PASS zoom out (Ctrl+-): red square %d -> %d px, %d%%\n", red_before, w, (int)lround(zoom_now() * 100));
 }
 
 static void before_scroll(void)
@@ -689,7 +689,7 @@ static void place_and_zoom(void)
 
 static void restored(void)
 {
-    assert(current_page() == 1 && v.mode == VL_FIXED && fabs(v.zoom - 1) < 1e-6 && zoom_percent() == 100);
+    assert(current_page() == 1 && v.mode == VL_FIXED && fabs(v.zoom - 1) < 1e-6 && (int)lround(zoom_now() * 100) == 100);
     printf("PASS reopened: page 2 at 100%% again, from the state file\n");
 }
 
@@ -853,7 +853,7 @@ static void thumbnail_went(void)
 {
     assert(current_page() == 1 && pos_now().page == 1);
     printf("PASS sidebar: F7 hides and shows it; the thumbnails drawn (red square %dx%d), a click goes to page 2\n",
-           (int)lround(100 * thumb_width() / 612.0), (int)lround(100 * thumb_width() / 612.0));
+           (int)lround(100 * preview_spec(J_THUMB, 0).w / 612.0), (int)lround(100 * preview_spec(J_THUMB, 0).w / 612.0));
 }
 
 /* A zoom at the pointer: the page's point under it stays under it. */
@@ -1235,7 +1235,7 @@ static void parity_bookmarks(void)
     state_save();
     free(doc.bookmark[0]); doc.bookmark[0] = NULL;
     free(doc.bookmark[1]); doc.bookmark[1] = NULL;
-    bookmarks_load();
+    state_load(doc.path, NULL, 0);
     assert(doc.bookmark[0] && !strcmp(doc.bookmark[1], "Second chapter"));
     do_action(A_CONTINUOUS); assert(settings.paged);
     go(pos_point(1, 0, -1)); draw();
@@ -3060,7 +3060,7 @@ static void test_theme_pixels(void)
         memcpy(scratch, page, sizeof page);
         finish(8, ay + 8, 3, 1);
         assert(pic[ay + 8][7] == (light ? 0xD6DFE9u : 0x2E3238u));
-        assert(!memcmp(&pic[ay + 8][8], page, sizeof page) && paper_rgb() == 0xFFFFFF);
+        assert(!memcmp(&pic[ay + 8][8], page, sizeof page) && (settings.invert && settings.render_mode == CM_PAPER ? settings.paper : PAPER) == 0xFFFFFF);
         assert(tools[T_HIGHLIGHT].rgb == 0xFFFF00 && tools[T_INK].rgb == 0x00FF00);
         assert(colors[0].rgb == 0xFF0000);
     }

@@ -31,7 +31,7 @@
 #define BAT_DEFAULT_HYSTERESIS 5
 
 /* Pre-suspend acknowledgement file written by battery-history after completing
- * its SIGUSR1 pre-sleep release and history flush (see handle_suspend_flush).
+ * its SIGUSR1 pre-sleep release and history flush (see handle_low_power).
  * Format: "<pid> <seq> <status>\n" where status is "ok" or "error". The sleep
  * hook (link/battery-sleep-hook) finds the service through BAT_SERVICE_PID_FILE,
  * which the daemon writes at start and removes at exit. */

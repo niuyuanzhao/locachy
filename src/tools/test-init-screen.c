@@ -1336,7 +1336,7 @@ static void nonblocking_release_test(void)
     assert(send(peer[home.ctl], "released", 8, 0) == 8);
     message(&home);
     assert(!arrange_pending && home.screens == 0 && strstr(drawn_text, "restart the computer now?") != NULL);
-    restart_key('n');
+    keyboard_action('n');
     assert(!restart_asked && home.screens == 1);
 
     silent_release = 0;
@@ -1422,7 +1422,7 @@ static void exclusive_seat_test(void)
     asked_at = -1;
     person_asked(RB_AUTOBOOT);
     assert(restart_asked == 1 && !game->screens);
-    restart_key('n');
+    keyboard_action('n');
     assert(restart_asked == 0 && display_front == &tasks[0] && game->screens == 3);
 
     /* Reclaim force-kills a non-labwc seat whose DRM master cannot be reclaimed. */
@@ -1436,7 +1436,7 @@ static void exclusive_seat_test(void)
     asked_at = -1;
     person_asked(RB_AUTOBOOT);
     assert(restart_asked == 1);
-    restart_key('h');
+    keyboard_action('h');
     assert(restart_asked == 0 && display_front == NULL && tasks[0].depth == 0 && home.screens == 3);
     puts("PASS non-labwc locachy-seat takes exclusive display_front, gets MASTER only, blocks Super+Esc, freezes on lock, force-kills on stuck DRM, and exits home via Ctrl+Alt+Del -> H");
 }

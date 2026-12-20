@@ -30,11 +30,9 @@ struct psf_font {
 
 /* The font in path, into *out; NULL, or why not (then *out is untouched). */
 const char *psf_load(const char *path, struct psf_font *out);
-/* The glyph index of cp: from the Unicode table, or, in a font without one,
- * the code itself; PSF_NO_GLYPH if the font does not have it. */
-uint32_t psf_glyph_find(const struct psf_unimap *m, uint32_t count, uint32_t cp);
-/* As psf_glyph_find, with the font's '?' (else glyph 0) for a missing one. */
-uint32_t psf_glyph(const struct psf_unimap *m, uint32_t count, uint32_t cp);
+/* The Unicode table's glyph index (identity when the font lacks a table).
+ * Missing: PSF_NO_GLYPH, or the font's '?' then glyph 0 with substitute. */
+uint32_t psf_glyph(const struct psf_unimap *m, uint32_t count, uint32_t cp, int substitute);
 /* Copy a left-aligned, clipped span of a scaled glyph. top is the number
  * of scaled source rows skipped; w, h and destination stride are pixels. */
 void psf_blit(uint32_t *dst, uint32_t stride, const uint8_t *bits, uint32_t row_bytes,

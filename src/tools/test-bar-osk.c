@@ -921,11 +921,11 @@ static void test_two_row_tablet_and_narrow_bar(void)
     b.l.w = 1920;
     b.l.h = h1;
     b.l.requested_h = h1;
-    assert(!bar_wants_two_rows(&b) && bar_total_height(&b, 120) == h1);
+    assert(bar_total_height(&b, 120) == h1);
 
     /* Narrow screen (< 900px, tablet off): switches to 2-row height and exclusive zone. */
     b.l.w = 720;
-    assert(bar_wants_two_rows(&b) && bar_total_height(&b, 120) == h1 * 2);
+    assert(bar_total_height(&b, 120) == h1 * 2);
     fake_set_size_calls = fake_set_excl_calls = fake_commit_calls = 0;
     bar_sync_height(&b);
     assert(b.two_row == 0 && b.l.requested_h == h1 * 2);
@@ -936,12 +936,12 @@ static void test_two_row_tablet_and_narrow_bar(void)
     b.l.w = 1920;
     bar_tablet_on = 1;
     b.two_row = 1; /* rendered as 2-row once compositor configures and repaints */
-    assert(bar_wants_two_rows(&b) && bar_total_height(&b, 120) == h1 * 2);
+    assert(bar_total_height(&b, 120) == h1 * 2);
 
     /* Leaving tablet mode on wide screen requests 1-row height without clobbering
      * rendered b.two_row before compositor reconfigure and repaint. */
     bar_tablet_on = 0;
-    assert(!bar_wants_two_rows(&b) && bar_total_height(&b, 120) == h1);
+    assert(bar_total_height(&b, 120) == h1);
     bar_sync_height(&b);
     assert(b.two_row == 1 && b.l.requested_h == h1 && fake_last_excl == (int32_t)h1);
 

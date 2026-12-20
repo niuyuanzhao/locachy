@@ -199,11 +199,6 @@ __attribute__((weak)) int screen_cc_key(int key);
 __attribute__((weak)) int screen_bar_poll_prepare(struct pollfd *fds, int max, int *timeout_ms);
 __attribute__((weak)) void screen_bar_poll_dispatch(const struct pollfd *fds, int n, int polled);
 
-static int has(const unsigned long *bits, int n)
-{
-    return (bits[n / (8 * sizeof(long))] >> (n % (8 * sizeof(long)))) & 1;
-}
-
 static int leds_shown; /* keys_leds */
 static int open_mode = O_RDONLY; /* O_RDWR once keys_leds is called */
 
@@ -543,21 +538,16 @@ static struct table *table_of(int fd)
     return &tables[t];
 }
 
-static const char *layout_name(const struct table *tb, const char *field)
+const char *keys_device_layout(int fd, const char *field)
 {
-    for (int i = 0; i < 5; i++) {
-        if (strcmp(field, layout_fields[i]) == 0) return tb->layout_names[i][0] ? tb->layout_names[i] : NULL;
-    }
+    if (fd < 0) read_table();
+    const struct table *tb = fd < 0 ? &tables[0] : table_of(fd);
+    for (int i = 0; i < 5; i++)
+        if (!strcmp(field, layout_fields[i])) return tb->layout_names[i][0] ? tb->layout_names[i] : NULL;
     return NULL;
 }
 
-const char *keys_layout_name(const char *field)
-{
-    read_table();
-    return layout_name(&tables[0], field);
-}
-
-const char *keys_device_layout(int fd, const char *field) { return layout_name(table_of(fd), field); }
+const char *keys_layout_name(const char *field) { return keys_device_layout(-1, field); }
 
 int keys_device_char(int fd, int code, int with_shift)
 {
@@ -776,10 +766,10 @@ static int keyboard_visit(const char *path, void *arg)
     unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
     if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) >= 0) {
         int gamepad = gamepad_match_bits(bits, NULL);
-        int wanted = gamepad ? gamepad_enabled() : has(bits, KEY_A) && has(bits, KEY_ENTER);
+        int wanted = gamepad ? gamepad_enabled() : base_input_bit(bits, KEY_A) && base_input_bit(bits, KEY_ENTER);
         for (int i = 0; !wanted && i < tables[0].nbindings; i++) {
             unsigned code = tables[0].bindings[i].code;
-            wanted = code >= KEY_MUTE && has(bits, code);
+            wanted = code >= KEY_MUTE && base_input_bit(bits, code);
         }
         if (wanted) {
             kbd_add_slot(fd, path);
@@ -974,8 +964,8 @@ int keys_keyboards(struct keys_keyboard *out, int max)
         unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
         struct keys_keyboard *k = &out[n];
         memset(k, 0, sizeof *k);
-        if (ioctl(keyboards[i], EVIOCGBIT(EV_KEY, sizeof bits), bits) < 0 || !has(bits, KEY_A) ||
-            !has(bits, KEY_ENTER) || keys_device_id(keyboards[i], k->id, sizeof k->id) < 0) continue;
+        if (ioctl(keyboards[i], EVIOCGBIT(EV_KEY, sizeof bits), bits) < 0 || !base_input_bit(bits, KEY_A) ||
+            !base_input_bit(bits, KEY_ENTER) || keys_device_id(keyboards[i], k->id, sizeof k->id) < 0) continue;
         if (ioctl(keyboards[i], EVIOCGNAME(sizeof k->name - 1), k->name) < 0) k->name[0] = '\0';
         n = keyboard_append(out, n, i);
     }
@@ -1152,9 +1142,9 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
                 for (int code = 1; code < 256; code++) {
                     int role = tb->modifier_role[code];
                     if (role && role != KEYS_CAPS && role != KEYS_NUM)
-                        kbd[device].modifiers[code] = (unsigned char)has(down, code);
+                        kbd[device].modifiers[code] = (unsigned char)base_input_bit(down, code);
                 }
-                if (caps_code && !has(down, caps_code)) caps_code = 0;
+                if (caps_code && !base_input_bit(down, caps_code)) caps_code = 0;
                 update_modifiers();
             }
         }

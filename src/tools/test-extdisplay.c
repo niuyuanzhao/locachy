@@ -141,10 +141,11 @@ static void protocol(void)
     CHECK(extdisplay_key_json(s, sizeof s, 0, 30, 0x61, 0, 0, 1) < 0 && extdisplay_key_json(s, sizeof s, 1, 30, 0x61, 0, 0, 3) < 0);
     CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 0.5, 1.0) > 0 && extdisplay_button_json(s, sizeof s, 275, 1, 0, 0) < 0);
     CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 1.5, 0) < 0);
-    CHECK(extdisplay_pointer_json(s, sizeof s, 0, 1) > 0 && extdisplay_pointer_json(s, sizeof s, -0.1, 0) < 0);
+    CHECK(extdisplay_pointer_input_json(s, sizeof s, NULL, 0, 1, 0, 0, 0) > 0 &&
+          extdisplay_pointer_input_json(s, sizeof s, NULL, -0.1, 0, 0, 0, 0) < 0);
     CHECK(extdisplay_scroll_json(s, sizeof s, NULL, -7.5, 0.25, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER) > 0 && strstr(s, "\"dx\":-7.5000"));
     CHECK(extdisplay_scroll_json(s, sizeof s, NULL, 0, 0, 5, 1) < 0 && extdisplay_scroll_json(s, sizeof s, NULL, 1e9, 0, 2, 1) < 0);
-    CHECK(extdisplay_cancel_json(s, sizeof s) > 0 && strcmp(s, "{\"type\":\"cancel\",\"scope\":\"all\"}") == 0);
+    CHECK(strcmp(EXTDISPLAY_CANCEL_JSON, "{\"type\":\"cancel\",\"scope\":\"all\"}") == 0);
     /* capsLock is offered in hello.input (and only then), and the offer reads back exactly. */
     uint32_t offered = 0;
     CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, "h", "m",
@@ -163,8 +164,7 @@ static void protocol(void)
     CHECK(extdisplay_hello_input_caps("{\"type\":\"hello\",\"input\":[\"key\",\"button\",\"cancel\",\"pointer\"]}",
                                       sizeof "{\"type\":\"hello\",\"input\":[\"key\",\"button\",\"cancel\",\"pointer\"]}" - 1,
                                       &offered) < 0);
-    CHECK(extdisplay_caps_lock_toggle_json(s, sizeof s) > 0 && strcmp(s, "{\"type\":\"capsLockToggle\"}") == 0);
-    CHECK(extdisplay_caps_lock_toggle_json(s, 8) < 0);
+    CHECK(strcmp(EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON, "{\"type\":\"capsLockToggle\"}") == 0);
     CHECK(extdisplay_dimensions(4096, 4096, NULL) == 0 && extdisplay_dimensions(4097, 1, NULL) < 0);
 }
 
@@ -824,8 +824,8 @@ static void worker_caps(const char *path)
           op == EXTDISPLAY_IPC_INPUT_MOTION);
     CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_INPUT_MOTION, input, 0) == 0);
     CHECK(peer_next(&w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, input) == 0);
-    CHECK(extdisplay_cancel_json(input, sizeof input) > 0 && ipc_send_op(&w, EXTDISPLAY_IPC_INPUT, input, 0) == 0);
-    CHECK(peer_next(&w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, input) == 0);
+    CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_INPUT, EXTDISPLAY_CANCEL_JSON, 0) == 0);
+    CHECK(peer_next(&w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, EXTDISPLAY_CANCEL_JSON) == 0);
     CHECK(peer_send(&w, "{\"type\":\"capsLockState\",\"caps\":true}") == 0);
     CHECK(ipc_expect_failed(&w, "parse-err") == 0);
     rig_stop(&w);
@@ -851,8 +851,8 @@ static void worker_caps(const char *path)
     CHECK(ipc_expect(&w, EXTDISPLAY_IPC_ACTIVE, &m) == 0 && m.width == EXTDISPLAY_INPUT_SCREEN_STATE);
     CHECK(peer_send(&w, "{\"type\":\"screenState\",\"on\":false}") == 0);
     CHECK(ipc_expect(&w, EXTDISPLAY_IPC_SCREEN_STATE, &m) == 0 && m.width == 0);
-    CHECK(extdisplay_cancel_json(input, sizeof input) > 0 && ipc_send_op(&w, EXTDISPLAY_IPC_INPUT, input, 0) == 0);
-    CHECK(peer_next(&w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, input) == 0);
+    CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_INPUT, EXTDISPLAY_CANCEL_JSON, 0) == 0);
+    CHECK(peer_next(&w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, EXTDISPLAY_CANCEL_JSON) == 0);
     CHECK(peer_send(&w, "{\"type\":\"screenState\",\"on\":true}") == 0);
     CHECK(ipc_expect(&w, EXTDISPLAY_IPC_SCREEN_STATE, &m) == 0 && m.width == 1);
     CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_SCREEN_STATE, NULL, 1) == 0);

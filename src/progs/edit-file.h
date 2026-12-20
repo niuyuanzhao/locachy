@@ -61,7 +61,6 @@ void file_blob_digest(const void *data, size_t len, uint8_t out[DIGEST_SIZE]);
 /* The checksum of the file's bytes as the user reads them now: 0, or an
  * errno. */
 int file_digest(const char *path, uint8_t digest[DIGEST_SIZE]);
-void file_digest_hex(const uint8_t digest[DIGEST_SIZE], char out[2 * DIGEST_SIZE + 1]);
 
 /* The path a link chain ends at, as QSaveFile follows it (up to 128 links;
  * the target need not exist). */
@@ -71,8 +70,7 @@ void file_resolve(const char *path, char *out, size_t size);
  * NUL-terminating the result. Optionally records the dominant EOL_* style. */
 size_t file_normalize_lf(char *text, size_t len, int unicode_seps, int *eol_out);
 
-/* Name of an encoding and line end, as Kate's status bar shows them. */
+/* Name of an encoding, as Kate's status bar shows it. */
 const char *file_encoding_name(const struct file_format *format);
-const char *file_eol_name(int eol);
 
 #endif

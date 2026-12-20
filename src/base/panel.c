@@ -89,6 +89,14 @@ void panel_fill(uint32_t *px, int w, int h, int stride, int x0, int y0, int bw, 
             px[(size_t)y * (size_t)stride + (size_t)x] = argb;
 }
 
+void panel_outline(uint32_t *px, int w, int h, int stride, int x, int y, int bw, int bh, int t, uint32_t color)
+{
+    panel_fill(px, w, h, stride, x, y, bw, t, color);
+    panel_fill(px, w, h, stride, x, y + bh - t, bw, t, color);
+    panel_fill(px, w, h, stride, x, y, t, bh, color);
+    panel_fill(px, w, h, stride, x + bw - t, y, t, bh, color);
+}
+
 size_t panel_text_cut(const char *s, int width, const struct panel_font *f)
 {
     const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s), *cut = p;
@@ -106,7 +114,7 @@ void panel_text_fit(char *out, size_t size, const char *s, int width, const stru
 {
     base_copy_z(out, size, s);
     if (!f || panel_text_width(s, f) <= width) return;
-    const char *more = psf_glyph_find(&f->uni, f->count, 0x2026) != PSF_NO_GLYPH ? "\xe2\x80\xa6" : "..";
+    const char *more = psf_glyph(&f->uni, f->count, 0x2026, 0) != PSF_NO_GLYPH ? "\xe2\x80\xa6" : "..";
     int room = width - (more[0] == '.' ? 2 : 1) * (int)f->w;
     snprintf(out, size, "%.*s%s", (int)panel_text_cut(s, room, f), s, room > 0 ? more : "");
 }
@@ -145,7 +153,7 @@ void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char
         if (x >= 0) {
             if (wide) /* The PSF loop below covers one cell; the second one is the bar's background. */
                 panel_fill(px, w, h, stride, x + (int)fw, y, (int)fw, (int)fh, bg);
-            const uint8_t *g = fglyphs + (uint64_t)psf_glyph(&f->uni, f->count, wide ? '?' : cp) * fbytes;
+            const uint8_t *g = fglyphs + (uint64_t)psf_glyph(&f->uni, f->count, wide ? '?' : cp, 1) * fbytes;
             if (y < h && y + (int)fh > 0) {
                 int y0 = y < 0 ? 0 : y, y1 = y + (int)fh < h ? y + (int)fh : h;
                 int span = w - x < (int)fw ? w - x : (int)fw;
@@ -338,10 +346,7 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
                 continue;
             }
             panel_fill(px, w, h, stride, bx, by, nbw, bh_box, btns[i].bg);
-            panel_fill(px, w, h, stride, bx, by, nbw, 1, s->palette.border);
-            panel_fill(px, w, h, stride, bx, by + bh_box - 1, nbw, 1, s->palette.border);
-            panel_fill(px, w, h, stride, bx, by, 1, bh_box, s->palette.border);
-            panel_fill(px, w, h, stride, bx + nbw - 1, by, 1, bh_box, s->palette.border);
+            panel_outline(px, w, h, stride, bx, by, nbw, bh_box, 1, s->palette.border);
             panel_text(px, w, h, stride, bx + pad_b, by + (bh_box - bfh) / 2, btns[i].label, btns[i].fg, btns[i].bg, btnf);
             hit(l, bx, bx + nbw, btns[i].id);
             if (btns[i].at_right) { l->mid_x1 = bx; right = bx - (gap > 3 ? gap / 2 : 2); }
@@ -374,6 +379,8 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         { f->periph, compact ? "" : f->periph_detail, RIGHT, 0, 18, (s->have_status || compact) && f->periph[0], 1, PANEL_BLOCK_PERIPH },
         { s->compact, "", RIGHT, 0, 0, compact && s->compact[0], 0, PANEL_BLOCK_NONE },
         { f->time, f->date, RIGHT, 14, 0, full, 0, PANEL_BLOCK_TIME },
+        /* An update taking effect, while not idle; the compact line carries it itself. */
+        { f->update, f->update_detail, RIGHT, 0, 18, full && f->update[0], 0, PANEL_BLOCK_UPDATE },
         { f->battery, f->power, RIGHT, 12, 0, full, 0, PANEL_BLOCK_BATTERY },
         { f->network, f->address, RIGHT, 14, 18, full, 0, PANEL_BLOCK_NETWORK },
         { f->bluetooth, f->bt_device, RIGHT, 7, 0, full && f->bluetooth[0], 0, PANEL_BLOCK_BLUETOOTH },

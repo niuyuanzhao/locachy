@@ -527,16 +527,6 @@ static struct json_object *read_private_json(const char *path)
     return obj;
 }
 
-/* A host name as the peer store keeps it (SAFE_NAME_RE): 1-64 printable
- * ASCII, sent at the end of a control line. */
-static int host_name_ok(const char *name)
-{
-    size_t n = name ? strlen(name) : 0;
-    for (size_t i = 0; i < n; i++)
-        if (name[i] < 0x20 || name[i] > 0x7e) return 0;
-    return n > 0 && n < EXTDISPLAY_BROKER_HOST_NAME;
-}
-
 /* Load persistent extdisplay peer PSKs and names from BROKER_PEERS_DIR. Peers
  * already loaded keep their index; new ones are appended (the pump's table
  * only grows while it runs). */
@@ -564,7 +554,7 @@ static void load_peers(void)
             char want[EXTDISPLAY_BROKER_PEER_ID_MAX];
             size_t id_len = peer_id ? strspn(peer_id, "0123456789abcdef") : 0;
             int ok_rec = id_len >= 16 && id_len <= 32 && !peer_id[id_len] && jobj_int_range(rec, "version", 1, 1, NULL) == 0 &&
-                         ident && psk_hex && scopes && json_object_array_length(scopes) > 0 && host_name_ok(name);
+                         ident && psk_hex && scopes && json_object_array_length(scopes) > 0 && extdisplay_pair_name_valid(name, 1);
             for (int k = 0; ok_rec && k < P.peers.peer_count; k++)
                 if (!strcmp(P.hosts[k].id, peer_id)) ok_rec = 0;
             int has_ext = 0;
@@ -1169,14 +1159,8 @@ static void lan_reconcile(int force, int refresh)
     if (N.monitor < 0) N.monitor = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
     if (N.watch < 0) {
         char parent[sizeof BROKER_RC_CONF];
-        N.watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (N.watch >= 0 && (base_path_parent(BROKER_RC_CONF, parent, sizeof parent) < 0 ||
-            inotify_add_watch(N.watch, parent, IN_CLOSE_WRITE | IN_MOVED_TO) < 0)) {
-            int saved = errno;
-            close(N.watch);
-            N.watch = -1;
-            errno = saved;
-        }
+        if (base_path_parent(BROKER_RC_CONF, parent, sizeof parent) == 0)
+            N.watch = base_inotify_open(&(struct base_watch_spec){ parent, IN_CLOSE_WRITE | IN_MOVED_TO }, 1, NULL);
     }
     if (N.monitor < 0 || N.watch < 0) {
         snprintf(why, sizeof why, "cannot watch LAN interfaces or configuration: %s", strerror(errno));
@@ -1487,7 +1471,7 @@ static int peer_save(const char *name, struct saved_peer *s, char *why, size_t s
     const char *host = jobj_str_strict(obj, "host_id"), *peer = jobj_str_strict(obj, "peer_id");
     const char *stored = jobj_str_strict(obj, "name");
     size_t n = host ? strspn(host, "0123456789abcdef") : 0;
-    int ok = obj && n >= 16 && n <= 32 && !host[n] && peer && !strcmp(peer, s->peer) && host_name_ok(stored);
+    int ok = obj && n >= 16 && n <= 32 && !host[n] && peer && !strcmp(peer, s->peer) && extdisplay_pair_name_valid(stored, 1);
     if (ok) {
         memcpy(s->host, host, n + 1);
         memcpy(s->name, stored, strlen(stored) + 1);
@@ -1623,7 +1607,7 @@ static int pairing_reply(const char *word, int i, const char *arg)
 {
     if (!strcmp(word, "remember-name")) {
         struct lobby_slot *slot = &P.slots[i];
-        if (arg && *arg && !host_name_ok(arg)) return -1;
+        if (arg && *arg && !extdisplay_pair_name_valid(arg, 1)) return -1;
         if (slot->state != HELD || slot->remember != ASKED) return 0; /* crossed its release, choice or decline */
         if (!arg || !*arg) {
             slot->remember = NOT_ASKED;
@@ -1648,7 +1632,7 @@ static int pairing_reply(const char *word, int i, const char *arg)
         pair_stop("closed limit");
         return 0;
     }
-    if (!strcmp(word, "pair-name") && host_name_ok(arg)) {
+    if (!strcmp(word, "pair-name") && extdisplay_pair_name_valid(arg, 1)) {
         if (!W.due) return 0;
         if (W.waiting) return -1; /* the pump lets one sender wait at a time */
         W.waiting = i + 1;

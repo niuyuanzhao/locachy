@@ -1306,7 +1306,9 @@ try:
         {"/dev/nvme1n1p1": {"partuuid": "65c9f417-e3a3-401e-9365-f1cd7026059d", "partlabel": "locachy-data"}}
         if d == "/dev/nvme1n1" else {}
     )
-    enriched = st._enrich_blockdevices_blkid(preudev_tree)
+    with patch.object(st.lsys, "lsblk_devices", return_value=preudev_tree), \
+         patch.dict(os.environ, {"LOCACHY_STORAGE_ENRICH_FIXTURE": "1"}):
+        enriched = st.probe_lsblk("pre-udev fixture")
     pnode = enriched[0]["children"][0]
     vol_omen = st.validate_volume_entry({
         "name": "data", "topology": "single", "fs": "btrfs", "raid": "", "role": "shared",

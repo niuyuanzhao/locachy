@@ -319,7 +319,7 @@ static void test_folding_search_and_wrap(void)
      * movement skips only its folded document body. */
     char code[512];
     snprintf(code, sizeof code, "void %s() {\n  hidden_wrapped();\n}\nvisible_after();\n", "a_very_long_function_name_that_wraps_in_a_narrow_editor_view");
-    CHECK(doc_set_text(t->doc, code, strlen(code)) == 0);
+    CHECK(doc_set_text(t->doc, code, strlen(code), DOC_TEXT_COPY) == 0);
     CHECK(syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
     folding_position(t, 0);
     CHECK(fold_action(t, FOLD_HEADER, 0, FOLD_TOGGLE, 0));

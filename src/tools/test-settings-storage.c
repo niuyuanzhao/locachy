@@ -292,11 +292,12 @@ int main(void)
     assert(setting_category(SR_COMPUTE_STORAGE) == CAT_COMPUTE);
     assert(setting_category(SR_STORAGE_DISKS) == CAT_STORAGE);
     assert(setting_opens(setting_row_at(SR_STORAGE_DISKS)));
-    item_text(SR_COMPUTE_STORAGE, line, sizeof line);
+    setting_render(SR_COMPUTE_STORAGE, line, sizeof line);
     assert(strstr(line, "Compute storage volume") && strstr(line, "< root disk >"));
-    item_text(SR_STORAGE_DISKS, line, sizeof line);
+    setting_render(SR_STORAGE_DISKS, line, sizeof line);
     assert(strstr(line, "Unmanaged disks") && strstr(line, "not installed"));
-    storage_manage_disks_row();
+    selected = SR_STORAGE_DISKS;
+    assert(setting_dispatch('\n'));
     assert(term_calls == 0 && strstr(notice, "locachy-storage is not installed"));
     puts("PASS absent locachy-storage keeps index chain intact and reports not installed");
 
@@ -406,17 +407,17 @@ int main(void)
 
     /* Compute Node exposes the interactive compute storage row showing "< data >". */
     assert(setting_category(SR_COMPUTE_STORAGE) == CAT_COMPUTE);
-    item_text(SR_COMPUTE_STORAGE, line, sizeof line);
+    setting_render(SR_COMPUTE_STORAGE, line, sizeof line);
     assert(strstr(line, "Compute storage volume") && strstr(line, "< data >"));
-    item_text(fixture_row(SR_STORAGE_VOLS, 0), line, sizeof line);
+    setting_render(fixture_row(SR_STORAGE_VOLS, 0), line, sizeof line);
     assert(strstr(line, "Volume: data") && strstr(line, "< shared >") && strstr(line, "ext4") &&
            strstr(line, "LUKS") && strstr(line, "auto") && strstr(line, "120.0 GiB / 2.0 TiB") &&
            !strstr(line, "[!"));
-    item_text(fixture_row(SR_STORAGE_VOLS, 1), line, sizeof line);
+    setting_render(fixture_row(SR_STORAGE_VOLS, 1), line, sizeof line);
     assert(strstr(line, "Volume: scratch") && strstr(line, "< compute >") && strstr(line, "btrfs raid1") &&
            strstr(line, "plain") && strstr(line, "manual") && strstr(line, "unmounted") &&
            strstr(line, "[!degraded]"));
-    item_text(SR_STORAGE_DISKS, line, sizeof line);
+    setting_render(SR_STORAGE_DISKS, line, sizeof line);
     assert(strstr(line, "1 unmanaged disk: /dev/nvme1n1 (1.8 TiB)"));
     puts("PASS status JSON parsing, dynamic row indexing, Compute Node note, and row formatting");
 
@@ -426,7 +427,7 @@ int main(void)
     fake_compute_status = "meta\tstorage_volume\tdata\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t1\n"
                           "meta\tstorage_free\t536870912000\nmeta\tstorage_total\t1073741824000\n";
     load_compute_status();
-    item_text(selected, line, sizeof line);
+    setting_render(selected, line, sizeof line);
     assert(strstr(line, "Podman store nosuid") && strstr(line, "500.0 GiB free") && strstr(line, "m: unmount"));
     row_hint_text(selected, hint, sizeof hint);
     assert(!strcmp(hint, "Left/Right: choose compute storage volume   m: mount or unmount selected volume."));
@@ -458,7 +459,7 @@ int main(void)
         "],\"available_disks\":[]}";
     jobs_double_ended = 1;
     poll_settings_jobs(&storage_job);
-    item_text(selected, line, sizeof line);
+    setting_render(selected, line, sizeof line);
     assert(!storage_job && !compute_storage_cfg[0] && !compute_snap.storage_nosuid && nstorage_vols == 3 &&
            strstr(line, "root disk") && !strstr(line, "nosuid") && strstr(notice, "Default compute storage updated."));
 
@@ -468,7 +469,7 @@ int main(void)
     jobs_double_status = 1;
     poll_settings_jobs(&storage_job);
     jobs_double_status = 0;
-    item_text(selected, line, sizeof line);
+    setting_render(selected, line, sizeof line);
     assert(!storage_job && !compute_storage_cfg[0] && strstr(line, "Podman store: status unavailable"));
     assert(setting_dispatch('\n') && settings_focus != SETTINGS_EDIT);
     puts("PASS compute storage cycles eligible volumes and root disk with single-argument jobs and reports store status");
@@ -554,7 +555,8 @@ int main(void)
     row_hint();
     assert(strstr(notice, "m: mount/unmount") && strstr(notice, "a: auto-mount") && strstr(notice, "Delete, twice: detach"));
     term_last[0] = '\0';
-    storage_manage_disks_row();
+    selected = SR_STORAGE_DISKS;
+    assert(setting_dispatch('\n'));
     assert(term_calls == 1 && strstr(term_last, "/usr/bin/sudo " LOCACHY_STORAGE " status"));
     puts("PASS unmanaged disks terminal launch and volume key hints");
 
@@ -565,7 +567,7 @@ int main(void)
     jobs_double_nmine = 1;
     adopt_jobs();
     assert(storage_job == 7301 && strcmp(storage_what, "mount") == 0);
-    item_text(fixture_row(SR_STORAGE_VOLS, 0), line, sizeof line);
+    setting_render(fixture_row(SR_STORAGE_VOLS, 0), line, sizeof line);
     assert(strstr(line, "working..."));
     storage_job = 0;
     puts("PASS adopt_jobs follows storage-* jobs");
@@ -593,11 +595,11 @@ int main(void)
     winmaint_created = 0;
     winmaint_disk_cfg[0] = '\0';
     selected = SR_WIN_DISK;
-    item_text(SR_WIN_DISK, line, sizeof line);
+    setting_render(SR_WIN_DISK, line, sizeof line);
     assert(strstr(line, "Windows target disk") && strstr(line, "< System disk (auto) >"));
     fixture_commit(+1);
     assert(!strcmp(winmaint_disk_cfg, "/dev/nvme1n1") && strstr(notice, "goes on /dev/nvme1n1"));
-    item_text(SR_WIN_DISK, line, sizeof line);
+    setting_render(SR_WIN_DISK, line, sizeof line);
     assert(strstr(line, "/dev/nvme1n1 (KIOXIA-EXCERIA G2 SSD, 1.8 TiB)"));
     fixture_commit(+1);
     assert(winmaint_disk_cfg[0] == '\0' && strstr(notice, "System disk (auto)"));
@@ -628,7 +630,7 @@ int main(void)
     assert(nwinmaint_cands == 0 && !strcmp(winmaint_resolved, "/dev/nvme1n1"));
     winmaint_created = 1;
     selected = SR_WIN_DISK;
-    item_text(SR_WIN_DISK, line, sizeof line);
+    setting_render(SR_WIN_DISK, line, sizeof line);
     assert(strstr(line, "< /dev/nvme1n1 >"));
     fixture_commit(+1);
     assert(strstr(notice, "fixed once Maintenance Windows exists"));

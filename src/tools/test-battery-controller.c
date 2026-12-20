@@ -107,7 +107,7 @@ static bool test_learning_gate_days(void)
     struct bat_ctrl c;
     /* 13 days with high ratio (4/5 = 0.8 >= 0.5): still blocked on days. */
     CHECK(setup_controller_with_history(&c, 13, 5, 3, 1, 10, BASE_DAY_UTC, 100.0));
-    CHECK(bat_hist_days_of_history(&c.history) == 13);
+    CHECK(c.history.day_count == 13);
 
     struct bat_ctrl_power plug = { true, false, 60.0, 60.0 };
     (void)bat_ctrl_on_power(&c, &plug, BASE_DAY_UTC, 100.0);
@@ -401,7 +401,7 @@ static bool test_shutdown(void)
     enum bat_ctrl_action action = bat_ctrl_on_prediction(&c, true, p7, BASE_DAY_UTC, 100.0);
     CHECK(action == BAT_CTRL_ACTION_HOLD);
 
-    action = bat_ctrl_on_shutdown(&c, BASE_DAY_UTC + 600, 700.0);
+    action = bat_ctrl_enter_low_power(&c, BAT_LOW_POWER_SHUTDOWN, BASE_DAY_UTC + 600, 700.0);
     CHECK(c.state == BAT_CTRL_STATE_SHUTDOWN);
     CHECK(action == BAT_CTRL_ACTION_RESUME);
     CHECK(!c.is_sustain_set);
@@ -453,7 +453,7 @@ static bool test_support_user_disabled_and_suspend(void)
     const struct bat_daily_summary *today = &c.history.days[c.history.day_count - 1];
     CHECK(today->day_utc_sec == BASE_DAY_UTC);
     int64_t hold_before = today->duration_sec[HIST_FIELD_HOLD];
-    bat_ctrl_on_suspend(&c, BASE_DAY_UTC + H(1), 100.0 + 3600.0);
+    bat_ctrl_enter_low_power(&c, BAT_LOW_POWER_SUSPEND, BASE_DAY_UTC + H(1), 100.0 + 3600.0);
     CHECK(c.prediction_requested);
     CHECK(c.prediction_reason == BAT_CTRL_REASON_SUSPEND);
     CHECK(today->duration_sec[HIST_FIELD_HOLD] == hold_before + H(1));
@@ -466,8 +466,7 @@ static bool test_support_user_disabled_and_suspend(void)
 
 static bool test_history_flooring_cap_retention(void)
 {
-    struct bat_charge_history h;
-    bat_hist_init(&h);
+    struct bat_charge_history h = {0};
 
     /* Plug in at 00:07, unplug at 00:50 (43 min elapsed):
      * start floored to 00:00, duration floored to 30 min (1800 s). */
@@ -481,13 +480,13 @@ static bool test_history_flooring_cap_retention(void)
     CHECK(h.event_count == 1);
     CHECK(h.events[0].start_wall_sec == BASE_DAY_UTC);
     CHECK(h.events[0].duration_sec == M(30));
-    CHECK(bat_hist_time_on_ac_sec(&h, 100.0 + (double)M(43)) == M(45));
+    CHECK(bat_hist_total(&h, HIST_FIELD_ON_AC, 100.0 + (double)M(43)) == M(45));
     /* Wait: start_wall_sec = 00:00, unplug wall = 00:50 -> wall diff = 50 min ->
      * floored to 45 min in RecordDurations, while charge event uses boot ticks
      * (43 min -> 30 min). Verify exact upstream behavior! */
 
     /* 50-session cap (49 while active). Add 60 completed sessions spaced 1h apart. */
-    bat_hist_init(&h);
+    h = (struct bat_charge_history){0};
     int64_t t = BASE_DAY_UTC;
     double b = 1000.0;
     for (int i = 0; i < 60; i++) {
@@ -512,13 +511,13 @@ static bool test_history_flooring_cap_retention(void)
     CHECK(h.events[0].start_wall_sec == BASE_DAY_UTC + H(11));
 
     /* 30-day daily retention and zero-fill across gaps. */
-    bat_hist_init(&h);
+    h = (struct bat_charge_history){0};
     bat_hist_update(&h, &off, false, BASE_DAY_UTC, 10.0);
-    CHECK(bat_hist_days_of_history(&h) == 1);
+    CHECK(h.day_count == 1);
 
     /* Jump 5 days ahead -> zero-fills days 1..5 (total 6 days). */
     bat_hist_update(&h, &off, false, BASE_DAY_UTC + D(5), 10.0 + (double)D(5));
-    CHECK(bat_hist_days_of_history(&h) == 6);
+    CHECK(h.day_count == 6);
     for (size_t i = 0; i < h.day_count; i++) {
         CHECK(h.days[i].day_utc_sec == BASE_DAY_UTC + D((int64_t)i));
         CHECK(h.days[i].duration_sec[HIST_FIELD_ON_AC] == 0);
@@ -528,7 +527,7 @@ static bool test_history_flooring_cap_retention(void)
      * Days 5..35 (inclusive) at midnight: day 5 is NOT < (day 35 - 30d = day 5),
      * so at midnight + 1s (cutoff = day 5 + 1s), day 5 is strictly < cutoff -> 30 days. */
     bat_hist_update(&h, &off, false, BASE_DAY_UTC + D(35) + 1, 10.0 + (double)D(35) + 1.0);
-    CHECK(bat_hist_days_of_history(&h) == 30);
+    CHECK(h.day_count == 30);
     CHECK(h.days[0].day_utc_sec == BASE_DAY_UTC + D(6));
     CHECK(h.days[29].day_utc_sec == BASE_DAY_UTC + D(35));
     return true;
@@ -538,13 +537,14 @@ static bool test_history_flooring_cap_retention(void)
 
 static bool test_percentile_and_clock_step(void)
 {
-    struct bat_charge_history h;
-    bat_hist_init(&h);
+    struct bat_ctrl c;
+    CHECK(bat_ctrl_init(&c, NULL) == 0);
+    struct bat_charge_history *h = &c.history;
 
     /* Empty history -> INT64_MAX for any valid percentile. */
-    CHECK(bat_hist_duration_percentile_sec(&h, 0.0) == INT64_MAX);
-    CHECK(bat_hist_duration_percentile_sec(&h, 0.3) == INT64_MAX);
-    CHECK(bat_hist_duration_percentile_sec(&h, 1.0) == INT64_MAX);
+    CHECK(bat_hist_duration_percentile_sec(h, 0.0) == INT64_MAX);
+    CHECK(bat_hist_duration_percentile_sec(h, 0.3) == INT64_MAX);
+    CHECK(bat_hist_duration_percentile_sec(h, 1.0) == INT64_MAX);
 
     /* Add 15 events of 1h..15h in scrambled order via import. */
     struct bat_history_snapshot snap;
@@ -557,13 +557,13 @@ static bool test_percentile_and_clock_step(void)
         };
     }
     struct bat_ctrl_power off = { false, false, 50.0, 50.0 };
-    CHECK(bat_hist_import(&h, &snap, &off, false, BASE_DAY_UTC, 100.0) == 0);
+    CHECK(bat_ctrl_import_history(&c, &snap, &off, BASE_DAY_UTC, 100.0) == 0);
 
     /* Matches upstream TestGetChargeDurationPercentile: i/15 -> (i+1) hours. */
     for (int i = 0; i < 15; i++) {
-        CHECK(bat_hist_duration_percentile_sec(&h, (double)i / 15.0) == H(i + 1));
+        CHECK(bat_hist_duration_percentile_sec(h, (double)i / 15.0) == H(i + 1));
     }
-    CHECK(bat_hist_duration_percentile_sec(&h, 1.0) == INT64_MAX);
+    CHECK(bat_hist_duration_percentile_sec(h, 1.0) == INT64_MAX);
 
     /* Pure clock-step rule:
      * wall_elapsed = 30 min, boot_elapsed = 20 min -> floored 30 vs 15, diff = 15 <= 15 -> no step. */
@@ -578,18 +578,18 @@ static bool test_percentile_and_clock_step(void)
 
     /* End-to-end ChargeHistory clock jump (upstream TestSystemTimeJumpNoHistory):
      * plug in at old_wall, jump wall +3 days with 0 boot advance -> unplug yields 0 duration. */
-    bat_hist_init(&h);
+    *h = (struct bat_charge_history){0};
     int64_t old_wall = BASE_DAY_UTC - D(3);
     struct bat_ctrl_power on = { true, false, 60.0, 60.0 };
-    bat_hist_update(&h, &on, false, old_wall, 500.0);
-    CHECK(h.intervals[HIST_FIELD_ON_AC].wall == old_wall);
+    bat_hist_update(h, &on, false, old_wall, 500.0);
+    CHECK(h->intervals[HIST_FIELD_ON_AC].wall == old_wall);
 
     /* Wall jumps +3 days while boot stays 500.0 -> disconnect records 0 duration at BASE_DAY_UTC. */
-    bat_hist_update(&h, &off, false, BASE_DAY_UTC, 500.0);
-    CHECK(h.event_count == 1);
-    CHECK(h.events[0].start_wall_sec == BASE_DAY_UTC);
-    CHECK(h.events[0].duration_sec == 0);
-    CHECK(bat_hist_time_on_ac_sec(&h, 500.0) == 0);
+    bat_hist_update(h, &off, false, BASE_DAY_UTC, 500.0);
+    CHECK(h->event_count == 1);
+    CHECK(h->events[0].start_wall_sec == BASE_DAY_UTC);
+    CHECK(h->events[0].duration_sec == 0);
+    CHECK(bat_hist_total(h, HIST_FIELD_ON_AC, 500.0) == 0);
     return true;
 }
 
@@ -792,7 +792,7 @@ static bool test_export_import_roundtrip_and_validation(void)
     /* Active session offset preserves the 30 min elapsed before reboot. */
     CHECK(c2.history.intervals[HIST_FIELD_ON_AC].active);
     CHECK(c2.history.intervals[HIST_FIELD_ON_AC].wall == BASE_DAY_UTC + H(1));
-    CHECK(bat_hist_time_on_ac_sec(&c2.history, 10.0) == 16 * H(6) + M(30));
+    CHECK(bat_hist_total(&c2.history, HIST_FIELD_ON_AC, 10.0) == 16 * H(6) + M(30));
 
     struct bat_history_snapshot snap2;
     bat_ctrl_export_history(&c2, &snap2);
@@ -860,7 +860,7 @@ static bool test_export_import_roundtrip_and_validation(void)
     CHECK(c3.history.event_count == 12);
     CHECK(c3.history.day_count == 16);
     CHECK(c3.history.intervals[HIST_FIELD_ON_AC].active);
-    CHECK(bat_hist_time_on_ac_sec(&c3.history, 10.0) == 16 * H(6) + M(30));
+    CHECK(bat_hist_total(&c3.history, HIST_FIELD_ON_AC, 10.0) == 16 * H(6) + M(30));
 
     /* Reject bad version, truncated buffer, and out-of-range event count. */
     buf[0] = 99;

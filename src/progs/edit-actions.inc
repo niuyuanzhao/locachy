@@ -287,7 +287,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_RELOAD: if (t && t->doc->path[0] && (!doc_modified(t->doc) || query_close(t->doc))) reload(t->doc); break;
     case EA_CLOSE: if (t) close_tab(space, spaces[space].cur); break;
     case EA_CLOSE_ALL:
-        if (query_quit()) {
+        if (query_close(NULL)) {
             for (int s = 0; s < nspaces; s++) while (spaces[s].ntabs) drop_tab(s, 0);
             while (ndocs) free_doc(docs[0]);
         }

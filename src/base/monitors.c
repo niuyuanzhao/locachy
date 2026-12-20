@@ -271,16 +271,8 @@ int monitor_runtime_transform(const char *name)
         line[strcspn(line, "\r\n")] = '\0';
         char *s = line + strspn(line, " \t");
         if (!*s || *s == '#' || strncmp(s, name, len) != 0 || s[len] != '=') continue;
-        char *value = s + len + 1, *end, *rest;
-        if (*value == '"') {
-            end = strchr(++value, '"');
-            rest = end ? end + 1 : NULL;
-        } else {
-            end = rest = value + strcspn(value, " \t#");
-        }
-        if (rest) rest += strspn(rest, " \t");
-        if (!rest || (*rest && *rest != '#')) continue;
-        *end = '\0';
+        char *value = conf_assignment_value(s + len + 1);
+        if (!value) continue;
         int t = monitor_transform_from_name(value);
         if (t >= 0) result = t;
     }

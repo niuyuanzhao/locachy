@@ -464,7 +464,7 @@ static volatile sig_atomic_t copy_terminated;
 static int copy_wake[2] = { -1, -1 };     /* SIGTERM wakes a question waiting for a key */
 static struct sigaction copy_saved_term;
 static void draw(void);
-static void output_ready(void);
+static void select_output(int output);
 static void drag_stop(void);
 
 static void modal_underlay(void *arg) { (void)arg; last_frame.valid = 0; draw(); }
@@ -476,7 +476,7 @@ static int modal_wait_key(void *arg)
     int is_copy = arg == &copy_wake[0];
     int key = key_poll_timeout(is_copy ? copy_wake[0] : -1, -1);
     if (key == K_ACT_HOME) return 0; /* process 1's: the modal waits */
-    if (key == K_SHOWN) { drag_stop(); pull.on = 0; output_ready(); }
+    if (key == K_SHOWN) { drag_stop(); pull.on = 0; select_output(-1); }
     if (key == K_SHOWN || key == K_REPAINT) last_frame.valid = 0;
     if (is_copy) {
         if (copy_terminated) return 27;
@@ -571,7 +571,7 @@ static int copy_tick(void)
         if (copy_terminated) copying.stop = COPY_TERMINATED;
         else if (key == 0) break;
         else if (key == K_SHOWN || key == K_REPAINT) {
-            if (key == K_SHOWN) { drag_stop(); pull.on = 0; output_ready(); }
+            if (key == K_SHOWN) { drag_stop(); pull.on = 0; select_output(-1); }
             last_frame.valid = 0;
             redraw = 1;
         } else {
@@ -1276,11 +1276,20 @@ static void tab_select(int which, int close)
     load_pane(P, selected_name(P), 0);
 }
 
-static int marked(const struct pane *p)
+static int marked(struct pane *p)
 {
-    int n = 0;
-    for (int i = 0; i < p->nlist; i++) n += p->list[i].marked;
-    return n;
+    if (!p->mark_valid) {
+        p->mark_count = 0;
+        p->mark_bytes = 0;
+        for (int i = 0; i < p->nlist; i++) {
+            const struct file *f = &p->list[i];
+            if (!f->marked) continue;
+            p->mark_count++;
+            if (!f->dir) p->mark_bytes += f->size;
+        }
+        p->mark_valid = 1;
+    }
+    return p->mark_count;
 }
 
 /* An unmarked dragged item is independent of the selection; otherwise use
@@ -1688,26 +1697,23 @@ static char files_output_name[32];
 
 static int rows(void) { int r = screen_rows() - 3 - (ntabs > 1 ? 3 : 2); return r > 1 ? r : 1; }
 
+/* A negative index restores the input target by connector name after hotplug,
+ * falling back to the first surviving output. */
 static void select_output(int output)
 {
+    if (!screen_is_extended()) { files_output = 0; files_output_name[0] = '\0'; return; }
     struct screen_output info;
-    if (!screen_is_extended()) { files_output = 0; files_output_name[0] = '\0'; }
-    else if (screen_output_select(output) >= 0 && screen_output_get(output, &info) == 0) {
+    if (output < 0) {
+        int count = screen_output_count();
+        if (count <= 0) return;
+        output = 0;
+        for (int i = 0; i < count; i++)
+            if (screen_output_get(i, &info) == 0 && !strcmp(info.name, files_output_name)) { output = i; break; }
+    }
+    if (screen_output_select(output) >= 0 && screen_output_get(output, &info) == 0) {
         files_output = output;
         base_copy_z(files_output_name, sizeof files_output_name, info.name);
     }
-}
-
-/* An output index may name another connector after hotplug. Keep the input
- * target by connector name, falling back to the first surviving output. */
-static void output_ready(void)
-{
-    if (!screen_is_extended()) { select_output(0); return; }
-    int count = screen_output_count(), found = 0;
-    struct screen_output info;
-    for (int i = 0; i < count; i++)
-        if (screen_output_get(i, &info) == 0 && !strcmp(info.name, files_output_name)) { found = i; break; }
-    if (count > 0) select_output(found);
 }
 
 /* Unified view-mode layout descriptor for Icons, Compact, and Details:
@@ -2057,13 +2063,7 @@ static int vfs_update(struct pane *p)
 static void format_status_line(struct pane *p, char *out, size_t size)
 {
     char left[320] = "", right[160] = "", free_str[32] = "";
-    if (!p->mark_valid) {
-        p->mark_count = 0; p->mark_bytes = 0;
-        for (int i = 0; i < p->nlist; i++)
-            if (p->list[i].marked) { p->mark_count++; if (!p->list[i].dir) p->mark_bytes += p->list[i].size; }
-        p->mark_valid = 1;
-    }
-    int nmark = p->mark_count;
+    int nmark = marked(p);
     if (nmark > 0) {
         char mb[32];
         text_human_size(p->mark_bytes, mb, sizeof mb);
@@ -2317,7 +2317,7 @@ static void draw_output(int output, int is_input, void *arg)
 
 static void draw(void)
 {
-    output_ready();
+    select_output(-1);
     /* Auxiliary reflow must not consume follow_sel or round the input
      * output's scroll position to another grid's columns. */
     const struct pane *a = &tabs[cur_tab].pane[0], *b = &tabs[cur_tab].pane[1];
@@ -3848,7 +3848,7 @@ static int files_screens_begin(int *previous)
     screen_extended(1);
     files_output_name[0] = '\0';
     select_output(*previous >= 0 ? *previous : 0);
-    output_ready();
+    select_output(-1);
     last_frame.valid = 0;
     return was;
 }
@@ -3987,7 +3987,7 @@ static int files_session(const char *dir, const char *keep, const char *type,
                     report(0, _("Writing data to %s. Don't unplug it yet."), name);
                     continue;
                 }
-                static const struct { const char *detail, *message; } errors[] = {
+                static const struct base_label errors[] = {
                     /* TRANSLATORS: Drives is the folder name ~/Drives; keep it. */
                     { "not-drive", N_("%s is not a drive (only those in Drives are ejected).") },
                     { "another", N_("Another drive is being ejected; try %s again when it is done.") },
@@ -3998,9 +3998,8 @@ static int files_session(const char *dir, const char *keep, const char *type,
                     if (detail[0]) report(1, _("%s is in use: files on it are open in %s."), name, detail);
                     else report(1, _("%s is in use: close the files open on it first."), name);
                 } else {
-                    size_t i = 0;
-                    while (i < sizeof errors / sizeof *errors && strcmp(detail, errors[i].detail) != 0) i++;
-                    if (i < sizeof errors / sizeof *errors) report(1, _(errors[i].message), name);
+                    const char *message = base_label_lookup(errors, sizeof errors / sizeof *errors, detail, NULL);
+                    if (message) report(1, _(message), name);
                     else report(1, _("%s was not ejected: %s"), name, detail);
                 }
             }
@@ -4022,7 +4021,7 @@ static int files_session(const char *dir, const char *keep, const char *type,
         if (cmd == CMD_QUIT || key_action(key, mods) == ACT_QUIT) { close_asked = 1; continue; }
         if (key == 0 && drag.mode == DRAG_BAND) { show = band_mark(1); continue; }
         if (key == K_SHOWN || key == 0) {
-            if (key == K_SHOWN) { drag_stop(); pull.on = 0; output_ready(); last_frame.valid = 0; }
+            if (key == K_SHOWN) { drag_stop(); pull.on = 0; select_output(-1); last_frame.valid = 0; }
             char program[OPEN_NAME];
             if (!pick_type && files_program_request(program, sizeof program, 0)) break;
             unsigned said = msg_gen;

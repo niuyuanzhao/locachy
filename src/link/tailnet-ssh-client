@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Native OpenSSH in locachy-net. The listener and sessions share a cgroup."""
+"""Native OpenSSH in locachy-net. The listener runs in one cgroup; PAM moves each opened session into another."""
 
 from contextlib import suppress
 import ctypes
@@ -42,6 +42,17 @@ RUN = Path(os.environ.get("LOCACHY_SSH_RUN") or "/run/locachy/tailnet-ssh")
 CONFIG = RUN / "sshd_config"
 PIDFILE = RUN / "supervisor.pid"
 GROUP = Path("/sys/fs/cgroup/locachy-tailnet-ssh")
+# The listener with the connections still authenticating, and the sessions
+# moved out of it at PAM session open (--session-open); GROUP itself holds no
+# process (cgroup v2's no-internal-process rule). Process 1 watches
+# SESSIONS/cgroup.events. Never taken from the environment: pam_exec's
+# command runs as root in an environment the user can influence.
+DAEMON = GROUP / "daemon"
+SESSIONS = GROUP / "sessions"
+# OpenSSH's PAM service (PAMServiceName, OpenSSH 9.8+): link/pam.d/locachy-tailnet-ssh, installed by make.sh.
+PAM_SERVICE = "locachy-tailnet-ssh"
+PAM_FILE = Path("/etc/pam.d") / PAM_SERVICE
+SERVICE_KEY = "service_tailnet_ssh"  # settings' SSH switch; process 1 starts this supervisor from it
 TABLE = "locachy-tailnet-ssh"
 FILTER_TABLE = "locachy-filter"
 DEVICE = "tailscale0"
@@ -772,12 +783,15 @@ def ssh_config(bound, port=PORT, password_auth=False):
     _check_port(port)
     listen_lines = [f"ListenAddress {addr if addr.version == 4 else f'[{addr}]'}:{port}\n"
                     for addr in dict.fromkeys(addr for _ifname, addr in bound)]
-    auth_block = ("UsePAM yes\nPasswordAuthentication yes\n" if password_auth
-                  else "UsePAM no\nPasswordAuthentication no\nAuthenticationMethods publickey\n")
+    # PAM in both modes: its session stack moves each session out of the listener's cgroup.
+    auth_block = ("PasswordAuthentication yes\n" if password_auth
+                  else "PasswordAuthentication no\nAuthenticationMethods publickey\n")
     return "".join(listen_lines) + f"""Port {port}
 HostKey {HOST_KEY}
 PidFile none
 PermitRootLogin no
+UsePAM yes
+PAMServiceName {PAM_SERVICE}
 {auth_block}KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 PubkeyAuthentication yes
@@ -801,15 +815,43 @@ Subsystem sftp internal-sftp
 """
 
 
-def drain(server):
-    # Kill the cgroup, including sessions that called setsid().
+def drain(server, group):
+    # Kill the cgroup and all below it, including processes that called setsid().
     if server is not None and server.poll() is None:
         server.terminate()
-    (GROUP / "cgroup.kill").write_text("1\n")
+    lsys.write_sysfs_attr(group / "cgroup.kill", "1\n")
     if server is not None:
         server.wait(timeout=5)
-    if not lsys.cgroup_wait_empty(GROUP, deadline=time.monotonic() + 5, missing="error"):
-        raise RuntimeError("SSH cgroup did not drain; keeping its firewall in place")
+    if not lsys.cgroup_wait_empty(group, deadline=time.monotonic() + 5, missing="error"):
+        raise RuntimeError(f"SSH cgroup {group} did not drain; keeping its firewall in place")
+
+
+def stop_listener(server):
+    """End the listener and the connections still authenticating (DAEMON).
+    The open sessions end too only when rc.conf no longer starts this service:
+    the person turned SSH off. Any other stop (an update's restart, process 1
+    stopping the service, a failed listener) leaves them running, as sessions
+    outlive a restarted sshd. Returns whether the sessions were ended."""
+    try:
+        off = not lsys.read_rc_layered(SERVICE_KEY, rc=RC, mdir=cfg.MACHINES_DIR)
+    except OSError as exc:
+        print(f"tailnet-ssh-client: cannot read {RC} ({exc}); ending the open SSH sessions "
+              "as when SSH is turned off", file=sys.stderr, flush=True)
+        off = True
+    drain(server, GROUP if off else DAEMON)
+    return off
+
+
+def session_open():
+    """pam_exec's command at session open in the PAM service PAM_SERVICE: move
+    the caller, a connection's privileged sshd process, now authenticated, from
+    DAEMON to SESSIONS. Everything the session starts follows it, so restarting
+    the listener leaves the session running and process 1 sees it open."""
+    pid = str(os.getppid())
+    if pid not in (DAEMON / "cgroup.procs").read_text(encoding="ascii").split():
+        raise RuntimeError(f"process {pid} is not a connection of the SSH listener ({DAEMON}); "
+                           f"--session-open runs only from the PAM service {PAM_SERVICE}")
+    lsys.write_sysfs_attr(SESSIONS / "cgroup.procs", f"{pid}\n")
 
 
 def identity(path, *, with_meta=False):
@@ -863,12 +905,20 @@ def serve(*, enter_namespace=False):
         raise RuntimeError("another SSH supervisor already holds the service lock") from None
     with lock:
         GROUP.mkdir(exist_ok=True)
-        drain(None)  # An interrupted supervisor may have left old sessions behind.
+        for group in (DAEMON, SESSIONS):
+            group.mkdir(exist_ok=True)
+        # An interrupted supervisor may have left its listener behind; open
+        # sessions stay. One before the daemon/sessions split kept everything
+        # in GROUP itself: end that, as that supervisor would have.
+        drain(None, GROUP if lsys.read_text_or(GROUP / "cgroup.procs") else DAEMON)
         firewall()
         server = pidfd = None
         cfg.atomic_write_bytes(PIDFILE, f"{os.getpid()}\n".encode(), mode=0o600, dir_fsync=False)
         try:
             ensure_host_key()
+            if not PAM_FILE.is_file():
+                raise RuntimeError(f"{PAM_FILE} is missing (make.sh installs it): "
+                                   "without its PAM service OpenSSH opens no session")
             # Keep the host cgroup mount; bind its namespace resolver privately.
             checked(("mount", "--bind", RESOLVER, "/etc/resolv.conf"))
             active = last_rc_sig = last_host_key_id = None
@@ -903,15 +953,15 @@ def serve(*, enter_namespace=False):
                                     desired = active
                             if desired != active:
                                 if server is not None:
-                                    drain(server)
+                                    drain(server, DAEMON)  # open sessions stay
                                     os.close(pidfd)
                                     pidfd = server = None
                                 firewall(current_bound, port)
                                 active = desired
                                 if start_listener:
-                                    # Attach before exec; every session inherits the cgroup.
+                                    # Attach before exec; each connection inherits DAEMON until PAM moves its session.
                                     server = subprocess.Popen((SSHD, "-D", "-e", "-f", str(CONFIG)), preexec_fn=lambda:
-                                                              (GROUP / "cgroup.procs").write_text(f"{os.getpid()}\n"))
+                                                              lsys.write_sysfs_attr(DAEMON / "cgroup.procs", f"{os.getpid()}\n"))
                                     pidfd = os.pidfd_open(server.pid)
                                 else:
                                     CONFIG.unlink(missing_ok=True)
@@ -956,11 +1006,13 @@ def serve(*, enter_namespace=False):
         finally:
             if pidfd is not None:
                 os.close(pidfd)
-            drain(server)
+            ended = stop_listener(server)
             firewall()
             CONFIG.unlink(missing_ok=True)
             PIDFILE.unlink(missing_ok=True)
-            GROUP.rmdir()
+            if ended:
+                for group in (DAEMON, SESSIONS, GROUP):
+                    group.rmdir()
 
 
 stopping = False
@@ -978,7 +1030,7 @@ def stop(signum, _frame):
 # Preserve verbatim operands, including leading dashes.
 READ_ARITY = {"--authorized-keys": 2, "--keys-list": 1, "--keys-pending": 1, "--host-key-fingerprint": 0}
 WRITE_ARITY = {"--keys-add": (1, 2), "--keys-remove": (2,), "--host-key-regen": (0,),
-               "--reload": (0,), "--serve": (0,), None: (0,)}
+               "--reload": (0,), "--serve": (0,), "--session-open": (0,), None: (0,)}
 
 
 def main(argv):
@@ -1038,6 +1090,8 @@ def main(argv):
         print(host_key_regen())
     elif command == "--reload":
         signal_reload()
+    elif command == "--session-open":
+        session_open()
     else:
         serve(enter_namespace=command is None)
     return 0

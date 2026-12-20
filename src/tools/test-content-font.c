@@ -13,27 +13,27 @@
 
 static void test_widths(void)
 {
-    assert(content_font_char_cells('A') == 1);
-    assert(content_font_char_cells(0x0301) == 0);
-    assert(content_font_char_cells(0x093E) == 0);
-    assert(content_font_char_cells(0x1AB0) == 0);
-    assert(content_font_char_cells(0x200D) == 0);
-    assert(content_font_char_cells(0xE0100) == 0);
-    assert(content_font_char_cells(0x1161) == 0);
-    assert(content_font_char_cells(0x1F3FD) == 0);
-    assert(content_font_char_cells(0x4E2D) == 2);
-    assert(content_font_char_cells(0xFF0C) == 2);
-    assert(content_font_char_cells(0x1F642) == 2);
-    assert(content_font_char_cells(0xFF66) == 1);
-    assert(content_font_text_cells(NULL) == 0);
-    assert(content_font_text_cells("") == 0);
-    assert(content_font_text_cells("A\xE4\xB8\xAD" "e\xCC\x81\xF0\x9F\x99\x82") == 6);
-    assert(content_font_text_cells("\xCC\x81" "a") == 1);
-    assert(content_font_text_cells("\xF0") == 1);
-    assert(content_font_text_cells("\xE4\xB8") == 2);
-    assert(content_font_text_cells("\xC0\x80") == 2);
-    assert(content_font_text_cells("\xED\xA0\x80") == 3);
-    assert(content_font_text_cells("\xF4\x90\x80\x80") == 4);
+    assert(base_unicode_char_cells('A') == 1);
+    assert(base_unicode_char_cells(0x0301) == 0);
+    assert(base_unicode_char_cells(0x093E) == 0);
+    assert(base_unicode_char_cells(0x1AB0) == 0);
+    assert(base_unicode_char_cells(0x200D) == 0);
+    assert(base_unicode_char_cells(0xE0100) == 0);
+    assert(base_unicode_char_cells(0x1161) == 0);
+    assert(base_unicode_char_cells(0x1F3FD) == 0);
+    assert(base_unicode_char_cells(0x4E2D) == 2);
+    assert(base_unicode_char_cells(0xFF0C) == 2);
+    assert(base_unicode_char_cells(0x1F642) == 2);
+    assert(base_unicode_char_cells(0xFF66) == 1);
+    assert(base_utf8_cells(NULL, BASE_UTF8_STRICT) == 0);
+    assert(base_utf8_cells("", BASE_UTF8_STRICT) == 0);
+    assert(base_utf8_cells("A\xE4\xB8\xAD" "e\xCC\x81\xF0\x9F\x99\x82", BASE_UTF8_STRICT) == 6);
+    assert(base_utf8_cells("\xCC\x81" "a", BASE_UTF8_STRICT) == 1);
+    assert(base_utf8_cells("\xF0", BASE_UTF8_STRICT) == 1);
+    assert(base_utf8_cells("\xE4\xB8", BASE_UTF8_STRICT) == 2);
+    assert(base_utf8_cells("\xC0\x80", BASE_UTF8_STRICT) == 2);
+    assert(base_utf8_cells("\xED\xA0\x80", BASE_UTF8_STRICT) == 3);
+    assert(base_utf8_cells("\xF4\x90\x80\x80", BASE_UTF8_STRICT) == 4);
     puts("PASS locale-independent Unicode widths, combining marks and malformed UTF-8");
 }
 
@@ -249,8 +249,8 @@ static void test_styles_and_raster(struct content_font *font)
         hashes[style] = image_hash();
         for (unsigned other = 0; other < style; other++) assert(hashes[style] != hashes[other]);
     }
-    assert(glyph_mask_mix(0xFF0000, 0x0000FF, 128) == 0x80007F);
-    assert(glyph_mask_mix(FG, BG, 0) == BG && glyph_mask_mix(FG, BG, 255) == FG);
+    assert(theme_mix(0x0000FF, 0xFF0000, 128) == 0x80007F);
+    assert(theme_mix(BG, FG, 0) == BG && theme_mix(BG, FG, 255) == FG);
     reset_screen(0, 0, WIDTH, HEIGHT);
     draw(font, 20, 20, "A", 0);
     FT_Face face = font->faces[0];
@@ -265,7 +265,7 @@ static void test_styles_and_raster(struct content_font *font)
             int px = 20 + slot->bitmap_left + (int)x;
             int py = 20 + font->baseline - slot->bitmap_top + (int)y;
             if (px < 20 || px >= 20 + font->cell_w || py < 20 || py >= 20 + font->cell_h) continue;
-            assert(picture[py * WIDTH + px] == glyph_mask_mix(FG, BG, alpha));
+            assert(picture[py * WIDTH + px] == theme_mix(BG, FG, alpha));
             if (alpha && alpha != 255) gray++;
         }
     }
@@ -283,7 +283,7 @@ static void test_without_cjk(void)
     reset_screen(0, 0, WIDTH, HEIGHT);
     draw(font, 20, 20, "\xE4\xB8\xAD" "B", 0);
     assert(blits == 1 && ink_count() > 0);
-    assert(content_font_text_cells("\xE4\xB8\xAD" "B") == 3);
+    assert(base_utf8_cells("\xE4\xB8\xAD" "B", BASE_UTF8_STRICT) == 3);
     content_font_free(font);
     puts("PASS without a CJK font: CJK is the real .notdef in two cells, and nothing fails");
 }

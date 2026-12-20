@@ -1,0 +1,82 @@
+#!/bin/sh
+# locachy-modules-preserve pre|post: the running kernel's modules stay usable
+# until that kernel is replaced (kexec or a restart), though a package
+# transaction upgrades or removes its package: run by
+# 10-locachy-modules-pre.hook and 10-locachy-modules-post.hook (make.sh).
+# Arch's kernel-modules-hook does this job
+# (https://github.com/saber-nyan/kernel-modules-hook: 10-linux-modules-pre.hook
+# rsyncs /usr/lib/modules/$(uname -r) into /usr/lib/modules/backup/,
+# 10-linux-modules-post.hook rsyncs it back without overwriting and removes the
+# backup; at boot linux-modules-cleanup.service moves trees of kernels neither
+# running nor owned by a package to /usr/lib/modules/.old, which a tmpfiles
+# rule empties after 4 weeks). Here without rsync and without systemd:
+#   pre   /usr/lib/modules/RELEASE (RELEASE: uname -r) as hard links in
+#         /usr/lib/modules/.locachy-preserve/RELEASE (no file is copied:
+#         pacman only unlinks its names), when it is a package's tree (its
+#         vmlinuz is there, no .locachy-preserved). A copy kept by a
+#         transaction that did not complete (its post hook did not run) stays
+#         while the tree it was taken from is no longer whole.
+#   post  When the transaction removed the running kernel's files (its vmlinuz
+#         is gone), the copy replaces what pacman left of the tree (index files
+#         depmod made) and is marked .locachy-preserved; else the copy is
+#         dropped. Then the trees marked so, and copies, of a release that is not
+#         the running one are removed: the post hook of a later transaction does
+#         what upstream's cleanup does at boot, and nothing runs at boot.
+# Only on the root process 1 runs from: in another (a container's or a
+# build's root, the installer's chroot) uname -r is not that root's kernel.
+set -eu
+modules=/usr/lib/modules
+keep=$modules/.locachy-preserve
+mark=.locachy-preserved
+
+case "${1:-}" in
+pre | post) ;;
+*) echo "usage: locachy-modules-preserve pre|post" >&2; exit 2 ;;
+esac
+[ "$(stat -L -c %d:%i / 2>/dev/null || true)" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null || true)" ] || exit 0
+release=$(uname -r)
+live=$modules/$release
+
+if [ "$1" = pre ]; then
+    if [ -e "$live/vmlinuz" ] && [ ! -e "$live/$mark" ]; then
+        mkdir -p "$keep"
+        rm -rf "$keep/$release.new"
+        cp -al "$live" "$keep/$release.new" || {
+            rm -rf "$keep/$release.new"
+            echo "locachy-modules-preserve: $live not kept (the reason is above): a driver kernel $release has not loaded yet may be missing until it is replaced" >&2
+            exit 1
+        }
+        rm -rf "$keep/$release"
+        mv "$keep/$release.new" "$keep/$release"
+        echo "locachy-modules-preserve: $live kept until kernel $release is replaced"
+    elif [ -d "$keep/$release" ]; then
+        echo "locachy-modules-preserve: $live is not whole: the copy kept before stays"
+    fi
+    exit 0
+fi
+
+if [ -d "$keep/$release" ]; then
+    if [ -e "$live/vmlinuz" ]; then
+        rm -rf "$keep/$release"
+    else
+        rm -rf "$live"
+        mv "$keep/$release" "$live" || {
+            echo "locachy-modules-preserve: $live not restored (the reason is above): a driver kernel $release has not loaded yet may be missing until it is replaced" >&2
+            exit 1
+        }
+        : >"$live/$mark"
+        echo "locachy-modules-preserve: $live restored for the running kernel (marked $mark until it no longer runs)"
+    fi
+fi
+for dir in "$modules"/*/ "$keep"/*/; do
+    dir=${dir%/}
+    name=${dir##*/}
+    [ -d "$dir" ] && [ "$name" != "$release" ] || continue
+    case $dir in
+    "$keep"/*) ;;
+    *) [ -e "$dir/$mark" ] || continue ;;
+    esac
+    rm -rf "$dir"
+    echo "locachy-modules-preserve: $dir removed (kernel $name no longer runs)"
+done
+[ ! -d "$keep" ] || rmdir "$keep" 2>/dev/null || true

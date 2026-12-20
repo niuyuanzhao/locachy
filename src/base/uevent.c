@@ -151,17 +151,23 @@ int base_inotify_drain(int fd, unsigned max_reads,
     return changed;
 }
 
-struct inotify_match { const char *name; int changed; };
+struct inotify_match { const char *const *names; size_t count; int changed; };
 
 static void match_event(const struct inotify_event *ev, void *arg)
 {
     struct inotify_match *m = arg;
-    if ((ev->mask & (IN_Q_OVERFLOW | IN_IGNORED)) ||
-        (m->name && ev->len && strcmp(ev->name, m->name) == 0)) m->changed = 1;
+    if (ev->mask & (IN_Q_OVERFLOW | IN_IGNORED)) m->changed = 1;
+    for (size_t i = 0; ev->len && !m->changed && i < m->count; i++)
+        if (m->names[i] && !strcmp(ev->name, m->names[i])) m->changed = 1;
+}
+
+int base_inotify_names_changed(int fd, const char *const *names, size_t count)
+{
+    struct inotify_match m = { names, count, 0 };
+    return base_inotify_drain(fd, 8, match_event, &m) < 0 || m.changed;
 }
 
 int base_inotify_name_changed(int fd, const char *name)
 {
-    struct inotify_match m = { name, 0 };
-    return base_inotify_drain(fd, 8, match_event, &m) < 0 || m.changed;
+    return base_inotify_names_changed(fd, &name, 1);
 }

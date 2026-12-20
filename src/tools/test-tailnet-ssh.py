@@ -3,9 +3,10 @@
 
 Use init=/path/to/test-tailnet-ssh.py locachy.tailnet-ssh-test=1 at boot.
 The guest needs a writable throwaway root (not the initial ramfs), cgroup v2,
-veth, nftables, sudo, a static /usr/bin/busybox, and the installed
+veth, nftables, sudo, PAM with OpenSSH's sshd service and the client's
+(/etc/pam.d/locachy-tailnet-ssh), a static /usr/bin/busybox, and the installed
 locachy-compute with the compute module's Podman and crun. The test creates a
-guest-only sudoers file.
+guest-only sudoers file and rc.conf.
 No physical or emulated network card or real Tailscale account is needed.
 """
 import ctypes
@@ -26,6 +27,12 @@ import traceback
 
 CLIENT = "/usr/local/lib/locachy/tailnet-ssh-client"
 GROUP = Path("/sys/fs/cgroup/locachy-tailnet-ssh")
+DAEMON = GROUP / "daemon"
+SESSIONS = GROUP / "sessions"
+SESSION_CGROUP = "0::/locachy-tailnet-ssh/sessions\n"
+RC = Path("/etc/locachy/rc.conf")
+SSH_ON = f'service_tailnet_ssh="{CLIENT}"\n'
+SSH_OFF = 'ssh_listen="tailscale"\n'  # settings' switch off removes the service key
 NET = Path("/run/netns/locachy-net")
 SERVER4 = "100.64.17.1"
 SERVER6 = "fd7a:115c:a1e0::17"
@@ -39,6 +46,9 @@ COMPUTE = "/usr/local/bin/locachy-compute"
 COMPUTE_CONTROL = Path("/run/locachy/compute/control")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 COMPUTE_ROOT = CGROUP_ROOT / "locachy-compute"
+# The shared group every Podman client of locachy-compute runs in (an env's start
+# and exec run in its launcher), and so where Podman's pause process stays.
+COMPUTE_CLIENTS_CGROUP = "0::/locachy-compute/podman\n"
 GATES = Path("/home/sshfixture/compute-gates")
 # One env per case, each with its own instance and writable root, and the exact
 # exit its work ends with. The last one's background work is ended by the guest's
@@ -225,9 +235,32 @@ def check_local_forward(addr):
 def ssh_detached(addr):
     pid = int(run(*ssh_args(addr), "setsid sleep 90 </dev/null >/dev/null 2>&1 & echo $!",
                   capture_output=True, text=True).stdout)
-    check(Path(f"/proc/{pid}/cgroup").read_text() == "0::/locachy-tailnet-ssh\n",
-          "ordinary detached SSH process stays in the service cgroup")
+    check(Path(f"/proc/{pid}/cgroup").read_text() == SESSION_CGROUP,
+          "ordinary detached SSH process stays in the sessions cgroup")
     return pid
+
+
+def procs(group):
+    return (group / "cgroup.procs").read_text().split()
+
+
+def populated(group):
+    return "populated 1" in (group / "cgroup.events").read_text().splitlines()
+
+
+def pty_session(addr):
+    """An interactive session whose remote shell prints its pid and waits in read."""
+    tty = subprocess.Popen((*ssh_args(addr, "sshfixture", "allowed", "-tt"), "echo $$; stty -echo; read line; echo got:$line"),
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    check(bool(select.select([tty.stdout], [], [], 5)[0]), f"PTY via {addr} reports its process ID")
+    return tty, int(tty.stdout.readline().strip())
+
+
+def session_answers(tty, word):
+    """The remote shell, still waiting in read, answers WORD over its open connection."""
+    tty.stdin.write(f"{word}\n")
+    tty.stdin.flush()
+    return bool(select.select([tty.stdout], [], [], 5)[0]) and tty.stdout.readline().strip() == f"got:{word}"
 
 
 def process_exited(pid):
@@ -312,6 +345,20 @@ def cmdline(pid):
         return ""
 
 
+def podman_pauses():
+    """Rootless Podman's pause processes with their cgroups, found as Podman finds
+    one (pkg/rootless isPauseProcess): _PODMAN_PAUSE=1 in its environment."""
+    found = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                if b"_PODMAN_PAUSE=1" in (entry / "environ").read_bytes().split(b"\0"):
+                    found[int(entry.name)] = (entry / "cgroup").read_text()
+            except OSError:
+                pass
+    return found
+
+
 def exercise():
     files()
     service = subprocess.Popen((CLIENT,), start_new_session=True)
@@ -325,6 +372,12 @@ def exercise():
         in_ip("address", "add", f"{SERVER4}/24", "dev", "tailscale0")
         in_ip("-6", "address", "add", f"{SERVER6}/64", "dev", "tailscale0", "nodad")
         eventually(lambda: ss_ready(SERVER4, SERVER6), "listens only on exact late tailnet IPv4 and IPv6 addresses")
+        check(not procs(GROUP) and procs(DAEMON) and all("sshd" in cmdline(int(pid)) for pid in procs(DAEMON))
+              and not populated(SESSIONS), "the listener runs in daemon/, the parent holds no process, no session is open")
+        # Its own source address: OpenSSH's per-source penalty for a connection that never authenticates.
+        with socket.create_connection((SERVER4, 22), timeout=5, source_address=("100.64.17.16", 0)) as probe:
+            check(probe.recv(64).startswith(b"SSH-2.0-") and len(procs(DAEMON)) > 1 and not populated(SESSIONS),
+                  "a connection still authenticating stays in daemon/ and is not a session")
         check(HOST.stat().st_mode & 0o777 == 0o600, "opt-in creates a private host key")
         check(refused((*ssh_args(), "true"), "host key verification failed|no .* host key is known"),
               "unknown host key is not trusted")
@@ -334,7 +387,7 @@ def exercise():
             out = run(*ssh_args(addr), "id -u; cat /etc/resolv.conf; cat /proc/self/cgroup",
                       capture_output=True, text=True).stdout
             check(out.startswith("1000\n# tailnet-only test resolver\n")
-                  and out.endswith("0::/locachy-tailnet-ssh\n"), f"pubkey exec as regular user in cgroup via {addr}")
+                  and out.endswith(SESSION_CGROUP), f"pubkey exec as regular user in the sessions cgroup via {addr}")
         check(Path("/etc/resolv.conf").read_text() == "# host-only test resolver\n", "resolver bind is private")
         for source, user, identity in (("100.64.17.10", "root", "allowed"),
                                        ("100.64.17.11", "sshsystem", "allowed"),
@@ -393,6 +446,14 @@ def exercise():
         check(not (COMPUTE_ROOT / "supervisors").exists()
               and not any(any((COMPUTE_ROOT / f"env-{env}").rglob("job-*")) for env, _ in COMPUTE_ENVS),
               "no job supervisor or per-job host cgroup")
+        # Without systemd, rootless Podman leaves its pause process (catatonit -P, which
+        # keeps the operator's user namespace) in the cgroup of the client that made it:
+        # here the image import over SSH. It must not keep sessions/ populated.
+        pauses = podman_pauses()
+        print(f"Podman pause processes: {pauses or 'none'}", flush=True)
+        check(all(line == COMPUTE_CLIENTS_CGROUP for line in pauses.values()),
+              f"each Podman pause process ({len(pauses)} found) runs in compute's Podman client group, "
+              "not in the SSH session that made it")
 
         ip("route", "replace", f"{SERVER4}/32", "via", LAN4, "dev", "lan-test")
         check(refused((*ssh_args(), "true"), "timed out|refused"), "blocks same tailnet address via LAN ingress")
@@ -406,20 +467,30 @@ def exercise():
         check(refused((*ssh_args(SERVER4, "sshfixture", "allowed", "-o", "ExitOnForwardFailure=yes", "-R",
                                  "12345:127.0.0.1:12345"), "true"), "forwarding failed"), "remote forwarding is disabled")
 
-        with subprocess.Popen((*ssh_args(SERVER6, "sshfixture", "allowed", "-tt"), "echo $$; exec sleep 60"),
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as tty:
+        tty, pid = pty_session(SERVER6)
+        with tty:
             try:
-                check(select.select([tty.stdout], [], [], 5)[0], "PTY reports its process ID")
-                pid = int(tty.stdout.readline().strip())
-                check(Path(f"/proc/{pid}/cgroup").read_text() == "0::/locachy-tailnet-ssh\n",
-                      "PTY stays in service cgroup")
+                check(Path(f"/proc/{pid}/cgroup").read_text() == SESSION_CGROUP and populated(SESSIONS),
+                      "PTY runs in the sessions cgroup, which shows it open")
                 in_ip("address", "del", f"{SERVER4}/24", "dev", "tailscale0")
                 in_ip("address", "add", f"{NEXT4}/24", "dev", "tailscale0")
                 eventually(lambda: ss_ready(NEXT4, SERVER6), "rebinds after address replacement")
-                check(tty.wait(timeout=5) != 0, "old PTY session ends on rebind")
+                # Replacing the listener ends it and connections still authenticating, not sessions.
+                check(session_answers(tty, "rebind"), "a PTY session over a kept address outlives the listener's rebind")
+                check(tty.wait(timeout=5) == 0, "that session ends when its shell exits")
             finally:
                 if tty.poll() is None:
                     tty.kill()
+        try:
+            eventually(lambda: not populated(SESSIONS), "sessions/ shows no session open once they end")
+        except AssertionError:
+            for pid in (SESSIONS / "cgroup.procs").read_text().split():
+                try:
+                    cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                except OSError as e:
+                    cmd = f"({e.strerror})"
+                print(f"sessions/ still holds {pid}: {cmd}", flush=True)
+            raise
         check(run(*ssh_args(NEXT4), "id -u", capture_output=True, text=True).stdout == "1000\n",
               "new address accepts the same pinned host key")
 
@@ -447,15 +518,52 @@ def exercise():
                   and (not events.exists() or "populated 0" in events.read_text().splitlines()),
                   f"{env}: env stop over SSH ends the guest init with exit 0 and empties the instance's cgroup")
 
+        # Process 1 stops the service (to restart it after an update) while rc.conf
+        # still starts it: SIGTERM to the service's process group. The listener ends;
+        # open sessions run on, and the next supervisor's listener leaves them alone.
+        write(RC, SSH_ON)
+        tty, pid = pty_session(NEXT4)
+        with tty:
+            try:
+                os.killpg(service.pid, 15)
+                check(service.wait(timeout=10) == 0, "service stops cleanly while SSH stays on")
+                check(ss_ready() and not procs(DAEMON) and populated(SESSIONS)
+                      and Path(f"/proc/{pid}/cgroup").read_text() == SESSION_CGROUP,
+                      "stopping the service ends the listener only; the open session stays in sessions/")
+                service = subprocess.Popen((CLIENT,), start_new_session=True)
+                eventually(lambda: ss_ready(NEXT4, SERVER6), "the restarted service listens again")
+                check(run(*ssh_args(NEXT4), "cat /proc/self/cgroup", capture_output=True, text=True).stdout == SESSION_CGROUP,
+                      "the restarted listener's sessions go to sessions/")
+                check(session_answers(tty, "restart"), "a session opened before the restart still answers over its connection")
+                check(tty.wait(timeout=5) == 0, "that session ends when its shell exits")
+            finally:
+                if tty.poll() is None:
+                    tty.kill()
+
+        # The person turns SSH off (settings removes service_tailnet_ssh, then process 1
+        # stops the service): its open sessions end too, as before the split.
         detached = ssh_detached(NEXT4)
-        # Stop the SSH service after the compute work is complete. The service
-        # cgroup kill must remove the ordinary detached process too.
+        write(RC, SSH_OFF)
         os.killpg(service.pid, 15)
-        service.terminate()
         check(service.wait(timeout=10) == 0, "service shuts down cleanly")
         check(ss_ready() and not GROUP.exists() and "locachy-tailnet-ssh" not in in_net("nft", "list", "tables").stdout,
               "no remaining SSH listener, cgroup, or firewall table")
-        check(process_exited(detached), "service stop kills ordinary detached SSH process")
+        check(process_exited(detached), "turning SSH off kills ordinary detached SSH process")
+
+        # A supervisor from before the daemon/sessions split kept its listener and
+        # sessions in the service cgroup itself; one that died uncleanly left them
+        # there. The next start ends them, as that supervisor would have.
+        GROUP.mkdir()
+        stray = subprocess.Popen(("sleep", "90"))
+        (GROUP / "cgroup.procs").write_text(f"{stray.pid}\n")
+        write(RC, SSH_ON)
+        service = subprocess.Popen((CLIENT,), start_new_session=True)
+        eventually(lambda: ss_ready(NEXT4, SERVER6), "starts over what an older supervisor left")
+        check(stray.wait(timeout=5) == -9 and not procs(GROUP),
+              "a process left in the service cgroup itself ends at start; the parent stays empty")
+        write(RC, SSH_OFF)
+        os.killpg(service.pid, 15)
+        check(service.wait(timeout=10) == 0 and not GROUP.exists(), "turning SSH off removes the service's cgroups")
     finally:
         if compute_service is not None and compute_service.poll() is None:
             compute_service.terminate()

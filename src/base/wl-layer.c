@@ -238,10 +238,9 @@ int wl_layer_surface_open(struct wl_layer_output *o, const struct wl_overlay_glo
     o->scale120 = 120;
     o->keyboard = s->keyboard != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
     o->pace = (struct wl_shm_frame_pace){ .pending = &o->frame_cb };
-    o->surf = wl_scaled_surface_create(g->compositor, s->flags & WL_LAYER_FRACTIONAL ? g->scale_mgr : NULL,
-                                       g->viewporter, &o->fscale, &o->viewport, &scale_listener, o);
-    if (o->surf && !o->viewport && (s->flags & WL_LAYER_VIEWPORT) && g->viewporter)
-        o->viewport = wp_viewporter_get_viewport(g->viewporter, o->surf);
+    struct wp_fractional_scale_manager_v1 *mgr = s->flags & WL_LAYER_FRACTIONAL ? g->scale_mgr : NULL;
+    o->surf = wl_scaled_surface_create(g->compositor, mgr, g->viewporter, &o->fscale, &o->viewport,
+                                       &scale_listener, o, s->flags & WL_LAYER_VIEWPORT);
     if (o->surf) o->layer = zwlr_layer_shell_v1_get_layer_surface(g->layer_shell, o->surf, s->output, s->layer, s->ns);
     int error = !o->layer ? errno : 0;
     if (!o->layer || zwlr_layer_surface_v1_add_listener(o->layer, &layer_listener, o) < 0) {
@@ -446,7 +445,7 @@ int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s
         struct wl_capture *bg = n ? calloc(n, sizeof *bg) : NULL;
         int cap_rc = n && !bg ? -1 : 0;
         if (!cap_rc) {
-            wl_toplevel_pair(&g->listed, first, wl_toplevel_next);
+            wl_toplevel_pair(&g->listed, first);
             for (struct wl_toplevel *t = first; t; t = t->next) {
                 struct wl_overlay_window *w = (struct wl_overlay_window *)t;
                 wl_capture_start(&w->cap, g->copier, g->shm, g->copier && t->listed && g->window_sources ?
@@ -526,12 +525,7 @@ int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s
 done:
     wl_seat_devices_clear(devices);
     if (s->cleanup) s->cleanup(g, arg);
-    if (cursor) {
-        if (cursor->viewport) wp_viewport_destroy(cursor->viewport);
-        if (cursor->surface) wl_surface_destroy(cursor->surface);
-        if (cursor->theme) wl_cursor_theme_destroy(cursor->theme);
-        *cursor = (struct wl_cursor_state){0};
-    }
+    wl_cursor_close(cursor);
     if (g->windows) {
         while (g->windows->first) {
             struct wl_toplevel *t = g->windows->first;
@@ -595,7 +589,7 @@ done:
     return status;
 }
 
-void wl_layer_pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, int32_t x, int32_t y)
+static void wl_layer_pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, int32_t x, int32_t y)
 {
     struct wl_layer_pointer *ptr = data;
     ptr->out = wl_layer_output_of(ptr->g->outputs, s);
@@ -606,7 +600,7 @@ void wl_layer_pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, s
     wl_cursor_apply(ptr->cursor, ptr->g->shm, p, serial, ptr->out->scale120, ptr->cursor_names);
 }
 
-void wl_layer_pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
+static void wl_layer_pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
 {
     struct wl_layer_pointer *ptr = data;
     (void)p; (void)serial; (void)s;
@@ -630,6 +624,11 @@ static void layer_pointer_button(void *data, struct wl_pointer *p, uint32_t seri
     struct wl_layer_pointer *lp = data;
     (void)p;
     if (lp->button) lp->button(lp, serial, time, button, state);
+}
+
+static void wl_noop_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, int32_t value)
+{
+    (void)data; (void)p; (void)time; (void)axis; (void)value;
 }
 
 const struct wl_pointer_listener wl_layer_pointer_listener = {

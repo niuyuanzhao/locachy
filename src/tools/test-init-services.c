@@ -31,6 +31,10 @@ static char hook_dir[1024];
 #define SHUTDOWN_HOOK_DIR hook_dir
 #define SHUTDOWN_HOOK_MS 300
 
+/* The services' cgroups (svc-NAME): plain directories beside the fixture
+ * rc.conf, never the system's cgroup tree. */
+#define CGROUP RC_CONF ".cgroup"
+
 #define realloc settings_realloc
 #define main init_main
 #include "../init/init.c"
@@ -362,6 +366,7 @@ int main(int argc, char **argv)
         return 1;
     }
     assert(mkdir(argv[1], 0700) == 0);
+    assert(mkdir(CGROUP, 0700) == 0);
     /* As process 1: these blocked, read from a signalfd; services unblock them. */
     sigemptyset(&handled);
     sigaddset(&handled, SIGCHLD);
@@ -381,6 +386,9 @@ int main(int argc, char **argv)
     assert(nservices == 2 && hibernate_after == 30);
     pid_t one = find("sleep 101")->pid, two = find("sleep 102; true")->pid;
     assert(one > 0 && two > 0 && alive(one) && alive(two));
+    /* Each in a cgroup named by its key, made before it starts. */
+    assert(!strcmp(find("sleep 101")->name, "one") && access(CGROUP "/svc-one", F_OK) == 0 &&
+           access(CGROUP "/svc-two", F_OK) == 0);
 
     static const char *const b[] = {
         "hibernate_after", "45",
@@ -394,6 +402,7 @@ int main(int argc, char **argv)
     reap(); /* the one taken out has ended: forgotten here, never started again */
     assert(hibernate_after == 45);
     assert(find("sleep 101") == NULL && !alive(one));         /* ended and forgotten */
+    assert(access(CGROUP "/svc-one", F_OK) != 0);              /* its cgroup with it */
     assert(find("sleep 102; true")->pid == two && alive(two)); /* untouched */
     assert(find("sleep 103") && find("sleep 103")->pid == 0);  /* waiting to start */
     start_waiting();

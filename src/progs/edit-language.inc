@@ -24,7 +24,7 @@
 #endif
 
 struct language_server {
-    char *key, *language, *root;
+    char *key, *language;
     EdLsp *client;
     int failed_notice;
 };
@@ -71,12 +71,6 @@ static struct doc *language_trigger_doc;
 static char *language_trigger;
 static int language_tick_changed;
 static void language_tick(void);
-static void language_changed(struct doc *d);
-static void language_closed(struct doc *d);
-static void language_saved(struct doc *d);
-static void language_opened(struct doc *d);
-static void language_done(void);
-static void language_menu(void);
 
 static char *language_config_path(char **home_out)
 {
@@ -258,6 +252,7 @@ static int language_active(void)
  * (didClose) and d attached again (didOpen) where its server runs. */
 static struct language_document *language_sync_doc(struct doc *d)
 {
+    if (!d || language_busy || !language_active()) return NULL;
     struct language_document *b = language_binding(d);
     if (b) {
         char *uri = g_filename_to_uri(d->path, NULL, NULL);
@@ -265,11 +260,6 @@ static struct language_document *language_sync_doc(struct doc *d)
         g_free(uri);
     }
     return b ? b : language_attach(d, 0);
-}
-static void language_opened(struct doc *d)
-{
-    if (!d || language_busy || !language_initialized || !language_active()) return;
-    language_sync_doc(d);
 }
 static struct language_document *language_attach(struct doc *d, int explicit_request)
 {
@@ -295,7 +285,7 @@ static struct language_document *language_attach(struct doc *d, int explicit_req
     }
     if (!s) {
         if (!explicit_request) { g_strfreev(argv); g_free(root); g_free(key); return NULL; }
-        s = g_new0(struct language_server, 1); s->key = g_strdup(key); s->language = g_strdup(type); s->root = g_strdup(root);
+        s = g_new0(struct language_server, 1); s->key = g_strdup(key); s->language = g_strdup(type);
         char *binary; file_as_user(1); binary = g_find_program_in_path(argv[0]); file_as_user(0);
         if (binary) {
             char *root_uri = g_filename_to_uri(root, NULL, NULL), *settings = NULL, *initialization = NULL, *home = NULL;
@@ -342,7 +332,7 @@ static void language_closed(struct doc *d)
 {
     struct language_document *b = language_binding(d);
     if (!language_documents) return;
-    if (b) { g_ptr_array_remove(language_documents, b); ed_lsp_close(b->server->client, b->uri, NULL); ed_lsp_event_free(b->diagnostics); g_free(b->uri); g_free(b); }
+    if (b) { g_ptr_array_remove(language_documents, b); ed_lsp_document_notify(b->server->client, b->uri, ED_LSP_DOCUMENT_CLOSE, NULL); ed_lsp_event_free(b->diagnostics); g_free(b->uri); g_free(b); }
     for (guint i = 0; language_requests && i < language_requests->len;) {
         struct language_request_ui *r = g_ptr_array_index(language_requests, i); if (r->doc == d) { ed_lsp_cancel(r->server->client, r->id); g_ptr_array_remove_index(language_requests, i); } else i++;
     }
@@ -508,16 +498,11 @@ struct language_edit {
 };
 static char language_failure[768];
 
-static struct doc *language_alive(struct doc *d)
-{
-    for (int i = 0; d && i < ndocs; i++) if (docs[i] == d) return d;
-    return NULL;
-}
 static void language_fail(struct doc *origin, int kind, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void language_fail(struct doc *origin, int kind, const char *fmt, ...)
 {
     va_list ap; va_start(ap, fmt); vsnprintf(language_failure, sizeof language_failure, fmt, ap); va_end(ap);
-    struct doc *note = language_alive(origin) ? origin : cur_tab() ? cur_tab()->doc : NULL;
+    struct doc *note = live_document(origin) ? origin : cur_tab() ? cur_tab()->doc : NULL;
     if (note) post(note, kind, 0, 6, "%s", language_failure);
 }
 /* The name as rename and unlink see it: the folder's links resolved, the last
@@ -575,7 +560,7 @@ static void language_move_doc(struct doc *d, const char *path)
 {
     watch_doc(d, 0); base_copy_z(d->path, sizeof d->path, path);
     update_name(d); watch_doc(d, 1); doc_detect_syntax(d); invalidate_syntax_caches(d); ui_of(d)->project = NULL;
-    if (language_active()) language_sync_doc(d);
+    language_sync_doc(d);
 }
 /* A TextDocumentEdit staged against its document's text: opened if it is not,
  * and must then exist; its version, when given, must be the one sent. */
@@ -736,7 +721,7 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
         }
         g_free(path); g_free(old);
     }
-    if (previous && language_alive(previous)) show_doc(active, previous);
+    if (previous && live_document(previous)) show_doc(active, previous);
     if (ok && (g_hash_table_size(text_paths) > 1 || (edit->annotations && edit->annotations->len))) {
         const char *const choices[] = { _("&Apply"), _("&Cancel") };
         ok = ask(_("Apply Workspace Edit"), summary->str, choices, 2, 0, 1) == 0;
@@ -762,7 +747,7 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
             if (result < 0) { ok = 0; break; } p->applied = 1;
         }
         if (!ok) {
-            for (guint i = x.staged->len; i > 0; i--) { struct language_staged *p = g_ptr_array_index(x.staged, i - 1); if (p->applied) { size_t c, a; doc_undo(p->doc, &c, &a); } }
+            for (guint i = x.staged->len; i > 0; i--) { struct language_staged *p = g_ptr_array_index(x.staged, i - 1); if (p->applied) { size_t c, a; doc_history_step(p->doc, DOC_UNDO, &c, &a); } }
             language_fail(origin, NOTE_ERROR, "%s", _("Workspace edit failed; all changed documents were rolled back."));
         }
         language_busy--;
@@ -772,7 +757,7 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
         /* The edit succeeded: documents of deleted or replaced files closed,
          * and what was moved aside removed for good. */
         for (guint i = 0; i < x.closing->len; i++) {
-            struct doc *d = g_ptr_array_index(x.closing, i); if (language_alive(d)) close_doc_views(d);
+            struct doc *d = g_ptr_array_index(x.closing, i); if (live_document(d)) close_doc_views(d);
         }
         for (guint i = 0; i < x.ops->len; i++) {
             struct language_op *op = g_ptr_array_index(x.ops, i);
@@ -798,21 +783,21 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
                 }
             }
             if (op->backup && language_rename(op->backup, op->path) < 0) g_string_append_printf(lost, _(" %s is kept as %s."), op->path, op->backup);
-            if (op->reloaded && language_alive(op->reloaded)) reload(op->reloaded);
+            if (op->reloaded && live_document(op->reloaded)) reload(op->reloaded);
         }
         for (guint i = 0; i < x.opened->len; i++) {
             struct doc *d = g_ptr_array_index(x.opened, i);
-            if (language_alive(d) && !doc_modified(d)) close_doc_views(d);
+            if (live_document(d) && !doc_modified(d)) close_doc_views(d);
         }
         if (lost->len) {
             size_t n = strlen(language_failure);
             snprintf(language_failure + n, sizeof language_failure - n, _(" Could not undo everything:%s"), lost->str);
-            struct doc *note = language_alive(x.origin) ? x.origin : cur_tab() ? cur_tab()->doc : NULL;
+            struct doc *note = live_document(x.origin) ? x.origin : cur_tab() ? cur_tab()->doc : NULL;
             if (note) post(note, NOTE_ERROR, 1, 0, "%s", language_failure);
         }
         g_string_free(lost, TRUE);
     }
-    if (previous && language_alive(previous) && tab_index(active, previous) >= 0) show_doc(active, previous);
+    if (previous && live_document(previous) && tab_index(active, previous) >= 0) show_doc(active, previous);
     if (x.ops->len) follow_project();
     if (cur_tab()) show_cursor(active, cur_tab(), 0);
     if (!ok && !language_failure[0]) base_copy_z(language_failure, sizeof language_failure, _("The editor rejected the edit."));
@@ -938,7 +923,7 @@ static void language_result(struct language_server *s, EdLspEvent *e, struct lan
     }
     case ED_LSP_RENAME: case ED_LSP_FORMAT: case ED_LSP_RANGE_FORMAT: case ED_LSP_ON_TYPE_FORMAT: {
         struct doc *doc = b->doc; int applied = language_apply(s, r->edit, e->revision, doc);
-        if (r->method == ED_LSP_FORMAT && language_alive(doc)) {
+        if (r->method == ED_LSP_FORMAT && live_document(doc)) {
             /* Format on Save: write formatted text again without reformatting. */
             struct language_document *fb = language_binding(doc);
             if (fb && fb->saving) {
@@ -1050,9 +1035,10 @@ static void language_hover_set(struct doc *d, size_t at)
 }
 static void language_saved(struct doc *d)
 {
+    language_init();
     struct language_document *b = language_sync_doc(d);
     if (!b) return;
-    language_changed(d); ed_lsp_save(b->server->client, b->uri, NULL);
+    language_changed(d); ed_lsp_document_notify(b->server->client, b->uri, ED_LSP_DOCUMENT_SAVE, NULL);
     /* Format on Save as Kate's LSP client does it (lspclientpluginview.cpp:
      * formatOnSave on documentSavedOrUploaded, Save As included): after the
      * file is written, for the active document only, the document is formatted
@@ -1072,7 +1058,7 @@ static void language_restart(struct doc *d, int all)
     }
     for (guint i = 0; language_servers && i < language_servers->len;) {
         struct language_server *s = g_ptr_array_index(language_servers, i);
-        if (all || !target || s == target) { ed_lsp_free(s->client); g_free(s->key); g_free(s->language); g_free(s->root); g_free(s); g_ptr_array_remove_index(language_servers, i); } else i++;
+        if (all || !target || s == target) { ed_lsp_free(s->client); g_free(s->key); g_free(s->language); g_free(s); g_ptr_array_remove_index(language_servers, i); } else i++;
     }
     if (d) language_attach(d, 1);
 }

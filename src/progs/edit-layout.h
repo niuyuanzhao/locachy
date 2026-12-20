@@ -19,10 +19,10 @@ void edit_layout_free(struct edit_layout *layout);
 int edit_layout_split(struct edit_layout *layout, int view, int inserted, int vertical);
 /* Drop a view; greater indices shift down. The last view cannot be removed. */
 int edit_layout_remove(struct edit_layout *layout, int view);
-int edit_layout_rect(const struct edit_layout *layout, int view, struct edit_rect area, struct edit_rect *out);
-/* The separator under a point (one cell wide), or NULL. */
-struct edit_split *edit_layout_separator(struct edit_layout *layout, struct edit_rect area, int x, int y,
-                                         struct edit_rect *split_area);
+/* Find the leaf with this view index, or with view == -1 find the
+ * separator at (x,y). Return the node and optionally its full area. */
+struct edit_split *edit_layout_locate(struct edit_split *root, struct edit_rect area, int view,
+                                      int x, int y, struct edit_rect *out);
 /* Resize from a point in the full split area; keep both sides usable. */
 void edit_layout_resize(struct edit_split *split, struct edit_rect area, int x, int y, int minimum);
 int edit_layout_toggle(struct edit_layout *layout, int view);

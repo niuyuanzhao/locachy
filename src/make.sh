@@ -16,6 +16,7 @@
 #   /etc/pam.d/locachy-lock                    its password: a local login
 #   /etc/pam.d/locachy-lock-fingerprint        its fingerprint (pam_fprintd)
 #   /etc/pam.d/locachy-lock-face               its face (howdy, the IR emitter)
+#   /etc/pam.d/locachy-tailnet-ssh             the SSH server's (sshd's stack; its sessions' cgroup)
 #   /usr/lib/security/pam_locachy_any.so       those for sudo beside the password
 #   /usr/local/bin/packages                    installs and updates (locachy-pkg)
 #   /usr/local/bin/locachy-seat, locachy-bar   the shared compositor's seat and bar
@@ -66,11 +67,19 @@
 #                                              configuration after a package changes it
 #   /etc/pacman.d/hooks/93-locachy-ime-deploy.hook  Rime input method data deployed
 #                                              atomically after Rime/word-list changes
+#   /etc/pacman.d/hooks/10-locachy-modules-pre.hook, 10-locachy-modules-post.hook
+#                                              the running kernel's modules kept until it
+#                                              is replaced (locachy-modules-preserve)
 # With --boot, also process 1, and then the boot files (locachy-boot: in
 # /usr/local/lib/locachy/boot/, and on the ESP if it is mounted; only needed
 # when init/ or base/ as linked into process 1 change; they take effect at
 # the next boot):
-#   /usr/local/lib/locachy/init                process 1
+#   /usr/local/lib/locachy/init                process 1, replaced in one rename; the one
+#                                              before it stays as init.prev
+# A file whose bytes, mode and owner are already installed is left as it is
+# (install_file): an unchanged program or script keeps its inode.
+# At the end, on the running system, process 1 is asked to look at what was
+# replaced (update-scan on its power socket).
 set -eu
 # What it installs is read and run by others too (the user, the containers:
 # xdg-open, app-init), whatever its caller's umask; a private file gets its
@@ -142,7 +151,8 @@ fi
 # it; NetworkManager and BlueZ for the bar; GIO for opening files; Wayland for
 # windows on the shared display; Rime for the input method). Process 1 and the
 # other static binaries link the musl build of the same sources, which has
-# none of those libraries.
+# none of those libraries. Every file below is installed with its
+# install_file or install_tree (an unchanged file keeps its inode).
 . "$src/tools/base-library.sh"
 base_features all
 base_build "$b" gcc -O2 -march="$cpu" -Wall -Wextra $werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base"
@@ -169,15 +179,31 @@ WIN="$HOOK_THEME"
 # tools/base-library.sh); build_wait: every build started has ended. A failure
 # is a FAIL line naming the output and ends the build there (no build starts
 # after one has failed); with --check the build goes on, so that one run shows
-# every failure.
+# every failure. An output outside the build directory (a program) is linked
+# into $b/stage under its own path and put in its place once every build has
+# ended (install_file): one that comes out the same leaves the installed file
+# as it is.
 failed=
+: >"$b/staged"
 build() {
     [ -n "$check" ] || [ -z "$POOL_FAILED" ] || build_wait
-    _out= _prev=
+    _out= _prev= _n=$#
     for _arg in "$@"; do
-        [ "$_prev" != -o ] || _out=${_arg##*/}
+        if [ "$_prev" = -o ]; then
+            _out=${_arg##*/}
+            case $_arg in
+            "$b"/*) ;;
+            *)
+                mkdir -p "$b/stage${_arg%/*}"
+                printf '%s\n' "$_arg" >>"$b/staged"
+                _arg=$b/stage$_arg
+                ;;
+            esac
+        fi
         _prev=$_arg
+        set -- "$@" "$_arg"
     done
+    shift "$_n"
     pool_run "$_out" "$@"
 }
 build_wait() {
@@ -213,7 +239,8 @@ build_wait
 # Then every program, in one batch: nothing below reads what another build
 # of it makes.
 # Process 1 (the switcher) runs in our initramfs before the root partition is
-# mounted: linked statically (musl). It is only used through the initramfs.
+# mounted: linked statically (musl). It takes its place below like every
+# program, the one before kept as init.prev.
 if [ "$boot_mode" -eq 1 ] || [ -n "$check" ]; then
     build $MUSL_CC -o "$lib/init" "$src/init/init.c" "$src/init/apps.c" $HOOK_THEME $MUSL_LIB
 fi
@@ -397,6 +424,18 @@ if pkg-config --exists libcryptsetup json-c openssl; then
 fi
 # Every build has ended before anything is installed or run.
 build_wait
+# The programs, each into its place. Process 1 too: it may be running from
+# that file and replace itself from it, so never written over (init.new, then
+# one rename); the prior binary is also kept as init.prev for diagnostics
+# while live re-exec fallback uses the running binary's own open fd.
+while IFS= read -r _dest; do
+    case " $failed " in *" ${_dest##*/} "*) continue ;; esac
+    if [ "$_dest" = "$lib/init" ]; then
+        install_file --keep-prev 755 "$b/stage$_dest" "$_dest"
+    else
+        install_file 755 "$b/stage$_dest" "$_dest"
+    fi
+done <"$b/staged"
 case " $failed " in *" poweroff "*) ;; *) ln -sfn poweroff "$bin/reboot" ;; esac
 case " $failed " in *" periphd "*) ;; *) [ ! -x "$lib/periphd" ] || ln -sfn /usr/local/lib/locachy/periphd "$bin/locachy-periph" ;; esac
 
@@ -410,40 +449,43 @@ if [ -n "$check" ]; then
 fi
 
 # For locachy-pkg, which builds it again after updates, and locachy-repos.
-echo "$level" >"$lib/level"
-echo "$cpu" >"$lib/cpu"
+echo "$level" >"$b/level"
+echo "$cpu" >"$b/cpu"
+install_file 644 "$b/level" "$lib/level"
+install_file 644 "$b/cpu" "$lib/cpu"
 # Files of programs no longer built (an earlier name of the extended display's
 # receiver, note): removed, so nothing stale stays.
 rm -f /usr/local/bin/kvm "$lib/kvm-worker" "$lib/kvm-broker" /usr/local/bin/note
 # The text editor's data, where it is built: the queries the grammar packages
 # leave out (edit/queries, their upstream files) and its language catalog.
-rm -rf /usr/local/share/locachy/edit
 if [ -x /usr/local/bin/edit ]; then
-    install -d /usr/local/share/locachy/edit/queries
-    cp -R "$src/edit/queries/." /usr/local/share/locachy/edit/queries/
-    install -m 644 "$src/progs/edit-languages.json" /usr/local/share/locachy/edit/languages.json
+    mkdir -p "$b/tree/edit/queries"
+    cp -R "$src/edit/queries/." "$b/tree/edit/queries/"
+    install -m 644 "$src/progs/edit-languages.json" "$b/tree/edit/languages.json"
+    install_tree "$b/tree/edit" /usr/local/share/locachy/edit
+else
+    rm -rf /usr/local/share/locachy/edit
 fi
 
 # The system's name, in place of the (unowned) symlink to Arch's.
-rm -f /etc/os-release
-install -m 644 "$src/link/os-release" /etc/os-release
+install_file 644 "$src/link/os-release" /etc/os-release
 # The framebuffer programs that open files (open.c's program:NAME): the
 # .desktop file of each that is built (its Exec). rc.conf's program_NAME
 # entries for them are offered with its defaults below.
-rm -rf /usr/local/share/applications/locachy
-install -d /usr/local/share/applications/locachy
+mkdir -p "$b/tree/applications"
 for desktop in "$src"/link/applications/*.desktop; do
     program=$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' "$desktop" | head -n 1)
-    [ ! -x "$program" ] || install -m 644 "$desktop" /usr/local/share/applications/locachy/
+    [ ! -x "$program" ] || install -m 644 "$desktop" "$b/tree/applications/"
 done
 # view's types are its renderer's one table (progs/view-proto.h's
 # VIEW_MIMETYPES, which view-render --mimetypes prints).
-if [ -f /usr/local/share/applications/locachy/view.desktop ]; then
+if [ -f "$b/tree/applications/view.desktop" ]; then
     types=$("$lib/view-render" --mimetypes) && [ -n "$types" ] ||
         { echo "make: $lib/view-render --mimetypes gave no types: view.desktop cannot say what view opens" >&2; exit 1; }
-    sed -i '/^MimeType=/d' /usr/local/share/applications/locachy/view.desktop
-    printf 'MimeType=%s\n' "$types" >>/usr/local/share/applications/locachy/view.desktop
+    sed -i '/^MimeType=/d' "$b/tree/applications/view.desktop"
+    printf 'MimeType=%s\n' "$types" >>"$b/tree/applications/view.desktop"
 fi
+install_tree "$b/tree/applications" /usr/local/share/applications/locachy
 [ -e /etc/locachy/packages ] || install -D -m 644 "$src/packages" /etc/locachy/packages
 python3 -I "$src/link/migrate-audio-packages" /etc/locachy/packages
 python3 -I "$src/link/declare-packages" "$src" /etc/locachy/packages
@@ -484,9 +526,9 @@ done
 # package), as it is: folders 755, regular files 644, nothing else.
 machines=/usr/local/share/locachy/machines
 if [ -d "$src/machines" ]; then
-    rm -rf "$machines"
-    install -d -m 755 "$machines"
-    install -m 644 "$src"/machines/*.conf "$machines"/
+    stage=$b/tree/machines
+    install -d -m 755 "$stage"
+    install -m 644 "$src"/machines/*.conf "$stage"/
     for pkg in "$src"/machines/*/; do
         pkg=${pkg%/}
         [ -d "$pkg" ] || continue
@@ -494,13 +536,14 @@ if [ -d "$src/machines" ]; then
             echo "make: machines/${pkg##*/}: not a driver package or firmware package (a folder with dkms.conf or firmware.conf); skipped" >&2
             continue
         fi
-        dest=$machines/${pkg##*/}
+        dest=$stage/${pkg##*/}
         find "$pkg" -type d | while IFS= read -r d; do install -d -m 755 "$dest${d#"$pkg"}"; done
         find "$pkg" -type f | while IFS= read -r f; do install -m 644 "$f" "$dest${f#"$pkg"}"; done
         find "$pkg" ! -type d ! -type f | while IFS= read -r o; do
             echo "make: machines/${pkg##*/}${o#"$pkg"}: not a regular file; skipped" >&2
         done
     done
+    install_tree "$stage" "$machines"
 fi
 # Host programs (host="1"): their packages are the host's (the manifest), so
 # their configurations come with the system once the package is there, unless
@@ -570,9 +613,10 @@ PY
 for conf in /etc/locachy/containers/*.conf; do
     [ ! -f "$conf" ] || migrate_conf "$conf"
 done
-install -m 644 "$src/base/rime/mode-labels.conf" /usr/local/share/locachy/ime-mode-labels.conf
+install_file 644 "$src/base/rime/mode-labels.conf" /usr/local/share/locachy/ime-mode-labels.conf
 # The interface's translations: each catalog of po/LINGUAS,
-# checked and compiled, and its locale generated (locale.gen, locale-gen).
+# checked and compiled (into the build directory, then each into its place:
+# programs map their catalog), and its locale generated (locale.gen, locale-gen).
 rm -rf /usr/local/share/locachy/locale
 host_locale() {
     local lang=$1
@@ -582,7 +626,8 @@ host_locale() {
         locale-gen
     fi
 }
-base_translations "" host_locale
+base_translations "$b/tree/locale" host_locale
+[ ! -d "$b/tree/locale" ] || install_tree --keep "$b/tree/locale" /
 for script in "$src"/link/*; do
     [ -f "$script" ] || continue
     if head -n 1 "$script" | grep -q '^#!.*\(ba\)\?sh'; then
@@ -590,22 +635,23 @@ for script in "$src"/link/*; do
     fi
 done
 # Scripts installed into $lib (same basename) and /usr/local/bin (same basename).
+# (The package and input method hooks' scripts and the hooks: install-pkg-tools.)
 for f in link-client user-shell network-client audio-client bluetooth-client \
     tailscale-client tailnet-ssh-client clash-client tor-client tor-enforce rclone-client \
     udev-client bus-client ntp-client timezone-client code-oss compute-client \
-    locachy-pacman-guard locachy-runtime-hook locachy-ime-deploy gestures gaming-session; do
-    install -m 755 "$src/link/$f" "$lib/$f"
+    locachy-pacman-guard locachy-modules-preserve gestures gaming-session; do
+    install_file 755 "$src/link/$f" "$lib/$f"
 done
 for f in locachy-tpm locachy-security locachy-firmware locachy-app locachy-net \
     locachy-setup locachy-boot locachy-efi locachy-storage locachy-pair locachy-compute \
     locachy-winmaint locachy-winiso locachy-gpu-unlock locachy-gpu-power \
     locachy-gpu-graphics locachy-nvidia locachy-battery-model; do
-    install -m 755 "$src/link/$f" "/usr/local/bin/$f"
+    install_file 755 "$src/link/$f" "/usr/local/bin/$f"
 done
-install -m 755 "$src/link/locachy-face-camera" /usr/local/bin/locachy-face-camera
-install -D -m 644 "$src/link/modules.json" /usr/local/share/locachy/modules.json
-install -D -m 644 "$src/link/gpu-drivers.json" /usr/local/share/locachy/gpu-drivers.json
-install -D -m 644 "$src/link/labwc-xinitrc" /etc/locachy/labwc/xinitrc
+install_file 755 "$src/link/locachy-face-camera" /usr/local/bin/locachy-face-camera
+install_file 644 "$src/link/modules.json" /usr/local/share/locachy/modules.json
+install_file 644 "$src/link/gpu-drivers.json" /usr/local/share/locachy/gpu-drivers.json
+install_file 644 "$src/link/labwc-xinitrc" /etc/locachy/labwc/xinitrc
 # Configs, hooks, udev/PAM/portal files, and renamed executables (mode:src_rel:dest).
 for spec in \
     "644:50-locachy-bluetooth.conf:/etc/wireplumber/wireplumber.conf.d/50-locachy-bluetooth.conf" \
@@ -634,28 +680,28 @@ for spec in \
     "644:battery-adaptive-manifest.json:/usr/local/share/locachy/battery/manifest.json" \
     "644:90-locachy-boot.hook:/etc/pacman.d/hooks/90-locachy-boot.hook" \
     "644:91-locachy-rebuild.hook:/etc/pacman.d/hooks/91-locachy-rebuild.hook" \
-    "644:92-locachy-runtime.hook:/etc/pacman.d/hooks/92-locachy-runtime.hook" \
-    "644:93-locachy-ime-deploy.hook:/etc/pacman.d/hooks/93-locachy-ime-deploy.hook" \
     "644:89-locachy-pacman-guard.hook:/etc/pacman.d/hooks/89-locachy-pacman-guard.hook" \
+    "644:10-locachy-modules-pre.hook:/etc/pacman.d/hooks/10-locachy-modules-pre.hook" \
+    "644:10-locachy-modules-post.hook:/etc/pacman.d/hooks/10-locachy-modules-post.hook" \
     "644:pam.d/locachy-lock:/etc/pam.d/locachy-lock" \
     "644:pam.d/locachy-lock-fingerprint:/etc/pam.d/locachy-lock-fingerprint" \
     "644:pam.d/locachy-lock-face:/etc/pam.d/locachy-lock-face" \
+    "644:pam.d/locachy-tailnet-ssh:/etc/pam.d/locachy-tailnet-ssh" \
     "644:libinput-gestures.conf:/etc/locachy/libinput-gestures.conf" \
     "644:labwc-rc.xml:/etc/locachy/labwc/rc.xml" \
     "644:container-bus.conf:/usr/local/share/locachy/container-bus.conf" \
     "644:docs-bus.conf:/usr/local/share/locachy/docs-bus.conf"; do
     _mode=${spec%%:*}; _rest=${spec#*:}; _src=${_rest%%:*}; _dst=${_rest#*:}
-    install -D -m "$_mode" "$src/link/$_src" "$_dst"
+    install_file "$_mode" "$src/link/$_src" "$_dst"
 done
 sh "$src/link/install-pkg-tools" "$src"
 user=$(getent passwd 1000 | cut -d: -f1 || true)
 if [ -n "$user" ]; then
-    printf 'Defaults env_keep += "COLORTERM LOCACHY_TTY_MODE"\n%s ALL=(ALL:ALL) ALL\n' "$user" >/etc/sudoers.d/10-locachy-user.new
-    chmod 0440 /etc/sudoers.d/10-locachy-user.new
-    if visudo -cqf /etc/sudoers.d/10-locachy-user.new; then
-        mv /etc/sudoers.d/10-locachy-user.new /etc/sudoers.d/10-locachy-user
+    printf 'Defaults env_keep += "COLORTERM LOCACHY_TTY_MODE"\n%s ALL=(ALL:ALL) ALL\n' "$user" >"$b/10-locachy-user"
+    chmod 0440 "$b/10-locachy-user"
+    if visudo -cqf "$b/10-locachy-user"; then
+        install_file 440 "$b/10-locachy-user" /etc/sudoers.d/10-locachy-user
     else
-        rm -f /etc/sudoers.d/10-locachy-user.new
         echo "make: sudo for $user not set (visudo refused it)" >&2
     fi
 fi
@@ -761,24 +807,29 @@ if grep -qx services-changed "$b/rc-changes" && [ "$(stat -L -c %d:%i / 2>/dev/n
     p1=$(readlink /proc/1/exe 2>/dev/null || true)
     [ "$p1" != /init ] && [ "$p1" != "$lib/init" ] || kill -HUP 1
 fi
-base_fonts ""
+# The fonts and key tables, made in the build directory, then each into its
+# place (programs map them).
+base_fonts "$b/tree/fonts"
+install_tree --keep "$b/tree/fonts" /
 rm -f /usr/local/share/locachy/font-small.psf /usr/local/share/locachy/font-bar.psf
 keymap=$("$lib/locachy-config" rc get --default us keymap)
 keymap=${keymap#keymap=}
 lang=$(sed -n 's/^LANG="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/locale.conf 2>/dev/null | tail -n 1)
-if ! LC_ALL=${lang:-C} "$lib/keytable" "${keymap:-us}" /usr/local/share/locachy/keymap.table; then
+if LC_ALL=${lang:-C} "$lib/keytable" "${keymap:-us}" "$b/keymap.table"; then
+    install_file 644 "$b/keymap.table" /usr/local/share/locachy/keymap.table
+else
     rm -f /usr/local/share/locachy/keymap.table
     echo "make: no key table for keymap ${keymap:-us}: keys type US" >&2
 fi
-mkdir -p /usr/local/share/locachy/keymaps
-rm -f /usr/local/share/locachy/keymaps/*.table
+mkdir -p "$b/tree/keymaps"
 if [ -f /etc/locachy/keyboards.conf ]; then
     for k in $(awk '!/^#/ && NF >= 2 { print $2 }' /etc/locachy/keyboards.conf | sort -u); do
         case $k in .*|*[!A-Za-z0-9._-]*) continue ;; esac
-        LC_ALL=${lang:-C} "$lib/keytable" "$k" "/usr/local/share/locachy/keymaps/$k.table" ||
+        LC_ALL=${lang:-C} "$lib/keytable" "$k" "$b/tree/keymaps/$k.table" ||
             echo "make: no key table for keymap $k (keyboards.conf)" >&2
     done
 fi
+install_tree "$b/tree/keymaps" /usr/local/share/locachy/keymaps
 # The input method's data (Rime), deployed atomically via the shared helper.
 # Its failure is said, not fatal: LOCachy itself is built, and an input method
 # problem must not hold every later install, update or rebuild.
@@ -797,8 +848,34 @@ if [ -x /usr/local/bin/locachy-bar ] && [ -n "$root_id" ] && [ "$root_id" = "$(s
 fi
 if [ "$boot_mode" -eq 1 ]; then
     /usr/local/bin/locachy-boot
-    pacman -Q | sha256sum | cut -c1-16 >"$lib/built-host"
+    pacman -Q | sha256sum | cut -c1-16 >"$b/built-host"
+    install_file 644 "$b/built-host" "$lib/built-host"
     echo "make: $level: init, home, term, settings; boot files made"
 else
     echo "make: $level: home, term, settings and services (process 1 and boot files unchanged)"
+fi
+# On the running system, process 1 looks at what this install replaced
+# (services restart, process 1 replaces itself, a new kernel waits for a full
+# restart): update-scan on its root-only power socket, answered "ok" at once,
+# the outcome in /run/locachy/update-state. A refusal is said, not fatal: the
+# install itself is complete.
+if [ -n "$root_id" ] && [ "$root_id" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null || true)" ] &&
+    [ -S /run/locachy/power.sock ]; then
+    python3 -I - <<'PY' || true
+import socket
+import sys
+
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC) as s:
+        s.settimeout(5)
+        s.connect("/run/locachy/power.sock")
+        s.send(b"update-scan")
+        reply = s.recv(128).decode("utf-8", "replace") or "connection closed"
+except OSError as e:
+    reply = str(e)
+if reply != "ok":
+    sys.exit(f"make: process 1 was not asked to look at what this install replaced ({reply}); "
+             "it takes effect at the latest with the next restart")
+print("make: process 1 looks at what this install replaced (/run/locachy/update-state)")
+PY
 fi

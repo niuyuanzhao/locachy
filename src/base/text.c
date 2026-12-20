@@ -204,6 +204,13 @@ uint32_t theme_mix(uint32_t a, uint32_t b, int amount255)
     return rgb;
 }
 
+int base_hex_nibble(unsigned char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    c |= 32;
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
 int base_percent_path_encode(const char *src, char *out, size_t cap)
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -231,10 +238,9 @@ int base_percent_path_decode(const char *src, char *out, size_t cap)
     if (!cap) return -1;
     for (; *src; src++) {
         unsigned char c = (unsigned char)*src;
-        if (c == '%' && isxdigit((unsigned char)src[1]) && isxdigit((unsigned char)src[2])) {
-            char hex[] = { src[1], src[2], '\0' };
-            c = (unsigned char)strtoul(hex, NULL, 16);
-            src += 2;
+        if (c == '%') {
+            int hi = base_hex_nibble(src[1]), lo;
+            if (hi >= 0 && (lo = base_hex_nibble(src[2])) >= 0) { c = (unsigned char)(hi * 16 + lo); src += 2; }
         }
         if (!c || cap - n <= 1) { out[0] = '\0'; return -1; }
         out[n++] = (char)c;
@@ -272,15 +278,9 @@ int base_hex_decode(const char *hex, uint8_t *out, size_t len)
 {
     if (!hex || len > SIZE_MAX / 2 || strlen(hex) != len * 2 || (len && !out)) return -1;
     for (size_t i = 0; i < len; i++) {
-        unsigned byte = 0;
-        for (int k = 0; k < 2; k++) {
-            unsigned c = (unsigned char)*hex++;
-            if (c >= '0' && c <= '9') c -= '0';
-            else if ((c | 32u) >= 'a' && (c | 32u) <= 'f') c = (c | 32u) - 'a' + 10;
-            else return -1;
-            byte = byte * 16 + c;
-        }
-        out[i] = (uint8_t)byte;
+        int hi = base_hex_nibble(*hex++), lo = base_hex_nibble(*hex++);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)(hi * 16 + lo);
     }
     return 0;
 }

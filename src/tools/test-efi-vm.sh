@@ -63,7 +63,9 @@ cp /efi/EFI/locachy/locachy.efi /efi/EFI/BOOT/BOOTX64.EFI
 install -m755 /source/link/locachy-efi /usr/local/bin/locachy-efi
 install -m755 /source/link/locachy-boot /usr/local/bin/locachy-boot
 install -d -m755 /usr/local/lib/locachy
-install -m644 /source/link/locachy_jobs.py /source/link/locachy_config.py /source/link/locachy_sys.py /usr/local/lib/locachy/
+# locachy_rc.sh: locachy-boot writes process 1's boot target file through it.
+install -m644 /source/link/locachy_jobs.py /source/link/locachy_config.py /source/link/locachy_sys.py \
+    /source/link/locachy_rc.sh /usr/local/lib/locachy/
 python3 - <<'PY'
 import importlib.machinery, importlib.util, subprocess, json
 loader=importlib.machinery.SourceFileLoader('efi','/usr/local/bin/locachy-efi')
@@ -138,6 +140,15 @@ p=Path('/efi/EFI/locachy/locachy-prev.efi').read_bytes()
 assert len(a)>1024*1024 and a==b and p==b'MZ test image\n'
 assert 'LOCachy (Previous)' in Path('/results/image-update.log').read_text()
 print('PASS actual boot image rebuild updates ESP, keeps locachy-prev.efi entry and preserves chosen BootOrder',flush=True)
+# Process 1's boot target names the image now on the ESP, its kernel and the
+# command line ukify put in it (no locachy-tpm here: kexec ruled out, saying why).
+lines=Path('/var/lib/locachy/boot-target').read_text().splitlines()
+keys=[l.split('=',1)[0] for l in lines]
+values=dict(l.split('=',1) for l in lines)
+assert keys==['release','uki','cmdline','kexec','kexec_reason'], lines
+assert values['uki']=='/efi/EFI/locachy/locachy.efi' and Path('/usr/lib/modules',values['release'],'vmlinuz').is_file(), lines
+assert 'net.ifnames=0' in values['cmdline'] and values['kexec']=='0' and values['kexec_reason'], lines
+print('PASS boot target: release, uki and cmdline of the published image',flush=True)
 PY
 printf 'PASS EFI VM complete\n'
 CHECKS

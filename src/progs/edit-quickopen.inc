@@ -349,10 +349,8 @@ static void quick_open(void)
      * view; then the line and column after the text's ":". */
     if (open_idx >= 0 && open_idx < qo.nshown) {
         struct qo_entry *e = &qo.e[qo.shown[open_idx]];
-        struct doc *d = e->doc;
-        int alive = 0;
-        for (int k = 0; d && k < ndocs; k++) alive |= docs[k] == d;
-        if (alive) { show_doc(active, d); follow_project(); }
+        struct doc *d = live_document(e->doc);
+        if (d) { show_doc(active, d); follow_project(); }
         else if (e->path[0]) d = open_file(e->path);
         struct tab *t = cur_tab();
         const char *colon = strchr(query, ':');

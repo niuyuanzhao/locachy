@@ -1337,7 +1337,7 @@ static bool test_history_persistence_and_corruption(void)
     set_clock(t0 + 4000, 4100.0);
     CHECK(record_snapshot(1) == 1);
     CHECK(case_get_int("sys/BAT0/charge_control_end_threshold") == 80);
-    handle_shutdown();
+    handle_low_power(BAT_LOW_POWER_SHUTDOWN);
     CHECK(case_get_int("sys/BAT0/charge_control_start_threshold") == 55);
     CHECK(case_get_int("sys/BAT0/charge_control_end_threshold") == 85);
 
@@ -1677,7 +1677,7 @@ static bool test_sw_lifecycle_and_polling(void)
     CHECK(record_snapshot(1) == 1);
     CHECK(case_get_line("sys/BAT0/charge_behaviour", line, sizeof line) &&
           strcmp(line, "auto [inhibit-charge]") == 0);
-    handle_suspend_flush();
+    handle_low_power(BAT_LOW_POWER_SUSPEND);
     CHECK(case_get_line("sys/BAT0/charge_behaviour", line, sizeof line) &&
           strcmp(line, "[auto] inhibit-charge") == 0);
     CHECK(!case_exists(baseline));
@@ -1691,7 +1691,7 @@ static bool test_sw_lifecycle_and_polling(void)
     /* A release the readback does not confirm acknowledges "error" and marks the slot. */
     case_put_txt("sys/BAT0/charge_behaviour", "auto [inhibit-charge]\n");
     g_behav_fail_readback = 1;
-    handle_suspend_flush();
+    handle_low_power(BAT_LOW_POWER_SUSPEND);
     g_behav_fail_readback = 0;
     CHECK(case_get_line("hist/suspend-ack", ack, sizeof ack) &&
           strcmp(ack + strlen(ack) - 6, " error") == 0);
@@ -1707,7 +1707,7 @@ static bool test_sw_lifecycle_and_polling(void)
     CHECK(case_get_line("sys/BAT0/charge_behaviour", line, sizeof line) &&
           strcmp(line, "auto [inhibit-charge]") == 0);
     CHECK(case_exists(baseline));
-    handle_shutdown();
+    handle_low_power(BAT_LOW_POWER_SHUTDOWN);
     CHECK(case_get_line("sys/BAT0/charge_behaviour", line, sizeof line) &&
           strcmp(line, "[auto] inhibit-charge") == 0);
     CHECK(!case_exists(baseline));
@@ -1721,7 +1721,7 @@ static bool test_sw_lifecycle_and_polling(void)
     CHECK(record_snapshot(1) == 1);
     CHECK(case_get_line("sys/BAT0/charge_behaviour", line, sizeof line) &&
           strcmp(line, "auto [inhibit-charge]") == 0);
-    handle_shutdown();
+    handle_low_power(BAT_LOW_POWER_SHUTDOWN);
     CHECK(case_get_line("sys/BAT0/charge_behaviour", line, sizeof line) &&
           strcmp(line, "[auto] inhibit-charge") == 0);
     CHECK(!case_exists(baseline));

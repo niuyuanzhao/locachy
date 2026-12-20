@@ -75,7 +75,7 @@ static void undo_all(struct doc *d, int *steps)
 {
     size_t c, a;
     *steps = 0;
-    while (doc_undo(d, &c, &a)) {
+    while (doc_history_step(d, DOC_UNDO,&c, &a)) {
         (*steps)++;
     }
 }
@@ -131,52 +131,52 @@ static void test_undo(void)
     at = type(&d, at, " ");
     at = type(&d, at, "c");
     CHECK(d.count == 1 && doc_modified(&d));
-    CHECK(doc_undo(&d, &c, &a) && text_is(&d.buf, "") && c == 0);
-    CHECK(doc_redo(&d, &c, &a) && text_is(&d.buf, "ab c") && c == 4);
+    CHECK(doc_history_step(&d, DOC_UNDO,&c, &a) && text_is(&d.buf, "") && c == 0);
+    CHECK(doc_history_step(&d, DOC_REDO,&c, &a) && text_is(&d.buf, "ab c") && c == 4);
     puts("PASS undo: typed characters, a space among them, are one step (KateUndoGroup::merge)");
 
     at = type(&d, at, "\n");
     at = type(&d, at, "d");
     at = type(&d, at, "e");
     CHECK(d.count == 3);
-    CHECK(doc_undo(&d, &c, &a) && text_is(&d.buf, "ab c\n"));
-    CHECK(doc_undo(&d, &c, &a) && text_is(&d.buf, "ab c"));
-    CHECK(doc_redo(&d, &c, &a) && doc_redo(&d, &c, &a) && text_is(&d.buf, "ab c\nde"));
+    CHECK(doc_history_step(&d, DOC_UNDO,&c, &a) && text_is(&d.buf, "ab c\n"));
+    CHECK(doc_history_step(&d, DOC_UNDO,&c, &a) && text_is(&d.buf, "ab c"));
+    CHECK(doc_history_step(&d, DOC_REDO,&c, &a) && doc_history_step(&d, DOC_REDO,&c, &a) && text_is(&d.buf, "ab c\nde"));
     at = backspace(&d, at);
     at = backspace(&d, at);
     CHECK(d.count == 4 && text_is(&d.buf, "ab c\n"));
     at = type(&d, at, "f");
     CHECK(d.count == 5);
-    CHECK(doc_undo(&d, &c, &a) && doc_undo(&d, &c, &a) && text_is(&d.buf, "ab c\nde"));
-    CHECK(doc_redo(&d, &c, &a) && doc_redo(&d, &c, &a) && text_is(&d.buf, "ab c\nf"));
+    CHECK(doc_history_step(&d, DOC_UNDO,&c, &a) && doc_history_step(&d, DOC_UNDO,&c, &a) && text_is(&d.buf, "ab c\nde"));
+    CHECK(doc_history_step(&d, DOC_REDO,&c, &a) && doc_history_step(&d, DOC_REDO,&c, &a) && text_is(&d.buf, "ab c\nf"));
     puts("PASS undo: a line break, Backspaces and typing after them are steps of their own");
 
     doc_safe_point(&d); /* the cursor moved */
     at = type(&d, at, "g");
     CHECK(d.count == 6);
-    CHECK(doc_undo(&d, &c, &a) && text_is(&d.buf, "ab c\nf"));
+    CHECK(doc_history_step(&d, DOC_UNDO,&c, &a) && text_is(&d.buf, "ab c\nf"));
     at = buffer_length(&d.buf);
     at = type(&d, at, "x");
-    CHECK(d.count == 6 && !doc_redo(&d, &c, &a) && text_is(&d.buf, "ab c\nfx"));
+    CHECK(d.count == 6 && !doc_history_step(&d, DOC_REDO,&c, &a) && text_is(&d.buf, "ab c\nfx"));
     puts("PASS undo: a cursor move ends the step (undoSafePoint); a new edit after undo drops the redo");
 
     doc_mark_saved(&d);
     CHECK(!doc_modified(&d));
     at = type(&d, at, "y");
     CHECK(doc_modified(&d) && d.count == 7); /* not merged into the saved step */
-    CHECK(doc_undo(&d, &c, &a) && !doc_modified(&d));
-    CHECK(doc_redo(&d, &c, &a) && doc_modified(&d));
-    CHECK(doc_undo(&d, &c, &a) && doc_undo(&d, &c, &a) && doc_modified(&d));
+    CHECK(doc_history_step(&d, DOC_UNDO,&c, &a) && !doc_modified(&d));
+    CHECK(doc_history_step(&d, DOC_REDO,&c, &a) && doc_modified(&d));
+    CHECK(doc_history_step(&d, DOC_UNDO,&c, &a) && doc_history_step(&d, DOC_UNDO,&c, &a) && doc_modified(&d));
     puts("PASS undo: saving is a safe point, undo and redo back to it make the document unmodified");
 
     /* Replace all: one step, undone and redone. */
-    doc_set_text(&d, "one two one", 11);
+    doc_set_text(&d, "one two one", 11, DOC_TEXT_COPY);
     char one[] = "1", three[] = "111";
     struct replacement r[] = { { 0, 3, one, 1 }, { 8, 3, three, 3 } };
     CHECK(doc_replace_many(&d, r, 2) == 0 && text_is(&d.buf, "1 two 111") && d.count == 1);
     CHECK(r[0].text == one && r[1].text == three && r[0].len == 1 && r[1].at == 6);
-    CHECK(doc_undo(&d, &c, &a) && text_is(&d.buf, "one two one"));
-    CHECK(doc_redo(&d, &c, &a) && text_is(&d.buf, "1 two 111"));
+    CHECK(doc_history_step(&d, DOC_UNDO,&c, &a) && text_is(&d.buf, "one two one"));
+    CHECK(doc_history_step(&d, DOC_REDO,&c, &a) && text_is(&d.buf, "1 two 111"));
     undo_all(&d, &steps);
     CHECK(steps == 1);
     doc_free(&d);
@@ -310,7 +310,7 @@ static void test_files(void)
     snprintf(path, sizeof path, "%s/hello", dir);
     put(path, "hello\n", 6, 0644, 1);
     CHECK(file_digest(path, dg) == 0);
-    file_digest_hex(dg, hex);
+    base_hex_encode(dg, DIGEST_SIZE, hex);
     CHECK(strcmp(hex, "ce013625030ba8dba906f756967f9e9ca394464a") == 0);
     puts("PASS checksum: git's blob SHA-1, as KTextEditor's");
 

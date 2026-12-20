@@ -51,9 +51,10 @@ int clipboard_request(struct clipboard_message *message, int *fd, int timeout_ms
     int sock = base_unix_connect(path, SOCK_SEQPACKET | SOCK_NONBLOCK, &deadline);
     if (sock < 0) return CLIPBOARD_FAILED;
     const struct iovec iov = { message, sizeof *message };
-    struct base_packet_spec spec = { .max_bytes = sizeof *message, .max_fds = *fd >= 0,
+    int sending = fd && *fd >= 0;
+    struct base_packet_spec spec = { .max_bytes = sizeof *message, .max_fds = sending,
                                      .deadline = &deadline, .flags = BP_STRICT_CMSG };
-    int sent = base_packet_sendv(sock, &iov, 1, fd, *fd >= 0, &spec);
+    int sent = base_packet_sendv(sock, &iov, 1, fd, sending, &spec);
     /* The original one-FD control buffer could also hold one FD in its
      * alignment padding. Keep the first and close any such extra FD. */
     int fds[(CMSG_SPACE(sizeof(int)) - CMSG_LEN(0)) / sizeof(int)];
@@ -69,11 +70,12 @@ int clipboard_request(struct clipboard_message *message, int *fd, int timeout_ms
     for (size_t i = 1; i < packet.nfds; i++) close(fds[i]);
     if (n != sizeof *message || message->version != CLIPBOARD_VERSION || message->status > CLIPBOARD_FAILED) {
         if (received >= 0) close(received);
-        if (n == sizeof *message && message->version == CLIPBOARD_VERSION) *fd = -1;
+        if (fd && n == sizeof *message && message->version == CLIPBOARD_VERSION) *fd = -1;
         errno = EPROTO;
         return CLIPBOARD_FAILED;
     }
-    *fd = received;
+    if (fd) *fd = received;
+    else if (received >= 0) close(received);
     return (int)message->status;
 }
 
@@ -157,18 +159,13 @@ int clipboard_clear(int primary)
     }
     struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_CLEAR,
         .selection = primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR };
-    int fd = -1;
-    int result = clipboard_request(&m, &fd, CLIPBOARD_TIMEOUT_MS);
-    if (fd >= 0) close(fd);
-    return result;
+    return clipboard_request(&m, NULL, CLIPBOARD_TIMEOUT_MS);
 }
 
 int clipboard_sync(uint64_t *generation)
 {
     struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_SYNC };
-    int fd = -1;
-    int result = clipboard_request(&m, &fd, CLIPBOARD_TIMEOUT_MS);
-    if (fd >= 0) close(fd);
+    int result = clipboard_request(&m, NULL, CLIPBOARD_TIMEOUT_MS);
     *generation = m.generation;
     return result;
 }
@@ -177,10 +174,7 @@ int clipboard_check(uint64_t generation)
 {
     struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_CHECK,
         .generation = generation };
-    int fd = -1;
-    int result = clipboard_request(&m, &fd, CLIPBOARD_TIMEOUT_MS);
-    if (fd >= 0) close(fd);
-    return result;
+    return clipboard_request(&m, NULL, CLIPBOARD_TIMEOUT_MS);
 }
 
 static int guard_message(int socket, const char *text, int directory, const char *expected,
@@ -212,9 +206,7 @@ int clipboard_freeze(const char *cgroup)
     int left = base_deadline_left_ms(&deadline);
     if (left <= 0) goto done;
     struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_SYNC };
-    int received = -1;
-    result = clipboard_request(&m, &received, left < CLIPBOARD_TIMEOUT_MS ? left : CLIPBOARD_TIMEOUT_MS);
-    if (received >= 0) close(received);
+    result = clipboard_request(&m, NULL, left < CLIPBOARD_TIMEOUT_MS ? left : CLIPBOARD_TIMEOUT_MS);
     if (result != CLIPBOARD_OK) goto done;
     result = CLIPBOARD_FAILED;
     /* The compositor writes freeze only while the gate transaction exists;
@@ -228,9 +220,7 @@ int clipboard_freeze(const char *cgroup)
          * does not know RESTORE). */
         struct clipboard_message r = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_RESTORE,
             .generation = m.generation };
-        int none = -1;
-        clipboard_request(&r, &none, CLIPBOARD_TIMEOUT_MS);
-        if (none >= 0) close(none);
+        clipboard_request(&r, NULL, CLIPBOARD_TIMEOUT_MS);
     }
 done:
     if (socket_fd >= 0) close(socket_fd);

@@ -1,5 +1,7 @@
 /* Battery status from temporary power_supply fixtures, or --live read-only;
- * the CPU temperature sensor choice from temporary hwmon and thermal fixtures. */
+ * the CPU temperature sensor choice from temporary hwmon and thermal fixtures;
+ * the update taking effect (update-state.h) from fixture state files, as the
+ * top bar's block and its compact line show it. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -17,8 +19,11 @@ static const char *thermal_dir = "/nonexistent";
 #define THERMAL_CLASS_DIR thermal_dir
 /* No rc.conf: rc_has finds nothing, never the host's file. */
 #define RC_CONF "/nonexistent/locachy-test-rc.conf"
+static char update_fixture[1100] = "/nonexistent/update-state";
+#define STATUS_UPDATE_STATE update_fixture
 #include "../base/rc.c"
 #include "../base/status.c"
+#include "../base/update-state.c"
 #include "../base/power-supply.c"
 #include "i18n-stub.h"
 
@@ -80,6 +85,98 @@ static void check(const char *battery, const char *power)
         fprintf(stderr, "got %s | %s, expected %s | %s\n", fields.battery, fields.power, battery, power);
     assert(strcmp(fields.battery, battery) == 0);
     assert(strcmp(fields.power, power) == 0);
+}
+
+/* The update state file text (NULL: none) as read, and as the top bar's
+ * block shows it: what base_update_state returns, its step, the title and
+ * the detail. */
+static void update_case(const char *text, int want_ret, enum update_step want_step, const char *top, const char *detail)
+{
+    unlink(update_fixture);
+    if (text) {
+        FILE *f = fopen(update_fixture, "w");
+        assert(f && fputs(text, f) >= 0 && fclose(f) == 0);
+    }
+    struct update_state s;
+    char t[24], d[48];
+    int ret = base_update_state(update_fixture, &s);
+    base_update_badge(&s, t, sizeof t, d, sizeof d);
+    if (ret != want_ret || s.step != want_step || strcmp(t, top) || strcmp(d, detail)) {
+        printf("FAIL update state %s: got %d, step %d, \"%s\" / \"%s\"; expected %d, step %d, \"%s\" / \"%s\"\n",
+               text ? text : "(no file)", ret, (int)s.step, t, d, want_ret, (int)want_step, top, detail);
+        exit(1);
+    }
+}
+
+static void update_cases(const char *root)
+{
+    int n = snprintf(update_fixture, sizeof update_fixture, "%s/update-state", root);
+    assert(n > 0 && (size_t)n < sizeof update_fixture);
+    update_case(NULL, 0, UPDATE_NONE, "", "");
+    update_case("state=idle\r\nrestarted=\n", 1, UPDATE_IDLE, "", "");
+    update_case("state=services\nrestarted=network\nstale_programs=foot,firefox\n", 1, UPDATE_SERVICES, "Update", "2 to reopen");
+    update_case("state=services\nrestarted=network\nstale_programs=\n", 1, UPDATE_SERVICES, "Update", "services restarted");
+    update_case("state=waiting_init\nblockers=job:pkg-apply\n", 1, UPDATE_WAITING_INIT, "Update", "waiting for 1");
+    update_case("state=waiting_init\nblockers=\n", 1, UPDATE_WAITING_INIT, "Update", "pending");
+    update_case("state=waiting_restart\nkernel=6.14.2 6.14.3\nrestart_why=kernel\nmethod=kexec\n"
+                "blockers=program:foot,,ssh:nyz,compute:env-dev\n", 1, UPDATE_WAITING_RESTART, "Update", "waiting for 3");
+    update_case("state=swapping\nmethod=reboot\n", 1, UPDATE_SWAPPING, "Update", "switching");
+    update_case("state=failed\nerror=execve failed: Exec format error\n", 1, UPDATE_FAILED, "Update", "failed");
+    update_case("state=later\n", -1, UPDATE_UNREADABLE, "Update", "state unknown");
+    update_case("state=idle \n", -1, UPDATE_UNREADABLE, "Update", "state unknown");
+    update_case("no state here\n\x01\x02\n=idle\n", -1, UPDATE_UNREADABLE, "Update", "state unknown");
+    update_case("", -1, UPDATE_UNREADABLE, "Update", "state unknown");
+    puts("PASS update state: none without a file, nothing when idle; services, waiting_init, waiting_restart, "
+         "swapping and failed as the bar's block; an unknown state, an empty or a garbled file: state unknown");
+
+    /* Every field as written: the rest of the line after the first '=';
+     * unknown keys ignored; a list counted whole though cut to its buffer. */
+    FILE *f = fopen(update_fixture, "w");
+    assert(f);
+    fputs("# process 1's\nfuture=ignored\nstate=waiting_restart\nkernel=6.14.2-1-cachyos 6.14.3-1-cachyos\n"
+          "restart_why=service:system_bus\nmethod=reboot\nmethod_reason=kexec would not keep the TPM unlock (PCR 11)\n"
+          "error=a=b\nblockers=", f);
+    for (int i = 0; i < 300; i++) fprintf(f, "%sprogram:p%d", i ? "," : "", i);
+    fputs("\n", f);
+    assert(fclose(f) == 0);
+    struct update_state s;
+    assert(base_update_state(update_fixture, &s) == 1 && s.step == UPDATE_WAITING_RESTART && !s.manual);
+    assert(!strcmp(s.kernel, "6.14.2-1-cachyos 6.14.3-1-cachyos") && !strcmp(s.restart_why, "service:system_bus"));
+    assert(!strcmp(s.method, "reboot") && !strcmp(s.method_reason, "kexec would not keep the TPM unlock (PCR 11)"));
+    assert(!strcmp(s.error, "a=b") && s.nblockers == 300 && !strncmp(s.blockers, "program:p0,program:p1,", 22));
+    assert(s.written.tv_sec > 0);
+    char t[24], d[48], line[2048];
+    base_update_badge(&s, t, sizeof t, d, sizeof d);
+    assert(!strcmp(d, "waiting for 300"));
+    base_update_line(&s, line, sizeof line);
+    static const char start[] = "Update: service system_bus changed (it does not restart while you work); a full restart "
+                                "(kexec would not keep the TPM unlock (PCR 11)) once nothing of yours is open. Waiting for: "
+                                "program p0, program p1, ";
+    assert(!strncmp(line, start, sizeof start - 1));
+    puts("PASS update state fields: values whole after the first '=', unknown keys ignored, 300 blockers counted");
+
+    /* A directory where the file should be: cannot be read, said so. */
+    unlink(update_fixture);
+    assert(mkdir(update_fixture, 0700) == 0);
+    assert(base_update_state(update_fixture, &s) == -1 && s.step == UPDATE_UNREADABLE);
+    assert(rmdir(update_fixture) == 0);
+
+    /* The compact line (a small bar) carries the block first; nothing when idle. */
+    char out[512];
+    f = fopen(update_fixture, "w");
+    assert(f && fputs("state=waiting_restart\nblockers=program:foot,ssh:nyz\n", f) >= 0 && fclose(f) == 0);
+    base_status(NULL, out, sizeof out);
+    assert(!strncmp(out, "Update: waiting for 2  |  ", 26));
+    struct status_fields fl;
+    (void)base_status_fields(&fl);
+    assert(!strcmp(fl.update, "Update") && !strcmp(fl.update_detail, "waiting for 2"));
+    f = fopen(update_fixture, "w");
+    assert(f && fputs("state=idle\n", f) >= 0 && fclose(f) == 0);
+    base_status(NULL, out, sizeof out);
+    assert(!strstr(out, "Update"));
+    assert(base_status_fields(&fl) == 1 && !fl.update[0] && !fl.update_detail[0]);
+    unlink(update_fixture);
+    puts("PASS update in the status: the compact line and the bar's fields while not idle, nothing when idle");
 }
 
 int main(int argc, char **argv)
@@ -252,6 +349,8 @@ int main(int argc, char **argv)
     check_temp(30, "");
     check_temp(61, "44°C");
     puts("PASS CPU temperature: blank without a sensor; probed again after 60 s, not on every poll");
+
+    update_cases(root);
     puts("ALL PASSED");
     return 0;
 }

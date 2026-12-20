@@ -247,6 +247,56 @@ A running pacman (its database lock) or a running build keeps its cache as
 it is; the next Apply cleans it. The last installed archive of each local
 package stays in `last-good`, which Apply keeps for rolling back.
 
+## When an update takes effect
+
+An update takes effect by itself; nobody has to choose when to restart.
+When a system job ends (an Apply, a package or kernel change), process 1
+looks for what still runs from files the update replaced, and acts on it:
+
+- **Services** whose files changed restart at once.
+- **Process 1** itself, when its program changed and the kernel did not, is
+  replaced in place: the new program takes over everything that runs.
+  Containers, open programs and screens (the shared display, the extended
+  display, the lock screen), SSH sessions and compute environments stay as
+  they are; nothing closes or pauses. It waits only while a system job runs,
+  a screen or input handover is under way, or the lock screen is starting or
+  stopping, and is replaced the moment that ends.
+- **A new kernel**, or a change to a service that cannot restart while you
+  work, needs a system restart. The two message buses are such services
+  (restarting one cuts every program's connection); rc.conf declares them
+  with `live_restart_session_bus="0"` and `live_restart_system_bus="0"`. The
+  restart waits until nothing of yours is open: programs and containers, SSH
+  sessions, compute environments, system jobs. Then it switches to the new
+  kernel directly (kexec: a fast switch, without the firmware), or restarts
+  fully through the firmware when the setting below asks for that, when kexec
+  could not keep the disk's automatic unlock (the TPM sealed to PCR 11 with
+  your own Secure Boot keys), or when kexec fails. Until then the running
+  kernel keeps working, its modules included.
+- **Your programs** still on old files are not closed: they use the new
+  version from their next start, and are named until then.
+
+Nothing is stopped or killed to make an update take effect.
+
+Two settings, in Settings → Software & Updates → Software Update, are
+written in rc.conf with their defaults:
+
+| Setting | rc.conf | Values |
+|---|---|---|
+| Updates take effect | `update_apply="all"` | `all`: all of the above by itself; `services`: only services restart by themselves, process 1 and a new kernel wait for a restart by hand; `off`: nothing restarts by itself |
+| System restart for updates | `kernel_swap="kexec"` | `kexec`: a fast switch where the machine allows it; `reboot`: always a full restart through the firmware |
+
+What is still pending is shown whatever the setting. The top bar has an
+**Update** block while something waits (how many things it waits for,
+switching, or failed). Home's header names the pending step and what it waits
+for, as words: a system job, a screen handover, the lock screen, a program, a
+container, an SSH session, a compute environment. packages shows the same line
+above the plan, and after an Apply its outcome: still being checked until
+process 1 has looked after the job, then the services restarted, process 1
+replaced or waiting, a restart and what it waits for, or the failure and its
+reason. `locachy-pkg status` prints it, and an Apply prints it at its end.
+They all read `/run/locachy/update-state`, which process 1 alone writes, and
+show only what it says.
+
 ## If the running updater cannot check
 
 Check looks for a newer LOCachy source before anything else. When one is

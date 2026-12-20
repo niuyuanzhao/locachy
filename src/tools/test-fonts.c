@@ -175,7 +175,7 @@ int main(int argc, char **argv)
 
     struct font_set *mono = font_set_new(library, "monospace", 0, 0);
     assert(mono && !mono->sorted); /* nothing is read until a face is wanted */
-    FT_Face primary = font_set_primary(mono);
+    FT_Face primary = font_set_face(mono, 0, 0, NULL);
     assert(primary && primary->family_name);
     printf("%s: monospace is %s %s\n", name, primary->family_name, primary->style_name);
     assert(strcmp(primary->family_name, primary_family) == 0);
@@ -212,7 +212,7 @@ int main(int argc, char **argv)
     assert(!font_set_face(mono, 0x10FFFE, 20, &glyph) && glyph == 0 && seen_font(mono, 0x10FFFE) == -1);
     /* An unknown family still gives fontconfig's best match, never nothing. */
     struct font_set *unknown = font_set_new(library, "No Such Family 7f3a", 0, 0);
-    assert(font_set_primary(unknown));
+    assert(font_set_face(unknown, 0, 0, NULL));
     font_set_free(unknown);
     font_set_free(mono);
     FT_Done_FreeType(library);

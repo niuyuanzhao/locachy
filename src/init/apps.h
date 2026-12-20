@@ -3,6 +3,7 @@
 #define LOCACHY_APPS_H
 
 #include <stddef.h>
+#include <stdio.h>
 #include <sys/types.h>
 #include <poll.h>
 
@@ -59,5 +60,15 @@ int apps_request(const char *action, const char *name, const char *target, char 
  * window. Process 1 validates the filesystem target and controls the launch;
  * repeated settings requests update the page without a second instance. */
 int apps_window_open(const char *program, const char *target, char *why, size_t size);
+
+/* Process 1 replacing itself (reexec.h): the containers and native windows
+ * with their launchers, request pipes and session owner channels, as record
+ * lines "a.N.KEY", "w.N.KEY" and "apps.KEY". apps_reexec_line takes one line
+ * read back (apps_init first): 1 if it was the applications', else 0. */
+void apps_reexec_save(FILE *out);
+int apps_reexec_line(const char *object, const char *key, const char *value);
+/* Every application with something running (its launcher or its cgroup;
+ * an unknown occupancy counts as running); kind is "program" or "container". */
+void apps_open_each(void (*each)(void *ctx, const char *kind, const char *name), void *ctx);
 
 #endif

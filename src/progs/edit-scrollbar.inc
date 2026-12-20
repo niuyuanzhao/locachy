@@ -25,29 +25,27 @@
 #define C_SLIDER       theme_rgb(THEME_DIM, 0x5A6068)
 enum { LINE_MODIFIED = 1, LINE_SAVED = 2 };
 
-/* What a view's mini-map was drawn from, the cache's key: compared whole with
- * memcmp, so every key is zeroed before its fields are set (no padding noise). */
-struct minimap_key {
+/* Geometry and content shared by both scroll overlays. Colours and mark
+ * generations are extra dependencies of their respective caches. */
+struct scroll_cache_key {
     const struct doc *doc;
     unsigned long version;
     size_t total;
-    int rows, cols, h, width, light;
     uint64_t folds;
+    int rows, cols, h, width, light;
 };
 /* The mini-map's colours, cached for a view until its document, size, or scheme changes. */
 static struct minimap_cache {
-    struct minimap_key key;
+    struct scroll_cache_key key;
     uint32_t *cells;         /* rows x cols, the margin column's included */
     unsigned char *marks;    /* rows: LINE_* of its lines */
 } minimap_cache[MAX_SPACES];
 
 struct scroll_marks_key {
-    const struct doc *doc;
-    unsigned long version, hl_gen, bm_gen;
+    struct scroll_cache_key view;
+    unsigned long hl_gen, bm_gen;
     const size_t *hl_ptr;
-    size_t nhl, nbookmarks, total;
-    uint64_t folds;
-    int rows, h, width;
+    size_t nhl, nbookmarks;
     uint32_t c_text, c_bookmark;
 };
 static struct scroll_marks_cache {
@@ -176,10 +174,7 @@ static void marks_moved(struct doc *d, size_t at, size_t removed, size_t inserte
     anchors_mark(d, &u->lines, line_of(d, at), line_of(d, end), LINE_MODIFIED);
     if (!d->open && !doc_modified(d)) { u->lines_restore = 1; u->restore_done = d->done; }
     else if (!d->open) u->lines_restore = 0;
-    if (d->open) {
-        static long edit_clock;
-        u->edited = ++edit_clock; /* the Documents list's edit history */
-    }
+    if (d->open) u->edited = ++edit_clock; /* the Documents list's edit history */
 }
 
 static void marks_free(struct doc *d)
@@ -187,7 +182,7 @@ static void marks_free(struct doc *d)
     struct docui *u = ui_of(d);
     for (int s = 0; s < MAX_SPACES; s++) {
         if (scroll_index[s].doc == d) { free(scroll_index[s].at); memset(&scroll_index[s], 0, sizeof scroll_index[s]); }
-        if (scroll_marks_cache[s].key.doc == d) scroll_marks_cache[s].key.doc = NULL;
+        if (scroll_marks_cache[s].key.view.doc == d) scroll_marks_cache[s].key.view.doc = NULL;
         if (minimap_cache[s].key.doc == d) minimap_cache[s].key.doc = NULL;
     }
     struct anchors *all[] = { &u->bookmarks, &u->lines, &u->saved_lines };
@@ -406,21 +401,20 @@ static void scroll_row_range(const struct tab *t, const struct scroll_geom *g, s
     }
 }
 
-static const uint32_t *scroll_marks_cached(int s, struct tab *t, const struct scroll_geom *g, int rows)
+static const uint32_t *scroll_marks_cached(int s, struct tab *t, const struct scroll_geom *g,
+                                            const struct scroll_cache_key *view)
 {
+    int rows = view->rows;
     if (rows <= 0) return NULL;
     struct scroll_marks_cache *mc = &scroll_marks_cache[s];
     struct doc *d = t->doc;
     struct docui *u = ui_of(d);
     struct scroll_marks_key key;
-    memset(&key, 0, sizeof key); /* compared whole, as struct minimap_key */
-    key.doc = d; key.version = u->version; key.hl_gen = u->hl_gen; key.bm_gen = u->bm_gen;
-    key.hl_ptr = u->hl; key.nhl = u->nhl; key.nbookmarks = u->bookmarks.n; key.total = g->total;
-    const struct edit_folding *f = g->width ? NULL : fold_sync(t);
-    size_t hidden = f && f->live ? f->nhidden : 0;
-    key.folds = g->width ? scroll_index[s].folds :
-                hidden ? base_fnv1a(0, f->hidden, hidden * sizeof *f->hidden) : 0;
-    key.rows = rows; key.h = g->h; key.width = g->width; key.c_text = C_TEXT; key.c_bookmark = C_BOOKMARK;
+    memset(&key, 0, sizeof key);
+    memcpy(&key.view, view, sizeof *view);
+    key.hl_gen = u->hl_gen; key.bm_gen = u->bm_gen;
+    key.hl_ptr = u->hl; key.nhl = u->nhl; key.nbookmarks = u->bookmarks.n;
+    key.c_text = C_TEXT; key.c_bookmark = C_BOOKMARK;
     if (mc->marks && memcmp(&mc->key, &key, sizeof key) == 0) return mc->marks;
     if (rows > mc->cap) {
         uint32_t *buf = realloc(mc->marks, (size_t)rows * sizeof *buf);
@@ -451,8 +445,15 @@ static void draw_scrollbar(int s, struct tab *t)
     if (!scroll_cols(s, t)) return;
     struct scroll_geom g;
     scroll_geometry(s, t, &g);
+    struct scroll_cache_key key;
+    memset(&key, 0, sizeof key); /* cache keys are compared bytewise */
+    key.doc = t->doc; key.version = ui_of(t->doc)->version; key.total = g.total;
+    key.rows = g.doc_rows; key.cols = g.w; key.h = g.h; key.width = g.width;
+    key.light = theme_is_light(); key.folds = g.width ? scroll_index[s].folds : 0;
+    const struct edit_folding *f = !g.width && (t->minimap || t->marks) ? fold_sync(t) : NULL;
+    if (f && f->live && f->nhidden) key.folds = base_fnv1a(0, f->hidden, f->nhidden * sizeof *f->hidden);
     if (!t->minimap) {
-        const uint32_t *mark = t->marks ? scroll_marks_cached(s, t, &g, g.h) : NULL;
+        const uint32_t *mark = t->marks ? scroll_marks_cached(s, t, &g, &key) : NULL;
         for (int r = 0; r < g.h; r++) {
             int on = r >= g.slider_a && r < g.slider_b;
             uint32_t bg = on ? C_SLIDER : C_GROOVE, m = mark ? mark[r] : 0;
@@ -464,11 +465,6 @@ static void draw_scrollbar(int s, struct tab *t)
         return;
     }
     struct minimap_cache *c = &minimap_cache[s];
-    struct minimap_key key;
-    memset(&key, 0, sizeof key);
-    key.doc = t->doc; key.version = ui_of(t->doc)->version; key.total = g.total;
-    key.rows = g.doc_rows; key.cols = g.w; key.h = g.h; key.width = g.width;
-    key.light = theme_is_light(); key.folds = g.width ? scroll_index[s].folds : 0;
     if (!c->cells || memcmp(&c->key, &key, sizeof key) != 0) {
         struct doc *d = t->doc;
         struct docui *u = ui_of(d);
@@ -533,7 +529,7 @@ static void draw_scrollbar(int s, struct tab *t)
             c->key = key; c->cells = out; c->marks = marks;
         } else { free(out); free(marks); }
     }
-    const uint32_t *mark = t->marks ? scroll_marks_cached(s, t, &g, g.doc_rows) : NULL;
+    const uint32_t *mark = t->marks ? scroll_marks_cached(s, t, &g, &key) : NULL;
     uint32_t slider = theme_mix(C_BG, C_FOCUS, 50); /* the slider: the highlight colour, alpha 50 */
     for (int r = 0; r < g.h; r++) {
         int on = r >= g.slider_a && r < g.slider_b, in_doc = r < g.doc_rows && c->cells;
@@ -557,9 +553,18 @@ static void draw_scrollbar(int s, struct tab *t)
 
 static int scroll_pointer(int id, const struct pointer_event *e)
 {
-    if (id < HIT_SCROLL || id >= HIT_SCROLL + MAX_SPACES || (e->button != BTN_LEFT && e->button != BTN_MIDDLE)) {
-        return 0;
+    int thumb_button = e->button == BTN_LEFT || e->button == BTN_MIDDLE;
+    if (capture == CAP_SCROLL) {
+        struct tab *t = tab_of(scroll_drag.space);
+        if (!t || (thumb_button && !e->pressed)) capture = CAP_NONE;
+        else if (!e->button && !e->gesture && !e->wheel && !e->hwheel && scroll_drag.max) {
+            double per_row = (double)(scroll_drag.max + scroll_drag.page) / scroll_drag.rows;
+            long delta = (long)((e->row - scroll_drag.row) * per_row);
+            scroll_to(scroll_drag.space, t, (long)scroll_drag.value + delta);
+        }
+        return 1;
     }
+    if (!e->pressed || !thumb_button || id < HIT_SCROLL || id >= HIT_SCROLL + MAX_SPACES) return 0;
     int s = id - HIT_SCROLL;
     struct tab *t = tab_of(s);
     preview_hide(); /* a press takes the text preview away */
@@ -582,23 +587,6 @@ static int scroll_pointer(int id, const struct pointer_event *e)
         .max = g.max, .page = g.page, .value = g.value };
     active = s;
     capture = CAP_SCROLL;
-    return 1;
-}
-
-static int scroll_dragging(const struct pointer_event *e)
-{
-    if (capture != CAP_SCROLL) return 0;
-    struct tab *t = tab_of(scroll_drag.space);
-    if (!t || ((e->button == BTN_LEFT || e->button == BTN_MIDDLE) && !e->pressed)) {
-        capture = CAP_NONE;
-        return 1;
-    }
-    if (e->gesture || e->wheel || e->hwheel) return 1;
-    if (!e->button && scroll_drag.max) {
-        double per_row = (double)(scroll_drag.max + scroll_drag.page) / scroll_drag.rows;
-        long delta = (long)((e->row - scroll_drag.row) * per_row);
-        scroll_to(scroll_drag.space, t, (long)scroll_drag.value + delta);
-    }
     return 1;
 }
 

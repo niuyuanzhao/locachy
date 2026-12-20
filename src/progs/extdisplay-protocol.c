@@ -4,6 +4,7 @@
 #define _GNU_SOURCE /* memmem */
 #endif
 #include "extdisplay-protocol.h"
+#include "base.h"
 #include "file-io.h"
 #include "json-helpers.h"
 #include <errno.h>
@@ -309,11 +310,6 @@ int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double s
         vcaps, input);
 }
 
-int extdisplay_caps_lock_toggle_json(char *s, size_t size)
-{
-    return format_json(s, size, "{\"type\":\"capsLockToggle\"}");
-}
-
 int extdisplay_key_json(char *s, size_t size, uint32_t device, uint32_t code, uint32_t sym, uint32_t mods,
                  uint32_t locks, int state)
 {
@@ -340,11 +336,6 @@ int extdisplay_pointer_input_json(char *s, size_t size, enum extdisplay_ipc_op *
                  : format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f}", x, y);
 }
 
-int extdisplay_pointer_json(char *s, size_t size, double x, double y)
-{
-    return extdisplay_pointer_input_json(s, size, NULL, x, y, 0, 0, 0);
-}
-
 int extdisplay_scroll_json(char *s, size_t size, enum extdisplay_ipc_op *op,
                            double dx, double dy, int phase, int source)
 {
@@ -355,80 +346,55 @@ int extdisplay_scroll_json(char *s, size_t size, enum extdisplay_ipc_op *op,
                          dx, dy, phase, source);
 }
 
-int extdisplay_cancel_json(char *s, size_t size)
-{
-    return format_json(s, size, "{\"type\":\"cancel\",\"scope\":\"all\"}");
-}
-
 /* ---- tablet tools and multi-touch (peer capabilities "tablet" and "touch") ---- */
 
-const char *extdisplay_tablet_tool_name(enum extdisplay_tablet_tool tool)
+int extdisplay_tablet_json(char *s, size_t size, enum extdisplay_ipc_op *op,
+                           const struct pointer_raw_event *event, double x, double y)
 {
-    static const char *const names[] = { "other", "pen", "eraser", "brush", "pencil", "airbrush", "lens", "mouse" };
-    return (unsigned)tool < sizeof names / sizeof names[0] ? names[tool] : "other";
-}
-
-int extdisplay_tablet_proximity_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                                     int in, enum extdisplay_tablet_tool tool,
-                                     uint64_t id, uint32_t caps, double x, double y)
-{
-    if (!within(x, 0, 1) || !within(y, 0, 1) || (unsigned)tool > EXTDISPLAY_TOOL_MOUSE) return -1;
-    if (op) *op = EXTDISPLAY_IPC_INPUT;
-    return format_json(s, size,
-        "{\"type\":\"tablet\",\"event\":\"proximity\",\"in\":%s,\"tool\":\"%s\",\"id\":%llu,\"caps\":%u,"
-        "\"x\":%.6f,\"y\":%.6f}",
-        in ? "true" : "false", extdisplay_tablet_tool_name(tool), (unsigned long long)id, caps,
-        (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y));
-}
-
-int extdisplay_tablet_axis_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                                double x, double y, double pressure,
-                                double tilt_x, double tilt_y, double distance, double rotation,
-                                uint32_t buttons)
-{
-    if (!within(x, 0, 1) || !within(y, 0, 1) || !within(pressure, 0, 1) || !within(distance, 0, 1) || !within(tilt_x, -90, 90) ||
-        !within(tilt_y, -90, 90) || !within(rotation, -360, 360) || buttons > 0xffu) return -1;
-    if (op) *op = EXTDISPLAY_IPC_INPUT_MOTION;
-    return format_json(s, size,
-        "{\"type\":\"tablet\",\"event\":\"axis\",\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,"
-        "\"tiltX\":%.1f,\"tiltY\":%.1f,\"distance\":%.4f,\"rotation\":%.1f,\"buttons\":%u}",
-        (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), (pressure == 0 ? 0.0 : pressure), (tilt_x == 0 ? 0.0 : tilt_x), (tilt_y == 0 ? 0.0 : tilt_y),
-        (distance == 0 ? 0.0 : distance), (rotation == 0 ? 0.0 : rotation), buttons);
-}
-
-static int format_tablet_xy(char *s, size_t size, enum extdisplay_ipc_op *op,
-                            const char *head, double x, double y, double pressure,
-                            int has_pressure, uint32_t buttons)
-{
-    if (!within(x, 0, 1) || !within(y, 0, 1) || (has_pressure && !within(pressure, 0, 1)) || buttons > 0xffu)
+    static const char *const tools[] = {
+        [POINTER_TOOL_OTHER] = "other", [POINTER_TOOL_PEN] = "pen", [POINTER_TOOL_ERASER] = "eraser",
+        [POINTER_TOOL_BRUSH] = "brush", [POINTER_TOOL_PENCIL] = "pencil", [POINTER_TOOL_AIRBRUSH] = "airbrush",
+        [POINTER_TOOL_LENS] = "lens", [POINTER_TOOL_MOUSE] = "mouse",
+    };
+    if (!within(x, 0, 1) || !within(y, 0, 1)) return -1;
+    if (x == 0) x = 0.0;
+    if (y == 0) y = 0.0;
+    uint32_t buttons = event->buttons, button = event->button;
+    double pressure = event->pressure == 0 ? 0.0 : event->pressure;
+    int n;
+    switch (event->kind) {
+    case POINTER_RAW_TABLET_PROXIMITY:
+        if ((unsigned)event->tool >= sizeof tools / sizeof *tools || !tools[event->tool]) return -1;
+        n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"proximity\",\"in\":%s,\"tool\":\"%s\",\"id\":%llu,\"caps\":%u,"
+                        "\"x\":%.6f,\"y\":%.6f}", event->proximity_in ? "true" : "false", tools[event->tool],
+                        (unsigned long long)(event->serial ? event->serial : event->tool_id), event->caps, x, y);
+        break;
+    case POINTER_RAW_TABLET_AXIS: {
+        double tx = event->tilt_x, ty = event->tilt_y, d = event->distance, r = event->rotation;
+        if (!within(pressure, 0, 1) || !within(d, 0, 1) || !within(tx, -90, 90) ||
+            !within(ty, -90, 90) || !within(r, -360, 360) || buttons > 0xffu) return -1;
+        n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"axis\",\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,"
+                        "\"tiltX\":%.1f,\"tiltY\":%.1f,\"distance\":%.4f,\"rotation\":%.1f,\"buttons\":%u}",
+                        x, y, pressure, tx == 0 ? 0.0 : tx, ty == 0 ? 0.0 : ty,
+                        d == 0 ? 0.0 : d, r == 0 ? 0.0 : r, buttons);
+        break;
+    }
+    case POINTER_RAW_TABLET_TIP:
+        if ((unsigned)event->tip_down > 1 || !within(pressure, 0, 1) || buttons > 0xffu) return -1;
+        n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"tip\",\"down\":%s,"
+                        "\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,\"buttons\":%u}",
+                        event->tip_down ? "true" : "false", x, y, pressure, buttons);
+        break;
+    case POINTER_RAW_TABLET_BUTTON:
+        if (button < 0x100 || button > 0x2ff || (unsigned)event->button_state > 1 || buttons > 0xffu) return -1;
+        n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"button\",\"button\":%u,\"state\":%d,"
+                        "\"x\":%.6f,\"y\":%.6f,\"buttons\":%u}", button, event->button_state, x, y, buttons);
+        break;
+    default:
         return -1;
-    if (op) *op = EXTDISPLAY_IPC_INPUT;
-    return has_pressure
-        ? format_json(s, size, "%s,\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,\"buttons\":%u}",
-            head, (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), (pressure == 0 ? 0.0 : pressure), buttons)
-        : format_json(s, size, "%s,\"x\":%.6f,\"y\":%.6f,\"buttons\":%u}",
-            head, (x == 0 ? 0.0 : x), (y == 0 ? 0.0 : y), buttons);
-}
-
-int extdisplay_tablet_tip_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                               int down, double x, double y, double pressure,
-                               uint32_t buttons)
-{
-    if (down != 0 && down != 1) return -1;
-    return format_tablet_xy(s, size, op,
-        down ? "{\"type\":\"tablet\",\"event\":\"tip\",\"down\":true"
-             : "{\"type\":\"tablet\",\"event\":\"tip\",\"down\":false",
-        x, y, pressure, 1, buttons);
-}
-
-int extdisplay_tablet_button_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                                  uint32_t button, int state, double x, double y,
-                                  uint32_t buttons)
-{
-    if (button < 0x100 || button > 0x2ff || (state != 0 && state != 1)) return -1;
-    char head[96];
-    snprintf(head, sizeof head, "{\"type\":\"tablet\",\"event\":\"button\",\"button\":%u,\"state\":%d", button, state);
-    return format_tablet_xy(s, size, op, head, x, y, 0.0, 0, buttons);
+    }
+    if (n >= 0 && op) *op = event->kind == POINTER_RAW_TABLET_AXIS ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
+    return n;
 }
 
 int extdisplay_touch_frame_add(struct extdisplay_touch_frame *f, int32_t id, enum extdisplay_touch_state state,
@@ -465,6 +431,3 @@ int extdisplay_touch_input_json(char *s, size_t size, enum extdisplay_ipc_op *op
     if (op) *op = all_move ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
     return (int)(used + (size_t)n);
 }
-
-int extdisplay_touch_frame_json(char *s, size_t size, const struct extdisplay_touch_point *points, size_t count)
-{ return extdisplay_touch_input_json(s, size, NULL, points, count); }

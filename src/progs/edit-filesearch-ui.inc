@@ -6,28 +6,17 @@
 #include "edit-filesearch.h"
 #include <glib.h>
 
+/* Kate keeps the fields as edited even when the search form closes. Scope
+ * 0 is Folder, 1 Current Project, 2 Open Documents (the default). */
+static struct filesearch_fields {
+    char pattern[FIELD_SIZE], root[PATH_MAX], include[512], exclude[512];
+    int scope, mode, match_case, recursive, hidden, follow_links;
+} filesearch_fields = { .scope = 2, .recursive = 1, .include = "*" };
 static struct {
     struct edit_filesearch *search;
-    char *root, *pattern, *replace, *include, *exclude;
-    int scope, mode, match_case, recursive, hidden, follow_links;
+    char replace[FIELD_SIZE];
     size_t selected;
-    int initialized;
 } filesearch_ui;
-
-/* Kate's search plugin (addons/search/SearchPlugin.cpp). Scope 0 is its
- * "In Folder", 1 "In Current Project", 2 "In Open Files". */
-static void filesearch_init(void)
-{
-    if (filesearch_ui.initialized) return;
-    filesearch_ui.initialized = 1;
-    /* readSessionConfig's defaults: Place 1 (In Open Files), Recursive on,
-     * hidden files and symbolic links off, an empty folder. */
-    filesearch_ui.scope = 2;
-    filesearch_ui.recursive = 1;
-    filesearch_ui.pattern = strdup(""); filesearch_ui.replace = strdup("");
-    filesearch_ui.include = strdup("*"); filesearch_ui.exclude = strdup("");
-    filesearch_ui.root = strdup("");
-}
 /* setCurrentFolder: the active document's folder (localFileDirUp of its URL;
  * an untitled document has none, which empties the folder); without an
  * active view the folder is kept. only_empty is openSearchView's case: it
@@ -35,11 +24,9 @@ static void filesearch_init(void)
 static void filesearch_current_folder(int only_empty)
 {
     struct tab *t = cur_tab();
-    if (!t || (only_empty && filesearch_ui.root && *filesearch_ui.root)) return;
-    char folder[PATH_MAX];
-    if (base_path_parent(t->doc->path, folder, sizeof folder) < 0) folder[0] = '\0';
-    char *next = strdup(folder);
-    if (next) { free(filesearch_ui.root); filesearch_ui.root = next; }
+    if (!t || (only_empty && filesearch_fields.root[0])) return;
+    if (base_path_parent(t->doc->path, filesearch_fields.root, sizeof filesearch_fields.root) < 0)
+        filesearch_fields.root[0] = '\0';
 }
 static int filesearch_active(void)
 {
@@ -60,11 +47,12 @@ static void filesearch_tick(void)
         say_toast(text);
     }
 }
-static int filesearch_start_ui(void)
+static int filesearch_start_ui(void *arg)
 {
-    filesearch_init();
+    (void)arg;
+    const struct filesearch_fields *f = &filesearch_fields;
     /* startSearch: In Open Files without a document starts nothing. */
-    if (filesearch_ui.scope == 2 && ndocs == 0) return 0;
+    if (f->scope == 2 && ndocs == 0) return 0;
     /* Open Documents is a scope; Folder/Project use the same snapshots only
      * as overlays on their enumerated paths, never silently widening scope. */
     struct edit_search_source *sources = calloc(ndocs ? (size_t)ndocs : 1, sizeof *sources);
@@ -73,11 +61,11 @@ static int filesearch_start_ui(void)
     for (int i = 0; i < ndocs; i++) if (docs[i]->path[0]) {
         sources[count++] = (struct edit_search_source){docs[i]->path, buffer_text(&docs[i]->buf), doc_len(docs[i])};
     }
-    const char *root = filesearch_ui.root ? filesearch_ui.root : "";
+    const char *root = f->root;
     /* Kate's startSearch takes an empty folder as QDir(""), the program's
      * current folder, and searches it; so does edit. */
     char cwd[PATH_MAX];
-    if (filesearch_ui.scope == 0 && !*root) {
+    if (f->scope == 0 && !*root) {
         if (!getcwd(cwd, sizeof cwd)) {
             char text[256];
             snprintf(text, sizeof text, _("Search was not started: the current folder cannot be read (%s)."), strerror(errno));
@@ -85,10 +73,10 @@ static int filesearch_start_ui(void)
         }
         root = cwd;
     }
-    if (filesearch_ui.scope == 1) {
+    if (f->scope == 1) {
         if (!project || !project->root[0]) { free(sources); error_box(_("There is no current project. Choose Folder or Open Documents.")); return 0; }
         root = project->root;
-    } else if (filesearch_ui.scope == 0 && *root) {
+    } else if (f->scope == 0 && *root) {
         /* startSearch: a folder that is not there is not searched (bug 489581). */
         struct stat st;
         file_as_user(1);
@@ -101,11 +89,11 @@ static int filesearch_start_ui(void)
         }
     }
     struct edit_filesearch_options options = {
-        .root = root, .pattern = filesearch_ui.pattern, .include = filesearch_ui.include, .exclude = filesearch_ui.exclude,
-        .mode = filesearch_ui.mode, .match_case = filesearch_ui.match_case, .recursive = filesearch_ui.recursive,
-        .hidden = filesearch_ui.hidden, .follow_links = filesearch_ui.follow_links,
-        .sources = filesearch_ui.scope == 2 ? sources : NULL, .nsources = filesearch_ui.scope == 2 ? count : 0,
-        .overlays = filesearch_ui.scope == 2 ? NULL : sources, .noverlays = filesearch_ui.scope == 2 ? 0 : count
+        .root = root, .pattern = f->pattern, .include = f->include, .exclude = f->exclude,
+        .mode = f->mode, .match_case = f->match_case, .recursive = f->recursive,
+        .hidden = f->hidden, .follow_links = f->follow_links,
+        .sources = f->scope == 2 ? sources : NULL, .nsources = f->scope == 2 ? count : 0,
+        .overlays = f->scope == 2 ? NULL : sources, .noverlays = f->scope == 2 ? 0 : count
     };
     char error[256];
     struct edit_filesearch *next = edit_filesearch_start(&options, error, sizeof error);
@@ -135,12 +123,7 @@ static void filesearch_replace_checked(void)
     size_t count = edit_filesearch_count(search), checked = 0;
     for (size_t i = 0; i < count; i++) if (edit_filesearch_match(search, i)->checked) checked++;
     if (!checked) { error_box(_("No checked matches.")); return; }
-    char replacement[FIELD_SIZE];
-    base_copy_z(replacement, sizeof replacement, filesearch_ui.replace ? filesearch_ui.replace : "");
-    if (!prompt_line(_("Replace checked with:"), replacement, sizeof replacement, 0)) return;
-    char *next_rep = strdup(replacement);
-    if (!next_rep) return;
-    free(filesearch_ui.replace); filesearch_ui.replace = next_rep;
+    if (!prompt_line(_("Replace checked with:"), filesearch_ui.replace, sizeof filesearch_ui.replace, 0)) return;
     char question[384]; snprintf(question, sizeof question,
         P_("Replace %zu checked match?\nOpen documents become unsaved undoable edits. Other files are saved atomically, preserving encoding and line endings. Changed snapshots are refused.",
            "Replace %zu checked matches?\nOpen documents become unsaved undoable edits. Other files are saved atomically, preserving encoding and line endings. Changed snapshots are refused.",
@@ -298,8 +281,6 @@ enum {
 };
 
 struct filesearch_form {
-    char pattern[1024], root[PATH_MAX], include[512], exclude[512];
-    int scope, mode, match_case, recursive, hidden, follow_links;
     const char *scopes[3];
     const char *modes[4];
     int open_results;
@@ -307,51 +288,36 @@ struct filesearch_form {
     struct ui_field_spec spec[FSF_CLOSE];
 };
 
-static void filesearch_form_sync_to_ui(const struct filesearch_form *f)
-{
-    char **dsts[4] = { &filesearch_ui.pattern, &filesearch_ui.root, &filesearch_ui.include, &filesearch_ui.exclude };
-    const char *srcs[4] = { f->pattern, f->root, f->include, f->exclude };
-    for (int i = 0; i < 4; i++) {
-        char *next = strdup(srcs[i]);
-        if (next) { free(*dsts[i]); *dsts[i] = next; }
-    }
-    filesearch_ui.scope = f->scope;
-    filesearch_ui.mode = f->mode;
-    filesearch_ui.match_case = f->match_case;
-    filesearch_ui.recursive = f->recursive;
-    filesearch_ui.hidden = f->hidden;
-    filesearch_ui.follow_links = f->follow_links;
-}
-
 static int filesearch_form_rebuild(struct ui_field *out, int max, void *arg)
 {
     struct filesearch_form *f = arg;
+    const struct filesearch_fields *draft = &filesearch_fields;
     snprintf(f->results, sizeof f->results, filesearch_active() ? _("Results (%zu) - searching") : _("Results (%zu)"),
              edit_filesearch_count(filesearch_ui.search));
     const struct ui_field_spec spec[] = {
-        { .id = FSF_FIND, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_form, pattern), .size = sizeof f->pattern,
+        { .id = FSF_FIND, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_fields, pattern), .size = sizeof draft->pattern,
           .prompt = _("Find in Files:"), .label = _("Find"), .edit = &edit_prompt_spec },
-        { .id = FSF_SCOPE, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct filesearch_form, scope), .size = sizeof(int),
+        { .id = FSF_SCOPE, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct filesearch_fields, scope), .size = sizeof(int),
           .options = f->scopes, .noptions = 3, .label = _("Scope") },
-        { .id = FSF_FOLDER, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_form, root), .size = sizeof f->root,
+        { .id = FSF_FOLDER, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_fields, root), .size = sizeof draft->root,
           .prompt = _("Search folder:"), .label = _("Folder"), .edit = &edit_prompt_spec },
-        { .id = FSF_INCLUDE, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_form, include), .size = sizeof f->include,
+        { .id = FSF_INCLUDE, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_fields, include), .size = sizeof draft->include,
           .prompt = _("Include globs (; separated):"), .label = _("Include"), .edit = &edit_prompt_spec },
-        { .id = FSF_EXCLUDE, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_form, exclude), .size = sizeof f->exclude,
+        { .id = FSF_EXCLUDE, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_fields, exclude), .size = sizeof draft->exclude,
           .prompt = _("Exclude globs (; separated):"), .label = _("Exclude"), .edit = &edit_prompt_spec },
-        { .id = FSF_MODE, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct filesearch_form, mode), .size = sizeof(int),
+        { .id = FSF_MODE, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct filesearch_fields, mode), .size = sizeof(int),
           .options = f->modes, .noptions = 4, .label = _("Mode") },
-        { .id = FSF_CASE, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct filesearch_form, match_case), .size = sizeof(int), .label = _("Match case") },
-        { .id = FSF_RECURSIVE, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct filesearch_form, recursive), .size = sizeof(int), .label = _("Recursive") },
-        { .id = FSF_HIDDEN, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct filesearch_form, hidden), .size = sizeof(int), .label = _("Hidden files") },
-        { .id = FSF_LINKS, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct filesearch_form, follow_links), .size = sizeof(int), .label = _("Follow symbolic links") },
+        { .id = FSF_CASE, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct filesearch_fields, match_case), .size = sizeof(int), .label = _("Match case") },
+        { .id = FSF_RECURSIVE, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct filesearch_fields, recursive), .size = sizeof(int), .label = _("Recursive") },
+        { .id = FSF_HIDDEN, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct filesearch_fields, hidden), .size = sizeof(int), .label = _("Hidden files") },
+        { .id = FSF_LINKS, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct filesearch_fields, follow_links), .size = sizeof(int), .label = _("Follow symbolic links") },
         { .id = FSF_START, .kind = UI_FIELD_SUBMIT, .label = _("Start search") },
         { .id = FSF_RESULTS, .kind = UI_FIELD_ACTION, .label = f->results },
         { .id = FSF_CANCEL_RUN, .kind = UI_FIELD_ACTION, .label = _("Cancel running search"), .modes = 1 },
         { .id = FSF_CLOSE, .kind = UI_FIELD_ACTION, .label = _("Close") },
     };
     memcpy(f->spec, spec, sizeof spec);
-    return (int)ui_form_emit_fields(out, (size_t)max, f->spec, G_N_ELEMENTS(spec), f, filesearch_active() ? 1 : 0, f);
+    return (int)ui_form_emit_fields(out, (size_t)max, f->spec, G_N_ELEMENTS(spec), &filesearch_fields, filesearch_active() ? 1 : 0, f);
 }
 
 static int filesearch_form_action(int id, int key, int mods, int dir, void *arg)
@@ -360,16 +326,11 @@ static int filesearch_form_action(int id, int key, int mods, int dir, void *arg)
     int act = key == '\n' || key == ' ' || key == K_POINTER;
     if (id == FSF_SCOPE && (act || dir)) {
         /* searchPlaceChanged: choosing In Folder sets the current folder. */
-        f->scope = (f->scope + (dir < 0 ? 2 : 1)) % 3;
-        filesearch_ui.scope = f->scope;
-        if (f->scope == 0) {
-            filesearch_current_folder(0);
-            base_copy_z(f->root, sizeof f->root, filesearch_ui.root ? filesearch_ui.root : "");
-        }
+        filesearch_fields.scope = (filesearch_fields.scope + (dir < 0 ? 2 : 1)) % 3;
+        if (!filesearch_fields.scope) filesearch_current_folder(0);
         return 1;
     }
     if (id == FSF_RESULTS && act) {
-        filesearch_form_sync_to_ui(f);
         f->open_results = 1;
         return -1;
     }
@@ -383,34 +344,16 @@ static int filesearch_form_action(int id, int key, int mods, int dir, void *arg)
     return key_action(key, mods) == ACT_SAVE;
 }
 
-static int filesearch_form_submit(void *arg)
-{
-    struct filesearch_form *f = arg;
-    filesearch_form_sync_to_ui(f);
-    return filesearch_start_ui();
-}
-
 /* openSearchView (Find in Files): an empty folder becomes the active
  * document's; the place is kept. */
 static void filesearch_menu(void)
 {
-    filesearch_init();
     filesearch_current_folder(1);
     filesearch_tick();
     struct filesearch_form f = {
-        .scope = filesearch_ui.scope,
-        .mode = filesearch_ui.mode,
-        .match_case = filesearch_ui.match_case,
-        .recursive = filesearch_ui.recursive,
-        .hidden = filesearch_ui.hidden,
-        .follow_links = filesearch_ui.follow_links,
         .scopes = { _("Folder"), _("Current Project"), _("Open Documents") },
         .modes = { _(mode_names[0]), _(mode_names[1]), _(mode_names[2]), _(mode_names[3]) },
     };
-    base_copy_z(f.pattern, sizeof f.pattern, filesearch_ui.pattern ? filesearch_ui.pattern : "");
-    base_copy_z(f.root, sizeof f.root, filesearch_ui.root ? filesearch_ui.root : "");
-    base_copy_z(f.include, sizeof f.include, filesearch_ui.include ? filesearch_ui.include : "");
-    base_copy_z(f.exclude, sizeof f.exclude, filesearch_ui.exclude ? filesearch_ui.exclude : "");
 
     preview_hide();
     language_hover_set(NULL, 0);
@@ -421,13 +364,12 @@ static void filesearch_menu(void)
         .label_width = 24,
         .rebuild = filesearch_form_rebuild,
         .on_action = filesearch_form_action,
-        .on_submit = filesearch_form_submit,
+        .on_submit = filesearch_start_ui,
         .modal = { .wait = filesearch_wait },
         .tab_nav = 1,
         .arg = &f,
     };
     int r = ui_form_run(&form);
-    filesearch_form_sync_to_ui(&f);
     edit_modal_result(r);
     if (r != UI_FORM_QUIT && f.open_results) filesearch_results_ui();
     draw();
@@ -435,8 +377,7 @@ static void filesearch_menu(void)
 static void filesearch_done(void)
 {
     edit_filesearch_free(filesearch_ui.search);
-    free(filesearch_ui.root); free(filesearch_ui.pattern); free(filesearch_ui.replace);
-    free(filesearch_ui.include); free(filesearch_ui.exclude);
     memset(&filesearch_ui, 0, sizeof filesearch_ui);
+    filesearch_fields = (struct filesearch_fields){ .scope = 2, .recursive = 1, .include = "*" };
 }
 #endif

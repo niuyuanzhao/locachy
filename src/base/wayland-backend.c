@@ -801,12 +801,10 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         goto fail;
     }
     w.content.surf = wl_scaled_surface_create(w.compositor, w.fractional, w.viewporter,
-                                              &w.content.fscale, &w.content.viewport, &fractional_listener, NULL);
+                                              &w.content.fscale, &w.content.viewport, &fractional_listener, NULL, 1);
     if (!w.content.surf) goto fail;
     if (wl_surface_get_version(w.content.surf) >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION)
         wl_surface_add_listener(w.content.surf, &surface_events, NULL);
-    /* Integer scale still uses a viewport when fractional scale is absent. */
-    if (!w.content.viewport && w.viewporter) w.content.viewport = wp_viewporter_get_viewport(w.viewporter, w.content.surf);
     const char *title = getenv("LOCACHY_WINDOW_TITLE"), *app_id = getenv("LOCACHY_WINDOW_APP_ID");
     if (w.floating && w.layer_shell) {
         /* Centered always-on-top overlay on the focused output (anchor 0 = centered),
@@ -900,7 +898,7 @@ int wl_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
             key_pressed(w.repeat_code, 1);
         }
     }
-    if (p[TOUCH].revents & POLLIN) pointer_window_touch_timer();
+    if (p[TOUCH].revents & POLLIN) pointer_drain_touch_timer();
     if ((p[THEME].revents & POLLIN) && w.theme_fd >= 0 && theme_watch_read && theme_watch_read(w.theme_fd)) {
         w.theme_dirty = 1; w.events++;
     }
@@ -923,9 +921,7 @@ void wl_backend_close(void)
     if (w.display) wl_data_close();
     stop_repeat();
     wl_shm_buf_free_pair(w.buffers);
-    if (w.cursor.viewport) wp_viewport_destroy(w.cursor.viewport);
-    if (w.cursor.surface) wl_surface_destroy(w.cursor.surface);
-    if (w.cursor.theme) wl_cursor_theme_destroy(w.cursor.theme);
+    wl_cursor_close(&w.cursor);
     wl_seat_devices_clear(&w.devices);
     if (w.decoration) zxdg_toplevel_decoration_v1_destroy(w.decoration); /* before its toplevel */
     if (w.toplevel) xdg_toplevel_destroy(w.toplevel);

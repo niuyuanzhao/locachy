@@ -9,6 +9,8 @@
 
 /* One write, preserving errno and without changing the process SIGPIPE handler. */
 ssize_t base_write_no_sigpipe(int fd, const void *buf, size_t size);
+/* ASCII digit to nibble, or -1. */
+int base_hex_nibble(unsigned char c);
 int base_utf8_measure(const char *text, enum base_utf8_policy policy, int (*width)(uint32_t));
 
 /* The head of every key a transport keeps queued (keys.c's evdev keys,
@@ -23,6 +25,12 @@ struct key_queued {
     uint8_t repeat;
 };
 int keys_purge_repeats(void *ring, size_t size, int cap, int head, int len, uint32_t code);
+
+/* Like base_inotify_name_changed, for count names. */
+int base_inotify_names_changed(int fd, const char *const *names, size_t count);
+
+/* Test a bit in an evdev capability or state bitmap (caller checks bounds). */
+int base_input_bit(const unsigned long *bits, unsigned code);
 
 /* Device nodes can reuse a path (and device number) after disconnecting.
  * A still-open inode identifies the old device, including across SCM_RIGHTS. */
@@ -216,6 +224,12 @@ void pointer_dispatch(void);
 int pointer_next(void);
 
 int pointer_open(void); /* keys_open: ask process 1 for the devices */
+
+/* Cooked press or release; the current screen scale sets click slop. */
+void pointer_window_button(int code, int pressed);
+#if defined(CONFIG_LIBINPUT) || defined(CONFIG_WAYLAND)
+void pointer_drain_touch_timer(void);
+#endif
 
 /* The cursor, drawn by the screen where the pointer is (pixels), and the
  * scale the picture is drawn at (1 until known). */

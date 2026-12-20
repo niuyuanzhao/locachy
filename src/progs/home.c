@@ -2,7 +2,8 @@
  * home: container and host launcher, system jobs viewer (J), and logs viewer (L).
  * Runs on base/ui-app.h (layout, header, custom grid/jobs/logs body, ui_pane
  * with textsel_put, footer buttons, event/poll loop) with multi-output native
- * geometry on extended displays.
+ * geometry on extended displays. While an update is taking effect, a second
+ * header line names its pending step and what it waits for (update-state.h).
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -23,9 +24,13 @@
 #include "textsel.h"
 #include "tty-backend.h"
 #include "ui-app.h"
+#include "update-state.h"
 
 #ifndef HOME_APP_RUN
 #define HOME_APP_RUN "/run/locachy/apps"
+#endif
+#ifndef HOME_UPDATE_STATE
+#define HOME_UPDATE_STATE UPDATE_STATE_FILE
 #endif
 #ifndef HOME_CONT_CONF
 #define HOME_CONT_CONF CONTAINERS_CONF
@@ -40,6 +45,7 @@
 #define ACCENT_TEXT theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
 #define ON_ACCENT   theme_rgb(THEME_ON_ACCENT, 0x101820)
 #define ERROR       theme_rgb(THEME_ERROR, 0xFF9090)
+#define WARN        theme_rgb(THEME_WARNING, 0xE0C060)
 
 #define MAX_ENTRIES      98
 #define REFRESH_MS       500
@@ -98,6 +104,8 @@ static int napps, first_failure = -1;
 static char tasks[2048];
 static char last[512];
 static char opening[64], action_error[512], list_error[160], notice_buf[1536];
+static char update_line[1024]; /* the update's pending step, "" when none (update-state.h) */
+static int update_failed;
 static int64_t refresh_at; /* Zero forces the next refresh to invalidate the cached view. */
 static uint64_t last_refresh_hash;
 static struct {
@@ -294,6 +302,10 @@ after_apps:
     if (job_selected >= njobs) job_selected = njobs > 0 ? njobs - 1 : 0;
     cached_job_id = -1; /* Reload the selected job's output on the next draw. */
     if (page == HOME_LOGS) refresh_log();
+    struct update_state upd;
+    (void)base_update_state(HOME_UPDATE_STATE, &upd);
+    base_update_line(&upd, update_line, sizeof update_line);
+    update_failed = upd.step == UPDATE_FAILED || upd.step == UPDATE_UNREADABLE;
 
     uint64_t h = 14695981039346656037ULL;
     h = base_fnv1a(h, &napps, sizeof napps);
@@ -315,6 +327,7 @@ after_apps:
     }
     h = base_fnv1a(h, last, strlen(last) + 1);
     h = base_fnv1a(h, list_error, strlen(list_error) + 1);
+    h = base_fnv1a(h, update_line, strlen(update_line) + 1);
     int changed = !refresh_at || h != last_refresh_hash || page != HOME_GRID;
     last_refresh_hash = h;
     if (changed) panel_containers_invalidate();
@@ -392,7 +405,7 @@ static int grid_place(const struct grid *g, int pos, int *row, int *column, int 
 static void move_selection(int key)
 {
     if (page == HOME_LOGS) {
-        int rows = screen_rows() - FOOTER_ROWS - 3;
+        int rows = screen_rows() - FOOTER_ROWS - 2 - home_app.header_rows;
         struct ui_pane pane = { .area.rows = rows > 1 ? rows : 1, .hit = HIT_LOG, .flags = UI_PANE_WHEEL_OUTSIDE };
         int tail = home_log_tail(&app_log, &pane);
         ui_pane_key(&pane, key, key == K_POINTER ? 0 : keys_modifiers());
@@ -406,7 +419,7 @@ static void move_selection(int key)
         return;
     }
     struct grid g = grid_layout();
-    int page_rows = (screen_rows() - FOOTER_ROWS - 2) / 3;
+    int page_rows = (screen_rows() - FOOTER_ROWS - 1 - home_app.header_rows) / 3;
     int rows = (key == K_PGUP || key == K_PGDN) && page_rows > 1 ? page_rows : 1;
     int64_t delta = key == K_POINTER ? -(int64_t)pointer_last()->wheel : key == K_UP || key == K_PGUP ? -rows : rows;
     if (!delta || g.rows <= 0) return;
@@ -479,6 +492,8 @@ static void draw_header_cb(struct ui_rect area, void *arg)
     if (running || waiting) snprintf(summary, sizeof summary, _("   system jobs: %d running, %d waiting (J)"), running, waiting);
     snprintf(line, sizeof line, _("%d containers   %d marked (operation targets only)%s"), napps, marked_count(), summary);
     ui_put_fit(1, area.row, line, area.cols > 2 ? area.cols - 2 : 1, 0, ACCENT_TEXT, BG);
+    if (update_line[0] && area.rows > 1)
+        ui_put_fit(1, area.row + 1, update_line, area.cols > 2 ? area.cols - 2 : 1, 0, update_failed ? ERROR : WARN, BG);
 }
 
 static void draw_body_cb(struct ui_rect area, int focused, void *arg)
@@ -661,6 +676,7 @@ static void draw(int ready)
     base_copy_z(notice_buf, sizeof notice_buf, err_msg[0] ? err_msg : last_msg);
     home_app.notice = notice_buf;
     home_app.notice_role = err_msg[0] ? THEME_ERROR : THEME_ACCENT_TEXT;
+    home_app.header_rows = update_line[0] ? 2 : 1;
 
     enum { GRID_BAR = 1, LOG_BAR = 2, QUESTION_BAR = 4 };
     static const struct { int key, bars; const char *label; } buttons[] = {

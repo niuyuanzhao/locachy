@@ -216,8 +216,6 @@ bool bat_hist_check_clock_step(int64_t now_wall_sec,
 
 /* ---- ChargeHistory API ---- */
 
-void bat_hist_init(struct bat_charge_history *h);
-
 /* Synchronize history with current power/hold state and timestamps. */
 void bat_hist_update(struct bat_charge_history *h,
                      const struct bat_ctrl_power *power,
@@ -225,21 +223,10 @@ void bat_hist_update(struct bat_charge_history *h,
                      int64_t wall_sec,
                      double boot_sec);
 
-/* Flush in-memory full/hold durations before suspend or shutdown. */
-void bat_hist_enter_low_power(struct bat_charge_history *h,
-                              int64_t wall_sec,
-                              double boot_sec);
-
-/* Explicit clock-step check (also runs automatically during updates). */
-void bat_hist_check_time_change(struct bat_charge_history *h,
-                                int64_t wall_sec,
-                                double boot_sec);
-
-/* Total retained durations in seconds (including active session, 15-min floored). */
-int64_t bat_hist_time_on_ac_sec(const struct bat_charge_history *h, double boot_sec);
-
-/* Number of days currently tracked in time_on_ac daily summaries. */
-int bat_hist_days_of_history(const struct bat_charge_history *h);
+/* Total retained duration in seconds for kind (including active session, 15-min floored). */
+int64_t bat_hist_total(const struct bat_charge_history *h,
+                       enum hist_day_field kind,
+                       double boot_sec);
 
 /* Percentile over completed charge event durations in seconds.
  * percentile must be in [0.0, 1.0]. Returns INT64_MAX if no completed events
@@ -247,17 +234,6 @@ int bat_hist_days_of_history(const struct bat_charge_history *h);
  * Otherwise index = min(n - 1, ceil(percentile * n)) on sorted durations. */
 int64_t bat_hist_duration_percentile_sec(const struct bat_charge_history *h,
                                          double percentile);
-
-/* Import validates counts, alignment, monotonicity, and ranges; returns 0 on
- * success, -1 on invalid input (leaving *h unchanged on error).
- * A valid import prunes to wall_sec, fills missing days through today,
- * and establishes active-session boot offsets. */
-int bat_hist_import(struct bat_charge_history *h,
-                    const struct bat_history_snapshot *in,
-                    const struct bat_ctrl_power *power,
-                    bool adaptive_delaying_charge,
-                    int64_t wall_sec,
-                    double boot_sec);
 
 /* ---- AdaptiveChargingController API ---- */
 
@@ -271,7 +247,8 @@ void bat_ctrl_default_context(struct bat_ctrl_context *ctx);
  * Returns 0 on success, -1 if cfg values are out of valid bounds. */
 int bat_ctrl_init(struct bat_ctrl *c, const struct bat_ctrl_config *cfg);
 
-/* Import persisted ChargeHistory into the controller. Returns 0 or -1. */
+/* Validate and import persisted ChargeHistory, pruned to wall_sec with active
+ * session offsets restored. Return 0, or -1 without changing the controller. */
 int bat_ctrl_import_history(struct bat_ctrl *c,
                             const struct bat_history_snapshot *in,
                             const struct bat_ctrl_power *power,
@@ -336,17 +313,14 @@ enum bat_ctrl_action bat_ctrl_charge_now(struct bat_ctrl *c,
                                          int64_t wall_sec,
                                          double boot_sec);
 
-/* Prepare for suspend: flushes history low-power durations and, if adaptive
- * charging is running, requests a synchronous SUSPEND prediction. */
-void bat_ctrl_on_suspend(struct bat_ctrl *c, int64_t wall_sec, double boot_sec);
-
 /* Resume from suspend: checks clock step and prunes stale history. */
 void bat_ctrl_on_resume(struct bat_ctrl *c, int64_t wall_sec, double boot_sec);
 
-/* Enter shutdown: transitions to SHUTDOWN, clears hold state, flushes history. */
-enum bat_ctrl_action bat_ctrl_on_shutdown(struct bat_ctrl *c,
-                                          int64_t wall_sec,
-                                          double boot_sec);
+enum bat_low_power { BAT_LOW_POWER_SUSPEND, BAT_LOW_POWER_SHUTDOWN };
+/* Flush history before sleep or exit. Suspend requests a synchronous SUSPEND
+ * prediction when running; shutdown clears hold and reports whether to resume charging. */
+enum bat_ctrl_action bat_ctrl_enter_low_power(struct bat_ctrl *c, enum bat_low_power event,
+                                               int64_t wall_sec, double boot_sec);
 
 /* Extract the 201 RankerExample features matching upstream
  * AdaptiveChargingController::UpdateAdaptiveCharging.

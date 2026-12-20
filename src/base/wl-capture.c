@@ -403,10 +403,10 @@ int wl_listed_bind(struct wl_listed_list *l, struct wl_registry *r, uint32_t nam
     return wl_bind_once(r, name, iface, 1, &ext_foreign_toplevel_list_v1_interface, 1, &l->list, &list_listener, l);
 }
 
-void wl_toplevel_pair(struct wl_listed_list *l, struct wl_toplevel *first, wl_toplevel_next_fn next)
+void wl_toplevel_pair(struct wl_listed_list *l, struct wl_toplevel *first)
 {
     for (int loose = 0; loose < 2; loose++) {
-        for (struct wl_toplevel *t = first; t; t = next(t)) {
+        for (struct wl_toplevel *t = first; t; t = t->next) {
             if (t->listed) continue;
             for (struct wl_listed *e = l->first; e; e = e->next) {
                 if (e->paired || strcmp(e->app_id, t->app_id) || (!loose && strcmp(e->title, t->title))) continue;

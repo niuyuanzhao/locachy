@@ -10,7 +10,7 @@
 static void rect_is(struct edit_layout *l, int view, int x, int y, int w, int h)
 {
     struct edit_rect r;
-    assert(edit_layout_rect(l, view, (struct edit_rect){0, 0, 101, 41}, &r));
+    assert(edit_layout_locate(l->root, (struct edit_rect){0, 0, 101, 41}, view, 0, 0, &r));
     assert(r.x == x && r.y == y && r.w == w && r.h == h);
 }
 
@@ -38,14 +38,14 @@ int main(void)
     edit_layout_free(&restored);
     free(encoded);
     struct edit_rect area, full = {0, 0, 101, 41};
-    struct edit_split *s = edit_layout_separator(&l, full, 70, 20, &area);
+    struct edit_split *s = edit_layout_locate(l.root, full, -1,70, 20, &area);
     assert(s && !s->vertical && area.x == 51 && area.w == 50);
     edit_layout_resize(s, area, 70, 30, 4);
     rect_is(&l, 1, 51, 0, 50, 30);
     rect_is(&l, 2, 51, 31, 50, 10);
     rect_is(&l, 0, 0, 0, 50, 41);
-    assert(edit_layout_separator(&l, full, 50, 35, &area) == l.root);
-    assert(!edit_layout_separator(&l, full, 0, 35, NULL));
+    assert(edit_layout_locate(l.root, full, -1,50, 35, &area) == l.root);
+    assert(!edit_layout_locate(l.root, full, -1,0, 35, NULL));
     assert(edit_layout_toggle(&l, 1) == 1);
     assert(s->vertical);
     assert(edit_layout_remove(&l, 1) == 0);

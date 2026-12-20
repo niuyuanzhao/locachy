@@ -285,14 +285,14 @@ static void settings_test(void)
 static void button_test(void)
 {
     strcpy(power_button, "sleep");
-    power_button_pressed();
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
     assert(pending_sleep == SLEEP_REQUEST && reboots == 0);
     assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 1);
-    power_button_pressed();
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
     assert(pending_sleep == SLEEP_NONE && suspends == 1 && reboots == 0);
     mono_ms += AGAIN_MS;
     strcpy(power_button, "poweroff");
-    power_button_pressed();
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
     assert(reboots == 1 && how_last == RB_POWER_OFF && suspends == 1);
     puts("PASS power button: sleep without a lid, debounce, and poweroff path");
 }

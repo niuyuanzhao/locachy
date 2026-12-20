@@ -49,7 +49,7 @@ class Sync(unittest.TestCase):
         self.installed = {"base": [], "bootstrap-only": []}
         self.leaves = ["base", "repo-program", "libinput-tools", "arbitrary-aur-name"]
         self.baseline = {"libinput-tools": str(self.root / "recipe")}
-        self.patch("load_manifest", lambda: self.leaves)
+        self.patch("load_manifest", lambda path=None: self.leaves)
         self.patch("baseline_recipes", lambda: self.baseline)
         self.patch("local_recipes", lambda build=True: self.baseline)
         self.patch("tracked_recipes", lambda recipes: recipes)
@@ -749,8 +749,6 @@ class VulkanDriver(unittest.TestCase):
         self.assertEqual(pkg.gpu_packages("vulkan", str(empty_drm), str(pci_nv)), ["nvidia-utils"])
         self.provider("nvidia-580xx-utils", "580.126.25-1", ["nvidia-utils=580.126.25", "vulkan-driver"])
         self.assertEqual(pkg.gpu_packages("vulkan", str(empty_drm), str(pci_nv)), ["nvidia-580xx-utils"])
-        self.assertEqual(pkg.installed_provider("nvidia-utils"), "nvidia-580xx-utils")
-        self.assertEqual(pkg.installed_provider("vulkan-intel"), "vulkan-intel")
 
     def test_the_driver_table_is_data(self):
         text = (SOURCE / "link/locachy-pkg").read_text()
@@ -974,9 +972,6 @@ class CdiRefresh(unittest.TestCase):
             self.assertEqual(pkg.machine_module_packages(["base", "fprintd"]),
                              ["focaltech-spi-dkms", "libfprint-ftexx00"])
             self.assertEqual(pkg.machine_module_packages(["base"]), [])
-            self.assertEqual(pkg.needed_machine_packages({"base", "fprintd"}),
-                             ["focaltech-spi-dkms", "libfprint-ftexx00"])
-            self.assertEqual(pkg.needed_machine_packages({"base", "fprintd", "focaltech-spi-dkms", "libfprint-ftexx00"}), [])
             # Closure keeps machine-module packages, dkms, and active-kernel headers while fprintd is declared.
             packages = {
                 "base": [], "fprintd": ["libfprint"], "focaltech-spi-dkms": ["dkms"],
@@ -1532,6 +1527,102 @@ class InstalledSize(unittest.TestCase):
             self.assertEqual(pkg.get_installed_size("git-lfs"), "5K")
 
 
+class UpdateState(unittest.TestCase):
+    """status and the end of an Apply print process 1's update state
+    (base/include/update-state.h) for people: each state, the blockers'
+    kinds as words, nothing claimed that the file does not say, a missing,
+    garbled or unreadable file said so; an Apply that started after the
+    file was written says it is still being checked."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pkg-update-state-", dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "update-state"
+        self.rc = {}
+        for name, value in (("UPDATE_STATE", str(self.path)), ("read_conf", lambda path: dict(self.rc))):
+            p = mock.patch.object(pkg, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def lines(self, text):
+        self.path.write_text(text, encoding="utf-8")
+        lines, written = pkg.update_state_lines(str(self.path))
+        self.assertEqual(written, os.stat(self.path).st_mtime)
+        return lines
+
+    def test_no_file_and_idle(self):
+        self.assertEqual(pkg.update_state_lines(str(self.path)),
+                         ([f"State: none recorded ({self.path} is missing)"], None))
+        self.assertEqual(self.lines("state=idle\nrestarted=\nblockers=\n"),
+                         ["State: nothing pending; all of it is in effect"])
+
+    def test_services_and_programs_on_old_files(self):
+        self.assertEqual(self.lines("state=services\nrestarted=network,udev\nstale_programs=foot,,firefox\n"),
+                         ["State: services restarted; some programs run the old version until reopened",
+                          "Services restarted: network, udev", "On the old version until reopened: foot, firefox"])
+
+    def test_waiting_init_names_every_blocker_kind(self):
+        text = ("state=waiting_init\nblockers=job:pkg-apply,handover:extdisplay,lock:starting,program:foot,"
+                "container:firefox,ssh:nyz,compute:env-dev,job:,tunnel:x\n")
+        self.assertEqual(self.lines(text), [
+            "State: process 1 is replaced in place once nothing transient runs; nothing closes",
+            "Waiting for: system job pkg-apply, screen handover (extdisplay), lock screen (starting), program foot, "
+            "container firefox, SSH session (nyz), compute environment env-dev, a system job, tunnel:x"])
+        self.rc = {"update_apply": "services"}
+        self.assertEqual(self.lines(text)[-1],
+                         'Automatic restart: off (update_apply="services"); it takes effect when you restart')
+
+    def test_waiting_restart_kernel_and_service(self):
+        self.assertEqual(self.lines("state=waiting_restart\nkernel=6.14.2 6.14.3\nrestart_why=kernel\nmethod=kexec\n"
+                                    "method_reason=\nblockers=program:foot\nfuture=ignored\n"), [
+            "State: a system restart once nothing of yours is open", "Kernel: 6.14.3 installed, 6.14.2 running",
+            "Restart needed for: the new kernel", "Restart by: fast switch (kexec)", "Waiting for: program foot"])
+        self.rc = {"update_apply": "off"}
+        self.assertEqual(self.lines("state=waiting_restart\nrestart_why=service:session_bus\nmethod=reboot\n"
+                                    "method_reason=kexec would not keep the TPM unlock (PCR 11)\nblockers=\n"), [
+            "State: a system restart once nothing of yours is open",
+            "Restart needed for: service session_bus (it does not restart while you work)",
+            "Restart by: full restart (through the firmware): kexec would not keep the TPM unlock (PCR 11)",
+            'Automatic restart: off (update_apply="off"); it takes effect when you restart'])
+
+    def test_swapping_and_failed(self):
+        self.assertEqual(self.lines("state=swapping\nkernel=6.14.2 6.14.3\nmethod=reboot\n"), [
+            "State: switching now", "Kernel: 6.14.3 installed, 6.14.2 running",
+            "Restart by: full restart (through the firmware)"])
+        self.assertEqual(self.lines("state=failed\nerror=re-exec check failed: exit=139\n"),
+                         ["State: failed", "Error: re-exec check failed: exit=139"])
+
+    def test_unknown_garbled_and_unreadable(self):
+        self.assertEqual(self.lines("state=later\n"), ["State: unknown ('later' is not a state this version knows)"])
+        self.assertEqual(self.lines("garbage\n\x01\n=idle\n"), ["State: unknown (the file has no state line)"])
+        self.path.unlink()
+        self.path.mkdir()  # a directory where the file should be
+        lines, written = pkg.update_state_lines(str(self.path))
+        self.assertIsNone(written)
+        self.assertTrue(lines[0].startswith(f"State: unreadable ({self.path}: "), lines)
+
+    def test_apply_end_still_being_checked_until_written_after_it(self):
+        self.path.write_text("state=waiting_init\nblockers=job:pkg-apply\n", encoding="utf-8")
+        written = os.stat(self.path).st_mtime
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            pkg.print_update_state(written + 1)
+        self.assertEqual(out.getvalue().splitlines(), [
+            "===> taking effect: still being checked; process 1 looks once this job has ended "
+            "(locachy-pkg status, home and the top bar show it). Before this update:",
+            "     State: process 1 is replaced in place once nothing transient runs; nothing closes",
+            "     Waiting for: system job pkg-apply"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            pkg.print_update_state(written - 1)
+        self.assertEqual(out.getvalue().splitlines()[0], "===> taking effect:")
+        self.path.unlink()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            pkg.print_update_state(time.time())
+        self.assertIn("still being checked", out.getvalue())
+        self.assertIn("State: none recorded", out.getvalue())
+
+
 class RunPacman(unittest.TestCase):
     """run_pacman's contract: an argv list (a string is split), pacman only,
     quiet output to DEVNULL, and a sync refused while the published
@@ -2017,7 +2108,7 @@ fi
                 mock.patch.object(pkg, "tracked_recipes", lambda b: {}), \
                 mock.patch.object(pkg, "local_names", lambda r=None: {"gamescope-session-locachy"}), \
                 mock.patch.object(pkg, "recipe_outputs", lambda b=None: {}), \
-                mock.patch.object(pkg, "needed_machine_packages", lambda h: []), \
+                mock.patch.object(pkg, "machine_module_packages", lambda leaves: []), \
                 mock.patch.object(pkg, "declared_missing", lambda h: []), \
                 mock.patch.object(pkg, "needed_gpu_packages", lambda r, a, h: []), \
                 mock.patch.object(pkg, "containers", lambda: []), \

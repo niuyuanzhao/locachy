@@ -51,19 +51,14 @@
 #define PINCH_STEP 0.03    /* pinches are reported in steps of this much */
 #define SWIPE_UNITS 100.0  /* a swipe this long switches (libinput's unaccelerated units: ~10 a mm) */
 
-static int bit(const unsigned long *bits, int n)
-{
-    return (int)((bits[n / (8 * sizeof *bits)] >> (n % (8 * sizeof *bits))) & 1);
-}
-
 static int pointer_lend_match(const unsigned long *keys, const unsigned long *rel, const unsigned long *abs)
 {
-    int mouse = bit(keys, BTN_LEFT) &&
-                ((bit(rel, REL_X) && bit(rel, REL_Y)) || bit(keys, BTN_RIGHT) || bit(keys, BTN_MIDDLE));
-    int touch = (bit(keys, BTN_TOUCH) && bit(abs, ABS_X) && bit(abs, ABS_Y)) ||
-                (bit(abs, ABS_MT_POSITION_X) && bit(abs, ABS_MT_POSITION_Y));
-    int tablet = (bit(keys, BTN_TOOL_PEN) || bit(keys, BTN_STYLUS)) && bit(abs, ABS_X) && bit(abs, ABS_Y);
-    int keyboard = bit(keys, KEY_A) && bit(keys, KEY_ENTER); /* to pair with a touchpad */
+    int mouse = base_input_bit(keys, BTN_LEFT) &&
+                ((base_input_bit(rel, REL_X) && base_input_bit(rel, REL_Y)) || base_input_bit(keys, BTN_RIGHT) || base_input_bit(keys, BTN_MIDDLE));
+    int touch = (base_input_bit(keys, BTN_TOUCH) && base_input_bit(abs, ABS_X) && base_input_bit(abs, ABS_Y)) ||
+                (base_input_bit(abs, ABS_MT_POSITION_X) && base_input_bit(abs, ABS_MT_POSITION_Y));
+    int tablet = (base_input_bit(keys, BTN_TOOL_PEN) || base_input_bit(keys, BTN_STYLUS)) && base_input_bit(abs, ABS_X) && base_input_bit(abs, ABS_Y);
+    int keyboard = base_input_bit(keys, KEY_A) && base_input_bit(keys, KEY_ENTER); /* to pair with a touchpad */
     return mouse || touch || tablet || keyboard;
 }
 
@@ -486,8 +481,6 @@ static void moved_delta(double dx, double dy)
     push((struct pointer_event){ .x = ix, .y = iy, .dx = dx, .dy = dy });
 }
 
-static void moved(void) { moved_delta(0, 0); }
-
 /* The array index is the bit in held, in cancelled-release order. */
 static const int pointer_buttons[] = { BTN_LEFT, BTN_RIGHT, BTN_MIDDLE };
 
@@ -524,8 +517,7 @@ static void press(int code, int pressed, int slack)
     push(e);
 }
 
-__attribute__((unused))
-static void button(int code, int pressed)
+void pointer_window_button(int code, int pressed)
 {
     press(code, pressed, 4 * (int)(screen_scale() + 0.5));
 }
@@ -689,6 +681,7 @@ static void touch_up(int slot)
 }
 
 /* Held still: a right click (a menu), and nothing more from this touch. */
+__attribute__((unused))
 static void touch_timer(void)
 {
     if (touch_state != TOUCH_PENDING) return;
@@ -713,8 +706,8 @@ static void touch_reset(void)
     arm_hold(0);
 }
 
-__attribute__((unused))
-static void drain_touch_timer(void)
+#if defined(CONFIG_LIBINPUT) || defined(CONFIG_WAYLAND)
+void pointer_drain_touch_timer(void)
 {
     if (!timer_armed || timer_fd < 0) return;
     uint64_t expired;
@@ -723,6 +716,7 @@ static void drain_touch_timer(void)
         touch_timer();
     }
 }
+#endif
 
 /* A touchpad pinch: libinput's scale since it began, reported in steps. */
 __attribute__((unused))
@@ -984,12 +978,12 @@ static void handle_absolute(struct libinput_event *ev, enum libinput_event_type 
     } else if (type == LIBINPUT_EVENT_TABLET_TOOL_BUTTON) {
         uint32_t code = libinput_event_tablet_tool_get_button(pen);
         if (code == BTN_STYLUS || code == BTN_STYLUS2)
-            button(code == BTN_STYLUS ? BTN_RIGHT : BTN_MIDDLE,
+            pointer_window_button(code == BTN_STYLUS ? BTN_RIGHT : BTN_MIDDLE,
                    libinput_event_tablet_tool_get_button_state(pen) == LIBINPUT_BUTTON_STATE_PRESSED);
     } else {
-        px = x; py = y; moved();
+        px = x; py = y; moved_delta(0, 0);
         if (type == LIBINPUT_EVENT_TABLET_TOOL_TIP)
-            button(BTN_LEFT, libinput_event_tablet_tool_get_tip_state(pen) == LIBINPUT_TABLET_TOOL_TIP_DOWN);
+            pointer_window_button(BTN_LEFT, libinput_event_tablet_tool_get_tip_state(pen) == LIBINPUT_TABLET_TOOL_TIP_DOWN);
     }
 }
 
@@ -1041,7 +1035,7 @@ static void handle(struct libinput_event *ev, enum libinput_event_type type)
                 break;
             }
         }
-        button(code, pressed);
+        pointer_window_button(code, pressed);
         break;
     }
     case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
@@ -1196,7 +1190,7 @@ void pointer_came(int gx, int gy)
     last_cursor_valid = 0;
     if (screen_from_desk(gx, gy, &x, &y) == 0) { px = x; py = y; }
     show_cursor();
-    moved();
+    moved_delta(0, 0);
 }
 
 static void cancel_held(void)
@@ -1296,7 +1290,7 @@ int pointer_fd(void)
 void pointer_dispatch(void)
 {
 #ifdef CONFIG_LIBINPUT
-    drain_touch_timer();
+    pointer_drain_touch_timer();
     if (!li || libinput_dispatch(li) != 0) return;
     double acc_dx = 0, acc_dy = 0;
     int have_motion = 0;
@@ -1359,8 +1353,6 @@ void pointer_window_motion(int x, int y)
     push((struct pointer_event){ .x = x, .y = y });
 }
 
-void pointer_window_button(int code, int pressed) { button(code, pressed); }
-
 void pointer_window_scroll(int source, double v, double h, int axes)
 {
     static int window_device; /* one scrolling device: the seat's pointer */
@@ -1417,5 +1409,4 @@ void pointer_window_touch_cancel(void)
 }
 
 int pointer_window_touch_fd(void) { return timer_fd; }
-void pointer_window_touch_timer(void) { drain_touch_timer(); }
 #endif

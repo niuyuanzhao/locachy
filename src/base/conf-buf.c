@@ -30,3 +30,28 @@ int conf_buf_add(struct conf_buf *b, const char *data, size_t n)
     b->len += n; b->data[b->len] = '\0';
     return 0;
 }
+
+char *conf_assignment_value(char *value)
+{
+    char *end, *rest;
+    if (*value == '"') {
+        end = strchr(++value, '"');
+        if (!end) return NULL;
+        rest = end + 1;
+    } else end = rest = value + strcspn(value, " \t#");
+    rest += strspn(rest, " \t");
+    if (*rest && *rest != '#') return NULL;
+    *end = '\0';
+    return value;
+}
+
+int conf_replace_text(const char *old, size_t length, int exists,
+                      char **replacement, size_t *size, void *arg)
+{
+    const char *text = arg;
+    *size = strlen(text);
+    if (exists && length == *size && !memcmp(old, text, length)) return 1;
+    *replacement = malloc(*size + 1);
+    if (*replacement) memcpy(*replacement, text, *size + 1);
+    return *replacement ? 0 : -1;
+}

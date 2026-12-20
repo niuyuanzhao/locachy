@@ -22,8 +22,7 @@
 enum { DOCS_SORT_NAME, DOCS_SORT_PATH, DOCS_SORT_OPENING };
 static int docs_list_mode;   /* listMode: off, Tree Mode */
 static int docs_sort;        /* sortRole: Qt::DisplayRole, the document's name */
-static char **docs_open_dirs;   /* the folders expanded */
-static int ndocs_open_dirs;
+static GHashTable *docs_open_dirs; /* the folders expanded */
 static struct doc *docs_shown_active; /* the active document the last time the list was made */
 
 #define DOCS_MAX_ROWS 2048
@@ -36,19 +35,15 @@ struct docrow {
 };
 static struct docrow docs_rows[DOCS_MAX_ROWS];
 static int ndocs_rows;
-static unsigned long docs_open_dirs_gen;
-/* What the rows were made from; compared whole, so it has no padding. */
-static struct docs_rows_key {
-    uint64_t hash;
-    unsigned long dirs_gen;
-    struct doc *active;
-    int valid, ndocs, list_mode, sort;
+static struct {
+    unsigned long names;
+    int valid, list_mode, sort;
 } docs_rows_key;
 
 static struct {
-    int valid, ndocs, nspaces;
+    int valid;
+    long viewed, edited;
     uint32_t base, focus;
-    uint64_t hash;
     uint32_t *colors;        /* in the order of docs */
     int cap;
 } docs_shade_cache;
@@ -62,25 +57,18 @@ static const char *last_part(const char *path)
 /* on < 0: query; on == 0: collapse; on > 0: expand. Returns 1 if expanded. */
 static int docs_expanded_op(const char *path, int on)
 {
-    for (int i = 0; i < ndocs_open_dirs; i++) {
-        if (strcmp(docs_open_dirs[i], path) == 0) {
-            if (on == 0) {
-                free(docs_open_dirs[i]);
-                docs_open_dirs[i] = docs_open_dirs[--ndocs_open_dirs];
-                docs_open_dirs_gen++;
-                return 0;
-            }
-            return 1;
-        }
+    if (!path) return 0;
+    int open = docs_open_dirs && g_hash_table_contains(docs_open_dirs, path);
+    if (on < 0 || on == open) return open;
+    if (on == 0) g_hash_table_remove(docs_open_dirs, path);
+    else {
+        char *copy = strdup(path);
+        if (!copy) return 0;
+        if (!docs_open_dirs) docs_open_dirs = g_hash_table_new_full(g_str_hash, g_str_equal, free, NULL);
+        g_hash_table_add(docs_open_dirs, copy);
     }
-    if (on > 0) {
-        char **more = realloc(docs_open_dirs, (size_t)(ndocs_open_dirs + 1) * sizeof *more);
-        if (more) {
-            docs_open_dirs = more;
-            if ((docs_open_dirs[ndocs_open_dirs] = strdup(path))) { ndocs_open_dirs++; docs_open_dirs_gen++; return 1; }
-        }
-    }
-    return 0;
+    docs_rows_key.valid = 0;
+    return on != 0;
 }
 
 struct docchild {
@@ -233,19 +221,9 @@ static void docs_prepare(void)
 {
     struct tab *cur = cur_tab();
     struct doc *a = cur ? cur->doc : NULL;
-    uint64_t h = UINT64_C(14695981039346656037);
-    for (int i = 0; i < ndocs; i++) {
-        struct doc *d = docs[i];
-        struct docui *u = ui_of(d);
-        h = base_fnv1a(h, &d, sizeof d);
-        h = base_fnv1a(h, d->path, strlen(d->path) + 1);
-        h = base_fnv1a(h, u->base, strlen(u->base) + 1);
-        h = base_fnv1a(h, &u->number, sizeof u->number);
-    }
-    struct docs_rows_key key = { .hash = h, .dirs_gen = docs_open_dirs_gen, .active = a,
-                                 .valid = 1, .ndocs = ndocs, .list_mode = docs_list_mode, .sort = docs_sort };
     int height = screen_rows() - 4;
-    if (memcmp(&key, &docs_rows_key, sizeof key) != 0) {
+    if (!docs_rows_key.valid || docs_rows_key.names != docs_name_gen || a != docs_shown_active ||
+        docs_rows_key.list_mode != docs_list_mode || docs_rows_key.sort != docs_sort) {
         docs_build(0, a != docs_shown_active ? a : NULL);
         if (a != docs_shown_active) {
             docs_shown_active = a;
@@ -256,7 +234,7 @@ static void docs_prepare(void)
                 }
             }
         }
-        docs_rows_key = key;
+        docs_rows_key = (typeof(docs_rows_key)){ docs_name_gen, 1, docs_list_mode, docs_sort };
     }
     int x = 1;
     for (size_t i = 0; i < G_N_ELEMENTS(docs_toolbar); i++) {
@@ -272,22 +250,8 @@ static void docs_prepare(void)
      * last ten documents viewed in the view shade, the last ten edited in the
      * edit shade blended in, the most recent strongest. */
     uint32_t base = C_WINDOW, focus = C_FOCUS;
-    uint64_t sh = UINT64_C(14695981039346656037);
-    for (int i = 0; i < ndocs; i++) {
-        struct doc *di = docs[i];
-        long ed = ui_of(di)->edited;
-        sh = base_fnv1a(base_fnv1a(sh, &di, sizeof di), &ed, sizeof ed);
-    }
-    for (int s = 0; s < nspaces; s++) {
-        sh = base_fnv1a(sh, &spaces[s].ntabs, sizeof spaces[s].ntabs);
-        for (int k = 0; k < spaces[s].ntabs; k++) {
-            struct doc *td = spaces[s].tabs[k].doc;
-            long used = spaces[s].tabs[k].used;
-            sh = base_fnv1a(base_fnv1a(sh, &td, sizeof td), &used, sizeof used);
-        }
-    }
-    if (!(docs_shade_cache.valid && docs_shade_cache.ndocs == ndocs && docs_shade_cache.nspaces == nspaces &&
-          docs_shade_cache.base == base && docs_shade_cache.focus == focus && docs_shade_cache.hash == sh)) {
+    if (!docs_shade_cache.valid || docs_shade_cache.viewed != use_clock || docs_shade_cache.edited != edit_clock ||
+        docs_shade_cache.base != base || docs_shade_cache.focus != focus) {
         if (ndocs > docs_shade_cache.cap) {
             int cap = docs_shade_cache.cap ? docs_shade_cache.cap : 32;
             while (cap < ndocs) cap *= 2;
@@ -338,8 +302,9 @@ static void docs_prepare(void)
             docs_shade_cache.colors[i] = theme_mix(base, shade, t >= 1 ? 255 : (int)(t * 255));
         }
         free(lv_all);
-        docs_shade_cache.valid = 1; docs_shade_cache.ndocs = ndocs; docs_shade_cache.nspaces = nspaces;
-        docs_shade_cache.base = base; docs_shade_cache.focus = focus; docs_shade_cache.hash = sh;
+        docs_shade_cache.valid = 1;
+        docs_shade_cache.viewed = use_clock; docs_shade_cache.edited = edit_clock;
+        docs_shade_cache.base = base; docs_shade_cache.focus = focus;
     }
 ready:
     sidebar_rows = (struct ui_list){ .area = { 0, 4, SIDE_W, height }, .count = ndocs_rows, .top = docs_top,
@@ -408,11 +373,7 @@ static int docs_command(int id, void *arg)
             struct doc *d = list[i];
             if (id == DOCS_RELOAD) {
                 if (d->path[0] && (!doc_modified(d) || query_close(d))) reload(d);
-            } else {
-                int live = 0;
-                for (int j = 0; j < ndocs; j++) live |= docs[j] == d;
-                if (live && !close_doc(d)) break;
-            }
+            } else if (live_document(d) && !close_doc(d)) break;
         }
         if (id != DOCS_RELOAD) follow_project();
         return 1;

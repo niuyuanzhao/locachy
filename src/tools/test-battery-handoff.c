@@ -501,7 +501,7 @@ static void test_adaptive(int64_t t0)
 
     /* Supply mature 14-day ChargeHistory for Panasonic_CF-VZSU1QJS_9001 -> HOLD at 75..80. */
     reset_daemon_memory();
-    load_previous_slots();
+    bat_each_meta(restore_slot, NULL);
     write_mature_ctrl_history("Panasonic_CF-VZSU1QJS_9001", t0 + 120);
     set_now(t0 + 120);
     assert(record_snapshot(1) == 1);
@@ -511,7 +511,7 @@ static void test_adaptive(int64_t t0)
 
     /* Restart while adapted; an unrelated pack must not receive this baseline. */
     reset_daemon_memory();
-    load_previous_slots();
+    bat_each_meta(restore_slot, NULL);
     put_txt("sys/BAT0/serial_number", "9002\n");
     put_txt(start, "42\n");
     put_txt(end, "73\n");
@@ -537,7 +537,7 @@ static void test_adaptive(int64_t t0)
     assert(record_snapshot(0) == 1);
     charge_status_for("BAT0", "manual", -1, 87, 0);
     reset_daemon_memory();
-    load_previous_slots();
+    bat_each_meta(restore_slot, NULL);
     put_txt(ac, "1\n");
     assert(record_snapshot(1) == 1);
     charge_status_for("BAT0", "manual", -1, 87, 0);
@@ -696,7 +696,7 @@ int main(int argc, char **argv)
     put_txt("sys/BAT0/charge_control_end_threshold", "50\n");
 
     set_now(t0);
-    load_previous_slots();
+    bat_each_meta(restore_slot, NULL);
     assert(record_snapshot(1) == 1);
     /* Initial insertion raised thresholds 40..50 -> 75..80 in EC-safe order */
     assert(get_int("sys/BAT0/charge_control_start_threshold") == 75);
@@ -751,7 +751,7 @@ int main(int argc, char **argv)
     put_txt("sys/BAT0/charge_control_end_threshold", "100\n");
 
     set_now(t0 + 7200);
-    load_previous_slots();
+    bat_each_meta(restore_slot, NULL);
     assert(record_snapshot(1) == 1);
     assert(get_int("sys/BAT0/charge_control_start_threshold") == 75);
     assert(get_int("sys/BAT0/charge_control_end_threshold") == 80);

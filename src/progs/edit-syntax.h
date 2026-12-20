@@ -36,7 +36,6 @@ const char *syntax_name(int lang); /* "C++", ...; "Normal" for -1 */
  * grammar or query cannot be used. */
 struct syntax *syntax_new(int lang, char *why, size_t size);
 void syntax_free(struct syntax *s);
-int syntax_lang(const struct syntax *s);
 
 /* An edit of the text (bytes, and lines with the bytes into them) since the
  * last parse; syntax_reset: all of it changed. */

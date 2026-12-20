@@ -72,8 +72,9 @@ static int round_trip(enum extdisplay_codec codec)
     char err[256];
     const char *why = err;
     int frame = -1;
-    if (extdisplay_encode_open(&cfg, &enc, err, sizeof err) < 0) goto done;
-    if (extdisplay_encode_backend(enc) != EXTDISPLAY_ENC_SW) {
+    int backend = extdisplay_encode_open(&cfg, &enc, err, sizeof err);
+    if (backend < 0) goto done;
+    if (backend != EXTDISPLAY_ENC_SW) {
         why = "expected the software encoder";
         goto done;
     }
@@ -157,15 +158,14 @@ static int input_guards(void)
         extdisplay_encode_close(enc);
         return 1;
     }
-    if (extdisplay_encode_open(&fixture, &enc, err, sizeof err) != 0) {
+    if (extdisplay_encode_open(&fixture, &enc, err, sizeof err) < 0) {
         fprintf(stderr, "FAIL invalid input guards: cannot open encoder: %s\n", err);
         return 1;
     }
     static const uint32_t picture[HEIGHT * STRIDE];
     const uint8_t *au = (const uint8_t *)picture;
     size_t len = 1;
-    int good = extdisplay_encode_backend(NULL) == EXTDISPLAY_ENC_NONE &&
-        extdisplay_encode_frame(NULL, picture, STRIDE, 0, &au, &len) == -1 && !au && !len &&
+    int good = extdisplay_encode_frame(NULL, picture, STRIDE, 0, &au, &len) == -1 && !au && !len &&
         extdisplay_encode_frame(enc, NULL, STRIDE, 0, &au, &len) == -1 &&
         extdisplay_encode_frame(enc, picture, WIDTH - 1, 0, &au, &len) == -1 &&
         extdisplay_encode_frame(enc, picture, INT_MAX, 0, &au, &len) == -1 &&

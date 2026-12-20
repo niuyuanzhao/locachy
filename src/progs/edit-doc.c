@@ -73,20 +73,12 @@ void doc_free(struct doc *d)
 }
 
 /* The text replaced, undo history cleared, syntax reset and views told. */
-int doc_set_text(struct doc *d, const char *text, size_t len)
+int doc_set_text(struct doc *d, const char *text, size_t len, enum doc_text_ownership ownership)
 {
     size_t old = buffer_length(&d->buf);
-    if (buffer_set(&d->buf, text, len) < 0) return -1;
-    d->done = 0; drop_redo(d); d->saved = 0;
-    syntax_reset(d->syntax);
-    if (d->moved) d->moved(d, 0, old, len);
-    return 0;
-}
-
-int doc_take_text(struct doc *d, char *text, size_t len)
-{
-    size_t old = buffer_length(&d->buf);
-    if (buffer_take(&d->buf, text, len) < 0) return -1;
+    int result = ownership == DOC_TEXT_TAKE ? buffer_take(&d->buf, (char *)text, len) :
+                                             buffer_set(&d->buf, text, len);
+    if (result < 0) return -1;
     d->done = 0; drop_redo(d); d->saved = 0;
     syntax_reset(d->syntax);
     if (d->moved) d->moved(d, 0, old, len);
@@ -269,8 +261,9 @@ int doc_replace_many(struct doc *d, struct replacement *r, size_t n)
 /* Undo (the group before done, its items last first, the cursor from before
  * it) or redo (the group at done, the cursor from after it). Back at the
  * saved state, the document is unmodified and the next edit does not join. */
-static int step(struct doc *d, int undo, size_t *cursor, size_t *anchor)
+int doc_history_step(struct doc *d, enum doc_history_direction direction, size_t *cursor, size_t *anchor)
 {
+    int undo = direction == DOC_UNDO;
     if (d->open || d->done == (undo ? 0 : d->count)) return 0;
     struct undo_group *g = &d->groups[undo ? --d->done : d->done++];
     for (size_t i = 0; i < g->n; i++) {
@@ -284,6 +277,3 @@ static int step(struct doc *d, int undo, size_t *cursor, size_t *anchor)
     if ((long)d->done == d->saved) doc_safe_point(d);
     return 1;
 }
-
-int doc_undo(struct doc *d, size_t *cursor, size_t *anchor) { return step(d, 1, cursor, anchor); }
-int doc_redo(struct doc *d, size_t *cursor, size_t *anchor) { return step(d, 0, cursor, anchor); }

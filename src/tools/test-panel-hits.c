@@ -292,10 +292,45 @@ int main(void)
     panel_snapshot_draw(&share_snap, px, 420, 36, 420, 0, &share_layout);
     assert(share_layout.nhits == 1 && find(share_layout.hits, share_layout.nhits, PANEL_BLOCK_PERIPH) < 0);
     puts("PASS live sharing has a highlighted click area on wide, narrow, large-font and compact bars; idle has none");
+
+    /* An update taking effect (status.c fills the badge from update-state.h):
+     * a block between the time and the battery while not idle, at most 18
+     * cells; none when idle; the compact line carries it itself. */
+    struct panel_snapshot upd_snap;
+    struct panel_layout upd_layout;
+    panel_snapshot_take(&upd_snap, "home", "", "RAW", 0);
+    panel_snapshot_draw(&upd_snap, px, 1920, 36, 1920, 0, &upd_layout);
+    assert(upd_layout.nhits == 7 && find(upd_layout.hits, upd_layout.nhits, PANEL_BLOCK_UPDATE) < 0);
+    snprintf(upd_snap.status_fields.update, sizeof upd_snap.status_fields.update, "Update");
+    snprintf(upd_snap.status_fields.update_detail, sizeof upd_snap.status_fields.update_detail, "waiting for 3");
+    panel_snapshot_draw(&upd_snap, px, 1920, 36, 1920, 0, &upd_layout);
+    int ub = find(upd_layout.hits, upd_layout.nhits, PANEL_BLOCK_UPDATE);
+    int ut = find(upd_layout.hits, upd_layout.nhits, PANEL_BLOCK_TIME);
+    int ubat = find(upd_layout.hits, upd_layout.nhits, PANEL_BLOCK_BATTERY);
+    assert(upd_layout.nhits == 8 && ub >= 0 && ut >= 0 && ubat >= 0);
+    assert(upd_layout.hits[ubat].x1 <= upd_layout.hits[ub].x0 && upd_layout.hits[ub].x1 <= upd_layout.hits[ut].x0);
+    assert(upd_layout.hits[ub].x1 - upd_layout.hits[ub].x0 == 13 * rw);
+    snprintf(upd_snap.status_fields.update_detail, sizeof upd_snap.status_fields.update_detail,
+             "a detail longer than eighteen cells");
+    panel_snapshot_draw(&upd_snap, px, 1920, 36, 1920, 0, &upd_layout);
+    ub = find(upd_layout.hits, upd_layout.nhits, PANEL_BLOCK_UPDATE);
+    assert(ub >= 0 && upd_layout.hits[ub].x1 - upd_layout.hits[ub].x0 == 18 * rw);
+    panel_snapshot_draw(&upd_snap, px, 420, 36, 420, 0, &upd_layout);
+    for (int i = 0; i < upd_layout.nhits; i++) assert(upd_layout.hits[i].x0 >= 0 && upd_layout.hits[i].x1 <= 420);
+    assert(find(upd_layout.hits, upd_layout.nhits, PANEL_BLOCK_LOCACHY) >= 0);
+    panel_snapshot_take(&upd_snap, "home", "", "RAW", 1);
+    snprintf(upd_snap.status_fields.update, sizeof upd_snap.status_fields.update, "Update");
+    panel_snapshot_draw(&upd_snap, px, 420, 36, 420, 0, &upd_layout);
+    assert(upd_layout.nhits == 1 && find(upd_layout.hits, upd_layout.nhits, PANEL_BLOCK_UPDATE) < 0);
+    puts("PASS update block: between the time and the battery while not idle, at most 18 cells, none when idle "
+         "or on the compact line");
     const char *program, *page;
     assert(base_native_for_block(PANEL_BLOCK_PERIPH, &program, &page));
     assert(strcmp(program, "settings") == 0 && strcmp(page, "peripherals") == 0);
     assert(base_native_validate(base_native_find(program), page, 0));
     puts("PASS peripheral sharing clicks target the allowed Settings peripherals page");
+    assert(base_native_for_block(PANEL_BLOCK_UPDATE, &program, &page));
+    assert(strcmp(program, "packages") == 0 && !page && base_native_find(program));
+    puts("PASS the update block opens packages");
     return 0;
 }

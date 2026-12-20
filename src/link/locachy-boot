@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # locachy-boot: the boot files, made from what is installed, and put on the
 # ESP. Run by make.sh --boot (a new process 1; pacman's 91-locachy-rebuild.hook
 # runs it after every transaction), by 90-locachy-boot.hook (a new kernel,
@@ -24,6 +24,10 @@
 # fallback EFI/BOOT/BOOTX64.EFI become the new image, the one in use kept as
 # EFI/locachy/locachy-prev.efi. locachy-efi maintains the formal NVRAM entry
 # without changing an existing BootOrder; --register-only repairs just that.
+# With the image on the ESP, process 1's boot target file
+# (/var/lib/locachy/boot-target, locachy_rc.sh's locachy_boot_target) names
+# its kernel's release, its path and its command line, for the running kernel
+# to be compared with and replaced by kexec.
 set -eu
 
 # All installed-system writes use the system queue, before taking the lock.
@@ -454,7 +458,12 @@ for u in $microcode; do set -- "$@" --initrd="$u"; done
 if [ -f "$sbkey" ] && [ -f "$sbcert" ]; then
     signtool=systemd-sbsign
     ! command -v sbsign >/dev/null 2>&1 || signtool=sbsign
-    set -- "$@" --signtool="$signtool" --secureboot-private-key="$sbkey" --secureboot-certificate="$sbcert" --no-sign-kernel
+    # The kernel inside is signed with the same key (--sign-kernel), so that
+    # kexec_file_load, which checks the .linux section's own signature against
+    # the keys in db, takes it under lockdown. Given explicitly: ukify's own
+    # check whether the kernel is signed already needs sbverify, and with
+    # systemd-sbsign it has none (it stops).
+    set -- "$@" --signtool="$signtool" --secureboot-private-key="$sbkey" --secureboot-certificate="$sbcert" --sign-kernel
     want_sb_sign=1
 fi
 if [ -f "$pcrkey" ] && [ -f "$pcrpub" ]; then
@@ -519,6 +528,23 @@ for f in vmlinuz initramfs grub grubx64 intel-ucode amd-ucode; do
 done
 sync
 echo "locachy-boot: $esp: $(cd "$esp" && ls locachy BOOT | tr '\n' ' ')"
+# Process 1's boot target file: the release of the kernel in the image now on
+# the ESP (its modules directory's name: the uname -r it runs with, as
+# --uname gave ukify above), the image's path, which the formal entry starts,
+# and the command line ukify put in it (kexec -s boots the image's kernel and
+# initrd with the command line it is given). Written only here, with the image
+# in place.
+rc_lib=$(dirname "$0")/locachy_rc.sh
+[ -r "$rc_lib" ] || rc_lib=$lib/locachy_rc.sh
+[ -r "$rc_lib" ] || {
+    echo "locachy-boot: the image is on the ESP, but $rc_lib is not installed: process 1's boot target file is not up to date" >&2
+    exit 1
+}
+. "$rc_lib"
+locachy_boot_target "$version" "$esp/locachy/locachy.efi" "$cmdline" || {
+    echo "locachy-boot: the image is on the ESP, but process 1's boot target file is not up to date (the reason is above)" >&2
+    exit 1
+}
 if ! /usr/local/bin/locachy-efi --esp /efi; then
     echo "locachy-boot: image updated, UEFI entry not ready; fallback retained (locachy-boot --register-only retries)" >&2
 fi

@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-19 08:16-0500\n"
+"POT-Creation-Date: 2026-12-19 10:14-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -1011,6 +1011,243 @@ msgstr ""
 
 #: base/ui.c
 msgid "Input is too long; nothing was added."
+msgstr ""
+
+#. TRANSLATORS: top bar, under "Update": programs still on the old version; keep short.
+#: base/update-state.c
+#, c-format
+msgid "%d to reopen"
+msgid_plural "%d to reopen"
+msgstr[0] ""
+msgstr[1] ""
+
+#. TRANSLATORS: top bar, under "Update"; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "services restarted"
+msgstr ""
+
+#. TRANSLATORS: top bar, under "Update": automatic restart is off; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "at next restart"
+msgstr ""
+
+#. TRANSLATORS: top bar, under "Update": how many things it waits for; keep short.
+#: base/update-state.c
+#, c-format
+msgid "waiting for %d"
+msgid_plural "waiting for %d"
+msgstr[0] ""
+msgstr[1] ""
+
+#. TRANSLATORS: top bar, under "Update"; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "pending"
+msgstr ""
+
+#. TRANSLATORS: top bar, under "Update"; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "switching"
+msgstr ""
+
+#. TRANSLATORS: top bar, under "Update"; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "failed"
+msgstr ""
+
+#. TRANSLATORS: top bar, under "Update": its state file says nothing known; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "state unknown"
+msgstr ""
+
+#. TRANSLATORS: top bar block title while an update takes effect; keep very short.
+#: base/update-state.c
+msgctxt "panel"
+msgid "Update"
+msgstr ""
+
+#: base/update-state.c
+msgid "a system job"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "system job %s"
+msgstr ""
+
+#: base/update-state.c
+msgid "a screen handover"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "screen handover (%s)"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "lock screen (%s)"
+msgstr ""
+
+#: base/update-state.c
+msgid "the lock screen"
+msgstr ""
+
+#: base/update-state.c
+msgid "a program"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "program %s"
+msgstr ""
+
+#: base/update-state.c
+msgid "a container"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "container %s"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "SSH session (%s)"
+msgstr ""
+
+#: base/update-state.c
+msgid "an SSH session"
+msgstr ""
+
+#: base/update-state.c
+msgid "a compute environment"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "compute environment %s"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid ""
+"Update: services restarted (%s). Still on the old version until reopened: %s."
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "Update: services restarted (%s)."
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "Update: still on the old version until reopened: %s."
+msgstr ""
+
+#: base/update-state.c
+msgid "Update: services restarted."
+msgstr ""
+
+#: base/update-state.c
+msgid ""
+"Update: a new process 1 is installed; it takes effect when you restart "
+"(automatic restart is off: Settings, Software Update)."
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid ""
+"Update: process 1 is replaced in place once these end; nothing closes. "
+"Waiting for: %s."
+msgstr ""
+
+#: base/update-state.c
+msgid "Update: process 1 is replaced in place; nothing closes."
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "kernel %s installed (running %s)"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "service %s changed (it does not restart while you work)"
+msgstr ""
+
+#: base/update-state.c
+msgid "a new kernel is installed"
+msgstr ""
+
+#: base/update-state.c
+msgid "a fast switch"
+msgstr ""
+
+#: base/update-state.c
+msgid "a restart"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "a full restart (%s)"
+msgstr ""
+
+#: base/update-state.c
+msgid "a full restart"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "Update: restarting now, by %s."
+msgstr ""
+
+#: base/update-state.c
+msgid "Update: replacing process 1 in place now; nothing closes."
+msgstr ""
+
+#: base/update-state.c
+msgid "a restart is needed"
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid ""
+"Update: %s; it takes effect when you restart (automatic restart is off: "
+"Settings, Software Update)."
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "Update: %s; %s once nothing of yours is open. Waiting for: %s."
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "Update: %s; %s as soon as nothing of yours is open."
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "Update failed: %s"
+msgstr ""
+
+#: base/update-state.c
+msgid "Update failed; no reason was recorded."
+msgstr ""
+
+#: base/update-state.c
+#, c-format
+msgid "Update state unknown: \"%s\" is not a state this version knows."
+msgstr ""
+
+#: base/update-state.c
+msgid "Update state unknown: its file has no state line or cannot be read."
 msgstr ""
 
 #. TRANSLATORS: link/modules.json, module desktop
@@ -9275,6 +9512,22 @@ msgstr ""
 msgid "local package %.180s"
 msgstr ""
 
+#. TRANSLATORS: packages, after a job: process 1 has not written the update's state since.
+#: progs/packages.c
+msgid ""
+"After the update: still being checked (process 1 looks once the job has "
+"ended)."
+msgstr ""
+
+#: progs/packages.c
+msgid "After the update: all of it is in effect; nothing waits."
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "After the update: no update state recorded (%s is missing)."
+msgstr ""
+
 #: progs/packages.c
 #, c-format
 msgid "Cannot start %s."
@@ -14205,6 +14458,52 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
+msgid "All by themselves"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Updates take effect by themselves: services at once, process 1 in place, a "
+"system restart once nothing of yours is open."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Only services restart by themselves; process 1 and a new kernel wait for a "
+"restart by hand."
+msgstr ""
+
+#: progs/settings.c
+msgid "Services only"
+msgstr ""
+
+#: progs/settings.c
+msgid "Nothing restarts by itself; what an update still needs is shown."
+msgstr ""
+
+#: progs/settings.c
+msgid "Off (shown only)"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"A system restart switches to the new kernel directly, without the firmware, "
+"where this machine allows it."
+msgstr ""
+
+#: progs/settings.c
+msgid "Fast switch (kexec)"
+msgstr ""
+
+#: progs/settings.c
+msgid "A system restart goes through the firmware, as a reboot does."
+msgstr ""
+
+#: progs/settings.c
+msgid "Full restart"
+msgstr ""
+
+#: progs/settings.c
 msgid "Auto"
 msgstr ""
 
@@ -17567,6 +17866,26 @@ msgstr ""
 
 #: progs/settings.c
 msgid "CPU build optimization"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Left/Right: what restarts by itself after an update; what is still pending "
+"shows on the top bar and home."
+msgstr ""
+
+#: progs/settings.c
+msgid "Updates take effect"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Left/Right: how the system restarts for a new kernel or message bus, once "
+"nothing of yours is open."
+msgstr ""
+
+#: progs/settings.c
+msgid "System restart for updates"
 msgstr ""
 
 #: progs/settings.c

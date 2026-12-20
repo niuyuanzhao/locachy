@@ -118,18 +118,12 @@ void ui_fit(char *out, size_t size, const char *s, int cells, int pad)
     }
 }
 
-void ui_put_fit_to(ui_pane_put_fn put, int col, int row, const char *s, int width, int pad,
-                   uint32_t fg, uint32_t bg)
+void ui_put_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg)
 {
     if (!s || width <= 0) return;
     char fit[512];
     ui_fit(fit, sizeof fit, s, width, pad);
-    put(col, row, fit, fg, bg);
-}
-
-void ui_put_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg)
-{
-    ui_put_fit_to(screen_text, col, row, s, width, pad, fg, bg);
+    screen_text(col, row, fit, fg, bg);
 }
 
 size_t ui_cut(const char *s, int cells, size_t max_bytes)

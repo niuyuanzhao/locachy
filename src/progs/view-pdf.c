@@ -74,7 +74,6 @@ int view_pdf_annotation_wire(enum pdf_annot_type type)
     return VIEW_ANNOT_OTHER;
 }
 enum pdf_annot_type view_pdf_annotation_mupdf(int wire_type) { return (unsigned)wire_type < VIEW_ANNOT_OTHER ? annotation_types[wire_type] : (enum pdf_annot_type)-1; }
-int view_pdf_annotation_supported(enum pdf_annot_type type) { return view_pdf_annotation_wire(type) != VIEW_ANNOT_OTHER; }
 view_pdf_annotation_spec view_pdf_default_annotation(enum pdf_annot_type type, fz_rect rect)
 {
     view_pdf_annotation_spec s = {0};
@@ -114,15 +113,15 @@ static void validate_spec(fz_context *ctx, unsigned mask, const view_pdf_annotat
         for (int j = 0; j < 4; ++j)
             if (!isfinite(corners[j].x) || !isfinite(corners[j].y)) argument(ctx, "non-finite annotation point");
     }
-    for (int i = 0; i < s->vertex_count; ++i)
-        if (!isfinite(s->vertices[i].x) || !isfinite(s->vertices[i].y)) argument(ctx, "non-finite annotation point");
     int total = 0;
     for (int i = 0; i < s->stroke_count; ++i) {
         if (s->stroke_sizes[i] < 1 || s->stroke_sizes[i] > INT_MAX - total) argument(ctx, "invalid ink stroke");
         total += s->stroke_sizes[i];
     }
     if (total != s->point_count) argument(ctx, "ink point count mismatch");
-    const struct { const fz_point *points; int count; } paths[] = { { s->points, s->point_count }, { s->line, 2 } };
+    const struct { const fz_point *points; int count; } paths[] = {
+        { s->vertices, s->vertex_count }, { s->points, s->point_count }, { s->line, 2 }
+    };
     for (size_t i = 0; i < sizeof paths / sizeof *paths; ++i)
         for (int j = 0; j < paths[i].count; ++j) {
             fz_point pt = paths[i].points[j];
@@ -168,13 +167,7 @@ static void apply_spec(view_pdf *p, pdf_annot *a, unsigned mask, const view_pdf_
     else if (pdf_annot_has_rect(ctx, a)) pdf_set_annot_rect(ctx, a, s->rect);
     else argument(ctx, "annotation geometry is not editable");
 }
-enum pdf_edit_kind { EDIT_CREATE, EDIT_UPDATE, EDIT_TRANSFORM, EDIT_DELETE, EDIT_FORM };
-union pdf_edit_args {
-    struct { const view_pdf_annotation_spec *spec; unsigned mask; };
-    fz_rect target;
-    struct { const char *const *values; int count; };
-};
-static view_pdf_id mutate_pdf(view_pdf *p, enum pdf_edit_kind kind, view_pdf_id id, union pdf_edit_args args)
+view_pdf_id view_pdf_edit(view_pdf *p, enum view_pdf_edit_kind kind, view_pdf_id id, union view_pdf_edit_args args)
 {
     static const char *const titles[] = { "Create annotation", "Edit annotation", "Move/resize annotation",
                                          "Delete annotation", "Fill form field" };
@@ -183,10 +176,14 @@ static view_pdf_id mutate_pdf(view_pdf *p, enum pdf_edit_kind kind, view_pdf_id 
     void *geometry = NULL; int *sizes = NULL;
     int steps, begun = 0, before = pdf_undoredo_state(ctx, p->doc, &steps);
     fz_var(page); fz_var(a); fz_var(geometry); fz_var(sizes); fz_var(begun); fz_var(id);
-    int creating = kind == EDIT_CREATE, form = kind == EDIT_FORM;
+    int creating = kind == VIEW_PDF_EDIT_CREATE, form = kind == VIEW_PDF_EDIT_FORM;
     if (creating) {
         validate_spec(ctx, VIEW_PDF_ALL, args.spec);
-        if (!view_pdf_annotation_supported(args.spec->type)) argument(ctx, "annotation creation type unsupported");
+        if (view_pdf_annotation_wire(args.spec->type) == VIEW_ANNOT_OTHER) argument(ctx, "annotation creation type unsupported");
+    } else if (kind == VIEW_PDF_EDIT_UPDATE) {
+        validate_spec(ctx, args.mask, args.spec);
+    } else if (kind == VIEW_PDF_EDIT_TRANSFORM) {
+        require_annotation_rect(ctx, args.target, "invalid target rectangle");
     } else if (form) {
         if (args.count < 0 || (args.count && !args.values)) argument(ctx, "invalid widget values");
         for (int i = 0; i < args.count; ++i) if (!args.values[i]) argument(ctx, "NULL widget value");
@@ -241,12 +238,12 @@ static view_pdf_id mutate_pdf(view_pdf *p, enum pdf_edit_kind kind, view_pdf_id 
         } else if (!creating) {
             flags = pdf_annot_flags(ctx, a);
             if (flags & (PDF_ANNOT_IS_READ_ONLY | PDF_ANNOT_IS_LOCKED)) argument(ctx, "annotation is locked/read-only");
-            if (!view_pdf_annotation_supported(pdf_annot_type(ctx, a))) argument(ctx, "annotation editing type unsupported");
+            if (view_pdf_annotation_wire(pdf_annot_type(ctx, a)) == VIEW_ANNOT_OTHER) argument(ctx, "annotation editing type unsupported");
         }
         pdf_begin_operation(ctx, p->doc, titles[kind]); begun = 1;
         switch (kind) {
-        case EDIT_CREATE:
-        case EDIT_UPDATE:
+        case VIEW_PDF_EDIT_CREATE:
+        case VIEW_PDF_EDIT_UPDATE:
             if (creating) a = pdf_create_annot(ctx, page, args.spec->type);
             else if ((args.mask & VIEW_PDF_CONTENTS) && (flags & PDF_ANNOT_IS_LOCKED_CONTENTS)) argument(ctx, "annotation contents are locked");
             apply_spec(p, a, creating ? VIEW_PDF_ALL : args.mask, args.spec, creating);
@@ -257,7 +254,7 @@ static view_pdf_id mutate_pdf(view_pdf *p, enum pdf_edit_kind kind, view_pdf_id 
                 pdf_set_annot_name(ctx, a, name);
             }
             break;
-        case EDIT_TRANSFORM: {
+        case VIEW_PDF_EDIT_TRANSFORM: {
             fz_rect target = args.target;
             fz_rect rect = pdf_annot_has_rect(ctx, a) ? pdf_annot_rect(ctx, a) : pdf_bound_annot(ctx, a);
             require_annotation_rect(ctx, rect, "cannot transform degenerate annotation");
@@ -295,10 +292,10 @@ static view_pdf_id mutate_pdf(view_pdf *p, enum pdf_edit_kind kind, view_pdf_id 
             apply_spec(p, a, VIEW_PDF_GEOMETRY, &s, 0);
             break;
         }
-        case EDIT_DELETE:
+        case VIEW_PDF_EDIT_DELETE:
             pdf_delete_annot(ctx, page, a);
             break;
-        case EDIT_FORM: {
+        case VIEW_PDF_EDIT_FORM: {
             const char *const *values = args.values;
             int count = args.count, accepted = 1;
             pdf_annot_event_focus(ctx, a);
@@ -335,32 +332,12 @@ static view_pdf_id mutate_pdf(view_pdf *p, enum pdf_edit_kind kind, view_pdf_id 
     fz_catch(ctx) { fz_rethrow(ctx); }
     return id;
 }
-view_pdf_id view_pdf_create_annotation(view_pdf *p, int number, const view_pdf_annotation_spec *s)
-{
-    return mutate_pdf(p, EDIT_CREATE, (view_pdf_id){ .page = number }, (union pdf_edit_args){ .spec = s });
-}
-void view_pdf_update_annotation(view_pdf *p, view_pdf_id id, unsigned mask, const view_pdf_annotation_spec *s)
-{
-    validate_spec(p->ctx, mask, s);
-    mutate_pdf(p, EDIT_UPDATE, id, (union pdf_edit_args){ .spec = s, .mask = mask });
-}
-void view_pdf_transform_annotation(view_pdf *p, view_pdf_id id, fz_rect target)
-{
-    require_annotation_rect(p->ctx, target, "invalid target rectangle");
-    mutate_pdf(p, EDIT_TRANSFORM, id, (union pdf_edit_args){ .target = target });
-}
-void view_pdf_delete_annotation(view_pdf *p, view_pdf_id id) { mutate_pdf(p, EDIT_DELETE, id, (union pdf_edit_args){0}); }
 void view_pdf_journal_step(view_pdf *p, int redo)
 {
     if (redo) pdf_redo(p->ctx, p->doc);
     else pdf_undo(p->ctx, p->doc);
     p->signature_changes = 1;
     ++p->revision;
-}
-
-void view_pdf_set_widget(view_pdf *p, view_pdf_id id, int count, const char *const *values)
-{
-    mutate_pdf(p, EDIT_FORM, id, (union pdf_edit_args){ .count = count, .values = values });
 }
 
 void view_pdf_drop_signatures(fz_context *ctx, view_pdf_signatures *list)

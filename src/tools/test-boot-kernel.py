@@ -125,7 +125,8 @@ class BootTransaction(unittest.TestCase):
         # The routing suite checks real socket/descriptor handling separately.
         (self.fs / "usr/local/lib/locachy/locachy_jobs.py").write_text(
             'import sys\nprint("offline transaction fixture", file=sys.stderr)\nsys.exit(100)\n')
-        shutil.copyfile(SOURCE / "link/locachy_config.py", init.parent / "locachy_config.py")
+        for name in ("locachy_config.py", "locachy_sys.py"):
+            shutil.copyfile(SOURCE / "link" / name, init.parent / name)
         script = (SOURCE / "link/locachy-boot").read_text()
         # One pass, so the root inserted for one prefix is never rewritten for
         # another (a scratch directory under /var/ would be doubled).
@@ -133,6 +134,11 @@ class BootTransaction(unittest.TestCase):
         script = prefixes.sub(lambda m: str(self.fs) + m.group(0), script)
         self.script = self.root / "boot.sh"
         self.script.write_text(script)
+        # The shared shell library, whose boot target writer runs after publication
+        # (its file and locachy-tpm under the private root too).
+        (init.parent / "locachy_rc.sh").write_text(
+            prefixes.sub(lambda m: str(self.fs) + m.group(0), (SOURCE / "link/locachy_rc.sh").read_text()))
+        self.target = self.fs / "var/lib/locachy/boot-target"
         self.helper = self.root / "double.py"
         self.helper.write_text('''import gzip, os
 from pathlib import Path
@@ -228,7 +234,7 @@ else:
         path.chmod(0o755)
 
     def run_boot(self, **env):
-        return subprocess.run(["sh", str(self.script)], env=dict(self.env, **env), text=True,
+        return subprocess.run(["bash", str(self.script)], env=dict(self.env, **env), text=True,
                               capture_output=True, timeout=15)
 
     def wait_for(self, name):
@@ -278,7 +284,7 @@ else:
                 out, err = self.root / (role + ".out"), self.root / (role + ".err")
                 output.append((out, err))
                 with out.open("w") as stdout, err.open("w") as stderr:
-                    processes.append(subprocess.Popen(["sh", str(self.script)], stdout=stdout, stderr=stderr,
+                    processes.append(subprocess.Popen(["bash", str(self.script)], stdout=stdout, stderr=stderr,
                                      env=dict(self.env, TEST_ROLE=role, TEST_BLOCK="1")))
                 if role == "A":
                     self.wait_for("A.producer")
@@ -364,6 +370,9 @@ else:
         self.assertIn(f"--secureboot-private-key={sb_dir / 'db.key'}", args)
         self.assertIn(f"--secureboot-certificate={cert}", args)
         self.assertNotIn("--phases=enter-initrd", args)
+        # The kernel inside is signed with the same key, for kexec_file_load under lockdown.
+        self.assertIn("--sign-kernel", args)
+        self.assertNotIn("--no-sign-kernel", args)
         (self.root / "sbverify.log").unlink()
         good = self.run_boot()
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
@@ -388,7 +397,54 @@ else:
         self.assertNotIn("signed for Secure Boot", result.stdout)
         self.assertFalse((self.root / "sbverify.log").exists())
         self.assertNotIn("--secureboot-private-key", (self.root / "ukify-args").read_text())
+        # Nothing to sign the kernel with (ukify refuses --sign-kernel without a key).
+        self.assertNotIn("-sign-kernel", (self.root / "ukify-args").read_text())
         self.assertNotEqual((self.boot / "locachy.efi").read_bytes(), self.original[self.boot / "locachy.efi"])
+
+    def test_boot_target_names_the_published_image_and_its_kernel(self):
+        # No locachy-tpm in this root: the bindings cannot be read, so kexec is
+        # ruled out, with the reason.
+        result = self.run_boot()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The command line is exactly the one ukify put in the image (kexec -s needs it given).
+        cmdline = next(a for a in (self.root / "ukify-args").read_text().splitlines()
+                       if a.startswith("--cmdline="))[len("--cmdline="):]
+        self.assertIn("net.ifnames=0", cmdline)
+        lines = self.target.read_text().splitlines()
+        self.assertEqual(lines[:4], ["release=fixture", f"uki={self.current}", f"cmdline={cmdline}", "kexec=0"])
+        self.assertTrue(lines[4].startswith("kexec_reason=the disks' TPM unlock could not be read"), lines)
+        self.assertEqual(len(lines), 5, lines)
+        self.assertEqual(self.target.stat().st_mode & 0o777, 0o644)
+        # A root whose disks have no binding to PCR 11 may swap kernels by kexec.
+        tool = self.fs / "usr/local/bin/locachy-tpm"
+        tool.write_text('#!/bin/sh\n[ "$*" = "status --json" ] || exit 2\n'
+                        'echo \'{"enrolled": {"/dev/root": [{"type": "systemd-tpm2", "pcrs": [0, 7], "signed_pcrs": []}]}}\'\n')
+        tool.chmod(0o755)
+        (self.fs / "etc/locachy/rc.conf").write_text('boot_cmdline="i915.enable_psr=0"\n')
+        result = self.run_boot()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(cmdline.endswith("intel_iommu=on"), cmdline)
+        self.assertEqual(self.target.read_text(),
+                         f"release=fixture\nuki={self.current}\ncmdline={cmdline} i915.enable_psr=0\nkexec=1\nkexec_reason=\n")
+
+    def test_boot_target_is_not_written_without_a_published_image(self):
+        for failure in ("ukify", "sbverify"):
+            with self.subTest(failure=failure):
+                if failure == "sbverify":
+                    sb_dir = self.fs / "var/lib/sbctl/keys/db"
+                    sb_dir.mkdir(parents=True, exist_ok=True)
+                    (sb_dir / "db.key").write_text("key\n")
+                    (sb_dir / "db.pem").write_text("cert\n")
+                result = self.run_boot(TEST_FAILURE=failure)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(self.target.exists())
+        # An ESP that is not mounted: the image stays in the boot directory (a
+        # failure or not, as this host is or is not a running UEFI system), and
+        # no target names it.
+        (self.bin / "findmnt").write_text("#!/bin/sh\nexit 1\n")
+        result = self.run_boot()
+        self.assertIn("no FAT ESP mounted at", result.stdout + result.stderr)
+        self.assertFalse(self.target.exists())
 
     def test_sb_and_pcr_keypairs_both_sign_and_both_are_reported(self):
         sb_dir = self.fs / "var/lib/sbctl/keys/db"

@@ -28,14 +28,9 @@ int content_font_set_size_px(struct content_font *font, int size_px);
 /* Pixel cell size and baseline measured down from the line's top. Any output
  * may be NULL; an unavailable font gives zeroes. Wide characters use two cells. */
 void content_font_metrics(const struct content_font *font, int *cell_w, int *cell_h, int *baseline);
-/* Locale-independent Unicode widths: combining/format characters 0, wide 2,
- * others 1. Invalid UTF-8 consumes one byte and displays U+FFFD (one cell).
- * Text is an ordinary NUL-terminated string; counts saturate at INT_MAX. */
-int content_font_char_cells(uint32_t cp);
-int content_font_text_cells(const char *utf8);
 /* Draw a single line with its top at pixel (x, y), in 0xRRGGBB colours.
  * The run's cells are filled with bg; combining marks overlay the preceding
- * character without advancing. Controls display U+FFFD. The run, its line
+ * character without advancing. Controls and invalid UTF-8 display U+FFFD. The run, its line
  * height, the screen and clip rectangle all bound drawing, including italics
  * and underlines. Uses screen_blit/fill_px, never screen/device ownership.
  * Bold/italic use real faces, falling back to an available face, not synthesis.

@@ -33,7 +33,6 @@
  *   its Signatures panel.
  */
 
-
 static int utf8_count(const char *s)
 {
     int n = 0;
@@ -401,29 +400,24 @@ static void pdf_overlays(int page)
     }
 }
 
-/* The document: opened, closed (reset=1: everything back to initial defaults). */
-static void pdf_opened(int again)
+/* A reply's state of the session (rep != NULL), or document open/reopen (rep == NULL). */
+static void pdf_state(const struct view_reply *rep)
 {
-    if (strcmp(doc.format, "PDF") != 0) return;
-    if (again) {
+    int rows = pdf_bars(NULL);
+    if (!rep) {
+        if (strcmp(doc.format, "PDF") != 0) return;
         if (pdf_modified())
             /* TRANSLATORS: %.200s is the file name. */
             toast(1, _("The document renderer stopped: the unsaved changes to %.200s were lost."), basename(doc.path));
-        int rows = pdf_bars(NULL);
         for (int i = 0; i < doc.pages; i++) doc.page[i].annots = doc.page[i].fields = 0;
         pdf_cancel_drag();
         pdf.attached = pdf.sigs = pdf.pending = 0;
         pdf.flags = 0;
         if (pdf_bars(NULL) != rows) refresh();
+        struct job j = job_at(J_PDF_STATUS, VIEW_PDF_STATUS, -1);
+        push_job(&j, 0);
+        return;
     }
-    struct job j = job_at(J_PDF_STATUS, VIEW_PDF_STATUS, -1);
-    push_job(&j, 0);
-}
-
-/* A reply's state of the session; with a new revision, the pages anew. */
-static void pdf_state(const struct view_reply *rep)
-{
-    int rows = pdf_bars(NULL);
     pdf.attached = 1;
     pdf.flags = rep->flags & ~VIEW_PDF_MORE;
     if (rep->revision != pdf.revision) {
@@ -478,10 +472,7 @@ static int save_step(struct view_save *s, enum save_event event, const struct vi
             base_copy_z(doc.path, sizeof doc.path, path);
             if (tabs.n && tabs.current < tabs.n) {
                 char *p = strdup(doc.path);
-                if (p) {
-                    free(tabs.path[tabs.current]);
-                    tabs.path[tabs.current] = p;
-                }
+                if (p) { free(tabs.path[tabs.current]); tabs.path[tabs.current] = p; }
             }
             ui.changed = base_monotonic();
         }
@@ -501,34 +492,28 @@ static int save_step(struct view_save *s, enum save_event event, const struct vi
     }
     if (event == SAVE_NAME) {
         const char *name = prompt.in.text;
-        size_t size = sizeof s->job.req.text;
         if (!name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..") ||
-            base_path_join(path, size, s->dir, name) < 0) {
+            base_path_join(path, sizeof s->job.req.text, s->dir, name) < 0) {
             prompt_close();
             /* TRANSLATORS: %.200s is the invalid file name typed by the user. */
-            if (s->kind == P_IMAGE) toast(1, _("File not saved: %.200s cannot be a file's name here."), name);
-            else toast(1, _("%.200s cannot be a file's name here."), name);
-            s->kind = 0;
-            return 0;
+            toast(1, s->kind == P_IMAGE ? _("File not saved: %.200s cannot be a file's name here.") :
+                                          _("%.200s cannot be a file's name here."), name);
+            s->kind = 0; return 0;
         }
         struct stat st;
-        int switched = base_as_user(1) == 0;
-        int error = switched ? 0 : errno;
-        int exists = switched && lstat(path, &st) == 0;
+        int switched = base_as_user(1) == 0, error = switched ? 0 : errno, exists = switched && lstat(path, &st) == 0;
         if (switched) restore_fs_ids();
         prompt_close();
         if (error) {
-            s->kind = 0;
             /* TRANSLATORS: %.200s is the file path; %s is the system error message. */
             toast(1, _("File not saved: %.200s: %s."), path, strerror(error));
-            return 0;
+            s->kind = 0; return 0;
         }
         if (exists) {
             char q[600];
             /* TRANSLATORS: %.300s is the file name; y and N are keys; keep y/N. */
             snprintf(q, sizeof q, _("A file named %.300s already exists. Overwrite it? y/N"), name);
-            prompt_open(P_OVERWRITE, q, "", NULL);
-            return 0;
+            prompt_open(P_OVERWRITE, q, "", NULL); return 0;
         }
     }
     int question = prompt.kind, kind = s->kind;
@@ -548,13 +533,9 @@ static int save_step(struct view_save *s, enum save_event event, const struct vi
         FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
         int error = 0;
         if (f) {
-            if (base_png_write_rgb(f, capture.px, (size_t)capture.w,
-                                   (uint32_t)capture.w, (uint32_t)capture.h, -1) < 0) error = errno;
+            if (base_png_write_rgb(f, capture.px, (size_t)capture.w, (uint32_t)capture.w, (uint32_t)capture.h, -1) < 0) error = errno;
             if (fclose(f) != 0 && !error) error = errno;
-        } else {
-            error = errno;
-            if (fd >= 0) close(fd);
-        }
+        } else { error = errno; if (fd >= 0) close(fd); }
         /* TRANSLATORS: the two %d values are the image width and height in pixels. */
         if (!error) toast(0, _("Image [%d x %d] saved to PNG file."), capture.w, capture.h);
         /* TRANSLATORS: %.200s is the file path; %s is the system error message. */
@@ -562,12 +543,10 @@ static int save_step(struct view_save *s, enum save_event event, const struct vi
         return 1;
     }
     if (event == SAVE_CONSENT) j->req.mode = VIEW_PDF_INVALIDATE_SIGNATURES;
-    if (kind == P_PDF_UNSAVED || event == SAVE_WRITE) {
-        if (snprintf(j->req.text, sizeof j->req.text, "%s", doc.path) >= (int)sizeof j->req.text) {
-            /* TRANSLATORS: %.200s is the file path. */
-            toast(1, _("The path %.200s is too long."), doc.path);
-            return 0;
-        }
+    if ((kind == P_PDF_UNSAVED || event == SAVE_WRITE) &&
+        snprintf(j->req.text, sizeof j->req.text, "%s", doc.path) >= (int)sizeof j->req.text) {
+        /* TRANSLATORS: %.200s is the file path. */
+        toast(1, _("The path %.200s is too long."), doc.path); return 0;
     }
     if (push_job(j, event == SAVE_CONSENT) < 0) return 0;
     if (j->kind == J_PDF_WRITE) pdf_writes++;
@@ -587,8 +566,6 @@ resume:
     }
     return 1;
 }
-
-
 
 /* Form fields and annotations permission check. */
 static int pdf_allow(int fill)
@@ -636,18 +613,13 @@ static void field_activate(int page, int index)
     const struct view_field *f = &pg->field[index];
     struct pixel_rect box = screen_box(page, f->x0, f->y0, f->x1, f->y1);
     int col = base_clamp(box.x0 / cw, 0, ncols - 1), row = base_clamp((box.y1 - top) / ch, 0, nrows - 1);
-    if (f->readonly) {
-        /* TRANSLATORS: %.200s is the form field's name. */
-        toast(0, _("%.200s is read-only."), f->name);
-        return;
-    }
+    /* TRANSLATORS: %.200s is the form field's name. */
+    if (f->readonly) { toast(0, _("%.200s is read-only."), f->name); return; }
     focus_field(page, f);
     int type = f->type, text = type == VIEW_FIELD_TEXT;
     if (type >= VIEW_FIELD_TEXT && type <= VIEW_FIELD_LIST && !pdf_allow(1)) return;
     switch (type) {
-    case VIEW_FIELD_TEXT:
-    case VIEW_FIELD_COMBO:
-    case VIEW_FIELD_LIST:
+    case VIEW_FIELD_TEXT: case VIEW_FIELD_COMBO: case VIEW_FIELD_LIST:
         if (f->truncated) {
             /* TRANSLATORS: %.200s is the form field's name. */
             toast(1, text ? _("The text of %.200s is too long to edit here.") :
@@ -694,23 +666,14 @@ static void field_activate(int page, int index)
         prompt_open(P_PDF_TEXT, q, f->value, &(struct ui_edit_spec){ .max_bytes = VIEW_TEXT - 1,
             .max_chars = text ? (size_t)f->max_length : 0, .flags = text && (f->flags & TX_MULTILINE) ? UI_EDIT_SHIFT_ENTER : 0 });
         break;
-    case VIEW_FIELD_CHECKBOX:
-    case VIEW_FIELD_RADIO: {
+    case VIEW_FIELD_CHECKBOX: case VIEW_FIELD_RADIO: {
         int on = strcmp(f->value, f->on_value) == 0;
         /* A radio button chosen again stays chosen, as Qt's. */
-        if (!on || type == VIEW_FIELD_CHECKBOX) {
-            const char *values[] = { on ? "Off" : f->on_value };
-            field_set(page, f, 1, values);
-        }
+        if (!on || type == VIEW_FIELD_CHECKBOX) { const char *v = on ? "Off" : f->on_value; field_set(page, f, 1, &v); }
         break;
     }
-    case VIEW_FIELD_SIGNATURE:
-        if (!settings.sidebar) sidebar(1);
-        ui.tab = TAB_SIGNATURES;
-        break;
-    default:
-        toast(0, "%s", _("Push buttons and their actions are not run here."));
-        break;
+    case VIEW_FIELD_SIGNATURE: if (!settings.sidebar) sidebar(1); ui.tab = TAB_SIGNATURES; break;
+    default: toast(0, "%s", _("Push buttons and their actions are not run here.")); break;
     }
 }
 
@@ -766,10 +729,6 @@ static void add_point(double x, double y)
     pdf.pts[2 * pdf.npts + 1] = (float)y;
     pdf.npts++;
 }
-
-
-
-
 
 /* Okular's Open Pop-up Note and its properties' text: the contents edited. */
 static void edit_selected(int what)
@@ -830,6 +789,8 @@ static unsigned pdf_pick_setting(int col, int row, int slot, int stamp, struct p
     return masks[slot];
 }
 
+static void choose_tool(int t);
+
 /* Toolbar setting menu (slot >= 0) or selected annotation Properties menu (slot < 0). */
 static void pdf_style_menu(int col, int row, int slot)
 {
@@ -889,8 +850,6 @@ static void pdf_style_menu(int col, int row, int slot)
                             mask == VIEW_SET_WIDTH ? s.width : 0, mask == VIEW_SET_ICON ? s.icon : NULL);
     push_job(&j, 0);
 }
-
-
 
 static void choose_tool(int t)
 {

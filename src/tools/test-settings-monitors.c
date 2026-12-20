@@ -818,7 +818,7 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
      * lines, but its row's switch, which the row's own flag says. */
     for (int i = 0; i < nmodule_tab; i++) {
         const struct module *m = &module_tab[i];
-        const struct module_row *row = module_row_of(m);
+        const struct module_row *row = module_row_id(m->id);
         if (fake_module_bits(m) != (1u << m->npackages) - 1) continue;
         for (int k = 0; k < m->nrc; k++) {
             if (!row || !row->on || strcmp(row->on, m->rc_keys[k]) != 0) fn(m->rc_keys[k], m->rc_vals[k], arg);
@@ -1077,7 +1077,7 @@ int base_call(char *const argv[])
     term_calls++;
     return term_status;
 }
-double uptime(void) { abort(); }
+double uptime(void) { return 0.0; }
 int open_candidates(const char *type, char names[][OPEN_NAME], int max)
 { (void)type; (void)names; (void)max; abort(); }
 int open_set_rule(const char *type, const char *value) { (void)type; (void)value; abort(); }
@@ -1229,6 +1229,20 @@ static void arrangement_draw(void)
 {
     struct ui_app app = { .custom_frame = 1, .on_frame = arrangement_frame };
     ui_app_draw(&app);
+}
+
+static struct pointer_event arrangement_mouse_at(int id)
+{
+    int l = test_cols, r = -1, t = test_rows, b = -1;
+    for (int y = 0; y < test_rows; y++) for (int x = 0; x < test_cols; x++) if (ui_hit_at(x, y) == id) {
+        if (x < l) l = x;
+        if (x > r) r = x;
+        if (y < t) t = y;
+        if (y > b) b = y;
+    }
+    assert(r >= l && b >= t);
+    return (struct pointer_event){ .col = (l + r + 1) / 2, .row = (t + b + 1) / 2,
+        .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
 }
 
 static void check_geometry(int place)
@@ -1675,7 +1689,7 @@ static void test_winmaint_status(void)
     winmaint_load_targets();
     assert(!winmaint_created && !strcmp(winmaint_unfinalized_disk, "/dev/nvme0n1") &&
            !strcmp(winmaint_last_shrink_err, "partx_failed_1"));
-    item_text(SR_WIN_STATUS, line, sizeof line);
+    setting_render(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "tail partitions on /dev/nvme0n1 (Enter: finish)"));
     jobs_double_last[0] = '\0';
     winmaint_job = 0;
@@ -1689,14 +1703,14 @@ static void test_winmaint_status(void)
         "\"candidate_disks\":[]}";
     winmaint_load_targets();
     assert(!winmaint_created && !winmaint_unfinalized_disk[0] && !strcmp(winmaint_last_shrink_err, "fsck_failed_4"));
-    item_text(SR_WIN_STATUS, line, sizeof line);
+    setting_render(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "not created (last shrink: fsck_failed_4)"));
     fake_winmaint_status =
         "{\"configured\":false,\"shrink_plan_armed\":true,\"lock_held\":false,"
         "\"unfinalized_disk\":null,\"last_shrink_error\":null,\"candidate_disks\":[]}";
     winmaint_load_targets();
     assert(!winmaint_created && winmaint_shrink_armed && !winmaint_unfinalized_disk[0]);
-    item_text(SR_WIN_STATUS, line, sizeof line);
+    setting_render(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "shrink plan armed (reboot to finish; Enter, twice: cancel)"));
     jobs_double_last[0] = '\0';
     winmaint_job = 0;
@@ -1816,11 +1830,11 @@ static void test_ime_keys(void)
     /* English completion mode switch (ime_english): off by default, writes rc.conf, signals locachy-bar. */
     char ime_line[256];
     assert(ime_en == 0);
-    item_text(SR_IME_EN, ime_line, sizeof ime_line);
+    setting_render(SR_IME_EN, ime_line, sizeof ime_line);
     assert(strstr(ime_line, "English completion mode") && strstr(ime_line, "[OFF]") && strstr(ime_line, "(input method not installed)"));
     fake_rime = 1;
     packages_changed();
-    item_text(SR_IME_EN, ime_line, sizeof ime_line);
+    setting_render(SR_IME_EN, ime_line, sizeof ime_line);
     assert(strstr(ime_line, "[OFF]") && !strstr(ime_line, "not installed"));
     on_rc("ime_english", "1", NULL);
     assert(ime_en == 1);
@@ -1831,7 +1845,7 @@ static void test_ime_keys(void)
     rc_log[0] = '\0';
     fixture_commit(+1);
     assert(ime_en == 1 && !strcmp(rc_log, "ime_english=1;") && bar_hups == ime_bar_before + 1);
-    item_text(SR_IME_EN, ime_line, sizeof ime_line);
+    setting_render(SR_IME_EN, ime_line, sizeof ime_line);
     assert(strstr(ime_line, "[ON ]"));
     rc_log[0] = '\0';
     fail_rc = 1;
@@ -1999,9 +2013,9 @@ static void test_display_off(void)
     draw();
     assert(canvas_has("Display") && canvas_has("Turn off display automatically") &&
            canvas_has("Turn off display after") && canvas_has("< 5 min >"));
-    item_text(toggle, line, sizeof line);
+    setting_render(toggle, line, sizeof line);
     assert(strstr(line, "Turn off display automatically") && strstr(line, "[OFF]"));
-    item_text(timeout, line, sizeof line);
+    setting_render(timeout, line, sizeof line);
     assert(strstr(line, "Turn off display after") && strstr(line, "< 5 min >"));
 
     selected = timeout;
@@ -2020,7 +2034,7 @@ static void test_display_off(void)
     fixture_commit(-1);
     expected_hups += 2;
     assert(!auto_blank && blank_after == 10 && !strcmp(rc_log, "auto_blank=1;auto_blank=0;") && hups == expected_hups);
-    item_text(timeout, line, sizeof line);
+    setting_render(timeout, line, sizeof line);
     assert(strstr(line, "< 10 min >"));
     assert(lock_after == saved_lock_after && auto_lock == saved_auto_lock);
 
@@ -2473,7 +2487,7 @@ static void test_adaptive_charging(void)
     assert(bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-fetch") &&
            strstr(notice, "downloading model in background"));
-    item_text(SR_BAT_ADAPTIVE, line, sizeof line);
+    setting_render(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(strstr(line, "Downloading model..."));
     assert(setting_dispatch('\n') && settings_focus != SETTINGS_EDIT);
     jobs_double_ended = 1;
@@ -2498,7 +2512,7 @@ static void test_adaptive_charging(void)
     power_refresh_devices();
     draw();
     assert(canvas_has("Adaptive Charging") && canvas_has("Manual charging (limit 60%)"));
-    item_text(fixture_row(SR_BAT_THRESH, 1), line, sizeof line);
+    setting_render(fixture_row(SR_BAT_THRESH, 1), line, sizeof line);
     assert(strstr(line, "85% saved for manual charging"));
     rc_log[0] = '\0';
     selected = fixture_row(SR_BAT_THRESH, 1);
@@ -2575,7 +2589,7 @@ static void test_adaptive_charging(void)
     assert(!canvas_has(forecast));
     assert(unsetenv("LOCACHY_NOW_TS") == 0);
     puts("PASS Adaptive Charging forecast: local release time, stale and invalid forecasts hidden");
-    item_text(selected, line, sizeof line);
+    setting_render(selected, line, sizeof line);
     assert(strstr(line, "< off >") && strstr(line, "Waiting for battery service"));
     assert(setting_readonly(fixture_row(SR_BAT_THRESH, 1)));
 
@@ -2593,7 +2607,7 @@ static void test_adaptive_charging(void)
     assert(atoi(line) == 85 && rc_bat_start == 80 && rc_bat_end == 85);
     file_text("battery/charge-status", "0 1800086400 1\nBAT0 LGC_45N1111_4102 full 100 100 0\n");
     power_refresh_devices();
-    item_text(selected, line, sizeof line);
+    setting_render(selected, line, sizeof line);
     assert(strstr(line, "Full charge override active") && setting_readonly(fixture_row(SR_BAT_THRESH, 1)));
     assert(unsetenv("LOCACHY_NOW_TS") == 0);
 
@@ -2603,9 +2617,9 @@ static void test_adaptive_charging(void)
     assert(strstr(notice, "Plug in AC power first") && !rc_log[0] && hups == hup_before + 3);
     assert(fixture_unlink("/sys/class/power_supply/BAT0/charge_control_end_threshold") == 0);
     power_refresh_devices();
-    item_text(SR_BAT_ADAPTIVE, line, sizeof line);
+    setting_render(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(strstr(line, "unsupported"));
-    item_text(SR_BAT_FULL, line, sizeof line);
+    setting_render(SR_BAT_FULL, line, sizeof line);
     assert(strstr(line, "unsupported"));
     charge_to_full_now();
     assert(strstr(notice, "unsupported") && !rc_log[0] && hups == hup_before + 3);
@@ -2620,11 +2634,11 @@ static void test_adaptive_charging(void)
     on_rc("battery_charge_end", "80", NULL);
     power_refresh_devices();
     assert(power_charge_supported && power_thresh_count() == 2);
-    item_text(SR_BAT_ADAPTIVE, line, sizeof line);
+    setting_render(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(!strstr(line, "unsupported"));
-    item_text(fixture_row(SR_BAT_THRESH, 0), line, sizeof line);
+    setting_render(fixture_row(SR_BAT_THRESH, 0), line, sizeof line);
     assert(strstr(line, "Charge start threshold") && strstr(line, "< 75% >"));
-    item_text(fixture_row(SR_BAT_THRESH, 1), line, sizeof line);
+    setting_render(fixture_row(SR_BAT_THRESH, 1), line, sizeof line);
     assert(strstr(line, "Charge stop threshold") && strstr(line, "< 80% >"));
     draw();
     assert(canvas_has("Software limit: applies while running; charging resumes in sleep or off."));
@@ -2717,7 +2731,7 @@ static void test_adaptive_charging(void)
 
     /* An invalid installation can still be removed. */
     fake_model_status = "{\"state\":\"incomplete\"}";
-    repeat_reset();
+    ui_repeat_clear(&settings_repeat);
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
     power_model_job(1);
@@ -2728,7 +2742,7 @@ static void test_adaptive_charging(void)
     assert(!settings_repeat.action && bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-remove") &&
            strstr(notice, "Removing adaptive charging model"));
-    item_text(SR_BAT_ADAPTIVE, line, sizeof line);
+    setting_render(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(strstr(line, "Removing model..."));
     jobs_double_ended = 1;
     poll_settings_jobs(&bat_model_job);
@@ -2758,7 +2772,7 @@ static void test_adaptive_charging(void)
     file_text("battery/model/manifest.installed.json", "{}\n");
     power_model_job(1);
     assert(settings_repeat.action == REP_BAT_MODEL_REMOVE && strstr(notice, "Delete again"));
-    repeat_reset();
+    ui_repeat_clear(&settings_repeat);
     assert(unlink(metadata) == 0 && rmdir(model_dir) == 0);
 
     /* Remove when absent submits nothing; clean up fixture state. */
@@ -2770,7 +2784,7 @@ static void test_adaptive_charging(void)
     fake_model_status = NULL;
     power_model_job(1);
     assert(!bat_model_job && jobs_double_count == jobs_before && strstr(notice, "Model status unknown"));
-    repeat_reset();
+    ui_repeat_clear(&settings_repeat);
     assert(fixture_unlink("/var/lib/locachy/battery/charge-status") == 0);
     rc_bat_adaptive = 0;
     rc_bat_full_until = 0;
@@ -2889,19 +2903,19 @@ static void test_apps_rows(void)
     unlink(path);
     apps_repo[0] = apps_branch[0] = update_repo[0] = update_branch[0] = '\0';
     assert(setting_opens(setting_row_at(SR_APPS_SOURCE)) && setting_opens(setting_row_at(SR_APPS_BRANCH)) && !setting_opens(setting_row_at(SR_APPS_CATALOG)));
-    item_text(SR_APPS_SOURCE, line, sizeof line);
+    setting_render(SR_APPS_SOURCE, line, sizeof line);
     assert(strstr(line, "App presets from") && strstr(line, " https://github.com/niuyuanzhao/locachy-apps.git   (Enter: change)"));
-    item_text(SR_APPS_BRANCH, line, sizeof line);
+    setting_render(SR_APPS_BRANCH, line, sizeof line);
     assert(!strncmp(line, "  App presets branch", 20) && strstr(line, " main   (Enter: change)"));
-    item_text(SR_APPS_CATALOG, line, sizeof line);
+    setting_render(SR_APPS_CATALOG, line, sizeof line);
     assert(!strncmp(line, "  App presets installed", 23) && !strcmp(line + strlen(line) - 5, " none"));
     file_text("apps-CATALOG", "format=\"1\"\norigin=\"bootstrap\"\nrepo=\"\"\nbranch=\"\"\ncommit=\"\"\n"
                               "installed=\"2026-10-30 10:00\"\nsystem_commit=\"0123456789abcdef0123456789abcdef01234567\"\n");
-    item_text(SR_APPS_CATALOG, line, sizeof line);
+    setting_render(SR_APPS_CATALOG, line, sizeof line);
     assert(strstr(line, " from the system, not yet from the apps repository") && !strstr(line, "0123456"));
     file_text("apps-CATALOG", "format=\"1\"\norigin=\"medium\"\nrepo=\"https://example.org/apps.git\"\nbranch=\"main\"\n"
                               "commit=\"fedcba9876543210fedcba9876543210fedcba98\"\ninstalled=\"2026-10-30 10:00\"\n");
-    item_text(SR_APPS_CATALOG, line, sizeof line);
+    setting_render(SR_APPS_CATALOG, line, sizeof line);
     assert(strstr(line, " fedcba9 from the installation medium") && !strstr(line, "fedcba98"));
     file_text("apps-CATALOG", "format=\"1\"\norigin=\"repository\"\nrepo=\"https://example.org/apps.git\"\nbranch=\"main\"\n"
                               "commit=\"89abcdef0123456789abcdef0123456789abcdef\"\ninstalled=\"2026-10-30 10:00\"\n");
@@ -2914,11 +2928,11 @@ static void test_apps_rows(void)
     /* Off: its branch says so; the source's rows are not the app presets'. */
     on_rc("apps_repo", "off", NULL);
     on_rc("apps_branch", "next", NULL);
-    item_text(SR_APPS_SOURCE, line, sizeof line);
+    setting_render(SR_APPS_SOURCE, line, sizeof line);
     assert(strstr(line, " off   (Enter: change)"));
-    item_text(SR_APPS_BRANCH, line, sizeof line);
+    setting_render(SR_APPS_BRANCH, line, sizeof line);
     assert(strstr(line, " next   (updates off)"));
-    item_text(SR_UPD_BRANCH, line, sizeof line);
+    setting_render(SR_UPD_BRANCH, line, sizeof line);
     assert(strstr(line, " main   (Enter: change)"));
     events[0] = rc_log[0] = '\0';
     selected = SR_APPS_SOURCE;
@@ -2929,33 +2943,36 @@ static void test_apps_rows(void)
     assert(!rc_log[0] && strstr(notice, "The app presets installed: c in packages checks for newer ones."));
     /* Typed: a git URL, off, or nothing written; a branch name as the source's. */
     apps_repo[0] = apps_branch[0] = '\0';
+    settings_focus = SETTINGS_ROW;
+    selected = SR_APPS_SOURCE;
     type_answer("https://example.org/me/apps.git");
-    change_source_field(&apps_source, 0);
+    setting_dispatch('\n');
     assert(!strcmp(rc_log, "apps_repo=https://example.org/me/apps.git;") && !strcmp(apps_repo, "https://example.org/me/apps.git"));
     assert(!strcmp(notice, "App presets from https://example.org/me/apps.git: c in packages checks it."));
     events[0] = rc_log[0] = '\0';
     type_answer("file:///x");
-    change_source_field(&apps_source, 0);
+    setting_dispatch('\n');
     assert(!rc_log[0] && !strcmp(apps_repo, "https://example.org/me/apps.git") && strstr(notice, "Not an https://"));
     nkeys = keypos = 0;
     press(27, 0, NULL);
-    change_source_field(&apps_source, 0);
+    setting_dispatch('\n');
     assert(!rc_log[0] && !strcmp(notice, "App presets repository unchanged."));
     type_answer("off");
-    change_source_field(&apps_source, 0);
+    setting_dispatch('\n');
     assert(!strcmp(rc_log, "apps_repo=off;") && !strcmp(apps_repo, "off") && !strcmp(notice, "App preset updates off."));
     events[0] = rc_log[0] = '\0';
+    selected = SR_APPS_BRANCH;
     type_answer("next");
-    change_source_field(&apps_source, 1);
+    setting_dispatch('\n');
     assert(!strcmp(rc_log, "apps_branch=next;") && !strcmp(apps_branch, "next") &&
            !strcmp(notice, "App presets follow branch next: c in packages checks it."));
     events[0] = rc_log[0] = '\0';
     type_answer("main");
-    change_source_field(&apps_source, 1);
+    setting_dispatch('\n');
     assert(!strcmp(rc_log, "apps_branch=(none);") && !apps_branch[0]);
     events[0] = rc_log[0] = '\0';
     type_answer("a..b");
-    change_source_field(&apps_source, 1);
+    setting_dispatch('\n');
     assert(!rc_log[0] && !apps_branch[0] && strstr(notice, "Not a branch name"));
     assert(!update_repo[0] && !update_branch[0]); /* the source's are their own */
     nkeys = keypos = 0;
@@ -3003,7 +3020,7 @@ static void test_lock_mode(void)
     packages_changed();
     fingerprint_on = face_on = 1;
     lock_high = duress_on = 0;
-    item_text(SR_LOCK_MODE, line, sizeof line);
+    setting_render(SR_LOCK_MODE, line, sizeof line);
     assert(strstr(line, "Threat level") && strstr(line, "[low]"));
     rc_log[0] = '\0';
     int hups_before = hups;
@@ -3024,20 +3041,20 @@ static void test_lock_mode(void)
     fixture_commit(+1);
     security_job_ends(high, 0);
     assert(!security_job && lock_high && fingerprint_on && face_on && strstr(notice, "Security settings applied"));
-    item_text(SR_LOCK_MODE, line, sizeof line);
+    setting_render(SR_LOCK_MODE, line, sizeof line);
     assert(strstr(line, "[high]"));
-    item_text(SR_AUTO_LOCK, line, sizeof line);
+    setting_render(SR_AUTO_LOCK, line, sizeof line);
     assert(strstr(line, "Auto-lock") && strstr(line, "on (high threat level)"));
     count = jobs_double_count;
     selected = SR_AUTO_LOCK;
     fixture_commit(+1);
     assert(auto_lock && !rc_log[0] && jobs_double_count == count &&
            strstr(notice, "requires automatic locking"));
-    item_text(SR_FP_ENABLE, line, sizeof line);
+    setting_render(SR_FP_ENABLE, line, sizeof line);
     assert(strstr(line, "Unlock with a fingerprint") && strstr(line, "off (high threat level)") && !strstr(line, "ON"));
-    item_text(SR_FC_ENABLE, line, sizeof line);
+    setting_render(SR_FC_ENABLE, line, sizeof line);
     assert(strstr(line, "Unlock with your face") && strstr(line, "off (high threat level)") && !strstr(line, "ON"));
-    item_text(SR_TPM, line, sizeof line);
+    setting_render(SR_TPM, line, sizeof line);
     assert(strstr(line, "off at high threat level (the passphrase at power-on)"));
     count = jobs_double_count;
     selected = SR_FP_ENABLE;
@@ -3060,9 +3077,9 @@ static void test_lock_mode(void)
            strstr(notice, "Threat level low"));
     security_job_ends(low, 0);
     assert(!lock_high && fingerprint_on && face_on && hups == hups_before);
-    item_text(SR_FP_ENABLE, line, sizeof line);
+    setting_render(SR_FP_ENABLE, line, sizeof line);
     assert(strstr(line, "[ON ]") && !strstr(line, "high threat level"));
-    item_text(SR_TPM, line, sizeof line);
+    setting_render(SR_TPM, line, sizeof line);
     assert(!strstr(line, "high threat level") && !tpm_high_refused());
     fingerprint_on = face_on = fake_fprintd = fake_howdy = 0;
     packages_changed();
@@ -3096,7 +3113,7 @@ static void test_duress(void)
     /* Not installed: not set, nothing to arm. */
     fake_duress_status = NULL;
     load_duress_status();
-    item_text(SR_DURESS, line, sizeof line);
+    setting_render(SR_DURESS, line, sizeof line);
     assert(strstr(line, "Duress password") && strstr(line, "not set"));
     rc_log[0] = '\0';
     selected = SR_DURESS_ENABLE;
@@ -3119,9 +3136,9 @@ static void test_duress(void)
     duress_set_row();
     assert(duress_term_calls == 2 && duress_pw_set && duress_luks && !security_job && !boot_job &&
            strstr(notice, "Duress password set"));
-    item_text(SR_DURESS, line, sizeof line);
+    setting_render(SR_DURESS, line, sizeof line);
     assert(strstr(line, "set") && !strstr(line, "not set"));
-    item_text(SR_DURESS_ENABLE, line, sizeof line);
+    setting_render(SR_DURESS_ENABLE, line, sizeof line);
     assert(strstr(line, "Duress wipes the disk") && strstr(line, "[OFF]"));
     /* Armed: one security-policy job; settings writes nothing itself. */
     jobs_double_ended = 0;
@@ -3152,17 +3169,18 @@ static void test_duress(void)
     poll_settings_jobs(&boot_job);
     assert(!boot_job);
     /* Delete once asks again; twice: the job removes the password, duress and sudo's line. */
-    repeat_reset();
-    duress_clear_row();
+    ui_repeat_clear(&settings_repeat);
+    selected = SR_DURESS;
+    assert(setting_dispatch(K_DEL));
     assert(settings_repeat.action == REP_DURESS_CLEAR && !security_job && duress_on && strstr(notice, "Delete again"));
     jobs_double_ended = 0;
-    duress_clear_row();
+    assert(setting_dispatch(K_DEL));
     assert(!settings_repeat.action && security_job && duress_clears == 0 &&
            !strcmp(jobs_double_last, "security-policy remove-duress") && strstr(notice, "queued"));
     fake_duress_status = "not-set luks"; /* what the job's locachy-duress clear leaves */
     security_job_ends(disarmed, 0);
     assert(!duress_on && !duress_pw_set && duress_clears == 0 && strstr(notice, "Duress password removed"));
-    item_text(SR_DURESS, line, sizeof line);
+    setting_render(SR_DURESS, line, sizeof line);
     assert(strstr(line, "not set"));
     /* The row's hint changes nothing. */
     selected = SR_DURESS;
@@ -3204,7 +3222,7 @@ static void test_page_keys(void)
     assert(setting_dispatch(K_RIGHT) && forks == forks_before && setting_dispatch(K_LEFT) && settings_focus == SETTINGS_CATEGORY && forks == forks_before);
     settings_focus = SETTINGS_ROW;
     assert(setting_dispatch(K_DEL) && forks == forks_before && strstr(notice, "Delete again"));
-    repeat_reset(); /* another key between them (main) asks again */
+    ui_repeat_clear(&settings_repeat); /* another key between them (main) asks again */
     assert(setting_dispatch(K_DEL) && forks == forks_before && strstr(notice, "Delete again"));
     assert(setting_dispatch(K_DEL) && forks == forks_before + 1 && !strcmp(pkg_action, "remove"));
     poll_settings_jobs(&pkg_job);
@@ -3256,7 +3274,7 @@ static void test_page_keys(void)
     assert(fp_next == (finger + NFINGERS - 1) % NFINGERS);
     draw();
     char picker_text[512];
-    item_text(selected, picker_text, sizeof picker_text);
+    setting_render(selected, picker_text, sizeof picker_text);
     const char *arrow = strchr(picker_text, '>');
     assert(arrow);
     mouse.col = text_x() + (int)(arrow - picker_text);
@@ -3505,11 +3523,11 @@ static void test_bluetooth(void)
     draw();
     assert(category == CAT_SYSTEM);
     char boot_line[512];
-    item_text(SR_BOOT, boot_line, sizeof boot_line);
+    setting_render(SR_BOOT, boot_line, sizeof boot_line);
     assert(strstr(boot_line, "Boot messages") && strstr(boot_line, "hidden (quiet)"));
-    item_text(SR_BOOT_ARGS, boot_line, sizeof boot_line);
+    setting_render(SR_BOOT_ARGS, boot_line, sizeof boot_line);
     assert(strstr(boot_line, "Kernel options"));
-    item_text(SR_BOOT_IMAGE, boot_line, sizeof boot_line);
+    setting_render(SR_BOOT_IMAGE, boot_line, sizeof boot_line);
     assert(strstr(boot_line, "Boot image") && strstr(boot_line, "Enter: make it again"));
     assert(setting_opens(setting_row_at(SR_BOOT_ARGS)) && setting_opens(setting_row_at(SR_BOOT_IMAGE)) && !setting_opens(setting_row_at(SR_BOOT)));
     int forks_boot = forks;
@@ -3590,7 +3608,7 @@ static void test_bluetooth(void)
     assert(!canvas_has("hp-omen-17-ck1"));
     snprintf(active_machine, sizeof active_machine, "%s", "hp-omen-17-ck1");
     char profile_line[512];
-    item_text(SR_MACH, profile_line, sizeof profile_line);
+    setting_render(SR_MACH, profile_line, sizeof profile_line);
     assert(strstr(profile_line, "HP OMEN 17-ck1xxx (8A1A)"));
     active_machine[0] = '\0';
     nkeys = keypos = 0; keys[nkeys++] = 'P'; keys[nkeys++] = 'a'; keys[nkeys++] = 'n'; keys[nkeys++] = '\n';
@@ -3684,7 +3702,7 @@ static void test_time_zone(void)
     tz_auto = 1;
     tor_on = clash_proxy = 0;
     for (clash_on = 0; clash_on < 2; clash_on++) { /* none, Clash's TUN */
-        item_text(SR_TZ, line, sizeof line);
+        setting_render(SR_TZ, line, sizeof line);
         assert(strstr(line, "Automatic: ") && !strstr(line, "paused"));
     }
     clash_on = 1;
@@ -3709,7 +3727,7 @@ static void test_time_zone(void)
     pick_zone();
     assert(canvas_has("Automatic: from where the network is   (now)") && canvas_has("UTC"));
     tor_on = 1; /* through Clash or not */
-    item_text(SR_TZ, line, sizeof line);
+    setting_render(SR_TZ, line, sizeof line);
     assert(strstr(line, "Automatic paused (Tor): "));
     fixture_commit(+1);
     assert(!strcmp(notice, "Automatic paused: Tor carries the network, so ipinfo.io is not asked. "
@@ -3968,7 +3986,7 @@ static void test_power_profile_zram_search(void)
     fixture_commit(+1);
     hups_before++;
     assert(zram_on == 0 && !strcmp(rc_log, "zram=0;") && hups == hups_before);
-    item_text(SR_ZRAM, line, sizeof line);
+    setting_render(SR_ZRAM, line, sizeof line);
     assert(strstr(line, "Compressed RAM swap (zram)") && strstr(line, "[OFF]"));
     rc_log[0] = '\0';
     fail_rc = 1;
@@ -4016,7 +4034,6 @@ static void test_power_profile_zram_search(void)
     assert(strstr(labwc_out, "key=\"C-A-s\"") && !strstr(labwc_out, "SEARCH-KEY"));
 
     /* key_lock rejects the key already assigned to key_search. */
-    assert(rc_key_action("key_search") == K_ACT_SEARCH);
     nkeys = keypos = 0;
 #if K_ACT_SEARCH != K_POINTER
     press(K_ACT_SEARCH, KEYS_CTRL | KEYS_ALT, "Ctrl+Alt+S");
@@ -4043,7 +4060,7 @@ static void test_power_profile_zram_search(void)
     fixture_commit(+1);
     hups_before++;
     assert(search_on == 0 && !strcmp(rc_log, "service_search=(none);") && hups == hups_before);
-    item_text(SR_SEARCH_DOCS, line, sizeof line);
+    setting_render(SR_SEARCH_DOCS, line, sizeof line);
     assert(strstr(line, "(search service off)"));
     rc_log[0] = '\0';
     fail_rc = 1;
@@ -4067,7 +4084,7 @@ static void test_power_profile_zram_search(void)
     fixture_commit(+1);
     hups_before++;
     assert(search_docs == 0 && !strcmp(rc_log, "search_docs=0;") && hups == hups_before);
-    item_text(SR_SEARCH_DOCS, line, sizeof line);
+    setting_render(SR_SEARCH_DOCS, line, sizeof line);
     assert(strstr(line, "Document content indexing") && strstr(line, "[OFF]"));
     rc_log[0] = '\0';
     fail_rc = 1;
@@ -4146,12 +4163,12 @@ static void test_display_rotation(void)
     int rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
     int scale1 = fixture_row(SR_MONITOR_SCALE, h1);
     assert(entry_of(rot1) == entry_of(scale1) + 1);
-    item_text(rot1, line, sizeof line);
+    setting_render(rot1, line, sizeof line);
     assert(strstr(line, "Screen HEADLESS-1") && strstr(line, "Rotation:") && strstr(line, "< Automatic (No rotation) >"));
 
     /* Runtime automatic rotation (/run/locachy/monitor-runtime) shows in Automatic label via monitor_transform(). */
     file_text("monitor-runtime", "HEADLESS-1=\"90\"\n");
-    item_text(rot1, line, sizeof line);
+    setting_render(rot1, line, sizeof line);
     assert(strstr(line, "< Automatic (90° counterclockwise) >"));
     char rt_path[1400];
     snprintf(rt_path, sizeof rt_path, "%s/monitor-runtime", root);
@@ -4165,7 +4182,7 @@ static void test_display_rotation(void)
     h2 = monitor_index("HEADLESS-2");
     assert(monitors[h1].transform == -1 && monitors[h1].panel_transform == 3);
     rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
-    item_text(rot1, line, sizeof line);
+    setting_render(rot1, line, sizeof line);
     assert(strstr(line, "< Automatic (90° clockwise) >"));
     int n = arrangement_rects(rects, indices);
     int a = -1, b = -1;
@@ -4194,7 +4211,7 @@ static void test_display_rotation(void)
         fixture_commit(+1);
         assert(monitors[h1].transform == steps[s].transform);
         assert(gestures_hups == hups_before && rescales == rescales_before + 1);
-        item_text(rot1, line, sizeof line);
+        setting_render(rot1, line, sizeof line);
         assert(strstr(line, steps[s].label));
         read_fixture("monitor-profiles.conf", saved, sizeof saved);
         if (steps[s].wire) assert(strstr(saved, steps[s].wire));
@@ -4225,7 +4242,7 @@ static void test_display_rotation(void)
     h1 = monitor_index("HEADLESS-1");
     assert(monitors[h1].transform == 1);
     rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
-    item_text(rot1, line, sizeof line);
+    setting_render(rot1, line, sizeof line);
     assert(strstr(line, "< 90° counterclockwise >"));
     category = category_before;
 
@@ -4241,23 +4258,23 @@ static void test_tablet_mode(void)
 
     /* 1. Uncapable machine: Tablet mode row says this machine has no tablet mode and is readonly. */
     file_text("tablet-state", "capable=\"0\"\ntablet=\"0\"\n");
-    refresh_tablet_state();
+    fixture_tablet_state(TABLET_STATE, &tablet_capable, &tablet_on);
     assert(!tablet_capable && !tablet_on && setting_readonly(SR_TABLET_MODE));
-    item_text(SR_TABLET_MODE, line, sizeof line);
+    setting_render(SR_TABLET_MODE, line, sizeof line);
     assert(strstr(line, "Tablet mode") && strstr(line, "This machine has no tablet mode"));
 
     /* 2. Capable machine: reads state and sends "tablet on|off" to process 1. */
     file_text("tablet-state", "capable=\"1\"\ntablet=\"0\"\n");
-    refresh_tablet_state();
+    fixture_tablet_state(TABLET_STATE, &tablet_capable, &tablet_on);
     assert(tablet_capable && !tablet_on && !setting_readonly(SR_TABLET_MODE));
-    item_text(SR_TABLET_MODE, line, sizeof line);
+    setting_render(SR_TABLET_MODE, line, sizeof line);
     assert(strstr(line, "Tablet mode") && strstr(line, "[OFF]"));
     fake_control_fd = 99;
     control_log[0] = '\0';
     selected = SR_TABLET_MODE;
     fixture_commit(+1);
     assert(tablet_on == 1 && !strcmp(control_log, "tablet on;"));
-    item_text(SR_TABLET_MODE, line, sizeof line);
+    setting_render(SR_TABLET_MODE, line, sizeof line);
     assert(strstr(line, "[ON ]"));
     fixture_commit(-1);
     assert(tablet_on == 0 && !strcmp(control_log, "tablet on;tablet off;"));
@@ -4269,7 +4286,7 @@ static void test_tablet_mode(void)
     /* 3. Automatic rotation cycles off / tablet / on, writes rc.conf, and SIGHUPs process 1 and locachy-bar. */
     on_rc("auto_rotate", "tablet", NULL);
     assert(auto_rotate_mode == TABLET_POLICY_TABLET);
-    item_text(SR_AUTO_ROTATE, line, sizeof line);
+    setting_render(SR_AUTO_ROTATE, line, sizeof line);
     assert(strstr(line, "Automatic rotation") && strstr(line, "< In tablet mode >"));
     rc_log[0] = '\0';
     int hups_before = hups, bar_before = bar_hups;
@@ -4277,12 +4294,12 @@ static void test_tablet_mode(void)
     fixture_commit(+1);
     assert(auto_rotate_mode == TABLET_POLICY_ON && !strcmp(rc_log, "auto_rotate=on;") &&
            hups == hups_before + 1 && bar_hups == bar_before + 1);
-    item_text(SR_AUTO_ROTATE, line, sizeof line);
+    setting_render(SR_AUTO_ROTATE, line, sizeof line);
     assert(strstr(line, "< Always >"));
     fixture_commit(+1);
     assert(auto_rotate_mode == TABLET_POLICY_OFF && strstr(rc_log, "auto_rotate=off;") &&
            hups == hups_before + 2 && bar_hups == bar_before + 2);
-    item_text(SR_AUTO_ROTATE, line, sizeof line);
+    setting_render(SR_AUTO_ROTATE, line, sizeof line);
     assert(strstr(line, "< Off (locked) >"));
     fixture_commit(+1);
     assert(auto_rotate_mode == TABLET_POLICY_TABLET && hups == hups_before + 3 && bar_hups == bar_before + 3);
@@ -4290,12 +4307,12 @@ static void test_tablet_mode(void)
     /* 4. Built-in keyboard and touchpad: readonly notice when internal_input is unset, cycles when set. */
     on_rc("internal_input", "", NULL);
     assert(setting_readonly(SR_TABLET_INPUT));
-    item_text(SR_TABLET_INPUT, line, sizeof line);
+    setting_render(SR_TABLET_INPUT, line, sizeof line);
     assert(strstr(line, "Built-in keyboard and touchpad") && strstr(line, "No built-in devices are declared"));
     on_rc("internal_input", "usb:258a:000c", NULL);
     assert(!setting_readonly(SR_TABLET_INPUT));
     on_rc("tablet_disable_input", "tablet", NULL);
-    item_text(SR_TABLET_INPUT, line, sizeof line);
+    setting_render(SR_TABLET_INPUT, line, sizeof line);
     assert(strstr(line, "< Off in tablet mode >"));
     rc_log[0] = '\0';
     hups_before = hups;
@@ -4304,19 +4321,19 @@ static void test_tablet_mode(void)
     fixture_commit(+1);
     assert(tablet_disable_input_mode == TABLET_POLICY_ON && !strcmp(rc_log, "tablet_disable_input=on;") &&
            hups == hups_before + 1 && bar_hups == bar_before + 1);
-    item_text(SR_TABLET_INPUT, line, sizeof line);
+    setting_render(SR_TABLET_INPUT, line, sizeof line);
     assert(strstr(line, "< Always off >"));
     fixture_commit(+1);
     assert(tablet_disable_input_mode == TABLET_POLICY_OFF && strstr(rc_log, "tablet_disable_input=off;") &&
            hups == hups_before + 2 && bar_hups == bar_before + 2);
-    item_text(SR_TABLET_INPUT, line, sizeof line);
+    setting_render(SR_TABLET_INPUT, line, sizeof line);
     assert(strstr(line, "< Stay on >"));
     on_rc("internal_input", "", NULL);
 
     /* 5. Ignore the lid in tablet mode: toggles tablet_ignore_lid and SIGHUPs process 1. */
     on_rc("tablet_ignore_lid", "0", NULL);
     assert(tablet_ignore_lid == 0);
-    item_text(SR_TABLET_LID, line, sizeof line);
+    setting_render(SR_TABLET_LID, line, sizeof line);
     assert(strstr(line, "Ignore the lid in tablet mode") && strstr(line, "[OFF]"));
     rc_log[0] = '\0';
     hups_before = hups;
@@ -4338,7 +4355,7 @@ static void test_tablet_mode(void)
     assert(!strcmp(tablet_key, "Super+T") && key_taken("key_lock", "Super+T") && !key_taken("key_tablet", "Super+T"));
     labwc_written(tablet_bind, tablet_xml, sizeof tablet_xml);
     assert(strstr(tablet_xml, "key=\"W-t\"") && !strstr(tablet_xml, "TABLET-KEY"));
-    item_text(SR_TABLET_KEY, line, sizeof line);
+    setting_render(SR_TABLET_KEY, line, sizeof line);
     assert(strstr(line, "Tablet mode key") && strstr(line, "Super+T"));
     on_rc("key_tablet", "", NULL);
 
@@ -4346,36 +4363,36 @@ static void test_tablet_mode(void)
     assert(setting_category(SR_OSK) == CAT_INPUT && setting_spec(SR_OSK)->section == SS_TABLET);
     assert(setting_category(SR_OSK_DOCK) == CAT_INPUT && setting_spec(SR_OSK_DOCK)->section == SS_TABLET);
     assert(osk_mode == OSK_POLICY_TABLET && osk_dock == 1);
-    item_text(SR_OSK, line, sizeof line);
+    setting_render(SR_OSK, line, sizeof line);
     assert(strstr(line, "On-screen keyboard") && strstr(line, "< Auto in tablet mode >"));
     rc_log[0] = '\0';
     bar_before = bar_hups;
     selected = SR_OSK;
     fixture_commit(+1);
     assert(osk_mode == OSK_POLICY_ON && !strcmp(rc_log, "osk=on;") && bar_hups == bar_before + 1);
-    item_text(SR_OSK, line, sizeof line);
+    setting_render(SR_OSK, line, sizeof line);
     assert(strstr(line, "< Always auto >"));
     fixture_commit(+1);
     assert(osk_mode == OSK_POLICY_OFF && strstr(rc_log, "osk=off;") && bar_hups == bar_before + 2);
-    item_text(SR_OSK, line, sizeof line);
+    setting_render(SR_OSK, line, sizeof line);
     assert(strstr(line, "< Off >"));
     fixture_commit(+1);
     assert(osk_mode == OSK_POLICY_MANUAL && strstr(rc_log, "osk=manual;") && bar_hups == bar_before + 3);
-    item_text(SR_OSK, line, sizeof line);
+    setting_render(SR_OSK, line, sizeof line);
     assert(strstr(line, "< Manual only >"));
     fixture_commit(+1);
     assert(osk_mode == OSK_POLICY_TABLET && strstr(rc_log, "osk=tablet;") && bar_hups == bar_before + 4);
     on_rc("osk", "bogus", NULL);
     assert(osk_mode == OSK_POLICY_TABLET);
 
-    item_text(SR_OSK_DOCK, line, sizeof line);
+    setting_render(SR_OSK_DOCK, line, sizeof line);
     assert(strstr(line, "On-screen keyboard placement") && strstr(line, "< Dock (resize windows) >"));
     rc_log[0] = '\0';
     bar_before = bar_hups;
     selected = SR_OSK_DOCK;
     fixture_commit(+1);
     assert(osk_dock == 0 && !strcmp(rc_log, "osk_dock=0;") && bar_hups == bar_before + 1);
-    item_text(SR_OSK_DOCK, line, sizeof line);
+    setting_render(SR_OSK_DOCK, line, sizeof line);
     assert(strstr(line, "< Float over windows >"));
     fixture_commit(+1);
     assert(osk_dock == 1 && strstr(rc_log, "osk_dock=1;") && bar_hups == bar_before + 2);
@@ -4386,7 +4403,7 @@ static void test_tablet_mode(void)
 
     assert(setting_category(SR_OSK_HEIGHT) == CAT_INPUT && setting_spec(SR_OSK_HEIGHT)->section == SS_TABLET);
     assert(osk_row_height == OSK_ROW_HEIGHT_DEF);
-    item_text(SR_OSK_HEIGHT, line, sizeof line);
+    setting_render(SR_OSK_HEIGHT, line, sizeof line);
     assert(strstr(line, "On-screen keyboard height") && strstr(line, "< 48 px >"));
     rc_log[0] = '\0';
     bar_before = bar_hups;
@@ -4441,17 +4458,17 @@ static void test_tablet_mode(void)
     assert(setting_category(SR_CONTROL_CENTER) == CAT_APPEARANCE &&
            setting_spec(SR_CONTROL_CENTER)->section == SS_CC);
     on_rc("control_center_items", "", NULL);
-    item_text(SR_CONTROL_CENTER, line, sizeof line);
+    setting_render(SR_CONTROL_CENTER, line, sizeof line);
     char all_enabled[64];
     snprintf(all_enabled, sizeof all_enabled, "%d / %d enabled", cc_item_count(), cc_item_count());
     assert(strstr(line, "Control center items") && strstr(line, all_enabled));
     on_rc("control_center_items", "volume rotate", NULL);
-    item_text(SR_CONTROL_CENTER, line, sizeof line);
+    setting_render(SR_CONTROL_CENTER, line, sizeof line);
     char two_enabled[64];
     snprintf(two_enabled, sizeof two_enabled, "2 / %d enabled", cc_item_count());
     assert(strstr(line, two_enabled));
     on_rc("control_center_items", "none", NULL);
-    item_text(SR_CONTROL_CENTER, line, sizeof line);
+    setting_render(SR_CONTROL_CENTER, line, sizeof line);
     assert(strstr(line, "none"));
     assert(open_page("control-center") && category == CAT_APPEARANCE && settings_focus != SETTINGS_CATEGORY && selected == SR_CONTROL_CENTER);
     on_rc("control_center_items", "", NULL);
@@ -4459,7 +4476,7 @@ static void test_tablet_mode(void)
     /* 10. Do not disturb sits after Control Center items and reloads only the bar on save. */
     assert(setting_category(SR_NOTES_DND) == CAT_APPEARANCE && setting_spec(SR_NOTES_DND)->section == SS_CC);
     assert(setting_dispatch(K_DOWN) && selected == SR_NOTES_DND && !notes_dnd);
-    item_text(SR_NOTES_DND, line, sizeof line);
+    setting_render(SR_NOTES_DND, line, sizeof line);
     assert(strstr(line, "Do not disturb") && strstr(line, "[OFF]"));
     char dnd_value[8];
     rc_file_fixture = 1;
@@ -4482,7 +4499,7 @@ static void test_tablet_mode(void)
 
     /* Reset tablet state file so later checks see default. */
     file_text("tablet-state", "capable=\"0\"\ntablet=\"0\"\n");
-    refresh_tablet_state();
+    fixture_tablet_state(TABLET_STATE, &tablet_capable, &tablet_on);
     category = category_before;
     puts("PASS Tablet Mode and Control Center settings: capable/uncapable state and control message, auto_rotate, tablet_disable_input (with/without internal_input), tablet_ignore_lid, key_tablet, osk, osk_dock, osk_height, runtime rotation clear on Automatic, and SR_CONTROL_CENTER");
 }
@@ -4500,7 +4517,7 @@ static void test_session_power_gamepad(void)
     assert(setting_category(SR_BOOT_SESSION) == CAT_SYSTEM && setting_spec(SR_BOOT_SESSION)->section == SS_BOOT);
     assert(entry_of(SR_BOOT_SESSION) >= 0 && entry_of(SR_BOOT_SESSION) + 1 == entry_of(SR_BOOT));
     selected = SR_BOOT_SESSION;
-    item_text(selected, line, sizeof line);
+    setting_render(selected, line, sizeof line);
     assert(strstr(line, "Start session") && strstr(line, "< Home screen >"));
     assert(setting_dispatch('\n'));
     static const char *const sessions[] = { "desktop", "gaming", "home" };
@@ -4524,7 +4541,7 @@ static void test_session_power_gamepad(void)
     show_category(CAT_POWER, 1);
     assert(setting_category(SR_POWER_BUTTON) == CAT_POWER && setting_spec(SR_POWER_BUTTON)->section == SS_POWER);
     selected = SR_POWER_BUTTON;
-    item_text(selected, line, sizeof line);
+    setting_render(selected, line, sizeof line);
     assert(strstr(line, "Power button") && strstr(line, "< Sleep >"));
     assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT) && setting_dispatch('\n'));
     assert(power_button == 0 && hups == ++pid1_before && bar_hups == bar_before);
@@ -4540,7 +4557,7 @@ static void test_session_power_gamepad(void)
     show_category(CAT_INPUT, 1);
     assert(setting_category(SR_GAMEPAD_NAV) == CAT_INPUT && setting_spec(SR_GAMEPAD_NAV)->section == SS_KEYBOARD);
     selected = SR_GAMEPAD_NAV;
-    item_text(selected, line, sizeof line);
+    setting_render(selected, line, sizeof line);
     assert(strstr(line, "Gamepad navigation") && strstr(line, "[ON ]"));
     assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT));
     assert(gamepad_nav == 0 && hups == ++pid1_before && bar_hups == ++bar_before);
@@ -4558,6 +4575,60 @@ static void test_session_power_gamepad(void)
     on_rc("boot_session", NULL, NULL);
     rc_file_fixture = 0;
     puts("PASS Gamepad navigation: Keyboard row, default on, saved off reload, and failed write without reload signals");
+}
+
+/* Software Update: how an update takes effect. Each row writes its choice as
+ * a value (the default too) and tells process 1, which reads both. */
+static void test_update_rows(void)
+{
+    int pid1_before = hups, bar_before = bar_hups;
+    char value[16], line[512];
+    rc_file_fixture = 1;
+    file_text("rc.conf", "");
+    on_rc("update_apply", NULL, NULL);
+    on_rc("kernel_swap", NULL, NULL);
+    assert(rc_read(on_rc, NULL) == 0 && update_apply == 0 && kernel_swap == 0);
+    show_category(CAT_SOFTWARE, 1);
+    assert(setting_category(SR_UPDATE_APPLY) == CAT_SOFTWARE && setting_spec(SR_UPDATE_APPLY)->section == SS_UPDATE);
+    assert(setting_category(SR_KERNEL_SWAP) == CAT_SOFTWARE && setting_spec(SR_KERNEL_SWAP)->section == SS_UPDATE);
+    assert(entry_of(SR_UPDATE_APPLY) >= 0 && entry_of(SR_UPDATE_APPLY) + 1 == entry_of(SR_KERNEL_SWAP));
+    selected = SR_UPDATE_APPLY;
+    setting_render(selected, line, sizeof line);
+    assert(strstr(line, "Updates take effect") && strstr(line, "< All by themselves >"));
+    assert(setting_dispatch('\n'));
+    static const char *const applies[] = { "services", "off", "all" };
+    for (int i = 0; i < 3; i++) {
+        assert(setting_dispatch(K_RIGHT) && update_apply == (i + 1) % 3);
+        assert(rc_get("update_apply", value, sizeof value) && !strcmp(value, applies[i]));
+        assert(hups == ++pid1_before && bar_hups == bar_before);
+    }
+    assert(strstr(notice, "Updates take effect by themselves"));
+    assert(setting_dispatch(K_LEFT) && update_apply == 2 && strstr(notice, "Nothing restarts by itself"));
+    assert(hups == ++pid1_before && setting_dispatch('\n'));
+    setting_render(selected, line, sizeof line);
+    assert(strstr(line, "< Off (shown only) >"));
+    puts("PASS Updates take effect: Software Update row, all by default, services and off written, process 1 told");
+
+    selected = SR_KERNEL_SWAP;
+    setting_render(selected, line, sizeof line);
+    assert(strstr(line, "System restart for updates") && strstr(line, "< Fast switch (kexec) >"));
+    assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT) && kernel_swap == 1);
+    assert(rc_get("kernel_swap", value, sizeof value) && !strcmp(value, "reboot") && strstr(notice, "through the firmware"));
+    assert(hups == ++pid1_before && bar_hups == bar_before);
+    assert(setting_dispatch(K_RIGHT) && kernel_swap == 0 && rc_get("kernel_swap", value, sizeof value) &&
+           !strcmp(value, "kexec") && hups == ++pid1_before && setting_dispatch('\n'));
+    puts("PASS System restart for updates: fast switch (kexec) by default, full restart written as reboot");
+
+    /* Read back as process 1 reads them: an unknown or empty value is the default. */
+    file_text("rc.conf", "update_apply=\"later\"\nkernel_swap=\"\"\n");
+    assert(rc_read(on_rc, NULL) == 0 && update_apply == 0 && kernel_swap == 0);
+    file_text("rc.conf", "update_apply=\"services\"\nkernel_swap=\"reboot\"\n");
+    assert(rc_read(on_rc, NULL) == 0 && update_apply == 1 && kernel_swap == 1);
+    file_text("rc.conf", "");
+    on_rc("update_apply", NULL, NULL);
+    on_rc("kernel_swap", NULL, NULL);
+    rc_file_fixture = 0;
+    puts("PASS update_apply and kernel_swap reload: written values kept, unknown or empty ones are the defaults");
 }
 
 static int periph_fixture_active;
@@ -4713,28 +4784,19 @@ int main(int argc, char **argv)
     arrangement_selected = b;
     arrangement_button = MONITOR_LEFT;
     arrangement_draw();
-    for (int i = 0; i < narrangement_hits; i++) {
-        struct arrangement_hit h = arrangement_hits[i];
-        if (h.button != MONITOR_LEFT) continue;
-        mouse = (struct pointer_event){ .col = h.x, .row = h.y, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
-    }
+    mouse = arrangement_mouse_at(ARRANGEMENT_PRESET + MONITOR_LEFT);
     nkeys = 2; keypos = 0; keys[0] = -2; keys[1] = 27;
     selected = SR_ARRANGE;
     assert(setting_dispatch('\n'));
     load_monitors();
     assert(monitors[monitor_index("HEADLESS-2")].place == MONITOR_LEFT);
-    assert(arrangement_pointer_seen);
     assert(!canvas_has("+")); /* the screen draws the cursor, not the page */
     struct monitor_rect hit_rects[MAX_MONITORS];
     int hit_indices[MAX_MONITORS], hit_n = arrangement_rects(hit_rects, hit_indices);
     arrangement_selected = monitor_index("HEADLESS-2");
     arrangement_draw();
-    struct arrangement_hit external_hit = {0};
-    for (int i = 0; i < narrangement_hits; i++)
-        if (arrangement_hits[i].monitor == arrangement_selected) external_hit = arrangement_hits[i];
+    struct pointer_event select_event = arrangement_mouse_at(ARRANGEMENT_MONITOR + arrangement_selected);
     arrangement_selected = monitor_anchor();
-    struct pointer_event select_event = { .col = external_hit.x, .row = external_hit.y,
-                                         .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
     arrangement_pointer(&select_event);
     assert(arrangement_selected == monitor_index("HEADLESS-2") && hit_n == 2);
     select_event.pressed = 0;
@@ -4743,10 +4805,7 @@ int main(int argc, char **argv)
     puts("PASS synthetic pointer clicks through live loop, screen-box selection and visible pointer");
     arrangement_selected = monitor_index("HEADLESS-2");
     arrangement_draw();
-    for (int i = 0; i < narrangement_hits; i++)
-        if (arrangement_hits[i].monitor == arrangement_selected) external_hit = arrangement_hits[i];
-    select_event = (struct pointer_event){ .col = external_hit.x + external_hit.width / 2,
-        .row = external_hit.y + external_hit.height / 2, .button = BTN_LEFT, .pressed = 1 };
+    select_event = arrangement_mouse_at(ARRANGEMENT_MONITOR + arrangement_selected);
     struct pointer_event drag_press = select_event;
     struct monitor before_drag[MAX_MONITORS];
     memcpy(before_drag, monitors, sizeof before_drag);
@@ -4843,7 +4902,7 @@ int main(int argc, char **argv)
     keys[nkeys++] = 'p';
     keys[nkeys++] = K_CLOSE;
     arrange_screens();
-    assert(closing && close_due() && keypos == nkeys);
+    assert(closing && closing && keypos == nkeys);
     closing = 0;
     puts("PASS arrange screens: the window's close in its X,Y question leaves the view at once");
     /* The main page: a click selects a row, on its value it changes it, the
@@ -4932,12 +4991,12 @@ int main(int argc, char **argv)
     test_rows = 35;
     draw();
     settings_focus = SETTINGS_CATEGORY;
-    sidebar_key(K_UP);
+    settings_input(&settings_ui, &(const struct ui_input){ .key = K_UP }, NULL);
     assert(category == CAT_SOFTWARE && settings_focus == SETTINGS_CATEGORY && selected == SR_UPD);
     draw();
     assert(colors[sidebar_row(CAT_SOFTWARE)][1] == ACCENT && canvas_has("Software Update") &&
            canvas_has("Software Sources"));
-    sidebar_key('\n');
+    settings_input(&settings_ui, &(const struct ui_input){ .key = '\n' }, NULL);
     assert(settings_focus != SETTINGS_CATEGORY);
     show_category(CAT_TIME, 1);
     assert(selected == SR_LANG);
@@ -5312,14 +5371,14 @@ int main(int argc, char **argv)
     int screen_locking = entry_of(SR_AUTO_LOCK) - 1;
     assert(screen_locking >= 0 && entries[screen_locking].idx == E_TITLE &&
            !strcmp(entries[screen_locking].text, "Screen Locking") && entry_of(lock_row) == screen_locking + 4);
-    item_text(SR_AUTO_LOCK, auto_line, sizeof auto_line);
+    setting_render(SR_AUTO_LOCK, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "Auto-lock") && strstr(auto_line, "[OFF]"));
-    item_text(lock_row, auto_line, sizeof auto_line);
+    setting_render(lock_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "Lock screen after") && strstr(auto_line, "< 10 min >"));
     selected = lock_row;
     fixture_commit(-1);
     assert(!auto_lock && lock_after == 5 && !strcmp(rc_log, "lock_after=5;") && hups == hups_before + 1);
-    item_text(lock_row, auto_line, sizeof auto_line);
+    setting_render(lock_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "< 5 min >"));
     show_category(category_before_lock, 1);
     rc_log[0] = '\0';
@@ -5362,7 +5421,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 4; i++) fixture_commit(-1);
     assert(lock_after == 0 && strstr(rc_log, "lock_after=0;") && strstr(notice, "Never"));
     on_rc("lock_after", "0", NULL);
-    item_text(lock_row, auto_line, sizeof auto_line);
+    setting_render(lock_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "< never >"));
     fixture_commit(-1);
     assert(lock_after == 60 && strstr(rc_log, "lock_after=60;") && hups == hups_before + 6);
@@ -5372,26 +5431,26 @@ int main(int argc, char **argv)
     show_category(CAT_SECURITY, 1);
     assert(entry_of(grace_row) == entry_of(lock_row) + 1);
     assert(lock_grace == 5);
-    item_text(grace_row, auto_line, sizeof auto_line);
+    setting_render(grace_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "Unlock without password within") && strstr(auto_line, "< 5 s >"));
     rc_log[0] = '\0';
     hups_before = hups;
     selected = grace_row;
     fixture_commit(-1);
     assert(lock_grace == 0 && !strcmp(rc_log, "lock_grace=0;") && hups == hups_before + 1);
-    item_text(grace_row, auto_line, sizeof auto_line);
+    setting_render(grace_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "< no >"));
     fixture_commit(+1);
     fixture_commit(+1);
     assert(lock_grace == 30 && strstr(rc_log, "lock_grace=30;") && strstr(notice, "30 seconds"));
     fixture_commit(+1);
     assert(lock_grace == 60);
-    item_text(grace_row, auto_line, sizeof auto_line);
+    setting_render(grace_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "< 1 min >"));
     on_rc("lock_grace", "bogus", NULL);
     assert(lock_grace == 5);
     lock_high = 1;
-    item_text(grace_row, auto_line, sizeof auto_line);
+    setting_render(grace_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "high threat level"));
     fixture_commit(+1);
     assert(lock_grace == 5 && strstr(notice, "high threat level"));
@@ -5450,9 +5509,9 @@ int main(int argc, char **argv)
     build_entries();
     int prov_row0 = fixture_row(SR_AUR_PROVIDER, 0), prov_row1 = fixture_row(SR_AUR_PROVIDER, 1);
     assert(prov_row0 >= SR_COUNT && prov_row1 >= SR_COUNT);
-    item_text(prov_row0, auto_line, sizeof auto_line);
+    setting_render(prov_row0, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "electron34") && strstr(auto_line, "electron34-bin"));
-    item_text(prov_row1, auto_line, sizeof auto_line);
+    setting_render(prov_row1, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "boca") && strstr(auto_line, "boca"));
     selected = prov_row0;
     assert(setting_dispatch(K_DEL));
@@ -5595,8 +5654,9 @@ int main(int argc, char **argv)
     fake_rime = 0;
     packages_changed();
     puts("PASS optional Rime input method rows: English base and Chinese rime-frost installed/removed separately");
-    char cam[32], local[1400];
-    int has_camera = camera(cam, sizeof cam);
+    char local[1400];
+    struct face_cam cam;
+    int has_camera = face_cameras(&cam, 1);
     forks_before = forks;
     selected = SR_FC;
     fixture_commit(+1);
@@ -5693,6 +5753,7 @@ int main(int argc, char **argv)
     assert(!eall && edited[0] == '\0' && epos == 0);
     puts("PASS line editing: Ctrl+A selects it all, typing or Backspace replaces it; Home is the start");
     test_session_power_gamepad();
+    test_update_rows();
     test_peripheral_sharing();
     allow_rc = 0;
     puts("PASS faces: installing needs a camera; dlib on the CPU, or CUDA with NVIDIA's driver (rc.conf's face_dlib, "

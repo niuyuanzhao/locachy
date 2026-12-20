@@ -14,6 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "config.h"
 #include "control-center.h"
 #include "file-io.h"
 #include "panel.h"
@@ -26,6 +27,15 @@
 __attribute__((weak)) int base_audio_sinks(struct base_audio_sink *out, int max);
 __attribute__((weak)) int base_audio_set_default(const char *name);
 __attribute__((weak)) void base_audio_feedback(void);
+
+static int cc_read_volume(struct cc_state *cc)
+{
+    int pct = 0, muted = 0;
+    if (base_audio_get(&pct, &muted) != 0) return 0;
+    cc->vol_pct = base_clamp(pct, 0, 100);
+    cc->vol_muted = muted != 0;
+    return 1;
+}
 
 static void cc_refresh_audio_extra(struct cc_state *cc)
 {
@@ -59,21 +69,17 @@ struct cc_rc_probe {
     char osk[32];
 };
 
-static void cc_on_rc(const char *name, const char *value, void *arg)
+/* One pass over the layered rc.conf into the probe (rc_read_fields). */
+static void cc_rc_probe_read(struct cc_rc_probe *p)
 {
-    struct cc_rc_probe *p = arg;
-    const struct { const char *key; char *value; size_t size; } fields[] = {
-        { "control_center_items", p->items, sizeof p->items },
-        { "auto_rotate", p->auto_rotate, sizeof p->auto_rotate },
-        { "tablet_disable_input", p->disable_input, sizeof p->disable_input },
-        { "internal_input", p->internal_input, sizeof p->internal_input },
-        { "osk", p->osk, sizeof p->osk },
+    struct conf_field fields[] = {
+        { "control_center_items", p->items, sizeof p->items, 0 },
+        { "auto_rotate", p->auto_rotate, sizeof p->auto_rotate, 0 },
+        { "tablet_disable_input", p->disable_input, sizeof p->disable_input, 0 },
+        { "internal_input", p->internal_input, sizeof p->internal_input, 0 },
+        { "osk", p->osk, sizeof p->osk, 0 },
     };
-    for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
-        if (strcmp(name, fields[i].key)) continue;
-        base_copy_z(fields[i].value, fields[i].size, value);
-        break;
-    }
+    (void)rc_read_fields(fields, sizeof fields / sizeof *fields);
 }
 
 static int cc_auto_rotate(const char *mode, int tablet_on)
@@ -84,7 +90,7 @@ static int cc_auto_rotate(const char *mode, int tablet_on)
 int cc_rotation(int tablet_on, int *on, int toggle)
 {
     struct cc_rc_probe p = {0};
-    (void)rc_read(cc_on_rc, &p);
+    cc_rc_probe_read(&p);
     *on = cc_auto_rotate(p.auto_rotate, tablet_on);
     if (!base_dir_any_attr(CC_IIO_DIR, "in_accel_x_raw")) return 0;
     if (!toggle) return 1;
@@ -110,7 +116,7 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
     if (host) cc->host = *host;
 
     struct cc_rc_probe p = {0};
-    (void)rc_read(cc_on_rc, &p);
+    cc_rc_probe_read(&p);
     cc->items_mask = cc_items_parse(p.items);
 
     int cap = 0, tab = 0;
@@ -129,12 +135,8 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
         cc->host.osk_available = strcmp(p.osk, "off") != 0 || cc->host.osk_open;
     }
 
-    int vp = 0, vm = 0, bc = 0, bm = 0;
-    cc->have_vol = base_audio_get(&vp, &vm) == 0;
-    if (cc->have_vol) {
-        cc->vol_pct = base_clamp(vp, 0, 100);
-        cc->vol_muted = vm != 0;
-    }
+    int bc = 0, bm = 0;
+    cc->have_vol = cc_read_volume(cc);
     cc_refresh_audio_extra(cc);
     cc->have_bri = base_brightness_get(&bc, &bm) == 0 && bm > 0;
     if (cc->have_bri) cc->bri_pct = base_clamp((bc * 100 + bm / 2) / bm, 0, 100);
@@ -199,10 +201,7 @@ static void cc_draw_btn(uint32_t *px, int bw, int bh, int stride, int ox, int oy
     int w = x1 - x0, h = y1 - y0;
     if (w <= 0 || h <= 0) return;
     panel_fill(px, bw, bh, stride, ox + x0, oy + y0, w, h, bg);
-    panel_fill(px, bw, bh, stride, ox + x0, oy + y0, w, 1, border);
-    panel_fill(px, bw, bh, stride, ox + x0, oy + y1 - 1, w, 1, border);
-    panel_fill(px, bw, bh, stride, ox + x0, oy + y0, 1, h, border);
-    panel_fill(px, bw, bh, stride, ox + x1 - 1, oy + y0, 1, h, border);
+    panel_outline(px, bw, bh, stride, ox + x0, oy + y0, w, h, 1, border);
     if (!f || !label || !label[0]) return;
     int cw = 0, ch = 0;
     panel_font_size(f, &cw, &ch);
@@ -298,10 +297,7 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
 
     if (px) {
         panel_fill(px, buf_w, buf_h, stride, ox, oy, panel_w, panel_h, bg);
-        panel_fill(px, buf_w, buf_h, stride, ox, oy, panel_w, 2, border);
-        panel_fill(px, buf_w, buf_h, stride, ox, oy + panel_h - 2, panel_w, 2, border);
-        panel_fill(px, buf_w, buf_h, stride, ox, oy, 2, panel_h, border);
-        panel_fill(px, buf_w, buf_h, stride, ox + panel_w - 2, oy, 2, panel_h, border);
+        panel_outline(px, buf_w, buf_h, stride, ox, oy, panel_w, panel_h, 2, border);
     }
 
     cc->nhits = 0;
@@ -546,10 +542,7 @@ int cc_press(struct cc_state *cc, int px, int py)
         int vp = 0, vm = 0;
         if (base_audio_get(&vp, &vm) == 0 && vm) base_audio_set(vp, 1);
         else base_audio_key(K_VOL_MUTE, NULL, 0);
-        if (base_audio_get(&vp, &vm) == 0) {
-            cc->vol_pct = base_clamp(vp, 0, 100);
-            cc->vol_muted = vm != 0;
-        }
+        cc_read_volume(cc);
         break;
     }
     case CC_HIT_AUDIO_TOGGLE:
@@ -562,11 +555,7 @@ int cc_press(struct cc_state *cc, int px, int py)
         char chosen[sizeof cc->audio_sinks[0].name];
         base_copy_z(chosen, sizeof chosen, cc->audio_sinks[h->index].name);
         if (base_audio_set_default(chosen) != 0) return 0;
-        int vp = 0, vm = 0;
-        if (base_audio_get(&vp, &vm) == 0) {
-            cc->vol_pct = base_clamp(vp, 0, 100);
-            cc->vol_muted = vm != 0;
-        }
+        cc_read_volume(cc);
         cc_refresh_audio_extra(cc);
         /* PipeWire may name the new default a moment later: show the choice now. */
         for (int i = 0; i < cc->sink_count; i++) {

@@ -572,8 +572,6 @@ static int restore_slot(const struct bat_device *b, int ins, void *arg)
     return 0;
 }
 
-static void load_previous_slots(void) { bat_each_meta(restore_slot, NULL); }
-
 static void save_slot_meta(struct slot_state *sl, int inserted, int64_t ts)
 {
     const struct bat_device *b = &sl->dev;
@@ -1277,16 +1275,15 @@ static int record_snapshot(enum snapshot_mode mode)
     return sys_bats;
 }
 
-/* Pre-suspend / SIGUSR1 hook: release any software inhibit-charge FIRST so
- * charging resumes during sleep/hibernate, flush low-power durations, run
- * synchronous SUSPEND prediction if running (without re-latching inhibit), and
- * persist history before sleep. */
-static void handle_suspend_flush(void)
+/* Release software inhibit first for both events. Suspend acknowledges the
+ * flush without re-latching inhibit; exit also restores active hardware hold. */
+static void handle_low_power(enum bat_low_power event)
 {
     int64_t now_ts = bat_now_ts();
     double boot_sec = current_boot_sec(now_ts);
     int release_failures = release_all_sw_behaviour();
-    if (release_failures > 0) {
+    bool suspending = event == BAT_LOW_POWER_SUSPEND;
+    if (suspending && release_failures > 0) {
         struct bat_charge_status prev, charge = { .adaptive = charge_cfg.adaptive };
         if (bat_read_charge_status(&prev) == 0) charge.full_until = prev.full_until;
         for (int j = 0; j < nslots && charge.nslots < BAT_MAX_DEVICES; j++)
@@ -1295,37 +1292,14 @@ static void handle_suspend_flush(void)
         publish_charge_status(&charge);
     }
     int prev_allow = sw_behaviour_allow_inhibit;
-    sw_behaviour_allow_inhibit = 0;
+    if (suspending) sw_behaviour_allow_inhibit = 0;
     if (adaptive_ctrl_ready) {
-        bat_ctrl_on_suspend(&adaptive_ctrl, now_ts, boot_sec);
-        if (adaptive_ctrl.prediction_requested && charge_cfg.adaptive) {
+        enum bat_ctrl_action action = bat_ctrl_enter_low_power(&adaptive_ctrl, event, now_ts, boot_sec);
+        if (suspending && adaptive_ctrl.prediction_requested && charge_cfg.adaptive) {
             if (model_gate_check(0) == MODEL_GATE_READY) run_adaptive_prediction(now_ts, boot_sec);
             else ctrl_disable_if_enabled(1, now_ts, boot_sec);
             (void)record_snapshot(SNAPSHOT_TICK);
         }
-        (void)save_ctrl_history();
-    }
-    sw_behaviour_allow_inhibit = prev_allow;
-    flush_pending(NULL, now_ts);
-    static unsigned long long suspend_ack_seq;
-    char ack[96];
-    snprintf(ack, sizeof ack, "%ld %llu %s\n", (long)getpid(), ++suspend_ack_seq,
-             release_failures == 0 ? "ok" : "error");
-    write_history_text(BAT_SUSPEND_ACK_FILE, ack, "battery-history: cannot write %s: %s\n");
-}
-
-/* Shutdown / SIGTERM hook: release any software inhibit-charge (both adaptive
- * and manual modes) and unlink its .charge-* baseline, flush low-power
- * durations, persist history, and release any active adaptive HW hold back to
- * manual/saved baseline so the EC is never left holding without a running
- * service. */
-static void handle_shutdown(void)
-{
-    int64_t now_ts = bat_now_ts();
-    double boot_sec = current_boot_sec(now_ts);
-    (void)release_all_sw_behaviour();
-    if (adaptive_ctrl_ready) {
-        enum bat_ctrl_action action = bat_ctrl_on_shutdown(&adaptive_ctrl, now_ts, boot_sec);
         (void)save_ctrl_history();
         if (action == BAT_CTRL_ACTION_RESUME) {
             for (int j = 0; j < nslots; j++) {
@@ -1340,8 +1314,14 @@ static void handle_shutdown(void)
             }
         }
     }
+    if (suspending) sw_behaviour_allow_inhibit = prev_allow;
     flush_pending(NULL, now_ts);
-    adaptive_cleanup();
+    if (!suspending) { adaptive_cleanup(); return; }
+    static unsigned long long suspend_ack_seq;
+    char ack[96];
+    snprintf(ack, sizeof ack, "%ld %llu %s\n", (long)getpid(), ++suspend_ack_seq,
+             release_failures == 0 ? "ok" : "error");
+    write_history_text(BAT_SUSPEND_ACK_FILE, ack, "battery-history: cannot write %s: %s\n");
 }
 
 static int compute_poll_timeout_ms(int sys_bats, int have_fds)
@@ -1372,7 +1352,7 @@ int main(int argc, char **argv)
         return 1;
     }
     (void)unlink_history("charge-status", UNLINK_REL | UNLINK_ALLOW_ENOENT);
-    load_previous_slots();
+    bat_each_meta(restore_slot, NULL);
     if (once) {
         int prev_allow = sw_behaviour_allow_inhibit;
         sw_behaviour_allow_inhibit = 0;
@@ -1470,12 +1450,12 @@ int main(int argc, char **argv)
         }
         if (flush_flag) {
             flush_flag = 0;
-            handle_suspend_flush();
+            handle_low_power(BAT_LOW_POWER_SUSPEND);
         }
         if (r < 0 && errno != EINTR) poll(NULL, 0, 100);
     }
     (void)unlink_history(BAT_SERVICE_PID_FILE, UNLINK_REL | UNLINK_ALLOW_ENOENT | UNLINK_WARN);
-    handle_shutdown();
+    handle_low_power(BAT_LOW_POWER_SHUTDOWN);
     (void)unlink_history("charge-status", UNLINK_REL | UNLINK_ALLOW_ENOENT);
     if (rcfd >= 0) close(rcfd);
     if (sfd >= 0) {

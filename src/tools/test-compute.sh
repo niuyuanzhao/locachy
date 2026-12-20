@@ -719,6 +719,48 @@ def t_recreate_instance_in_place(mod, fixture, archive):
                   [f"mount {old_id}", f"mount {new_id}", f"unmount {new_id}", f"unmount {old_id}"]))
 
 
+def t_podman_client_cgroup(mod, fixture):
+    """Which group a Podman client enters and who moves it there. A plain directory
+    stands in for the compute cgroup root; the kernel's own migration is checked by
+    the Podman engine run and the tailnet SSH guest test."""
+    root = fixture / "locachy-compute"
+    root.mkdir(parents=True)
+    env = dict(os.environ, LOCACHY_COMPUTE_CGROUP=str(root))
+    enter = [sys.executable, COMPUTE, "_enter-cgroup"]
+    r = subprocess.run([*enter, str(root / "podman"), "/bin/sh", "-c", 'echo "$$"'], env=env,
+                       capture_output=True, text=True, timeout=60)
+    procs = root / "podman/cgroup.procs"
+    moved = procs.read_text().strip() if procs.is_file() else ""
+    check("Podman client cgroup: a caller that may write the compute cgroup root makes the shared client group "
+          "and runs the client in it", r.returncode == 0 and moved.isdigit() and r.stdout.strip() == moved,
+          f"rc={r.returncode} {r.stdout}{r.stderr} procs={moved!r}")
+    for rel in ("service", "env-x", "env-x/podman", "podman/nested"):
+        r = subprocess.run([*enter, str(root / rel), "/bin/true"], env=env, capture_output=True, text=True, timeout=60)
+        check(f"Podman client cgroup: {rel} is not a group a client enters",
+              r.returncode == 125 and "not a compute launcher, Podman client or VM group" in r.stderr
+              and not (root / rel).exists(), f"rc={r.returncode} {r.stdout}{r.stderr}")
+
+    # The compute service moves the operator's client: the peer of its control socket.
+    served = fixture / "served"
+    served.mkdir()
+    replies = {}
+    with patch.dict(os.environ, LOCACHY_COMPUTE_CGROUP=str(served)):
+        for rel in ("podman", "service", "vm-x", "env-x/podman"):
+            ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with ours:
+                ours.send(json.dumps({"op": "enter", "name": rel}).encode())
+                mod._control_listen(None, theirs)
+                replies[rel] = json.loads(ours.recv(65536))
+    procs = served / "podman/cgroup.procs"
+    moved = procs.read_text().strip() if procs.is_file() else ""
+    check("Podman client cgroup: the compute service makes the shared client group and moves the operator's client "
+          "into it", replies["podman"] == {"ok": True} and moved == str(os.getpid()), f"{replies!r} procs={moved!r}")
+    check("Podman client cgroup: the service moves the operator into no other group (its own, a VM's, an instance's)",
+          all(replies[rel].get("error") == "not a compute launcher or Podman client request"
+              for rel in ("service", "vm-x", "env-x/podman"))
+          and sorted(p.name for p in served.iterdir()) == ["podman"], repr(replies))
+
+
 def t_store_paths(ra, op, compute, renv, root_cli):
     """Real root in the operator's store: images/ and envs/ belong to uid 1000, so
     each case plants there what an unprivileged process of the operator could (a
@@ -1081,6 +1123,7 @@ def engine_mode():
             raise RuntimeError(f"the Podman fixture needs a first range of at least {mod._SUBID_MIN} ids "
                                f"for uid {uid} in /etc/sub{kind}")
     cg = Path("/sys/fs/cgroup") / f"lcomp-test-{os.getpid()}"
+    clients = cg / "podman"  # the shared Podman client group
     RUN.chmod(0o755)
     fixture = RUN / "engine"
     fixture.mkdir(mode=0o755)
@@ -1142,6 +1185,23 @@ def engine_mode():
               f"run={mode_owner(run)} podman={mode_owner(run / 'envs/podman')}")
         if result.returncode:
             return
+        # Without systemd, rootless Podman leaves its pause process (catatonit -P, its
+        # PID in pause.pid) in the cgroup of the client that made it.
+        pause_file = run / "envs/podman/libpod/tmp/pause.pid"
+        clients_line = f"0::/{cg.name}/{clients.name}\n"
+
+        def pause_cgroup():
+            try:
+                return Path(f"/proc/{int(pause_file.read_text())}/cgroup").read_text()
+            except (OSError, ValueError):
+                return ""
+
+        has_pause = pause_file.exists()
+        if has_pause:
+            check("Podman engine: the root client's pause process runs in the shared Podman client group, "
+                  "not in the caller's cgroup", pause_cgroup() == clients_line, f"pause cgroup={pause_cgroup()!r}")
+        else:
+            skip("Podman engine: pause process placement", "this Podman keeps its user namespace without a pause process")
         command(["env", "create", name, "--image", "fixture", "--net", "none", "--init", "/sbin/guest-init",
                  "--memory", "256M", "--cpu", "2", "--mount", f"{data}:/data:rw",
                  "--mount", f"{readonly}:/read-only"])
@@ -1159,6 +1219,17 @@ def engine_mode():
                                        "--port", str(port)], env=env, stdout=logs, stderr=logs)
         if not wait_path(fixture / "run/control", 15):
             raise RuntimeError(f"compute service did not open the control socket: {server_log.read_text()}")
+        if has_pause:
+            # End it, as podman system migrate does while no container runs: the
+            # operator's next Podman client (one at a time) makes it again.
+            (clients / "cgroup.kill").write_text("1\n")
+            if not mod.locachy_sys.cgroup_wait_empty(clients, deadline=time.monotonic() + 5, missing="gone"):
+                raise RuntimeError(f"the Podman client group {clients} did not empty after cgroup.kill")
+            listed = json_of(command(["status", "--json"]))
+            inst = next((e.get("instance") for e in listed.get("envs", []) if e.get("name") == name), None)
+            check("Podman engine: the operator's pause process, made by a client the compute service moved, runs in "
+                  "the shared Podman client group", inst == {"running": False} and pause_cgroup() == clients_line,
+                  f"instance={inst!r} pause cgroup={pause_cgroup()!r}")
         # Two independent CLI calls request the same instance. One later holds
         # an exec session open while the other starts a second exec.
         with ThreadPoolExecutor(2) as pool:
@@ -1166,6 +1237,9 @@ def engine_mode():
         pid = int(starts[0].get("pid") or 0)
         if pid < 2 or not wait_path(data / "guest-pid"):
             raise RuntimeError(f"guest PID 1 did not start: {starts!r}")
+        if has_pause:
+            check("Podman engine: starting the env from its launcher leaves the pause process in the shared Podman "
+                  "client group, not in the env's", pause_cgroup() == clients_line, f"pause cgroup={pause_cgroup()!r}")
         pidfile = Path(f"/proc/{pid}")
         ns = os.readlink(pidfile / "ns/pid")
         cg_line = (pidfile / "cgroup").read_text()
@@ -1233,6 +1307,10 @@ def engine_mode():
                 server.kill()
                 server.wait()
         try:
+            # The pause process outlives every client and env; it is this fixture's own.
+            if clients.is_dir():
+                (clients / "cgroup.kill").write_text("1\n")
+                mod.locachy_sys.cgroup_wait_empty(clients, deadline=time.monotonic() + 5, missing="gone")
             for d in sorted((p for p in cg.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
                 d.rmdir()
             cg.rmdir()
@@ -3286,6 +3364,7 @@ t_storage_nosuid(_cm0, OUT / "nosuid")
 t_podman_store_mount(_cm0, OUT / "podman-store-mount")
 t_operator_subid_allocation(_cm0, OUT / "subid-allocation")
 t_recreate_instance_in_place(_cm0, OUT / "recreate-instance", tar_path)
+t_podman_client_cgroup(_cm0, OUT / "podman-client-cgroup")
 
 print("DRIVER-DONE", flush=True)
 sys.exit(0 if fails == 0 else 1)

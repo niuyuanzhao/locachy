@@ -12,18 +12,20 @@ static struct {
     unsigned char down[BASE_RAW_CODES], local[BASE_RAW_CODES];
 } held[BASE_RAW_DEVICES];
 
-static void clear_held(void)
+static void raw_reset_keys(int cancel)
 {
     memset(held, 0, sizeof held);
     memset(mod_count, 0, sizeof mod_count);
+    head = 0;
+    length = cancel;
+    if (cancel) queue[0] = (struct base_raw_key){ .state = 3 };
 }
 
 enum base_raw_mode base_raw_enable(enum base_raw_mode next)
 {
     enum base_raw_mode old = mode;
     mode = next;
-    head = length = 0;
-    clear_held();
+    raw_reset_keys(0);
     return old;
 }
 
@@ -40,9 +42,7 @@ int base_raw_next(struct base_raw_key *out)
 void base_raw_cancel(void)
 {
     if (mode == BASE_RAW_OFF) return;
-    clear_held();
-    head = 0; length = 1;
-    queue[0] = (struct base_raw_key){ .state = 3 };
+    raw_reset_keys(1);
 }
 
 void base_raw_emit(uint32_t device, uint32_t code, uint32_t sym, uint32_t mods,

@@ -465,6 +465,12 @@ run init-lock bash -c 'cd "$1" && unshare --user --map-root-user --mount --propa
 # Process 1's resume of a frozen container: always locachy-app resume (which continues a paused VM).
 build init-apps -I"$src/init" -DFX="\"$out/init-apps-fixtures\"" "$src/tools/test-init-apps.c"
 run init-apps "$out/init-apps"
+# Process 1 replacing itself: the sealed re-exec record, the update state file and blockers.
+build init-reexec -DAPP_CONF="\"$out/init-reexec-fixtures/no-containers\"" "$src/tools/test-init-reexec.c" "$src/init/apps.c"
+run init-reexec "$out/init-reexec" "$out/init-reexec-fixtures"
+# Which running programs use replaced files (a fake /proc; the fixture is not on tmpfs).
+build stale "$src/tools/test-stale.c"
+run stale "$out/stale" "$out/stale-fixtures"
 # The bar's keyboard and host notifications (the real bar server on a private
 # session bus); the Wayland protocols' code is in the base library.
 mapfile -t bar_libs < <(pkg --libs gio-2.0 xkbcommon wayland-client wayland-cursor)
@@ -512,7 +518,7 @@ run drives-state "$out/drives-state" "$out/drives-fixtures"
 build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c" -lblkid
 run drives-eject "$out/drives-eject" "$out/drives-eject-fixtures" "$src/link/locachy-storage"
 for test in gestures libinput audio-packages audio-client audio-isolation face-camera container-migration kernel-choice \
-            boot-kernel root-boot-unit install installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper rclone \
+            boot-kernel update-boot root-boot-unit install installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper rclone \
             local-packages local-build repos stack-merge firmware pkg-sync libinput-tools upstream gate-errors; do
     # firmware (python): the C test above is the step firmware.
     check "${test/#firmware/firmware (python)}" python3 -B "$src/tools/test-$test.py" "$out"

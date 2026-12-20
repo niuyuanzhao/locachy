@@ -53,25 +53,16 @@ static int conf_read_stream(FILE *f, const char *file,
         char *s = line + strspn(line, " \t"), *name = s;
         if (!*s || *s == '#') continue;
         while (ascii_alnum((unsigned char)*s) || *s == '_') s++;
-        char *value = s + 1;
         if (s == name || *s != '=') {
             say("%s: cannot read \"%s\"", file, line);
             continue;
         }
         *s = '\0';
-        char *end, *rest;
-        if (*value == '"') {
-            end = strchr(++value, '"');
-            rest = end ? end + 1 : NULL;
-        } else {
-            end = rest = value + strcspn(value, " \t#");
-        }
-        if (rest) rest += strspn(rest, " \t");
-        if (!rest || (*rest && *rest != '#')) {
+        char *value = conf_assignment_value(s + 1);
+        if (!value) {
             say("%s: cannot read the value of %s", file, name);
             continue;
         }
-        *end = '\0';
         fn(name, value, arg);
     }
     int rc = ferror(f) ? -1 : 0, saved = errno;

@@ -112,7 +112,7 @@ static int bar_tablet_capable, bar_tablet_on;
 enum modal_kind { MODAL_NONE, MODAL_LAUNCHER, MODAL_QUICK, MODAL_NOTES, MODAL_CHOOSER, MODAL_WARNING };
 static enum modal_kind visible_modal;
 static uint32_t bar_height(uint32_t s120);
-static int bar_wants_two_rows(const struct bar *b);
+static uint32_t bar_total_height(const struct bar *b, uint32_t s120);
 static void bar_sync_height(struct bar *b);
 static struct cc_host bar_cc_host(void);
 static struct cc_state bar_cc;
@@ -243,7 +243,6 @@ static struct {
     char watch[OPEN_NAME];      /* last tray activation waiting for a window; independent of the warning */
 } again = { .client = -1 };
 struct overlay;
-static void notes_drop(struct tray *t);
 static void notes_pointer(struct overlay *o, int event, double x, double y, uint32_t button);
 static int notes_stats(int *unread, int *critical);
 static int notes_dnd;
@@ -460,18 +459,7 @@ static void dbus_exports(struct tray *t, int serve)
     }
 }
 
-static void dbus_closed(GDBusConnection *conn, gboolean remote, GError *error, gpointer data)
-{
-    (void)remote; (void)error;
-    struct tray *t = data ? data : tray_of(conn);
-    if (!t) return;
-    if (!data && t != &host_notes) say("locachy-bar: the bus of %s closed", t->name);
-    notes_drop(t);
-    item_gone(conn, NULL, t);
-    g_clear_object(&t->conn);
-    t->generation = 0;
-    t->retry_at = uptime() + 1.0;
-}
+static void dbus_closed(GDBusConnection *conn, gboolean remote, GError *error, gpointer data);
 
 struct bus_request { char name[OPEN_NAME]; uint64_t generation; };
 
@@ -904,9 +892,10 @@ static void render_bars(void)
         bar_sync_height(b);
         uint32_t s120 = wl_layer_scale(&b->l);
         int w = wl_scale_pixels((int)b->l.w, s120), h = wl_scale_pixels((int)b->l.h, s120), cw, ch;
-        int row1_h = wl_scale_pixels((int)bar_height(s120), s120);
+        uint32_t row_h = bar_height(s120);
+        int row1_h = wl_scale_pixels((int)row_h, s120);
         if (row1_h > h) row1_h = h;
-        int want_two = bar_wants_two_rows(b);
+        int want_two = bar_total_height(b, s120) > row_h;
         int two_row = want_two && h >= row1_h * 2 - 2;
         int cur_row1_px = two_row ? row1_h : h;
         const struct panel_font *f = panel_font(cur_row1_px / 2, 0);
@@ -1162,11 +1151,28 @@ static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, str
 #define LAUNCH_CONF_DIR CONTAINERS_CONF
 #endif
 
-#if !defined(BAR_SEAT_SPAWN) || !defined(BAR_OVERVIEW_SPAWN)
-/* path run by itself in a session of its own, its parent gone at once: the
- * bar has no child to wait for. */
-static void detach_exec(const char *path, char *const argv[])
+#ifndef OVERVIEW
+#define OVERVIEW "/usr/local/bin/locachy-overview"
+#endif
+
+enum seat_open_kind { SEAT_WINDOW, SEAT_CONTAINER, SEAT_OWN_TOR, SEAT_OVERVIEW };
+
+static void seat_open(enum seat_open_kind kind, const char *name, const char *target)
 {
+    int overview = kind == SEAT_OVERVIEW;
+#ifdef BAR_OVERVIEW_SPAWN
+    if (overview) { BAR_OVERVIEW_SPAWN(); return; }
+#endif
+    char *argv[] = { overview ? "locachy-overview" : "locachy-seat",
+                     overview ? NULL : kind == SEAT_WINDOW ? "--window" : "--open",
+                     (char *)name, (char *)target, NULL };
+    if (kind == SEAT_OWN_TOR) { argv[2] = "--own-tor"; argv[3] = (char *)name; }
+#ifdef BAR_SEAT_SPAWN
+    if (!overview) { BAR_SEAT_SPAWN(argv); return; }
+#endif
+#if !defined(BAR_SEAT_SPAWN) || !defined(BAR_OVERVIEW_SPAWN)
+    /* Run in a session of its own; the bar reaps only the intermediary. */
+    const char *path = overview ? OVERVIEW : SEAT_CLIENT;
     pid_t pid = fork();
     if (pid == 0) {
         const struct base_child_setup setup = { .flags = BASE_CHILD_SESSION,
@@ -1178,32 +1184,6 @@ static void detach_exec(const char *path, char *const argv[])
         say("locachy-bar: cannot start %s: %s", path, strerror(errno));
     else if (status != 0)
         say("locachy-bar: cannot start %s", path);
-}
-#endif
-
-#ifndef OVERVIEW
-#define OVERVIEW "/usr/local/bin/locachy-overview"
-#endif
-
-enum seat_open_kind { SEAT_WINDOW, SEAT_CONTAINER, SEAT_OWN_TOR, SEAT_OVERVIEW };
-
-static void seat_open(enum seat_open_kind kind, const char *name, const char *target)
-{
-    if (kind == SEAT_OVERVIEW) {
-#ifdef BAR_OVERVIEW_SPAWN
-        BAR_OVERVIEW_SPAWN();
-#else
-        detach_exec(OVERVIEW, (char *[]){ "locachy-overview", NULL });
-#endif
-        return;
-    }
-    char *argv[] = { "locachy-seat", kind == SEAT_WINDOW ? "--window" : "--open",
-                     (char *)name, (char *)target, NULL };
-    if (kind == SEAT_OWN_TOR) { argv[2] = "--own-tor"; argv[3] = (char *)name; }
-#ifdef BAR_SEAT_SPAWN
-    BAR_SEAT_SPAWN(argv);
-#else
-    detach_exec(SEAT_CLIENT, argv);
 #endif
 }
 
@@ -1499,15 +1479,10 @@ static uint32_t bar_height(uint32_t s120)
 
 #define BAR_TWO_ROW_NARROW_W 900
 
-static int bar_wants_two_rows(const struct bar *b)
-{
-    return bar_tablet_on || (b && b->l.configured && b->l.w > 0 && b->l.w < BAR_TWO_ROW_NARROW_W);
-}
-
 static uint32_t bar_total_height(const struct bar *b, uint32_t s120)
 {
-    uint32_t h1 = bar_height(s120);
-    return bar_wants_two_rows(b) ? h1 * 2 : h1;
+    int two_rows = bar_tablet_on || (b && b->l.configured && b->l.w > 0 && b->l.w < BAR_TWO_ROW_NARROW_W);
+    return bar_height(s120) * (two_rows ? 2 : 1);
 }
 
 static void bar_sync_height(struct bar *b)
@@ -2371,12 +2346,6 @@ static struct app_state app_states[APP_STATES_MAX];
 static int napp_states, app_states_known;
 static void launcher_refresh_states(int remeasure);
 
-static void app_states_forget(void)
-{
-    napp_states = app_states_known = 0;
-    if (visible_modal == MODAL_LAUNCHER) launcher_refresh_states(0);
-}
-
 static void app_states_query(void)
 {
     if (keys_link >= 0) control_send_fields(keys_link, (const char *const[]){ "apps?", NULL });
@@ -2427,7 +2396,8 @@ static void keyboards_message(void)
         close(keys_link);
         keys_link = -1;
         desktop_wait_set(0);
-        app_states_forget();
+        napp_states = app_states_known = 0;
+        if (visible_modal == MODAL_LAUNCHER) launcher_refresh_states(0);
         take_keyboards(NULL, 0);
         bar_locks = -1;
     } else if (strcmp(msg, "keys") == 0) {
@@ -3214,26 +3184,19 @@ static void notes_call(GDBusConnection *conn, const gchar *sender, const gchar *
         n.wall = time(NULL);
         n.popup = (!notes_dnd || n.urgency == 2) && visible_modal != MODAL_NOTES;
         n.unread = visible_modal != MODAL_NOTES;
-        if (at < nnotes) {
-            n.id = replaces;
-            if (at > 0) memmove(&notes[1], &notes[0], (size_t)at * sizeof notes[0]);
-            notes[0] = n;
-        } else {
+        n.id = replaces;
+        if (at == nnotes) {
             n.id = next_note++;
             next_note += next_note == 0;
             if (nnotes == NOTE_HISTORY) {
-                /* Drop the oldest non-critical entry first; never discard critical if finite items exist. */
-                int drop = NOTE_HISTORY - 1;
-                for (int k = NOTE_HISTORY - 1; k >= 0; k--) {
-                    if (notes[k].urgency < 2) { drop = k; break; }
-                }
-                if (drop < nnotes - 1) memmove(&notes[drop], &notes[drop + 1], (size_t)(nnotes - drop - 1) * sizeof notes[0]);
-                nnotes--;
-            }
-            memmove(&notes[1], &notes[0], (size_t)nnotes * sizeof notes[0]);
-            notes[0] = n;
-            nnotes++;
+                /* Replace the oldest non-critical entry, or the oldest when all are critical. */
+                at = NOTE_HISTORY - 1;
+                for (int k = at; k >= 0; k--)
+                    if (notes[k].urgency < 2) { at = k; break; }
+            } else nnotes++;
         }
+        if (at > 0) memmove(&notes[1], &notes[0], (size_t)at * sizeof notes[0]);
+        notes[0] = n;
         center_hits.count = popup_hits.count = 0;
         center_hits.hover = popup_hits.hover = -1;
         /* Keep at most NOTES live popups: demote oldest finite non-critical, then non-critical, then any. */
@@ -3265,8 +3228,12 @@ static void notes_call(GDBusConnection *conn, const gchar *sender, const gchar *
 }
 
 /* Its bus is going: clear its live popups and mark retained history non-live. */
-static void notes_drop(struct tray *t)
+static void dbus_closed(GDBusConnection *conn, gboolean remote, GError *error, gpointer data)
 {
+    (void)remote; (void)error;
+    struct tray *t = data ? data : tray_of(conn);
+    if (!t) return;
+    if (!data && t != &host_notes) say("locachy-bar: the bus of %s closed", t->name);
     dbus_exports(t, 0);
     t->notified = 0;
     for (int i = nnotes - 1; i >= 0; i--) {
@@ -3279,6 +3246,10 @@ static void notes_drop(struct tray *t)
     bars_dirty = 1;
     render_notes(&notes_ovl);
     if (visible_modal == MODAL_NOTES) notes_center_dirty = 1;
+    item_gone(conn, NULL, t);
+    g_clear_object(&t->conn);
+    t->generation = 0;
+    t->retry_at = uptime() + 1.0;
 }
 
 static void note_hit_add(struct note_hit_list *hl, int x0, int y0, int x1, int y1,

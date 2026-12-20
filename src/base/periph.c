@@ -1,5 +1,5 @@
 #include "periph.h"
-#include "base.h"
+#include "internal.h"
 #include "file-io.h"
 
 #include <errno.h>
@@ -96,10 +96,9 @@ int periph_pad_allowed(unsigned type, unsigned code)
 
 int periph_pad_eligible(const unsigned long *keys)
 {
-    const unsigned width = CHAR_BIT * sizeof *keys;
-    if (!keys || (keys[KEY_A / width] >> (KEY_A % width)) & 1) return 0;
+    if (!keys || base_input_bit(keys, KEY_A)) return 0;
     for (unsigned code = BTN_JOYSTICK; code <= BTN_THUMBR; code++)
-        if ((keys[code / width] >> (code % width)) & 1) return 1;
+        if (base_input_bit(keys, code)) return 1;
     return 0;
 }
 

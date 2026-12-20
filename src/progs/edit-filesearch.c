@@ -38,7 +38,7 @@
 enum { MSG_MATCH = 1, MSG_WARNING, MSG_DONE, MSG_ERROR };
 struct edit_filesearch {
     pid_t pid;
-    int fd, done, saw_done;
+    int fd, done;
     char error[256], warning[512];
     unsigned char input[FRAME_MAX + 4];
     size_t used, count, capacity, bytes;
@@ -248,12 +248,6 @@ static void scan_file(struct worker *w, const char *path, const char *source, si
     buffer_free(&b);
     free(image.text);
 }
-struct directory { char *path, *rel; };
-static void directory_free(gpointer p)
-{
-    struct directory *d = p;
-    free(d->path); free(d->rel); free(d);
-}
 static void run_worker(int fd, const struct edit_filesearch_options *o)
 {
     const struct base_fd_map keep = { fd, 3 };
@@ -294,57 +288,53 @@ static void run_worker(int fd, const struct edit_filesearch_options *o)
         }
         g_hash_table_unref(paths);
     } else {
-        GPtrArray *stack = g_ptr_array_new_with_free_func(directory_free);
-        struct directory *root = calloc(1, sizeof *root);
+        /* Every queued path starts with this root and a separator, so its
+         * relative spelling can be read from the same allocation. */
+        size_t root_len = strlen(o->root);
+        size_t prefix = root_len + (o->root[root_len - 1] != '/');
+        GPtrArray *stack = g_ptr_array_new_with_free_func(free);
+        char *root = strdup(o->root);
         if (!root) warning(&w, o->root, ENOMEM);
-        else {
-            root->path = strdup(o->root); root->rel = strdup("");
-            if (!root->path || !root->rel) directory_free(root);
-            else g_ptr_array_add(stack, root);
-        }
+        else g_ptr_array_add(stack, root);
         while (stack->len && !w.stopped) {
-            struct directory *d = g_ptr_array_steal_index(stack, stack->len - 1);
-            int dfd = open(d->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK |
+            char *folder = g_ptr_array_steal_index(stack, stack->len - 1);
+            int dfd = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK |
                            (o->follow_links ? 0 : O_NOFOLLOW));
-            if (dfd < 0) { warning(&w, d->path, errno); directory_free(d); continue; }
+            if (dfd < 0) { warning(&w, folder, errno); free(folder); continue; }
             struct stat self;
-            if (fstat(dfd, &self) < 0) { warning(&w, d->path, errno); close(dfd); directory_free(d); continue; }
+            if (fstat(dfd, &self) < 0) { warning(&w, folder, errno); close(dfd); free(folder); continue; }
             char key[100];
             snprintf(key, sizeof key, "%ju:%ju", (uintmax_t)self.st_dev, (uintmax_t)self.st_ino);
-            if (g_hash_table_contains(w.directories, key)) { close(dfd); directory_free(d); continue; }
+            if (g_hash_table_contains(w.directories, key)) { close(dfd); free(folder); continue; }
             if (g_hash_table_size(w.directories) >= SOURCE_MAX) {
                 text_frame(w.fd, MSG_ERROR, _("Directory limit reached (100000)")); w.stopped = 1;
-                close(dfd); directory_free(d); break;
+                close(dfd); free(folder); break;
             }
             g_hash_table_add(w.directories, g_strdup(key));
             DIR *dir = fdopendir(dfd);
-            if (!dir) { warning(&w, d->path, errno); close(dfd); directory_free(d); continue; }
+            if (!dir) { warning(&w, folder, errno); close(dfd); free(folder); continue; }
+            size_t dp = strlen(folder);
             struct dirent *ent;
             while (!w.stopped) {
                 errno = 0; ent = readdir(dir);
-                if (!ent) { if (errno) warning(&w, d->path, errno); break; }
+                if (!ent) { if (errno) warning(&w, folder, errno); break; }
                 if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..") ||
                     (!o->hidden && ent->d_name[0] == '.')) continue;
-                size_t dp = strlen(d->path), dr = strlen(d->rel), dn = strlen(ent->d_name);
+                size_t dn = strlen(ent->d_name);
                 char *path = dp <= SIZE_MAX - dn - 2 ? malloc(dp + dn + 2) : NULL;
-                char *rel = dr <= SIZE_MAX - dn - 2 ? malloc(dr + dn + 2) : NULL;
-                if (!path || !rel) { free(path); free(rel); warning(&w, d->path, ENOMEM); break; }
-                snprintf(path, dp + dn + 2, "%s%s%s", d->path, dp && d->path[dp - 1] != '/' ? "/" : "", ent->d_name);
-                snprintf(rel, dr + dn + 2, "%s%s%s", d->rel, dr && d->rel[dr - 1] != '/' ? "/" : "", ent->d_name);
+                if (!path) { warning(&w, folder, ENOMEM); break; }
+                snprintf(path, dp + dn + 2, "%s%s%s", folder, folder[dp - 1] != '/' ? "/" : "", ent->d_name);
+                const char *rel = path + prefix;
                 struct stat st;
                 if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) warning(&w, path, errno);
                 else {
                     int link = S_ISLNK(st.st_mode);
-                    if (link && !o->follow_links) { free(path); free(rel); continue; }
+                    if (link && !o->follow_links) { free(path); continue; }
                     if (link && fstatat(dfd, ent->d_name, &st, 0) < 0) warning(&w, path, errno);
                     else if (S_ISDIR(st.st_mode)) {
                         if (o->recursive && selected(&w, rel, ent->d_name, 1)) {
                             if (stack->len >= SOURCE_MAX) { text_frame(w.fd, MSG_ERROR, _("Directory queue limit reached")); w.stopped = 1; }
-                            else {
-                                struct directory *next = malloc(sizeof *next);
-                                if (!next) warning(&w, path, ENOMEM);
-                                else { *next = (struct directory){path, rel}; g_ptr_array_add(stack, next); path = rel = NULL; }
-                            }
+                            else { g_ptr_array_add(stack, path); path = NULL; }
                         }
                     } else if (S_ISREG(st.st_mode) && selected(&w, rel, ent->d_name, 0)) {
                         char *ckey = g_canonicalize_filename(path, NULL);
@@ -356,9 +346,9 @@ static void run_worker(int fd, const struct edit_filesearch_options *o)
                                   overlay ? overlay->length : 0);
                     }
                 }
-                free(path); free(rel);
+                free(path);
             }
-            closedir(dir); directory_free(d);
+            closedir(dir); free(folder);
         }
         g_ptr_array_unref(stack);
     }
@@ -481,7 +471,7 @@ int edit_filesearch_read(struct edit_filesearch *s)
                 if (n != 33) goto malformed;
                 s->stats.files = (size_t)get64(p + 1); s->stats.binary = (size_t)get64(p + 9);
                 s->stats.skipped = (size_t)get64(p + 17); s->stats.errors = (size_t)get64(p + 25);
-                s->saw_done = s->done = 1;
+                s->done = 1;
             } else goto malformed;
             s->used -= n + 4;
             memmove(s->input, s->input + n + 4, s->used);
@@ -495,7 +485,7 @@ int edit_filesearch_read(struct edit_filesearch *s)
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (n <= 0) {
-            if (!s->saw_done) base_copy_z(s->error, sizeof s->error, _("File search worker stopped before completing"));
+            base_copy_z(s->error, sizeof s->error, _("File search worker stopped before completing"));
             s->done = 1; changed = 1; break;
         }
         s->used += (size_t)n; budget -= (size_t)n;

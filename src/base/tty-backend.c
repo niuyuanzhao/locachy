@@ -299,8 +299,7 @@ int tty_backend_wanted(void)
 }
 
 int tty_backend_active(void) { return T.active; }
-int tty_backend_pixel_mode(void) { return T.active == TTY_MODE_PIXEL_KITTY || T.active == TTY_MODE_PIXEL_SIXEL; }
-int tty_backend_cell_mode(void) { return T.active == TTY_MODE_CELL; }
+static int tty_backend_pixel_mode(void) { return T.active == TTY_MODE_PIXEL_KITTY || T.active == TTY_MODE_PIXEL_SIXEL; }
 
 void tty_backend_use_fds(int in_fd, int out_fd, int cols, int rows,
                          int xpixel, int ypixel, int force_mode)

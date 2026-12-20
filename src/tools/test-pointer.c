@@ -124,20 +124,20 @@ int main(void)
     assert(pointer_fd() == -1 && cursor_shown != 1);
     puts("PASS pointer request and dynamic device list with paths");
 
-    px += 20; py -= 10; moved();
-    px += 5; moved(); /* unread motions merge */
+    px += 20; py -= 10; moved_delta(0, 0);
+    px += 5; moved_delta(0, 0); /* unread motions merge */
     assert(cursor_x == 525 && cursor_y == 390);
     struct pointer_event e = next();
     assert(e.x == 525 && e.y == 390 && !e.button && e.col == 52 && e.row == 18 && !pointer_next());
-    px = 5000; py = -7; moved();
+    px = 5000; py = -7; moved_delta(0, 0);
     e = next();
     assert(e.x == 999 && e.y == 0 && cursor_x == 999 && e.row == -1); /* kept on the picture, the bar */
     puts("PASS motions merge while unread, move the cursor at once, stay on the picture, give cells");
 
-    px = 100; py = 100; moved();
-    button(BTN_LEFT, 1);
-    button(BTN_LEFT, 0);
-    button(BTN_LEFT, 1);
+    px = 100; py = 100; moved_delta(0, 0);
+    pointer_window_button(BTN_LEFT, 1);
+    pointer_window_button(BTN_LEFT, 0);
+    pointer_window_button(BTN_LEFT, 1);
     e = next();
     assert(!e.button);
     e = next();
@@ -146,24 +146,24 @@ int main(void)
     assert(e.button == BTN_LEFT && !e.pressed && e.buttons == 0);
     e = next();
     assert(e.clicks == 2);
-    button(BTN_LEFT, 0); button(BTN_LEFT, 1);
+    pointer_window_button(BTN_LEFT, 0); pointer_window_button(BTN_LEFT, 1);
     next(); e = next();
     assert(e.clicks == 3);
-    button(BTN_LEFT, 0); button(BTN_LEFT, 1);
+    pointer_window_button(BTN_LEFT, 0); pointer_window_button(BTN_LEFT, 1);
     next(); e = next();
     assert(e.clicks == 1); /* after a triple click, counting starts again */
-    button(BTN_LEFT, 0);
+    pointer_window_button(BTN_LEFT, 0);
     next();
-    px = 300; moved(); next();
-    button(BTN_LEFT, 1);
+    px = 300; moved_delta(0, 0); next();
+    pointer_window_button(BTN_LEFT, 1);
     e = next();
     assert(e.clicks == 1); /* far away: not a double click */
-    button(BTN_LEFT, 0); next();
-    button(BTN_RIGHT, 1);
+    pointer_window_button(BTN_LEFT, 0); next();
+    pointer_window_button(BTN_RIGHT, 1);
     e = next();
     assert(e.button == BTN_RIGHT && e.clicks == 1 && e.buttons == 2);
-    button(BTN_RIGHT, 0); next();
-    button(BTN_SIDE, 1);
+    pointer_window_button(BTN_RIGHT, 0); next();
+    pointer_window_button(BTN_SIDE, 1);
     assert(!pointer_next()); /* buttons other than these three are not reported */
     puts("PASS presses and releases, held buttons, double and triple clicks by time and place");
 
@@ -177,12 +177,12 @@ int main(void)
     assert(e.wheel == 2 && e.hwheel == 2); /* the 0.1 left over counts */
     puts("PASS scrolling becomes whole wheel steps, up positive, fractions carried");
 
-    for (int i = 0; i < QUEUE + 5; i++) button(BTN_LEFT, i % 2 == 0);
+    for (int i = 0; i < QUEUE + 5; i++) pointer_window_button(BTN_LEFT, i % 2 == 0);
     int count = 0;
     while (pointer_next()) count++;
     assert(count == QUEUE);
     puts("PASS a full queue drops its oldest events");
-    button(BTN_LEFT, 0);
+    pointer_window_button(BTN_LEFT, 0);
     pointer_next();
 
     /* A touch screen, 10 pixels of the picture to a millimetre. */
@@ -202,7 +202,7 @@ int main(void)
     assert(e.clicks == 2);
     next();
     px = 10;
-    moved();
+    moved_delta(0, 0);
     assert(cursor_shown == 1); /* a mouse moving shows it again */
     next();
     puts("PASS touch: a tap clicks where it went down, a near second one double-clicks, the cursor hides");
@@ -235,7 +235,7 @@ int main(void)
     touch_down(0, 300, 300, 30, 30);
     touch_down(1, 400, 300, 40, 30);
     touch_motion(1, 410, 300, 41, 30);
-    px = 50; moved(); /* a pinch is no motion to merge with */
+    px = 50; moved_delta(0, 0); /* a pinch is no motion to merge with */
     e = next();
     assert(e.gesture == GESTURE_PINCH && fabs(e.scale - 1.1) < 1e-9 && !e.button && !e.wheel);
     e = next();
@@ -291,7 +291,7 @@ int main(void)
     assert(e.gesture == GESTURE_SCROLL && e.scroll_phase == SCROLL_BEGIN && e.scroll_source == SCROLL_FINGER &&
            e.scroll_fingers == 0 && e.x == 400 && e.y == 300 && !e.wheel && !e.hwheel && !pointer_next());
     scroll_input(SCROLL_FINGER, -0.9, 0.1, 3, &pipes[0]);
-    px = 410; moved();
+    px = 410; moved_delta(0, 0);
     e = next();
     assert(e.wheel == 1 && e.scroll_phase == SCROLL_UPDATE && e.scroll_source == SCROLL_FINGER);
     e = next();
@@ -403,19 +403,19 @@ int main(void)
     puts("PASS disabling lifecycle delivery preserves updates and removes queued boundaries");
 
     extended_fixture = 1;
-    px = 1100; py = 200; moved();
+    px = 1100; py = 200; moved_delta(0, 0);
     e = next();
     assert(e.output == 1 && e.x == 1100 && e.col == 20 && e.row == 19 && selected_fixture == 0);
-    px = 2000; py = 900; moved();
+    px = 2000; py = 900; moved_delta(0, 0);
     e = next();
     assert(e.output == 1 && e.x == 1799 && e.y == 799 && cursor_x == 1799 && cursor_y == 799);
     extended_fixture = 0;
     puts("PASS extended pointer crosses outputs, maps local scaled cells and clamps desktop projection");
     /* Motions of less than a pixel add up when extended too. */
     extended_fixture = 1;
-    px = 1100; py = 200; moved(); next();
+    px = 1100; py = 200; moved_delta(0, 0); next();
     for (int i = 1; i <= 8; i++) {
-        px += 0.25; py -= 0.25; moved();
+        px += 0.25; py -= 0.25; moved_delta(0, 0);
         assert(cursor_x == 1100 + i / 4 && cursor_y == 200 - (i + 3) / 4);
     }
     e = next();
@@ -445,7 +445,7 @@ int main(void)
     assert(e.wheel == 4 && e.hwheel == 0 && e.output == 0 && e.x == 100 && e.y == 100);
     touch_up(0);
     assert(!pointer_next() && selected_fixture == 1);
-    px = ax + 0.75 * aw; py = ay + 0.5 * ah; moved(); /* an absolute mouse or pen */
+    px = ax + 0.75 * aw; py = ay + 0.5 * ah; moved_delta(0, 0); /* an absolute mouse or pen */
     e = next();
     assert(e.output == 0 && e.x == 720 && e.y == 270 && cursor_x == 720);
     extended_fixture = 0;
@@ -502,7 +502,7 @@ int main(void)
     outs[0] = (struct screen_output){ .width = 960, .height = 540, .pixel_width = 1920,
                                       .pixel_height = 1080, .scale = 2, .transform = 0 };
     /* As the extended test above ends: an absolute mouse or pen last. */
-    px = 720; py = 270; moved();
+    px = 720; py = 270; moved_delta(0, 0);
     while (pointer_next()) {}
     extended_fixture = 0;
     puts("PASS rotated absolute touch, pen, mouse and raw coordinates match monitor_transform_point for 0..3");
@@ -510,26 +510,26 @@ int main(void)
     desk_fixture = 2;
     nmice = 1;
     touch_hid = 0;
-    px = 900; py = 100; moved(); next();
+    px = 900; py = 100; moved_delta(0, 0); next();
     assert(hovered == 0 && cursor_shown == 1);
     usleep(450000); /* no double click with the taps above */
-    button(BTN_LEFT, 1);
+    pointer_window_button(BTN_LEFT, 1);
     assert(recv(channel[1], request, sizeof request, MSG_DONTWAIT) == 13 && !strcmp(request, "pointer-press"));
-    button(BTN_LEFT, 0); next(); next();
-    px = 1200; moved(); /* onto the other program's screen */
+    pointer_window_button(BTN_LEFT, 0); next(); next();
+    px = 1200; moved_delta(0, 0); /* onto the other program's screen */
     assert(!pointer_next() && away && hovered == -1 && cursor_shown == 0);
     assert(nsent == 4 && !strcmp(sent[3], "pointer-leave 1200"));
-    px += 10; moved();
+    px += 10; moved_delta(0, 0);
     assert(!pointer_next()); /* not ours until process 1 gives it back */
     pointer_came(950, 100);
     e = next();
     assert(!away && e.x == 950 && e.y == 100 && cursor_x == 950 && hovered == 0 && cursor_shown == 1);
-    button(BTN_LEFT, 1); /* a drag stays on its screen */
+    pointer_window_button(BTN_LEFT, 1); /* a drag stays on its screen */
     assert(recv(channel[1], request, sizeof request, MSG_DONTWAIT) == 13);
-    px = 1300; moved();
+    px = 1300; moved_delta(0, 0);
     next(); e = next();
     assert(e.x == 999 && !away && nsent == 4);
-    button(BTN_LEFT, 0); next();
+    pointer_window_button(BTN_LEFT, 0); next();
     pointer_went();
     assert(away && hovered == -1 && cursor_shown == 0);
     puts("PASS several screens: presses are told, leaving onto another's screen stops here, enter resumes");
@@ -541,13 +541,13 @@ int main(void)
     snprintf(outs[1].name, sizeof outs[1].name, "HDMI-A-1");
     usleep(450000); /* no double click with the presses above */
     px = 1200; py = 100;
-    button(BTN_LEFT, 1);
+    pointer_window_button(BTN_LEFT, 1);
     assert(nsent == 5 && !strcmp(sent[4], "pointer-press HDMI-A-1"));
-    button(BTN_LEFT, 0);
+    pointer_window_button(BTN_LEFT, 0);
     px = 300;
-    button(BTN_LEFT, 1);
+    pointer_window_button(BTN_LEFT, 1);
     assert(nsent == 6 && !strcmp(sent[5], "pointer-press eDP-1"));
-    button(BTN_LEFT, 0);
+    pointer_window_button(BTN_LEFT, 0);
     while (pointer_next()) {
     }
     extended_fixture = selected_fixture = desk_fixture = 0;
@@ -555,7 +555,7 @@ int main(void)
 
     pointer_came(300, 100);
     next();
-    button(BTN_MIDDLE, 1);
+    pointer_window_button(BTN_MIDDLE, 1);
     e = next();
     assert(e.button == BTN_MIDDLE && e.pressed && !e.cancelled);
     pointer_went();
@@ -563,12 +563,12 @@ int main(void)
     assert(e.button == BTN_MIDDLE && !e.pressed && e.cancelled && !e.buttons);
     pointer_came(300, 100);
     next();
-    button(BTN_MIDDLE, 0);
+    pointer_window_button(BTN_MIDDLE, 0);
     assert(!pointer_next());
-    button(BTN_MIDDLE, 1);
+    pointer_window_button(BTN_MIDDLE, 1);
     e = next();
     assert(e.pressed && !e.cancelled && e.clicks == 1);
-    button(BTN_MIDDLE, 0);
+    pointer_window_button(BTN_MIDDLE, 0);
     e = next();
     assert(e.button == BTN_MIDDLE && !e.pressed && !e.cancelled);
     puts("PASS direct pointer handoff cancels a grab and discards its late release");

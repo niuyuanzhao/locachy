@@ -16,9 +16,7 @@ static long long present_until;
 int gamepad_match_bits(const unsigned long *keys, const unsigned long *abs)
 {
     (void)abs;
-    const unsigned width = CHAR_BIT * sizeof *keys;
-    return keys && (keys[BTN_SOUTH / width] & (1UL << (BTN_SOUTH % width))) &&
-           !(keys[KEY_A / width] & (1UL << (KEY_A % width)));
+    return keys && base_input_bit(keys, BTN_SOUTH) && !base_input_bit(keys, KEY_A);
 }
 
 /* The pad's own events: axes and BTN_* buttons (input-event-codes.h). Other

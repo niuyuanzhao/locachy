@@ -28,15 +28,9 @@ struct font_set;
 struct font_set *font_set_new(FT_Library library, const char *family, int bold, int italic);
 void font_set_free(struct font_set *set);
 
-/* The first of the set's fonts that opens: fontconfig's match. NULL if none.
- * Bitmap-only and colour fonts are skipped: these programs blend grey
- * coverage at any pixel size. */
-FT_Face font_set_primary(struct font_set *set);
-
-/* The face for cp: the first of the set's fonts whose charset has it (the
- * match, then its fallbacks), at px pixels (0: as it is), *glyph its glyph;
- * NULL and 0 when none has it. Which font has cp is remembered, also that
- * none has, so that drawing it again looks nothing up. */
+/* First usable fontconfig face (NULL if none), at px pixels (0: unchanged).
+ * A non-NULL glyph requests cp: skip faces without it and return its glyph index
+ * (0 on failure). Repeated searches for cp reuse the cached match or miss. */
 FT_Face font_set_face(struct font_set *set, uint32_t cp, int px, FT_UInt *glyph);
 
 struct font_glyph {
@@ -50,8 +44,6 @@ struct font_glyph {
 };
 
 struct glyph_clip { int x0, y0, x1, y1; };
-/* RGB coverage blend; the caller chooses the stored alpha. */
-uint32_t glyph_mask_mix(uint32_t fg, uint32_t bg, unsigned coverage);
 /* Clip against destination pixel bounds. NULL bg blends onto each pixel;
  * otherwise use the supplied background. Nonzero coverage sets alpha_bits
  * (opaque ARGB or zero for XRGB); zero coverage leaves the pixel alone.

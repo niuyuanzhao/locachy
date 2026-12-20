@@ -11,7 +11,7 @@
 1. 让节点和客户端加入预期的 tailnet。在 [网络访问策略](https://tailscale.com/kb/1324/grants)
    中只允许指定操作者或设备访问节点的 `tcp:22`，并检查是否有更宽泛的规则也放行了这个端口。
    节点不要启用 Tailscale SSH：这里用的是普通 OpenSSH，tailnet 的 `ssh` 规则不能代替用户公钥登记。
-2. 在设置中进入 **网络 → SSH 服务器（sshd）**，选择 **仅 Tailscale**（需要局域网访问时选 **局域网与 Tailscale**）。可选的 `service_tailnet_ssh` 在 `locachy-net` 中、独立 cgroup（`locachy-tailnet-ssh`）里运行 OpenSSH，跟随 `tailscale0` 的地址（`lan` 模式下还包括活动的非 `lo`、非 `mihomo`、非 `thunderbolt-net` 接口的全局地址）。按接口划分的 nftables 规则会丢弃从其他接口（包括回环接口）到达的流量；`lan` 模式下，`locachy-filter` 只放行精确绑定的 `(接口, 地址, 端口)` 三元组。默认监听 22 端口（`ssh_port`），只接受公钥认证；密码登录可选（`ssh_password="1"`，默认关闭），root 登录和空密码始终禁止。本地 TCP 转发（`AllowTcpForwarding local`）开放，用于 `ProxyJump` 和 `-L` 隧道；远程转发（`-R`）、代理转发、X11、隧道和用户环境保持禁用，内置 SFTP（当前 `scp` 也使用它）启用。
+2. 在设置中进入 **网络 → SSH 服务器（sshd）**，选择 **仅 Tailscale**（需要局域网访问时选 **局域网与 Tailscale**）。可选的 `service_tailnet_ssh` 在 `locachy-net` 中运行 OpenSSH：监听进程在 cgroup `locachy-tailnet-ssh/daemon` 里；每个登录后的会话在会话打开时由 PAM（服务名 `locachy-tailnet-ssh`，即 sshd 自带的流程再加这一步）移到 `locachy-tailnet-ssh/sessions`。监听进程重启（更新后或改了设置）时，已经打开的会话照常保留；关掉 SSH 服务器时会话才结束。因为登录经过 PAM，用密钥登录也会经过 PAM 的账户和会话检查（`limits.conf`、`/etc/environment`、`nologin`、`access.conf`），和 Arch 自带的 sshd 一样。它跟随 `tailscale0` 的地址（`lan` 模式下还包括活动的非 `lo`、非 `mihomo`、非 `thunderbolt-net` 接口的全局地址）。按接口划分的 nftables 规则会丢弃从其他接口（包括回环接口）到达的流量；`lan` 模式下，`locachy-filter` 只放行精确绑定的 `(接口, 地址, 端口)` 三元组。默认监听 22 端口（`ssh_port`），只接受公钥认证；密码登录可选（`ssh_password="1"`，默认关闭），root 登录和空密码始终禁止。本地 TCP 转发（`AllowTcpForwarding local`）开放，用于 `ProxyJump` 和 `-L` 隧道；远程转发（`-R`）、代理转发、X11、隧道和用户环境保持禁用，内置 SFTP（当前 `scp` 也使用它）启用。
 3. 操作者的**公钥**可以在设置（**网络 → SSH 服务器（sshd）→ sshd 授权公钥**）中登记，也可以由管理员在节点控制台上登记（将 `USER` 和源文件名替换为实际值）：
 
    ```sh
@@ -429,6 +429,8 @@ virtiofsd --socket-path=/run/locachy/compute/vm-名称/vfs-1.sock --shared-dir=/
 
 现有服务与虚拟机分组（`/sys/fs/cgroup/locachy-compute/` 下的 `service` 和
 `vm-名称`）仍与桌面的 `app_*` 分组分开。
+
+`locachy-compute` 启动的每个 Podman 客户端都在 `/sys/fs/cgroup/locachy-compute/` 下的共用分组 `podman` 里运行。无特权运行的 Podman 会为操作者的用户命名空间留一个常驻的暂停进程，这个进程会留在启动它的那个分组里；客户端在这里启动，它就不会落进某个 SSH 会话或某个程序的分组。这个分组不放环境的工作：实例仍在 `env-名称`，虚拟机仍在 `vm-名称`。更新等待重启时，它不算“还开着的东西”。root 自己移进去；操作者由计算服务移进去，所以操作者运行会调用 Podman 的命令（`status`、`env list`、`env stop`、`env reset`、`env remove`、导入和删除镜像）时，需要 `service_compute` 正在运行，否则会说明原因。
 
 ## 配对
 

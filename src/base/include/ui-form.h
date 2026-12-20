@@ -23,14 +23,14 @@ void ui_notice_set(struct ui_notice *n, int role, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 typedef void (*ui_pane_put_fn)(int col, int row, const char *s, uint32_t fg, uint32_t bg);
 void ui_put_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg);
-/* Same fitting policy with a caller-selected text sink. */
-void ui_put_fit_to(ui_pane_put_fn put, int col, int row, const char *s, int width, int pad,
-                   uint32_t fg, uint32_t bg);
 /* Source-including renderers retain a substituted screen_text sink. */
 static inline void ui_draw_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg)
 {
 #ifdef screen_text
-    ui_put_fit_to(screen_text, col, row, s, width, pad, fg, bg);
+    if (!s || width <= 0) return;
+    char fit[512];
+    ui_fit(fit, sizeof fit, s, width, pad);
+    screen_text(col, row, fit, fg, bg);
 #else
     ui_put_fit(col, row, s, width, pad, fg, bg);
 #endif

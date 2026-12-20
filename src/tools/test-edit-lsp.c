@@ -77,7 +77,7 @@ static void test_lifecycle(void) {
     const EdLspCapabilities *caps = ed_lsp_capabilities(c);
     g_assert_true(caps->completion); g_assert_true(caps->prepare_rename); g_assert_cmpstr(caps->completion_triggers, ==, ".:"); g_assert_cmpint(caps->sync_kind, ==, 2);
     g_assert_true(ed_lsp_change(c, uri_a, 1, 5, "😀", 3, &error));
-    g_assert_true(ed_lsp_save(c, uri_a, &error)); g_assert_no_error(error);
+    g_assert_true(ed_lsp_document_notify(c, uri_a, ED_LSP_DOCUMENT_SAVE, &error)); g_assert_no_error(error);
     gboolean saw_diag = FALSE, saw_save = FALSE; int64_t end = deadline(3000);
     while (before(end) && (!saw_diag || !saw_save)) {
         ed_lsp_step(c, 10); EdLspEvent *e;
@@ -94,7 +94,8 @@ static void test_lifecycle(void) {
     g_assert_false(ed_lsp_change(c, uri_a, 2, 3, "x", 4, &error)); g_clear_error(&error);
     g_assert_false(ed_lsp_change(c, uri_a, 0, 0, "x", 3, &error)); g_clear_error(&error);
     int64_t version = -1; g_assert_cmpstr(ed_lsp_document(c, uri_a, &version), ==, "a😀中\r\nβ"); g_assert_cmpint(version, ==, 3);
-    g_assert_true(ed_lsp_close(c, uri_a, &error)); g_assert_true(ed_lsp_close(c, uri_b, &error)); g_assert_no_error(error);
+    g_assert_true(ed_lsp_document_notify(c, uri_a, ED_LSP_DOCUMENT_CLOSE, &error));
+    g_assert_true(ed_lsp_document_notify(c, uri_b, ED_LSP_DOCUMENT_CLOSE, &error)); g_assert_no_error(error);
     for (int i = 0; i < 20; i++) { ed_lsp_step(c, 1); EdLspEvent *e; while ((e = ed_lsp_next_event(c))) { if (e->kind == ED_LSP_EVENT_DIAGNOSTICS) g_assert_cmpuint(e->diagnostics->len, ==, 0); ed_lsp_event_free(e); } }
     stop(c);
 }
@@ -251,7 +252,7 @@ static void test_slow_fragments(void) {
 }
 static void test_full_sync(void) {
     EdLsp *c = fake("full", 1500); GError *error = NULL; g_assert_true(ed_lsp_open(c, uri_a, "c", "alpha", 1, &error)); wait_state(c, ED_LSP_READY);
-    g_assert_true(ed_lsp_change(c, uri_a, 0, 1, "A", 2, &error)); g_assert_true(ed_lsp_save(c, uri_a, &error)); g_assert_no_error(error);
+    g_assert_true(ed_lsp_change(c, uri_a, 0, 1, "A", 2, &error)); g_assert_true(ed_lsp_document_notify(c, uri_a, ED_LSP_DOCUMENT_SAVE, &error)); g_assert_no_error(error);
     gboolean saved = FALSE; int64_t end = deadline(3000);
     while (before(end) && !saved) { ed_lsp_step(c, 10); EdLspEvent *e; while ((e = ed_lsp_next_event(c))) { saved |= e->kind == ED_LSP_EVENT_MESSAGE && !g_strcmp0(e->message, "saved Alpha"); ed_lsp_event_free(e); } }
     g_assert_true(saved); stop(c);
@@ -282,7 +283,7 @@ static void test_clangd(void) {
     e = clang_request(c, ED_LSP_FORMAT, uri, 0, 0, NULL, NULL); g_assert_cmpuint(e->result->edit->documents->len, ==, 1); d = g_ptr_array_index(e->result->edit->documents, 0); g_assert_cmpuint(d->edits->len, >, 0); ed_lsp_event_free(e);
     /* Actual compiler diagnostics and a fix-it, not a fake language engine. */
     const char *broken = "int main() { int value = 1 return value; }\n";
-    g_assert_true(ed_lsp_change(c, uri, 0, strlen(code), broken, 2, &error)); g_assert_true(ed_lsp_save(c, uri, &error)); g_assert_no_error(error);
+    g_assert_true(ed_lsp_change(c, uri, 0, strlen(code), broken, 2, &error)); g_assert_true(ed_lsp_document_notify(c, uri, ED_LSP_DOCUMENT_SAVE, &error)); g_assert_no_error(error);
     EdLspEvent *diags = NULL; int64_t end = deadline(8000);
     while (before(end) && !diags) { ed_lsp_step(c, 10); while ((e = ed_lsp_next_event(c))) { if (e->kind == ED_LSP_EVENT_DIAGNOSTICS && e->diagnostics->len && e->version == 2) { diags = e; break; } ed_lsp_event_free(e); } }
     g_assert_nonnull(diags); EdLspDiagnostic *diag = g_ptr_array_index(diags->diagnostics, 0); size_t a, b; g_assert_true(ed_lsp_position_utf8(broken, diag->range.start, &a)); g_assert_true(ed_lsp_position_utf8(broken, diag->range.end, &b));
@@ -290,7 +291,7 @@ static void test_clangd(void) {
     gboolean found_fix = FALSE;
     for (guint i = 0; i < e->result->items->len; i++) { EdLspCodeAction *action = g_ptr_array_index(e->result->items, i); if (action->edit && action->edit->documents->len) { d = g_ptr_array_index(action->edit->documents, 0); char *fixed = ed_lsp_apply_text_edits(broken, 2, d, &error); g_assert_no_error(error); g_assert_nonnull(fixed); found_fix |= strstr(fixed, "1;") != NULL; g_free(fixed); } }
     g_assert_true(found_fix); ed_lsp_event_free(e); ed_lsp_event_free(diags);
-    g_assert_true(ed_lsp_close(c, uri, &error)); g_assert_no_error(error); stop(c);
+    g_assert_true(ed_lsp_document_notify(c, uri, ED_LSP_DOCUMENT_CLOSE, &error)); g_assert_no_error(error); stop(c);
     unlink(file); rmdir(dir); g_free(file); g_free(uri); g_free(root); g_free(dir);
 }
 int main(int argc, char **argv) {

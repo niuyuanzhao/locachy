@@ -30,20 +30,20 @@ static void test_shm_pool(void)
     struct wl_shm *shm = wl_registry_bind(registry, 1, &wl_shm_interface, 1);
     assert(shm);
     struct wl_shm_buf pair[2] = {0}, *slot;
-    assert(wl_shm_pool_acquire(shm, pair, 9, 7, WL_SHM_FORMAT_XRGB8888, "pool-test", &slot) == 0);
+    assert(shm_pool_acquire(shm, pair, 2, 9, 7, WL_SHM_FORMAT_XRGB8888, "pool-test", &slot) == 0);
     assert(slot == &pair[0] && slot->w == 9 && slot->h == 7);
     slot->busy = 1;
-    assert(wl_shm_pool_acquire(shm, pair, 9, 7, WL_SHM_FORMAT_XRGB8888, "pool-test", &slot) == 0);
+    assert(shm_pool_acquire(shm, pair, 2, 9, 7, WL_SHM_FORMAT_XRGB8888, "pool-test", &slot) == 0);
     assert(slot == &pair[1]);
     slot->px[0] = 0x123456;
     slot->busy = 1;
-    assert(wl_shm_pool_acquire(shm, pair, 7, 9, WL_SHM_FORMAT_ARGB8888, "pool-test", &slot) == 1 && !slot);
+    assert(shm_pool_acquire(shm, pair, 2, 7, 9, WL_SHM_FORMAT_ARGB8888, "pool-test", &slot) == 1 && !slot);
     shm_buf_release(&pair[0], pair[0].buf);
-    assert(wl_shm_pool_acquire(shm, pair, 7, 9, WL_SHM_FORMAT_ARGB8888, "pool-test", &slot) == 0);
+    assert(shm_pool_acquire(shm, pair, 2, 7, 9, WL_SHM_FORMAT_ARGB8888, "pool-test", &slot) == 0);
     assert(slot == &pair[0] && slot->w == 7 && slot->h == 9 && slot->format == WL_SHM_FORMAT_ARGB8888);
     assert(pair[1].busy && pair[1].px[0] == 0x123456);
     shm_buf_release(&pair[1], pair[1].buf);
-    assert(wl_shm_pool_acquire(shm, pair, 9, 7, WL_SHM_FORMAT_XRGB8888, "pool-test", &slot) == 0);
+    assert(shm_pool_acquire(shm, pair, 2, 9, 7, WL_SHM_FORMAT_XRGB8888, "pool-test", &slot) == 0);
     assert(slot == &pair[1] && slot->px[0] == 0x123456);
     puts("PASS SHM pool: held resize leaves busy slots intact and prefers a matching free slot");
 
@@ -60,7 +60,7 @@ static void test_shm_pool(void)
     struct wl_shm_frame frame, next;
     assert(wl_shm_frame_begin(&frame, &spec, &pace) == 0);
     assert(frame.slot == &pair[1] && frame.slot->reserved && !frame.slot->busy && frame.px[0] == 0x123456);
-    assert(wl_shm_pool_acquire(shm, pair, 9, 7, WL_SHM_FORMAT_XRGB8888, "frame-test", &slot) == 0 && slot == &pair[0]);
+    assert(shm_pool_acquire(shm, pair, 2, 9, 7, WL_SHM_FORMAT_XRGB8888, "frame-test", &slot) == 0 && slot == &pair[0]);
     wl_shm_frame_end(&frame, NULL);
     assert(pending && pair[1].busy && !pair[1].reserved && !frame.px);
     assert(wl_shm_frame_begin(&next, &spec, &pace) == 1 && !next.px);

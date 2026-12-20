@@ -99,12 +99,14 @@ def output(command):
     return result.stdout.strip()
 
 
-def cpu_level(requested):
+def supported_cpu_levels():
     loader = output(["/usr/lib/ld-linux-x86-64.so.2", "--help"])
-    supported = {"x86-64", *re.findall(r"(x86-64-v[234]) \(supported", loader)}
-    if requested == "auto":
-        return next(level for level in ("x86-64-v4", "x86-64-v3", "x86-64-v2", "x86-64") if level in supported)
-    level = "x86-64" if requested == "x86-64-v1" else requested
+    return sorted({"x86-64", *re.findall(r"(x86-64-v[234]) \(supported", loader)})
+
+
+def cpu_level(requested):
+    supported = supported_cpu_levels()
+    level = {"auto": supported[-1], "x86-64-v1": "x86-64"}.get(requested, requested)
     if level not in supported:
         raise ValueError("This machine cannot execute " + level)
     return level
@@ -1066,9 +1068,8 @@ def describe(parser):
     apps_repo, apps_branch, _ = detect_apps_git()
     profiles = live_nm_connections()
     try:
-        loader = output(["/usr/lib/ld-linux-x86-64.so.2", "--help"])
-        levels = sorted({"x86-64", *re.findall(r"(x86-64-v[234]) \(supported", loader)})
-        auto = cpu_level("auto")
+        levels = supported_cpu_levels()
+        auto = levels[-1]
         model = cpu_model(auto)
     except (OSError, ValueError, subprocess.SubprocessError):
         levels, auto, model = ["x86-64"], "x86-64", "x86-64"
@@ -1324,15 +1325,6 @@ def preflight_keys(args, volumes):
     print("Installation preflight: checking package source signing keys before target writes", flush=True)
     return install_keys().check(
         SOURCE, selected_package_roots(args, volumes), level, cpu, repo_sections(args.repos), target)
-
-
-def trust_install_keys(fingerprints, target=None):
-    return install_keys().trust(SOURCE, fingerprints, target)
-
-
-def set_install_provider(capability, package, target=None):
-    return install_keys().set_provider(
-        SOURCE, capability, package, target)
 
 
 def checked_extra_volumes(root, volumes=None):
@@ -1751,9 +1743,9 @@ def main():
                 except ValueError as e:
                     parser.error(str(e))
                 if args.trust_key:
-                    return trust_install_keys(args.trust_key, root)
+                    return install_keys().trust(SOURCE, args.trust_key, root)
                 if args.set_provider:
-                    return set_install_provider(args.set_provider[0], args.set_provider[1], root)
+                    return install_keys().set_provider(SOURCE, *args.set_provider, target=root)
                 stored = parser.parse_args(record["argv"])
                 args = parser.parse_args(record["argv"] + [a for a in sys.argv[1:] if a != "--resume"])
                 args.resume, args.install_id = not before_target, record["install_id"]

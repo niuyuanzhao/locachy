@@ -492,17 +492,17 @@ int main(int argc, char **argv)
         person_asked(RB_AUTOBOOT);
     }
     assert(reboots == 0 && restart_asked && shutdown_how < 0);
-    restart_key('x'); /* any other key waits */
-    restart_key(K_HOME);
+    keyboard_action('x'); /* any other key waits */
+    keyboard_action(K_HOME);
     assert(reboots == 0 && restart_asked && shutdown_how < 0);
-    restart_key('n'); /* no: nothing restarts, the programs' screens come back */
+    keyboard_action('n'); /* no: nothing restarts, the programs' screens come back */
     assert(reboots == 0 && !restart_asked && shutdown_how < 0 && logged("init: restart: no, staying"));
     puts("PASS Ctrl+Alt+Del asks first, on process 1's screen: a held Delete is one question, other keys wait, "
          "n stays");
 
     reset_case(); job(7, 1);
     person_asked(RB_AUTOBOOT);
-    restart_key('y'); /* yes: the restart waits for the job, as it did before */
+    keyboard_action('y'); /* yes: the restart waits for the job, as it did before */
     assert(reboots == 0 && !restart_asked && shutdown_how == RB_AUTOBOOT && logged("init: restart: yes"));
     shutdown_look();
     assert(shown("LOCachy: restart the computer now?") == 0 && reboots == 0);

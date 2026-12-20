@@ -77,8 +77,9 @@ static int hexval(char c)
 /* KateRegExpSearch::buildReplacement: goodies are the replacement's own
  * (case conversion, the counter); without them it reads escape sequences.
  * Returns a NUL-terminated buffer with *len bytes, or NULL on OOM. */
-static char *build(const char *in, struct search *s, struct buffer *b, int counter, int goodies, size_t *out_len)
+char *search_replacement(struct search *s, struct buffer *b, const char *in, int counter, size_t *out_len)
 {
+    int goodies = s != NULL;
     struct out out = { NULL, 0, 0, KEEP, 0 }, *o = &out;
     out_raw(o, "", 0);
     if (goodies && !((s->mode == SEARCH_REGEX || s->mode == SEARCH_ESCAPES) && strchr(in, '\\'))) {
@@ -170,11 +171,6 @@ static char *build(const char *in, struct search *s, struct buffer *b, int count
     return o->s;
 }
 
-char *search_replacement(struct search *s, struct buffer *b, const char *replace, int counter, size_t *len)
-{
-    return build(replace, s, b, counter, 1, len);
-}
-
 int search_valid(const char *pattern, int mode)
 {
     size_t n = strlen(pattern);
@@ -225,7 +221,7 @@ int search_compile(struct search *s, const char *pattern, int mode, int match_ca
     } else {
         /* Plain text: the characters as they are, between \b for words. */
         size_t n = strlen(pattern);
-        char *text = mode == SEARCH_ESCAPES ? build(pattern, NULL, NULL, 0, 0, &n) : strdup(pattern);
+        char *text = mode == SEARCH_ESCAPES ? search_replacement(NULL, NULL, pattern, 0, &n) : strdup(pattern);
         if (text) p = malloc(n * 6 + 16);
         if (p) {
             size_t o = 0;

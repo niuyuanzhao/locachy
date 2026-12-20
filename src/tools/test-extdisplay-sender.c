@@ -156,13 +156,12 @@ static int controls(struct server *s, SSL *ssl, const char *const *messages, siz
 
 static int send_inputs(struct server *s, SSL *ssl)
 {
-    char pointer[96], touch[256], key[160], cancel[64];
+    char pointer[96], touch[256], key[160];
     struct extdisplay_touch_point point = { 0, EXTDISPLAY_TOUCH_DOWN, 0.25, 0.75, 10, 20 };
-    if (extdisplay_pointer_json(pointer, sizeof pointer, 0.5, 0.5) < 0 ||
-        extdisplay_touch_frame_json(touch, sizeof touch, &point, 1) < 0 ||
-        extdisplay_key_json(key, sizeof key, 1, 30, 97, 0, 0, 1) < 0 ||
-        extdisplay_cancel_json(cancel, sizeof cancel) < 0) return fail(s, "cannot format test input");
-    const char *const batch[] = { "{\"type\":\"kf\"}", pointer, touch, key, cancel, "{\"type\":\"ping\",\"t\":42}" };
+    if (extdisplay_pointer_input_json(pointer, sizeof pointer, NULL, 0.5, 0.5, 0, 0, 0) < 0 ||
+        extdisplay_touch_input_json(touch, sizeof touch, NULL, &point, 1) < 0 ||
+        extdisplay_key_json(key, sizeof key, 1, 30, 97, 0, 0, 1) < 0) return fail(s, "cannot format test input");
+    const char *const batch[] = { "{\"type\":\"kf\"}", pointer, touch, key, EXTDISPLAY_CANCEL_JSON, "{\"type\":\"ping\",\"t\":42}" };
     return controls(s, ssl, batch, COUNT(batch));
 }
 

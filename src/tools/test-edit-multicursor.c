@@ -14,7 +14,7 @@ static struct tab *mc_fixture(const char *text)
     reset();
     new_document();
     struct tab *t = cur_tab();
-    CHECK(t && doc_set_text(t->doc, text, strlen(text)) == 0);
+    CHECK(t && doc_set_text(t->doc, text, strlen(text), DOC_TEXT_COPY) == 0);
     t->cursor = t->anchor = 0;
     return t;
 }
@@ -238,7 +238,7 @@ static void mc_overlap_test(void)
     t->cursor = t->anchor = 2;
     mc_add_vertical(0, t, 1); mc_add_vertical(0, t, 1);
     CHECK(mc_count(t) == 3); mc_remove_empty(t); CHECK(mc_count(t) == 2);
-    CHECK(doc_set_text(t->doc, "reload\n", 7) == 0 && mc_count(t) == 1 && !t->mc->nhistory);
+    CHECK(doc_set_text(t->doc, "reload\n", 7, DOC_TEXT_COPY) == 0 && mc_count(t) == 1 && !t->mc->nhistory);
     puts("PASS overlaps: replacement/removal unions, deduplicated line indent/Tab/Delete Line/comment, remove-empty-cursors, restored pre-removal carets and read-only protection");
 }
 static void mc_views_test(void)

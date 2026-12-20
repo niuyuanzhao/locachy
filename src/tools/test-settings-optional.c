@@ -321,9 +321,9 @@ int main(void)
     assert(ext >= 0 && audio >= 0);
     /* Modules with rows of their own are not in the generic list; every other one is. */
     for (int i = 0; i < nmodule_tab; i++) {
-        assert((opt_row_of(module_tab[i].id) < 0) == (module_row_of(&module_tab[i]) != NULL));
+        assert((opt_row_of(module_tab[i].id) < 0) == (module_row_id(module_tab[i].id) != NULL));
     }
-    item_text(fixture_row(SR_OPT, ext), line, sizeof line);
+    setting_render(fixture_row(SR_OPT, ext), line, sizeof line);
     assert(strstr(line, "extdisplay") && strstr(line, "not installed") &&
            strstr(line, module_find("extdisplay")->description));
     puts("PASS the generic rows are modules.json's modules without rows of their own, each with its description");
@@ -351,7 +351,7 @@ int main(void)
     pkg_action[0] = pkg_name[0] = pkg_module[0] = '\0';
     assert(setting_dispatch('\n') && strstr(notice, "Installed") && reloads == 1);
     assert(setting_dispatch(K_DEL) && strstr(notice, "Delete again") && reloads == 1);
-    repeat_reset();
+    ui_repeat_clear(&settings_repeat);
     fixture_commit(+1);
     assert(!test_rc("program_extdisplay"));
     assert(!strncmp(jobs_double_last, "pkg-remove ", 11) && job_has_module("extdisplay") && reloads == 2);
@@ -365,7 +365,7 @@ int main(void)
     /* The program line without FFmpeg: not installed either. */
     fake_pkg(extm->packages[0], 0, NULL);
     rc_set("program_extdisplay", module_rc_value("extdisplay", "program_extdisplay"));
-    assert(module_present(extm) && !module_complete(extm) && !module_installed(extm));
+    assert(module_package_state(extm, 0) && !module_complete(extm) && !module_installed(extm));
     puts("PASS the program line without FFmpeg is not installed either");
 
     /* A module with two lines needs both. */
@@ -384,17 +384,17 @@ int main(void)
     const struct module *zh = module_find("ime-zh"), *ime = module_find("ime");
     assert(zh && ime && module_requires(zh, "ime") && module_requires(zh, "cjk-fonts"));
     pkg_job = 0;
-    assert(module_job(zh, 1) == 0 && !strncmp(jobs_double_last, "pkg-install ", 12) && job_has_module("ime-zh") &&
+    assert(module_job(zh, 1, NULL, NULL) == 0 && !strncmp(jobs_double_last, "pkg-install ", 12) && job_has_module("ime-zh") &&
            job_has_module("ime") && job_has_module("cjk-fonts") && !strcmp(pkg_module, "ime-zh"));
     pkg_module[0] = '\0';
     pkg_module_guess();
     assert(!strcmp(pkg_module, "ime-zh"));
     fake_module(ime, 1);
     pkg_job = 0;
-    assert(module_job(zh, 1) == 0 && job_has_module("ime-zh") && !job_has_module("ime"));
+    assert(module_job(zh, 1, NULL, NULL) == 0 && job_has_module("ime-zh") && !job_has_module("ime"));
     fake_module(zh, 1);
     pkg_job = 0;
-    assert(module_job(ime, 0) == 0 && !strncmp(jobs_double_last, "pkg-remove ", 11) && job_has_module("ime") &&
+    assert(module_job(ime, 0, NULL, NULL) == 0 && !strncmp(jobs_double_last, "pkg-remove ", 11) && job_has_module("ime") &&
            job_has_module("ime-zh") && !job_has_module("cjk-fonts"));
     puts("PASS modules.json's requires: what is missing comes with Pinyin, Pinyin goes with the input method");
 
@@ -405,7 +405,7 @@ int main(void)
     for (int k = 1; k < faces->npackages; k++) fake_pkg(faces->packages[k], 1, NULL);
     assert(!pkg_installed(faces->packages[0]) && pkg_satisfied(faces->packages[0]) && module_complete(faces));
     fake_pkg("test-provider", 0, NULL);
-    assert(!module_complete(faces) && module_present(faces));
+    assert(!module_complete(faces) && module_package_state(faces, 0));
     puts("PASS a package something else provides counts, as pacman resolves it");
 
     /* Without modules.json there are no modules: one row says why. */
@@ -413,7 +413,7 @@ int main(void)
     load_modules();
     nopt_rows = -1;
     assert(nmodule_tab == 0 && opt_count() == 1 && !opt_module(0) && strstr(modules_error, "absent.json"));
-    item_text(fixture_row(SR_OPT, 0), line, sizeof line);
+    setting_render(fixture_row(SR_OPT, 0), line, sizeof line);
     assert(strstr(line, "cannot read") && strstr(line, "absent.json"));
     selected = fixture_row(SR_OPT, 0);
     fixture_commit(+1);

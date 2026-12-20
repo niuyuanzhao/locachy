@@ -1077,6 +1077,7 @@ int main(int argc, char **argv)
     run("Ctrl+Q leaves at once, the marks kept", (const int[]){ ' ', KEY('q' & 0x1F, KEYS_CTRL), END });
     assert(extra == 0 && files_close_asked() && marked(P) == 1);
     for (int i = 0; i < P->nlist; i++) P->list[i].marked = 0;
+    mark_touch(P, 0);
     standalone = 1;
     run("files on its own: Esc and q at the top and the home key change nothing; Ctrl+Q leaves",
         (const int[]){ 27, 'q', K_ACT_HOME, KEY('q' & 0x1F, KEYS_CTRL), END });
@@ -1363,6 +1364,7 @@ int main(int argc, char **argv)
     inew = index_of("new");
     mods = 0;
     P->list[item1].marked = P->list[item2].marked = 1;
+    mark_touch(P, 0);
     mouse = press;
     assert(pointer_command() == -1 && drag.mode == DRAG_PENDING && drag.clear);
     mouse.pressed = 0;
@@ -1383,6 +1385,7 @@ int main(int argc, char **argv)
     assert(pointer_command() == -1 && drag.mode == DRAG_NONE && !drag.base);
     assert(P->sel == item1 && marked(P) == 2 && P->list[item1].marked && P->list[item2].marked);
     P->list[item1].marked = P->list[item2].marked = 0;
+    mark_touch(P, 0);
     puts("PASS focus loss restores the rubberband's pre-gesture marks and keyboard selection");
 
     struct click lost_drop[] = {
@@ -1564,6 +1567,7 @@ int main(int argc, char **argv)
     assert(strcmp(clip_paste, at_home("Documents/c.md")) == 0);
     assert(!exists("Documents/c.md.link") && exists("Documents/c (2).md") && marked(P) == P->nlist);
     for (int i = 0; i < P->nlist; i++) P->list[i].marked = 0;
+    mark_touch(P, 0);
 
     int places_before = nplaces;
     mk("Documents/subbm");

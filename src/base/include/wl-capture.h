@@ -118,6 +118,6 @@ int wl_listed_bind(struct wl_listed_list *l, struct wl_registry *r, uint32_t nam
 /* Each window its twin in l: the first not yet taken with the same
  * application and title (both lists in the order windows came), else with
  * the same application. */
-void wl_toplevel_pair(struct wl_listed_list *l, struct wl_toplevel *first, wl_toplevel_next_fn next);
+void wl_toplevel_pair(struct wl_listed_list *l, struct wl_toplevel *first);
 
 #endif

@@ -108,7 +108,7 @@ static void lsp_ui_resources(struct language_server *s, struct doc *d)
     edit_session_free(&state); CHECK(in_session);
     language_tick(); struct language_document *follow = language_binding(moved); char *moved_uri = g_filename_to_uri(at_dir("moved-to.cpp"), NULL, NULL);
     CHECK(follow && !strcmp(follow->uri, moved_uri)); g_free(moved_uri); lsp_ui_wait(follow);
-    size_t c, a; CHECK(doc_undo(moved, &c, &a)); CHECK(text_is(moved, "int moved;\n")); language_changed(moved);
+    size_t c, a; CHECK(doc_history_step(moved, DOC_UNDO, &c, &a)); CHECK(text_is(moved, "int moved;\n")); language_changed(moved);
 
     /* RenameFile onto an existing file without overwrite is refused; with
      * ignoreIfExists it does nothing; onto a modified open document it is
@@ -121,7 +121,7 @@ static void lsp_ui_resources(struct language_server *s, struct doc *d)
     struct doc *target = open_file(at_dir("exists.txt")); CHECK(target && doc_insert(target, 0, "x", 1) == 0); show_doc(active, d);
     ui_change(ED_LSP_EDIT_RENAME, "exists.txt", "b.txt")->overwrite = TRUE; CHECK(!ui_apply(s, d)); CHECK(strstr(language_failure, "unsaved changes"));
     CHECK(!strcmp(file_bytes(at_dir("b.txt")), "bee\n") && !strcmp(file_bytes(at_dir("exists.txt")), "kept\n") && text_is(target, "xkept\n"));
-    CHECK(doc_undo(target, &c, &a)); close_doc_views(target); CHECK(ui_leftovers() == 0);
+    CHECK(doc_history_step(target, DOC_UNDO, &c, &a)); close_doc_views(target); CHECK(ui_leftovers() == 0);
 
     /* DeleteFile of an open modified document asks as closing does: Cancel
      * aborts the whole edit (the earlier CreateFile is undone), Discard applies. */
@@ -131,7 +131,7 @@ static void lsp_ui_resources(struct language_server *s, struct doc *d)
     ui_change(ED_LSP_EDIT_CREATE, "side.txt", NULL); ui_change(ED_LSP_EDIT_DELETE, "doomed.txt", NULL);
     push(27, 0, NULL); CHECK(!ui_apply(s, d)); CHECK(qhead == qtail); CHECK(strstr(language_failure, "cancelled"));
     CHECK(!ui_exists("side.txt") && !strcmp(file_bytes(at_dir("doomed.txt")), "doomed\n"));
-    CHECK(language_alive(doomed) == doomed && text_is(doomed, "unsaved doomed\n") && doc_modified(doomed));
+    CHECK(live_document(doomed) == doomed && text_is(doomed, "unsaved doomed\n") && doc_modified(doomed));
     ui_change(ED_LSP_EDIT_CREATE, "side.txt", NULL); ui_change(ED_LSP_EDIT_DELETE, "doomed.txt", NULL);
     push('d', 0, NULL); CHECK(ui_apply(s, d)); CHECK(qhead == qtail);
     CHECK(ui_exists("side.txt") && !ui_exists("doomed.txt") && !ui_doc("doomed.txt") && ui_leftovers() == 0);
@@ -232,7 +232,7 @@ static void lsp_ui_format_on_save(struct doc *d, struct language_document *bindi
     free(text);
     CHECK(doc_insert(d, 0, "// closing\n", 11) == 0); language_changed(d); CHECK(doc_modified(d));
     push('s', 0, NULL); key('w', KEYS_CTRL); /* Close Document: Save */
-    CHECK(qhead == qtail && language_alive(d) == NULL);
+    CHECK(qhead == qtail && live_document(d) == NULL);
     CHECK(strstr(file_bytes(path), "// closing\n// saved\n"));
     for (int i = 0; i < 50; i++) { language_tick(); poll(NULL, 0, 2); } /* a late answer finds no document */
     CHECK(strstr(file_bytes(path), "// closing\n// saved\n"));
@@ -296,7 +296,7 @@ int main(int argc, char **argv)
     g_ptr_array_add(documents, &first_change); g_ptr_array_add(documents, &other_change); EdLspWorkspaceEdit workspace = {.documents = documents, .annotations = annotations};
     push('\n', 0, NULL); CHECK(language_apply(binding->server, &workspace, ed_lsp_revision(binding->server->client), d));
     CHECK(strstr(ed_lsp_document(binding->server->client, binding->uri, NULL), "int sum")); CHECK(strstr(ed_lsp_document(other_binding->server->client, other_binding->uri, NULL), "int gamma"));
-    size_t c, a; CHECK(doc_undo(d, &c, &a)); CHECK(doc_undo(other, &c, &a)); language_changed(d); language_changed(other);
+    size_t c, a; CHECK(doc_history_step(d, DOC_UNDO, &c, &a)); CHECK(doc_history_step(other, DOC_UNDO, &c, &a)); language_changed(d); language_changed(other);
     CHECK(text_is(d, code)); CHECK(text_is(other, "int beta;\n"));
     g_ptr_array_unref(documents); g_ptr_array_unref(annotations); g_ptr_array_unref(first_edits); g_ptr_array_unref(other_edits); show_doc(active, d);
     lsp_ui_resources(binding->server, d); lsp_ui_wait(binding);

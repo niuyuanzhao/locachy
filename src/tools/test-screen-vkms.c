@@ -235,7 +235,7 @@ static void alternate_mode(void)
     free(modes);
     CHECK(dumb_create(card, outputs[1].mode.hdisplay, outputs[1].mode.vdisplay, &outputs[1].front, 1) == NULL);
     pattern(23);
-    CHECK(set_crtc(card, &outputs[1]) == 0);
+    CHECK(set_crtc_fb(card, &outputs[1], outputs[1].front.fb_id) == 0);
     verify_outputs(2);
     char crc[2][128];
     crc_capture(crc);

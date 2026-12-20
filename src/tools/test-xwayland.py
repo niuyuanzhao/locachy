@@ -111,7 +111,8 @@ class Xinitrc(unittest.TestCase):
         (no row of its own), with no package list of its own."""
         settings = (SOURCE / "progs/settings.c").read_text()
         self.assertIn('#define MODULES_JSON_PATH "/usr/local/share/locachy/modules.json"', settings)
-        self.assertIn('install -D -m 644 "$src/link/modules.json" /usr/local/share/locachy/modules.json',
+        # make.sh installs the file settings reads (install_file: tools/base-library.sh).
+        self.assertIn('install_file 644 "$src/link/modules.json" /usr/local/share/locachy/modules.json',
                       (SOURCE / "make.sh").read_text())
         own_rows = settings[settings.index("module_rows[] = {"):]
         own_rows = own_rows[:own_rows.index("};")]

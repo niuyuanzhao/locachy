@@ -3,6 +3,8 @@
 
 #include "base.h"
 
+void panel_outline(uint32_t *px, int w, int h, int stride, int x, int y, int bw, int bh, int t, uint32_t color);
+
 #define PANEL_HITS_MAX 16
 
 struct panel_snapshot {

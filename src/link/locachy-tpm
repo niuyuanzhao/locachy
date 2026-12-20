@@ -99,6 +99,9 @@ PCR_PRIVATE = Path("/etc/systemd/tpm2-pcr-private-key.pem")
 PCR_PUBLIC = Path("/etc/systemd/tpm2-pcr-public-key.pem")
 PENDING = Path("/var/lib/locachy/tpm-pending")
 LOCACHY_BOOT = Path("/usr/local/bin/locachy-boot")
+# The shared shell library, whose locachy_boot_target writes process 1's boot target file.
+RC_LIBRARY = next((d / "locachy_rc.sh" for d in (Path(__file__).resolve().parent, lsys.LIB_DIR)
+                   if (d / "locachy_rc.sh").is_file()), lsys.LIB_DIR / "locachy_rc.sh")
 BOOT_IMAGE = Path("/usr/local/lib/locachy/boot/locachy.efi")
 ESP_IMAGES = (Path("/efi/EFI/locachy/locachy.efi"), Path("/efi/EFI/BOOT/BOOTX64.EFI"))
 SECURITYFS = Path("/sys/kernel/security")
@@ -432,6 +435,17 @@ def rebuild_boot(*args):
     return subprocess.run([str(LOCACHY_BOOT), *args], check=False).returncode if LOCACHY_BOOT.is_file() else 0
 
 
+def boot_target():
+    """After an enrollment change, the kexec lines of process 1's boot target
+    file: a TPM unlock sealed to PCR 11 rules kexec out. Its one writer,
+    locachy_rc.sh's locachy_boot_target, which locachy-boot also runs with each
+    image; without locachy-boot there is no image and no boot target."""
+    if not LOCACHY_BOOT.is_file():
+        return 0
+    return subprocess.run(["bash", "-c", '. "$1" && locachy_boot_target', "locachy-tpm", str(RC_LIBRARY)],
+                          check=False).returncode
+
+
 def image_on_esp():
     try:
         made = BOOT_IMAGE.read_bytes()
@@ -562,7 +576,11 @@ def cmd_pending(*, drop=False):
             lsys.sync_directory(PENDING.parent)
     if drop and failed:
         raise RuntimeError("pending cleanup incomplete; retry locachy-tpm clear when the disks are available")
-    return int(not drop and (failed or rebuild_boot("--luks") != 0))
+    if drop:
+        return 0
+    # The boot target follows the bindings even when the image is not made again.
+    target = boot_target()
+    return int(failed or rebuild_boot("--luks") != 0 or target != 0)
 
 
 drop_pending = partial(cmd_pending, drop=True)
@@ -639,7 +657,8 @@ def main():
                     clear_device_tpm(device)
                     print(f"Cleared TPM auto-unlock token from {device}")
                 drop_pending()
-                return 1 if rebuild_boot("--luks") else 0
+                target = boot_target()
+                return 1 if rebuild_boot("--luks") or target else 0
             if args.cmd != "prepare":
                 ver, tdev = tpm_info()
                 if not ver:
@@ -662,7 +681,8 @@ def main():
                 print(f"Enrolled TPM {'2.0' if ver == 2 else '1.2'} auto-unlock on {device} ({policy})")
             if ver == 2:
                 drop_pending()
-            return 1 if rebuild_boot("--luks") else 0
+            target = boot_target()
+            return 1 if rebuild_boot("--luks") or target else 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"locachy-tpm: {exc}", file=sys.stderr)
         return 1

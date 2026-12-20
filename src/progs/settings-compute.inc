@@ -34,7 +34,7 @@ struct compute_catalog_entry {
     unsigned long long size_bytes;
 };
 struct compute_snapshot {
-    int loaded, daemon_running, port, gpu_enabled, host_cpus;
+    int loaded, daemon_running, port, host_cpus;
     unsigned long long host_mem_bytes, storage_free, storage_total;
     char storage_volume[40], storage_base[160], storage_error[160], inventory_error[160];
     int storage_mounted, storage_nosuid, gpu_devices, paired_peers, ssh_port;
@@ -77,14 +77,13 @@ static void compute_parse_status_tsv(const char *tsv)
         { "gpu_error", MK_STR, compute_snap.gpu_error, sizeof compute_snap.gpu_error },
         { "ssh_prefix", MK_STR, compute_snap.ssh_prefix, sizeof compute_snap.ssh_prefix },
         { "daemon_running", MK_BOOL, &compute_snap.daemon_running, 0 }, { "port", MK_POS, &compute_snap.port, 0 },
-        { "gpu_enabled", MK_BOOL, &compute_snap.gpu_enabled, 0 }, { "host_cpus", MK_POS, &compute_snap.host_cpus, 0 },
+        { "host_cpus", MK_POS, &compute_snap.host_cpus, 0 },
         { "host_mem_bytes", MK_ULL, &compute_snap.host_mem_bytes, 0 }, { "storage_free", MK_ULL, &compute_snap.storage_free, 0 },
         { "storage_total", MK_ULL, &compute_snap.storage_total, 0 }, { "storage_mounted", MK_BOOL, &compute_snap.storage_mounted, 0 },
         { "storage_nosuid", MK_BOOL, &compute_snap.storage_nosuid, 0 }, { "gpu_devices", MK_INT, &compute_snap.gpu_devices, 0 },
         { "paired_peers", MK_INT, &compute_snap.paired_peers, 0 }, { "ssh_port", MK_POS, &compute_snap.ssh_port, 0 },
     };
     memset(&compute_snap, 0, sizeof compute_snap);
-    compute_snap.gpu_enabled = 1;
     compute_snap.paired_peers = -1;
     compute_snap.ssh_port = 22;
     if (!tsv || !tsv[0]) return;
@@ -445,7 +444,7 @@ static int compute_fetch_image_screen(char *out_name, size_t out_size)
                 }
             }
             if (!prompt(catalog ? _("Save image as (Enter for default): ") : _("Image name (letters, digits, . _ -): "), name, sizeof name) || !name[0]) {
-                if (!catalog || !close_due()) set_notice(cancel);
+                if (!catalog || !closing) set_notice(cancel);
                 ok = 0;
             } else if (!base_valid_app_name(name, 0)) { set_notice(_("Invalid image name: letters, digits, . _ - only.")); ok = 0; }
             else if (!catalog) {
@@ -455,7 +454,7 @@ static int compute_fetch_image_screen(char *out_name, size_t out_size)
                     set_notice(url ? _("URL must start with https://.") : _("Source path must be an absolute path.")); ok = 0;
                 } else {
                     prompt(url ? _("Expected SHA-256 (required): ") : _("Expected SHA-256 for image archive (required): "), sha, sizeof sha);
-                    if (close_due()) return 0;
+                    if (closing) return 0;
                     if (!sha[0]) { set_notice(_("A trusted SHA-256 is required for a custom image.")); ok = 0; }
                 }
             }
@@ -478,7 +477,7 @@ static int compute_fetch_image_screen(char *out_name, size_t out_size)
                 noticef((catalog || url) ? _("Image download failed for '%.40s'.") : _("Image import failed for '%.40s'."), name);
             }
         }
-        if (close_due()) return 0;
+        if (closing) return 0;
         base_copy_z(ctx.msg, sizeof ctx.msg, notice);
     }
 }
@@ -596,7 +595,7 @@ static int compute_resource_step(struct ui_field *field, enum ui_field_event eve
     } else if (event == UI_FIELD_ENTER) {
         char buf[24], *end;
         snprintf(buf, sizeof buf, "%d", *field->ival);
-        if (!prompt(field->spec->prompt, buf, sizeof buf) || !buf[0]) return close_due() ? UI_FORM_QUIT : 1;
+        if (!prompt(field->spec->prompt, buf, sizeof buf) || !buf[0]) return closing ? UI_FORM_QUIT : 1;
         long value = strtol(buf, &end, 10);
         if (end == buf || *end || value < field->min || value > field->max) {
             if (field->spec->hint) set_notice(field->spec->hint);
@@ -711,7 +710,7 @@ static int compute_form_picker(int id, int key, int mods, int dir, void *arg)
                     if (text[0] == '/' && (!s->colon || strchr(text, ':'))) base_copy_z(s->item[s->n++], sizeof s->item[0], text);
                     else set_notice(_(s->bad));
                 }
-                return close_due() ? UI_FORM_QUIT : 1;
+                return closing ? UI_FORM_QUIT : 1;
             }
         }
         return 0;
@@ -812,7 +811,7 @@ static int compute_env_picker(int id, int key, int mods, int dir, void *arg)
     if (key == 'd' || key == 'D' || (image && act && (next < 0 || next == c->img_idx))) {
         char fetched[68] = "";
         if (compute_fetch_image_screen(fetched, sizeof fetched) && !c->orig && fetched[0]) compute_env_set_image(c, -1, fetched);
-        return close_due() ? UI_FORM_QUIT : 1;
+        return closing ? UI_FORM_QUIT : 1;
     }
     if (!image) return compute_form_picker(id, key, mods, dir, arg);
     if (next >= 0 && next != c->img_idx) compute_env_set_image(c, next, NULL);
@@ -872,7 +871,7 @@ static int compute_env_submit(void *arg)
     argv[n] = NULL;
     if (o && n == 4) { noticef(_("Nothing changed in container '%.40s'."), c->ename); return 1; }
     return compute_run_notice(argv, o ? _("Saved settings for container '%.40s'.") : _("Created compute container '%.40s'."),
-                              _("Save failed: %.140s"), c->ename, _("Stop, then save")) == 0 || close_due();
+                              _("Save failed: %.140s"), c->ename, _("Stop, then save")) == 0 || closing;
 }
 
 static int compute_form_fields(struct ui_field *out, int max, void *draft)
@@ -997,16 +996,13 @@ static int compute_env_form(const struct compute_env_row *existing)
         .volume_kind = running ? VOLUME_BIND_RUNNING : VOLUME_BIND,
         .vol_base = CEF_VOL_BASE, .nvols = ctx.rows.nvols, .submit = CEF_SUBMIT,
         .save = editing ? _("Save Container Settings") : _("Save & Create Container") };
-    struct ui_form f = {
+    return settings_form_run((struct ui_form){
         .bar_title = bar, .info = { info0, info1, _("Tip: Left/Right toggles options, Enter edits or runs action, d downloads another image.") },
         .footer = _("Up/Down: move   Left/Right: change   Enter: edit/save   r: volume read-only   d: download image   Esc: cancel"),
-        .initial_sel = editing ? 2 : 0, .show_back = 1, .tab_nav = 1, .notice = notice, .notice_size = sizeof notice,
+        .initial_sel = editing ? 2 : 0, .tab_nav = 1,
         .rebuild = compute_form_fields, .on_action = compute_env_picker,
-        .on_submit = compute_env_submit, .on_help = pick_wrap_help, .arg = &ctx,
-    };
-    int result = ui_form_run(&f);
-    if (result == UI_FORM_QUIT) closing = 1;
-    return result == 1;
+        .on_submit = compute_env_submit, .arg = &ctx,
+    }) == 1;
 }
 
 /* --- Micro-VM Creation form (ui_form_run: field.id, validate, on_action, tab_nav) --- */
@@ -1266,7 +1262,7 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
             vctx.rows = (struct compute_form_rows){ .fixed = fixed, .count = sizeof fixed / sizeof *fixed,
                 .specs = &vctx.shares, .nspecs = 1, .vols = vctx.vols, .vol_base = CVF_VOL_BASE, .nvols = vctx.rows.nvols,
                 .submit = CVF_SUBMIT, .save = _("Create Compute Micro-VM") };
-            struct ui_form f = {
+            settings_form_run((struct ui_form){
                 .bar_title = _("New Compute Micro-VM"),
                 .info = {
                     _("KVM micro-VM with CoW qcow2 overlay over a read-only base disk (virtio-blk + virtiofs)."),
@@ -1274,11 +1270,10 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
                     _("Tip: Left/Right changes values, Enter edits or toggles, Delete removes a share."),
                 },
                 .footer = _("Up/Down: move   Left/Right: change   Enter: edit/create   Esc: cancel"),
-                .show_back = 1, .tab_nav = 1, .notice = notice, .notice_size = sizeof notice,
+                .tab_nav = 1,
                 .rebuild = compute_form_fields, .on_action = compute_form_picker,
-                .on_submit = compute_vm_submit, .on_help = pick_wrap_help, .arg = &vctx,
-            };
-            if (ui_form_run(&f) == UI_FORM_QUIT) closing = 1;
+                .on_submit = compute_vm_submit, .arg = &vctx,
+            });
             break;
         }
         case CMR_STORAGE: compute_mount_storage_action(); load_compute_status(); break;
@@ -1377,7 +1372,7 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
             }
         }
     } else return UI_APP_CONT;
-    if (close_due()) return UI_APP_QUIT;
+    if (closing) return UI_APP_QUIT;
     app->list_count = compute_mgr_rebuild(c);
     app->list_sel = base_clamp(app->list_sel, 0, c->nrows > 0 ? c->nrows - 1 : 0);
     return UI_APP_REDRAW;

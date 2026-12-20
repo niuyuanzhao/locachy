@@ -307,7 +307,7 @@ static int vm_iso_action(int id, int key, int mods, int dir, void *arg)
         if (!path[0] || vm_path_safe(path)) base_copy_z(dst, sizeof c->cfg.vm_iso, path);
         else set_notice(_("Path must be absolute without '..' or quotes."));
     }
-    return close_due() ? UI_FORM_QUIT : 1;
+    return closing ? UI_FORM_QUIT : 1;
 }
 
 static int vm_form_rebuild(struct ui_field *out, int max, void *arg)
@@ -539,19 +539,15 @@ static int vm_app_form(const struct vm_app_cfg *existing)
     };
     ctx.fields = fields;
     notice[0] = '\0';
-    struct ui_form f = {
+    return settings_form_run((struct ui_form){
         .bar_title = bar,
         .info = { info0, info1, _("Tip: Left/Right toggles options, Enter edits or saves, Esc cancels.") },
         .footer = _("Up/Down: move   Left/Right: change   Enter: edit/save   Esc: cancel"),
-        .label_width = 23, .initial_sel = ctx.editing ? 1 : 0, .show_back = 1, .tab_nav = 1,
-        .notice = notice, .notice_size = sizeof notice,
+        .label_width = 23, .initial_sel = ctx.editing ? 1 : 0, .tab_nav = 1,
         .rebuild = vm_form_rebuild, .on_action = vm_iso_action,
         .on_submit = vm_form_submit,
-        .on_help = pick_wrap_help, .arg = &ctx,
-    };
-    int result = ui_form_run(&f);
-    if (result == UI_FORM_QUIT) closing = 1;
-    return result == 1;
+        .arg = &ctx,
+    }) == 1;
 }
 
 #ifndef LOCACHY_SEAT
@@ -582,7 +578,7 @@ static void vm_app_action_row(int idx, int stop)
     if (idx < 0 || idx >= nvm_apps) return;
     char name[64], why[160] = "";
     base_copy_z(name, sizeof name, vm_apps[idx].name);
-    repeat_reset();
+    ui_repeat_clear(&settings_repeat);
     if (settings_app_action(stop ? "stop" : "open", name, why, sizeof why) == 0)
         noticef(stop ? _("Requested graceful shutdown for VM '%.40s'.") : _("Opening VM app '%.40s' on desktop."), name);
     else noticef(stop ? _("Cannot stop VM '%.40s': %.100s") : _("Cannot open VM app '%.40s': %.100s"),
@@ -604,7 +600,7 @@ static void vm_app_remove_row(int idx)
     noticef(_("Removing VM app '%.40s'..."), name);
 }
 
-static void vm_new_app_row(void) { repeat_reset(); vm_app_form(NULL); entries_dirty = full_redraw = 1; }
+static void vm_new_app_row(void) { ui_repeat_clear(&settings_repeat); vm_app_form(NULL); entries_dirty = full_redraw = 1; }
 
 static void vm_load_winmaint_conf(struct vm_app_cfg *wcfg)
 {
@@ -621,7 +617,7 @@ static void vm_load_winmaint_conf(struct vm_app_cfg *wcfg)
 static void winmaint_vm_row(void)
 {
     char why[160] = "";
-    repeat_reset();
+    ui_repeat_clear(&settings_repeat);
     if (job_waiting(&winmaint_job)) return;
     if (access(LOCACHY_WINMAINT, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winmaint"); return; }
     winmaint_load_targets();

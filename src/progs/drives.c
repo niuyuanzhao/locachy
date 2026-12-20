@@ -57,6 +57,7 @@
 #include "config.h"
 #include "exec.h"
 #include "file-io.h"
+#include "stale.h"
 
 /* Tests point these at fixtures. */
 #ifndef SYS_ROOT
@@ -752,9 +753,8 @@ static int users(dev_t dev, char *out, size_t size)
         snprintf(path, sizeof path, "%s/%s/maps", PROC_ROOT, e->d_name);
         FILE *maps = hit ? NULL : fopen(path, "re");
         while (maps && !hit && fgets(line, sizeof line, maps)) {
-            unsigned int maj, min;
-            unsigned long inode;
-            hit = sscanf(line, "%*s %*s %*s %x:%x %lu", &maj, &min, &inode) == 3 && inode && makedev(maj, min) == dev;
+            struct base_map m;
+            hit = base_maps_parse(line, &m) == 0 && m.inode && makedev(m.major, m.minor) == dev;
         }
         if (maps) fclose(maps);
         if (!hit) continue;

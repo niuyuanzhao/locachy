@@ -1,6 +1,7 @@
 /* System status: NetworkManager's active connection, battery, volume and
  * clock, as one line (base_status); as fields for a bar with two rows, with
- * also the microphone, memory and CPU (base_status_fields). */
+ * also the microphone, memory and CPU (base_status_fields). Both carry an
+ * update taking effect while it is not idle (update-state.h). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -30,8 +31,10 @@
 #endif
 #include "exec.h"
 #include "file-io.h"
+#include "internal.h"
 #include "periph.h"
 #include "power-supply.h"
+#include "update-state.h"
 
 static char cached_network[128] = N_("Network: --");
 static char cached_bt[64];
@@ -109,27 +112,22 @@ static void update_battery(void)
     }
 }
 
-static void audio_reset_fields(int which)
+/* A NULL level clears the channel; otherwise format its percentage and mute state. */
+static void audio_format_fields(int which, const int *level, int muted)
 {
     if (!which) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(cached_audio, sizeof cached_audio, "%s", _("Vol: --"));
-        snprintf(fields.volume, sizeof fields.volume, "%s", _("Vol --"));
+        if (level) {
+            snprintf(cached_audio, sizeof cached_audio, muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), *level);
+            snprintf(fields.volume, sizeof fields.volume, muted ? _("Vol muted") : _("Vol %d%%"), *level);
+        } else {
+            snprintf(cached_audio, sizeof cached_audio, "%s", _("Vol: --"));
+            snprintf(fields.volume, sizeof fields.volume, "%s", _("Vol --"));
+        }
     } else {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.mic, sizeof fields.mic, "%s", _("Mic --"));
-    }
-}
-
-static void audio_format_fields(int which, int pct, int muted)
-{
-    if (!which) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(cached_audio, sizeof cached_audio, muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), pct);
-        snprintf(fields.volume, sizeof fields.volume, muted ? _("Vol muted") : _("Vol %d%%"), pct);
-    } else {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.mic, sizeof fields.mic, muted ? _("Mic muted") : _("Mic %d%%"), pct);
+        if (level) snprintf(fields.mic, sizeof fields.mic, muted ? _("Mic muted") : _("Mic %d%%"), *level);
+        else snprintf(fields.mic, sizeof fields.mic, "%s", _("Mic --"));
     }
 }
 
@@ -165,8 +163,8 @@ static void pw_apply_status_fields(void)
 {
     for (int mic = 0; mic <= !!want_fields; mic++) {
         const struct audio_node *n = pw_default_node(mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
-        if (n) audio_format_fields(mic, audio_node_volume_pct(&pw_audio, n), audio_node_is_muted(&pw_audio, n));
-        else audio_reset_fields(mic);
+        audio_format_fields(mic, n ? &(int){ audio_node_volume_pct(&pw_audio, n) } : NULL,
+                            n && audio_node_is_muted(&pw_audio, n));
     }
 }
 
@@ -650,7 +648,7 @@ static void poll_status(void)
             pw_apply_status_fields();
             pw_maybe_drop(oneshot);
         } else {
-            audio_reset_fields(0);
+            audio_format_fields(0, NULL, 0);
             fields.mic[0] = '\0';
         }
     }
@@ -813,44 +811,6 @@ static void pw_feedback(const char *sink)
         (void)audio_event_sound("audio-volume-change", sink);
 }
 
-int base_audio_key(int action_key, char *toast, size_t size)
-{
-    if (action_key != K_VOL_UP && action_key != K_VOL_DOWN &&
-        action_key != K_VOL_MUTE && action_key != K_MIC_MUTE)
-        return -1;
-    int oneshot = 0;
-    if (pw_ensure_conn(&oneshot) < 0) return -1;
-    int is_mic = action_key == K_MIC_MUTE;
-    const struct audio_node *n = pw_default_node(is_mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
-    if (!n) {
-        audio_reset_fields(is_mic);
-        pw_maybe_drop(oneshot);
-        return -1;
-    }
-    int rc, feedback;
-    if (action_key == K_VOL_UP || action_key == K_VOL_DOWN) {
-        int up = action_key == K_VOL_UP;
-        if (up && audio_node_is_muted(&pw_audio, n)) (void)audio_set_prop(&pw_audio, n->id, 1, 0);
-        int next = base_clamp(audio_node_volume_pct(&pw_audio, n) + (up ? 5 : -5), 0, 100);
-        rc = audio_set_prop(&pw_audio, n->id, 0, next);
-        feedback = 1;
-    } else {
-        int unmute = audio_node_is_muted(&pw_audio, n);
-        rc = audio_set_prop(&pw_audio, n->id, 1, !unmute);
-        feedback = unmute && !is_mic; /* the mute key sounds only when it unmutes the output */
-    }
-    if (rc == 0 && feedback) pw_feedback(n->name);
-    pw_apply_status_fields();
-    if (is_mic && !want_fields)
-        audio_format_fields(1, audio_node_volume_pct(&pw_audio, n), audio_node_is_muted(&pw_audio, n));
-    audio_dirty = 1;
-    last_audio_poll = uptime();
-    pw_maybe_drop(oneshot);
-    if (toast && size)
-        snprintf(toast, size, " [%s] ", is_mic && fields.mic[0] ? fields.mic : cached_audio);
-    return rc < 0 ? -1 : 0;
-}
-
 int base_audio_sinks(struct base_audio_sink *out, int max)
 {
     if (!out || max <= 0) return 0;
@@ -944,7 +904,7 @@ int base_audio_poll_step(void)
     if (ch) {
         if (pw_audio.connected) pw_apply_status_fields();
         else {
-            audio_reset_fields(0);
+            audio_format_fields(0, NULL, 0);
             fields.mic[0] = '\0';
         }
     }
@@ -965,39 +925,6 @@ int base_audio_set(int pct, int unmute)
     (void)pct;
     (void)unmute;
     return -1;
-}
-
-int base_audio_key(int action_key, char *toast, size_t size)
-{
-    if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
-    int which = action_key == K_MIC_MUTE;
-    char *node = (char *)wp_nodes[which];
-    char *argv[] = { "wpctl", "set-mute", node, "toggle", NULL, NULL, NULL };
-    switch (action_key) {
-    case K_VOL_UP:
-        (void)wpctl_run((char *const[]){ "wpctl", "set-mute", node, "0", NULL }, NULL, 0);
-        argv[1] = "set-volume"; argv[2] = "-l"; argv[3] = "1.0"; argv[4] = node; argv[5] = "5%+";
-        break;
-    case K_VOL_DOWN:
-        argv[1] = "set-volume"; argv[3] = "5%-";
-        break;
-    case K_VOL_MUTE:
-    case K_MIC_MUTE:
-        break;
-    default:
-        return -1;
-    }
-    int rc = wpctl_run(argv, NULL, 0);
-    char line[64];
-    double v;
-    if (wpctl_run((char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0 &&
-        sscanf(line, "Volume: %lf", &v) == 1)
-        audio_format_fields(which, (int)(v * 100.0 + 0.5), strstr(line, "[MUTED]") != NULL);
-    else
-        audio_reset_fields(which);
-    if (toast && size)
-        snprintf(toast, size, " [%s] ", action_key == K_MIC_MUTE && fields.mic[0] ? fields.mic : cached_audio);
-    return rc < 0 ? -1 : 0;
 }
 
 int base_audio_sinks(struct base_audio_sink *out, int max)
@@ -1033,6 +960,72 @@ void base_audio_set_persistent(int on)
 }
 #endif
 
+int base_audio_key(int action_key, char *toast, size_t size)
+{
+    int is_mic = action_key == K_MIC_MUTE;
+#ifdef CONFIG_PIPEWIRE
+    if (action_key != K_VOL_UP && action_key != K_VOL_DOWN &&
+        action_key != K_VOL_MUTE && action_key != K_MIC_MUTE)
+        return -1;
+    int oneshot = 0;
+    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    const struct audio_node *n = pw_default_node(is_mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
+    if (!n) {
+        audio_format_fields(is_mic, NULL, 0);
+        pw_maybe_drop(oneshot);
+        return -1;
+    }
+    int rc, feedback;
+    if (action_key == K_VOL_UP || action_key == K_VOL_DOWN) {
+        int up = action_key == K_VOL_UP;
+        if (up && audio_node_is_muted(&pw_audio, n)) (void)audio_set_prop(&pw_audio, n->id, 1, 0);
+        int next = base_clamp(audio_node_volume_pct(&pw_audio, n) + (up ? 5 : -5), 0, 100);
+        rc = audio_set_prop(&pw_audio, n->id, 0, next);
+        feedback = 1;
+    } else {
+        int unmute = audio_node_is_muted(&pw_audio, n);
+        rc = audio_set_prop(&pw_audio, n->id, 1, !unmute);
+        feedback = unmute && !is_mic; /* the mute key sounds only when it unmutes the output */
+    }
+    if (rc == 0 && feedback) pw_feedback(n->name);
+    pw_apply_status_fields();
+    if (is_mic && !want_fields)
+        audio_format_fields(1, &(int){ audio_node_volume_pct(&pw_audio, n) }, audio_node_is_muted(&pw_audio, n));
+    audio_dirty = 1;
+    last_audio_poll = uptime();
+    pw_maybe_drop(oneshot);
+#else
+    if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
+    char *node = (char *)wp_nodes[is_mic];
+    char *argv[] = { "wpctl", "set-mute", node, "toggle", NULL, NULL, NULL };
+    switch (action_key) {
+    case K_VOL_UP:
+        (void)wpctl_run((char *const[]){ "wpctl", "set-mute", node, "0", NULL }, NULL, 0);
+        argv[1] = "set-volume"; argv[2] = "-l"; argv[3] = "1.0"; argv[4] = node; argv[5] = "5%+";
+        break;
+    case K_VOL_DOWN:
+        argv[1] = "set-volume"; argv[3] = "5%-";
+        break;
+    case K_VOL_MUTE:
+    case K_MIC_MUTE:
+        break;
+    default:
+        return -1;
+    }
+    int rc = wpctl_run(argv, NULL, 0);
+    char line[64];
+    double v;
+    if (wpctl_run((char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0 &&
+        sscanf(line, "Volume: %lf", &v) == 1)
+        audio_format_fields(is_mic, &(int){ (int)(v * 100.0 + 0.5) }, strstr(line, "[MUTED]") != NULL);
+    else
+        audio_format_fields(is_mic, NULL, 0);
+#endif
+    if (toast && size)
+        snprintf(toast, size, " [%s] ", is_mic && fields.mic[0] ? fields.mic : cached_audio);
+    return rc < 0 ? -1 : 0;
+}
+
 /* The local time, in the time zone of /etc/localtime as it is now: tzset
  * reads it again when /etc/localtime changes (settings or automatic time zone),
  * checked at most every 2 s rather than on every frame. */
@@ -1061,20 +1054,34 @@ static struct tm *local_now(struct tm *buf)
     return localtime_r(&t, buf);
 }
 
+#ifndef STATUS_UPDATE_STATE /* a test names a fixture */
+#define STATUS_UPDATE_STATE UPDATE_STATE_FILE
+#endif
+
+/* The update's top bar block, read from its state file at each look. */
+static void update_badge(char *top, size_t tsize, char *detail, size_t dsize)
+{
+    struct update_state us;
+    (void)base_update_state(STATUS_UPDATE_STATE, &us);
+    base_update_badge(&us, top, tsize, detail, dsize);
+}
+
 void base_status(const char *ime_tag, char *out, size_t size)
 {
     poll_status();
     struct tm tm_buf, *tm = local_now(&tm_buf);
-    char clk[32] = "--:--", bt_part[80] = "";
+    char clk[32] = "--:--", bt_part[80] = "", top[24], detail[48], update_part[80] = "";
     if (tm) strftime(clk, sizeof clk, "%Y-%m-%d %H:%M", tm);
     if (cached_bt[0]) snprintf(bt_part, sizeof bt_part, "  |  %s", cached_bt);
+    update_badge(top, sizeof top, detail, sizeof detail);
+    if (top[0]) snprintf(update_part, sizeof update_part, "%s: %s  |  ", top, detail);
     if (ime_tag && ime_tag[0]) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(out, size, "%s: [%s]  |  %s%s  |  %s  |  %s  |  %s",
-                 _("IME"), ime_tag, cached_audio, bt_part, cached_network, cached_bat, clk);
+        snprintf(out, size, "%s%s: [%s]  |  %s%s  |  %s  |  %s  |  %s",
+                 update_part, _("IME"), ime_tag, cached_audio, bt_part, cached_network, cached_bat, clk);
     } else {
-        snprintf(out, size, "%s%s  |  %s  |  %s  |  %s",
-                 cached_audio, bt_part, cached_network, cached_bat, clk);
+        snprintf(out, size, "%s%s%s  |  %s  |  %s  |  %s",
+                 update_part, cached_audio, bt_part, cached_network, cached_bat, clk);
     }
 }
 
@@ -1097,8 +1104,9 @@ int base_status_fields(struct status_fields *out)
     base_periph_status(NULL, NULL, &ps);
     base_copy_z(out->periph, sizeof out->periph, ps.active == 1 ? ps.label : "");
     base_copy_z(out->periph_detail, sizeof out->periph_detail, ps.active == 1 ? ps.detail : "");
-    /* Event-driven fields include peripheral sharing; the clock, memory, CPU
-     * and temperature are left to the reader's own clock. */
+    update_badge(out->update, sizeof out->update, out->update_detail, sizeof out->update_detail);
+    /* Event-driven fields include peripheral sharing and the update; the
+     * clock, memory, CPU and temperature are left to the reader's own clock. */
     uint64_t sig = base_fnv1a(14695981039346656037ULL, out, offsetof(struct status_fields, memory));
     if (sig == shown) return 0;
     shown = sig;
@@ -1113,44 +1121,44 @@ static int status_ngfds, status_gctx_held;
 #ifdef CONFIG_PIPEWIRE
 static int status_audio_idx = -1;
 #endif
-static int status_periph_fd = -1, status_periph_idx = -1;
+static int status_run_fd = -1, status_run_idx = -1;
 
 /* The status's event sources in a caller's poll, as bar.c's loop and the
  * direct screens' (screen_bar_poll_prepare) wait: GLib's main context
- * (D-Bus tray/notifications, NetworkManager, BlueZ, power uevents), PipeWire
- * and the runtime peripheral sharing status. */
+ * (D-Bus tray/notifications, NetworkManager, BlueZ, power uevents), PipeWire,
+ * and the runtime peripheral sharing status and update state. */
 int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
 {
     int n = 0;
     *timeout_ms = -1;
-    if (status_periph_fd == -1 && max > 0) {
+    if (status_run_fd == -1 && max > 0) {
         char dir[sizeof LOCACHY_PERIPH_STATE];
         struct stat st;
         const struct base_watch_spec watch = { dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_ONLYDIR };
         /* Process 1 creates this directory before starting the session. */
-        status_periph_fd = -2;
+        status_run_fd = -2;
         if (base_path_parent(LOCACHY_PERIPH_STATE, dir, sizeof dir) == 0 && stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
             int fd = base_inotify_open(&watch, 1, NULL);
-            if (fd >= 0) status_periph_fd = fd;
-            else fprintf(stderr, "locachy status: cannot watch %s (%s); sharing is checked on regular bar refreshes\n",
-                         dir, strerror(errno));
+            if (fd >= 0) status_run_fd = fd;
+            else fprintf(stderr, "locachy status: cannot watch %s (%s); sharing and the update state are checked "
+                         "on regular bar refreshes\n", dir, strerror(errno));
         }
     }
-    int periph_ready = status_periph_fd >= 0 && max > 0;
+    int run_ready = status_run_fd >= 0 && max > 0;
 #if defined(CONFIG_NETWORKMANAGER) || defined(CONFIG_GIO)
     if (!status_gctx_held) status_gctx_held = g_main_context_acquire(NULL);
     g_main_context_prepare(NULL, &status_gmax);
     status_ngfds = g_main_context_query(NULL, status_gmax, timeout_ms, status_gfds, (int)G_N_ELEMENTS(status_gfds));
-    status_ngfds = base_clamp(status_ngfds, 0, base_clamp(max - periph_ready, 0, (int)G_N_ELEMENTS(status_gfds)));
+    status_ngfds = base_clamp(status_ngfds, 0, base_clamp(max - run_ready, 0, (int)G_N_ELEMENTS(status_gfds)));
     for (; n < status_ngfds; n++) fds[n] = (struct pollfd){ .fd = status_gfds[n].fd, .events = (short)status_gfds[n].events };
 #endif
 #ifdef CONFIG_PIPEWIRE
     int afd = base_audio_fd();
-    status_audio_idx = afd >= 0 && n < max - periph_ready ? n : -1;
+    status_audio_idx = afd >= 0 && n < max - run_ready ? n : -1;
     if (status_audio_idx >= 0) fds[n++] = (struct pollfd){ .fd = afd, .events = POLLIN };
 #endif
-    status_periph_idx = periph_ready ? n : -1;
-    if (periph_ready) fds[n++] = (struct pollfd){ .fd = status_periph_fd, .events = POLLIN };
+    status_run_idx = run_ready ? n : -1;
+    if (run_ready) fds[n++] = (struct pollfd){ .fd = status_run_fd, .events = POLLIN };
     return n;
 }
 
@@ -1173,14 +1181,15 @@ int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int c
         (fds[status_audio_idx].revents & (POLLIN | POLLERR | POLLHUP)) && base_audio_poll_step())
         changed = 1;
 #endif
-    if (polled > 0 && status_periph_idx >= 0 && status_periph_idx < n) {
-        short events = fds[status_periph_idx].revents;
+    if (polled > 0 && status_run_idx >= 0 && status_run_idx < n) {
+        short events = fds[status_run_idx].revents;
         if (events & (POLLERR | POLLHUP | POLLNVAL)) {
-            close(status_periph_fd);
-            status_periph_fd = -1;
+            close(status_run_fd);
+            status_run_fd = -1;
             changed = 1;
         } else if (events & POLLIN) {
-            changed |= base_inotify_name_changed(status_periph_fd, strrchr(LOCACHY_PERIPH_STATE, '/') + 1);
+            const char *names[] = { strrchr(LOCACHY_PERIPH_STATE, '/') + 1, strrchr(UPDATE_STATE_FILE, '/') + 1 };
+            changed |= base_inotify_names_changed(status_run_fd, names, sizeof names / sizeof *names);
         }
     }
     (void)check_status;

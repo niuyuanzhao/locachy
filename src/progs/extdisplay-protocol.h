@@ -33,6 +33,9 @@
  * not a tuning value. Control messages are never paced. */
 #define EXTDISPLAY_FRAME_WINDOW 2u
 #define EXTDISPLAY_FRAME_SHOWN_JSON "{\"type\":\"frameShown\"}"
+#define EXTDISPLAY_CANCEL_JSON "{\"type\":\"cancel\",\"scope\":\"all\"}"
+/* Negotiated in hello/welcome: only the receiver sends capsLockToggle. */
+#define EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON "{\"type\":\"capsLockToggle\"}"
 
 /* Input enums on the wire (numbers): base.h's values, fixed here. */
 enum { EXTDISPLAY_PHASE_NONE, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_PHASE_END, EXTDISPLAY_PHASE_CANCEL };
@@ -81,18 +84,6 @@ struct extdisplay_touch_frame {
 /* Append one contact change in order: 0, or -1 when the frame is full (send it first). */
 int extdisplay_touch_frame_add(struct extdisplay_touch_frame *f, int32_t id, enum extdisplay_touch_state state,
                                double x, double y, double xmm, double ymm);
-
-/* Tablet tool types on the wire. */
-enum extdisplay_tablet_tool {
-    EXTDISPLAY_TOOL_OTHER,
-    EXTDISPLAY_TOOL_PEN,
-    EXTDISPLAY_TOOL_ERASER,
-    EXTDISPLAY_TOOL_BRUSH,
-    EXTDISPLAY_TOOL_PENCIL,
-    EXTDISPLAY_TOOL_AIRBRUSH,
-    EXTDISPLAY_TOOL_LENS,
-    EXTDISPLAY_TOOL_MOUSE,
-};
 
 enum extdisplay_codec { EXTDISPLAY_CODEC_NONE, EXTDISPLAY_CODEC_H264, EXTDISPLAY_CODEC_HEVC };
 enum extdisplay_message { EXTDISPLAY_MSG_UNKNOWN, EXTDISPLAY_MSG_WELCOME, EXTDISPLAY_MSG_CONFIG,
@@ -167,18 +158,12 @@ int extdisplay_key_json(char *out, size_t size, uint32_t device, uint32_t code,
                  uint32_t keysym, uint32_t mods, uint32_t locks, int state);
 int extdisplay_button_json(char *out, size_t size, uint32_t button, int pressed,
                     double x, double y);
-int extdisplay_pointer_json(char *out, size_t size, double x, double y);
 /* Classified input serializers also return the private IPC opcode (optional,
  * valid only on success); it is never sent on the wire. */
 int extdisplay_pointer_input_json(char *out, size_t size, enum extdisplay_ipc_op *op,
                                   double x, double y, int delta, double dx, double dy);
 int extdisplay_scroll_json(char *out, size_t size, enum extdisplay_ipc_op *op,
                            double dx, double dy, int phase, int source);
-int extdisplay_cancel_json(char *out, size_t size);
-/* With capsLock negotiated, the Mac sends absolute capsLockState (after welcome,
- * before streamConfig, then on each change) and the receiver sends only
- * capsLockToggle. Neither is ever dropped under backpressure. */
-int extdisplay_caps_lock_toggle_json(char *out, size_t size);
 /* With screenState negotiated, the sender reports its own screen after
  * streamConfig with absolute {"type":"screenState","on":BOOL}: off while its
  * displays sleep or its session is locked, on again when they are back. The
@@ -188,22 +173,9 @@ int extdisplay_caps_lock_toggle_json(char *out, size_t size);
 /* Additive tablet and multi-touch wire formatters (used only when the peer's
  * welcome.input includes "tablet" or "touch"). Coordinates are normalized in
  * [0, 1]. Returns message length or -1 on invalid input or insufficient buffer. */
-const char *extdisplay_tablet_tool_name(enum extdisplay_tablet_tool tool);
-int extdisplay_tablet_proximity_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                                     int in, enum extdisplay_tablet_tool tool,
-                                     uint64_t id, uint32_t caps, double x, double y);
-int extdisplay_tablet_axis_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                                double x, double y, double pressure,
-                                double tilt_x, double tilt_y, double distance, double rotation,
-                                uint32_t buttons);
-int extdisplay_tablet_tip_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                               int down, double x, double y, double pressure,
-                               uint32_t buttons);
-int extdisplay_tablet_button_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                                  uint32_t button, int state, double x, double y,
-                                  uint32_t buttons);
-int extdisplay_touch_frame_json(char *out, size_t size, const struct extdisplay_touch_point *points,
-                                size_t count);
+struct pointer_raw_event;
+int extdisplay_tablet_json(char *out, size_t size, enum extdisplay_ipc_op *op,
+                           const struct pointer_raw_event *event, double x, double y);
 int extdisplay_touch_input_json(char *out, size_t size, enum extdisplay_ipc_op *op,
                                 const struct extdisplay_touch_point *points, size_t count);
 #endif

@@ -52,6 +52,7 @@
 #include "osk.h"
 #include "panel.h"
 #include "psf.h"
+#include "reexec.h"
 #include "monitor-layout.h"
 #include "include/monitor-mode.h"
 #include "include/monitor-profile.h"
@@ -466,14 +467,12 @@ static int set_crtc_fb(int fd, const struct output *o, uint32_t fb_id)
     return ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &set);
 }
 
-static int set_crtc(int fd, const struct output *o) { return set_crtc_fb(fd, o, o->front.fb_id); }
-
 /* Release any active, in-flight, or cached dma-buf framebuffers on output o.
  * restore_crtc != 0 restores the dumb framebuffer before RMFB. */
 static void clear_dmabuf_fbs(int fd, struct output *o, int restore_crtc)
 {
     int had_scanout = o->dmabuf_fb_id != 0 || o->pending.kind == FLIP_PRIME;
-    if (restore_crtc && had_scanout && o->fb_id && fd >= 0) (void)set_crtc(fd, o);
+    if (restore_crtc && had_scanout && o->fb_id && fd >= 0) (void)set_crtc_fb(fd, o, o->front.fb_id);
     uint32_t ids[SCREEN_DMABUF_SLOTS + 2] = {
         o->pending.kind == FLIP_PRIME ? o->pending.fb_id : 0, o->dmabuf_fb_id
     };
@@ -520,6 +519,17 @@ static void dumb_destroy(int fd, struct dumb_buffer *b)
     *b = (struct dumb_buffer){ 0 };
 }
 
+/* Map b (its handle and size set) for writing. */
+static const char *dumb_map(int fd, struct dumb_buffer *b)
+{
+    struct drm_mode_map_dumb m = { .handle = b->handle };
+    if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m) < 0) return "DRM_IOCTL_MODE_MAP_DUMB failed";
+    void *p = mmap(NULL, (size_t)b->map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)m.offset);
+    if (p == MAP_FAILED) return "cannot map the dumb buffer";
+    b->map = p;
+    return NULL;
+}
+
 /* Each successful step owns its resources immediately, including on failure. */
 static const char *dumb_create(int fd, uint32_t w, uint32_t h, struct dumb_buffer *b, int scanout)
 {
@@ -541,12 +551,7 @@ static const char *dumb_create(int fd, uint32_t w, uint32_t h, struct dumb_buffe
         if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &f) < 0) goto fail;
         b->fb_id = f.fb_id;
     }
-    struct drm_mode_map_dumb m = { .handle = dumb.handle };
-    why = "DRM_IOCTL_MODE_MAP_DUMB failed";
-    if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m) < 0) goto fail;
-    void *p = mmap(NULL, (size_t)dumb.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)m.offset);
-    if (p != MAP_FAILED) { b->map = p; return NULL; }
-    why = "cannot map the dumb buffer";
+    if (!(why = dumb_map(fd, b))) return NULL;
 fail: {
         int err = errno;
         dumb_destroy(fd, b);
@@ -966,7 +971,7 @@ static const char *show(int fd)
             struct output_surface *sc = extended ? o->surface : drawing_surface;
             copy_picture(o->map, o->pitch, o->mode.hdisplay, o->mode.vdisplay, sc->pixels, sc->width, sc->height,
                          (struct drm_clip_rect){ 0, 0, sc->width, sc->height }, o->transform);
-            if (set_crtc(fd, o) == 0) {
+            if (set_crtc_fb(fd, o, o->front.fb_id) == 0) {
                 if (!monitor_mode_same(&o->mode, &requested))
                     say("screen: %s: requested %ux%u@%d mHz unavailable; using %ux%u@%d mHz (saved setting kept)",
                         o->name, requested.hdisplay, requested.vdisplay, monitor_mode_millihz(&requested),
@@ -1104,7 +1109,7 @@ static inline int tty_on(void)
 static inline int tty_cell_mode(void)
 {
 #ifdef CONFIG_TTY
-    return tty_backend_cell_mode();
+    return tty_backend_active() == TTY_MODE_CELL;
 #else
     return 0;
 #endif
@@ -1667,7 +1672,7 @@ int screen_open(const char *font_path)
     if (tty_requested || tty_backend_wanted()) {
         if (tty_backend_open(tty_pixel_resize, tty_cell_resize) == 0) {
             say("screen: terminal backend (%s), %ux%u, %dx%d cells",
-                tty_backend_pixel_mode() ? "pixel-fb" : "ansi-cell", drawing_surface->width, drawing_surface->height, drawing_surface->cols, drawing_surface->rows);
+                tty_cell_mode() ? "ansi-cell" : "pixel-fb", drawing_surface->width, drawing_surface->height, drawing_surface->cols, drawing_surface->rows);
             return 1;
         }
         say("%s", tty_requested ? "screen: LOCACHY_BACKEND=tty, but stdin/stdout is not a usable terminal"
@@ -1926,7 +1931,7 @@ int screen_take_back(uint32_t lessee)
     for (uint32_t i = 0; i < noutputs; i++) {
         if (i < 32 && !back[i]) continue; /* still lent to another program */
         clear_dmabuf_fbs(card, &outputs[i], 0);
-        if (set_crtc(card, &outputs[i]) < 0) {
+        if (set_crtc_fb(card, &outputs[i], outputs[i].front.fb_id) < 0) {
             say("screen: master restored; connector %u needs rescan: %m", outputs[i].conn_id);
             result = 1;
         }
@@ -1971,6 +1976,84 @@ int screen_refresh(void)
         return -1;
     }
     return 1;
+}
+
+/* Process 1 replacing itself (reexec.h). DRM master, the leases lent from
+ * it, the framebuffers and the dumb buffer handles all belong to the open
+ * card file, which execve keeps: only the outputs list and the buffers'
+ * mappings, this process's memory, go. Process 1 draws with DIRTYFB, so no
+ * page flip is pending, and it scans out no dma-buf. */
+_Static_assert(sizeof (struct drm_mode_modeinfo) == sizeof ((struct screen_handover *)0)->mode,
+               "struct drm_mode_modeinfo is the kernel's ABI");
+
+int screen_handover_export(struct screen_handover *out, int max, int *count)
+{
+    *count = 0;
+    if (window_mode || card < 0) return -1;
+    for (uint32_t i = 0; i < noutputs && *count < max; i++) {
+        const struct output *o = &outputs[i];
+        struct screen_handover *h = &out[(*count)++];
+        *h = (struct screen_handover){ .conn_id = o->conn_id, .crtc_id = o->crtc_id, .lessee = o->lessee,
+                                       .idle_off = o->idle_off };
+        base_copy_z(h->name, sizeof h->name, o->name);
+        memcpy(h->mode, &o->mode, sizeof h->mode);
+        const struct dumb_buffer *b[2] = { &o->front, &o->back };
+        for (int k = 0; k < 2; k++) {
+            h->handle[k] = b[k]->handle;
+            h->fb_id[k] = b[k]->fb_id;
+            h->pitch[k] = b[k]->pitch;
+            h->size[k] = b[k]->map_size;
+        }
+    }
+    return card;
+}
+
+/* The connectors as the kernel has them now (cached, no probe), each given
+ * back the CRTC, mode, lease, power and buffers it had: nothing is set on an
+ * output. A connector that went has its buffers freed; one that came, or one
+ * whose buffers cannot be mapped, makes the caller rescan the displays. */
+int screen_handover_adopt(int fd, const struct screen_handover *in, int count, const char *font)
+{
+    if (fd < 0) return -1;
+    base_copy_z(font_fallback, sizeof font_fallback, font);
+    if (theme_reload) theme_reload();
+    card = fd;
+    monitor_profiles_select_sysfs();
+    int same = find_outputs(fd, PROBE_CACHED) == NULL;
+    uint32_t matched = 0;
+    for (int r = 0; r < count; r++) {
+        const struct screen_handover *h = &in[r];
+        struct output *o = NULL, gone = { .dmabuf_active_slot = -1 };
+        uint32_t i = 0;
+        while (i < noutputs && outputs[i].conn_id != h->conn_id) i++;
+        if (i < noutputs) o = &outputs[i];
+        struct output *t = o ? o : &gone;
+        const char *why = NULL;
+        for (int k = 0; k < 2; k++) {
+            struct dumb_buffer *b = k ? &t->back : &t->front;
+            *b = (struct dumb_buffer){ .handle = h->handle[k], .fb_id = h->fb_id[k], .pitch = h->pitch[k],
+                                       .map_size = h->size[k] };
+            if (o && b->handle && !why) why = h->size[k] > SIZE_MAX ? "invalid dumb buffer size" : dumb_map(fd, b);
+        }
+        if (!o || why) {
+            say("screen: %s %s; the outputs are set up again", h->name[0] ? h->name : "a connector",
+                why ? why : "has gone");
+            destroy_output(fd, t);
+            same = 0;
+            if (!o) continue;
+        }
+        o->crtc_id = h->crtc_id;
+        memcpy(&o->mode, h->mode, sizeof o->mode);
+        o->lessee = h->lessee;
+        o->idle_off = h->idle_off;
+        if (i < 32) matched |= 1u << i;
+    }
+    for (uint32_t i = 0; i < noutputs; i++) {
+        if (i >= 32 || !(matched >> i & 1)) same = 0;
+        if (outputs[i].lessee) active_lessee = outputs[i].lessee;
+    }
+    lent = any_lent();
+    return same && noutputs ? 1 : 0;
 }
 
 int screen_extended(int on)
@@ -2250,7 +2333,7 @@ static void flush_canvas(const uint32_t *pixels, uint32_t w, uint32_t h, struct 
                     (void)screen_flip_complete();
                     if (o->pending.kind == FLIP_DUMB) {
                         o->pending = (struct pending_flip){0};
-                        (void)set_crtc(card, o);
+                        (void)set_crtc_fb(card, o, o->front.fb_id);
                     }
                 }
                 if (!output && has_any_dmabuf_fb(o)) clear_dmabuf_fbs(card, o, 1);
@@ -2910,7 +2993,7 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
         else if (cp >= 0x2010 && cp <= 0x2015) plain = '-';
         else if (cp == 0x00A0) plain = ' ';
 #ifdef CONFIG_FREETYPE
-        uint32_t g = cells > 1 || cp >= 0x2500 ? PSF_NO_GLYPH : psf_glyph_find(&c->psf.uni, c->psf.count, plain);
+        uint32_t g = cells > 1 || cp >= 0x2500 ? PSF_NO_GLYPH : psf_glyph(&c->psf.uni, c->psf.count, plain, 0);
         if (g == PSF_NO_GLYPH) {
             int cell_w = cells * (int)c->glyph_w, gh = (int)c->glyph_h;
             /* Fontconfig's monospace fallbacks leave one pixel above and below. */
@@ -2935,8 +3018,7 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
             continue;
         }
 #else
-        uint32_t g = psf_glyph_find(&c->psf.uni, c->psf.count, plain);
-        if (g == PSF_NO_GLYPH) g = psf_glyph(&c->psf.uni, c->psf.count, '?');
+        uint32_t g = psf_glyph(&c->psf.uni, c->psf.count, plain, 1);
 #endif
         psf_blit(c->pixels + (size_t)y * c->width + x, c->width, c->psf.glyphs + (size_t)g * c->psf.bytes, c->psf.row_bytes,
                  c->glyph_mag, 0, c->glyph_w, c->glyph_h, fg_rgb, bg_rgb);

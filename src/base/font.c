@@ -6,16 +6,6 @@
 #include <stdint.h>
 #include <string.h>
 
-int content_font_char_cells(uint32_t cp)
-{
-    return base_unicode_char_cells(cp);
-}
-
-int content_font_text_cells(const char *utf8)
-{
-    return base_utf8_cells(utf8, BASE_UTF8_STRICT);
-}
-
 #ifdef CONFIG_FREETYPE
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -47,8 +37,7 @@ static int pixels_up(FT_Pos value) { return (int)((value + 63) / 64); }
 int content_font_set_size_px(struct content_font *font, int size_px)
 {
     if (!font) return -1;
-    if (size_px < CONTENT_FONT_MIN_PX) size_px = CONTENT_FONT_MIN_PX;
-    if (size_px > CONTENT_FONT_MAX_PX) size_px = CONTENT_FONT_MAX_PX;
+    size_px = base_clamp(size_px, CONTENT_FONT_MIN_PX, CONTENT_FONT_MAX_PX);
     if (font->size_px == size_px) return 0;
     for (int i = 0; i < 4; i++) {
         FT_Face face = font->faces[i];
@@ -114,7 +103,7 @@ struct content_font *content_font_new(const char *path, int size_px)
         }
     } else {
         font->sets[0] = font_set_new(font->library, "monospace", 0, 0);
-        font->faces[0] = font_set_primary(font->sets[0]);
+        font->faces[0] = font_set_face(font->sets[0], 0, 0, NULL);
     }
     if (!font->faces[0] || !font->sets[0]) { content_font_free(font); return NULL; }
     const char *family = font->faces[0]->family_name;
@@ -124,7 +113,7 @@ struct content_font *content_font_new(const char *path, int size_px)
         if (!font->sets[i]) { content_font_free(font); return NULL; }
         /* The family's own style only: never another family's, nor the
          * regular face standing in for it. */
-        FT_Face face = font_set_primary(font->sets[i]);
+        FT_Face face = font_set_face(font->sets[i], 0, 0, NULL);
         if (face && family && face->family_name && !strcmp(face->family_name, family) &&
             !(i & CONTENT_FONT_BOLD) == !(face->style_flags & FT_STYLE_FLAG_BOLD) &&
             !(i & CONTENT_FONT_ITALIC) == !(face->style_flags & FT_STYLE_FLAG_ITALIC)) {
@@ -190,7 +179,7 @@ void content_font_draw(struct content_font *font, int x, int y, const char *utf8
                        uint32_t fg, uint32_t bg, unsigned style)
 {
     if (!font || !utf8 || clip_w <= 0 || clip_h <= 0) return;
-    int cells = content_font_text_cells(utf8), screen_w = 0, screen_h = 0;
+    int cells = base_utf8_cells(utf8, BASE_UTF8_STRICT), screen_w = 0, screen_h = 0;
     if (!cells) return;
     screen_pixels(&screen_w, &screen_h);
     int64_t left = max64(max64(x, clip_x), 0);
@@ -220,7 +209,7 @@ void content_font_draw(struct content_font *font, int x, int y, const char *utf8
     while (p < end) {
         uint32_t cp = base_utf8_next(&p, end, BASE_UTF8_STRICT);
         if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) cp = 0xFFFD;
-        int advance = content_font_char_cells(cp);
+        int advance = base_unicode_char_cells(cp);
         int64_t origin = advance ? pen : previous;
         if (advance) {
             previous = pen;

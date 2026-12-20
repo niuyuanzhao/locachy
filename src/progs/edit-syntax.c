@@ -243,7 +243,6 @@ int syntax_by_name(const char *name)
     return -1;
 }
 
-int syntax_lang(const struct syntax *s) { return s ? s->lang : -1; }
 
 void syntax_comment_marks(int lang, const char **line, int *after_space, const char **start, const char **end)
 {

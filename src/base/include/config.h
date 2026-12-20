@@ -31,6 +31,9 @@ struct conf_change {
 
 /* Nonempty ASCII letters, digits and underscore. */
 int conf_valid_key(const char *name);
+/* Split the mutable text after '=' into its value and optional comment.
+ * Return the unquoted NUL-terminated value, or NULL for invalid syntax. */
+char *conf_assignment_value(char *value);
 
 /* Visit valid NAME.conf entries that stat as regular files, in bytewise
  * name order. Missing directory is empty; nonzero visitor result stops. */
@@ -97,6 +100,9 @@ int conf_buf_add(struct conf_buf *b, const char *s, size_t n);
 typedef int (*conf_transform)(const char *original, size_t length, int exists,
                               char **replacement, size_t *replacement_length, void *arg);
 int conf_transaction(const char *path, conf_transform transform, void *arg);
+/* conf_transform for replacing the whole file with the NUL-terminated string
+ * passed as arg. Identical bytes leave the existing file untouched. */
+int conf_replace_text(const char *old, size_t length, int exists, char **replacement, size_t *size, void *arg);
 /* Same transaction; only the mode used when creating a file differs. */
 int conf_transaction_mode(const char *path, mode_t mode, conf_transform transform, void *arg);
 

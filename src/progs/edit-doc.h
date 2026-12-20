@@ -57,10 +57,9 @@ enum { DISK_NONE, DISK_MODIFIED, DISK_CREATED, DISK_DELETED };
 
 int doc_init(struct doc *d);
 void doc_free(struct doc *d);
-/* The text replaced, undo history cleared and the document unmodified. */
-int doc_set_text(struct doc *d, const char *text, size_t len);
-/* The same with text (malloc'd) taken over. */
-int doc_take_text(struct doc *d, char *text, size_t len);
+enum doc_text_ownership { DOC_TEXT_COPY, DOC_TEXT_TAKE };
+/* Replace text and clear undo. TAKE consumes a malloc'd buffer even on failure. */
+int doc_set_text(struct doc *d, const char *text, size_t len, enum doc_text_ownership ownership);
 int doc_modified(const struct doc *d);
 void doc_mark_saved(struct doc *d);
 /* Language and highlighting for the document's name and text. */
@@ -77,9 +76,9 @@ int doc_replace_many(struct doc *d, struct replacement *r, size_t n);
 void doc_end(struct doc *d, size_t cursor, size_t anchor);
 /* Kate's undoSafePoint: the next edit starts a group of its own. */
 void doc_safe_point(struct doc *d);
-/* 1 and the cursor and anchor to show, or 0 if there is nothing to undo. */
-int doc_undo(struct doc *d, size_t *cursor, size_t *anchor);
-int doc_redo(struct doc *d, size_t *cursor, size_t *anchor);
+enum doc_history_direction { DOC_UNDO, DOC_REDO };
+/* 1 and the cursor and anchor to show, or 0 if there is no step. */
+int doc_history_step(struct doc *d, enum doc_history_direction direction, size_t *cursor, size_t *anchor);
 
 /* Line and the byte in it of a position. */
 void doc_line_col(const struct doc *d, size_t at, size_t *line, size_t *col);

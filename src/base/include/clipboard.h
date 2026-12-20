@@ -68,6 +68,7 @@ int clipboard_check(uint64_t generation);
  * After the commit, the host's copy from the capture is put back if a copy
  * came in between or the freeze cut a transfer short (RESTORE). */
 int clipboard_freeze(const char *cgroup);
+/* NULL fd sends no descriptor and closes any descriptor received. */
 int clipboard_request(struct clipboard_message *message, int *fd, int timeout_ms);
 const char *clipboard_error(int status);
 

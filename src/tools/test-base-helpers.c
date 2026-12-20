@@ -252,8 +252,14 @@ static void test_events(const char *dir)
     snprintf(path, sizeof path, "%s/rc.conf", dir);
     f = fopen(path, "w"); CHECK(f && fclose(f) == 0);
     CHECK(base_inotify_name_changed(in, "rc.conf") == 1 && base_inotify_name_changed(in, "rc.conf") == 0);
+    const char *names[] = { "rc.conf", "second" };
+    snprintf(path, sizeof path, "%s/second", dir);
+    f = fopen(path, "w"); CHECK(f && fclose(f) == 0);
+    CHECK(base_inotify_names_changed(in, names, 2) == 1);
+    CHECK(base_inotify_names_changed(in, names, 2) == 0);
+    CHECK(unlink(path) == 0);
     close(in);
-    puts("PASS base_inotify_name_changed: only its name, then drained");
+    puts("PASS inotify name matching: exact single or multiple names, then drained");
 }
 
 static void test_bound_cgroup(const char *root)

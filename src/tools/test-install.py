@@ -71,9 +71,11 @@ class Install(unittest.TestCase):
         patch = mock.patch.object(i, "preflight_keys", return_value=0)
         patch.start()
         self.addCleanup(patch.stop)
-        def trust(keys, root=None):
+        self.keys = i.install_keys()
+
+        def trust(source, keys, root=None):
             return i.subprocess.run(["arch-chroot", str(root), "/usr/local/bin/locachy-build", "--trust-key"] + keys).returncode
-        patch = mock.patch.object(i, "trust_install_keys", side_effect=trust)
+        patch = mock.patch.object(self.keys, "trust", side_effect=trust)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -200,10 +202,10 @@ with backend.installation_lock(private=True) as inherited:
         key = "A" * 40
         with mock.patch.object(sys, "argv", ["locachy-install", "--trust-key", key]), \
              mock.patch.object(i.os, "geteuid", return_value=0), mock.patch.object(i, "resumed_target") as target, \
-             mock.patch.object(i, "trust_install_keys", return_value=0) as trust:
+             mock.patch.object(self.keys, "trust", return_value=0) as trust:
             self.assertEqual(i.main(), 0)
         target.assert_not_called()
-        trust.assert_called_once_with([key], None)
+        trust.assert_called_once_with(i.SOURCE, [key], None)
 
     def test_preflight_and_target_provider_choice_exit_4_and_set_provider(self):
         argv = ["locachy-install", "--disk=/dev/vdb", "--yes"]
@@ -221,10 +223,10 @@ with backend.installation_lock(private=True) as inherited:
         # Preflight --set-provider targets live / (root=None) without touching resumed_target.
         with mock.patch.object(sys, "argv", ["locachy-install", "--set-provider", "electron45", "electron45-bin"]), \
              mock.patch.object(i.os, "geteuid", return_value=0), mock.patch.object(i, "resumed_target") as target, \
-             mock.patch.object(i, "set_install_provider", return_value=0) as set_prov:
+             mock.patch.object(self.keys, "set_provider", return_value=0) as set_prov:
             self.assertEqual(i.main(), 0)
         target.assert_not_called()
-        set_prov.assert_called_once_with("electron45", "electron45-bin", None)
+        set_prov.assert_called_once_with(i.SOURCE, "electron45", "electron45-bin", target=None)
 
         # Target-phase exit 4 propagates status 4 and --set-provider routes to target root.
         secret = Path(self.tmp.name) / "prov-pw"
@@ -242,9 +244,9 @@ with backend.installation_lock(private=True) as inherited:
         with mock.patch.object(sys, "argv", ["locachy-install", "--set-provider", "electron45", "electron45-bin"]), \
              mock.patch.object(i.os, "geteuid", return_value=0), \
              mock.patch.object(i, "resumed_target", lambda rec: Path(rec["root"])), \
-             mock.patch.object(i, "set_install_provider", return_value=0) as set_prov:
+             mock.patch.object(self.keys, "set_provider", return_value=0) as set_prov:
             self.assertEqual(i.main(), 0)
-        set_prov.assert_called_once_with("electron45", "electron45-bin", self.root)
+        set_prov.assert_called_once_with(i.SOURCE, "electron45", "electron45-bin", target=self.root)
 
     def test_resume_status_reports_providers_file_matching_install_keys(self):
         keys_mod = i.lsys.load_helper("locachy_install_keys.py", extra_dirs=(i.SOURCE / "link",))

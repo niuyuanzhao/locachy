@@ -14,6 +14,7 @@
 
 #include "base.h"
 #include "osk.h"
+#include "panel.h"
 
 #define OSK_REPEAT_DELAY_MS    450
 #define OSK_REPEAT_INTERVAL_MS 80
@@ -1055,10 +1056,7 @@ static void draw_keycap(uint32_t *px, int w, int h, int stride,
         if (2 * t > fbw) t = fbw / 2;
         if (2 * t > fbh) t = fbh / 2;
         if (t <= 0) continue;
-        panel_fill(px, w, h, stride, fx, fy, fbw, t, frames[i].col);
-        panel_fill(px, w, h, stride, fx, fy + fbh - t, fbw, t, frames[i].col);
-        panel_fill(px, w, h, stride, fx, fy, t, fbh, frames[i].col);
-        panel_fill(px, w, h, stride, fx + fbw - t, fy, t, fbh, frames[i].col);
+        panel_outline(px, w, h, stride, fx, fy, fbw, fbh, t, frames[i].col);
     }
     if (nf == 2) panel_fill(px, w, h, stride, x0 + 4, y0 + bh - 5, bw - 8, 3, lock_frame);
     if (f && label && label[0]) {

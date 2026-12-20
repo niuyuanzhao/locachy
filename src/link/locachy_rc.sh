@@ -1,8 +1,9 @@
 #!/bin/bash
 # The shared shell library of LOCachy's link scripts (network-client,
 # tor-client, clash-client, tor-enforce, timezone-client, tailscale-client,
-# ntp-client, locachy-net, locachy-app): the network layers' numbers, the
-# startup file's values as every program reads them, and locachy-net.
+# ntp-client, locachy-net, locachy-app, locachy-boot, locachy-tpm): the network
+# layers' numbers, the startup file's values as every program reads them,
+# locachy-net, and process 1's boot target file.
 # Sourced from the script's own directory (a source checkout) or from
 # /usr/local/lib/locachy.
 
@@ -254,4 +255,96 @@ locachy_wait_dbus_name() { # BUS NAME TRIES SLEEP [PID]
         sleep "$delay"
     done
     return 1
+}
+
+# The boot target file, process 1's: base/stale.c compares the running
+# kernel's release with its release=, and a kernel swap boots its uki= by
+# kexec unless kexec=0 (kexec_reason= says why). locachy_boot_target is its one
+# writer; the disks' TPM bindings come from locachy-tpm status.
+LOCACHY_BOOT_TARGET="/var/lib/locachy/boot-target"
+LOCACHY_TPM_TOOL="/usr/local/bin/locachy-tpm"
+
+# locachy_boot_target [RELEASE UKI CMDLINE]: write the boot target file in one
+# locked transaction (locachy_config.transaction: a temporary renamed over it
+# under its .lock; a new file 0644), its lines in this order: release, uki,
+# cmdline, kexec, kexec_reason. locachy-boot gives RELEASE, the uname -r of the
+# kernel in the image it has just put on the ESP, UKI, that image's path under
+# /efi, and CMDLINE, the command line it gave ukify for it (kexec -s takes the
+# image's kernel and initrd, not its .cmdline). locachy-tpm gives none, after
+# an enrollment change: release=, uki= and cmdline= stay as they are, and
+# without a file nothing is written (locachy-boot writes it with its next
+# image). kexec=0 when a disk's TPM unlock is sealed to PCR 11, directly or by
+# a signed policy: kexec leaves the TPM's PCRs as they are, so the new kernel
+# could not unlock the disk by itself. Also kexec=0, with the reason, when the
+# bindings cannot be read. Status 1, said, when the file cannot be written.
+locachy_boot_target() {
+    python3 -I - "$(dirname -- "${BASH_SOURCE[0]}")" "$LOCACHY_BOOT_TARGET" "$LOCACHY_TPM_TOOL" "$@" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import locachy_config  # noqa: E402
+
+NAMES = ("release", "uki", "cmdline", "kexec", "kexec_reason")
+target, tool, given = sys.argv[2], sys.argv[3], sys.argv[4:]
+if given and (len(given) != 3 or not given[0] or any(c.isspace() for c in given[0])
+              or not os.path.isabs(given[1]) or any(c in value for value in given for c in "\r\n")):
+    sys.exit("locachy_boot_target: give RELEASE (a kernel release), UKI (an absolute path) "
+             "and CMDLINE (one line), or none")
+if not given and not os.path.exists(target):
+    print(f"locachy_boot_target: no {target} yet; locachy-boot writes it with its next image")
+    sys.exit(0)
+
+
+def kexec():
+    """("1", "") or ("0", why kexec would not keep the disks' unlock)."""
+    unread = "the disks' TPM unlock could not be read ({}); a firmware restart keeps any TPM unlock working"
+    try:
+        p = subprocess.run([tool, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "0", unread.format(f"{tool}: {e}")
+    if p.returncode:
+        lines = p.stderr.strip().splitlines()
+        return "0", unread.format("locachy-tpm status: " + (lines[-1] if lines else f"status {p.returncode}"))
+    try:
+        tokens = [t for toks in json.loads(p.stdout)["enrolled"].values() for t in toks]
+        sealed = any(11 in {int(x) for x in (t.get("pcrs") or []) + (t.get("signed_pcrs") or [])} for t in tokens)
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        return "0", unread.format(f"locachy-tpm status gave no binding list: {e!r}")
+    if sealed:
+        return "0", ("a disk's TPM unlock is sealed to PCR 11, which kexec does not reset; "
+                     "a firmware restart keeps that unlock working")
+    return "1", ""
+
+
+allowed, why = kexec()
+why = " ".join(why.split())
+
+
+def publish(original):
+    """The whole file in its order (locachy-tpm's call keeps the first three
+    lines as they are); nothing when locachy-tpm finds no file."""
+    if original is None and not given:
+        return locachy_config.UNCHANGED
+    values = {} if given else locachy_config.read_kv_file(target)
+    values.update(zip(NAMES, given))
+    values.update(kexec=allowed, kexec_reason=why)
+    return "".join(f"{name}={values[name]}\n" for name in NAMES if name in values).encode()
+
+
+try:
+    if given:
+        os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+    written = locachy_config.transaction(target, publish, mode=0o644)
+except (OSError, ValueError) as e:
+    sys.exit(f"locachy_boot_target: {target} not written: {e}")
+if not written:
+    print(f"locachy_boot_target: no {target} yet; locachy-boot writes it with its next image")
+else:
+    print(f"locachy_boot_target: {target}: kexec={allowed}" + (f" ({why})" if why else "")
+          + "".join(f" {name}={value}" for name, value in zip(NAMES, given) if name != "cmdline"))
+PY
 }

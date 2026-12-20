@@ -23,7 +23,6 @@ struct extdisplay_encoder {
     uint8_t *annexb;
     size_t annexb_cap;
     int64_t pts;
-    enum extdisplay_enc_backend backend;
 };
 
 void extdisplay_encode_close(struct extdisplay_encoder *enc)
@@ -36,11 +35,6 @@ void extdisplay_encode_close(struct extdisplay_encoder *enc)
     av_frame_free(&enc->surface);
     avcodec_free_context(&enc->ctx);
     free(enc);
-}
-
-enum extdisplay_enc_backend extdisplay_encode_backend(const struct extdisplay_encoder *enc)
-{
-    return enc ? enc->backend : EXTDISPLAY_ENC_NONE;
 }
 
 static int open_backend(const struct extdisplay_encode_cfg *cfg, enum extdisplay_enc_backend backend,
@@ -128,7 +122,6 @@ static int open_backend(const struct extdisplay_encode_cfg *cfg, enum extdisplay
         enc->surface = av_frame_alloc();
         if (!enc->surface || (r = av_hwframe_get_buffer(ctx->hw_frames_ctx, enc->surface, 0)) < 0) goto fail;
     }
-    enc->backend = backend;
     *out = enc;
     return 0;
 fail:
@@ -162,18 +155,18 @@ int extdisplay_encode_open(const struct extdisplay_encode_cfg *cfg, struct extdi
             char node[32];
             snprintf(node, sizeof node, "/dev/dri/renderD%d", i);
             if (access(node, F_OK) < 0 && errno == ENOENT) continue;
-            if ((r = open_backend(cfg, EXTDISPLAY_ENC_VAAPI, node, out)) == 0) return 0;
+            if ((r = open_backend(cfg, EXTDISPLAY_ENC_VAAPI, node, out)) == 0) return EXTDISPLAY_ENC_VAAPI;
         }
         av_log(NULL, AV_LOG_WARNING, "Extended display: VA-API unavailable (%s); trying NVENC\n", av_err2str(r));
 #endif
-        if ((r = open_backend(cfg, EXTDISPLAY_ENC_NVENC, NULL, out)) == 0) return 0;
+        if ((r = open_backend(cfg, EXTDISPLAY_ENC_NVENC, NULL, out)) == 0) return EXTDISPLAY_ENC_NVENC;
         av_log(NULL, AV_LOG_WARNING, "Extended display: NVENC unavailable (%s); trying software\n", av_err2str(r));
     }
     r = open_backend(cfg, EXTDISPLAY_ENC_SW, NULL, out);
     if (r < 0 && err && err_size)
         snprintf(err, err_size, "Cannot open %s software encoder: %s",
                  cfg->codec == EXTDISPLAY_CODEC_H264 ? "H.264" : "HEVC", av_err2str(r));
-    return r < 0 ? -1 : 0;
+    return r < 0 ? -1 : EXTDISPLAY_ENC_SW;
 }
 
 int extdisplay_encode_frame(struct extdisplay_encoder *enc, const uint32_t *xrgb_px, int stride_px,

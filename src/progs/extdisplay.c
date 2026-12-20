@@ -117,14 +117,13 @@ static int __attribute__((format(printf, 2, 3))) disconnected(const char *msg_de
 
 static int send_worker(uint32_t op, uint32_t width, const char *text, int n, const char *what)
 {
-    char cancel_text[64];
     int motion = op == EXTDISPLAY_IPC_INPUT_MOTION;
     if (op == EXTDISPLAY_IPC_INPUT || motion) {
         if (!text && op == EXTDISPLAY_IPC_INPUT) {
             outside_cancelled = 1;
             if (!active) return 0;
-            text = cancel_text;
-            n = extdisplay_cancel_json(cancel_text, sizeof cancel_text);
+            text = EXTDISPLAY_CANCEL_JSON;
+            n = sizeof EXTDISPLAY_CANCEL_JSON - 1;
         } else if (n < 0 || !(base_session_fd() >= 0 ? base_session_input_allowed() : control_fd() >= 0)) return 0;
     }
     if (ipc < 0 || n < 0 || n > (int)EXTDISPLAY_IPC_TEXT) { errno = ipc < 0 ? EBADF : EINVAL; return -1; }
@@ -230,19 +229,9 @@ static int raw_pointer_input(void)
             if (add) (void)extdisplay_touch_frame_add(&touch_frame, re.slot, st, x, y, re.xmm, re.ymm);
             break;
         }
-        case POINTER_RAW_TABLET_PROXIMITY:
-            n = extdisplay_tablet_proximity_json(s, sizeof s, &op, re.proximity_in, (enum extdisplay_tablet_tool)re.tool,
-                                                 re.serial ? re.serial : re.tool_id, re.caps, x, y);
-            break;
-        case POINTER_RAW_TABLET_AXIS:
-            n = extdisplay_tablet_axis_json(s, sizeof s, &op, x, y, re.pressure, re.tilt_x, re.tilt_y,
-                                            re.distance, re.rotation, re.buttons);
-            break;
-        case POINTER_RAW_TABLET_TIP:
-            n = extdisplay_tablet_tip_json(s, sizeof s, &op, re.tip_down, x, y, re.pressure, re.buttons);
-            break;
-        case POINTER_RAW_TABLET_BUTTON:
-            n = extdisplay_tablet_button_json(s, sizeof s, &op, re.button, re.button_state, x, y, re.buttons);
+        case POINTER_RAW_TABLET_PROXIMITY: case POINTER_RAW_TABLET_AXIS:
+        case POINTER_RAW_TABLET_TIP: case POINTER_RAW_TABLET_BUTTON:
+            n = extdisplay_tablet_json(s, sizeof s, &op, &re, x, y);
             break;
         case POINTER_RAW_CANCEL:
             touch_frame.count = 0;

@@ -51,6 +51,7 @@ struct status_fields {
     char network[80], address[64];     /* "Wi-Fi HomeNet"   "192.168.1.23" */
     char battery[24], power[40];       /* "Bat 80%"         "7.5 W, 3h20m" */
     char periph[24], periph_detail[48];/* "Share HID"       peer summary (empty when idle) */
+    char update[24], update_detail[48];/* "Update"          "waiting for 2" (empty when idle, update-state.h) */
     char memory[32], swap[32];         /* "RAM 3.1/15.4G"   "Swap 0.0/20.0G" */
     char cpu[16], temp[16];            /* "CPU 12%"         "52°C" */
     char time[16], date[24];           /* "03:18:51"        "Tue 2026-10-20" */
@@ -142,7 +143,7 @@ int base_percent_path_decode(const char *src, char *out, size_t cap);
 /* Unicode (unicode.c, Unicode 17.0.0 UCD): the cells code point cp takes, 0 for
  * combining marks and format characters, 2 for East Asian Wide/Fullwidth, 1
  * otherwise, independent of the locale; base_unicode_is_wide: 2 cells. One
- * table for layout and drawing (content_font_char_cells is this). */
+ * table for layout and drawing. */
 int base_unicode_char_cells(uint32_t cp);
 int base_unicode_is_wide(uint32_t cp);
 /* UTF-8 (text.c). decode: the code point at *p (before end), *p moved past
@@ -473,6 +474,7 @@ enum panel_block {
     PANEL_BLOCK_MONITOR, /* live system resource monitor (CPU/temp/RAM/swap) */
     PANEL_BLOCK_NOTES,   /* Notification Center trigger button */
     PANEL_BLOCK_PERIPH,  /* live cross-machine peripheral sharing indicator */
+    PANEL_BLOCK_UPDATE,  /* an update taking effect (update-state.h), while not idle */
 };
 /* The native program (session.h's catalog) and settings page a status block opens (native.c). */
 int base_native_for_block(enum panel_block id, const char **program, const char **page);

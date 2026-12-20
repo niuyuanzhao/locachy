@@ -191,7 +191,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
 static void language_changed(struct doc *d);
 static void language_closed(struct doc *d);
 static void language_saved(struct doc *d);
-static void language_opened(struct doc *d);
+static struct language_document *language_sync_doc(struct doc *d);
 static void language_hover_set(struct doc *d, size_t at);
 static int ask_quit(int confirm_modified);
 /* edit-scrollbar.inc, edit-documents.inc, edit-quickopen.inc */
@@ -206,7 +206,6 @@ static uint32_t line_marker(struct doc *d, size_t line);
 static int scroll_cols(int s, const struct tab *t);
 static void draw_scrollbar(int s, struct tab *t);
 static int scroll_pointer(int id, const struct pointer_event *e);
-static int scroll_dragging(const struct pointer_event *e);
 static void scroll_hover(int id, const struct pointer_event *e);
 static void preview_draw(void);
 static void preview_hide(void);
@@ -296,12 +295,20 @@ struct space {
 
 static struct doc **docs;
 static int ndocs;
+static unsigned long docs_name_gen; /* displayed names or path changed */
+
+static struct doc *live_document(struct doc *d)
+{
+    for (int i = 0; d && i < ndocs; i++) if (docs[i] == d) return d;
+    return NULL;
+}
+
 static struct space spaces[MAX_SPACES];
 static int nspaces = 1, active;
 static struct edit_layout view_layout;
 static int sidebar_width = SIDE_DEFAULT;
 static struct content_font *editor_font;
-static long use_clock;
+static long use_clock, edit_clock;
 static int quitting;
 static int ui_dirty = 1;
 
@@ -596,7 +603,9 @@ static void update_name(struct doc *d)
         while (o > 0 && base[o - 1] == ' ') o--;
         base[o] = '\0';
     }
-    if (strcmp(base, u->base) == 0 && (d->path[0] || u->number >= 0)) return;
+    int unchanged = strcmp(base, u->base) == 0;
+    if (d->path[0] || !unchanged || u->number < 0) docs_name_gen++;
+    if (unchanged && (d->path[0] || u->number >= 0)) return;
     base_copy_z(u->base, sizeof u->base, base);
     int count = -1;
     for (int i = 0; i < ndocs; i++) {
@@ -706,8 +715,9 @@ static int tab_index(int s, const struct doc *d)
 static void show_tab(int s, int i)
 {
     spaces[s].cur = i;
+    use_clock++;
     if (i >= 0) {
-        spaces[s].tabs[i].used = ++use_clock;
+        spaces[s].tabs[i].used = use_clock;
         ui_of(spaces[s].tabs[i].doc)->raised = use_clock; /* the switcher's last used */
     }
 }
@@ -772,6 +782,7 @@ static void drop_space(int s)
         fold_release(&spaces[s].tabs[i]);
     }
     free(spaces[s].tabs);
+    use_clock++; /* dropping views may remove a document's last-viewed tab */
     memmove(&spaces[s], &spaces[s + 1], (size_t)(nspaces - s - 1) * sizeof spaces[0]);
     nspaces--;
     memset(&spaces[nspaces], 0, sizeof spaces[0]);
@@ -797,7 +808,7 @@ static struct edit_rect editor_area(void)
 static struct edit_rect space_rect(int s)
 {
     struct edit_rect r;
-    if (!edit_layout_rect(&view_layout, s, editor_area(), &r)) { say("edit: view %d missing from splitter tree", s); abort(); }
+    if (!edit_layout_locate(view_layout.root, editor_area(), s, 0, 0, &r)) { say("edit: view %d missing from splitter tree", s); abort(); }
     return r;
 }
 
@@ -1367,8 +1378,9 @@ static void draw_status(int s)
         snprintf(tabs, sizeof tabs, mc_block(t) ? P_("%zu cursor [BLOCK]", "%zu cursors [BLOCK]", n) :
                                                   P_("%zu cursor", "%zu cursors", n), n);
     } else snprintf(tabs, sizeof tabs, _("Soft Tabs: %d"), INDENT_WIDTH);
+    const char *eol = d->format.eol == EOL_CRLF ? "CRLF" : d->format.eol == EOL_CR ? "CR" : "LF";
     const char *items[] = { doc_modified(d) ? "*" : "", cursor, d->overwrite ? _("OVERWRITE") : _("INSERT"), tabs,
-                            file_encoding_name(&d->format), file_eol_name(d->format.eol),
+                            file_encoding_name(&d->format), eol,
                             syntax_name(d->lang) };
     int total = 0;
     for (size_t i = 0; i < G_N_ELEMENTS(items); i++) total += items[i][0] ? ui_cells(items[i]) + 3 : 0;
@@ -1766,14 +1778,12 @@ static void type_text(int s, struct tab *t, const char *text, size_t len)
     if (d->readonly || len == 0) return;
     int closing = 0; /* Auto Brackets: the closing one to add after the text */
     if (auto_brackets(s, t, text, len, &closing)) return;
-    char *spaces = NULL;
+    char spaces[INDENT_WIDTH];
     if (len == 1 && text[0] == '\t') {
-        size_t col = virtual_column(d, has_sel(t) ? MIN(t->anchor, t->cursor) : t->cursor);
-        size_t n = INDENT_WIDTH - col % INDENT_WIDTH;
-        spaces = malloc(n);
-        if (!spaces) return;
-        memset(spaces, ' ', n);
-        text = spaces; len = n;
+        size_t col = virtual_column(d, MIN(t->anchor, t->cursor));
+        len = INDENT_WIDTH - col % INDENT_WIDTH;
+        memset(spaces, ' ', len);
+        text = spaces;
     }
     mc_transaction(d, t->cursor, t->anchor, MC_BEGIN);
     if (has_sel(t)) {
@@ -1827,7 +1837,6 @@ static void type_text(int s, struct tab *t, const char *text, size_t len)
     }
     t->anchor = t->cursor;
     mc_transaction(d, t->cursor, t->anchor, MC_END);
-    free(spaces);
     show_edit(s, t);
 }
 
@@ -1897,29 +1906,25 @@ static void change_indent(struct tab *t, size_t a, size_t b, int change)
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1 && skipped <= last - first) break;
         for (size_t l = first; l <= last; l++) {
-            if (pass == 0 && (buffer_line_length(&d->buf, l) == 0 || (l == last && b == line_start(d, l)))) {
-                skipped++;
-                continue;
-            }
-            size_t ls = line_start(d, l), p = ls;
-            int depth = 0;
-            while (p < line_end(d, l) && isblank(byte_at(d, p))) {
-                depth = byte_at(d, p) == '\t' ? (depth / TAB_WIDTH + 1) * TAB_WIDTH : depth + 1;
-                p++;
+            size_t ls = line_start(d, l), end = line_end(d, l), p = ls;
+            if (pass == 0 && (ls == end || (l == last && b == ls))) { skipped++; continue; }
+            int depth = 0, tabs = 0;
+            for (; p < end && isblank(byte_at(d, p)); p++) {
+                int tab = byte_at(d, p) == '\t';
+                depth = tab ? (depth / TAB_WIDTH + 1) * TAB_WIDTH : depth + 1;
+                tabs |= tab;
             }
             size_t old = p - ls;
             int extra = depth % INDENT_WIDTH;
             depth += delta + (extra > 0 ? (delta < 0 ? INDENT_WIDTH - extra : -extra) : 0);
             if (depth < 0) depth = 0;
+            if (!tabs && old == (size_t)depth) continue;
             char *ws = malloc((size_t)depth + 1);
             if (!ws) continue;
             memset(ws, ' ', (size_t)depth);
-            char *now_ws = buffer_dup(&d->buf, ls, old);
-            if (now_ws && (old != (size_t)depth || memcmp(now_ws, ws, old) != 0)) {
-                doc_insert(d, ls, ws, (size_t)depth);
-                doc_remove(d, ls + (size_t)depth, old);
-            }
-            free(now_ws); free(ws);
+            doc_insert(d, ls, ws, (size_t)depth);
+            doc_remove(d, ls + (size_t)depth, old);
+            free(ws);
         }
     }
     mc_transaction(d, t->cursor, t->anchor, MC_END);
@@ -2679,7 +2684,7 @@ static int load(struct doc *d)
         say("edit: %s: %s", d->path, strerror(err));
         return -1;
     }
-    if (doc_take_text(d, image.text, image.length) < 0) {
+    if (doc_set_text(d, image.text, image.length, DOC_TEXT_TAKE) < 0) {
         post(d, NOTE_ERROR, 1, 0, _("No memory to load %s."), (d->path[0] ? d->path : _("Untitled")));
         return -1;
     }
@@ -2832,7 +2837,7 @@ static struct doc *open_file(const char *path)
         free_doc(replace);
         show_doc(active, d);
     }
-    language_opened(d);
+    language_sync_doc(d);
     follow_project();
     return d;
 }
@@ -2841,7 +2846,7 @@ static struct doc *open_file(const char *path)
  * reason is shown). Format on Save follows a successful write, as in Kate
  * (language_saved), so close and quit go on as soon as the write succeeded. */
 static int save_as(struct doc *d);
-static int query_close(struct doc *d);
+static int query_close(struct doc *single);
 
 /* documentSave: Save As for a document without a file (or read-only). */
 static int save(struct doc *d)
@@ -2936,12 +2941,14 @@ static int save_as(struct doc *d)
     watch_doc(d, 0);
     int readonly = d->readonly, disk = d->disk, disk_shown = d->disk_shown;
     base_copy_z(d->path, sizeof d->path, path);
+    docs_name_gen++;
     d->readonly = 0; /* Save As writes a chosen copy, even in read-only mode. */
     d->disk = DISK_NONE;
     doc_detect_syntax(d);
     invalidate_syntax_caches(d);
     if (save(d) < 0) {
         base_copy_z(d->path, sizeof d->path, old);
+        docs_name_gen++;
         d->readonly = readonly; d->disk = disk; d->disk_shown = disk_shown;
         doc_detect_syntax(d); invalidate_syntax_caches(d); watch_doc(d, 1);
         return -1;
@@ -2949,33 +2956,10 @@ static int save_as(struct doc *d)
     d->readonly = readonly;
     update_name(d);
     watch_doc(d, 1);
-    language_opened(d);
+    language_sync_doc(d);
     ui_of(d)->project = NULL;
     follow_project();
     return 0;
-}
-
-/* queryClose: 1 when d may be closed (saved, discarded, or not modified). */
-static int query_close(struct doc *d)
-{
-    if (d->disk != DISK_NONE && d->path[0]) {
-        const char *const go[] = { _("Close Nevertheless"), _("&Cancel") };
-        char text[PATH_MAX + 300];
-        snprintf(text, sizeof text,
-                 d->disk == DISK_DELETED ?
-                     _("The file '%s' was deleted or moved on disk.\n\nDo you really want to continue to close this file? Data loss may occur.") :
-                     _("The file '%s' was modified on disk.\n\nDo you really want to continue to close this file? Data loss may occur."),
-                 d->path);
-        if (ask(_("Possible Data Loss"), text, go, 2, 1, 1) != 0) return 0;
-    }
-    if (!doc_unsaved(d)) return 1;
-    const char *const go[] = { _("&Save"), _("&Discard"), _("&Cancel") };
-    char name[256], text[600];
-    doc_name(d, name, sizeof name);
-    snprintf(text, sizeof text, _("The document \"%s\" has been modified.\nDo you want to save your changes or discard them?"),
-             name);
-    int a = ask(_("Close Document"), text, go, 3, 0, 2);
-    return a == 0 ? save(d) == 0 : a == 1;
 }
 
 /* Ctrl+W (KateViewSpace::closeDocument): the document, if this is its only
@@ -3015,12 +2999,20 @@ static int close_doc(struct doc *d)
     return 1;
 }
 
-/* Ctrl+Q (queryClose_internal): documents changed both here and on disk
- * first (Documents Modified on Disk), then the modified ones (Kate's Save
- * Documents dialog, a question for each here). 1: quit. */
-static int query_quit(void)
+/* Confirm close for one document, or all documents when single is NULL.
+ * Handle on-disk changes before asking what to do with unsaved edits. */
+static int query_close(struct doc *single)
 {
-    for (int i = 0; i < ndocs; i++) {
+    if (single && single->disk != DISK_NONE && single->path[0]) {
+        const char *const go[] = { _("Close Nevertheless"), _("&Cancel") };
+        char text[PATH_MAX + 300];
+        snprintf(text, sizeof text, single->disk == DISK_DELETED ?
+                 _("The file '%s' was deleted or moved on disk.\n\nDo you really want to continue to close this file? Data loss may occur.") :
+                 _("The file '%s' was modified on disk.\n\nDo you really want to continue to close this file? Data loss may occur."),
+                 single->path);
+        if (ask(_("Possible Data Loss"), text, go, 2, 1, 1) != 0) return 0;
+    }
+    for (int i = 0; !single && i < ndocs; i++) {
         struct doc *d = docs[i];
         if (d->disk == DISK_NONE || !doc_modified(d)) continue;
         const char *const go[] = { _("&Ignore Changes"), _("&Overwrite"), _("&Reload") };
@@ -3034,14 +3026,16 @@ static int query_quit(void)
         else if (a == 1) { d->disk = DISK_NONE; if (save(d) != 0) return 0; }
         else reload(d);
     }
-    int modified = 0;
-    for (int i = 0; i < ndocs; i++) modified += doc_unsaved(docs[i]);
+    /* Both scopes use the same save question, with different defaults. */
+    struct doc **list = single ? &single : docs;
+    int count = single ? 1 : ndocs, modified = 0;
+    for (int i = 0; i < count; i++) modified += doc_unsaved(list[i]);
     if (modified == 0) return 1;
     char text[4096];
     int n = snprintf(text, sizeof text, "%s", modified == 1 ? "" :
                      _("The following documents have been modified. Do you want to save them before closing?\n"));
-    for (int i = 0; i < ndocs && n < (int)sizeof text - 300; i++) {
-        struct doc *d = docs[i];
+    for (int i = 0; i < count && n < (int)sizeof text - 300; i++) {
+        struct doc *d = list[i];
         if (!doc_unsaved(d)) continue;
         char name[256];
         doc_name(d, name, sizeof name);
@@ -3051,9 +3045,10 @@ static int query_quit(void)
         else n += snprintf(text + n, sizeof text - (size_t)n, "\n%s   %s", name, d->path[0] ? d->path : "");
     }
     const char *const go[] = { _("&Save"), _("&Discard"), _("&Cancel") };
-    int a = ask(modified == 1 ? _("Close Document") : _("Save Documents"), text, go, 3, 2, 2);
-    if (a == 2) return 0;
-    for (int i = 0; a == 0 && i < ndocs; i++) if (doc_unsaved(docs[i]) && save(docs[i]) != 0) return 0;
+    int a = ask(modified == 1 ? _("Close Document") : _("Save Documents"), text, go, 3, single ? 0 : 2, 2);
+    if (a != 0) return a == 1;
+    if (single) return save(single) == 0;
+    for (int i = 0; i < ndocs; i++) if (doc_unsaved(docs[i]) && save(docs[i]) != 0) return 0;
     return 1;
 }
 
@@ -3108,7 +3103,7 @@ static void disk_events(void)
         int in_git = 0;
         if (reason != DISK_DELETED && !doc_modified(d) && !d->auto_reload && d->st.st_ino) {
             char hex[2 * DIGEST_SIZE + 1], dir[PATH_MAX];
-            file_digest_hex(d->digest, hex);
+            base_hex_encode(d->digest, DIGEST_SIZE, hex);
             base_copy_z(dir, sizeof dir, d->path);
             *strrchr(dir, '/') = '\0';
             char *args[] = { "git", "cat-file", "-e", hex, NULL };
@@ -3271,7 +3266,7 @@ static void pointer(const struct pointer_event *e)
     int motion = !e->button && !e->wheel && !e->hwheel && !e->gesture;
     if (!motion || id < HIT_SCROLL || id >= HIT_SCROLL + MAX_SPACES) preview_hide();
     if (!motion || capture != CAP_NONE || switcher_open()) language_hover_set(NULL, 0);
-    if (scroll_dragging(e) || switcher_pointer(id, e)) return;
+    if (capture == CAP_SCROLL ? scroll_pointer(id, e) : switcher_pointer(id, e)) return;
     if (capture == CAP_SPLIT || capture == CAP_SIDEBAR) {
         if (e->button == BTN_LEFT && !e->pressed) capture = CAP_NONE;
         else if (motion) {
@@ -3282,7 +3277,7 @@ static void pointer(const struct pointer_event *e)
     }
     if (e->button == BTN_LEFT && e->pressed) {
         if (sidebar && e->col == SIDE_W && e->row >= 2) { capture = CAP_SIDEBAR; return; }
-        if ((split_drag.split = edit_layout_separator(&view_layout, editor_area(), e->col, e->row, &split_drag.area))) {
+        if ((split_drag.split = edit_layout_locate(view_layout.root, editor_area(), -1, e->col, e->row, &split_drag.area))) {
             capture = CAP_SPLIT; return;
         }
     }

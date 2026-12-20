@@ -16,7 +16,6 @@
 struct extdisplay_encoder;
 
 enum extdisplay_enc_backend {
-    EXTDISPLAY_ENC_NONE = 0,
     EXTDISPLAY_ENC_VAAPI,
     EXTDISPLAY_ENC_NVENC,
     EXTDISPLAY_ENC_SW,
@@ -31,12 +30,11 @@ struct extdisplay_encode_cfg {
     int software_only;           /* 1 -> skip hardware probes (deterministic tests / fallback) */
 };
 
-/* Create an encoder matching cfg. Returns 0 on success, -1 with reason in err. */
+/* Create an encoder matching cfg. Returns the chosen backend, or -1 with reason in err. */
 int extdisplay_encode_open(const struct extdisplay_encode_cfg *cfg,
                            struct extdisplay_encoder **out,
                            char *err, size_t err_size);
 
-enum extdisplay_enc_backend extdisplay_encode_backend(const struct extdisplay_encoder *enc);
 
 /* Encode one upright XRGB8888 (stride_px in 32-bit pixels) frame into a single
  * 4-byte Annex-B access unit owned by enc (valid until the next encode/close).

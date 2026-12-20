@@ -1144,10 +1144,20 @@ ln -s /etc/hostname "$msrc/machines/acme-fw/linked.py"
 printf 'not a package\n' >"$msrc/machines/notes/README"
 block=$(sed -n '/^machines=\/usr\/local\/share\/locachy\/machines$/,/^fi$/p' "$src/make.sh")
 mcheck grep -q 'for pkg in' <<<"$block"
+mcheck grep -q 'install_tree "$stage" "$machines"' <<<"$block"
 prefix="$out/make-prefix"
 mkdir -p "$prefix/machines/stale"
 mlog="$out/make-machines.log"
-printf '%s\n' "$block" | sed "s|^machines=.*|machines=$prefix/machines|" | src="$msrc" sh -eu 2>"$mlog"
+# The block as make.sh runs it: tools/base-library.sh sourced (install_tree,
+# install_file), a build directory of its own ($b, where the folder is made
+# before it is put in place), src the fixture source.
+machines_block() { # BUILD_DIR
+    rm -rf "$1" && mkdir -p "$1"
+    { printf '%s\n' '. "$LOCACHY_BASE_LIBRARY"'
+      printf '%s\n' "$block" | sed "s|^machines=.*|machines=$prefix/machines|"
+    } | LOCACHY_BASE_LIBRARY="$src/tools/base-library.sh" src="$msrc" b="$1" sh -eu
+}
+machines_block "$out/make-b1" 2>"$mlog" || { cat "$mlog"; echo "FAIL make.sh machines block: it failed (its errors above)"; exit 1; }
 for f in "$msrc"/machines/*.conf; do
     mcheck cmp -s "$f" "$prefix/machines/${f##*/}"
     mcheck test "$(stat -c %a "$prefix/machines/${f##*/}")" = 644
@@ -1171,6 +1181,16 @@ mcheck test ! -e "$prefix/machines/stale"
 mcheck grep -q "make: machines/notes: not a driver package or firmware package" "$mlog"
 mcheck grep -q "make: machines/acme-gpu/linked.c: not a regular file; skipped" "$mlog"
 mcheck grep -q "make: machines/acme-fw/linked.py: not a regular file; skipped" "$mlog"
-echo "PASS make.sh installs every profile, driver package and firmware package (755/644), skips non-packages and symlinks"
+# Again with nothing changed: every installed file keeps its inode and ctime
+# (install_file), so process 1's update scan sees no change; a changed one is
+# replaced.
+first=$(find "$prefix/machines" -type f -exec stat -c '%n %i %Z' {} + | sort)
+printf '/* changed */\n' >"$msrc/machines/acme-gpu/src/acme.c"
+machines_block "$out/make-b2" 2>"$mlog" || { cat "$mlog"; echo "FAIL make.sh machines block: the second run failed"; exit 1; }
+second=$(find "$prefix/machines" -type f -exec stat -c '%n %i %Z' {} + | sort)
+mcheck test "$(printf '%s\n' "$first" | grep -v '/acme.c ')" = "$(printf '%s\n' "$second" | grep -v '/acme.c ')"
+mcheck test "$(printf '%s\n' "$first" | grep '/acme.c ')" != "$(printf '%s\n' "$second" | grep '/acme.c ')"
+mcheck cmp -s "$msrc/machines/acme-gpu/src/acme.c" "$prefix/machines/acme-gpu/src/acme.c"
+echo "PASS make.sh installs every profile, driver package and firmware package (755/644), skips non-packages and symlinks; an unchanged file keeps its inode"
 
 echo "PASS test-gpu-hardware.sh: all checks passed."

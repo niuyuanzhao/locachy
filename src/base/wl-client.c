@@ -60,18 +60,8 @@ void *wl_node_listen(void *slot, size_t size, size_t next, int prepend, void *pr
 
 uint32_t argb_blend(uint32_t dst, uint32_t src)
 {
-    uint32_t a = src >> 24, out = 0xFF000000u;
-    if (a == 255) return src;
-    if (a == 0) return dst;
-    for (int s = 0; s < 24; s += 8) {
-        out |= (((src >> s & 255) * a + (dst >> s & 255) * (255 - a) + 127) / 255) << s;
-    }
-    return out;
-}
-
-void wl_noop_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, int32_t value)
-{
-    (void)data; (void)p; (void)time; (void)axis; (void)value;
+    uint32_t a = src >> 24;
+    return a == 255 ? src : a ? 0xFF000000u | theme_mix(dst, src, (int)a) : dst;
 }
 
 void wl_noop_touch_frame(void *data, struct wl_touch *t) { (void)data; (void)t; }
@@ -266,13 +256,6 @@ static int shm_pool_acquire(struct wl_shm *shm, struct wl_shm_buf *pool, size_t 
     return 0;
 }
 
-int wl_shm_pool_acquire(struct wl_shm *shm, struct wl_shm_buf pair[2], int w, int h, uint32_t format,
-                        const char *label, struct wl_shm_buf **out)
-{
-    if (!out) { errno = EINVAL; return -1; }
-    return shm_pool_acquire(shm, pair, 2, w, h, format, label, out);
-}
-
 static void commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
                           int lw, int lh, const int damage[4])
 {
@@ -373,6 +356,15 @@ static int cursor_geometry(const struct wl_cursor_image *image, int scale, int l
     *x = (int)(image->hotspot_x / scale);
     *y = (int)(image->hotspot_y / scale);
     return scale;
+}
+
+void wl_cursor_close(struct wl_cursor_state *st)
+{
+    if (!st) return;
+    if (st->viewport) wp_viewport_destroy(st->viewport);
+    if (st->surface) wl_surface_destroy(st->surface);
+    if (st->theme) wl_cursor_theme_destroy(st->theme);
+    *st = (struct wl_cursor_state){0};
 }
 
 void wl_cursor_apply(struct wl_cursor_state *st, struct wl_shm *shm, struct wl_pointer *p, uint32_t serial,
@@ -532,22 +524,21 @@ struct wl_surface *wl_scaled_surface_create(struct wl_compositor *compositor,
                                             struct wp_fractional_scale_manager_v1 *scale_mgr,
                                             struct wp_viewporter *viewporter, struct wp_fractional_scale_v1 **fscale,
                                             struct wp_viewport **viewport,
-                                            const struct wp_fractional_scale_v1_listener *listener, void *data)
+                                            const struct wp_fractional_scale_v1_listener *listener, void *data,
+                                            int integer_viewport)
 {
     *fscale = NULL;
     *viewport = NULL;
     struct wl_surface *surf = compositor ? wl_compositor_create_surface(compositor) : NULL;
-    if (!surf || !scale_mgr || !viewporter) return surf;
-    *fscale = wp_fractional_scale_manager_v1_get_fractional_scale(scale_mgr, surf);
-    *viewport = wp_viewporter_get_viewport(viewporter, surf);
-    if (!*fscale || !*viewport) {
-        if (*fscale) wp_fractional_scale_v1_destroy(*fscale);
-        if (*viewport) wp_viewport_destroy(*viewport);
+    if (!surf || !viewporter) return surf;
+    if (scale_mgr) *fscale = wp_fractional_scale_manager_v1_get_fractional_scale(scale_mgr, surf);
+    if (*fscale || integer_viewport) *viewport = wp_viewporter_get_viewport(viewporter, surf);
+    if (*fscale && !*viewport) {
+        wp_fractional_scale_v1_destroy(*fscale);
         *fscale = NULL;
-        *viewport = NULL;
-    } else if (listener) {
-        wp_fractional_scale_v1_add_listener(*fscale, listener, data);
+        if (integer_viewport) *viewport = wp_viewporter_get_viewport(viewporter, surf);
     }
+    if (*fscale && listener) wp_fractional_scale_v1_add_listener(*fscale, listener, data);
     return surf;
 }
 #else

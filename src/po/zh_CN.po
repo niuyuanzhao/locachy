@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-19 08:16-0500\n"
+"POT-Creation-Date: 2026-12-19 10:14-0500\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -1005,6 +1005,241 @@ msgstr "剪贴板粘贴内容已被截断。"
 #: base/ui.c
 msgid "Input is too long; nothing was added."
 msgstr "输入过长，未添加任何内容。"
+
+#. TRANSLATORS: top bar, under "Update": programs still on the old version; keep short.
+#: base/update-state.c
+#, c-format
+msgid "%d to reopen"
+msgid_plural "%d to reopen"
+msgstr[0] "%d 个待重开"
+
+#. TRANSLATORS: top bar, under "Update"; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "services restarted"
+msgstr "服务已重启"
+
+#. TRANSLATORS: top bar, under "Update": automatic restart is off; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "at next restart"
+msgstr "重启后生效"
+
+#. TRANSLATORS: top bar, under "Update": how many things it waits for; keep short.
+#: base/update-state.c
+#, c-format
+msgid "waiting for %d"
+msgid_plural "waiting for %d"
+msgstr[0] "在等 %d 项"
+
+#. TRANSLATORS: top bar, under "Update"; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "pending"
+msgstr "即将生效"
+
+#. TRANSLATORS: top bar, under "Update"; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "switching"
+msgstr "正在切换"
+
+#. TRANSLATORS: top bar, under "Update"; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "failed"
+msgstr "失败"
+
+#. TRANSLATORS: top bar, under "Update": its state file says nothing known; keep short.
+#: base/update-state.c
+msgctxt "update"
+msgid "state unknown"
+msgstr "状态不明"
+
+#. TRANSLATORS: top bar block title while an update takes effect; keep very short.
+#: base/update-state.c
+msgctxt "panel"
+msgid "Update"
+msgstr "更新"
+
+#: base/update-state.c
+msgid "a system job"
+msgstr "一个系统任务"
+
+#: base/update-state.c
+#, c-format
+msgid "system job %s"
+msgstr "系统任务 %s"
+
+#: base/update-state.c
+msgid "a screen handover"
+msgstr "一次屏幕交接"
+
+#: base/update-state.c
+#, c-format
+msgid "screen handover (%s)"
+msgstr "屏幕交接（%s）"
+
+#: base/update-state.c
+#, c-format
+msgid "lock screen (%s)"
+msgstr "锁屏（%s）"
+
+#: base/update-state.c
+msgid "the lock screen"
+msgstr "锁屏"
+
+#: base/update-state.c
+msgid "a program"
+msgstr "一个程序"
+
+#: base/update-state.c
+#, c-format
+msgid "program %s"
+msgstr "程序 %s"
+
+#: base/update-state.c
+msgid "a container"
+msgstr "一个容器"
+
+#: base/update-state.c
+#, c-format
+msgid "container %s"
+msgstr "容器 %s"
+
+#: base/update-state.c
+#, c-format
+msgid "SSH session (%s)"
+msgstr "SSH 会话（%s）"
+
+#: base/update-state.c
+msgid "an SSH session"
+msgstr "一个 SSH 会话"
+
+#: base/update-state.c
+msgid "a compute environment"
+msgstr "一个计算环境"
+
+#: base/update-state.c
+#, c-format
+msgid "compute environment %s"
+msgstr "计算环境 %s"
+
+#: base/update-state.c
+#, c-format
+msgid ""
+"Update: services restarted (%s). Still on the old version until reopened: %s."
+msgstr "更新：已重启服务（%s）。这些程序重新打开前仍是旧版本：%s。"
+
+#: base/update-state.c
+#, c-format
+msgid "Update: services restarted (%s)."
+msgstr "更新：已重启服务（%s）。"
+
+#: base/update-state.c
+#, c-format
+msgid "Update: still on the old version until reopened: %s."
+msgstr "更新：这些程序重新打开前仍是旧版本：%s。"
+
+#: base/update-state.c
+msgid "Update: services restarted."
+msgstr "更新：服务已重启。"
+
+#: base/update-state.c
+msgid ""
+"Update: a new process 1 is installed; it takes effect when you restart "
+"(automatic restart is off: Settings, Software Update)."
+msgstr "更新：已装好新的进程 1，重启后生效（自动重启已关闭：设置，软件更新）。"
+
+#: base/update-state.c
+#, c-format
+msgid ""
+"Update: process 1 is replaced in place once these end; nothing closes. "
+"Waiting for: %s."
+msgstr "更新：这些结束后就原地换上新的进程 1，什么都不会关闭。正在等：%s。"
+
+#: base/update-state.c
+msgid "Update: process 1 is replaced in place; nothing closes."
+msgstr "更新：将原地换上新的进程 1，什么都不会关闭。"
+
+#: base/update-state.c
+#, c-format
+msgid "kernel %s installed (running %s)"
+msgstr "已装好内核 %s（正在运行 %s）"
+
+#: base/update-state.c
+#, c-format
+msgid "service %s changed (it does not restart while you work)"
+msgstr "服务 %s 有变化（它不能在你使用时重启）"
+
+#: base/update-state.c
+msgid "a new kernel is installed"
+msgstr "已装好新内核"
+
+#: base/update-state.c
+msgid "a fast switch"
+msgstr "快速切换"
+
+#: base/update-state.c
+msgid "a restart"
+msgstr "重启"
+
+#: base/update-state.c
+#, c-format
+msgid "a full restart (%s)"
+msgstr "完整重启（%s）"
+
+#: base/update-state.c
+msgid "a full restart"
+msgstr "完整重启"
+
+#: base/update-state.c
+#, c-format
+msgid "Update: restarting now, by %s."
+msgstr "更新：正在重启（%s）。"
+
+#: base/update-state.c
+msgid "Update: replacing process 1 in place now; nothing closes."
+msgstr "更新：正在原地换上新的进程 1，什么都不会关闭。"
+
+#: base/update-state.c
+msgid "a restart is needed"
+msgstr "需要重启"
+
+#: base/update-state.c
+#, c-format
+msgid ""
+"Update: %s; it takes effect when you restart (automatic restart is off: "
+"Settings, Software Update)."
+msgstr "更新：%s，重启后生效（自动重启已关闭：设置，软件更新）。"
+
+#: base/update-state.c
+#, c-format
+msgid "Update: %s; %s once nothing of yours is open. Waiting for: %s."
+msgstr "更新：%s，等你打开的东西都关掉后%s。正在等：%s。"
+
+#: base/update-state.c
+#, c-format
+msgid "Update: %s; %s as soon as nothing of yours is open."
+msgstr "更新：%s，你打开的东西一关掉就%s。"
+
+#: base/update-state.c
+#, c-format
+msgid "Update failed: %s"
+msgstr "更新失败：%s"
+
+#: base/update-state.c
+msgid "Update failed; no reason was recorded."
+msgstr "更新失败，没有记录原因。"
+
+#: base/update-state.c
+#, c-format
+msgid "Update state unknown: \"%s\" is not a state this version knows."
+msgstr "更新状态不明：这个版本不认识“%s”这种状态。"
+
+#: base/update-state.c
+msgid "Update state unknown: its file has no state line or cannot be read."
+msgstr "更新状态不明：状态文件里没有 state 这一行，或者无法读取。"
 
 #. TRANSLATORS: link/modules.json, module desktop
 #: po/modules.json.c
@@ -9342,6 +9577,22 @@ msgstr "应用预设模板：%s；更新来源：%s"
 msgid "local package %.180s"
 msgstr "本地软件包 %.180s"
 
+#. TRANSLATORS: packages, after a job: process 1 has not written the update's state since.
+#: progs/packages.c
+msgid ""
+"After the update: still being checked (process 1 looks once the job has "
+"ended)."
+msgstr "更新之后：仍在检查（任务结束后进程 1 才会查看）。"
+
+#: progs/packages.c
+msgid "After the update: all of it is in effect; nothing waits."
+msgstr "更新之后：已全部生效，没有要等的。"
+
+#: progs/packages.c
+#, c-format
+msgid "After the update: no update state recorded (%s is missing)."
+msgstr "更新之后：没有记录更新状态（%s 不存在）。"
+
 #: progs/packages.c
 #, c-format
 msgid "Cannot start %s."
@@ -14297,6 +14548,52 @@ msgid ""
 msgstr "向已配对设备共享本机游戏手柄（绝不共享键盘或鼠标）。"
 
 #: progs/settings.c
+msgid "All by themselves"
+msgstr "全部自动"
+
+#: progs/settings.c
+msgid ""
+"Updates take effect by themselves: services at once, process 1 in place, a "
+"system restart once nothing of yours is open."
+msgstr "更新自动生效：服务立即重启，进程 1 原地换新，你打开的东西都关掉后重启系统。"
+
+#: progs/settings.c
+msgid ""
+"Only services restart by themselves; process 1 and a new kernel wait for a "
+"restart by hand."
+msgstr "只自动重启服务；进程 1 和新内核等你手动重启。"
+
+#: progs/settings.c
+msgid "Services only"
+msgstr "仅服务"
+
+#: progs/settings.c
+msgid "Nothing restarts by itself; what an update still needs is shown."
+msgstr "什么都不自动重启；更新还差什么会显示出来。"
+
+#: progs/settings.c
+msgid "Off (shown only)"
+msgstr "关闭（只显示）"
+
+#: progs/settings.c
+msgid ""
+"A system restart switches to the new kernel directly, without the firmware, "
+"where this machine allows it."
+msgstr "重启系统时直接切到新内核，不经过固件（在这台机器允许时）。"
+
+#: progs/settings.c
+msgid "Fast switch (kexec)"
+msgstr "快速切换（kexec）"
+
+#: progs/settings.c
+msgid "A system restart goes through the firmware, as a reboot does."
+msgstr "重启系统时经过固件，和普通重启一样。"
+
+#: progs/settings.c
+msgid "Full restart"
+msgstr "完整重启"
+
+#: progs/settings.c
 msgid "Auto"
 msgstr "自动"
 
@@ -17689,6 +17986,26 @@ msgstr "已安装的应用预设模板：在 packages 中按 c 检查是否有�
 #: progs/settings.c
 msgid "CPU build optimization"
 msgstr "CPU 编译指令集优化"
+
+#: progs/settings.c
+msgid ""
+"Left/Right: what restarts by itself after an update; what is still pending "
+"shows on the top bar and home."
+msgstr "左右键：更新后哪些会自动重启；还没生效的部分显示在顶栏和主页上。"
+
+#: progs/settings.c
+msgid "Updates take effect"
+msgstr "更新生效方式"
+
+#: progs/settings.c
+msgid ""
+"Left/Right: how the system restarts for a new kernel or message bus, once "
+"nothing of yours is open."
+msgstr "左右键：新内核或消息总线需要重启系统时，等你打开的东西都关掉后用哪种方式重启。"
+
+#: progs/settings.c
+msgid "System restart for updates"
+msgstr "更新所需的系统重启"
 
 #: progs/settings.c
 msgid "Enter: rank the mirrors from here again (reflector, rate-mirrors)."
@@ -21684,9 +22001,6 @@ msgstr "无批注"
 #~ msgid "%s free"
 #~ msgstr "剩余 %s"
 
-#~ msgid "free space unknown"
-#~ msgstr "剩余空间未知"
-
 #, c-format
 #~ msgid "%.32s [%s] (%s, %s)"
 #~ msgstr "%.32s [%s]（%s，%s）"
@@ -21755,9 +22069,6 @@ msgstr "无批注"
 
 #~ msgid "Auto (off with gpu-unlock on 580xx)"
 #~ msgstr "自动（580xx 开启解锁时关闭 GSP）"
-
-#~ msgid "Off (580xx only)"
-#~ msgstr "关闭（仅 580xx）"
 
 #, c-format
 #~ msgid "installed %s %.24s  (Enter: apply)"
@@ -22378,10 +22689,6 @@ msgstr "无批注"
 #, c-format
 #~ msgid "Press Delete again to remove env '%.40s'."
 #~ msgstr "再次按 Delete 删除环境 '%.40s'。"
-
-#, c-format
-#~ msgid "Removed environment '%.40s'."
-#~ msgstr "已删除环境 '%.40s'。"
 
 #, c-format
 #~ msgid "Stop job failed: %.120s"

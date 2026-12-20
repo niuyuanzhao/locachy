@@ -49,7 +49,6 @@ uint32_t argb_blend(uint32_t dst, uint32_t src);
 
 /* A pointer's axis events for a program that scrolls nowhere (the same
  * signature as wl_pointer_listener.axis, which takes a wl_fixed_t). */
-void wl_noop_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, int32_t value);
 void wl_noop_touch_frame(void *data, struct wl_touch *t);
 
 /* Try the default display at most retries times, waiting step_ms between failures. */
@@ -85,9 +84,6 @@ struct wl_shm_buf {
     int reserved;            /* acquired for painting, but not yet committed */
 };
 
-/* Returns 0 and sets out, 1 when both slots are held, or -1 on error. */
-int wl_shm_pool_acquire(struct wl_shm *shm, struct wl_shm_buf pair[2], int w, int h, uint32_t format,
-                        const char *label, struct wl_shm_buf **out);
 void wl_shm_buf_free_pair(struct wl_shm_buf bufs[2]);
 
 struct wl_shm_frame_spec {
@@ -148,6 +144,8 @@ struct wl_cursor_state {
 void wl_cursor_apply(struct wl_cursor_state *st, struct wl_shm *shm, struct wl_pointer *p, uint32_t serial,
                      uint32_t scale120, const char *const *names);
 
+void wl_cursor_close(struct wl_cursor_state *st);
+
 /* Prepare one display read (0), report pending callbacks (1), or fail (-1).
  * Only 0 requires exactly one finish; neither function dispatches callbacks. */
 int wl_poll_prepare(struct wl_display *display, struct pollfd *slot);
@@ -187,14 +185,13 @@ struct wl_xkb_keyboard {
 };
 extern const struct wl_keyboard_listener wl_xkb_keyboard_listener;
 
-/* A surface drawn at the screen's fractional scale and shown at its logical
- * size: its wp_fractional_scale_v1 (listener with data) and wp_viewport,
- * both or neither (without both managers, or when either cannot be made).
- * NULL when the compositor gives no surface. */
+/* Create the surface and its paired fractional-scale objects when possible.
+ * With integer_viewport, keep a viewport even without fractional scale. */
 struct wl_surface *wl_scaled_surface_create(struct wl_compositor *compositor,
                                             struct wp_fractional_scale_manager_v1 *scale_mgr,
                                             struct wp_viewporter *viewporter, struct wp_fractional_scale_v1 **fscale,
                                             struct wp_viewport **viewport,
-                                            const struct wp_fractional_scale_v1_listener *listener, void *data);
+                                            const struct wp_fractional_scale_v1_listener *listener, void *data,
+                                            int integer_viewport);
 
 #endif

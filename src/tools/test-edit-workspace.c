@@ -39,7 +39,7 @@ int main(int argc, char **argv)
     CHECK(top > lower.y && top + height <= lower.y + lower.h - 1);
     draw();
     CHECK(ui_hit_at(lower.x + 1, lower.y) >= HIT_TAB);
-    struct edit_split *separator = edit_layout_separator(&view_layout, editor_area(), 5, lower.y - 1, NULL);
+    struct edit_split *separator = edit_layout_locate(view_layout.root, editor_area(), -1, 5,lower.y - 1, NULL);
     CHECK(separator && !separator->vertical);
     int old = separator->ratio;
     point(5, lower.y - 1, BTN_LEFT, 1, 1);

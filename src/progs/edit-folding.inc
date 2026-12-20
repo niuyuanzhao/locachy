@@ -96,7 +96,7 @@ static inline struct edit_folding *fold_sync(const struct tab *t)
         return f;
     }
     uint64_t epoch = syntax_epoch(s);
-    if (f->source == s && f->lang == syntax_lang(s) && f->epoch == epoch && f->live) return f;
+    if (f->source == s && f->lang == t->doc->lang && f->epoch == epoch && f->live) return f;
     const struct syntax_fold *ranges = NULL;
     size_t count = syntax_folds(s, &t->doc->buf, &ranges);
     struct syntax_fold *copy = count ? malloc(count * sizeof *copy) : NULL;
@@ -108,7 +108,7 @@ static inline struct edit_folding *fold_sync(const struct tab *t)
         return f;
     }
     if (count) memcpy(copy, ranges, count * sizeof *copy);
-    if (f->source == s && f->lang == syntax_lang(s)) {
+    if (f->source == s && f->lang == t->doc->lang) {
         size_t old = 0;
         for (size_t i = 0; i < count; i++) {
             while (old < f->count && f->ranges[old].start_byte < copy[i].start_byte) old++;
@@ -119,7 +119,7 @@ static inline struct edit_folding *fold_sync(const struct tab *t)
     free(f->ranges); free(f->closed); free(f->hidden);
     f->ranges = copy; f->closed = closed; f->hidden = hidden;
     f->count = count; f->nhidden = 0;
-    f->source = s; f->epoch = epoch; f->lang = syntax_lang(s); f->live = 1;
+    f->source = s; f->epoch = epoch; f->lang = t->doc->lang; f->live = 1;
     fold_hidden_rebuild(f, NULL);
     return f;
 }

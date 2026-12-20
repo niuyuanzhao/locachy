@@ -78,8 +78,8 @@ int edit_layout_remove(struct edit_layout *layout, int view)
     return 0;
 }
 
-static struct edit_split *locate(struct edit_split *s, struct edit_rect area, int view,
-                                 int x, int y, struct edit_rect *out)
+struct edit_split *edit_layout_locate(struct edit_split *s, struct edit_rect area, int view,
+                                      int x, int y, struct edit_rect *out)
 {
     if (!s) return NULL;
     int by_point = view < 0;
@@ -94,24 +94,12 @@ static struct edit_split *locate(struct edit_split *s, struct edit_rect area, in
         if (s->vertical) { a.w = first; b.x += first + (full > 0); b.w = usable - first; }
         else { a.h = first; b.y += first + (full > 0); b.h = usable - first; }
         if (!by_point || (s->vertical ? x != a.x + a.w : y != a.y + a.h)) {
-            struct edit_split *found = locate(s->first, a, view, x, y, out);
-            return found ? found : locate(s->second, b, view, x, y, out);
+            struct edit_split *found = edit_layout_locate(s->first, a, view, x, y, out);
+            return found ? found : edit_layout_locate(s->second, b, view, x, y, out);
         }
     }
     if (out) *out = area;
     return s;
-}
-
-int edit_layout_rect(const struct edit_layout *layout, int view, struct edit_rect area, struct edit_rect *out)
-{
-    if (view == -1 && layout->root && layout->root->view == -1) { *out = area; return 1; }
-    return view >= 0 && locate(layout->root, area, view, 0, 0, out) != NULL;
-}
-
-struct edit_split *edit_layout_separator(struct edit_layout *layout, struct edit_rect area, int x, int y,
-                                         struct edit_rect *split_area)
-{
-    return locate(layout->root, area, -1, x, y, split_area);
 }
 
 void edit_layout_resize(struct edit_split *s, struct edit_rect area, int x, int y, int minimum)

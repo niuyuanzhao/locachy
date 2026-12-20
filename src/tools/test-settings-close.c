@@ -150,7 +150,7 @@ int main(void)
 {
     /* No job: the close is q's. */
     assert(close_read('q') == 0 && !closing);
-    assert(close_read(K_CLOSE) == 1 && closing && close_due() && kept == 0);
+    assert(close_read(K_CLOSE) == 1 && closing && kept == 0);
     puts("PASS with no job running the close leaves at once, as q does");
 
     /* A package transaction: asked of the queue, which runs it; the close
@@ -159,7 +159,7 @@ int main(void)
     jobs_double_ended = 0;
     start_pkg_job("install", "tailscale");
     assert(pkg_job == 7001 && !strcmp(jobs_double_last, "pkg-install tailscale"));
-    assert(close_read(K_CLOSE) && closing && close_due() && kept == 0);
+    assert(close_read(K_CLOSE) && closing && kept == 0);
     poll_settings_jobs(&pkg_job);
     assert(pkg_job == 7001); /* still running: it is the queue's, not the window's */
     closing = 0;
@@ -195,7 +195,7 @@ int main(void)
     adopt_jobs();
     assert(tpm_job == 7101);
     closing = 0;
-    assert(close_read(K_CLOSE) && close_due());
+    assert(close_read(K_CLOSE) && closing);
     puts("PASS settings adopts active TPM jobs before queued Secure Boot and closes without cancelling them");
 
     /* A new run of settings: the queue's jobs it asked for that have not
@@ -230,10 +230,10 @@ int main(void)
     start_pkg_job("remove", "tailscale");
     char text[64] = "abc";
     keys_in = (const int[]){ 'x', K_CLOSE };
-    assert(prompt_as("Name: ", text, sizeof text, 0) == 0 && closing && kept == 0 && close_due());
+    assert(ui_prompt_ask(&settings_prompt, "Name: ", text, sizeof text, 0) == UI_FORM_QUIT && closing && kept == 0);
     closing = 0;
     keys_in = (const int[]){ K_CLOSE };
-    assert(prompt("Name: ", text, sizeof text) == 0 && closing && kept == 0 && close_due());
+    assert(prompt("Name: ", text, sizeof text) == 0 && closing && kept == 0);
     puts("PASS a question cancelled by the close: due at once, under a job too");
 
     /* Wayland window mode: in_term spawns TERM_BIN directly (no base_call) with
@@ -268,7 +268,7 @@ int main(void)
     poll_key = K_CLOSE;
     char *const sleep_cmd[] = { "sleep", NULL };
     (void)in_term(sleep_cmd);
-    assert(closing && close_due());
+    assert(closing);
     unsetenv("LOCACHY_BACKEND");
     unsetenv("LOCACHY_WINDOW_READY_FD");
     unsetenv("LOCACHY_REQUEST_FD");

@@ -9,8 +9,9 @@
 # make-root.sh always builds the whole system, so it is not used. LOCachy's
 # part comes from this tree, installed as make-root.sh and make.sh install it:
 # link/install-pkg-tools (the link/locachy_*.py helpers), tailnet-ssh-client
-# and locachy-compute. The guest boots its own kernel with a busybox
-# initramfs that mounts what LOCachy's process 1 mounts (init/init.c), then
+# with its PAM service (pam.d/locachy-tailnet-ssh) and locachy-compute. The
+# guest boots its own kernel with a busybox initramfs that mounts what
+# LOCachy's process 1 mounts (init/init.c), then
 # switch_root starts the init= program, the test, as process 1.
 #
 # Needs Linux, uid 0 (root of a user namespace is enough, as in a compute
@@ -92,6 +93,8 @@ s=$root/usr/local/src/locachy
 mkdir -p "$s/tools"
 cp -r "$src/link" "$src/packages" "$s/"
 install -m 755 "$src/tools/test-tailnet-ssh.py" "$s/tools/test-tailnet-ssh.py"
+# install-pkg-tools installs through the base library's install_file.
+install -m 644 "$src/tools/base-library.sh" "$s/tools/base-library.sh"
 if ! chroot "$root" sh /usr/local/src/locachy/link/install-pkg-tools /usr/local/src/locachy \
         >"$work/install.log" 2>&1 </dev/null; then
     tail -n 20 "$work/install.log" >&2
@@ -102,6 +105,7 @@ BUILD
     fail "the guest's root was not made (the reason is above)"
 # As make.sh installs them.
 install -m 755 "$src/link/tailnet-ssh-client" "$root/usr/local/lib/locachy/tailnet-ssh-client"
+install -D -m 644 "$src/link/pam.d/locachy-tailnet-ssh" "$root/etc/pam.d/locachy-tailnet-ssh"
 install -m 755 "$src/link/locachy-compute" "$root/usr/local/bin/locachy-compute"
 # As make-root.sh leaves them: the API mount points empty, a resolver file of
 # the root's own (the test writes it; a symlink to systemd-resolved's would not do).

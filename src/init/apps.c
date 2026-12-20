@@ -24,6 +24,7 @@
 #include "file-io.h"
 #include "internal.h"
 #include "apps.h"
+#include "reexec.h"
 #include "session.h"
 
 #define MAX_APPS 48
@@ -169,7 +170,7 @@ static void apps_session_close(int owner)
     if (caps_owner == owner) { caps_owner = -1; init_session_caps_release(); }
     struct session_owner *o = &owners[owner];
     close(o->fd);
-    close(o->directory);
+    if (o->directory >= 0) close(o->directory);
     if (o->pidfd >= 0) close(o->pidfd);
     memset(o, 0, sizeof *o);
 }
@@ -1059,7 +1060,7 @@ void apps_tick(void)
                 app->ready_fd = -1;
                 if (n > 0) {
                     app->seen_ready = 1;
-                    if (app->session_owner >= 0) apps_session_bind(app->session_owner, app->launcher.pid);
+                    apps_session_bind(app->session_owner, app->launcher.pid);
                 } else if (app->launcher.pid && phases[app->phase].visible == APP_STARTING) {
                     failure(app, "no window was shown; inspect " APP_RUN "/%.63s.log", app->name);
                     cg_kill(app);
@@ -1208,6 +1209,101 @@ static int app_request(struct app *app, enum app_action action, const char *targ
         return 0;
     }
     return answer(why, size, 0, "%s accepted", actions[starting ? APP_ACT_START : action]);
+}
+
+/* Across process 1's re-exec only what runs is kept: an operation in flight
+ * (apps_busy) holds the re-exec back, so the phase is idle, no job runs and
+ * no window request waits. Generations start again at zero. */
+static const struct reexec_field app_fields[] = {
+    REEXEC_MEMBER(struct app, name, "name", 's'),
+    REEXEC_MEMBER(struct app, launcher.pid, "launcher", 'i'),
+    REEXEC_MEMBER(struct app, own_tor, "own_tor", 'i'),
+    REEXEC_MEMBER(struct app, seat_suspend, "seat_suspend", 'i'),
+    REEXEC_MEMBER(struct app, error, "error", 's'),
+    REEXEC_MEMBER(struct app, target, "target", 's'),
+    REEXEC_MEMBER(struct app, ready_fd, "ready_fd", 'f'),
+    REEXEC_MEMBER(struct app, request_fd, "request_fd", 'f'),
+    REEXEC_MEMBER(struct app, seen_ready, "seen_ready", 'i'),
+    REEXEC_MEMBER(struct app, session_owner, "session_owner", 'i'),
+};
+static const struct reexec_field owner_fields[] = { /* the socket first, the cgroup last of the descriptors */
+    REEXEC_MEMBER(struct session_owner, fd, "fd", 'f'),
+    REEXEC_MEMBER(struct session_owner, pidfd, "pidfd", 'f'),
+    REEXEC_MEMBER(struct session_owner, directory, "directory", 'f'),
+    REEXEC_MEMBER(struct session_owner, pid, "pid", 'i'),
+    REEXEC_MEMBER(struct session_owner, epoch, "epoch", 'q'),
+    REEXEC_MEMBER(struct session_owner, inhibited, "inhibited", 'i'),
+    REEXEC_MEMBER(struct session_owner, allowed, "allowed", 'i'),
+    REEXEC_MEMBER(struct session_owner, cancelled, "cancelled", 'i'),
+    REEXEC_MEMBER(struct session_owner, holding, "holding", 'i'),
+    REEXEC_MEMBER(struct session_owner, cgroup, "cgroup", 's'),
+};
+static const struct reexec_field apps_globals[] = {
+    REEXEC_VAR(caps_owner, "caps_owner", 'i'),
+    REEXEC_VAR(sessions_locked, "sessions_locked", 'i'),
+};
+
+void apps_reexec_save(FILE *out)
+{
+    char object[24];
+    for (int i = 0; i < count; i++) {
+        snprintf(object, sizeof object, "a.%d", i);
+        reexec_put(out, object, app_fields, REEXEC_COUNT(app_fields), &apps[i]); /* the name first */
+        if (apps[i].native) fprintf(out, "%s.program=%s\n", object, apps[i].native->program);
+    }
+    for (int i = 0; i < MAX_OWNERS; i++) {
+        if (!owners[i].used) continue;
+        snprintf(object, sizeof object, "w.%d", i);
+        reexec_put(out, object, owner_fields, REEXEC_COUNT(owner_fields), &owners[i]); /* the descriptor first */
+    }
+    reexec_put(out, "apps", apps_globals, REEXEC_COUNT(apps_globals), NULL);
+}
+
+int apps_reexec_line(const char *object, const char *key, const char *value)
+{
+    static signed char slot[MAX_APPS]; /* the record's number -> apps[], from its name; 0: none */
+    char *end;
+    if (!strcmp(object, "apps")) {
+        reexec_get(key, value, apps_globals, REEXEC_COUNT(apps_globals), NULL);
+        return 1;
+    }
+    if ((object[0] != 'a' && object[0] != 'w') || object[1] != '.') return 0;
+    long n = strtol(object + 2, &end, 10);
+    if (end == object + 2 || *end || n < 0 || n >= (object[0] == 'a' ? MAX_APPS : MAX_OWNERS)) return 1;
+    if (object[0] == 'w') {
+        struct session_owner *o = &owners[n];
+        if (!strcmp(key, "fd")) *o = (struct session_owner){ .fd = -1, .directory = -1, .pidfd = -1 };
+        else if (!o->used) return 1;
+        reexec_get(key, value, owner_fields, REEXEC_COUNT(owner_fields), o);
+        o->used = o->fd >= 0;
+        if (o->used && o->directory < 0 && !strcmp(key, "directory")) {
+            say("apps: session owner %ld: its cgroup is not open; closed", n);
+            apps_session_close((int)n);
+        }
+        return 1;
+    }
+    if (!strcmp(key, "name")) {
+        struct app *app = NULL;
+        if (base_valid_app_name(value, 1)) {
+            app = lookup(value);
+            if (!app && count < MAX_APPS) app = app_slot_init(value, NULL);
+        }
+        slot[n] = app ? (signed char)(app - apps + 1) : 0;
+        return 1;
+    }
+    if (!slot[n]) return 1;
+    struct app *app = &apps[slot[n] - 1];
+    if (!strcmp(key, "program")) app->native = base_native_find(value);
+    else reexec_get(key, value, app_fields, REEXEC_COUNT(app_fields), app);
+    return 1;
+}
+
+void apps_open_each(void (*each)(void *ctx, const char *kind, const char *name), void *ctx)
+{
+    discover();
+    for (int i = 0; i < count; i++)
+        if (apps[i].launcher.pid || cg_read(&apps[i]).populated != 0)
+            each(ctx, apps[i].native ? "program" : "container", apps[i].name);
 }
 
 int apps_reap(pid_t pid, int status)

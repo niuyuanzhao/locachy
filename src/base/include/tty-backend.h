@@ -58,8 +58,6 @@ int tty_backend_wanted(void);
 void tty_backend_forbid_auto(void);
 /* Active mode: TTY_MODE_NONE (0) when closed, else PIXEL_KITTY / PIXEL_SIXEL / CELL. */
 int tty_backend_active(void);
-int tty_backend_pixel_mode(void);
-int tty_backend_cell_mode(void);
 
 /* Open the terminal transport, probe capabilities, and initialize either the
  * pixel framebuffer (calling resize(w, h, scale)) or the cell grid (calling

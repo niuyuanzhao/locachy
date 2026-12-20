@@ -231,6 +231,39 @@ class Tpm(unittest.TestCase):
             self.assertEqual(tpm.cmd_pending(), 1)
         self.assertIn(([str(boot), "--luks"], {}), self.calls)
 
+    def test_enroll_clear_and_pending_rewrite_the_boot_target_even_when_the_rebuild_fails(self):
+        # The boot target's kexec lines follow the bindings (PCR 11 rules kexec
+        # out) through the shared writer, before the image is made again.
+        boot = Path(self.tmp.name) / "locachy-boot"
+        boot.write_text("fixture")
+        self.patch("LOCACHY_BOOT", boot)
+        self.failing.add(str(boot))
+        writer = ["bash", "-c", '. "$1" && locachy_boot_target', "locachy-tpm", str(tpm.RC_LIBRARY)]
+        for command in (["enroll", "--passphrase-stdin", "/dev/root"], ["clear", "/dev/root"]):
+            self.calls.clear()
+            with self.subTest(command=command), \
+                    mock.patch.object(sys, "argv", ["locachy-tpm"] + command), \
+                    mock.patch.object(sys, "stdin", io.StringIO("pw\n")), \
+                    mock.patch.object(tpm.os, "geteuid", lambda: 0), \
+                    mock.patch.object(tpm, "tpm_info", lambda: (2, "/dev/tpm0")), self.quiet():
+                self.assertEqual(tpm.main(), 1)
+                commands = [c for c, _ in self.calls]
+                self.assertIn(writer, commands)
+                self.assertLess(commands.index(writer), commands.index([str(boot), "--luks"]))
+        self.calls.clear()
+        with self.quiet():
+            tpm.prepare_pending(["/dev/root"], {"/dev/root": ("passphrase", "pw")})
+            self.assertEqual(tpm.cmd_pending(), 1)
+        self.assertIn(writer, [c for c, _ in self.calls])
+        # A failing writer fails the command too, with the image made.
+        self.failing.discard(str(boot))
+        self.failing.add("bash")
+        self.calls.clear()
+        with mock.patch.object(sys, "argv", ["locachy-tpm", "clear", "/dev/root"]), \
+                mock.patch.object(tpm.os, "geteuid", lambda: 0), self.quiet():
+            self.assertEqual(tpm.main(), 1)
+        self.assertIn(([str(boot), "--luks"], {}), self.calls)
+
     def test_no_pcr_key_no_enrollment(self):
         tpm.PCR_PUBLIC.unlink()
         with self.assertRaisesRegex(RuntimeError, "no PCR key"):

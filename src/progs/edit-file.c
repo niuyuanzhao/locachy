@@ -96,11 +96,6 @@ static void blob_digest(const void *data, size_t len, const char *path, uint8_t 
 void file_blob_digest(const void *data, size_t len, uint8_t out[DIGEST_SIZE]) { blob_digest(data, len, NULL, out, NULL); }
 int file_digest(const char *path, uint8_t digest[DIGEST_SIZE]) { int err = 0; blob_digest(NULL, 0, path, digest, &err); return err; }
 
-void file_digest_hex(const uint8_t d[DIGEST_SIZE], char out[2 * DIGEST_SIZE + 1])
-{
-    for (int i = 0; i < DIGEST_SIZE; i++) snprintf(out + 2 * i, 3, "%02x", d[i]);
-}
-
 size_t file_normalize_lf(char *text, size_t n, int unicode_seps, int *eol_out)
 {
     size_t o = 0;
@@ -364,9 +359,4 @@ const char *file_encoding_name(const struct file_format *f)
         [ENC_GB18030] = "GB18030", [ENC_LATIN1] = "ISO-8859-1", [ENC_WINDOWS1252] = "WINDOWS-1252",
     };
     return (unsigned)f->encoding < ENC_COUNT ? names[f->encoding] : "UTF-8";
-}
-
-const char *file_eol_name(int eol)
-{
-    return eol == EOL_CRLF ? "CRLF" : eol == EOL_CR ? "CR" : "LF";
 }

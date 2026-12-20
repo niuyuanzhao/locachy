@@ -46,19 +46,16 @@ typedef struct {
 } EdLspConfig;
 
 typedef struct {
-    gboolean completion, signature, hover, definition, declaration, type_definition;
-    gboolean implementation, references, document_symbols, workspace_symbols;
-    gboolean highlight, code_action, rename, prepare_rename, formatting;
-    gboolean range_formatting, on_type_formatting, completion_resolve, action_resolve;
+    gboolean completion, signature, prepare_rename, formatting;
+    gboolean on_type_formatting, completion_resolve, action_resolve;
     int sync_kind;               /* 0 none, 1 full, 2 incremental. */
     char *completion_triggers, *signature_triggers, *signature_retriggers;
     char *format_triggers;       /* Concatenated Unicode trigger characters. */
-    char *server_name, *server_version;
 } EdLspCapabilities;
 
 typedef struct {
     EdLspRange range;
-    char *new_text, *annotation_id;
+    char *new_text;
 } EdLspTextEdit;
 typedef enum { ED_LSP_EDIT_TEXT, ED_LSP_EDIT_CREATE, ED_LSP_EDIT_RENAME,
                ED_LSP_EDIT_DELETE, ED_LSP_EDIT_INVALID } EdLspEditKind;
@@ -77,53 +74,48 @@ typedef struct {
 } EdLspWorkspaceEdit;
 typedef struct {
     char *uri;
-    EdLspRange range, selection_range, origin_range;
+    EdLspRange range, selection_range;
     gboolean has_origin;
 } EdLspLocation;
 typedef struct EdLspSymbol {
-    char *name, *detail, *container_name, *uri;
-    int kind;
-    gboolean deprecated;
+    char *name, *detail, *uri;
     EdLspRange range, selection_range;
     GPtrArray *children;         /* EdLspSymbol*. */
 } EdLspSymbol;
 typedef struct {
-    char *message, *source, *code, *code_uri;
+    char *message, *code;
     EdLspRange range;
     int severity;
-    gboolean unnecessary, deprecated;
-    GPtrArray *related;          /* EdLspLocation*; corresponding messages below. */
-    GPtrArray *related_messages; /* char*. */
+    gboolean unnecessary;
+    GPtrArray *related;          /* EdLspLocation*. */
     char *payload_json;          /* Opaque original Diagnostic, for codeAction context. */
 } EdLspDiagnostic;
 typedef struct {
-    char *label, *detail, *documentation, *sort_text, *filter_text, *insert_text;
-    gboolean documentation_markdown, deprecated, preselect, snippet;
+    char *label, *detail, *documentation, *insert_text;
+    gboolean snippet;
     int kind;
     gboolean has_edit, has_insert_range;
-    EdLspRange edit_range, insert_range;
+    EdLspRange edit_range;
     GPtrArray *additional_edits; /* EdLspTextEdit*. */
     char *command, *command_arguments_json, *payload_json;
 } EdLspCompletion;
 typedef struct {
     char *label, *documentation;
-    gboolean documentation_markdown, has_label_offsets;
-    uint32_t label_start, label_end; /* UTF-16 offsets into signature label. */
+    gboolean has_label_offsets;
+    uint32_t label_end; /* UTF-16 offset into signature label. */
 } EdLspParameter;
 typedef struct {
     char *label, *documentation;
-    gboolean documentation_markdown;
     int active_parameter;        /* -1 = use SignatureHelp.activeParameter. */
     GPtrArray *parameters;       /* EdLspParameter*. */
 } EdLspSignature;
 typedef struct {
-    char *title, *kind, *disabled_reason;
+    char *title, *disabled_reason;
     gboolean preferred;
     EdLspWorkspaceEdit *edit;
     char *command, *arguments_json, *payload_json;
-    GPtrArray *diagnostics;      /* EdLspDiagnostic*. */
 } EdLspCodeAction;
-typedef struct { EdLspRange range; int kind; } EdLspHighlight;
+typedef struct { EdLspRange range; } EdLspHighlight;
 
 typedef struct {
     EdLspMethod method;
@@ -132,8 +124,7 @@ typedef struct {
     gboolean incomplete;        /* CompletionList.isIncomplete. */
     int active_signature, active_parameter;
     char *text;                 /* Hover text / prepareRename placeholder / header URI. */
-    gboolean markdown, has_range;
-    EdLspRange range;
+    gboolean markdown;
     EdLspWorkspaceEdit *edit;    /* Rename and formatting results. */
 } EdLspResult;
 typedef enum { ED_LSP_EVENT_STATE, ED_LSP_EVENT_RESULT, ED_LSP_EVENT_DIAGNOSTICS,
@@ -182,8 +173,8 @@ gboolean ed_lsp_open(EdLsp *, const char *uri, const char *language,
                      const char *utf8, int64_t version, GError **error);
 gboolean ed_lsp_change(EdLsp *, const char *uri, size_t start, size_t end,
                        const char *replacement, int64_t new_version, GError **error);
-gboolean ed_lsp_save(EdLsp *, const char *uri, GError **error);
-gboolean ed_lsp_close(EdLsp *, const char *uri, GError **error);
+typedef enum { ED_LSP_DOCUMENT_SAVE, ED_LSP_DOCUMENT_CLOSE } EdLspDocumentEvent;
+gboolean ed_lsp_document_notify(EdLsp *, const char *uri, EdLspDocumentEvent event, GError **error);
 const char *ed_lsp_document(EdLsp *, const char *uri, int64_t *version);
 
 /* JSON-GLib accessors shared by the protocol and editor adapter. */

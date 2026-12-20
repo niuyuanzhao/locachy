@@ -161,22 +161,6 @@ int base_brightness_get(int *cur, int *max_val)
     return 0;
 }
 
-static int brightness_transform(const char *original, size_t length, int exists,
-                                char **replacement, size_t *replacement_length, void *arg)
-{
-    int pct = *(const int *)arg;
-    char text[32];
-    int len = snprintf(text, sizeof text, "%d\n", pct);
-    if (len < 0 || (size_t)len >= sizeof text) { errno = EINVAL; return -1; }
-    if (exists && length == (size_t)len && memcmp(original, text, length) == 0) return 1;
-    char *copy = malloc((size_t)len);
-    if (!copy) return -1;
-    memcpy(copy, text, (size_t)len);
-    *replacement = copy;
-    *replacement_length = (size_t)len;
-    return 0;
-}
-
 int base_brightness_set(int target, int max_ref)
 {
     struct panel_backlight bl;
@@ -202,9 +186,9 @@ int base_brightness_set(int target, int max_ref)
         close(fd);
         if (w <= 0) return -1;
     }
-    int pct = (v * 100 + mv / 2) / mv;
-    if ((mkdir("/var/lib/locachy", 0755) < 0 && errno != EEXIST) ||
-        conf_transaction(SAVED_BRIGHTNESS, brightness_transform, &pct) < 0)
+    char text[32];
+    snprintf(text, sizeof text, "%d\n", (v * 100 + mv / 2) / mv);
+    if ((mkdir("/var/lib/locachy", 0755) < 0 && errno != EEXIST) || conf_transaction(SAVED_BRIGHTNESS, conf_replace_text, text) < 0)
         say("Cannot save brightness: %s", strerror(errno));
     return 0;
 }

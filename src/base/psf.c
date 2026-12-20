@@ -92,20 +92,21 @@ const char *psf_load(const char *path, struct psf_font *out)
     return NULL;
 }
 
-uint32_t psf_glyph_find(const struct psf_unimap *m, uint32_t count, uint32_t cp)
+uint32_t psf_glyph(const struct psf_unimap *m, uint32_t count, uint32_t cp, int substitute)
 {
-    if (cp < 128 && m->ascii_ok[cp]) return m->ascii[cp];
-    for (int i = 0; i < m->n; i++) {
-        if (m->map[i].cp == cp) return m->map[i].g;
+    uint32_t g;
+    for (;;) {
+        if (cp < 128 && m->ascii_ok[cp]) g = m->ascii[cp];
+        else if (!m->n && cp < count) g = cp;
+        else {
+            int i = 0;
+            while (i < m->n && m->map[i].cp != cp) i++;
+            g = i < m->n ? m->map[i].g : PSF_NO_GLYPH;
+        }
+        if (!substitute || g != PSF_NO_GLYPH || cp == '?') break;
+        cp = '?';
     }
-    return m->n == 0 && cp < count ? cp : PSF_NO_GLYPH;
-}
-
-uint32_t psf_glyph(const struct psf_unimap *m, uint32_t count, uint32_t cp)
-{
-    uint32_t g = psf_glyph_find(m, count, cp);
-    if (g == PSF_NO_GLYPH) g = psf_glyph_find(m, count, '?');
-    return g < count ? g : 0;
+    return !substitute || g < count ? g : 0;
 }
 
 #if defined(__GNUC__)

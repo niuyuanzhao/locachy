@@ -213,8 +213,5 @@ struct wl_layer_pointer {
     void (*button)(struct wl_layer_pointer *lp, uint32_t serial, uint32_t time, uint32_t button, uint32_t state);
 };
 extern const struct wl_pointer_listener wl_layer_pointer_listener;
-void wl_layer_pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s,
-                            int32_t x, int32_t y);
-void wl_layer_pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s);
 
 #endif

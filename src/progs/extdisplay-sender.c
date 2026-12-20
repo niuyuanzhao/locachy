@@ -620,12 +620,13 @@ static void motion(struct sender *s, uint32_t t, uint32_t x, uint32_t y)
     if (s->wl.pointer) zwlr_virtual_pointer_v1_motion_absolute(s->wl.pointer, t, x, y, POINTER_EXTENT, POINTER_EXTENT);
 }
 
-/* Touch and the physical left button may share one virtual BTN_LEFT. */
-static unsigned held_buttons(const struct sender *s) { return s->buttons | (s->touch >= 0 ? 1u : 0u); }
-
-static void apply_buttons(struct sender *s, uint32_t t, unsigned before)
+/* Merge touch and physical button state before emitting changed Wayland edges. */
+static void apply_buttons(struct sender *s, uint32_t t, unsigned buttons, int touch)
 {
-    unsigned after = held_buttons(s);
+    unsigned before = s->buttons | (s->touch >= 0 ? 1u : 0u);
+    unsigned after = buttons | (touch >= 0 ? 1u : 0u);
+    s->buttons = buttons;
+    s->touch = touch;
     if (s->wl.pointer) for (unsigned i = 0; i <= BTN_MIDDLE - BTN_LEFT; i++)
         if ((before ^ after) & (1u << i)) zwlr_virtual_pointer_v1_button(s->wl.pointer, t, BTN_LEFT + i, (after >> i) & 1u);
 }
@@ -642,11 +643,8 @@ static void scroll_stop(struct sender *s, uint32_t t)
 
 static void release_input(struct sender *s, uint32_t t)
 {
-    unsigned before = held_buttons(s);
-    s->buttons = 0;
-    s->touch = -1;
-    if ((before || s->scroll_axes) && s->positioned) motion(s, t, s->pointer_x, s->pointer_y);
-    apply_buttons(s, t, before);
+    if ((s->buttons || s->touch >= 0 || s->scroll_axes) && s->positioned) motion(s, t, s->pointer_x, s->pointer_y);
+    apply_buttons(s, t, 0, -1);
     scroll_stop(s, t);
     if (s->wl.pointer) zwlr_virtual_pointer_v1_frame(s->wl.pointer);
     if (s->wl.keyboard) {
@@ -675,10 +673,8 @@ static int receive(void *data, const unsigned char *payload, size_t len)
         int held = !strcmp(type, "held");
         const char *name = jobj_str_strict(j, held ? "showing" : "by");
         size_t n = name ? strlen(name) : 0;
-        if (!name || n >= EXTDISPLAY_BROKER_HOST_NAME || json_object_object_length(j) != 2 ||
+        if (!name || !extdisplay_pair_name_valid(name, 0) || json_object_object_length(j) != 2 ||
             held != (s->phase < STARTING)) r = -1;
-        for (size_t i = 0; !r && i < n; i++)
-            if (name[i] < 0x20 || name[i] > 0x7e) r = -1;
         if (!r && held) {
             /* TRANSLATORS: Leave the --request option name unchanged. */
             if (n) fprintf(stderr, _("Receiver is showing %s; waiting (--request to take over)"), name);
@@ -839,11 +835,9 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             for (size_t pi = 0; pi < count; pi++) {
                 int down = p[pi].state == EXTDISPLAY_TOUCH_DOWN;
                 if (down ? s->touch >= 0 : s->touch != p[pi].id) continue;
-                unsigned before = held_buttons(s);
                 if (p[pi].state != EXTDISPLAY_TOUCH_CANCEL) motion(s, t, p[pi].x, p[pi].y);
-                if (down) s->touch = p[pi].id;
-                else if (p[pi].state != EXTDISPLAY_TOUCH_MOVE) s->touch = -1;
-                apply_buttons(s, t, before);
+                int touch = down ? p[pi].id : p[pi].state == EXTDISPLAY_TOUCH_MOVE ? s->touch : -1;
+                apply_buttons(s, t, s->buttons, touch);
                 if (s->wl.pointer) zwlr_virtual_pointer_v1_frame(s->wl.pointer);
             }
             r = 1;
@@ -891,10 +885,8 @@ static int receive(void *data, const unsigned char *payload, size_t len)
                                                             jobj_int_range(j, "state", 0, 1, &state)))) { r = -1; break; }
                 if (s->touch < 0) motion(s, t, x, y);
                 if (i == BUTTON) {
-                    unsigned before = held_buttons(s), bit = 1u << (button - BTN_LEFT);
-                    if (state) s->buttons |= bit;
-                    else s->buttons &= ~bit;
-                    apply_buttons(s, t, before);
+                    unsigned bit = 1u << (button - BTN_LEFT);
+                    apply_buttons(s, t, state ? s->buttons | bit : s->buttons & ~bit, s->touch);
                 }
             }
             if (s->wl.pointer) zwlr_virtual_pointer_v1_frame(s->wl.pointer);
@@ -918,7 +910,7 @@ static int start_stream(struct sender *s)
         if (!(s->codecs & order[i].bit) || (s->options.codec && s->options.codec != order[i].codec)) continue;
         s->config.codec = order[i].codec;
         char why[256] = "encoder unavailable";
-        if (!extdisplay_encode_open(&s->config, &s->encoder, why, sizeof why)) break;
+        if (extdisplay_encode_open(&s->config, &s->encoder, why, sizeof why) >= 0) break;
         fprintf(stderr, TAG ": %s encoder: %s\n", i == 0 ? "HEVC" : "H.264", why);
     }
     if (!s->encoder) return error("No usable encoder for the receiver's codec offer");
