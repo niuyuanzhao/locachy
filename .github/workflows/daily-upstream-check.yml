@@ -68,12 +68,25 @@ jobs:
       - name: Run recipe and builder unit tests
         if: always()
         run: |
+          ARCH_IMAGE=""
+          for img in quay.io/archlinux/archlinux:latest archlinux:latest; do
+            for n in 1 2 3; do
+              if docker pull "$img"; then
+                ARCH_IMAGE="$img"
+                break 2
+              fi
+              echo "warning: docker pull $img failed (attempt $n/3)" >&2
+              sleep $((n * 5))
+            done
+            echo "warning: failed to pull $img after 3 attempts" >&2
+          done
+          : "${ARCH_IMAGE:?failed to pull Arch Linux container image}"
           docker run --rm \
             --cap-add=SYS_ADMIN \
             --security-opt apparmor=unconfined \
             --security-opt seccomp=unconfined \
             -v "$GITHUB_WORKSPACE:/repo:ro" \
-            quay.io/archlinux/archlinux:latest bash -euc '
+            "$ARCH_IMAGE" bash -euc '
               pacman-key --init
               pacman-key --populate archlinux
               pacman -Syu --noconfirm base-devel git python
@@ -127,11 +140,24 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p /tmp/build-out
+          ARCH_IMAGE=""
+          for img in quay.io/archlinux/archlinux:latest archlinux:latest; do
+            for n in 1 2 3; do
+              if docker pull "$img"; then
+                ARCH_IMAGE="$img"
+                break 2
+              fi
+              echo "warning: docker pull $img failed (attempt $n/3)" >&2
+              sleep $((n * 5))
+            done
+            echo "warning: failed to pull $img after 3 attempts" >&2
+          done
+          : "${ARCH_IMAGE:?failed to pull Arch Linux container image}"
           docker run --rm --cap-add=SYS_PTRACE --cap-add=SYS_NICE \
             -e TARGET="$TARGET" \
             -v "$GITHUB_WORKSPACE:/repo:ro" \
             -v /tmp/build-out:/out \
-            quay.io/archlinux/archlinux:latest bash -euc '
+            "$ARCH_IMAGE" bash -euc '
               pacman-key --init
               pacman-key --populate archlinux
               pacman -Syu --noconfirm base-devel git python
