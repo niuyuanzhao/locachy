@@ -44,8 +44,6 @@ static struct {
     int valid;
     long viewed, edited;
     uint32_t base, focus;
-    uint32_t *colors;        /* in the order of docs */
-    int cap;
 } docs_shade_cache;
 
 static const char *last_part(const char *path)
@@ -193,12 +191,6 @@ static void docs_build(int all, struct doc *reveal)
     ndocs_rows = n;
 }
 
-static int long_desc_cmp(const void *pa, const void *pb)
-{
-    long a = *(const long *)pa, b = *(const long *)pb;
-    return a < b ? 1 : a > b ? -1 : 0;
-}
-
 static const struct { const char *label; enum editor_action action; } docs_toolbar[] = {
     { N_("New"), EA_NEW }, { N_("Open"), EA_OPEN }, { N_("Save"), EA_SAVE },
     { N_("Save As"), EA_SAVE_AS }, { N_("Prev"), EA_PREV_DOCUMENT }, { N_("Next"), EA_NEXT_DOCUMENT },
@@ -209,9 +201,7 @@ static void docs_draw_row(int i, struct ui_rect area, int selected, void *arg)
     (void)selected;
     struct docrow *r = &docs_rows[i];
     int on = r->doc && r->doc == arg;
-    int idx = r->doc ? ui_of(r->doc)->shade_idx : -1;
-    uint32_t bg = on ? C_FOCUS : docs_shade_cache.valid && idx >= 0 && idx < ndocs ?
-                  docs_shade_cache.colors[idx] : C_WINDOW;
+    uint32_t bg = on ? C_FOCUS : docs_shade_cache.valid && r->doc ? ui_of(r->doc)->shade : C_WINDOW;
     const char *mark = !r->doc ? (docs_expanded_op(r->path, -1) ? "- " : "+ ") :
                        r->doc->disk != DISK_NONE ? "! " : doc_modified(r->doc) ? "* " : "  ";
     side_row(area, r->depth, mark, r->name, on ? C_ON_FOCUS(0xFFFFFF) : !r->doc ? C_LINK : C_WTEXT, bg);
@@ -252,61 +242,46 @@ static void docs_prepare(void)
     uint32_t base = C_WINDOW, focus = C_FOCUS;
     if (!docs_shade_cache.valid || docs_shade_cache.viewed != use_clock || docs_shade_cache.edited != edit_clock ||
         docs_shade_cache.base != base || docs_shade_cache.focus != focus) {
-        if (ndocs > docs_shade_cache.cap) {
-            int cap = docs_shade_cache.cap ? docs_shade_cache.cap : 32;
-            while (cap < ndocs) cap *= 2;
-            uint32_t *more = reallocarray(docs_shade_cache.colors, (size_t)cap, sizeof *more);
-            if (!more) { docs_shade_cache.valid = 0; goto ready; }
-            docs_shade_cache.colors = more; docs_shade_cache.cap = cap;
-        }
         enum { HISTORY = 10 };
-        long *lv_all = calloc(3 * (size_t)(ndocs ? ndocs : 1), sizeof *lv_all);
-        if (!lv_all) { docs_shade_cache.valid = 0; goto ready; }
-        long *lv_sorted = lv_all + ndocs, *ed_sorted = lv_sorted + ndocs;
-        for (int i = 0; i < ndocs; i++) ui_of(docs[i])->shade_idx = i;
+        long top[2][HISTORY] = {0};
+        int count[2] = {0};
+        for (int i = 0; i < ndocs; i++) ui_of(docs[i])->shade_viewed = 0;
         for (int s = 0; s < nspaces; s++) for (int k = 0; k < spaces[s].ntabs; k++) {
-            struct doc *td = spaces[s].tabs[k].doc;
-            int idx = ui_of(td)->shade_idx;
-            if (idx >= 0 && idx < ndocs && docs[idx] == td && spaces[s].tabs[k].used > lv_all[idx])
-                lv_all[idx] = spaces[s].tabs[k].used;
+            const struct tab *t = &spaces[s].tabs[k];
+            struct docui *u = ui_of(t->doc);
+            if (t->used > u->shade_viewed) u->shade_viewed = t->used;
         }
-        int n_lv = 0, n_ed = 0;
         for (int i = 0; i < ndocs; i++) {
-            if (lv_all[i] > 0) lv_sorted[n_lv++] = lv_all[i];
-            if (ui_of(docs[i])->edited > 0) ed_sorted[n_ed++] = ui_of(docs[i])->edited;
+            const struct docui *u = ui_of(docs[i]);
+            long stamps[] = { u->shade_viewed, u->edited };
+            for (int k = 0; k < 2; k++) if (stamps[k] > top[k][HISTORY - 1]) {
+                int j = count[k] < HISTORY ? count[k]++ : HISTORY - 1;
+                while (j && stamps[k] > top[k][j - 1]) { top[k][j] = top[k][j - 1]; j--; }
+                top[k][j] = stamps[k];
+            }
         }
-        if (n_lv > 1) qsort(lv_sorted, (size_t)n_lv, sizeof *lv_sorted, long_desc_cmp);
-        if (n_ed > 1) qsort(ed_sorted, (size_t)n_ed, sizeof *ed_sorted, long_desc_cmp);
-        int hc = MIN(n_lv, HISTORY), ec = MIN(n_ed, HISTORY);
+        int hc = count[0], ec = count[1];
         uint32_t vshade = theme_mix(base, 0x9B59B6, 77), eshade = theme_mix(base, focus, 77);
         for (int i = 0; i < ndocs; i++) {
-            long vals[2] = { lv_all[i], ui_of(docs[i])->edited };
-            const long *arrs[2] = { lv_sorted, ed_sorted };
-            int counts[2] = { n_lv, n_ed }, ranks[2] = { 0, 0 };
-            for (int k = 0; k < 2; k++) if (vals[k] > 0) {
-                int lo = 0, hi = counts[k];
-                while (lo < hi) {
-                    int mid = lo + (hi - lo) / 2;
-                    if (arrs[k][mid] >= vals[k]) lo = mid + 1; else hi = mid;
-                }
-                if (lo <= HISTORY) ranks[k] = lo;
-            }
+            struct docui *u = ui_of(docs[i]);
+            long stamps[] = { u->shade_viewed, u->edited };
+            int ranks[2] = {0};
+            for (int k = 0; k < 2; k++) if (stamps[k] > 0 && stamps[k] >= top[k][HISTORY - 1])
+                while (ranks[k] < count[k] && top[k][ranks[k]] >= stamps[k]) ranks[k]++;
             int view = ranks[0], edit = ranks[1];
-            if (!view && !edit) { docs_shade_cache.colors[i] = base; continue; }
+            if (!view && !edit) { u->shade = base; continue; }
             uint32_t shade = vshade;
             if (edit > 0) {
                 int v = hc - view, e = (ec - edit + 1) * (ec - edit + 1);
                 shade = theme_mix(shade, eshade, e * 255 / MAX(v + e, 1));
             }
             double t = hc ? (double)(hc - view + 1) / hc : 1;
-            docs_shade_cache.colors[i] = theme_mix(base, shade, t >= 1 ? 255 : (int)(t * 255));
+            u->shade = theme_mix(base, shade, t >= 1 ? 255 : (int)(t * 255));
         }
-        free(lv_all);
         docs_shade_cache.valid = 1;
         docs_shade_cache.viewed = use_clock; docs_shade_cache.edited = edit_clock;
         docs_shade_cache.base = base; docs_shade_cache.focus = focus;
     }
-ready:
     sidebar_rows = (struct ui_list){ .area = { 0, 4, SIDE_W, height }, .count = ndocs_rows, .top = docs_top,
         .selected = -1, .wheel_rows = WHEEL_LINES, .flags = UI_LIST_WHEEL_SCROLL, .hit_base = HIT_DOCROW,
         .draw = docs_draw_row, .arg = a };
@@ -322,8 +297,7 @@ static void docs_activate(struct doc *d)
 {
     if (!d) return;
     show_doc(active, d);
-    bar.focus = FOCUS_VIEW;
-    tree_focus = 0;
+    editor_focus_set(FOCUS_VIEW);
     follow_project();
 }
 
@@ -441,9 +415,16 @@ static struct {
     size_t prefix;
 } doc_switcher;
 
-static int switcher_open(void)
+static void editor_focus_set(enum editor_focus focus)
 {
-    return doc_switcher.rows.count > 0;
+    if (focus == editor_focus) return;
+    if (focus == FOCUS_SWITCHER) switcher_return = editor_focus;
+    else if (editor_focus == FOCUS_SWITCHER) {
+        free(doc_switcher.list);
+        doc_switcher = (typeof(doc_switcher)){0};
+    }
+    editor_focus = focus;
+    ui_dirty = 1;
 }
 
 static int sw_by_use(const void *pa, const void *pb)
@@ -456,7 +437,7 @@ static int sw_by_use(const void *pa, const void *pb)
 static void switcher_list(void)
 {
     free(doc_switcher.list);
-    doc_switcher.list = malloc((size_t)(ndocs ? ndocs : 1) * sizeof *doc_switcher.list);
+    doc_switcher.list = ndocs ? malloc((size_t)ndocs * sizeof *doc_switcher.list) : NULL;
     doc_switcher.rows.count = doc_switcher.list ? ndocs : 0;
     if (doc_switcher.rows.count) memcpy(doc_switcher.list, docs, (size_t)doc_switcher.rows.count * sizeof *docs);
     if (doc_switcher.rows.count > 1) qsort(doc_switcher.list, (size_t)doc_switcher.rows.count, sizeof *doc_switcher.list, sw_by_use);
@@ -464,19 +445,19 @@ static void switcher_list(void)
 
 static void switcher_close(int activate)
 {
-    if (activate && doc_switcher.rows.selected >= 0 && doc_switcher.rows.selected < doc_switcher.rows.count) docs_activate(doc_switcher.list[doc_switcher.rows.selected]);
-    free(doc_switcher.list);
-    doc_switcher.list = NULL;
-    doc_switcher.rows.count = 0;
-    doc_switcher.rows.top = 0;
+    int selected = doc_switcher.rows.selected;
+    if (activate && selected >= 0 && selected < doc_switcher.rows.count) docs_activate(doc_switcher.list[selected]);
+    else editor_focus_set(switcher_return);
 }
 
 /* walk(from, to): opening at from + step, then on, round. */
 static void switcher_walk(int backward)
 {
-    if (!switcher_open()) {
+    if (editor_focus != FOCUS_SWITCHER) {
+        if (ndocs <= 1) return;
         switcher_list();
-        if (doc_switcher.rows.count <= 1) { switcher_close(0); return; }
+        if (!doc_switcher.rows.count) return;
+        editor_focus_set(FOCUS_SWITCHER);
         doc_switcher.rows.selected = backward ? doc_switcher.rows.count - 2 : 1;
     } else doc_switcher.rows.selected = (doc_switcher.rows.selected + (backward ? doc_switcher.rows.count - 1 : 1)) % doc_switcher.rows.count;
 }
@@ -509,7 +490,7 @@ static void switcher_row(int i, struct ui_rect r, int selected, void *arg)
 
 static void switcher_draw(void)
 {
-    if (!switcher_open()) return;
+    if (editor_focus != FOCUS_SWITCHER) return;
     int cols = screen_cols(), rows = screen_rows(), wide = 0, wpath = 0, paths = 0;
     const char *first = NULL;
     size_t prefix = 0;
@@ -544,7 +525,7 @@ static void switcher_draw(void)
 
 static int switcher_pointer(int id, const struct pointer_event *e)
 {
-    if (!switcher_open()) return 0;
+    if (editor_focus != FOCUS_SWITCHER) return 0;
     struct ui_rect area = doc_switcher.rows.area;
     struct ui_input in = ui_input_decode(K_POINTER, keys_modifiers(), 0);
     int inside = e->col >= area.col && e->col < area.col + area.cols &&

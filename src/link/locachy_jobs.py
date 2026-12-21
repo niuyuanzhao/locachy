@@ -16,12 +16,10 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from locachy_sys import write_all  # noqa: E402
+from locachy_sys import LOCACHY_INIT as INIT, is_host_init_root, secret_pipe  # noqa: E402
 
 CONTROL = "/run/locachy/jobs/control"
 CGROUP = "/sys/fs/cgroup/locachy-jobs"
-INIT = "/usr/local/lib/locachy/init"
-INPUT_MAX = 4096
 
 
 def job_members(job):
@@ -40,20 +38,36 @@ def job_members(job):
 
 
 def execution_mode():
-    root = os.stat("/")
-    host = os.stat("/proc/1/root")
-    if (root.st_dev, root.st_ino) != (host.st_dev, host.st_ino):
-        return "offline"
-    lines = Path("/proc/self/cgroup").read_text().splitlines()
-    for line in lines:
-        match = re.fullmatch(r"0::/locachy-jobs/(job-[1-9][0-9]*)", line)
-        if match:
-            procs = job_members(match[1])
-            if str(os.getpid()) in procs:
-                return "job"
+    return is_host_init_root(job_id=current_job_id)
+
+
+def current_job_id():
+    """Return the verified job cgroup suffix, never an environment claim."""
+    for line in Path("/proc/self/cgroup").read_text().splitlines():
+        if match := re.fullmatch(r"0::/locachy-jobs/(job-[1-9][0-9]*)", line):
+            if str(os.getpid()) in job_members(match[1]):
+                return match[1]
             raise RuntimeError("job cgroup membership could not be verified")
-    pid1 = os.readlink("/proc/1/exe").removesuffix(" (deleted)")
-    return "queue" if pid1 in (INIT, "/init") else "offline"
+    return None
+
+
+def run_job(kind, args, body, *, lock=None, prepare=None):
+    """Submit on the running host; otherwise run body(mode) under any domain lock.
+
+    prepare runs only for queue submission and may supply replacement args or
+    submit keyword arguments.
+    """
+    mode = execution_mode()
+    if mode == "queue":
+        options = {"wait": True, **(prepare() if prepare is not None else {})}
+        return submit(kind, options.pop("args", args), **options)
+    if mode not in ("job", "offline"):
+        raise RuntimeError("could not determine system job execution mode")
+    if lock is None:
+        return body(mode)
+    from locachy_config import file_lock
+    with file_lock(lock):
+        return body(mode)
 
 
 def ask(fields, input_fd=None):
@@ -76,22 +90,7 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     Retry only connect failures during startup, never a possibly accepted submit.
     Closing a UI/client does not cancel the registered job.
     """
-    fd = None
-    if secret is not None:
-        data = secret.encode()
-        if not 0 < len(data) <= INPUT_MAX:
-            raise RuntimeError("passphrase must be 1..4096 UTF-8 bytes")
-        fd, writer = os.pipe()
-        os.set_inheritable(fd, False)
-        os.set_inheritable(writer, False)
-        try:
-            write_all(writer, data, err_cls=RuntimeError, err_msg="incomplete passphrase input")
-        except BaseException:
-            os.close(fd)
-            raise
-        finally:
-            os.close(writer)
-    try:
+    with secret_pipe(secret) as fd:
         until = time.monotonic() + startup_wait
         while True:
             try:
@@ -101,9 +100,6 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
                 if time.monotonic() >= until:
                     raise
                 time.sleep(0.1)
-    finally:
-        if fd is not None:
-            os.close(fd)
     print(f"locachy-jobs: job {number} ({kind}), {position} before it", flush=True)
     if not wait:
         return 0

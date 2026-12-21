@@ -15,8 +15,11 @@
 #ifndef LOCACHY_SEARCH_INDEX_H
 #define LOCACHY_SEARCH_INDEX_H
 
+#include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 #define SEARCH_SCHEMA_VERSION 1
 #define SEARCH_MAX_RESULTS    200
@@ -91,14 +94,43 @@ static inline const char *search_kind_name(int kind)
     return (unsigned)kind < sizeof names / sizeof names[0] ? names[kind] : "file";
 }
 
+/* One file-kind table for the crawler and extractor. Extensions ignore case;
+ * special basenames do not. The optional suffix is empty for dotfiles without
+ * a second dot, and for names without an extension. */
+static inline int search_file_kind(const char *path, const char **suffix)
+{
+    static const struct { int kind; const char *words; } kinds[] = {
+        { SEARCH_KIND_DOC, " pdf docx odt epub " },
+        { SEARCH_KIND_TEXT, " txt md markdown rst org srt vtt c h cc cpp cxx hpp hh py sh bash zsh fish conf cfg"
+          " ini toml yaml yml json csv tsv xml html htm css tex log rs go js mjs cjs ts tsx jsx java kt kts php rb"
+          " pl pm lua sql vim el lisp scm hs ml zig nim awk sed mk cmake diff patch desktop service nix svelte vue"
+          " swift m mm s asm /Makefile /Dockerfile /README /LICENSE " },
+        { SEARCH_KIND_IMAGE, " png jpg jpeg gif webp bmp svg ico tif tiff heif heic avif jxl raw dng cr2 nef " },
+        { SEARCH_KIND_MEDIA, " mp3 flac ogg opus wav m4a aac mp4 mkv webm avi mov m4v mpg mpeg " },
+        { SEARCH_KIND_ARCHIVE, " zip tar gz tgz bz2 xz zst 7z rar iso deb rpm pkg " },
+    };
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    const char *dot = strrchr(name, '.');
+    const char *ext = dot && dot != name ? dot + 1 : "";
+    if (suffix) *suffix = ext;
+    char word[SEARCH_NAME_MAX + 8];
+    int n = snprintf(word, sizeof word, *ext ? " %s " : " /%s ", *ext ? ext : name);
+    if (n <= 2 || (size_t)n >= sizeof word || strcspn(word + 1, " ") != (size_t)n - 2)
+        return SEARCH_KIND_FILE;
+    for (char *p = word; *ext && *p; p++) *p = (char)tolower((unsigned char)*p);
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++)
+        if (strstr(kinds[i].words, word)) return kinds[i].kind;
+    return SEARCH_KIND_FILE;
+}
+
 /* Counts of indexed files and Layer-2 indexed documents. */
 int search_index_counts(struct search_index *idx, int64_t *files_out,
                         int64_t *docs_out);
 
 /* Explicit transaction batching. */
-int  search_index_begin(struct search_index *idx);
-int  search_index_commit(struct search_index *idx);
-int  search_index_rollback(struct search_index *idx);
+enum search_tx_op { SEARCH_TX_BEGIN, SEARCH_TX_COMMIT, SEARCH_TX_ROLLBACK };
+int  search_index_tx(struct search_index *idx, enum search_tx_op op);
 int  search_index_in_tx(const struct search_index *idx);
 
 /* Crawl generation bookkeeping and offline-deletion sweep. */
@@ -112,14 +144,6 @@ int     search_index_sweep_gen(struct search_index *idx, int64_t min_gen,
  * Returns directory id (> 0) or a negative SEARCH_ERR_* code. */
 int64_t search_index_upsert_dir(struct search_index *idx, int64_t parent_id,
                                 const char *name, int64_t mtime, int64_t gen);
-int64_t search_index_find_dir(struct search_index *idx, int64_t parent_id,
-                              const char *name, int64_t *mtime_out);
-/* Move/rename a directory with a single UPDATE on dirs. */
-int     search_index_move_dir(struct search_index *idx, int64_t dir_id,
-                              int64_t new_parent_id, const char *new_name);
-/* Delete dir_id and its entire descendant subtree (dirs, files, FTS rows)
- * with one recursive query. */
-int     search_index_delete_subtree(struct search_index *idx, int64_t dir_id);
 /* Build full filesystem path for dir_id (using an internal hot-path cache). */
 int     search_index_dir_path(struct search_index *idx, int64_t dir_id,
                               char *out, size_t out_size);
@@ -136,31 +160,26 @@ int     search_index_prune_dir_stale(struct search_index *idx, int64_t dir_id);
 int64_t search_index_upsert_file(struct search_index *idx, int64_t dir_id,
                                  const char *name, int64_t size, int64_t mtime,
                                  int kind, int64_t gen, int initial_text_state);
-int64_t search_index_find_file(struct search_index *idx, int64_t dir_id,
-                               const char *name);
-/* Move/rename a file with a single UPDATE on files (trigger updates names_fts). */
-int     search_index_move_file(struct search_index *idx, int64_t file_id,
-                               int64_t new_dir_id, const char *new_name);
-/* Delete a file row with its Layer 2 rows. */
-int     search_index_delete_file(struct search_index *idx, int64_t file_id);
+/* Shared directory/file operations. Only directory lookups return mtime.
+ * Move replaces an existing destination; delete removes a directory's
+ * subtree or a file, including associated FTS rows. */
+int64_t search_index_find(struct search_index *idx, int is_dir, int64_t parent_id,
+                          const char *name, int64_t *mtime_out);
+int     search_index_move(struct search_index *idx, int is_dir, int64_t id,
+                          int64_t new_parent, const char *new_name);
+int     search_index_delete(struct search_index *idx, int is_dir, int64_t id);
 
-/* Layer 2 document body management. */
+/* Set the text state and replace the body (NULL clears it). */
 int     search_index_set_text(struct search_index *idx, int64_t file_id,
-                              const char *text, size_t text_len);
-int     search_index_clear_text(struct search_index *idx, int64_t file_id,
-                                int new_text_state);
+                              enum search_text_state state, const char *text, size_t text_len);
 int     search_index_next_pending_docs(struct search_index *idx,
                                        struct search_pending_doc *out,
                                        size_t cap, size_t *count_out);
 
-/* Ranked queries (capped at SEARCH_MAX_RESULTS = 200).
+/* Ranked queries (1 = names, 2 = content), capped at SEARCH_MAX_RESULTS.
  * User input is validated and passed exclusively via bound parameters. */
-int     search_index_query_names(struct search_index *idx, const char *query,
-                                 size_t limit, struct search_hit *out,
-                                 size_t *count_out);
-int     search_index_query_content(struct search_index *idx, const char *query,
-                                   size_t limit, struct search_hit *out,
-                                   size_t *count_out);
+int     search_index_query(struct search_index *idx, int layer, const char *query,
+                            size_t limit, struct search_hit *out, size_t *count_out);
 
 /* Ghost filter: runs faccessat(AT_FDCWD, path, F_OK, 0) on the first top_n
  * results (0 checks all). Drops entries missing on disk (ENOENT/ENOTDIR) in

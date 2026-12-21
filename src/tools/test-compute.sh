@@ -3642,10 +3642,6 @@ static char fake_vm_conf_dir[256] = "/tmp/nonexistent-vm-conf";
 static char fake_vm_disks_dir[256] = "/tmp/nonexistent-vm-disks";
 #define VM_CONF_DIR fake_vm_conf_dir
 #define VM_DISKS_DIR fake_vm_disks_dir
-#define SETTINGS_COMMAND_OUTPUT
-#define SETTINGS_SSH_ADMIN
-#define SETTINGS_COMPUTE_RUN
-#define SETTINGS_COMPUTE_SPLIT
 int settings_access(const char *path, int mode);
 int settings_kill(pid_t pid, int sig);
 struct passwd *settings_getpwuid(uid_t uid);
@@ -3655,6 +3651,10 @@ struct passwd *settings_getpwuid(uid_t uid);
 #define main settings_main
 static void settings_signal_programs(const char *comm_name, int sig) { (void)comm_name; (void)sig; }
 #define base_signal_programs settings_signal_programs
+#define SETTINGS_RUN_IO fake_settings_run_io
+static int fake_settings_run_io(char *const argv[], const void *input, size_t input_len,
+                                char *out, size_t size, char *err, size_t err_size,
+                                int timeout, unsigned flags);
 #include "settings.c"
 #undef base_signal_programs
 #undef main
@@ -3728,17 +3728,8 @@ struct passwd *settings_getpwuid(uid_t uid)
     return uid == 1000 ? &pw : NULL;
 }
 
-/* SETTINGS_SSH_ADMIN: SSH is not under test here; the admin helper is unavailable. */
-static int ssh_admin_run(char *const argv[], const char *stdin_text, char *out, size_t out_size)
-{
-    (void)argv;
-    (void)stdin_text;
-    if (out && out_size > 0) snprintf(out, out_size, "ssh admin helper not available in this harness");
-    return 1;
-}
-
 static char exec_last[1024];
-static int compute_exec_split(char *const argv[], char *out, size_t out_size, char *err, size_t err_size)
+static int fake_compute_split(char *const argv[], char *out, size_t out_size, char *err, size_t err_size)
 {
     if (out && out_size) out[0] = '\0';
     if (err && err_size) err[0] = '\0';
@@ -3766,15 +3757,7 @@ static int compute_exec_split(char *const argv[], char *out, size_t out_size, ch
     return 0;
 }
 
-static int compute_exec(char *const argv[], char *out, size_t out_size)
-{
-    char ebuf[128] = "";
-    int rc = compute_exec_split(argv, out, out_size, ebuf, sizeof ebuf);
-    if (rc != 0 && out && out_size && !out[0] && ebuf[0]) snprintf(out, out_size, "%s", ebuf);
-    return rc;
-}
-
-static void command_output(char *const argv[], char *buf, size_t size)
+static void fake_stdout(char *const argv[], char *buf, size_t size)
 {
     buf[0] = '\0';
     if (argv[0] && strcmp(argv[0], LOCACHY_COMPUTE) == 0 && argv[1] && strcmp(argv[1], "status") == 0) {
@@ -3782,6 +3765,21 @@ static void command_output(char *const argv[], char *buf, size_t size)
     } else if (argv[0] && strcmp(argv[0], LOCACHY_WINMAINT) == 0 && argv[1] && strcmp(argv[1], "status") == 0) {
         snprintf(buf, size, "{\"configured\": true}");
     }
+}
+
+static int fake_settings_run_io(char *const argv[], const void *input, size_t input_len,
+                                char *out, size_t size, char *err, size_t err_size,
+                                int timeout, unsigned flags)
+{
+    (void)input; (void)input_len; (void)flags;
+    if (!strcmp(argv[0], SSH_ADMIN_CMD)) {
+        if (out && size) snprintf(out, size, "ssh admin helper not available in this harness");
+        return 1;
+    }
+    if (timeout == 30000) return fake_compute_split(argv, out, size, err, err_size);
+    if (err == out && err) { if (size) out[0] = '\0'; return -1; }
+    if (out && size) fake_stdout(argv, out, size);
+    return 0;
 }
 
 int rc_set(const char *name, const char *value) { (void)name; (void)value; return 0; }
@@ -3850,8 +3848,8 @@ const char *test_keys_layout_name(const char *field) { (void)field; return "us";
 int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, int *all, unsigned flags,
                      void (*copy)(const char *text, int cut))
 { (void)key; (void)mods; (void)text; (void)size; (void)pos; (void)all; (void)flags; (void)copy; return 0; }
-void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*is_title)(int i))
-{ (void)k; (void)n; (void)rows; (void)scroll; (void)is_title; }
+void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*is_title)(int, void *), void *arg)
+{ (void)k; (void)n; (void)rows; (void)scroll; (void)is_title; (void)arg; }
 
 int main(void)
 {
@@ -4049,15 +4047,15 @@ int main(void)
     assert(strstr(notice, "not mounted") != NULL);
 
     /* 5. Dynamic host RAM/CPU preset generation respects reported host hardware (16 GiB / 8 CPUs). */
-    char mem_p[MAX_DYN_PRESETS][16];
-    int nmp = compute_build_mem_presets(mem_p, MAX_DYN_PRESETS);
-    assert(nmp >= 2 && mem_p[0][0] == '\0');
-    assert(strcmp(mem_p[nmp - 1], "16G") == 0);
-    for (int i = 1; i < nmp; i++) assert(atoi(mem_p[i]) <= 16);
+    int mem_p[MAX_DYN_PRESETS] = {0};
+    int nmp = 1 + compute_host_presets(PRESET_ENV_MEM, mem_p + 1, MAX_DYN_PRESETS - 1);
+    assert(nmp >= 2 && mem_p[0] == 0);
+    assert(mem_p[nmp - 1] == 16);
+    for (int i = 1; i < nmp; i++) assert(mem_p[i] <= 16);
 
     int vm_m[MAX_DYN_PRESETS], vm_c[MAX_DYN_PRESETS];
-    int nvmm = compute_build_vm_mem_presets(vm_m, MAX_DYN_PRESETS);
-    int nvmc = compute_build_vm_cpu_presets(vm_c, MAX_DYN_PRESETS);
+    int nvmm = compute_host_presets(PRESET_VM_MEM, vm_m, MAX_DYN_PRESETS);
+    int nvmc = compute_host_presets(PRESET_VM_CPU, vm_c, MAX_DYN_PRESETS);
     assert(nvmm >= 2 && vm_m[nvmm - 1] == 16384);
     assert(nvmc >= 2 && vm_c[nvmc - 1] == 8);
 
@@ -4150,7 +4148,7 @@ int main(void)
         for (int i = 0; i < 16; i++) ks[n++] = K_DOWN;
         ks[n++] = '\n';
         set_keys(ks, n);
-        vm_new_app_row();
+        vm_open_form(VM_FORM_NEW);
         char path[400], text[2048] = "";
         snprintf(path, sizeof path, "%s/win11.conf", fake_vm_conf_dir);
         FILE *f = fopen(path, "r");
@@ -4178,7 +4176,7 @@ int main(void)
         for (int i = 0; i < 9; i++) ks[n++] = K_DOWN;
         ks[n++] = '\n';
         set_keys(ks, n);
-        winmaint_conf_row();
+        vm_open_form(VM_FORM_MAINTENANCE);
         f = fopen(path, "r");
         assert(f != NULL);
         got = fread(text, 1, sizeof text - 1, f);

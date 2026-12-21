@@ -342,6 +342,7 @@ static int fixture_reboot(int how) { assert(how == RB_POWER_OFF); poweroffs++; r
 static int fixture_swapoff(const char *path) { (void)path; errno = EINVAL; return -1; }
 static int fixture_mount(const char *a, const char *b, const char *c, unsigned long d, const void *e)
 { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
+int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
 
 static void reset_case(void)
 {

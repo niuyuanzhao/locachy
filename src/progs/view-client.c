@@ -1,8 +1,8 @@
 /*
  * view's end of view-proto.h: starting view-render as the user in its
  * sandbox, and the messages to and from it. Nothing view-render sends is
- * trusted: a reply of the wrong size, with more than one descriptor or a
- * memfd that can still shrink is treated as view-render having gone.
+ * trusted: a reply of the wrong size or with the wrong number of
+ * descriptors is treated as view-render having gone.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -85,22 +85,4 @@ int view_recv(int sock, struct view_reply *r, int *fd)
     }
     r->text[VIEW_TEXT - 1] = '\0';
     return 0;
-}
-
-int view_call(int sock, struct view_request *r, struct view_reply *rep, int *fd)
-{
-    if (view_send(sock, r) < 0) return -1;
-    for (;;) {
-        if (view_recv(sock, rep, fd) < 0) return -1;
-        if (rep->serial == r->serial && rep->op == r->op) return 0;
-        if (*fd >= 0) close(*fd);
-        *fd = -1;
-        if (rep->serial == r->serial) return -1;
-    }
-}
-
-void *view_map(int fd, uint64_t size)
-{
-    /* Require the size and contents to stay fixed while mapped. */
-    return size > SIZE_MAX ? NULL : base_memfd_map_sealed(fd, (size_t)size, F_SEAL_WRITE, BASE_MEMFD_AT_LEAST);
 }

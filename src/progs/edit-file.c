@@ -1,8 +1,7 @@
 /*
- * edit's files (edit-file.h). Every file system call between file_as_user(1)
- * and file_as_user(0) has the user's permissions (fsuid and fsgid 1000, as
- * files.c's as_user): edit runs as root, and must not read or write what the
- * user could not.
+ * edit's files (edit-file.h). A privileged editor does path I/O under the
+ * primary user's filesystem credentials. An unprivileged editor uses its
+ * own credentials.
  *
  * The encoding is found in KTextEditor's order as far as it applies here
  * (TextBuffer::load, katetextbuffer.cpp): the default encoding, UTF-8, when
@@ -36,7 +35,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/fsuid.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -44,19 +42,15 @@
 #include "edit-file.h"
 #include "file-io.h"
 
-void file_as_user(int on)
-{
-    setfsgid(on ? EDIT_USER : 0);
-    setfsuid(on ? EDIT_USER : 0);
-}
+int file_as_user(int on) { return geteuid() == 0 ? base_as_user(on) : 0; }
 
 /* The file's digest (git blob SHA-1) from memory or from an open path. */
-static void blob_digest(const void *data, size_t len, const char *path, uint8_t out[DIGEST_SIZE], int *err_out)
+static int blob_digest(const void *data, size_t len, const char *path, uint8_t out[DIGEST_SIZE])
 {
     int fd = -1, err = 0;
     struct stat st;
     if (path) {
-        file_as_user(1);
+        if (file_as_user(1) < 0) return errno;
         fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
         if (fd < 0) err = errno;
         else if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) err = EINVAL;
@@ -86,15 +80,16 @@ static void blob_digest(const void *data, size_t len, const char *path, uint8_t 
             }
         }
     }
-    if (path) { if (fd >= 0) close(fd); file_as_user(0); }
+    if (fd >= 0) close(fd);
+    if (path && file_as_user(0) < 0) err = errno;
     if (!err) { gsize size = DIGEST_SIZE; g_checksum_get_digest(c, out, &size); }
     else if (!path) memset(out, 0, DIGEST_SIZE);
     if (c) g_checksum_free(c);
-    if (err_out) *err_out = err;
+    return err;
 }
 
-void file_blob_digest(const void *data, size_t len, uint8_t out[DIGEST_SIZE]) { blob_digest(data, len, NULL, out, NULL); }
-int file_digest(const char *path, uint8_t digest[DIGEST_SIZE]) { int err = 0; blob_digest(NULL, 0, path, digest, &err); return err; }
+void file_blob_digest(const void *data, size_t len, uint8_t out[DIGEST_SIZE]) { blob_digest(data, len, NULL, out); }
+int file_digest(const char *path, uint8_t digest[DIGEST_SIZE]) { return blob_digest(NULL, 0, path, digest); }
 
 size_t file_normalize_lf(char *text, size_t n, int unicode_seps, int *eol_out)
 {
@@ -259,15 +254,17 @@ int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, stru
 
 int file_load(const char *path, int encoding, size_t line_limit, struct edit_file_image *out)
 {
-    file_as_user(1);
+    *out = (struct edit_file_image){0};
+    if (file_as_user(1) < 0) return errno;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
     int err = fd < 0 ? errno : file_load_fd(fd, SIZE_MAX, encoding, line_limit, out);
     if (fd >= 0) close(fd);
-    else {
-        *out = (struct edit_file_image){0};
-        file_blob_digest("", 0, out->digest);
+    if (file_as_user(0) < 0) {
+        err = errno;
+        free(out->text); out->text = NULL;
+        return err;
     }
-    file_as_user(0);
+    if (fd < 0) file_blob_digest("", 0, out->digest);
     if (err == ENOENT) {
         out->text = calloc(1, 1);
         err = out->text ? 0 : ENOMEM;
@@ -319,7 +316,7 @@ int file_save(const char *path, const char *text, size_t len, const struct file_
     }
     file_blob_digest(bytes, n, digest);
     char target[PATH_MAX], temp[PATH_MAX + 8];
-    file_as_user(1);
+    if (file_as_user(1) < 0) { err = errno; free(bytes); return err; }
     file_resolve(path, target, sizeof target);
     base_copy_z(final, final_size, target);
     struct stat old;
@@ -346,7 +343,7 @@ int file_save(const char *path, const char *text, size_t len, const struct file_
         if (err) unlink(temp);
     }
     if (!err && stat(target, st) < 0) err = errno;
-    file_as_user(0);
+    if (file_as_user(0) < 0) err = errno;
     free(bytes);
     return err;
 }

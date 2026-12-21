@@ -11,6 +11,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <wayland-util.h>
 
 struct panel_font;
 struct pollfd;
@@ -23,7 +24,8 @@ int wl_bind_once(struct wl_registry *r, uint32_t name, const char *iface, uint32
                  const struct wl_interface *type, uint32_t max, void *slot, const void *listener, void *data);
 /* Allocate linked listener data, appending unless prepend is set. On failure,
  * the caller still owns the protocol handle. */
-void *wl_node_listen(void *head, size_t size, size_t next, int prepend, void *proxy, const void *listener);
+void *wl_node_listen(void *head, size_t size, size_t next, int prepend, void *proxy,
+                     const void *listener, wl_dispatcher_func_t dispatch);
 struct wl_callback;
 struct wl_buffer;
 struct wl_compositor;
@@ -46,10 +48,6 @@ struct wp_viewporter;
 
 /* Straight-alpha ARGB8888 src over dst: an opaque 0xFFRRGGBB. */
 uint32_t argb_blend(uint32_t dst, uint32_t src);
-
-/* A pointer's axis events for a program that scrolls nowhere (the same
- * signature as wl_pointer_listener.axis, which takes a wl_fixed_t). */
-void wl_noop_touch_frame(void *data, struct wl_touch *t);
 
 /* Try the default display at most retries times, waiting step_ms between failures. */
 struct wl_display *wl_display_connect_wait(int retries, int step_ms);
@@ -98,7 +96,7 @@ struct wl_shm_frame_spec {
     const char *label;
 };
 
-enum { WL_SHM_FRAME_THROTTLE = 1u << 0 };
+enum { WL_SHM_FRAME_THROTTLE = 1u << 0, WL_SHM_FRAME_FALLBACK_ONESHOT = 1u << 1 };
 
 struct wl_shm_frame_pace {
     struct wl_callback **pending;
@@ -120,6 +118,7 @@ struct wl_shm_frame {
 /* A frame reserves one slot until end/abort; do not begin another on the
  * same surface in between. With THROTTLE, pace and its callback slot must
  * outlive the callback. Destroy any pending callback on surface teardown.
+ * FALLBACK_ONESHOT retries a busy or failed pool acquisition, not a paced frame.
  * Returns 1 when paced or all slots unavailable, 0 acquired, -1 on error. */
 int wl_shm_frame_begin(struct wl_shm_frame *frame, const struct wl_shm_frame_spec *spec,
                        struct wl_shm_frame_pace *pace);
@@ -152,9 +151,9 @@ int wl_poll_prepare(struct wl_display *display, struct pollfd *slot);
 int wl_poll_finish(struct wl_display *display, short revents, int poll_result);
 
 /* The seat's pointer, keyboard and touch, each made when the seat has it
- * and its listener is set, destroyed when the seat loses it (its keyboard
- * listener gets keyboard_data). on_pointer_made runs after a pointer is
- * made (the bar's relative pointer), on_pointer_lost before it is destroyed. */
+ * and its event handler is set, destroyed when the seat loses it.
+ * on_pointer_made runs after a pointer is made (the bar's relative pointer),
+ * on_pointer_lost before it is destroyed. */
 struct wl_seat_devices {
     struct wl_pointer *pointer;
     const struct wl_pointer_listener *pointer_listener;
@@ -163,6 +162,7 @@ struct wl_seat_devices {
     void (*on_pointer_lost)(void);
     struct wl_keyboard *keyboard;
     const struct wl_keyboard_listener *keyboard_listener;
+    wl_dispatcher_func_t keyboard_event;
     void *keyboard_data;
     void (*on_keyboard_lost)(void);
     struct wl_touch *touch;
@@ -176,14 +176,15 @@ void wl_seat_devices_attach(struct wl_seat_devices *dev, struct wl_seat *seat);
 void wl_seat_devices_clear(struct wl_seat_devices *dev);
 
 /* A keyboard whose keymap and modifiers go into xkb (wl-xkb.h) and whose
- * presses go to on_key(ctx, symbol, modifiers, text): keyboard_listener =
- * &wl_xkb_keyboard_listener with keyboard_data = this. */
+ * presses go to on_key(symbol, modifiers, text): use wl_xkb_keyboard_event
+ * with keyboard_data pointing here. */
 struct wl_xkb_keyboard {
     struct wl_xkb_state *xkb;
     void (*on_key)(uint32_t sym, int mods, const char *utf8);
     int text; /* translate printable input as well as shortcuts */
 };
-extern const struct wl_keyboard_listener wl_xkb_keyboard_listener;
+int wl_xkb_keyboard_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                          union wl_argument *args);
 
 /* Create the surface and its paired fractional-scale objects when possible.
  * With integer_viewport, keep a viewport even without fractional scale. */

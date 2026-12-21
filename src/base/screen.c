@@ -80,28 +80,16 @@ __attribute__((weak)) void cc_layout_size(const struct cc_state *cc, uint32_t s1
                                           int *out_w_px, int *out_h_px);
 __attribute__((weak)) int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride,
                                    int ox, int oy, int panel_w, int panel_h, uint32_t s120);
-__attribute__((weak)) int cc_hover(struct cc_state *cc, int px, int py);
-__attribute__((weak)) int cc_press(struct cc_state *cc, int px, int py);
-__attribute__((weak)) int cc_drag(struct cc_state *cc, int px, int py);
-__attribute__((weak)) int cc_release(struct cc_state *cc);
-__attribute__((weak)) int cc_cancel(struct cc_state *cc);
+__attribute__((weak)) int cc_pointer(struct cc_state *cc, enum cc_pointer_ev ev, int px, int py);
 __attribute__((weak)) int cc_rotation(int tablet_on, int *on, int toggle);
 __attribute__((weak)) void osk_init(struct osk *osk, int dock);
 __attribute__((weak)) void osk_set_dock(struct osk *osk, int dock);
 __attribute__((weak)) void osk_set_row_height(struct osk *osk, int row_px);
-__attribute__((weak)) int osk_collapse(struct osk *osk);
-__attribute__((weak)) int osk_expand(struct osk *osk);
-__attribute__((weak)) int osk_hide(struct osk *osk);
-__attribute__((weak)) int osk_toggle(struct osk *osk);
+__attribute__((weak)) int osk_set_visibility(struct osk *osk, enum osk_vis_cmd cmd);
 __attribute__((weak)) int osk_height(const struct osk *osk, int screen_w, int screen_h, int scale120);
 __attribute__((weak)) void osk_set_size(struct osk *osk, int width, int height, int scale120);
-__attribute__((weak)) int osk_touch_down(struct osk *osk, int slot_id, int x, int y, long long now_ms,
-                                         osk_emit_fn emit, void *arg);
-__attribute__((weak)) int osk_touch_move(struct osk *osk, int slot_id, int x, int y, long long now_ms,
-                                         osk_emit_fn emit, void *arg);
-__attribute__((weak)) int osk_touch_up(struct osk *osk, int slot_id, long long now_ms,
-                                       osk_emit_fn emit, void *arg);
-__attribute__((weak)) int osk_touch_cancel(struct osk *osk);
+__attribute__((weak)) int osk_touch(struct osk *osk, enum osk_touch_ev ev, int slot_id, int x, int y,
+                                    long long now_ms, osk_emit_fn emit, void *arg);
 __attribute__((weak)) int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg);
 __attribute__((weak)) int osk_tick(struct osk *osk, long long now_ms, osk_emit_fn emit, void *arg);
 __attribute__((weak)) int osk_next_deadline_ms(const struct osk *osk, long long now_ms);
@@ -813,7 +801,7 @@ static inline uint32_t sample_native_pixel(const uint32_t *src, uint32_t sw, uin
                                            int transform, uint32_t nx, uint32_t ny)
 {
     int px = (int)nx, py = (int)ny;
-    monitor_transform_pixel(transform & 3, 0, (int)dw, (int)dh, &px, &py);
+    if (transform & 3) monitor_transform_pixel(transform & 3, 0, (int)dw, (int)dh, &px, &py);
     uint32_t tx = (uint32_t)px, ty = (uint32_t)py;
     if (tx < fit.x1 || tx >= fit.x2 || ty < fit.y1 || ty >= fit.y2) return 0;
     uint32_t fw = fit.x2 - fit.x1, fh = fit.y2 - fit.y1;
@@ -1157,11 +1145,6 @@ static int pixel_resize(int w, int h, double s, int with_bar)
 #endif
 
 #ifdef CONFIG_TTY
-static int tty_pixel_resize(int w, int h, double s)
-{
-    return pixel_resize(w, h, s, 0);
-}
-
 static int tty_cell_resize(int c, int r)
 {
     struct output_surface *s = drawing_surface;
@@ -1194,15 +1177,16 @@ int screen_window_shown(void)
 }
 #endif
 
+#ifndef SCREEN_SYSFS_DRM
+#define SCREEN_SYSFS_DRM "/sys/class/drm"
+#endif
+#ifndef SCREEN_DEV_DRI
+#define SCREEN_DEV_DRI "/dev/dri"
+#endif
+
 /* Pure-sysfs DRM card enumeration and selection helpers. None of these ever
  * open /dev/dri/card* so a discrete GPU kept suspended for compute workloads
  * is never woken during discovery or matching. */
-static const char *drm_basename(const char *path)
-{
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-
 static int drm_valid_card_name(const char *name)
 {
     if (!name || strncmp(name, "card", 4) != 0) return 0;
@@ -1244,7 +1228,7 @@ static int drm_readlink_base(const char *path, char *out, size_t size)
     }
     target[n] = '\0';
     while (n > 1 && target[n - 1] == '/') target[--n] = '\0';
-    const char *base = drm_basename(target);
+    const char *base = base_path_name(target);
     if (!*base || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
         out[0] = '\0';
         return 0;
@@ -1257,11 +1241,11 @@ static int drm_readlink_base(const char *path, char *out, size_t size)
     return 1;
 }
 
-static int drm_read_card_info(const char *sysfs_drm_dir, const char *card_name, struct screen_card_info *out)
+static int drm_read_card_info(const char *card_name, struct screen_card_info *out)
 {
-    if (!sysfs_drm_dir || !*sysfs_drm_dir || !drm_valid_card_name(card_name) || !out) return 0;
+    if (!drm_valid_card_name(card_name) || !out) return 0;
     char card_dir[PATH_MAX];
-    int n = snprintf(card_dir, sizeof card_dir, "%s/%s", sysfs_drm_dir, card_name);
+    int n = snprintf(card_dir, sizeof card_dir, "%s/%s", SCREEN_SYSFS_DRM, card_name);
     if (n <= 0 || (size_t)n >= sizeof card_dir) return 0;
     struct stat st;
     if (stat(card_dir, &st) < 0 || !S_ISDIR(st.st_mode)) return 0;
@@ -1276,7 +1260,7 @@ static int drm_read_card_info(const char *sysfs_drm_dir, const char *card_name, 
     if (snprintf(link_path, sizeof link_path, "%s/device", card_dir) < (int)sizeof link_path) {
         char resolved[PATH_MAX];
         if (realpath(link_path, resolved) != NULL) {
-            const char *base = drm_basename(resolved);
+            const char *base = base_path_name(resolved);
             size_t blen = strlen(base);
             if (blen > 0 && blen < sizeof out->pci && strcmp(base, "device") != 0) {
                 memcpy(out->pci, base, blen + 1);
@@ -1287,7 +1271,7 @@ static int drm_read_card_info(const char *sysfs_drm_dir, const char *card_name, 
         }
     }
 
-    int connected = drm_connected_each(sysfs_drm_dir, card_name, NULL, NULL);
+    int connected = drm_connected_each(SCREEN_SYSFS_DRM, card_name, NULL, NULL);
     if (connected >= 0) out->connected_outputs = connected;
     return 1;
 }
@@ -1299,59 +1283,46 @@ static int drm_card_info_matches(const struct screen_card_info *c, const char *s
            (c->pci[0] && strcmp(c->pci, selector) == 0);
 }
 
-static int screen_list_cards_from(const char *sysfs_drm_dir, struct screen_card_info *out, int max)
+int screen_list_cards(struct screen_card_info *out, int max)
 {
-    if (!sysfs_drm_dir || !*sysfs_drm_dir || !out || max <= 0) return 0;
+    if (!out || max <= 0) return 0;
     int count = 0;
     for (int n = 0; n < 8 && count < max; n++) {
         char name[16];
         snprintf(name, sizeof name, "card%d", n);
-        if (drm_read_card_info(sysfs_drm_dir, name, &out[count])) count++;
+        if (drm_read_card_info(name, &out[count])) count++;
     }
     return count;
 }
 
-int screen_list_cards(struct screen_card_info *out, int max)
-{
-    return screen_list_cards_from("/sys/class/drm", out, max);
-}
-
-static int screen_card_matches_from(const char *sysfs_drm_dir, const char *card_name_or_path, const char *selector)
+int screen_card_matches(const char *card_name_or_path, const char *selector)
 {
     if (!card_name_or_path || !*card_name_or_path) return 0;
+    size_t len = strlen(SCREEN_DEV_DRI);
     const char *card_name = card_name_or_path;
-    if (strncmp(card_name_or_path, "/dev/dri/", 9) == 0) card_name = card_name_or_path + 9;
+    if (strncmp(card_name_or_path, SCREEN_DEV_DRI, len) == 0 && card_name_or_path[len] == '/')
+        card_name += len + 1;
     else if (strchr(card_name_or_path, '/') != NULL) return 0;
     if (!drm_valid_card_name(card_name)) return 0;
     if (drm_selector_is_auto(selector)) return 1;
     if (!drm_selector_valid(selector)) return 0;
     if (strcmp(card_name, selector) == 0) return 1;
     struct screen_card_info info;
-    return drm_read_card_info(sysfs_drm_dir, card_name, &info) && drm_card_info_matches(&info, selector);
+    return drm_read_card_info(card_name, &info) && drm_card_info_matches(&info, selector);
 }
 
-int screen_card_matches(const char *card_name_or_path, const char *selector)
-{
-    return screen_card_matches_from("/sys/class/drm", card_name_or_path, selector);
-}
-
-static int screen_select_card_path_from(const char *sysfs_drm_dir, const char *selector, char *out, size_t size)
+int screen_select_card_path(const char *selector, char *out, size_t size)
 {
     if (!out || size == 0 || drm_selector_is_auto(selector) || !drm_selector_valid(selector)) return -1;
     struct screen_card_info cards[8];
-    int count = screen_list_cards_from(sysfs_drm_dir, cards, 8), best = -1;
+    int count = screen_list_cards(cards, 8), best = -1;
     for (int i = 0; i < count; i++) {
         if (!drm_card_info_matches(&cards[i], selector)) continue;
         if (best < 0 || (cards[best].connected_outputs == 0 && cards[i].connected_outputs > 0)) best = i;
     }
     if (best < 0) return -1;
-    int n = snprintf(out, size, "/dev/dri/%s", cards[best].name);
+    int n = snprintf(out, size, "%s/%s", SCREEN_DEV_DRI, cards[best].name);
     return (n > 0 && (size_t)n < size) ? 0 : -1;
-}
-
-int screen_select_card_path(const char *selector, char *out, size_t size)
-{
-    return screen_select_card_path_from("/sys/class/drm", selector, out, size);
 }
 
 static int drm_hex_field(const char *s, size_t len)
@@ -1389,7 +1360,7 @@ static int drm_route_card(const char *sysfs_drm_dir, const char *name, struct dr
     n = snprintf(attr, sizeof attr, "%s/device", c->sys);
     if (n < 0 || (size_t)n >= sizeof attr || !realpath(attr, c->pci)) return 0;
     /* Canonical PCI device path contains a host-bridge component, e.g. .../pci0000:00/... */
-    const char *slot = drm_basename(c->pci);
+    const char *slot = base_path_name(c->pci);
     c->root_len = 0;
     if (strlen(slot) == 12 && drm_hex_field(slot, 4) && slot[4] == ':' &&
         drm_hex_field(slot + 5, 2) && slot[7] == ':' && drm_hex_field(slot + 8, 2) &&
@@ -1472,12 +1443,6 @@ int screen_hybrid_route_from(const char *sysfs_drm_dir, const char *dev_dri_dir,
     return 1;
 }
 
-static int gpu_graphics_policy_auto(const char *value)
-{
-    /* off (and any unknown value) leaves the old selection in place. */
-    return value && strcmp(value, "auto") == 0;
-}
-
 int screen_hybrid_route(struct screen_hybrid_route *out)
 {
     if (!out) return 0;
@@ -1492,8 +1457,9 @@ int screen_hybrid_route(struct screen_hybrid_route *out)
     else rc_get("display_card", selector, sizeof selector);
     if (!drm_selector_is_auto(selector)) return 0;
     char policy[32];
-    int enabled = !rc_get("gpu_graphics_policy", policy, sizeof policy) || gpu_graphics_policy_auto(policy);
-    return enabled && screen_hybrid_route_from("/sys/class/drm", "/dev/dri", out);
+    /* off (and any unknown value) leaves the old selection in place. */
+    int enabled = !rc_get("gpu_graphics_policy", policy, sizeof policy) || strcmp(policy, "auto") == 0;
+    return enabled && screen_hybrid_route_from(SCREEN_SYSFS_DRM, SCREEN_DEV_DRI, out);
 }
 
 static int drm_render_node_in_dir(const char *drm_dir, const char *dev_dri_dir, char *path, size_t size)
@@ -1579,8 +1545,9 @@ static int probe_direct(enum direct_probe policy)
         if (strict_tries && attempt == strict_tries)
             say("screen: display_card=%s matched no connected output; falling back to auto", selector);
         for (int n = 0; n < 8; n++) {
-            char path[32];
-            snprintf(path, sizeof path, "/dev/dri/card%d", n);
+            char path[PATH_MAX];
+            int len = snprintf(path, sizeof path, "%s/card%d", SCREEN_DEV_DRI, n);
+            if (len < 0 || (size_t)len >= sizeof path) continue;
             if (strict && !screen_card_matches(path, selector)) continue;
             int fd = drm_open_card_fd(path, !boot);
             if (fd < 0) continue;
@@ -1670,7 +1637,7 @@ int screen_open(const char *font_path)
 
 #ifdef CONFIG_TTY
     if (tty_requested || tty_backend_wanted()) {
-        if (tty_backend_open(tty_pixel_resize, tty_cell_resize) == 0) {
+        if (tty_backend_open(pixel_resize, tty_cell_resize) == 0) {
             say("screen: terminal backend (%s), %ux%u, %dx%d cells",
                 tty_cell_mode() ? "ansi-cell" : "pixel-fb", drawing_surface->width, drawing_surface->height, drawing_surface->cols, drawing_surface->rows);
             return 1;
@@ -1786,10 +1753,11 @@ static int any_lent(void)
     return 0;
 }
 
-/* A lease of the outputs named (names NULL: all of them) not lent already. */
+/* A lease of the named outputs, or all unleased outputs after a rescan. */
 int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee)
 {
     *lessee = 0;
+    if (!names && !any_lent() && (screen_refresh() <= 0 || noutputs == 0)) return -1;
     if (card < 0 || noutputs == 0) {
         errno = ENODEV;
         return -1;
@@ -1848,16 +1816,6 @@ int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee)
     errno = error;
     say("screen: cannot create a lease: %m");
     return -1;
-}
-
-/* All of them, the outputs rescanned first. */
-int screen_lend(uint32_t *lessee)
-{
-    *lessee = 0;
-    if (!any_lent() && (screen_refresh() <= 0 || noutputs == 0)) {
-        return -1;
-    }
-    return screen_lend_outputs(NULL, 0, lessee);
 }
 
 int screen_places(struct screen_output *out, int max)
@@ -2146,13 +2104,17 @@ void screen_draw_outputs(int input_output, void (*paint)(int output, int is_inpu
 int screen_output_cell_at(int output, int lx, int ly, int *col, int *row)
 {
     if (!col || !row) return -1;
-    if (!extended) {
-        if (output != 0) return -1;
-        screen_cell_at(lx, ly, col, row);
+    const struct output_surface *s = drawing_surface;
+    if (output != -1) {
+        if (extended) {
+            if (output < 0 || (uint32_t)output >= noutputs || !outputs[output].surface) return -1;
+            s = outputs[output].surface;
+        } else if (output != 0) return -1;
+    }
+    if ((output == -1 || !extended) && tty_cell_mode()) {
+        *col = lx; *row = ly;
         return 0;
     }
-    if (output < 0 || (uint32_t)output >= noutputs || !outputs[output].surface) return -1;
-    const struct output_surface *s = outputs[output].surface;
     int64_t ry = (int64_t)ly - s->top;
     *col = s->glyph_w ? (int)((int64_t)lx / s->glyph_w - ((int64_t)lx % s->glyph_w < 0)) : 0;
     *row = s->glyph_h ? (int)(ry / s->glyph_h - (ry % s->glyph_h < 0)) : 0;
@@ -2570,7 +2532,7 @@ int screen_desk_count(void)
     return ndesk;
 }
 
-static int desk_project(int to_desk, int x, int y, int *ox, int *oy)
+int screen_desk_project(int to_desk, int x, int y, int *ox, int *oy)
 {
     if (extended) {
         *ox = x;
@@ -2583,16 +2545,6 @@ static int desk_project(int to_desk, int x, int y, int *ox, int *oy)
     *ox = to_desk ? project_axis(x, 0, sw, d->x, d->w) : project_axis(x, d->x, d->w, 0, sw);
     *oy = to_desk ? project_axis(y, 0, sh, d->y, d->h) : project_axis(y, d->y, d->h, 0, sh);
     return 0;
-}
-
-int screen_to_desk(int x, int y, int *gx, int *gy)
-{
-    return desk_project(1, x, y, gx, gy);
-}
-
-int screen_from_desk(int gx, int gy, int *x, int *y)
-{
-    return desk_project(0, gx, gy, x, y);
 }
 
 int screen_desk_foreign(int gx, int gy)
@@ -2692,38 +2644,33 @@ void screen_fill_px(int x, int y, int w, int h, uint32_t rgb)
     paint_pixels(x, y, w, h, NULL, 0, rgb);
 }
 
-static int screen_render_node_for_from(const char *sysfs_drm_dir, const char *dev_dri_dir,
-                                       const char *selector, char *path, size_t size)
-{
-    if (!sysfs_drm_dir || !*sysfs_drm_dir || !dev_dri_dir || !*dev_dri_dir || !path || size == 0 ||
-        !drm_selector_valid(selector)) return -1;
-    struct screen_card_info cards[8];
-    int count = screen_list_cards_from(sysfs_drm_dir, cards, 8);
-    int is_auto = drm_selector_is_auto(selector), best_connected = -1, best_any = -1;
-    for (int i = 0; i < count; i++) {
-        if (!is_auto && !drm_card_info_matches(&cards[i], selector)) continue;
-        /* Without an explicit selector only a card already driving a screen:
-         * opening an idle GPU's render node would wake it. */
-        if (is_auto && cards[i].connected_outputs == 0) continue;
-        char drm_dir[PATH_MAX], cand[PATH_MAX];
-        if (snprintf(drm_dir, sizeof drm_dir, "%s/%s/device/drm", sysfs_drm_dir, cards[i].name) >= (int)sizeof drm_dir)
-            continue;
-        if (drm_render_node_in_dir(drm_dir, dev_dri_dir, cand, sizeof cand) != 0) continue;
-        if (cards[i].connected_outputs > 0 && best_connected < 0) best_connected = i;
-        if (best_any < 0) best_any = i;
-    }
-    int pick = best_connected >= 0 ? best_connected : best_any;
-    if (pick < 0) return -1;
-    char drm_dir[PATH_MAX];
-    if (snprintf(drm_dir, sizeof drm_dir, "%s/%s/device/drm", sysfs_drm_dir, cards[pick].name) >= (int)sizeof drm_dir)
-        return -1;
-    return drm_render_node_in_dir(drm_dir, dev_dri_dir, path, size);
-}
-
 int screen_render_node_for(const char *selector, char *path, size_t size)
 {
     if (!path || size == 0 || window_mode || tty_on()) return -1;
-    if (card < 0) return screen_render_node_for_from("/sys/class/drm", "/dev/dri", selector, path, size);
+    if (card < 0) {
+        if (!drm_selector_valid(selector)) return -1;
+        struct screen_card_info cards[8];
+        int count = screen_list_cards(cards, 8);
+        int is_auto = drm_selector_is_auto(selector), best_connected = -1, best_any = -1;
+        for (int i = 0; i < count; i++) {
+            if (!is_auto && !drm_card_info_matches(&cards[i], selector)) continue;
+            /* Without an explicit selector only a card already driving a screen:
+             * opening an idle GPU's render node would wake it. */
+            if (is_auto && cards[i].connected_outputs == 0) continue;
+            char drm_dir[PATH_MAX], cand[PATH_MAX];
+            if (snprintf(drm_dir, sizeof drm_dir, "%s/%s/device/drm", SCREEN_SYSFS_DRM, cards[i].name) >= (int)sizeof drm_dir)
+                continue;
+            if (drm_render_node_in_dir(drm_dir, SCREEN_DEV_DRI, cand, sizeof cand) != 0) continue;
+            if (cards[i].connected_outputs > 0 && best_connected < 0) best_connected = i;
+            if (best_any < 0) best_any = i;
+        }
+        int pick = best_connected >= 0 ? best_connected : best_any;
+        if (pick < 0) return -1;
+        char drm_dir[PATH_MAX];
+        if (snprintf(drm_dir, sizeof drm_dir, "%s/%s/device/drm", SCREEN_SYSFS_DRM, cards[pick].name) >= (int)sizeof drm_dir)
+            return -1;
+        return drm_render_node_in_dir(drm_dir, SCREEN_DEV_DRI, path, size);
+    }
     /* PRIME can import only on the scanout device; no cross-device fallback. */
     struct stat st;
     if (fstat(card, &st) < 0) return -1;
@@ -2748,7 +2695,7 @@ int screen_render_node_for(const char *selector, char *path, size_t size)
     }
     if (!prime_ok) return -1;
     snprintf(link, sizeof link, "%s/device/drm", sysdev);
-    return drm_render_node_in_dir(link, "/dev/dri", path, size);
+    return drm_render_node_in_dir(link, SCREEN_DEV_DRI, path, size);
 }
 
 static struct output *single_flip_output(void)
@@ -3046,14 +2993,7 @@ int screen_char_cells(uint32_t cp)
 
 void screen_pixels(int *w, int *h) { *w = (int)drawing_surface->width; *h = (int)drawing_surface->height; }
 
-void screen_cell_at(int x, int y, int *col, int *row)
-{
-    if (tty_cell_mode()) { *col = x; *row = y; return; }
-    int64_t ry = (int64_t)y - drawing_surface->top;
-    uint32_t gw = drawing_surface->glyph_w, gh = drawing_surface->glyph_h;
-    *col = gw ? (int)((int64_t)x / gw - ((int64_t)x % gw < 0)) : 0;
-    *row = gh ? (int)(ry / gh - (ry % gh < 0)) : 0;
-}
+void screen_cell_at(int x, int y, int *col, int *row) { screen_output_cell_at(-1, x, y, col, row); }
 
 void screen_bar(const char *title, const char *ime)
 {
@@ -3177,9 +3117,9 @@ void screen_osk_set(int state)
     if (!drawing_surface->pixels && (!extended || !noutputs)) return;
     int prev_h = screen_osk_height();
     enum osk_vis vis = state <= OSK_HIDDEN ? OSK_HIDDEN : state == OSK_BAR ? OSK_BAR : OSK_FULL;
-    int (*set_vis)(struct osk *) = vis == OSK_HIDDEN ? osk_hide : vis == OSK_BAR ? osk_collapse : osk_expand;
     int changed;
-    if (set_vis) changed = set_vis(&direct_osk);
+    if (osk_set_visibility) changed = osk_set_visibility(&direct_osk,
+        vis == OSK_HIDDEN ? OSK_VIS_HIDE : vis == OSK_BAR ? OSK_VIS_COLLAPSE : OSK_VIS_EXPAND);
     else { changed = direct_osk.vis != vis; direct_osk.vis = vis; }
     if (changed || prev_h != screen_osk_height()) {
         direct_osk_vis_updated(prev_h);
@@ -3192,9 +3132,9 @@ void screen_osk_set(int state)
 
 void screen_osk_toggle(void)
 {
-    if (window_mode || tty_on() || !direct_osk_init() || !osk_toggle) return;
+    if (window_mode || tty_on() || !direct_osk_init() || !osk_set_visibility) return;
     int prev_h = screen_osk_height();
-    osk_toggle(&direct_osk);
+    osk_set_visibility(&direct_osk, OSK_VIS_TOGGLE);
     direct_osk_vis_updated(prev_h);
 }
 
@@ -3313,7 +3253,7 @@ static void direct_cc_close(int flush)
     direct_cc_slot = -999;
     cc_rect = cc_previous = (struct cc_rect){ 0 };
     direct_cc.sink_open = 0;
-    if (direct_cc_ready && cc_cancel) cc_cancel(&direct_cc);
+    if (direct_cc_ready && cc_pointer) cc_pointer(&direct_cc, CC_POINTER_CANCEL, 0, 0);
     free(direct_cc_under);
     direct_cc_under = NULL;
     direct_cc_under_cap = 0;
@@ -3450,7 +3390,7 @@ void screen_bar_poll_dispatch(const struct pollfd *fds, int n, int polled)
             if (ev & (POLLERR | POLLHUP | POLLNVAL)) {
                 close(direct_tablet_fd); direct_tablet_fd = -1; changed = 1;
             } else if (ev & POLLIN) {
-                changed |= base_inotify_name_changed(direct_tablet_fd, drm_basename(TABLET_STATE));
+                changed |= base_inotify_name_changed(direct_tablet_fd, base_path_name(TABLET_STATE));
             }
         }
         direct_poll_tablet_idx = -1;
@@ -3518,12 +3458,12 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
 {
     if (window_mode || tty_on()) return 0;
     if (ev == SCREEN_OSK_HOVER) {
-        if (!direct_cc_open || !cc_hover) return 0;
+        if (!direct_cc_open || !cc_pointer) return 0;
         int hlx = x, hly = y, hout = 0;
         if (extended && noutputs > 0) hout = screen_output_at(x, y, &hlx, &hly);
         int inside = hout == direct_cc_output && hlx >= cc_rect.x && hlx < cc_rect.x + cc_rect.w &&
                      hly >= cc_rect.y && hly < cc_rect.y + cc_rect.h;
-        if (cc_hover(&direct_cc, inside ? hlx - cc_rect.x : -1, inside ? hly - cc_rect.y : -1)) {
+        if (cc_pointer(&direct_cc, CC_POINTER_HOVER, inside ? hlx - cc_rect.x : -1, inside ? hly - cc_rect.y : -1)) {
             direct_cc_dirty = 1;
             if (card >= 0 && noutputs && !lent) screen_flush();
         }
@@ -3534,7 +3474,7 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
         switch (ev) {
         case SCREEN_OSK_CANCEL:
             direct_cc_slot = -999;
-            changed = cc_cancel && cc_cancel(&direct_cc);
+            changed = cc_pointer && cc_pointer(&direct_cc, CC_POINTER_CANCEL, 0, 0);
             break;
         case SCREEN_OSK_MOVE: {
             int clx = x, cly = y;
@@ -3543,12 +3483,12 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
                 const struct output *o = &outputs[out < noutputs ? out : 0];
                 if (o->surface) output_local(o, x, y, o->surface->width, o->surface->height, &clx, &cly);
             }
-            changed = cc_drag && cc_drag(&direct_cc, clx - cc_rect.x, cly - cc_rect.y) && direct_cc_open;
+            changed = cc_pointer && cc_pointer(&direct_cc, CC_POINTER_DRAG, clx - cc_rect.x, cly - cc_rect.y) && direct_cc_open;
             break;
         }
         case SCREEN_OSK_UP:
             direct_cc_slot = -999;
-            if (cc_release) (void)cc_release(&direct_cc);
+            if (cc_pointer) (void)cc_pointer(&direct_cc, CC_POINTER_RELEASE, 0, 0);
             return 1;
         default: break;
         }
@@ -3617,7 +3557,7 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
         if (on_cc_out && lx >= cc_rect.x && lx < cc_rect.x + cc_rect.w &&
             ly >= cc_rect.y && ly < cc_rect.y + cc_rect.h) {
             direct_cc_slot = slot;
-            if (cc_press) (void)cc_press(&direct_cc, lx - cc_rect.x, ly - cc_rect.y);
+            if (cc_pointer) (void)cc_pointer(&direct_cc, CC_POINTER_PRESS, lx - cc_rect.x, ly - cc_rect.y);
             if (direct_cc_dirty && direct_cc_open) screen_flush();
             return 1;
         }
@@ -3631,20 +3571,19 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
     direct_osk_last_h = kh;
     int changed = 0;
     if (ev == SCREEN_OSK_CANCEL) {
-        if (osk_touch_cancel) changed = osk_touch_cancel(&direct_osk);
+        if (osk_touch) changed = osk_touch(&direct_osk, OSK_TOUCH_CANCEL, 0, 0, 0, 0, NULL, NULL);
     } else {
-        int (*touch_fn)(struct osk *, int, int, int, long long, osk_emit_fn, void *) = NULL;
+        enum osk_touch_ev phase;
         if (ev == SCREEN_OSK_DOWN) {
             if (ly < y0) return 0;
-            touch_fn = osk_touch_down;
+            phase = OSK_TOUCH_DOWN;
         } else if (ev == SCREEN_OSK_MOVE || ev == SCREEN_OSK_UP) {
             int i = 0;
             while (i < OSK_SLOTS_MAX && (!direct_osk.slots[i].active || direct_osk.slots[i].id != slot)) i++;
             if (i == OSK_SLOTS_MAX) return 0;
-            if (ev == SCREEN_OSK_MOVE) touch_fn = osk_touch_move;
-            else if (osk_touch_up) changed = osk_touch_up(&direct_osk, slot, base_monotonic_ms(), direct_osk_emit, NULL);
+            phase = ev == SCREEN_OSK_MOVE ? OSK_TOUCH_MOVE : OSK_TOUCH_UP;
         } else return 0;
-        if (touch_fn) changed = touch_fn(&direct_osk, slot, lx, ly - y0, base_monotonic_ms(), direct_osk_emit, NULL);
+        if (osk_touch) changed = osk_touch(&direct_osk, phase, slot, lx, ly - y0, base_monotonic_ms(), direct_osk_emit, NULL);
     }
     if (changed || direct_osk.dirty) {
         direct_osk.dirty = 1;
@@ -3896,27 +3835,19 @@ static void soft_cursor_flush(struct output *o, int draw)
     if (x1 >= x2 || y1 >= y2) return;
 
     int same_size = (o->transform == 0 && dw == sw && dh == sh);
-    uint32_t fw = fit.x2 - fit.x1, fh = fit.y2 - fit.y1;
     uint32_t row_buf[CURSOR_MAX];
     int span = x2 - x1;
     for (int y = y1; y < y2; y++) {
-        const uint32_t *srow = NULL;
-        if (o->transform == 0 && src && sw > 0 && sh > 0) {
-            if (same_size) srow = src + (uint64_t)y * sw;
-            else if ((uint32_t)y >= fit.y1 && (uint32_t)y < fit.y2 && fh > 0)
-                srow = src + (uint64_t)((uint64_t)((uint32_t)y - fit.y1) * sh / fh) * sw;
-        }
+        const uint32_t *srow = src && same_size ? src + (uint64_t)y * sw : NULL;
         int y_border = hborder > 0 && ((uint32_t)y < hborder || (uint32_t)y >= dh - hborder);
         const uint32_t *crow = o->transform == 0 ? cursor_image + (y - y0) * cursor_w + (x1 - x0) : NULL;
         for (int i = 0; i < span; i++) {
             int x = x1 + i;
             uint32_t d = 0;
             if (y_border || (hborder > 0 && ((uint32_t)x < hborder || (uint32_t)x >= dw - hborder))) d = HOVER_GREEN;
-            else if (o->transform != 0 && src && sw > 0 && sh > 0)
+            else if (srow) d = srow[x];
+            else if (src && sw > 0 && sh > 0)
                 d = sample_native_pixel(src, sw, sh, dw, dh, fit, o->transform, (uint32_t)x, (uint32_t)y);
-            else if (srow && same_size) d = srow[x];
-            else if (srow && (uint32_t)x >= fit.x1 && (uint32_t)x < fit.x2 && fw > 0)
-                d = srow[(uint64_t)((uint32_t)x - fit.x1) * sw / fw];
             int sx = x - x0, sy = y - y0;
             if (!crow) monitor_transform_pixel(o->transform, 0, cw, ch, &sx, &sy);
             uint32_t sp = crow ? crow[i] : cursor_image[sy * cursor_w + sx], a = sp >> 24;

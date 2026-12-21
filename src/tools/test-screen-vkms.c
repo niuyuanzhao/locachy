@@ -326,7 +326,7 @@ static void leases(int events)
     char drain[4096];
     while (recv(events, drain, sizeof drain, MSG_DONTWAIT) > 0) {}
     uint32_t id;
-    int lease = screen_lend(&id);
+    int lease = screen_lend_outputs(NULL, 0, &id);
     CHECK(lease >= 0 && id != 0);
     struct drm_mode_get_lease l = { 0 };
     CHECK(ioctl(lease, DRM_IOCTL_MODE_GET_LEASE, &l) == 0);

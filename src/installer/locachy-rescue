@@ -47,29 +47,30 @@ def snapshot(actions=(), *, storage_action="status"):
     return reply
 
 
+# Program, helper action, and operand count; secret forms are explicit.
+ACTIONS = {
+    "unlock-readonly": ("storage", "unlock-readonly", 1, True),
+    "enable-repair": ("storage", "enable-repair", 1, True),
+    "disable-repair": ("storage", "disable-repair", 0, False),
+    "close-target": ("storage", "close", 0, False),
+    "start-link": ("link", "start", 1, True),
+    "stop-link": ("link", "stop", 0, False),
+}
+
+
 def dispatch(args, secret=None):
-    action = args[0] if args else "status"
-    rest = args[1:]
-    if action in ("status", "scan") and not rest:
-        return snapshot(storage_action=action)
-    if action == "unlock-readonly" and len(rest) == 1:
-        result = call(STORAGE, [action, rest[0]], secret)
-    elif action == "enable-repair" and rest == ["--confirm"]:
-        result = call(STORAGE, [action, "--confirm"], secret)
-    elif action == "disable-repair" and not rest:
-        result = call(STORAGE, [action])
-    elif action == "close-target" and not rest:
-        result = call(STORAGE, ["close"])
-    elif action == "start-link" and len(rest) == 1:
-        result = call(LINK, ["start", rest[0]], secret)
-    elif action == "stop-link" and not rest:
-        result = call(LINK, ["stop"])
-    elif action == "cleanup" and not rest:
-        results = [call(LINK, ["stop"]), call(STORAGE, ["close"])]
-        return snapshot(results)
-    else:
-        return snapshot([{"ok": False, "error": "unknown rescue action or malformed arguments"}])
-    return snapshot([result])
+    action, *rest = args or ["status"]
+    if not rest:
+        if action in ("status", "scan"):
+            return snapshot(storage_action=action)
+        if action == "cleanup":
+            return snapshot([call(LINK, ["stop"]), call(STORAGE, ["close"])])
+    if action in ACTIONS:
+        target, operation, count, needs_secret = ACTIONS[action]
+        if len(rest) == count and (action != "enable-repair" or rest == ["--confirm"]):
+            return snapshot([call(STORAGE if target == "storage" else LINK, [operation, *rest],
+                                  secret if needs_secret else None)])
+    return snapshot([{"ok": False, "error": "unknown rescue action or malformed arguments"}])
 
 
 def main():
@@ -80,7 +81,7 @@ def main():
     args = sys.argv[1:] or ["status"]
     if args == ["target-terminal"]:
         os.execv(STORAGE, [STORAGE, "target-terminal"])
-    needs_secret = args[0] in ("unlock-readonly", "enable-repair", "start-link")
+    needs_secret = args[0] in ACTIONS and ACTIONS[args[0]][3]
     secret = None
     if needs_secret:
         secret = sys.stdin.buffer.read(4097)

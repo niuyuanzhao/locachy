@@ -1024,6 +1024,10 @@ class WinmaintTests(unittest.TestCase):
         self.assertIn("Write-LOCachyRegisterLog", registration)
         self.assertNotIn("throw 'Could not refresh local computer policy.'", registration)
         self.assertNotIn("EventID=1074", registration + cmd)
+        for script, phase in ((registration, "register"), (wm.SHUTDOWN_PS1, "shutdown"), (wm.STORAGE_PS1, "storage")):
+            self.assertEqual(script.count('Add-Content -LiteralPath $logPath'), 1)
+            self.assertIn(f'"$stamp [{phase}] $msg"', script)
+            self.assertNotIn("@FUNCTION@", script)
         self.assertIn("locachy-storage.ps1", wm.SHUTDOWN_PS1)
         self.assertIn("StartOverride", wm.STORAGE_PS1)
         self.assertIn("'stornvme', 'viostor'", wm.STORAGE_PS1)

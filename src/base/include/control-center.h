@@ -152,10 +152,7 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
              int ox, int oy, int panel_w, int panel_h, uint32_t s120);
 
 /* Panel-local pixel input handling. Return 1 if visual state changed. */
-int cc_hover(struct cc_state *cc, int px, int py);
-int cc_press(struct cc_state *cc, int px, int py);
-int cc_drag(struct cc_state *cc, int px, int py);
-int cc_release(struct cc_state *cc);
-int cc_cancel(struct cc_state *cc);
+enum cc_pointer_ev { CC_POINTER_HOVER, CC_POINTER_PRESS, CC_POINTER_DRAG, CC_POINTER_RELEASE, CC_POINTER_CANCEL };
+int cc_pointer(struct cc_state *cc, enum cc_pointer_ev ev, int px, int py);
 
 #endif

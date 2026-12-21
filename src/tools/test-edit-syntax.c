@@ -168,7 +168,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < n; i++) {
         memcpy(big + i * unit, "static int f(int a) { return a + \"s\"[0]; }\n", unit);
     }
-    CHECK(buffer_init(&b) == 0 && buffer_take(&b, big, n * unit) == 0);
+    CHECK(buffer_init(&b) == 0 && buffer_set(&b, big, n * unit, 1) == 0);
     sx = syntax_new(c, why, sizeof why);
     long before = rss_kib("VmRSS:");
     double t0 = ms(), worst = 0;
@@ -194,7 +194,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < huge; i++) {
         memcpy(big + i * unit, "static int f(int a) { return a + \"s\"[0]; }\n", unit);
     }
-    CHECK(buffer_init(&b) == 0 && buffer_take(&b, big, huge * unit) == 0);
+    CHECK(buffer_init(&b) == 0 && buffer_set(&b, big, huge * unit, 1) == 0);
     sx = syntax_new(c, why, sizeof why);
     t0 = ms();
     CHECK(syntax_parse(sx, &b, 30) == -1 && syntax_off(sx) && ms() - t0 < 50);

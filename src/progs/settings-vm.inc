@@ -109,17 +109,9 @@ static void load_winiso_langs(void)
     if (access(LOCACHY_WINISO, X_OK) != 0) return;
     char out[4096] = "", *cur = out, *f[2];
     char *const argv[] = { LOCACHY_WINISO, "languages", "--tsv", NULL };
-    command_output(argv, out, sizeof out);
+    (void)settings_run(argv, NULL, out, sizeof out, NULL, 0, 1500, RUN_STDOUT);
     while (nwiniso_langs < MAX_WINISO_LANGS && base_tsv_next(&cur, f, 2) > 0)
         if (vm_valid_tag(f[0])) base_copy_z(winiso_langs[nwiniso_langs++], sizeof winiso_langs[0], f[0]);
-}
-
-static int vm_path_safe(const char *p)
-{
-    if (!p || p[0] != '/' || strpbrk(p, "\"'\n\r`$") != NULL) return 0;
-    if (strstr(p, "/../") != NULL || strcmp(p, "/..") == 0) return 0;
-    size_t n = strlen(p);
-    return !(n >= 3 && strcmp(p + n - 3, "/..") == 0);
 }
 
 /* A name is supplied for a new VM; loaded VMs retain their explicit keys. */
@@ -166,6 +158,20 @@ static const char *vm_key_value(const struct vm_app_cfg *c, const struct vm_key_
     return buf;
 }
 
+static void vm_load_conf(struct vm_app_cfg *c, const char *name, int maintenance)
+{
+    char path[600];
+    *c = (struct vm_app_cfg){ .vm_uefi = -1, .vm_tpm = -1, .network = -1 };
+    snprintf(path, sizeof path, "%.320s/%s.conf", VM_CONF_DIR, name);
+    c->from_file = conf_read(path, on_vm_conf_kv, c) == 0;
+    if (maintenance) {
+        if (!c->from_file) { c->is_vm = 1; c->network = 1; }
+        base_copy_z(c->vm_kind, sizeof c->vm_kind, "winmaint");
+    }
+    vm_cfg_defaults(c, NULL);
+    base_copy_z(c->name, sizeof c->name, name);
+}
+
 static void load_vm_apps(void)
 {
     int prev = nvm_apps;
@@ -176,14 +182,11 @@ static void load_vm_apps(void)
     while ((e = readdir(d)) != NULL && nvm_apps < MAX_VM_APPS) {
         size_t len = strlen(e->d_name);
         if (len <= 5 || len - 5 >= sizeof vm_apps[0].name || strcmp(e->d_name + len - 5, ".conf") != 0) continue;
-        struct vm_app_cfg c = { .vm_uefi = -1, .vm_tpm = -1, .network = -1 };
-        snprintf(c.name, sizeof c.name, "%.*s", (int)(len - 5), e->d_name);
-        char path[600], rpath[512];
-        snprintf(path, sizeof path, "%.320s/%s", VM_CONF_DIR, e->d_name);
-        c.from_file = conf_read(path, on_vm_conf_kv, &c) == 0;
-        if (!c.is_vm) continue;
-        if (strcmp(c.vm_kind, "winmaint") == 0) continue;
-        vm_cfg_defaults(&c, NULL);
+        struct vm_app_cfg c;
+        char name[sizeof c.name], rpath[512];
+        snprintf(name, sizeof name, "%.*s", (int)(len - 5), e->d_name);
+        vm_load_conf(&c, name, 0);
+        if (!c.is_vm || !strcmp(c.vm_kind, "winmaint")) continue;
         snprintf(rpath, sizeof rpath, "%.320s/%.63s.ready", VM_APPS_RUN_DIR, c.name);
         struct stat st;
         c.running = (stat(rpath, &st) == 0);
@@ -206,7 +209,7 @@ static void load_winiso_status(void)
     for (int i = 0; i < 2; i++) {
         char out[512] = "";
         char *const argv[] = { LOCACHY_WINISO, "path", (char *)probes[i].kind, NULL };
-        command_output(argv, out, sizeof out);
+        (void)settings_run(argv, NULL, out, sizeof out, NULL, 0, 1500, RUN_STDOUT);
         out[strcspn(out, "\r\n")] = '\0';
         if (out[0] != '/') continue;
         base_copy_z(probes[i].path, probes[i].psize, out);
@@ -298,7 +301,7 @@ static int vm_iso_action(int id, int key, int mods, int dir, void *arg)
             (c->is_winmaint ? _("Custom Windows ISO path (empty = auto): ") : _("Install ISO path (empty = auto/none): ")) :
             (c->is_winmaint ? _("Custom virtio-win ISO path (empty = auto): ") : _("virtio-win ISO path (empty = auto/none): "));
         base_copy_z(path, sizeof path, dst);
-        chosen = prompt(label, path, sizeof c->cfg.vm_iso);
+        chosen = ui_prompt_ask(&settings_prompt, label, path, sizeof c->cfg.vm_iso, 0) == 1;
     } else if (key == '\n' || key == ' ' || key == K_POINTER) {
         const char *label = id == VF_ISO ? _("Install ISO: Enter on an .iso file.") : _("virtio-win ISO: Enter on an .iso file.");
         chosen = pick_user_file(dst, "Downloads", "/var/lib/locachy/isos", "", label, path, sizeof path);
@@ -373,7 +376,7 @@ static int vm_form_submit(void *arg)
             else {
                 snprintf(sz, sizeof sz, "%dG", c->blank_gib);
                 char *const argv[] = { "/usr/bin/qemu-img", "create", "-f", "qcow2", new_disk, sz, NULL };
-                if (compute_exec(argv, run_out, sizeof run_out) != 0)
+                if (settings_run(argv, NULL, run_out, sizeof run_out, NULL, 0, 30000, RUN_ERROR_FALLBACK) != 0)
                     base_copy_z(why, sizeof why, run_out[0] ? run_out : _("qemu-img create failed"));
                 else if (geteuid() == 0) { if (chown(new_disk, 1000, 1000) != 0) {} chmod(new_disk, 0644); }
             }
@@ -566,24 +569,11 @@ static int settings_app_action(const char *action, const char *name, char *why, 
         }
         char out[256] = "";
         char *const argv[] = { LOCACHY_SEAT, (char *)flag, (char *)name, NULL };
-        if (compute_exec(argv, out, sizeof out) == 0) return 0;
+        if (settings_run(argv, NULL, out, sizeof out, NULL, 0, 30000, RUN_ERROR_FALLBACK) == 0) return 0;
         if (why && size > 0) base_copy_z(why, size, out[0] ? out : "locachy-seat failed");
         return -1;
     }
     return base_app_action(action, name, why, size);
-}
-
-static void vm_app_action_row(int idx, int stop)
-{
-    if (idx < 0 || idx >= nvm_apps) return;
-    char name[64], why[160] = "";
-    base_copy_z(name, sizeof name, vm_apps[idx].name);
-    ui_repeat_clear(&settings_repeat);
-    if (settings_app_action(stop ? "stop" : "open", name, why, sizeof why) == 0)
-        noticef(stop ? _("Requested graceful shutdown for VM '%.40s'.") : _("Opening VM app '%.40s' on desktop."), name);
-    else noticef(stop ? _("Cannot stop VM '%.40s': %.100s") : _("Cannot open VM app '%.40s': %.100s"),
-                 name, why[0] ? why : _("desktop session unavailable"));
-    load_vm_apps();
 }
 
 static void vm_app_remove_row(int idx)
@@ -595,74 +585,58 @@ static void vm_app_remove_row(int idx)
     snprintf(ask, sizeof ask, _("Press Delete again to remove VM app '%.40s' (user base/disk files are kept)."), name);
     if (!repeat_confirm(REP_VM_REMOVE, name, NULL, ask)) return;
     const char *args[] = { name, NULL };
-    if (submit_job("app-remove", args, &vm_remove_job, _("Could not remove VM app '%.40s': %.100s"), name) < 0) return;
+    if (submit_job("app-remove", args, &vm_remove_job, _("Could not remove VM app '%.40s': %.100s"), name, NULL) < 0) return;
     base_copy_z(vm_remove_name, sizeof vm_remove_name, name);
     noticef(_("Removing VM app '%.40s'..."), name);
 }
 
-static void vm_new_app_row(void) { ui_repeat_clear(&settings_repeat); vm_app_form(NULL); entries_dirty = full_redraw = 1; }
+enum vm_form_kind { VM_FORM_NEW, VM_FORM_MAINTENANCE };
 
-static void vm_load_winmaint_conf(struct vm_app_cfg *wcfg)
+static void vm_open_form(int kind)
 {
-    char path[512];
-    snprintf(path, sizeof path, "%.320s/%s.conf", VM_CONF_DIR, WINMAINT_APP);
-    *wcfg = (struct vm_app_cfg){ .vm_uefi = -1, .vm_tpm = -1, .network = -1 };
-    wcfg->from_file = conf_read(path, on_vm_conf_kv, wcfg) == 0;
-    if (!wcfg->from_file) { wcfg->is_vm = 1; wcfg->network = 1; }
-    base_copy_z(wcfg->vm_kind, sizeof wcfg->vm_kind, "winmaint");
-    vm_cfg_defaults(wcfg, NULL);
-    base_copy_z(wcfg->name, sizeof wcfg->name, WINMAINT_APP);
-}
-
-static void winmaint_vm_row(void)
-{
-    char why[160] = "";
-    ui_repeat_clear(&settings_repeat);
-    if (job_waiting(&winmaint_job)) return;
-    if (access(LOCACHY_WINMAINT, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winmaint"); return; }
-    winmaint_load_targets();
-    load_winiso_status();
-    if (!winmaint_created) { set_notice(_("Maintenance Windows is not created yet.")); return; }
-    if (!winmaint_tools_ready) { set_notice(_("Install Maintenance Windows packages above first.")); return; }
-    if (winmaint_win_installed == 0 && !winiso_st.win_path[0]) {
-        struct vm_app_cfg cfg;
-        vm_load_winmaint_conf(&cfg);
-        if (!cfg.from_file || !cfg.vm_iso[0]) {
-            set_notice(_("Download the Windows 11 ISO below or choose an ISO in Maintenance VM settings first."));
-            return;
-        }
-    }
-    if (settings_app_action("open", WINMAINT_APP, why, sizeof why) == 0)
-        set_notice(_("Opening Maintenance Windows on the desktop (also available from Home)."));
-    else noticef(_("Cannot open Maintenance Windows on the desktop: %.100s"), why[0] ? why : _("desktop session unavailable"));
-}
-
-static void winmaint_conf_row(void)
-{
-    winmaint_load_targets();
-    if (!winmaint_created) { set_notice(_("Create the Maintenance Windows partition first.")); return; }
-    struct vm_app_cfg wcfg;
-    vm_load_winmaint_conf(&wcfg);
-    vm_app_form(&wcfg);
+    struct vm_app_cfg cfg;
+    if (kind == VM_FORM_MAINTENANCE) {
+        winmaint_load_targets();
+        if (!winmaint_created) { set_notice(_("Create the Maintenance Windows partition first.")); return; }
+        vm_load_conf(&cfg, WINMAINT_APP, 1);
+    } else ui_repeat_clear(&settings_repeat);
+    vm_app_form(kind == VM_FORM_MAINTENANCE ? &cfg : NULL);
     entries_dirty = full_redraw = 1;
 }
 
-static void winmaint_stop_vm_row(void)
+/* -1 names the Maintenance Windows VM, not a catalog slot. */
+static void vm_app_action_row(int idx, int stop)
 {
-    char why[160] = "";
-    if (settings_app_action("stop", WINMAINT_APP, why, sizeof why) == 0)
-        set_notice(_("Requested graceful QMP shutdown for Maintenance Windows VM."));
-    else noticef(_("Cannot stop Maintenance Windows VM: %.100s"), why[0] ? why : _("desktop session unavailable"));
-    winmaint_load_targets();
-    load_vm_apps();
-}
-
-static void winiso_fetch_row(void)
-{
-    if (access(LOCACHY_WINISO, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winiso"); return; }
-    if (winiso_job) { noticef(_("Windows 11 ISO download is already running (job #%d)."), winiso_job); return; }
-    const char *args[] = { "--lang", winiso_lang_sel, NULL };
-    if (submit_job("winiso-fetch", args, &winiso_job, _("Could not start Windows ISO download: %.120s"), NULL) < 0) return;
-    base_copy_z(winiso_job_lang, sizeof winiso_job_lang, winiso_lang_sel);
-    noticef(_("Started Windows 11 ISO download (%s, job #%d). Closing Settings keeps it running."), winiso_lang_sel, winiso_job);
+    if (idx < -1 || idx >= nvm_apps) return;
+    int maintenance = idx == -1;
+    if (!maintenance || !stop) ui_repeat_clear(&settings_repeat);
+    if (maintenance && !stop) {
+        if (job_waiting(&winmaint_job)) return;
+        if (access(LOCACHY_WINMAINT, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winmaint"); return; }
+        winmaint_load_targets();
+        load_winiso_status();
+        if (!winmaint_created) { set_notice(_("Maintenance Windows is not created yet.")); return; }
+        if (!winmaint_tools_ready) { set_notice(_("Install Maintenance Windows packages above first.")); return; }
+        if (winmaint_win_installed == 0 && !winiso_st.win_path[0]) {
+            struct vm_app_cfg cfg;
+            vm_load_conf(&cfg, WINMAINT_APP, 1);
+            if (!cfg.from_file || !cfg.vm_iso[0]) {
+                set_notice(_("Download the Windows 11 ISO below or choose an ISO in Maintenance VM settings first."));
+                return;
+            }
+        }
+    }
+    char name[64], why[160] = "";
+    base_copy_z(name, sizeof name, maintenance ? WINMAINT_APP : vm_apps[idx].name);
+    if (settings_app_action(stop ? "stop" : "open", name, why, sizeof why) == 0) {
+        if (maintenance) set_notice(stop ? _("Requested graceful QMP shutdown for Maintenance Windows VM.") :
+            _("Opening Maintenance Windows on the desktop (also available from Home)."));
+        else noticef(stop ? _("Requested graceful shutdown for VM '%.40s'.") : _("Opening VM app '%.40s' on desktop."), name);
+    } else {
+        const char *error = why[0] ? why : _("desktop session unavailable");
+        if (maintenance) noticef(stop ? _("Cannot stop Maintenance Windows VM: %.100s") : _("Cannot open Maintenance Windows on the desktop: %.100s"), error);
+        else noticef(stop ? _("Cannot stop VM '%.40s': %.100s") : _("Cannot open VM app '%.40s': %.100s"), name, error);
+    }
+    if (maintenance && stop) winmaint_load_targets();
+    if (!maintenance || stop) load_vm_apps();
 }

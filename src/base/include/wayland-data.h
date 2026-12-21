@@ -36,15 +36,14 @@ WL_DATA_WEAK int wl_data_clipboard_clear(int primary);
  * while a drag is in progress), from the window backend; 0 if none. */
 WL_DATA_WEAK uint32_t wl_data_press_serial(void);
 /* A text/uri-list drag, copy only. A URI is not a document-portal grant: the
- * caller offers only paths the recipient can already read. 0: requested. */
-WL_DATA_WEAK int wl_data_drag_start(const char *uris, size_t size, uint32_t press_serial);
-/* The same with a document-portal file transfer key (a string), offered as
+ * caller offers only paths the recipient can already read. 0: requested.
+ * A non-NULL document-portal file transfer key must be nonempty and is offered as
  * application/vnd.portal.filetransfer and application/vnd.portal.files
  * (tools/DOCUMENTS.md). ended(finished, data) is called once, from the
  * event dispatch, when the drag ends: 1 when a target read the drop, 0 when
  * it was cancelled or the data device went. Not without data device
  * version 3, which tells the end. 0: requested (ended will be called). */
-WL_DATA_WEAK int wl_data_drag_start_key(const char *uris, size_t size, const char *key, uint32_t press_serial,
-                                        void (*ended)(int finished, void *data), void *data);
+WL_DATA_WEAK int wl_data_drag_start(const char *uris, size_t size, const char *key, uint32_t press_serial,
+                                    void (*ended)(int finished, void *data), void *data);
 WL_DATA_WEAK int wl_data_drag_active(void);
 #endif

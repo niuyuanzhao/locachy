@@ -157,10 +157,9 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
     if (row < 0 || row >= ROWS) {
         return;
     }
-    for (const char *p = s; *p && col < COLS; col++) {
-        size_t k;
-        uint32_t cp = text_decode(p, strlen(p), &k);
-        p += k;
+    const unsigned char *p = (const unsigned char *)s, *end = p + strlen(s);
+    for (; p < end && col < COLS; col++) {
+        uint32_t cp = base_utf8_decode(&p, end);
         if (col < 0) {
             continue;
         }
@@ -653,13 +652,12 @@ static void reset(void)
     sidebar_width = SIDE_DEFAULT;
     spaces[0] = (struct space){ .cur = -1 };
     bar_kind = BAR_NONE;
-    bar.focus = FOCUS_VIEW;
+    editor_focus_set(FOCUS_VIEW);
     ui_edit_reset(&bar.find, "");
-    sidebar = tree_focus = 0; /* the layout these suites check: no tool view shown */
+    sidebar = 0; /* the layout these suites check: no tool view shown */
     side_view = SIDE_PROJECTS;
     docs_top = 0;
     preview_hide();
-    if (switcher_open()) switcher_close(0);
     capture = CAP_NONE;
     qhead = qtail = 0;
     pick_result[0] = '\0';
@@ -1201,7 +1199,7 @@ static void test_tree(void)
     }
     CHECK(open_file(at_dir("proj/src/b.c")));
     key('f', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT);
-    CHECK(sidebar && tree_focus && project && project->git && strcmp(project->root, at_dir("proj")) == 0);
+    CHECK(sidebar && editor_focus == FOCUS_TREE && project && project->git && strcmp(project->root, at_dir("proj")) == 0);
     int n = tree_rows(project, tree_nodes, tree_depth, 8192);
     const char *want[] = { "src", "b.c", ".gitignore", "a.c", "c.txt" };
     CHECK(n == 5);
@@ -1233,7 +1231,7 @@ static void test_tree(void)
     key(K_RIGHT, 0);
     CHECK(tree_rows(project, tree_nodes, tree_depth, 8192) == 3);
     key(27, 0);
-    CHECK(!tree_focus && sidebar);
+    CHECK(editor_focus != FOCUS_TREE && sidebar);
     key('f', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT);
     CHECK(!sidebar);
     puts("PASS Projects without version control: the file's folder, hidden files left out, folders read when "
@@ -1479,7 +1477,7 @@ static void test_correctness(const char *which)
         snprintf(pick_result, sizeof pick_result, "%s", at_dir("refresh"));
         for (const char *p = "saved.txt"; *p; p++) push(*p, 0, NULL);
         push('\n', 0, NULL);
-        tree_focus = 0;
+        editor_focus_set(FOCUS_VIEW);
         key('s', KEYS_CTRL | KEYS_SHIFT);
         draw();
         CHECK(on_screen("saved.txt") >= 0 && tree_sel >= 0 &&

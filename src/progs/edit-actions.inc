@@ -16,11 +16,40 @@ static const struct { const char *title; int alt; } editor_titles[] = {
     [MENU_TOOLS] = { N_("Tools"), 't' }, [MENU_SESSIONS] = { N_("Sessions"), 'i' },
 };
 
+/* A state query leaves the flag alone; availability only gates menu use. */
+static int editor_view_flag(int id, struct tab *t, unsigned *state)
+{
+    enum { NEEDS_SCROLLBAR = 1, REVEAL_CARET = 2, RESET_SCROLL = 4 };
+    static const struct { int id; size_t offset; unsigned effects; } flags[] = {
+        { EA_WRAP, offsetof(struct tab, wrap), REVEAL_CARET | RESET_SCROLL },
+        { EA_NUMBERS, offsetof(struct tab, numbers), REVEAL_CARET },
+        { EA_ICON_BORDER, offsetof(struct tab, icons), REVEAL_CARET },
+        { EA_SCROLLBAR_MARKS, offsetof(struct tab, marks), NEEDS_SCROLLBAR },
+        { EA_MINIMAP, offsetof(struct tab, minimap), NEEDS_SCROLLBAR | REVEAL_CARET },
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(flags); i++) if (flags[i].id == id) {
+        unsigned effects = flags[i].effects;
+        int *value = t ? (int *)((char *)t + flags[i].offset) : NULL;
+        if (state) {
+            int enabled = t && (!(effects & NEEDS_SCROLLBAR) || t->scrollbar);
+            *state = (enabled ? 0 : UI_CMD_DISABLED) | (value && *value ? UI_CMD_CHECKED : 0);
+        } else if (value) {
+            *value = !*value;
+            if (effects & RESET_SCROLL) t->sub = t->left = 0;
+            if (effects & REVEAL_CARET) show_cursor(active, t, 0);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* These constraints describe menu availability; key handlers retain their own focus rules. */
 static unsigned editor_command_state(int id, void *arg)
 {
     if (!arg) return 0;
     struct tab *t = cur_tab();
+    unsigned state;
+    if (editor_view_flag(id, t, &state)) return state;
     int enabled = t != NULL, checked = 0;
     switch (id) {
     case EA_SAVE_ALL: case EA_CLOSE_ALL: case EA_PREV_DOCUMENT: case EA_NEXT_DOCUMENT: enabled = ndocs > 0; break;
@@ -43,11 +72,6 @@ static unsigned editor_command_state(int id, void *arg)
     case EA_SIDEBARS: enabled = 1; checked = sidebar; break;
     case EA_DOCUMENTS: case EA_PROJECTS:
         enabled = 1; checked = sidebar && side_view == (id == EA_DOCUMENTS ? SIDE_DOCUMENTS : SIDE_PROJECTS); break;
-    case EA_WRAP: checked = t && t->wrap; break;
-    case EA_ICON_BORDER: checked = t && t->icons; break;
-    case EA_NUMBERS: checked = t && t->numbers; break;
-    case EA_SCROLLBAR_MARKS: case EA_MINIMAP:
-        enabled = t && t->scrollbar; checked = t && (id == EA_MINIMAP ? t->minimap : t->marks); break;
     case EA_NEW: case EA_OPEN: case EA_QUIT: case EA_FIND_FILES: case EA_FILE_RESULTS: case EA_QUICK_OPEN: case EA_SESSION_MANAGE:
         enabled = 1; break;
     }
@@ -223,8 +247,9 @@ static const struct ui_command_set *editor_menu_set(int menu)
         memcpy(rows, sub_bookmarks_rows, n * sizeof *rows);
         if (t) {
             struct anchors *a = &ui_of(t->doc)->bookmarks;
-            size_t start = line_start(t->doc, line_of(t->doc, t->cursor)), idx = anchors_find(a, start);
-            size_t next = idx + (idx < a->n && a->at[idx] == start);
+            size_t start = line_start(t->doc, line_of(t->doc, t->cursor)), idx;
+            int found = anchors_get(a, start, &idx) != 0;
+            size_t next = idx + found;
             const size_t neighbours[] = { idx ? a->at[idx - 1] : SIZE_MAX, next < a->n ? a->at[next] : SIZE_MAX };
             size_t count = 2 + (a->n < BOOKMARK_MENU_LIMIT ? a->n : BOOKMARK_MENU_LIMIT);
             for (size_t k = 0; k < count; k++) {
@@ -258,6 +283,7 @@ static const struct ui_command_set *editor_menu_set(int menu)
 static int editor_dispatch(enum editor_action action, int space, enum editor_origin origin)
 {
     struct tab *t = tab_of(space);
+    if (editor_view_flag(action, t, NULL)) return 1;
     switch (action) {
     case EA_NEW: new_document(); break;
     case EA_OPEN: {
@@ -266,7 +292,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
         /* TRANSLATORS: (Enter) is the key to choose a file in the file picker; keep it. */
         if (!files_pick(dir, NULL, "", _("Open File: choose a file (Enter)."), path, sizeof path)) break;
         struct stat st;
-        file_as_user(1);
+        if (file_as_user(1) < 0) { say("edit: cannot check %s: %s", path, strerror(errno)); break; }
         int big = stat(path, &st) == 0 && st.st_size > 10L * 1024 * 1024;
         file_as_user(0);
         if (big) {
@@ -307,7 +333,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_NEXT_VIEW: case EA_PREV_VIEW:
         if (nspaces > 1) {
             active = (space + (action == EA_NEXT_VIEW ? 1 : nspaces - 1)) % nspaces;
-            if (origin != EDITOR_MENU) { bar.focus = FOCUS_VIEW; tree_focus = 0; }
+            if (origin != EDITOR_MENU) editor_focus_set(FOCUS_VIEW);
             follow_project();
         }
         break;
@@ -318,11 +344,6 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
         else { side_view = view; sidebar = 0; toggle_sidebar(); }
         break;
     }
-    case EA_WRAP: if (t) { t->wrap = !t->wrap; t->sub = t->left = 0; show_cursor(active, t, 0); } break;
-    case EA_NUMBERS: if (t) { t->numbers = !t->numbers; show_cursor(active, t, 0); } break;
-    case EA_ICON_BORDER: if (t) { t->icons = !t->icons; show_cursor(active, t, 0); } break;
-    case EA_SCROLLBAR_MARKS: if (t) t->marks = !t->marks; break;
-    case EA_MINIMAP: if (t) { t->minimap = !t->minimap; show_cursor(active, t, 0); } break;
     case EA_FIND: case EA_REPLACE: if (t) open_search(action == EA_REPLACE); break;
     case EA_NEXT_MATCH: case EA_PREV_MATCH:
         if (t) { if (!bar.find.text[0]) open_search(0); else find_or_replace(active, action == EA_PREV_MATCH, NULL); }
@@ -394,8 +415,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
                 size_t a = MIN(original[i].cursor, original[i].anchor), b = MAX(original[i].cursor, original[i].anchor);
                 for (size_t line = line_of(t->doc, a), last = line_of(t->doc, b); line <= last; line++) {
                     size_t at = line_end(t->doc, line);
-                    if (!mc_reserve(m, m->n + 1)) break;
-                    m->carets[m->n++] = (struct mc_caret){ at, at, -1, -1, -1 };
+                    if (mc_append_caret(m, (struct mc_caret){ at, at, -1, -1, -1 }, 0) == SIZE_MAX) break;
                 }
             }
             free(original);
@@ -433,9 +453,9 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_FILE_RESULTS: filesearch_results_ui(); break;
     case EA_QUICK_OPEN: quick_open(); break;
     case EA_LAST_USED: case EA_LAST_USED_REVERSE:
-        if (!switcher_open()) {
+        if (editor_focus != FOCUS_SWITCHER) {
             switcher_walk(action == EA_LAST_USED_REVERSE);
-            doc_switcher.held = origin == EDITOR_HELD_CTRL;
+            if (editor_focus == FOCUS_SWITCHER) doc_switcher.held = origin == EDITOR_HELD_CTRL;
         }
         break;
     case EA_PREV_DOCUMENT: case EA_NEXT_DOCUMENT: {
@@ -475,11 +495,12 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
             struct docui *u = ui_of(d);
             int bookmark = action == EA_PREV_BOOKMARK || action == EA_NEXT_BOOKMARK;
             int dir = action == EA_PREV_BOOKMARK || action == EA_PREV_MODIFIED ? -1 : 1;
-            if (!bookmark) lines_sync(d);
+            if (!bookmark) lines_sync(d, 0);
             struct anchors *a = bookmark ? &u->bookmarks : &u->lines;
             unsigned char flags = bookmark ? 1 : LINE_MODIFIED | LINE_SAVED;
-            size_t cur = line_start(d, line_of(d, t->cursor)), i = anchors_find(a, cur);
-            if (dir > 0) i += i < a->n && a->at[i] == cur;
+            size_t cur = line_start(d, line_of(d, t->cursor)), i;
+            int found = anchors_get(a, cur, &i) != 0;
+            if (dir > 0) i += found;
             for (size_t tried = 0; tried < a->n; tried++) {
                 if (dir < 0) { if (!i && !bookmark) break; i = i ? i - 1 : a->n - 1; }
                 else if (i == a->n) { if (!bookmark) break; i = 0; }

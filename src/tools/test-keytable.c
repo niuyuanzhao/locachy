@@ -251,7 +251,7 @@ int main(int argc, char **argv)
      * nothing; with names on, it is named for settings to record. */
     struct keys_spec spec;
     assert(keys_parse("XF86VendorLogo", &spec) == 0 && spec.sym == 0x10081168);
-    assert(tap(KEY_VENDOR) == 0 && keys_alone_action(KEY_VENDOR) == 0);
+    assert(tap(KEY_VENDOR) == 0 && keys_action_for(-1, KEY_VENDOR, 0) == 0);
     keys_name_any(1);
     assert(tap(KEY_VENDOR) == K_NAMED && keys_last_name(name, sizeof name) == 0 && !strcmp(name, "XF86VendorLogo"));
     keys_name_any(0);
@@ -259,7 +259,7 @@ int main(int argc, char **argv)
     keys_reload();
     assert(make("us") == 0);
     assert(key(KEY_VENDOR, 1) == K_ACT_HOME && key(KEY_VENDOR, 2) == 0 && key(KEY_VENDOR, 0) == 0);
-    assert(keys_alone_action(KEY_VENDOR) == K_ACT_HOME && keys_alone_action(KEY_PROG1) == 0);
+    assert(keys_action_for(-1, KEY_VENDOR, 0) == K_ACT_HOME && keys_action_for(-1, KEY_PROG1, 0) == 0);
     rc_home = NULL;
     keys_reload();
     assert(make("us") == 0);
@@ -446,8 +446,8 @@ int main(int argc, char **argv)
     assert(on_tap(1, KEY_CAPSLOCK) == 0 && on_tap(0, KEY_A) == 'a');
     assert(on_tap(0, KEY_HENKAN) == K_ACT_IME_CN && on_tap(1, KEY_GRAVE) == '`'); /* jp's width key is jp's */
     assert(keys_device_char(fake_fd[1], KEY_APOSTROPHE, 0) == '\'' && keys_device_char(fake_fd[0], KEY_APOSTROPHE, 0) == ':');
-    assert(keys_device_action(fake_fd[0], KEY_GRAVE, 0, 0, 0, 0) == K_ACT_IME_WIDTH &&
-           keys_device_action(fake_fd[1], KEY_GRAVE, 0, 0, 0, 0) == 0);
+    assert(keys_action_for(fake_fd[0], KEY_GRAVE, 0) == K_ACT_IME_WIDTH &&
+           keys_action_for(fake_fd[1], KEY_GRAVE, 0) == 0);
     struct keys_keyboard kb[4];
     assert(keys_keyboards(kb, 4) == 2);
     assert(!strcmp(kb[0].keymap, "jp106") && !kb[0].own && !strcmp(kb[0].name, "AT Translated Set 2 keyboard"));
@@ -487,8 +487,8 @@ int main(int argc, char **argv)
     assert(!strcmp(keys_device_layout(fake_fd[0], "layout"), "jp") && !strcmp(keys_device_layout(fake_fd[1], "layout"), "us"));
     assert(keys_device_char(fake_fd[0], KEY_APOSTROPHE, 0) == ':' && keys_device_char(fake_fd[1], KEY_APOSTROPHE, 0) == '\'');
     assert(keys_device_char(fake_fd[0], KEY_2, 1) == '"' && keys_device_char(fake_fd[1], KEY_2, 1) == '@');
-    assert(keys_device_action(fake_fd[0], KEY_GRAVE, 0, 0, 0, 0) == K_ACT_IME_WIDTH &&
-           keys_device_action(fake_fd[1], KEY_GRAVE, 0, 0, 0, 0) == 0);
+    assert(keys_action_for(fake_fd[0], KEY_GRAVE, 0) == K_ACT_IME_WIDTH &&
+           keys_action_for(fake_fd[1], KEY_GRAVE, 0) == 0);
     assert(keys_set_keyboard("1:1:AT_Translated_Set_2_keyboard", NULL) == 0);
     keys_reload(); /* as settings, then SIGHUP to the bar */
     assert(!strcmp(keys_device_layout(fake_fd[0], "layout"), "us") && keys_device_char(fake_fd[0], KEY_APOSTROPHE, 0) == '\'');

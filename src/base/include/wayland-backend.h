@@ -93,10 +93,8 @@ int screen_window_shown(void);
 void pointer_window_motion(int x, int y);
 void pointer_window_scroll(int source, double v, double h, int axes);
 void pointer_window_leave(void);
-void pointer_window_touch_down(int slot, int x, int y);
-void pointer_window_touch_motion(int slot, int x, int y);
-void pointer_window_touch_up(int slot);
-void pointer_window_touch_cancel(void);
+enum pointer_touch_ev { POINTER_TOUCH_DOWN, POINTER_TOUCH_MOVE, POINTER_TOUCH_UP, POINTER_TOUCH_CANCEL };
+void pointer_window_touch(enum pointer_touch_ev ev, int slot, int x, int y);
 int pointer_window_touch_fd(void);
 #else
 static inline int wl_backend_active(void) { return 0; }

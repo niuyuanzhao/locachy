@@ -147,7 +147,7 @@ static struct window *latest_container_window(const char *name)
     struct window *best = NULL;
     for (struct window *w = FIRST_WIN; w; w = (struct window *)w->tl.next)
         if ((!best || w->focused_at > best->focused_at) &&
-            !strcmp(wl_toplevel_container(&w->tl, win_list.first, wl_toplevel_next), name)) best = w;
+            !strcmp(wl_toplevel_container(&w->tl, win_list.first), name)) best = w;
     return best;
 }
 
@@ -709,7 +709,7 @@ static void taskbar_collect(const struct bar *b, struct taskbar_frame *list)
         if (!on) continue;
         struct entry *x = &list->entries[list->count++];
         *x = (struct entry){ .win = w, .top = w->tl.title[0] ? w->tl.title : _("(untitled)") };
-        const char *container = wl_toplevel_container(&w->tl, win_list.first, wl_toplevel_next), *owner = container[0] ? container : w->tl.app_id;
+        const char *container = wl_toplevel_container(&w->tl, win_list.first), *owner = container[0] ? container : w->tl.app_id;
         /* TRANSLATORS: %s is the container name or app id; keep short: bar button. */
         snprintf(x->second, sizeof x->second, w->tl.minimized ? _("%s, minimized") : "%s", owner);
         x->bottom = x->second;
@@ -829,16 +829,11 @@ static void draw_windows(struct bar *b, const struct taskbar_frame *list, uint32
 static int bar_frame_begin(struct wl_shm_frame *frame, const struct wl_layer_output *l,
                            struct wl_shm_buf *pool, int w, int h)
 {
-    struct wl_shm_frame_spec spec = { .shm = layer_globals.shm, .surface = l->surf, .viewport = l->viewport,
+    const struct wl_shm_frame_spec spec = { .shm = layer_globals.shm, .surface = l->surf, .viewport = l->viewport,
         .pool = pool, .pool_count = pool ? 2 : 0, .logical_w = (int)l->w, .logical_h = (int)l->h,
-        .w = w, .h = h, .format = WL_SHM_FORMAT_ARGB8888, .label = "locachy-bar-shm" };
+        .w = w, .h = h, .format = WL_SHM_FORMAT_ARGB8888, .label = "locachy-bar-shm",
+        .flags = WL_SHM_FRAME_FALLBACK_ONESHOT };
     int r = wl_shm_frame_begin(frame, &spec, NULL);
-    if (r && pool) {
-        /* Input-driven redraws cannot wait for the next status tick. */
-        spec.pool = NULL;
-        spec.pool_count = 0;
-        r = wl_shm_frame_begin(frame, &spec, NULL);
-    }
     if (r < 0) say("locachy-bar: cannot draw %dx%d layer: %s", w, h, strerror(errno));
     return r == 0;
 }
@@ -855,7 +850,7 @@ static void render_bars(void)
     for (struct window *w = FIRST_WIN; w; w = (struct window *)w->tl.next) {
         if (w->tl.activated && !w->tl.minimized) {
             focused = w;
-            const char *owner = wl_toplevel_container(&w->tl, win_list.first, wl_toplevel_next);
+            const char *owner = wl_toplevel_container(&w->tl, win_list.first);
             if (owner[0]) focus = owner;
         }
     }
@@ -971,8 +966,7 @@ static void render_bars(void)
 }
 
 /* The launcher (LOCachy's block) and quick controls. */
-enum cc_phase { CC_HOVER, CC_PRESS, CC_DRAG, CC_RELEASE };
-static void quick_input(enum cc_phase phase, double lx, double ly);
+static void quick_input(enum cc_pointer_ev phase, double lx, double ly);
 static struct osk osk;
 static void osk_ensure_init(void);
 static unsigned popup_focus_mark;
@@ -1336,7 +1330,7 @@ static void touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t 
     if (id != touch_tap.id) return;
     touch_tap.x = lx;
     touch_tap.y = ly;
-    if (overlay_by_surface(touch_tap.surface) == &quick_ovl) quick_input(CC_DRAG, lx, ly);
+    if (overlay_by_surface(touch_tap.surface) == &quick_ovl) quick_input(CC_POINTER_DRAG, lx, ly);
 }
 
 static void touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id)
@@ -1365,7 +1359,7 @@ static void touch_device_lost(void) { touch_cancel(NULL, NULL); }
 
 static const struct wl_touch_listener touch_listener = {
     .down = touch_down, .up = touch_up, .motion = touch_motion,
-    .frame = wl_noop_touch_frame, .cancel = touch_cancel,
+    .cancel = touch_cancel,
 };
 
 /* Every output has its own top-left approach and cooldown. The thresholds
@@ -1695,7 +1689,7 @@ static int overlay_list_key(struct ui_list *list, int code, int page, int *dirty
     int old = list->selected, top = list->top, rows = list->area.rows;
     list->selected = nav.selected;
     if (rows && (old != nav.selected || old < top || old >= top + rows))
-        ui_scroll_to_entry_arg(nav.selected, list->count, rows, &list->top, list->heading_of, list->arg);
+        ui_scroll_to_entry(nav.selected, list->count, rows, &list->top, list->heading_of, list->arg);
     *dirty |= old != nav.selected || top != list->top;
     return 1;
 }
@@ -3742,7 +3736,7 @@ static void render_launcher(struct overlay *o)
     int vis = base_clamp(max_rows, l->count > 0, l->count);
     if (l->area.rows != vis) {
         l->area.rows = vis;
-        ui_scroll_to_entry_arg(l->selected, l->count, vis, &l->top, l->heading_of, l->arg);
+        ui_scroll_to_entry(l->selected, l->count, vis, &l->top, l->heading_of, l->arg);
     }
     if (!overlay_begin(o, launcher.cols, vis + 2, OVL_BG)) return;
     int first, end;
@@ -3864,7 +3858,7 @@ static void modal_step(enum modal_event event, struct modal_payload p)
         if (shown == MODAL_WARNING) current->overlay->render(current->overlay);
         return;
     }
-    if (event == MODAL_CANCEL_DRAG) { if (bar_cc_inited && cc_cancel(&bar_cc) && shown == MODAL_QUICK) quick_dirty = 1; return; }
+    if (event == MODAL_CANCEL_DRAG) { if (bar_cc_inited && cc_pointer(&bar_cc, CC_POINTER_CANCEL, 0, 0) && shown == MODAL_QUICK) quick_dirty = 1; return; }
     if (event == MODAL_CLOSE_POPUPS) { if (!current->popup) return; event = MODAL_CLOSE; p.kind = shown; }
     if (p.kind == MODAL_NONE) return;
     if (event == MODAL_TOGGLE) event = shown == p.kind ? MODAL_CLOSE : MODAL_SHOW;
@@ -3928,7 +3922,7 @@ static void modal_step(enum modal_event event, struct modal_payload p)
             if (!bar_cc_inited) { cc_init(&bar_cc); bar_cc_inited = 1; }
             struct cc_host host = bar_cc_host();
             cc_refresh(&bar_cc, &host);
-            cc_cancel(&bar_cc);
+            cc_pointer(&bar_cc, CC_POINTER_CANCEL, 0, 0);
             bars_dirty = 1;
             break;
         }
@@ -3947,7 +3941,7 @@ static void modal_step(enum modal_event event, struct modal_payload p)
         if (shown == p.kind) { visible_modal = MODAL_NONE; *spec->dirty = 0; }
         int client = -1;
         switch (p.kind) {
-        case MODAL_QUICK: bars_dirty = 1; if (bar_cc_inited) { bar_cc.sink_open = 0; cc_cancel(&bar_cc); } break;
+        case MODAL_QUICK: bars_dirty = 1; if (bar_cc_inited) { bar_cc.sink_open = 0; cc_pointer(&bar_cc, CC_POINTER_CANCEL, 0, 0); } break;
         case MODAL_NOTES: center_hits.hover = -1; bars_dirty = 1; render_notes(&notes_ovl); break;
         case MODAL_CHOOSER: client = choose.client; choose.client = -1; break;
         case MODAL_WARNING:
@@ -4110,7 +4104,7 @@ static void osk_config_reload(void)
     if (height_changed) osk_set_row_height(&osk, osk_height_pref);
     if (osk_policy == OSK_POLICY_OFF && osk.vis != OSK_HIDDEN) {
         osk_hide_due = -1;
-        osk_hide(&osk);
+        osk_set_visibility(&osk, OSK_VIS_HIDE);
         osk_sync_surface();
     } else if ((dock_changed || height_changed) && osk.vis != OSK_HIDDEN) {
         osk_sync_surface();
@@ -4238,7 +4232,7 @@ static void osk_toggle_focus(int nav)
     if (osk_policy == OSK_POLICY_OFF) return;
     osk_ensure_init();
     osk_hide_due = -1;
-    if (osk_toggle(&osk)) {
+    if (osk_set_visibility(&osk, OSK_VIS_TOGGLE)) {
         if (nav && osk.vis == OSK_FULL) osk_nav(&osk, K_DOWN, osk_emit_cb, NULL);
         osk_sync_surface();
     }
@@ -4261,7 +4255,7 @@ static int osk_input_step(enum osk_input event, int touch, int32_t id, double x,
         osk_pointer_down = 0;
     }
     if (event >= OSK_CANCEL) {
-        if (event == OSK_CANCEL && had && osk.vis != OSK_HIDDEN && osk_touch_cancel(&osk)) render_osk(&osk_ovl);
+        if (event == OSK_CANCEL && had && osk.vis != OSK_HIDDEN && osk_touch(&osk, OSK_TOUCH_CANCEL, 0, 0, 0, 0, NULL, NULL)) render_osk(&osk_ovl);
         return had;
     }
     if ((event == OSK_DOWN || !touch) && osk.vis == OSK_HIDDEN) return 0;
@@ -4274,12 +4268,10 @@ static int osk_input_step(enum osk_input event, int touch, int32_t id, double x,
         osk_pointer_down = event != OSK_UP;
         id = OSK_POINTER_SLOT;
     }
-    int px, py, changed;
+    int px, py;
     overlay_surface_coords(&osk_ovl, x, y, &px, &py);
-    int64_t now = base_monotonic_ms();
-    if (event == OSK_DOWN) changed = osk_touch_down(&osk, id, px, py, now, osk_emit_cb, NULL);
-    else if (event == OSK_MOVE) changed = osk_touch_move(&osk, id, px, py, now, osk_emit_cb, NULL);
-    else changed = osk_touch_up(&osk, id, now, osk_emit_cb, NULL);
+    enum osk_touch_ev phase = event == OSK_DOWN ? OSK_TOUCH_DOWN : event == OSK_MOVE ? OSK_TOUCH_MOVE : OSK_TOUCH_UP;
+    int changed = osk_touch(&osk, phase, id, px, py, base_monotonic_ms(), osk_emit_cb, NULL);
     if (changed || osk.dirty) render_osk(&osk_ovl);
     return 1;
 }
@@ -4414,17 +4406,13 @@ static void render_quick(struct overlay *o)
     overlay_end(o);
 }
 
-static void quick_input(enum cc_phase phase, double lx, double ly)
+static void quick_input(enum cc_pointer_ev phase, double lx, double ly)
 {
     if (visible_modal != MODAL_QUICK || !bar_cc_inited) return;
-    int x, y, changed;
+    int x, y;
     overlay_surface_coords(&quick_ovl, lx, ly, &x, &y);
-    if (phase == CC_HOVER) changed = cc_hover(&bar_cc, x, y);
-    else if (phase == CC_PRESS) changed = cc_press(&bar_cc, x, y);
-    else {
-        changed = cc_drag(&bar_cc, x, y);
-        if (phase == CC_RELEASE) changed |= cc_release(&bar_cc);
-    }
+    int changed = cc_pointer(&bar_cc, phase == CC_POINTER_RELEASE ? CC_POINTER_DRAG : phase, x, y);
+    if (phase == CC_POINTER_RELEASE) changed |= cc_pointer(&bar_cc, phase, 0, 0);
     if (changed && visible_modal == MODAL_QUICK) quick_dirty = 1;
 }
 
@@ -4503,9 +4491,9 @@ static void overlay_input_step(struct overlay *o, enum overlay_input event, doub
         break;
     }
     case ROUTE_QUICK:
-        if (event == OVERLAY_MOTION) quick_input(CC_HOVER, x, y);
+        if (event == OVERLAY_MOTION) quick_input(CC_POINTER_HOVER, x, y);
         else if (button == BTN_LEFT && event != OVERLAY_WHEEL)
-            quick_input(event == OVERLAY_TAP ? CC_PRESS : CC_RELEASE, x, y);
+            quick_input(event == OVERLAY_TAP ? CC_POINTER_PRESS : CC_POINTER_RELEASE, x, y);
         else if (button == BTN_RIGHT && event == OVERLAY_TAP)
             modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_QUICK });
         break;
@@ -4735,7 +4723,7 @@ static int modal_key(int code, xkb_keysym_t sym, int value, int modifier, int he
     }
     if (route == ROUTE_QUICK) {
         if (best >= 0 && hits[best].x >= 0 &&
-            (enter ? cc_press(&bar_cc, hits[best].x, hits[best].y) : cc_hover(&bar_cc, hits[best].x, hits[best].y)) &&
+            cc_pointer(&bar_cc, enter ? CC_POINTER_PRESS : CC_POINTER_HOVER, hits[best].x, hits[best].y) &&
             visible_modal == MODAL_QUICK)
             quick_dirty = 1;
     } else if (best >= 0) {
@@ -4858,7 +4846,9 @@ static void handle_kbd_event(int fd)
             if (keys_down == 0 && grabbed != want_grab) set_grab(want_grab);
             continue;
         }
-        int act = keys_device_action(fd, ev.code, ctrl, alt, shift, meta);
+        int mods = (ctrl ? KEYS_CTRL : 0) | (alt ? KEYS_ALT : 0) | (shift ? KEYS_SHIFT : 0) |
+                   (meta ? KEYS_META : 0) | (altgr ? KEYS_ALTGR : 0);
+        int act = keys_action_for(fd, ev.code, mods);
         if (act == K_ACT_HOME || act == K_ACT_LOCK) {
             if (ev.value == 1 && grabbed) { set_grab(0); kill(getppid(), act == K_ACT_HOME ? SIGUSR1 : SIGUSR2); }
             continue;
@@ -4873,8 +4863,6 @@ static void handle_kbd_event(int fd)
             continue;
         }
         if (!act && modal_key(ev.code, sym_before, ev.value, is_mod, was_down, 0)) continue;
-        int mods = (ctrl ? KEYS_CTRL : 0) | (alt ? KEYS_ALT : 0) | (shift ? KEYS_SHIFT : 0) |
-                   (meta ? KEYS_META : 0) | (altgr ? KEYS_ALTGR : 0);
         if (!act && desktop_wait_generation && ctrl &&
             key_action(keys_sym_to_key((uint32_t)keys_device_char(fd, ev.code, shift), ev.code, mods), mods) == ACT_QUIT &&
             desktop_wait_input(ev.value == 1 && !was_down)) {

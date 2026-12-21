@@ -347,7 +347,7 @@ static int command(char *line)
         int before = presses_seen;
         button(1);
         int pressed = wait_until(&presses_seen, before + 1, 1000);
-        int started = wl_data_drag_start(uris, strlen(uris), wl_data_press_serial());
+        int started = wl_data_drag_start(uris, strlen(uris), NULL, wl_data_press_serial(), NULL, NULL);
         settle(100);
         for (int i = 1; i <= 10; i++) pointer_to(x + (x2 - x) * i / 10, y + (y2 - y) * i / 10);
         settle(200);

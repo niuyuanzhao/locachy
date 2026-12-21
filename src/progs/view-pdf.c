@@ -3,6 +3,8 @@
 #define _GNU_SOURCE
 #endif
 #include "view-pdf.h"
+#include "base.h"
+#include "file-io.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -412,11 +414,11 @@ void view_pdf_save(view_pdf *p, const char *path, unsigned flags)
     fz_context *ctx = p->ctx;
     fz_output *out = NULL;
     FILE *file = NULL;
-    char *resolved = NULL, *parent = NULL, *base = NULL;
+    char *resolved = NULL, *parent = NULL;
     int dirfd = -1, fd = -1, temp_exists = 0, existed = 0;
-    char temp[80] = {0}; struct stat old = {0};
-    fz_var(out); fz_var(file); fz_var(resolved); fz_var(parent); fz_var(base);
-    fz_var(dirfd); fz_var(fd); fz_var(temp_exists); fz_var(existed);
+    char temp[] = ".locachy-pdf-XXXXXX"; struct stat old = {0};
+    fz_var(out); fz_var(file); fz_var(resolved); fz_var(parent);
+    fz_var(dirfd); fz_var(fd); fz_var(temp); fz_var(temp_exists); fz_var(existed);
     if (getuid() != VIEW_USER || geteuid() != VIEW_USER || getgid() == 0 || getegid() == 0)
         argument(ctx, "PDF save requires the desktop user (view-proto.h VIEW_USER), never root");
     if (!path || !*path || flags & ~VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION) argument(ctx, "invalid save request");
@@ -436,15 +438,13 @@ void view_pdf_save(view_pdf *p, const char *path, unsigned flags)
             if (errno != ENOENT) system_error(ctx, "resolve save target");
             struct stat link_st;
             if (!lstat(path, &link_st) && S_ISLNK(link_st.st_mode)) argument(ctx, "dangling save symlink");
-            resolved = strdup(path); if (!resolved) system_error(ctx, "allocate save path");
         }
-        char *slash = strrchr(resolved, '/');
-        base = strdup(slash ? slash+1 : resolved);
-        if (!base) system_error(ctx, "allocate save filename");
+        const char *target = resolved ? resolved : path;
+        const char *slash = strrchr(target, '/'), *base = slash ? slash + 1 : target;
         if (!*base || !strcmp(base, ".") || !strcmp(base, "..")) argument(ctx, "invalid save filename");
-        if (slash) { *slash = 0; parent = realpath(*resolved ? resolved : "/", NULL); }
-        else parent = realpath(".", NULL);
-        if (!parent) system_error(ctx, "resolve save directory");
+        char dir[PATH_MAX];
+        if (base_path_parent(target, dir, sizeof dir) < 0 || !(parent = realpath(dir, NULL)))
+            system_error(ctx, "resolve save directory");
         dirfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (dirfd < 0) system_error(ctx, "open save directory");
         int original = openat(dirfd, base, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (original >= 0) {
@@ -455,9 +455,11 @@ void view_pdf_save(view_pdf *p, const char *path, unsigned flags)
         } else if (errno != ENOENT) system_error(ctx, "open writable save target");
         /* mkstemp cannot use dirfd. A /proc/self/fd path pins this directory
          * and never follows a substituted parent between creation and rename. */
-        char template[128]; snprintf(template, sizeof(template), "/proc/self/fd/%d/.locachy-pdf-XXXXXX", dirfd);
+        char proc_dir[64], template[128];
+        snprintf(proc_dir, sizeof proc_dir, "/proc/self/fd/%d", dirfd);
+        if (base_path_join(template, sizeof template, proc_dir, temp) < 0) system_error(ctx, "build PDF save temporary path");
         fd = mkstemp(template); if (fd < 0) system_error(ctx, "create PDF save temporary");
-        snprintf(temp, sizeof(temp), "%s", strrchr(template, '/')+1); temp_exists = 1;
+        base_copy_z(temp, sizeof temp, strrchr(template, '/') + 1); temp_exists = 1;
         int stream_fd = dup(fd); if (stream_fd < 0) system_error(ctx, "duplicate PDF save stream");
         file = fdopen(stream_fd, "w+b");
         if (!file) { int e = errno; close(stream_fd); errno = e; system_error(ctx, "open PDF save stream"); }
@@ -495,7 +497,7 @@ void view_pdf_save(view_pdf *p, const char *path, unsigned flags)
         fz_drop_output(ctx, out); if (file) fclose(file); if (fd >= 0) close(fd);
         if (temp_exists && dirfd >= 0) unlinkat(dirfd, temp, 0);
         if (dirfd >= 0) close(dirfd);
-        free(resolved); free(parent); free(base);
+        free(resolved); free(parent);
     }
     fz_catch(ctx) { fz_rethrow(ctx); }
 }

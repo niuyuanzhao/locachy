@@ -140,7 +140,7 @@ static void keyboard_nav(void)
     struct keyboard_events out = { 0 };
     osk_init(&k, 1);
     assert(!osk_nav(&k, K_RIGHT, collect, &out));
-    assert(osk_expand(&k));
+    assert(osk_set_visibility(&k, OSK_VIS_EXPAND));
     osk_set_size(&k, 900, osk_height(&k, 900, 600, 120), 120);
     assert(!osk_nav(&k, '\n', collect, &out));
     assert(osk_nav(&k, K_RIGHT, collect, &out));
@@ -168,9 +168,9 @@ static void keyboard_nav(void)
     assert(osk_nav(&k, 27, collect, &out));
     assert(out.count == 4 && out.last.kind == OSK_EV_ACTION && out.last.action == OSK_ACT_VIS_CHANGED &&
            out.last.arg == OSK_HIDDEN && k.vis == OSK_HIDDEN && !k.nav_active);
-    assert(osk_expand(&k) && osk_nav(&k, K_DOWN, collect, &out));
-    assert(osk_touch_down(&k, 1, k.pin_x0[0], k.row_h / 2, 1, collect, &out));
-    assert(!k.nav_active && osk_touch_cancel(&k));
+    assert(osk_set_visibility(&k, OSK_VIS_EXPAND) && osk_nav(&k, K_DOWN, collect, &out));
+    assert(osk_touch(&k, OSK_TOUCH_DOWN, 1, k.pin_x0[0], k.row_h / 2, 1, collect, &out));
+    assert(!k.nav_active && osk_touch(&k, OSK_TOUCH_CANCEL, 0, 0, 0, 0, NULL, NULL));
     assert(osk_nav(&k, K_DOWN, collect, &out) && k.nav_active);
     assert(osk_nav(&k, K_ACT_OSK, collect, &out));
     assert(out.count == 5 && out.last.action == OSK_ACT_VIS_CHANGED && k.vis == OSK_HIDDEN && !k.nav_active);
@@ -178,7 +178,7 @@ static void keyboard_nav(void)
 
     osk_init(&k, 0);
     out.count = 0;
-    assert(osk_expand(&k) && osk_nav(&k, K_DOWN, collect, &out));
+    assert(osk_set_visibility(&k, OSK_VIS_EXPAND) && osk_nav(&k, K_DOWN, collect, &out));
     assert(osk_nav(&k, K_DOWN, collect, &out));
     for (int i = 0; i < 4; i++) assert(osk_nav(&k, K_LEFT, collect, &out));
     assert(k.nav_row == 2 && k.nav_col == 0);

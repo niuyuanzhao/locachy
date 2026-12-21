@@ -109,16 +109,6 @@ int extdisplay_pair_record(const char *code, const unsigned char nonce[EXTDISPLA
     return ok ? (int)out.len : -1;
 }
 
-/* Context: the label, then the nonce of the offer that carried pair=1. */
-static void session_begin(struct extdisplay_pair_session *s, int prover, const unsigned char *nonce,
-                          unsigned char context[CONTEXT_BYTES])
-{
-    *s = (struct extdisplay_pair_session){ .prover = prover };
-    memcpy(s->nonce, nonce, sizeof s->nonce);
-    memcpy(context, EXTDISPLAY_PAIR_LABEL, sizeof EXTDISPLAY_PAIR_LABEL - 1);
-    memcpy(context + sizeof EXTDISPLAY_PAIR_LABEL - 1, nonce, EXTDISPLAY_BROKER_NONCE_BYTES);
-}
-
 int extdisplay_pair_start(struct extdisplay_pair_session *s, int prover, const unsigned char *key, size_t key_len,
                           const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
                           const unsigned char share[EXTDISPLAY_PAIR_SHARE_BYTES], unsigned char *message)
@@ -127,7 +117,11 @@ int extdisplay_pair_start(struct extdisplay_pair_session *s, int prover, const u
     size_t want = prover ? EXTDISPLAY_PAIR_SHARE_BYTES : REPLY_BYTES;
     struct view out = { message, want, 0 };
     int r = -1;
-    session_begin(s, prover, nonce, context);
+    /* Context: the label, then the nonce of the offer that carried pair=1. */
+    *s = (struct extdisplay_pair_session){ .prover = prover };
+    memcpy(s->nonce, nonce, sizeof s->nonce);
+    memcpy(context, EXTDISPLAY_PAIR_LABEL, sizeof EXTDISPLAY_PAIR_LABEL - 1);
+    memcpy(context + sizeof EXTDISPLAY_PAIR_LABEL - 1, nonce, EXTDISPLAY_BROKER_NONCE_BYTES);
     if (extdisplay_pair_init()) return -1;
     if (prover) {
         botan_spake2p_prover_t p = NULL;
@@ -164,36 +158,26 @@ static int box_key(const unsigned char *shared, size_t len, const unsigned char 
     return ok ? 0 : -1;
 }
 
-/* After a key confirmation: BAD_MAC is a wrong code; then the box keys. */
-static int confirmed(struct extdisplay_pair_session *s, int result)
+int extdisplay_pair_finish(struct extdisplay_pair_session *s, const unsigned char *in, unsigned char *out)
 {
-    unsigned char shared[64];
-    struct view out = { shared, sizeof shared, 0 };
+    if (!s->spake || s->confirmed || !!out != !!s->prover) return -1;
+    int result;
+    if (s->prover) {
+        struct view confirm = { out, EXTDISPLAY_PAIR_CONFIRM_BYTES, 0 };
+        result = botan_spake2p_prover_process_message(s->spake, rng, in, REPLY_BYTES, &confirm, take);
+        if (result == 0 && confirm.len != EXTDISPLAY_PAIR_CONFIRM_BYTES) result = BOTAN_FFI_ERROR_INVALID_INPUT;
+    } else result = botan_spake2p_verifier_verify_confirmation(s->spake, in, EXTDISPLAY_PAIR_CONFIRM_BYTES);
     if (result == BOTAN_FFI_ERROR_BAD_MAC) return 1;
+    unsigned char shared[64];
+    struct view secret = { shared, sizeof shared, 0 };
     int ok = result == 0 &&
-             (s->prover ? botan_spake2p_prover_shared_secret(s->spake, &out, take)
-                        : botan_spake2p_verifier_shared_secret(s->spake, &out, take)) == 0 && out.len &&
-             box_key(shared, out.len, s->nonce, "c2s", s->keys[0]) == 0 &&
-             box_key(shared, out.len, s->nonce, "s2c", s->keys[1]) == 0;
+             (s->prover ? botan_spake2p_prover_shared_secret(s->spake, &secret, take)
+                        : botan_spake2p_verifier_shared_secret(s->spake, &secret, take)) == 0 && secret.len &&
+             box_key(shared, secret.len, s->nonce, "c2s", s->keys[0]) == 0 &&
+             box_key(shared, secret.len, s->nonce, "s2c", s->keys[1]) == 0;
     OPENSSL_cleanse(shared, sizeof shared);
     s->confirmed = ok;
     return ok ? 0 : -1;
-}
-
-int extdisplay_pair_verifier_finish(struct extdisplay_pair_session *v,
-                                    const unsigned char confirm[EXTDISPLAY_PAIR_CONFIRM_BYTES])
-{
-    if (!v->spake || v->prover || v->confirmed) return -1;
-    return confirmed(v, botan_spake2p_verifier_verify_confirmation(v->spake, confirm, EXTDISPLAY_PAIR_CONFIRM_BYTES));
-}
-
-int extdisplay_pair_prover_finish(struct extdisplay_pair_session *p, const unsigned char reply[REPLY_BYTES],
-                                  unsigned char confirm[EXTDISPLAY_PAIR_CONFIRM_BYTES])
-{
-    struct view out = { confirm, EXTDISPLAY_PAIR_CONFIRM_BYTES, 0 };
-    if (!p->spake || !p->prover || p->confirmed) return -1;
-    int r = botan_spake2p_prover_process_message(p->spake, rng, reply, REPLY_BYTES, &out, take);
-    return confirmed(p, r == 0 && out.len != EXTDISPLAY_PAIR_CONFIRM_BYTES ? BOTAN_FFI_ERROR_INVALID_INPUT : r);
 }
 
 void extdisplay_pair_end(struct extdisplay_pair_session *s)
@@ -205,10 +189,9 @@ void extdisplay_pair_end(struct extdisplay_pair_session *s)
 /* ChaCha20-Poly1305 (RFC 8439) with an all-zero nonce: each key seals exactly
  * one message. Sealing appends the tag; opening takes it from the end. */
 static int aead(int seal, const unsigned char key[EXTDISPLAY_PAIR_KEY_BYTES], const char *aad,
-                const unsigned char *in, size_t len, unsigned char *out)
+                const unsigned char *in, size_t text, unsigned char *out)
 {
     static const unsigned char nonce[12];
-    size_t text = seal ? len : len - EXTDISPLAY_PAIR_TAG_BYTES;
     int n = 0, last = 0;
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
     int ok = c && EVP_CipherInit_ex2(c, EVP_chacha20_poly1305(), key, nonce, seal, NULL) == 1 &&
@@ -221,31 +204,30 @@ static int aead(int seal, const unsigned char key[EXTDISPLAY_PAIR_KEY_BYTES], co
     return ok ? 0 : -1;
 }
 
-int extdisplay_pair_seal(const struct extdisplay_pair_session *s, const char *type, const char *plain,
-                         char *hex, size_t size)
+int extdisplay_pair_box(const struct extdisplay_pair_session *s, int seal, const char *type,
+                        const char *in, char *out, size_t size)
 {
     unsigned char box[EXTDISPLAY_PAIR_BOX_MAX + EXTDISPLAY_PAIR_TAG_BYTES];
-    size_t len = strlen(plain), total = len + EXTDISPLAY_PAIR_TAG_BYTES;
+    if (!s->confirmed || !in) return -1;
+    size_t len = strlen(in), total = seal ? len + EXTDISPLAY_PAIR_TAG_BYTES : len / 2;
+    if (seal) {
+        if (!len || len > EXTDISPLAY_PAIR_BOX_MAX || size <= 2 * total) return -1;
+    } else {
+        if (len % 2 || total <= EXTDISPLAY_PAIR_TAG_BYTES || total > sizeof box ||
+            total - EXTDISPLAY_PAIR_TAG_BYTES >= size || strspn(in, lower_hex) != len ||
+            base_hex_decode(in, box, total) < 0) return -1;
+        len = total - EXTDISPLAY_PAIR_TAG_BYTES;
+    }
     /* The sender seals c2s, the receiver s2c. */
-    if (!s->confirmed || !len || len > EXTDISPLAY_PAIR_BOX_MAX || size <= 2 * total ||
-        aead(1, s->keys[!s->prover], type, (const unsigned char *)plain, len, box) < 0) return -1;
-    base_hex_encode(box, total, hex);
-    return (int)(2 * total);
-}
-
-int extdisplay_pair_open(const struct extdisplay_pair_session *s, const char *type, const char *hex,
-                         char *plain, size_t size)
-{
-    unsigned char box[EXTDISPLAY_PAIR_BOX_MAX + EXTDISPLAY_PAIR_TAG_BYTES];
-    size_t n = hex ? strlen(hex) : 0, total = n / 2;
-    if (!s->confirmed || n % 2 || total <= EXTDISPLAY_PAIR_TAG_BYTES || total > sizeof box ||
-        total - EXTDISPLAY_PAIR_TAG_BYTES >= size || strspn(hex, lower_hex) != n ||
-        base_hex_decode(hex, box, total) < 0 ||
-        aead(0, s->keys[s->prover], type, box, total, (unsigned char *)plain) < 0) return -1;
-    size_t len = total - EXTDISPLAY_PAIR_TAG_BYTES;
-    plain[len] = 0;
-    if (memchr(plain, 0, len)) {
-        OPENSSL_cleanse(plain, len);
+    if (aead(!!seal, s->keys[!!seal != !!s->prover], type, seal ? (const unsigned char *)in : box,
+             len, seal ? box : (unsigned char *)out) < 0) return -1;
+    if (seal) {
+        base_hex_encode(box, total, out);
+        return (int)(2 * total);
+    }
+    out[len] = 0;
+    if (memchr(out, 0, len)) {
+        OPENSSL_cleanse(out, len);
         return -1;
     }
     return (int)len;
@@ -345,18 +327,16 @@ int extdisplay_pair_credential_json(const char *lead, const struct extdisplay_pa
 
 int extdisplay_pair_credential_parse(struct json_object *obj, struct extdisplay_pair_credential *c)
 {
-    const struct { const char *key; char *field; size_t size; } fields[] = {
-        { "host", c->host, sizeof c->host }, { "peer", c->peer, sizeof c->peer },
-        { "psk", c->psk, sizeof c->psk }, { "name", c->name, sizeof c->name },
+    const struct json_field fields[] = {
+        { "host", JSON_F_STR, c->host, sizeof c->host, JSON_F_REQUIRED },
+        { "peer", JSON_F_STR, c->peer, sizeof c->peer, JSON_F_REQUIRED },
+        { "psk", JSON_F_STR, c->psk, sizeof c->psk, JSON_F_REQUIRED },
+        { "name", JSON_F_STR, c->name, sizeof c->name, JSON_F_REQUIRED },
     };
-    int ok = json_object_is_type(obj, json_type_object) &&
-             json_object_object_length(obj) == 1 + (int)(sizeof fields / sizeof *fields);
     *c = (struct extdisplay_pair_credential){ 0 };
-    for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
-        const char *value = jobj_str_strict(obj, fields[i].key);
-        if (!value || strlen(value) >= fields[i].size) ok = 0;
-        else strcpy(fields[i].field, value);
-    }
+    int ok = json_object_is_type(obj, json_type_object) &&
+             json_object_object_length(obj) == 1 + (int)(sizeof fields / sizeof *fields) &&
+             jobj_decode_fields(obj, fields, sizeof fields / sizeof *fields) == 0;
     struct json_object *psk = jobj_get(obj, "psk");
     if (psk && json_object_is_type(psk, json_type_string))
         OPENSSL_cleanse((void *)json_object_get_string(psk), (size_t)json_object_get_string_len(psk));

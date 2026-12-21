@@ -20,10 +20,6 @@ static char fake_vm_run_dir[256] = "/tmp/nonexistent-vm-run";
 #define VM_CONF_DIR fake_vm_conf_dir
 #define VM_DISKS_DIR fake_vm_disks_dir
 #define VM_APPS_RUN_DIR fake_vm_run_dir
-#define SETTINGS_COMMAND_OUTPUT
-#define SETTINGS_RUN_COMMAND_STATUS
-#define SETTINGS_SSH_ADMIN
-#define SETTINGS_COMPUTE_RUN
 int settings_access(const char *path, int mode);
 int settings_kill(pid_t pid, int sig);
 struct passwd *settings_getpwuid(uid_t uid);
@@ -33,6 +29,10 @@ struct passwd *settings_getpwuid(uid_t uid);
 #define main settings_main
 static void settings_signal_programs(const char *comm_name, int sig) { (void)comm_name; (void)sig; }
 #define base_signal_programs settings_signal_programs
+#define SETTINGS_RUN_IO fake_settings_run_io
+static int fake_settings_run_io(char *const argv[], const void *input, size_t input_len,
+                                char *out, size_t size, char *err, size_t err_size,
+                                int timeout, unsigned flags);
 #include "../progs/settings.c"
 #undef base_signal_programs
 #undef main
@@ -225,7 +225,7 @@ struct passwd *settings_getpwuid(uid_t uid)
     return uid == 1000 ? &pw : NULL;
 }
 
-static int ssh_admin_run(char *const argv[], const char *stdin_text, char *out, size_t out_size)
+static int fake_ssh_admin(char *const argv[], const char *stdin_text, char *out, size_t out_size)
 {
     if (out && out_size > 0) out[0] = '\0';
     assert(argv[0] && strcmp(argv[0], SSH_ADMIN_CMD) == 0 && argv[1]);
@@ -298,7 +298,7 @@ static int ssh_admin_run(char *const argv[], const char *stdin_text, char *out, 
     return 1;
 }
 
-static int compute_exec(char *const argv[], char *out, size_t out_size)
+static int fake_compute(char *const argv[], char *out, size_t out_size)
 {
     if (out && out_size > 0) out[0] = '\0';
     compute_exec_last[0] = '\0';
@@ -346,7 +346,7 @@ int screen_list_cards(struct screen_card_info *out, int max)
     return n;
 }
 
-static void command_output(char *const argv[], char *buf, size_t size)
+static void fake_stdout(char *const argv[], char *buf, size_t size)
 {
     buf[0] = '\0';
     if (argv[0] && strcmp(argv[0], LOCACHY_WINMAINT) == 0 && argv[1] && strcmp(argv[1], "status") == 0 &&
@@ -380,7 +380,7 @@ static void command_output(char *const argv[], char *buf, size_t size)
     }
 }
 
-static int run_command_status(char *const argv[], char *out, size_t size, int timeout_ms)
+static int fake_merged(char *const argv[], char *out, size_t size, int timeout_ms)
 {
     if (strcmp(argv[0], LOCACHY_PAIR)) { if (size) out[0] = '\0'; return -1; }
     assert(!strcmp(argv[1], "list") && !strcmp(argv[2], "--machine") && timeout_ms > 0);
@@ -392,6 +392,26 @@ static int run_command_status(char *const argv[], char *out, size_t size, int ti
     extdisplay_list_calls++;
     snprintf(out, size, "%s", fake_extdisplay_hosts);
     return fake_extdisplay_list_status;
+}
+
+static int fake_settings_run_io(char *const argv[], const void *input, size_t input_len,
+                                char *out, size_t size, char *err, size_t err_size,
+                                int timeout, unsigned flags)
+{
+    if (flags || !out) return base_run_io(argv, input, input_len, out, size, err, err_size, timeout, flags);
+    if (!strcmp(argv[0], SSH_ADMIN_CMD)) return fake_ssh_admin(argv, input, out, size);
+    if (timeout == 30000) {
+        if (err && err_size) err[0] = '\0';
+        int rc = fake_compute(argv, out, size);
+        if (rc && err && err_size && out && out[0]) {
+            base_copy_z(err, err_size, out);
+            out[0] = '\0';
+        }
+        return rc;
+    }
+    if (err == out && err) return fake_merged(argv, out, size, timeout);
+    if (out && size) fake_stdout(argv, out, size);
+    return 0;
 }
 
 int rc_set(const char *name, const char *value)
@@ -692,19 +712,19 @@ int main(void)
                        "2222222222222222\tMac\tcompute,extdisplay\t2026-12-19T01:00:00Z\tbb\n"
                        "3333333333333333\tStudio\tcompute\t2026-12-19T02:00:00Z\tcc\n";
     on_rc("extdisplay_default_host", "", NULL);
-    load_paired_peers();
+    paired_hosts(0);
     setting_render(SR_EXTD_DEFAULT_HOST, line, sizeof line);
     assert(paired_peers_count == 3 && strstr(line, "Extended display default host") && strstr(line, "None"));
     on_rc("extdisplay_default_host", "2222222222222222", NULL);
-    load_paired_peers();
+    paired_hosts(0);
     setting_render(SR_EXTD_DEFAULT_HOST, line, sizeof line);
     assert(strstr(line, "Mac (2222222222222222)"));
     on_rc("extdisplay_default_host", "3333333333333333", NULL); /* paired, but not for extended display */
-    load_paired_peers();
+    paired_hosts(0);
     setting_render(SR_EXTD_DEFAULT_HOST, line, sizeof line);
     assert(strstr(line, "3333333333333333 (not listed)"));
     fake_pair_installed = 0;
-    load_paired_peers();
+    paired_hosts(0);
     setting_render(SR_EXTD_DEFAULT_HOST, line, sizeof line);
     assert(paired_peers_count == -1 && strstr(line, "3333333333333333 (not checked)"));
 
@@ -754,7 +774,7 @@ int main(void)
 
     /* 4. Paired devices: count parsing + terminal launch (no secrets). */
     fake_pair_installed = 0;
-    load_paired_peers();
+    paired_hosts(0);
     assert(paired_peers_count == -1);
     setting_render(SR_PAIRED_DEVICES, line, sizeof line);
     assert(strstr(line, "Paired devices") && strstr(line, "Manage"));
@@ -765,7 +785,7 @@ int main(void)
     fake_pair_installed = 1;
     fake_pair_output = "0123456789abcdef\tWork Mac\textdisplay,compute\t2026-11-23T00:00:00Z\taabbccdd\n"
                        "fedcba9876543210\tStudio\tcompute\t2026-11-23T01:00:00Z\t11223344\n";
-    load_paired_peers();
+    paired_hosts(0);
     assert(paired_peers_count == 2);
     setting_render(SR_PAIRED_DEVICES, line, sizeof line);
     assert(strstr(line, "2 paired"));
@@ -1127,15 +1147,17 @@ int main(void)
      * COMPUTE_ENV_INIT_ROW the guest init, COMPUTE_ENV_VOL_ROW the env's own volume (kept
      * although storage lists none here), then the host mount add row, the env's device, and
      * the add-device row; Save is the last row (K_EOL). Only what changed is sent. */
-    char mem_presets[MAX_DYN_PRESETS][16];
-    int nmp = compute_build_mem_presets(mem_presets, MAX_DYN_PRESETS);
+    int mem_presets[MAX_DYN_PRESETS] = {0};
+    int nmp = 1 + compute_host_presets(PRESET_ENV_MEM, mem_presets + 1, MAX_DYN_PRESETS - 1);
     assert(nmp >= 2);
     int mi = 0;
     for (int i = 0; i < nmp; i++) {
-        if (strcmp(mem_presets[i], "16G") == 0) { mi = i; break; }
+        if (mem_presets[i] == 16) { mi = i; break; }
     }
     char want_mem_arg[48];
-    snprintf(want_mem_arg, sizeof want_mem_arg, "--memory %s --autostart --clear-devices", mem_presets[(mi + 1) % nmp]);
+    int mem_next = mem_presets[(mi + 1) % nmp];
+    if (mem_next) snprintf(want_mem_arg, sizeof want_mem_arg, "--memory %dG --autostart --clear-devices", mem_next);
+    else base_copy_z(want_mem_arg, sizeof want_mem_arg, "--memory  --autostart --clear-devices");
     compute_exec_calls = 0;
     compute_exec_last[0] = '\0';
     nstorage_vols = 0;
@@ -1183,19 +1205,19 @@ int main(void)
     int saved_host_cpus = compute_snap.host_cpus;
     compute_snap.host_mem_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
     compute_snap.host_cpus = 8;
-    int nmp32 = compute_build_mem_presets(mem_presets, MAX_DYN_PRESETS);
-    assert(nmp32 >= 2 && strcmp(mem_presets[nmp32 - 1], "32G") == 0);
+    int nmp32 = 1 + compute_host_presets(PRESET_ENV_MEM, mem_presets + 1, MAX_DYN_PRESETS - 1);
+    assert(nmp32 >= 2 && mem_presets[nmp32 - 1] == 32);
     int vm_mem_p[MAX_DYN_PRESETS], vm_cpu_p[MAX_DYN_PRESETS];
-    int nvm32 = compute_build_vm_mem_presets(vm_mem_p, MAX_DYN_PRESETS);
-    int nvc8 = compute_build_vm_cpu_presets(vm_cpu_p, MAX_DYN_PRESETS);
+    int nvm32 = compute_host_presets(PRESET_VM_MEM, vm_mem_p, MAX_DYN_PRESETS);
+    int nvc8 = compute_host_presets(PRESET_VM_CPU, vm_cpu_p, MAX_DYN_PRESETS);
     assert(nvm32 >= 2 && vm_mem_p[nvm32 - 1] == 32768);
     assert(nvc8 >= 2 && vm_cpu_p[nvc8 - 1] == 8);
     compute_snap.host_mem_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
     compute_snap.host_cpus = 2;
-    int nmp4 = compute_build_mem_presets(mem_presets, MAX_DYN_PRESETS);
-    assert(nmp4 >= 2 && strcmp(mem_presets[nmp4 - 1], "4G") == 0);
-    int nvm4 = compute_build_vm_mem_presets(vm_mem_p, MAX_DYN_PRESETS);
-    int nvc2 = compute_build_vm_cpu_presets(vm_cpu_p, MAX_DYN_PRESETS);
+    int nmp4 = 1 + compute_host_presets(PRESET_ENV_MEM, mem_presets + 1, MAX_DYN_PRESETS - 1);
+    assert(nmp4 >= 2 && mem_presets[nmp4 - 1] == 4);
+    int nvm4 = compute_host_presets(PRESET_VM_MEM, vm_mem_p, MAX_DYN_PRESETS);
+    int nvc2 = compute_host_presets(PRESET_VM_CPU, vm_cpu_p, MAX_DYN_PRESETS);
     assert(nvm4 >= 1 && vm_mem_p[nvm4 - 1] == 4096);
     assert(nvc2 >= 1 && vm_cpu_p[nvc2 - 1] == 2);
     compute_snap.host_mem_bytes = saved_host_mem;
@@ -1228,8 +1250,8 @@ int main(void)
     assert(compute_exec_calls == 1
            && strstr(compute_exec_last, "vm export-app devvm --display gtk --freeze qmp --network 1"));
 
-    int nvm_host = compute_build_vm_mem_presets(vm_mem_p, MAX_DYN_PRESETS);
-    int nvc_host = compute_build_vm_cpu_presets(vm_cpu_p, MAX_DYN_PRESETS);
+    int nvm_host = compute_host_presets(PRESET_VM_MEM, vm_mem_p, MAX_DYN_PRESETS);
+    int nvc_host = compute_host_presets(PRESET_VM_CPU, vm_cpu_p, MAX_DYN_PRESETS);
     int want_vm_mem = 4096;
     if (nvm_host > 0 && want_vm_mem > vm_mem_p[nvm_host - 1]) want_vm_mem = vm_mem_p[nvm_host - 1];
     int want_vm_cpus = 4;
@@ -1503,11 +1525,11 @@ int main(void)
     term_last[0] = '\0';
     int vm_calls_before = term_calls;
     fake_winmaint_app = 1;
-    winmaint_vm_row();
+    vm_app_action_row(-1, 0);
     assert(term_calls == vm_calls_before && term_last[0] == '\0' && !strcmp(app_last, "open winmaint") &&
            strstr(notice, "Opening Maintenance Windows on the desktop"));
     fake_winmaint_app = 0;
-    winmaint_vm_row();
+    vm_app_action_row(-1, 0);
     assert(strstr(notice, "Cannot open Maintenance Windows on the desktop"));
     char hint[256];
     row_hint_text(SR_WIN_VM, hint, sizeof hint);
@@ -1523,7 +1545,7 @@ int main(void)
     assert(strstr(line, "install Maintenance Windows packages above first"));
     app_last[0] = '\0';
     fake_winmaint_app = 1;
-    winmaint_vm_row();
+    vm_app_action_row(-1, 0);
     assert(!app_last[0] && strstr(notice, "Install Maintenance Windows packages above first"));
 
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"windows_installed\": false, \"tools_ready\": true}";
@@ -1533,14 +1555,14 @@ int main(void)
     assert(winmaint_win_installed == 0 && winmaint_tools_ready == 1);
     setting_render(SR_WIN_VM, line, sizeof line);
     assert(strstr(line, "needs Windows ISO"));
-    winmaint_vm_row();
+    vm_app_action_row(-1, 0);
     assert(!app_last[0] && strstr(notice, "Download the Windows 11 ISO below"));
 
     fake_winiso_win_path = "/var/lib/locachy/isos/windows-11-en-US.iso";
     load_winiso_status();
     setting_render(SR_WIN_VM, line, sizeof line);
     assert(strstr(line, "Enter: start Windows installer VM"));
-    winmaint_vm_row();
+    vm_app_action_row(-1, 0);
     assert(!strcmp(app_last, "open winmaint"));
     fake_winiso_win_path = "";
     load_winiso_status();
@@ -1675,7 +1697,7 @@ int main(void)
     assert(setting_opens(setting_row_at(SR_VM_NEW)) && setting_opens(setting_row_at(SR_WINMAINT_CONF)) &&
            setting_opens(setting_row_at(SR_WINISO)) && !setting_opens(setting_row_at(SR_WINISO_LANG)) && setting_opens(setting_row_at(SR_WINISO_CHECK)));
 
-    /* Create a new custom Windows VM app via vm_new_app_row(): default profile is win11 (Windows),
+    /* Create a new custom Windows VM app via vm_open_form(VM_FORM_NEW): default profile is win11 (Windows),
      * disk mode 0 (create blank 64 GiB qcow2); move from row 0 to Save (row 16) and press Enter. */
     compute_exec_calls = 0;
     compute_exec_last[0] = '\0';
@@ -1683,7 +1705,7 @@ int main(void)
     nfake_keys = fake_key_pos = 0;
     for (int d = 0; d < 16; d++) fake_keys[nfake_keys++] = K_DOWN;
     fake_keys[nfake_keys++] = '\n';
-    vm_new_app_row();
+    vm_open_form(VM_FORM_NEW);
     assert(compute_exec_calls == 1 && strstr(compute_exec_last, "qemu-img create -f qcow2") &&
            strstr(compute_exec_last, "win11.qcow2 64G"));
     assert(nvm_apps == 1 && !strcmp(vm_apps[0].name, "win11") && !strcmp(vm_apps[0].vm_kind, "custom") &&
@@ -1723,7 +1745,7 @@ int main(void)
 
     /* Maintenance Windows VM settings refuses before creation so a broken winmaint.conf is never written. */
     fake_winmaint_status = "{\"configured\": false}";
-    winmaint_conf_row();
+    vm_open_form(VM_FORM_MAINTENANCE);
     assert(strstr(notice, "Create the Maintenance Windows partition first"));
     char wm_conf[320], wm_text[1024] = "";
     snprintf(wm_conf, sizeof wm_conf, "%s/winmaint.conf", fake_vm_conf_dir);
@@ -1731,11 +1753,11 @@ int main(void)
 
     /* Once created, Maintenance Windows VM settings writes winmaint.conf with ONLY closed winmaint keys
      * plus vm_attach/vm_detach hooks, and shrink_plan_armed / lock_held render live status and QMP stop.
-     * Derive the expected memory preset after K_RIGHT from compute_build_vm_mem_presets so the
+     * Derive the expected memory preset after K_RIGHT from the host table so the
      * test never assumes host RAM >= 8 GiB. */
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0}";
     int wm_presets[MAX_DYN_PRESETS];
-    int nwm = compute_build_vm_mem_presets(wm_presets, MAX_DYN_PRESETS);
+    int nwm = compute_host_presets(PRESET_VM_MEM, wm_presets, MAX_DYN_PRESETS);
     assert(nwm >= 1);
     int wpi = 0;
     for (int i = 0; i < nwm; i++) {
@@ -1750,7 +1772,7 @@ int main(void)
     fake_keys[nfake_keys++] = K_RIGHT;  /* step from 4096 MiB to next host-derived preset */
     for (int d = 0; d < 9; d++) fake_keys[nfake_keys++] = K_DOWN; /* Move 0 -> 9 (Save) */
     fake_keys[nfake_keys++] = '\n';
-    winmaint_conf_row();
+    vm_open_form(VM_FORM_MAINTENANCE);
     FILE *wf = fopen(wm_conf, "r");
     assert(wf != NULL);
     size_t wn = fread(wm_text, 1, sizeof wm_text - 1, wf);
@@ -1781,7 +1803,7 @@ int main(void)
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"lock_held\": true}";
     setting_render(SR_WIN_VM, line, sizeof line);
     assert(strstr(line, "RUNNING") && strstr(line, "Enter: show") && strstr(line, "QMP stop"));
-    winmaint_stop_vm_row();
+    vm_app_action_row(-1, 1);
     assert(!strcmp(app_last, "stop winmaint"));
     /* Wayland backend routes open/stop through locachy-seat when no control_fd is present. */
     setenv("LOCACHY_BACKEND", "wayland", 1);
@@ -1789,9 +1811,9 @@ int main(void)
     compute_exec_last[0] = '\0';
     fake_compute_exec_rc = 0;
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"windows_installed\": true, \"tools_ready\": true}";
-    winmaint_vm_row();
+    vm_app_action_row(-1, 0);
     assert(compute_exec_calls == 1 && !strcmp(compute_exec_last, LOCACHY_SEAT " --open winmaint"));
-    winmaint_stop_vm_row();
+    vm_app_action_row(-1, 1);
     assert(compute_exec_calls == 2 && !strcmp(compute_exec_last, LOCACHY_SEAT " --stop winmaint"));
     unsetenv("LOCACHY_BACKEND");
     fake_winmaint_status = "";
@@ -1808,7 +1830,9 @@ int main(void)
     fixture_commit(+1);
     assert(!strcmp(winiso_lang_sel, "zh-CN"));
     jobs_double_last[0] = '\0';
-    winiso_fetch_row();
+    selected = SR_WINISO;
+    settings_focus = SETTINGS_ROW;
+    assert(setting_dispatch('\n'));
     assert(winiso_job != 0 && !strcmp(jobs_double_last, "winiso-fetch --lang zh-CN"));
     setting_render(SR_WINISO, line, sizeof line);
     assert(strstr(line, "downloading") && strstr(line, "zh-CN"));
@@ -1894,7 +1918,8 @@ int main(void)
     fixture_commit(-1);
     fixture_commit(-1);
     jobs_double_ended = 0;
-    gpu_driver_apply_row();
+    settings_focus = SETTINGS_EDIT;
+    assert(setting_dispatch('\n'));
     assert(gpu_driver_job != 0 && !strcmp(jobs_double_last, "gpu-driver-set 470xx"));
     fake_nvidia_status = "branches\tauto,open,proprietary,off\nconfigured\t470xx\ninstalled\t470xx\n"
                          "dkms_version\t470.256.02-1\ngsp_disabled\t1\n";
@@ -1904,7 +1929,8 @@ int main(void)
     assert(!gpu_driver_job && !strcmp(gpu_driver_installed, "470xx") && gpu_gsp_disabled == 1);
     setting_render(SR_GPU_DRIVER, line, sizeof line);
     assert(strstr(line, "installed 470xx 470.256.02-1") && strstr(line, "unavailable"));
-    gpu_driver_apply_row();
+    settings_focus = SETTINGS_EDIT;
+    assert(setting_dispatch('\n'));
     assert(!gpu_driver_job);
     setting_render(SR_GPU_GSP, line, sizeof line);
     assert(strstr(line, "NVreg_EnableGpuFirmware=0 configured"));
@@ -1930,7 +1956,7 @@ int main(void)
     assert(strstr(line, "NVIDIA GPU unlock") && strstr(line, "not installed"));
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    gpu_unlock_action();
+    gpu_unlock_row(0);
     assert(gpu_unlock_job != 0 && !strcmp(jobs_double_last, "gpu-unlock-install all"));
     fake_gpu_unlock_installed = 1;
     assert(rc_set("gpu_unlock_targets", "all") == 0);
@@ -1942,7 +1968,7 @@ int main(void)
     /* Toggle off once installed. */
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    gpu_unlock_action();
+    gpu_unlock_row(0);
     assert(gpu_unlock_job != 0 && !strcmp(jobs_double_last, "gpu-unlock-set off"));
     assert(rc_set("gpu_unlock_targets", NULL) == 0);
     jobs_double_ended = 1;
@@ -1956,10 +1982,10 @@ int main(void)
     assert(strstr(line, "ON: 0000:01:00.0"));
     /* Double-Delete confirmation before gpu-unlock-remove. */
     jobs_double_last[0] = '\0';
-    gpu_unlock_remove_row();
+    gpu_unlock_row(1);
     assert(settings_repeat.action == REP_GPU_UNLOCK_REMOVE && gpu_unlock_job == 0 && jobs_double_last[0] == '\0');
     jobs_double_ended = 0;
-    gpu_unlock_remove_row();
+    gpu_unlock_row(1);
     assert(settings_repeat.action == 0 && gpu_unlock_job != 0 && !strcmp(jobs_double_last, "gpu-unlock-remove"));
     fake_gpu_unlock_installed = 0;
     jobs_double_ended = 1;

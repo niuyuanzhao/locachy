@@ -61,7 +61,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/fsuid.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -327,8 +326,6 @@ struct undo {
 static struct undo undos[MAX_UNDO];
 static int nundo;
 
-/* Copy polling reapplies the numeric filesystem IDs after drawing; this is not a nested scope. */
-static void as_user(int on) { setfsgid(on ? USER : 0); setfsuid(on ? USER : 0); }
 static int is_trash(const struct pane *p) { return strcmp(p->cwd, TRASH_URL) == 0; }
 static int is_search(const struct pane *p) { return strcmp(p->cwd, SEARCH_URL) == 0; }
 
@@ -358,8 +355,8 @@ static void report(int is_error, const char *fmt, ...)
 
 static const char *base_name(const char *path)
 {
-    const char *slash = strrchr(path, '/');
-    return slash && slash[1] ? slash + 1 : path;
+    const char *name = base_path_name(path);
+    return *name ? name : path; /* Keep the full path for display when it ends in '/'. */
 }
 
 /* Root-owned metadata only: neither discovery nor drawing opens the remote. */
@@ -594,7 +591,7 @@ static int copy_tick(void)
             }
         }
     }
-    as_user(1); /* every copy runs as the user */
+    base_fsuid(1, USER, USER); /* every copy runs as the user */
     return copying.stop != COPY_GOING ? -1 : 0;
 }
 
@@ -850,12 +847,12 @@ static void item_size(const struct pane *p, struct file *f, int i, char *out, si
             char path[PATH_MAX];
             int count = 0;
             if (item_path(p, i, path, sizeof path) == 0) {
-                as_user(1);
+                base_fsuid(1, USER, USER);
                 DIR *d = opendir(path);
                 for (struct dirent *e; count < 99999 && (e = next_dir_entry(d));)
                     if (hidden || e->d_name[0] != '.') count++;
                 if (d) closedir(d);
-                as_user(0);
+                base_fsuid(0, USER, USER);
             }
             f->items = count;
         }
@@ -874,9 +871,9 @@ static const char *item_type(struct pane *p, int i)
         int ok = 1;
         if (f->dir) snprintf(f->type, sizeof f->type, "inode/directory");
         else {
-            as_user(1);
+            base_fsuid(1, USER, USER);
             ok = item_path(p, i, path, sizeof path) == 0 && open_type(path, f->type, sizeof f->type) == 0;
-            as_user(0);
+            base_fsuid(0, USER, USER);
         }
         if (!ok || !f->type[0]) snprintf(f->type, sizeof f->type, "application/octet-stream");
     }
@@ -1019,7 +1016,7 @@ static void load_pane(struct pane *p, const char *keep, int reset_top)
     mark_touch(p, 1);
     if (is_trash(p)) {
         char roots[16][PATH_MAX];
-        as_user(1);
+        base_fsuid(1, USER, USER);
         int n = trash_dirs(NULL, 0, roots, 16);
         for (int r = 0; r < n; r++) {
             char infos[PATH_MAX];
@@ -1064,18 +1061,18 @@ static void load_pane(struct pane *p, const char *keep, int reset_top)
             }
             if (d) closedir(d);
         }
-        as_user(0);
+        base_fsuid(0, USER, USER);
     } else if (is_search(p)) {
         if (p->search_root[0] && p->search_query[0]) {
             search_pane = p;
             search_glob = strpbrk(p->search_query, "*?[") != NULL;
-            as_user(1);
+            base_fsuid(1, USER, USER);
             nftw(p->search_root, search_visit, 16, FTW_PHYS | FTW_ACTIONRETVAL);
-            as_user(0);
+            base_fsuid(0, USER, USER);
             search_pane = NULL;
         }
     } else {
-        as_user(1);
+        base_fsuid(1, USER, USER);
         DIR *d = opendir(p->cwd);
         for (struct dirent *e; d && (e = next_dir_entry(d));) {
             char path[PATH_MAX];
@@ -1085,7 +1082,7 @@ static void load_pane(struct pane *p, const char *keep, int reset_top)
         }
         if (d) closedir(d);
         else report(1, _("Cannot read %s."), p->cwd);
-        as_user(0);
+        base_fsuid(0, USER, USER);
     }
     sort_pane(p, name);
     if (reset_top) {
@@ -1204,11 +1201,11 @@ static int go_pane(struct pane *p, const char *dir, const char *keep, int record
             !strcmp(base_name(dir), "..") || !strcmp(base_name(dir), ".")) return -1;
         base_copy_z(real, sizeof real, dir);
     } else {
-        as_user(1);
+        base_fsuid(1, USER, USER);
         DIR *d = realpath(dir, real) ? opendir(real) : NULL;
         int saved = errno;
         if (d) closedir(d);
-        as_user(0);
+        base_fsuid(0, USER, USER);
         if (!d) {
             /* TRANSLATORS: first %s is a folder path, second %s is the system error. */
             report(1, _("Cannot open %s: %s."), dir, strerror(saved));
@@ -1239,7 +1236,7 @@ static int go(const char *dir, const char *keep) { return go_pane(P, dir, keep, 
 static void open_place(void)
 {
     const char *path = places[side_sel];
-    if (strcmp(path, TRASH_URL) != 0 && !cloud_at(path)) { as_user(1); mkdir(path, 0755); as_user(0); }
+    if (strcmp(path, TRASH_URL) != 0 && !cloud_at(path)) { base_fsuid(1, USER, USER); mkdir(path, 0755); base_fsuid(0, USER, USER); }
     go(path, NULL);
     side = 0;
 }
@@ -1344,7 +1341,7 @@ static void transfer(char *const *paths, int n, const char *dir, int cut)
     int done = 0, failed = 0, unprotected = 0;
     struct undo *u = undo_push(NULL, cut ? UNDO_MOVE : UNDO_COPY, NULL, NULL, NULL);
     copy_state(cut);
-    as_user(1);
+    base_fsuid(1, USER, USER);
     for (int i = 0; i < n && copying.stop == COPY_GOING; i++) {
         const char *base = base_name(paths[i]);
         char to[PATH_MAX], from_dir[PATH_MAX];
@@ -1372,7 +1369,7 @@ static void transfer(char *const *paths, int n, const char *dir, int cut)
         failed += !ok && copying.stop == COPY_GOING; /* the one stopped is not a failure */
         unprotected += !ok && rename_unprotected;
     }
-    as_user(0);
+    base_fsuid(0, USER, USER);
     if (u->n == 0) { undo_free(u); nundo--; }
     int stopped = copy_state(-1);
     if (unprotected && !done && unprotected == failed) {
@@ -1417,7 +1414,7 @@ static void trash_items(struct pane *p, const int *idx, int n)
     else snprintf(what, sizeof what, P_("the %d item", "the %d items", n), n);
     struct undo *u = undo_push(NULL, UNDO_TRASH, NULL, NULL, NULL);
     copy_state(1); /* into the home's Trash from another filesystem: whole or not at all */
-    as_user(1);
+    base_fsuid(1, USER, USER);
     for (int i = 0; i < n && copying.stop == COPY_GOING; i++) {
         char path[PATH_MAX], to[PATH_MAX], info[PATH_MAX];
         int ok = 0;
@@ -1479,7 +1476,7 @@ static void trash_items(struct pane *p, const int *idx, int n)
         if (ok) { undo_push(u, 0, path, to, info); done++; }
         else base_copy_z(why, sizeof why, strerror(errno));
     }
-    as_user(0);
+    base_fsuid(0, USER, USER);
     if (u->n == 0) { undo_free(u); nundo--; }
     copy_state(-1);
     if (done == n)
@@ -1513,7 +1510,7 @@ static void drop(struct pane *from, const int *idx, int n, const char *dir, int 
 }
 
 /* A managed window on the shared display, not a screen of home's.
- * With argv != NULL, asks process 1 (base_open) and returns PROGRAM_*.
+ * With argv != NULL, asks process 1 (base_open_on) and returns PROGRAM_*.
  * With argv == NULL, asks locachy-seat --window program target and returns
  * PROGRAM_OPEN on ok or PROGRAM_FAILED with the reason in why. */
 enum { PROGRAM_FAILED, PROGRAM_OPEN, PROGRAM_ENDED };
@@ -1534,7 +1531,7 @@ static int run_program(char *const argv[], const char *program, const char *targ
         return PROGRAM_FAILED;
     }
     last_frame.valid = 0;
-    base_open(argv, why, size);
+    base_open_on(NULL, argv, why, size);
     if (strncmp(why, "no process 1", 12) == 0) return PROGRAM_FAILED;
     if (strncmp(why, "shown ", 6) == 0 || strncmp(why, "back ", 5) == 0) return PROGRAM_OPEN;
     const char *status = strrchr(why, ' ');
@@ -1562,16 +1559,16 @@ static void file_prefs(struct pane *p, int save)
             if (n < 0 || (size_t)n >= sizeof data - len) return;
             len += (size_t)n;
         }
-        as_user(1);
+        base_fsuid(1, USER, USER);
         if (base_mkdir_p(dir, 0700) == 0) conf_write_atomic(path, data, len, 0600);
-        as_user(0);
+        base_fsuid(0, USER, USER);
     } else {
         struct conf_field fields[sizeof prefs / sizeof *prefs];
         for (size_t i = 0; i < count; i++)
             fields[i] = (struct conf_field){ prefs[i].name, values[i], sizeof values[i], 0 };
-        as_user(1);
+        base_fsuid(1, USER, USER);
         int rc = conf_read_fields(path, fields, count);
-        as_user(0);
+        base_fsuid(0, USER, USER);
         for (size_t i = 0; rc >= 0 && i < count; i++) if (fields[i].found) {
             int value = atoi(values[i]);
             *prefs[i].value = prefs[i].max ? base_clamp(value, 0, prefs[i].max) :
@@ -1595,9 +1592,9 @@ static void rebuild_places(void)
         base_copy_z(places[nplaces++], PATH_MAX, clouds[i].path);
     char bpath[PATH_MAX], line[PATH_MAX + 128];
     if (base_path_join(bpath, sizeof bpath, home, ".config/gtk-3.0/bookmarks") == 0) {
-        as_user(1);
+        base_fsuid(1, USER, USER);
         FILE *bf = fopen(bpath, "re");
-        as_user(0);
+        base_fsuid(0, USER, USER);
         while (bf && fgets(line, sizeof line, bf) && nplaces < MAX_PLACES - 1) {
             line[strcspn(line, "\r\n")] = '\0';
             char *sp = strchr(line, ' ');
@@ -1670,9 +1667,9 @@ static void toggle_bookmark(void)
     struct bookmark_edit ed = { P->cwd, 0 };
     int ok = base_path_join(dir, sizeof dir, home, ".config/gtk-3.0") == 0 &&
              base_path_join(bpath, sizeof bpath, dir, "bookmarks") == 0;
-    as_user(1);
+    base_fsuid(1, USER, USER);
     if (ok) ok = base_mkdir_p(dir, 0700) == 0 && conf_transaction_mode(bpath, 0600, bookmark_transform, &ed) == 0;
-    as_user(0);
+    base_fsuid(0, USER, USER);
     rebuild_places();
     if (!ok) report(1, _("Cannot update bookmarks."));
     else if (ed.removed) report(0, _("Removed bookmark: %s."), base_name(P->cwd));
@@ -1769,7 +1766,7 @@ static struct view_layout scroll_pane_units(struct pane *p, int which, int delta
     int total = p->nlist > 0 ? (p->nlist - 1) / l.unit + 1 : 0;
     int follow = !delta && p->follow_sel && (drag.mode != DRAG_BAND || drag.pane != which);
     if (delta || follow) p->follow_sel = 0;
-    ui_scroll_to_entry(follow ? p->sel / l.unit : -1, total, l.span, &first, NULL);
+    ui_scroll_to_entry(follow ? p->sel / l.unit : -1, total, l.span, &first, NULL, NULL);
     p->top = first * l.unit;
     return l;
 }
@@ -2369,9 +2366,9 @@ static int choose_on_key(int key, int mods, int sel_item, void *arg)
 static void open_file(const char *path, int pick, const char *with)
 {
     char type[128], name[OPEN_NAME] = "", why[512], spec[256], *argv[16];
-    as_user(1);
+    base_fsuid(1, USER, USER);
     int type_ok = open_type(path, type, sizeof type) == 0;
-    as_user(0);
+    base_fsuid(0, USER, USER);
     if (!type_ok) { report(1, _("Cannot tell what %s is."), path); return; }
     /* A folder is gone into here; what else opens folders only by Open with... */
     if (!pick && !with && strcmp(type, "inode/directory") == 0) { go(path, NULL); return; }
@@ -2467,7 +2464,7 @@ static void open_file(const char *path, int pick, const char *with)
         }
         say("home: open %s (%s) in %s", path, type, name);
         last_frame.valid = 0;
-        rc = (own_tor ? base_app_open_own_tor : base_app_open)(name, path, why, sizeof why);
+        rc = base_app_request(own_tor ? "open-own-tor" : "open", name, path, why, sizeof why);
     }
     if (rc == 0) report(0, _("Opened in %s."), name);
     else report(1, "%s: %.400s", name, window && rc == -1 ? _("the top bar is not running") : why);
@@ -2637,9 +2634,9 @@ static void compress_name(const int *idx, int n, const char *suffix, char *out, 
     for (int i = 0; i < n; i++) names[i] = P->list[idx[i]].name;
     archive_name_for(names, n, _("Archive"), base, sizeof base);
     snprintf(want, sizeof want, "%s%s", base, suffix);
-    as_user(1);
+    base_fsuid(1, USER, USER);
     if (archive_suggest_name(P->cwd, want, out, size) < 0) base_copy_z(out, size, want);
-    as_user(0);
+    base_fsuid(0, USER, USER);
 }
 
 static const struct archive_option {
@@ -2776,9 +2773,9 @@ static int file_menu(int col, int row, int on_file)
     if (facts & (EXTRACT | COMPRESS)) {
         int idx[MAX_CLIP], nt = targets(P, idx, -1);
         struct stat st;
-        as_user(1);
+        base_fsuid(1, USER, USER);
         int ok = stat(P->cwd, &st) == 0;
-        as_user(0);
+        base_fsuid(0, USER, USER);
         int here = ok && (st.st_uid == USER ? (st.st_mode & S_IWUSR) != 0 :
                           st.st_gid == USER ? (st.st_mode & S_IWGRP) != 0 : (st.st_mode & S_IWOTH) != 0);
         for (int i = 0; i < AN; i++) {
@@ -3013,9 +3010,9 @@ static int pointer_command(void)
                     int nprivate = 0, refused = !real || !private || !doc || is_trash(fp) || !home_dir[0];
                     for (int i = 0; i < n && !refused; i++) {
                         char path[PATH_MAX], swhy[512];
-                        as_user(1);
+                        base_fsuid(1, USER, USER);
                         int ok = item_path(fp, idx[i], path, sizeof path) == 0 && realpath(path, real[i]) != NULL;
-                        as_user(0);
+                        base_fsuid(0, USER, USER);
                         if (ok && !open_shared(real[i], swhy, sizeof swhy)) {
                             ok = private[i] = base_path_has_prefix(real[i], home_dir) && strcmp(real[i], home_dir) != 0;
                             nprivate += private[i];
@@ -3023,7 +3020,6 @@ static int pointer_command(void)
                         refused = !ok;
                     }
                     if (refused) base_copy_z(why, sizeof why, _("Only files in the home folder can be dragged to other programs."));
-                    else if (nprivate > 0 && !wl_data_drag_start_key) { base_copy_z(why, sizeof why, _("The drag to other programs could not start.")); refused = 1; }
                     else if (nprivate > 0) {
                         /* Private home files go through the host document service (tools/DOCUMENTS.md). */
                         struct base_deadline connect_by = { CLOCK_MONOTONIC, base_monotonic_ms() + 5000 };
@@ -3042,9 +3038,9 @@ static int pointer_command(void)
                                 for (; i < n && nfds < DOCS_FDS_MAX && ok; i++) {
                                     if (!private[i]) continue;
                                     const char *name = base_name(real[i]);
-                                    as_user(1);
+                                    base_fsuid(1, USER, USER);
                                     int fd = open(real[i], O_PATH | O_CLOEXEC);
-                                    as_user(0);
+                                    base_fsuid(0, USER, USER);
                                     char at[64], now[PATH_MAX];
                                     snprintf(at, sizeof at, "/proc/self/fd/%d", fd);
                                     ssize_t r = fd >= 0 ? readlink(at, now, sizeof now - 1) : -1;
@@ -3108,9 +3104,9 @@ static int pointer_command(void)
                         size_t ksize = joined / 3 * 4 + sizeof DOCS_KEY_PREFIX + 8;
                         char *key = malloc(ksize);
                         refused = !key || docs_key_encode(paths, joined - 1, key, ksize) < 0 ||
-                                  wl_data_drag_start_key(uris, len, key, wl_data_press_serial(), docs_drag_ended, NULL) < 0;
+                                  wl_data_drag_start(uris, len, key, wl_data_press_serial(), docs_drag_ended, NULL) < 0;
                         free(key);
-                    } else if (!refused) refused = wl_data_drag_start(uris, len, wl_data_press_serial()) < 0;
+                    } else if (!refused) refused = wl_data_drag_start(uris, len, NULL, wl_data_press_serial(), NULL, NULL) < 0;
                     if (refused) {
                         if (!why[0]) base_copy_z(why, sizeof why, _("The drag to other programs could not start."));
                         if (docs_drag.fd >= 0) docs_drag_ended(0, NULL);
@@ -3497,13 +3493,13 @@ static int run_cmd(int cmd, void *arg)
         else base_path_parent(path, loc_dir, sizeof loc_dir);
         const char *origin = trash && f ? f->origin : NULL;
         usage = (struct tree_usage){ .max_children = 200000 };
-        if (is_dir) { as_user(1); nftw(path, count_one, 16, FTW_PHYS); as_user(0); }
+        if (is_dir) { base_fsuid(1, USER, USER); nftw(path, count_one, 16, FTW_PHYS); base_fsuid(0, USER, USER); }
         const struct tree_usage contents = usage;
         for (;;) {
             struct stat st = { 0 }, lst = { 0 };
             struct statx stx = { 0 };
             struct statvfs vfs = { 0 };
-            as_user(1);
+            base_fsuid(1, USER, USER);
             lstat(path, &lst);
             if (stat(path, &st) < 0) st = lst;
             if (S_ISLNK(lst.st_mode)) {
@@ -3513,7 +3509,7 @@ static int run_cmd(int cmd, void *arg)
             int has_btime = statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_BTIME, &stx) == 0 &&
                             (stx.stx_mask & STATX_BTIME) && stx.stx_btime.tv_sec > 0;
             int has_vfs = statvfs(path, &vfs) == 0 && vfs.f_blocks > 0;
-            as_user(0);
+            base_fsuid(0, USER, USER);
             char size[192], ondisk[64], dates[4][32], perm[16], owner_val[160], perm_val[64], fs_val[128] = "";
             text_human_size((long long)st.st_blocks * 512LL, ondisk, sizeof ondisk);
             if (is_dir) {
@@ -3583,9 +3579,9 @@ static int run_cmd(int cmd, void *arg)
                     if (*end || val > 07777UL) continue;
                     next = (mode_t)val;
                 }
-                as_user(1);
+                base_fsuid(1, USER, USER);
                 int ok = chmod(path, next) == 0;
-                as_user(0);
+                base_fsuid(0, USER, USER);
                 if (ok && f) { f->exec = regular && (next & 0111) != 0; f->mode = (f->mode & ~07777) | next; }
             } else {
                 int act = in.key == key ? in.action : key_list_action(key, mods);
@@ -3640,7 +3636,7 @@ static int run_cmd(int cmd, void *arg)
         if (u->kind == UNDO_COPY && confirm(CONFIRM, question) != 0) { report(0, _("Nothing undone.")); break; }
         int done = 0, failed = 0;
         copy_state(1); /* moved back across filesystems: copied whole or not at all */
-        as_user(1);
+        base_fsuid(1, USER, USER);
         for (int i = u->n - 1; i >= 0 && copying.stop == COPY_GOING; i--) {
             const struct undo_path *item = u->items[i];
             int ok;
@@ -3652,7 +3648,7 @@ static int run_cmd(int cmd, void *arg)
             else ok = (u->kind == UNDO_TRASH ? restore_file(item->to, item->from, item->info) : move_path(item->to, item->from)) == 0;
             done += ok; failed += !ok;
         }
-        as_user(0);
+        base_fsuid(0, USER, USER);
         copy_state(-1);
         /* TRANSLATORS: %s is the undone action, %d is the count of items undone. */
         report(failed != 0, failed ? P_("Undone: %s (%d item); some could not be (is something there now?).",
@@ -3691,7 +3687,7 @@ static int run_cmd(int cmd, void *arg)
             (rename ? !strcmp(name, initial) : !strcmp(name, ".") || !strcmp(name, ".."))) break;
         base_copy_z(keep, sizeof keep, name);
         if (rename) rename_unprotected = 0;
-        as_user(1);
+        base_fsuid(1, USER, USER);
         int ok = 0;
         if (base_path_join(path, sizeof path, P->cwd, keep) == 0) {
             if (rename) ok = base_path_join(target, sizeof target, P->cwd, initial) == 0 && rename_new(target, path) == 0;
@@ -3699,7 +3695,7 @@ static int run_cmd(int cmd, void *arg)
             else if (link) ok = symlink(target, path) == 0;
             else { int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644); if (fd >= 0) { close(fd); ok = 1; } }
         }
-        as_user(0);
+        base_fsuid(0, USER, USER);
         if (ok) {
             struct undo *u = undo_push(NULL, edit[kind].undo, NULL, NULL, NULL);
             undo_push(u, 0, rename ? target : NULL, path, NULL);
@@ -3718,7 +3714,7 @@ static int run_cmd(int cmd, void *arg)
             int idx[MAX_CLIP], n = targets(P, idx, -1), done = 0;
             char why[PATH_MAX + 64] = "";
             copy_state(1); /* back to another filesystem: whole or not at all */
-            as_user(1);
+            base_fsuid(1, USER, USER);
             for (int i = 0; i < n && copying.stop == COPY_GOING; i++) {
                 const struct file *f = &P->list[idx[i]];
                 char file[PATH_MAX], info[PATH_MAX];
@@ -3730,7 +3726,7 @@ static int run_cmd(int cmd, void *arg)
                     snprintf(why, sizeof why, _("cannot restore %s: %s"), f->origin, strerror(errno));
                 else done++;
             }
-            as_user(0);
+            base_fsuid(0, USER, USER);
             copy_state(-1);
             if (why[0])
                 /* TRANSLATORS: %d is the count restored, %s is why another item could not be restored. */
@@ -3748,14 +3744,14 @@ static int run_cmd(int cmd, void *arg)
         if (n == 1) snprintf(question, sizeof question, _("Delete %s permanently?"), shown_name(&P->list[idx[0]]));
         else snprintf(question, sizeof question, P_("Delete the %d marked item permanently?", "Delete the %d marked items permanently?", n), n);
         if (confirm(CONFIRM, question) != 0) { report(0, _("Nothing deleted.")); break; }
-        as_user(1);
+        base_fsuid(1, USER, USER);
         for (int i = 0; i < n; i++) {
             char path[PATH_MAX], info[PATH_MAX];
             const struct file *f = &P->list[idx[i]];
             if (item_path(P, idx[i], path, sizeof path) < 0 || base_remove_tree(path) != 0) failed++;
             else if (f->troot && trash_paths(f->troot, f->name, NULL, info, sizeof info) == 0) unlink(info);
         }
-        as_user(0);
+        base_fsuid(0, USER, USER);
         report(failed != 0, failed ? P_("Deleted %d item; some could not be deleted.", "Deleted %d items; some could not be deleted.", n - failed)
                                    : P_("Deleted %d item.", "Deleted %d items.", n - failed), n - failed);
         reload_all();
@@ -3764,9 +3760,9 @@ static int run_cmd(int cmd, void *arg)
     case CMD_WALLPAPER: {
         char path[PATH_MAX], type[128];
         if (P->list[P->sel].dir || is_trash(P)) break;
-        as_user(1);
+        base_fsuid(1, USER, USER);
         int ok = item_path(P, P->sel, path, sizeof path) == 0 && open_type(path, type, sizeof type) == 0;
-        as_user(0);
+        base_fsuid(0, USER, USER);
         if (!ok || strncmp(type, "image/", 6) != 0) report(1, _("w makes an image the wallpaper; %s is not one."), P->list[P->sel].name);
         else if (rc_set("wallpaper", path) < 0) report(1, _("Cannot write %s."), RC_CONF);
         else report(0, _("Wallpaper: %s; the shared display shows it when it is next shown."), P->list[P->sel].name);
@@ -3777,7 +3773,7 @@ static int run_cmd(int cmd, void *arg)
         if (is_trash(P)) {
             char roots[16][PATH_MAX], question[128];
             int count = 0, failed = 0;
-            as_user(1);
+            base_fsuid(1, USER, USER);
             int n = trash_dirs(NULL, 0, roots, 16);
             for (int r = 0; r < n; r++) {
                 char infos[PATH_MAX];
@@ -3785,12 +3781,12 @@ static int run_cmd(int cmd, void *arg)
                 while (next_dir_entry(d)) count++;
                 if (d) closedir(d);
             }
-            as_user(0);
+            base_fsuid(0, USER, USER);
             if (count == 0) { report(0, _("The Trash is empty.")); break; }
             snprintf(question, sizeof question,
                      P_("Empty the Trash: delete its %d item permanently?", "Empty the Trash: delete its %d items permanently?", count), count);
             if (confirm(CONFIRM, question) != 0) { report(0, _("Nothing deleted.")); break; }
-            as_user(1);
+            base_fsuid(1, USER, USER);
             for (int r = 0; r < n; r++) {
                 for (int k = 0; k < 2; k++) {
                     char sub[PATH_MAX];
@@ -3802,7 +3798,7 @@ static int run_cmd(int cmd, void *arg)
                     if (d) closedir(d);
                 }
             }
-            as_user(0);
+            base_fsuid(0, USER, USER);
             report(failed != 0, failed ? _("The Trash is emptied, but for what could not be deleted.") : _("The Trash is empty."));
             reload_all();
         } else if (selected_drive(path, sizeof path)) {
@@ -3890,9 +3886,9 @@ static int files_session(const char *dir, const char *keep, const char *type,
             char path[PATH_MAX], real[PATH_MAX], fdir[PATH_MAX];
             struct stat st;
             if (open_normalize(folder, path, sizeof path) == 0) {
-                as_user(1);
+                base_fsuid(1, USER, USER);
                 int ok = realpath(path, real) != NULL && stat(real, &st) == 0;
-                as_user(0);
+                base_fsuid(0, USER, USER);
                 if (!ok || !base_path_has_prefix(real, home)) {
                     report(1, _("Only the home (%s) is shown for a container."), home);
                 } else {
@@ -4125,9 +4121,9 @@ static int files_session(const char *dir, const char *keep, const char *type,
                 go(path, NULL);
             } else if (pick_type) {
                 char ptype[OPEN_TYPE];
-                as_user(1);
+                base_fsuid(1, USER, USER);
                 int ok = open_type(path, ptype, sizeof ptype) == 0;
-                as_user(0);
+                base_fsuid(0, USER, USER);
                 if (!ok || strncmp(ptype, pick_type, strlen(pick_type)) != 0) {
                     /* TRANSLATORS: first %s is a file name, second %s is a MIME type prefix (e.g. "image/"). */
                     report(1, _("%s cannot be chosen here: not %s*."), P->list[P->sel].name, pick_type);

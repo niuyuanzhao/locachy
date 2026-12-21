@@ -7,6 +7,7 @@
 #include "i18n-stub.h"
 #include "../progs/edit-filesearch.c"
 #include <assert.h>
+#include <sys/wait.h>
 #include <time.h>
 
 static char root[256];
@@ -44,15 +45,15 @@ static struct edit_filesearch *start(struct edit_filesearch_options o)
 static void finish(struct edit_filesearch *s)
 {
     assert(s); double deadline = now() + 15;
-    while (!edit_filesearch_done(s) && now() < deadline) {
+    pid_t pid = ((struct edit_filesearch_state *)s)->child.pid;
+    while (!s->done && now() < deadline) {
         double before = now(); (void)edit_filesearch_read(s);
         CHECK(now() - before < 0.2);
-        struct pollfd p = {edit_filesearch_fd(s), POLLIN, 0}; (void)poll(&p, 1, 5);
+        struct pollfd p = {s->fd, POLLIN, 0}; (void)poll(&p, 1, 5);
     }
-    CHECK(edit_filesearch_done(s));
-    /* Completion also kills/reaps the worker; retaining results leaks no child. */
-    (void)edit_filesearch_read(s);
-    CHECK(s->pid == 0 && edit_filesearch_fd(s) == -1);
+    CHECK(s->done && s->fd == -1);
+    /* Retaining results does not retain an owned child. */
+    if (pid > 0) CHECK(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
 }
 static size_t hits(struct edit_filesearch *s, const char *rel)
 {
@@ -75,7 +76,7 @@ static void fixtures(void)
     file_bytes("utf16.txt", utf16, sizeof utf16 - 1, 0644);
     file_bytes("locked.txt", "needle forbidden\n", 17, 0000);
     char p[1024]; name(p, sizeof p, "root-only.txt");
-    int fd = open(p, O_CREAT | O_WRONLY, 0640); assert(fd >= 0); assert(write(fd, "needle root\n", 12) == 12); close(fd);
+    int fd = open(p, O_CREAT | O_WRONLY, 0600); assert(fd >= 0); assert(write(fd, "needle root\n", 12) == 12); close(fd);
     assert(chown(p, 0, 0) == 0);
     name(p, sizeof p, "sub/loop"); assert(symlink("..", p) == 0);
     name(p, sizeof p, "alias.txt"); assert(symlink("a.txt", p) == 0);
@@ -86,9 +87,10 @@ static void fixtures(void)
 }
 static void test_tree(void)
 {
-    struct edit_filesearch_options o = options("needle"); o.exclude = "omit/;root-only.txt";
+    struct edit_filesearch_options o = options("needle"); o.exclude = "omit/";
     struct edit_filesearch *s = start(o); finish(s);
     CHECK(!*s->error); CHECK(hits(s, "a.txt") == 3); CHECK(hits(s, "sub/c.txt") == 1);
+    CHECK(!hits(s, "root-only.txt"));
     CHECK(!hits(s, "b.c") && !hits(s, "omit/o.txt") && !hits(s, ".dot.txt") && !hits(s, "alias.txt"));
     CHECK(!hits(s, "nul.txt") && !hits(s, "control.txt") && !hits(s, "locked.txt"));
     CHECK(hits(s, "utf16.txt") == 1); CHECK(s->stats.binary == 2); CHECK(s->stats.errors >= 1);
@@ -126,6 +128,10 @@ static void test_replacement(void)
     /* Preparing has not saved anything. Explicit file_save preserves CRLF. */
     char *text = NULL; size_t len; struct file_format f; uint8_t d[20];
     CHECK(user_snapshot(path, &text, &len, &f, d) == 0); CHECK(!strcmp(text, "foo12 foo34\nfoo56\n")); free(text);
+    char restricted[1024]; name(restricted, sizeof restricted, "root-only.txt");
+    text = NULL;
+    CHECK(user_snapshot(restricted, &text, &len, &f, d) == EACCES && !text);
+    free(text);
     struct stat st; char final[4096];
     CHECK(file_save(path, p.text, p.length, &p.format, &st, final, sizeof final, d) == 0);
     CHECK(edit_filesearch_plan_validate(&p, NULL, 0) == ESTALE);
@@ -289,29 +295,32 @@ static void test_protocol(void)
 {
     for (int fragment = 1; fragment <= 83; fragment++) {
         int pair[2]; assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
-        struct edit_filesearch *s = calloc(1, sizeof *s); assert(s); s->fd = pair[0];
-        int fl = fcntl(s->fd, F_GETFL); assert(fcntl(s->fd, F_SETFL, fl | O_NONBLOCK) == 0);
-        unsigned char wire[125] = {0};
-        put32(wire, 88); wire[4] = MSG_MATCH; put32(wire + 6, 5); put32(wire + 10, 1);
-        put64(wire + 14, 0); put64(wire + 22, 1); put64(wire + 30, 1); put64(wire + 38, 1);
-        memcpy(wire + 86, "/test", 5); wire[91] = 'x';
-        put32(wire + 92, 29); /* Intentionally malformed completion size. */
-        wire[96] = MSG_DONE;
-        size_t offset = 0;
-        while (offset < 92) {
-            size_t n = (size_t)fragment; if (n > 92 - offset) n = 92 - offset;
+        struct edit_filesearch_state *state = calloc(1, sizeof *state); assert(state);
+        struct edit_filesearch *s = &state->search; s->fd = pair[0];
+        const struct match_record match = { .end = 1, .line = 1, .column = 1, .path_len = 5, .preview_len = 1 };
+        const struct frame_header header = { sizeof match + 6, MSG_MATCH };
+        unsigned char wire[sizeof header + sizeof match + 6];
+        memcpy(wire, &header, sizeof header);
+        memcpy(wire + sizeof header, &match, sizeof match);
+        memcpy(wire + sizeof header + sizeof match, "/testx", 6);
+        for (size_t offset = 0; offset < sizeof wire;) {
+            size_t n = sizeof wire - offset; if (n > (size_t)fragment) n = (size_t)fragment;
             assert(base_write_all(pair[1], wire + offset, n, 1) == 0); (void)edit_filesearch_read(s); offset += n;
         }
         CHECK(s->count == 1 && !strcmp(s->matches[0].path, "/test") && !strcmp(s->matches[0].preview, "x"));
-        assert(base_write_all(pair[1], wire + 92, 33, 1) == 0); CHECK(edit_filesearch_read(s) == -1); CHECK(*s->error);
+        assert(frame(pair[1], MSG_DONE, &header, sizeof header) == 0); /* Wrong completion size. */
+        CHECK(edit_filesearch_read(s) == -1 && *s->error);
         close(pair[1]); edit_filesearch_free(s);
     }
-    int pair[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-    struct edit_filesearch *s = calloc(1, sizeof *s); assert(s); s->fd = pair[0];
-    unsigned char header[4]; put32(header, FRAME_MAX + 1); assert(base_write_all(pair[1], header, 4, 1) == 0);
-    CHECK(edit_filesearch_read(s) == -1); close(pair[1]); edit_filesearch_free(s);
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0); s = calloc(1, sizeof *s); assert(s); s->fd = pair[0];
-    put32(header, 10); assert(base_write_all(pair[1], header, 4, 1) == 0); close(pair[1]); CHECK(edit_filesearch_read(s) == -1); edit_filesearch_free(s);
+    const uint32_t invalid[] = { FRAME_MAX + 1, 10 };
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++) {
+        int pair[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        struct edit_filesearch_state *state = calloc(1, sizeof *state); assert(state);
+        struct edit_filesearch *s = &state->search; s->fd = pair[0];
+        struct frame_header header = { invalid[i], MSG_MATCH };
+        assert(base_write_all(pair[1], &header, sizeof header, 1) == 0);
+        close(pair[1]); CHECK(edit_filesearch_read(s) == -1 && *s->error); edit_filesearch_free(s);
+    }
     puts("PASS framed transport fragmentation (1..83 bytes), malformed/oversized/truncated frames");
 }
 static void test_cancellation(void)
@@ -321,7 +330,8 @@ static void test_cancellation(void)
     struct edit_search_source source = {"/fixture-only-many-matches.txt", text, 8U * 1024U * 1024U};
     struct edit_filesearch_options o = options("x"); o.sources = &source; o.nsources = 1;
     for (int i = 0; i < 20; i++) {
-        double before = now(); struct edit_filesearch *s = start(o); pid_t pid = s->pid;
+        double before = now(); struct edit_filesearch *s = start(o);
+        pid_t pid = ((struct edit_filesearch_state *)s)->child.pid;
         (void)edit_filesearch_read(s); edit_filesearch_free(s);
         CHECK(now() - before < 0.5); CHECK(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
     }

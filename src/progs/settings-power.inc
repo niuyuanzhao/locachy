@@ -24,17 +24,10 @@ enum {
     SETTINGS_CHART_DISCHARGE_RGB = 0x5DADE2, SETTINGS_CHART_HANDOFF_RGB = 0xC39BD3,
 };
 
-static uint32_t settings_report_rgb(enum theme_role role)
-{
-    switch (role) {
-    case THEME_DIM: return DIM;
-    case THEME_SUCCESS: return theme_rgb(role, SETTINGS_SUCCESS_RGB);
-    case THEME_WARNING: return theme_rgb(role, SETTINGS_WARNING_RGB);
-    case THEME_ERROR: return theme_rgb(role, SETTINGS_ERROR_RGB);
-    case THEME_ACCENT_TEXT: return theme_ansi(13, SETTINGS_CHART_HANDOFF_RGB);
-    default: return FG;
-    }
-}
+static const uint32_t settings_legacy_role[THEME_ROLE_COUNT] = {
+    [THEME_FG] = 0xD0D0D0, [THEME_DIM] = 0x808890,
+    [THEME_SUCCESS] = SETTINGS_SUCCESS_RGB, [THEME_WARNING] = SETTINGS_WARNING_RGB, [THEME_ERROR] = SETTINGS_ERROR_RGB,
+};
 
 static struct bat_device power_devs[BAT_MAX_DEVICES];
 static struct power_supply_ac power_ac;
@@ -193,7 +186,7 @@ static const char *power_state_label(const char *status)
         { "Charging", N_("Charging") }, { "Discharging", N_("Discharging") }, { "Full", N_("Full") },
         { "Not charging", N_("Not charging") }, { "Idle", N_("Idle") }, { "Removed", N_("Removed (spare)") },
     };
-    const char *label = base_label_lookup(tbl, sizeof tbl / sizeof *tbl, status, NULL);
+    const char *label = status ? base_label_lookup(tbl, sizeof tbl / sizeof *tbl, status, NULL) : NULL;
     return label ? _(label) : status && *status ? status : _("Unknown");
 }
 
@@ -274,11 +267,8 @@ enum power_model_state { MODEL_UNKNOWN, MODEL_MISSING, MODEL_RESIDUAL, MODEL_REA
 /* Only the helper checks the artifacts and verifies their hashes. */
 static enum power_model_state power_model_status(void)
 {
-    if (access(LOCACHY_BATTERY_MODEL, X_OK) != 0) return MODEL_UNKNOWN;
-    char buf[4096] = "";
-    char *const argv[] = { LOCACHY_BATTERY_MODEL, "status", "--json", NULL };
-    if (run_command_status(argv, buf, sizeof buf, 5000) != 0 || !buf[0]) return MODEL_UNKNOWN;
-    struct json_object *root = jobj_parse_object(buf);
+    char buf[4096];
+    struct json_object *root = status_json(LOCACHY_BATTERY_MODEL, buf, sizeof buf, 5000);
     const char *state = jobj_str(root, "state", "");
     enum power_model_state status = !strcmp(state, "ready") ? MODEL_READY :
                                     !strcmp(state, "missing") ? MODEL_MISSING :
@@ -313,11 +303,10 @@ static void power_model_job(int remove)
         set_notice(_("Adaptive charging model is already installed."));
         return;
     }
-    if (submit_job(remove ? "battery-model-remove" : "battery-model-fetch", NULL, &bat_model_job,
+    (void)submit_job(remove ? "battery-model-remove" : "battery-model-fetch", NULL, &bat_model_job,
                    remove ? _("Could not remove adaptive charging model: %s") : status == MODEL_UNKNOWN ?
                    _("Model status unknown. Could not start model download: %s") :
-                   _("Could not start model download: %s"), NULL) < 0) return;
-    set_notice(remove ? _("Removing adaptive charging model in background.") : status == MODEL_UNKNOWN ?
+                   _("Could not start model download: %s"), NULL, remove ? _("Removing adaptive charging model in background.") : status == MODEL_UNKNOWN ?
                _("Model status unknown. Downloading adaptive charging model in background.") :
                _("Downloading adaptive charging model in background."));
 }
@@ -541,6 +530,21 @@ static void power_kv_add(struct power_details *d, const char *k, int present, en
     va_list ap; va_start(ap, fmt); vsnprintf(e->v, sizeof e->v, fmt, ap); va_end(ap);
 }
 
+enum power_limit_context { POWER_LIMIT_MANUAL, POWER_LIMIT_REPORT, POWER_LIMIT_ESTIMATE };
+
+static void power_effective_limits(const struct bat_device *b, enum power_limit_context ctx, int *start, int *end)
+{
+    int hi = rc_bat_end >= 20 ? rc_bat_end : 100;
+    if (ctx != POWER_LIMIT_MANUAL) {
+        int slot = power_charge_slot_for(b);
+        int actual = slot >= 0 ? power_charge.slots[slot].actual_end : 0;
+        if (actual > 0 && (ctx != POWER_LIMIT_ESTIMATE || actual < 100)) hi = actual;
+        else if (ctx == POWER_LIMIT_ESTIMATE && power_charge_managed()) hi = 100;
+    }
+    if (start) *start = rc_bat_start >= 0 && rc_bat_start < hi ? rc_bat_start : bat_default_start(hi);
+    *end = hi;
+}
+
 static void power_build_details(struct power_details *d, const struct bat_device *b)
 {
     char eta[48] = "";
@@ -550,12 +554,8 @@ static void power_build_details(struct power_details *d, const struct bat_device
         else if (strcmp(b->status, "Charging") == 0 && b->energy_full_wh > b->energy_now_wh) {
             double target_wh = b->energy_full_wh;
             int cap_pct = b->has_end_thresh && b->end_thresh > 0 && b->end_thresh < 100 ? b->end_thresh : -1;
-            if (cap_pct < 0 && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) {
-                int si = power_charge_slot_for(b);
-                if (si >= 0 && power_charge.slots[si].actual_end > 0 && power_charge.slots[si].actual_end < 100)
-                    cap_pct = power_charge.slots[si].actual_end;
-                else if (!power_charge_managed() && rc_bat_end >= 20 && rc_bat_end < 100) cap_pct = rc_bat_end;
-            }
+            if (cap_pct < 0 && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR)
+                power_effective_limits(b, POWER_LIMIT_ESTIMATE, NULL, &cap_pct);
             if (cap_pct > 0 && cap_pct < 100) {
                 double capped = b->energy_full_wh * (cap_pct / 100.0);
                 if (capped > b->energy_now_wh) target_wh = capped;
@@ -606,10 +606,8 @@ static void power_build_details(struct power_details *d, const struct bat_device
         power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("start %d%%, stop %d%%"),
                      b->start_thresh, b->has_end_thresh ? b->end_thresh : 100);
     } else if (bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) {
-        int si = power_charge_slot_for(b);
-        int eff_end = (si >= 0 && power_charge.slots[si].actual_end > 0)
-                      ? power_charge.slots[si].actual_end : (rc_bat_end >= 20 ? rc_bat_end : 100);
-        int eff_start = (rc_bat_start >= 0 && rc_bat_start < eff_end) ? rc_bat_start : bat_default_start(eff_end);
+        int eff_start, eff_end;
+        power_effective_limits(b, POWER_LIMIT_REPORT, &eff_start, &eff_end);
         const char *mode = b->charge_behaviour == BAT_BEHAV_INHIBIT ? _("inhibited") : _("auto");
         if (eff_end < 100) power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("software %d%%–%d%% (%s, while running)"), eff_start, eff_end, mode);
         else power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("software (%s, no cap)"), mode);
@@ -655,13 +653,11 @@ static void power_copy_report(void)
     free(text);
 }
 
-static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg)
+static void power_curves_body(struct ui_rect area, int focused, void *arg)
 {
-    (void)app; (void)arg;
+    (void)focused; (void)arg;
+    int cols = area.cols, rows = area.row + area.rows + 2;
     power_detail_max = 0;
-    screen_fill(0, 0, cols, rows, BG);
-    screen_bar(_("settings — Power & Battery"), NULL);
-    settings_back_button(rows - 1);
     if (cols < 36 || rows < 14) {
         power_detail_scroll = 0;
         screen_text(1, 2, _("Window too small for battery curves."), FG, BG);
@@ -679,7 +675,7 @@ static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg
         else if (b->model[0]) snprintf(tab, sizeof tab, " %s (%.14s) %d%% ", b->name, b->model, b->capacity_pct);
         else snprintf(tab, sizeof tab, " %s %d%% ", b->name, b->capacity_pct);
         int nx = power_pill(x, 2, cols - 20, tab, PHIT_DEV + i, i == power_sel_dev,
-                            settings_report_rgb(b->is_offline_pack ? THEME_WARNING : THEME_FG));
+                            b->is_offline_pack ? theme_rgb(THEME_WARNING, SETTINGS_WARNING_RGB) : FG);
         if (nx == x) break;
         x = nx;
     }
@@ -687,7 +683,7 @@ static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg
     if (power_ac.online && power_ac.voltage_v > 0) snprintf(ac_tag, sizeof ac_tag, _("AC: On (%.1f V)"), power_ac.voltage_v);
     else snprintf(ac_tag, sizeof ac_tag, "%s", power_ac.online ? _("AC: Online") : _("AC: Offline"));
     int acw = ui_cells(ac_tag);
-    if (cols - 2 - acw > x) screen_text(cols - 2 - acw, 2, ac_tag, settings_report_rgb(power_ac.online ? THEME_SUCCESS : THEME_DIM), BG);
+    if (cols - 2 - acw > x) screen_text(cols - 2 - acw, 2, ac_tag, power_ac.online ? theme_rgb(THEME_SUCCESS, SETTINGS_SUCCESS_RGB) : DIM, BG);
     x = 2;
     const char *modes[] = { _(" Charge (%) "), _(" Power (W) ") };
     for (int m = 0; m < 2; m++) x = power_pill(x, 3, cols - 2, modes[m], PHIT_MODE + m, power_mode == m, FG);
@@ -753,9 +749,9 @@ static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg
             else if (gap_kind == 2)
                 snprintf(hdr, sizeof hdr, _("Cursor %s: [%s — last %d.%d%%]"), tstr, _("Removed from slot"), cs.decipct / 10, cs.decipct % 10);
             else {
-                const char *st = cs.state == 'C' ? _("Charging") : cs.state == 'D' ? _("Discharging") :
-                    cs.state == 'F' ? _("Full") : cs.state == 'N' ? _("Not charging") :
-                    cs.state == 'R' ? _("Removed from slot") : _("Unknown");
+                const char *raw = cs.state == 'C' ? "Charging" : cs.state == 'D' ? "Discharging" :
+                    cs.state == 'F' ? "Full" : cs.state == 'N' ? "Not charging" : NULL;
+                const char *st = cs.state == 'R' ? _("Removed from slot") : power_state_label(raw);
                 snprintf(hdr, sizeof hdr, _("Cursor %s: %d.%d%%  %.2f W  %.2f V  [%s%s]"),
                          tstr, cs.decipct / 10, cs.decipct % 10, (double)cs.power_mw / 1000.0,
                          (double)cs.voltage_mv / 1000.0, st, gap_kind == 1 ? _(" — sleep/off gap") : "");
@@ -815,7 +811,8 @@ static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg
             ui_kv_draw(&(struct ui_kv_row){ .value = titles[i], .kind = UI_KV_HEADING }, (struct ui_rect){ col, det_top, width, 1 }, FG, BG, NULL);
             for (int r = 0, j = bounds[i] + power_detail_scroll; r < det_rows - 1 && j < bounds[i + 1]; r++, j++) {
                 ui_draw_fit(col, det_top + r + 1, d.rows[j].k, kw, 1, DIM, BG);
-                ui_draw_fit(col + kw + 1, det_top + r + 1, d.rows[j].v, width - kw - 1, 0, settings_report_rgb(d.rows[j].role), BG);
+                ui_draw_fit(col + kw + 1, det_top + r + 1, d.rows[j].v, width - kw - 1, 0, d.rows[j].role == THEME_ACCENT_TEXT ? theme_ansi(13, SETTINGS_CHART_HANDOFF_RGB) :
+                            theme_rgb(d.rows[j].role, settings_legacy_role[d.rows[j].role]), BG);
             }
         }
     }
@@ -825,7 +822,6 @@ static void power_curves_frame(struct ui_app *app, int cols, int rows, void *arg
     screen_text(2, rows - 3, cols < 72 ? _("m: %/W  1-6: span  Arrows: cursor  r: refresh  Esc: back") :
                 _("m: %/W   1-6: span   Left/Right: cursor   Tab: pack   r: refresh   Ctrl+C: copy   Esc: back"),
                 DIM, BG);
-    screen_text(2, rows - 2, _(notice), ACCENT, BG);
 }
 
 static int power_curves_wake(struct ui_app *app, enum ui_wake_reason why, const struct pollfd *fds, size_t n, void *arg)
@@ -845,7 +841,7 @@ static int power_curves_input(struct ui_app *app, const struct ui_input *in, voi
         const struct ui_pointer ptr = in->pointer;
         enum ui_pointer_kind kind = in->pointer_kind;
         if (!ptr.event) return UI_APP_TAKEN;
-        if (settings_back_clicked(ptr.event)) return UI_APP_BACK;
+        if (ptr.hit == UI_APP_HIT_BUTTON && ptr.event->pressed && ptr.event->button == BTN_LEFT) return UI_APP_PASS;
         if (kind == UI_POINTER_SCROLL && ptr.event->wheel) {
             int old = power_detail_scroll;
             power_detail_scroll = base_clamp(old - ptr.event->wheel, 0, power_detail_max);
@@ -906,9 +902,10 @@ static void power_curves_page(void)
     power_refresh_devices();
     if (power_sel_dev >= npower_devs) power_sel_dev = 0;
     power_load_selected_history(POWER_HISTORY_ONLY);
-    struct ui_app app = { .custom_frame = 1, .esc_back = 1, .timeout_ms = 5000,
-                          .on_frame = power_curves_frame, .on_input = power_curves_input,
-                          .on_wake = power_curves_wake, .on_help = pick_wrap_help };
-    if (ui_app_run(&app) == UI_APP_QUIT) closing = 1;
-    else if (!closing) notice[0] = '\0';
+    const struct ui_app_button back = { 0, _("Esc: back"), 0 };
+    struct ui_app app = { .bar_title = _("settings — Power & Battery"), .content_top = 2, .reserve_notice = 1,
+        .esc_back = 1, .timeout_ms = 5000, .draw_body = power_curves_body, .notice = notice,
+        .buttons = &back, .nbuttons = 1, .on_input = power_curves_input, .on_wake = power_curves_wake,
+        .on_event = settings_subpage_back };
+    if (settings_app_run(&app) != UI_APP_QUIT && !closing) notice[0] = '\0';
 }

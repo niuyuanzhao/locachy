@@ -1,6 +1,8 @@
 /* Local operator control and paired TLS transport for peripheral adapters. */
-#include "base.h"
+#include "file-io.h"
+#include "internal.h"
 #include "json-helpers.h"
+#include "tls.h"
 #include "periph-internal.h"
 
 #include <arpa/inet.h>
@@ -76,29 +78,35 @@ struct peer {
     uint16_t slot, wire_slot;
     char dev_id[PERIPH_ID_MAX];
     struct periph_cam_mode mode;
-    struct periph_hid_export *hid_export;
-    struct periph_hid_import *hid_import;
+    struct hid_session *hid;
     struct periph_cam_export *cam_export;
     struct periph_cam_import *cam_import;
 };
 
 static struct daemon {
     const char *store, *sock, *state, *pid, *meta, *sysfs, *dev, *test, *mock_hid;
+    const struct periph_cam_dev *mock_cam;
     char port_path[PATH_MAX];
     unsigned share;
     uint16_t port;
     uid_t primary_uid;
     uint64_t next_generation;
     int64_t refusal_logged;
-    int mock_cam, stop, reload, dirty, ping_ms;
+    int stop, reload, dirty, ping_ms;
     int control, sig, route, listeners[LISTENER_MAX];
     SSL_CTX *server;
     struct peer peers[PEER_MAX];
 } d;
 
-static const char alpn[] = LOCACHY_PERIPH_ALPN;
+static const struct { unsigned char length, name[sizeof LOCACHY_PERIPH_ALPN]; } alpn = {
+    sizeof LOCACHY_PERIPH_ALPN - 1, LOCACHY_PERIPH_ALPN
+};
 static const char lowercase_hex[] = "0123456789abcdef";
-static const struct periph_cam_mode mock_mode = { PERIPH_CAM_FMT_YUYV, 64, 48, 30 };
+enum { MOCK_CAM_WIDTH = 64, MOCK_CAM_HEIGHT = 48, MOCK_CAM_BYTES = MOCK_CAM_WIDTH * MOCK_CAM_HEIGHT * 2 };
+static const struct periph_cam_dev mock_camera = {
+    .id = "cam-test", .name = "Test Camera", .nmodes = 1,
+    .modes = { { PERIPH_CAM_FMT_YUYV, MOCK_CAM_WIDTH, MOCK_CAM_HEIGHT, 30 } },
+};
 
 static const char *env_default(const char *name, const char *fallback)
 {
@@ -142,15 +150,13 @@ static int64_t realtime_ns(void)
     return clock_gettime(CLOCK_REALTIME, &ts) ? 0 : (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
-static int live(const struct peer *p) { return p->fd >= 0 && p->phase == STREAM; }
-
 static void status_text(char *out, size_t size, int file)
 {
     unsigned n[2][2] = {{0}}, total = 0;
     const char *peer = "";
     for (size_t i = 0; i < ARRAY_LEN(d.peers); i++) {
         const struct peer *p = &d.peers[i];
-        if (!live(p)) continue;
+        if (p->fd < 0 || p->phase != STREAM) continue;
         n[p->outgoing][p->kind == CAMERA]++;
         total++;
         peer = p->record.name;
@@ -194,12 +200,11 @@ static void ctl_reply(int fd, const char *text)
 static void peer_close(struct peer *p, const char *reason)
 {
     if (p->fd < 0) return;
-    if (live(p)) {
+    if (p->phase == STREAM) {
         d.dirty = 1;
         if (reason) fprintf(stderr, "periphd: slot %u (%s): %s\n", p->slot, p->record.id, reason);
     }
-    periph_hid_export_close(p->hid_export);
-    periph_hid_import_close(p->hid_import);
+    periph_hid_close(p->hid);
     periph_cam_export_close(p->cam_export);
     periph_cam_import_close(p->cam_import);
     if (p->ctl >= 0) {
@@ -324,20 +329,6 @@ done:
 static int chain_ok(int ok, X509_STORE_CTX *ctx) { (void)ok; (void)ctx; return 1; }
 static int no_passphrase(char *buf, int size, int writing, void *arg) { (void)buf; (void)size; (void)writing; (void)arg; return 0; }
 
-static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *len,
-                       const unsigned char *wire, unsigned int n, void *arg)
-{
-    (void)ssl; (void)arg;
-    while (n) {
-        unsigned int k = *wire++;
-        if (k >= n) break;
-        if (k == sizeof alpn - 1 && !memcmp(wire, alpn, k)) { *out = wire; *len = (unsigned char)k; return SSL_TLSEXT_ERR_OK; }
-        wire += k;
-        n -= k + 1;
-    }
-    return SSL_TLSEXT_ERR_ALERT_FATAL;
-}
-
 static SSL_CTX *tls_context(int dir, int server, int bundle)
 {
     ERR_clear_error();
@@ -361,12 +352,8 @@ static SSL_CTX *tls_context(int dir, int server, int bundle)
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET | SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    if (server) SSL_CTX_set_alpn_select_cb(ctx, select_alpn, NULL);
-    else {
-        unsigned char wire[sizeof alpn] = { sizeof alpn - 1 };
-        memcpy(wire + 1, alpn, sizeof alpn - 1);
-        if (SSL_CTX_set_alpn_protos(ctx, wire, sizeof wire)) { SSL_CTX_free(ctx); return NULL; }
-    }
+    if (server) SSL_CTX_set_alpn_select_cb(ctx, base_tls_alpn_select, (void *)&alpn);
+    else if (SSL_CTX_set_alpn_protos(ctx, (const unsigned char *)&alpn, sizeof alpn - 1)) { SSL_CTX_free(ctx); return NULL; }
     return ctx;
 }
 
@@ -376,7 +363,7 @@ static int pin_peer(struct peer *p)
     unsigned int n;
     SSL_get0_alpn_selected(p->ssl, &selected, &n);
     X509 *cert = SSL_get0_peer_certificate(p->ssl);
-    if (!cert || n != sizeof alpn - 1 || memcmp(selected, alpn, n) || SSL_session_reused(p->ssl)) return -1;
+    if (!cert || n != alpn.length || memcmp(selected, alpn.name, n) || SSL_session_reused(p->ssl)) return -1;
     uint8_t pin[EVP_MAX_MD_SIZE];
     if (!X509_digest(cert, EVP_sha256(), pin, &n) || n != sizeof p->record.pin) return -1;
     if (p->outgoing) return CRYPTO_memcmp(pin, p->record.pin, n) ? -1 : 0;
@@ -531,10 +518,9 @@ static void put_hid(struct json_object *res, const struct periph_hid_dev *h)
         const int flags[] = { p->accel, p->timestamp };
         json_object_object_add(o, "name", json_object_new_string(p->name));
         for (unsigned code = 0; code < KEY_CNT; code++)
-            if (p->keys[code / PERIPH_LONG_BITS] >> (code % PERIPH_LONG_BITS) & 1)
-                json_object_array_add(keys, json_object_new_int64(code));
+            if (base_input_bit(p->keys, code)) json_object_array_add(keys, json_object_new_int64(code));
         for (unsigned code = 0; code < ABS_CNT; code++) {
-            if (!(p->abs[code / PERIPH_LONG_BITS] >> (code % PERIPH_LONG_BITS) & 1)) continue;
+            if (!base_input_bit(p->abs, code)) continue;
             const struct input_absinfo *a = &p->absinfo[code];
             const int32_t values[] = { a->value, a->minimum, a->maximum, a->fuzz, a->flat, a->resolution };
             struct json_object *axis = json_object_new_object();
@@ -566,13 +552,6 @@ static int scan_hid(struct periph_hid_dev out[PERIPH_MAX_DEVS])
     return valid ? 1 : -1;
 }
 
-static int scan_cam(struct periph_cam_dev out[PERIPH_MAX_DEVS])
-{
-    if (!d.mock_cam) return periph_cam_scan(d.dev, out, PERIPH_MAX_DEVS);
-    out[0] = (struct periph_cam_dev){ .id = "cam-test", .name = "Test Camera", .modes = { mock_mode }, .nmodes = 1 };
-    return 1;
-}
-
 static struct json_object *devices(unsigned scopes)
 {
     struct json_object *a = json_object_new_array();
@@ -588,7 +567,7 @@ static struct json_object *devices(unsigned scopes)
     }
     if (scopes & SCOPE_CAM) {
         struct periph_cam_dev cam[PERIPH_MAX_DEVS];
-        for (int i = 0, n = scan_cam(cam); i < n; i++) {
+        for (int i = 0, n = periph_cam_scan(d.dev, d.mock_cam, cam, PERIPH_MAX_DEVS); i < n; i++) {
             struct json_object *j = json_object_new_object(), *modes = json_object_new_array();
             json_object_object_add(j, "kind", json_object_new_string(kind_names[CAMERA]));
             json_object_object_add(j, "id", json_object_new_string(cam[i].id));
@@ -625,14 +604,6 @@ static int format_devices(struct json_object *a, char *out, size_t cap)
         used += (size_t)n;
     }
     return 0;
-}
-
-static void start_stream(struct peer *p)
-{
-    p->phase = STREAM;
-    p->next_ping = base_monotonic_ms();
-    d.dirty = 1;
-    update_state();
 }
 
 static int control_frame(struct peer *p, struct json_object *j)
@@ -672,7 +643,7 @@ static int control_frame(struct peer *p, struct json_object *j)
         p->missed_pongs = 0; /* Any answer shows the peer is still processing. */
         return 0;
     }
-    if (!strcmp(type, "detach") && live(p)) return 1;
+    if (!strcmp(type, "detach") && p->phase == STREAM) return 1;
     if (!p->outgoing) {
         if (!strcmp(type, "list")) {
             struct json_object *res = json_object_new_object();
@@ -695,7 +666,7 @@ static int control_frame(struct peer *p, struct json_object *j)
             struct periph_hid_dev hid[PERIPH_MAX_DEVS];
             for (int i = 0, n = scan_hid(hid); i < n; i++) {
                 if (strcmp(hid[i].id, id)) continue;
-                if (!(p->hid_export = periph_hid_export_open(&hid[i], p->slot, &p->adapter_fd, queue, p))) {
+                if (!(p->hid = periph_hid_open(&hid[i], PERIPH_HID_EXPORT, p->slot, &p->adapter_fd, queue, p))) {
                     if (errno == EBUSY) error = "Device is held by another program";
                     break;
                 }
@@ -708,7 +679,7 @@ static int control_frame(struct peer *p, struct json_object *j)
             struct periph_cam_mode want = {0};
             if ((jobj_get(j, "w") || jobj_get(j, "h") || jobj_get(j, "fps")) && get_mode(j, &want, 0))
                 error = "Invalid camera mode";
-            else for (int i = 0, n = scan_cam(cam); i < n && rc; i++) {
+            else for (int i = 0, n = periph_cam_scan(d.dev, d.mock_cam, cam, PERIPH_MAX_DEVS); i < n && rc; i++) {
                 if (strcmp(cam[i].id, id)) continue;
                 for (int k = 0; k < cam[i].nmodes; k++) {
                     const struct periph_cam_mode *m = &cam[i].modes[k];
@@ -729,17 +700,10 @@ static int control_frame(struct peer *p, struct json_object *j)
         p->wire_slot = p->slot;
         p->kind = kind;
         base_copy_z(p->dev_id, sizeof p->dev_id, id);
-        start_stream(p);
-        return 0;
+        goto attached;
     }
     if (p->phase != REQUEST) return -1;
-    char reply[PERIPH_CONTROL_MAX];
-    if (!strcmp(type, "error")) {
-        const char *reason = jobj_str_strict(j, "reason");
-        snprintf(reply, sizeof reply, "error %s\n", text_ok(reason, 200) ? reason : "Peer refused the request");
-    } else if (p->kind == NONE && !strcmp(type, "devices")) {
-        if (format_devices(jobj_arr(j, "devices"), reply, sizeof reply)) return -1;
-    } else if (p->kind != NONE && !strcmp(type, "attached")) {
+    if (p->kind != NONE && !strcmp(type, "attached")) {
         int64_t slot;
         const char *id = jobj_str_strict(j, "dev_id");
         if (!id || strcmp(id, p->dev_id) || parse_kind(jobj_str_strict(j, "kind")) != p->kind ||
@@ -747,7 +711,8 @@ static int control_frame(struct peer *p, struct json_object *j)
         p->wire_slot = (uint16_t)slot;
         if (p->kind == HID) {
             struct periph_hid_dev meta = {0};
-            if (get_hid(j, &meta, 0) || !(p->hid_import = periph_hid_import_open(&meta, p->wire_slot, &p->adapter_fd, queue, p)))
+            if (get_hid(j, &meta, 0) ||
+                !(p->hid = periph_hid_open(&meta, PERIPH_HID_IMPORT, p->wire_slot, &p->adapter_fd, queue, p)))
                 return -1;
         } else {
             struct periph_cam_mode mode;
@@ -756,12 +721,31 @@ static int control_frame(struct peer *p, struct json_object *j)
                 !(p->cam_import = periph_cam_import_open(p->record.name, p->dev_id, &mode, p->slot, d.meta)))
                 return -1;
         }
-        snprintf(reply, sizeof reply, "%u\n", p->slot);
-        start_stream(p);
+        goto attached;
+    }
+    char reply[PERIPH_CONTROL_MAX];
+    if (!strcmp(type, "error")) {
+        const char *reason = jobj_str_strict(j, "reason");
+        snprintf(reply, sizeof reply, "error %s\n", text_ok(reason, 200) ? reason : "Peer refused the request");
+    } else if (p->kind == NONE && !strcmp(type, "devices")) {
+        if (format_devices(jobj_arr(j, "devices"), reply, sizeof reply)) return -1;
     } else return -1;
     ctl_reply(p->ctl, reply);
     p->ctl = -1;
-    return p->phase == STREAM ? 0 : 1;
+    return 1;
+
+attached:
+    p->phase = STREAM;
+    p->next_ping = base_monotonic_ms();
+    d.dirty = 1;
+    update_state();
+    if (p->outgoing) {
+        char slot_reply[sizeof "65535\n"];
+        snprintf(slot_reply, sizeof slot_reply, "%u\n", p->slot);
+        ctl_reply(p->ctl, slot_reply);
+        p->ctl = -1;
+    }
+    return 0;
 }
 
 static short tls_wait(SSL *ssl, int rc)
@@ -833,7 +817,7 @@ static void service_tls(struct peer *p, short events)
             p->rx_used = 0;
             if (!p->rx) {
                 if (periph_wire_get_hdr(p->header, &p->frame) ||
-                    (p->frame.type != PERIPH_MSG_JSON && (!live(p) ||
+                    (p->frame.type != PERIPH_MSG_JSON && (p->phase != STREAM ||
                      (p->frame.type == PERIPH_MSG_CAM_FRAME ? !p->cam_import :
                       p->frame.len > PERIPH_PAD_EVENTS_MAX_LEN))) ||
                     !(p->rx = malloc(p->frame.len))) { rc = -1; break; }
@@ -847,8 +831,7 @@ static void service_tls(struct peer *p, short events)
                     uint32_t len = p->frame.len;
                     rc = -1;
                     if (len >= 2 && periph_get_be(buf, 2) == p->wire_slot) {
-                        if (p->hid_export) rc = periph_hid_export_on_msg(p->hid_export, type, buf, len);
-                        else if (p->hid_import) rc = periph_hid_import_on_msg(p->hid_import, type, buf, len);
+                        if (p->hid) rc = periph_hid_on_msg(p->hid, type, buf, len);
                         else if (p->cam_import && type == PERIPH_MSG_CAM_FRAME) {
                             /* The camera sidecar uses a local slot, not the remote index. */
                             periph_put_be(buf, 2, p->slot);
@@ -875,16 +858,14 @@ fail:;
 
 static void tick(struct peer *p, const struct pollfd *adapter, int64_t now)
 {
-    int adapter_ready = live(p) && adapter->fd >= 0 && adapter->fd == p->adapter_fd &&
+    int adapter_ready = p->phase == STREAM && adapter->fd >= 0 && adapter->fd == p->adapter_fd &&
         adapter->revents && p->queued < HI_WATER;
     if (adapter_ready) {
-        int rc = p->hid_export ? periph_hid_export_poll(p->hid_export) :
-                 p->hid_import ? periph_hid_import_poll(p->hid_import) :
-                 periph_cam_export_poll(p->cam_export, p->clock_unc_us);
+        int rc = p->hid ? periph_hid_poll(p->hid) : periph_cam_export_poll(p->cam_export, p->clock_unc_us);
         if (rc < 0 || (adapter->revents & (POLLERR | POLLHUP | POLLNVAL))) { peer_close(p, "Local peripheral disconnected"); return; }
     }
-    if ((!live(p) && now >= p->deadline) || (p->head && now >= p->write_deadline)) { peer_close(p, "Peer timed out"); return; }
-    if (!live(p)) return;
+    if ((p->phase != STREAM && now >= p->deadline) || (p->head && now >= p->write_deadline)) { peer_close(p, "Peer timed out"); return; }
+    if (p->phase != STREAM) return;
     if (now >= p->next_ping) {
         /* TCP alone notices a vanished peer only after minutes, while an
          * imported controller would keep its last buttons held. Closing
@@ -900,16 +881,16 @@ static void tick(struct peer *p, const struct pollfd *adapter, int64_t now)
         if (pn <= 0 || queue(p, PERIPH_MSG_JSON, ping, (uint32_t)pn)) { peer_close(p, "Peer transmit queue is full"); return; }
     }
     if (d.mock_cam && !p->outgoing && p->kind == CAMERA && p->queued < HI_WATER && now >= p->mock_next) {
-        p->mock_next = now + 1000 / mock_mode.fps;
-        enum { PIXELS = 64 * 48 * 2 };
-        uint8_t frame[PERIPH_CAM_FRAME_HDR_LEN + PIXELS];
+        const struct periph_cam_mode *mode = &d.mock_cam->modes[0];
+        p->mock_next = now + 1000 / mode->fps;
+        uint8_t frame[PERIPH_CAM_FRAME_HDR_LEN + MOCK_CAM_BYTES];
         struct periph_cam_frame_hdr h = {
             .slot = p->wire_slot, .seq = ++p->mock_seq, .capture_ns_utc = realtime_ns(),
-            .clock_unc_us = p->clock_unc_us, .width = mock_mode.width, .height = mock_mode.height,
-            .fmt = mock_mode.fmt, .flags = PERIPH_CAM_FLAG_KEYFRAME, .data_len = PIXELS
+            .clock_unc_us = p->clock_unc_us, .width = mode->width, .height = mode->height,
+            .fmt = mode->fmt, .flags = PERIPH_CAM_FLAG_KEYFRAME, .data_len = MOCK_CAM_BYTES
         };
         periph_cam_hdr_pack(frame, &h);
-        memset(frame + PERIPH_CAM_FRAME_HDR_LEN, 128, PIXELS);
+        memset(frame + PERIPH_CAM_FRAME_HDR_LEN, 128, MOCK_CAM_BYTES);
         if (queue(p, PERIPH_MSG_CAM_FRAME, frame, sizeof frame)) peer_close(p, "Cannot send mock camera frame");
     }
 }
@@ -988,18 +969,13 @@ static enum address_class address_class(const struct sockaddr *addr)
     return ADDRESS_DENIED;
 }
 
-static void listeners_reset(void)
+static void listeners_refresh(int enabled)
 {
     for (size_t i = 0; i < ARRAY_LEN(d.listeners); i++) {
         if (d.listeners[i] >= 0) close(d.listeners[i]);
         d.listeners[i] = -1;
     }
-}
-
-static void listeners_open(void)
-{
-    listeners_reset();
-    if (!d.server) return;
+    if (!enabled) return;
     if (d.test) {
         struct addrinfo *a;
         int error = endpoint(d.test, 0, AI_NUMERICHOST, &a);
@@ -1070,7 +1046,7 @@ static void reload(void)
     d.port = (uint16_t)(parsed > 0 ? parsed : LOCACHY_PERIPH_DEFAULT_PORT);
     for (size_t i = 0; i < ARRAY_LEN(d.peers); i++) {
         struct peer *p = &d.peers[i];
-        if (live(p) && !p->outgoing && !(d.share & (1u << p->kind)))
+        if (p->fd >= 0 && p->phase == STREAM && !p->outgoing && !(d.share & (1u << p->kind)))
             peer_close(p, "Local sharing was disabled");
     }
     int root = store_open(AT_FDCWD, d.store, 1);
@@ -1079,7 +1055,7 @@ static void reload(void)
     SSL_CTX_free(d.server);
     d.server = ctx;
     if (!ctx) fprintf(stderr, "periphd: cannot load private host certificate and key from %s; network listener disabled (pair a host and reload)\n", d.store);
-    if (!d.test || !had_server || !ctx || old_port != d.port) listeners_open();
+    if (!d.test || !had_server || !ctx || old_port != d.port) listeners_refresh(ctx != NULL);
     update_state();
 }
 
@@ -1125,7 +1101,7 @@ static int control(int fd)
         size_t used = 0;
         for (size_t i = 0; i < ARRAY_LEN(d.peers); i++) {
             const struct peer *p = &d.peers[i];
-            if (!live(p)) continue;
+            if (p->fd < 0 || p->phase != STREAM) continue;
             int w = snprintf(reply + used, sizeof reply - used, "%u\t%s\t%s\t%s\t%s\t%" PRIu32 "\n",
                 p->slot, p->outgoing ? "import" : "export", kind_names[p->kind], p->dev_id, p->record.name, p->clock_unc_us);
             if (w < 0 || (size_t)w >= sizeof reply - used) { ctl_reply(fd, "error Session list is too large\n"); return 0; }
@@ -1139,8 +1115,9 @@ static int control(int fd)
     } else if (n == 2 && !strcmp(v[0], "detach")) {
         int slot = decimal(v[1], 1, PEER_MAX);
         error = "No active session in that slot";
-        if (slot > 0 && live(&d.peers[slot - 1])) {
-            peer_close(&d.peers[slot - 1], "Detached by the host operator");
+        struct peer *p = slot > 0 ? &d.peers[slot - 1] : NULL;
+        if (p && p->fd >= 0 && p->phase == STREAM) {
+            peer_close(p, "Detached by the host operator");
             update_state();
             error = NULL;
         }
@@ -1247,12 +1224,6 @@ static void signal_event(int sig, void *arg)
     else d.stop = 1;
 }
 
-static void wait_until(int *timeout, int64_t now, int64_t at)
-{
-    uint64_t left = at > now ? (uint64_t)at - (uint64_t)now : 0;
-    if (left <= INT_MAX && (*timeout < 0 || left < (unsigned)*timeout)) *timeout = (int)left;
-}
-
 static int cli(int argc, const char **argv)
 {
     const char *v[9] = {0};
@@ -1302,7 +1273,7 @@ int main(int argc, const char **argv)
     const char **env_dst[] = { &d.store, &d.sock, &d.state, &d.pid, &d.meta, &d.sysfs, &d.dev, &d.test };
     for (size_t i = 0; i < ARRAY_LEN(env_dst); i++) *env_dst[i] = env_default(env_names[i], env_defs[i]);
     d.mock_hid = d.test ? env_default("LOCACHY_PERIPH_TEST_MOCK_HID", NULL) : NULL;
-    d.mock_cam = d.test && !strcmp(env_default("LOCACHY_PERIPH_TEST_MOCK_CAM", "0"), "1");
+    if (d.test && !strcmp(env_default("LOCACHY_PERIPH_TEST_MOCK_CAM", "0"), "1")) d.mock_cam = &mock_camera;
     /* A shorter keepalive lets the loopback test observe a silent peer. */
     d.ping_ms = d.test ? decimal(env_default("LOCACHY_PERIPH_TEST_PING_MS", ""), 100, PING_MS) : PING_MS;
     if (d.ping_ms < 0) d.ping_ms = PING_MS;
@@ -1363,11 +1334,11 @@ int main(int argc, const char **argv)
         f[SIGNAL] = (struct pollfd){ d.sig, POLLIN, 0 };
         f[ROUTE] = (struct pollfd){ d.route, POLLIN, 0 };
         for (size_t i = 0; i < ARRAY_LEN(d.listeners); i++) f[LISTENER + i] = (struct pollfd){ d.listeners[i], POLLIN, 0 };
-        int timeout = -1, free_cmd = 0;
-        int64_t now = base_monotonic_ms();
+        int free_cmd = 0;
+        int64_t wake = INT64_MAX;
         for (size_t i = 0; i < ARRAY_LEN(cmd); i++) if (cmd[i].fd >= 0) {
             f[CMD + i] = (struct pollfd){ cmd[i].fd, POLLIN, 0 };
-            wait_until(&timeout, now, cmd[i].deadline);
+            if (cmd[i].deadline < wake) wake = cmd[i].deadline;
         } else free_cmd = 1;
         /* With every slot waiting, new connections stay in the backlog rather
          * than waking the loop; a slot frees within SETUP_MS. */
@@ -1382,14 +1353,21 @@ int main(int argc, const char **argv)
             f[PENDING + i] = (struct pollfd){ p->ctl, POLLIN, 0 };
             tls_pending[i] = p->phase > HANDSHAKE && p->read_wait == POLLIN && p->write_wait != POLLIN &&
                              p->queued < HI_WATER && SSL_pending(p->ssl);
-            if (tls_pending[i]) timeout = 0;
-            if (p->head) wait_until(&timeout, now, p->write_deadline);
-            if (!live(p)) { wait_until(&timeout, now, p->deadline); continue; }
-            wait_until(&timeout, now, p->next_ping);
-            if (p->queued < HI_WATER) {
+            if (tls_pending[i]) wake = 0;
+            if (p->head && p->write_deadline < wake) wake = p->write_deadline;
+            int64_t at = p->phase == STREAM ? p->next_ping : p->deadline;
+            if (at < wake) wake = at;
+            if (p->phase == STREAM && p->queued < HI_WATER) {
                 f[ADAPTER + i] = (struct pollfd){ p->adapter_fd, POLLIN, 0 };
-                if (d.mock_cam && !p->outgoing && p->kind == CAMERA) wait_until(&timeout, now, p->mock_next);
+                if (d.mock_cam && !p->outgoing && p->kind == CAMERA && p->mock_next < wake) wake = p->mock_next;
             }
+        }
+        const struct base_deadline deadline = { .clock = CLOCK_MONOTONIC, .at_ms = wake };
+        int timeout = wake <= 0 ? 0 : base_deadline_left_ms(wake == INT64_MAX ? NULL : &deadline);
+        if (timeout < 0 && wake != INT64_MAX) {
+            fprintf(stderr, "periphd: cannot read the poll clock: %s\n", strerror(errno));
+            result = 1;
+            break;
         }
         int rc = poll(f, ARRAY_LEN(f), timeout);
         if (rc < 0) {
@@ -1398,7 +1376,7 @@ int main(int argc, const char **argv)
             result = 1;
             break;
         }
-        now = base_monotonic_ms();
+        int64_t now = base_monotonic_ms();
         if (f[SIGNAL].revents && base_signalfd_drain(d.sig, signal_event, NULL) < 0) { result = 1; break; }
         if (d.stop) break;
         for (size_t i = 0; i < ARRAY_LEN(cmd); i++) if (cmd[i].fd >= 0) {
@@ -1417,7 +1395,7 @@ int main(int argc, const char **argv)
         else if (f[ROUTE].revents & POLLIN) {
             char buf[8192];
             for (int i = 0; i < 16 && recv(d.route, buf, sizeof buf, MSG_DONTWAIT) >= 0; i++) {}
-            listeners_open();
+            listeners_refresh(d.server != NULL);
         } else for (size_t i = 0; i < ARRAY_LEN(d.listeners); i++) if (f[LISTENER + i].revents & POLLIN) {
             struct sockaddr_storage from = {0};
             socklen_t from_len = sizeof from;
@@ -1441,7 +1419,7 @@ int main(int argc, const char **argv)
 done:
     for (size_t i = 0; i < ARRAY_LEN(d.peers); i++) peer_close(&d.peers[i], "Peripheral daemon is stopping");
     update_state();
-    listeners_reset();
+    listeners_refresh(0);
     SSL_CTX_free(d.server);
     if (d.route >= 0) close(d.route);
     if (d.control >= 0) { close(d.control); unlink(d.sock); }

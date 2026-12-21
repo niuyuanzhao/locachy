@@ -2,7 +2,7 @@
  * Rescue full-screen interface for locachy-rescue (tools/RESCUE.md).
  * Runs on base/ui-app.h (main layout, focus cycling, extra_fds async helper
  * polling, bottom ui_pane with textsel_put) and base/ui-form.h (ui_pick_run,
- * ui_ask_buttons_run, ui_prompt_line).
+ * ui_ask_buttons_run, ui_prompt_ask).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -34,6 +34,7 @@
 #include "json-helpers.h"
 #include "textsel.h"
 #include "ui-app.h"
+#include "wayland-backend.h"
 
 #ifndef RESCUE_HELPER
 #define RESCUE_HELPER "/usr/local/bin/locachy-rescue"
@@ -88,6 +89,7 @@
 #define HIT_STATUS      (UI_APP_HIT_USER + 1)
 
 enum { A_SCAN, A_STATUS, A_UNLOCK, A_REPAIR, A_CLOSE, A_START_LINK, A_STOP_LINK, A_TERMINAL, A_NETWORK, A_KEYMAP, A_EXIT, NACTIONS };
+enum { RESCUE_BTN_HELP = -1 }; /* Ignored during cleanup, like the other action buttons. */
 static const char *const actions[NACTIONS] = {
     N_("Rescan disks and interfaces"), N_("Inspect status (read-only)"), N_("Unlock target read-only"),
     N_("Enable repair (read/write)"), N_("Close target"), N_("Start debug link"), N_("Stop debug link"),
@@ -153,7 +155,6 @@ static void tell(int error, const char *fmt, ...)
 }
 static void wipe_secrets(void) { explicit_bzero(secret, sizeof secret); explicit_bzero(first_secret, sizeof first_secret); }
 static void close_fd(int *fd) { if (*fd >= 0) close(*fd); *fd = -1; }
-static int windowed(void) { const char *b = getenv("LOCACHY_BACKEND"); return b && !strcmp(b, "wayland"); }
 static void on_signal(int sig) { interrupted = sig; }
 static void restore(void)
 {
@@ -184,7 +185,7 @@ static int take_screen(int open_screen)
     if (!screen_open(BASE_FONT)) return 0;
     if (open_screen) keys_leds(1);
     keys_open();
-    if (!windowed()) {
+    if (wl_backend_requested() <= 0) {
         char paths[32][POINTER_PATH];
         size_t n = 0;
         pointer_open();
@@ -315,7 +316,7 @@ static int start_helper(const char *command, const char *argument, const char *p
     size_t input_len = password ? strlen(password) : 0;
     child.kind = kind;
     if (kind == HELPER_JSON && !(child.reply = malloc(REPLY_MAX + 1))) goto fail;
-    if (terminal && !windowed()) { textsel_clear(); pointer_release(); keys_release(); screen_release(); handed_screen = 1; }
+    if (terminal && wl_backend_requested() <= 0) { textsel_clear(); pointer_release(); keys_release(); screen_release(); handed_screen = 1; }
     if (input_len) memcpy(child.input, password, input_len);
     struct base_child_spec spec = {
         .flags = BASE_CHILD_GROUP | (terminal ? 0 : BASE_CHILD_CLOSE_FDS | BASE_CHILD_DEFAULT_NULL),
@@ -504,7 +505,7 @@ static int prompt_secret(const char *title, const char *subtitle, char *out, siz
         .arg = &min_chars, .modal = { .wait = modal_wait_cb },
     };
     textsel_clear();
-    int r = ui_prompt_line(&p, buf, sizeof buf), ok = 0;
+    int r = ui_prompt_ask(&p, p.title, buf, sizeof buf, 0), ok = 0;
     if (r == UI_FORM_QUIT) begin_exit();
     else if (r == 1) { snprintf(out, size, "%s", buf); notice[0] = '\0'; ok = 1; }
     else tell(0, "%s", _("Cancelled; nothing was requested."));
@@ -565,11 +566,6 @@ static void status_line(int width, const char *fmt, ...)
         s += n;
     } while (*s);
 }
-static struct ui_kv_row output_line_cb(int index, char *buf, size_t size, void *arg)
-{
-    (void)buf; (void)size; (void)arg;
-    return (struct ui_kv_row){ .value = ui_log_line(&output_log, (size_t)index, NULL), .indent = 1, .right_pad = 1 };
-}
 static void draw_body_cb(struct ui_rect area, int focused, void *arg)
 {
     (void)arg;
@@ -617,7 +613,7 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
     screen_fill(area.col, act_y, area.cols, 1, focused ? ACCENT : BAR);
     screen_text(area.col + 1, act_y, _("Actions (Enter: run)"), focused ? ON_ACCENT : FG, focused ? ACCENT : BAR);
     int rows = act_h - 1, top = rescue_app.list_top, sel = rescue_app.list_sel;
-    ui_scroll_to_entry(sel, NACTIONS, rows, &top, NULL);
+    ui_scroll_to_entry(sel, NACTIONS, rows, &top, NULL, NULL);
     rescue_app.list_top = top;
     for (int i = 0; i < rows && top + i < NACTIONS; i++) {
         int k = top + i, on = k == sel && focused;
@@ -667,19 +663,13 @@ static void sync_app(struct ui_app *app, void *arg)
     output_pane.bg = PANE; output_pane.fg = FG;
     snprintf(output_hdr, sizeof output_hdr, _("Output (%d lines)%s"), output_pane.nlines, child.pid ? _(" (running)") : "");
     app->pane_title = output_hdr;
-    static struct ui_app_button btns[3];
-    if (session_closed) {
-        btns[0] = (struct ui_app_button){ 'r', _("r: new session"), 1 };
-        btns[1] = (struct ui_app_button){ 'b', _("b: reboot"), 1 };
-        btns[2] = (struct ui_app_button){ 'p', _("p: power off"), 1 };
-        app->footer = _("Up/Down: choose   Enter: open");
-    } else {
-        btns[0] = (struct ui_app_button){ 'a', _("a: SSH"), 1 };
-        btns[1] = (struct ui_app_button){ 'f', _("f: fingerprint"), 1 };
-        btns[2] = (struct ui_app_button){ K_F1, _("F1: help"), 1 };
-        app->footer = _("Tab: pane  PgUp/PgDn: output  Ctrl+C: copy  Ctrl+Q: exit");
-    }
-    app->buttons = btns; app->nbuttons = 3;
+    static const struct ui_app_button closed[] = {
+        { 'r', N_("r: new session"), 1 }, { 'b', N_("b: reboot"), 1 }, { 'p', N_("p: power off"), 1 },
+    }, active[] = { { 'a', N_("a: SSH"), 1 }, { 'f', N_("f: fingerprint"), 1 }, { RESCUE_BTN_HELP, N_("F1: help"), 1 } };
+    app->buttons = session_closed ? closed : active;
+    app->nbuttons = sizeof closed / sizeof *closed;
+    app->footer = session_closed ? _("Up/Down: choose   Enter: open") :
+                  _("Tab: pane  PgUp/PgDn: output  Ctrl+C: copy  Ctrl+Q: exit");
 }
 static int rescue_on_tick(struct ui_app *app, void *arg)
 {
@@ -740,7 +730,7 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
         else if (which == A_SCAN || which == A_STATUS) start_helper(which == A_SCAN ? "scan" : "status", NULL, NULL);
         else if (which == A_NETWORK) start_helper("nmtui", _("Network configuration (nmtui) is open. Exit it to return to Rescue."), NULL);
         else if (which == A_KEYMAP) {
-            if (windowed()) {
+            if (wl_backend_requested() > 0) {
                 tell(0, "%s", _("In a Wayland window, change the keyboard layout in desktop settings; Rescue uses that window's keys."));
             } else {
                 static char keymap_names[KEYMAPS_MAX][KEYMAP_NAME_MAX];
@@ -851,7 +841,7 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
         return done ? UI_APP_EXIT : UI_APP_REDRAW;
     }
     int act = key_list_action(key, mods), plain = !(mods & (KEYS_ALT | KEYS_META | KEYS_CTRL));
-    if (ev == UI_APP_EV_BUTTON && key == K_F1) { help_cb(NULL); return done ? UI_APP_EXIT : UI_APP_REDRAW; }
+    if (ev == UI_APP_EV_BUTTON && key == RESCUE_BTN_HELP) { help_cb(NULL); return done ? UI_APP_EXIT : UI_APP_REDRAW; }
     if (act == ACT_COPY || (plain && (key == 'a' || key == 'f'))) {
         if (act != ACT_COPY && key == 'a' && known && state.active && ssh[0]) textsel_copy_to_notice(0, ssh, &rescue_notice);
         else if (act != ACT_COPY && key == 'f' && known && state.fingerprint[0]) textsel_copy_to_notice(0, state.fingerprint, &rescue_notice);
@@ -892,11 +882,11 @@ int main(void)
     }
     if (!take_screen(1)) { fprintf(stderr, "rescue: no screen to use\n"); ui_log_dispose(&output_log); restore(); return 1; }
     const char *layout_name = keys_layout_name("console");
-    snprintf(keyboard, sizeof keyboard, "%s", windowed() ? _("desktop window layout") : layout_name ? layout_name : "us");
+    snprintf(keyboard, sizeof keyboard, "%s", wl_backend_requested() > 0 ? _("desktop window layout") : layout_name ? layout_name : "us");
     say("rescue: started"); start_helper("status", NULL, NULL);
-    output_pane.line = output_line_cb; output_pane.put = textsel_put;
+    output_pane.line = ui_app_log_pane_line; output_pane.arg = &output_log;
     rescue_app = (struct ui_app){
-        .bar_title = _("Rescue"), .single_click_activate = 1,
+        .bar_title = _("Rescue"), .single_click_activate = 1, .translate_buttons = 1,
         .draw_body = draw_body_cb, .draw_row = closed_row, .draw_header = closed_header, .wheel_moves_sel = 1,
         .pane = &output_pane, .pane_min_rows = 5, .pane_pct = 38,
         .focus = UI_FOCUS_LIST, .notice_buf = &rescue_notice, .help = { _("Rescue keys"), rescue_keys },

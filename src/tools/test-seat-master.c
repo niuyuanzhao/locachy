@@ -113,6 +113,11 @@ int main(void)
     int ctl_pipe[2], lease_p[2], kbd_a[2], kbd_b[2];
     assert(pipe(ctl_pipe) == 0 && write(ctl_pipe[1], "x", 1) == 1);
     assert(pipe(lease_p) == 0 && pipe(kbd_a) == 0 && pipe(kbd_b) == 0);
+    sigset_t inherited, original;
+    sigemptyset(&inherited);
+    sigaddset(&inherited, SIGUSR1); /* already blocked before signalfd */
+    sigaddset(&inherited, SIGTERM); /* outside signalfd's set */
+    assert(sigprocmask(SIG_SETMASK, &inherited, &original) == 0);
     mock_ctl = ctl_pipe[0];
     reply_ok = 0;
     take_pending = 1;
@@ -120,13 +125,16 @@ int main(void)
     take_nfds = 3;
     char *labwc_argv[] = { "locachy-seat", "/usr/bin/labwc", NULL };
     assert(seat_main(2, labwc_argv) == 1);
+    assert(sigismember(&child_unblock, SIGUSR1) == 0 && sigismember(&child_unblock, SIGTERM) == 0);
+    assert(sigismember(&child_unblock, SIGUSR2) == 1);
+    for (int sig = SIGRTMIN; sig <= SIGRTMIN + 2; sig++) assert(sigismember(&child_unblock, sig) == 1);
+    puts("PASS child setup removes only the signal blocks added by the seat");
     assert(is_labwc == 1 && nkeyboards == 2 && lent_locks == 3);
     assert(keyboards[0] == kbd_a[0] && keyboards[1] == kbd_b[0]);
     assert(fcntl(lease_p[0], F_GETFD) < 0 && errno == EBADF);
     assert(fcntl(kbd_a[0], F_GETFD) >= 0 && fcntl(kbd_b[0], F_GETFD) >= 0);
     close(lease_p[1]); close(kbd_a[1]); close(kbd_b[1]);
-    if (wake_pipe[0] >= 0) { close(wake_pipe[0]); wake_pipe[0] = -1; }
-    if (wake_pipe[1] >= 0) { close(wake_pipe[1]); wake_pipe[1] = -1; }
+    assert(sigprocmask(SIG_SETMASK, &inherited, NULL) == 0);
 
     assert(pipe(lease_p) == 0 && pipe(kbd_a) == 0 && pipe(kbd_b) == 0);
     take_pending = 1;
@@ -139,8 +147,7 @@ int main(void)
     assert(fcntl(kbd_a[0], F_GETFD) < 0 && errno == EBADF);
     assert(fcntl(kbd_b[0], F_GETFD) < 0 && errno == EBADF);
     close(lease_p[1]); close(kbd_a[1]); close(kbd_b[1]);
-    if (wake_pipe[0] >= 0) { close(wake_pipe[0]); wake_pipe[0] = -1; }
-    if (wake_pipe[1] >= 0) { close(wake_pipe[1]); wake_pipe[1] = -1; }
+    assert(sigprocmask(SIG_SETMASK, &original, NULL) == 0);
     close(ctl_pipe[0]); close(ctl_pipe[1]);
     puts("PASS initial take keeps lent keyboards for labwc/locachy-bar and closes them for exclusive seats");
     puts("ALL PASSED");

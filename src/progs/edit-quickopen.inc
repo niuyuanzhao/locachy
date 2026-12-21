@@ -78,11 +78,9 @@ static int fuzzy_match(const char *pattern, const char *text, int *score, int *m
     uint32_t *outs[2] = { pat, str };
     size_t limits[2] = { FUZZY_MAX, 1024 }, lens[2] = { 0, 0 };
     for (int which = 0; which < 2; which++) {
-        for (const char *p = inputs[which]; *p && lens[which] < limits[which];) {
-            size_t k;
-            outs[which][lens[which]++] = text_decode(p, strlen(p), &k);
-            p += k ? k : 1;
-        }
+        const unsigned char *p = (const unsigned char *)inputs[which], *end = p + strlen(inputs[which]);
+        while (p < end && lens[which] < limits[which])
+            outs[which][lens[which]++] = base_utf8_decode(&p, end);
     }
     size_t np = lens[0], ns = lens[1];
     int scratch[FUZZY_MAX], dummy;
@@ -151,7 +149,7 @@ static int qo_tab_by_use(const void *a, const void *b)
 }
 
 /* KateQuickOpenModel::refresh. */
-static void qo_build(void)
+static int qo_build(void)
 {
     struct tab *t = cur_tab();
     struct project *p = project; /* the current project: the active document's, else the tree's */
@@ -187,6 +185,7 @@ static void qo_build(void)
         snprintf(note, sizeof note, _("Quick Open lists the first %d files only."), QUICK_OPEN_FILES);
         say_toast(note);
     }
+    return ntabs;
 }
 
 static void qo_free(void)
@@ -209,10 +208,8 @@ static int qo_cmp_entry(const void *pa, const void *pb)
 }
 
 /* QuickOpenFilterProxyModel::filterAcceptsRow, then the sort by score. */
-static void qo_filter(const char *text)
+static void qo_filter(const char *pattern)
 {
-    char pattern[1024];
-    snprintf(pattern, sizeof pattern, "%.*s", (int)strcspn(text, ":"), text);
     free(qo.shown);
     qo.shown = malloc((size_t)(qo.n ? qo.n : 1) * sizeof *qo.shown);
     qo.nshown = 0;
@@ -266,9 +263,9 @@ static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
      * then the folder in grey. */
     int m[FUZZY_MAX], nm = 0, score, x = r.col + 1, k = 0, c = 0;
     if (name_pattern[0]) fuzzy_match(name_pattern, e->name, &score, m, &nm);
-    for (const char *p = e->name; *p && x < r.col + r.cols - 1; c++) {
-        size_t n;
-        uint32_t cp = text_decode(p, strlen(p), &n);
+    const unsigned char *p = (const unsigned char *)e->name, *end = p + strlen(e->name);
+    for (; p < end && x < r.col + r.cols - 1; c++) {
+        uint32_t cp = base_utf8_decode(&p, end);
         char one[8];
         one[base_utf8_encode(cp, one)] = '\0';
         while (k < nm && m[k] < c) k++;
@@ -276,7 +273,6 @@ static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
                       on ? C_ON_FOCUS(0x2A2E32) : e->doc ? C_WTEXT : theme_rgb(THEME_DIM, 0xBDC3C7);
         ui_put_fit(x, r.row, one, r.col + r.cols - 1 - x, 0, fg, bg);
         x += screen_char_cells(cp);
-        p += n ? n : 1;
     }
     char folder[PATH_MAX];
     base_copy_z(folder, sizeof folder, e->rel);
@@ -291,10 +287,8 @@ static void quick_open(void)
     char query[FIELD_SIZE] = "", pattern[FIELD_SIZE] = "";
     struct ui_edit field;
     ui_edit_init(&field, &edit_field_spec, query, sizeof query, NULL);
-    qo_build();
+    int total_views = qo_build();
     qo_filter(pattern);
-    int total_views = 0;
-    for (int s = 0; s < nspaces; s++) total_views += spaces[s].ntabs;
     struct ui_list rows = { .selected = total_views > 1 && qo.nshown > 1, .wheel_rows = WHEEL_LINES,
         .hit_base = HIT_QUICKOPEN, .draw = qo_draw_row };
     int open_idx = -1;
@@ -309,8 +303,8 @@ static void quick_open(void)
         screen_fill(b.x, b.y, b.w, b.h, C_WINDOW);
         ui_edit_draw(&field, (struct ui_rect){ b.x + 1, b.y, b.w - 2, 1 }, C_WTEXT, C_FIELD, C_ON_FOCUS(0x2A2E32), C_FOCUS);
         ui_list_draw(&rows); screen_flush();
-        int key = key_poll_timeout(-1, -1), mods = keys_modifiers();
-        if (quit_key(key, mods) || key == 27) break;
+        int key = edit_modal_wait(NULL), mods = keys_modifiers();
+        if (quit_requested || key == 27) break;
         if (!key || key == K_SHOWN) continue;
         struct ui_input in = ui_input_decode(key, mods, 0);
         if (key == K_POINTER) {
@@ -365,8 +359,7 @@ static void quick_open(void)
                 show_cursor(active, t, 1);
             }
         }
-        bar.focus = FOCUS_VIEW;
-        tree_focus = 0;
+        editor_focus_set(FOCUS_VIEW);
     }
     qo_free();
 }

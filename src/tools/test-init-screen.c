@@ -22,7 +22,6 @@
 #define screen_refresh test_screen_refresh
 #define screen_idle_power test_screen_idle_power
 #define screen_places test_screen_places
-#define screen_lend test_screen_lend
 #define screen_lend_outputs test_screen_lend_outputs
 #define screen_take_back test_screen_take_back
 #define screen_drop_master test_screen_drop_master
@@ -77,6 +76,7 @@ int apps_session_holding(const char *cgroup) { return holding && cgroup && strcm
 void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
 void apps_sessions_locked(int locked) { (void)locked; }
 int apps_sleep_inhibited(void) { return 0; }
+int apps_stop_program(const char *program) { (void)program; return 0; }
 static const char *app_rows = ""; /* what apps_list gives: home's rows */
 void apps_list(char *buf, size_t size) { if (size) snprintf(buf, size, "%s", app_rows); }
 
@@ -145,11 +145,6 @@ int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee)
 {
     *lessee = 0;
     return available <= 0 ? -1 : lease(names, n, lessee);
-}
-int screen_lend(uint32_t *lessee)
-{
-    *lessee = 0;
-    return available <= 0 ? -1 : lease(NULL, 0, lessee);
 }
 int screen_take_back(uint32_t lessee)
 {
@@ -363,7 +358,8 @@ static void reset(int screens, int keyboards, int devices)
     pending_seat_argc = 0;
     app_watch_changes = app_watch_opens = app_watch_fail = 0;
     locked = 0;
-    blank_after = blank_tried = direct_dark = shared_dark = lock_in_dark = 0;
+    blank_after = 0;
+    blank_state = BLANK_LIT;
     power_offs = power_ons = power_fail = 0;
     home_waits[0] = 0;
     arrange_pending = HANDOFF_NONE;
@@ -784,18 +780,18 @@ static void idle_link(void)
     lock_due = 0;
     active_at = base_monotonic_ms() - 2500;
     said[0] = 0;
-    assert(held_in_front() && idle_lock_check() == 0 && lock_due && !strstr(said, "not locking"));
+    assert(held_in_front() && idle_tick(base_monotonic_ms()) == 0 && lock_due && !strstr(said, "not locking"));
     assert(idle_lock_at() < 0); /* nothing to wake up for while the link holds the screen */
     input_seen(); /* the input path: due stays due */
-    assert(lock_due && idle_lock_check() == 0 && idle_lock_at() < 0);
+    assert(lock_due && idle_tick(base_monotonic_ms()) == 0 && idle_lock_at() < 0);
     holding = NULL; /* the cable out: the program reports hold 0 */
     assert(!held_in_front() && idle_lock_at() == 0);
-    assert(idle_lock_check() == 1 && !lock_due && strstr(said, "not locking"));
+    assert(idle_tick(base_monotonic_ms()) == 1 && !lock_due && strstr(said, "not locking"));
     puts("PASS a live link on the screen holds the idle lock off; run out meanwhile, it locks once the link ends, input since or not");
 
     holding = ext->cgroup;
     active_at = base_monotonic_ms() - 2500;
-    assert(idle_lock_check() == 0 && lock_due);
+    assert(idle_tick(base_monotonic_ms()) == 0 && lock_due);
     said[0] = 0;
     go_home(0);
     assert(places[0].task == NULL && !lock_due && strstr(said, "not locking"));
@@ -820,7 +816,7 @@ static void idle_link(void)
     assert(!held_in_front());
     active_at = base_monotonic_ms() - 2500;
     said[0] = 0;
-    assert(idle_lock_check() == 1 && strstr(said, "no input for 2 s: locking"));
+    assert(idle_tick(base_monotonic_ms()) == 1 && strstr(said, "no input for 2 s: locking"));
     assert(do_open(-1, argv) == 0);
     home_wait(argv);
     holding = ext->cgroup;
@@ -884,23 +880,23 @@ static void idle_power(void)
     active_at = blank_active_at = base_monotonic_ms() - 20000;
     assert(idle_blank_at() < 0 && idle_lock_at() < 0);
     blank_after = 5;
-    idle_blank_check();
-    assert(direct_dark && power_offs == 1 && !locked);
-    idle_blank_check();
+    assert(idle_tick(base_monotonic_ms()) == 0);
+    assert((blank_state & BLANK_DIRECT) && power_offs == 1 && !locked);
+    assert(idle_tick(base_monotonic_ms()) == 0);
     assert(power_offs == 1 && idle_blank_at() < 0);
     input_seen();
-    assert(!direct_dark && power_ons == 1 && idle_blank_at() > base_monotonic_ms() && !locked);
+    assert(!(blank_state & BLANK_DIRECT) && power_ons == 1 && idle_blank_at() > base_monotonic_ms() && !locked);
     auto_lock = 1;
     active_at = blank_active_at = base_monotonic_ms() - 6000;
-    idle_blank_check();
-    assert(direct_dark && power_offs == 2 && idle_lock_at() > base_monotonic_ms());
+    assert(idle_tick(base_monotonic_ms()) == 0);
+    assert((blank_state & BLANK_DIRECT) && power_offs == 2 && idle_lock_at() > base_monotonic_ms());
     active_at -= 5000;
     assert(idle_lock_at() >= 0 && idle_lock_at() < base_monotonic_ms());
     input_seen();
     power_fail = 1;
     blank_active_at -= 6000;
-    idle_blank_check();
-    assert(!direct_dark && power_offs == 3 && idle_blank_at() < 0);
+    assert(idle_tick(base_monotonic_ms()) == 0);
+    assert(blank_state == BLANK_TRIED && power_offs == 3 && idle_blank_at() < 0);
     puts("PASS autonomous display-off and idle lock use independent deadlines; input wakes and an off failure does not spin");
 
     reset(2, 0, 0);
@@ -911,8 +907,8 @@ static void idle_power(void)
     assert(do_open(-1, argv) == 0);
     assert(ext->screens && !held_in_front() && idle_blank_at() < 0);
     holding = ext->cgroup;
-    idle_blank_check();
-    assert(held_in_front() && power_offs == 0 && !direct_dark);
+    assert(idle_tick(base_monotonic_ms()) == 0);
+    assert(held_in_front() && power_offs == 0 && !(blank_state & BLANK_DIRECT));
     go_home(0);
     assert(!ext->frozen);
     holding = NULL;
@@ -927,11 +923,11 @@ static void idle_power(void)
     blank_after = 5;
     assert(idle_blank_at() < 0); /* the compositor owns power while it is in front */
     tell(seat, (const char *const[]){ "idle-blanked", NULL });
-    assert(shared_dark);
+    assert((blank_state & BLANK_SHARED));
     input_seen();
     char command[32] = "";
     assert(recv(peer[seat->ctl], command, sizeof command, MSG_DONTWAIT) == 11 && !strcmp(command, "wake-screen"));
-    assert(!shared_dark && !power_ons);
+    assert(!(blank_state & BLANK_SHARED) && !power_ons);
     auto_lock = 0;
     said[0] = 0;
     tell(seat, (const char *const[]){ "idle-lock", NULL });
@@ -947,27 +943,27 @@ static void idle_power(void)
     lock_after = 2;
     lock_grace = 5;
     blank_after = 5;
-    direct_dark = 1;
+    blank_state = BLANK_TRIED | BLANK_DIRECT;
     active_at = base_monotonic_ms() - 2500;
-    assert(idle_lock_check() == 1 && locked && locker.pid > 0 && lock_grace_until > base_monotonic_ms());
+    assert(idle_tick(base_monotonic_ms()) == 1 && locked && locker.pid > 0 && lock_grace_until > base_monotonic_ms());
     pid_t graced = locker.pid;
     assert(poll(&(struct pollfd){ .fd = locker.ctl, .events = POLLIN }, 1, 2000) == 1);
     message(&locker);
     assert(locked == LOCK_RENDERED && power_offs == 1);
     input_seen();
     assert(!locked && locker.pid == 0 && home.screens == 1 && !home.frozen && lock_grace_until < 0);
-    assert(power_ons == 1 && !direct_dark && kill(graced, 0) != 0);
+    assert(power_ons == 1 && !(blank_state & BLANK_DIRECT) && kill(graced, 0) != 0);
     puts("PASS input within an idle lock's grace unlocks without the password and lights a blanked screen");
 
     /* Early input while lock is still starting (before "locked") also cancels it;
      * late input past lock_grace keeps the lock. */
     active_at = base_monotonic_ms() - 2500;
-    assert(idle_lock_check() == 1 && locked == LOCK_STARTING && locker.pid > 0);
+    assert(idle_tick(base_monotonic_ms()) == 1 && locked == LOCK_STARTING && locker.pid > 0);
     graced = locker.pid;
     input_seen();
     assert(!locked && locker.pid == 0 && kill(graced, 0) != 0 && home.screens == 1);
     active_at = base_monotonic_ms() - 2500;
-    assert(idle_lock_check() == 1 && locked && locker.pid > 0);
+    assert(idle_tick(base_monotonic_ms()) == 1 && locked && locker.pid > 0);
     lock_grace_until = base_monotonic_ms() - 1;
     input_seen();
     assert(locked && locker.pid > 0);
@@ -1083,7 +1079,7 @@ static void desktop_session(void)
     uint64_t before = seat->desktop_wait;
     tell_close(other, before);
     assert(seat->desktop_wait == before);
-    idle_power_wake();
+    idle_wake(IDLE_WAKE);
     frame(&locker, "lock");
     locked = 1;
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);

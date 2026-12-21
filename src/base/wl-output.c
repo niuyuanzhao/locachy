@@ -11,68 +11,41 @@
 #include "wl-client.h"
 #include "wlr-output-management-unstable-v1-client-protocol.h"
 
-static void output_done(void *data, struct wl_output *output)
+static int output_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                        union wl_argument *a)
 {
-    struct wl_output_watch *watch = data;
-    (void)output;
-    if (watch->ops && watch->ops->update) watch->ops->update(&watch->snapshot, watch->arg);
-}
-
-static void output_geometry(void *data, struct wl_output *output, int32_t x, int32_t y,
-                            int32_t mm_w, int32_t mm_h, int32_t subpixel, const char *make,
-                            const char *model, int32_t transform)
-{
-    struct wl_output_watch *watch = data;
-    (void)mm_w; (void)mm_h; (void)subpixel; (void)make; (void)model;
-    watch->snapshot.x = x;
-    watch->snapshot.y = y;
-    watch->snapshot.transform = transform;
-    if (wl_output_get_version(output) < WL_OUTPUT_DONE_SINCE_VERSION) output_done(data, output);
-}
-
-static void output_mode(void *data, struct wl_output *output, uint32_t flags, int32_t w, int32_t h, int32_t refresh)
-{
-    struct wl_output_watch *watch = data;
-    (void)refresh;
-    if (!(flags & WL_OUTPUT_MODE_CURRENT)) return;
-    watch->snapshot.w = w;
-    watch->snapshot.h = h;
-    watch->snapshot.valid = w > 0 && h > 0;
-    if (wl_output_get_version(output) < WL_OUTPUT_DONE_SINCE_VERSION) output_done(data, output);
-}
-
-static void output_scale(void *data, struct wl_output *output, int32_t scale)
-{
-    struct wl_output_watch *watch = data;
-    (void)output;
-    watch->snapshot.scale = scale > 0 ? scale : 1;
-}
-
-static void output_name(void *data, struct wl_output *output, const char *name)
-{
-    struct wl_output_watch *watch = data;
-    (void)output;
-    snprintf(watch->snapshot.name, sizeof watch->snapshot.name, "%s", name);
-}
-
-static void output_description(void *data, struct wl_output *output, const char *description)
-{
-    (void)data; (void)output; (void)description;
+    struct wl_output_watch *watch = wl_proxy_get_user_data(target);
+    struct wl_output_snapshot *o = &watch->snapshot;
+    (void)impl; (void)msg;
+    switch (opcode) {
+    case 0: /* geometry */
+        o->x = a[0].i; o->y = a[1].i; o->transform = a[7].i;
+        break;
+    case 1: /* mode */
+        if (!(a[0].u & WL_OUTPUT_MODE_CURRENT)) return 0;
+        o->w = a[1].i; o->h = a[2].i; o->valid = o->w > 0 && o->h > 0;
+        break;
+    case 2: /* done */
+        break;
+    case 3: o->scale = a[0].i > 0 ? a[0].i : 1; return 0;
+    case 4: snprintf(o->name, sizeof o->name, "%s", a[0].s); return 0;
+    default: return 0;
+    }
+    if ((opcode == 2 || wl_output_get_version(target) < WL_OUTPUT_DONE_SINCE_VERSION) &&
+        watch->ops && watch->ops->update) watch->ops->update(o, watch->arg);
+    return 0;
 }
 
 int wl_output_watch(struct wl_output_watch *watch, struct wl_registry *registry, uint32_t global,
                     uint32_t version, const struct wl_output_ops *ops, void *arg)
 {
-    static const struct wl_output_listener listener = {
-        output_geometry, output_mode, output_done, output_scale, output_name, output_description,
-    };
     if (!watch || !registry || !version || watch->snapshot.output) { errno = EINVAL; return -1; }
     struct wl_output *output = wl_registry_bind(registry, global, &wl_output_interface, version < 4 ? version : 4);
     if (!output) return -1;
     *watch = (struct wl_output_watch){
         .snapshot = { .global = global, .output = output, .scale = 1 }, .ops = ops, .arg = arg,
     };
-    if (wl_output_add_listener(output, &listener, watch) == 0) return 0;
+    if (wl_proxy_add_dispatcher((struct wl_proxy *)output, output_event, NULL, watch) == 0) return 0;
     watch->ops = NULL;
     wl_output_unwatch(watch);
     errno = EIO;
@@ -147,80 +120,6 @@ static const struct zwlr_output_mode_v1_listener mode_listener = {
     .finished = mode_finished,
 };
 
-static void head_name(void *data, struct zwlr_output_head_v1 *hd, const char *name)
-{
-    struct wl_head *h = data;
-    (void)hd;
-    if (strcmp(h->name, name)) h->owner->changed = 1;
-    snprintf(h->name, sizeof h->name, "%s", name);
-}
-
-static void head_string(void *data, struct zwlr_output_head_v1 *hd, const char *s)
-{
-    (void)data; (void)hd; (void)s;
-}
-
-static void head_physical_size(void *data, struct zwlr_output_head_v1 *hd, int32_t w, int32_t h)
-{
-    (void)data; (void)hd; (void)w; (void)h;
-}
-
-static void head_mode(void *data, struct zwlr_output_head_v1 *hd, struct zwlr_output_mode_v1 *m)
-{
-    struct wl_head *h = data;
-    (void)hd;
-    struct wl_head_mode *mode = wl_node_listen(&h->modes, sizeof *mode, offsetof(struct wl_head_mode, next),
-                                              1, m, &mode_listener);
-    if (mode) *mode = (struct wl_head_mode){ .mode = m, .owner = h->owner, .head = h, .next = mode->next };
-}
-
-static void head_enabled(void *data, struct zwlr_output_head_v1 *hd, int32_t enabled)
-{
-    struct wl_head *h = data;
-    (void)hd;
-    if (h->enabled != enabled) h->owner->changed = 1;
-    h->enabled = enabled;
-}
-
-static void head_current_mode(void *data, struct zwlr_output_head_v1 *hd,
-                              struct zwlr_output_mode_v1 *m)
-{
-    struct wl_head *h = data;
-    (void)hd;
-    for (struct wl_head_mode *mode = h->modes; mode; mode = mode->next) {
-        if (mode->mode == m) {
-            if (h->current != mode) h->owner->changed = 1;
-            h->current = mode;
-        }
-    }
-}
-
-static void head_position(void *data, struct zwlr_output_head_v1 *hd, int32_t x, int32_t y)
-{
-    struct wl_head *h = data;
-    (void)hd;
-    if (h->x != x || h->y != y) h->owner->changed = 1;
-    h->x = x;
-    h->y = y;
-}
-
-static void head_transform(void *data, struct zwlr_output_head_v1 *hd, int32_t transform)
-{
-    struct wl_head *h = data;
-    (void)hd;
-    if (h->transform != transform) h->owner->changed = 1;
-    h->transform = transform;
-}
-
-static void head_scale(void *data, struct zwlr_output_head_v1 *hd, wl_fixed_t scale)
-{
-    struct wl_head *h = data;
-    (void)hd;
-    double value = wl_fixed_to_double(scale);
-    if (h->scale != value) h->owner->changed = 1;
-    h->scale = value;
-}
-
 static void head_finished(void *data, struct zwlr_output_head_v1 *hd)
 {
     struct wl_head *h = data;
@@ -240,33 +139,64 @@ static void head_finished(void *data, struct zwlr_output_head_v1 *hd)
     free(h);
 }
 
-static void head_adaptive_sync(void *data, struct zwlr_output_head_v1 *hd, uint32_t state)
+/* zwlr_output_head_v1 events, in wire order. Inventory ignores descriptions,
+ * physical size, make/model/serial and adaptive sync. */
+static int head_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                      union wl_argument *a)
 {
-    (void)data; (void)hd; (void)state;
+    struct wl_head *h = wl_proxy_get_user_data(target);
+    (void)impl; (void)msg;
+    switch (opcode) {
+    case 0:
+        if (strcmp(h->name, a[0].s)) h->owner->changed = 1;
+        snprintf(h->name, sizeof h->name, "%s", a[0].s);
+        break;
+    case 3: {
+        struct zwlr_output_mode_v1 *m = (struct zwlr_output_mode_v1 *)a[0].o;
+        struct wl_head_mode *mode = wl_node_listen(&h->modes, sizeof *mode, offsetof(struct wl_head_mode, next),
+                                                  1, m, &mode_listener, NULL);
+        if (mode) *mode = (struct wl_head_mode){ .mode = m, .owner = h->owner, .head = h, .next = mode->next };
+        break;
+    }
+    case 4:
+        if (h->enabled != a[0].i) h->owner->changed = 1;
+        h->enabled = a[0].i;
+        break;
+    case 5:
+        for (struct wl_head_mode *mode = h->modes; mode; mode = mode->next) {
+            if (mode->mode == (struct zwlr_output_mode_v1 *)a[0].o) {
+                if (h->current != mode) h->owner->changed = 1;
+                h->current = mode;
+            }
+        }
+        break;
+    case 6:
+        if (h->x != a[0].i || h->y != a[1].i) h->owner->changed = 1;
+        h->x = a[0].i;
+        h->y = a[1].i;
+        break;
+    case 7:
+        if (h->transform != a[0].i) h->owner->changed = 1;
+        h->transform = a[0].i;
+        break;
+    case 8: {
+        double value = wl_fixed_to_double(a[0].f);
+        if (h->scale != value) h->owner->changed = 1;
+        h->scale = value;
+        break;
+    }
+    case 9:
+        head_finished(h, target);
+        break;
+    }
+    return 0;
 }
-
-static const struct zwlr_output_head_v1_listener head_listener = {
-    .name = head_name,
-    .description = head_string,
-    .physical_size = head_physical_size,
-    .mode = head_mode,
-    .enabled = head_enabled,
-    .current_mode = head_current_mode,
-    .position = head_position,
-    .transform = head_transform,
-    .scale = head_scale,
-    .finished = head_finished,
-    .make = head_string,
-    .model = head_string,
-    .serial_number = head_string,
-    .adaptive_sync = head_adaptive_sync,
-};
 
 static void new_head(void *data, struct zwlr_output_manager_v1 *m, struct zwlr_output_head_v1 *hd)
 {
     struct wl_heads *inventory = data;
     (void)m;
-    struct wl_head *h = wl_node_listen(&inventory->first, sizeof *h, offsetof(struct wl_head, next), 1, hd, &head_listener);
+    struct wl_head *h = wl_node_listen(&inventory->first, sizeof *h, offsetof(struct wl_head, next), 1, hd, NULL, head_event);
     if (h) {
         *h = (struct wl_head){ .head = hd, .owner = inventory, .scale = 1.0, .next = h->next };
         inventory->changed = 1;

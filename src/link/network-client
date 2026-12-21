@@ -72,26 +72,24 @@ sync_tb_filter() {
     if [ "$rc_extdisplay_tb_shared" = 1 ] || { [ "$rc_extdisplay_tb_shared" != 0 ] && tb_compute_enabled; }; then
         raw=$("$EXTDISPLAY_BROKER" --print-port 2>/dev/null) || raw=
         if ! ext_port=$(tcp_port "$raw"); then
-            printf '<4>network-client: %s gives no port: the extended display port stays closed on Thunderbolt\n' \
-                "$EXTDISPLAY_BROKER" >/dev/kmsg
+            locachy_kmsg network-client 4 "$EXTDISPLAY_BROKER gives no port: the extended display port stays closed on Thunderbolt"
         fi
     fi
     if tb_compute_enabled; then
         raw=${override_port:-$rc_compute_port}
         if ! comp_port=$(tcp_port "$raw"); then
-            printf '<4>network-client: compute_port is not a port (%s): the default %s is opened on Thunderbolt, as locachy-compute listens on it\n' \
-                "${raw:-unset}" "$LOCACHY_COMPUTE_DEFAULT_PORT" >/dev/kmsg
+            locachy_kmsg network-client 4 "compute_port is not a port (${raw:-unset}): the default $LOCACHY_COMPUTE_DEFAULT_PORT is opened on Thunderbolt, as locachy-compute listens on it"
             comp_port=$LOCACHY_COMPUTE_DEFAULT_PORT
         fi
     fi
     if [ -n "$rc_service_periph" ]; then
         if ! periph_port=$(tcp_port "$rc_periph_port"); then
-            printf '<4>network-client: periph_port is not a port (%s): the default %s is opened on Thunderbolt, as periphd listens on it\n' \
-                "${rc_periph_port:-unset}" "$LOCACHY_PERIPH_DEFAULT_PORT" >/dev/kmsg
+            locachy_kmsg network-client 4 "periph_port is not a port (${rc_periph_port:-unset}): the default $LOCACHY_PERIPH_DEFAULT_PORT is opened on Thunderbolt, as periphd listens on it"
             periph_port=$LOCACHY_PERIPH_DEFAULT_PORT
         fi
     fi
     locachy_netns_run "$NS" bash -euc '
+        eval "$1"; shift
         ext_port=$1
         tcp_ports=() udp_ports=()
         [ -z "$ext_port" ] || udp_ports+=(5353)
@@ -99,10 +97,6 @@ sync_tb_filter() {
             [ -z "$port" ] || [[ " ${tcp_ports[*]} " == *" $port "* ]] || tcp_ports+=("$port")
         done
         nft list table inet locachy-filter >/dev/null 2>&1 || exit 0
-        warn() {
-            printf "network-client: warning: %s\n" "$1" >&2
-            [ ! -w /dev/kmsg ] || printf "<4>network-client: warning: %s\n" "$1" >/dev/kmsg 2>/dev/null || true
-        }
         status=0 ifaces=()
         for p in /sys/class/net/*; do
             [ -e "$p" ] || continue
@@ -111,18 +105,18 @@ sync_tb_filter() {
             drv=$(readlink -f "$p/device/driver" 2>/dev/null || true)
             [ "${drv##*/}" = thunderbolt-net ] || continue
             if [[ ! "$dev" =~ ^[A-Za-z0-9_.-]+$ ]] || [ "$dev" = . ] || [ "$dev" = .. ]; then
-                warn "refusing unsafe interface name: $dev"; status=1; continue
+                locachy_kmsg --stderr network-client 4 "warning: refusing unsafe interface name: $dev"; status=1; continue
             fi
             sysctl_ok=1
             if [ -n "${tcp_ports[0]:-}" ]; then
                 for key in accept_ra autoconf forwarding accept_redirects; do
                     [[ "$dev" == *.* ]] && sysctl_key="net/ipv6/conf/$dev/$key" || sysctl_key="net.ipv6.conf.$dev.$key"
                     if ! sysctl -q -w "$sysctl_key=0"; then
-                        warn "cannot set $sysctl_key=0"
+                        locachy_kmsg --stderr network-client 4 "warning: cannot set $sysctl_key=0"
                         [ "$key" = accept_redirects ] || { sysctl_ok=0; status=1; }
                     fi
                 done
-                [ "$sysctl_ok" != 1 ] || ip link set dev "$dev" up || { warn "cannot bring interface $dev up"; status=1; }
+                [ "$sysctl_ok" != 1 ] || ip link set dev "$dev" up || { locachy_kmsg --stderr network-client 4 "warning: cannot bring interface $dev up"; status=1; }
             fi
             [ "$sysctl_ok" != 1 ] || ifaces+=("$dev")
         done
@@ -135,7 +129,7 @@ sync_tb_filter() {
         }
         { emit_set tb_ifaces 1 "${ifaces[@]}"; emit_set tb_tcp_ports 0 "${tcp_ports[@]}"; emit_set tb_udp_ports 0 "${udp_ports[@]}"; } | nft -f -
         exit "$status"
-    ' bash "$ext_port" "$comp_port" "$periph_port"
+    ' bash "$(declare -f locachy_kmsg)" "$ext_port" "$comp_port" "$periph_port"
 }
 
 # Interface dev of the host to locachy-net; fails saying so if it stays on host.
@@ -151,8 +145,7 @@ move_interface() {
         case $(readlink -f "$path") in /sys/devices/virtual/*) return 0 ;; esac
         if [ -n "$link_on" ]; then
             if [ -z "$debug_mac" ]; then
-                printf '<4>network-client: the debug link has no port (no debug_link_mac: turn it off and on again); %s goes to %s\n' \
-                    "$dev" "$NS" >/dev/kmsg
+                locachy_kmsg network-client 4 "the debug link has no port (no debug_link_mac: turn it off and on again); $dev goes to $NS"
             elif debug_port "$dev"; then
                 return 0
             fi
@@ -167,8 +160,7 @@ move_interface() {
         return 0
     fi
     ip link set dev "$dev" down 2>/dev/null || :
-    printf '<3>network-client: %s stays on the host, down: it cannot go to %s (%s)\n' \
-        "$dev" "$NS" "${err//$'\n'/ }" >/dev/kmsg
+    locachy_kmsg network-client 3 "$dev stays on the host, down: it cannot go to $NS (${err//$'\n'/ })"
     return 1
 }
 
@@ -184,7 +176,7 @@ unblock_wlan() {
     local r
     for r in /sys/class/rfkill/rfkill*; do
         [ "$(cat "$r/type" 2>/dev/null)" = wlan ] || continue
-        printf '0\n' 2>/dev/null >"$r/soft" || printf '<4>network-client: cannot unblock %s\n' "${r##*/}" >/dev/kmsg
+        printf '0\n' 2>/dev/null >"$r/soft" || locachy_kmsg network-client 4 "cannot unblock ${r##*/}"
     done
 }
 
@@ -270,8 +262,7 @@ case "${1:-}" in
         # NetworkManager deactivates its devices cleanly before the sleep,
         # through its own suspend/resume interface (Sleep, which pm-utils'
         # hook called where there is no logind). Not running: nothing to do.
-        nm_sleep true || printf '<4>network-client: NetworkManager did not go to sleep before %s\n' \
-            "${3:-the sleep}" >/dev/kmsg
+        nm_sleep true || locachy_kmsg network-client 4 "NetworkManager did not go to sleep before ${3:-the sleep}"
         exit 0
         ;;
     post)
@@ -284,8 +275,7 @@ case "${1:-}" in
         unblock_wlan
         sync_tb_filter || :
         if ! nm_sleep false; then
-            printf '<4>network-client: NetworkManager did not wake after %s: starting the network again\n' \
-                "${3:-the sleep}" >/dev/kmsg
+            locachy_kmsg network-client 4 "NetworkManager did not wake after ${3:-the sleep}: starting the network again"
             # End the running service (only if it is a session leader of PID 1).
             if IFS= read -r pid <"$PIDFILE" 2>/dev/null && [[ "$pid" =~ ^[0-9]+$ ]] &&
                 stat=$(cat "/proc/$pid/stat" 2>/dev/null); then
@@ -424,7 +414,7 @@ sync_tb_filter || :
 # interface is exposed. The helper installs its transition block first and
 # leaves it in place on failure; no service is allowed to go direct.
 layer_policy reconcile || {
-    printf '<3>network-client: network policy failed: no network\n' >/dev/kmsg
+    locachy_kmsg network-client 3 "network policy failed: no network"
     exit 1
 }
 
@@ -437,12 +427,8 @@ sync_tb_filter || :
 # The system bus, service_system_bus's (bus-client): NetworkManager and
 # wpa_supplicant cannot do without it; until it is there, process 1 starts
 # this again.
-for _ in $(seq 1 100); do
-    [ -S /run/dbus/system_bus_socket ] && break
-    sleep 0.1
-done
-[ -S /run/dbus/system_bus_socket ] || {
-    printf '<4>network-client: no system bus (service_system_bus) yet\n' >/dev/kmsg
+locachy_wait_socket /run/dbus/system_bus_socket 100 0.1 || {
+    locachy_kmsg network-client 4 "no system bus (service_system_bus) yet"
     exit 1
 }
 
@@ -451,7 +437,7 @@ done
 mkdir -p "${PIDFILE%/*}"
 printf '%s\n' "$$" >"$PIDFILE.new" && mv -f "$PIDFILE.new" "$PIDFILE"
 
-printf '<6>network-client: starting udevd, wpa_supplicant and NetworkManager in %s\n' "$NS" >/dev/kmsg
+locachy_kmsg network-client 6 "starting udevd, wpa_supplicant and NetworkManager in $NS"
 # udevd of locachy-net and NetworkManager, sharing a /run/udev of their own,
 # and wpa_supplicant, which NetworkManager drives on the system bus (started
 # here, in locachy-net with the wireless cards: the bus would start it on the
@@ -471,15 +457,13 @@ exec ip netns exec "$NS" unshare --mount --propagation slave bash -euc '
     }
     trap cleanup EXIT
     trap "exit 0" TERM INT
-    until [ -S /run/udev/control ]; do
-        kill -0 "$udevd" 2>/dev/null || exit 1
-        sleep 0.05
-    done
+    eval "$1"
+    locachy_wait_socket /run/udev/control 600 0.05 "$udevd" ||
+        locachy_die network-client "udevd did not create /run/udev/control"
     timeout 30 udevadm trigger --action=add --subsystem-match=net --settle || true
     # Do not let the bus activate wpa_supplicant in the host namespace.
-    eval "$1"
     locachy_wait_dbus_name --system fi.w1.wpa_supplicant1 100 0.1 "$wpa" || exit 1
     NetworkManager --no-daemon &
     nm=$!
     wait -n "$udevd" "$wpa" "$nm"
-' "$0" "$(declare -f locachy_wait_dbus_name)"
+' "$0" "$(declare -f locachy_die locachy_wait_socket locachy_wait_dbus_name)"

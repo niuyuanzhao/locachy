@@ -1,7 +1,6 @@
 #!/usr/bin/python3 -I
 """Read and change firmware graphics settings (MUX and discrete GPU), not live routing."""
 import argparse
-from functools import partial
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +9,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
-import locachy_config  # noqa: E402
+import locachy_jobs  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 FIRMWARE_CLASS = Path("/sys/class/firmware-attributes")
@@ -139,20 +138,6 @@ class Graphics:
         return 0
 
 
-jobs_helper = partial(lsys.load_helper, "locachy_jobs", __file__)
-
-
-def run_mutation(name, wanted):
-    jobs = jobs_helper()
-    mode = jobs.execution_mode()
-    if mode == "queue":
-        return jobs.submit(CONTROLS[name][2], [wanted], wait=True)
-    if mode not in ("job", "offline"):
-        raise RuntimeError("could not determine system job execution mode")
-    with locachy_config.file_lock(FIRMWARE_LOCK):
-        return Graphics().change(name, wanted)
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -170,7 +155,9 @@ def main(argv=None):
     if os.geteuid() != 0:
         print("locachy-gpu-graphics: changing firmware settings requires root", file=sys.stderr)
         return 1
-    return lsys.run_cli("locachy-gpu-graphics", lambda a: run_mutation(a.command.removeprefix("set-"), a.value), args,
+    name = args.command.removeprefix("set-")
+    return lsys.run_cli("locachy-gpu-graphics", lambda a: locachy_jobs.run_job(
+        CONTROLS[name][2], [a.value], lambda _: Graphics().change(name, a.value), lock=FIRMWARE_LOCK), args,
                         exc_types=(OSError, RuntimeError, ValueError, ImportError))
 
 

@@ -12,12 +12,9 @@
  *     the richer snippet).
  *
  * Protocol with locachy-searchd (AF_UNIX SOCK_STREAM):
- *   Request:  Q <scope> <query>\n   (scope: names | content | all; <= 256 bytes)
- *   Response: zero or more lines of
- *               R <layer> <kind>\t<path>\t<name>\t<snippet>\n
- *             terminated by E\n (or DONE\n in legacy test fixtures).
- *   Optional status lines ("S <files>\t<docs>\t<indexing>" or "STATUS ...")
- *   are also accepted if a peer emits them.
+ *   Request:  S\n for status, or Q <scope> <query>\n (names | content | all)
+ *   Response: optional STATUS, zero or more hits, and E\n.
+ *   Hit: R <layer> <kind>\t<path>\t<name>\t<snippet>\n
  *
  * Keys (all standard actions via base/key-action.c):
  *   Typing / UTF-8 / IME   Edit the query
@@ -208,7 +205,7 @@ struct search_state {
     int64_t blink_ms;
     int     cursor_on;
 
-    /* Optional index statistics from STATUS / S line. */
+    /* Optional index statistics from the STATUS line. */
     struct daemon_stats stats;
 
     /* User home directory (for '~' path compaction). */
@@ -329,38 +326,27 @@ enum proto_line_kind {
 /* Parse one newline-stripped protocol line from locachy-searchd.
  * Expected daemon hit format:
  *   R <layer> <kind>\t<path>\t<name>\t<snippet>
- * Terminator:
- *   E   (or DONE)
- * Optional status:
- *   S <files>\t<docs>\t<indexing>
- *   STATUS files=<n> docs=<n> indexing=<0|1>
+ * Terminator: E
+ * Optional status: STATUS files=<n> docs=<n> indexing=<0|1> docs_mode=<on|off|paused>
  */
 static enum proto_line_kind search_parse_line(const char *line,
                                               struct search_result *hit_out,
                                               struct daemon_stats *stats_out)
 {
     if (!line || !line[0]) return PROTO_IGNORE;
-    if (strcmp(line, "E") == 0 || strcmp(line, "DONE") == 0) return PROTO_END;
+    if (strcmp(line, "E") == 0) return PROTO_END;
     if (strncmp(line, "ERR", 3) == 0 && (!line[3] || line[3] == ' ' || line[3] == '\t')) return PROTO_ERROR;
-    if ((line[0] == 'S' && line[1] == ' ') || strncmp(line, "STATUS ", 7) == 0) {
-        long long files = 0, docs = 0;
-        int indexing = 0, ok = 0, docs_off = 0, docs_paused = 0;
-        if (line[0] == 'S' && line[1] == ' ') {
-            ok = sscanf(line + 2, "%lld %lld %d", &files, &docs, &indexing) >= 2;
-        } else {
-            const char *pf = strstr(line + 7, "files="), *pd = strstr(line + 7, "docs=");
-            const char *pi = strstr(line + 7, "indexing="), *pm = strstr(line + 7, "docs_mode=");
-            if (pf) files = strtoll(pf + 6, NULL, 10);
-            if (pd) docs = strtoll(pd + 5, NULL, 10);
-            if (pi) indexing = atoi(pi + 9);
-            docs_off = pm && strncmp(pm + 10, "off", 3) == 0;
-            docs_paused = pm && strncmp(pm + 10, "paused", 6) == 0;
-            ok = pf || pd;
-        }
-        if (!ok || !stats_out) return PROTO_IGNORE;
+    if (strncmp(line, "STATUS ", 7) == 0) {
+        const char *pf = strstr(line + 7, "files="), *pd = strstr(line + 7, "docs=");
+        const char *pi = strstr(line + 7, "indexing="), *pm = strstr(line + 7, "docs_mode=");
+        if (!stats_out || (!pf && !pd)) return PROTO_IGNORE;
+        long long files = pf ? strtoll(pf + 6, NULL, 10) : 0;
+        long long docs = pd ? strtoll(pd + 5, NULL, 10) : 0;
         *stats_out = (struct daemon_stats){
             .known = 1, .files = files > 0 ? files : 0, .docs = docs > 0 ? docs : 0,
-            .indexing = indexing != 0, .docs_off = docs_off, .docs_paused = docs_paused,
+            .indexing = pi && atoi(pi + 9) != 0,
+            .docs_off = pm && strncmp(pm + 10, "off", 3) == 0,
+            .docs_paused = pm && strncmp(pm + 10, "paused", 6) == 0,
         };
         return PROTO_STATUS;
     }
@@ -566,27 +552,70 @@ static void rebuild_view(struct search_state *st)
 
 /* --- Non-blocking Unix socket client for locachy-searchd --- */
 
-static void sock_close(struct search_state *st)
+static int search_receive_line(const char *line, size_t len, void *arg)
 {
+    struct search_state *st = arg;
+    /* base_lines passes its own buffer. Only the request fd can close this view. */
+    if (line == st->request_buf)
+        return len == 5 && !memcmp(line, "close", len) ? (st->quit = 1) : 0;
+    if (memchr(line, '\0', len)) return 0;
+    if (len && line[len - 1] == '\r') st->inbuf[len - 1] = '\0';
+    struct search_result hit;
+    switch (search_parse_line(line, &hit, &st->stats)) {
+    case PROTO_HIT:
+        if (st->request == REQUEST_QUERY && daemon_hits_add(st, &hit) >= 0) st->hits_changed = 1;
+        break;
+    case PROTO_END:
+        if (st->request == REQUEST_QUERY) st->hits_changed = 1;
+        st->request = REQUEST_IDLE;
+        break;
+    case PROTO_ERROR:
+        st->request = REQUEST_IDLE;
+        /* fall through */
+    case PROTO_STATUS:
+        st->dirty = 1;
+        break;
+    default: break;
+    }
+    return 0;
+}
+
+/* Advance socket I/O with poll events, or cancel the connection on events == 0. */
+static void search_socket(struct search_state *st, short events)
+{
+    if (events == 0) goto disconnect;
+    if (st->sock_fd < 0) return;
+    if (events & (POLLOUT | POLLHUP | POLLERR)) {
+        while (st->out_off < st->out_len) {
+            ssize_t n = send(st->sock_fd, st->outbuf + st->out_off, st->out_len - st->out_off, MSG_NOSIGNAL);
+            if (n > 0) { st->out_off += (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            st->daemon_down = st->dirty = 1;
+            goto disconnect;
+        }
+        if (st->out_off >= st->out_len) st->out_off = st->out_len = 0;
+    }
+    if (!(events & (POLLIN | POLLHUP | POLLERR))) return;
+    st->hits_changed = 0;
+    for (;;) {
+        char buf[4096];
+        ssize_t n = recv(st->sock_fd, buf, sizeof buf, 0);
+        if (n > 0 && base_lines_feed(&st->input, buf, (size_t)n) == 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n != 0) st->daemon_down = st->dirty = 1;
+        else if (st->request == REQUEST_QUERY) st->dirty = 1;
+        events = 0;
+        break;
+    }
+    if (st->hits_changed) rebuild_view(st);
+    if (events) return;
+disconnect:
     if (st->sock_fd >= 0) { close(st->sock_fd); st->sock_fd = -1; }
     st->request = REQUEST_IDLE;
     st->out_off = st->out_len = 0;
     base_lines_finish(&st->input);
-}
-
-static void sock_flush_out(struct search_state *st)
-{
-    if (st->sock_fd < 0) return;
-    while (st->out_off < st->out_len) {
-        ssize_t n = send(st->sock_fd, st->outbuf + st->out_off, st->out_len - st->out_off, MSG_NOSIGNAL);
-        if (n > 0) { st->out_off += (size_t)n; continue; }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        sock_close(st);
-        st->daemon_down = st->dirty = 1;
-        return;
-    }
-    if (st->out_off >= st->out_len) st->out_off = st->out_len = 0;
 }
 
 enum query_event { QUERY_EDIT = 0, QUERY_NOW = 1, QUERY_DUE, QUERY_STATUS };
@@ -601,11 +630,11 @@ static void schedule_query(struct search_state *st, enum query_event event)
         memcpy(st->outbuf, "S\n", 2);
         st->out_len = 2;
         st->request = REQUEST_STATUS;
-        sock_flush_out(st);
-        if (st->out_len) sock_close(st); /* The first query will reconnect. */
+        search_socket(st, POLLOUT);
+        if (st->out_len) search_socket(st, 0); /* The first query will reconnect. */
         return;
     }
-    if (st->request != REQUEST_IDLE) sock_close(st);
+    if (st->request != REQUEST_IDLE) search_socket(st, 0);
     int debounce = 0;
     if (event != QUERY_DUE && st->tab != TAB_APPS && st->q.text[strspn(st->q.text, " \t")]) {
         int64_t now = base_monotonic_ms();
@@ -629,54 +658,9 @@ static void schedule_query(struct search_state *st, enum query_event event)
         st->out_off = 0;
         st->out_len = (size_t)rlen;
         st->request = REQUEST_QUERY;
-        sock_flush_out(st);
+        search_socket(st, POLLOUT);
         if (st->sock_fd >= 0 || !st->daemon_down) break;
     }
-}
-
-static int daemon_line(const char *line, size_t len, void *arg)
-{
-    struct search_state *st = arg;
-    if (memchr(line, '\0', len)) return 0;
-    if (len && line[len - 1] == '\r') st->inbuf[len - 1] = '\0';
-    struct search_result hit;
-    switch (search_parse_line(line, &hit, &st->stats)) {
-    case PROTO_HIT:
-        if (st->request == REQUEST_QUERY && daemon_hits_add(st, &hit) >= 0) st->hits_changed = 1;
-        break;
-    case PROTO_END:
-        if (st->request == REQUEST_QUERY) st->hits_changed = 1;
-        st->request = REQUEST_IDLE;
-        break;
-    case PROTO_ERROR:
-        st->request = REQUEST_IDLE;
-        /* fall through */
-    case PROTO_STATUS:
-        st->dirty = 1;
-        break;
-    default: break;
-    }
-    return 0;
-}
-
-/* Drain complete lines for the current request; the framer drops overlong lines. */
-static void sock_read_in(struct search_state *st)
-{
-    if (st->sock_fd < 0) return;
-    st->hits_changed = 0;
-    for (;;) {
-        char buf[4096];
-        ssize_t n = recv(st->sock_fd, buf, sizeof buf, 0);
-        if (n > 0 && base_lines_feed(&st->input, buf, (size_t)n) == 0) continue;
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        int was_inflight = st->request == REQUEST_QUERY;
-        sock_close(st);
-        if (n != 0) st->daemon_down = st->dirty = 1;
-        else if (was_inflight) st->dirty = 1;
-        break;
-    }
-    if (st->hits_changed) rebuild_view(st);
 }
 
 /* --- Drawing --- */
@@ -1044,21 +1028,15 @@ done:
 
 /* --- Lifecycle --- */
 
-static int request_line(const char *line, size_t len, void *arg)
-{
-    struct search_state *st = arg;
-    return len == 5 && !memcmp(line, "close", len) ? (st->quit = 1) : 0;
-}
-
 static void search_state_init(struct search_state *st, const char *containers_dir)
 {
     memset(st, 0, sizeof *st);
     st->list = (struct ui_list){ .hit_base = HIT_ROW_BASE, .height = item_height, .draw = draw_result, .arg = st };
     ui_edit_init(&st->q, &query_spec, st->query, sizeof st->query, NULL);
     st->input = (struct base_lines){ .buf = st->inbuf, .cap = sizeof st->inbuf,
-                                    .flags = BASE_LINES_LF | BASE_LINES_DROP, .line = daemon_line, .arg = st };
+                                    .flags = BASE_LINES_LF | BASE_LINES_DROP, .line = search_receive_line, .arg = st };
     st->requests = (struct base_lines){ .buf = st->request_buf, .cap = sizeof st->request_buf,
-                                       .flags = BASE_LINES_LF | BASE_LINES_DROP, .line = request_line, .arg = st };
+                                       .flags = BASE_LINES_LF | BASE_LINES_DROP, .line = search_receive_line, .arg = st };
     st->sock_fd = st->req_fd = -1;
     st->tab = TAB_ALL;
     st->cursor_on = st->dirty = 1;
@@ -1102,7 +1080,7 @@ static void req_read_in(struct search_state *st)
 
 static void search_state_free(struct search_state *st)
 {
-    sock_close(st);
+    search_socket(st, 0);
     if (st->req_fd >= 0) { close(st->req_fd); st->req_fd = -1; }
     free(st->daemon_hits);
     free(st->view);
@@ -1134,10 +1112,9 @@ static int search_wake(struct ui_app *app, enum ui_wake_reason why, const struct
     struct search_state *st = arg;
     for (size_t i = 0; i < n; i++) {
         short events = fds[i].revents;
-        if (fds[i].fd == st->sock_fd) {
-            if (events & (POLLOUT | POLLHUP | POLLERR)) sock_flush_out(st);
-            if (events & (POLLIN | POLLHUP | POLLERR)) sock_read_in(st);
-        } else if (fds[i].fd == st->req_fd && (events & (POLLIN | POLLHUP | POLLERR))) req_read_in(st);
+        if (!events) continue;
+        if (fds[i].fd == st->sock_fd) search_socket(st, events);
+        else if (fds[i].fd == st->req_fd && (events & (POLLIN | POLLHUP | POLLERR))) req_read_in(st);
     }
     return st->quit ? UI_APP_EXIT : UI_APP_CONT;
 }

@@ -157,7 +157,7 @@ static void test_dirs_moves_and_subtrees(void)
 
     struct search_index *idx = NULL;
     CHECK(search_index_open(db_path, &idx) == SEARCH_OK);
-    CHECK(search_index_begin(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
     CHECK(search_index_in_tx(idx) == 1);
 
     int64_t gen = search_index_next_gen(idx);
@@ -173,9 +173,9 @@ static void test_dirs_moves_and_subtrees(void)
     int64_t f2 = search_index_upsert_file(idx, work, "notes.md", 128, 201,
                                           SEARCH_KIND_TEXT, gen, SEARCH_TEXT_PENDING);
     CHECK(f1 > 0 && f2 > 0);
-    CHECK(search_index_set_text(idx, f1, "alpha beta quarterly revenue summary", 36) == SEARCH_OK);
-    CHECK(search_index_set_text(idx, f2, "meeting notes for architecture review", 37) == SEARCH_OK);
-    CHECK(search_index_commit(idx) == SEARCH_OK);
+    CHECK(search_index_set_text(idx, f1, SEARCH_TEXT_INDEXED, "alpha beta quarterly revenue summary", 36) == SEARCH_OK);
+    CHECK(search_index_set_text(idx, f2, SEARCH_TEXT_INDEXED, "meeting notes for architecture review", 37) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
 
     int64_t f_count = -1, d_count = -1;
     CHECK(search_index_counts(idx, &f_count, &d_count) == SEARCH_OK);
@@ -191,33 +191,55 @@ static void test_dirs_moves_and_subtrees(void)
     CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_OK);
     CHECK(strcmp(path, "/home/alice/Documents/Work") == 0);
 
+    int64_t mtime = 0;
+    CHECK(search_index_find(idx, 1, docs, "Work", &mtime) == work && mtime == 102);
+    CHECK(search_index_find(idx, 0, work, "notes.md", NULL) == f2);
+    CHECK(search_index_find(idx, 0, 0, "notes.md", NULL) == SEARCH_ERR_INVAL);
+
+    /* Rolling back a directory move also drops the cached destination path. */
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
+    CHECK(search_index_move(idx, 1, work, arch, "Temporary") == SEARCH_OK);
+    CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_OK);
+    CHECK(strcmp(path, "/home/alice/Archive/Temporary") == 0);
+    CHECK(search_index_tx(idx, SEARCH_TX_ROLLBACK) == SEARCH_OK);
+    CHECK(search_index_in_tx(idx) == 0);
+    CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_OK);
+    CHECK(strcmp(path, "/home/alice/Documents/Work") == 0);
+
     /* Moving a directory into its own descendant must be refused. */
-    CHECK(search_index_move_dir(idx, docs, work, "BadMove") == SEARCH_ERR_INVAL);
+    CHECK(search_index_move(idx, 1, docs, work, "BadMove") == SEARCH_ERR_INVAL);
 
     /* Move Work under Archive with one UPDATE and verify path cache updates. */
-    CHECK(search_index_move_dir(idx, work, arch, "Work2026") == SEARCH_OK);
+    CHECK(search_index_move(idx, 1, work, arch, "Work2026") == SEARCH_OK);
     CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_OK);
     CHECK(strcmp(path, "/home/alice/Archive/Work2026") == 0);
 
     /* Move a file and verify names_fts reflects the new name and drops the old. */
-    CHECK(search_index_move_file(idx, f2, arch, "roadmap.md") == SEARCH_OK);
+    CHECK(search_index_move(idx, 0, f2, arch, "roadmap.md") == SEARCH_OK);
 
     struct search_hit hits[16];
     size_t count = 0;
-    CHECK(search_index_query_names(idx, "roadmap", 16, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "roadmap", 16, hits, &count) == SEARCH_OK);
     CHECK(count == 1 && hits[0].file_id == f2);
     CHECK(strcmp(hits[0].path, "/home/alice/Archive/roadmap.md") == 0);
 
-    CHECK(search_index_query_names(idx, "notes", 16, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "notes", 16, hits, &count) == SEARCH_OK);
     CHECK(count == 0);
 
+    CHECK(search_index_set_text(idx, f2, SEARCH_TEXT_SKIPPED, NULL, 0) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "architecture", 16, hits, &count) == SEARCH_OK && count == 0);
+    CHECK(search_index_delete(idx, 0, f2) == SEARCH_OK);
+    CHECK(search_index_find(idx, 0, arch, "roadmap.md", NULL) == SEARCH_ERR_NOTFOUND);
+    CHECK(search_index_query(idx, 1, "roadmap", 16, hits, &count) == SEARCH_OK && count == 0);
+    CHECK(search_index_query(idx, 3, "roadmap", 16, hits, &count) == SEARCH_ERR_INVAL);
+
     /* Delete Archive subtree recursively; verify dirs, files, names_fts, docs_fts, docs_uni are empty. */
-    CHECK(search_index_delete_subtree(idx, arch) == SEARCH_OK);
-    CHECK(search_index_query_names(idx, "quarterly", 16, hits, &count) == SEARCH_OK);
+    CHECK(search_index_delete(idx, 1, arch) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "quarterly", 16, hits, &count) == SEARCH_OK);
     CHECK(count == 0);
-    CHECK(search_index_query_content(idx, "revenue", 16, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "revenue", 16, hits, &count) == SEARCH_OK);
     CHECK(count == 0);
-    CHECK(search_index_query_content(idx, "re", 16, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "re", 16, hits, &count) == SEARCH_OK);
     CHECK(count == 0);
     CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_ERR_NOTFOUND);
 
@@ -236,7 +258,7 @@ static void test_queries_and_escaping(void)
 
     struct search_index *idx = NULL;
     CHECK(search_index_open(db_path, &idx) == SEARCH_OK);
-    CHECK(search_index_begin(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
 
     int64_t gen = search_index_next_gen(idx);
     int64_t root = search_index_upsert_dir(idx, 0, "/home/alice", 10, gen);
@@ -255,15 +277,15 @@ static void test_queries_and_escaping(void)
     const char *body_en = "First line\twith\ttabs\nSecond line mentions trigonometry and quantum mechanics.";
     const char *body_cjk = "\xe4\xb8\xad\xe6\x96\x87\xe5\x85\xa8\xe6\x96\x87\xe6\xa3\x80\xe7\xb4\xa2\xe6\xb5\x8b\xe8\xaf\x95 "
                            "and short prefix xyalpha keyword."; /* 中文全文检索测试 */
-    CHECK(search_index_set_text(idx, f_exact, body_en, strlen(body_en)) == SEARCH_OK);
-    CHECK(search_index_set_text(idx, f_cjk, body_cjk, strlen(body_cjk)) == SEARCH_OK);
-    CHECK(search_index_commit(idx) == SEARCH_OK);
+    CHECK(search_index_set_text(idx, f_exact, SEARCH_TEXT_INDEXED, body_en, strlen(body_en)) == SEARCH_OK);
+    CHECK(search_index_set_text(idx, f_cjk, SEARCH_TEXT_INDEXED, body_cjk, strlen(body_cjk)) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
 
     struct search_hit hits[SEARCH_MAX_RESULTS];
     size_t count = 0;
 
     /* 3+ char name query: exact match ranks ahead of prefix and substring. */
-    CHECK(search_index_query_names(idx, "Makefile", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "Makefile", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 3);
     if (count >= 3) {
         CHECK(hits[0].file_id == f_exact);
@@ -273,53 +295,53 @@ static void test_queries_and_escaping(void)
     }
 
     /* 1-2 char name query: prefix + bounded LIKE fallback. */
-    CHECK(search_index_query_names(idx, "ma", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "ma", 20, hits, &count) == SEARCH_OK);
     CHECK(count >= 3);
     CHECK(has_hit_id(hits, count, f_exact));
     CHECK(has_hit_id(hits, count, f_pref));
     CHECK(has_hit_id(hits, count, f_sub));
 
     /* Short 2-char CJK name query. */
-    CHECK(search_index_query_names(idx, "\xe8\xae\xa1\xe5\x88\x92", 20, hits, &count) == SEARCH_OK); /* 计划 */
+    CHECK(search_index_query(idx, 1, "\xe8\xae\xa1\xe5\x88\x92", 20, hits, &count) == SEARCH_OK); /* 计划 */
     CHECK(count == 1 && hits[0].file_id == f_cjk);
 
     /* 3+ char content query via docs_fts trigram (substring + multi-word + CJK). */
-    CHECK(search_index_query_content(idx, "trigon", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "trigon", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 1 && hits[0].file_id == f_exact && hits[0].layer == 2);
     CHECK(strchr(hits[0].snippet, '\t') == NULL && strchr(hits[0].snippet, '\n') == NULL);
 
-    CHECK(search_index_query_content(idx, "quantum trigonometry", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "quantum trigonometry", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 1 && hits[0].file_id == f_exact);
 
-    CHECK(search_index_query_content(idx, "\xe5\x85\xa8\xe6\x96\x87\xe6\xa3\x80", 20, hits, &count) == SEARCH_OK); /* 全文检 */
+    CHECK(search_index_query(idx, 2, "\xe5\x85\xa8\xe6\x96\x87\xe6\xa3\x80", 20, hits, &count) == SEARCH_OK); /* 全文检 */
     CHECK(count == 1 && hits[0].file_id == f_cjk);
 
     /* 1-2 char content query via docs_uni unicode61 prefix match. */
-    CHECK(search_index_query_content(idx, "xy", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "xy", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 1 && hits[0].file_id == f_cjk);
 
     /* Update/replace content on same rowid (verifies contentless_delete=1). */
     const char *body_v2 = "Completely replaced document body about astronomy.";
-    CHECK(search_index_set_text(idx, f_exact, body_v2, strlen(body_v2)) == SEARCH_OK);
-    CHECK(search_index_query_content(idx, "trigon", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_set_text(idx, f_exact, SEARCH_TEXT_INDEXED, body_v2, strlen(body_v2)) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "trigon", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 0);
-    CHECK(search_index_query_content(idx, "astronomy", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "astronomy", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 1 && hits[0].file_id == f_exact);
 
     /* SQL/FTS5 injection and special characters must not error or leak rows. */
-    CHECK(search_index_query_names(idx, "100%", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "100%", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 1 && hits[0].file_id == f_quote);
-    CHECK(search_index_query_names(idx, "a\"b", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "a\"b", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 1 && hits[0].file_id == f_quote);
-    CHECK(search_index_query_names(idx, "\" OR 1=1; DROP TABLE files;--", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "\" OR 1=1; DROP TABLE files;--", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 0);
-    CHECK(search_index_query_content(idx, "NEAR(a b) \" OR * -- ; DROP TABLE dirs;", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "NEAR(a b) \" OR * -- ; DROP TABLE dirs;", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 0);
-    CHECK(search_index_query_content(idx, "\"'", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "\"'", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 0);
 
     /* Verify files table survived injection probes intact. */
-    CHECK(search_index_query_names(idx, "Makefile", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "Makefile", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 3);
 
     search_index_close(idx);
@@ -333,14 +355,14 @@ static void test_generation_sweep_and_cap(void)
 
     struct search_index *idx = NULL;
     CHECK(search_index_open(db_path, &idx) == SEARCH_OK);
-    CHECK(search_index_begin(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
 
     int64_t gen1 = search_index_next_gen(idx);
     int64_t root = search_index_upsert_dir(idx, 0, "/home/bob", 1, gen1);
     int64_t stale_dir = search_index_upsert_dir(idx, root, "old_dir", 1, gen1);
     int64_t stale_file = search_index_upsert_file(idx, stale_dir, "vanished_item.txt",
                                                   50, 10, SEARCH_KIND_TEXT, gen1, SEARCH_TEXT_PENDING);
-    CHECK(search_index_set_text(idx, stale_file, "vanished secret phrase", 22) == SEARCH_OK);
+    CHECK(search_index_set_text(idx, stale_file, SEARCH_TEXT_INDEXED, "vanished secret phrase", 22) == SEARCH_OK);
 
     /* Insert 250 matching files to verify the 200-result cap. */
     for (int i = 0; i < 250; i++) {
@@ -350,18 +372,18 @@ static void test_generation_sweep_and_cap(void)
                                                SEARCH_KIND_TEXT, gen1, SEARCH_TEXT_PENDING);
         CHECK(fid > 0);
         if (i < 210) {
-            CHECK(search_index_set_text(idx, fid, "commonbodyneedle text", 21) == SEARCH_OK);
+            CHECK(search_index_set_text(idx, fid, SEARCH_TEXT_INDEXED, "commonbodyneedle text", 21) == SEARCH_OK);
         }
     }
-    CHECK(search_index_commit(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
 
     /* Query asking for 500 results must clamp to SEARCH_MAX_RESULTS (200). */
     struct search_hit *hits = calloc(SEARCH_MAX_RESULTS, sizeof *hits);
     CHECK(hits != NULL);
     size_t count = 0;
-    CHECK(search_index_query_names(idx, "matchtoken", 500, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "matchtoken", 500, hits, &count) == SEARCH_OK);
     CHECK(count == SEARCH_MAX_RESULTS);
-    CHECK(search_index_query_content(idx, "commonbodyneedle", 500, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "commonbodyneedle", 500, hits, &count) == SEARCH_OK);
     CHECK(count == SEARCH_MAX_RESULTS);
 
     /* Pending docs query returns files still in PENDING/STALE state (40 of 250). */
@@ -371,7 +393,7 @@ static void test_generation_sweep_and_cap(void)
     CHECK(npend == 40);
 
     /* Generation 2 touches only root and matchtoken_000..009; sweep removes the rest. */
-    CHECK(search_index_begin(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
     int64_t gen2 = search_index_next_gen(idx);
     CHECK(gen2 == gen1 + 1);
     CHECK(search_index_upsert_dir(idx, 0, "/home/bob", 2, gen2) == root);
@@ -387,15 +409,15 @@ static void test_generation_sweep_and_cap(void)
     CHECK(search_index_sweep_gen(idx, gen2, &df, &dd) == SEARCH_OK);
     CHECK(df == 241); /* 240 matchtokens + 1 vanished_item.txt */
     CHECK(dd == 1);   /* old_dir */
-    CHECK(search_index_commit(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
 
     CHECK(search_index_incremental_vacuum(idx, 32) == SEARCH_OK);
 
-    CHECK(search_index_query_names(idx, "matchtoken", 200, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "matchtoken", 200, hits, &count) == SEARCH_OK);
     CHECK(count == 10);
-    CHECK(search_index_query_content(idx, "vanished", 20, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "vanished", 20, hits, &count) == SEARCH_OK);
     CHECK(count == 0);
-    CHECK(search_index_query_content(idx, "commonbodyneedle", 200, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 2, "commonbodyneedle", 200, hits, &count) == SEARCH_OK);
     CHECK(count == 10);
 
     /* Modified file transitions INDEXED -> STALE and shows up in pending docs. */
@@ -420,7 +442,7 @@ static void test_ghost_filter_and_unwatched_prune(void)
 
     struct search_index *idx = NULL;
     CHECK(search_index_open(db_path, &idx) == SEARCH_OK);
-    CHECK(search_index_begin(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
     int64_t gen = search_index_next_gen(idx);
     int64_t dir = search_index_upsert_dir(idx, 0, fs_root, 1, gen);
 
@@ -436,7 +458,7 @@ static void test_ghost_filter_and_unwatched_prune(void)
                                           SEARCH_KIND_TEXT, gen, SEARCH_TEXT_SKIPPED);
         CHECK(ids[i] > 0);
     }
-    CHECK(search_index_commit(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
 
     /* Delete two files inside top 20 and one file after top 20. */
     char p[PATH_MAX];
@@ -446,7 +468,7 @@ static void test_ghost_filter_and_unwatched_prune(void)
 
     struct search_hit hits[32];
     size_t count = 0;
-    CHECK(search_index_query_names(idx, "ghostcase", 32, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "ghostcase", 32, hits, &count) == SEARCH_OK);
     CHECK(count == 25);
 
     int64_t gone[20];
@@ -461,14 +483,14 @@ static void test_ghost_filter_and_unwatched_prune(void)
     CHECK(has_hit_id(hits, count, ids[24]));
 
     /* Single-directory stale mark/prune (used by 10-minute unwatched sweep). */
-    CHECK(search_index_begin(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
     CHECK(search_index_mark_dir_children_stale(idx, dir) == SEARCH_OK);
     CHECK(search_index_upsert_file(idx, dir, "ghostcase_01.txt", 0, 999,
                                    SEARCH_KIND_TEXT, gen, SEARCH_TEXT_SKIPPED) == ids[1]);
     CHECK(search_index_prune_dir_stale(idx, dir) == SEARCH_OK);
-    CHECK(search_index_commit(idx) == SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
 
-    CHECK(search_index_query_names(idx, "ghostcase", 32, hits, &count) == SEARCH_OK);
+    CHECK(search_index_query(idx, 1, "ghostcase", 32, hits, &count) == SEARCH_OK);
     CHECK(count == 1 && hits[0].file_id == ids[1]);
 
     search_index_close(idx);
@@ -483,6 +505,12 @@ static void test_ghost_filter_and_unwatched_prune(void)
 
 int main(void)
 {
+    const char *ext;
+    CHECK(search_file_kind("/tmp/dotted.dir/Video.VTT", &ext) == SEARCH_KIND_TEXT && !strcmp(ext, "VTT"));
+    CHECK(search_file_kind("/tmp/source.CXX", NULL) == SEARCH_KIND_TEXT);
+    CHECK(search_file_kind("/tmp/Makefile", &ext) == SEARCH_KIND_TEXT && !*ext);
+    CHECK(search_file_kind("/tmp/.txt", &ext) == SEARCH_KIND_FILE && !*ext);
+    CHECK(search_file_kind("/tmp/fake.py sh", NULL) == SEARCH_KIND_FILE);
     make_tmpdir();
     test_pragmas_and_schema();
     test_dirs_moves_and_subtrees();

@@ -17,6 +17,8 @@
 static int fixture_lstat(const char *path, struct stat *st);
 static int fixture_access(const char *path, int mode);
 static int fixture_stat(const char *path, struct stat *st);
+#define SCREEN_SYSFS_DRM "sys/class/drm"
+#define SCREEN_DEV_DRI "dev/dri"
 #define lstat fixture_lstat
 #define access fixture_access
 #define stat(...) fixture_stat(__VA_ARGS__)
@@ -26,7 +28,7 @@ static int fixture_stat(const char *path, struct stat *st);
 #undef lstat
 #include "config.h"
 
-static const char *const sysfs = "sys/class/drm", *const dri = "dev/dri";
+static const char *const sysfs = SCREEN_SYSFS_DRM, *const dri = SCREEN_DEV_DRI;
 static const char *const igpu = "sys/devices/pci0000:00/0000:00:02.0";
 static const char *const apu = "sys/devices/pci0000:00/0000:00:08.1/0000:05:00.0";
 static const char *const dgpu = "sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0";
@@ -187,11 +189,16 @@ static void check_policy(void)
 {
     assert(unsetenv("LOCACHY_DRM_CARD") == 0);
     no_route();
-    assert(gpu_graphics_policy_auto("off") == 0);
-    assert(gpu_graphics_policy_auto("auto") == 1);
-    assert(gpu_graphics_policy_auto("other") == 0);
+    reset();
+    make_card("card0", dgpu, "nouveau", "0x10de\n");
+    make_card("card17", igpu, "i915", "0x8086\n");
+    field(dgpu, "removable", "fixed\n");
+    connector("card17", "eDP-1", "connected\n");
     installed = 1;
     machine_policy = "auto";
+    write_rc();
+    struct screen_hybrid_route route;
+    assert(screen_hybrid_route(&route) == 1 && strcmp(route.panel_card, "dev/dri/card17") == 0);
     user_policy = "off";
     no_route();
     user_policy = "other";

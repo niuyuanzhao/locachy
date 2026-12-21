@@ -436,14 +436,9 @@ static void format_columns(char *line, size_t size, const struct column *c,
     }
 }
 
-static const char *tab_label_cb(int i, char *buf, size_t size, void *arg)
-{
-    (void)buf; (void)size; (void)arg;
-    static const char *const names[NPAGES] = {
-        N_("Devices (fwupd)"), N_("BIOS Settings"), N_("SPI Flash (flashrom)"), N_("Machine Firmware"),
-    };
-    return i >= 0 && i < NPAGES ? _(names[i]) : "";
-}
+static const char *const tab_labels[NPAGES] = {
+    N_("Devices (fwupd)"), N_("BIOS Settings"), N_("SPI Flash (flashrom)"), N_("Machine Firmware"),
+};
 
 static void draw_header_cb(struct ui_rect area, void *arg)
 {
@@ -565,26 +560,20 @@ static void sync_app(struct ui_app *app, void *arg)
         }
     }
 
-    static struct ui_app_button btns[10];
-    static const struct { const char *label; int id; }
-        b_rels[]   = { { N_("Enter: install"), '\n' }, { N_("l: output"), 'l' }, { N_("Esc: back"), 27 }, { NULL, 0 } },
-        b_fwupd[]  = { { N_("Enter: releases"), '\n' }, { N_("r: refresh"), 'r' }, { N_("u: update"), 'u' },
-                       { N_("i: .cab"), 'i' }, { N_("v: verify"), 'v' }, { NULL, 0 } },
-        b_fwmiss[] = { { N_("P: install fwupd"), 'P' }, { N_("l: output"), 'l' }, { NULL, 0 } },
-        b_bios[]   = { { N_("Enter: change"), '\n' }, { N_("r: reload"), 'r' }, { N_("l: output"), 'l' }, { NULL, 0 } },
-        b_spi[]    = { { N_("p: probe"), 'p' }, { N_("b: backup"), 'b' }, { N_("v: verify"), 'v' },
-                       { N_("w: write"), 'w' }, { N_("c: -p"), 'c' }, { NULL, 0 } },
-        b_spimiss[]= { { N_("P: install flashrom"), 'P' }, { N_("l: output"), 'l' }, { NULL, 0 } },
-        b_mdev[]   = { { N_("Enter/w: flash"), 'w' }, { N_("i: import"), 'i' }, { N_("c: check device"), 'c' },
-                       { N_("r: reload"), 'r' }, { N_("l: output"), 'l' }, { NULL, 0 } };
-    const typeof(b_rels[0]) *src = t == &rels ? b_rels : t == &devs ? (fwupd_missing ? b_fwmiss : b_fwupd) :
-                                   t == &battrs ? b_bios : t == &mdevs ? b_mdev :
-                                   (flashrom_missing ? b_spimiss : b_spi);
-    int nb = 0;
-    for (; src[nb].label && nb < 8; nb++) btns[nb] = (struct ui_app_button){ src[nb].id, _(src[nb].label), 1 };
-    btns[nb++] = (struct ui_app_button){ K_F1, _("F1: help"), 1 };
-    app->buttons = btns;
-    app->nbuttons = nb;
+    static const struct ui_app_button
+        b_rels[]   = { { '\n', N_("Enter: install"), 1 }, { 'l', N_("l: output"), 1 }, { 27, N_("Esc: back"), 1 }, {0} },
+        b_fwupd[]  = { { '\n', N_("Enter: releases"), 1 }, { 'r', N_("r: refresh"), 1 }, { 'u', N_("u: update"), 1 },
+                       { 'i', N_("i: .cab"), 1 }, { 'v', N_("v: verify"), 1 }, {0} },
+        b_fwmiss[] = { { 'P', N_("P: install fwupd"), 1 }, { 'l', N_("l: output"), 1 }, {0} },
+        b_bios[]   = { { '\n', N_("Enter: change"), 1 }, { 'r', N_("r: reload"), 1 }, { 'l', N_("l: output"), 1 }, {0} },
+        b_spi[]    = { { 'p', N_("p: probe"), 1 }, { 'b', N_("b: backup"), 1 }, { 'v', N_("v: verify"), 1 },
+                       { 'w', N_("w: write"), 1 }, { 'c', N_("c: -p"), 1 }, {0} },
+        b_spimiss[]= { { 'P', N_("P: install flashrom"), 1 }, { 'l', N_("l: output"), 1 }, {0} },
+        b_mdev[]   = { { 'w', N_("Enter/w: flash"), 1 }, { 'i', N_("i: import"), 1 }, { 'c', N_("c: check device"), 1 },
+                       { 'r', N_("r: reload"), 1 }, { 'l', N_("l: output"), 1 }, {0} };
+    app->buttons = t == &rels ? b_rels : t == &devs ? (fwupd_missing ? b_fwmiss : b_fwupd) :
+                   t == &battrs ? b_bios : t == &mdevs ? b_mdev : (flashrom_missing ? b_spimiss : b_spi);
+    for (app->nbuttons = 0; app->buttons[app->nbuttons].label; app->nbuttons++) {}
     app->footer = _("Ctrl+Tab: page  Ctrl+Q: quit");
 }
 
@@ -869,7 +858,7 @@ static int fw_on_event(struct ui_app *app, enum ui_app_event ev, int index, int 
     if (ev == UI_APP_EV_SHOWN) { load_all(); return UI_APP_REDRAW; }
     if (ev == UI_APP_EV_TAB) { page = index; in_releases = 0; return UI_APP_REDRAW; }
     if (ev == UI_APP_EV_ACTIVATE) return dispatch_key(app, '\n', 0);
-    if (ev == UI_APP_EV_BUTTON) return index == K_F1 ? ui_app_step(app, index, 0) : dispatch_key(app, index, 0);
+    if (ev == UI_APP_EV_BUTTON) return dispatch_key(app, index, 0);
     if (ev == UI_APP_EV_CANCEL || ev == UI_APP_EV_KEY) return dispatch_key(app, key, mods);
     if (ev == UI_APP_EV_POINTER && ptr && ptr->event && ptr->event->pressed && ptr->event->button == BTN_LEFT) {
         int base = page == PAGE_SPI ? HIT_SPI : page == PAGE_MACHINE ? HIT_MDEV : -1;
@@ -901,7 +890,7 @@ int main(int argc, char **argv)
     log_pane.line = pane_line_cb;
     fw_app = (struct ui_app){
         .bar_title = _("firmware"),
-        .tab_count = NPAGES, .tab_label = tab_label_cb,
+        .tab_count = NPAGES, .tab_labels = tab_labels, .translate_buttons = 1, .auto_help_btn = 1,
         .header_rows = 1, .draw_header = draw_header_cb,
         .draw_row = draw_row_cb, .wheel_moves_sel = 1,
         .pane = &log_pane, .pane_min_rows = 4, .pane_pct = 35,

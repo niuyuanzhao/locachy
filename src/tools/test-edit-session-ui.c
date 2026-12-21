@@ -215,7 +215,9 @@ static void test_live_actions(void)
     read_saved("beta", &state, 1);
     CHECK(state.spaces[0].tabs[0].font_px == 44 && !state.spaces[0].tabs[0].numbers);
     edit_session_free(&state);
-    CHECK(session_timeout(-1) >= 0 && session_timeout(1) <= 1);
+    CHECK(session_enabled && !session_blocked && session_next >= clock_now);
+    double deadlines[] = { session_next, clock_now + 0.001 };
+    CHECK(editor_timeout(clock_now, deadlines, G_N_ELEMENTS(deadlines)) <= 2);
     choose(4);
     choose(1); /* delete alpha */
     answer("d");
@@ -330,7 +332,7 @@ static void test_owned_elsewhere(void)
     mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "second window", .len = 13 });
     clock_now += 3;
     session_tick();
-    CHECK(session_timeout(-1) == -1);
+    CHECK(!session_enabled || session_blocked);
     struct edit_session_state state = {0};
     read_saved("elsewhere", &state, 1);
     CHECK(state.ndocuments == 0);

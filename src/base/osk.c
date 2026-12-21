@@ -595,7 +595,7 @@ static int osk_set_vis(struct osk *osk, enum osk_vis vis, int dismissed, int aut
     osk->vis = vis;
     osk->dismissed_cycle = dismissed;
     if (auto_val >= 0) osk->opened_by_auto = auto_val;
-    osk_touch_cancel(osk);
+    osk_touch(osk, OSK_TOUCH_CANCEL, 0, 0, 0, 0, NULL, NULL);
     if (vis == OSK_HIDDEN) {
         osk->nav_active = 0;
         memset(osk->mod_held, 0, sizeof osk->mod_held);
@@ -668,10 +668,13 @@ int osk_text_input(struct osk *osk, int active, enum osk_policy policy, int tabl
     return 0;
 }
 
-int osk_collapse(struct osk *osk) { return osk_set_vis(osk, OSK_BAR, 1, -1); }
-int osk_expand(struct osk *osk) { return osk_set_vis(osk, OSK_FULL, 0, 0); }
-int osk_hide(struct osk *osk) { return osk_set_vis(osk, OSK_HIDDEN, 1, 0); }
-int osk_toggle(struct osk *osk) { return !osk ? 0 : osk->vis == OSK_HIDDEN ? osk_expand(osk) : osk_hide(osk); }
+int osk_set_visibility(struct osk *osk, enum osk_vis_cmd cmd)
+{
+    if (!osk) return 0;
+    if (cmd == OSK_VIS_TOGGLE) cmd = osk->vis == OSK_HIDDEN ? OSK_VIS_EXPAND : OSK_VIS_HIDE;
+    return osk_set_vis(osk, cmd == OSK_VIS_COLLAPSE ? OSK_BAR : cmd == OSK_VIS_EXPAND ? OSK_FULL : OSK_HIDDEN,
+                       cmd != OSK_VIS_EXPAND, cmd == OSK_VIS_COLLAPSE ? -1 : 0);
+}
 
 static void release_slot_mod(struct osk *osk, struct osk_slot *s);
 
@@ -788,8 +791,8 @@ static void osk_activate(struct osk *osk, int region, int key_idx, osk_emit_fn e
             osk_scroll_strip(osk, key_idx == 0 ? -step : step);
         }
     } else if (region == OSK_REG_PINNED) {
-        if (key_idx == 0) vis_changed = (osk->vis == OSK_FULL) ? osk_collapse(osk) : osk_expand(osk);
-        else if (key_idx == 1) vis_changed = osk_hide(osk);
+        if (key_idx == 0) vis_changed = osk_set_visibility(osk, osk->vis == OSK_FULL ? OSK_VIS_COLLAPSE : OSK_VIS_EXPAND);
+        else if (key_idx == 1) vis_changed = osk_set_visibility(osk, OSK_VIS_HIDE);
     } else {
         const struct osk_key *k = osk_key_for(osk, region, key_idx);
         if (k && k->type == K_MOD && k->arg >= 0 && k->arg < OSK_MOD_COUNT) {
@@ -798,7 +801,7 @@ static void osk_activate(struct osk *osk, int region, int key_idx, osk_emit_fn e
             if (k->arg < 0) {
                 if (osk->vis == OSK_BAR) {
                     osk->layer = OSK_LAYER_FN;
-                    vis_changed = osk_expand(osk);
+                    vis_changed = osk_set_visibility(osk, OSK_VIS_EXPAND);
                 } else {
                     osk->layer = (osk->layer == OSK_LAYER_FN) ? OSK_LAYER_ALPHA : OSK_LAYER_FN;
                 }
@@ -815,18 +818,16 @@ static void osk_activate(struct osk *osk, int region, int key_idx, osk_emit_fn e
     osk_set_vis_emit(osk, vis_changed, emit, arg);
 }
 
-enum touch_phase { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP, TOUCH_CANCEL };
-
-static int touch_step(struct osk *osk, enum touch_phase phase, int id, int x, int y, long long now_ms,
-                      osk_emit_fn emit, void *arg)
+int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, long long now_ms,
+              osk_emit_fn emit, void *arg)
 {
-    if (!osk || (osk->vis == OSK_HIDDEN && (phase == TOUCH_DOWN || phase == TOUCH_MOVE))) return 0;
+    if (!osk || (osk->vis == OSK_HIDDEN && (phase == OSK_TOUCH_DOWN || phase == OSK_TOUCH_MOVE))) return 0;
     struct osk_slot *slot = NULL, *free_slot = NULL;
     struct osk_slot ended = {0};
     int any = 0, fired = 0;
     for (int i = 0; i < OSK_SLOTS_MAX; i++) {
         struct osk_slot *s = &osk->slots[i];
-        if (phase == TOUCH_CANCEL || (s->active && s->id == id && phase == TOUCH_UP)) {
+        if (phase == OSK_TOUCH_CANCEL || (s->active && s->id == id && phase == OSK_TOUCH_UP)) {
             if (s->active) {
                 ended = *s;
                 any = 1;
@@ -834,13 +835,13 @@ static int touch_step(struct osk *osk, enum touch_phase phase, int id, int x, in
                 release_slot_mod(osk, s);
             }
             *s = (struct osk_slot){ .key_idx = -1, .mod_idx = -1 };
-            if (phase == TOUCH_UP) break;
+            if (phase == OSK_TOUCH_UP) break;
         } else if (s->active && s->id == id) {
             slot = s;
             break;
         } else if (!s->active && !free_slot) free_slot = s;
     }
-    if (phase == TOUCH_DOWN) {
+    if (phase == OSK_TOUCH_DOWN) {
         struct osk_slot *s = slot ? slot : free_slot;
         int changed = osk->nav_active;
         osk->nav_active = 0;
@@ -889,7 +890,7 @@ static int touch_step(struct osk *osk, enum touch_phase phase, int id, int x, in
         osk->dirty = 1;
         return 1;
     }
-    if (phase == TOUCH_MOVE) {
+    if (phase == OSK_TOUCH_MOVE) {
         if (!slot) return 0;
         int dx_prev = x - slot->cur_x, dx_tot = x - slot->start_x, dy_tot = y - slot->start_y;
         slot->cur_x = x;
@@ -916,30 +917,10 @@ static int touch_step(struct osk *osk, enum touch_phase phase, int id, int x, in
     /* Release the capture before activation: changing visibility may rebuild
      * the keyboard synchronously in the Dock callback. */
     if (fired) osk_consume_armed(osk);
-    else if (phase == TOUCH_UP && ended.armed && ended.key_idx >= 0 && (ended.mod_idx < 0 || !ended.mod_used))
+    else if (phase == OSK_TOUCH_UP && ended.armed && ended.key_idx >= 0 && (ended.mod_idx < 0 || !ended.mod_used))
         osk_activate(osk, ended.region, ended.key_idx, emit, arg);
     osk->dirty = 1;
     return 1;
-}
-
-int osk_touch_down(struct osk *osk, int slot_id, int x, int y, long long now_ms, osk_emit_fn emit, void *arg)
-{
-    return touch_step(osk, TOUCH_DOWN, slot_id, x, y, now_ms, emit, arg);
-}
-
-int osk_touch_move(struct osk *osk, int slot_id, int x, int y, long long now_ms, osk_emit_fn emit, void *arg)
-{
-    return touch_step(osk, TOUCH_MOVE, slot_id, x, y, now_ms, emit, arg);
-}
-
-int osk_touch_up(struct osk *osk, int slot_id, long long now_ms, osk_emit_fn emit, void *arg)
-{
-    return touch_step(osk, TOUCH_UP, slot_id, 0, 0, now_ms, emit, arg);
-}
-
-int osk_touch_cancel(struct osk *osk)
-{
-    return touch_step(osk, TOUCH_CANCEL, 0, 0, 0, 0, NULL, NULL);
 }
 
 int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg)
@@ -965,7 +946,7 @@ int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg)
         break;
     case '\t': osk->layer = (enum osk_layer)((osk->layer + 1) % (OSK_LAYER_FN + 1)); break;
     case 27: case K_ACT_OSK:
-        osk_set_vis_emit(osk, osk_hide(osk), emit, arg);
+        osk_set_vis_emit(osk, osk_set_visibility(osk, OSK_VIS_HIDE), emit, arg);
         return 1;
     case '\n': osk_activate(osk, OSK_REG_MAIN, (*row << 4) | *col, emit, arg); break;
     default: return 0;

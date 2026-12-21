@@ -200,18 +200,6 @@ void wl_capture_free(struct wl_capture *c)
     buffer_free(c);
 }
 
-static void frame_transform(void *data, struct ext_image_copy_capture_frame_v1 *f, uint32_t t)
-{
-    struct wl_capture *c = data;
-    (void)f;
-    c->transform = t;
-}
-static void frame_damage(void *data, struct ext_image_copy_capture_frame_v1 *f, int32_t x, int32_t y, int32_t w,
-                         int32_t h)
-{ (void)data; (void)f; (void)x; (void)y; (void)w; (void)h; }
-static void frame_time(void *data, struct ext_image_copy_capture_frame_v1 *f, uint32_t hi, uint32_t lo, uint32_t ns)
-{ (void)data; (void)f; (void)hi; (void)lo; (void)ns; }
-
 static void frame_ready(void *data, struct ext_image_copy_capture_frame_v1 *f)
 {
     struct wl_capture *c = data;
@@ -250,22 +238,11 @@ static void frame_failed(void *data, struct ext_image_copy_capture_frame_v1 *f, 
     give_up(c);
 }
 
-static const struct ext_image_copy_capture_frame_v1_listener frame_listener = {
-    frame_transform, frame_damage, frame_time, frame_ready, frame_failed,
-};
+static int capture_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                         union wl_argument *a);
 
-static void session_size(void *data, struct ext_image_copy_capture_session_v1 *s, uint32_t w, uint32_t h)
+static void session_shm_format(struct wl_capture *c, uint32_t format)
 {
-    struct wl_capture *c = data;
-    (void)s;
-    c->w = (int)w;
-    c->h = (int)h;
-}
-
-static void session_shm_format(void *data, struct ext_image_copy_capture_session_v1 *s, uint32_t format)
-{
-    struct wl_capture *c = data;
-    (void)s;
     /* Lowest preference first; zero means no supported SHM format. */
     static const uint32_t formats[] = {
         WL_SHM_FORMAT_ABGR8888, WL_SHM_FORMAT_XBGR8888, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888,
@@ -278,12 +255,6 @@ static void session_shm_format(void *data, struct ext_image_copy_capture_session
         break;
     }
 }
-
-static void session_dmabuf_device(void *data, struct ext_image_copy_capture_session_v1 *s, struct wl_array *d)
-{ (void)data; (void)s; (void)d; }
-static void session_dmabuf_format(void *data, struct ext_image_copy_capture_session_v1 *s, uint32_t f,
-                                  struct wl_array *m)
-{ (void)data; (void)s; (void)f; (void)m; }
 
 /* No frame can be asked for: done, and the program told. */
 void wl_capture_next_frame(struct wl_capture *c)
@@ -308,7 +279,7 @@ void wl_capture_next_frame(struct wl_capture *c)
         give_up(c);
         return;
     }
-    ext_image_copy_capture_frame_v1_add_listener(c->frame, &frame_listener, c);
+    wl_proxy_add_dispatcher((struct wl_proxy *)c->frame, capture_event, c, c);
     ext_image_copy_capture_frame_v1_attach_buffer(c->frame, c->buffer);
     if (fresh) ext_image_copy_capture_frame_v1_damage_buffer(c->frame, 0, 0, c->w, c->h);
     ext_image_copy_capture_frame_v1_capture(c->frame); /* the compositor adds what changed since */
@@ -316,10 +287,8 @@ void wl_capture_next_frame(struct wl_capture *c)
 
 /* Its size and formats known (again after a change, which fails a frame
  * under way): the first frame. */
-static void session_done(void *data, struct ext_image_copy_capture_session_v1 *s)
+static void session_done(struct wl_capture *c)
 {
-    struct wl_capture *c = data;
-    (void)s;
     c->rank = c->pending_rank;
     c->format = c->pending;
     c->pending_rank = 0;
@@ -330,17 +299,28 @@ static void session_done(void *data, struct ext_image_copy_capture_session_v1 *s
     if (!c->frame && !c->buffer) wl_capture_next_frame(c);
 }
 
-static void session_stopped(void *data, struct ext_image_copy_capture_session_v1 *s)
+static int capture_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                         union wl_argument *a)
 {
-    struct wl_capture *c = data;
-    (void)s;
-    c->done = 1;
-    wl_capture_free(c);
+    struct wl_capture *c = wl_proxy_get_user_data(target);
+    (void)msg;
+    if (impl) {
+        if (opcode == 0) c->transform = a[0].u;
+        else if (opcode == 3) frame_ready(c, target);
+        else if (opcode == 4) frame_failed(c, target, a[0].u);
+    } else if (opcode == 0) {
+        c->w = (int)a[0].u;
+        c->h = (int)a[1].u;
+    } else if (opcode == 1) {
+        session_shm_format(c, a[0].u);
+    } else if (opcode == 4) {
+        session_done(c);
+    } else if (opcode == 5) {
+        c->done = 1;
+        wl_capture_free(c);
+    }
+    return 0;
 }
-
-static const struct ext_image_copy_capture_session_v1_listener session_listener = {
-    session_size, session_shm_format, session_dmabuf_device, session_dmabuf_format, session_done, session_stopped,
-};
 
 void wl_capture_start(struct wl_capture *c, struct ext_image_copy_capture_manager_v1 *copier, struct wl_shm *shm,
                       struct ext_image_capture_source_v1 *source, struct wl_image *into, int live, void *ctx,
@@ -354,53 +334,44 @@ void wl_capture_start(struct wl_capture *c, struct ext_image_copy_capture_manage
     c->shm = shm;
     if (source && copier) c->session = ext_image_copy_capture_manager_v1_create_session(copier, source, 0);
     if (source) ext_image_capture_source_v1_destroy(source); /* the session keeps what it needs */
-    if (c->session) ext_image_copy_capture_session_v1_add_listener(c->session, &session_listener, c);
+    if (c->session) wl_proxy_add_dispatcher((struct wl_proxy *)c->session, capture_event, NULL, c);
     else c->done = 1;
 }
 
 /* The windows a picture is asked for by: ext-foreign-toplevel-list's, each
  * the twin of a wlr-foreign-toplevel window. */
 
-static void listed_noop(void *data, struct ext_foreign_toplevel_handle_v1 *h) { (void)data; (void)h; }
-
-static void listed_title(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *t)
+static int listed_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                        union wl_argument *a)
 {
-    struct wl_listed *e = data;
-    (void)h;
-    base_copy_z(e->title, sizeof e->title, t);
+    struct wl_listed *e = wl_proxy_get_user_data(target);
+    (void)impl; (void)msg;
+    if (opcode == 2) base_copy_z(e->title, sizeof e->title, a[0].s);
+    if (opcode == 3) base_copy_z(e->app_id, sizeof e->app_id, a[0].s);
+    return 0;
 }
 
-static void listed_app_id(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *id)
+static int list_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                      union wl_argument *a)
 {
-    struct wl_listed *e = data;
-    (void)h;
-    base_copy_z(e->app_id, sizeof e->app_id, id);
+    (void)impl; (void)msg;
+    if (opcode == 0) { /* toplevel */
+        struct wl_listed_list *l = wl_proxy_get_user_data(target);
+        struct ext_foreign_toplevel_handle_v1 *h = (struct ext_foreign_toplevel_handle_v1 *)a[0].o;
+        struct wl_listed *e = wl_node_listen(&l->first, sizeof *e, offsetof(struct wl_listed, next), 0, h,
+                                             NULL, listed_event);
+        if (e) e->handle = h;
+        else ext_foreign_toplevel_handle_v1_destroy(h);
+    }
+    return 0;
 }
-
-static void listed_identifier(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *id)
-{ (void)data; (void)h; (void)id; }
-
-static const struct ext_foreign_toplevel_handle_v1_listener listed_listener = {
-    listed_noop, listed_noop, listed_title, listed_app_id, listed_identifier,
-};
-
-static void list_toplevel(void *data, struct ext_foreign_toplevel_list_v1 *list,
-                          struct ext_foreign_toplevel_handle_v1 *h)
-{
-    struct wl_listed_list *l = data;
-    (void)list;
-    struct wl_listed *e = wl_node_listen(&l->first, sizeof *e, offsetof(struct wl_listed, next), 0, h, &listed_listener);
-    if (e) e->handle = h;
-    else ext_foreign_toplevel_handle_v1_destroy(h);
-}
-
-static void list_finished(void *data, struct ext_foreign_toplevel_list_v1 *list) { (void)data; (void)list; }
-
-static const struct ext_foreign_toplevel_list_v1_listener list_listener = { list_toplevel, list_finished };
 
 int wl_listed_bind(struct wl_listed_list *l, struct wl_registry *r, uint32_t name, const char *iface)
 {
-    return wl_bind_once(r, name, iface, 1, &ext_foreign_toplevel_list_v1_interface, 1, &l->list, &list_listener, l);
+    int bound = l->list != NULL;
+    if (!wl_bind_once(r, name, iface, 1, &ext_foreign_toplevel_list_v1_interface, 1, &l->list, NULL, NULL)) return 0;
+    if (!bound && l->list) wl_proxy_add_dispatcher((struct wl_proxy *)l->list, list_event, NULL, l);
+    return 1;
 }
 
 void wl_toplevel_pair(struct wl_listed_list *l, struct wl_toplevel *first)

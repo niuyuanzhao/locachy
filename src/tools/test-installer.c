@@ -1004,6 +1004,9 @@ int main(int argc, char **argv)
     assert(!snapped("Between the steps and the step's page") && !snapped("Copy the whole output")); /* the page's own */
     assert(snapped("Install LOCachy") && snapped("[F1: help]") && snapped("[Ctrl+Q: quit]"));
     left = 0;
+    ptr(18, ROWS - 1, BTN_LEFT, 1, 1); k(SNAP); k(27);
+    run("start: click on [F1: help]");
+    assert(left == 0 && snapped("Installer keys"));
     k(K_CLOSE);
     run("start: the window's close leaves");
     assert(left == 1);

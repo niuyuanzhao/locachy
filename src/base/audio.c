@@ -1245,14 +1245,6 @@ int audio_test_tick(struct audio_state *st, int64_t now_ms)
     return audio_test_end(st);
 }
 
-int audio_test_stream_active(const struct audio_state *st)
-{
-#ifdef CONFIG_PIPEWIRE
-    if (st && !st->ops) return st->pw && st->pw->test_stream != NULL;
-#endif
-    return st && st->test.stage != AUDIO_TEST_IDLE;
-}
-
 void audio_deinit_global(void)
 {
 #ifdef CONFIG_PIPEWIRE

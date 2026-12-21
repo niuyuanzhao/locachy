@@ -343,23 +343,23 @@ int main(void)
     add(0, 0); input[0].button = KEY_PROG1;
     add(1, 0); input[1].button = KEY_MICMUTE;
     int sys[8], nsys = system_inputs(sys, 8);
-    assert(nsys == 0 && keys_alone_action(KEY_PROG1) == 0 && keys_alone_action(KEY_VENDOR) == 0);
+    assert(nsys == 0 && keys_action_for(-1, KEY_PROG1, 0) == 0 && keys_action_for(-1, KEY_VENDOR, 0) == 0);
     rc[0] = "key_home", rc[1] = "Super+Esc XF86Launch1";
     keys_reload(); /* as at SIGHUP */
     nsys = system_inputs(sys, 8);
     assert(nsys == 1 && input_same(sys[0], input[0].read));
     struct input_event ev;
     emit(0, KEY_PROG1, 1);
-    assert(read(sys[0], &ev, sizeof ev) == sizeof ev && keys_alone_action(ev.code) == K_HOME);
-    assert(keys_alone_action(KEY_MICMUTE) != K_HOME);
+    assert(read(sys[0], &ev, sizeof ev) == sizeof ev && keys_action_for(-1, ev.code, 0) == K_HOME);
+    assert(keys_action_for(-1, KEY_MICMUTE, 0) != K_HOME);
     close(sys[0]);
     rc[1] = "Super+Esc MicMute";
     keys_reload();
     nsys = system_inputs(sys, 8);
     assert(nsys == 1 && input_same(sys[0], input[1].read));
     emit(1, KEY_MICMUTE, 1);
-    assert(read(sys[0], &ev, sizeof ev) == sizeof ev && keys_alone_action(ev.code) == K_HOME);
-    assert(keys_alone_action(KEY_PROG1) == 0 && keys_alone_action(KEY_VENDOR) == 0);
+    assert(read(sys[0], &ev, sizeof ev) == sizeof ev && keys_action_for(-1, ev.code, 0) == K_HOME);
+    assert(keys_action_for(-1, KEY_PROG1, 0) == 0 && keys_action_for(-1, KEY_VENDOR, 0) == 0);
     close(sys[0]);
     for (int i = 0; i < 2; i++) { close(input[i].read); close(input[i].write); }
     puts("PASS process 1 watches and goes home on key_home's keys alone: none by default, XF86Launch1 "

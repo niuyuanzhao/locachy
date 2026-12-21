@@ -270,27 +270,25 @@ fail:
 void search_index_close(struct search_index *idx)
 {
     if (!idx) return;
-    if (idx->in_tx && idx->db) (void)exec_sql(idx, "ROLLBACK;");
+    (void)search_index_tx(idx, SEARCH_TX_ROLLBACK);
     for (int i = 0; i < ST_COUNT; i++) sqlite3_finalize(idx->st[i]);
     if (idx->db) sqlite3_close(idx->db);
     free(idx);
 }
 
-/* BEGIN (begin = 1), COMMIT or ROLLBACK the batch transaction; a no-op when
- * it is already in that state. A rollback always ends it. */
-static int tx_exec(struct search_index *idx, int begin, const char *sql)
+int search_index_tx(struct search_index *idx, enum search_tx_op op)
 {
-    if (!idx || !idx->db) return SEARCH_ERR_INVAL;
+    static const char *const sql[] = {
+        [SEARCH_TX_BEGIN] = "BEGIN IMMEDIATE;", [SEARCH_TX_COMMIT] = "COMMIT;", [SEARCH_TX_ROLLBACK] = "ROLLBACK;",
+    };
+    if (!idx || !idx->db || (unsigned)op >= sizeof sql / sizeof sql[0]) return SEARCH_ERR_INVAL;
+    int begin = op == SEARCH_TX_BEGIN;
     if (idx->in_tx == begin) return SEARCH_OK;
-    int rc = exec_sql(idx, sql);
-    if (rc == SEARCH_OK || sql[0] == 'R') idx->in_tx = begin;
-    if (sql[0] == 'R') invalidate_path_cache(idx);
+    int rc = exec_sql(idx, sql[op]);
+    if (rc == SEARCH_OK || op == SEARCH_TX_ROLLBACK) idx->in_tx = begin;
+    if (op == SEARCH_TX_ROLLBACK) invalidate_path_cache(idx);
     return rc;
 }
-
-int search_index_begin(struct search_index *idx) { return tx_exec(idx, 1, "BEGIN IMMEDIATE;"); }
-int search_index_commit(struct search_index *idx) { return tx_exec(idx, 0, "COMMIT;"); }
-int search_index_rollback(struct search_index *idx) { return tx_exec(idx, 0, "ROLLBACK;"); }
 
 int search_index_in_tx(const struct search_index *idx)
 {
@@ -318,7 +316,7 @@ static int purge(struct search_index *idx, const struct purge_spec *p, size_t n,
         "%sDELETE FROM dirs WHERE %s;",
     };
     int own_tx = !idx->in_tx, dirs = 0;
-    int rc = (own_tx && search_index_begin(idx) != SEARCH_OK) ? SEARCH_ERR_SQLITE : SEARCH_OK;
+    int rc = (own_tx && search_index_tx(idx, SEARCH_TX_BEGIN) != SEARCH_OK) ? SEARCH_ERR_SQLITE : SEARCH_OK;
     for (size_t k = 0; k < n; k++) {
         for (int i = 0; rc == SEARCH_OK && i < 4; i++) {
             const char *where = i < 3 ? p[k].files_where : p[k].dirs_where;
@@ -331,8 +329,8 @@ static int purge(struct search_index *idx, const struct purge_spec *p, size_t n,
             dirs |= i == 3;
         }
     }
-    if (own_tx && (rc != SEARCH_OK || (rc = search_index_commit(idx)) != SEARCH_OK))
-        (void)search_index_rollback(idx);
+    if (own_tx && (rc != SEARCH_OK || (rc = search_index_tx(idx, SEARCH_TX_COMMIT)) != SEARCH_OK))
+        (void)search_index_tx(idx, SEARCH_TX_ROLLBACK);
     if (rc == SEARCH_OK && dirs) invalidate_path_cache(idx);
     return rc;
 }
@@ -382,31 +380,25 @@ int64_t search_index_upsert_dir(struct search_index *idx, int64_t parent_id,
                     STMT_ROW, "upsert_dir", NULL);
 }
 
-int64_t search_index_find_dir(struct search_index *idx, int64_t parent_id,
-                              const char *name, int64_t *mtime_out)
+int64_t search_index_find(struct search_index *idx, int is_dir, int64_t parent_id,
+                          const char *name, int64_t *mtime_out)
 {
-    if (!idx || !idx->db || parent_id < 0 || !name || !name[0]) return SEARCH_ERR_INVAL;
-    return stmt_run(idx, stmt_bind(idx, ST_DIR_FIND, "qs", parent_id, name), STMT_LOOKUP, "find_dir", mtime_out);
-}
-
-int64_t search_index_find_file(struct search_index *idx, int64_t dir_id, const char *name)
-{
-    if (!idx || !idx->db || dir_id <= 0 || !name || !name[0]) return SEARCH_ERR_INVAL;
-    return stmt_run(idx, stmt_bind(idx, ST_FILE_FIND, "qs", dir_id, name), STMT_LOOKUP, "find_file", NULL);
+    if (!idx || !idx->db || parent_id < !is_dir || !name || !name[0]) return SEARCH_ERR_INVAL;
+    return stmt_run(idx, stmt_bind(idx, is_dir ? ST_DIR_FIND : ST_FILE_FIND, "qs", parent_id, name),
+                    STMT_LOOKUP, is_dir ? "find_dir" : "find_file", is_dir ? mtime_out : NULL);
 }
 
 /* Move or rename a directory or file with one UPDATE, replacing an entry of
  * the same name at the target; a directory never into itself or below. */
-static int move_entry(struct search_index *idx, int is_dir, int64_t id, int64_t new_parent, const char *new_name)
+int search_index_move(struct search_index *idx, int is_dir, int64_t id, int64_t new_parent, const char *new_name)
 {
     if (!idx || !idx->db || id <= 0 || new_parent < !is_dir || !new_name || !new_name[0]) return SEARCH_ERR_INVAL;
     int64_t under = is_dir ? stmt_run(idx, stmt_bind(idx, ST_DIR_UNDER, "qq", new_parent, id),
                                       STMT_ROW, "move_dir", NULL) : 0;
     if (under != 0) return under > 0 ? SEARCH_ERR_INVAL : (int)under;
-    int64_t existing = is_dir ? search_index_find_dir(idx, new_parent, new_name, NULL)
-                              : search_index_find_file(idx, new_parent, new_name);
+    int64_t existing = search_index_find(idx, is_dir, new_parent, new_name, NULL);
     if (existing > 0 && existing != id) {
-        int rc = is_dir ? search_index_delete_subtree(idx, existing) : search_index_delete_file(idx, existing);
+        int rc = search_index_delete(idx, is_dir, existing);
         if (rc != SEARCH_OK) return rc;
     } else if (existing < 0 && existing != SEARCH_ERR_NOTFOUND) {
         return (int)existing;
@@ -418,21 +410,11 @@ static int move_entry(struct search_index *idx, int is_dir, int64_t id, int64_t 
     return rc;
 }
 
-int search_index_move_dir(struct search_index *idx, int64_t dir_id, int64_t new_parent_id, const char *new_name)
+int search_index_delete(struct search_index *idx, int is_dir, int64_t id)
 {
-    return move_entry(idx, 1, dir_id, new_parent_id, new_name);
-}
-
-int search_index_move_file(struct search_index *idx, int64_t file_id, int64_t new_dir_id, const char *new_name)
-{
-    return move_entry(idx, 0, file_id, new_dir_id, new_name);
-}
-
-int search_index_delete_subtree(struct search_index *idx, int64_t dir_id)
-{
-    static const struct purge_spec subtree = SUBTREE_ROWS("SELECT ?1");
-    if (!idx || !idx->db || dir_id <= 0) return SEARCH_ERR_INVAL;
-    return purge(idx, &subtree, 1, dir_id, NULL);
+    static const struct purge_spec subtree = SUBTREE_ROWS("SELECT ?1"), one = { "", "id=?1", NULL };
+    if (!idx || !idx->db || id <= 0) return SEARCH_ERR_INVAL;
+    return purge(idx, is_dir ? &subtree : &one, 1, id, NULL);
 }
 
 int search_index_mark_dir_children_stale(struct search_index *idx, int64_t dir_id)
@@ -467,13 +449,6 @@ int search_index_sweep_gen(struct search_index *idx, int64_t min_gen,
     if (rc == SEARCH_OK && deleted_files) *deleted_files = counts[2];
     if (rc == SEARCH_OK && deleted_dirs) *deleted_dirs = counts[3];
     return rc;
-}
-
-int search_index_delete_file(struct search_index *idx, int64_t file_id)
-{
-    static const struct purge_spec one = { "", "id=?1", NULL };
-    if (!idx || !idx->db || file_id <= 0) return SEARCH_ERR_INVAL;
-    return purge(idx, &one, 1, file_id, NULL);
 }
 
 int search_index_dir_path(struct search_index *idx, int64_t dir_id, char *out, size_t out_size)
@@ -549,33 +524,21 @@ int64_t search_index_upsert_file(struct search_index *idx, int64_t dir_id,
 }
 
 /* Update files.text_state and replace (or clear) the FTS body atomically. */
-static int update_file_text(struct search_index *idx, int64_t file_id, int state, const char *text, size_t text_len)
+int search_index_set_text(struct search_index *idx, int64_t file_id,
+                          enum search_text_state state, const char *text, size_t text_len)
 {
+    if (!idx || !idx->db || file_id <= 0 || (!text && text_len) || text_len > (size_t)INT_MAX)
+        return SEARCH_ERR_INVAL;
     int own_tx = !idx->in_tx;
-    if (own_tx && search_index_begin(idx) != SEARCH_OK) return SEARCH_ERR_SQLITE;
-    int rc = (int)stmt_run(idx, stmt_bind(idx, ST_FILE_TEXT_STATE, "qi", file_id, state), STMT_UPDATE, "text state", NULL);
+    if (own_tx && search_index_tx(idx, SEARCH_TX_BEGIN) != SEARCH_OK) return SEARCH_ERR_SQLITE;
+    int rc = (int)stmt_run(idx, stmt_bind(idx, ST_FILE_TEXT_STATE, "qi", file_id, (int)state), STMT_UPDATE, "text state", NULL);
     if (rc == SEARCH_OK) {
         if (sqlite3_changes(idx->db) != 0) rc = write_doc_rows(idx, file_id, text, text_len);
         else if (text) rc = SEARCH_ERR_NOTFOUND;
     }
-    if (own_tx && (rc != SEARCH_OK || (rc = search_index_commit(idx)) != SEARCH_OK))
-        (void)search_index_rollback(idx);
+    if (own_tx && (rc != SEARCH_OK || (rc = search_index_tx(idx, SEARCH_TX_COMMIT)) != SEARCH_OK))
+        (void)search_index_tx(idx, SEARCH_TX_ROLLBACK);
     return rc;
-}
-
-int search_index_set_text(struct search_index *idx, int64_t file_id,
-                          const char *text, size_t text_len)
-{
-    if (!idx || !idx->db || file_id <= 0 || (!text && text_len > 0) || text_len > (size_t)INT_MAX) {
-        return SEARCH_ERR_INVAL;
-    }
-    return update_file_text(idx, file_id, SEARCH_TEXT_INDEXED, text ? text : "", text_len);
-}
-
-int search_index_clear_text(struct search_index *idx, int64_t file_id, int new_text_state)
-{
-    if (!idx || !idx->db || file_id <= 0) return SEARCH_ERR_INVAL;
-    return update_file_text(idx, file_id, new_text_state, NULL, 0);
 }
 
 /* The full path of a row's (dir_id, name) into out: 0, or -1. */
@@ -707,10 +670,11 @@ static int collect_hits(struct search_index *idx, enum stmt_id id, const char *m
     return SEARCH_OK;
 }
 
-static int query_layer(struct search_index *idx, int layer, const char *query,
+int search_index_query(struct search_index *idx, int layer, const char *query,
                        size_t limit, struct search_hit *out, size_t *count_out)
 {
-    if (!idx || !idx->db || !query || !out || !count_out) return SEARCH_ERR_INVAL;
+    if (!idx || !idx->db || (layer != 1 && layer != 2) || !query || !out || !count_out)
+        return SEARCH_ERR_INVAL;
     *count_out = 0;
 
     /* Trim surrounding white space; reject overlong queries or CR/LF. */
@@ -814,18 +778,6 @@ static int query_layer(struct search_index *idx, int layer, const char *query,
     if (layer == 1 && n > 1) qsort(out, n, sizeof out[0], cmp_hits_desc);
     *count_out = n;
     return SEARCH_OK;
-}
-
-int search_index_query_names(struct search_index *idx, const char *query,
-                             size_t limit, struct search_hit *out, size_t *count_out)
-{
-    return query_layer(idx, 1, query, limit, out, count_out);
-}
-
-int search_index_query_content(struct search_index *idx, const char *query,
-                               size_t limit, struct search_hit *out, size_t *count_out)
-{
-    return query_layer(idx, 2, query, limit, out, count_out);
 }
 
 size_t search_index_filter_ghosts(struct search_hit *hits, size_t *count, size_t top_n,

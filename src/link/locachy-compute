@@ -22,6 +22,7 @@ import signal, socket, socketserver, ssl, stat, struct, subprocess, sys, tarfile
 import threading, time, tty, urllib.parse, uuid
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import replace
 from functools import partial, wraps
 from gettext import gettext as _
 from http.server import BaseHTTPRequestHandler
@@ -216,21 +217,20 @@ def _maintenance_guard(*, exclusive: bool = False):
     path = compute_run() / "migrate.lock"
     now = time.monotonic()
     missing = False
+    spec = locachy_sys.LockSpec(mode=0o644, shared=not exclusive, create=False, writable=False)
     try:
         if not path.parent.exists():
             _ensure_public_dir(path.parent, 0o711 if os.geteuid() == 0 else 0o700)
         try:
-            lock = locachy_sys.flock_at(None, path, locachy_sys.LockSpec(shared=not exclusive, create=False,
-                                                                        writable=False), deadline=now)
+            lock = locachy_sys.flock_at(None, path, spec, deadline=now)
         except FileNotFoundError:
             missing = True
-            lock = locachy_sys.flock_at(None, path, locachy_sys.LockSpec(mode=0o644, shared=not exclusive,
-                                                                        writable=False), deadline=now)
+            lock = locachy_sys.flock_at(None, path, replace(spec, create=True), deadline=now)
     except BlockingIOError:
         message = "compute store maintenance is in progress"
         if exclusive:
             with suppress(BlockingIOError), locachy_sys.flock_at(
-                    None, path, locachy_sys.LockSpec(shared=True, create=False, writable=False), deadline=now):
+                    None, path, replace(spec, shared=True), deadline=now):
                 message = "compute store operations are in progress; retry maintenance when they finish"
         raise _MaintenanceBusy(message) from None
     except OSError as exc:
@@ -344,11 +344,12 @@ def _store_lock():
     with ExitStack() as stack:
         dir_fd = os.open(base, _DIR_FLAGS)
         stack.callback(os.close, dir_fd)
+        spec = locachy_sys.LockSpec(owners=owners)
         try:
             try:
-                lock = locachy_sys.flock_at(dir_fd, "images.lock", locachy_sys.LockSpec(owners=owners))
+                lock = locachy_sys.flock_at(dir_fd, "images.lock", spec)
             except PermissionError:
-                lock = locachy_sys.flock_at(dir_fd, "images.lock", locachy_sys.LockSpec(owners=owners, create=False, writable=False))
+                lock = locachy_sys.flock_at(dir_fd, "images.lock", replace(spec, create=False, writable=False))
         except OSError as exc:
             raise ComputeError(f"cannot open image store lock {base / 'images.lock'}: {exc}") from exc
         with lock:
@@ -1132,22 +1133,26 @@ def _download_https(url: str, dest: Path, *, progress: bool = False) -> None:
     if not (curl := shutil.which("curl")):
         raise ComputeError("curl is required to fetch base rootfs images")
     ns = _compute_netns()
-    try:
-        cmd = locachy_network.https_argv(
-            url, curl=curl, max_redirs=DOWNLOAD_MAX_REDIRS, max_bytes=DOWNLOAD_MAX_BYTES,
-            max_time=DOWNLOAD_MAX_SECONDS, connect_timeout=20, transfer=("--retry", "2"),
-            display=("--progress-bar",) if progress else ("-sS",), drop=_is_real_host_root(),
-            netns_policy=partial(locachy_sys.netns_argv, ns=ns, required=True),
-        )
-    except OSError as exc:
-        raise ComputeError(f"network namespace {ns} is not active ({exc.filename}); "
-                           "start the network service, or use --net none") from None
+    policy = locachy_network.HttpsPolicy(curl=curl, max_redirs=DOWNLOAD_MAX_REDIRS, max_bytes=DOWNLOAD_MAX_BYTES,
+        max_time=DOWNLOAD_MAX_SECONDS, connect_timeout=20, cwd="/", drop=_is_real_host_root(),
+        netns_policy=partial(locachy_sys.netns_argv, ns=ns, required=True))
     with open(dest, "wb") as out:
-        res = subprocess.run(cmd, stdout=out, cwd="/", check=False)
-    if res.returncode != 0:
-        with suppress(OSError):
+        try:
+            reported = -1
+
+            def report(size):
+                nonlocal reported
+                if (size >> 20) != reported:
+                    reported = size >> 20
+                    print(f"\rDownloaded {reported} MiB", end="", file=sys.stderr, flush=True)
+
+            locachy_network.stream_https(url, out, policy=policy, progress=report if progress else None)
+        except locachy_network.TransferError as exc:
             dest.unlink(missing_ok=True)
-        raise ComputeError(f"download failed (curl exit {res.returncode}): {url}")
+            raise ComputeError(f"{url}: {exc}") from exc
+        finally:
+            if progress:
+                print(file=sys.stderr)
 
 
 def _resolve_catalog_ref(ref: str, entries: list[dict]) -> dict:
@@ -1571,31 +1576,20 @@ def _autostart_envs(stop_event: threading.Event) -> None:
             stop_event.wait(1.0)
 
 
-def _cgroup_prepare(group: str) -> Path | None:
-    cg = _cgroup_root() / group
-    try:
-        cg.mkdir(parents=True, exist_ok=True)
-        return cg
-    except OSError as exc:
-        if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") == "1":
-            return None
-        raise ComputeError(f"cannot create cgroup {cg}: {exc}") from exc
-
-
 def _cgroup_enter(rel: str, pid: int) -> None:
     """Move pid into the compute group rel, which the caller has checked. The
     shared Podman client group is made on first use; an env's or VM's exists."""
     if rel == _PODMAN_CLIENTS:
-        # Traversable as _cgroup_controllers_enable leaves it, whatever the umask.
+        # Traversable as _cgroup_setup leaves it, whatever the umask.
         _ensure_public_dir(_cgroup_root(), 0o755)
-        _cgroup_prepare(rel)
+        _cgroup_setup(rel)
     (_cgroup_root() / rel / "cgroup.procs").write_text(f"{pid}\n", encoding="utf-8")
 
 
 def _cgroup_set_limits(cg: Path, memory: str = "", cpu: str = "") -> None:
     """Write the limits given to cg's memory.max and cpu.max. A limit that cannot be
     applied is an error, never skipped: a missing file means the group lacks that
-    controller (_cgroup_controllers_enable)."""
+    controller (_cgroup_setup)."""
     for value, node, option in ((memory, "memory.max", "--memory"), (cpu, "cpu.max", "--cpu")):
         if not value:
             continue
@@ -1623,21 +1617,27 @@ def _enable_subtree(path, controllers, *, propagate=True, optional=()):
                 _enable_subtree(path, (*controllers, *opt), propagate=propagate)
 
 
-def _cgroup_controllers_enable() -> None:
-    """Delegate required CPU/memory control and optional pids; only the explicit fixture may lack cgroup v2."""
+def _cgroup_setup(group=None):
+    """Prepare a child group, or enable controllers on the shared root."""
     root = _cgroup_root()
+    allow_missing = os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") == "1"
+    if group is not None:
+        cg = root / group
+        try:
+            cg.mkdir(parents=True, exist_ok=True)
+            return cg
+        except OSError as exc:
+            if allow_missing:
+                return None
+            raise ComputeError(f"cannot create cgroup {cg}: {exc}") from exc
     try:
-        # Keep the same traversal permissions when the first command comes
-        # from a restrictive SSH umask. The controller files remain root's.
-        _ensure_public_dir(root, 0o755)
-        if not (root / "cgroup.controllers").is_file():
-            if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") == "1":
-                return
+        _ensure_public_dir(root, 0o755)  # traversal is independent of the caller's umask
+        if (root / "cgroup.controllers").is_file():
+            _enable_subtree(root, _CGROUP_CONTROLLERS, optional=_CGROUP_OPTIONAL_CONTROLLERS)
+        elif not allow_missing:
             raise ComputeError(f"{root} is not a cgroup v2 directory")
-        _enable_subtree(root, _CGROUP_CONTROLLERS, optional=_CGROUP_OPTIONAL_CONTROLLERS)
     except OSError as exc:
-        raise ComputeError(f"cannot enable the {' and '.join(_CGROUP_CONTROLLERS)} controllers on {root}: "
-                           f"{exc}") from exc
+        raise ComputeError(f"cannot enable the {' and '.join(_CGROUP_CONTROLLERS)} controllers on {root}: {exc}") from exc
 
 
 def _cgroup_wait_empty(cg: Path, timeout: float) -> bool:
@@ -2110,7 +2110,7 @@ def _delegate_instance(name: str) -> None:
     """Only the standard cgroup v2 delegation files belong to the operator."""
     if (compute_run() / "stopping").exists():
         raise ComputeError("compute service is stopping")
-    _cgroup_controllers_enable()
+    _cgroup_setup()
     cg = _instance_cgroup(name)
     cg.parent.mkdir(exist_ok=True)
     # The operator must traverse the outer group even when the administrator
@@ -2680,7 +2680,7 @@ def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", foreground
             raise ComputeError("qemu-system-x86_64 is not installed")
         rdir = compute_run() / f"vm-{name}"
         shares = _vm_resolve_shares(meta)  # refuse malformed shares before creating anything
-        cg = _cgroup_prepare(f"vm-{name}") if detach else None
+        cg = _cgroup_setup(f"vm-{name}") if detach else None
         if meta.get("shares"):
             with _store_lock():
                 _check_writable_mounts(None, list(meta["shares"]), exclude_vm=name)
@@ -3122,12 +3122,12 @@ def _ssh_host_addresses() -> tuple[str, str]:
     ts_ip = lan_ip = ""
     for entry in locachy_network.interface_addresses(family=socket.AF_INET):
         ip = entry.address
-        if (entry.ifname == "lo" or entry.flags & {"tentative", "dadfailed"}
+        if (entry.flags & {"tentative", "dadfailed"} or ip.is_multicast
                 or ip.is_loopback or ip.is_link_local or ip.is_unspecified or entry.scope not in (None, "", "global")):
             continue
         if entry.ifname == "tailscale0":
             ts_ip = ts_ip or str(ip)
-        else:
+        elif locachy_network.is_lan_interface(entry):
             lan_ip = lan_ip or str(ip)
     return ts_ip, lan_ip
 
@@ -3335,8 +3335,8 @@ def serve_daemon(*, port: int = DEFAULT_PORT, explicit_binds: list[str] | None =
         if _cgroup_direct():
             # The controllers the instance memory and CPU limits need (repair-modes
             # does the same); a failure stops the service with its reason.
-            _cgroup_controllers_enable()
-        cg = _cgroup_prepare("service")
+            _cgroup_setup()
+        cg = _cgroup_setup("service")
         if cg is not None and (cg / "cgroup.procs").exists():
             try:
                 (cg / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="utf-8")
@@ -3621,7 +3621,7 @@ def _repair_modes(_args=None):
                                         if top is not None:
                                             with repair(top, f"{kind}.json", mode=0o600): pass
     if _cgroup_direct():
-        _cgroup_controllers_enable()
+        _cgroup_setup()
 
 
 def _cli_shell(args, *, run=False):
@@ -3737,7 +3737,11 @@ def build_parser() -> argparse.ArgumentParser:
             data = func(*(getattr(a, k) for k in pos), **{d: getattr(a, k) for k, d in kw.items()})
             if not output:  # an exit status (vm run's QEMU, stop-all's errors) is the command's
                 return data if isinstance(data, int) else 0
-            return text(data, a) if (text is not None and not a.json) else locachy_sys.print_json(data, indent=None if text is None else 2)
+            if text is None:
+                return locachy_sys.print_json(data, indent=None)
+            if not a.json:
+                return text(data, a)
+            return locachy_sys.emit_status(data, a, (), sort_keys=True)
         return run_cmd
     list_command = lambda kind, **spec: dict(
         json=True, func=bind(partial(_list_records, kind, enrich=True), text=partial(_emit_text, kind)), **spec)
@@ -3876,35 +3880,32 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, ComputeError) as exc:
             print(f"locachy-compute: cannot run {argv[1]} in cgroup {cg}: {exc}", file=sys.stderr, flush=True)
         return 125
-    try:
-        if tokens == ["_ssh-host-addresses"]:
-            locachy_sys.print_json(_ssh_host_addresses(), indent=None, sort_keys=False)
-            return 0
-        if tokens[:1] == ["_sync-root"]:
-            if _is_real_host_root():
-                raise ComputeError("the Podman rootfs sync worker requires a rootless user namespace")
-            if len(tokens) < 4:
-                raise ComputeError("the Podman rootfs sync worker requires two container IDs and a Podman command")
-            old_id, new_id, *mount_argv = tokens[1:]
-            _sync_root_worker(old_id, new_id, mount_argv)
-            return 0
-        parser = build_parser()
-        cut = tokens.index("--", 1) if tokens[:1] in (["run"], ["shell"]) and "--" in tokens[1:] else len(tokens)
-        args = parser.parse_args(tokens[:cut])
-        if cut < len(tokens):
-            args.command = tokens[cut + 1:]
-            if args.command[:1] == ["--"]:
-                args.command = args.command[1:]
-        if args.prepare_store and _is_real_host_root():
-            _ensure_operator_subids()
-            _ensure_podman_store_mount()
-            with _maintenance_guard():
-                _instances_dir_ready()
-        return args.func(args) or 0
-    except (ComputeError, peers_mod.PeerStoreError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f"locachy-compute: {exc}", file=sys.stderr)
-        return 1
+    if tokens == ["_ssh-host-addresses"]:
+        locachy_sys.print_json(_ssh_host_addresses(), indent=None, sort_keys=False)
+        return 0
+    if tokens[:1] == ["_sync-root"]:
+        if _is_real_host_root():
+            raise ComputeError("the Podman rootfs sync worker requires a rootless user namespace")
+        if len(tokens) < 4:
+            raise ComputeError("the Podman rootfs sync worker requires two container IDs and a Podman command")
+        old_id, new_id, *mount_argv = tokens[1:]
+        _sync_root_worker(old_id, new_id, mount_argv)
+        return 0
+    parser = build_parser()
+    cut = tokens.index("--", 1) if tokens[:1] in (["run"], ["shell"]) and "--" in tokens[1:] else len(tokens)
+    args = parser.parse_args(tokens[:cut])
+    if cut < len(tokens):
+        args.command = tokens[cut + 1:]
+        if args.command[:1] == ["--"]:
+            args.command = args.command[1:]
+    if args.prepare_store and _is_real_host_root():
+        _ensure_operator_subids()
+        _ensure_podman_store_mount()
+        with _maintenance_guard():
+            _instances_dir_ready()
+    return args.func(args) or 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(locachy_sys.run_cli("locachy-compute", main, sys.argv[1:], exc_types=(
+        ComputeError, peers_mod.PeerStoreError, OSError, ValueError, subprocess.SubprocessError)))

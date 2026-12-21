@@ -48,8 +48,6 @@ static struct passwd *fixture_getpwuid(uid_t);
 #define fork fixture_fork
 #define waitpid fixture_waitpid
 #define main settings_main
-#define SETTINGS_COMMAND_OUTPUT
-#define SETTINGS_RUN_COMMAND_STATUS
 #define SETTINGS_KEYMAP_GENERATOR
 #define SETTINGS_NETWORK_SET /* network_set below stands in for locachy_network.py */
 #define HW_DISABLE_DEV_IOCTL 1
@@ -76,6 +74,10 @@ static int fixture_control_send_fields(int sock, const char *const *fields);
 #define control_fd fixture_control_fd
 #define control_send_fields fixture_control_send_fields
 #define base_periph_status fixture_periph_status
+#define SETTINGS_RUN_IO fake_settings_run_io
+static int fake_settings_run_io(char *const argv[], const void *input, size_t input_len,
+                                char *out, size_t size, char *err, size_t err_size,
+                                int timeout, unsigned flags);
 #include "../progs/settings.c"
 #undef base_periph_status
 #undef control_send_fields
@@ -289,7 +291,7 @@ static const char *fake_model_status; /* locachy-battery-model status --json (NU
 static int duress_clears, duress_term_calls;
 static char periph_commands[64];
 
-static void command_output(char *const argv[], char *buf, size_t size)
+static void fake_stdout(char *const argv[], char *buf, size_t size)
 {
     buf[0] = '\0';
     if (strcmp(argv[0], FACE_CAMERA_TOOL) == 0) {
@@ -336,7 +338,7 @@ static void command_output(char *const argv[], char *buf, size_t size)
     }
 }
 
-static int run_command_status(char *const argv[], char *out, size_t size, int timeout_ms)
+static int fake_merged(char *const argv[], char *out, size_t size, int timeout_ms)
 {
     (void)timeout_ms;
     if (out && size) out[0] = '\0';
@@ -415,7 +417,18 @@ static int run_command_status(char *const argv[], char *out, size_t size, int ti
             "\"CPU Fan\":{\"fan1_input\":2650.0}}}\n");
         return 0;
     }
-    command_output(argv, out, size);
+    fake_stdout(argv, out, size);
+    return 0;
+}
+
+static int fake_settings_run_io(char *const argv[], const void *input, size_t input_len,
+                                char *out, size_t size, char *err, size_t err_size,
+                                int timeout, unsigned flags)
+{
+    if (flags || !out || input || timeout == 30000 || (timeout == 5000 && !strcmp(argv[0], SSH_ADMIN_CMD)))
+        return base_run_io(argv, input, input_len, out, size, err, err_size, timeout, flags);
+    if (err == out && err) return fake_merged(argv, out, size, timeout);
+    if (out && size) fake_stdout(argv, out, size);
     return 0;
 }
 
@@ -730,7 +743,7 @@ static int fixture_access(const char *path, int mode)
     }
     if (!strcmp(path, HW_LD_SO) || !strcmp(path, HW_DMIDECODE) || !strcmp(path, HW_SMARTCTL) ||
         !strcmp(path, HW_LSPCI) || !strcmp(path, HW_LSUSB) || !strcmp(path, HW_SENSORS))
-        return 0; /* upstream hardware tools: command_output / run_command_status answer for them */
+        return 0; /* upstream hardware tools: the fake command runner answers for them */
     if (!strcmp(path, "/usr/local/bin/locachy-tpm")) return fake_tpm_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_DURESS)) return fake_duress_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_STORAGE)) return fake_storage_status ? 0 : -1;
@@ -1132,7 +1145,7 @@ void screen_flush(void)
         assert(canvas_has("[Left]") && canvas_has("[Right]"));
         assert(canvas_has("[Above]") && canvas_has("[Below]"));
         /* Each frame of the page has its way out: the back button, or the
-         * X,Y prompt drawn over the bottom rows (ui_prompt_line's box, which
+         * X,Y prompt drawn over the bottom rows (ui_prompt_ask's box, which
          * says Esc: cancel there). */
         assert(canvas_has("Esc: back") || canvas_has("Esc: cancel"));
     }
@@ -1227,7 +1240,7 @@ static int fixture_settings_pointer(void)
 
 static void arrangement_draw(void)
 {
-    struct ui_app app = { .custom_frame = 1, .on_frame = arrangement_frame };
+    struct ui_app app = { .content_top = 2, .reserve_notice = 1, .draw_body = arrangement_body };
     ui_app_draw(&app);
 }
 
@@ -1791,7 +1804,7 @@ static void test_ime_keys(void)
     press(K_ACT_IME_RAW, 0, "Muhenkan");             /* direct input's */
     press(K_ACT_LOCK, KEYS_META, "Super+L");         /* the lock's */
     press(K_NAMED, 0, "Hiragana_Katakana");          /* bound to nothing */
-    choose_key(_(ime_key_labels[1]), ime_key_names[1], ime_keys[1], sizeof ime_keys[1], 1, reread_ime_keys);
+    choose_key(_(ime_key_labels[1]), ime_key_names[1], ime_keys[1], sizeof ime_keys[1], 1, 1, 1);
     assert(keypos == nkeys && !name_any);
     assert(strstr(notices[0], "Chinese input key: press it, alone if it types nothing (Henkan_Mode)"));
     assert(strstr(notices[1], "A key that types nothing (Henkan_Mode), or Ctrl, Alt or Super"));
@@ -1804,12 +1817,12 @@ static void test_ime_keys(void)
     nkeys = keypos = 0;
     press(K_NAMED, 0, "Hiragana_Katakana");
     press(K_ACT_IME_RAW, 0, "Muhenkan");             /* its own */
-    choose_key(_(ime_key_labels[2]), ime_key_names[2], ime_keys[2], sizeof ime_keys[2], 1, reread_ime_keys);
+    choose_key(_(ime_key_labels[2]), ime_key_names[2], ime_keys[2], sizeof ime_keys[2], 1, 1, 1);
     assert(strstr(notices[1], "another of rc.conf's") && !strcmp(ime_keys[2], "Muhenkan"));
     nkeys = keypos = 0;
     press(K_NAMED, 0, "Henkan_Mode");
     press(27, 0, NULL);
-    choose_key(_("Lock key"), "key_lock", lock_key, sizeof lock_key, 0, reread_keys);
+    choose_key(_("Lock key"), "key_lock", lock_key, sizeof lock_key, 0, 1, 0);
     assert(strstr(notices[1], "Ctrl, Alt or Super with a letter, digit, Space, Enter or Tab") &&
            !strstr(notices[1], "types nothing"));
     assert(!strcmp(notice, "Lock key left as it is.") && !strcmp(lock_key, "Super+L") && !name_any);
@@ -3119,12 +3132,12 @@ static void test_duress(void)
     selected = SR_DURESS_ENABLE;
     fixture_commit(+1);
     assert(!duress_on && !rc_log[0] && !security_job && strstr(notice, "password set and an encrypted disk"));
-    duress_set_row();
+    run_term_spec(&duress_set_tool);
     assert(duress_term_calls == 0 && strstr(notice, "locachy-duress is not installed"));
     /* No encrypted disk: set refused by the tool; arming refused here. */
     fake_duress_status = "not-set no-luks";
     term_status = 1;
-    duress_set_row();
+    run_term_spec(&duress_set_tool);
     assert(duress_term_calls == 1 && strstr(notice, "locachy-duress set did not finish") && !duress_pw_set);
     term_status = 0;
     fake_duress_status = "set no-luks"; /* only an encrypted disk can be wiped at once */
@@ -3133,7 +3146,7 @@ static void test_duress(void)
     /* Set on an encrypted disk while off: the password only; no job, no image. */
     fake_duress_status = "not-set luks";
     load_duress_status();
-    duress_set_row();
+    run_term_spec(&duress_set_tool);
     assert(duress_term_calls == 2 && duress_pw_set && duress_luks && !security_job && !boot_job &&
            strstr(notice, "Duress password set"));
     setting_render(SR_DURESS, line, sizeof line);
@@ -3155,7 +3168,7 @@ static void test_duress(void)
     int count = jobs_double_count;
     fixture_commit(+1);
     assert(duress_on && jobs_double_count == count && strstr(notice, "still being applied"));
-    duress_set_row();
+    run_term_spec(&duress_set_tool);
     assert(duress_term_calls == 2 && strstr(notice, "still being applied"));
     security_job_ends(disarmed, 0);
     assert(!duress_on && !security_job && strstr(notice, "applied"));
@@ -3164,7 +3177,7 @@ static void test_duress(void)
     fixture_commit(+1);
     security_job_ends(armed, 0);
     assert(duress_on && !security_job);
-    duress_set_row();
+    run_term_spec(&duress_set_tool);
     assert(duress_term_calls == 3 && boot_job && strstr(notice, "it carries the password"));
     poll_settings_jobs(&boot_job);
     assert(!boot_job);
@@ -3475,10 +3488,10 @@ static void test_bluetooth(void)
     packages_changed();
     test_page_keys();
 
-    tailscale_login();
+    run_term_spec(&tailscale_login_tool);
     assert(tailscale_term_calls == 1 && strstr(notice, "logged in"));
     term_status = 7;
-    tailscale_login();
+    run_term_spec(&tailscale_login_tool);
     assert(tailscale_term_calls == 2 && strstr(notice, "failed (status 7)"));
     term_status = 0;
     puts("PASS Tailscale login runs the original CLI in term, no QR output parsing or layout");
@@ -4024,7 +4037,7 @@ static void test_power_profile_zram_search(void)
     nkeys = keypos = 0;
     press(K_ACT_LOCK, KEYS_META, "Super+L");
     press('s' & 0x1F, KEYS_CTRL | KEYS_ALT, "Ctrl+Alt+S");
-    choose_key(_("Global search key"), "key_search", search_key, sizeof search_key, 0, reread_keys);
+    choose_key(_("Global search key"), "key_search", search_key, sizeof search_key, 0, 1, 0);
     hups_before++;
     assert(keypos == nkeys && !strcmp(search_key, "Ctrl+Alt+S") &&
            !strcmp(rc_log, "key_search=Ctrl+Alt+S;") && hups == hups_before);
@@ -4041,7 +4054,7 @@ static void test_power_profile_zram_search(void)
     press('s' & 0x1F, KEYS_CTRL | KEYS_ALT, "Ctrl+Alt+S");
 #endif
     press(27, 0, NULL);
-    choose_key(_("Lock key"), "key_lock", lock_key, sizeof lock_key, 0, reread_keys);
+    choose_key(_("Lock key"), "key_lock", lock_key, sizeof lock_key, 0, 1, 0);
     assert(keypos == nkeys && strstr(notices[1], "another of rc.conf's") && !strcmp(lock_key, "Super+L"));
 
     /* Empty key_search omits the SEARCH-KEY binding line. */
@@ -4536,7 +4549,7 @@ static void test_session_power_gamepad(void)
     mkp("machines");
     file_text("machines/power-test.conf", "power_button=\"poweroff\"\ngamepad_nav=\"0\"\n");
     file_text("rc.conf", "machine=\"power-test\"\n");
-    rc_reset_defaults(RC_MACHINE);
+    read_rc_policy(RC_MACHINE, RC_POLICY_DEFAULTS);
     assert(rc_read(on_rc, NULL) == 0 && power_button == 3 && gamepad_nav == 0);
     show_category(CAT_POWER, 1);
     assert(setting_category(SR_POWER_BUTTON) == CAT_POWER && setting_spec(SR_POWER_BUTTON)->section == SS_POWER);
@@ -4553,11 +4566,11 @@ static void test_session_power_gamepad(void)
     assert(setting_dispatch(K_LEFT) && power_button == 2 && setting_dispatch('\n'));
     assert(hups == ++pid1_before);
     assert(rc_get("power_button", value, sizeof value) && !strcmp(value, "ask"));
-    rc_reset_defaults(RC_MACHINE);
+    read_rc_policy(RC_MACHINE, RC_POLICY_DEFAULTS);
     assert(rc_read(on_rc, NULL) == 0 && power_button == 2 && gamepad_nav == 0);
     assert(rc_set("power_button", NULL) == 0 && rc_read(on_rc, NULL) == 0 && power_button == 3);
     file_text("rc.conf", "");
-    rc_reset_defaults(RC_MACHINE);
+    read_rc_policy(RC_MACHINE, RC_POLICY_DEFAULTS);
     assert(rc_read(on_rc, NULL) == 0 && power_button == 0 && gamepad_nav == 1);
     puts("PASS Power button: Power Management row, sleep default, all 5 choices, machine default, user override, and reset");
 
@@ -4569,7 +4582,7 @@ static void test_session_power_gamepad(void)
     assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT));
     assert(gamepad_nav == 0 && hups == ++pid1_before && bar_hups == ++bar_before);
     assert(rc_get("gamepad_nav", value, sizeof value) && !strcmp(value, "0"));
-    rc_reset_defaults(RC_MACHINE);
+    read_rc_policy(RC_MACHINE, RC_POLICY_DEFAULTS);
     assert(gamepad_nav == 1 && rc_read(on_rc, NULL) == 0 && gamepad_nav == 0);
     fail_rc = 1;
     assert(setting_dispatch(K_RIGHT));
@@ -4578,7 +4591,7 @@ static void test_session_power_gamepad(void)
     assert(rc_get("gamepad_nav", value, sizeof value) && !strcmp(value, "0"));
     assert(setting_dispatch('\n'));
     file_text("rc.conf", "");
-    rc_reset_defaults(RC_MACHINE);
+    read_rc_policy(RC_MACHINE, RC_POLICY_DEFAULTS);
     on_rc("boot_session", NULL, NULL);
     rc_file_fixture = 0;
     puts("PASS Gamepad navigation: Keyboard row, default on, saved off reload, and failed write without reload signals");
@@ -4993,7 +5006,7 @@ int main(int argc, char **argv)
     assert(sidebar_row(NCATS - 1) - sidebar_row(0) == NCATS - 1 + 5);
     for (int c = 0; c < NCATS; c++) {
         assert(sidebar_cat_at(sidebar_row(c)) == c);
-        if (sidebar_has_gap_before(c)) assert(sidebar_cat_at(sidebar_row(c) - 1) == -1);
+        if (c == CAT_NETWORK || c == CAT_COMPUTE || c == CAT_APPEARANCE || c == CAT_USERS || c == CAT_SOFTWARE) assert(sidebar_cat_at(sidebar_row(c) - 1) == -1);
     }
     test_rows = 35;
     draw();
@@ -5168,7 +5181,7 @@ int main(int argc, char **argv)
     file_text("monitors.conf", "HEADLESS-3=right,1920x1080,1\nHEADLESS-2=right,1280x720,1.5\n");
     load_monitors();
     assert(!strcmp(monitors[monitor_anchor()].name, "HEADLESS-1"));
-    assert(save_monitors() == 0);
+    assert(save_monitors(0) == 0);
     load_monitors();
     assert(monitors[monitor_index("HEADLESS-1")].place == MONITOR_ORIGIN);
     puts("PASS no-internal-screen fallback origin is persisted");
@@ -5180,17 +5193,17 @@ int main(int argc, char **argv)
     puts("PASS mixed native resolutions in shared logical geometry");
     file_text("monitors.conf", "HEADLESS-1=origin,1280x720,1.25\nHEADLESS-2=left,1280x720,1.5\nHEADLESS-3=above,1920x1080,1\n");
     load_monitors();
-    assert(save_monitors() == 0);
+    assert(save_monitors(0) == 0);
     connector("HEADLESS-1", "disconnected\n", "1280x720\n");
     load_monitors();
     monitors[monitor_index("HEADLESS-2")].scale = 1.75;
-    assert(save_monitors() == 0);
+    assert(save_monitors(0) == 0);
     connector("HEADLESS-1", "connected\n", "1280x720\n");
     load_monitors();
     assert(monitors[monitor_index("HEADLESS-2")].place == MONITOR_LEFT &&
            monitors[monitor_index("HEADLESS-2")].scale == 1.5);
     connector("HEADLESS-1", "disconnected\n", "1280x720\n");
-    assert(save_monitors() < 0); /* stale form cannot save another topology */
+    assert(save_monitors(0) < 0); /* stale form cannot save another topology */
     connector("HEADLESS-1", "connected\n", "1280x720\n");
     load_monitors();
     puts("PASS settings saves each connected set independently; cable races do not save an incomplete topology");
@@ -5214,7 +5227,7 @@ int main(int argc, char **argv)
     file_text("monitors.conf", "HEADLESS-2=right,1280x720,1.5\n");
     load_monitors();
     assert(!strcmp(monitors[monitor_anchor()].name, "DP-3"));
-    assert(save_monitors() == 0);
+    assert(save_monitors(0) == 0);
     load_monitors();
     assert(monitors[monitor_index("DP-3")].place == MONITOR_ORIGIN);
     refresh_keyboards();
@@ -5522,7 +5535,7 @@ int main(int argc, char **argv)
     assert(strstr(auto_line, "boca") && strstr(auto_line, "boca"));
     selected = prov_row0;
     assert(setting_dispatch(K_DEL));
-    assert(naur_provs == 1 && !strcmp(aur_prov_caps[0], "boca") && !strcmp(aur_prov_pkgs[0], "boca"));
+    assert(naur_provs == 1 && !strcmp(aur_providers[0].cap, "boca") && !strcmp(aur_providers[0].pkg, "boca"));
     assert(strstr(notice, "Cleared: the next AUR build will ask again."));
     {
         char fbuf[256] = "";
@@ -5586,11 +5599,14 @@ int main(int argc, char **argv)
     int ncam = face_cameras(candidates, 8);
     assert(ncam == 2 && !candidates[0].ir && candidates[1].ir);
     assert(!strcmp(candidates[1].path, "/dev/video128"));
+    fake_howdy = 1;
+    packages_changed();
+    selected = SR_FC_CAMERA;
     face_choice[0] = '\0';
-    assert(next_face_camera(+1) == 0 && !strcmp(face_choice, "/dev/video0"));
-    assert(next_face_camera(+1) == 0 && !strcmp(face_choice, "/dev/video128"));
-    assert(next_face_camera(+1) == 0 && !face_choice[0]);
-    assert(next_face_camera(-1) == 0 && !strcmp(face_choice, "/dev/video128"));
+    fixture_commit(+1); assert(!strcmp(face_choice, "/dev/video0"));
+    fixture_commit(+1); assert(!strcmp(face_choice, "/dev/video128"));
+    fixture_commit(+1); assert(!face_choice[0]);
+    fixture_commit(-1); assert(!strcmp(face_choice, "/dev/video128"));
     assert(setting_opens(setting_row_at(SR_FC_CAMERA)));
     file_text("howdy.ini", "[video]\ndevice_path=/dev/missing\n");
     face_choice_loaded = 0;
@@ -5600,8 +5616,6 @@ int main(int argc, char **argv)
     face_choice_loaded = 0;
     load_face_camera();
     assert(!strcmp(face_choice, "/dev/video128") && camera_commands > 0);
-    fake_howdy = 1;
-    packages_changed();
     test_face_camera();
     assert(face_term_calls == 1 && strstr(face_term_args, "test /dev/video128 --user ") &&
            strstr(face_term_args, "--apply --interactive") && strstr(notice, "tested and saved"));

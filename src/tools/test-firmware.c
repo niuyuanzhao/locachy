@@ -338,7 +338,10 @@ int main(int argc, char **argv)
     step = 0;
     assert(firmware_main(1, fw_argv) == 0 && step == 7);
     assert(screen_contains("Ctrl+Q: quit") && !screen_contains("q: home"));
-    script = (const int[]){ K_F1, CTRL_Q, 0 }; /* Ctrl+Q in the help quits too */
+    const char *help = strstr(shown[ROWS - 1], "F1: help");
+    assert(help);
+    mouse = (struct pointer_event){ .col = (int)(help - shown[ROWS - 1]), .row = ROWS - 1, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
+    script = (const int[]){ K_POINTER, CTRL_Q, 0 }; /* Ctrl+Q in the clicked help quits too */
     step = 0;
     assert(firmware_main(1, fw_argv) == 0 && step == 2);
     script = (const int[]){ K_CLOSE, 0 };

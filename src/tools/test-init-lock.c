@@ -16,7 +16,6 @@
 #define say test_say
 #define screen_refresh test_screen_refresh
 #define screen_places test_screen_places
-#define screen_lend test_screen_lend
 #define screen_lend_outputs test_screen_lend_outputs
 #define screen_take_back test_screen_take_back
 #define screen_drop_master test_screen_drop_master
@@ -70,6 +69,7 @@ int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
 void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
 void apps_sessions_locked(int locked) { (void)locked; }
 int apps_sleep_inhibited(void) { return 0; }
+int apps_stop_program(const char *program) { (void)program; return 0; }
 
 /* One screen, the built-in panel; its lease is lent to one program at a time
  * and what comes back is what was lent. */
@@ -93,10 +93,9 @@ static int lease(uint32_t *lessee)
 }
 int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee)
 {
-    assert(n == 1 && strcmp(names[0], "eDP-1") == 0);
+    assert(names ? n == 1 && strcmp(names[0], "eDP-1") == 0 : n == 0);
     return lease(lessee);
 }
-int screen_lend(uint32_t *lessee) { return lease(lessee); }
 int screen_take_back(uint32_t lessee)
 {
     assert(lessee != 0 && lessee == leased);

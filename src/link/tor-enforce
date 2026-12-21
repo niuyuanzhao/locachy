@@ -39,16 +39,9 @@
 set -u
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
-    # shellcheck source=locachy_rc.sh
-    . "$SELF_DIR/locachy_rc.sh"
-elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
-    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
-    . /usr/local/lib/locachy/locachy_rc.sh
-else
-    echo "tor-enforce: locachy_rc.sh is not installed" >&2
-    exit 1
-fi
+_rc_sh=$SELF_DIR/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+. "$_rc_sh" || exit 1
 
 NS=${LOCACHY_TOR_NETNS:-$LOCACHY_NETNS_DEFAULT}
 TOR_USER=${LOCACHY_TOR_USER:-tor}
@@ -61,10 +54,6 @@ MIHOMO_PORT=$LOCACHY_CLASH_PORT             # mihomo's own (clash-client)
 MIHOMO_TOR_PORT=$LOCACHY_CLASH_TOR_PORT     # its port for Tor (clash-client)
 MIHOMO_FRONT_MARK=$LOCACHY_CLASH_FRONT_MARK # its connections as Tor's front (clash-client)
 TUN=$LOCACHY_CLASH_DEVICE                   # its TUN (clash-client)
-
-in_ns() {
-    locachy_netns_run "$NS" "$@"
-}
 
 # Private or link-local IPv4 CIDR (RFC 1918, RFC 6598, RFC 3927) only: a rogue
 # DHCP server naming public address space as a link subnet never bypasses Tor.
@@ -88,9 +77,9 @@ private_lan_cidr() {
 # interfaces (not loopback, mihomo's TUN or tailscale0), comma-separated.
 lan() {
     local net dev seen=" "
-    in_ns ip -4 -o route show table main proto kernel scope link 2>/dev/null |
+    locachy_netns_run "$NS" ip -4 -o route show table main proto kernel scope link 2>/dev/null |
         while read -r net _ dev _; do
-            in_ns ip -o link show dev "$dev" 2>/dev/null | grep -q ' link/ether ' || continue
+            locachy_netns_run "$NS" ip -o link show dev "$dev" 2>/dev/null | grep -q ' link/ether ' || continue
             private_lan_cidr "$net" || continue
             case $seen in *" $net "*) continue ;; esac
             seen="$seen$net "
@@ -259,13 +248,13 @@ app-remove)
 lan-locked)
     # locachy_network.py lan, under its policy.lock: the local networks of
     # the loaded table refreshed in place; never adds or removes a table.
-    [ -e "/run/netns/$NS" ] && in_ns nft list table $TABLE >/dev/null 2>&1 || exit 0
+    [ -e "/run/netns/$NS" ] && locachy_netns_run "$NS" nft list table $TABLE >/dev/null 2>&1 || exit 0
     elements=$(lan)
     { echo "flush set $TABLE lan"; [ -z "$elements" ] || echo "add element $TABLE lan { $elements }"; } |
-        in_ns nft -f -
+        locachy_netns_run "$NS" nft -f -
     ;;
 loaded)
-    [ -e "/run/netns/$NS" ] && in_ns nft list table $TABLE >/dev/null 2>&1
+    [ -e "/run/netns/$NS" ] && locachy_netns_run "$NS" nft list table $TABLE >/dev/null 2>&1
     ;;
 rules)
     [ $# -eq 2 ] || { echo "usage: tor-enforce rules mihomo|bridges" >&2; exit 2; }

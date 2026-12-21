@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
 import locachy_config  # noqa: E402
+import locachy_jobs  # noqa: E402
 import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
@@ -76,19 +77,14 @@ AC_VERDICTS = {
 }
 
 
-def job_number():
-    for line in Path("/proc/self/cgroup").read_text().splitlines():
-        match = re.fullmatch(r"0::/locachy-jobs/job-([1-9][0-9]*)", line)
-        if match:
-            return match[1]
-    raise RuntimeError("not in a system job's cgroup; nothing changed")
-
-
 @contextmanager
 def private_snapshot(path, mode, suffix=""):
     digest = None
     if mode == "job":
-        number, jobs = job_number(), os.path.realpath(JOB_DIR)
+        job = locachy_jobs.current_job_id()
+        if job is None:
+            raise RuntimeError("not in a system job's cgroup; nothing changed")
+        number, jobs = job.removeprefix("job-"), os.path.realpath(JOB_DIR)
         copy = os.path.join(jobs, f"{number}.input")
         if os.path.islink(path) or os.path.realpath(path) != copy:
             raise RuntimeError(f"{path}: not the copy the jobs service accepted for this job; nothing changed")
@@ -133,32 +129,17 @@ def private_snapshot(path, mode, suffix=""):
         os.close(fd)
 
 
-def route_mutation(kind, args):
-    try:
-        jobs = lsys.load_helper("locachy_jobs", __file__)
-        mode = jobs.execution_mode()
-        if mode == "queue":
-            return jobs.submit(kind, args, wait=True), mode
-        return None, mode
-    except (OSError, ValueError, RuntimeError) as e:
-        raise RuntimeError(f"firmware mutation was not registered: {e}") from e
-
-
 def run_mutation(kind, args, body, *, copy_input=None):
-    try:
-        status, mode = route_mutation(kind, args)
-        if status is not None:
-            return status
-        with locachy_config.file_lock(os.path.abspath(FIRMWARE_LOCK_PATH)):
-            if copy_input is not None:
-                ns, attr, suffix = copy_input
-                with private_snapshot(getattr(ns, attr), mode, suffix) as snapshot:
-                    setattr(ns, attr, str(snapshot))
-                    return body(ns)
+    def apply(mode):
+        if copy_input is None:
             return body(mode)
-    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-        print(f"{kind}: {e}", file=sys.stderr)
-        return 1
+        ns, attr, suffix = copy_input
+        with private_snapshot(getattr(ns, attr), mode, suffix) as snapshot:
+            setattr(ns, attr, str(snapshot))
+            return body(ns)
+
+    return lsys.run_cli(kind, lambda _: locachy_jobs.run_job(
+        kind, args, apply, lock=os.path.abspath(FIRMWARE_LOCK_PATH)), None)
 
 
 def _tool_bin(name):
@@ -1092,9 +1073,10 @@ def main():
            )},
         "device-list": dict(func=cmd_device_list),
         "device-info": dict(func=cmd_device_info, args=(("pkg",), ("variant",))),
-        "device-import": dict(func=cmd_device_import, args=(("pkg",), ("image",))),
-        "device-check": dict(func=cmd_device_check, args=(("pkg",),)),
-        "device-flash": dict(func=cmd_device_flash, args=(("pkg",), ("variant",))),
+        **{f"device-{op}": dict(func=func, args=(("pkg",), *extra)) for op, func, extra in (
+            ("import", cmd_device_import, (("image",),)), ("check", cmd_device_check, ()),
+            ("flash", cmd_device_flash, (("variant",),)),
+        )},
     })
     args = p.parse_args()
     return lsys.run_cli("locachy-firmware", args.func, args)

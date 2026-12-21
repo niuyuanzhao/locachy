@@ -2,6 +2,7 @@
  * The worker reads files as EDIT_USER, never with the screen owner's access. */
 #ifndef LOCACHY_EDIT_FILESEARCH_H
 #define LOCACHY_EDIT_FILESEARCH_H
+#include "edit-file.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -27,20 +28,24 @@ struct edit_filematch {
     char *path, *preview;
     size_t start, end;               /* normalized UTF-8 byte range [start,end) */
     size_t line, column;             /* 1-based; column counts Unicode codepoints */
-    uint8_t digest[20];              /* disk snapshot for checked replacement */
+    uint8_t digest[DIGEST_SIZE];     /* disk snapshot for checked replacement */
     int checked, from_buffer;
-    uint8_t text_digest[20];         /* normalized UTF-8 snapshot, also for buffers */
+    uint8_t text_digest[DIGEST_SIZE]; /* normalized UTF-8 snapshot, also for buffers */
 };
-struct edit_filesearch;
+struct edit_filesearch_stats { uint64_t files, binary, skipped, errors; };
+struct edit_filesearch {
+    /* Owned by the backend; callers may only change matches[i].checked.
+     * Do not retain pointers into the matches array across read(). */
+    int fd, done;                    /* poll fd; -1 once done */
+    char error[256], warning[512];
+    size_t count;
+    struct edit_filematch *matches;
+    struct edit_filesearch_stats stats;
+};
 struct edit_filesearch *edit_filesearch_start(const struct edit_filesearch_options *, char *error, size_t size);
-int edit_filesearch_fd(const struct edit_filesearch *); /* -1 once done/reaped */
-/* Drain available results without waiting: 1 changed, 0 none, -1 failed.
- * Stored results remain owned by the search until it is freed. */
+/* Drain available results without waiting for a scan: 1 changed, 0 none,
+ * -1 failed. Stored results remain owned by the search until it is freed. */
 int edit_filesearch_read(struct edit_filesearch *);
-int edit_filesearch_done(const struct edit_filesearch *);
-const char *edit_filesearch_error(const struct edit_filesearch *);
-size_t edit_filesearch_count(const struct edit_filesearch *);
-struct edit_filematch *edit_filesearch_match(struct edit_filesearch *, size_t index);
 void edit_filesearch_free(struct edit_filesearch *); /* kill + reap worker if active */
 
 /* Globs are separated by semicolons or commas (whitespace is literal). A glob
@@ -50,15 +55,11 @@ void edit_filesearch_free(struct edit_filesearch *); /* kill + reap worker if ac
  * disk files containing them are skipped. Open buffers are searched verbatim.
  * Files over 64 MiB and searches over 100000 matches / 64 MiB of results stop
  * or skip with a visible diagnostic. Paths are never silently truncated. */
-struct edit_filesearch_stats { size_t files, binary, skipped, errors; };
-const char *edit_filesearch_warning(const struct edit_filesearch *);
-
-#include "edit-file.h"
 struct edit_filesearch_plan {
     char *path, *text;
     size_t length, replacements;
     struct file_format format;       /* keep this for file_save; buffers keep theirs */
-    uint8_t digest[20], text_digest[20]; /* original disk and normalized snapshots */
+    uint8_t digest[DIGEST_SIZE], text_digest[DIGEST_SIZE]; /* original disk and normalized snapshots */
     int from_buffer;
 };
 /* Prepare checked matches for exactly one path, after UI confirmation. The

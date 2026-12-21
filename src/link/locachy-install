@@ -7,7 +7,7 @@ registers its UEFI entry, retaining the removable-media fallback.
 """
 import argparse
 from functools import partial
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 import gettext
 import getpass
 import json
@@ -196,8 +196,12 @@ def host_security():
 REPO_SECTIONS = ("core", "extra", "multilib")
 
 
+def csv_list(raw):
+    return [item for part in (raw or "").split(",") if (item := part.strip())]
+
+
 def repo_sections(raw):
-    chosen = [item for part in (raw or "").split(",") if (item := part.strip())]
+    chosen = csv_list(raw)
     for s in chosen:
         if s not in REPO_SECTIONS:
             raise ValueError(f"--repos: {s} is not one of {', '.join(REPO_SECTIONS)}")
@@ -212,8 +216,7 @@ def canonical(path):
 
 
 def filesystem(path):
-    data = json.loads(output(["findmnt", "--json", "--mountpoint", str(path),
-                              "--output", "TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN"]))
+    data = lsys.findmnt_json("TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN", mountpoint=path, output=output)
     entries = data.get("filesystems", [])
     if len(entries) != 1 or Path(entries[0]["target"]) != path:
         raise ValueError("An explicit filesystem mount is required: " + str(path))
@@ -762,19 +765,6 @@ def keymaps():
     return sorted({p.name.split(".map")[0] for p in Path(KEYMAPS).rglob("*.map*")}) if Path(KEYMAPS).is_dir() else []
 
 
-def timezones():
-    """UTC and the zones of zone1970.tab, as settings lists them."""
-    zones = []
-    try:
-        for line in Path(ZONEINFO, "zone1970.tab").read_text(encoding="utf-8").splitlines():
-            fields = line.split("\t")
-            if not line.startswith("#") and len(fields) >= 3:
-                zones.append(fields[2])
-    except OSError:
-        pass
-    return ["UTC"] + sorted(zones)
-
-
 def read_secret(path):
     """A passphrase or password file: every byte but a final newline."""
     return Path(path).read_text(encoding="utf-8").rstrip("\r\n")
@@ -783,7 +773,7 @@ def read_secret(path):
 def live_disks(mounts=None):
     """MAJ:MIN of the running system's and the live medium's devices and of
     the disks they are on: never a target. MOUNTS: findmnt's list, when read."""
-    mounts = mounts or json.loads(output(["findmnt", "--json", "--list", "--output", "TARGET,SOURCE"]))
+    mounts = mounts or lsys.findmnt_json("TARGET,SOURCE", output=output)
     used = set()
     for item in mounts.get("filesystems", []):
         device = item.get("source", "")
@@ -802,7 +792,7 @@ block_devices = partial(lsys.lsblk_devices, LSBLK_COLUMNS, options=("--bytes", "
 def disks():
     """The disks to install on: not the live medium, loop, optical, zram or read-only."""
     live, st = live_disks(), storage()
-    winmaint_held = lambda node: any(map(st.is_winmaint_partition, [node, *(node.get("children") or [])]))
+    winmaint_held = st.holds_winmaint_partition
     found = []
     for d in block_devices():
         if d.get("type") != "disk" or d.get("ro") or d["path"].startswith("/dev/zram") or d.get("maj:min") in live:
@@ -832,7 +822,7 @@ def check_targets(args, volumes):
     partitions that are not the live system's, not in use and large enough."""
     live, primary_ancestors, st = live_disks(), set(), storage()
     ancestors = lambda src: st.block_ancestors(src, output=output)
-    winmaint_held = lambda node: any(map(st.is_winmaint_partition, [node, *(node.get("children") or [])]))
+    winmaint_held = st.holds_winmaint_partition
     in_use = lambda node: f"{busy[0][0]} is in use ({st.busy_reason(*busy[0])})" if (busy := st.busy_nodes(node)) else ""
     same_dev = lambda a, b: bool(a and b and os.path.realpath(a) == os.path.realpath(b))
     wm_tail_mib = int(getattr(args, "winmaint_gib", WINMAINT_DEFAULT_GIB) or WINMAINT_DEFAULT_GIB) * 1024 + WINMAINT_OVERHEAD_MIB
@@ -903,14 +893,13 @@ def check_targets(args, volumes):
             continue
         array_ancestors = set()
         for dev_path in vol["devs"]:
-            if mode in ("format", "array"):
-                dev, anc = device(dev_path, "disk")
-                if winmaint_held(dev):
-                    raise ValueError(f"--extra-volume {vol['name']}: {dev_path} holds Maintenance Windows partitions; locachy-storage never formats it")
-            else:
-                dev, anc = device(dev_path, ("part", "disk"))
-                if winmaint_held(dev):
-                    raise ValueError(f"--extra-volume {vol['name']}: {dev_path} is a Maintenance Windows partition or holds them; locachy-storage never attaches it")
+            attach = mode == "attach"
+            dev, anc = device(dev_path, ("part", "disk") if attach else "disk")
+            if winmaint_held(dev):
+                problem = ("is a Maintenance Windows partition or holds them; locachy-storage never attaches it" if attach
+                           else "holds Maintenance Windows partitions; locachy-storage never formats it")
+                raise ValueError(f"--extra-volume {vol['name']}: {dev_path} {problem}")
+            if attach:
                 fstype, ptype = (dev.get("fstype") or "").strip(), (dev.get("parttypename") or "").lower()
                 if fstype == "swap" or "swap" in ptype or "efi system" in ptype:
                     raise ValueError(f"--extra-volume {vol['name']}: {dev_path} cannot be attached (swap or EFI partition)")
@@ -1016,13 +1005,13 @@ def _validate_identity_choices(args, *, root=None, known=None):
         if zones.is_dir() and not (zones / timezone).is_file():
             raise ValueError(("Unknown timezone: " if root is None else "Unknown timezone in zoneinfo: ") + timezone)
     repos = repo_sections(getattr(args, "repos", ",".join(REPO_SECTIONS)))
-    features = [item for part in (getattr(args, "features", "") or "").split(",") if (item := part.strip())]
+    features = csv_list(getattr(args, "features", ""))
     for feat in features:
         if feat not in MODULES:
             raise ValueError(("Unknown module: " if root is None else "Unknown feature: ") + feat)
         if MODULES[feat].get("multilib") and "multilib" not in repos:
             raise ValueError(f"Module {feat} requires the multilib repository")
-    containers = [item for part in (getattr(args, "containers", "") or "").split(",") if (item := part.strip())]
+    containers = csv_list(getattr(args, "containers", ""))
     known = presets() if known is None else known
     for name in containers:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", name):
@@ -1079,6 +1068,10 @@ def describe(parser):
         memory = 0
     tpm = tpm_status()
     usable, _, advice = tpm_advice(tpm)
+    zones = []
+    with suppress(OSError):
+        zones = sorted(fields[2] for line in Path(ZONEINFO, "zone1970.tab").read_text(encoding="utf-8").splitlines()
+                       if not line.startswith("#") and len(fields := line.split("\t")) >= 3)
     return {
         "defaults": {"user": default("user"), "hostname": default("hostname"), "keymap": default("keymap"),
                      "timezone": default("timezone"), "swap_gib": default("swap_gib"), "level": default("level"),
@@ -1099,7 +1092,7 @@ def describe(parser):
         "storage_roles": sorted(storage().VALID_ROLES, key=lambda role: role != "shared"),
         "storage_raids": list(storage().VALID_RAIDS),
         "winmaint": {"min_gib": WINMAINT_MIN_GIB, "default_gib": WINMAINT_DEFAULT_GIB, "max_gib": WINMAINT_MAX_GIB},
-        "keymaps": keymaps(), "timezones": timezones(),
+        "keymaps": keymaps(), "timezones": ["UTC", *zones],
         "tpm": {"usable": usable, "advice": advice, "version": tpm.get("tpm_version", 0),
                 "setup_mode": bool(tpm.get("setup_mode"))},
         "host_security": host_security(),
@@ -1137,14 +1130,13 @@ def apply_customizations(args, root, volumes=()):
     # Standard /etc/hostname, /etc/hosts, /etc/locale.conf, /etc/vconsole.conf, /etc/localtime
     etc = root / "etc"
     etc.mkdir(parents=True, exist_ok=True)
-    (etc / "hostname").write_text(hname + "\n", encoding="utf-8")
-    (etc / "hosts").write_text(
-        f"# Static table lookup for hostnames.\n127.0.0.1\tlocalhost\n::1\t\tlocalhost\n127.0.1.1\t{hname}.localdomain {hname}\n",
-        encoding="utf-8",
-    )
     eff_lang = getattr(args, "language", "en_US.UTF-8") or "en_US.UTF-8"
-    (etc / "locale.conf").write_text(f"LANG={eff_lang}\n", encoding="utf-8")
-    (etc / "vconsole.conf").write_text(f"KEYMAP={kmap}\n", encoding="utf-8")
+    for name, text in (
+        ("hostname", hname + "\n"),
+        ("hosts", f"# Static table lookup for hostnames.\n127.0.0.1\tlocalhost\n::1\t\tlocalhost\n127.0.1.1\t{hname}.localdomain {hname}\n"),
+        ("locale.conf", f"LANG={eff_lang}\n"), ("vconsole.conf", f"KEYMAP={kmap}\n"),
+    ):
+        cfg.atomic_write_bytes(etc / name, text.encode("utf-8"))
     lt = etc / "localtime"
     lt.unlink(missing_ok=True)
     lt.symlink_to("/usr/share/zoneinfo/" + ("UTC" if tzone == "auto" else tzone))
@@ -1266,7 +1258,7 @@ def validate(root_path, esp_path, install_id=None):
             raise ValueError("Target root is not empty: " + str(entry))
         if any(esp.iterdir()):
             raise ValueError("The ESP must be empty; no existing boot files are overwritten")
-    mounts = json.loads(output(["findmnt", "--json", "--list", "--output", "TARGET,SOURCE,FSTYPE,MAJ:MIN"]))
+    mounts = lsys.findmnt_json("TARGET,SOURCE,FSTYPE,MAJ:MIN", output=output)
     target_ids = {root_fs["maj:min"], esp_fs["maj:min"]}
     st = storage()
     target_disks = st.block_ancestors(root_fs["source"], output=output) | st.block_ancestors(esp_fs["source"], output=output)
@@ -1298,10 +1290,10 @@ def selected_package_roots(args, volumes):
     ime = effective_ime(args)
     if ime == "off":
         names.difference_update(UPSTREAM.ime_packages(ALL_MODULES))
-    selected, _ = UPSTREAM.module_selection(ALL_MODULES, [x for p in (args.features or "").split(",") if (x := p.strip())], ime)
+    selected, _ = UPSTREAM.module_selection(ALL_MODULES, csv_list(args.features), ime)
     names.update(selected)
     names.update(storage_packages(args, volumes))
-    names.update(host_preset_packages([x for p in (args.containers or "").split(",") if (x := p.strip())], host_only=False))
+    names.update(host_preset_packages(csv_list(args.containers), host_only=False))
     # Machine profiles may declare explicit packages= or per-module hardware
     # packages (module_packages_<module>); preflight them with the rest.
     if args.machine and args.machine != "generic":
@@ -1416,8 +1408,8 @@ def install(args, root, esp, root_fs, esp_fs, level, volumes):
             if path == Path("/") or path == root or path.is_relative_to(esp):
                 raise ValueError("Work/cache directories must not be the root or ESP")
         ime_mode = effective_ime(args)
-        chosen_features = [x for p in (getattr(args, "features", "") or "").split(",") if (x := p.strip())]
-        chosen_containers = [x for p in (getattr(args, "containers", "") or "").split(",") if (x := p.strip())]
+        chosen_features = csv_list(getattr(args, "features", ""))
+        chosen_containers = csv_list(getattr(args, "containers", ""))
         extra_pkgs = list(dict.fromkeys([*storage_packages(args, volumes), *host_preset_packages(chosen_containers)]))
         env = dict(
             os.environ, LOCACHY_INSTALLER="1",
@@ -1727,179 +1719,177 @@ def main():
         return 0
     if os.geteuid() != 0:
         parser.error("Run from the live installer as root")
-    context = nullcontext(None) if args.check and not (args.private or args.resume or args.trust_key or args.set_provider) else installation_lock(args.private)
+    read_only = args.check and not (args.private or args.resume or args.trust_key or args.set_provider)
     try:
-        with context as lock_fd:
-            if args.trust_key and args.set_provider:
-                parser.error("--trust-key and --set-provider cannot be combined")
-            if (args.resume or args.trust_key or args.set_provider) and not args.private:
-                try:
-                    record = read_resume_record()
-                    before_target = record.get("phase") == "preflight"
-                    if record.get("phase") == "partitioning":
-                        raise ValueError("Partitioning was interrupted; inspect the target in the terminal. "
-                                         "Resume never repeats partitioning or formatting.")
-                    root = (Path(record["root"]) if record.get("root") else None) if before_target else resumed_target(record)
-                except ValueError as e:
-                    parser.error(str(e))
-                if args.trust_key:
-                    return install_keys().trust(SOURCE, args.trust_key, root)
-                if args.set_provider:
-                    return install_keys().set_provider(SOURCE, *args.set_provider, target=root)
-                stored = parser.parse_args(record["argv"])
-                args = parser.parse_args(record["argv"] + [a for a in sys.argv[1:] if a != "--resume"])
-                args.resume, args.install_id = not before_target, record["install_id"]
-                target_options = ("root", "esp", "disk", "format_root", "format_esp", "format_swap", "swap_gib",
-                                  "encrypt", "tpm", "secure_boot", "secure_boot_microsoft", "extra_volume", "winmaint_disk", "winmaint_gib")
-                if any(getattr(args, key) != getattr(stored, key) for key in target_options):
-                    parser.error("A continued installation cannot change its target or storage configuration")
-                if not before_target:
-                    if args.disk or args.format_root or args.format_esp or args.format_swap:
-                        parser.error("A target resume record must not partition or format")
-                    if (args.root, args.esp) != (str(root), str(root / "efi")):
-                        parser.error("A continued installation cannot change the target mounts")
-                    print("Continuing the installation on " + str(root) + ", where it stopped.", flush=True)
-                else:
-                    print("Continuing installation preflight; no target was partitioned or formatted.", flush=True)
-                use_resume_catalog(record)
-            if args.copy_network is None:
-                args.copy_network = bool(live_nm_connections())
-            for bad, msg in (
-                (not args.root and not args.disk and not args.format_root, "Specify --root and --esp, --disk, or --format-root/--format-esp (or run installer for interactive setup)"),
-                (not args.disk and not args.format_root and not (args.root and args.esp), "--root and --esp go together"),
-                (not args.disk and bool(args.format_root) != bool(args.format_esp), "--format-root and --format-esp go together"),
-                (not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", args.user) or args.user in ("root", "locachy-builder"), "Invalid installed user name"),
-                (args.cpu != "auto" and not valid_cpu(args.cpu), "--cpu: not a CPU name (gcc -march)"),
-                (args.tpm and args.login_skip, "--tpm with --login-skip: the TPM opens the disk at power-on, so the lock at boot must stay"),
-            ):
-                if bad:
-                    parser.error(msg)
-            if args.tpm and not args.private and not tpm_advice()[0]:
-                parser.error("--tpm: " + tpm_advice()[2])
-            try:
-                update_source(args)
-                apps_source(args)
-                repo_sections(args.repos)
-                volumes = parse_extra_volumes(args) if args.private else check_choices(args)
-                if not args.private:
-                    check_targets(args, volumes)
-            except (OSError, ValueError, subprocess.SubprocessError) as e:
-                parser.error(str(e))
-            if not args.private:
-                print_source()
-            try:
-                level = cpu_level(args.level)
-                target = identities = None
-                if not (args.disk or args.format_root):
-                    target = validate(args.root, args.esp, args.install_id if args.resume else None)
-                    if not args.check and not args.private:
-                        identities = target_identities(*target[2:])
-                        if args.resume and "mounts" in record and record["mounts"] != identities:
-                            raise ValueError("The target root or ESP filesystem changed since installation began")
-                if args.check and (args.disk or args.format_root):
-                    extra_note = ("; extra volumes: " + ", ".join(f"{v['name']} ({v['mode']} {'+'.join(v['devs'])})" for v in volumes) if volumes else "")
-                    if args.winmaint_disk:
-                        extra_note += f"; Maintenance Windows {args.winmaint_gib} GiB on {args.winmaint_disk}"
-                    print("Would " + (f"partition {args.disk} (all of it) and format it" if args.disk else
-                                      "format " + ", ".join(p for p in (args.format_esp, args.format_root, args.format_swap) if p)) +
-                          ("; LUKS2" + (" + TPM" if args.tpm else "") if args.encrypt else "") +
-                          extra_note + f"; CPU {level}, own builds for {args.cpu}", flush=True)
-                    return 0
-                if not args.private and not args.check:
-                    args.install_id = args.install_id or uuid.uuid4().hex
-                    try:
-                        status = preflight_keys(args, volumes)
-                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                        print("Installation source-key preflight failed: " + str(error), file=sys.stderr, flush=True)
-                        status = 1
-                    if status:
-                        if not args.resume:
-                            write_resume_record(args.install_id, args.root or "", installation_argv(args, phase="preflight"), args, phase="preflight")
-                        print("Continue with: locachy-install --resume", flush=True)
-                        return status
-                    if args.preflight:
-                        print("Installation preflight completed; no target was changed.", flush=True)
-                        return 0
-                if not args.private and (args.disk or args.format_root):
-                    passphrase = None
-                    if args.encrypt:
-                        if args.luks_passphrase_file:
-                            passphrase = read_secret(args.luks_passphrase_file)
-                        else:
-                            passphrase = getpass.getpass("LUKS2 disk encryption passphrase: ")
-                            if getpass.getpass("Confirm LUKS2 passphrase: ") != passphrase or not passphrase:
-                                raise ValueError("LUKS2 passphrases did not match or were empty")
-                    if not args.yes and input("Type INSTALL to partition/format and install LOCachy: ") != "INSTALL":
-                        print("Nothing changed.")
-                        return 0
-                    write_resume_record(args.install_id, args.root or "", installation_argv(args, phase="partitioning"), args, phase="partitioning")
-                    prepare_partitions(args, passphrase)
-                    args.yes = True
-                    args.disk = args.format_root = args.format_esp = args.format_swap = None
-                    target = validate(args.root, args.esp)
-                    identities = target_identities(*target[2:])
-                root, esp, root_fs, esp_fs = target
-                print("Root: " + root_fs["source"] + " at " + str(root), flush=True)
-                print("ESP:  " + esp_fs["source"] + " at " + str(esp), flush=True)
-                print("Target CPU: " + level + "; input method: " + effective_ime(args) +
-                      "; encryption: " + ("LUKS2" + (" + TPM" if args.tpm else "") if args.encrypt else "off"), flush=True)
-                if args.encrypt and not args.private:
-                    print("TPM: " + tpm_advice()[2], flush=True)
-                if args.check:
-                    return 0
-                if not args.private:
-                    if not args.yes and not args.resume and input("Type INSTALL to build into these empty filesystems: ") != "INSTALL":
-                        print("Nothing changed.")
-                        return 0
-                    args.install_id = args.install_id or uuid.uuid4().hex
-                    fwd = installation_argv(args, phase="target", root=root, esp=esp)
-                    if not args.resume:
-                        INSTALL_STATE.write_text(root / ".locachy-installer/install-id", args.install_id + "\n")
-                    active = write_resume_record(args.install_id, root, fwd, args, mounts=identities)
-                    use_resume_catalog(active)
-                    secrets = [part for option, value in (("--luks-passphrase-file", args.luks_passphrase_file),
-                                                          ("--password-file", args.password_file))
-                               if value for part in (option, value)]
-                    done = run(["unshare", "--mount", "--propagation", "private", "--pid", "--fork", "--kill-child", "--mount-proc",
-                                "--cgroup", sys.executable, os.path.realpath(__file__)] + fwd + secrets +
-                                ["--install-id", args.install_id, "--resume", "--private", "--yes"], check=False,
-                                pass_fds=(lock_fd,), env=dict(os.environ, LOCACHY_INSTALL_LOCK_FD=str(lock_fd)))
-                    if done.returncode < 0:
-                        print(f"locachy-install: the installation was stopped by signal {-done.returncode}", file=sys.stderr)
-                    if done.returncode:
-                        if done.returncode == PROVIDERS_NEEDED:
-                            print("Multiple AUR packages can satisfy a dependency; choose which package to use.")
-                            print("Record each choice with: locachy-install --set-provider CAPABILITY PACKAGE")
-                            print("Continue with: locachy-install --resume", flush=True)
-                            return PROVIDERS_NEEDED
-                        raw_lines = lsys.read_text_or(Path(root) / UNTRUSTED_KEYS).splitlines()
-                        keys = [tuple(parts) for parts in (line.split() for line in raw_lines)
-                                if len(parts) == 2 and re.fullmatch(r"[0-9A-F]{40}|[0-9A-F]{64}", parts[1])]
-                        if keys:
-                            for name, key in keys:
-                                print(f"Source key to trust: {name} {key}")
-                            print("Check each with its upstream project, then trust it (none is trusted by itself):")
-                            print(source_helper("locachy_transaction.py").format_trust_command("locachy-install", (k for _, k in keys)))
-                        print("Continue with: locachy-install --resume", flush=True)
-                        return 1
-                    RESUME_RECORD.unlink(missing_ok=True)
-                    if active["apps_catalog_path"] is not None:
-                        shutil.rmtree(active["apps_catalog_path"], ignore_errors=True)
-                    shutil.rmtree(RESUME_APPS, ignore_errors=True)
-                else:
-                    install(args, root, esp, root_fs, esp_fs, level, volumes)
-            except subprocess.CalledProcessError as error:
-                if error.returncode == PROVIDERS_NEEDED:
-                    return PROVIDERS_NEEDED
-                print("locachy-install: " + str(error), file=sys.stderr)
-                return 1
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                print("locachy-install: " + str(error), file=sys.stderr)
-                return 1
-            return 0
-    except (OSError, ValueError) as error:
-        print("locachy-install: " + str(error), file=sys.stderr)
+        with nullcontext(None) if read_only else installation_lock(args.private) as lock_fd:
+            return install_locked(parser, args, lock_fd)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        if isinstance(error, subprocess.CalledProcessError) and error.returncode == PROVIDERS_NEEDED:
+            return PROVIDERS_NEEDED
+        print(f"locachy-install: {error}", file=sys.stderr)
         return 1
+
+
+def install_locked(parser, args, lock_fd):
+    if args.trust_key and args.set_provider:
+        parser.error("--trust-key and --set-provider cannot be combined")
+    if (args.resume or args.trust_key or args.set_provider) and not args.private:
+        try:
+            record = read_resume_record()
+            before_target = record.get("phase") == "preflight"
+            if record.get("phase") == "partitioning":
+                raise ValueError("Partitioning was interrupted; inspect the target in the terminal. "
+                                 "Resume never repeats partitioning or formatting.")
+            root = (Path(record["root"]) if record.get("root") else None) if before_target else resumed_target(record)
+        except ValueError as e:
+            parser.error(str(e))
+        if args.trust_key:
+            return install_keys().trust(SOURCE, args.trust_key, root)
+        if args.set_provider:
+            return install_keys().set_provider(SOURCE, *args.set_provider, target=root)
+        stored = parser.parse_args(record["argv"])
+        args = parser.parse_args(record["argv"] + [a for a in sys.argv[1:] if a != "--resume"])
+        args.resume, args.install_id = not before_target, record["install_id"]
+        target_options = ("root", "esp", "disk", "format_root", "format_esp", "format_swap", "swap_gib",
+                          "encrypt", "tpm", "secure_boot", "secure_boot_microsoft", "extra_volume", "winmaint_disk", "winmaint_gib")
+        if any(getattr(args, key) != getattr(stored, key) for key in target_options):
+            parser.error("A continued installation cannot change its target or storage configuration")
+        if not before_target:
+            if args.disk or args.format_root or args.format_esp or args.format_swap:
+                parser.error("A target resume record must not partition or format")
+            if (args.root, args.esp) != (str(root), str(root / "efi")):
+                parser.error("A continued installation cannot change the target mounts")
+            print("Continuing the installation on " + str(root) + ", where it stopped.", flush=True)
+        else:
+            print("Continuing installation preflight; no target was partitioned or formatted.", flush=True)
+        use_resume_catalog(record)
+    if args.copy_network is None:
+        args.copy_network = bool(live_nm_connections())
+    for bad, msg in (
+        (not args.root and not args.disk and not args.format_root, "Specify --root and --esp, --disk, or --format-root/--format-esp (or run installer for interactive setup)"),
+        (not args.disk and not args.format_root and not (args.root and args.esp), "--root and --esp go together"),
+        (not args.disk and bool(args.format_root) != bool(args.format_esp), "--format-root and --format-esp go together"),
+        (not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", args.user) or args.user in ("root", "locachy-builder"), "Invalid installed user name"),
+        (args.cpu != "auto" and not valid_cpu(args.cpu), "--cpu: not a CPU name (gcc -march)"),
+        (args.tpm and args.login_skip, "--tpm with --login-skip: the TPM opens the disk at power-on, so the lock at boot must stay"),
+    ):
+        if bad:
+            parser.error(msg)
+    if args.tpm and not args.private:
+        allowed, _, advice = tpm_advice()
+        if not allowed:
+            parser.error("--tpm: " + advice)
+    try:
+        update_source(args)
+        apps_source(args)
+        repo_sections(args.repos)
+        volumes = parse_extra_volumes(args) if args.private else check_choices(args)
+        if not args.private:
+            check_targets(args, volumes)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        parser.error(str(e))
+    if not args.private:
+        print_source()
+    level = cpu_level(args.level)
+    target = identities = None
+    if not (args.disk or args.format_root):
+        target = validate(args.root, args.esp, args.install_id if args.resume else None)
+        if not args.check and not args.private:
+            identities = target_identities(*target[2:])
+            if args.resume and "mounts" in record and record["mounts"] != identities:
+                raise ValueError("The target root or ESP filesystem changed since installation began")
+    if args.check and (args.disk or args.format_root):
+        extra_note = ("; extra volumes: " + ", ".join(f"{v['name']} ({v['mode']} {'+'.join(v['devs'])})" for v in volumes) if volumes else "")
+        if args.winmaint_disk:
+            extra_note += f"; Maintenance Windows {args.winmaint_gib} GiB on {args.winmaint_disk}"
+        print("Would " + (f"partition {args.disk} (all of it) and format it" if args.disk else
+                          "format " + ", ".join(p for p in (args.format_esp, args.format_root, args.format_swap) if p)) +
+              ("; LUKS2" + (" + TPM" if args.tpm else "") if args.encrypt else "") +
+              extra_note + f"; CPU {level}, own builds for {args.cpu}", flush=True)
+        return 0
+    if not args.private and not args.check:
+        args.install_id = args.install_id or uuid.uuid4().hex
+        try:
+            status = preflight_keys(args, volumes)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print("Installation source-key preflight failed: " + str(error), file=sys.stderr, flush=True)
+            status = 1
+        if status:
+            if not args.resume:
+                write_resume_record(args.install_id, args.root or "", installation_argv(args, phase="preflight"), args, phase="preflight")
+            print("Continue with: locachy-install --resume", flush=True)
+            return status
+        if args.preflight:
+            print("Installation preflight completed; no target was changed.", flush=True)
+            return 0
+    if not args.private and (args.disk or args.format_root):
+        passphrase = None
+        if args.encrypt:
+            if args.luks_passphrase_file:
+                passphrase = read_secret(args.luks_passphrase_file)
+            else:
+                passphrase = getpass.getpass("LUKS2 disk encryption passphrase: ")
+                if getpass.getpass("Confirm LUKS2 passphrase: ") != passphrase or not passphrase:
+                    raise ValueError("LUKS2 passphrases did not match or were empty")
+        if not args.yes and input("Type INSTALL to partition/format and install LOCachy: ") != "INSTALL":
+            print("Nothing changed.")
+            return 0
+        write_resume_record(args.install_id, args.root or "", installation_argv(args, phase="partitioning"), args, phase="partitioning")
+        prepare_partitions(args, passphrase)
+        args.yes = True
+        args.disk = args.format_root = args.format_esp = args.format_swap = None
+        target = validate(args.root, args.esp)
+        identities = target_identities(*target[2:])
+    root, esp, root_fs, esp_fs = target
+    print("Root: " + root_fs["source"] + " at " + str(root), flush=True)
+    print("ESP:  " + esp_fs["source"] + " at " + str(esp), flush=True)
+    print("Target CPU: " + level + "; input method: " + effective_ime(args) +
+          "; encryption: " + ("LUKS2" + (" + TPM" if args.tpm else "") if args.encrypt else "off"), flush=True)
+    if args.encrypt and not args.private:
+        print("TPM: " + tpm_advice()[2], flush=True)
+    if args.check:
+        return 0
+    if not args.private:
+        if not args.yes and not args.resume and input("Type INSTALL to build into these empty filesystems: ") != "INSTALL":
+            print("Nothing changed.")
+            return 0
+        fwd = installation_argv(args, phase="target", root=root, esp=esp)
+        if not args.resume:
+            INSTALL_STATE.write_text(root / ".locachy-installer/install-id", args.install_id + "\n")
+        active = write_resume_record(args.install_id, root, fwd, args, mounts=identities)
+        use_resume_catalog(active)
+        secrets = [part for option, value in (("--luks-passphrase-file", args.luks_passphrase_file),
+                                              ("--password-file", args.password_file))
+                   if value for part in (option, value)]
+        done = run(["unshare", "--mount", "--propagation", "private", "--pid", "--fork", "--kill-child", "--mount-proc",
+                    "--cgroup", sys.executable, os.path.realpath(__file__)] + fwd + secrets +
+                    ["--install-id", args.install_id, "--resume", "--private", "--yes"], check=False,
+                    pass_fds=(lock_fd,), env=dict(os.environ, LOCACHY_INSTALL_LOCK_FD=str(lock_fd)))
+        if done.returncode < 0:
+            print(f"locachy-install: the installation was stopped by signal {-done.returncode}", file=sys.stderr)
+        if done.returncode:
+            if done.returncode == PROVIDERS_NEEDED:
+                print("Multiple AUR packages can satisfy a dependency; choose which package to use.")
+                print("Record each choice with: locachy-install --set-provider CAPABILITY PACKAGE")
+                print("Continue with: locachy-install --resume", flush=True)
+                return PROVIDERS_NEEDED
+            raw_lines = lsys.read_text_or(Path(root) / UNTRUSTED_KEYS).splitlines()
+            keys = [tuple(parts) for parts in (line.split() for line in raw_lines)
+                    if len(parts) == 2 and re.fullmatch(r"[0-9A-F]{40}|[0-9A-F]{64}", parts[1])]
+            if keys:
+                for name, key in keys:
+                    print(f"Source key to trust: {name} {key}")
+                print("Check each with its upstream project, then trust it (none is trusted by itself):")
+                print(source_helper("locachy_transaction.py").format_trust_command("locachy-install", (k for _, k in keys)))
+            print("Continue with: locachy-install --resume", flush=True)
+            return 1
+        RESUME_RECORD.unlink(missing_ok=True)
+        if active["apps_catalog_path"] is not None:
+            shutil.rmtree(active["apps_catalog_path"], ignore_errors=True)
+        shutil.rmtree(RESUME_APPS, ignore_errors=True)
+    else:
+        install(args, root, esp, root_fs, esp_fs, level, volumes)
+    return 0
 
 
 if __name__ == "__main__":

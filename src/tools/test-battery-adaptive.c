@@ -144,7 +144,7 @@ static void setup_case(const char *sub)
     mkd_abs(p_sys);
     mkd_abs(p_hist);
 
-    adaptive_cleanup();
+    adaptive_reset(ADAPTIVE_RESET | ADAPTIVE_FREE_MODEL);
     active_model_pins = &prod_model_pins;
     bat_predict_override = NULL;
     memset(slots, 0, sizeof slots);
@@ -594,7 +594,7 @@ static void install_fixture_model(struct fixture_model *fm, int hot_bucket)
 static void free_fixture_model(struct fixture_model *fm)
 {
     active_model_pins = &prod_model_pins;
-    adaptive_cleanup();
+    adaptive_reset(ADAPTIVE_RESET | ADAPTIVE_FREE_MODEL);
     free(fm->tfl);
     free(fm->pb);
     memset(fm, 0, sizeof *fm);
@@ -607,7 +607,7 @@ static void write_history_for_pack(const char *pack_id, int ndays, int on_ac_h,
     if (bat_ctrl_init(&tmp, NULL) != 0) abort();
     struct bat_history_snapshot snap;
     memset(&snap, 0, sizeof snap);
-    int64_t today = bat_hist_utc_midnight(now_ts);
+    int64_t today = now_ts - now_ts % BAT_CTRL_DAY_SEC;
     for (int i = 0; i < ndays; i++) {
         snap.days[snap.day_count++] = (struct bat_daily_summary){
             .day_utc_sec = today - (int64_t)(ndays - 1 - i) * BAT_CTRL_DAY_SEC,
@@ -789,6 +789,7 @@ static bool test_model_gate_fixtures(void)
     case_put_bin("hist/model/" BAT_MODEL_PREPROC_NAME, fm.pb, fm.pb_len - 1);
     CHECK(model_gate_check(0) == MODEL_GATE_INVALID);
     CHECK(adaptive_model == NULL && loaded_model_pins == NULL);
+    CHECK(adaptive_ctrl_ready && adaptive_ctrl.history.intervals[HIST_FIELD_ON_AC].active);
     case_put_bin("hist/model/" BAT_MODEL_TFLITE_NAME, fm.tfl, fm.tfl_len);
     case_put_bin("hist/model/" BAT_MODEL_PREPROC_NAME, fm.pb, fm.pb_len);
     CHECK(model_gate_check(0) == MODEL_GATE_READY);
@@ -963,7 +964,7 @@ static void run_real_artifacts_test(void)
         g_fail++;
         return;
     }
-    adaptive_cleanup();
+    adaptive_reset(ADAPTIVE_RESET | ADAPTIVE_FREE_MODEL);
     printf("PASS real ChromiumOS artifacts: SHA-512 gate, TFLite load, and 201-feature inference (state=%s)\n",
            ss.state);
     g_pass++;
@@ -1309,7 +1310,7 @@ static bool test_history_persistence_and_corruption(void)
     CHECK(adaptive_ctrl.history.events[0].duration_sec == 3600);
 
     /* Simulate restart: clear memory, reload from disk. */
-    reset_adaptive_controller(0);
+    adaptive_reset(ADAPTIVE_RESET);
     memset(slots, 0, sizeof slots);
     nslots = 0;
     set_clock(t0 + 3660, 3760.0);
@@ -1319,7 +1320,7 @@ static bool test_history_persistence_and_corruption(void)
     CHECK(adaptive_ctrl.history.events[0].duration_sec == 3600);
 
     /* Corrupt persisted file -> daemon starts cleanly with empty history (no crash). */
-    reset_adaptive_controller(0);
+    adaptive_reset(ADAPTIVE_RESET);
     memset(slots, 0, sizeof slots);
     nslots = 0;
     int64_t bad[5] = { 999, 0, 0, 0, 0 }; /* wrong serialization version */
@@ -1331,7 +1332,7 @@ static bool test_history_persistence_and_corruption(void)
 
     /* Shutdown while holding restores baseline thresholds cleanly. */
     write_history_for_pack("Lenovo_5B10W139_4242", 15, 6, 4, 12, t0 + 4000, 4100.0);
-    reset_adaptive_controller(0);
+    adaptive_reset(ADAPTIVE_RESET);
     case_put_txt("sys/AC/online", "1\n");
     case_put_txt("sys/BAT0/status", "Charging\n");
     set_clock(t0 + 4000, 4100.0);
@@ -1878,7 +1879,7 @@ int main(void)
     run_test("charge_behaviour fail-safe lifecycle (unplug, suspend, shutdown, self-heal, --once) and near-cap polling",
              test_sw_lifecycle_and_polling);
 
-    adaptive_cleanup();
+    adaptive_reset(ADAPTIVE_RESET | ADAPTIVE_FREE_MODEL);
     rm_rf_dir(g_root);
     return g_fail == 0 ? 0 : 1;
 }

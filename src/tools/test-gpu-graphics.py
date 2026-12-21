@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -40,8 +41,9 @@ class GraphicsTest(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(gpu, "Graphics", return_value=self.graphics).start()
         mock.patch.object(gpu, "FIRMWARE_LOCK", self.root / "run/firmware.lock").start()
-        self.jobs = mock.patch.object(gpu, "jobs_helper").start().return_value
-        self.jobs.execution_mode.return_value = "job"
+        self.jobs = types.SimpleNamespace(
+            execution_mode=mock.patch.object(gpu.locachy_jobs, "execution_mode", return_value="job").start(),
+            submit=mock.patch.object(gpu.locachy_jobs, "submit").start())
         # Stub the CLI's privilege check without inventing kernel ownership for lock files.
         self.uid = mock.patch.object(gpu, "os", wraps=gpu.os).start().geteuid
         self.uid.return_value = 0

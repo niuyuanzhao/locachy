@@ -8,7 +8,7 @@ VM apps have no OverlayFS layer and no container package build. `locachy-app bui
 
 ## Configuration keys
 
-All `vm_*` keys come from a closed set (`VM_KEYS` in `link/locachy-app`). Any unknown `vm_*` key is refused at launch, keys that do not apply to the chosen `vm_kind` are refused, and no key passes raw QEMU arguments.
+All `vm_*` keys come from a closed set (`VM_KEYS` in `link/locachy_vm.py`). Any unknown `vm_*` key is refused at launch, keys that do not apply to the chosen `vm_kind` are refused, and no key passes raw QEMU arguments.
 
 | Key | Values | Meaning |
 | --- | --- | --- |

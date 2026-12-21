@@ -209,19 +209,19 @@ static void mc_overlap_test(void)
 {
     struct tab *t = mc_fixture("abcdef\n"); struct doc *d = t->doc;
     t->anchor = 0; t->cursor = 3;
-    mc_add(t, (struct mc_caret){ 5, 2, -1, -1, -1 }, 0);
+    CHECK(mc_append_caret(mc_state(t), (struct mc_caret){ 5, 2, -1, -1, -1 }, 1) != SIZE_MAX);
     keys("Q"); CHECK(text_is(d, "Qf\n") && mc_count(t) == 1 && d->done == 1);
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abcdef\n") && mc_count(t) == 2);
     mc_check_caret(t, 3, 0); mc_check_caret(t, 5, 2);
     t = mc_fixture("abc def\n"); d = t->doc;
     t->cursor = t->anchor = 1;
-    mc_add(t, (struct mc_caret){ 2, 2, -1, -1, -1 }, 0);
+    CHECK(mc_append_caret(mc_state(t), (struct mc_caret){ 2, 2, -1, -1, -1 }, 1) != SIZE_MAX);
     mc_key(K_DEL, KEYS_CTRL); CHECK(text_is(d, "adef\n") && mc_count(t) == 1);
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc def\n") && mc_count(t) == 2);
     mc_check_caret(t, 1, 1); mc_check_caret(t, 2, 2);
     t = mc_fixture("  abc\n  def\n"); d = t->doc;
     t->cursor = t->anchor = 1;
-    mc_add(t, (struct mc_caret){ 2, 2, -1, -1, -1 }, 0);
+    CHECK(mc_append_caret(mc_state(t), (struct mc_caret){ 2, 2, -1, -1, -1 }, 1) != SIZE_MAX);
     mc_key('\t', 0); CHECK(text_is(d, "    abc\n  def\n"));
     mc_key('i', KEYS_CTRL); CHECK(text_is(d, "        abc\n  def\n"));
     mc_key('k', KEYS_CTRL); CHECK(text_is(d, "  def\n"));

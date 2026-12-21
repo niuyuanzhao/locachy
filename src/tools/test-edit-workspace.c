@@ -66,7 +66,7 @@ int main(int argc, char **argv)
     CHECK(sidebar_width == old + 7 && capture == CAP_NONE);
     draw();
     point(SIDE_W - 2, 2, BTN_LEFT, 1, 1);
-    CHECK(!sidebar && !tree_focus);
+    CHECK(!sidebar && editor_focus != FOCUS_TREE);
     reset();
     puts("PASS actual editor menus, horizontal/nested splits, resize/toggle/close, tool-view drag and close");
 }

@@ -40,26 +40,20 @@ void wl_toplevel_drop_output(struct wl_toplevel *first, struct wl_output *o)
     }
 }
 
-struct wl_toplevel *wl_toplevel_next(struct wl_toplevel *t)
-{
-    return t->next;
-}
-
 void wl_toplevel_activate(struct wl_toplevel *t, struct wl_seat *seat)
 {
     if (t->minimized) zwlr_foreign_toplevel_handle_v1_unset_minimized(t->handle);
     zwlr_foreign_toplevel_handle_v1_activate(t->handle, seat);
 }
 
-const char *wl_toplevel_container(const struct wl_toplevel *t, struct wl_toplevel *first, wl_toplevel_next_fn next)
+const char *wl_toplevel_container(const struct wl_toplevel *t, const struct wl_toplevel *first)
 {
     for (int depth = 0; t && depth < 8; depth++) {
         if (t->container[0]) return t->container;
-        const struct wl_toplevel *parent = NULL;
-        for (struct wl_toplevel *o = first; o && t->parent && !parent; o = next(o)) {
-            parent = o->handle == t->parent ? o : NULL;
-        }
-        t = parent;
+        if (!t->parent) break;
+        const struct wl_toplevel *o = first;
+        while (o && o->handle != t->parent) o = o->next;
+        t = o;
     }
     return "";
 }
@@ -170,7 +164,7 @@ static void new_toplevel(void *data, struct zwlr_foreign_toplevel_manager_v1 *m,
     struct wl_toplevel_list *l = data;
     (void)m;
     struct wl_toplevel *t = wl_node_listen(&l->first, l->ops->elem_size, offsetof(struct wl_toplevel, next),
-                                          l->ops->prepend, h, &handle_listener);
+                                          l->ops->prepend, h, &handle_listener, NULL);
     if (!t) {
         zwlr_foreign_toplevel_handle_v1_destroy(h);
         return;

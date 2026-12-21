@@ -59,7 +59,9 @@ class Tpm(unittest.TestCase):
         self.security.LOCK = root / "security.lock"
         self.security.MARKER = root / "security-policy.json"
         self.patch("security_helper", lambda: self.security)
-        self.patch("jobs_helper", lambda: types.SimpleNamespace(execution_mode=lambda: "offline"))
+        mode = mock.patch.object(tpm.locachy_jobs, "execution_mode", return_value="offline")
+        mode.start()
+        self.addCleanup(mode.stop)
         self.failing = set()      # commands (their first two words) that fail
         self.tokens = {}       # dev -> [token]
         self.token_unlocks = set()  # devices whose external TPM token opens now
@@ -194,8 +196,11 @@ class Tpm(unittest.TestCase):
         def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
             accepted.append((kind, list(args), secret, wait, startup_wait))
             return 0
-        helper = types.SimpleNamespace(execution_mode=lambda: "queue", submit=submit)
-        self.patch("jobs_helper", lambda: helper)
+        mode = mock.patch.object(tpm.locachy_jobs, "execution_mode", return_value="queue")
+        queue = mock.patch.object(tpm.locachy_jobs, "submit", side_effect=submit)
+        for seam in (mode, queue):
+            seam.start()
+            self.addCleanup(seam.stop)
         cases = [
             (["enroll", "--passphrase-stdin", "/dev/root"], "tpm-enroll", ["/dev/root"], "pw"),
             (["clear", "/dev/root"], "tpm-clear", ["/dev/root"], None),

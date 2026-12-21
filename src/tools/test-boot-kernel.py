@@ -48,6 +48,7 @@ class BootKernel(unittest.TestCase):
         script = script.replace("lib=/usr/local/lib/locachy", "lib=" + str(self.lib))
         script = script.replace("rc=/etc/locachy/rc.conf", "rc=" + str(self.rc))
         self.script = self.root / "boot"
+        shutil.copyfile(SOURCE / "link/locachy_rc.sh", self.root / "locachy_rc.sh")
         self.script.write_text(script)
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         TEST_CALLS=str(self.calls), TEST_IMAGE=str(self.image), TEST_ROOT=str(self.root))

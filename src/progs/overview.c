@@ -40,6 +40,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
 #include <limits.h>
 #include <linux/input.h>
 #include <math.h>
@@ -210,7 +211,7 @@ static void ensure_layout(struct output *o)
     int n = 0;
     for (struct window *w = (struct window *)windows.first; w && n < MAX_SHOWN; w = (struct window *)w->ow.tl.next) {
         if (!window_on(w, o)) continue;
-        const char *cont = wl_toplevel_container(&w->ow.tl, windows.first, wl_toplevel_next);
+        const char *cont = wl_toplevel_container(&w->ow.tl, windows.first);
         if (!search[0] || strcasestr(w->ow.tl.title, search) ||
             strcasestr(w->ow.tl.app_id, search) || strcasestr(cont, search))
             o->shown[n++] = w;
@@ -342,8 +343,14 @@ static void draw(struct wl_layer_output *lo, void *arg)
     (void)arg;
     uint32_t s120 = wl_layer_scale(&o->lo);
     int W = wl_scale_pixels((int)o->lo.w, s120), H = wl_scale_pixels((int)o->lo.h, s120);
-    struct wl_layer_frame frame;
-    if (wl_layer_frame_begin(&o->lo, &frame, g.shm, o->bufs, W, H, "locachy-overview") < 0) return;
+    struct wl_shm_frame frame;
+    const struct wl_shm_frame_spec spec = { .shm = g.shm, .surface = lo->surf, .viewport = lo->viewport,
+        .pool = o->bufs, .pool_count = 2, .flags = WL_SHM_FRAME_THROTTLE,
+        .logical_w = (int)lo->w, .logical_h = (int)lo->h, .w = W, .h = H,
+        .format = WL_SHM_FORMAT_XRGB8888, .label = "locachy-overview" };
+    int acquired = wl_shm_frame_begin(&frame, &spec, &lo->pace);
+    if (acquired < 0) say("%s: no %dx%d overlay buffer: %s", spec.label, W, H, strerror(errno));
+    if (acquired) return;
     int row = text_px(s120 / 120.0), cw, ch;
     const struct panel_font *font = panel_font(row, 0), *bold = panel_font(row, 1);
     panel_font_size(font, &cw, &ch);
@@ -392,7 +399,7 @@ static void draw(struct wl_layer_output *lo, void *arg)
                 wl_draw_round_rect(px, W, H, w->x - 2 * line, w->y - 2 * line, w->w + 4 * line, w->h + 4 * line, row / 3,
                            line, HIGHLIGHT);
             }
-            const char *cont = wl_toplevel_container(&w->ow.tl, windows.first, wl_toplevel_next);
+            const char *cont = wl_toplevel_container(&w->ow.tl, windows.first);
             const char *name = cont[0] ? cont : w->ow.tl.app_id[0] ? w->ow.tl.app_id : "?";
             int ly = w->y + w->h - ch / 2;
             int center = w->x + w->w / 2, lw = w->w + row;
@@ -422,7 +429,8 @@ static void draw(struct wl_layer_output *lo, void *arg)
             wl_draw_text_over(px, W, H, (W - panel_text_width(none, font)) / 2, y, none, DIM_TEXT, font, ch, INT_MAX);
         }
     }
-    wl_layer_frame_end(&o->lo, &frame);
+    wl_shm_frame_end(&frame, NULL);
+    lo->dirty = 0;
 }
 
 /* Input */
@@ -578,7 +586,7 @@ static void touch_cancel(void *data, struct wl_touch *t)
 }
 
 static const struct wl_touch_listener touch_listener = {
-    .down = touch_down, .up = touch_up, .motion = touch_motion, .frame = wl_noop_touch_frame, .cancel = touch_cancel,
+    .down = touch_down, .up = touch_up, .motion = touch_motion, .cancel = touch_cancel,
 };
 
 /* A key on the keyboard (wl-client.c's listener keeps xkb's keymap and modifiers). */
@@ -774,7 +782,7 @@ static void overview_cleanup(struct wl_overlay_globals *globals, void *arg)
 {
     (void)arg;
     for (struct output *o = (struct output *)globals->outputs; o; o = (struct output *)o->lo.next) {
-        wl_layer_frame_cancel(&o->lo, o->bufs);
+        wl_shm_buf_free_pair(o->bufs);
         wl_image_free(&o->veiled);
     }
     for (struct window *w = (struct window *)windows.first; w; w = (struct window *)w->ow.tl.next) wl_image_free(&w->scaled);
@@ -801,7 +809,7 @@ int main(int argc, char **argv)
     g = (struct wl_overlay_globals){ .seat_devices = &seat_dev, .windows = &windows, .finished = &finished };
     windows.ops = &win_ops;
     seat_dev = (struct wl_seat_devices){ .pointer_listener = &wl_layer_pointer_listener, .on_pointer_lost = ptr.reset,
-        .keyboard_listener = &wl_xkb_keyboard_listener, .keyboard_data = &kbd, .touch_listener = &touch_listener };
+        .keyboard_event = wl_xkb_keyboard_event, .keyboard_data = &kbd, .touch_listener = &touch_listener };
     xkb.ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     const struct wl_overlay_spec spec = {
         .name = "locachy-overview", .required = WL_OVERLAY_SHM | WL_OVERLAY_WINDOWS,

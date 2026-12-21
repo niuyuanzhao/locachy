@@ -50,8 +50,8 @@ struct periph_hid_dev {
     unsigned nparts;
 };
 
-struct periph_hid_export;
-struct periph_hid_import;
+struct hid_session;
+enum periph_hid_direction { PERIPH_HID_EXPORT, PERIPH_HID_IMPORT };
 
 /* 1 if every part holds only allowed codes, the first is a pad and the
  * others motion sensors without buttons or rumble. */
@@ -64,25 +64,13 @@ int periph_hid_dev_valid(const struct periph_hid_dev *dev);
 int periph_hid_scan(const char *sysfs_input, const char *dev_root,
                     struct periph_hid_dev *out, int max);
 
-/* Export side: grabs the nodes while lent, sends their allowed events and
- * plays the rumble the other computer asks for. */
-struct periph_hid_export *periph_hid_export_open(const struct periph_hid_dev *dev,
-                                                 uint16_t slot,
-                                                 int *poll_fd, periph_send_fn send_cb, void *send_ctx);
-int periph_hid_export_poll(struct periph_hid_export *e);
-int periph_hid_export_on_msg(struct periph_hid_export *e, uint8_t type,
-                             const uint8_t *payload, uint32_t len);
-void periph_hid_export_close(struct periph_hid_export *e);
-
-/* Import side: one uinput device per part, accepting only the events each
- * part declared, and sending rumble requests back. */
-struct periph_hid_import *periph_hid_import_open(const struct periph_hid_dev *meta,
-                                                 uint16_t slot,
-                                                 int *poll_fd, periph_send_fn send_cb, void *send_ctx);
-int periph_hid_import_poll(struct periph_hid_import *im);
-int periph_hid_import_on_msg(struct periph_hid_import *im, uint8_t type,
-                             const uint8_t *payload, uint32_t len);
-void periph_hid_import_close(struct periph_hid_import *im);
+/* Export grabs physical nodes and sends their events; import creates uinput
+ * devices for the declared parts and sends their rumble requests back. */
+struct hid_session *periph_hid_open(const struct periph_hid_dev *dev, enum periph_hid_direction direction,
+                                    uint16_t slot, int *poll_fd, periph_send_fn send, void *ctx);
+int periph_hid_poll(struct hid_session *hid);
+int periph_hid_on_msg(struct hid_session *hid, uint8_t type, const uint8_t *payload, uint32_t len);
+void periph_hid_close(struct hid_session *hid);
 
 /* -------- Camera adapter (periph-cam.c) -------- */
 
@@ -102,9 +90,9 @@ struct periph_cam_dev {
 struct periph_cam_export;
 struct periph_cam_import;
 
-/* Scan local ordinary V4L2 capture cameras, strictly excluding IR / face-unlock
- * cameras and loopback devices. dev_root NULL -> "/dev". */
-int periph_cam_scan(const char *dev_root, struct periph_cam_dev *out, int max);
+/* Scan ordinary V4L2 capture cameras, excluding IR / face-unlock and loopback.
+ * dev_root NULL -> "/dev". A non-NULL loopback-test fixture replaces the scan. */
+int periph_cam_scan(const char *dev_root, const struct periph_cam_dev *fixture, struct periph_cam_dev *out, int max);
 
 /* Export side (V4L2 mmap capture -> PERIPH_MSG_CAM_FRAME with real UTC PTS). */
 struct periph_cam_export *periph_cam_export_open(const struct periph_cam_dev *dev,

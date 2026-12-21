@@ -315,10 +315,5 @@ int view_send(int sock, struct view_request *r);
 /* Receive one reply, *fd its memfd or -1 (the caller closes it): 0, or -1
  * (view-render has gone: start it again). */
 int view_recv(int sock, struct view_reply *r, int *fd);
-/* Both, waiting for this request's reply (others are dropped). */
-int view_call(int sock, struct view_request *r, struct view_reply *rep, int *fd);
-/* A memfd's bytes mapped read-only (NULL if size is 0 or it fails); unmap
- * with munmap(p, size). */
-void *view_map(int fd, uint64_t size);
 
 #endif

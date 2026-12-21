@@ -193,19 +193,27 @@ def tree_digest(path, *, format="recipe", names=None, error=UpstreamError):
                            for names_in_dir, directory in ((dirs, True), (sorted(files), False))
                            for name in names_in_dir if directory or name != ".DS_Store")
     elif format == "installer":
-        entries = ((p.relative_to(root).as_posix(), p, None) for source in (root / name for name in sorted(set(names)))
+        entries = ((rel.as_posix(), p, None) for source in (root / name for name in sorted(set(names)))
                    for p in (sorted(source.rglob("*")) if source.is_dir() else [source])
-                   if "__pycache__" not in p.relative_to(root).parts and p.suffix != ".pyc")
+                   if "__pycache__" not in (rel := p.relative_to(root)).parts and p.suffix != ".pyc" and not p.name.startswith("._"))
     else:
         raise ValueError(f"unknown tree digest format: {format}")
     for name, data, directory in entries:
-        linked = format in ("source", "installer") and data.is_symlink()
+        linked = missing = False
         if format == "source":
+            linked = data.is_symlink()
             if not linked and (directory or not data.is_file()):
                 continue
             h.update(b"L\0" if linked else b"X\0" if data.stat().st_mode & 0o111 else b"F\0")
-        elif format == "installer" and not linked and data.exists() and not data.is_file():
-            continue
+        elif format == "installer":
+            try:
+                mode = data.lstat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                missing = True
+            else:
+                linked = stat.S_ISLNK(mode)
+                if not linked and not stat.S_ISREG(mode):
+                    continue
         h.update(name.encode() + b"\0")
         if linked:
             target = os.readlink(data)
@@ -214,7 +222,7 @@ def tree_digest(path, *, format="recipe", names=None, error=UpstreamError):
                     raise ValueError(f"installation input symlink leaves source: {data}")
                 h.update(b"symlink\0")
             h.update(target.encode())
-        elif format == "installer" and not data.exists():
+        elif missing:
             h.update(b"missing\0")
             continue
         elif isinstance(data, bytes):
@@ -489,6 +497,23 @@ def activate_git_candidate(lock_path, name, baseline_dir, state_dir):
         "schema": SCHEMA, "provider": "git", "candidate_id": lock["candidate_id"],
         "packaging_commit": lock["packaging_commit"]}, locked=False, indent=None, compact=True)
     return Path(lock_path).parent / "recipe"
+
+
+def sync_git_candidate(name, baseline_dir, state_dir, *, net=None, activate=False):
+    """Resolve an active git recipe or pin a fresh candidate; builds may activate it."""
+    if not activate:
+        try:
+            recipe = Path(effective_recipe(name, baseline_dir, state_dir))
+            lock_path = recipe.parent / "lock.json"
+            if recipe.resolve() == Path(baseline_dir).resolve() or not lock_path.is_file():
+                raise UpstreamError("no active git candidate")
+            return recipe, lock_path, validate_git_candidate(lock_path, name, baseline_dir, state_dir)
+        except UpstreamError:
+            pass
+    lock_path = prepare_git_candidate(name, baseline_dir, state_dir, net=net)
+    if activate:
+        activate_git_candidate(lock_path, name, baseline_dir, state_dir)
+    return lock_path.parent / "recipe", lock_path, validate_git_candidate(lock_path, name, baseline_dir, state_dir)
 
 
 def stable_source_version(version):

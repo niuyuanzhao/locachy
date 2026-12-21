@@ -1,5 +1,5 @@
 /* Per-view folding, included after struct tab (which owns `folding`).
- * Geometry stays in edit.c: move_rows/draw_text consume fold_next/prev,
+ * Geometry stays in edit.c: move_rows/draw_text consume fold_step,
  * jumps call fold_reveal, and a gutter click calls fold_action. This is
  * deliberately not document-global: split views can fold independently.
  * No backend node pointer survives a syntax edit; snapshots own their data. */
@@ -16,6 +16,7 @@ struct edit_folding {
     size_t count;
     struct fold_hidden *hidden;
     size_t nhidden;
+    uint64_t hidden_key;
 };
 
 static inline void fold_release(struct tab *t)
@@ -59,6 +60,7 @@ static inline void fold_hidden_rebuild(struct edit_folding *f, struct tab *t)
             f->hidden[f->nhidden++] = (struct fold_hidden){ first, r->end_line, r->start_line };
         }
     }
+    f->hidden_key = f->nhidden ? base_fnv1a(0, f->hidden, f->nhidden * sizeof *f->hidden) : 0;
     if (!t) return;
     size_t *fields[] = { &t->cursor, &t->anchor, &t->top };
     for (size_t k = 0; k < 3; k++) {
@@ -124,53 +126,42 @@ static inline struct edit_folding *fold_sync(const struct tab *t)
     return f;
 }
 
-/* A hidden input maps to its VISIBLE containing header, not its child.
- * fold_next returns buf.lines at EOF; fold_prev stays at line zero. */
-static inline size_t fold_line(const struct tab *t, size_t line)
+enum fold_mapping { FOLD_TO_HEADER, FOLD_TO_INDEX, FOLD_TO_DOCUMENT };
+
+/* A hidden line shares its containing header's visible index. The inverse
+ * maps back to the document line; wrapping is handled separately. */
+static inline size_t fold_map_line(const struct tab *t, size_t line, enum fold_mapping map)
 {
-    struct edit_folding *f = fold_sync(t);
-    size_t i = fold_find(f, line, 0);
-    return i != SIZE_MAX ? f->hidden[i].header : line;
+    const struct edit_folding *f = fold_sync(t);
+    size_t out = line, n = f && f->live ? f->nhidden : 0;
+    if (map != FOLD_TO_DOCUMENT) {
+        size_t hidden = fold_find(f, line, 0);
+        if (hidden != SIZE_MAX) out = f->hidden[hidden].header;
+        if (map == FOLD_TO_HEADER) return out;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const struct fold_hidden *h = &f->hidden[i];
+        size_t span = h->last - h->first + 1;
+        if (map == FOLD_TO_INDEX) {
+            if (h->last >= line) break;
+            out -= span;
+        } else {
+            if (h->first > out) break;
+            out += span;
+        }
+    }
+    return map == FOLD_TO_DOCUMENT ? MIN(out, t->doc->buf.lines - 1) : out;
 }
 
-static inline size_t fold_next(const struct tab *t, size_t line)
+/* Forward returns buf.lines at EOF; backward stays at line zero. */
+static inline size_t fold_step(const struct tab *t, size_t line, int dir)
 {
+    if (dir < 0) return line ? fold_map_line(t, line - 1, FOLD_TO_HEADER) : 0;
     size_t total = t->doc->buf.lines;
     if (line >= total) return total;
-    struct edit_folding *f = fold_sync(t);
-    size_t i = fold_find(f, line + 1, 0);
-    return i != SIZE_MAX ? (f->hidden[i].last + 1 < total ? f->hidden[i].last + 1 : total) : line + 1;
-}
-
-static inline size_t fold_prev(const struct tab *t, size_t line)
-{
-    return line ? fold_line(t, line - 1) : 0;
-}
-
-/* Bidirectional DOCUMENT line <-> visible logical-line index, used by
- * scrollbar/overview consumers; wrapping remains move_rows' responsibility.
- * A hidden document line shares the visible index of its fold header. */
-static inline size_t fold_visible_index(const struct tab *t, size_t line)
-{
-    struct edit_folding *f = fold_sync(t);
-    size_t hidden = fold_find(f, line, 0);
-    size_t index = hidden == SIZE_MAX ? line : f->hidden[hidden].header;
-    if (f && f->live) {
-        for (size_t i = 0; i < f->nhidden && f->hidden[i].last < line; i++)
-            index -= f->hidden[i].last - f->hidden[i].first + 1;
-    }
-    return index;
-}
-
-static inline size_t fold_document_line(const struct tab *t, size_t index)
-{
-    struct edit_folding *f = fold_sync(t);
-    size_t line = index;
-    if (f && f->live) {
-        for (size_t i = 0; i < f->nhidden && line >= f->hidden[i].first; i++)
-            line += f->hidden[i].last - f->hidden[i].first + 1;
-    }
-    return line < t->doc->buf.lines ? line : t->doc->buf.lines - 1;
+    const struct edit_folding *f = fold_sync(t);
+    size_t hidden = fold_find(f, line + 1, 0);
+    return hidden == SIZE_MAX ? line + 1 : MIN(f->hidden[hidden].last + 1, total);
 }
 
 /* '+' collapsed, '-' expanded, 0 no region. Wrapped continuation rows must

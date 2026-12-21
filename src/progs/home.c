@@ -6,7 +6,6 @@
  * header line names its pending step and what it waits for (update-state.h).
  */
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
@@ -93,14 +92,14 @@ struct entry {
 struct app {
     char *name, *state, *error;
     unsigned long long ram, swap;
-    int marked, has_error;
+    int marked, has_error, may_need_own_tor;
 };
 
 static struct entry entries[MAX_ENTRIES];
 static int nentries, selected, scroll, sticky_col, sticky_cols, sticky_pos = -1;
 static struct app *apps;
 static char *app_data;
-static int napps, first_failure = -1;
+static int napps, nmarked, first_failure = -1;
 static char tasks[2048];
 static char last[512];
 static char opening[64], action_error[512], list_error[160], notice_buf[1536];
@@ -222,9 +221,8 @@ static void refresh_log(void)
         }
     } else {
         if (log_cached_system != log_system || strcmp(log_cached_name, log_name)) ui_log_reset(&app_log);
-        int fd = base_valid_app_name(log_name, 1) ? open(log_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
-        if (fd < 0 || (ui_log_tail_fd(&app_log, fd) < 0 && errno != EAGAIN)) ui_log_reset(&app_log);
-        if (fd >= 0) close(fd);
+        const char *path = base_valid_app_name(log_name, 1) ? log_path : NULL;
+        if (ui_log_tail_path(&app_log, path) < 0 && errno != EAGAIN) ui_log_reset(&app_log);
     }
     log_cached_system = log_system;
     base_copy_z(log_cached_name, sizeof log_cached_name, log_name);
@@ -255,7 +253,7 @@ static int refresh(void)
     struct app *next = calloc(capacity, sizeof *next);
     if (!next) goto apps_failed;
 
-    int count = 0, invalid = 0, focus = -1, failed = -1, host = selected - napps;
+    int count = 0, marked = 0, invalid = 0, focus = -1, failed = -1, host = selected - napps;
     const char *focus_name = selected >= 0 && host < 0 ? apps[selected].name : NULL;
     char *cursor = data, *f[5];
     for (int fields; (fields = base_tsv_next(&cursor, f, 5)) > 0;) {
@@ -274,15 +272,18 @@ static int refresh(void)
             a.name = f[0]; a.state = f[1]; a.error = f[4];
             for (char *p = a.error; *p; p++) if ((unsigned char)*p < 32 || (unsigned char)*p == 127) *p = ' ';
             a.has_error = a.error[0] || !strcmp(a.state, "failed");
+            a.may_need_own_tor = (!strcmp(a.state, "closed") || !strcmp(a.state, "failed")) &&
+                                 base_valid_app_name(a.name, 0);
             if (a.has_error && failed < 0) failed = count;
             for (int i = 0; i < napps; i++) if (!strcmp(apps[i].name, a.name)) { a.marked = apps[i].marked; break; }
+            marked += a.marked;
             if (focus_name && !strcmp(focus_name, a.name)) focus = count;
             next[count++] = a;
         } else invalid++;
     }
     selected = host >= 0 ? count + host : focus >= 0 ? focus : count;
     free(apps); free(app_data);
-    apps = next; app_data = data; napps = count; first_failure = failed;
+    apps = next; app_data = data; napps = count; nmarked = marked; first_failure = failed;
     for (int i = 0; opening[0] && i < napps; i++) {
         if (strcmp(apps[i].name, opening) != 0) continue;
         if (strcmp(apps[i].state, "failed") == 0) snprintf(last, sizeof last, _("open %s: error"), opening);
@@ -341,37 +342,18 @@ after_apps:
     return changed;
 }
 
-static int marked_count(void)
-{
-    int n = 0;
-    for (int i = 0; i < napps; i++) n += apps[i].marked != 0;
-    return n;
-}
-
 static struct ui_kv_row home_pane_line(int index, char *buf, size_t size, void *arg)
 {
     (void)buf; (void)size;
     return (struct ui_kv_row){ .value = ui_log_line(arg, (size_t)index, NULL), .indent = 1, .right_pad = 1 };
 }
 
-/* App logs remember the distance from the bottom; job output follows it. */
-static int home_log_tail(const struct ui_log *log, struct ui_pane *pane)
-{
-    pane->nlines = log->count + !!log->used;
-    int tail = base_clamp(pane->nlines - pane->area.rows, 0, pane->nlines);
-    if (pane->hit == HIT_LOG) log_from = base_clamp(log_from, 0, tail);
-    pane->top = tail - (pane->hit == HIT_LOG ? log_from : 0);
-    return tail;
-}
-
 /* Grid geometry across three titled sections. */
-static int grid_columns(void) { return base_clamp((screen_cols() - 2) / 26, 1, 5); }
-
 struct grid { int columns, start[SECTIONS], count[SECTIONS], title[SECTIONS], first_row[SECTIONS], rows, lines; };
 
 static struct grid grid_layout(void)
 {
-    struct grid g = { .columns = grid_columns() };
+    struct grid g = { .columns = base_clamp((screen_cols() - 2) / 26, 1, 5) };
     int progs = 0;
     while (progs < nentries && entries[progs].section == SECTION_PROGRAMS) progs++;
     g.count[SECTION_CONTAINERS] = napps;
@@ -406,8 +388,10 @@ static void move_selection(int key)
 {
     if (page == HOME_LOGS) {
         int rows = screen_rows() - FOOTER_ROWS - 2 - home_app.header_rows;
-        struct ui_pane pane = { .area.rows = rows > 1 ? rows : 1, .hit = HIT_LOG, .flags = UI_PANE_WHEEL_OUTSIDE };
-        int tail = home_log_tail(&app_log, &pane);
+        struct ui_pane pane = { .area.rows = rows > 1 ? rows : 1, .hit = HIT_LOG, .flags = UI_PANE_WHEEL_OUTSIDE,
+                                .nlines = app_log.count + !!app_log.used };
+        int tail = base_clamp(pane.nlines - pane.area.rows, 0, pane.nlines);
+        pane.top = tail - base_clamp(log_from, 0, tail);
         ui_pane_key(&pane, key, key == K_POINTER ? 0 : keys_modifiers());
         log_from = tail - pane.top;
         return;
@@ -490,7 +474,7 @@ static void draw_header_cb(struct ui_rect area, void *arg)
     }
     char summary[160] = "", line[512];
     if (running || waiting) snprintf(summary, sizeof summary, _("   system jobs: %d running, %d waiting (J)"), running, waiting);
-    snprintf(line, sizeof line, _("%d containers   %d marked (operation targets only)%s"), napps, marked_count(), summary);
+    snprintf(line, sizeof line, _("%d containers   %d marked (operation targets only)%s"), napps, nmarked, summary);
     ui_put_fit(1, area.row, line, area.cols > 2 ? area.cols - 2 : 1, 0, ACCENT_TEXT, BG);
     if (update_line[0] && area.rows > 1)
         ui_put_fit(1, area.row + 1, update_line, area.cols > 2 ? area.cols - 2 : 1, 0, update_failed ? ERROR : WARN, BG);
@@ -577,7 +561,7 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
         int other_scroll = screen_is_extended() && output != home_output;
         int top = other_scroll && have_scroll ? output_scroll[output] : scroll;
         if (top > top_want) top = top_want;
-        ui_scroll_to_entry(at + 1, g.lines, height, &top, NULL);
+        ui_scroll_to_entry(at + 1, g.lines, height, &top, NULL, NULL);
         if (have_scroll) output_scroll[output] = top;
         if (!other_scroll) scroll = top;
         for (int sec = 0; sec < SECTIONS; sec++) {
@@ -629,14 +613,16 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
         }
     }
     if (log) {
-        int is_app = page == HOME_LOGS;
+        int is_app = page == HOME_LOGS, n = log->count + !!log->used;
         struct ui_pane pane = {
             .area = { 1, log_row, cols > 2 ? cols - 2 : 0, log_rows }, .hit = is_app ? HIT_LOG : -1,
+            .nlines = n, .top = n, /* Job output follows the bottom. */
             .fg = FG, .bg = BG, .line = home_pane_line, .arg = log, .put = is_app ? textsel_put : NULL,
         };
-        home_log_tail(log, &pane);
-        int n = pane.nlines;
         if (is_app) {
+            int tail = base_clamp(n - log_rows, 0, n);
+            log_from = base_clamp(log_from, 0, tail);
+            pane.top = tail - log_from; /* App logs remember distance from the bottom. */
             int last_ln = pane.top + log_rows < n ? pane.top + log_rows : n;
             char where[96] = "";
             if (last_ln > pane.top) snprintf(where, sizeof where, _("lines %d-%d of %d"), pane.top + 1, last_ln, n);
@@ -715,36 +701,37 @@ static void draw(int ready)
 static void open_entry(int host);
 static void confirm_key(int key);
 
-static int run_requested(void)
+static int run_requested(int with_folder)
 {
-    char name[OPEN_NAME];
-    if (!files_program_request(name, sizeof name, 1)) return 0;
-    load();
-    if (!strcmp(name, HOME_REQUEST_REBOOT) || !strcmp(name, HOME_REQUEST_POWEROFF)) {
-        int reboot = !strcmp(name, HOME_REQUEST_REBOOT);
-        confirm_key(RESET_CONFIRMATION);
-        page = HOME_GRID;
-        selected = napps + nentries + (reboot ? 0 : 1);
-        confirming = reboot ? CONF_REBOOT : CONF_POWEROFF;
-        return 1;
-    }
-    for (int i = 0; i < nentries; i++) {
-        if (!entries[i].builtin && !strcmp(entries[i].name, name)) {
-            say("home: run %s, as asked", entries[i].name);
-            open_entry(i);
-            return 1;
+    int took = 0;
+    for (;;) {
+        char name[OPEN_NAME];
+        if (files_program_request(name, sizeof name, 1)) {
+            took = 1;
+            load();
+            if (!strcmp(name, HOME_REQUEST_REBOOT) || !strcmp(name, HOME_REQUEST_POWEROFF)) {
+                int reboot = !strcmp(name, HOME_REQUEST_REBOOT);
+                confirm_key(RESET_CONFIRMATION);
+                page = HOME_GRID;
+                selected = napps + nentries + (reboot ? 0 : 1);
+                confirming = reboot ? CONF_REBOOT : CONF_POWEROFF;
+            } else {
+                int i = 0;
+                while (i < nentries && (entries[i].builtin || strcmp(entries[i].name, name))) i++;
+                if (i < nentries) {
+                    say("home: run %s, as asked", entries[i].name);
+                    open_entry(i);
+                } else {
+                    const char *label = base_valid_app_name(name, 1) ? name : "?";
+                    say("home: a request to run %s refused: not one of home's programs", label);
+                    snprintf(last, sizeof last, _("There is no program %s."), label);
+                }
+            }
         }
+        if (!with_folder || !files_request()) return took;
+        files_view();
+        with_folder = 0; took = 1;
     }
-    say("home: a request to run %s refused: not one of home's programs", base_valid_app_name(name, 1) ? name : "?");
-    snprintf(last, sizeof last, _("There is no program %s."), base_valid_app_name(name, 1) ? name : "?");
-    return 1;
-}
-
-static int take_requests(void)
-{
-    int took = run_requested();
-    if (files_request()) { files_view(); run_requested(); took = 1; }
-    return took;
 }
 
 static int request(const char *action, const char *name)
@@ -768,12 +755,6 @@ static int request(const char *action, const char *name)
     return rc == 0;
 }
 
-static int app_needs_tor(const struct app *a)
-{
-    return (!strcmp(a->state, "closed") || !strcmp(a->state, "failed")) &&
-           base_valid_app_name(a->name, 0) && own_tor_needed(HOME_CONT_CONF, NULL, a->name);
-}
-
 /* Use live selection before asking, fixed names (but current states) after Yes.
  * Return true only for a successful open, which needs no immediate redraw. */
 static int act(enum app_operation op, int confirmed)
@@ -787,7 +768,7 @@ static int act(enum app_operation op, int confirmed)
     int marked = 0;
     if (!confirmed) {
         refresh();
-        marked = op == APP_OPEN ? 0 : marked_count();
+        marked = op == APP_OPEN ? 0 : nmarked;
         if (!marked && selected >= napps) {
             int host = selected - napps;
             if (op == APP_STOP) {
@@ -802,7 +783,8 @@ static int act(enum app_operation op, int confirmed)
         int tor_count = 0, stopping = op == APP_STOP, ask = stopping;
         if (!stopping && op != APP_FREEZE && !own_tor_service_on()) {
             for (int i = 0; i < napps; i++)
-                if ((marked ? apps[i].marked : i == selected) && app_needs_tor(&apps[i])) tor_count++;
+                if ((marked ? apps[i].marked : i == selected) && apps[i].may_need_own_tor &&
+                    own_tor_needed(HOME_CONT_CONF, NULL, apps[i].name)) tor_count++;
             ask = tor_count > 0;
         }
         if (ask) {
@@ -831,7 +813,8 @@ static int act(enum app_operation op, int confirmed)
             int k = i;
             if (confirmed) for (k = 0; k < napps && strcmp(apps[k].name, name); k++) {}
             if (k < napps && !strcmp(apps[k].state, "frozen")) verb = "resume";
-            else if (confirmed && k < napps && app_needs_tor(&apps[k])) verb = "start-own-tor";
+            else if (confirmed && k < napps && apps[k].may_need_own_tor &&
+                     own_tor_needed(HOME_CONT_CONF, NULL, name)) verb = "start-own-tor";
         } else if (op == APP_OPEN && confirmed) verb = "open-own-tor";
         accepted += request(verb, name);
         count++;
@@ -910,10 +893,31 @@ done:
 
 static int menu_key(int id, void *arg) { (void)arg; return id; }
 
+enum { EXIT_DETAIL_SIZE = 256, EXIT_LOG_BYTES = 4095 };
+
+/* The generic sanitizer drops ESC, not the rest of a CSI sequence. Work
+ * from raw records here so color-only or blank lines cannot hide the error. */
+static void exit_detail_record(const char *line, void *arg)
+{
+    char detail[EXIT_DETAIL_SIZE];
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)line; *p && n + 1 < sizeof detail;) {
+        unsigned char c = *p++;
+        if (c == 0x1b && *p == '[') {
+            do p++; while (*p && (*p < 0x40 || *p > 0x7e));
+            if (*p) p++;
+        } else if (c == '\t' || (c >= ' ' && c != 0x7f)) detail[n++] = c == '\t' ? ' ' : c;
+    }
+    while (n > 0 && detail[n - 1] == ' ') n--;
+    detail[n] = '\0';
+    const char *text = detail + strspn(detail, " ");
+    if (*text) base_copy_z(arg, sizeof detail, text);
+}
+
 static void open_entry(int host)
 {
     const struct entry *e = &entries[host];
-    if (e->builtin == BUILTIN_FILES) { files_view(); run_requested(); refresh(); return; }
+    if (e->builtin == BUILTIN_FILES) { files_view(); run_requested(0); refresh(); return; }
     action_error[0] = '\0';
     snprintf(last, sizeof last, _("opening %s..."), e->builtin == BUILTIN_DESKTOP ? _(desktop_label) : e->name);
     draw(0);
@@ -921,8 +925,7 @@ static void open_entry(int host)
     struct screen_output on;
     int several = !desktop && screen_is_extended() && screen_output_count() > 1 &&
                   screen_output_get(home_output, &on) == 0;
-    if (desktop) base_desktop_open(last, sizeof last);
-    else base_open_on(several ? on.name : NULL, e->argv, last, sizeof last);
+    base_open_on(several ? on.name : NULL, desktop ? NULL : e->argv, last, sizeof last);
     say("home: %s", last);
     if (several && !strncmp(last, "shown ", 6)) snprintf(last, sizeof last, _("%s is open on %s."), e->name, on.name);
     if (!desktop && strncmp(last, "ended ", 6) == 0 && strcmp(e->name, "gaming") == 0) {
@@ -930,43 +933,15 @@ static void open_entry(int host)
         char *ep = NULL;
         long st = sp ? strtol(sp + 1, &ep, 10) : 0;
         if (sp && ep && *ep == '\0' && st != 0) {
-            char detail[256] = "", raw[4096];
-            int fd = open(HOME_GAMING_LOG, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-            if (fd >= 0) {
-                off_t end = lseek(fd, 0, SEEK_END);
-                lseek(fd, end > (off_t)(sizeof raw - 1) ? end - (off_t)(sizeof raw - 1) : 0, SEEK_SET);
-                ssize_t got = read(fd, raw, sizeof raw - 1);
-                close(fd);
-                if (got > 0) {
-                    raw[got] = '\0';
-                    char *p = raw + got;
-                    while (p > raw) {
-                        while (p > raw && (p[-1] == '\n' || p[-1] == '\r')) p--;
-                        char *line = p;
-                        while (line > raw && line[-1] != '\n' && line[-1] != '\r') line--;
-                        size_t w = 0;
-                        for (const unsigned char *s = (const unsigned char *)line; s < (const unsigned char *)p && w + 1 < sizeof detail;) {
-                            if (*s == 0x1b) {
-                                s++;
-                                if (s < (const unsigned char *)p && *s == '[') {
-                                    s++;
-                                    while (s < (const unsigned char *)p && !(*s >= 0x40 && *s <= 0x7e)) s++;
-                                    if (s < (const unsigned char *)p) s++;
-                                }
-                                continue;
-                            }
-                            if (*s >= 0x20 && *s != 0x7f) detail[w++] = (char)*s;
-                            else if (*s == '\t') detail[w++] = ' ';
-                            s++;
-                        }
-                        while (w > 0 && detail[w - 1] == ' ') w--;
-                        detail[w] = '\0';
-                        size_t lead = strspn(detail, " ");
-                        if (lead) memmove(detail, detail + lead, w - lead + 1);
-                        if (detail[0]) break;
-                        p = line;
-                    }
-                }
+            char detail[EXIT_DETAIL_SIZE] = "";
+            struct ui_log tmp;
+            if (ui_log_init(&tmp, &(struct ui_log_spec){
+                    .tail_bytes = EXIT_LOG_BYTES, .max_lines = 1, .max_line = EXIT_LOG_BYTES,
+                    .flags = UI_LOG_CR_RECORD | UI_LOG_SANITIZE, .on_record = exit_detail_record,
+                }, detail) == 0) {
+                if (ui_log_tail_path(&tmp, HOME_GAMING_LOG) >= 0 && tmp.used)
+                    exit_detail_record(tmp.pending, detail);
+                ui_log_dispose(&tmp);
             }
             if (detail[0]) snprintf(action_error, sizeof action_error, _("%s exited (%ld): %s (press L for logs)"), e->name, st, detail);
             else snprintf(action_error, sizeof action_error, _("%s exited (%ld); press L for logs."), e->name, st);
@@ -1037,7 +1012,7 @@ static int home_on_tick(struct ui_app *app, void *arg)
     int redraw = 0;
     if (base_monotonic_ms() >= refresh_at) {
         redraw = refresh();
-        if (confirming == CONF_NONE && take_requests()) { refresh_at = 0; redraw = refresh(); }
+        if (confirming == CONF_NONE && run_requested(1)) { refresh_at = 0; redraw = refresh(); }
     }
     int64_t rem = refresh_at - base_monotonic_ms();
     app->timeout_ms = rem <= 0 ? 0 : rem < REFRESH_IDLE_MS ? (int)rem : REFRESH_IDLE_MS;
@@ -1054,7 +1029,7 @@ static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, in
     switch (ev) {
     case UI_APP_EV_SHOWN:
         confirm_key(0);
-        take_requests(); load(); refresh_at = 0; refresh();
+        run_requested(1); load(); refresh_at = 0; refresh();
         draw(1);
         return UI_APP_CONT;
     case UI_APP_EV_POINTER:
@@ -1098,10 +1073,12 @@ static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, in
             job_selected = base_clamp(job_selected + (key == K_UP ? -1 : 1), 0, njobs - 1);
     } else if (key == K_UP || key == K_DOWN || key == K_LEFT || key == K_RIGHT ||
                key == K_PGUP || key == K_PGDN || key == K_BOL || key == K_EOL) move_selection(key);
-    else if (key == ' ' && selected < napps) apps[selected].marked = !apps[selected].marked;
-    else if (key == 'r' || key == 'R') act(APP_START, 0);
+    else if (key == ' ' && selected < napps) {
+        apps[selected].marked = !apps[selected].marked;
+        nmarked += apps[selected].marked ? 1 : -1;
+    } else if (key == 'r' || key == 'R') act(APP_START, 0);
     else if (key == 'f' || key == 'F') act(APP_FREEZE, 0);
-    else if (cancel_job || (key == 'x' && !marked_count() && selected >= napps && selected < napps + nentries)) act(APP_STOP, 0);
+    else if (cancel_job || (key == 'x' && !nmarked && selected >= napps && selected < napps + nentries)) act(APP_STOP, 0);
     else if (key == '\n') {
         if (selected < napps) { if (act(APP_OPEN, 0)) return UI_APP_CONT; }
         else if (selected >= napps + nentries) confirming = selected == napps + nentries ? CONF_REBOOT : CONF_POWEROFF;

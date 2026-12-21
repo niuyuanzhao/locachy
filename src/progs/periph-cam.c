@@ -79,9 +79,10 @@ static void add_mode(int fd, struct periph_cam_dev *dev, uint8_t wire, uint32_t 
     dev->modes[dev->nmodes++] = (struct periph_cam_mode){ wire, w, h, fps };
 }
 
-int periph_cam_scan(const char *dev_root, struct periph_cam_dev *out, int max)
+int periph_cam_scan(const char *dev_root, const struct periph_cam_dev *fixture, struct periph_cam_dev *out, int max)
 {
     if (!out || max <= 0) return 0;
+    if (fixture) { out[0] = *fixture; return 1; }
     const char *root = dev_root ? dev_root : "/dev";
     char ordinary[32768], face[PATH_MAX] = { 0 }, reserved[PATH_MAX];
     /* Use container camera reservations on the host, never for a fixture tree. */

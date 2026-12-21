@@ -178,10 +178,16 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer, uin
     zwlr_layer_surface_v1_ack_configure(layer, serial);
     /* A zero component means the client can choose that dimension. Prefer the
      * explicit requested size over the previous size so resizes are not clipped. */
-    if (!w) w = o->requested_w ? o->requested_w : o->w ? o->w : o->fallback_width;
-    if (!h) h = o->requested_h ? o->requested_h : o->h;
+    int client_size = o->flags & WL_LAYER_CLIENT_SIZE;
+    if (client_size) {
+        if (w > INT_MAX) w = 0;
+        if (h > INT_MAX) h = 0;
+    } else {
+        if (!w) w = o->requested_w ? o->requested_w : o->w ? o->w : o->fallback_width;
+        if (!h) h = o->requested_h ? o->requested_h : o->h;
+    }
     o->dirty = 1;
-    if (!w || !h || w > INT_MAX || h > INT_MAX) {
+    if ((!client_size && (!w || !h)) || w > INT_MAX || h > INT_MAX) {
         o->configured = 0;
         return;
     }
@@ -210,7 +216,7 @@ static void preferred_scale(void *data, struct wp_fractional_scale_v1 *scale, ui
 {
     struct wl_layer_output *o = data;
     (void)scale;
-    if (!scale120 || o->scale120 == scale120) return;
+    if (!(o->flags & WL_LAYER_CLIENT_SIZE) && (!scale120 || o->scale120 == scale120)) return;
     o->scale120 = scale120;
     o->dirty = 1;
     if (o->ops && o->ops->scaled) o->ops->scaled(o, o->arg);
@@ -254,7 +260,7 @@ int wl_layer_surface_open(struct wl_layer_output *o, const struct wl_overlay_glo
     zwlr_layer_surface_v1_set_exclusive_zone(o->layer, s->exclusive);
     zwlr_layer_surface_v1_set_margin(o->layer, s->margin[0], s->margin[1], s->margin[2], s->margin[3]);
     zwlr_layer_surface_v1_set_keyboard_interactivity(o->layer, s->keyboard);
-    wl_surface_commit(o->surf);
+    if (!(s->flags & WL_LAYER_DEFER_COMMIT)) wl_surface_commit(o->surf);
     return 0;
 }
 
@@ -331,40 +337,6 @@ struct wl_layer_output *wl_layer_output_of(struct wl_layer_output *first, const 
 uint32_t wl_layer_scale(const struct wl_layer_output *o)
 {
     return o->viewport ? o->scale120 : 120;
-}
-
-int wl_layer_frame_begin(struct wl_layer_output *o, struct wl_layer_frame *f, struct wl_shm *shm,
-                         struct wl_shm_buf *pair, int w, int h, const char *label)
-{
-    if (!o->configured || o->frame_cb) return -1;
-    const struct wl_shm_frame_spec spec = {
-        .shm = shm, .surface = o->surf, .viewport = o->viewport, .pool = pair, .pool_count = pair ? 2 : 0,
-        .logical_w = (int)o->w, .logical_h = (int)o->h, .w = w, .h = h,
-        .format = WL_SHM_FORMAT_XRGB8888, .flags = pair ? WL_SHM_FRAME_THROTTLE : 0, .label = label,
-    };
-    struct wl_shm_frame frame;
-    int r = wl_shm_frame_begin(&frame, &spec, &o->pace);
-    if (r < 0) say("%s: no %dx%d overlay buffer: %s", label, w, h, strerror(errno));
-    if (r) return -1;
-    *f = (struct wl_layer_frame){ .slot = frame.slot, .buffer = frame.buffer, .px = frame.px,
-        .size = frame.size, .w = frame.w, .h = frame.h, .frame = frame };
-    return 0;
-}
-
-void wl_layer_frame_end(struct wl_layer_output *o, struct wl_layer_frame *f)
-{
-    struct wl_shm_frame *frame = &f->frame;
-    if (o->configured && o->surf == frame->surface && (int)o->w == frame->logical_w && (int)o->h == frame->logical_h) {
-        wl_shm_frame_end(frame, NULL);
-        o->dirty = 0;
-    } else wl_shm_frame_abort(frame);
-}
-
-void wl_layer_frame_cancel(struct wl_layer_output *o, struct wl_shm_buf *pair)
-{
-    if (o->frame_cb) wl_callback_destroy(o->frame_cb);
-    o->frame_cb = NULL;
-    wl_shm_buf_free_pair(pair);
 }
 
 int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s, void *arg)
@@ -626,14 +598,9 @@ static void layer_pointer_button(void *data, struct wl_pointer *p, uint32_t seri
     if (lp->button) lp->button(lp, serial, time, button, state);
 }
 
-static void wl_noop_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, int32_t value)
-{
-    (void)data; (void)p; (void)time; (void)axis; (void)value;
-}
-
 const struct wl_pointer_listener wl_layer_pointer_listener = {
     .enter = wl_layer_pointer_enter, .leave = wl_layer_pointer_leave,
-    .motion = layer_pointer_motion, .button = layer_pointer_button, .axis = wl_noop_pointer_axis,
+    .motion = layer_pointer_motion, .button = layer_pointer_button,
 };
 
 #else

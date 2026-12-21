@@ -37,9 +37,6 @@ struct wl_toplevel {
     struct wl_toplevel_list *owner;                 /* the list it is in */
 };
 
-/* The program's window after t, NULL after the last. */
-typedef struct wl_toplevel *(*wl_toplevel_next_fn)(struct wl_toplevel *t);
-
 /* What a program adds to the shared wlr-foreign-toplevel listeners: its
  * window's size (struct wl_toplevel first), where a new window goes, and the
  * hooks it needs, each run after the shared handling (NULL: none). A closed
@@ -74,9 +71,6 @@ struct wl_toplevel_list {
  * version 3, with the shared listeners, unless l has a manager), else 0. */
 int wl_toplevel_list_bind(struct wl_toplevel_list *l, struct wl_registry *r, uint32_t name, const char *iface,
                           uint32_t version);
-/* t->next: the wl_toplevel_next_fn of a wl_toplevel_list. */
-struct wl_toplevel *wl_toplevel_next(struct wl_toplevel *t);
-
 /* With a live handle and seat, restore a minimized window before activating it. */
 void wl_toplevel_activate(struct wl_toplevel *t, struct wl_seat *seat);
 
@@ -86,6 +80,6 @@ void wl_toplevel_drop_output(struct wl_toplevel *first, struct wl_output *o);
 /* The container of t: the one its app id names (t->container), else its
  * parent window's (a dialog another program draws for it, as a portal's
  * file chooser), up to 8 deep; "" if none. */
-const char *wl_toplevel_container(const struct wl_toplevel *t, struct wl_toplevel *first, wl_toplevel_next_fn next);
+const char *wl_toplevel_container(const struct wl_toplevel *t, const struct wl_toplevel *first);
 
 #endif

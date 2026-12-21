@@ -49,8 +49,9 @@ void pointer_window_scroll(int source, double v, double h, int axes)
 void pointer_window_leave(void) {}
 int control_fd(void) { return -1; }
 
-static int on_px_resize(int w, int h, double s)
+static int on_px_resize(int w, int h, double s, int with_bar)
 {
+    assert(!with_bar);
     got_px_w = w;
     got_px_h = h;
     got_scale = s;

@@ -22,7 +22,7 @@ int main(int argc, char **argv)
     if (!grid || !alt_grid || !dirty || !soft || !alt_soft) return 1;
     reset_term();
     int byte;
-    while ((byte = getchar()) != EOF) feed((uint8_t)byte, -1);
+    while ((byte = getchar()) != EOF) feed((uint8_t)byte);
     if (ferror(stdin)) return 1;
     /* The PTY harness sends these real parser replies back to the child. */
     if (output.size && fwrite(output.data, 1, output.size, stderr) != output.size) return 1;
@@ -30,7 +30,7 @@ int main(int argc, char **argv)
         for (int c = 0; c < cols; c++) {
             char text[4];
             uint32_t cp = grid[r * cols + c].ch;
-            size_t n = put_utf8(text, cp ? cp : ' ');
+            size_t n = (size_t)base_utf8_encode(cp ? cp : ' ', text);
             if (fwrite(text, 1, n, stdout) != n) return 1;
         }
         putchar('\n');

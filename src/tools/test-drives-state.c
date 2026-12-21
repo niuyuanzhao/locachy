@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -112,7 +113,16 @@ static int fixture_umount(const char *path, int flags)
 static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; return 0; }
 static int fixture_fchown(int fd, uid_t uid, gid_t gid) { (void)fd; (void)uid; (void)gid; return 0; }
 static int fixture_unlinkat(int fd, const char *path, int flags) { (void)fd; (void)path; (void)flags; removals++; return 0; }
-static int fixture_poll(struct pollfd *p, nfds_t n, int ms) { (void)p; (void)n; (void)ms; stop = 1; return 0; }
+static int fixture_poll(struct pollfd *p, nfds_t n, int ms)
+{
+    (void)ms;
+    assert(n == 4 && p[3].fd >= 0);
+    /* The daemon has SIGTERM blocked and is polling its signalfd. */
+    assert(raise(SIGTERM) == 0);
+    int ready = poll(p + 3, 1, 1000);
+    assert(ready == 1 && (p[3].revents & POLLIN));
+    return ready;
+}
 static void table(const char *text) { snprintf(mount_table, sizeof mount_table, "%s", text); }
 
 static void test_lock_watch(void)
@@ -137,7 +147,7 @@ static void test_lock_watch(void)
 }
 static void reset(void)
 {
-    ndrives = stop = unmounts = removals = mounts = 0;
+    ndrives = unmounts = removals = mounts = 0;
     bind_flags = 0;
     memset(drives, 0, sizeof drives);
 }
@@ -186,14 +196,14 @@ int main(int argc, char **argv)
     table("20 1 8:17 / /home/user/Drives/USB\\040drive rw - ext4 /dev/sdb1 rw\n");
     struct base_mounts *snapshot = base_mount_load(NULL);
     assert(snapshot && adopt_mount(snapshot, &d) && !d.owned && strcmp(d.dir, "/home/user/Drives/USB drive") == 0);
-    assert(d.device == makedev(8, 17) && mounted_device(snapshot, &d));
+    assert(d.device == makedev(8, 17) && mount_matches(snapshot, d.dir, 0, d.dev, d.device));
     base_mount_free(snapshot);
     puts("PASS an existing removable block mount is adopted without unmounting or renaming it");
 
     table("20 1 8:17 / /home/user/Drives/USB\\040drive rw - ext4 /dev/sdb1 rw\n"
           "21 20 0:77 / /home/user/Drives/USB\\040drive rw - fuse.rclone cloud: rw\n");
     snapshot = base_mount_load(NULL);
-    assert(snapshot && !mounted_device(snapshot, &d));
+    assert(snapshot && !mount_matches(snapshot, d.dir, 0, d.dev, d.device));
     assert(mounted(d.dir, 20) == 0 && mounted(d.dir, 21) == 1);
     d.dir[0] = '\0';
     assert(!adopt_mount(snapshot, &d));
@@ -221,7 +231,7 @@ int main(int argc, char **argv)
           "21 20 8:17 /sub /home/user/Drives/USB-bind rw - fuseblk /dev/sdb1 rw\n");
     snapshot = base_mount_load(NULL);
     assert(snapshot && adopt_mount(snapshot, &d) && !strcmp(d.dir, "/home/user/Drives/USB"));
-    assert(mounted_device(snapshot, &d) && mounted("/home/user/Drives/USB-bind", 0) == 1);
+    assert(mount_matches(snapshot, d.dir, 0, d.dev, d.device) && mounted("/home/user/Drives/USB-bind", 0) == 1);
     base_mount_free(snapshot);
     puts("PASS a local fuseblk mount is adopted, and a same-device bind is still a distinct mount");
 

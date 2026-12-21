@@ -448,9 +448,8 @@ int main(int argc, char **argv)
     snprintf(root, sizeof root, "%s", argv[1]);
     assert(mkdir(root, 0755) == 0);
     assert(realpath(argv[1], root));
-    /* The device the fixture's open files report, as on_device sees them:
-     * on overlayfs a directory reports the overlay's device and a regular
-     * file its layer's, so it is read from a file. */
+    /* The device stat reports for the fixture's open files: on overlayfs a
+     * directory reports the overlay's device and a regular file its layer's. */
     snprintf(path, sizeof path, "%s/dev-probe", root);
     put(path, "");
     assert(lstat(path, &st) == 0 && unlink(path) == 0);

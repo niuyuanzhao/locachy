@@ -231,8 +231,15 @@ static void release_source(struct slot *s)
     s->source = NULL;
 }
 
-static void end_slot(struct pump *p, struct slot *s, const char *reason, int graceful, long long now)
+/* Wrong codes (bounded separately) do not count against the source. When
+ * the receiver abandons pairing, count neither a wrong code nor a failure
+ * of the source. Junk (malformed or oversized frames) still counts. */
+enum slot_end { END_ABORTIVE, END_GRACEFUL, END_UNBLAMED, END_PAIR_ABANDON };
+
+static void end_slot(struct pump *p, struct slot *s, const char *reason, enum slot_end how, long long now)
 {
+    if (how == END_PAIR_ABANDON) s->attempt = 0;
+    if (how == END_UNBLAMED || how == END_PAIR_ABANDON) release_source(s);
     if (s->source) {
         struct rate *r = s->source;
         r->failed[0] = r->failed[1];
@@ -258,22 +265,14 @@ static void end_slot(struct pump *p, struct slot *s, const char *reason, int gra
         extdisplay_pair_end(&s->pair);
     } else s->terminal = s->state == ACTIVE || s->state == REPLACING ? "closed" : "gone";
     s->reason = reason;
-    if (graceful && s->ssl && !s->write_want && !s->read_want) { ERR_clear_error(); (void)SSL_shutdown(s->ssl); }
+    if (how == END_GRACEFUL && s->ssl && !s->write_want && !s->read_want) {
+        ERR_clear_error(); (void)SSL_shutdown(s->ssl);
+    }
     if (shutdown(s->tcp, SHUT_WR) < 0) now -= CLOSE_MS;
     /* Let queued TLS alerts/data and FIN arrive before abortive close. This
      * is a slot state, not a nested poll; other connections can make progress. */
     s->due = now + CLOSE_MS;
     s->state = DRAINING;
-}
-
-/* End a slot without counting it against its source: a wrong code after
- * pair-verify (the window's attempt limit bounds guesses, so a person
- * mistyping is not blocked), or the receiver ending it. Junk (malformed or
- * oversized frames) ends through end_slot and counts. */
-static void end_unblamed(struct pump *p, struct slot *s, const char *reason, long long now)
-{
-    release_source(s);
-    end_slot(p, s, reason, 0, now);
 }
 
 static int accept_slot(struct pump *p, int id, long long now)
@@ -364,12 +363,6 @@ static void peek_slot(struct pump *p, struct slot *s, long long now)
 /* The next lobby frame in up (only at a frame boundary): held updates, then
  * the remember exchange; a remembered credential also between two frames
  * of an active session. */
-static int lobby_pending(const struct slot *s)
-{
-    return s->lobby_type || (s->state == HELD && s->remember == REMEMBER_ASK) ||
-           ((s->state == HELD || s->state == ACTIVE) && s->credential.psk[0]);
-}
-
 static int stage_lobby(struct slot *s)
 {
     char text[EXTDISPLAY_PAIR_FRAME_MAX];
@@ -393,15 +386,6 @@ static int stage_lobby(struct slot *s)
     if (n < 0) return -1;
     s->up_used = s->up_size = (size_t)n;
     return 0;
-}
-
-/* A staged frame is out: the remember question can now be answered. */
-static void staged_done(struct slot *s)
-{
-    if (s->staged == STAGED_REMEMBER) s->remember = REMEMBER_ASKED;
-    if (s->staged == STAGED_CREDENTIAL) OPENSSL_cleanse(s->up, s->up_size);
-    s->staged = STAGED_NONE;
-    s->up_sent = s->up_size = s->up_used = 0;
 }
 
 /* Inbound frames, lobby and pairing alike: read at most the rest of the
@@ -450,17 +434,6 @@ static int lobby_heard(struct pump *p, struct slot *s, int i, const char **why)
     return rc;
 }
 
-/* Stage one cleartext pairing frame; the slot writes it, then goes on. */
-static int pair_send(struct slot *s, enum pair_step step, const char *json)
-{
-    ssize_t n = extdisplay_pair_frame(s->up, PAIR_FRAME_SIZE, "%s", json);
-    if (n < 0) return -1;
-    s->up_used = s->up_size = (size_t)n;
-    s->up_sent = 0;
-    s->step = step;
-    return 0;
-}
-
 /* Message 1: refuse (closed, stale, busy) or answer with pair-verify. One
  * verification at a time, so no more guesses than the window allows. Every
  * pair-verify is a guess (the prover, and an attacker, can check confirmV
@@ -495,7 +468,12 @@ static int pair_share(struct pump *p, struct slot *s, int i, size_t len, long lo
         base_hex_encode(reply + EXTDISPLAY_PAIR_SHARE_BYTES, EXTDISPLAY_PAIR_CONFIRM_BYTES, confirm_hex);
         snprintf(text, sizeof text, "{\"type\":\"pair-verify\",\"share\":\"%s\",\"confirm\":\"%s\"}", share_hex, confirm_hex);
     }
-    if (pair_send(s, s->reason ? PAIR_LAST : PAIR_CONFIRM, text) < 0) end_slot(p, s, "cannot encode a pairing frame", 0, now);
+    ssize_t n = extdisplay_pair_frame(s->up, PAIR_FRAME_SIZE, "%s", text);
+    if (n < 0) end_slot(p, s, "cannot encode a pairing frame", END_ABORTIVE, now);
+    else {
+        s->up_size = (size_t)n;
+        s->step = s->reason ? PAIR_LAST : PAIR_CONFIRM;
+    }
     return 0;
 }
 
@@ -507,15 +485,15 @@ static int pair_confirm(struct pump *p, struct slot *s, int i, size_t len, long 
     char plain[EXTDISPLAY_PAIR_BOX_MAX + 1];
     struct json_object *o = extdisplay_pair_parse(s->in + sizeof(uint32_t), len, "pair-confirm", 3), *box = NULL;
     int r = o && extdisplay_pair_hex(o, "confirm", confirm, sizeof confirm) == 0
-            ? extdisplay_pair_verifier_finish(&s->pair, confirm) : -1;
-    int n = r ? -1 : extdisplay_pair_open(&s->pair, "pair-confirm", jobj_str_strict(o, "box"), plain, sizeof plain);
+            ? extdisplay_pair_finish(&s->pair, confirm, NULL) : -1;
+    int n = r ? -1 : extdisplay_pair_box(&s->pair, 0, "pair-confirm", jobj_str_strict(o, "box"), plain, sizeof plain);
     json_object_put(o);
     if (n > 0) box = jobj_parse_strict(plain, (size_t)n, 2, 1);
     const char *name = box && json_object_object_length(box) == 1 ? jobj_str_strict(box, "name") : NULL;
     int rc = 0;
     if (r < 0) end_slot(p, s, "invalid pairing confirmation", 0, now);
     else if (!extdisplay_pair_name_valid(name, 1))
-        end_unblamed(p, s, r ? "wrong pairing code" : "pairing box does not open to a name", now);
+        end_slot(p, s, r ? "wrong pairing code" : "pairing box does not open to a name", END_UNBLAMED, now);
     else {
         s->attempt = 0;
         release_source(s);
@@ -537,13 +515,17 @@ static int pair_finish(struct slot *s, const char *line, long long now)
     int ok = line ? extdisplay_pair_credential_line(line, &c) == 0 &&
                     extdisplay_pair_credential_json("\"result\":\"paired\"", &c, plain, sizeof plain) > 0
                   : snprintf(plain, sizeof plain, "%s", "{\"result\":\"declined\"}") > 0;
-    ok = ok && extdisplay_pair_seal(&s->pair, "pair-done", plain, box, sizeof box) > 0 &&
-         snprintf(text, sizeof text, "{\"type\":\"pair-done\",\"box\":\"%s\"}", box) < (int)sizeof text &&
-         pair_send(s, PAIR_LAST, text) == 0;
+    ssize_t n = ok && extdisplay_pair_box(&s->pair, 1, "pair-done", plain, box, sizeof box) > 0 &&
+                snprintf(text, sizeof text, "{\"type\":\"pair-done\",\"box\":\"%s\"}", box) < (int)sizeof text
+                ? extdisplay_pair_frame(s->up, PAIR_FRAME_SIZE, "%s", text) : -1;
+    if (n >= 0) {
+        s->up_size = (size_t)n;
+        s->step = PAIR_LAST;
+    }
     OPENSSL_cleanse(&c, sizeof c);
     OPENSSL_cleanse(plain, sizeof plain);
     s->due = now + EXTDISPLAY_BROKER_HANDSHAKE_SECONDS * 1000LL;
-    return ok ? 0 : -1;
+    return n >= 0 ? 0 : -1;
 }
 
 /* One step of a pairing slot: finish the staged frame, or read the next. */
@@ -553,7 +535,8 @@ static int pair_io(struct pump *p, struct slot *s, int i, short ev, long long no
         if (!(ev & (POLLOUT | POLLHUP | POLLERR))) return 0;
         ssize_t n = send(s->tcp, s->up + s->up_sent, s->up_size - s->up_sent, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
-        if (n <= 0) end_unblamed(p, s, "peer-closed", now); /* only pair-verify's slot still holds a source */
+        /* Only pair-verify's slot still holds a source. */
+        if (n <= 0) end_slot(p, s, "peer-closed", END_UNBLAMED, now);
         else if ((s->up_sent += (size_t)n) == s->up_size) {
             s->up_sent = s->up_size = s->up_used = 0;
             if (s->step == PAIR_LAST) end_slot(p, s, s->named ? "finished" : s->reason, 1, now);
@@ -570,8 +553,7 @@ static int pair_io(struct pump *p, struct slot *s, int i, short ev, long long no
         const char *why = !n ? "peer-closed" : n < 0 ? "pairing connection failed" :
                           s->step == PAIR_PERSON ? "data while waiting for the person" : "invalid pairing frame length";
         /* The prover leaving after pair-verify is how a wrong code ends. */
-        if (n <= 0 && s->attempt) end_unblamed(p, s, why, now);
-        else end_slot(p, s, why, 0, now);
+        end_slot(p, s, why, n <= 0 && s->attempt ? END_UNBLAMED : END_ABORTIVE, now);
         return 0;
     }
     if (!done) return 0;
@@ -601,21 +583,13 @@ static int pair_open(struct pump *p, const char *arg)
     return 0;
 }
 
-/* The receiver ends a pairing slot (window closed, listener removed): no
- * wrong code, no failure of the source. */
-static void pair_abandon(struct pump *p, struct slot *s, const char *reason, long long now)
-{
-    s->attempt = 0;
-    end_unblamed(p, s, reason, now);
-}
-
 /* pair-close: every pairing slot before its last frame ends; a last frame
  * (pair-done, a refusal) still goes out. */
 static void pair_close(struct pump *p, long long now)
 {
     for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++) {
         struct slot *s = &p->slots[i];
-        if (s->state == PAIRING && s->step != PAIR_LAST) pair_abandon(p, s, "closed", now);
+        if (s->state == PAIRING && s->step != PAIR_LAST) end_slot(p, s, "closed", END_PAIR_ABANDON, now);
     }
     OPENSSL_cleanse(&p->pair, sizeof p->pair);
 }
@@ -657,7 +631,7 @@ static int listener_command(struct pump *p, int id, const char *arg, int fd, lon
         }
         for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++) {
             struct slot *s = &p->slots[i];
-            if (s->listener == id && s->state == PAIRING) pair_abandon(p, s, "peer-closed", now);
+            if (s->listener == id && s->state == PAIRING) end_slot(p, s, "peer-closed", END_PAIR_ABANDON, now);
             else if (s->listener == id && LIVE(s)) end_slot(p, s, "peer-closed", 0, now);
         }
         return 0;
@@ -730,15 +704,25 @@ static int pump_command(struct pump *p, long long now)
         int i = id[1] - '0';
         struct slot *s = &p->slots[i];
         const char *arg = id[2] ? id + 3 : NULL;
+        enum { UNKNOWN, LISTEN, UNLISTEN, FORGET, ACTIVATE, PAIR_DONE, PAIR_DECLINE,
+               REMEMBER, REMEMBERED, HOLD, DROP };
+        static const char *const commands[] = {
+            [LISTEN] = "listen", [UNLISTEN] = "unlisten", [FORGET] = "forget", [ACTIVATE] = "activate",
+            [PAIR_DONE] = "pair-done", [PAIR_DECLINE] = "pair-decline", [REMEMBER] = "remember",
+            [REMEMBERED] = "remembered", [HOLD] = "hold", [DROP] = "drop",
+        };
         *id = 0;
-        if (i < BROKER_LISTENERS && ((!strcmp(line, "listen") && fds == 1) || (!strcmp(line, "unlisten") && !fds))) {
+        unsigned cmd = UNKNOWN;
+        for (unsigned k = 1; k < sizeof commands / sizeof *commands; k++)
+            if (!strcmp(line, commands[k])) { cmd = k; break; }
+        if (i < BROKER_LISTENERS && ((cmd == LISTEN && fds == 1) || (cmd == UNLISTEN && !fds))) {
             rc = listener_command(p, i, arg, plain, now);
             if (plain >= 0) close(plain);
             OPENSSL_cleanse(line, sizeof line);
             if (rc < 0) errno = EPROTO;
             return rc < 0 ? -1 : 1;
         }
-        if (!fds && !arg && !strcmp(line, "forget")) {
+        if (!fds && !arg && cmd == FORGET) {
             if (s->state == RETIRED) s->state = FREE;
             return 1;
         }
@@ -747,7 +731,7 @@ static int pump_command(struct pump *p, long long now)
             OPENSSL_cleanse(line, sizeof line);
             return 1; /* crossed the terminal event */
         }
-        if (fds == 1 && !arg && !strcmp(line, "activate") && p->active < 0 &&
+        if (fds == 1 && !arg && cmd == ACTIVATE && p->active < 0 &&
             (s->state == AUTHENTICATED || s->state == HELD) && base_socket_is(plain, AF_UNIX, SOCK_STREAM)) {
             /* Finish only a frame that has actually started, and a remembered
              * credential; otherwise hello can be the first frame. Never change
@@ -770,7 +754,7 @@ static int pump_command(struct pump *p, long long now)
             return status_line(p->status, "active %d", i) < 0 ? -1 : 1;
         }
         if (!fds && s->state == PAIRING && s->step == PAIR_PERSON &&
-            ((arg && !strcmp(line, "pair-done")) || (!arg && !strcmp(line, "pair-decline")))) {
+            ((arg && cmd == PAIR_DONE) || (!arg && cmd == PAIR_DECLINE))) {
             rc = pair_finish(s, arg, now);
             OPENSSL_cleanse(line, sizeof line);
             if (rc < 0) errno = EPROTO;
@@ -778,19 +762,19 @@ static int pump_command(struct pump *p, long long now)
         }
         /* Only a held cable guest that authenticated with the session code;
          * one already chosen meanwhile is late, not wrong. */
-        if (!fds && !arg && !strcmp(line, "remember") && s->state >= AUTHENTICATED &&
+        if (!fds && !arg && cmd == REMEMBER && s->state >= AUTHENTICATED &&
             (s->state != HELD || (!s->listener && s->match.peer == EXTDISPLAY_BROKER_SESSION))) {
             if (s->state == HELD && s->remember == REMEMBER_NONE) s->remember = REMEMBER_ASK;
             return 1;
         }
         /* Also after activation: it goes out between two worker frames. */
-        if (!fds && arg && !strcmp(line, "remembered") && (s->state == HELD || s->state == ACTIVE) &&
+        if (!fds && arg && cmd == REMEMBERED && (s->state == HELD || s->state == ACTIVE) &&
             s->remember == REMEMBER_NAMED && extdisplay_pair_credential_line(arg, &s->credential) == 0) {
             s->remember = REMEMBER_SAVED;
             OPENSSL_cleanse(line, sizeof line);
             return 1;
         }
-        if (!fds && arg && !strcmp(line, "hold") && strlen(arg) < sizeof s->lobby_name &&
+        if (!fds && arg && cmd == HOLD && strlen(arg) < sizeof s->lobby_name &&
             (s->state == AUTHENTICATED || s->state == HELD)) {
             s->state = HELD;
             s->requested = 0; /* one report per change of the shown host */
@@ -798,7 +782,7 @@ static int pump_command(struct pump *p, long long now)
             strcpy(s->lobby_name, arg);
             return 1;
         }
-        if (!fds && arg && !strcmp(line, "drop") &&
+        if (!fds && arg && cmd == DROP &&
             (s->state == AUTHENTICATED || s->state == HELD || s->state == ACTIVE)) {
             if (!strcmp(arg, "released")) {
                 end_slot(p, s, "released", 1, now);
@@ -866,7 +850,13 @@ static const char *relay_tls(struct pump *p, struct slot *s, short events)
         if (r == 1) {
             s->write_want = 0;
             s->up_sent += n;
-            if (s->up_sent == s->up_size) staged_done(s);
+            if (s->up_sent == s->up_size) {
+                /* A sent remember question can now be answered. */
+                if (s->staged == STAGED_REMEMBER) s->remember = REMEMBER_ASKED;
+                if (s->staged == STAGED_CREDENTIAL) OPENSSL_cleanse(s->up, s->up_size);
+                s->staged = STAGED_NONE;
+                s->up_sent = s->up_size = s->up_used = 0;
+            }
         } else {
             int e = SSL_get_error(s->ssl, r);
             if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
@@ -927,8 +917,9 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
             else if (s->state == AUTHENTICATED) events = POLLRDHUP;
             else if (s->state == DRAINING) events = POLLIN;
             else if (s->state == HELD || s->state == ACTIVE || s->state == REPLACING) {
-                if (!s->up_used && lobby_pending(s) && stage_lobby(s) < 0) {
-                    end_slot(&p, s, "error encoding lobby frame", 0, now);
+                if (!s->up_used && (s->lobby_type || (s->state == HELD && s->remember == REMEMBER_ASK) ||
+                                   (s->state != REPLACING && s->credential.psk[0])) && stage_lobby(s) < 0) {
+                    end_slot(&p, s, "error encoding lobby frame", END_ABORTIVE, now);
                     events = POLLIN;
                 } else {
                     if (s->write_want) events = s->write_want;
@@ -981,8 +972,8 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
                 }
             } else if (s->state == PAIRING && (ev || (s->step != PAIR_PERSON && now >= s->due))) {
                 if (s->step == PAIR_PERSON || now < s->due) result = pair_io(&p, s, i, ev, now);
-                else if (s->attempt) end_unblamed(&p, s, "pairing timed out after pair-verify", now);
-                else end_slot(&p, s, "pairing timed out", 0, now);
+                else end_slot(&p, s, s->attempt ? "pairing timed out after pair-verify" : "pairing timed out",
+                              s->attempt ? END_UNBLAMED : END_ABORTIVE, now);
             } else if (s->state == AUTHENTICATED && ev) {
                 end_slot(&p, s, "peer-closed", 1, now);
             } else if (s->state == DRAINING) {
@@ -1045,18 +1036,6 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
     return result;
 }
 
-static int reserve_listeners(void)
-{
-    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    /* fd 4 is free after base_child_prepare_fds; keep all five listener
-     * positions occupied so accept and SCM_RIGHTS cannot reuse one. */
-    if (fd != FIRST_LISTENER) { close(fd); errno = EBUSY; return -1; }
-    for (int i = FIRST_LISTENER + 1; i <= PLACEHOLDER; i++)
-        if (dup3(fd, i, O_CLOEXEC) < 0) return -1;
-    return 0;
-}
-
 static int pump_run(struct extdisplay_broker_key *cable, const struct pump_args *a)
 {
     struct extdisplay_broker_key lan = *cable;
@@ -1064,10 +1043,17 @@ static int pump_run(struct extdisplay_broker_key *cable, const struct pump_args 
     OPENSSL_cleanse(lan.key, sizeof lan.key);
     unsigned char warm[16];
     SSL_CTX *cable_ctx = NULL, *lan_ctx = NULL;
+    /* fd 4 is free after base_child_prepare_fds; keep all five listener
+     * positions occupied so accept and SCM_RIGHTS cannot reuse one. */
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int reserved = fd == FIRST_LISTENER;
+    if (fd >= 0 && !reserved) { close(fd); errno = EBUSY; }
+    for (int i = FIRST_LISTENER + 1; reserved && i <= PLACEHOLDER; i++)
+        reserved = dup3(fd, i, O_CLOEXEC) >= 0;
     /* Botan's SPAKE2+ (group, hash, system RNG) is set up before the sandbox;
      * afterwards it needs only getrandom and memory, as OpenSSL does. */
     const char *botan = NULL;
-    if (reserve_listeners() < 0 || extdisplay_broker_tls_init() < 0 ||
+    if (!reserved || extdisplay_broker_tls_init() < 0 ||
         !(cable_ctx = extdisplay_broker_tls_context(cable, NULL)) ||
         !(lan_ctx = extdisplay_broker_tls_context(&lan, NULL)) || RAND_bytes(warm, sizeof warm) != 1 ||
         (botan = extdisplay_pair_init())) {

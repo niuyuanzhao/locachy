@@ -93,7 +93,7 @@ static char *hw_tool_capture(char *const argv[], size_t cap, const char **missin
     *missing = NULL;
     char *buf = malloc(cap);
     if (!buf) return NULL;
-    int rc = run_command_status(argv, buf, cap, exit_status ? 5000 : 3000);
+    int rc = settings_run(argv, NULL, buf, cap, NULL, 0, exit_status ? 5000 : 3000, RUN_MERGED);
     if (exit_status) *exit_status = rc;
     if (!rc || (exit_status && rc > 0)) return buf;
     free(buf);
@@ -106,13 +106,13 @@ struct hw_cpuinfo {
     int logical, phys_cores;
 };
 
-static void hw_scan_kv(const char *path, char sep, const struct hw_kv_field *map, size_t nmap,
+static void hw_scan_kv(const char *path, const struct hw_kv_field *map, size_t nmap,
                        const char *count_key, int *count_out, const char *int_key, int *int_out)
 {
     FILE *f = fopen(path, "r");
     char line[4096];
     while (f && fgets(line, sizeof line, f)) {
-        char *c = strchr(line, sep);
+        char *c = strchr(line, ':');
         if (!c) continue;
         *c++ = '\0'; c += strspn(c, " \t"); c[strcspn(c, "\r\n")] = '\0';
         size_t kl = strlen(line);
@@ -135,7 +135,7 @@ static void hw_read_cpuinfo(struct hw_cpuinfo *out)
         { "stepping", out->step, sizeof out->step }, { "microcode", out->ucode, sizeof out->ucode },
         { "flags", out->flags, sizeof out->flags },
     };
-    hw_scan_kv(path, ':', cmap, sizeof cmap / sizeof cmap[0], "processor", &out->logical, "cpu cores", &out->phys_cores);
+    hw_scan_kv(path, cmap, sizeof cmap / sizeof cmap[0], "processor", &out->logical, "cpu cores", &out->phys_cores);
     if (!out->model[0]) return;
     static const char *const drop[] = { "(R)", "(TM)", "(tm)", " CPU" };
     for (size_t i = 0; i < sizeof drop / sizeof drop[0]; i++)
@@ -161,7 +161,7 @@ static void hw_read_meminfo(unsigned long long mem[10])
     struct hw_kv_field fmap[10];
     for (int i = 0; i < 10; i++) fmap[i] = (struct hw_kv_field){ keys[i], raw[i], sizeof raw[0] };
     snprintf(path, sizeof path, "%s/meminfo", HW_PROC_ROOT);
-    hw_scan_kv(path, ':', fmap, 10, NULL, NULL, NULL, NULL);
+    hw_scan_kv(path, fmap, 10, NULL, NULL, NULL, NULL);
     for (int i = 0; i < 10; i++) mem[i] = strtoull(raw[i], NULL, 10) * 1024ULL;
 }
 
@@ -199,10 +199,9 @@ static void load_about_summary(void)
     unsigned long long mem[10]; hw_read_meminfo(mem); about_mem_total[0] = '\0';
     if (mem[0] > 0) snprintf(about_mem_total, sizeof about_mem_total, "%.1f GiB", (double)mem[0] / (double)(1ULL << 30));
 
-    struct hw_kv_field osf = { "PRETTY_NAME", pretty, sizeof pretty };
-    hw_scan_kv(HW_OS_RELEASE, '=', &osf, 1, NULL, NULL, NULL, NULL);
-    char *pv = pretty; if (*pv == '"') { pv++; char *q = strchr(pv, '"'); if (q) *q = '\0'; }
-    if (!*pv) pv = "LOCachy";
+    struct conf_field os = { "PRETTY_NAME", pretty, sizeof pretty, 0 };
+    conf_read_fields(HW_OS_RELEASE, &os, 1);
+    const char *pv = pretty[0] ? pretty : "LOCachy";
     if (base_read_attr("", NULL, HW_SOURCE_COMMIT, commit, sizeof commit) == 0 && strlen(commit) >= 7)
         snprintf(about_os_ver, sizeof about_os_ver, "%.64s (%.7s)", pv, commit);
     else base_copy_z(about_os_ver, sizeof about_os_ver, pv);
@@ -240,7 +239,7 @@ static void hw_collect_cpu(void)
         static char isa[32]; static int isa_asked;
         if (!isa_asked && (isa_asked = 1) && access(HW_LD_SO, X_OK) == 0) {
             char buf[8192];
-            command_output((char *const[]){ HW_LD_SO, "--help", NULL }, buf, sizeof buf);
+            (void)settings_run((char *const[]){ HW_LD_SO, "--help", NULL }, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
             const char *s = strstr(buf, "glibc-hwcaps directories");
             if (s) {
                 base_copy_z(isa, sizeof isa, "x86-64 (baseline)");
@@ -455,14 +454,23 @@ static void hw_collect_storage(void)
         if (v >= 0 && v < 150) temp_c = (int)v;
         struct json_object *nv = jobj_obj(root, "nvme_smart_health_information_log");
         if (nv) {
-            crit = (int)jobj_int64(nv, "critical_warning", 0);
-            if (temp_c < -100 && (v = jobj_int64(nv, "temperature", -1)) >= 0 && v < 150) temp_c = (int)v;
-            avail_spare = (int)jobj_int64(nv, "available_spare", -1); pct_used = (int)jobj_int64(nv, "percentage_used", -1);
-            if ((v = jobj_int64(nv, "data_units_read", -1)) > 0) b_rd = (unsigned long long)v * 512000ULL;
-            if ((v = jobj_int64(nv, "data_units_written", -1)) > 0) b_wr = (unsigned long long)v * 512000ULL;
-            if (pcyc < 0) pcyc = jobj_int64(nv, "power_cycles", -1);
-            if (poh < 0) poh = jobj_int64(nv, "power_on_hours", -1);
-            unsafe = jobj_int64(nv, "unsafe_shutdowns", -1); media_err = jobj_int64(nv, "media_errors", -1);
+            int64_t warning = 0, temperature = -1, spare = -1, used = -1, rd = -1, wr = -1;
+            int64_t cycles = -1, hours = -1, shutdowns = -1, errors = -1;
+            const struct json_field fields[] = {
+                { "critical_warning", JSON_F_I64, &warning, 0, 0 }, { "temperature", JSON_F_I64, &temperature, 0, 0 },
+                { "available_spare", JSON_F_I64, &spare, 0, 0 }, { "percentage_used", JSON_F_I64, &used, 0, 0 },
+                { "data_units_read", JSON_F_I64, &rd, 0, 0 }, { "data_units_written", JSON_F_I64, &wr, 0, 0 },
+                { "power_cycles", JSON_F_I64, &cycles, 0, 0 }, { "power_on_hours", JSON_F_I64, &hours, 0, 0 },
+                { "unsafe_shutdowns", JSON_F_I64, &shutdowns, 0, 0 }, { "media_errors", JSON_F_I64, &errors, 0, 0 },
+            };
+            jobj_decode_fields(nv, fields, sizeof fields / sizeof *fields);
+            crit = (int)warning; avail_spare = (int)spare; pct_used = (int)used;
+            if (temp_c < -100 && temperature >= 0 && temperature < 150) temp_c = (int)temperature;
+            if (rd > 0) b_rd = (unsigned long long)rd * 512000ULL;
+            if (wr > 0) b_wr = (unsigned long long)wr * 512000ULL;
+            if (pcyc < 0) pcyc = cycles;
+            if (poh < 0) poh = hours;
+            unsafe = shutdowns; media_err = errors;
         } else {
             pct_used = (int)jobj_int64(jobj_obj(root, "endurance_used"), "current_percent", -1);
             struct json_object *pages = pct_used < 0 ? jobj_arr(jobj_obj(root, "ata_device_statistics"), "pages") : NULL;
@@ -798,6 +806,30 @@ static void hw_collect_firmware(void)
     fclose(fm); hw_push(HWROW_KV, _("Kernel modules"), THEME_FG, _("%d loaded modules"), nmods);
 }
 
+/* Keep the compact plain-text report stable while sharing the battery inventory. */
+static size_t hw_summary_batteries(char *report, size_t size, size_t pos)
+{
+    for (int i = 0; i < npower_devs; i++) {
+        const struct bat_device *b = &power_devs[i];
+        if (b->is_peripheral) continue;
+        if (report) {
+            if (pos + 96 >= size) break;
+            pos += (size_t)snprintf(report + pos, size - pos, "Battery:   %.32s %d.%d%% (%.16s), health %.1f%% (%.1f / %.1f Wh)\n",
+                b->name, b->capacity_decipct / 10, b->capacity_decipct % 10, b->status,
+                b->health_pct > 0 ? b->health_pct : 0.0, b->energy_full_wh > 0 ? b->energy_full_wh : 0.0,
+                b->energy_design_wh > 0 ? b->energy_design_wh : 0.0);
+            continue;
+        }
+        char k[64];
+        if (b->is_offline_pack) snprintf(k, sizeof k, _("Spare pack (%.36s)"), b->model[0] ? b->model : b->pack_id);
+        else snprintf(k, sizeof k, _("Battery %.36s"), b->name);
+        if (b->health_pct > 0)
+            hw_push(HWROW_KV, k, THEME_FG, _("%d.%d%% (%s), health %.1f%% (%.1f / %.1f Wh)"), b->capacity_decipct / 10, b->capacity_decipct % 10, power_state_label(b->status), b->health_pct, b->energy_full_wh, b->energy_design_wh);
+        else hw_push(HWROW_KV, k, THEME_FG, "%d%% (%s)", b->capacity_pct, power_state_label(b->status));
+    }
+    return pos;
+}
+
 static void hw_collect_summary(void)
 {
     load_about_summary(); power_refresh_devices();
@@ -818,16 +850,7 @@ static void hw_collect_summary(void)
     hw_push(HWROW_SECTION, _("Hardware Summary"), 0, NULL);
     hw_push(HWROW_KV, _("Computer"), THEME_FG, "%s", about_hw_model[0] ? about_hw_model : _("Generic x86_64 system"));
     hw_push(HWROW_KV, _("Processor"), THEME_FG, "%s", about_cpu_brand); hw_push(HWROW_KV, _("Memory"), THEME_FG, "%s", about_mem_total);
-    for (int i = 0; i < npower_devs; i++) {
-        const struct bat_device *b = &power_devs[i];
-        if (b->is_peripheral) continue;
-        char k[64];
-        if (b->is_offline_pack) snprintf(k, sizeof k, _("Spare pack (%.36s)"), b->model[0] ? b->model : b->pack_id);
-        else snprintf(k, sizeof k, _("Battery %.36s"), b->name);
-        if (b->health_pct > 0)
-            hw_push(HWROW_KV, k, THEME_FG, _("%d.%d%% (%s), health %.1f%% (%.1f / %.1f Wh)"), b->capacity_decipct / 10, b->capacity_decipct % 10, power_state_label(b->status), b->health_pct, b->energy_full_wh, b->energy_design_wh);
-        else hw_push(HWROW_KV, k, THEME_FG, "%d%% (%s)", b->capacity_pct, power_state_label(b->status));
-    }
+    hw_summary_batteries(NULL, 0, 0);
 }
 
 /* --- Category cache, clipboard & ui_app shell (base/ui-app.c) --- */
@@ -885,14 +908,7 @@ static void copy_system_summary_action(void)
     size_t p = (size_t)snprintf(rep, sizeof rep, "System:    %.96s\nKernel:    %.96s\nModel:     %.120s\nProcessor: %.120s\nMemory:    %.64s\n",
         about_os_ver[0] ? about_os_ver : "LOCachy", about_kernel_ver[0] ? about_kernel_ver : "-",
         about_hw_model[0] ? about_hw_model : "-", about_cpu_brand[0] ? about_cpu_brand : "-", about_mem_total[0] ? about_mem_total : "-");
-    for (int i = 0; i < npower_devs && p + 96 < sizeof rep; i++) {
-        const struct bat_device *b = &power_devs[i];
-        if (b->is_peripheral) continue;
-        p += (size_t)snprintf(rep + p, sizeof rep - p, "Battery:   %.32s %d.%d%% (%.16s), health %.1f%% (%.1f / %.1f Wh)\n",
-            b->name, b->capacity_decipct / 10, b->capacity_decipct % 10, b->status,
-            b->health_pct > 0 ? b->health_pct : 0.0, b->energy_full_wh > 0 ? b->energy_full_wh : 0.0,
-            b->energy_design_wh > 0 ? b->energy_design_wh : 0.0);
-    }
+    p = hw_summary_batteries(rep, sizeof rep, p);
     settings_copy_clipboard(rep, p, _("Copied system summary to clipboard."));
 }
 
@@ -966,7 +982,7 @@ static void hw_ui_draw_row(int i, struct ui_rect area, int selected, int focused
         screen_text(value_col, area.row, bar, sel ? ON_ACCENT : theme_rgb(THEME_ACCENT_TEXT, SETTINGS_CHART_DISCHARGE_RGB), rbg);
         value_col += sizeof bar - 1;
     }
-    screen_text(value_col, area.row, row->val, sel ? ON_ACCENT : settings_report_rgb(row->value_role), rbg);
+    screen_text(value_col, area.row, row->val, sel ? ON_ACCENT : row->value_role ? theme_rgb(row->value_role, settings_legacy_role[row->value_role]) : FG, rbg);
 }
 
 static void hw_ui_sync_app(struct ui_app *app, void *arg)
@@ -1027,7 +1043,7 @@ static const struct ui_app hw_template = {
     .sidebar_count = NHWCATS, .sidebar_label = hw_ui_sidebar_label, .draw_header = hw_ui_draw_spark,
     .wheel_moves_sel = 1, .draw_row = hw_ui_draw_row, .notice = notice, .esc_exits = 1,
     .focus = UI_FOCUS_SIDEBAR, .on_sync = hw_ui_sync_app, .on_tick = hw_ui_on_tick,
-    .on_event = hw_ui_on_event, .on_help = pick_wrap_help,
+    .on_event = hw_ui_on_event,
 };
 
 static void hwinfo_page(void)
@@ -1046,6 +1062,5 @@ static void hwinfo_page(void)
     hw_ui.footer = _("Up/Down: select   Tab: pane   r: refresh   Ctrl+C: copy   Esc: back");
     hw_ui.buttons = btns; hw_ui.nbuttons = sizeof btns / sizeof *btns;
     hw_forget_readings(); hw_populate_category(hw_ui.sidebar_sel);
-    if (ui_app_run(&hw_ui) == UI_FORM_QUIT) closing = 1;
-    else if (!closing) notice[0] = '\0';
+    if (settings_app_run(&hw_ui) != UI_APP_QUIT && !closing) notice[0] = '\0';
 }

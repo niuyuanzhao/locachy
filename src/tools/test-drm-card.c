@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static char sys_drm[sizeof "/tmp/test-drm-card-XXXXXX/sys/class/drm"],
+            dev_dri[sizeof "/tmp/test-drm-card-XXXXXX/dev/dri"];
+#define SCREEN_SYSFS_DRM sys_drm
+#define SCREEN_DEV_DRI dev_dri
 #define monitor_conf(n, o) test_monitor_conf(n, o)
 #define monitor_internal test_monitor_internal
 #define monitor_profiles_select_sysfs test_monitor_profiles_select_sysfs
@@ -184,7 +189,6 @@ int main(void)
     char *root = mkdtemp(tmpl);
     assert(root != NULL);
 
-    char sys_drm[PATH_MAX], dev_dri[PATH_MAX];
     snprintf(sys_drm, sizeof sys_drm, "%s/sys/class/drm", root);
     snprintf(dev_dri, sizeof dev_dri, "%s/dev/dri", root);
     mkdir_p(sys_drm);
@@ -203,7 +207,7 @@ int main(void)
 
     /* 1. Pure-sysfs enumeration */
     struct screen_card_info cards[8];
-    int n = screen_list_cards_from(sys_drm, cards, 8);
+    int n = screen_list_cards(cards, 8);
     CHECK(n == 2);
     if (n == 2) {
         CHECK(strcmp(cards[0].name, "card0") == 0);
@@ -218,101 +222,105 @@ int main(void)
     }
     /* Capacity limit respected */
     struct screen_card_info one[1];
-    CHECK(screen_list_cards_from(sys_drm, one, 1) == 1 && strcmp(one[0].name, "card0") == 0);
-    CHECK(screen_list_cards_from(sys_drm, one, 0) == 0);
+    CHECK(screen_list_cards(one, 1) == 1 && strcmp(one[0].name, "card0") == 0);
+    CHECK(screen_list_cards(one, 0) == 0);
     printf("%s pure-sysfs enumeration (card0=i915 connected=1, card1=nvidia connected=0)\n",
            failures ? "FAIL" : "PASS");
 
     /* 2. Exact name, driver, PCI slot, auto/NULL/empty, case sensitivity, invalid/traversal */
+    char card0[PATH_MAX * 2], card1[PATH_MAX * 2], not_card[PATH_MAX * 2];
+    snprintf(card0, sizeof card0, "%s/card0", dev_dri);
+    snprintf(card1, sizeof card1, "%s/card1", dev_dri);
+    snprintf(not_card, sizeof not_card, "%s/renderD128", dev_dri);
     int before = failures;
-    CHECK(screen_card_matches_from(sys_drm, "card0", "card0") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "/dev/dri/card0", "card0") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "i915") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "/dev/dri/card0", "i915") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "0000:00:02.0") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "/dev/dri/card0", "0000:00:02.0") == 1);
+    CHECK(screen_card_matches("card0", "card0") == 1);
+    CHECK(screen_card_matches(card0, "card0") == 1);
+    CHECK(screen_card_matches("card0", "i915") == 1);
+    CHECK(screen_card_matches(card0, "i915") == 1);
+    CHECK(screen_card_matches("card0", "0000:00:02.0") == 1);
+    CHECK(screen_card_matches(card0, "0000:00:02.0") == 1);
 
     /* card1 must NOT match i915 / card0 / 0000:00:02.0 */
-    CHECK(screen_card_matches_from(sys_drm, "card1", "i915") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "/dev/dri/card1", "i915") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card1", "card0") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card1", "0000:00:02.0") == 0);
+    CHECK(screen_card_matches("card1", "i915") == 0);
+    CHECK(screen_card_matches(card1, "i915") == 0);
+    CHECK(screen_card_matches("card1", "card0") == 0);
+    CHECK(screen_card_matches("card1", "0000:00:02.0") == 0);
 
     /* card1 matches nvidia / card1 / 0000:01:00.0 */
-    CHECK(screen_card_matches_from(sys_drm, "card1", "nvidia") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "card1", "card1") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "card1", "0000:01:00.0") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "nvidia") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "xe") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "amdgpu") == 0);
+    CHECK(screen_card_matches("card1", "nvidia") == 1);
+    CHECK(screen_card_matches("card1", "card1") == 1);
+    CHECK(screen_card_matches("card1", "0000:01:00.0") == 1);
+    CHECK(screen_card_matches("card0", "nvidia") == 0);
+    CHECK(screen_card_matches("card0", "xe") == 0);
+    CHECK(screen_card_matches("card0", "amdgpu") == 0);
 
     /* auto / NULL / empty match any valid card name */
-    CHECK(screen_card_matches_from(sys_drm, "card0", "auto") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "card1", "auto") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "card0", NULL) == 1);
-    CHECK(screen_card_matches_from(sys_drm, "card1", "") == 1);
+    CHECK(screen_card_matches("card0", "auto") == 1);
+    CHECK(screen_card_matches("card1", "auto") == 1);
+    CHECK(screen_card_matches("card0", NULL) == 1);
+    CHECK(screen_card_matches("card1", "") == 1);
 
     /* Case sensitivity */
-    CHECK(screen_card_matches_from(sys_drm, "card0", "I915") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "CARD0") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card1", "NVIDIA") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "AUTO") == 0);
+    CHECK(screen_card_matches("card0", "I915") == 0);
+    CHECK(screen_card_matches("card0", "CARD0") == 0);
+    CHECK(screen_card_matches("card1", "NVIDIA") == 0);
+    CHECK(screen_card_matches("card0", "AUTO") == 0);
 
     /* Invalid / traversal card names and selectors */
-    CHECK(screen_card_matches_from(sys_drm, "../card0", "auto") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "../card0", "card0") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "/tmp/card0", "card0") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "/dev/dri/renderD128", "auto") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "", "auto") == 0);
-    CHECK(screen_card_matches_from(sys_drm, NULL, "auto") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "../card0") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "..") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "i915/foo") == 0);
-    CHECK(screen_card_matches_from(sys_drm, "card0", "i915;rm") == 0);
+    CHECK(screen_card_matches("../card0", "auto") == 0);
+    CHECK(screen_card_matches("../card0", "card0") == 0);
+    CHECK(screen_card_matches("/tmp/card0", "card0") == 0);
+    CHECK(screen_card_matches(not_card, "auto") == 0);
+    CHECK(screen_card_matches("", "auto") == 0);
+    CHECK(screen_card_matches(NULL, "auto") == 0);
+    CHECK(screen_card_matches("card0", "../card0") == 0);
+    CHECK(screen_card_matches("card0", "..") == 0);
+    CHECK(screen_card_matches("card0", "i915/foo") == 0);
+    CHECK(screen_card_matches("card0", "i915;rm") == 0);
     printf("%s card matching (name, driver, pci, auto, case sensitivity, traversal rejection)\n",
            failures == before ? "PASS" : "FAIL");
 
     /* 3. Card path resolution (seat WLR_DRM_DEVICES / matching check) */
     before = failures;
     char out[PATH_MAX];
-    CHECK(screen_select_card_path_from(sys_drm, "i915", out, sizeof out) == 0 &&
-          strcmp(out, "/dev/dri/card0") == 0);
-    CHECK(screen_select_card_path_from(sys_drm, "card0", out, sizeof out) == 0 &&
-          strcmp(out, "/dev/dri/card0") == 0);
-    CHECK(screen_select_card_path_from(sys_drm, "0000:00:02.0", out, sizeof out) == 0 &&
-          strcmp(out, "/dev/dri/card0") == 0);
-    CHECK(screen_select_card_path_from(sys_drm, "nvidia", out, sizeof out) == 0 &&
-          strcmp(out, "/dev/dri/card1") == 0);
-    CHECK(screen_select_card_path_from(sys_drm, "amdgpu", out, sizeof out) < 0);
-    CHECK(screen_select_card_path_from(sys_drm, "auto", out, sizeof out) < 0);
-    CHECK(screen_select_card_path_from(sys_drm, "", out, sizeof out) < 0);
-    CHECK(screen_select_card_path_from(sys_drm, "../card0", out, sizeof out) < 0);
+    CHECK(screen_select_card_path("i915", out, sizeof out) == 0 &&
+          strcmp(out, card0) == 0);
+    CHECK(screen_select_card_path("card0", out, sizeof out) == 0 &&
+          strcmp(out, card0) == 0);
+    CHECK(screen_select_card_path("0000:00:02.0", out, sizeof out) == 0 &&
+          strcmp(out, card0) == 0);
+    CHECK(screen_select_card_path("nvidia", out, sizeof out) == 0 &&
+          strcmp(out, card1) == 0);
+    CHECK(screen_select_card_path("amdgpu", out, sizeof out) < 0);
+    CHECK(screen_select_card_path("auto", out, sizeof out) < 0);
+    CHECK(screen_select_card_path("", out, sizeof out) < 0);
+    CHECK(screen_select_card_path("../card0", out, sizeof out) < 0);
     printf("%s card path selection\n", failures == before ? "PASS" : "FAIL");
 
     /* 4. Render-node selection helper */
     before = failures;
     char expected_r0[PATH_MAX * 2];
     snprintf(expected_r0, sizeof expected_r0, "%s/renderD128", dev_dri);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "i915", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("i915", out, sizeof out) == 0 &&
           strcmp(out, expected_r0) == 0);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "card0", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("card0", out, sizeof out) == 0 &&
           strcmp(out, expected_r0) == 0);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "0000:00:02.0", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("0000:00:02.0", out, sizeof out) == 0 &&
           strcmp(out, expected_r0) == 0);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "auto", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("auto", out, sizeof out) == 0 &&
           strcmp(out, expected_r0) == 0);
     /* No driver list: an explicitly selected card gives its render node,
      * whatever its driver (the decoder checks VA-API at run time). */
     char expected_r1[PATH_MAX * 2];
     snprintf(expected_r1, sizeof expected_r1, "%s/renderD129", dev_dri);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "nvidia", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("nvidia", out, sizeof out) == 0 &&
           strcmp(out, expected_r1) == 0);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "card1", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("card1", out, sizeof out) == 0 &&
           strcmp(out, expected_r1) == 0);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "0000:01:00.0", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("0000:01:00.0", out, sizeof out) == 0 &&
           strcmp(out, expected_r1) == 0);
     /* Invalid selector rejected */
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "../card0", out, sizeof out) < 0);
+    CHECK(screen_render_node_for("../card0", out, sizeof out) < 0);
 
     /* Add card2 = amdgpu and card3 = xe to verify multi-vendor matching and render nodes */
     const char *c2_conns[] = { "DP-2" };
@@ -327,25 +335,25 @@ int main(void)
     char expected_r2[PATH_MAX * 2], expected_r3[PATH_MAX * 2];
     snprintf(expected_r2, sizeof expected_r2, "%s/renderD130", dev_dri);
     snprintf(expected_r3, sizeof expected_r3, "%s/renderD131", dev_dri);
-    CHECK(screen_card_matches_from(sys_drm, "card2", "amdgpu") == 1);
-    CHECK(screen_card_matches_from(sys_drm, "card3", "xe") == 1);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "amdgpu", out, sizeof out) == 0 &&
+    CHECK(screen_card_matches("card2", "amdgpu") == 1);
+    CHECK(screen_card_matches("card3", "xe") == 1);
+    CHECK(screen_render_node_for("amdgpu", out, sizeof out) == 0 &&
           strcmp(out, expected_r2) == 0);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "xe", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("xe", out, sizeof out) == 0 &&
           strcmp(out, expected_r3) == 0);
-    CHECK(screen_list_cards_from(sys_drm, cards, 8) == 4);
+    CHECK(screen_list_cards(cards, 8) == 4);
     /* auto: only a card already driving a screen (card0 first); with no
      * screen connected anywhere no render node is opened. */
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "auto", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("auto", out, sizeof out) == 0 &&
           strcmp(out, expected_r0) == 0);
     char status_path[PATH_MAX * 2];
     snprintf(status_path, sizeof status_path, "%s/card0-eDP-1/status", sys_drm);
     write_file(status_path, "disconnected\n");
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "auto", out, sizeof out) == 0 &&
+    CHECK(screen_render_node_for("auto", out, sizeof out) == 0 &&
           strcmp(out, expected_r3) == 0);
     snprintf(status_path, sizeof status_path, "%s/card3-HDMI-A-3/status", sys_drm);
     write_file(status_path, "disconnected\n");
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "auto", out, sizeof out) < 0);
+    CHECK(screen_render_node_for("auto", out, sizeof out) < 0);
     printf("%s render-node selection (no driver list; auto never wakes an idle card)\n",
            failures == before ? "PASS" : "FAIL");
 

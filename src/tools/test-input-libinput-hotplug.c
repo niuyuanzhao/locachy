@@ -18,7 +18,7 @@
 #define screen_is_extended test_screen_is_extended
 #define screen_output_get test_screen_output_get
 #define screen_desk_count test_screen_desk_count
-#define screen_from_desk test_screen_from_desk
+#define screen_desk_project test_screen_desk_project
 #define screen_hover test_screen_hover
 #define screen_output_cell_at test_screen_output_cell_at
 #define screen_window_top test_screen_window_top
@@ -88,7 +88,8 @@ int screen_output_get(int index, struct screen_output *out)
     return 0;
 }
 int screen_desk_count(void) { return 0; }
-int screen_from_desk(int gx, int gy, int *x, int *y) { (void)gx; (void)gy; (void)x; (void)y; return -1; }
+int screen_desk_project(int to_desk, int x, int y, int *ox, int *oy)
+{ (void)to_desk; (void)x; (void)y; (void)ox; (void)oy; return -1; }
 void screen_hover(int output) { (void)output; }
 int screen_output_cell_at(int output, int lx, int ly, int *col, int *row) { (void)output; screen_cell_at(lx, ly, col, row); return 0; }
 int screen_window_top(void) { return 0; }

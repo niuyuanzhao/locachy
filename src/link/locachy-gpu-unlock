@@ -71,7 +71,7 @@ def mutate(args):
     if installing:
         if not enabled:
             raise ValueError("install target must be 'all' or PCI BDF list, not 'off'")
-        pkg = lsys.env_str("LOCACHY_GPU_UNLOCK_PKG", "/usr/local/bin/locachy-pkg")
+        pkg = os.environ.get("LOCACHY_GPU_UNLOCK_PKG", "/usr/local/bin/locachy-pkg")
         if not os.path.exists(pkg):
             raise RuntimeError(f"{pkg} is missing: kernel headers for DKMS cannot be declared")
         lsys.run_domain_cmd([pkg, "kernel", "headers", "on"])
@@ -79,7 +79,7 @@ def mutate(args):
         if not lock.get("pinned_ref"):
             print(f"locachy-gpu-unlock: upstream.json pins no commit or tag; building the head of "
                   f"{lock['source_authority']} ({lock['branch']}): {lock['packaging_commit']}", file=sys.stderr, flush=True)
-        lsys.run_domain_cmd([lsys.env_str("LOCACHY_GPU_UNLOCK_BUILD", "/usr/local/bin/locachy-build"), "-i", "--local", RECIPE])
+        lsys.run_domain_cmd([os.environ.get("LOCACHY_GPU_UNLOCK_BUILD", "/usr/local/bin/locachy-build"), "-i", "--local", RECIPE])
     packages = recipe_packages() if enabled or removing else ()
     if enabled and (missing := [p for p in packages if not lsys.installed_pkg_version(p, root=root)]):
         if installing:
@@ -95,7 +95,7 @@ def mutate(args):
         lsys.update_manifest(remove=packages, header=MANIFEST_HEADER, root=root)
         if present := [p for p in packages if lsys.installed_pkg_version(p, root=root)]:
             lsys.run_domain_cmd(["pacman", "-Rns", "--noconfirm", *present])
-    boot = lsys.env_str("LOCACHY_GPU_UNLOCK_BOOT", "/usr/local/bin/locachy-boot")
+    boot = os.environ.get("LOCACHY_GPU_UNLOCK_BOOT", "/usr/local/bin/locachy-boot")
     if boot and os.path.exists(boot):
         lsys.run_domain_cmd([boot])
     message = (f"installed and enabled for targets={target}, commit={lock['packaging_commit']}" if installing else

@@ -41,7 +41,6 @@
 #define TAKEOVER_DELAY_MS 200
 static size_t limit = CLIPBOARD_DEFAULT_LIMIT;
 static int transfer_ms = 2000;
-static volatile sig_atomic_t stopping;
 static uint64_t generation;
 static struct wl_display *display;
 static struct wl_registry *registry;
@@ -176,14 +175,14 @@ static void offer_replace(struct offer **slot, struct offer *next)
     free(o);
 }
 
-static void source_drop(struct source *s)
+static void source_drop(void *data, struct ext_data_control_source_v1 *object)
 {
-    if (!s) return;
+    struct source *s = data;
     if (selections[s->selection].source == s) selections[s->selection].source = NULL;
     struct source **p = &sources;
     while (*p && *p != s) p = &(*p)->next;
     if (*p) *p = s->next;
-    ext_data_control_source_v1_destroy(s->object);
+    ext_data_control_source_v1_destroy(object);
     contents_replace(&s->data, NULL);
     free(s);
 }
@@ -200,9 +199,8 @@ static void source_send(void *data, struct ext_data_control_source_v1 *object, c
     sends = send;
 }
 
-static void source_cancelled(void *data, struct ext_data_control_source_v1 *object) { (void)object; source_drop(data); }
 static const struct ext_data_control_source_v1_listener source_listener = {
-    .send = source_send, .cancelled = source_cancelled,
+    .send = source_send, .cancelled = source_drop,
 };
 
 static void publish(int which, int force);
@@ -289,36 +287,33 @@ static void selection_commit(int which, struct contents *next, int present, enum
     }
 }
 
-static void offer_fail(struct selection *sel, const char *msg)
-{
-    offer_replace(&sel->offer, NULL);
-    sel->takeover_at = 0;
-    sel->failed = 1;
-    fprintf(stderr, "clipboard: %s\n", msg);
-}
-
-static void receive_next(int which)
+/* Finish, advance, or abort the offer without replacing saved bytes on error. */
+static void advance_offer(int which, const char *failure)
 {
     struct selection *sel = &selections[which];
     struct offer *o = sel->offer;
     if (!o) return;
-    if (o->index == o->data.count) {
-        selection_commit(which, &o->data, 1, SELECTION_OFFER);
-        return;
-    }
-    int pipefd[2];
-    o->data_fd = memfd_create("clipboard-format", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (o->data_fd >= 0 && pipe2(pipefd, O_CLOEXEC) == 0) {
-        /* Only our read end is nonblocking; the source owns the writer. */
-        o->pipe = pipefd[0];
-        if (fcntl(o->pipe, F_SETFL, O_NONBLOCK) == 0) {
-            ext_data_control_offer_v1_receive(o->object, o->data.formats[o->index].mime, pipefd[1]);
-            close(pipefd[1]);
+    if (!failure) {
+        if (o->index == o->data.count) {
+            selection_commit(which, &o->data, 1, SELECTION_OFFER);
             return;
         }
-        close(pipefd[1]);
+        int pipefd[2];
+        o->data_fd = memfd_create("clipboard-format", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (o->data_fd >= 0 && pipe2(pipefd, O_CLOEXEC) == 0) {
+            /* Only our read end is nonblocking; the source owns the writer. */
+            o->pipe = pipefd[0];
+            int ready = fcntl(o->pipe, F_SETFL, O_NONBLOCK) == 0;
+            if (ready) ext_data_control_offer_v1_receive(o->object, o->data.formats[o->index].mime, pipefd[1]);
+            close(pipefd[1]);
+            if (ready) return;
+        }
+        failure = "cannot allocate a selection transfer";
     }
-    offer_fail(sel, "cannot allocate a selection transfer");
+    offer_replace(&sel->offer, NULL);
+    sel->takeover_at = 0;
+    sel->failed = 1;
+    fprintf(stderr, "clipboard: %s\n", failure);
 }
 
 static void offer_mime(void *data, struct ext_data_control_offer_v1 *object, const char *mime)
@@ -386,7 +381,7 @@ static void new_selection(int which, struct ext_data_control_offer_v1 *object)
     generation++;
     sel->revision++;
     o->until = o->until == 0 ? 0 : base_monotonic_ms() + transfer_ms;
-    receive_next(which);
+    advance_offer(which, NULL);
 }
 
 static void device_selection(void *data, struct ext_data_control_device_v1 *d, struct ext_data_control_offer_v1 *o)
@@ -464,7 +459,7 @@ static void drop_display(void)
         selections[i].published = NULL;
         selections[i].takeover_at = 0;
     }
-    while (sources) source_drop(sources);
+    while (sources) source_drop(sources, sources->object);
     if (device) ext_data_control_device_v1_destroy(device);
     if (manager) ext_data_control_manager_v1_destroy(manager);
     if (seat) wl_seat_destroy(seat);
@@ -509,10 +504,21 @@ static struct held {
 static uint64_t held_generation;
 static int64_t held_until;
 
-static void hold_release(void)
+static void hold_snapshot(int capture)
 {
-    for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) contents_replace(&held[i].saved, NULL);
-    held_until = 0;
+    for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
+        struct selection *sel = &selections[i];
+        if (contents_replace(&held[i].saved, capture ? &sel->saved : NULL) < 0) {
+            hold_snapshot(0); /* A release cannot allocate or fail. */
+            return;
+        }
+        if (capture) {
+            held[i].present = sel->present;
+            held[i].revision = sel->revision;
+        }
+    }
+    if (capture) held_generation = generation;
+    held_until = capture ? base_monotonic_ms() + HOLD_MS : 0;
 }
 
 static void barrier_step(struct client *c)
@@ -536,18 +542,7 @@ static void barrier_step(struct client *c)
                 return;
             }
             c->message.generation = generation;
-            hold_release();
-            int i = 0;
-            for (; i < CLIPBOARD_SELECTIONS; i++) {
-                struct selection *sel = &selections[i];
-                if (contents_replace(&held[i].saved, &sel->saved) < 0) { hold_release(); break; }
-                held[i].present = sel->present;
-                held[i].revision = sel->revision;
-            }
-            if (i == CLIPBOARD_SELECTIONS) {
-                held_generation = generation;
-                held_until = base_monotonic_ms() + HOLD_MS;
-            }
+            hold_snapshot(1);
             client_reply(c, CLIPBOARD_OK, -1);
             return;
         }
@@ -565,11 +560,11 @@ static void barrier_step(struct client *c)
 static void sweep(void)
 {
     int64_t t = base_monotonic_ms();
-    if (held_until && t >= held_until) hold_release();
+    if (held_until && t >= held_until) hold_snapshot(0);
     for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
         struct selection *sel = &selections[i];
         if (sel->offer && t >= sel->offer->until)
-            offer_fail(sel, "selection transfer timed out");
+            advance_offer(i, "selection transfer timed out");
         if (device && sel->takeover_at && t >= sel->takeover_at) {
             sel->takeover_at = 0;
             if (sel->present && !sel->source && !sel->offer && !sel->failed) publish(i, 1);
@@ -606,8 +601,6 @@ static void sweep(void)
         } else p = &c->next;
     }
 }
-
-static void stop(int sig) { (void)sig; stopping = 1; }
 
 int main(int argc, char **argv)
 {
@@ -691,18 +684,17 @@ int main(int argc, char **argv)
     const char *path = getenv("LOCACHY_CLIPBOARD_SOCKET");
     if (!path) path = CLIPBOARD_SOCKET;
     if (path[0] != '/') return 1;
+    const int signals[] = { SIGTERM, SIGINT };
+    int sigfd = base_signalfd_open(signals, sizeof signals / sizeof *signals, 1, NULL);
+    if (sigfd < 0) { perror("clipboard: signalfd"); return 1; }
     mkdir("/run/locachy", 0755);
     int listener = base_unix_listen(path, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
-    if (listener < 0) { perror("clipboard: listen"); return 1; }
+    if (listener < 0) { perror("clipboard: listen"); close(sigfd); return 1; }
     signal(SIGPIPE, SIG_IGN);
-    sigset_t oldmask;
-    const int handled[] = { SIGTERM, SIGINT };
-    int sigfd = base_signalfd_open(handled, sizeof handled / sizeof *handled, 1, &oldmask);
-    struct sigaction sa = { .sa_handler = stop };
-    if (sigfd < 0) { sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); }
     struct pollfd stack_p[32], *heap_p = NULL;
     size_t heap_cap = 0;
-    while (!stopping) {
+    int status = 0;
+    for (;;) {
         if (!display) {
             char sock[PATH_MAX];
             int64_t t = retry.at >= 0 ? base_monotonic_ms() : -1;
@@ -781,7 +773,6 @@ int main(int argc, char **argv)
         }
         const struct base_deadline deadline = { CLOCK_MONOTONIC, next };
         int timeout = next == INT64_MAX ? -1 : base_deadline_left_ms(&deadline);
-        if (sigfd < 0 && (timeout < 0 || timeout > 500)) timeout = 500;
         int ready = poll(p, (nfds_t)n, timeout);
         if (display) {
             int rc = wl_poll_finish(display, p[1].revents, ready);
@@ -790,17 +781,13 @@ int main(int argc, char **argv)
                     ? (wl_display_dispatch_pending(display) < 0 || disconnected)
                     : (p[1].revents & (POLLHUP | POLLERR))))) drop_display();
         }
-        if (ready > 0 && sigfd >= 0) {
-            int got = p[3].revents & POLLIN ? base_signalfd_drain(sigfd, NULL, NULL) : 0;
-            if (got < 0 || (p[3].revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                close(sigfd); sigfd = -1;
-                sigaction(SIGTERM, &sa, NULL);
-                sigaction(SIGINT, &sa, NULL);
-                sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        if (ready > 0 && p[3].revents) {
+            if (!(p[3].revents & POLLIN) || base_signalfd_drain(sigfd, NULL, NULL) < 0) {
+                fprintf(stderr, "clipboard: cannot read termination signals\n");
+                status = 1;
             }
-            if (got > 0) stopping = 1;
+            break;
         }
-        if (stopping) break;
         if (ready > 0) {
             if (p[2].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 display_watch(NULL, 0);
@@ -835,12 +822,12 @@ int main(int argc, char **argv)
                             o->data.formats[o->index++].blob = b;
                             close(o->pipe);
                             o->pipe = -1;
-                            receive_next(j);
+                            advance_offer(j, NULL);
                             break;
                         }
                         free(b);
                     }
-                    offer_fail(sel, "selection transfer failed or exceeded its memory budget");
+                    advance_offer(j, "selection transfer failed or exceeded its memory budget");
                     break;
                 }
             }
@@ -919,7 +906,7 @@ int main(int argc, char **argv)
                         if (hsel->revision == held[k].revision && !hsel->offer && !hsel->failed) continue;
                         selection_commit(k, &held[k].saved, held[k].present, SELECTION_LOCAL);
                     }
-                    hold_release();
+                    hold_snapshot(0);
                     break;
                 case CLIPBOARD_STATUS:
                     c->message.generation = generation;
@@ -948,14 +935,13 @@ int main(int argc, char **argv)
             }
         }
     }
-    if (sigfd >= 0) { close(sigfd); sigprocmask(SIG_SETMASK, &oldmask, NULL); }
     free(heap_p);
     drop_display();
     display_watch(NULL, 0);
     while (clients) { struct client *c = clients; clients = c->next; if (c->fd >= 0) close(c->fd); free(c); }
     while (sends) { struct sending *s = sends; sends = s->next; close(s->fd); blob_drop(s->blob); free(s); }
-    hold_release();
+    hold_snapshot(0);
     for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) contents_replace(&selections[i].saved, NULL);
-    close(listener); unlink(path);
-    return 0;
+    close(listener); unlink(path); close(sigfd);
+    return status;
 }

@@ -104,6 +104,21 @@ assert load_helper(name, extra_dirs=(second,)) is new
                 mock.patch.object(jobs.os, "readlink", lambda p: same[p]):
             self.assertRaises(FileNotFoundError, jobs.execution_mode)
 
+    def test_job_dispatch_never_reroutes_a_refused_submission(self):
+        body, prepare = mock.Mock(return_value=3), mock.Mock(return_value={"args": ("prepared",), "wait": False})
+        with mock.patch.object(jobs, "execution_mode", return_value="job"), mock.patch.object(jobs, "submit") as submit:
+            self.assertEqual(jobs.run_job("fixture", (), body, prepare=prepare), 3)
+            body.assert_called_once_with("job")
+            submit.assert_not_called()
+            prepare.assert_not_called()
+        body.reset_mock()
+        with mock.patch.object(jobs, "execution_mode", return_value="queue"), \
+                mock.patch.object(jobs, "submit", side_effect=RuntimeError("refused")) as submit:
+            with self.assertRaisesRegex(RuntimeError, "refused"):
+                jobs.run_job("fixture", (), body, prepare=prepare)
+            submit.assert_called_once_with("fixture", ("prepared",), wait=False)
+            body.assert_not_called()
+
     def test_chroot_is_explicit_offline(self):
         with mock.patch.object(jobs.os, "stat", side_effect=[types.SimpleNamespace(st_dev=1, st_ino=2),
                                                             types.SimpleNamespace(st_dev=1, st_ino=3)]):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import datetime
+import contextlib
 import errno
 import gettext
 import fcntl
@@ -88,11 +89,6 @@ def env_path(var: str, default: Union[str, os.PathLike[str]], *, must_be_abs=Fal
     return Path(val) if val else Path(default)
 
 
-def env_str(var: str, default: str) -> str:
-    """Return string from environment override var, else default."""
-    return os.environ.get(var, default)
-
-
 def subid_ranges(path: str | os.PathLike[str]) -> list[tuple[str, int, int]]:
     """Read valid owner, start and count entries from a subordinate ID file."""
     try:
@@ -151,19 +147,17 @@ def write_rc_key(key: str, value: Optional[str], *, root: Union[str, os.PathLike
     locachy_config.update(os.path.abspath(rc_p), [(key, value)])
 
 
+def host_hash(short=False):
+    """Canonical SHA-256 of `pacman -Q`, in full or as a 16-character prefix."""
+    digest = hashlib.sha256(subprocess.check_output(["pacman", "-Q"])).hexdigest()
+    return digest[:16] if short else digest
+
+
 def installed_pkg_version(name: str, *, root: Union[str, os.PathLike[str]] = "/",
                           db_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
     """Return installed version for package name in local pacman DB, or ''."""
     import locachy_stack
     return locachy_stack.installed_pkg_version(name, Path(db_path) if db_path is not None else Path(root) / "var/lib/pacman/local")
-
-
-def load_manifest_names(*, root: Union[str, os.PathLike[str]] = "/",
-                        path: Optional[Union[str, os.PathLike[str]]] = None) -> set[str]:
-    """Return the set of package names declared in /etc/locachy/packages."""
-    import locachy_config
-    mf = Path(path) if path is not None else Path(root) / "etc/locachy/packages"
-    return set(locachy_config.manifest_names(mf.read_text(encoding="utf-8", errors="replace"))) if mf.is_file() else set()
 
 
 def update_manifest(*, add: Iterable[str] = (), remove: Iterable[str] = (), header: str = "",
@@ -343,12 +337,12 @@ def command_detail(result) -> str:
     return _("exit {status}").format(status=result.returncode)
 
 
-def capture_tool(cmd, *, input_bytes=None, check=True, timeout=300, err_cls=RuntimeError):
+def capture_tool(cmd, *, input_data=None, text=False, check=True, timeout=300, err_cls=RuntimeError):
     """Run a system tool under LC_ALL=C, reporting the command on failure."""
     argv = [str(arg) for arg in cmd]
     try:
-        return capture_command(argv, input=input_bytes, env=dict(os.environ, LC_ALL="C"),
-                               timeout=timeout, check=check)
+        return capture_command(argv, input_data=input_data, env=dict(os.environ, LC_ALL="C"),
+                               text=text, timeout=timeout, check=check)
     except FileNotFoundError as exc:
         raise err_cls(_("required tool not found: {tool}").format(tool=argv[0])) from exc
     except subprocess.TimeoutExpired as exc:
@@ -404,6 +398,23 @@ def sync_directory(path: Union[str, os.PathLike[str], int], *, nofollow=False, i
             raise
 
 
+LOCACHY_INIT = "/usr/local/lib/locachy/init"
+
+
+def is_host_init_root(*, job_id=None):
+    """Check the LOCachy host. With a job check, return the strict routing mode."""
+    try:
+        same_root = os.path.samestat(os.stat("/"), os.stat("/proc/1/root" if job_id is not None else "/proc/1/root/"))
+        if same_root and job_id is not None and job_id() is not None:
+            return "job"
+        host = same_root and os.readlink("/proc/1/exe").removesuffix(" (deleted)") in (LOCACHY_INIT, "/init")
+    except OSError:
+        if job_id is not None:
+            raise  # An unknown host/job boundary must not permit inline work.
+        host = False
+    return ("queue" if host else "offline") if job_id is not None else host
+
+
 def is_real_host_root(min_range=65536) -> bool:
     """Root with an identity UID mapping covering at least min_range IDs."""
     if os.geteuid() != 0:
@@ -452,12 +463,26 @@ def open_dir_nofollow(base, *parts, err_cls=OSError, search_ancestors=False, pat
         raise
 
 
+def ensure_dir(path, mode, *, owner=None):
+    """Create a directory and set its ownership/mode without following its leaf."""
+    path = Path(path).absolute()
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
+    fd = open_dir_nofollow(path, search_ancestors=True)
+    try:
+        if owner is not None:
+            os.fchown(fd, *owner)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
 def check_trusted_path(path, *, want_dir=False, owners=(0,), forbid_mode=0o022, err_cls=ValueError,
-                       label="path", diagnostic=None):
-    """Check the type, owner and mode without following the final component."""
-    info = os.lstat(path)
+                       label="path", diagnostic=None, gid=None):
+    """Check a path without following its leaf, or inspect an already-open fd."""
+    info = os.fstat(path) if isinstance(path, int) else os.lstat(path)
     if (not (stat.S_ISDIR if want_dir else stat.S_ISREG)(info.st_mode)
-            or info.st_uid not in owners or info.st_mode & forbid_mode):
+            or info.st_uid not in owners or (gid is not None and info.st_gid != gid)
+            or info.st_mode & forbid_mode):
         raise err_cls(diagnostic(info) if diagnostic else f"unsafe {label}: {path}")
     return info
 
@@ -562,12 +587,6 @@ def flock_at(dirfd: int | None, name, spec: LockSpec, *, deadline: float | None 
         raise
 
 
-def simple_flock(path: Union[str, os.PathLike[str]]):
-    """Compatibility entry point; use the shared configuration lock."""
-    from locachy_config import file_lock
-    return file_lock(path)
-
-
 _CGROUP_GONE = (errno.ENOENT, errno.ENODEV)
 
 
@@ -670,6 +689,26 @@ def write_all(fd: int, data: Union[bytes, bytearray, memoryview], *, err_cls: ty
         view = view[n:]
 
 
+@contextlib.contextmanager
+def secret_pipe(secret):
+    """Yield a private EOF-terminated stdin pipe, at most one Linux PIPE_BUF."""
+    data = secret.encode("utf-8") if isinstance(secret, str) else secret
+    if data is not None and not 0 < len(data) <= 4096:
+        raise RuntimeError("passphrase must be 1..4096 UTF-8 bytes")
+    if data is None:
+        yield None
+        return
+    reader, writer = os.pipe()
+    try:
+        try:
+            write_all(writer, data, err_cls=RuntimeError, err_msg="incomplete passphrase input")
+        finally:
+            os.close(writer)
+        yield reader
+    finally:
+        os.close(reader)
+
+
 def read_text_or(path: Union[str, os.PathLike[str]], default: str = "") -> str:
     """Read and strip a small UTF-8 file, returning default on OSError."""
     try:
@@ -744,10 +783,25 @@ def mountinfo_for(path, *, exact=False, mountinfo=None, strict=True, resolve=Tru
     return found
 
 
-def lsblk_devices(columns, *devices, options=("--bytes", "--paths"), fixture=None, output=None) -> list[dict[str, Any]]:
+def findmnt_json(columns, *, mountpoint=None, output=None):
+    """Read an explicit mountpoint or the flat mount table from findmnt."""
+    args = ["findmnt", "--json", *(["--list"] if mountpoint is None else ["--mountpoint", str(mountpoint)]),
+            "--output", columns]
+    return json.loads(output(args) if output is not None else capture_tool(args, timeout=30).stdout)
+
+
+def luks_dump_json(device, *, run=None, default=None):
+    """Read LUKS2 metadata; return default for unsuccessful or empty output."""
+    result = (capture_tool if run is None else run)(
+        ["cryptsetup", "luksDump", "--dump-json-metadata", device], check=False)
+    return json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else default
+
+
+def lsblk_devices(columns, *devices, options=("--bytes", "--paths"), fixture=None, output=None) -> list[dict[str, Any]] | None:
     """Get the lsblk tree for the given columns/options, or load a JSON fixture.
 
-    output(argv) can supply a caller's existing command/error policy.
+    output(argv) can supply a caller's existing command/error policy. None
+    from that callback means the probe is unavailable (not an empty device list).
     """
     if fixture:
         data = json.loads(Path(fixture).read_text(encoding="utf-8"))
@@ -757,6 +811,8 @@ def lsblk_devices(columns, *devices, options=("--bytes", "--paths"), fixture=Non
         args = ["lsblk", "--json", *options, "--output", columns, *map(str, devices)]
         result = (capture_command(args, text=True, timeout=30, env=dict(os.environ, LC_ALL="C")).stdout
                   if output is None else output(args))
+        if result is None:
+            return None
         data = json.loads(result)
     return list(data.get("blockdevices") or [])
 
@@ -919,11 +975,11 @@ def add_subcommands(subparsers, specs):
     return parsers
 
 
-def run_cli(prog: str, func: Callable[..., int], args: Any, *,
+def run_cli(prog: str, func: Callable[..., int], *args: Any,
             exc_types: tuple[type[BaseException], ...] = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)) -> int:
     """Invoke CLI command handler, formatting caught errors to stderr."""
     try:
-        return func(args)
+        return func(*args)
     except exc_types as exc:
-        print(f"{prog}: {exc}", file=sys.stderr)
+        print(f"{prog}: {exc}", file=sys.stderr, flush=True)
         return 1

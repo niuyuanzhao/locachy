@@ -110,12 +110,6 @@ static inline const struct archive_type *archive_type_of(const char *name)
     return NULL;
 }
 
-static inline const char *archive_base_name(const char *path)
-{
-    const char *s = strrchr(path, '/');
-    return s ? s + 1 : path;
-}
-
 /* The folder path is in ("/" for one at the top, "." for a bare name). */
 static inline void archive_dir_of(const char *path, char *out, size_t size)
 {

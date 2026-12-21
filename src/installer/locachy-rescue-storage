@@ -19,10 +19,10 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-for _d in (str(Path(__file__).resolve().parent.parent / "link"), "/usr/local/lib/locachy",
-           "/usr/local/src/locachy/link"):
-    if _d not in sys.path and os.path.isdir(_d):
-        sys.path.append(_d)
+sys.path[:0] = [
+    d for d in (str(Path(__file__).resolve().parent.parent / "link"), "/usr/local/lib/locachy",
+                "/usr/local/src/locachy/link") if d not in sys.path and os.path.isdir(d)
+]
 import locachy_config  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
@@ -167,12 +167,11 @@ class Storage:
             owners = frozenset({os.fstat(self.dir_fd).st_uid})
             self.lock_fd = lsys.flock_at(self.dir_fd, "storage.lock",
                                          lsys.LockSpec(owners=owners, forbidden_mode=forbidden), deadline=0)
-            missing = object()
             d = locachy_config.read_json_record(
-                self.state_path.name, dir_fd=self.dir_fd, default=missing, err_cls=RescueError,
+                self.state_path.name, dir_fd=self.dir_fd, default=None, expect_dict=True, err_cls=RescueError,
                 policy=locachy_config.RecordPolicy(1 << 20, owners, forbidden))
-            if d is not missing:
-                if (not isinstance(d, dict) or d.get("version") != 1
+            if d is not None:
+                if (d.get("version") != 1
                         or not re.fullmatch(r"[0-9a-f]{32}", d.get("session", ""))
                         or not UUID.fullmatch(d.get("uuid", ""))
                         or not isinstance(d.get("device"), str) or not d["device"].startswith("/dev/")

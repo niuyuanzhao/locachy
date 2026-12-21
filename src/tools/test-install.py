@@ -632,6 +632,7 @@ with backend.installation_lock(private=True) as inherited:
         self.assertNotIn("cjk-fonts", d["module_defaults"]["en_US.UTF-8"])
         # The system's host programs first, then the app presets' catalog.
         self.assertEqual(d["containers"], [{"name": "code", "host": True}, {"name": "foot", "host": True},
+                                           {"name": "steam", "host": True},
                                            {"name": "chatgpt", "host": True}, {"name": "firefox", "host": False}])
         self.assertEqual((d["defaults"]["apps_repo"], d["defaults"]["apps_branch"]), (self.APPS_URL, "next"))
         self.assertEqual(d["apps"], {"text": f"{'c' * 12} of {self.APPS_URL} (next)", "not_newest": False})

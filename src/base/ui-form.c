@@ -150,18 +150,13 @@ static int prompt_edit(const struct ui_prompt *p, char *buf, size_t size, void *
     return result;
 }
 
-int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size)
-{
-    return prompt_edit(p, buf, size, p ? p->arg : NULL);
-}
-
 int ui_prompt_ask(const struct ui_prompt *base, const char *title, char *buf, size_t size,
                   unsigned extra_flags)
 {
     struct ui_prompt p = base ? *base : (struct ui_prompt){0};
     p.title = title;
     p.line_flags |= extra_flags;
-    return ui_prompt_line(&p, buf, size);
+    return prompt_edit(&p, buf, size, p.arg);
 }
 
 /* --- Modal button dialog / confirm --- */

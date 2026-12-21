@@ -11,7 +11,6 @@ TPM 1.2 defaults to PCR 0 and uses a locachy-tpm12 LUKS2 token.
 import argparse
 import base64
 import getpass
-from contextlib import contextmanager
 from functools import partial
 import hashlib
 import hmac
@@ -27,31 +26,10 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
 import locachy_config  # noqa: E402
+import locachy_jobs  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
-
 security_helper = partial(lsys.load_helper, "locachy-security", __file__)
-jobs_helper = partial(lsys.load_helper, "locachy_jobs", __file__)
-
-
-@contextmanager
-def ram_input(passphrase):
-    """stdin-compatible anonymous pipe; no interactive secret is argv/env/file."""
-    read_fd, write_fd = os.pipe()
-    os.set_inheritable(read_fd, False)
-    os.set_inheritable(write_fd, False)
-    try:
-        data = passphrase if isinstance(passphrase, bytes) else passphrase.encode("utf-8")
-        if not data or len(data) > 4096:
-            raise RuntimeError("empty or oversized passphrase")
-        lsys.write_all(write_fd, data, err_cls=RuntimeError, err_msg="incomplete passphrase input")
-        os.close(write_fd)
-        write_fd = -1
-        yield read_fd
-    finally:
-        if write_fd >= 0:
-            os.close(write_fd)
-        os.close(read_fd)
 
 
 def find_luks_targets():
@@ -150,13 +128,12 @@ def secure_boot_own(*, db_member_only=False):
 
 
 def luks_meta(dev):
-    p = subprocess.run(["cryptsetup", "luksDump", "--dump-json-metadata", dev], capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError(f"cannot read LUKS metadata from {dev}")
     try:
-        metadata = json.loads(p.stdout)
+        metadata = lsys.luks_dump_json(dev, run=partial(subprocess.run, capture_output=True, text=True, timeout=30))
     except ValueError as error:
         raise RuntimeError(f"invalid LUKS metadata from {dev}") from error
+    if metadata is None:
+        raise RuntimeError(f"cannot read LUKS metadata from {dev}")
     if not isinstance(metadata, dict) or not isinstance(metadata.get("keyslots"), dict) or not isinstance(metadata.get("tokens"), dict):
         raise RuntimeError(f"incomplete LUKS metadata from {dev}")
     return metadata
@@ -290,7 +267,7 @@ def run_cryptenroll(dev, options, unlock, env_extra=None):
     elif unlock[0] == "tpm2":
         command.append("--unlock-tpm2-device=auto")
     elif unlock[0] == "passphrase":
-        with ram_input(unlock[1]) as fd:
+        with lsys.secret_pipe(unlock[1]) as fd:
             return subprocess.run(command + [f"--unlock-key-file=/proc/self/fd/{fd}", dev],
                                   pass_fds=(fd,), env=env, text=True).returncode
     return subprocess.run(command + [dev], env=env, text=True).returncode
@@ -366,7 +343,7 @@ def enroll_tpm12(dev, tpm_dev, passphrase, pcrs):
     raw_key = secrets.token_bytes(32)
     sealed = tpm12_seal_secret(tpm_dev, raw_key, pcrs)
     before_slots = set((luks_meta(dev).get("keyslots") or {}).keys())
-    with ram_input(passphrase) as pwfd, ram_input(raw_key) as nkfd:
+    with lsys.secret_pipe(passphrase) as pwfd, lsys.secret_pipe(raw_key) as nkfd:
         p = subprocess.run(["cryptsetup", "luksAddKey", "--batch-mode",
                             "--key-file", f"/proc/self/fd/{pwfd}", dev, f"/proc/self/fd/{nkfd}"],
                            pass_fds=(pwfd, nkfd))
@@ -604,88 +581,92 @@ def main():
     args = parser.parse_args()
     if args.cmd == "status":
         return cmd_status(args)
-    try:
-        if os.geteuid() != 0:
-            raise RuntimeError("must run as root")
-        jobs = jobs_helper()
-        mode = jobs.execution_mode()
-        if mode == "queue":
-            # The terminal only collects input; all writes and nested rebuilds are jobs.
-            options, secret = [], None
-            if args.cmd == "enroll" and args.pending:
-                if args.pcrs or args.devices or args.passphrase_stdin:
-                    raise RuntimeError("--pending takes no other enrollment options")
-                return jobs.submit("tpm-pending", wait=not args.submit_only, startup_wait=10)
-            if getattr(args, "submit_only", False):
-                raise RuntimeError("--submit-only is for enroll --pending only")
-            if args.cmd in ("enroll", "prepare"):
-                secret = read_passphrase(args.passphrase_stdin)
-                if args.cmd == "enroll" and args.pcrs:
-                    options += ["--pcrs", args.pcrs]
-                options += getattr(args, "devices", [])
-            elif args.cmd == "clear":
-                options = args.devices
-            elif args.cmd == "secure-boot":
-                options = (["--enroll"] if args.enroll else []) + (["--microsoft"] if args.microsoft else [])
-                # Ask on the original terminal before enqueueing, never from the detached runner.
-                if args.enroll and (args.passphrase_stdin or any(device_tpm_tokens(d) for d in find_luks_targets())):
-                    secret = read_passphrase(args.passphrase_stdin)
-                    options.append("--passphrase-stdin")
-            kind = {"enroll": "tpm-enroll", "prepare": "tpm-prepare", "clear": "tpm-clear", "secure-boot": "secure-boot"}[args.cmd]
-            return jobs.submit(kind, options, secret)
-        if getattr(args, "submit_only", False):
-            raise RuntimeError("--submit-only requires the installed system job service")
-        if mode == "offline":
-            print("locachy-tpm: offline root; executing inline", file=sys.stderr)
-        security = security_helper()
-        with locachy_config.file_lock(security.LOCK):
-            if args.cmd in ("enroll", "prepare"):
-                if not (args.cmd == "enroll" and args.pending and pending_request() is None):
-                    security.ensure_tpm_allowed()
-            elif args.cmd == "secure-boot" and args.enroll:
-                if pending_request() is not None or any(device_tpm_tokens(d) for d in find_luks_targets()):
-                    security.ensure_tpm_allowed()
-            if args.cmd == "secure-boot":
-                return cmd_secure_boot(args)
-            if args.cmd == "enroll" and args.pending:
-                return cmd_pending()
-            devs = getattr(args, "devices", None) or find_luks_targets()
-            if not devs:
-                raise RuntimeError("no LUKS2 locachy-crypt partitions found")
-            if args.cmd == "clear":
-                for device in devs:
-                    clear_device_tpm(device)
-                    print(f"Cleared TPM auto-unlock token from {device}")
-                drop_pending()
-                target = boot_target()
-                return 1 if rebuild_boot("--luks") or target else 0
-            if args.cmd != "prepare":
-                ver, tdev = tpm_info()
-                if not ver:
-                    raise RuntimeError("no TPM 2.0 or TPM 1.2 chip found")
-            pw = read_passphrase(args.passphrase_stdin)
-            if args.cmd == "prepare":
-                prepare_pending(devs, dict.fromkeys(devs, ("passphrase", pw)))
-                print("TPM 2.0 unlocking is bound at the first start with Secure Boot on this machine's keys")
-                return 0
-            pcrs = ([] if args.pcrs in ("none", "srk") else
-                    [int(x) for x in args.pcrs.replace("+", ",").split(",") if x.strip()] if args.pcrs else
-                    ([0, 7] if ver == 2 else [0]))
-            own = ver == 2 and secure_boot_own() and not args.pcrs
-            policy = "PCR 7 and the signed PCR 11 policy" if own else f"PCRs: {'+'.join(map(str, pcrs)) or ('0+7' if ver == 2 else 'SRK')}"
+    return lsys.run_cli("locachy-tpm", run_tpm_job, args)
+
+
+def tpm_job_options(args, pending):
+    if pending:
+        if args.pcrs or args.devices or args.passphrase_stdin:
+            raise RuntimeError("--pending takes no other enrollment options")
+        return {"wait": not args.submit_only, "startup_wait": 10}
+    # Collect passphrases at the original terminal, never in the detached runner.
+    options, secret = [], None
+    if getattr(args, "submit_only", False):
+        raise RuntimeError("--submit-only is for enroll --pending only")
+    if args.cmd in ("enroll", "prepare"):
+        secret = read_passphrase(args.passphrase_stdin)
+        if args.cmd == "enroll" and args.pcrs:
+            options.extend(["--pcrs", args.pcrs])
+        options.extend(getattr(args, "devices", []))
+    elif args.cmd == "clear":
+        options.extend(args.devices)
+    elif args.cmd == "secure-boot":
+        options.extend((["--enroll"] if args.enroll else []) + (["--microsoft"] if args.microsoft else []))
+        if args.enroll and (args.passphrase_stdin or any(device_tpm_tokens(d) for d in find_luks_targets())):
+            secret = read_passphrase(args.passphrase_stdin)
+            options.append("--passphrase-stdin")
+    return {"args": options, "secret": secret}
+
+
+def run_tpm_job(args):
+    if os.geteuid() != 0:
+        raise RuntimeError("must run as root")
+    pending = args.cmd == "enroll" and args.pending
+    kind = "tpm-pending" if pending else args.cmd if args.cmd == "secure-boot" else f"tpm-{args.cmd}"
+    return locachy_jobs.run_job(kind, (), partial(run_inline, args), prepare=partial(tpm_job_options, args, pending))
+
+
+def run_inline(args, mode):
+    if getattr(args, "submit_only", False):
+        raise RuntimeError("--submit-only requires the installed system job service")
+    if mode == "offline":
+        print("locachy-tpm: offline root; executing inline", file=sys.stderr)
+    security = security_helper()
+    with locachy_config.file_lock(security.LOCK):
+        if args.cmd in ("enroll", "prepare"):
+            if not (args.cmd == "enroll" and args.pending and pending_request() is None):
+                security.ensure_tpm_allowed()
+        elif args.cmd == "secure-boot" and args.enroll:
+            if pending_request() is not None or any(device_tpm_tokens(d) for d in find_luks_targets()):
+                security.ensure_tpm_allowed()
+        if args.cmd == "secure-boot":
+            return cmd_secure_boot(args)
+        if args.cmd == "enroll" and args.pending:
+            return cmd_pending()
+        devs = getattr(args, "devices", None) or find_luks_targets()
+        if not devs:
+            raise RuntimeError("no LUKS2 locachy-crypt partitions found")
+        if args.cmd == "clear":
             for device in devs:
-                if ver == 2:
-                    enroll_tpm2(device, ("passphrase", pw), None if own else pcrs)
-                else:
-                    enroll_tpm12(device, tdev, pw, pcrs)
-                print(f"Enrolled TPM {'2.0' if ver == 2 else '1.2'} auto-unlock on {device} ({policy})")
-            if ver == 2:
-                drop_pending()
+                clear_device_tpm(device)
+                print(f"Cleared TPM auto-unlock token from {device}")
+            drop_pending()
             target = boot_target()
             return 1 if rebuild_boot("--luks") or target else 0
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"locachy-tpm: {exc}", file=sys.stderr)
-        return 1
+        if args.cmd != "prepare":
+            ver, tdev = tpm_info()
+            if not ver:
+                raise RuntimeError("no TPM 2.0 or TPM 1.2 chip found")
+        pw = read_passphrase(args.passphrase_stdin)
+        if args.cmd == "prepare":
+            prepare_pending(devs, dict.fromkeys(devs, ("passphrase", pw)))
+            print("TPM 2.0 unlocking is bound at the first start with Secure Boot on this machine's keys")
+            return 0
+        pcrs = ([] if args.pcrs in ("none", "srk") else
+                [int(x) for x in args.pcrs.replace("+", ",").split(",") if x.strip()] if args.pcrs else
+                ([0, 7] if ver == 2 else [0]))
+        own = ver == 2 and secure_boot_own() and not args.pcrs
+        policy = "PCR 7 and the signed PCR 11 policy" if own else f"PCRs: {'+'.join(map(str, pcrs)) or ('0+7' if ver == 2 else 'SRK')}"
+        for device in devs:
+            if ver == 2:
+                enroll_tpm2(device, ("passphrase", pw), None if own else pcrs)
+            else:
+                enroll_tpm12(device, tdev, pw, pcrs)
+            print(f"Enrolled TPM {'2.0' if ver == 2 else '1.2'} auto-unlock on {device} ({policy})")
+        if ver == 2:
+            drop_pending()
+        target = boot_target()
+        return 1 if rebuild_boot("--luks") or target else 0
 
 
 if __name__ == "__main__":

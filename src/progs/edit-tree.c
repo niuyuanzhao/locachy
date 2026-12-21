@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #endif
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
 #include <stdio.h>
@@ -128,10 +129,11 @@ void node_expand(struct project *p, struct node *n)
     if (!n->dir) return;
     n->expanded = 1;
     if (n->loaded) return;
+    if (file_as_user(1) < 0) { say("edit: cannot access project: %s", strerror(errno)); return; }
     n->loaded = 1;
     char path[PATH_MAX];
     node_path(p, n, path, sizeof path);
-    file_as_user(1); read_folder(n, path, 1); file_as_user(0);
+    read_folder(n, path, 1); file_as_user(0);
 }
 
 static int project_git_feed(const void *data, size_t n, void *arg) { return conf_buf_add(arg, data, n); }
@@ -201,7 +203,8 @@ static int git_files(struct project *p)
             full[rootlen] = '/';
             memcpy(full + rootlen + 1, entry + 2, len - 2);
             full[rootlen + len - 1] = '\0';
-            file_as_user(1); int there = stat(full, &st) == 0 && S_ISREG(st.st_mode); file_as_user(0);
+            if (file_as_user(1) < 0) { say("edit: cannot check %s: %s", full, strerror(errno)); break; }
+            int there = stat(full, &st) == 0 && S_ISREG(st.st_mode); file_as_user(0);
             if (there) node_walk(NULL, p->top, full + rootlen + 1);
         }
     }
@@ -250,7 +253,7 @@ static void refresh_folder(struct project *p, struct node *n)
  * Do not follow directory symlinks (cycles) or watch repository metadata. */
 static void watch_git_path(const char *path, int root)
 {
-    if (root) file_as_user(1);
+    if (root && file_as_user(1) < 0) { say("edit: cannot watch %s: %s", path, strerror(errno)); return; }
     watch_folder(path);
     DIR *d = opendir(path);
     struct dirent *e;
@@ -299,7 +302,7 @@ struct project *project_for(const char *path)
     struct project *p = calloc(1, sizeof *p);
     if (!p) return NULL;
     base_copy_z(up, sizeof up, dir);
-    file_as_user(1);
+    if (file_as_user(1) < 0) { say("edit: cannot access %s: %s", dir, strerror(errno)); free(p); return NULL; }
     static const char *const markers[] = { ".git", ".svn", ".hg" };
     while (!p->vcs) {
         for (size_t i = 0; i < sizeof markers / sizeof *markers; i++) {
@@ -394,7 +397,10 @@ int project_files(struct project *p, char ***paths, int max, int *truncated)
     if (!p || !p->top) return 0;
     int r;
     if (p->git) r = list_tree(p->top, p->root, 0, &l);
-    else { file_as_user(1); r = list_tree(NULL, p->root, 0, &l); file_as_user(0); }
+    else {
+        if (file_as_user(1) < 0) return -1;
+        r = list_tree(NULL, p->root, 0, &l); file_as_user(0);
+    }
     if (r < 0) { project_files_free(l.paths, l.n); return -1; }
     *paths = l.paths; *truncated = l.truncated;
     return l.n;

@@ -125,7 +125,9 @@ struct wl_layer_ops {
     void (*closed)(struct wl_layer_output *o, void *arg);
 };
 
-enum { WL_LAYER_FRACTIONAL = 1u << 0, WL_LAYER_VIEWPORT = 1u << 1, WL_LAYER_NO_INPUT = 1u << 2 };
+enum { WL_LAYER_FRACTIONAL = 1u << 0, WL_LAYER_VIEWPORT = 1u << 1, WL_LAYER_NO_INPUT = 1u << 2,
+       WL_LAYER_CLIENT_SIZE = 1u << 3, /* configured hook resolves unspecified dimensions */
+       WL_LAYER_DEFER_COMMIT = 1u << 4 }; /* caller sends the first bufferless commit */
 struct wl_layer_spec {
     const char *ns;
     struct wl_output *output; /* NULL lets the compositor choose */
@@ -137,7 +139,7 @@ struct wl_layer_spec {
     void *arg;
 };
 
-/* Open a fresh surface and commit the initial bufferless state. Configure
+/* Open a fresh surface and commit the initial bufferless state unless deferred. Configure
  * is acknowledged here; hooks apply policy, not a second ACK. Objects in
  * g and ops remain live until close. Close does not release o->wl or bg. */
 int wl_layer_surface_open(struct wl_layer_output *o, const struct wl_overlay_globals *g,
@@ -184,20 +186,6 @@ void wl_layer_keyboard_to(struct wl_layer_output *first, struct wl_layer_output 
 struct wl_layer_output *wl_layer_output_of(struct wl_layer_output *first, const struct wl_surface *s);
 
 uint32_t wl_layer_scale(const struct wl_layer_output *o);
-struct wl_layer_frame {
-    struct wl_shm_buf *slot;
-    struct wl_buffer *buffer;
-    uint32_t *px;
-    size_t size;
-    int w, h;
-    struct wl_shm_frame frame;
-};
-/* Configure a paint buffer. With a pair, wait for both frame pacing and an
- * available slot; with NULL, the buffer is released after its single use. */
-int wl_layer_frame_begin(struct wl_layer_output *o, struct wl_layer_frame *f, struct wl_shm *shm,
-                         struct wl_shm_buf *pair, int w, int h, const char *label);
-void wl_layer_frame_end(struct wl_layer_output *o, struct wl_layer_frame *f);
-void wl_layer_frame_cancel(struct wl_layer_output *o, struct wl_shm_buf *pair);
 
 /* Listener data for shared pointer coordinates, focus and cursor. Motion
  * and button policy remain in the application. reset also runs on seat loss. */

@@ -133,6 +133,8 @@ while True:
             self.text = self.text.replace(old, new)
         for name in SERVERS:
             self.text = self.text.replace("/usr/bin/" + name, str(self.bin / name))
+        library = (SOURCE / "link/locachy_rc.sh").read_text()
+        (self.root / "locachy_rc.sh").write_text(library.replace("/dev/kmsg", str(self.kmsg)))
         self.script = self.root / "audio-client"
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.root_runtime), TEST_CALLS=str(self.log),
                         TEST_ENV=str(self.envlog), PATH=str(self.bin) + os.pathsep + os.environ["PATH"])

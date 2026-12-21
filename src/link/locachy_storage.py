@@ -170,6 +170,10 @@ def is_winmaint_partition(node: dict[str, Any], recorded: set[str] | frozenset[s
             or str(node.get("partuuid") or "").lower() in recorded)
 
 
+def holds_winmaint_partition(node):
+    return any(is_winmaint_partition(item) for item in (node, *(node.get("children") or ())))
+
+
 def _drives_dir_path(root: str | os.PathLike[str] | None = None) -> Path:
     live = root is None or str(Path(root)) == "/"
     if live and (env_val := os.environ.get("LOCACHY_DRIVES_DIR", "").strip()):
@@ -689,24 +693,21 @@ def resolve_volume_members(vol: dict[str, Any], *,
 
 # ---- Syscall mount / ~/Drives projection ----
 
+_libc = ctypes.CDLL(None, use_errno=True)
+
+
 def _syscall_mount(source: str | None, target: str, fstype: str | None, flags: int, data: str | None = None) -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
-    libc.mount.restype = ctypes.c_int
-    rc = libc.mount(
-        source.encode("utf-8") if source is not None else None, target.encode("utf-8"),
-        fstype.encode("utf-8") if fstype is not None else None, ctypes.c_ulong(flags),
-        data.encode("utf-8") if data is not None else None,
+    rc = _libc.mount(
+        ctypes.c_char_p(source.encode("utf-8") if source is not None else None), ctypes.c_char_p(target.encode("utf-8")),
+        ctypes.c_char_p(fstype.encode("utf-8") if fstype is not None else None), ctypes.c_ulong(flags),
+        ctypes.c_char_p(data.encode("utf-8") if data is not None else None),
     )
     if rc != 0:
         raise StorageError(f"mount({source!r} -> {target!r}, {fstype!r}): {os.strerror(ctypes.get_errno())}")
 
 
 def _syscall_umount2(target: str, flags: int = UMOUNT_NOFOLLOW) -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]
-    libc.umount2.restype = ctypes.c_int
-    if libc.umount2(target.encode("utf-8"), ctypes.c_int(flags)) != 0:
+    if _libc.umount2(ctypes.c_char_p(target.encode("utf-8")), ctypes.c_int(flags)) != 0:
         raise StorageError(f"umount2({target!r}): {os.strerror(ctypes.get_errno())}")
 
 
@@ -1294,7 +1295,7 @@ def _partition_single_gpt(disk: str, part_name: str, plan: dict[str, Any] | None
     elif shutil.which("sfdisk"):
         bounds = "" if full else f"start={plan['start_lba']}, size={plan['size_sectors']}, "
         script = f'label: gpt\n{bounds}type={GPT_TYPE_LINUX_DATA}, name="{part_name}"\n'
-        _run(["sfdisk", "--wipe", "always", disk], input_bytes=script.encode("utf-8"), check=True, timeout=60)
+        _run(["sfdisk", "--wipe", "always", disk], input_data=script, check=True, timeout=60)
     else:
         raise StorageError("neither sgdisk nor sfdisk is installed for GPT partitioning")
 
@@ -1604,44 +1605,34 @@ def remove_volume(
 # ---- Status & health reporting ----
 
 
-def _parse_btrfs_stats_json(raw: str) -> dict[str, Any] | None:
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None
-    entries = data.get("device-stats") if isinstance(data, dict) else None
-    if not isinstance(entries, list) or not entries:
-        return None
+def _parse_btrfs_stats(raw: str, *, json_format: bool) -> dict[str, Any] | None:
     stats: dict[str, dict[str, int]] = {}
-    total_errors = 0
-    for entry in entries:
-        if not isinstance(entry, dict) or not (dev := str(entry.get("device") or entry.get("devid") or "")):
-            return None
-        counters: dict[str, int] = {}
-        for key in ("write_io_errs", "read_io_errs", "flush_io_errs", "corruption_errs", "generation_errs"):
-            if (val := entry.get(key)) is None:
-                continue
-            try:
-                num = int(val)
-            except (TypeError, ValueError):
+    if json_format:
+        try:
+            data = json.loads(raw)
+            entries = data.get("device-stats") if isinstance(data, dict) else None
+            if not isinstance(entries, list):
                 return None
-            counters[key] = num
-            total_errors += num
-        if not counters:
+            for entry in entries:
+                if not isinstance(entry, dict) or not (dev := str(entry.get("device") or entry.get("devid") or "")):
+                    return None
+                counters = {key: int(entry[key])
+                            for key in ("write_io_errs", "read_io_errs", "flush_io_errs", "corruption_errs", "generation_errs")
+                            if entry.get(key) is not None}
+                if not counters:
+                    return None
+                stats[dev] = counters
+        except (TypeError, ValueError):
             return None
-        stats[dev] = counters
-    return {"devices": stats, "total_errors": total_errors}
+    else:
+        for line in raw.splitlines():
+            if m := re.match(r"^\[([^\]]+)\]\.([A-Za-z0-9_]+)\s+([0-9]+)\s*$", line.strip()):
+                stats.setdefault(m[1], {})[m[2]] = int(m[3])
+    return {"devices": stats, "total_errors": sum(sum(counters.values()) for counters in stats.values())} if stats else None
 
 
-def _parse_btrfs_stats_text(raw: str) -> dict[str, Any] | None:
-    stats: dict[str, dict[str, int]] = {}
-    total_errors = 0
-    for line in raw.splitlines():
-        if m := re.match(r"^\[([^\]]+)\]\.([A-Za-z0-9_]+)\s+([0-9]+)\s*$", line.strip()):
-            val = int(m.group(3))
-            stats.setdefault(m.group(1), {})[m.group(2)] = val
-            total_errors += val
-    return {"devices": stats, "total_errors": total_errors} if stats else None
+_parse_btrfs_stats_json = partial(_parse_btrfs_stats, json_format=True)
+_parse_btrfs_stats_text = partial(_parse_btrfs_stats, json_format=False)
 
 
 def _btrfs_device_stats(mp: Path) -> dict[str, Any] | None:

@@ -188,7 +188,7 @@ static size_t volume_suffix(const char *name)
  * "photos" for photos.tar.gz, photos.7z.001 or photos.part1.rar. */
 static void stem(const char *path, char *out, size_t size)
 {
-    snprintf(out, size, "%s", archive_base_name(path));
+    snprintf(out, size, "%s", base_path_name(path));
     size_t v = volume_suffix(out), n = strlen(out);
     if (v == 4) out[n - 4] = '\0';
     else if (v) memmove(out + n - 4 - v, out + n - 4, 5);
@@ -238,7 +238,7 @@ static void find_volumes(void)
     }
     if (nvols == 0) vols[nvols++] = strdup(archive_path);
     vols[nvols] = NULL;
-    snprintf(raw_entry, sizeof raw_entry, "%s", archive_base_name(archive_path));
+    snprintf(raw_entry, sizeof raw_entry, "%s", base_path_name(archive_path));
     for (int i = 0; compressed[i]; i++) {
         if (archive_ends_with(raw_entry, compressed[i])) {
             raw_entry[strlen(raw_entry) - strlen(compressed[i])] = '\0';
@@ -596,7 +596,7 @@ static int target_path(const struct extract *x, const char *path, int dir, char 
     }
     if (!x->preserve) {
         if (dir) return 0;
-        path = archive_base_name(path);
+        path = base_path_name(path);
     }
     snprintf(out, size, "%s", path);
     return out[0] && strcmp(out, ".") != 0;
@@ -730,7 +730,7 @@ static void op_extract(int argc, char **argv)
             make_sub = 1;
         }
         if (make_sub) {
-            if (!want[0]) snprintf(want, sizeof want, "%s", archive_base_name(archive_path));
+            if (!want[0]) snprintf(want, sizeof want, "%s", base_path_name(archive_path));
             if (archive_suggest_name(dest, want, sub, sizeof sub) < 0) fail("a name or path is too long");
             path_fmt(out_dir, sizeof out_dir, "%s/%s", dest, sub);
             if (mkdir(out_dir, 0755) != 0 && errno != EEXIST) fail("%s: %s", out_dir, strerror(errno));
@@ -912,7 +912,7 @@ static void op_write(int argc, char **argv)
         char ldir[PATH_MAX], canonical[PATH_MAX], lpath[PATH_MAX];
         archive_dir_of(archive_path, ldir, sizeof ldir);
         if (!realpath(ldir, canonical)) fail("%s: %s", ldir, strerror(errno));
-        path_fmt(lpath, sizeof lpath, "%s/%s", !strcmp(canonical, "/") ? "" : canonical, archive_base_name(archive_path));
+        path_fmt(lpath, sizeof lpath, "%s/%s", !strcmp(canonical, "/") ? "" : canonical, base_path_name(archive_path));
         if (!(archive_path = strdup(lpath))) fail("out of memory");
         int folder_lock = open(canonical, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (folder_lock < 0 || flock(folder_lock, LOCK_EX) != 0) fail("%s: cannot lock its folder", canonical);
@@ -926,7 +926,7 @@ static void op_write(int argc, char **argv)
     const struct archive_type *t = NULL;
     if (create) {
         t = archive_type_of(archive_path);
-        if (!t) fail("%s: not a kind of archive that can be written", archive_base_name(archive_path));
+        if (!t) fail("%s: not a kind of archive that can be written", base_path_name(archive_path));
         if (level >= 0 && (level < t->lmin || level > t->lmax))
             fail("compression level %d: not %d to %d", level, t->lmin, t->lmax);
         if (out.vol_size && out.vol_size < 65536) fail("volumes of at least 64 KiB");
@@ -961,7 +961,7 @@ static void op_write(int argc, char **argv)
         archive_dir_of(archive_path, staging, sizeof staging);
         path_fmt(scratch[0], sizeof scratch[0], "%s/.archive-XXXXXX", strcmp(staging, "/") == 0 ? "" : staging);
         if (!mkdtemp(scratch[0])) { scratch[0][0] = '\0'; fail("%s/.archive-XXXXXX: %s", staging, strerror(errno)); }
-        path_fmt(temp_path, sizeof temp_path, "%s/%s", scratch[0], archive_base_name(archive_path));
+        path_fmt(temp_path, sizeof temp_path, "%s/%s", scratch[0], base_path_name(archive_path));
         if (target_existed) {
             int in = open(archive_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
             int fd = open(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -997,10 +997,10 @@ static void op_write(int argc, char **argv)
             if (!(files = calloc((size_t)n, sizeof *files))) fail("out of memory");
             for (int i = 0; i < n; i++) {
                 char link[PATH_MAX], target[PATH_MAX];
-                path_fmt(link, sizeof link, "%s/%s", at, archive_base_name(list[i]));
+                path_fmt(link, sizeof link, "%s/%s", at, base_path_name(list[i]));
                 path_fmt(target, sizeof target, "%s/%s", dir, list[i]);
                 if (symlink(target, link) != 0) fail("%s: %s", link, strerror(errno));
-                if (asprintf(&files[i], "%s/%s", inside, archive_base_name(list[i])) < 0) fail("out of memory");
+                if (asprintf(&files[i], "%s/%s", inside, base_path_name(list[i])) < 0) fail("out of memory");
             }
             dir = scratch[1];
         }
@@ -1046,7 +1046,7 @@ static void op_write(int argc, char **argv)
                 struct stat ost;
                 char odir[PATH_MAX];
                 archive_dir_of(archive_path, odir, sizeof odir);
-                path_fmt(temp_path, sizeof temp_path, "%s/.%s.XXXXXX", odir, archive_base_name(archive_path));
+                path_fmt(temp_path, sizeof temp_path, "%s/.%s.XXXXXX", odir, base_path_name(archive_path));
                 out.fd = mkostemp(temp_path, O_CLOEXEC);
                 if (out.fd < 0) { temp_path[0] = '\0'; fail("%s: %s", odir, strerror(errno)); }
                 if (fstat(out.fd, &ost) == 0) { out.dev = ost.st_dev; out.ino = ost.st_ino; }

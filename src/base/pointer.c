@@ -321,6 +321,7 @@ static void raw_touch_event(enum pointer_raw_kind kind, int32_t slot, double x, 
 }
 
 /* Apply the tablet transition before queuing the tool and its new button state. */
+__attribute__((unused))
 static void raw_tablet_push(struct pointer_raw_event e, enum pointer_tablet_tool tool, uint64_t serial,
                             uint64_t tool_id, uint32_t caps, double x, double y, int ax, int ay, int w, int h)
 {
@@ -337,56 +338,6 @@ static void raw_tablet_push(struct pointer_raw_event e, enum pointer_tablet_tool
     e.slot = -1; e.tool = tool; e.serial = serial; e.tool_id = tool_id;
     e.caps = caps; e.buttons = raw_tablet_buttons;
     raw_push(e, x, y, ax, ay, w, h);
-}
-
-__attribute__((unused))
-static void raw_tablet_proximity(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
-                                 uint32_t caps, int in, double x, double y, int ax, int ay, int w, int h)
-{
-    raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY, .proximity_in = !!in },
-                    tool, serial, tool_id, caps, x, y, ax, ay, w, h);
-}
-
-/* Sample injectors for the non-libinput tests. */
-static void raw_tablet_sample(enum pointer_raw_kind kind, int tip_down, enum pointer_tablet_tool tool,
-                              uint64_t serial, uint64_t tool_id, uint32_t caps, double x, double y,
-                              double pressure, double tilt_x, double tilt_y, double distance, double rotation,
-                              int ax, int ay, int w, int h)
-{
-    raw_tablet_push((struct pointer_raw_event){ .kind = kind, .tip_down = !!tip_down, .pressure = pressure,
-                                                .tilt_x = tilt_x, .tilt_y = tilt_y, .distance = distance,
-                                                .rotation = rotation },
-                    tool, serial, tool_id, caps, x, y, ax, ay, w, h);
-}
-
-__attribute__((unused))
-static void raw_tablet_axis(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
-                            uint32_t caps, double x, double y, double pressure,
-                            double tilt_x, double tilt_y, double distance, double rotation,
-                            int ax, int ay, int w, int h)
-{
-    raw_tablet_sample(POINTER_RAW_TABLET_AXIS, 0, tool, serial, tool_id, caps, x, y,
-                      pressure, tilt_x, tilt_y, distance, rotation, ax, ay, w, h);
-}
-
-__attribute__((unused))
-static void raw_tablet_tip(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
-                           uint32_t caps, int down, double x, double y, double pressure,
-                           double tilt_x, double tilt_y, double distance, double rotation,
-                           int ax, int ay, int w, int h)
-{
-    raw_tablet_sample(POINTER_RAW_TABLET_TIP, down, tool, serial, tool_id, caps, x, y,
-                      pressure, tilt_x, tilt_y, distance, rotation, ax, ay, w, h);
-}
-
-__attribute__((unused))
-static void raw_tablet_button(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
-                              uint32_t caps, uint32_t code, int pressed, double x, double y,
-                              int ax, int ay, int w, int h)
-{
-    raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON, .button = code,
-                                                .button_state = !!pressed },
-                    tool, serial, tool_id, caps, x, y, ax, ay, w, h);
 }
 
 /* The cursor is shown while a mouse is there or a pen near, but not after a
@@ -447,7 +398,7 @@ static void moved_delta(double dx, double dy)
     int w, h, gx, gy;
     if (away) return;
     if (touch_hid) { touch_hid = 0; show_cursor(); }
-    int crossing = !held && screen_desk_count() > 1 && screen_to_desk((int)px, (int)py, &gx, &gy) == 0 &&
+    int crossing = !held && screen_desk_count() > 1 && screen_desk_project(1, (int)px, (int)py, &gx, &gy) == 0 &&
                    screen_desk_foreign(gx, gy);
     if (screen_is_extended()) {
         keep_on_outputs();
@@ -581,8 +532,9 @@ static double touch_pair(double *x, double *y)
     return sqrt(dx * dx + dy * dy);
 }
 
-static void emit_pinch(int x, int y, double metric)
+static void emit_pinch(int x, int y, double metric, int touchpad)
 {
+    if (touchpad) scroll_finish(SCROLL_CANCEL);
     if (!(pinch_last > 0)) return;
     double scale = metric / pinch_last;
     if (fabs(scale - 1) >= PINCH_STEP) {
@@ -641,7 +593,7 @@ static void touch_motion(int slot, double x, double y, double xmm, double ymm)
     }
     if (touch_state == TOUCH_TWO && (slot == touch_first || slot == touch_second)) {
         double distance = touch_pair(&x, &y);
-        emit_pinch((int)x, (int)y, distance);
+        emit_pinch((int)x, (int)y, distance, 0);
     } else if (touch_state != TOUCH_SCROLL || slot != touch_first) {
         return;
     }
@@ -717,14 +669,6 @@ void pointer_drain_touch_timer(void)
     }
 }
 #endif
-
-/* A touchpad pinch: libinput's scale since it began, reported in steps. */
-__attribute__((unused))
-static void pinch(double scale_now)
-{
-    scroll_finish(SCROLL_CANCEL);
-    emit_pinch((int)px, (int)py, scale_now);
-}
 
 /* A swipe of three or more fingers ended: up goes home (as Super+Esc), left
  * and right to the next and previous task; process 1 does it. */
@@ -1085,7 +1029,7 @@ static void handle(struct libinput_event *ev, enum libinput_event_type type)
         else swipe_dx = swipe_dy = 0;
         break;
     case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE:
-        pinch(libinput_event_gesture_get_scale(libinput_event_get_gesture_event(ev)));
+        emit_pinch((int)px, (int)py, libinput_event_gesture_get_scale(libinput_event_get_gesture_event(ev)), 1);
         break;
     case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
     case LIBINPUT_EVENT_GESTURE_SWIPE_END: {
@@ -1188,7 +1132,7 @@ void pointer_came(int gx, int gy)
     int x, y;
     away = 0;
     last_cursor_valid = 0;
-    if (screen_from_desk(gx, gy, &x, &y) == 0) { px = x; py = y; }
+    if (screen_desk_project(0, gx, gy, &x, &y) == 0) { px = x; py = y; }
     show_cursor();
     moved_delta(0, 0);
 }
@@ -1379,33 +1323,29 @@ static int touch_slot(int32_t id)
     return -1;
 }
 
-void pointer_window_touch_down(int slot, int x, int y)
+void pointer_window_touch(enum pointer_touch_ev ev, int slot, int x, int y)
 {
-    if (touch_slot(slot) >= 0) return;
-    int i = 0;
-    while (i < TOUCHES && touches[i].down) i++;
-    if (i == TOUCHES) return;
-    if (timer_fd < 0) timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    touch_ids[i] = slot;
-    /* The compositor supplies pixels, not the device's physical dimensions. */
-    if (touch_state == TOUCH_IDLE) touch_ppmm = 4.0 * screen_scale();
+    if (ev == POINTER_TOUCH_CANCEL) {
+        touch_reset();
+        if (timer_fd >= 0) { close(timer_fd); timer_fd = -1; }
+        timer_armed = 0;
+        return;
+    }
+    int i = touch_slot(slot);
+    if (ev == POINTER_TOUCH_UP) { touch_up(i); return; }
+    if (ev == POINTER_TOUCH_DOWN) {
+        if (i >= 0) return;
+        i = 0;
+        while (i < TOUCHES && touches[i].down) i++;
+        if (i == TOUCHES) return;
+        if (timer_fd < 0) timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        touch_ids[i] = slot;
+        /* The compositor supplies pixels, not the device's physical dimensions. */
+        if (touch_state == TOUCH_IDLE) touch_ppmm = 4.0 * screen_scale();
+    }
     int ty = y >= 0 ? y + screen_window_top() : y;
-    touch_down(i, x, ty, x / touch_ppmm, ty / touch_ppmm);
-}
-
-void pointer_window_touch_motion(int slot, int x, int y)
-{
-    int ty = y >= 0 ? y + screen_window_top() : y;
-    touch_motion(touch_slot(slot), x, ty, x / touch_ppmm, ty / touch_ppmm);
-}
-
-void pointer_window_touch_up(int slot) { touch_up(touch_slot(slot)); }
-
-void pointer_window_touch_cancel(void)
-{
-    touch_reset();
-    if (timer_fd >= 0) { close(timer_fd); timer_fd = -1; }
-    timer_armed = 0;
+    if (ev == POINTER_TOUCH_DOWN) touch_down(i, x, ty, x / touch_ppmm, ty / touch_ppmm);
+    else touch_motion(i, x, ty, x / touch_ppmm, ty / touch_ppmm);
 }
 
 int pointer_window_touch_fd(void) { return timer_fd; }

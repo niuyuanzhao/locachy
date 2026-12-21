@@ -123,6 +123,7 @@ static void record_test(void)
     display_front = NULL;
     search_prev = &tasks[2];
     locked = LOCK_RENDERED;
+    blank_state = BLANK_TRIED | BLANK_DIRECT | BLANK_LOCK_DARK;
     boot_session_done = 1;
     active_at = 12345.5;
     lock_grace_until = -1;
@@ -141,6 +142,8 @@ static void record_test(void)
     fprintf(out, REEXEC_MAGIC " %d\n", REEXEC_VERSION);
     reexec_save(out);
     CHECK(fclose(out) == 0 && text && len > 0);
+    CHECK(text && strstr(text, "g.blank_tried=1\n") && strstr(text, "g.direct_dark=1\n") &&
+          strstr(text, "g.shared_dark=0\n") && strstr(text, "g.lock_in_dark=1\n"));
     const int want[] = { sv[0], sv[1], kb[0], kb[1], pt, pw[0] };
     for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
         int found = 0;
@@ -154,6 +157,7 @@ static void record_test(void)
     memset(&rx, 0, sizeof rx);
     rx.front = rx.search = rx.card = -1;
     locked = LOCK_UNLOCKED;
+    blank_state = BLANK_SHARED; /* all four v1 fields are applied, including zero */
     boot_session_done = next_cgroup = 0;
     active_at = 0;
     swap_dev[0] = upd.restarted[0] = '\0';
@@ -173,6 +177,7 @@ static void record_test(void)
           !strcmp(f->pointer_paths[0], "/dev/input/event7") && f->pointer_kinds == POINTER_MOVING);
     CHECK(rx.nplaces == 2 && !strcmp(rx.places[1].name, "DP-3") && rx.places[1].task == 2 && rx.places[0].task == -1);
     CHECK(!strcmp(rx.focus, "DP-3") && !strcmp(rx.hover, "eDP-1") && rx.search == 2 && rx.front == -1);
+    CHECK(blank_state == (BLANK_TRIED | BLANK_DIRECT | BLANK_LOCK_DARK));
     CHECK(locked == LOCK_RENDERED && boot_session_done == 1 && active_at == 12345.5 && lock_grace_until == -1);
     CHECK(next_cgroup == 9 && !strcmp(swap_dev, "/dev/dm-1") && desktop_generation == 1ULL << 40);
     CHECK(!strcmp(upd.restarted, "network,drives"));
@@ -212,14 +217,37 @@ static void refusal_test(void)
 
 static void child_done(enum update_child kind, int status, int killed, const char *out)
 {
-    upd.child.kind = kind;
-    upd.child.pid = 1 << 30;
-    upd.child.fd = -1;
-    upd.child.phase = killed ? UPDATE_CHILD_TIMEOUT : UPDATE_CHILD_EXITED;
-    upd.child.status = status;
-    snprintf(upd.child.out, sizeof upd.child.out, "%s", out);
-    upd.child.len = strlen(upd.child.out);
-    update_child_step(base_monotonic_ms(), 0);
+    upd.child_kind = kind;
+    upd.child = (struct base_child){ .phase = BC_DONE, .fd = { -1, -1, -1, -1 },
+        .reaped = 1, .status = status, .error = killed ? ETIMEDOUT : 0 };
+    snprintf(upd.child_out, sizeof upd.child_out, "%s", out);
+    upd.child.out_len = strlen(upd.child_out);
+    update_child_step(base_monotonic_ms(), NULL, 0);
+}
+
+/* The main loop can reap SIGCHLD before looking at the readable pipe. */
+static void reaped_output_test(void)
+{
+    int before = failed, fd[2];
+    if (pipe2(fd, O_CLOEXEC | O_NONBLOCK) < 0) {
+        CHECK(0);
+    } else {
+        static const char output[] = "helper failed\n";
+        struct stat pipe_st, after_st;
+        CHECK(fstat(fd[0], &pipe_st) == 0);
+        CHECK(write(fd[1], output, sizeof output - 1) == (ssize_t)sizeof output - 1);
+        close(fd[1]);
+        upd.child_kind = UPDATE_CHILD_CHECK;
+        upd.child = (struct base_child){ .pid = 1 << 30, .phase = BC_RUNNING, .fd = { -1, fd[0], -1, -1 },
+            .reaped = 1, .status = 127 << 8, .spec.out = { .buf = upd.child_out, .cap = sizeof upd.child_out } };
+        upd.state = UPDATE_WAITING_INIT;
+        CHECK(update_child_step(base_monotonic_ms(), NULL, 0) == 1);
+        CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "status 127: helper failed"));
+        int closed = fstat(fd[0], &after_st) < 0 ? errno == EBADF :
+                     (after_st.st_dev != pipe_st.st_dev || after_st.st_ino != pipe_st.st_ino);
+        CHECK(upd.child_kind == UPDATE_CHILD_NONE && upd.child.fd[1] == -1 && closed);
+    }
+    verdict(before, "reaped update child: its status and buffered output survive SIGCHLD before pipe readiness");
 }
 
 /* The new binary's check, and a failed execve: process 1 stays as it was. */
@@ -253,7 +281,9 @@ static void state_file_test(void)
     int before = failed;
     char text[1024] = "";
     struct stat a, b;
-    upd = (struct update){ .state = UPDATE_WAITING_RESTART, .jobs_running = -1, .watch = -1, .child.fd = -1 };
+    memset(&upd, 0, sizeof upd);
+    upd.state = UPDATE_WAITING_RESTART;
+    upd.jobs_running = upd.watch = -1;
     snprintf(upd.restarted, sizeof upd.restarted, "network");
     upd.nprograms = 1;
     snprintf(upd.programs[0].name, sizeof upd.programs[0].name, "firefox");
@@ -374,8 +404,10 @@ static void scan_test(void)
     frames_setup();
     services[0].pid = services[0].tree = child;
     snprintf(update_apply, sizeof update_apply, "all");
-    upd = (struct update){ .state = UPDATE_IDLE, .jobs_running = -1, .watch = -1, .child.fd = -1 };
-    snprintf(upd.child.out, sizeof upd.child.out,
+    memset(&upd, 0, sizeof upd);
+    upd.state = UPDATE_IDLE;
+    upd.jobs_running = upd.watch = -1;
+    snprintf(upd.child_out, sizeof upd.child_out,
              "kernel 0 0 6.1 6.1\ninit 0 0\nstale /svc-net /usr/lib/libssl.so.3\nstale /p1 /usr/bin/term\n"
              "stale /app_firefox /usr/lib/x\nstale " SSH_SESSIONS " /usr/bin/sshd-session\n"
              "stale " COMPUTE_PARENT "/env-a /usr/bin/x\nstale " COMPUTE_PARENT "/podman /usr/bin/catatonit\n"
@@ -389,24 +421,24 @@ static void scan_test(void)
     CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
 
     services[0].state = SERVICE_RUNNING;
-    snprintf(upd.child.out, sizeof upd.child.out, "kernel 1 0 6.1 6.2\ninit 1 0\nstale /svc-bus /usr/bin/dbus-daemon\nend 1 0\n");
+    snprintf(upd.child_out, sizeof upd.child_out, "kernel 1 0 6.1 6.2\ninit 1 0\nstale /svc-bus /usr/bin/dbus-daemon\nend 1 0\n");
     update_scan_done(1, "status 0", base_monotonic_ms());
     CHECK(upd.state == UPDATE_WAITING_RESTART && !strcmp(upd.restart_why, "kernel") && !strcmp(upd.kernel, "6.1 6.2") &&
           !strcmp(upd.installed, "6.2") && !upd.restarted[0]);
-    snprintf(upd.child.out, sizeof upd.child.out, "kernel 0 0 6.1 6.1\ninit 0 0\nstale /svc-bus /usr/bin/dbus-daemon\nend 1 0\n");
+    snprintf(upd.child_out, sizeof upd.child_out, "kernel 0 0 6.1 6.1\ninit 0 0\nstale /svc-bus /usr/bin/dbus-daemon\nend 1 0\n");
     update_scan_done(1, "status 0", base_monotonic_ms());
     CHECK(upd.state == UPDATE_WAITING_RESTART && !strcmp(upd.restart_why, "service:bus") && !upd.kernel[0]);
-    snprintf(upd.child.out, sizeof upd.child.out, "kernel 0 0 6.1 6.1\ninit 1 0\nend 0 0\n");
+    snprintf(upd.child_out, sizeof upd.child_out, "kernel 0 0 6.1 6.1\ninit 1 0\nend 0 0\n");
     update_scan_done(1, "status 0", base_monotonic_ms());
     CHECK(upd.state == UPDATE_WAITING_INIT && !upd.error[0]);
-    snprintf(upd.child.out, sizeof upd.child.out, "kernel -1 %d 6.1 -\ninit 0 0\nend -1 %d\n", ENOENT, EPERM);
+    snprintf(upd.child_out, sizeof upd.child_out, "kernel -1 %d 6.1 -\ninit 0 0\nend -1 %d\n", ENOENT, EPERM);
     update_scan_done(1, "status 0", base_monotonic_ms());
     CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "the update check failed") && !strstr(upd.error, "kernel"));
-    snprintf(upd.child.out, sizeof upd.child.out, "kernel 0 0 6.1 6.1\n");
+    snprintf(upd.child_out, sizeof upd.child_out, "kernel 0 0 6.1 6.1\n");
     update_scan_done(0, "signal 9", base_monotonic_ms());
     CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "did not finish (signal 9)"));
     snprintf(update_apply, sizeof update_apply, "off");
-    snprintf(upd.child.out, sizeof upd.child.out, "kernel 0 0 6.1 6.1\ninit 0 0\nstale /svc-net /x\nend 1 0\n");
+    snprintf(upd.child_out, sizeof upd.child_out, "kernel 0 0 6.1 6.1\ninit 0 0\nstale /svc-net /x\nend 1 0\n");
     update_scan_done(1, "status 0", base_monotonic_ms());
     CHECK(upd.state == UPDATE_SERVICES && !upd.restarted[0] && services[0].state == SERVICE_RUNNING &&
           upd.nprograms == 1 && !strcmp(upd.programs[0].name, "net"));
@@ -444,7 +476,7 @@ static void method_test(void)
     put(KERNEL_SWAP_MARK, text);
     CHECK(update_swap_guard("9.9.9-test") == 0 && access(KERNEL_SWAP_MARK, F_OK) != 0); /* landed */
     put(KERNEL_SWAP_MARK, "release=9.9.9-test\n");
-    snprintf(upd.child.out, sizeof upd.child.out, "kernel 1 0 %s 9.9.9-test\ninit 0 0\nend 0 0\n", u.release);
+    snprintf(upd.child_out, sizeof upd.child_out, "kernel 1 0 %s 9.9.9-test\ninit 0 0\nend 0 0\n", u.release);
     update_scan_done(1, "status 0", base_monotonic_ms());
     CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "instead of 9.9.9-test"));
     unlink(KERNEL_SWAP_MARK);
@@ -480,6 +512,7 @@ int main(int argc, char **argv)
     sigemptyset(&handled);
     record_test();
     refusal_test();
+    reaped_output_test();
     check_test();
     state_file_test();
     blockers_test();

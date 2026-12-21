@@ -230,9 +230,7 @@ fetch() {
 pid= release=()
 layer_claim clash 'layer_exit "$pid" "${release[@]}"' || exit 1
 
-until [ -e "/run/netns/$NS" ]; do
-    idle_wait 1
-done
+until locachy_wait_netns "$NS" 5 1; do :; done
 layer_policy reconcile || exit 1
 locachy_read_rc_state active-front
 wait_policy="$rc_clash_mode:$rc_tor_front"

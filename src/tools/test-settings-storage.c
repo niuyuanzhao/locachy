@@ -12,7 +12,6 @@
 #include <string.h>
 #include <unistd.h>
 
-#define SETTINGS_COMMAND_OUTPUT
 int settings_access(const char *path, int mode);
 int settings_kill(pid_t pid, int sig);
 #define access settings_access
@@ -20,6 +19,10 @@ int settings_kill(pid_t pid, int sig);
 #define main settings_main
 static void settings_signal_programs(const char *comm_name, int sig) { (void)comm_name; (void)sig; }
 #define base_signal_programs settings_signal_programs
+#define SETTINGS_RUN_IO fake_settings_run_io
+static int fake_settings_run_io(char *const argv[], const void *input, size_t input_len,
+                                char *out, size_t size, char *err, size_t err_size,
+                                int timeout, unsigned flags);
 #include "../progs/settings.c"
 #undef base_signal_programs
 #undef main
@@ -152,7 +155,7 @@ void key_close_kept(void) {}
 int key_get(void) { abort(); }
 void say(const char *fmt, ...) { (void)fmt; }
 
-static void command_output(char *const argv[], char *buf, size_t size)
+static void fake_stdout(char *const argv[], char *buf, size_t size)
 {
     buf[0] = '\0';
     if (argv[0] && strcmp(argv[0], LOCACHY_STORAGE) == 0 && argv[1] && strcmp(argv[1], "status") == 0 &&
@@ -165,6 +168,17 @@ static void command_output(char *const argv[], char *buf, size_t size)
                argv[2] && strcmp(argv[2], "--json") == 0 && argv[3] == NULL) {
         snprintf(buf, size, "%s", fake_winmaint_json);
     }
+}
+
+static int fake_settings_run_io(char *const argv[], const void *input, size_t input_len,
+                                char *out, size_t size, char *err, size_t err_size,
+                                int timeout, unsigned flags)
+{
+    if (flags || !out || input || timeout == 30000 || (timeout == 5000 && !strcmp(argv[0], SSH_ADMIN_CMD)))
+        return base_run_io(argv, input, input_len, out, size, err, err_size, timeout, flags);
+    if (err == out && err) { if (size) out[0] = '\0'; return -1; }
+    if (out && size) fake_stdout(argv, out, size);
+    return 0;
 }
 
 int rc_set(const char *name, const char *value)

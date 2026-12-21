@@ -26,11 +26,9 @@ struct replacement {
 int buffer_init(struct buffer *b);
 void buffer_free(struct buffer *b);
 size_t buffer_length(const struct buffer *b);
-/* All of the text replaced by text: 0, or -1 (no memory, nothing changed). */
-int buffer_set(struct buffer *b, const char *text, size_t len);
-/* The same with text, malloc'd, taken over (not copied): 0, or -1 (and
- * text freed). */
-int buffer_take(struct buffer *b, char *text, size_t len);
+/* Replace all text: 0, or -1 (no memory, buffer unchanged). With take set,
+ * text is heap-allocated and this call takes ownership even on failure. */
+int buffer_set(struct buffer *b, const char *text, size_t len, int take);
 int buffer_splice(struct buffer *b, size_t at, size_t remove, const char *text, size_t len);
 /* Many replacements in one pass over the text (replace all): 0, or -1. */
 int buffer_replace_many(struct buffer *b, const struct replacement *r, size_t n);
@@ -48,9 +46,9 @@ size_t buffer_line_start(const struct buffer *b, size_t line);
 size_t buffer_line_length(const struct buffer *b, size_t line); /* without its "\n" */
 size_t buffer_line_of(const struct buffer *b, size_t at);
 
-/* Characters as screen_text reads them: a valid UTF-8 sequence, else one
- * byte (drawn as "?"). text_decode gives the code point and its bytes. */
-uint32_t text_decode(const char *s, size_t len, size_t *bytes);
+/* Characters as screen_text reads them: a complete UTF-8 sequence, else one
+ * byte (drawn as "?"). Gives the code point and its byte count; at the end,
+ * both are zero. */
 uint32_t buffer_char(const struct buffer *b, size_t at, size_t *bytes);
 size_t buffer_next_char(const struct buffer *b, size_t at);
 size_t buffer_prev_char(const struct buffer *b, size_t at);

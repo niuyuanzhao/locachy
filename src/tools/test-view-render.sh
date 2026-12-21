@@ -220,9 +220,11 @@ cat >"$dir/test-view-formats.c" <<'EOF'
  * (as test-view-render does): each one renders, with its text, styles,
  * pictures, outline and links. PASS or FAIL lines; exits 1 on a FAIL. */
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -230,7 +232,8 @@ cat >"$dir/test-view-formats.c" <<'EOF'
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "view-proto.h"
+#include "file-io.h"
+#include "test-view-client.h"
 
 static const char *dir;
 static int sock = -1, failures;
@@ -259,7 +262,7 @@ static struct view_reply call(struct view_request *q, void **data)
         exit(1);
     }
     if (fd >= 0) {
-        void *p = view_map(fd, r.size);
+        void *p = r.size > SIZE_MAX ? NULL : base_memfd_map_sealed(fd, (size_t)r.size, F_SEAL_WRITE, BASE_MEMFD_AT_LEAST);
         if (data && p) {
             *data = malloc(r.size + 1);
             memcpy(*data, p, r.size);
@@ -609,7 +612,7 @@ for build in normal sanitize; do
     gcc $flags $BASE_CFLAGS -I"$src/base/include" -I"$src/base" -DVIEW_RENDER_TEST_PATH="\"$dir/view-render-$build\"" \
         "$src/progs/view-client.c" "$src/tools/test-view-bbox.c" $BASE_TEST_LINK -o "$dir/test-bbox-$build"
     "$dir/test-bbox-$build" "$dir/bbox-$build" || status=1
-    gcc $flags $BASE_CFLAGS -I"$src/progs" -I"$src/base/include" -I"$src/base" \
+    gcc $flags $BASE_CFLAGS -I"$src/tools" -I"$src/progs" -I"$src/base/include" -I"$src/base" \
         -DVIEW_RENDER_TEST_PATH="\"$dir/view-render-$build\"" \
         "$src/progs/view-client.c" "$dir/test-view-formats.c" $BASE_TEST_LINK -o "$dir/test-formats-$build"
     "$dir/test-formats-$build" "$dir/formats" || status=1

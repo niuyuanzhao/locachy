@@ -69,23 +69,16 @@ static int install(struct buffer *b, char *data, size_t len, size_t size)
 int buffer_init(struct buffer *b)
 {
     memset(b, 0, sizeof *b);
-    char *data = malloc(MIN_GAP);
-    return data ? install(b, data, 0, MIN_GAP) : -1;
+    return buffer_set(b, NULL, 0, 0);
 }
 
-int buffer_set(struct buffer *b, const char *text, size_t len)
+int buffer_set(struct buffer *b, const char *text, size_t len, int take)
 {
-    char *data = malloc(len + MIN_GAP);
-    if (!data) return -1;
-    memcpy(data, text, len);
-    return install(b, data, len, len + MIN_GAP);
-}
-
-int buffer_take(struct buffer *b, char *text, size_t len)
-{
-    char *data = realloc(text, len + MIN_GAP);
-    if (!data) { free(text); return -1; }
-    return install(b, data, len, len + MIN_GAP);
+    size_t size = len + MIN_GAP;
+    char *data = size < len ? NULL : take ? realloc((char *)text, size) : malloc(size);
+    if (!data) { if (take) free((char *)text); return -1; }
+    if (!take && len) memcpy(data, text, len);
+    return install(b, data, len, size);
 }
 
 size_t buffer_line_of(const struct buffer *b, size_t at)
@@ -192,24 +185,17 @@ size_t buffer_line_length(const struct buffer *b, size_t line)
     return end - b->line[line];
 }
 
-/* The base library's UTF-8 (base.h): a sequence whose bytes are all there
- * and all continuations, else the one byte as "?". Only the calling
- * convention (a length and a byte count) is edit's. */
-uint32_t text_decode(const char *s, size_t len, size_t *bytes)
-{
-    const unsigned char *start = (const unsigned char *)s, *p = start;
-    uint32_t cp = base_utf8_decode(&p, start + len);
-    *bytes = (size_t)(p - start);
-    return cp;
-}
-
 uint32_t buffer_char(const struct buffer *b, size_t at, size_t *bytes)
 {
-    char s[4];
-    size_t total = buffer_length(b), n = total - at < 4 ? total - at : 4;
-    if (n == 0) { *bytes = 0; return 0; }
-    buffer_copy(b, at, n, s);
-    return text_decode(s, n, bytes);
+    unsigned char s[4];
+    size_t total = buffer_length(b);
+    if (at >= total) { *bytes = 0; return 0; }
+    size_t n = total - at < sizeof s ? total - at : sizeof s;
+    buffer_copy(b, at, n, (char *)s);
+    const unsigned char *p = s;
+    uint32_t cp = base_utf8_decode(&p, s + n);
+    *bytes = (size_t)(p - s);
+    return cp;
 }
 
 size_t buffer_next_char(const struct buffer *b, size_t at) { size_t n; buffer_char(b, at, &n); return at + n; }

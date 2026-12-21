@@ -157,11 +157,26 @@ static int owner_frozen(const struct session_owner *o)
     return cgroup_events_at(o->directory, NULL, &state) < 0 ? -1 : state.frozen != 0;
 }
 
-static void owner_policy(struct session_owner *o)
+enum owner_policy_event { OWNER_BIND, OWNER_REFRESH, OWNER_REVOKE, OWNER_UNLOCK, OWNER_REVOKE_DONE };
+
+static void owner_set_policy(struct session_owner *o, enum owner_policy_event event, double until)
 {
+    if (event == OWNER_UNLOCK || event == OWNER_REVOKE_DONE) o->revoke_deadline = o->revoking = 0;
+    if (event == OWNER_REVOKE_DONE) return; /* Completing revocation does not announce a new policy. */
+    int allowed = event != OWNER_REVOKE && !sessions_locked && !owner_frozen(o) &&
+                  (event != OWNER_REFRESH || !o->revoking);
+    if (event == OWNER_REFRESH && allowed == o->allowed) return;
+    o->allowed = allowed;
+    if (event == OWNER_REFRESH || event == OWNER_REVOKE) o->inhibited = o->cancelled = 0;
+    o->epoch += event != OWNER_BIND;
     char text[96];
     int n = snprintf(text, sizeof text, "policy %llu %d", o->epoch, o->allowed);
     (void)send(o->fd, text, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (event == OWNER_REVOKE) {
+        /* Only a confirmed freeze makes it safe to defer the owner's reply. */
+        o->revoking = owner_frozen(o) <= 0;
+        o->revoke_deadline = o->revoking ? until : 0;
+    }
 }
 
 static void apps_session_close(int owner)
@@ -201,8 +216,7 @@ static void apps_session_bind(int owner, pid_t pid)
     struct session_owner *o = &owners[owner];
     o->pid = pid;
     o->pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
-    o->allowed = !sessions_locked && !owner_frozen(o);
-    owner_policy(o);
+    owner_set_policy(o, OWNER_BIND, 0);
 }
 
 static void owner_read(int i)
@@ -245,8 +259,7 @@ static void owner_read(int i)
     unsigned long long id, epoch;
     char verb[24]; int value, ok = 0;
     if (sscanf(text, "%23s %llu %llu %d%n", verb, &id, &epoch, &value, &end) != 4 || text[end]) return;
-    int allowed = !sessions_locked && !owner_frozen(o) && !o->revoking;
-    if (allowed != o->allowed) { o->allowed = allowed; o->inhibited = o->cancelled = 0; o->epoch++; owner_policy(o); }
+    owner_set_policy(o, OWNER_REFRESH, 0);
     if (!strcmp(verb, "caps")) {
         if (value < -1 || value > 1) return;
         if (epoch == o->epoch && (value < 0 || (o->allowed && o->cancelled)) && can_hold) {
@@ -256,7 +269,7 @@ static void owner_read(int i)
     } else if (value != 0 && value != 1) {
         return;
     } else if (epoch == o->epoch) {
-        if (!strcmp(verb, "cancelled")) { o->cancelled = 1; o->revoking = 0; o->revoke_deadline = 0; ok = 1; }
+        if (!strcmp(verb, "cancelled")) { o->cancelled = 1; owner_set_policy(o, OWNER_REVOKE_DONE, 0); ok = 1; }
         else if (!strcmp(verb, "inhibit") && (!value || (o->allowed && o->cancelled))) { o->inhibited = value; ok = 1; }
         else if (!strcmp(verb, "display") && (value || (o->allowed && o->cancelled))) ok = 1;
     }
@@ -272,12 +285,7 @@ void apps_sessions_revoke(const char *cgroup)
     for (int i = 0; i < MAX_OWNERS; i++) {
         struct session_owner *o = &owners[i];
         if (!o->used || (cgroup && strcmp(cgroup, o->cgroup))) continue;
-        o->inhibited = o->allowed = o->cancelled = 0;
-        o->epoch++;
-        owner_policy(o);
-        /* Only a confirmed freeze makes it safe to defer the owner's reply. */
-        o->revoking = owner_frozen(o) <= 0;
-        o->revoke_deadline = o->revoking ? until : 0;
+        owner_set_policy(o, OWNER_REVOKE, until);
         if (o->revoking) owner_read(i);
     }
 }
@@ -286,13 +294,8 @@ void apps_sessions_locked(int locked)
 {
     sessions_locked = locked;
     if (locked) apps_sessions_revoke(NULL);
-    else for (int i = 0; i < MAX_OWNERS; i++) if (owners[i].used) {
-        owners[i].allowed = !owner_frozen(&owners[i]);
-        owners[i].revoking = 0;
-        owners[i].revoke_deadline = 0;
-        owners[i].epoch++;
-        owner_policy(&owners[i]);
-    }
+    else for (int i = 0; i < MAX_OWNERS; i++)
+        if (owners[i].used) owner_set_policy(&owners[i], OWNER_UNLOCK, 0);
 }
 
 int apps_session_holding(const char *cgroup)
@@ -320,9 +323,7 @@ static struct app *lookup(const char *name)
 static int conf_watch_fd = -1;
 static int run_watch_fd = -1;
 static int conf_dirty = 1;
-static int conf_stat_valid;
-static ino_t conf_ino;
-static struct timespec conf_mtime, conf_ctime;
+static struct stat conf_stat;
 
 static void preset_watch_event(const struct inotify_event *e, void *arg)
 {
@@ -375,16 +376,14 @@ static void discover(void)
     if (watch_step(&conf_watch_fd, APP_CONF, 0)) conf_dirty = 1;
     struct stat st;
     int has_dir = stat(APP_CONF, &st) == 0 && S_ISDIR(st.st_mode);
-    if (conf_watch_fd < 0) {
-        if (has_dir) watch_step(&conf_watch_fd, APP_CONF, 1);
-        if (!has_dir || !conf_stat_valid || st.st_ino != conf_ino ||
-            st.st_mtim.tv_sec != conf_mtime.tv_sec || st.st_mtim.tv_nsec != conf_mtime.tv_nsec ||
-            st.st_ctim.tv_sec != conf_ctime.tv_sec || st.st_ctim.tv_nsec != conf_ctime.tv_nsec)
-            conf_dirty = 1;
-    } else if (has_dir && (!conf_stat_valid || st.st_ino != conf_ino)) {
-        conf_dirty = 1;
-        watch_step(&conf_watch_fd, APP_CONF, 1);
-    } else if (!has_dir && conf_stat_valid) conf_dirty = 1;
+    int unwatched = conf_watch_fd < 0, had_dir = S_ISDIR(conf_stat.st_mode);
+    int replaced = has_dir && (!had_dir || st.st_ino != conf_stat.st_ino);
+    /* With a live watch, stat only tracks directory identity. */
+    int stat_changed = has_dir != had_dir || replaced || (unwatched && (!has_dir ||
+        st.st_mtim.tv_sec != conf_stat.st_mtim.tv_sec || st.st_mtim.tv_nsec != conf_stat.st_mtim.tv_nsec ||
+        st.st_ctim.tv_sec != conf_stat.st_ctim.tv_sec || st.st_ctim.tv_nsec != conf_stat.st_ctim.tv_nsec));
+    if (has_dir && (unwatched || replaced)) watch_step(&conf_watch_fd, APP_CONF, 1);
+    if (stat_changed) conf_dirty = 1;
 
     for (int i = 0; i < count;) {
         struct app *app = &apps[i];
@@ -407,11 +406,7 @@ static void discover(void)
         *app = apps[--count];
     }
     if (!conf_dirty) return;
-    if ((conf_stat_valid = has_dir) != 0) {
-        conf_ino = st.st_ino;
-        conf_mtime = st.st_mtim;
-        conf_ctime = st.st_ctim;
-    }
+    conf_stat = has_dir ? st : (struct stat){0};
     conf_dirty = count < MAX_APPS && base_presets_each(APP_CONF, discover_preset, NULL) < 0;
     if (conf_dirty) say("init: cannot scan %s: %s", APP_CONF, strerror(errno));
 }
@@ -422,6 +417,12 @@ void apps_display_ready(void)
 {
     struct stat st;
     announced = stat(APP_DISPLAY_READY, &st) == 0 ? st.st_ino : 0;
+}
+
+static int app_display_available(void)
+{
+    struct stat st;
+    return announced && access(APP_DISPLAY, F_OK) == 0 && stat(APP_DISPLAY_READY, &st) == 0 && st.st_ino == announced;
 }
 
 /* Wire name, readiness rule and child exits that leave work for the next tick. */
@@ -505,6 +506,12 @@ static const char *const actions[] = {
 static int app_request(struct app *app, enum app_action action, const char *target, int own_tor,
                        const struct cgroup_events *observed, char *why, size_t size);
 
+static void truncate_app_log(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd >= 0) close(fd);
+}
+
 /* Launch a container helper (locachy-app), a native window, or a native freeze/stop job. */
 static pid_t launch(struct app *app, enum app_action action, int starting_native)
 {
@@ -524,10 +531,7 @@ static pid_t launch(struct app *app, enum app_action action, int starting_native
         }
     }
     snprintf(log_path, sizeof log_path, APP_RUN "/%s.log", app->name);
-    if (starting_native) {
-        int fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NONBLOCK, 0600);
-        if (fd >= 0) close(fd);
-    }
+    if (starting_native) truncate_app_log(log_path);
     pid_t pid = fork();
     if (pid != 0) {
         if (!app->native) { app->target[0] = '\0'; app->own_tor = 0; }
@@ -926,11 +930,12 @@ int apps_window_open(const char *program, const char *target, char *why, size_t 
     const struct base_native_program *p = base_native_find(program);
     if (!p) return answer(why, size, -1, "no such window program");
     if (!base_native_validate(p, target, 1)) {
-        if (errno == ENAMETOOLONG) return answer(why, size, -1, "target too long");
-        if (p->target == BASE_NATIVE_PAGE && errno == ENOENT)
-            return answer(why, size, -1, "unknown settings page");
+        int error = errno;
+        const char *reason = error == ENAMETOOLONG ? "target too long" :
+                             error == ENOENT && p->target == BASE_NATIVE_PAGE ? "unknown settings page" :
+                             error == EINVAL && p->target != BASE_NATIVE_NONE ? "invalid target" : NULL;
+        if (reason) return answer(why, size, -1, "%s", reason);
         if (p->target == BASE_NATIVE_NONE) return answer(why, size, -1, "%s takes no target", p->program);
-        if (errno == EINVAL) return answer(why, size, -1, "invalid target");
         return answer(why, size, -1, "%s cannot open %.200s", p->program, target);
     }
     discover();
@@ -1040,10 +1045,8 @@ void apps_tick(void)
         }
         owner_read(i);
         if (!o->used || !o->revoking) continue;
-        if (owner_frozen(o) > 0) {
-            o->revoking = 0;
-            o->revoke_deadline = 0;
-        } else if (o->revoke_deadline > 0 && now >= o->revoke_deadline) {
+        if (owner_frozen(o) > 0) owner_set_policy(o, OWNER_REVOKE_DONE, 0);
+        else if (o->revoke_deadline > 0 && now >= o->revoke_deadline) {
             if (cgroup_write(o->directory, "cgroup.kill", "1") < 0 && errno != ENOENT)
                 say("apps: cannot kill revoked session in %s: %s", o->cgroup, strerror(errno));
             apps_session_close(i);
@@ -1057,10 +1060,7 @@ void apps_tick(void)
         enum phase_check check = phases[app->phase].check;
         int cancel = check == CHECK_CANCEL;
         if (cancel && (app->job.pid || (app->launcher.pid > 0 && cg_read(app).populated != 1))) continue;
-        struct stat dst;
-        int disp_ok = announced && access(APP_DISPLAY, F_OK) == 0 && stat(APP_DISPLAY_READY, &dst) == 0 &&
-                      dst.st_ino == announced;
-        if (cancel || (check == CHECK_DISPLAY && disp_ok)) {
+        if (cancel || (check == CHECK_DISPLAY && app_display_available())) {
             app->phase = cancel ? APP_STOPPING : APP_STARTING; /* keep the original deadline */
             enum app_action action = cancel ? APP_ACT_STOP : app->target[0] ? APP_ACT_OPEN : APP_ACT_START;
             pid_t pid = launch(app, action, !cancel && app->native != NULL);
@@ -1201,12 +1201,10 @@ static int app_request(struct app *app, enum app_action action, const char *targ
             unlink(path);
             if (!target) {
                 snprintf(path, sizeof path, APP_RUN "/%s.log", app->name);
-                int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NONBLOCK, 0600);
-                if (fd >= 0) close(fd);
+                truncate_app_log(path);
             }
         }
-        struct stat dst;
-        if (!(announced && access(APP_DISPLAY, F_OK) == 0 && stat(APP_DISPLAY_READY, &dst) == 0 && dst.st_ino == announced)) {
+        if (!app_display_available()) {
             app->error[0] = '\0';
             set_phase(app, APP_WAIT_DISPLAY, 25);
             return answer(why, size, 0, "start accepted");

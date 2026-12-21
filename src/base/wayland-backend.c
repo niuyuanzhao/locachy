@@ -83,6 +83,7 @@ static struct backend_state {
     struct wl_seat *seat;
 
     struct wl_layer_output content;  /* shared surface, scale and frame ownership */
+    struct wl_overlay_globals layer_globals;
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *toplevel;
     struct zxdg_toplevel_decoration_v1 *decoration;
@@ -110,7 +111,6 @@ static struct backend_state {
     double close_read_at;     /* when the program read the last K_CLOSE */
     int pending_w, pending_h, bounds_w, bounds_h, logical_w, logical_h, pixel_w, pixel_h;
     int integer_scale, buffer_scale_set;
-    uint32_t fractional_scale120;
     double scale;
     unsigned events;          /* what a caller would see changed: keys, pointer, size, close */
 
@@ -297,8 +297,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
             /* Modifiers arrive after the key; include the pressed key's
              * modifier role for local modifier-only bindings. */
             int held = w.mods | keys_sym_modifier(sym);
-            int action = keys_match_action((int)code, !!(held & KEYS_CTRL), !!(held & KEYS_ALT),
-                                           !!(held & KEYS_SHIFT), !!(held & KEYS_META));
+            int action = keys_action_for(-1, (int)code, held);
             local = key_action_is_system(action);
         }
         raw_key(code, sym, (uint32_t)down, local);
@@ -458,9 +457,6 @@ static void pointer_axis_value120(void *data, struct wl_pointer *p, uint32_t axi
     w.axis.v120[idx] += value120;
 }
 
-static void pointer_axis_direction(void *data, struct wl_pointer *p, uint32_t axis, uint32_t direction)
-{ (void)data; (void)p; (void)axis; (void)direction; }
-
 /* One frame's scrolling: a wheel's in its own steps (high resolution ones
  * as parts), a touchpad's or TrackPoint's in SCROLL_PIXELS a step. */
 static void pointer_frame(void *data, struct wl_pointer *p)
@@ -486,7 +482,7 @@ static const struct wl_pointer_listener pointer_listener = {
     .enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion, .button = pointer_button,
     .axis = pointer_axis, .frame = pointer_frame, .axis_source = pointer_axis_source,
     .axis_stop = pointer_axis_stop, .axis_discrete = pointer_axis_discrete,
-    .axis_value120 = pointer_axis_value120, .axis_relative_direction = pointer_axis_direction,
+    .axis_value120 = pointer_axis_value120,
 };
 
 static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t time,
@@ -495,14 +491,14 @@ static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t
     (void)data; (void)t; (void)time;
     if (surface != w.content.surf) return;
     w.button_serial = serial;
-    pointer_window_touch_down(id, picture_coord(x, w.logical_w, w.pixel_w), picture_coord(y, w.logical_h, w.pixel_h));
+    pointer_window_touch(POINTER_TOUCH_DOWN, id, picture_coord(x, w.logical_w, w.pixel_w), picture_coord(y, w.logical_h, w.pixel_h));
     w.events++;
 }
 
 static void touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
     (void)data; (void)t; (void)time;
-    pointer_window_touch_motion(id, picture_coord(x, w.logical_w, w.pixel_w), picture_coord(y, w.logical_h, w.pixel_h));
+    pointer_window_touch(POINTER_TOUCH_MOVE, id, picture_coord(x, w.logical_w, w.pixel_w), picture_coord(y, w.logical_h, w.pixel_h));
     w.events++;
 }
 
@@ -510,20 +506,15 @@ static void touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t t
 {
     (void)data; (void)t; (void)time;
     w.button_serial = serial;
-    pointer_window_touch_up(id);
+    pointer_window_touch(POINTER_TOUCH_UP, id, 0, 0);
     w.events++;
 }
 
-static void touch_unfocus(void) { pointer_window_touch_cancel(); w.events++; }
+static void touch_unfocus(void) { pointer_window_touch(POINTER_TOUCH_CANCEL, 0, 0, 0); w.events++; }
 static void touch_cancel(void *data, struct wl_touch *t) { (void)data; (void)t; touch_unfocus(); }
-static void touch_shape(void *data, struct wl_touch *t, int32_t id, wl_fixed_t major, wl_fixed_t minor)
-{ (void)data; (void)t; (void)id; (void)major; (void)minor; }
-static void touch_orientation(void *data, struct wl_touch *t, int32_t id, wl_fixed_t orientation)
-{ (void)data; (void)t; (void)id; (void)orientation; }
 
 static const struct wl_touch_listener touch_listener = {
-    .down = touch_down, .motion = touch_motion, .up = touch_up, .frame = wl_noop_touch_frame,
-    .cancel = touch_cancel, .shape = touch_shape, .orientation = touch_orientation,
+    .down = touch_down, .motion = touch_motion, .up = touch_up, .cancel = touch_cancel,
 };
 
 
@@ -539,7 +530,7 @@ static void apply_size(void)
     int lh = w.pending_h > 0 ? w.pending_h : w.logical_h;
     if (lw <= 0) lw = base_clamp(w.bounds_w > 0 ? w.bounds_w : DEFAULT_W, 1, w.floating ? FLOAT_W : DEFAULT_W);
     if (lh <= 0) lh = base_clamp(w.bounds_h > 0 ? w.bounds_h : DEFAULT_H, 1, w.floating ? FLOAT_H : DEFAULT_H);
-    uint32_t scale120 = w.content.viewport && w.fractional_scale120 ? w.fractional_scale120 : (uint32_t)w.integer_scale * 120;
+    uint32_t scale120 = w.content.viewport && w.content.scale120 ? w.content.scale120 : (uint32_t)w.integer_scale * 120;
     if (scale120 < 60 || scale120 > 960) scale120 = 120;
     double s = scale120 / 120.0;
     int pw = base_clamp(wl_scale_pixels(lw, scale120), 1, MAX_SIDE);
@@ -555,17 +546,12 @@ static void apply_size(void)
     w.events++;
 }
 
-static void toplevel_configure(void *data, struct xdg_toplevel *toplevel, int32_t width, int32_t height,
-                               struct wl_array *states)
-{ (void)data; (void)toplevel; (void)states; w.pending_w = width; w.pending_h = height; }
-
 /* The close button or the compositor's close binding: K_CLOSE for the
  * program's own quit, once while it waits to be read. Asked again within
  * CLOSE_AGAIN_S of the program reading it, with no key_close_kept() since,
  * the program does not know K_CLOSE (or is stuck): it ends, as before. */
-static void toplevel_close(void *data, struct xdg_toplevel *toplevel)
+static void toplevel_close(void)
 {
-    (void)data; (void)toplevel;
     if (w.close_state == CLOSE_QUEUED) return;
     if (w.close_state == CLOSE_READ && base_monotonic() - w.close_read_at < CLOSE_AGAIN_S) {
         w.closed = 1; w.events++;
@@ -580,69 +566,69 @@ static void decoration_configure(void *data, struct zxdg_toplevel_decoration_v1 
 
 static const struct zxdg_toplevel_decoration_v1_listener decoration_listener = { .configure = decoration_configure };
 
-static void toplevel_bounds(void *data, struct xdg_toplevel *toplevel, int32_t width, int32_t height)
-{ (void)data; (void)toplevel; w.bounds_w = width > 0 ? width : 0; w.bounds_h = height > 0 ? height : 0; }
-
-static void toplevel_capabilities(void *data, struct xdg_toplevel *toplevel, struct wl_array *caps)
-{ (void)data; (void)toplevel; (void)caps; }
-
-static const struct xdg_toplevel_listener toplevel_listener = {
-    .configure = toplevel_configure, .close = toplevel_close,
-    .configure_bounds = toplevel_bounds, .wm_capabilities = toplevel_capabilities,
-};
+static int toplevel_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                          union wl_argument *a)
+{
+    (void)impl; (void)target; (void)msg;
+    switch (opcode) {
+    case 0: w.pending_w = a[0].i; w.pending_h = a[1].i; break; /* configure */
+    case 1: toplevel_close(); break;
+    case 2: /* configure_bounds */
+        w.bounds_w = a[0].i > 0 ? a[0].i : 0;
+        w.bounds_h = a[1].i > 0 ? a[1].i : 0;
+        break;
+    }
+    return 0;
+}
 
 static void surface_configure(void *data, struct xdg_surface *surface, uint32_t serial)
 { (void)data; xdg_surface_ack_configure(surface, serial); w.configured = 1; apply_size(); }
 
 static const struct xdg_surface_listener surface_listener = { .configure = surface_configure };
 
-static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls, uint32_t serial,
-                            uint32_t width, uint32_t height)
+static void layer_configured(struct wl_layer_output *o, int resized, void *arg)
 {
-    (void)data;
-    zwlr_layer_surface_v1_ack_configure(ls, serial);
-    w.pending_w = (int)width; w.pending_h = (int)height;
+    (void)resized; (void)arg;
+    w.pending_w = (int)o->w; w.pending_h = (int)o->h;
     w.configured = 1;
     apply_size();
 }
 
-static void layer_closed(void *data, struct zwlr_layer_surface_v1 *ls) { (void)data; (void)ls; w.closed = 1; w.events++; }
+static void layer_scaled(struct wl_layer_output *o, void *arg)
+{ (void)o; (void)arg; if (w.configured) apply_size(); }
 
-static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
-    .configure = layer_configure, .closed = layer_closed,
-};
+static void layer_closed(struct wl_layer_output *o, void *arg)
+{ (void)o; (void)arg; w.closed = 1; w.events++; }
 
 static void wm_ping(void *data, struct xdg_wm_base *base, uint32_t serial) { (void)data; xdg_wm_base_pong(base, serial); }
 
 static const struct xdg_wm_base_listener wm_listener = { .ping = wm_ping };
 
 static void preferred_scale(void *data, struct wp_fractional_scale_v1 *object, uint32_t scale)
-{ (void)data; (void)object; w.fractional_scale120 = scale; if (w.configured) apply_size(); }
+{ (void)data; (void)object; w.content.scale120 = scale; if (w.configured) apply_size(); }
 
 static const struct wp_fractional_scale_v1_listener fractional_listener = { .preferred_scale = preferred_scale };
 
-static void surface_enter(void *data, struct wl_surface *s, struct wl_output *o)
-{ (void)data; (void)s; (void)o; }
-
-static void surface_buffer_scale(void *data, struct wl_surface *surface, int32_t factor)
+static int surface_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                         union wl_argument *a)
 {
-    (void)data; (void)surface;
-    w.integer_scale = factor >= 1 && factor <= 8 ? factor : 1;
-    if (w.configured) apply_size();
+    (void)impl; (void)target; (void)msg;
+    if (opcode == 2) { /* wl_surface.preferred_buffer_scale */
+        int32_t factor = a[0].i;
+        w.integer_scale = factor >= 1 && factor <= 8 ? factor : 1;
+        if (w.configured) apply_size();
+    }
+    return 0;
 }
 
-static void surface_buffer_transform(void *data, struct wl_surface *s, uint32_t transform)
-{ (void)data; (void)s; (void)transform; }
-
-static const struct wl_surface_listener surface_events = {
-    .enter = surface_enter, .leave = surface_enter,
-    .preferred_buffer_scale = surface_buffer_scale, .preferred_buffer_transform = surface_buffer_transform,
-};
-
-static void registry_global(void *data, struct wl_registry *registry, uint32_t name, const char *interface,
-                            uint32_t version)
+static int registry_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                          union wl_argument *a)
 {
-    (void)data;
+    (void)impl; (void)msg;
+    if (opcode != 0) return 0; /* wl_registry.global */
+    struct wl_registry *registry = target;
+    uint32_t name = a[0].u, version = a[2].u;
+    const char *interface = a[1].s;
     static const struct { const struct wl_interface *type; uint32_t max; void *slot; const void *listener; } globals[] = {
         { &wl_compositor_interface, 6, &w.compositor, NULL },
         { &wl_shm_interface, 1, &w.shm, NULL },
@@ -665,12 +651,8 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         break;
     }
     wl_data_global(registry, name, interface, version);
+    return 0;
 }
-
-static void registry_remove(void *data, struct wl_registry *registry, uint32_t name)
-{ (void)data; (void)registry; (void)name; }
-
-static const struct wl_registry_listener registry_listener = { .global = registry_global, .global_remove = registry_remove };
 
 /* ---- buffers and frames ---- */
 
@@ -792,7 +774,8 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         theme_reload(); /* arm first so a concurrent save cannot be missed */
     }
     w.registry = wl_display_get_registry(w.display);
-    wl_registry_add_listener(w.registry, &registry_listener, NULL);
+    if (!w.registry || wl_proxy_add_dispatcher((struct wl_proxy *)w.registry, registry_event, NULL, NULL) < 0)
+        goto fail;
     const char *fl = getenv("LOCACHY_WINDOW_FLOATING");
     w.floating = fl && strcmp(fl, "1") == 0;
     if (wl_display_roundtrip(w.display) < 0 || !w.compositor || !w.shm ||
@@ -800,25 +783,26 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         say("window: the compositor lacks wl_compositor 4, wl_shm or shell");
         goto fail;
     }
-    w.content.surf = wl_scaled_surface_create(w.compositor, w.fractional, w.viewporter,
-                                              &w.content.fscale, &w.content.viewport, &fractional_listener, NULL, 1);
-    if (!w.content.surf) goto fail;
-    if (wl_surface_get_version(w.content.surf) >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION)
-        wl_surface_add_listener(w.content.surf, &surface_events, NULL);
     const char *title = getenv("LOCACHY_WINDOW_TITLE"), *app_id = getenv("LOCACHY_WINDOW_APP_ID");
     if (w.floating && w.layer_shell) {
-        /* Centered always-on-top overlay on the focused output (anchor 0 = centered),
-         * with exclusive keyboard focus so typing starts immediately without a click. */
-        w.content.layer = zwlr_layer_shell_v1_get_layer_surface(
-            w.layer_shell, w.content.surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
-            app_id && *app_id ? app_id : "locachy");
-        zwlr_layer_surface_v1_set_size(w.content.layer, FLOAT_W, FLOAT_H);
-        zwlr_layer_surface_v1_set_anchor(w.content.layer, 0);
-        zwlr_layer_surface_v1_set_exclusive_zone(w.content.layer, 0);
-        zwlr_layer_surface_v1_set_keyboard_interactivity(
-            w.content.layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
-        zwlr_layer_surface_v1_add_listener(w.content.layer, &layer_surface_listener, NULL);
+        /* Centered on the focused output, with immediate keyboard focus. */
+        static const struct wl_layer_ops ops = { .configured = layer_configured, .scaled = layer_scaled, .closed = layer_closed };
+        w.layer_globals = (struct wl_overlay_globals){ .compositor = w.compositor, .layer_shell = w.layer_shell,
+            .scale_mgr = w.fractional, .viewporter = w.viewporter };
+        const struct wl_layer_spec spec = { .ns = app_id && *app_id ? app_id : "locachy",
+            .layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, .width = FLOAT_W, .height = FLOAT_H,
+            .keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE,
+            .flags = WL_LAYER_FRACTIONAL | WL_LAYER_VIEWPORT | WL_LAYER_CLIENT_SIZE | WL_LAYER_DEFER_COMMIT,
+            .ops = &ops };
+        if (wl_layer_surface_open(&w.content, &w.layer_globals, &spec) < 0) {
+            say("window: cannot open the floating layer surface: %s", strerror(errno));
+            goto fail;
+        }
+        w.content.scale120 = 0; /* until preferred_scale, use the surface integer scale */
     } else {
+        w.content.surf = wl_scaled_surface_create(w.compositor, w.fractional, w.viewporter,
+                                                  &w.content.fscale, &w.content.viewport, &fractional_listener, NULL, 1);
+        if (!w.content.surf) goto fail;
         if (w.floating) {
             say("window: LOCACHY_WINDOW_FLOATING=1, but the compositor has no zwlr_layer_shell_v1: "
                 "an ordinary window with the compositor's frame instead of an overlay");
@@ -826,7 +810,8 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         w.xdg_surface = xdg_wm_base_get_xdg_surface(w.wm_base, w.content.surf);
         xdg_surface_add_listener(w.xdg_surface, &surface_listener, NULL);
         w.toplevel = xdg_surface_get_toplevel(w.xdg_surface);
-        xdg_toplevel_add_listener(w.toplevel, &toplevel_listener, NULL);
+        if (!w.toplevel || wl_proxy_add_dispatcher((struct wl_proxy *)w.toplevel, toplevel_event, NULL, NULL) < 0)
+            goto fail;
         /* The compositor's frame (title, close and maximize buttons): labwc draws
          * none for an xdg window that does not ask for it. Asked before the
          * first commit, so the first configure already has it. */
@@ -839,6 +824,8 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         xdg_toplevel_set_app_id(w.toplevel, app_id && *app_id ? app_id : "locachy");
         xdg_toplevel_set_min_size(w.toplevel, 320, 200);
     }
+    if (wl_surface_get_version(w.content.surf) >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION &&
+        wl_proxy_add_dispatcher((struct wl_proxy *)w.content.surf, surface_event, NULL, NULL) < 0) goto fail;
     if (w.seat) wl_data_init(w.display, w.seat, w.content.surf);
     wl_surface_commit(w.content.surf); /* no buffer: asks for the first configure */
     struct base_deadline dl = { .clock = CLOCK_MONOTONIC, .at_ms = base_monotonic_ms() + 10000 };
@@ -940,9 +927,9 @@ void wl_backend_close(void)
         else wl_proxy_destroy((struct wl_proxy *)w.layer_shell);
     }
     if (w.wm_base) xdg_wm_base_destroy(w.wm_base);
-    if (w.shm) wl_shm_destroy(w.shm);
-    if (w.compositor) wl_compositor_destroy(w.compositor);
-    if (w.registry) wl_registry_destroy(w.registry);
+    void *globals[] = { w.shm, w.compositor, w.registry };
+    for (size_t i = 0; i < sizeof globals / sizeof *globals; i++)
+        if (globals[i]) wl_proxy_destroy(globals[i]);
     if (w.display) wl_display_disconnect(w.display);
     if (w.repeat_fd >= 0) close(w.repeat_fd);
     if (w.theme_fd >= 0) close(w.theme_fd);

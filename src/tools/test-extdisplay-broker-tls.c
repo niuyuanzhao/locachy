@@ -38,6 +38,7 @@
 #include <openssl/ssl.h>
 
 #include "../progs/extdisplay-broker.h"
+#include "../progs/extdisplay-broker-protocol.h"
 #include "../progs/extdisplay-pair.h"
 #include "config.h"
 #include "exec.h"
@@ -60,41 +61,6 @@ static void check_in(const char *group, int ok, const char *what)
 static void check(int ok, const char *what)
 {
     check_in("code", ok, what);
-}
-
-/* Test reference for the Mac sender's normalization and trailing bits. */
-static int extdisplay_broker_code_decode(const char *text, size_t length, unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES])
-{
-    unsigned char output[EXTDISPLAY_BROKER_KEY_BYTES];
-    uint32_t accumulator = 0;
-    int pending = 0, symbols = 0, count = 0, status = -1;
-    if (!text || !key) return -1;
-    for (size_t i = 0; i < length; i++) {
-        unsigned char byte = (unsigned char)text[i];
-        uint32_t value;
-        if (byte == '-' || byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n') continue;
-        if (byte >= 'A' && byte <= 'Z') value = byte - 'A';
-        else if (byte >= 'a' && byte <= 'z') value = byte - 'a';
-        else if (byte >= '2' && byte <= '7') value = byte - '2' + 26;
-        else goto done;
-        if (++symbols > EXTDISPLAY_BROKER_CODE_SYMBOLS) goto done;
-        accumulator = (accumulator << 5) | value;
-        pending += 5;
-        if (pending >= 8) {
-            pending -= 8;
-            output[count++] = (unsigned char)((accumulator >> pending) & 0xff);
-            accumulator &= (1u << pending) - 1;
-        }
-    }
-    if (symbols == EXTDISPLAY_BROKER_CODE_SYMBOLS && count == EXTDISPLAY_BROKER_KEY_BYTES && pending == 2 &&
-        accumulator == 0) {
-        memcpy(key, output, EXTDISPLAY_BROKER_KEY_BYTES);
-        status = 0;
-    }
-done:
-    OPENSSL_cleanse(output, sizeof output);
-    OPENSSL_cleanse(&accumulator, sizeof accumulator);
-    return status;
 }
 
 static int decodes(const char *text)
@@ -190,10 +156,10 @@ static int code_tests(void)
         ok &= extdisplay_broker_code_decode(spelled, strlen(spelled), back) == 0 && memcmp(back, ones, sizeof ones) == 0;
         variant(text, "", 0, spelled); /* no separators */
         ok &= extdisplay_broker_code_decode(spelled, strlen(spelled), back) == 0 && memcmp(back, ones, sizeof ones) == 0;
-        variant(text, "\t", 1, spelled); /* a tab, then CR LF */
-        strcat(spelled, "\r\n");
-        ok &= extdisplay_broker_code_decode(spelled, strlen(spelled), back) == 0 && memcmp(back, ones, sizeof ones) == 0;
-        check(ok, "case, separators, tab, CR and LF are accepted as the sender's parser does");
+        check(ok, "lowercase, spaces for dashes and no separators are accepted");
+        variant(text, "\t", 1, spelled);
+        check(!decodes(spelled) && !decodes("AAAAAAAAAAAAAAAAAAAAAAAAAA\r\n"),
+              "tabs, CR and LF are refused by the Linux sender");
     }
     check(!decodes("7777-7777-7777-7777-7777-7777-75") && !decodes("7777-7777-7777-7777-7777-7777-77") &&
               !decodes("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AB"),
@@ -205,6 +171,9 @@ static int code_tests(void)
               !decodes("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-A8") && !decodes("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA=") &&
               !decodes("AAAA_AAAA-AAAA-AAAA-AAAA-AAAA-AA"),
           "characters outside base32 and padding refused");
+    memset(back, 0xff, sizeof back);
+    check(extdisplay_broker_code_decode("AAAAAAAAAAAAA\0AAAAAAAAAAAAA", 27, back) < 0 &&
+          !memcmp(back, key, sizeof back), "embedded NUL refused without modifying the key");
     if (extdisplay_broker_tls_init() < 0) check_in("identity", 0, "OpenSSL initializes");
     else identity_tests();
     (void)pump_partial_record_test();
@@ -610,7 +579,7 @@ static int pair_reply(struct extdisplay_pair_session *s, int fd, unsigned char c
     snprintf(refused, size, "%s", type && !strcmp(type, "pair-refused") && reason ? reason : "");
     if (type && !strcmp(type, "pair-verify") && extdisplay_pair_hex(o, "share", reply, EXTDISPLAY_PAIR_SHARE_BYTES) == 0 &&
         extdisplay_pair_hex(o, "confirm", reply + EXTDISPLAY_PAIR_SHARE_BYTES, EXTDISPLAY_PAIR_CONFIRM_BYTES) == 0)
-        r = extdisplay_pair_prover_finish(s, reply, confirm);
+        r = extdisplay_pair_finish(s, reply, confirm);
     json_object_put(o);
     return r;
 }
@@ -624,7 +593,7 @@ static int pair_name(struct extdisplay_pair_session *s, int fd, const unsigned c
     base_hex_encode(confirm, EXTDISPLAY_PAIR_CONFIRM_BYTES, confirm_hex);
     if (extdisplay_pair_quote(name, quoted, sizeof quoted) < 0) return -1;
     snprintf(plain, sizeof plain, "{\"name\":%s}", quoted);
-    if (extdisplay_pair_seal(s, "pair-confirm", plain, box, sizeof box) < 0) return -1;
+    if (extdisplay_pair_box(s, 1, "pair-confirm", plain, box, sizeof box) < 0) return -1;
     snprintf(text, sizeof text, "{\"type\":\"pair-confirm\",\"confirm\":\"%s\",\"box\":\"%s\"}", confirm_hex, box);
     return frame_put(fd, text);
 }
@@ -636,7 +605,7 @@ static struct json_object *pair_result(struct extdisplay_pair_session *s, int fd
     int eof;
     struct json_object *o = frame_take_plain(fd, &eof), *box = NULL;
     const char *type = jobj_str_strict(o, "type");
-    int n = type && !strcmp(type, "pair-done") ? extdisplay_pair_open(s, "pair-done", jobj_str_strict(o, "box"), plain, sizeof plain) : -1;
+    int n = type && !strcmp(type, "pair-done") ? extdisplay_pair_box(s, 0, "pair-done", jobj_str_strict(o, "box"), plain, sizeof plain) : -1;
     if (n > 0) box = jobj_parse_strict(plain, (size_t)n, 2, 1);
     json_object_put(o);
     return box;
@@ -712,12 +681,33 @@ static int credential_is(struct json_object *o, const char *lead_key, const char
     return value && !strcmp(value, lead) && extdisplay_pair_credential_parse(o, &got) == 0 && !memcmp(&got, want, sizeof got);
 }
 
+static void credential_parse_tests(const struct extdisplay_pair_credential *want)
+{
+    static const char *const invalid_names[] = { "null", "42", "\"Receiver\\u0000Suffix\"" };
+    for (size_t i = 0; i < sizeof invalid_names / sizeof *invalid_names; i++) {
+        char text[256];
+        int n = snprintf(text, sizeof text, "{\"result\":\"paired\",\"host\":\"%s\",\"peer\":\"%s\",\"psk\":\"%s\",\"name\":%s}",
+                         want->host, want->peer, want->psk, invalid_names[i]);
+        struct json_object *o = n > 0 && (size_t)n < sizeof text ? jobj_parse_strict(text, (size_t)n, 2, 1) : NULL;
+        struct extdisplay_pair_credential got;
+        const struct extdisplay_pair_credential empty = { 0 };
+        memset(&got, 0xff, sizeof got);
+        int rejected = o && extdisplay_pair_credential_parse(o, &got) < 0;
+        struct json_object *psk = jobj_get(o, "psk");
+        const char *secret = psk ? json_object_get_string(psk) : NULL;
+        check_in("pair", rejected && !memcmp(&got, &empty, sizeof got) && secret &&
+                 !memcmp(secret, empty.psk, strlen(want->psk)), "invalid credential name refused and secrets cleared");
+        json_object_put(o);
+    }
+}
+
 static int pump_pairing_test(void)
 {
     static const char code[] = "12345678", other_code[] = "87654321";
     static const struct extdisplay_pair_credential credential = {
         "00112233445566778899aabbccddeeff", "a1b2c3d4e5f60718293a4b5c6d7e8f90", "8899aabbccddeeff0011223344556677",
         "Receiver \"A\"" };
+    credential_parse_tests(&credential);
     unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES], stale[EXTDISPLAY_BROKER_NONCE_BYTES];
     unsigned char record[EXTDISPLAY_PAIR_RECORD_MAX], right[EXTDISPLAY_PAIR_SECRET_MAX], wrong[EXTDISPLAY_PAIR_SECRET_MAX];
     unsigned char confirm[EXTDISPLAY_PAIR_CONFIRM_BYTES], cable_key[EXTDISPLAY_BROKER_KEY_BYTES], peer_key[EXTDISPLAY_BROKER_KEY_BYTES];
@@ -983,8 +973,20 @@ static int serve(const char *port_text, const char *key_text, int count)
         int tcp = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
         SSL *ssl = SSL_new(ctx);
         if (tcp < 0 || !ssl) return 1;
-        int peer;
-        if (extdisplay_broker_tls_accept(ssl, tcp, base_monotonic_ms() + 5000, &peer) < 0) {
+        struct extdisplay_broker_handshake match;
+        const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 5000 };
+        const char *reason;
+        int r = extdisplay_broker_tls_begin(ssl, tcp, &match);
+        if (r == 0) while ((r = extdisplay_broker_tls_step(ssl, &match, &reason)) > 0) {
+            struct pollfd p = { tcp, (short)r, 0 };
+            int n, left;
+            do {
+                left = base_deadline_left_ms(&deadline);
+                n = left > 0 ? poll(&p, 1, left) : 0;
+            } while (n < 0 && errno == EINTR);
+            if (n <= 0 || (p.revents & POLLNVAL)) { r = -1; break; }
+        }
+        if (r < 0) {
             puts("HANDSHAKE refused");
         } else {
             const unsigned char *alpn;
@@ -992,7 +994,7 @@ static int serve(const char *port_text, const char *key_text, int count)
             SSL_get0_alpn_selected(ssl, &alpn, &alpn_len);
             printf("HANDSHAKE ok\nPROFILE version=%s cipher=%s alpn=%.*s peer=%d reused=%d\n", SSL_get_version(ssl),
                    SSL_CIPHER_get_name(SSL_get_current_cipher(ssl)), (int)alpn_len, (const char *)alpn,
-                   peer, SSL_session_reused(ssl));
+                   match.peer, SSL_session_reused(ssl));
         }
         fflush(stdout);
         SSL_free(ssl);

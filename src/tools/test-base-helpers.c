@@ -353,11 +353,14 @@ static void test_listen(const char *dir)
     puts("PASS base_unix_listen: mode, close-on-exec, replaces, never cuts a long path");
 }
 
-static int titles(int i) { return i == 0 || i == 5; }
+static int titles(int i, void *arg) { (void)arg; return i == 0 || i == 5; }
 
 static void test_ui(void)
 {
     char out[64];
+    CHECK(!strcmp(base_path_name("/dir/name"), "name"));
+    CHECK(!strcmp(base_path_name("name"), "name"));
+    CHECK(!*base_path_name("/dir/") && !*base_path_name("/") && !*base_path_name(""));
     ui_fit(out, sizeof out, "short", 10, 0); CHECK(!strcmp(out, "short"));
     ui_fit(out, sizeof out, "short", 8, 1); CHECK(!strcmp(out, "short   "));
     ui_fit(out, sizeof out, "a longer name", 6, 0); CHECK(!strcmp(out, "a lon\xe2\x80\xa6"));
@@ -407,13 +410,13 @@ static void test_ui(void)
     CHECK(!strcmp(small, "xyz") && pos == 3);
 
     int scroll = 0;
-    ui_scroll_to_entry(6, 20, 5, &scroll, titles); CHECK(scroll == 2);
-    ui_scroll_to_entry(6, 20, 5, &scroll, titles); CHECK(scroll == 2);
+    ui_scroll_to_entry(6, 20, 5, &scroll, titles, NULL); CHECK(scroll == 2);
+    ui_scroll_to_entry(6, 20, 5, &scroll, titles, NULL); CHECK(scroll == 2);
     scroll = 10;
-    ui_scroll_to_entry(6, 20, 5, &scroll, titles); CHECK(scroll == 5); /* its title (5) too */
-    ui_scroll_to_entry(-1, 3, 5, &scroll, NULL); CHECK(scroll == 0);
+    ui_scroll_to_entry(6, 20, 5, &scroll, titles, NULL); CHECK(scroll == 5); /* its title (5) too */
+    ui_scroll_to_entry(-1, 3, 5, &scroll, NULL, NULL); CHECK(scroll == 0);
     scroll = 40;
-    ui_scroll_to_entry(-1, 20, 5, &scroll, NULL); CHECK(scroll == 15);
+    ui_scroll_to_entry(-1, 20, 5, &scroll, NULL, NULL); CHECK(scroll == 15);
     puts("PASS ui_scroll_to_entry: in view with its title, clamped");
 }
 
@@ -458,6 +461,10 @@ static void test_ui_edit(void)
     ui_edit_wipe(&e);
     CHECK(!e.reveal);
     for (size_t i = 0; i < sizeof text; i++) CHECK(text[i] == 0);
+    spec.flags = UI_EDIT_NO_QUOTE | UI_EDIT_PASTE;
+    snprintf(clip[0], sizeof clip[0], "a\"b\nc");
+    CHECK(!edit_key(&e, '"', 0) && !text[0]);
+    CHECK(edit_key(&e, 22, KEYS_CTRL) && !strcmp(text, "abc"));
     puts("PASS ui_edit: UTF-8 range, character limit, readline, password refusal and wipe");
 }
 

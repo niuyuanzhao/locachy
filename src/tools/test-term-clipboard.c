@@ -23,7 +23,8 @@
 #undef main
 #include <assert.h>
 
-static int mods;
+static int mods, offer_fd = -1;
+static size_t offer_size;
 static char copied[256];
 int keys_modifiers(void) { return mods; }
 int clipboard_set(int primary, const void *text, size_t size)
@@ -34,7 +35,14 @@ int clipboard_set(int primary, const void *text, size_t size)
     return CLIPBOARD_OK;
 }
 const char *clipboard_error(int status) { (void)status; abort(); }
-int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; abort(); }
+int clipboard_get(int primary, int *fd, size_t *size)
+{
+    assert(primary && offer_fd >= 0);
+    *fd = dup(offer_fd);
+    assert(*fd >= 0);
+    *size = offer_size;
+    return CLIPBOARD_OK;
+}
 double uptime(void) { abort(); }
 
 /* Standalone screen and shared-palette doubles. The screen records the RGB
@@ -130,7 +138,9 @@ static void point(int col, int row, int button, int pressed, int clicks, int whe
 {
     struct pointer_event e = { .col = col, .row = row + 1, .button = button, .pressed = pressed,
                                .clicks = clicks, .wheel = wheel };
-    pointer_input(&e);
+    const char *notice = NULL;
+    pointer_input(&e, &notice);
+    assert(!notice);
 }
 
 static void output_is(const char *expected)
@@ -184,6 +194,21 @@ int main(void)
     free(output.data); memset(&output, 0, sizeof output);
     puts("PASS bracketed paste modes, line endings and control-byte filtering");
 
+    offer_size = 3;
+    offer_fd = base_memfd_sealed("test-term-paste", offer_size, "abc");
+    assert(offer_fd >= 0 && lseek(offer_fd, 1, SEEK_SET) == 1);
+    for (int i = 0; i < 2; i++) {
+        point(0, 0, BTN_MIDDLE, 1, 1, 0);
+        output_is("abc");
+        assert(lseek(offer_fd, 0, SEEK_CUR) == 1);
+    }
+    offer_size++;
+    const char *notice = selection_clipboard(1, 1);
+    assert(notice && strcmp(notice, "Cannot queue paste") == 0 && !output.size);
+    close(offer_fd);
+    offer_fd = -1;
+    puts("PASS repeated clipboard paste keeps the shared offset and rejects an incomplete payload");
+
     send_key(3);
     assert(output.size == 1 && output.data[0] == 3);
     free(output.data); memset(&output, 0, sizeof output);
@@ -218,12 +243,16 @@ int main(void)
 
     int p[2];
     assert(pipe2(p, O_NONBLOCK | O_CLOEXEC) == 0);
-    size_t n = 1024 * 1024;
+    int pipe_size = fcntl(p[1], F_GETPIPE_SZ);
+    assert(pipe_size > 0);
+    size_t n = 4 * (size_t)pipe_size;
     char *payload = malloc(n);
     assert(payload);
     for (size_t i = 0; i < n; i++) payload[i] = (char)(i % 251);
-    assert(queue_output(payload, n) == 0);
-    assert(flush_output(p[1]) == 0 && output.offset > 0 && output.offset < output.size);
+    pty_fd = p[1];
+    assert(write_output(payload, n / 2) == 0 && output.size > 0 && output.size < n / 2);
+    assert(write_output(payload + n / 2, n / 2) == 0);
+    assert(write_output(NULL, 0) == 0 && output.offset == 0);
     size_t received = 0;
     char buf[8192];
     while (received < n) {
@@ -232,11 +261,12 @@ int main(void)
             assert(memcmp(payload + received, buf, (size_t)got) == 0);
             received += (size_t)got;
         } else assert(errno == EAGAIN);
-        assert(flush_output(p[1]) == 0);
+        assert(write_output(NULL, 0) == 0);
     }
-    assert(output.size == 0);
+    assert(!output.data && !output.offset && !output.size);
+    pty_fd = -1;
     close(p[0]); close(p[1]); free(payload);
-    puts("PASS short writes and EAGAIN preserve the complete queued output");
+    puts("PASS direct and queued writes preserve byte order across short writes and EAGAIN");
     setup_grid(4, 3);
     feed_text("abc");
     selection.active = 1;
@@ -306,12 +336,14 @@ int main(void)
     point(3, 0, BTN_LEFT, 1, 1, 0);
     point(6, 0, 0, 0, 0, 0);
     const struct pointer_event lost = { .col = 6, .row = 1, .button = BTN_LEFT, .cancelled = 1 };
-    pointer_input(&lost);
-    assert(strcmp(copied, "ab cd") == 0 && !selection.dragging);
+    notice = NULL;
+    pointer_input(&lost, &notice);
+    assert(!notice && strcmp(copied, "ab cd") == 0 && !selection.dragging);
     feed_text("\033[?1003;1006h");
     point(6, 0, BTN_LEFT, 1, 1, 0);
-    pointer_input(&lost);
-    pointer_input(&(struct pointer_event){ .x = -1, .y = -1 });
+    pointer_input(&lost, &notice);
+    pointer_input(&(struct pointer_event){ .x = -1, .y = -1 }, &notice);
+    assert(!notice);
     output_is("\033[<0;7;1M\033[<0;7;1m");
     feed_text("\033[?1003;1006l");
     puts("PASS losing the pointer ends the PTY grab without a bogus motion or publishing local selection");

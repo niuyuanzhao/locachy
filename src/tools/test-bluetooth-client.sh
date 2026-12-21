@@ -136,16 +136,17 @@ PY
     echo "PASS disconnect ends the foreground service for process 1 to restart (status $status)"
     umount "$daemon"
 
-    # Fast command doubles test the exhausted readiness path, never BlueZ.
+    # Leave a real stale socket for the full bounded wait; only skip sleeps.
+    rm -f /run/dbus/system_bus_socket
+    python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.bind(\"/run/dbus/system_bus_socket\")"
     mkdir /run/bluetooth-test/bin
-    printf "#!/bin/sh\nexit 1\n" >/run/bluetooth-test/bin/dbus-send
     printf "#!/bin/sh\nexit 0\n" >/run/bluetooth-test/bin/sleep
-    chmod 755 /run/bluetooth-test/bin/*
+    chmod 755 /run/bluetooth-test/bin/sleep
     if PATH=/run/bluetooth-test/bin:$PATH bash "$src/link/bluetooth-client" >/run/bluetooth-test/unavailable.log 2>&1; then
-        echo "FAIL absent bus reported success" >&2
+        echo "FAIL stale socket without a live bus reported success" >&2
         exit 1
     fi
     grep -q "no system bus" /run/bluetooth-test/unavailable.log
-    echo "PASS absent bus is a bounded failure, not silent success or a second bus"
+    echo "PASS a stale socket without a live bus is a bounded failure, not silent success or a second bus"
     echo "ALL PASSED"
 '

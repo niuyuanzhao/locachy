@@ -124,7 +124,6 @@ void audio_stream_stop(struct audio_state *st, int is_monitor);
 int audio_test_begin(struct audio_state *st, uint32_t sink_id, const char *sink_name, const char *sink_label);
 int audio_test_end(struct audio_state *st);
 int audio_test_tick(struct audio_state *st, int64_t now_ms);
-int audio_test_stream_active(const struct audio_state *st);
 void audio_deinit_global(void);
 
 /* Desktop event sounds (XDG sound theme and naming specifications) through

@@ -11,7 +11,7 @@
  * real renderer is already linked by programs that open a screen. */
 extern __typeof__(screen_draw_outputs) screen_draw_outputs __attribute__((weak));
 extern __typeof__(screen_output_select) screen_output_select __attribute__((weak));
-/* Keep the log diagnostic usable in fixtures without i18n. */
+/* Keep declarative labels and log diagnostics usable in fixtures without i18n. */
 static __typeof__(base_tr) app_translate __attribute__((weakref("base_tr")));
 
 static int step_selectable(int target, int count, int scan_dir, int (*is_title)(int, void *), void *arg)
@@ -118,7 +118,7 @@ static void app_paint(int output, int is_input, void *arg)
 
     if (l->body.rows && !app->draw_body) {
         if (app->list_count <= 0) app->list_top = 0;
-        else ui_scroll_to_entry_arg(app->list_sel, app->list_count, l->body.rows, &app->list_top, NULL, NULL);
+        else ui_scroll_to_entry(app->list_sel, app->list_count, l->body.rows, &app->list_top, NULL, NULL);
     }
     if (is_input && !app->multi_output && app->retain_frame && app->dirty == UI_APP_ROW_DIRTY &&
         !app->draw_body && l->body.cols > 0 && l->body.rows > 0 &&
@@ -138,7 +138,7 @@ static void app_paint(int output, int is_input, void *arg)
         screen_fill(l->sidebar.col, l->sidebar.row, l->sidebar.cols, l->sidebar.rows, panel);
         if (l->sidebar.cols < cols) screen_fill(l->sidebar.cols, l->sidebar.row, 1, l->sidebar.rows, dim);
         if (app->sidebar_count <= 0) app->sidebar_top = 0;
-        else ui_scroll_to_entry_arg(app->sidebar_sel, app->sidebar_count, l->sidebar.rows, &app->sidebar_top, NULL, NULL);
+        else ui_scroll_to_entry(app->sidebar_sel, app->sidebar_count, l->sidebar.rows, &app->sidebar_top, NULL, NULL);
         for (int r = 0, i = app->sidebar_top; r < l->sidebar.rows && i < app->sidebar_count; r++, i++) {
             char buf[128];
             const char *txt = app->sidebar_label ? app->sidebar_label(i, buf, sizeof buf, app->arg) : "";
@@ -154,7 +154,9 @@ static void app_paint(int output, int is_input, void *arg)
         screen_fill(l->tabs.col, l->tabs.row, l->tabs.cols, 1, panel);
         for (int i = 0, x = 1; i < app->tab_count && x < l->tabs.cols; i++) {
             char buf[96], btn[112];
-            const char *txt = app->tab_label ? app->tab_label(i, buf, sizeof buf, app->arg) : "";
+            const char *txt = app->tab_labels ? app->tab_labels[i] : NULL;
+            if (app->tab_label) txt = app->tab_label(i, buf, sizeof buf, app->arg);
+            else if (txt && app_translate) txt = app_translate(txt);
             int sel = i == app->tab_sel;
             snprintf(btn, sizeof btn, " %s ", txt ? txt : "");
             int w = ui_cells(btn);
@@ -191,13 +193,15 @@ static void app_paint(int output, int is_input, void *arg)
 
     if (l->footer.rows > 0) {
         screen_fill(0, l->footer.row, cols, 1, panel);
-        int x = 1;
-        for (int i = 0; i < app->nbuttons && x < cols; i++) {
-            const struct ui_app_button *b = &app->buttons[i];
-            if (!b->label) continue;
-            if (!b->accent) { x = ui_button(x, l->footer.row, b->label, UI_APP_HIT_BUTTON + i); continue; }
+        int x = 1, help = app->auto_help_btn && (app->help.lines || app->on_help);
+        int count = app->nbuttons;
+        for (int i = 0; i < count + help && x < cols; i++) {
+            const char *label = i == count ? N_("F1: help") : app->buttons[i].label;
+            if (!label) continue;
+            if ((i == count || app->translate_buttons) && app_translate) label = app_translate(label);
+            if (i < count && !app->buttons[i].accent) { x = ui_button(x, l->footer.row, label, UI_APP_HIT_BUTTON + i); continue; }
             char btn[96];
-            snprintf(btn, sizeof btn, " %s ", b->label);
+            snprintf(btn, sizeof btn, " %s ", label);
             int w = ui_cells(btn);
             if (x + w <= cols) {
                 screen_text(x, l->footer.row, btn, on_acc, acc);
@@ -256,7 +260,7 @@ void ui_app_underlay(void *opaque)
     app_paint(screen_output_current(), 1, app);
 }
 
-static struct ui_kv_row app_log_pane_line(int i, char *buf, size_t size, void *arg)
+struct ui_kv_row ui_app_log_pane_line(int i, char *buf, size_t size, void *arg)
 {
     (void)buf; (void)size;
     return (struct ui_kv_row){ .value = ui_log_line(arg, (size_t)i, NULL), .indent = 1, .right_pad = 1 };
@@ -268,8 +272,8 @@ void ui_app_sync_log_pane(struct ui_app *app, struct ui_log *l, const char *path
     if (!p) return;
     if (app->pane_title != title) app->dirty = 1;
     app->pane_title = title;
-    if (!p->line || p->line == app_log_pane_line) {
-        p->line = app_log_pane_line;
+    if (!p->line || p->line == ui_app_log_pane_line) {
+        p->line = ui_app_log_pane_line;
         p->arg = l;
     }
     size_t old_top = l->top, old_count = l->count + !!l->used;
@@ -364,7 +368,7 @@ int ui_app_step(struct ui_app *app, int key, int mods)
                 int count = sidebar ? app->sidebar_count : app->list_count, rows = sidebar ? sb.rows : bd.rows;
                 *top -= e->wheel * (sidebar ? 2 : 3);
                 if (rows <= 0 || count <= 0) *top = 0;
-                else ui_scroll_to_entry_arg(-1, count, rows, top, NULL, NULL);
+                else ui_scroll_to_entry(-1, count, rows, top, NULL, NULL);
                 return app_result(app, UI_APP_REDRAW, NULL);
             }
             if (body) {
@@ -394,10 +398,16 @@ int ui_app_step(struct ui_app *app, int key, int mods)
                 app->focus = UI_FOCUS_PANE;
                 return emit(app, UI_APP_EV_POINTER, ptr.hit, &in, 1);
             }
-            int i;
-            if (ptr.hit >= UI_APP_HIT_BUTTON && ptr.hit < UI_APP_HIT_USER &&
-                (i = ptr.hit - UI_APP_HIT_BUTTON) >= 0 && i < app->nbuttons)
-                return emit(app, UI_APP_EV_BUTTON, app->buttons[i].id, &in, 0);
+            if (ptr.hit >= UI_APP_HIT_BUTTON && ptr.hit < UI_APP_HIT_USER) {
+                int i = ptr.hit - UI_APP_HIT_BUTTON;
+                int help = app->help.lines || app->on_help;
+                if (i < app->nbuttons || (i == app->nbuttons && help && app->auto_help_btn)) {
+                    int id = i == app->nbuttons ? K_F1 : app->buttons[i].id;
+                    if (id == K_F1 && help && (i == app->nbuttons || app->translate_buttons))
+                        return ui_app_step(app, K_F1, 0);
+                    return emit(app, UI_APP_EV_BUTTON, id, &in, 0);
+                }
+            }
         }
         return emit(app, UI_APP_EV_POINTER, ptr.hit, &in, 0);
     }

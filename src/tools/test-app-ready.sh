@@ -68,5 +68,5 @@ done
 ! read_nul_stream snapshot 2 bash -c 'printf "key\0value\0"; exit 7' || exit 1
 [[ ${#snapshot[@]} = 1 && ${snapshot[old]} = value ]]
 read_nul_stream snapshot 2 printf 'key\0\0'
-[[ ${#snapshot[@]} = 1 && -v snapshot[key] && -z ${snapshot[key]} ]]
+[[ ${#snapshot[@]} = 1 && ${snapshot[key]+set} = set && -z ${snapshot[key]} ]]
 echo 'PASS read_nul_stream: empty arguments and values survive; incomplete or failed pairs cannot replace the snapshot'

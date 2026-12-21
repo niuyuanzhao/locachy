@@ -110,7 +110,7 @@ static struct {
     double scale;
 
     /* Resize callbacks registered by screen.c */
-    int (*on_pixel_resize)(int w, int h, double scale);
+    int (*on_pixel_resize)(int w, int h, double scale, int with_bar);
     int (*on_cell_resize)(int cols, int rows);
 
     /* Kitty strip ping-pong state */
@@ -276,12 +276,6 @@ static void out_base64_chunk(const uint8_t *src, size_t len)
 }
 
 /* --- Backend selection --- */
-
-int tty_backend_explicit(void)
-{
-    const char *mode = getenv("LOCACHY_BACKEND");
-    return mode && strcmp(mode, "tty") == 0;
-}
 
 void tty_backend_forbid_auto(void) { T.forbid_auto = 1; }
 
@@ -493,7 +487,7 @@ static int apply_geometry(void)
         if (T.active == TTY_MODE_PIXEL_KITTY) out_puts(tty_clear_images);
         out_puts("\x1b[2J\x1b[H");
         out_flush();
-        if (T.on_pixel_resize && T.on_pixel_resize(w, h, T.scale) < 0) return -1;
+        if (T.on_pixel_resize && T.on_pixel_resize(w, h, T.scale, 0) < 0) return -1;
     } else {
         int cols = base_clamp(T.term_cols > 1 ? T.term_cols : 80, 2, 512);
         int rows = base_clamp(T.term_rows > 1 ? T.term_rows : 24, 2, 256);
@@ -530,7 +524,7 @@ static void emit_terminal_mode(int enter)
 
 static const int tty_signals[] = { SIGTERM, SIGHUP, SIGQUIT, SIGINT };
 
-int tty_backend_open(int (*resize)(int width, int height, double scale),
+int tty_backend_open(int (*resize)(int width, int height, double scale, int with_bar),
                      int (*cell_resize)(int cols, int rows))
 {
     if (T.active) return 0;

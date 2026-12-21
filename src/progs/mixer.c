@@ -36,22 +36,26 @@
 #define HIT_BAR     (UI_APP_HIT_USER + 256)
 
 enum mixer_tab { TAB_OUTPUTS = 0, TAB_INPUTS, TAB_PLAYBACK, TAB_RECORDING, TAB_PROFILES, NTABS };
-enum mixer_button { BTN_ACTIVATE, BTN_MUTE, BTN_TEST, BTN_RECONNECT, BTN_HELP };
+enum mixer_button { BTN_ACTIVATE, BTN_MUTE, BTN_TEST, BTN_RECONNECT };
 
 struct mixer_cols {
     int badge_x, badge_w, name_x, name_w, target_x, target_w, vol_x, vol_w, bar_x, bar_w, stat_x, stat_w;
 };
 
+static const char *const mixer_tab_labels[NTABS] = {
+    [TAB_OUTPUTS] = N_("Outputs"), [TAB_INPUTS] = N_("Inputs"), [TAB_PLAYBACK] = N_("Playback"),
+    [TAB_RECORDING] = N_("Recording"), [TAB_PROFILES] = N_("Profiles"),
+};
 static const struct mixer_section {
-    const char *caption, *name_col, *target_col, *empty, *activate;
+    const char *name_col, *target_col, *empty, *activate;
     enum audio_node_kind kind;
     enum { COL_DEVICE, COL_STREAM, COL_PROFILE } columns;
 } tabs[NTABS] = {
-    [TAB_OUTPUTS] = { N_("Outputs"), N_("Output Device"), NULL, N_("No output devices found."), N_("Enter: default"), AUDIO_NODE_SINK, COL_DEVICE },
-    [TAB_INPUTS] = { N_("Inputs"), N_("Input Device"), NULL, N_("No input devices found."), N_("Enter: default"), AUDIO_NODE_SOURCE, COL_DEVICE },
-    [TAB_PLAYBACK] = { N_("Playback"), N_("Playback Stream"), N_("Output"), N_("No active playback streams."), N_("Enter: route"), AUDIO_NODE_PLAYBACK, COL_STREAM },
-    [TAB_RECORDING] = { N_("Recording"), N_("Recording Stream"), N_("Input"), N_("No active recording streams."), N_("Enter: route"), AUDIO_NODE_RECORDING, COL_STREAM },
-    [TAB_PROFILES] = { N_("Profiles"), N_("Device"), N_("Active Profile"), N_("No audio devices found."), N_("Enter: profile"), AUDIO_NODE_NONE, COL_PROFILE },
+    [TAB_OUTPUTS] = { N_("Output Device"), NULL, N_("No output devices found."), N_("Enter: default"), AUDIO_NODE_SINK, COL_DEVICE },
+    [TAB_INPUTS] = { N_("Input Device"), NULL, N_("No input devices found."), N_("Enter: default"), AUDIO_NODE_SOURCE, COL_DEVICE },
+    [TAB_PLAYBACK] = { N_("Playback Stream"), N_("Output"), N_("No active playback streams."), N_("Enter: route"), AUDIO_NODE_PLAYBACK, COL_STREAM },
+    [TAB_RECORDING] = { N_("Recording Stream"), N_("Input"), N_("No active recording streams."), N_("Enter: route"), AUDIO_NODE_RECORDING, COL_STREAM },
+    [TAB_PROFILES] = { N_("Device"), N_("Active Profile"), N_("No audio devices found."), N_("Enter: profile"), AUDIO_NODE_NONE, COL_PROFILE },
 };
 
 static struct audio_state au;
@@ -225,12 +229,6 @@ static struct mixer_cols calc_cols(enum mixer_tab t, int total_cols)
     if (bw) { c.bar_x = rx + vw + 1; c.bar_w = bw; }
     if (sw) { c.stat_x = bw ? c.bar_x + bw + 2 : rx + vw + 1; c.stat_w = sw; }
     return c;
-}
-
-static const char *tab_label_cb(int i, char *buf, size_t size, void *arg)
-{
-    (void)buf; (void)size; (void)arg;
-    return i >= 0 && i < NTABS ? _(tabs[i].caption) : "";
 }
 
 static void draw_header_cb(struct ui_rect area, void *arg)
@@ -419,7 +417,7 @@ static void sync_app(struct ui_app *app, void *arg)
     for (int i = 0; app->timeout_ms < 0 && i < au.nnodes; i++)
         if (au.nodes[i].peak > 0.0f) app->timeout_ms = 50;
 
-    static struct ui_app_button btns[4];
+    static struct ui_app_button btns[3];
     int nb = 0;
     if (!au.connected) btns[nb++] = (struct ui_app_button){ BTN_RECONNECT, _("r: reconnect"), 1 };
     else {
@@ -429,7 +427,6 @@ static void sync_app(struct ui_app *app, void *arg)
             ? (au.test.stage != AUDIO_TEST_IDLE ? _("t: stop test") : _("t: test L/R"))
             : (mic_test_active ? _("t: stop check") : _("t: mic check")), 1 };
     }
-    btns[nb++] = (struct ui_app_button){ BTN_HELP, _("F1: help"), 1 };
     app->buttons = btns; app->nbuttons = nb;
     app->footer = profiles ? _("Tab: section  Left/Right: profile  Ctrl+Q: quit")
                                           : _("Tab: section  Left/Right: volume  Ctrl+Q: quit");
@@ -587,7 +584,6 @@ static int mixer_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
         }
         case BTN_MUTE: set_node_prop(n, 1, 0); break;
         case BTN_RECONNECT: connect_audio(1); break;
-        case BTN_HELP: return ui_app_step(app, K_F1, 0);
         }
         break;
     default: return UI_APP_CONT;
@@ -638,7 +634,7 @@ int main(int argc, char **argv)
     screen_open(BASE_FONT); keys_open();
     connect_audio(0);
     mixer_app = (struct ui_app){
-        .bar_title = _("mixer"), .tab_count = NTABS, .tab_label = tab_label_cb,
+        .bar_title = _("mixer"), .tab_count = NTABS, .tab_labels = mixer_tab_labels, .auto_help_btn = 1,
         .header_rows = 2, .draw_header = draw_header_cb, .draw_row = draw_row_cb,
         .wheel_moves_sel = 1, .focus = UI_FOCUS_LIST, .timeout_ms = -1,
         .on_wake = mixer_on_wake, .on_tick = mixer_on_tick, .on_input = mixer_on_input,

@@ -13,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/fsuid.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -21,9 +20,11 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s (errno %d)\n", __FILE__, __LINE__, #x, errno); exit(1); } } while (0)
 static char directory[4096], account_home[128];
+static int deny_account_lookup;
 struct passwd *__real_getpwuid(uid_t uid);
 struct passwd *__wrap_getpwuid(uid_t uid)
 {
+    if (uid == EDIT_USER && deny_account_lookup) { errno = EACCES; return NULL; }
     struct passwd *pw = __real_getpwuid(uid);
     if (!pw || uid != EDIT_USER || !*account_home) return pw;
     static struct passwd isolated;
@@ -121,7 +122,7 @@ static char *checkpoint_path(const char *name)
 static char *read_raw(const char *name, size_t *len)
 {
     char *p = checkpoint_path(name);
-    file_as_user(1);
+    CHECK(file_as_user(1) == 0);
     int fd = open(p, O_RDONLY | O_NOFOLLOW);
     free(p);
     CHECK(fd >= 0);
@@ -136,7 +137,7 @@ static char *read_raw(const char *name, size_t *len)
         at += (size_t)n;
     }
     CHECK(!close(fd));
-    file_as_user(0);
+    CHECK(file_as_user(0) == 0);
     data[at] = 0;
     *len = at;
     return data;
@@ -144,13 +145,13 @@ static char *read_raw(const char *name, size_t *len)
 static void write_raw(const char *name, const char *data, size_t len)
 {
     char *p = checkpoint_path(name);
-    file_as_user(1);
+    CHECK(file_as_user(1) == 0);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     free(p);
     CHECK(fd >= 0);
     CHECK(write(fd, data, len) == (ssize_t)len);
     CHECK(!close(fd));
-    file_as_user(0);
+    CHECK(file_as_user(0) == 0);
 }
 static void same_checkpoint(const char *name, const char *bytes, size_t length)
 {
@@ -206,10 +207,10 @@ static void legacy_roundtrip(void)
     static const char selection[] = "{\"version\":1,\"name\":\"legacy\"}";
     char path[sizeof directory + 16];
     snprintf(path, sizeof path, "%s/.selected", directory);
-    file_as_user(1);
+    CHECK(file_as_user(1) == 0);
     int fd = open(path, O_WRONLY | O_TRUNC | O_NOFOLLOW);
     CHECK(fd >= 0 && write(fd, selection, sizeof selection - 1) == (ssize_t)sizeof selection - 1 && !close(fd));
-    file_as_user(0);
+    CHECK(file_as_user(0) == 0);
     char *name = NULL;
     CHECK(edit_session_selected(&name) == 0 && !strcmp(name, "legacy"));
     CHECK(edit_session_select(name) == 0);
@@ -334,17 +335,13 @@ static void owners(struct edit_session_state *s)
     puts("PASS one owner per session: a second claim (same process or another) is EBUSY until released; private lock file, kept, never listed");
 }
 
-static JsonObject *first_document(JsonObject *o)
-{
-    return json_array_get_object_element(json_object_get_array_member(o, "documents"), 0);
-}
 static void invalid_case(const char *valid, size_t length, struct edit_session_state *s, int which)
 {
     JsonParser *p = json_parser_new();
     CHECK(json_parser_load_from_data(p, valid, (gssize)length, NULL));
     JsonNode *root = json_parser_get_root(p);
     JsonObject *o = json_node_get_object(root);
-    JsonObject *d = first_document(o);
+    JsonObject *d = json_array_get_object_element(json_object_get_array_member(o, "documents"), 0);
     JsonObject *sp = json_array_get_object_element(json_object_get_array_member(o, "spaces"), 0);
     JsonObject *v = json_array_get_object_element(json_object_get_array_member(sp, "tabs"), 0);
     switch (which) {
@@ -456,10 +453,10 @@ static void malformed(struct edit_session_state *s)
     over[sizeof(over) - 1] = 0;
     CHECK(edit_session_save(over, s, 0) == EINVAL);
     char *path = checkpoint_path("bad");
-    file_as_user(1);
+    CHECK(file_as_user(1) == 0);
     int fd = open(path, O_WRONLY | O_CREAT, 0600);
     CHECK(fd >= 0 && !ftruncate(fd, (off_t)EDIT_SESSION_MAX_FILE + 1) && !close(fd));
-    file_as_user(0);
+    CHECK(file_as_user(0) == 0);
     CHECK(edit_session_load("bad", &loaded) == EFBIG && edit_session_save("bad", s, 0) == EFBIG);
     CHECK(edit_session_remove("bad") == 0);
     free(path);
@@ -476,6 +473,13 @@ static void failures(struct edit_session_state *s)
 {
     size_t n;
     char *old = read_raw("default", &n);
+    /* Failing to establish the filesystem identity must not touch a checkpoint. */
+    struct edit_session_state denied = {0};
+    deny_account_lookup = 1;
+    CHECK(edit_session_load(NULL, &denied) == EACCES && !denied.layout);
+    CHECK(edit_session_save(NULL, s, 1) == EACCES && edit_session_remove(NULL) == EACCES);
+    deny_account_lookup = 0;
+    same_checkpoint("default", old, n);
     interrupt_write = 1;
     short_write = 1;
     write_calls = 0;
@@ -552,12 +556,12 @@ static void failures(struct edit_session_state *s)
      * load (no EWOULDBLOCK between windows of different sessions). */
     char other_lock[sizeof directory + 32];
     snprintf(other_lock, sizeof other_lock, "%s/.other.json.lock", directory);
-    file_as_user(1);
+    CHECK(file_as_user(1) == 0);
     int other = open(other_lock, O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
     int dirlock = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     CHECK(other >= 0 && flock(other, LOCK_EX | LOCK_NB) == 0);
     CHECK(dirlock >= 0 && flock(dirlock, LOCK_EX | LOCK_NB) == 0);
-    file_as_user(0);
+    CHECK(file_as_user(0) == 0);
     CHECK(edit_session_save(NULL, s, 0) == 0);
     CHECK(edit_session_load(NULL, &loaded) == 0 && loaded.sidebar_width == oldwidth);
     edit_session_free(&loaded);

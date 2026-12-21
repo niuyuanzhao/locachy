@@ -368,13 +368,13 @@ static struct wl_layer_output *focused_output(struct wl_overlay_globals *globals
 {
     struct wl_overlay_window **active = arg;
     if (ptr.out && !active) return ptr.out;
-    struct wl_overlay_window *w = (struct wl_overlay_window *)windows.first;
-    while (w && !w->tl.activated) w = (struct wl_overlay_window *)w->tl.next;
-    if (!w) w = (struct wl_overlay_window *)windows.first;
-    if (active) *active = w;
+    struct wl_toplevel *w = windows.first;
+    while (w && !w->activated) w = w->next;
+    if (!w) w = windows.first;
+    if (active) *active = (struct wl_overlay_window *)w;
     if (ptr.out) return ptr.out;
-    for (struct wl_layer_output *o = globals->outputs; w && w->tl.noutputs && o; o = o->next)
-        if (o->wl == w->tl.outputs[0]) return o;
+    for (struct wl_layer_output *o = globals->outputs; w && w->noutputs && o; o = o->next)
+        if (o->wl == w->outputs[0]) return o;
     return globals->outputs;
 }
 
@@ -702,8 +702,13 @@ static void draw(struct wl_layer_output *lo, void *arg)
     if (bg->px && (bg->w != W || bg->h != H) && wl_image_resize(bg, &o->scaled, W, H, WL_IMAGE_NEAREST) == 0)
         bg = &o->scaled;
 
-    struct wl_layer_frame frame;
-    if (wl_layer_frame_begin(&o->lo, &frame, g.shm, NULL, W, H, "locachy-shot") < 0) return;
+    struct wl_shm_frame frame;
+    const struct wl_shm_frame_spec spec = { .shm = g.shm, .surface = lo->surf, .viewport = lo->viewport,
+        .logical_w = (int)lo->w, .logical_h = (int)lo->h, .w = W, .h = H,
+        .format = WL_SHM_FORMAT_XRGB8888, .label = "locachy-shot" };
+    int acquired = wl_shm_frame_begin(&frame, &spec, NULL);
+    if (acquired < 0) say("%s: no %dx%d overlay buffer: %s", spec.label, W, H, strerror(errno));
+    if (acquired) return;
     uint32_t *px = frame.px;
 
     /* Base image with annotations */
@@ -862,7 +867,8 @@ static void draw(struct wl_layer_output *lo, void *arg)
     } else o->hud_w = o->hud_h = 0;
     if (target.mode == MODE_UNDERCURSOR) window_picker(o, 0, 0, px, font, ch);
 
-    wl_layer_frame_end(&o->lo, &frame);
+    wl_shm_frame_end(&frame, NULL);
+    lo->dirty = 0;
 }
 
 /* Input handling */
@@ -1190,7 +1196,7 @@ int main(int argc, char **argv)
                                      .configured = configured, .finished = &finished };
     windows.ops = &win_ops;
     seat_dev = (struct wl_seat_devices){ .pointer_listener = &wl_layer_pointer_listener, .on_pointer_lost = ptr.reset,
-        .keyboard_listener = &wl_xkb_keyboard_listener, .keyboard_data = &kbd };
+        .keyboard_event = wl_xkb_keyboard_event, .keyboard_data = &kbd };
     const struct wl_overlay_spec spec = {
         .name = "locachy-shot", .required = WL_OVERLAY_COMPOSITOR | WL_OVERLAY_SHM | WL_OVERLAY_COPIER | WL_OVERLAY_OUTPUTS,
         .optional = WL_OVERLAY_WINDOWS | WL_OVERLAY_LISTED | WL_OVERLAY_WINDOW_SOURCES |

@@ -92,9 +92,9 @@ int main(void)
     puts("PASS Caps Lock: letters in capitals (Shift small), digits and Ctrl as ever; the input method told");
     /* key_home's default names no vendor key: KEY_VENDOR and KEY_PROG1 do
      * nothing; the media keys are bound alone by their keysym names. */
-    assert(key(KEY_VENDOR, 1) == 0 && key(KEY_VENDOR, 0) == 0 && keys_alone_action(KEY_PROG1) == 0);
-    assert(keys_alone_action(KEY_MICMUTE) == K_MIC_MUTE && keys_alone_action(KEY_ESC) == 0);
-    assert(keys_alone_action(KEY_VOLUMEUP) == K_VOL_UP && keys_alone_action(KEY_BRIGHTNESSDOWN) == K_BRI_DOWN);
+    assert(key(KEY_VENDOR, 1) == 0 && key(KEY_VENDOR, 0) == 0 && keys_action_for(-1, KEY_PROG1, 0) == 0);
+    assert(keys_action_for(-1, KEY_MICMUTE, 0) == K_MIC_MUTE && keys_action_for(-1, KEY_ESC, 0) == 0);
+    assert(keys_action_for(-1, KEY_VOLUMEUP, 0) == K_VOL_UP && keys_action_for(-1, KEY_BRIGHTNESSDOWN, 0) == K_BRI_DOWN);
     puts("PASS key_home's default binds no vendor key; XF86AudioMicMute, XF86AudioRaiseVolume, "
          "XF86MonBrightnessDown alone by default");
     /* A machine's profile (or rc.conf) adds a key by its keysym name:
@@ -102,10 +102,10 @@ int main(void)
      * older names (MicMute) still stand for their keysyms. */
     rc[0] = "key_home", rc[1] = "Super+Esc XF86Launch1 MicMute", rc[2] = "key_mic_mute", rc[3] = "";
     keys_reload();
-    assert(key(KEY_PROG1, 1) == K_ACT_HOME && key(KEY_PROG1, 0) == 0 && keys_alone_action(KEY_PROG1) == K_ACT_HOME);
+    assert(key(KEY_PROG1, 1) == K_ACT_HOME && key(KEY_PROG1, 0) == 0 && keys_action_for(-1, KEY_PROG1, 0) == K_ACT_HOME);
     assert(key(KEY_VENDOR, 1) == 0 && key(KEY_VENDOR, 0) == 0);
     assert(key(KEY_LEFTCTRL, 1) == 0 && key(KEY_MICMUTE, 1) == K_ACT_HOME && key(KEY_MICMUTE, 0) == 0);
-    assert(key(KEY_LEFTCTRL, 0) == 0 && keys_alone_action(KEY_MICMUTE) == K_ACT_HOME);
+    assert(key(KEY_LEFTCTRL, 0) == 0 && keys_action_for(-1, KEY_MICMUTE, 0) == K_ACT_HOME);
     assert(key(KEY_LEFTMETA, 1) == 0 && key(KEY_ESC, 1) == K_ACT_HOME && key(KEY_ESC, 0) == 0 && key(KEY_LEFTMETA, 0) == 0);
     puts("PASS key_home=\"Super+Esc XF86Launch1 MicMute\": XF86Launch1 and MicMute go home (with Ctrl held too), "
          "Super+Esc still");

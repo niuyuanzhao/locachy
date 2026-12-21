@@ -12,6 +12,7 @@
 #include "../progs/view.c"
 
 #include "i18n-stub.h"
+#include "test-view-client.h"
 #undef main
 #include <assert.h>
 #include <png.h>
@@ -611,7 +612,7 @@ static void text_at(int page, double y, float lw, float lh, float em, char *out,
     q.bx = 10000;
     q.by = 10000;
     assert(view_call(s, &q, &r, &fd) == 0 && r.status == 0 && fd >= 0);
-    void *m = view_map(fd, r.size);
+    void *m = r.size <= SIZE_MAX ? base_memfd_map_sealed(fd, (size_t)r.size, F_SEAL_WRITE, BASE_MEMFD_AT_LEAST) : NULL;
     close(fd);
     size_t len;
     const char *t = reply_text(&r, m, (size_t)r.size, &len);
@@ -646,7 +647,7 @@ static void reflow_before(void)
     struct pos p = pos_now();
     assert(p.page >= 1 && p.ny > 0.05); /* the middle of a page, not its start */
     double px, py;
-    page_point(ax + aw / 2, ay, 1, &px, &py);
+    page_point(ax + aw / 2, ay, PAGE_NEAREST, &px, &py);
     em_before = doc.em;
     text_at(p.page, py, doc.lw, doc.lh, doc.em, top_before, sizeof top_before);
     assert(top_before[0]);
@@ -657,7 +658,7 @@ static void reflow_after(void)
     char after[256];
     double px, py;
     assert(doc.em == em_before + 1);
-    int page = page_point(ax + aw / 2, ay + 1, 1, &px, &py);
+    int page = page_point(ax + aw / 2, ay + 1, PAGE_NEAREST, &px, &py);
     text_at(page, py, doc.lw, doc.lh, doc.em, after, sizeof after);
     assert(strncmp(after, top_before, strlen(top_before) < 20 ? strlen(top_before) : 20) == 0);
     printf("PASS reflow (EPUB, >): text %.0f -> %.0f points, the top still \"%s\" (page %d of %d)\n", em_before,
@@ -698,7 +699,7 @@ static void queue_exports(void)
     int queued = nqueue;
     assert(prompt.kind == P_EXPORT);
     send_key('\n', 0); /* default sample.txt */
-    do_action(A_EXPORT);
+    do_action(A_EXPORT, NULL);
     snprintf(prompt.in.text, sizeof prompt.in.text, "second.txt");
     send_key('\n', 0);
     assert(nqueue == queued + 2);
@@ -1022,9 +1023,9 @@ static int bbox_in_flight(void)
 static void parity_bbox_huge_start(void)
 {
     v.rotate = 0; v.facing = 0;
-    go(pos_point(0, 0, -1));
+    nav_go(0, pos_point(0, 0, -1));
     zoom_to(VL_FIXED, 100, ax + aw / 2, ay + ah / 2);
-    do_action(A_TRIM_MARGINS);
+    do_action(A_TRIM_MARGINS, NULL);
     assert(settings.trim_margins);
 }
 
@@ -1041,7 +1042,7 @@ static void parity_bbox_huge(void)
     for (int i = 0; i < doc.pages; i++) if (doc.page[i].bbox_failed > 0) failed = i;
     assert(failed >= 0 && doc.page[failed].bounds == 0);
     assert(doc.crop[failed].x0 == 0 && doc.crop[failed].y1 == 1 && doc.item[failed].ox == 0);
-    do_action(A_TRIM_MARGINS);
+    do_action(A_TRIM_MARGINS, NULL);
     assert(!settings.trim_margins);
     printf("PASS Trim Margins: a display raster over the renderer's pixel limit shows an error, the page stays uncropped, retried at another zoom\n");
 }
@@ -1050,7 +1051,7 @@ static void parity_trim_start(void)
 {
     v.rotate = 0; v.facing = 0; v.mode = VL_FIT_PAGE;
     layout(); pos_go(pos_point(0, 0, -1));
-    do_action(A_TRIM_MARGINS);
+    do_action(A_TRIM_MARGINS, NULL);
 }
 
 static void parity_margins(void)
@@ -1064,13 +1065,13 @@ static void parity_margins(void)
     struct vl_params p = params();
     double X, Y, px, py;
     vl_page_to_screen(&p, &doc.item[0], 612, 792, ax, ay, v.sx, v.sy, 450, 142, &X, &Y);
-    assert(page_point((int)X, (int)Y, 0, &px, &py) == 0 && fabs(px - 450) < 2 && fabs(py - 142) < 2);
+    assert(page_point((int)X, (int)Y, PAGE_HIT, &px, &py) == 0 && fabs(px - 450) < 2 && fabs(py - 142) < 2);
     zoom_to(VL_FIXED, zoom_now() * 1.2, (int)X, (int)Y);
-    assert(page_point((int)X, (int)Y, 0, &px, &py) == 0 && fabs(px - 450) < 2 && fabs(py - 142) < 2);
-    v.rotate = 90; relayout_middle();
+    assert(page_point((int)X, (int)Y, PAGE_HIT, &px, &py) == 0 && fabs(px - 450) < 2 && fabs(py - 142) < 2);
+    v.rotate = 90; relayout_keep(NULL, 0);
     assert(fabs(doc.crop[0].x0 - (1 - b.y1)) < 1e-6 && fabs(doc.crop[0].y0 - b.x0) < 1e-6);
     v.rotate = 0;
-    do_action(A_TRIM_SELECTION);
+    do_action(A_TRIM_SELECTION, NULL);
     assert(!settings.trim_margins && trim.picking && trim.selection && doc.item[0].ox == 0);
     v.mode = VL_FIT_PAGE; layout(); pos_go(pos_point(0, 0, -1)); draw();
     printf("PASS Trim Margins: rendered-content bounds, 4%% expansion/minimum, rotation, actual pixels and zoom coordinate anchors\n");
@@ -1095,12 +1096,12 @@ static void parity_selection_found(void)
 {
     assert(find.cur_page >= 0 && find.cur_hit >= 0);
     find_bar(0);
-    do_action(A_TRIM_SELECTION);
+    do_action(A_TRIM_SELECTION, NULL);
     assert(!trim.selection && doc.item[0].ox == 0 && doc.item[0].oy == 0);
-    do_action(A_TRIM_SELECTION);
+    do_action(A_TRIM_SELECTION, NULL);
     key_doc(27, 0);
     assert(!trim.selection && !trim.picking);
-    do_action(A_TRIM_MARGINS);
+    do_action(A_TRIM_MARGINS, NULL);
     state_save();
     char *stored = state_read();
     assert(stored && !strstr(stored, "trim_selection") && !strstr(stored, "trim_box"));
@@ -1112,7 +1113,7 @@ static void parity_selection_found(void)
     settings.trim_margins = 0; settings.sidebar = 1; settings.side_width = 90;
     state_load(NULL, &test, 0);
     assert(settings.trim_margins && !settings.sidebar && settings.side_width == 377);
-    do_action(A_TRIM_MARGINS);
+    do_action(A_TRIM_MARGINS, NULL);
     sidebar(1);
     printf("PASS Trim To Selection: actual rectangle pointer dispatch, normalized all-page crop, search after crop, toggle/Escape and margins/sidebar persistence\n");
 }
@@ -1123,7 +1124,7 @@ static void parity_crop_interaction_start(void)
     trim.selection = 1; trim.picking = 0;
     trim.box = (struct vl_crop){ .05, .05, .95, .85 };
     settings.trim_margins = 0;
-    pix_flush(); layout(); go(pos_point(0, 0, -1));
+    pix_flush(); layout(); nav_go(0, pos_point(0, 0, -1));
     settings.tool = TOOL_TEXT;
 }
 
@@ -1138,7 +1139,7 @@ static void parity_crop_link(void)
 {
     assert(current_page() == 1);
     printf("PASS actual internal link hit testing and target navigation after crop\n");
-    do_action(A_TRIM_SELECTION);
+    do_action(A_TRIM_SELECTION, NULL);
 }
 
 static void parity_find_utf8(void)
@@ -1174,7 +1175,7 @@ static void parity_find_utf8(void)
 
 static void parity_blank_page(void)
 {
-    do_action(A_TRIM_MARGINS);
+    do_action(A_TRIM_MARGINS, NULL);
 }
 static void parity_blank_bounds(void)
 {
@@ -1182,7 +1183,7 @@ static void parity_blank_bounds(void)
     assert(doc.crop[0].x0 == 0 && doc.crop[0].y0 == 0 && doc.crop[0].x1 == 1 && doc.crop[0].y1 == 1);
     assert(doc.item[0].ox == 0 && doc.item[0].oy == 0);
     printf("PASS real blank white PDF page remains uncropped under Trim Margins\n");
-    do_action(A_TRIM_MARGINS);
+    do_action(A_TRIM_MARGINS, NULL);
 }
 
 static double parity_old_lw;
@@ -1223,22 +1224,22 @@ static void parity_reflow_screen(void)
 
 static void parity_bookmarks(void)
 {
-    do_action(A_SINGLE); do_action(A_FIT_PAGE); go(pos_point(0, 0, -1));
-    do_action(A_BOOKMARK); assert(doc.bookmark[0]);
-    go(pos_point(1, 0, -1)); do_action(A_BOOKMARK); assert(doc.bookmark[1]);
-    do_action(A_BOOKMARK_RENAME);
-    snprintf(prompt.in.text, sizeof prompt.in.text, "Second chapter"); prompt_done(1);
+    do_action(A_SINGLE, NULL); do_action(A_FIT_PAGE, NULL); nav_go(0, pos_point(0, 0, -1));
+    do_action(A_BOOKMARK, NULL); assert(doc.bookmark[0]);
+    nav_go(0, pos_point(1, 0, -1)); do_action(A_BOOKMARK, NULL); assert(doc.bookmark[1]);
+    do_action(A_BOOKMARK_RENAME, NULL);
+    snprintf(prompt.in.text, sizeof prompt.in.text, "Second chapter"); prompt_done('\n', ACT_NONE);
     assert(!strcmp(doc.bookmark[1], "Second chapter"));
-    do_action(A_BOOKMARK_PREV); assert(current_page() == 0);
-    do_action(A_BOOKMARK_NEXT); assert(current_page() == 1);
+    do_action(A_BOOKMARK_PREV, NULL); assert(current_page() == 0);
+    do_action(A_BOOKMARK_NEXT, NULL); assert(current_page() == 1);
     sidebar(1); ui.tab = TAB_BOOKMARKS; draw(); press_id(HIT_BOOKMARK); assert(current_page() == 0);
     state_save();
     free(doc.bookmark[0]); doc.bookmark[0] = NULL;
     free(doc.bookmark[1]); doc.bookmark[1] = NULL;
     state_load(doc.path, NULL, 0);
     assert(doc.bookmark[0] && !strcmp(doc.bookmark[1], "Second chapter"));
-    do_action(A_CONTINUOUS); assert(settings.paged);
-    go(pos_point(1, 0, -1)); draw();
+    do_action(A_CONTINUOUS, NULL); assert(settings.paged);
+    nav_go(0, pos_point(1, 0, -1)); draw();
     assert(doc.item[0].hidden && !doc.item[1].hidden && current_page() == 1);
     screen_step(-1); assert(current_page() == 0);
     zoom_to(VL_FIXED, 1, ax + aw / 2, ay + ah / 2);
@@ -1250,10 +1251,10 @@ static void parity_bookmarks(void)
     wheel.wheel = 1;
     pointer(&wheel);
     assert(current_page() == 0 && v.sy == doc.full_h - ah);
-    do_action(A_CONTINUOUS);
-    go(pos_point(0, 0, -1)); assert(!settings.paged);
-    do_action(A_FIT_AUTO); assert(v.mode == VL_FIT_AUTO);
-    do_action(A_RELOAD);
+    do_action(A_CONTINUOUS, NULL);
+    nav_go(0, pos_point(0, 0, -1)); assert(!settings.paged);
+    do_action(A_FIT_AUTO, NULL); assert(v.mode == VL_FIT_AUTO);
+    do_action(A_RELOAD, NULL);
 }
 
 static void parity_reloaded(void)
@@ -1292,9 +1293,9 @@ static void parity_ime_found(void)
 /* Every prompt has the find bar's input method: a bookmark renamed in Chinese. */
 static void ime_prompt(void)
 {
-    go(pos_point(0, 0, -1));
-    if (!doc.bookmark[0]) do_action(A_BOOKMARK);
-    do_action(A_BOOKMARK_RENAME);
+    nav_go(0, pos_point(0, 0, -1));
+    if (!doc.bookmark[0]) do_action(A_BOOKMARK, NULL);
+    do_action(A_BOOKMARK_RENAME, NULL);
     assert(prompt.kind == P_BOOKMARK && input_owner() == INPUT_PROMPT && !(prompt_edit.flags & UI_EDIT_PASSWORD));
     ime_set_mode(IME_MODE_CN);
     mods_now = 0;
@@ -1314,9 +1315,9 @@ static void ime_prompt(void)
 
 static void parity_tabs_open(void)
 {
-    go(pos_point(1, 0, -1)); zoom_to(VL_FIXED, 1.25, ax + aw / 2, ay + ah / 2);
+    nav_go(0, pos_point(1, 0, -1)); zoom_to(VL_FIXED, 1.25, ax + aw / 2, ay + ah / 2);
     snprintf(pick_out, sizeof pick_out, "%s", sample("sample.md")); pick_ok = 1;
-    do_action(A_OPEN);
+    do_action(A_OPEN, NULL);
 }
 
 static void parity_tabs_back(void)
@@ -1334,7 +1335,7 @@ static void parity_tabs_close(void)
 static void parity_tabs_reopen(void)
 {
     assert(tabs.n == 1 && tabs.nclosed == 1 && !strcmp(doc.format, "Markdown"));
-    do_action(A_REOPEN_TAB);
+    do_action(A_REOPEN_TAB, NULL);
 }
 
 static void parity_tabs_restored(void)
@@ -1498,7 +1499,7 @@ static void forms_combo_cut(void)
     assert(!strcmp(next->label, "Beta") && !strcmp(next->value, "b"));
     int queued = nqueue;
     next->truncated = 1;
-    assert(field_key(K_DOWN, 0) && nqueue == queued);
+    key_doc(K_DOWN, 0); assert(nqueue == queued);
     next->truncated = 0;
     puts("PASS forms: keyboard choice does not submit a truncated option");
 }
@@ -2047,8 +2048,8 @@ static void table_gone(void)
 /* The magnifier's pixel dx, dy from its middle. */
 static uint32_t mag_at(int dx, int dy)
 {
-    int x, y;
-    mag_place(&x, &y);
+    int x = base_clamp(mag.X - mag.w / 2, ax, ax + (int)fmax(0, aw - mag.w - 1));
+    int y = base_clamp(mag.Y - mag.h / 2, ay, ay + (int)fmax(0, ah - mag.h - 1));
     return pic[y + mag.h / 2 + dy][x + mag.w / 2 + dx];
 }
 
@@ -2112,14 +2113,18 @@ static void pres_window(void)
     pres.overlay_until = base_monotonic() + 2.5;
     draw();
     int ox = SW - (W / 16) / 2 - 4;
-    assert(!pres_in_overlay(ox, window_top + 3) && pres_in_overlay(ox, window_top + 4));
     assert(pic[window_top + 4 + (W / 16) / 8][ox] == SELECTED);
-    pres_pointer(&(struct pointer_event){ .x = 500, .y = window_top + 1 });
+    double until = pres.overlay_until;
+    pointer(&(struct pointer_event){ .x = ox, .y = window_top + 3, .buttons = 1 });
+    assert(pres.overlay_until == until);
+    pointer(&(struct pointer_event){ .x = ox, .y = window_top + 4, .buttons = 1 });
+    assert(pres.overlay_until >= until && ui.dirty);
+    pointer(&(struct pointer_event){ .x = 500, .y = window_top + 1 });
     assert(pres.bar);
     draw();
     int col, row;
     assert(hit_cell(HIT_PRES + 2, &col, &row) && row == 1);
-    pres_pointer(&(struct pointer_event){ .x = 500, .y = window_top + CH + 2 });
+    pointer(&(struct pointer_event){ .x = 500, .y = window_top + CH + 2 });
     assert(!pres.bar);
     window_top = 0;
     draw();
@@ -2186,9 +2191,9 @@ static void pres_link_press(void)
     int X, Y;
     pres_spot(100, 287, &X, &Y);
     struct pointer_event e = { .x = X, .y = Y, .col = X / CW, .row = (Y - TOP) / CH, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
-    pres_pointer(&e);
+    pointer(&e);
     e.pressed = 0;
-    pres_pointer(&e);
+    pointer(&e);
 }
 
 static void pres_link_followed(void)
@@ -2360,7 +2365,7 @@ static void overview_saved(void)
     assert(stored && strstr(stored, "columns=4 ") && strstr(stored, "rtl=1\t"));
     free(stored);
     settings.rtl = 0;
-    do_action(A_SINGLE);
+    do_action(A_SINGLE, NULL);
 }
 
 /* File lifecycle: Open Recent (MaxRecentItems 10), Open Containing Folder,
@@ -2581,13 +2586,13 @@ static void reflow_bookmark_reopened(void)
 /* The bookmarks panel's keys and menu. */
 static void panel_start(void)
 {
-    for (int i = 0; i < 2; i++) if (!doc.bookmark[i]) { go(pos_point(i, 0, -1)); do_action(A_BOOKMARK); }
+    for (int i = 0; i < 2; i++) if (!doc.bookmark[i]) { nav_go(0, pos_point(i, 0, -1)); do_action(A_BOOKMARK, NULL); }
     sidebar(1);
     ui.tab = TAB_BOOKMARKS;
     draw();
     press_id(HIT_TAB + TAB_BOOKMARKS);
     assert(ui.focus == FOCUS_SIDEBAR && doc.bookmark[0] && doc.bookmark[1]);
-    go(pos_point(0, 0, -1));
+    nav_go(0, pos_point(0, 0, -1));
 }
 
 static void panel_down(void) { assert(ui.bm_page == 1 && current_page() == 1); }
@@ -2850,7 +2855,7 @@ static void test_scrollbar_continuous(void)
     draw();
 
     /* Scrollbar rendered on right side: border, track, and thumb. */
-    struct ui_scrollbar_geom g = sb_geom(scroll_model());
+    struct ui_scrollbar_geom g = scroll_model().bar;
     assert(g.max == doc.full_h - ah && g.thumb_start == ay && g.thumb_len < ah);
     int sbx = ax + aw;
     int mid_x = sbx + scroll_w / 2;
@@ -2887,7 +2892,7 @@ static void test_scrollbar_continuous(void)
     assert(!sb.drag.active && v.sy == doc.full_h - ah);
 
     /* Clicking the track above the thumb jumps up and continues dragging. */
-    g = sb_geom(scroll_model());
+    g = scroll_model().bar;
     assert(g.thumb_start > ay + 10);
     int track_y = ay + 4;
     ev = (struct pointer_event){ .x = mid_x, .y = track_y, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
@@ -2905,7 +2910,7 @@ static void test_scrollbar_continuous(void)
 
     /* Clicking track below thumb jumps down. */
     v.sy = 0;
-    g = sb_geom(scroll_model());
+    g = scroll_model().bar;
     ev = (struct pointer_event){ .x = mid_x, .y = ay + ah - 4, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
     pointer(&ev);
     assert(sb.drag.active && v.sy == doc.full_h - ah);
@@ -2915,7 +2920,7 @@ static void test_scrollbar_continuous(void)
 
     /* Scrollbar drag preserves a pending multi-point line/polygon placement on release or cancel. */
     ptr.drag = D_LINE;
-    g = sb_geom(scroll_model());
+    g = scroll_model().bar;
     ev = (struct pointer_event){ .x = mid_x, .y = g.thumb_start + 2, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
     pointer(&ev);
     assert(ptr.drag == D_SCROLL && ptr.saved_drag == D_LINE);
@@ -2952,7 +2957,7 @@ static void test_scrollbar_continuous(void)
     v.zoom = VL_ZOOM_MIN;
     layout();
     assert(doc.full_h <= ah);
-    g = sb_geom(scroll_model());
+    g = scroll_model().bar;
     assert(g.max == 0);
     draw();
     assert(pic[ay + 10][sbx] == (DESK & 0xFFFFFF) && pic[ay + 10][mid_x] == (DESK & 0xFFFFFF));
@@ -2965,7 +2970,7 @@ static void test_scrollbar_continuous(void)
     layout();
     v.sy = 0;
     assert(doc.pages >= 5);
-    g = sb_geom(scroll_model());
+    g = scroll_model().bar;
     assert(g.max > 0);
     ev = (struct pointer_event){ .x = ax + 20, .y = ay + 20 };
     pointer(&ev);
@@ -2986,7 +2991,7 @@ static void test_scrollbar_continuous(void)
     assert(!sb.drag.active);
 
     /* Presentation mode: scroll_w == 0 (full width, scrollbar hidden). */
-    do_action(A_PRESENTATION);
+    do_action(A_PRESENTATION, NULL);
     assert(pres.on && scroll_w == 0 && aw == SW);
     pres_exit();
     assert(!pres.on && scroll_w > 0 && aw == SW - scroll_w);
@@ -3009,7 +3014,7 @@ static void test_scrollbar_gallery(void)
     geometry();
     gal.top = 0;
     gal_place(0);
-    struct ui_scrollbar_geom g = sb_geom(scroll_model());
+    struct ui_scrollbar_geom g = scroll_model().bar;
     assert(g.max > 0 && gal.top == 0);
     struct pointer_event ev = { .x = ax + 20, .y = ay + 20 };
     pointer(&ev);

@@ -339,7 +339,7 @@ class LocalBuild(unittest.TestCase):
             self.assertIn("not a package name", result.stderr)
 
     def test_key_lookup_code_names_no_fetch_import_or_trust(self):
-        """The helpers every key lookup runs (check_keys, aur_keys) and the
+        """The helpers every key lookup runs (check_keys, run_aur_capture) and the
         --check-keys mode: GnuPG only lists keys there; no keyserver, import or
         trust operation, and no variable or option that skips the lookup."""
         text = SOURCE.read_text()
@@ -361,7 +361,8 @@ class LocalBuild(unittest.TestCase):
         # The lookup's answer: exit 4 (a provider to choose) passes through,
         # any other failure stops the run; only an answer is checked.
         self.assertIn('run_aur_capture keys "$failed" keys "${lookup[@]}" "${providers_opt[@]}" "$@"', mode)
-        self.assertIn('keys) cmd=(aur_keys) ;;', capture)
+        self.assertIn('cmd=("${aur_runner[@]}" python3 -I "$helper" keys) ;;', capture)
+        self.assertIn('helper=$4/link/locachy_aur.py', capture)
         self.assertIn('_out=$("${cmd[@]}" "$@") || _rc=$?', capture)
         self.assertIn('if [ "$_rc" -eq 4 ]; then', capture)
         self.assertIn('[ "$_rc" -eq 0 ] || die "$_msg"', capture)
@@ -1783,6 +1784,7 @@ class AurProvidesResolution(unittest.TestCase):
         bin_dir.mkdir()
         script = self.root / "preflight-build"
         script.write_text(SOURCE.read_text().replace("bdir=/var/lib/locachy/builder", f"bdir={bdir}"))
+        shutil.copyfile(SOURCE.parent / "locachy_rc.sh", self.root / "locachy_rc.sh")
         for name, body in (
             ("getent", "exit 0"),
             ("setpriv", 'while [ "$1" != --reset-env ]; do shift; done; shift; exec "$@"'),

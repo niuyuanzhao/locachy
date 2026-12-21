@@ -691,22 +691,11 @@ static int match_action(struct table *tb, int ev_code, int mods)
     return 0;
 }
 
-int keys_match_action(int ev_code, int c, int a, int s, int m)
+int keys_action_for(int fd, int ev_code, int mods)
 {
+    if (fd >= 0) return match_action(table_of(fd), ev_code, mods);
     read_table();
-    return match_action(&tables[0], ev_code,
-                        (c ? KEYS_CTRL : 0) | (a ? KEYS_ALT : 0) | (s ? KEYS_SHIFT : 0) | (m ? KEYS_META : 0));
-}
-
-int keys_device_action(int fd, int ev_code, int c, int a, int s, int m)
-{
-    return match_action(table_of(fd), ev_code,
-                        (c ? KEYS_CTRL : 0) | (a ? KEYS_ALT : 0) | (s ? KEYS_SHIFT : 0) | (m ? KEYS_META : 0));
-}
-
-int keys_alone_action(int code)
-{
-    return code >= KEY_MUTE ? keys_match_action(code, 0, 0, 0, 0) : 0;
+    return match_action(&tables[0], ev_code, mods);
 }
 
 int keys_open(void)
@@ -716,7 +705,7 @@ int keys_open(void)
      * evdev device of its own, no lease from process 1. */
     if (key_transport()) return 1;
 #ifdef CONFIG_TTY
-    if (tty_backend_explicit() || tty_backend_wanted()) {
+    if (tty_backend_wanted()) {
         say("keys: terminal backend requested, but none is open; no input devices are opened");
         exit(WL_EXIT_UNAVAILABLE);
     }

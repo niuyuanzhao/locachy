@@ -5,8 +5,9 @@ subcommands by shell launchers (locachy-app).
 """
 from __future__ import annotations
 
-import argparse, fnmatch, gettext, json, os, re, shutil, signal, socket, stat, subprocess, sys, time
+import argparse, fnmatch, gettext, json, os, pwd, re, shutil, signal, socket, stat, subprocess, sys, time
 from contextlib import ExitStack, suppress
+from functools import partial
 from pathlib import Path
 from typing import Iterable, Optional, Sequence, Union
 
@@ -42,6 +43,33 @@ VIRTIOFSD_CANDIDATES = ("/usr/lib/virtiofsd", "/usr/libexec/virtiofsd", "/usr/bi
 _SOCK_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]+")
 _QEMU_HELP_CACHE: dict[tuple[str, str], list[str]] = {}
 PathLike = Union[str, os.PathLike[str]]
+DISK_DEVICES = {
+    "virtio": "virtio-blk-pci,drive={drive},iothread={thread}{discard}",
+    "nvme": "nvme,drive={drive}", "sata": "ide-hd,drive={drive},bus=ide.0",
+}
+NIC_MODELS = {"virtio": "virtio-net-pci", "e1000e": "e1000e"}
+DISPLAY_FLAGS = {False: ("-display", "{display}"), True: ("-display", "none", "-vnc", "{vnc}")}
+NETDEV_FLAGS = {
+    "none": ("-nic", "none"), "user": ("-nic", "user,model={nic}{forward}"),
+    "device": ("-netdev", "{net},id=net0", "-device", "{nic},netdev=net0"),
+    "stream": ("-netdev", "stream,id=net0,server=off,addr.type=unix,addr.path={sock}",
+               "-device", "{nic},netdev=net0"),
+}
+WINMAINT_OPTIONS = {"vm_" + k.replace("-", "_"): "--" + k for k in
+                    ("memory", "cpus", "iso", "virtio-iso", "nic", "disk-bus")}
+VM_DEFAULTS = {"vm_memory": "4096", "vm_cpus": "4", "vm_os": "linux", "vm_gpu": "2d",
+               "vm_audio": "0", "vm_share_home": "0"}
+VM_SHARED = {"vm_kind", "vm_freeze", "vm_display", "vm_attach", "vm_detach"}
+VM_KIND_KEYS = {
+    "winmaint": WINMAINT_OPTIONS.keys(), "compute": {"vm_name"},
+    "custom": WINMAINT_OPTIONS.keys() | VM_DEFAULTS.keys() | {"vm_base", "vm_disk", "vm_uefi", "vm_tpm"},
+}
+VM_KEYS = VM_SHARED.union(*VM_KIND_KEYS.values())
+VM_PATHS = {"vm_base", "vm_disk", "vm_iso", "vm_virtio_iso"}
+VM_DOMAINS = {"vm_os": ("linux", "windows"), "vm_nic": tuple(NIC_MODELS),
+              "vm_gpu": ("2d", "gl"), "vm_freeze": ("qmp", "none"),
+              **dict.fromkeys(("vm_uefi", "vm_tpm", "vm_audio", "vm_share_home"), ("0", "1"))}
+
 
 
 def _qemu_help_lines(flag: str, qemu_bin: Optional[str] = None) -> list[str]:
@@ -610,8 +638,8 @@ def build_vm_argv(
     display_gl: bool = True,
 ) -> list[str]:
     """Canonical QEMU argv builder for all LOCachy VMs (custom, winmaint, compute)."""
-    for label, val, choices in (("disk bus", disk_bus, ("virtio", "nvme", "sata")),
-                                ("NIC", nic, ("virtio", "e1000e")),
+    for label, val, choices in (("disk bus", disk_bus, DISK_DEVICES),
+                                ("NIC", nic, NIC_MODELS),
                                 ("netdev", net, ("none", "user", "passt")),
                                 ("GPU", gpu, ("2d", "virtio-vga", "gl", "std"))):
         if val not in choices:
@@ -648,15 +676,13 @@ def build_vm_argv(
         argv += ["-sandbox", f"on,obsolete=deny,elevateprivileges=deny,spawn={spawn_policy},resourcecontrol=deny"]
 
     drive = f"file={disk_path},format={disk_fmt},if=none,id={disk_drive_id},cache=none,aio={aio}" + (",discard=unmap" if discard_drive else "")
-    serial = f",serial={disk_serial}" if disk_bus != "sata" and disk_serial else ""
     if disk_bus == "virtio":
         argv += ["-object", f"iothread,id={iothread_id}"]
-        dev = f"virtio-blk-pci,drive={disk_drive_id},iothread={iothread_id}" + (",discard=on" if discard_device else "")
-    elif disk_bus == "nvme":
-        dev = f"nvme,drive={disk_drive_id}"
-    else:
-        dev = f"ide-hd,drive={disk_drive_id},bus=ide.0"
-    argv += ["-drive", drive, "-device", dev + serial]
+    dev = DISK_DEVICES[disk_bus].format(drive=disk_drive_id, thread=iothread_id,
+                                       discard=",discard=on" if discard_device else "")
+    if disk_serial and disk_bus != "sata":
+        dev += f",serial={disk_serial}"
+    argv += ["-drive", drive, "-device", dev]
 
     if rng:
         argv += ["-object", "rng-builtin,id=rng0", "-device", "virtio-rng-pci,rng=rng0"]
@@ -681,17 +707,16 @@ def build_vm_argv(
         argv += ["-drive", f"file={seed},format=raw,readonly=on,if=none,id={seed_id}",
                  "-device", f"usb-storage,drive={seed_id},bus=xhci.0,removable=on"]
 
-    if vnc:
-        argv += ["-display", "none", "-vnc", vnc]
-    else:
+    if not vnc:
+        backend = display.partition(",")[0]
         if display in ("gtk", "sdl") and gpu in ("2d", "gl"):
             gl_opt = f",gl={'on' if gpu == 'gl' else 'off'}" if display_gl else ""
-            display = f"{display}{gl_opt},window-close=off"
+            display += f"{gl_opt},window-close=off"
         elif display.startswith("gtk"):
             display = qemu_gtk_display(display)
-        elif (display == "sdl" or display.startswith("sdl,")) and "window-close=" not in display:
+        elif backend == "sdl" and "window-close=" not in display:
             display += ",window-close=off"
-        argv += ["-display", display]
+    argv += [flag.format(display=display, vnc=vnc) for flag in DISPLAY_FLAGS[bool(vnc)]]
 
     if serial_stdio:
         argv += ["-serial", "mon:stdio"]
@@ -702,20 +727,17 @@ def build_vm_argv(
         if sock:
             argv += [flag, f"unix:{validate_sock_path(sock, label)},server=on,wait=off"]
 
-    nic_model = "e1000e" if nic == "e1000e" else "virtio-net-pci"
-    if net == "none":
-        argv += ["-nic", "none"]
-    elif net == "user" and ssh_port is not None and (port := int(ssh_port)) > 0:
+    net_mode, sock, forward = net, "", ""
+    if net == "user" and ssh_port is not None and (port := int(ssh_port)) > 0:
         if not 1024 <= port <= 65535:
             raise ValueError(f"invalid VM ssh_port: {port}")
-        argv += ["-nic", f"user,model={nic_model},hostfwd=tcp:127.0.0.1:{port}-:22"]
-    elif net == "passt" or rng:
-        backend = f"{net},id=net0"
-        if net == "passt" and passt_sock:
-            backend = f"stream,id=net0,server=off,addr.type=unix,addr.path={validate_sock_path(passt_sock, 'passt socket')}"
-        argv += ["-netdev", backend, "-device", f"{nic_model},netdev=net0"]
-    else:
-        argv += ["-nic", f"user,model={nic_model}"]
+        forward = f",hostfwd=tcp:127.0.0.1:{port}-:22"
+    elif net == "passt" and passt_sock:
+        net_mode, sock = "stream", validate_sock_path(passt_sock, "passt socket")
+    elif net == "passt" or (net == "user" and rng):
+        net_mode = "device"
+    argv += [flag.format(net=net, nic=NIC_MODELS[nic], sock=sock, forward=forward)
+             for flag in NETDEV_FLAGS[net_mode]]
 
     if audio:
         argv += ["-audiodev", "pa,id=snd0", "-device", "ich9-intel-hda", "-device", "hda-duplex,audiodev=snd0"]
@@ -728,11 +750,257 @@ def build_vm_argv(
     return argv
 
 
+def _prepare_vm(args: argparse.Namespace) -> list[str]:
+    """Validate the launch snapshot; return need_tpm, need_vfs, vfs_dir, argv."""
+    name, path = args.name, Path(args.config)
+    fields = sys.stdin.buffer.read().decode("utf-8").split("\0")
+    if fields.pop() or len(fields) % 2 or "" in fields[::2]:
+        raise ValueError(f"{name}: incomplete VM configuration snapshot")
+    conf = dict(zip(fields[::2], fields[1::2]))
+    kind = conf.get("vm_kind") or "custom"
+    if kind not in VM_KIND_KEYS:
+        raise ValueError(f'{name}: unknown vm_kind "{kind}" (expected winmaint, compute, or custom)')
+    unknown = sorted(key for key in conf if key.startswith("vm_") and key not in VM_KEYS)
+    if unknown:
+        raise ValueError(f"{name}: unknown {unknown[0]} in {path} (the vm_* keys are a closed set: see VM-APPS.md)")
+    for key in sorted((VM_KEYS - VM_SHARED - VM_KIND_KEYS[kind]).intersection(conf)):
+        if not conf[key]:
+            continue
+        if key == "vm_name":
+            reason = "applies to vm_kind compute only"
+        elif kind == "compute" and key in ("vm_memory", "vm_cpus", "vm_iso"):
+            reason = "does not apply to vm_kind compute (the VM keeps its own hardware)"
+        else:
+            reason = f"is for vm_kind custom only (vm_kind is {kind})"
+        raise ValueError(f"{name}: {key} {reason}")
+    vname = conf.get("vm_name") or name
+    if kind == "compute" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", vname):
+        raise ValueError(f"{name}: invalid vm_name ({vname})")
+    if not 0 <= args.prefix_count <= len(args.launch):
+        raise ValueError(f"{name}: invalid VM command prefix length")
+    prefix, override = args.launch[:args.prefix_count], args.launch[args.prefix_count:]
+    opts = {k: v for k in VM_KEYS if (v := conf.get(k, "").rstrip("\n"))}
+    display = opts.get("vm_display", "gtk")
+    saved = conf.get("command", "").rstrip("\n")
+    declarative = kind == "custom" and not (override or saved)
+    state_dir = Path(args.state_dir)
+
+    warn = partial(print, f"locachy-app: {name}:", file=sys.stderr)
+
+    def validate(key, value):
+        choices = VM_DOMAINS.get(key)
+        if key == "vm_display" and declarative:
+            choices = ("gtk", "sdl", "none")
+        if key == "vm_disk_bus":
+            choices = tuple(DISK_DEVICES) if kind == "custom" else ("virtio", "nvme")
+        if choices and value not in choices:
+            if choices == ("0", "1"):
+                raise ValueError(f"{name}: {key} must be 0 or 1")
+            suffix = " for winmaint" if kind == "winmaint" else ""
+            expected = " or ".join(choices) if len(choices) == 2 else ", ".join(choices[:-1]) + f", or {choices[-1]}"
+            raise ValueError(f'{name}: unknown {key} "{value}"{suffix} (expected {expected})')
+        pattern = {"vm_memory": r"[1-9][0-9]*", "vm_cpus": r"[1-9][0-9]*",
+                   "vm_display": r"[A-Za-z0-9][A-Za-z0-9_,=.-]{0,63}"}.get(key)
+        if pattern and not re.fullmatch(pattern, value):
+            raise ValueError(f"{name}: invalid {key} ({value})")
+        if key not in VM_PATHS:
+            return
+        image = Path(value)
+        if not image.is_absolute():
+            raise ValueError(f"{name}: {key} must be an absolute path: {value}")
+        if kind == "custom":
+            if any(part in (".", "..") for part in value.split("/")):
+                raise ValueError(f"{name}: {key} has . or .. in it: {value}")
+            root = state_dir.parent
+            if image.is_relative_to(root) or image.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"{name}: {key} is inside {root}, which remove deletes: {value}")
+            if not image.exists():
+                raise ValueError(f"{name}: {key} does not exist: {value}")
+        if key in ("vm_iso", "vm_virtio_iso") and not image.is_file():
+            raise ValueError(f"{name}: {key} must be a regular file (not a directory or a device): {value}")
+        for flag, access in (("-r", "readable"), ("-w", "writable")):
+            if flag == "-w" and key != "vm_disk":
+                break
+            allowed = (subprocess.run([*prefix, "test", flag, value], stdin=subprocess.DEVNULL).returncode == 0
+                       if prefix else os.access(value, os.W_OK if flag == "-w" else os.R_OK, effective_ids=True))
+            if not allowed:
+                raise ValueError(f"{name}: {key} ({value}) is not {access} by uid {args.uid}")
+
+    for key in sorted(opts):
+        validate(key, opts[key])
+    if prefix:
+        subprocess.run(["install", "-d", "-m", "0711", state_dir.parent], check=True)
+        subprocess.run(["install", "-d", "-o", str(args.uid), "-m", "0700", state_dir], check=True)
+    else:
+        state_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state_dir.mkdir(mode=0o700, exist_ok=True)
+    with suppress(FileNotFoundError):
+        subprocess.run(["chattr", "+C", state_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    no_helpers = ["0", "0", ""]
+    if override:
+        return no_helpers + override
+    winmaint = os.environ.get("LOCACHY_WINMAINT_TOOL") or "/usr/local/bin/locachy-winmaint"
+    if kind != "custom":
+        tool = winmaint if kind == "winmaint" else os.environ.get("LOCACHY_COMPUTE_TOOL") or "/usr/local/bin/locachy-compute"
+        if not os.access(tool, os.X_OK):
+            raise RuntimeError(f"{name}: {tool} is not installed")
+        argv = [tool, "vm", *(["run", vname] if kind == "compute" else []),
+                "--display", display, "--qmp-sock", args.qmp]
+        if kind == "winmaint":
+            if args.want_net != "1":
+                argv.append("--no-net")
+            for key, flag in WINMAINT_OPTIONS.items():
+                if value := opts.get(key):
+                    argv += [flag, value]
+        return no_helpers + argv
+
+    base, disk = opts.get("vm_base"), opts.get("vm_disk")
+    if saved:
+        if base or disk:
+            raise ValueError(f"{name}: command= is exclusive with vm_base and vm_disk (command= is a launcher, not a disk)")
+        # Match the launcher's read -r -a: only the first line and shell IFS.
+        argv = re.findall(r"[^ \t]+", (saved + " " + conf.get("arguments", "").rstrip("\n")).split("\n", 1)[0])
+        if not argv:
+            raise ValueError(f"{name} has no command (command= in {path})")
+        return no_helpers + argv
+    if not (base or disk):
+        raise ValueError(f"{name}: custom VM needs command=, vm_base=, or vm_disk= in {path}")
+    if base and disk:
+        raise ValueError(f"{name}: set either vm_base= (overlay) or vm_disk= (direct image), not both")
+    values = {**VM_DEFAULTS, **opts}
+    os_kind, gpu = values["vm_os"], values["vm_gpu"]
+    windows = os_kind == "windows"
+    if windows and gpu == "gl":
+        raise ValueError(f'{name}: vm_gpu="gl" (virgl) is for Linux guests only')
+    qemu = os.environ.get("LOCACHY_QEMU_BIN") or "qemu-system-x86_64"
+    for tool in (qemu, "qemu-img"):
+        if not shutil.which(tool):
+            raise RuntimeError(f"{name}: {tool} is not installed")
+    # Run all image and firmware access under the same credentials as QEMU.
+    vm_python = [*prefix, sys.executable, "-I", __file__]
+    vm_capture = partial(locachy_sys.capture_command, timeout=90, check=False)
+    disk_path = str(state_dir / "disk.qcow2") if base else disk
+    if base:
+        if not os.path.exists(disk_path):
+            result = vm_capture([*vm_python, "qcow2-overlay", base, disk_path])
+            if result.returncode:
+                raise RuntimeError(f"{name}: cannot create its overlay over {base}: {locachy_sys.command_detail(result)}")
+        disk_fmt = "qcow2"
+    else:
+        result = vm_capture([*vm_python, "disk-format", disk_path])
+        if result.returncode:
+            raise RuntimeError(f"{name}: vm_disk is not a raw or qcow2 image qemu-img can read: {disk_path}")
+        disk_fmt = result.stdout.decode("ascii").rstrip("\n")
+
+    iso, virtio_iso = (opts.get(key) for key in ("vm_iso", "vm_virtio_iso"))
+    iso_boot, seed, record = True, None, {}
+    bus, nic = opts.get("vm_disk_bus"), opts.get("vm_nic")
+    if windows:
+        blank = vm_capture([*vm_python, "disk-blank", disk_path, disk_fmt]).returncode == 0
+        winiso = os.environ.get("LOCACHY_WINISO_TOOL") or "/usr/local/bin/locachy-winiso"
+
+        if os.access(winiso, os.X_OK):
+            for key, iso_kind in (("vm_iso", "windows"), ("vm_virtio_iso", "virtio-win")):
+                if opts.get(key):
+                    continue
+                result = locachy_sys.capture_command([winiso, "path", iso_kind], timeout=90, text=True, check=False)
+                supplied = result.stdout.rstrip("\n")
+                if result.returncode == 0:
+                    if os.path.isabs(supplied) and "\n" not in supplied and os.path.isfile(supplied):
+                        validate(key, supplied)
+                        opts[key] = supplied
+                    else:
+                        warn(f"locachy-winiso path {iso_kind} gave no usable path: none supplied")
+                elif result.returncode != 3:
+                    warn(f"locachy-winiso path {iso_kind} failed (status {result.returncode}): none supplied")
+        explicit_iso = iso
+        iso, virtio_iso = opts.get("vm_iso"), opts.get("vm_virtio_iso")
+        if not explicit_iso:
+            iso_boot = blank
+            if not iso and blank:
+                warn("its disk is blank and it has no Windows installation ISO: set vm_iso, or run locachy-winiso fetch windows")
+        if virtio_iso:
+            seed_path = state_dir / "drivers.img"
+            seed_stat = None
+            with suppress(FileNotFoundError, NotADirectoryError):
+                seed_stat = seed_path.stat()
+            if seed_stat and seed_stat.st_size and os.stat(virtio_iso).st_mtime_ns <= seed_stat.st_mtime_ns:
+                seed = str(seed_path)
+            elif not os.access(winmaint, os.X_OK):
+                warn(f"no drivers seed: {winmaint} is not installed")
+            else:
+                result = locachy_sys.capture_command([*prefix, winmaint, "driver-seed", "--virtio-iso", virtio_iso,
+                                                      "--out", seed_path], text=True, timeout=300, check=False)
+                if result.returncode:
+                    warn(f"no drivers seed: locachy-winmaint driver-seed failed ({locachy_sys.command_detail(result)})")
+                elif result.stdout.rstrip("\n") != str(seed_path) or not seed_path.exists() or not seed_path.stat().st_size:
+                    warn(f"no drivers seed: locachy-winmaint driver-seed did not make {seed_path}")
+                else:
+                    seed = str(seed_path)
+        ready = blank and seed
+        record = {key: "virtio" if ready else fallback for key, fallback in
+                  (("vm_disk_bus", "nvme"), ("vm_nic", "e1000e")) if not opts.get(key)}
+        if record:
+            if blank and not seed:
+                why = ("Windows Setup cannot load the virtio-win drivers by itself (no drivers seed)" if virtio_iso else
+                       "virtio-win is not available (no vm_virtio_iso, and locachy-winiso has none: the virtio-win package)")
+                warn(f"{why}: NVMe disk and e1000e network, which Windows has drivers for")
+            changed = f"{name}: {path} changed during VM preparation; start it again"
+
+            def record_defaults(original):
+                if original is None or config.parse_conf_text(original.decode("utf-8")) != conf:
+                    raise ValueError(changed)
+                return config.edit_conf_bytes(original, record)
+
+            try:
+                config.transaction(path, record_defaults)
+            except config.ConflictError:
+                raise ValueError(changed) from None
+            warn("recorded " + " ".join(f'{k}="{v}"' for k, v in record.items()) + f" in {path}")
+
+    vfs_dir = ""
+    if values["vm_share_home"] == "1":
+        try:
+            vfs_dir = pwd.getpwuid(args.uid).pw_dir
+        except KeyError:
+            pass
+        if not vfs_dir or not os.path.isdir(vfs_dir):
+            raise ValueError(f'{name}: vm_share_home="1" but uid {args.uid} has no home directory')
+        find_virtiofsd(missing_msg=f'{name}: vm_share_home="1" requires virtiofsd')
+    swtpm = os.environ.get("LOCACHY_SWTPM") or "swtpm"
+    requested_tpm = values.get("vm_tpm")
+    has_tpm = (requested_tpm == "1" or requested_tpm is None and windows) and bool(shutil.which(swtpm))
+    tpm = requested_tpm if requested_tpm is not None else str(int(has_tpm))
+    if tpm == "1" and not has_tpm:
+        raise RuntimeError(f'{name}: vm_tpm="1" requires {swtpm}')
+    audio = values["vm_audio"] == "1"
+    if audio and not Path(args.pulse).is_socket():
+        raise RuntimeError(f'{name}: vm_audio="1" needs the sound server (no restricted socket at {args.pulse})')
+    argv = ["custom-argv", "--name", name, "--qemu", qemu, "--os", os_kind, "--memory", values["vm_memory"],
+            "--cpus", values["vm_cpus"], "--display", display, "--gpu", gpu, "--disk-path", disk_path,
+            "--disk-fmt", disk_fmt, "--disk-bus", bus or record.get("vm_disk_bus", "virtio"),
+            "--qmp-sock", args.qmp, "--nic", nic or record.get("vm_nic", "virtio")]
+    uefi = values.get("vm_uefi", str(int(windows))) == "1"
+    argv += [flag for flag, enabled in (("--want-net", args.want_net == "1"), ("--no-iso-boot", not iso_boot),
+                                       ("--audio", audio), ("--uefi", uefi)) if enabled]
+    for flag, value in (("--iso", iso), ("--virtio-iso", virtio_iso), ("--seed", seed),
+                        ("--state-dir", state_dir if uefi else None),
+                        ("--tpm-sock", state_dir / "swtpm.sock" if tpm == "1" else None),
+                        ("--vfs-sock", state_dir / "vfs-home.sock" if vfs_dir else None)):
+        if value:
+            argv += [flag, str(value)]
+    result = vm_capture([*vm_python, *argv])
+    command = result.stdout.decode("utf-8").split("\0")
+    if result.returncode or command.pop() or not command or not command[0]:
+        raise RuntimeError(f"{name}: cannot build QEMU command: {locachy_sys.command_detail(result)}")
+    return [tpm, str(int(bool(vfs_dir))), vfs_dir, *command]
+
+
 def _cli(args: argparse.Namespace) -> int:
     if args.cmd == "helpers-stop" and args.pid_file:
         stop_processes(args.pid_file, grace=args.grace)
     result = args.func(args)
-    if args.cmd.endswith("-argv"):
+    if args.cmd.endswith("-argv") or args.cmd == "prepare-vm":
         sys.stdout.buffer.write(b"".join(a.encode("utf-8") + b"\0" for a in result))
     return result if args.cmd == "disk-blank" else 0
 
@@ -766,6 +1034,9 @@ if __name__ == "__main__":
             ("base",), ("overlay",), ("--backing-format", {"default": None}), ("--replace", {"action": "store_true"}),
         ], "func": lambda a: print(create_qcow2_overlay(a.base, a.overlay, backing_format=a.backing_format, replace=a.replace))},
         "disk-blank": {"args": [("path",), ("format",)], "func": lambda a: int(not disk_is_blank(a.path, a.format))},
+        "prepare-vm": {"args": [("name",), ("config",), ("qmp",), ("want_net",), ("state_dir",),
+                                ("uid", {"type": int}), ("pulse",), ("prefix_count", {"type": int}),
+                                ("launch", {"nargs": "*"})], "func": _prepare_vm},
         "custom-argv": {"args": [
             *[(f, {"required": True}) for f in ("--name", "--qemu", "--display", "--disk-path", "--disk-fmt", "--disk-bus", "--qmp-sock")],
             ("--memory", {"type": int, "required": True}), ("--cpus", {"type": int, "required": True}),
@@ -782,5 +1053,5 @@ if __name__ == "__main__":
             tpm_sock=a.tpm_sock or None, share_sockets=[("home", a.vfs_sock)] if a.vfs_sock else (),
         )},
     })
-    raise SystemExit(locachy_sys.run_cli("locachy_vm", _cli, parser.parse_args(),
-                                         exc_types=(OSError, ValueError, RuntimeError)))
+    args = parser.parse_args()
+    raise SystemExit(locachy_sys.run_cli("locachy-app" if args.cmd == "prepare-vm" else "locachy_vm", _cli, args))

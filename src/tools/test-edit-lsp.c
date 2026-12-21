@@ -3,6 +3,7 @@
 #include "../base/include/base.h"
 #include "i18n-stub.h"
 #include "../progs/edit-lsp.h"
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -37,23 +38,38 @@ static EdLspEvent *wait_id(EdLsp *c, uint64_t id, EdLspStatus status) {
 static EdLsp *fake(const char *mode, unsigned timeout) {
     const char *argv[] = {"python3", server_script, mode, NULL};
     EdLspConfig config = {.argv = argv, .request_timeout_ms = timeout, .shutdown_timeout_ms = 80, .settings_json = "{\"test\":{\"flag\":true}}"};
-    GError *error = NULL; EdLsp *c = ed_lsp_new(&config, &error); g_assert_no_error(error); g_assert_nonnull(c); return c;
+    GError *error = NULL; EdLsp *c = ed_lsp_start(&config, &error); g_assert_no_error(error); g_assert_nonnull(c); return c;
 }
 static void stop(EdLsp *c) { ed_lsp_shutdown(c); wait_state(c, ED_LSP_EXITED); ed_lsp_free(c); }
 static void test_positions(void) {
     const char *s = "a😀中\r\nβ\rX\n"; const size_t offsets[] = {0, 1, 5, 8, 10, 12, 13, 14, 15};
     const EdLspPosition expected[] = {{0, 0}, {0, 1}, {0, 3}, {0, 4}, {1, 0}, {1, 1}, {2, 0}, {2, 1}, {3, 0}};
-    for (guint i = 0; i < G_N_ELEMENTS(offsets); i++) {
-        EdLspPosition p; size_t o; g_assert_true(ed_lsp_utf8_position(s, offsets[i], &p));
-        g_assert_cmpuint(p.line, ==, expected[i].line); g_assert_cmpuint(p.character, ==, expected[i].character);
-        g_assert_true(ed_lsp_position_utf8(s, p, &o)); g_assert_cmpuint(o, ==, offsets[i]);
+    for (guint i = 0; i < G_N_ELEMENTS(offsets); i++) for (guint j = i; j < G_N_ELEMENTS(offsets); j++) {
+        EdLspRange r; size_t a, b;
+        g_assert_true(ed_lsp_offsets_to_range(s, offsets[i], offsets[j], &r));
+        g_assert_cmpuint(r.start.line, ==, expected[i].line); g_assert_cmpuint(r.start.character, ==, expected[i].character);
+        g_assert_cmpuint(r.end.line, ==, expected[j].line); g_assert_cmpuint(r.end.character, ==, expected[j].character);
+        g_assert_true(ed_lsp_range_to_offsets(s, r, &a, &b)); g_assert_cmpuint(a, ==, offsets[i]); g_assert_cmpuint(b, ==, offsets[j]);
     }
-    EdLspPosition p; size_t o;
-    g_assert_false(ed_lsp_utf8_position(s, 2, &p)); g_assert_false(ed_lsp_utf8_position(s, 9, &p));
-    g_assert_false(ed_lsp_utf8_position(s, 100, &p)); g_assert_false(ed_lsp_utf8_position("\xff", 0, &p));
-    g_assert_false(ed_lsp_position_utf8(s, (EdLspPosition){0, 2}, &o));
-    g_assert_false(ed_lsp_position_utf8(s, (EdLspPosition){0, 99}, &o));
-    g_assert_false(ed_lsp_position_utf8(s, (EdLspPosition){4, 0}, &o));
+    EdLspRange r = {{9, 9}, {9, 9}}; size_t a = 99, b = 99;
+    const size_t bad_offsets[][2] = {{2, 5}, {1, 9}, {0, 100}, {5, 1}};
+    for (guint i = 0; i < G_N_ELEMENTS(bad_offsets); i++) g_assert_false(ed_lsp_offsets_to_range(s, bad_offsets[i][0], bad_offsets[i][1], &r));
+    g_assert_false(ed_lsp_offsets_to_range("\xff", 0, 0, &r));
+    g_assert_cmpuint(r.start.line, ==, 9); g_assert_cmpuint(r.end.line, ==, 9);
+    const EdLspRange bad_ranges[] = {{{0, 2}, {0, 3}}, {{0, 1}, {0, 99}}, {{0, 0}, {4, 0}}, {{1, 0}, {0, 1}}};
+    for (guint i = 0; i < G_N_ELEMENTS(bad_ranges); i++) g_assert_false(ed_lsp_range_to_offsets(s, bad_ranges[i], &a, &b));
+    g_assert_cmpuint(a, ==, 99); g_assert_cmpuint(b, ==, 99);
+}
+static void test_uri_path(void) {
+    char *path = ed_lsp_uri_path("file://localhost/tmp/spaced%20name");
+    g_assert_cmpstr(path, ==, "/tmp/spaced name"); g_free(path);
+    g_assert_null(ed_lsp_uri_path("file://remote/tmp/sample"));
+    g_assert_null(ed_lsp_uri_path("file:relative"));
+    g_assert_null(ed_lsp_uri_path("https://localhost/sample"));
+    g_assert_null(ed_lsp_uri_path("file:///tmp/%00"));
+    g_assert_null(ed_lsp_uri_path("file:///\xff"));
+    char *long_path = g_strnfill(PATH_MAX, 'a'), *uri = g_strconcat("file:///", long_path, NULL);
+    g_assert_null(ed_lsp_uri_path(uri)); g_free(uri); g_free(long_path);
 }
 static void test_apply(void) {
     EdLspTextEdit a = {.range = {{0, 1}, {0, 3}}, .new_text = "X"};
@@ -241,8 +257,9 @@ static void test_limits_and_apply_timeout(void) {
     }
     g_assert_true(expired); g_assert_cmpuint(token, >, 0); g_assert_false(ed_lsp_reply_apply_edit(c, token, TRUE, NULL, &error)); g_clear_error(&error); stop(c);
     const char *bad_argv[] = {"/nonexistent/edit-lsp-server", NULL}; EdLspConfig bad = {.argv = bad_argv};
-    c = ed_lsp_new(&bad, &error); g_assert_null(c); g_assert_nonnull(error); g_clear_error(&error);
-    bad.initialization_options_json = "{"; c = ed_lsp_new(&bad, &error); g_assert_null(c); g_assert_nonnull(error); g_clear_error(&error);
+    c = ed_lsp_start(&bad, &error); g_assert_no_error(error); g_assert_nonnull(c);
+    wait_state(c, ED_LSP_FAILED); ed_lsp_free(c);
+    bad.initialization_options_json = "{"; c = ed_lsp_start(&bad, &error); g_assert_null(c); g_assert_nonnull(error); g_clear_error(&error);
 }
 static void test_slow_fragments(void) {
     EdLsp *c = fake("slow-fragments", 5000); GError *error = NULL;
@@ -267,8 +284,9 @@ static void test_clangd(void) {
     const char *code = "// Unicode 😀 中\nint add(int a, int b) { return a+b; }\nint main() { int value=add(1, 2); return value; }\n";
     g_assert_true(g_file_set_contents(file, code, -1, NULL));
     const char *argv[] = {"clangd", "--log=error", "--background-index=false", "--clang-tidy=false", NULL};
-    EdLspConfig config = {.argv = argv, .cwd = dir, .root_uri = root, .request_timeout_ms = 10000, .shutdown_timeout_ms = 2000};
-    GError *error = NULL; EdLsp *c = ed_lsp_new(&config, &error); g_assert_no_error(error); g_assert_nonnull(c);
+    const struct base_child_sandbox sandbox = {.cwd = dir};
+    EdLspConfig config = {.argv = argv, .sandbox = &sandbox, .root_uri = root, .request_timeout_ms = 10000, .shutdown_timeout_ms = 2000};
+    GError *error = NULL; EdLsp *c = ed_lsp_start(&config, &error); g_assert_no_error(error); g_assert_nonnull(c);
     g_assert_true(ed_lsp_open(c, uri, "cpp", code, 1, &error)); wait_state(c, ED_LSP_READY);
     size_t call = (size_t)(strstr(code, "add(1") - code), value = (size_t)(strstr(code, "value=") - code);
     EdLspEvent *e = clang_request(c, ED_LSP_HOVER, uri, call + 1, 0, NULL, NULL); g_assert_nonnull(strstr(e->result->text, "add")); ed_lsp_event_free(e);
@@ -286,7 +304,7 @@ static void test_clangd(void) {
     g_assert_true(ed_lsp_change(c, uri, 0, strlen(code), broken, 2, &error)); g_assert_true(ed_lsp_document_notify(c, uri, ED_LSP_DOCUMENT_SAVE, &error)); g_assert_no_error(error);
     EdLspEvent *diags = NULL; int64_t end = deadline(8000);
     while (before(end) && !diags) { ed_lsp_step(c, 10); while ((e = ed_lsp_next_event(c))) { if (e->kind == ED_LSP_EVENT_DIAGNOSTICS && e->diagnostics->len && e->version == 2) { diags = e; break; } ed_lsp_event_free(e); } }
-    g_assert_nonnull(diags); EdLspDiagnostic *diag = g_ptr_array_index(diags->diagnostics, 0); size_t a, b; g_assert_true(ed_lsp_position_utf8(broken, diag->range.start, &a)); g_assert_true(ed_lsp_position_utf8(broken, diag->range.end, &b));
+    g_assert_nonnull(diags); EdLspDiagnostic *diag = g_ptr_array_index(diags->diagnostics, 0); size_t a, b; g_assert_true(ed_lsp_range_to_offsets(broken, diag->range, &a, &b));
     e = clang_request(c, ED_LSP_CODE_ACTION, uri, a, b, NULL, diags->diagnostics); g_assert_cmpuint(e->result->items->len, >, 0);
     gboolean found_fix = FALSE;
     for (guint i = 0; i < e->result->items->len; i++) { EdLspCodeAction *action = g_ptr_array_index(e->result->items, i); if (action->edit && action->edit->documents->len) { d = g_ptr_array_index(action->edit->documents, 0); char *fixed = ed_lsp_apply_text_edits(broken, 2, d, &error); g_assert_no_error(error); g_assert_nonnull(fixed); found_fix |= strstr(fixed, "1;") != NULL; g_free(fixed); } }
@@ -296,7 +314,8 @@ static void test_clangd(void) {
 }
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL); server_script = g_getenv("EDIT_LSP_TEST_SERVER"); g_assert_nonnull(server_script);
-    g_test_add_func("/edit-lsp/utf16", test_positions); g_test_add_func("/edit-lsp/workspace-edits", test_apply);
+    g_test_add_func("/edit-lsp/utf16", test_positions); g_test_add_func("/edit-lsp/file-uri", test_uri_path);
+    g_test_add_func("/edit-lsp/workspace-edits", test_apply);
     g_test_add_func("/edit-lsp/lifecycle-fragments-multidoc", test_lifecycle); g_test_add_func("/edit-lsp/operations", test_operations);
     g_test_add_func("/edit-lsp/resource-operations", test_resource_operations);
     g_test_add_func("/edit-lsp/cancel-stale-timeout", test_cancel_stale_timeout); g_test_add_func("/edit-lsp/process-failures", test_failures);

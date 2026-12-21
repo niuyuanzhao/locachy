@@ -225,8 +225,7 @@ static int edit_replace(struct ui_edit *e, const char *src, int atomic, int lega
         if (cp == 0xfffd && p - from == 1) { if (!(flags & UI_EDIT_PATH_BYTES)) continue; cp = *from; }
         int control = cp < 0x20 || cp == 0x7f || (!legacy && cp >= 0x80 && cp < 0xa0 &&
                       (!(flags & UI_EDIT_PATH_BYTES) || p - from != 1));
-        if (control && !(cp == '\n' && (flags & UI_EDIT_SHIFT_ENTER))) continue;
-        if ((legacy && e->arg && cp <= 0xff && strchr(e->arg, (int)cp)) ||
+        if ((control && !(cp == '\n' && (flags & UI_EDIT_SHIFT_ENTER))) || (cp == '"' && (flags & UI_EDIT_NO_QUOTE)) ||
             (spec && spec->allow && !spec->allow(cp, e->arg))) continue;
         size_t bytes = (size_t)(p - from);
         if (bytes > cap - n || (spec && spec->max_chars && chars >= spec->max_chars)) { if (atomic) n = 0; break; }
@@ -469,7 +468,7 @@ static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
     if (key >= 0x80 && key <= 0xff && (flags & UI_EDIT_PATH_BYTES)) typed = byte;
     if ((key == '\n' || key == '\r') && (flags & UI_EDIT_SHIFT_ENTER) && (mods & KEYS_SHIFT)) typed = "\n";
     if (!typed || (!legacy && (mods & (KEYS_CTRL | KEYS_META | KEYS_ALT)) && !(mods & KEYS_ALTGR)) ||
-        (legacy && key == '"' && e->arg)) return 0;
+        (key == '"' && (flags & UI_EDIT_NO_QUOTE))) return 0;
     if (legacy && e->anchor != e->caret) ui_edit_replace(e, "");
     if (secret_line) {
         size_t range = e->anchor > e->caret ? e->anchor - e->caret : e->caret - e->anchor;
@@ -494,10 +493,10 @@ int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, in
                      void (*copy)(const char *text, int cut))
 {
     struct ui_edit_spec spec = { .flags = UI_EDIT_READLINE | UI_EDIT_PASTE | UI_EDIT_PRIMARY_PASTE |
-        UI_EDIT_PATH_BYTES | ((flags & UI_LINE_HIDDEN) ? UI_EDIT_PASSWORD : 0) |
+        UI_EDIT_PATH_BYTES | (flags & UI_EDIT_NO_QUOTE) | ((flags & UI_LINE_HIDDEN) ? UI_EDIT_PASSWORD : 0) |
         ((flags & UI_LINE_SLASH_WORD) ? UI_EDIT_PATH_WORD : 0) };
     struct ui_edit e;
-    ui_edit_init(&e, &spec, text, size, (flags & UI_LINE_NO_QUOTE) ? "\"" : NULL);
+    ui_edit_init(&e, &spec, text, size, NULL);
     if (*all) e.anchor = 0;
     else if (*pos < e.caret) e.anchor = e.caret = *pos;
     struct ui_input in = { .key = key, .mods = mods, .action = key_action(key, mods),
@@ -508,7 +507,7 @@ int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, in
     return taken;
 }
 
-void ui_scroll_to_entry_arg(int k, int n, int rows, int *scroll, int (*heading)(int, void *), void *arg)
+void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*heading)(int, void *), void *arg)
 {
     if (k >= 0) {
         int top = k;
@@ -518,13 +517,6 @@ void ui_scroll_to_entry_arg(int k, int n, int rows, int *scroll, int (*heading)(
     }
     if (*scroll > n - rows) *scroll = n - rows;
     if (*scroll < 0) *scroll = 0;
-}
-
-static int legacy_heading(int i, void *arg) { return (*(int (**)(int))arg)(i); }
-
-void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*is_title)(int i))
-{
-    ui_scroll_to_entry_arg(k, n, rows, scroll, is_title ? legacy_heading : NULL, &is_title);
 }
 
 /* s and spaces to cells wide (as %-*s counts bytes, this counts cells), in
@@ -564,7 +556,7 @@ void ui_pane_draw(struct ui_pane *p)
 {
     struct ui_rect r = p->area;
     if (r.rows <= 0 || r.cols <= 0) return;
-    ui_scroll_to_entry(-1, p->nlines, r.rows, &p->top, NULL);
+    ui_scroll_to_entry(-1, p->nlines, r.rows, &p->top, NULL, NULL);
     screen_fill(r.col, r.row, r.cols, r.rows, p->bg);
     if (p->hit != -1) ui_hit(r.col, r.row, r.cols, r.rows, p->hit);
     for (int i = 0; p->line && i < r.rows && i < p->nlines - p->top; i++, r.row++) {
@@ -596,7 +588,7 @@ enum ui_pane_result ui_pane_key(struct ui_pane *p, int key, int mods)
     }
     int top = p->top;
     p->top = next < 0 ? 0 : next > p->nlines ? p->nlines : (int)next;
-    ui_scroll_to_entry(-1, p->nlines, p->area.rows, &p->top, NULL);
+    ui_scroll_to_entry(-1, p->nlines, p->area.rows, &p->top, NULL, NULL);
     return top != p->top ? UI_PANE_REDRAW : UI_PANE_IGNORED;
 }
 

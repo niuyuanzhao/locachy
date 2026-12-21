@@ -2,7 +2,6 @@
  * namespace (extdisplay-broker-protocol.h): the session code, TLS profile
  * and nonblocking handshake on OpenSSL.
  * Shared by the broker, sender and tests. */
-#include <errno.h>
 #include <poll.h>
 #include <string.h>
 
@@ -13,8 +12,8 @@
 #include <openssl/ssl.h>
 
 #include "config.h"
+#include "tls.h"
 #include "extdisplay-broker-protocol.h"
-#include "file-io.h"
 
 static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -33,6 +32,36 @@ int extdisplay_broker_code_encode(const unsigned char key[EXTDISPLAY_BROKER_KEY_
     *text = 0;
     OPENSSL_cleanse(&word, sizeof word);
     return 0;
+}
+
+int extdisplay_broker_code_decode(const char *text, size_t length, unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES])
+{
+    if (!text || !key) return -1;
+    unsigned char decoded[EXTDISPLAY_BROKER_KEY_BYTES];
+    unsigned value = 0, bits = 0, size = 0, symbols = 0;
+    int r = -1;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '-' || c == ' ') continue;
+        if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+        const char *digit = memchr(alphabet, c, sizeof alphabet - 1);
+        if (!digit || ++symbols > EXTDISPLAY_BROKER_CODE_SYMBOLS) goto done;
+        value = (value << 5) | (unsigned)(digit - alphabet);
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            decoded[size++] = (unsigned char)(value >> bits);
+            value &= (1u << bits) - 1;
+        }
+    }
+    if (symbols == EXTDISPLAY_BROKER_CODE_SYMBOLS && size == sizeof decoded && !value) {
+        memcpy(key, decoded, sizeof decoded);
+        r = 0;
+    }
+done:
+    OPENSSL_cleanse(decoded, sizeof decoded);
+    OPENSSL_cleanse(&value, sizeof value);
+    return r;
 }
 
 int extdisplay_broker_tls_init(void) { return OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1 ? 0 : -1; }
@@ -130,17 +159,6 @@ static const struct { unsigned char len, name[sizeof EXTDISPLAY_BROKER_ALPN]; } 
     sizeof EXTDISPLAY_BROKER_ALPN - 1, EXTDISPLAY_BROKER_ALPN
 };
 
-static int alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
-                       unsigned int inlen, void *arg)
-{
-    unsigned char *selected;
-    (void)ssl; (void)arg;
-    if (SSL_select_next_proto(&selected, outlen, (const unsigned char *)&alpn, sizeof alpn - 1, in, inlen) !=
-        OPENSSL_NPN_NEGOTIATED) return SSL_TLSEXT_ERR_ALERT_FATAL;
-    *out = selected;
-    return SSL_TLSEXT_ERR_OK;
-}
-
 SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key, SSL_psk_client_cb_func callback)
 {
     if (!!key == !!callback) return NULL;
@@ -161,7 +179,7 @@ SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key, SSL_ps
         SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
         SSL_CTX_set_psk_server_callback(ctx, psk_server);
         SSL_CTX_set_client_hello_cb(ctx, client_hello, NULL);
-        SSL_CTX_set_alpn_select_cb(ctx, alpn_select, NULL);
+        SSL_CTX_set_alpn_select_cb(ctx, base_tls_alpn_select, (void *)&alpn);
     } else {
         if (SSL_CTX_set_alpn_protos(ctx, (const unsigned char *)&alpn, sizeof alpn - 1)) goto fail;
         SSL_CTX_set_psk_client_callback(ctx, callback);
@@ -212,31 +230,4 @@ int extdisplay_broker_tls_step(SSL *ssl, struct extdisplay_broker_handshake *mat
         return 0;
     }
     return -1;
-}
-
-int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms, int *authenticated)
-{
-    struct extdisplay_broker_handshake match;
-    void *saved = SSL_get_app_data(ssl);
-    if (extdisplay_broker_tls_begin(ssl, fd, &match) < 0) return -1;
-    const struct base_deadline deadline = { CLOCK_MONOTONIC, deadline_ms };
-    const char *reason;
-    int result = -1;
-    for (;;) {
-        int ev = extdisplay_broker_tls_step(ssl, &match, &reason), n;
-        if (ev <= 0) {
-            result = ev;
-            if (ev == 0 && authenticated) *authenticated = match.peer;
-            break;
-        }
-        struct pollfd p = { fd, (short)ev, 0 };
-        do {
-            int left = base_deadline_left_ms(deadline_ms < 0 ? NULL : &deadline);
-            n = deadline_ms >= 0 && left <= 0 ? 0 : poll(&p, 1, left);
-        } while (n < 0 && errno == EINTR);
-        if (n <= 0 || (p.revents & POLLNVAL)) break;
-    }
-    SSL_set_msg_callback(ssl, NULL);
-    (void)SSL_set_app_data(ssl, saved);
-    return result;
 }

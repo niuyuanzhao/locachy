@@ -235,7 +235,9 @@ class Rank(unittest.TestCase):
                 return outputs.get("cachyos" if r.CACHYOS_TEST in cmd else "stdin", "")
             return outputs.get(cmd[0] if cmd[0] == "reflector" else cmd[1], "")
         args = type("Args", (), {"country": country, "dir": str(self.d), "cachyos_levels": None, "due": due})()
-        with mock.patch.object(r, "run_tool", run_tool), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+        with mock.patch.object(r, "run_tool", run_tool), \
+                mock.patch.object(r.locachy_network, "fetch_https", side_effect=lambda url, policy, **_: run_tool(policy.argv(url, policy.max_bytes))), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
             return r.cmd_rank(args)
 
     def test_ranked_lists_replace_old_and_v3_is_made_from_cachyos(self):
@@ -266,7 +268,7 @@ class Rank(unittest.TestCase):
         for reply, reason in (("", "invalid AUR RPC reply"),
                               ('{"results": []}', "the AUR returned no recipe")):
             with self.subTest(reply=reply), mock.patch("sys.stderr") as err, \
-                    mock.patch.object(r, "run_tool", return_value=reply):
+                    mock.patch.object(r.locachy_network, "fetch_https", return_value=reply):
                 self.assertEqual(r.alhp_candidates(str(self.d)), ["https://cdn.alhp.dev/",
                                                                   "https://mirror.nju.edu.cn/alhp/"])
                 said = "".join(c.args[0] for c in err.write.call_args_list)
@@ -634,7 +636,8 @@ class AlhpOrder(unittest.TestCase):
             asked.append(cmd)
             return ("HTTP/2 307\r\nlocation: https://storage.example/signed\r\n\r\n"
                     "HTTP/1.1 206 Partial Content\r\nLast-Modified: Fri, 06 Nov 2026 00:45:54 GMT\r\n\r\n")
-        with mock.patch.object(r, "run_tool", run_tool):
+        with mock.patch.object(r.locachy_network, "fetch_https",
+                               side_effect=lambda url, policy, **_: run_tool(policy.argv(url, policy.max_bytes))):
             when = r.data_time("https://a.example/alhp/")
         self.assertEqual(when, datetime.datetime(2026, 11, 6, 0, 45, 54, tzinfo=datetime.timezone.utc))
         self.assertEqual(asked[0][-1], "https://a.example/alhp/" + r.ALHP_TEST)

@@ -11,8 +11,8 @@
  *   test-search-ui DIR   (DIR: a new directory for the fixture rc.conf)
  *
  * Tests covered:
- *   1. Protocol formatter & parser (Q <scope> <query>, R layer 1/2, E/DONE,
- *      STATUS / S stats lines, malformed/overlong/control-byte rejection).
+ *   1. Protocol formatter & parser (Q <scope> <query>, R layer 1/2, E,
+ *      STATUS lines, malformed/overlong/control-byte rejection).
  *   2. UTF-8 / CJK query editing (insert, cursor move, Backspace, Delete,
  *      Home/End, Ctrl+A, Ctrl+U, Ctrl+K, Ctrl+W, Ctrl+C/X/V via clipboard).
  *   3. Local app matching (built-in host programs + containers NAME.conf scan,
@@ -20,7 +20,7 @@
  *   4. Layer 1 + Layer 2 deduplication (preserving richer snippet on duplicate
  *      path without duplicating entries).
  *   5. Live non-blocking Unix socket streaming over a mock server thread:
- *      - Layer 1 streamed before Layer 2, followed by E / DONE + STATUS.
+ *      - Layer 1 streamed before Layer 2, with STATUS and E reply framing.
  *      - Stale-generation cancellation when user types a new query mid-stream.
  *      - Graceful handling when daemon socket is unavailable (still shows apps).
  *   6. Filter tabs (All / Apps / Files / Content) via Tab / Shift+Tab / mouse
@@ -258,13 +258,15 @@ static void test_protocol(void)
     CHECK(hit.kind == SEARCH_KIND_TEXT);
     CHECK(strcmp(hit.snippet, "...quarterly budget summary...") == 0);
 
-    /* Parse terminators (E and DONE) and error line. */
+    /* Parse the terminator and error line; old reply formats are ignored. */
     CHECK(search_parse_line("E", &hit, &stats) == PROTO_END);
-    CHECK(search_parse_line("DONE", &hit, &stats) == PROTO_END);
+    CHECK(search_parse_line("DONE", &hit, &stats) == PROTO_IGNORE);
     CHECK(search_parse_line("ERR bad request", &hit, &stats) == PROTO_ERROR);
 
-    /* Parse optional STATUS / S stats formats. */
-    pk = search_parse_line("S 12480\t640\t0", &hit, &stats);
+    CHECK(search_parse_line("S 12480\t640\t0", &hit, &stats) == PROTO_IGNORE);
+
+    /* Parse canonical status, including the active docs mode. */
+    pk = search_parse_line("STATUS files=12480 docs=640 indexing=0 docs_mode=on", &hit, &stats);
     CHECK(pk == PROTO_STATUS);
     CHECK(stats.known == 1 && stats.files == 12480 && stats.docs == 640 && stats.indexing == 0);
 
@@ -518,8 +520,8 @@ static void *mock_server_thread(void *arg)
                 ctx->queries_seen++;
 
                 if (strcmp(buf, "Q all report") == 0) {
-                    /* Stream Layer 1 first, pause briefly, then Layer 2 + STATUS + E. */
-                    if (send_str(cfd, "S 12480\t640\t0\n") != 0) goto drop_client;
+                    /* STATUS, Layer 1, a pause, then Layer 2 and E. */
+                    if (send_str(cfd, "STATUS files=12480 docs=640 indexing=0 docs_mode=on\n") != 0) goto drop_client;
                     if (send_str(cfd, "R 1 doc\t/home/u/Docs/report.pdf\treport.pdf\t\n") != 0) goto drop_client;
                     if (send_str(cfd, "R 1 file\t/home/u/Docs/report-raw.bin\treport-raw.bin\t\n") != 0) goto drop_client;
                     usleep(30000);
@@ -532,7 +534,7 @@ static void *mock_server_thread(void *arg)
                     usleep(120000);
                     (void)send_str(cfd, "R 2 text\t/home/u/stale-late.txt\tstale-late.txt\tshould be dropped\nE\n");
                 } else if (strcmp(buf, "Q all fast") == 0) {
-                    if (send_str(cfd, "R 1 text\t/home/u/fast-hit.txt\tfast-hit.txt\t\nDONE\n") != 0) goto drop_client;
+                    if (send_str(cfd, "R 1 text\t/home/u/fast-hit.txt\tfast-hit.txt\t\nE\n") != 0) goto drop_client;
                 } else {
                     if (send_str(cfd, "E\n") != 0) goto drop_client;
                 }
@@ -561,8 +563,7 @@ static void pump_socket_until(struct search_state *st, int (*done_fn)(const stru
         struct pollfd p = { .fd = st->sock_fd, .events = ev };
         int r = poll(&p, 1, 20);
         if (r > 0) {
-            if (p.revents & (POLLOUT | POLLERR | POLLHUP)) sock_flush_out(st);
-            if (st->sock_fd >= 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) sock_read_in(st);
+            search_socket(st, p.revents);
         }
     }
 }
@@ -855,6 +856,7 @@ static void test_interaction_and_keys(void)
     CHECK(pipe2(rpipe, O_NONBLOCK) == 0);
     st.req_fd = rpipe[0];
     st.quit = 0;
+    CHECK(base_lines_feed(&st.input, "close\n", 6) == 0 && !st.quit);
     CHECK(write(rpipe[1], "disclose\nclo", 12) == 12);
     req_read_in(&st);
     CHECK(!st.quit);

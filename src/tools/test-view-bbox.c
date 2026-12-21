@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include <assert.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,7 +14,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "../progs/view-proto.h"
+
+#include "file-io.h"
+#include "test-view-client.h"
 
 static void pdf(const char *path, int blank)
 {
@@ -39,7 +42,7 @@ static struct view_reply request(int sock, struct view_request *q, struct view_r
     int fd = -1;
     assert(view_call(sock, q, &r, &fd) == 0);
     if (fd >= 0) {
-        void *p = view_map(fd, r.size);
+        void *p = r.size > SIZE_MAX ? NULL : base_memfd_map_sealed(fd, (size_t)r.size, F_SEAL_WRITE, BASE_MEMFD_AT_LEAST);
         assert(p);
         if (box) { assert(r.size == sizeof *box); memcpy(box, p, sizeof *box); }
         munmap(p, r.size);

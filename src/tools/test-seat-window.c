@@ -263,6 +263,21 @@ int main(void)
 {
     desktop_bridge();
     apps_bridge();
+    int caps[2];
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, caps) == 0);
+    bar_keys = caps[0];
+    lent_locks = KEYS_LOCK_NUM;
+    wait_command("caps\0" "1", sizeof "caps\0" "1" - 1);
+    expect_packet(caps[1], "caps\0" "1", sizeof "caps\0" "1" - 1);
+    assert(lent_locks == (KEYS_LOCK_CAPS | KEYS_LOCK_NUM));
+    wait_command("caps\0" "0\0extra", sizeof "caps\0" "0\0extra" - 1);
+    expect_packet(caps[1], NULL, 0);
+    assert(lent_locks == (KEYS_LOCK_CAPS | KEYS_LOCK_NUM));
+    close(caps[1]);
+    wait_command("caps\0" "0", sizeof "caps\0" "0" - 1);
+    assert(lent_locks == KEYS_LOCK_NUM && bar_keys == -1 && strcmp(forwarded, "desktop-wait-lost") == 0);
+    puts("PASS Caps Lock keeps its exact bar packet and reports a lost link");
+
     assert(window_request_valid("settings", ""));
     static const char *const pages[] = { "network", "power", "devices", "date-time", "hardware" };
     for (size_t i = 0; i < sizeof pages / sizeof *pages; i++) assert(window_request_valid("settings", pages[i]));
@@ -322,10 +337,18 @@ int main(void)
     assert(idle_blanked);
     seat_phase = SEAT_RELEASED;
     forward(pair, "idle-lock", sizeof("idle-lock") - 1, "");
-    seat_phase = SEAT_ACTIVE;
     forward(pair, "idle-power-lost", sizeof("idle-power-lost") - 1, "idle-power-lost");
     assert(!idle_blanked);
+    forward(pair, "idle-power-lost", sizeof("idle-power-lost") - 1, "");
+    forward(pair, "idle-blanked", sizeof("idle-blanked") - 1, "");
+    assert(!idle_blanked);
+    seat_phase = SEAT_ACTIVE;
+    forward(pair, "idle-power-lost", sizeof("idle-power-lost") - 1, "idle-power-lost");
     forward(pair, "idle-unblanked", sizeof("idle-unblanked") - 1, "");
+    assert(!idle_blanked);
+    forward(pair, "idle-blanked", sizeof("idle-blanked") - 1, "idle-blanked");
+    seat_phase = SEAT_TAKING;
+    forward(pair, "idle-unblanked", sizeof("idle-unblanked") - 1, "idle-unblanked");
     assert(!idle_blanked);
     {
         int bp[2], rp[2];

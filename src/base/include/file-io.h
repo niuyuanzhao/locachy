@@ -53,6 +53,8 @@ int base_signalfd_open(const int *sigs, size_t n, int nonblock, sigset_t *oldmas
  * cb may be NULL to count without dispatching. */
 int base_signalfd_drain(int fd, void (*cb)(int sig, void *), void *arg);
 #endif
+/* Set numeric filesystem IDs (or zero when off); no verification or saved scope. */
+void base_fsuid(int on, uid_t uid, gid_t gid);
 /* Enter (on) the primary user's filesystem credentials or restore them (!on).
  * This scope is thread-local and not nestable. Returns 0 or -1. */
 int base_as_user(int on);
@@ -117,6 +119,8 @@ void *base_memfd_map_sealed(int fd, size_t bytes, unsigned int seals, unsigned i
 /* Lexical only: no symlink traversal, canonicalization or containment check.
  * Parent of a single relative component is "."; join adds one separator.
  * Writing helpers return 0 or -1 (including ENAMETOOLONG, no truncated path). */
+/* Borrow the final component; a trailing slash (or empty input) yields "". */
+const char *base_path_name(const char *path);
 int base_path_parent(const char *path, char *out, size_t size);
 int base_path_join(char *out, size_t size, const char *dir, const char *name);
 int base_path_has_prefix(const char *path, const char *prefix);

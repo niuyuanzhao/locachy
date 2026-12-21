@@ -175,11 +175,11 @@ int main(void)
     assert(!strcmp(jobs_double_last, "pkg-swap python-dlib python-dlib-cuda"));
     start_pkg_job("remove", "tor lyrebird-proxy");
     assert(!strcmp(jobs_double_last, "pkg-remove tor lyrebird-proxy"));
-    start_repos_job("extra=off");
+    start_repos_job("extra=off", NULL);
     assert(repos_job && !strcmp(jobs_double_last, "repos-set extra=off"));
-    start_repos_job("rank");
+    start_repos_job("rank", NULL);
     assert(repos_job && !strcmp(jobs_double_last, "repos-rank"));
-    start_repos_job("keyring");
+    start_repos_job("keyring", NULL);
     assert(repos_job && !strcmp(jobs_double_last, "repos-keyring"));
     selected = SR_BOOT_IMAGE;
     assert(setting_dispatch('\n'));
@@ -231,9 +231,6 @@ int main(void)
     char text[64] = "abc";
     keys_in = (const int[]){ 'x', K_CLOSE };
     assert(ui_prompt_ask(&settings_prompt, "Name: ", text, sizeof text, 0) == UI_FORM_QUIT && closing && kept == 0);
-    closing = 0;
-    keys_in = (const int[]){ K_CLOSE };
-    assert(prompt("Name: ", text, sizeof text) == 0 && closing && kept == 0);
     puts("PASS a question cancelled by the close: due at once, under a job too");
 
     /* Wayland window mode: in_term spawns TERM_BIN directly (no base_call) with

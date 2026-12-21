@@ -256,10 +256,9 @@ static int read_accel_raw(const char *dev_path, struct accel_vec3 *out)
 {
     static const char *const attrs[3] = { "in_accel_x_raw", "in_accel_y_raw", "in_accel_z_raw" };
     long long r[3];
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 3; i++)
         if (base_read_attr_ll(dev_path, NULL, attrs[i], &r[i]) < 0) return -1;
-    }
-    if (out) *out = (struct accel_vec3){ (double)r[0], (double)r[1], (double)r[2] };
+    *out = (struct accel_vec3){ r[0], r[1], r[2] };
     return 0;
 }
 
@@ -289,8 +288,9 @@ static int discover_accelerometer(struct accel_device *out)
     while ((e = readdir(d))) {
         if (strncmp(e->d_name, "iio:device", 10) != 0) continue;
         char path[PATH_MAX];
-        if (base_path_join(path, sizeof path, ORIENTATION_IIO_DIR, e->d_name) < 0) continue;
-        if (read_accel_raw(path, NULL) < 0) continue;
+        struct accel_vec3 raw;
+        if (base_path_join(path, sizeof path, ORIENTATION_IIO_DIR, e->d_name) < 0 ||
+            read_accel_raw(path, &raw) < 0) continue;
 
         enum accel_location loc = ACCEL_LOC_DISPLAY;
         char buf[64];
@@ -437,34 +437,18 @@ static int write_runtime_transform(const char *connector, int transform)
     return 0;
 }
 
-enum orient_policy { ORIENT_OFF = 0, ORIENT_TABLET = 1, ORIENT_ON = 2 };
+enum orient_policy { ORIENT_LOCKED, ORIENT_WAIT_TABLET, ORIENT_SAMPLING };
 
-/*
- * Policy from rc.conf auto_rotate:
- *   "on"                     -> ORIENT_ON
- *   "tablet"                 -> ORIENT_TABLET
- *   "off" or absent / empty  -> ORIENT_OFF (rotation lock: keep current angle)
- */
+/* Rotation lock preserves the angle; leaving tablet mode clears it. */
 static enum orient_policy orientation_policy(void)
 {
     char mode[32] = "";
     rc_get("auto_rotate", mode, sizeof mode);
-    if (!strcmp(mode, "on")) return ORIENT_ON;
-    if (!strcmp(mode, "tablet")) return ORIENT_TABLET;
-    return ORIENT_OFF;
-}
-
-/*
- * Active policy:
- *   auto_rotate == "on"                       -> active
- *   auto_rotate == "tablet" and tablet=="1"   -> active
- *   auto_rotate == "off" (default, or other)  -> inactive
- */
-static int orientation_should_be_active(enum orient_policy policy)
-{
-    if (policy == ORIENT_ON) return 1;
+    if (!strcmp(mode, "on")) return ORIENT_SAMPLING;
+    if (strcmp(mode, "tablet")) return ORIENT_LOCKED;
     int tablet = 0;
-    return policy == ORIENT_TABLET && base_tablet_state(ORIENTATION_TABLET_STATE, NULL, &tablet) == 0 && tablet;
+    return base_tablet_state(ORIENTATION_TABLET_STATE, NULL, &tablet) == 0 && tablet
+        ? ORIENT_SAMPLING : ORIENT_WAIT_TABLET;
 }
 
 static void on_watch_event(const struct inotify_event *ev, void *arg)
@@ -476,18 +460,11 @@ static void on_watch_event(const struct inotify_event *ev, void *arg)
         *(int *)arg = 1;
 }
 
-static volatile sig_atomic_t stop;
-
-static void on_term(int sig)
-{
-    (void)sig;
-    stop = 1;
-}
-
 int main(void)
 {
-    signal(SIGTERM, on_term);
-    signal(SIGINT, on_term);
+    const int signals[] = { SIGTERM, SIGINT };
+    int sigfd = base_signalfd_open(signals, sizeof signals / sizeof *signals, 1, NULL);
+    if (sigfd < 0) { perror("orientation: signalfd"); return 1; }
 
     (void)base_mkdir_p(ORIENTATION_RUN_DIR, 0755);
 
@@ -521,13 +498,13 @@ int main(void)
      * services): when inactive or without a sensor, timeout_ms stays -1 so
      * poll() blocks with zero wakeups until rc.conf or TABLET_STATE changes
      * (process 1 writes TABLET_STATE when a late-loaded sensor appears). */
-    while (!stop) {
+    int status = 0;
+    for (;;) {
         if (check_policy) {
             check_policy = 0;
             enum orient_policy policy = orientation_policy();
-            int want = orientation_should_be_active(policy);
-            if (want && !has_accel) has_accel = discover_accelerometer(&accel);
-            if (want && has_accel && !active) {
+            if (policy == ORIENT_SAMPLING && !has_accel) has_accel = discover_accelerometer(&accel);
+            if (policy == ORIENT_SAMPLING && has_accel && !active) {
                 if (!monitor_internal_connected(ORIENTATION_DRM_SYSFS, connector, sizeof connector)) {
                     fprintf(stderr, "orientation: no connected internal screen found under %s\n",
                             ORIENTATION_DRM_SYSFS);
@@ -538,8 +515,8 @@ int main(void)
                     filter.settled = applied_transform;
                     next_sample_ms = base_monotonic_ms();
                 }
-            } else if (!want) {
-                int clear = policy != ORIENT_OFF &&
+            } else if (policy != ORIENT_SAMPLING) {
+                int clear = policy == ORIENT_WAIT_TABLET &&
                             (active ? connector[0] != '\0' :
                              monitor_internal_connected(ORIENTATION_DRM_SYSFS, connector, sizeof connector));
                 if (active) {
@@ -581,26 +558,27 @@ int main(void)
             timeout_ms = left > 0 ? (int)left : 0;
         }
 
-        if (watch >= 0) {
-            struct pollfd p = { .fd = watch, .events = POLLIN };
-            int r = poll(&p, 1, timeout_ms);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                fprintf(stderr, "orientation: poll failed: %s\n", strerror(errno));
-                break;
-            }
-            if (r > 0 && (p.revents & POLLIN)) {
-                if (base_inotify_drain(watch, 8, on_watch_event, &check_policy) < 0)
-                    fprintf(stderr, "orientation: inotify read error: %s\n", strerror(errno));
-            }
-        } else {
-            if (timeout_ms < 0) pause();
-            else usleep((useconds_t)timeout_ms * 1000u);
+        struct pollfd p[] = { { sigfd, POLLIN, 0 }, { watch, POLLIN, 0 } };
+        if (poll(p, 2, timeout_ms) < 0) {
+            if (errno == EINTR) continue;
+            perror("orientation: poll failed");
+            status = 1;
+            break;
         }
+        if (p[0].revents) {
+            if (!(p[0].revents & POLLIN) || base_signalfd_drain(sigfd, NULL, NULL) < 0) {
+                fprintf(stderr, "orientation: cannot read termination signals\n");
+                status = 1;
+            }
+            break;
+        }
+        if ((p[1].revents & POLLIN) && base_inotify_drain(watch, 8, on_watch_event, &check_policy) < 0)
+            fprintf(stderr, "orientation: inotify read error: %s\n", strerror(errno));
     }
 
-    if (applied_transform >= 0 && connector[0] && orientation_policy() != ORIENT_OFF)
+    if (applied_transform >= 0 && connector[0] && orientation_policy() != ORIENT_LOCKED)
         write_runtime_transform(connector, ORIENT_UNDEFINED);
     if (watch >= 0) close(watch);
-    return 0;
+    close(sigfd);
+    return status;
 }

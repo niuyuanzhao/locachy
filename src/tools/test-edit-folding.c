@@ -21,7 +21,7 @@ int screen_char_cells(uint32_t cp)
 static struct syntax *document(struct buffer *b, const char *language, const char *text)
 {
     char why[640];
-    CHECK(buffer_init(b) == 0 && buffer_set(b, text, strlen(text)) == 0);
+    CHECK(buffer_init(b) == 0 && buffer_set(b, text, strlen(text), 0) == 0);
     int lang = syntax_by_name(language);
     CHECK(lang >= 0);
     struct syntax *s = syntax_new(lang, why, sizeof why);
@@ -163,12 +163,12 @@ static void incremental(void)
     /* A malformed document is still parsed: no invalid/crossing exported
      * ranges, and reset immediately destroys even a valid old fold index. */
     epoch = syntax_epoch(s);
-    CHECK(buffer_set(&b, "void f( {\n  if ( {\n", 19) == 0);
+    CHECK(buffer_set(&b, "void f( {\n  if ( {\n", 19, 0) == 0);
     syntax_reset(s);
     CHECK(syntax_epoch(s) != epoch && syntax_folds(s, &b, &f) == 0 && f == NULL);
     CHECK(syntax_parse(s, &b, 0) == 1);
     folds(s, &b, &f);
-    CHECK(buffer_set(&b, "int x;\n", 7) == 0);
+    CHECK(buffer_set(&b, "int x;\n", 7, 0) == 0);
     syntax_reset(s);
     CHECK(syntax_parse(s, &b, 0) == 1 && folds(s, &b, &f) == 0);
     syntax_free(s);
@@ -183,12 +183,12 @@ static void syntax_not_braces(void)
     struct syntax *s = document(&b, "C", "char *s = \"{\";\nint x;\nchar *t = \"}\";\n");
     CHECK(folds(s, &b, &f) == 0);
     const char *siblings = "void a() {\n  x();\n} void b() {\n  y();\n}\n";
-    CHECK(buffer_set(&b, siblings, strlen(siblings)) == 0);
+    CHECK(buffer_set(&b, siblings, strlen(siblings), 0) == 0);
     syntax_reset(s);
     CHECK(syntax_parse(s, &b, 0) == 1 && folds(s, &b, &f) == 2);
     size_t a = range(f, 2, 0, 2), z = range(f, 2, 2, 4);
     CHECK(f[a].parent == SIZE_MAX && f[z].parent == SIZE_MAX);
-    CHECK(buffer_set(&b, "/* {\n comment }\n */\n", 20) == 0);
+    CHECK(buffer_set(&b, "/* {\n comment }\n */\n", 20, 0) == 0);
     syntax_reset(s);
     CHECK(syntax_parse(s, &b, 0) == 1);
     CHECK(folds(s, &b, &f) == 1);
@@ -266,7 +266,7 @@ static void budget_and_off(void)
     for (size_t i = 0; i < count; i++) {
         memcpy(text + i * u, unit, u);
     }
-    CHECK(buffer_take(&b, text, len) == 0);
+    CHECK(buffer_set(&b, text, len, 1) == 0);
     char why[640];
     struct syntax *s = syntax_new(syntax_by_name("C"), why, sizeof why);
     CHECK(s);
@@ -286,7 +286,7 @@ static void budget_and_off(void)
     /* Cancelling a partial parse with a second edit resets its parser state. */
     syntax_reset(s);
     CHECK(syntax_parse(s, &b, 1) == 0);
-    CHECK(buffer_set(&b, "void x() {\n}\n", 13) == 0);
+    CHECK(buffer_set(&b, "void x() {\n}\n", 13, 0) == 0);
     syntax_edit(s, 0, len, 13, 0, 0, count * 5, 0, 2, 0);
     CHECK(syntax_parse(s, &b, 0) == 1 && folds(s, &b, &f) == 1);
     /* Above the existing highlighter limit both metadata APIs switch off. */
@@ -294,7 +294,7 @@ static void budget_and_off(void)
     text = malloc(len + 1);
     CHECK(text);
     memset(text, 'x', len);
-    CHECK(buffer_take(&b, text, len) == 0);
+    CHECK(buffer_set(&b, text, len, 1) == 0);
     syntax_reset(s);
     CHECK(syntax_parse(s, &b, 1) == -1 && syntax_off(s) && !syntax_pending(s));
     CHECK(syntax_folds(s, &b, &f) == 0 && f == NULL);

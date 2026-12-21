@@ -20,6 +20,9 @@
 # needs some devices described asks for them itself (udevadm trigger
 # --settle), so nothing waits on this script.
 set -eu
+_rc_sh=$(dirname "$0")/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+. "$_rc_sh" || exit 1
 
 mkdir -p /run/udev
 rm -f /run/udev/locachy-settled
@@ -43,18 +46,18 @@ if [ -r /usr/local/lib/sysusers.d/locachy-gamepad.conf ] && command -v systemd-s
 fi
 /usr/lib/systemd/systemd-udevd &
 udevd=$!
-until [ -S /run/udev/control ]; do
-    kill -0 "$udevd" 2>/dev/null || exit 1
-    sleep 0.05
-done
+trap 'layer_stop_child "$udevd" || :' EXIT
+locachy_wait_socket /run/udev/control 600 0.05 "$udevd" ||
+    locachy_die udev-client 'udevd did not create /run/udev/control'
+trap - EXIT
 udevadm trigger --type=subsystems --action=add --subsystem-nomatch=net
 udevadm trigger --type=devices --action=add
 settle_rc=0
 udevadm settle --timeout=30 || settle_rc=$?
 if [ "$settle_rc" -eq 0 ]; then
     : >/run/udev/locachy-settled
-    printf '<6>udev-client: devices described\n' >/dev/kmsg
+    locachy_kmsg udev-client 6 'devices described'
 else
-    printf '<4>udev-client: udevadm settle failed or timed out (status %d); not marking settled\n' "$settle_rc" >/dev/kmsg
+    locachy_kmsg udev-client 4 "udevadm settle failed or timed out (status $settle_rc); not marking settled"
 fi
 wait "$udevd"

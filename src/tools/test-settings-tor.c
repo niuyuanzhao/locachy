@@ -175,7 +175,7 @@ static pid_t fixture_waitpid(pid_t pid, int *status, int options)
     return waitpid(pid, status, options);
 }
 
-/* Process 1 told (SIGHUP); a script of the test's ended (command_output). */
+/* Process 1 told (SIGHUP); a script of the test's ended (the command runner). */
 static int fixture_kill(pid_t pid, int sig)
 {
     if (pid == 1) {
@@ -391,7 +391,7 @@ int main(void)
     fake_installed("clash", 0);
     fake_clash_on = 1;
     snprintf(fake_mode, sizeof fake_mode, "tun");
-    reload_rc_policy(RC_NETWORK);
+    read_rc_policy(RC_NETWORK, RC_POLICY_LAYERED);
     reset();
     choose(+1);
     assert(tor_on && tor_choice() == 1 && hups == 1 && net_calls == 1 && !strcmp(net_last, "tor=mihomo clash=-") &&

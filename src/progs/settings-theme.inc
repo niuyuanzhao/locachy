@@ -83,20 +83,19 @@ static void choose_colors(void)
     }
     const struct ui_pick p = {
         .bar_title = ctx.scheme ? _("Color scheme") : _("Accent color"),
-        .show_back = 1, .single_click = 1, .draw_row = color_pick_draw_row,
-        .on_help = pick_wrap_help, .arg = &ctx,
+        .single_click = 1, .draw_row = color_pick_draw_row,
+        .arg = &ctx,
     };
     /* TRANSLATORS: Up/Down, Enter and Esc are key names; keep them. */
-    int sel = ui_pick_strings(&p, _("Up/Down: choose   Enter: select   Esc: back"), items, count,
+    int sel = settings_pick_list(p, _("Up/Down: choose   Enter: select   Esc: back"), items, count,
                               ctx.scheme ? (int)config.scheme : accent_choice(&config));
-    if (sel == UI_FORM_QUIT) closing = 1;
     if (sel < 0) return;
     char rgb_text[64];
     if (!ctx.scheme && sel) {
         uint32_t rgb = ctx.first[sel];
         snprintf(rgb_text, sizeof rgb_text, "#%06X", (unsigned)rgb);
         if (sel == CUSTOM_ACCENT) {
-            if (!prompt(_("Custom accent (#RRGGBB): "), rgb_text, sizeof rgb_text)) return;
+            if (ui_prompt_ask(&settings_prompt, _("Custom accent (#RRGGBB): "), rgb_text, sizeof rgb_text, 0) != 1) return;
             if (theme_parse_accent(rgb_text, &rgb) < 0) {
                 set_notice(_("Enter a color as #RRGGBB, for example #3478D4. Nothing was changed."));
                 return;

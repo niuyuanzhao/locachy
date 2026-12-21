@@ -136,12 +136,7 @@ def route_domain(jobs, request, *, path=DOMAIN_LOCK, lock=True, force_inline=Fal
 file_hash = locachy_config.sha256_file
 
 
-def host_hash(short=False):
-    """Canonical SHA-256 of `pacman -Q` output (full or 16-char short form):
-    the one definition locachy-pkg, locachy-build, locachy-app and make.sh use."""
-    out = subprocess.check_output(["pacman", "-Q"])
-    digest = hashlib.sha256(out).hexdigest()
-    return digest[:16] if short else digest
+host_hash = lsys.host_hash
 
 
 KEYS_REFUSED = 3
@@ -254,18 +249,10 @@ def write_untrusted_keys(path, keys, *, quiet=False):
 tree_hash = partial(locachy_upstream.tree_digest, format="transaction", error=TransactionError)
 
 
-def write_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    locachy_config.write_json_record(path, value, locked=False, indent=None)
-
-
-def read_json(path, *, dirfd=None, owner=None):
-    policy = locachy_config.RecordPolicy(MAX_RECORD_BYTES, owner, 0o022 if owner is not None else 0)
-    value = locachy_config.read_json_record(path, dir_fd=dirfd, policy=policy)
-    if not isinstance(value, dict):
-        raise TransactionError(f"not a transaction object: {path}")
-    return value
+# Also used by the update-pacman runner and the pinned test source.
+write_json = partial(locachy_config.write_json_record, locked=False, indent=None, parent_mode=0o700)
+read_transaction_record = partial(locachy_config.read_json_record, expect_dict=True,
+                                  policy=locachy_config.RecordPolicy(MAX_RECORD_BYTES))
 
 
 def package_outputs(directories, *, newest=False, strict=True, names=()):
@@ -301,12 +288,12 @@ def package_outputs(directories, *, newest=False, strict=True, names=()):
 def validate_builds(plan, run, base_manifest):
     """Publish joint test evidence for the exact co-installed artifacts."""
     plan, run, base_manifest = map(Path, (plan, run, base_manifest))
-    data = read_json(plan / 'plan.json')
+    data = read_transaction_record(plan / 'plan.json')
     source = Path(data['test_source']['snapshot'])
     tx = lsys.load_helper('locachy_transaction', extra_dirs=(source / 'link',))
     if tx.test_source_hash(source) != data['test_source']['sha256']:
         raise RuntimeError(_("trusted test sources changed"))
-    builds = read_json(run / 'sealed/builds.json')
+    builds = read_transaction_record(run / 'sealed/builds.json')
     # Every proof binds the entire co-installed set. Changing any candidate
     # invalidates every contract, even if its own archive is still unchanged.
     artifacts = {name: item['sha256'] for name, item in builds.items()}
@@ -317,7 +304,7 @@ def validate_builds(plan, run, base_manifest):
         artifact = Path(item['artifact'])
         if tx.file_hash(run / 'sealed' / artifact.name) != item['sha256']:
             raise RuntimeError(_("{name}: artifact changed while testing").format(name=name))
-        gate = read_json(run / 'gate' / name / 'gate.json')
+        gate = read_transaction_record(run / 'gate' / name / 'gate.json')
         expected = (tx.AUR_SMOKE_GATE if name in data.get('aur', {})
                     else data['recipes'][name].get('candidate', {}).get('gate'))
         if not expected or gate.get('name') != name or gate.get('id') != expected or gate.get('passed') is not True:
@@ -349,7 +336,7 @@ def validate_builds(plan, run, base_manifest):
 def seal_build(run, plan_dir, name, kind):
     """Save build evidence only; the combined contract issues result.json."""
     run, plan_dir = Path(run), Path(plan_dir)
-    plan = read_json(plan_dir / "plan.json")
+    plan = read_transaction_record(plan_dir / "plan.json")
     out = plan_dir / "prepared" / name
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     for path in [out / "result.json", out / "build.json", *out.glob("*.pkg.tar.zst")]:
@@ -378,7 +365,7 @@ def seal_build(run, plan_dir, name, kind):
     else:
         recipe = plan["recipes"][name]
         shutil.copyfile(run / "local-record.json", out / "build-record.json")
-        item.update(recipe=recipe, recipe_sha256=recipe["recipe_sha256"], record=read_json(out / "build-record.json"))
+        item.update(recipe=recipe, recipe_sha256=recipe["recipe_sha256"], record=read_transaction_record(out / "build-record.json"))
     write_json(out / "build.json", item)
 
 
@@ -388,7 +375,7 @@ def cache_build(run, cache, record, names):
     if missing := set(names) - outputs.keys():
         raise TransactionError("local recipe did not produce " + " ".join(sorted(missing)))
     paths = [cache / outputs[name][0].name for name in names]
-    data = read_json(run / "local-record.json")
+    data = read_transaction_record(run / "local-record.json")
     for archive in sorted((run / "out").glob("*.pkg.tar.zst")):
         if archive.is_file() and not archive.is_symlink():
             locachy_stack.place_file(archive, cache / archive.name)
@@ -451,7 +438,7 @@ def prepared_names(data):
 
 def build_inputs(plan_path, *, name=None, print_fields=None):
     """Project the pinned plan for the builder without evaluating any recipe."""
-    plan = read_json(Path(plan_path))
+    plan = read_transaction_record(Path(plan_path))
     recipes, aur = plan.get("recipes", {}), plan.get("aur", {})
     if not isinstance(aur, dict):
         raise TransactionError("invalid AUR update metadata")
@@ -602,13 +589,15 @@ def load_snapshot(reference, expected_host=None):
         raise TransactionError("transaction directory is not an absolute pinned directory")
     if file_hash(directory / "plan.json") != reference["sha256"]:
         raise TransactionError("update plan lock changed; check again")
-    data = read_json(directory / "plan.json")
+    data = read_transaction_record(directory / "plan.json")
     if data.get("version") != 1:
         raise TransactionError("unsupported update transaction version")
-    if tree_hash(directory / "sync") != data.get("sync_sha256"):
-        raise TransactionError("repository snapshot changed; check again")
-    if file_hash(directory / "pacman.conf") != data.get("config_sha256"):
-        raise TransactionError("repository configuration changed; check again")
+    for leaf, digest, key, label in (
+        ("sync", tree_hash, "sync_sha256", "repository snapshot"),
+        ("pacman.conf", file_hash, "config_sha256", "repository configuration"),
+    ):
+        if digest(directory / leaf) != data.get(key):
+            raise TransactionError(f"{label} changed; check again")
     if expected_host is not None and data.get("host_sha256") != expected_host:
         raise TransactionError("host packages changed since check; check again")
     test_source = data.get("test_source")
@@ -664,7 +653,8 @@ def read_build_evidence(directory, name, plan, *, filename="build.json", rebound
     # Build evidence and archives are siblings in the sealed package directory.
     dirfd = os.open(prepared, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        result = read_json(filename, dirfd=dirfd, owner=owner)
+        result = read_transaction_record(filename, dir_fd=dirfd, policy=locachy_config.RecordPolicy(
+            MAX_RECORD_BYTES, owner, 0o022 if owner is not None else 0))
         if result.get("name") != name or result.get("source_host_sha256") != plan["host_sha256"]:
             raise TransactionError(f"{name}: prepared result is for a different host")
         aur = plan.get("aur", {})
@@ -1346,7 +1336,7 @@ def preserve_installed(results, record_dir):
         old = root / (name + ".json")
         if not old.is_file():
             continue
-        prior = read_json(old)
+        prior = read_transaction_record(old)
         artifact = Path(prior.get("artifact", ""))
         if not artifact.is_absolute():
             artifact = Path("/var/cache/locachy-pkgs") / artifact
@@ -1376,7 +1366,7 @@ def publish_records(results, record_dir, actual_host_hash, promote=None):
 
 def _builds_on_base(plan_path, base_path, *, current=None, sealed=None):
     """List compatible dependencies for an AUR build, or stage all builds for validation."""
-    root, plan = Path(plan_path).parent, read_json(plan_path)
+    root, plan = Path(plan_path).parent, read_transaction_record(plan_path)
     base, aur = file_hash(base_path), plan.get("aur", {})
     builds, copied, dependency_paths = {}, {}, {}
     rebound = current is not None and root == Path("/run/locachy-update")
@@ -1553,7 +1543,7 @@ def _missing_pkg_deps(built_dir, names, extra=()):
 
 def _unmanaged_in_root(root, plan_path, keep_extra=None):
     """Print installed packages in root outside the plan's keep_roots closure."""
-    plan = read_json(plan_path)
+    plan = read_transaction_record(plan_path)
     keep_roots = plan.get("keep_roots")
     if not keep_roots:
         return 0
@@ -1633,12 +1623,11 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
     """Verify ELF shared library resolution for a co-installed prepared package (local or AUR)."""
     root_real, host_root = os.path.realpath(root), os.environ.get("LOCACHY_ELF_CHECK_HOST_ROOT", "/")
     host_root_real, english, host_arch = os.path.realpath(host_root), dict(os.environ, LC_ALL="C"), os.uname().machine
-    builds = read_json(builds_path) if builds_path and os.path.isfile(builds_path) else {}
+    builds = read_transaction_record(builds_path) if builds_path and os.path.isfile(builds_path) else {}
     pkg_names = list(dict.fromkeys([pkg, *(e["name"] for e in builds.get(pkg, {}).get("extra_artifacts", [])
                                           if e.get("name"))]))
     in_root = lambda base_real, path: os.path.commonpath([base_real, os.path.realpath(path)]) == base_real
 
-    # Note: keep _check_pkg_elfs clean and flat where possible.
     soname_re = re.compile(r"([^\s=<>/]+\.so(?:\.[^\s=<>/]+)?)(?:=([^\s=<>/]+))?")
     trace_re = re.compile(r"(?:(\S+)\s+=>\s+/[^:]*|(?:\S+\s+=>\s+)?(?:/[^:]*|\S+))\s+\(0x[0-9a-fA-F]+\)")
     missing_re = re.compile(r"(\S+)\s+=>\s+not found")
@@ -1662,6 +1651,13 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
             return set(re.findall(r"^\s*(\S+)\s+\([^\n]*\)\s+=>\s+", res.stdout, re.M)), None
         soname = re.search(r"Library soname: \[([^\n]+)\]", res.stdout)
         return set(re.findall(r"Shared library: \[([^\n]+)\]", res.stdout)), soname[1] if soname else None
+
+    def probe_elf(base_root, path, ei_class, e_machine):
+        cmd = _aur_elf_resolve_cmd(base_root, ei_class, e_machine, path, host_arch)
+        if cmd is None:
+            return None
+        result = subprocess.run(cmd, capture_output=True, text=True, env=english)
+        return result.returncode, parse_loader(result)
 
     avail_sonames = lambda br, p, ns, c: c | {n for n in ns if n == os.path.basename(n) and in_root(br, sib := os.path.join(os.path.dirname(p), n)) and os.path.isfile(sib)}
     provided_soname = lambda entry, ei_class=None: (
@@ -1708,14 +1704,13 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
     installed_bases, optdeps, opt_provides, checked = set(), {}, {}, 0
     for target_pkg, gp, hp, info, direct, soname in elfs:
         ei_class, e_machine, e_type, has_interp = info
-        cmd = _aur_elf_resolve_cmd(root, ei_class, e_machine, gp, host_arch)
-        if cmd is None:
+        probe = probe_elf(root, gp, ei_class, e_machine)
+        if probe is None:
             failures.append((target_pkg, gp, ["no dynamic loader in the target for this ELF class and machine"]))
             continue
         checked += 1
-        res = subprocess.run(cmd, capture_output=True, text=True, env=english)
-        details, missing, only_missing, resolved = parse_loader(res)
-        if not details and not res.returncode:
+        status, (details, missing, only_missing, resolved) = probe
+        if not details and not status:
             continue
         names = {os.path.basename(gp), soname} - {None}
         if metadata_complete and only_missing and not has_interp and e_type == 3 and names.isdisjoint(pkg_needed):
@@ -1751,17 +1746,16 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
             host_live = os.path.join(host_root, gp.lstrip("/"))
             try:
                 if in_root(host_root_real, host_live) and _aur_elf_info(host_live) == (ei_class, e_machine, 3, False):
-                    host_cmd = _aur_elf_resolve_cmd(host_root, ei_class, e_machine, gp, host_arch)
-                    if host_cmd is None:
+                    previous = probe_elf(host_root, gp, ei_class, e_machine)
+                    if previous is None:
                         raise RuntimeError("no pre-update loader for this ELF class and machine")
-                    host_result = subprocess.run(host_cmd, capture_output=True, text=True, env=english)
-                    host_details, host_missing, host_only_missing, host_resolved = parse_loader(host_result)
+                    host_status, (host_details, host_missing, host_only_missing, host_resolved) = previous
                     if host_only_missing:
                         host_direct, _ = inspect_linkage(host_root, gp)
                         host_avail = avail_sonames(host_root_real, host_live, host_direct, host_sonames) | host_resolved
                         prev_missing = host_missing | (host_direct - host_avail)
-                    elif host_result.returncode or host_details:
-                        raise RuntimeError("; ".join(host_details) or f"loader exited {host_result.returncode}")
+                    elif host_status or host_details:
+                        raise RuntimeError("; ".join(host_details) or f"loader exited {host_status}")
                     prev_resolved = host_resolved
             except (OSError, RuntimeError, ValueError, struct.error) as exc:
                 host_error = True
@@ -1799,7 +1793,7 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
                     print(f"aur-coinstall-elf-check: {pkg}: skipped optional module {gp} ({proof}: {', '.join(sorted(missing))})")
                     continue
                 details.append("not already absent on pre-update host and not provided by optdepends")
-        failures.append((target_pkg, gp, details or [f"dynamic loader exited {res.returncode}"]))
+        failures.append((target_pkg, gp, details or [f"dynamic loader exited {status}"]))
     print(f"aur-coinstall-elf-check: {pkg}: checked {checked} dynamic ELF file(s) across {', '.join(pkg_names)}")
     if failures:
         for target_pkg, path, lines in failures:

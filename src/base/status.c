@@ -763,8 +763,20 @@ static void poll_status(void)
 
 
 #ifdef CONFIG_PIPEWIRE
+/* The volume feedback sound on SINK, the XDG sound naming event a desktop
+ * volume control plays (plasma-pa volumefeedback.cpp), unless rc.conf has
+ * volume_feedback="0". */
+static void pw_feedback(const char *sink)
+{
+    char on[8];
+    if (!rc_get("volume_feedback", on, sizeof on) || strcmp(on, "0"))
+        (void)audio_event_sound("audio-volume-change", sink);
+}
+#endif
+
 int base_audio_get(int *pct, int *muted)
 {
+#ifdef CONFIG_PIPEWIRE
     int oneshot = 0;
     if (pw_ensure_conn(&oneshot) < 0) return -1;
     const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
@@ -776,10 +788,15 @@ int base_audio_get(int *pct, int *muted)
     if (pct) *pct = p;
     if (muted) *muted = m;
     return 0;
+#else
+    (void)pct; (void)muted;
+    return -1;
+#endif
 }
 
 int base_audio_set(int pct, int unmute)
 {
+#ifdef CONFIG_PIPEWIRE
     int oneshot = 0;
     if (pw_ensure_conn(&oneshot) < 0) return -1;
     const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
@@ -799,20 +816,15 @@ int base_audio_set(int pct, int unmute)
     last_audio_poll = uptime();
     pw_maybe_drop(oneshot);
     return rc == 0 ? 0 : -1;
-}
-
-/* The volume feedback sound on SINK, the XDG sound naming event a desktop
- * volume control plays (plasma-pa volumefeedback.cpp), unless rc.conf has
- * volume_feedback="0". */
-static void pw_feedback(const char *sink)
-{
-    char on[8];
-    if (!rc_get("volume_feedback", on, sizeof on) || strcmp(on, "0"))
-        (void)audio_event_sound("audio-volume-change", sink);
+#else
+    (void)pct; (void)unmute;
+    return -1;
+#endif
 }
 
 int base_audio_sinks(struct base_audio_sink *out, int max)
 {
+#ifdef CONFIG_PIPEWIRE
     if (!out || max <= 0) return 0;
     int oneshot = 0;
     if (pw_ensure_conn(&oneshot) < 0) return -1;
@@ -837,10 +849,15 @@ int base_audio_sinks(struct base_audio_sink *out, int max)
     }
     pw_maybe_drop(oneshot);
     return n;
+#else
+    (void)out; (void)max;
+    return -1;
+#endif
 }
 
 int base_audio_set_default(const char *name)
 {
+#ifdef CONFIG_PIPEWIRE
     if (!name || !name[0]) return -1;
     int oneshot = 0;
     if (pw_ensure_conn(&oneshot) < 0) return -1;
@@ -868,21 +885,28 @@ int base_audio_set_default(const char *name)
     }
     pw_maybe_drop(oneshot);
     return rc == 0 ? 0 : -1;
+#else
+    (void)name;
+    return -1;
+#endif
 }
 
 void base_audio_feedback(void)
 {
+#ifdef CONFIG_PIPEWIRE
     int oneshot = 0;
     if (pw_ensure_conn(&oneshot) < 0) return;
     const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
     if (s) pw_feedback(s->name);
     pw_maybe_drop(oneshot);
+#endif
 }
 
 /* A connection held while the volume is shown (a bar, the Control Center):
  * its changes come as events; else each look connects once. */
 void base_audio_set_persistent(int on)
 {
+#ifdef CONFIG_PIPEWIRE
     pw_persistent = on ? 1 : 0;
     if (pw_persistent) {
         if (pw_socket_present()) (void)pw_ensure_conn(NULL);
@@ -890,15 +914,22 @@ void base_audio_set_persistent(int on)
     }
     audio_event_sound_idle();
     if (pw_audio_ready && pw_audio.connected) audio_disconnect(&pw_audio);
+#else
+    (void)on;
+#endif
 }
 
 int base_audio_fd(void)
 {
-    return (pw_audio_ready && pw_audio.connected) ? audio_poll_fd(&pw_audio) : -1;
+#ifdef CONFIG_PIPEWIRE
+    if (pw_audio_ready && pw_audio.connected) return audio_poll_fd(&pw_audio);
+#endif
+    return -1;
 }
 
 int base_audio_poll_step(void)
 {
+#ifdef CONFIG_PIPEWIRE
     if (!pw_audio_ready || !pw_audio.connected) return 0;
     int ch = audio_iterate(&pw_audio);
     if (ch) {
@@ -910,55 +941,10 @@ int base_audio_poll_step(void)
     }
     if (!pw_persistent && pw_audio.connected) audio_disconnect(&pw_audio);
     return ch;
-}
-
 #else
-int base_audio_get(int *pct, int *muted)
-{
-    (void)pct;
-    (void)muted;
-    return -1;
-}
-
-int base_audio_set(int pct, int unmute)
-{
-    (void)pct;
-    (void)unmute;
-    return -1;
-}
-
-int base_audio_sinks(struct base_audio_sink *out, int max)
-{
-    (void)out;
-    (void)max;
-    return -1;
-}
-
-int base_audio_set_default(const char *name)
-{
-    (void)name;
-    return -1;
-}
-
-void base_audio_feedback(void)
-{
-}
-
-int base_audio_fd(void)
-{
-    return -1;
-}
-
-int base_audio_poll_step(void)
-{
     return 0;
-}
-
-void base_audio_set_persistent(int on)
-{
-    (void)on;
-}
 #endif
+}
 
 int base_audio_key(int action_key, char *toast, size_t size)
 {

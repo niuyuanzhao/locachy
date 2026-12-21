@@ -157,6 +157,7 @@ static int fixture_monitor_transform(const char *name)
 #undef zwlr_output_configuration_v1_add_listener
 #undef zwlr_output_manager_v1_create_configuration
 #undef zwlr_output_configuration_v1_destroy
+#define wl_proxy_get_user_data(p) (p)
 #ifndef CONFIG_WAYLAND
 #define CONFIG_WAYLAND 1
 #include "../base/wl-output.c"
@@ -164,6 +165,7 @@ static int fixture_monitor_transform(const char *name)
 #else
 #include "../base/wl-output.c"
 #endif
+#undef wl_proxy_get_user_data
 void say(const char *fmt, ...) { (void)fmt; }
 double uptime(void) { return 100; }
 
@@ -184,10 +186,11 @@ int main(void)
     struct monitor_conf automatic={0};high.preferred=1;
     assert(pick_mode(&h,&automatic)==&low); /* automatic never undoes a usable active rate */
     puts("PASS controller keeps current legacy rate, selects exact mHz, and retains current if request unavailable");
-    inventory.changed=0;head_enabled(&h,NULL,1);assert(inventory.changed&&h.enabled);
-    inventory.changed=0;head_enabled(&h,NULL,1);assert(!inventory.changed);
-    inventory.changed=0;head_transform(&h,NULL,1);assert(inventory.changed&&h.transform==1);
-    inventory.changed=0;head_transform(&h,NULL,1);assert(!inventory.changed);
+    union wl_argument one = { .i = 1 };
+    inventory.changed=0;head_event(NULL,&h,4,NULL,&one);assert(inventory.changed&&h.enabled);
+    inventory.changed=0;head_event(NULL,&h,4,NULL,&one);assert(!inventory.changed);
+    inventory.changed=0;head_event(NULL,&h,7,NULL,&one);assert(inventory.changed&&h.transform==1);
+    inventory.changed=0;head_event(NULL,&h,7,NULL,&one);assert(!inventory.changed);
     mode_size(&low,NULL,1280,720);assert(inventory.changed);
     inventory.changed=0;mode_refresh(&low,NULL,25000);assert(inventory.changed);
     puts("PASS a late enabled head, transform change, and new mode capabilities mark layout selection dirty");
@@ -237,7 +240,7 @@ int main(void)
     mock_confs[1] = (struct monitor_conf){ .place = "right", .transform = -1 };
 
     mock_reset();
-    assert(apply_monitors() == 0);
+    apply_monitors(NULL);
     assert(mock_transactions == 0 && layout.phase == LAYOUT_IDLE);
     puts("PASS unconfigured outputs stay untouched when desired transform equals current transform");
 
@@ -246,7 +249,11 @@ int main(void)
      * and lays HDMI-A-1 out at x=1280 (swapped logical width) instead of 800. */
     mock_transforms[0] = 1;
     mock_reset();
-    assert(apply_monitors() == 0);
+    inventory.done(&inventory);
+    assert(mock_transactions == 0); /* A no-change compositor event is not a manual reload. */
+    inventory.changed = 1;
+    inventory.done(&inventory);
+    inventory.changed = 0;
     assert(mock_transactions == 1 && layout.phase == LAYOUT_TEST && mock_sent_n == 2 && mock_disabled_n == 0);
     assert(mock_sent[0].head == &h1 && mock_sent[0].mode == m1.mode &&
            mock_sent[0].transform == 1 && mock_sent[0].x == 0 && mock_sent[0].y == 0 && mock_sent[0].scale == 1.0);
@@ -259,7 +266,7 @@ int main(void)
      * re-run is a no-op. */
     h1.transform = 1; h2.x = 1280;
     mock_reset();
-    assert(apply_monitors() == 0);
+    apply_monitors(NULL);
     assert(mock_transactions == 0 && layout.phase == LAYOUT_IDLE);
 
     /* Configured monitors: transform=270 (3) swaps logical size at fractional
@@ -273,7 +280,7 @@ int main(void)
     mock_confs[1] = (struct monitor_conf){ .place = "right", .scale = 1.0, .transform = -1 };
     mock_transforms[0] = 3; mock_transforms[1] = 0;
     mock_reset();
-    assert(apply_monitors() == 0);
+    apply_monitors(NULL);
     assert(mock_transactions == 1 && layout.phase == LAYOUT_TEST && mock_sent_n == 2);
     assert(mock_sent[0].transform == 3 && mock_sent[0].x == 0 && mock_sent[0].y == 0);
     assert(mock_sent[1].transform == 0 && mock_sent[1].x == 576 && mock_sent[1].y == 0);
@@ -289,7 +296,8 @@ int main(void)
     h1.transform = 3;
     h2.x = 700;
     mock_reset();
-    assert(apply_monitors() == 0 && layout.phase == LAYOUT_TEST && layout.transform_changed == 0);
+    apply_monitors(NULL);
+    assert(layout.phase == LAYOUT_TEST && layout.transform_changed == 0);
     config_succeeded(NULL, (void *)1);
     config_succeeded(NULL, (void *)1);
     assert(layout.phase == LAYOUT_IDLE && mock_gesture_signals == 0);

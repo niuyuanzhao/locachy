@@ -61,8 +61,8 @@ int screen_output_cell_at(int output, int lx, int ly, int *col, int *row)
 { (void)output; screen_cell_at(lx, ly, col, row); return 0; }
 int screen_window_top(void) { return 0; }
 int screen_desk_count(void) { return 0; }
-int screen_to_desk(int x, int y, int *gx, int *gy) { *gx = x; *gy = y; return 0; }
-int screen_from_desk(int gx, int gy, int *x, int *y) { *x = gx; *y = gy; return 0; }
+int screen_desk_project(int to_desk, int x, int y, int *ox, int *oy)
+{ (void)to_desk; *ox = x; *oy = y; return 0; }
 int screen_desk_foreign(int gx, int gy) { (void)gx; (void)gy; return 0; }
 void screen_hover(int output) { (void)output; }
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return -1; }
@@ -404,14 +404,20 @@ static void test_raw_queue_and_subpixel(void)
 
     /* Tablet lifecycle: proximity, coalescing axis, tip, barrel buttons, proximity out. */
     uint32_t caps = POINTER_TABLET_CAP_PRESSURE | POINTER_TABLET_CAP_TILT | POINTER_TABLET_CAP_STYLUS;
-    raw_tablet_proximity(POINTER_TOOL_PEN, 12345, 99, caps, 1, 100.25, 200.75, 0, 0, 1920, 1080);
-    raw_tablet_axis(POINTER_TOOL_PEN, 12345, 99, caps, 101.125, 201.875, 0.25, 5.0, -3.0, 0.1, 15.0, 0, 0, 1920, 1080);
-    raw_tablet_axis(POINTER_TOOL_PEN, 12345, 99, caps, 102.625, 202.375, 0.50, 12.5, -8.0, 0.0, 30.0, 0, 0, 1920, 1080);
-    raw_tablet_tip(POINTER_TOOL_PEN, 12345, 99, caps, 1, 102.625, 202.375, 0.12, 12.5, -8.0, 0.0, 30.0, 0, 0, 1920, 1080);
-    raw_tablet_button(POINTER_TOOL_PEN, 12345, 99, caps, BTN_STYLUS, 1, 102.625, 202.375, 0, 0, 1920, 1080);
-    raw_tablet_button(POINTER_TOOL_PEN, 12345, 99, caps, BTN_STYLUS, 0, 102.625, 202.375, 0, 0, 1920, 1080);
-    raw_tablet_tip(POINTER_TOOL_PEN, 12345, 99, caps, 0, 102.625, 202.375, 0.0, 0.0, 0.0, 0.2, 0.0, 0, 0, 1920, 1080);
-    raw_tablet_proximity(POINTER_TOOL_PEN, 12345, 99, caps, 0, 102.625, 202.375, 0, 0, 1920, 1080);
+    const struct pointer_raw_event tablet[] = {
+        { .kind = POINTER_RAW_TABLET_PROXIMITY, .proximity_in = 1 },
+        { .kind = POINTER_RAW_TABLET_AXIS, .pressure = 0.25, .tilt_x = 5, .tilt_y = -3, .distance = 0.1, .rotation = 15 },
+        { .kind = POINTER_RAW_TABLET_AXIS, .pressure = 0.50, .tilt_x = 12.5, .tilt_y = -8, .rotation = 30 },
+        { .kind = POINTER_RAW_TABLET_TIP, .tip_down = 1, .pressure = 0.12, .tilt_x = 12.5, .tilt_y = -8, .rotation = 30 },
+        { .kind = POINTER_RAW_TABLET_BUTTON, .button = BTN_STYLUS, .button_state = 1 },
+        { .kind = POINTER_RAW_TABLET_BUTTON, .button = BTN_STYLUS },
+        { .kind = POINTER_RAW_TABLET_TIP, .distance = 0.2 },
+        { .kind = POINTER_RAW_TABLET_PROXIMITY },
+    };
+    for (size_t i = 0; i < sizeof tablet / sizeof *tablet; i++)
+        raw_tablet_push(tablet[i], POINTER_TOOL_PEN, 12345, 99, caps,
+                        i == 0 ? 100.25 : i == 1 ? 101.125 : 102.625,
+                        i == 0 ? 200.75 : i == 1 ? 201.875 : 202.375, 0, 0, 1920, 1080);
 
     CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_TABLET_PROXIMITY && re.proximity_in == 1 &&
           re.tool == POINTER_TOOL_PEN && re.serial == 12345 && re.tool_id == 99 && re.caps == caps &&
@@ -449,7 +455,8 @@ static void test_raw_queue_and_subpixel(void)
 
     /* Non-droppable overflow collapses cleanly to POINTER_RAW_CANCEL. */
     for (int i = 0; i < RAW_QUEUE + 10; i++) {
-        raw_tablet_tip(POINTER_TOOL_PEN, 1, 1, caps, i & 1, 100.0, 100.0, 0.5, 0, 0, 0, 0, 0, 0, 1920, 1080);
+        raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_TIP, .tip_down = i & 1, .pressure = 0.5 },
+                        POINTER_TOOL_PEN, 1, 1, caps, 100.0, 100.0, 0, 0, 1920, 1080);
     }
     saw_cancel = 0;
     while (pointer_raw_next(&re)) {
@@ -459,7 +466,7 @@ static void test_raw_queue_and_subpixel(void)
 
     /* Selective gating: TOUCH-only ignores tablet raw calls; TABLET-only ignores touch raw calls. */
     CHECK(pointer_raw_direct(POINTER_RAW_TOUCH) == (POINTER_RAW_TOUCH | POINTER_RAW_TABLET));
-    raw_tablet_proximity(POINTER_TOOL_PEN, 1, 1, caps, 1, 10.0, 20.0, 0, 0, 1920, 1080);
+    raw_tablet_push(tablet[0], POINTER_TOOL_PEN, 1, 1, caps, 10.0, 20.0, 0, 0, 1920, 1080);
     CHECK(!pointer_raw_pending());
     raw_touch_event(POINTER_RAW_TOUCH_DOWN, 0, 10.5, 20.5, 1.0, 2.0, 0, 0, 1920, 1080);
     CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_TOUCH_DOWN);
@@ -467,7 +474,7 @@ static void test_raw_queue_and_subpixel(void)
     CHECK(pointer_raw_direct(POINTER_RAW_TABLET) == POINTER_RAW_TOUCH);
     raw_touch_event(POINTER_RAW_TOUCH_DOWN, 0, 10.5, 20.5, 1.0, 2.0, 0, 0, 1920, 1080);
     CHECK(!pointer_raw_pending());
-    raw_tablet_proximity(POINTER_TOOL_PEN, 1, 1, caps, 1, 10.0, 20.0, 0, 0, 1920, 1080);
+    raw_tablet_push(tablet[0], POINTER_TOOL_PEN, 1, 1, caps, 10.0, 20.0, 0, 0, 1920, 1080);
     CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_TABLET_PROXIMITY);
 
     /* Disabling restores TUI behavior and flushes state. */

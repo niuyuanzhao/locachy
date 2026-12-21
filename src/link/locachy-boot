@@ -55,6 +55,10 @@ boot=$lib/boot
 esp=/efi/EFI
 rc=/etc/locachy/rc.conf
 
+rc_lib=$(dirname "$0")/locachy_rc.sh
+[ -r "$rc_lib" ] || rc_lib=$lib/locachy_rc.sh
+. "$rc_lib"
+
 # The command line, from rc.conf (with the active machine profile under it,
 # matching rc.c) each time the image is made: boot_verbose="1" shows the
 # kernel's messages (else quiet), boot_cmdline="..." is added as it is (letters,
@@ -63,9 +67,8 @@ rc=/etc/locachy/rc.conf
 machines_dir=${LOCACHY_MACHINES_DIR:-/usr/local/share/locachy/machines}
 config=$(dirname "$0")/locachy_config.py
 [ -f "$config" ] || config=$lib/locachy_config.py
-rc_snapshot=$(python3 -I "$config" read-rc "$rc" "$machines_dir" --lines \
-    boot_verbose boot_cmdline gpu_unlock_targets boot_kernel lock_mode duress_enabled)
-rc_value() { printf '%s\n' "$rc_snapshot" | sed -n "s/^$1=//p"; }
+locachy_rc_values --files "$config" "$rc" "$machines_dir" \
+    boot_verbose boot_cmdline gpu_unlock_targets boot_kernel lock_mode duress_enabled
 
 # The running system: this root is process 1's root (a chroot, such as the
 # installer's or make-root.sh's, builds boot files offline and keeps the status
@@ -125,17 +128,17 @@ manifest() {
 # intel_iommu=on: devices reach only the memory given to them (DMA through
 # ExpressCard or PCIe), when the firmware has VT-d on (AMD: on by default).
 cmdline="printk.devkmsg=on net.ifnames=0 intel_iommu=on"
-if [ "$(rc_value boot_verbose)" = 1 ]; then
+if [ "${rc_boot_verbose}" = 1 ]; then
     cmdline="loglevel=7 $cmdline"
 else
     cmdline="quiet loglevel=0 vt.global_cursor_default=0 $cmdline"
 fi
-extra=$(rc_value boot_cmdline)
+extra=${rc_boot_cmdline}
 case "$extra" in
 *[!A-Za-z0-9.,:=/+_@!\ -]*) echo "locachy-boot: boot_cmdline in $rc has other characters; left out" >&2 ;;
 ?*) cmdline="$cmdline $extra" ;;
 esac
-gu_targets=$(rc_value gpu_unlock_targets)
+gu_targets=${rc_gpu_unlock_targets}
 if [ -n "$gu_targets" ] && [ "$gu_targets" != off ] && [ "$gu_targets" != 0 ]; then
     case " $cmdline " in
     *" gpu_unlock.targets="*) ;;
@@ -168,7 +171,7 @@ work=$(mktemp -d "${boot}/.work.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 [ -x "$lib/init" ] || { echo "locachy-boot: no $lib/init (make.sh --boot builds it)" >&2; exit 1; }
-kernel_package=$(rc_value boot_kernel)
+kernel_package=${rc_boot_kernel}
 [ -n "$kernel_package" ] || kernel_package=linux-cachyos-bore
 case "$kernel_package" in
 linux|linux-*) ;;
@@ -423,9 +426,9 @@ if [ "$want_luks" = 1 ]; then
     done
 fi
 policy_mode=low
-[ "$(rc_value lock_mode)" != high ] || policy_mode=high
+[ "${rc_lock_mode}" != high ] || policy_mode=high
 policy_duress=0
-if [ "$(rc_value duress_enabled)" = 1 ] && [ -f /etc/locachy/duress ]; then
+if [ "${rc_duress_enabled}" = 1 ] && [ -f /etc/locachy/duress ]; then
     policy_duress=1
 fi
 printf 'lock_mode=%s\nduress=%s\n' "$policy_mode" "$policy_duress" >"$work/boot-policy"
@@ -534,13 +537,6 @@ echo "locachy-boot: $esp: $(cd "$esp" && ls locachy BOOT | tr '\n' ' ')"
 # and the command line ukify put in it (kexec -s boots the image's kernel and
 # initrd with the command line it is given). Written only here, with the image
 # in place.
-rc_lib=$(dirname "$0")/locachy_rc.sh
-[ -r "$rc_lib" ] || rc_lib=$lib/locachy_rc.sh
-[ -r "$rc_lib" ] || {
-    echo "locachy-boot: the image is on the ESP, but $rc_lib is not installed: process 1's boot target file is not up to date" >&2
-    exit 1
-}
-. "$rc_lib"
 locachy_boot_target "$version" "$esp/locachy/locachy.efi" "$cmdline" || {
     echo "locachy-boot: the image is on the ESP, but process 1's boot target file is not up to date (the reason is above)" >&2
     exit 1

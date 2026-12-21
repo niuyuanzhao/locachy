@@ -135,6 +135,7 @@ struct extdisplay_setup {
     enum extdisplay_setup_state state;
     enum extdisplay_lobby_state lobby;
     enum extdisplay_lan_state lan;
+    int cable_ready, lan_listening; /* broker readiness can cross a local stop request */
     char lan_ifaces[EXTDISPLAY_BROKER_LAN_MAX * (EXTDISPLAY_SETUP_NAME + 1)]; /* joined for F2 */
     char lan_error[EXTDISPLAY_SETUP_LINE + 1];
     struct extdisplay_iface ifaces[EXTDISPLAY_SETUP_IFACES];

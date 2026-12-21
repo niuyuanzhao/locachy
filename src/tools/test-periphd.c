@@ -8,7 +8,9 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/uinput.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -17,6 +19,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -468,6 +471,35 @@ static int silent_tcp(int port)
     return fd;
 }
 
+static void expect_wrong_alpn(int port)
+{
+    static const unsigned char protocols[] = { 5, 'o', 't', 'h', 'e', 'r' };
+    int fd = silent_tcp(port);
+    struct timeval timeout = { .tv_sec = LIMIT_MS / 1000 };
+    check(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) &&
+          !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout), "bound the ALPN test handshake");
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    check(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) &&
+          SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) && !SSL_CTX_set_alpn_protos(ctx, protocols, sizeof protocols),
+          "offer an unrelated ALPN in TLS 1.3");
+    char identity[PATH_CAP];
+    path(identity, b.root, "host-cert.pem");
+    check(SSL_CTX_use_certificate_file(ctx, identity, SSL_FILETYPE_PEM) == 1, "load the already paired certificate");
+    path(identity, b.root, "host-key.pem");
+    check(SSL_CTX_use_PrivateKey_file(ctx, identity, SSL_FILETYPE_PEM) == 1, "load the paired fixture key");
+    SSL *ssl = SSL_new(ctx);
+    check(ssl && SSL_set_fd(ssl, fd), "bind the ALPN test socket to TLS");
+    ERR_clear_error();
+    int rc = SSL_connect(ssl);
+    unsigned long error = ERR_peek_last_error();
+    check(rc != 1 && ERR_GET_LIB(error) == ERR_LIB_SSL && ERR_GET_REASON(error) == SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL,
+          "a paired client offering no matching ALPN gets a fatal no-application-protocol alert");
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    close(fd);
+    puts("PASS TLS rejects an unrelated ALPN even with a paired identity");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) { fprintf(stderr, "Usage: %s PATH-TO-PERIPHD\n", argv[0]); return 2; }
@@ -543,6 +575,7 @@ int main(int argc, char **argv)
     expect_cli(&b, cam, text, sizeof text, 1, "extdisplay scope cannot attach camera");
     check(strstr(text, "not authorized") != NULL, "camera scope refusal is explicit");
     puts("PASS TLS 1.3 mTLS and peripheral scope filtering");
+    expect_wrong_alpn(port);
 
     /* Change only the pin, keeping the other end's bundle and scopes valid.
      * A's record still exists but B's self-signed client cert is not paired. */
@@ -574,6 +607,16 @@ int main(int argc, char **argv)
     expect_cli(&b, list, text, sizeof text, 0, "a paired peer connects while another address holds handshakes");
     for (size_t i = 0; i < COUNT(silent); i++) close(silent[i]);
     puts("PASS unauthenticated connections are limited per source address");
+
+    /* The pad opens before the missing motion node. Failure must close it. */
+    close(motion_listener);
+    check(unlink(motion_path) == 0, "remove the motion-sensor socket before attachment");
+    expect_cli(&b, hid, text, sizeof text, 1, "refuse a controller with a missing second endpoint");
+    check(strstr(text, "Device unavailable") != NULL, "report the failed controller attachment");
+    expect_eof(accept_device(pad_listener), "a failed attachment closes the part already opened");
+    motion_listener = base_unix_listen(motion_path, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
+    check(motion_listener >= 0, "restore the motion-sensor endpoint");
+    puts("PASS incomplete HID attachment releases opened endpoints");
 
     expect_cli(&b, hid, text, sizeof text, 0, "attach authorized controller");
     struct controller_links l = attach_links(pad_listener, motion_listener, uinput_listener);

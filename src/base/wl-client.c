@@ -43,11 +43,14 @@ int wl_bind_once(struct wl_registry *r, uint32_t name, const char *iface, uint32
     return 1;
 }
 
-void *wl_node_listen(void *slot, size_t size, size_t next, int prepend, void *proxy, const void *listener)
+void *wl_node_listen(void *slot, size_t size, size_t next, int prepend, void *proxy,
+                     const void *listener, wl_dispatcher_func_t dispatch)
 {
     void *node = calloc(1, size), *old;
     if (!node) return NULL;
-    if (wl_proxy_add_listener(proxy, (void (**)(void))listener, node) < 0) { free(node); return NULL; }
+    int r = dispatch ? wl_proxy_add_dispatcher(proxy, dispatch, listener, node) :
+                       wl_proxy_add_listener(proxy, (void (**)(void))listener, node);
+    if (r < 0) { free(node); return NULL; }
     for (;;) {
         memcpy(&old, slot, sizeof old);
         if (prepend || !old) break;
@@ -63,8 +66,6 @@ uint32_t argb_blend(uint32_t dst, uint32_t src)
     uint32_t a = src >> 24;
     return a == 255 ? src : a ? 0xFF000000u | theme_mix(dst, src, (int)a) : dst;
 }
-
-void wl_noop_touch_frame(void *data, struct wl_touch *t) { (void)data; (void)t; }
 
 struct wl_display *wl_display_connect_wait(int retries, int step_ms)
 {
@@ -289,7 +290,9 @@ int wl_shm_frame_begin(struct wl_shm_frame *frame, const struct wl_shm_frame_spe
     if (spec->pool) {
         int r = shm_pool_acquire(spec->shm, spec->pool, spec->pool_count, spec->w, spec->h,
                                  spec->format, spec->label, &slot);
-        if (r) return r;
+        if (r && !(spec->flags & WL_SHM_FRAME_FALLBACK_ONESHOT)) return r;
+    }
+    if (slot) {
         slot->reserved = 1;
         buffer = slot->buf;
         px = slot->px;
@@ -427,6 +430,38 @@ int wl_poll_finish(struct wl_display *display, short revents, int poll_result)
     return poll_result < 0 ? -1 : 0;
 }
 
+/* wl_pointer and wl_touch events in wayland.xml; call only provided handlers. */
+static int seat_input_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                            union wl_argument *a)
+{
+    (void)msg;
+    if (strcmp(wl_proxy_get_class(target), "wl_touch") == 0) {
+        const struct wl_touch_listener *l = impl;
+        switch (opcode) {
+        case 0: l->down(NULL, target, a[0].u, a[1].u, (struct wl_surface *)a[2].o, a[3].i, a[4].f, a[5].f); break;
+        case 1: l->up(NULL, target, a[0].u, a[1].u, a[2].i); break;
+        case 2: l->motion(NULL, target, a[0].u, a[1].i, a[2].f, a[3].f); break;
+        case 4: l->cancel(NULL, target); break;
+        }
+        return 0;
+    }
+    const struct wl_pointer_listener *l = impl;
+    void *d = wl_proxy_get_user_data(target);
+    switch (opcode) {
+    case 0: l->enter(d, target, a[0].u, (struct wl_surface *)a[1].o, a[2].f, a[3].f); break;
+    case 1: l->leave(d, target, a[0].u, (struct wl_surface *)a[1].o); break;
+    case 2: l->motion(d, target, a[0].u, a[1].f, a[2].f); break;
+    case 3: l->button(d, target, a[0].u, a[1].u, a[2].u, a[3].u); break;
+    case 4: if (l->axis) l->axis(d, target, a[0].u, a[1].u, a[2].f); break;
+    case 5: if (l->frame) l->frame(d, target); break;
+    case 6: if (l->axis_source) l->axis_source(d, target, a[0].u); break;
+    case 7: if (l->axis_stop) l->axis_stop(d, target, a[0].u, a[1].u); break;
+    case 8: if (l->axis_discrete) l->axis_discrete(d, target, a[0].u, a[1].i); break;
+    case 9: if (l->axis_value120) l->axis_value120(d, target, a[0].u, a[1].i); break;
+    }
+    return 0;
+}
+
 static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
 {
     struct wl_seat_devices *dev = data;
@@ -434,7 +469,8 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
     if (seat && dev->pointer_listener && (caps & WL_SEAT_CAPABILITY_POINTER) && !dev->pointer) {
         dev->pointer = wl_seat_get_pointer(seat);
         if (dev->pointer) {
-            wl_pointer_add_listener(dev->pointer, dev->pointer_listener, dev->pointer_data);
+            wl_proxy_add_dispatcher((struct wl_proxy *)dev->pointer, seat_input_event, dev->pointer_listener,
+                                    dev->pointer_data);
             if (dev->on_pointer_made) dev->on_pointer_made(dev->pointer);
         }
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && dev->pointer) {
@@ -443,9 +479,13 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
         else wl_pointer_destroy(dev->pointer);
         dev->pointer = NULL;
     }
-    if (seat && dev->keyboard_listener && (caps & WL_SEAT_CAPABILITY_KEYBOARD) && !dev->keyboard) {
+    if (seat && (dev->keyboard_event || dev->keyboard_listener) && (caps & WL_SEAT_CAPABILITY_KEYBOARD) && !dev->keyboard) {
         dev->keyboard = wl_seat_get_keyboard(seat);
-        if (dev->keyboard) wl_keyboard_add_listener(dev->keyboard, dev->keyboard_listener, dev->keyboard_data);
+        if (dev->keyboard) {
+            if (dev->keyboard_event)
+                wl_proxy_add_dispatcher((struct wl_proxy *)dev->keyboard, dev->keyboard_event, NULL, dev->keyboard_data);
+            else wl_keyboard_add_listener(dev->keyboard, dev->keyboard_listener, dev->keyboard_data);
+        }
     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && dev->keyboard) {
         if (dev->on_keyboard_lost) dev->on_keyboard_lost();
         if (wl_keyboard_get_version(dev->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION) wl_keyboard_release(dev->keyboard);
@@ -454,7 +494,8 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
     }
     if (seat && dev->touch_listener && (caps & WL_SEAT_CAPABILITY_TOUCH) && !dev->touch) {
         dev->touch = wl_seat_get_touch(seat);
-        if (dev->touch) wl_touch_add_listener(dev->touch, dev->touch_listener, NULL);
+        if (dev->touch) wl_proxy_add_dispatcher((struct wl_proxy *)dev->touch, seat_input_event,
+                                                 dev->touch_listener, NULL);
     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && dev->touch) {
         if (dev->on_touch_lost) dev->on_touch_lost();
         if (wl_touch_get_version(dev->touch) >= WL_TOUCH_RELEASE_SINCE_VERSION) wl_touch_release(dev->touch);
@@ -468,57 +509,46 @@ void wl_seat_devices_clear(struct wl_seat_devices *dev)
     seat_capabilities(dev, NULL, 0);
 }
 
-static void seat_name(void *data, struct wl_seat *seat, const char *name)
+static int seat_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                      union wl_argument *a)
 {
-    (void)data; (void)seat; (void)name;
+    (void)impl; (void)msg;
+    if (opcode == 0) seat_capabilities(wl_proxy_get_user_data(target), target, a[0].u); /* capabilities */
+    return 0;
 }
-
-static const struct wl_seat_listener seat_listener = { .capabilities = seat_capabilities, .name = seat_name };
 
 void wl_seat_devices_attach(struct wl_seat_devices *dev, struct wl_seat *seat)
 {
-    if (dev && seat) wl_seat_add_listener(seat, &seat_listener, dev);
+    if (dev && seat) wl_proxy_add_dispatcher((struct wl_proxy *)seat, seat_event, NULL, dev);
 }
 
-static void kb_keymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size)
+int wl_xkb_keyboard_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                          union wl_argument *a)
 {
-    struct wl_xkb_keyboard *kb = data;
-    (void)k;
-    wl_xkb_keymap(kb ? kb->xkb : NULL, format, fd, size);
+    struct wl_xkb_keyboard *kb = wl_proxy_get_user_data(target);
+    struct wl_xkb_state *xkb = kb ? kb->xkb : NULL;
+    (void)impl; (void)msg;
+    switch (opcode) {
+    case 0: /* keymap; the XKB helper owns the fd even if xkb is NULL */
+        wl_xkb_keymap(xkb, a[0].u, a[1].h, a[2].u);
+        break;
+    case 3: { /* key */
+        struct xkb_state *st = xkb ? xkb->st : NULL;
+        if (!st || !kb->on_key || a[3].u != WL_KEYBOARD_KEY_STATE_PRESSED) break;
+        uint32_t key = a[2].u + 8;
+        int mods = wl_xkb_effective_mods(st);
+        char utf8[16] = "";
+        if (kb->text && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META)))
+            xkb_state_key_get_utf8(st, key, utf8, sizeof utf8);
+        kb->on_key(xkb_state_key_get_one_sym(st, key), mods, utf8);
+        break;
+    }
+    case 4: /* modifiers */
+        wl_xkb_modifiers(xkb, a[1].u, a[2].u, a[3].u, a[4].u);
+        break;
+    }
+    return 0;
 }
-
-static void kb_enter(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
-{ (void)data; (void)k; (void)serial; (void)s; (void)keys; }
-static void kb_leave(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
-{ (void)data; (void)k; (void)serial; (void)s; }
-
-static void kb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state)
-{
-    struct wl_xkb_keyboard *kb = data;
-    (void)k; (void)serial; (void)time;
-    struct xkb_state *st = kb && kb->xkb ? kb->xkb->st : NULL;
-    if (!st || !kb->on_key || state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
-    int mods = wl_xkb_effective_mods(st);
-    char utf8[16] = "";
-    if (kb->text && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META)))
-        xkb_state_key_get_utf8(st, key + 8, utf8, sizeof utf8);
-    kb->on_key(xkb_state_key_get_one_sym(st, key + 8), mods, utf8);
-}
-
-static void kb_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t dep, uint32_t lat,
-                         uint32_t lock, uint32_t group)
-{
-    struct wl_xkb_keyboard *kb = data;
-    (void)k; (void)serial;
-    wl_xkb_modifiers(kb ? kb->xkb : NULL, dep, lat, lock, group);
-}
-
-static void kb_repeat(void *data, struct wl_keyboard *k, int32_t rate, int32_t delay)
-{ (void)data; (void)k; (void)rate; (void)delay; }
-
-const struct wl_keyboard_listener wl_xkb_keyboard_listener = {
-    kb_keymap, kb_enter, kb_leave, kb_key, kb_modifiers, kb_repeat,
-};
 
 struct wl_surface *wl_scaled_surface_create(struct wl_compositor *compositor,
                                             struct wp_fractional_scale_manager_v1 *scale_mgr,

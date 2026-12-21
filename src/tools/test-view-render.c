@@ -32,9 +32,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "file-io.h"
 #include "session.h"
 #include "../progs/view-image.h"
-#include "../progs/view-proto.h"
+#include "test-view-client.h"
 
 #define USER_CSS "/home/tester/.config/locachy/view.css"
 
@@ -106,14 +107,14 @@ static struct view_reply call(struct view_request *q, void **data)
         return r;
     }
     if (fd >= 0) {
-        void *p = view_map(fd, r.size);
+        void *p = r.size > SIZE_MAX ? NULL : base_memfd_map_sealed(fd, (size_t)r.size, F_SEAL_WRITE, BASE_MEMFD_AT_LEAST);
         if (data && p) {
             *data = malloc(r.size + 1);
             memcpy(*data, p, r.size);
             ((char *)*data)[r.size] = '\0';
         }
         if (p) munmap(p, r.size);
-        else check(0, "view_map of a reply of %llu bytes", (unsigned long long)r.size);
+        else check(0, "cannot map a sealed reply of %llu bytes", (unsigned long long)r.size);
         close(fd);
     }
     return r;
@@ -734,6 +735,27 @@ static void write_bytes(const char *name, const void *data, size_t n)
 {
     FILE *f = fopen(sample(name), "wb");
     if (!f || fwrite(data, 1, n, f) != n || fclose(f) != 0 || chmod(sample(name), 0644) < 0) check(0, "%s: written", name);
+}
+
+static void test_utf16_replacement(void)
+{
+    /* A high surrogate followed by 'B', an isolated low surrogate, then an odd byte. */
+    static const unsigned char le[] = { 0xFF, 0xFE, 'A', 0, 0, 0xD8, 'B', 0, 0, 0xDC, 'C', 0, 'D' };
+    static const unsigned char be[] = { 0xFE, 0xFF, 0, 'A', 0xD8, 0, 0, 'B', 0xDC, 0, 0, 'C', 'D' };
+    static const char expected[] = "A\xEF\xBF\xBD" "B\xEF\xBF\xBD" "C\xEF\xBF\xBD";
+    for (int big = 0; big < 2; big++) {
+        const char *name = big ? "malformed-utf16be.txt" : "malformed-utf16le.txt";
+        write_bytes(name, big ? be : le, sizeof le);
+        struct view_reply r = open_doc(sample(name), 400, 600, 12);
+        if (check(r.status == 0, "%s: malformed code units do not prevent opening", name)) {
+            struct view_request q = req(VIEW_EXPORT, 0);
+            void *text;
+            r = call(&q, &text);
+            check(r.status == 0 && text && strstr(text, expected), "%s: malformed units export as U+FFFD", name);
+            free(text);
+        }
+        unlink(sample(name));
+    }
 }
 
 enum { ARGB8, RGB8, R5G6B5, L8, BC1, BC2, BC3, BC4, BC5, BC6H, BC7, RGBA8, BGRA8, F16, F32, PM2, PM4 };
@@ -1739,6 +1761,7 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     make_images();
     start();
+    test_utf16_replacement();
     for (size_t i = 0; i < sizeof formats / sizeof *formats; i++) test_format(&formats[i]);
     static const char *const cjk[] = { "sample.epub", "sample.md", "sample-utf8.txt", "sample-gb18030.txt", "sample.html" };
     for (size_t i = 0; i < sizeof cjk / sizeof *cjk; i++) test_cjk(cjk[i]);

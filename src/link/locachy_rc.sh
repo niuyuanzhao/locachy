@@ -35,9 +35,51 @@ LOCACHY_COMPUTE_DEFAULT_PORT="27184"
 # Likewise for the cross-machine peripheral service.
 LOCACHY_PERIPH_DEFAULT_PORT="27185"
 
-# The startup file is read by locachy-config rc get, which is base/rc.c's
-# rc_read (the machine profile first, rc.conf over it, an explicit KEY=""
-# included): no reader of its own here. One exec per batch of names.
+locachy_die() { # TAG MSG
+    printf '%s: %s\n' "$1" "$2" >&2
+    exit 1
+}
+
+locachy_kmsg() { # [--stderr] TAG LEVEL MSG
+    local also_stderr=0
+    [ "$1" != --stderr ] || { also_stderr=1; shift; }
+    [ "$also_stderr" = 0 ] || printf '%s: %s\n' "$1" "$3" >&2
+    [ -w /dev/kmsg ] && { printf '<%s>%s: %s\n' "$2" "$1" "$3" >>/dev/kmsg; } 2>/dev/null ||
+        [ "$also_stderr" = 1 ] || printf '<%s>%s: %s\n' "$2" "$1" "$3" >&2
+}
+
+# Canonical absolute directory, without symlinks; --new also allows it missing.
+locachy_canonical_dir() { # [--new] DIR
+    local allow_missing=0
+    [ "${1:-}" != --new ] || { allow_missing=1; shift; }
+    case $1 in /*) ;; *) return 1 ;; esac
+    [ ! -L "$1" ] || return 1
+    if [ "$allow_missing" = 1 ]; then
+        [ ! -e "$1" ] || [ -d "$1" ] || return 1
+        [ "$(realpath -m -- "$1")" = "$1" ]
+    else
+        [ -d "$1" ] && [ "$(realpath -e -- "$1")" = "$1" ]
+    fi
+}
+
+locachy_reject_inside() { # CHILD PARENT TAG MSG (use canonical paths)
+    case "${1%/}/" in "${2%/}/"*) locachy_die "$3" "$4" ;; esac
+}
+
+# Socket on disk, not a protocol or liveness probe. Status 2: PID ended early.
+locachy_wait_socket() { # PATH TRIES DELAY [PID]
+    local path=$1 tries=$2 delay=$3 pid=${4:-}
+    while [ "$tries" -gt 0 ]; do
+        [ -S "$path" ] && return 0
+        [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null || return 2
+        sleep "$delay"
+        tries=$((tries - 1))
+    done
+    [ -S "$path" ]
+}
+
+# Read one layered snapshot via locachy-config (base/rc.c), or its shared
+# Python counterpart for explicit files. Both preserve an explicit KEY="".
 LOCACHY_CONFIG_TOOL=${LOCACHY_CONFIG_TOOL:-/usr/local/lib/locachy/locachy-config}
 
 # locachy_rc_values KEY...: one read; each KEY's value into the variable
@@ -46,14 +88,25 @@ LOCACHY_CONFIG_TOOL=${LOCACHY_CONFIG_TOOL:-/usr/local/lib/locachy/locachy-config
 # were when the reader cannot run: callers keep what they had.
 locachy_rc_values() {
     local out line
-    out=$("$LOCACHY_CONFIG_TOOL" rc get --default '' "$@") || {
-        echo "locachy_rc: $LOCACHY_CONFIG_TOOL rc get $* failed (status $?)" >&2
-        return 1
-    }
+    if [ "${1:-}" = --files ]; then
+        # Explicit paths use the shared Python reader, e.g. a source checkout.
+        local helper=$2 rc_file=$3 machines=$4
+        shift 4
+        out=$(python3 -I "$helper" read-rc "$rc_file" "$machines" --lines "$@") || return 1
+    else
+        out=$("$LOCACHY_CONFIG_TOOL" rc get --default '' "$@") || {
+            echo "locachy_rc: $LOCACHY_CONFIG_TOOL rc get $* failed (status $?)" >&2
+            return 1
+        }
+    fi
     while IFS= read -r line; do
         [ -n "$line" ] || continue
-        printf -v "rc_${line%%=*}" '%s' "${line#*=}"
-    done <<<"$out"
+        IFS= read -r "rc_${line%%=*}" <<VALUE
+${line#*=}
+VALUE
+    done <<EOF
+$out
+EOF
 }
 
 # The network layers, as locachy_network.py configured() reads them, in one
@@ -107,13 +160,13 @@ locachy_idle_fd() { # TEMP_PREFIX FD
 
 idle_wait() { IFS= read -r -t "$1" -u "${2:-8}" _ || true; }
 
-# Wait up to TENTHS * 0.1 s (default 50 = 5 s) for /run/netns/NS to exist.
-locachy_wait_netns() {
-    local ns=${1:-$LOCACHY_NETNS_DEFAULT} limit=${2:-50} i=0 fifo=0
+# Wait for /run/netns/NS (default 50 polls at 0.1 s).
+locachy_wait_netns() { # [NS [TRIES [DELAY]]]
+    local ns=${1:-$LOCACHY_NETNS_DEFAULT} limit=${2:-50} delay=${3:-0.1} i=0 fifo=0
     [ -e "/run/netns/$ns" ] && return 0
     locachy_idle_fd "${TMPDIR:-/tmp}/locachy-netns-wait" 4 2>/dev/null && fifo=1
     while [ ! -e "/run/netns/$ns" ] && [ "$i" -lt "$limit" ]; do
-        if [ "$fifo" = 1 ]; then idle_wait 0.1 4; else sleep 0.1; fi
+        if [ "$fifo" = 1 ]; then idle_wait "$delay" 4; else sleep "$delay"; fi
         i=$((i + 1))
     done
     [ "$fifo" = 0 ] || exec 4<&-
@@ -201,30 +254,35 @@ locachy_bind_devices() { # TARGET_DIR [EXTRA_DEV...]
     done
 }
 
-# Mount a minimal private /dev under ROOT/dev: basic char nodes bound from the
-# host, optional pts+shm+fd symlinks (--full), optional nodev omission
-# (--allow-dev, for containers creating camera nodes), and extra host nodes.
-locachy_mount_dev() { # [--full] [--allow-dev] ROOT [EXTRA_DEV...]
-    local full=0 opts="mode=0755,nosuid,nodev" root
-    while [ $# -gt 0 ]; do
+# Private API filesystems: build roots bind sysfs recursively read-only;
+# running apps get a fresh read-only sysfs and may create private nodes.
+locachy_mount_api_fs() { # [--allow-dev] [--ro-sys-bind] ROOT
+    local opts=mode=0755,nosuid,nodev sys_bind= root
+    while [ "$#" -gt 1 ]; do
         case $1 in
-        --full) full=1; shift ;;
-        --allow-dev) opts="mode=0755,nosuid"; shift ;;
-        *) break ;;
+        --allow-dev) opts=mode=0755,nosuid ;;
+        --ro-sys-bind) sys_bind=1 ;;
+        *) return 2 ;;
         esac
+        shift
     done
-    root=$1; shift
+    root=$1
+    mount -t proc proc "$root/proc" -o nosuid,noexec,nodev || return
+    if [ -n "$sys_bind" ]; then
+        mount -o rbind,ro=recursive /sys "$root/sys" || return
+    else
+        mount -t sysfs sys "$root/sys" -o nosuid,noexec,nodev,ro || return
+    fi
     mount -t tmpfs dev "$root/dev" -o "$opts" || return
-    locachy_bind_devices "$root/dev" tty "$@" || return
-    [ "$full" = 1 ] || return 0
-    mkdir -p "$root/dev/pts" "$root/dev/shm"
-    mount -t devpts devpts "$root/dev/pts" -o mode=0620,gid=5,ptmxmode=0666
-    mount -t tmpfs shm "$root/dev/shm" -o mode=1777,nosuid,nodev
-    ln -sf pts/ptmx "$root/dev/ptmx"
-    ln -sf /proc/self/fd "$root/dev/fd"
-    ln -sf /proc/self/fd/0 "$root/dev/stdin"
-    ln -sf /proc/self/fd/1 "$root/dev/stdout"
-    ln -sf /proc/self/fd/2 "$root/dev/stderr"
+    locachy_bind_devices "$root/dev" tty || return
+    mkdir -p "$root/dev/pts" "$root/dev/shm" || return
+    mount -t devpts devpts "$root/dev/pts" -o mode=0620,gid=5,ptmxmode=0666 || return
+    mount -t tmpfs shm "$root/dev/shm" -o mode=1777,nosuid,nodev || return
+    ln -sf pts/ptmx "$root/dev/ptmx" &&
+        ln -sf /proc/self/fd "$root/dev/fd" &&
+        ln -sf /proc/self/fd/0 "$root/dev/stdin" &&
+        ln -sf /proc/self/fd/1 "$root/dev/stdout" &&
+        ln -sf /proc/self/fd/2 "$root/dev/stderr"
 }
 
 # Ensure PATH is a regular file (never following a symlink); with --truncate,
@@ -245,14 +303,15 @@ locachy_ensure_regular_file() { # [--truncate] PATH
 
 # Poll D-Bus BUS (--system|--session) for NAME owner; optional PID check and delay.
 locachy_wait_dbus_name() { # BUS NAME TRIES SLEEP [PID]
-    local bus=$1 name=$2 tries=$3 delay=$4 pid=${5:-} i own
-    for ((i = 1; i <= tries; i++)); do
+    local bus=$1 name=$2 tries=$3 delay=$4 pid=${5:-} own
+    while [ "$tries" -gt 0 ]; do
         [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null || return 1
         own=$(dbus-send "$bus" --print-reply=literal --reply-timeout=1000 \
             --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-            org.freedesktop.DBus.NameHasOwner "string:$name" 2>/dev/null || true)
-        [[ "$own" == *true* ]] && return 0
+            org.freedesktop.DBus.NameHasOwner "string:$name" 2>/dev/null) &&
+            case $own in *true*) return 0 ;; esac
         sleep "$delay"
+        tries=$((tries - 1))
     done
     return 1
 }

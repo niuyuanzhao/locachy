@@ -712,7 +712,7 @@ static void test_lifecycle(void)
     assert(dirties == 2 && clips[0].x1 == 1 && clips[0].x2 == 2);
     assert(clips[1].x1 == 2 && clips[1].x2 == 3 && clips[1].y1 == 2 && clips[1].y2 == 3);
     uint32_t lessee;
-    assert(screen_lend(&lessee) == 9 && lessee == 42 && lease_counts[0] == 4);
+    assert(screen_lend_outputs(NULL, 0, &lessee) == 9 && lessee == 42 && lease_counts[0] == 4);
     dirties = 0;
     touch(0, 0, 1, 1);
     screen_flush();
@@ -722,7 +722,7 @@ static void test_lifecycle(void)
     assert(sets == previous_sets + 2 && dirties == 2 && !lent);
     lease_calls = 0;
     reject_multi = 1;
-    assert(screen_lend(&lessee) == 9 && lessee == 42);
+    assert(screen_lend_outputs(NULL, 0, &lessee) == 9 && lessee == 42);
     assert(lease_calls == 2 && lease_counts[0] == 4 && lease_counts[1] == 2);
     screen_take_back(lessee);
     screen_release();
@@ -767,7 +767,7 @@ static void test_lifecycle(void)
     single_output = 1;
     assert(screen_take(8) && noutputs == 1 && outputs[0].conn_id == 102);
     lease_calls = 0;
-    assert(screen_lend(&lessee) == 9 && lease_calls == 1 && lease_counts[0] == 2);
+    assert(screen_lend_outputs(NULL, 0, &lessee) == 9 && lease_calls == 1 && lease_counts[0] == 2);
     screen_take_back(lessee);
     screen_release();
     single_output = 0;
@@ -797,7 +797,7 @@ static void test_lifecycle(void)
     saved = drawing_surface->pixels;
     puts("PASS failed resize keeps the old canvas; a later take can retry safely");
     lease_calls = 0; reject_multi = 0;
-    assert(screen_lend(&lessee) == 9 && active_lessee == 42);
+    assert(screen_lend_outputs(NULL, 0, &lessee) == 9 && active_lessee == 42);
     master_busy = 1;
     assert(screen_take_back(lessee) == -1 && active_lessee == 0 && lent == 0);
     master_busy = 0;
@@ -1042,7 +1042,7 @@ static void test_present_diff(void)
     uint32_t lessee = 0;
     lease_calls = 0;
     reject_multi = 0;
-    assert(screen_lend(&lessee) == 9);
+    assert(screen_lend_outputs(NULL, 0, &lessee) == 9);
     dirties = 0;
     assert(screen_take_back(lessee) == 0 && dirties == 2);
     assert(clips[0].x1 == 0 && clips[0].y1 == 0 && clips[0].x2 == 8 && clips[0].y2 == 6);

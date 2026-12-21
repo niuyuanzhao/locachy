@@ -201,9 +201,6 @@ struct bat_ctrl {
 
 /* ---- Time & clock-jump helpers (pure functions) ---- */
 
-/* UTC midnight (00:00:00Z) for a UTC epoch timestamp. */
-int64_t bat_hist_utc_midnight(int64_t wall_sec);
-
 /* Pure clock-step rule matching upstream ChargeHistory::CheckAndFixTimestamp:
  * compares wall_elapsed_sec and boot_elapsed_sec (both floored to 15 min).
  * If |floor(wall_elapsed) - floor(boot_elapsed)| > 15 min, returns true and
@@ -215,13 +212,6 @@ bool bat_hist_check_clock_step(int64_t now_wall_sec,
                                int64_t *corrected_start_wall_sec);
 
 /* ---- ChargeHistory API ---- */
-
-/* Synchronize history with current power/hold state and timestamps. */
-void bat_hist_update(struct bat_charge_history *h,
-                     const struct bat_ctrl_power *power,
-                     bool adaptive_delaying_charge,
-                     int64_t wall_sec,
-                     double boot_sec);
 
 /* Total retained duration in seconds for kind (including active session, 15-min floored). */
 int64_t bat_hist_total(const struct bat_charge_history *h,
@@ -325,9 +315,9 @@ enum bat_ctrl_action bat_ctrl_enter_low_power(struct bat_ctrl *c, enum bat_low_p
 /* Extract the 201 RankerExample features matching upstream
  * AdaptiveChargingController::UpdateAdaptiveCharging.
  *
- * Feature name storage: every emitted out[i].name points into static,
- * immutable string storage owned by battery-controller.c, so pointers remain
- * valid forever without any caller buffer or heap allocation.
+ * Feature names are initialized on first use and stored in static storage
+ * owned by battery-controller.c; every emitted out[i].name remains valid for
+ * the lifetime of the process without a caller buffer or heap allocation.
  *
  * All 201 upstream features use int32_value in upstream powerd, so every
  * emitted feature has kind == BAT_FEAT_INT32.
@@ -340,8 +330,5 @@ int bat_ctrl_features(const struct bat_ctrl *c,
                       double boot_sec,
                       struct bat_feature *out,
                       size_t max);
-
-/* True while the periodic recheck alarm is active (upstream IsRunning). */
-bool bat_ctrl_is_running(const struct bat_ctrl *c);
 
 #endif

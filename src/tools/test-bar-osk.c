@@ -98,11 +98,7 @@ static int64_t test_monotonic_ms(void) { return fake_mono_ms; }
 #define cc_slider_pct test_cc_slider_pct
 #define cc_layout_size test_cc_layout_size
 #define cc_paint test_cc_paint
-#define cc_hover test_cc_hover
-#define cc_press test_cc_press
-#define cc_drag test_cc_drag
-#define cc_release test_cc_release
-#define cc_cancel test_cc_cancel
+#define cc_pointer test_cc_pointer
 #define main bar_main
 
 /* Include Wayland and file-io headers before intercepting mutators/clock used in bar.c. */
@@ -169,6 +165,7 @@ static int test_shm_frame_begin(struct wl_shm_frame *frame, const struct wl_shm_
                                 struct wl_shm_frame_pace *pace)
 {
     if (!fail_frame) return wl_shm_frame_begin(frame, spec, pace);
+    assert(spec->flags & WL_SHM_FRAME_FALLBACK_ONESHOT);
     frame_attempts++;
     errno = ENOMEM;
     return -1;
@@ -345,7 +342,7 @@ static const struct cc_hit *find_cc_hit(enum cc_hit_kind kind, int index)
 static void click_cc_hit(const struct cc_hit *h)
 {
     assert(h != NULL);
-    quick_input(CC_PRESS, (double)(h->x0 + h->x1) / 2.0, (double)(h->y0 + h->y1) / 2.0);
+    quick_input(CC_POINTER_PRESS, (double)(h->x0 + h->x1) / 2.0, (double)(h->y0 + h->y1) / 2.0);
 }
 
 static void test_osk_policy_and_geometry(void)
@@ -435,7 +432,7 @@ static void test_input_method_transitions(void)
     /* Collapse to OSK_BAR (1-row accessory bar), then test debounced auto-hide:
      * 1) Transient deactivate followed by activate within 200ms keeps OSK open.
      * 2) Staying inactive past 200ms hides OSK via osk_hide_tick(). */
-    assert(osk_collapse(&osk) == 1 && osk.vis == OSK_BAR);
+    assert(osk_set_visibility(&osk, OSK_VIS_COLLAPSE) == 1 && osk.vis == OSK_BAR);
     osk_sync_surface();
     assert(fake_osk_panel_state == OSK_BAR);
     int lh_bar = 0, excl_bar = 0;
@@ -600,18 +597,18 @@ static void test_quick_popover_geometry_and_sliders(void)
     quick_ovl.scale120 = 120;
     int vmid_x = (bar_cc.vol_track_x0 + bar_cc.vol_track_x1) / 2;
     int vmid_y = (vslider->y0 + vslider->y1) / 2;
-    quick_input(CC_PRESS, (double)vmid_x, (double)vmid_y);
+    quick_input(CC_POINTER_PRESS, (double)vmid_x, (double)vmid_y);
     assert(bar_cc.drag_kind == CC_HIT_VOL_SLIDER && fake_audio_pct == 50 && fake_audio_set_calls == 1);
-    quick_input(CC_DRAG, (double)bar_cc.vol_track_x1, (double)vmid_y);
+    quick_input(CC_POINTER_DRAG, (double)bar_cc.vol_track_x1, (double)vmid_y);
     assert(fake_audio_pct == 100 && fake_audio_set_calls == 2);
-    quick_input(CC_RELEASE, (double)bar_cc.vol_track_x0, (double)vmid_y);
+    quick_input(CC_POINTER_RELEASE, (double)bar_cc.vol_track_x0, (double)vmid_y);
     assert(bar_cc.drag_kind == CC_HIT_NONE && fake_audio_pct == 0);
 
     int bmid_x = (bar_cc.bri_track_x0 + bar_cc.bri_track_x1) / 2;
     int bmid_y = (bslider->y0 + bslider->y1) / 2;
-    quick_input(CC_PRESS, (double)bmid_x, (double)bmid_y);
+    quick_input(CC_POINTER_PRESS, (double)bmid_x, (double)bmid_y);
     assert(bar_cc.drag_kind == CC_HIT_BRI_SLIDER && fake_bri_cur == 50 && fake_bri_set_calls == 1);
-    quick_input(CC_RELEASE, (double)bar_cc.bri_track_x1, (double)bmid_y);
+    quick_input(CC_POINTER_RELEASE, (double)bar_cc.bri_track_x1, (double)bmid_y);
     assert(bar_cc.drag_kind == CC_HIT_NONE && fake_bri_cur == 100);
 
     /* Rotate, Kbd/Pad, and Tablet toggles stay inside Control Center without closing it. */
@@ -886,7 +883,7 @@ static void test_draw_windows_compact_switcher(void)
     fail_frame = 1;
     render_bars();
     fail_frame = 0;
-    assert(frame_attempts == attempts + 2 && b.first == 38 && b.nbuttons == 3 && b.buttons[0].win == &many[38]);
+    assert(frame_attempts == attempts + 1 && b.first == 38 && b.nbuttons == 3 && b.buttons[0].win == &many[38]);
     layer_globals.shm = NULL;
     b.l.surf = NULL;
 

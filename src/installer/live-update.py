@@ -18,24 +18,13 @@ import tempfile
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "link"), "/usr/local/lib/locachy"]
 import locachy_config  # noqa: E402
+from locachy_sys import host_hash  # noqa: E402
+from locachy_upstream import tree_digest  # noqa: E402
 
 
-def input_hash(source):
-    digest = hashlib.sha256()
-    inputs = [source / name for name in ("base", "po", "installer/make-live.sh", "installer/live-update.py",
-              "progs/installer.c", "progs/installer-session.inc", "progs/term.c", "progs/rescue.c",
-              "progs/keytable.c", "progs/clipboard.c", "link/64-locachy-cjk-prefer.conf")]
-    for item in inputs:
-        for path in sorted(item.rglob("*")) if item.is_dir() else (item,):
-            if not path.is_file() or "__pycache__" in path.parts or path.name.startswith("._"):
-                continue
-            digest.update(str(path.relative_to(source)).encode() + b"\0")
-            digest.update(path.read_bytes())
-            digest.update(b"\0")
-    # A source-identical program must be relinked after the live ABI changes.
-    packages = subprocess.run(["pacman", "-Q"], check=True, capture_output=True, text=True)
-    digest.update(packages.stdout.encode())
-    return digest.hexdigest()
+LIVE_INPUTS = ("base", "po", "installer/make-live.sh", "installer/live-update.py",
+               "progs/installer.c", "progs/installer-session.inc", "progs/term.c", "progs/rescue.c",
+               "progs/keytable.c", "progs/clipboard.c", "link/64-locachy-cjk-prefer.conf")
 
 
 def check_programs(stage):
@@ -50,7 +39,9 @@ def build(source, root=Path("/"), state=Path("/run/locachy-installer/live")):
     # A serial refresh can overlap tty1 startup. Only one process may build
     # and publish for this live root; the lock is closed before the UI exec.
     with locachy_config.file_lock((state / "build.lock").absolute()):
-        fingerprint = input_hash(source)
+        # A source-identical program must be relinked after the live ABI changes.
+        inputs = tree_digest(source, format="installer", names=LIVE_INPUTS)
+        fingerprint = hashlib.sha256((inputs + host_hash()).encode()).hexdigest()
         stage = state / fingerprint
         metadata = stage / "live.json"
         # The input hash identifies the binary, while revision identifies the whole

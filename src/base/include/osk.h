@@ -161,10 +161,8 @@ void osk_set_row_height(struct osk *osk, int row_px);
 
 /* Auto-popup lifecycle: returns 1 if visibility changed. */
 int osk_text_input(struct osk *osk, int active, enum osk_policy policy, int tablet_on);
-int osk_collapse(struct osk *osk);
-int osk_expand(struct osk *osk);
-int osk_hide(struct osk *osk);
-int osk_toggle(struct osk *osk);
+enum osk_vis_cmd { OSK_VIS_COLLAPSE, OSK_VIS_EXPAND, OSK_VIS_HIDE, OSK_VIS_TOGGLE };
+int osk_set_visibility(struct osk *osk, enum osk_vis_cmd cmd);
 
 /* IME label and Rime candidate strip updates. */
 void osk_set_ime(struct osk *osk, const char *mode_label, const struct ime_menu *menu);
@@ -176,13 +174,9 @@ void osk_set_size(struct osk *osk, int width, int height, int scale120);
 
 /* Multi-touch and pointer input in OSK-local pixel coordinates [0..width, 0..height).
  * Return 1 when visual state changed (redraw needed). */
-int osk_touch_down(struct osk *osk, int slot_id, int x, int y, long long now_ms,
-                   osk_emit_fn emit, void *arg);
-int osk_touch_move(struct osk *osk, int slot_id, int x, int y, long long now_ms,
-                   osk_emit_fn emit, void *arg);
-int osk_touch_up(struct osk *osk, int slot_id, long long now_ms,
-                 osk_emit_fn emit, void *arg);
-int osk_touch_cancel(struct osk *osk);
+enum osk_touch_ev { OSK_TOUCH_DOWN, OSK_TOUCH_MOVE, OSK_TOUCH_UP, OSK_TOUCH_CANCEL };
+int osk_touch(struct osk *osk, enum osk_touch_ev ev, int slot_id, int x, int y,
+              long long now_ms, osk_emit_fn emit, void *arg);
 int osk_scroll_strip(struct osk *osk, int delta_px);
 /* Keyboard / gamepad 2D focus navigation when OSK_FULL is open: returns 1 if consumed. */
 int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg);

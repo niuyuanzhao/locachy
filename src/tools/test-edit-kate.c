@@ -246,7 +246,7 @@ static void test_documents(void)
     key('n', KEYS_CTRL);
     CHECK(open_file(at_dir("docs/b/z.txt")));
     editor_dispatch(EA_DOCUMENTS, active, 0); /* View > Tool Views > Documents */
-    CHECK(sidebar && side_view == SIDE_DOCUMENTS && !tree_focus);
+    CHECK(sidebar && side_view == SIDE_DOCUMENTS && editor_focus != FOCUS_TREE);
     draw();
     /* At the left of the editing area, its toolbar, Tree Mode: the folders
      * (a, b), then the document without a file; z.txt's folder opened. */
@@ -258,7 +258,7 @@ static void test_documents(void)
     draw();
     CHECK(row_has(4, "- a") && row_has(5, "+ sub") && row_has(6, "x.txt") && row_has(7, "- b"));
     click(8, 6, BTN_LEFT, 1, 1);
-    CHECK(strcmp(path_of(), at_dir("docs/a/x.txt")) == 0 && !tree_focus);
+    CHECK(strcmp(path_of(), at_dir("docs/a/x.txt")) == 0 && editor_focus != FOCUS_TREE);
     /* A modified document has its mark. */
     keys("q");
     draw();
@@ -299,11 +299,11 @@ static void test_documents(void)
     docs_list_mode = 0;
     /* The sidebar's buttons switch to Projects and back. */
     click(col_of(2, "Projects"), 2, BTN_LEFT, 1, 1);
-    CHECK(side_view == SIDE_PROJECTS && tree_focus);
+    CHECK(side_view == SIDE_PROJECTS && editor_focus == FOCUS_TREE);
     draw();
     CHECK(grid[2][1].bg != C_BORDER);
     click(2, 2, BTN_LEFT, 1, 1);
-    CHECK(side_view == SIDE_DOCUMENTS && !tree_focus);
+    CHECK(side_view == SIDE_DOCUMENTS && editor_focus != FOCUS_TREE);
     puts("PASS Documents tool view: left of the editing area, toolbar, Tree Mode with the active document's folders "
          "open, a click shows a document or opens a folder, the modified mark, Alt+Up/Alt+Down, Close from the "
          "context menu, List Mode, its sidebar button");
@@ -323,13 +323,13 @@ static void test_switcher(void)
     struct doc *c = open_text("sw-c.txt", "c\n")->doc;
     /* Ctrl+Tab: the last used ones first, the previous selected. */
     key('\t', KEYS_CTRL);
-    CHECK(switcher_open() && doc_switcher.rows.count == 3 && doc_switcher.list[0] == c && doc_switcher.list[1] == b &&
+    CHECK(editor_focus == FOCUS_SWITCHER && doc_switcher.rows.count == 3 && doc_switcher.list[0] == c && doc_switcher.list[1] == b &&
           doc_switcher.rows.selected == 1);
     draw();
     int row = row_from(4, "sw-b.txt"); /* below the tab bar: the list */
     CHECK(row >= 4 && grid[row][col_of(row, "sw-b.txt")].bg == C_FOCUS && row_from(4, "sw-c.txt") == row - 1);
     release_ctrl();
-    CHECK(!switcher_open() && cur_tab()->doc == b);
+    CHECK(editor_focus != FOCUS_SWITCHER && cur_tab()->doc == b);
     /* Tab again with Ctrl held: on, round. */
     key('\t', KEYS_CTRL);
     key('\t', KEYS_CTRL);
@@ -356,14 +356,14 @@ static void test_switcher(void)
     CHECK(doc_switcher.rows.selected == 1);
     /* Esc: nothing switched. */
     key(27, KEYS_CTRL);
-    CHECK(!switcher_open() && cur_tab()->doc == a);
+    CHECK(editor_focus != FOCUS_SWITCHER && cur_tab()->doc == a);
     release_ctrl();
     CHECK(cur_tab()->doc == a);
     /* Ctrl+W closes the selected document; the list stays. */
     key('\t', KEYS_CTRL);
     CHECK(doc_switcher.list[doc_switcher.rows.selected] == b);
     key('w', KEYS_CTRL);
-    CHECK(ndocs == 2 && switcher_open() && doc_switcher.rows.count == 2 && !doc_for_path(at_dir("sw-b.txt")));
+    CHECK(ndocs == 2 && editor_focus == FOCUS_SWITCHER && doc_switcher.rows.count == 2 && !doc_for_path(at_dir("sw-b.txt")));
     release_ctrl();
     CHECK(cur_tab()->doc == c);
     /* A click on a row switches to it. */
@@ -372,19 +372,27 @@ static void test_switcher(void)
     row = row_from(4, "sw-c.txt");
     CHECK(row >= 4);
     pointer_at(col_of(row, "sw-c.txt"), row, BTN_LEFT, 1, 1, 1, 0, KEYS_CTRL);
-    CHECK(!switcher_open() && cur_tab()->doc == c);
+    CHECK(editor_focus != FOCUS_SWITCHER && cur_tab()->doc == c);
     mods_now = 0;
     /* A key with Ctrl released switches first, then does its own. */
     key('\t', KEYS_CTRL);
     key(K_EOL, 0);
-    CHECK(!switcher_open() && cur_tab()->doc == a && cur_tab()->cursor == 1);
+    CHECK(editor_focus != FOCUS_SWITCHER && cur_tab()->doc == a && cur_tab()->cursor == 1);
+    /* Cancelling the switcher restores the toolbar that had focus. */
+    open_search(0);
+    CHECK(editor_focus == FOCUS_BAR);
+    key('\t', KEYS_CTRL);
+    CHECK(editor_focus == FOCUS_SWITCHER);
+    key(27, KEYS_CTRL);
+    CHECK(editor_focus == FOCUS_BAR);
+    close_bar();
     /* From View > Last Used Views: no Ctrl to release; Enter switches. */
     editor_dispatch(EA_LAST_USED, active, 0);
-    CHECK(switcher_open() && doc_switcher.rows.selected == 1);
+    CHECK(editor_focus == FOCUS_SWITCHER && doc_switcher.rows.selected == 1);
     release_ctrl();
-    CHECK(switcher_open());
+    CHECK(editor_focus == FOCUS_SWITCHER);
     key('\n', 0);
-    CHECK(!switcher_open() && cur_tab()->doc == c);
+    CHECK(editor_focus != FOCUS_SWITCHER && cur_tab()->doc == c);
     puts("PASS Ctrl+Tab document switcher (Kate's Document Switcher plugin): last used first, Tab and Shift+Tab "
          "round with Ctrl held, Ctrl+Shift+Tab, Up/Down/Home/End, a letter, Esc, Ctrl+W closes, Ctrl's release or "
          "a click switches");
@@ -892,7 +900,7 @@ static void test_default_tool_view(void)
         session_startup(); /* main's: no session yet */
         CHECK(!session_blocked && session_enabled && ndocs == 0);
     }
-    CHECK(sidebar && side_view == SIDE_DOCUMENTS && !tree_focus);
+    CHECK(sidebar && side_view == SIDE_DOCUMENTS && editor_focus != FOCUS_TREE);
     struct tab *t = open_text("first.txt", "first start\n");
     draw();
     int row = row_from(4, "first.txt");
@@ -1100,9 +1108,9 @@ static void test_scroll_preview(void)
      * pointer's share of the document, in the middle of the box. */
     hover(g.x + 2, g.y + 13, (g.y + 13) * 20 + 5);
     draw();
-    CHECK(row_from(3, "int value149;") < 0 && preview_timeout() > 0 && preview_timeout() <= 251);
+    CHECK(row_from(3, "int value149;") < 0 && editor_timeout(clock_now, &preview.due, 1) > 0 && editor_timeout(clock_now, &preview.due, 1) <= 251);
     clock_now += 0.3;
-    CHECK(preview_timeout() == 0);
+    CHECK(editor_timeout(clock_now, &preview.due, 1) == 0);
     draw();
     /* 265 / 520 of 301 lines: line 153 in the middle of 8 (149 to 156); the
      * box half the view wide at the left of the mini-map. */
@@ -1143,7 +1151,7 @@ static void test_scroll_preview(void)
     draw();
     CHECK(row_from(3, "int value149;") == 12 && col_of(12, "int value149;") == g.x - w + 1 + 4);
     pointer_at(g.x, g.y + 13, 0, 0, 0, 0, -1, 0);
-    CHECK(preview.space < 0 && !preview.shown && preview_timeout() < 0);
+    CHECK(preview.space < 0 && !preview.shown && editor_timeout(clock_now, &preview.due, 1) < 0);
     hover(g.x, g.y + 13, (g.y + 13) * 20 + 5);
     clock_now += 0.3;
     draw();
@@ -1151,9 +1159,9 @@ static void test_scroll_preview(void)
     key(K_RIGHT, 0);
     CHECK(preview.space < 0 && !preview.shown);
     hover(g.x, g.y + 13, (g.y + 13) * 20 + 5);
-    CHECK(preview_timeout() > 0);
+    CHECK(editor_timeout(clock_now, &preview.due, 1) > 0);
     hover(-1, -1, -1);
-    CHECK(preview.space < 0 && preview_timeout() < 0);
+    CHECK(preview.space < 0 && editor_timeout(clock_now, &preview.due, 1) < 0);
     editor_dispatch(EA_MINIMAP, active, 0);
     /* A document that fits has no range to preview. */
     t = open_text("fits.c", "int a;\nint b;\n");

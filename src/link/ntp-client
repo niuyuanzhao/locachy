@@ -6,16 +6,9 @@
 set -eu
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
-    # shellcheck source=locachy_rc.sh
-    . "$SELF_DIR/locachy_rc.sh"
-elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
-    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
-    . /usr/local/lib/locachy/locachy_rc.sh
-else
-    echo "ntp-client: locachy_rc.sh is not installed" >&2
-    exit 1
-fi
+_rc_sh=$SELF_DIR/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+. "$_rc_sh" || exit 1
 
 # Wait briefly at boot for network-client to create locachy-net instead of
 # exiting immediately into process 1's 5 s restart backoff. Never on the

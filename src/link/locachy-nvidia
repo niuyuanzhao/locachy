@@ -19,7 +19,7 @@ import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 from locachy_stack import local_db_records, published_mismatch  # noqa: E402
 import locachy_jobs  # noqa: E402
-from locachy_transaction import route_domain, inherited_domain_fds  # noqa: E402
+from locachy_transaction import inherited_domain_fds, route_domain  # noqa: E402
 from locachy_upstream import UpstreamError, stable_source_version  # noqa: E402
 
 GSP_MODES = ("auto", "off", "on")
@@ -75,17 +75,16 @@ def driver_packages(packages=None):
         item[1]["flavor"] == "open", tuple(map(int, item[1]["version"].split(".")))), reverse=True))
 
 
-def _vendor_fetch(url, limit, seconds, output=subprocess.PIPE):
+def _vendor_fetch(url, limit, seconds, output=None):
     disable_env = "LOCACHY_NVIDIA_NO_NETNS" if root_path() != Path("/") else None
-    cmd = locachy_network.https_argv(
-        url, max_bytes=limit, max_time=seconds, connect_timeout=15,
-        drop=os.geteuid() == 0,
-        netns_policy=lambda argv: lsys.netns_argv(argv, required=True, disable_env=disable_env),
-    )
-    result = subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE, cwd="/", timeout=seconds + 2)
-    if result.returncode:
-        raise RuntimeError(f"{url}: {result.stderr.decode(errors='replace').strip() or result.returncode}")
-    return result.stdout
+    policy = locachy_network.HttpsPolicy(max_bytes=limit, max_time=seconds, connect_timeout=15, cwd="/",
+        drop=os.geteuid() == 0, netns_policy=partial(lsys.netns_argv, required=True, disable_env=disable_env))
+    try:
+        if output is None:
+            return locachy_network.fetch_https(url, policy=policy)
+        locachy_network.stream_https(url, output, policy=policy)
+    except locachy_network.TransferError as exc:
+        raise RuntimeError(f"{url}: {exc}") from exc
 
 
 def support_index(version, *, fetch=False):
@@ -388,11 +387,13 @@ def mutate(args):
         requested = args.branch
         if requested not in ("auto", "off") and not BRANCH_ID.fullmatch(requested):
             raise ValueError(f"invalid NVIDIA driver branch: {requested!r}")
-        manifest_names = lsys.load_manifest_names(root=root)
+        manifest = root / "etc/locachy/packages"
+        manifest_names = set(locachy_config.manifest_names(
+            manifest.read_text(encoding="utf-8", errors="replace"))) if manifest.is_file() else set()
         installed = local_db_records(str(root / "var/lib/pacman/local"))
         managed = sorted(n for n in manifest_names | installed.keys()
                          if DRIVER_PKG.fullmatch(n) or n == "nvidia-utils" or NUMBERED_UTILS.fullmatch(n))
-        pkg = lsys.env_str("LOCACHY_NVIDIA_PKG", "/usr/local/bin/locachy-pkg")
+        pkg = os.environ.get("LOCACHY_NVIDIA_PKG", "/usr/local/bin/locachy-pkg")
         has_pkg = bool(pkg and os.path.exists(pkg))
 
         if requested == "off":
@@ -475,10 +476,10 @@ def mutate(args):
             if not locachy_config.read_rc(root / "etc/locachy/rc.conf", machine_dir=None).get("nvidia_gsp"):
                 lsys.write_rc_key("nvidia_gsp", "auto", root=root)
             write_dropin(branch)
-        power = lsys.env_str("LOCACHY_NVIDIA_POWER", "/usr/local/bin/locachy-gpu-power")
+        power = os.environ.get("LOCACHY_NVIDIA_POWER", "/usr/local/bin/locachy-gpu-power")
         if power and os.path.exists(power) and lsys.read_rc_layered("nvidia_powerd", root=root).strip() == "1":
             lsys.run_domain_cmd([power, "nvidia-powerd", "on"])
-    lsys.run_domain_cmd([lsys.env_str("LOCACHY_NVIDIA_BOOT", "/usr/local/bin/locachy-boot")])
+    lsys.run_domain_cmd([os.environ.get("LOCACHY_NVIDIA_BOOT", "/usr/local/bin/locachy-boot")])
     print(f"locachy-nvidia: {message}", flush=True)
     return 0
 

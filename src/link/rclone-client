@@ -94,16 +94,6 @@ def ensure_fuse_conf(path=None):
     )
 
 
-def make_directory(path, uid, gid, mode):
-    path.mkdir(mode=mode, parents=True, exist_ok=True)
-    fd = locachy_sys.open_dir_nofollow(path.absolute(), search_ancestors=True)
-    try:
-        os.fchown(fd, uid, gid)
-        os.fchmod(fd, mode)
-    finally:
-        os.close(fd)
-
-
 def network_command(args):
     if not Path(NETNS).exists() or not Path(RESOLVER).is_file() or Path(RESOLVER).is_symlink():
         raise CloudError("network namespace or resolver is not ready")
@@ -333,9 +323,9 @@ class Service:
             if len(os.fsencode(remote.rc_socket)) >= 108:
                 raise CloudError("the private control socket path is too long")
             remote.created_point = not remote.point.exists()
-            make_directory(remote.point, self.user.pw_uid, self.user.pw_gid, 0o755)
-            make_directory(remote.directory, 0, 0, 0o711)
-            make_directory(remote.rc_socket.parent, self.user.pw_uid, self.user.pw_gid, 0o700)
+            locachy_sys.ensure_dir(remote.point, 0o755, owner=(self.user.pw_uid, self.user.pw_gid))
+            locachy_sys.ensure_dir(remote.directory, 0o711, owner=(0, 0))
+            locachy_sys.ensure_dir(remote.rc_socket.parent, 0o700, owner=(self.user.pw_uid, self.user.pw_gid))
             remote.rc_socket.unlink(missing_ok=True)
             # Root owns the log parent: the application user cannot redirect it.
             # Only root reads raw backend messages, which can contain private paths.
@@ -553,7 +543,7 @@ class Service:
                 remote.job = None
 
     def serve(self):
-        make_directory(RUNTIME, 0, 0, 0o755)
+        locachy_sys.ensure_dir(RUNTIME, 0o755, owner=(0, 0))
         self.lock = locachy_sys.flock_at(None, RUNTIME / "service.lock", locachy_sys.LockSpec(),
                                          deadline=time.monotonic())
         try:
@@ -673,7 +663,7 @@ def main():
     if args in (["--config"], ["--reconnect"]) or (args[:1] == ["--reconnect"] and len(args) == 2):
         user, _ = identity()
         for path in (Path(user.pw_dir) / ".config/rclone", Path(user.pw_dir) / ".cache/rclone"):
-            make_directory(path, user.pw_uid, user.pw_gid, 0o700)
+            locachy_sys.ensure_dir(path, 0o700, owner=(user.pw_uid, user.pw_gid))
         command = [RCLONE, "config"]
         if args[0] == "--reconnect":
             if len(args) != 2 or not safe_name(args[1]):

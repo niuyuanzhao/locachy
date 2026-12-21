@@ -36,9 +36,8 @@ mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
 
-def fake_owned(info, kind, forbidden):
-    return (kind(info.st_mode) and info.st_uid == os.geteuid()
-            and not (info.st_mode & forbidden))
+def check_fixture_path(path, **kwargs):
+    return mod.lsys.check_trusted_path(path, owners=(os.geteuid(),), err_cls=RuntimeError, **kwargs)
 
 
 class SshdConfigTests(unittest.TestCase):
@@ -56,17 +55,18 @@ class SshdConfigTests(unittest.TestCase):
         subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
         return path, Path(str(path) + ".pub").read_text(encoding="utf-8").strip()
 
-    def test_owned_requires_root_and_mode_mask(self):
+    def test_trusted_path_requires_root_group_and_mode_mask(self):
         good = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0)
         bad_uid = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=1000, st_gid=0)
         bad_gid = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=1000)
         bad_mode = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=0)
         bad_kind = types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o600, st_uid=0, st_gid=0)
-        self.assertTrue(mod.owned(good, stat.S_ISREG, 0o177))
-        self.assertFalse(mod.owned(bad_uid, stat.S_ISREG, 0o177))
-        self.assertFalse(mod.owned(bad_gid, stat.S_ISREG, 0o177))
-        self.assertFalse(mod.owned(bad_mode, stat.S_ISREG, 0o177))
-        self.assertFalse(mod.owned(bad_kind, stat.S_ISREG, 0o177))
+        with patch.object(mod.os, "lstat", return_value=good):
+            self.assertIs(mod.check_ssh_path("key", forbid_mode=0o177), good)
+        for info in (bad_uid, bad_gid, bad_mode, bad_kind):
+            with self.subTest(info=info), patch.object(mod.os, "fstat", return_value=info):
+                with self.assertRaises(RuntimeError):
+                    mod.check_ssh_path(10, forbid_mode=0o177)
 
     def test_rc_conf_parsing(self):
         missing = self.root / "missing.conf"
@@ -271,6 +271,7 @@ class SshdConfigTests(unittest.TestCase):
         links = [
             {
                 "ifname": "lo",
+                "link_type": "loopback",
                 "flags": ["LOOPBACK", "UP", "LOWER_UP"],
                 "addr_info": [
                     {"local": "127.0.0.1", "scope": "host"},
@@ -279,6 +280,7 @@ class SshdConfigTests(unittest.TestCase):
             },
             {
                 "ifname": "tailscale0",
+                "link_type": "none",
                 "flags": ["POINTOPOINT", "UP", "LOWER_UP"],
                 "addr_info": [
                     {"local": "100.64.17.1", "scope": "global"},
@@ -290,7 +292,8 @@ class SshdConfigTests(unittest.TestCase):
             },
             {
                 "ifname": "eth0",
-                "flags": ["BROADCAST", "UP", "LOWER_UP"],
+                "link_type": "ether",
+                "flags": ["BROADCAST", "UP", "LOWER_UP", "MULTICAST"],
                 "addr_info": [
                     {"local": "192.168.1.20", "scope": "global"},
                     {"local": "2001:db8::20", "scope": "global"},
@@ -303,20 +306,23 @@ class SshdConfigTests(unittest.TestCase):
             },
             {
                 "ifname": "wlan0",
-                "flags": ["BROADCAST", "UP", "LOWER_UP"],
+                "link_type": "ether",
+                "flags": ["BROADCAST", "UP", "LOWER_UP", "MULTICAST"],
                 "addr_info": [
                     {"local": "10.0.0.5", "scope": "global"},
                 ],
             },
             {
                 "ifname": "eth1",
-                "flags": ["BROADCAST"],  # DOWN
+                "link_type": "ether",
+                "flags": ["BROADCAST", "MULTICAST"],  # DOWN
                 "addr_info": [
                     {"local": "192.168.2.20", "scope": "global"},
                 ],
             },
             {
                 "ifname": "mihomo",
+                "link_type": "none",
                 "flags": ["POINTOPOINT", "UP", "LOWER_UP"],
                 "addr_info": [
                     {"local": "198.18.0.1", "scope": "global"},
@@ -324,14 +330,27 @@ class SshdConfigTests(unittest.TestCase):
             },
             {
                 "ifname": "tb0",
-                "flags": ["BROADCAST", "UP", "LOWER_UP"],
+                "link_type": "ether",
+                "flags": ["BROADCAST", "UP", "LOWER_UP", "MULTICAST"],
                 "addr_info": [
                     {"local": "192.168.99.1", "scope": "global"},
                     {"local": "fe80::99", "scope": "link"},
                 ],
             },
+            {"ifname": "enslaved0", "link_type": "ether", "master": "br0",
+             "flags": ["UP", "LOWER_UP", "MULTICAST"],
+             "addr_info": [{"local": "192.168.3.1", "scope": "global"}]},
+            {"ifname": "veth0", "link_type": "ether", "flags": ["UP", "LOWER_UP", "MULTICAST"],
+             "addr_info": [{"local": "192.168.4.1", "scope": "global"}]},
+            {"ifname": "noarp0", "link_type": "ether", "flags": ["UP", "LOWER_UP", "MULTICAST", "NOARP"],
+             "addr_info": [{"local": "192.168.5.1", "scope": "global"}]},
         ]
-        drivers = {"tb0": "thunderbolt-net", "eth0": "e1000e", "wlan0": "iwlwifi"}
+        drivers = {"tb0": "thunderbolt-net", "eth0": "e1000e", "wlan0": "iwlwifi", "eth1": "e1000e",
+                   "enslaved0": "e1000e", "noarp0": "e1000e"}
+        # Put rejected interfaces first so a consumer that selects just one
+        # address cannot accidentally hide a classification failure.
+        invalid = {"enslaved0", "veth0", "noarp0", "tb0", "mihomo"}
+        links.sort(key=lambda link: link["ifname"] not in invalid)
         fake_ip = types.SimpleNamespace(stdout=json.dumps(links).encode())
         sys_net = self.root / "net"
         for ifname, driver in drivers.items():
@@ -339,12 +358,17 @@ class SshdConfigTests(unittest.TestCase):
             device.mkdir(parents=True)
             (device / "driver").symlink_to(f"../../../drivers/{driver}")
         discover = network.interface_addresses
+        backend = SOURCE.with_name("locachy-compute")
+        loader = importlib.machinery.SourceFileLoader("compute_lan_fixture", str(backend))
+        compute = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(compute)
         with patch.object(network.locachy_sys, "capture_command", return_value=fake_ip) as ip, \
                 patch.object(network, "interface_addresses", side_effect=lambda **kw: discover(sys_net=sys_net, **kw)):
             ts_only = mod.addresses("tailscale")
             lan_and_ts = mod.addresses("lan")
+            self.assertEqual(compute._ssh_host_addresses(), ("100.64.17.1", "192.168.1.20"))
             ipv6 = discover(prefix=("eth0",), family=socket.AF_INET6, sys_net=sys_net)
-        self.assertEqual(ip.call_count, 3)
+        self.assertEqual(ip.call_count, 4)
         self.assertTrue(all(entry.ifname == "eth0" and entry.driver == "e1000e"
                             and entry.family == socket.AF_INET6 for entry in ipv6))
         self.assertEqual(len(ipv6), 4)
@@ -431,7 +455,7 @@ class SshdConfigTests(unittest.TestCase):
 
         with patch.object(mod, "BASE", base), \
                 patch.object(mod, "KEYS", keys), \
-                patch.object(mod, "owned", side_effect=fake_owned):
+                patch.object(mod, "check_ssh_path", side_effect=check_fixture_path):
             self.assertEqual(mod.keys_list("alice"), [])
 
             fp1 = mod.keys_add("alice", pub1 + "\n")
@@ -522,7 +546,7 @@ class SshdConfigTests(unittest.TestCase):
                 patch.object(mod, "KEYS", keys), \
                 patch.object(mod, "HOST_KEY", host_key), \
                 patch.object(mod, "HOST_PUBLIC_KEY", host_pub), \
-                patch.object(mod, "owned", side_effect=fake_owned):
+                patch.object(mod, "check_ssh_path", side_effect=check_fixture_path):
             self.assertEqual(mod.host_key_fingerprint(), "")
 
             mod.ensure_host_key()
@@ -533,7 +557,7 @@ class SshdConfigTests(unittest.TestCase):
 
             host_pub.write_text("stale pub\n", encoding="utf-8")
             with patch.object(mod, "signal_reload") as reload_mock:
-                fp2 = mod.host_key_regen(notify=True)
+                fp2 = mod.ensure_host_key(replace=True)
                 reload_mock.assert_called_once()
             self.assertTrue(fp2.startswith("SHA256:"))
             self.assertNotEqual(fp1, fp2)
@@ -547,7 +571,7 @@ class SshdConfigTests(unittest.TestCase):
         pidfile = run_dir / "supervisor.pid"
         with patch.object(mod, "RUN", run_dir), \
                 patch.object(mod, "PIDFILE", pidfile), \
-                patch.object(mod, "owned", side_effect=fake_owned):
+                patch.object(mod, "check_ssh_path", side_effect=check_fixture_path):
             self.assertFalse(mod.signal_reload())
             pidfile.write_text("not-a-pid\n", encoding="utf-8")
             pidfile.chmod(0o600)
@@ -573,7 +597,7 @@ class SshdConfigTests(unittest.TestCase):
 
         with patch.object(mod, "BASE", base), \
                 patch.object(mod, "KEYS", keys), \
-                patch.object(mod, "owned", side_effect=fake_owned), \
+                patch.object(mod, "check_ssh_path", side_effect=check_fixture_path), \
                 patch.object(mod.pwd, "getpwnam", return_value=fake_pw):
             # Missing ~/.ssh/authorized_keys returns empty cleanly.
             self.assertEqual(mod.keys_pending("alice"), [])
@@ -650,7 +674,7 @@ class SshdConfigTests(unittest.TestCase):
 
         with patch.object(mod, "BASE", base), \
                 patch.object(mod, "KEYS", keys), \
-                patch.object(mod, "owned", side_effect=fake_owned):
+                patch.object(mod, "check_ssh_path", side_effect=check_fixture_path):
             fp1 = mod.keys_add_file("alice", str(pub_file))
             self.assertTrue(fp1.startswith("SHA256:"))
             self.assertEqual(len(mod.keys_list("alice")), 1)

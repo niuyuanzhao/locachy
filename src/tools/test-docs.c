@@ -498,6 +498,18 @@ static int protocol(const char *top, const char *server)
     int lines = 0;
     for (char *q = reply; (q = strchr(q, '\n')); q++) lines++;
     check(strncmp(reply, "ok 5\n", 5) == 0 && lines == DOCS_FDS_MAX, "begin: 16 files in one message");
+    const char *bad_ids[] = { "", "05", "+5", "-5", " 5", "5 ", "5x", "4294967301", "18446744073709551621" };
+    size_t invalid = 0;
+    int adds = log_count("add ");
+    for (size_t i = 0; i < sizeof bad_ids / sizeof *bad_ids; i++) {
+        begin(s, bad_ids[i], &files[20], 1, reply, sizeof reply);
+        invalid += strcmp(reply, "error no such drag") == 0;
+    }
+    int other_conn = dial();
+    begin(other_conn, "5", &files[20], 1, reply, sizeof reply);
+    check(invalid == sizeof bad_ids / sizeof *bad_ids && strcmp(reply, "error no such drag") == 0 &&
+          log_count("add ") == adds, "begin-more: only a canonical unsigned session ID on the owning connection is accepted");
+    close(other_conn);
     begin(s, "5", (char *[]){ files[20], at("home/refuse-me.txt") }, 2, reply, sizeof reply);
     int deleted = 1;
     for (int i = 6; i <= 21; i++) {

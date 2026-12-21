@@ -249,6 +249,15 @@ def run_tool(cmd, env=None, timeout=600, stdin=None):
     return p.stdout if p.returncode == 0 else ""
 
 
+def fetch_text(url, limit, seconds, **options):
+    policy = locachy_network.HttpsPolicy(max_bytes=limit, max_time=seconds, netns_policy=in_net, cwd="/", **options)
+    try:
+        return locachy_network.fetch_https(url, policy=policy, text=True)
+    except (OSError, locachy_network.TransferError) as e:
+        print(f"locachy-repos: {url}: {e}", file=sys.stderr)
+        return ""
+
+
 # CachyOS's mirror API, the source rate-mirrors' cachyos mode reads first (each
 # mirror's health and sync delay), and its fallback.
 CACHYOS_API = ("https://mirrorlist-proxy.cachyos.org/cachyos-mirrors", "https://packages.cachyos.org/api/v1/mirrors")
@@ -260,9 +269,7 @@ def cachyos_candidates():
     """{mirror base URL: sync delay seconds} of https CachyOS mirrors within CACHYOS_MAX_DELAY."""
     for source in CACHYOS_API:
         try:
-            cmd = locachy_network.https_argv(source, max_time=30, max_bytes=2 * 1024 * 1024,
-                                             drop=os.geteuid() == 0)
-            items = json.loads(run_tool(cmd, timeout=60) or "{}")["mirrors"]
+            items = json.loads(fetch_text(source, 2 << 20, 30) or "{}")["mirrors"]
         except (ValueError, KeyError, TypeError):
             continue
         found = {url if url.endswith("/") else url + "/": delay
@@ -316,12 +323,10 @@ def data_time(mirror):
     Last-Modified, after any redirect), or None. Read with a one-byte GET, not
     HEAD: a mirror may redirect to storage whose signed links take GET only
     (mirror.sjtu.edu.cn: HEAD there ends in 403, without a date)."""
-    cmd = locachy_network.https_argv(
-        mirror + ALHP_TEST, max_time=15, max_redirs=5, drop=os.geteuid() == 0,
-        transfer=("-r", "0-0", "-D", "-", "-o", "/dev/null"),
-    )
     stamp = None
-    for line in run_tool(cmd, timeout=30).splitlines():
+    headers = fetch_text(mirror + ALHP_TEST, 65536, 15, max_redirs=5,
+                         transfer=("-r", "0-0", "-D", "-", "-o", "/dev/null"))
+    for line in headers.splitlines():
         if line.lower().startswith("last-modified:"):
             stamp = line.split(":", 1)[1].strip()
     try:
@@ -372,18 +377,14 @@ def alhp_upstream():
     RuntimeError with what failed."""
     try:
         from locachy_aur import rpc_info
-        package, = rpc_info([ALHP_AUR_PACKAGE], strict=True, get=lambda url:
-                            run_tool(locachy_network.https_argv(url, max_time=20, max_bytes=1048576,
-                                                                drop=os.geteuid() == 0), timeout=40) or "{}")
+        package, = rpc_info([ALHP_AUR_PACKAGE], strict=True, get=lambda url: fetch_text(url, 1 << 20, 20) or "{}")
         tag = package["Version"].rsplit("-", 1)[0].split(":")[-1]
         url = package["URL"].rstrip("/")
     except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
         raise RuntimeError(f"the AUR did not say where {ALHP_AUR_PACKAGE} is ({e})") from e
     if not url.startswith("https://") or not re.fullmatch(r"[0-9A-Za-z._+-]+", tag):
         raise RuntimeError(f"the AUR's {ALHP_AUR_PACKAGE} names no https repository or tag")
-    cmd = locachy_network.https_argv(f"{url}/raw/tag/{tag}/mirrorlist", max_time=30, max_bytes=1048576,
-                                     drop=os.geteuid() == 0)
-    text = run_tool(cmd, timeout=60)
+    text = fetch_text(f"{url}/raw/tag/{tag}/mirrorlist", 1 << 20, 30)
     if not servers(text):
         raise RuntimeError(f"{url} tag {tag} gave no mirror list")
     return text
@@ -463,8 +464,7 @@ def cmd_rank(args):
         country = (read_record(args.dir) or {}).get("country", "")
         print(f"locachy-repos: {layer} is on: the country of the last ranking, not its exit's")
     else:
-        geo = run_tool(locachy_network.https_argv("https://geoip.kde.org/v1/ubiquity", max_time=10, max_bytes=65536,
-                                                  drop=os.geteuid() == 0), timeout=20)
+        geo = fetch_text("https://geoip.kde.org/v1/ubiquity", 65536, 10)
         m = re.search(r"<CountryCode>([A-Z]{2})</CountryCode>", geo)
         country = m.group(1) if m else ""
     print(f"locachy-repos: ranking from {country or 'anywhere'}" + (f", through {layer}" if layer else ""))

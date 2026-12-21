@@ -1312,7 +1312,7 @@ static int installer_modal_wait(void *arg)
     return K_REPAINT;
 }
 
-/* A line typed at the bottom via ui_prompt_line: 1 with Enter, 0 with Esc. */
+/* A line typed at the bottom via ui_prompt_ask: 1 with Enter, 0 with Esc. */
 static int prompt(const char *label, char *text, size_t size, int hidden)
 {
     static const struct ui_edit_spec secret_edit = {
@@ -1758,9 +1758,9 @@ static void power(int reboot)
 }
 
 enum {
-    IBTN_CHOOSE = 1, IBTN_HELP, IBTN_QUIT, IBTN_STEPS, IBTN_PREV, IBTN_NEXT, IBTN_START,
+    IBTN_CHOOSE = 1, IBTN_QUIT, IBTN_STEPS, IBTN_PREV, IBTN_NEXT, IBTN_START,
     IBTN_TERM, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_BACK_SUM, IBTN_CONTINUE, IBTN_PROVIDERS,
-    IC_SELECT_ALL, IC_SCROLL, IC_PROV_MOVE, IC_PROV_OPEN,
+    IC_SELECT_ALL, IC_SCROLL, IC_PROV_MOVE, IC_PROV_OPEN, IBTN_HELP = K_F1,
 };
 static const struct {
     int id, key, alternate;
@@ -1990,7 +1990,7 @@ static void draw_selection(struct ui_app *a, void *arg)
 static void installer_sync(struct ui_app *a, void *arg)
 {
     (void)arg;
-    static const unsigned char order[][9] = {
+    static const uint16_t order[][9] = {
         [M_START] = { IBTN_CHOOSE, IBTN_HELP, IBTN_QUIT },
         [M_STEPS] = { IBTN_STEPS, IBTN_PREV, IBTN_NEXT, IBTN_START, IBTN_HELP, IBTN_QUIT },
         [M_RUN] = { IBTN_TERM, IBTN_COPY, IBTN_HELP },
@@ -1999,13 +1999,13 @@ static void installer_sync(struct ui_app *a, void *arg)
         [M_RESUMABLE] = { IBTN_TERM, IBTN_CONTINUE, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_HELP, IBTN_QUIT },
         [M_FAILED] = { IBTN_TERM, IBTN_BACK_SUM, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_HELP, IBTN_QUIT },
     };
-    static struct ui_app_button footer_btns[sizeof order[0]];
+    static struct ui_app_button footer_btns[sizeof order[0] / sizeof **order];
     int cols = screen_cols(), rows = screen_rows(), nb = 0;
-    const unsigned char *src = order[mode == M_TRUST ? M_RESUMABLE : mode];
+    const uint16_t *src = order[mode == M_TRUST ? M_RESUMABLE : mode];
     for (int k = 0; src[k]; k++) {
         for (size_t i = 0; i < sizeof commands / sizeof *commands; i++) {
             if (commands[i].id != src[k] || !commands[i].label || !(commands[i].modes & (1u << mode))) continue;
-            footer_btns[nb++] = (struct ui_app_button){ src[k], _(commands[i].label), 0 };
+            footer_btns[nb++] = (struct ui_app_button){ src[k], commands[i].label, 0 };
             break;
         }
     }
@@ -2718,7 +2718,6 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
     case UI_APP_EV_BUTTON: {
         if (index >= IBTN_TERM && index <= IBTN_PROVIDERS) outcome_command(index, 0);
         else if (index == IBTN_CHOOSE) act(selected, '\n');
-        else if (index == IBTN_HELP) help_screen(NULL);
         else if (index == IBTN_QUIT) quit_setup(NULL);
         else if (index == IBTN_STEPS && mode == M_STEPS)
             a->focus = app.focus == UI_FOCUS_LIST ? UI_FOCUS_SIDEBAR : UI_FOCUS_LIST;
@@ -2852,6 +2851,7 @@ int main(int argc, char **argv)
     selected = R_START_INSTALL;
     app = (struct ui_app){
         .focus = UI_FOCUS_LIST, .notice_buf = &installer_notice, .single_click_activate = 1, .wheel_moves_sel = 1,
+        .translate_buttons = 1,
         .on_event = app_on_event, .on_input = installer_input, .on_tick = installer_tick,
         .on_help = help_screen, .on_quit = quit_setup, .post_paint = draw_selection, .on_sync = installer_sync,
     };

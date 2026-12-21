@@ -74,14 +74,14 @@ static int main_key_x(const struct osk *osk, int indent, const int *weights, int
 
 static void tap(struct osk *osk, int slot, int x, int y, long long t, struct ev_log *log)
 {
-    assert(osk_touch_down(osk, slot, x, y, t, record_ev, log) == 1);
-    assert(osk_touch_up(osk, slot, t + 40, record_ev, log) == 1);
+    assert(osk_touch(osk, OSK_TOUCH_DOWN, slot, x, y, t, record_ev, log) == 1);
+    assert(osk_touch(osk, OSK_TOUCH_UP, slot, 0, 0, t + 40, record_ev, log) == 1);
 }
 
 static void setup_full(struct osk *osk, int w, int h, int sc)
 {
     osk_init(osk, 1);
-    assert(osk_expand(osk) == 1);
+    assert(osk_set_visibility(osk, OSK_VIS_EXPAND) == 1);
     int kh = osk_height(osk, w, h, sc);
     assert(kh > 0);
     osk_set_size(osk, w, kh, sc);
@@ -118,7 +118,7 @@ static void test_visibility_and_autopopup(void)
     assert(osk.vis == OSK_FULL && osk.opened_by_auto == 1);
 
     /* Collapse -> BAR sets dismissed_cycle; repeated active=1 must NOT re-pop */
-    assert(osk_collapse(&osk) == 1);
+    assert(osk_set_visibility(&osk, OSK_VIS_COLLAPSE) == 1);
     assert(osk.vis == OSK_BAR && osk.dismissed_cycle == 1);
     assert(osk_text_input(&osk, 1, OSK_POLICY_TABLET, 1) == 0);
     assert(osk.vis == OSK_BAR);
@@ -132,14 +132,14 @@ static void test_visibility_and_autopopup(void)
     assert(osk.vis == OSK_FULL && osk.opened_by_auto == 1);
 
     /* Hide sets dismissed_cycle; repeated active=1 stays hidden */
-    assert(osk_hide(&osk) == 1);
+    assert(osk_set_visibility(&osk, OSK_VIS_HIDE) == 1);
     assert(osk.vis == OSK_HIDDEN && osk.dismissed_cycle == 1);
     assert(osk_text_input(&osk, 1, OSK_POLICY_TABLET, 1) == 0);
     assert(osk.vis == OSK_HIDDEN);
     assert(osk_text_input(&osk, 0, OSK_POLICY_TABLET, 1) == 0);
 
     /* Manual expand/toggle stays open across deactivate */
-    assert(osk_toggle(&osk) == 1);
+    assert(osk_set_visibility(&osk, OSK_VIS_TOGGLE) == 1);
     assert(osk.vis == OSK_FULL && osk.opened_by_auto == 0);
     assert(osk_text_input(&osk, 1, OSK_POLICY_ON, 0) == 0);
     assert(osk_text_input(&osk, 0, OSK_POLICY_ON, 0) == 0);
@@ -204,29 +204,29 @@ static void test_sticky_and_multitouch_mods(void)
     log.n = 0;
     tap(&osk, 1, sx, sy, 600, &log);
     assert(osk.mod_state[OSK_MOD_SHIFT] == OSK_MOD_ARMED);
-    assert(osk_touch_down(&osk, 2, left_x, strip_y, 700, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 2, left_x, strip_y, 700, record_ev, &log) == 1);
     assert(osk_tick(&osk, 1150, record_ev, &log) == 1);
     assert(osk_tick(&osk, 1230, record_ev, &log) == 1);
     assert(log.n == 2 && log.ev[0].code == KEY_LEFT && log.ev[0].mods == KEYS_SHIFT && log.ev[0].repeat == 1);
     assert(log.ev[1].code == KEY_LEFT && log.ev[1].mods == KEYS_SHIFT && log.ev[1].repeat == 1);
-    assert(osk_touch_up(&osk, 2, 1250, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 2, 0, 0, 1250, record_ev, &log) == 1);
     assert(osk.mod_state[OSK_MOD_SHIFT] == OSK_MOD_OFF);
     assert(log.n == 2); /* no extra tap emitted on release after hold-repeat */
 
     /* Multi-touch chord: hold Shift (slot 1) + tap 'a' (slot 2) -> 'A', no sticky toggle */
     log.n = 0;
-    assert(osk_touch_down(&osk, 1, sx, sy, 2000, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, sx, sy, 2000, record_ev, &log) == 1);
     assert(osk.mod_held[OSK_MOD_SHIFT] == 1 && osk.mod_state[OSK_MOD_SHIFT] == OSK_MOD_OFF);
     tap(&osk, 2, ax, ay, 2020, &log);
     assert(log.n == 1 && log.ev[0].key == 'A' && log.ev[0].mods == KEYS_SHIFT);
-    assert(osk_touch_up(&osk, 1, 2100, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 2100, record_ev, &log) == 1);
     assert(osk.mod_held[OSK_MOD_SHIFT] == 0 && osk.mod_state[OSK_MOD_SHIFT] == OSK_MOD_OFF);
 
     /* Ctrl+C chord -> key == 3 */
     log.n = 0;
-    assert(osk_touch_down(&osk, 1, ctrl_x, strip_y, 2200, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, ctrl_x, strip_y, 2200, record_ev, &log) == 1);
     tap(&osk, 2, cx, cy, 2220, &log);
-    assert(osk_touch_up(&osk, 1, 2280, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 2280, record_ev, &log) == 1);
     assert(log.n == 1 && log.ev[0].kind == OSK_EV_KEY && log.ev[0].code == KEY_C &&
            log.ev[0].key == 3 && log.ev[0].mods == KEYS_CTRL);
     assert(osk.mod_state[OSK_MOD_CTRL] == OSK_MOD_OFF);
@@ -252,13 +252,13 @@ static void test_strip_scroll_and_slop_cancel(void)
     int x0 = strip_key_x(&osk, 2); /* Alt, inside viewport */
 
     /* Horizontal drag > slop on strip cancels tap and moves strip_scroll */
-    assert(osk_touch_down(&osk, 1, x0, sy, 100, record_ev, &log) == 1);
-    assert(osk_touch_move(&osk, 1, x0 - 40, sy, 120, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, x0, sy, 100, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_MOVE, 1, x0 - 40, sy, 120, record_ev, &log) == 1);
     assert(osk.strip_scroll > 0);
     int scrolled = osk.strip_scroll;
-    assert(osk_touch_move(&osk, 1, x0 - 70, sy, 140, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_MOVE, 1, x0 - 70, sy, 140, record_ev, &log) == 1);
     assert(osk.strip_scroll > scrolled);
-    assert(osk_touch_up(&osk, 1, 160, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 160, record_ev, &log) == 1);
     assert(log.n == 0);
 
     /* Tapping '>' and '<' scroll arrows steps strip_scroll cleanly */
@@ -279,9 +279,9 @@ static void test_strip_scroll_and_slop_cancel(void)
     /* Main key slide-off (> slop) cancels tap */
     static const int r0_w[10] = { 100, 100, 100, 100, 100, 100, 100, 100, 100, 100 };
     int qx = main_key_x(&osk, 0, r0_w, 10, 0), qy = main_row_y(&osk, 0);
-    assert(osk_touch_down(&osk, 2, qx, qy, 300, record_ev, &log) == 1);
-    assert(osk_touch_move(&osk, 2, qx + 30, qy, 320, record_ev, &log) == 1);
-    assert(osk_touch_up(&osk, 2, 340, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 2, qx, qy, 300, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_MOVE, 2, qx + 30, qy, 320, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 2, 0, 0, 340, record_ev, &log) == 1);
     assert(log.n == 0);
     puts("PASS osk accessory strip scroll arrows, scrollbar track, wheel scroll, and main key cancel");
 }
@@ -303,7 +303,7 @@ static void test_hold_repeat(void)
     assert(osk_next_deadline_ms(&osk, 1000) == -1);
 
     /* Backspace repeats at 450ms then every 80ms */
-    assert(osk_touch_down(&osk, 1, bksp_x, bksp_y, 1000, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, bksp_x, bksp_y, 1000, record_ev, &log) == 1);
     assert(osk_next_deadline_ms(&osk, 1000) == 450);
     assert(osk_tick(&osk, 1449, record_ev, &log) == 0 && log.n == 0);
     assert(osk_tick(&osk, 1450, record_ev, &log) == 1 && log.n == 1);
@@ -311,19 +311,19 @@ static void test_hold_repeat(void)
     assert(osk_next_deadline_ms(&osk, 1450) == 80);
     assert(osk_tick(&osk, 1530, record_ev, &log) == 1 && log.n == 2);
     assert(osk_tick(&osk, 1610, record_ev, &log) == 1 && log.n == 3);
-    assert(osk_touch_up(&osk, 1, 1620, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 1620, record_ev, &log) == 1);
     assert(log.n == 3 && osk_next_deadline_ms(&osk, 1620) == -1);
 
     /* Space and Del also repeat */
     log.n = 0;
-    assert(osk_touch_down(&osk, 1, spc_x, spc_y, 2000, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, spc_x, spc_y, 2000, record_ev, &log) == 1);
     assert(osk_tick(&osk, 2450, record_ev, &log) == 1 && log.n == 1 && log.ev[0].code == KEY_SPACE);
-    assert(osk_touch_up(&osk, 1, 2460, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 2460, record_ev, &log) == 1);
 
     log.n = 0;
-    assert(osk_touch_down(&osk, 1, strip_key_x(&osk, 11), sy, 3000, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, strip_key_x(&osk, 11), sy, 3000, record_ev, &log) == 1);
     assert(osk_tick(&osk, 3450, record_ev, &log) == 1 && log.n == 1 && log.ev[0].code == KEY_DELETE);
-    assert(osk_touch_up(&osk, 1, 3460, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 3460, record_ev, &log) == 1);
 
     /* Enter, Esc, Tab, Ctrl NEVER repeat */
     const int non_rep[4][2] = {
@@ -334,10 +334,10 @@ static void test_hold_repeat(void)
     };
     for (int i = 0; i < 4; i++) {
         log.n = 0;
-        assert(osk_touch_down(&osk, 1, non_rep[i][0], non_rep[i][1], 4000, record_ev, &log) == 1);
+        assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, non_rep[i][0], non_rep[i][1], 4000, record_ev, &log) == 1);
         assert(osk_next_deadline_ms(&osk, 4000) == -1);
         assert(osk_tick(&osk, 5000, record_ev, &log) == 0 && log.n == 0);
-        assert(osk_touch_up(&osk, 1, 5010, record_ev, &log) == 1);
+        assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 5010, record_ev, &log) == 1);
         if (i == 3) osk.mod_state[OSK_MOD_CTRL] = OSK_MOD_OFF;
     }
     puts("PASS osk hold-repeat fires at 450ms + 80ms only for repeatable keys");
@@ -481,7 +481,7 @@ static void test_rime_candidates(void)
     log.n = 0;
     tap(&osk, 1, pinned_key_x(&osk, 0), cy, 350, &log);
     assert(osk.vis == OSK_BAR && log.n == 1 && log.ev[0].action == OSK_ACT_VIS_CHANGED);
-    osk_expand(&osk);
+    osk_set_visibility(&osk, OSK_VIS_EXPAND);
     osk_set_size(&osk, 1280, osk_height(&osk, 1280, 800, 120), 120);
 
     /* A page that fits, Rime's only one: every candidate, no < or >. */
@@ -564,7 +564,7 @@ static void check_draw_surface(int w, int screen_h, int sc, int with_cands)
 {
     struct osk osk;
     osk_init(&osk, 1);
-    osk_expand(&osk);
+    osk_set_visibility(&osk, OSK_VIS_EXPAND);
     static const char *const nihao[] = { "你好", "拟好", "泥嚎" };
     struct ime_menu m = menu_of("nihao", 1, 0, 3, nihao);
     if (with_cands) osk_set_ime(&osk, "CN", &m);
@@ -625,7 +625,7 @@ static void test_draw_bounds_and_scales(void)
     /* Degenerate tiny buffers must never crash or write OOB */
     struct osk osk;
     osk_init(&osk, 0);
-    osk_expand(&osk);
+    osk_set_visibility(&osk, OSK_VIS_EXPAND);
     uint32_t tiny[16];
     for (int i = 0; i < 16; i++) tiny[i] = 0xCAFEBABEu;
     osk_draw(&osk, tiny, 0, 0, 0, 0);

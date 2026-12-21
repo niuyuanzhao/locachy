@@ -581,10 +581,8 @@ int keys_open(void);    /* the number of keyboards found */
 int key_get(void);      /* wait for the next key */
 int key_poll_timeout(int fd, int timeout_ms); /* with millisecond timeout */
 void key_close_kept(void); /* after K_CLOSE: the program stays open on purpose */
-int keys_match_action(int ev_code, int ctrl, int alt, int shift, int meta);
-/* The action a key that types nothing (XF86AudioRaiseVolume) is bound to
- * alone, which it gives whatever modifiers are held; 0 for none. */
-int keys_alone_action(int code);
+/* Look up the action using the keyboard fd, or the system table for fd < 0. */
+int keys_action_for(int fd, int ev_code, int mods);
 /* rc.conf's shortcuts (key-action.c). A key_NAME value is keys separated by
  * blanks or commas; each is modifiers joined by '+' (Ctrl or Control, Alt,
  * Shift, Super, Meta or Win) and a key: one character, or a keysym name as
@@ -749,11 +747,10 @@ void keys_leds(int on);
  * when fd is not an input device. */
 #define KEYS_ID_SIZE 300
 int keys_device_id(int fd, char *out, size_t size);
-/* Layout fields, printable evdev characters and actions for the keyboard fd
+/* Layout fields and printable evdev characters for the keyboard fd
  * (one of keys_fds; another: the system's layout). */
 const char *keys_device_layout(int fd, const char *field);
 int keys_device_char(int fd, int code, int shift);
-int keys_device_action(int fd, int ev_code, int ctrl, int alt, int shift, int meta);
 /* The keyboards there are (devices with letters, each once): its name, its
  * keymap (its own, own, or the system's), whether its own keymap has no
  * table (it types as the system's meanwhile). */
@@ -922,16 +919,23 @@ int ui_menu(int col, int row, const char *const *items);
  * when selected, through copy, or the clipboard when copy is NULL), and what
  * keys type. 1 when the key was the line's, 0 otherwise. */
 #define UI_LINE_HIDDEN     1u /* a password: Ctrl+C and Ctrl+X never copy it */
-#define UI_LINE_NO_QUOTE   2u /* '"' is neither typed nor pasted (a NAME="VALUE" value) */
 #define UI_LINE_SLASH_WORD 4u /* Ctrl+W also stops after a '/' (a path) */
+enum ui_edit_flags {
+    UI_EDIT_RANGE = 1u << 0, UI_EDIT_PASSWORD = 1u << 1, UI_EDIT_NO_COPY = 1u << 2,
+    UI_EDIT_PASTE = 1u << 3, UI_EDIT_PRIMARY_PASTE = 1u << 4,
+    UI_EDIT_NO_QUOTE = 1u << 5, UI_LINE_NO_QUOTE = UI_EDIT_NO_QUOTE,
+    UI_EDIT_SHIFT_ENTER = 1u << 6, UI_EDIT_READLINE = 1u << 7, UI_EDIT_PATH_WORD = 1u << 8,
+    UI_EDIT_IME = 1u << 9, UI_EDIT_PATH_BYTES = 1u << 10,
+    UI_EDIT_SECRET_LINE = 1u << 11, /* atomic typing, Ctrl+A selects, raw Ctrl+U clears */
+};
 int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, int *all, unsigned flags,
                      void (*copy)(const char *text, int cut));
 /* The clipboard's text (primary: the primary selection) at *pos: one line,
  * control characters and those in forbid (may be NULL) dropped, up to size. */
 /* *scroll so that entry k of n shows in rows rows, with up to two title rows
- * just above it (is_title(i): entry i is one); clamped to 0..n-rows. k < 0:
- * only clamped. */
-void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*is_title)(int i));
+ * just above it (heading(i, arg): entry i is one); clamped to 0..n-rows.
+ * k < 0: only clamped. */
+void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*heading)(int, void *), void *arg);
 /* F1's panel over the whole screen: the program's own keys, then the keys
  * every program has (key_action's table). lines ends with { NULL, NULL };
  * what is translated when shown (a static table marks it N_). Esc, F1 or q
@@ -988,16 +992,10 @@ int base_call(char *const argv[]);
 /* For home: show the task argv (start it if it is not running) on one
  * screen and wait until home has the screen again; why says what happened:
  * "back NAME" (Super+Esc) or "ended NAME STATUS" (its last program
- * exited). base_open's screen is the one the request came from (the one
- * home was last pressed on, or the program that asked home was on);
- * base_open_on's, the screen named (a connector). With several screens,
- * home keeping the others, both return at once: "shown NAME". */
-void base_open(char *const argv[], char *why, size_t size);
+ * exited). A NULL screen uses the request's screen; otherwise it names
+ * a connector. With home keeping other screens, the reply is "shown NAME".
+ * NULL argv opens the shared desktop without passing a connector. */
 void base_open_on(const char *screen, char *const argv[], char *why, size_t size);
-
-/* Home's private control request to open the fixed shared desktop, with the
- * same reply as base_open_on. No command or connector is passed. */
-void base_desktop_open(char *why, size_t size);
 
 /* For home: the tasks there are, one line each: "NAME: prog > prog ...",
  * NAME being the argv that opened it, joined with spaces. */
@@ -1011,10 +1009,8 @@ void base_kill(char *const argv[]);
 void base_apps(char *buf, size_t size);
 /* A row's state: base_app_state_valid and base_app_state_label (app-state.h). */
 int base_app_action(const char *action, const char *name, char *why, size_t size);
-/* For home: open target (a path or URL) in container name, starting it
- * (and the shared display) if it is not running. */
-int base_app_open(const char *name, const char *target, char *why, size_t size);
-int base_app_open_own_tor(const char *name, const char *target, char *why, size_t size);
+/* Send a container verb, optionally with a target path or URL. */
+int base_app_request(const char *verb, const char *name, const char *target, char *why, size_t size);
 
 /* Containers: each is its configuration, CONTAINERS_CONF/NAME.conf, lines
  * NAME="VALUE" as in rc.conf: command (what it runs), network ("1": in

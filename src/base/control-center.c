@@ -496,21 +496,26 @@ static int cc_apply_slider(struct cc_state *cc, enum cc_hit_kind kind, int px)
     return 0;
 }
 
-
-int cc_hover(struct cc_state *cc, int px, int py)
+int cc_pointer(struct cc_state *cc, enum cc_pointer_ev ev, int px, int py)
 {
     if (!cc) return 0;
-    if (cc->drag_kind != CC_HIT_NONE) return cc_apply_slider(cc, cc->drag_kind, px);
+    if (ev == CC_POINTER_CANCEL || ev == CC_POINTER_RELEASE) {
+        /* The volume slider sounds when let go, as plasma-pa's does. */
+        if (ev == CC_POINTER_RELEASE && cc->drag_kind == CC_HIT_VOL_SLIDER && cc->have_vol && base_audio_feedback)
+            base_audio_feedback();
+        cc->drag_kind = CC_HIT_NONE;
+        if (ev == CC_POINTER_RELEASE || cc->hover_idx < 0) return 0;
+        cc->hover_idx = -1;
+        return 1;
+    }
+    if (ev == CC_POINTER_DRAG || (ev == CC_POINTER_HOVER && cc->drag_kind != CC_HIT_NONE))
+        return cc_apply_slider(cc, cc->drag_kind, px);
     int idx = cc_hit_at(cc, px, py);
-    if (idx == cc->hover_idx) return 0;
-    cc->hover_idx = idx;
-    return 1;
-}
-
-int cc_press(struct cc_state *cc, int px, int py)
-{
-    if (!cc) return 0;
-    int idx = cc_hit_at(cc, px, py);
+    if (ev == CC_POINTER_HOVER) {
+        if (idx == cc->hover_idx) return 0;
+        cc->hover_idx = idx;
+        return 1;
+    }
     if (idx < 0) return 0;
     const struct cc_hit *h = &cc->hits[idx];
     if (h->kind == CC_HIT_VOL_SLIDER || h->kind == CC_HIT_BRI_SLIDER) {
@@ -609,31 +614,4 @@ int cc_press(struct cc_state *cc, int px, int py)
     }
     cc_emit(cc, CC_ACT_CHANGED);
     return 1;
-}
-
-int cc_drag(struct cc_state *cc, int px, int py)
-{
-    (void)py;
-    if (!cc || cc->drag_kind == CC_HIT_NONE) return 0;
-    return cc_apply_slider(cc, cc->drag_kind, px);
-}
-
-int cc_release(struct cc_state *cc)
-{
-    if (!cc || cc->drag_kind == CC_HIT_NONE) return 0;
-    /* The volume slider sounds when let go, as plasma-pa's does. */
-    if (cc->drag_kind == CC_HIT_VOL_SLIDER && cc->have_vol && base_audio_feedback) base_audio_feedback();
-    cc->drag_kind = CC_HIT_NONE;
-    return 0;
-}
-
-int cc_cancel(struct cc_state *cc)
-{
-    if (!cc) return 0;
-    cc->drag_kind = CC_HIT_NONE;
-    if (cc->hover_idx >= 0) {
-        cc->hover_idx = -1;
-        return 1;
-    }
-    return 0;
 }

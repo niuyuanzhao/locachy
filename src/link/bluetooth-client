@@ -4,14 +4,11 @@
 # Nothing here starts the bus, scans, pairs or changes rfkill state.
 set -eu
 
-for _ in $(seq 1 20); do
-    if [ -S /run/dbus/system_bus_socket ] &&
-        timeout 2 dbus-send --system --print-reply --reply-timeout=1000 \
-            --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-            org.freedesktop.DBus.ListNames >/dev/null 2>&1; then
-        exec /usr/lib/bluetooth/bluetoothd -n
-    fi
-    sleep 0.1
-done
-printf '%s\n' 'bluetooth-client: no system bus (service_system_bus) yet' >&2
-exit 1
+_rc_sh=$(dirname "$0")/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+. "$_rc_sh" || exit 1
+
+# A stale socket is not readiness: ask the bus itself for its own name.
+locachy_wait_dbus_name --system org.freedesktop.DBus 20 0.1 ||
+    locachy_die bluetooth-client 'no system bus (service_system_bus) yet'
+exec /usr/lib/bluetooth/bluetoothd -n

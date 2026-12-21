@@ -24,6 +24,7 @@ loader = importlib.machinery.SourceFileLoader("sync_package_tool", str(SOURCE / 
 spec = importlib.util.spec_from_loader(loader.name, loader)
 pkg = importlib.util.module_from_spec(spec)
 loader.exec_module(pkg)
+import locachy_upstream
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 INSTALL_TRACKED = pkg.install_tracked
 GPU_PACKAGES = pkg.gpu_packages
@@ -33,6 +34,15 @@ LOCAL_NAMES = pkg.local_names
 LOCAL_REBUILDS = pkg.local_rebuilds
 LOAD_INSTALLED = pkg.load_installed_db
 REAL_RUN = pkg.run
+
+
+def git_fixture(**hooks):
+    upstream = types.SimpleNamespace(**hooks)
+    orig = locachy_upstream.sync_git_candidate
+    fn = types.FunctionType(orig.__code__, vars(locachy_upstream) | hooks, argdefs=orig.__defaults__)
+    fn.__kwdefaults__ = dict(orig.__kwdefaults__) if orig.__kwdefaults__ else None
+    upstream.sync_git_candidate = fn
+    return upstream
 
 
 def gpu_section(section, packages):
@@ -405,7 +415,7 @@ class Sync(unittest.TestCase):
             events.append(("prepare", name, baseline, records))
             return Path(self.root / "lock.json")
 
-        upstream = types.SimpleNamespace(
+        upstream = git_fixture(
             is_git_tracked=lambda path: path == str(git_dir),
             effective_recipe=lambda name, baseline, records: baseline,
             prepare_git_candidate=prepare,
@@ -443,7 +453,7 @@ class Sync(unittest.TestCase):
         def broken_prepare(*args, **kwargs):
             raise RuntimeError("upstream fetch failed")
 
-        upstream = types.SimpleNamespace(
+        upstream = git_fixture(
             is_git_tracked=lambda path: True,
             prepare_git_candidate=broken_prepare,
         )
@@ -463,7 +473,7 @@ class Sync(unittest.TestCase):
         self.patch("recipe_outputs", lambda recipes=None: {})
         builds = []
         self.patch("run", lambda cmd, net=False: builds.append(list(cmd)) or 0)
-        upstream = types.SimpleNamespace(
+        upstream = git_fixture(
             is_git_tracked=lambda path: False,
             prepare_git_candidate=lambda *a, **k: self.fail("should not prepare non-git recipe"),
         )
@@ -543,7 +553,7 @@ class Sync(unittest.TestCase):
         class FakeUpstreamError(RuntimeError):
             pass
 
-        upstream = types.SimpleNamespace(
+        upstream = git_fixture(
             UpstreamError=FakeUpstreamError,
             is_git_tracked=lambda path: path == str(git_dir),
             effective_recipe=lambda name, baseline, rec: (_ for _ in ()).throw(FakeUpstreamError("no active recipe")),
@@ -2078,7 +2088,7 @@ fi
         class FakeUpstreamError(RuntimeError):
             pass
 
-        upstream = types.SimpleNamespace(
+        upstream = git_fixture(
             UpstreamError=FakeUpstreamError,
             effective_recipe=lambda name, baseline, records: cand_recipe,
             validate_git_candidate=lambda lock, name, baseline, records: cand_meta,

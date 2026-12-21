@@ -74,6 +74,8 @@ int base_signalfd_drain(int fd, void (*cb)(int sig, void *), void *arg)
     }
 }
 
+void base_fsuid(int on, uid_t uid, gid_t gid) { setfsgid(on ? gid : 0); setfsuid(on ? uid : 0); }
+
 int base_as_user(int on)
 {
     static _Thread_local uid_t old_uid;
@@ -89,8 +91,7 @@ int base_as_user(int on)
         uid = user.uid; gid = user.gid;
         old_uid = (uid_t)setfsuid((uid_t)-1);
         old_gid = (gid_t)setfsgid((gid_t)-1);
-        setfsgid(gid);
-        setfsuid(uid);
+        base_fsuid(1, uid, gid);
     } else {
         setfsuid(uid);
         setfsgid(gid);
@@ -413,6 +414,12 @@ static int path_copy(char *out, size_t size, const char *path, size_t n)
     memmove(out, path, n);
     out[n] = '\0';
     return 0;
+}
+
+const char *base_path_name(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
 }
 
 int base_path_parent(const char *path, char *out, size_t size)

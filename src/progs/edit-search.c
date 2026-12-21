@@ -18,6 +18,7 @@
 #include <pcre2.h>
 
 #include "base.h"
+#include "config.h"
 #include "edit-search.h"
 
 void search_free(struct search *s)
@@ -55,23 +56,20 @@ static void out_text(struct out *o, const char *p, size_t n)
 {
     if (n == 0) return;
     if (o->conv == KEEP) { out_raw(o, p, n); return; }
-    for (size_t i = 0; i < n;) {
-        size_t k;
-        uint32_t cp = text_decode(p + i, n - i, &k);
-        if (k == 1 && (unsigned char)p[i] >= 0x80) out_raw(o, p + i, 1); /* a byte that is no character stays */
+    const unsigned char *next = (const unsigned char *)p, *end = next + n;
+    while (next < end) {
+        const unsigned char *start = next;
+        uint32_t cp = base_utf8_decode(&next, end);
+        if (next - start == 1 && *start >= 0x80) out_raw(o, (const char *)start, 1); /* keep malformed bytes */
         else {
             cp = (uint32_t)(o->conv == UPPER || o->conv == UPPER_FIRST ? towupper((wint_t)cp) : towlower((wint_t)cp));
             char e[4];
             out_raw(o, e, (size_t)base_utf8_encode(cp, e));
         }
-        i += k;
-        if (o->conv == UPPER_FIRST || o->conv == LOWER_FIRST) { o->conv = KEEP; out_raw(o, p + i, n - i); return; }
+        if (o->conv == UPPER_FIRST || o->conv == LOWER_FIRST) {
+            o->conv = KEEP; out_raw(o, (const char *)next, (size_t)(end - next)); return;
+        }
     }
-}
-
-static int hexval(char c)
-{
-    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
 }
 
 /* KateRegExpSearch::buildReplacement: goodies are the replacement's own
@@ -134,20 +132,22 @@ char *search_replacement(struct search *s, struct buffer *b, const char *in, int
                 out_text(o, &codes[strchr(names, c) - names], 1);
                 i += 2; continue;
             } else if (c == 'x') {
-                if (i + 5 < len && hexval(in[i + 2]) >= 0 && hexval(in[i + 3]) >= 0 && hexval(in[i + 4]) >= 0 &&
-                    hexval(in[i + 5]) >= 0) {
-                    uint32_t v = (uint32_t)(hexval(in[i + 2]) << 12 | hexval(in[i + 3]) << 8 | hexval(in[i + 4]) << 4 |
-                                            hexval(in[i + 5]));
-                    char e[4];
-                    out_text(o, e, (size_t)base_utf8_encode(v, e));
-                    i += 6;
-                } else { out_text(o, "x", 1); i += 2; }
-                continue;
+                if (i + 5 < len) {
+                    char hex[] = { in[i + 2], in[i + 3], in[i + 4], in[i + 5], '\0' };
+                    uint8_t bytes[2];
+                    if (base_hex_decode(hex, bytes, sizeof bytes) == 0) {
+                        uint32_t v = (uint32_t)bytes[0] << 8 | bytes[1];
+                        char e[4];
+                        out_text(o, e, (size_t)base_utf8_encode(v, e));
+                        i += 6; continue;
+                    }
+                }
+                out_text(o, "x", 1); i += 2; continue;
             } else {
-                size_t k;
-                text_decode(in + i + 1, len - i - 1, &k);
-                out_text(o, in + i + 1, k);
-                i += 1 + k; continue;
+                const unsigned char *start = (const unsigned char *)in + i + 1, *next = start;
+                base_utf8_decode(&next, (const unsigned char *)in + len);
+                out_text(o, (const char *)start, (size_t)(next - start));
+                i = (size_t)((const char *)next - in); continue;
             }
             /* A group: its text, or its number when there is no such group. */
             if (s && b && cap >= 0 && cap < s->groups && cap < SEARCH_GROUPS) {

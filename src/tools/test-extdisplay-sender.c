@@ -391,13 +391,17 @@ static void serve(struct server *s)
 {
     SSL_CTX *ctx = extdisplay_broker_tls_context(&s->key, NULL);
     SSL *ssl = ctx ? SSL_new(ctx) : NULL;
+    struct extdisplay_broker_handshake match;
     int fd = -1;
     if (!ssl) fail(s, "cannot initialize broker TLS context");
     else if (wait_event(&s->deadline, s->listener, POLLIN) < 0 ||
              (fd = accept4(s->listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK)) < 0) fail(s, "sender did not connect");
     else {
-        int peer;
-        int accepted = extdisplay_broker_tls_accept(ssl, fd, s->deadline.at_ms, &peer);
+        const char *reason;
+        int accepted = extdisplay_broker_tls_begin(ssl, fd, &match);
+        if (accepted == 0) while ((accepted = extdisplay_broker_tls_step(ssl, &match, &reason)) > 0) {
+            if (wait_event(&s->deadline, fd, (short)accepted) < 0) { accepted = -1; break; }
+        }
         if (s->scenario == WRONG) {
             int bad_mac = 0;
             for (unsigned long err; (err = ERR_get_error()) != 0;)
@@ -405,7 +409,7 @@ static void serve(struct server *s)
             if (accepted == 0 || !bad_mac)
                 fail(s, "expected bad-record-MAC rejection, not a timeout or unrelated failure");
         } else if (accepted < 0) fail(s, "broker rejected sender TLS profile or PSK");
-        else if (peer != (s->scenario == PEER || s->scenario == PAIRED ? 1 : EXTDISPLAY_BROKER_SESSION))
+        else if (match.peer != (s->scenario == PEER || s->scenario == PAIRED ? 1 : EXTDISPLAY_BROKER_SESSION))
             fail(s, "wrong authenticated credential");
         else {
             if (s->scenario == PEER) base_copy_z(s->identity, sizeof s->identity, SSL_get_psk_identity(ssl));
@@ -652,14 +656,14 @@ static const char *pair_serve(int listener, enum pairing kind, const struct base
         } else if (kind == PAIR_WRONG) failure = "a wrong code still sent pair-confirm";
         else if (strcmp(jobj_str_strict(o, "type"), "pair-confirm") || json_object_object_length(o) != 3 ||
                  extdisplay_pair_hex(o, "confirm", confirm, sizeof confirm) < 0 ||
-                 extdisplay_pair_verifier_finish(&v, confirm) != 0)
+                 extdisplay_pair_finish(&v, confirm, NULL) != 0)
             failure = "pair-confirm does not prove the code";
-        else if (extdisplay_pair_open(&v, "pair-confirm", jobj_str_strict(o, "box"), plain, sizeof plain) <= 0 ||
+        else if (extdisplay_pair_box(&v, 0, "pair-confirm", jobj_str_strict(o, "box"), plain, sizeof plain) <= 0 ||
                  strcmp(plain, "{\"name\":\"Test Host\"}"))
             failure = "the sealed name is not the sender's";
         else if ((kind == PAIR_ACCEPT ? extdisplay_pair_credential_json("\"result\":\"paired\"", &paired, plain, sizeof plain)
                                       : snprintf(plain, sizeof plain, "%s", "{\"result\":\"declined\"}")) <= 0 ||
-                 extdisplay_pair_seal(&v, "pair-done", plain, box, sizeof box) < 0 ||
+                 extdisplay_pair_box(&v, 1, "pair-done", plain, box, sizeof box) < 0 ||
                  snprintf(text, sizeof text, "{\"type\":\"pair-done\",\"box\":\"%s\"}", box) >= (int)sizeof text ||
                  frame_out(fd, deadline, text) < 0)
             failure = "cannot send pair-done";

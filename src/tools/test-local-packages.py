@@ -27,6 +27,7 @@ loader = importlib.machinery.SourceFileLoader("local_package_tool", str(SOURCE))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 pkg = importlib.util.module_from_spec(spec)
 loader.exec_module(pkg)
+import locachy_upstream
 ON_HOST_ROOT = pkg.on_host_root
 REPO_URL = pkg.repo_url
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
@@ -238,6 +239,11 @@ class LocalPackages(unittest.TestCase):
         upstream.effective_recipe = lambda name, base, rec: (_ for _ in ()).throw(FakeUpstreamError("stale"))
         upstream.prepare_git_candidate = lambda name, base, rec, *, net=None: gs_lock
         upstream.validate_git_candidate = lambda lock_path, name, base, rec: gs_cand
+        orig_sync = locachy_upstream.sync_git_candidate
+        fn = types.FunctionType(orig_sync.__code__, vars(locachy_upstream) | vars(upstream),
+                                argdefs=orig_sync.__defaults__)
+        fn.__kwdefaults__ = dict(orig_sync.__kwdefaults__) if orig_sync.__kwdefaults__ else None
+        upstream.sync_git_candidate = fn
         snapshot.reset_mock()
         pkg.plan(check_source=False)
         self.assertEqual(set(snapshot.call_args.args[4]), {"labwc-locachy", "gamescope-session-locachy"})

@@ -21,6 +21,8 @@ cc=(gcc -O2 -g -Wall -Wextra -Werror -I"$src/base/include" -I"$src/base" -I"$BAS
 # shellcheck disable=SC2086
 "${cc[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer "$src/tools/test-clipboard-ipc.c" \
     $BASE_TEST_LINK -o "$out/ipc-san"
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/tools/test-clipboard-write.c" $BASE_TEST_LINK -o "$out/write"
 status=0
 for b in ipc ipc-san; do
     mkdir "$out/run-$b"
@@ -32,4 +34,10 @@ for b in ipc ipc-san; do
         status=1
     fi
 done
+if "$out/write" >"$out/write.log" 2>&1 && grep -qx 'ALL PASSED' "$out/write.log"; then
+    grep '^PASS' "$out/write.log" | sed 's/^PASS/PASS (write)/'
+else
+    echo "FAIL clipboard write transfer: $out/write.log"
+    status=1
+fi
 exit "$status"

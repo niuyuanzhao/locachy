@@ -19,7 +19,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <inttypes.h>
 #include <math.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -180,16 +179,15 @@ static int bat_append_handoff(const char *kind, int64_t ts, const char *slot,
          ? bat_append_tsv("events", row, (size_t)n, ts, BAT_COMPACT_BYTES / 4) : -1;
 }
 
-static volatile sig_atomic_t stop_flag, flush_flag, reload_flag;
+struct pending_signals { bool stop, flush, reload; };
 
-static void on_sig(int sig)
+static void dispatch_signal(int sig, void *arg)
 {
-    if (sig == SIGUSR1) flush_flag = 1;
-    else if (sig == SIGHUP) reload_flag = 1;
-    else stop_flag = 1;
+    struct pending_signals *pending = arg;
+    if (sig == SIGUSR1) pending->flush = true;
+    else if (sig == SIGHUP) pending->reload = true;
+    else pending->stop = true;
 }
-
-static void dispatch_signal(int sig, void *arg) { (void)arg; on_sig(sig); }
 
 struct slot_state {
     char slot[48];
@@ -381,45 +379,27 @@ static int charge_baseline_io(const struct bat_device *b, char *path, size_t siz
 static int sha512_matches_hex(const unsigned char *buf, size_t len, const char *expected_hex)
 {
     unsigned char expected[64], actual[EVP_MAX_MD_SIZE];
-    size_t expected_len, actual_len;
-    return expected_hex && strlen(expected_hex) == 2 * sizeof expected &&
-           OPENSSL_hexstr2buf_ex(expected, sizeof expected, &expected_len, expected_hex, '\0') &&
-           expected_len == sizeof expected &&
+    size_t actual_len;
+    return base_hex_decode(expected_hex, expected, sizeof expected) == 0 &&
            EVP_Q_digest(NULL, "SHA512", NULL, buf, len, actual, &actual_len) &&
            actual_len == sizeof expected && CRYPTO_memcmp(actual, expected, sizeof expected) == 0;
 }
 
-/* The one reader for pinned binary state: the regular file name (relative to
- * dirfd) whole into buf, 1..max bytes in a multiple of unit. O_NOFOLLOW refuses
- * symlinks; O_NONBLOCK avoids blocking on a planted FIFO. Returns the length,
- * or -1 with the reason in why; errno is ENOENT only for a missing file. */
-static ssize_t read_regular_file(int dirfd, const char *name, void *buf, size_t max, size_t unit,
-                                 char *why, size_t whysize)
+/* Read a nonempty regular file in whole units, with space for the base
+ * reader's terminator. Refuse symlinks and never block opening a FIFO. */
+static ssize_t read_regular_file(int dirfd, const char *name, void *buf, size_t size, size_t unit)
 {
     int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) {
-        int saved = errno;
-        snprintf(why, whysize, "%s", strerror(saved));
-        errno = saved;
-        return -1;
-    }
-    struct stat st = {0};
-    ssize_t n = -1;
-    int saved = ENOMEM;
-    if (buf && fstat(fd, &st) == 0) {
-        if (st.st_size <= 0 || (uintmax_t)st.st_size > max || (size_t)st.st_size % unit)
-            saved = EINVAL;
-        else {
-            n = base_read_regular_fd(fd, buf, (size_t)st.st_size + 1);
-            saved = n < 0 ? errno : EIO;
-        }
-    } else if (buf) saved = errno;
+    if (fd < 0) return -1;
+    ssize_t n = buf ? base_read_regular_fd(fd, buf, size) : -1;
+    int error = !buf ? ENOMEM : n < 0 ? errno : !n || (size_t)n % unit ? EINVAL : 0;
     close(fd);
-    if (n > 0 && n == st.st_size) return n;
-    snprintf(why, whysize, "%s", strerror(saved));
-    errno = EINVAL;
-    return -1;
+    if (error) { errno = error; return -1; }
+    return n;
 }
+
+enum { ADAPTIVE_SAVE = 1, ADAPTIVE_FREE_MODEL = 2, ADAPTIVE_RESET = 4 };
+static void adaptive_reset(int flags);
 
 /* Verify both pinned artifacts in <history_dir>/model on startup, SIGHUP, and
  * each adaptive evaluation. Never downloads anything. Invalid takes precedence
@@ -444,14 +424,13 @@ static enum model_gate_state model_gate_check(int force_reload)
 
     r = MODEL_GATE_READY;
     for (size_t i = 0; i < sizeof spec / sizeof *spec; i++) {
-        char why[96];
-        if (!spec[i].name || !spec[i].name[0] || !spec[i].size) {
+        if (!spec[i].name || !spec[i].name[0] || !spec[i].size || spec[i].size == SIZE_MAX) {
             r = MODEL_GATE_INVALID;
             continue;
         }
         unsigned char *b = bufs[i] = malloc(spec[i].size + 1);
         /* Even without a buffer, distinguish an absent file from a bad one. */
-        ssize_t n = read_regular_file(dfd, spec[i].name, b, spec[i].size, 1, why, sizeof why);
+        ssize_t n = read_regular_file(dfd, spec[i].name, b, spec[i].size + 1, 1);
         if (n < 0 && errno == ENOENT) {
             if (r == MODEL_GATE_READY) r = MODEL_GATE_MISSING;
         } else if (n < 0 || (size_t)n != spec[i].size || !sha512_matches_hex(b, spec[i].size, spec[i].sha512)) {
@@ -468,11 +447,7 @@ static enum model_gate_state model_gate_check(int force_reload)
 out:
     if (dfd >= 0) close(dfd);
     for (size_t i = 0; i < sizeof spec / sizeof *spec; i++) free(bufs[i]);
-    if (r != MODEL_GATE_READY) {
-        bat_model_free(adaptive_model);
-        adaptive_model = NULL;
-        loaded_model_pins = NULL;
-    }
+    if (r != MODEL_GATE_READY) adaptive_reset(ADAPTIVE_FREE_MODEL);
     return r;
 }
 
@@ -498,21 +473,20 @@ static int save_ctrl_history(void)
     return 0;
 }
 
-static void reset_adaptive_controller(int save_before_reset)
+static void adaptive_reset(int flags)
 {
-    if (save_before_reset && adaptive_ctrl_ready) (void)save_ctrl_history();
-    memset(&adaptive_ctrl, 0, sizeof adaptive_ctrl);
-    adaptive_ctrl_ready = last_saved_hist_len = 0;
-    adaptive_ctrl_pack_id[0] = '\0';
-    plug_phase = PLUG_IDLE;
-}
-
-static void adaptive_cleanup(void)
-{
-    reset_adaptive_controller(0);
-    bat_model_free(adaptive_model);
-    adaptive_model = NULL;
-    loaded_model_pins = NULL;
+    if (flags & ADAPTIVE_SAVE) (void)save_ctrl_history();
+    if (flags & ADAPTIVE_RESET) {
+        memset(&adaptive_ctrl, 0, sizeof adaptive_ctrl);
+        adaptive_ctrl_ready = last_saved_hist_len = 0;
+        adaptive_ctrl_pack_id[0] = '\0';
+        plug_phase = PLUG_IDLE;
+    }
+    if (flags & ADAPTIVE_FREE_MODEL) {
+        bat_model_free(adaptive_model);
+        adaptive_model = NULL;
+        loaded_model_pins = NULL;
+    }
 }
 
 static void run_adaptive_prediction(int64_t wall_sec, double boot_sec)
@@ -798,22 +772,22 @@ static struct charge_plan charge_plan(const struct charge_snapshot *x)
     };
     bool bound = x->single_pack && x->ac->system != POWER_AC_UNKNOWN && bat_safe_name(b->pack_id);
     if (bound && (!adaptive_ctrl_ready || strcmp(adaptive_ctrl_pack_id, b->pack_id) != 0)) {
-        if (adaptive_ctrl_ready) reset_adaptive_controller(1);
+        if (adaptive_ctrl_ready) adaptive_reset(ADAPTIVE_SAVE | ADAPTIVE_RESET);
         struct bat_ctrl_config cfg;
         bat_ctrl_default_config(&cfg);
         cfg.enabled = false;
         (void)bat_ctrl_init(&adaptive_ctrl, &cfg);
         snprintf(adaptive_ctrl_pack_id, sizeof adaptive_ctrl_pack_id, "%s", b->pack_id);
         adaptive_ctrl_ready = 1;
-        char hpath[560], why[96];
+        char hpath[560];
         int loaded = 0;
         if (bat_path(hpath, sizeof hpath, "%s/charge-history-%s.bin", bat_history_dir(), b->pack_id) == 0) {
             /* Extra element provides the spare NUL byte required by base_read_regular_fd. */
             int64_t hbuf[BAT_CTRL_SERIAL_MAX_I64 + 1];
-            ssize_t bytes = read_regular_file(AT_FDCWD, hpath, hbuf, BAT_CTRL_SERIAL_MAX_I64 * sizeof hbuf[0],
-                                              sizeof hbuf[0], why, sizeof why);
+            ssize_t bytes = read_regular_file(AT_FDCWD, hpath, hbuf,
+                                              BAT_CTRL_SERIAL_MAX_I64 * sizeof hbuf[0] + 1, sizeof hbuf[0]);
             if (bytes < 0) {
-                if (errno != ENOENT) fprintf(stderr, "battery-history: ignoring %s: %s\n", hpath, why);
+                if (errno != ENOENT) fprintf(stderr, "battery-history: ignoring %s: %s\n", hpath, strerror(errno));
             } else if (bat_ctrl_deserialize_history(&adaptive_ctrl, hbuf, (size_t)bytes / sizeof(int64_t),
                                                     &power, now, boot) != 0) {
                 fprintf(stderr, "battery-history: ignoring %s: invalid charge history contents\n", hpath);
@@ -855,9 +829,7 @@ static struct charge_plan charge_plan(const struct charge_snapshot *x)
     state = "inactive";
     if (full) return (struct charge_plan){ "full", CHARGE_FINISH, 99, 100, 0 };
     if (!charge_cfg.adaptive) {
-        bat_model_free(adaptive_model);
-        adaptive_model = NULL;
-        loaded_model_pins = NULL;
+        adaptive_reset(ADAPTIVE_FREE_MODEL);
         state = "manual";
     } else if (model != MODEL_GATE_READY) {
         state = model == MODEL_GATE_MISSING ? "model-missing" : "model-invalid";
@@ -882,10 +854,10 @@ static struct charge_plan charge_plan(const struct charge_snapshot *x)
                 const char *wov = getenv("LOCACHY_NOW_TS"), *bov = getenv("LOCACHY_BOOT_SEC");
                 double base_wall = (double)now, base_boot = boot;
                 if (!(wov && wov[0]) && !(bov && bov[0])) {
-                    struct timespec rt, bt;
-                    if (clock_gettime(CLOCK_REALTIME, &rt) == 0 && clock_gettime(CLOCK_BOOTTIME, &bt) == 0) {
+                    struct timespec rt;
+                    if (clock_gettime(CLOCK_REALTIME, &rt) == 0) {
                         base_wall = (double)rt.tv_sec + (double)rt.tv_nsec / 1e9;
-                        base_boot = (double)bt.tv_sec + (double)bt.tv_nsec / 1e9;
+                        base_boot = current_boot_sec(now);
                     }
                 }
                 double delta = alarm_at - base_boot;
@@ -1042,7 +1014,7 @@ static bool update_charge_slot(struct slot_state *sl, const struct power_supply_
 static void close_slot_pack(struct slot_state *sl, int64_t rem_ts, int64_t now_ts, int ac_online)
 {
     if (adaptive_ctrl_ready && strcmp(adaptive_ctrl_pack_id, sl->dev.pack_id) == 0)
-        reset_adaptive_controller(1);
+        adaptive_reset(ADAPTIVE_SAVE | ADAPTIVE_RESET);
     flush_pending(sl, now_ts);
     struct bat_sample rem = {
         .ts = rem_ts,
@@ -1316,7 +1288,7 @@ static void handle_low_power(enum bat_low_power event)
     }
     if (suspending) sw_behaviour_allow_inhibit = prev_allow;
     flush_pending(NULL, now_ts);
-    if (!suspending) { adaptive_cleanup(); return; }
+    if (!suspending) { adaptive_reset(ADAPTIVE_RESET | ADAPTIVE_FREE_MODEL); return; }
     static unsigned long long suspend_ack_seq;
     char ack[96];
     snprintf(ack, sizeof ack, "%ld %llu %s\n", (long)getpid(), ++suspend_ack_seq,
@@ -1358,7 +1330,7 @@ int main(int argc, char **argv)
         sw_behaviour_allow_inhibit = 0;
         record_snapshot(SNAPSHOT_INITIAL);
         sw_behaviour_allow_inhibit = prev_allow;
-        adaptive_cleanup();
+        adaptive_reset(ADAPTIVE_RESET | ADAPTIVE_FREE_MODEL);
         (void)unlink_history("charge-status", UNLINK_REL | UNLINK_ALLOW_ENOENT);
         close(lockfd);
         return 0;
@@ -1368,15 +1340,11 @@ int main(int argc, char **argv)
     daemon_mode = 1;
 
     const int sigs[] = { SIGTERM, SIGINT, SIGUSR1, SIGHUP };
-    const size_t nsigs = sizeof sigs / sizeof *sigs;
-    /* Keep the inherited mask for fallback and exit; do not unblock signals
-     * that the parent had already blocked. */
-    sigset_t oldmask;
-    int sfd = base_signalfd_open(sigs, nsigs, 1, &oldmask);
-    const struct sigaction sa = { .sa_handler = on_sig };
+    int sfd = base_signalfd_open(sigs, sizeof sigs / sizeof *sigs, 1, NULL);
     if (sfd < 0) {
-        fprintf(stderr, "battery-history: cannot open signal fd: %s; using signal handlers\n", strerror(errno));
-        for (size_t i = 0; i < nsigs; i++) sigaction(sigs[i], &sa, NULL);
+        fprintf(stderr, "battery-history: cannot open signal fd: %s\n", strerror(errno));
+        close(lockfd);
+        return 1;
     }
     signal(SIGPIPE, SIG_IGN);
 
@@ -1404,29 +1372,29 @@ int main(int argc, char **argv)
                              "battery-history: cannot record the service pid in %s: %s; "
                              "the sleep hook will report sleeps without an acknowledgement\n");
 
-    while (!stop_flag) {
+    int result = 0;
+    for (;;) {
+        struct pending_signals pending = {0};
         struct pollfd pfd[3] = {
             { .fd = ufd, .events = POLLIN },
             { .fd = sfd, .events = POLLIN },
             { .fd = rcfd, .events = POLLIN },
         };
-        int r = poll(pfd, 3, compute_poll_timeout_ms(sys_bats, ufd >= 0 && sfd >= 0));
+        int r = poll(pfd, 3, compute_poll_timeout_ms(sys_bats, ufd >= 0));
         if (r > 0 && rcfd >= 0 && (pfd[2].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) &&
             base_inotify_name_changed(rcfd, rc_name))
-            reload_flag = 1;
-        if (r > 0 && sfd >= 0) {
-            if (pfd[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                fprintf(stderr, "battery-history: signal fd poll failed (events %#x); using signal handlers\n",
-                        (unsigned)pfd[1].revents);
-                close(sfd);
-                sfd = -1;
-                for (size_t i = 0; i < nsigs; i++) sigaction(sigs[i], &sa, NULL);
-                sigprocmask(SIG_SETMASK, &oldmask, NULL);
-            } else if ((pfd[1].revents & POLLIN) && base_signalfd_drain(sfd, dispatch_signal, NULL) < 0) {
-                fprintf(stderr, "battery-history: cannot read pending signals: %s\n", strerror(errno));
-            }
+            pending.reload = true;
+        if (r > 0 && (pfd[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            fprintf(stderr, "battery-history: signal fd poll failed (events %#x)\n", (unsigned)pfd[1].revents);
+            result = 1;
+            break;
         }
-        if (stop_flag) break;
+        if (r > 0 && (pfd[1].revents & POLLIN) && base_signalfd_drain(sfd, dispatch_signal, &pending) < 0) {
+            fprintf(stderr, "battery-history: cannot read pending signals: %s\n", strerror(errno));
+            result = 1;
+            break;
+        }
+        if (pending.stop) break;
         enum snapshot_mode next = r == 0 ? SNAPSHOT_TICK : SNAPSHOT_NONE;
         if (r > 0 && ufd >= 0) {
             int overflow = 0;
@@ -1441,27 +1409,21 @@ int main(int argc, char **argv)
                 next = SNAPSHOT_SCAN;
             }
         }
-        if (reload_flag) {
-            reload_flag = 0;
+        if (pending.reload) {
             sys_bats = record_snapshot(SNAPSHOT_RELOAD);
             flush_pending(NULL, bat_now_ts());
         } else if (next != SNAPSHOT_NONE) {
             sys_bats = record_snapshot(next);
         }
-        if (flush_flag) {
-            flush_flag = 0;
-            handle_low_power(BAT_LOW_POWER_SUSPEND);
-        }
+        if (pending.flush) handle_low_power(BAT_LOW_POWER_SUSPEND);
         if (r < 0 && errno != EINTR) poll(NULL, 0, 100);
     }
     (void)unlink_history(BAT_SERVICE_PID_FILE, UNLINK_REL | UNLINK_ALLOW_ENOENT | UNLINK_WARN);
     handle_low_power(BAT_LOW_POWER_SHUTDOWN);
     (void)unlink_history("charge-status", UNLINK_REL | UNLINK_ALLOW_ENOENT);
     if (rcfd >= 0) close(rcfd);
-    if (sfd >= 0) {
-        close(sfd);
-        sigprocmask(SIG_SETMASK, &oldmask, NULL);
-    }
-    if (lockfd >= 0) close(lockfd);
-    return 0;
+    if (ufd >= 0) close(ufd);
+    close(sfd);
+    close(lockfd);
+    return result;
 }

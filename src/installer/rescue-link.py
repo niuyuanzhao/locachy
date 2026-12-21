@@ -18,10 +18,10 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-for _d in (str(Path(__file__).resolve().parent.parent / "link"), "/usr/local/lib/locachy",
-           "/usr/local/src/locachy/link"):
-    if _d not in sys.path and os.path.isdir(_d):
-        sys.path.append(_d)
+sys.path[:0] = [
+    d for d in (str(Path(__file__).resolve().parent.parent / "link"), "/usr/local/lib/locachy",
+                "/usr/local/src/locachy/link") if d not in sys.path and os.path.isdir(d)
+]
 import locachy_config  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
@@ -97,17 +97,11 @@ def load():
         dir_fd = secure_directory(STATE.parent, create=False)
     except FileNotFoundError:
         return None
-    missing = object()
     try:
-        state = locachy_config.read_json_record(STATE.name, dir_fd=dir_fd, default=missing, err_cls=LinkError,
-                                               policy=locachy_config.RecordPolicy(1 << 20, frozenset({0}), 0o077))
+        return locachy_config.read_json_record(STATE.name, dir_fd=dir_fd, default=None, expect_dict=True,
+            err_cls=LinkError, policy=locachy_config.RecordPolicy(1 << 20, frozenset({0}), 0o077))
     finally:
         os.close(dir_fd)
-    if state is missing:
-        return None
-    if not isinstance(state, dict):
-        raise LinkError("Invalid rescue state file")
-    return state
 
 
 def valid_name(name):

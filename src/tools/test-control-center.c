@@ -293,18 +293,18 @@ int main(void)
 
     /* Toggle Auto-Rotate ON -> persists auto_rotate="on" independently of tablet_on=0. */
     nlast_actions = 0;
-    assert(cc_press(&cc, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
     assert(cc.rotate_on == 1 && !cc.tablet_on && had_action(CC_ACT_CHANGED));
     char val[64] = "";
     assert(rc_get("auto_rotate", val, sizeof val) && strcmp(val, "on") == 0);
     /* Toggle Auto-Rotate OFF -> persists auto_rotate="off" (rotation lock). */
-    assert(cc_press(&cc, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
     assert(cc.rotate_on == 0 && rc_get("auto_rotate", val, sizeof val) && strcmp(val, "off") == 0);
     /* In tablet mode (where the top bar's rotation shortcut is), turning it on
      * writes auto_rotate="tablet", so the laptop posture keeps its screen
      * still; cc_rotation, the top bar's reader, follows tablet mode with it. */
     cc.tablet_on = 1;
-    assert(cc_press(&cc, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_rot->x0 + h_rot->x1) / 2, (h_rot->y0 + h_rot->y1) / 2) == 1);
     assert(cc.rotate_on == 1 && rc_get("auto_rotate", val, sizeof val) && strcmp(val, "tablet") == 0);
     int rot_on = 0;
     assert(cc_rotation(1, &rot_on, 0) == 1 && rot_on == 1);
@@ -318,16 +318,16 @@ int main(void)
 
     /* Toggle Built-in Kbd/Pad OFF -> persists tablet_disable_input="on" and emits CC_ACT_RELOAD_INIT. */
     nlast_actions = 0;
-    assert(cc_press(&cc, (h_inp->x0 + h_inp->x1) / 2, (h_inp->y0 + h_inp->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_inp->x0 + h_inp->x1) / 2, (h_inp->y0 + h_inp->y1) / 2) == 1);
     assert(cc.input_enabled == 0 && had_action(CC_ACT_RELOAD_INIT) && had_action(CC_ACT_CHANGED));
     assert(rc_get("tablet_disable_input", val, sizeof val) && strcmp(val, "on") == 0);
     /* Toggle Built-in Kbd/Pad ON -> persists tablet_disable_input="off". */
-    assert(cc_press(&cc, (h_inp->x0 + h_inp->x1) / 2, (h_inp->y0 + h_inp->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_inp->x0 + h_inp->x1) / 2, (h_inp->y0 + h_inp->y1) / 2) == 1);
     assert(cc.input_enabled == 1 && rc_get("tablet_disable_input", val, sizeof val) && strcmp(val, "off") == 0);
 
     /* Tablet toggle emits only CC_ACT_TABLET_TOGGLE and waits for host confirmation (no optimistic flip). */
     nlast_actions = 0;
-    assert(cc_press(&cc, (h_tab->x0 + h_tab->x1) / 2, (h_tab->y0 + h_tab->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_tab->x0 + h_tab->x1) / 2, (h_tab->y0 + h_tab->y1) / 2) == 1);
     assert(cc.tablet_on == 0 && nlast_actions == 1 && last_actions[0] == CC_ACT_TABLET_TOGGLE);
 
     /* Sliders drag smoothly and release cleanly. Volume feedback follows KDE plasma-pa:
@@ -337,31 +337,31 @@ int main(void)
     bri_set_calls = 0;
     feedback_calls = 0;
     int vmid = (cc.vol_track_x0 + cc.vol_track_x1) / 2;
-    assert(cc_press(&cc, vmid, (h_vol->y0 + h_vol->y1) / 2) == 1 && fake_vol == 50 && vol_set_calls == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, vmid, (h_vol->y0 + h_vol->y1) / 2) == 1 && fake_vol == 50 && vol_set_calls == 1);
     assert(feedback_calls == 0);
-    assert(cc_drag(&cc, cc.vol_track_x1, (h_vol->y0 + h_vol->y1) / 2) == 1 && fake_vol == 100 && vol_set_calls == 2);
+    assert(cc_pointer(&cc, CC_POINTER_DRAG, cc.vol_track_x1, (h_vol->y0 + h_vol->y1) / 2) == 1 && fake_vol == 100 && vol_set_calls == 2);
     assert(feedback_calls == 0);
-    cc_release(&cc);
+    cc_pointer(&cc, CC_POINTER_RELEASE, 0, 0);
     assert(cc.drag_kind == CC_HIT_NONE && feedback_calls == 1);
-    cc_release(&cc); /* a release with nothing grabbed plays nothing */
+    cc_pointer(&cc, CC_POINTER_RELEASE, 0, 0); /* a release with nothing grabbed plays nothing */
     assert(feedback_calls == 1);
     int bmid = (cc.bri_track_x0 + cc.bri_track_x1) / 2;
-    assert(cc_press(&cc, bmid, (h_bri->y0 + h_bri->y1) / 2) == 1 && fake_bri == 50 && bri_set_calls == 1);
-    assert(cc_drag(&cc, cc.bri_track_x1, (h_bri->y0 + h_bri->y1) / 2) == 1 && fake_bri == 100 && bri_set_calls == 2);
-    cc_release(&cc);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, bmid, (h_bri->y0 + h_bri->y1) / 2) == 1 && fake_bri == 50 && bri_set_calls == 1);
+    assert(cc_pointer(&cc, CC_POINTER_DRAG, cc.bri_track_x1, (h_bri->y0 + h_bri->y1) / 2) == 1 && fake_bri == 100 && bri_set_calls == 2);
+    cc_pointer(&cc, CC_POINTER_RELEASE, 0, 0);
     assert(cc.drag_kind == CC_HIT_NONE && feedback_calls == 1);
 
     const struct cc_hit *h_vminus = find_hit(&cc, CC_HIT_VOL_MINUS, 0);
     const struct cc_hit *h_vplus = find_hit(&cc, CC_HIT_VOL_PLUS, 0);
     const struct cc_hit *h_vmute = find_hit(&cc, CC_HIT_VOL_MUTE, 0);
     assert(h_vminus && h_vplus && h_vmute);
-    assert(cc_press(&cc, (h_vminus->x0 + h_vminus->x1) / 2, (h_vminus->y0 + h_vminus->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_vminus->x0 + h_vminus->x1) / 2, (h_vminus->y0 + h_vminus->y1) / 2) == 1);
     assert(fake_vol == 95 && cc.vol_pct == 95 && feedback_calls == 2);
-    assert(cc_press(&cc, (h_vplus->x0 + h_vplus->x1) / 2, (h_vplus->y0 + h_vplus->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_vplus->x0 + h_vplus->x1) / 2, (h_vplus->y0 + h_vplus->y1) / 2) == 1);
     assert(fake_vol == 100 && cc.vol_pct == 100 && feedback_calls == 3);
-    assert(cc_press(&cc, (h_vmute->x0 + h_vmute->x1) / 2, (h_vmute->y0 + h_vmute->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_vmute->x0 + h_vmute->x1) / 2, (h_vmute->y0 + h_vmute->y1) / 2) == 1);
     assert(fake_muted == 1 && cc.vol_muted && feedback_calls == 3);
-    assert(cc_press(&cc, (h_vmute->x0 + h_vmute->x1) / 2, (h_vmute->y0 + h_vmute->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_vmute->x0 + h_vmute->x1) / 2, (h_vmute->y0 + h_vmute->y1) / 2) == 1);
     assert(fake_muted == 0 && !cc.vol_muted && feedback_calls == 3);
 
     /* Bluetooth power toggle and paired device quick connect invoke callbacks. */
@@ -369,17 +369,17 @@ int main(void)
     assert(h_bt_pwr);
     bt_pwr_calls = 0;
     bt_conn_calls = 0;
-    assert(cc_press(&cc, (h_bt_pwr->x0 + h_bt_pwr->x1) / 2, (h_bt_pwr->y0 + h_bt_pwr->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_bt_pwr->x0 + h_bt_pwr->x1) / 2, (h_bt_pwr->y0 + h_bt_pwr->y1) / 2) == 1);
     assert(bt_pwr_calls == 1 && fake_bt_pwr == 0 && cc.bt_pwr == 0);
-    assert(cc_press(&cc, (h_bt0->x0 + h_bt0->x1) / 2, (h_bt0->y0 + h_bt0->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_bt0->x0 + h_bt0->x1) / 2, (h_bt0->y0 + h_bt0->y1) / 2) == 1);
     assert(bt_conn_calls == 1 && fake_bt[0].connected == 1 && cc.bt_devs[0].connected == 1);
 
     /* Edit & Close header buttons emit exact actions. */
     nlast_actions = 0;
-    assert(cc_press(&cc, (h_edit->x0 + h_edit->x1) / 2, (h_edit->y0 + h_edit->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_edit->x0 + h_edit->x1) / 2, (h_edit->y0 + h_edit->y1) / 2) == 1);
     assert(had_action(CC_ACT_TOOL_EDIT));
     nlast_actions = 0;
-    assert(cc_press(&cc, (h_close->x0 + h_close->x1) / 2, (h_close->y0 + h_close->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_close->x0 + h_close->x1) / 2, (h_close->y0 + h_close->y1) / 2) == 1);
     assert(had_action(CC_ACT_CLOSE));
     puts("PASS Control Center decoupled Auto-Rotate, Built-in Kbd/Pad, sliders, volume feedback on slider release and -/+ (KDE-style), Bluetooth, and Edit/Close actions");
 
@@ -439,7 +439,7 @@ int main(void)
 
     /* Clicking the dropdown toggle expands all 5 sinks inside panel bounds. */
     nlast_actions = 0;
-    assert(cc_press(&cc, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
     assert(cc.sink_open == 1 && had_action(CC_ACT_CHANGED));
     int pw_open = 0, ph_open = 0;
     cc_layout_size(&cc, 120, 800, 900, &pw_open, &ph_open);
@@ -454,7 +454,7 @@ int main(void)
     const struct cc_hit *h_sink1 = find_hit(&cc, CC_HIT_AUDIO_SINK, 1);
     assert(h_sink1);
     nlast_actions = 0;
-    assert(cc_press(&cc, (h_sink1->x0 + h_sink1->x1) / 2, (h_sink1->y0 + h_sink1->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_sink1->x0 + h_sink1->x1) / 2, (h_sink1->y0 + h_sink1->y1) / 2) == 1);
     assert(audio_def_calls == 1 && strcmp(last_default_sink, "usb-headphones") == 0);
     assert(cc.audio_sinks[0].is_default == 0 && cc.audio_sinks[1].is_default == 1);
     assert(strcmp(cc.vol_sink_label, "USB Headphones") == 0);
@@ -466,14 +466,14 @@ int main(void)
      * (where the base layer plays the feedback on that output) and collapses again. */
     cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
     h_toggle = find_hit(&cc, CC_HIT_AUDIO_TOGGLE, 0);
-    assert(h_toggle && cc_press(&cc, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
+    assert(h_toggle && cc_pointer(&cc, CC_POINTER_PRESS, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
     assert(cc.sink_open == 1);
     cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw_open, ph_open, 120);
     h_sink1 = find_hit(&cc, CC_HIT_AUDIO_SINK, 1);
     assert(h_sink1);
     nlast_actions = 0;
     last_default_sink[0] = '\0';
-    assert(cc_press(&cc, (h_sink1->x0 + h_sink1->x1) / 2, (h_sink1->y0 + h_sink1->y1) / 2) == 1);
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_sink1->x0 + h_sink1->x1) / 2, (h_sink1->y0 + h_sink1->y1) / 2) == 1);
     assert(audio_def_calls == 2 && strcmp(last_default_sink, "usb-headphones") == 0);
     assert(cc.audio_sinks[0].is_default == 0 && cc.audio_sinks[1].is_default == 1);
     assert(cc.vol_pct == 70 && !cc.vol_muted && !cc.sink_open && had_action(CC_ACT_CHANGED));
@@ -482,11 +482,11 @@ int main(void)
     /* Re-opening and clicking toggle again collapses without switching default. */
     cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw_closed, ph_closed, 120);
     h_toggle = find_hit(&cc, CC_HIT_AUDIO_TOGGLE, 0);
-    assert(h_toggle && cc_press(&cc, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
+    assert(h_toggle && cc_pointer(&cc, CC_POINTER_PRESS, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
     assert(cc.sink_open == 1);
     cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw_open, ph_open, 120);
     h_toggle = find_hit(&cc, CC_HIT_AUDIO_TOGGLE, 0);
-    assert(h_toggle && cc_press(&cc, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
+    assert(h_toggle && cc_pointer(&cc, CC_POINTER_PRESS, (h_toggle->x0 + h_toggle->x1) / 2, (h_toggle->y0 + h_toggle->y1) / 2) == 1);
     assert(!cc.sink_open && audio_def_calls == 2);
 
     /* Dropping to 1 sink while expanded automatically collapses the dropdown. */

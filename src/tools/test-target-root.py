@@ -38,6 +38,7 @@ class TargetRoot(unittest.TestCase):
         self.builder.write_text(self.text.split("# This build's mirror lists", 1)[0] +
                                 'printf "TARGET-READY\\n"\n')
         (self.root / "link").mkdir()
+        shutil.copyfile(SOURCE / "link/locachy_rc.sh", self.root / "link/locachy_rc.sh")
         (self.root / "link/locachy-repos").write_text("# No additional repository levels in the fixture.\n")
         self.command("mount", 'test "$*" = "-t cgroup2 cgroup2 /sys/fs/cgroup"')
         self.command("grep", 'test "$*" = "-q ^Server /etc/pacman.d/mirrorlist"')

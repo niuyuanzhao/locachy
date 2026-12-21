@@ -10,7 +10,8 @@ out=${1:?usage: test-camera-nodes.sh NEW_OUTPUT_DIRECTORY}
 [[ "$out" = /* && ! -e "$out" ]] || { echo 'Output must be a new absolute directory' >&2; exit 2; }
 mkdir -p "$out/dev"
 # The function itself, from the script.
-sed -n '/^camera_nodes() {$/,/^}$/p' "$src/link/locachy-app" >"$out/camera_nodes.sh"
+sed -n -e '/^char_node() {$/,/^}$/p' -e '/^camera_nodes() {$/,/^}$/p' \
+    "$src/link/locachy-app" >"$out/camera_nodes.sh"
 grep -q 'ordinary' "$out/camera_nodes.sh" || { echo 'FAIL camera_nodes not found in locachy-app'; exit 1; }
 cat >"$out/face-camera" <<'EOF'
 #!/bin/sh

@@ -42,15 +42,12 @@ root_path = partial(lsys.env_path, "LOCACHY_GPU_POWER_ROOT", "/")
 def read_applied_state():
     """Return {'module', 'package', 'unloaded_module', 'unload_error'} or None when absent."""
     sp = lsys.env_path("LOCACHY_GPU_POWER_STATE", root_path() / STATE_REL)
-    missing = object()
     try:
-        data = locachy_config.read_json_record(sp, default=missing)
+        data = locachy_config.read_json_record(sp, default=None, expect_dict=True)
     except (OSError, ValueError, RecursionError) as exc:
         raise RuntimeError(f"unreadable applied GPU power state {sp}: {exc}") from exc
-    if data is missing:
+    if data is None:
         return None
-    if not isinstance(data, dict):
-        raise RuntimeError(f"unreadable applied GPU power state {sp}: expected JSON object")
     mod, pkg = data.get("module"), data.get("package")
     umod, err = data.get("unloaded_module", ""), data.get("unload_error", "")
     checks = (
@@ -229,7 +226,7 @@ def switch_out(prev, new_module):
     if os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") == "1" and not os.environ.get("LOCACHY_GPU_POWER_RMMOD"):
         print(f"locachy-gpu-power: dry-run: would unload previously applied module {mod} (package {pkg})", flush=True)
         return mod
-    rmmod = lsys.env_str("LOCACHY_GPU_POWER_RMMOD", "rmmod")
+    rmmod = os.environ.get("LOCACHY_GPU_POWER_RMMOD", "rmmod")
     print("+", rmmod, mod, flush=True)
     try:
         res = subprocess.run([rmmod, mod], capture_output=True, text=True)
@@ -266,7 +263,7 @@ def cmd_apply(args):
         return 0
 
     mode = args.mode or lsys.read_rc_layered("gpu_power_mode", root=root) or "auto"
-    dry_run = lsys.env_str("LOCACHY_GPU_POWER_DRY_RUN", "") == "1"
+    dry_run = os.environ.get("LOCACHY_GPU_POWER_DRY_RUN", "") == "1"
     eff = resolve_effective_mode(prof, mode)
     params = next(m["params"] for m in prof["modes"] if m["name"] == eff).split()
     if args.mode:
@@ -296,7 +293,7 @@ def cmd_apply(args):
             shutil.copyfile(here / name, into / name, follow_symlinks=False)
             os.chmod(into / name, 0o644)
     if not dry_run:
-        pkg = lsys.env_str("LOCACHY_GPU_POWER_PKG", "/usr/local/bin/locachy-pkg")
+        pkg = os.environ.get("LOCACHY_GPU_POWER_PKG", "/usr/local/bin/locachy-pkg")
         if os.path.exists(pkg):
             lsys.run_domain_cmd([pkg, "kernel", "headers", "on"])
             if shutil.which("dkms") is None:

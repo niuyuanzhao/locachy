@@ -59,20 +59,11 @@ struct ui_input ui_input_decode(int key, int mods, int list);
 
 /* Clear old hits wholly inside a repainted region on the selected output. */
 void ui_hits_clear_rect(struct ui_rect);
-void ui_scroll_to_entry_arg(int entry, int count, int rows, int *top,
-                            int (*heading_of)(int, void *), void *arg);
 /* Return bytes to display; advance past the line break or wrap whitespace. */
 size_t ui_wrap_cut(const char *text, int cols, size_t max_bytes, size_t *advance);
 /* Strip mnemonic marks (&& is literal); return the first marked ASCII key. */
 int ui_label_mnemonic(const char *label, char *out, size_t size);
 
-enum ui_edit_flags {
-    UI_EDIT_RANGE = 1u << 0, UI_EDIT_PASSWORD = 1u << 1, UI_EDIT_NO_COPY = 1u << 2,
-    UI_EDIT_PASTE = 1u << 3, UI_EDIT_PRIMARY_PASTE = 1u << 4,
-    UI_EDIT_SHIFT_ENTER = 1u << 6, UI_EDIT_READLINE = 1u << 7, UI_EDIT_PATH_WORD = 1u << 8,
-    UI_EDIT_IME = 1u << 9, UI_EDIT_PATH_BYTES = 1u << 10,
-    UI_EDIT_SECRET_LINE = 1u << 11, /* atomic typing, Ctrl+A selects, raw Ctrl+U clears */
-};
 struct ui_edit_spec {
     unsigned flags;
     size_t max_bytes, max_chars; /* zero = no extra limit; size includes the NUL */
@@ -245,7 +236,6 @@ struct ui_prompt {
     int (*on_quit)(void *); /* optional: return 0 to keep the prompt open */
 };
 
-int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size);
 int ui_prompt_ask(const struct ui_prompt *base, const char *title, char *buf, size_t size,
                   unsigned extra_flags);
 
@@ -339,7 +329,7 @@ int ui_pick_strings(const struct ui_pick *base, const char *title,
 
 /* --- Generic interactive form engine --- */
 enum ui_field_kind {
-    UI_FIELD_TEXT,      /* Enter edits text[text_size] via ui_prompt_line */
+    UI_FIELD_TEXT,      /* Enter opens a prompt editing text[text_size] */
     UI_FIELD_TOGGLE,    /* Left/Right/Enter/Space flips *ival (0/1) */
     UI_FIELD_INT,       /* Left/Right steps *ival by step in [min, max]; Enter types value */
     UI_FIELD_CHOICE,    /* Left/Right/Enter cycles *ival in [0, nchoices - 1] */

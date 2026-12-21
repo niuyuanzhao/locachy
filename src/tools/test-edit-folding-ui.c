@@ -49,7 +49,7 @@ static void test_folding_draw_and_navigation(void)
     t->top = buffer_line_start(&t->doc->buf, 3);
     CHECK(fold_action(t, FOLD_CARET, 0, FOLD_CLOSE, 0));
     CHECK(line_of(t->doc, t->cursor) == 2 && line_of(t->doc, t->top) == 2);
-    CHECK(fold_marker(t, 2) == '+' && fold_next(t, 2) == 5 && fold_prev(t, 5) == 2);
+    CHECK(fold_marker(t, 2) == '+' && fold_step(t, 2, 1) == 5 && fold_step(t, 5, -1) == 2);
     t->top = 0;
     draw();
     CHECK(on_screen("while (ready)") >= 0 && on_screen("hidden_needle") < 0);
@@ -101,12 +101,12 @@ static void test_folding_hierarchy(void)
     CHECK(fold_action(t, FOLD_HEADER, 1, FOLD_TOGGLE, 0));
     CHECK(fold_action(t, FOLD_TOP, 0, FOLD_CLOSE, 0));
     CHECK(fold_marker(t, 0) == '+' && fold_marker(t, 1) == '+' && fold_marker(t, 2) == '+');
-    CHECK(fold_line(t, 3) == 0 && fold_next(t, 0) == 9);
+    CHECK(fold_map_line(t, 3, FOLD_TO_HEADER) == 0 && fold_step(t, 0, 1) == 9);
     CHECK(fold_action(t, FOLD_TOP, 0, FOLD_OPEN, 0));
     CHECK(fold_marker(t, 0) == '-' && fold_marker(t, 1) == '+' && fold_marker(t, 2) == '+');
-    CHECK(fold_line(t, 3) == 1);
+    CHECK(fold_map_line(t, 3, FOLD_TO_HEADER) == 1);
     CHECK(fold_action(t, FOLD_HEADER, 1, FOLD_TOGGLE, 0));
-    CHECK(fold_line(t, 3) == 2 && fold_marker(t, 2) == '+');
+    CHECK(fold_map_line(t, 3, FOLD_TO_HEADER) == 2 && fold_marker(t, 2) == '+');
     CHECK(fold_action(t, FOLD_HEADER, 0, FOLD_TOGGLE, 1));
     CHECK(fold_marker(t, 0) == '+' && fold_marker(t, 1) == '+' && fold_marker(t, 2) == '+');
     CHECK(fold_action(t, FOLD_HEADER, 0, FOLD_TOGGLE, 1));
@@ -125,22 +125,22 @@ static void test_folding_mapping_split_and_edit(void)
     CHECK(fold_action(t, FOLD_HEADER, 2, FOLD_TOGGLE, 0));
     size_t visible[] = { 0, 1, 2, 5, 6, 7, 8, 9, 10 };
     for (size_t i = 0; i < sizeof visible / sizeof visible[0]; i++) {
-        CHECK(fold_document_line(t, i) == visible[i]);
-        CHECK(fold_visible_index(t, visible[i]) == i);
+        CHECK(fold_map_line(t, i, FOLD_TO_DOCUMENT) == visible[i]);
+        CHECK(fold_map_line(t, visible[i], FOLD_TO_INDEX) == i);
     }
-    CHECK(fold_visible_index(t, 3) == 2 && fold_visible_index(t, 4) == 2);
+    CHECK(fold_map_line(t, 3, FOLD_TO_INDEX) == 2 && fold_map_line(t, 4, FOLD_TO_INDEX) == 2);
     /* A separate actual editor view of the same doc has independent state. */
     split_direction(1);
     CHECK(nspaces == 2);
     struct tab *other = tab_of(1);
-    CHECK(other && fold_marker(other, 2) == '-' && fold_next(other, 2) == 3);
+    CHECK(other && fold_marker(other, 2) == '-' && fold_step(other, 2, 1) == 3);
     CHECK(fold_marker(t, 2) == '+');
     /* The actual document moved callback adjusts owned range snapshots so
      * an insertion before a fold preserves the matching new grammar node. */
     CHECK(doc_insert(t->doc, 0, "// prefix\n", 10) == 0);
-    CHECK(fold_next(t, 3) == 4); /* dirty tree exposes all lines */
+    CHECK(fold_step(t, 3, 1) == 4); /* dirty tree exposes all lines */
     CHECK(syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
-    CHECK(fold_marker(t, 3) == '+' && fold_next(t, 3) == 6);
+    CHECK(fold_marker(t, 3) == '+' && fold_step(t, 3, 1) == 6);
     CHECK(fold_action(t, FOLD_HEADER, 3, FOLD_TOGGLE, 0));
     CHECK(fold_marker(t, 3) == '-');
     /* Delete the inner region, then no old hidden interval may survive. */
@@ -148,7 +148,7 @@ static void test_folding_mapping_split_and_edit(void)
     CHECK(fold_action(t, FOLD_HEADER, 3, FOLD_TOGGLE, 0));
     doc_remove(t->doc, start, end - start);
     CHECK(syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
-    CHECK(fold_marker(t, 3) == 0 && fold_next(t, 3) == 4);
+    CHECK(fold_marker(t, 3) == 0 && fold_step(t, 3, 1) == 4);
     fold_release(other);
     puts("PASS folding real editor: visible-line bijection, independent split views and actual incremental document edits");
 }
@@ -225,7 +225,7 @@ static void test_folding_recursive_click_data_undo(void)
     folding_position(t, 0);
     keys("x");
     CHECK(syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
-    CHECK(fold_marker(t, 2) == '+' && fold_next(t, 2) == 5);
+    CHECK(fold_marker(t, 2) == '+' && fold_step(t, 2, 1) == 5);
     key('s', KEYS_CTRL);
     CHECK(strstr(file_bytes(at_dir("folding.c")), "hidden_needle();") != NULL);
     key('z', KEYS_CTRL);
@@ -233,7 +233,7 @@ static void test_folding_recursive_click_data_undo(void)
     char *after = text_of(t->doc);
     CHECK(after && strcmp(after, folding_code) == 0);
     free(after);
-    CHECK(fold_marker(t, 2) == '+' && fold_next(t, 2) == 5);
+    CHECK(fold_marker(t, 2) == '+' && fold_step(t, 2, 1) == 5);
     key('z', KEYS_CTRL | KEYS_SHIFT);
     CHECK(syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
     CHECK(byte_at(t->doc, 0) == 'x' && fold_marker(t, 2) == '+');
@@ -257,9 +257,9 @@ static void test_folding_end_of_file(void)
     CHECK(syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
     CHECK(t->doc->buf.lines == 4 && fold_marker(t, 1) == '-');
     CHECK(fold_action(t, FOLD_HEADER, 1, FOLD_TOGGLE, 0));
-    CHECK(fold_next(t, 1) == t->doc->buf.lines && fold_line(t, 3) == 1);
+    CHECK(fold_step(t, 1, 1) == t->doc->buf.lines && fold_map_line(t, 3, FOLD_TO_HEADER) == 1);
     scroll_rows(active, t, 1000);
-    CHECK(fold_line(t, line_of(t->doc, t->top)) == line_of(t->doc, t->top) && line_of(t->doc, t->top) <= 1);
+    CHECK(fold_map_line(t, line_of(t->doc, t->top), FOLD_TO_HEADER) == line_of(t->doc, t->top) && line_of(t->doc, t->top) <= 1);
     draw();
     CHECK(on_screen("void last") >= 0 && on_screen("hidden_last") < 0);
     folding_position(t, 1);

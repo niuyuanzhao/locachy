@@ -464,7 +464,7 @@ int open_normalize(const char *target, char *out, size_t size)
     return snprintf(out, size, "%s", path) < (int)size ? 0 : -1;
 }
 
-/* "program:viewer" is a framebuffer program: a task of its own (base_open);
+/* "program:viewer" is a framebuffer program: a task of its own (base_open_on);
  * so are "program:view", the document viewer as installed (a window of its
  * own from a window), and "program:edit" (from home only). */
 static char task[2][PATH_MAX];
@@ -498,8 +498,9 @@ int open_program(const char *name, const char *target, char *spec, size_t size, 
  * (several: home kept the others). */
 static const char *open_answer = "back viewer";
 static char task_arg2[PATH_MAX]; /* the third word: term's folder (user-shell DIR) */
-void base_open(char *const argv[], char *why, size_t size)
+void base_open_on(const char *screen, char *const argv[], char *why, size_t size)
 {
+    assert(!screen);
     tasks++;
     snprintf(task[0], sizeof task[0], "%s", argv[0]);
     snprintf(task[1], sizeof task[1], "%s", argv[1] ? argv[1] : "");
@@ -544,22 +545,17 @@ static void (*wl_ended)(int finished, void *data);
 static void *wl_ended_data;
 int wl_data_active(void) { return wl_on; }
 uint32_t wl_data_press_serial(void) { return 4242; }
-int wl_data_drag_start(const char *uris, size_t size, uint32_t serial)
+int wl_data_drag_start(const char *uris, size_t size, const char *key, uint32_t serial,
+                       void (*ended)(int finished, void *data), void *data)
 {
-    wl_starts++;
     wl_serial = serial;
     snprintf(wl_uris, sizeof wl_uris, "%.*s", (int)size, uris);
-    return 0;
-}
-int wl_data_drag_start_key(const char *uris, size_t size, const char *key, uint32_t serial,
-                           void (*ended)(int finished, void *data), void *data)
-{
-    wl_key_starts++;
-    wl_serial = serial;
-    snprintf(wl_uris, sizeof wl_uris, "%.*s", (int)size, uris);
-    snprintf(wl_key, sizeof wl_key, "%s", key);
-    wl_ended = ended;
-    wl_ended_data = data;
+    if (key) {
+        wl_key_starts++;
+        snprintf(wl_key, sizeof wl_key, "%s", key);
+        wl_ended = ended;
+        wl_ended_data = data;
+    } else wl_starts++;
     return 0;
 }
 
@@ -808,19 +804,15 @@ int open_set_rule(const char *type, const char *value)
     return 0;
 }
 
-int base_app_open(const char *name, const char *target, char *why, size_t size)
+int base_app_request(const char *verb, const char *name, const char *target, char *why, size_t size)
 {
+    assert(!strcmp(verb, "open") || !strcmp(verb, "open-own-tor"));
     (void)why;
     (void)size;
     opens++;
     snprintf(opened_name, sizeof opened_name, "%s", name);
     snprintf(opened_target, sizeof opened_target, "%s", target);
     return 0;
-}
-
-int base_app_open_own_tor(const char *name, const char *target, char *why, size_t size)
-{
-    return base_app_open(name, target, why, size);
 }
 
 /* scratch/rel; four may be in use at once. */

@@ -135,13 +135,10 @@ static int lock_file(int dir, const char *lockname, int how)
  * held for one read or write. Each checkpoint has its own lock, so windows of
  * different sessions never wait for each other; one session has one writer
  * (its owner, edit_session_own), so the wait on its own lock is a reader's.
- * Files are accessed as the user (file_as_user) from here until unlock_file,
- * also when this fails. */
+ * The caller has already entered the user's credentials. */
 static int locked_file(int create, const char *file, int exclusive, int *dir, int *lock)
 {
     char lockname[FILENAME_SIZE + 8];
-    file_as_user(1);
-    *lock = -1;
     if (snprintf(lockname, sizeof lockname, ".%s.lock", file) >= (int)sizeof lockname) return ENAMETOOLONG;
     int e = session_directory(create, dir);
     if (!e && (*lock = lock_file(*dir, lockname, exclusive ? LOCK_EX : LOCK_SH)) < 0) {
@@ -152,11 +149,11 @@ static int locked_file(int create, const char *file, int exclusive, int *dir, in
     return e;
 }
 
-static void unlock_file(int dir, int lock)
+static int finish_session_io(int dir, int lock, int error)
 {
     if (lock >= 0) close(lock);
     if (dir >= 0) close(dir);
-    file_as_user(0);
+    return file_as_user(0) < 0 ? errno : error;
 }
 
 static int read_checkpoint(int dir, const char *name, char **out, size_t *length, int writing)
@@ -527,9 +524,10 @@ static int load_record(const char *file, int selection, void *out)
     int dir = -1, lock = -1;
     char *data = NULL;
     size_t length = 0;
+    if (file_as_user(1) < 0) return errno;
     int e = locked_file(0, file, 0, &dir, &lock);
     if (!e) e = read_checkpoint(dir, file, &data, &length, 0);
-    unlock_file(dir, lock);
+    e = finish_session_io(dir, lock, e);
     if (!e) e = decode_record(data, length, selection, out);
     free(data);
     return e;
@@ -549,6 +547,7 @@ static int edit_session_write_record(const char *file, void *record, int selecti
     size_t length = strlen(data);
     if (length > EDIT_SESSION_MAX_FILE) { g_free(data); return EFBIG; }
     int dir = -1, lock = -1;
+    if (file_as_user(1) < 0) { e = errno; g_free(data); return e; }
     e = locked_file(1, file, 1, &dir, &lock);
     char *previous = NULL;
     size_t previous_length = 0;
@@ -583,17 +582,17 @@ static int edit_session_write_record(const char *file, void *record, int selecti
                  * itself fails; never unlink the only remaining old copy. */
                 if (have_backup) {
                     if (!renameat(dir, backup, dir, file)) { have_backup = 0; (void)fsync(dir); }
-                    else { free(previous); unlock_file(dir, lock); g_free(data); return e; }
+                    else goto done;
                 } else { (void)unlinkat(dir, file, 0); (void)fsync(dir); }
             }
             (void)unlinkat(dir, temp, 0);
             if (have_backup) { (void)unlinkat(dir, backup, 0); (void)fsync(dir); }
         }
     }
+done:
     free(previous);
-    unlock_file(dir, lock);
     g_free(data);
-    return e;
+    return finish_session_io(dir, lock, e);
 }
 
 static int save_session(const char *name, const struct edit_session_state *state, int clean, int create)
@@ -632,6 +631,7 @@ int edit_session_remove(const char *name)
     char namebuf[FILENAME_SIZE];
     int e = filename(name, "", SESSION_SUFFIX, namebuf);
     if (e) return e;
+    if (file_as_user(1) < 0) return errno;
     int dir = -1, lock = -1;
     e = locked_file(0, namebuf, 1, &dir, &lock);
     if (!e) {
@@ -650,8 +650,7 @@ int edit_session_remove(const char *name)
                     if (renameat(dir, removed, dir, namebuf)) {
                         /* Keep the last copy if a failing filesystem also
                          * rejects rollback. Never unlink it on error. */
-                        unlock_file(dir, lock);
-                        return e;
+                        return finish_session_io(dir, lock, e);
                     }
                     (void)fsync(dir);
                 }
@@ -662,8 +661,7 @@ int edit_session_remove(const char *name)
             }
         }
     }
-    unlock_file(dir, lock);
-    return e;
+    return finish_session_io(dir, lock, e);
 }
 
 /* The owner's claim for the process's lifetime (lock_file, without waiting). */
@@ -674,13 +672,13 @@ int edit_session_own(const char *name, int *fd)
     char lockname[FILENAME_SIZE];
     int e = filename(name, OWNER_PREFIX, OWNER_SUFFIX, lockname);
     if (e) return e;
-    file_as_user(1);
+    if (file_as_user(1) < 0) return errno;
     int dir = -1, owner = -1;
     e = session_directory(1, &dir);
     if (!e && (owner = lock_file(dir, lockname, LOCK_EX | LOCK_NB)) < 0) e = errno == EWOULDBLOCK ? EBUSY : errno;
-    if (dir >= 0) close(dir);
-    file_as_user(0);
+    e = finish_session_io(dir, -1, e);
     if (!e) *fd = owner;
+    else if (owner >= 0) close(owner);
     return e;
 }
 
@@ -722,10 +720,10 @@ int edit_session_list(char ***names, size_t *count)
     if (!names || !count) return EINVAL;
     *names = NULL;
     *count = 0;
-    file_as_user(1);
+    if (file_as_user(1) < 0) return errno;
     int dir = -1;
     int e = session_directory(0, &dir); /* reading the names takes no lock */
-    if (e == ENOENT) { file_as_user(0); return 0; }
+    if (e == ENOENT) return finish_session_io(dir, -1, 0);
     DIR *stream = NULL;
     char **items = NULL;
     size_t n = 0;
@@ -756,8 +754,7 @@ int edit_session_list(char ***names, size_t *count)
         n++;
     }
     if (stream) closedir(stream);
-    if (dir >= 0) close(dir);
-    file_as_user(0);
+    e = finish_session_io(dir, -1, e);
     if (e) edit_session_list_free(items, n);
     else { if (n > 1) qsort(items, n, sizeof(*items), compare_names); *names = items; *count = n; }
     return e;

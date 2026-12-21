@@ -66,13 +66,13 @@ static void idle_power_policy(void)
         seat_requests = sp[0];
         power_phase = POWER_OFF;
         power_barrier = (struct wl_callback *)1;
-        power_cancelled = 0;
+        power_flags = 0;
         assert(send(sp[1], "bar-activity", 12, 0) == 12);
         seat_request();
-        assert(power_cancelled == 1);
+        assert(power_flags == POWER_CANCELLED);
         power_phase = POWER_AWAKE;
         power_barrier = NULL;
-        power_cancelled = 0;
+        power_flags = 0;
         seat_requests = -1;
         close(sp[0]); close(sp[1]);
     }

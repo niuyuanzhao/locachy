@@ -3,10 +3,6 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#ifdef SETTINGS_COMMAND_OUTPUT
-/* A unit test replaces the command runner: no process runs (run_command_status). */
-#define SETTINGS_RUNNER_REPLACED 1
-#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -200,6 +196,11 @@ static void find_machines(void)
     }
 }
 
+static int step_wrap(int index, int n, int dir)
+{
+    return dir ? (index + (dir > 0 ? 1 : n - 1)) % n : index;
+}
+
 /* Ensure languages[] is loaded, step by dir (0 = current), and return its display name via *out_idx. */
 static const char *settings_language_step(int dir, int *out_idx)
 {
@@ -217,7 +218,7 @@ static const char *settings_language_step(int dir, int *out_idx)
     const char *l = base_language();
     int idx = 0;
     for (int i = 1; i < nlanguages; i++) if (!strncmp(l, languages[i], strlen(languages[i]))) { idx = i; break; }
-    if (dir) idx = (idx + (dir < 0 ? nlanguages - 1 : 1)) % nlanguages;
+    idx = step_wrap(idx, nlanguages, dir);
     if (out_idx) *out_idx = idx;
     const char *code = languages[idx];
     if (!code[0]) return "English";
@@ -378,6 +379,7 @@ static char winmaint_disk_cfg[40], winmaint_resolved[40];
 static struct storage_disk winmaint_cands[MAX_STORAGE_DISKS];
 static int nwinmaint_cands;
 static int tb_sync_job;
+static const char tb_sync_failed[] = N_("Saved, but could not refresh Thunderbolt filter: %s");
 static int cpu_opt_auto = -1; /* 1 auto native ISA, 0 baseline; -1 unset (read from /usr/local/lib/locachy/cpu) */
 /* rc.conf power_profile: CPU energy preference and ACPI platform profile. */
 enum { PPROF_AUTO, PPROF_POWER, PPROF_BALANCED, PPROF_PERF, NPPROFS };
@@ -533,25 +535,12 @@ static int job_progress_id;
 static double job_progress_at = -100.0;
 static char job_progress_buf[112];
 static int tpm_lang_dirty, users_lang_dirty;
-static void refresh_brightness(void);
 enum static_text_id { ST_NONE, ST_CLASH_HOST, ST_HOSTNAME, ST_ZONE, ST_CATALOG, ST_CPU, ST_CPU_LEVEL,
                       ST_CLOUD, ST_TERMINAL, ST_BOOT_MADE };
 static void load_static_text(enum static_text_id);
-static void invalidate_translated_caches(void);
 
 /* Above the range of the pickers' item indices. */
 #define SETTINGS_HIT_BACK 10000
-
-static int settings_back_button(int row)
-{
-    /* TRANSLATORS: Esc is the Esc key; keep it. */
-    return ui_button(2, row, _("Esc: back"), SETTINGS_HIT_BACK);
-}
-
-static int settings_back_clicked(const struct pointer_event *e)
-{
-    return e->button == BTN_LEFT && e->pressed && ui_hit_at(e->col, e->row) == SETTINGS_HIT_BACK;
-}
 
 /* TRANSLATORS: Up/Down, Enter, Left, Tab, /, F1 and Ctrl+Q are key names; keep them. */
 static const char default_notice[] = N_("Up/Down: choose   Enter: change or open   Left/Tab: categories   "
@@ -781,7 +770,7 @@ static void load_monitors(void)
     }
 }
 
-static int save_monitors(void)
+static int save_monitors(int announce)
 {
     struct monitor_profile_entry entries[MAX_MONITORS];
     int anchor = monitor_anchor(), count = 0;
@@ -799,22 +788,19 @@ static int save_monitors(void)
     }
     struct monitor_identity now[MAX_MONITORS];
     int nnow = monitor_profiles_connected(now, MAX_MONITORS);
-    if (nnow != count) return -1;
+    if (nnow != count) goto failed;
     for (int i = 0; i < count; i++) {
         int present = 0;
         for (int j = 0; j < nnow; j++) present |= !strcmp(entries[i].identity.connector, now[j].connector) &&
             !strcmp(entries[i].identity.fingerprint, now[j].fingerprint);
-        if (!present) return -1; /* a cable changed while the form was open */
+        if (!present) goto failed; /* a cable changed while the form was open */
     }
-    if (monitor_profiles_save(entries, count) < 0) return -1;
+    if (monitor_profiles_save(entries, count) < 0) goto failed;
+    if (announce) set_notice(_("Saved; the shared display applies the layout when it is shown."));
     return 0;
-}
-
-static int monitor_saved(void)
-{
-    if (save_monitors() < 0) { noticef(_("Cannot save %s."), MONITOR_PROFILES_CONF); return 0; }
-    set_notice(_("Saved; the shared display applies the layout when it is shown."));
-    return 1;
+failed:
+    if (announce) noticef(_("Cannot save %s."), MONITOR_PROFILES_CONF);
+    return -1;
 }
 
 /* Keep the desktop's touch mapping and input preferences in the shared renderer. */
@@ -1157,7 +1143,10 @@ static const struct setting_option gsp_options[] = {
     { .value = NVGSP_AUTO, .wire = "auto", .label = N_("Auto") }, { .value = NVGSP_OFF, .wire = "off", .label = N_("Off") }, { .value = NVGSP_ON, .wire = "on", .label = N_("On") },
     { .value = NVGSP_OFF, .wire = "0" }, { .value = NVGSP_ON, .wire = "1" },
 };
-static const struct setting_option cpu_options[] = { { .value = 1, .wire = "auto" }, { .value = 0, .wire = "baseline" } };
+static const struct setting_option cpu_options[] = {
+    { 0, "baseline", N_("baseline (%s)"), N_("Saved portable baseline ISA; press Enter to rebuild LOCachy now.") },
+    { 1, "auto", N_("auto (%s)"), N_("Saved native CPU auto-optimization; press Enter to rebuild LOCachy now.") },
+};
 static const struct setting_option clicks_options[] = {
     { .value = CLICKS_TAP, .label = N_("tap and press") }, { .value = CLICKS_PRESS, .wire = "press", .label = N_("press only") },
     { .value = CLICKS_POINTING, .wire = "pointing", .label = N_("pointing only") },
@@ -1208,6 +1197,7 @@ enum {
     RB_PERIPH_SVC, RB_PERIPH_CAM, RB_ZRAM, RB_BLANK, RB_SSH_PASSWORD,
     RB_TNET, RB_COMPUTE, RB_COMPUTE_TB, RB_COMPUTE_GPU, RB_NOTES_DND,
     RB_SEARCH_SVC, RB_SEARCH_DOCS, RB_NTP, RB_BOOT, RB_UPDATE_APPLY, RB_KERNEL_SWAP,
+    RB_CIRC_WIDTH, RB_CIRC_DWELL, RB_EXTD_CHOOSE_SECONDS, RB_OSK_HEIGHT, RB_BLANK_AFTER, RB_LOCK_AFTER, RB_LOCK_GRACE, RB_WINMAINT, RB_RANK_AUTO, RB_CPU_OPT,
 };
 static const struct rc_binding rc_bindings[] = {
     [RB_CLICKS] = { .key = "touchpad_clicks", .type = RC_ENUM, .target = &clicks, .options = clicks_options, .count = sizeof clicks_options / sizeof *clicks_options, .def = CLICKS_TAP },
@@ -1247,6 +1237,16 @@ static const struct rc_binding rc_bindings[] = {
     [RB_BOOT] = { .key = "boot_verbose", .type = RC_TOKEN, .target = &boot_verbose, .write = { NULL, "1" }, .labels = { N_("hidden (quiet)"), N_("shown") } },
     [RB_UPDATE_APPLY] = { .key = "update_apply", .type = RC_ENUM, .target = &update_apply, .options = update_apply_options, .count = sizeof update_apply_options / sizeof *update_apply_options },
     [RB_KERNEL_SWAP] = { .key = "kernel_swap", .type = RC_ENUM, .target = &kernel_swap, .options = kernel_swap_options, .count = sizeof kernel_swap_options / sizeof *kernel_swap_options },
+    [RB_CIRC_WIDTH] = { .key = "touchpad_circular_width", .type = RC_INT, .target = &circular_width, .flags = RC_MACHINE | RC_KEEP, .def = CIRCULAR_WIDTH_DEFAULT, .min = 1, .max = 50, .seen = &circular_width_set },
+    [RB_CIRC_DWELL] = { .key = "touchpad_circular_dwell", .type = RC_INT, .target = &circular_delay, .flags = RC_MACHINE | RC_KEEP, .def = CIRCULAR_DELAY_DEFAULT, .max = 2000, .seen = &circular_delay_set },
+    [RB_EXTD_CHOOSE_SECONDS] = { .key = extd_choose_key, .type = RC_INT, .target = &extd_choose_seconds, .flags = RC_STRICT | RC_EXTD_LOBBY, .max = EXTDISPLAY_CHOOSE_SECONDS_MAX, .def = EXTDISPLAY_CHOOSE_SECONDS_DEFAULT },
+    [RB_OSK_HEIGHT] = { .key = "osk_height", .type = RC_INT, .target = &osk_row_height, .flags = RC_CLAMP, .def = OSK_ROW_HEIGHT_DEF, .min = OSK_ROW_HEIGHT_MIN, .max = OSK_ROW_HEIGHT_MAX },
+    [RB_BLANK_AFTER] = { .key = "blank_after", .type = RC_INT, .target = &blank_after, .def = DEFAULT_BLANK_AFTER, .min = 1, .max = MAX_BLANK_AFTER, .digits = 5 },
+    [RB_LOCK_AFTER] = { .key = "lock_after", .type = RC_INT, .target = &lock_after, .flags = RC_CLAMP, .max = INT_MAX },
+    [RB_LOCK_GRACE] = { .key = "lock_grace", .type = RC_INT, .target = &lock_grace, .def = 5, .max = 900, .digits = 5 },
+    [RB_WINMAINT] = { .key = "winmaint_size_gib", .type = RC_INT, .target = &winmaint_size_gib, .flags = RC_KEEP | RC_SKIP_EMPTY, .min = 40, .max = 4096, .digits = 4 },
+    [RB_RANK_AUTO] = { .key = "repos_rank_days", .type = RC_DOUBLE, .target = &repos_rank_days, .def = 1, .max = 3650 },
+    [RB_CPU_OPT] = { .key = "cpu_opt", .type = RC_ENUM, .target = &cpu_opt_auto, .options = cpu_options, .count = sizeof cpu_options / sizeof *cpu_options, .def = -1 },
     { .key = "pointer_accel", .type = RC_SCALED_INT, .target = &ptr_accel, .flags = RC_MACHINE | RC_SAVE, .def = PTR_ACCEL_DEFAULT },
     { .key = "hibernate_after", .type = RC_INT, .target = &hib_after, .flags = RC_MACHINE | RC_SAVE, .def = HIB_AFTER_DEFAULT },
     { .key = "lid_holdoff", .type = RC_INT, .target = &rc_lid_holdoff, .flags = RC_MACHINE | RC_SAVE | RC_KEEP | RC_SKIP_EMPTY, .def = LID_HOLDOFF_DEFAULT, .max = 120 },
@@ -1264,7 +1264,6 @@ static const struct rc_binding rc_bindings[] = {
     { .key = "key_tablet", .type = RC_STRING, .target = tablet_key, .size = sizeof tablet_key }, { .key = "internal_input", .type = RC_STRING, .target = internal_input_cfg, .size = sizeof internal_input_cfg },
     { .key = "key_ime", .type = RC_STRING, .target = ime_keys[0], .size = sizeof ime_keys[0] }, { .key = "key_ime_cn", .type = RC_STRING, .target = ime_keys[1], .size = sizeof ime_keys[1] }, { .key = "key_ime_raw", .type = RC_STRING, .target = ime_keys[2], .size = sizeof ime_keys[2] }, { .key = "key_ime_width", .type = RC_STRING, .target = ime_keys[3], .size = sizeof ime_keys[3] },
     { .key = "display_card", .type = RC_STRING, .target = display_card_cfg, .size = sizeof display_card_cfg, .empty = "auto", .flags = RC_MACHINE }, { .key = "extdisplay_card", .type = RC_STRING, .target = extdisplay_card_cfg, .size = sizeof extdisplay_card_cfg, .empty = "auto", .flags = RC_MACHINE },
-    { .key = extd_choose_key, .type = RC_INT, .target = &extd_choose_seconds, .flags = RC_STRICT | RC_EXTD_LOBBY, .max = EXTDISPLAY_CHOOSE_SECONDS_MAX, .def = EXTDISPLAY_CHOOSE_SECONDS_DEFAULT },
     { .key = extd_host_key, .type = RC_STRING, .target = extd_default_host, .size = sizeof extd_default_host, .flags = RC_EXTD_LOBBY },
     { .key = "compute_default_env", .type = RC_STRING, .target = compute_default_env, .size = sizeof compute_default_env }, { .key = "compute_storage", .type = RC_STRING, .target = compute_storage_cfg, .size = sizeof compute_storage_cfg, .skip = "none", .flags = RC_STORAGE },
     { .key = "gpu_power_method", .type = RC_STRING, .target = gpu_power_method, .size = sizeof gpu_power_method, .flags = RC_MACHINE }, { .key = "gpu_power_mode", .type = RC_STRING, .target = gpu_power_mode, .size = sizeof gpu_power_mode, .empty = "auto", .flags = RC_GPU_POWER | RC_MACHINE }, { .key = "face_dlib", .type = RC_STRING, .target = face_dlib, .size = sizeof face_dlib },
@@ -1281,19 +1280,10 @@ static const struct rc_binding rc_bindings[] = {
     { .key = "nvidia_powerd", .type = RC_TOKEN, .target = &nvidia_powerd_on, .flags = RC_GPU_POWER | RC_MACHINE },
     { .key = "battery_charge_adaptive", .type = RC_TOKEN, .target = &rc_bat_adaptive },
 
-    { .key = "osk_height", .type = RC_INT, .target = &osk_row_height, .flags = RC_CLAMP, .def = OSK_ROW_HEIGHT_DEF, .min = OSK_ROW_HEIGHT_MIN, .max = OSK_ROW_HEIGHT_MAX },
     { .key = "battery_charge_start", .type = RC_INT, .target = &rc_bat_start, .flags = RC_KEEP | RC_SKIP_EMPTY, .max = 99 },
     { .key = "battery_charge_end", .type = RC_INT, .target = &rc_bat_end, .flags = RC_KEEP | RC_SKIP_EMPTY, .min = 20, .max = 100 },
     { .key = "ssh_port", .type = RC_INT, .target = &ssh_port, .flags = RC_KEEP | RC_STRICT, .def = 22, .min = 1, .max = 65535 },
-    { .key = "touchpad_circular_width", .type = RC_INT, .target = &circular_width, .flags = RC_MACHINE | RC_KEEP, .def = CIRCULAR_WIDTH_DEFAULT, .min = 1, .max = 50, .seen = &circular_width_set },
-    { .key = "touchpad_circular_dwell", .type = RC_INT, .target = &circular_delay, .flags = RC_MACHINE | RC_KEEP, .def = CIRCULAR_DELAY_DEFAULT, .max = 2000, .seen = &circular_delay_set },
-    { .key = "lock_after", .type = RC_INT, .target = &lock_after, .flags = RC_CLAMP, .max = INT_MAX },
-    { .key = "lock_grace", .type = RC_INT, .target = &lock_grace, .def = 5, .max = 900, .digits = 5 },
-    { .key = "blank_after", .type = RC_INT, .target = &blank_after, .def = DEFAULT_BLANK_AFTER, .min = 1, .max = MAX_BLANK_AFTER, .digits = 5 },
-    { .key = "winmaint_size_gib", .type = RC_INT, .target = &winmaint_size_gib, .flags = RC_KEEP | RC_SKIP_EMPTY, .min = 40, .max = 4096, .digits = 4 },
-    { .key = "repos_rank_days", .type = RC_DOUBLE, .target = &repos_rank_days, .def = 1, .max = 3650 },
     { .key = "battery_charge_full_until", .type = RC_INT64, .target = &rc_bat_full_until },
-    { .key = "cpu_opt", .type = RC_ENUM, .target = &cpu_opt_auto, .options = cpu_options, .count = sizeof cpu_options / sizeof *cpu_options, .def = -1 },
 
 };
 
@@ -1378,17 +1368,9 @@ static void on_rc(const char *key, const char *value, void *arg)
     }
 }
 
-static void rc_reset_defaults(int mask)
-{
-    for (size_t i = 0; i < sizeof rc_bindings / sizeof *rc_bindings; i++) {
-        const struct rc_binding *b = &rc_bindings[i];
-        if (!(b->flags & mask)) continue;
-        on_rc(b->key, NULL, NULL);
-        if (b->seen) *b->seen = 0;
-    }
-}
+enum rc_policy_source { RC_POLICY_DEFAULTS, RC_POLICY_LAYERED };
 
-static void reload_rc_policy(int mask)
+static void read_rc_policy(int mask, enum rc_policy_source source)
 {
     struct conf_field fields[sizeof rc_bindings / sizeof *rc_bindings];
     char values[sizeof fields / sizeof *fields][sizeof tor_front + 32];
@@ -1396,18 +1378,17 @@ static void reload_rc_policy(int mask)
     for (size_t i = 0; i < sizeof rc_bindings / sizeof *rc_bindings; i++) {
         const struct rc_binding *b = &rc_bindings[i];
         if (!(b->flags & mask)) continue;
-        fields[n] = (struct conf_field){ b->key, values[n], sizeof values[n], 0 };
-        n++;
+        if (source == RC_POLICY_DEFAULTS) {
+            on_rc(b->key, NULL, NULL);
+            if (b->seen) *b->seen = 0;
+        } else {
+            fields[n] = (struct conf_field){ b->key, values[n], sizeof values[n], 0 };
+            n++;
+        }
     }
+    if (source == RC_POLICY_DEFAULTS) return;
     if (rc_read_fields(fields, n) < 0) return;
     for (size_t i = 0; i < n; i++) on_rc(fields[i].name, fields[i].found ? fields[i].out : NULL, NULL);
-}
-
-static int js_string(struct json_object *obj, const char *key, char *out, size_t size)
-{
-    const char *s = jobj_str(obj, key, NULL);
-    base_copy_z(out, size, s);
-    return s != NULL;
 }
 
 /* The packages installed, from pacman's local database: an entry NAME-VERSION-RELEASE each (neither of the  */
@@ -1543,8 +1524,8 @@ static void load_modules(void)
         if (nmodule_tab >= MAX_MODULES || !json_object_is_type(entry, json_type_object) || strlen(id) >= sizeof m->id) continue;
         memset(m, 0, sizeof *m);
         base_copy_z(m->id, sizeof m->id, id);
-        js_string(entry, "description", m->description, sizeof m->description);
-        js_string(entry, "fontconfig_lang", m->fontconfig_lang, sizeof m->fontconfig_lang);
+        base_copy_z(m->description, sizeof m->description, jobj_str(entry, "description", NULL));
+        base_copy_z(m->fontconfig_lang, sizeof m->fontconfig_lang, jobj_str(entry, "fontconfig_lang", NULL));
         m->npackages = js_words(jobj_arr(entry, "packages"), m->packages, MODULE_PKG_MAX, sizeof m->packages[0]);
         m->nrequires = js_words(jobj_arr(entry, "requires"), m->requires, MODULE_REQ_MAX, sizeof m->requires[0]);
         struct json_object *rc = jobj_obj(entry, "rc");
@@ -1692,18 +1673,23 @@ static int tor_choice(void)
     return !tor_on ? 0 : strcmp(tor_front, "bridges") == 0 ? 2 : 1;
 }
 
-static void command_output(char *const argv[], char *buf, size_t size);
+enum settings_run_mode { RUN_STDOUT, RUN_MERGED, RUN_MERGED_TRIM, RUN_SPLIT_TRIM, RUN_ERROR_FALLBACK, RUN_MERGED_TAIL };
+static int settings_run(char *const argv[], const char *input, char *out, size_t size,
+                        char *err, size_t err_size, int timeout, enum settings_run_mode mode);
 static void poll_settings_jobs(const int *only);
-static int submit_job(const char *kind, const char *const args[], int *slot, const char *failed, const char *subject);
+static int submit_job(const char *kind, const char *const args[], int *slot, const char *failed, const char *subject, const char *queued);
+static const char *job_wait_text(const int *slot);
 static int job_waiting(const int *slot);
 
-static struct json_object *status_json(const char *path, char *buf, size_t size)
+static struct json_object *status_json(const char *path, char *buf, size_t size, int require_success_ms)
 {
     if (access(path, X_OK) != 0) return NULL;
     char *const argv[] = { (char *)path, "status", "--json", NULL };
     buf[0] = '\0';
-    command_output(argv, buf, size);
-    return jobj_parse_object(buf);
+    int rc = settings_run(argv, NULL, buf, size, NULL, 0,
+                          require_success_ms ? require_success_ms : 1500,
+                          require_success_ms ? RUN_MERGED : RUN_STDOUT);
+    return require_success_ms && rc != 0 ? NULL : jobj_parse_object(buf);
 }
 
 static char tpm_summary[160] = "-", sb_summary[160] = "-", hsi_summary[96] = "-";
@@ -1712,7 +1698,7 @@ static int tpm_pending, tpm_bound, tpm_job;
 static void load_tpm_status(void)
 {
     char buf[4096] = "";
-    struct json_object *root = status_json("/usr/local/bin/locachy-tpm", buf, sizeof buf), *v;
+    struct json_object *root = status_json("/usr/local/bin/locachy-tpm", buf, sizeof buf, 0), *v;
     if (!root) {
         base_copy_z(tpm_summary, sizeof tpm_summary, "-");
         if (buf[0]) { tpm_bound = tpm_pending = 0; base_copy_z(sb_summary, sizeof sb_summary, "-"); }
@@ -1771,7 +1757,7 @@ static void load_hsi(void)
     hsi_loaded = 1;
     if (access(FWUPDMGR, X_OK) != 0) { base_copy_z(hsi_summary, sizeof hsi_summary, _("fwupd is not installed")); return; }
     char *const argv[] = { FWUPDMGR, "security", "--no-unreported-check", "--no-security-fix", "--no-reboot-check", NULL };
-    command_output(argv, buf, sizeof buf);
+    (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
     const char *id = strstr(buf, "HSI:");
     if (id) snprintf(hsi_summary, sizeof hsi_summary, "%.*s", (int)strcspn(id, "\033\r\n"), id);
     else base_copy_z(hsi_summary, sizeof hsi_summary, _("Enter: fwupd's report"));
@@ -1786,7 +1772,7 @@ static void load_duress_status(void)
     duress_pw_set = duress_luks = 0;
     if (access(LOCACHY_DURESS, X_OK) != 0) return;
     char *const argv[] = { LOCACHY_DURESS, "status", NULL };
-    command_output(argv, buf, sizeof buf);
+    (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
     if (sscanf(buf, "%15s %15s", word[0], word[1]) == 2) {
         duress_pw_set = strcmp(word[0], "set") == 0;
         duress_luks = strcmp(word[1], "luks") == 0;
@@ -1819,7 +1805,7 @@ static void load_fingers(void)
     char buf[2048];
     if (!module_id_installed("fprintd") || !user) { base_copy_z(fp_enrolled, sizeof fp_enrolled, user ? "-" : _("no user (uid 1000)")); return; }
     char *const argv[] = { "/usr/bin/fprintd-list", (char *)user, NULL };
-    command_output(argv, buf, sizeof buf);
+    (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
     if (strstr(buf, "found 0 devices") || strstr(buf, "No devices")) {
         base_copy_z(fp_enrolled, sizeof fp_enrolled, _("no fingerprint reader found"));
         return;
@@ -1844,10 +1830,9 @@ static int security_submit(const char *policy, const char *value, const char *qu
 {
     const char *set[] = { "set", policy, value, NULL };
     const char *remove[] = { "remove-duress", NULL };
-    if (job_waiting(&security_job)) return 0;
-    if (submit_job("security-policy", policy ? set : remove, &security_job, _("Not changed: %s"), NULL) < 0) return 0;
+    if (submit_job("security-policy", policy ? set : remove, &security_job, _("Not changed: %s"), NULL,
+                   queued ? queued : _("Security change queued; it shows here once applied.")) < 0) return 0;
     security_done = done;
-    set_notice(queued ? queued : _("Security change queued; it shows here once applied."));
     return 1;
 }
 
@@ -1882,7 +1867,7 @@ struct face_cam {
     char stable[160]; /* its /dev/v4l link (the tool's stable_path), else path */
     int ir;
 };
-static struct face_cam face_cams[16]; /* capture cameras cached by load_face_camera / next_face_camera */
+static struct face_cam face_cams[16]; /* capture cameras cached by the camera picker */
 static int nface_cams;
 
 /* Capability enumeration only: painting settings never starts streaming. */
@@ -1890,7 +1875,7 @@ static int face_cameras(struct face_cam *out, int max)
 {
     char buf[8192], *save;
     char *const argv[] = { FACE_CAMERA_TOOL, "list", NULL };
-    command_output(argv, buf, sizeof buf);
+    (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
     int n = 0;
     for (char *line = strtok_r(buf, "\n", &save); line && n < max; line = strtok_r(NULL, "\n", &save)) {
         char *candidate = strchr(line, '\t');
@@ -1948,15 +1933,6 @@ static int face_camera_index(const struct face_cam *cams, int ncams)
 }
 
 /* Selection is a preview; Enter tests it before howdy saves the choice. */
-static int next_face_camera(int dir)
-{
-    nface_cams = face_cameras(face_cams, 16);
-    if (nface_cams == 0) return -1;
-    int to = (face_camera_index(face_cams, nface_cams) + 1 + dir + nface_cams + 1) % (nface_cams + 1);
-    base_copy_z(face_choice, sizeof face_choice, to ? face_cams[to - 1].stable : "");
-    return 0;
-}
-
 static char face_models[160]; /* howdy -U USER list: how many, or why none */
 
 static void load_face_models(void)
@@ -1965,7 +1941,7 @@ static void load_face_models(void)
     char buf[4096];
     if (!module_complete(module_find("howdy")) || !user) { snprintf(face_models, sizeof face_models, "-"); return; }
     char *const argv[] = { HOWDY, "-U", (char *)user, "list", NULL };
-    command_output(argv, buf, sizeof buf);
+    (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
     /* A table: a header, then a line for each model ("ID  Date  Label"). */
     int models = 0;
     for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
@@ -2027,8 +2003,15 @@ static int run_in_term_tool(char *const argv[], const char *script, const char *
 
 struct term_tool {
     char *const *argv;
-    const char *script, *words, *check, *name, *ok, *fail;
+    const char *script, *words, *back, *status_fmt, *check, *name, *ok, *fail;
     void (*refresh)(void);
+    void (*done)(int);
+    void (*refresh_arg)(int);
+    int arg;
+    const char *subject;
+    int status_notice, notice_first;
+    int (*allow)(void);
+    enum static_text_id cache;
 };
 
 static int run_term_spec(const struct term_tool *t)
@@ -2037,11 +2020,26 @@ static int run_term_spec(const struct term_tool *t)
         noticef(_("%s is not installed."), t->name);
         return 0;
     }
-    int st = run_in_term_tool(t->argv, t->script, t->words, NULL, NULL);
-    if (t->refresh) t->refresh();
+    if (t->allow && !t->allow()) return 0;
+    int st = run_in_term_tool(t->argv, t->script, t->words, t->back, t->status_fmt);
+    if (t->refresh && !t->notice_first) t->refresh();
+    if (t->refresh_arg) t->refresh_arg(t->arg);
+    if (t->cache) load_static_text(t->cache);
     const char *msg = st == 0 ? t->ok : t->fail;
-    if (msg) set_notice(_(msg));
+    if (msg) {
+        if (t->subject) noticef(_(msg), t->subject, st);
+        else if (t->status_notice) noticef(_(msg), st);
+        else set_notice(_(msg));
+    }
+    if (t->done) t->done(st);
+    if (t->refresh && t->notice_first) t->refresh();
     return 1;
+}
+
+static void face_camera_test_done(void)
+{
+    face_choice_loaded = 0;
+    load_face_camera();
 }
 
 static void test_face_camera(void)
@@ -2053,11 +2051,9 @@ static void test_face_camera(void)
     }
     char *const auto_cam[] = { FACE_CAMERA_TOOL, "auto", "--user", (char *)user, "--apply", "--interactive", NULL };
     char *const test_cam[] = { FACE_CAMERA_TOOL, "test", face_choice, "--user", (char *)user, "--apply", "--interactive", NULL };
-    int status = in_term(face_choice[0] ? test_cam : auto_cam);
-    face_choice_loaded = 0;
-    load_face_camera();
-    set_notice(status == 0 ? _("Camera tested and saved through howdy.") :
-        _("Camera test or save failed; check the reported result."));
+    run_term_spec(&(const struct term_tool){ .argv = face_choice[0] ? test_cam : auto_cam,
+        .ok = N_("Camera tested and saved through howdy."), .fail = N_("Camera test or save failed; check the reported result."),
+        .refresh = face_camera_test_done });
 }
 
 /* The manifest is the headers switch; installed state may lag a failed job. */
@@ -2081,7 +2077,7 @@ static void load_kernel_choices(void)
 {
     char buf[8192], *save;
     char *const argv[] = { "/usr/local/bin/locachy-pkg", "kernel", "list", NULL };
-    command_output(argv, buf, sizeof buf);
+    (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
     nkernel_choices = 1; kernel_choice = 0;
     base_copy_z(kernel_choices[0], sizeof kernel_choices[0], boot_kernel);
     for (char *s = strtok_r(buf, "\n", &save); s && nkernel_choices < 64; s = strtok_r(NULL, "\n", &save))
@@ -2103,14 +2099,13 @@ static void start_pkg_job(const char *action, const char *package)
     static const struct base_label kinds[] = {
         { "install", "pkg-install" }, { "remove", "pkg-remove" }, { "swap", "pkg-swap" }, { "sync", "pkg-sync" },
     };
-    char list[sizeof pkg_name], why[256] = "", *args[65];
+    char list[sizeof pkg_name], *args[65];
     const char *kind = NULL;
-    int n = 0, id = 0, position = 0;
+    int n = 0;
     base_copy_z(list, sizeof list, package);
     char *w = strtok(list, " ");
     for (; w && n < 64; w = strtok(NULL, " ")) args[n++] = w;
-    if (w) base_copy_z(why, sizeof why, "more than 64 packages");
-    else {
+    if (!w) {
         args[n] = NULL;
         kind = base_label_lookup(kinds, sizeof kinds / sizeof *kinds, action, NULL);
         if (!strcmp(action, "kernel") && n == 2) {
@@ -2118,11 +2113,11 @@ static void start_pkg_job(const char *action, const char *package)
             args[0] = args[1]; args[1] = NULL;
         } else if (!strcmp(action, "rebuild")) kind = "locachy-rebuild";
     }
-    pkg_job = kind && jobs_submit(kind, (const char *const *)args, &id, &position, why, sizeof why) == 0 ? id : 0;
-    if (!pkg_job) say("settings: locachy-pkg %s %s: %s", action, package, why[0] ? why : "not a job");
     base_copy_z(pkg_action, sizeof pkg_action, action);
     base_copy_z(pkg_name, sizeof pkg_name, package);
     pkg_module[0] = '\0';
+    if (!kind) say("settings: locachy-pkg %s %s: %s", action, package, w ? "more than 64 packages" : "not a job");
+    if (!kind || submit_job(kind, (const char *const *)args, &pkg_job, NULL, NULL, NULL) < 0) pkg_job = 0;
 }
 
 enum component_policy { COMPONENT_PACKAGE, COMPONENT_SERVICE, COMPONENT_TAILSCALE,
@@ -2253,19 +2248,18 @@ static void job_progress(int id, char *out, size_t size)
 }
 
 static int repos_job;
-static const char *pkg_title(void);
 static void load_repos(void);
 
 /* Job progress / completion helpers */
 static int pkg_busy_notice(void)
 {
-    if (!pkg_job && !repos_job) return 0;
-    if (repos_job) set_notice(_("Wait: the repositories' job is still running."));
-    else if (pkg_name[0] && (!strcmp(pkg_action, "install") || !strcmp(pkg_action, "swap") || !strcmp(pkg_action, "remove")))
+    if (job_waiting(&repos_job)) return 1;
+    if (!pkg_job) return 0;
+    if (pkg_name[0] && (!strcmp(pkg_action, "install") || !strcmp(pkg_action, "swap") || !strcmp(pkg_action, "remove")))
         noticef(!strcmp(pkg_action, "install") ? _("Wait: %s is still being installed.") :
                 !strcmp(pkg_action, "swap") ? _("Wait: %s is still being switched.") :
                 _("Wait: %s is still being removed."), pkg_title());
-    else set_notice(_("Wait: a package job is still running."));
+    else (void)job_waiting(&pkg_job);
     return 1;
 }
 
@@ -2278,26 +2272,16 @@ static void pkg_done(const struct jobs_row *r, const char *log, int st)
     module_font_present = -1;
     opt_cache_dirty = static_text_dirty = 1;
     if (!strcmp(pkg_module, "ime") || !strcmp(pkg_module, "ime-zh")) base_signal_programs("locachy-bar", SIGHUP);
-    if (!strcmp(pkg_action, "rebuild")) {
-        if (ok) set_notice(_("LOCachy rebuilt with the selected CPU optimization."));
-        else noticef(_("LOCachy rebuild did not finish; see %s."), log);
-        return;
-    }
-    if (!strcmp(pkg_action, "kernel")) {
-        base_copy_z(boot_kernel, sizeof boot_kernel, "linux-cachyos-bore");
-        rc_read(on_rc, NULL);
-        load_kernel_state();
-        load_kernel_choices();
-        if (ok) set_notice(_("Kernel package choice applied."));
-        else noticef(_("Kernel package choice did not finish; see %s."), log);
-        return;
-    }
-    if (!strcmp(pkg_action, "apply") || !strcmp(pkg_action, "plan") || !strcmp(pkg_action, "sync")) {
-        rc_read(on_rc, NULL);
-        load_repos(); load_kernel_state(); load_kernel_choices();
-        load_fingers(); load_faces(); load_tpm_status(); load_duress_status();
-        if (strcmp(pkg_action, "plan") != 0)
-            noticef(ok ? _("Package update finished.") : _("Package update did not finish; see %s."), log);
+    int kernel = !strcmp(pkg_action, "kernel"), rebuild = !strcmp(pkg_action, "rebuild");
+    int plan = !strcmp(pkg_action, "plan"), update = plan || !strcmp(pkg_action, "apply") || !strcmp(pkg_action, "sync");
+    if (kernel || rebuild || update) {
+        if (kernel) base_copy_z(boot_kernel, sizeof boot_kernel, "linux-cachyos-bore");
+        if (!rebuild) { rc_read(on_rc, NULL); if (update) load_repos(); load_kernel_state(); load_kernel_choices(); }
+        if (update) { load_fingers(); load_faces(); load_tpm_status(); load_duress_status(); }
+        if (!plan) noticef(ok ? kernel ? _("Kernel package choice applied.") : rebuild ?
+            _("LOCachy rebuilt with the selected CPU optimization.") : _("Package update finished.") :
+            kernel ? _("Kernel package choice did not finish; see %s.") : rebuild ?
+            _("LOCachy rebuild did not finish; see %s.") : _("Package update did not finish; see %s."), log);
         return;
     }
     if (!strcmp(pkg_module, "fprintd")) load_fingers();
@@ -2325,7 +2309,7 @@ static void load_repos(void)
 {
     char out[1024], *cur = out, *f[3];
     char *const cmd[] = { LOCACHY_REPOS, "status", NULL };
-    command_output(cmd, out, sizeof out);
+    (void)settings_run(cmd, NULL, out, sizeof out, NULL, 0, 1500, RUN_STDOUT);
     repo_ranked[0] = repo_next[0] = repo_keyring[0] = '\0';
     for (int n; (n = base_tsv_next(&cur, f, 3)) >= 2;) {
         if (strcmp(f[0], "next") == 0) base_copy_z(repo_next, sizeof repo_next, f[1]);
@@ -2337,12 +2321,12 @@ static void load_repos(void)
     }
 }
 
-static void start_repos_job(const char *what)
+static void start_repos_job(const char *what, const char *queued)
 {
     const char *const set[] = { what, NULL };
     int rank = !strcmp(what, "rank"), keyring = !strcmp(what, "keyring");
     const char *kind = rank ? "repos-rank" : keyring ? "repos-keyring" : "repos-set";
-    if (submit_job(kind, rank || keyring ? NULL : set, &repos_job, _("Cannot run locachy-repos: %s"), NULL) < 0)
+    if (submit_job(kind, rank || keyring ? NULL : set, &repos_job, _("Cannot run locachy-repos: %s"), NULL, queued) < 0)
         repos_job = 0;
     base_copy_z(repos_what, sizeof repos_what, what);
 }
@@ -2356,14 +2340,6 @@ static int close_read(int key)
     return 1;
 }
 
-#ifndef SETTINGS_COMMAND_OUTPUT
-#define SETTINGS_COMMAND_OUTPUT
-static void command_output(char *const argv[], char *buf, size_t size)
-{
-    (void)base_run_capture(argv, buf, size, NULL, 0, 1500);
-}
-#endif
-
 static char *trim_capture(char *text)
 {
     size_t n = strlen(text);
@@ -2372,35 +2348,25 @@ static char *trim_capture(char *text)
     return last ? last + 1 : text;
 }
 
-#if (!defined(SETTINGS_RUN_COMMAND_STATUS) && !defined(SETTINGS_RUNNER_REPLACED)) || \
-    !defined(SETTINGS_SSH_ADMIN) || !defined(SETTINGS_COMPUTE_RUN)
-static int settings_capture(char *const argv[], const char *input, char *out, size_t size,
-                            char *err, size_t err_size, int timeout, int trim)
+#ifndef SETTINGS_RUN_IO
+#define SETTINGS_RUN_IO base_run_io
+#endif
+static int settings_run(char *const argv[], const char *input, char *out, size_t size,
+                        char *err, size_t err_size, int timeout, enum settings_run_mode mode)
 {
-    int status = base_run_io(argv, input, input ? strlen(input) : 0, out, size, err, err_size, timeout, 0);
-    if (trim) {
+    char fallback[256] = "";
+    if (mode == RUN_MERGED || mode == RUN_MERGED_TRIM || mode == RUN_MERGED_TAIL) { err = out; err_size = size; }
+    else if (mode == RUN_ERROR_FALLBACK) { err = fallback; err_size = sizeof fallback; }
+    int status = SETTINGS_RUN_IO(argv, input, input ? strlen(input) : 0, out, size, err, err_size, timeout,
+                                 mode == RUN_MERGED_TAIL ? BASE_RUN_TAIL : 0);
+    if (mode == RUN_MERGED_TRIM || mode == RUN_SPLIT_TRIM || mode == RUN_ERROR_FALLBACK) {
         if (out && size) trim_capture(out);
         if (err && err_size && err != out) trim_capture(err);
     }
+    if (mode == RUN_ERROR_FALLBACK && status != 0 && out && size && !out[0] && fallback[0])
+        base_copy_z(out, size, fallback);
     return status >= 0 && status < 128 ? status : -1;
 }
-#endif
-
-#ifdef SETTINGS_RUN_COMMAND_STATUS
-static int run_command_status(char *const argv[], char *out, size_t size, int timeout_ms);
-#elif defined(SETTINGS_RUNNER_REPLACED)
-static int run_command_status(char *const argv[], char *out, size_t size, int timeout_ms)
-{
-    (void)argv; (void)timeout_ms;
-    if (out && size > 0) out[0] = '\0';
-    return -1;
-}
-#else
-static int run_command_status(char *const argv[], char *out, size_t size, int timeout_ms)
-{
-    return settings_capture(argv, NULL, out, size, out, size, timeout_ms, 0);
-}
-#endif
 
 /* The subscription's host, not its token. */
 static void clash_host(char *out, size_t size)
@@ -2412,14 +2378,15 @@ static void clash_host(char *out, size_t size)
     snprintf(out, size, "%.*s", (int)strcspn(s, "/?#"), s);
 }
 
-static int prompt(const char *label, char *text, size_t size);
+static void pick_wrap_help(void *arg);
+static const struct ui_prompt settings_prompt = { .on_help = pick_wrap_help, .quit_flag = &closing };
 
 /* Read a draft without changing the persisted value on cancellation or error. */
 static int prompt_validated(const char *label, char *text, size_t size, int allow_empty,
                             const char *previous, const char *unchanged,
                             int (*valid)(const char *), const char *invalid)
 {
-    if (!prompt(label, text, size) || (!allow_empty && !text[0]) || (previous && !strcmp(previous, text))) {
+    if (ui_prompt_ask(&settings_prompt, label, text, size, 0) != 1 || (!allow_empty && !text[0]) || (previous && !strcmp(previous, text))) {
         if (unchanged) set_notice(unchanged);
         return 0;
     }
@@ -2503,7 +2470,7 @@ static void tor_add_bridge(void)
         noticef(P_("Already %d bridge line: Delete removes them all.", "Already %d bridge lines: Delete removes them all.", MAX_BRIDGES), MAX_BRIDGES);
         return;
     }
-    if (!prompt(_("Bridge line (obfs4 or webtunnel, from bridges.torproject.org): "), text, sizeof text) || !text[0]) {
+    if (ui_prompt_ask(&settings_prompt, _("Bridge line (obfs4 or webtunnel, from bridges.torproject.org): "), text, sizeof text, 0) != 1 || !text[0]) {
         set_notice(_("Bridges unchanged."));
         return;
     }
@@ -2555,10 +2522,10 @@ static int network_set(const char *tor, const char *clash, char *why, size_t siz
     argv[n] = NULL;
     why[0] = '\0';
     char out[4096];
-    int rc = base_run_io(argv, NULL, 0, out, sizeof out, out, sizeof out, 0, BASE_RUN_TAIL);
+    int rc = settings_run(argv, NULL, out, sizeof out, NULL, 0, 0, RUN_MERGED_TAIL);
     if (rc < 0) return -1;
     base_copy_z(why, size, trim_capture(out));
-    return rc < 128 ? rc : -1;
+    return rc;
 }
 #endif
 
@@ -2566,7 +2533,7 @@ static int network_change(const char *tor, const char *clash)
 {
     char why[200];
     int status = network_set(tor, clash, why, sizeof why);
-    reload_rc_policy(RC_NETWORK);
+    read_rc_policy(RC_NETWORK, RC_POLICY_LAYERED);
     if (status == 0 || status == 1) kill(1, SIGHUP);
     if (status == 0) return 0;
     if (status == 2) noticef(_("Not changed: %s"), why);
@@ -2610,9 +2577,9 @@ static const char *settings_net_status(enum net_service service, int fetch)
             if (service == NET_TAILSCALE) {
                 static char *const argv[] = { "/usr/bin/tailscale", "status", "--json", "--peers=false", NULL };
                 char buf[16384], state[32] = "", ip[64] = "";
-                command_output(argv, buf, sizeof buf);
+                (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
                 struct json_object *root = jobj_parse_object(buf), *ips = jobj_arr(jobj_obj(root, "Self"), "TailscaleIPs");
-                js_string(root, "BackendState", state, sizeof state);
+                base_copy_z(state, sizeof state, jobj_str(root, "BackendState", NULL));
                 struct json_object *first = ips && json_object_array_length(ips) > 0 ? json_object_array_get_idx(ips, 0) : NULL;
                 if (first && json_object_is_type(first, json_type_string)) base_copy_z(ip, sizeof ip, json_object_get_string(first));
                 if (root) json_object_put(root);
@@ -2623,16 +2590,16 @@ static const char *settings_net_status(enum net_service service, int fetch)
                 char version[64] = "", secret[64], buf[512];
                 static char *const argv[] = { "/usr/bin/curl", "--silent", "--max-time", "1", "--unix-socket",
                                               CLASH_STATE "/controller.sock", "http://localhost/version", NULL };
-                command_output(argv, buf, sizeof buf);
+                (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
                 struct json_object *root = jobj_parse_object(buf);
-                js_string(root, "version", version, sizeof version);
+                base_copy_z(version, sizeof version, jobj_str(root, "version", NULL));
                 if (root) json_object_put(root);
                 base_read_line(CLASH_STATE "/secret", secret, sizeof secret);
                 if (version[0]) snprintf(c->line, sizeof c->line, _("running %s; panel http://127.0.0.1:9090/ui (Edge), secret %s"), version, secret);
                 else snprintf(c->line, sizeof c->line, _("starting (or refused: %s/test.log)"), CLASH_STATE);
             } else {
                 static char *const argv[] = { TOR_SERVICE, "--status", NULL };
-                command_output(argv, c->line, sizeof c->line);
+                (void)settings_run(argv, NULL, c->line, sizeof c->line, NULL, 0, 1500, RUN_STDOUT);
                 c->line[strcspn(c->line, "\n")] = '\0';
                 if (!c->line[0]) snprintf(c->line, sizeof c->line, _("no answer from %s"), TOR_SERVICE);
             }
@@ -2653,7 +2620,7 @@ static void load_nets(void)
             if (!strncmp(ln, "wifi.cloned-mac-address=", 24) && !strncmp(ln + 24, mac_modes[m], strlen(mac_modes[m])))
                 mac_default = m;
     if (in) fclose(in);
-    command_output(list, buf, sizeof buf);
+    (void)settings_run(list, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
     for (char *line = strtok(buf, "\n"); line != NULL && nnets < MAX_NETS; line = strtok(NULL, "\n")) {
         char *type = strchr(line, ':'), *name = type ? strchr(type + 1, ':') : NULL;
         if (!name) continue;
@@ -2671,7 +2638,7 @@ static void load_nets(void)
     }
     for (int i = 0; i < nnets; i++) {
         char *const get[] = { "/usr/bin/nmcli", "-g", nets[i].property, "connection", "show", nets[i].uuid, NULL };
-        command_output(get, buf, sizeof buf);
+        (void)settings_run(get, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
         nets[i].named = buf[0] && buf[0] != '\n';
         nets[i].mac = nets[i].named ? 0 : mac_default;
         for (int m = 1; m < NMAC_MODES; m++)
@@ -2679,12 +2646,10 @@ static void load_nets(void)
     }
 }
 
-static void tailscale_login(void)
-{
-    char *const argv[] = { "/usr/bin/tailscale", "up", "--qr", NULL };
-    int status = in_term(argv);
-    noticef(status == 0 ? _("Tailscale: logged in.") : _("Tailscale login failed (status %d)."), status);
-}
+static const struct term_tool tailscale_login_tool = {
+    .argv = (char *const[]){ "/usr/bin/tailscale", "up", "--qr", NULL },
+    .ok = N_("Tailscale: logged in."), .fail = N_("Tailscale login failed (status %d)."), .status_notice = 1,
+};
 
 struct captured_modal {
     size_t len;
@@ -2720,7 +2685,8 @@ static int settings_child_run(const struct base_child_spec *spec, struct capture
             key = key_poll_many(fds, nfds, timeout);
             if (m && m->list_keys && key == K_POINTER) {
                 const struct pointer_event *event = pointer_last();
-                if (event && settings_back_clicked(event)) key = 27;
+                if (event && event->button == BTN_LEFT && event->pressed &&
+                    ui_hit_at(event->col, event->row) == SETTINGS_HIT_BACK) key = 27;
             }
             if (close_read(key) || (m && (m->list_keys ? key > 0 && key_list_action(key, keys_modifiers()) == ACT_CANCEL :
                                            key_action(key, keys_modifiers()) == ACT_CANCEL))) {
@@ -2877,6 +2843,22 @@ static void pick_wrap_help(void *arg)
     if (ui_help(_("Settings keys"), settings_keys) == ACT_QUIT) closing = 1;
 }
 
+static int settings_app_run(struct ui_app *app)
+{
+    app->help = (struct ui_help_spec){ _("Settings keys"), settings_keys };
+    int result = ui_app_run(app);
+    if (result == UI_APP_QUIT) closing = 1;
+    return result;
+}
+
+static int settings_ask_buttons(struct ui_buttons buttons)
+{
+    buttons.on_help = pick_wrap_help;
+    int result = ui_ask_buttons_run(&buttons);
+    if (result == UI_FORM_QUIT) closing = 1;
+    return result;
+}
+
 static int settings_form_run(struct ui_form form)
 {
     form.show_back = 1;
@@ -2911,9 +2893,18 @@ static int key_taken(const char *rc_name, const char *name)
     return 0;
 }
 
+/* Reload the consuming bindings after a key write. */
+static int reread_keys(int reload_init, int bar)
+{
+    if (reload_init) kill(1, SIGHUP);
+    int result = apply_labwc();
+    if (bar) base_signal_programs("locachy-bar", SIGHUP);
+    return result;
+}
+
 /* A key of rc.conf (rc_name, into value; label its row's): the next key pressed with Ctrl, Alt or Super, or */
 static void choose_key(const char *label, const char *rc_name, char *value, size_t size, int bare,
-                       int (*applied)(void))
+                       int reload_init, int bar)
 {
     const char *now = value[0] ? value : _("none");
     int own = 0;
@@ -2947,30 +2938,13 @@ static void choose_key(const char *label, const char *rc_name, char *value, size
         } else {
             if (rc_save_notice(rc_name, name) < 0) break;
             base_copy_z(value, size, name);
-            if (applied() < 0) noticef(_("%s: %s, saved; not in effect: %s."), label, value, apply_why);
+            if (reread_keys(reload_init, bar) < 0) noticef(_("%s: %s, saved; not in effect: %s."), label, value, apply_why);
             else noticef(_("%s: %s, saved and applied."), label, value);
             break;
         }
         draw();
     }
     keys_name_any(0);
-}
-
-/* Process 1 reads rc.conf's keys again (key_lock); the shared display's
- * compositor gets its consuming bindings of them. */
-static int reread_keys(void)
-{
-    kill(1, SIGHUP);
-    return apply_labwc();
-}
-
-/* The input method's keys (and key_tablet): the shared display's bar reads
- * them again; the direct programs as each next gets the screen (keys.c). */
-static int reread_ime_keys(void)
-{
-    int result = reread_keys();
-    base_signal_programs("locachy-bar", SIGHUP);
-    return result;
 }
 
 /* Default applications: the rules of open.conf (open.c), which A in an open-with chooser makes; the rows be */
@@ -2992,19 +2966,22 @@ static void rule_label(int i, char *out, size_t size)
 #define AUR_PROVIDERS_FILE AUR_PROVIDERS
 #endif
 enum { MAX_AUR_PROVIDERS = 64 };
-static char aur_prov_caps[MAX_AUR_PROVIDERS][64], aur_prov_pkgs[MAX_AUR_PROVIDERS][64];
+static struct aur_provider { char cap[64], pkg[64]; } aur_providers[MAX_AUR_PROVIDERS];
 static int naur_provs;
 
 static void add_aur_provider_entry(const char *key, const char *value, void *arg)
 {
     (void)arg;
     if (!key[0] || !value[0] || naur_provs >= MAX_AUR_PROVIDERS) return;
-    for (int i = 0; i < naur_provs; i++) {
-        if (strcmp(aur_prov_caps[i], key) == 0) { base_copy_z(aur_prov_pkgs[i], sizeof aur_prov_pkgs[i], value); return; }
+    struct aur_provider *entry;
+    if (strlen(key) < sizeof entry->cap)
+        entry = base_named_slot(aur_providers, &naur_provs, MAX_AUR_PROVIDERS, sizeof *entry,
+                                offsetof(struct aur_provider, cap), sizeof entry->cap, key, 1, NULL);
+    else {
+        entry = &aur_providers[naur_provs++];
+        base_copy_z(entry->cap, sizeof entry->cap, key);
     }
-    base_copy_z(aur_prov_caps[naur_provs], sizeof aur_prov_caps[naur_provs], key);
-    base_copy_z(aur_prov_pkgs[naur_provs], sizeof aur_prov_pkgs[naur_provs], value);
-    naur_provs++;
+    if (entry) base_copy_z(entry->pkg, sizeof entry->pkg, value);
 }
 
 static void load_aur_providers(void)
@@ -3089,9 +3066,9 @@ static int save_control_center(void *arg)
 
 static int settings_pick_list(struct ui_pick p, const char *title, const char *const *items, int count, int current)
 {
-    p.bar_title = _("settings");
-    p.current = current >= 0 ? &current : NULL;
-    p.filterable = p.show_back = 1;
+    if (!p.bar_title) p.bar_title = _("settings");
+    if (p.filterable) p.current = current >= 0 ? &current : NULL;
+    p.show_back = 1;
     p.on_help = pick_wrap_help;
     int chosen = ui_pick_strings(&p, title, items, count, current);
     if (chosen == UI_FORM_QUIT) closing = 1;
@@ -3128,7 +3105,7 @@ static void pick_zone(void)
     const char *items[MAX_ZONES], *matches[MAX_ZONES];
     for (int i = 0; i < nzones; i++) items[i] = matches[i] = zones[i];
     items[0] = automatic;
-    int chosen = settings_pick_list((struct ui_pick){ .empty = _("No time zone has that in its name."),
+    int chosen = settings_pick_list((struct ui_pick){ .filterable = 1, .empty = _("No time zone has that in its name."),
         .match = seeded_pick_match, .arg = matches },
         /* TRANSLATORS: Up/Down/PgUp/PgDn, Enter and Esc are key names; keep them. */
         _("Time zone: type to filter   Up/Down/PgUp/PgDn   Enter: choose   Esc: back"), items, nzones, init);
@@ -3260,19 +3237,11 @@ static void pick_keymap(const struct keys_keyboard *kb)
     /* TRANSLATORS: %s is a keyboard's name; Up/Down/PgUp/PgDn, Enter and Esc are key names; keep them. */
     snprintf(title, sizeof title, _("Layout of %.60s: type to filter   Up/Down/PgUp/PgDn   Enter: choose   Esc: back"),
              kb ? (kb->name[0] ? kb->name : kb->id) : _("System keyboard layout"));
-    int chosen = settings_pick_list((struct ui_pick){ .empty = _("No layout has that in its name."),
+    int chosen = settings_pick_list((struct ui_pick){ .filterable = 1, .empty = _("No layout has that in its name."),
         .match = seeded_pick_match, .arg = matches }, title, items, nkeymap_names + off, init);
     if (chosen < 0) return;
     if (kb) set_keyboard_keymap(kb, chosen == 0 ? NULL : keymap_names[chosen - 1]);
     else set_system_keymap(keymap_names[chosen]);
-}
-
-static const struct ui_prompt settings_prompt = { .on_help = pick_wrap_help, .quit_flag = &closing };
-
-/* A line typed at the bottom, starting as text: 1 with Enter, 0 with Esc. */
-static int prompt(const char *label, char *text, size_t size)
-{
-    return ui_prompt_ask(&settings_prompt, label, text, size, 0) == 1;
 }
 
 static int m_is_connected(const struct monitor *m)
@@ -3334,7 +3303,7 @@ static void arrangement_apply(void)
     struct monitor previous = monitors[i];
     monitors[i].place = arrangement_button;
     monitors[i].has_position = 0;
-    if (!monitor_saved()) monitors[i] = previous;
+    if (save_monitors(1) < 0) monitors[i] = previous;
 }
 
 static void arrangement_materialize(void)
@@ -3360,14 +3329,14 @@ static void arrangement_edit_position(int interactive, int dx, int dy)
     if (interactive) {
         char value[64];
         snprintf(value, sizeof value, "%d,%d", m->x, m->y);
-        if (!prompt(_("Position X,Y (logical pixels): "), value, sizeof value)) goto restore;
+        if (ui_prompt_ask(&settings_prompt, _("Position X,Y (logical pixels): "), value, sizeof value, 0) != 1) goto restore;
         if (!monitor_parse_position(value, &x, &y)) {
             set_notice(_("Enter X,Y coordinates between -65536 and 65536."));
             goto restore;
         }
     }
     m->x = x; m->y = y;
-    if (monitor_saved()) return;
+    if (save_monitors(1) == 0) return;
 restore:
     memcpy(monitors, previous, sizeof previous);
 }
@@ -3404,14 +3373,13 @@ static void arrangement_snap(const struct monitor_rect *rects, int n, int self, 
     }
 }
 
-static void arrangement_frame(struct ui_app *app, int cols, int rows, void *arg)
+static void arrangement_body(struct ui_rect area, int focused, void *arg)
 {
-    (void)app; (void)arg;
+    (void)focused; (void)arg;
+    int cols = area.cols, rows = area.row + area.rows + 2;
     static const char *const buttons[] = { N_("[Right]"), N_("[Left]"), N_("[Above]"), N_("[Below]") };
     struct monitor_rect rects[MAX_MONITORS];
     int indices[MAX_MONITORS], n = arrangement_rects(rects, indices), anchor = monitor_anchor();
-    screen_fill(0, 0, cols, rows, BG);
-    screen_bar(_("settings: screens"), NULL);
     screen_text(1, 2, _("Arrange screens"), ACCENT_TEXT, BG);
     char line[160];
     if (arrangement_selected >= 0) {
@@ -3484,8 +3452,6 @@ static void arrangement_frame(struct ui_app *app, int cols, int rows, void *arg)
     /* TRANSLATORS: Enter and Esc are key names; keep them. */
     screen_text(1, rows - 3, cols < 44 ? _("Drag; p: X,Y; Esc: back") :
                 _("Drag: move  p: X,Y  Hold Shift and arrows: move  Enter: preset  Esc: back"), FG, BG);
-    screen_text(1, rows - 2, _(notice), ACCENT_TEXT, BG);
-    settings_back_button(rows - 1);
 }
 
 static int arrangement_cancel_drag(void)
@@ -3518,7 +3484,7 @@ static int arrangement_pointer(const struct pointer_event *event)
             m->x = x; m->y = y;
         }
         if (event->button == BTN_LEFT && !event->pressed) {
-            if (arrangement_drag_moved && monitor_saved()) arrangement_drag = -1;
+            if (arrangement_drag_moved && save_monitors(1) == 0) arrangement_drag = -1;
             else arrangement_cancel_drag();
         }
         return 1;
@@ -3565,8 +3531,9 @@ static int arrangement_input(struct ui_app *app, const struct ui_input *in, void
     if (key == K_POINTER) {
         const struct pointer_event *e = in->pointer.event;
         if (!e) return UI_APP_TAKEN;
-        if (!settings_back_clicked(e)) return arrangement_pointer(e) ? UI_APP_REDRAW : UI_APP_TAKEN;
-        key = 27;
+        if (in->pointer.hit == UI_APP_HIT_BUTTON && e->pressed && e->button == BTN_LEFT)
+            return arrangement_cancel_drag() ? UI_APP_REDRAW : UI_APP_PASS;
+        return arrangement_pointer(e) ? UI_APP_REDRAW : UI_APP_TAKEN;
     } else if (in->action == ACT_CANCEL) key = 27;
     else if (in->action != ACT_NONE || (key >= ' ' && key < 0x7f && (in->mods & (KEYS_ALT | KEYS_META))))
         return UI_APP_TAKEN; /* Alt+p is not p. */
@@ -3583,10 +3550,16 @@ static int arrangement_input(struct ui_app *app, const struct ui_input *in, void
             arrangement_button = monitors[arrangement_selected].place;
             if (arrangement_button > MONITOR_BELOW) arrangement_button = MONITOR_RIGHT;
         }
-    } else if (key == K_LEFT) arrangement_button = (arrangement_button + 3) % 4;
-    else if (key == K_RIGHT) arrangement_button = (arrangement_button + 1) % 4;
+    } else if (key == K_LEFT || key == K_RIGHT) arrangement_button = step_wrap(arrangement_button, 4, key == K_RIGHT ? 1 : -1);
     else if (key == '\n') { arrangement_cancel_drag(); arrangement_apply(); }
     return closing ? UI_APP_QUIT : UI_APP_REDRAW;
+}
+
+static int settings_subpage_back(struct ui_app *app, enum ui_app_event event, int id, int key, int mods,
+                                 const struct ui_pointer *ptr, void *arg)
+{
+    (void)app; (void)id; (void)key; (void)mods; (void)ptr; (void)arg;
+    return event == UI_APP_EV_BUTTON ? UI_APP_BACK : UI_APP_CONT;
 }
 
 static void arrange_screens(void)
@@ -3600,13 +3573,11 @@ static void arrange_screens(void)
     arrangement_button = arrangement_selected >= 0 ? monitors[arrangement_selected].place : MONITOR_RIGHT;
     if (arrangement_button > MONITOR_BELOW) arrangement_button = MONITOR_RIGHT;
     set_notice(_("Drag a screen to position it; p edits its exact X,Y coordinates."));
-    struct ui_app app = { .custom_frame = 1, .timeout_ms = 1000, .on_frame = arrangement_frame,
-                          .on_input = arrangement_input, .on_wake = arrangement_wake,
-                          .help = { _("Settings keys"), settings_keys } };
-    if (ui_app_run(&app) == UI_APP_QUIT) {
-        arrangement_cancel_drag();
-        closing = 1;
-    }
+    const struct ui_app_button back = { 0, _("Esc: back"), 0 };
+    struct ui_app app = { .bar_title = _("settings: screens"), .content_top = 2, .reserve_notice = 1,
+        .timeout_ms = 1000, .draw_body = arrangement_body, .notice = notice, .buttons = &back, .nbuttons = 1,
+        .on_input = arrangement_input, .on_wake = arrangement_wake, .on_event = settings_subpage_back };
+    if (settings_app_run(&app) == UI_APP_QUIT) arrangement_cancel_drag();
 }
 
 /* Categories are a sidebar; search can project settings from every category. */
@@ -3760,20 +3731,15 @@ static int page_rows(void)
 
 /* Visual group gaps in the sidebar when the screen is tall enough (12 categories
  * + 5 gaps = 17 rows); compact without gaps on shorter screens. */
-static int sidebar_has_gap_before(int c)
-{
-    return c == CAT_NETWORK || c == CAT_COMPUTE || c == CAT_APPEARANCE ||
-           c == CAT_USERS || c == CAT_SOFTWARE;
-}
+static const signed char sidebar_items[] = {
+    CAT_INPUT, CAT_DEVICES, CAT_POWER, -1, CAT_NETWORK, CAT_STORAGE, -1, CAT_COMPUTE,
+    -1, CAT_APPEARANCE, CAT_TIME, -1, CAT_USERS, CAT_SECURITY, -1, CAT_SOFTWARE, CAT_SYSTEM,
+};
 
 static int settings_category_at(int item)
 {
-    if (settings_ui.sidebar_count == NCATS) return item >= 0 && item < NCATS ? item : -1;
-    for (int c = 0; c < NCATS; c++) {
-        if (sidebar_has_gap_before(c) && item-- == 0) return -1;
-        if (item-- == 0) return c;
-    }
-    return -1;
+    if (item < 0 || item >= settings_ui.sidebar_count) return -1;
+    return settings_ui.sidebar_count == NCATS ? item : sidebar_items[item];
 }
 
 static int entry_is_title(int i, void *arg)
@@ -3875,11 +3841,8 @@ static const struct source_setting apps_source_branch = {
 };
 
 static int boot_job;
-static void make_boot_image(void)
-{
-    if (submit_job("boot", NULL, &boot_job, _("Could not make the boot image: %s"), NULL) < 0) return;
-    set_notice(_("Making the boot image (locachy-boot)..."));
-}
+static const char boot_submit_failed[] = N_("Could not make the boot image: %s");
+static const char boot_submit_queued[] = N_("Making the boot image (locachy-boot)...");
 
 static const char lock_high_unlock[] = N_("High threat level: only the password unlocks. Set the threat level to low "
                                           "first.");
@@ -3892,22 +3855,26 @@ static int tpm_high_refused(void)
     return lock_high;
 }
 
-static void duress_set_row(void)
+static void duress_set_done(int st)
 {
-    if (access(LOCACHY_DURESS, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-duress"); return; }
-    if (duress_on && (security_job || boot_job)) {
-        set_notice(security_job ? _("A security change is still being applied.") :
-            _("The boot image is still being made."));
-        return;
-    }
-    int st = run_in_term_tool(NULL, LOCACHY_DURESS " set", NULL, NULL, NULL);
-    load_duress_status();
     if (st != 0) noticef(_("%s did not finish."), "locachy-duress set");
     else if (duress_on) {
-        make_boot_image();
+        (void)submit_job("boot", NULL, &boot_job, _(boot_submit_failed), NULL, _(boot_submit_queued));
         if (boot_job) set_notice(_("Duress password set. Making the boot image (it carries the password)..."));
     } else set_notice(_("Duress password set: switch Duress wipes the disk on to arm it."));
 }
+
+static int duress_set_allowed(void)
+{
+    if (!duress_on || (!security_job && !boot_job)) return 1;
+    set_notice(security_job ? _("A security change is still being applied.") : _("The boot image is still being made."));
+    return 0;
+}
+
+static const struct term_tool duress_set_tool = {
+    .check = LOCACHY_DURESS, .name = "locachy-duress", .script = LOCACHY_DURESS " set",
+    .allow = duress_set_allowed, .refresh = load_duress_status, .done = duress_set_done,
+};
 
 static void load_drm_cards(void)
 {
@@ -3937,21 +3904,14 @@ static void drm_card_label(const char *selector, char *out, size_t size)
     else snprintf(out, size, "%.16s", drm_cards[idx].name);
 }
 
-static int submit_tb_sync(void)
-{
-    return submit_job("tb-sync", NULL, &tb_sync_job, _("Saved, but could not refresh Thunderbolt filter: %s"), NULL) == 0;
-}
-
-/* One public peer snapshot serves the count and the extended display picker.
- * Peer IDs are stored in rc.conf; names are only labels and may repeat. */
 static void paired_hosts(int choose)
 {
-    reload_rc_policy(RC_EXTD_LOBBY); /* extdisplay's D key may have changed the default */
+    read_rc_policy(RC_EXTD_LOBBY, RC_POLICY_LAYERED); /* extdisplay's D key may have changed the default */
     char buf[8192] = "", err[256] = "", labels[sizeof buf], *label = labels;
     char *const argv[] = { LOCACHY_PAIR, "list", "--machine", choose ? "--scope" : NULL, "extdisplay", NULL };
     /* Output and diagnostics share buf; only exact five-field TSV rows are hosts. */
     errno = 0;
-    int rc = access(LOCACHY_PAIR, X_OK) < 0 ? -1 : run_command_status(argv, buf, sizeof buf, 1500);
+    int rc = access(LOCACHY_PAIR, X_OK) < 0 ? -1 : settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_MERGED);
     if (!rc && strlen(buf) == sizeof buf - 1) {
         rc = -1;
         base_copy_z(err, sizeof err, _("Paired host list is too large."));
@@ -3992,7 +3952,7 @@ static void paired_hosts(int choose)
 
     char detail[320] = "";
     if (rc != 0) snprintf(detail, sizeof detail, _("Cannot list paired hosts: %s"), err);
-    int picked = settings_pick_list((struct ui_pick){ .subtitle = rc ? detail : NULL },
+    int picked = settings_pick_list((struct ui_pick){ .filterable = 1, .subtitle = rc ? detail : NULL },
                                     _("Extended display default host"), items, count, current);
     if (picked >= 0 && rc_save_notice(extd_host_key, ids[picked]) == 0) {
         base_copy_z(extd_default_host, sizeof extd_default_host, ids[picked]);
@@ -4000,8 +3960,6 @@ static void paired_hosts(int choose)
         noticef(_("Saved to %s."), RC_CONF);
     } else if (picked < 0 && rc) set_notice(detail);
 }
-
-static void load_paired_peers(void) { paired_hosts(0); }
 
 static int periph_manage_event(struct ui_app *app, enum ui_app_event event, int id, int key,
                                int mods, const struct ui_pointer *ptr, void *arg)
@@ -4024,24 +3982,22 @@ static int periph_manage_event(struct ui_app *app, enum ui_app_event event, int 
         char *const argv[] = { "/usr/local/bin/locachy-periph", commands[i].verb, NULL };
         char out[PERIPH_CONTROL_MAX] = "", result[256];
         errno = 0;
-        int rc = run_command_status(argv, out, sizeof out, 1500), error = errno;
-        const char *title = _(commands[i].title);
-        ui_log_feed(log, title, strlen(title));
-        ui_log_feed(log, "\n", 1);
+        int rc = settings_run(argv, NULL, out, sizeof out, NULL, 0, 1500, RUN_MERGED), error = errno;
+        const char *title = _(commands[i].title), *detail = NULL;
         if (rc || !out[0]) {
             if (rc < 0 && error) snprintf(result, sizeof result, _("Command failed: %s"), strerror(error));
             else if (rc < 0) base_copy_z(result, sizeof result, _("Command did not finish."));
             else if (rc) snprintf(result, sizeof result, _("Command exited with status %d."), rc);
             else base_copy_z(result, sizeof result, i == 0 ? _("Stop command completed.") : _("No entries returned."));
-            ui_log_feed(log, result, strlen(result));
-            ui_log_feed(log, "\n", 1);
-        }
-        if (rc == 0 && out[0] && commands[i].columns) {
-            const char *columns = _(commands[i].columns);
-            ui_log_feed(log, columns, strlen(columns));
-            ui_log_feed(log, "\n", 1);
+            detail = result;
+        } else if (commands[i].columns) {
+            detail = _(commands[i].columns);
             for (char *tab = out; (tab = strchr(tab, '\t')) != NULL; tab++) *tab = ' ';
         }
+        size_t cap = strlen(title) + (detail ? strlen(detail) : 0) + 3;
+        char header[cap];
+        int used = snprintf(header, cap, "%s\n%s%s", title, detail ? detail : "", detail ? "\n" : "");
+        if (used >= 0) ui_log_feed(log, header, (size_t)used);
         ui_log_feed(log, out, strlen(out));
         if (log->used) ui_log_feed(log, "\n", 1);
         ui_log_feed(log, "\n", 1);
@@ -4050,15 +4006,6 @@ static int periph_manage_event(struct ui_app *app, enum ui_app_event event, int 
     app->pane->nlines = (int)log->count;
     return UI_APP_REDRAW;
 }
-
-static int ssh_admin_run(char *const argv[], const char *stdin_text, char *out, size_t out_size);
-#ifndef SETTINGS_SSH_ADMIN
-#define SETTINGS_SSH_ADMIN
-static int ssh_admin_run(char *const argv[], const char *stdin_text, char *out, size_t out_size)
-{
-    return settings_capture(argv, stdin_text, out, out_size, out, out_size, 5000, 1);
-}
-#endif
 
 /* The SSH row: 0 off, 1 Tailscale only, 2 Tailscale and the LAN. */
 /* The SSH row: off, Tailscale only, or LAN & Tailscale. */
@@ -4071,7 +4018,7 @@ static void ssh_reload_service(void)
 {
     if (access(SSH_ADMIN_CMD, X_OK) != 0) return;
     char *const argv[] = { SSH_ADMIN_CMD, "--reload", NULL }, out[256];
-    ssh_admin_run(argv, NULL, out, sizeof out);
+    settings_run(argv, NULL, out, sizeof out, NULL, 0, 5000, RUN_MERGED_TRIM);
 }
 
 /* Unified loader for authorized (pending == 0) and pending (pending != 0) SSH keys. */
@@ -4084,7 +4031,7 @@ static int ssh_load_keys(const char *user, int pending)
     if (!user || access(SSH_ADMIN_CMD, X_OK) != 0) return -1;
     char buf[16384], *cur = buf, *f[5];
     char *const argv[] = { SSH_ADMIN_CMD, pending ? "--keys-pending" : "--keys-list", (char *)user, NULL };
-    if (ssh_admin_run(argv, NULL, buf, sizeof buf) != 0) return -1;
+    if (settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 5000, RUN_MERGED_TRIM) != 0) return -1;
     for (int n; *cnt < MAX_SSH_KEYS && (n = base_tsv_next(&cur, f, 5)) > 0;) {
         char *end = NULL;
         long idx = n >= (pending ? 5 : 3) ? strtol(f[0], &end, 10) : 0;
@@ -4106,7 +4053,7 @@ static void load_ssh_host_fp(void)
     if (access(SSH_ADMIN_CMD, X_OK) != 0) return;
     char buf[256];
     char *const argv[] = { SSH_ADMIN_CMD, "--host-key-fingerprint", NULL };
-    if (ssh_admin_run(argv, NULL, buf, sizeof buf) == 0 && strncmp(buf, "SHA256:", 7) == 0) {
+    if (settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 5000, RUN_MERGED_TRIM) == 0 && strncmp(buf, "SHA256:", 7) == 0) {
         buf[strcspn(buf, " \t\r\n")] = '\0';
         base_copy_z(ssh_host_fp, sizeof ssh_host_fp, buf);
     }
@@ -4146,7 +4093,7 @@ static void ssh_regen_host_key_row(void)
         return;
     char out[256];
     char *const argv[] = { SSH_ADMIN_CMD, "--host-key-regen", NULL };
-    if (ssh_admin_run(argv, NULL, out, sizeof out) != 0) {
+    if (settings_run(argv, NULL, out, sizeof out, NULL, 0, 5000, RUN_MERGED_TRIM) != 0) {
         const char *msg = trim_capture(out);
         noticef(_("Cannot regenerate sshd host key: %.120s"), msg[0] ? msg : _("command failed"));
         return;
@@ -4162,7 +4109,7 @@ static int ssh_keys_admin(char *const argv[], const char *stdin_text, const char
                           const char *done)
 {
     char out[256];
-    if (ssh_admin_run(argv, stdin_text, out, sizeof out) != 0) {
+    if (settings_run(argv, stdin_text, out, sizeof out, NULL, 0, 5000, RUN_MERGED_TRIM) != 0) {
         const char *msg = trim_capture(out);
         noticef(failed, msg[0] ? msg : fallback);
         return -1;
@@ -4227,7 +4174,7 @@ static int ssh_keys_format(int idx, char *buf, size_t size, void *arg)
 static void ssh_paste_key_action(const char *user)
 {
     char key_text[2048] = "";
-    if (!prompt(_("Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "), key_text, sizeof key_text) || !key_text[0]) {
+    if (ui_prompt_ask(&settings_prompt, _("Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "), key_text, sizeof key_text, 0) != 1 || !key_text[0]) {
         if (!closing) set_notice(_("No key added."));
         return;
     }
@@ -4298,11 +4245,10 @@ static int ssh_keys_act(int idx, int key, int dir, void *arg)
                 if (!same) snprintf(body + off, sizeof body - off, _("\nThe key comment names %s, but Tailscale says %s: check before approving."), claimed, st.host);
             }
             const char *btns[2] = { _("Approve and add key"), _("Reject") };
-            int r = ui_ask_buttons_run(&(struct ui_buttons){
+            int r = settings_ask_buttons((struct ui_buttons){
                 .bar_title = _("Confirm received SSH public key"), .title = _("Verify this key before approving:"),
-                .text = body, .buttons = btns, .n = 2, .def = 0, .cancel = 1, .on_help = pick_wrap_help,
+                .text = body, .buttons = btns, .n = 2, .def = 0, .cancel = 1,
             });
-            if (r == UI_FORM_QUIT) closing = 1;
             if (r == 0) ssh_add_key_line(c->user, st.kline);
             else set_notice(_("Received SSH public key rejected."));
         }
@@ -4323,7 +4269,7 @@ static int ssh_keys_act(int idx, int key, int dir, void *arg)
         });
     } else if (idx == 2) {
         char key_path[512] = "";
-        if (!prompt(_("Path to SSH public key file (e.g. /home/user/.ssh/id_ed25519.pub): "), key_path, sizeof key_path)) {
+        if (ui_prompt_ask(&settings_prompt, _("Path to SSH public key file (e.g. /home/user/.ssh/id_ed25519.pub): "), key_path, sizeof key_path, 0) != 1) {
             if (!closing) set_notice(_("No key imported."));
         } else if (key_path[0] != '/') set_notice(_("Enter an absolute path to a public key file."));
         else ssh_keys_admin((char *const[]){ SSH_ADMIN_CMD, "--keys-add", (char *)c->user, key_path, NULL }, NULL,
@@ -4371,7 +4317,7 @@ static int update_ssh_capture(struct captured_modal *m, int ended, void *arg)
         screen_text(4, 8, line, DIM, BG);
     } else screen_text(4, 4, _("Starting one-time receiver..."), FG, BG);
     screen_text(2, screen_rows() - 3, _("Esc: cancel"), ACCENT_TEXT, BG);
-    settings_back_button(screen_rows() - 2);
+    ui_button(2, screen_rows() - 2, _("Esc: back"), SETTINGS_HIT_BACK);
     screen_flush();
     return 0;
 }
@@ -4437,7 +4383,7 @@ static void winmaint_status_row(void)
     winmaint_load_targets();
     if (!winmaint_created && winmaint_shrink_armed && !winmaint_unfinalized_disk[0]) {
         if (!winmaint_can_run(0, REP_WINMAINT_RECLAIM, _("Enter again: cancel the armed offline shrink plan."))) return;
-        if (submit_job("winmaint-reclaim", NULL, &winmaint_job, _("Could not cancel the shrink plan: %s"), NULL) == 0) set_notice(_("Cancelling the armed shrink plan..."));
+        (void)submit_job("winmaint-reclaim", NULL, &winmaint_job, _("Could not cancel the shrink plan: %s"), NULL, _("Cancelling the armed shrink plan..."));
         return;
     }
     if (!winmaint_created) {
@@ -4451,11 +4397,11 @@ static void winmaint_status_row(void)
             snprintf(ok, sizeof ok, _("Finishing Maintenance Windows setup on %.40s..."), winmaint_unfinalized_disk);
         else
             snprintf(ok, sizeof ok, _("Creating Maintenance Windows partition (%d GiB)..."), winmaint_size_gib);
-        if (submit_job("winmaint-create", args, &winmaint_job, _("Could not create Maintenance Windows: %s"), NULL) == 0) set_notice(ok);
+        (void)submit_job("winmaint-create", args, &winmaint_job, _("Could not create Maintenance Windows: %s"), NULL, ok);
         return;
     }
     if (!winmaint_can_run(0, REP_WINMAINT_RECLAIM, _("Enter again: reclaim the Windows partition (the second Enter removes it)"))) return;
-    if (submit_job("winmaint-reclaim", NULL, &winmaint_job, _("Could not reclaim Maintenance Windows: %s"), NULL) == 0) set_notice(_("Reclaiming Maintenance Windows partition..."));
+    (void)submit_job("winmaint-reclaim", NULL, &winmaint_job, _("Could not reclaim Maintenance Windows: %s"), NULL, _("Reclaiming Maintenance Windows partition..."));
 }
 
 static void winmaint_boot_action(int action)
@@ -4475,9 +4421,9 @@ static void winmaint_boot_action(int action)
         ui_repeat_clear(&settings_repeat);
     }
     const char *args[] = { on ? "windows" : "locachy", reboot ? "--reboot" : NULL, NULL };
-    if (submit_job(ops[action].job, action == REP_WINMAINT_DEFAULT || reboot ? args : NULL,
-                   &winmaint_job, _(ops[action].error), NULL) == 0)
-        set_notice(action == REP_WINMAINT_DEFAULT && !on ? _("Setting LOCachy to start first again...") : _(ops[action].queued));
+    (void)submit_job(ops[action].job, action == REP_WINMAINT_DEFAULT || reboot ? args : NULL,
+                     &winmaint_job, _(ops[action].error), NULL,
+                     action == REP_WINMAINT_DEFAULT && !on ? _("Setting LOCachy to start first again...") : _(ops[action].queued));
 }
 
 #define WINMAINT_APP "winmaint"
@@ -4494,7 +4440,7 @@ static void load_gpu_driver_status(void)
     char *const argv[] = { LOCACHY_NVIDIA, "status", "--tsv", NULL };
     gpu_driver_installed[0] = gpu_driver_ver[0] = gpu_driver_rec[0] = gpu_driver_family[0] = gpu_driver_status[0] = '\0';
     gpu_gsp_disabled = 0; gpu_driver_loaded = 1;
-    if (access(LOCACHY_NVIDIA, X_OK) == 0) command_output(argv, gpu_driver_status, sizeof gpu_driver_status);
+    if (access(LOCACHY_NVIDIA, X_OK) == 0) (void)settings_run(argv, NULL, gpu_driver_status, sizeof gpu_driver_status, NULL, 0, 1500, RUN_STDOUT);
     size_t len = strlen(gpu_driver_status);
     if (len == sizeof gpu_driver_status - 1 && gpu_driver_status[len - 1] != '\n') {
         char *last = strrchr(gpu_driver_status, '\n');
@@ -4548,30 +4494,15 @@ static int gpu_driver_requires_gsp(void)
     return !strcmp(active, "open") || (digits && !strcmp(active + digits, "xx-open"));
 }
 
-static void gpu_driver_apply_row(void)
-{
-    if (job_waiting(&gpu_driver_job)) return;
-    const char *branch = gpu_driver_values[gpu_driver_choice];
-    if (gpu_driver_choice >= gpu_driver_available_choices) {
-        noticef(_("NVIDIA driver branch %s is unavailable. Choose another branch."), branch);
-        return;
-    }
-    const char *args[] = { branch, NULL };
-    if (submit_job("gpu-driver-set", args, &gpu_driver_job, _("Could not start NVIDIA driver change: %s"), NULL) < 0) return;
-    noticef(!strcmp(branch, "off") ?
-        _("Removing NVIDIA DKMS driver and rebuilding boot image...") :
-        _("Installing NVIDIA DKMS driver (%s) and rebuilding boot image..."), branch);
-}
-
 static void load_gpu_power_status(void)
 {
     char buf[8192];
     ngpu_power_choices = 1;
     gpu_power_error[0] = '\0';
-    struct json_object *root = status_json(LOCACHY_GPU_POWER, buf, sizeof buf);
+    struct json_object *root = status_json(LOCACHY_GPU_POWER, buf, sizeof buf, 0);
     if (root) {
         struct json_object *modes = jobj_arr(root, "modes");
-        js_string(root, "error", gpu_power_error, sizeof gpu_power_error);
+        base_copy_z(gpu_power_error, sizeof gpu_power_error, jobj_str(root, "error", NULL));
         for (size_t i = 0, n = modes ? json_object_array_length(modes) : 0; i < n; i++) {
             struct json_object *m = json_object_array_get_idx(modes, i);
             const char *name = jobj_str(m, "name", "");
@@ -4605,7 +4536,7 @@ static int gpu_power_choice_index(const char *name)
 static void load_gpu_graphics(void)
 {
     char out[256], *cur = out, *f[2];
-    command_output((char *const[]){ GPU_GRAPHICS_HELPER, "status", "--tsv", NULL }, out, sizeof out);
+    (void)settings_run((char *const[]){ GPU_GRAPHICS_HELPER, "status", "--tsv", NULL }, NULL, out, sizeof out, NULL, 0, 1500, RUN_STDOUT);
     gpu_mux = gpu_dgpu = GPU_UNKNOWN;
     gpu_graphics_reboot = -1;
     while (base_tsv_next(&cur, f, 2) == 2) {
@@ -4637,34 +4568,30 @@ static void gpu_graphics_action(int idx)
                                          _("Enter again: enable the NVIDIA GPU."));
     if (!repeat_confirm(REP_GPU_GRAPHICS, id, snap, msg)) return;
     const char *args[] = { mux ? (to_second ? "discrete" : "hybrid") : (to_second ? "off" : "on"), NULL };
-    if (submit_job(mux ? "gpu-graphics-mux" : "gpu-graphics-dgpu", args, &gpu_graphics_job,
-                   _("Could not start the graphics change: %s"), NULL) < 0) return;
-    set_notice(_("Changing graphics firmware setting..."));
+    (void)submit_job(mux ? "gpu-graphics-mux" : "gpu-graphics-dgpu", args, &gpu_graphics_job,
+                     _("Could not start the graphics change: %s"), NULL, _("Changing graphics firmware setting..."));
 }
 
-static void gpu_unlock_action(void)
+static void gpu_unlock_row(int remove)
 {
-    const char *kind = "gpu-unlock-set", *value = "off";
-    ui_repeat_clear(&settings_repeat);
+    if (!remove) ui_repeat_clear(&settings_repeat);
     if (job_waiting(&gpu_unlock_job)) return;
-    if (!(access(GPU_UNLOCK_DOC, R_OK) == 0)) { kind = "gpu-unlock-install"; value = "all"; }
-    else if (strcmp(gpu_unlock_cfg, "off") == 0) value = "all";
-    const char *args[] = { value, NULL };
-    if (submit_job(kind, args, &gpu_unlock_job, _("Could not start the NVIDIA GPU unlock: %s"), NULL) < 0) return;
-    set_notice(!strcmp(kind, "gpu-unlock-install") ?
-        _("Fetching gpu-unlock from GitHub and building it; this takes a while...") :
-        !strcmp(value, "all") ? _("Turning the NVIDIA GPU unlock on...") : _("Turning the NVIDIA GPU unlock off..."));
-}
-
-static void gpu_unlock_remove_row(void)
-{
-    if (job_waiting(&gpu_unlock_job)) return;
-    if (!(access(GPU_UNLOCK_DOC, R_OK) == 0)) { ui_repeat_clear(&settings_repeat); set_notice(_("NVIDIA GPU unlock is not installed.")); return; }
-    /* TRANSLATORS: Delete is the Delete key; keep it. */
-    if (!repeat_confirm(REP_GPU_UNLOCK_REMOVE, "gpu-unlock", NULL,
-                        _("Press Delete again to remove gpu-unlock and rebuild the boot image."))) return;
-    if (submit_job("gpu-unlock-remove", NULL, &gpu_unlock_job, _("Could not remove NVIDIA GPU unlock: %s"), NULL) < 0) return;
-    set_notice(_("Removing NVIDIA GPU unlock and rebuilding the boot image..."));
+    int installed = access(GPU_UNLOCK_DOC, R_OK) == 0;
+    if (remove) {
+        if (!installed) { ui_repeat_clear(&settings_repeat); set_notice(_("NVIDIA GPU unlock is not installed.")); return; }
+        /* TRANSLATORS: Delete is the Delete key; keep it. */
+        if (!repeat_confirm(REP_GPU_UNLOCK_REMOVE, "gpu-unlock", NULL,
+                            _("Press Delete again to remove gpu-unlock and rebuild the boot image."))) return;
+        (void)submit_job("gpu-unlock-remove", NULL, &gpu_unlock_job, _("Could not remove NVIDIA GPU unlock: %s"), NULL,
+                         _("Removing NVIDIA GPU unlock and rebuilding the boot image..."));
+        return;
+    }
+    int enable = !installed || !strcmp(gpu_unlock_cfg, "off");
+    const char *args[] = { enable ? "all" : "off", NULL };
+    (void)submit_job(installed ? "gpu-unlock-set" : "gpu-unlock-install", args, &gpu_unlock_job,
+        _("Could not start the NVIDIA GPU unlock: %s"), NULL,
+        !installed ? _("Fetching gpu-unlock from GitHub and building it; this takes a while...") :
+        enable ? _("Turning the NVIDIA GPU unlock on...") : _("Turning the NVIDIA GPU unlock off..."));
 }
 
 static int storage_disks_from_json(struct json_object *list, const char *size_key,
@@ -4689,11 +4616,11 @@ static void load_storage_status(void)
 {
     static char buf[32768];
     nstorage_vols = nstorage_disks = 0;
-    struct json_object *root = status_json(LOCACHY_STORAGE, buf, sizeof buf), *arr;
+    struct json_object *root = status_json(LOCACHY_STORAGE, buf, sizeof buf, 0), *arr;
     if (!root) return;
-    char cs[40];
-    if (js_string(root, "compute_storage", cs, sizeof cs))
-        base_copy_z(compute_storage_cfg, sizeof compute_storage_cfg, strcmp(cs, "none") == 0 ? "" : cs);
+    const char *selected_storage = jobj_str(root, "compute_storage", NULL);
+    if (selected_storage)
+        base_copy_z(compute_storage_cfg, sizeof compute_storage_cfg, strcmp(selected_storage, "none") == 0 ? "" : selected_storage);
     if ((arr = jobj_arr(root, "volumes")) != NULL) {
         for (size_t i = 0, n = json_object_array_length(arr); i < n && nstorage_vols < MAX_STORAGE_VOLS; i++) {
             struct json_object *o = json_object_array_get_idx(arr, i), *u = jobj_obj(o, "usage");
@@ -4742,7 +4669,7 @@ static void winmaint_load_targets(void)
     winmaint_shrink_armed = winmaint_vm_locked = 0;
     winmaint_win_installed = -1;
     winmaint_tools_ready = 1;
-    struct json_object *root = status_json(LOCACHY_WINMAINT, buf, sizeof buf);
+    struct json_object *root = status_json(LOCACHY_WINMAINT, buf, sizeof buf, 0);
     if (!root) return;
     char mode[16] = "";
     double g = 0;
@@ -4777,7 +4704,7 @@ static void storage_volume_action(int vol_idx, int key)
     if (key == K_LEFT || key == K_RIGHT) {
         int cur = 0;
         for (int i = 0; i < 3; i++) if (strcmp(v->role, roles[i]) == 0) { cur = i; break; }
-        args[1] = roles[(cur + (key == K_RIGHT ? 1 : 2)) % 3];
+        args[1] = roles[step_wrap(cur, 3, key == K_RIGHT ? 1 : -1)];
         job = "storage-set-role"; err = _("Could not change volume role: %s"); subject = NULL;
         queued = _("Setting role of %.32s to %s...");
     } else if (key == K_DEL) {
@@ -4795,7 +4722,7 @@ static void storage_volume_action(int vol_idx, int key)
         err = v->mounted ? _("Could not unmount %.32s: %s") : _("Could not mount %.32s: %s");
         queued = v->mounted ? _("Unmounting %.32s...") : _("Mounting %.32s...");
     }
-    if (submit_job(job, args, &storage_job, err, subject) == 0) {
+    if (submit_job(job, args, &storage_job, err, subject, NULL) == 0) {
         if (subject) noticef(queued, subject);
         else noticef(queued, v->name, args[1]);
     }
@@ -4808,7 +4735,7 @@ static int cycle_numeric_choice(double cur, const int *vals, int n, int dir, int
     if (start_at_first) {
         int i = 0;
         for (int k = 0; k < n; k++) if (vals[k] == cur) { i = k; break; }
-        return vals[(i + (dir < 0 ? n - 1 : 1)) % n];
+        return vals[step_wrap(i, n, dir)];
     }
     int i = dir > 0 ? 0 : n - 1;
     while (i >= 0 && i < n && (dir > 0 ? vals[i] <= cur : vals[i] >= cur)) i += dir;
@@ -4820,34 +4747,62 @@ static int cycle_numeric_choice(double cur, const int *vals, int n, int dir, int
 
 struct job_messages { const char *what, *ok, *fail_last, *fail_log; };
 
+static void security_job_done(const struct jobs_row *r, const char *log, int st)
+{
+    (void)log;
+    read_rc_policy(RC_SECURITY, RC_POLICY_LAYERED); load_tpm_status(); load_duress_status();
+    if (st > 0) set_notice(security_done ? security_done : _("Security settings applied."));
+    else noticef(_("Security settings not applied: %s"), r->last[0] ? r->last : _("the job failed"));
+    security_done = NULL;
+}
+
+static void winmaint_job_done(const struct jobs_row *r, const char *log, int st)
+{
+    (void)r; (void)log;
+    if (st > 0) {
+        const struct base_label notes[] = {
+            { "create", winmaint_created ? N_("Maintenance Windows partition created.") : N_("Maintenance Windows shrink plan armed; reboot to finish creation.") },
+            { "reclaim", N_("Maintenance Windows partition reclaimed.") },
+            { "boot-once", winmaint_windows_first ? N_("Windows already starts first until switched back; nothing was armed.") : N_("One-shot Windows boot armed; LOCachy stays default on the following restart.") },
+            { "boot-default", winmaint_windows_first ? N_("Windows starts first until switched back; LOCachy stays in the firmware boot menu.") : N_("LOCachy starts first again.") },
+            { "heal-boot", winmaint_windows_first ? N_("UEFI boot order healed; Windows stays first until switched back.") : N_("UEFI boot order healed; LOCachy is first.") },
+        };
+        set_notice(_(base_label_lookup(notes, sizeof notes / sizeof *notes, winmaint_what, N_("Maintenance Windows job finished."))));
+    }
+}
+
 /* Slot identity is the address of its job id. Prefix kinds end in '*'. */
 static const struct job_slot_spec {
     int *slot;
     const char *kinds[4];
     const char *wait, *queued;
-    void (*refresh)(void);
+    int track_latest;
+    void (*refresh)(void), (*refresh_extra)(void);
+    void (*on_done)(const struct jobs_row *, const char *, int);
     struct job_messages messages;
     const struct job_messages *variants; /* terminated by an entry with no what */
-    const char *subject;
+    const char *subject, *subject_default;
+    const int *reboot;
+    const char *ok_reboot;
     char *what;
     size_t wsize;
     int clear_what, reset_rc, clear_repeat;
     enum static_text_id cache;
 } settings_job_slots[] = {
-    { .slot = &pkg_job, .kinds = { "kernel-*", "pkg-*" } },
-    { &repos_job, { "repos-rank", "repos-rank-due", "repos-set", "repos-keyring" }, .refresh = load_repos, .what = repos_what, .wsize = sizeof repos_what, .messages = { .ok = N_("Repositories changed: the next update moves the packages."), .fail_last = "%s", .fail_log = N_("Could not change the repositories; see %s.") }, .variants = (const struct job_messages[]){ { "rank", N_("Mirrors ranked."), NULL, N_("Some mirror lists were not ranked; see %s.") }, { "keyring", N_("Package keyring rebuilt and verified."), NULL, N_("Package keyring rebuild failed; see %s.") }, { 0 } } },
+    { .slot = &pkg_job, .kinds = { "kernel-*", "pkg-*" }, .track_latest = 1, .wait = N_("Wait: a package job is still running."), .on_done = pkg_done },
+    { &repos_job, { "repos-rank", "repos-rank-due", "repos-set", "repos-keyring" }, .track_latest = 1, .wait = N_("Wait: the repositories' job is still running."), .refresh = load_repos, .what = repos_what, .wsize = sizeof repos_what, .messages = { .ok = N_("Repositories changed: the next update moves the packages."), .fail_last = "%s", .fail_log = N_("Could not change the repositories; see %s.") }, .variants = (const struct job_messages[]){ { "rank", N_("Mirrors ranked."), NULL, N_("Some mirror lists were not ranked; see %s.") }, { "keyring", N_("Package keyring rebuilt and verified."), NULL, N_("Package keyring rebuild failed; see %s.") }, { 0 } } },
     { &boot_job, { "boot" }, .cache = ST_BOOT_MADE, .messages = { .ok = N_("Boot image made: the next start uses it."), .fail_log = N_("Could not make the boot image; see %s.") } },
     { &tpm_job, { "tpm-*", "secure-boot" }, .refresh = load_tpm_status, .queued = N_("queued (%d before it)"), .messages = { .ok = N_("%s done."), .fail_log = N_("%s did not finish.") }, .subject = "TPM/Secure Boot" },
-    { .slot = &security_job, .kinds = { "security-policy" }, .wait = N_("Wait: a security change is still being applied.") },
-    { &winmaint_job, { "winmaint-*" }, N_("Wait: a Maintenance Windows job is still running."), .refresh = winmaint_load_targets, .what = winmaint_what, .wsize = sizeof winmaint_what, .messages.fail_last = N_("Maintenance Windows job failed: %s") },
+    { .slot = &security_job, .kinds = { "security-policy" }, .wait = N_("Wait: a security change is still being applied."), .on_done = security_job_done },
+    { &winmaint_job, { "winmaint-*" }, N_("Wait: a Maintenance Windows job is still running."), .refresh = winmaint_load_targets, .on_done = winmaint_job_done, .what = winmaint_what, .wsize = sizeof winmaint_what, .clear_what = 1, .messages.fail_last = N_("Maintenance Windows job failed: %s") },
     { &tb_sync_job, { "tb-sync" }, .messages = { .ok = N_("Thunderbolt filter updated."), .fail_last = N_("Thunderbolt filter update failed: %s") } },
     { &gpu_driver_job, { "gpu-driver-*" }, N_("Wait: an NVIDIA driver job is still running."), .reset_rc = RC_GPU_DRIVER, .refresh = load_gpu_driver_status, .messages = { .ok = N_("NVIDIA driver updated; the boot image was rebuilt. Restart to use it."), .fail_last = N_("NVIDIA driver change failed: %s") } },
     { &gpu_unlock_job, { "gpu-unlock-*" }, N_("Wait: the NVIDIA GPU unlock job is still running."), .reset_rc = RC_GPU_UNLOCK, .clear_repeat = 1, .messages = { .ok = N_("NVIDIA GPU unlock updated; the boot image was rebuilt."), .fail_last = N_("NVIDIA GPU unlock failed: %s") } },
     { &gpu_power_job, { "gpu-power*" }, N_("Wait: the GPU power job is still running."), .reset_rc = RC_GPU_POWER, .refresh = load_gpu_power_status, .messages = { .ok = N_("GPU power setting applied."), .fail_last = N_("GPU power change failed: %s") } },
-    { &gpu_graphics_job, { "gpu-graphics-mux", "gpu-graphics-dgpu" }, .refresh = load_gpu_graphics, .messages.fail_last = N_("Graphics change failed: %s") },
-    { &storage_job, { "storage-*" }, N_("Wait: a storage job is still running."), .refresh = load_storage_status, .reset_rc = RC_STORAGE, .clear_repeat = 1, .what = storage_what, .wsize = sizeof storage_what, .clear_what = 1, .messages = { .ok = N_("Storage operation finished."), .fail_last = N_("Storage operation failed: %s") }, .variants = (const struct job_messages[]){ { .what = "mount", .ok = N_("Storage volume mounted.") }, { .what = "umount", .ok = N_("Storage volume unmounted.") }, { .what = "set-role", .ok = N_("Storage volume role updated.") }, { .what = "set-auto", .ok = N_("Storage volume auto-mount updated.") }, { .what = "set-compute", .ok = N_("Default compute storage updated.") }, { .what = "remove", .ok = N_("Storage volume detached from LOCachy (disk data kept).") }, { 0 } } },
+    { &gpu_graphics_job, { "gpu-graphics-mux", "gpu-graphics-dgpu" }, .refresh = load_gpu_graphics, .reboot = &gpu_graphics_reboot, .ok_reboot = N_("Graphics setting saved in firmware. Restart to apply it."), .messages = { .ok = N_("Graphics setting updated."), .fail_last = N_("Graphics change failed: %s") } },
+    { &storage_job, { "storage-*" }, N_("Wait: a storage job is still running."), .refresh = load_storage_status, .refresh_extra = load_compute_status, .reset_rc = RC_STORAGE, .clear_repeat = 1, .what = storage_what, .wsize = sizeof storage_what, .clear_what = 1, .messages = { .ok = N_("Storage operation finished."), .fail_last = N_("Storage operation failed: %s") }, .variants = (const struct job_messages[]){ { .what = "mount", .ok = N_("Storage volume mounted.") }, { .what = "umount", .ok = N_("Storage volume unmounted.") }, { .what = "set-role", .ok = N_("Storage volume role updated.") }, { .what = "set-auto", .ok = N_("Storage volume auto-mount updated.") }, { .what = "set-compute", .ok = N_("Default compute storage updated.") }, { .what = "remove", .ok = N_("Storage volume detached from LOCachy (disk data kept).") }, { 0 } } },
     { &bat_model_job, { "battery-model-*" }, N_("Wait: an adaptive charging model job is still running."), .refresh = power_refresh_devices, .what = bat_model_what, .wsize = sizeof bat_model_what, .clear_what = 1, .clear_repeat = 1, .messages = { .ok = N_("Adaptive charging model downloaded and verified."), .fail_last = N_("Could not download adaptive charging model: %s") }, .variants = (const struct job_messages[]){ { "remove", N_("Adaptive charging model removed."), N_("Could not remove adaptive charging model: %s"), NULL }, { 0 } } },
-    { &winiso_job, { "winiso-fetch" }, .refresh = load_winiso_status, .messages.fail_last = N_("Windows ISO download failed: %.120s") },
+    { &winiso_job, { "winiso-fetch" }, .refresh = load_winiso_status, .subject = winiso_job_lang, .subject_default = "en-US", .what = winiso_job_lang, .clear_what = 1, .messages = { .ok = N_("Windows 11 ISO (%s) downloaded and verified."), .fail_last = N_("Windows ISO download failed: %.120s") } },
     { &vm_remove_job, { "app-remove" }, N_("Wait: a VM removal job is already running."), .refresh = load_vm_apps, .messages = { .ok = N_("Removed VM app '%.40s'."), .fail_last = N_("Remove VM app failed: %.120s") }, .subject = vm_remove_name, .what = vm_remove_name, .clear_what = 1 },
 };
 static const size_t job_slot_count = sizeof settings_job_slots / sizeof *settings_job_slots;
@@ -4863,35 +4818,46 @@ static const char *job_suffix(const struct job_slot_spec *s, const char *kind)
     return NULL;
 }
 
-static int submit_job(const char *kind, const char *const args[], int *slot, const char *failed, const char *subject)
+static int submit_job(const char *kind, const char *const args[], int *slot, const char *failed, const char *subject, const char *queued)
 {
+    const struct job_slot_spec *spec = NULL;
+    for (size_t i = 0; i < job_slot_count; i++)
+        if (settings_job_slots[i].slot == slot) { spec = &settings_job_slots[i]; break; }
+    if (*slot && spec && spec->wait && !spec->track_latest &&
+        !(slot == &bat_model_job && !strcmp(kind, "battery-model-fetch") && !strcmp(bat_model_what, "remove"))) {
+        set_notice(_(spec->wait));
+        return -1;
+    }
     char why[256] = "";
     int id = 0, position = 0;
     if (jobs_submit(kind, args, &id, &position, why, sizeof why) < 0) {
-        if (subject) noticef(failed, subject, why);
+        if (!failed) say("settings: locachy-pkg %s %s: %s", pkg_action, pkg_name, why[0] ? why : "not a job");
+        else if (subject) noticef(failed, subject, why);
         else noticef(failed, why);
         return -1;
     }
     *slot = id;
-    for (size_t i = 0; i < job_slot_count; i++) {
-        const struct job_slot_spec *s = &settings_job_slots[i];
-        if (s->slot != slot) continue;
-        const char *what = job_suffix(s, kind);
-        if (s->wsize && what && *what) base_copy_z(s->what, s->wsize, what);
-        if (s->queued) noticef(_(s->queued), position);
-        break;
+    if (spec) {
+        const char *what = job_suffix(spec, kind);
+        if (spec->wsize && what && *what) base_copy_z(spec->what, spec->wsize, what);
+        if (!queued && spec->queued) noticef(_(spec->queued), position);
     }
+    if (queued) set_notice(queued);
     return 0;
+}
+
+static const char *job_wait_text(const int *slot)
+{
+    for (size_t i = 0; i < job_slot_count; i++)
+        if (settings_job_slots[i].slot == slot) return settings_job_slots[i].wait;
+    return NULL;
 }
 
 static int job_waiting(const int *slot)
 {
-    if (!*slot) return 0;
-    for (size_t i = 0; i < job_slot_count; i++) {
-        const struct job_slot_spec *s = &settings_job_slots[i];
-        if (s->slot == slot && s->wait) { set_notice(_(s->wait)); return 1; }
-    }
-    return 0;
+    const char *wait = *slot ? job_wait_text(slot) : NULL;
+    if (wait) set_notice(_(wait));
+    return wait != NULL;
 }
 
 static void poll_settings_jobs(const int *only)
@@ -4909,43 +4875,22 @@ static void poll_settings_jobs(const int *only)
         for (const struct job_messages *v = s->variants; v && v->what; v++)
             if (!strcmp(v->what, s->what)) { m = v; break; }
         if (s->clear_repeat) ui_repeat_clear(&settings_repeat);
-        if (s->reset_rc) { rc_reset_defaults(s->reset_rc); rc_read(on_rc, NULL); }
+        if (s->reset_rc) { read_rc_policy(s->reset_rc, RC_POLICY_DEFAULTS); rc_read(on_rc, NULL); }
         if (s->refresh) s->refresh();
-        if (s->slot == &storage_job) load_compute_status();
+        if (s->refresh_extra) s->refresh_extra();
         if (s->cache) load_static_text(s->cache);
         int st = !strcmp(r.state, "done") && r.status == 0 ? 1 : -1;
         if (st > 0 && m->ok) {
-            if (s->subject) noticef(_(m->ok), s->subject); else set_notice(_(m->ok));
+            const char *msg = s->reboot && *s->reboot == 1 ? s->ok_reboot : m->ok;
+            if (s->subject) noticef(_(msg), *s->subject || !s->subject_default ? s->subject : s->subject_default);
+            else set_notice(_(msg));
         } else if (st < 0) {
             const struct job_messages *fm = m->fail_last || m->fail_log ? m : &s->messages;
             if (fm->fail_last && r.last[0]) noticef(_(fm->fail_last), r.last);
             else if (fm->fail_log) noticef(_(fm->fail_log), s->subject ? s->subject : log);
             else if (fm->fail_last) noticef(_(fm->fail_last), log);
         }
-        if (s->slot == &pkg_job) pkg_done(&r, log, st);
-        else if (s->slot == &security_job) {
-            reload_rc_policy(RC_SECURITY); load_tpm_status(); load_duress_status();
-            if (st > 0) set_notice(security_done ? security_done : _("Security settings applied."));
-            else noticef(_("Security settings not applied: %s"), r.last[0] ? r.last : _("the job failed"));
-            security_done = NULL;
-        } else if (s->slot == &winmaint_job) {
-            if (st > 0) {
-                const struct base_label notes[] = {
-                    { "create", winmaint_created ? N_("Maintenance Windows partition created.") : N_("Maintenance Windows shrink plan armed; reboot to finish creation.") },
-                    { "reclaim", N_("Maintenance Windows partition reclaimed.") },
-                    { "boot-once", winmaint_windows_first ? N_("Windows already starts first until switched back; nothing was armed.") : N_("One-shot Windows boot armed; LOCachy stays default on the following restart.") },
-                    { "boot-default", winmaint_windows_first ? N_("Windows starts first until switched back; LOCachy stays in the firmware boot menu.") : N_("LOCachy starts first again.") },
-                    { "heal-boot", winmaint_windows_first ? N_("UEFI boot order healed; Windows stays first until switched back.") : N_("UEFI boot order healed; LOCachy is first.") },
-                };
-                set_notice(_(base_label_lookup(notes, sizeof notes / sizeof *notes, winmaint_what, N_("Maintenance Windows job finished."))));
-            }
-            winmaint_what[0] = '\0';
-        } else if (s->slot == &gpu_graphics_job && st > 0) {
-            set_notice(gpu_graphics_reboot == 1 ? _("Graphics setting saved in firmware. Restart to apply it.") : _("Graphics setting updated."));
-        } else if (s->slot == &winiso_job) {
-            if (st > 0) noticef(_("Windows 11 ISO (%s) downloaded and verified."), winiso_job_lang[0] ? winiso_job_lang : "en-US");
-            winiso_job_lang[0] = '\0';
-        }
+        if (s->on_done) s->on_done(&r, log, st);
         if (s->clear_what) s->what[0] = '\0';
     }
 }
@@ -5005,15 +4950,15 @@ static void choose_machine(int i)
     base_copy_z(active_machine, sizeof active_machine, value);
     int had_gpu_power = gpu_power_method[0] != '\0';
     nmachine_mod_pkgs = 0;
-    rc_reset_defaults(RC_MACHINE);
+    read_rc_policy(RC_MACHINE, RC_POLICY_DEFAULTS);
     rc_read(on_rc, NULL);
     load_gpu_power_status(); load_monitors();
     int applied = apply_all();
     kill(1, SIGHUP);
     int queued_gpu = (gpu_power_method[0] || had_gpu_power) && !gpu_power_job &&
-                     submit_job("gpu-power-apply", NULL, &gpu_power_job, "%s", NULL) == 0;
+                     submit_job("gpu-power-apply", NULL, &gpu_power_job, "%s", NULL, NULL) == 0;
     int queued_boot = strcmp(old_cmdline, boot_cmdline) != 0 && !boot_job &&
-                      submit_job("boot", NULL, &boot_job, "%s", NULL) == 0;
+                      submit_job("boot", NULL, &boot_job, "%s", NULL, NULL) == 0;
     int queued_pkg = 0, mod_changed = 0;
     for (int pass = 0; !mod_changed && pass < 2; pass++) {
         const struct module_packages *from = pass ? machine_mod_pkgs : old_mod_pkgs;
@@ -5056,7 +5001,7 @@ static void pick_machine(void)
     find_machines();
     const char *items[sizeof machine_labels / sizeof *machine_labels];
     for (int i = 0; i < nmachines; i++) items[i] = machine_labels[i];
-    int chosen = settings_pick_list((struct ui_pick){
+    int chosen = settings_pick_list((struct ui_pick){ .filterable = 1,
         .subtitle = "", .empty = _("No matching machine profile."),
         .group = machine_pick_group, .match = machine_pick_match, .draw_row = machine_pick_draw_row,
     }, _("Machine profile: arrows to select; Enter: apply; Esc: back"), items, nmachines, cycle_step(active_machine, machine_profiles, sizeof machine_profiles[0], nmachines, 0));
@@ -5082,7 +5027,7 @@ struct setting_row {
     int section;
     enum setting_kind kind;
     enum setting_view view;
-    int flags;
+    int flags, arg;
     const char *label, *hint, *key, *security;
     void *target;
     size_t size;
@@ -5090,22 +5035,36 @@ struct setting_row {
     const struct rc_binding *rc;
     const char *changed[2];
     const int *presets;
-    int npresets, *explicit_value;
+    int npresets;
     const char *saved;
-    const struct term_tool *tool;
+    const struct term_tool *tool, *shortcut_tool;
     const char *repo_action, *repo_queued;
+    const char *job_kind, *job_failure, *job_queued;
+    int *job_slot;
     enum setting_provider provider;
     const char *module_id;
     void (*enter)(void);
-    int (*apply)(void);
+    int *preview;
+    const int *preview_default;
+    void (*cancel_preview)(void);
+    void (*enter_arg)(int);
+    void (*key_arg)(int);
+    void (*slot_action)(int, int);
+    const char *(*text_arg)(enum net_service, int);
     void (*adjust_slot)(int, int);
     int min, max, step;
     const char *format, *zero, *note;
     const char *alternate_hint;
     const int *hint_flag;
-    const char *unavailable_module, *unavailable_note;
+    const char *unavailable_module, *unavailable_note, *unavailable_text;
+    const char *available_text;
     const int *available_flag;
-    const char *text, *text_default, *text_module, *empty_note;
+    const char *text, *text_default, *text_module, *text_suffix, *empty_note;
+    const int *text_number;
+    const char *const *text_choices;
+    const int *text_busy;
+    const char *text_busy_value, *text_busy_match;
+    const char *text_check;
     const int *empty_count;
     void (*note_fn)(void);
     const struct source_setting *source;
@@ -5128,8 +5087,8 @@ static int component_installed(const struct module_row *s)
 static const struct setting_row *setting_row_at(int idx);
 static int setting_opens(const struct setting_row *r)
 {
-    return r && (r->kind == SK_ACTION || r->kind == SK_PICKER || r->kind == SK_SUBPAGE ||
-                 r->kind == SK_FORM_OPEN || r->kind == SK_KEY_CAPTURE);
+    return r && ((1u << r->kind) & ((1u << SK_ACTION) | (1u << SK_PICKER) | (1u << SK_SUBPAGE) |
+                                    (1u << SK_FORM_OPEN) | (1u << SK_KEY_CAPTURE)));
 }
 
 static int setting_readonly(int idx)
@@ -5137,8 +5096,8 @@ static int setting_readonly(int idx)
     const struct setting_row *r = setting_row_at(idx);
     return !r || r->kind == SK_READONLY_INFO ||
            (r->id == SR_BAT_THRESH && power_charge_managed()) ||
-           (r->id == SR_TABLET_MODE && !tablet_capable) ||
-           (r->id == SR_TABLET_INPUT && !internal_input_cfg[0]);
+           (r->unavailable_text && ((r->available_flag && !*r->available_flag) ||
+                                   (r->available_text && !*r->available_text)));
 }
 
 static void row_hint(void);
@@ -5314,6 +5273,45 @@ static void load_static_text(enum static_text_id id)
     }
 }
 
+static int tpm_enroll_allowed(void)
+{
+    if (!login_skip) return 1;
+    set_notice(_("Not bound: with no lock at boot, anyone who turns it on would be in. Turn the boot lock on first."));
+    return 0;
+}
+
+static void secure_boot_done(int status)
+{
+    if (status == 0) set_notice(tpm_pending ?
+        _("Secure Boot keys enrolled. At the next start the passphrase is asked once; the TPM is bound to the new keys then.") :
+        _("Secure Boot keys enrolled; turn Secure Boot on in the firmware if it does not come on by itself."));
+}
+
+static void face_term_row(int add)
+{
+    const char *user = user_name();
+    if (!module_complete(module_find("howdy")) || !user || (!add && access(IR_EMITTER, X_OK) != 0)) {
+        noticef(_("%s is not installed."), add ? "howdy" : "linux-enable-ir-emitter");
+        return;
+    }
+    char *const howdy_add[] = { FACE_CAMERA_TOOL, "add", "--user", (char *)user, "--interactive", NULL };
+    char *const emitter[] = { IR_EMITTER, "configure", NULL };
+    run_term_spec(&(const struct term_tool){ .argv = add ? howdy_add : emitter,
+        .ok = N_("%s done."), .fail = N_("%s did not finish."), .notice_first = 1,
+        .subject = add ? "howdy add" : "linux-enable-ir-emitter configure", .refresh = load_faces });
+}
+
+static void rclone_term_row(void)
+{
+    if (!module_id_installed("rclone")) { set_notice(_("rclone is not installed: the Cloud drives installed line installs it.")); return; }
+    char relogin[256];
+    rclone_status_summary(NULL, 0, relogin, sizeof relogin);
+    char *const config[] = { RCLONE_SERVICE, "--config", NULL };
+    char *const reconnect[] = { RCLONE_SERVICE, "--reconnect", relogin, NULL };
+    run_term_spec(&(const struct term_tool){ .argv = relogin[0] ? reconnect : config,
+        .ok = N_("rclone config done."), .fail = N_("rclone config did not finish."), .cache = ST_CLOUD });
+}
+
 static const struct setting_row setting_rows[] = {
     { .id = SR_TP_SENS, .section = SS_POINTER, .kind = SK_RANGE_RC, .view = SV_METER, .label = N_("TrackPoint Sensitivity"), .target = &tp_sens, .min = 10, .max = 255, .step = 10, .format = "%3d / 255", .flags = SF_TRACKPOINT },
     { .id = SR_TP_SPEED, .section = SS_POINTER, .kind = SK_RANGE_RC, .view = SV_METER, .label = N_("TrackPoint Speed"), .target = &tp_speed, .min = 10, .max = 255, .step = 10, .format = "%3d / 255", .flags = SF_TRACKPOINT },
@@ -5321,8 +5319,8 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_POINTER, .section = SS_POINTER, .kind = SK_RANGE_RC, .view = SV_METER, .label = N_("Pointer Acceleration"), .target = &ptr_accel, .min = -10, .max = 10, .step = 1, .format = "%+4.1f" },
     { .id = SR_CLICKS, .section = SS_POINTER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Touchpad Clicks"), .rc = &rc_bindings[RB_CLICKS] },
     { .id = SR_CIRC, .section = SS_POINTER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Touchpad Scrolling"), .rc = &rc_bindings[RB_CIRC], .flags = SF_CIRCULAR | SF_LABWC },
-    { .id = SR_CIRC_WIDTH, .section = SS_POINTER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Circular scroll range"), .flags = SF_IND | SF_CIRCULAR, .key = "touchpad_circular_width", .target = &circular_width, .explicit_value = &circular_width_set, .min = 1, .max = 50, .step = 1, .format = "%d", .saved = N_("Saved in libinput; applies when the pointer context next opens.") },
-    { .id = SR_CIRC_DWELL, .section = SS_POINTER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Circular scroll dwell"), .flags = SF_IND | SF_CIRCULAR, .key = "touchpad_circular_dwell", .target = &circular_delay, .explicit_value = &circular_delay_set, .max = 2000, .step = 50, .format = "%d ms", .saved = N_("Saved in libinput; applies when the pointer context next opens.") },
+    { .id = SR_CIRC_WIDTH, .section = SS_POINTER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Circular scroll range"), .flags = SF_IND | SF_CIRCULAR, .step = 1, .format = "%d", .saved = N_("Saved in libinput; applies when the pointer context next opens."), .rc = &rc_bindings[RB_CIRC_WIDTH] },
+    { .id = SR_CIRC_DWELL, .section = SS_POINTER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Circular scroll dwell"), .flags = SF_IND | SF_CIRCULAR, .step = 50, .format = "%d ms", .saved = N_("Saved in libinput; applies when the pointer context next opens."), .rc = &rc_bindings[RB_CIRC_DWELL] },
     { .id = SR_MID_SCROLL, .section = SS_POINTER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Middle-button Scrolling"), .rc = &rc_bindings[RB_MID_SCROLL], .flags = SF_LABWC },
     { .id = SR_IME, .section = SS_KEYBOARD, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "ime" },
     { .id = SR_IME_ZH, .section = SS_KEYBOARD, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "ime-zh", .flags = SF_IND },
@@ -5343,27 +5341,27 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_EXTD_TB_SHARED, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Thunderbolt shared link"), .rc = &rc_bindings[RB_EXTD_TB_SHARED], .flags = SF_TB },
     { .id = SR_EXTD_PAIRED_ONLY, .section = SS_DISPLAY, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Extended display paired only"), .rc = &rc_bindings[RB_EXTD_PAIRED_ONLY], .changed = { N_("Extended display allows one-time pairing codes; applies on next session."), N_("Extended display accepts paired devices only; applies on next session.") } },
     { .id = SR_EXTD_LAN, .section = SS_DISPLAY, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Extended display over the network"), .rc = &rc_bindings[RB_EXTD_LAN], .changed = { N_("Extended display listens on the cable only."), N_("Extended display also listens on the local network while it is open (not while full-system Tor is on).") } },
-    { .id = SR_EXTD_CHOOSE_SECONDS, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display countdown (s)"), .key = extd_choose_key, .target = &extd_choose_seconds, .max = EXTDISPLAY_CHOOSE_SECONDS_MAX, .step = 1, .format = "%d", .saved = N_("Extended display countdown saved: %d s.") },
-    { .id = SR_EXTD_DEFAULT_HOST, .section = SS_DISPLAY, .kind = SK_FORM_OPEN, .label = N_("Extended display default host"), .hint = N_("Enter: choose a paired host or None.") },
-    { .id = SR_TABLET_MODE, .section = SS_TABLET, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Tablet mode"), .target = &tablet_on },
+    { .id = SR_EXTD_CHOOSE_SECONDS, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display countdown (s)"), .step = 1, .format = "%d", .saved = N_("Extended display countdown saved: %d s."), .rc = &rc_bindings[RB_EXTD_CHOOSE_SECONDS] },
+    { .id = SR_EXTD_DEFAULT_HOST, .enter_arg = paired_hosts, .arg = 1, .section = SS_DISPLAY, .kind = SK_FORM_OPEN, .label = N_("Extended display default host"), .hint = N_("Enter: choose a paired host or None.") },
+    { .id = SR_TABLET_MODE, .available_flag = &tablet_capable, .unavailable_text = N_("This machine has no tablet mode"), .section = SS_TABLET, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Tablet mode"), .target = &tablet_on },
     { .id = SR_AUTO_ROTATE, .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Automatic rotation"), .rc = &rc_bindings[RB_AUTO_ROTATE], .flags = SF_HUP | SF_BAR },
-    { .id = SR_TABLET_INPUT, .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Built-in keyboard and touchpad"), .rc = &rc_bindings[RB_TABLET_INPUT], .flags = SF_HUP | SF_BAR },
+    { .id = SR_TABLET_INPUT, .available_text = internal_input_cfg, .unavailable_text = N_("No built-in devices are declared"), .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Built-in keyboard and touchpad"), .rc = &rc_bindings[RB_TABLET_INPUT], .flags = SF_HUP | SF_BAR },
     { .id = SR_TABLET_LID, .section = SS_TABLET, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Ignore the lid in tablet mode"), .rc = &rc_bindings[RB_TABLET_LID], .flags = SF_HUP, .changed = { N_("Lid close locks and sleeps as usual in tablet mode."), N_("Lid close is ignored in tablet mode.") } },
     { .id = SR_OSK, .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("On-screen keyboard"), .rc = &rc_bindings[RB_OSK], .flags = SF_BAR, .hint = N_("Left/Right: choose when the on-screen keyboard appears automatically; the top bar's Kbd toggle shows in tablet mode, and always with Manual only or Always auto.") },
     { .id = SR_OSK_DOCK, .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("On-screen keyboard placement"), .rc = &rc_bindings[RB_OSK_DOCK], .flags = SF_BAR, .hint = N_("Left/Right: dock shrinks windows above the keyboard; float places it over windows without resizing them.") },
-    { .id = SR_OSK_HEIGHT, .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("On-screen keyboard height"), .target = &osk_row_height, .key = "osk_height", .flags = SF_BAR, .min = OSK_ROW_HEIGHT_MIN, .max = OSK_ROW_HEIGHT_MAX, .step = OSK_ROW_HEIGHT_STEP, .format = "%d px", .saved = N_("On-screen keyboard height: %d px per row."), .hint = N_("Left/Right: adjust key row height in logical pixels (28-88 px).") },
-    { .id = SR_GPU_DRIVER, .section = SS_GRAPHICS, .kind = SK_PICKER, .view = SV_CHOICE, .label = N_("NVIDIA driver (DKMS)"), .enter = gpu_driver_apply_row, .hint = N_("Choose Auto, a packaged DKMS branch, or Off; Enter applies."), .refresh = load_gpu_driver_status, .loaded = &gpu_driver_loaded },
+    { .id = SR_OSK_HEIGHT, .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("On-screen keyboard height"), .flags = SF_BAR, .step = OSK_ROW_HEIGHT_STEP, .format = "%d px", .saved = N_("On-screen keyboard height: %d px per row."), .hint = N_("Left/Right: adjust key row height in logical pixels (28-88 px)."), .rc = &rc_bindings[RB_OSK_HEIGHT] },
+    { .id = SR_GPU_DRIVER, .section = SS_GRAPHICS, .kind = SK_PICKER, .view = SV_CHOICE, .label = N_("NVIDIA driver (DKMS)"), .preview = &gpu_driver_choice, .preview_default = &gpu_driver_default, .job_kind = "gpu-driver-set", .job_slot = &gpu_driver_job, .job_failure = N_("Could not start NVIDIA driver change: %s"), .hint = N_("Choose Auto, a packaged DKMS branch, or Off; Enter applies."), .refresh = load_gpu_driver_status, .loaded = &gpu_driver_loaded },
     { .id = SR_GPU_GSP, .section = SS_GRAPHICS, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("NVIDIA GSP firmware"), .rc = &rc_bindings[RB_GPU_GSP], .flags = SF_IND, .hint = N_("Open DKMS always uses GSP firmware."), .refresh = load_gpu_driver_status, .loaded = &gpu_driver_loaded },
     { .id = SR_GPU_GRAPHICS, .section = SS_GRAPHICS, .kind = SK_BOOL_RC, .view = SV_CHOICE, .label = N_("Hybrid graphics policy"), .rc = &rc_bindings[RB_GPU_GRAPHICS], .hint_flag = &gpu_graphics_auto, .alternate_hint = N_("automatic; keeps explicit display-card choices"), .changed = { N_("Graphics policy saved. Applies when graphics next starts."), N_("Graphics policy saved. Applies when graphics next starts.") }, .hint = N_("off; leaves existing routing unchanged") },
-    { .id = SR_GPU_MUX, .section = SS_GRAPHICS, .kind = SK_ACTION, .label = N_("Firmware display routing"), .hint = N_("Enter twice: change firmware MUX routing; restart is required and no automatic restart occurs.") },
-    { .id = SR_GPU_DGPU, .section = SS_GRAPHICS, .kind = SK_ACTION, .label = N_("NVIDIA discrete GPU"), .hint = N_("Enter twice: enable or disable the dGPU only when firmware confirms it is safe.") },
-    { .id = SR_GPU_UNLOCK, .section = SS_GRAPHICS, .kind = SK_ACTION, .label = N_("NVIDIA GPU unlock (gpu-unlock)"), .enter = gpu_unlock_action, .remove = gpu_unlock_remove_row, .hint = N_("Enter: fetch gpu-unlock from GitHub and build it, or turn it on or off   Delete: remove") },
+    { .id = SR_GPU_MUX, .enter_arg = gpu_graphics_action, .arg = SR_GPU_MUX, .section = SS_GRAPHICS, .kind = SK_ACTION, .label = N_("Firmware display routing"), .hint = N_("Enter twice: change firmware MUX routing; restart is required and no automatic restart occurs.") },
+    { .id = SR_GPU_DGPU, .enter_arg = gpu_graphics_action, .arg = SR_GPU_DGPU, .section = SS_GRAPHICS, .kind = SK_ACTION, .label = N_("NVIDIA discrete GPU"), .hint = N_("Enter twice: enable or disable the dGPU only when firmware confirms it is safe.") },
+    { .id = SR_GPU_UNLOCK, .section = SS_GRAPHICS, .kind = SK_ACTION, .label = N_("NVIDIA GPU unlock (gpu-unlock)"), .enter_arg = gpu_unlock_row, .key_arg = gpu_unlock_row, .hint = N_("Enter: fetch gpu-unlock from GitHub and build it, or turn it on or off   Delete: remove") },
     { .id = SR_VOLUME_FEEDBACK, .section = SS_SOUND, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Volume change sound"), .rc = &rc_bindings[RB_VOLUME_FEEDBACK], .unavailable_module = "audio", .unavailable_note = N_("  (audio not installed)"), .changed = { N_("No sound when the volume changes."), N_("A short sound plays on the output when its volume changes or it is chosen.") } },
     { .id = SR_BT, .section = SS_BT, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "bluetooth" },
     { .id = SR_BT_ENABLE, .section = SS_BT, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Bluetooth service"), .module_id = "bluetooth", .flags = SF_IND },
-    { .id = SR_BT_DEVICES, .section = SS_BT, .kind = SK_SUBPAGE, .label = N_("Bluetooth devices"), .flags = SF_IND, .tool = &(const struct term_tool){ .argv = (char *const[]){ "/usr/bin/bluetui", NULL }, .ok = N_("Bluetooth devices: bluetui closed."), .fail = N_("Bluetooth devices: bluetui did not finish.") }, .hint = N_("Enter: open Bluetooth devices in bluetui (the service must be on).") },
+    { .id = SR_BT_DEVICES, .text_module = "bluetooth", .text_number = &bluetooth_on, .text_choices = (const char *const[]){ N_("service off"), N_("Enter: open bluetui") }, .section = SS_BT, .kind = SK_SUBPAGE, .label = N_("Bluetooth devices"), .flags = SF_IND, .tool = &(const struct term_tool){ .argv = (char *const[]){ "/usr/bin/bluetui", NULL }, .ok = N_("Bluetooth devices: bluetui closed."), .fail = N_("Bluetooth devices: bluetui did not finish.") }, .hint = N_("Enter: open Bluetooth devices in bluetui (the service must be on).") },
     { .id = SR_PAIRED_DEVICES, .section = SS_PAIR, .kind = SK_SUBPAGE, .label = N_("Paired devices"),
-      .tool = &(const struct term_tool){ .check = LOCACHY_PAIR, .name = "locachy-pair", .refresh = load_paired_peers,
+      .tool = &(const struct term_tool){ .check = LOCACHY_PAIR, .name = "locachy-pair", .refresh_arg = paired_hosts,
         .script = "/usr/bin/sudo " LOCACHY_PAIR " list",
         .words = "Pair: sudo " LOCACHY_PAIR " add --name NAME   Revoke: sudo " LOCACHY_PAIR " revoke NAME",
         .ok = N_("Paired devices closed."), .fail = N_("Paired devices did not finish.") }, .hint = N_("Enter: list paired devices in a terminal (pair or revoke with locachy-pair).") },
@@ -5379,32 +5377,32 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_POWER_BUTTON, .section = SS_POWER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Power button"), .rc = &rc_bindings[RB_POWER_BUTTON], .flags = SF_HUP, .hint = N_("Left/Right: action when the hardware power button is pressed.") },
     { .id = SR_ZRAM, .section = SS_POWER, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Compressed RAM swap (zram)"), .rc = &rc_bindings[RB_ZRAM], .flags = SF_HUP, .changed = { N_("Compressed RAM swap (zram) off."), N_("Compressed RAM swap (zram) on.") } },
     { .id = SR_GPU_POWER, .section = SS_GPU_POWER, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("GPU power mode") },
-    { .id = SR_NVIDIA_POWERD, .section = SS_GPU_POWER, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("NVIDIA Dynamic Boost (nvidia-powerd)") },
+    { .id = SR_NVIDIA_POWERD, .text_busy = &gpu_power_job, .text_number = &nvidia_powerd_on, .text_choices = (const char *const[]){ N_("OFF"), N_("ON ") }, .section = SS_GPU_POWER, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("NVIDIA Dynamic Boost (nvidia-powerd)") },
     { .id = SR_BLANK, .section = SS_BLANK, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Turn off display automatically"), .rc = &rc_bindings[RB_BLANK], .flags = SF_HUP },
-    { .id = SR_BLANK_AFTER, .section = SS_BLANK, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Turn off display after"), .target = &blank_after, .key = "blank_after", .presets = idle_afters + 1, .npresets = NIDLE_AFTERS - 1, .flags = SF_HUP | SF_TIME },
-    { .id = SR_BAT_ADAPTIVE, .section = SS_BATTERY, .kind = SK_BOOL_RC, .view = SV_CHOICE, .label = N_("Adaptive Charging"), .target = &rc_bat_adaptive, .options = (const struct setting_option[]){ { .label = N_("off") }, { .value = 1, .label = N_("on") } }, .hint = N_("Enter+Left/Right: on/off   r: download model   Delete, twice: remove model") },
+    { .id = SR_BLANK_AFTER, .section = SS_BLANK, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Turn off display after"), .presets = idle_afters + 1, .npresets = NIDLE_AFTERS - 1, .flags = SF_HUP | SF_TIME, .rc = &rc_bindings[RB_BLANK_AFTER] },
+    { .id = SR_BAT_ADAPTIVE, .key_arg = power_model_job, .shortcut_key = 'r', .section = SS_BATTERY, .kind = SK_BOOL_RC, .view = SV_CHOICE, .label = N_("Adaptive Charging"), .target = &rc_bat_adaptive, .options = (const struct setting_option[]){ { .label = N_("off") }, { .value = 1, .label = N_("on") } }, .hint = N_("Enter+Left/Right: on/off   r: download model   Delete, twice: remove model") },
     { .id = SR_BAT_FULL, .section = SS_BATTERY, .kind = SK_ACTION, .label = N_("Charge to Full Now"), .enter = charge_to_full_now, .note_fn = power_charge_notes },
     { .id = SR_BAT_THRESH, .section = SS_BATTERY, .kind = SK_RANGE_RC, .view = SV_CHOICE, .provider = SP_THRESHOLD, .adjust_slot = adjust_power_threshold },
     { .id = SR_BAT_PAGE, .section = SS_BATTERY, .kind = SK_SUBPAGE, .label = N_("Battery curves & health"), .enter = power_curves_page, .note_fn = add_power_category_notes, .hint = N_("Enter: open battery curves, health and handoff history.") },
-    { .id = SR_NMTUI, .section = SS_NET, .kind = SK_SUBPAGE, .label = N_("Connections (Wi-Fi, Ethernet)"), .tool = &(const struct term_tool){ .argv = (char *const[]){ NMTUI, NULL }, .check = NMTUI, .name = "nmtui", .refresh = load_nets, .ok = N_("Network connections: nmtui closed."), .fail = N_("Network connections: nmtui did not finish.") }, .hint = N_("Enter: set up Wi-Fi or wired connections in nmtui.") },
+    { .id = SR_NMTUI, .text_check = NMTUI, .text_choices = (const char *const[]){ N_("Enter: open nmtui") }, .section = SS_NET, .kind = SK_SUBPAGE, .label = N_("Connections (Wi-Fi, Ethernet)"), .tool = &(const struct term_tool){ .argv = (char *const[]){ NMTUI, NULL }, .check = NMTUI, .name = "nmtui", .refresh = load_nets, .ok = N_("Network connections: nmtui closed."), .fail = N_("Network connections: nmtui did not finish.") }, .hint = N_("Enter: set up Wi-Fi or wired connections in nmtui.") },
     { .id = SR_NW, .section = SS_NET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_NET },
-    { .id = SR_MAC_DEFAULT, .section = SS_NET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("MAC on new networks"), .empty_note = N_("No saved network yet."), .empty_count = &nnets },
+    { .id = SR_MAC_DEFAULT, .text_number = &mac_default, .text_choices = mac_labels, .section = SS_NET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("MAC on new networks"), .empty_note = N_("No saved network yet."), .empty_count = &nnets },
     { .id = SR_TS, .section = SS_TS, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "tailscale" },
     { .id = SR_TS_ENABLE, .section = SS_TS, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Tailscale VPN"), .module_id = "tailscale", .flags = SF_IND },
-    { .id = SR_TS_ACCOUNT, .section = SS_TS, .kind = SK_ACTION, .label = N_("Tailscale account"), .flags = SF_IND },
+    { .id = SR_TS_ACCOUNT, .text_arg = settings_net_status, .arg = NET_TAILSCALE, .section = SS_TS, .kind = SK_ACTION, .label = N_("Tailscale account"), .flags = SF_IND },
     { .id = SR_SSH, .section = SS_SSH, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("SSH server (sshd)") },
-    { .id = SR_SSH_PORT, .section = SS_SSH, .kind = SK_FORM_OPEN, .label = N_("sshd port"), .enter = ssh_edit_port_row, .flags = SF_IND, .hint = N_("Enter: set sshd port (1-65535).") },
+    { .id = SR_SSH_PORT, .text_number = &ssh_port, .format = N_("%d   (Enter)"), .section = SS_SSH, .kind = SK_FORM_OPEN, .label = N_("sshd port"), .enter = ssh_edit_port_row, .flags = SF_IND, .hint = N_("Enter: set sshd port (1-65535).") },
     { .id = SR_SSH_PASSWORD, .section = SS_SSH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("sshd password login"), .rc = &rc_bindings[RB_SSH_PASSWORD], .flags = SF_IND | SF_SSH, .changed = { N_("sshd password login disabled (public key only)."), N_("sshd password login enabled (root login stays disabled).") } },
     { .id = SR_SSH_KEYS, .section = SS_SSH, .kind = SK_SUBPAGE, .label = N_("sshd AuthorizedKeys"), .enter = manage_ssh_authorized_keys, .flags = SF_IND, .hint = N_("Enter: manage sshd AuthorizedKeys (add or remove public keys).") },
-    { .id = SR_SSH_HOST, .section = SS_SSH, .kind = SK_ACTION, .label = N_("sshd host key"), .enter = ssh_regen_host_key_row, .flags = SF_IND, .hint = N_("Enter, twice: regenerate sshd host key."), .refresh = load_ssh_host_fp, .loaded = &ssh_host_fp_loaded },
+    { .id = SR_SSH_HOST, .text = ssh_host_fp, .text_default = N_("not generated yet   (Enter: generate)"), .format = N_("%.64s   (Enter: regenerate)"), .section = SS_SSH, .kind = SK_ACTION, .label = N_("sshd host key"), .enter = ssh_regen_host_key_row, .flags = SF_IND, .hint = N_("Enter, twice: regenerate sshd host key."), .refresh = load_ssh_host_fp, .loaded = &ssh_host_fp_loaded },
     { .id = SR_CL, .section = SS_CL, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "clash" },
     { .id = SR_CL_MODE, .section = SS_CL, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Clash proxy"), .flags = SF_IND },
     { .id = SR_CL_URL, .section = SS_CL, .kind = SK_FORM_OPEN, .label = N_("Clash subscription"), .flags = SF_IND, .hint = N_("Enter: type the subscription's URL"), .cache = ST_CLASH_HOST, .text = clash_host_text, .text_default = N_("not set (Enter)") },
-    { .id = SR_CL_STATUS, .section = SS_CL, .kind = SK_READONLY_INFO, .label = N_("Clash status"), .flags = SF_IND, .cache = ST_CLASH_HOST, .hint = N_("The panel: open its address in Edge (on the network), with the secret shown.") },
+    { .id = SR_CL_STATUS, .text_arg = settings_net_status, .arg = NET_CLASH, .section = SS_CL, .kind = SK_READONLY_INFO, .label = N_("Clash status"), .flags = SF_IND, .cache = ST_CLASH_HOST, .hint = N_("The panel: open its address in Edge (on the network), with the secret shown.") },
     { .id = SR_TR, .section = SS_TR, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "tor" },
     { .id = SR_TR_MODE, .section = SS_TR, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Tor for the whole system"), .flags = SF_IND },
     { .id = SR_TR_BRIDGES, .section = SS_TR, .kind = SK_FORM_OPEN, .label = N_("Tor bridges"), .enter = tor_add_bridge, .flags = SF_IND, .remove = tor_remove_bridges, .hint = N_("Enter: add a bridge line (bridges.torproject.org)   Delete: remove them all") },
-    { .id = SR_TR_STATUS, .section = SS_TR, .kind = SK_READONLY_INFO, .label = N_("Tor status"), .flags = SF_IND, .hint = N_("Tor's state: tor-client --status") },
+    { .id = SR_TR_STATUS, .text_arg = settings_net_status, .arg = NET_TOR, .section = SS_TR, .kind = SK_READONLY_INFO, .label = N_("Tor status"), .flags = SF_IND, .hint = N_("Tor's state: tor-client --status") },
     { .id = SR_TNET, .section = SS_TERM, .kind = SK_BOOL_RC, .view = SV_CHOICE, .label = N_("Network in the terminal"), .rc = &rc_bindings[RB_TNET], .changed = { N_("The terminal's shell has no network from its next start."), N_("The terminal's shell is on the network from its next start.") } },
     { .id = SR_STORAGE_VOLS, .section = SS_STORAGE, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_VOLUME, .empty_note = N_("No extra storage volumes configured."), .hint = N_("Enter+Left/Right: role   m: mount/unmount   a: auto-mount   Delete, twice: detach") },
     { .id = SR_STORAGE_DISKS, .section = SS_STORAGE, .kind = SK_SUBPAGE, .label = N_("Unmanaged disks"),
@@ -5416,28 +5414,28 @@ static const struct setting_row setting_rows[] = {
         .ok = N_("Storage manager closed."), .fail = N_("Storage manager did not finish.") }, .hint = N_("Enter: open storage manager in a terminal (attach, format, or create btrfs array).") },
     { .id = SR_RCLONE, .section = SS_CLOUD, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "rclone" },
     { .id = SR_RCLONE_ENABLE, .section = SS_CLOUD, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Cloud drives (in ~/Drives)"), .module_id = "rclone", .flags = SF_IND },
-    { .id = SR_RCLONE_CONFIG, .section = SS_CLOUD, .kind = SK_ACTION, .label = N_("Cloud remotes (iCloud, Drive)"), .flags = SF_IND, .cache = ST_CLOUD, .text = rclone_text, .text_module = "rclone", .text_default = N_("not installed"), .hint = N_("Enter: open rclone config in a terminal (iCloud, Google Drive, OneDrive, WebDAV).") },
+    { .id = SR_RCLONE_CONFIG, .enter = rclone_term_row, .section = SS_CLOUD, .kind = SK_ACTION, .label = N_("Cloud remotes (iCloud, Drive)"), .flags = SF_IND, .cache = ST_CLOUD, .text = rclone_text, .text_module = "rclone", .text_default = N_("not installed"), .hint = N_("Enter: open rclone config in a terminal (iCloud, Google Drive, OneDrive, WebDAV).") },
     { .id = SR_COMPUTE, .section = SS_COMPUTE, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Compute service"), .rc = &rc_bindings[RB_COMPUTE], .flags = SF_HUP, .changed = { N_("Compute service disabled."), N_("Compute service enabled.") }, .refresh = load_compute_status, .loaded = &compute_snap.loaded },
     { .id = SR_COMPUTE_TB, .section = SS_COMPUTE, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Compute API over Thunderbolt"), .rc = &rc_bindings[RB_COMPUTE_TB], .flags = SF_IND | SF_TB, .changed = { N_("Compute listens on Tailscale only; updating firewall..."), N_("Compute binds on Thunderbolt too; updating firewall...") }, .refresh = load_compute_status, .loaded = &compute_snap.loaded },
     { .id = SR_COMPUTE_GPU, .section = SS_COMPUTE, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Compute GPU passthrough"), .rc = &rc_bindings[RB_COMPUTE_GPU], .flags = SF_IND, .changed = { N_("Compute GPU passthrough off; applies to new compute containers."), N_("Compute GPU passthrough on; applies to new compute containers.") }, .refresh = load_compute_status, .loaded = &compute_snap.loaded },
     { .id = SR_COMPUTE_STORAGE, .section = SS_COMPUTE, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Compute storage volume"), .flags = SF_IND, .refresh = load_compute_status, .loaded = &compute_snap.loaded, .shortcut = compute_mount_storage_action, .shortcut_key = 'm', .hint = N_("Left/Right: choose compute storage volume   m: mount or unmount selected volume.") },
     { .id = SR_COMPUTE_MANAGER, .section = SS_COMPUTE, .kind = SK_SUBPAGE, .label = N_("Compute Node Manager"), .enter = manage_compute_node, .flags = SF_IND, .refresh = load_compute_status, .loaded = &compute_snap.loaded, .hint = N_("Enter: open interactive Compute Node Manager (storage, envs, VMs, images, pairing).") },
     { .id = SR_COMPUTE_SSH, .section = SS_COMPUTE, .kind = SK_SUBPAGE, .label = N_("Client SSH config"), .enter = compute_view_ssh_config, .flags = SF_IND, .refresh = load_compute_status, .loaded = &compute_snap.loaded, .hint = N_("Enter: view and copy generated OpenSSH client config for this compute node.") },
-    { .id = SR_VM_APPS, .section = SS_VM, .kind = SK_SUBPAGE, .provider = SP_VM, .empty_note = N_("No virtual machine apps configured."), .hint = N_("Enter: open on desktop   e: settings   s: stop   Delete, twice: remove") },
-    { .id = SR_VM_NEW, .section = SS_VM, .kind = SK_FORM_OPEN, .label = N_("New virtual machine app"), .enter = vm_new_app_row, .format = N_("Enter: create Windows or Linux VM for Home"), .hint = N_("Enter: create a new Windows or Linux VM app for Home.") },
+    { .id = SR_VM_APPS, .slot_action = vm_app_action_row, .shortcut_key = 's', .section = SS_VM, .kind = SK_SUBPAGE, .provider = SP_VM, .empty_note = N_("No virtual machine apps configured."), .hint = N_("Enter: open on desktop   e: settings   s: stop   Delete, twice: remove") },
+    { .id = SR_VM_NEW, .section = SS_VM, .kind = SK_FORM_OPEN, .label = N_("New virtual machine app"), .enter_arg = vm_open_form, .arg = VM_FORM_NEW, .format = N_("Enter: create Windows or Linux VM for Home"), .hint = N_("Enter: create a new Windows or Linux VM app for Home.") },
     { .id = SR_WINMAINT_PKG, .section = SS_WIN, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "winmaint" },
     { .id = SR_WIN_DISK, .section = SS_WIN, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Windows target disk") },
-    { .id = SR_WINMAINT, .section = SS_WIN, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Windows partition size"), .target = &winmaint_size_gib, .key = "winmaint_size_gib", .presets = winmaint_sizes, .npresets = NWINMAINT_SIZES, .format = "%d GiB", .saved = N_("Windows partition size set to %d GiB (used when creating).") },
+    { .id = SR_WINMAINT, .section = SS_WIN, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Windows partition size"), .presets = winmaint_sizes, .npresets = NWINMAINT_SIZES, .format = "%d GiB", .saved = N_("Windows partition size set to %d GiB (used when creating)."), .rc = &rc_bindings[RB_WINMAINT] },
     { .id = SR_WIN_STATUS, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Maintenance Windows"), .enter = winmaint_status_row, .refresh = winmaint_load_targets },
-    { .id = SR_WIN_VM, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Windows virtual machine"), .enter = winmaint_vm_row, .refresh = winmaint_load_targets, .shortcut = winmaint_stop_vm_row, .shortcut_key = 's', .hint = N_("Enter: open Maintenance Windows on the desktop (also available from Home).") },
-    { .id = SR_WINMAINT_CONF, .section = SS_WIN, .kind = SK_FORM_OPEN, .label = N_("Maintenance VM settings"), .enter = winmaint_conf_row, .refresh = load_vm_apps, .hint = N_("Enter: configure Maintenance Windows VM settings (winmaint.conf).") },
-    { .id = SR_WIN_BOOT_ONCE, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Boot Windows once (bare metal)"), .refresh = winmaint_load_targets, .hint = N_("Enter, twice: arm one-shot bare-metal Windows boot (LOCachy stays default).") },
-    { .id = SR_WINMAINT_MODE, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Start in Windows by default (until switched back)"), .hint_flag = &winmaint_windows_first, .alternate_hint = N_("Enter: LOCachy starts first again (Windows stays in the firmware boot menu)."), .hint = N_("Enter, twice: Windows starts first on every restart until switched back (LOCachy stays second)."), .refresh = winmaint_load_targets },
-    { .id = SR_WIN_REBOOT, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Reboot into Windows now"), .hint = N_("Enter, twice: Windows starts first until switched back, and the computer restarts now."), .refresh = winmaint_load_targets },
-    { .id = SR_WIN_HEAL, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Heal boot order"), .refresh = winmaint_load_targets, .hint = N_("Enter: restore LOCachy first in UEFI boot order.") },
-    { .id = SR_WINISO, .section = SS_WINISO, .kind = SK_ACTION, .label = N_("Windows 11 ISO"), .enter = winiso_fetch_row, .refresh = load_winiso_status, .hint = N_("Enter: download official Windows 11 ISO with SHA-256 verification.") },
+    { .id = SR_WIN_VM, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Windows virtual machine"), .slot_action = vm_app_action_row, .arg = -1, .refresh = winmaint_load_targets, .shortcut_key = 's', .hint = N_("Enter: open Maintenance Windows on the desktop (also available from Home).") },
+    { .id = SR_WINMAINT_CONF, .section = SS_WIN, .kind = SK_FORM_OPEN, .label = N_("Maintenance VM settings"), .enter_arg = vm_open_form, .arg = VM_FORM_MAINTENANCE, .refresh = load_vm_apps, .hint = N_("Enter: configure Maintenance Windows VM settings (winmaint.conf).") },
+    { .id = SR_WIN_BOOT_ONCE, .text_busy = &winmaint_job, .text_busy_value = winmaint_what, .text_busy_match = "boot-once", .text_number = &winmaint_created, .text_choices = (const char *const[]){ N_("not created"), N_("Enter: arm next boot") }, .enter_arg = winmaint_boot_action, .arg = REP_WINMAINT_BOOT_ONCE, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Boot Windows once (bare metal)"), .refresh = winmaint_load_targets, .hint = N_("Enter, twice: arm one-shot bare-metal Windows boot (LOCachy stays default).") },
+    { .id = SR_WINMAINT_MODE, .enter_arg = winmaint_boot_action, .arg = REP_WINMAINT_DEFAULT, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Start in Windows by default (until switched back)"), .hint_flag = &winmaint_windows_first, .alternate_hint = N_("Enter: LOCachy starts first again (Windows stays in the firmware boot menu)."), .hint = N_("Enter, twice: Windows starts first on every restart until switched back (LOCachy stays second)."), .refresh = winmaint_load_targets },
+    { .id = SR_WIN_REBOOT, .enter_arg = winmaint_boot_action, .arg = REP_WINMAINT_REBOOT, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Reboot into Windows now"), .hint = N_("Enter, twice: Windows starts first until switched back, and the computer restarts now."), .refresh = winmaint_load_targets },
+    { .id = SR_WIN_HEAL, .text_busy = &winmaint_job, .text_busy_value = winmaint_what, .text_busy_match = "heal-boot", .text_choices = (const char *const[]){ N_("Enter: keep LOCachy first") }, .enter_arg = winmaint_boot_action, .section = SS_WIN, .kind = SK_ACTION, .label = N_("Heal boot order"), .refresh = winmaint_load_targets, .hint = N_("Enter: restore LOCachy first in UEFI boot order.") },
+    { .id = SR_WINISO, .section = SS_WINISO, .kind = SK_ACTION, .label = N_("Windows 11 ISO"), .job_kind = "winiso-fetch", .job_slot = &winiso_job, .job_failure = N_("Could not start Windows ISO download: %.120s"), .refresh = load_winiso_status, .hint = N_("Enter: download official Windows 11 ISO with SHA-256 verification.") },
     { .id = SR_WINISO_LANG, .section = SS_WINISO, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Windows 11 ISO language"), .refresh = load_winiso_status, .text = winiso_lang_sel, .shortcut_key = 'e', .hint = N_("Enter+Left/Right: cycle language   e: enter custom tag (e.g. zh-CN)") },
-    { .id = SR_WINISO_CHECK, .section = SS_WINISO, .kind = SK_ACTION, .label = N_("virtio-win ISO & check"), .refresh = load_winiso_status, .hint = N_("Enter: check Microsoft Windows 11 download service (no download).") },
+    { .id = SR_WINISO_CHECK, .tool = &(const struct term_tool){ .check = LOCACHY_WINISO, .name = "locachy-winiso", .argv = (char *const[]){ winiso_lang_sel, NULL }, .script = LOCACHY_WINISO " check --lang \"$1\"", .back = "Enter: back. ", .status_fmt = "Exit %d. ", .refresh = load_winiso_status, .subject = winiso_lang_sel, .ok = N_("Microsoft download check succeeded for %s."), .fail = N_("Microsoft download check failed for %s (exit %d).") }, .section = SS_WINISO, .kind = SK_ACTION, .label = N_("virtio-win ISO & check"), .refresh = load_winiso_status, .hint = N_("Enter: check Microsoft Windows 11 download service (no download).") },
     { .id = SR_SCHEME, .section = SS_COLORS, .kind = SK_FORM_OPEN, .view = SV_SWATCH, .enter = choose_colors, .hint = N_("Enter: choose a color") },
     { .id = SR_ACCENT, .section = SS_COLORS, .kind = SK_FORM_OPEN, .view = SV_SWATCH, .enter = choose_colors, .hint = N_("Enter: choose a color") },
     { .id = SR_WP, .section = SS_WP, .kind = SK_FORM_OPEN, .label = N_("Wallpaper"), .hint = N_("Enter: choose a picture in the file manager   Delete: no wallpaper") },
@@ -5445,9 +5443,9 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_NOTES_DND, .section = SS_CC, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Do not disturb"), .rc = &rc_bindings[RB_NOTES_DND], .flags = SF_BAR, .changed = { N_("Do not disturb is off: notification pop-ups are shown."), N_("Do not disturb is on: notification pop-ups are muted.") } },
     /* TRANSLATORS: A is the A key; keep it. */
     { .id = SR_RULE, .section = SS_RULES, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_RULE, .empty_note = N_("None yet: A in an open-with chooser makes one.") },
-    { .id = SR_TK, .section = SS_KEYS, .kind = SK_KEY_CAPTURE, .label = N_("Terminal key (shared display)"), .key = "key_terminal", .target = terminal_key, .size = sizeof terminal_key, .apply = apply_labwc, .cache = ST_TERMINAL, .hint = N_("Enter: press a new key (a window of foot, the terminal)   Delete: none"), .note = N_("No terminal key") },
-    { .id = SR_SEARCH_KEY, .section = SS_KEYS, .kind = SK_KEY_CAPTURE, .label = N_("Global search key"), .key = "key_search", .target = search_key, .size = sizeof search_key, .apply = reread_keys, .hint = N_("Enter: press a new global search key   Delete: none"), .note = N_("No global search key") },
-    { .id = SR_TABLET_KEY, .section = SS_KEYS, .kind = SK_KEY_CAPTURE, .label = N_("Tablet mode key"), .key = "key_tablet", .target = tablet_key, .size = sizeof tablet_key, .apply = reread_ime_keys, .hint = N_("Enter: press a new tablet mode key   Delete: none"), .note = N_("No tablet mode key") },
+    { .id = SR_TK, .section = SS_KEYS, .kind = SK_KEY_CAPTURE, .label = N_("Terminal key (shared display)"), .key = "key_terminal", .target = terminal_key, .size = sizeof terminal_key, .cache = ST_TERMINAL, .hint = N_("Enter: press a new key (a window of foot, the terminal)   Delete: none"), .note = N_("No terminal key") },
+    { .id = SR_SEARCH_KEY, .section = SS_KEYS, .kind = SK_KEY_CAPTURE, .label = N_("Global search key"), .key = "key_search", .target = search_key, .size = sizeof search_key, .hint = N_("Enter: press a new global search key   Delete: none"), .note = N_("No global search key") },
+    { .id = SR_TABLET_KEY, .section = SS_KEYS, .kind = SK_KEY_CAPTURE, .label = N_("Tablet mode key"), .key = "key_tablet", .target = tablet_key, .size = sizeof tablet_key, .flags = SF_BAR, .hint = N_("Enter: press a new tablet mode key   Delete: none"), .note = N_("No tablet mode key") },
     { .id = SR_SEARCH_SVC, .section = SS_SEARCH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Search index service"), .rc = &rc_bindings[RB_SEARCH_SVC], .flags = SF_HUP, .changed = { N_("Global search index service off."), N_("Global search index service on.") } },
     { .id = SR_SEARCH_DOCS, .section = SS_SEARCH, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Document content indexing"), .rc = &rc_bindings[RB_SEARCH_DOCS], .flags = SF_IND | SF_HUP, .reload = "locachy-searchd", .available_flag = &search_on, .unavailable_note = N_("  (search service off)"), .changed = { N_("Document content indexing off (file names only)."), N_("Document content indexing on.") } },
     { .id = SR_LANG, .section = SS_LANG, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Language") },
@@ -5463,18 +5461,18 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_FC_ENGINE, .section = SS_USERS, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Faces computed on"), .flags = SF_IND },
     { .id = SR_FC_ENABLE, .section = SS_USERS, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Unlock with your face"), .module_id = "howdy", .flags = SF_IND },
     { .id = SR_FC_LIST, .section = SS_USERS, .kind = SK_READONLY_INFO, .label = N_("Faces"), .flags = SF_IND, .hint = N_("Delete: forget these faces (asks once more).") },
-    { .id = SR_FC_CAMERA, .section = SS_USERS, .kind = SK_PICKER, .view = SV_CHOICE, .label = N_("Camera for faces"), .flags = SF_IND, .enter = test_face_camera },
-    { .id = SR_FC_ADD, .section = SS_USERS, .kind = SK_ACTION, .label = N_("Add a face"), .flags = SF_IND, .hint = N_("Enter: record your face (howdy add).") },
-    { .id = SR_FC_IR, .section = SS_USERS, .kind = SK_ACTION, .label = N_("Infrared emitter"), .flags = SF_IND, .hint = N_("Enter: find and switch on the camera's infrared emitter (linux-enable-ir-emitter configure).") },
+    { .id = SR_FC_CAMERA, .section = SS_USERS, .kind = SK_PICKER, .view = SV_CHOICE, .label = N_("Camera for faces"), .flags = SF_IND, .enter = test_face_camera, .cancel_preview = face_camera_test_done },
+    { .id = SR_FC_ADD, .enter_arg = face_term_row, .arg = 1, .section = SS_USERS, .kind = SK_ACTION, .label = N_("Add a face"), .flags = SF_IND, .hint = N_("Enter: record your face (howdy add).") },
+    { .id = SR_FC_IR, .enter_arg = face_term_row, .section = SS_USERS, .kind = SK_ACTION, .label = N_("Infrared emitter"), .flags = SF_IND, .hint = N_("Enter: find and switch on the camera's infrared emitter (linux-enable-ir-emitter configure).") },
     { .id = SR_AUTO_LOCK, .section = SS_LOCK, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Auto-lock"), .target = &auto_lock, .security = "auto-lock", .options = (const struct setting_option[]){ { .wire = "off", .notice = N_("Auto-lock off: closing the lid, sleeping and idling do not lock the screen.") }, { .wire = "on", .notice = N_("Auto-lock on: closing the lid, sleeping and idling lock the screen.") } } },
     { .id = SR_LOGIN, .section = SS_LOCK, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Password at boot"), .target = &login_skip, .flags = SF_INVERT, .security = "login-skip", .options = (const struct setting_option[]){ { .wire = "off", .notice = N_("At boot: the lock screen first, the password to go on.") }, { .wire = "on", .notice = N_("At boot: home at once.") } } },
-    { .id = SR_LOCK_KEY, .section = SS_LOCK, .kind = SK_KEY_CAPTURE, .label = N_("Lock key"), .key = "key_lock", .target = lock_key, .size = sizeof lock_key, .apply = reread_keys, .hint_flag = &auto_lock, .hint = N_("Enter: press a new lock key   Delete: none"), .alternate_hint = N_("Enter: press a new lock key   Delete: none (auto-lock still locks)") },
-    { .id = SR_LOCK_AFTER, .section = SS_LOCK, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Lock screen after"), .target = &lock_after, .key = "lock_after", .presets = idle_afters, .npresets = NIDLE_AFTERS, .flags = SF_HUP | SF_TIME, .zero = N_("never") },
-    { .id = SR_LOCK_GRACE, .section = SS_LOCK, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Unlock without password within"), .target = &lock_grace, .key = "lock_grace", .presets = lock_graces, .npresets = NLOCK_GRACES, .flags = SF_HUP | SF_TIME, .zero = N_("no") },
+    { .id = SR_LOCK_KEY, .section = SS_LOCK, .kind = SK_KEY_CAPTURE, .label = N_("Lock key"), .key = "key_lock", .target = lock_key, .size = sizeof lock_key, .hint_flag = &auto_lock, .hint = N_("Enter: press a new lock key   Delete: none"), .alternate_hint = N_("Enter: press a new lock key   Delete: none (auto-lock still locks)") },
+    { .id = SR_LOCK_AFTER, .section = SS_LOCK, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Lock screen after"), .presets = idle_afters, .npresets = NIDLE_AFTERS, .flags = SF_HUP | SF_TIME, .zero = N_("never"), .rc = &rc_bindings[RB_LOCK_AFTER] },
+    { .id = SR_LOCK_GRACE, .section = SS_LOCK, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Unlock without password within"), .presets = lock_graces, .npresets = NLOCK_GRACES, .flags = SF_HUP | SF_TIME, .zero = N_("no"), .rc = &rc_bindings[RB_LOCK_GRACE] },
     { .id = SR_LOCK_MODE, .section = SS_THREAT, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Threat level"), .target = &lock_high, .security = "lock-mode", .flags = SF_SECURITY_BOOT, .options = (const struct setting_option[]){ { .wire = "low", .label = N_("low"), .notice = N_("Threat level low: the unlock ways switched on work again; bind the TPM again to use it. Making the boot image...") }, { .wire = "high", .label = N_("high"), .notice = N_("Threat level high: only the password unlocks, and the disk asks for its passphrase at power-on (no TPM key slot). Making the boot image...") } } },
-    { .id = SR_TPM, .section = SS_DISK, .kind = SK_ACTION, .label = N_("TPM disk auto-unlock"), .hint_flag = &lock_high, .hint = N_("Enter: bind LUKS2 auto-unlock to TPM (1.2 or 2.0)   Delete: unbind"), .alternate_hint = N_("TPM disk auto-unlock is off at high threat level: the disk asks for its passphrase at power-on.") },
-    { .id = SR_SB, .section = SS_DISK, .kind = SK_ACTION, .label = N_("Secure Boot"), .text = sb_summary, .hint = N_("Enter: this computer's own Secure Boot keys into the firmware (setup mode)   M: Microsoft's too (Windows, Microsoft-signed boot media)") },
-    { .id = SR_DURESS, .section = SS_DURESS, .kind = SK_FORM_OPEN, .label = N_("Duress password"), .enter = duress_set_row, .hint = N_("Enter: set the duress password (in a terminal)   Delete, twice: remove it") },
+    { .id = SR_TPM, .tool = &(const struct term_tool){ .check = "/usr/local/bin/locachy-tpm", .name = "locachy-tpm", .refresh = load_tpm_status, .argv = (char *const[]){ "/usr/local/bin/locachy-tpm", "enroll", NULL }, .allow = tpm_enroll_allowed, .subject = "locachy-tpm enroll", .ok = N_("%s done."), .fail = N_("%s did not finish.") }, .section = SS_DISK, .kind = SK_ACTION, .label = N_("TPM disk auto-unlock"), .hint_flag = &lock_high, .hint = N_("Enter: bind LUKS2 auto-unlock to TPM (1.2 or 2.0)   Delete: unbind"), .alternate_hint = N_("TPM disk auto-unlock is off at high threat level: the disk asks for its passphrase at power-on.") },
+    { .id = SR_SB, .tool = &(const struct term_tool){ .check = "/usr/local/bin/locachy-tpm", .name = "locachy-tpm", .refresh = load_tpm_status, .script = "/usr/local/bin/locachy-tpm secure-boot --enroll", .done = secure_boot_done, .subject = "locachy-tpm secure-boot", .fail = N_("%s did not finish.") }, .shortcut_key = 'm', .shortcut_tool = &(const struct term_tool){ .check = "/usr/local/bin/locachy-tpm", .name = "locachy-tpm", .refresh = load_tpm_status, .script = "/usr/local/bin/locachy-tpm secure-boot --enroll --microsoft", .done = secure_boot_done, .subject = "locachy-tpm secure-boot", .fail = N_("%s did not finish.") }, .section = SS_DISK, .kind = SK_ACTION, .label = N_("Secure Boot"), .text = sb_summary, .hint = N_("Enter: this computer's own Secure Boot keys into the firmware (setup mode)   M: Microsoft's too (Windows, Microsoft-signed boot media)") },
+    { .id = SR_DURESS, .text_number = &duress_pw_set, .text_choices = (const char *const[]){ N_("not set"), N_("set") }, .section = SS_DURESS, .kind = SK_FORM_OPEN, .label = N_("Duress password"), .tool = &duress_set_tool, .hint = N_("Enter: set the duress password (in a terminal)   Delete, twice: remove it") },
     { .id = SR_DURESS_ENABLE, .section = SS_DURESS, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Duress wipes the disk"), .target = &duress_on, .flags = SF_IND | SF_SECURITY_BOOT, .security = "duress", .options = (const struct setting_option[]){ { .wire = "off", .notice = N_("Duress off: the duress password wipes nothing. Making the boot image...") }, { .wire = "on", .notice = N_("Duress on: the duress password wipes the disk at power-on, on the lock screen and in sudo. Making the boot image...") } } },
     { .id = SR_HSI, .section = SS_HSI, .kind = SK_SUBPAGE, .label = N_("Host security (fwupd)"), .text = hsi_summary, .tool = &(const struct term_tool){ .check = FWUPDMGR, .name = "fwupd", .refresh = load_hsi, .script = FWUPDMGR " security --no-unreported-check --no-reboot-check" }, .hint = N_("Enter: fwupd's report (fwupdmgr security), with the fixes it offers") },
     { .id = SR_UPD, .section = SS_UPDATE, .kind = SK_FORM_OPEN, .label = N_("Update repository"), .source = &update_source, .hint = N_("Enter: the git repository LOCachy's source updates come from (or off).") },
@@ -5482,24 +5480,24 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_APPS_SOURCE, .section = SS_UPDATE, .kind = SK_FORM_OPEN, .label = N_("App presets from"), .source = &apps_source, .hint = N_("Enter: the git repository the app presets come from (or off).") },
     { .id = SR_APPS_BRANCH, .section = SS_UPDATE, .kind = SK_FORM_OPEN, .label = N_("App presets branch"), .source = &apps_source_branch, .flags = SF_IND, .hint = N_("Enter: the branch of the app presets' repository to follow (main by default).") },
     { .id = SR_APPS_CATALOG, .section = SS_UPDATE, .kind = SK_READONLY_INFO, .label = N_("App presets installed"), .flags = SF_IND, .cache = ST_CATALOG, .text = apps_catalog_text, .hint = N_("The app presets installed: c in packages checks for newer ones.") },
-    { .id = SR_CPU_OPT, .section = SS_UPDATE, .kind = SK_PICKER, .view = SV_CHOICE, .label = N_("CPU build optimization"), .cache = ST_CPU, .extra_cache = ST_CPU_LEVEL },
+    { .id = SR_CPU_OPT, .section = SS_UPDATE, .kind = SK_PICKER, .view = SV_CHOICE, .label = N_("CPU build optimization"), .cache = ST_CPU, .extra_cache = ST_CPU_LEVEL, .rc = &rc_bindings[RB_CPU_OPT] },
     { .id = SR_UPDATE_APPLY, .section = SS_UPDATE, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Updates take effect"), .rc = &rc_bindings[RB_UPDATE_APPLY], .flags = SF_HUP, .hint = N_("Left/Right: what restarts by itself after an update; what is still pending shows on the top bar and home.") },
     { .id = SR_KERNEL_SWAP, .section = SS_UPDATE, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("System restart for updates"), .rc = &rc_bindings[RB_KERNEL_SWAP], .flags = SF_HUP, .hint = N_("Left/Right: how the system restarts for a new kernel or message bus, once nothing of yours is open.") },
     { .id = SR_REPO, .section = SS_REPOS, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_REPO },
     { .id = SR_MIRRORS, .section = SS_REPOS, .kind = SK_ACTION, .label = N_("Mirrors"), .repo_action = "rank", .hint = N_("Enter: rank the mirrors from here again (reflector, rate-mirrors)."), .repo_queued = N_("Ranking the mirrors (reflector, rate-mirrors)...") },
-    { .id = SR_RANK_AUTO, .section = SS_REPOS, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Rank mirrors automatically"), .target = &repos_rank_days, .key = "repos_rank_days", .presets = rank_choices, .npresets = NRANK_CHOICES, .flags = SF_DECIMAL },
+    { .id = SR_RANK_AUTO, .section = SS_REPOS, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Rank mirrors automatically"), .presets = rank_choices, .npresets = NRANK_CHOICES, .flags = SF_DECIMAL, .rc = &rc_bindings[RB_RANK_AUTO] },
     { .id = SR_KEYRING, .section = SS_REPOS, .kind = SK_ACTION, .label = N_("Package keyring"), .repo_action = "keyring", .hint = N_("Enter: rebuild the package keyring, update keyring packages, and verify all repositories."), .repo_queued = N_("Rebuilding and verifying the package keyring...") },
     { .id = SR_AUR_PROVIDER, .section = SS_AUR_PROV, .kind = SK_ACTION, .provider = SP_AUR_PROVIDER, .empty_note = N_("None yet: recorded when an AUR build asks you to choose between multiple providers."), .hint = N_("Delete or Enter: forget this choice so the next AUR build asks again.") },
     { .id = SR_OPT, .section = SS_OPTIONAL, .kind = SK_SERVICE_COMPONENT, .provider = SP_MODULE },
-    { .id = SR_HOST, .section = SS_ABOUT, .kind = SK_FORM_OPEN, .label = N_("Hostname"), .cache = ST_HOSTNAME, .hint = N_("Enter: set this computer's hostname (/etc/hostname).") },
+    { .id = SR_HOST, .text = hostname_text, .format = "%.63s   %s", .text_suffix = N_("(Enter: change)"), .section = SS_ABOUT, .kind = SK_FORM_OPEN, .label = N_("Hostname"), .cache = ST_HOSTNAME, .hint = N_("Enter: set this computer's hostname (/etc/hostname).") },
     { .id = SR_MACH, .section = SS_ABOUT, .kind = SK_FORM_OPEN, .label = N_("Machine profile"), .enter = pick_machine, .hint = N_("Enter: choose a machine profile by brand.") },
     { .id = SR_HWINFO, .section = SS_ABOUT, .kind = SK_SUBPAGE, .label = N_("Hardware & system information"), .enter = hwinfo_page, .format = N_("CPU, memory, storage SMART, sensors, PCI, USB   (Enter: open)"), .hint = N_("Enter: open hardware, storage SMART and live sensor browser.") },
     { .id = SR_HWCOPY, .section = SS_ABOUT, .kind = SK_ACTION, .label = N_("Copy system summary"), .enter = copy_system_summary_action, .note_fn = add_about_system_notes, .format = N_("(Enter: copy to clipboard)"), .hint = N_("Enter: copy system and hardware summary to clipboard.") },
     { .id = SR_BOOT_SESSION, .section = SS_BOOT, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Start session"), .rc = &rc_bindings[RB_BOOT_SESSION], .flags = SF_HUP, .hint = N_("Left/Right: session opened after boot (falls back to Home if unavailable).") },
     { .id = SR_BOOT, .section = SS_BOOT, .kind = SK_BOOL_RC, .view = SV_CHOICE, .label = N_("Boot messages"), .rc = &rc_bindings[RB_BOOT], .flags = SF_BOOT },
-    { .id = SR_BOOT_ARGS, .section = SS_BOOT, .kind = SK_FORM_OPEN, .label = N_("Kernel options"), .hint = N_("Enter: options added to the kernel's command line, made into the boot image.") },
-    { .id = SR_BOOT_IMAGE, .section = SS_BOOT, .kind = SK_ACTION, .label = N_("Boot image"), .enter = make_boot_image, .cache = ST_BOOT_MADE, .hint = N_("Enter: make the boot image again (locachy-boot), as pacman's hooks do after updates.") },
-    { .id = SR_BOOT_KERNEL, .section = SS_BOOT, .kind = SK_PICKER, .view = SV_CHOICE, .label = N_("Boot kernel") },
+    { .id = SR_BOOT_ARGS, .text = boot_cmdline, .text_default = N_("none"), .format = "%.120s   %s", .text_suffix = N_("(Enter: change)"), .section = SS_BOOT, .kind = SK_FORM_OPEN, .label = N_("Kernel options"), .hint = N_("Enter: options added to the kernel's command line, made into the boot image.") },
+    { .id = SR_BOOT_IMAGE, .section = SS_BOOT, .kind = SK_ACTION, .label = N_("Boot image"), .job_kind = "boot", .job_slot = &boot_job, .job_failure = boot_submit_failed, .job_queued = boot_submit_queued, .cache = ST_BOOT_MADE, .hint = N_("Enter: make the boot image again (locachy-boot), as pacman's hooks do after updates.") },
+    { .id = SR_BOOT_KERNEL, .preview = &kernel_choice, .section = SS_BOOT, .kind = SK_PICKER, .view = SV_CHOICE, .label = N_("Boot kernel") },
     { .id = SR_BOOT_HEADERS, .section = SS_BOOT, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .label = N_("Kernel headers") },
 };
 /* Collection rows are projected in provider order. The copied identity lets a
@@ -5543,15 +5541,18 @@ static const char *provider_identity(enum setting_provider provider, int slot, c
     case SP_REPO: return repo_sections[slot];
     case SP_MODULE: { const struct module *m = opt_module(slot); return m ? m->id : ""; }
     case SP_RULE: return rule_types[slot];
-    case SP_AUR_PROVIDER: return aur_prov_caps[slot];
+    case SP_AUR_PROVIDER: return aur_providers[slot].cap;
     default: return "";
     }
 }
 
 static const struct setting_row *setting_spec(enum setting_id id)
 {
-    for (int i = 0; i < (int)(sizeof setting_rows / sizeof *setting_rows); i++) if (setting_rows[i].id == id) return &setting_rows[i];
-    return NULL;
+    if ((unsigned)id >= SR_COUNT) return NULL;
+    static const struct setting_row *index[SR_COUNT];
+    if (!index[setting_rows[0].id])
+        for (size_t i = 0; i < sizeof setting_rows / sizeof *setting_rows; i++) index[setting_rows[i].id] = &setting_rows[i];
+    return index[id];
 }
 
 static const struct row_ref *setting_ref(int idx)
@@ -5714,6 +5715,7 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
     }
     char *vbuf = v->value;
     const size_t vsize = sizeof v->value;
+    if (r->provider == SP_AUR_PROVIDER) v->label = aur_providers[i].cap;
     if (r->kind == SK_SERVICE_COMPONENT && r->module_id) {
         const struct module_row *m = module_row_id(r->module_id);
         int installed = component_installed(m);
@@ -5758,14 +5760,14 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         if (label) base_copy_z(vbuf, vsize, _(label));
         else if (r->view == SV_SWITCH) describe_value(v, SV_SWITCH, NULL, on ? _("ON ") : _("OFF"), NULL);
         else base_copy_z(vbuf, vsize, on ? _("on") : _("off"));
-    } else if (r->kind == SK_CYCLE_RC && r->target && (r->format || (r->flags & SF_TIME))) {
-        int val = *(int *)r->target;
+    } else if (r->kind == SK_CYCLE_RC && r->rc && (r->format || (r->flags & SF_TIME))) {
+        int val = *(int *)r->rc->target;
         if (r->id == SR_LOCK_GRACE && lock_high) describe_value(v, SV_TEXT, NULL, _("no (high threat level)"), NULL);
         else if (!val && r->zero) base_copy_z(vbuf, vsize, _(r->zero));
         else if (r->id == SR_LOCK_GRACE && val % 60) snprintf(vbuf, vsize, P_("%d s", "%d s", val), val);
         else if (r->flags & SF_TIME) { int mins = r->id == SR_LOCK_GRACE ? val / 60 : val; snprintf(vbuf, vsize, P_("%d min", "%d min", mins), mins); }
         else snprintf(vbuf, vsize, r->format, val);
-    } else if (r->rc && r->rc->options) {
+    } else if (r->kind == SK_CYCLE_RC && r->rc && r->rc->options) {
         for (int k = 0; k < r->rc->count; k++) if (r->rc->options[k].value == *(int *)r->rc->target) { base_copy_z(vbuf, vsize, _(r->rc->options[k].label)); break; }
     } else if (r->kind == SK_CYCLE_RC && r->size) drm_card_label(r->target, vbuf, vsize);
     else if (r->source) {
@@ -5774,20 +5776,29 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         const char *value = s->value[0] ? s->value : s->edit.initial;
         snprintf(vbuf, vsize, branch ? "%.100s   %s" : "%.120s   %s",
                  off && !branch ? _("off") : value, off && branch ? _("(updates off)") : _("(Enter: change)"));
-    } else if (r->text) {
+    } else if (r->text_arg) base_copy_z(vbuf, vsize, r->text_arg(r->arg, 0));
+    else if (r->text_choices) {
+        const char *choice = r->text_busy && *r->text_busy &&
+            (!r->text_busy_match || !strcmp(r->text_busy_value, r->text_busy_match)) ? N_("working...") :
+            r->text_module && !module_id_installed(r->text_module) ? N_("not installed") :
+            (r->text_check && access(r->text_check, X_OK) != 0) ? N_("not installed") :
+            r->text_choices[r->text_number ? *r->text_number : 0];
+        if (choice) base_copy_z(vbuf, vsize, _(choice));
+    } else if (r->text_number) snprintf(vbuf, vsize, _(r->format), *r->text_number);
+    else if (r->text) {
         const char *text = r->text;
         if (r->text_default && (r->text_module ? !module_id_installed(r->text_module) : !text[0])) text = _(r->text_default);
-        base_copy_z(vbuf, vsize, text);
+        if (r->text_suffix) snprintf(vbuf, vsize, r->format, text, _(r->text_suffix));
+        else if (r->format && text == r->text) snprintf(vbuf, vsize, _(r->format), text);
+        else base_copy_z(vbuf, vsize, text);
     } else if (r->format) base_copy_z(vbuf, vsize, _(r->format));
     if ((r->flags & SF_TB) && tb_sync_job) snprintf(v->note, sizeof v->note, "  %s", _("working..."));
     if (r->unavailable_note && ((r->available_flag && !*r->available_flag) || (r->unavailable_module && !module_id_installed(r->unavailable_module))))
         base_copy_z(v->note, sizeof v->note, _(r->unavailable_note));
 
+    if (r->unavailable_text && setting_readonly(idx)) describe_value(v, SV_TEXT, NULL, _(r->unavailable_text), NULL);
     enum setting_id rid = r->id;
     switch (rid) {
-    case SR_TS_ACCOUNT: case SR_CL_STATUS: case SR_TR_STATUS:
-        describe_value(v, SV_TEXT, NULL, settings_net_status(rid == SR_TS_ACCOUNT ? NET_TAILSCALE : rid == SR_CL_STATUS ? NET_CLASH : NET_TOR, 0), NULL);
-        break;
     case SR_CL_MODE:
         describe_value(v, SV_CHOICE, NULL, !clash_on ? (tor_on ? _("off: through Tor alone") : _("off: direct")) :
             clash_proxy ? _("its port only: 127.0.0.1:7890") : _("TUN: every container on the network"),
@@ -5806,8 +5817,6 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         snprintf(vbuf, vsize, tor_nbridges ? _("%s   Enter: add one   Delete: remove all") : _("%s   Enter: add one"), bridges);
         break;
     }
-    case SR_BT_DEVICES: describe_value(v, SV_TEXT, NULL, !module_id_installed("bluetooth") ? _("not installed") : !bluetooth_on ? _("service off") : _("Enter: open bluetui"), NULL); break;
-    case SR_MAC_DEFAULT: describe_value(v, SV_CHOICE, NULL, _(mac_labels[mac_default]), NULL); break;
     case SR_NW:
         snprintf(v->label_buf, sizeof v->label_buf, _("MAC on %.24s"), nets[i].name);
         describe_value(v, SV_CHOICE, v->label_buf, _(mac_labels[nets[i].mac]), NULL);
@@ -5881,11 +5890,9 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         else if (!winmaint_job && !winmaint_created && winmaint_last_shrink_err[0]) snprintf(vbuf, vsize, _("not created (last shrink: %.48s)"), winmaint_last_shrink_err);
         else base_copy_z(vbuf, vsize, winmaint_job ? _("working...") : _("not created"));
         break;
-    case SR_WIN_BOOT_ONCE: describe_value(v, SV_TEXT, NULL, winmaint_job && !strcmp(winmaint_what, "boot-once") ? _("working...") : !winmaint_created ? _("not created") : _("Enter: arm next boot"), NULL); break;
-    case SR_WIN_HEAL: describe_value(v, SV_TEXT, NULL, winmaint_job && !strcmp(winmaint_what, "heal-boot") ? _("working...") : _("Enter: keep LOCachy first"), NULL); break;
     case SR_WIN_VM: {
         struct vm_app_cfg cfg = {0};
-        if (winmaint_created && winmaint_tools_ready && !winmaint_vm_locked && winmaint_win_installed == 0 && !winiso_st.win_path[0]) vm_load_winmaint_conf(&cfg);
+        if (winmaint_created && winmaint_tools_ready && !winmaint_vm_locked && winmaint_win_installed == 0 && !winiso_st.win_path[0]) vm_load_conf(&cfg, WINMAINT_APP, 1);
         describe_value(v, SV_TEXT, NULL, !winmaint_created ? _("not created") : !winmaint_tools_ready ? _("install Maintenance Windows packages above first") :
             winmaint_vm_locked ? _("RUNNING   (Enter: show, s: QMP stop)") :
             winmaint_win_installed == 0 && !winiso_st.win_path[0] && (!cfg.from_file || !cfg.vm_iso[0]) ? _("needs Windows ISO (download below or set in VM settings)") :
@@ -5936,7 +5943,6 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         else gpu_power_describe(k, vbuf, vsize);
         break;
     }
-    case SR_NVIDIA_POWERD: base_copy_z(vbuf, vsize, gpu_power_job ? _("working...") : nvidia_powerd_on ? _("ON ") : _("OFF")); break;
     case SR_STORAGE_VOLS: {
         const struct storage_vol *vol = &storage_vols[i];
         char spec[48], state[64], health[40] = "";
@@ -5973,9 +5979,7 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         describe_value(v, SV_CHOICE, NULL, _(modes[ssh_mode_value()]), note);
         break;
     }
-    case SR_SSH_PORT: snprintf(vbuf, vsize, _("%d   (Enter)"), ssh_port); break;
     case SR_SSH_KEYS: { if (!in_ui_loop && nssh_keys < 0) ssh_load_keys(NULL, 0); int cnt = nssh_keys >= 0 ? nssh_keys : 0; snprintf(vbuf, vsize, P_("%d key   (Enter)", "%d keys   (Enter)", cnt), cnt); break; }
-    case SR_SSH_HOST: if (ssh_host_fp[0]) snprintf(vbuf, vsize, _("%.64s   (Enter: regenerate)"), ssh_host_fp); else base_copy_z(vbuf, vsize, _("not generated yet   (Enter: generate)")); break;
     case SR_VM_APPS: {
         const struct vm_app_cfg *app = &vm_apps[i];
         snprintf(v->label_buf, sizeof v->label_buf, "VM: %.26s", app->name);
@@ -5985,7 +5989,7 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         break;
     }
     case SR_WINMAINT_CONF: {
-        struct vm_app_cfg wcfg; vm_load_winmaint_conf(&wcfg);
+        struct vm_app_cfg wcfg; vm_load_conf(&wcfg, WINMAINT_APP, 1);
         snprintf(vbuf, vsize, _("%d MiB, %d vCPU, disk %s, NIC %s, freeze:%s  (Enter)"),
                  wcfg.vm_memory, wcfg.vm_cpus, wcfg.vm_disk_bus[0] ? wcfg.vm_disk_bus : _("auto"), wcfg.vm_nic[0] ? wcfg.vm_nic : _("auto"), wcfg.vm_freeze);
         break;
@@ -6019,7 +6023,6 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         else describe_value(v, SV_TEXT, NULL, access(IR_EMITTER, X_OK) == 0 ? _("Enter: set it up (linux-enable-ir-emitter)") : _("linux-enable-ir-emitter not installed"), NULL);
         break;
     case SR_LANG: snprintf(vbuf, vsize, "%.60s", settings_language_step(0, NULL)); break;
-    case SR_HOST: snprintf(vbuf, vsize, "%.63s   %s", hostname_text, _("(Enter: change)")); break;
     case SR_EXTD_LAN:
         if (extd_lan && tor_on) snprintf(v->note, sizeof v->note, "  %s", _("(off while full-system Tor is on)"));
         break;
@@ -6030,7 +6033,6 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         else base_copy_z(vbuf, vsize, _("None"));
         break;
     case SR_TPM: describe_value(v, SV_TEXT, NULL, lock_high ? _("off at high threat level (the passphrase at power-on)") : tpm_summary, NULL); break;
-    case SR_DURESS: describe_value(v, SV_TEXT, NULL, duress_pw_set ? _("set") : _("not set"), NULL); break;
     case SR_BRI: if (bri_ok) snprintf(vbuf, vsize, "%d%%", (bri_cur * 100 + bri_max / 2) / bri_max); else describe_value(v, SV_TEXT, NULL, _("not supported"), NULL); break;
     case SR_MACH: {
         if (!nmachines) find_machines();
@@ -6047,7 +6049,6 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         else describe_value(v, SV_SWITCH, NULL, kernel_headers_declared ? _("ON ") : _("OFF"), note);
         break;
     }
-    case SR_BOOT_ARGS: snprintf(vbuf, vsize, "%.120s   %s", boot_cmdline[0] ? boot_cmdline : _("none"), _("(Enter: change)")); break;
     case SR_BOOT_IMAGE: {
         char made[112];
         snprintf(made, sizeof made, boot_made_text[0] ? _("made %s") : "%s", boot_made_text[0] ? boot_made_text : _("not made yet"));
@@ -6137,25 +6138,23 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
             if (saved < 0) base_copy_z(vbuf, vsize, _("not set for manual charging"));
             else snprintf(vbuf, vsize, _("%d%% saved for manual charging"), saved);
         } else {
-            int eff_end = rc_bat_end >= 20 ? rc_bat_end : 100;
-            int val = !b ? (end ? 100 : 95) : bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR ?
-                (end ? eff_end : (rc_bat_start >= 0 && rc_bat_start < eff_end ? rc_bat_start : bat_default_start(eff_end))) : (end ? b->end_thresh : b->start_thresh);
+            int start = b ? b->start_thresh : 95, stop = b ? b->end_thresh : 100;
+            if (b && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR)
+                power_effective_limits(b, POWER_LIMIT_MANUAL, &start, &stop);
+            int val = end ? stop : start;
             snprintf(vbuf, vsize, "%d%%", val);
         }
         break;
     }
-    case SR_NMTUI: describe_value(v, SV_TEXT, NULL, access(NMTUI, X_OK) == 0 ? _("Enter: open nmtui") : _("not installed"), NULL); break;
     case SR_CPU_OPT: {
         int is_auto = cpu_opt_auto >= 0 ? cpu_opt_auto : (cpu_cur_text[0] && strcmp(cpu_cur_text, cpu_lvl_text));
         const char *shown = is_auto ? (cpu_cur_text[0] ? cpu_cur_text : "native") : (cpu_lvl_text[0] ? cpu_lvl_text : "baseline");
         char note[64];
-        snprintf(vbuf, vsize, is_auto ? _("auto (%s)") : _("baseline (%s)"), shown);
+        snprintf(vbuf, vsize, _(r->rc->options[is_auto].label), shown);
         snprintf(note, sizeof note, "  %s", pkg_job && !strcmp(pkg_action, "rebuild") ? _("rebuilding...") : _("Enter: rebuild"));
         describe_value(v, SV_CHOICE, NULL, vbuf, note);
         break;
     }
-    case SR_TABLET_MODE: if (!tablet_capable) describe_value(v, SV_TEXT, NULL, _("This machine has no tablet mode"), NULL); break;
-    case SR_TABLET_INPUT: if (!internal_input_cfg[0]) describe_value(v, SV_TEXT, NULL, _("No built-in devices are declared"), NULL); break;
     case SR_MONITOR_GONE: case SR_MONITOR_MODE: case SR_MONITOR_SCALE: case SR_MONITOR_ROTATION: {
         const struct monitor *m = &monitors[i];
         if (rid == SR_MONITOR_GONE) { snprintf(vbuf, vsize, _("Screen %-12.12s (disconnected)"), m->name); v->label = NULL; break; }
@@ -6181,7 +6180,7 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         break;
     }
     case SR_RULE: v->label = rule_types[i]; if (in_ui_loop) snprintf(vbuf, vsize, "%.60s", rule_labels[i]); else rule_label(i, vbuf, 61); break;
-    case SR_AUR_PROVIDER: v->label = aur_prov_caps[i]; snprintf(vbuf, vsize, "%.63s", aur_prov_pkgs[i]); break;
+    case SR_AUR_PROVIDER: base_copy_z(vbuf, vsize, aur_providers[i].pkg); break;
     default: break;
     }
     if (!v->label) { base_copy_z(line, size, v->value); return span; }
@@ -6247,24 +6246,23 @@ static void settings_frame(struct ui_app *app, int cols, int rows, void *arg)
         if (c >= 0) { category = c; page_scroll = 0; build_entries(); full_redraw = 1; }
     }
     if (entry_of(selected) < 0) selected = first_setting();
-    int gaps = 0;
-    for (int c = 0; c < NCATS; c++) gaps += sidebar_has_gap_before(c);
-    if (rows - PAGE_TOP - 2 < NCATS + gaps) gaps = 0;
+    int tall = (int)(sizeof sidebar_items / sizeof *sidebar_items);
+    int count = rows - PAGE_TOP - 2 >= tall ? tall : NCATS;
     app->sidebar_width = sidebar_width();
-    if (app->sidebar_count != NCATS + gaps) app->sidebar_top = 0;
-    app->sidebar_count = NCATS + gaps;
+    if (app->sidebar_count != count) app->sidebar_top = 0;
+    app->sidebar_count = count;
     int sidebar_sel = -1;
     if (!search[0]) {
         sidebar_sel = category;
-        if (app->sidebar_count != NCATS)
-            for (int i = 0; i <= category; i++) sidebar_sel += sidebar_has_gap_before(i);
+        if (count != NCATS) for (int i = 0; i < count; i++)
+            if (sidebar_items[i] == category) { sidebar_sel = i; break; }
     }
     if (app->sidebar_sel != sidebar_sel) app->frame_gen++;
     app->sidebar_sel = sidebar_sel;
     app->focus = settings_focus == SETTINGS_CATEGORY ? UI_FOCUS_SIDEBAR : UI_FOCUS_LIST;
     app->list_count = nentries;
     app->list_sel = entry_of(selected);
-    ui_scroll_to_entry_arg(app->list_sel, nentries, page_rows(), &page_scroll, entry_is_title, NULL);
+    ui_scroll_to_entry(app->list_sel, nentries, page_rows(), &page_scroll, entry_is_title, NULL);
     app->list_top = page_scroll;
     app->bar_title = _("settings");
     app->help.title = _("Settings keys");
@@ -6315,12 +6313,59 @@ static void row_hint_text(int idx, char *out, size_t size);
 static void setting_commit(const struct setting_row *r, int slot, int dir)
 {
     enum setting_id id = r->id;
-    if (r->kind == SK_RANGE_RC && r->target) {
-        int *p = r->target, was = *p;
-        *p = base_clamp(r->step ? was + dir * r->step : !was, r->min, r->max);
-        if (save_rc() < 0) *p = was;
-        else if (apply_all() < 0) noticef(_("Saved to %s; not in effect: %s."), RC_CONF, apply_why);
-        else noticef(_("Saved to %s and applied."), RC_CONF);
+    const struct rc_binding *b = r->rc;
+    int batch = r->kind == SK_RANGE_RC && r->target != NULL;
+    if (batch || (b && (r->presets || r->step))) {
+        int grace = id == SR_LOCK_GRACE, blank = id == SR_BLANK_AFTER, decimal = !!(r->flags & SF_DECIMAL);
+        if (grace && lock_high) { set_notice(_("Not changed: at the high threat level every lock asks for the password.")); return; }
+        void *target = batch ? r->target : b->target;
+        int *value = target;
+        double current = decimal ? *(double *)target : *value;
+        int val = r->presets ? cycle_numeric_choice(current, r->presets, r->npresets, dir, 0) :
+                              base_clamp(r->step ? *value + r->step * dir : !*value,
+                                         batch ? r->min : b->min, batch ? r->max : b->max);
+        if (batch) {
+            *value = val;
+            if (save_rc() < 0) *value = (int)current;
+            else if (apply_all() < 0) noticef(_("Saved to %s; not in effect: %s."), RC_CONF, apply_why);
+            else noticef(_("Saved to %s and applied."), RC_CONF);
+            return;
+        }
+        if (rc_save_int(b->key, val) < 0) return;
+        if (decimal) *(double *)target = val;
+        else *value = val;
+        if (b->seen) {
+            int was_set = *b->seen;
+            *b->seen = 1;
+            if (apply_circular() < 0) {
+                *value = (int)current;
+                *b->seen = was_set;
+                if (was_set) rc_save_int(b->key, *value); else rc_set(b->key, NULL);
+                noticef(_("Cannot write %s."), LOCAL_QUIRKS);
+                return;
+            }
+        }
+        if (r->flags & SF_HUP) kill(1, SIGHUP);
+        if (r->flags & SF_BAR) base_signal_programs("locachy-bar", SIGHUP);
+        if (r->saved) noticef(_(r->saved), val);
+        else if (decimal) {
+            load_repos();
+            if (val <= 0) set_notice(_("Mirrors are ranked by hand only (Enter on Mirrors ranks them now)."));
+            else noticef(P_("Mirrors are ranked again every %d day.", "Mirrors are ranked again every %d days.", val), val);
+        }
+        else if (blank) noticef(_("Saved to %s."), RC_CONF);
+        else if (grace && !val) set_notice(_("Every lock asks for the password at once."));
+        else if (grace) noticef(P_("After an idle lock, a key or the pointer within %d second unlocks it "
+                                   "without the password. The lock key, the lid and sleep always ask.",
+                                   "After an idle lock, a key or the pointer within %d seconds unlocks it "
+                                   "without the password. The lock key, the lid and sleep always ask.", val), val);
+        else if (val) noticef(!auto_lock && !lock_high ?
+            P_("Idle lock set to %d min (off until Auto-lock is turned on).",
+               "Idle lock set to %d min (off until Auto-lock is turned on).", val) :
+            P_("Locked after %d min without input (on the shared display, not while a video plays).",
+               "Locked after %d min without input (on the shared display, not while a video plays).", val), val);
+        else set_notice(!auto_lock && !lock_high ? _("Never locked for want of input (auto-lock is off).") :
+                        _("Never locked for want of input (the lock key and the lid still lock)."));
         return;
     }
     if (r->kind == SK_CYCLE_RC && r->size) {
@@ -6330,7 +6375,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         int match = drm_card_match_index(cfg), n = 1 + ndrm_cards;
         if (ndrm_cards == 0 && match == -1) { noticef(_("%s: no DRM cards found; keeping auto."), label); return; }
         int cur = match == -1 ? 0 : match >= 0 ? match + 1 : -1;
-        int next = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + (dir > 0 ? 1 : n - 1)) % n;
+        int next = cur < 0 ? (dir > 0 ? 0 : n - 1) : step_wrap(cur, n, dir);
         const char *val = next == 0 ? "auto" : drm_cards[next - 1].name;
         if (rc_save_notice(r->key, val) < 0) return;
         base_copy_z(cfg, r->size, val);
@@ -6339,7 +6384,6 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         noticef(_("%s: %s (takes effect on next start)."), label, shown);
         return;
     }
-    const struct rc_binding *b = r->rc;
     int flags = r->flags, is_bool = r->kind == SK_BOOL_RC;
     if (r->module_id) {
         const struct module_row *s = module_row_id(r->module_id);
@@ -6384,14 +6428,19 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         int *value = b->target;
         struct setting_option toggle = {0};
         const struct setting_option *next = &toggle;
-        if (is_bool) {
+        if (id == SR_CPU_OPT) {
+            char cpu_cur[48] = "", cpu_lvl[48] = "";
+            base_read_line("/usr/local/lib/locachy/cpu", cpu_cur, sizeof cpu_cur);
+            base_read_line("/usr/local/lib/locachy/level", cpu_lvl, sizeof cpu_lvl);
+            next = &b->options[!(*value >= 0 ? *value : (cpu_cur[0] && strcmp(cpu_cur, cpu_lvl)))];
+        } else if (is_bool) {
             toggle.value = !*value;
             toggle.wire = b->write[0] || b->write[1] ? b->write[toggle.value] : toggle.value ? "1" : "0";
             toggle.notice = r->changed[toggle.value];
         } else {
             int i = 0;
             while (i < b->count && b->options[i].value != *value) i++;
-            next = &b->options[(i + dir + b->count) % b->count];
+            next = &b->options[step_wrap(i, b->count, dir)];
         }
         int previous = *value;
         if (rc_save_notice(b->key, next->wire) < 0) return;
@@ -6433,14 +6482,15 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         /* Boolean rows announce the save before any follow-up; enum rows
          * signal the bar before announcing the new selection. */
         if (!is_bool && (flags & SF_BAR)) base_signal_programs("locachy-bar", SIGHUP);
-        if (next->notice && (!(flags & SF_TB) || submit_tb_sync())) set_notice(_(next->notice));
-        if (flags & SF_BOOT) make_boot_image();
+        if (next->notice && (!(flags & SF_TB) ||
+            submit_job("tb-sync", NULL, &tb_sync_job, _(tb_sync_failed), NULL, NULL) == 0)) set_notice(_(next->notice));
+        if (flags & SF_BOOT) (void)submit_job("boot", NULL, &boot_job, _(boot_submit_failed), NULL, _(boot_submit_queued));
         else if (flags & SF_SSH) ssh_reload_service();
         else if (is_bool && (flags & SF_BAR)) base_signal_programs("locachy-bar", SIGHUP);
         else if (is_bool && !(flags & SF_TB) && !r->changed[0] && !r->changed[1]) noticef(_("Saved to %s."), RC_CONF);
         if (id == SR_POWER_PROFILE) {
             if (gpu_power_method[0] && !strcmp(gpu_power_mode, "auto") && !gpu_power_job)
-                (void)submit_job("gpu-power-apply", NULL, &gpu_power_job, "%s", NULL);
+                (void)submit_job("gpu-power-apply", NULL, &gpu_power_job, "%s", NULL, NULL);
             noticef(_("Power profile: %s."), _(next->label));
         }
         return;
@@ -6468,56 +6518,12 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         security_submit(r->security, r->options[on].wire, boot ? msg : NULL, boot ? NULL : msg);
         return;
     }
-    if (r->presets || (r->key && r->step)) {
-        int grace = id == SR_LOCK_GRACE, blank = id == SR_BLANK_AFTER, decimal = !!(r->flags & SF_DECIMAL);
-        if (grace && lock_high) { set_notice(_("Not changed: at the high threat level every lock asks for the password.")); return; }
-        int *value = r->target;
-        double current = decimal ? *(double *)r->target : *value;
-        int val = r->presets ? cycle_numeric_choice(current, r->presets, r->npresets, dir, 0) :
-                              base_clamp(*value + r->step * dir, r->min, r->max);
-        if (rc_save_int(r->key, val) < 0) return;
-        if (decimal) *(double *)r->target = val;
-        else *value = val;
-        if (r->explicit_value) {
-            int was_set = *r->explicit_value;
-            *r->explicit_value = 1;
-            if (apply_circular() < 0) {
-                *value = (int)current;
-                *r->explicit_value = was_set;
-                if (was_set) rc_save_int(r->key, *value); else rc_set(r->key, NULL);
-                noticef(_("Cannot write %s."), LOCAL_QUIRKS);
-                return;
-            }
-        }
-        if (r->flags & SF_HUP) kill(1, SIGHUP);
-        if (r->flags & SF_BAR) base_signal_programs("locachy-bar", SIGHUP);
-        if (r->saved) noticef(_(r->saved), val);
-        else if (decimal) {
-            load_repos();
-            if (val <= 0) set_notice(_("Mirrors are ranked by hand only (Enter on Mirrors ranks them now)."));
-            else noticef(P_("Mirrors are ranked again every %d day.", "Mirrors are ranked again every %d days.", val), val);
-        }
-        else if (blank) noticef(_("Saved to %s."), RC_CONF);
-        else if (grace && !val) set_notice(_("Every lock asks for the password at once."));
-        else if (grace) noticef(P_("After an idle lock, a key or the pointer within %d second unlocks it "
-                                   "without the password. The lock key, the lid and sleep always ask.",
-                                   "After an idle lock, a key or the pointer within %d seconds unlocks it "
-                                   "without the password. The lock key, the lid and sleep always ask.", val), val);
-        else if (val) noticef(!auto_lock && !lock_high ?
-            P_("Idle lock set to %d min (off until Auto-lock is turned on).",
-               "Idle lock set to %d min (off until Auto-lock is turned on).", val) :
-            P_("Locked after %d min without input (on the shared display, not while a video plays).",
-               "Locked after %d min without input (on the shared display, not while a video plays).", val), val);
-        else set_notice(!auto_lock && !lock_high ? _("Never locked for want of input (auto-lock is off).") :
-                        _("Never locked for want of input (the lock key and the lid still lock)."));
-        return;
-    }
     switch (id) {
     case SR_TS_ACCOUNT: {
         const char *state = settings_net_status(NET_TAILSCALE, 1);
         if (dir > 0 && (!strcmp(state, _("logged out  (Enter: log in with a QR code)")) ||
                         !strcmp(state, _("stopped  (Enter: connect)")))) {
-            tailscale_login();
+            run_term_spec(&tailscale_login_tool);
             net_cache[NET_TAILSCALE].line[0] = '\0';
         } else noticef(_("Tailscale: %.140s."), state);
         return;
@@ -6526,7 +6532,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         const struct module_row *clash = module_row_id("clash");
         if (pkg_busy_notice()) return;
         if (!module_id_installed(clash->id)) { set_notice(_(clash->not_installed)); return; }
-        int now = !clash_on ? 0 : clash_proxy ? 2 : 1, next = (now + (dir > 0 ? 1 : 2)) % 3;
+        int now = !clash_on ? 0 : clash_proxy ? 2 : 1, next = step_wrap(now, 3, dir);
         if (next == 0 && !component_turn_off(clash, 0)) return;
         static const char *const modes[] = { "off", "tun", "proxy" };
         if (network_change(NULL, modes[next]) < 0) return;
@@ -6540,7 +6546,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         if (pkg_busy_notice()) return;
         if (!tor_installed()) { set_notice(_(module_row_id("tor")->not_installed)); return; }
         int now = tor_choice(), next = now;
-        do { next = (next + (dir > 0 ? 1 : 2)) % 3; } while (next != now &&
+        do { next = step_wrap(next, 3, dir); } while (next != now &&
             !((next == 0) || (next == 1 && module_id_installed("clash") && clash_on) ||
               (next == 2 && tor_nbridges > 0 && module_id_installed("tor"))));
         if (next == now) {
@@ -6558,7 +6564,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
     }
     case SR_NW: {
         struct net *n = &nets[slot];
-        int mac = (n->mac + (dir < 0 ? NMAC_MODES - 1 : 1)) % NMAC_MODES;
+        int mac = step_wrap(n->mac, NMAC_MODES, dir);
         char *const argv[] = { "/usr/bin/nmcli", "connection", "modify", n->uuid, n->property, (char *)mac_modes[mac], NULL };
         if (base_run_status(argv, 0) != 0) { noticef(_("Could not change %.60s (nmcli)."), n->name); return; }
         n->mac = mac; n->named = 1;
@@ -6568,7 +6574,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         return;
     }
     case SR_MAC_DEFAULT: {
-        int mac = (mac_default + (dir < 0 ? NMAC_MODES - 1 : 1)) % NMAC_MODES;
+        int mac = step_wrap(mac_default, NMAC_MODES, dir);
         if (mac == 0) {
             if (unlink(NM_MAC_CONF) < 0 && errno != ENOENT) { noticef(_("Cannot write %s."), NM_MAC_CONF); return; }
         } else {
@@ -6621,11 +6627,15 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         }
         return;
     }
-    case SR_FC_CAMERA:
-        set_notice(!module_complete(module_find("howdy")) ? _("howdy is not installed.") :
-                   next_face_camera(dir) < 0 ? _("No V4L2 capture camera found.") :
-                   _("Enter: test this camera and save it if usable; Automatic tests infrared candidates."));
+    case SR_FC_CAMERA: {
+        if (!module_complete(module_find("howdy"))) { set_notice(_("howdy is not installed.")); return; }
+        nface_cams = face_cameras(face_cams, 16);
+        if (!nface_cams) { set_notice(_("No V4L2 capture camera found.")); return; }
+        int to = step_wrap(face_camera_index(face_cams, nface_cams) + 1, nface_cams + 1, dir);
+        base_copy_z(face_choice, sizeof face_choice, to ? face_cams[to - 1].stable : "");
+        set_notice(_("Enter: test this camera and save it if usable; Automatic tests infrared candidates."));
         return;
+    }
     case SR_LANG: {
         int next = 0;
         const char *lname = settings_language_step(dir, &next);
@@ -6649,10 +6659,10 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
     }
     case SR_BOOT_KERNEL:
     case SR_BOOT_HEADERS:
-        if (pkg_job || repos_job) { set_notice(_("Wait: a package job is still running.")); return; }
+        if (pkg_job || repos_job) { set_notice(_(job_wait_text(&pkg_job))); return; }
         if (id == SR_BOOT_KERNEL) {
             if (!nkernel_choices) load_kernel_choices();
-            kernel_choice = (kernel_choice + dir + nkernel_choices) % nkernel_choices;
+            kernel_choice = step_wrap(kernel_choice, nkernel_choices, dir);
             set_notice(_("Enter: install and select this kernel; the previous kernel stays available."));
         } else {
             load_kernel_state();
@@ -6662,10 +6672,9 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         return;
     case SR_REPO: {
         char what[24];
-        if (repos_job || pkg_job) { set_notice(repos_job ? _("Wait: the repositories' job is still running.") : _("Wait: a package job is still running.")); return; }
+        if (job_waiting(&repos_job) || job_waiting(&pkg_job)) return;
         snprintf(what, sizeof what, "%s=%s", repo_sections[slot], repo_on[slot] ? "off" : "on");
-        start_repos_job(what);
-        if (repos_job) set_notice(_("Checking the declared packages against the repositories..."));
+        start_repos_job(what, _("Checking the declared packages against the repositories..."));
         return;
     }
     case SR_OPT: {
@@ -6676,18 +6685,18 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         opt_cache_dirty = 1;
         return;
     }
-    case SR_FP_ADD: fp_next = (fp_next + dir + NFINGERS) % NFINGERS; return;
+    case SR_FP_ADD: fp_next = step_wrap(fp_next, NFINGERS, dir); return;
     case SR_GPU_DRIVER:
         if (gpu_driver_choice >= gpu_driver_available_choices) gpu_driver_choice = dir < 0 ? gpu_driver_available_choices - 1 : 0;
-        else gpu_driver_choice = (gpu_driver_choice + (dir < 0 ? gpu_driver_available_choices - 1 : 1)) % gpu_driver_available_choices;
+        else gpu_driver_choice = step_wrap(gpu_driver_choice, gpu_driver_available_choices, dir);
         noticef(_("NVIDIA driver: %s. Press Enter to apply."), gpu_driver_label());
         return;
     case SR_GPU_GSP: {
         if (job_waiting(&gpu_driver_job)) return;
-        int step = dir < 0 ? NNVGSP_MODES - 1 : 1, next = (gpu_gsp_mode + step) % NNVGSP_MODES;
-        if (next == NVGSP_OFF && gpu_driver_requires_gsp()) next = (next + step) % NNVGSP_MODES;
+        int next = step_wrap(gpu_gsp_mode, NNVGSP_MODES, dir);
+        if (next == NVGSP_OFF && gpu_driver_requires_gsp()) next = step_wrap(next, NNVGSP_MODES, dir);
         const char *args[] = { gsp_options[next].wire, NULL };
-        if (submit_job("gpu-driver-gsp", args, &gpu_driver_job, _("Could not change NVIDIA GSP policy: %s"), NULL) < 0) return;
+        if (submit_job("gpu-driver-gsp", args, &gpu_driver_job, _("Could not change NVIDIA GSP policy: %s"), NULL, NULL) < 0) return;
         gpu_gsp_mode = next;
         noticef(_("Setting NVIDIA GSP firmware policy to %s..."), gsp_options[next].wire);
         return;
@@ -6704,17 +6713,17 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         }
         if (power) {
             int cur = gpu_power_choice_index(gpu_power_mode);
-            if (cur >= 0) next = (cur + (dir < 0 ? ngpu_power_choices - 1 : 1)) % ngpu_power_choices;
+            if (cur >= 0) next = step_wrap(cur, ngpu_power_choices, dir);
         }
         const char *args[] = { power ? gpu_power_choices[next].name : nvidia_powerd_on ? "off" : "on", NULL };
         if (submit_job(power ? "gpu-power-apply" : "gpu-powerd", args, &gpu_power_job,
-                       power ? _("Could not change the GPU power mode: %s") : _("Could not change the Dynamic Boost setting: %s"), NULL) < 0) return;
+                       power ? _("Could not change the GPU power mode: %s") : _("Could not change the Dynamic Boost setting: %s"), NULL, NULL) < 0) return;
         if (power) { char what[160]; gpu_power_describe(next, what, sizeof what); noticef(_("Applying GPU power mode: %s..."), what); }
         else set_notice(_("Saving the NVIDIA Dynamic Boost setting..."));
         return;
     }
     case SR_SSH: {
-        int next = (ssh_mode_value() + (dir > 0 ? 1 : 2)) % 3, next_on = next != 0, next_lan = next == 2;
+        int next = step_wrap(ssh_mode_value(), 3, dir), next_on = next != 0, next_lan = next == 2;
         const struct conf_change on[] = { { "ssh_listen", next_lan ? "lan" : "tailscale" }, { "service_tailnet_ssh", TAILNET_SSH_SERVICE } };
         const struct conf_change off[] = { { "service_tailnet_ssh", NULL } };
         if (next_on ? rc_update(on, 2) < 0 : rc_update(off, 1) < 0) { noticef(_("Cannot write %s: %s."), RC_CONF, strerror(errno)); return; }
@@ -6740,7 +6749,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
                 snprintf(sock, sizeof sock, "%s/locachy-control.sock", rt) < (int)sizeof sock &&
                 access(sock, F_OK) == 0 && access("/usr/local/lib/locachy/labwc-control", X_OK) == 0) {
                 char *const argv[] = { "/usr/local/lib/locachy/labwc-control", "--action", "tablet", NULL };
-                sent = base_run_io(argv, NULL, 0, NULL, 0, NULL, 0, 2000, 0) == 0;
+                sent = settings_run(argv, NULL, NULL, 0, NULL, 0, 2000, RUN_STDOUT) == 0;
             }
         }
         if (!sent) { set_notice(_("Cannot reach process 1 to switch tablet mode; use the Control Center on the shared display.")); return; }
@@ -6760,7 +6769,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
             if (!(bat_model_job && strcmp(bat_model_what, "fetch") == 0) &&
                 submit_job("battery-model-fetch", NULL, &bat_model_job, status == MODEL_UNKNOWN ?
                            _("Adaptive charging enabled; model status unknown; model download unavailable: %s") :
-                           _("Adaptive charging enabled; model download unavailable: %s"), NULL) < 0) return;
+                           _("Adaptive charging enabled; model download unavailable: %s"), NULL, NULL) < 0) return;
             set_notice(status == MODEL_UNKNOWN ? _("Adaptive charging enabled; model status unknown; downloading model in background.") :
                        _("Adaptive charging enabled; downloading model in background."));
             return;
@@ -6780,9 +6789,9 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
             choices[n++] = storage_vols[i].name;
         }
         if (n == 1 && cur == 0) { set_notice(_("No storage volume has role shared or compute; add one or change a volume role first.")); return; }
-        const char *target = choices[cur < 0 ? 0 : (cur + (dir > 0 ? 1 : n - 1)) % n];
+        const char *target = choices[cur < 0 ? 0 : step_wrap(cur, n, dir)];
         const char *args[] = { target[0] ? target : "none", NULL };
-        if (submit_job("storage-set-compute", args, &storage_job, _("Could not change compute storage: %s"), NULL) < 0) return;
+        if (submit_job("storage-set-compute", args, &storage_job, _("Could not change compute storage: %s"), NULL, NULL) < 0) return;
         if (target[0]) noticef(_("Setting default compute storage to %.32s..."), target);
         else set_notice(_("Clearing default compute storage..."));
         return;
@@ -6794,7 +6803,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         for (int i = 0; i < nwinmaint_cands; i++) if (!winmaint_cands[i].is_root) choices[n++] = winmaint_cands[i].path;
         if (n == 1) { winmaint_disk_cfg[0] = '\0'; set_notice(_("No other internal disk can host Maintenance Windows: the system disk is used.")); return; }
         for (int i = 0; i < n; i++) if (!strcmp(choices[i], winmaint_disk_cfg)) { cur = i; break; }
-        base_copy_z(winmaint_disk_cfg, sizeof winmaint_disk_cfg, choices[(cur + (dir > 0 ? 1 : n - 1)) % n]);
+        base_copy_z(winmaint_disk_cfg, sizeof winmaint_disk_cfg, choices[step_wrap(cur, n, dir)]);
         char text[160];
         winmaint_disk_text(text, sizeof text);
         noticef(_("Maintenance Windows goes on %s."), text);
@@ -6807,7 +6816,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         base_copy_z(names[n++], OPEN_NAME, "ask");
         names[n++][0] = '\0';
         for (int k = 0; k < n; k++) if (!strcmp(names[k], rule_values[slot])) at = k;
-        at = at < 0 ? 0 : (at + (dir > 0 ? 1 : n - 1)) % n;
+        at = at < 0 ? 0 : step_wrap(at, n, dir);
         memcpy(rule_values[slot], names[at], OPEN_NAME);
         rule_label(slot, rule_labels[slot], sizeof rule_labels[slot]);
         noticef(open_set_rule(rule_types[slot], names[at][0] ? names[at] : NULL) == 0 ? _("Saved to %s.") : _("Cannot write %s."), OPEN_RULES);
@@ -6826,32 +6835,21 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         noticef(_("Windows 11 ISO download language set to %s."), winiso_lang_sel);
         return;
     }
-    case SR_CPU_OPT: {
-        char cpu_cur[48] = "", cpu_lvl[48] = "";
-        base_read_line("/usr/local/lib/locachy/cpu", cpu_cur, sizeof cpu_cur);
-        base_read_line("/usr/local/lib/locachy/level", cpu_lvl, sizeof cpu_lvl);
-        int next = !(cpu_opt_auto >= 0 ? cpu_opt_auto : (cpu_cur[0] && strcmp(cpu_cur, cpu_lvl) != 0));
-        if (rc_save_notice("cpu_opt", next ? "auto" : "baseline") < 0) return;
-        cpu_opt_auto = next;
-        set_notice(next ? _("Saved native CPU auto-optimization; press Enter to rebuild LOCachy now.") :
-                   _("Saved portable baseline ISA; press Enter to rebuild LOCachy now."));
-        return;
-    }
     case SR_MONITOR_MODE:
     case SR_MONITOR_SCALE:
     case SR_MONITOR_ROTATION: {
         struct monitor *m = &monitors[slot];
         if (!m_is_connected(m)) return;
         struct monitor previous = *m;
-        if (id == SR_MONITOR_MODE && m->nmodes > 1) m->mode_sel = (m->mode_sel + (dir > 0 ? 1 : m->nmodes - 1)) % m->nmodes;
+        if (id == SR_MONITOR_MODE && m->nmodes > 1) m->mode_sel = step_wrap(m->mode_sel, m->nmodes, dir);
         else if (id == SR_MONITOR_SCALE) {
             int si = 0;
             while (si < NSCALES - 1 && scales[si] < m->scale - 0.01) si++;
-            m->scale = scales[(si + (dir > 0 ? 1 : NSCALES - 1)) % NSCALES];
+            m->scale = scales[step_wrap(si, NSCALES, dir)];
         } else if (id == SR_MONITOR_ROTATION) {
             m->transform = monitor_transform_step(m->transform, dir);
         }
-        if (!monitor_saved()) *m = previous;
+        if (save_monitors(1) < 0) *m = previous;
         else {
             if (id == SR_MONITOR_ROTATION && m->transform == -1 && access(MONITOR_RUNTIME_CONF, F_OK) == 0) {
                 char rot[32] = "";
@@ -6879,7 +6877,7 @@ static void row_hint_text(int idx, char *out, size_t size)
     if (!r) return;
     enum setting_id id = r->id;
     if (r->repo_action && (repos_job || pkg_job))
-        base_copy_z(out, size, repos_job ? _("Wait: the repositories' job is still running.") : _("Wait: a package job is still running."));
+        base_copy_z(out, size, _(job_wait_text(repos_job ? &repos_job : &pkg_job)));
     else if (r->hint) base_copy_z(out, size, _(r->hint_flag && *r->hint_flag ? r->alternate_hint : r->hint));
     else if (id == SR_TS_ACCOUNT)
         snprintf(out, size, _("Tailscale: %.140s."), settings_net_status(NET_TAILSCALE, 0));
@@ -6923,9 +6921,8 @@ static void picker_cancel(void)
 {
     const struct setting_row *r = setting_row_at(selected);
     if (!r) return;
-    if (r->id == SR_FC_CAMERA) { face_choice_loaded = 0; load_face_camera(); }
-    else if (r->id == SR_BOOT_KERNEL) kernel_choice = 0;
-    else if (r->id == SR_GPU_DRIVER) gpu_driver_choice = gpu_driver_default;
+    if (r->cancel_preview) r->cancel_preview();
+    else if (r->preview) *r->preview = r->preview_default ? *r->preview_default : 0;
 }
 
 static int setting_dispatch(int key)
@@ -6980,11 +6977,11 @@ static int setting_dispatch(int key)
         int ime = r->provider == SP_IME;
         const char *label = _(ime ? ime_key_labels[slot] : r->label), *name = ime ? ime_key_names[slot] : r->key;
         char *value = ime ? ime_keys[slot] : r->target;
-        int (*apply)(void) = ime ? reread_ime_keys : r->apply;
-        if (key == '\n') choose_key(label, name, value, ime ? sizeof ime_keys[slot] : r->size, ime, apply);
+        int reload_init = r->id != SR_TK, bar = ime || (r->flags & SF_BAR);
+        if (key == '\n') choose_key(label, name, value, ime ? sizeof ime_keys[slot] : r->size, ime, reload_init, bar);
         else if (rc_save_notice(name, "") == 0) {
             value[0] = '\0';
-            int applied = apply ? apply() : 0;
+            int applied = reread_keys(reload_init, bar);
             if (r->id == SR_LOCK_KEY) set_notice(auto_lock ? _("No lock key: auto-lock still locks.") : _("No lock key."));
             else if (applied < 0) noticef(ime ? _("%s: none, saved; not in effect: %s.") : _("%s: saved; not in effect: %s."), ime ? label : _(r->note), apply_why);
             else noticef(ime ? _("%s: none, saved and applied.") : _("%s: saved and applied."), ime ? label : _(r->note));
@@ -7013,7 +7010,9 @@ do_action: {
         }
         return 1;
     }
-    if (enter && r->tool) {
+    const struct term_tool *tool = enter ? r->tool : sc == r->shortcut_key ? r->shortcut_tool : NULL;
+    if (tool) {
+        if (id == SR_TPM && tpm_high_refused()) return 1;
         if (id == SR_STORAGE_DISKS) {
             ui_repeat_clear(&settings_repeat);
             if (job_waiting(&storage_job)) return 1;
@@ -7022,20 +7021,49 @@ do_action: {
             set_notice(!module_id_installed("bluetooth") ? _("Bluetooth tools are not installed: the Bluetooth tools line installs them.")
                                                          : _("Bluetooth service is off: switch it on above before opening devices."));
         else {
-            int launched = run_term_spec(r->tool);
+            int launched = run_term_spec(tool);
             if (id == SR_NMTUI || (id == SR_STORAGE_DISKS && launched)) entries_dirty = 1;
+        }
+        return 1;
+    }
+    if (enter && r->job_kind) {
+        const char *args[3] = { NULL };
+        const char *queued = r->job_queued ? _(r->job_queued) : NULL;
+        char buf[sizeof notice];
+        if (r->job_slot == &gpu_driver_job) {
+            if (job_waiting(&gpu_driver_job)) return 1;
+            const char *branch = gpu_driver_values[gpu_driver_choice];
+            if (gpu_driver_choice >= gpu_driver_available_choices) {
+                noticef(_("NVIDIA driver branch %s is unavailable. Choose another branch."), branch);
+                return 1;
+            }
+            args[0] = branch;
+            snprintf(buf, sizeof buf, !strcmp(branch, "off") ?
+                     _("Removing NVIDIA DKMS driver and rebuilding boot image...") :
+                     _("Installing NVIDIA DKMS driver (%s) and rebuilding boot image..."), branch);
+            queued = buf;
+        } else if (r->job_slot == &winiso_job) {
+            if (access(LOCACHY_WINISO, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winiso"); return 1; }
+            if (winiso_job) { noticef(_("Windows 11 ISO download is already running (job #%d)."), winiso_job); return 1; }
+            args[0] = "--lang"; args[1] = winiso_lang_sel;
+        }
+        if (submit_job(r->job_kind, args[0] ? args : NULL, r->job_slot, _(r->job_failure), NULL, queued) == 0 &&
+            r->job_slot == &winiso_job) {
+            base_copy_z(winiso_job_lang, sizeof winiso_job_lang, winiso_lang_sel);
+            noticef(_("Started Windows 11 ISO download (%s, job #%d). Closing Settings keeps it running."), winiso_lang_sel, winiso_job);
         }
         return 1;
     }
     if (enter && r->enter) { r->enter(); return 1; }
     if (del && r->remove) { r->remove(); return 1; }
     if (r->shortcut && sc == r->shortcut_key) { r->shortcut(); return 1; }
-    if (enter && id == SR_EXTD_DEFAULT_HOST) paired_hosts(1);
-    else if (enter && (id == SR_WIN_BOOT_ONCE || id == SR_WINMAINT_MODE || id == SR_WIN_REBOOT || id == SR_WIN_HEAL))
-        winmaint_boot_action(id == SR_WIN_BOOT_ONCE ? REP_WINMAINT_BOOT_ONCE : id == SR_WINMAINT_MODE ? REP_WINMAINT_DEFAULT :
-                             id == SR_WIN_REBOOT ? REP_WINMAINT_REBOOT : 0);
-    else if (id == SR_BAT_ADAPTIVE && (del || sc == 'r')) power_model_job(del);
-    else if (enter && id == SR_TS_ACCOUNT) setting_commit(r, slot, 1);
+    if (enter && r->enter_arg) { r->enter_arg(r->arg); return 1; }
+    if (r->slot_action && (enter || sc == r->shortcut_key)) {
+        r->slot_action(ref ? slot : r->arg, !enter);
+        return 1;
+    }
+    if (r->key_arg && (del || (r->shortcut_key && sc == r->shortcut_key))) { r->key_arg(del); return 1; }
+    if (enter && id == SR_TS_ACCOUNT) setting_commit(r, slot, 1);
     else if ((enter || del) && id == SR_WP) {
         if (del) {
             if (rc_save_notice("wallpaper", NULL) == 0) { wallpaper_path[0] = '\0'; set_notice(_("No wallpaper; the shared display shows that when it is next shown.")); }
@@ -7089,10 +7117,10 @@ do_action: {
             const struct ui_app_button buttons[] = { { 's', _("S: Stop all sharing"), 1 }, { 'r', _("R: Refresh"), 0 }, { 'q', _("Esc: back"), 0 } };
             struct ui_app app = { .bar_title = _("Peripheral Sharing"), .pane = &pane, .pane_visible = 1, .pane_pct = 84,
                 .buttons = buttons, .nbuttons = 3, .focus = UI_FOCUS_PANE, .timeout_ms = -1,
-                .on_event = periph_manage_event, .arg = &log, .help = { _("Settings keys"), settings_keys } };
+                .on_event = periph_manage_event, .arg = &log };
             ui_app_sync_log_pane(&app, &log, NULL, _("Peripheral sharing output"));
             periph_manage_event(&app, UI_APP_EV_KEY, 0, 'r', 0, NULL, &log);
-            if (ui_app_run(&app) == UI_APP_QUIT) closing = 1;
+            settings_app_run(&app);
             ui_log_dispose(&log);
         }
     } else if (enter && id == SR_CONTROL_CENTER) {
@@ -7129,7 +7157,7 @@ do_action: {
             localtime_r(&t, &tm);
             strftime(text, sizeof text, "%Y-%m-%d %H:%M", &tm);
             /* TRANSLATORS: Enter and Esc are key names; keep them and YYYY-MM-DD HH:MM. */
-            if (!prompt(_("Date and time (YYYY-MM-DD HH:MM), Enter: set, Esc: leave it: "), text, sizeof text)) set_notice(_("Date and time left as they are."));
+            if (ui_prompt_ask(&settings_prompt, _("Date and time (YYYY-MM-DD HH:MM), Enter: set, Esc: leave it: "), text, sizeof text, 0) != 1) set_notice(_("Date and time left as they are."));
             else {
                 const char *end = strptime(text, "%Y-%m-%d %H:%M", &want);
                 want.tm_isdst = -1;
@@ -7148,10 +7176,10 @@ do_action: {
             }
         }
     } else if (enter && id == SR_SEC) {
-        struct passwd *pw = getpwuid(1000);
+        const char *user = user_name();
         struct auth a;
         char text[256];
-        if (!pw || auth_start(&a, "passwd", pw->pw_name, AUTH_CHANGE) < 0) set_notice(_("Cannot change the password (no user, or PAM)."));
+        if (!user || auth_start(&a, "passwd", user, AUTH_CHANGE) < 0) set_notice(_("Cannot change the password (no user, or PAM)."));
         else {
             int cancelled = 0;
             while (!a.done) {
@@ -7168,7 +7196,7 @@ do_action: {
             }
             if (!cancelled) {
                 if (!a.done) { auth_stop(&a); set_notice(_("Password left as it was (PAM did not answer).")); }
-                else if (a.status == 0) noticef(_("Password of %.40s changed."), pw->pw_name);
+                else if (a.status == 0) noticef(_("Password of %.40s changed."), user);
                 else noticef(_("Password left as it was: %.100s"), a.message[0] ? a.message : _("refused"));
             }
         }
@@ -7176,12 +7204,15 @@ do_action: {
         if (edit_rc_text(&(const struct rc_text_edit){ "boot_cmdline", NULL, "",
                 N_("Kernel options (added to the command line; empty: none): "), N_("Kernel options unchanged."),
                 N_("Kernel options: letters, digits, spaces and . , : = / + - _ @ ! only."), valid_boot_cmdline },
-                boot_cmdline, sizeof boot_cmdline)) make_boot_image();
+                boot_cmdline, sizeof boot_cmdline)) (void)submit_job("boot", NULL, &boot_job, _(boot_submit_failed), NULL, _(boot_submit_queued));
     } else if (enter && id == SR_SYSTEM_KEYMAP) pick_keymap(NULL);
     else if ((enter || del) && id == SR_KB) {
         if (enter) pick_keymap(&keyboards_seen[slot]); else set_keyboard_keymap(&keyboards_seen[slot], NULL);
     } else if (enter && (id == SR_BOOT_KERNEL || id == SR_CPU_OPT || r->repo_action)) {
-        if (pkg_job || repos_job) set_notice(r->repo_action && repos_job ? _("Wait: the repositories' job is still running.") : _("Wait: a package job is still running."));
+        if (pkg_job || repos_job) {
+            if (r->repo_action && repos_job) (void)job_waiting(&repos_job);
+            else set_notice(_(job_wait_text(&pkg_job)));
+        }
         else if (id == SR_BOOT_KERNEL) {
             char args[96];
             snprintf(args, sizeof args, "select %s", nkernel_choices ? kernel_choices[kernel_choice] : boot_kernel);
@@ -7191,26 +7222,12 @@ do_action: {
             start_pkg_job("rebuild", "--force");
             set_notice(pkg_job ? _("Rebuilding LOCachy with the selected CPU optimization in background...") : _("Cannot start rebuild job."));
         } else {
-            start_repos_job(r->repo_action);
-            if (repos_job) set_notice(_(r->repo_queued));
+            start_repos_job(r->repo_action, _(r->repo_queued));
         }
-    } else if ((id == SR_TPM && enter) || (id == SR_SB && (enter || sc == 'm'))) {
-        if (id == SR_TPM && tpm_high_refused()) return 1;
-        if (access("/usr/local/bin/locachy-tpm", X_OK) != 0) { noticef(_("%s is not installed."), "locachy-tpm"); return 1; }
-        if (id == SR_TPM && login_skip) { set_notice(_("Not bound: with no lock at boot, anyone who turns it on would be in. Turn the boot lock on first.")); return 1; }
-        char *const bind[] = { "/usr/local/bin/locachy-tpm", "enroll", NULL };
-        int st = id == SR_TPM ? in_term(bind) : run_in_term_tool(NULL,
-            enter ? "/usr/local/bin/locachy-tpm secure-boot --enroll" : "/usr/local/bin/locachy-tpm secure-boot --enroll --microsoft",
-            NULL, NULL, NULL);
-        load_tpm_status();
-        if (id == SR_TPM) noticef(st == 0 ? _("%s done.") : _("%s did not finish."), "locachy-tpm enroll");
-        else if (st != 0) noticef(_("%s did not finish."), "locachy-tpm secure-boot");
-        else set_notice(tpm_pending ? _("Secure Boot keys enrolled. At the next start the passphrase is asked once; the TPM is bound to the new keys then.") :
-                        _("Secure Boot keys enrolled; turn Secure Boot on in the firmware if it does not come on by itself."));
     } else if (del && id == SR_TPM && (lock_high || access("/usr/local/bin/locachy-tpm", X_OK) == 0)) {
         if (tpm_high_refused()) ui_repeat_clear(&settings_repeat);
         else if (repeat_confirm(REP_TPM_CLEAR, "tpm-clear", NULL, _("Delete again: unbind TPM disk auto-unlock (boot will ask passphrase)."))) {
-            (void)submit_job("tpm-clear", NULL, &tpm_job, "%s", NULL);
+            (void)submit_job("tpm-clear", NULL, &tpm_job, "%s", NULL, NULL);
         }
     } else if (del && id == SR_DURESS && access(LOCACHY_DURESS, X_OK) == 0) {
         /* TRANSLATORS: Delete is the Delete key; keep it. */
@@ -7239,18 +7256,6 @@ do_action: {
                 }
             }
         }
-    } else if (enter && (id == SR_FC_ADD || id == SR_FC_IR)) {
-        const char *user = user_name();
-        int add = id == SR_FC_ADD;
-        if (!module_complete(module_find("howdy")) || !user || (!add && access(IR_EMITTER, X_OK) != 0))
-            noticef(_("%s is not installed."), add ? "howdy" : "linux-enable-ir-emitter");
-        else {
-            char *const howdy_add[] = { FACE_CAMERA_TOOL, "add", "--user", (char *)user, "--interactive", NULL };
-            char *const emitter[] = { IR_EMITTER, "configure", NULL };
-            int st = in_term(add ? howdy_add : emitter);
-            noticef(st == 0 ? _("%s done.") : _("%s did not finish."), add ? "howdy add" : "linux-enable-ir-emitter configure");
-            load_faces();
-        }
     } else if (del && ((id == SR_FC_LIST && module_complete(module_find("howdy"))) || (id == SR_FP_LIST && module_id_installed("fprintd")))) {
         int is_face = id == SR_FC_LIST;
         const char *user = user_name();
@@ -7259,27 +7264,13 @@ do_action: {
         if (repeat_confirm(is_face ? REP_FACE_DELETE : REP_FP_DELETE, is_face ? "face" : "fp", NULL, ask)) {
             char *const f_argv[] = { HOWDY, "-U", (char *)user, "-y", "clear", NULL };
             char *const p_argv[] = { "/usr/bin/fprintd-delete", (char *)user, NULL };
-            int rc = user ? run_command_status(is_face ? f_argv : p_argv, buf, sizeof buf, 10000) : -1;
+            int rc = user ? settings_run(is_face ? f_argv : p_argv, NULL, buf, sizeof buf, NULL, 0, 10000, RUN_MERGED) : -1;
             if (is_face) load_face_models(); else load_fingers();
             if (rc != 0) noticef(is_face ? _("Could not clear faces (howdy exited %d).") : _("Could not delete fingerprints (fprintd-delete exited %d)."), rc);
             else noticef(is_face ? _("Faces: %.100s.") : _("Fingerprints: %.100s."), is_face ? face_models : fp_enrolled);
         }
-    } else if (enter && id == SR_RCLONE_CONFIG) {
-        if (!module_id_installed("rclone")) set_notice(_("rclone is not installed: the Cloud drives installed line installs it."));
-        else {
-            char relogin[256];
-            rclone_status_summary(NULL, 0, relogin, sizeof relogin);
-            char *const config[] = { RCLONE_SERVICE, "--config", NULL };
-            char *const reconnect[] = { RCLONE_SERVICE, "--reconnect", relogin, NULL };
-            int st = in_term(relogin[0] ? reconnect : config);
-            load_static_text(ST_CLOUD);
-            set_notice(st == 0 ? _("rclone config done.") : _("rclone config did not finish."));
-        }
-    } else if (enter && (id == SR_GPU_MUX || id == SR_GPU_DGPU)) gpu_graphics_action(selected);
-    else if (id == SR_VM_APPS) {
-        if (enter) vm_app_action_row(slot, 0);
-        else if (sc == 'e') { ui_repeat_clear(&settings_repeat); vm_app_form(&vm_apps[slot]); entries_dirty = full_redraw = 1; }
-        else if (sc == 's') vm_app_action_row(slot, 1);
+    } else if (id == SR_VM_APPS) {
+        if (sc == 'e') { ui_repeat_clear(&settings_repeat); vm_app_form(&vm_apps[slot]); entries_dirty = full_redraw = 1; }
         else if (del) vm_app_remove_row(slot);
         else return 0;
     } else if (id == SR_STORAGE_VOLS) {
@@ -7293,16 +7284,9 @@ do_action: {
             base_copy_z(winiso_lang_sel, sizeof winiso_lang_sel, buf);
             noticef(_("Windows 11 ISO download language set to %s."), winiso_lang_sel);
         }
-    } else if (enter && id == SR_WINISO_CHECK) {
-        if (access(LOCACHY_WINISO, X_OK) != 0) noticef(_("%s is not installed."), "locachy-winiso");
-        else {
-            int st = run_in_term_tool((char *const[]){ winiso_lang_sel, NULL }, LOCACHY_WINISO " check --lang \"$1\"", NULL, "Enter: back. ", "Exit %d. ");
-            load_winiso_status();
-            noticef(st == 0 ? _("Microsoft download check succeeded for %s.") : _("Microsoft download check failed for %s (exit %d)."), winiso_lang_sel, st);
-        }
     } else if ((enter || del) && id == SR_AUR_PROVIDER) {
         if (slot >= 0 && slot < naur_provs) {
-            if (conf_kv_set(AUR_PROVIDERS_FILE, aur_prov_caps[slot], NULL) < 0) noticef(_("Cannot write %s."), AUR_PROVIDERS_FILE);
+            if (conf_kv_set(AUR_PROVIDERS_FILE, aur_providers[slot].cap, NULL) < 0) noticef(_("Cannot write %s."), AUR_PROVIDERS_FILE);
             else { load_aur_providers(); entries_dirty = 1; set_notice(_("Cleared: the next AUR build will ask again.")); }
         }
     } else return 0;
@@ -7491,7 +7475,7 @@ static int settings_input(struct ui_app *app, const struct ui_input *input, void
         if (in_ui_loop) refresh_indexed_settings();
         char text[sizeof search];
         base_copy_z(text, sizeof text, search);
-        if (prompt(_("Find a setting: "), text, sizeof text)) {
+        if (ui_prompt_ask(&settings_prompt, _("Find a setting: "), text, sizeof text, 0) == 1) {
             if (text[0]) settings_focus_to(SETTINGS_ROW, 0);
             base_copy_z(search, sizeof search, text);
             page_scroll = 0; build_entries();

@@ -81,8 +81,8 @@ double screen_scale(void) { return 1.0; }
  * program's picture at its origin, another program's screen right of it. */
 static int desk_fixture, hovered = -2;
 int screen_desk_count(void) { return desk_fixture; }
-int screen_to_desk(int x, int y, int *gx, int *gy) { *gx = x; *gy = y; return 0; }
-int screen_from_desk(int gx, int gy, int *x, int *y) { *x = gx; *y = gy; return 0; }
+int screen_desk_project(int to_desk, int x, int y, int *ox, int *oy)
+{ (void)to_desk; *ox = x; *oy = y; return 0; }
 int screen_desk_foreign(int gx, int gy) { return gx >= 1000 && gx < 2000 && gy >= 0 && gy < 800; }
 void screen_hover(int output) { hovered = output; }
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return -1; }
@@ -254,12 +254,12 @@ int main(void)
     puts("PASS touch: two fingers pinch by their distance and scroll by their middle, no tap on lifting");
 
     pinch_last = 1;
-    pinch(1.02);
+    emit_pinch((int)px, (int)py, 1.02, 1);
     assert(!pointer_next());
-    pinch(1.05);
+    emit_pinch((int)px, (int)py, 1.05, 1);
     e = next();
     assert(e.gesture == GESTURE_PINCH && fabs(e.scale - 1.05) < 1e-9);
-    pinch(0.9);
+    emit_pinch((int)px, (int)py, 0.9, 1);
     e = next();
     assert(fabs(e.scale - 0.9 / 1.05) < 1e-9);
     swipe(3, 0, -150);
@@ -329,7 +329,7 @@ int main(void)
     scroll_input(SCROLL_FINGER, -1, 0, 1, &pipes[0]);
     next(); next();
     pinch_last = 1;
-    pinch(1.2);
+    emit_pinch((int)px, (int)py, 1.2, 1);
     e = next(); assert(e.scroll_phase == SCROLL_CANCEL && e.scroll_source == SCROLL_FINGER);
     e = next(); assert(e.gesture == GESTURE_PINCH && !e.scroll_phase && !pointer_next());
     scroll_input(SCROLL_FINGER, 0, 0, 1, &pipes[0]);
@@ -476,8 +476,8 @@ int main(void)
         /* Raw touch and tablet events carry the exact sub-pixel transformed coordinates. */
         pointer_raw_direct(POINTER_RAW_TOUCH | POINTER_RAW_TABLET);
         raw_touch_event(POINTER_RAW_TOUCH_DOWN, 0, mx, my, 25, 12.5, ax_t, ay_t, aw_t, ah_t);
-        raw_tablet_axis(POINTER_TOOL_PEN, 1, 2, POINTER_TABLET_CAP_PRESSURE, mx, my, 0.5, 0, 0, 0, 0,
-                        ax_t, ay_t, aw_t, ah_t);
+        raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS, .pressure = 0.5 },
+                        POINTER_TOOL_PEN, 1, 2, POINTER_TABLET_CAP_PRESSURE, mx, my, ax_t, ay_t, aw_t, ah_t);
         struct pointer_raw_event re;
         assert(pointer_raw_next(&re) && re.kind == POINTER_RAW_TOUCH_DOWN &&
                fabs(re.x - ex * 1000.0) < 1e-9 && fabs(re.y - ey * 800.0) < 1e-9);

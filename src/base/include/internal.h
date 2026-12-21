@@ -112,18 +112,17 @@ void screen_release(void);
  * pointer is on (-1: none), framed green when there are several screens. */
 void screen_desk(char *const *fields, int n);
 int screen_desk_count(void);
-int screen_to_desk(int x, int y, int *gx, int *gy);
-int screen_from_desk(int gx, int gy, int *x, int *y);
+int screen_desk_project(int to_desk, int x, int y, int *ox, int *oy);
 int screen_desk_foreign(int gx, int gy);
 void screen_hover(int output);
+/* output -1 uses the current drawing surface. */
 int screen_output_cell_at(int output, int lx, int ly, int *col, int *row);
 
 /* The screen, process 1 side: lend outputs to a program as a DRM lease
- * (returns the lease fd, -1 on error): all those not lent (screen_lend), or
- * those named; take one back (revoke the lease, show our own buffer again on
- * its outputs). The outputs there are, by connector name, with their places
- * on the desktop (monitors.conf, as the shared display lays them out). */
-int screen_lend(uint32_t *lessee);
+ * (returns the lease fd, -1 on error): those named, or names NULL to lend all
+ * unleased outputs, rescanning first if none is lent. Take one back (revoke
+ * the lease and show our own buffer again). Outputs have connector names
+ * and desktop positions (monitors.conf, as the shared display lays them out). */
 int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee);
 int screen_places(struct screen_output *out, int max);
 int screen_drop_master(uint32_t lessee);

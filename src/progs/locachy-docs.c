@@ -50,6 +50,7 @@
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
 #include <glib-unix.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -266,7 +267,6 @@ struct watch {
 };
 
 static GDBusConnection *bus;
-static GMainLoop *loop;
 static char mountpoint[PATH_MAX], home[PATH_MAX];
 static struct session *sessions;
 static struct watch *watches;
@@ -324,9 +324,14 @@ static void revoke_owned_leases(struct conn *c, const struct watch *target)
 
 static struct session *session_of(struct conn *c, const char *id)
 {
-    char text[16];
+    /* Match the canonical decimal spelling sent in the begin reply. */
+    if (id[0] < '0' || id[0] > '9' || (id[0] == '0' && id[1])) return NULL;
+    char *end;
+    errno = 0;
+    unsigned long n = strtoul(id, &end, 10);
+    if (errno == ERANGE || *end || n > UINT_MAX) return NULL;
     for (struct session *s = sessions; s; s = s->next)
-        if (s->conn == c && (snprintf(text, sizeof text, "%u", s->id), strcmp(text, id) == 0)) return s;
+        if (s->conn == c && s->id == n) return s;
     return NULL;
 }
 
@@ -581,18 +586,18 @@ static void notify_event(const struct inotify_event *event, void *data)
     }
 }
 
-static gboolean on_term(gpointer data) { (void)data; g_main_loop_quit(loop); return G_SOURCE_REMOVE; }
+static gboolean on_term(gpointer data) { g_main_loop_quit(data); return G_SOURCE_REMOVE; }
 
 static gboolean on_notify(gint fd, GIOCondition cond, gpointer data)
 {
-    (void)cond; (void)data;
+    (void)cond;
     if (base_inotify_drain(fd, 8, notify_event, NULL) >= 0) return G_SOURCE_CONTINUE;
     say("locachy-docs: cannot read container watches: %s; ending", strerror(errno));
-    return on_term(NULL);
+    return on_term(data);
 }
 
 static void portal_vanished(GDBusConnection *connection, const gchar *name, gpointer data)
-{ (void)connection; (void)data; say("locachy-docs: %s is gone: ending", name); on_term(NULL); }
+{ (void)connection; say("locachy-docs: %s is gone: ending", name); g_main_loop_quit(data); }
 
 static void stop_on_signal(int sig, void *arg)
 { if (sig != SIGCHLD && !*(int *)arg) *(int *)arg = sig; }
@@ -620,14 +625,14 @@ int main(int argc, char **argv)
         snprintf(mountpoint, sizeof mountpoint, "%s", mp ? mp : "");
         g_variant_unref(r);
         if (mountpoint[0] != '/') { say("locachy-docs: the document portal has no mount point"); return 1; }
-        loop = g_main_loop_new(NULL, FALSE);
-        g_bus_watch_name_on_connection(bus, PORTAL, G_BUS_NAME_WATCHER_FLAGS_NONE, NULL, portal_vanished, NULL, NULL);
+        GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+        g_bus_watch_name_on_connection(bus, PORTAL, G_BUS_NAME_WATCHER_FLAGS_NONE, NULL, portal_vanished, loop, NULL);
         notify = base_inotify_open(NULL, 0, NULL);
         if (notify < 0) return 1;
-        g_unix_fd_add(notify, G_IO_IN, on_notify, NULL);
+        g_unix_fd_add(notify, G_IO_IN, on_notify, loop);
         g_unix_fd_add(LISTEN_FD, G_IO_IN, on_listen, NULL);
-        g_unix_signal_add(SIGTERM, on_term, NULL);
-        g_unix_signal_add(SIGINT, on_term, NULL);
+        g_unix_signal_add(SIGTERM, on_term, loop);
+        g_unix_signal_add(SIGINT, on_term, loop);
         if (base_write_all(READY_FD, "ready\n", 6, 0) < 0) return 1;
         close(READY_FD);
         say("locachy-docs: documents at %s", mountpoint);
@@ -686,15 +691,15 @@ int main(int argc, char **argv)
 
     /* Ensure /dev/fuse is user-accessible (0666 from udevd) before portal startup. */
     struct stat st = { 0 };
-    if (access("/dev/fuse", F_OK) != 0 && system("/sbin/modprobe -q fuse") != 0) {
+    if (access("/dev/fuse", F_OK) != 0 && base_run_status((char *[]){ "/sbin/modprobe", "-q", "fuse", NULL }, 0) != 0) {
         say("locachy-docs: no /dev/fuse: the document portal cannot mount");
         return 1;
     }
     if (stat("/dev/fuse", &st) != 0 || (st.st_mode & 0006) != 0006) {
         for (int i = 0; i < 100 && access("/run/udev/control", F_OK) != 0; i++) usleep(100000);
         if (access("/run/udev/control", F_OK) != 0 ||
-            system("timeout 30 /usr/bin/udevadm trigger --action=add --subsystem-match=misc "
-                   "--sysname-match=fuse --settle") != 0)
+            base_run_status((char *[]){ "/usr/bin/udevadm", "trigger", "--action=add", "--subsystem-match=misc",
+                                       "--sysname-match=fuse", "--settle", NULL }, 30000) != 0)
             say("locachy-docs: udevd did not describe /dev/fuse");
         if (stat("/dev/fuse", &st) < 0 || (st.st_mode & 0006) != 0006) {
             say("locachy-docs: /dev/fuse is not open to the user (mode %o): the document portal cannot mount",

@@ -1,7 +1,7 @@
 /* Drive the actual home handlers with host-control and screen test doubles,
  * and the pointer with synthetic events. It links the base library. Its
- * process-1 calls (base_apps, base_app_action, base_tasks, base_open,
- * base_open_on, base_desktop_open, base_kill, base_reboot, base_poweroff) are
+ * process-1 calls (base_apps, base_app_action, base_tasks, base_open_on,
+ * base_kill, base_reboot, base_poweroff) are
  * doubles: there is no process 1 here, and none of them shares an object of
  * the library with what home uses for real. rc.conf is a fixture file: the
  * build compiles base/rc.c with -DRC_CONF=DIR/rc.conf, DIR the directory this
@@ -13,9 +13,11 @@
 #endif
 static char fixture_dir[256] = "/tmp";
 static char update_state_path[300] = "/nonexistent/update-state"; /* process 1's update state, a fixture file */
+static char gaming_log_path[300];
 #define HOME_APP_RUN fixture_dir
 #define HOME_CONT_CONF fixture_dir
 #define HOME_UPDATE_STATE update_state_path
+#define HOME_GAMING_LOG gaming_log_path
 #define klogctl fixture_klogctl /* the kernel ring buffer's fixture (klog_fixture) */
 #define main home_program_main
 #include "../progs/home.c"
@@ -91,11 +93,16 @@ static void use_rc(const char *const *settings)
 }
 void base_tasks(char *out, size_t size) { if (size) out[0] = '\0'; }
 static char opened_output[32], opened_task[256]; /* the task's argv, joined with spaces */
-void base_open(char *const argv[], char *out, size_t size)
-{ (void)argv; opens++; snprintf(out, size, "returned"); }
+static const char *open_reply;
 void base_open_on(const char *output, char *const argv[], char *out, size_t size)
 {
-    assert(argv && argv[0]);
+    if (!argv) {
+        assert(!output);
+        desktop_opens++;
+        snprintf(out, size, "shown desktop");
+        return;
+    }
+    assert(argv[0]);
     snprintf(opened_output, sizeof opened_output, "%s", output ? output : "");
     size_t len = 0;
     opened_task[0] = '\0';
@@ -103,12 +110,8 @@ void base_open_on(const char *output, char *const argv[], char *out, size_t size
         len += (size_t)snprintf(opened_task + len, sizeof opened_task - len, i ? " %s" : "%s", argv[i]);
     }
     opens++;
-    snprintf(out, size, "shown %s", argv[0]);
-}
-void base_desktop_open(char *out, size_t size)
-{
-    desktop_opens++;
-    snprintf(out, size, "shown desktop");
+    if (open_reply) base_copy_z(out, size, open_reply);
+    else snprintf(out, size, "shown %s", argv[0]);
 }
 void base_kill(char *const argv[]) { (void)argv; kills++; }
 void base_reboot(void) { reboots++; }
@@ -333,11 +336,13 @@ int main(int argc, char **argv)
            strcmp(entries[0].name, DESKTOP_NAME) == 0 && !entries[0].argv[0] &&
            entries[1].builtin == BUILTIN_FILES && strcmp(entries[1].name, "files") == 0);
     selected = 0;
-    apps[0].marked = 1;
-    apps[1].marked = 1;
+    ui_app_step(&home_app, ' ', 0);
+    selected = 1;
+    ui_app_step(&home_app, ' ', 0);
+    selected = 0;
     running = 1;
     refresh();
-    assert(marked_count() == 2);
+    assert(nmarked == 2 && apps[0].marked && apps[1].marked);
     act(APP_START, 0);
     assert(start_calls == 2 && opens == 0);
     act(APP_FREEZE, 0);
@@ -352,7 +357,7 @@ int main(int argc, char **argv)
     confirm_key('\n');
     assert(stop_calls == 0 && poweroffs == 0);
     act(APP_STOP, 0);
-    apps[0].marked = apps[1].marked = 0;
+    apps[0].marked = apps[1].marked = nmarked = 0; /* marks change after the target names were saved */
     confirm_key('y');
     assert(stop_calls == 2 && opens == 0 && poweroffs == 0);
     selected = 1;
@@ -464,7 +469,7 @@ int main(int argc, char **argv)
     puts("Host UI pointer: rows, boxes, double clicks, row menus, the wheel and buttons passed.");
     test_cols = 160; test_rows = 35; selected = scroll = 0;
     draw(0);
-    assert(grid_columns() == 5);
+    assert(grid_layout().columns == 5);
     int x0, y0, x1, y1;
     hit_cell(HIT_ROW, &x0, &y0); hit_cell(HIT_ROW + 1, &x1, &y1);
     assert(y0 == y1 && x1 > x0);
@@ -480,9 +485,9 @@ int main(int argc, char **argv)
     move_selection(K_UP); assert(selected == napps + 2);
     selected = 0;
     assert(press(HIT_ROW + 1, BTN_LEFT, 1, 2) == ' ' && selected == 1);
-    test_cols = 110; draw(0); assert(grid_columns() == 4);
+    test_cols = 110; draw(0); assert(grid_layout().columns == 4);
     test_cols = 24; test_rows = 12; selected = scroll = 0;
-    draw(0); assert(grid_columns() == 1);
+    draw(0); assert(grid_layout().columns == 1);
     move_selection(K_EOL); draw(0);
     hit_cell(HIT_ROW + napps + nentries + 1, &x0, &y0);
     assert(x0 >= 0 && x0 < test_cols && y0 < test_rows - FOOTER_ROWS);
@@ -695,6 +700,32 @@ int main(int argc, char **argv)
     unlink(beta_log);
     puts("PASS home logs (L): failed container log and filtered system log, scroll and copy");
 
+    /* A failed host program shows its last nonblank line without CSI codes. */
+    use_rc((const char *const[]){ "program_gaming", "/usr/local/lib/locachy/gaming-session", NULL });
+    load();
+    assert(nentries == 3 && !strcmp(entries[2].name, "gaming"));
+    snprintf(gaming_log_path, sizeof gaming_log_path, "%s/host-gaming.log", fixture_dir);
+    static const struct { const char *log, *notice; } exit_cases[] = {
+        { "startup\n \t\x1b[31mGame\tfailed\x1b[0m \r\n\x1b[0m \t\n\n",
+          "gaming exited (5): Game failed (press L for logs)" },
+        { "startup\r\x1b[31mPending failure\x1b[0m", "gaming exited (5): Pending failure (press L for logs)" },
+        { "\n\x1b[0m \t\r\n", "gaming exited (5); press L for logs." },
+        { NULL, "gaming exited (5); press L for logs." },
+    };
+    selected = napps + 2;
+    open_reply = "ended gaming 5";
+    for (size_t i = 0; i < sizeof exit_cases / sizeof *exit_cases; i++) {
+        if (exit_cases[i].log) {
+            lf = fopen(gaming_log_path, "we");
+            assert(lf && fputs(exit_cases[i].log, lf) >= 0 && fclose(lf) == 0);
+        } else assert(unlink(gaming_log_path) == 0);
+        open_entry(2);
+        assert(!strcmp(action_error, exit_cases[i].notice));
+    }
+    open_reply = NULL;
+    action_error[0] = '\0';
+    puts("PASS home program exit: last nonblank log detail, or exit status when no detail is available");
+
     /* Sections: Containers, Programs, System and hardware, each under a title
      * that has no hit and is never selected. program_sections places
      * rc.conf's programs: Graphical Session and files first, rc.conf's order
@@ -836,7 +867,7 @@ int main(int argc, char **argv)
     for (size_t z = 0; z < sizeof sizes / sizeof sizes[0]; z++) {
         test_cols = sizes[z][0]; test_rows = sizes[z][1];
         selected = scroll = 0;
-        int columns = grid_columns();
+        int columns = grid_layout().columns;
         for (int step = 0; step < 2; step++) {
             for (int n = 0; n <= last_pos; n++) {
                 int pos = step == 0 ? n : last_pos - n;
@@ -899,24 +930,24 @@ int main(int argc, char **argv)
     use_rc(launched); /* rc.conf changed while home was away: run_requested reads it */
     selected = 0;
     confirming = CONF_NONE;
-    assert(take_requests() == 0);
+    assert(run_requested(1) == 0);
     for (int k = 0; k < 3; k++) {
         int before = opens, views = files_views;
         snprintf(program_asked, sizeof program_asked, "%s", runs[k][0]);
-        assert(take_requests() == 1 && !program_asked[0] && opens == before + 1 && files_views == views);
+        assert(run_requested(1) == 1 && !program_asked[0] && opens == before + 1 && files_views == views);
         assert(strcmp(opened_task, runs[k][1]) == 0 && strstr(last, "shown"));
     }
     static const char *const refused[] = { "files", "desktop", "graphical-session", "shell", "../settings", "settings /x" };
     for (size_t k = 0; k < sizeof refused / sizeof refused[0]; k++) {
         int before = opens, desktop_before = desktop_opens;
         snprintf(program_asked, sizeof program_asked, "%s", refused[k]);
-        assert(take_requests() == 1 && !program_asked[0] && opens == before && desktop_opens == desktop_before);
+        assert(run_requested(1) == 1 && !program_asked[0] && opens == before && desktop_opens == desktop_before);
         assert(strstr(last, "There is no program") && !strstr(last, "/x") && !strstr(last, ".."));
     }
     int before = opens, views = files_views;
     snprintf(program_asked, sizeof program_asked, "settings");
     folder_asked = 1;
-    assert(take_requests() == 1 && opens == before + 1 && files_views == views + 1 && !program_asked[0]);
+    assert(run_requested(1) == 1 && opens == before + 1 && files_views == views + 1 && !program_asked[0]);
     folder_asked = 0;
     /* Desktop power items use reserved names, never arbitrary program names,
      * and only open the same Y/N prompt as selecting power in home. */
@@ -928,17 +959,17 @@ int main(int argc, char **argv)
     int rb = reboots, po = poweroffs;
     before = opens;
     snprintf(program_asked, sizeof program_asked, "%s", HOME_REQUEST_REBOOT);
-    assert(take_requests() && confirming == CONF_REBOOT && selected == napps + nentries &&
+    assert(run_requested(1) && confirming == CONF_REBOOT && selected == napps + nentries &&
            opens == before && reboots == rb && poweroffs == po);
     confirm_key('\n'); /* launcher Enter must not authorize reboot */
     assert(confirming == CONF_NONE && reboots == rb && poweroffs == po);
     snprintf(program_asked, sizeof program_asked, "%s", HOME_REQUEST_POWEROFF);
-    assert(take_requests() && confirming == CONF_POWEROFF && selected == napps + nentries + 1 &&
+    assert(run_requested(1) && confirming == CONF_POWEROFF && selected == napps + nentries + 1 &&
            opens == before && reboots == rb && poweroffs == po);
     confirm_key('n');
     assert(confirming == CONF_NONE && reboots == rb && poweroffs == po);
     snprintf(program_asked, sizeof program_asked, "reboot");
-    assert(take_requests() && confirming == CONF_NONE && opens == before + 1 &&
+    assert(run_requested(1) && confirming == CONF_NONE && opens == before + 1 &&
            !strcmp(opened_task, "/usr/local/bin/note") && reboots == rb && poweroffs == po);
     use_rc(default_settings);
     load();
@@ -969,11 +1000,14 @@ int main(int argc, char **argv)
     assert(confirming == CONF_OWN_TOR);
     confirm_key('y');
     assert(confirming == CONF_NONE && own_tor_start_calls == 1);
-    apps[0].marked = apps[1].marked = 1;
+    ui_app_step(&home_app, ' ', 0);
+    selected = 1;
+    ui_app_step(&home_app, ' ', 0);
+    assert(nmarked == 2);
     int regular_before = start_calls, own_before = own_tor_start_calls;
     act(APP_START, 0);
     assert(confirming == CONF_OWN_TOR && nstop == 2 && own_tor_count == 1);
-    apps[0].marked = apps[1].marked = 0;
+    apps[0].marked = apps[1].marked = nmarked = 0;
     selected = 1;
     confirm_key('y');
     assert(confirming == CONF_NONE && own_tor_count == 0 &&

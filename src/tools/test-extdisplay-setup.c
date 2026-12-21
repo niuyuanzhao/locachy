@@ -212,10 +212,12 @@ static void crossing(void)
     CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CANCEL, -1) == 0 && s.state == EXTDISPLAY_SETUP_CANCELLING);
     request(sv[1]);
     reply(sv[1], "ready eth0 fe80::1%eth0 9000");
+    reply(sv[1], "candidate 0 cable session");
     reply(sv[1], "ended cancelled");
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE && s.state == EXTDISPLAY_SETUP_CANCELLING);
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_CANDIDATE && s.candidates[0].link == EXTDISPLAY_LINK_CABLE);
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_ENDED && s.state == EXTDISPLAY_SETUP_LIST);
-    CHECK(s.linklocal[0] == '\0' && s.port[0] == '\0');
+    CHECK(!s.candidates[0].link && s.linklocal[0] == '\0' && s.port[0] == '\0');
     /* A pair refused as the cancel goes out: the error is the attempt's end. */
     CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
     request(sv[1]);
@@ -947,7 +949,7 @@ static void lan_lobby(void)
     CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_LAN_START, -1) == 0 && !strcmp(request(sv[1]), "lan start"));
     CHECK(s.lan == EXTDISPLAY_LAN_STARTING && s.lobby == LOBBY_CLOSED);
     auto_reply(&a, &s, "lan off", EXTDISPLAY_SETUP_EV_LAN, 0);
-    CHECK(s.lan == EXTDISPLAY_LAN_OFF && s.lan_requested);
+    CHECK(s.lan == EXTDISPLAY_LAN_OFF && s.lan_requested && !s.lan_ifaces[0]);
     auto_reply(&a, &s, "lan waiting", EXTDISPLAY_SETUP_EV_LAN, 0);
     CHECK(s.lan == EXTDISPLAY_LAN_WAITING);
     auto_reply(&a, &s, "lan refused tor", EXTDISPLAY_SETUP_EV_LAN, 0);
@@ -1000,6 +1002,7 @@ static void lan_lobby(void)
     auto_reply(&a, &s, "lan off", EXTDISPLAY_SETUP_EV_LAN, 8);
     CHECK(s.lobby == LOBBY_PAIRED && s.active_slot == 0);
     auto_reply(&a, &s, "lan listening wlan0", EXTDISPLAY_SETUP_EV_LAN, 8);
+    CHECK(s.lan == EXTDISPLAY_LAN_LISTENING && !strcmp(s.lan_ifaces, "wlan0"));
     auto_reply(&a, &s, "candidate 2 lan " HOST_B " Lab Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 8);
     auto_reply(&a, &s, "candidate-gone 2", EXTDISPLAY_SETUP_EV_CANDIDATES, 8);
     CHECK(!s.candidates[2].link && s.wait);
@@ -1055,7 +1058,7 @@ static void bad_lan_lines(void)
     static const char *const bad[] = {
         "lan", "lan waiting eth0", "lan listening", "lan listening eth0 eth0",
         "lan listening bad!name", "lan listening verylongifname00", "lan listening ..",
-        "lan listening a b c d e", "lan refused proxy", "lan failed ", "lan off extra",
+        "lan listening a b c d e", "lan refused", "lan refused proxy", "lan refused tor extra", "lan failed ", "lan off extra",
         "candidate 1 lan session", "candidate 1 lan session Guest", "candidate 1 lan " HOST_A,
         "candidate 1 lan " HOST_A " ", "host code",
         "candidate 1 wlan session", "candidate 1 wlan session Guest", "candidate 1 wlan " HOST_A,

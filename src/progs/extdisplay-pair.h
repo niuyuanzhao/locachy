@@ -77,21 +77,16 @@ struct extdisplay_pair_session {
 int extdisplay_pair_start(struct extdisplay_pair_session *s, int prover, const unsigned char *key, size_t key_len,
                           const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
                           const unsigned char share[EXTDISPLAY_PAIR_SHARE_BYTES], unsigned char *message);
-/* Verifier: confirmP in. 0 confirmed (box keys set), 1 wrong code, -1 failed. */
-int extdisplay_pair_verifier_finish(struct extdisplay_pair_session *v,
-                                    const unsigned char confirm[EXTDISPLAY_PAIR_CONFIRM_BYTES]);
-/* Prover: shareV || confirmV in, confirmP out. 0 confirmed, 1 wrong code, -1 failed. */
-int extdisplay_pair_prover_finish(struct extdisplay_pair_session *p,
-                                  const unsigned char reply[EXTDISPLAY_PAIR_SHARE_BYTES + EXTDISPLAY_PAIR_CONFIRM_BYTES],
-                                  unsigned char confirm[EXTDISPLAY_PAIR_CONFIRM_BYTES]);
+/* Prover: shareV || confirmV in, confirmP out. Verifier: confirmP in, out NULL.
+ * Shares and confirmations have SHARE_BYTES and CONFIRM_BYTES bytes,
+ * respectively. 0 confirmed (box keys set), 1 wrong code, -1 failed. */
+int extdisplay_pair_finish(struct extdisplay_pair_session *s, const unsigned char *in, unsigned char *out);
 void extdisplay_pair_end(struct extdisplay_pair_session *s);
-/* Seal plain (JSON) with this side's key, associated data type, into hex.
- * Returns the hex length or -1. */
-int extdisplay_pair_seal(const struct extdisplay_pair_session *s, const char *type, const char *plain,
-                         char *hex, size_t size);
-/* Open the peer's box into plain (NUL-terminated). Returns its length or -1. */
-int extdisplay_pair_open(const struct extdisplay_pair_session *s, const char *type, const char *hex,
-                         char *plain, size_t size);
+/* Seal plain JSON into hex, or open the peer's hex box into plain JSON.
+ * The frame type is associated data. size is out's capacity including NUL;
+ * returns the length written (excluding NUL) or -1. */
+int extdisplay_pair_box(const struct extdisplay_pair_session *s, int seal, const char *type,
+                        const char *in, char *out, size_t size);
 
 struct json_object;
 /* A strict JSON object with a string "type" (equal to type unless NULL) and

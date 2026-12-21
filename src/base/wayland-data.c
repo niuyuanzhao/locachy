@@ -221,7 +221,7 @@ static void selection_observed(int which, void *offer)
 
 /* --- What we offer --- */
 
-static void source_send(void *data, struct wl_data_source *src, const char *mime, int32_t fd)
+static void source_send(void *data, void *src, const char *mime, int32_t fd)
 {
     struct offered *o = data;
     unsigned bit = mime_bit(mime);
@@ -249,142 +249,57 @@ static void source_send(void *data, struct wl_data_source *src, const char *mime
     }
 }
 
-static void source_cancelled(void *data, struct wl_data_source *src)
+/* In wayland.xml, the regular source starts with target; the primary
+ * source XML starts with send and has no drag events. */
+static int source_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                        union wl_argument *a)
 {
-    struct offered *o = data;
-    if (o->source != src) return;
-    offered_clear(o);
+    struct offered *o = wl_proxy_get_user_data(target);
+    (void)impl; (void)msg;
+    if (o->primary) opcode++; /* send and cancelled occupy regular slots 1 and 2 */
+    if (opcode == 1) {
+        source_send(o, target, a[0].s, a[1].h);
+    } else if (o->source == target) {
+        if (opcode == 2) offered_clear(o); /* cancelled */
+        else if (o == &ds.drag && opcode == 3) ds.drag_dropped = 1;
+        else if (o == &ds.drag && opcode == 4) {
+            ds.drag_active = 0;
+            ds.drag_finished = 1;
+            drag_end(1);
+            offered_clear(o); /* writes in progress keep their own reference */
+        }
+    }
+    return 0;
 }
 
-static void source_drop_performed(void *data, struct wl_data_source *src)
+static int offer_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                       union wl_argument *a)
 {
-    struct offered *o = data;
-    if (o == &ds.drag && o->source == src) ds.drag_dropped = 1;
+    (void)impl; (void)msg;
+    if (opcode == 0) offer_type(wl_proxy_get_user_data(target), a[0].s); /* offer in both protocols */
+    return 0;
 }
 
-static void source_finished(void *data, struct wl_data_source *src)
+static int device_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                        union wl_argument *a)
 {
-    struct offered *o = data;
-    if (o != &ds.drag || o->source != src) return;
-    ds.drag_active = 0;
-    ds.drag_finished = 1;
-    drag_end(1);
-    offered_clear(o); /* writes in progress keep their own reference */
+    int primary = target == (void *)ds.primary_device;
+    (void)impl; (void)msg;
+    if (opcode == 0) { /* data_offer is a new proxy in both protocols */
+        struct offer_types *types = calloc(1, sizeof *types);
+        if (wl_proxy_add_dispatcher((struct wl_proxy *)a[0].o, offer_event, NULL, types) < 0) free(types);
+    } else if (opcode == (primary ? 1u : 5u)) {
+        selection_observed(primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR, a[0].o);
+    } else if (!primary && opcode == 1) {
+        /* This client is not a drop target, including for its own drag. */
+        struct wl_data_offer *id = (struct wl_data_offer *)a[4].o;
+        offer_replace(0, &ds.dnd_offer, id);
+        if (id) wl_data_offer_accept(id, a[0].u, NULL);
+    } else if (!primary && (opcode == 2 || opcode == 4)) { /* leave or drop */
+        offer_replace(0, &ds.dnd_offer, NULL);
+    }
+    return 0;
 }
-
-static void source_target(void *data, struct wl_data_source *src, const char *mime) { (void)data; (void)src; (void)mime; }
-static void source_action(void *data, struct wl_data_source *src, uint32_t action) { (void)data; (void)src; (void)action; }
-
-static const struct wl_data_source_listener data_source_listener = {
-    .target = source_target,
-    .send = source_send,
-    .cancelled = source_cancelled,
-    .dnd_drop_performed = source_drop_performed,
-    .dnd_finished = source_finished,
-    .action = source_action,
-};
-
-static void primary_send(void *data, struct zwp_primary_selection_source_v1 *src, const char *mime, int32_t fd)
-{
-    source_send(data, (struct wl_data_source *)src, mime, fd);
-}
-
-static void primary_cancelled(void *data, struct zwp_primary_selection_source_v1 *src)
-{
-    source_cancelled(data, (struct wl_data_source *)src);
-}
-
-static const struct zwp_primary_selection_source_v1_listener primary_source_listener = {
-    .send = primary_send,
-    .cancelled = primary_cancelled,
-};
-
-/* --- What others offer: each offer keeps its offer_types --- */
-
-static void offer_mime(void *data, struct wl_data_offer *offer, const char *mime)
-{
-    (void)offer;
-    offer_type(data, mime);
-}
-
-static void offer_u32_noop(void *data, struct wl_data_offer *offer, uint32_t v) { (void)data; (void)offer; (void)v; }
-
-static const struct wl_data_offer_listener data_offer_listener = {
-    .offer = offer_mime,
-    .source_actions = offer_u32_noop,
-    .action = offer_u32_noop,
-};
-
-static void dd_data_offer(void *data, struct wl_data_device *dev, struct wl_data_offer *id)
-{
-    (void)data; (void)dev;
-    wl_data_offer_add_listener(id, &data_offer_listener, calloc(1, sizeof(struct offer_types)));
-}
-
-/* These windows are not drop targets yet: a drag over them is refused, so
- * dropping there (also our own drag brought back) cancels it. */
-static void dd_enter(void *data, struct wl_data_device *dev, uint32_t serial,
-                     struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *id)
-{
-    (void)data; (void)dev; (void)surface; (void)x; (void)y;
-    offer_replace(0, &ds.dnd_offer, id);
-    if (id) wl_data_offer_accept(id, serial, NULL);
-}
-
-static void dd_dnd_end(void *data, struct wl_data_device *dev)
-{
-    (void)data; (void)dev;
-    offer_replace(0, &ds.dnd_offer, NULL);
-}
-
-static void dd_motion(void *data, struct wl_data_device *dev, uint32_t time, wl_fixed_t x, wl_fixed_t y)
-{
-    (void)data; (void)dev; (void)time; (void)x; (void)y;
-}
-
-static void dd_selection(void *data, struct wl_data_device *dev, struct wl_data_offer *id)
-{
-    (void)data; (void)dev;
-    selection_observed(CLIPBOARD_REGULAR, id);
-}
-
-static const struct wl_data_device_listener data_device_listener = {
-    .data_offer = dd_data_offer,
-    .enter = dd_enter,
-    .leave = dd_dnd_end,
-    .motion = dd_motion,
-    .drop = dd_dnd_end,
-    .selection = dd_selection,
-};
-
-static void primary_offer_mime(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime)
-{
-    (void)offer;
-    offer_type(data, mime);
-}
-
-static const struct zwp_primary_selection_offer_v1_listener primary_offer_listener = {
-    .offer = primary_offer_mime,
-};
-
-static void psd_data_offer(void *data, struct zwp_primary_selection_device_v1 *dev,
-                           struct zwp_primary_selection_offer_v1 *offer)
-{
-    (void)data; (void)dev;
-    zwp_primary_selection_offer_v1_add_listener(offer, &primary_offer_listener, calloc(1, sizeof(struct offer_types)));
-}
-
-static void psd_selection(void *data, struct zwp_primary_selection_device_v1 *dev,
-                          struct zwp_primary_selection_offer_v1 *offer)
-{
-    (void)data; (void)dev;
-    selection_observed(CLIPBOARD_PRIMARY, offer);
-}
-
-static const struct zwp_primary_selection_device_v1_listener primary_device_listener = {
-    .data_offer = psd_data_offer,
-    .selection = psd_selection,
-};
 
 /* --- Public Module Functions --- */
 
@@ -426,11 +341,11 @@ void wl_data_init(struct wl_display *display, struct wl_seat *seat, struct wl_su
     ds.surface = surface;
     if (ds.manager && seat && !ds.device) {
         ds.device = wl_data_device_manager_get_data_device(ds.manager, seat);
-        wl_data_device_add_listener(ds.device, &data_device_listener, NULL);
+        if (ds.device) wl_proxy_add_dispatcher((struct wl_proxy *)ds.device, device_event, NULL, NULL);
     }
     if (ds.primary_manager && seat && !ds.primary_device) {
         ds.primary_device = zwp_primary_selection_device_manager_v1_get_device(ds.primary_manager, seat);
-        zwp_primary_selection_device_v1_add_listener(ds.primary_device, &primary_device_listener, NULL);
+        if (ds.primary_device) wl_proxy_add_dispatcher((struct wl_proxy *)ds.primary_device, device_event, NULL, NULL);
     }
 }
 
@@ -581,15 +496,9 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
         o->kind = kind;
         o->primary = which == CLIPBOARD_PRIMARY;
         if (!o->blob) goto out;
-        if (o->primary) {
-            o->source = zwp_primary_selection_device_manager_v1_create_source(ds.primary_manager);
-            if (!o->source) goto out;
-            zwp_primary_selection_source_v1_add_listener(o->source, &primary_source_listener, o);
-        } else {
-            o->source = wl_data_device_manager_create_data_source(ds.manager);
-            if (!o->source) goto out;
-            wl_data_source_add_listener(o->source, &data_source_listener, o);
-        }
+        o->source = o->primary ? (void *)zwp_primary_selection_device_manager_v1_create_source(ds.primary_manager) :
+                                 wl_data_device_manager_create_data_source(ds.manager);
+        if (!o->source || wl_proxy_add_dispatcher(o->source, source_event, NULL, o) < 0) goto out;
         for (size_t i = 0; (kind & M_TEXT) && clipboard_text_mimes[i]; i++) {
             if (o->primary) zwp_primary_selection_source_v1_offer(o->source, clipboard_text_mimes[i]);
             else wl_data_source_offer(o->source, clipboard_text_mimes[i]);
@@ -756,13 +665,13 @@ void wl_data_pointer_pressed(void)
     }
 }
 
-static int drag_start(const char *uris, size_t size, const char *key, uint32_t press_serial,
-                      void (*ended)(int finished, void *data), void *data)
+int wl_data_drag_start(const char *uris, size_t size, const char *key, uint32_t press_serial,
+                       void (*ended)(int finished, void *data), void *data)
 {
     if (!ds.display || !ds.manager || !ds.device || !ds.surface || ds.drag_active) return -1;
     if (!press_serial || !uris || size == 0) return -1;
     /* The end of a drag with a key must be known: version 3 tells it. */
-    if (key && wl_proxy_get_version((struct wl_proxy *)ds.manager) < 3) return -1;
+    if (key && (!*key || wl_proxy_get_version((struct wl_proxy *)ds.manager) < 3)) return -1;
     struct blob *b = blob_new(uris, size), *k = key ? blob_new(key, strlen(key) + 1) : NULL;
     if (!b || (key && !k)) {
         blob_put(b);
@@ -777,7 +686,10 @@ static int drag_start(const char *uris, size_t size, const char *key, uint32_t p
         return -1;
     }
     ds.drag = (struct offered){ .source = src, .blob = b, .key = k, .kind = M_URI | (k ? M_KEY : 0) };
-    wl_data_source_add_listener(src, &data_source_listener, &ds.drag);
+    if (wl_proxy_add_dispatcher((struct wl_proxy *)src, source_event, NULL, &ds.drag) < 0) {
+        offered_clear(&ds.drag);
+        return -1;
+    }
     /* The key first, as GTK offers it: a receiver that knows it prefers it. */
     for (size_t i = 0; i < NMIMES; i++)
         if (ds.drag.kind & mime_names[i].bit) wl_data_source_offer(src, mime_names[i].name);
@@ -794,17 +706,6 @@ static int drag_start(const char *uris, size_t size, const char *key, uint32_t p
     return 0;
 }
 
-int wl_data_drag_start(const char *uris, size_t size, uint32_t press_serial)
-{
-    return drag_start(uris, size, NULL, press_serial, NULL, NULL);
-}
-
-int wl_data_drag_start_key(const char *uris, size_t size, const char *key, uint32_t press_serial,
-                           void (*ended)(int finished, void *data), void *data)
-{
-    return key && key[0] ? drag_start(uris, size, key, press_serial, ended, data) : -1;
-}
-
 int wl_data_drag_active(void) { return ds.drag_active; }
 
 #else
@@ -815,8 +716,7 @@ int wl_data_clipboard_get(int p, const char *m, int *f, size_t *s) { (void)p;(vo
 int wl_data_clipboard_set(int p, const char *m, const void *d, size_t s) { (void)p;(void)m;(void)d;(void)s; return CLIPBOARD_FAILED; }
 int wl_data_clipboard_clear(int p) { (void)p; return CLIPBOARD_FAILED; }
 uint32_t wl_data_press_serial(void) { return 0; }
-int wl_data_drag_start(const char *u, size_t s, uint32_t ser) { (void)u;(void)s;(void)ser; return -1; }
-int wl_data_drag_start_key(const char *u, size_t s, const char *k, uint32_t ser, void (*e)(int, void *), void *d)
+int wl_data_drag_start(const char *u, size_t s, const char *k, uint32_t ser, void (*e)(int, void *), void *d)
 { (void)u;(void)s;(void)k;(void)ser;(void)e;(void)d; return -1; }
 int wl_data_drag_active(void) { return 0; }
 

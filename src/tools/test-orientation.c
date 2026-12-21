@@ -331,28 +331,24 @@ static void test_discovery_and_runtime_conf(void)
     /* Active policy (RC_CONF is compiled to fixture path; TABLET_STATE is fx_tablet). */
     write_text(RC_CONF, "auto_rotate=\"off\"\n");
     write_text(fx_tablet, "tablet=\"1\"\ncapable=\"1\"\n");
-    assert(orientation_policy() == ORIENT_OFF);
-    assert(orientation_should_be_active(orientation_policy()) == 0);
+    assert(orientation_policy() == ORIENT_LOCKED);
 
     write_text(RC_CONF, "auto_rotate=\"on\"\n");
     write_text(fx_tablet, "tablet=\"0\"\ncapable=\"1\"\n");
-    assert(orientation_policy() == ORIENT_ON);
-    assert(orientation_should_be_active(orientation_policy()) == 1);
+    assert(orientation_policy() == ORIENT_SAMPLING);
 
     write_text(RC_CONF, "auto_rotate=\"tablet\"\n");
     write_text(fx_tablet, "tablet=\"0\"\ncapable=\"1\"\n");
-    assert(orientation_policy() == ORIENT_TABLET);
-    assert(orientation_should_be_active(orientation_policy()) == 0);
+    assert(orientation_policy() == ORIENT_WAIT_TABLET);
 
     write_text(fx_tablet, "tablet=\"1\"\ncapable=\"1\"\n");
-    assert(orientation_should_be_active(orientation_policy()) == 1);
+    assert(orientation_policy() == ORIENT_SAMPLING);
 
     /* Default (key absent) behaves as "off" (decoupled from tablet mode). */
     write_text(RC_CONF, "\n");
-    assert(orientation_policy() == ORIENT_OFF);
-    assert(orientation_should_be_active(orientation_policy()) == 0);
+    assert(orientation_policy() == ORIENT_LOCKED);
     unlink(fx_tablet);
-    assert(orientation_should_be_active(orientation_policy()) == 0);
+    assert(orientation_policy() == ORIENT_LOCKED);
 
     /* Rotation lock: turning auto_rotate="off" preserves the locked runtime transform,
      * and monitor_runtime_transform() reads it back so re-enabling seeds the filter without flicker. */
@@ -366,12 +362,11 @@ static void test_discovery_and_runtime_conf(void)
     assert(filter.settled == ORIENT_LEFT_UP);
 
     write_text(RC_CONF, "auto_rotate=\"off\"\n");
-    assert(orientation_policy() == ORIENT_OFF);
+    assert(orientation_policy() == ORIENT_LOCKED);
     assert(monitor_runtime_transform("DSI-1") == 1);
     /* Exiting tablet mode while policy is "tablet" DOES clear the runtime transform. */
     write_text(RC_CONF, "auto_rotate=\"tablet\"\n");
-    assert(orientation_policy() == ORIENT_TABLET);
-    assert(!orientation_should_be_active(ORIENT_TABLET));
+    assert(orientation_policy() == ORIENT_WAIT_TABLET);
     assert(write_runtime_transform("DSI-1", -1) == 0);
     assert(monitor_runtime_transform("DSI-1") == -1);
 

@@ -36,7 +36,7 @@ generation, nothing touched; 4 failed and the block could not be loaded.
 """
 import argparse
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import errno
 from functools import partial
 import gettext
@@ -147,12 +147,15 @@ class HttpsPolicy:
     fixture_file: bool = False
     cwd: str | None = None
     stderr_limit: int = 8192
+    curl_max_bytes: int | None = None
+    allowed_status: tuple[int, ...] = (0,)
     transfer: tuple[str, ...] = ()
 
-    def argv(self, url, max_bytes):
-        return https_argv(url, curl=self.curl, max_bytes=max_bytes, max_time=self.max_time,
+    def argv(self, url, max_bytes, *, drop=None):
+        return https_argv(url, curl=self.curl, max_bytes=max_bytes if self.curl_max_bytes is None else self.curl_max_bytes,
+                          max_time=self.max_time,
                           max_redirs=self.max_redirs, connect_timeout=self.connect_timeout,
-                          netns_policy=self.netns_policy, drop=self.drop, fixture_file=self.fixture_file,
+                          netns_policy=self.netns_policy, drop=self.drop if drop is None else drop, fixture_file=self.fixture_file,
                           transfer=self.transfer or ("-o", "-"))
 
 
@@ -175,34 +178,36 @@ def _https_capture(cmd, policy, limit, deadline, *, stdout=None):
         result = locachy_sys.capture_command(
             cmd, stdout=stdout, cwd=policy.cwd, max_output=limit, deadline=deadline,
             check=False, stderr_limit=policy.stderr_limit)
+        if result.returncode in policy.allowed_status:
+            return result.stdout
         if result.returncode == 63 and limit is not None:  # curl's CURLE_FILESIZE_EXCEEDED
             raise locachy_sys.OutputLimitExceeded(limit)
-        if result.returncode:
-            raise TransferError(locachy_sys.command_detail(result).splitlines()[-1])
-        return result.stdout
+        raise TransferError(locachy_sys.command_detail(result).splitlines()[-1])
     except locachy_sys.OutputLimitExceeded as exc:
         raise TransferTooLarge(_("more than {limit} bytes").format(limit=exc.limit)) from exc
 
 
 def fetch_https(url, *, policy: HttpsPolicy | None = None, netns=NS, timeout=60, text=False,
-                attempts=1, retry_delay=0, clock=time) -> bytes | str:
+                attempts=1, retry_delay=0, clock=time, privilege_policy=None) -> bytes | str:
     """Fetch bounded metadata, returning bytes or decoded UTF-8 text.
 
     The default is 8 MiB, no redirects, and a required network namespace.
     An explicit policy controls namespace and timing, and can cap the whole
-    retry budget with deadline. Root fetches run as nobody. Callers own
+    retry budget with deadline. By default root fetches run as nobody; callers
+    with an existing privilege/namespace wrapper can supply privilege_policy. Callers own
     authority validation and fallback policy.
     """
     if policy is None:
         policy = HttpsPolicy(max_bytes=8 << 20, max_time=timeout, cwd="/",
                              netns_policy=partial(locachy_sys.netns_argv, ns=netns, required=True))
-    if os.geteuid() == 0 and not policy.drop:
-        policy = replace(policy, drop=True)
     limit = policy.max_bytes
     if limit is None or limit <= 0 or attempts < 1 or retry_delay < 0:
         raise ValueError(_("metadata fetch needs a positive byte limit and attempt budget"))
     try:
-        cmd = policy.argv(url, limit)
+        if privilege_policy is not None:
+            cmd = privilege_policy(policy.argv(url, limit))
+        else:
+            cmd = policy.argv(url, limit, drop=policy.drop or os.geteuid() == 0)
     except OSError as exc:
         raise TransferError(str(exc)) from exc
     max_time = 120 if policy.max_time is None else policy.max_time
@@ -288,6 +293,15 @@ class InterfaceAddress:
     driver: str
     link_flags: frozenset[str]
     flags: frozenset[str]
+    link_type: str = ""
+    master: str = ""
+
+
+def is_lan_interface(entry: InterfaceAddress) -> bool:
+    """Identify an active, independent physical LAN link by kernel attributes."""
+    return (entry.link_type == "ether" and {"UP", "LOWER_UP", "MULTICAST"} <= entry.link_flags
+            and not ({"LOOPBACK", "POINTOPOINT", "NOARP"} & entry.link_flags)
+            and not entry.master and bool(entry.driver) and entry.driver != "thunderbolt-net")
 
 
 def interface_addresses(*, prefix=(), family=socket.AF_UNSPEC, deadline=None,
@@ -328,7 +342,8 @@ def interface_addresses(*, prefix=(), family=socket.AF_UNSPEC, deadline=None,
             if family not in (socket.AF_UNSPEC, af):
                 continue
             flags = frozenset(info.get("flags", ())) | {key for key in ("tentative", "dadfailed") if info.get(key)}
-            result.append(InterfaceAddress(name, index, addr, af, info.get("scope", ""), driver, link_flags, flags))
+            result.append(InterfaceAddress(name, index, addr, af, info.get("scope", ""), driver, link_flags, flags,
+                                           link.get("link_type", ""), link.get("master", "")))
     return tuple(result)
 
 

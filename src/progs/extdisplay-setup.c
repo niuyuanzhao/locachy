@@ -47,6 +47,7 @@ static enum extdisplay_setup_event broken(struct extdisplay_setup *s, const int 
     s->state = EXTDISPLAY_SETUP_BROKEN;
     s->lobby = LOBBY_CLOSED;
     s->lan = EXTDISPLAY_LAN_OFF;
+    s->cable_ready = s->lan_listening = 0;
     return EXTDISPLAY_SETUP_EV_BROKEN;
 }
 
@@ -404,7 +405,7 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         enum extdisplay_link link = !strcmp(tok[2], "cable") ? EXTDISPLAY_LINK_CABLE :
                                     !strcmp(tok[2], "lan") ? EXTDISPLAY_LINK_LAN :
                                     !strcmp(tok[2], "wlan") ? EXTDISPLAY_LINK_WLAN : EXTDISPLAY_LINK_NONE;
-        if (!link || !(link == EXTDISPLAY_LINK_CABLE ? s->port[0] : s->lan_ifaces[0]) || c->link ||
+        if (!link || !(link == EXTDISPLAY_LINK_CABLE ? s->cable_ready : s->lan_listening) || c->link ||
             (arity == 4 ? link != EXTDISPLAY_LINK_CABLE || strcmp(tok[3], EXTDISPLAY_SETUP_SESSION) :
              !token_ok(tok[3], EXTDISPLAY_PAIR_ID_MIN, sizeof c->peer_id, "0123456789abcdef") ||
              !token_ok(tok[4], 1, sizeof c->name, NULL))) return broken(s, fds, nfds);
@@ -538,8 +539,9 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         event = releasing ? EXTDISPLAY_SETUP_EV_NONE : EXTDISPLAY_SETUP_EV_LIST;
         break;
     case REPLY_READY:
-        if (s->port[0] || strcmp(tok[1], s->pairing) || !token_ok(tok[2], 1, sizeof s->linklocal, IFNAME_CHARS ":%"))
+        if (s->cable_ready || strcmp(tok[1], s->pairing) || !token_ok(tok[2], 1, sizeof s->linklocal, IFNAME_CHARS ":%"))
             return broken(s, fds, nfds);
+        s->cable_ready = 1;
         snprintf(s->linklocal, sizeof s->linklocal, "%s", tok[2]);
         snprintf(s->port, sizeof s->port, "%s", tok[3]);
         if (s->lobby == LOBBY_CLOSED) s->lobby = LOBBY_WAITING;
@@ -555,20 +557,27 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         s->error[0] = '\0';
         break;
     case REPLY_LAN_FAILED: case REPLY_LAN: {
-        enum extdisplay_lan_state next;
+        static const struct { const char *verb, *qualifier; int min, max; enum extdisplay_lan_state state; } states[] = {
+            { "off", NULL, 2, 2, EXTDISPLAY_LAN_OFF }, { "waiting", NULL, 2, 2, EXTDISPLAY_LAN_WAITING },
+            { "refused", "tor", 3, 3, EXTDISPLAY_LAN_REFUSED },
+            { "listening", NULL, 3, 2 + EXTDISPLAY_BROKER_LAN_MAX, EXTDISPLAY_LAN_LISTENING },
+        };
+        enum extdisplay_lan_state next = EXTDISPLAY_LAN_FAILED;
         const char *error = "";
         char names[sizeof s->lan_ifaces] = "";
-        size_t used = 0;
         if (!s->lan_requested) return broken(s, fds, nfds);
         if (cmd == REPLY_LAN_FAILED) {
             error = text + strlen(replies[cmd].verb);
             if (!*error) return broken(s, fds, nfds);
-            next = EXTDISPLAY_LAN_FAILED;
-        } else if (arity == 2 && !strcmp(tok[1], "off")) next = EXTDISPLAY_LAN_OFF;
-        else if (arity == 2 && !strcmp(tok[1], "waiting")) next = EXTDISPLAY_LAN_WAITING;
-        else if (arity == 3 && !strcmp(tok[1], "refused") && !strcmp(tok[2], "tor")) next = EXTDISPLAY_LAN_REFUSED;
-        else if (arity >= 3 && arity <= 2 + EXTDISPLAY_BROKER_LAN_MAX && !strcmp(tok[1], "listening")) {
-            next = EXTDISPLAY_LAN_LISTENING;
+        } else {
+            for (size_t i = 0; i < sizeof states / sizeof *states; i++)
+                if (arity >= states[i].min && arity <= states[i].max && !strcmp(tok[1], states[i].verb) &&
+                    (!states[i].qualifier || !strcmp(tok[2], states[i].qualifier))) { next = states[i].state; break; }
+            if (next == EXTDISPLAY_LAN_FAILED) return broken(s, fds, nfds);
+        }
+        int listening = next == EXTDISPLAY_LAN_LISTENING;
+        if (listening) {
+            size_t used = 0;
             for (int i = 2; i < arity; i++) {
                 if (!token_ok(tok[i], 1, EXTDISPLAY_SETUP_NAME, IFNAME_CHARS) ||
                     !strcmp(tok[i], ".") || !strcmp(tok[i], "..")) return broken(s, fds, nfds);
@@ -576,10 +585,9 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
                 used += (size_t)snprintf(names + used, sizeof names - used, "%s%s", i == 2 ? "" : ", ", tok[i]);
             }
             if (s->lobby == LOBBY_CLOSED) s->lobby = LOBBY_WAITING;
-        } else return broken(s, fds, nfds);
-        if (next != EXTDISPLAY_LAN_LISTENING && s->lan_ifaces[0] &&
-            source_ended(s, EXTDISPLAY_LINK_LAN, s->port[0]) < 0)
+        } else if (s->lan_listening && source_ended(s, EXTDISPLAY_LINK_LAN, s->cable_ready) < 0)
             return broken(s, fds, nfds);
+        s->lan_listening = listening;
         memcpy(s->lan_ifaces, names, sizeof names);
         snprintf(s->lan_error, sizeof s->lan_error, "%s", error);
         if (s->lan != EXTDISPLAY_LAN_STOPPING || next == EXTDISPLAY_LAN_OFF) s->lan = next;
@@ -587,14 +595,15 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
     }
     }
     if (cmd != REPLY_END && !(cmd == REPLY_ERROR && phase == PHASE(SCANNING))) {
-        s->linklocal[0] = s->port[0] = s->host_code = 0;
-        if (source_ended(s, EXTDISPLAY_LINK_CABLE, s->lan_ifaces[0] && reason != REASON_RELEASED) < 0)
+        s->cable_ready = s->linklocal[0] = s->port[0] = s->host_code = 0;
+        if (source_ended(s, EXTDISPLAY_LINK_CABLE, s->lan_listening && reason != REASON_RELEASED) < 0)
             return broken(s, fds, nfds);
         snprintf(s->reason, sizeof s->reason, "%s", reason < 0 ? "" : reasons[reason].key);
     }
     if (reason == REASON_RELEASED) {
         s->state = EXTDISPLAY_SETUP_RELEASED;
         s->lan = EXTDISPLAY_LAN_OFF;
+        s->lan_listening = 0;
     } else if (!releasing) s->state = s->scanned ? EXTDISPLAY_SETUP_LIST : EXTDISPLAY_SETUP_IDLE;
     return releasing && reason != REASON_RELEASED ? EXTDISPLAY_SETUP_EV_NONE : event;
 }
@@ -610,7 +619,7 @@ enum extdisplay_setup_event extdisplay_setup_read(struct extdisplay_setup *s)
     if (n == 0) { /* the broker closed its end: released, or gone */
         if (nfds || (s->state != EXTDISPLAY_SETUP_RELEASING && s->state != EXTDISPLAY_SETUP_RELEASED))
             return broken(s, &stream, (int)nfds);
-        s->implicit_end = 0;
+        s->implicit_end = s->cable_ready = s->lan_listening = 0;
         lobby_reset(s);
         s->lan = EXTDISPLAY_LAN_OFF;
         s->state = EXTDISPLAY_SETUP_RELEASED;

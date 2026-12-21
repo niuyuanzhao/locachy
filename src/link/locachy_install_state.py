@@ -69,19 +69,11 @@ def build_input(source, root, stage, level, cpu):
     return digest(result)
 
 
-def _write_state(path, value, *, as_json):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError(f"installation state must not be a symlink: {path}")
-    if as_json:
-        locachy_config.write_json_record(path, value, locked=False, indent=1, parent_nofollow=True)
-    else:
-        locachy_config.atomic_write_bytes(path, value.encode("utf-8"), 0o600, parent_nofollow=True)
+write_json = partial(locachy_config.write_json_record, locked=False, indent=1,
+                     parent_nofollow=True, parent_mode=0o700, err_cls=ValueError)
 
-
-write_json = partial(_write_state, as_json=True)
-write_text = partial(_write_state, as_json=False)
+write_text = lambda path, value: locachy_config.atomic_write_bytes(
+    path, value.encode("utf-8"), 0o600, parent_nofollow=True, parent_mode=0o700)
 
 
 class Stages:

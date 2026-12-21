@@ -41,6 +41,7 @@
 #include <net/if.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,8 +122,8 @@ static int copy_text(char *dst, size_t size, const char *src, int flat)
 {
     size_t n = src ? strlen(src) : 0, k = n < size - 1 ? n : size - 1;
     if (k < n) while (k > 0 && ((unsigned char)src[k] & 0xC0) == 0x80) k--;
-    for (size_t i = 0; i < k; i++) dst[i] = flat && (src[i] == '\t' || src[i] == '\n' || src[i] == '\r') ? ' ' : src[i];
-    dst[k] = '\0';
+    base_copy_z(dst, k + 1, src);
+    if (flat) for (size_t i = 0; i < k; i++) if (dst[i] == '\t' || dst[i] == '\n' || dst[i] == '\r') dst[i] = ' ';
     return k < n;
 }
 
@@ -157,12 +158,42 @@ static int ext_is(const char *e, const char *list)
     return 0;
 }
 
-/* s appended to out in UTF-8: try enc first if given, else as UTF-8 if valid,
- * else from code page cp, else Latin-1. */
-static void put_text(fz_buffer *out, const unsigned char *s, size_t n, const char *enc, const char *cp)
+/* The 16- and 32-bit numbers at p, little endian when le, else big endian
+ * (UTF-16, TIFF/EXIF, image boxes and CHM tables). */
+static uint32_t uget(const unsigned char *p, int n, int le)
 {
-    unsigned char *o;
-    size_t at = fz_buffer_storage(ctx, out, &o);
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++) v |= (uint32_t)p[le ? i : n - 1 - i] << (8 * i);
+    return v;
+}
+
+/* Loose text (enc is NULL) replaces broken UTF-16; CHM falls back on error.
+ * Passing an empty declaration still enables BOM detection for CHM pages. */
+static void put_text(fz_buffer *out, const unsigned char *s, size_t n, const char *enc, const char *cp, int loose)
+{
+    size_t at = fz_buffer_storage(ctx, out, NULL);
+    unsigned bom = n >= 2 && (loose || enc) ? uget(s, 2, 0) : 0;
+    if (bom == 0xFFFE || bom == 0xFEFF) {
+        int le = bom == 0xFFFE;
+        size_t i = 2;
+        for (; n - i >= 2; i += 2) {
+            unsigned u = uget(s + i, 2, le), v = n - i >= 4 ? uget(s + i + 2, 2, le) : 0;
+            if (u >= 0xD800 && u <= 0xDBFF && v >= 0xDC00 && v <= 0xDFFF) {
+                u = 0x10000 + (((u - 0xD800) << 10) | (v - 0xDC00)); i += 2;
+            } else if (u >= 0xD800 && u <= 0xDFFF) {
+                if (!loose) break;
+                u = 0xFFFD;
+            }
+            fz_append_rune(ctx, out, (int)u);
+        }
+        if (i == n) return;
+        if (loose) { fz_append_rune(ctx, out, 0xFFFD); return; }
+        out->len = at;
+        enc = NULL;
+    } else if (bom == 0xEFBB && n >= 3 && s[2] == 0xBF) {
+        if (loose) { fz_append_data(ctx, out, s + 3, n - 3); return; }
+        enc = "UTF-8";
+    }
     const char *tries[2] = { enc && enc[0] ? enc : NULL, cp && cp[0] ? cp : NULL };
     for (int t = 0; t < 2; t++) {
         if (t == 1 && base_utf8_valid(s, n)) { fz_append_data(ctx, out, s, n); return; }
@@ -180,18 +211,9 @@ static void put_text(fz_buffer *out, const unsigned char *s, size_t n, const cha
         }
         iconv_close(cd);
         if (ok == 0) return;
-        fz_resize_buffer(ctx, out, at);
+        out->len = at;
     }
     for (size_t i = 0; i < n; i++) fz_append_rune(ctx, out, s[i]);
-}
-
-/* The 16- and 32-bit numbers at p, little endian when le, else big endian
- * (UTF-16, EXIF's TIFF, the boxes of PNG, HEIF and JPEG XL, CHM's tables). */
-static uint32_t uget(const unsigned char *p, int n, int le)
-{
-    uint32_t v = 0;
-    for (int i = 0; i < n; i++) v |= (uint32_t)p[le ? i : n - 1 - i] << (8 * i);
-    return v;
 }
 
 enum image_type { IMAGE_OTHER, IMAGE_RAW, IMAGE_WEBP, IMAGE_HEIF, IMAGE_JXL };
@@ -337,7 +359,7 @@ static fz_buffer *convert_pam(const unsigned char *data, size_t n, const char *n
         fz_drop_buffer(ctx, b);
         if (type == IMAGE_HEIF) {
             char why[256];
-            snprintf(why, sizeof why, "%s", fz_caught_message(ctx));
+            base_copy_z(why, sizeof why, fz_caught_message(ctx));
             fz_throw(ctx, FZ_ERROR_FORMAT, "HEIF/AVIF image: %s", why);
         }
         fz_rethrow(ctx);
@@ -368,11 +390,25 @@ struct exif {
     int iso, flash;            /* Exif.Photo.ISOSpeedRatings; Exif.Photo.Flash, -1: none */
 };
 
-/* The IFD at off of TIFF data t (n bytes), and the Exif IFD it points to. */
-static void exif_ifd(const unsigned char *t, size_t n, int le, uint32_t off, struct exif *x, int depth)
+/* The TIFF header and IFD at off (0: the main IFD), plus its Exif IFD. */
+static void exif_tiff(const unsigned char *t, size_t n, struct exif *x, uint32_t off, int le)
 {
     static const unsigned char sizes[] = { 0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8 };
-    if (depth > 1 || off < 8 || (uint64_t)off + 2 > n) return;
+    static const struct { unsigned tag, width; size_t offset; } fields[] = {
+        { 0x010F, sizeof x->make, offsetof(struct exif, make) }, { 0x0110, sizeof x->model, offsetof(struct exif, model) },
+        { 0x0132, sizeof x->date_file, offsetof(struct exif, date_file) }, { 0x9003, sizeof x->date, offsetof(struct exif, date) },
+        { 0x9004, sizeof x->digitized, offsetof(struct exif, digitized) },
+        { 0x829A, 8, offsetof(struct exif, exposure) }, { 0x829D, 8, offsetof(struct exif, fnumber) },
+        { 0x920A, 8, offsetof(struct exif, focal) }, { 0x8827, 0, offsetof(struct exif, iso) },
+        { 0x9209, 0, offsetof(struct exif, flash) },
+    };
+    int root = !off;
+    if (root) {
+        if (n >= 6 && !memcmp(t, "Exif\0\0", 6)) { t += 6; n -= 6; }
+        if (n < 8 || ((le = !memcmp(t, "II", 2)) == 0 && memcmp(t, "MM", 2)) || uget(t + 2, 2, le) != 42) return;
+        off = uget(t + 4, 4, le);
+    }
+    if (off < 8 || (uint64_t)off + 2 > n) return;
     unsigned count = uget(t + off, 2, le);
     for (unsigned i = 0; i < count && (uint64_t)off + 2 + 12 * (i + 1) <= n; i++) {
         const unsigned char *e = t + off + 2 + 12 * i;
@@ -381,33 +417,27 @@ static void exif_ifd(const unsigned char *t, size_t n, int le, uint32_t off, str
         uint64_t size = type < sizeof sizes ? (uint64_t)sizes[type] * cnt : 0;
         const unsigned char *d = size <= 4 ? e + 8 : at + size <= n ? t + at : NULL;
         if (!size || !d) continue;
-        double ratio = type == 5 && uget(d + 4, 4, le) ? (double)uget(d, 4, le) / uget(d + 4, 4, le) : 0;
-        unsigned short_value = type == 3 ? uget(d, 2, le) : type == 4 ? uget(d, 4, le) : 0;
-        if (type == 2 && (tag == 0x010F || tag == 0x0110 || tag == 0x0132 || tag == 0x9003 || (tag == 0x9004 && depth))) {
-            char *out = tag == 0x010F ? x->make : tag == 0x0110 ? x->model : tag == 0x0132 ? x->date_file :
-                        tag == 0x9004 ? x->digitized : depth ? x->date : x->date_image;
-            size_t cap = tag == 0x010F ? sizeof x->make : tag == 0x0110 ? sizeof x->model : sizeof x->date, k = 0;
-            for (; k < cnt && d[k] && k + 1 < cap; k++) out[k] = d[k] < ' ' || d[k] == 0x7F ? ' ' : (char)d[k];
-            while (k && out[k - 1] == ' ') k--;
-            out[k] = '\0';
-        } else if (tag == 0x829A) x->exposure = ratio;
-        else if (tag == 0x829D) x->fnumber = ratio;
-        else if (tag == 0x920A) x->focal = ratio;
-        else if (tag == 0x8827 && short_value) x->iso = (int)short_value;
-        else if (tag == 0x9209 && (type == 3 || type == 4)) x->flash = (int)short_value;
-        else if (tag == 0x8769 && type == 4) exif_ifd(t, n, le, at, x, depth + 1);
+        if (tag == 0x8769 && type == 4 && root && at >= 8) exif_tiff(t, n, x, at, le);
+        for (size_t j = 0; j < sizeof fields / sizeof *fields; j++) {
+            if (tag != fields[j].tag) continue;
+            char *out = (char *)x + fields[j].offset;
+            unsigned width = fields[j].width;
+            if (width > 8 && type == 2 && !(tag == 0x9004 && root)) {
+                if (tag == 0x9003 && root) out = x->date_image;
+                size_t k = 0;
+                for (; k < cnt && d[k] && k + 1 < width; k++) out[k] = d[k] < ' ' || d[k] == 0x7F ? ' ' : (char)d[k];
+                while (k && out[k - 1] == ' ') k--;
+                out[k] = '\0';
+            } else if (width == 8) {
+                uint32_t den = type == 5 ? uget(d + 4, 4, le) : 0;
+                *(double *)out = den ? (double)uget(d, 4, le) / den : 0;
+            } else if (!width && (type == 3 || type == 4)) {
+                uint32_t v = uget(d, sizes[type], le);
+                if (v || tag == 0x9209) *(int *)out = (int)v;
+            }
+            break;
+        }
     }
-}
-
-static void exif_tiff(const unsigned char *t, size_t n, struct exif *x)
-{
-    if (n >= 6 && !memcmp(t, "Exif\0\0", 6)) {
-        t += 6;
-        n -= 6;
-    }
-    int le = n >= 8 && !memcmp(t, "II", 2);
-    if (n < 8 || (!le && memcmp(t, "MM", 2)) || uget(t + 2, 2, le) != 42) return;
-    exif_ifd(t, n, le, uget(t + 4, 4, le), x, 0);
 }
 
 /* Comic books, as Okular's comicbook generator reads them: the images of a
@@ -433,13 +463,14 @@ typedef struct {
     fz_image *image;
 } comic_page;
 
-static void fz_grow(fz_context *c, void **ptr, int *cap, int count, size_t elem)
+static void *fz_grow(fz_context *c, void *ptr, int *cap, int count, size_t elem)
 {
-    if (count < *cap) return;
+    if (count < *cap) return ptr;
     int next = *cap ? (*cap > INT_MAX / 2 ? INT_MAX : *cap * 2) : 64;
     if (next <= count || (size_t)next > SIZE_MAX / elem) fz_throw(c, FZ_ERROR_LIMIT, "array too large");
-    *ptr = fz_realloc(c, *ptr, (size_t)next * elem);
+    ptr = fz_realloc(c, ptr, (size_t)next * elem);
     *cap = next;
+    return ptr;
 }
 
 static void comic_drop(fz_context *c, fz_document *doc_)
@@ -504,11 +535,22 @@ static fz_page *comic_load(fz_context *c, fz_document *doc_, int chapter, int nu
     fz_catch(c) {
         /* Not a blank page that says nothing: the page's error, with why. */
         char why[256];
-        snprintf(why, sizeof why, "%s", fz_caught_message(c));
+        base_copy_z(why, sizeof why, fz_caught_message(c));
         fz_drop_page(c, &p->super);
         fz_throw(c, FZ_ERROR_FORMAT, "cannot decode %s: %s", d->names[number], why);
     }
     return &p->super;
+}
+
+/* Append the accepted images in the same way for directories and archives. */
+static int comic_add(comic_doc *d, const char *name)
+{
+    if (!name || basename(name)[0] == '.' || !strncmp(name, "__MACOSX/", 9)) return 0;
+    const char *ext = extension(name);
+    if (!ext_is(ext, VIEW_CORE_IMAGE_EXTS " " VIEW_RAW_EXTS) && !magick_coder(NULL, 0, ext)) return 0;
+    d->names = fz_grow(ctx, d->names, &d->cap, d->count, sizeof *d->names);
+    d->names[d->count] = fz_strdup(ctx, name); d->count++;
+    return 1;
 }
 
 /* A folder's images, and those of its folders, as Okular lists them (not
@@ -516,22 +558,18 @@ static fz_page *comic_load(fz_context *c, fz_document *doc_, int chapter, int nu
 static void comic_list_dir(comic_doc *d, const char *dir, const char *prefix, int depth, int max)
 {
     char path[PATH_MAX], name[PATH_MAX], full[PATH_MAX];
-    snprintf(path, sizeof path, "%s%s%s", dir, *prefix ? "/" : "", prefix);
-    DIR *dp = opendir(path);
-    if (!dp) { if (depth == 0) throw_errno(errno, "cannot read the folder"); return; }
+    DIR *dp = base_path_join(path, sizeof path, dir, prefix) < 0 ? NULL : opendir(path);
+    if (!dp) { if (!depth) throw_errno(errno, "cannot read the folder"); return; }
     struct dirent *e;
     fz_try(ctx) {
         while ((e = readdir(dp)) != NULL) {
             struct stat st;
-            if (e->d_name[0] == '.' || snprintf(name, sizeof name, "%s%s%s", prefix, *prefix ? "/" : "", e->d_name) >= (int)sizeof name ||
-                snprintf(full, sizeof full, "%s/%s", dir, name) >= (int)sizeof full || stat(full, &st) < 0) continue;
-            if (S_ISDIR(st.st_mode) && depth < max) comic_list_dir(d, dir, name, depth + 1, max);
-            else if (S_ISREG(st.st_mode) && strncmp(name, "__MACOSX/", 9) &&
-                     (ext_is(extension(name), VIEW_CORE_IMAGE_EXTS " " VIEW_RAW_EXTS) || magick_coder(NULL, 0, extension(name)))) {
-                void *names = d->names;
-                fz_grow(ctx, &names, &d->cap, d->count, sizeof *d->names);
-                d->names = names; d->names[d->count] = fz_strdup(ctx, name); d->count++;
-            }
+            const char *file = e->d_name;
+            if (*file == '.' || (*prefix && base_path_join(name, sizeof name, prefix, file) < 0) ||
+                base_path_join(full, sizeof full, path, file) < 0 || stat(full, &st) < 0) continue;
+            if (*prefix) file = name;
+            if (S_ISDIR(st.st_mode) && depth < max) comic_list_dir(d, dir, file, depth + 1, max);
+            else if (S_ISREG(st.st_mode)) comic_add(d, file);
         }
     }
     fz_always(ctx) closedir(dp);
@@ -562,7 +600,7 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
 {
     const char *name = d ? d->names[i] : path;
     char full[PATH_MAX];
-    if (d) path = d->dir && snprintf(full, sizeof full, "%s/%s", d->dir, name) < (int)sizeof full ? full : NULL;
+    if (d) path = d->dir && base_path_join(full, sizeof full, d->dir, name) == 0 ? full : NULL;
     struct stat st;
     *info = (struct page_info){ .size = -1, .x.flash = -1 };
     if (path && stat_file && stat(path, &st) == 0) { info->size = st.st_size; info->mtime = st.st_mtime; }
@@ -574,23 +612,21 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
     fz_try(ctx) {
         unsigned char *s = NULL;
         size_t n = 0;
-        if (raw && path) {
-            /* Open directly from path below. */
-        } else if (d && path) {
+        if (!raw && d && path) {
             int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
             head = fd >= 0 ? malloc(INFO_HEAD) : NULL;
-            ssize_t got = head ? pread(fd, head, INFO_HEAD, 0) : -1;
+            ssize_t got = head ? base_read_bytes_fd(fd, head, INFO_HEAD) : -1;
             n = got > 0 ? (size_t)got : 0;
             if (n == INFO_HEAD && info->size > INFO_HEAD && info->size <= INFO_MAX) {
                 enum image_type type = image_type(head, n, NULL);
                 if ((type == IMAGE_WEBP || type == IMAGE_HEIF || type == IMAGE_JXL) && (whole = malloc((size_t)info->size))) {
-                    got = pread(fd, whole, (size_t)info->size, 0);
+                    got = lseek(fd, 0, SEEK_SET) < 0 ? -1 : base_read_bytes_fd(fd, whole, (size_t)info->size);
                     n = got > 0 ? (size_t)got : 0;
                 }
             }
             if (fd >= 0) close(fd);
             s = whole ? whole : head;
-        } else {
+        } else if (!raw || !path) {
             b = d ? fz_read_archive_entry(ctx, d->arch, name) : fz_read_file(ctx, path);
             n = fz_buffer_storage(ctx, b, &s);
             if (d) info->size = (int64_t)n;
@@ -601,8 +637,8 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
                 if ((path ? libraw_open_file(lr, path) : libraw_open_buffer(lr, s, n)) == LIBRAW_SUCCESS) {
                     struct exif *x = &info->x;
                     exif_time(x->date, sizeof x->date, lr->other.timestamp);
-                    snprintf(x->make, sizeof x->make, "%s", lr->idata.make);
-                    snprintf(x->model, sizeof x->model, "%s", lr->idata.model);
+                    base_copy_z(x->make, sizeof x->make, lr->idata.make);
+                    base_copy_z(x->model, sizeof x->model, lr->idata.model);
                     x->exposure = lr->other.shutter > 0 ? lr->other.shutter : 0;
                     x->fnumber = lr->other.aperture > 0 ? lr->other.aperture : 0;
                     x->focal = lr->other.focal_len > 0 ? lr->other.focal_len : 0;
@@ -612,12 +648,12 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
             }
         } else {
             struct exif *x = &info->x;
-            if (n >= 4 && (!memcmp(s, "II*\0", 4) || !memcmp(s, "MM\0*", 4))) exif_tiff(s, n, x);
+            if (n >= 4 && (!memcmp(s, "II*\0", 4) || !memcmp(s, "MM\0*", 4))) exif_tiff(s, n, x, 0, 0);
             else if (n >= 4 && s[0] == 0xFF && s[1] == 0xD8) {
                 for (size_t i = 2; i + 4 <= n && s[i] == 0xFF && s[i + 1] != 0xDA;) {
                     size_t len = (size_t)s[i + 2] << 8 | s[i + 3];
                     if (s[i + 1] == 0xE1 && len >= 8 && i + 2 + len <= n && !memcmp(s + i + 4, "Exif\0\0", 6)) {
-                        exif_tiff(s + i + 4, len - 2, x); break;
+                        exif_tiff(s + i + 4, len - 2, x, 0, 0); break;
                     }
                     i += 2 + len;
                 }
@@ -625,7 +661,7 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
                 for (size_t i = 8; i + 12 <= n;) {
                     uint32_t len = uget(s + i, 4, 0);
                     if ((uint64_t)i + 12 + len > n) break;
-                    if (!memcmp(s + i + 4, "eXIf", 4)) { exif_tiff(s + i + 8, len, x); break; }
+                    if (!memcmp(s + i + 4, "eXIf", 4)) { exif_tiff(s + i + 8, len, x, 0, 0); break; }
                     if (!memcmp(s + i + 4, "IDAT", 4) || !memcmp(s + i + 4, "IEND", 4)) break;
                     i += 12 + len;
                 }
@@ -634,7 +670,7 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
                 if (type == IMAGE_WEBP) {
                     WebPData wd = { s, n }; WebPDemuxer *dmux = WebPDemux(&wd); WebPChunkIterator it;
                     if (dmux && WebPDemuxGetChunk(dmux, "EXIF", 1, &it)) {
-                        exif_tiff(it.chunk.bytes, it.chunk.size, x); WebPDemuxReleaseChunkIterator(&it);
+                        exif_tiff(it.chunk.bytes, it.chunk.size, x, 0, 0); WebPDemuxReleaseChunkIterator(&it);
                     }
                     WebPDemuxDelete(dmux);
                 } else if (type == IMAGE_HEIF) {
@@ -644,17 +680,20 @@ static void image_info(comic_doc *d, int i, const char *path, int stat_file, str
                         size_t size = heif_image_handle_get_metadata_size(handle, id);
                         unsigned char *d = size >= 4 ? malloc(size) : NULL;
                         /* After a 4-byte offset to the TIFF header (ISO/IEC 23008-12). */
-                        if (d && !heif_image_handle_get_metadata(handle, id, d).code && 4 + (uint64_t)uget(d, 4, 0) < size)
-                            exif_tiff(d + 4 + uget(d, 4, 0), size - 4 - uget(d, 4, 0), x);
+                        if (d && !heif_image_handle_get_metadata(handle, id, d).code) {
+                            uint64_t at = 4 + (uint64_t)uget(d, 4, 0);
+                            if (at < size) exif_tiff(d + at, size - at, x, 0, 0);
+                        }
                         free(d);
                     }
                     if (handle) { heif_image_handle_release(handle); } if (hc) { heif_context_free(hc); }
                 } else if (n >= 12 && !memcmp(s, "\0\0\0\x0CJXL \r\n\x87\n", 12)) {
                     for (size_t i = 0; i + 8 <= n;) {
-                        uint64_t len = uget(s + i, 4, 0);
-                        if (len < 8 || i + len > n) break;
-                        if (!memcmp(s + i + 4, "Exif", 4) && len >= 12 && 12 + (uint64_t)uget(s + i + 8, 4, 0) < len) {
-                            exif_tiff(s + i + 12 + uget(s + i + 8, 4, 0), len - 12 - uget(s + i + 8, 4, 0), x); break;
+                        uint32_t len = uget(s + i, 4, 0);
+                        if (len < 8 || len > n - i) break;
+                        if (len >= 12 && !memcmp(s + i + 4, "Exif", 4)) {
+                            uint64_t at = 12 + (uint64_t)uget(s + i + 8, 4, 0);
+                            if (at < len) { exif_tiff(s + i + at, len - at, x, 0, 0); break; }
                         }
                         i += len;
                     }
@@ -734,10 +773,7 @@ static void open_comic(const char *path, int how, int mode)
                     name = archive_entry_pathname_utf8(e);
                     if (!name) name = archive_entry_pathname(e);
                 } else name = fz_list_archive_entry(ctx, d->arch, i++);
-                const char *ext = name ? extension(name) : "";
-                if (!name || basename(name)[0] == '.' || !strncmp(name, "__MACOSX/", 9) ||
-                    !(ext_is(ext, VIEW_CORE_IMAGE_EXTS " " VIEW_RAW_EXTS) || magick_coder(NULL, 0, ext))) continue;
-                if (la) {
+                if (comic_add(d, name) && la) {
                     la_int64_t size = archive_entry_size(e);
                     buf = fz_new_buffer(ctx, size > 0 ? (size_t)size : 65536);
                     for (;;) {
@@ -750,9 +786,6 @@ static void open_comic(const char *path, int how, int mode)
                     fz_tree_archive_add_buffer(ctx, d->arch, name, buf);
                     fz_drop_buffer(ctx, buf); buf = NULL;
                 }
-                void *names = d->names;
-                fz_grow(ctx, &names, &d->cap, d->count, sizeof *d->names);
-                d->names = names; d->names[d->count] = fz_strdup(ctx, name); d->count++;
             }
             if (la && status != ARCHIVE_EOF) fz_throw(ctx, FZ_ERROR_FORMAT, "%s", archive_error_string(la));
         }
@@ -766,13 +799,12 @@ static void open_comic(const char *path, int how, int mode)
                 image_info(d, i, NULL, 1, &info);
                 k[i].size = info.size; k[i].mtime = info.mtime;
                 const char *const tags[] = { info.x.date, info.x.date_image, info.x.digitized, info.x.date_file };
-                int dated = 0;
-                for (size_t j = 0; j < sizeof tags / sizeof *tags && !dated; j++) {
+                for (size_t j = 0; j < sizeof tags / sizeof *tags; j++) {
                     struct tm tm = { 0 };
                     const char *end = strptime(tags[j], "%Y:%m:%d %H:%M:%S", &tm);
-                    if (end && !*end) { snprintf(k[i].date, sizeof k[i].date, "%s", tags[j]); dated = 1; }
+                    if (end && !*end) { base_copy_z(k[i].date, sizeof k[i].date, tags[j]); break; }
                 }
-                if (!dated) exif_time(k[i].date, sizeof k[i].date, info.mtime);
+                if (!k[i].date[0]) exif_time(k[i].date, sizeof k[i].date, info.mtime);
             }
         }
         sort_mode = mode;
@@ -782,7 +814,7 @@ static void open_comic(const char *path, int how, int mode)
     fz_always(ctx) { fz_free(ctx, k); fz_drop_buffer(ctx, buf); if (la) archive_read_free(la); }
     fz_catch(ctx) { fz_drop_document(ctx, &d->super); fz_rethrow(ctx); }
     comic = d; doc = &d->super;
-    snprintf(format, sizeof format, "%s", "Comic book"); has_text = 0;
+    base_copy_z(format, sizeof format, "Comic book"); has_text = 0;
 }
 
 /* DjVu, by djvulibre as in Okular. Its text layer is words with boxes in
@@ -811,6 +843,18 @@ static void djvu_messages(int wait)
         if (m->m_any.tag == DDJVU_ERROR) say("DjVu: %s", m->m_error.message);
         ddjvu_message_pop(djvu_ctx);
     }
+}
+
+/* All miniexp queries use the same asynchronous DjVuLibre contract. */
+static miniexp_t djvu_expr(enum view_op op, int page)
+{
+    miniexp_t e;
+    do {
+        e = op == VIEW_OUTLINE ? ddjvu_document_get_outline(djvu_doc) : op == VIEW_INFO ? ddjvu_document_get_anno(djvu_doc, 1) :
+            op == VIEW_LINKS ? ddjvu_document_get_pageanno(djvu_doc, page) : ddjvu_document_get_pagetext(djvu_doc, page, "word");
+        if (e == miniexp_dummy) djvu_messages(1);
+    } while (e == miniexp_dummy);
+    return e;
 }
 
 static ddjvu_pageinfo_t djvu_info(int n)
@@ -845,63 +889,64 @@ static int djvu_target(const char *url, int from)
     return -1;
 }
 
-static void djvu_walk(miniexp_t e, const ddjvu_pageinfo_t *info, int *line, int depth)
-{
-    if (!miniexp_consp(e) || depth > 32) return;
-    miniexp_t type = miniexp_car(e);
-    int c[4];
-    for (int i = 0; i < 4; i++) {
-        miniexp_t v = miniexp_nth(i + 1, e);
-        if (!miniexp_numberp(v)) return;
-        c[i] = miniexp_to_int(v);
-    }
-    miniexp_t rest = miniexp_cdr(miniexp_cdr(miniexp_cdr(miniexp_cdr(miniexp_cdr(e)))));
-    if (miniexp_symbolp(type) && !strcmp(miniexp_to_name(type), "line")) (*line)++;
-    if (miniexp_stringp(miniexp_car(rest))) {
-        if (dtext.count == dtext.cap) {
-            int cap = dtext.cap ? dtext.cap * 2 : 256;
-            struct djvu_word *w = realloc(dtext.words, (size_t)cap * sizeof *w);
-            if (!w) return;
-            dtext.words = w; dtext.cap = cap;
-        }
-        char *text = strdup(miniexp_to_str(miniexp_car(rest)));
-        float s = 72.0f / info->dpi;
-        fz_rect box = { c[0] * s, (info->height - c[3]) * s, c[2] * s, (info->height - c[1]) * s };
-        if (text) dtext.words[dtext.count++] = (struct djvu_word){ box, *line, text };
-        return;
-    }
-    for (; miniexp_consp(rest); rest = miniexp_cdr(rest)) djvu_walk(miniexp_car(rest), info, line, depth + 1);
-}
-
-/* Page n's words, kept for the requests about it in a row. */
+/* Page n's words, kept for consecutive requests. Walk the text tree in
+ * reading order, keeping only sibling lists along the current branch. */
 static void djvu_text(int n)
 {
     if (n >= 0 && dtext.page == n) return;
-    ddjvu_pageinfo_t info = {0};
-    if (n >= 0) info = djvu_info(n);
-    for (int i = 0; i < dtext.count; i++) free(dtext.words[i].text);
-    free(dtext.words);
+    ddjvu_pageinfo_t info = n >= 0 ? djvu_info(n) : (ddjvu_pageinfo_t){0};
+    for (int i = 0; i < dtext.count; i++) fz_free(ctx, dtext.words[i].text);
+    fz_free(ctx, dtext.words);
     memset(&dtext, 0, sizeof dtext);
     dtext.page = -1;
     if (n < 0) return;
-    miniexp_t e;
-    while ((e = ddjvu_document_get_pagetext(djvu_doc, n, "word")) == miniexp_dummy) djvu_messages(1);
-    int line = 0;
-    djvu_walk(e, &info, &line, 0);
-    ddjvu_miniexp_release(djvu_doc, e);
-    dtext.page = n;
+    miniexp_t root = djvu_expr(VIEW_WORDS, n);
+    fz_try(ctx) {
+        miniexp_t next[33] = { miniexp_nil }, e = root;
+        int depth = 0, line = 0;
+        float scale = 72.0f / info.dpi;
+        for (;;) {
+            if (miniexp_consp(e)) {
+                miniexp_t type = miniexp_car(e), rest = miniexp_cdr(e);
+                int c[4], i = 0;
+                for (; i < 4 && miniexp_numberp(miniexp_car(rest)); i++, rest = miniexp_cdr(rest))
+                    c[i] = miniexp_to_int(miniexp_car(rest));
+                if (i == 4) {
+                    if (miniexp_symbolp(type) && !strcmp(miniexp_to_name(type), "line")) line++;
+                    if (miniexp_stringp(miniexp_car(rest))) {
+                        dtext.words = fz_grow(ctx, dtext.words, &dtext.cap, dtext.count, sizeof *dtext.words);
+                        fz_rect box = { c[0] * scale, ((int64_t)info.height - c[3]) * scale, c[2] * scale, ((int64_t)info.height - c[1]) * scale };
+                        char *text = fz_strdup(ctx, miniexp_to_str(miniexp_car(rest)));
+                        dtext.words[dtext.count++] = (struct djvu_word){ box, line, text };
+                    } else if (depth < 32) next[++depth] = rest;
+                }
+            }
+            while (!miniexp_consp(next[depth]) && depth) depth--;
+            if (!depth) break;
+            e = miniexp_car(next[depth]); next[depth] = miniexp_cdr(next[depth]);
+        }
+        dtext.page = n;
+    }
+    fz_always(ctx) ddjvu_miniexp_release(djvu_doc, root);
+    fz_catch(ctx) fz_rethrow(ctx);
 }
 
 /* The page's words as one string (spaces between words, newlines between
  * lines), with each character's word and place in it, for searching. */
 struct runes { int *cp, *word, *index, n; };
 
+static void put_rect(fz_context *c, fz_buffer *out, fz_rect box, int hit)
+{
+    struct view_rect v = { box.x0, box.y0, box.x1, box.y1, hit };
+    fz_append_data(c, out, &v, sizeof v);
+}
+
 /* The boxes of characters from to to (a word's box divided evenly among
  * its characters), one a line, appended as view_rects of hit. */
 static void djvu_boxes(fz_buffer *out, const struct runes *s, int from, int to, int hit)
 {
     int cur_line = -1;
-    struct view_rect cur = { 0 };
+    fz_rect cur = fz_empty_rect;
     for (int i = from; i < to; i++) {
         int w = s->word[i];
         if (w < 0) continue;
@@ -910,27 +955,25 @@ static void djvu_boxes(fz_buffer *out, const struct runes *s, int from, int to, 
         float cw = (wd->box.x1 - wd->box.x0) / (len > 0 ? len : 1);
         fz_rect b = { wd->box.x0 + cw * s->index[i], wd->box.y0, wd->box.x0 + cw * (s->index[i] + 1), wd->box.y1 };
         if (wd->line != cur_line) {
-            if (cur_line >= 0) fz_append_data(ctx, out, &cur, sizeof cur);
-            cur = (struct view_rect){ b.x0, b.y0, b.x1, b.y1, hit };
+            if (cur_line >= 0) put_rect(ctx, out, cur, hit);
+            cur = b;
             cur_line = wd->line;
         } else {
             cur.x0 = fminf(cur.x0, b.x0); cur.y0 = fminf(cur.y0, b.y0);
             cur.x1 = fmaxf(cur.x1, b.x1); cur.y1 = fmaxf(cur.y1, b.y1);
         }
     }
-    if (cur_line >= 0) fz_append_data(ctx, out, &cur, sizeof cur);
+    if (cur_line >= 0) put_rect(ctx, out, cur, hit);
 }
 
 /* Words a to b of the page's text appended to out, a space between words and
- * a new line between lines: the bytes appended. */
-static size_t djvu_join(fz_buffer *out, int a, int b)
+ * a new line between lines. */
+static void djvu_join(fz_buffer *out, int a, int b)
 {
-    size_t at = fz_buffer_storage(ctx, out, NULL);
     for (int i = a; i <= b; i++) {
         if (i > a) fz_append_byte(ctx, out, dtext.words[i].line != dtext.words[i - 1].line ? '\n' : ' ');
         fz_append_string(ctx, out, dtext.words[i].text);
     }
-    return fz_buffer_storage(ctx, out, NULL) - at;
 }
 
 static void djvu_outline_walk(fz_buffer *out, miniexp_t items, int level)
@@ -941,7 +984,7 @@ static void djvu_outline_walk(fz_buffer *out, miniexp_t items, int level)
         if (!miniexp_consp(item) || !miniexp_stringp(miniexp_car(item))) continue;
         miniexp_t url = miniexp_nth(1, item);
         struct view_outline v = { level, -1, 0, "" };
-        snprintf(v.title, sizeof v.title, "%s", miniexp_to_str(miniexp_car(item)));
+        base_copy_z(v.title, sizeof v.title, miniexp_to_str(miniexp_car(item)));
         if (miniexp_stringp(url)) v.page = djvu_target(miniexp_to_str(url), 0);
         fz_append_data(ctx, out, &v, sizeof v);
         djvu_outline_walk(out, miniexp_cddr(item), level + 1);
@@ -958,7 +1001,7 @@ static void open_special(const char *path, struct view_reply *r, enum document_k
 {
     static const char *const names[] = { [MUPDF] = "DVI", [DJVU] = "DjVu", [PS] = "PostScript" };
     kind = backend; has_text = backend != PS;
-    snprintf(format, sizeof format, "%s", names[backend]);
+    base_copy_z(format, sizeof format, names[backend]);
     if (backend == DJVU) {
         djvu_ctx = ddjvu_context_create("view-render");
         djvu_doc = djvu_ctx ? ddjvu_document_create_by_filename_utf8(djvu_ctx, path, 1) : NULL;
@@ -1068,28 +1111,10 @@ static int on_hit(fz_context *c, void *opaque, int n, fz_quad *quads)
     struct hits *h = opaque;
     for (int i = 0; i < n; i++) {
         fz_rect b = fz_rect_from_quad(quads[i]);
-        struct view_rect v = { b.x0 - h->o.x, b.y0 - h->o.y, b.x1 - h->o.x, b.y1 - h->o.y, h->hit };
-        fz_append_data(c, h->buf, &v, sizeof v);
+        put_rect(c, h->buf, fz_make_rect(b.x0 - h->o.x, b.y0 - h->o.y, b.x1 - h->o.x, b.y1 - h->o.y), h->hit);
     }
     h->hit++;
     return 0;
-}
-
-/* The text of page t (loaded) from (ax, ay) to (bx, by), as a selection in
- * mode snaps it: its ends in *a and *b, its quads (at most MAX_QUADS, in
- * *quads, which the caller frees) and their count. */
-static int select_text(fz_stext_page *t, const struct view_request *q, int mode, fz_point *a, fz_point *b, fz_quad **quads)
-{
-    *a = fz_make_point(q->ax + page_box.x0, q->ay + page_box.y0);
-    *b = fz_make_point(q->bx + page_box.x0, q->by + page_box.y0);
-    fz_quad h = fz_snap_selection(ctx, t, a, b, mode);
-    /* From the middles of the snapped ends: MuPDF ends a selection at a
-     * line's last character on its lower corner, which a closely set next
-     * line (reflowed text) would then claim. */
-    *a = fz_make_point((h.ul.x + h.ll.x) / 2, (h.ul.y + h.ll.y) / 2);
-    *b = fz_make_point((h.ur.x + h.lr.x) / 2, (h.ur.y + h.lr.y) / 2);
-    *quads = fz_malloc_array(ctx, MAX_QUADS, fz_quad);
-    return fz_highlight_selection(ctx, t, *a, *b, *quads, MAX_QUADS);
 }
 
 static void outline_walk(fz_buffer *out, fz_outline *item, int level)
@@ -1108,6 +1133,27 @@ static void outline_walk(fz_buffer *out, fz_outline *item, int level)
     }
 }
 
+/* WORDS and SELECT have a rectangle prefix and a byte-counted text trailer. */
+static void query_trailer(fz_buffer *out, struct view_reply *r, size_t rect_bytes, const void *text, size_t n)
+{
+    size_t count = rect_bytes / sizeof(struct view_rect);
+    if (count > INT_MAX || n > INT_MAX) fz_throw(ctx, FZ_ERROR_LIMIT, "text query result is too large");
+    if (text && n) fz_append_data(ctx, out, text, n);
+    r->count = (int)count; r->w = (int)n;
+}
+
+static int select_text(fz_stext_page *t, const struct view_request *q, int mode, fz_point *a, fz_point *b, fz_quad **quads)
+{
+    *a = fz_make_point(q->ax + page_box.x0, q->ay + page_box.y0);
+    *b = fz_make_point(q->bx + page_box.x0, q->by + page_box.y0);
+    fz_quad ends = fz_snap_selection(ctx, t, a, b, mode);
+    /* A line's lower corner may belong to the next line: use the middles. */
+    *a = fz_make_point((ends.ul.x + ends.ll.x) / 2, (ends.ul.y + ends.ll.y) / 2);
+    *b = fz_make_point((ends.ur.x + ends.lr.x) / 2, (ends.ur.y + ends.lr.y) / 2);
+    *quads = fz_malloc_array(ctx, MAX_QUADS, fz_quad);
+    return fz_highlight_selection(ctx, t, *a, *b, *quads, MAX_QUADS);
+}
+
 /* Page queries (SEARCH, SELECT, WORDS, LINKS, OUTLINE): MuPDF and DjVu; PS returns no payload. */
 static void query_page(const struct view_request *q, struct view_reply *r, struct out *o)
 {
@@ -1117,14 +1163,13 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
         fz_var(word);
         fz_try(ctx) {
             o->buf = fz_new_buffer(ctx, 256);
+            fz_rect clip = { fminf(q->ax, q->bx), fminf(q->ay, q->by), fmaxf(q->ax, q->bx), fmaxf(q->ay, q->by) };
             if (kind == DJVU) {
                 djvu_text(q->page);
                 for (int i = 0; i < dtext.count; i++) {
                     const struct djvu_word *w = &dtext.words[i];
-                    if (!(w->box.x0 < fmaxf(q->ax, q->bx) && w->box.x1 > fminf(q->ax, q->bx) &&
-                          w->box.y0 < fmaxf(q->ay, q->by) && w->box.y1 > fminf(q->ay, q->by))) continue;
-                    struct view_rect v = { w->box.x0, w->box.y0, w->box.x1, w->box.y1, w->line };
-                    fz_append_data(ctx, o->buf, &v, sizeof v);
+                    if (!(w->box.x0 < clip.x1 && w->box.x1 > clip.x0 && w->box.y0 < clip.y1 && w->box.y1 > clip.y0)) continue;
+                    put_rect(ctx, o->buf, w->box, w->line);
                     fz_append_string(ctx, texts, w->text); fz_append_byte(ctx, texts, 0);
                 }
             } else {
@@ -1139,12 +1184,9 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
                             int space = !c || c->c == ' ' || c->c == '\t' || c->c == 0xA0 || c->c == 0x3000;
                             if (space && !fz_is_empty_rect(box)) {
                                 fz_rect at = fz_translate_rect(box, -page_box.x0, -page_box.y0);
-                                if (at.x0 < fmaxf(q->ax, q->bx) && at.x1 > fminf(q->ax, q->bx) &&
-                                    at.y0 < fmaxf(q->ay, q->by) && at.y1 > fminf(q->ay, q->by)) {
-                                    struct view_rect v = { at.x0, at.y0, at.x1, at.y1, line };
-                                    unsigned char *s;
-                                    size_t n = fz_buffer_storage(ctx, word, &s);
-                                    fz_append_data(ctx, o->buf, &v, sizeof v); fz_append_data(ctx, texts, s, n); fz_append_byte(ctx, texts, 0);
+                                if (at.x0 < clip.x1 && at.x1 > clip.x0 && at.y0 < clip.y1 && at.y1 > clip.y0) {
+                                    put_rect(ctx, o->buf, at, line);
+                                    fz_append_buffer(ctx, texts, word); fz_append_byte(ctx, texts, 0);
                                 }
                                 fz_clear_buffer(ctx, word); box = fz_empty_rect;
                             }
@@ -1157,9 +1199,8 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
                 }
             }
             unsigned char *data;
-            r->count = (int)(fz_buffer_storage(ctx, o->buf, NULL) / sizeof(struct view_rect));
             size_t n = fz_buffer_storage(ctx, texts, &data);
-            fz_append_data(ctx, o->buf, data, n); r->w = (int)n;
+            query_trailer(o->buf, r, fz_buffer_storage(ctx, o->buf, NULL), data, n);
         }
         fz_always(ctx) { fz_drop_buffer(ctx, texts); fz_drop_buffer(ctx, word); }
         fz_catch(ctx) fz_rethrow(ctx);
@@ -1167,10 +1208,9 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
     }
     if (kind == DJVU) {
         if (q->op == VIEW_OUTLINE) {
-            miniexp_t e;
-            while ((e = ddjvu_document_get_outline(djvu_doc)) == miniexp_dummy) djvu_messages(1);
-            o->buf = fz_new_buffer(ctx, 256);
+            miniexp_t e = djvu_expr(VIEW_OUTLINE, 0);
             fz_try(ctx) {
+                o->buf = fz_new_buffer(ctx, 256);
                 if (miniexp_consp(e) && miniexp_symbolp(miniexp_car(e)) && !strcmp(miniexp_to_name(miniexp_car(e)), "bookmarks"))
                     djvu_outline_walk(o->buf, miniexp_cdr(e), 0);
             }
@@ -1180,11 +1220,10 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
         }
         if (q->op == VIEW_LINKS) {
             ddjvu_pageinfo_t info = djvu_info(q->page);
-            miniexp_t anno;
-            while ((anno = ddjvu_document_get_pageanno(djvu_doc, q->page)) == miniexp_dummy) djvu_messages(1);
+            miniexp_t anno = djvu_expr(VIEW_LINKS, q->page);
             miniexp_t *links = ddjvu_anno_get_hyperlinks(anno);
-            o->buf = fz_new_buffer(ctx, 256);
             fz_try(ctx) {
+                o->buf = fz_new_buffer(ctx, 256);
                 for (int i = 0; links && links[i]; i++) {
                     /* (maparea URL COMMENT AREA ...); URL is "href" or (url "href" "target"). */
                     miniexp_t url = miniexp_nth(1, links[i]), area = miniexp_nth(3, links[i]);
@@ -1205,7 +1244,7 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
                     fz_rect b = { x0 * s, (info.height - y1) * s, x1 * s, (info.height - y0) * s };
                     struct view_link l = { b.x0, b.y0, b.x1, b.y1, -1, 0, 0, "" };
                     const char *href = miniexp_to_str(url);
-                    snprintf(l.uri, sizeof l.uri, "%s", href);
+                    base_copy_z(l.uri, sizeof l.uri, href);
                     if (href[0] == '#' && (l.page = djvu_target(href, q->page)) < 0) continue;
                     fz_append_data(ctx, o->buf, &l, sizeof l);
                 }
@@ -1220,23 +1259,21 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
             int c;
             for (const char *t = q->text; *t && m < VIEW_TEXT;) {
                 t += fz_chartorune(&c, t);
-                needle[m++] = isspace(c) ? ' ' : fz_tolower(c);
+                needle[m++] = c <= UCHAR_MAX && isspace(c) ? ' ' : fz_tolower(c);
             }
-            if (m == 0) return;
+            if (!m) return;
         } else {
-            o->buf = fz_new_buffer(ctx, 256);
-            float px[2] = { q->ax, q->bx }, py[2] = { q->ay, q->by };
-            int end[2] = { -1, -1 };
             for (int k = 0; k < 2; k++) {
-                float bd = INFINITY;
+                float x = k ? q->bx : q->ax, y = k ? q->by : q->ay, bd = INFINITY;
+                int *end = k ? &b : &a;
                 for (int i = 0; i < dtext.count; i++) {
-                    fz_rect bx = dtext.words[i].box;
-                    float dx = px[k] < bx.x0 ? bx.x0 - px[k] : px[k] > bx.x1 ? px[k] - bx.x1 : 0;
-                    float dy = py[k] < bx.y0 ? bx.y0 - py[k] : py[k] > bx.y1 ? py[k] - bx.y1 : 0;
-                    if (dx * dx + dy * dy < bd) { bd = dx * dx + dy * dy; end[k] = i; }
+                    fz_rect box = dtext.words[i].box;
+                    float dx = x < box.x0 ? box.x0 - x : x > box.x1 ? x - box.x1 : 0;
+                    float dy = y < box.y0 ? box.y0 - y : y > box.y1 ? y - box.y1 : 0;
+                    float d = dx * dx + dy * dy;
+                    if (d < bd) { bd = d; *end = i; }
                 }
             }
-            a = end[0]; b = end[1];
             if (a < 0 || b < 0) return;
             if (a > b) { int t = a; a = b; b = t; }
             if (q->mode == VIEW_SELECT_LINES) {
@@ -1246,10 +1283,14 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
         }
         struct runes s = { 0 };
         fz_var(s);
-        if (!o->buf) o->buf = fz_new_buffer(ctx, 256);
+        o->buf = fz_new_buffer(ctx, 256);
         fz_try(ctx) {
             size_t cap = 16;
-            for (int i = 0; i < dtext.count; i++) cap += strlen(dtext.words[i].text) + 1;
+            for (int i = 0; i < dtext.count; i++) {
+                size_t len = strlen(dtext.words[i].text);
+                if (len >= (size_t)INT_MAX - cap) fz_throw(ctx, FZ_ERROR_LIMIT, "DjVu text is too large");
+                cap += len + 1;
+            }
             s.cp = fz_malloc_array(ctx, cap, int); s.word = fz_malloc_array(ctx, cap, int); s.index = fz_malloc_array(ctx, cap, int);
             for (int i = 0; i < dtext.count; i++) {
                 if (i > 0) { s.cp[s.n] = ' '; s.word[s.n] = -1; s.index[s.n++] = 0; }
@@ -1260,18 +1301,20 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
                 }
             }
             if (q->op == VIEW_SEARCH) {
-                for (int i = 0, hit = 0; i + m <= s.n; i++) {
+                for (int i = 0, hit = 0; i <= s.n - m; i++) {
                     if (memcmp(&s.cp[i], needle, (size_t)m * sizeof *needle)) continue;
                     djvu_boxes(o->buf, &s, i, i + m, hit++);
                     i += m - 1;
                 }
             } else {
-                int from = 0, to = 0;
+                int from = 0;
                 while (from < s.n && s.word[from] != a) from++;
-                for (to = from; to < s.n && (s.word[to] < 0 || s.word[to] <= b); to++) {}
+                int to = from;
+                while (to < s.n && s.word[to] <= b) to++;
                 djvu_boxes(o->buf, &s, from, to, 0);
-                r->count = (int)(fz_buffer_storage(ctx, o->buf, NULL) / sizeof(struct view_rect));
-                r->w = (int)djvu_join(o->buf, a, b); /* the selected text, after its boxes */
+                size_t end = fz_buffer_storage(ctx, o->buf, NULL);
+                djvu_join(o->buf, a, b);
+                query_trailer(o->buf, r, end, NULL, fz_buffer_storage(ctx, o->buf, NULL) - end);
             }
         }
         fz_always(ctx) { fz_free(ctx, s.cp); fz_free(ctx, s.word); fz_free(ctx, s.index); }
@@ -1279,7 +1322,6 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
         return;
     }
     if (kind != MUPDF) return;
-    static const int modes[] = { FZ_SELECT_CHARS, FZ_SELECT_WORDS, FZ_SELECT_LINES };
     if (q->op == VIEW_OUTLINE) {
         fz_outline *ol = fz_load_outline(ctx, doc);
         fz_try(ctx) { o->buf = fz_new_buffer(ctx, 256); outline_walk(o->buf, ol, 0); }
@@ -1313,21 +1355,19 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
         return;
     }
     if (q->op == VIEW_SELECT) {
+        static const int modes[] = { FZ_SELECT_CHARS, FZ_SELECT_WORDS, FZ_SELECT_LINES };
         fz_point a, b;
         fz_quad *quads = NULL;
         char *text = NULL;
         fz_var(quads); fz_var(text);
         fz_try(ctx) {
-            int n = select_text(t, q, q->mode >= 0 && q->mode <= VIEW_SELECT_LINES ? modes[q->mode] : FZ_SELECT_CHARS, &a, &b, &quads);
+            int mode = q->mode >= 0 && q->mode <= VIEW_SELECT_LINES ? modes[q->mode] : FZ_SELECT_CHARS;
+            int n = select_text(t, q, mode, &a, &b, &quads);
             o->buf = fz_new_buffer(ctx, (size_t)n * sizeof(struct view_rect) + 256);
-            for (int i = 0; i < n; i++) {
-                fz_rect box = fz_rect_from_quad(quads[i]);
-                struct view_rect v = { box.x0 - page_box.x0, box.y0 - page_box.y0, box.x1 - page_box.x0, box.y1 - page_box.y0, 0 };
-                fz_append_data(ctx, o->buf, &v, sizeof v);
-            }
+            struct hits h = { o->buf, { page_box.x0, page_box.y0 }, 0 };
+            on_hit(ctx, &h, n, quads);
             text = fz_copy_selection(ctx, t, a, b, 0);
-            fz_append_data(ctx, o->buf, text, strlen(text));
-            r->count = n; r->w = (int)strlen(text);
+            query_trailer(o->buf, r, (size_t)n * sizeof(struct view_rect), text, strlen(text));
         }
         fz_always(ctx) { fz_free(ctx, quads); fz_free(ctx, text); }
         fz_catch(ctx) fz_rethrow(ctx);
@@ -1337,29 +1377,13 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
 /* PDF fonts, as Okular's Properties > Fonts lists them (poppler's
  * FontInfoScanner): those of every page's resources and of the forms they
  * use, each once. */
-struct seen {
-    int *num, n, cap;
-};
-
-static int seen_before(struct seen *s, pdf_obj *obj)
-{
-    int num = pdf_to_num(ctx, obj);
-    if (!num) return 0; /* a direct object: cannot be shared */
-    for (int i = 0; i < s->n; i++) if (s->num[i] == num) return 1;
-    void *items = s->num;
-    fz_grow(ctx, &items, &s->cap, s->n, sizeof *s->num);
-    s->num = items;
-    s->num[s->n++] = num;
-    return 0;
-}
-
-static void scan_resources(fz_buffer *b, pdf_obj *res, struct seen *s, int depth)
+static void scan_resources(fz_buffer *b, pdf_obj *res, pdf_mark_bits *seen, int depth)
 {
     if (!res || depth > 8) return;
     pdf_obj *fonts = pdf_dict_get(ctx, res, PDF_NAME(Font));
     for (int i = 0, n = pdf_dict_len(ctx, fonts); i < n; i++) {
         pdf_obj *font = pdf_dict_get_val(ctx, fonts, i);
-        if (!pdf_is_dict(ctx, font) || seen_before(s, font)) continue;
+        if (!pdf_is_dict(ctx, font) || pdf_mark_bits_set(ctx, seen, font)) continue;
         pdf_obj *subtype = pdf_dict_get(ctx, font, PDF_NAME(Subtype)), *desc_font = font;
         const char *name = pdf_to_name(ctx, pdf_dict_get(ctx, font, PDF_NAME(BaseFont))), *type = "Unknown";
         if (pdf_name_eq(ctx, subtype, PDF_NAME(Type0))) {
@@ -1384,8 +1408,8 @@ static void scan_resources(fz_buffer *b, pdf_obj *res, struct seen *s, int depth
     pdf_obj *xobjs = pdf_dict_get(ctx, res, PDF_NAME(XObject));
     for (int i = 0, n = pdf_dict_len(ctx, xobjs); i < n; i++) {
         pdf_obj *x = pdf_dict_get_val(ctx, xobjs, i);
-        if (pdf_name_eq(ctx, pdf_dict_get(ctx, x, PDF_NAME(Subtype)), PDF_NAME(Form)) && !seen_before(s, x))
-            scan_resources(b, pdf_dict_get(ctx, x, PDF_NAME(Resources)), s, depth + 1);
+        if (pdf_name_eq(ctx, pdf_dict_get(ctx, x, PDF_NAME(Subtype)), PDF_NAME(Form)) && !pdf_mark_bits_set(ctx, seen, x))
+            scan_resources(b, pdf_dict_get(ctx, x, PDF_NAME(Resources)), seen, depth + 1);
     }
 }
 
@@ -1591,7 +1615,7 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
                 }
                 r->count++;
             }
-            if (options) { unsigned char *data; size_t n = fz_buffer_storage(ctx, options, &data); fz_append_data(ctx, o->buf, data, n); }
+            fz_append_buffer(ctx, o->buf, options);
             break;
         }
         case VIEW_PDF_SIGNATURES: {
@@ -1753,19 +1777,7 @@ static void open_converted(const char *path, const char *name, int how)
              * UTF-16BE), else valid UTF-8, else GB18030, else Latin-1. */
             conv = fz_new_buffer(ctx, n + 16);
             fz_append_data(ctx, conv, "\xEF\xBB\xBF", 3);
-            if (n >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3)) fz_append_data(ctx, conv, s + 3, n - 3);
-            else if (n >= 2 && (!memcmp(s, "\xFF\xFE", 2) || !memcmp(s, "\xFE\xFF", 2))) {
-                int le = s[0] == 0xFF;
-                size_t i = 2;
-                for (; i + 2 <= n; i += 2) {
-                    unsigned u = uget(s + i, 2, le), v = i + 4 <= n ? uget(s + i + 2, 2, le) : 0;
-                    if (u >= 0xD800 && u <= 0xDBFF && v >= 0xDC00 && v <= 0xDFFF) {
-                        fz_append_rune(ctx, conv, (int)(0x10000 + (((u - 0xD800) << 10) | (v - 0xDC00))));
-                        i += 2;
-                    } else fz_append_rune(ctx, conv, u >= 0xD800 && u <= 0xDFFF ? 0xFFFD : (int)u);
-                }
-                if (i < n) fz_append_rune(ctx, conv, 0xFFFD);
-            } else put_text(conv, s, n, NULL, "GB18030");
+            put_text(conv, s, n, NULL, "GB18030", 1);
         } else if (how == CONV_IMAGE) {
             conv = convert_pam(s, n, name);
         } else {
@@ -1799,7 +1811,7 @@ static void open_converted(const char *path, const char *name, int how)
     fz_try(ctx) doc = fz_open_document_with_buffer(ctx, magic[how], conv);
     fz_always(ctx) fz_drop_buffer(ctx, conv);
     fz_catch(ctx) fz_rethrow(ctx);
-    snprintf(format, sizeof format, "%s", names[how]); has_text = how == CONV_TEXT;
+    base_copy_z(format, sizeof format, names[how]); has_text = how == CONV_TEXT;
 }
 
 /* OpenDocument text, which Okular's ooo generator read (to Okular 19.12),
@@ -1813,38 +1825,47 @@ static void open_converted(const char *path, const char *name, int how)
  * shown, as in Okular. */
 #define ODT_TYPE "application/vnd.oasis.opendocument.text"
 
+enum odt_family { ODT_NO_STYLE, ODT_PARAGRAPH, ODT_TEXT, ODT_TABLE, ODT_CELL, ODT_LIST };
+static const char *const odt_families[] = { [ODT_PARAGRAPH] = "paragraph", [ODT_TEXT] = "text",
+    [ODT_TABLE] = "table", [ODT_CELL] = "table-cell", [ODT_LIST] = "list" };
+
 struct odt_style {
-    const char *family, *name, *parent; /* in the XML, kept while converting */
+    const char *parent; /* in the XML, kept while converting */
     char css[480];
     float pt, pct;     /* fo:font-size in points, or a fraction of the parent's (0: not set) */
     char num[10];      /* a list style's levels: their number format ('1', 'a', ...), 0 for bullets */
 };
 
-static struct {
-    struct odt_style *s;
-    int count, cap;
+struct odt_styles {
+    fz_tree *family[sizeof odt_families / sizeof *odt_families];
     float base;        /* the default paragraph's font size, in points */
-} odt;
+};
 
 /* The XHTML being made: where it goes, and the font size and list here. */
 struct odt_walk {
     fz_buffer *out, *notes;
     fz_archive *zip;
+    const struct odt_styles *styles;
     float size;        /* a factor of the default size */
     const char *list;
     int level, depth;
 };
 
-/* Append escaped text, optionally surrounded by literal markup. */
-static void put_quoted(fz_buffer *b, const char *before, const char *s, const char *after)
+/* Append escaped XML, or a CHM label (sitemap labels keep existing entities). */
+enum quote_mode { QUOTE_XML, QUOTE_CHM_TEXT, QUOTE_CHM_HTML };
+
+static void put_quoted(fz_buffer *b, const char *before, const char *s, const char *after, enum quote_mode mode)
 {
+    size_t n = s ? strlen(s) : 0;
+    if (mode != QUOTE_XML) while (n && isspace((unsigned char)s[n - 1])) n--;
     if (before) fz_append_string(ctx, b, before);
-    for (; s && *s; s++) {
-        if (*s == '&') fz_append_string(ctx, b, "&amp;");
-        else if (*s == '<') fz_append_string(ctx, b, "&lt;");
-        else if (*s == '>') fz_append_string(ctx, b, "&gt;");
-        else if (*s == '"') fz_append_string(ctx, b, "&quot;");
-        else if ((unsigned char)*s >= 0x20 || *s == '\t' || *s == '\n' || *s == '\r') fz_append_byte(ctx, b, *s);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '&' && mode != QUOTE_CHM_HTML) fz_append_string(ctx, b, "&amp;");
+        else if (c == '<') fz_append_string(ctx, b, "&lt;");
+        else if (c == '>') fz_append_string(ctx, b, "&gt;");
+        else if (c == '"' && mode == QUOTE_XML) fz_append_string(ctx, b, "&quot;");
+        else if (c >= 0x20 || c == '\t' || (mode == QUOTE_XML && (c == '\n' || c == '\r'))) fz_append_byte(ctx, b, c);
     }
     if (after) fz_append_string(ctx, b, after);
 }
@@ -1864,24 +1885,17 @@ static void odt_css(char *css, size_t size, const char *prop, const char *v)
     if (n + strlen(prop) + strlen(v) + 3 <= size) snprintf(css + n, size - n, "%s:%s;", prop, v);
 }
 
-/* The last one of that name: content.xml's are after styles.xml's. */
-static const struct odt_style *odt_find(const char *family, const char *name)
-{
-    for (int i = odt.count - 1; name && i >= 0; i--)
-        if (!strcmp(odt.s[i].name, name) && !strcmp(odt.s[i].family, family)) return &odt.s[i];
-    return NULL;
-}
-
 static void odt_walk(const struct odt_walk *parent, fz_xml *x);
 
 /* <name atts style="...">its children</name>: extra, then the element's style
  * of family (none: NULL; named by its text:style-name, a table's by
  * table:style-name); empty: what it holds when it has no children. */
-static void odt_element(struct odt_walk *w, fz_xml *x, const char *name, const char *atts, const char *family,
+static void odt_element(struct odt_walk *w, fz_xml *x, const char *name, const char *atts, enum odt_family family,
                         const char *extra, const char *empty)
 {
-    const char *att = !family ? NULL : strncmp(family, "table", 5) ? "text:style-name" : "table:style-name";
-    const struct odt_style *st = att ? odt_find(family, fz_xml_att(x, att)) : NULL;
+    fz_tree *styles = w->styles->family[family];
+    const char *style = styles ? fz_xml_att(x, family >= ODT_TABLE ? "table:style-name" : "text:style-name") : NULL;
+    const struct odt_style *st = style ? fz_tree_lookup(ctx, styles, style) : NULL;
     float size = w->size;
     fz_append_printf(ctx, w->out, "<%s%s", name, atts);
     if (st || extra) {
@@ -1889,11 +1903,11 @@ static void odt_element(struct odt_walk *w, fz_xml *x, const char *name, const c
         const struct odt_style *chain[17];
         int n = 0, absolute = 0;
         float f = 1;
-        for (; st && n < 17; st = odt_find(st->family, st->parent)) chain[n++] = st;
+        for (; st && n < 17; st = st->parent ? fz_tree_lookup(ctx, styles, st->parent) : NULL) chain[n++] = st;
         while (n) {
             st = chain[--n];
             fz_append_string(ctx, w->out, st->css);
-            if (st->pt > 0) { absolute = 1; f = st->pt / odt.base; }
+            if (st->pt > 0) { absolute = 1; f = st->pt / w->styles->base; }
             else if (st->pct > 0) f *= st->pct;
         }
         float em = absolute ? f / w->size : f;
@@ -1922,7 +1936,7 @@ static void odt_walk(const struct odt_walk *parent, fz_xml *x)
     for (; x; x = fz_xml_next(x)) {
         const char *tag = fz_xml_tag(x), *v;
         fz_buffer *out = w->out;
-        if (!tag) { put_quoted(out, NULL, fz_xml_text(x), NULL); continue; }
+        if (!tag) { put_quoted(out, NULL, fz_xml_text(x), NULL, QUOTE_XML); continue; }
         size_t len = strlen(tag);
         if (!strcmp(tag, "p") || !strcmp(tag, "h")) {
             char name[4] = "p";
@@ -1930,22 +1944,22 @@ static void odt_walk(const struct odt_walk *parent, fz_xml *x)
                 int level = (v = fz_xml_att(x, "text:outline-level")) ? atoi(v) : 1;
                 snprintf(name, sizeof name, "h%d", level < 1 ? 1 : level > 6 ? 6 : level);
             }
-            odt_element(w, x, name, "", "paragraph", NULL, "&#160;"); /* an empty paragraph keeps its line */
-        } else if (!strcmp(tag, "span")) odt_element(w, x, "span", "", "text", NULL, NULL);
+            odt_element(w, x, name, "", ODT_PARAGRAPH, NULL, "&#160;"); /* an empty paragraph keeps its line */
+        } else if (!strcmp(tag, "span")) odt_element(w, x, "span", "", ODT_TEXT, NULL, NULL);
         else if (!strcmp(tag, "a") && (v = fz_xml_att(x, "xlink:href"))) {
-            put_quoted(out, "<a href=\"", v, "\">"); odt_walk(w, fz_xml_down(x)); fz_append_string(ctx, out, "</a>");
+            put_quoted(out, "<a href=\"", v, "\">", QUOTE_XML); odt_walk(w, fz_xml_down(x)); fz_append_string(ctx, out, "</a>");
         } else if (!strcmp(tag, "s")) {
             int n = (v = fz_xml_att(x, "text:c")) ? atoi(v) : 1;
             for (int i = 0; i < (n < 1 ? 1 : n > 1000 ? 1000 : n); i++) fz_append_string(ctx, out, "&#160;");
         } else if (!strcmp(tag, "tab")) fz_append_string(ctx, out, "&#160;&#160;&#160;&#160;"); /* as Okular */
         else if (!strcmp(tag, "line-break")) fz_append_string(ctx, out, "<br/>");
         else if ((!strcmp(tag, "bookmark") || !strcmp(tag, "bookmark-start")) && (v = fz_xml_att(x, "text:name")))
-            put_quoted(out, "<a id=\"", v, "\"></a>");
+            put_quoted(out, "<a id=\"", v, "\"></a>", QUOTE_XML);
         else if (!strcmp(tag, "list")) {
             struct odt_walk in = *w;
             in.list = (v = fz_xml_att(x, "text:style-name")) ? v : w->list;
             in.level = w->level + 1;
-            const struct odt_style *st = odt_find("list", in.list);
+            const struct odt_style *st = in.list ? fz_tree_lookup(ctx, w->styles->family[ODT_LIST], in.list) : NULL;
             char f = st && in.level <= 10 ? st->num[in.level - 1] : 0;
             if (f) fz_append_printf(ctx, out, "<ol style=\"list-style-type:%s\">", f == 'a' ? "lower-alpha" : f == 'A' ? "upper-alpha" :
                                     f == 'i' ? "lower-roman" : f == 'I' ? "upper-roman" : "decimal");
@@ -1958,15 +1972,15 @@ static void odt_walk(const struct odt_walk *parent, fz_xml *x)
                 fz_append_string(ctx, out, "</li>");
             }
             fz_append_string(ctx, out, f ? "</ol>" : "</ul>");
-        } else if (!strcmp(tag, "table")) odt_element(w, x, "table", "", "table", "border-collapse:collapse;", NULL);
-        else if (!strcmp(tag, "table-row")) odt_element(w, x, "tr", "", NULL, NULL, NULL);
+        } else if (!strcmp(tag, "table")) odt_element(w, x, "table", "", ODT_TABLE, "border-collapse:collapse;", NULL);
+        else if (!strcmp(tag, "table-row")) odt_element(w, x, "tr", "", ODT_NO_STYLE, NULL, NULL);
         else if (!strcmp(tag, "table-cell")) {
             char span[48] = "";
             int cols = (v = fz_xml_att(x, "table:number-columns-spanned")) ? atoi(v) : 1;
             int rows = (v = fz_xml_att(x, "table:number-rows-spanned")) ? atoi(v) : 1;
             if (cols > 1 && cols < 1000) snprintf(span, sizeof span, " colspan=\"%d\"", cols);
             if (rows > 1 && rows < 1000) snprintf(span + strlen(span), sizeof span - strlen(span), " rowspan=\"%d\"", rows);
-            odt_element(w, x, "td", span, "table-cell", NULL, NULL);
+            odt_element(w, x, "td", span, ODT_CELL, NULL, NULL);
         } else if (!strcmp(tag, "frame")) {
             char css[160] = "";
             odt_css(css, sizeof css, "width", fz_xml_att(x, "svg:width"));
@@ -1982,7 +1996,7 @@ static void odt_walk(const struct odt_walk *parent, fz_xml *x)
                 const char *href = fz_xml_att(c, "xlink:href"), *data = binary ? fz_xml_text(binary) : NULL;
                 if (href && w->zip && ext_is(extension(href), "png jpg jpeg jpe gif bmp tif tiff jp2 jpx jxr svg") &&
                     fz_has_archive_entry(ctx, w->zip, href)) {
-                    put_quoted(out, "<img alt=\"\" src=\"", href, "");
+                    put_quoted(out, "<img alt=\"\" src=\"", href, "", QUOTE_XML);
                 } else if (data) {
                     char head[16];
                     int n = 0;
@@ -2004,11 +2018,11 @@ static void odt_walk(const struct odt_walk *parent, fz_xml *x)
             fz_xml *citation = fz_xml_find_down(x, "note-citation");
             if (citation) citation = fz_xml_down(citation);
             const char *cit = citation ? fz_xml_text(citation) : NULL;
-            put_quoted(out, "<sup>", cit ? cit : "*", "</sup>");
+            put_quoted(out, "<sup>", cit ? cit : "*", "</sup>", QUOTE_XML);
             if (w->notes) {
                 struct odt_walk in = *w;
                 in.out = w->notes; in.notes = NULL; in.size = 1;
-                put_quoted(w->notes, "<div><sup>", cit ? cit : "*", "</sup>");
+                put_quoted(w->notes, "<div><sup>", cit ? cit : "*", "</sup>", QUOTE_XML);
                 fz_xml *body = fz_xml_find_down(x, "note-body");
                 if (body) odt_walk(&in, fz_xml_down(body));
                 fz_append_string(ctx, w->notes, "</div>");
@@ -2027,8 +2041,8 @@ static void open_odt(const char *path, int flat)
     fz_xml *content = NULL, *styles = NULL, *meta = NULL;
     fz_buffer *raw = NULL, *html = NULL, *notes = NULL;
     fz_stream *stm = NULL;
-    fz_var(zip); fz_var(content); fz_var(styles); fz_var(meta); fz_var(raw); fz_var(html); fz_var(notes); fz_var(stm);
-    odt.base = 12; odt.count = 0;
+    struct odt_styles odt = { .base = 12 };
+    fz_var(zip); fz_var(content); fz_var(styles); fz_var(meta); fz_var(raw); fz_var(html); fz_var(notes); fz_var(stm); fz_var(odt);
     fz_try(ctx) {
         if (flat) {
             raw = fz_read_file(ctx, path);
@@ -2057,21 +2071,27 @@ static void open_odt(const char *path, int flat)
         /* Named styles in precedence order; the default paragraph style supplies the base size. */
         for (size_t k = 0; k < sizeof stylesets / sizeof *stylesets; k++)
             for (fz_xml *x = stylesets[k] ? fz_xml_down(stylesets[k]) : NULL; x; x = fz_xml_next(x)) {
-                const char *family;
+                enum odt_family family = ODT_NO_STYLE;
                 int defaults = fz_xml_is_tag(x, "default-style");
-                if (fz_xml_is_tag(x, "style")) family = fz_xml_att(x, "style:family");
-                else if (fz_xml_is_tag(x, "list-style")) family = "list";
-                else if (defaults && fz_xml_att_eq(x, "style:family", "paragraph")) family = "paragraph";
-                else continue;
+                if (fz_xml_is_tag(x, "style")) {
+                    const char *name = fz_xml_att(x, "style:family");
+                    for (size_t j = 1; name && j < sizeof odt_families / sizeof *odt_families; j++)
+                        if (!strcmp(name, odt_families[j])) { family = j; break; }
+                } else if (fz_xml_is_tag(x, "list-style")) family = ODT_LIST;
+                else if (defaults && fz_xml_att_eq(x, "style:family", "paragraph")) family = ODT_PARAGRAPH;
+                if (!family) continue;
                 struct odt_style *st = NULL;
                 if (!defaults) {
                     const char *name = fz_xml_att(x, "style:name");
                     if (!name) continue;
-                    void *items = odt.s;
-                    fz_grow(ctx, &items, &odt.cap, odt.count, sizeof *odt.s);
-                    odt.s = items;
-                    st = &odt.s[odt.count++];
-                    *st = (struct odt_style){ .family = family ? family : "", .name = name, .parent = fz_xml_att(x, "style:parent-style-name") };
+                    fz_tree **root = &odt.family[family];
+                    st = fz_tree_lookup(ctx, *root, name);
+                    if (!st) {
+                        st = fz_malloc_struct(ctx, struct odt_style);
+                        fz_try(ctx) *root = fz_tree_insert(ctx, *root, name, st);
+                        fz_catch(ctx) { fz_free(ctx, st); fz_rethrow(ctx); }
+                    }
+                    *st = (struct odt_style){ .parent = fz_xml_att(x, "style:parent-style-name") };
                 }
                 for (fz_xml *p = defaults ? fz_xml_find_down(x, "text-properties") : fz_xml_down(x); p; p = fz_xml_next(p)) {
                     const char *size = fz_xml_att(p, "fo:font-size");
@@ -2086,7 +2106,7 @@ static void open_odt(const char *path, int flat)
                     if (defaults) { if (pt > 0) odt.base = pt; break; }
                     const char *tag = fz_xml_tag(p);
                     if (!tag) continue;
-                    if (!strcmp(st->family, "list")) {
+                    if (family == ODT_LIST) {
                         const char *l = fz_xml_att(p, "text:level"), *f = fz_xml_att(p, "style:num-format");
                         int level = l ? atoi(l) : 0;
                         if (level >= 1 && level <= 10 && !strcmp(tag, "list-level-style-number")) st->num[level - 1] = f && *f ? f[0] : '1';
@@ -2114,12 +2134,10 @@ static void open_odt(const char *path, int flat)
         fz_xml *metadata = mroot ? fz_xml_find_down(mroot, "meta") : NULL, *title = metadata ? fz_xml_find_down(metadata, "title") : NULL;
         if (title) title = fz_xml_down(title);
         put_quoted(html, "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>",
-                   title ? fz_xml_text(title) : NULL, "</title></head><body>");
-        struct odt_walk w = { html, notes, zip, 1, NULL, 0, 0 };
+                   title ? fz_xml_text(title) : NULL, "</title></head><body>", QUOTE_XML);
+        struct odt_walk w = { html, notes, zip, &odt, 1, NULL, 0, 0 };
         odt_walk(&w, fz_xml_down(text));
-        unsigned char *ns;
-        size_t nn = fz_buffer_storage(ctx, notes, &ns);
-        if (nn) { fz_append_string(ctx, html, "<hr/>"); fz_append_data(ctx, html, ns, nn); }
+        if (fz_buffer_storage(ctx, notes, NULL)) { fz_append_string(ctx, html, "<hr/>"); fz_append_buffer(ctx, html, notes); }
         fz_append_string(ctx, html, "</body></html>");
         stm = fz_open_buffer(ctx, html);
         /* Its pictures are read from the zip as the pages are laid out. */
@@ -2127,11 +2145,11 @@ static void open_odt(const char *path, int flat)
     }
     fz_always(ctx) {
         fz_drop_stream(ctx, stm); fz_drop_buffer(ctx, html); fz_drop_buffer(ctx, notes); fz_drop_buffer(ctx, raw);
-        fz_free(ctx, odt.s); odt.s = NULL; odt.count = odt.cap = 0;
+        for (size_t i = 1; i < sizeof odt_families / sizeof *odt_families; i++) fz_drop_tree(ctx, odt.family[i], fz_free);
         fz_drop_xml(ctx, meta); fz_drop_xml(ctx, styles); fz_drop_xml(ctx, content); fz_drop_archive(ctx, zip);
     }
     fz_catch(ctx) fz_rethrow(ctx);
-    snprintf(format, sizeof format, "%s", "OpenDocument text"); has_text = 1;
+    base_copy_z(format, sizeof format, "OpenDocument text"); has_text = 1;
 }
 
 /* CHM, as Okular's chm generator shows it (generator_chm.cpp, ebook_chm.cpp):
@@ -2153,8 +2171,8 @@ typedef struct {
 } chm_archive;
 
 struct chm_entry {
-    int level;
-    char *name;            /* XML text */
+    int level, html;
+    char *name;            /* raw label, with entities if html */
     char *path, *frag;     /* the page (NULL: none) and the place on it */
 };
 
@@ -2170,12 +2188,12 @@ struct chm_book {
 /* name ("dir/file", or "/dir/file") in the CHM: its unit in *ui. */
 static int chm_find(struct chmFile *h, const char *name, struct chmUnitInfo *ui)
 {
+    struct chmUnitInfo unused;
     char path[CHM_MAX_PATHLEN + 1];
     return snprintf(path, sizeof path, "/%s", name + (name[0] == '/')) < (int)sizeof path &&
-           chm_resolve_object(h, path, ui) == CHM_RESOLVE_SUCCESS;
+           chm_resolve_object(h, path, ui ? ui : &unused) == CHM_RESOLVE_SUCCESS;
 }
 
-/* A file of the CHM, or NULL if it has none. */
 static fz_buffer *chm_read(struct chmFile *h, const char *name)
 {
     struct chmUnitInfo ui;
@@ -2193,8 +2211,7 @@ static fz_buffer *chm_read(struct chmFile *h, const char *name)
 static int chm_has_entry(fz_context *c, fz_archive *a, const char *name)
 {
     (void)c;
-    struct chmUnitInfo ui;
-    return chm_find(((chm_archive *)a)->chm, name, &ui);
+    return chm_find(((chm_archive *)a)->chm, name, NULL);
 }
 
 static fz_buffer *chm_read_entry(fz_context *c, fz_archive *a, const char *name)
@@ -2233,17 +2250,15 @@ static fz_buffer *chm_read_entry(fz_context *c, fz_archive *a, const char *name)
             }
             if (pass) break;
             char enc[64] = "";
-            if (n >= 2 && (!memcmp(s, "\xFF\xFE", 2) || !memcmp(s, "\xFE\xFF", 2))) snprintf(enc, sizeof enc, "UTF-16");
-            else if (n >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3)) snprintf(enc, sizeof enc, "UTF-8");
-            else if (at) {
+            if (at) {
                 at += strspn(at, "\"' ");
                 size_t k = 0;
                 while (k + 1 < sizeof enc && at[k] && (isalnum((unsigned char)at[k]) || strchr("-_.:", at[k]))) k++;
                 memcpy(enc, at, k);
             }
-            if (!enc[0] && base_utf8_valid(s, n)) break;
+            if (!enc[0] && !(n >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3)) && base_utf8_valid(s, n)) break;
             u = fz_new_buffer(ctx, n * 2 + 16);
-            put_text(u, s, n, enc, arch->cp);
+            put_text(u, s, n, enc, arch->cp, 0);
         }
     }
     fz_catch(ctx) { fz_drop_buffer(ctx, u); fz_drop_buffer(ctx, b); fz_rethrow(ctx); }
@@ -2265,22 +2280,12 @@ static void chm_drop_archive(fz_context *c, fz_archive *a)
 static void chm_add(struct chm_book *bk, int level, const char *name, int html, const char *url)
 {
     while (isspace((unsigned char)*name)) name++;
-    size_t len = strlen(name);
-    while (len && isspace((unsigned char)name[len - 1])) len--;
-    if (!len) return;
-    void *items = bk->toc;
-    fz_grow(ctx, &items, &bk->tcap, bk->ntoc, sizeof *bk->toc);
-    bk->toc = items;
+    if (!*name) return;
+    bk->toc = fz_grow(ctx, bk->toc, &bk->tcap, bk->ntoc, sizeof *bk->toc);
     struct chm_entry *e = &bk->toc[bk->ntoc++];
     memset(e, 0, sizeof *e);
-    e->level = level;
-    char *x = e->name = fz_malloc(ctx, len * 5 + 1);
-    for (size_t i = 0; i < len; i++) {
-        const char *v = name[i] == '<' ? "&lt;" : name[i] == '>' ? "&gt;" : name[i] == '&' && !html ? "&amp;" : NULL;
-        if (v) x = stpcpy(x, v);
-        else if ((unsigned char)name[i] >= 0x20 || name[i] == '\t') *x++ = name[i];
-    }
-    *x = '\0';
+    e->level = level; e->html = html;
+    e->name = fz_strdup(ctx, name);
     while (url && *url == '/') url++;
     if (url && *url && !strstr(url, "://") && strncasecmp(url, "mailto:", 7) && strncasecmp(url, "javascript:", 11)) {
         const char *hash = strchr(url, '#');
@@ -2329,10 +2334,10 @@ static int chm_btoc(struct chm_book *bk, fz_buffer **t, fz_buffer **scratch, uin
                 name = (const char *)strings + title_off;
             }
             fz_clear_buffer(ctx, scratch[0]);
-            put_text(scratch[0], (const unsigned char *)name, strlen(name), NULL, bk->cp);
+            put_text(scratch[0], (const unsigned char *)name, strlen(name), NULL, bk->cp, 0);
             if (url) {
                 fz_clear_buffer(ctx, scratch[1]);
-                put_text(scratch[1], (const unsigned char *)url, strlen(url), NULL, bk->cp);
+                put_text(scratch[1], (const unsigned char *)url, strlen(url), NULL, bk->cp, 0);
                 url = fz_string_from_buffer(ctx, scratch[1]);
             }
             chm_add(bk, level, fz_string_from_buffer(ctx, scratch[0]), 0, url);
@@ -2351,9 +2356,7 @@ static int chm_list(struct chmFile *h, struct chmUnitInfo *ui, void *opaque)
     (void)h;
     struct chm_book *bk = opaque;
     fz_try(ctx) {
-        void *items = bk->files;
-        fz_grow(ctx, &items, &bk->fcap, bk->nfiles, sizeof *bk->files);
-        bk->files = items;
+        bk->files = fz_grow(ctx, bk->files, &bk->fcap, bk->nfiles, sizeof *bk->files);
         bk->files[bk->nfiles] = fz_strdup(ctx, ui->path);
         bk->nfiles++;
     }
@@ -2415,11 +2418,10 @@ static void open_chm(const char *path)
         bk.cp = ((chm_archive *)chm)->cp = cp;
         if (!chm_enumerate(h, CHM_ENUMERATE_NORMAL | CHM_ENUMERATE_FILES, chm_list, &bk))
             fz_throw(ctx, FZ_ERROR_FORMAT, "cannot list the files of this CHM file");
-        struct chmUnitInfo ui;
-        if (!topics[0] && hhc[0] && chm_find(h, hhc, &ui)) memcpy(topics, hhc, sizeof topics);
-        if (!topics[0] && chm_find(h, "toc.hhc", &ui)) snprintf(topics, sizeof topics, "toc.hhc");
+        if (!topics[0] && hhc[0] && chm_find(h, hhc, NULL)) base_copy_z(topics, sizeof topics, hhc);
+        if (!topics[0] && chm_find(h, "toc.hhc", NULL)) base_copy_z(topics, sizeof topics, "toc.hhc");
         for (int i = 0; !topics[0] && i < bk.nfiles; i++)
-            if (ext_is(extension(bk.files[i]), "hhc")) snprintf(topics, sizeof topics, "%s", bk.files[i]);
+            if (ext_is(extension(bk.files[i]), "hhc")) base_copy_z(topics, sizeof topics, bk.files[i]);
         fz_drop_buffer(ctx, b); b = NULL;
         int all = 1;
         for (size_t i = 0; i < 5; i++) all &= (t[i] = chm_read(h, tables[i])) != NULL;
@@ -2431,7 +2433,7 @@ static void open_chm(const char *path)
         }
         if (!bk.ntoc && topics[0] && (b = chm_read(h, topics))) {
             n = fz_buffer_storage(ctx, b, &s);
-            fz_clear_buffer(ctx, scratch[0]); put_text(scratch[0], s, n, NULL, bk.cp);
+            fz_clear_buffer(ctx, scratch[0]); put_text(scratch[0], s, n, NULL, bk.cp, 0);
             char name[1024] = "", url[1024] = "";
             int depth = 0, root = -1, in = 0;
             for (const char *p = fz_string_from_buffer(ctx, scratch[0]); (p = strchr(p, '<')) != NULL;) {
@@ -2472,8 +2474,8 @@ static void open_chm(const char *path)
                         if (found != a + 1) break;
                     }
                     if (found == 2) {
-                        if ((!strcasecmp(param, "name") || !strcasecmp(param, "keyword")) && value[0]) snprintf(name, sizeof name, "%s", value);
-                        else if (!strcasecmp(param, "local") && !url[0]) snprintf(url, sizeof url, "%s", value);
+                        if ((!strcasecmp(param, "name") || !strcasecmp(param, "keyword")) && value[0]) base_copy_z(name, sizeof name, value);
+                        else if (!strcasecmp(param, "local") && !url[0]) base_copy_z(url, sizeof url, value);
                     }
                 } else if (w == 2 && !strncasecmp(tag, "ul", 2)) { if (depth < 256) depth++; }
                 else if (w == 3 && !strncasecmp(tag, "/ul", 3)) { if (--depth < (root < 0 ? 0 : root)) depth = root < 0 ? 0 : root; }
@@ -2487,7 +2489,7 @@ static void open_chm(const char *path)
         pages = fz_malloc_array(ctx, candidates, const char *);
         for (size_t i = 0; i < candidates; i++) {
             const char *p = i < (size_t)ntoc ? bk.toc[i].path : i == (size_t)ntoc ? hp : bk.files[i - ntoc - 1] + 1;
-            if (!p || (i >= (size_t)ntoc && !ext_is(extension(p), "htm html")) || (i <= (size_t)ntoc && !chm_find(h, p, &ui))) continue;
+            if (!p || (i >= (size_t)ntoc && !ext_is(extension(p), "htm html")) || (i <= (size_t)ntoc && !chm_find(h, p, NULL))) continue;
             char key[CHM_MAX_PATHLEN + 1];
             size_t j = 0;
             for (; p[j] && j + 1 < sizeof key; j++) key[j] = (char)tolower((unsigned char)p[j]);
@@ -2501,8 +2503,8 @@ static void open_chm(const char *path)
         fz_append_string(ctx, opf, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" "
                          "version=\"2.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">");
         if (chm_title[0]) {
-            fz_clear_buffer(ctx, scratch[0]); put_text(scratch[0], (const unsigned char *)chm_title, strlen(chm_title), NULL, bk.cp);
-            put_quoted(opf, "<dc:title>", fz_string_from_buffer(ctx, scratch[0]), "</dc:title>");
+            fz_clear_buffer(ctx, scratch[0]); put_text(scratch[0], (const unsigned char *)chm_title, strlen(chm_title), NULL, bk.cp, 0);
+            put_quoted(opf, "<dc:title>", fz_string_from_buffer(ctx, scratch[0]), "</dc:title>", QUOTE_XML);
         }
         fz_append_string(ctx, opf, "</metadata><manifest><item id=\"ncx\" href=\"" CHM_NCX "\" media-type=\"application/x-dtbncx+xml\"/>");
         ncx = fz_new_buffer(ctx, 1024 + (size_t)ntoc * 128);
@@ -2516,7 +2518,8 @@ static void open_chm(const char *path)
                 struct chm_entry *entry = &bk.toc[i - chm_pages];
                 int level = entry->level < open ? entry->level : open;
                 for (; open > level; open--) fz_append_string(ctx, ncx, "</navPoint>");
-                fz_append_printf(ctx, ncx, "<navPoint><navLabel><text>%s</text></navLabel><content src=\"", entry->name);
+                put_quoted(ncx, "<navPoint><navLabel><text>", entry->name, "</text></navLabel><content src=\"",
+                           entry->html ? QUOTE_CHM_HTML : QUOTE_CHM_TEXT);
                 out = ncx; suffix = "\"/>"; parts[0] = entry->path; parts[1] = entry->frag; open++;
             }
             for (int j = 0; j < 2 && parts[j]; j++) {
@@ -2555,7 +2558,7 @@ static void open_chm(const char *path)
         fz_free(ctx, bk.files);
     }
     fz_catch(ctx) fz_rethrow(ctx);
-    snprintf(format, sizeof format, "%s", "CHM"); has_text = 1;
+    base_copy_z(format, sizeof format, "CHM"); has_text = 1;
 }
 
 /* The rest of OPEN, once the document is readable: the reply. */
@@ -2582,8 +2585,7 @@ static void finish_open(struct view_reply *r)
         embedded(-1, &count, NULL);
         if (count) r->flags |= VIEW_HAS_EMBEDDED;
     } else if (kind == DJVU) {
-        miniexp_t e;
-        while ((e = ddjvu_document_get_outline(djvu_doc)) == miniexp_dummy) djvu_messages(1);
+        miniexp_t e = djvu_expr(VIEW_OUTLINE, 0);
         if (miniexp_consp(e) && miniexp_consp(miniexp_cdr(e))) r->flags |= VIEW_HAS_OUTLINE;
         ddjvu_miniexp_release(djvu_doc, e);
     } else if (kind == PS) {
@@ -2607,8 +2609,8 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
     fz_var(path);
     close_document();
     open_w = q->ax; open_h = q->ay; open_em = q->bx;
-    snprintf(name, sizeof name, "%s", path);
-    snprintf(open_path, sizeof open_path, "%s", path);
+    base_copy_z(open_path, sizeof open_path, path);
+    base_copy_z(name, sizeof name, open_path);
     copy_text(title, sizeof title, basename(path), 1);
     /* Not blocking on a FIFO someone named. */
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
@@ -2633,7 +2635,7 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
         while (ok) {
             la_ssize_t got = archive_read_data(a, chunk, sizeof chunk);
             if (got == 0) break;
-            if (got < 0 || (total += (uint64_t)got) > MAX_UNPACKED || write(ufd, chunk, (size_t)got) != got) ok = 0;
+            if (got < 0 || (total += (uint64_t)got) > MAX_UNPACKED || base_write_all(ufd, chunk, (size_t)got, 0) < 0) ok = 0;
         }
         if (!ok) {
             say("cannot unpack %s: %s", path, archive_error_string(a) ? archive_error_string(a) : total > MAX_UNPACKED ? "too large" : strerror(errno));
@@ -2654,6 +2656,7 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
     /* Pick a generator by the file's type, as Okular does. */
     size_t un = (size_t)n;
     const char *e = extension(name);
+    int fb2 = strlen(name) > 8 && !strcasecmp(name + strlen(name) - 8, ".fb2.zip");
     /* OpenDocument, OpenRaster and Krita identify themselves by a stored
      * first entry named mimetype, immediately followed by the next header. */
     enum { ZIP_OTHER, ZIP_ODT, ZIP_IMAGE } zip_type = ZIP_OTHER;
@@ -2677,9 +2680,8 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
     else if (un >= 2 && m[0] == 0xF7 && m[1] == 0x02) open_special(path, r, MUPDF);
     else if ((un >= 6 && !memcmp(m, "Rar!\x1A\x07", 6)) || (un >= 6 && !memcmp(m, "7z\xBC\xAF\x27\x1C", 6)))
         open_comic(path, COMIC_LIBARCHIVE, q->mode);
-    else if (zip_type == ZIP_IMAGE || ext_is(e, "ora kra krz") ||
-             (zip_type == ZIP_OTHER && strlen(name) > 8 && !strcasecmp(name + strlen(name) - 8, ".fb2.zip"))) {
-        int fb2 = zip_type != ZIP_IMAGE && !ext_is(e, "ora kra krz");
+    else if (zip_type == ZIP_IMAGE || ext_is(e, "ora kra krz") || (zip_type == ZIP_OTHER && fb2)) {
+        fb2 = zip_type != ZIP_IMAGE && fb2;
         fz_archive *zip = fz_open_archive(ctx, path);
         fz_buffer *b = NULL;
         fz_var(b);
@@ -2694,7 +2696,7 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
         }
         fz_always(ctx) { fz_drop_buffer(ctx, b); fz_drop_archive(ctx, zip); }
         fz_catch(ctx) fz_rethrow(ctx);
-        snprintf(format, sizeof format, "%s", fb2 ? "FictionBook" : "Image"); has_text = fb2;
+        base_copy_z(format, sizeof format, fb2 ? "FictionBook" : "Image"); has_text = fb2;
     } else if (zip_type == ZIP_ODT || ext_is(e, "odt")) open_odt(path, 0);
     else if (ext_is(e, "fodt") || (un >= 5 && !memcmp(m, "<?xml", 5) && memmem(m, un, "office:mimetype=\"" ODT_TYPE "\"", sizeof "office:mimetype=\"" ODT_TYPE "\"" - 1)))
         open_odt(path, 1);
@@ -2716,10 +2718,8 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
             if (h == &md_document_handler && !md) h = &txt_document_handler;
             if (md && data_fd < 0) {
                 char folder[PATH_MAX];
-                snprintf(folder, sizeof folder, "%s", path);
-                char *slash = strrchr(folder, '/');
-                if (slash) *slash = '\0';
-                dir = fz_open_directory(ctx, slash ? (*folder ? folder : "/") : ".");
+                if (base_path_parent(path, folder, sizeof folder) < 0) throw_errno(errno, "cannot resolve the Markdown directory");
+                dir = fz_open_directory(ctx, folder);
                 doc = fz_open_document_with_stream_and_dir(ctx, "text/markdown", stm, dir);
             } else if (h && h != &cbz_document_handler && h != &txt_document_handler) {
                 doc = data_fd < 0 ? fz_open_document(ctx, path) : fz_open_document_with_stream(ctx, md ? "text/markdown" : name, stm);
@@ -2740,23 +2740,23 @@ static void op_open(const struct view_request *q, struct view_reply *r, struct o
                     int found = fz_lookup_metadata(ctx, doc, FZ_META_FORMAT, v, sizeof v) > 0;
                     label = has_text ? (found ? v : "Document") : (found && !strcmp(v, "TIFF") ? "TIFF" : "Image");
                 }
-                snprintf(format, sizeof format, "%s", label);
+                base_copy_z(format, sizeof format, label);
             }
         }
         fz_always(ctx) { fz_drop_archive(ctx, dir); fz_drop_stream(ctx, stm); }
         fz_catch(ctx) fz_rethrow(ctx);
-        if (doc) {
-            /* MuPDF's own. */
-        } else if (h == &cbz_document_handler) open_comic(path, COMIC_MUPDF, q->mode);
-        else if (h == &txt_document_handler) open_converted(path, name, CONV_TEXT);
-        else if (ext_is(e, "ps eps")) open_special(path, r, PS);
-        else if (ext_is(e, "djvu djv")) open_special(path, r, DJVU);
-        else if (ext_is(e, "dvi")) open_special(path, r, MUPDF);
-        else if (ext_is(e, VIEW_ARCHIVE_EXTS)) open_comic(path, COMIC_LIBARCHIVE, q->mode);
-        else if (magick_coder(NULL, 0, e)) open_converted(path, name, CONV_IMAGE);
-        else if ((un >= 2 && (!memcmp(m, "\xFF\xFE", 2) || !memcmp(m, "\xFE\xFF", 2))) || (un > 0 && !memchr(m, 0, un)))
-            open_converted(path, name, CONV_TEXT);
-        else fail(r, ENOTSUP, "Unknown file type");
+        if (!doc) {
+            if (h == &cbz_document_handler) open_comic(path, COMIC_MUPDF, q->mode);
+            else if (h == &txt_document_handler) open_converted(path, name, CONV_TEXT);
+            else if (ext_is(e, "ps eps")) open_special(path, r, PS);
+            else if (ext_is(e, "djvu djv")) open_special(path, r, DJVU);
+            else if (ext_is(e, "dvi")) open_special(path, r, MUPDF);
+            else if (ext_is(e, VIEW_ARCHIVE_EXTS)) open_comic(path, COMIC_LIBARCHIVE, q->mode);
+            else if (magick_coder(NULL, 0, e)) open_converted(path, name, CONV_IMAGE);
+            else if ((un >= 2 && (uget(m, 2, 0) == 0xFFFE || uget(m, 2, 0) == 0xFEFF)) || (un > 0 && !memchr(m, 0, un)))
+                open_converted(path, name, CONV_TEXT);
+            else fail(r, ENOTSUP, "Unknown file type");
+        }
     }
     if (kind == MUPDF && !doc && !r->status) fail(r, EINVAL, "Cannot open this file");
     if (kind == MUPDF && doc && fz_needs_password(ctx, doc)) {
@@ -2915,55 +2915,54 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
 {
     switch (q->op) {
     case VIEW_INFO: {
-        float pw, ph;
         o->buf = fz_new_buffer(ctx, 1024);
         put_info(o->buf, "Format", format);
-        if (kind == MUPDF) {
-            static const char *const keys[][2] = {
-                { "Title", FZ_META_INFO_TITLE }, { "Author", FZ_META_INFO_AUTHOR }, { "Subject", FZ_META_INFO_SUBJECT },
-                { "Keywords", FZ_META_INFO_KEYWORDS }, { "Creator", FZ_META_INFO_CREATOR }, { "Producer", FZ_META_INFO_PRODUCER },
-                { "Created", FZ_META_INFO_CREATIONDATE }, { "Modified", FZ_META_INFO_MODIFICATIONDATE }, { "Encryption", FZ_META_ENCRYPTION },
-            };
-            char v[1024], d[64];
+        static const struct { const char *label, *pdf, *djvu; const char *(*ps)(SpectreDocument *); int date; } keys[] = {
+            { "Title", FZ_META_INFO_TITLE, "title", spectre_document_get_title, 0 },
+            { "Author", FZ_META_INFO_AUTHOR, "author", spectre_document_get_for, 0 },
+            { "Subject", FZ_META_INFO_SUBJECT, "subject", NULL, 0 },
+            { "Keywords", FZ_META_INFO_KEYWORDS, "keywords", NULL, 0 },
+            { "Creator", FZ_META_INFO_CREATOR, "creator", spectre_document_get_creator, 0 },
+            { "Producer", FZ_META_INFO_PRODUCER, "producer", NULL, 0 },
+            { "Created", FZ_META_INFO_CREATIONDATE, "creationdate", spectre_document_get_creation_date, 1 },
+            { "Modified", FZ_META_INFO_MODIFICATIONDATE, "moddate", NULL, 1 },
+            { "Encryption", FZ_META_ENCRYPTION, NULL, NULL, 0 },
+            { "Document type", NULL, NULL, spectre_document_get_format, 0 },
+        };
+        miniexp_t anno = kind == DJVU ? djvu_expr(VIEW_INFO, 0) : miniexp_nil;
+        miniexp_t *names = kind == DJVU ? ddjvu_anno_get_metadata_keys(anno) : NULL;
+        char v[1024], date[64];
+        fz_try(ctx) {
             for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
-                if (fz_lookup_metadata(ctx, doc, keys[i][1], v, sizeof v) <= 0 || !v[0]) continue;
-                if (!strcmp(keys[i][0], "Created") || !strcmp(keys[i][0], "Modified")) { format_pdf_date(d, sizeof d, v); put_info(o->buf, keys[i][0], d); }
-                else put_info(o->buf, keys[i][0], v);
+                if (kind == MUPDF && keys[i].pdf && fz_lookup_metadata(ctx, doc, keys[i].pdf, v, sizeof v) > 0) {
+                    if (keys[i].date && v[0]) format_pdf_date(date, sizeof date, v);
+                    put_info(o->buf, keys[i].label, keys[i].date && v[0] ? date : v);
+                } else if (kind == DJVU && keys[i].djvu) {
+                    for (int k = 0; names && names[k]; k++)
+                        if (!strcasecmp(miniexp_to_name(names[k]), keys[i].djvu)) put_info(o->buf, keys[i].label, ddjvu_anno_get_metadata(anno, names[k]));
+                } else if (kind == PS && keys[i].ps) put_info(o->buf, keys[i].label, keys[i].ps(ps));
             }
-            if (fz_lookup_metadata(ctx, doc, FZ_META_FORMAT, v, sizeof v) > 0 && strcmp(v, format)) put_info(o->buf, "Version", v);
-        } else if (kind == DJVU) {
-            static const char *const keys[][2] = {
-                { "title", "Title" }, { "author", "Author" }, { "subject", "Subject" }, { "keywords", "Keywords" },
-                { "creator", "Creator" }, { "producer", "Producer" }, { "creationdate", "Created" }, { "moddate", "Modified" },
-            };
-            miniexp_t anno;
-            while ((anno = ddjvu_document_get_anno(djvu_doc, 1)) == miniexp_dummy) djvu_messages(1);
-            miniexp_t *names = ddjvu_anno_get_metadata_keys(anno);
-            for (size_t k = 0; k < sizeof keys / sizeof *keys; k++)
-                for (int i = 0; names && names[i]; i++)
-                    if (!strcasecmp(miniexp_to_name(names[i]), keys[k][0])) put_info(o->buf, keys[k][1], ddjvu_anno_get_metadata(anno, names[i]));
-            free(names); ddjvu_miniexp_release(djvu_doc, anno);
-            fz_append_printf(ctx, o->buf, "Resolution\t%d dpi\n", djvu_info(0).dpi);
-        } else if (kind == PS) {
-            put_info(o->buf, "Title", spectre_document_get_title(ps)); put_info(o->buf, "Author", spectre_document_get_for(ps));
-            put_info(o->buf, "Creator", spectre_document_get_creator(ps)); put_info(o->buf, "Created", spectre_document_get_creation_date(ps));
-            put_info(o->buf, "Document type", spectre_document_get_format(ps));
-            if (spectre_document_get_language_level(ps) > 0) fz_append_printf(ctx, o->buf, "Language level\t%d\n", spectre_document_get_language_level(ps));
         }
+        fz_always(ctx) { free(names); if (kind == DJVU) ddjvu_miniexp_release(djvu_doc, anno); }
+        fz_catch(ctx) fz_rethrow(ctx);
+        if (kind == MUPDF && fz_lookup_metadata(ctx, doc, FZ_META_FORMAT, v, sizeof v) > 0 && strcmp(v, format)) put_info(o->buf, "Version", v);
+        if (kind == DJVU) fz_append_printf(ctx, o->buf, "Resolution\t%d dpi\n", djvu_info(0).dpi);
+        int level = kind == PS ? spectre_document_get_language_level(ps) : 0;
+        if (level > 0) fz_append_printf(ctx, o->buf, "Language level\t%d\n", level);
         fz_append_printf(ctx, o->buf, "Pages\t%d\n", npages);
+        float pw, ph;
         page_size(0, &pw, &ph, 0);
         fz_append_printf(ctx, o->buf, "Page size\t%.0f x %.0f points (%.0f x %.0f mm)\n", pw, ph, pw * 25.4f / 72, ph * 25.4f / 72);
         pdf_document *pdf = kind == MUPDF ? pdf_specifics(ctx, doc) : NULL;
         if (pdf) {
-            struct seen s = { 0 };
-            fz_var(s);
+            pdf_mark_bits *seen = pdf_new_mark_bits(ctx, pdf);
             fz_try(ctx) {
                 for (int i = 0; i < npages; i++) {
                     pdf_obj *res = pdf_dict_get_inheritable(ctx, pdf_lookup_page_obj(ctx, pdf, i), PDF_NAME(Resources));
-                    if (!seen_before(&s, res)) scan_resources(o->buf, res, &s, 0);
+                    if (!pdf_mark_bits_set(ctx, seen, res)) scan_resources(o->buf, res, seen, 0);
                 }
             }
-            fz_always(ctx) fz_free(ctx, s.num);
+            fz_always(ctx) pdf_drop_mark_bits(ctx, seen);
             fz_catch(ctx) fz_rethrow(ctx);
         }
         r->count = 0;
@@ -3050,8 +3049,7 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
             if (kind == DJVU) { djvu_text(i); djvu_join(o->buf, 0, dtext.count - 1); if (dtext.count) fz_append_byte(ctx, o->buf, '\n'); }
             else if (kind == MUPDF && has_text) {
                 fz_buffer *b = fz_new_buffer_from_stext_page(ctx, load_text(i));
-                unsigned char *s; size_t n = fz_buffer_storage(ctx, b, &s);
-                fz_try(ctx) fz_append_data(ctx, o->buf, s, n);
+                fz_try(ctx) fz_append_buffer(ctx, o->buf, b);
                 fz_always(ctx) fz_drop_buffer(ctx, b);
                 fz_catch(ctx) fz_rethrow(ctx);
             }

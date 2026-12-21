@@ -100,11 +100,15 @@ class PinnedFiles(unittest.TestCase):
         self.assertEqual(read(default="missing"), "missing")
         path.write_bytes(b'{"ok": true}')
         path.chmod(0o600)
-        self.assertEqual(read(), {"ok": True})
+        self.assertEqual(read(expect_dict=True), {"ok": True})
         for data in (b"\xff", b"{", b" " * 17):
             path.write_bytes(data)
             with self.subTest(data=data), self.assertRaises(ValueError):
                 read(default="missing")
+        for data in (b"null", b"[]"):
+            path.write_bytes(data)
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "not a JSON object"):
+                read(expect_dict=True, default={})
         path.write_bytes(b'{"a": 1, "a": 2}')
         self.assertEqual(read(object_pairs_hook=tuple), (("a", 1), ("a", 2)))
         path.chmod(0o622)
@@ -114,6 +118,12 @@ class PinnedFiles(unittest.TestCase):
         os.mkfifo(path)
         with self.assertRaises(OSError):
             read(default="missing")
+
+    def test_private_parent_creation(self):
+        record = self.root / "private" / "record.json"
+        config.write_json_record(record, {}, locked=False, parent_mode=0o700, parent_nofollow=True)
+        self.assertEqual(stat.S_IMODE(record.parent.stat().st_mode), 0o700)
+        self.assertEqual(config.read_json_record(record, expect_dict=True), {})
 
     def test_record_write_refuses_replaced_leaf_after_staging(self):
         path = self.root / "record"

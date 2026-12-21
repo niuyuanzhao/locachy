@@ -16,7 +16,6 @@ import errno
 import fcntl
 from functools import partial
 from gettext import bindtextdomain, textdomain, gettext as _
-import json
 import os
 from pathlib import Path
 import re
@@ -143,11 +142,7 @@ def is_root():
 
 
 def run_cmd(args, input_text=None, check=True, timeout=120):
-    res = locachy_sys.capture_command(args, input_data=input_text, text=True, check=False,
-                                      env=dict(os.environ, LC_ALL="C"), deadline=time.monotonic() + timeout)
-    if check and res.returncode != 0:
-        raise RuntimeError(f"{' '.join(str(a) for a in args)}: {locachy_sys.command_detail(res)}")
-    return res
+    return locachy_sys.capture_tool(args, input_data=input_text, text=True, check=check, timeout=timeout)
 
 
 partition_child = locachy_sys.partition_path
@@ -226,6 +221,24 @@ def _settle_partitions(disk_path=None):
         run_cmd(["partx", "-u", str(disk_path)], check=False)
     if shutil.which("udevadm"):
         run_cmd(["udevadm", "settle"], check=False)
+
+
+def rebuild_boot(*, optional=False, check=True):
+    boot = _helper_path("locachy-boot")
+    return run_cmd([str(boot)], check=check) if not optional or boot.is_file() else None
+
+
+def remove_efi_entry(label, *, partuuid=None, check=True):
+    return run_cmd([str(efi_helper_path()), "--remove-entry", "--label", label,
+                    *(["--partuuid", partuuid] if partuuid else [])], check=check)
+
+
+def mapper_open_count():
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        result = run_cmd(["dmsetup", "info", "-c", "--noheadings", "-o", "open", DM_NAME], check=False)
+        if result.returncode == 0 and (txt := result.stdout.strip()).isdigit():
+            return int(txt)
+    return None
 
 
 def vm_attached():
@@ -638,11 +651,12 @@ def _is_block_device_path(path):
 
 
 def _whole_disks():
-    """Whole-disk block devices as {path, model, serial, size_bytes}; virtual and optical ones are left out."""
-    res = run_cmd(["lsblk", "--json", "--nodeps", "--bytes", "--paths", "--output", "PATH,TYPE,MODEL,SERIAL,SIZE"], check=False)
-    if res.returncode == 0 and res.stdout.strip():
+    """Whole-disk block devices; virtual and optical ones are left out."""
+    devices = locachy_sys.lsblk_devices("PATH,TYPE,MODEL,SERIAL,SIZE", options=("--nodeps", "--bytes", "--paths"),
+        output=lambda cmd: res.stdout if (res := run_cmd(cmd, check=False)).returncode == 0 and res.stdout.strip() else None)
+    if devices is not None:
         return [dict(path=path, model=str(dev.get("model") or "").strip(), serial=str(dev.get("serial") or "").strip(),
-                     size_bytes=int(dev.get("size") or 0)) for dev in (json.loads(res.stdout).get("blockdevices") or [])
+                     size_bytes=int(dev.get("size") or 0)) for dev in devices
                 if dev.get("type") == "disk" and (path := dev.get("path")) and not os.path.basename(path).startswith(SKIP_BLOCK_PREFIXES)]
     out = []
     for entry in sorted(Path("/sys/block").glob("*")):
@@ -718,12 +732,12 @@ def _luks_mapper_name(root_fs_dev, root_info=None):
 def query_luks_payload_offset_sectors(phys_part):
     """Query exact LUKS data offset in 512-byte sectors. Uses LUKS2 JSON metadata first,
     falling back to text parsing only for LUKS1; fails closed if offset cannot be determined."""
-    r_json = run_cmd(["cryptsetup", "luksDump", "--dump-json-metadata", phys_part], check=False)
-    if r_json.returncode == 0 and r_json.stdout.strip():
-        try:
-            meta = json.loads(r_json.stdout)
-        except ValueError as e:
-            raise WinMaintError(f"Invalid LUKS2 JSON metadata on {phys_part}: {e}") from None
+    absent = object()
+    try:
+        meta = locachy_sys.luks_dump_json(phys_part, run=run_cmd, default=absent)
+    except ValueError as e:
+        raise WinMaintError(f"Invalid LUKS2 JSON metadata on {phys_part}: {e}") from None
+    if meta is not absent:
         segments = meta.get("segments") if isinstance(meta, dict) else None
         if not isinstance(segments, dict) or not segments:
             raise WinMaintError(f"LUKS2 JSON metadata on {phys_part} has no segments")
@@ -740,7 +754,7 @@ def query_luks_payload_offset_sectors(phys_part):
         return off_bytes // SECTOR_SIZE
     r_dump = run_cmd(["cryptsetup", "luksDump", phys_part], check=False)
     if r_dump.returncode != 0:
-        err = (r_dump.stderr or r_json.stderr or r_dump.stdout or r_json.stdout).strip()
+        err = locachy_sys.command_detail(r_dump)
         raise WinMaintError(f"Cannot read LUKS header on {phys_part}: {err or 'cryptsetup luksDump failed'}")
     version = int(ver[1]) if (ver := re.search(r"Version:\s*(\d+)", r_dump.stdout)) else None
     if version == 1:
@@ -755,8 +769,8 @@ def query_luks_payload_offset_sectors(phys_part):
 def detect_root_layout(*, allow_lsblk_fallback=False, mountpoint="/"):
     """Inspect the root filesystem mounted at mountpoint (this system's by default; create
     --root's target), its LUKS2 status, and the underlying disk/partition."""
-    raw_source = json.loads(run_cmd(["findmnt", "--json", "--mountpoint", str(mountpoint),
-                                     "--output", "SOURCE,FSTYPE"]).stdout)["filesystems"][0]["source"]
+    raw_source = locachy_sys.findmnt_json("SOURCE,FSTYPE", mountpoint=mountpoint,
+                                         output=lambda cmd: run_cmd(cmd).stdout)["filesystems"][0]["source"]
     root_fs_dev = os.path.realpath(raw_source)
     is_luks, phys_part, luks_payload_offset, luks_mapper_name = False, root_fs_dev, None, ""
     cols = "PATH,TYPE,PKNAME,PARTN,PARTUUID,PTTYPE"
@@ -1069,16 +1083,19 @@ for %%s in (locachy-win-shutdown locachy-storage locachy-return locachy-register
 exit /b %errorlevel%
 """
 
+PS_LOG_HELPER = r"""$logPath = Join-Path $env:SystemRoot 'Temp\locachy-winmaint.log'
+function @FUNCTION@([string]$msg) {
+    try {
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        Add-Content -LiteralPath $logPath -Value "$stamp [@PHASE@] $msg" -Encoding ASCII
+    } catch {}
+}"""
+
+
 REGISTER_PS1 = r"""# Install the machine startup task, the Return to LOCachy shortcuts, and (when
 # Local Group Policy is available) the synchronous shutdown storage hook.
 $ErrorActionPreference = 'Stop'
-$logPath = Join-Path $env:SystemRoot 'Temp\locachy-winmaint.log'
-function Write-LOCachyRegisterLog([string]$msg) {
-    try {
-        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        Add-Content -LiteralPath $logPath -Value "$stamp [register] $msg" -Encoding ASCII
-    } catch {}
-}
+""" + PS_LOG_HELPER.replace("@FUNCTION@", "Write-LOCachyRegisterLog").replace("@PHASE@", "register") + r"""
 
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $repair = Join-Path $PSScriptRoot 'locachy-win-shutdown.ps1'
@@ -1303,13 +1320,7 @@ SHUTDOWN_PS1 = r"""# Layer-4 Windows-side boot order protection: keep LOCachy fi
 # It stands down, changing nothing in the boot order, while LOCachy's Windows-first
 # mode is set; Return to LOCachy (locachy-return.ps1) ends that mode and re-arms it.
 $ErrorActionPreference = 'Continue'
-$logPath = Join-Path $env:SystemRoot 'Temp\locachy-winmaint.log'
-function Write-LOCachyLog([string]$msg) {
-    try {
-        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        Add-Content -LiteralPath $logPath -Value "$stamp [shutdown] $msg" -Encoding ASCII
-    } catch {}
-}
+""" + PS_LOG_HELPER.replace("@FUNCTION@", "Write-LOCachyLog").replace("@PHASE@", "shutdown") + r"""
 @@FIRMWARE_PS_FUNCTIONS@@
 try {
     $fw = Get-LOCachyFirmware
@@ -1413,13 +1424,7 @@ if ($answer -match '^\s*(y|yes)\s*$') {
 # (LOCachyStorageBoot) and at each shutdown. UNVERIFIED on hardware: see WINMAINT.md.
 STORAGE_PS1 = r"""# LOCachy storage boot guard: stornvme (in-box NVMe) and viostor (virtio-win) must load at boot.
 $ErrorActionPreference = 'Stop'
-$logPath = Join-Path $env:SystemRoot 'Temp\locachy-winmaint.log'
-function Write-LOCachyStorageLog([string]$msg) {
-    try {
-        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        Add-Content -LiteralPath $logPath -Value "$stamp [storage] $msg" -Encoding ASCII
-    } catch {}
-}
+""" + PS_LOG_HELPER.replace("@FUNCTION@", "Write-LOCachyStorageLog").replace("@PHASE@", "storage") + r"""
 foreach ($svc in @('stornvme', 'viostor')) {
     try {
         $base = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
@@ -1569,9 +1574,6 @@ def build_qemu_argv(
     passt_sock=None,
 ):
     """QEMU argv for the Windows VM (delegates to locachy_vm.build_vm_argv)."""
-    for val, allowed, what in ((disk_bus, VM_DISK_BUSES, "disk bus"), (netdev, ("none", "user", "passt"), "netdev"), (gpu, VM_GPUS, "GPU")):
-        if val not in allowed:
-            raise ValueError(f"unknown {what} {val!r}")
     vnc, display = vnc_addr, display_spec
     if not vnc and not display:
         display, vnc = ("gtk", None) if (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")) else ("none", "127.0.0.1:0")
@@ -1662,10 +1664,7 @@ def cmd_vm(args):
                 raise RuntimeError("Maintenance Windows is not configured (run 'locachy-winmaint create' first)")
             attached, opened = vm_attached(), None
             if attached:
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    r_dm = run_cmd(["dmsetup", "info", "-c", "--noheadings", "-o", "open", DM_NAME], check=False)
-                    if r_dm.returncode == 0 and (txt := r_dm.stdout.strip()).isdigit():
-                        opened = int(txt)
+                opened = mapper_open_count()
             if attached and opened != 0:
                 holders = opened if opened is not None else "unknown"
                 raise WinMaintError(f"{DM_DEV} is attached and open ({holders} holders): the Maintenance Windows VM is running" if attach
@@ -1857,10 +1856,7 @@ def cmd_status(args):
     plan_armed, attached = SHRINK_PLAN_FILE.is_file(), vm_attached()
     opened = None
     if attached and is_root():
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            r_dm = run_cmd(["dmsetup", "info", "-c", "--noheadings", "-o", "open", DM_NAME], check=False)
-            if r_dm.returncode == 0 and (txt := r_dm.stdout.strip()).isdigit():
-                opened = int(txt)
+        opened = mapper_open_count()
     in_use = opened > 0 if opened is not None else None
     # lock_held: a disk operation runs, or the VM disk is attached and not known to be idle.
     locked = is_lock_held() or (attached and in_use is not False)
@@ -1986,11 +1982,9 @@ def cmd_disk_lifecycle(args):
                 if clear_pending:
                     for marker in (SHRINK_STATUS_RUN, FINALIZE_PENDING_FILE):
                         marker.unlink(missing_ok=True)
-                if not args.no_boot_rebuild and (boot_bin := _helper_path("locachy-boot")).is_file():
-                    r_boot = run_cmd([str(boot_bin)], check=False)
-                    if r_boot.returncode != 0:
-                        print(f"locachy-winmaint: locachy-boot rebuild failed after shrink: {locachy_sys.command_detail(r_boot)}", file=sys.stderr)
-                        ok = False
+                if not args.no_boot_rebuild and (result := rebuild_boot(optional=True, check=False)) and result.returncode:
+                    print(f"locachy-winmaint: locachy-boot rebuild failed after shrink: {locachy_sys.command_detail(result)}", file=sys.stderr)
+                    ok = False
             return 0 if ok else 1
         if not create:
             if is_image:
@@ -2000,8 +1994,7 @@ def cmd_disk_lifecycle(args):
                 return 0
             if SHRINK_PLAN_FILE.is_file() and not STATE_FILE.is_file():
                 SHRINK_PLAN_FILE.unlink(missing_ok=True)
-                if (boot_bin := _helper_path("locachy-boot")).is_file():
-                    run_cmd([str(boot_bin)])
+                rebuild_boot(optional=True)
                 print("locachy-winmaint: cancelled armed shrink plan")
                 return 0
             if not (state := load_state()):
@@ -2009,8 +2002,7 @@ def cmd_disk_lifecycle(args):
             refuse_while_attached("reclaim")
             have_efi = not args.force_no_efi and EFI_DIR.is_dir()
             if have_efi:
-                run_cmd([str(efi_helper_path()), "--remove-entry", "--label", WIN_EFI_LABEL,
-                         "--partuuid", state["partitions"]["esp"]["part_guid"]])
+                remove_efi_entry(WIN_EFI_LABEL, partuuid=state["partitions"]["esp"]["part_guid"])
             root, (disk, _, _) = detect_root_layout(), resolve_state_disk(state)
             res = reclaim_tail_triplet(disk, state, is_image=False, grow_root=True, root_info=root)
             for gone in (STATE_FILE, VM_DIR, *LEGACY_VM_STATE, SHRINK_PLAN_FILE, FINALIZE_PENDING_FILE):
@@ -2066,9 +2058,9 @@ def cmd_disk_lifecycle(args):
             if live:
                 for marker in (*markers, GROW_PENDING_FILE) if existing else (GROW_PENDING_FILE,):
                     marker.unlink(missing_ok=True)
-            if had_shrink and not args.no_boot_rebuild and (boot_bin := _helper_path("locachy-boot")).is_file():
-                if (result := run_cmd([str(boot_bin)], check=False)).returncode:
-                    print(f"locachy-winmaint: warning: locachy-boot rebuild failed: {locachy_sys.command_detail(result)}", file=sys.stderr)
+            if (had_shrink and not args.no_boot_rebuild
+                    and (result := rebuild_boot(optional=True, check=False)) and result.returncode):
+                print(f"locachy-winmaint: warning: locachy-boot rebuild failed: {locachy_sys.command_detail(result)}", file=sys.stderr)
             print("locachy-winmaint: " + (f"finalized existing tail triplet on {target_disk}" if existing else
                                           f"created tail triplet online on {target_disk} (no reboot required)"))
             return 0
@@ -2084,7 +2076,7 @@ def cmd_disk_lifecycle(args):
         locachy_config.write_dropin(SHRINK_PLAN_FILE, format_shrink_plan(plan), mode=0o600)
         GROW_PENDING_FILE.unlink(missing_ok=True)
         if not args.no_boot_rebuild:
-            run_cmd([str(_helper_path("locachy-boot"))])
+            rebuild_boot()
         print(f"locachy-winmaint: armed one-shot offline shrink plan for {size_gib} GiB Windows C:; reboot to apply")
         return 0
 
@@ -2137,7 +2129,7 @@ def cmd_boot_guard(args):
                 esp, efi = triplet["esp"], str(efi_helper_path())
                 if action == "locachy":
                     run_cmd([efi, "--ensure-first", "--esp", args.esp, "--winmaint-guid", esp["part_guid"]])
-                    if (res := run_cmd([efi, "--remove-entry", "--label", WIN_FIRST_LABEL], check=False)).returncode:
+                    if (res := remove_efi_entry(WIN_FIRST_LABEL, check=False)).returncode:
                         print(f"locachy-winmaint: warning: {WIN_FIRST_LABEL} entry not deleted (it is out of BootOrder): {res.stderr.strip()}", file=sys.stderr)
                     for key in ("boot_default", "boot_default_boot_id"):
                         state.pop(key, None)
@@ -2186,7 +2178,7 @@ def cmd_boot_guard(args):
                 errors.append(f"boot-guard locachy-efi --ensure-first failed: {reason}")
             elif windows_first:
                 if res.returncode == EFI_RELEASED:
-                    if (rem := run_cmd([str(efi_helper_path()), "--remove-entry", "--label", WIN_FIRST_LABEL], check=False)).returncode:
+                    if (rem := remove_efi_entry(WIN_FIRST_LABEL, check=False)).returncode:
                         raise WinMaintError(f"{WIN_FIRST_LABEL} entry could not be deleted ({locachy_sys.command_detail(rem)}); "
                                             "the Windows-first mode stays recorded and the next boot guard run retries")
                     for key in ("boot_default", "boot_default_boot_id"):

@@ -38,10 +38,9 @@
 set -euo pipefail
 export LC_ALL=C.UTF-8
 
-die() {
-    echo "make-root: $*" >&2
-    exit 1
-}
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/link/locachy_rc.sh"
+die() { locachy_die make-root "$*"; }
 
 arguments=("$@")
 target= work_arg= cache_arg= level= cpu= install_id= resume=
@@ -88,14 +87,15 @@ fi
 # component. realpath -m validates a not-yet-created work/cache directory.
 canonical_directory() {
     [[ "$1" = /* && "$1" != / && "$1" != *$'\n'* ]] || die "directory must be absolute and not /: $1"
-    [ "$(realpath -m -- "$1")" = "$1" ] || die "directory must be canonical without symlinks: $1"
-    [ ! -e "$1" ] || [ -d "$1" ] || die "not a directory: $1"
+    if ! locachy_canonical_dir --new "$1"; then
+        [ -L "$1" ] || [ ! -e "$1" ] || [ -d "$1" ] || die "not a directory: $1"
+        die "directory must be canonical without symlinks: $1"
+    fi
 }
 for path in "$target" "$work_arg" "$cache_arg"; do
     [ -z "$path" ] || canonical_directory "$path"
 done
 
-here=$(cd "$(dirname "$0")" && pwd)
 if [ -n "$target" ]; then
     [ "$(id -u)" = 0 ] || die "--target-root requires root"
     [ -d "$target" ] && mountpoint -q -- "$target" || die "target root must already be mounted"
@@ -149,28 +149,25 @@ fi
 # them here (its gnupg home and ALHP's keyring files), afresh on every run.
 repo_keys=$work/repo-keys
 for path in "$work" "$cache"; do canonical_directory "$path"; done
-reject_inside() { # CHILD PARENT MSG
-    case "$1/" in "$2/"*) die "$3" ;; esac
-}
-reject_inside "$work" "$cache" "work directory must be outside cache"
-reject_inside "$cache" "$work" "cache directory must be outside work"
-reject_inside "$here" "$work" "work directory must not contain the source tree"
+locachy_reject_inside "$work" "$cache" make-root "work directory must be outside cache"
+locachy_reject_inside "$cache" "$work" make-root "cache directory must be outside work"
+locachy_reject_inside "$here" "$work" make-root "work directory must not contain the source tree"
 if [ -n "$target" ]; then
-    reject_inside "$root" "$work" "target root must be outside work and cache"
-    reject_inside "$root" "$cache" "target root must be outside work and cache"
-    [ "$work" = "$root/.locachy-installer" ] || reject_inside "$work" "$root" "target work must use the reserved .locachy-installer directory"
-    [ "$cache" = "$root/var/cache/pacman/pkg" ] || reject_inside "$cache" "$root" "target cache must use the reserved var/cache/pacman/pkg directory"
+    locachy_reject_inside "$root" "$work" make-root "target root must be outside work and cache"
+    locachy_reject_inside "$root" "$cache" make-root "target root must be outside work and cache"
+    [ "$work" = "$root/.locachy-installer" ] || locachy_reject_inside "$work" "$root" make-root "target work must use the reserved .locachy-installer directory"
+    [ "$cache" = "$root/var/cache/pacman/pkg" ] || locachy_reject_inside "$cache" "$root" make-root "target cache must use the reserved var/cache/pacman/pkg directory"
     # Never reset an existing work directory. The empty-root check happens
     # before either reserved directory is created, including namespace reexec.
     [ -n "$resume" ] || [ ! -e "$work" ] || [ -z "$(find "$work" -mindepth 1 -maxdepth 1 -print -quit)" ] ||
         die "target work directory must be empty"
 else
-    reject_inside "$cache" "$root" "cache directory must be outside target root"
+    locachy_reject_inside "$cache" "$root" make-root "cache directory must be outside target root"
     canonical_directory "$out"
-    reject_inside "$cache" "$out" "cache directory must be outside output"
-    reject_inside "$out" "$cache" "output directory must be outside cache and work"
-    reject_inside "$out" "$work" "output directory must be outside cache and work"
-    reject_inside "$work" "$out" "work directory must be outside output"
+    locachy_reject_inside "$cache" "$out" make-root "cache directory must be outside output"
+    locachy_reject_inside "$out" "$cache" make-root "output directory must be outside cache and work"
+    locachy_reject_inside "$out" "$work" make-root "output directory must be outside cache and work"
+    locachy_reject_inside "$work" "$out" make-root "work directory must be outside output"
 fi
 
 if [ -z "${MAKE_ROOT_NS:-}" ]; then

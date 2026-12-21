@@ -38,7 +38,6 @@
 #define screen_cursor_move test_screen_cursor_move
 #define screen_cursor_visible test_screen_cursor_visible
 #define screen_drop_master test_screen_drop_master
-#define screen_lend test_screen_lend
 #define screen_lend_outputs test_screen_lend_outputs
 #define screen_pixels test_screen_pixels
 #define screen_places test_screen_places
@@ -244,7 +243,6 @@ int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
 void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
 void apps_sessions_locked(int locked) { (void)locked; }
 int apps_sleep_inhibited(void) { return 0; }
-int screen_lend(uint32_t *lessee) { (void)lessee; abort(); }
 int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee) { (void)names; (void)n; (void)lessee; abort(); }
 int screen_places(struct screen_output *out, int max) { (void)out; (void)max; abort(); }
 int screen_drop_master(uint32_t lessee) { (void)lessee; abort(); }

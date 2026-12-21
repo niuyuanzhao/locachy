@@ -91,7 +91,6 @@ static char root[1024], supply_root[1200], jobs_cgroup[1200], jobs_dir[1200];
 #define screen_flush test_screen_flush
 #define screen_refresh test_screen_refresh
 #define screen_places test_screen_places
-#define screen_lend test_screen_lend
 #define screen_lend_outputs test_screen_lend_outputs
 #define screen_take_back test_screen_take_back
 #define screen_drop_master test_screen_drop_master
@@ -161,7 +160,6 @@ void screen_flush(void) {}
 /* What the handoff reaches with no program on any screen. */
 int screen_refresh(void) { refreshes++; return 1; }
 int screen_places(struct screen_output *out, int max) { (void)out; (void)max; return 0; }
-int screen_lend(uint32_t *lessee) { (void)lessee; abort(); }
 int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee) { (void)names; (void)n; (void)lessee; abort(); }
 int screen_take_back(uint32_t lessee) { (void)lessee; return 0; }
 int screen_drop_master(uint32_t lessee) { (void)lessee; return 0; }

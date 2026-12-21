@@ -63,7 +63,8 @@ static void test_shm_pool(void)
     assert(shm_pool_acquire(shm, pair, 2, 9, 7, WL_SHM_FORMAT_XRGB8888, "frame-test", &slot) == 0 && slot == &pair[0]);
     wl_shm_frame_end(&frame, NULL);
     assert(pending && pair[1].busy && !pair[1].reserved && !frame.px);
-    assert(wl_shm_frame_begin(&next, &spec, &pace) == 1 && !next.px);
+    spec.flags |= WL_SHM_FRAME_FALLBACK_ONESHOT;
+    assert(wl_shm_frame_begin(&next, &spec, &pace) == 1 && !next.px); /* a pending frame still wins */
     shm_frame_done(&pace, pending, 0);
     assert(!pending && pair[1].busy);
     assert(wl_shm_frame_begin(&next, &spec, &pace) == 0 && next.slot == &pair[0]);
@@ -71,6 +72,14 @@ static void test_shm_pool(void)
     assert(!pair[0].reserved && !pair[0].busy && !pending);
     shm_buf_release(&pair[1], pair[1].buf);
     assert(!pair[1].busy);
+
+    pair[0].busy = pair[1].busy = 1;
+    spec.flags = WL_SHM_FRAME_FALLBACK_ONESHOT;
+    assert(wl_shm_frame_begin(&frame, &spec, NULL) == 0 && frame.buffer && !frame.slot);
+    wl_shm_frame_abort(&frame);
+    assert(pair[0].busy && pair[1].busy && !pending);
+    pair[0].busy = pair[1].busy = 0;
+    puts("PASS a busy SHM pair falls back to a one-shot without releasing either pooled buffer");
 
     spec.pool = NULL;
     spec.pool_count = spec.flags = 0;

@@ -338,9 +338,11 @@ def run(tmp):
     prog.mkdir()
     shutil.copy(SOURCE / "link/locachy-winiso", prog / "locachy-winiso")
     # The real helper modules (the program imports them from its own directory under -I).
-    for helper in ("locachy_config.py", "locachy_network.py", "locachy_sys.py"):
+    for helper in ("locachy_config.py", "locachy_jobs.py", "locachy_network.py", "locachy_sys.py"):
         shutil.copy(SOURCE / "link" / helper, prog / helper)
-    (prog / "locachy_jobs.py").write_text('''import json, os
+    jobs = prog / "locachy_jobs.py"
+    jobs.write_text(jobs.read_text(encoding="utf-8") + '''
+import json
 def execution_mode():
     return os.environ.get("TEST_JOBS_MODE", "offline").split("-")[0]
 def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
@@ -913,11 +915,14 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
                                      "github.com/dockur/windows, src/mido.sh, MIT", "github.com/quickemu-project/quickemu"))
           and "follow" in text, "credit or note missing")
     as_nobody_block = re.search(r"def as_nobody\(.*?\n(?=def )", text, re.S)
-    fetch_text_block = re.search(r"def fetch_text\(.*?\n(?=def )", text, re.S)
     curl_dl_block = re.search(r"def curl_download\(.*?\n(?=def )", text, re.S)
-    check("static: fetch_text passes --connect-timeout 20 to curl",
-          fetch_text_block is not None and '"--connect-timeout", "20"' in fetch_text_block.group(0),
-          "fetch_text missing --connect-timeout 20")
+    url = base + "/en-us/software-download/windows11"
+    with mock.patch.object(mod.locachy_network, "fetch_https", return_value=b"") as captured:
+        mod.fetch_text(url, "download page", 4096)
+    policy = captured.call_args.kwargs["policy"]
+    argv = policy.argv(url, policy.max_bytes)
+    check("fetch_text passes --connect-timeout 20 to curl",
+          "--connect-timeout" in argv and argv[argv.index("--connect-timeout") + 1] == "20", repr(argv))
     check("static: as_nobody puts setpriv inside in_net when real_root() and curl_download uses as_nobody",
           as_nobody_block is not None and curl_dl_block is not None
           and "if real_root():" in as_nobody_block.group(0)

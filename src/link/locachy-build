@@ -18,9 +18,11 @@ for fdpath in /proc/self/fd/*; do
     fi
 done
 
-for _rc_sh in "${0%/*}/locachy_rc.sh" /usr/local/lib/locachy/locachy_rc.sh; do
-    if [ -r "$_rc_sh" ]; then . "$_rc_sh"; break; fi
-done
+_rc_sh=$(dirname "$0")/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+. "$_rc_sh"
+
+die() { locachy_die locachy-build "$*"; }
 
 bdir=/var/lib/locachy/builder
 home=$bdir/home    # the build user's logical home inside a build root
@@ -60,12 +62,6 @@ esac
 # These two inner stages only install and test; no build user's home.
 case $request in regress|base) with_home=0 ;; *) with_home=1 ;; esac
 
-die() {
-    echo "locachy-build: $*" >&2
-    exit 1
-}
-
-canonical_dir() { [[ "$1" = /* && -d "$1" && ! -L "$1" && "$(realpath -e -- "$1")" = "$1" ]]; }
 full_fingerprint() { [[ "$1" =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]]; }
 builder_lock() {
     local wait_output=${1:-}
@@ -118,7 +114,7 @@ ring_has_fingerprint() {
 # checks each with). It only looks keys up: none is fetched, imported or trusted here.
 untrusted=0
 sources_out=
-aur_runner=() # what aur_keys runs its lookup with (--check-keys: the build user, in locachy-net)
+aur_runner=() # --check-keys runs the lookup as the build user in locachy-net
 check_keys() {
     local name key needed upstream signed
     while read -r name key needed upstream signed; do
@@ -145,19 +141,16 @@ tx_run() {
 # Source check on the installer can run the checked-out tool before installation.
 aur_helper=${0%/*}/locachy_aur.py
 [ -f "$aur_helper" ] || aur_helper=/usr/local/lib/locachy/locachy_aur.py
-aur_keys() {
-    local helper=$aur_helper
-    [ "${1:-}" != --installation-db ] || helper=$4/link/locachy_aur.py
-    "${aur_runner[@]}" python3 -I "$helper" keys "$@"
-}
 # Capture output of an AUR helper call, preserving exit status 4 (provider choice needed)
 # verbatim on stdout and failing with MESSAGE on any other non-zero exit.
 run_aur_capture() { # VAR MESSAGE OP [ARGS...]
-    local _var=$1 _msg=$2 _op=$3 _out _rc=0
+    local _var=$1 _msg=$2 _op=$3 _out _rc=0 helper=$aur_helper
     local -a cmd
     shift 3
     case $_op in
-    keys) cmd=(aur_keys) ;;
+    keys)
+        [ "${1:-}" != --installation-db ] || helper=$4/link/locachy_aur.py
+        cmd=("${aur_runner[@]}" python3 -I "$helper" keys) ;;
     patched) cmd=(python3 -I "$aur_helper" patched "$patches") ;;
     resolve-deps) cmd=(python3 -I "$aur_helper" resolve-deps) ;;
     *) die "unknown AUR lookup: $_op" ;;
@@ -390,8 +383,8 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             pacman -Sw --needed --noconfirm "${targets[@]}"
         done
         rm -rf "$wanted"
-        ;;&
-    base|validate|regress) exit 0 ;;
+        exit 0 ;;
+    validate|regress) exit 0 ;;
     local|aur) ;;
     *) die 'invalid chroot request' ;;
     esac
@@ -637,8 +630,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
     lower=/
     [ -z "$build_base" ] || lower=$build_base/root
     mount_build_overlay "$lower" "$run"
-    mount -t proc proc "$root/proc" -o nosuid,noexec,nodev
-    mount -o rbind,ro=recursive /sys "$root/sys"
+    locachy_mount_api_fs --ro-sys-bind "$root"
     mount -t tmpfs run "$root/run" -o mode=0755,nosuid,nodev
     if [ -n "$build_jobserver" ]; then
         [[ "$build_jobserver" = /* && -p "$build_jobserver" && ! -L "$build_jobserver" ]] ||
@@ -663,7 +655,6 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
     fi
     hide_hooks
     mount --bind "$run/tmp" "$root/tmp"
-    locachy_mount_dev --full "$root"
     # The host's own state out of sight; then the build user's home, the
     # hand-over, and root's cache read-only.
     mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$root/var/lib/locachy"
@@ -842,7 +833,7 @@ case ${1:-}:${2:-} in
         fi
         [ "$(id -u)" = 0 ] || die "--key-root requires root"
         target=$3
-        canonical_dir "$target" || die "--key-root must be a canonical directory"
+        locachy_canonical_dir "$target" || die "--key-root must be a canonical directory"
         identity=$(awk -F: '$1 == "locachy-builder" {print $3, $4}' "$target/etc/passwd")
         read -r key_uid key_gid <<<"$identity"
         [[ "$key_uid" =~ ^[0-9]+$ && "$key_gid" =~ ^[0-9]+$ ]] && [ "$key_uid" != 0 ] && [ "$key_gid" != 0 ] ||
@@ -852,7 +843,7 @@ case ${1:-}:${2:-} in
         home=$bdir/home
         records=${target%/}/var/lib/locachy/local-packages
         providers_file=${target%/}/etc/locachy/aur-providers.conf
-        canonical_dir "$home" || die "invalid build home in $target"
+        locachy_canonical_dir "$home" || die "invalid build home in $target"
         shift 3
         set -- "$key_action" "$@"
         ;;
@@ -996,7 +987,7 @@ case $request in
 batch)
     [ $# -eq 3 ] && [[ "$3" =~ ^[0-9a-f]{64}$ ]] || die "--prepare-batch needs a pinned update directory and SHA256"
     prepare=$2 pin=$3
-    canonical_dir "$prepare" || die "prepare directory must be an absolute canonical pinned directory" ;;
+    locachy_canonical_dir "$prepare" || die "prepare directory must be an absolute canonical pinned directory" ;;
 run) [ -z "$prepare" ] || die "--prepare needs --local or --aur without -i" ;;
 *)
     request=
@@ -1061,7 +1052,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = batch-worker ]; then
     if [ -n "$build_base" ]; then
         # The run of this batch's base stage: beside this stage's own, with
         # its sealed manifests and its read-only view mounted.
-        [ "$request" != base ] && canonical_dir "$build_base" && [ "$build_base" != "$run" ] &&
+        [ "$request" != base ] && locachy_canonical_dir "$build_base" && [ "$build_base" != "$run" ] &&
             [ "${build_base%/*}" = "${run%/*}" ] && [ -f "$build_base/sealed/target-base-packages.txt" ] &&
             mountpoint -q "$build_base/root" || die "LOCACHY_BUILD_BASE must be the mounted base of this batch"
     fi

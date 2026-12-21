@@ -97,7 +97,7 @@ static void set_now(int64_t ts)
 
 static void reset_daemon_memory(void)
 {
-    adaptive_cleanup();
+    adaptive_reset(ADAPTIVE_RESET | ADAPTIVE_FREE_MODEL);
     memset(slots, 0, sizeof slots);
     sw_near_cap_poll = 0;
     all_packs_idle_ac = 0;
@@ -412,7 +412,7 @@ static void write_mature_ctrl_history(const char *pack_id, int64_t now_ts)
     assert(bat_ctrl_init(&tmp, NULL) == 0);
     struct bat_history_snapshot snap;
     memset(&snap, 0, sizeof snap);
-    int64_t today = bat_hist_utc_midnight(now_ts);
+    int64_t today = now_ts - now_ts % BAT_CTRL_DAY_SEC;
     for (int i = 0; i < 15; i++) {
         snap.days[snap.day_count++] = (struct bat_daily_summary){
             .day_utc_sec = today - (int64_t)(14 - i) * BAT_CTRL_DAY_SEC,
@@ -564,7 +564,7 @@ static void test_adaptive(int64_t t0)
 
     /* Restore production pins and clean up heap fixtures. */
     active_model_pins = &prod_model_pins;
-    adaptive_cleanup();
+    adaptive_reset(ADAPTIVE_RESET | ADAPTIVE_FREE_MODEL);
     free(tfl);
     free(pb);
 }

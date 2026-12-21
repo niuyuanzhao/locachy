@@ -192,7 +192,7 @@ def download_policy(
 ):
     curl_bin = (os.environ.get("LOCACHY_BATTERY_CURL", "").strip() or "curl") if curl_bin is None else curl_bin
     if netns is None:
-        netns = lsys.env_str("LOCACHY_BATTERY_NETNS", DEFAULT_NETNS).strip()
+        netns = os.environ.get("LOCACHY_BATTERY_NETNS", DEFAULT_NETNS).strip()
     drop_privs = (os.environ.get("LOCACHY_BATTERY_DROP_PRIVS", "1").strip() != "0") if drop_privs is None else drop_privs
     if allow_file_url is None:
         allow_file_url = os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"

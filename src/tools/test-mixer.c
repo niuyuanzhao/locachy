@@ -606,7 +606,7 @@ static void reset_ui_state(void)
     notice = (struct ui_notice){0};
     pw_pfd = (struct pollfd){0};
     mixer_app = (struct ui_app){
-        .bar_title = _("mixer"), .tab_count = NTABS, .tab_label = tab_label_cb,
+        .bar_title = _("mixer"), .tab_count = NTABS, .tab_labels = mixer_tab_labels, .auto_help_btn = 1,
         .header_rows = 2, .draw_header = draw_header_cb, .draw_row = draw_row_cb,
         .wheel_moves_sel = 1, .focus = UI_FOCUS_LIST, .timeout_ms = -1,
         .on_wake = mixer_on_wake, .on_tick = mixer_on_tick, .on_input = mixer_on_input,
@@ -1190,10 +1190,10 @@ static void test_part3_live_pipewire(void)
     CHECK(pw_pump_until(3000, pred_sink_b_vol60_muted));
 
     CHECK(audio_test_begin(&au, sink_b_id, "test-sink-b", "Test Headphones") == 0);
-    CHECK(audio_test_stream_active(&au));
+    CHECK(au.test.stage != AUDIO_TEST_IDLE);
     (void)pw_pump_until(150, NULL);
     CHECK(audio_test_end(&au) == 1);
-    CHECK(!audio_test_stream_active(&au));
+    CHECK(au.test.stage == AUDIO_TEST_IDLE);
     CHECK(audio_poll_fd(&au) >= 0);
 
     audio_disconnect(&au);

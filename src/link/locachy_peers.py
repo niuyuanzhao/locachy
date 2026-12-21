@@ -33,7 +33,6 @@ DEFAULT_SCOPES = ("extdisplay", "compute")
 _MTLS_SCOPES = ("compute", "hid", "camera")
 VALID_SCOPES = ("extdisplay", *_MTLS_SCOPES)
 PEER_ID_RE = re.compile(r"^[0-9a-f]{16,32}$")
-HOST_ID_RE = re.compile(r"^[0-9a-f]{16,32}$")
 HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_NAME_RE = re.compile(r"^[\x20-\x7e]{1,64}$")
@@ -60,7 +59,7 @@ def _store_path(base: str | os.PathLike[str] | None) -> Path:
 
 
 def _run_openssl(args: list[str], stdin_bytes: bytes | None = None) -> bytes:
-    proc = lsys.capture_tool(["openssl", *args], input_bytes=stdin_bytes, timeout=30, check=False, err_cls=PeerStoreError)
+    proc = lsys.capture_tool(["openssl", *args], input_data=stdin_bytes, timeout=30, check=False, err_cls=PeerStoreError)
     if proc.returncode:
         raise PeerStoreError(f"openssl {' '.join(args[:2])} failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
     return proc.stdout
@@ -94,27 +93,23 @@ def init_host(base: str | os.PathLike[str] | None = None, *, _locked: bool = Fal
             return init_host(root, _locked=True)
     locachy_config.ensure_private_dir(root / "peers", err_cls=PeerStoreError)
     host_json, cert_path, key_path = root / "host.json", root / "host-cert.pem", root / "host-key.pem"
-    if host_json.is_file() and cert_path.is_file() and key_path.is_file():
-        data = json.loads(host_json.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and HOST_ID_RE.match(str(data.get("host_id", ""))):
-            return data
+    if cert_path.is_file() and key_path.is_file() and (data := load_host(root)) is not None:
+        return data
     host_id = secrets.token_hex(16)
     cert_pem, key_pem, fp = _generate_cert(f"locachy-{host_id[:16]}")
     for path, text in ((cert_path, cert_pem), (key_path, key_pem)):
         locachy_config.atomic_write_bytes(path, text.encode("utf-8"), mode=0o600)
     data = {"version": 1, "host_id": host_id, "created_at": lsys.utc_now(), "host_cert": str(cert_path),
             "host_key": str(key_path), "host_cert_sha256": fp}
-    locachy_config.write_json_atomic(host_json, data, mode=0o600, locked=False)
+    locachy_config.write_json_record(host_json, data, locked=False)
     return data
 
 
 def load_host(base: str | os.PathLike[str] | None = None) -> dict[str, Any] | None:
     """Read host.json if initialized; returns None if not yet initialized."""
     host_json = _store_path(base) / "host.json"
-    if not host_json.is_file():
-        return None
-    data = json.loads(host_json.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not HOST_ID_RE.match(str(data.get("host_id", ""))):
+    data = locachy_config.read_json_record(host_json, default=None, expect_dict=True, err_cls=PeerStoreError)
+    if data is not None and not PEER_ID_RE.fullmatch(str(data.get("host_id", ""))):
         raise PeerStoreError(f"corrupt host record: {host_json}")
     return data
 
@@ -214,10 +209,9 @@ def add_peer(name: str, scopes: Iterable[str] = DEFAULT_SCOPES, *, peer_id: str 
         locachy_config.write_json_atomic(target, record, mode=0o600, locked=False)
         host_cert_pem = Path(host["host_cert"]).read_text(encoding="utf-8")
 
-    syms = base64.b32encode(bytes.fromhex(psk_hex)).decode("ascii").rstrip("=")
     bundle: dict[str, Any] = {
         "version": 1, "host_id": host["host_id"], "host_cert_sha256": host["host_cert_sha256"],
-        "host_cert_pem": host_cert_pem, "extdisplay_code": "-".join(syms[i:i + 4] for i in range(0, 26, 4)),
+        "host_cert_pem": host_cert_pem, "extdisplay_code": _extdisplay_code(psk_hex),
         **{k: record[k] for k in ("peer_id", "name", "scopes", "extdisplay_identity", "extdisplay_psk_hex",
                                   "client_cert_sha256", "client_cert_pem")},
     }
@@ -259,15 +253,19 @@ set_peer_scopes = lambda target, scopes, base=None: _mutate_peer(target, base, s
 revoke_peer = lambda peer_id_or_name, base=None: _mutate_peer(peer_id_or_name, base)
 
 
+def _extdisplay_code(psk_hex):
+    raw = bytes.fromhex(psk_hex)
+    if len(raw) != 16:
+        raise ValueError("extdisplay PSK must be exactly 16 bytes")
+    syms = base64.b32encode(raw).decode("ascii").rstrip("=")
+    return "-".join(syms[i:i + 4] for i in range(0, len(syms), 4))
+
+
 def encode_extdisplay_uri(bundle: dict[str, Any]) -> str:
     """Encode a compact ``locachy-pair://v1?...`` URI for an extended-display sender."""
     host_id, identity, code = (str(bundle.get(k, "")) for k in ("host_id", "extdisplay_identity", "extdisplay_code"))
     if not code and bundle.get("extdisplay_psk_hex"):
-        raw = bytes.fromhex(str(bundle["extdisplay_psk_hex"]))
-        if len(raw) != 16:
-            raise ValueError("extdisplay PSK must be exactly 16 bytes")
-        syms = base64.b32encode(raw).decode("ascii").rstrip("=")
-        code = "-".join(syms[i:i + 4] for i in range(0, 26, 4))
+        code = _extdisplay_code(str(bundle["extdisplay_psk_hex"]))
     if not (host_id and identity and code):
         raise PeerStoreError("bundle is missing extdisplay pairing fields")
     params = [("host", host_id), ("id", identity), ("code", code)]

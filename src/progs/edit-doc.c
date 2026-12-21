@@ -76,9 +76,7 @@ void doc_free(struct doc *d)
 int doc_set_text(struct doc *d, const char *text, size_t len, enum doc_text_ownership ownership)
 {
     size_t old = buffer_length(&d->buf);
-    int result = ownership == DOC_TEXT_TAKE ? buffer_take(&d->buf, (char *)text, len) :
-                                             buffer_set(&d->buf, text, len);
-    if (result < 0) return -1;
+    if (buffer_set(&d->buf, text, len, ownership == DOC_TEXT_TAKE) < 0) return -1;
     d->done = 0; drop_redo(d); d->saved = 0;
     syntax_reset(d->syntax);
     if (d->moved) d->moved(d, 0, old, len);

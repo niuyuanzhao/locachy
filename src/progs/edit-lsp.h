@@ -5,6 +5,7 @@
 #include <glib.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "sandbox.h"
 
 /* Single-threaded, asynchronous stdio LSP client. No GLib main loop is required.
  * Every call is nonblocking except step(), whose wait is bounded by wait_ms.
@@ -36,7 +37,8 @@ typedef enum { ED_LSP_OK, ED_LSP_CANCELLED, ED_LSP_STALE, ED_LSP_TIMEOUT,
 
 typedef struct {
     const char *const *argv;      /* argv[0] is searched in PATH; never a shell. */
-    const char *cwd;              /* Optional working directory. */
+    const struct base_child_sandbox *sandbox; /* Optional child policy, including cwd. */
+    char *const *envp;            /* Optional complete environment, NULL inherits. */
     const char *root_uri;         /* Optional project file: URI. */
     const char *initialization_options_json; /* Optional JSON object/value. */
     const char *settings_json;    /* Optional workspace configuration object. */
@@ -158,7 +160,9 @@ typedef struct {
     const char *command, *arguments_json; /* workspace/executeCommand. */
 } EdLspRequest;
 
-EdLsp *ed_lsp_new(const EdLspConfig *config, GError **error);
+/* Launch configuration is consumed here. Child sandbox/exec errors arrive
+ * through ED_LSP_FAILED when stepped; parent setup errors are returned here. */
+EdLsp *ed_lsp_start(const EdLspConfig *config, GError **error);
 void ed_lsp_free(EdLsp *client); /* Immediate bounded cleanup; use shutdown first. */
 EdLspState ed_lsp_state(const EdLsp *client);
 const EdLspCapabilities *ed_lsp_capabilities(const EdLsp *client);
@@ -186,10 +190,13 @@ uint64_t ed_lsp_request(EdLsp *, const EdLspRequest *, GError **error);
 void ed_lsp_cancel(EdLsp *, uint64_t id);
 gboolean ed_lsp_reply_apply_edit(EdLsp *, uint64_t token, gboolean applied,
                                 const char *failure_reason, GError **error);
-/* These pure helpers reject invalid UTF-8, split codepoints/surrogate pairs,
- * out-of-range positions, and offsets in the middle of CRLF. */
-gboolean ed_lsp_utf8_position(const char *utf8, size_t offset, EdLspPosition *out);
-gboolean ed_lsp_position_utf8(const char *utf8, EdLspPosition pos, size_t *out);
+/* Convert a local file: URI to an absolute path shorter than PATH_MAX.
+ * Caller owns the result (g_free); invalid/nonlocal URIs return NULL. */
+char *ed_lsp_uri_path(const char *uri);
+/* Convert an ordered, possibly empty range without modifying outputs on failure.
+ * Reject invalid UTF-8, split codepoints/surrogates/CRLF, and invalid endpoints. */
+gboolean ed_lsp_offsets_to_range(const char *utf8, size_t start, size_t end, EdLspRange *out);
+gboolean ed_lsp_range_to_offsets(const char *utf8, EdLspRange range, size_t *start, size_t *end);
 /* Pure validation/application for a single document. Reject overlaps, invalid
  * ranges/UTF-8 and stale version. Caller owns returned text; no disk writes.
  * Equal-position insertions retain server order, per the LSP specification. */

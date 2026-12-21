@@ -23,7 +23,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -39,6 +38,7 @@
 #include "base.h"
 #include "exec.h"
 #include "file-io.h"
+#include "search-index.h"
 
 #ifdef DOCSCAN_NO_MUPDF
 #define HAVE_MUPDF 0
@@ -134,45 +134,32 @@ static int out_put_bytes(struct outbuf *o, const unsigned char *p, size_t n)
 
 static const unsigned char utf8_replacement[] = { 0xEF, 0xBF, 0xBD };
 
-/* A literal U+FFFD takes three bytes; the strict decoder consumes only one
- * byte on error. Return zero for errors so callers can also replace NUL. */
-static size_t utf8_valid_seq(const unsigned char *s, size_t n)
-{
-    const unsigned char *p = s;
-    uint32_t cp = base_utf8_next(&p, s + n, BASE_UTF8_STRICT);
-    return cp == 0xFFFDu && p - s == 1 ? 0 : (size_t)(p - s);
-}
-
-/* Emit s[0..n-1] as valid UTF-8, replacing any invalid byte or NUL with U+FFFD.
- * When strip_bom is non-zero, skip a leading UTF-8 BOM. */
+/* Emit valid UTF-8, replacing invalid bytes and NUL. An error consumes one
+ * byte in the strict decoder; a literal U+FFFD consumes three. */
 static void out_put_utf8_sanitized(struct outbuf *o, const unsigned char *s, size_t n, int strip_bom)
 {
-    size_t start = strip_bom && n >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3) ? 3 : 0;
-    for (size_t i = start, end = start; i < n && !o->full; i = end) {
-        size_t len = s[i] ? utf8_valid_seq(s + i, n - i) : 0;
-        end = i + (len ? len : 1);
-        if (len) {
-            size_t room = MAX_OUTPUT_BYTES - o->total;
-            while (end < n && end - i < room && s[end]) {
-                size_t step = utf8_valid_seq(s + end, n - end);
-                if (!step || step > room - (end - i)) break;
-                end += step;
-            }
-            len = end - i;
+    const unsigned char *end = s + n;
+    if (strip_bom && n >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3)) s += 3;
+    while (s < end && !o->full) {
+        const unsigned char *p = s, *next = s;
+        size_t room = MAX_OUTPUT_BYTES - o->total;
+        int replace = 0;
+        while (p < end && (size_t)(p - s) < room) {
+            next = p;
+            uint32_t cp = base_utf8_next(&next, end, BASE_UTF8_STRICT);
+            replace = !cp || (cp == 0xFFFDu && next - p == 1);
+            if (replace || (size_t)(next - s) > room) break;
+            p = next;
         }
-        if (out_put_bytes(o, len ? s + i : utf8_replacement,
-                          len ? len : sizeof utf8_replacement) < 0) return;
+        if (out_put_bytes(o, s, (size_t)(p - s)) < 0) return;
+        if (replace) {
+            if (out_put_bytes(o, utf8_replacement, sizeof utf8_replacement) < 0) return;
+            p = next;
+        } else if (next != p) {
+            o->full = 1; /* The next complete character would exceed the cap. */
+        }
+        s = p;
     }
-}
-
-/* ---- File classification ---- */
-
-static const char *file_extension(const char *path)
-{
-    const char *slash = strrchr(path, '/');
-    const char *base = slash ? slash + 1 : path;
-    const char *dot = strrchr(base, '.');
-    return (!dot || dot == base) ? "" : dot + 1;
 }
 
 /* ---- XML / HTML tag stripper + entity decoder + whitespace collapser ---- */
@@ -342,28 +329,16 @@ enum zip_kind {
     ZK_EPUB = 3,
 };
 
-__attribute__((noreturn))
-static void archive_die(struct archive *a, const char *prefix, const char *fallback)
-{
-    const char *err = archive_error_string(a);
-    char msg[256];
-    snprintf(msg, sizeof msg, "%s: %s", prefix, err ? err : fallback);
-    archive_read_free(a);
-    die(EXIT_ERR, "%s", msg);
-}
-
 static void extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind kind, struct outbuf *o)
 {
     struct archive *a = archive_read_new();
     if (!a) die(EXIT_ERR, "out of memory");
 
-    /* Only enable ZIP format (no external filter programs, no unexpected formats). */
-    if (archive_read_support_format_zip(a) != ARCHIVE_OK) {
-        archive_read_free(a);
+    /* Only enable ZIP format (no external filters or unexpected formats). */
+    if (archive_read_support_format_zip(a) != ARCHIVE_OK)
         die(EXIT_ERR, "libarchive zip support unavailable");
-    }
-    if (archive_read_open_memory(a, data, size) != ARCHIVE_OK)
-        archive_die(a, "zip open failed", "invalid archive");
+    const char *prefix = "zip open failed", *fallback = "invalid archive";
+    if (archive_read_open_memory(a, data, size) != ARCHIVE_OK) goto fail;
 
     struct archive_entry *e = NULL;
     size_t entries = 0, total_unpacked = 0;
@@ -373,7 +348,7 @@ static void extract_zip_doc(const unsigned char *data, size_t size, enum zip_kin
         int r = archive_read_next_header(a, &e);
         if (r == ARCHIVE_RETRY) continue;
         if (r == ARCHIVE_EOF) break;
-        if (r < ARCHIVE_WARN) archive_die(a, "zip read failed", "corrupt archive");
+        if (r < ARCHIVE_WARN) { prefix = "zip read failed"; fallback = "corrupt archive"; goto fail; }
         entries++;
 
         if (archive_entry_filetype_is_set(e) && archive_entry_filetype(e) != AE_IFREG) continue;
@@ -384,29 +359,25 @@ static void extract_zip_doc(const unsigned char *data, size_t size, enum zip_kin
         while (name[0] == '/') name++;
         if (!*name) continue;
         if (kind == ZK_EPUB) {
-            const char *ext = file_extension(name);
+            const char *ext;
+            (void)search_file_kind(name, &ext);
             if (strcasecmp(ext, "xhtml") && strcasecmp(ext, "html") && strcasecmp(ext, "htm")) continue;
         } else if (strcasecmp(name, kind == ZK_DOCX ? "word/document.xml" : "content.xml")) continue;
-        if (archive_entry_is_encrypted(e)) {
-            archive_read_free(a);
-            die(EXIT_ERR, "archive member is encrypted");
-        }
+        if (archive_entry_is_encrypted(e)) die(EXIT_ERR, "archive member is encrypted");
         /* Reject obvious zip bombs before decompressing when header declares a huge size. */
-        if (archive_entry_size_is_set(e) && archive_entry_size(e) > (la_int64_t)MAX_MEMBER_BYTES) {
-            archive_read_free(a);
+        if (archive_entry_size_is_set(e) && archive_entry_size(e) > (la_int64_t)MAX_MEMBER_BYTES)
             die(EXIT_TOO_LARGE, "archive member exceeds size limit");
-        }
         if (total_unpacked >= MAX_UNPACKED_TOTAL) break;
 
         size_t cap = 16384, member_len = 0;
         unsigned char *member_buf = malloc(cap);
-        if (!member_buf) { archive_read_free(a); die(EXIT_ERR, "out of memory"); }
+        if (!member_buf) die(EXIT_ERR, "out of memory");
         for (;;) {
             if (member_len == cap) {
                 if (cap >= MAX_MEMBER_BYTES) break;
                 size_t ncap = cap * 2u > MAX_MEMBER_BYTES ? MAX_MEMBER_BYTES : cap * 2u;
                 unsigned char *nbuf = realloc(member_buf, ncap);
-                if (!nbuf) { free(member_buf); archive_read_free(a); die(EXIT_ERR, "out of memory"); }
+                if (!nbuf) die(EXIT_ERR, "out of memory");
                 member_buf = nbuf;
                 cap = ncap;
             }
@@ -414,7 +385,7 @@ static void extract_zip_doc(const unsigned char *data, size_t size, enum zip_kin
             if (want > MAX_UNPACKED_TOTAL - total_unpacked) want = MAX_UNPACKED_TOTAL - total_unpacked;
             if (want == 0) break;
             la_ssize_t nr = archive_read_data(a, member_buf + member_len, want);
-            if (nr < 0) { free(member_buf); archive_die(a, "zip member read failed", "corrupt member"); }
+            if (nr < 0) { prefix = "zip member read failed"; fallback = "corrupt member"; goto fail; }
             if (nr == 0) break;
             member_len += (size_t)nr;
             total_unpacked += (size_t)nr;
@@ -431,6 +402,11 @@ static void extract_zip_doc(const unsigned char *data, size_t size, enum zip_kin
 
     archive_read_free(a);
     if (!matched) die(EXIT_UNSUPPORTED, "no extractable document content in archive");
+    return;
+fail: {
+    const char *err = archive_error_string(a);
+    die(EXIT_ERR, "%s: %s", prefix, err ? err : fallback);
+}
 }
 
 /* ---- PDF extraction via libmupdf ---- */
@@ -565,11 +541,8 @@ int main(int argc, char **argv)
         if (setrlimit(rlimits[i].res, &rl) != 0)
             die(EXIT_SANDBOX, "setrlimit(%s): %s", rlimits[i].name, strerror(errno));
     }
-    if (base_child_prepare_fds(NULL, 0, 3) < 0) {
-        long max_fd = sysconf(_SC_OPEN_MAX);
-        if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
-        for (int fd = 3; fd < (int)max_fd; fd++) (void)close(fd);
-    }
+    if (base_child_prepare_fds(NULL, 0, 3) < 0)
+        die(EXIT_SANDBOX, "close inherited file descriptors: %s", strerror(errno));
 
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
@@ -599,24 +572,15 @@ int main(int argc, char **argv)
     }
     size_t len = (size_t)nread;
 
-    const char *ext = file_extension(path);
+    const char *ext;
+    int is_text = search_file_kind(path, &ext) == SEARCH_KIND_TEXT;
     struct outbuf out = { 0 };
 
     static const struct zip_format { const char *ext; enum zip_kind kind; } zip_exts[] = {
         { "docx", ZK_DOCX }, { "odt", ZK_ODT }, { "epub", ZK_EPUB }, { NULL, 0 },
     };
-    static const char *const text_exts[] = {
-        "txt", "md", "markdown", "c", "h", "cc", "cpp", "hpp",
-        "py", "sh", "conf", "ini", "toml", "yaml", "yml", "json",
-        "csv", "tsv", "xml", "html", "htm", "tex", "log", "rs",
-        "go", "js", "ts", "java", "kt", "php", "rb", "pl", "lua",
-        "sql", "rst", "org", "srt", "vtt",
-        NULL
-    };
     const struct zip_format *zip = zip_exts;
     while (zip->ext && strcasecmp(ext, zip->ext)) zip++;
-    const char *const *text = text_exts;
-    while (*text && strcasecmp(ext, *text)) text++;
 
     if (zip->ext) {
         if (len < 4 || data[0] != 'P' || data[1] != 'K' ||
@@ -627,24 +591,25 @@ int main(int argc, char **argv)
             die(EXIT_ERR, "not a valid %s zip archive", zip->ext);
         }
         extract_zip_doc(data, len, zip->kind, &out);
-    } else if (!strcasecmp(ext, "pdf") || (!*text && len >= 5 && !memcmp(data, "%PDF-", 5))) {
+    } else if (!strcasecmp(ext, "pdf") || (!is_text && len >= 5 && !memcmp(data, "%PDF-", 5))) {
 #if HAVE_MUPDF
         extract_pdf(data, len, &out);
 #else
         die(EXIT_UNSUPPORTED, "PDF support not built in (libmupdf unavailable)");
 #endif
     } else {
-        if (!*text) {
+        if (!is_text) {
             /* Sniff unknown types: no NUL and predominantly printable UTF-8. */
             size_t limit = len < SNIFF_BYTES ? len : SNIFF_BYTES;
             if (memchr(data, 0, limit)) die(EXIT_UNSUPPORTED, "unsupported binary file");
-            size_t i = limit >= 3 && !memcmp(data, "\xEF\xBB\xBF", 3) ? 3 : 0;
+            const unsigned char *p = data + (limit >= 3 && !memcmp(data, "\xEF\xBB\xBF", 3) ? 3 : 0);
             size_t bad = 0, controls = 0, units = 0;
-            for (size_t step; i < limit; i += step, units++) {
-                unsigned char c = data[i];
-                step = c < 0x80 ? 1 : utf8_valid_seq(data + i, len - i);
-                if (step == 0) { step = 1; bad++; }
-                if ((c < 0x20 && c != 0x1B && !strchr("\t\n\r\f\v", c)) || c == 0x7F) controls++;
+            while (p < data + limit) {
+                const unsigned char *start = p;
+                uint32_t cp = base_utf8_next(&p, data + len, BASE_UTF8_STRICT);
+                bad += cp == 0xFFFDu && p - start == 1;
+                controls += (cp < 0x20 && cp != 0x1B && !strchr("\t\n\r\f\v", (int)cp)) || cp == 0x7F;
+                units++;
             }
             if (controls * 20u > units || bad * 20u > units) die(EXIT_UNSUPPORTED, "unsupported binary file");
         }

@@ -96,8 +96,10 @@
 /* Pump buffers, per direction. */
 #define EXTDISPLAY_BROKER_PUMP_BUFFER (64 * 1024)
 
-/* Encode the advertised code; 0 on success. */
+/* Encode/decode the advertised code; 0 on success (decode leaves key unchanged on failure). */
 int extdisplay_broker_code_encode(const unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES], char *text, size_t size);
+int extdisplay_broker_code_decode(const char *text, size_t length,
+                                  unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES]);
 
 #ifndef EXTDISPLAY_BROKER_NO_OPENSSL
 #include <openssl/ssl.h>
@@ -130,11 +132,7 @@ int extdisplay_broker_tls_init(void);
 SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key, SSL_psk_client_cb_func callback);
 /* Check the negotiated profile before any application I/O; 0 on success. */
 int extdisplay_broker_tls_check(SSL *ssl);
-/* Bounded server handshake on a nonblocking socket. On success return 0 and,
- * when non-NULL, store the matched peer index or SESSION in authenticated.
- * Use a fresh SSL from the server context; this operation owns its message callback. */
-int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms, int *authenticated);
-/* Nonblocking form of tls_accept. Initialize a fresh SSL on a nonblocking
+/* Nonblocking server handshake. Initialize a fresh SSL on a nonblocking
  * fd, then step it with stable per-handshake storage until completion.
  * The step returns POLLIN/POLLOUT to retry, 0 when authenticated, -1 on
  * failure (with a reason that never contains data from the peer). */

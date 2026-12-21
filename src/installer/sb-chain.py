@@ -17,10 +17,8 @@ Secure Boot on.
 Writes STAGING/root (the packages unpacked, modules indexed by depmod) and
 STAGING/chain.json (release, package versions, kernel version, file paths).
 """
-from contextlib import nullcontext
 import gzip
-import html.parser
-import io
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
@@ -43,30 +41,25 @@ POLICY = locachy_network.HttpsPolicy(max_time=600, connect_timeout=30)
 
 
 def fetch(url, dest=None, sha256=None):
-    output = nullcontext(io.BytesIO()) if dest is None else open(dest, "wb")
-    with output as out:
+    if dest is None:
+        return locachy_network.fetch_https(url, policy=locachy_network.HttpsPolicy(
+            max_bytes=4 << 20, max_time=60, connect_timeout=30))
+    with open(dest, "wb") as out:
         locachy_network.stream_https(url, out, policy=POLICY,
                                      digest=("sha256", sha256) if sha256 is not None else None)
-        if dest is None:
-            return out.getvalue()
-
-
-class Links(html.parser.HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.names = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            href = dict(attrs).get("href") or ""
-            if re.fullmatch(r"\d+/", href):
-                self.names.append(int(href[:-1]))
 
 
 def newest_release():
-    links = Links()
-    links.feed(fetch(BASE + "/releases/").decode())
-    for number in sorted(set(links.names), reverse=True):
+    numbers = set()
+
+    class ReleaseLinks(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            href = dict(attrs).get("href") if tag == "a" else None
+            if href and re.fullmatch(r"\d+/", href):
+                numbers.add(int(href[:-1]))
+
+    ReleaseLinks().feed(fetch(BASE + "/releases/").decode())
+    for number in sorted(numbers, reverse=True):
         try:
             fetch(f"{BASE}/releases/{number}/Everything/x86_64/os/repodata/repomd.xml")
             return number

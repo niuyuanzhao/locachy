@@ -29,11 +29,13 @@ SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 class FirmwareHelperTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="test-fw-", dir=SCRATCH)
+        jobs_mode = mock.patch.object(fw.locachy_jobs, "execution_mode", return_value="offline")
+        jobs_mode.start()
+        self.addCleanup(jobs_mode.stop)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         # Offline unless a test says otherwise; the fixed paths, injected here.
-        for name, value in (("route_mutation", mock.Mock(return_value=(None, "offline"))),
-                            ("FIRMWARE_LOCK_PATH", str(self.root / "firmware.lock")),
+        for name, value in (("FIRMWARE_LOCK_PATH", str(self.root / "firmware.lock")),
                             ("SNAPSHOT_DIR", str(self.root / "snapshots")),
                             ("JOB_DIR", str(self.root / "jobs")),
                             ("SPOOL_OWNER", os.getuid())):
@@ -386,8 +388,8 @@ from pathlib import Path
 args = sys.argv[1:]
 Path({str(seen)!r}).write_bytes(Path(args[args.index("-w") + 1]).read_bytes())
 """)
-        with mock.patch.object(fw, "route_mutation", return_value=(None, "job")), \
-                mock.patch.object(fw, "job_number", lambda: "7"), \
+        with mock.patch.object(fw.locachy_jobs, "execution_mode", return_value="job"), \
+                mock.patch.object(fw.locachy_jobs, "current_job_id", return_value="job-7"), \
                 mock.patch.object(fw, "FLASHROM_BIN_PATH", str(mock_fr)), mock.patch.object(fw, "ITCO_GUARD", False), \
                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
             rc = fw.cmd_spi_write(type("A", (), {"programmer": "ch341a_spi", "image": str(image), "chip": "",
@@ -1017,14 +1019,14 @@ print(json.dumps({"Error": {"Domain": "FwupdError", "Code": 9, "Message": "No re
 
             # Job-mode private_snapshot verification
             copy = self.accept(fx["stock_bytes"], number="9")
-            with mock.patch.object(fw, "route_mutation", return_value=(None, "job")), \
-                    mock.patch.object(fw, "job_number", lambda: "9"), \
+            with mock.patch.object(fw.locachy_jobs, "execution_mode", return_value="job"), \
+                    mock.patch.object(fw.locachy_jobs, "current_job_id", return_value="job-9"), \
                     mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(copy)})()), 0)
             # Tampered recorded digest in job mode is refused
             self.accept(fx["stock_bytes"], number="9", digest="0" * 64)
-            with mock.patch.object(fw, "route_mutation", return_value=(None, "job")), \
-                    mock.patch.object(fw, "job_number", lambda: "9"), \
+            with mock.patch.object(fw.locachy_jobs, "execution_mode", return_value="job"), \
+                    mock.patch.object(fw.locachy_jobs, "current_job_id", return_value="job-9"), \
                     mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(copy)})()), 1)
 

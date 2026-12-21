@@ -11,10 +11,10 @@ static void filesearch_test_wait(void)
 {
     double deadline = ms() + 10000;
     while (filesearch_active() && ms() < deadline) {
-        struct pollfd p = {edit_filesearch_fd(filesearch_ui.search), POLLIN, 0};
+        struct pollfd p = {filesearch_ui.search->fd, POLLIN, 0};
         (void)poll(&p, 1, 10); filesearch_tick();
     }
-    CHECK(!filesearch_active()); CHECK(!*edit_filesearch_error(filesearch_ui.search));
+    CHECK(!filesearch_active()); CHECK(filesearch_ui.search && !*filesearch_ui.search->error);
 }
 /* Supply Escape only after the running picker repaints its final count. */
 static int leave_finished_results(void)
@@ -41,11 +41,11 @@ int main(int argc, char **argv)
     strcpy(filesearch_fields.pattern, "needle");
     filesearch_fields.scope = 2;
     CHECK(filesearch_start_ui(NULL)); filesearch_test_wait();
-    CHECK(edit_filesearch_count(filesearch_ui.search) == 2);
-    struct edit_filematch *match = edit_filesearch_match(filesearch_ui.search, 0);
+    CHECK(filesearch_ui.search->count == 2);
+    struct edit_filematch *match = &filesearch_ui.search->matches[0];
     CHECK(match->from_buffer); filesearch_open_match(match); CHECK(cur_tab()->cursor == 6 && cur_tab()->anchor == 0);
     /* Replace first checked occurrence only; prompt then explicit confirmation. */
-    edit_filesearch_match(filesearch_ui.search, 1)->checked = 0;
+    filesearch_ui.search->matches[1].checked = 0;
     push('w', 0, NULL); push('o', 0, NULL); push('r', 0, NULL); push('d', 0, NULL); push('\n', 0, NULL); push('r', 0, NULL);
     filesearch_replace_checked(); CHECK(qhead == qtail);
     CHECK(doc_len(t->doc) == strlen("word one\nneedle two\n") && !memcmp(buffer_text(&t->doc->buf), "word one\nneedle two\n", doc_len(t->doc))); CHECK(doc_modified(t->doc));
@@ -58,17 +58,17 @@ int main(int argc, char **argv)
     strcpy(filesearch_fields.pattern, "unsaved-project-only");
     filesearch_fields.scope = 0; base_copy_z(filesearch_fields.root, sizeof filesearch_fields.root, test_dir);
     CHECK(filesearch_start_ui(NULL)); filesearch_test_wait();
-    CHECK(edit_filesearch_count(filesearch_ui.search) == 1 && edit_filesearch_match(filesearch_ui.search, 0)->from_buffer);
+    CHECK(filesearch_ui.search->count == 1 && filesearch_ui.search->matches[0].from_buffer);
     CHECK(!strstr(file_bytes(at_dir("filesearch-open.txt")), "unsaved-project-only"));
     CHECK(project && !strcmp(project->root, test_dir)); filesearch_fields.scope = 1;
     CHECK(filesearch_start_ui(NULL)); filesearch_test_wait();
-    CHECK(edit_filesearch_count(filesearch_ui.search) == 1 && edit_filesearch_match(filesearch_ui.search, 0)->from_buffer);
+    CHECK(filesearch_ui.search->count == 1 && filesearch_ui.search->matches[0].from_buffer);
     strcpy(filesearch_fields.pattern, "needle");
     /* Disk scope only the generated fixture; not any home/project root. */
     put_file(at_dir("filesearch-disk.txt"), "needle disk\r\n");
     filesearch_fields.scope = 0; base_copy_z(filesearch_fields.root, sizeof filesearch_fields.root, test_dir);
     strcpy(filesearch_fields.include, "filesearch-disk.txt");
-    CHECK(filesearch_start_ui(NULL)); filesearch_test_wait(); CHECK(edit_filesearch_count(filesearch_ui.search) == 1);
+    CHECK(filesearch_start_ui(NULL)); filesearch_test_wait(); CHECK(filesearch_ui.search->count == 1);
     push('\n', 0, NULL); push('r', 0, NULL); filesearch_replace_checked(); CHECK(qhead == qtail);
     CHECK(!strcmp(file_bytes(at_dir("filesearch-disk.txt")), "word disk\r\n"));
     /* Cancel configuration/results menus: real paths execute without mutation. */
@@ -118,7 +118,7 @@ int main(int argc, char **argv)
     filesearch_menu();
     CHECK(qhead == qtail && !strcmp(filesearch_fields.pattern, "sub") && filesearch_fields.scope == 2);
     filesearch_test_wait();
-    CHECK(edit_filesearch_count(filesearch_ui.search) >= 1);
+    CHECK(filesearch_ui.search->count >= 1);
     kept = filesearch_ui.search;
     strcpy(filesearch_fields.pattern, "needle");
     strcpy(filesearch_fields.include, saved.include);
@@ -135,8 +135,8 @@ int main(int argc, char **argv)
     strcpy(filesearch_fields.pattern, "sub"); strcpy(filesearch_fields.include, "*");
     filesearch_fields.root[0] = '\0';
     CHECK(filesearch_start_ui(NULL)); filesearch_test_wait();
-    CHECK(edit_filesearch_count(filesearch_ui.search) >= 1 &&
-          strstr(edit_filesearch_match(filesearch_ui.search, 0)->path, "/sub/doc.txt"));
+    CHECK(filesearch_ui.search->count >= 1 &&
+          strstr(filesearch_ui.search->matches[0].path, "/sub/doc.txt"));
     CHECK(chdir(old_cwd) == 0);
     filesearch_fields = saved;
     base_copy_z(filesearch_fields.root, sizeof filesearch_fields.root, test_dir);
@@ -150,7 +150,7 @@ int main(int argc, char **argv)
     filesearch_results_ui();
     poll_test_key = NULL;
     CHECK(qhead == qtail && on_screen("Searching...") < 0 && on_screen("0 matches") >= 0);
-    CHECK(!filesearch_active() && edit_filesearch_count(filesearch_ui.search) == 0);
+    CHECK(!filesearch_active() && filesearch_ui.search->count == 0);
     /* Kate's startSearch: In Open Files without a document starts nothing. */
     kept = filesearch_ui.search; reset(); filesearch_fields.scope = 2;
     CHECK(!filesearch_start_ui(NULL) && qhead == qtail && filesearch_ui.search == kept);

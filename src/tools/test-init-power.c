@@ -78,7 +78,6 @@ static int fixture_write_file(int, const char *, const char *);
 #define screen_flush test_screen_flush
 #define screen_refresh test_screen_refresh
 #define screen_places test_screen_places
-#define screen_lend test_screen_lend
 #define screen_lend_outputs test_screen_lend_outputs
 #define screen_take_back test_screen_take_back
 #define keys_leds test_keys_leds
@@ -214,9 +213,8 @@ void say(const char *fmt, ...)
 void screen_flush(void) {}
 int screen_refresh(void) { return 1; }
 int screen_places(struct screen_output *out, int max) { (void)out; (void)max; return 0; }
-int screen_lend(uint32_t *id) { *id = 1; return open("/dev/null", O_RDONLY | O_CLOEXEC); }
 int screen_lend_outputs(const char *const *names, int n, uint32_t *id)
-{ (void)names; (void)n; return screen_lend(id); }
+{ (void)names; (void)n; *id = 1; return open("/dev/null", O_RDONLY | O_CLOEXEC); }
 int screen_take_back(uint32_t id) { (void)id; return 0; }
 void keys_leds(int on) { (void)on; }
 int keys_locks(void) { return 0; }

@@ -174,7 +174,7 @@ def transaction(path: Union[str, os.PathLike[str]],
 def atomic_write_bytes(path: Union[str, os.PathLike[str]], data: Union[bytes, bytearray, memoryview],
                        mode: int = 0o644, *, dir_fsync: bool = True, exclusive: bool = False,
                        owner: Optional[tuple[int, int]] = None, parent_nofollow: bool = False,
-                       dir_sync_ignore=()) -> None:
+                       dir_sync_ignore=(), parent_mode=0o755) -> None:
     """Replace path with data atomically: atomic_write_bytes_at in its parent
     directory, which is made when missing. Not locked: for files that have a
     single writer under a domain lock, or use transaction() for shared state.
@@ -185,7 +185,7 @@ def atomic_write_bytes(path: Union[str, os.PathLike[str]], data: Union[bytes, by
     if not os.path.isabs(raw):
         raw = os.path.abspath(raw)
     parent, name = os.path.split(raw)
-    os.makedirs(parent, mode=0o755, exist_ok=True)
+    os.makedirs(parent, mode=parent_mode, exist_ok=True)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
     dirfd = os.open(parent, flags | (os.O_NOFOLLOW if parent_nofollow else 0))
     try:
@@ -648,7 +648,7 @@ DEFAULT_RECORD_POLICY = RecordPolicy(1 << 20)
 
 
 def read_json_record(path, *, policy=DEFAULT_RECORD_POLICY, err_cls=None,
-                     default=RAISE_IF_MISSING, dir_fd=None, object_pairs_hook=None, expected=None):
+                     default=RAISE_IF_MISSING, dir_fd=None, object_pairs_hook=None, expected=None, expect_dict=False):
     """Read a bounded no-follow JSON record, optionally matching a prior stat. Only absence uses default."""
     try:
         with contextlib.ExitStack() as stack:
@@ -666,7 +666,10 @@ def read_json_record(path, *, policy=DEFAULT_RECORD_POLICY, err_cls=None,
                 data = stream.read(policy.max_bytes + 1)
         if len(data) > policy.max_bytes:
             raise ValueError(_("record exceeds {limit} bytes: {name}").format(limit=policy.max_bytes, name=path))
-        return json.loads(data.decode("utf-8", errors="strict"), object_pairs_hook=object_pairs_hook)
+        obj = json.loads(data.decode("utf-8", errors="strict"), object_pairs_hook=object_pairs_hook)
+        if expect_dict and not isinstance(obj, dict):
+            raise ValueError(_("not a JSON object: {path}").format(path=path))
+        return obj
     except (OSError, ValueError, RecursionError) as exc:
         if err_cls is None:
             raise
@@ -721,6 +724,7 @@ def write_json_atomic(
     owner: Optional[tuple[int, int]] = None,
     dir_sync_ignore=(),
     expected=ANY,
+    parent_mode=0o755,
 ) -> bool:
     """Serialize obj as UTF-8 JSON and publish it atomically.
 
@@ -748,11 +752,11 @@ def write_json_atomic(
     raw = os.path.abspath(os.fspath(path))
     if not locked or exclusive:
         atomic_write_bytes(raw, payload, mode=mode, exclusive=exclusive, owner=owner,
-                           parent_nofollow=parent_nofollow, dir_sync_ignore=dir_sync_ignore)
+                           parent_nofollow=parent_nofollow, dir_sync_ignore=dir_sync_ignore, parent_mode=parent_mode)
         return True
     parent = os.path.dirname(raw)
     if parent:
-        os.makedirs(parent, mode=0o755, exist_ok=True)
+        os.makedirs(parent, mode=parent_mode, exist_ok=True)
     return transaction(raw, lambda _old: payload, mode=mode)
 
 

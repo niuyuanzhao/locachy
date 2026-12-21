@@ -108,11 +108,6 @@
 # files dropped on it, nothing else; a host program (host="1") too.
 set -euo pipefail
 
-die() {
-    printf 'locachy-app: %s\n' "$*" >&2
-    exit 1
-}
-
 CGROUP_BASE="${LOCACHY_CGROUP_BASE:-/sys/fs/cgroup}"
 APP_UID=1000
 # The user directories every container shares with the host (XDG names).
@@ -126,16 +121,11 @@ CLIPBOARD="${LOCACHY_CLIPBOARD_TOOL:-/usr/local/lib/locachy/clipboard}"
 TOR_ENFORCE="${LOCACHY_TOR_ENFORCE:-/usr/local/lib/locachy/tor-enforce}"
 _rc_sh=$(dirname "$(readlink -f "$0")")/locachy_rc.sh
 [ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
-[ -r "$_rc_sh" ] || die 'locachy_rc.sh is not installed'
-# shellcheck source=locachy_rc.sh
 . "$_rc_sh"
+die() { locachy_die locachy-app "$*"; }
 RC_CONF="${LOCACHY_RC_CONF:-/etc/locachy/rc.conf}"
 # rc.conf is read layered over its machine profile (locachy_config.read_rc).
 MACHINES_DIR="${LOCACHY_MACHINES_DIR:-/usr/local/share/locachy/machines}"
-WINMAINT_TOOL="${LOCACHY_WINMAINT_TOOL:-/usr/local/bin/locachy-winmaint}"
-COMPUTE_TOOL="${LOCACHY_COMPUTE_TOOL:-/usr/local/bin/locachy-compute}"
-# The installation ISOs a Windows VM without vm_iso / vm_virtio_iso is given (tools/WINISO.md).
-WINISO_TOOL="${LOCACHY_WINISO_TOOL:-/usr/local/bin/locachy-winiso}"
 # The containers' sound: the directories of the restricted sockets of the
 # host's servers (audio-client; 50-locachy-sockets.conf, 50-locachy-pulse.conf).
 # A container gets the directories, not the sockets: servers started again
@@ -214,274 +204,38 @@ read_nul_stream() { # RESULT STRIDE CMD...
     fi
 }
 
-app_python() { # MODULE [--as-user] ARGS...
-    local helper prefix=()
+app_python() { # MODULE ARGS...
+    local helper
     helper=$(py_helper "locachy_$1.py") || return
     shift
-    if [ "${1:-}" = --as-user ]; then
-        prefix=("${vm_drop[@]}"); shift
-    fi
-    "${prefix[@]}" python3 -I "$helper" "$@"
+    python3 -I "$helper" "$@"
 }
 
-# KIND=custom applies the declarative VM's restrictions; callers resolve defaults.
-vm_validate_opt() { # NAME KEY VALUE [KIND]
-    local name=$1 key=$2 val=$3 kind=${4:-} p expected suffix= choices=()
-    case "$key:$kind" in
-    vm_memory:*|vm_cpus:*)
-        [[ "$val" =~ ^[1-9][0-9]*$ ]] || die "$name: invalid $key ($val)"
-        return 0 ;;
-    vm_display:custom) choices=(gtk sdl none); expected="gtk, sdl, or none" ;;
-    vm_display:*)
-        [[ "$val" =~ ^[A-Za-z0-9][A-Za-z0-9_,=.-]{0,63}$ ]] || die "$name: invalid $key ($val)"
-        return 0 ;;
-    vm_uefi:*|vm_tpm:*|vm_share_home:*|vm_audio:*)
-        [ "$val" = 0 ] || [ "$val" = 1 ] || die "$name: $key must be 0 or 1"
-        return 0 ;;
-    vm_os:*) choices=(linux windows); expected="linux or windows" ;;
-    vm_nic:*) choices=(virtio e1000e); expected="virtio or e1000e" ;;
-    vm_gpu:*) choices=(2d gl); expected="2d or gl" ;;
-    vm_disk_bus:custom) choices=(virtio nvme sata); expected="virtio, nvme, or sata" ;;
-    vm_disk_bus:*) choices=(virtio nvme); expected="virtio or nvme" ;;
-    vm_base:*|vm_disk:*|vm_iso:*|vm_virtio_iso:*)
-        case $val in /*) ;; *) die "$name: $key must be an absolute path: $val" ;; esac
-        # A custom VM's images must not live in its removable state directory.
-        if [ "$kind" = custom ]; then
-            case $val in
-            */../*|*/..|*/./*|*/.) die "$name: $key has . or .. in it: $val" ;;
-            "$VM_STATE"/*) die "$name: $key is inside $VM_STATE, which remove deletes: $val" ;;
-            esac
-            [ -e "$val" ] || die "$name: $key does not exist: $val"
-        fi
-        case $key in
-        vm_iso|vm_virtio_iso) [ -f "$val" ] || die "$name: $key must be a regular file (not a directory or a device): $val" ;;
-        esac
-        ${vm_drop[@]+"${vm_drop[@]}"} test -r "$val" || die "$name: $key ($val) is not readable by uid $APP_UID"
-        [ "$key" != vm_disk ] || ${vm_drop[@]+"${vm_drop[@]}"} test -w "$val" || die "$name: $key ($val) is not writable by uid $APP_UID"
-        return 0 ;;
-    *) die "$name: no validator for $key" ;;
-    esac
-    for p in "${choices[@]}"; do [ "$val" = "$p" ] && return 0; done
-    [ "$kind" != winmaint ] || suffix=" for winmaint"
-    die "$name: unknown $key \"$val\"$suffix (expected $expected)"
-}
-
-# Build the foreground launcher command for a vm="1" app into vm_cmd.
-vm_command() { # NAME QMP_SOCK WANT_NET STATE_DIR
-    local name="$1" qmp_sock="$2" want_net="$3" state_dir="$4" kind display vname spec key val
-    local os base disk iso virtio_iso mem cpus uefi tpm share_home nic gpu bus audio
-    local disk_path disk_fmt qemu _pair iso_boot=1 blank=0 seed= record=() out rc
-    kind=$(conf_value "$name" vm_kind)
-    display=$(conf_value "$name" vm_display)
-    [ -n "$display" ] || display=gtk
-    vm_validate_opt "$name" vm_display "$display"
-    vm_cmd=()
-    case "$kind" in
-    winmaint)
-        [ -x "$WINMAINT_TOOL" ] || die "$name: $WINMAINT_TOOL is not installed"
-        vm_cmd=("$WINMAINT_TOOL" vm --display "$display" --qmp-sock "$qmp_sock")
-        [ "$want_net" = 1 ] || vm_cmd+=(--no-net)
-        for spec in vm_memory:--memory vm_cpus:--cpus vm_iso:--iso vm_virtio_iso:--virtio-iso vm_nic:--nic vm_disk_bus:--disk-bus; do
-            key=${spec%%:*} val=$(conf_value "$name" "$key")
-            [ -n "$val" ] || continue
-            vm_validate_opt "$name" "$key" "$val" "$kind"
-            vm_cmd+=("${spec#*:}" "$val")
-        done ;;
-    compute)
-        [ -x "$COMPUTE_TOOL" ] || die "$name: $COMPUTE_TOOL is not installed"
-        vname=$(conf_value "$name" vm_name); [ -n "$vname" ] || vname=$name
-        valid_name "$vname" || die "$name: invalid vm_name ($vname)"
-        vm_cmd=("$COMPUTE_TOOL" vm run "$vname" --display "$display" --qmp-sock "$qmp_sock") ;;
-    custom|"")
-        if [ -n "$(conf_value "$name" command)" ]; then
-            [ -z "$(conf_value "$name" vm_base)$(conf_value "$name" vm_disk)" ] ||
-                die "$name: command= is exclusive with vm_base and vm_disk (command= is a launcher, not a disk)"
-            saved_command "$name"
-            vm_cmd=("${saved_cmd[@]}")
-            return 0
-        fi
-        os=$(conf_value "$name" vm_os); [ -n "$os" ] || os=linux
-        vm_validate_opt "$name" vm_os "$os" custom
-        base=$(conf_value "$name" vm_base)
-        disk=$(conf_value "$name" vm_disk)
-        [ -n "$base" ] || [ -n "$disk" ] || die "$name: custom VM needs command=, vm_base=, or vm_disk= in $CONT_CONF/$name.conf"
-        [ -z "$base" ] || [ -z "$disk" ] || die "$name: set either vm_base= (overlay) or vm_disk= (direct image), not both"
-        mem=$(conf_value "$name" vm_memory); [ -n "$mem" ] || mem=4096
-        cpus=$(conf_value "$name" vm_cpus); [ -n "$cpus" ] || cpus=4
-        vm_validate_opt "$name" vm_memory "$mem" custom
-        vm_validate_opt "$name" vm_cpus "$cpus" custom
-        uefi=$(conf_value "$name" vm_uefi); [ -n "$uefi" ] || { [ "$os" = windows ] && uefi=1 || uefi=0; }
-        tpm=$(conf_value "$name" vm_tpm)
-        [ -n "$tpm" ] || { tpm=0; [ "$os" = windows ] && command -v "${LOCACHY_SWTPM:-swtpm}" >/dev/null 2>&1 && tpm=1; }
-        share_home=$(conf_value "$name" vm_share_home); [ -n "$share_home" ] || share_home=0
-        nic=$(conf_value "$name" vm_nic); [ -n "$nic" ] || [ "$os" = windows ] || nic=virtio
-        gpu=$(conf_value "$name" vm_gpu); [ -n "$gpu" ] || gpu=2d
-        bus=$(conf_value "$name" vm_disk_bus); [ -n "$bus" ] || [ "$os" = windows ] || bus=virtio
-        audio=$(conf_value "$name" vm_audio); [ -n "$audio" ] || audio=0
-        for _pair in "vm_uefi:$uefi" "vm_tpm:$tpm" "vm_share_home:$share_home" "vm_audio:$audio" "vm_gpu:$gpu" "vm_display:$display"; do
-            vm_validate_opt "$name" "${_pair%%:*}" "${_pair#*:}" custom
-        done
-        [ -z "$nic" ] || vm_validate_opt "$name" vm_nic "$nic" custom
-        [ "$gpu" = gl ] && [ "$os" = windows ] && die "$name: vm_gpu=\"gl\" (virgl) is for Linux guests only"
-        [ -z "$bus" ] || vm_validate_opt "$name" vm_disk_bus "$bus" custom
-
-        qemu=${LOCACHY_QEMU_BIN:-qemu-system-x86_64}
-        command -v "$qemu" >/dev/null 2>&1 || die "$name: $qemu is not installed"
-        command -v qemu-img >/dev/null 2>&1 || die "$name: qemu-img is not installed"
-
-        if [ -n "$base" ]; then
-            vm_validate_opt "$name" vm_base "$base" custom
-            disk_path="$state_dir/disk.qcow2"
-            [ -e "$disk_path" ] || app_python vm --as-user qcow2-overlay "$base" "$disk_path" >/dev/null ||
-                die "$name: cannot create its overlay over $base"
-            disk_fmt=qcow2
-        else
-            vm_validate_opt "$name" vm_disk "$disk" custom
-            disk_path=$disk
-            disk_fmt=$(app_python vm --as-user disk-format "$disk" 2>/dev/null) ||
-                die "$name: vm_disk is not a raw or qcow2 image qemu-img can read: $disk"
-        fi
-        iso=$(conf_value "$name" vm_iso)
-        virtio_iso=$(conf_value "$name" vm_virtio_iso)
-        if [ "$os" = windows ]; then
-            if app_python vm --as-user disk-blank "$disk_path" "$disk_fmt" 2>/dev/null; then blank=1; fi
-            for _pair in "windows:iso" "virtio-win:virtio_iso"; do
-                local _kind=${_pair%%:*} _var=${_pair#*:}
-                [ -n "${!_var}" ] || [ ! -x "$WINISO_TOOL" ] && continue
-                rc=0; out=$("$WINISO_TOOL" path "$_kind" </dev/null 2>/dev/null) || rc=$?
-                if [ "$rc" = 0 ]; then
-                    if [[ "$out" == /* && "$out" != *$'\n'* ]] && [ -f "$out" ]; then printf -v "$_var" '%s' "$out"
-                    else printf 'locachy-app: %s: locachy-winiso path %s gave no usable path: none supplied\n' "$name" "$_kind" >&2; fi
-                elif [ "$rc" != 3 ]; then
-                    printf 'locachy-app: %s: locachy-winiso path %s failed (status %s): none supplied\n' "$name" "$_kind" "$rc" >&2
-                fi
-            done
-            if [ -z "$(conf_value "$name" vm_iso)" ]; then
-                [ -z "$iso" ] || [ "$blank" = 1 ] || iso_boot=0
-                [ -n "$iso" ] || [ "$blank" = 0 ] ||
-                    printf 'locachy-app: %s: its disk is blank and it has no Windows installation ISO: set vm_iso, or run locachy-winiso fetch windows\n' "$name" >&2
-            fi
-        fi
-        [ -z "$iso" ] || vm_validate_opt "$name" vm_iso "$iso" custom
-        [ -z "$virtio_iso" ] || vm_validate_opt "$name" vm_virtio_iso "$virtio_iso" custom
-        if [ "$os" = windows ]; then
-            if [ -n "$virtio_iso" ]; then
-                local seed_path="$state_dir/drivers.img"
-                if [ -s "$seed_path" ] && [ ! "$virtio_iso" -nt "$seed_path" ]; then
-                    seed=$seed_path
-                elif [ ! -x "$WINMAINT_TOOL" ]; then
-                    printf 'locachy-app: %s: no drivers seed: %s is not installed\n' "$name" "$WINMAINT_TOOL" >&2
-                elif ! out=$(${vm_drop[@]+"${vm_drop[@]}"} "$WINMAINT_TOOL" driver-seed --virtio-iso "$virtio_iso" --out "$seed_path" </dev/null); then
-                    printf 'locachy-app: %s: no drivers seed: locachy-winmaint driver-seed failed\n' "$name" >&2
-                elif [ "$out" != "$seed_path" ] || [ ! -s "$seed_path" ]; then
-                    printf 'locachy-app: %s: no drivers seed: locachy-winmaint driver-seed did not make %s\n' "$name" "$seed_path" >&2
-                else
-                    seed=$seed_path
-                fi
-            fi
-            if [ -z "$bus" ]; then
-                [ "$blank" = 1 ] && [ -n "$seed" ] && bus=virtio || bus=nvme
-                record+=(vm_disk_bus "$bus")
-            fi
-            if [ -z "$nic" ]; then
-                [ "$blank" = 1 ] && [ -n "$seed" ] && nic=virtio || nic=e1000e
-                record+=(vm_nic "$nic")
-            fi
-            if [ "${#record[@]}" -gt 0 ]; then
-                if [ "$blank" = 1 ] && [ -z "$seed" ]; then
-                    if [ -z "$virtio_iso" ]; then
-                        printf 'locachy-app: %s: virtio-win is not available (no vm_virtio_iso, and locachy-winiso has none: the virtio-win package): NVMe disk and e1000e network, which Windows has drivers for\n' "$name" >&2
-                    else
-                        printf 'locachy-app: %s: Windows Setup cannot load the virtio-win drivers by itself (no drivers seed): NVMe disk and e1000e network, which Windows has drivers for\n' "$name" >&2
-                    fi
-                fi
-                conf_set "$name" "${record[@]}"
-                printf 'locachy-app: %s: recorded %sin %s/%s.conf\n' "$name" "$(printf '%s="%s" ' "${record[@]}")" "$CONT_CONF" "$name" >&2
-            fi
-        fi
-        if [ "$share_home" = 1 ]; then
-            local uhome
-            uhome=$(getent passwd "$APP_UID" | cut -d: -f6 || true)
-            [ -n "$uhome" ] && [ -d "$uhome" ] || die "$name: vm_share_home=\"1\" but uid $APP_UID has no home directory"
-            app_python vm find-virtiofsd >/dev/null 2>&1 || die "$name: vm_share_home=\"1\" requires virtiofsd"
-            vm_need_vfs=1 vm_vfs_dir=$uhome
-        fi
-        if [ "$tpm" = 1 ]; then
-            local swtpm_bin=${LOCACHY_SWTPM:-swtpm}
-            command -v "$swtpm_bin" >/dev/null 2>&1 || die "$name: vm_tpm=\"1\" requires $swtpm_bin"
-            vm_need_tpm=1
-        fi
-        [ "$audio" != 1 ] || [ -S "$PULSE_SOCKETS/native" ] ||
-            die "$name: vm_audio=\"1\" needs the sound server (no restricted socket at $PULSE_SOCKETS/native)"
-
-        local build_args=(custom-argv --name "$name" --qemu "$qemu" --os "$os" --memory "$mem" --cpus "$cpus"
-                          --display "$display" --gpu "$gpu" --disk-path "$disk_path" --disk-fmt "$disk_fmt"
-                          --disk-bus "$bus" --qmp-sock "$qmp_sock" --nic "${nic:-virtio}")
-        [ "$want_net" = 1 ] && build_args+=(--want-net)
-        [ "$uefi" = 1 ] && build_args+=(--uefi --state-dir "$state_dir")
-        [ -n "$iso" ] && build_args+=(--iso "$iso")
-        [ "$iso_boot" = 1 ] || build_args+=(--no-iso-boot)
-        [ -n "$virtio_iso" ] && build_args+=(--virtio-iso "$virtio_iso")
-        [ -n "$seed" ] && build_args+=(--seed "$seed")
-        [ "$audio" = 1 ] && build_args+=(--audio)
-        [ "$vm_need_tpm" = 1 ] && build_args+=(--tpm-sock "$state_dir/swtpm.sock")
-        [ "$vm_need_vfs" = 1 ] && build_args+=(--vfs-sock "$state_dir/vfs-home.sock")
-        read_nul_stream vm_cmd 1 app_python vm --as-user "${build_args[@]}" ||
-            die "$name: cannot build QEMU command" ;;
-    *) die "$name: unknown vm_kind \"$kind\" (expected winmaint, compute, or custom)" ;;
-    esac
-}
-
-# The vm_* keys a VM's configuration may have; any other vm_* key is refused.
-VM_KEYS=" vm_kind vm_name vm_freeze vm_display vm_memory vm_cpus vm_iso vm_base vm_disk vm_uefi vm_tpm vm_share_home vm_virtio_iso vm_os vm_nic vm_gpu vm_disk_bus vm_audio vm_attach vm_detach "
 VM_STATE="${LOCACHY_VM_STATE:-/var/lib/locachy/vms}"
-vm_drop=() vm_helpers=() vm_need_tpm=0 vm_need_vfs=0 vm_vfs_dir=
+vm_drop=() vm_helpers=() vm_detach_cmd=()
 
-vm_check_keys() { # NAME: refuse unknown vm_* keys and keys that do not apply to the kind
-    local name="$1" key kind custom_only=
-    [ "${APP_CONFIG_NAME:-}" = "$name" ] || load_config_snapshot "$name"
-    for key in "${!APP_CONF[@]}"; do
-        case $key in
-        vm_*)
-            case $VM_KEYS in *" $key "*) ;; *) die "$name: unknown $key in $CONT_CONF/$name.conf (the vm_* keys are a closed set: see VM-APPS.md)" ;; esac ;;
-        esac
-    done
-    kind=$(conf_value "$name" vm_kind)
-    case $kind in
-    winmaint) custom_only="vm_base vm_disk vm_uefi vm_tpm vm_share_home vm_os vm_gpu vm_audio" ;;
-    compute)  custom_only="vm_base vm_disk vm_uefi vm_tpm vm_share_home vm_virtio_iso vm_os vm_nic vm_gpu vm_disk_bus vm_audio" ;;
-    esac
-    for key in $custom_only; do
-        [ -z "$(conf_value "$name" "$key")" ] || die "$name: $key is for vm_kind custom only (vm_kind is $kind)"
-    done
-    if [ "$kind" = compute ]; then
-        for key in vm_memory vm_cpus vm_iso; do
-            [ -z "$(conf_value "$name" "$key")" ] || die "$name: $key does not apply to vm_kind compute (the VM keeps its own hardware)"
-        done
-        local vname; vname=$(conf_value "$name" vm_name)
-        [ -z "$vname" ] || valid_name "$vname" || die "$name: invalid vm_name ($vname)"
-    elif [ -n "$(conf_value "$name" vm_name)" ]; then
-        die "$name: vm_name applies to vm_kind compute only"
-    fi
-}
-
-# True when running as real init_user_ns root (not a rootless --map-root-user namespace).
-vm_real_root() {
-    local a b c
-    [ "$(id -u)" = 0 ] || return 1
-    [ -r /proc/self/uid_map ] || return 0
-    while read -r a b c; do
-        [ "$a" = 0 ] && [ "$b" = 0 ] && [ "$c" -gt "$APP_UID" ] && return 0
-    done </proc/self/uid_map
-    return 1
+# Use the same locked configuration snapshot as the rest of this launch.
+vm_command() { # NAME QMP_SOCK WANT_NET STATE_DIR [COMMAND...]
+    local name=$1 qmp=$2 net=$3 state_dir=$4 record=() key
+    shift 4
+    read_nul_stream record 1 app_python vm prepare-vm "$name" "$CONT_CONF/$name.conf" \
+        "$qmp" "$net" "$state_dir" "$APP_UID" "$PULSE_SOCKETS/native" "${#vm_drop[@]}" -- \
+        "${vm_drop[@]}" "$@" < <(for key in "${!APP_CONF[@]}"; do printf '%s\0%s\0' "$key" "${APP_CONF[$key]}"; done) || exit 1
+    [ "${#record[@]}" -ge 4 ] || die "$name: incomplete VM launch record"
+    vm_need_tpm=${record[0]} vm_need_vfs=${record[1]} vm_vfs_dir=${record[2]} vm_cmd=("${record[@]:3}")
 }
 
 # The launch prefix of a VM's helpers and QEMU: uid 1000 with the kvm group and
 # no_new_privs when running as real host root; nothing in unprivileged namespaces.
 vm_set_drop() {
-    local gid kvm_gid
-    vm_drop=()
-    vm_real_root || return 0
+    local gid kvm_gid a b c mapped=0
+    [ "$(id -u)" = 0 ] || return 0
+    if [ -r /proc/self/uid_map ]; then
+        while read -r a b c; do
+            if [ "$a" = 0 ] && [ "$b" = 0 ] && [ "$c" -gt "$APP_UID" ]; then mapped=1; break; fi
+        done </proc/self/uid_map
+        [ "$mapped" = 1 ] || return 0
+    fi
     gid=$(getent passwd "$APP_UID" | cut -d: -f4)
     [ -n "$gid" ] || die "there is no user with uid $APP_UID: create it with locachy-setup"
     kvm_gid=$(getent group kvm | cut -d: -f3 || true)
@@ -517,24 +271,19 @@ vm_hook() { # NAME KEY
     vm_hook_cmd=("$real" "$sub")
 }
 
-# The VM's detach hook, once (vm_detach_cmd, set once its attach succeeded).
-vm_detach_cmd=()
-vm_run_detach() { # NAME
-    [ "${#vm_detach_cmd[@]}" -gt 0 ] || return 0
-    local cmd=("${vm_detach_cmd[@]}")
+# After either a launch failure or VM exit, stop helpers and detach once.
+cleanup_vm() { # NAME [--helpers-only]
+    local p cmd=("${vm_detach_cmd[@]}")
+    if [ "${#vm_helpers[@]}" -gt 0 ]; then
+        app_python vm helpers-stop --grace 2 "${vm_helpers[@]}" 2>/dev/null || true
+        for p in "${vm_helpers[@]}"; do wait "$p" 2>/dev/null || true; done
+        vm_helpers=()
+    fi
+    [ "${2:-}" != --helpers-only ] || return 0
     vm_detach_cmd=()
-    "${cmd[@]}" </dev/null && return 0
+    { [ "${#cmd[@]}" -eq 0 ] || "${cmd[@]}" </dev/null; } && return 0
     printf 'locachy-app: %s: %s failed: the VM disk stays attached\n' "$1" "${cmd[*]}" >&2
     return 1
-}
-
-# Helpers of a VM (swtpm, virtiofsd) run as the VM's uid, in its cgroup.
-vm_helper_stop() {
-    [ "${#vm_helpers[@]}" -gt 0 ] || return 0
-    app_python vm helpers-stop --grace 2 "${vm_helpers[@]}" 2>/dev/null || true
-    local p
-    for p in "${vm_helpers[@]}"; do wait "$p" 2>/dev/null || true; done
-    vm_helpers=()
 }
 
 vm_start_helper() { # NAME SOCK ERR_MSG ARGV_SUBCMD...
@@ -696,12 +445,12 @@ stop_reclaim() {
         rm -f "$APP_RUNTIME/$1/reclaim.pid"
     fi
 }
-# A pause remains recorded until QEMU acknowledges cont, including if its
-# socket disappeared after cgroup thaw. The running fast path can retry it.
-vm_continue() {
-    local qmp_sock="$1" paused_file="$2"
-    [ -e "$paused_file" ] || return 0
-    [ -S "$qmp_sock" ] && app_python vm qmp "$qmp_sock" cont 3 && rm -f "$paused_file"
+# Record a pause only after QEMU acknowledges it; retain it if cont fails.
+vm_pause() { # NAME stop|cont
+    local qmp="$VM_STATE/$1/qmp.sock" marker="$APP_RUNTIME/$1/vm-paused"
+    [ "$2" != cont ] || [ -e "$marker" ] || return 0
+    [ -S "$qmp" ] && app_python vm qmp "$qmp" "$2" 3 || return 1
+    case $2 in stop) : >"$marker" ;; cont) rm -f "$marker" ;; esac
 }
 
 do_resume() {
@@ -713,13 +462,13 @@ do_resume() {
     wait_event "$cg" frozen 0 || die "timed out resuming $name"
     is_running "$name" || die "$name exited while resuming"
     if app_flag "$name" vm; then
-        vm_continue "$VM_STATE/$name/qmp.sock" "$APP_RUNTIME/$name/vm-paused" ||
+        vm_pause "$name" cont ||
             die "$name: QMP cont failed while resuming"
     fi
 }
 
 do_freeze() {
-    local name="$1" cg bytes clipboard=$CLIPBOARD qmp_sock= paused_file= vm=0 mode
+    local name="$1" cg bytes clipboard=$CLIPBOARD vm=0 mode
     cg=$(cg_path "$name")
     is_running "$name" || die "$name is not running"
     if app_flag "$name" vm; then
@@ -733,17 +482,14 @@ do_freeze() {
     fi
     is_frozen "$name" && return 0
     if [ "$vm" = 1 ]; then
-        qmp_sock="$VM_STATE/$name/qmp.sock"
-        paused_file="$APP_RUNTIME/$name/vm-paused"
         # Sync before QMP pause; the compositor then gates the whole cgroup.
         [ ! -x "$clipboard" ] || "$clipboard" sync >/dev/null 2>&1 || true
-        [ -S "$qmp_sock" ] && app_python vm qmp "$qmp_sock" stop 3 || die "$name: QMP stop failed; not frozen"
-        : >"$paused_file"
+        vm_pause "$name" stop || die "$name: QMP stop failed; not frozen"
     else
         [ -x "$clipboard" ] || die "clipboard service is not installed; $name was not frozen"
     fi
     if [ ! -x "$clipboard" ] || ! "$clipboard" freeze "$cg"; then
-        if [ "$vm" = 1 ] && ! vm_continue "$qmp_sock" "$paused_file"; then
+        if [ "$vm" = 1 ] && ! vm_pause "$name" cont; then
             printf 'locachy-app: %s: QMP cont failed during freeze rollback; VM may remain paused\n' "$name" >&2
         fi
         die "clipboard handover failed; $name was not frozen"
@@ -812,7 +558,7 @@ do_stop() {
         if app_flag "$name" vm; then
             vm=1
             wait_event "$cg" frozen 0 || true
-            vm_continue "$qmp_sock" "$APP_RUNTIME/$name/vm-paused" ||
+            vm_pause "$name" cont ||
                 printf 'locachy-app: %s: QMP cont failed before shutdown\n' "$name" >&2
             # Up to 25 seconds for the guest to flush disks and shut down, then
             # QMP quit so a VM stuck in firmware (ignoring ACPI) exits cleanly.
@@ -841,7 +587,7 @@ do_stop() {
                 if [ "$vm" = 1 ]; then
                     vm_hook "$name" vm_detach
                     vm_detach_cmd=("${vm_hook_cmd[@]}")
-                    vm_run_detach "$name" || exit 1
+                    cleanup_vm "$name" || exit 1
                 fi
             fi
         fi
@@ -1063,12 +809,10 @@ do_build() {
             root=$cbase/merged
             mount -t overlay overlay -o "lowerdir=/,upperdir=$cbase/upper.new,workdir=$cbase/work.new" "$root"
             mkdir -p "$root"/{dev,proc,sys,run,tmp,var/lib/locachy}
-            mount -t proc proc "$root/proc" -o nosuid,noexec,nodev
-            mount -t sysfs sys "$root/sys" -o nosuid,noexec,nodev,ro
+            locachy_mount_api_fs "$root"
             mount -t tmpfs run "$root/run" -o mode=0755,nosuid,nodev
             mount -t tmpfs tmp "$root/tmp" -o mode=1777,nosuid,nodev
             mount -t tmpfs hidden "$root/var/lib/locachy" -o mode=0755,nosuid,nodev,size=1m
-            locachy_mount_dev --full "$root"
             mkdir -p "$root/var/cache/pacman/pkg" "$root/var/cache/locachy-pkgs" "$root/run/locachy-pkg-cache"
             mount --bind -o ro /var/cache/pacman/pkg "$root/var/cache/pacman/pkg"
             mount --bind "$cbase/pkg-cache" "$root/run/locachy-pkg-cache"
@@ -1097,7 +841,7 @@ do_build() {
                     done
                 done | sort -u >"$cbase/missing"
             fi
-        ' bash "$cbase" "${#repo_pkgs[@]}" "$(declare -f locachy_bind_file locachy_bind_devices locachy_mount_dev)" \
+        ' bash "$cbase" "${#repo_pkgs[@]}" "$(declare -f locachy_bind_file locachy_bind_devices locachy_mount_api_fs)" \
             "/etc/netns/$ns/resolv.conf" "${repo_pkgs[@]}" "${aur_pkgs[@]}" || build_rc=$?
         if [ "$build_rc" -eq 0 ]; then
             # Promote signatures before archives so concurrent readers never see
@@ -1265,8 +1009,8 @@ finish_launch() { # PID
             done <"$APP_RUNTIME/$name.log"
         fi
     fi
-    [ "$_is_vm" = 0 ] || vm_helper_stop
     if [ "$ready" = 0 ]; then
+        [ "$_is_vm" = 0 ] || cleanup_vm "$name" --helpers-only
         [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true
         printf '1\n' >"$cg/cgroup.kill"
         wait_event "$cg" populated 0 || true
@@ -1274,7 +1018,8 @@ finish_launch() { # PID
         status=125
     fi
     if [ "$_is_vm" = 1 ]; then
-        vm_run_detach "$name" || { [ "$status" != 0 ] || status=1; }
+        cleanup_vm "$name" || { [ "$status" != 0 ] || status=1; }
+        trap - EXIT
         case "$err_line" in
         ''|locachy-app:\ *) ;;
         *) printf 'locachy-app: %s: %s\n' "$name" "$err_line" >&2 ;;
@@ -1297,21 +1042,27 @@ enter_launch_cg() {
     printf '%s\n' "$$" >"$cg/cgroup.procs"
 }
 
+# One character node as "RELATIVE_PATH MAJOR MINOR"; refuse symbolic links.
+char_node() {
+    local major minor
+    [ -c "$1" ] && [ ! -L "$1" ] &&
+        read -r major minor < <(stat -c '%t %T' -- "$1" 2>/dev/null) || return 1
+    printf '%s %d %d\n' "${1#/dev/}" "$((16#$major))" "$((16#$minor))"
+}
+
 # The cameras a container with camera="1" has: the ordinary capture cameras
 # and their media controller nodes, as locachy-face-camera tells them, never
 # the face unlock camera nor an infrared one; none when it cannot tell. Lines
 # "NAME MAJOR MINOR" of the host /dev as it is now.
 camera_nodes() {
-    local node major minor out rc=0
+    local node out rc=0
     [ -x "$FACE_CAMERA" ] || return 0
     out=$(timeout 10 "$FACE_CAMERA" ordinary) || rc=$?
     if [ "$rc" -ne 0 ]; then
         printf 'locachy-app: %s ordinary exited %d\n' "$FACE_CAMERA" "$rc" >&2
     fi
     while IFS= read -r node; do
-        [[ "$node" =~ ^/dev/(video|media)[0-9]+$ ]] && [ -c "$node" ] && [ ! -L "$node" ] || continue
-        read -r major minor < <(stat -c "%t %T" "$node" 2>/dev/null) || continue
-        printf '%s %d %d\n' "${node#/dev/}" "$((16#$major))" "$((16#$minor))"
+        [[ "$node" =~ ^/dev/(video|media)[0-9]+$ ]] && char_node "$node" || continue
     done <<<"$out"
 }
 
@@ -1319,12 +1070,8 @@ camera_nodes() {
 # event*/js*/hidraw* nodes (udev ID_INPUT_JOYSTICK=1), never keyboards or
 # pointers. Lines "REL_PATH MAJOR MINOR" under /dev.
 gamepad_nodes() {
-    local node major minor props
-    if [ -c /dev/uinput ] && [ ! -L /dev/uinput ]; then
-        if read -r major minor < <(stat -c "%t %T" /dev/uinput 2>/dev/null); then
-            printf 'uinput %d %d\n' "$((16#$major))" "$((16#$minor))"
-        fi
-    fi
+    local node props
+    char_node /dev/uinput || true
     command -v udevadm >/dev/null 2>&1 || return 0
     for node in /dev/input/event* /dev/input/js* /dev/hidraw*; do
         [ -c "$node" ] && [ ! -L "$node" ] || continue
@@ -1333,8 +1080,7 @@ gamepad_nodes() {
         *$'\n'ID_INPUT_JOYSTICK=1$'\n'*) ;;
         *) continue ;;
         esac
-        read -r major minor < <(stat -c "%t %T" "$node" 2>/dev/null) || continue
-        printf '%s %d %d\n' "${node#/dev/}" "$((16#$major))" "$((16#$minor))"
+        char_node "$node" || continue
     done
 }
 
@@ -1361,12 +1107,12 @@ sync_container_devices() { # KEY LIST_FN CLEAN_GLOBS
         read -r pid ticks <"$APP_RUNTIME/$name/reaper.pid" 2>/dev/null || continue
         [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -qxF "0::/app_$name" "/proc/$pid/cgroup" 2>/dev/null || continue
         nsenter --target "$pid" --mount --root -- /bin/bash -c '
-            uid=$1; gid=$2; globs=$3; shift 3
+            uid=$1; gid=$2; globs=$3; eval "$4"; shift 4
             declare -A want=()
             while [ $# -ge 3 ]; do
                 want[$1]="$2 $3"
                 case "$1" in */*) install -d -m 0755 "/dev/${1%/*}" ;; esac
-                if [ ! -c "/dev/$1" ] || [ "$(stat -c "%t %T" "/dev/$1" | { read -r a b; echo "$((16#$a)) $((16#$b))"; })" != "$2 $3" ]; then
+                if [ "$(char_node "/dev/$1")" != "$1 $2 $3" ]; then
                     rm -f "/dev/$1"
                     mknod -m 0600 "/dev/$1" c "$2" "$3"
                     chown "$uid:$gid" "/dev/$1"
@@ -1378,7 +1124,7 @@ sync_container_devices() { # KEY LIST_FN CLEAN_GLOBS
                 [ -e "$node" ] || continue
                 [ -n "${want[${node#/dev/}]:-}" ] || rm -f "$node"
             done
-        ' bash "$uid" "$gid" "$clean_globs" "${nodes[@]}" || printf 'locachy-app: %s: %s not updated\n' "$key" "$name" >&2
+        ' bash "$uid" "$gid" "$clean_globs" "$(declare -f char_node)" "${nodes[@]}" || printf 'locachy-app: %s: %s not updated\n' "$key" "$name" >&2
     done
 }
 
@@ -1394,8 +1140,8 @@ docs_views_mounted() {
 # docs_bind NAME RUN UID GID, as root in the container's mount namespace
 # (its mounts slaves of the host's): RUN/doc is the directory DOCS_VIEWS/NAME
 # of the views mount, bound as a slave of it, not the view attached on it
-# now. What the service attaches on that directory later (docs_reattach,
-# its start again) and each detach reach RUN/doc; a copy of the view attached
+# now. What the service attaches on that directory later
+# and each detach reach RUN/doc; a copy of the view attached
 # now would stay, dead, once the service started again. The directory is
 # found in a bind of the views mount alone, without the views on it, under
 # the service's lock (no attach in between). Status 1: no view.
@@ -1420,10 +1166,6 @@ docs_bind() {
     return "$status"
 }
 
-# docs_reattach NAME: NAME's view attached again once its start is over (its
-# control lock is free again): the container bound the bare directory, which
-# only an attach after that fills. In the background, forked before the
-# launcher enters app_NAME: the service answers no container's process.
 docs_reattach() {
     (
         [ -z "${APP_LOCK_FD:-}" ] || exec {APP_LOCK_FD}>&-
@@ -1436,12 +1178,6 @@ docs_reattach() {
     ) </dev/null &
 }
 
-# docs_select NAME: the document view NAME gets when it starts. --attach makes
-# the views mount and NAME's directory on it, and attaches the portal's view
-# for NAME when the service runs. docs_name is NAME when the views mount is
-# there (docs_bind decides what the container gets); the view is attached
-# again once the start is over (docs_reattach). Asked of the mount table, not
-# of the view: root cannot stat an attached view (the user's FUSE mount).
 docs_select() {
     docs_name=
     [ -x "$DOCS_TOOL" ] || return 0
@@ -1674,8 +1410,7 @@ for tool in unshare mount mkfifo; do command -v "$tool" >/dev/null 2>&1 || die "
 if [ "$_is_vm" = 1 ]; then
     setup_launch_net "$name" 1
     vm_kind=$(conf_value "$name" vm_kind)
-    vm_check_keys "$name"
-    vm_drop=() vm_run_as_user=0
+    vm_run_as_user=0
     vm_set_drop
     [ "${#vm_drop[@]}" -gt 0 ] && vm_run_as_user=1
     vm_hook "$name" vm_attach; vm_attach_cmd=("${vm_hook_cmd[@]}")
@@ -1683,11 +1418,9 @@ if [ "$_is_vm" = 1 ]; then
     [ "${#vm_attach_cmd[@]}" -eq 0 ] || [ "${#vm_detach_want[@]}" -gt 0 ] ||
         die "$name: vm_attach needs vm_detach (its disk would stay attached); not started"
     vm_sdir="$VM_STATE/$name"
-    if vm_real_root; then install -d -m 0711 "$VM_STATE" && install -d -o "$APP_UID" -m 0700 "$vm_sdir"
-    else mkdir -p -m 0700 "$VM_STATE" "$vm_sdir"; fi
-    chattr +C "$vm_sdir" >/dev/null 2>&1 || true
     qmp_sock="$vm_sdir/qmp.sock"
-    if [ $# -eq 0 ]; then vm_command "$name" "$qmp_sock" "$want_net" "$vm_sdir"; set -- "${vm_cmd[@]}"; fi
+    vm_command "$name" "$qmp_sock" "$want_net" "$vm_sdir" "$@"
+    set -- "${vm_cmd[@]}"
     prepare_launch_cg "$name"
     vm_uid=0 vm_gid=0 vm_uhome=/root
     if [ "$vm_run_as_user" = 1 ]; then
@@ -1705,7 +1438,7 @@ if [ "$_is_vm" = 1 ]; then
     if [ -S "$PIPEWIRE_SOCKETS/pipewire-0" ]; then vm_audio_pw="$PIPEWIRE_SOCKETS/pipewire-0"
     elif [ "$vm_run_as_user" = 0 ] && [ -S "$RUNTIME_DIR/pipewire-0" ]; then vm_audio_pw="$RUNTIME_DIR/pipewire-0"; fi
     enter_launch_cg
-    trap 'vm_helper_stop; vm_run_detach "$name"' EXIT
+    trap 'cleanup_vm "$name"' EXIT
     if [ "${#vm_attach_cmd[@]}" -gt 0 ]; then
         vm_owner_gid=$(id -g "$APP_UID" 2>/dev/null) || die "there is no user with uid $APP_UID: create it with locachy-setup"
         "${vm_attach_cmd[@]}" --owner "$APP_UID:$vm_owner_gid" </dev/null 8>&- {APP_LOCK_FD}>&- ||
@@ -1971,8 +1704,7 @@ fi
         [ ! -L "$cbase/data" ] || { printf "locachy-app: %s/data is a link\n" "$cbase" >&2; exit 125; }
         chown -h "$uid:$gid" "$cbase/data"
         chmod 0700 "$cbase/data"
-        mount -t proc proc "$cbase/merged/proc" -o nosuid,noexec,nodev
-        mount -t sysfs sys "$cbase/merged/sys" -o nosuid,noexec,nodev,ro
+        locachy_mount_api_fs --allow-dev "$cbase/merged"
         mount -t tmpfs tmp "$cbase/merged/tmp" -o mode=1777,nosuid,nodev
         if [ -n "$x11_display" ]; then
             install -d -m 1777 "$cbase/merged/tmp/.X11-unix"
@@ -2021,7 +1753,6 @@ fi
         done
         bind_app_resolver "$want_net" "$cbase/merged"
 
-        locachy_mount_dev --full --allow-dev "$cbase/merged"
         mkdir -p "$cbase/merged/dev/dri"
         for node in /dev/dri/renderD*; do
             [ -c "$node" ] || continue
@@ -2106,6 +1837,6 @@ fi
     "$user" "$uid" "$gid" "$uhome" "$USER_DIRS" "$(conf_value "$name" directories)" "$host" \
     "$extra_devs" "$x11_display" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" "$docs_name" "$DOCS_DIR" \
     "$(declare -f docs_bind record_reaper_id ensure_owned_dirs bind_app_resolver bind_app_audio \
-        locachy_bind_file locachy_bind_devices locachy_mount_dev locachy_wait_dbus_name)" \
+        locachy_bind_file locachy_bind_devices locachy_mount_api_fs locachy_wait_dbus_name)" \
     "${RC_CONF_MAP[language]:-}" "$LOCACHY_NETNS_DEFAULT" "$extra_gids" "$@" {APP_LOCK_FD}>&- &
 finish_launch "$!"

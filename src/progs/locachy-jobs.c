@@ -63,6 +63,7 @@
 #include "file-io.h"
 #include "internal.h"
 #include "jobs.h"
+#include "stale.h"
 
 #ifndef JOBS_PROC
 #define JOBS_PROC "/proc"
@@ -107,17 +108,6 @@
 
 /* --- The kinds and their arguments --- */
 
-enum check {
-    C_NONE, C_PACKAGES, C_SWAP, C_KERNEL, C_ONOFF, C_SECTION, C_TARGETS, C_CONTAINER, C_CONTAINER_DATA,
-    C_DEVICE, C_RELEASE, C_FILE, C_SPI_PROBE, C_SPI_BACKUP, C_SPI_VERIFY, C_SPI_WRITE,
-    C_DEV_FW_IMPORT, C_DEV_FW_CHECK, C_DEV_FW_FLASH,
-    C_TPM, C_TPM_ENROLL, C_SECURE_BOOT, C_BOOT, C_REBUILD, C_BIOS_SET, C_SECURITY,
-    C_WINMAINT_CREATE, C_WINMAINT_BOOT_DEFAULT, C_WINISO_FETCH, C_GPU_DRIVER, C_GPU_GSP,
-    C_GPU_TARGET, C_GPU_MODE, C_GPU_MUX,
-    C_STORAGE_NAME, C_STORAGE_ROLE, C_STORAGE_AUTO,
-    C_STORAGE_ATTACH, C_STORAGE_FORMAT, C_STORAGE_ARRAY,
-};
-
 enum kind_flags {
     KF_NONE        = 0,
     KF_PKG_DOMAIN  = 1 << 0, /* holds JOBS_PKG_LOCK across all steps */
@@ -125,354 +115,302 @@ enum kind_flags {
     KF_INPUT_OPT   = 1 << 3, /* requires input pipe when --passphrase-stdin is passed */
     KF_KEY_STOP    = 1 << 4, /* build tool that can stop for untrusted source keys */
     KF_TWO_STEP    = 1 << 5, /* two-step swap (remove, then install) */
-    KF_ALLOW_OFF   = 1 << 6, /* C_GPU_TARGET accepts "off" */
     KF_FW_DOMAIN   = 1 << 7, /* its tool holds /run/locachy/firmware.lock: domain "firmware" */
     KF_HOST_PKG    = 1 << 8, /* a pacman transaction on the host: domain "packages" */
 };
 
+/* Slot rules describe values independently of where they occur. Ordered
+ * options consume their flag before the value; unordered ones are a tail. */
+enum arg_type { A_TOKEN, A_APP, A_PRINT, A_FILE, A_DIR, A_DEV, A_DEVS, A_DRIVER, A_GIB, A_LANG, A_PCR, A_REGIONS };
+enum arg_lead { L_ANY, L_WORD, L_ALNUM, L_LOWER, L_LOWER_DIGIT, L_HEX, L_NOT_DASH };
+struct arg_rule {
+    enum arg_type type;
+    uint16_t max;
+    const char *chars, *prefix;
+    enum arg_lead lead;
+    int no_dotdot;
+};
+struct arg_slot {
+    const char *flag, *choices;
+    const struct arg_rule *rule;
+    int repeat; /* final positional slot, up to the variant's argument limit */
+};
+struct arg_tail {
+    const struct arg_slot *slots;
+    unsigned allowed, require_first;
+};
+struct arg_variant {
+    const struct arg_slot *args;
+    uint8_t min, max;
+    const struct arg_variant *alt;
+};
+
+#define LOWER "abcdefghijklmnopqrstuvwxyz"
+#define UPPER "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+#define DIGITS "0123456789"
+#define STORAGE_CHARS LOWER DIGITS "._-"
+#define STORAGE_ROLES "data shared compute"
+#define STORAGE_ENCRYPT "auto none luks"
+#define ONOFF "on off"
+
+static const struct arg_rule
+    package = { .max = 127, .chars = "@._+-", .lead = L_WORD },
+    kernel_name = { .max = 63, .chars = STORAGE_CHARS "+", .prefix = "linux" },
+    app_name = { .type = A_APP },
+    device_id = { .max = 96, .chars = "._:-", .lead = L_ALNUM },
+    release_url = { .type = A_PRINT, .max = 1023, .prefix = "https://" },
+    bios_value = { .type = A_PRINT, .max = 256 },
+    input_file = { .type = A_FILE, .max = 4095 },
+    output_dir = { .type = A_DIR, .max = 4095 },
+    fw_name = { .max = 63, .chars = STORAGE_CHARS, .lead = L_LOWER_DIGIT, .no_dotdot = 1 },
+    fw_release = { .max = 32, .chars = LOWER DIGITS "_-", .lead = L_LOWER_DIGIT, .no_dotdot = 1 },
+    programmer = { .max = 127, .chars = "_:=,./-", .lead = L_WORD },
+    chip = { .max = 96, .chars = "_./()+, -", .lead = L_WORD },
+    regions = { .type = A_REGIONS, .max = 63, .chars = LOWER DIGITS "," },
+    expected_size = { .max = 12, .chars = DIGITS },
+    tpm_dev = { .max = 255, .chars = LOWER UPPER DIGITS "/_-.:", .prefix = "/dev/", .no_dotdot = 1 },
+    pcrs = { .type = A_PCR, .max = 80 },
+    driver = { .type = A_DRIVER },
+    gpu_id = { .max = 95, .chars = "0123456789abcdefABCDEF:.,", .lead = L_HEX },
+    gpu_profile = { .max = 32, .chars = LOWER DIGITS "_", .lead = L_LOWER },
+    storage_name = { .max = 32, .chars = STORAGE_CHARS, .lead = L_LOWER_DIGIT },
+    storage_dev = { .type = A_DEV, .max = 64, .chars = "_-", .lead = L_ALNUM },
+    storage_devs = { .type = A_DEVS, .max = 64, .chars = "_-", .lead = L_ALNUM },
+    win_disk = { .type = A_DEV, .max = 32, .chars = LOWER UPPER DIGITS "_-", .lead = L_NOT_DASH },
+    win_size = { .type = A_GIB, .max = 4 },
+    win_language = { .type = A_LANG };
+
+static const struct arg_slot
+    pkg[] = { { .rule = &package, .repeat = 1 }, {0} }, kernel[] = { { .rule = &kernel_name }, {0} },
+    onoff[] = { { .choices = ONOFF }, {0} }, app[] = { { .rule = &app_name, .repeat = 1 }, {0} },
+    section[] = { { .choices = "core=on core=off extra=on extra=off multilib=on multilib=off" }, {0} },
+    app_data[] = { { .rule = &app_name }, { .choices = "--data" }, {0} },
+    device[] = { { .rule = &device_id }, {0} }, file[] = { { .rule = &input_file }, {0} },
+    release[] = { { .rule = &device_id }, { .choices = "install upgrade downgrade reinstall update", .rule = &release_url }, {0} },
+    bios[] = { { .rule = &device_id }, { .rule = &bios_value }, {0} },
+    dev_fw_check[] = { { .rule = &fw_name }, {0} }, dev_fw_import[] = { { .rule = &fw_name }, { .rule = &input_file }, {0} },
+    dev_fw_flash[] = { { .rule = &fw_name }, { .rule = &fw_release }, {0} },
+    spi_probe[] = { { .rule = &programmer }, {0} },
+    spi_backup[] = { { .rule = &programmer }, { .rule = &output_dir }, {0} },
+    spi_file[] = { { .rule = &programmer }, { .rule = &input_file }, {0} },
+    spi_opts[] = { { .flag = "--chip", .rule = &chip }, { .flag = "--regions", .rule = &regions },
+                   { .flag = "--expected-size", .rule = &expected_size }, {0} },
+    tpm[] = { { .rule = &tpm_dev, .repeat = 1 }, {0} },
+    tpm_enroll[] = { { .flag = "--pcrs", .choices = "none srk", .rule = &pcrs }, { .rule = &tpm_dev, .repeat = 1 }, {0} },
+    secure[] = { { .flag = "--enroll" }, { .flag = "--microsoft" }, { .flag = "--passphrase-stdin" }, {0} },
+    boot[] = { { .choices = "--luks --register-only --winmaint-shrink" }, {0} }, rebuild[] = { { .choices = "--force" }, {0} },
+    security[] = { { .choices = "remove-duress refresh" }, {0} },
+    policy_toggle[] = { { .choices = "set" }, { .choices = "login-skip auto-lock duress fingerprint face" }, { .choices = ONOFF }, {0} },
+    policy_lock[] = { { .choices = "set" }, { .choices = "lock-mode" }, { .choices = "low high" }, {0} },
+    win_create[] = { { .flag = "--size-gib", .rule = &win_size }, { .flag = "--disk", .rule = &win_disk }, {0} },
+    win_boot[] = { { .choices = "windows locachy" }, {0} },
+    win_restart[] = { { .choices = "windows" }, { .choices = "--reboot" }, {0} },
+    win_lang[] = { { .flag = "--lang", .rule = &win_language }, {0} },
+    gpu_driver[] = { { .choices = "auto open proprietary off", .rule = &driver }, {0} },
+    gpu_gsp[] = { { .choices = "auto off on" }, {0} }, gpu_mux[] = { { .choices = "hybrid discrete" }, {0} },
+    gpu_target[] = { { .choices = "all", .rule = &gpu_id }, {0} }, gpu_target_off[] = { { .choices = "all off", .rule = &gpu_id }, {0} },
+    gpu_mode[] = { { .rule = &gpu_profile }, {0} }, storage[] = { { .rule = &storage_name }, {0} },
+    storage_role[] = { { .rule = &storage_name }, { .choices = STORAGE_ROLES }, {0} },
+    storage_auto[] = { { .rule = &storage_name }, { .choices = ONOFF }, {0} },
+    attach[] = { { .flag = "--name", .rule = &storage_name }, { .flag = "--dev", .rule = &storage_dev },
+                 { .flag = "--role", .choices = STORAGE_ROLES }, {0} },
+    format[] = { { .flag = "--name", .rule = &storage_name }, { .flag = "--dev", .rule = &storage_dev },
+                 { .flag = "--fs", .choices = "ext4 btrfs" }, { .flag = "--role", .choices = STORAGE_ROLES },
+                 { .flag = "--encrypt", .choices = STORAGE_ENCRYPT }, {0} },
+    array[] = { { .flag = "--name", .rule = &storage_name }, { .flag = "--devs", .rule = &storage_devs },
+                { .flag = "--raid", .choices = "single raid0 raid1 raid10" }, { .flag = "--role", .choices = STORAGE_ROLES },
+                { .flag = "--encrypt", .choices = STORAGE_ENCRYPT }, {0} };
+
+/* Bit positions refer to the slots of each tail. The secure boot modifiers
+ * require its first flag; the flashrom options are independent. */
+static const struct arg_tail spi_chip = { spi_opts, 1, 0 }, spi_regions = { spi_opts, 3, 0 },
+                             spi_size = { spi_opts, 7, 0 }, secure_opts = { secure, 7, 6 };
+static const struct arg_variant tpm_clear = { tpm, 0, 16, NULL }, win_reboot = { win_restart, 2, 2, NULL },
+                                security_lock = { policy_lock, 3, 3, NULL }, security_set = { policy_toggle, 3, 3, &security_lock };
+
 struct kind {
     const char *name, *tool;  /* tool: JOBS_BIN/tool, or an absolute path */
     const char *fixed[3];     /* its arguments before the job's */
-    int check;
     unsigned flags;
+    uint8_t min_args, max_args;
+    int8_t image_arg;         /* -1: no image argument */
+    const struct arg_slot *args;
+    const struct arg_tail *tail;
+    const struct arg_variant *alt;
 };
 
 static const struct kind kinds[] = {
-    { "pkg-install", "locachy-pkg", { "install" }, C_PACKAGES, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
-    { "pkg-remove", "locachy-pkg", { "remove" }, C_PACKAGES, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
-    { "pkg-swap", "locachy-pkg", { "remove" }, C_SWAP, KF_PKG_DOMAIN | KF_KEY_STOP | KF_TWO_STEP | KF_HOST_PKG }, /* OLD NEW */
-    { "pkg-sync", "locachy-pkg", { "sync" }, C_NONE, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
-    { "pkg-plan", "locachy-pkg", { "plan" }, C_NONE, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
-    { "pkg-apply", "locachy-pkg", { "apply" }, C_TARGETS, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
-    { "kernel-select", "locachy-pkg", { "kernel", "select" }, C_KERNEL, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
-    { "kernel-headers", "locachy-pkg", { "kernel", "headers" }, C_ONOFF, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
-    { "repos-rank", "locachy-repos", { "rank" }, C_NONE, KF_PKG_DOMAIN },
-    { "repos-rank-due", "locachy-repos", { "rank", "--due" }, C_NONE, KF_PKG_DOMAIN }, /* the periodic one (rank-timer) */
-    { "repos-set", "locachy-repos", { "apply", "--set" }, C_SECTION, KF_PKG_DOMAIN },
-    { "repos-keyring", "locachy-repos", { "keyring" }, C_NONE, KF_PKG_DOMAIN | KF_HOST_PKG },
-    { "boot", "locachy-boot", { NULL }, C_BOOT, KF_PKG_DOMAIN },
-    { "locachy-rebuild", "locachy-pkg", { "rebuild" }, C_REBUILD, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
-    { "locachy-source", "locachy-pkg", { "source-update" }, C_NONE, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
-    { "tpm-pending", "locachy-tpm", { "enroll", "--pending" }, C_NONE, KF_PKG_DOMAIN },
-    { "tpm-enroll", "locachy-tpm", { "enroll", "--passphrase-stdin" }, C_TPM_ENROLL, KF_PKG_DOMAIN | KF_INPUT_REQ },
-    { "tpm-prepare", "locachy-tpm", { "prepare", "--passphrase-stdin" }, C_NONE, KF_PKG_DOMAIN | KF_INPUT_REQ },
-    { "tpm-clear", "locachy-tpm", { "clear" }, C_TPM, KF_PKG_DOMAIN },
-    { "secure-boot", "locachy-tpm", { "secure-boot" }, C_SECURE_BOOT, KF_PKG_DOMAIN | KF_INPUT_OPT },
-    { "app-build", "locachy-app", { "build" }, C_CONTAINER, KF_KEY_STOP },      /* an app with host not "1" */
-    { "app-host-build", "locachy-app", { "build" }, C_CONTAINER, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG }, /* an app with host="1" */
-    { "app-rollback", "locachy-app", { "rollback" }, C_CONTAINER, KF_KEY_STOP },
-    { "app-remove", "locachy-app", { "remove" }, C_CONTAINER_DATA, KF_KEY_STOP },
-    { "fw-refresh", "locachy-firmware", { "fwupd-action", "refresh" }, C_NONE, KF_FW_DOMAIN },
-    { "fw-update", "locachy-firmware", { "fwupd-action", "update" }, C_NONE, KF_FW_DOMAIN },
-    { "fw-verify", "locachy-firmware", { "fwupd-action", "verify" }, C_DEVICE, KF_FW_DOMAIN },
-    { "fw-unlock", "locachy-firmware", { "fwupd-action", "unlock" }, C_DEVICE, KF_FW_DOMAIN },
-    { "fw-local-install", "locachy-firmware", { "fwupd-action", "local-install" }, C_FILE, KF_FW_DOMAIN },
-    { "fw-install-release", "locachy-firmware", { "fwupd-action", "install-release" }, C_RELEASE, KF_FW_DOMAIN },
-    { "bios-set", "locachy-firmware", { "bios-set" }, C_BIOS_SET, KF_FW_DOMAIN },
-    { "security-policy", "locachy-security", { NULL }, C_SECURITY, KF_PKG_DOMAIN },
-    { "spi-probe", "locachy-firmware", { "spi-probe" }, C_SPI_PROBE, KF_FW_DOMAIN },
-    { "spi-backup", "locachy-firmware", { "spi-backup" }, C_SPI_BACKUP, KF_FW_DOMAIN },
-    { "spi-verify", "locachy-firmware", { "spi-verify" }, C_SPI_VERIFY, KF_FW_DOMAIN },
-    { "spi-write", "locachy-firmware", { "spi-write" }, C_SPI_WRITE, KF_FW_DOMAIN },
-    { "fw-device-import", "locachy-firmware", { "device-import" }, C_DEV_FW_IMPORT, KF_FW_DOMAIN },
-    { "fw-device-check", "locachy-firmware", { "device-check" }, C_DEV_FW_CHECK, KF_FW_DOMAIN },
-    { "fw-device-flash", "locachy-firmware", { "device-flash" }, C_DEV_FW_FLASH, KF_FW_DOMAIN },
-    { "tb-sync", JOBS_LIB "/network-client", { "--sync-tb-filter" }, C_NONE, KF_NONE },
-    { "winmaint-create", "locachy-winmaint", { "create" }, C_WINMAINT_CREATE, KF_PKG_DOMAIN },
-    { "winmaint-reclaim", "locachy-winmaint", { "reclaim" }, C_NONE, KF_PKG_DOMAIN },
-    { "winmaint-boot-once", "locachy-winmaint", { "boot-once" }, C_NONE, KF_NONE },
-    { "winmaint-boot-default", "locachy-winmaint", { "boot-default" }, C_WINMAINT_BOOT_DEFAULT, KF_NONE },
-    { "winiso-fetch", "locachy-winiso", { "fetch", "windows" }, C_WINISO_FETCH, KF_NONE },
-    { "winmaint-heal-boot", "locachy-winmaint", { "heal-boot" }, C_NONE, KF_NONE },
-    { "gpu-driver-set", "locachy-nvidia", { "set" }, C_GPU_DRIVER, KF_PKG_DOMAIN },
-    { "gpu-driver-gsp", "locachy-nvidia", { "gsp" }, C_GPU_GSP, KF_PKG_DOMAIN },
-    { "gpu-unlock-install", "locachy-gpu-unlock", { "install", "--target" }, C_GPU_TARGET, KF_PKG_DOMAIN },
-    { "gpu-unlock-set", "locachy-gpu-unlock", { "set" }, C_GPU_TARGET, KF_PKG_DOMAIN | KF_ALLOW_OFF },
-    { "gpu-unlock-remove", "locachy-gpu-unlock", { "remove" }, C_NONE, KF_PKG_DOMAIN },
-    { "gpu-power-apply", "locachy-gpu-power", { "apply" }, C_GPU_MODE, KF_PKG_DOMAIN },
-    { "gpu-powerd", "locachy-gpu-power", { "nvidia-powerd" }, C_ONOFF, KF_NONE },
-    { "gpu-graphics-mux", "locachy-gpu-graphics", { "set-mux" }, C_GPU_MUX, KF_FW_DOMAIN },
-    { "gpu-graphics-dgpu", "locachy-gpu-graphics", { "set-dgpu" }, C_ONOFF, KF_NONE },
-    { "storage-mount", "locachy-storage", { "mount" }, C_STORAGE_NAME, KF_NONE },
-    { "storage-umount", "locachy-storage", { "umount" }, C_STORAGE_NAME, KF_NONE },
-    { "storage-set-role", "locachy-storage", { "set-role" }, C_STORAGE_ROLE, KF_NONE },
-    { "storage-set-auto", "locachy-storage", { "set-auto" }, C_STORAGE_AUTO, KF_NONE },
-    { "storage-set-compute", "locachy-storage", { "set-compute-storage" }, C_STORAGE_NAME, KF_NONE },
-    { "storage-remove", "locachy-storage", { "remove" }, C_STORAGE_NAME, KF_NONE },
-    { "storage-attach", "locachy-storage", { "create", "--mode", "attach" }, C_STORAGE_ATTACH, KF_NONE },
-    { "storage-format", "locachy-storage", { "create", "--mode", "format" }, C_STORAGE_FORMAT, KF_NONE },
-    { "storage-array", "locachy-storage", { "create", "--mode", "array" }, C_STORAGE_ARRAY, KF_NONE },
-    { "battery-model-fetch", BATTERY_MODEL_CMD, { "fetch" }, C_NONE, KF_NONE },
-    { "battery-model-remove", BATTERY_MODEL_CMD, { "remove" }, C_NONE, KF_NONE },
+    { "pkg-install", "locachy-pkg", { "install" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 1, 32, -1, .args = pkg },
+    { "pkg-remove", "locachy-pkg", { "remove" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 1, 32, -1, .args = pkg },
+    { "pkg-swap", "locachy-pkg", { "remove" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_TWO_STEP | KF_HOST_PKG, 2, 2, -1, .args = pkg }, /* OLD NEW */
+    { "pkg-sync", "locachy-pkg", { "sync" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 0, 0, -1, .args = NULL },
+    { "pkg-plan", "locachy-pkg", { "plan" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 0, 0, -1, .args = NULL },
+    { "pkg-apply", "locachy-pkg", { "apply" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 0, JOBS_ARGS_MAX - 1, -1, .args = app },
+    { "kernel-select", "locachy-pkg", { "kernel", "select" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 1, 1, -1, .args = kernel },
+    { "kernel-headers", "locachy-pkg", { "kernel", "headers" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 1, 1, -1, .args = onoff },
+    { "repos-rank", "locachy-repos", { "rank" }, KF_PKG_DOMAIN, 0, 0, -1, .args = NULL },
+    { "repos-rank-due", "locachy-repos", { "rank", "--due" }, KF_PKG_DOMAIN, 0, 0, -1, .args = NULL }, /* the periodic one (rank-timer) */
+    { "repos-set", "locachy-repos", { "apply", "--set" }, KF_PKG_DOMAIN, 1, 1, -1, .args = section },
+    { "repos-keyring", "locachy-repos", { "keyring" }, KF_PKG_DOMAIN | KF_HOST_PKG, 0, 0, -1, .args = NULL },
+    { "boot", "locachy-boot", { NULL }, KF_PKG_DOMAIN, 0, 1, -1, .args = boot },
+    { "locachy-rebuild", "locachy-pkg", { "rebuild" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 0, 1, -1, .args = rebuild },
+    { "locachy-source", "locachy-pkg", { "source-update" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 0, 0, -1, .args = NULL },
+    { "tpm-pending", "locachy-tpm", { "enroll", "--pending" }, KF_PKG_DOMAIN, 0, 0, -1, .args = NULL },
+    { "tpm-enroll", "locachy-tpm", { "enroll", "--passphrase-stdin" }, KF_PKG_DOMAIN | KF_INPUT_REQ, 2, 18, -1, .args = tpm_enroll, .alt = &tpm_clear },
+    { "tpm-prepare", "locachy-tpm", { "prepare", "--passphrase-stdin" }, KF_PKG_DOMAIN | KF_INPUT_REQ, 0, 0, -1, .args = NULL },
+    { "tpm-clear", "locachy-tpm", { "clear" }, KF_PKG_DOMAIN, 0, 16, -1, .args = tpm },
+    { "secure-boot", "locachy-tpm", { "secure-boot" }, KF_PKG_DOMAIN | KF_INPUT_OPT, 0, 3, -1, .args = NULL, .tail = &secure_opts },
+    { "app-build", "locachy-app", { "build" }, KF_KEY_STOP, 1, 1, -1, .args = app },      /* an app with host not "1" */
+    { "app-host-build", "locachy-app", { "build" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 1, 1, -1, .args = app }, /* an app with host="1" */
+    { "app-rollback", "locachy-app", { "rollback" }, KF_KEY_STOP, 1, 1, -1, .args = app },
+    { "app-remove", "locachy-app", { "remove" }, KF_KEY_STOP, 1, 2, -1, .args = app_data },
+    { "fw-refresh", "locachy-firmware", { "fwupd-action", "refresh" }, KF_FW_DOMAIN, 0, 0, -1, .args = NULL },
+    { "fw-update", "locachy-firmware", { "fwupd-action", "update" }, KF_FW_DOMAIN, 0, 0, -1, .args = NULL },
+    { "fw-verify", "locachy-firmware", { "fwupd-action", "verify" }, KF_FW_DOMAIN, 1, 1, -1, .args = device },
+    { "fw-unlock", "locachy-firmware", { "fwupd-action", "unlock" }, KF_FW_DOMAIN, 1, 1, -1, .args = device },
+    { "fw-local-install", "locachy-firmware", { "fwupd-action", "local-install" }, KF_FW_DOMAIN, 1, 1, 0, .args = file },
+    { "fw-install-release", "locachy-firmware", { "fwupd-action", "install-release" }, KF_FW_DOMAIN, 2, 2, -1, .args = release },
+    { "bios-set", "locachy-firmware", { "bios-set" }, KF_FW_DOMAIN, 2, 2, -1, .args = bios },
+    { "security-policy", "locachy-security", { NULL }, KF_PKG_DOMAIN, 1, 1, -1, .args = security, .alt = &security_set },
+    { "spi-probe", "locachy-firmware", { "spi-probe" }, KF_FW_DOMAIN, 1, 3, -1, .args = spi_probe, .tail = &spi_chip },
+    { "spi-backup", "locachy-firmware", { "spi-backup" }, KF_FW_DOMAIN, 2, 6, -1, .args = spi_backup, .tail = &spi_regions },
+    { "spi-verify", "locachy-firmware", { "spi-verify" }, KF_FW_DOMAIN, 2, 6, 1, .args = spi_file, .tail = &spi_regions },
+    { "spi-write", "locachy-firmware", { "spi-write" }, KF_FW_DOMAIN, 2, 8, 1, .args = spi_file, .tail = &spi_size },
+    { "fw-device-import", "locachy-firmware", { "device-import" }, KF_FW_DOMAIN, 2, 2, 1, .args = dev_fw_import },
+    { "fw-device-check", "locachy-firmware", { "device-check" }, KF_FW_DOMAIN, 1, 1, -1, .args = dev_fw_check },
+    { "fw-device-flash", "locachy-firmware", { "device-flash" }, KF_FW_DOMAIN, 2, 2, -1, .args = dev_fw_flash },
+    { "tb-sync", JOBS_LIB "/network-client", { "--sync-tb-filter" }, KF_NONE, 0, 0, -1, .args = NULL },
+    { "winmaint-create", "locachy-winmaint", { "create" }, KF_PKG_DOMAIN, 2, 4, -1, .args = win_create },
+    { "winmaint-reclaim", "locachy-winmaint", { "reclaim" }, KF_PKG_DOMAIN, 0, 0, -1, .args = NULL },
+    { "winmaint-boot-once", "locachy-winmaint", { "boot-once" }, KF_NONE, 0, 0, -1, .args = NULL },
+    { "winmaint-boot-default", "locachy-winmaint", { "boot-default" }, KF_NONE, 1, 1, -1, .args = win_boot, .alt = &win_reboot },
+    { "winiso-fetch", "locachy-winiso", { "fetch", "windows" }, KF_NONE, 0, 2, -1, .args = win_lang },
+    { "winmaint-heal-boot", "locachy-winmaint", { "heal-boot" }, KF_NONE, 0, 0, -1, .args = NULL },
+    { "gpu-driver-set", "locachy-nvidia", { "set" }, KF_PKG_DOMAIN, 1, 1, -1, .args = gpu_driver },
+    { "gpu-driver-gsp", "locachy-nvidia", { "gsp" }, KF_PKG_DOMAIN, 1, 1, -1, .args = gpu_gsp },
+    { "gpu-unlock-install", "locachy-gpu-unlock", { "install", "--target" }, KF_PKG_DOMAIN, 1, 1, -1, .args = gpu_target },
+    { "gpu-unlock-set", "locachy-gpu-unlock", { "set" }, KF_PKG_DOMAIN, 1, 1, -1, .args = gpu_target_off },
+    { "gpu-unlock-remove", "locachy-gpu-unlock", { "remove" }, KF_PKG_DOMAIN, 0, 0, -1, .args = NULL },
+    { "gpu-power-apply", "locachy-gpu-power", { "apply" }, KF_PKG_DOMAIN, 0, 1, -1, .args = gpu_mode },
+    { "gpu-powerd", "locachy-gpu-power", { "nvidia-powerd" }, KF_NONE, 1, 1, -1, .args = onoff },
+    { "gpu-graphics-mux", "locachy-gpu-graphics", { "set-mux" }, KF_FW_DOMAIN, 1, 1, -1, .args = gpu_mux },
+    { "gpu-graphics-dgpu", "locachy-gpu-graphics", { "set-dgpu" }, KF_NONE, 1, 1, -1, .args = onoff },
+    { "storage-mount", "locachy-storage", { "mount" }, KF_NONE, 1, 1, -1, .args = storage },
+    { "storage-umount", "locachy-storage", { "umount" }, KF_NONE, 1, 1, -1, .args = storage },
+    { "storage-set-role", "locachy-storage", { "set-role" }, KF_NONE, 2, 2, -1, .args = storage_role },
+    { "storage-set-auto", "locachy-storage", { "set-auto" }, KF_NONE, 2, 2, -1, .args = storage_auto },
+    { "storage-set-compute", "locachy-storage", { "set-compute-storage" }, KF_NONE, 1, 1, -1, .args = storage },
+    { "storage-remove", "locachy-storage", { "remove" }, KF_NONE, 1, 1, -1, .args = storage },
+    { "storage-attach", "locachy-storage", { "create", "--mode", "attach" }, KF_NONE, 6, 6, -1, .args = attach },
+    { "storage-format", "locachy-storage", { "create", "--mode", "format" }, KF_NONE, 10, 10, -1, .args = format },
+    { "storage-array", "locachy-storage", { "create", "--mode", "array" }, KF_NONE, 10, 10, -1, .args = array },
+    { "battery-model-fetch", BATTERY_MODEL_CMD, { "fetch" }, KF_NONE, 0, 0, -1, .args = NULL },
+    { "battery-model-remove", BATTERY_MODEL_CMD, { "remove" }, KF_NONE, 0, 0, -1, .args = NULL },
 };
-#define NKINDS ((int)(sizeof kinds / sizeof kinds[0]))
 
 static const struct kind *kind_named(const char *name)
 {
-    for (int i = 0; i < NKINDS; i++) {
-        if (strcmp(kinds[i].name, name) == 0) return &kinds[i];
-    }
-    return NULL;
+    const struct kind *end = kinds + sizeof kinds / sizeof *kinds, *k = kinds;
+    while (k != end && strcmp(k->name, name)) k++;
+    return k != end ? k : NULL;
 }
 
-/* s: 1..max-1 bytes, each a letter, a digit or one of extra; the first not
- * '-' (no option for the program) nor '.'. */
-static int word(const char *s, const char *extra, size_t max)
+static int charset_token(const char *s, size_t n, const struct arg_rule *r)
 {
-    size_t n = strlen(s);
-    if (n == 0 || n >= max || s[0] == '-' || s[0] == '.') return 0;
-    for (const char *p = s; *p; p++)
-        if (!isalnum((unsigned char)*p) && !strchr(extra, *p)) return 0;
+    if (!n || n > r->max || (r->no_dotdot && strstr(s, ".."))) return 0;
+    unsigned char c = (unsigned char)s[0];
+    if ((r->lead == L_WORD && (c == '-' || c == '.')) || (r->lead == L_ALNUM && !isalnum(c)) ||
+        (r->lead == L_LOWER && !islower(c)) || (r->lead == L_LOWER_DIGIT && !islower(c) && !isdigit(c)) ||
+        (r->lead == L_HEX && !isxdigit(c)) || (r->lead == L_NOT_DASH && c == '-')) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!strchr(r->chars, s[i]) && !((r->lead == L_WORD || r->lead == L_ALNUM) && isalnum((unsigned char)s[i]))) return 0;
     return 1;
 }
 
-/* s is one of the words of list (separated by single spaces). */
-static int one_of(const char *s, const char *list)
+static int valid_arg(const struct arg_slot *slot, const char *s)
 {
     size_t n = strlen(s);
-    for (const char *p = list; n && *p;) {
+    for (const char *p = slot->choices; n && p && *p;) {
         const char *end = strchrnul(p, ' ');
-        if ((size_t)(end - p) == n && strncmp(p, s, n) == 0) return 1;
+        if ((size_t)(end - p) == n && memcmp(p, s, n) == 0) return 1;
         p = *end ? end + 1 : end;
+    }
+    const struct arg_rule *r = slot->rule;
+    if (!r || (r->prefix && strncmp(s, r->prefix, strlen(r->prefix)))) return 0;
+    switch (r->type) {
+    case A_TOKEN: return charset_token(s, n, r);
+    case A_APP: return base_valid_app_name(s, 0);
+    case A_PRINT: case A_FILE: case A_DIR: {
+        if (n > r->max) return 0;
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) if (*p < 32 || *p == 127) return 0;
+        if (r->type == A_PRINT) return !r->prefix || !strchr(s, ' '); /* a URL has no spaces */
+        struct stat st;
+        return s[0] == '/' && stat(s, &st) == 0 && (r->type == A_DIR ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+    }
+    case A_DEV: case A_DEVS: {
+        int count = 0, list = r->type == A_DEVS;
+        for (const char *p = s; *p;) {
+            size_t len = strcspn(p, ",");
+            if (++count > (list ? 16 : 1) || len <= 5 || strncmp(p, "/dev/", 5) || !charset_token(p + 5, len - 5, r)) return 0;
+            if (!p[len]) break;
+            if (!*(p += len + 1)) return 0;
+        }
+        return count >= (list ? 2 : 1);
+    }
+    case A_DRIVER: {
+        size_t d = strspn(s, DIGITS);
+        return d >= 2 && d <= 6 && (!strcmp(s + d, "xx") || !strcmp(s + d, "xx-open"));
+    }
+    case A_GIB:
+        return n >= 2 && n <= r->max && s[0] != '0' && strspn(s, DIGITS) == n && atoi(s) >= 40 && atoi(s) <= 4096;
+    case A_LANG: {
+        size_t lang = strspn(s, LOWER);
+        if (lang < 2 || lang > 3 || s[lang] != '-') return 0;
+        const char *reg = s + lang + 1;
+        size_t len = strlen(reg);
+        return (len == 2 && strspn(reg, UPPER) == 2) || (len == 3 && strspn(reg, DIGITS) == 3);
+    }
+    case A_PCR:
+        if (!n || n > r->max) return 0;
+        for (const char *p = s; *p;) {
+            char *end;
+            long v = strtol(p, &end, 10);
+            if (!isdigit((unsigned char)*p) || end == p || v > 23 || (*end && *end != '+' && *end != ',')) return 0;
+            p = *end ? end + 1 : end;
+            if (*end && !*p) return 0;
+        }
+        return 1;
+    case A_REGIONS:
+        return n && n <= r->max && s[0] != ',' && s[n - 1] != ',' && !strstr(s, ",,") && strspn(s, r->chars) == n;
     }
     return 0;
 }
 
-/* No control character; if path_mode >= 0, also check absolute path (0=file, 1=dir). */
-static int printable_or_path(const char *s, int path_mode)
-{
-    for (const char *p = s; *p; p++)
-        if ((unsigned char)*p < 32 || *p == 127) return 0;
-    if (path_mode < 0) return 1;
-    struct stat st;
-    return s[0] == '/' && strlen(s) < 4096 && stat(s, &st) == 0 &&
-           (path_mode ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
-}
-
-/* Lowercase/digit identifier with bounded length, charset, and optional no-"..". */
-static int lower_token(const char *s, size_t max, const char *chars, int no_dotdot)
-{
-    size_t len = strlen(s);
-    return len > 0 && len <= max && (islower((unsigned char)s[0]) || isdigit((unsigned char)s[0])) &&
-           strspn(s, chars) == len && (!no_dotdot || !strstr(s, ".."));
-}
-
-#define STORAGE_CHARS "abcdefghijklmnopqrstuvwxyz0123456789._-"
-#define STORAGE_ROLES "data shared compute"
-#define STORAGE_ENCRYPT "auto none luks"
-
-/* --FLAG VALUE pairs, exactly those of o (count) in that order: each value
- * one of the words, or matched by its validator kind. */
-enum opt_val { V_WORDS, V_SNAME, V_SDEV, V_SDEVS, V_GIB, V_WDISK, V_LANG };
-
-struct option {
-    const char *flag, *words;
-    enum opt_val val;
-};
-
-static int options(const char *const *a, int n, const struct option *o, int count)
-{
-    if (n != 2 * count) return 0;
-    for (int i = 0; i < count; i++, a += 2) {
-        if (strcmp(a[0], o[i].flag) != 0) return 0;
-        const char *v = a[1];
-        int ok = 0;
-        switch (o[i].val) {
-        case V_WORDS: ok = one_of(v, o[i].words); break;
-        case V_SNAME: ok = lower_token(v, 32, STORAGE_CHARS, 0); break;
-        case V_SDEV:
-        case V_SDEVS: {
-            /* Single /dev/DEV (V_SDEV) or 2..16 comma-separated /dev/DEV paths (V_SDEVS). */
-            int min_c = o[i].val == V_SDEVS ? 2 : 1, max_c = o[i].val == V_SDEVS ? 16 : 1, c = 0;
-            ok = 1;
-            for (const char *p = v; *p;) {
-                const char *comma = strchr(p, ',');
-                size_t len = comma ? (size_t)(comma - p) : strlen(p);
-                if (len < 6 || len > 69 || strncmp(p, "/dev/", 5) != 0 || !isalnum((unsigned char)p[5]) || ++c > max_c) {
-                    ok = 0; break;
-                }
-                for (size_t k = 6; k < len && ok; k++) {
-                    unsigned char ch = (unsigned char)p[k];
-                    if (!isalnum(ch) && ch != '_' && ch != '-') ok = 0;
-                }
-                if (!ok || !comma) break;
-                if (!*(p = comma + 1)) { ok = 0; break; }
-            }
-            ok = ok && c >= min_c;
-            break;
-        }
-        case V_GIB: {
-            /* winmaint --size-gib: 40..4096, no leading zero. */
-            size_t len = strlen(v);
-            ok = len >= 2 && len <= 4 && v[0] != '0' && strspn(v, "0123456789") == len && atoi(v) >= 40 && atoi(v) <= 4096;
-            break;
-        }
-        case V_WDISK: {
-            /* winmaint --disk: /dev/NAME, NAME 1..32 of letters, digits, _ and -, not starting with -. */
-            size_t len = strlen(v);
-            ok = len >= 6 && len <= 37 && strncmp(v, "/dev/", 5) == 0 && v[5] != '-' &&
-                 strspn(v + 5, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == len - 5;
-            break;
-        }
-        case V_LANG: {
-            /* winiso-fetch --lang TAG: en-US, zh-CN, es-419. */
-            size_t lang = strspn(v, "abcdefghijklmnopqrstuvwxyz");
-            if (lang >= 2 && lang <= 3 && v[lang] == '-') {
-                const char *reg = v + lang + 1;
-                size_t len = strlen(reg);
-                ok = (len == 2 && strspn(reg, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 2) ||
-                     (len == 3 && strspn(reg, "0123456789") == 3);
-            }
-            break;
-        }
-        }
-        if (!ok) return 0;
-    }
-    return 1;
-}
-
 static int valid_args(const struct kind *k, const char *const *a, int n)
 {
-    static const struct option attach[] = {
-        { "--name", NULL, V_SNAME }, { "--dev", NULL, V_SDEV }, { "--role", STORAGE_ROLES, V_WORDS },
-    }, format[] = {
-        { "--name", NULL, V_SNAME }, { "--dev", NULL, V_SDEV }, { "--fs", "ext4 btrfs", V_WORDS },
-        { "--role", STORAGE_ROLES, V_WORDS }, { "--encrypt", STORAGE_ENCRYPT, V_WORDS },
-    }, array[] = {
-        { "--name", NULL, V_SNAME }, { "--devs", NULL, V_SDEVS }, { "--raid", "single raid0 raid1 raid10", V_WORDS },
-        { "--role", STORAGE_ROLES, V_WORDS }, { "--encrypt", STORAGE_ENCRYPT, V_WORDS },
-    }, create[] = {
-        { "--size-gib", NULL, V_GIB }, { "--disk", NULL, V_WDISK },
-    }, lang[] = { { "--lang", NULL, V_LANG } };
-    int ok = 0;
-    switch (k->check) {
-    case C_NONE: ok = n == 0; break;
-    case C_PACKAGES:
-    case C_SWAP:
-        ok = k->check == C_SWAP ? n == 2 : n >= 1 && n <= 32;
-        for (int i = 0; ok && i < n; i++) ok = word(a[i], "@._+-", 128);
-        break;
-    case C_KERNEL:
-        ok = n == 1 && strncmp(a[0], "linux", 5) == 0 && strlen(a[0]) < 64 &&
-             strspn(a[0], "abcdefghijklmnopqrstuvwxyz0123456789+._-") == strlen(a[0]);
-        break;
-    case C_ONOFF: case C_GPU_GSP: case C_GPU_MUX: case C_SECTION:
-        ok = n == 1 && one_of(a[0], k->check == C_ONOFF ? "on off" : k->check == C_GPU_GSP ? "auto off on" :
-                              k->check == C_GPU_MUX ? "hybrid discrete" :
-                              "core=on core=off extra=on extra=off multilib=on multilib=off");
-        break;
-    case C_TARGETS: case C_CONTAINER: case C_CONTAINER_DATA:
-        ok = k->check == C_TARGETS ? n <= JOBS_ARGS_MAX - 1 :
-             k->check == C_CONTAINER ? n == 1 : (n == 1 || (n == 2 && !strcmp(a[1], "--data")));
-        for (int i = 0; ok && i < (k->check == C_TARGETS ? n : 1); i++) ok = base_valid_app_name(a[i], 0);
-        break;
-    case C_DEVICE: case C_RELEASE:
-        ok = n == (k->check == C_DEVICE ? 1 : 2) && isalnum((unsigned char)a[0][0]) && word(a[0], "._:-", 97) &&
-             (k->check == C_DEVICE || one_of(a[1], "install upgrade downgrade reinstall update") ||
-              (!strncmp(a[1], "https://", 8) && strlen(a[1]) < 1024 && printable_or_path(a[1], -1) && !strchr(a[1], ' ')));
-        break;
-    case C_FILE: ok = n == 1 && printable_or_path(a[0], 0); break;
-    case C_DEV_FW_CHECK: ok = n == 1 && lower_token(a[0], 63, STORAGE_CHARS, 1); break;
-    case C_DEV_FW_IMPORT: ok = n == 2 && lower_token(a[0], 63, STORAGE_CHARS, 1) && printable_or_path(a[1], 0); break;
-    case C_DEV_FW_FLASH: ok = n == 2 && lower_token(a[0], 63, STORAGE_CHARS, 1) && lower_token(a[1], 32, "abcdefghijklmnopqrstuvwxyz0123456789_-", 1); break;
-    case C_BOOT: case C_REBUILD:
-        ok = n == 0 || (n == 1 && one_of(a[0], k->check == C_BOOT ? "--luks --register-only --winmaint-shrink" : "--force"));
-        break;
-    case C_GPU_DRIVER: {
-        size_t d = n == 1 ? strspn(a[0], "0123456789") : 0;
-        ok = n == 1 && (one_of(a[0], "auto open proprietary off") ||
-                        (d >= 2 && d <= 6 && (!strcmp(a[0] + d, "xx") || !strcmp(a[0] + d, "xx-open"))));
-        break;
-    }
-    case C_GPU_TARGET: {
-        size_t len = n == 1 ? strlen(a[0]) : 0;
-        ok = n == 1 && len > 0 && len < 96 &&
-             (!strcmp(a[0], "all") || ((k->flags & KF_ALLOW_OFF) && !strcmp(a[0], "off")) ||
-              (isxdigit((unsigned char)a[0][0]) && strspn(a[0], "0123456789abcdefABCDEF:.,") == len));
-        break;
-    }
-    case C_GPU_MODE: {
-        size_t len = n == 1 ? strlen(a[0]) : 0;
-        ok = n == 0 || (len > 0 && len <= 32 && islower((unsigned char)a[0][0]) &&
-                        strspn(a[0], "abcdefghijklmnopqrstuvwxyz0123456789_") == len);
-        break;
-    }
-    case C_WINMAINT_CREATE: ok = options(a, n, create, n == 4 ? 2 : 1); break;
-    case C_WINMAINT_BOOT_DEFAULT:
-        ok = (n == 1 && one_of(a[0], "windows locachy")) || (n == 2 && !strcmp(a[0], "windows") && !strcmp(a[1], "--reboot"));
-        break;
-    case C_WINISO_FETCH: ok = n == 0 || options(a, n, lang, 1); break;
-    case C_STORAGE_NAME: ok = n == 1 && lower_token(a[0], 32, STORAGE_CHARS, 0); break;
-    case C_STORAGE_ROLE: case C_STORAGE_AUTO:
-        ok = n == 2 && lower_token(a[0], 32, STORAGE_CHARS, 0) && one_of(a[1], k->check == C_STORAGE_ROLE ? STORAGE_ROLES : "on off");
-        break;
-    case C_STORAGE_ATTACH: ok = options(a, n, attach, 3); break;
-    case C_STORAGE_FORMAT: ok = options(a, n, format, 5); break;
-    case C_STORAGE_ARRAY: ok = options(a, n, array, 5); break;
-    case C_BIOS_SET:
-        ok = n == 2 && isalnum((unsigned char)a[0][0]) && word(a[0], "_.:-", 97) && strlen(a[1]) <= 256 && printable_or_path(a[1], -1);
-        break;
-    case C_SECURITY:
-        ok = (n == 3 && !strcmp(a[0], "set") &&
-              ((one_of(a[1], "login-skip auto-lock duress fingerprint face") && one_of(a[2], "on off")) ||
-               (!strcmp(a[1], "lock-mode") && one_of(a[2], "low high")))) ||
-             (n == 1 && one_of(a[0], "remove-duress refresh"));
-        break;
-    case C_TPM_ENROLL:
-        if (n >= 2 && !strcmp(a[0], "--pcrs")) {
-            const char *p = a[1];
-            if (strcmp(p, "none") && strcmp(p, "srk")) {
-                if (!p[0] || strlen(p) > 80) break;
-                while (*p) {
-                    char *end;
-                    long v = strtol(p, &end, 10);
-                    if (!isdigit((unsigned char)*p) || end == p || v > 23 || (*end && *end != '+' && *end != ',')) break;
-                    p = *end ? end + 1 : end;
-                    if (*end && !*p) { p = end; break; }
-                }
-                if (*p) break;
-            }
-            a += 2; n -= 2;
+    const struct arg_variant first = { k->args, k->min_args, k->max_args, k->alt };
+    for (const struct arg_variant *v = &first; v; v = v->alt) {
+        if (n < v->min || n > v->max) continue;
+        int i = 0, ok = 1;
+        const struct arg_tail *tail = k->tail;
+        for (const struct arg_slot *p = v->args; p && (p->rule || p->choices) && i < n && ok;) {
+            if (p->flag && (strcmp(a[i++], p->flag) || i == n)) { ok = 0; break; }
+            ok = valid_arg(p, a[i++]);
+            if (!p->repeat) p++;
         }
-        /* fall through */
-    case C_TPM:
-        ok = n <= 16;
-        for (int i = 0; ok && i < n; i++)
-            ok = !strncmp(a[i], "/dev/", 5) && strlen(a[i]) < 256 && !strstr(a[i], "..") &&
-                 strspn(a[i], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/_-.:") == strlen(a[i]);
-        break;
-    case C_SECURE_BOOT: {
-        int seen = 0;
-        ok = n <= 3;
-        for (int i = 0; ok && i < n; i++) {
-            int bit = !strcmp(a[i], "--enroll") ? 1 : !strcmp(a[i], "--microsoft") ? 2 : !strcmp(a[i], "--passphrase-stdin") ? 4 : 0;
-            ok = bit && !(seen & bit);
+        unsigned seen = 0;
+        while (ok && tail && i < n) {
+            const struct arg_slot *p = tail->slots;
+            unsigned bit = 1;
+            while (p->flag && strcmp(a[i], p->flag)) { ++p; bit <<= 1; }
+            if (!p->flag || !(tail->allowed & bit) || (seen & bit)) { ok = 0; break; }
             seen |= bit;
+            i++;
+            if (p->rule || p->choices) ok = i < n && valid_arg(p, a[i++]);
         }
-        ok = ok && (!(seen & 6) || (seen & 1));
-        break;
+        if (ok && i == n && (!tail || !(seen & tail->require_first) || (seen & 1))) return 1;
     }
-    case C_SPI_PROBE: case C_SPI_BACKUP: case C_SPI_VERIFY: case C_SPI_WRITE: {
-        /* flashrom options after positionals: --chip (1), --regions (2), --expected-size (4). */
-        int pos = k->check == C_SPI_PROBE ? 1 : 2;
-        int seen = 0, allowed = k->check == C_SPI_PROBE ? 1 : k->check == C_SPI_WRITE ? 7 : 3;
-        ok = n >= pos && word(a[0], "_:=,./-", 128) && (pos == 1 || printable_or_path(a[1], k->check == C_SPI_BACKUP));
-        for (int i = pos; ok && i < n; i += 2) {
-            int bit = i + 1 >= n ? 0 : !strcmp(a[i], "--chip") ? 1 : !strcmp(a[i], "--regions") ? 2 :
-                      !strcmp(a[i], "--expected-size") ? 4 : 0;
-            if (!bit || !(allowed & bit) || (seen & bit)) { ok = 0; break; }
-            seen |= bit;
-            const char *v = a[i + 1];
-            size_t len = strlen(v);
-            if (bit == 1) ok = word(v, "_./()+, -", 97);
-            else if (bit == 2) ok = len > 0 && len < 64 && strspn(v, "abcdefghijklmnopqrstuvwxyz0123456789,") == len &&
-                                    v[0] != ',' && v[len - 1] != ',' && !strstr(v, ",,");
-            else ok = len > 0 && len <= 12 && strspn(v, "0123456789") == len;
-        }
-        break;
-    }
-    }
-    return ok;
+    return 0;
 }
 
 /* --- The jobs --- */
@@ -521,7 +459,7 @@ static int sha256_stream(int in, int out, long long limit, long long *bytes, cha
     ok = ok && EVP_DigestFinal_ex(s, md, &mlen) == 1 && mlen == 32;
     EVP_MD_CTX_free(s);
     if (!ok) return -1;
-    for (unsigned int i = 0; i < mlen; i++) snprintf(hex + 2 * i, 3, "%02x", md[i]);
+    base_hex_encode(md, mlen, hex);
     return 0;
 }
 
@@ -602,6 +540,14 @@ static struct queue_summary queue_summary(int before)
     return q;
 }
 
+static int queue_position(int id, unsigned flags)
+{
+    if (flags & JOBS_STATE_TERMINAL) return -1;
+    if (!(flags & JOBS_STATE_QUEUED) || (flags & (JOBS_STATE_RUNNING | JOBS_STATE_STOPPING))) return 0;
+    struct queue_summary q = queue_summary(id);
+    return q.running + q.queued;
+}
+
 static struct job *job_by_id(int id)
 {
     for (int i = 0; i < njobs; i++) if (jobs[i].id == id) return &jobs[i];
@@ -670,8 +616,7 @@ static void row(const struct job *j, char *out, size_t size)
     unsigned f = jobs_state_flags(j->state);
     if (f & JOBS_STATE_TERMINAL) base_copy_z(last, sizeof last, j->last);
     else log_tail(j, last, sizeof last, 1);
-    struct queue_summary q = (f & JOBS_STATE_QUEUED) ? queue_summary(j->id) : (struct queue_summary){0};
-    int pos = (f & JOBS_STATE_TERMINAL) ? -1 : (f & (JOBS_STATE_RUNNING | JOBS_STATE_STOPPING)) ? 0 : q.running + q.queued;
+    int pos = queue_position(j->id, f);
     const struct kind *k = j->kind;
     const char *domain = (k->flags & KF_FW_DOMAIN) ? "firmware" : (k->flags & KF_HOST_PKG) ? "packages" : "system";
     snprintf(out, size, "%d\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s", j->id, k->name, j->state, j->status, pos,
@@ -726,11 +671,10 @@ static void job_transition(struct job *j, enum job_event event, int status)
         FILE *in = fopen(path, "re");
         while (in && n < 256 && fscanf(in, "%ld", &pid) == 1) {
             if (pid <= 1 || pid == (long)j->runner || pid == (long)getpid()) continue;
-            char spath[64], text[512];
+            char spath[64];
+            struct base_proc_stat stat;
             snprintf(spath, sizeof spath, "/proc/%ld/stat", pid);
-            char *end = base_read_text(spath, text, sizeof text) > 0 ? strrchr(text, ')') : NULL;
-            int ppid = 0;
-            if (end && sscanf(end + 1, " %*c %d", &ppid) == 1 && (pid_t)ppid == j->runner) step = (pid_t)pid;
+            if (base_proc_stat(AT_FDCWD, spath, &stat) == 0 && (pid_t)stat.parent == j->runner) step = (pid_t)pid;
             pids[n++] = pid;
         }
         if (in) fclose(in);
@@ -890,7 +834,7 @@ static void advance_queue(void)
             for (int step = 0; step < steps && status == 0; step++) {
                 int argc = 0;
                 argv[argc++] = tool;
-                if (k->check == C_SWAP) {
+                if (k->flags & KF_TWO_STEP) {
                     argv[argc++] = step == 0 ? "remove" : "install";
                     argv[argc++] = (char *)a[step];
                 } else {
@@ -1062,8 +1006,7 @@ static void request(struct conn *c)
         if (njobs == JOBS_MAX) prune(q.ended);
         if (njobs == JOBS_MAX) { fields[1] = "too many jobs"; goto send_reply; }
         /* Its image, copied into JOBS_DIR/ID.input now: the job's argument names the copy. */
-        int image = k->check == C_FILE ? 0 :
-                    (k->check == C_SPI_VERIFY || k->check == C_SPI_WRITE || k->check == C_DEV_FW_IMPORT) ? 1 : -1;
+        int image = k->image_arg;
         char spool[512] = "", digest[65] = "";
         long long image_bytes = 0;
         if (image >= 0) {
@@ -1107,8 +1050,7 @@ static void request(struct conn *c)
         advance_queue(); /* may move jobs: by id from here */
         struct job *cur = job_by_id(id);
         unsigned cf = cur ? jobs_state_flags(cur->state) : JOBS_STATE_TERMINAL;
-        struct queue_summary qs = (cf & JOBS_STATE_QUEUED) ? queue_summary(id) : (struct queue_summary){0};
-        int pos = (cf & JOBS_STATE_TERMINAL) ? -1 : (cf & (JOBS_STATE_RUNNING | JOBS_STATE_STOPPING)) ? 0 : qs.running + qs.queued;
+        int pos = queue_position(id, cf);
         snprintf(id_s, sizeof id_s, "%d", id);
         snprintf(pos_s, sizeof pos_s, "%d", pos);
         fields[0] = "ok";
@@ -1255,29 +1197,41 @@ int main(int argc, char **argv)
             if (!in) continue;
             struct job cur = { .id = id, .pidfd = PIDFD_NOT_ADOPTED, .input = -1 };
             char kind[24] = ""; /* kind field width of the saved row */
+            enum { STATE_INT, STATE_PID = -1, STATE_LL = -2 };
+            const struct { const char *key; void *out; int size; } fields[] = {
+                { "kind", kind, sizeof kind }, { "state", cur.state, sizeof cur.state },
+                { "status", &cur.status, STATE_INT }, { "from", cur.from, sizeof cur.from },
+                { "runner", &cur.runner, STATE_PID }, { "submitted", &cur.submitted, STATE_LL },
+                { "started", &cur.started, STATE_LL }, { "ended", &cur.ended, STATE_LL },
+                { "last", cur.last, sizeof cur.last }, { "image_size", &cur.image_size, STATE_LL },
+                { "image_sha256", cur.image_sha256, sizeof cur.image_sha256 },
+            };
             size_t used = 0;
+            /* Keep the bounded state-file grammar: split at the first '=' and strip only LF. */
             while (fgets(line, sizeof line, in)) {
                 line[strcspn(line, "\n")] = '\0';
                 char *v = strchr(line, '=');
                 if (!v) continue;
                 *v++ = '\0';
-                if (strcmp(line, "kind") == 0) base_copy_z(kind, sizeof kind, v);
-                else if (strcmp(line, "state") == 0) base_copy_z(cur.state, sizeof cur.state, v);
-                else if (strcmp(line, "status") == 0) cur.status = atoi(v);
-                else if (strcmp(line, "from") == 0) base_copy_z(cur.from, sizeof cur.from, v);
-                else if (strcmp(line, "runner") == 0) cur.runner = (pid_t)atoi(v);
-                else if (strcmp(line, "submitted") == 0) cur.submitted = atoll(v);
-                else if (strcmp(line, "started") == 0) cur.started = atoll(v);
-                else if (strcmp(line, "ended") == 0) cur.ended = atoll(v);
-                else if (strcmp(line, "last") == 0) base_copy_z(cur.last, sizeof cur.last, v);
-                else if (strcmp(line, "image_size") == 0) cur.image_size = atoll(v);
-                else if (strcmp(line, "image_sha256") == 0) base_copy_z(cur.image_sha256, sizeof cur.image_sha256, v);
-                else if (strcmp(line, "arg") == 0 && cur.nargs < JOBS_ARGS_MAX) {
+                if (!strcmp(line, "arg")) {
                     size_t an = strlen(v) + 1;
-                    if (used >= sizeof cur.args || an > sizeof cur.args - used) continue;
-                    memcpy(&cur.args[used], v, an);
-                    used += an;
-                    cur.nargs++;
+                    if (cur.nargs < JOBS_ARGS_MAX && an <= sizeof cur.args - used) {
+                        memcpy(cur.args + used, v, an);
+                        used += an;
+                        cur.nargs++;
+                    }
+                    continue;
+                }
+                for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
+                    if (strcmp(line, fields[i].key)) continue;
+                    void *out = fields[i].out;
+                    switch (fields[i].size) {
+                    case STATE_INT: *(int *)out = atoi(v); break;
+                    case STATE_PID: *(pid_t *)out = (pid_t)atoi(v); break;
+                    case STATE_LL: *(long long *)out = atoll(v); break;
+                    default: base_copy_z(out, (size_t)fields[i].size, v); break;
+                    }
+                    break;
                 }
             }
             fclose(in);

@@ -135,10 +135,10 @@ static int session_apply(const struct edit_session_state *state)
                 char target[PATH_MAX], now_hex[2 * DIGEST_SIZE + 1] = "";
                 uint8_t now_digest[DIGEST_SIZE];
                 struct stat st;
-                file_as_user(1);
+                if (file_as_user(1) < 0) { e = errno; goto fail; }
                 file_resolve(d->path, target, sizeof target);
                 int there = stat(target, &st) == 0;
-                file_as_user(0);
+                if (file_as_user(0) < 0) { e = errno; goto fail; }
                 if (there && !file_digest(target, now_digest)) base_hex_encode(now_digest, DIGEST_SIZE, now_hex);
                 if (from->base[0]) base_hex_decode(from->base, d->digest, DIGEST_SIZE);
                 if (there) d->st = st;
@@ -195,10 +195,10 @@ static int session_apply(const struct edit_session_state *state)
     sidebar_width = state->sidebar_width;
     view_layout = next_layout;
     capture = CAP_NONE;
-    tree_focus = tree_sel = tree_top = 0;
+    tree_sel = tree_top = 0;
     primary_pending = 0;
     bar_kind = BAR_NONE;
-    bar.focus = FOCUS_VIEW;
+    editor_focus_set(FOCUS_VIEW);
     for (int i = 0; i < ndocs; i++) {
         struct doc *d = docs[i];
         update_name(d);
@@ -325,14 +325,6 @@ static void session_tick(void)
     char digest[65];
     session_fingerprint(digest);
     if (strcmp(digest, session_digest)) (void)session_checkpoint(0, 0);
-}
-
-static int session_timeout(int timeout)
-{
-    if (!session_enabled || session_blocked) return timeout;
-    int due = (int)((session_next - uptime()) * 1000);
-    if (due < 0) due = 0;
-    return timeout < 0 || timeout > due ? due : timeout;
 }
 
 static void session_startup(void)

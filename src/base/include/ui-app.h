@@ -145,6 +145,9 @@ struct ui_app {
     void (*on_sync)(struct ui_app *app, void *arg); /* before paint and before polling */
     void (*post_paint)(struct ui_app *app, void *arg); /* per output, before flush */
     int raw_pointer; /* emit pointer events before on_input or default hit routing */
+    const char *const *tab_labels; /* tab_count untranslated labels when tab_label is unset */
+    int translate_buttons; /* labels are msgids; a K_F1 button opens configured help */
+    int auto_help_btn; /* append an accented F1 button when help is configured */
 };
 
 /* Compute layout rectangles for (cols, rows) without drawing. */
@@ -153,6 +156,8 @@ void ui_app_layout_calc(struct ui_app *app, int cols, int rows);
 void ui_app_draw(struct ui_app *app);
 /* Repaint the active output behind a modal. The modal flushes the result. */
 void ui_app_underlay(void *app);
+/* Format a log row; pass the ui_log as the pane's arg. */
+struct ui_kv_row ui_app_log_pane_line(int i, char *buf, size_t size, void *arg);
 /* Tail into app->pane, updating its title and scroll state. Keeps a custom
  * pane line callback and arg. Errors other than a racing writer go to
  * notice_buf when set. The caller owns the log and title. */

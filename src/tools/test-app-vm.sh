@@ -86,7 +86,7 @@ PY
 # ---------------------------------------------------------------------------
 # 2. Fake QMP VM double + fixture cgroup harness inside an unprivileged
 #    user+mount namespace (maps root so root-only LOCACHY_* seams apply,
-#    while /proc/self/uid_map has range 1 so vm_real_root is false).
+#    while /proc/self/uid_map has range 1 so no launch UID drop is needed).
 # ---------------------------------------------------------------------------
 if ! unshare --map-root-user --mount true >/dev/null 2>&1; then
     echo "SKIP: unprivileged user+mount namespace unavailable"
@@ -1228,7 +1228,7 @@ PY
 app stop winnon
 wait "$start_pid" 2>/dev/null || true
 
-# A VM that exits non-zero after ready preserves its real error line after vm_run_detach.
+# A VM that exits non-zero after ready preserves its real error line after detach.
 cat >"$run_root/tools/fail-after-ready" <<'SH'
 #!/bin/sh
 echo "locachy-winmaint: simulated fatal VM error" >&2
@@ -1248,12 +1248,24 @@ setup_cg failvm
 if app start failvm >>"$run_root/runtime/failvm.log" 2>&1; then
     fail "failvm should exit non-zero"
 elif grep -qx 'locachy-app: failvm: locachy-winmaint: simulated fatal VM error' "$run_root/runtime/failvm.log"; then
-    pass "VM non-zero exit re-emits its last error line prefixed with locachy-app: after vm_run_detach"
+    pass "VM non-zero exit re-emits its last error line prefixed with locachy-app: after detach"
 else
     fail "VM non-zero exit did not preserve error line: $(cat "$run_root/runtime/failvm.log")"
 fi
 
-# vm_name is checked even when start is given a command (vm_command skipped).
+# A start override still validates the VM configuration and preserves exact argv.
+prepared=$run_root/prepare.argv
+if printf 'vm_kind\0custom\0vm_display\0none\0' |
+    python3 -I "$src/link/locachy_vm.py" prepare-vm customcmd "$run_root/conf/customcmd.conf" \
+        "$run_root/vmstate/argvprobe/qmp.sock" 0 "$run_root/vmstate/argvprobe" 1000 /run/pulse/restricted/native 0 -- \
+        /bin/true '' '-option' 'multiple words' >"$prepared" &&
+    cmp -s "$prepared" <(printf '%s\0' 0 0 '' /bin/true '' '-option' 'multiple words'); then
+    pass 'prepare-vm keeps empty arguments, options and spaces in a single launch record'
+else
+    fail 'prepare-vm changed the override argv or did not emit a complete launch record'
+fi
+
+# vm_name is checked even when start is given a command.
 cat >"$run_root/conf/badvmname.conf" <<'EOF'
 vm="1"
 vm_kind="compute"

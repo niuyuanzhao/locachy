@@ -40,7 +40,7 @@ struct edit_file_image {
 int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, struct edit_file_image *out);
 
 /* The file system calls that follow are the user's (on), or root's again. */
-void file_as_user(int on);
+int file_as_user(int on);
 
 /* Read path as the user with the same encoding/line policy as file_load_fd.
  * A missing path is an empty new file (st_ino == 0). */

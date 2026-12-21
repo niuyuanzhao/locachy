@@ -592,3 +592,19 @@ int base_unix_listen(const char *path, int type, mode_t mode)
     errno = error;
     return -1;
 }
+
+#ifdef CONFIG_OPENSSL
+#include "tls.h"
+
+int base_tls_alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                         const unsigned char *in, unsigned int inlen, void *arg)
+{
+    const unsigned char *wire = arg;
+    unsigned char *selected;
+    (void)ssl;
+    if (!wire || SSL_select_next_proto(&selected, outlen, wire, 1u + wire[0], in, inlen) != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = selected;
+    return SSL_TLSEXT_ERR_OK;
+}
+#endif

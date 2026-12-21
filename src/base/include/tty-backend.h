@@ -49,8 +49,6 @@ __attribute__((weak)) int tty_backend_clipboard_set(const char *text, size_t len
 void tty_backend_maybe_sudo(int argc, char **argv);
 
 #ifdef CONFIG_TTY
-/* 1 if LOCACHY_BACKEND explicitly asks for "tty", 0 otherwise. */
-int tty_backend_explicit(void);
 /* 1 if the TTY backend should be used (explicit LOCACHY_BACKEND=tty, or auto
  * on an interactive PTY / SSH session with no PID 1 control socket). */
 int tty_backend_wanted(void);
@@ -60,9 +58,9 @@ void tty_backend_forbid_auto(void);
 int tty_backend_active(void);
 
 /* Open the terminal transport, probe capabilities, and initialize either the
- * pixel framebuffer (calling resize(w, h, scale)) or the cell grid (calling
+ * pixel framebuffer (calling resize(w, h, scale, 0)) or the cell grid (calling
  * cell_resize(cols, rows)). Returns 0 on success, -1 on failure. */
-int tty_backend_open(int (*resize)(int width, int height, double scale),
+int tty_backend_open(int (*resize)(int width, int height, double scale, int with_bar),
                      int (*cell_resize)(int cols, int rows));
 void tty_backend_close(void);
 

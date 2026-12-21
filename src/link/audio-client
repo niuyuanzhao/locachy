@@ -3,14 +3,15 @@
 # a service manager. See 50-locachy-sockets.conf and 50-locachy-pulse.conf
 # for host versus container socket permissions.
 set -eu
+_rc_sh=$(dirname "$0")/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+. "$_rc_sh" || exit 1
+
 : "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is required}"
 
 # Keep service diagnostics off process 1's console.
 log=/dev/kmsg
 [ -w "$log" ] || log=/dev/stderr
-say() { # LEVEL MESSAGE (kernel log level: 3 error, 4 warning)
-    printf '<%s>audio-client: %s\n' "$1" "$2" >>"$log"
-}
 exec 3>>"$log"
 
 user=pipewire
@@ -21,22 +22,18 @@ state=/var/lib/locachy/audio
 
 # Create only this service's declared account, never apply other packages' rules.
 if ! systemd-sysusers "$sysusers" >/dev/null 2>&3 || ! getent passwd "$user" >/dev/null; then
-    say 3 "no system user $user ($sysusers)"
+    locachy_kmsg audio-client 3 "no system user $user ($sysusers)"
     exit 1
 fi
 
 # Give WirePlumber the udev sound-device snapshot before starting it.
 udev_control=/run/udev/control
-for _ in $(seq 1 100); do
-    [ -S "$udev_control" ] && break
-    sleep 0.1
-done
-if [ -S "$udev_control" ]; then
+if locachy_wait_socket "$udev_control" 100 0.1; then
     udev=(trigger --action=add --subsystem-match=sound --settle)
     [ ! -f "${udev_control%/*}/locachy-settled" ] || udev=(settle --timeout=5)
-    timeout 30 udevadm "${udev[@]}" 2>&3 || say 4 "sound-device enumeration did not finish"
+    timeout 30 udevadm "${udev[@]}" 2>&3 || locachy_kmsg audio-client 4 "sound-device enumeration did not finish"
 else
-    say 4 "no udevd (service_udev): no sound card will be found"
+    locachy_kmsg audio-client 4 "no udevd (service_udev): no sound card will be found"
 fi
 
 # Containers receive directory binds so restarted servers publish new sockets.
@@ -65,19 +62,21 @@ trap 'exit 0' TERM INT
 
 # Wait for each socket up to 30 s, unless its server has already failed.
 socket_wait=600
-await_socket() { # PID SOCKET NAME
-    local status=0
-    for _ in $(seq 1 "$socket_wait"); do
-        [ -S "$2" ] && return 0
-        if ! kill -0 "$1" 2>/dev/null; then
-            wait "$1" || status=$?
-            say 3 "$3 ended before creating $2 (status $status)"
-            exit "$((status ? status : 1))"
-        fi
-        sleep 0.05
+# Publish all sockets in a server's group before starting its consumers.
+wait_audio_sockets() { # PID SERVER ROOT SOCKET...
+    local pid=$1 server=$2 root=$3 socket status
+    shift 3
+    for socket; do
+        status=0
+        locachy_wait_socket "$root/$socket" "$socket_wait" 0.05 "$pid" || status=$?
+        case $status in
+        0) ;;
+        2) status=0; wait "$pid" || status=$?
+           locachy_kmsg audio-client 3 "$server ended before creating $root/$socket (status $status)"
+           exit "$((status ? status : 1))" ;;
+        *) locachy_kmsg audio-client 3 "$server did not create $root/$socket in time"; exit 1 ;;
+        esac
     done
-    say 3 "$3 did not create $2 in time"
-    exit 1
 }
 
 # The background command execs its server with the upstream system-unit privileges.
@@ -93,9 +92,7 @@ rmdir "$XDG_RUNTIME_DIR/pulse" 2>/dev/null || true
 
 "${server[@]}" /usr/bin/pipewire >/dev/null 2>&3 3>&- &
 children+=("$!")
-for socket in pipewire-0 pipewire-0-manager host/pipewire-0 restricted/pipewire-0; do
-    await_socket "${children[0]}" "$pw_runtime/$socket" pipewire
-done
+wait_audio_sockets "${children[0]}" pipewire "$pw_runtime" pipewire-0 pipewire-0-manager host/pipewire-0 restricted/pipewire-0
 # Publish sound readiness to the bar via the root client socket link.
 ln -sfn "$pw_runtime/pipewire-0" "$XDG_RUNTIME_DIR/pipewire-0"
 
@@ -105,14 +102,12 @@ children+=("$!")
 
 "${server[@]}" PULSE_RUNTIME_PATH="$pulse_runtime" /usr/bin/pipewire-pulse >/dev/null 2>&3 3>&- &
 children+=("$!")
-for socket in host/native restricted/native; do
-    await_socket "${children[2]}" "$pulse_runtime/$socket" pipewire-pulse
-done
+wait_audio_sockets "${children[2]}" pipewire-pulse "$pulse_runtime" host/native restricted/native
 # Root's libpulse clients use the host-permission socket.
 install -d -m 0700 "$XDG_RUNTIME_DIR/pulse"
 ln -sfn "$pulse_runtime/host/native" "$XDG_RUNTIME_DIR/pulse/native"
 
 status=0
 wait -n "${children[@]}" || status=$?
-say 3 "an audio server ended (status $status)"
+locachy_kmsg audio-client 3 "an audio server ended (status $status)"
 exit "$status"

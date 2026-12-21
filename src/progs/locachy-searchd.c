@@ -33,7 +33,6 @@
 #include "file-io.h"
 #include "power-supply.h"
 
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -50,7 +49,6 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
-#include <sys/timerfd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -153,14 +151,17 @@ static struct dir_entry *dir_push(struct dir_list *l, const struct dir_entry *e)
     if (l->n == l->cap) {
         size_t ncap = l->cap ? l->cap * 2 : 64;
         struct dir_entry *v = realloc(l->v, ncap * sizeof *v);
-        if (!v) return NULL;
+        if (!v) goto fail;
         l->v = v; l->cap = ncap;
     }
     char *path = strdup(e->path);
-    if (!path) return NULL;
+    if (!path) goto fail;
     l->v[l->n] = *e;
     l->v[l->n].path = path;
     return &l->v[l->n++];
+fail:
+    say("locachy-searchd: cannot queue directory %s: %s", e->path, strerror(errno));
+    return NULL;
 }
 
 static struct dir_entry *dir_find(struct dir_list *l, int by_wd, int64_t key)
@@ -263,21 +264,11 @@ static void watch_move_prefix(struct watch_state *ws, const char *old_prefix, co
 
 /* --- Incremental crawl queue (keeps poll loop responsive to queries) --- */
 
-enum crawl_phase { CRAWL_IDLE, CRAWL_INCREMENTAL, CRAWL_FULL };
-
 struct crawl_queue {
     struct dir_list items; /* taken from head on: dir_id the parent's (0: a root, its path its name) */
     size_t head;
-    enum crawl_phase phase; /* Full runs the generation sweep even with an empty queue. */
+    int full; /* A full crawl runs the generation sweep even with an empty queue. */
 };
-
-static void crawl_push(struct crawl_queue *cq, int64_t parent_id, dev_t root_dev, const char *path)
-{
-    struct dir_entry e = { .wd = -1, .dir_id = parent_id, .root_dev = root_dev, .path = (char *)path };
-    if (!dir_push(&cq->items, &e))
-        say("locachy-searchd: cannot queue directory %s: %s", path, strerror(errno));
-    else if (cq->phase == CRAWL_IDLE) cq->phase = CRAWL_INCREMENTAL;
-}
 
 /* --- Main daemon state --- */
 
@@ -311,7 +302,7 @@ struct daemon_state {
     struct crawl_queue crawl;
 
     int listen_fd;
-    int sweep_tfd; /* 10-minute timerfd only armed when unwatched dirs exist */
+    int64_t sweep_at_ms; /* Zero unless unwatched directories need a re-check. */
 
     struct client_conn clients[SEARCH_CLIENTS_MAX];
     size_t client_count;
@@ -335,15 +326,15 @@ struct daemon_state {
 static int tx_step(struct daemon_state *ds, int flush)
 {
     if (flush) {
-        if (search_index_in_tx(ds->idx) && search_index_commit(ds->idx) != SEARCH_OK) {
+        if (search_index_in_tx(ds->idx) && search_index_tx(ds->idx, SEARCH_TX_COMMIT) != SEARCH_OK) {
             say("locachy-searchd: commit tx failed: %s", search_index_errmsg(ds->idx));
-            (void)search_index_rollback(ds->idx);
+            (void)search_index_tx(ds->idx, SEARCH_TX_ROLLBACK);
         }
         ds->tx_deadline_ms = 0;
         return 0;
     }
     if (!search_index_in_tx(ds->idx)) {
-        if (search_index_begin(ds->idx) != SEARCH_OK) {
+        if (search_index_tx(ds->idx, SEARCH_TX_BEGIN) != SEARCH_OK) {
             say("locachy-searchd: begin tx failed: %s", search_index_errmsg(ds->idx));
             return -1;
         }
@@ -352,38 +343,12 @@ static int tx_step(struct daemon_state *ds, int flush)
     return 0;
 }
 
-/* Armed only while unwatched directories exist: otherwise zero wakeups. */
-static void arm_sweep_timer(struct daemon_state *ds)
-{
-    struct itimerspec its = { 0 };
-    its.it_value.tv_sec = its.it_interval.tv_sec = ds->ws.unwatched.n ? SEARCH_SWEEP_SEC : 0;
-    if (ds->sweep_tfd >= 0) (void)timerfd_settime(ds->sweep_tfd, 0, &its, NULL);
-}
-
 /* --- Crawl --- */
 
 /* The regular file name (stat st) in directory dir_id, at generation gen. */
 static void index_file(struct daemon_state *ds, int64_t dir_id, const char *name, const struct stat *st, int64_t gen)
 {
-    static const struct { int kind; const char *words; } kinds[] = {
-        { SEARCH_KIND_DOC, " pdf docx odt epub " },
-        { SEARCH_KIND_TEXT, " txt md markdown rst org srt vtt c h cc cpp cxx hpp hh py sh bash zsh fish conf cfg"
-          " ini toml yaml yml json csv tsv xml html htm css tex log rs go js mjs cjs ts tsx jsx java kt kts php rb"
-          " pl pm lua sql vim el lisp scm hs ml zig nim awk sed mk cmake diff patch desktop service nix svelte vue"
-          " swift m mm s asm /Makefile /Dockerfile /README /LICENSE " },
-        { SEARCH_KIND_IMAGE, " png jpg jpeg gif webp bmp svg ico tif tiff heif heic avif jxl raw dng cr2 nef " },
-        { SEARCH_KIND_MEDIA, " mp3 flac ogg opus wav m4a aac mp4 mkv webm avi mov m4v mpg mpeg " },
-        { SEARCH_KIND_ARCHIVE, " zip tar gz tgz bz2 xz zst 7z rar iso deb rpm pkg " },
-    };
-    const char *dot = strrchr(name, '.');
-    int ext = dot && dot != name && dot[1];
-    char word[NAME_MAX + 8];
-    int wn = snprintf(word, sizeof word, ext ? " %s " : " /%s ", ext ? dot + 1 : name);
-    for (char *p = word; ext && *p; p++) *p = (char)tolower((unsigned char)*p);
-    int whole = wn > 2 && (size_t)wn < sizeof word && strcspn(word + 1, " ") == (size_t)wn - 2;
-    int kind = SEARCH_KIND_FILE;
-    for (size_t i = 0; whole && i < sizeof kinds / sizeof kinds[0]; i++)
-        if (strstr(kinds[i].words, word)) { kind = kinds[i].kind; break; }
+    int kind = search_file_kind(name, NULL);
     int64_t size = (int64_t)st->st_size;
     int text_state = (kind == SEARCH_KIND_DOC || kind == SEARCH_KIND_TEXT) && size > 0 && size <= SEARCH_DOCSCAN_MAX_FILE
                      ? SEARCH_TEXT_PENDING : SEARCH_TEXT_SKIPPED;
@@ -427,10 +392,11 @@ static int64_t scan_dir(struct daemon_state *ds, const char *path, dev_t root_de
                    base_path_join(child, sizeof child, path, e->d_name) == 0 &&
                    !blocked_mount(&ds->mounts, child, 0)) {
             int64_t mtime = 0;
-            if (reconcile && search_index_find_dir(ds->idx, dir_id, e->d_name, &mtime) > 0)
+            if (reconcile && search_index_find(ds->idx, 1, dir_id, e->d_name, &mtime) > 0)
                 (void)search_index_upsert_dir(ds->idx, dir_id, e->d_name, mtime, gen);
             else
-                crawl_push(&ds->crawl, dir_id, root_dev, child);
+                (void)dir_push(&ds->crawl.items, &(struct dir_entry){ .wd = -1, .dir_id = dir_id,
+                                                                    .root_dev = root_dev, .path = child });
         }
     }
     int read_err = errno;
@@ -448,20 +414,20 @@ static void start_full_crawl(struct daemon_state *ds)
 {
     dir_drop(&ds->crawl.items, SIZE_MAX, -1);
     ds->crawl.head = 0;
-    ds->crawl.phase = CRAWL_IDLE;
+    ds->crawl.full = 0;
     blocked_mount(&ds->mounts, NULL, 0);
     dir_drop(&ds->ws.watched, SIZE_MAX, ds->ws.inotify_fd);
     dir_drop(&ds->ws.unwatched, SIZE_MAX, -1);
     long long v = 0;
     size_t max_w = (base_read_ll(SEARCH_MAX_WATCHES_PATH, &v) == 0 && v > 0) ? (size_t)(v / 2) : SEARCH_WATCH_DEFAULT_MAX;
     ds->ws.budget = max_w < SEARCH_WATCH_MIN_BUDGET ? SEARCH_WATCH_MIN_BUDGET : max_w;
-    arm_sweep_timer(ds);
+    ds->sweep_at_ms = 0;
     if (tx_step(ds, 0) != 0) return;
     if (search_index_next_gen(ds->idx) <= 0) {
         say("locachy-searchd: cannot start a crawl: %s", search_index_errmsg(ds->idx));
         return;
     }
-    ds->crawl.phase = CRAWL_FULL;
+    ds->crawl.full = 1;
     for (size_t i = 0; i < ds->cfg.root_count; i++) {
         const char *root = ds->cfg.roots[i];
         struct stat st;
@@ -469,7 +435,8 @@ static void start_full_crawl(struct daemon_state *ds)
         else if (lstat(root, &st) != 0) say("locachy-searchd: skipping root %s: %s", root, strerror(errno));
         else if (!S_ISDIR(st.st_mode)) say("locachy-searchd: skipping root %s: not a directory", root);
         else if (blocked_mount(&ds->mounts, NULL, st.st_dev)) say("locachy-searchd: skipping blocked mount device for root: %s", root);
-        else crawl_push(&ds->crawl, 0, st.st_dev, root);
+        else (void)dir_push(&ds->crawl.items, &(struct dir_entry){ .wd = -1, .root_dev = st.st_dev,
+                                                                 .path = ds->cfg.roots[i] });
     }
 }
 
@@ -482,10 +449,8 @@ static void finish_move(struct daemon_state *ds, size_t i, int64_t dir_id, const
     ds->moves[i] = ds->moves[--ds->move_count];
     if (tx_step(ds, 0) == 0) {
         const char *slash = path ? strrchr(path, '/') : NULL, *name = slash ? slash + 1 : path;
-        int rc = !path ? (pm.is_dir ? search_index_delete_subtree(ds->idx, pm.item_id)
-                                    : search_index_delete_file(ds->idx, pm.item_id))
-                       : (pm.is_dir ? search_index_move_dir(ds->idx, pm.item_id, dir_id, name)
-                                    : search_index_move_file(ds->idx, pm.item_id, dir_id, name));
+        int rc = path ? search_index_move(ds->idx, pm.is_dir, pm.item_id, dir_id, name)
+                      : search_index_delete(ds->idx, pm.is_dir, pm.item_id);
         if (rc != SEARCH_OK) {
             if (path) say("locachy-searchd: cannot move %s to %s: %s", pm.old_path, path, search_index_errmsg(ds->idx));
             else say("locachy-searchd: cannot drop %s: %s", pm.old_path, search_index_errmsg(ds->idx));
@@ -513,7 +478,7 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
         dir_drop(&ds->ws.watched, (size_t)(w - ds->ws.watched.v), ev->mask & IN_IGNORED ? -1 : ds->ws.inotify_fd);
         if (!(ev->mask & IN_DELETE_SELF)) return;
         watch_move_prefix(&ds->ws, dir_path, NULL);
-        if (tx_step(ds, 0) == 0 && search_index_delete_subtree(ds->idx, dir_id) != SEARCH_OK)
+        if (tx_step(ds, 0) == 0 && search_index_delete(ds->idx, 1, dir_id) != SEARCH_OK)
             say("locachy-searchd: cannot drop %s: %s", dir_path, search_index_errmsg(ds->idx));
         return;
     }
@@ -526,8 +491,7 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
     if (gen <= 0) gen = 1;
 
     if (mask & (IN_MOVED_FROM | IN_DELETE)) {
-        int64_t id = is_dir ? search_index_find_dir(ds->idx, dir_id, name, NULL)
-                            : search_index_find_file(ds->idx, dir_id, name);
+        int64_t id = search_index_find(ds->idx, is_dir, dir_id, name, NULL);
         if (id < 0 && id != SEARCH_ERR_NOTFOUND)
             say("locachy-searchd: cannot look up %s: %s", name, search_index_errmsg(ds->idx));
         if (id > 0 && (mask & IN_MOVED_FROM)) {
@@ -542,8 +506,7 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
                                          .item_id = id, .ts_ms = base_monotonic_ms() };
             snprintf(pm->old_path, sizeof pm->old_path, "%s", full);
         } else if (id > 0 && tx_step(ds, 0) == 0 &&
-                   (is_dir ? search_index_delete_subtree(ds->idx, id)
-                           : search_index_delete_file(ds->idx, id)) != SEARCH_OK) {
+                   search_index_delete(ds->idx, is_dir, id) != SEARCH_OK) {
             say("locachy-searchd: cannot drop %s: %s", full, search_index_errmsg(ds->idx));
         }
         if (is_dir && (mask & IN_DELETE)) watch_move_prefix(&ds->ws, full, NULL);
@@ -563,7 +526,9 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
     if (!(mask & events) || skip_name(&ds->cfg, dir_path, name, is_dir)) return;
     struct stat st;
     if (is_dir) {
-        if (!blocked_mount(&ds->mounts, full, 0)) crawl_push(&ds->crawl, dir_id, root_dev, full);
+        if (!blocked_mount(&ds->mounts, full, 0))
+            (void)dir_push(&ds->crawl.items, &(struct dir_entry){ .wd = -1, .dir_id = dir_id,
+                                                                .root_dev = root_dev, .path = full });
     } else if (lstat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_dev == root_dev)
         index_file(ds, dir_id, name, &st, gen);
 }
@@ -576,13 +541,13 @@ static void worker_end(struct daemon_state *ds, int result)
     if (result < 0) say("locachy-searchd: locachy-docscan failed on file %lld: %m", (long long)w->file_id);
     int ok = result > 0 && WIFEXITED(w->child.status) && WEXITSTATUS(w->child.status) == 0 &&
              w->child.out_len > 0 && tx_step(ds, 0) == 0;
-    if (ok && search_index_set_text(ds->idx, w->file_id, w->buf, w->child.out_len) != SEARCH_OK) {
+    if (ok && search_index_set_text(ds->idx, w->file_id, SEARCH_TEXT_INDEXED, w->buf, w->child.out_len) != SEARCH_OK) {
         say("locachy-searchd: cannot store the text of file %lld: %s",
             (long long)w->file_id, search_index_errmsg(ds->idx));
         ok = 0;
     }
     if (!ok && w->file_id > 0 && tx_step(ds, 0) == 0 &&
-        search_index_clear_text(ds->idx, w->file_id, SEARCH_TEXT_SKIPPED) != SEARCH_OK)
+        search_index_set_text(ds->idx, w->file_id, SEARCH_TEXT_SKIPPED, NULL, 0) != SEARCH_OK)
         say("locachy-searchd: cannot update the text state of file %lld: %s",
             (long long)w->file_id, search_index_errmsg(ds->idx));
     base_child_close(&w->child);
@@ -648,7 +613,7 @@ static int handle_query_line(const char *line, size_t len, void *arg)
             char sline[160];
             int sn = snprintf(sline, sizeof sline, "STATUS files=%lld docs=%lld indexing=%d docs_mode=%s\n",
                               (long long)files, (long long)docs,
-                              ds->crawl.phase != CRAWL_IDLE || doc_state(ds) >= DOC_READY,
+                              ds->crawl.full || ds->crawl.items.n || doc_state(ds) >= DOC_READY,
                               !ds->cfg.search_docs ? "off" : ds->doc_paused_bat ? "paused" : "on");
             (void)client_write(fd, sline, (size_t)sn);
         }
@@ -658,7 +623,7 @@ static int handle_query_line(const char *line, size_t len, void *arg)
     for (int layer = 1; hits && layer <= 2 && sent < SEARCH_MAX_RESULTS; layer++) {
         if (!(layers & layer)) continue;
         size_t count = 0, dropped = 0;
-        int rc = (layer == 1 ? search_index_query_names : search_index_query_content)(ds->idx, query, SEARCH_MAX_RESULTS - sent, hits, &count);
+        int rc = search_index_query(ds->idx, layer, query, SEARCH_MAX_RESULTS - sent, hits, &count);
         if (rc != SEARCH_OK) {
             if (rc != SEARCH_ERR_INVAL) say("locachy-searchd: layer %d query failed: %s", layer, search_index_errmsg(ds->idx));
             continue;
@@ -676,7 +641,7 @@ static int handle_query_line(const char *line, size_t len, void *arg)
     free(hits);
     (void)client_write(fd, "E\n", 2);
     for (size_t i = 0; i < ngone; i++)
-        if (tx_step(ds, 0) == 0 && search_index_delete_file(ds->idx, gone[i]) != SEARCH_OK)
+        if (tx_step(ds, 0) == 0 && search_index_delete(ds->idx, 0, gone[i]) != SEARCH_OK)
             say("locachy-searchd: cannot drop file %lld: %s", (long long)gone[i], search_index_errmsg(ds->idx));
     return 0;
 }
@@ -686,8 +651,7 @@ static int handle_query_line(const char *line, size_t len, void *arg)
 enum { SEARCH_STOP = 1, SEARCH_RELOAD = 2 };
 static void signal_event(int sig, void *arg)
 {
-    if (sig == SIGTERM || sig == SIGINT) *(unsigned *)arg |= SEARCH_STOP;
-    if (sig == SIGHUP) *(unsigned *)arg |= SEARCH_RELOAD;
+    if (sig != SIGCHLD) *(unsigned *)arg |= sig == SIGHUP ? SEARCH_RELOAD : SEARCH_STOP;
 }
 
 int main(void)
@@ -716,7 +680,7 @@ int main(void)
     }
 
     static struct daemon_state ds;
-    ds.ws.inotify_fd = ds.listen_fd = ds.sweep_tfd = -1;
+    ds.ws.inotify_fd = ds.listen_fd = -1;
     int rc = search_index_open(db_path, &ds.idx);
     if (rc != SEARCH_OK) {
         say("locachy-searchd: cannot open the index %s: %s", db_path,
@@ -728,10 +692,6 @@ int main(void)
     if (ds.ws.inotify_fd < 0)
         say("locachy-searchd: inotify_init1 failed: %s; every directory is re-checked every %d minutes instead",
             strerror(errno), SEARCH_SWEEP_SEC / 60);
-    ds.sweep_tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    if (ds.sweep_tfd < 0)
-        say("locachy-searchd: timerfd_create failed: %s; directories beyond the watch budget are not re-checked",
-            strerror(errno));
     if (base_path_parent(sock_path, parent, sizeof parent) < 0 || base_mkdir_p(parent, 0755) < 0 ||
         (ds.listen_fd = base_unix_listen(sock_path, SOCK_STREAM | SOCK_NONBLOCK, 0666)) < 0) {
         say("locachy-searchd: cannot listen on %s: %s", sock_path, strerror(errno));
@@ -761,7 +721,8 @@ int main(void)
             if (now - ds.moves[i].ts_ms < SEARCH_BATCH_MS) i++;
             else finish_move(&ds, i, 0, NULL);
         if (ds.tx_deadline_ms && now >= ds.tx_deadline_ms) tx_step(&ds, 1);
-        if (ds.crawl.phase != CRAWL_IDLE) {
+        int crawl_live = ds.crawl.full || ds.crawl.items.n;
+        if (crawl_live) {
             struct crawl_queue *cq = &ds.crawl;
             struct dir_list *cl = &cq->items;
             int i = 0;
@@ -813,7 +774,7 @@ int main(void)
             }
             /* A full slice yields to poll even when it finished the last directory. */
             if (i < SEARCH_CRAWL_SLICE_DIRS) {
-                if (cq->phase == CRAWL_FULL && tx_step(&ds, 0) == 0) {
+                if (cq->full && tx_step(&ds, 0) == 0) {
                     int64_t df = 0, dd = 0;
                     if (search_index_sweep_gen(ds.idx, search_index_current_gen(ds.idx), &df, &dd) != SEARCH_OK)
                         say("locachy-searchd: generation sweep failed: %s", search_index_errmsg(ds.idx));
@@ -823,11 +784,11 @@ int main(void)
                         say("locachy-searchd: incremental vacuum failed: %s", search_index_errmsg(ds.idx));
                     if (ds.doc_count < 0) ds.doc_count = 0;
                 }
-                cq->phase = CRAWL_IDLE;
-                arm_sweep_timer(&ds);
+                cq->full = crawl_live = 0;
+                ds.sweep_at_ms = 0;
             }
         }
-        if (ds.crawl.phase == CRAWL_IDLE && ds.cfg.search_docs && !ds.worker.buf) {
+        if (!crawl_live && ds.cfg.search_docs && !ds.worker.buf) {
             static int missing_said;
             if (now >= ds.next_bat_check_ms) {
                 struct power_supply_snapshot ps;
@@ -862,7 +823,7 @@ int main(void)
                         struct stat st;
                         if (lstat(job->path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
                             st.st_size > SEARCH_DOCSCAN_MAX_FILE) {
-                            if (tx_step(&ds, 0) == 0 && search_index_clear_text(ds.idx, job->file_id, SEARCH_TEXT_SKIPPED) != SEARCH_OK)
+                            if (tx_step(&ds, 0) == 0 && search_index_set_text(ds.idx, job->file_id, SEARCH_TEXT_SKIPPED, NULL, 0) != SEARCH_OK)
                                 say("locachy-searchd: cannot update the text state of file %lld: %s",
                                     (long long)job->file_id, search_index_errmsg(ds.idx));
                             continue;
@@ -890,26 +851,30 @@ int main(void)
         }
 
         /* Fixed event sources, then clients and the extraction worker. */
-        enum { FIXED_FDS = 4 };
+        enum { FIXED_FDS = 3 };
         struct pollfd pfds[FIXED_FDS + SEARCH_CLIENTS_MAX + BASE_CHILD_POLL_MAX] = {
             { sig_fd, POLLIN, 0 }, { ds.listen_fd, POLLIN, 0 },
-            { ds.ws.inotify_fd, POLLIN, 0 }, { ds.sweep_tfd, POLLIN, 0 },
+            { ds.ws.inotify_fd, POLLIN, 0 },
         };
         size_t polled_clients = ds.client_count, nchild = 0;
         for (size_t i = 0; i < polled_clients; i++)
             pfds[FIXED_FDS + i] = (struct pollfd){ .fd = ds.clients[i].fd, .events = POLLIN };
         struct pollfd *child_fds = pfds + FIXED_FDS + polled_clients;
 
+        if (!crawl_live && !ds.sweep_at_ms && ds.ws.unwatched.n)
+            ds.sweep_at_ms = base_monotonic_ms() + SEARCH_SWEEP_SEC * 1000;
+
         /* 0 while a crawl slice or extraction waits; else nearest deadline; -1 when idle. */
         int timeout = -1;
         enum doc_readiness dstate = doc_state(&ds);
-        if (ds.crawl.phase != CRAWL_IDLE || dstate == DOC_READY) {
+        if (crawl_live || dstate == DOC_READY) {
             timeout = 0;
         } else {
             int64_t dl = ds.tx_deadline_ms ? ds.tx_deadline_ms : INT64_MAX;
             for (size_t i = 0; i < ds.move_count; i++)
                 if (ds.moves[i].ts_ms + SEARCH_BATCH_MS < dl) dl = ds.moves[i].ts_ms + SEARCH_BATCH_MS;
             if (dstate == DOC_PAUSED && ds.next_bat_check_ms < dl) dl = ds.next_bat_check_ms;
+            if (ds.sweep_at_ms && ds.sweep_at_ms < dl) dl = ds.sweep_at_ms;
             if (dl < INT64_MAX) {
                 timeout = base_deadline_left_ms(&(struct base_deadline){ CLOCK_MONOTONIC, dl });
                 if (timeout < 0) timeout = 0;
@@ -936,9 +901,7 @@ int main(void)
         }
         if ((pfds[2].revents & POLLIN) && base_inotify_drain(ds.ws.inotify_fd, 8, handle_inotify_event, &ds) < 0)
             say("locachy-searchd: reading inotify events failed: %s", strerror(errno));
-        if (pfds[3].revents & POLLIN) {
-            uint64_t ticks;
-            while (read(ds.sweep_tfd, &ticks, sizeof ticks) > 0) {}
+        if (ds.sweep_at_ms && base_monotonic_ms() >= ds.sweep_at_ms) {
             /* 10-minute check of directories beyond the watch budget. */
             blocked_mount(&ds.mounts, NULL, 0);
             int64_t gen = search_index_current_gen(ds.idx);
@@ -948,7 +911,7 @@ int main(void)
                 struct stat st;
                 if (blocked_mount(&ds.mounts, ue->path, 0) || lstat(ue->path, &st) != 0 ||
                     !S_ISDIR(st.st_mode) || st.st_dev != ue->root_dev) {
-                    if (tx_step(&ds, 0) == 0 && search_index_delete_subtree(ds.idx, ue->dir_id) != SEARCH_OK)
+                    if (tx_step(&ds, 0) == 0 && search_index_delete(ds.idx, 1, ue->dir_id) != SEARCH_OK)
                         say("locachy-searchd: cannot drop %s: %s", ue->path, search_index_errmsg(ds.idx));
                     dir_drop(&ds.ws.unwatched, i, -1);
                     continue;
@@ -959,7 +922,7 @@ int main(void)
                 }
                 i++;
             }
-            arm_sweep_timer(&ds);
+            ds.sweep_at_ms = ds.ws.unwatched.n ? base_monotonic_ms() + SEARCH_SWEEP_SEC * 1000 : 0;
         }
         if (dstate == DOC_RUNNING) {
             int result = base_child_step(&ds.worker.child, child_fds, nchild);
@@ -1018,7 +981,6 @@ int main(void)
     close(ds.listen_fd);
     (void)unlink(sock_path);
     close(sig_fd);
-    if (ds.sweep_tfd >= 0) close(ds.sweep_tfd);
     dir_drop(&ds.ws.watched, SIZE_MAX, ds.ws.inotify_fd);
     dir_drop(&ds.ws.unwatched, SIZE_MAX, -1);
     if (ds.ws.inotify_fd >= 0) close(ds.ws.inotify_fd);
