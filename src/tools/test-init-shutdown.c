@@ -513,6 +513,22 @@ int main(int argc, char **argv)
     puts("PASS a yes restarts through the wait for system jobs; asked again during that wait, at once");
 
     reset_case(); job(7, 1);
+    person_asked(PERSON_ASK); /* power_button="ask" asks on process 1's screen */
+    assert(reboots == 0 && shutdown_how < 0 && restart_asked == PROMPT_POWER && logged("init: power button: asking"));
+    assert(shown("LOCachy: power button pressed.") &&
+           shown("S: sleep  P: power off  R: restart  N or Esc: stay"));
+    assert(shown("System job 7 runs: pkg-install: power off or restart waits for it to end."));
+    keyboard_action(27); /* Esc stays */
+    assert(reboots == 0 && !restart_asked && shutdown_how < 0 && logged("init: power button: stay"));
+    mono_s += 1.5;
+    person_asked(PERSON_ASK);
+    keyboard_action('p'); /* P powers off through the job wait */
+    assert(reboots == 0 && !restart_asked && shutdown_how == RB_POWER_OFF && logged("init: power button: power off"));
+    shutdown_request(RB_POWER_OFF, 1, -1);
+    assert(reboots == 1 && last_how == RB_POWER_OFF);
+    puts("PASS power button ask prompt: shows choices and job state, Esc stays, P waits for system jobs");
+
+    reset_case(); job(7, 1);
     person_asked(RB_AUTOBOOT);
     shutdown_request(RB_POWER_OFF, 0, BATTERY_JOB_WAIT_MS); /* the critical battery's power off takes the question's place */
     assert(!restart_asked && reboots == 0 && shutdown_how == RB_POWER_OFF);

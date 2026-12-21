@@ -4534,25 +4534,32 @@ static void test_session_power_gamepad(void)
 
     /* Use the actual profile reader for inherited values and the user overlay. */
     mkp("machines");
-    file_text("machines/power-test.conf", "power_button=\"sleep\"\ngamepad_nav=\"0\"\n");
+    file_text("machines/power-test.conf", "power_button=\"poweroff\"\ngamepad_nav=\"0\"\n");
     file_text("rc.conf", "machine=\"power-test\"\n");
     rc_reset_defaults(RC_MACHINE);
-    assert(rc_read(on_rc, NULL) == 0 && power_button == 1 && gamepad_nav == 0);
+    assert(rc_read(on_rc, NULL) == 0 && power_button == 3 && gamepad_nav == 0);
     show_category(CAT_POWER, 1);
     assert(setting_category(SR_POWER_BUTTON) == CAT_POWER && setting_spec(SR_POWER_BUTTON)->section == SS_POWER);
     selected = SR_POWER_BUTTON;
     setting_render(selected, line, sizeof line);
-    assert(strstr(line, "Power button") && strstr(line, "< Sleep >"));
-    assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT) && setting_dispatch('\n'));
-    assert(power_button == 0 && hups == ++pid1_before && bar_hups == bar_before);
-    assert(rc_get("power_button", value, sizeof value) && !strcmp(value, "poweroff"));
+    assert(strstr(line, "Power button") && strstr(line, "< Power off >"));
+    assert(setting_dispatch('\n'));
+    static const char *const pb_wires[] = { "ignore", "sleep", "lock", "ask", "poweroff" };
+    for (int i = 0; i < 5; i++) {
+        assert(setting_dispatch(K_RIGHT) && power_button == (3 + i + 1) % 5);
+        assert(rc_get("power_button", value, sizeof value) && !strcmp(value, pb_wires[i]));
+        assert(hups == ++pid1_before && bar_hups == bar_before);
+    }
+    assert(setting_dispatch(K_LEFT) && power_button == 2 && setting_dispatch('\n'));
+    assert(hups == ++pid1_before);
+    assert(rc_get("power_button", value, sizeof value) && !strcmp(value, "ask"));
     rc_reset_defaults(RC_MACHINE);
-    assert(rc_read(on_rc, NULL) == 0 && power_button == 0 && gamepad_nav == 0);
-    assert(rc_set("power_button", NULL) == 0 && rc_read(on_rc, NULL) == 0 && power_button == 1);
+    assert(rc_read(on_rc, NULL) == 0 && power_button == 2 && gamepad_nav == 0);
+    assert(rc_set("power_button", NULL) == 0 && rc_read(on_rc, NULL) == 0 && power_button == 3);
     file_text("rc.conf", "");
     rc_reset_defaults(RC_MACHINE);
     assert(rc_read(on_rc, NULL) == 0 && power_button == 0 && gamepad_nav == 1);
-    puts("PASS Power button: Power Management row, machine default, user override, and reset to generic defaults");
+    puts("PASS Power button: Power Management row, sleep default, all 5 choices, machine default, user override, and reset");
 
     show_category(CAT_INPUT, 1);
     assert(setting_category(SR_GAMEPAD_NAV) == CAT_INPUT && setting_spec(SR_GAMEPAD_NAV)->section == SS_KEYBOARD);

@@ -14527,6 +14527,30 @@ msgid "Short-pressing the power button puts the computer to sleep."
 msgstr "短按电源键进入睡眠。"
 
 #: progs/settings.c
+msgid "Short-pressing the power button locks the screen."
+msgstr "短按电源键锁定屏幕。"
+
+#: progs/settings.c
+msgid "Short-pressing the power button asks whether to sleep, restart or power off."
+msgstr "短按电源键弹出确认界面，选择睡眠、重启或关机。"
+
+#: progs/settings.c
+msgid "Short-pressing the power button is ignored."
+msgstr "短按电源键不执行操作（防止误触）。"
+
+#: progs/settings.c
+msgid "Ask"
+msgstr "询问"
+
+#: progs/settings.c
+msgid "Do nothing"
+msgstr "忽略"
+
+#: init/init.c
+msgid "Cannot confirm system jobs have ended; power off or restart waits."
+msgstr "无法确认系统任务已结束；关机或重启将等待。"
+
+#: progs/settings.c
 msgid "Sleep"
 msgstr "睡眠"
 

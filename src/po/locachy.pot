@@ -14437,6 +14437,30 @@ msgid "Short-pressing the power button puts the computer to sleep."
 msgstr ""
 
 #: progs/settings.c
+msgid "Short-pressing the power button locks the screen."
+msgstr ""
+
+#: progs/settings.c
+msgid "Short-pressing the power button asks whether to sleep, restart or power off."
+msgstr ""
+
+#: progs/settings.c
+msgid "Short-pressing the power button is ignored."
+msgstr ""
+
+#: progs/settings.c
+msgid "Ask"
+msgstr ""
+
+#: progs/settings.c
+msgid "Do nothing"
+msgstr ""
+
+#: init/init.c
+msgid "Cannot confirm system jobs have ended; power off or restart waits."
+msgstr ""
+
+#: progs/settings.c
 msgid "Sleep"
 msgstr ""
 

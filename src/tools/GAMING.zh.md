@@ -29,6 +29,15 @@
    - 独立 seat（如游戏会话）在前台且共享 `labwc` 桌面仍在运行时，1 号进程会先挂起正在运行的桌面应用（容器与受管 Wayland 窗口，遵循剪贴板冻结屏障、跳过活跃直连会话与配置了不冻结的虚拟机，且不改动用户手动冻结的应用），随后冻结后台 `labwc` 并回收其内存到 swap；切回共享桌面时再解冻 `labwc` 并仅恢复因进入独立 seat 而挂起的应用。
    - 为避免游戏途中误触退出或冻结正在运行的 Vulkan 合成器，游戏会话在前台时停用主页键（`Super+Esc` / `key_home`），但仍可用 `Super+L` 锁屏，或按 `Ctrl+Alt+Del`。如果 Steam 或游戏无响应，在 `Ctrl+Alt+Del` 界面按 `H`，即可结束前台会话并回到主页。
 
+### 在游戏内呼出 Steam 菜单与退出卡死的游戏
+
+没有专门 Steam 键的设备可以直接使用 Steam 与 `gamescope` 内置的组合键（游戏会话在前台时，1 号进程不会拦截这些按键和手柄按钮）：
+
+- **键盘（游戏内）**：`Shift+Tab` 呼出 Steam 主菜单（可选择**退出游戏**或继续游玩），`Ctrl+Shift+Tab` 呼出右侧快速访问菜单（`...`）。这两个快捷键可在 Steam 的**设置 → 游戏中**自定义，由 `gamescope` 的快捷键绑定协议直接转发给 Steam。
+- **键盘（Steam 主界面内）**：`Ctrl+1` 呼出 Steam 主菜单，`Ctrl+2` 呼出快速访问菜单。
+- **普通手柄（Xbox、PlayStation、Switch Pro 等）**：按 **Guide / Home** 键（西瓜键 / PS 键 / Home 键）呼出 Steam 主菜单，**Guide + A**（PlayStation 为 **PS + ✕**）呼出快速访问菜单，长按 **Guide + B** 数秒强制结束当前游戏。
+- **如果 Steam 或 `gamescope` 本身也无响应**：按 `Ctrl+Alt+Del`（或当 `power_button="ask"` 时短按电源键），在 1 号进程的确认界面按 `H` 即可结束前台游戏会话并返回主页。
+
 ### Steam Big Picture 的电源菜单
 
 - **切换到桌面**通过私有会话总线上的 `com.steampowered.SteamOSManager1.SessionManagement1` 服务（`gaming-dbus`）或 `steamos-session-select` 发出请求，让 Steam 通过 `steam -shutdown` 正常退出。会话脚本随后停止 `gamescope` 并返回**主页**，可从那里进入共享桌面。
@@ -40,7 +49,7 @@
 ### 开机自动进入的会话和电源键
 
 - **设置 → 系统 → 启动 → 启动会话**对应 `/etc/locachy/rc.conf` 中的 `boot_session`。`"home"`（默认）进入主页，`"desktop"` 进入共享 Wayland 桌面，`"gaming"` 进入全屏游戏会话；如果需要解锁，会先等待解锁。所选会话不可用时留在主页。
-- **设置 → 电源与电池 → 电源管理 → 电源键**对应 `/etc/locachy/rc.conf` 中的 `power_button`。短按时，`"poweroff"`（通用默认值）正常关机，`"sleep"` 进入睡眠。未设置时可采用机型配置的硬件默认值；用户保存的选择优先。
+- **设置 → 电源与电池 → 电源管理 → 电源键**对应 `/etc/locachy/rc.conf` 中的 `power_button`。短按时，`"sleep"`（默认）进入睡眠，`"lock"` 锁屏，`"ask"` 弹出确认界面（可选睡眠、关机、重启、结束独立会话或取消），`"poweroff"` 正常关机，`"ignore"` 忽略短按以防误触。未设置时可采用机型配置的硬件默认值；用户保存的选择优先。
 
 ## 手柄操作与掌机
 

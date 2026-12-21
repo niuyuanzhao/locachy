@@ -29,6 +29,15 @@ Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming=
    - When an exclusive seat such as `gaming` is in front while the shared `labwc` desktop is running, process 1 suspends running desktop applications (containers and managed Wayland windows, respecting the clipboard freeze barrier, live held sessions, and non-freezing VMs, while leaving manually frozen applications untouched) and freezes `labwc` in the background with memory reclaim. Returning to the shared desktop thaws `labwc` and resumes only the applications suspended for the exclusive seat.
    - To avoid accidental exits or freezing a live Vulkan compositor during gameplay, the home key (`Super+Esc` / `key_home`) is disabled while the gaming session is in front. `Super+L` (lock) and `Ctrl+Alt+Del` remain available. If Steam or a game stops responding, press `H` ("end session and go home") on the `Ctrl+Alt+Del` screen to end the foreground session and return to Home.
 
+### Opening the Steam menu and leaving a stuck game
+
+Devices without a dedicated Steam button use Steam and `gamescope`'s built-in shortcuts (process 1 leaves these keys and controller buttons untouched while the gaming session is in front):
+
+- **Keyboard in a game:** `Shift+Tab` opens the Steam menu (where you can pick **Exit Game** or return to the game), and `Ctrl+Shift+Tab` opens the Quick Access Menu (`...`). Both bindings can be customized in Steam under **Settings → In Game** and are routed by `gamescope`'s action-binding protocol.
+- **Keyboard in the Steam UI:** `Ctrl+1` opens the Steam menu and `Ctrl+2` opens the Quick Access Menu.
+- **Standard controller (Xbox, PlayStation, Switch Pro, etc.):** the **Guide / Home** button opens the Steam menu, **Guide + A** (PlayStation: **PS + Cross**) opens the Quick Access Menu, and holding **Guide + B** for a few seconds force-closes the running game.
+- **If Steam or `gamescope` itself stops responding:** press `Ctrl+Alt+Del` (or short-press the power button when `power_button="ask"`), then press `H` to end the foreground gaming session and return to Home.
+
 ### Steam Big Picture's Power menu
 
 - **Switch to Desktop** requests a clean `steam -shutdown` through the private `com.steampowered.SteamOSManager1.SessionManagement1` service (`gaming-dbus`) or `steamos-session-select`. The supervisor stops `gamescope` and returns to **Home**, where you can open the shared desktop.
@@ -40,7 +49,7 @@ Process 1 refuses shutdown or restart while a system job is running, and refuses
 ### Starting automatically and using the power button
 
 - **Settings → System → Boot → Start session** sets `boot_session` in `/etc/locachy/rc.conf`: `"home"` (default) opens Home, `"desktop"` starts the shared Wayland desktop, and `"gaming"` starts the full-screen gaming session after boot and any required unlock. The system stays at Home if the chosen session is unavailable.
-- **Settings → Power & Battery → Power Management → Power button** sets `power_button` in `/etc/locachy/rc.conf`: `"poweroff"` (generic default) shuts down cleanly and `"sleep"` suspends on a short press. With no user setting, a machine profile can supply the hardware default; a saved user setting overrides it.
+- **Settings → Power & Battery → Power Management → Power button** sets `power_button` in `/etc/locachy/rc.conf`: `"sleep"` (default) suspends, `"lock"` locks the screen, `"ask"` opens a confirmation prompt (sleep, power off, restart, end an exclusive session, or stay), `"poweroff"` shuts down cleanly, and `"ignore"` ignores short presses. With no user setting, a machine profile can supply the hardware default; a saved user setting overrides it.
 
 ## Gamepad navigation and handhelds
 

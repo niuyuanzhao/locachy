@@ -175,7 +175,8 @@ static int fixture_idle_policy(struct rc_idle_policy *idle)
 }
 static int fixture_access(const char *path, int how)
 {
-    if (how == X_OK && (!strcmp(path, desktop_argv[0]) || !strcmp(path, "/test/exclusive-session"))) return 0;
+    if (how == X_OK && (!strcmp(path, desktop_argv[0]) || !strcmp(path, "/test/exclusive-session") ||
+                        !strcmp(path, lock_argv[0]))) return 0;
     return errno = ENOENT, -1;
 }
 static int fixture_mkdir(const char *p, mode_t m) { (void)p; (void)m; return 0; }
@@ -269,15 +270,21 @@ static void settings_test(void)
     put_file(rc_path, "power_button=\"sleep\"\nboot_session=\"desktop\"\n");
     read_settings();
     assert(!strcmp(power_button, "sleep") && !strcmp(boot_session, "desktop"));
+    put_file(rc_path, "power_button=\"lock\"\nboot_session=\"gaming\"\n");
+    read_settings();
+    assert(!strcmp(power_button, "lock") && !strcmp(boot_session, "gaming"));
+    put_file(rc_path, "power_button=\"ask\"\nboot_session=\"home\"\n");
+    read_settings();
+    assert(!strcmp(power_button, "ask") && !strcmp(boot_session, "home"));
     put_file(rc_path, "power_button=\"poweroff\"\nboot_session=\"gaming\"\n");
     read_settings();
     assert(!strcmp(power_button, "poweroff") && !strcmp(boot_session, "gaming"));
-    put_file(rc_path, "power_button=\"sleep\"\nboot_session=\"home\"\n");
+    put_file(rc_path, "power_button=\"ignore\"\nboot_session=\"home\"\n");
     read_settings();
-    assert(!strcmp(power_button, "sleep") && !strcmp(boot_session, "home"));
+    assert(!strcmp(power_button, "ignore") && !strcmp(boot_session, "home"));
     put_file(rc_path, "power_button=\"bogus\"\nboot_session=\"bogus\"\n");
     read_settings();
-    assert(!strcmp(power_button, "poweroff") && !strcmp(boot_session, "home"));
+    assert(!strcmp(power_button, "sleep") && !strcmp(boot_session, "home"));
     assert(strstr(log_text, "power_button \"bogus\"") && strstr(log_text, "boot_session \"bogus\""));
     puts("PASS settings: valid power button and boot session choices; defaults on invalid values");
 }
@@ -290,11 +297,56 @@ static void button_test(void)
     assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 1);
     keyboard_action(KEYBOARD_PHYSICAL_POWER);
     assert(pending_sleep == SLEEP_NONE && suspends == 1 && reboots == 0);
+
+    mono_ms += AGAIN_MS;
+    strcpy(power_button, "ignore");
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(pending_sleep == SLEEP_NONE && suspends == 1 && reboots == 0 && !locked && !restart_asked);
+
+    mono_ms += AGAIN_MS;
+    strcpy(power_button, "lock");
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(locked == LOCK_STARTING && reboots == 0 && suspends == 1);
+    if (locker.ctl >= 0) close(locker.ctl);
+    locker = (struct frame){ .ctl = -1 };
+    locked = 0;
+    starts = 0;
+
+    mono_ms += AGAIN_MS;
+    strcpy(power_button, "ask");
+    locked = 1;
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(!restart_asked && reboots == 0);
+    locked = 0;
+    mono_ms += AGAIN_MS;
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(restart_asked == PROMPT_POWER && reboots == 0);
+    keyboard_action('n');
+    assert(restart_asked == PROMPT_NONE && reboots == 0);
+    mono_ms += AGAIN_MS;
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(restart_asked == PROMPT_POWER);
+    keyboard_action('s');
+    assert(restart_asked == PROMPT_NONE && pending_sleep == SLEEP_REQUEST);
+    assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 2);
+    mono_ms += AGAIN_MS;
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(restart_asked == PROMPT_POWER);
+    keyboard_action('r');
+    assert(restart_asked == PROMPT_NONE && reboots == 1 && how_last == RB_AUTOBOOT);
+    mono_ms += AGAIN_MS;
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(restart_asked == PROMPT_POWER);
+    keyboard_action('p');
+    assert(restart_asked == PROMPT_NONE && reboots == 2 && how_last == RB_POWER_OFF);
+
     mono_ms += AGAIN_MS;
     strcpy(power_button, "poweroff");
     keyboard_action(KEYBOARD_PHYSICAL_POWER);
-    assert(reboots == 1 && how_last == RB_POWER_OFF && suspends == 1);
-    puts("PASS power button: sleep without a lid, debounce, and poweroff path");
+    assert(reboots == 3 && how_last == RB_POWER_OFF && suspends == 2);
+    suspends = 1;
+    reboots = 1;
+    puts("PASS power button: sleep, ignore, lock, ask (stay/sleep/restart/poweroff), debounce, and poweroff paths");
 }
 
 static void socket_test(const char *job_events)

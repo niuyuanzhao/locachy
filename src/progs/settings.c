@@ -1115,8 +1115,11 @@ static const struct setting_option boot_session_options[] = {
     { .value = 2, .wire = "gaming", .label = N_("Gaming"), .notice = N_("Start the full-screen gaming session after boot.") },
 };
 static const struct setting_option power_button_options[] = {
-    { .value = 0, .wire = "poweroff", .label = N_("Power off"), .notice = N_("Short-pressing the power button powers off cleanly.") },
-    { .value = 1, .wire = "sleep", .label = N_("Sleep"), .notice = N_("Short-pressing the power button puts the computer to sleep.") },
+    { .value = 0, .wire = "sleep",    .label = N_("Sleep"),      .notice = N_("Short-pressing the power button puts the computer to sleep.") },
+    { .value = 1, .wire = "lock",     .label = N_("Lock"),       .notice = N_("Short-pressing the power button locks the screen.") },
+    { .value = 2, .wire = "ask",      .label = N_("Ask"),        .notice = N_("Short-pressing the power button asks whether to sleep, restart or power off.") },
+    { .value = 3, .wire = "poweroff", .label = N_("Power off"),  .notice = N_("Short-pressing the power button powers off cleanly.") },
+    { .value = 4, .wire = "ignore",   .label = N_("Do nothing"), .notice = N_("Short-pressing the power button is ignored.") },
 };
 static const struct setting_option periph_hid_options[] = {
     { 0, "off", N_("Off"), N_("Local controller sharing off.") },

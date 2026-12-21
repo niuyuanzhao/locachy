@@ -253,7 +253,7 @@ static double hibernate_at = -1; /* s (CLOCK_BOOTTIME): the lid-closed sleep hib
 static int suspend_failures;     /* sleeps in a row the kernel refused (write "mem" failed) */
 static char mem_sleep[8];        /* rc.conf (a machine profile) mem_sleep; "": the kernel's mode */
 static char power_profile[16] = "auto"; /* rc.conf power_profile: auto, power, balanced, performance */
-static char power_button[16] = "poweroff";
+static char power_button[16] = "sleep";
 static char power_profile_applied[16];  /* effective profile last written to sysfs */
 static int power_ac_applied = -1;       /* last AC/battery state applied (0: battery, 1: AC) */
 static int zram_enabled = 1;            /* rc.conf zram: "1" (default) on, "0" off */
@@ -263,7 +263,8 @@ static double battery_act_at = -1;   /* ms: the critical battery's action, unles
 static int battery_notified;
 static double battery_check_at = -1; /* ms: retry the warning or check batteries without a trip point */
 static int shutdown_how = -1;        /* RB_POWER_OFF, RB_AUTOBOOT: asked for, waiting for a system job */
-static int restart_asked;            /* Ctrl+Alt+Del: a question on process 1's screen, Y or N */
+enum { PROMPT_NONE = 0, PROMPT_RESTART = 1, PROMPT_POWER = 2 };
+static int restart_asked;            /* PROMPT_NONE, PROMPT_RESTART (Ctrl+Alt+Del), or PROMPT_POWER (power button) */
 static int shutdown_shown;           /* the screens are process 1's */
 static int shown_job = -1;           /* the job its screen names (0: none runs) */
 static double shutdown_at = -1;      /* ms: shutdown_look is due then */
@@ -3001,7 +3002,14 @@ static void shutdown_draw(void)
     int id = power_jobs.id;
     const char *kind = power_jobs.kind, *hint, *force = NULL;
     char head[160], job[128];
-    if (restart_asked) {
+    if (restart_asked == PROMPT_POWER) {
+        snprintf(head, sizeof head, "LOCachy: power button pressed.");
+        if (id > 0) snprintf(job, sizeof job, "System job %d runs%s%s: power off or restart waits for it to end.", id, *kind ? ": " : "", kind);
+        else snprintf(job, sizeof job, "%s", power_jobs.count < 0 ? N_("Cannot confirm system jobs have ended; power off or restart waits.") : "No system job runs.");
+        hint = exclusive_seat_front()
+            ? "S: sleep  P: power off  R: restart  H: end session  N or Esc: stay"
+            : "S: sleep  P: power off  R: restart  N or Esc: stay";
+    } else if (restart_asked) {
         snprintf(head, sizeof head, "LOCachy: restart the computer now?");
         if (id > 0) snprintf(job, sizeof job, "System job %d runs%s%s: the restart waits for it to end.", id, *kind ? ": " : "", kind);
         else snprintf(job, sizeof job, "%s", power_jobs.count < 0 ? N_("Cannot confirm system jobs have ended; restart waits.") : "No system job runs.");
@@ -3192,24 +3200,35 @@ static void end_task(struct task *t)
     display_sync_due = 1;
 }
 
+enum { PERSON_SLEEP = -1, PERSON_LOCK = -2, PERSON_ASK = -3 };
+
 static void person_asked(int how)
 {
     double now = base_monotonic_ms(), last = asked_at;
     asked_at = now;
     if (last >= 0 && now - last < AGAIN_MS) return;
-    if (how < 0) {
+    if (how == PERSON_SLEEP) {
         char why[64];
         if (request_sleep("power button", why, sizeof why) < 0) say("init: power button: cannot sleep: %s", why);
         return;
     }
-    if (how == RB_AUTOBOOT && shutdown_how < 0) {
+    if (how == PERSON_LOCK) {
+        if (!locked && !frame_holding(focused())) {
+            say("init: power button: locking");
+            lock_enter(0);
+        }
+        return;
+    }
+    if ((how == RB_AUTOBOOT || how == PERSON_ASK) && shutdown_how < 0) {
         if (locked || restart_asked) return;
-        say("init: Ctrl+Alt+Del: asking whether to restart");
-        restart_asked = 1;
+        int power_prompt = how == PERSON_ASK;
+        say(power_prompt ? "init: power button: asking" : "init: Ctrl+Alt+Del: asking whether to restart");
+        restart_asked = power_prompt ? PROMPT_POWER : PROMPT_RESTART;
         snapshot_jobs();
         handoff_step(now, HANDOFF_ARRANGE);
         return;
     }
+    if (how == PERSON_ASK) return;
     say(how == RB_AUTOBOOT ? "init: Ctrl+Alt+Del" : "init: power button");
     shutdown_request(how, shutdown_how >= 0, -1);
 }
@@ -3228,19 +3247,48 @@ enum { KEYBOARD_PHYSICAL_POWER = -1 };
 static void keyboard_action(int key)
 {
     if (key == KEYBOARD_PHYSICAL_POWER) {
-        person_asked(strcmp(power_button, "sleep") == 0 && shutdown_how < 0 && !restart_asked ? -1 : RB_POWER_OFF);
+        if (strcmp(power_button, "ignore") == 0) return;
+        if (strcmp(power_button, "sleep") == 0) {
+            if (shutdown_how < 0 && !restart_asked) person_asked(PERSON_SLEEP);
+        } else if (strcmp(power_button, "lock") == 0) {
+            if (shutdown_how < 0 && !restart_asked) person_asked(PERSON_LOCK);
+        } else if (strcmp(power_button, "ask") == 0) {
+            person_asked(PERSON_ASK);
+        } else {
+            person_asked(RB_POWER_OFF);
+        }
         return;
     }
     int shared = display_front != NULL && display_front->f[0].shared_display, held = frame_holding(focused());
     int exclusive_seat = exclusive_seat_front();
     if (restart_asked) {
-        if (key == 'y' || key == 'Y') { say("init: restart: yes"); shutdown_request(RB_AUTOBOOT, 0, -1); }
-        else if ((key == 'h' || key == 'H') && exclusive_seat_front()) {
-            restart_asked = 0;
+        if (restart_asked == PROMPT_POWER) {
+            if (key == 'p' || key == 'P') { say("init: power button: power off"); shutdown_request(RB_POWER_OFF, 0, -1); }
+            else if (key == 'r' || key == 'R') { say("init: power button: restart"); shutdown_request(RB_AUTOBOOT, 0, -1); }
+            else if (key == 's' || key == 'S') {
+                restart_asked = PROMPT_NONE;
+                say("init: power button: sleep");
+                char why[64];
+                if (request_sleep("power button", why, sizeof why) < 0) say("init: power button: cannot sleep: %s", why);
+                handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+            } else if ((key == 'h' || key == 'H') && exclusive_seat_front()) {
+                restart_asked = PROMPT_NONE;
+                say("init: power button: ending exclusive session %s", display_front->key);
+                end_task(display_front);
+            } else if (key == 'n' || key == 'N' || key == 27) {
+                restart_asked = PROMPT_NONE;
+                say("init: power button: stay");
+                handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+            }
+        } else if (key == 'y' || key == 'Y') {
+            say("init: restart: yes");
+            shutdown_request(RB_AUTOBOOT, 0, -1);
+        } else if ((key == 'h' || key == 'H') && exclusive_seat_front()) {
+            restart_asked = PROMPT_NONE;
             say("init: Ctrl+Alt+Del: ending exclusive session %s", display_front->key);
             end_task(display_front);
         } else if (key == 'n' || key == 'N' || key == 27) {
-            restart_asked = 0;
+            restart_asked = PROMPT_NONE;
             say("init: restart: no, staying");
             handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
         }
@@ -3330,7 +3378,7 @@ static const struct setting_key {
     { "login_skip", offsetof(struct settings_read, login_skip), .word = "1" },
     { "mem_sleep", offsetof(struct settings_read, mem_sleep), .choices = "deep, s2idle, shallow", .dflt = "", .size = sizeof ((struct settings_read *)0)->mem_sleep },
     { "power_profile", offsetof(struct settings_read, power_profile), .choices = "auto, power, balanced, performance", .dflt = "auto", .size = sizeof ((struct settings_read *)0)->power_profile },
-    { "power_button", offsetof(struct settings_read, power_button), .choices = "poweroff, sleep", .dflt = "poweroff", .size = sizeof ((struct settings_read *)0)->power_button },
+    { "power_button", offsetof(struct settings_read, power_button), .choices = "sleep, lock, ask, poweroff, ignore", .dflt = "sleep", .size = sizeof ((struct settings_read *)0)->power_button },
     { "boot_session", offsetof(struct settings_read, boot_session), .choices = "home, desktop, gaming", .dflt = "home", .size = sizeof ((struct settings_read *)0)->boot_session },
     { "zram", offsetof(struct settings_read, zram), .choices = "0, 1", .dflt = "1" },
     { "tablet_disable_input", offsetof(struct settings_read, tablet_disable_input), .choices = "off, tablet, on", .dflt = "off", .size = sizeof ((struct settings_read *)0)->tablet_disable_input },
@@ -3498,7 +3546,7 @@ static void read_settings(void)
     if (blank_after != seconds) { blank_after = seconds; idle_power_wake(); blank_tried = 0; blank_active_at = base_monotonic_ms(); }
     if (!auto_lock || lock_after <= 0) lock_due = 0;
     struct settings_read next = { .hibernate_after = hibernate_after, .lid_holdoff = 30, .battery_critical = 5,
-                                  .zram = 1, .power_profile = "auto", .power_button = "poweroff",
+                                  .zram = 1, .power_profile = "auto", .power_button = "sleep",
                                   .boot_session = "home", .tablet_disable_input = "off",
                                   .update_apply = "all", .kernel_swap = "kexec" };
     int read = rc_read(setting, &next);
