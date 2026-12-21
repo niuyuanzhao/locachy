@@ -60,7 +60,9 @@ class GamingSessionStatic(unittest.TestCase):
     def test_gaming_session_netns_seat_and_no_systemd_or_kde(self):
         text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
         self.assertIn("/usr/local/bin/locachy-net", text)
-        self.assertIn('exec "$locachy_net" --keep-sys', text)
+        self.assertIn('"$locachy_net" --keep-sys true', text)
+        self.assertIn('exec unshare --mount --propagation slave', text)
+        self.assertIn('exec "$locachy_net" --keep-sys setpriv', text)
         self.assertNotIn("ip netns exec", text)
         self.assertIn("SEATD_SOCK", text)
         self.assertIn("--ambient-caps=+sys_nice", text)
@@ -90,6 +92,10 @@ class GamingSessionStatic(unittest.TestCase):
         self.assertLess(early_redirect, passwd_check)
         run_in_ns_body = text[text.index("run_in_ns()"):root_start]
         self.assertIn('chown "$uid:$gid" /run/locachy/gaming.log', run_in_ns_body)
+        # gamescope-session starts in host netns before exec into locachy-net for Steam.
+        gs_launch = run_in_ns_body.index("/usr/lib/steamos/gamescope-session")
+        netns_exec = run_in_ns_body.index('exec "$locachy_net" --keep-sys setpriv')
+        self.assertLess(gs_launch, netns_exec)
         lower = text.lower()
         for forbidden in ("systemd", "kwriteconfig", "pkexec"):
             with self.subTest(forbidden=forbidden):
@@ -103,7 +109,7 @@ class GamingSessionStatic(unittest.TestCase):
             pid_file=$1/session.pid
             shutdown_sentinel=$1/shutdown
             reboot_sentinel=$1/reboot
-            steam_pid= mango_pid=mango gs_pid=gamescope gdbus_pid=gaming-dbus dbus_pid=private-bus
+            steam_pid= mango_pid=mango gs_pid=gamescope gs_watch=gswatch gdbus_pid=gaming-dbus dbus_pid=private-bus
             steam_status=42 power_action= expected=$3
             touch "$pid_file" "$1/$2"
             exec 3>&1
@@ -129,7 +135,7 @@ class GamingSessionStatic(unittest.TestCase):
                                          capture_output=True, text=True, timeout=5)
                     self.assertEqual(out.returncode, 0, out.stderr)
                     self.assertEqual(out.stdout.splitlines(), [
-                        "stop mango 0", "stop gamescope 1", "stop gaming-dbus 0", "stop private-bus 0",
+                        "stop mango 0", "stop gamescope 1", "stop gswatch 0", "stop gaming-dbus 0", "stop private-bus 0",
                         "call unix:path=/run/dbus/system_bus_socket --system --print-reply --reply-timeout=5000 "
                         "--dest=org.freedesktop.login1 /org/freedesktop/login1 "
                         f"org.freedesktop.login1.Manager.{action} boolean:true",
@@ -227,6 +233,52 @@ class GamingSessionStatic(unittest.TestCase):
                 out.stdout.splitlines(),
                 [":1", "gamescope-0", f"hello world $(touch {pwn})"],
             )
+
+    def test_gamescope_exit_pipe_wakes_wait_n_with_status(self):
+        text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
+        self.assertIn("gs_watch=$!", text)
+        self.assertIn('wait -n "$steam_pid" "$gs_watch"', text)
+        # Exercise the exact unlinked FIFO + fd 3 watcher + double-fork pattern without root.
+        probe = r'''
+            set -eu
+            tmp=$1
+            fifo="$tmp/.gamescope.exit"
+            mkfifo -m 0600 "$fifo"
+            exec 3<>"$fifo"
+            exec 4>"$fifo"
+            exec 3<"$fifo"
+            rm -f "$fifo"
+            (
+                setsid bash -c '
+                    printf "%s\n" "$$" >&4
+                    sleep 0.15
+                    printf "9\n" >&4
+                    exit 9
+                ' _ 3<&- 4>&4 &
+            )
+            exec 4>&-
+            IFS= read -r -t 5 gs_pid <&3
+            (
+                gs_rc=1
+                IFS= read -r gs_rc <&3 || gs_rc=1
+                [[ "$gs_rc" =~ ^[0-9]+$ ]] || gs_rc=1
+                exit "$gs_rc"
+            ) &
+            gs_watch=$!
+            exec 3<&-
+            sleep 10 &
+            steam_pid=$!
+            status=0
+            wait -n "$steam_pid" "$gs_watch" || status=$?
+            kill "$steam_pid" 2>/dev/null || true
+            wait "$steam_pid" 2>/dev/null || true
+            printf 'gs_pid=%s status=%s\n' "$gs_pid" "$status"
+        '''
+        with tempfile.TemporaryDirectory(prefix="locachy-gs-pipe-") as tmp:
+            out = subprocess.run(["bash", "-eu", "-c", probe, "probe", tmp],
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertRegex(out.stdout.strip(), r"^gs_pid=[1-9][0-9]* status=9$")
 
 
 if __name__ == "__main__":

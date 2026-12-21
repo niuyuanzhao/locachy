@@ -17,7 +17,7 @@
 ## 使用前提
 
 - **启用 multilib 仓库**：必须开启 `repo_multilib`（除非在 `/etc/locachy/rc.conf` 中设为 `"0"` 或在**设置 → 软件与更新 → 软件源**中关闭，否则默认开启）。`steam` 与 `lib32-*` Vulkan 驱动均来自 `multilib`。
-- **网络命名空间**：会话进入 `locachy-net` 运行；如果 `/run/netns/locachy-net` 不存在则直接拒绝启动，绝不回退到宿主直连网络。
+- **网络命名空间**：Steam 及私有会话总线进入 `locachy-net` 运行；如果 `/run/netns/locachy-net` 不存在则直接拒绝启动，绝不回退到宿主直连网络。`gamescope` 合成器本身留在宿主网络命名空间（与 `labwc` 一致），既不接入网络，又能接收宿主 `udevd` 的键鼠、触控与显示器热插拔事件。
 - **音频**：会话脚本使用可选 `audio` 模块提供的宿主套接字 `/run/pipewire/host` 和 `/run/pulse/host`。如果某个宿主套接字目录不存在，脚本会提示改用对应的受限套接字（不能调节音量）；如果两个目录都不存在，则不用该套接字，继续启动。
 
 ## 安装与启动
@@ -62,10 +62,10 @@
 
 `link/gaming-session` 由 `locachy-seat` 在 1 号进程的画面 cgroup 中以 root 启动，随后降权到主用户（`uid 1000`，主组 gid 与家目录均从 `passwd` 读取）：
 
-- 通过 `locachy-net --keep-sys` 进入 `locachy-net`（以 `nsenter --net` 加从属挂载命名空间绑定 `/etc/netns/locachy-net/resolv.conf`，不重新挂载 `/sys`，从而保留 `/sys/fs/cgroup` 与 `/sys/kernel/*`），再建立独立挂载命名空间（`unshare --mount --propagation slave`），在 `/run/user/<uid>` 上挂载仅该用户可访问的 `0700` tmpfs。
+- 先在宿主网络命名空间内建立独立挂载命名空间（`unshare --mount --propagation slave`）并在 `/run/user/<uid>` 上挂载仅该用户可访问的 `0700` tmpfs，以 `uid 1000` 在宿主网络命名空间启动 `gamescope-session`（使 `libinput` 与 DRM 正常接收宿主 `udevd` 的鼠标、键盘、触控及显示器热插拔事件，同时合成器本身隔离于网络之外）；随后通过 `locachy-net --keep-sys` 进入 `locachy-net`（以 `nsenter --net` 加从属挂载命名空间绑定 `/etc/netns/locachy-net/resolv.conf`，不重新挂载 `/sys`，从而保留 `/sys/fs/cgroup`、`/sys/kernel/*` 与共享的 `/run/user/<uid>` tmpfs）并降权运行 `dbus-daemon`、`gaming-dbus`、`mangoapp` 和 `steam-launcher`。
 - 从启动之初就把 root 阶段与用户阶段的日志统一写入 `/run/locachy/gaming.log`（后续不再清空早期警告），同时将错误与警告写入 `/dev/kmsg`，确保早期失败也会出现在主页的系统日志（`L`）中。
 - 降权前核验 `SEATD_SOCK` 位于 `/run/locachy/seat-*.sock` 且非符号链接，再将其属主改为该用户（`0600`），并把打开文件数的硬/软上限提高到 `524288`。
-- 通过 `setpriv --reset-env` 仅附加系统中存在的 `video`、`render`、`input` 与 `pipewire` 组，绑定默认权限的宿主音频 socket（`/run/pipewire/host` 与 `/run/pulse/host`，容器的 `/run/*/restricted` 隔离不变）以支持 Steam 内的音量滑块与音频输出切换，并为 `video` 组赋予 `/sys/class/backlight/*/brightness` 写权限（同时安装通用规则 `link/94-locachy-backlight.rules`）；保留 `LANG`（优先取现有 `LANG`，否则读 `rc.conf` 的 `language=`，默认 `C.UTF-8`），设置 `XDG_CURRENT_DESKTOP=gamescope` 与 `XDG_SESSION_TYPE=wayland`，仅向 `gamescope` 授予 `CAP_SYS_NICE`（在拉起 `dbus-daemon`、`gaming-dbus`、`mangoapp` 和 `steam-launcher` 前撤回），导出 `STEAMOS_STEAM_SHUTDOWN_SENTINEL`、`STEAMOS_STEAM_REBOOT_SENTINEL` 和 `LOCACHY_GAMING_SESSION_PID`，写入权限为 `0600` 的 `$XDG_RUNTIME_DIR/gaming-session.pid`，以该用户身份在 `$XDG_RUNTIME_DIR/bus` 启动私有 `dbus-daemon --session`（不连接 root 的总线），并在其上运行 `/usr/local/lib/locachy/gaming-dbus` 提供 `com.steampowered.SteamOSManager1.SessionManagement1` 接口（启动后短暂确认其存活并注册到总线；缺失或提前退出时记录警告）。
+- 通过 `setpriv --reset-env` 仅附加系统中存在的 `video`、`render`、`input` 与 `pipewire` 组，绑定默认权限的宿主音频 socket（`/run/pipewire/host` 与 `/run/pulse/host`，容器的 `/run/*/restricted` 隔离不变）以支持 Steam 内的音量滑块与音频输出切换，并为 `video` 组赋予 `/sys/class/backlight/*/brightness` 写权限（同时安装通用规则 `link/94-locachy-backlight.rules`）；保留 `LANG`（优先取现有 `LANG`，否则读 `rc.conf` 的 `language=`，默认 `C.UTF-8`），设置 `XDG_CURRENT_DESKTOP=gamescope` 与 `XDG_SESSION_TYPE=wayland`，仅向 `gamescope` 授予 `CAP_SYS_NICE`（`locachy-net` 侧监管进程、`dbus-daemon`、`gaming-dbus`、`mangoapp` 和 `steam-launcher` 均不持有该能力），导出 `STEAMOS_STEAM_SHUTDOWN_SENTINEL`、`STEAMOS_STEAM_REBOOT_SENTINEL` 和 `LOCACHY_GAMING_SESSION_PID`，写入权限为 `0600` 的 `$XDG_RUNTIME_DIR/gaming-session.pid`，以该用户身份在 `$XDG_RUNTIME_DIR/bus` 启动私有 `dbus-daemon --session`（不连接 root 的总线），并在其上运行 `/usr/local/lib/locachy/gaming-dbus` 提供 `com.steampowered.SteamOSManager1.SessionManagement1` 接口（启动后短暂确认其存活并注册到总线；缺失或提前退出时记录警告）。
 - 独立游戏会话在前台（无 `locachy-bar`）时，1 号进程直接响应硬件音量、静音、麦克风静音（通过非阻塞子进程调用 `base_audio_key`）和屏幕亮度按键（`base_brightness_key`）。
 - 运行时先检查 `gamescope --help`，仅在当前安装的 `gamescope` 支持时传入 `--force-composition-rotation`，使带物理旋转属性的内置屏幕（如竖屏横用）在 DRM 驱动不支持该修饰符硬件旋转扫描时仍能正常合成输出；未旋转的普通显示器不受影响（仍走直接扫描输出），不含该选项的旧版 `gamescope` 也能正常启动。
 - 在独立进程组中拉起 `/usr/lib/steamos/gamescope-session`（其 `read_gamescope_env` 启动超时亦为 30 秒），最多等待 30 秒直到 `$XDG_RUNTIME_DIR/gamescope-environment` 出现（核实为该用户所有的普通文件），逐行解析 `KEY=VALUE` 而不经 shell 求值；若已安装 `mangoapp` 则一并启动，随后运行 `/usr/lib/steamos/steam-launcher`。收到 `SIGUSR1`（由 `gaming-dbus` 或 `steamos-session-select` 在切换桌面时发出）后，脚本会在后台触发 `steam -shutdown` 并最多等待 10 秒让 `steam-launcher` 干净退出，再收尾并以 `0` 退出返回主页。会话结束时，脚本依次停止 `mangoapp`、向 `gamescope-session` 进程组发送 `SIGTERM`（最多等待 10 秒，超时则 `SIGKILL`）、停止 `gaming-dbus` 与私有 `dbus-daemon`，并清理 PID 与请求文件。只有 Steam 启动器已经退出且留下关机或重启请求时，脚本才会在清理后将请求转交宿主。
