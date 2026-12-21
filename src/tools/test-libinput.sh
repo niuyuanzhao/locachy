@@ -8,6 +8,8 @@ set -euo pipefail
 out=${1:?usage: test-libinput.sh RESULT_DIRECTORY}
 mkdir -p "$out"
 exec > >(tee "$out/library.log") 2>&1
+tee_pid=$!
+trap 's=$?; exec >&- 2>&-; wait "$tee_pid" 2>/dev/null || true; exit "$s"' EXIT
 version=$(pacman -Q libinput | cut -d' ' -f2)
 printf 'libinput %s\n' "$version"
 [[ $version == [1-9]*:* ]] # the raised epoch: this build, not a repository's

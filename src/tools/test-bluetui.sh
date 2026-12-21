@@ -16,6 +16,8 @@ fi
 bluetui=${LOCACHY_TEST_BLUETUI:-/usr/bin/bluetui}
 mkdir -p "$out"
 exec > >(tee "$out/rfkill.log") 2>&1
+tee_pid=$!
+trap 's=$?; exec >&- 2>&-; wait "$tee_pid" 2>/dev/null || true; exit "$s"' EXIT
 rm -f "$out/gate.json"
 if [ ! -x "$bluetui" ]; then
     printf 'FAIL bluetui: %s is not installed\n' "$bluetui"

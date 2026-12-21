@@ -5,6 +5,8 @@ set -euo pipefail
 out=${1:?usage: test-libinput-tools.sh RESULT_DIRECTORY}
 mkdir -p "$out"
 exec > >(tee "$out/cli.log") 2>&1
+tee_pid=$!
+trap 's=$?; exec >&- 2>&-; wait "$tee_pid" 2>/dev/null || true; exit "$s"' EXIT
 [ ! -e /usr/lib/libinput/libinput-debug-gui ]
 [ ! -e /usr/libexec/libinput/libinput-debug-gui ]
 libinput --version
@@ -13,11 +15,21 @@ timeout 10 libinput debug-events --help >"$out/debug-events-help.txt"
 grep -q 'Usage:' "$out/debug-events-help.txt"
 # Keep all upstream CLI helpers, not just the two used by gestures.
 for name in libinput libinput-debug-events libinput-list-devices libinput-record libinput-replay; do
-    path=$(pacman -Qlq libinput-tools | grep -E "/${name}$")
-    [ -n "$path" ] && [ -x "$path" ]
+    path=$(pacman -Qlq libinput-tools | grep -E "/${name}$" || true)
+    if [ -z "$path" ] || [ ! -x "$path" ]; then
+        echo "FAIL $name is missing or not executable (${path:-not packaged})" >&2
+        exit 1
+    fi
 done
 while read -r path; do
     [ -f "$path" ] || continue
+    case $path in
+        /usr/lib/libinput/*)
+            if head -c 2 -- "$path" | grep -Fq '#!' && [ ! -x "$path" ]; then
+                echo "FAIL $path is not executable" >&2
+                exit 1
+            fi ;;
+    esac
     if readelf -h "$path" >/dev/null 2>&1; then
         readelf -d "$path" >"$out/$(basename "$path").dynamic"
         if grep -Eq 'NEEDED.*\[(libgtk|libgdk|libcairo|libglib|libX11|libwayland-client)' "$out/$(basename "$path").dynamic"; then

@@ -83,6 +83,8 @@ package_libinput() {
   printf cli >tools/usr/bin/libinput
   printf events >tools/usr/lib/libinput/libinput-debug-events
   printf devices >tools/usr/lib/libinput/libinput-list-devices
+  printf '#!/usr/bin/env python3\\n' >tools/usr/lib/libinput/libinput-replay
+  chmod 644 tools/usr/lib/libinput/libinput-replay tools/usr/lib/libinput/libinput-debug-events
 }
 
 package_libinput-tools() {
@@ -242,6 +244,7 @@ cd "$srcdir"
 package_libinput-tools
 [[ -f $pkgdir/usr/bin/libinput && -f $pkgdir/usr/lib/libinput/libinput-debug-events ]]
 [[ -f $pkgdir/usr/lib/libinput/libinput-list-devices && ! -f $pkgdir/usr/lib/libinput.so.10 ]]
+[[ -x $pkgdir/usr/lib/libinput/libinput-replay && ! -x $pkgdir/usr/lib/libinput/libinput-debug-events ]]
 [[ ! -f $pkgdir/usr/lib/libinput/libinput-debug-gui ]]
 [[ ${depends[*]} == *' libinput '* && $epoch == 1 ]]
 ''')

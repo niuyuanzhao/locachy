@@ -20,6 +20,8 @@ probe() {
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 mkdir -p "$out"
 exec > >(tee "$out/libmupdf.log") 2>&1
+tee_pid=$!
+trap 's=$?; exec >&- 2>&-; wait "$tee_pid" 2>/dev/null || true; exit "$s"' EXIT
 rm -f "$out/gate.json"
 dir=/tmp/libmupdf-test
 rm -rf "$dir"

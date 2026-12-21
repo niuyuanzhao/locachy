@@ -24,7 +24,7 @@
    )
 
    arch-meson libinput build "${meson_options[@]}"
-@@ -88,22 +83,26 @@
+@@ -88,25 +83,37 @@
  }
 
  package_libinput-tools() {
@@ -56,3 +56,14 @@
    )
 
    mv tools/* "$pkgdir"
++  # Meson 1.13.0 (0dc920ffc0) changed configure_file(copy: true) from
++  # shutil.copy2 to shutil.copyfile, stripping +x from libinput's Python
++  # subcommands under usr/lib/libinput/ until upstream sets install_mode.
++  for _f in "$pkgdir"/usr/lib/libinput/*; do
++    if [ -f "$_f" ] && head -c 2 -- "$_f" | grep -Fq '#!'; then
++      chmod 755 -- "$_f"
++    fi
++  done
+
+   install -Dm644 libinput/COPYING -t "$pkgdir/usr/share/licenses/$pkgname"
+ }
