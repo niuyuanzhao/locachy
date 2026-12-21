@@ -37,6 +37,10 @@ if command -v kmod >/dev/null 2>&1 && command -v systemd-tmpfiles >/dev/null 2>&
         echo "udev-client: kmod static-nodes failed; unloaded drivers' nodes are missing" >&2
     fi
 fi
+if [ -r /usr/local/lib/sysusers.d/locachy-gamepad.conf ] && command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/local/lib/sysusers.d/locachy-gamepad.conf ||
+        echo "udev-client: cannot create gamepad group (status $?)" >&2
+fi
 /usr/lib/systemd/systemd-udevd &
 udevd=$!
 until [ -S /run/udev/control ]; do

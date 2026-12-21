@@ -550,10 +550,17 @@ fi
 # the user has one.
 for preset in "$src"/containers/*.conf; do
     grep -q '^host="1"' "$preset" || continue
+    base=${preset##*/}
     package=$(sed -n 's/^package="\(.*\)"$/\1/p' "$preset")
-    if [ ! -e "/etc/locachy/containers/${preset##*/}" ] && pacman -Q "$package" >/dev/null 2>&1; then
-        install -m 644 "$preset" /etc/locachy/containers/
-        echo "make: host program ${preset##*/}"
+    if pacman -Q "$package" >/dev/null 2>&1; then
+        if [ ! -e "/etc/locachy/containers/$base" ]; then
+            install -m 644 "$preset" /etc/locachy/containers/
+            echo "make: host program $base"
+        fi
+    elif [ -f "/etc/locachy/containers/$base" ] && [ ! -L "/etc/locachy/containers/$base" ] &&
+         cmp -s "$preset" "/etc/locachy/containers/$base"; then
+        rm -f "/etc/locachy/containers/$base"
+        echo "make: removed uninstalled host program $base"
     fi
 done
 install -d -m 0700 /var/lib/locachy/containers /var/lib/locachy/firmware
@@ -638,7 +645,7 @@ done
 # (The package and input method hooks' scripts and the hooks: install-pkg-tools.)
 for f in link-client user-shell network-client audio-client bluetooth-client \
     tailscale-client tailnet-ssh-client clash-client tor-client tor-enforce rclone-client \
-    udev-client bus-client ntp-client timezone-client code-oss compute-client \
+    udev-client bus-client ntp-client timezone-client code-oss locachy-steam compute-client \
     locachy-pacman-guard locachy-modules-preserve gestures gaming-session; do
     install_file 755 "$src/link/$f" "$lib/$f"
 done
@@ -660,6 +667,7 @@ for spec in \
     "644:50-locachy-sockets.conf:/etc/pipewire/pipewire.conf.d/50-locachy-sockets.conf" \
     "644:50-locachy-pulse.conf:/etc/pipewire/pipewire-pulse.conf.d/50-locachy-pulse.conf" \
     "644:locachy-audio.sysusers:/usr/local/lib/sysusers.d/locachy-audio.conf" \
+    "644:locachy-gamepad.sysusers:/usr/local/lib/sysusers.d/locachy-gamepad.conf" \
     "644:50-locachy-sysctl.conf:/usr/local/lib/sysctl.d/50-locachy.conf" \
     "644:50-locachy-pm.conf:/usr/local/lib/modprobe.d/50-locachy-pm.conf" \
     "755:network-client-sleep:$lib/system-sleep/network-client" \
@@ -694,6 +702,9 @@ for spec in \
     _mode=${spec%%:*}; _rest=${spec#*:}; _src=${_rest%%:*}; _dst=${_rest#*:}
     install_file "$_mode" "$src/link/$_src" "$_dst"
 done
+if [ -r /usr/local/lib/sysusers.d/locachy-gamepad.conf ] && command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/local/lib/sysusers.d/locachy-gamepad.conf || true
+fi
 sh "$src/link/install-pkg-tools" "$src"
 user=$(getent passwd 1000 | cut -d: -f1 || true)
 if [ -n "$user" ]; then

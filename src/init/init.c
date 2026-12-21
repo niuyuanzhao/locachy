@@ -2300,18 +2300,57 @@ static void unplace(struct task *t)
     for (int i = 0; i < nplaces; i++) if (places[i].task == t) places[i].task = NULL;
 }
 
+static char pending_seat_args[16][128];
+static int pending_seat_argc;
+
+static void pending_seat_cancel(int notify)
+{
+    if (pending_seat_argc <= 0) return;
+    char *argv[16], key[128];
+    for (int i = 0; i < pending_seat_argc; i++) argv[i] = pending_seat_args[i];
+    argv[pending_seat_argc] = NULL;
+    join(argv, key, sizeof key);
+    pending_seat_argc = 0;
+    if (notify) {
+        if (strcmp(home_waits, key) == 0) home_waits[0] = '\0';
+        control_send_fields(home.ctl, (const char *[]){ "ended", key, "-1", NULL });
+    }
+}
+
 static int do_open(int at, char *const argv[])
 {
     char open_key[128];
     struct task *t = NULL, *free_slot = NULL;
     join(argv, open_key, sizeof open_key);
+    if (pending_seat_argc > 0) {
+        char *prev[16], prev_key[128];
+        for (int i = 0; i < pending_seat_argc; i++) prev[i] = pending_seat_args[i];
+        prev[pending_seat_argc] = NULL;
+        join(prev, prev_key, sizeof prev_key);
+        if (strcmp(prev_key, open_key) == 0) return 0;
+        pending_seat_cancel(1);
+    }
     for (int i = 0; i < MAX_TASKS; i++) {
         if (tasks[i].depth > 0 && strcmp(tasks[i].open_key[0] ? tasks[i].open_key : tasks[i].key, open_key) == 0)
             t = &tasks[i];
         else if (tasks[i].depth == 0 && !free_slot) free_slot = &tasks[i];
     }
+    int exclusive_req = argv[0] && !strcmp(argv[0], desktop_argv[0]) && argv[1] && strcmp(argv[1], desktop_argv[1]) != 0;
     if (!t && !strcmp(argv[0], desktop_argv[0]) && argv[1] && !strcmp(argv[1], desktop_argv[1]))
         t = shared_display_task();
+    if (!t && exclusive_req && apps_seat_suspend(2)) {
+        int argc = 0;
+        while (argv[argc] && argc < 15 && strlen(argv[argc]) < sizeof pending_seat_args[0]) {
+            base_copy_z(pending_seat_args[argc], sizeof pending_seat_args[0], argv[argc]);
+            argc++;
+        }
+        if (!argv[argc]) {
+            pending_seat_argc = argc;
+            display_sync_due = 1;
+            say("init: waiting for conflicting apps to stop before opening %s", open_key);
+            return 0;
+        }
+    }
     if (!t) {
         if (!free_slot || start(&free_slot->f[0], argv) < 0) {
             control_send_fields(home.ctl, (const char *[]){ "ended", open_key, "-1", NULL });
@@ -2348,7 +2387,7 @@ static int do_open(int at, char *const argv[])
 static void home_wait(char *const argv[])
 {
     join(argv, home_waits, sizeof home_waits);
-    if (home.screens && !arrange_pending && home.release_deadline <= 0)
+    if (home.screens && !arrange_pending && !pending_seat_argc && home.release_deadline <= 0)
         answer_home(home_waits, "shown", NULL);
 }
 
@@ -2434,6 +2473,7 @@ static void latch_lock_due(void);
 
 static void go_home(int at)
 {
+    if (pending_seat_argc > 0) { pending_seat_cancel(1); (void)apps_seat_suspend(-1); }
     struct task *t = display_front ? display_front : at >= 0 && at < nplaces ? places[at].task : NULL;
     if (!t) return;
     if (!strcmp(t->key, search_argv[0])) search_prev = NULL;
@@ -2508,6 +2548,7 @@ static void lock_enter(unsigned flags)
         lock_due = 0;
         int installed = access(lock_argv[0], X_OK) == 0;
         if (!installed && !(flags & LOCK_FAIL_CLOSED)) { say("init: %s is not installed; not locking", lock_argv[0]); return; }
+        if (pending_seat_argc > 0) { pending_seat_cancel(1); (void)apps_seat_suspend(-1); }
         if (installed) {
             restart_asked = 0;
             say("init: locking");
@@ -2863,6 +2904,19 @@ static int exclusive_seat_front(void)
 
 static int sync_display(int apps_changed)
 {
+    if (pending_seat_argc > 0) {
+        if (locked || shutdown_how >= 0 || restart_asked || exclusive_seat_front()) {
+            pending_seat_cancel(1);
+            (void)apps_seat_suspend(-1);
+        } else if (!apps_seat_suspend(2)) {
+            char *argv[16];
+            for (int i = 0; i < pending_seat_argc; i++) argv[i] = pending_seat_args[i];
+            argv[pending_seat_argc] = NULL;
+            pending_seat_argc = 0;
+            if (do_open(-1, argv) == 0) home_wait(argv);
+            return 1;
+        } else return 0;
+    }
     struct task *t = shared_display_task();
     struct frame *f = t ? &t->f[0] : NULL;
     int exclusive = exclusive_seat_front();
@@ -3083,6 +3137,7 @@ static void shutdown_go(int how)
 static void shutdown_request(int how, int force, int bound_ms)
 {
     const char *what = how == RB_POWER_OFF ? "power off" : "reboot";
+    if (pending_seat_argc > 0) { pending_seat_cancel(1); (void)apps_seat_suspend(-1); }
     restart_asked = 0;
     if (!force && shutdown_how < 0 && drain_fd < 0 && !drained) {
         char path[sizeof JOBS_DIR + sizeof "/control"], epoch[21], text[sizeof "drain" + sizeof epoch];
@@ -6268,7 +6323,7 @@ running:
         if (display_sync_due || apps_changed) {
             display_sync_due = 0;
             if ((desktop_watch >= 0 || ready == 0 || !apps_busy() || !shared_display_task() ||
-                 exclusive_seat_front() || display_front == shared_display_task()) && sync_display(apps_changed))
+                 exclusive_seat_front() || display_front == shared_display_task() || pending_seat_argc > 0) && sync_display(apps_changed))
                 continue;
         }
         reconcile_services(NULL, 0, 0, now, 1);

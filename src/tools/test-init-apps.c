@@ -143,6 +143,50 @@ int main(void)
     apps_list(list, sizeof list);
     check(r == 0 && strstr(list, "c1\tfailed\t") && strstr(list, "QMP cont failed while resuming"),
           "a resume locachy-app refuses: the container failed, with locachy-app's reason for home");
+
+    /* seat_stop="1": stopped cleanly before an exclusive seat (even if manually
+     * frozen), while normal apps stay untouched during pre-stop (suspend == 2),
+     * freeze during exclusive seat (suspend == 1), and resume on return (0)
+     * without relaunching the stopped seat_stop app. */
+    mkdir(APP_CGROUP_ROOT "/app_cstop", 0755);
+    put(APP_CONF "/cstop.conf", "host=\"1\"\npackage=\"fixture\"\nseat_stop=\"1\"\n");
+    put(APP_CGROUP_ROOT "/app_cstop/cgroup.procs", "");
+    put(APP_CGROUP_ROOT "/app_cstop/cgroup.events", "populated 1\nfrozen 0\n");
+    put(APP_CGROUP_ROOT "/app_c1/cgroup.events", "populated 1\nfrozen 0\n");
+    put(APP_TOOL, "#!/bin/sh\nprintf '%s\\n' \"$@\" >>" FX "/tool.argv\n"
+                  "if [ \"$1\" = stop ]; then printf 'populated 0\\nfrozen 0\\n' >" APP_CGROUP_ROOT "/app_$2/cgroup.events; fi\n"
+                  "if [ \"$1\" = freeze ]; then printf 'populated 1\\nfrozen 1\\n' >" APP_CGROUP_ROOT "/app_$2/cgroup.events; fi\n"
+                  "if [ \"$1\" = resume ]; then printf 'populated 1\\nfrozen 0\\n' >" APP_CGROUP_ROOT "/app_$2/cgroup.events; fi\n");
+    chmod(APP_TOOL, 0755);
+    unlink(FX "/tool.argv");
+    conf_dirty = 1;
+    r = apps_seat_suspend(2);
+    reap_jobs();
+    check(r == 1 && strcmp(text_of(FX "/tool.argv"), "stop\ncstop\n") == 0,
+          "seat_stop pre-seat pass stops running seat_stop app without touching normal apps");
+    check(apps_seat_suspend(2) == 0, "seat_stop pre-seat pass completes once cgroup empties");
+
+    unlink(FX "/tool.argv");
+    r = apps_seat_suspend(1);
+    reap_jobs();
+    check(r == 1 && strcmp(text_of(FX "/tool.argv"), "freeze\nc1\n") == 0,
+          "exclusive seat freezes normal running apps without touching stopped seat_stop app");
+    check(apps_seat_suspend(1) == 0, "exclusive seat suspend settles once normal app freezes");
+
+    unlink(FX "/tool.argv");
+    r = apps_seat_suspend(0);
+    reap_jobs();
+    check(r == 1 && strcmp(text_of(FX "/tool.argv"), "resume\nc1\n") == 0,
+          "returning to shared display resumes normal app and does not restart seat_stop app");
+
+    /* Manually frozen seat_stop="1" app is still stopped (never left holding locks). */
+    frozen_again("cstop");
+    r = apps_seat_suspend(2);
+    reap_jobs();
+    check(r == 1 && strcmp(text_of(FX "/tool.argv"), "stop\ncstop\n") == 0,
+          "manually frozen seat_stop app is stopped before an exclusive seat");
+    check(apps_seat_suspend(2) == 0, "manually frozen seat_stop app settles once stopped");
+
     printf("%s\n", failed ? "FAILED" : "ALL PASSED");
     return failed;
 }

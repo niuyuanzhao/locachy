@@ -442,16 +442,20 @@ static const struct phase_rule {
     [APP_CANCEL_PENDING] = { APP_STOPPING, "stopping", CHECK_CANCEL, ALL_IGNORE },
 };
 
+static int app_conf_flag(const struct app *app, const char *key)
+{
+    if (app->native) return 0;
+    char path[sizeof APP_CONF + 80];
+    int flag = 0;
+    struct conf_field f = { key, &flag, CONF_FIELD_BOOL, 0 };
+    snprintf(path, sizeof path, "%s/%s.conf", APP_CONF, app->name);
+    return conf_read_fields(path, &f, 1) == 0 && flag;
+}
+
 static void set_phase(struct app *app, enum app_phase phase, int seconds)
 {
     /* Both stop paths give the VM helper time for QMP shutdown and quit. */
-    if (!app->native && (phase == APP_STOPPING || phase == APP_CANCEL_PENDING)) {
-        char path[sizeof APP_CONF + 80];
-        int vm = 0;
-        struct conf_field f = { "vm", &vm, CONF_FIELD_BOOL, 0 };
-        snprintf(path, sizeof path, "%s/%s.conf", APP_CONF, app->name);
-        if (conf_read_fields(path, &f, 1) == 0 && vm) seconds = 60;
-    }
+    if ((phase == APP_STOPPING || phase == APP_CANCEL_PENDING) && app_conf_flag(app, "vm")) seconds = 60;
     app->phase = phase;
     app->deadline = seconds ? uptime() + seconds : 0;
 }
@@ -802,12 +806,15 @@ int apps_display_state(void)
     return any_frozen ? APPS_DISPLAY_FROZEN : APPS_DISPLAY_STOPPED;
 }
 
-/* Suspend (suspend > 0) or resume (suspend == 0) running desktop apps for an
- * exclusive seat, leaving manually frozen apps untouched. suspend < 0 drops
- * retry-suppression off the exclusive seat while keeping seat_suspend == 1
- * across Home until the shared display returns.
+/* Suspend (suspend == 1), pre-stop seat_stop="1" apps (suspend == 2), or
+ * resume (suspend == 0) running desktop apps for an exclusive seat, leaving
+ * manually frozen normal apps untouched. Apps declaring seat_stop="1" are
+ * stopped cleanly instead of frozen (even if manually frozen) and are not
+ * auto-restarted on return. suspend < 0 drops retry-suppression off the
+ * exclusive seat while keeping seat_suspend == 1 across Home until the shared
+ * display returns.
  * seat_suspend: 0 = normal/manual, 1 = seat-suspended, 2 = skipped/unfreezable.
- * Returns 1 while a suspend or resume step is still in progress. */
+ * Returns 1 while a suspend, stop or resume step is still in progress. */
 int apps_seat_suspend(int suspend)
 {
     discover();
@@ -817,6 +824,8 @@ int apps_seat_suspend(int suspend)
         struct cgroup_events state = cg_read(app);
         int pop = state.populated == 1, frz = state.frozen;
         int busy = app->phase || app->job.pid > 0 || (!app->native && app->launcher.pid > 0 && !pop);
+        int stop_only = app_conf_flag(app, "seat_stop");
+        if (suspend == 2 && !stop_only) continue;
         if (app->seat_suspend == 2) {
             if (suspend <= 0) app->seat_suspend = 0;
             continue;
@@ -827,6 +836,17 @@ int apps_seat_suspend(int suspend)
             continue;
         }
         int resume = suspend == 0;
+        if (stop_only) {
+            if (resume) { app->seat_suspend = 0; continue; }
+            if (app->phase == APP_STOPPING || app->phase == APP_CANCEL_PENDING) { pending = 1; continue; }
+            if (!pop && !busy) { app->seat_suspend = 0; continue; }
+            char why[160];
+            int ok = app_request(app, APP_ACT_STOP, NULL, 0, &state, why, sizeof why) == 0;
+            if (!ok) say("apps: seat stop %s failed: %s", app->name, why);
+            app->seat_suspend = ok ? 0 : 2;
+            if (ok) pending = 1;
+            continue;
+        }
         if (resume && app->seat_suspend != 1) continue;
         if (busy) { pending = 1; continue; }
         if (resume || !pop) app->seat_suspend = 0;

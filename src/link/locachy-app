@@ -24,6 +24,9 @@
 #   locachy-app cameras                      the cameras there are now into the running
 #                                            containers with camera="1" (udev, as they
 #                                            come and go: 91-locachy-cameras.rules)
+#   locachy-app gamepads                     the gamepads and uinput there are now into
+#                                            running containers with gamepad="1"
+#                                            (udev: 93-locachy-gamepads.rules)
 #
 # All launcher/reaper/app processes belong to /sys/fs/cgroup/app_NAME, a
 # sibling of the host compositor. Controls must run outside the target group.
@@ -58,6 +61,13 @@
 #                 user's in it, as they come and go; never the face unlock or an
 #                 infrared one (locachy-face-camera ordinary); its sound (and so
 #                 the microphone) it has whatever this says
+#   gamepad       "1": gamepads (udev ID_INPUT_JOYSTICK=1 event*/js*/hidraw*) and
+#                 /dev/uinput via the dedicated gamepad group (host="1") or
+#                 private /dev nodes (isolated containers), never keyboard or
+#                 pointer input devices (group input)
+#   seat_stop     "1": process 1 stops this app cleanly before an exclusive seat
+#                 opens instead of freezing it in the background (for host apps
+#                 sharing a single-instance lock with an exclusive seat)
 #   directories   more directories of the user's home, separated by colons, at
 #                 the same paths in it (not the home itself, not in Drives,
 #                 not in the shared user directories, which it has already)
@@ -818,6 +828,8 @@ do_stop() {
             request_term "$name"
             if [ "$vm" = 1 ]; then
                 wait_event "$cg" populated 0 50 || true
+            elif [ "$(conf_value "$name" seat_stop)" = 1 ]; then
+                wait_event "$cg" populated 0 100 || true
             else
                 wait_event "$cg" populated 0 || true
             fi
@@ -956,11 +968,12 @@ do_open_running() { # NAME TARGET COMMAND...
     fi
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -qxF "0::/app_$name" "/proc/$pid/cgroup" 2>/dev/null ||
         die "the reaper of $name is not running"
-    local env=()
+    local env=() gids=
     while IFS= read -r -d '' kv; do
         case "$kv" in
         LOCACHY_APP_UID=*) uid=${kv#*=} ;;
         LOCACHY_APP_GID=*) gid=${kv#*=} ;;
+        LOCACHY_APP_GIDS=*) gids=${kv#*=} ;;
         LOCACHY_APP_NO_NEW_PRIVS=1) nnp=--no-new-privs ;;
         HOME=*) home=${kv#*=}; env+=("$kv") ;;
         LOCACHY_*) ;;
@@ -968,6 +981,8 @@ do_open_running() { # NAME TARGET COMMAND...
         esac
     done <"/proc/$pid/environ"
     [ -n "$uid" ] && [ -n "$gid" ] || die "cannot tell the user of $name"
+    local grp_opt=--clear-groups
+    [ -z "$gids" ] || grp_opt="--groups=$gids"
     if [ -z "$nnp" ]; then
         local wrapped_cmd=()
         host_wrapper "$name" "$@"
@@ -977,7 +992,7 @@ do_open_running() { # NAME TARGET COMMAND...
         exec {APP_LOCK_FD}>&- # the program may outlive this command: not the lock
         printf '%s\n' "$BASHPID" >"$(cg_path "$name")/cgroup.procs"
         exec nsenter --target "$pid" --mount --pid --net --root --wd -- \
-            setpriv --reuid="$uid" --regid="$gid" --clear-groups $nnp -- \
+            setpriv --reuid="$uid" --regid="$gid" "$grp_opt" $nnp -- \
             env -i -C "$home" "${env[@]}" "$@" ${target:+"$target"}
     ) </dev/null >>"$APP_RUNTIME/$name.log" 2>&1 &
 }
@@ -1300,16 +1315,37 @@ camera_nodes() {
     done <<<"$out"
 }
 
-# The cameras of the host now, in each running container with camera="1":
-# its /dev made to have the ordinary ones (camera_nodes; a node of its own
-# for each, the user's), no more. udev runs it as cameras come and go
-# (91-locachy-cameras.rules), locachy-face-camera when face unlock gets a
-# camera.
-do_cameras() {
+# The gamepads a container with gamepad="1" has: /dev/uinput and joystick
+# event*/js*/hidraw* nodes (udev ID_INPUT_JOYSTICK=1), never keyboards or
+# pointers. Lines "REL_PATH MAJOR MINOR" under /dev.
+gamepad_nodes() {
+    local node major minor props
+    if [ -c /dev/uinput ] && [ ! -L /dev/uinput ]; then
+        if read -r major minor < <(stat -c "%t %T" /dev/uinput 2>/dev/null); then
+            printf 'uinput %d %d\n' "$((16#$major))" "$((16#$minor))"
+        fi
+    fi
+    command -v udevadm >/dev/null 2>&1 || return 0
+    for node in /dev/input/event* /dev/input/js* /dev/hidraw*; do
+        [ -c "$node" ] && [ ! -L "$node" ] || continue
+        props=$(udevadm info --query=property --name="$node" 2>/dev/null || true)
+        case $'\n'"$props"$'\n' in
+        *$'\n'ID_INPUT_JOYSTICK=1$'\n'*) ;;
+        *) continue ;;
+        esac
+        read -r major minor < <(stat -c "%t %T" "$node" 2>/dev/null) || continue
+        printf '%s %d %d\n' "${node#/dev/}" "$((16#$major))" "$((16#$minor))"
+    done
+}
+
+# Sync host device nodes (from LIST_FN) into every running isolated container
+# with KEY="1", removing stale nodes matching CLEAN_GLOBS.
+sync_container_devices() { # KEY LIST_FN CLEAN_GLOBS
+    local key=$1 list_fn=$2 clean_globs=$3
     local conf name pid ticks node major minor nodes=() uid gid listed
     IFS=: read -r _ _ uid gid _ <<<"$(getent passwd "$APP_UID" || true)"
     [ -n "${uid:-}" ] || return 0
-    listed=$(camera_nodes)
+    listed=$("$list_fn")
     if [ -n "$listed" ]; then
         while read -r node major minor; do
             nodes+=("$node" "$major" "$minor")
@@ -1320,15 +1356,16 @@ do_cameras() {
         name=$(basename "$conf" .conf)
         valid_name "$name" || continue
         load_config_snapshot "$name"
-        [ "$(conf_value "$name" camera)" = 1 ] && ! app_flag "$name" host && ! app_flag "$name" vm && is_running "$name" || continue
+        [ "$(conf_value "$name" "$key")" = 1 ] && ! app_flag "$name" host && ! app_flag "$name" vm && is_running "$name" || continue
         pid=
         read -r pid ticks <"$APP_RUNTIME/$name/reaper.pid" 2>/dev/null || continue
         [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -qxF "0::/app_$name" "/proc/$pid/cgroup" 2>/dev/null || continue
         nsenter --target "$pid" --mount --root -- /bin/bash -c '
-            uid=$1; gid=$2; shift 2
+            uid=$1; gid=$2; globs=$3; shift 3
             declare -A want=()
             while [ $# -ge 3 ]; do
                 want[$1]="$2 $3"
+                case "$1" in */*) install -d -m 0755 "/dev/${1%/*}" ;; esac
                 if [ ! -c "/dev/$1" ] || [ "$(stat -c "%t %T" "/dev/$1" | { read -r a b; echo "$((16#$a)) $((16#$b))"; })" != "$2 $3" ]; then
                     rm -f "/dev/$1"
                     mknod -m 0600 "/dev/$1" c "$2" "$3"
@@ -1336,11 +1373,12 @@ do_cameras() {
                 fi
                 shift 3
             done
-            for node in /dev/video* /dev/media*; do
+            # shellcheck disable=SC2086
+            for node in $globs; do
                 [ -e "$node" ] || continue
-                [ -n "${want[${node##*/}]:-}" ] || rm -f "$node"
+                [ -n "${want[${node#/dev/}]:-}" ] || rm -f "$node"
             done
-        ' bash "$uid" "$gid" "${nodes[@]}" || printf 'locachy-app: cameras: %s not updated\n' "$name" >&2
+        ' bash "$uid" "$gid" "$clean_globs" "${nodes[@]}" || printf 'locachy-app: %s: %s not updated\n' "$key" "$name" >&2
     done
 }
 
@@ -1483,7 +1521,14 @@ run|start) shift ;;
 resume|freeze|stop|kill|install|-S|build|rollback|remove|open|again|new) operation=$1; shift ;;
 cameras)
     [ $# -eq 1 ] || die 'usage: locachy-app cameras'
-    do_cameras || die "cameras: the cameras cannot be told; the running containers keep theirs"
+    sync_container_devices camera camera_nodes "/dev/video* /dev/media*" ||
+        die "cameras: the cameras cannot be told; the running containers keep theirs"
+    exit 0
+    ;;
+gamepads)
+    [ $# -eq 1 ] || die 'usage: locachy-app gamepads'
+    sync_container_devices gamepad gamepad_nodes "/dev/uinput /dev/input/event* /dev/input/js* /dev/hidraw*" ||
+        die "gamepads: the gamepads cannot be told; the running containers keep theirs"
     exit 0
     ;;
 list|status)
@@ -1814,8 +1859,29 @@ elif [ "$tor_mode" = own ]; then
     export TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT="$own_port"
 fi
 
-cameras=
-[ "$host" = 1 ] || [ "$(conf_value "$name" camera)" != 1 ] || cameras=$(camera_nodes) || cameras=
+extra_devs=
+extra_gids=
+if [ "$host" = 1 ]; then
+    if [ "$(conf_value "$name" gamepad)" = 1 ]; then
+        if ! getent group gamepad >/dev/null 2>&1 &&
+           [ -r /usr/local/lib/sysusers.d/locachy-gamepad.conf ] &&
+           command -v systemd-sysusers >/dev/null 2>&1; then
+            systemd-sysusers /usr/local/lib/sysusers.d/locachy-gamepad.conf >/dev/null 2>&1 || true
+        fi
+        extra_gids=$(getent group gamepad | cut -d: -f3 || true)
+    fi
+else
+    if [ "$(conf_value "$name" camera)" = 1 ]; then
+        _cam=$(camera_nodes) || _cam=
+        [ -z "$_cam" ] || extra_devs="$_cam"
+    fi
+    if [ "$(conf_value "$name" gamepad)" = 1 ]; then
+        _pad=$(gamepad_nodes) || _pad=
+        [ -z "$_pad" ] || extra_devs="${extra_devs:+$extra_devs$'\n'}$_pad"
+    fi
+fi
+ulimit -Hn 524288 2>/dev/null || true
+ulimit -Sn "$(ulimit -Hn)" 2>/dev/null || true
 docs_select "$name"
 
 enter_launch_cg
@@ -1836,9 +1902,9 @@ if [ -n "$tor_mode" ]; then
 fi
 "${net_prefix[@]}" unshare --mount --pid --fork --kill-child --propagation slave "${net_args[@]}" bash -euc '
     cbase=$1; want_net=$2; display=$3; init=$4; ready_fd=$5; host_runtime=$6; state_dir=$7
-    user=$8; uid=$9; gid=${10}; uhome=${11}; USER_DIRS=${12}; directories=${13}; host=${14}; cameras=${15}; x11_display=${16}
+    user=$8; uid=$9; gid=${10}; uhome=${11}; USER_DIRS=${12}; directories=${13}; host=${14}; extra_devs=${15}; x11_display=${16}
     pw_sockets=${17}; pulse_sockets=${18}; docs_name=${19}; docs_dir=${20}; helper_fns=${21}; sys_lang=${22}
-    LOCACHY_NETNS_DEFAULT=${23}; shift 23
+    LOCACHY_NETNS_DEFAULT=${23}; extra_gids=${24}; shift 24
     eval "$helper_fns"
     record_reaper_id "$state_dir"
     ip link set lo up 2>/dev/null || printf "locachy-app: failed to bring up loopback interface in container namespace\n" >&2
@@ -1963,9 +2029,11 @@ fi
         done
         while read -r node major minor; do
             [ -n "$node" ] || continue
+            case "$node" in */*) install -d -m 0755 "$cbase/merged/dev/${node%/*}" ;; esac
+            rm -f "$cbase/merged/dev/$node"
             mknod -m 0600 "$cbase/merged/dev/$node" c "$major" "$minor"
             chown "$uid:$gid" "$cbase/merged/dev/$node"
-        done <<<"$cameras"
+        done <<<"$extra_devs"
 
         locachy_bind_file "$init" "$cbase/merged/run/locachy-app-init" -o ro
         if [ -x /usr/local/lib/locachy/container-documents ]; then
@@ -2032,11 +2100,12 @@ fi
     else
         printf "locachy-app: failed to start container session bus\n" >&2
     fi
+    [ -z "$extra_gids" ] || export LOCACHY_APP_GIDS="$extra_gids"
     exec "$app_init" "$@"
 ' bash "$cbase" "$want_net" "$shared_wayland" "$APP_INIT" 8 "$RUNTIME_DIR" "$APP_RUNTIME/$name" \
     "$user" "$uid" "$gid" "$uhome" "$USER_DIRS" "$(conf_value "$name" directories)" "$host" \
-    "$cameras" "$x11_display" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" "$docs_name" "$DOCS_DIR" \
+    "$extra_devs" "$x11_display" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" "$docs_name" "$DOCS_DIR" \
     "$(declare -f docs_bind record_reaper_id ensure_owned_dirs bind_app_resolver bind_app_audio \
         locachy_bind_file locachy_bind_devices locachy_mount_dev locachy_wait_dbus_name)" \
-    "${RC_CONF_MAP[language]:-}" "$LOCACHY_NETNS_DEFAULT" "$@" {APP_LOCK_FD}>&- &
+    "${RC_CONF_MAP[language]:-}" "$LOCACHY_NETNS_DEFAULT" "$extra_gids" "$@" {APP_LOCK_FD}>&- &
 finish_launch "$!"

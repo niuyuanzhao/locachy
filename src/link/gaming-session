@@ -353,7 +353,7 @@ chown -h "$uid:$gid" "$SEATD_SOCK" || report 1 "cannot chown $SEATD_SOCK to $uid
 chmod 0600 "$SEATD_SOCK" || report 1 "cannot chmod 0600 $SEATD_SOCK"
 
 group_list=
-for g in video render input pipewire; do
+for g in video render gamepad pipewire; do
     if getent group "$g" >/dev/null 2>&1; then group_list="${group_list:+$group_list,}$g"
     else report 0 "group $g does not exist; continuing without it"; fi
 done

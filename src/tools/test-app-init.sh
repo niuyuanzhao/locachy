@@ -48,5 +48,40 @@ else
     echo "FAIL app-init exited $status, not 7"
     fail=1
 fi
+cat >"$out/env-check" <<'EOF'
+#!/bin/sh
+printf 'gids=%s groups=%s\n' "${LOCACHY_APP_GIDS-UNSET}" "$(id -G)"
+EOF
+chmod 755 "$out/env-check"
+env_out=$(LOCACHY_APP_GIDS=42 unshare --map-root-user --pid --fork --mount-proc "$out/app-init" "$out/env-check" 2>&1) || status=$?
+if printf '%s\n' "$env_out" | grep -q '^gids=UNSET '; then
+    echo "PASS app-init strips LOCACHY_APP_GIDS before exec when UID drop is unset"
+else
+    echo "FAIL LOCACHY_APP_GIDS leaked: $env_out"
+    fail=1
+fi
+bad_rc=0
+LOCACHY_APP_UID=1000 LOCACHY_APP_GID=1000 LOCACHY_APP_GIDS=notanumber \
+    unshare --map-root-user --pid --fork --mount-proc "$out/app-init" "$out/env-check" >/dev/null 2>&1 || bad_rc=$?
+bad_rc2=0
+LOCACHY_APP_UID=1000 LOCACHY_APP_GID=1000 LOCACHY_APP_GIDS=42, \
+    unshare --map-root-user --pid --fork --mount-proc "$out/app-init" "$out/env-check" >/dev/null 2>&1 || bad_rc2=$?
+if [ "$bad_rc" = 126 ] && [ "$bad_rc2" = 126 ]; then
+    echo "PASS app-init rejects malformed LOCACHY_APP_GIDS (exit 126)"
+else
+    echo "FAIL malformed LOCACHY_APP_GIDS exited $bad_rc / $bad_rc2, not 126"
+    fail=1
+fi
+if [ "$(id -u)" = 0 ]; then
+    root_out=$(LOCACHY_APP_UID=1000 LOCACHY_APP_GID=1000 LOCACHY_APP_GIDS=44,108 \
+        unshare --pid --fork --mount-proc "$out/app-init" /bin/sh -c 'printf "gids=%s groups=%s\n" "${LOCACHY_APP_GIDS-UNSET}" "$(id -G)"' 2>&1) || status=$?
+    case "$root_out" in
+    *"gids=UNSET "*44*108*|*"gids=UNSET "*108*44*)
+        echo "PASS app-init applies supplementary LOCACHY_APP_GIDS and strips the variable" ;;
+    *)
+        echo "FAIL app-init root LOCACHY_APP_GIDS output: $root_out"
+        fail=1 ;;
+    esac
+fi
 [ "$fail" = 0 ] && echo "ALL PASSED"
 exit "$fail"

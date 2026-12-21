@@ -360,6 +360,7 @@ static void reset(int screens, int keyboards, int devices)
     seat_suspend_last = -99;
     seat_suspend_pending = 0;
     seat_suspend_resumes = 0;
+    pending_seat_argc = 0;
     app_watch_changes = app_watch_opens = app_watch_fail = 0;
     locked = 0;
     blank_after = blank_tried = direct_dark = shared_dark = lock_in_dark = 0;
@@ -1629,6 +1630,39 @@ static void exclusive_seat_freeze_and_x11_cleanup_test(void)
     puts("PASS exclusive seat suspends/freezes shared display, resumes on return, and stop_display cleans stale X11 locks");
 }
 
+static void exclusive_seat_defer_test(void)
+{
+    reset(1, 1, 1);
+    char *const seat_argv[] = { "/usr/local/bin/locachy-seat", "/usr/local/lib/locachy/gaming-session", NULL };
+
+    /* Conflicting seat_stop="1" app still stopping: defer launch without forking or prematurely returning Home. */
+    seat_suspend_pending = 1;
+    assert(do_open(-1, seat_argv) == 0);
+    home_wait(seat_argv);
+    assert(pending_seat_argc == 2 && seat_suspend_last == 2 && display_front == NULL && tasks[0].depth == 0);
+    assert(strstr(log_, "shown") == NULL);
+
+    /* Duplicate open while waiting is idempotent. */
+    assert(do_open(-1, seat_argv) == 0 && pending_seat_argc == 2 && display_front == NULL);
+
+    /* Still stopping: sync_display waits without starting the seat. */
+    assert(sync_display(1) == 0 && pending_seat_argc == 2 && display_front == NULL);
+
+    /* Conflicting app finished stopping: sync_display completes the deferred open cleanly. */
+    seat_suspend_pending = 0;
+    assert(sync_display(1) == 1 && pending_seat_argc == 0 && display_front != NULL && exclusive_seat_front());
+
+    /* Cancellation while deferred (e.g. go_home / lock): clears pending open and notifies Home. */
+    reset(1, 1, 1);
+    seat_suspend_pending = 1;
+    assert(do_open(-1, seat_argv) == 0 && pending_seat_argc == 2);
+    home_wait(seat_argv);
+    go_home(-1);
+    assert(pending_seat_argc == 0 && display_front == NULL && seat_suspend_last == -1);
+    assert(strstr(log_, "ended /usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session -1") != NULL);
+    puts("PASS exclusive seat defers launch until seat_stop apps exit, completes via sync_display, and cancels cleanly");
+}
+
 int main(int argc, char **argv)
 {
     if (strcmp(argv[0], "/proc/self/exe") == 0) {
@@ -1652,6 +1686,7 @@ int main(int argc, char **argv)
     nonblocking_release_test();
     exclusive_seat_test();
     exclusive_seat_freeze_and_x11_cleanup_test();
+    exclusive_seat_defer_test();
     app_dispatch_roles_test();
     puts("ALL PASSED");
     return 0;

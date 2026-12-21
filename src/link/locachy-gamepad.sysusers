@@ -1,0 +1,5 @@
+# Dedicated system group for gamepads and uinput
+# (/usr/local/lib/sysusers.d/locachy-gamepad.conf, make.sh; sysusers.d(5)),
+# keeping keyboard and pointer /dev/input/event* nodes (group input) unreadable
+# to games and applications.
+g gamepad -

@@ -84,6 +84,8 @@ CHECKS = {
     "own_tor_port": (lambda v: not v or (v.isdigit() and not v.startswith("0") and 1 <= int(v) <= 65535 and int(v) != 9050),
                      "a TCP port (1-65535, not 9050)"),
     "camera": _BOOL,
+    "gamepad": _BOOL,
+    "seat_stop": _BOOL,
     "screencast": _BOOL,
     "x11": _BOOL,
     "directories": (lambda v: not v or all(_PATH.fullmatch(d) for d in v.split(":")),

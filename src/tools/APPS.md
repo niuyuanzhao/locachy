@@ -5,8 +5,10 @@
 The recipes offered in the application store (Edge, Firefox, WeChat,
 ChatGPT and the others) live in a repository of their own, `locachy-apps`,
 not in this source. This repository keeps only its built-in host tools'
-presets (`src/containers/`: `foot.conf`, `code.conf`); `code.conf` runs a
-system wrapper. A format 2 store recipe can request real-system access with
+presets (`src/containers/`: `foot.conf`, `code.conf`, `steam.conf`); `code.conf` and `steam.conf` run
+system wrappers (`steam.conf` is enabled automatically when `steam` is installed,
+using `gamepad="1"` for dedicated gamepad-group access without exposing keyboards
+and `seat_stop="1"` so process 1 stops it cleanly before an exclusive seat opens). A format 2 store recipe can request real-system access with
 `host="1"`; Packages shows the requested access and requires confirmation
 before saving a new grant. Without that key, or with `host="0"`, the app
 has the ordinary isolated filesystem.

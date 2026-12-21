@@ -1,7 +1,12 @@
-# LOCachy preset (/usr/local/lib/udev/rules.d): grant the input group access
-# to uinput and joystick hidraw/evdev nodes so gamepads and Steam Input work
-# without logind uaccess tags. Turned off by a link to /dev/null of the same
-# name in /etc/udev/rules.d.
-KERNEL=="uinput", GROUP="input", MODE="0660"
-SUBSYSTEM=="hidraw", ENV{ID_INPUT_JOYSTICK}=="1", GROUP="input", MODE="0660"
-KERNEL=="event*", ENV{ID_INPUT_JOYSTICK}=="1", GROUP="input", MODE="0660"
+# LOCachy preset (/usr/local/lib/udev/rules.d): grant the dedicated gamepad
+# group access to uinput and joystick hidraw/evdev/js nodes so gamepads and
+# Steam Input work without logind uaccess tags and without exposing keyboard or
+# pointer devices (group input). Hotplugged joysticks also reach running
+# isolated containers with gamepad="1" (locachy-app gamepads). Turned off by a
+# link to /dev/null of the same name in /etc/udev/rules.d.
+KERNEL=="uinput", GROUP="gamepad", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_INPUT_JOYSTICK}=="1", GROUP="gamepad", MODE="0660"
+KERNEL=="event*", ENV{ID_INPUT_JOYSTICK}=="1", GROUP="gamepad", MODE="0660"
+KERNEL=="js*", ENV{ID_INPUT_JOYSTICK}=="1", GROUP="gamepad", MODE="0660"
+SUBSYSTEM=="input", KERNEL=="event*|js*", ENV{ID_INPUT_JOYSTICK}=="1", ACTION=="add|remove", RUN+="/usr/local/bin/locachy-app gamepads"
+SUBSYSTEM=="hidraw", ENV{ID_INPUT_JOYSTICK}=="1", ACTION=="add|remove", RUN+="/usr/local/bin/locachy-app gamepads"

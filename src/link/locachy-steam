@@ -1,0 +1,36 @@
+#!/bin/sh
+# Steam desktop host launcher (steam.conf): keep Steam in the foreground for
+# app-init and ask it to shut down cleanly on SIGTERM so cloud saves flush and
+# ~/.steam/steam.pid is removed before an exclusive gaming seat starts.
+set -eu
+
+steam_pid=
+stopping=0
+
+shutdown_steam() {
+    [ "$stopping" = 0 ] || return 0
+    stopping=1
+    if [ -n "$steam_pid" ] && kill -0 "$steam_pid" 2>/dev/null; then
+        /usr/bin/steam -shutdown </dev/null >/dev/null 2>&1 &
+    fi
+}
+
+trap shutdown_steam TERM INT
+
+/usr/bin/steam "$@" &
+steam_pid=$!
+
+status=0
+while :; do
+    if wait "$steam_pid"; then
+        status=0
+        break
+    else
+        status=$?
+        if [ "$stopping" = 1 ] && kill -0 "$steam_pid" 2>/dev/null; then
+            continue
+        fi
+        break
+    fi
+done
+exit "$status"

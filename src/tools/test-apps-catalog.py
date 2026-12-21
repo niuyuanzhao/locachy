@@ -175,6 +175,10 @@ class Validation(Base):
             self.assertEqual(apps.validate_tree(str(tree)), ("2", {"foot": text.encode()}))
             self.refused("host requires format 2", {"foot.conf": text})
         self.refused("host is not 0 or 1", {"foot.conf": FOOT.replace('host="1"', 'host="yes"')}, fmt="2\n")
+        for key in ("gamepad", "seat_stop"):
+            vals = apps.preset_values("pad", (FOOT + f'{key}="1"\n').encode(), fmt="3")
+            self.assertEqual(vals[key], "1")
+            self.refused(f"{key} is not 0 or 1", {"pad.conf": FOOT + f'{key}="yes"\n'}, fmt="3")
         dest = self.root / "format-two-catalog"
         apps.write_catalog({"foot": FOOT.encode()}, str(dest), apps.new_meta("2", "medium"))
         self.assertEqual(sorted(apps.read_catalog(str(dest))), ["foot"])
@@ -471,7 +475,7 @@ class Catalog(Base):
                         make.index("rm -rf /usr/local/share/locachy/containers"))
         self.assertIn("grep -q '^host=\"1\"' \"$preset\" || install -m 644 \"$preset\" "
                       "/usr/local/share/locachy/containers/", make)
-        self.assertEqual(sorted(p.name for p in (SOURCE / "containers").glob("*.conf")), ["code.conf", "foot.conf"])
+        self.assertEqual(sorted(p.name for p in (SOURCE / "containers").glob("*.conf")), ["code.conf", "foot.conf", "steam.conf"])
         # install-pkg-tools installs every link/locachy_*.py helper module, locachy_apps.py among them.
         tools = (SOURCE / "link/install-pkg-tools").read_text()
         self.assertIn('"$src"/link/locachy_*.py', tools)

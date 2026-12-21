@@ -12,7 +12,7 @@
 - `gamescope`、`steam` 与 `mangohud`。
 - 本机每块已绑定内核驱动的 GPU 对应的 64 位与 32 位 Vulkan 用户态驱动，由 `locachy-pkg` 根据 `link/gpu-drivers.json` 的 `vulkan` 与 `vulkan32` 自动选择并保持安装。
 
-安装 `gamescope-session-locachy` 后，`make.sh` 会在 `/etc/locachy/rc.conf` 中提供 `program_gaming="/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session"`。
+安装 `gamescope-session-locachy` 后，`make.sh` 会在 `/etc/locachy/rc.conf` 中提供 `program_gaming="/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session"`，并在宿主已安装 `steam` 时自动启用内置桌面宿主应用预设 `steam`（`containers/steam.conf` → `/etc/locachy/containers/steam.conf`；卸载 `steam` 后自动移除未改动的预设）。桌面版 Steam 与全屏 `gaming` 模式共用宿主的 Vulkan 驱动、`mangohud` 与 `~/.local/share/Steam` 游戏库。
 
 ## 使用前提
 
@@ -26,7 +26,7 @@
 2. 回到**主页**，安装完成后**程序**列表里会出现 `gaming`。
 3. 选择 `gaming` 即可进入全屏 `gamescope` 会话。1 号进程像管理其他画面一样管理它的 cgroup 与 seat 切换：
    - 1 号进程（开机挂载 `/tmp` 后）与 `locachy-seat`（拉起合成器前）都会将 `/tmp/.X11-unix` 维护为 root 所有的 `01777` 粘滞目录，并在共享 `labwc` 桌面停止时清理残留的 X11 锁与 socket 文件，因此无论先启动 `labwc` 还是先启动 `gamescope`，互相切换时都不会因 Xwayland 目录权限或残留锁文件而失败。
-   - 独立 seat（如游戏会话）在前台且共享 `labwc` 桌面仍在运行时，1 号进程会先挂起正在运行的桌面应用（容器与受管 Wayland 窗口，遵循剪贴板冻结屏障、跳过活跃直连会话与配置了不冻结的虚拟机，且不改动用户手动冻结的应用），随后冻结后台 `labwc` 并回收其内存到 swap；切回共享桌面时再解冻 `labwc` 并仅恢复因进入独立 seat 而挂起的应用。
+   - 独立 seat（如游戏会话）在前台且共享 `labwc` 桌面仍在运行时，1 号进程会先挂起正在运行的桌面应用（容器与受管 Wayland 窗口，遵循剪贴板冻结屏障、跳过活跃直连会话与配置了不冻结的虚拟机，且不改动用户手动冻结的应用），随后冻结后台 `labwc` 并回收其内存到 swap；对于声明了 `seat_stop="1"` 的应用（如与 `gaming` 共用 `~/.local/share/Steam` 及单实例锁的桌面版 `steam`），1 号进程会在拉起独立 seat 前先将其正常退出（即便此前被手动冻结也会先解冻并停止），避免两端撞锁，切回共享桌面时也不会自动重启它；其余因进入独立 seat 而挂起的应用则随 `labwc` 解冻恢复。
    - 为避免游戏途中误触退出或冻结正在运行的 Vulkan 合成器，游戏会话在前台时停用主页键（`Super+Esc` / `key_home`），但仍可用 `Super+L` 锁屏，或按 `Ctrl+Alt+Del`。如果 Steam 或游戏无响应，在 `Ctrl+Alt+Del` 界面按 `H`，即可结束前台会话并回到主页。
 
 ### 在游戏内呼出 Steam 菜单与退出卡死的游戏
@@ -74,11 +74,11 @@
 - 先在宿主网络命名空间内建立独立挂载命名空间（`unshare --mount --propagation slave`）并在 `/run/user/<uid>` 上挂载仅该用户可访问的 `0700` tmpfs，以 `uid 1000` 在宿主网络命名空间启动 `gamescope-session`（使 `libinput` 与 DRM 正常接收宿主 `udevd` 的鼠标、键盘、触控及显示器热插拔事件，同时合成器本身隔离于网络之外）；随后通过 `locachy-net --keep-sys` 进入 `locachy-net`（以 `nsenter --net` 加从属挂载命名空间绑定 `/etc/netns/locachy-net/resolv.conf`，不重新挂载 `/sys`，从而保留 `/sys/fs/cgroup`、`/sys/kernel/*` 与共享的 `/run/user/<uid>` tmpfs）并降权运行 `dbus-daemon`、`gaming-dbus`、`mangoapp` 和 `steam-launcher`。
 - 从启动之初就把 root 阶段与用户阶段的日志统一写入 `/run/locachy/gaming.log`（后续不再清空早期警告），同时将错误与警告写入 `/dev/kmsg`，确保早期失败也会出现在主页的系统日志（`L`）中。
 - 降权前核验 `SEATD_SOCK` 位于 `/run/locachy/seat-*.sock` 且非符号链接，再将其属主改为该用户（`0600`），并把打开文件数的硬/软上限提高到 `524288`。
-- 通过 `setpriv --reset-env` 仅附加系统中存在的 `video`、`render`、`input` 与 `pipewire` 组，绑定默认权限的宿主音频 socket（`/run/pipewire/host` 与 `/run/pulse/host`，容器的 `/run/*/restricted` 隔离不变）以支持 Steam 内的音量滑块与音频输出切换，并为 `video` 组赋予 `/sys/class/backlight/*/brightness` 写权限（同时安装通用规则 `link/94-locachy-backlight.rules`）；保留 `LANG`（优先取现有 `LANG`，否则读 `rc.conf` 的 `language=`，默认 `C.UTF-8`），设置 `XDG_CURRENT_DESKTOP=gamescope` 与 `XDG_SESSION_TYPE=wayland`，仅向 `gamescope` 授予 `CAP_SYS_NICE`（`locachy-net` 侧监管进程、`dbus-daemon`、`gaming-dbus`、`mangoapp` 和 `steam-launcher` 均不持有该能力），导出 `STEAMOS_STEAM_SHUTDOWN_SENTINEL`、`STEAMOS_STEAM_REBOOT_SENTINEL` 和 `LOCACHY_GAMING_SESSION_PID`，写入权限为 `0600` 的 `$XDG_RUNTIME_DIR/gaming-session.pid`，以该用户身份在 `$XDG_RUNTIME_DIR/bus` 启动私有 `dbus-daemon --session`（不连接 root 的总线），并在其上运行 `/usr/local/lib/locachy/gaming-dbus` 提供 `com.steampowered.SteamOSManager1.SessionManagement1` 接口（启动后短暂确认其存活并注册到总线；缺失或提前退出时记录警告）。
+- 通过 `setpriv --reset-env` 仅附加系统中存在的 `video`、`render`、`gamepad` 与 `pipewire` 组，绑定默认权限的宿主音频 socket（`/run/pipewire/host` 与 `/run/pulse/host`，容器的 `/run/*/restricted` 隔离不变）以支持 Steam 内的音量滑块与音频输出切换，并为 `video` 组赋予 `/sys/class/backlight/*/brightness` 写权限（同时安装通用规则 `link/94-locachy-backlight.rules`）；保留 `LANG`（优先取现有 `LANG`，否则读 `rc.conf` 的 `language=`，默认 `C.UTF-8`），设置 `XDG_CURRENT_DESKTOP=gamescope` 与 `XDG_SESSION_TYPE=wayland`，仅向 `gamescope` 授予 `CAP_SYS_NICE`（`locachy-net` 侧监管进程、`dbus-daemon`、`gaming-dbus`、`mangoapp` 和 `steam-launcher` 均不持有该能力），导出 `STEAMOS_STEAM_SHUTDOWN_SENTINEL`、`STEAMOS_STEAM_REBOOT_SENTINEL` 和 `LOCACHY_GAMING_SESSION_PID`，写入权限为 `0600` 的 `$XDG_RUNTIME_DIR/gaming-session.pid`，以该用户身份在 `$XDG_RUNTIME_DIR/bus` 启动私有 `dbus-daemon --session`（不连接 root 的总线），并在其上运行 `/usr/local/lib/locachy/gaming-dbus` 提供 `com.steampowered.SteamOSManager1.SessionManagement1` 接口（启动后短暂确认其存活并注册到总线；缺失或提前退出时记录警告）。
 - 独立游戏会话在前台（无 `locachy-bar`）时，1 号进程直接响应硬件音量、静音、麦克风静音（通过非阻塞子进程调用 `base_audio_key`）和屏幕亮度按键（`base_brightness_key`）。
 - 运行时先检查 `gamescope --help`，仅在当前安装的 `gamescope` 支持时传入 `--force-composition-rotation`，使带物理旋转属性的内置屏幕（如竖屏横用）在 DRM 驱动不支持该修饰符硬件旋转扫描时仍能正常合成输出；未旋转的普通显示器不受影响（仍走直接扫描输出），不含该选项的旧版 `gamescope` 也能正常启动。
 - 在独立进程组中拉起 `/usr/lib/steamos/gamescope-session`（其 `read_gamescope_env` 启动超时亦为 30 秒），最多等待 30 秒直到 `$XDG_RUNTIME_DIR/gamescope-environment` 出现（核实为该用户所有的普通文件），逐行解析 `KEY=VALUE` 而不经 shell 求值；若已安装 `mangoapp` 则一并启动，随后运行 `/usr/lib/steamos/steam-launcher`。收到 `SIGUSR1`（由 `gaming-dbus` 或 `steamos-session-select` 在切换桌面时发出）后，脚本会在后台触发 `steam -shutdown` 并最多等待 10 秒让 `steam-launcher` 干净退出，再收尾并以 `0` 退出返回主页。会话结束时，脚本依次停止 `mangoapp`、向 `gamescope-session` 进程组发送 `SIGTERM`（最多等待 10 秒，超时则 `SIGKILL`）、停止 `gaming-dbus` 与私有 `dbus-daemon`，并清理 PID 与请求文件。只有 Steam 启动器已经退出且留下关机或重启请求时，脚本才会在清理后将请求转交宿主。
-- 通用 udev 规则（`link/93-locachy-gamepads.rules`，安装到 `/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules`）为 `uinput` 与摇杆类的 `hidraw`/`event*` 设备节点授予 `GROUP="input"`、`MODE="0660"`，使手柄和 Steam Input 无需 `logind` 的 `uaccess` 标签，也不含任何厂商或设备 ID 表。
+- 通用 udev 规则（`link/93-locachy-gamepads.rules`，安装到 `/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules`）为 `uinput` 与摇杆类的 `hidraw`/`event*`/`js*` 设备节点（`ID_INPUT_JOYSTICK=="1"`）授予专用的 `gamepad` 系统组（`link/locachy-gamepad.sysusers` → `/usr/local/lib/sysusers.d/locachy-gamepad.conf`，由 `make.sh` 与 `udev-client` 创建）及 `MODE="0660"`，使 `gaming` 会话和桌面中声明了 `gamepad="1"` 的应用都无需 `logind` 的 `uaccess` 标签、不含任何厂商或设备 ID 表，且不暴露键盘与指针设备（`input` 组）。热插拔手柄也会经 `locachy-app gamepads` 同步到声明了 `gamepad="1"` 的隔离容器中；同时 `locachy-app` 会将 `RLIMIT_NOFILE` 提高到 `524288`，确保桌面内运行 Proton/Esync 游戏与全屏模式一致。
 
 ## 相对上游 CachyOS gamescope-session 的删减
 

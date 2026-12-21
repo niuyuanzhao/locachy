@@ -3,8 +3,8 @@
 [English](APPS.md)
 
 应用商店提供的配方（Edge、Firefox、微信、ChatGPT 等）放在单独的仓库 `locachy-apps` 中，
-不在本源码里。本仓库只保留内置宿主工具的预设（`src/containers/`：`foot.conf`、`code.conf`）；
-`code.conf` 运行系统自带的包装脚本。格式 2 的商店配方可用 `host="1"` 申请真实系统访问；
+不在本源码里。本仓库只保留内置宿主工具的预设（`src/containers/`：`foot.conf`、`code.conf`、`steam.conf`）；
+`code.conf` 与 `steam.conf` 运行系统自带的包装脚本（`steam.conf` 在宿主安装 `steam` 时自动启用，通过 `gamepad="1"` 使用专用 `gamepad` 组访问手柄而不暴露键盘，并通过 `seat_stop="1"` 让 1 号进程在拉起独立 seat 前先将其正常退出）。格式 2 的商店配方可用 `host="1"` 申请真实系统访问；
 Packages 显示申请的模式，并在保存新授权之前要求确认。不写该键或写 `host="0"` 时，应用使用普通隔离文件系统。
 
 ChatGPT 直接从商店配方选择安装，不必先手动安装宿主包。其代理需要实际的根目录、完整 home、

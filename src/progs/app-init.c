@@ -117,16 +117,44 @@ int main(int argc, char **argv)
         const char *uid_str = getenv("LOCACHY_APP_UID");
         if (uid_str && *uid_str) {
             const char *gid_str = getenv("LOCACHY_APP_GID");
+            const char *gids_str = getenv("LOCACHY_APP_GIDS");
             uid_t uid = (uid_t)strtoul(uid_str, NULL, 10);
             gid_t gid = gid_str && *gid_str ? (gid_t)strtoul(gid_str, NULL, 10) : (gid_t)uid;
+            gid_t supp[16];
+            size_t nsupp = 0;
+            if (gids_str && *gids_str) {
+                const char *p = gids_str;
+                while (*p) {
+                    char *end = NULL;
+                    errno = 0;
+                    unsigned long v = strtoul(p, &end, 10);
+                    if (errno || end == p || (*end && *end != ',') || nsupp >= sizeof supp / sizeof *supp) {
+                        int error = EINVAL;
+                        (void)write(exec_status[1], &error, sizeof error);
+                        fprintf(stderr, "locachy-app-init: invalid supplementary groups\n");
+                        _exit(126);
+                    }
+                    supp[nsupp++] = (gid_t)v;
+                    p = *end ? end + 1 : end;
+                    if (*end && !*p) {
+                        int error = EINVAL;
+                        (void)write(exec_status[1], &error, sizeof error);
+                        fprintf(stderr, "locachy-app-init: invalid supplementary groups\n");
+                        _exit(126);
+                    }
+                }
+            }
             unsetenv("LOCACHY_APP_UID");
             unsetenv("LOCACHY_APP_GID");
-            if (setgroups(0, NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0) {
+            unsetenv("LOCACHY_APP_GIDS");
+            if (setgroups(nsupp, nsupp ? supp : NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0) {
                 int error = errno;
                 (void)write(exec_status[1], &error, sizeof error);
                 perror("locachy-app-init: drop privileges");
                 _exit(126);
             }
+        } else {
+            unsetenv("LOCACHY_APP_GIDS");
         }
         /* A container's programs (locachy-app): no setuid or file capability
          * gives them anything (a host program's terminal keeps sudo). */

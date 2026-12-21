@@ -177,12 +177,27 @@ class GamingSessionStatic(unittest.TestCase):
         for line in text.splitlines():
             for forbidden in ("idVendor", "idProduct", "ATTRS{"):
                 self.assertNotIn(forbidden, line)
+        self.assertIn('GROUP="gamepad"', text)
+        self.assertNotIn('GROUP="input"', text)
+        self.assertIn('KERNEL=="uinput"', text)
+        self.assertIn('KERNEL=="js*"', text)
+        self.assertIn('RUN+="/usr/local/bin/locachy-app gamepads"', text)
+        sysusers = (SOURCE / "link/locachy-gamepad.sysusers").read_text(encoding="utf-8")
+        self.assertIn("g gamepad -", sysusers)
+        udev_client = (SOURCE / "link/udev-client").read_text(encoding="utf-8")
+        self.assertIn("systemd-sysusers /usr/local/lib/sysusers.d/locachy-gamepad.conf", udev_client)
+        gs = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
+        self.assertIn("for g in video render gamepad pipewire;", gs)
+        self.assertNotIn("for g in video render input pipewire;", gs)
 
     def test_make_sh_installs_gaming_session_and_gamepad_rules(self):
         make = (SOURCE / "make.sh").read_text(encoding="utf-8")
         self.assertRegex(make, r"\bgaming-session\b")
         self.assertRegex(make, r"\bgaming-dbus\b")
+        self.assertRegex(make, r"\blocachy-steam\b")
         self.assertIn("progs/gaming-dbus.c", make)
+        self.assertIn("locachy-gamepad.sysusers:/usr/local/lib/sysusers.d/locachy-gamepad.conf", make)
+        self.assertIn("systemd-sysusers /usr/local/lib/sysusers.d/locachy-gamepad.conf", make)
         self.assertIn("93-locachy-gamepads.rules", make)
         self.assertIn("/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules", make)
         self.assertIn("94-locachy-backlight.rules", make)
@@ -194,6 +209,97 @@ class GamingSessionStatic(unittest.TestCase):
         self.assertIn('host/pipewire-0', pw_conf)
         pulse_conf = (SOURCE / "link/50-locachy-pulse.conf").read_text(encoding="utf-8")
         self.assertIn('unix:host/native', pulse_conf)
+
+    def test_desktop_steam_preset_and_clean_shutdown_wrapper(self):
+        preset = (SOURCE / "containers/steam.conf").read_text(encoding="utf-8")
+        for line in (
+            'host="1"',
+            'package="steam"',
+            'command="/usr/bin/steam"',
+            'wrapper="/usr/local/lib/locachy/locachy-steam"',
+            'network="1"',
+            'x11="1"',
+            'gamepad="1"',
+            'seat_stop="1"',
+            'desktop="steam.desktop"',
+        ):
+            self.assertIn(line, preset)
+        wrapper = SOURCE / "link/locachy-steam"
+        self.assertTrue(wrapper.stat().st_mode & 0o111)
+        res = subprocess.run(["sh", "-n", str(wrapper)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with tempfile.TemporaryDirectory(prefix="locachy-steam-wrap-") as tmp:
+            fake_steam = Path(tmp) / "fake-steam"
+            log = Path(tmp) / "steam.log"
+            pidf = Path(tmp) / "steam.pid"
+            fake_steam.write_text(
+                f"#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >>{log}\n"
+                f"if [ \"${{1:-}}\" = -shutdown ]; then\n"
+                f"  [ -r {pidf} ] && kill -USR1 \"$(cat {pidf})\" 2>/dev/null || true\n"
+                f"  exit 0\n"
+                f"fi\n"
+                f"printf '%s\\n' \"$$\" >{pidf}\n"
+                f"trap 'exit 0' USR1\n"
+                f"while :; do sleep 0.05; done\n",
+                encoding="utf-8",
+            )
+            fake_steam.chmod(0o755)
+            patched = Path(tmp) / "locachy-steam"
+            patched.write_text(
+                wrapper.read_text(encoding="utf-8").replace("/usr/bin/steam", str(fake_steam)),
+                encoding="utf-8",
+            )
+            patched.chmod(0o755)
+            with subprocess.Popen(["sh", str(patched), "--arg1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    for _ in range(100):
+                        if pidf.exists():
+                            break
+                        subprocess.run(["sleep", "0.05"], check=True)
+                    self.assertTrue(pidf.exists(), "fake steam did not start")
+                    proc.terminate()
+                    rc = proc.wait(timeout=5)
+                    self.assertEqual(rc, 0)
+                    lines = log.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(lines, ["--arg1", "-shutdown"])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+    def test_locachy_app_gamepad_nodes_and_nofile(self):
+        app_script = (SOURCE / "link/locachy-app").read_text(encoding="utf-8")
+        res = subprocess.run(["bash", "-n", str(SOURCE / "link/locachy-app")], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ulimit -Hn 524288", app_script)
+        self.assertIn("LOCACHY_APP_GIDS", app_script)
+        self.assertIn("sync_container_devices gamepad gamepad_nodes", app_script)
+        # Verify gamepad_nodes only selects ID_INPUT_JOYSTICK=1, never keyboards/mice.
+        body = app_script[app_script.index("gamepad_nodes() {"):app_script.index("\n# Sync host device nodes")]
+        probe = (
+            body
+            + '\nudevadm() {\n'
+            + '  case "$3" in\n'
+            + '  *event_pad) printf "ID_INPUT=1\\nID_INPUT_JOYSTICK=1\\n" ;;\n'
+            + '  *event_kbd) printf "ID_INPUT=1\\nID_INPUT_KEYBOARD=1\\n" ;;\n'
+            + '  *hidraw_pad) printf "ID_INPUT_JOYSTICK=1\\n" ;;\n'
+            + '  *hidraw_other) printf "ID_INPUT_MOUSE=1\\n" ;;\n'
+            + '  esac\n'
+            + '}\n'
+            + 'stat() { printf "d 42\\n"; }\n'
+            + 'for node in "$1"/event_pad "$1"/event_kbd "$1"/hidraw_pad "$1"/hidraw_other; do\n'
+            + '  props=$(udevadm info --query=property --name="$node")\n'
+            + '  case $\'\\n\'"$props"$\'\\n\' in\n'
+            + '  *$\'\\n\'ID_INPUT_JOYSTICK=1$\'\\n\'*) printf "%s\\n" "${node##*/}" ;;\n'
+            + '  esac\n'
+            + 'done\n'
+        )
+        with tempfile.TemporaryDirectory(prefix="locachy-gp-nodes-") as tmp:
+            out = subprocess.run(["bash", "-eu", "-c", probe, "probe", tmp],
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.splitlines(), ["event_pad", "hidraw_pad"])
 
     def test_bilingual_docs_exist(self):
         for name in ("GAMING.md", "GAMING.zh.md"):
