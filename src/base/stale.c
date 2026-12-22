@@ -34,6 +34,9 @@
 #ifndef SYS_openat2
 #define SYS_openat2 437 /* include/uapi/asm-generic/unistd.h */
 #endif
+#ifndef FUSE_SUPER_MAGIC
+#define FUSE_SUPER_MAGIC 0x65735546 /* include/uapi/linux/magic.h */
+#endif
 
 /* Bytes of a script, or of a file it loads, searched for the names it loads. */
 enum { TEXT_MAX = 256 * 1024 };
@@ -66,13 +69,17 @@ int base_maps_parse(const char *line, struct base_map *out)
     return 0;
 }
 
-/* 1 on a file system whose files live only in memory: none of them holds an
- * installed file (memfd, /dev/shm and SysV segments live on them too). */
+/* 1 on a file system that never holds installed package files (in-memory
+ * file systems such as memfd, /dev/shm and SysV segments, and FUSE mounts such
+ * as document portals or cloud drives). */
 static int in_memory(int fd)
 {
-    static const unsigned long kinds[] = { TMPFS_MAGIC, RAMFS_MAGIC, HUGETLBFS_MAGIC, SECRETMEM_MAGIC };
+    static const unsigned long kinds[] = {
+        TMPFS_MAGIC, RAMFS_MAGIC, HUGETLBFS_MAGIC, SECRETMEM_MAGIC, FUSE_SUPER_MAGIC,
+    };
     struct statfs fs;
-    if (fstatfs(fd, &fs) < 0) return -1;
+    if (fstatfs(fd, &fs) < 0)
+        return errno == EACCES || errno == EPERM || errno == ENOTCONN || errno == ESTALE ? 1 : -1;
     for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++)
         if ((unsigned long)fs.f_type == kinds[i]) return 1;
     return 0;
@@ -92,10 +99,15 @@ static int open_in_root(int root, const char *path, int flags)
     return fd < 0 ? -1 : (int)fd;
 }
 
-/* Nothing at a path in a process's root. */
-static int absent(int error)
+/* Why a path lookup or read on one process/argument does not abort the scan:
+ * 1: nothing at that path in the process's root; 2: inaccessible (for example
+ * a user-private FUSE mount such as the document portal, which refuses even
+ * root with EACCES, or a restricted proc/userns entry); 0: a real error. */
+static int path_skip(int error)
 {
-    return error == ENOENT || error == ENOTDIR || error == ELOOP;
+    if (error == ENOENT || error == ENOTDIR || error == ELOOP) return 1;
+    if (error == EACCES || error == EPERM || error == ENOTCONN || error == ESTALE) return 2;
+    return 0;
 }
 
 /* Up to size - 1 bytes of dir/name, or with name NULL of the regular file dir
@@ -174,17 +186,22 @@ int base_files_equal(const char *a, const char *b)
 static int replaced(int root, int had, const char *path, int deleted, int content)
 {
     struct stat was, is;
-    int skip = fstat(had, &was) < 0 ? -1 : S_ISREG(was.st_mode) ? in_memory(had) : 1;
+    int skip = fstat(had, &was) < 0 ? (path_skip(errno) ? 1 : -1) : S_ISREG(was.st_mode) ? in_memory(had) : 1;
     if (skip) return skip < 0 ? -1 : 0;
     int unlinked = deleted || was.st_nlink == 0;
     int now = open_in_root(root, path, O_PATH), rc;
     /* Nothing there: removed if the file lost its name; else the path is not
-     * one in this root (a chroot inside the process's mount namespace). */
-    if (now < 0) return absent(errno) ? unlinked : -1;
-    if (fstat(now, &is) < 0) rc = -1;
+     * one in this root (a chroot inside the process's mount namespace). An
+     * inaccessible path (e.g. a private FUSE mount) is left alone. */
+    if (now < 0) {
+        int s = path_skip(errno);
+        return s == 1 ? unlinked : s ? 0 : -1;
+    }
+    if (fstat(now, &is) < 0) rc = path_skip(errno) ? 0 : -1;
     else if (is.st_dev == was.st_dev && is.st_ino == was.st_ino) rc = unlinked; /* still the nameless file */
     else if (!content) rc = 1;
     else if ((rc = equal_files(had, now, &was, &is)) >= 0) rc = !rc;
+    else if (path_skip(errno) == 2) rc = 0;
     int error = errno;
     close(now);
     errno = error;
@@ -216,7 +233,7 @@ static int map_line(const char *line, size_t len, void *arg)
     /* fs/proc/base.c dname_to_vma_addr: no leading zeros, unlike maps. */
     snprintf(name, sizeof name, "map_files/%lx-%lx", m.start, m.end);
     int had = openat(p->dir, name, O_PATH | O_CLOEXEC);
-    if (had < 0) return errno == ENOENT ? 0 : -1; /* the area is gone */
+    if (had < 0) return path_skip(errno) ? 0 : -1; /* the area is gone or restricted */
     int rc = replaced(p->root, had, p->path, m.deleted, 0), error = errno;
     close(had);
     errno = error;
@@ -258,8 +275,10 @@ static int loads_changed(int dir, const char *skip, const struct timespec *start
     int fd = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC), rc = 0;
     DIR *d = fd < 0 ? NULL : fdopendir(fd);
     if (!d) {
+        int error = errno;
         if (fd >= 0) close(fd);
-        return -1;
+        errno = error;
+        return path_skip(error) ? 0 : -1;
     }
     while (!rc) {
         errno = 0;
@@ -271,7 +290,7 @@ static int loads_changed(int dir, const char *skip, const struct timespec *start
         if (text && !memmem(text, len, e->d_name, stem)) continue;
         struct stat st;
         int f = openat(dir, e->d_name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-        if (f < 0 || fstat(f, &st) < 0) rc = errno == ENOENT ? 0 : -1;
+        if (f < 0 || fstat(f, &st) < 0) rc = path_skip(errno) ? 0 : -1;
         else if (!S_ISREG(st.st_mode)) rc = 0;
         else if (later(&st.st_ctim, start))
             rc = snprintf(out, size, "%s", e->d_name) < (int)size ? 1 : (errno = ENAMETOOLONG, -1);
@@ -280,7 +299,7 @@ static int loads_changed(int dir, const char *skip, const struct timespec *start
              * head has a NUL: an ELF header does). */
             ssize_t n = read_some(f, NULL, scratch, 513);
             if (n >= 0 && !memchr(scratch, '\0', (size_t)n)) n = read_some(f, NULL, scratch, TEXT_MAX + 1);
-            rc = n < 0 ? -1 : memchr(scratch, '\0', (size_t)n) ? 0 :
+            rc = n < 0 ? (path_skip(errno) ? 0 : -1) : memchr(scratch, '\0', (size_t)n) ? 0 :
                  loads_changed(dir, skip, start, scratch, (size_t)n, NULL, out, size);
         }
         int saved = errno;
@@ -301,8 +320,10 @@ static int holds_deleted(int dir, const char *path)
     int fds = openat(dir, "fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC), rc = 0;
     DIR *d = fds < 0 ? NULL : fdopendir(fds);
     if (!d) {
+        int error = errno;
         if (fds >= 0) close(fds);
-        return errno == ENOENT ? 0 : -1;
+        errno = error;
+        return path_skip(error) ? 0 : -1;
     }
     size_t len = strlen(path);
     while (!rc) {
@@ -338,9 +359,10 @@ static int script_stale(struct pid_scan *p)
     for (; a < args + n; a += strlen(a) + 1) {
         if (a[0] != '/') continue;
         if ((fd = open_in_root(p->root, a, O_PATH)) < 0) {
-            if (!absent(errno)) return -1;
+            int s = path_skip(errno);
+            if (!s) return -1;
             /* Gone: a removed script only if the process still has it open. */
-            if ((rc = holds_deleted(p->dir, a)) != 0) break;
+            if (s == 1 && (rc = holds_deleted(p->dir, a)) != 0) break;
             continue;
         }
         ssize_t got = fstat(fd, &st) < 0 ? -1 : S_ISREG(st.st_mode) ? read_some(fd, NULL, head, sizeof head) : 0;
@@ -348,7 +370,7 @@ static int script_stale(struct pid_scan *p)
         int error = errno;
         close(fd);
         fd = -1;
-        if (got < 0) { errno = error; return -1; }
+        if (got < 0 && !path_skip(error)) { errno = error; return -1; }
     }
     if (rc || fd < 0) goto done;
     if ((rc = in_memory(fd)) != 0) { rc = rc < 0 ? -1 : 0; goto done; } /* not an installed file */
@@ -361,11 +383,11 @@ static int script_stale(struct pid_scan *p)
     start.tv_nsec = (long)(stat.ticks % hz * 1000000000ULL / hz);
     if (later(&st.st_ctim, &start)) { rc = 1; goto done; }
     if ((len = read_some(fd, NULL, text, sizeof text)) < 0 || base_path_parent(a, dir, sizeof dir) < 0) {
-        rc = -1;
+        rc = len < 0 && path_skip(errno) ? 0 : -1;
         goto done;
     }
     int at = open_in_root(p->root, dir, O_PATH | O_DIRECTORY);
-    if (at < 0) { rc = -1; goto done; }
+    if (at < 0) { rc = path_skip(errno) ? 0 : -1; goto done; }
     /* Nothing in the directory changed after the start: nothing to search. */
     const char *self = strrchr(a, '/') + 1;
     rc = loads_changed(at, self, &start, NULL, 0, NULL, name, sizeof name);
@@ -439,7 +461,7 @@ out:;
     if (had >= 0) close(had);
     if (p.root >= 0) close(p.root);
     if (p.dir >= 0) close(p.dir);
-    if (rc < 0 && (error == ENOENT || error == ESRCH)) return 0;
+    if (rc < 0 && (error == ENOENT || error == ESRCH || path_skip(error) == 2)) return 0;
     errno = error;
     return rc;
 }

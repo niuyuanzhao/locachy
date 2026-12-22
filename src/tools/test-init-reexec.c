@@ -134,6 +134,10 @@ static void record_test(void)
     power_fds[0] = pw[0];
     power_subscribed = 1;
     power_listen_fd = -1;
+    free(services);
+    services = calloc(1, sizeof *services);
+    nservices = 1;
+    services[0] = (struct service){ .name = "jobs", .pid = 5151, .tree = 5151, .state = SERVICE_RUNNING, .live = 1 };
 
     char *text = NULL;
     size_t len = 0;
@@ -143,7 +147,8 @@ static void record_test(void)
     reexec_save(out);
     CHECK(fclose(out) == 0 && text && len > 0);
     CHECK(text && strstr(text, "g.blank_tried=1\n") && strstr(text, "g.direct_dark=1\n") &&
-          strstr(text, "g.shared_dark=0\n") && strstr(text, "g.lock_in_dark=1\n"));
+          strstr(text, "g.shared_dark=0\n") && strstr(text, "g.lock_in_dark=1\n") &&
+          strstr(text, "sv.0.name=jobs\n") && strstr(text, "sv.0.pid=5151\n") && strstr(text, "sv.0.tree=5151\n"));
     const int want[] = { sv[0], sv[1], kb[0], kb[1], pt, pw[0] };
     for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
         int found = 0;
@@ -182,7 +187,12 @@ static void record_test(void)
     CHECK(next_cgroup == 9 && !strcmp(swap_dev, "/dev/dm-1") && desktop_generation == 1ULL << 40);
     CHECK(!strcmp(upd.restarted, "network,drives"));
     CHECK(power_fds[0] == pw[0] && cloexec(pw[0]) && power_subscribed == 1 && power_listen_fd == -1);
+    CHECK(rx.nservices == 1 && !strcmp(rx.services[0].name, "jobs") && rx.services[0].pid == 5151 &&
+          rx.services[0].tree == 5151);
     CHECK(locker.pid == 0); /* not running: not in the record */
+    free(services);
+    services = NULL;
+    nservices = 0;
     /* A descriptor the record names that is not open here. */
     int gone = dup(kb[1]);
     close(gone);
@@ -256,8 +266,11 @@ static void check_test(void)
     int before = failed;
     rooted = 1;
     upd.state = UPDATE_WAITING_INIT;
-    child_done(UPDATE_CHILD_CHECK, 0, 0, REEXEC_MAGIC " 2 3\n");
-    CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "reads state records 2 to 3"));
+    child_done(UPDATE_CHILD_CHECK, 0, 0, REEXEC_MAGIC " 3 4\n");
+    CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "reads state records 3 to 4"));
+    upd.state = UPDATE_WAITING_INIT;
+    child_done(UPDATE_CHILD_CHECK, 0, 0, REEXEC_MAGIC " 1 1\n");
+    CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "reads state records 1 to 1"));
     upd.state = UPDATE_WAITING_INIT;
     child_done(UPDATE_CHILD_CHECK, 1 << 8, 0, "Illegal instruction\n");
     CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "did not run: status 1: Illegal instruction"));
@@ -267,13 +280,25 @@ static void check_test(void)
 
     frames_setup();
     tasks[2].f[0].nkbd = 1;
+    /* A service running in a cgroup of its own (e.g. locachy-jobs in
+     * /locachy-jobs/service) must cross via sv.* rather than blocking re-exec. */
+    mkdir(PROC_ROOT, 0755);
+    mkdir(PROC_ROOT "/5151", 0755);
+    put(PROC_ROOT "/5151/cgroup", "0::/locachy-jobs/service\n");
+    free(services);
+    services = calloc(1, sizeof *services);
+    nservices = 1;
+    services[0] = (struct service){ .name = "jobs", .pid = 5151, .tree = 5151, .state = SERVICE_RUNNING, .live = 1 };
     upd.state = UPDATE_WAITING_INIT;
-    child_done(UPDATE_CHILD_CHECK, 0, 0, REEXEC_MAGIC " 1 1\n");
+    child_done(UPDATE_CHILD_CHECK, 0, 0, REEXEC_MAGIC " 1 2\n");
     CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "cannot run " INIT_PATH));
     CHECK(getenv(REEXEC_ENV) == NULL && getenv(REEXEC_EXE_ENV) == NULL && nhanded >= 4);
     CHECK(old_at_exec >= 0 && fcntl(old_at_exec, F_GETFD) < 0 && errno == EBADF);
     CHECK(cloexec(sv[0]) && cloexec(sv[1]) && cloexec(kb[0]) && cloexec(pt) && cloexec(pw[0]));
-    verdict(before, "check: record versions compared, a failed check and a failed execve leave process 1 as it was");
+    free(services);
+    services = NULL;
+    nservices = 0;
+    verdict(before, "check: record versions compared, self-relocated services do not block re-exec, and a failed execve leaves process 1 as it was");
 }
 
 static void state_file_test(void)
@@ -309,7 +334,13 @@ static void state_file_test(void)
     update_publish(NULL);
     base_read_text(UPDATE_STATE, text, sizeof text);
     CHECK(!strcmp(text, "state=idle\nrestarted=\nstale_programs=\nblockers=\nerror=\n"));
-    verdict(before, "state file: plain KEY=VALUE lines the UI reads back, written atomically and only when they change");
+    CHECK(stat(UPDATE_STATE, &a) == 0);
+    /* A new completed scan with identical idle output still refreshes UPDATE_STATE. */
+    snprintf(upd.child_out, sizeof upd.child_out, "kernel 0 0 6.1 6.1\ninit 0 0\nend 0 0\n");
+    update_scan_done(1, "status 0", base_monotonic_ms());
+    update_publish(NULL);
+    CHECK(stat(UPDATE_STATE, &b) == 0 && a.st_ino != b.st_ino);
+    verdict(before, "state file: plain KEY=VALUE lines the UI reads back, written atomically, refreshed after each scan and otherwise only on change");
 }
 
 static void blockers_test(void)

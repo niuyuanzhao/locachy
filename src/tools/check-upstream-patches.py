@@ -9,7 +9,7 @@ Two modes:
   --build-package TARGET   Inside an Arch Linux container, lock, build with
                            makepkg, install, and smoke-test one target:
                            libinput-pair, labwc-locachy, libmupdf, libpaper,
-                           or gamescope.
+                           libva-intel-driver, or gamescope.
 """
 
 import argparse
@@ -48,6 +48,9 @@ BUILD_TARGETS = {
     ],
     "libpaper": [
         ("libpaper", ["bash", str(SOURCE / "tools/test-libpaper.sh"), "{out}"]),
+    ],
+    "libva-intel-driver": [
+        ("libva-intel-driver", ["bash", str(SOURCE / "tools/test-libva-intel-driver.sh"), "{out}"]),
     ],
     "gamescope": [
         ("gamescope", ["bash", str(SOURCE / "tools/test-gamescope.sh"), "{out}"]),

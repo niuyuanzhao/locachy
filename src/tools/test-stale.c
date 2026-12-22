@@ -24,6 +24,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -497,6 +498,46 @@ static void scan_cases(void)
     errno = 0;
     CHECK(stale_scan(at("proc-nobtime"), collect, NULL) < 0 && errno == EPROTO);
     verdict(before, "the callback stops the scan (ECANCELED); no tree (ENOENT) or no btime (EPROTO) fails it");
+
+    /* Permission-denied isolation: an inaccessible argument (simulating a
+     * user-private FUSE mount such as the document portal) or restricted
+     * process entry must not abort the rest of the /proc scan, whereas an
+     * unreadable proc_root itself still fails with EACCES. */
+    before = failures;
+    put(at("host/private/secret.txt"), "private\n");
+    if (chmod(at("host/private"), 0000) < 0) die("chmod private");
+    n = args(cmd, sizeof cmd, "python3", at("host/private/secret.txt"), at("host/scripts/s-changed/run.sh"), (char *)NULL);
+    pid_t s_private_arg = script_process(29, cmd, n, ticks, "0::/svc-privarg\n");
+    pid_t p_locked = process(30, "/", at("host/bin/same"), "0::/svc-locked\n", "");
+    if (chmod(at("proc/%d", (int)p_locked), 0000) < 0) die("chmod locked pid");
+    if (base_mkdir_p(at("proc-denied"), 0755) < 0 || chmod(at("proc-denied"), 0000) < 0) die("chmod proc-denied");
+    pid_t parent = getpid();
+    pid_t helper = fork();
+    if (helper == 0) {
+        if (geteuid() == 0 && (setgid(65534) < 0 || setuid(65534) < 0)) _exit(2);
+        nhits = 0;
+        errno = 0;
+        int rc = stale_scan(at("proc"), collect, NULL);
+        int err1 = errno;
+        /* parent's own proc/<parent> fixture is no longer self in the child. */
+        int ok = rc == 12 && hit_of(parent) != NULL && hit_of(s_private_arg) != NULL &&
+                 hit_of(deleted) != NULL && hit_of(p_locked) == NULL;
+        errno = 0;
+        int rc2 = stale_scan(at("proc-denied"), collect, NULL);
+        int err2 = errno;
+        ok &= rc2 < 0 && err2 == EACCES;
+        if (!ok)
+            printf("    helper: rc=%d err1=%d priv=%d del=%d lock=%d parent=%d rc2=%d err2=%d\n",
+                   rc, err1, hit_of(s_private_arg) != NULL, hit_of(deleted) != NULL,
+                   hit_of(p_locked) != NULL, hit_of(parent) != NULL, rc2, err2);
+        _exit(ok ? 0 : 1);
+    }
+    int st = 0;
+    CHECK(helper > 0 && waitpid(helper, &st, 0) == helper && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    (void)chmod(at("host/private"), 0755);
+    (void)chmod(at("proc/%d", (int)p_locked), 0755);
+    (void)chmod(at("proc-denied"), 0755);
+    verdict(before, "EACCES on one process or private/FUSE argument is skipped without aborting the scan; unreadable /proc still fails");
     if (mem >= 0) close(mem);
 }
 

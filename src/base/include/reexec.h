@@ -30,7 +30,7 @@
 #define REEXEC_ENV "LOCACHY_REEXEC_FD"
 #define REEXEC_EXE_ENV "LOCACHY_REEXEC_EXE_FD"
 #define REEXEC_MAGIC "locachy-reexec"
-#define REEXEC_VERSION 1     /* what this image writes */
+#define REEXEC_VERSION 2     /* what this image writes (v2 adds running services sv.*) */
 #define REEXEC_VERSION_MIN 1 /* the oldest record it reads */
 
 struct reexec_field {

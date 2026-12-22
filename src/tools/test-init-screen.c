@@ -761,10 +761,10 @@ static void one_screen(void)
     puts("PASS a focused screen home does not show: the built-in panel, else the first home shows; never all");
 }
 
-/* extdisplay holding a live link on the screen: the idle lock waits; run
- * out meanwhile, it comes once no screen shows the link (the cable out, the
- * program gone, home), whatever input came since. lock_argv names no
- * program here, so the lock is seen asked for by its log line. */
+/* extdisplay open on the screen (waiting/lobby or linked): the idle lock waits;
+ * if lock_after ran out meanwhile, it locks immediately (no grace) once
+ * extdisplay exits or leaves the screen, whatever input came since. lock_argv
+ * names no program here, so the lock is seen asked for by its log line. */
 static void idle_link(void)
 {
     char *lock_program = lock_argv[0];
@@ -775,20 +775,74 @@ static void idle_link(void)
     assert(do_open(-1, argv) == 0);
     home_wait(argv);
     assert(places[0].task == &tasks[0] && !ext->frozen);
-    holding = ext->cgroup;
+    /* Waiting/lobby state (not yet linked): idle lock is already deferred,
+     * while live-link-only guards (held_in_front(0)) stay off so Super+Esc works. */
     lock_after = 2;
     lock_due = 0;
     active_at = base_monotonic_ms() - 2500;
     said[0] = 0;
-    assert(held_in_front() && idle_tick(base_monotonic_ms()) == 0 && lock_due && !strstr(said, "not locking"));
-    assert(idle_lock_at() < 0); /* nothing to wake up for while the link holds the screen */
+    assert(!held_in_front(0) && held_in_front(1));
+    assert(idle_tick(base_monotonic_ms()) == 0 && lock_due && !strstr(said, "not locking"));
+    assert(idle_lock_at() < 0); /* nothing to wake up for while extdisplay stays open */
     input_seen(); /* the input path: due stays due */
     assert(lock_due && idle_tick(base_monotonic_ms()) == 0 && idle_lock_at() < 0);
-    holding = NULL; /* the cable out: the program reports hold 0 */
-    assert(!held_in_front() && idle_lock_at() == 0);
-    assert(idle_tick(base_monotonic_ms()) == 1 && !lock_due && strstr(said, "not locking"));
-    puts("PASS a live link on the screen holds the idle lock off; run out meanwhile, it locks once the link ends, input since or not");
+    /* Exiting extdisplay from waiting/lobby locks immediately with zero grace. */
+    gone(ext);
+    assert(places[0].task == NULL && !lock_due && lock_grace_until < 0 && strstr(said, "not locking"));
+    puts("PASS opening extdisplay defers idle lock even while waiting; exiting locks immediately if idle ran out");
 
+    /* Live link -> disconnect back to lobby keeps idle lock deferred until exit;
+     * same-pass expiry without prior idle_tick still latches on gone() and end_task(). */
+    ext = task(0, "extdisplay");
+    assert(do_open(-1, argv) == 0);
+    home_wait(argv);
+    holding = ext->cgroup;
+    lock_due = 0;
+    active_at = base_monotonic_ms() - 2500;
+    said[0] = 0;
+    assert(held_in_front(0) && held_in_front(1) && idle_tick(base_monotonic_ms()) == 0 && lock_due && !strstr(said, "not locking"));
+    holding = NULL; /* disconnected back to lobby: extdisplay is still open */
+    assert(!held_in_front(0) && held_in_front(1) && idle_lock_at() < 0);
+    assert(idle_tick(base_monotonic_ms()) == 0 && lock_due && !strstr(said, "not locking"));
+    go_home(0);
+    assert(places[0].task == NULL && !lock_due && lock_grace_until < 0 && strstr(said, "not locking"));
+    puts("PASS disconnecting back to the extdisplay lobby keeps idle lock deferred until leaving extdisplay");
+
+    /* Same-pass expiry on gone() without a prior idle_tick(). */
+    ext = task(0, "extdisplay");
+    assert(do_open(-1, argv) == 0);
+    home_wait(argv);
+    lock_due = 0;
+    active_at = base_monotonic_ms() - 2500;
+    said[0] = 0;
+    gone(ext);
+    assert(places[0].task == NULL && !lock_due && lock_grace_until < 0 && strstr(said, "not locking"));
+
+    /* Same-pass expiry on end_task() without a prior idle_tick(). */
+    ext = task(0, "extdisplay");
+    assert(do_open(-1, argv) == 0);
+    home_wait(argv);
+    lock_due = 0;
+    active_at = base_monotonic_ms() - 2500;
+    said[0] = 0;
+    end_task(&tasks[0]);
+    assert(places[0].task == NULL && !lock_due && lock_grace_until < 0 && strstr(said, "not locking"));
+
+    /* Exiting extdisplay before lock_after elapses does NOT lock. */
+    ext = task(0, "extdisplay");
+    assert(do_open(-1, argv) == 0);
+    home_wait(argv);
+    lock_due = 0;
+    active_at = base_monotonic_ms();
+    said[0] = 0;
+    gone(ext);
+    assert(places[0].task == NULL && !lock_due && !strstr(said, "not locking"));
+    puts("PASS same-pass expiry latches on exit/kill without prior idle_tick; exiting before timeout does not lock");
+
+    /* Linked extdisplay: home from a live link latches and keeps the link thawed. */
+    ext = task(0, "extdisplay");
+    assert(do_open(-1, argv) == 0);
+    home_wait(argv);
     holding = ext->cgroup;
     active_at = base_monotonic_ms() - 2500;
     assert(idle_tick(base_monotonic_ms()) == 0 && lock_due);
@@ -812,8 +866,8 @@ static void idle_link(void)
     assert(strstr(said, "not locking") && !lock_due);
     puts("PASS input in the same pass as home does not cancel a run-out idle lock");
 
-    /* Home's screen, the link behind it: the idle lock as ever. */
-    assert(!held_in_front());
+    /* Home's screen, extdisplay behind it: the idle lock as ever. */
+    assert(!held_in_front(0) && !held_in_front(1));
     active_at = base_monotonic_ms() - 2500;
     said[0] = 0;
     assert(idle_tick(base_monotonic_ms()) == 1 && strstr(said, "no input for 2 s: locking"));
@@ -821,7 +875,7 @@ static void idle_link(void)
     home_wait(argv);
     holding = ext->cgroup;
     /* While focused on a live link, K_HOME does not exit to home. */
-    assert(held_in_front() && frame_holding(focused()));
+    assert(held_in_front(0) && frame_holding(focused()));
     go_home(0);
     assert(places[0].task == NULL); /* direct go_home helper works */
     assert(do_open(-1, argv) == 0);
@@ -856,7 +910,25 @@ static void idle_link(void)
     assert(places[0].task == NULL);
     puts("PASS live link suppresses init Home/Search/Lock/Ctrl+Alt+Del while held and restores them after release");
 
-    assert(do_open(-1, argv) == 0);
+    /* Multi-screen: going home on another screen does not lock while extdisplay stays open. */
+    reset(2, 0, 0);
+    ext = task(0, "extdisplay");
+    struct frame *term = task(1, "term");
+    char *term_argv[] = { "term", NULL };
+    assert(do_open(0, argv) == 0 && do_open(1, term_argv) == 0);
+    assert(places[0].task == &tasks[0] && places[1].task == &tasks[1] && term->screens);
+    lock_after = 2;
+    lock_due = 0;
+    active_at = base_monotonic_ms() - 2500;
+    assert(idle_tick(base_monotonic_ms()) == 0 && lock_due);
+    said[0] = 0;
+    go_home(1);
+    assert(places[1].task == NULL && lock_due && !strstr(said, "not locking"));
+    go_home(0);
+    assert(places[0].task == NULL && !lock_due && strstr(said, "not locking"));
+    puts("PASS multi-screen: going home on another screen does not lock while extdisplay stays open");
+
+    assert(do_open(0, argv) == 0);
     home_wait(argv);
     active_at = base_monotonic_ms();
     said[0] = 0;
@@ -905,10 +977,10 @@ static void idle_power(void)
     struct frame *ext = task(0, "extdisplay");
     char *argv[] = { "extdisplay", NULL };
     assert(do_open(-1, argv) == 0);
-    assert(ext->screens && !held_in_front() && idle_blank_at() < 0);
+    assert(ext->screens && !held_in_front(0) && held_in_front(1) && idle_blank_at() < 0);
     holding = ext->cgroup;
     assert(idle_tick(base_monotonic_ms()) == 0);
-    assert(held_in_front() && power_offs == 0 && !(blank_state & BLANK_DIRECT));
+    assert(held_in_front(0) && power_offs == 0 && !(blank_state & BLANK_DIRECT));
     go_home(0);
     assert(!ext->frozen);
     holding = NULL;

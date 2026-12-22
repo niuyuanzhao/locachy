@@ -47,6 +47,7 @@ struct extdisplay_decoder {
     VAConfigID vpp_cfg;
     VAContextID vpp_ctx;
     uint32_t vpp_gen; /* zero until every slot and its context are initialized */
+    uint32_t vpp_cs_mask; /* bit 0: BT.601, bit 1: BT.709 (0 = driver did not report) */
 #endif
 };
 int extdisplay_vaapi_init(int render_fd, unsigned *hw_caps)
@@ -267,6 +268,7 @@ static void destroy_vpp_resources(struct extdisplay_decoder *d)
         d->vpp_modifier[i] = 0;
     }
     d->vpp_gen = 0;
+    d->vpp_cs_mask = 0;
 }
 
 /* The memory type a linear one-plane DRM PRIME buffer is imported as, for a VPP
@@ -399,6 +401,22 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
             destroy_vpp_resources(d);
             if (!import) goto disable_dmabuf;
         }
+        VAProcColorStandardType in_cs[VAProcColorStandardCount];
+        VAProcColorStandardType out_cs[VAProcColorStandardCount];
+        VAProcPipelineCaps caps = {
+            .input_color_standards = in_cs,
+            .num_input_color_standards = VAProcColorStandardCount,
+            .output_color_standards = out_cs,
+            .num_output_color_standards = VAProcColorStandardCount,
+        };
+        d->vpp_cs_mask = 0;
+        if (vaQueryVideoProcPipelineCaps(va_disp, d->vpp_ctx, NULL, 0, &caps) == VA_STATUS_SUCCESS &&
+            caps.input_color_standards) {
+            for (unsigned i = 0; i < caps.num_input_color_standards; i++) {
+                if (caps.input_color_standards[i] == VAProcColorStandardBT601) d->vpp_cs_mask |= 1u;
+                else if (caps.input_color_standards[i] == VAProcColorStandardBT709) d->vpp_cs_mask |= 2u;
+            }
+        }
         if (++vpp_gen_seq == 0) vpp_gen_seq = 1;
         d->vpp_gen = vpp_gen_seq;
     }
@@ -406,8 +424,18 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
     VASurfaceID dst = d->vpp_surf[slot];
     VAProcColorStandardType cs = d->ready->colorspace == AVCOL_SPC_BT709
         ? VAProcColorStandardBT709 : VAProcColorStandardBT601;
+    uint32_t cs_bit = cs == VAProcColorStandardBT709 ? 2u : 1u;
+    /* Honor the driver's advertised VPP input color standards: if a driver only
+     * reports BT.601, fall back to CPU swscale rather than miscoloring BT.709. */
+    if (d->vpp_cs_mask && !(d->vpp_cs_mask & cs_bit)) goto disable_dmabuf;
+    /* Crop explicitly to the visible frame: FFmpeg allocates VA decode surfaces
+     * at 16-aligned coded dimensions, and without surface_region legacy VA VPP
+     * resamples the padded coded surface into the visible output. */
+    VARectangle region = { .x = 0, .y = 0, .width = (uint16_t)d->width, .height = (uint16_t)d->height };
     VAProcPipelineParameterBuffer param = {
         .surface = src,
+        .surface_region = &region,
+        .output_region = &region,
         .surface_color_standard = cs,
         .output_color_standard = cs,
         .input_color_properties = {

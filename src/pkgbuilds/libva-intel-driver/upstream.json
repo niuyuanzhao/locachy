@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "name": "libva-intel-driver",
+  "package": "libva-intel-driver",
+  "provider": "arch-gitlab",
+  "repository": "https://gitlab.archlinux.org/archlinux/packaging/packages/libva-intel-driver.git",
+  "api": "https://gitlab.archlinux.org/api/v4/projects/archlinux%2Fpackaging%2Fpackages%2Flibva-intel-driver",
+  "patch_revision": 1,
+  "adapter": "adapter.sh",
+  "inputs": ["vpp-bt709.patch"],
+  "source_directory": "libva-intel-driver",
+  "gate": "libva-intel-driver-vpp-bt709-smoke-v1",
+  "jobserver": "ninja"
+}

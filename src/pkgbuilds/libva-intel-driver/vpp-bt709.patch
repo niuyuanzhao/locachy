@@ -1,0 +1,86 @@
+--- a/src/i965_drv_video.c
++++ b/src/i965_drv_video.c
+@@ -7030,10 +7030,14 @@
+
+ static VAProcColorStandardType vpp_input_color_standards[VAProcColorStandardCount] = {
+ 	VAProcColorStandardBT601,
++	VAProcColorStandardBT709,
++	VAProcColorStandardSMPTE240M,
+ };
+
+ static VAProcColorStandardType vpp_output_color_standards[VAProcColorStandardCount] = {
+ 	VAProcColorStandardBT601,
++	VAProcColorStandardBT709,
++	VAProcColorStandardSMPTE240M,
+ };
+
+ VAStatus i965_QueryVideoProcPipelineCaps(
+@@ -7051,9 +7055,9 @@
+ 	pipeline_cap->filter_flags = 0;
+ 	pipeline_cap->num_forward_references = 0;
+ 	pipeline_cap->num_backward_references = 0;
+-	pipeline_cap->num_input_color_standards = 1;
++	pipeline_cap->num_input_color_standards = 3;
+ 	pipeline_cap->input_color_standards = vpp_input_color_standards;
+-	pipeline_cap->num_output_color_standards = 1;
++	pipeline_cap->num_output_color_standards = 3;
+ 	pipeline_cap->output_color_standards = vpp_output_color_standards;
+
+ 	for (i = 0; i < num_filters; i++) {
+--- a/src/i965_post_processing.c
++++ b/src/i965_post_processing.c
+@@ -5872,6 +5872,21 @@
+ 	return pp_index;
+ }
+
++static unsigned int
++i965_color_standard_to_flag(VAProcColorStandardType standard, unsigned int filter_flags)
++{
++	switch (standard) {
++	case VAProcColorStandardBT709:
++		return VA_SRC_BT709;
++	case VAProcColorStandardSMPTE240M:
++		return VA_SRC_SMPTE_240;
++	case VAProcColorStandardBT601:
++		return VA_SRC_BT601;
++	default:
++		return filter_flags & VA_SRC_COLOR_MASK;
++	}
++}
++
+ static VAStatus
+ i965_proc_picture_fast(VADriverContextP ctx,
+ 					   struct i965_proc_context *proc_context, struct proc_state *proc_state)
+@@ -5939,7 +5954,9 @@
+
+ 	src_surface.base  = &src_obj_surface->base;
+ 	src_surface.type  = I965_SURFACE_TYPE_SURFACE;
+-	src_surface.flags = I965_SURFACE_FLAG_FRAME;
++	src_surface.flags = I965_SURFACE_FLAG_FRAME |
++						i965_color_standard_to_flag(pipeline_param->surface_color_standard,
++													pipeline_param->filter_flags);
+
+ 	if (pp_ops & PP_OP_DEINTERLACE) {
+ 		filter_flags |= !(deint_params->flags & VA_DEINTERLACING_BOTTOM_FIELD) ?
+@@ -6093,7 +6110,9 @@
+
+ 	src_surface.base = (struct object_base *)obj_surface;
+ 	src_surface.type = I965_SURFACE_TYPE_SURFACE;
+-	src_surface.flags = proc_frame_to_pp_frame[pipeline_param->filter_flags & 0x3];
++	src_surface.flags = proc_frame_to_pp_frame[pipeline_param->filter_flags & 0x3] |
++						i965_color_standard_to_flag(pipeline_param->surface_color_standard,
++													pipeline_param->filter_flags);
+
+ 	VASurfaceID out_surface_id = VA_INVALID_ID;
+ 	if (obj_surface->fourcc != VA_FOURCC_NV12) {
+@@ -6136,7 +6155,9 @@
+
+ 		src_surface.base = (struct object_base *)obj_surface;
+ 		src_surface.type = I965_SURFACE_TYPE_SURFACE;
+-		src_surface.flags = proc_frame_to_pp_frame[pipeline_param->filter_flags & 0x3];
++		src_surface.flags = proc_frame_to_pp_frame[pipeline_param->filter_flags & 0x3] |
++							i965_color_standard_to_flag(pipeline_param->surface_color_standard,
++														pipeline_param->filter_flags);
+ 	}
+
+ 	if (pipeline_param->surface_region) {

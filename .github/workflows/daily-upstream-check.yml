@@ -95,6 +95,7 @@ jobs:
                 test-libinput.py \
                 test-libinput-tools.py \
                 test-libpaper.py \
+                test-libva-intel-driver.py \
                 test-gamescope.py \
                 test-upstream.py \
                 test-gate-errors.py \
@@ -128,6 +129,7 @@ jobs:
           - labwc-locachy
           - libmupdf
           - libpaper
+          - libva-intel-driver
           - gamescope
     steps:
       - name: Checkout repository
