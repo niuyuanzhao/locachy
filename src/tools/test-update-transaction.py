@@ -467,6 +467,10 @@ class UpdateTransaction(unittest.TestCase):
                 config = Path(command[command.index("--config") + 1]).read_text()
                 self.assertLess(config.index("[locachy-validated]"), config.index("[extra]"))
                 self.assertIn("file://", config)
+                # Taken from the private directory by pacman itself, not by its download user, which cannot read it;
+                # what is downloaded still goes to the host's own cache, the first one.
+                self.assertIn(f"\nCacheDir = /var/cache/pacman/pkg/\nCacheDir = {private.parent / 'repo'}\n", config)
+                self.assertLess(config.index("CacheDir"), config.index("[locachy-validated]"))
                 self.assertTrue("-Su" in command or "-Sup" in command)
                 self.assertNotIn("-Syu", command)
                 self.assertNotIn("-y", command)
@@ -2393,6 +2397,16 @@ class UnmanagedClosureAndPruning(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             self.assertEqual(tx._unmanaged_in_root(str(target), str(plan_path)), 0)
         self.assertEqual(buf.getvalue().splitlines(), ["local-rt-impl", "old-compat"])
+
+        # A package the batch builds stays with what it needs although nothing declares it (a driver of
+        # the machine's earlier graphics card): the host gets it, and its own check looks for it here.
+        self.write_local_pkg(target, "local-pkg", "1-2", depends=("local-rt>=1",))
+        undeclared = tx.snapshot(self.root / "rec", sync, conf, "h", {"local-pkg": {"baseline_dir": str(recipe)}},
+                                 missing=["declared-new"], keep_roots=["base"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(tx._unmanaged_in_root(str(target), str(Path(undeclared["directory"]) / "plan.json")), 0)
+        self.assertEqual(buf.getvalue().splitlines(), ["old-compat"])
 
         # Without keep_roots in plan.json, unmanaged-in-root prints nothing (backward compatible).
         legacy_plan = self.root / "legacy-plan.json"

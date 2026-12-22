@@ -1276,15 +1276,21 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
             raise TransactionError("reserved locachy-validated repository already exists")
         if not named or named[0] != "options":
             raise TransactionError("pacman configuration must begin with [options]")
+        # A second cache holds the tested packages: pacman takes them from there, for its download user
+        # (DownloadUser) could not read them in this private directory. They were built here and have no
+        # signature; pacman would download again to look for one (SigLevel), and checks their SHA-256 anyway.
+        caches = ["CacheDir = /var/cache/pacman/pkg/", f"CacheDir = {repo}"]
         for name, block in sections:
             if name == "options":
                 for line in block.splitlines():
                     key, sep, value = line.partition("#")[0].partition("=")
                     if sep and key.strip().lower() == "rootdir" and value.strip() != "/":
                         raise TransactionError("prepared host update cannot change RootDir")
-        validated = f"\n[locachy-validated]\nSigLevel = Optional TrustAll\nServer = {repo.as_uri()}\n\n"
+                    if sep and key.strip().lower() == "cachedir":
+                        caches = caches[-1:]
+        validated = f"\n[locachy-validated]\nSigLevel = Never\nServer = {repo.as_uri()}\n\n"
         config.write_text(locachy_stack.rewrite_pacman_conf_sections(
-            text, drop={"options": ("DBPath",)}, extra_sections=(validated,)), encoding="utf-8")
+            text, drop={"options": ("DBPath",)}, inject_options=caches, extra_sections=(validated,)), encoding="utf-8")
         targets = ["locachy-validated/" + name + "=" + results[name]["version"] for name in sorted(results)]
         # Declared packages the host lacks: tested in the candidates' roots.
         targets += [name for name in data.get("missing", [])
@@ -1547,7 +1553,8 @@ def _unmanaged_in_root(root, plan_path, keep_extra=None):
     keep_roots = plan.get("keep_roots")
     if not keep_roots:
         return 0
-    roots = set(keep_roots) | set(plan.get("missing", ()))
+    # What the batch builds is installed on the host even where nothing declares it: its root keeps it too.
+    roots = {*keep_roots, *plan.get("missing", ()), *plan.get("recipes", ()), *plan.get("aur", ())}
     if keep_extra and (extra_path := Path(keep_extra)).is_file() and not extra_path.is_symlink():
         roots.update(line.strip() for line in extra_path.read_text(encoding="utf-8").splitlines() if line.strip())
     packages, provides_map, _ = locachy_stack.load_local_db_graph(os.path.join(root, "var/lib/pacman/local"))
