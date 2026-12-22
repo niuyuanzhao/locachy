@@ -566,6 +566,7 @@ are checked at once.
 | `labwc-locachy` | Installed headless startup, Wayland and clipboard-guard sockets | Target host-client rebuild; clipboard, restricted clipboard, guard policy and cgroup freezer; inner-edge snapping, bar-corner unit and corner snapping tests, and drop gate |
 | `libmupdf` | Standalone Markdown heading anchors without system `cmark-gfm` | PDF, EPUB and `view-render` |
 | `libpaper` | Repeated init/done, catalog cleanup and XDG ownership | ASan/UBSan with leak detection |
+| `gamescope` | Binary/linkage check, plus headless `ConfigureRequest`/`ConfigureNotify` live-geometry probe when software Vulkan (`vulkan-swrast`) is installed | Headless `1920x1200` `ConfigureRequest` live-geometry and no-op synthetic `ConfigureNotify` probe (requires `vulkan-swrast`) |
 | `libinput` | Raised epoch, `libinput.so` provides, Panasonic circular-pad quirks, link and context creation | Patched upstream circular-scroll litest and pointer VM tests remain separate release checks |
 | `libinput-tools` | CLI commands and helpers, no debug GUI, ELF/runtime dependencies and matching `libinput` release | No separate suite |
 

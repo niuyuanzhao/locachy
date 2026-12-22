@@ -1759,14 +1759,14 @@ class AurProvidesResolution(unittest.TestCase):
             queried_urls.append(url)
             return base_get(url)
 
-        repo_pkgs = {"7zip", "base", "gamescope", "steam", "mangohud"}
+        repo_pkgs = {"7zip", "base", "steam", "mangohud"}
         view = (str(self.root / "pacman.conf"), str(self.root / "merged"), str(src))
         buf = io.StringIO()
         with mock.patch.object(locachy_aur, "pacman_found",
                                side_effect=lambda action, dep, v=(): dep in repo_pkgs), \
              contextlib.redirect_stdout(buf):
             locachy_aur.keys(
-                ["7zip", "base", "gamescope", "gamescope-session-locachy",
+                ["7zip", "base", "gamescope-session-locachy",
                  "gpu-unlock-dkms", "gpu-unlock-firmware", "steam", "mangohud", "real-aur"],
                 view, providers={}, get=get,
             )

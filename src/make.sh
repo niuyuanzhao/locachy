@@ -390,6 +390,7 @@ fi
 # Static musl container helpers: app-init (foreign distro PID 1) and xdg-open.
 [ ! -f "$src/progs/app-init.c" ] || build $MUSL_CC -o "$lib/app-init" "$src/progs/app-init.c" $MUSL_LIB
 build $MUSL_CC -o "$lib/xdg-open" "$src/progs/xdg-open.c" $MUSL_LIB
+build $CC -o "$lib/locachy-net-udev" "$src/progs/net-udev.c" $LIB
 
 # The shared compositor's host clients (Wayland).
 if [ -n "$BASE_WAYLAND" ]; then

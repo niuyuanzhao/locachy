@@ -30,6 +30,10 @@
 #      profile; an invalid one refused
 #  13. the system-sleep hook: NetworkManager asleep before, cards moved and
 #      NetworkManager awake after, the service ended only when it does not wake
+#  14. locachy-net-udev (in init_user_ns when run as root): BPF-filtered
+#      SUBSYSTEM=net udevd drops non-net kernel events, and --relay-host-udev
+#      forwards host-enriched non-net UDEV broadcasts verbatim into locachy-net
+#      while blocking host SUBSYSTEM=net events
 # A check this machine cannot give the precondition of (namespaces of the
 # test's own, a sysfs of its network namespace, a TUN device, an interface
 # rule not installed) is a SKIP line with its reason; the test then exits 77.
@@ -40,6 +44,113 @@ if [ "${LOCACHY_HANDOFF_TEST:-}" != inner ]; then
     rm -rf "$out"
     mkdir -p "$out"
     out=$(cd "$out" && pwd)
+    if [ "$(id -u)" = 0 ] && awk '$1==0 && $2==0 && $3==4294967295 { ok=1 } END { exit !ok }' /proc/self/uid_map 2>/dev/null; then
+        . "$src/tools/base-library.sh"
+        base_for_tests "$out/base-lib-init" || { echo "FAIL base library build for net-udev check"; exit 1; }
+        # shellcheck disable=SC2086
+        command cc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS -I"$src/base/include" -I"$src/base" \
+            -o "$out/locachy-net-udev-init" "$src/progs/net-udev.c" $BASE_TEST_LINK || {
+            echo "FAIL build locachy-net-udev"; exit 1
+        }
+        timeout 60 unshare -nmpf --mount-proc bash -euc '
+            out=$1 helper=$2
+            mount -t tmpfs tmpfs /run
+            mkdir -p /run/netns /run/udev
+            ip netns add locachy-net
+            exec 3</proc/self/ns/net
+            # 1) BPF-filtered systemd-udevd in locachy-net drops non-net events and keeps net events.
+            ip netns exec locachy-net unshare --mount --propagation slave bash -euc '\''
+                out=$1 helper=$2
+                mount -t tmpfs -o mode=0755 tmpfs /run/udev
+                mkdir -p /run/udev/rules.d
+                printf "%s\n" "ACTION!=\"remove\", SUBSYSTEM==\"net\", ENV{LOCACHY_BPF_NET}=\"1\"" >/run/udev/rules.d/99-bpf-test.rules
+                for d in /etc/udev/rules.d /usr/local/lib/udev/rules.d /usr/lib/udev/rules.d; do
+                    [ ! -d "$d" ] || mount -t tmpfs -o ro,mode=0755 tmpfs "$d"
+                done
+                "$helper" --exec-net-udevd /usr/lib/systemd/systemd-udevd 2>"$out/bpf-udevd.log" &
+                ud=$!
+                "$helper" --relay-host-udev --host-ns-fd 3 2>"$out/relay.log" &
+                rel=$!
+                exec 3<&-
+                trap "kill $rel $ud 2>/dev/null || true; wait $rel $ud 2>/dev/null || true" EXIT
+                for _ in $(seq 1 100); do [ -S /run/udev/control ] && break; sleep 0.05; done
+                [ -S /run/udev/control ] || { echo "FAIL bpf-filtered udevd did not start" >&2; exit 1; }
+                timeout 5 stdbuf -oL udevadm monitor --udev --property >"$out/bpf-mon.out" 2>&1 &
+                mon=$!
+                sleep 0.25
+                udevadm trigger --action=change --subsystem-match=input >/dev/null 2>&1 || true
+                ip link add bpf_dummy0 type dummy
+                ip link del bpf_dummy0
+                sleep 0.25
+                # Mark readiness for host-side synthetic libudev broadcast test.
+                : >"$out/relay.ready"
+                for _ in $(seq 1 80); do [ -e "$out/relay.sent" ] && break; sleep 0.05; done
+                sleep 0.35
+                kill "$mon" 2>/dev/null || true
+                wait "$mon" 2>/dev/null || true
+            '\'' _ "$out" "$helper" &
+            ns_pid=$!
+            exec 3<&-
+            for _ in $(seq 1 100); do [ -e "$out/relay.ready" ] && break; sleep 0.05; done
+            [ -e "$out/relay.ready" ] || { echo "FAIL relay test did not become ready" >&2; wait "$ns_pid" || true; exit 1; }
+            # Emit two root libudev broadcasts on this isolated host netns (group 2):
+            # one enriched input event (must be relayed verbatim) and one host net event (must be dropped).
+            python3 -I - <<'\''PY'\''
+import socket, struct
+def send_udev(props):
+    payload = b"".join(p.encode() + b"\0" for p in props)
+    hdr = b"libudev\0" + struct.pack(">I", 0xfeedcafe) + struct.pack("=IIIIQQ", 40, 40, len(payload), 0, 0, 0)
+    # 40-byte header: prefix(8) + magic(4) + hdr_size(4) + props_off(4) + props_len(4) + subsys_hash(4) + devtype_hash(4) + bloom_hi(4) + bloom_lo(4)
+    hdr = b"libudev\0" + struct.pack(">I", 0xfeedcafe) + struct.pack("=IIIIIII", 40, 40, len(payload), 0, 0, 0, 0)
+    assert len(hdr) == 40
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 15)
+    s.bind((0, 0))
+    s.sendto(hdr + payload, (0, 2))
+    s.close()
+
+send_udev([
+    "ACTION=add",
+    "DEVPATH=/devices/virtual/input/input99/event99",
+    "SUBSYSTEM=input",
+    "ID_INPUT=1",
+    "ID_INPUT_MOUSE=1",
+    "LOCACHY_RELAY_MARK=ok",
+    "SEQNUM=99001",
+    "USEC_INITIALIZED=123456",
+])
+send_udev([
+    "ACTION=add",
+    "DEVPATH=/devices/virtual/net/hostleak0",
+    "SUBSYSTEM=net",
+    "INTERFACE=hostleak0",
+    "IFINDEX=99",
+    "SEQNUM=99002",
+    "USEC_INITIALIZED=123457",
+])
+PY
+            : >"$out/relay.sent"
+            wait "$ns_pid"
+            grep -q "^LOCACHY_BPF_NET=1$" "$out/bpf-mon.out" || { echo "FAIL bpf-filtered udevd missed SUBSYSTEM=net" >&2; cat "$out/bpf-mon.out" >&2; exit 1; }
+            ! grep -q "USEC_INITIALIZED=.*input" "$out/bpf-mon.out" || true
+            grep -q "^ID_INPUT_MOUSE=1$" "$out/bpf-mon.out" || { echo "FAIL relay did not forward host input event" >&2; cat "$out/bpf-mon.out" >&2; exit 1; }
+            grep -q "^LOCACHY_RELAY_MARK=ok$" "$out/bpf-mon.out" || { echo "FAIL relay did not preserve host input properties" >&2; cat "$out/bpf-mon.out" >&2; exit 1; }
+            if grep -q "hostleak0" "$out/bpf-mon.out"; then
+                echo "FAIL relay leaked host SUBSYSTEM=net event into locachy-net" >&2
+                cat "$out/bpf-mon.out" >&2
+                exit 1
+            fi
+            # Confirm zero stripped input events arrived from locachy-net udevd (the only input event is our relayed one).
+            input_events=$(grep -c "^SUBSYSTEM=input$" "$out/bpf-mon.out" || true)
+            if [ "$input_events" != 1 ]; then
+                echo "FAIL expected exactly 1 relayed SUBSYSTEM=input event, got $input_events" >&2
+                cat "$out/bpf-mon.out" >&2
+                exit 1
+            fi
+            echo "PASS locachy-net-udev: BPF-filtered net udevd drops non-net kernel events and relay forwards host non-net UDEV broadcasts verbatim"
+        ' _ "$out" "$out/locachy-net-udev-init" || exit 1
+    else
+        echo "SKIP locachy-net-udev BPF + host relay: requires root in initial user namespace"
+    fi
     if ! err=$(unshare -rnmpf --mount-proc true 2>&1); then
         echo "SKIP network-handoff: no user, network, mount and process namespaces of its own here (${err%%$'\n'*})"
         exit 77

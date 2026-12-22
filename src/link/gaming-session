@@ -1,8 +1,8 @@
 #!/bin/bash
-# The seat cgroup owns the session. Run gamescope in the host network namespace
-# (like labwc) so libinput and DRM receive host udevd hotplug events and the
-# compositor stays off the network, while Steam and its session bus enter
-# locachy-net in a shared private mount namespace.
+# The seat cgroup owns the session. Join locachy-net and a private mount
+# namespace before dropping to the operator and starting gamescope and Steam,
+# so SteamRT3 reaches gamescope's secondary Xwayland abstract sockets (:1+)
+# while host udev hotplug events arrive via locachy-net-udev.
 set -eu
 
 report() { # STATUS MESSAGE (0 warns, nonzero exits)
@@ -38,7 +38,7 @@ load_gamescope_env() {
 }
 
 run_as_user() {
-    local uid=$1 gs_pid=$2
+    local uid=$1
     local bus_sock="$XDG_RUNTIME_DIR/bus"
     local env_file="$XDG_RUNTIME_DIR/gamescope-environment"
     local pid_file="$XDG_RUNTIME_DIR/gaming-session.pid"
@@ -46,9 +46,10 @@ run_as_user() {
     local reboot_sentinel="$XDG_RUNTIME_DIR/steam-reboot-sentinel"
     local gaming_dbus=/usr/local/lib/locachy/gaming-dbus
     local log_file="/run/locachy/gaming.log"
-    local dbus_pid= gdbus_pid= gs_watch= mango_pid= steam_pid=
+    local drop=(setpriv --inh-caps=-sys_nice --ambient-caps=-sys_nice --)
+    local dbus_pid= gdbus_pid= gs_pid= mango_pid= steam_pid=
     local exit_requested=0
-    local i rc steam_status gdbus_ready=0 own power_action= power_error
+    local i rc steam_status exited_who= gdbus_ready=0 own power_action= power_error
 
     if [ ! -L "$log_file" ] && [ -f "$log_file" ] && [ -w "$log_file" ]; then
         exec >>"$log_file" 2>&1
@@ -57,10 +58,12 @@ run_as_user() {
     stop_pid() {
         local pid=$1 ticks=$2 group=${3:-0} j reaped=0
         [ -n "$pid" ] || return 0
-        if [ "$group" = 1 ]; then
-            kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-        elif [ -e "/proc/$pid" ] && ! is_zombie "$pid"; then
+        # Send SIGTERM to the leader first (even when group=1) so gamescope
+        # shuts down its Xwayland children cleanly instead of restarting them.
+        if [ -e "/proc/$pid" ] && ! is_zombie "$pid"; then
             kill -TERM "$pid" 2>/dev/null || true
+        elif [ "$group" = 1 ]; then
+            kill -TERM -- -"$pid" 2>/dev/null || true
         fi
         for ((j = 0; j < ticks; j++)); do
             if [ "$reaped" = 0 ] && { ! [ -e "/proc/$pid" ] || is_zombie "$pid"; }; then
@@ -80,7 +83,6 @@ run_as_user() {
         stop_pid "$steam_pid" 50
         stop_pid "$mango_pid" 50
         stop_pid "$gs_pid" 100 1
-        stop_pid "$gs_watch" 10
         stop_pid "$gdbus_pid" 50
         stop_pid "$dbus_pid" 50
         rm -f "$pid_file" "$shutdown_sentinel" "$reboot_sentinel" ||
@@ -91,24 +93,14 @@ run_as_user() {
     trap 'exit 130' INT
     trap 'exit_requested=1' USR1
 
-    # Watch the host-netns gamescope-session exit pipe without exposing fd 3 to children.
-    (
-        gs_rc=1
-        IFS= read -r gs_rc <&3 || gs_rc=1
-        [[ "$gs_rc" =~ ^[0-9]+$ ]] || gs_rc=1
-        exit "$gs_rc"
-    ) &
-    gs_watch=$!
-    exec 3<&-
-
     export STEAMOS_STEAM_SHUTDOWN_SENTINEL="$shutdown_sentinel"
     export STEAMOS_STEAM_REBOOT_SENTINEL="$reboot_sentinel"
     export LOCACHY_GAMING_SESSION_PID=$$
-    rm -f "$bus_sock" "$pid_file" "$shutdown_sentinel" "$reboot_sentinel"
+    rm -f "$bus_sock" "$env_file" "$pid_file" "$shutdown_sentinel" "$reboot_sentinel"
     install -m 0600 /dev/null "$pid_file"
     printf '%s\n' "$$" >"$pid_file"
 
-    dbus-daemon --session --address="unix:path=$bus_sock" --nofork --nopidfile &
+    "${drop[@]}" dbus-daemon --session --address="unix:path=$bus_sock" --nofork --nopidfile &
     dbus_pid=$!
     for ((i = 0; i < 200; i++)); do
         [ -S "$bus_sock" ] && break
@@ -122,7 +114,7 @@ run_as_user() {
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_sock"
 
     if [ -x "$gaming_dbus" ]; then
-        "$gaming_dbus" "$$" &
+        "${drop[@]}" "$gaming_dbus" "$$" &
         gdbus_pid=$!
         local limit=4
         command -v dbus-send >/dev/null 2>&1 && limit=40
@@ -147,9 +139,11 @@ run_as_user() {
         report 0 "$gaming_dbus is absent; Switch to Desktop D-Bus interface unavailable"
     fi
 
+    setsid /usr/lib/steamos/gamescope-session &
+    gs_pid=$!
     for ((i = 0; i < 300; i++)); do
-        if ! [ -e "/proc/$gs_watch" ] || is_zombie "$gs_watch"; then
-            rc=0; wait "$gs_watch" || rc=$?; gs_watch=; gs_pid=
+        if ! [ -e "/proc/$gs_pid" ] || is_zombie "$gs_pid"; then
+            rc=0; wait "$gs_pid" || rc=$?; gs_pid=
             report 1 "gamescope-session exited before writing $env_file (status $rc)"
         fi
         if [ -L "$env_file" ] || { [ -e "$env_file" ] && [ ! -f "$env_file" ]; }; then
@@ -167,21 +161,27 @@ run_as_user() {
     [ -n "${DISPLAY:-}" ] || [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] ||
         report 1 "$env_file exported neither DISPLAY nor GAMESCOPE_WAYLAND_DISPLAY"
 
-    if command -v mangoapp >/dev/null 2>&1; then mangoapp & mango_pid=$!; fi
+    if command -v mangoapp >/dev/null 2>&1; then "${drop[@]}" mangoapp & mango_pid=$!; fi
 
     steam_status=0
     if [ "$exit_requested" = 0 ]; then
-        /usr/lib/steamos/steam-launcher &
+        "${drop[@]}" /usr/lib/steamos/steam-launcher &
         steam_pid=$!
-        wait -n "$steam_pid" "$gs_watch" || steam_status=$?
-        if [ "$exit_requested" = 0 ] && { ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; }; then
-            wait "$steam_pid" || steam_status=$?; steam_pid=
+        wait -n "$steam_pid" "$gs_pid" || steam_status=$?
+        if [ "$exit_requested" = 0 ]; then
+            if ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; then
+                steam_status=0; wait "$steam_pid" || steam_status=$?; steam_pid=
+                exited_who=steam-launcher
+            elif ! [ -e "/proc/$gs_pid" ] || is_zombie "$gs_pid"; then
+                steam_status=0; wait "$gs_pid" || steam_status=$?; gs_pid=
+                exited_who=gamescope-session
+            fi
         fi
     fi
 
     if [ "$exit_requested" = 1 ]; then
         if [ -n "$steam_pid" ] && [ -e "/proc/$steam_pid" ] && ! is_zombie "$steam_pid"; then
-            steam -shutdown </dev/null >/dev/null 2>&1 &
+            "${drop[@]}" steam -shutdown </dev/null >/dev/null 2>&1 &
             for ((i = 0; i < 100; i++)); do
                 { ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; } && break
                 sleep 0.1
@@ -206,14 +206,22 @@ run_as_user() {
         fi
         exit 0
     fi
+    if [ "$steam_status" != 0 ] && [ -n "$exited_who" ]; then
+        cleanup
+        trap - EXIT
+        if [ "$steam_status" -gt 128 ]; then
+            report "$steam_status" "$exited_who exited with status $steam_status (signal $((steam_status - 128)))"
+        fi
+        report "$steam_status" "$exited_who exited with status $steam_status"
+    fi
     exit "$steam_status"
 }
 
 run_in_ns() {
-    local self=$1 uid=$2 gid=$3 home=$4 group_opt=$5 locachy_net=$6 seat_sock=$7 seat_backend=$8
-    local wlr_drm=$9 xkb_layout=${10} xkb_model=${11} xkb_variant=${12} xkb_options=${13} lang=${14}
-    local run="/run/user/$uid" pulse_server= base label source target gs_fifo gs_pid=
-    local env_args=() cap_args=() drop_args=(--inh-caps=-sys_nice --ambient-caps=-sys_nice)
+    local self=$1 uid=$2 gid=$3 home=$4 group_opt=$5 seat_sock=$6 seat_backend=$7
+    local wlr_drm=$8 xkb_layout=$9 xkb_model=${10} xkb_variant=${11} xkb_options=${12} lang=${13}
+    local run="/run/user/$uid" pulse_server= base label source target
+    local env_args=() cap_args=()
 
     [ "$(id -u)" = 0 ] || report 1 "--in-ns requires root"
     [ ! -L "$run" ] || report 1 "$run is a symbolic link"
@@ -253,10 +261,6 @@ run_in_ns() {
         "LANG=${lang:-C.UTF-8}" "XDG_RUNTIME_DIR=$run" "XDG_CURRENT_DESKTOP=gamescope"
         "XDG_SESSION_DESKTOP=gamescope" "XDG_SESSION_TYPE=wayland" "XDG_SEAT=seat0"
         "LIBSEAT_BACKEND=$seat_backend" "SEATD_SOCK=$seat_sock"
-        "DBUS_SESSION_BUS_ADDRESS=unix:path=$run/bus"
-        "STEAMOS_STEAM_SHUTDOWN_SENTINEL=$run/steam-shutdown-sentinel"
-        "STEAMOS_STEAM_REBOOT_SENTINEL=$run/steam-reboot-sentinel"
-        "LOCACHY_GAMING_SESSION_PID=$$"
     )
     local entry
     for entry in "PULSE_SERVER=$pulse_server" "WLR_DRM_DEVICES=$wlr_drm" "XKB_DEFAULT_LAYOUT=$xkb_layout" \
@@ -279,43 +283,13 @@ run_in_ns() {
         cap_args=(--inh-caps=+sys_nice --ambient-caps=+sys_nice)
     else report 0 "cannot grant CAP_SYS_NICE to gamescope; continuing without elevated priority"; fi
 
-    # Unlinked read/write FIFO pair so the host-netns gamescope-session reports
-    # its session-leader PID and exit status to the locachy-net supervisor.
-    gs_fifo="$run/.gamescope.exit"
-    rm -f "$gs_fifo"
-    mkfifo -m 0600 "$gs_fifo" || report 1 "cannot create gamescope exit pipe"
-    exec 3<>"$gs_fifo"
-    exec 4>"$gs_fifo"
-    exec 3<"$gs_fifo"
-    rm -f "$gs_fifo"
-
-    # Double-fork into a new session so PID 1 reaps gamescope-session directly
-    # (no zombie holding its PGID after this supervisor execs into locachy-net).
-    (
-        setsid setpriv --reuid="$uid" --regid="$gid" "$group_opt" "${cap_args[@]}" --reset-env -- \
-            env "${env_args[@]}" bash -c '
-                printf "%s\n" "$$" >&4
-                rc=0
-                /usr/lib/steamos/gamescope-session 4>&- || rc=$?
-                printf "%s\n" "$rc" >&4
-                exit "$rc"
-            ' gamescope-host 3<&- 4>&4 &
-    )
-    exec 4>&-
-    if ! IFS= read -r -t 5 gs_pid <&3 || [[ ! "$gs_pid" =~ ^[1-9][0-9]*$ ]]; then
-        report 1 "gamescope-session did not report its PID"
-    fi
-    trap 'kill -TERM -- -"$gs_pid" 2>/dev/null || true' EXIT
-    trap 'exit 143' TERM
-    trap 'exit 130' INT
-
-    exec "$locachy_net" --keep-sys setpriv --reuid="$uid" --regid="$gid" "$group_opt" "${drop_args[@]}" --reset-env -- \
-        env "${env_args[@]}" "$self" --as-user "$uid" "$gs_pid"
+    exec setpriv --reuid="$uid" --regid="$gid" "$group_opt" "${cap_args[@]}" --reset-env -- \
+        env "${env_args[@]}" "$self" --as-user "$uid"
 }
 
 case "${1:-}" in
---as-user) shift; [ $# -eq 2 ] || report 1 "internal usage: --as-user UID GS_PID"; run_as_user "$1" "$2" ;;
---in-ns) shift; [ $# -eq 14 ] || report 1 "internal usage: --in-ns ARGS"; run_in_ns "$@" ;;
+--as-user) shift; [ $# -eq 1 ] || report 1 "internal usage: --as-user UID"; run_as_user "$1" ;;
+--in-ns) shift; [ $# -eq 13 ] || report 1 "internal usage: --in-ns ARGS"; run_in_ns "$@" ;;
 esac
 
 if { [ -d /run/locachy ] || mkdir -p /run/locachy 2>/dev/null; } && [ ! -L /run/locachy/gaming.log ] &&
@@ -340,10 +314,8 @@ IFS=: read -r _ _ _ gid _ home _ <<<"$entry"
 locachy_net=/usr/local/bin/locachy-net
 [ -x "$locachy_net" ] || locachy_net="$(dirname "$self")/locachy-net"
 [ -x "$locachy_net" ] || report 1 "required command locachy-net is not installed"
-# Fail closed before starting gamescope if locachy-net is unavailable.
-"$locachy_net" --keep-sys true || report 1 "network namespace locachy-net is unavailable"
 
-for bin in unshare setpriv setsid dbus-daemon mkfifo; do
+for bin in unshare setpriv setsid dbus-daemon; do
     command -v "$bin" >/dev/null 2>&1 || report 1 "required command $bin is not installed"
 done
 [ -x /usr/lib/steamos/gamescope-session ] || report 1 "/usr/lib/steamos/gamescope-session is not installed or not executable"
@@ -375,8 +347,8 @@ if { [ -z "$lang" ] || [ "$lang" = "C.UTF-8" ] || [ "$lang" = "C" ]; } && [ -x "
 fi
 [ -n "$lang" ] || lang="C.UTF-8"
 
-exec unshare --mount --propagation slave \
-    "$self" --in-ns "$self" "$uid" "$gid" "$home" "$group_opt" "$locachy_net" "$SEATD_SOCK" \
+exec "$locachy_net" --keep-sys unshare --mount --propagation slave \
+    "$self" --in-ns "$self" "$uid" "$gid" "$home" "$group_opt" "$SEATD_SOCK" \
     "${LIBSEAT_BACKEND:-seatd}" "${WLR_DRM_DEVICES:-}" \
     "${XKB_DEFAULT_LAYOUT:-}" "${XKB_DEFAULT_MODEL:-}" \
     "${XKB_DEFAULT_VARIANT:-}" "${XKB_DEFAULT_OPTIONS:-}" "$lang"

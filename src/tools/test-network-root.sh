@@ -21,6 +21,9 @@ network_root() {
     # shellcheck disable=SC2086
     command cc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS -I"$src/base/include" -I"$src/base" \
         -o "$out/locachy-config" "$src/progs/locachy-config.c" $BASE_TEST_LINK || return 1
+    # shellcheck disable=SC2086
+    command cc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS -I"$src/base/include" -I"$src/base" \
+        -o "$out/locachy-net-udev" "$src/progs/net-udev.c" $BASE_TEST_LINK || return 1
     for d in /etc /usr/local/share; do
         upper=$out/overlay/${d//\//_}
         mkdir -p "$upper/upper" "$upper/work"
@@ -40,4 +43,5 @@ network_root() {
     if [ -L "$d" ]; then rm -- "$d" || return 1; fi
     mkdir -p "$d" && mount --bind "$out/machines" "$d" || return 1
     export LOCACHY_CONFIG_TOOL=$out/locachy-config
+    export LOCACHY_NET_UDEV=$out/locachy-net-udev
 }

@@ -8,7 +8,8 @@ Two modes:
                            without compiling.
   --build-package TARGET   Inside an Arch Linux container, lock, build with
                            makepkg, install, and smoke-test one target:
-                           libinput-pair, labwc-locachy, libmupdf, or libpaper.
+                           libinput-pair, labwc-locachy, libmupdf, libpaper,
+                           or gamescope.
 """
 
 import argparse
@@ -48,6 +49,13 @@ BUILD_TARGETS = {
     "libpaper": [
         ("libpaper", ["bash", str(SOURCE / "tools/test-libpaper.sh"), "{out}"]),
     ],
+    "gamescope": [
+        ("gamescope", ["bash", str(SOURCE / "tools/test-gamescope.sh"), "{out}"]),
+    ],
+}
+
+SMOKE_DEPS = {
+    "gamescope": ["vulkan-swrast"],
 }
 
 
@@ -176,7 +184,11 @@ def fetch_upstream_source_tree(source0, dest_root, target_subdir, cache):
         if proc.returncode != 0:
             raise RuntimeError(f"git clone {url_body} ({ref}) failed:\n{proc.stdout.decode('utf-8', 'replace')[-1000:]}")
         if frag.startswith("commit="):
-            co = run_cmd(["git", "-C", str(clone_dir), "checkout", "--quiet", ref], timeout=60)
+            fetch = run_cmd(["git", "-C", str(clone_dir), "fetch", "--depth", "1", "--quiet", "origin", ref], timeout=120)
+            if fetch.returncode == 0:
+                co = run_cmd(["git", "-C", str(clone_dir), "checkout", "--quiet", "FETCH_HEAD"], timeout=60)
+            else:
+                co = run_cmd(["git", "-C", str(clone_dir), "checkout", "--quiet", ref], timeout=60)
             if co.returncode != 0:
                 raise RuntimeError(f"git checkout {ref} failed")
         cache_copy = dest_root.parent / f"cache-{len(cache)}"
@@ -519,7 +531,7 @@ def build_and_smoke_one(u, name, smoke_cmd_template, state_root, out_root):
     self_names = set(fields.get("pkgname", [])) | {
         p.split("=", 1)[0] for p in fields.get("provides", [])
     }
-    raw_deps = []
+    raw_deps = list(SMOKE_DEPS.get(name, ()))
     for key in ("depends", "makedepends", "checkdepends", "depends_x86_64", "makedepends_x86_64", "checkdepends_x86_64"):
         raw_deps.extend(fields.get(key, []))
 

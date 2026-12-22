@@ -60,9 +60,7 @@ class GamingSessionStatic(unittest.TestCase):
     def test_gaming_session_netns_seat_and_no_systemd_or_kde(self):
         text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
         self.assertIn("/usr/local/bin/locachy-net", text)
-        self.assertIn('"$locachy_net" --keep-sys true', text)
-        self.assertIn('exec unshare --mount --propagation slave', text)
-        self.assertIn('exec "$locachy_net" --keep-sys setpriv', text)
+        self.assertIn('exec "$locachy_net" --keep-sys unshare --mount --propagation slave', text)
         self.assertNotIn("ip netns exec", text)
         self.assertIn("SEATD_SOCK", text)
         self.assertIn("--ambient-caps=+sys_nice", text)
@@ -92,14 +90,47 @@ class GamingSessionStatic(unittest.TestCase):
         self.assertLess(early_redirect, passwd_check)
         run_in_ns_body = text[text.index("run_in_ns()"):root_start]
         self.assertIn('chown "$uid:$gid" /run/locachy/gaming.log', run_in_ns_body)
-        # gamescope-session starts in host netns before exec into locachy-net for Steam.
-        gs_launch = run_in_ns_body.index("/usr/lib/steamos/gamescope-session")
-        netns_exec = run_in_ns_body.index('exec "$locachy_net" --keep-sys setpriv')
-        self.assertLess(gs_launch, netns_exec)
+        # CAP_SYS_NICE is dropped for dbus-daemon, gaming-dbus, mangoapp, and steam-launcher.
+        run_as_user_body = text[text.index("run_as_user()"):text.index("run_in_ns()")]
+        self.assertIn('setsid /usr/lib/steamos/gamescope-session &', run_as_user_body)
+        for dropped in ("dbus-daemon", '"$gaming_dbus"', "mangoapp", "/usr/lib/steamos/steam-launcher"):
+            self.assertIn(f'"${{drop[@]}}" {dropped}', run_as_user_body)
         lower = text.lower()
         for forbidden in ("systemd", "kwriteconfig", "pkexec"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, lower)
+
+    def test_stop_pid_signals_leader_before_group_kill_and_logs_exit_after_cleanup(self):
+        text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
+        stop_fn = text[text.index("    stop_pid() {"):text.index("    cleanup() {")]
+        # When group=1, SIGTERM goes to the leader PID first (not -PGID) so
+        # gamescope shuts down its Xwayland children cleanly without restarting them.
+        self.assertIn('kill -TERM "$pid"', stop_fn)
+        self.assertLess(stop_fn.index('kill -TERM "$pid"'), stop_fn.index('kill -TERM -- -"$pid"'))
+        self.assertIn('kill -KILL -- -"$pid"', stop_fn)
+
+        # Abnormal exit must run cleanup before reporting the exiting process so
+        # the final line in gaming.log identifies the real failure instead of teardown chatter.
+        cleanup = text[text.index("    cleanup() {"):text.index("    trap cleanup EXIT")]
+        dispatch = text[text.index('    if [ -z "$steam_pid" ]; then'):text.index("\nrun_in_ns()")]
+        probe = r'''
+            pid_file=$1/session.pid
+            shutdown_sentinel=$1/shutdown
+            reboot_sentinel=$1/reboot
+            steam_pid= mango_pid=mango gs_pid=gamescope gdbus_pid=gaming-dbus dbus_pid=private-bus
+            steam_status=139 exited_who=steam-launcher power_action=
+            touch "$pid_file"
+            stop_pid() { [ -z "$1" ] || printf 'teardown %s\n' "$1" >&2; }
+            report() { printf 'gaming-session: %s\n' "$2" >&2; [ "$1" = 0 ] || exit "$1"; }
+        '''
+        probe += 'run_as_user() {\n' + cleanup + dispatch + '\nrun_as_user\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run(["bash", "-eu", "-c", probe, "probe", tmp],
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(out.returncode, 139, out.stderr)
+            lines = out.stderr.splitlines()
+            self.assertEqual(lines[-1], "gaming-session: steam-launcher exited with status 139 (signal 11)")
+            self.assertIn("teardown gamescope", lines[:-1])
 
     def test_power_sentinels_forward_after_session_cleanup(self):
         text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
@@ -109,8 +140,8 @@ class GamingSessionStatic(unittest.TestCase):
             pid_file=$1/session.pid
             shutdown_sentinel=$1/shutdown
             reboot_sentinel=$1/reboot
-            steam_pid= mango_pid=mango gs_pid=gamescope gs_watch=gswatch gdbus_pid=gaming-dbus dbus_pid=private-bus
-            steam_status=42 power_action= expected=$3
+            steam_pid= mango_pid=mango gs_pid=gamescope gdbus_pid=gaming-dbus dbus_pid=private-bus
+            steam_status=42 exited_who=steam-launcher power_action= expected=$3
             touch "$pid_file" "$1/$2"
             exec 3>&1
             stop_pid() { [ -z "$1" ] || printf 'stop %s %s\n' "$1" "${3:-0}"; }
@@ -135,7 +166,7 @@ class GamingSessionStatic(unittest.TestCase):
                                          capture_output=True, text=True, timeout=5)
                     self.assertEqual(out.returncode, 0, out.stderr)
                     self.assertEqual(out.stdout.splitlines(), [
-                        "stop mango 0", "stop gamescope 1", "stop gswatch 0", "stop gaming-dbus 0", "stop private-bus 0",
+                        "stop mango 0", "stop gamescope 1", "stop gaming-dbus 0", "stop private-bus 0",
                         "call unix:path=/run/dbus/system_bus_socket --system --print-reply --reply-timeout=5000 "
                         "--dest=org.freedesktop.login1 /org/freedesktop/login1 "
                         f"org.freedesktop.login1.Manager.{action} boolean:true",
@@ -340,51 +371,34 @@ class GamingSessionStatic(unittest.TestCase):
                 [":1", "gamescope-0", f"hello world $(touch {pwn})"],
             )
 
-    def test_gamescope_exit_pipe_wakes_wait_n_with_status(self):
+    def test_stop_pid_leader_term_and_group_kill_runtime(self):
         text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
-        self.assertIn("gs_watch=$!", text)
-        self.assertIn('wait -n "$steam_pid" "$gs_watch"', text)
-        # Exercise the exact unlinked FIFO + fd 3 watcher + double-fork pattern without root.
-        probe = r'''
-            set -eu
+        self.assertIn('wait -n "$steam_pid" "$gs_pid"', text)
+        is_zombie = text[text.index("is_zombie()"):text.index("# Parse raw")]
+        stop_fn = text[text.index("    stop_pid() {"):text.index("    cleanup() {")]
+        probe = is_zombie + "\n" + stop_fn + r'''
             tmp=$1
-            fifo="$tmp/.gamescope.exit"
-            mkfifo -m 0600 "$fifo"
-            exec 3<>"$fifo"
-            exec 4>"$fifo"
-            exec 3<"$fifo"
-            rm -f "$fifo"
-            (
-                setsid bash -c '
-                    printf "%s\n" "$$" >&4
-                    sleep 0.15
-                    printf "9\n" >&4
-                    exit 9
-                ' _ 3<&- 4>&4 &
-            )
-            exec 4>&-
-            IFS= read -r -t 5 gs_pid <&3
-            (
-                gs_rc=1
-                IFS= read -r gs_rc <&3 || gs_rc=1
-                [[ "$gs_rc" =~ ^[0-9]+$ ]] || gs_rc=1
-                exit "$gs_rc"
-            ) &
-            gs_watch=$!
-            exec 3<&-
-            sleep 10 &
-            steam_pid=$!
-            status=0
-            wait -n "$steam_pid" "$gs_watch" || status=$?
-            kill "$steam_pid" 2>/dev/null || true
-            wait "$steam_pid" 2>/dev/null || true
-            printf 'gs_pid=%s status=%s\n' "$gs_pid" "$status"
+            # Leader catches SIGTERM, records order, stops its child cleanly, and exits.
+            setsid bash -c '
+                tmp=$1
+                trap "echo child-term >>\"$tmp/events\"; exit 0" TERM
+                sleep 10 &
+                child=$!
+                trap "echo leader-term >>\"$tmp/events\"; kill -KILL $child 2>/dev/null; wait $child 2>/dev/null; exit 0" TERM
+                printf "%s\n" "$$" >"$tmp/ready"
+                wait "$child" || true
+            ' _ "$tmp" &
+            leader=$!
+            for _ in $(seq 1 50); do [ -s "$tmp/ready" ] && break; sleep 0.05; done
+            stop_pid "$leader" 30 1
+            cat "$tmp/events"
         '''
-        with tempfile.TemporaryDirectory(prefix="locachy-gs-pipe-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="locachy-gs-stop-") as tmp:
             out = subprocess.run(["bash", "-eu", "-c", probe, "probe", tmp],
                                  capture_output=True, text=True, timeout=5)
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertRegex(out.stdout.strip(), r"^gs_pid=[1-9][0-9]* status=9$")
+            self.assertEqual(out.stdout.splitlines(), ["leader-term"])
+
 
 
 if __name__ == "__main__":

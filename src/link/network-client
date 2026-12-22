@@ -196,15 +196,18 @@ PIDFILE=${LOCACHY_NETWORK_PIDFILE:-/run/locachy/network-client.pid}
 # ID_NET_AUTO_LINK_LOCAL_ONLY: nm-platform.c, nm-device.c), systemd's
 # description and setup of an interface (.link files, sysctl.d per
 # interface: 99-systemd.rules, which only tags other devices). The kernel
-# tells locachy-net of every device of the machine, as
-# it tells each namespace of the first user namespace (lib/kobject_uevent.c,
-# uevent_net_broadcast_untagged); with the rest of the rules this udevd
-# would load modules, run the host's programs (the cameras' for instance)
-# and describe the host's disks and devices a second time, to any program in
-# locachy-net. That is the host udevd's (udev-client).
+# tells locachy-net of every device of the machine, as it tells each
+# namespace of the first user namespace (lib/kobject_uevent.c,
+# uevent_net_broadcast_untagged). locachy-net-udev attaches a kernel BPF
+# filter on systemd-udevd-kernel.socket so this udevd sees only
+# SUBSYSTEM=net events (never loading modules, running host scripts, or
+# broadcasting stripped non-net events), while relaying host udev-client's
+# enriched non-net UDEV broadcasts verbatim into locachy-net.
 NET_RULES="75-net-description 80-net-setup-link 81-net-bridge 81-net-dhcp 82-net-auto-link-local
     84-nm-drivers 85-nm-unmanaged 99-systemd"
 RULE_DIRS="/etc/udev/rules.d /usr/local/lib/udev/rules.d /usr/lib/udev/rules.d"
+NET_UDEV=${LOCACHY_NET_UDEV:-$SELF_DIR/locachy-net-udev}
+[ -x "$NET_UDEV" ] || NET_UDEV=/usr/local/lib/locachy/locachy-net-udev
 
 case "${1:-}" in
 --ifindex) # an interface that appeared (90-locachy-network.rules), by index
@@ -352,7 +355,8 @@ case "${1:-}" in
     locachy_bind_devices /run/udev/dev kmsg
     mount --move /run/udev/dev /dev
     rmdir /run/udev/dev
-    exec /usr/lib/systemd/systemd-udevd
+    [ -x "$NET_UDEV" ] || locachy_die network-client "missing helper $NET_UDEV"
+    exec "$NET_UDEV" --exec-net-udevd /usr/lib/systemd/systemd-udevd
     ;;
 esac
 
@@ -437,23 +441,28 @@ locachy_wait_socket /run/dbus/system_bus_socket 100 0.1 || {
 mkdir -p "${PIDFILE%/*}"
 printf '%s\n' "$$" >"$PIDFILE.new" && mv -f "$PIDFILE.new" "$PIDFILE"
 
-locachy_kmsg network-client 6 "starting udevd, wpa_supplicant and NetworkManager in $NS"
-# udevd of locachy-net and NetworkManager, sharing a /run/udev of their own,
-# and wpa_supplicant, which NetworkManager drives on the system bus (started
-# here, in locachy-net with the wireless cards: the bus would start it on the
-# host). udevd runs the rules of network interfaces only (--udevd, above),
-# and its interfaces are announced to it. If any one ends, end the others:
-# process 1 starts the group again.
+locachy_kmsg network-client 6 "starting udevd, host-udev relay, wpa_supplicant and NetworkManager in $NS"
+# udevd of locachy-net (BPF-filtered to SUBSYSTEM=net) and NetworkManager share
+# a /run/udev of their own; wpa_supplicant runs in locachy-net with the wireless
+# cards (the bus would activate it on the host); locachy-net-udev relays host
+# udev-client's enriched non-net UDEV broadcasts into locachy-net so input, DRM,
+# hidraw, and controller hotplug work cleanly for every process in locachy-net.
+# If any one ends, end the others: process 1 starts the group again.
+[ -x "$NET_UDEV" ] || locachy_die network-client "missing helper $NET_UDEV"
+exec 3</proc/self/ns/net
 exec ip netns exec "$NS" unshare --mount --propagation slave bash -euc '
     mount -t tmpfs -o mode=0755 tmpfs /run/udev
+    "$2" --relay-host-udev --host-ns-fd 3 &
+    relay=$!
+    exec 3<&-
     unshare --mount --propagation private "$0" --udevd &
     udevd=$!
     wpa_supplicant -u -s &
     wpa=$!
     nm=
     cleanup() {
-        kill "$udevd" "$wpa" ${nm:+"$nm"} 2>/dev/null || true
-        wait "$udevd" "$wpa" ${nm:+"$nm"} 2>/dev/null || true
+        kill "$relay" "$udevd" "$wpa" ${nm:+"$nm"} 2>/dev/null || true
+        wait "$relay" "$udevd" "$wpa" ${nm:+"$nm"} 2>/dev/null || true
     }
     trap cleanup EXIT
     trap "exit 0" TERM INT
@@ -465,5 +474,5 @@ exec ip netns exec "$NS" unshare --mount --propagation slave bash -euc '
     locachy_wait_dbus_name --system fi.w1.wpa_supplicant1 100 0.1 "$wpa" || exit 1
     NetworkManager --no-daemon &
     nm=$!
-    wait -n "$udevd" "$wpa" "$nm"
-' "$0" "$(declare -f locachy_die locachy_wait_socket locachy_wait_dbus_name)"
+    wait -n "$relay" "$udevd" "$wpa" "$nm"
+' "$0" "$(declare -f locachy_die locachy_wait_socket locachy_wait_dbus_name)" "$NET_UDEV"
