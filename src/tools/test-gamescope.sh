@@ -50,9 +50,14 @@ lvp_icd=
 for f in /usr/share/vulkan/icd.d/lvp_icd*.json; do
     [ -r "$f" ] && { lvp_icd=$f; break; }
 done
+have_udmabuf=0
+if [ -c /dev/udmabuf ] && [ -r /dev/udmabuf ] && [ -w /dev/udmabuf ]; then
+    have_udmabuf=1
+fi
 
 tests='binary-link'
-if [ -n "$lvp_icd" ]; then
+skip_reason=
+if [ -n "$lvp_icd" ] && [ "$have_udmabuf" = 1 ]; then
     gcc -O2 -Wall -Wextra -Werror "$src/tools/test-gamescope.c" -lX11 -o "$out/probe"
     runtime=$(mktemp -d /tmp/locachy-gamescope-smoke.XXXXXXXX)
     chmod 0700 "$runtime"
@@ -81,9 +86,16 @@ if [ -n "$lvp_icd" ]; then
     wait "$gs_pid" 2>/dev/null || true
     gs_pid=
     tests='binary-link,headless-configure-live-geometry,headless-noop-synthetic-configure'
-elif [ "$scope" != --update-smoke ]; then
-    echo 'FAIL software Vulkan ICD (vulkan-swrast) is required for full gamescope headless verification' >&2
-    exit 1
+else
+    if [ -z "$lvp_icd" ]; then
+        skip_reason='no software Vulkan ICD (vulkan-swrast)'
+    else
+        skip_reason='no writable /dev/udmabuf for lavapipe DMA-BUF export'
+    fi
+    if [ "$scope" != --update-smoke ]; then
+        printf 'FAIL %s; required for full gamescope headless verification\n' "$skip_reason" >&2
+        exit 1
+    fi
 fi
 
 python3 -I - "$out/gate.json" "$scope" "$tests" <<'PY'
@@ -99,8 +111,8 @@ if sys.argv[2] == '--update-smoke':
 with open(sys.argv[1], 'w') as result:
     json.dump(proof, result, sort_keys=True)
 PY
-if [ -n "$lvp_icd" ]; then
+if [ -z "$skip_reason" ]; then
     printf '%s\n' 'PASS gamescope headless live-geometry ConfigureNotify contract'
 else
-    printf '%s\n' 'PASS gamescope binary/linkage smoke (no software Vulkan ICD in chroot)'
+    printf 'PASS gamescope binary/linkage smoke (%s)\n' "$skip_reason"
 fi

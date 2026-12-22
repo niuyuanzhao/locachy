@@ -157,7 +157,18 @@ jobs:
             echo "warning: failed to pull $img after 3 attempts" >&2
           done
           : "${ARCH_IMAGE:?failed to pull Arch Linux container image}"
+          DOCKER_DEVICES=()
+          if [ "$TARGET" = "gamescope" ]; then
+            sudo modprobe udmabuf 2>/dev/null || true
+            if [ -c /dev/udmabuf ]; then
+              DOCKER_DEVICES+=(--device /dev/udmabuf:/dev/udmabuf)
+            else
+              echo "::warning::/dev/udmabuf unavailable on runner ($(uname -r))"
+              grep -E 'CONFIG_UDMABUF' "/boot/config-$(uname -r)" 2>/dev/null || true
+            fi
+          fi
           docker run --rm --cap-add=SYS_PTRACE --cap-add=SYS_NICE \
+            "${DOCKER_DEVICES[@]}" \
             -e TARGET="$TARGET" \
             -v "$GITHUB_WORKSPACE:/repo:ro" \
             -v /tmp/build-out:/out \

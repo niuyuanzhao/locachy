@@ -401,7 +401,7 @@ ALHP 和 CachyOS 的顺序遵循用户的规则。规则只决定顺序，每个
 | `libmupdf` | 独立打开 Markdown 标题锚点，且不加载系统 `cmark-gfm` | PDF、EPUB 和 `view-render` |
 | `libpaper` | 重复 init/done、目录清理和 XDG 所有权 | 启用泄漏检测的 ASan/UBSan |
 | `libva-intel-driver` | 驱动 `dlopen` ABI 校验及 VPP 声明支持 BT.601/BT.709/SMPTE 240M | 启用泄漏检测的 ASan/UBSan 下复跑上述检查 |
-| `gamescope` | 二进制与动态库检查；如已安装软件 Vulkan（`vulkan-swrast`）同时执行无头实时几何 `ConfigureNotify` 检查 | 无头 `1920x1200` 实时几何与无变化合成 `ConfigureNotify` 检查（需要 `vulkan-swrast`） |
+| `gamescope` | 二进制与动态库检查；如同时具备软件 Vulkan（`vulkan-swrast`）与可写的 `/dev/udmabuf`，同时执行无头实时几何 `ConfigureNotify` 检查 | 无头 `1920x1200` 实时几何与无变化合成 `ConfigureNotify` 检查（需要 `vulkan-swrast` 与可写的 `/dev/udmabuf`） |
 | `libinput` | epoch、`libinput.so` 提供项、Panasonic 圆形触控板 quirks、链接和 context 创建 | 修补后的 circular-scroll litest 与 pointer VM 仍是单独的发布检查 |
 | `libinput-tools` | CLI 命令和辅助程序、无 debug GUI、ELF/运行库依赖及与 `libinput` 的版本匹配 | 没有另一套完整套件 |
 

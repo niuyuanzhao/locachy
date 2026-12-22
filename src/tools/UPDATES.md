@@ -567,7 +567,7 @@ are checked at once.
 | `libmupdf` | Standalone Markdown heading anchors without system `cmark-gfm` | PDF, EPUB and `view-render` |
 | `libpaper` | Repeated init/done, catalog cleanup and XDG ownership | ASan/UBSan with leak detection |
 | `libva-intel-driver` | Driver `dlopen` ABI check and BT.601/BT.709/SMPTE 240M VPP capability advertisement | Same checks under ASan/UBSan with leak detection |
-| `gamescope` | Binary/linkage check, plus headless `ConfigureRequest`/`ConfigureNotify` live-geometry probe when software Vulkan (`vulkan-swrast`) is installed | Headless `1920x1200` `ConfigureRequest` live-geometry and no-op synthetic `ConfigureNotify` probe (requires `vulkan-swrast`) |
+| `gamescope` | Binary/linkage check, plus headless `ConfigureRequest`/`ConfigureNotify` live-geometry probe when software Vulkan (`vulkan-swrast`) and writable `/dev/udmabuf` are available | Headless `1920x1200` `ConfigureRequest` live-geometry and no-op synthetic `ConfigureNotify` probe (requires `vulkan-swrast` and writable `/dev/udmabuf`) |
 | `libinput` | Raised epoch, `libinput.so` provides, Panasonic circular-pad quirks, link and context creation | Patched upstream circular-scroll litest and pointer VM tests remain separate release checks |
 | `libinput-tools` | CLI commands and helpers, no debug GUI, ELF/runtime dependencies and matching `libinput` release | No separate suite |
 
