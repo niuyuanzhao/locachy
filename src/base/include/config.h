@@ -59,7 +59,7 @@ int conf_read_fields(const char *path, struct conf_field *fields, size_t count);
 int conf_read_fields_text(const char *text, size_t length, struct conf_field *fields, size_t count);
 
 struct base_container_conf {
-    char package[128], extras[481], command[256], arguments[256], directories[481];
+    char package[128], extras[481], optional[481], command[256], arguments[256], directories[481];
     char desktop[256], vm_kind[32], vm_name[64], tor_port[8], preset[400];
     int network, camera, host, x11, vm, tor, own_tor, directories_found;
 };

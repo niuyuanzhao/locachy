@@ -116,7 +116,7 @@ class Validation(Base):
         p = subprocess.run([sys.executable, "-I", "-B", str(HELPER), "validate", str(self.tree({"edge.conf": EDGE}))],
                            capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stdout), (0, "OK 1 app presets, format 1\n"))
-        self.refused("not compatible: format 4", fmt="4\n")
+        self.refused("not compatible: format 5", fmt="5\n")
         self.refused("not compatible: format 1", fmt=" 1\n")
         self.refused("no FORMAT", fmt=None)
         tree = self.tree({})
@@ -205,6 +205,20 @@ class Validation(Base):
         with self.assertRaisesRegex(apps.CatalogError, "tor requires format 3"):
             apps.read_catalog(str(dest))
 
+    def test_format_four_accepts_optional_while_older_formats_refuse_it(self):
+        text = EDGE + 'optional="movit calf"\n'
+        tree = self.tree({"edge.conf": text}, fmt="4\n")
+        self.assertEqual(apps.validate_tree(str(tree)), ("4", {"edge": text.encode()}))
+        for old_fmt in ("1\n", "2\n", "3\n"):
+            self.refused("optional requires format 4", {"edge.conf": text}, fmt=old_fmt)
+        self.refused("optional is not package names", {"edge.conf": EDGE + 'optional="ok -bad"\n'}, fmt="4\n")
+        dest = self.root / "format-four-catalog"
+        apps.write_catalog({"edge": text.encode()}, str(dest), apps.new_meta("4", "medium"))
+        self.assertEqual(sorted(apps.read_catalog(str(dest))), ["edge"])
+        (dest / "CATALOG").write_text('format="3"\norigin="medium"\n')
+        with self.assertRaisesRegex(apps.CatalogError, "optional requires format 4"):
+            apps.read_catalog(str(dest))
+
     def test_the_catalog_command_writes_a_new_catalog_only_from_a_valid_tree(self):
         dest = self.root / "catalog"
         tree = self.tree({"edge.conf": EDGE})
@@ -217,10 +231,10 @@ class Validation(Base):
         self.assertEqual(sorted(apps.read_catalog(str(dest))), ["edge"])
         p = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(p.returncode, 1)  # never over an existing one
-        bad = self.tree({"edge.conf": EDGE}, fmt="4\n")
+        bad = self.tree({"edge.conf": EDGE}, fmt="5\n")
         p = subprocess.run(command[:5] + [str(bad), str(self.root / "other")] + command[7:], capture_output=True,
                            text=True)
-        self.assertEqual((p.returncode, p.stderr), (1, "not compatible: format 4\n"))
+        self.assertEqual((p.returncode, p.stderr), (1, "not compatible: format 5\n"))
         self.assertFalse((self.root / "other").exists())
         p = subprocess.run(command[:7] + ["somewhere"] + command[8:], capture_output=True, text=True)
         self.assertEqual(p.returncode, 1)
@@ -243,10 +257,10 @@ class Catalog(Base):
     def test_incompatible_format_keeps_the_old_catalog(self):
         self.install()
         before = {p.name: p.read_bytes() for p in self.catalog().iterdir()}
-        c2 = self.commit({"FORMAT": "4\n", "apps/edge.conf": EDGE.replace("wayland", "x11")}, "Format four")
-        with self.assertRaisesRegex(apps.CatalogError, "not compatible: format 4"):
+        c2 = self.commit({"FORMAT": "5\n", "apps/edge.conf": EDGE.replace("wayland", "x11")}, "Format five")
+        with self.assertRaisesRegex(apps.CatalogError, "not compatible: format 5"):
             apps.check(str(self.apps_dir), self.url, "main", str(self.conf), str(self.signers))
-        with self.assertRaisesRegex(apps.CatalogError, "not compatible: format 4"):
+        with self.assertRaisesRegex(apps.CatalogError, "not compatible: format 5"):
             apps.apply(str(self.apps_dir), c2, str(self.conf), str(self.signers), self.url, "main")
         self.assertEqual({p.name: p.read_bytes() for p in self.catalog().iterdir()}, before)
 

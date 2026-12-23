@@ -10200,6 +10200,10 @@ msgid "Extras"
 msgstr ""
 
 #: progs/packages.c
+msgid "Optional"
+msgstr ""
+
+#: progs/packages.c
 msgid "Command"
 msgstr ""
 
@@ -10514,6 +10518,10 @@ msgstr ""
 msgid ""
 "A new container: from a preset (its lines filled in; then it is yours), or "
 "blank"
+msgstr ""
+
+#: progs/packages.c
+msgid "Too many extra packages to add another."
 msgstr ""
 
 #: progs/packages.c

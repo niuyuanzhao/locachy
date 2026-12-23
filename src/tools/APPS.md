@@ -24,10 +24,10 @@ One helper reads and installs the catalog: `src/link/locachy_apps.py`
 updater loads it; `make.sh`, the live entry and `make-installer.sh` run it as
 `python3 -I locachy_apps.py validate|catalog|bootstrap ...`.
 
-## The repository (format 3)
+## The repository (format 4)
 
 ```
-FORMAT          one line: 3
+FORMAT          one line: 4
 apps/NAME.conf  the presets
 README.md, README.zh.md, LICENSE
 tools/check.py  checks it with a system's own helper:
@@ -38,10 +38,10 @@ Its files are data. They are parsed and validated, never sourced or run.
 The first invalid file rejects the whole catalog, and the installed catalog
 stays as it is:
 
-- `FORMAT` must be a format this system reads (`1`, `2` or `3`); otherwise
+- `FORMAT` must be a format this system reads (`1`, `2`, `3` or `4`); otherwise
   `not compatible: format N`. Format 2 adds `host` and `wrapper`; format 3
-  adds `tor`, `own_tor` and `own_tor_port` (earlier formats still refuse keys
-  added after them). Update the system
+  adds `tor`, `own_tor` and `own_tor_port`; format 4 adds `optional` (earlier
+  formats still refuse keys added after them). Update the system
   before its catalog: older systems reject a newer format visibly and keep
   their previous catalog.
 - `NAME` is `[a-z0-9][a-z0-9._-]{0,62}` (not `window-*`). Each preset is a regular file (not a
@@ -49,11 +49,13 @@ stays as it is:
   one preset.
 - A line is empty, a `#` comment or `KEY="VALUE"`. Keys are `package`,
   `extras`, `command`, `arguments`, `network`, `camera`, `screencast`, `directories`,
-  `desktop`, `x11`, in format 2 `host` and `wrapper`, and in format 3 `tor`,
-  `own_tor` and `own_tor_port`. An unknown key, a key given twice or any other
+  `desktop`, `x11`, in format 2 `host` and `wrapper`, in format 3 `tor`,
+  `own_tor` and `own_tor_port`, and in format 4 `optional`. An unknown key, a key given twice or any other
   line rejects the catalog.
 - A value has no `"`, `\`, `$`, backquote or control character. `package` is
-  one pacman package name; `extras` are package names separated by spaces;
+  one pacman package name; `extras` and `optional` are package names separated by spaces
+  (`optional` packages are shown as toggles in Packages when creating or editing a container,
+  adding or removing them from `extras`);
   `command` is an absolute path without `..` or spaces; `network`, `tor`, `camera`,
   `screencast` and `x11` (also `host`) are `0` or `1`; `directories` are absolute paths without `..`
   separated by colons; `desktop` are `*.desktop` names. `wrapper` is empty or

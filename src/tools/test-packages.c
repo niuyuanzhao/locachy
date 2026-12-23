@@ -1529,6 +1529,22 @@ int main(int argc, char **argv)
         (const int[]){ CLICK(0), CLICK(1), CLICK(2), K_EOL, 'x', RESIZE, 'y', SNAP, '\n', CLICK(3), END });
     assert(has("conf/edge.conf", "arguments=\"-zxy\"") && snapped("Container edge"));
 
+    /* Optional packages from a preset can be toggled on/off while editing a container,
+     * including existing containers that inherit optional= from their catalog preset. */
+    put("catalog/optdemo.conf", "package=\"sl\"\nextras=\"\"\noptional=\"sl\"\ncommand=\"/usr/bin/sl\"\nnetwork=\"0\"\n");
+    put("conf/optdemo.conf", "package=\"sl\"\nextras=\"\"\ncommand=\"/usr/bin/sl\"\nnetwork=\"0\"\n");
+    run("edit: optional package inherited from catalog toggles into extras on Enter",
+        (const int[]){ '\t', K_DOWN, K_DOWN, K_DOWN, '\n', K_DOWN, K_DOWN, K_DOWN, SNAP, '\n', SNAP,
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+    assert(snapped("[ ] sl") && snapped("[x] sl"));
+    assert(has("conf/optdemo.conf", "extras=\"sl\"") && has("conf/optdemo.conf", "optional=\"sl\""));
+    run("edit: toggling an enabled optional package off removes it from extras",
+        (const int[]){ '\t', K_DOWN, K_DOWN, K_DOWN, '\n', K_DOWN, K_DOWN, K_DOWN, '\n', SNAP,
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+    assert(snapped("[ ] sl") && has("conf/optdemo.conf", "extras=\"\""));
+    unlink(D("conf/optdemo.conf"));
+    unlink(D("catalog/optdemo.conf"));
+
     char refusal[400], shared[512];
     snprintf(shared, sizeof shared, "%s/Downloads", D("home"));
     assert(directory_refused(shared, refusal, sizeof refusal));

@@ -46,7 +46,7 @@ _ = gettext.gettext
 
 APPS_DIR = "/var/lib/locachy/apps"
 SOURCE_COMMIT_FILE = "/usr/local/lib/locachy/source-commit"
-FORMATS = ("1", "2", "3") # format 2 adds host; format 3 adds tor, own_tor, own_tor_port
+FORMATS = ("1", "2", "3", "4") # format 2 adds host; format 3 adds tor, own_tor, own_tor_port; format 4 adds optional
 MAX_BYTES = 16 * 1024
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -75,6 +75,7 @@ CHECKS = {
     "host": _BOOL,
     "package": (lambda v: bool(PACKAGE.fullmatch(v)), "one package name"),
     "extras": (lambda v: all(PACKAGE.fullmatch(w) for w in v.split()), "package names separated by spaces"),
+    "optional": (lambda v: all(PACKAGE.fullmatch(w) for w in v.split()), "package names separated by spaces"),
     "command": _COMMAND,
     "wrapper": (lambda v: not v or _COMMAND[0](v), _COMMAND[1]),
     "arguments": (lambda v: True, ""),
@@ -95,7 +96,7 @@ CHECKS = {
 REQUIRED = ("package", "command")
 
 
-def preset_values(name, data, fmt="3"):
+def preset_values(name, data, fmt="4"):
     """KEY -> VALUE of preset NAME (its bytes), validated: UTF-8, each line
     empty, a comment or KEY="VALUE", each key known and once, each value of
     its kind; package and command there."""
@@ -118,6 +119,8 @@ def preset_values(name, data, fmt="3"):
             raise CatalogError(f"{where}: {key} requires format 2")
         if key in ("tor", "own_tor", "own_tor_port") and fmt in ("1", "2"):
             raise CatalogError(f"{where}: {key} requires format 3")
+        if key == "optional" and fmt in ("1", "2", "3"):
+            raise CatalogError(f"{where}: {key} requires format 4")
         if key not in CHECKS:
             raise CatalogError(f"{where}: unknown key {key}")
         if key in values:
@@ -151,7 +154,7 @@ def _read(path):
         return f.read(MAX_BYTES + 1)
 
 
-def _presets(directory, extra=(), fmt="3"):
+def _presets(directory, extra=(), fmt="4"):
     """NAME -> (bytes, values) of the presets in directory, where every entry but extra
     is a valid NAME.conf: the first that is not rejects them all."""
     found = {}
@@ -338,7 +341,7 @@ conf_values = cfg.parse_conf_text
 
 
 def packages(values):
-    return " ".join((values.get("package", "") + " " + values.get("extras", "")).split())
+    return " ".join(((values.get("package") or "") + " " + (values.get("extras") or "")).split())
 
 
 def merge_changes(current, base, new):
@@ -366,7 +369,6 @@ def compare(apps_dir, commit, conf_dir, signers):
         return None
     _, old, new, todo = _prepare_commit(apps_dir, commit, conf_dir, "locachy-apps-check-")
     preview, reviews, tor_reviews = [], [], []
-    pkgs_of = lambda v: " ".join(((v.get("package") or "") + " " + (v.get("extras") or "")).split())
     for name, path in todo:
         base = _preset_base(os.path.join(apps_dir, "baseline", name + ".conf"), old.get(name))
         if base is None:
@@ -377,7 +379,7 @@ def compare(apps_dir, commit, conf_dir, signers):
             continue
         values = new[name][1]
         if changes := merge_changes(current, base[1], values):
-            preview.append((name, list(changes), pkgs_of(current), pkgs_of(current | changes)))
+            preview.append((name, list(changes), packages(current), packages(current | changes)))
         for key in ("host", "tor", "own_tor"):
             before, after = current.get(key) == "1", values.get(key) == "1"
             if before != after:

@@ -1413,7 +1413,7 @@ struct form {
 enum { B_SAVE, B_BUILD, B_CANCEL, BUTTONS };
 
 /* Stable ui_field.id encoding: (field_kind << 8) | index (always nonzero). */
-enum field { F_PRESET = 1, F_NAME, F_PACKAGE, F_EXTRAS, F_COMMAND, F_ARGUMENTS, F_NETWORK, F_TOR, F_TOR_PORT,
+enum field { F_PRESET = 1, F_NAME, F_PACKAGE, F_EXTRAS, F_OPTIONAL, F_COMMAND, F_ARGUMENTS, F_NETWORK, F_TOR, F_TOR_PORT,
              F_CAMERA, F_DIRS, F_ACCESS, F_ALWAYS, F_SAVE, F_BUILD, F_CANCEL };
 static inline int FID(enum field field, int index) { return ((int)field << 8) | (index & 0xFF); }
 
@@ -1429,6 +1429,7 @@ static const struct ui_field_spec form_specs[] = {
                     .offset = offsetof(struct form, config.package), .size = sizeof ((struct form *)0)->config.package },
     [F_EXTRAS] = { .kind = UI_FIELD_TEXT, .label = N_("Extras"), .ops = &form_ops,
                    .offset = offsetof(struct form, config.extras), .size = sizeof ((struct form *)0)->config.extras },
+    [F_OPTIONAL] = { .kind = UI_FIELD_ACTION, .label = N_("Optional"), .ops = &form_ops },
     [F_COMMAND] = { .kind = UI_FIELD_TEXT, .label = N_("Command"), .ops = &form_ops,
                      .offset = offsetof(struct form, config.command), .size = sizeof ((struct form *)0)->config.command },
     [F_ARGUMENTS] = { .kind = UI_FIELD_TEXT, .label = N_("Arguments"), .ops = &form_ops,
@@ -1467,6 +1468,28 @@ static int nth_word(const char *s, int i, char *out, size_t size)
         }
         s += len;
     }
+}
+
+/* Check whether word is in space-separated extras (toggle 0), or toggle it in
+ * or out of extras (toggle 1: 1 added, 0 removed, -1 full). */
+static int extra_toggle(char *extras, size_t size, const char *word, int toggle)
+{
+    char cur[128], out[512] = "";
+    size_t len = 0;
+    int found = 0, count = 0;
+    for (int i = 0; nth_word(extras, i, cur, sizeof cur); i++) {
+        count++;
+        if (strcmp(cur, word) == 0) { found = 1; continue; }
+        if (toggle) len += (size_t)snprintf(out + len, sizeof out - len, "%s%s", len ? " " : "", cur);
+    }
+    if (!toggle) return found;
+    if (!found) {
+        if (count >= MAX_PKGS - 1 || len + (len ? 1 : 0) + strlen(word) >= size || len + (len ? 1 : 0) + strlen(word) >= sizeof out)
+            return -1;
+        snprintf(out + len, sizeof out - len, "%s%s", len ? " " : "", word);
+    }
+    base_copy_z(extras, size, out);
+    return !found;
 }
 
 /* Package names separated by spaces, max of them at most: letters, digits,
@@ -1513,18 +1536,23 @@ static void modal_underlay(void *arg)
  * AUR is asked on the network, which may take a while). */
 static void form_lookup(struct form *f)
 {
-    char names[sizeof f->config.package + sizeof f->config.extras], *w[6], *out = NULL, *save = NULL;
+    char names[sizeof f->config.package + sizeof f->config.extras + sizeof f->config.optional], *w[6], *out = NULL, *save = NULL;
     char *argv[MAX_PKGS + 3] = { PKG, "info" };
     f->ninfo = 0;
-    if (!f->config.package[0] && !f->config.extras[0]) return;
-    if (!valid_packages(f->config.package, 1) || !valid_packages(f->config.extras, MAX_PKGS - 1)) {
+    if (!f->config.package[0] && !f->config.extras[0] && !f->config.optional[0]) return;
+    if (!valid_packages(f->config.package, 1) || !valid_packages(f->config.extras, MAX_PKGS - 1) ||
+        !valid_packages(f->config.optional, MAX_PKGS - 1)) {
         say_notice(1, "%s", _("Its packages are not package names: not looked up."));
         return;
     }
     say_notice(0, _("Looking up %s %s in the repositories and the AUR..."), f->config.package, f->config.extras);
     int argc = 2;
-    snprintf(names, sizeof names, "%s %s", f->config.package, f->config.extras);
-    for (char *tok = strtok_r(names, " ", &save); tok && argc < MAX_PKGS + 2; tok = strtok_r(NULL, " ", &save)) argv[argc++] = tok;
+    snprintf(names, sizeof names, "%s %s %s", f->config.package, f->config.extras, f->config.optional);
+    for (char *tok = strtok_r(names, " ", &save); tok && argc < MAX_PKGS + 2; tok = strtok_r(NULL, " ", &save)) {
+        int dup = 0;
+        for (int i = 2; i < argc; i++) dup |= strcmp(argv[i], tok) == 0;
+        if (!dup) argv[argc++] = tok;
+    }
     argv[argc] = NULL;
     if (argc == 2) { say_notice(0, "%s", ""); return; }
     if (run_capture_env(argv, NULL, &out) != 0) {
@@ -1653,10 +1681,18 @@ static int pkg_form_fmt(const struct ui_field *field, char *buf, size_t size, vo
         snprintf(info, sizeof info, "%s", f->is_new ? _("letters, digits, . _ - (from a letter or digit)") : _("fixed once made"));
         break;
     case F_PACKAGE:
-    case F_EXTRAS: {
-        const char *name = fld == F_PACKAGE ? f->config.package :
-                           nth_word(f->config.extras, fi, word, sizeof word) ? word : "";
-        base_copy_z(value, sizeof value, name[0] ? name : _("(none)"));
+    case F_EXTRAS:
+    case F_OPTIONAL: {
+        const char *name = "";
+        if (fld == F_PACKAGE) name = f->config.package;
+        else if (fld == F_OPTIONAL) name = nth_word(f->config.optional, fi, word, sizeof word) ? word : "";
+        else for (int i = 0, seen = 0; nth_word(f->config.extras, i, word, sizeof word); i++)
+                 if (!extra_toggle((char *)f->config.optional, 0, word, 0) && seen++ == fi) { name = word; break; }
+        if (fld == F_OPTIONAL)
+            snprintf(value, sizeof value, "[%c] %s",
+                     extra_toggle((char *)f->config.extras, 0, name, 0) ? 'x' : ' ', name);
+        else
+            base_copy_z(value, sizeof value, name[0] ? name : _("(none)"));
         if (!name[0]) {
             base_copy_z(info, sizeof info, fld == F_PACKAGE ? _("its program's: from the repositories or the AUR")
                                                            : _("more packages, separated by spaces"));
@@ -1761,18 +1797,20 @@ static int pkg_form_rebuild(struct ui_field *out, int max, void *arg)
     struct form *f = arg;
     static struct ui_field_spec specs[UI_FORM_MAX_FIELDS];
     char word[128];
-    int n = 0, extras = 0;
+    int n = 0, extras = 0, optional = 0;
     f->tor_mode = !f->config.tor ? 0 : f->config.own_tor ? 2 : 1;
     if (max > UI_FORM_MAX_FIELDS) max = UI_FORM_MAX_FIELDS;
     snprintf(f->header, sizeof f->header,
              f->is_new ? _("A new container: %s   %s/%s.conf") : _("Container %s   %s/%s.conf"),
              f->name[0] ? f->name : _("(no name yet)"), CONF_DIR, f->name[0] ? f->name : "NAME");
-    while (nth_word(f->config.extras, extras, word, sizeof word)) extras++;
+    for (int i = 0; nth_word(f->config.extras, i, word, sizeof word); i++)
+        extras += !extra_toggle(f->config.optional, 0, word, 0);
+    while (nth_word(f->config.optional, optional, word, sizeof word)) optional++;
     for (enum field fld = F_PRESET; fld <= F_CANCEL && n < max; fld++) {
-        if ((fld == F_PRESET && !f->is_new) || (fld == F_TOR && !f->config.network) ||
+        if ((fld == F_PRESET && !f->is_new) || (fld == F_OPTIONAL && !optional) || (fld == F_TOR && !f->config.network) ||
             (fld == F_TOR_PORT && !(f->config.network && f->config.tor && f->config.own_tor)) ||
             ((fld == F_CAMERA || fld == F_DIRS) && f->config.host)) continue;
-        int count = fld == F_EXTRAS && extras ? extras : fld == F_DIRS ? f->ndirs + 1 : 1;
+        int count = fld == F_EXTRAS && extras ? extras : fld == F_OPTIONAL ? optional : fld == F_DIRS ? f->ndirs + 1 : 1;
         for (int i = 0; i < count && n < max; i++) {
             specs[n] = form_specs[fld];
             specs[n].id = FID(fld, i);
@@ -1829,7 +1867,7 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
     }
     if (!spec) return 0;
     if (key_action(key, mods) == ACT_SAVE) { fld = F_SAVE; spec = &form_specs[fld]; key = '\n'; dir = 0; }
-    if (dir && spec->kind != UI_FIELD_TOGGLE && spec->kind != UI_FIELD_CHOICE) return 1;
+    if (dir && spec->kind != UI_FIELD_TOGGLE && spec->kind != UI_FIELD_CHOICE && fld != F_OPTIONAL) return 1;
     if (!dir && key != '\n' && key != ' ' && key != K_POINTER) return 0;
     if (fld == F_PRESET) {
         static char items[64][320];
@@ -1858,6 +1896,14 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
             f->changed = 1;
             form_lookup(f);
         }
+    } else if (fld == F_OPTIONAL) {
+        char word[128];
+        if (nth_word(f->config.optional, fi, word, sizeof word)) {
+            if (extra_toggle(f->config.extras, sizeof f->config.extras, word, 1) < 0)
+                say_notice(1, "%s", _("Too many extra packages to add another."));
+            else
+                f->changed = 1;
+        }
     } else if (fld == F_NAME && !f->is_new) {
         say_notice(0, "%s", _("The name of a container is fixed once it is made."));
     } else if (spec->kind == UI_FIELD_TEXT && fld != F_COMMAND && fld != F_TOR_PORT) {
@@ -1869,11 +1915,34 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
         ui_form_emit_fields(&field, 1, &edit, 1, f, 0, f);
         field.text_flags = UI_LINE_NO_QUOTE;
         base_copy_z(text, sizeof text, field.text);
+        char kept[sizeof f->config.extras] = "", before[sizeof f->config.extras] = "";
+        if (fld == F_EXTRAS && f->config.optional[0]) {
+            char cur[128], nonopt[sizeof f->config.extras] = "";
+            for (int i = 0; nth_word(f->config.extras, i, cur, sizeof cur); i++) {
+                char *dst = extra_toggle(f->config.optional, 0, cur, 0) ? kept : nonopt;
+                extra_toggle(dst, sizeof f->config.extras, cur, 1);
+            }
+            base_copy_z(f->config.extras, sizeof f->config.extras, nonopt);
+        }
+        base_copy_z(before, sizeof before, field.text);
         int result = ui_field_step(&field, UI_FIELD_ENTER, NULL, &(struct ui_prompt){
             .on_help = help_screen, .modal = { .underlay = modal_underlay }, .quit_flag = &quit_asked,
         });
+        int edited = strcmp(before, field.text) != 0;
+        if (fld == F_EXTRAS && kept[0]) {
+            if (!edited) base_copy_z(f->config.extras, sizeof f->config.extras, text);
+            else for (int i = 0; nth_word(kept, i, before, sizeof before); i++) {
+                if (!extra_toggle(f->config.extras, 0, before, 0) &&
+                    extra_toggle(f->config.extras, sizeof f->config.extras, before, 1) < 0) {
+                    base_copy_z(f->config.extras, sizeof f->config.extras, text);
+                    say_notice(1, "%s", _("Too many extra packages to add another."));
+                    edited = 0;
+                    break;
+                }
+            }
+        }
         if (result == UI_FORM_QUIT) return result;
-        if (strcmp(text, field.text)) {
+        if (edited) {
             f->changed = 1;
             if (fld == F_PACKAGE || fld == F_EXTRAS) form_lookup(f);
         }
@@ -2003,8 +2072,9 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
                         { "arguments", f->config.arguments }, { "network", f->config.network ? "1" : "0" }, { "camera", f->config.camera ? "1" : "0" },
                         { "directories", dirs_ }, { "host", f->config.host ? "1" : "0" }, { "tor", f->config.tor ? "1" : "0" },
                         { "own_tor", own_tor ? "1" : "0" }, { "own_tor_port", port_ }, { "packages", NULL },
+                        { "optional", f->config.optional },
                     };
-                    size_t nvalues = sizeof values / sizeof values[0];
+                    size_t nvalues = sizeof values / sizeof values[0] - (f->config.optional[0] ? 0 : 1);
                     char lock_dir[320], lock_path[320];
                     snprintf(lock_dir, sizeof lock_dir, "%s/%s", APP_RUNTIME, f->name);
                     int lock = -1;
@@ -2096,6 +2166,16 @@ static void edit_container_with(const char *name, const struct form *seed)
         snprintf(f.name, sizeof f.name, "%s", name);
         snprintf(path, sizeof path, "%s/%s.conf", CONF_DIR, name);
         form_load_conf(path, &f);
+        if (!f.config.optional[0]) {
+            const char *dirs[] = { APPS_CATALOG, SYSTEM_PRESETS };
+            for (size_t i = 0; i < sizeof dirs / sizeof dirs[0] && !f.config.optional[0]; i++) {
+                char ppath[320];
+                struct base_container_conf pc = { 0 };
+                snprintf(ppath, sizeof ppath, "%s/%s.conf", dirs[i], name);
+                if (base_container_conf_read(ppath, &pc) == 0 && pc.optional[0])
+                    base_copy_z(f.config.optional, sizeof f.config.optional, pc.optional);
+            }
+        }
         f.snapshot_host = f.config.host;
         f.snapshot_own_tor = f.config.tor && f.config.own_tor;
         f.snapshot_state = read_conf_bytes(path, f.snapshot, sizeof f.snapshot, &f.snapshot_len) == 0 ? 1

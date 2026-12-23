@@ -333,8 +333,11 @@ class InstallerProfile(unittest.TestCase):
             self.assertIn(said, result.stderr)
             self.assertFalse(self.work.exists())  # never an empty catalog
             self.assertFalse(self.out.exists())
-        (self.apps / "FORMAT").write_text("4\n")
-        refused("not compatible: format 4")
+        (self.apps / "FORMAT").write_text("5\n")
+        refused("not compatible: format 5")
+        (self.apps / "FORMAT").write_text("3\n")
+        (self.apps / "apps/edge.conf").write_text('optional="movit"\n')
+        refused("optional requires format 4")
         (self.apps / "FORMAT").write_text("2\n")
         (self.apps / "apps/edge.conf").write_text('tor="1"\n')
         refused("tor requires format 3")
@@ -769,13 +772,13 @@ print(json.dumps({'snapshot': os.environ['LOCACHY_INSTALL_SNAPSHOT'],
         selected = json.loads(self.entry('--ui')[0])
         self.env['LOCACHY_INSTALL_SNAPSHOT'] = selected['snapshot']
         self.commit('v3')
-        (self.apps / 'FORMAT').write_text('4\n')
+        (self.apps / 'FORMAT').write_text('5\n')
         self.apps_commit('Unsupported format')
         result = self.run_entry('--refresh-live')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '')
         self.assertIn('the app presets could not be refreshed', result.stderr)
-        self.assertIn('not compatible: format 4', result.stderr)
+        self.assertIn('not compatible: format 5', result.stderr)
         self.assertEqual(self.entry('--check'), ('v2 fetched --check', ''))
         self.assertEqual(self.apps_seen(), ('fetched', selected['catalog']))
 
@@ -867,10 +870,10 @@ print(json.dumps({'snapshot': os.environ['LOCACHY_INSTALL_SNAPSHOT'],
         out, err = self.entry("--check")
         self.assertEqual((err, self.apps_seen()), ("", ("fetched earlier", path)))
         # Content this system does not take: the one fetched before, and why.
-        (self.apps / "FORMAT").write_text("4\n")
-        self.apps_commit("Format four")
+        (self.apps / "FORMAT").write_text("5\n")
+        self.apps_commit("Format five")
         self.entry("--yes")
-        self.assertEqual(self.apps_seen(), (f"fetched before: {self.APPS_URL} (main): not compatible: format 4", path))
+        self.assertEqual(self.apps_seen(), (f"fetched before: {self.APPS_URL} (main): not compatible: format 5", path))
         self.assertIn(f'commit="{first}"', (self.apps_fetched / "CATALOG").read_text())
         # Another branch, never fetched from: the medium's own.
         self.entry("--yes", "--apps-branch", "other")

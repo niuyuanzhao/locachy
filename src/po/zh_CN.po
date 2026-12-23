@@ -10260,6 +10260,10 @@ msgid "Extras"
 msgstr "附加包"
 
 #: progs/packages.c
+msgid "Optional"
+msgstr "可选包"
+
+#: progs/packages.c
 msgid "Command"
 msgstr "启动命令"
 
@@ -10579,6 +10583,10 @@ msgid ""
 "A new container: from a preset (its lines filled in; then it is yours), or "
 "blank"
 msgstr "新建容器：从预设模板创建（自动填充各项，可自由修改），或创建空白容器"
+
+#: progs/packages.c
+msgid "Too many extra packages to add another."
+msgstr "附加包数量已达上限，无法继续添加。"
 
 #: progs/packages.c
 msgid "The name of a container is fixed once it is made."
