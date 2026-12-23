@@ -18,7 +18,7 @@
 
 - `locachy-tpm secure-boot` 用标准工具生成密钥：`sbctl create-keys` 生成 PK、KEK、db，`ukify genkey` 在 `/etc/systemd/` 生成 PCR 签名密钥对。
 - `locachy-boot` 用 `ukify --signtool=sbsign --secureboot-private-key=… --secureboot-certificate=… --no-sign-kernel`（未安装 `sbsign` 时回退到 `systemd-sbsign`）构建 UKI，并加上 `--pcr-private-key=… --pcr-public-key=… --phases=enter-initrd`。这样映像带有它度量到 `enter-initrd` 为止的 PCR 11 值，并用 PCR 密钥签名（`.pcrsig`、`.pcrpkey`）。initramfs 中有 `/etc/initrd-release`，systemd 的 TPM 令牌靠它找到 stub 放的 `/.extra/tpm2-pcr-signature.json`。
-- `locachy-tpm secure-boot --enroll [--microsoft]` 运行 `sbctl enroll-keys`，其中包括 sbctl 自己的 option ROM 检查（它读取 securityfs 中的 TPM 事件日志）。只在设置模式下可用。只有在固件启动的映像（`EFI/locachy/locachy.efi` 和 `EFI/BOOT/BOOTX64.EFI`）与刚签好的那份逐字节相同之后才会登记；否则一开安全启动机器就起不来。
+- `locachy-tpm secure-boot --enroll [--microsoft]` 运行 `sbctl enroll-keys`，其中包括 sbctl 自己的 option ROM 检查（它读取 securityfs 中的 TPM 事件日志）。只在设置模式下可用。只有在固件启动的映像（`EFI/locachy/locachy.efi` 和 `EFI/BOOT/BOOTX64.EFI`，ARM64 上是 `BOOTAA64.EFI`）与刚签好的那份逐字节相同之后才会登记；否则一开安全启动机器就起不来。
 - 磁盘绑定为 `systemd-cryptenroll --tpm2-pcrs=7 --tpm2-public-key=… --tpm2-public-key-pcrs=11 --wipe-slot=tpm2`。新槽位写入之后才删除旧的 TPM 2.0 槽位。
 - 1 号进程在打开任何磁盘之前度量 `enter-initrd`，在离开 initramfs 或恢复休眠的系统之前度量 `leave-initrd`。它像 `systemd-pcrphase-initrd.service` 一样使用 `systemd-pcrextend`，并为此挂载 efivarfs。因此密钥只在已签名映像的 initramfs 中打开，在运行中的系统里永远打不开。
 - 登记密钥会改变 PCR 7。原先已绑定的磁盘各得到一个专用密钥槽：一把 256 位随机密钥，存于加密根分区上的 `/var/lib/locachy/tpm-pending`。如果 TPM 在运行中的系统里仍能打开磁盘（PCR 0+7 绑定可以），就用现有的 TPM 密钥加这个槽位，否则用口令。下次启动时旧绑定失效，口令询问一次。随后 1 号进程运行 `locachy-tpm enroll --pending`，把磁盘绑定到新的 PCR 7 和签名策略，并删除该槽位及其密钥。安装程序用同一机制（`prepare`），因为 live 系统的 PCR 7 与已安装系统的不同。有绑定在等待时，设置显示"下次启动时绑定……"。
@@ -63,6 +63,7 @@
 登记保护措施：
 
 - 不使用自有密钥的 TPM 2.0 绑定显式传入 `--tpm2-public-key=`，防止 `systemd-cryptenroll` 自动加载已存在的 PCR 密钥附加 PCR 11 签名策略。
+- 固件从未写入过的 PCR（所有哈希组里都是全 0 或全 1），`enroll` 和 `prepare` 拒绝绑定，并指出是哪一个。这样的固件不会把它启动了什么记录到 TPM，在这台机器上启动的任何系统读到的都是同一个值，都能打开磁盘。这时安装程序不提供 TPM 解锁，设置里的 TPM 一行会写明原因。以前做好的绑定保持原样，继续有效；用 `clear` 可以删除。
 - ESP 上没有已签名映像时拒绝登记安全启动密钥。
 - 重新绑定仅在新 TPM 令牌写入成功后才删除旧令牌。
 - 检查 pending key 和手输口令解锁时使用 cryptsetup 的
@@ -88,8 +89,9 @@
   - 不带 PCR 密钥的 PCR 0+7 绑定，以及 `--pcrs`；
   - 等待中的绑定：密钥槽、权限、无安全启动时等待、用密钥文件绑定、删除；
   - `secure-boot --enroll`：生成密钥、映像先上 ESP、先用 TPM 自有密钥再用口令、sbctl 拒绝时不留等待中的绑定；
+  - 从未写入过的 PCR：拒绝绑定，不改动磁盘，保留以前的绑定；
   - `status`；
-  - 缺盘、删槽失败、prepare/retire 中断、原子保存失败、header I/O 错误及损坏请求的恢复；helper 测试共 18 项，含外部 token 假阳性和 root/swap 过渡槽核验。
+  - 缺盘、删槽失败、prepare/retire 中断、原子保存失败、header I/O 错误及损坏请求的恢复；这个脚本共有 25 项测试，其中包括外部 token 让无关密钥被误认为有效的情况，以及 root/swap 过渡槽的核对。
 - `tools/test-init-unlock.py` 编译实际 init 解锁/恢复函数，并用子进程可执行文件走真实 cryptsetup fork/pipe/exec 路径。15 项检查覆盖根分区授权、token/口令回退、胁迫优先级、高威胁烈度、root/swap 精确口令字节与参数，以及 token-only 的空 stdin。
 - `tools/test-install.py`：安装程序的建议、`--secure-boot` 检查、fwupd 报告，以及顺序（密钥先于映像生成，映像上了 ESP 之后才登记；然后 prepare，或密钥没登记进去时用 PCR 0+7 绑定）。
 - `tools/test-installer.c`：设置模式下的安全启动选项、参数、HSI 及其未通过的检查项。

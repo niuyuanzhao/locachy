@@ -771,6 +771,19 @@ static bool test_feature_vector_golden(void)
 
 /* ---- 11. Export / import round trip and invalid input rejection ---- */
 
+/* The controller's ChargeHistory as bat_ctrl_import_history takes it. */
+static void export_history(const struct bat_ctrl *c, struct bat_history_snapshot *out)
+{
+    const struct bat_charge_history *h = &c->history;
+    memset(out, 0, sizeof *out);
+    out->event_count = h->event_count;
+    memcpy(out->events, h->events, h->event_count * sizeof out->events[0]);
+    out->has_active_session = h->intervals[HIST_FIELD_ON_AC].active;
+    out->active_start_wall_sec = out->has_active_session ? h->intervals[HIST_FIELD_ON_AC].wall : 0;
+    out->day_count = h->day_count;
+    memcpy(out->days, h->days, h->day_count * sizeof out->days[0]);
+}
+
 static bool test_export_import_roundtrip_and_validation(void)
 {
     struct bat_ctrl c1;
@@ -781,7 +794,7 @@ static bool test_export_import_roundtrip_and_validation(void)
     (void)bat_ctrl_on_power(&c1, &on, BASE_DAY_UTC + H(1), 500.0 + 3600.0);
 
     struct bat_history_snapshot snap1;
-    bat_ctrl_export_history(&c1, &snap1);
+    export_history(&c1, &snap1);
     CHECK(snap1.event_count == 12);
     CHECK(snap1.has_active_session);
     CHECK(snap1.active_start_wall_sec == BASE_DAY_UTC + H(1));
@@ -799,7 +812,7 @@ static bool test_export_import_roundtrip_and_validation(void)
     CHECK(bat_hist_total(&c2.history, HIST_FIELD_ON_AC, 10.0) == 16 * H(6) + M(30));
 
     struct bat_history_snapshot snap2;
-    bat_ctrl_export_history(&c2, &snap2);
+    export_history(&c2, &snap2);
     CHECK(snap2.event_count == snap1.event_count);
     CHECK(snap2.day_count == snap1.day_count);
     CHECK(snap2.has_active_session == snap1.has_active_session);

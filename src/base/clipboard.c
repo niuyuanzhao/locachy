@@ -79,8 +79,10 @@ int clipboard_request(struct clipboard_message *message, int *fd, int timeout_ms
     return (int)message->status;
 }
 
-static int get_as(uint32_t operation, int primary, int *fd, size_t *size)
+/* mime and operation name one type: for the window's data device, for the host service. */
+static int get_as(const char *mime, uint32_t operation, int primary, int *fd, size_t *size)
 {
+    if (wayland_selection()) return wl_data_clipboard_get(primary, mime, fd, size);
     struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = operation,
         .selection = primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR };
     *fd = -1;
@@ -96,22 +98,17 @@ static int get_as(uint32_t operation, int primary, int *fd, size_t *size)
 
 int clipboard_get(int primary, int *fd, size_t *size)
 {
-    if (wayland_selection()) {
-        return wl_data_clipboard_get(primary, clipboard_text_mimes[0], fd, size);
-    }
-    return get_as(CLIPBOARD_GET, primary, fd, size);
+    return get_as(clipboard_text_mimes[0], CLIPBOARD_GET, primary, fd, size);
 }
 
 int clipboard_get_png(int *fd, size_t *size)
 {
-    if (wayland_selection()) {
-        return wl_data_clipboard_get(0, "image/png", fd, size);
-    }
-    return get_as(CLIPBOARD_GET_PNG, 0, fd, size);
+    return get_as("image/png", CLIPBOARD_GET_PNG, 0, fd, size);
 }
 
-static int set_as(uint32_t operation, int primary, const void *text, size_t size)
+static int set_as(const char *mime, uint32_t operation, int primary, const void *text, size_t size)
 {
+    if (wayland_selection()) return wl_data_clipboard_set(primary, mime, text, size);
     if (size && !text) { errno = EFAULT; return CLIPBOARD_FAILED; }
     int data = base_memfd_sealed("clipboard-data", size, size ? text : "");
     if (data < 0) return CLIPBOARD_FAILED;
@@ -126,37 +123,30 @@ static int set_as(uint32_t operation, int primary, const void *text, size_t size
 
 int clipboard_set(int primary, const void *text, size_t size)
 {
+    const char *mime = clipboard_text_mimes[0];
     if (tty_backend_active && tty_backend_active() && tty_backend_clipboard_set) {
         /* A mouse selection stays here: the terminal's clipboard is the
          * person's real one (OSC 52 "c"), not a primary selection. */
-        if (primary) return set_as(CLIPBOARD_SET, 1, text, size);
+        if (primary) return set_as(mime, CLIPBOARD_SET, 1, text, size);
         /* The terminal, then the host service that in-program paste reads.
          * The host is always set; a failure of either is reported. */
         int sent = tty_backend_clipboard_set((const char *)text, size);
-        int host = set_as(CLIPBOARD_SET, 0, text, size);
+        int host = set_as(mime, CLIPBOARD_SET, 0, text, size);
         if (sent < 0) return CLIPBOARD_FAILED;
         if (sent > 0) return host == CLIPBOARD_OK ? CLIPBOARD_TRUNCATED : CLIPBOARD_FAILED;
         return host == CLIPBOARD_OK ? CLIPBOARD_OK : CLIPBOARD_TERMINAL_ONLY;
     }
-    if (wayland_selection()) {
-        return wl_data_clipboard_set(primary, clipboard_text_mimes[0], text, size);
-    }
-    return set_as(CLIPBOARD_SET, primary, text, size);
+    return set_as(mime, CLIPBOARD_SET, primary, text, size);
 }
 
 int clipboard_set_png(const void *png, size_t size)
 {
-    if (wayland_selection()) {
-        return wl_data_clipboard_set(0, "image/png", png, size);
-    }
-    return set_as(CLIPBOARD_SET_PNG, 0, png, size);
+    return set_as("image/png", CLIPBOARD_SET_PNG, 0, png, size);
 }
 
 int clipboard_clear(int primary)
 {
-    if (wayland_selection()) {
-        return wl_data_clipboard_clear(primary);
-    }
+    if (wayland_selection()) return wl_data_clipboard_clear(primary);
     struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_CLEAR,
         .selection = primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR };
     return clipboard_request(&m, NULL, CLIPBOARD_TIMEOUT_MS);

@@ -120,12 +120,11 @@ enum helper_kind { HELPER_JSON, HELPER_POWER, HELPER_KEYMAP, HELPER_TERMINAL };
 struct child {
     pid_t pid;
     enum helper_kind kind;
-    int in, out, err; /* Observed descriptors; their lifetime belongs to base_child. */
     char command[32], input[SECRET_MAX + 1];
     int stopped, drain_limited;
     char *reply;
 };
-static struct child child = { .in = -1, .out = -1, .err = -1 };
+static struct child child;
 static struct base_child helper;
 static struct pollfd child_fds[BASE_CHILD_POLL_MAX];
 static struct ui_pane output_pane = { .hit = -1, .put = textsel_put };
@@ -365,9 +364,7 @@ static void pump_child(void)
     }
     if (ready <= 0) n = 0;
     int rc = base_child_step(&helper, fds, n), error = errno;
-    /* Snapshot the live descriptors without transferring ownership. */
-    child.in = helper.fd[0]; child.out = helper.fd[1]; child.err = helper.fd[2];
-    if (child.in < 0 && child.input[0]) {
+    if (helper.fd[0] < 0 && child.input[0]) {
         explicit_bzero(child.input, sizeof child.input);
         if (!child.stopped && helper.in_off != helper.spec.input_len && !helper.error) {
             log_text(_("Rescue helper did not accept the secret; stopping it."));
@@ -419,7 +416,7 @@ static void pump_child(void)
     }
     explicit_bzero(child.input, sizeof child.input);
     free(child.reply);
-    child = (struct child){ .in = -1, .out = -1, .err = -1 };
+    child = (struct child){0};
     if (cleanup && exiting) {
         if (success && !strcmp(state.state, "closed") && !state.active) {
             say("rescue: session cleanup verified");
@@ -747,12 +744,9 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
                         nkeymap_names++;
                     }
                 }
-                int init = 0, current = -1;
+                int current = base_text_index(keymap_names, sizeof *keymap_names, nkeymap_names, keyboard);
                 const char *items[KEYMAPS_MAX];
-                for (int i = 0; i < nkeymap_names; i++) {
-                    items[i] = keymap_names[i];
-                    if (!strcmp(items[i], keyboard)) init = current = i;
-                }
+                for (int i = 0; i < nkeymap_names; i++) items[i] = keymap_names[i];
                 struct keymap_pick_ctx ctx = { 0 };
                 struct ui_edit query;
                 ui_edit_init(&query, NULL, ctx.typed, sizeof ctx.typed, NULL);
@@ -761,7 +755,7 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
                     .subtitle = _("Type to filter; F2: US   F3: Japanese JIS   F4: custom   Enter: apply   Esc: cancel"),
                     .query = &query, .filterable = 1, .show_back = 1, .current = &current,
                     .on_key = keymap_key_cb, .on_help = help_cb, .arg = &ctx, .modal = { .wait = modal_wait_cb },
-                }, _("Keyboard layout"), items, nkeymap_names, init);
+                }, _("Keyboard layout"), items, nkeymap_names, current < 0 ? 0 : current);
                 if (chosen == UI_FORM_QUIT) begin_exit();
                 else {
                     const char *pick = ctx.quick ? ctx.quick : chosen >= 0 ? items[chosen] : NULL;

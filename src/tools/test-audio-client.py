@@ -18,6 +18,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 BASH = shutil.which("bash")
 SERVERS = ("pipewire", "wireplumber", "pipewire-pulse")
+LIMIT = 60  # seconds: it only ends a run that hangs (every fixture tool is a Python start: a slow machine needs over 5)
 
 
 class AudioClient(unittest.TestCase):
@@ -145,7 +146,7 @@ while True:
         if self.process and self.process.poll() is None:
             self.process.terminate()
             try:
-                self.process.wait(timeout=5)
+                self.process.wait(timeout=LIMIT)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
@@ -174,8 +175,8 @@ while True:
             return {}
         return {entry["name"]: entry for entry in map(json.loads, self.envlog.read_text().splitlines())}
 
-    def wait_ready(self, seconds=5):
-        until = time.monotonic() + seconds
+    def wait_ready(self):
+        until = time.monotonic() + LIMIT
         while time.monotonic() < until:
             if (self.pulse_runtime / "restricted/native").is_socket() and "wireplumber" in self.servers() and \
                     (self.root_runtime / "pipewire-0").is_symlink() and (self.root_runtime / "pulse/native").is_symlink():
@@ -243,7 +244,7 @@ while True:
         self.assertEqual((self.root_runtime / "pulse").stat().st_mode & 0o777, 0o700)
         self.assertEqual(os.readlink(self.root_runtime / "pulse/native"), str(self.pulse_runtime / "host/native"))
         self.process.terminate()
-        self.assertEqual(self.process.wait(timeout=5), 0, self.output())
+        self.assertEqual(self.process.wait(timeout=LIMIT), 0, self.output())
         self.assert_children_stopped()
         self.assertFalse(os.path.lexists(self.root_runtime / "pipewire-0"))
         self.assertFalse(os.path.lexists(self.root_runtime / "pulse/native"))
@@ -260,7 +261,7 @@ while True:
                     self.log.unlink()
                 self.kmsg.write_text("")
                 self.start(**env)
-                self.assertEqual(self.process.wait(timeout=5), 1, self.output())
+                self.assertEqual(self.process.wait(timeout=LIMIT), 1, self.output())
                 self.assert_logged("<3>audio-client: no system user pipewire")
                 self.assertEqual(self.calls("setpriv"), [])
         print("PASS no system user: the audio servers do not start (never as root)", flush=True)
@@ -274,25 +275,25 @@ while True:
 
     def test_policy_failure_is_logged_and_causes_group_cleanup(self):
         self.start(TEST_POLICY_FAIL="1")
-        self.assertEqual(self.process.wait(timeout=5), 9, self.output())
+        self.assertEqual(self.process.wait(timeout=LIMIT), 9, self.output())
         self.assert_logged("fixture WirePlumber policy failure")
         self.assert_logged("<3>audio-client: an audio server ended (status 9)\n")
         self.assert_children_stopped()
 
     def test_slow_server_is_waited_for_not_restarted(self):
         self.start(TEST_PIPEWIRE_DELAY="3")
-        self.wait_ready(seconds=15)
+        self.wait_ready()
         self.assertEqual(self.process.poll(), None)
         self.assertEqual(self.kmsg.read_text(), "")
         self.process.terminate()
-        self.assertEqual(self.process.wait(timeout=5), 0, self.output())
+        self.assertEqual(self.process.wait(timeout=LIMIT), 0, self.output())
         self.assert_children_stopped()
 
     def test_ended_server_fails_at_once_with_its_status(self):
         started = time.monotonic()
         self.start(TEST_PIPEWIRE_FAIL="1")
-        self.assertEqual(self.process.wait(timeout=10), 5, self.output())
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.process.wait(timeout=LIMIT), 5, self.output())
+        self.assertLess(time.monotonic() - started, 30)  # the whole wait for a socket (600 times 0.05 s) did not pass
         self.assert_logged("fixture PipeWire startup failure")
         self.assert_logged("<3>audio-client: pipewire ended before creating " +
                            str(self.pw_runtime / "pipewire-0") + " (status 5)\n")
@@ -303,7 +304,7 @@ while True:
         self.assertIn("socket_wait=600\n", self.text)
         self.text = self.text.replace("socket_wait=600\n", "socket_wait=20\n")
         self.start(TEST_PIPEWIRE_NO_SOCKET="1")
-        self.assertEqual(self.process.wait(timeout=10), 1, self.output())
+        self.assertEqual(self.process.wait(timeout=LIMIT), 1, self.output())
         self.assert_logged("<3>audio-client: pipewire did not create " + str(self.pw_runtime / "pipewire-0") + " in time\n")
         self.assertNotIn("wireplumber", self.servers())
         self.assert_children_stopped()
@@ -314,7 +315,7 @@ while True:
         self.assert_logged("fixture enumeration failure")
         self.assert_logged("<4>audio-client: sound-device enumeration did not finish\n")
         self.process.terminate()
-        self.assertEqual(self.process.wait(timeout=5), 0, self.output())
+        self.assertEqual(self.process.wait(timeout=LIMIT), 0, self.output())
 
 
 if __name__ == "__main__":

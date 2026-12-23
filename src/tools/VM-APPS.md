@@ -22,7 +22,7 @@ All `vm_*` keys come from a closed set (`VM_KEYS` in `link/locachy_vm.py`). Any 
 | `vm_iso` | absolute path | Installation ISO (`cd0`), a regular file (not a directory or device); forwarded to `winmaint`; refused for `compute`. It boots first (`bootindex=1`), except a Windows ISO that `locachy-winiso` supplies, which boots first only while the disk is blank. Unset on a Windows guest: `locachy-winiso path windows` supplies its verified ISO when there is one ([WINISO.md](WINISO.md)). |
 | `vm_base` | absolute path | Read-only base disk (`raw` or `qcow2`) for `custom`; a copy-on-write overlay is created on first start. |
 | `vm_disk` | absolute path | Read-write disk (`raw` or `qcow2`) used directly by `custom`. |
-| `vm_uefi` | `"0"`, `"1"` | OVMF firmware (`custom` only; `"1"` default for `vm_os="windows"`, `"0"` for `linux`). |
+| `vm_uefi` | `"0"`, `"1"` | UEFI firmware, OVMF on x86-64 (`custom` only; `"1"` default for `vm_os="windows"`, `"0"` for `linux`; on ARM64 `"1"` for both, see [ARM64 hosts](#arm64-hosts)). |
 | `vm_tpm` | `"0"`, `"1"` | Emulated TPM 2.0 via `swtpm` (`custom` only; defaults to `"1"` for `windows` when `swtpm` is installed, else `"0"`). |
 | `vm_share_home` | `"0"`, `"1"` | Share uid 1000's entire home directory via `virtiofs` as mount tag `home` (`custom` only; default `"0"`). |
 | `vm_virtio_iso` | absolute path | Second read-only CD-ROM (`cd1`), e.g. `virtio-win.iso` (`custom`), a regular file; for `winmaint`, the virtio-win drivers it stages (`--virtio-iso`). A Windows guest without it gets the package's ISO from `locachy-winiso path virtio-win` when that is installed. With virtio-win, the drivers (`viostor`, `NetKVM`) are also staged into `drivers.img` as `$WinPEDriver$` and attached as `usb-storage,drive=drv0,bus=xhci.0,removable=on`; marking the seed removable makes Windows Setup search it for `$WinPEDriver$` and load the drivers automatically. |
@@ -141,6 +141,17 @@ Notes for Windows installation:
 - `vm_gpu="gl"` (`virtio-vga-gl` / virgl) is refused for `vm_os="windows"`.
 - For bare-metal dual-boot Maintenance Windows (`vm_kind="winmaint"`), see [WINMAINT.md](WINMAINT.md).
 
+## ARM64 hosts
+
+A VM app runs guests of the host's own architecture. On ARM64 that is an ARM64 guest under `qemu-system-aarch64`, with QEMU's machine type `virt`. That machine has no BIOS and none of a PC's built-in devices, so the QEMU arguments given elsewhere on this page, which are those of an x86-64 host, differ as follows. No VM app has been run on an ARM64 host yet.
+
+- **Firmware.** Every guest starts through UEFI, so `vm_uefi` is `"1"` unless set. With `"0"` the guest still starts through UEFI, but its UEFI variables are not kept. The firmware is found through QEMU's firmware descriptors (`/etc/qemu/firmware`, `/usr/share/qemu/firmware`), then in `/usr/share/edk2/aarch64` and `/usr/share/AAVMF`. No optional component installs it. Without it the VM is refused with `UEFI firmware (edk2) for aarch64 virtual machines is not installed`.
+- **CPU.** `host` with KVM, also for Windows guests (without the Hyper-V flags); `cortex-a57` without KVM. `smm=on` is never used.
+- **Display and input.** `vm_gpu="2d"` is `virtio-gpu-pci` and `"gl"` is `virtio-gpu-gl-pci`. A USB keyboard (`usb-kbd`) is added beside the USB tablet.
+- **Disks.** `vm_disk_bus="sata"` and every CD-ROM are attached to a `virtio-scsi-pci` controller, which Windows needs a driver for. `virtio` and `nvme` are the same as on x86-64.
+- **TPM.** The device is `tpm-tis-device`.
+- **Windows.** `vm_kind="winmaint"` is not available ([ARCHITECTURES.md](ARCHITECTURES.md)). `locachy-winiso` downloads and supplies the x64 ISO only, which does not start on ARM64: set `vm_iso` to an ARM64 ISO.
+
 ## Example configurations
 
 Linux desktop VM from a read-only base image:
@@ -178,14 +189,14 @@ For integration tests, `locachy-app` checks a fixed list of root-only environmen
 - `LOCACHY_WINMAINT_TOOL` — overrides `/usr/local/bin/locachy-winmaint`
 - `LOCACHY_COMPUTE_TOOL` — overrides `/usr/local/bin/locachy-compute`
 - `LOCACHY_VM_STATE` — redirects `/var/lib/locachy/vms`
-- `LOCACHY_QEMU_BIN` — overrides `qemu-system-x86_64`
+- `LOCACHY_QEMU_BIN` — overrides this architecture's QEMU (`qemu-system-x86_64`, or `qemu-system-aarch64` on ARM64)
 - `LOCACHY_VIRTIOFSD` — overrides `virtiofsd`
 - `LOCACHY_SWTPM` — overrides `swtpm`
 - `LOCACHY_WINISO_TOOL` — overrides `/usr/local/bin/locachy-winiso`
 
 ## Tests and what needs real hardware
 
-The automated tests live in `src/tools/test-app-vm.sh`. They run unprivileged on Linux in a user and mount namespace, with fixture cgroup files, a fake QMP server standing in for QEMU, and fake `swtpm`, `virtiofsd` and launcher helpers. Overlay creation uses real `qemu-img`; when `/dev/kvm` is usable, the suite also checks the argv with real `qemu-system-x86_64` and drives it over QMP. They cover: refusal of unknown and misplaced keys, path and ISO checks, the argv of Linux, Windows, SDL and GTK VMs, window tags and `window-close=off`, the freeze, resume and stop ordering, helper startup failure, the defaults of Windows guests with and without virtio-win (recorded in the configuration; explicit keys win), and ISOs supplied by `locachy-winiso`.
+The automated tests live in `src/tools/test-app-vm.sh`. They run unprivileged on Linux in a user and mount namespace, with fixture cgroup files, a fake QMP server standing in for QEMU, and fake `swtpm`, `virtiofsd` and launcher helpers. Overlay creation uses real `qemu-img`; when `/dev/kvm` is usable, the suite also checks the argv with this machine's own QEMU (`qemu-system-x86_64`, or `qemu-system-aarch64` on ARM64, where UEFI firmware for its guests must be installed too) and drives it over QMP. They cover: refusal of unknown and misplaced keys, path and ISO checks, the argv of Linux, Windows, SDL and GTK VMs, window tags and `window-close=off`, the freeze, resume and stop ordering, helper startup failure, the defaults of Windows guests with and without virtio-win (recorded in the configuration; explicit keys win), and ISOs supplied by `locachy-winiso`.
 
 Only real hardware can confirm: the QEMU GTK window inside `labwc` (including what closing it does), real `virtiofsd` daemons and guest mounts, real `swtpm`, `vm_gpu="gl"` (virgl), disk and network throughput, Windows installations with the virtio drivers, and the uid 1000 drop under real host root (the tests run unprivileged, so the drop is checked by argument composition only).
 

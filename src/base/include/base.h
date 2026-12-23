@@ -63,7 +63,7 @@ int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms);
 int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int check_status);
 #define MACHINES_DIR "/usr/local/share/locachy/machines"
 int base_brightness_get(int *cur, int *max_val);
-int base_brightness_set(int target, int max_ref);
+int base_brightness_set(int target, int max_ref); /* the level now set, never below the visible minimum; or -1 */
 int base_brightness_restore(void);
 int base_brightness_key(int action_key, char *toast, size_t size);
 
@@ -166,6 +166,9 @@ int url_has_scheme(const char *s);
 /* Exact key match; returns the raw label, or fallback when absent. */
 struct base_label { const char *key, *label; };
 const char *base_label_lookup(const struct base_label *table, size_t n, const char *key, const char *fallback);
+/* The first of n rows of stride bytes that is text, or -1: a char[][], structs
+ * whose name comes first, or (stride 0) a table of pointers. NULL text: -1. */
+int base_text_index(const void *rows, size_t stride, int n, const char *text);
 /* cgroup.c: the "populated" and "frozen" values of a cgroup v2 cgroup.events
  * file at events_path; 0 when absent or unreadable. */
 int cgroup_populated(const char *events_path);

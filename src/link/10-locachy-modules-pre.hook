@@ -5,14 +5,16 @@
 # Arch's kernel-modules-hook's 10-linux-modules-pre.hook, its trigger and its
 # place first in the order (before other packages' hooks that remove module
 # files); Remove is added, since choosing another kernel (rc.conf
-# boot_kernel) can remove the running kernel's package. Not AbortOnFail, as
-# upstream: the transaction goes on, and the failure is said.
+# boot_kernel) can remove the running kernel's package, and modules.order, for
+# a kernel whose image is in /boot. Not AbortOnFail, as upstream: the
+# transaction goes on, and the failure is said.
 [Trigger]
 Type = Path
 Operation = Install
 Operation = Upgrade
 Operation = Remove
 Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/modules/*/modules.order
 
 [Action]
 Description = LOCachy: keeping the running kernel's modules until it is replaced...

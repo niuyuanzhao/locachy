@@ -144,12 +144,12 @@ struct machine_pass {
     void *arg;
 };
 
-/* A machine profile's own description (description, brand, machine), not a
+/* A machine profile's own description (description, brand, arch, machine), not a
  * setting it lends rc.conf. */
 static void forward_machine_kv(const char *name, const char *value, void *arg)
 {
     struct machine_pass *mp = arg;
-    if (strcmp(name, "description") && strcmp(name, "brand") && strcmp(name, "machine"))
+    if (strcmp(name, "description") && strcmp(name, "brand") && strcmp(name, "arch") && strcmp(name, "machine"))
         mp->fn(name, value, mp->arg);
 }
 

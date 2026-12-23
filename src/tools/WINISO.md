@@ -5,7 +5,7 @@
 Windows VM apps ([VM-APPS.md](VM-APPS.md)) and Maintenance Windows
 ([WINMAINT.md](WINMAINT.md)) need two ISOs: the Windows installation ISO and the
 virtio-win driver ISO. `locachy-winiso` supplies both, so nobody has to give
-their paths:
+their paths. They are the x64 editions, so Settings offers them on x86-64 only:
 
 - **virtio-win** comes from the AUR package `virtio-win` (in the `winmaint`
   module). Its recipe downloads one pinned release from Fedora's

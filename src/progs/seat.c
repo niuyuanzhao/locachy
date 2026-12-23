@@ -58,14 +58,6 @@ struct proto_header {
     uint16_t size;
 } __attribute__((packed));
 
-struct proto_server_device_opened {
-    int device_id;
-} __attribute__((packed));
-
-struct proto_server_error {
-    int error_code;
-} __attribute__((packed));
-
 struct seat_dev {
     int id;
     int fd;
@@ -107,10 +99,7 @@ static enum seat_ctl_event seat_ctl_recv(int ctl)
     char msg[CONTROL_MAX];
     int fds[CONTROL_MAX_FDS], nfds = 0;
     int len = control_recv(ctl, msg, sizeof msg, fds, &nfds);
-    if (len <= 0) {
-        for (int i = 0; i < nfds; i++) close(fds[i]);
-        return CTL_END;
-    }
+    if (len <= 0) return CTL_END; /* control_recv gives no descriptor then */
     seat_control_message(ctl, msg, len, fds, nfds);
     if (len == 8 && strcmp(msg, "mastered") == 0) return CTL_MASTERED;
     if (strcmp(msg, "take") == 0) return CTL_TAKE;
@@ -230,8 +219,7 @@ static void handle_client_msg(int cfd)
         int id = next_dev_id++;
         devs[ndevs] = (struct seat_dev){ .id = id, .fd = dev_fd, .is_drm = is_drm };
         snprintf(devs[ndevs++].path, sizeof devs[0].path, "%.127s", path);
-        struct proto_server_device_opened resp = { .device_id = id };
-        send_fd(cfd, SERVER_DEVICE_OPENED, &resp, sizeof resp, dev_fd);
+        send_fd(cfd, SERVER_DEVICE_OPENED, &id, sizeof id, dev_fd);
         break;
     }
     case CLIENT_CLOSE_DEVICE: {
@@ -254,8 +242,7 @@ static void handle_client_msg(int cfd)
     case CLIENT_CLOSE_SEAT: send_fd(cfd, SERVER_SEAT_CLOSED, NULL, 0, -1); break;
     default: error = EINVAL; break;
     }
-    if (error) send_fd(cfd, SERVER_ERROR, &(struct proto_server_error){ .error_code = error },
-                       sizeof(struct proto_server_error), -1);
+    if (error) send_fd(cfd, SERVER_ERROR, &error, sizeof error, -1);
 }
 
 /* The keyboards process 1 lends with the seat ("take", "keys"), passed on to
@@ -333,9 +320,9 @@ static int bar_apps_len;
 static int bar_locks_seen; /* a "locks" from the bar was read (its answer to a release) */
 
 /* The bar reports locks (its grab may hide them from process 1), activity,
- * and wait-panel actions. A query after self-exec only replays a panel that
- * still belongs to the active seat; the container states are replayed
- * whether the seat is active or not. */
+ * wait-panel actions, and tablet mode and Keep awake requests. A query after
+ * self-exec only replays a panel that still belongs to the active seat; the
+ * container states are replayed whether the seat is active or not. */
 static void bar_reports(int ctl)
 {
     char msg[64];
@@ -376,7 +363,7 @@ static void bar_reports(int ctl)
             long locks = strtol(fields[1], &end, 10);
             if (locks < 0 || locks > (KEYS_LOCK_CAPS | KEYS_LOCK_NUM) || *end) continue;
             bar_locks_seen = 1;
-        } else if (strcmp(fields[0], "tablet") ||
+        } else if ((strcmp(fields[0], "tablet") && strcmp(fields[0], "keep-awake")) ||
                    (strcmp(fields[1], "on") && strcmp(fields[1], "off") && strcmp(fields[1], "toggle"))) continue;
         if (ctl >= 0) control_send_fields(ctl, (const char *const[]){ fields[0], fields[1], NULL });
     }
@@ -884,11 +871,14 @@ int main(int argc, char **argv)
     const struct base_watch_spec ready_spec = { "/run/user/0", IN_CREATE | IN_MOVED_TO };
     int ready_fd = is_labwc ? base_inotify_open(&ready_spec, 1, NULL) : -1;
 
+    double display_up = 0;
     for (;;) {
         int timeout = -1;
         if (startup == WAIT_WAYLAND || startup == CLIENTS_STARTED) {
-            double elapsed = uptime() - display_started;
+            double now = uptime(), elapsed = now - display_started;
             int wayland = access("/run/user/0/wayland-0", F_OK) == 0;
+            if (wayland && !display_up) display_up = now;
+            double up = display_up ? now - display_up : 0; /* its clients can start only then */
             if (startup == WAIT_WAYLAND && wayland) {
                 start_labwc_clients(ctl, &bar_pid, &control_pid);
                 startup = CLIENTS_STARTED;
@@ -896,7 +886,7 @@ int main(int argc, char **argv)
             int x11 = access(X11_RECORD, F_OK) != 0 && access(XWAYLAND, X_OK) == 0;
             int bar = bar_pid > 0 && access(BAR_SOCKET, F_OK) != 0;
             if (wayland && ctl >= 0 && access("/run/user/0/locachy-0", F_OK) == 0 &&
-                (!x11 || elapsed > X11_WAIT) && (!bar || elapsed > BAR_WAIT)) {
+                (!x11 || up > X11_WAIT) && (!bar || up > BAR_WAIT)) {
                 if (x11) say("seat: Xwayland did not start within %d s: X11 programs cannot open windows", X11_WAIT);
                 if (bar) say("seat: locachy-bar did not start within %d s: tray and notifications may be unavailable", BAR_WAIT);
                 startup = DISPLAY_READY;
@@ -905,12 +895,13 @@ int main(int argc, char **argv)
                 gestures(1);
                 if (ready_fd >= 0) close(ready_fd);
                 ready_fd = -1;
-            } else if (elapsed > 15) {
+            } else if (elapsed > COMPOSITOR_WAIT) {
                 say("seat: labwc startup timed out");
                 kill(comp_pid, SIGTERM);
                 break;
             } else {
-                double left = (bar && elapsed <= BAR_WAIT ? BAR_WAIT : x11 && elapsed <= X11_WAIT ? X11_WAIT : 15) - elapsed;
+                double left = wayland && bar && up <= BAR_WAIT ? BAR_WAIT - up : wayland && x11 && up <= X11_WAIT ? X11_WAIT - up :
+                              COMPOSITOR_WAIT - elapsed;
                 timeout = ready_fd < 0 ? 1000 : (int)(left * 1000) + 10;
             }
         }

@@ -947,8 +947,7 @@ static int eligible(const struct ifaddrs *a, int *tail)
     ssize_t size = readlink(path, driver, sizeof driver - 1);
     if (size <= 0 || (size_t)size == sizeof driver - 1) return 0;
     driver[size] = '\0';
-    const char *base = strrchr(driver, '/');
-    return !strcmp(base ? base + 1 : driver, "thunderbolt-net");
+    return !strcmp(base_path_name(driver), "thunderbolt-net");
 }
 
 enum address_class { ADDRESS_DENIED, ADDRESS_LOOPBACK, ADDRESS_LINK, ADDRESS_TUNNEL };
@@ -1006,21 +1005,13 @@ static void listeners_refresh(int enabled)
         int tail;
         if (!eligible(a, &tail)) continue;
         if (address_class(a->ifa_addr) != (tail ? ADDRESS_TUNNEL : ADDRESS_LINK)) continue;
-        struct sockaddr_storage ss = {0};
-        socklen_t len;
-        if (a->ifa_addr->sa_family == AF_INET) {
-            struct sockaddr_in *v = (struct sockaddr_in *)&ss;
-            *v = *(struct sockaddr_in *)a->ifa_addr;
-            v->sin_port = htons(d.port);
-            len = sizeof *v;
-        } else if (a->ifa_addr->sa_family == AF_INET6) {
-            struct sockaddr_in6 *v = (struct sockaddr_in6 *)&ss;
-            *v = *(struct sockaddr_in6 *)a->ifa_addr;
-            v->sin6_port = htons(d.port);
-            if (!tail && !(v->sin6_scope_id = if_nametoindex(a->ifa_name))) continue;
-            len = sizeof *v;
-        } else continue;
-        int fd = bind_address((struct sockaddr *)&ss, len, a->ifa_name);
+        /* Its address, IPv4 or IPv6 by address_class(), completed in place. */
+        struct sockaddr_in *v4 = (struct sockaddr_in *)a->ifa_addr;
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)a->ifa_addr;
+        int ipv4 = a->ifa_addr->sa_family == AF_INET;
+        *(ipv4 ? &v4->sin_port : &v6->sin6_port) = htons(d.port);
+        if (!ipv4 && !tail && !(v6->sin6_scope_id = if_nametoindex(a->ifa_name))) continue;
+        int fd = bind_address(a->ifa_addr, ipv4 ? sizeof *v4 : sizeof *v6, a->ifa_name);
         if (fd >= 0) d.listeners[i++] = fd;
         else fprintf(stderr, "periphd: cannot bind %s on port %u: %s\n", a->ifa_name, d.port, strerror(errno));
     }
@@ -1064,6 +1055,81 @@ static int admit_operator(const struct base_peer_id *id, const char *path, void 
     (void)id; (void)arg;
     return !strstr(path, "app_") && !strstr(path, "locachy-compute") &&
            !strstr(path, "service_tailnet_ssh") && !strstr(path, "tailnet-ssh");
+}
+
+/* remote-list PEER ENDPOINT, or attach PEER ENDPOINT KIND DEVICE [WIDTH HEIGHT
+ * FPS]: NULL once a session to that peer owns the control connection fd,
+ * else why not. */
+static const char *connect_peer(int fd, int n, char *const v[])
+{
+    int list = !strcmp(v[0], "remote-list");
+    size_t peer_len = n >= 2 ? strspn(v[1], lowercase_hex) : 0;
+    enum kind kind = !list && n >= 4 ? parse_kind(v[3]) : NONE;
+    struct periph_cam_mode mode = {0};
+    if ((list ? n != 3 : n != 5 && n != 8) || peer_len < 16 || peer_len > 32 || v[1][peer_len]) return "Invalid peer request";
+    if (!list && (!kind || !dev_id_ok(v[4]))) return "Invalid device";
+    if (n == 8) {
+        int w = decimal(v[5], 1, UINT16_MAX), h = decimal(v[6], 1, UINT16_MAX), fps = decimal(v[7], 1, UINT16_MAX);
+        if (kind != CAMERA || w < 0 || h < 0 || fps < 0) return "Invalid camera mode";
+        mode = (struct periph_cam_mode){ .width = (uint16_t)w, .height = (uint16_t)h, .fps = (uint16_t)fps };
+    }
+    struct addrinfo *a;
+    if (endpoint(v[2], 1, AI_NUMERICHOST, &a)) return "Expected a numeric host:port endpoint";
+    struct peer_record r = {0};
+    SSL_CTX *ctx = NULL;
+    int root = store_open(AT_FDCWD, d.store, 1);
+    if (root >= 0) {
+        int client = store_open(root, "client", 1), err = errno;
+        int bundle = client < 0 ? -1 : store_open(client, v[1], 1);
+        if (client >= 0) { err = errno; close(client); }
+        if (bundle >= 0) {
+            if (!record_read(bundle, "peer.json", v[1], 1, &r)) ctx = tls_context(bundle, 0, 1);
+            close(bundle);
+        } else if (err == ENOENT) {
+            char file[sizeof r.id + 5];
+            snprintf(file, sizeof file, "%s.json", v[1]);
+            int dir = store_open(root, "peers", 1);
+            if (dir >= 0) {
+                if (!record_read(dir, file, v[1], 1, &r)) ctx = tls_context(root, 0, 0);
+                close(dir);
+            }
+        }
+        close(root);
+    }
+    if (!ctx) {
+        freeaddrinfo(a);
+        return "No valid client identity and certificate pin for this paired peer; "
+               "save its pairing token with locachy-pair export-client";
+    }
+    int sfd = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
+    enum address_class cls = address_class(a->ai_addr);
+    unsigned int zone = cls == ADDRESS_LINK ? ((const struct sockaddr_in6 *)a->ai_addr)->sin6_scope_id : 0;
+    int allowed = sfd >= 0 && d.test && cls == ADDRESS_LOOPBACK;
+    struct ifaddrs *ifs = NULL;
+    if (sfd >= 0 && !d.test && (zone || cls == ADDRESS_TUNNEL) && getifaddrs(&ifs) < 0) ifs = NULL;
+    for (const struct ifaddrs *it = ifs; it && !allowed; it = it->ifa_next) {
+        int tail;
+        if (!it->ifa_addr || it->ifa_addr->sa_family != a->ai_family || !eligible(it, &tail)) continue;
+        if (zone ? tail || if_nametoindex(it->ifa_name) != zone : !tail) continue;
+        allowed = setsockopt(sfd, SOL_SOCKET, SO_BINDTODEVICE, it->ifa_name, (socklen_t)strlen(it->ifa_name) + 1) == 0;
+    }
+    if (ifs) freeifaddrs(ifs);
+    int connected = allowed && connect(sfd, a->ai_addr, a->ai_addrlen) == 0;
+    int reachable = connected || (allowed && errno == EINPROGRESS);
+    freeaddrinfo(a);
+    if (!reachable && sfd >= 0) close(sfd);
+    struct peer *p = reachable ? peer_new(sfd, ctx, NULL) : NULL;
+    SSL_CTX_free(ctx);
+    if (!allowed) return "No permitted Tailscale or Thunderbolt route to peer";
+    if (!reachable) return "Cannot connect to paired peer";
+    if (!p) return "Cannot create TLS session (connection limit or TLS setup failure)";
+    if (!connected) p->phase = CONNECT;
+    p->ctl = fd;
+    p->record = r;
+    p->kind = kind;
+    p->mode = mode;
+    if (!list) base_copy_z(p->dev_id, sizeof p->dev_id, v[4]);
+    return NULL;
 }
 
 /* Called as soon as a connection is accepted, so a local process that is not
@@ -1122,92 +1188,8 @@ static int control(int fd)
             error = NULL;
         }
     } else if (n > 0 && (!strcmp(v[0], "remote-list") || !strcmp(v[0], "attach"))) {
-        int list = !strcmp(v[0], "remote-list");
-        size_t peer_len = n >= 2 ? strspn(v[1], lowercase_hex) : 0;
-        enum kind kind = !list && n >= 4 ? parse_kind(v[3]) : NONE;
-        int w = 0, h = 0, fps = 0;
-        struct periph_cam_mode mode = {0};
-        struct addrinfo *a = NULL;
-        struct peer_record r;
-        SSL_CTX *ctx = NULL;
-        if ((list ? n != 3 : n != 5 && n != 8) || peer_len < 16 || peer_len > 32 || v[1][peer_len])
-            error = "Invalid peer request";
-        else if (!list && (!kind || !dev_id_ok(v[4])))
-            error = "Invalid device";
-        else if (!list && n == 8 && (kind != CAMERA ||
-                 (w = decimal(v[5], 1, UINT16_MAX)) < 0 || (h = decimal(v[6], 1, UINT16_MAX)) < 0 ||
-                 (fps = decimal(v[7], 1, UINT16_MAX)) < 0))
-            error = "Invalid camera mode";
-        else if (endpoint(v[2], 1, AI_NUMERICHOST, &a))
-            error = "Expected a numeric host:port endpoint";
-        else {
-            if (!list && n == 8) mode = (struct periph_cam_mode){ .width = (uint16_t)w, .height = (uint16_t)h, .fps = (uint16_t)fps };
-            int root = store_open(AT_FDCWD, d.store, 1);
-            if (root >= 0) {
-                int client = store_open(root, "client", 1), err = errno;
-                int bundle = client < 0 ? -1 : store_open(client, v[1], 1);
-                if (client >= 0) { err = errno; close(client); }
-                if (bundle >= 0) {
-                    if (!record_read(bundle, "peer.json", v[1], 1, &r)) ctx = tls_context(bundle, 0, 1);
-                    close(bundle);
-                } else if (err == ENOENT) {
-                    char file[sizeof r.id + 5];
-                    snprintf(file, sizeof file, "%s.json", v[1]);
-                    int dir = store_open(root, "peers", 1);
-                    if (dir >= 0) {
-                        if (!record_read(dir, file, v[1], 1, &r)) ctx = tls_context(root, 0, 0);
-                        close(dir);
-                    }
-                }
-                close(root);
-            }
-            if (!ctx) {
-                freeaddrinfo(a);
-                error = "No valid client identity and certificate pin for this paired peer; "
-                        "save its pairing token with locachy-pair export-client";
-            } else {
-                int sfd = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
-                enum address_class cls = address_class(a->ai_addr);
-                int allowed = sfd >= 0 && (d.test ? cls == ADDRESS_LOOPBACK : 0);
-                if (sfd >= 0 && !d.test) {
-                    unsigned int zone = cls == ADDRESS_LINK ? ((const struct sockaddr_in6 *)a->ai_addr)->sin6_scope_id : 0;
-                    struct ifaddrs *ifs;
-                    if ((zone || cls == ADDRESS_TUNNEL) && getifaddrs(&ifs) == 0) {
-                        for (const struct ifaddrs *it = ifs; it; it = it->ifa_next) {
-                            int tail;
-                            if (!it->ifa_addr || it->ifa_addr->sa_family != a->ai_family || !eligible(it, &tail)) continue;
-                            if (zone ? tail || if_nametoindex(it->ifa_name) != zone : !tail) continue;
-                            if (setsockopt(sfd, SOL_SOCKET, SO_BINDTODEVICE, it->ifa_name, (socklen_t)strlen(it->ifa_name) + 1) == 0) {
-                                allowed = 1;
-                                break;
-                            }
-                        }
-                        freeifaddrs(ifs);
-                    }
-                }
-                int connected = allowed && connect(sfd, a->ai_addr, a->ai_addrlen) == 0;
-                int connect_error = errno;
-                freeaddrinfo(a);
-                if (!allowed || (!connected && connect_error != EINPROGRESS)) {
-                    if (sfd >= 0) close(sfd);
-                    SSL_CTX_free(ctx);
-                    error = allowed ? "Cannot connect to paired peer" : "No permitted Tailscale or Thunderbolt route to peer";
-                } else {
-                    struct peer *p = peer_new(sfd, ctx, NULL);
-                    SSL_CTX_free(ctx);
-                    if (!p) error = "Cannot create TLS session (connection limit or TLS setup failure)";
-                    else {
-                        if (!connected) p->phase = CONNECT;
-                        p->ctl = fd;
-                        p->record = r;
-                        p->kind = kind;
-                        p->mode = mode;
-                        if (!list) base_copy_z(p->dev_id, sizeof p->dev_id, v[4]);
-                        return 0; /* The live TLS operation now owns fd. */
-                    }
-                }
-            }
-        }
+        error = connect_peer(fd, n, v);
+        if (!error) return 0; /* The live TLS operation now owns fd. */
     }
     if (error) snprintf(reply, sizeof reply, "error %s\n", error);
     ctl_reply(fd, reply);
@@ -1258,20 +1240,18 @@ static int cli(int argc, const char **argv)
 
 int main(int argc, const char **argv)
 {
-    const char *name = strrchr(argv[0], '/');
     if (argc >= 2 && !strcmp(argv[1], "--ctl")) return cli(argc - 2, argv + 2);
-    if (!strcmp(name ? name + 1 : argv[0], "locachy-periph")) return cli(argc - 1, argv + 1);
-    static const char *const env_names[] = {
-        "LOCACHY_PERIPH_PEERS_DIR", "LOCACHY_PERIPH_SOCK_PATH", "LOCACHY_PERIPH_STATE_PATH",
-        "LOCACHY_PERIPH_PID_PATH", "LOCACHY_PERIPH_META_DIR", "LOCACHY_PERIPH_SYSFS_INPUT",
-        "LOCACHY_PERIPH_DEV_ROOT", "LOCACHY_PERIPH_TEST_LISTEN",
+    if (!strcmp(base_path_name(argv[0]), "locachy-periph")) return cli(argc - 1, argv + 1);
+    const struct { const char **out, *name, *fallback; } env[] = {
+        { &d.store, "LOCACHY_PERIPH_PEERS_DIR", "/etc/locachy/peers" },
+        { &d.sock, "LOCACHY_PERIPH_SOCK_PATH", LOCACHY_PERIPH_SOCK },
+        { &d.state, "LOCACHY_PERIPH_STATE_PATH", LOCACHY_PERIPH_STATE },
+        { &d.pid, "LOCACHY_PERIPH_PID_PATH", LOCACHY_PERIPH_PID },
+        { &d.meta, "LOCACHY_PERIPH_META_DIR", "/run/locachy" },
+        { &d.sysfs, "LOCACHY_PERIPH_SYSFS_INPUT", NULL }, { &d.dev, "LOCACHY_PERIPH_DEV_ROOT", NULL },
+        { &d.test, "LOCACHY_PERIPH_TEST_LISTEN", NULL },
     };
-    static const char *const env_defs[] = {
-        "/etc/locachy/peers", LOCACHY_PERIPH_SOCK, LOCACHY_PERIPH_STATE,
-        LOCACHY_PERIPH_PID, "/run/locachy", NULL, NULL, NULL,
-    };
-    const char **env_dst[] = { &d.store, &d.sock, &d.state, &d.pid, &d.meta, &d.sysfs, &d.dev, &d.test };
-    for (size_t i = 0; i < ARRAY_LEN(env_dst); i++) *env_dst[i] = env_default(env_names[i], env_defs[i]);
+    for (size_t i = 0; i < ARRAY_LEN(env); i++) *env[i].out = env_default(env[i].name, env[i].fallback);
     d.mock_hid = d.test ? env_default("LOCACHY_PERIPH_TEST_MOCK_HID", NULL) : NULL;
     if (d.test && !strcmp(env_default("LOCACHY_PERIPH_TEST_MOCK_CAM", "0"), "1")) d.mock_cam = &mock_camera;
     /* A shorter keepalive lets the loopback test observe a silent peer. */

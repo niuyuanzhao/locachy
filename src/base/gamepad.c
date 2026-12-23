@@ -128,16 +128,16 @@ int gamepad_event(struct gamepad_state *g, const struct input_event *ev, long lo
         }
     }
     if (ev->type != EV_ABS) return 0;
+    int horizontal = ev->code == ABS_X || ev->code == ABS_HAT0X;
+    int low = horizontal ? K_LEFT : K_UP, high = horizontal ? K_RIGHT : K_DOWN;
     if (g->hat_dpad && (ev->code == ABS_HAT0X || ev->code == ABS_HAT0Y)) {
-        int low = ev->code == ABS_HAT0X ? K_LEFT : K_UP;
-        int high = ev->code == ABS_HAT0X ? K_RIGHT : K_DOWN;
         if (ev->value == 0)
             return g->hold_key == low || g->hold_key == high ? direction_event(g, g->hold_key, 0, now_ms) : 0;
         int key = ev->value < 0 ? low : high;
         return g->hold_key != key ? direction_event(g, key, 1, now_ms) : 0;
     }
     if (ev->code != ABS_X && ev->code != ABS_Y) return 0;
-    struct gamepad_axis *a = ev->code == ABS_X ? &g->ax : &g->ay;
+    struct gamepad_axis *a = horizontal ? &g->ax : &g->ay;
     if (a->max <= a->min) return 0;
     long long center = ((long long)a->min + a->max) / 2;
     long long half = ((long long)a->max - a->min) / 2;
@@ -149,8 +149,6 @@ int gamepad_event(struct gamepad_state *g, const struct input_event *ev, long lo
     if (distance > enter) dir = delta < 0 ? -1 : 1;
     else if (distance < leave || distance == 0) dir = 0;
     if (dir == a->dir) return 0;
-    int low = ev->code == ABS_X ? K_LEFT : K_UP;
-    int high = ev->code == ABS_X ? K_RIGHT : K_DOWN;
     if (a->dir) direction_event(g, a->dir < 0 ? low : high, 0, now_ms);
     a->dir = dir;
     return dir ? direction_event(g, dir < 0 ? low : high, 1, now_ms) : 0;

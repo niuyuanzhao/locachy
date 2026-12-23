@@ -158,6 +158,8 @@ int base_mount_each(const struct base_mounts *m, base_mount_visit visit, void *a
 enum base_mount_kind base_mount_kind(const struct base_mount_entry *e);
 void base_mount_free(struct base_mounts *m);
 
+/* Close fd (nothing when negative) and leave errno as it was. */
+void base_close(int fd);
 /* Write every byte, retrying EINTR and short writes; is_socket uses MSG_NOSIGNAL. */
 int base_write_all(int fd, const void *data, size_t n, int is_socket);
 

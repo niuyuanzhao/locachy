@@ -537,8 +537,8 @@ static void test_rotation(void)
     assert(!outputs[0].soft_cursor && !outputs[1].soft_cursor);
     assert(cursor_bo[3].handle != 0 && cursor_bo[1].handle != 0);
     /* Verify rotated BO pixels for transform 3 against cursor_image. */
-    int cw3, ch3, hx3, hy3;
-    cursor_turned_geom(3, &cw3, &ch3, &hx3, &hy3);
+    struct cursor_box box3 = cursor_place(&outputs[0]);
+    int cw3 = box3.w, ch3 = box3.h, hx3 = box3.hot_x, hy3 = box3.hot_y;
     assert(cw3 == cursor_h && ch3 == cursor_w);
     const uint32_t *bo3 = (const uint32_t *)cursor_bo[3].map;
     for (int ny = 0; ny < ch3; ny++) {
@@ -620,7 +620,7 @@ static void test_rotation(void)
     drawing_surface = &mirrored;
     free(drawing_surface->pixels);
     drawing_surface->pixels = NULL;
-    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
+    drop_presented(drawing_surface);
     unlink(test_font);
     snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX"); /* mkstemp's template again */
     puts("PASS rotation lifecycle: panel orientation default, monitors.conf override, logical swap, HW/SW cursors, "
@@ -822,7 +822,7 @@ static void test_lifecycle(void)
      * off; it is not put on before it is wanted. */
     assert(cursor_calls == 0);
     screen_cursor_visible(1);
-    assert(cursor_calls == 2 && cursor_handle && cursor_map && !outputs[0].soft_cursor);
+    assert(cursor_calls == 2 && cursor_bo[0].handle && cursor_bo[0].map && !outputs[0].soft_cursor);
     screen_cursor_move(3, 2);
     assert(cursor_calls == 4);
     assert(cursor_last_x == 4 - hot_x && cursor_last_y == 3 - hot_y); /* HDMI 12x10: 8x6 fitted as 12x9 */
@@ -989,7 +989,7 @@ static void test_lifecycle(void)
     drawing_surface = &mirrored;
     free(drawing_surface->pixels);
     drawing_surface->pixels = NULL;
-    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
+    drop_presented(drawing_surface);
     unlink(test_font);
 }
 
@@ -1122,7 +1122,7 @@ static void test_present_diff(void)
     drawing_surface = &mirrored;
     free(drawing_surface->pixels);
     drawing_surface->pixels = NULL;
-    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
+    drop_presented(drawing_surface);
     unlink(test_font);
     puts("PASS row-wise present diff skips identical frames and tightens dirty rects in mirrored and extended modes");
 }
@@ -1164,7 +1164,7 @@ static void test_live_bar(void)
     screen_release();
     assert(audio_held == 0 && screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms) == 0 && ms == -1);
     unlink(test_font); free(drawing_surface->pixels); drawing_surface->pixels = NULL;
-    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
+    drop_presented(drawing_surface);
     puts("PASS direct bar: status events and the 5 s clock redraw and flush it between frames, blocks open their programs");
 }
 
@@ -1218,7 +1218,7 @@ int main(void)
     unlink(test_font);
     drawing_surface = &mirrored;
     free(drawing_surface->pixels); drawing_surface->pixels = NULL;
-    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
+    drop_presented(drawing_surface);
     puts("PASS refused 60 Hz falls back to advertised 30 Hz; desired 60 Hz stays and a later take retries it");
     snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
     write_test_font();
@@ -1229,7 +1229,7 @@ int main(void)
     assert(screen_refresh() == 1);
     screen_release();
     unlink(test_font); free(drawing_surface->pixels); drawing_surface->pixels = NULL;
-    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
+    drop_presented(drawing_surface);
     puts("PASS master reclaimed with stale scanout returns rescan, distinct from master acquisition failure");
     test_live_bar();
     test_rotation(); /* last: it leaves the fixture's counters as its own takes do */

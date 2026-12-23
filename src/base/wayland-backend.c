@@ -106,7 +106,8 @@ static struct backend_state {
 
     int (*resize)(int width, int height, double scale);
     void (*on_frame)(void);
-    int configured, closed, held, frame_due, ready_told, name_keys;
+    int configured, closed, held, frame_due, name_keys;
+    int ready_fd;             /* the launcher's readiness pipe until the first picture; 0: none */
     int close_state;          /* CLOSE_*: the close requests' K_CLOSE */
     double close_read_at;     /* when the program read the last K_CLOSE */
     int pending_w, pending_h, bounds_w, bounds_h, logical_w, logical_h, pixel_w, pixel_h;
@@ -253,25 +254,6 @@ static void stop_repeat(void)
     if (w.repeat_fd >= 0) timerfd_settime(w.repeat_fd, 0, &(struct itimerspec){ 0 }, NULL);
 }
 
-static void keyboard_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32_t fd, uint32_t size)
-{
-    (void)data; (void)kb;
-    if (wl_xkb_keymap(&w.xkb, format, fd, size) < 0) {
-        say("window: the compositor's keymap cannot be compiled; keys stay as they were");
-        return;
-    }
-    w.mods = 0;
-    if (base_raw_cancel) base_raw_cancel();
-    stop_repeat();
-}
-
-static void keyboard_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surface,
-                           struct wl_array *keys)
-{
-    (void)data; (void)kb; (void)surface; (void)keys;
-    w.keyboard_serial = serial; w.keyboard_focused = 1; w.keyboard_focus_generation++;
-}
-
 static void keyboard_unfocus(void)
 {
     w.keyboard_focused = 0; w.keyboard_focus_generation++; w.mods = 0;
@@ -281,17 +263,10 @@ static void keyboard_unfocus(void)
     if (w.compose) xkb_compose_state_reset(w.compose);
 }
 
-static void keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surface)
-{ (void)data; (void)kb; (void)serial; (void)surface; keyboard_unfocus(); }
-
-static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time, uint32_t code,
-                         uint32_t pressed)
+static void key_changed(uint32_t code, int down)
 {
-    (void)data; (void)kb; (void)time;
-    w.keyboard_serial = serial;
     if (base_raw_emit && w.xkb.st) {
         xkb_keysym_t sym = xkb_state_key_get_one_sym(w.xkb.st, code + 8);
-        int down = pressed == WL_KEYBOARD_KEY_STATE_PRESSED;
         int local = 0;
         if (down && !(base_raw_exclusive && base_raw_exclusive())) {
             /* Modifiers arrive after the key; include the pressed key's
@@ -303,7 +278,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         raw_key(code, sym, (uint32_t)down, local);
         w.events++;
     }
-    if (pressed != WL_KEYBOARD_KEY_STATE_PRESSED) {
+    if (!down) {
         if (code == w.repeat_code) stop_repeat();
         klen = keys_purge_repeats(keyq, sizeof keyq[0], KEYS, khead, klen, code);
         return;
@@ -321,27 +296,42 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
     }
 }
 
-static void keyboard_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t depressed,
-                               uint32_t latched, uint32_t locked, uint32_t group)
+/* wl_keyboard events in wayland.xml. */
+static int keyboard_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                          union wl_argument *a)
 {
-    (void)data; (void)kb;
-    if (klen == 0) wl_backend_live_modifiers();
-    if (w.keyboard_focused) w.keyboard_serial = serial;
-    wl_xkb_modifiers(&w.xkb, depressed, latched, locked, group);
-    w.mods = wl_xkb_effective_mods(w.xkb.st);
+    (void)impl; (void)target; (void)msg;
+    switch (opcode) {
+    case 0: /* keymap */
+        if (wl_xkb_keymap(&w.xkb, a[0].u, a[1].h, a[2].u) < 0) {
+            say("window: the compositor's keymap cannot be compiled; keys stay as they were");
+            break;
+        }
+        w.mods = 0;
+        if (base_raw_cancel) base_raw_cancel();
+        stop_repeat();
+        break;
+    case 1: /* enter */
+        w.keyboard_serial = a[0].u; w.keyboard_focused = 1; w.keyboard_focus_generation++;
+        break;
+    case 2: keyboard_unfocus(); break; /* leave */
+    case 3: /* key */
+        w.keyboard_serial = a[0].u;
+        key_changed(a[2].u, a[3].u == WL_KEYBOARD_KEY_STATE_PRESSED);
+        break;
+    case 4: /* modifiers */
+        if (klen == 0) wl_backend_live_modifiers();
+        if (w.keyboard_focused) w.keyboard_serial = a[0].u;
+        wl_xkb_modifiers(&w.xkb, a[1].u, a[2].u, a[3].u, a[4].u);
+        w.mods = wl_xkb_effective_mods(w.xkb.st);
+        break;
+    case 5: /* repeat_info */
+        w.repeat_rate = a[0].i > 0 && a[0].i <= 1000 ? a[0].i : 0;
+        w.repeat_delay = a[1].i > 0 && a[1].i <= 10000 ? a[1].i : 600;
+        break;
+    }
+    return 0;
 }
-
-static void keyboard_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay)
-{
-    (void)data; (void)kb;
-    w.repeat_rate = rate > 0 && rate <= 1000 ? rate : 0;
-    w.repeat_delay = delay > 0 && delay <= 10000 ? delay : 600;
-}
-
-static const struct wl_keyboard_listener keyboard_listener = {
-    .keymap = keyboard_keymap, .enter = keyboard_enter, .leave = keyboard_leave,
-    .key = keyboard_key, .modifiers = keyboard_modifiers, .repeat_info = keyboard_repeat_info,
-};
 
 /* ---- the pointer ---- */
 
@@ -350,6 +340,9 @@ static int picture_coord(wl_fixed_t v, int logical, int pixel)
     double p = wl_fixed_to_double(v);
     return (int)floor(logical > 0 ? p * pixel / logical : p);
 }
+
+static int picture_x(wl_fixed_t x) { return picture_coord(x, w.logical_w, w.pixel_w); }
+static int picture_y(wl_fixed_t y) { return picture_coord(y, w.logical_h, w.pixel_h); }
 
 /* The cursor the base asked for, at the window's scale (in whole pixels:
  * cursor themes come in integer sizes). */
@@ -370,16 +363,6 @@ void wl_backend_cursor(int shape)
     show_cursor();
 }
 
-static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *surface,
-                          wl_fixed_t x, wl_fixed_t y)
-{
-    (void)data; (void)p; (void)surface;
-    w.enter_serial = serial;
-    show_cursor();
-    pointer_window_motion(picture_coord(x, w.logical_w, w.pixel_w), picture_coord(y, w.logical_h, w.pixel_h));
-    w.events++;
-}
-
 static void pointer_unfocus(void)
 {
     w.enter_serial = 0;
@@ -389,26 +372,10 @@ static void pointer_unfocus(void)
     w.events++;
 }
 
-static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *surface)
+static void button_changed(uint32_t serial, uint32_t button, int pressed)
 {
-    (void)data; (void)p; (void)serial; (void)surface;
-    pointer_unfocus();
-}
-
-static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y)
-{
-    (void)data; (void)p; (void)time;
-    pointer_window_motion(picture_coord(x, w.logical_w, w.pixel_w), picture_coord(y, w.logical_h, w.pixel_h));
-    w.events++;
-}
-
-static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button,
-                           uint32_t state)
-{
-    (void)data; (void)p; (void)time;
     w.button_serial = serial;
     if (button != BTN_LEFT && button != BTN_RIGHT && button != BTN_MIDDLE) return;
-    int pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
     if (pressed) {
         w.press_serial = serial;
         wl_data_pointer_pressed();
@@ -417,51 +384,10 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
     w.events++;
 }
 
-static void pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value)
-{
-    (void)data; (void)p; (void)time;
-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL && axis != WL_POINTER_AXIS_HORIZONTAL_SCROLL) return;
-    int idx = axis != WL_POINTER_AXIS_VERTICAL_SCROLL;
-    w.axis.v[idx] += wl_fixed_to_double(value);
-    w.axis.axes |= 1 << idx;
-}
-
-static void pointer_axis_source(void *data, struct wl_pointer *p, uint32_t source)
-{
-    (void)data; (void)p;
-    w.axis.source = source == WL_POINTER_AXIS_SOURCE_FINGER ? SCROLL_FINGER :
-                    source == WL_POINTER_AXIS_SOURCE_CONTINUOUS ? SCROLL_CONTINUOUS : SCROLL_WHEEL;
-}
-
-static void pointer_axis_stop(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis)
-{
-    (void)data; (void)p; (void)time;
-    w.axis.axes |= 1 << (axis != WL_POINTER_AXIS_VERTICAL_SCROLL);
-    if (!w.axis.source) w.axis.source = w.last_axis_source;
-}
-
-static void pointer_axis_discrete(void *data, struct wl_pointer *p, uint32_t axis, int32_t discrete)
-{
-    (void)data; (void)p;
-    int idx = axis != WL_POINTER_AXIS_VERTICAL_SCROLL;
-    w.axis.axes |= 1 << idx;
-    w.axis.disc[idx] += discrete;
-}
-
-static void pointer_axis_value120(void *data, struct wl_pointer *p, uint32_t axis, int32_t value120)
-{
-    (void)data; (void)p;
-    int idx = axis != WL_POINTER_AXIS_VERTICAL_SCROLL;
-    w.axis.value120_axes |= 1 << idx;
-    w.axis.axes |= 1 << idx;
-    w.axis.v120[idx] += value120;
-}
-
 /* One frame's scrolling: a wheel's in its own steps (high resolution ones
  * as parts), a touchpad's or TrackPoint's in SCROLL_PIXELS a step. */
-static void pointer_frame(void *data, struct wl_pointer *p)
+static void scroll_frame(void)
 {
-    (void)data; (void)p;
     if (w.axis.axes) {
         int source = w.axis.source ? w.axis.source : SCROLL_WHEEL;
         double d[2] = { w.axis.v[0] / SCROLL_PIXELS, w.axis.v[1] / SCROLL_PIXELS };
@@ -478,45 +404,79 @@ static void pointer_frame(void *data, struct wl_pointer *p)
     memset(&w.axis, 0, sizeof w.axis);
 }
 
-static const struct wl_pointer_listener pointer_listener = {
-    .enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion, .button = pointer_button,
-    .axis = pointer_axis, .frame = pointer_frame, .axis_source = pointer_axis_source,
-    .axis_stop = pointer_axis_stop, .axis_discrete = pointer_axis_discrete,
-    .axis_value120 = pointer_axis_value120,
-};
-
-static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t time,
-                       struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y)
+/* wl_pointer events in wayland.xml; an axis is 0 vertical or 1 horizontal. */
+static int pointer_wire_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                              union wl_argument *a)
 {
-    (void)data; (void)t; (void)time;
-    if (surface != w.content.surf) return;
-    w.button_serial = serial;
-    pointer_window_touch(POINTER_TOUCH_DOWN, id, picture_coord(x, w.logical_w, w.pixel_w), picture_coord(y, w.logical_h, w.pixel_h));
-    w.events++;
-}
-
-static void touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y)
-{
-    (void)data; (void)t; (void)time;
-    pointer_window_touch(POINTER_TOUCH_MOVE, id, picture_coord(x, w.logical_w, w.pixel_w), picture_coord(y, w.logical_h, w.pixel_h));
-    w.events++;
-}
-
-static void touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id)
-{
-    (void)data; (void)t; (void)time;
-    w.button_serial = serial;
-    pointer_window_touch(POINTER_TOUCH_UP, id, 0, 0);
-    w.events++;
+    (void)impl; (void)target; (void)msg;
+    int axis = opcode >= 8 ? a[0].u != WL_POINTER_AXIS_VERTICAL_SCROLL : 0; /* axis_discrete, axis_value120 */
+    switch (opcode) {
+    case 0: /* enter */
+        w.enter_serial = a[0].u;
+        show_cursor();
+        pointer_window_motion(picture_x(a[2].f), picture_y(a[3].f));
+        w.events++;
+        break;
+    case 1: pointer_unfocus(); break; /* leave */
+    case 2: /* motion */
+        pointer_window_motion(picture_x(a[1].f), picture_y(a[2].f));
+        w.events++;
+        break;
+    case 3: button_changed(a[0].u, a[2].u, a[3].u == WL_POINTER_BUTTON_STATE_PRESSED); break;
+    case 4: /* axis */
+        if (a[1].u > WL_POINTER_AXIS_HORIZONTAL_SCROLL) break;
+        w.axis.v[a[1].u] += wl_fixed_to_double(a[2].f);
+        w.axis.axes |= 1 << a[1].u;
+        break;
+    case 5: scroll_frame(); break;
+    case 6: /* axis_source */
+        w.axis.source = a[0].u == WL_POINTER_AXIS_SOURCE_FINGER ? SCROLL_FINGER :
+                        a[0].u == WL_POINTER_AXIS_SOURCE_CONTINUOUS ? SCROLL_CONTINUOUS : SCROLL_WHEEL;
+        break;
+    case 7: /* axis_stop */
+        w.axis.axes |= 1 << (a[1].u != WL_POINTER_AXIS_VERTICAL_SCROLL);
+        if (!w.axis.source) w.axis.source = w.last_axis_source;
+        break;
+    case 8: /* axis_discrete */
+        w.axis.axes |= 1 << axis;
+        w.axis.disc[axis] += a[1].i;
+        break;
+    case 9: /* axis_value120 */
+        w.axis.value120_axes |= 1 << axis;
+        w.axis.axes |= 1 << axis;
+        w.axis.v120[axis] += a[1].i;
+        break;
+    }
+    return 0;
 }
 
 static void touch_unfocus(void) { pointer_window_touch(POINTER_TOUCH_CANCEL, 0, 0, 0); w.events++; }
-static void touch_cancel(void *data, struct wl_touch *t) { (void)data; (void)t; touch_unfocus(); }
 
-static const struct wl_touch_listener touch_listener = {
-    .down = touch_down, .motion = touch_motion, .up = touch_up, .cancel = touch_cancel,
-};
-
+/* wl_touch events in wayland.xml. */
+static int touch_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                       union wl_argument *a)
+{
+    (void)impl; (void)target; (void)msg;
+    switch (opcode) {
+    case 0: /* down */
+        if ((struct wl_surface *)a[2].o != w.content.surf) break;
+        w.button_serial = a[0].u;
+        pointer_window_touch(POINTER_TOUCH_DOWN, a[3].i, picture_x(a[4].f), picture_y(a[5].f));
+        w.events++;
+        break;
+    case 1: /* up */
+        w.button_serial = a[0].u;
+        pointer_window_touch(POINTER_TOUCH_UP, a[2].i, 0, 0);
+        w.events++;
+        break;
+    case 2: /* motion */
+        pointer_window_touch(POINTER_TOUCH_MOVE, a[1].i, picture_x(a[2].f), picture_y(a[3].f));
+        w.events++;
+        break;
+    case 4: touch_unfocus(); break; /* cancel */
+    }
+    return 0;
+}
 
 /* ---- the window and its size ---- */
 
@@ -707,10 +667,8 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
         /* Another size now: its picture is copied in full if it is shown again at its own size. */
         *other_dirty = (struct buffer_damage){ 0, 0, other->w, other->h };
     }
-    struct buffer_damage copy = *dirty;
+    struct buffer_damage copy = *dirty; /* within this buffer, as rect is */
     damage_union(&copy, rect);
-    copy.x0 = base_clamp(copy.x0, 0, pw); copy.y0 = base_clamp(copy.y0, 0, ph);
-    copy.x1 = base_clamp(copy.x1, 0, pw); copy.y1 = base_clamp(copy.y1, 0, ph);
     size_t row_bytes = (size_t)(copy.x1 - copy.x0) * 4;
     int step = copy.x0 == 0 && copy.x1 == pw ? copy.y1 - copy.y0 : 1;
     for (int y = copy.y0; y < copy.y1; y += step) {
@@ -725,19 +683,11 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
     wl_shm_frame_end(&frame, (int[]){ x0, y0, x1 - x0, y1 - y0 });
     w.held = 0;
     wl_display_flush(w.display);
-    if (!w.ready_told) {
-        w.ready_told = 1;
-        /* The launcher's readiness pipe: the window shows its first picture. */
-        const char *text = getenv("LOCACHY_WINDOW_READY_FD");
-        if (text) {
-            char *end;
-            long fd = strtol(text, &end, 10);
-            unsetenv("LOCACHY_WINDOW_READY_FD");
-            if (*text != '\0' && *end == '\0' && fd >= 3 && fd <= 1023) {
-                (void)base_write_all((int)fd, "1", 1, 0);
-                close((int)fd);
-            }
-        }
+    if (w.ready_fd) { /* the window shows its first picture */
+        unsetenv("LOCACHY_WINDOW_READY_FD");
+        (void)base_write_all(w.ready_fd, "1", 1, 0);
+        close(w.ready_fd);
+        w.ready_fd = 0;
     }
     return 0;
 }
@@ -747,14 +697,16 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
 int wl_backend_open(int (*resize)(int width, int height, double scale), void (*frame)(void))
 {
     const char *ready = getenv("LOCACHY_WINDOW_READY_FD");
-    if (ready) { /* the renderer and other children never inherit it */
-        long fd = strtol(ready, NULL, 10);
-        if (fd >= 3 && fd <= 1023) fcntl((int)fd, F_SETFD, FD_CLOEXEC);
+    char *end = NULL;
+    long fd = ready ? strtol(ready, &end, 10) : 0;
+    if (fd >= 3 && fd <= 1023 && *end == '\0') {
+        fcntl((int)fd, F_SETFD, FD_CLOEXEC); /* the renderer and other children never inherit it */
+        w.ready_fd = (int)fd;
     }
     w.devices = (struct wl_seat_devices){
-        .pointer_listener = &pointer_listener, .on_pointer_lost = pointer_unfocus,
-        .keyboard_listener = &keyboard_listener, .on_keyboard_lost = keyboard_unfocus,
-        .touch_listener = &touch_listener, .on_touch_lost = touch_unfocus,
+        .pointer_event = pointer_wire_event, .on_pointer_lost = pointer_unfocus,
+        .keyboard_event = keyboard_event, .on_keyboard_lost = keyboard_unfocus,
+        .touch_event = touch_event, .on_touch_lost = touch_unfocus,
     };
     w.resize = resize; w.on_frame = frame;
     w.xkb.ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -914,20 +866,9 @@ void wl_backend_close(void)
     if (w.toplevel) xdg_toplevel_destroy(w.toplevel);
     if (w.xdg_surface) xdg_surface_destroy(w.xdg_surface);
     wl_layer_surface_close(&w.content);
-    if (w.seat) {
-        if (wl_seat_get_version(w.seat) >= WL_SEAT_RELEASE_SINCE_VERSION) wl_seat_release(w.seat);
-        else wl_seat_destroy(w.seat);
-    }
-    if (w.fractional) wp_fractional_scale_manager_v1_destroy(w.fractional);
-    if (w.viewporter) wp_viewporter_destroy(w.viewporter);
-    if (w.decorations) zxdg_decoration_manager_v1_destroy(w.decorations);
-    if (w.layer_shell) {
-        if (zwlr_layer_shell_v1_get_version(w.layer_shell) >= ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
-            zwlr_layer_shell_v1_destroy(w.layer_shell);
-        else wl_proxy_destroy((struct wl_proxy *)w.layer_shell);
-    }
-    if (w.wm_base) xdg_wm_base_destroy(w.wm_base);
-    void *globals[] = { w.shm, w.compositor, w.registry };
+    /* The globals end with the connection below: only their local proxies go. */
+    void *globals[] = { w.seat, w.fractional, w.viewporter, w.decorations, w.layer_shell, w.wm_base,
+                        w.shm, w.compositor, w.registry };
     for (size_t i = 0; i < sizeof globals / sizeof *globals; i++)
         if (globals[i]) wl_proxy_destroy(globals[i]);
     if (w.display) wl_display_disconnect(w.display);

@@ -66,9 +66,7 @@ static int prepare_fds(const struct base_fd_map *map, size_t n, int from, int pr
         int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (fd < 0) goto done;
         nullfd = fcntl(fd, F_DUPFD_CLOEXEC, floor);
-        int error = errno;
-        close(fd);
-        errno = error;
+        base_close(fd);
         if (nullfd < 0) goto done;
         break;
     }

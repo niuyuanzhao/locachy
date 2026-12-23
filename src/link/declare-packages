@@ -4,10 +4,10 @@
   declare-packages SOURCE [MANIFEST [RECORD]]
 
 The base list (SOURCE/packages) and each module of SOURCE/link/modules.json
-grow with LOCachy's source. RECORD keeps what has been declared from them so
-far. Each run appends to MANIFEST, under a comment naming the base or the
-module, what the definitions have that RECORD does not and MANIFEST lacks,
-then records the definitions. A module counts only where it is declared:
+grow with LOCachy's source (both as this machine's architecture has them).
+RECORD keeps what has been declared from them so far. Each run appends to
+MANIFEST, under a comment naming the base or the module, what the definitions
+have that RECORD does not and MANIFEST lacks, then records the definitions. A module counts only where it is declared:
 its first package (its anchor) is in MANIFEST. A module a declared one
 requires ("requires": Chinese Pinyin the CJK fonts) is declared with it once,
 when that requirement is new, unless its anchor is there already or, for a
@@ -27,6 +27,7 @@ import sys
 # else /usr/local/lib/locachy (also on every python3's path: locachy.pth).
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
                 if d not in sys.path]
+import locachy_sys as lsys  # noqa: E402
 
 MANIFEST = "/etc/locachy/packages"
 RECORD = "/var/lib/locachy/declared-packages.json"
@@ -43,7 +44,8 @@ def definitions(source, modules=None):
     if modules is None:
         from locachy_upstream import module_definitions
         modules = module_definitions(source)
-    return {"base": config().manifest_names((Path(source) / "packages").read_text(encoding="utf-8")),
+    base = config().manifest_names((Path(source) / "packages").read_text(encoding="utf-8"))
+    return {"base": lsys.filter_base_packages(base),
             "modules": {name: list(entry.get("packages", [])) for name, entry in modules.items()},
             "requires": {name: list(entry["requires"]) for name, entry in modules.items() if entry.get("requires")}}
 

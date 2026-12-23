@@ -166,6 +166,15 @@ static int fb_read_u(const struct fb_buf *fb, size_t off, size_t n, uint32_t *ou
     return 0;
 }
 
+/* The finite little-endian float32 at off: 0; -1 if out of bounds or not finite. */
+static int fb_read_f32(const struct fb_buf *fb, size_t off, float *out)
+{
+    uint32_t bits;
+    if (fb_read_u(fb, off, 4, &bits) < 0) return -1;
+    memcpy(out, &bits, sizeof *out);
+    return isfinite(*out) ? 0 : -1;
+}
+
 static int fb_field_pos(const struct fb_buf *fb, const struct fb_table *t,
                         size_t field_idx, size_t field_size, size_t *out_pos)
 {
@@ -360,12 +369,8 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
         if (!rb->data_len) continue;
         if (__builtin_mul_overflow(elems, 4, &expected_bytes) || rb->data_len != expected_bytes ||
             !(ten->const_data = malloc(expected_bytes))) goto fail;
-        for (size_t e = 0; e < elems; e++) {
-            uint32_t bits;
-            if (fb_read_u(&fb, rb->data_pos + e * 4, 4, &bits) < 0) goto fail;
-            memcpy(&ten->const_data[e], &bits, sizeof bits);
-            if (!isfinite(ten->const_data[e])) goto fail;
-        }
+        for (size_t e = 0; e < elems; e++)
+            if (fb_read_f32(&fb, rb->data_pos + e * 4, &ten->const_data[e]) < 0) goto fail;
     }
 
     /* SubGraph.inputs (field 1) and outputs (field 2): 1 non-const input [1?, N] & output [1?, BAT_ADAPTIVE_OUTPUTS]. */
@@ -565,12 +570,9 @@ static int parse_preproc(struct preproc_cfg *p, const uint8_t *buf, size_t len)
                     if (pb_read_varint(&sub, &raw) < 0) ok = 0;
                     else { uint32_t lo = (uint32_t)raw; memcpy(&e.index, &lo, sizeof e.index); }
                 } else if (mwt == 5) {
-                    uint32_t bits;
                     const struct fb_buf view = { sub.data, sub.len };
-                    if (fb_read_u(&view, sub.pos, 4, &bits) < 0) { ok = 0; break; }
+                    ok = fb_read_f32(&view, sub.pos, &e.divisor) == 0;
                     sub.pos += 4;
-                    memcpy(&e.divisor, &bits, sizeof e.divisor);
-                    if (!isfinite(e.divisor)) ok = 0;
                 } else {
                     if (pb_read_bytes(&sub, &item) < 0) { ok = 0; break; }
                     while (ok && item.pos < item.len) {
@@ -599,16 +601,8 @@ static int parse_preproc(struct preproc_cfg *p, const uint8_t *buf, size_t len)
                             cap = next;
                         }
                         const struct fb_buf view = { floats.data, floats.len };
-                        for (size_t off = 0; ok && off < floats.len; off += 4) {
-                            uint32_t bits;
-                            float v;
-                            if (fb_read_u(&view, off, 4, &bits) < 0) ok = 0;
-                            else {
-                                memcpy(&v, &bits, sizeof v);
-                                if (!isfinite(v)) ok = 0;
-                                else e.boundaries[e.count++] = v;
-                            }
-                        }
+                        for (size_t off = 0; ok && off < floats.len; off += 4)
+                            ok = fb_read_f32(&view, off, &e.boundaries[e.count++]) == 0;
                     }
                 }
             }

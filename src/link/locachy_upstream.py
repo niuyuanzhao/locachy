@@ -44,6 +44,7 @@ BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 TAG_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 ALGORITHMS = ("md5", "sha1", "sha224", "sha256", "sha384", "sha512", "b2")
 ADAPTER_LIB = "adapter-lib.sh"
+RECIPE_ARCH = "x86_64"  # what Arch's own recipes (provider arch-gitlab) and their tags are for
 # upstream.json "jobserver": a build tool that joins the shared job pool, or "none" (no build step).
 JOBSERVER_KINDS = ("make", "ninja", "cargo", "none")
 class UpstreamError(RuntimeError):
@@ -78,8 +79,11 @@ def recipe_dependencies(path):
     return names
 
 
-def module_definitions(source):
-    return locachy_config.read_json(Path(source, "link/modules.json"), locachy_config.RAISE_IF_MISSING)
+def module_definitions(source, arch=None):
+    """modules.json's modules that arch (this machine's by default) has: all but those whose "arch" leaves it out."""
+    arch = arch or os.uname().machine
+    modules = locachy_config.read_json(Path(source, "link/modules.json"), locachy_config.RAISE_IF_MISSING)
+    return {name: entry for name, entry in modules.items() if arch in entry.get("arch", (arch,))}
 
 
 def ime_packages(modules):
@@ -665,13 +669,24 @@ def _intact_candidate(path):
     return lock
 
 
-def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *, stable_version, fetch=None):
-    """Return the immutable candidate lock.json Path; do not promote/install."""
+def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *, stable_version, fetch=None, arch=None):
+    """Return the immutable candidate lock.json Path; do not promote/install.
+    arch: what it is built for, this machine's by default."""
+    arch = arch or os.uname().machine
     cfg = _config(name, baseline_dir, "arch-gitlab")
     src_repo = cfg["source_repository"]
     local = _local_inputs(cfg, baseline_dir)
     requested = stable_source_version(stable_version)
     fetch = fetch or fetch_bytes
+    if arch != RECIPE_ARCH and "." in requested["pkgrel"]:
+        # A port's own rebuild of Arch's X-1 is X-1.1. Arch's tag has that number
+        # only when Arch rebuilt it too; else the recipe is X-1's.
+        query = urllib.parse.urlencode({"search": "^" + requested["tag"]})
+        tags = _fetch(fetch, cfg["api"] + "/repository/tags?" + query, as_json=True)
+        if not isinstance(tags, list) or not all(isinstance(entry, dict) for entry in tags):
+            raise UpstreamError("invalid upstream tag listing")
+        if requested["tag"] not in [entry.get("name") for entry in tags]:
+            requested = stable_source_version(re.sub(r"\.[\d.]+$", "", stable_version))
     tag = _fetch(fetch, cfg["api"] + "/repository/tags/" + urllib.parse.quote(requested["tag"], safe=""), as_json=True)
     if not isinstance(tag, dict) or tag.get("name") != requested["tag"]:
         raise UpstreamError(f"stable packaging tag does not match official {src_repo} version")
@@ -755,8 +770,9 @@ def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *,
         actual[key] = values[0]
     if actual != {key: requested[key] for key in actual}:
         raise UpstreamError(f"stable .SRCINFO version does not match the official {src_repo} package")
-    if selected.get("arch") not in (["x86_64"], ["any"]):
-        raise UpstreamError("stable recipe does not target x86_64")
+    # A port builds the recipes Arch wrote for its own architecture (locachy-build: --ignorearch).
+    if selected.get("arch") != ["any"] and not {RECIPE_ARCH} <= set(selected.get("arch", ())) <= {*lsys.ARCH_TABLE}:
+        raise UpstreamError(f"stable recipe does not target {RECIPE_ARCH}")
     if not actual["epoch"].isdigit() or int(actual["epoch"]) >= 2**31 - 1:
         raise UpstreamError("unsupported stable epoch")
     adapters, extras, _ = local
@@ -781,7 +797,7 @@ def prepare_candidate(name, baseline_dir, repo_name, repo_version, state_dir, *,
         "source_version": ((actual["epoch"] + ":") if actual["epoch"] != "0" else "")
                           + f"{actual['pkgver']}-{actual['pkgrel']}",
         "upstream_tag": requested["tag"], "packaging_commit": commit, "source_authority": cfg["repository"],
-        "architecture": "x86_64", "package_version": f"{int(actual['epoch']) + 1}:{actual['pkgver']}-{actual['pkgrel']}",
+        "architecture": arch, "package_version": f"{int(actual['epoch']) + 1}:{actual['pkgver']}-{actual['pkgrel']}",
         "gate": cfg["gate"]})
 
 

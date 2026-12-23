@@ -202,10 +202,6 @@ def transitive_closure(roots, packages, provides_map, extra_deps=None):
     return visited
 
 
-def installed_pkg_version(name, db_path="/var/lib/pacman/local"):
-    return local_db_records(db_path, name=name).get(name, {}).get("version", "")
-
-
 def package_files(name, roots):
     """Files and corresponding root from the first database with this package."""
     for root in roots:

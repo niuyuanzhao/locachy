@@ -1,5 +1,7 @@
 # Only official Arch packages; retain the complete baseline package set.
 # In particular, the live kernel is linux, not an optimized target kernel.
+# Another architecture has its own in place of some (ARCH_TABLE's base_replace
+# and base_drop, link/locachy_sys.py).
 linux
 linux-firmware
 linux-firmware-marvell

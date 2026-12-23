@@ -206,12 +206,12 @@ static void frame_ready(void *data, struct ext_image_copy_capture_frame_v1 *f)
     int resized = 0;
     if (wl_image_from_shm(c->px, c->bw, c->bh, c->bw, c->bformat, c->transform, c->into, &resized) < 0)
         say("%s: cannot unpack the frame (%dx%d, transform %u: only 0..3; or no memory)",
-            c->ops ? c->ops->tag : "capture", c->bw, c->bh, c->transform);
+            c->ops->tag, c->bw, c->bh, c->transform);
     ext_image_copy_capture_frame_v1_destroy(f);
     c->frame = NULL;
     c->done = 1;
     if (!c->live) wl_capture_free(c);
-    if (c->ops && c->ops->ready) c->ops->ready(c, resized);
+    if (c->ops->ready) c->ops->ready(c, resized);
 }
 
 static void give_up(struct wl_capture *c)
@@ -219,7 +219,7 @@ static void give_up(struct wl_capture *c)
     c->done = 1;
     c->next_at = 0;
     wl_capture_free(c);
-    if (c->ops && c->ops->failed) c->ops->failed(c);
+    if (c->ops->failed) c->ops->failed(c);
 }
 
 static void frame_failed(void *data, struct ext_image_copy_capture_frame_v1 *f, uint32_t reason)
@@ -233,7 +233,7 @@ static void frame_failed(void *data, struct ext_image_copy_capture_frame_v1 *f, 
         return;
     }
     if (reason != EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED) {
-        say("%s: a capture failed (%u)", c->ops ? c->ops->tag : "capture", reason);
+        say("%s: a capture failed (%u)", c->ops->tag, reason);
     }
     give_up(c);
 }
@@ -263,8 +263,7 @@ void wl_capture_next_frame(struct wl_capture *c)
     int fresh = !c->buffer || c->bw != c->w || c->bh != c->h || c->bformat != c->format;
     if (fresh) {
         buffer_free(c);
-        const char *label = c->ops && c->ops->tag ? c->ops->tag : "locachy-capture";
-        c->buffer = c->rank ? wl_shm_alloc_buffer(c->shm, c->w, c->h, c->format, label, 0, &c->px) : NULL;
+        c->buffer = c->rank ? wl_shm_alloc_buffer(c->shm, c->w, c->h, c->format, c->ops->tag, 0, &c->px) : NULL;
         if (!c->buffer) {
             give_up(c);
             return;
@@ -293,8 +292,7 @@ static void session_done(struct wl_capture *c)
     c->format = c->pending;
     c->pending_rank = 0;
     if (!c->rank) {
-        say("%s: no picture format it reads (the compositor offers 0x%08x)", c->ops ? c->ops->tag : "capture",
-            c->offered);
+        say("%s: no picture format it reads (the compositor offers 0x%08x)", c->ops->tag, c->offered);
     }
     if (!c->frame && !c->buffer) wl_capture_next_frame(c);
 }
@@ -358,8 +356,7 @@ static int list_event(const void *impl, void *target, uint32_t opcode, const str
     if (opcode == 0) { /* toplevel */
         struct wl_listed_list *l = wl_proxy_get_user_data(target);
         struct ext_foreign_toplevel_handle_v1 *h = (struct ext_foreign_toplevel_handle_v1 *)a[0].o;
-        struct wl_listed *e = wl_node_listen(&l->first, sizeof *e, offsetof(struct wl_listed, next), 0, h,
-                                             NULL, listed_event);
+        struct wl_listed *e = wl_node_listen(&l->first, sizeof *e, offsetof(struct wl_listed, next), 0, h, listed_event);
         if (e) e->handle = h;
         else ext_foreign_toplevel_handle_v1_destroy(h);
     }

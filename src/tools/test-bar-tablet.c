@@ -72,12 +72,12 @@ static void memory_fonts(void)
         f->loaded = 1;
         f->size = psf_terminus_px(k / 2);
         f->mag = 1;
-        f->w = (uint32_t)f->size / 2;
-        f->h = (uint32_t)f->size;
-        f->row_bytes = (f->w + 7) / 8;
-        f->bytes = f->row_bytes * f->h;
-        f->count = 256;
-        f->glyphs = blank;
+        f->psf.w = (uint32_t)f->size / 2;
+        f->psf.h = (uint32_t)f->size;
+        f->psf.row_bytes = (f->psf.w + 7) / 8;
+        f->psf.bytes = f->psf.row_bytes * f->psf.h;
+        f->psf.count = 256;
+        f->psf.glyphs = blank;
     }
 }
 

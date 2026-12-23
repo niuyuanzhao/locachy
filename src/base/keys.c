@@ -14,7 +14,6 @@
 #define _GNU_SOURCE
 #endif
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -922,19 +921,10 @@ int keys_keyboards(struct keys_keyboard *out, int max)
     int n = 0;
     read_table();
     if (count == 0) {
-        DIR *d = opendir(KEYS_SYSFS_INPUT);
-        struct dirent *e;
-        int seen[64] = { 0 };
-        while (d && (e = readdir(d)) != NULL) {
-            int number, end = 0;
-            if (sscanf(e->d_name, "event%d%n", &number, &end) == 1 && !e->d_name[end] && number >= 0 && number < 64)
-                seen[number] = 1;
-        }
-        if (d) closedir(d);
-        for (int i = 0; i < 64 && n < max; i++) {
+        for (int i = 0; i < 64 && n < max; i++) { /* a number without a device has no name to read */
             char event[16], name[256], vendor[16], product[16], bits[1024];
             snprintf(event, sizeof event, "event%d/device", i);
-            if (!seen[i] || base_read_attr(KEYS_SYSFS_INPUT, event, "name", name, sizeof name) < 0 ||
+            if (base_read_attr(KEYS_SYSFS_INPUT, event, "name", name, sizeof name) < 0 ||
                 base_read_attr(KEYS_SYSFS_INPUT, event, "id/vendor", vendor, sizeof vendor) < 0 ||
                 base_read_attr(KEYS_SYSFS_INPUT, event, "id/product", product, sizeof product) < 0 ||
                 base_read_attr(KEYS_SYSFS_INPUT, event, "capabilities/key", bits, sizeof bits) < 0) continue;
@@ -979,19 +969,14 @@ static int keyboard_transform(const char *original, size_t length, int exists,
         if (conf_buf_add(&out, header, sizeof header - 1) < 0) goto fail;
     }
     for (size_t at = 0; at < length;) {
-        size_t end = at;
-        while (end < length && original[end] != '\n') end++;
-        size_t line_end = end < length ? end + 1 : end;
-        int drop = 0;
-        if (at < end && original[at] != '#') {
-            size_t s = at;
-            while (s < end && isspace((unsigned char)original[s])) s++;
-            size_t e = s;
-            while (e < end && !isspace((unsigned char)original[e])) e++;
-            drop = e > s && (size_t)(e - s) == id_len && memcmp(original + s, chg->id, id_len) == 0;
-        }
-        if (!drop && conf_buf_add(&out, original + at, line_end - at) < 0) goto fail;
-        at = line_end;
+        const char *nl = memchr(original + at, '\n', length - at);
+        size_t next = nl ? (size_t)(nl - original) + 1 : length;
+        /* The line's first word is the identifier, which has no white space. */
+        size_t word = at + strspn(original + at, " \t\v\f\r"), after = word + id_len;
+        int drop = original[at] != '#' && strncmp(original + word, chg->id, id_len) == 0 &&
+                   (after == length || isspace((unsigned char)original[after]));
+        if (!drop && conf_buf_add(&out, original + at, next - at) < 0) goto fail;
+        at = next;
     }
     if (chg->keymap) {
         if (out.len > 0 && out.data[out.len - 1] != '\n' && conf_buf_add(&out, "\n", 1) < 0) goto fail;
@@ -1274,15 +1259,15 @@ void keys_inject(int key, int mods, const char *utf8)
     if (key != 0) kq_push_mods(key, mods, 0, 0, 1);
 }
 
-static int kq_take_key(int *handled)
+/* The next queued key, 0 for one handled here, -1 when none is queued. */
+static int kq_take_key(void)
 {
-    *handled = 0;
     if (base_raw_exclusive && base_raw_exclusive()) {
         /* Do not dispatch translated keys left over from before capture. */
         kq_head = kq_len = 0;
-        return 0;
+        return -1;
     }
-    if (kq_len == 0) return 0;
+    if (kq_len == 0) return -1;
     struct kq_item item = kq[kq_head];
     kq_head = (kq_head + 1) % KQ_CAP;
     kq_len--;
@@ -1291,7 +1276,6 @@ static int kq_take_key(int *handled)
     last_code = (int)item.q.code;
     last_table = item.tb ? item.tb : &tables[0];
     if (item.q.key == K_TEXT) memcpy(typed_text, item.text, sizeof typed_text);
-    *handled = 1;
     queued_control_fn control = queued_control(item.q.key);
     if (!control) {
         if (!item.injected && screen_cc_key && screen_cc_key(item.q.key)) return 0;
@@ -1408,11 +1392,11 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         if (control_shown()) { result = K_SHOWN; break; }
         if (base_raw_pending && base_raw_pending()) { result = K_RAW_KEY; break; }
         if (pointer_next()) { result = K_POINTER; break; }
-        int handled = 0, queued = kq_take_key(&handled);
-        if (handled) { result = queued; break; }
+        int queued = kq_take_key();
+        if (queued >= 0) { result = queued; break; }
         int osk_ms = screen_osk_tick_ms ? screen_osk_tick_ms() : -1;
-        queued = kq_take_key(&handled);
-        if (handled) { result = queued; break; }
+        queued = kq_take_key();
+        if (queued >= 0) { result = queued; break; }
         int n = 0, ctl = control_fd(), ctl_i = -1, ptr = pointer_fd(), ptr_i = -1;
         for (int i = 0; i < count; i++) p[n++] = (struct pollfd){ .fd = keyboards[i], .events = POLLIN };
         if (ctl >= 0) { ctl_i = n; p[n++] = (struct pollfd){ .fd = ctl, .events = POLLIN }; }
@@ -1479,8 +1463,8 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
             if (key) kq_push_mods(key, 0, 0, 1, 0);
         }
         if (screen_osk_tick_ms) (void)screen_osk_tick_ms();
-        queued = kq_take_key(&handled);
-        if (handled) { result = queued; break; }
+        queued = kq_take_key();
+        if (queued >= 0) { result = queued; break; }
         if (base_raw_pending && base_raw_pending()) { result = K_RAW_KEY; break; }
         if (pointer_next()) { result = K_POINTER; break; }
         if (ready || (r == 0 && timeout_ms == 0) || (timeout_ms > 0 && base_deadline_left_ms(&deadline) <= 0)) { result = 0; break; }

@@ -1,0 +1,6 @@
+# Lenovo IdeaPad Duet Chromebook (krane): the panel is mounted left side up in
+# the casing (rotation = <270> in its device tree). The matrix follows the
+# panel's axes, as hwdb.d/60-sensor.hwdb asks; its cros-ec entry, which only
+# turns the signs round, is a quarter turn off here.
+sensor:accel-display:modalias:platform:cros-ec-accel:dmi:*:svngoogle:pnMediaTekkranesku*board:*
+ ACCEL_MOUNT_MATRIX=0, 1, 0; -1, 0, 0; 0, 0, -1

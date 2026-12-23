@@ -103,14 +103,13 @@ enum jobs_state_flag {
     JOBS_STATE_CANCELLED = 64u, JOBS_STATE_KEYS = 128u, JOBS_STATE_CHOICES = 256u
 };
 unsigned jobs_state_flags(const char *state);
-/* Count populated job cgroups, recording the lowest confirmed ID (else 0).
- * If watchfd >= 0, watch each events file before reading it. A failed scan,
- * watch or unknown state returns -1 (a confirmed ID may still be available). */
-int jobs_running_cgroups(int watchfd, int *id);
+/* Count the populated job cgroups under root (JOBS_CGROUP), recording the
+ * lowest confirmed ID (else 0). If watchfd >= 0, watch each events file before
+ * reading it. A failed scan, watch or unknown state returns -1 (a confirmed ID
+ * may still be available). */
 int jobs_running_cgroups_at(const char *root, int watchfd, int *id);
-/* The bounded first line of ID.state, without kind=. 0 if found, -1 with
- * empty output otherwise. _at selects the state directory explicitly. */
-int jobs_read_kind(int id, char *out, size_t size);
+/* The bounded first line of ID.state in dir (JOBS_DIR), without kind=. 0 if
+ * found, -1 with empty output otherwise. */
 int jobs_read_kind_at(const char *dir, int id, char *out, size_t size);
 
 struct jobs_watch {

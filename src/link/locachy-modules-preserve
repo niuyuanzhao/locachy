@@ -13,11 +13,12 @@
 #   pre   /usr/lib/modules/RELEASE (RELEASE: uname -r) as hard links in
 #         /usr/lib/modules/.locachy-preserve/RELEASE (no file is copied:
 #         pacman only unlinks its names), when it is a package's tree (its
-#         vmlinuz is there, no .locachy-preserved). A copy kept by a
+#         vmlinuz, or modules.order where the image is in /boot, is there; no
+#         .locachy-preserved). A copy kept by a
 #         transaction that did not complete (its post hook did not run) stays
 #         while the tree it was taken from is no longer whole.
-#   post  When the transaction removed the running kernel's files (its vmlinuz
-#         is gone), the copy replaces what pacman left of the tree (index files
+#   post  When the transaction removed the running kernel's files (neither
+#         is there), the copy replaces what pacman left of the tree (index files
 #         depmod made) and is marked .locachy-preserved; else the copy is
 #         dropped. Then the trees marked so, and copies, of a release that is not
 #         the running one are removed: the post hook of a later transaction does
@@ -37,8 +38,13 @@ esac
 release=$(uname -r)
 live=$modules/$release
 
+# The package's own files are there: vmlinuz or modules.order, which depmod does
+# not make and which pacman, removing files last to first, removes before the
+# modules.
+whole() { [ -e "$live/vmlinuz" ] || [ -e "$live/modules.order" ]; }
+
 if [ "$1" = pre ]; then
-    if [ -e "$live/vmlinuz" ] && [ ! -e "$live/$mark" ]; then
+    if whole && [ ! -e "$live/$mark" ]; then
         mkdir -p "$keep"
         rm -rf "$keep/$release.new"
         cp -al "$live" "$keep/$release.new" || {
@@ -56,7 +62,7 @@ if [ "$1" = pre ]; then
 fi
 
 if [ -d "$keep/$release" ]; then
-    if [ -e "$live/vmlinuz" ]; then
+    if whole; then
         rm -rf "$keep/$release"
     else
         rm -rf "$live"

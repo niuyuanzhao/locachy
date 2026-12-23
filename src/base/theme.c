@@ -8,10 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#if defined(__linux__)
 #include <sys/stat.h>
 #include <sys/inotify.h>
-#endif
 
 #ifndef THEME_APPEARANCE_DIR
 #define THEME_APPEARANCE_DIR "/run/locachy/appearance"
@@ -126,15 +124,14 @@ int theme_reload(void)
 {
     struct theme_config config = { .scheme = THEME_DARK };
     rc_read(read_setting, &config);
-    if (!config.custom_accent) config.accent = config.scheme == THEME_LIGHT ? 0x275c9fu : 0x80c0ffu;
     int changed = !loaded || config.scheme != current.config.scheme ||
-                  config.custom_accent != current.config.custom_accent || config.accent != current.config.accent;
+                  config.custom_accent != current.config.custom_accent ||
+                  (config.custom_accent && config.accent != current.config.accent);
     if (changed) theme_resolve(&config, &current);
     loaded = 1;
     return changed;
 }
 
-#if defined(__linux__)
 int theme_watch_open(void)
 {
     char directory[sizeof RC_CONF];
@@ -147,10 +144,6 @@ int theme_watch_read(int fd)
     const char *name = strrchr(RC_CONF, '/');
     return base_inotify_name_changed(fd, name ? name + 1 : RC_CONF) && theme_reload();
 }
-#else
-int theme_watch_open(void) { return -1; }
-int theme_watch_read(int fd) { (void)fd; return 0; }
-#endif
 
 const struct theme_palette *theme_get(void)
 {
@@ -160,7 +153,6 @@ const struct theme_palette *theme_get(void)
 
 int theme_publish_appearance(void)
 {
-#if defined(__linux__)
     const struct theme_palette *p = theme_get();
     if (mkdir("/run/locachy", 0755) < 0 && errno != EEXIST) return -1;
     if (mkdir(THEME_APPEARANCE_DIR, 0755) < 0 && errno != EEXIST) return -1;
@@ -168,7 +160,4 @@ int theme_publish_appearance(void)
     snprintf(text, sizeof text, "color_scheme=\"%s\"\naccent_color=\"#%06X\"\n",
              p->config.scheme == THEME_LIGHT ? "light" : "dark", (unsigned)p->config.accent);
     return conf_transaction(THEME_APPEARANCE_DIR "/settings", conf_replace_text, text);
-#else
-    return -1;
-#endif
 }

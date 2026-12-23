@@ -26,6 +26,7 @@
 #include <fnmatch.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -166,8 +167,7 @@ static void normalise(char *s)
 /* The module's name from its path: "kernel/a/b/foo-bar.ko.zst" -> "foo_bar". */
 static char *name_of(const char *path)
 {
-    const char *base = strrchr(path, '/');
-    base = base ? base + 1 : path;
+    const char *base = base_path_name(path);
     char *name = strndup(base, strcspn(base, "."));
     if (name) normalise(name);
     return name;
@@ -288,14 +288,9 @@ static void add_softdep_target(char ***list, int *n, int *cap, const char *raw_t
     (*list)[(*n)++] = copy;
 }
 
-struct conf_entry {
-    char *base;
-    char *path;
-};
-
-static int cmp_conf_entry(const void *a, const void *b)
+static int cmp_conf_name(const void *a, const void *b)
 {
-    return strcmp(((const struct conf_entry *)a)->base, ((const struct conf_entry *)b)->base);
+    return strcmp(base_path_name(*(char *const *)a), base_path_name(*(char *const *)b));
 }
 
 /* Split line parser for modprobe.d-style text (changed in place): blank and
@@ -304,61 +299,47 @@ static int cmp_conf_entry(const void *a, const void *b)
  * too, as a modprobe.d file has them. */
 static void parse_modprobe_text(char *text, int softdep_only)
 {
-    for (char *line = text; *line;) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = '\0';
-        char *s = line + strspn(line, " \t\r");
-        if (*s && *s != '#') {
-            char *hash = strchr(s, '#');
-            if (hash) *hash = '\0';
-            if (!softdep_only && strncmp(s, "options", 7) == 0 && (s[7] == ' ' || s[7] == '\t')) {
-                char *m = s + 7 + strspn(s + 7, " \t");
-                size_t mlen = strcspn(m, " \t\r");
-                if (mlen > 0 && m[mlen]) { m[mlen] = '\0'; add_module_options(m, m + mlen + 1); }
-            } else if (!softdep_only && strncmp(s, "blacklist", 9) == 0 && (s[9] == ' ' || s[9] == '\t')) {
-                char *m = s + 9 + strspn(s + 9, " \t");
-                size_t mlen = strcspn(m, " \t\r");
-                if (mlen > 0) { m[mlen] = '\0'; add_blacklist(m); }
-            } else if (strncmp(s, "softdep", 7) == 0 && (s[7] == ' ' || s[7] == '\t')) {
-                /* "<modulename> pre: ... post: ..." */
-                char *m = s + 7 + strspn(s + 7, " \t");
-                size_t mlen = strcspn(m, " \t\r");
-                if (mlen > 0 && m[mlen]) {
-                    m[mlen] = '\0';
-                    struct softdep *sd = NULL;
-                    int mode = 0; /* 1 = pre, 2 = post */
-                    for (char *p = m + mlen + 1; *(p += strspn(p, " \t\r"));) {
-                        size_t len = strcspn(p, " \t\r");
-                        char saved = p[len];
-                        p[len] = '\0';
-                        if (strcmp(p, "pre:") == 0) mode = 1;
-                        else if (strcmp(p, "post:") == 0) mode = 2;
-                        else if (mode != 0) {
-                            if (!sd) {
-                                char *norm = strdup(m);
-                                if (!norm) break;
-                                normalise(norm);
-                                sd = find_softdep(norm);
-                                if (sd) free(norm);
-                                else if (grow_array((void **)&softdeps, nsoftdeps, &capsoftdeps, sizeof *softdeps, 16) < 0) {
-                                    free(norm);
-                                    break;
-                                } else {
-                                    sd = &softdeps[nsoftdeps++];
-                                    *sd = (struct softdep){ .name = norm };
-                                }
-                            }
-                            if (mode == 1) add_softdep_target(&sd->pre, &sd->npre, &sd->cappre, p);
-                            else add_softdep_target(&sd->post, &sd->npost, &sd->cappost, p);
-                        }
-                        if (!saved) break;
-                        p += len + 1;
+    for (char *save, *s = strtok_r(text, "\n", &save); s; s = strtok_r(NULL, "\n", &save)) {
+        s += strspn(s, " \t\r");
+        s[strcspn(s, "#")] = '\0';
+        /* "<keyword> <modulename> ...": a line without a name says nothing. */
+        char *m = s + strcspn(s, " \t");
+        if (*m) *m++ = '\0';
+        m += strspn(m, " \t");
+        char *rest = m + strcspn(m, " \t\r");
+        if (rest == m) continue;
+        if (*rest) *rest++ = '\0';
+        if (strcmp(s, "softdep") != 0) {
+            if (softdep_only) continue;
+            if (strcmp(s, "options") == 0) add_module_options(m, rest);
+            else if (strcmp(s, "blacklist") == 0) add_blacklist(m);
+            continue;
+        }
+        /* "<modulename> pre: ... post: ..." */
+        struct softdep *sd = NULL;
+        int mode = 0; /* 1 = pre, 2 = post */
+        for (char *next, *p = strtok_r(rest, " \t\r", &next); p; p = strtok_r(NULL, " \t\r", &next)) {
+            if (strcmp(p, "pre:") == 0) mode = 1;
+            else if (strcmp(p, "post:") == 0) mode = 2;
+            else if (mode != 0) {
+                if (!sd) {
+                    char *norm = strdup(m);
+                    if (!norm) break;
+                    normalise(norm);
+                    sd = find_softdep(norm);
+                    if (sd) free(norm);
+                    else if (grow_array((void **)&softdeps, nsoftdeps, &capsoftdeps, sizeof *softdeps, 16) < 0) {
+                        free(norm);
+                        break;
+                    } else {
+                        sd = &softdeps[nsoftdeps++];
+                        *sd = (struct softdep){ .name = norm };
                     }
                 }
+                if (mode == 1) add_softdep_target(&sd->pre, &sd->npre, &sd->cappre, p);
+                else add_softdep_target(&sd->post, &sd->npost, &sd->cappost, p);
             }
         }
-        if (!nl) break;
-        line = nl + 1;
     }
 }
 
@@ -368,7 +349,7 @@ static void parse_modprobe_text(char *text, int softdep_only)
 static void load_conf_dir_set(const char *root, const char *subdir, int modules_load)
 {
     static const char *const dirs[] = { "etc", "usr/local/lib", "usr/lib" };
-    struct conf_entry *entries = NULL;
+    char **entries = NULL;
     int n = 0, cap = 0;
     char dirpath[1024];
 
@@ -381,41 +362,31 @@ static void load_conf_dir_set(const char *root, const char *subdir, int modules_
             if (e->d_name[0] == '.' || len <= 5 || strcmp(e->d_name + len - 5, ".conf") != 0) continue;
             int shadowed = 0;
             for (int i = 0; i < n && !shadowed; i++)
-                shadowed = strcmp(entries[i].base, e->d_name) == 0;
+                shadowed = strcmp(base_path_name(entries[i]), e->d_name) == 0;
             if (shadowed) continue;
             if (grow_array((void **)&entries, n, &cap, sizeof *entries, 16) < 0) break;
             char full[1024];
             if (snprintf(full, sizeof full, "%s/%s", dirpath, e->d_name) >= (int)sizeof full) continue;
-            char *base = strdup(e->d_name), *path = strdup(full);
-            if (!base || !path) { free(base); free(path); continue; }
-            entries[n++] = (struct conf_entry){ .base = base, .path = path };
+            if ((entries[n] = strdup(full)) != NULL) n++;
         }
         closedir(d);
     }
-    if (n > 1) qsort(entries, (size_t)n, sizeof *entries, cmp_conf_entry);
+    if (n > 1) qsort(entries, (size_t)n, sizeof *entries, cmp_conf_name);
     for (int i = 0; i < n; i++) {
-        char *text = mod_read_text(entries[i].path, MOD_CONF);
+        char *text = mod_read_text(entries[i], MOD_CONF);
         if (text && !modules_load) {
             parse_modprobe_text(text, 0);
         } else if (text) {
-            for (char *line = text; *line;) {
-                char *nl = strchr(line, '\n');
-                if (nl) *nl = '\0';
-                char *s = line + strspn(line, " \t\r");
-                if (*s && *s != '#' && *s != ';') {
-                    s[strcspn(s, "#;")] = '\0';
-                    size_t len = strlen(s);
-                    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r'))
-                        s[--len] = '\0';
-                    if (len > 0) (void)load_named(s, 1);
-                }
-                if (!nl) break;
-                line = nl + 1;
+            for (char *save, *s = strtok_r(text, "\n", &save); s; s = strtok_r(NULL, "\n", &save)) {
+                s += strspn(s, " \t\r");
+                size_t len = strcspn(s, "#;");
+                while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r')) len--;
+                s[len] = '\0';
+                if (len > 0) (void)load_named(s, 1);
             }
         }
         free(text);
-        free(entries[i].base);
-        free(entries[i].path);
+        free(entries[i]);
     }
     free(entries);
 }
@@ -440,13 +411,7 @@ static void load_modprobe_config(const char *root)
         }
         *dst = '\0';
         if (strncmp(tok, "modprobe.blacklist=", 19) == 0) {
-            for (char *q = tok + 19; *q;) {
-                char *comma = strchr(q, ',');
-                if (comma) *comma = '\0';
-                add_blacklist(q);
-                if (!comma) break;
-                q = comma + 1;
-            }
+            for (char *save, *q = strtok_r(tok + 19, ",", &save); q; q = strtok_r(NULL, ",", &save)) add_blacklist(q);
             continue;
         }
         char *eq = strchr(tok, '='), *dot = strchr(tok, '.');
@@ -454,16 +419,9 @@ static void load_modprobe_config(const char *root)
         size_t mlen = (size_t)(dot - tok);
         const char *param = dot + 1;
         size_t plen = eq ? (size_t)(eq - param) : strlen(param);
-        int ok = mlen > 0 && plen > 0;
-        const char *parts[2] = { tok, param };
-        size_t lens[2] = { mlen, plen };
-        for (int k = 0; k < 2 && ok; k++)
-            for (size_t i = 0; i < lens[k]; i++) {
-                unsigned char c = (unsigned char)parts[k][i];
-                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                      (c >= '0' && c <= '9') || c == '_' || c == '-')) { ok = 0; break; }
-            }
-        if (!ok || (mlen == 8 && memcmp(tok, "modprobe", 8) == 0)) continue;
+        static const char word[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+        if (!mlen || !plen || strspn(tok, word) != mlen || strspn(param, word) != plen ||
+            (mlen == 8 && memcmp(tok, "modprobe", 8) == 0)) continue;
         *dot = '\0';
         if (eq && strpbrk(eq + 1, " \t")) {
             /* Re-quote values containing whitespace so finit_module's parse_args keeps them intact. */
@@ -487,18 +445,17 @@ static int load_tables(void)
     int cap_modules = 0, cap_aliases = 0;
 
     snprintf(path, sizeof path, "%s/modules.dep", dir);
-    char *dep = mod_read_text(path, MOD_INDEX);
+    dep_buf = mod_read_text(path, MOD_INDEX);
     snprintf(path, sizeof path, "%s/modules.alias", dir);
-    char *alias = mod_read_text(path, MOD_INDEX);
-    if (!dep || !alias) {
-        free(dep);
-        free(alias);
+    alias_buf = mod_read_text(path, MOD_INDEX);
+    if (!dep_buf || !alias_buf) {
+        free(dep_buf);
+        free(alias_buf);
+        dep_buf = alias_buf = NULL;
         say("modules: cannot read %s/modules.dep or modules.alias", dir);
         return -1;
     }
-    dep_buf = dep;
-    alias_buf = alias;
-    for (char *line = strtok(dep, "\n"); line; line = strtok(NULL, "\n")) {
+    for (char *line = strtok(dep_buf, "\n"); line; line = strtok(NULL, "\n")) {
         char *colon = strchr(line, ':');
         if (!colon) continue;
         *colon = '\0';
@@ -510,22 +467,13 @@ static int load_tables(void)
         *m = (struct module){ .path = line, .name = name_of(line) };
         if (!m->name) { nmodules--; continue; }
         int cap_deps = 0;
-        for (char *d = colon + 1; *(d += strspn(d, " "));) {
-            size_t len = strcspn(d, " ");
-            char *one = strndup(d, len);
-            if (!one) break;
-            if (grow_array((void **)&m->deps, m->ndeps, &cap_deps, sizeof *m->deps, 4) < 0) {
-                free(one);
-                break;
-            }
-            char *dname = name_of(one);
-            free(one);
-            if (!dname) break;
-            m->deps[m->ndeps++] = dname;
-            d += len;
+        for (char *save, *d = strtok_r(colon + 1, " ", &save); d; d = strtok_r(NULL, " ", &save)) {
+            if (grow_array((void **)&m->deps, m->ndeps, &cap_deps, sizeof *m->deps, 4) < 0 ||
+                !(m->deps[m->ndeps] = name_of(d))) break;
+            m->ndeps++;
         }
     }
-    for (char *line = strtok(alias, "\n"); line; line = strtok(NULL, "\n")) {
+    for (char *line = strtok(alias_buf, "\n"); line; line = strtok(NULL, "\n")) {
         char *pattern = NULL, *name = NULL;
         if (strncmp(line, "alias ", 6) != 0 || !(pattern = strtok_r(line + 6, " ", &name)) || !name || !*name)
             continue;
@@ -620,6 +568,14 @@ static int load(struct module *m)
         struct module *d = find(m->deps[i]);
         if (d && load(d) < 0) { m->state = 3; return -1; }
     }
+    /* A SIGTERM (process 1 ending the initramfs's loader) waits until the module
+     * is in. A signal that kills while a driver starts makes its kernel threads
+     * fail (kthread_create: EINTR) and leaves the device without a driver: the
+     * module stays loaded, so loading it again on the root starts nothing. */
+    sigset_t term, before;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    sigprocmask(SIG_BLOCK, &term, &before);
     char path[1024];
     double t0 = uptime();
     int plen = snprintf(path, sizeof path, "%s/%s", dir, m->path);
@@ -637,14 +593,14 @@ static int load(struct module *m)
             err = errno;
         }
     }
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    if (fd >= 0) close(fd);
     if (fd < 0 || (rc < 0 && err != EEXIST)) {
-        if (fd >= 0) close(fd);
         m->state = 3;
         if (err == ENODEV) unused++; /* matched, but the hardware it wants is not here */
         else { say("modules: %s: %s", m->name, strerror(err)); failed++; }
         return -1;
     }
-    close(fd);
     m->state = 2;
     loaded++;
     double ms = (uptime() - t0) * 1000;
@@ -694,13 +650,10 @@ static int load_for(const char *modalias)
 /* Every modalias file under path. */
 static void coldplug(const char *path, int depth)
 {
-    DIR *d = opendir(path);
+    DIR *d = depth > 24 ? NULL : opendir(path);
     char sub[1024];
 
-    if (!d || depth > 24) {
-        if (d) closedir(d);
-        return;
-    }
+    if (!d) return;
     for (struct dirent *e; (e = readdir(d)) != NULL;) {
         if (e->d_name[0] == '.' || snprintf(sub, sizeof sub, "%s/%s", path, e->d_name) >= (int)sizeof sub) continue;
         unsigned char dt = e->d_type;
@@ -775,42 +728,6 @@ int modules_event(void)
 
 int modules_input_changed(void) { return input_changed; }
 int modules_fd(void) { return uevents; }
-
-static void __attribute__((unused)) modload_reset_for_test(void)
-{
-    if (uevents >= 0) { close(uevents); uevents = -1; }
-    for (int i = 0; i < nmodules; i++) {
-        free(modules[i].name);
-        for (int j = 0; j < modules[i].ndeps; j++) free(modules[i].deps[j]);
-        free(modules[i].deps);
-    }
-    free(modules); modules = NULL; nmodules = 0;
-    free(mod_hash); mod_hash = NULL; mod_hash_size = 0;
-    free(aliases); aliases = NULL; naliases = 0; aliases_indexed = 0;
-    for (int i = 0; i < nbuckets; i++) free(buckets[i].indices);
-    free(buckets); buckets = NULL; nbuckets = capbuckets = 0;
-    free(wild_aliases); wild_aliases = NULL; nwild_aliases = capwild_aliases = 0;
-    for (int i = 0; i < nmod_options; i++) { free(mod_options[i].name); free(mod_options[i].params); }
-    free(mod_options); mod_options = NULL; nmod_options = capmod_options = 0;
-    for (int i = 0; i < nblacklist; i++) free(blacklist[i]);
-    free(blacklist); blacklist = NULL; nblacklist = capblacklist = 0;
-    for (int i = 0; i < nsoftdeps; i++) {
-        free(softdeps[i].name);
-        for (int j = 0; j < softdeps[i].npre; j++) free(softdeps[i].pre[j]);
-        free(softdeps[i].pre);
-        for (int j = 0; j < softdeps[i].npost; j++) free(softdeps[i].post[j]);
-        free(softdeps[i].post);
-    }
-    free(softdeps); softdeps = NULL; nsoftdeps = capsoftdeps = 0;
-    free(dep_buf); dep_buf = NULL;
-    free(alias_buf); alias_buf = NULL;
-    dir[0] = '\0';
-    input_changed = 0;
-    loaded = unused = failed = 0;
-    modload_cmdline_path = "/proc/cmdline";
-    modload_sysfs_devices = "/sys/devices";
-    modload_quiet_ms = 500;
-}
 
 int modules_start(const char *root)
 {

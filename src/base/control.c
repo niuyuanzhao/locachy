@@ -78,10 +78,9 @@ int base_session_input_allowed(void)
 }
 
 /* Bounded requests: unsolicited revocations are processed before replies.
- * A request never retries after a possible side effect. When ok_out is
- * non-NULL, the reply's integer code is stored in *ok_out and 0 is returned
- * on a matching epoch; when NULL, 0 requires ok != 0. */
-static int session_ask(const char *verb, int value, int *ok_out)
+ * A request never retries after a possible side effect. Returns the code of
+ * the reply for the epoch asked in (0: refused), or -1 without one. */
+static int session_ask(const char *verb, int value)
 {
     int fd = base_session_fd();
     if (fd < 0) return -1;
@@ -107,19 +106,14 @@ static int session_ask(const char *verb, int value, int *ok_out)
         int ok, end = 0;
         if (sscanf(text, "result %llu %llu %d%n", &got, &got_epoch, &ok, &end) == 3 &&
             !text[end] && got == id) {
-            if (got_epoch != epoch || session_epoch != epoch) return -1;
-            if (ok_out) {
-                *ok_out = ok;
-                return 0;
-            }
-            return ok ? 0 : -1;
+            return got_epoch == epoch && session_epoch == epoch ? ok : -1;
         }
     }
 }
 
 int base_session_input_cancelled(void)
 {
-    if (session_ask("cancelled", 0, NULL) != 0) return -1;
+    if (session_ask("cancelled", 0) <= 0) return -1;
     session_cancelled = 1;
     return 0;
 }
@@ -127,7 +121,7 @@ int base_session_input_cancelled(void)
 int base_sleep_inhibit(int enabled)
 {
     if (enabled && !base_session_input_allowed()) return -1;
-    return session_ask("inhibit", !!enabled, NULL);
+    return session_ask("inhibit", !!enabled) > 0 ? 0 : -1;
 }
 
 int base_session_hold(int on)
@@ -151,8 +145,7 @@ int base_session_caps(int desired)
     int fd = base_session_fd();
     if (fd >= 0) {
         if (desired >= 0 && !base_session_input_allowed()) return -1;
-        int ok = 0;
-        if (session_ask("caps", desired, &ok) != 0) return -1;
+        int ok = session_ask("caps", desired);
         return ok == 1 ? 0 : ok == 2 ? 1 : -1;
     }
     if (control_fd() >= 0) {

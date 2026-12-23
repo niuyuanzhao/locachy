@@ -77,34 +77,52 @@ locachy-gpu-unlock remove
 | 键 | 含义 |
 |---|---|
 | `gpu_power_method="module"` | 目前唯一的方式：由一个树外内核模块的参数选择功耗模式。未设置表示该机型没有 GPU 功耗控制；其他取值一律报错。 |
-| `gpu_power_driver="PKG"` | 该模块所在的驱动包，即目录 `machines/PKG/`。 |
+| `gpu_power_driver="PKG"` | 该模块所在的驱动包，即目录 `machines/PKG/`（见下文）。 |
+| `driver_packages="PKG ..."` | 与 GPU 无关：这台机器需要的其他驱动包，即 `machines/PKG/` 目录，用空格分隔（见下文）。 |
+| `arch="ARCH"` | 与 GPU 无关：这台机器的架构，`x86_64` 或 `aarch64`（即 `uname -m` 的输出）。安装器和「设置」只在这种架构上列出这个机型配置；没有写这个键的，到处都会列出。 |
 | `gpu_power_modes="A B ..."` | 该机型提供的模式，按顺序排列。名称只能由 `a-z`、`0-9` 和 `_` 组成，以字母开头，最多 32 个字符，不能是 `auto`。`auto` 总会额外提供。 |
 | `gpu_power_params_MODE="k=v ..."` | 每个模式的模块参数（必填）。每一项都是 `name=value`：名称须为 C 标识符，值只能含字母、数字和 `_ . , : + -`；同一名称出现两次会被拒绝。 |
 | `gpu_power_label_MODE="..."` | 可选的英文模式说明，须为可打印 ASCII，最多 80 个字符。「设置」把它原样显示在模式名旁边（与 `description=` 一样属于机型数据，不翻译）。 |
 | `gpu_power_auto="performance=A balanced=B power=C ac=B battery=C"` | `auto` 对应的模式：先按当前 `power_profile`（`performance`、`balanced`、`power`）查找，没有对应项时按插电或电池选择。`ac=` 与 `battery=` 必填；每个目标都必须在 `gpu_power_modes` 中。 |
 | `module_packages_MODULE="PKG ..."` | 绑定到 `link/modules.json` 中某个可选模块（例如 `module_packages_fprintd`）的机型硬件驱动包。仅在该模块已声明时由 `locachy-pkg` 自动安装并保留（遇到 `*-dkms` 包时同步补齐当前活动内核头文件），移除该模块时一并清理。 |
+| `boot_devicetree="FILE.dtb ..."` | 与 GPU 无关：需要设备树的机器，在这里写明内核包中属于它的设备树文件。只写文件名，不写目录，用空格分隔，`*` 代表任意字符。`locachy-boot` 把匹配的文件放进启动镜像，启动时选出对的那一个（见 [ARCHITECTURES.zh.md](ARCHITECTURES.zh.md)）。 |
 
 `gpu_power_mode`（默认模式）和 `nvidia_powerd` 是普通的分层键，机型配置同样可以设置。违反上述任一规则的机型配置都会被拒绝，并给出明确的错误：`status` 在 `error` 字段中报告，`apply` 在做任何改动之前就会失败。
 
 ### 驱动包
 
-`src/machines/PKG/` 下的每个子目录都是一个标准 DKMS 形式的树外内核模块：一个写明 `PACKAGE_NAME`、`PACKAGE_VERSION` 和 `BUILT_MODULE_NAME[0]` 的 `dkms.conf`，加上模块源码。`make.sh` 会安装所有 `machines/*.conf`，以及所有含 `dkms.conf` 的 `machines/*/` 目录（目录权限 755，普通文件 644；符号链接等其他类型不复制）；没有 `dkms.conf` 的子目录会给出提示并跳过。
+`src/machines/PKG/` 下每个含 `dkms.conf` 的子目录都是一个标准 DKMS 形式的树外内核模块：一个写明 `PACKAGE_NAME`、`PACKAGE_VERSION` 和 `BUILT_MODULE_NAME[0]` 的 `dkms.conf`，加上模块源码；需要补丁时，补丁放在 `patches/` 里。`make.sh` 会安装所有 `machines/*.conf` 和所有这样的目录（目录权限 755，普通文件 644；符号链接等其他类型不复制）；既不是驱动包也不是设备固件包的子目录会给出提示并跳过。
 
-`locachy-gpu-power` 只读取这三个键，读取方式很严格：每个键一行，形如 `KEY="value"` 或 `KEY=value`，值必须是普通字面值；`dkms.conf` 绝不会当作 shell 脚本执行。`apply` 成功后，会通过共享的加锁原子写入器（`locachy_config.py`）把已应用的模块和软件包记录到 `/var/lib/locachy/gpu-power.json`；记录不可读或格式错误时报告错误，绝不猜测。`apply` 依次：
+机型配置在 `driver_packages` 中写明这台机器需要的驱动包，在 `gpu_power_driver` 中写明带 GPU 功耗模式的那一个。两者由同一段代码（`locachy_drivers.py`）处理。它只读取上述三个键，读取方式很严格：每个键一行，形如 `KEY="value"` 或 `KEY=value`，值必须是普通字面值；`dkms.conf` 绝不会当作 shell 脚本执行。处理步骤：
 
-1. 若记录中之前已应用的模块与新机型配置的模块不同，且它仍已加载，则用 `rmmod` 卸载它，在日志中说明，并记录下来供 `status` 显示。若 `rmmod` 失败（例如模块正在使用），`apply` 会说明原因并保留记录（其中带 `unload_error`），以便下次 `apply` 或 `remove` 重试，并在改动新驱动之前停止。之前软件包的 DKMS 注册和 `/usr/src` 副本保持不动（`make.sh` 会安装所有驱动包）；
-2. 把驱动包（只复制普通文件，不含符号链接）复制到 `/usr/src/PACKAGE_NAME-PACKAGE_VERSION`，必要时通过 `locachy-pkg` 安装当前内核头文件和 `dkms`；若该版本尚未为当前内核安装，则运行 `dkms add`/`build`/`install`；
-3. 写入 `/etc/modules-load.d/50-locachy-PACKAGE_NAME.conf`（模块名）和 `/etc/modprobe.d/50-locachy-PACKAGE_NAME.conf`（当前生效模式的 `options MODULE PARAMS`），两者首行均为 `# Managed by locachy-gpu-power`；同时删除其他首行相同的 drop-in 配置，因此之前机型配置的驱动不会在下次启动时加载；
-4. 更新正在运行的模块：若 `/sys/module/MODULE`（按内核的命名，`-` 写作 `_`）存在，先 `modprobe -r MODULE`（再次加载已加载的模块会沿用旧参数），再 `modprobe MODULE PARAMS`，并把已应用的模块与软件包记录到 `/var/lib/locachy/gpu-power.json`；
+1. 把写明的每个驱动包（只复制普通文件）复制到 `/usr/src/PACKAGE_NAME-PACKAGE_VERSION`。源码与那里的副本不同时，替换副本并重新编译模块；副本被删掉时，会重新写回；
+2. 驱动包带有 `modules-load.conf` 时，把它放到 `/etc/modules-load.d/50-locachy-PACKAGE_NAME.conf`。只有模块必须提早加载，或者没有设备别名会加载它时才需要这个文件；其他模块在启动时随对应的设备加载；
+3. 用 DKMS 为每个已安装、有头文件且还没有该模块的内核编译并安装模块。新模块编译成功之前，原来安装的模块一直保留。没有头文件的内核会列出名称，不为它编译。被驱动包的 `BUILD_EXCLUSIVE_*` 排除的内核，会说明它不需要这个包。内核更新后，LOCachy 会把正在运行的内核的旧模块目录保留到重启，这个目录不作改动；
+4. 移除之前注册过、但机型配置不再写明的驱动包；驱动包换了版本时，要等每个有头文件的内核都装好新版本，并且没有头文件的内核都不再使用旧版本，才移除旧版本。移除的内容包括 DKMS 注册和由它编译的模块、`/usr/src` 下的副本，以及加载列表。
+
+编译失败时，给出 DKMS 报告的原因和日志路径。原来能用的模块会保留，其他驱动包、启动镜像和更新照常进行，下次会再次尝试编译。`locachy-pkg sync` 会在最后一行重复这个原因，并以状态 1 退出；安装系统、`locachy-pkg install` 和更换内核不会因此失败。
+
+已注册的驱动包记录在 `/var/lib/locachy/driver-packages`，每行写明一个驱动包版本和它在 `machines/` 下的目录。新编译的模块从下次启动开始使用；只有 `locachy-gpu-power apply` 会立即加载它的模块。
+
+以上步骤在安装时、每次更新或重新构建 LOCachy 之后（`make.sh`，在生成启动镜像之前）、`locachy-pkg` 同步、安装、移除宿主软件包或更换内核时（在「设置」中切换机型配置后，如果所写的驱动包有变化，就会运行 `locachy-pkg sync`），以及 `locachy-gpu-power` 中执行。GPU 功耗驱动要在 `locachy-gpu-power apply` 运行过，或 DKMS 中已有它的任一版本之后才会处理；此后它和其他驱动包一起保持最新，直到执行 `remove`。之后安装的内核，由 DKMS 自带的 pacman 钩子为它编译已注册的驱动包。写明了驱动包的机型配置同时也声明了 `dkms`：`locachy-pkg` 会把它和启动内核的头文件一起安装；在「设置」中选择另一个内核时，也会装上那个内核的头文件；只要还需要 DKMS，就保留每个已声明内核的头文件。
+
+### 应用 GPU 功耗配置
+
+`apply` 成功后，会通过共享的加锁原子写入器（`locachy_config.py`）把已应用的模块和软件包记录到 `/var/lib/locachy/gpu-power.json`；记录不可读或格式错误时报告错误，绝不猜测。`apply` 依次：
+
+1. 若记录中之前已应用的模块与新机型配置的模块不同，且它仍已加载（`/sys/module/MODULE` 存在，按内核的命名，`-` 写作 `_`），则用 `rmmod` 卸载它，在日志中说明，并记录下来供 `status` 显示。若 `rmmod` 失败（例如模块正在使用），`apply` 会说明原因并保留记录（其中带 `unload_error`），以便下次 `apply` 或 `remove` 重试，并在改动任何驱动包之前停止；
+2. 按上文更新驱动包，包括 GPU 功耗驱动（尚未安装 DKMS 时，先运行 `locachy-pkg sync`）。若正在运行的内核没有可加载的模块，`apply` 会说明原因并停止，已加载的模块保持不变；
+3. 写入 `/etc/modprobe.d/50-locachy-PACKAGE_NAME.conf`（当前生效模式的 `options MODULE PARAMS`），首行为 `# Managed by locachy-gpu-power`；同时删除 `modprobe.d` 中首行相同的其他文件；
+4. 更新正在运行的模块：若 `/sys/module/MODULE` 存在，先 `modprobe -r MODULE`（再次加载已加载的模块会沿用旧参数），再 `modprobe MODULE PARAMS`，并把已应用的模块与软件包记录到 `/var/lib/locachy/gpu-power.json`；
 5. 按 `nvidia_powerd` 同步 `service_nvidia_powerd`。
 
-在没有 `gpu_power_method` 的机型上，`apply` 先卸载记录中仍已加载的旧模块（`rmmod` 失败时保留记录以便重试），再删除本工具管理的 drop-in 配置并同步 `nvidia-powerd`；`apply MODE` 会被拒绝。
+在没有 `gpu_power_method` 的机型上，`apply` 先卸载记录中仍已加载的旧模块（`rmmod` 失败时保留记录以便重试），再移除它的驱动包和本工具管理的 `modprobe.d` 文件，并同步 `nvidia-powerd`；`apply MODE` 会被拒绝。
 
-`remove` 先删除所有本工具管理的 drop-in 配置并停用 `service_nvidia_powerd`（`nvidia_powerd="0"`），再用 `rmmod` 卸载记录中之前已应用的模块（失败时保留记录以便之后重试），然后卸载当前机型配置所用驱动的模块（若仍已加载），移除其 DKMS 注册和 `/usr/src` 下的副本；若该驱动无法读取（例如缺少 `dkms.conf`），前一部分照常完成，然后报告错误。之前软件包的 DKMS 注册和 `/usr/src` 副本保留，但它的 drop-in 配置会被删除，其模块也会被卸载。
+`remove` 先删除本工具管理的 `modprobe.d` 文件并停用 `service_nvidia_powerd`（`nvidia_powerd="0"`），再用 `rmmod` 卸载 `/var/lib/locachy/gpu-power.json` 中记录的已应用模块（失败时保留记录以便之后重试），并移除 GPU 功耗驱动的驱动包，不论机型配置现在写明的是哪一个。`driver_packages` 中的驱动包保留。
 
 ### 新增机型
 
-编写 `machines/PROFILE.conf`，除 `description=`、`brand=` 和其他硬件默认值外，写入上述各键。如果该机型的 GPU 功耗控制需要专用模块，就以 DKMS 形式添加 `machines/PKG/`，并在 `gpu_power_driver` 中指明。无需改动代码：「设置」、`locachy-gpu-power` 和 `make.sh` 都直接从这里读取。
+编写 `machines/PROFILE.conf`，除 `description=`、`brand=` 和其他硬件默认值外，写入上述各键。如果该机型需要的内核模块在内核包里没有，或者有但不能正常工作，就以 DKMS 形式添加 `machines/PKG/`，并在 `driver_packages` 中写明；模块用于设置 GPU 功耗模式时，写在 `gpu_power_driver` 中。在它的 `dkms.conf` 里注明源码来自哪里、什么时候可以去掉这个包；改动驱动包时换一个新的 `PACKAGE_VERSION`；并用 DKMS 的 `BUILD_EXCLUSIVE_*` 键限定它适用的内核。由 udev 按硬件查找的数据（例如加速度计的安装方向矩阵，systemd 没有收录或收录有误时）写在 `machines/PROFILE.hwdb` 里（hwdb(7)）；`make.sh` 会安装所有机型的条目，每个条目只对它写明的硬件生效，与选用哪个机型配置无关。无需改动代码：「设置」、`locachy-gpu-power`、`locachy_drivers.py` 和 `make.sh` 都直接从这里读取。
 
 ### 示例：HP OMEN 17-ck1xxx（`hp-omen-17-ck1.conf`）
 
@@ -127,6 +145,15 @@ locachy-gpu-unlock remove
 
 按 `gpu_power_auto="performance=full balanced=ctgp power=eco ac=ctgp battery=stock"`，`power_profile="performance"` 时 `auto` 为 `full`，`balanced` 时为 `ctgp`，`power` 时为 `eco`，其余情况插电为 `ctgp`、电池供电为 `stock`。
 
+### 示例：联想 IdeaPad Duet Chromebook（`lenovo-duet-krane.conf`）
+
+`driver_packages="mt8183-uart mtk-auxadc-thermal"`，两者都只用于这块主板上的联发科 MT8183，且只用于 `aarch64`。两者都可以用 DKMS 编译并安装，在平板上的实际效果还没有检查。
+
+- `mt8183-uart` 用于蓝牙。内核自带的串口驱动（`8250_mtk`）使用的流控寄存器地址与这颗芯片不符，蓝牙需要的流控因此不起作用。这个驱动包就是改正了地址的同一个驱动，不使用 DMA，只接管上面接有设备的那个串口。内核自带的驱动支持 MT8183 的地址之后，就可以去掉它。
+- `mtk-auxadc-thermal` 用于读取 CPU 温度，内核要靠它在 CPU 过热时降频。它是内核自带的驱动，但 `linux-aarch64` 软件包没有编译它。内核已有该驱动（`CONFIG_MTK_SOC_THERMAL`）时，DKMS 会跳过它。
+
+启动平板不需要它们：编译失败时，受影响的只有蓝牙或 CPU 温度。`dkms status` 会列出为各个内核编译了哪些模块。
+
 ### 「设置」与命令行
 
 「设置」在 `Power & Battery -> NVIDIA GPU power` 下提供两行控制：
@@ -134,7 +161,7 @@ locachy-gpu-unlock remove
 - **GPU power mode**（`gpu_power_mode`）：在 `auto` 和机型配置提供的模式之间循环切换，模式列表来自 `locachy-gpu-power status --json`，每项显示为模式名加说明，例如 `full (cTGP 150 W + Dynamic Boost to 175 W)`；`auto` 显示为 `Auto (follow power profile)`。机型没有功耗控制方式时显示 `not on this machine`；机型配置被拒绝时显示 `profile error`，调整该行会显示具体错误；状态里完全没有模式（例如工具缺失）时显示 `unavailable`。已配置的模式不在机型配置提供的列表中时同样显示 `profile error`，从它切换的下一项是 `auto`。模式为 `auto` 时，修改 `power_profile` 会重新应用（`gpu-power-apply`）。
 - **NVIDIA Dynamic Boost (nvidia-powerd)**（`nvidia_powerd`）：在 `/usr/bin/nvidia-powerd` 已安装时，通过 1 号进程启停 `service_nvidia_powerd="/usr/bin/nvidia-powerd"`。
 
-在「设置」中切换机型配置（`System -> About This System -> Machine profile`）时，只要新的或之前的机型配置设有 `gpu_power_method`，就会应用 GPU 功耗配置（`gpu-power-apply`），之前驱动的 drop-in 配置随之删除；`boot_cmdline` 有变化时会重建启动镜像。
+在「设置」中切换机型配置（`System -> About This System -> Machine profile`）时，只要新的或之前的机型配置设有 `gpu_power_method`，就会应用 GPU 功耗配置（`gpu-power-apply`），之前的驱动随之移除；`driver_packages` 有变化时会同步宿主软件包（`pkg-sync`），编译新机型的驱动并移除旧机型的驱动，有驱动无法编译时任务会失败并说明原因；`boot_cmdline` 或 `boot_devicetree` 有变化时会重建启动镜像。
 
 命令行接口：
 

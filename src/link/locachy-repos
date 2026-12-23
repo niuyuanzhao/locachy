@@ -42,9 +42,9 @@ LIB = "/usr/local/lib/locachy"
 MANIFEST = "/etc/locachy/packages"
 PACMAN_CONF = "/etc/pacman.conf"
 MIRRORS = "/etc/pacman.d"  # the mirror lists and the records beside them
-LEVELS = ("x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4")
+LEVELS = tuple(level for info in lsys.ARCH_TABLE.values() for level in info["levels"])  # every architecture's
 ZEN4 = ("znver4", "znver5")  # CachyOS's znver4 repositories are for these
-SECTIONS = ("core", "extra", "multilib")
+SECTIONS = tuple(lsys.arch_info()["repo_sections"])  # this machine's architecture's
 # ALHP publishes its mirror list in its own repository, packaged for pacman as
 # the AUR's alhp-mirrorlist (its PKGBUILD installs that repository's
 # "mirrorlist" at the tag pkgver). The AUR says which tag; the list is read
@@ -65,9 +65,18 @@ read_conf = locachy_config.read_rc
 in_net = lsys.in_net
 
 
-def mirror_list_names():
-    """Every mirror list a stack of any level and CPU includes (stack())."""
-    return sorted({f for level in LEVELS for cpu in (level,) + ZEN4 for _, f in stack(level, cpu, SECTIONS)})
+def _level_arch(level):
+    """The architecture level belongs to (arch_info); ValueError when it is none's."""
+    if level not in LEVELS:
+        raise ValueError(f"level {level!r} is not one of {', '.join(LEVELS)}")
+    return lsys.arch_info(level=level)
+
+
+def mirror_list_names(level=None):
+    """Every mirror list a stack (stack()) includes, for any level and CPU of
+    level's architecture (this machine's when not given)."""
+    levels = (_level_arch(level) if level else lsys.arch_info())["levels"]
+    return sorted({f for lv in levels for cpu in (lv,) + ZEN4 for _, f in stack(lv, cpu, SECTIONS)})
 
 
 def fix_modes(mirrors=MIRRORS):
@@ -92,15 +101,19 @@ def fix_modes(mirrors=MIRRORS):
     return fixed
 
 
-def sections(rc):
-    return [s for s in SECTIONS if rc.get("repo_" + s, "1") != "0"]
+def sections(rc, level=None):
+    """The sections rc has on, of level's architecture (this machine's when not given)."""
+    known = _level_arch(level)["repo_sections"] if level else SECTIONS
+    return [s for s in known if rc.get("repo_" + s, "1") != "0"]
 
 
 def stack(level, cpu, secs):
     """The repositories in pacman's order: (name, mirror list file)."""
-    if level not in LEVELS:
-        raise ValueError(f"level {level!r} is not one of {', '.join(LEVELS)}")
-    n = LEVELS.index(level)
+    info = _level_arch(level)
+    if not (info["has_cachyos"] or info["has_alhp"]):
+        return [(s, "mirrorlist") for s in secs]
+    levels = info["levels"]
+    n = levels.index(level)
     cachy = ([("znver4", "v4")] if n >= 3 and cpu in ZEN4 else []) + \
             ([("v4", "v4")] if n >= 3 else []) + ([("v3", "v3")] if n >= 2 else [])
     out = []
@@ -108,25 +121,29 @@ def stack(level, cpu, secs):
         ml = f"cachyos-{mirrors}-mirrorlist"
         out.append((f"cachyos-{tag}", ml))
         out += [(f"cachyos-{s}-{tag}", ml) for s in ("core", "extra") if s in secs]
-    out += [(f"{s}-{LEVELS[i]}", "alhp-mirrorlist") for i in range(n, 0, -1) for s in secs]
+    out += [(f"{s}-{levels[i]}", "alhp-mirrorlist") for i in range(n, 0, -1) for s in secs]
     return out + [("cachyos", "cachyos-mirrorlist")] + [(s, "mirrorlist") for s in secs]
 
 
 def architectures(level):
-    n = LEVELS.index(level)
+    info = _level_arch(level)
+    if info["arch"] != "x86_64":
+        return info["arch"]
+    n = info["levels"].index(level)
     return " ".join(["x86_64"] + (["x86_64_v3"] if n >= 2 else []) + (["x86_64_v4"] if n >= 3 else []))
 
 
 def cachyos_mirror_levels(level, cpu):
-    """The CachyOS level lists (v3, v4) the stack includes."""
+    """The CachyOS level lists (v3, v4) the stack includes; none where CachyOS has no repositories."""
     return sorted({f.split("-")[1] for _, f in stack(level, cpu, SECTIONS)
                    if re.fullmatch(r"cachyos-v\d-mirrorlist", f)})
 
 
 def config(level, cpu, mirrors, rc):
+    optional = " and ".join("repo_" + s for s in _level_arch(level)["repo_sections"][1:])
     lines = [
         "# Written by locachy-repos (settings: Software Sources); rc.conf's",
-        "# repo_extra and repo_multilib choose the sections. Not to be edited here.",
+        f"# {optional} choose the sections. Not to be edited here.",
         "[options]",
         "HoldPkg = pacman glibc",
         f"Architecture = {architectures(level)}",
@@ -135,7 +152,7 @@ def config(level, cpu, mirrors, rc):
         "SigLevel = Required DatabaseOptional",
         "LocalFileSigLevel = Optional",
     ]
-    for name, mirrorlist in stack(level, cpu, sections(rc)):
+    for name, mirrorlist in stack(level, cpu, sections(rc, level)):
         lines += ["", f"[{name}]", f"Include = {mirrors}/{mirrorlist}"]
     return "\n".join(lines) + "\n"
 
@@ -161,10 +178,8 @@ def resolvable(conf_text, leaves, dbpath):
     with tempfile.NamedTemporaryFile("w", suffix=".conf") as f:
         f.write(conf_text)
         f.flush()
-        conf = f.name
-        import locachy_stack as _stack
-        _stack.fetch_merged(conf, dbpath, net=in_net)
-        base = ["pacman", "--config", conf, "--dbpath", dbpath, "--logfile", "/dev/null", "-Sp", "--print-format", "%n"]
+        locachy_stack.fetch_merged(f.name, dbpath, net=in_net)
+        base = ["pacman", "--config", f.name, "--dbpath", dbpath, "--logfile", "/dev/null", "-Sp", "--print-format", "%n"]
         if subprocess.run(base + list(leaves), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             return set(leaves)
         return {leaf for leaf in leaves
@@ -175,12 +190,13 @@ def cmd_apply(args):
     level, cpu = system()
     if level not in LEVELS:
         raise RuntimeError(f"no CPU level recorded in {LIB}/level")
+    known = _level_arch(level)["repo_sections"]
     rc = read_conf(RC_CONF)
     changes = {}
     for item in args.set:
         m = re.fullmatch(r"([a-z]+)=(on|off)", item)
-        if not m or m.group(1) not in SECTIONS:
-            raise ValueError(f"--set {item}: SECTION=on|off, a section of {', '.join(SECTIONS)}")
+        if not m or m.group(1) not in known:
+            raise ValueError(f"--set {item}: SECTION=on|off, a section of {', '.join(known)}")
         # rc.conf keeps a section on by having no line for it (sections(): on unless "0").
         rc["repo_" + m.group(1)] = changes["repo_" + m.group(1)] = None if m.group(2) == "on" else "0"
     new = config(level, cpu, MIRRORS, rc)
@@ -215,18 +231,28 @@ def read_record(directory, name=RANK_RECORD) -> dict | None:
         return None
 
 
-def servers(text):
-    return [line for line in text.splitlines() if re.match(r"\s*Server\s*=\s*https://", line)]
+def servers(text, *, allow_http=False):
+    """The Server lines of a mirror list: https ones, http ones too with allow_http
+    (Arch Linux ARM's list, whose mirrors are mostly http only)."""
+    return [line for line in text.splitlines()
+            if re.match(r"\s*Server\s*=\s*http" + ("s?" if allow_http else "s") + "://", line)]
 
 
-def install_list(path, text, what):
+def mirror_bases(text, *, allow_http=False):
+    """The mirrors of a list's Server lines: each URL up to its first variable ($arch, $repo), once."""
+    return list(dict.fromkeys(line.split("=", 1)[1].strip().split("$", 1)[0]
+                              for line in servers(text, allow_http=allow_http)))
+
+
+def install_list(path, text, what, *, allow_http=False):
     """Replace mirrorlist at path if ranked mirrors are valid and >= half prior count; backup to .locachy-old."""
-    count = len(servers(text))
+    count = len(servers(text, allow_http=allow_http))
     if not count:
         print(f"locachy-repos: {what}: no mirror ranked; {path} left as it is", file=sys.stderr)
         return False
     old = lsys.read_text_or(path)
-    if old.startswith(f"# {what}, ranked by locachy-repos ") and count * 2 < (had := len(servers(old))):
+    had = len(servers(old, allow_http=allow_http))
+    if old.startswith(f"# {what}, ranked by locachy-repos ") and count * 2 < had:
         print(f"locachy-repos: {what}: this ranking gave {count} mirrors where the last one gave {had}; "
               f"{path} left as it is", file=sys.stderr)
         return "kept"
@@ -282,21 +308,44 @@ def cachyos_candidates():
     return {}
 
 
-def _rank_measured(known, country, test_path, return_path, freshness):
-    if not known:
-        return ""
-    env = dict(os.environ, RATE_MIRRORS_PROTOCOL="https", RATE_MIRRORS_ALLOW_ROOT="true",
+def _rate_mirrors(source, country, freshness, *, stdin=None, allow_http=False):
+    """What rate-mirrors measured of source (its mode and options), in window_order."""
+    env = dict(os.environ, RATE_MIRRORS_ALLOW_ROOT="true",
                RATE_MIRRORS_FETCH_MIRRORS_TIMEOUT="30000", RATE_MIRRORS_MAX_DELAY=str(CACHYOS_MAX_DELAY))
+    if not allow_http:
+        env["RATE_MIRRORS_PROTOCOL"] = "https"
     if country:
         env["RATE_MIRRORS_ENTRY_COUNTRY"] = country
     if country == "CN":
         # As cachyos-rate-mirrors: from China, its own mirrors only, more of them.
         env["RATE_MIRRORS_COUNTRY_NEIGHBORS_PER_COUNTRY"] = "0"
         env["RATE_MIRRORS_COUNTRY_TEST_MIRRORS_PER_COUNTRY"] = "50"
-    text = run_tool(["rate-mirrors", "stdin", "--path-to-test", test_path,
-                     "--path-to-return", return_path, "--output-prefix", "Server = "],
-                    env=env, stdin="\n".join(known) + "\n")
-    return "\n".join(window_order(servers(text), measured_speeds(text), freshness)) + "\n"
+    text = run_tool(["rate-mirrors", *source], env=env, stdin=stdin)
+    return "\n".join(window_order(servers(text, allow_http=allow_http), measured_speeds(text), freshness)) + "\n"
+
+
+def _rank_measured(known, country, test_path, return_path, freshness, *, allow_http=False):
+    """The mirrors known (base URLs) timed on test_path; "" without any."""
+    if not known:
+        return ""
+    return _rate_mirrors(["stdin", "--path-to-test", test_path, "--path-to-return", return_path,
+                          "--output-prefix", "Server = "], country, freshness,
+                         stdin="\n".join(known) + "\n", allow_http=allow_http)
+
+
+def rank_arch_arm(path, arch, country):
+    """Arch Linux ARM's list ranked into path (install_list): the mirrors rate-mirrors'
+    archarm mode has from upstream, else those of the present list. Plain http counts:
+    most have nothing else, and pacman checks every package's signature (SigLevel)."""
+    def freshness(mirror):
+        return None, "sync delay unknown"
+    text = _rate_mirrors(["archarm"], country, freshness, allow_http=True)
+    if not servers(text, allow_http=True):
+        print("locachy-repos: Arch Linux ARM: rate-mirrors gave no mirror; timing the mirrors of the present list",
+              file=sys.stderr)
+        text = _rank_measured(mirror_bases(lsys.read_text_or(path), allow_http=True), country,
+                              f"{arch}/extra/extra.files", "$arch/$repo", freshness, allow_http=True)
+    return install_list(path, text, "Arch Linux ARM", allow_http=True)
 
 
 ALHP_TEST = "extra-x86-64-v2/os/x86_64/extra-x86-64-v2.db"  # what rate-mirrors times
@@ -399,26 +448,22 @@ def alhp_candidates(d):
         text = alhp_upstream()
         locachy_config.write_dropin(copy, text)
     except RuntimeError as e:
-        text = ""
         for source in (copy, os.path.join(d, "alhp-mirrorlist")):
-            try:
-                with open(source, encoding="utf-8", errors="replace") as f:
-                    text = f.read()
-            except OSError:
-                continue
+            text = lsys.read_text_or(source)
             if servers(text):
                 print(f"locachy-repos: ALHP: {e}; ranking the mirrors of {source}", file=sys.stderr)
                 break
         else:
             print(f"locachy-repos: ALHP: {e}; no earlier list to rank", file=sys.stderr)
-    return list(dict.fromkeys(line.split("=", 1)[1].strip().split("$repo")[0] for line in servers(text)))
+    return mirror_bases(text)
 
 
 def ranked_time(d):
     """When the last ranking that gave every list mirrors was (seconds since
     the epoch); None when there was none, or it cannot be read."""
     r = read_record(d) or {}
-    if not all(r.get(k) is True for k in ("arch", "cachyos", "alhp")):  # "kept" is not a fresh ranking
+    lists = ("arch", "cachyos", "alhp") if lsys.arch_info()["has_cachyos"] else ("arch",)
+    if not all(r.get(k) is True for k in lists):  # "kept" is not a fresh ranking
         return None
     when = r.get("time")
     if when is None:  # a record from before "time" was written
@@ -441,6 +486,13 @@ def rank_interval(rc):
     except (TypeError, ValueError):
         return RANK_DAYS
     return RANK_DAYS if math.isnan(days) else min(days, RANK_DAYS_MAX)
+
+
+def record_ranking(d, country, done):
+    """Write the record of a ranking (done: each list's install_list result); the exit status."""
+    locachy_config.write_dropin(os.path.join(d, RANK_RECORD), json.dumps(
+        {"at": time.strftime("%Y-%m-%d %H:%M"), "time": int(time.time()), "country": country, **done}) + "\n")
+    return 0 if all(done.values()) else 1
 
 
 def cmd_rank(args):
@@ -468,6 +520,10 @@ def cmd_rank(args):
         m = re.search(r"<CountryCode>([A-Z]{2})</CountryCode>", geo)
         country = m.group(1) if m else ""
     print(f"locachy-repos: ranking from {country or 'anywhere'}" + (f", through {layer}" if layer else ""))
+    info = lsys.arch_info()
+    if not info["has_cachyos"]:
+        return record_ranking(args.dir, country, {
+            "arch": rank_arch_arm(os.path.join(args.dir, "mirrorlist"), info["arch"], country)})
     levels = ([lv for lv in args.cachyos_levels.split(",") if lv] if args.cachyos_levels is not None
               else [lv for lv in ("v3", "v4") if os.path.exists(os.path.join(args.dir, f"cachyos-{lv}-mirrorlist"))])
     # Arch: reflector.
@@ -486,7 +542,7 @@ def cmd_rank(args):
               file=sys.stderr)
         try:
             with open(cachy_path, encoding="utf-8") as f:
-                known = list(dict.fromkeys(line.split("=", 1)[1].strip().split("$arch")[0] for line in servers(f.read())))
+                known = mirror_bases(f.read())
         except OSError as e:
             print(f"locachy-repos: CachyOS: cannot read {cachy_path}: {e}", file=sys.stderr)
     cachy_text = _rank_measured(
@@ -504,9 +560,7 @@ def cmd_rank(args):
     alhp_text = _rank_measured(alhp_candidates(args.dir), country, ALHP_TEST, "$repo/os/$arch/", alhp_freshness)
     done = {"arch": arch_ok, "cachyos": cachy_ok,
             "alhp": install_list(os.path.join(args.dir, "alhp-mirrorlist"), alhp_text, "ALHP")}
-    locachy_config.write_dropin(os.path.join(args.dir, RANK_RECORD), json.dumps(
-        {"at": time.strftime("%Y-%m-%d %H:%M"), "time": int(time.time()), "country": country, **done}) + "\n")
-    return 0 if all(done.values()) else 1
+    return record_ranking(args.dir, country, done)
 
 
 RETRY_AFTER = 3600  # seconds: an automatic ranking that failed is tried again an hour later
@@ -558,9 +612,6 @@ def sleep_until(when, watch=None):
     them are read). The time is a CLOCK_REALTIME timer: it counts the time the
     machine is suspended or hibernated, and fires on resume once that time has
     passed (time.sleep and select's timeout count neither)."""
-    if not hasattr(os, "timerfd_create"):  # Python before 3.13
-        time.sleep(max(0.0, when - time.time()))
-        return
     fd = os.timerfd_create(time.CLOCK_REALTIME, flags=os.TFD_CLOEXEC)
     try:
         os.timerfd_settime(fd, flags=os.TFD_TIMER_ABSTIME, initial=max(when, 1.0))
@@ -648,7 +699,7 @@ def cmd_keyring(args):
                 private_local = os.path.join(upgrade_dir, "local")
                 os.makedirs(private_local, mode=0o755, exist_ok=True)
                 extra = [] if any(pkg in damaged for pkg in to_install) else ["--needed"]
-                pacman_cmd = ["pacman", "--config", upgrade_conf, "--assume-installed", "initramfs",
+                pacman_cmd = ["pacman", "--config", upgrade_conf, *lsys.assume_installed_args(),
                               "-S", "--noconfirm", *extra, *to_install]
                 with tx.real_database_lock(args.dbpath):
                     res = subprocess.run(in_net(tx.with_local(pacman_cmd, real_local, private_local)), stdin=subprocess.DEVNULL)
@@ -704,11 +755,12 @@ def cmd_keyring(args):
 def cmd_status(args):
     level, cpu = system()
     rc = read_conf(RC_CONF)
-    active = sections(rc)
+    known = level if level in LEVELS else None
+    active = sections(rc, known)
     print(f"level\t{level or '?'}\ncpu\t{cpu or '?'}")
-    for s in SECTIONS:
+    for s in sections({}, known):
         print(f"{s}\t{'on' if s in active else 'off'}")
-    if level in LEVELS:
+    if known:
         print("stack\t" + " ".join(name for name, _ in stack(level, cpu, active)))
     r = read_record(args.dir)
     print("ranked\t" if r is None else f"ranked\t{r.get('at', '')}\t{r.get('country', '')}")

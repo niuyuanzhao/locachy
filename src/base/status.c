@@ -132,8 +132,8 @@ static void audio_format_fields(int which, const int *level, int muted)
 }
 
 #ifdef CONFIG_PIPEWIRE
-static struct audio_state pw_audio;
-static int pw_audio_ready, pw_persistent;
+static struct audio_state pw_audio; /* connected between two calls only while pw_persistent */
+static int pw_persistent;
 
 static int pw_socket_present(void)
 {
@@ -168,15 +168,10 @@ static void pw_apply_status_fields(void)
     }
 }
 
-static int pw_ensure_conn(int *oneshot_out)
+static int pw_ensure_conn(void)
 {
-    if (!pw_audio_ready) {
-        audio_init(&pw_audio);
-        pw_audio_ready = 1;
-    }
     if (pw_audio.connected) {
         (void)audio_iterate(&pw_audio);
-        if (oneshot_out) *oneshot_out = 0;
         return pw_audio.connected ? 0 : -1;
     }
     if (!pw_socket_present()) return -1;
@@ -189,13 +184,12 @@ static int pw_ensure_conn(int *oneshot_out)
         return -1;
     }
     pw_apply_status_fields();
-    if (oneshot_out) *oneshot_out = (!pw_persistent);
     return pw_audio.connected ? 0 : -1;
 }
 
-static void pw_maybe_drop(int oneshot)
+static void pw_maybe_drop(void)
 {
-    if (oneshot && !pw_persistent) audio_disconnect(&pw_audio);
+    if (!pw_persistent) audio_disconnect(&pw_audio);
 }
 
 #else
@@ -226,8 +220,7 @@ static int wpctl_run(char *const argv[], char *out, size_t cap)
 
 static char cpu_temp_dir[512]; /* the chosen sensor's directory, or "" */
 static char cpu_temp_attr[32]; /* and its millidegree attribute */
-static int cpu_temp_probed;
-static double cpu_temp_probed_at;
+static double cpu_temp_probed_at = -60.0;
 
 /* Millidegrees outside -300..1000 °C are not a reading. */
 static int read_millidegrees(const char *dir, const char *attr, long long *out)
@@ -271,19 +264,16 @@ static void update_cpu(double now)
     if (in) fclose(in);
     /* Found once; while nothing is found (a driver not loaded yet), probed
      * again at most every 60 s, not on every poll. */
-    if (!cpu_temp_dir[0] && (!cpu_temp_probed || now - cpu_temp_probed_at >= 60.0)) {
-        cpu_temp_probed = 1;
+    if (!cpu_temp_dir[0] && now - cpu_temp_probed_at >= 60.0) {
         cpu_temp_probed_at = now;
         long best_rank = 0, best_dev = -1, best_chan = -1, best_zone = -1;
         long long pmdeg;
         char dir[sizeof cpu_temp_dir], attr[sizeof cpu_temp_attr], text[64];
         struct dirent *e, *f;
-        cpu_temp_dir[0] = '\0';
         DIR *hwmon = opendir(HWMON_CLASS_DIR);
         while (hwmon && (e = readdir(hwmon))) {
             long dev = sysfs_index(e->d_name, "hwmon", "");
-            int n = snprintf(dir, sizeof dir, "%s/%s", HWMON_CLASS_DIR, e->d_name);
-            if (dev < 0 || n <= 0 || (size_t)n >= sizeof dir) continue;
+            if (dev < 0 || base_path_join(dir, sizeof dir, HWMON_CLASS_DIR, e->d_name) < 0) continue;
             DIR *chip = opendir(dir);
             while (chip && (f = readdir(chip))) {
                 long chan = sysfs_index(f->d_name, "temp", "_label");
@@ -295,7 +285,7 @@ static void update_cpu(double now)
                 int m = snprintf(attr, sizeof attr, "temp%ld_input", chan);
                 if (m <= 0 || (size_t)m >= sizeof attr || read_millidegrees(dir, attr, &pmdeg) != 0) continue;
                 best_rank = rank; best_dev = dev; best_chan = chan;
-                memcpy(cpu_temp_dir, dir, (size_t)n + 1);
+                base_copy_z(cpu_temp_dir, sizeof cpu_temp_dir, dir);
                 memcpy(cpu_temp_attr, attr, (size_t)m + 1);
             }
             if (chip) closedir(chip);
@@ -306,11 +296,11 @@ static void update_cpu(double now)
             while (thermal && (e = readdir(thermal))) {
                 long zone = sysfs_index(e->d_name, "thermal_zone", "");
                 if (zone < 0 || (best_zone >= 0 && zone > best_zone)) continue;
-                int n = snprintf(dir, sizeof dir, "%s/%s", THERMAL_CLASS_DIR, e->d_name);
-                if (n <= 0 || (size_t)n >= sizeof dir || base_read_attr(dir, NULL, "type", text, sizeof text) != 0 ||
+                if (base_path_join(dir, sizeof dir, THERMAL_CLASS_DIR, e->d_name) < 0 ||
+                    base_read_attr(dir, NULL, "type", text, sizeof text) != 0 ||
                     !strstr(text, "cpu") || read_millidegrees(dir, "temp", &pmdeg) != 0) continue;
                 best_zone = zone;
-                memcpy(cpu_temp_dir, dir, (size_t)n + 1);
+                base_copy_z(cpu_temp_dir, sizeof cpu_temp_dir, dir);
                 snprintf(cpu_temp_attr, sizeof cpu_temp_attr, "%s", "temp");
             }
             if (thermal) closedir(thermal);
@@ -639,14 +629,13 @@ static void poll_status(void)
     /* Always drain completed async audio/D-Bus replies without blocking. */
 #ifdef CONFIG_PIPEWIRE
     if (!pw_persistent) audio_event_sound_idle();
-    if (pw_audio_ready && pw_audio.connected) (void)audio_iterate(&pw_audio);
+    if (pw_audio.connected) (void)audio_iterate(&pw_audio);
     if (pw_audio.connected || audio_dirty || now - last_audio_poll >= 5.0) {
         last_audio_poll = now;
         audio_dirty = 0;
-        int oneshot = 0;
-        if (pw_audio.connected || pw_ensure_conn(&oneshot) == 0) {
+        if (pw_audio.connected || pw_ensure_conn() == 0) {
             pw_apply_status_fields();
-            pw_maybe_drop(oneshot);
+            pw_maybe_drop();
         } else {
             audio_format_fields(0, NULL, 0);
             fields.mic[0] = '\0';
@@ -777,13 +766,12 @@ static void pw_feedback(const char *sink)
 int base_audio_get(int *pct, int *muted)
 {
 #ifdef CONFIG_PIPEWIRE
-    int oneshot = 0;
-    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    if (pw_ensure_conn() < 0) return -1;
     const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
     int p = s ? base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100) : 0;
     int m = s && audio_node_is_muted(&pw_audio, s);
     pw_apply_status_fields();
-    pw_maybe_drop(oneshot);
+    pw_maybe_drop();
     if (!s) return -1;
     if (pct) *pct = p;
     if (muted) *muted = m;
@@ -797,11 +785,10 @@ int base_audio_get(int *pct, int *muted)
 int base_audio_set(int pct, int unmute)
 {
 #ifdef CONFIG_PIPEWIRE
-    int oneshot = 0;
-    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    if (pw_ensure_conn() < 0) return -1;
     const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
     if (!s) {
-        pw_maybe_drop(oneshot);
+        pw_maybe_drop();
         return -1;
     }
     pct = base_clamp(pct, 0, 100);
@@ -813,8 +800,7 @@ int base_audio_set(int pct, int unmute)
              audio_set_prop(&pw_audio, s->id, 0, pct);
     pw_apply_status_fields();
     audio_dirty = 1;
-    last_audio_poll = uptime();
-    pw_maybe_drop(oneshot);
+    pw_maybe_drop();
     return rc == 0 ? 0 : -1;
 #else
     (void)pct; (void)unmute;
@@ -826,8 +812,7 @@ int base_audio_sinks(struct base_audio_sink *out, int max)
 {
 #ifdef CONFIG_PIPEWIRE
     if (!out || max <= 0) return 0;
-    int oneshot = 0;
-    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    if (pw_ensure_conn() < 0) return -1;
     const struct audio_node *def = pw_default_node(AUDIO_NODE_SINK);
     int n = 0;
     for (int i = 0; i < pw_audio.nnodes && n < max; i++) {
@@ -847,7 +832,7 @@ int base_audio_sinks(struct base_audio_sink *out, int max)
         dst->pct = base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100);
         dst->muted = audio_node_is_muted(&pw_audio, s) ? 1 : 0;
     }
-    pw_maybe_drop(oneshot);
+    pw_maybe_drop();
     return n;
 #else
     (void)out; (void)max;
@@ -859,8 +844,7 @@ int base_audio_set_default(const char *name)
 {
 #ifdef CONFIG_PIPEWIRE
     if (!name || !name[0]) return -1;
-    int oneshot = 0;
-    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    if (pw_ensure_conn() < 0) return -1;
     int rc = audio_set_default(&pw_audio, AUDIO_NODE_SINK, name);
     if (rc == 0) {
         (void)audio_sync_wait(&pw_audio, 150);
@@ -880,10 +864,9 @@ int base_audio_set_default(const char *name)
         }
         pw_apply_status_fields();
         audio_dirty = 1;
-        last_audio_poll = uptime();
         pw_feedback(name); /* the chosen output sounds; a muted or 0% one stays silent */
     }
-    pw_maybe_drop(oneshot);
+    pw_maybe_drop();
     return rc == 0 ? 0 : -1;
 #else
     (void)name;
@@ -894,11 +877,10 @@ int base_audio_set_default(const char *name)
 void base_audio_feedback(void)
 {
 #ifdef CONFIG_PIPEWIRE
-    int oneshot = 0;
-    if (pw_ensure_conn(&oneshot) < 0) return;
+    if (pw_ensure_conn() < 0) return;
     const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
     if (s) pw_feedback(s->name);
-    pw_maybe_drop(oneshot);
+    pw_maybe_drop();
 #endif
 }
 
@@ -909,11 +891,11 @@ void base_audio_set_persistent(int on)
 #ifdef CONFIG_PIPEWIRE
     pw_persistent = on ? 1 : 0;
     if (pw_persistent) {
-        if (pw_socket_present()) (void)pw_ensure_conn(NULL);
+        if (pw_socket_present()) (void)pw_ensure_conn();
         return;
     }
     audio_event_sound_idle();
-    if (pw_audio_ready && pw_audio.connected) audio_disconnect(&pw_audio);
+    if (pw_audio.connected) audio_disconnect(&pw_audio);
 #else
     (void)on;
 #endif
@@ -922,7 +904,7 @@ void base_audio_set_persistent(int on)
 int base_audio_fd(void)
 {
 #ifdef CONFIG_PIPEWIRE
-    if (pw_audio_ready && pw_audio.connected) return audio_poll_fd(&pw_audio);
+    if (pw_audio.connected) return audio_poll_fd(&pw_audio);
 #endif
     return -1;
 }
@@ -930,7 +912,7 @@ int base_audio_fd(void)
 int base_audio_poll_step(void)
 {
 #ifdef CONFIG_PIPEWIRE
-    if (!pw_audio_ready || !pw_audio.connected) return 0;
+    if (!pw_audio.connected) return 0;
     int ch = audio_iterate(&pw_audio);
     if (ch) {
         if (pw_audio.connected) pw_apply_status_fields();
@@ -939,7 +921,6 @@ int base_audio_poll_step(void)
             fields.mic[0] = '\0';
         }
     }
-    if (!pw_persistent && pw_audio.connected) audio_disconnect(&pw_audio);
     return ch;
 #else
     return 0;
@@ -953,12 +934,11 @@ int base_audio_key(int action_key, char *toast, size_t size)
     if (action_key != K_VOL_UP && action_key != K_VOL_DOWN &&
         action_key != K_VOL_MUTE && action_key != K_MIC_MUTE)
         return -1;
-    int oneshot = 0;
-    if (pw_ensure_conn(&oneshot) < 0) return -1;
+    if (pw_ensure_conn() < 0) return -1;
     const struct audio_node *n = pw_default_node(is_mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
     if (!n) {
         audio_format_fields(is_mic, NULL, 0);
-        pw_maybe_drop(oneshot);
+        pw_maybe_drop();
         return -1;
     }
     int rc, feedback;
@@ -978,8 +958,7 @@ int base_audio_key(int action_key, char *toast, size_t size)
     if (is_mic && !want_fields)
         audio_format_fields(1, &(int){ audio_node_volume_pct(&pw_audio, n) }, audio_node_is_muted(&pw_audio, n));
     audio_dirty = 1;
-    last_audio_poll = uptime();
-    pw_maybe_drop(oneshot);
+    pw_maybe_drop();
 #else
     if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
     char *node = (char *)wp_nodes[is_mic];

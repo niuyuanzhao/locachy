@@ -225,8 +225,10 @@ lock screen):
     test and live microphone check stay in [Mixer](AUDIO.md)) and `brightness`.
   - **Independent toggles:** `rotate` (Auto-rotate / Rotation lock), `input`
     (Built-in keyboard and touchpad), `tablet` (Tablet mode), `osk` (On-screen
-    keyboard), and `bt` (Bluetooth power plus paired device quick
-    connect/disconnect).
+    keyboard), `bt` (Bluetooth power plus paired device quick
+    connect/disconnect), and `awake`
+    ([Keep awake](DISPLAY-POWER.md#keep-awake): no automatic display-off or
+    lock).
   - **Actions and tools:** `lock`, `home`, `overview` (shared desktop),
     `mixer` (native [Mixer](AUDIO.md)), `bt` (`bluetui`), `net` (Network settings) and
     `settings`.

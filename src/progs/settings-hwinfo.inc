@@ -25,8 +25,13 @@
 #define HW_NETNS_LOCACHY "/run/netns/locachy-net"
 #endif
 #ifndef HW_LD_SO
+#if defined(__aarch64__)
+#define HW_LD_SO "/usr/lib/ld-linux-aarch64.so.1"
+#else
 #define HW_LD_SO "/usr/lib/ld-linux-x86-64.so.2"
 #endif
+#endif
+#define HW_DEVICETREE "firmware/devicetree/base" /* in HW_SYS_ROOT: a board described by a device tree, not DMI */
 #define HW_SMARTCTL  "/usr/bin/smartctl"
 #define HW_DMIDECODE "/usr/bin/dmidecode"
 #define HW_LSPCI     "/usr/bin/lspci"
@@ -134,8 +139,16 @@ static void hw_read_cpuinfo(struct hw_cpuinfo *out)
         { "cpu family", out->fam, sizeof out->fam }, { "model", out->mod_id, sizeof out->mod_id },
         { "stepping", out->step, sizeof out->step }, { "microcode", out->ucode, sizeof out->ucode },
         { "flags", out->flags, sizeof out->flags },
+        /* ARM64 has none of the above, and these in their place. */
+        { "CPU implementer", out->vendor, sizeof out->vendor }, { "CPU variant", out->fam, sizeof out->fam },
+        { "CPU part", out->mod_id, sizeof out->mod_id }, { "CPU revision", out->step, sizeof out->step },
+        { "Features", out->flags, sizeof out->flags },
     };
     hw_scan_kv(path, cmap, sizeof cmap / sizeof cmap[0], "processor", &out->logical, "cpu cores", &out->phys_cores);
+    struct utsname u;
+    if (!out->model[0] && !strncmp(out->vendor, "0x", 2) && /* ARM64: a number, and no name of the CPU */
+        base_read_attr(HW_SYS_ROOT, HW_DEVICETREE, "model", out->model, sizeof out->model) != 0 && uname(&u) == 0)
+        base_copy_z(out->model, sizeof out->model, u.machine);
     if (!out->model[0]) return;
     static const char *const drop[] = { "(R)", "(TM)", "(tm)", " CPU" };
     for (size_t i = 0; i < sizeof drop / sizeof drop[0]; i++)
@@ -179,6 +192,7 @@ static void load_about_summary(void)
     about_hw_model[0] = '\0';
     if (name) snprintf(about_hw_model, sizeof about_hw_model, "%.28s%s%.48s (%.24s)", maker, maker[0] ? " " : "", name, dmi[1]);
     else if (dmi[1][0]) snprintf(about_hw_model, sizeof about_hw_model, "%.32s%s%.56s", maker, maker[0] ? " " : "", dmi[1]);
+    if (!about_hw_model[0]) base_read_attr(HW_SYS_ROOT, HW_DEVICETREE, "model", about_hw_model, sizeof about_hw_model);
     if (dmi[4][0] && strlen(about_hw_model) + strlen(dmi[4]) + 10 < sizeof about_hw_model)
         snprintf(about_hw_model + strlen(about_hw_model), sizeof about_hw_model - strlen(about_hw_model),
                  "%sBIOS %s", about_hw_model[0] ? ", " : "", dmi[4]);
@@ -236,6 +250,14 @@ static void hw_collect_cpu(void)
     else if (ci.logical > 0) hw_push(HWROW_KV, _("Topology"), THEME_FG, _("%d hardware threads"), ci.logical);
 
     if (ci.flags[0]) {
+#if defined(__aarch64__)
+        struct utsname u;
+        hw_push(HWROW_KV, _("Architecture"), THEME_SUCCESS, "%s", uname(&u) == 0 ? u.machine : "aarch64");
+        static const char *const notable[] = {
+            "asimd", "aes", "pmull", "sha1", "sha2", "sha3", "sha512", "crc32", "atomics", "fphp",
+            "asimdhp", "asimddp", "sve", "sve2", "paca", "bti", "rng", "mte"
+        };
+#else
         static char isa[32]; static int isa_asked;
         if (!isa_asked && (isa_asked = 1) && access(HW_LD_SO, X_OK) == 0) {
             char buf[8192];
@@ -254,6 +276,7 @@ static void hw_collect_cpu(void)
             "aes", "vaes", "pclmulqdq", "sha_ni", "avx", "avx2", "fma", "avx512f",
             "avx_vnni", "bmi1", "bmi2", "popcnt", "rdrand", "rdseed", "vmx", "svm", "smap", "smep", "ibt", "shstk"
         };
+#endif
         char feat[160] = ""; size_t fp = 0;
         for (size_t i = 0; i < sizeof notable / sizeof notable[0]; i++) {
             size_t wl = strlen(notable[i]);
@@ -524,6 +547,25 @@ static void hw_collect_storage(void)
 
 /* --- 4. PCI, Graphics & USB via lspci / lsusb --- */
 
+/* The display controllers outside PCI (a SoC's own): each DRM card's driver and device tree type; how many. */
+static int hw_scan_drm_cards(void)
+{
+    char dir[128]; snprintf(dir, sizeof dir, "%s/class/drm", HW_SYS_ROOT);
+    DIR *d = opendir(dir);
+    int count = 0;
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+        if (strncmp(e->d_name, "card", 4) != 0 || !isdigit((unsigned char)e->d_name[4]) || strchr(e->d_name, '-')) continue;
+        char path[512], drv[48], type[80];
+        snprintf(path, sizeof path, "%s/%.255s/device/driver", dir, e->d_name);
+        hw_read_link_basename(path, drv, sizeof drv);
+        base_read_attr(dir, e->d_name, "device/of_node/compatible", type, sizeof type); /* its first string */
+        count += (drv[0] && type[0] ? hw_push(HWROW_KV, e->d_name, THEME_FG, "%s (%s)", drv, type) :
+                                      hw_push(HWROW_KV, e->d_name, THEME_FG, "%s", drv[0] ? drv : type)) != NULL;
+    }
+    if (d) closedir(d);
+    return count;
+}
+
 static void hw_scan_lspci(int gpus_only)
 {
     const char *missing = _("lspci (pciutils) is not installed.");
@@ -576,7 +618,7 @@ static void hw_scan_lspci(int gpus_only)
         }
     }
     free(buf);
-    if (!count) {
+    if (!count && !(gpus_only && hw_scan_drm_cards())) {
         if (!gpus_only) hw_push(HWROW_SECTION, _("PCI Devices"), 0, NULL);
         hw_push(HWROW_NOTE, "", 0, "%s", missing ? missing : gpus_only ?
                 _("No display controller reported.") : _("No PCI devices reported by lspci."));
@@ -789,9 +831,20 @@ static void hw_collect_firmware(void)
         char val[160]; base_read_attr(HW_SYS_ROOT, "class/dmi/id", fields[i].file, val, sizeof val);
         if (base_dmi_meaningful(val)) { hw_push(HWROW_KV, _(fields[i].label), THEME_FG, "%s", val); any = 1; }
     }
+    char path[256], val[160];
+    if (!any) {
+        char names[160], list[160] = ""; /* "compatible": strings each ended by a NUL, the most specific first */
+        base_read_attr(HW_SYS_ROOT, HW_DEVICETREE, "model", val, sizeof val);
+        any = hw_push(HWROW_KV, _("DeviceTree model"), THEME_FG, "%s", val) != NULL;
+        snprintf(path, sizeof path, "%s/%s/compatible", HW_SYS_ROOT, HW_DEVICETREE);
+        ssize_t len = base_read_text(path, names, sizeof names);
+        size_t n = 0;
+        for (ssize_t at = 0; at < len && n < sizeof list; at += (ssize_t)strlen(names + at) + 1)
+            n += (size_t)snprintf(list + n, sizeof list - n, "%s%s", n ? ", " : "", names + at);
+        any |= hw_push(HWROW_KV, _("DeviceTree compatible"), THEME_FG, "%s", list) != NULL;
+    }
     if (!any) hw_push(HWROW_NOTE, "", 0, "%s", _("No DMI firmware strings reported."));
     hw_push(HWROW_SECTION, _("Boot & Platform Security"), 0, NULL);
-    char path[256], val[160];
     base_read_attr(HW_SYS_ROOT, NULL, "firmware/efi/fw_platform_size", val, sizeof val);
     if (val[0]) hw_push(HWROW_KV, _("Boot mode"), THEME_FG, _("UEFI (%.16s-bit)"), val);
     else hw_push(HWROW_KV, _("Boot mode"), THEME_FG, "%s", _("Legacy BIOS / non-EFI"));
@@ -848,7 +901,7 @@ static void hw_collect_summary(void)
     if (base_read_attr(HW_PROC_ROOT, NULL, "loadavg", upbuf, sizeof upbuf) == 0) hw_push(HWROW_KV, _("Load average"), THEME_FG, "%s", upbuf);
 
     hw_push(HWROW_SECTION, _("Hardware Summary"), 0, NULL);
-    hw_push(HWROW_KV, _("Computer"), THEME_FG, "%s", about_hw_model[0] ? about_hw_model : _("Generic x86_64 system"));
+    hw_push(HWROW_KV, _("Computer"), THEME_FG, "%s", about_hw_model[0] ? about_hw_model : _("Generic Linux system"));
     hw_push(HWROW_KV, _("Processor"), THEME_FG, "%s", about_cpu_brand); hw_push(HWROW_KV, _("Memory"), THEME_FG, "%s", about_mem_total);
     hw_summary_batteries(NULL, 0, 0);
 }

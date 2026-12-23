@@ -34,6 +34,14 @@ LOCAL_NAMES = pkg.local_names
 LOCAL_REBUILDS = pkg.local_rebuilds
 LOAD_INSTALLED = pkg.load_installed_db
 REAL_RUN = pkg.run
+# This machine's architecture's (locachy_sys.py): what pacman is told LOCachy makes itself, the default kernel's headers.
+OWN = pkg.lsys.assume_installed_args()
+HEADERS = pkg.lsys.arch_info()["default_kernel"] + "-headers"
+
+
+def machine(arch):
+    """This process as on a machine of arch (its uname)."""
+    return mock.patch.object(os, "uname", lambda: os.uname_result(("Linux", "fixture", "1", "1", arch)))
 
 
 def git_fixture(**hooks):
@@ -133,7 +141,7 @@ class Sync(unittest.TestCase):
     def test_repo_then_validated_tools_then_aur_then_prune(self):
         self.assertEqual(self.sync(), 0)
         repo = self.calls.index(("pacman", ["pacman", "-S", "--needed", "--noconfirm",
-                                            "--assume-installed", "initramfs", "repo-program"], False))
+                                            *OWN, "repo-program"], False))
         tracked = self.calls.index(("tracked", {"libinput-tools"}))
         aur = self.calls.index(([pkg.BUILD_TOOL, "-i", "arbitrary-aur-name"], True))
         asdeps = self.calls.index(("pacman", ["pacman", "-D", "--asdeps", "bootstrap-only"], True))
@@ -262,13 +270,27 @@ class Sync(unittest.TestCase):
         self.assertIn('"/usr/local/bin/locachy-pkg", "sync", "--first-install"]', installer)
         hooks = "".join(p.read_text() for p in (SOURCE / "link").glob("*.hook"))
         self.assertNotIn("--first-install", hooks)
-        with mock.patch.object(pkg, "cmd_sync", lambda first=False: first), \
+        with mock.patch.object(pkg, "cmd_sync", lambda first=False, strict=False: (first, strict)), \
                 mock.patch.object(pkg, "helper_module", return_value=types.SimpleNamespace(execution_mode=lambda: "offline")), \
                 mock.patch.object(pkg.os, "geteuid", return_value=0), \
                 mock.patch.object(pkg.state, "hold_domain", return_value=-1), \
                 mock.patch.object(sys, "argv", ["locachy-pkg", "sync"]), self.assertRaises(SystemExit) as end:
             pkg.main()
-        self.assertIs(end.exception.code, False)
+        self.assertEqual(end.exception.code, (False, True))  # a driver package that fails fails it
+
+    def test_a_failed_driver_package_fails_the_plain_sync_alone(self):
+        """It stops nothing: packages are installed and pruned; the plain sync command alone ends 1,
+        with the failure as its last line, also under --first-install, install and kernel select."""
+        why = "acme/1.0: build for kernel 1 failed: Error! Consult make.log"
+        for how, rc in (({"strict": True}, 1), ({}, 0), ({"first_install": True}, 0)):
+            out = io.StringIO()
+            with self.subTest(how=how), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                    mock.patch.object(pkg.locachy_drivers, "sync", return_value=[why]), \
+                    mock.patch.object(pkg.os.path, "isfile", return_value=True):
+                self.assertEqual(pkg.cmd_sync(**how), rc)
+                self.assertIn("Fully converged", out.getvalue())
+                self.assertEqual(out.getvalue().splitlines()[-1], f"locachy-pkg: driver packages failed: {why}")
+                self.assertNotIn("bootstrap-only", self.installed)
 
     def test_first_tracked_install_locks_existing_and_missing_outputs(self):
         self.installed["labwc-locachy"] = []
@@ -294,7 +316,7 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.sync(), 0)
         driver = self.calls.index(("pacman", ["pacman", "-S", "--needed", "--noconfirm", "--asdeps", "vulkan-intel"], False))
         repo = self.calls.index(("pacman", ["pacman", "-S", "--needed", "--noconfirm",
-                                            "--assume-installed", "initramfs", "repo-program"], False))
+                                            *OWN, "repo-program"], False))
         aur = self.calls.index(([pkg.BUILD_TOOL, "-i", "arbitrary-aur-name"], True))
         self.assertLess(driver, repo)
         self.assertLess(driver, aur)
@@ -578,17 +600,19 @@ class Sync(unittest.TestCase):
         other.mkdir()
         empty_pci = self.root / "empty-pci"
         empty_pci.mkdir()
-        self.assertEqual(pkg.gpu_packages("vulkan32", str(other), str(empty_pci)), ["lib32-vulkan-swrast"])
         drm = self.root / "drm-intel"
         (drm / "card0/device").mkdir(parents=True)
         (drm / "card0/device/driver").symlink_to("/sys/bus/pci/drivers/i915")
-        self.assertEqual(pkg.gpu_packages("vulkan32", str(drm), str(empty_pci)), ["lib32-vulkan-intel"])
         real_gpu_drivers = pkg.gpu_drivers
-        with mock.patch.object(pkg, "module_definitions",
-                               lambda: {"gaming": {"packages": ["gamescope-session-locachy"], "gpu": ["vulkan", "vulkan32"]}}), \
-                mock.patch.object(pkg, "gpu_drivers", lambda d="", p="": real_gpu_drivers(str(drm), str(empty_pci))):
-            self.assertEqual(pkg.module_gpu_packages(["gamescope-session-locachy"]),
-                             ["vulkan-intel", "lib32-vulkan-intel"])
+        # The 32-bit drivers are multilib's, which x86-64 alone has.
+        for arch, fallback, intel in (("x86_64", ["lib32-vulkan-swrast"], ["lib32-vulkan-intel"]), ("aarch64", [], [])):
+            with self.subTest(arch=arch), machine(arch):
+                self.assertEqual(pkg.gpu_packages("vulkan32", str(other), str(empty_pci)), fallback)
+                self.assertEqual(pkg.gpu_packages("vulkan32", str(drm), str(empty_pci)), intel)
+                with mock.patch.object(pkg, "module_definitions", lambda: {
+                        "gaming": {"packages": ["gamescope-session-locachy"], "gpu": ["vulkan", "vulkan32"]}}), \
+                        mock.patch.object(pkg, "gpu_drivers", lambda d="", p="": real_gpu_drivers(str(drm), str(empty_pci))):
+                    self.assertEqual(pkg.module_gpu_packages(["gamescope-session-locachy"]), ["vulkan-intel", *intel])
 
     def test_providers_needed_exit_4_propagates_through_tracked_sync_and_apply(self):
         """Exit 4 (PROVIDERS_NEEDED) from TransactionError or locachy-build
@@ -969,6 +993,22 @@ class CdiRefresh(unittest.TestCase):
         self.assertIn(self.package, pkg.compute_closure(["base", "anchor"], packages, provides)[2])
         self.assertNotIn(self.package, pkg.compute_closure(["base"], packages, provides)[2])
 
+    def test_dkms_keeps_the_headers_of_every_declared_kernel(self):
+        """After another kernel is selected, the one still running keeps its headers, or DKMS's
+        pacman hook takes its modules with them; without DKMS none is kept."""
+        kernel = HEADERS.removesuffix("-headers")
+        rc = self.root / "rc.conf"
+        rc.write_text('boot_kernel="linux-lts"\n', encoding="utf-8")
+        leaves = ["base", kernel, "linux-lts", "driver-dkms"]
+        kept = {HEADERS, "linux-lts-headers"}
+        packages = {**{n: [] for n in (*leaves, *kept, "dkms", "linux-zen-headers")}, "driver-dkms": ["dkms"]}
+        provides = {n: [n] for n in packages}
+        with mock.patch.object(pkg, "RC_CONF", str(rc)), mock.patch.object(pkg, "module_definitions", dict):
+            self.assertEqual(pkg.compute_closure(leaves, packages, provides)[2], {*leaves, *kept, "dkms"})
+            self.assertEqual(pkg.compute_closure(leaves, packages, None, roots_only=True), {*leaves, *kept})
+            leaves.remove("driver-dkms")
+            self.assertEqual(pkg.compute_closure(leaves, packages, provides)[2], set(leaves))
+
     def test_machine_module_packages_dkms_headers_and_aur_seds(self):
         rc = self.root / "rc.conf"
         rc.write_text('machine="gpd-pocket-3"\n', encoding="utf-8")
@@ -985,7 +1025,7 @@ class CdiRefresh(unittest.TestCase):
             # Closure keeps machine-module packages, dkms, and active-kernel headers while fprintd is declared.
             packages = {
                 "base": [], "fprintd": ["libfprint"], "focaltech-spi-dkms": ["dkms"],
-                "libfprint-ftexx00": ["focaltech-spi-dkms"], "dkms": [], "linux-cachyos-bore-headers": [],
+                "libfprint-ftexx00": ["focaltech-spi-dkms"], "dkms": [], HEADERS: [],
             }
             provides = {n: [n] for n in packages}
             provides["libfprint"] = ["libfprint-ftexx00"]
@@ -999,8 +1039,8 @@ class CdiRefresh(unittest.TestCase):
             # needed_dkms_headers picks active kernel headers for *-dkms installs only when available & missing.
             with mock.patch.object(pkg.subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=0)):
                 self.assertEqual(pkg.needed_dkms_headers([], ["focaltech-spi-dkms"], {"base"}),
-                                 ["linux-cachyos-bore-headers"])
-                self.assertEqual(pkg.needed_dkms_headers([], ["focaltech-spi-dkms"], {"linux-cachyos-bore-headers"}), [])
+                                 [HEADERS])
+                self.assertEqual(pkg.needed_dkms_headers([], ["focaltech-spi-dkms"], {HEADERS}), [])
                 self.assertEqual(pkg.needed_dkms_headers(["fprintd"], ["other-aur"], {"base"}), [])
             # install_planned_missing installs missing machine-profile packages through install_missing.
             installed_calls = []

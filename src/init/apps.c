@@ -23,6 +23,7 @@
 #include "exec.h"
 #include "file-io.h"
 #include "internal.h"
+#include "labwc-config.h"
 #include "apps.h"
 #include "reexec.h"
 #include "session.h"
@@ -1061,7 +1062,8 @@ void apps_tick(void)
         int cancel = check == CHECK_CANCEL;
         if (cancel && (app->job.pid || (app->launcher.pid > 0 && cg_read(app).populated != 1))) continue;
         if (cancel || (check == CHECK_DISPLAY && app_display_available())) {
-            app->phase = cancel ? APP_STOPPING : APP_STARTING; /* keep the original deadline */
+            if (cancel) app->phase = APP_STOPPING; /* keep the original deadline */
+            else set_phase(app, APP_STARTING, 20);
             enum app_action action = cancel ? APP_ACT_STOP : app->target[0] ? APP_ACT_OPEN : APP_ACT_START;
             pid_t pid = launch(app, action, !cancel && app->native != NULL);
             if (pid < 0) {
@@ -1206,7 +1208,7 @@ static int app_request(struct app *app, enum app_action action, const char *targ
         }
         if (!app_display_available()) {
             app->error[0] = '\0';
-            set_phase(app, APP_WAIT_DISPLAY, 25);
+            set_phase(app, APP_WAIT_DISPLAY, COMPOSITOR_WAIT + 5);
             return answer(why, size, 0, "start accepted");
         }
     }

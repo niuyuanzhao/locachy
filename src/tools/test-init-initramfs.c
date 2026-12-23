@@ -82,6 +82,5 @@ int main(int argc, char **argv)
     for (int i = 0; i < nrecorded; i++) {
         printf("loaded %s\n", recorded[i]);
     }
-    modload_reset_for_test();
     return 0;
 }

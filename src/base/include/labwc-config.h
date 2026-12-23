@@ -3,6 +3,9 @@
 
 #include <stddef.h>
 
+/* Seconds the compositor has to start: a slow computer needs over 5 the first time. */
+#define COMPOSITOR_WAIT 30
+
 enum labwc_click_mode { LABWC_CLICK_DEFAULT, LABWC_CLICK_TAP, LABWC_CLICK_POINTING };
 enum labwc_touchpad_scroll {
     LABWC_TP_SCROLL_AUTO = 0,

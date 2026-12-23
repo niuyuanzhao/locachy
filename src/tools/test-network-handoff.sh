@@ -17,7 +17,8 @@
 #   6. the debug link's port is its card's permanent address, whatever its
 #      name and present address; with no address recorded, none stays
 #   7. locachy-setup debug-link on records the card's address and takes it
-#      from locachy-net, finds it again under another name, gives it back
+#      from locachy-net, finds it again under another name, gives it back;
+#      its user-sudo writes the user's sudo rule, or keeps the old one
 #   8. two movers of one card at once: it goes, nothing said
 #   9. the host's udevd announces at its start the interfaces still on the
 #      host (udev-client's coldplug), and the preset rule moves them
@@ -354,6 +355,24 @@ check "a card with a random address (addr_assign_type 1) is refused" \
     "! in_ns bash $NC --address r0 2>/dev/null && ! bash $src/link/locachy-setup debug-link on fe80::1 2300 r0 >>$out/setup.log 2>&1"
 ip link set dev lan5 netns locachy-net
 rc
+
+# 7b. locachy-setup user-sudo, the one writer of the user's sudo rule (make.sh
+# and the wizard call it): for uid 1000, whatever its name; a rule visudo
+# refuses leaves the old one, and no unfinished file stays.
+user_sudo() { # ENTRY: what getent finds for uid 1000
+    printf '#!/bin/sh\n[ "$*" = "passwd 1000" ] && [ -n "%s" ] && echo "%s"\n' "$1" "$1" >"$out/bin/getent"
+    chmod +x "$out/bin/getent"
+    LOCACHY_SETUP_SUDOERS=$out/sudoers.d/10-user bash "$src/link/locachy-setup" user-sudo >>"$out/setup.log" 2>&1
+}
+printf '#!/bin/sh\n! grep -q "^bad " "$2" || { echo "syntax error" >&2; exit 1; }\n' >"$out/bin/visudo"
+chmod +x "$out/bin/visudo"
+mkdir "$out/sudoers.d"
+check "no user yet: no sudo rule, no failure" "user_sudo '' && [ -z \"\$(ls $out/sudoers.d)\" ]"
+check "the user (uid 1000) gets sudo, mode 0440" \
+    "user_sudo tester:x:1000:1000::/home/tester:/bin/bash && grep -qx 'tester ALL=(ALL:ALL) ALL' $out/sudoers.d/10-user && [ \"\$(stat -c %a $out/sudoers.d/10-user)\" = 440 ]"
+check "a rule visudo refuses: said with visudo's reason, the old rule stays alone" \
+    "! user_sudo bad:x:1000:1000::/home/bad:/bin/bash && tail -n 2 $out/setup.log | grep -q 'syntax error' && grep -q '^tester ' $out/sudoers.d/10-user && [ \"\$(ls $out/sudoers.d)\" = 10-user ]"
+rm "$out/bin/getent" "$out/bin/visudo"
 
 # 8. Two movers of one card at once (network-client's start, the rule's run).
 card eth12 52:54:00:00:00:52

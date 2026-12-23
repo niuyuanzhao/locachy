@@ -52,13 +52,7 @@ static int camera_ioctl(int fd, unsigned long request, void *arg)
     return r;
 }
 
-static int video_entry(const struct dirent *entry)
-{
-    const char *name = entry->d_name;
-    return !strncmp(name, "video", 5) && name[5] && !name[5 + strspn(name + 5, "0123456789")];
-}
-
-static int video_order(const struct dirent **a, const struct dirent **b) { return natural_cmp((*a)->d_name, (*b)->d_name, 1); }
+static int video_entry(const struct dirent *entry) { return periph_node_named(entry, "video"); }
 
 static void add_mode(int fd, struct periph_cam_dev *dev, uint8_t wire, uint32_t w, uint32_t h, int discrete)
 {
@@ -101,7 +95,7 @@ int periph_cam_scan(const char *dev_root, const struct periph_cam_dev *fixture, 
     if (!rc_get("face_camera", face, sizeof face)) face[0] = 0;
     const char *face_real = face[0] ? realpath(face, reserved) : NULL;
     struct dirent **entries;
-    int count = scandir(root, &entries, video_entry, video_order);
+    int count = scandir(root, &entries, video_entry, periph_node_order);
     if (count < 0) return errno == ENOENT ? 0 : -1;
     int n = 0;
     for (int i = 0; i < count; i++) {
@@ -136,11 +130,9 @@ int periph_cam_scan(const char *dev_root, const struct periph_cam_dev *fixture, 
                     uint32_t pix = fmt.pixelformat;
                     for (uint8_t k = PERIPH_CAM_FMT_MJPEG; k <= PERIPH_CAM_FMT_HEVC; k++)
                         if (pix == cam_formats[k].v4l2) found |= 1u << k;
-                    if (pix == V4L2_PIX_FMT_MJPEG || pix == V4L2_PIX_FMT_YUYV || pix == V4L2_PIX_FMT_NV12 ||
-                        pix == V4L2_PIX_FMT_UYVY || pix == V4L2_PIX_FMT_RGB24 || pix == V4L2_PIX_FMT_BGR24 ||
-                        pix == V4L2_PIX_FMT_H264) color = 1;
+                    if (pix == V4L2_PIX_FMT_UYVY || pix == V4L2_PIX_FMT_RGB24 || pix == V4L2_PIX_FMT_BGR24) color = 1;
                 }
-                if (color) { /* Monochrome, depth and unknown-only nodes fail closed. */
+                if (color || (found & ~(1u << PERIPH_CAM_FMT_HEVC))) { /* Monochrome, depth and unknown-only nodes fail closed. */
                     base_copy_z(dev.name, sizeof dev.name, name);
                     for (uint8_t fi = PERIPH_CAM_FMT_MJPEG; fi <= PERIPH_CAM_FMT_HEVC && dev.nmodes < PERIPH_MAX_CAM_MODES; fi++) {
                         if (!(found & (1u << fi))) continue;
@@ -247,50 +239,51 @@ fail:;
     return NULL;
 }
 
+/* A captured buffer as one PERIPH_MSG_CAM_FRAME; an empty or failed one is dropped. */
+static int send_buffer(struct periph_cam_export *e, const struct v4l2_buffer *buf, uint32_t clock_unc_us)
+{
+    if (buf->index >= e->mapped || buf->bytesused > e->maps[buf->index].len || buf->bytesused > CAM_DATA_MAX) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (!buf->bytesused || (buf->flags & V4L2_BUF_FLAG_ERROR)) return 0;
+    struct periph_cam_frame_hdr h = {
+        .slot = e->slot, .seq = buf->sequence, .clock_unc_us = clock_unc_us,
+        .width = e->mode.width, .height = e->mode.height, .fmt = e->mode.fmt, .data_len = buf->bytesused,
+    };
+    int64_t delta = 0;
+    if ((buf->flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
+        struct timespec mono, realtime;
+        if (clock_gettime(CLOCK_MONOTONIC, &mono) < 0 || clock_gettime(CLOCK_REALTIME, &realtime) < 0) return -1;
+        delta = ((int64_t)realtime.tv_sec - mono.tv_sec) * NS_PER_SEC + realtime.tv_nsec - mono.tv_nsec;
+    }
+    if (__builtin_mul_overflow(buf->timestamp.tv_sec, NS_PER_SEC, &h.capture_ns_utc) ||
+        __builtin_add_overflow(h.capture_ns_utc, (int64_t)buf->timestamp.tv_usec * 1000, &h.capture_ns_utc) ||
+        __builtin_add_overflow(h.capture_ns_utc, delta, &h.capture_ns_utc)) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    if ((buf->flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK) == V4L2_BUF_FLAG_TSTAMP_SRC_SOE) h.flags |= PERIPH_CAM_FLAG_SOE;
+    if ((buf->flags & V4L2_BUF_FLAG_KEYFRAME) || h.fmt == PERIPH_CAM_FMT_MJPEG ||
+        h.fmt == PERIPH_CAM_FMT_YUYV || h.fmt == PERIPH_CAM_FMT_NV12) h.flags |= PERIPH_CAM_FLAG_KEYFRAME;
+    uint32_t total = PERIPH_CAM_FRAME_HDR_LEN + h.data_len;
+    if (total > e->packet_size) {
+        uint8_t *p = realloc(e->packet, total);
+        if (!p) return -1;
+        e->packet = p;
+        e->packet_size = total;
+    }
+    periph_cam_hdr_pack(e->packet, &h);
+    memcpy(e->packet + PERIPH_CAM_FRAME_HDR_LEN, e->maps[buf->index].ptr, h.data_len);
+    return e->send(e->send_ctx, PERIPH_MSG_CAM_FRAME, e->packet, total);
+}
+
 int periph_cam_export_poll(struct periph_cam_export *e, uint32_t clock_unc_us)
 {
     if (!e) { errno = EINVAL; return -1; }
     struct v4l2_buffer buf = { .type = CAM_CAPTURE, .memory = V4L2_MEMORY_MMAP };
     if (camera_ioctl(e->fd, VIDIOC_DQBUF, &buf) < 0) return errno == EAGAIN ? 0 : -1;
-    int r = 0;
-    if (buf.index >= e->mapped || buf.bytesused > e->maps[buf.index].len || buf.bytesused > CAM_DATA_MAX) {
-        errno = EMSGSIZE;
-        r = -1;
-    } else if (buf.bytesused && !(buf.flags & V4L2_BUF_FLAG_ERROR)) {
-        struct periph_cam_frame_hdr h = {
-            .slot = e->slot, .seq = buf.sequence, .clock_unc_us = clock_unc_us,
-            .width = e->mode.width, .height = e->mode.height, .fmt = e->mode.fmt, .data_len = buf.bytesused,
-        };
-        if (__builtin_mul_overflow(buf.timestamp.tv_sec, NS_PER_SEC, &h.capture_ns_utc) ||
-            __builtin_add_overflow(h.capture_ns_utc, (int64_t)buf.timestamp.tv_usec * 1000, &h.capture_ns_utc)) {
-            errno = EOVERFLOW;
-            r = -1;
-        } else if ((buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
-            struct timespec mono, realtime;
-            if (clock_gettime(CLOCK_MONOTONIC, &mono) < 0 || clock_gettime(CLOCK_REALTIME, &realtime) < 0) r = -1;
-            else {
-                int64_t delta = ((int64_t)realtime.tv_sec - mono.tv_sec) * NS_PER_SEC + realtime.tv_nsec - mono.tv_nsec;
-                if (__builtin_add_overflow(h.capture_ns_utc, delta, &h.capture_ns_utc)) { errno = EOVERFLOW; r = -1; }
-            }
-        }
-        if (r == 0) {
-            if ((buf.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK) == V4L2_BUF_FLAG_TSTAMP_SRC_SOE) h.flags |= PERIPH_CAM_FLAG_SOE;
-            if ((buf.flags & V4L2_BUF_FLAG_KEYFRAME) || h.fmt == PERIPH_CAM_FMT_MJPEG ||
-                h.fmt == PERIPH_CAM_FMT_YUYV || h.fmt == PERIPH_CAM_FMT_NV12) h.flags |= PERIPH_CAM_FLAG_KEYFRAME;
-            uint32_t total = PERIPH_CAM_FRAME_HDR_LEN + h.data_len;
-            if (total > e->packet_size) {
-                uint8_t *p = realloc(e->packet, total);
-                if (!p) r = -1;
-                else { e->packet = p; e->packet_size = total; }
-            }
-            if (r == 0) {
-                periph_cam_hdr_pack(e->packet, &h);
-                memcpy(e->packet + PERIPH_CAM_FRAME_HDR_LEN, e->maps[buf.index].ptr, h.data_len);
-                r = e->send(e->send_ctx, PERIPH_MSG_CAM_FRAME, e->packet, total);
-            }
-        }
-    }
-    int saved = errno;
+    int r = send_buffer(e, &buf, clock_unc_us), saved = errno;
     buf = (struct v4l2_buffer){ .type = CAM_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = buf.index };
     if (camera_ioctl(e->fd, VIDIOC_QBUF, &buf) < 0) return -1;
     if (r < 0) errno = saved;

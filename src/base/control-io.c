@@ -347,10 +347,8 @@ int base_unix_exchange(const char *path, const void *req, size_t req_len,
     if (fd < 0) { reply[0] = '\0'; return -1; }
     ssize_t n = base_packet_exchange(fd, req, req_len, -1, reply, reply_size - 1,
                                      NULL, &deadline, BP_STRICT_CMSG);
-    int error = errno;
-    close(fd);
+    base_close(fd);
     reply[n < 0 ? 0 : (size_t)n] = '\0';
-    errno = error;
     return (int)n;
 }
 
@@ -367,9 +365,9 @@ static int peer_attr(int dirfd, const char *name, char *out, size_t size)
     int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return -1;
     ssize_t n = base_read_bytes_fd(fd, out, size);
-    int error = errno;
-    close(fd);
-    if (n < 0 || (size_t)n == size) { errno = n < 0 ? error : EMSGSIZE; return -1; }
+    base_close(fd);
+    if (n < 0) return -1;
+    if ((size_t)n == size) { errno = EMSGSIZE; return -1; }
     out[n] = '\0';
     return 0;
 }
@@ -407,9 +405,8 @@ int base_unix_peer(int fd, const struct base_unix_policy *p, struct base_unix_pe
     if (dir < 0) goto fail;
     int rc = peer_attr(dir, "cgroup", groups, sizeof groups);
     if (!rc) rc = peer_attr(dir, "comm", out->comm, sizeof out->comm);
-    int error = errno;
-    close(dir);
-    if (rc < 0) { errno = error; goto fail; }
+    base_close(dir);
+    if (rc < 0) goto fail;
     if (out->pidfd >= 0) {
         struct pollfd monitor = { .fd = out->pidfd, .events = POLLIN };
         do { rc = poll(&monitor, 1, 0); } while (rc < 0 && errno == EINTR);
@@ -427,10 +424,8 @@ int base_unix_peer(int fd, const struct base_unix_policy *p, struct base_unix_pe
     if (p && p->admit && p->admit(&out->id, out->cgroup, p->arg) <= 0) { errno = EACCES; goto fail; }
     return 0;
 fail:
-    error = errno;
-    if (out->pidfd >= 0) close(out->pidfd);
+    base_close(out->pidfd);
     out->pidfd = -1;
-    errno = error;
     return -1;
 }
 

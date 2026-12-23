@@ -19,11 +19,25 @@ s = importlib.util.spec_from_file_location('local_build_tests', Path(__file__).w
 m = importlib.util.module_from_spec(s)
 # The imported harness consumes the optional scratch parent once.
 s.loader.exec_module(m)
-# locachy-build refuses regression inputs below any directory that is neither
-# ours nor root's, or that is group/world-writable, so the default /tmp is
-# refused. Without a scratch parent, use the per-user runtime directory.
+LIMIT = 120  # seconds, for one run: it only ends a run that hangs (a slow machine needs over 15)
+
+
+def takes_inputs(directory):
+    """Whether locachy-build takes regression inputs below directory: it refuses them below any
+    directory that is neither ours nor root's, or that is group- or world-writable."""
+    try:
+        for path in (directory, *directory.parents):
+            m.locachy_transaction.lsys.check_trusted_path(path, want_dir=True, owners={os.geteuid(), 0})
+    except (OSError, ValueError):
+        return False
+    return os.access(directory, os.W_OK)
+
+
+# /tmp and /var/tmp are such directories, and TMPDIR may be below one. Without a
+# scratch parent: the per-user runtime directory, TMPDIR or, for root, /run.
 if m.SCRATCH is None:
-    m.SCRATCH = os.environ.get('XDG_RUNTIME_DIR')
+    m.SCRATCH = next((d for d in (os.environ.get('XDG_RUNTIME_DIR'), os.environ.get('TMPDIR'), '/run')
+                      if d and takes_inputs(Path(d))), None)
 
 
 class PreparedBuilder(m.LocalBuild):
@@ -274,7 +288,7 @@ class PreparedBuilder(m.LocalBuild):
                 printf 'depends=%s\n' "${depends[@]}"
                 printf 'makedepends=%s\n' "${makedepends[@]}"
                 printf 'checkdepends=%s\n' "${checkdepends[@]}"
-            ''', 'bash', str(adapter), str(adapter_lib)], cwd=self.recipe, env=env, text=True, capture_output=True, timeout=10)
+            ''', 'bash', str(adapter), str(adapter_lib)], cwd=self.recipe, env=env, text=True, capture_output=True, timeout=LIMIT)
 
         expanded = expand('makedepends=(pkgconf cargo git)')
         self.assertEqual(expanded.returncode, 0, expanded.stderr)
@@ -302,7 +316,7 @@ class PreparedBuilder(m.LocalBuild):
                       '--logfile', str(self.root / 'pacman.log'), '--noconfirm', '-Sp', '--print-format', '%n %v']
 
             def resolve(dependency):
-                return subprocess.run(pacman + [dependency], env=env, text=True, capture_output=True, timeout=10)
+                return subprocess.run(pacman + [dependency], env=env, text=True, capture_output=True, timeout=LIMIT)
 
             # The sync DB is enough for -Sp; no download, package install or live DB.
             def write_db(*packages):
@@ -581,7 +595,7 @@ class PreparedBuilder(m.LocalBuild):
         if mode == '--regress-prepared':
             command.append(env.pop('TEST_PLAN_SHA', self.plan_sha))
         return subprocess.run(command, env=dict(self.env, **env),
-                              capture_output=True, text=True, timeout=15)
+                              capture_output=True, text=True, timeout=LIMIT)
 
     def test_build_root_never_runs_the_hosts_own_pacman_hooks(self):
         """Every build root hides etc/pacman.d/hooks (the host's transaction
@@ -592,7 +606,7 @@ class PreparedBuilder(m.LocalBuild):
         self.sealed_validation_fixture()
         self.command('chroot', 'printf "chroot %s\\n" "$*" >>"$TEST_LOG"')
         run = subprocess.run(['bash', str(self.script), '--run', 'true'], env=self.env,
-                             capture_output=True, text=True, timeout=15)
+                             capture_output=True, text=True, timeout=LIMIT)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         calls = self.log.read_text().splitlines()
         root = self.bdir / 'run/root'
@@ -627,7 +641,7 @@ class PreparedBuilder(m.LocalBuild):
             self.log.unlink(missing_ok=True)
             result = subprocess.run(['bash', str(self.script), action, str(plan)],
                                     env=dict(worker, LOCACHY_BUILD_RUN=str(run), **env),
-                                    capture_output=True, text=True, timeout=15)
+                                    capture_output=True, text=True, timeout=LIMIT)
             return result, (self.log.read_text().splitlines() if self.log.exists() else [])
 
         def overlay(lower, run, option=''):

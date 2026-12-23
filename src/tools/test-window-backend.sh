@@ -71,6 +71,15 @@ PY
 fails=0
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; fails=$((fails + 1)); }
+# Without a window nothing below can be checked: what each side said, then the end.
+no_window() {
+    local f
+    for f in labwc.log window.err window.log; do
+        [ ! -s "$out/$f" ] || sed "s/^/    $f: /" "$out/$f"
+    done
+    printf 'FAIL window backend: %d failed; the other checks need the window\n' "$fails"
+    exit 1
+}
 # A line in the window's log matching the pattern, within 5 s.
 logged() { for _ in $(seq 100); do grep -Eq "$1" "$out/window.log" && return 0; sleep .05; done; return 1; }
 # The window's log has N lines matching the pattern, within 5 s.
@@ -101,6 +110,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for _ in $(seq 200); do [ -S "$out/run/wayland-0" ] && break; sleep .05; done
+[ -S "$out/run/wayland-0" ] || { fail 'labwc has no socket wayland-0 after 10 s'; no_window; }
 export WAYLAND_DISPLAY=wayland-0
 
 mkfifo "$out/ready"
@@ -117,7 +127,7 @@ if logged '^SHOWN( [0-9]+){7}$'; then
     read -r _ cw ch cols rows top gh deco < <(grep -m1 '^SHOWN' "$out/window.log")
     bar=$((top + gh))
     pass "first configure: K_SHOWN with a ${cw}x${ch} canvas (${bar} rows of it the hidden bar's), ${cols}x${rows} cells"
-else fail 'no K_SHOWN with a canvas'; fi
+else fail 'no K_SHOWN with a canvas'; no_window; fi
 devices=$(for f in /proc/"$client"/fd/*; do readlink "$f"; done 2>/dev/null | grep -Ec '^/dev/(dri|input)/' || true)
 if [ "$devices" = 0 ]; then pass 'the window opened no DRM or input device'
 else fail "the window holds $devices DRM/input descriptors"; fi

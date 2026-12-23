@@ -26,6 +26,7 @@
 #include "viewporter-client-protocol.h"
 #include "base.h"
 #include "file-io.h"
+#include "labwc-config.h"
 #include "wl-client.h"
 #include "wl-xkb.h"
 
@@ -43,14 +44,11 @@ int wl_bind_once(struct wl_registry *r, uint32_t name, const char *iface, uint32
     return 1;
 }
 
-void *wl_node_listen(void *slot, size_t size, size_t next, int prepend, void *proxy,
-                     const void *listener, wl_dispatcher_func_t dispatch)
+void *wl_node_listen(void *slot, size_t size, size_t next, int prepend, void *proxy, wl_dispatcher_func_t dispatch)
 {
     void *node = calloc(1, size), *old;
     if (!node) return NULL;
-    int r = dispatch ? wl_proxy_add_dispatcher(proxy, dispatch, listener, node) :
-                       wl_proxy_add_listener(proxy, (void (**)(void))listener, node);
-    if (r < 0) { free(node); return NULL; }
+    if (wl_proxy_add_dispatcher(proxy, dispatch, NULL, node) < 0) { free(node); return NULL; }
     for (;;) {
         memcpy(&old, slot, sizeof old);
         if (prepend || !old) break;
@@ -67,16 +65,12 @@ uint32_t argb_blend(uint32_t dst, uint32_t src)
     return a == 255 ? src : a ? 0xFF000000u | theme_mix(dst, src, (int)a) : dst;
 }
 
-struct wl_display *wl_display_connect_wait(int retries, int step_ms)
+struct wl_display *wl_display_connect_wait(void)
 {
-    if (retries < 1 || step_ms < 0) { errno = EINVAL; return NULL; }
-    for (int i = 0; i < retries; i++) {
+    for (int i = 0; i < 20 * COMPOSITOR_WAIT; i++) {
         struct wl_display *d = wl_display_connect(NULL);
         if (d) return d;
-        if (i + 1 < retries && step_ms) {
-            struct timespec delay = { .tv_sec = step_ms / 1000, .tv_nsec = (step_ms % 1000) * 1000000L };
-            while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
-        }
+        usleep(50000);
     }
     return NULL;
 }
@@ -301,9 +295,7 @@ int wl_shm_frame_begin(struct wl_shm_frame *frame, const struct wl_shm_frame_spe
         if (!buffer) return -1;
     }
     *frame = (struct wl_shm_frame){
-        .slot = slot, .buffer = buffer, .px = px, .size = (size_t)spec->w * spec->h * 4,
-        .w = spec->w, .h = spec->h, .surface = spec->surface, .viewport = spec->viewport,
-        .logical_w = spec->logical_w, .logical_h = spec->logical_h, .pace = pace,
+        .slot = slot, .buffer = buffer, .px = px, .size = (size_t)spec->w * spec->h * 4, .spec = *spec, .pace = pace,
     };
     return 0;
 }
@@ -311,9 +303,10 @@ int wl_shm_frame_begin(struct wl_shm_frame *frame, const struct wl_shm_frame_spe
 void wl_shm_frame_end(struct wl_shm_frame *frame, const int damage[4])
 {
     static const struct wl_callback_listener listener = { .done = shm_frame_done };
+    const struct wl_shm_frame_spec *s = &frame->spec;
     if (!frame->buffer) return;
     if (frame->pace) {
-        struct wl_callback *cb = wl_surface_frame(frame->surface);
+        struct wl_callback *cb = wl_surface_frame(s->surface);
         if (cb && wl_callback_add_listener(cb, &listener, frame->pace) < 0) {
             wl_callback_destroy(cb);
             cb = NULL;
@@ -328,9 +321,8 @@ void wl_shm_frame_end(struct wl_shm_frame *frame, const int damage[4])
     } else {
         munmap(frame->px, frame->size);
     }
-    const int full_damage[] = { 0, 0, frame->w, frame->h };
-    commit_buffer(frame->surface, frame->viewport, frame->buffer, frame->logical_w, frame->logical_h,
-                  damage ? damage : full_damage);
+    const int full_damage[] = { 0, 0, s->w, s->h };
+    commit_buffer(s->surface, s->viewport, frame->buffer, s->logical_w, s->logical_h, damage ? damage : full_damage);
     *frame = (struct wl_shm_frame){0};
 }
 
@@ -430,7 +422,7 @@ int wl_poll_finish(struct wl_display *display, short revents, int poll_result)
     return poll_result < 0 ? -1 : 0;
 }
 
-/* wl_pointer and wl_touch events in wayland.xml; call only provided handlers. */
+/* wl_pointer and wl_touch events in wayland.xml, for the listeners' handlers. */
 static int seat_input_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
                             union wl_argument *a)
 {
@@ -453,11 +445,6 @@ static int seat_input_event(const void *impl, void *target, uint32_t opcode, con
     case 2: l->motion(d, target, a[0].u, a[1].f, a[2].f); break;
     case 3: l->button(d, target, a[0].u, a[1].u, a[2].u, a[3].u); break;
     case 4: if (l->axis) l->axis(d, target, a[0].u, a[1].u, a[2].f); break;
-    case 5: if (l->frame) l->frame(d, target); break;
-    case 6: if (l->axis_source) l->axis_source(d, target, a[0].u); break;
-    case 7: if (l->axis_stop) l->axis_stop(d, target, a[0].u, a[1].u); break;
-    case 8: if (l->axis_discrete) l->axis_discrete(d, target, a[0].u, a[1].i); break;
-    case 9: if (l->axis_value120) l->axis_value120(d, target, a[0].u, a[1].i); break;
     }
     return 0;
 }
@@ -466,11 +453,11 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
 {
     struct wl_seat_devices *dev = data;
     if (!dev) return;
-    if (seat && dev->pointer_listener && (caps & WL_SEAT_CAPABILITY_POINTER) && !dev->pointer) {
+    if (seat && (dev->pointer_event || dev->pointer_listener) && (caps & WL_SEAT_CAPABILITY_POINTER) && !dev->pointer) {
         dev->pointer = wl_seat_get_pointer(seat);
         if (dev->pointer) {
-            wl_proxy_add_dispatcher((struct wl_proxy *)dev->pointer, seat_input_event, dev->pointer_listener,
-                                    dev->pointer_data);
+            wl_proxy_add_dispatcher((struct wl_proxy *)dev->pointer, dev->pointer_event ? dev->pointer_event : seat_input_event,
+                                    dev->pointer_listener, dev->pointer_data);
             if (dev->on_pointer_made) dev->on_pointer_made(dev->pointer);
         }
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && dev->pointer) {
@@ -479,23 +466,21 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
         else wl_pointer_destroy(dev->pointer);
         dev->pointer = NULL;
     }
-    if (seat && (dev->keyboard_event || dev->keyboard_listener) && (caps & WL_SEAT_CAPABILITY_KEYBOARD) && !dev->keyboard) {
+    if (seat && dev->keyboard_event && (caps & WL_SEAT_CAPABILITY_KEYBOARD) && !dev->keyboard) {
         dev->keyboard = wl_seat_get_keyboard(seat);
-        if (dev->keyboard) {
-            if (dev->keyboard_event)
-                wl_proxy_add_dispatcher((struct wl_proxy *)dev->keyboard, dev->keyboard_event, NULL, dev->keyboard_data);
-            else wl_keyboard_add_listener(dev->keyboard, dev->keyboard_listener, dev->keyboard_data);
-        }
+        if (dev->keyboard)
+            wl_proxy_add_dispatcher((struct wl_proxy *)dev->keyboard, dev->keyboard_event, NULL, dev->keyboard_data);
     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && dev->keyboard) {
         if (dev->on_keyboard_lost) dev->on_keyboard_lost();
         if (wl_keyboard_get_version(dev->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION) wl_keyboard_release(dev->keyboard);
         else wl_keyboard_destroy(dev->keyboard);
         dev->keyboard = NULL;
     }
-    if (seat && dev->touch_listener && (caps & WL_SEAT_CAPABILITY_TOUCH) && !dev->touch) {
+    if (seat && (dev->touch_event || dev->touch_listener) && (caps & WL_SEAT_CAPABILITY_TOUCH) && !dev->touch) {
         dev->touch = wl_seat_get_touch(seat);
-        if (dev->touch) wl_proxy_add_dispatcher((struct wl_proxy *)dev->touch, seat_input_event,
-                                                 dev->touch_listener, NULL);
+        if (dev->touch)
+            wl_proxy_add_dispatcher((struct wl_proxy *)dev->touch, dev->touch_event ? dev->touch_event : seat_input_event,
+                                    dev->touch_listener, NULL);
     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && dev->touch) {
         if (dev->on_touch_lost) dev->on_touch_lost();
         if (wl_touch_get_version(dev->touch) >= WL_TOUCH_RELEASE_SINCE_VERSION) wl_touch_release(dev->touch);

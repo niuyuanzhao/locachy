@@ -13,7 +13,6 @@ as usual and the exit status is 3.
 Normal boot-image updates keep the existing order (append if missing).
 """
 import argparse
-import json
 from operator import itemgetter
 from functools import partial
 import os
@@ -28,6 +27,7 @@ sys.dont_write_bytecode = True
 _here = Path(__file__).resolve().parent
 sys.path[:0] = [str(_here), str(_here.parent / "lib/locachy"), "/usr/local/lib/locachy"]
 import locachy_config  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
 
 EFI = Path("/sys/firmware/efi")
 EFIVARS = EFI / "efivars"
@@ -45,19 +45,17 @@ WINFIRST_LABEL = "LOCachy Maintenance Windows (default)"
 RELEASED = 3
 ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 ENTRY_IDENTITY = itemgetter("label", "part", "guid", "loader")
+# The nodes a device path starts with, as efibootmgr prints them (PCs, and the
+# memory-mapped and card controllers of U-Boot's EBBR firmware).
+DEVICE_PATH = r"(?:HD|PciRoot|Pci|VenHw|VenMsg|Acpi|AcpiEx|MemoryMapped|eMMC|SD|Media|Msg|Fdt|Hw)\("
 
 
 def command(args):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=30,
-                            stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
-    if result.returncode:
-        raise RuntimeError(" ".join(args) + ": " + (result.stderr.strip() or f"status {result.returncode}"))
-    return result.stdout
+    return lsys.capture_tool(args, text=True, timeout=30).stdout
 
 
 def _mounted(path):
-    mounts = json.loads(command(["findmnt", "--json", "--mountpoint", str(path),
-                                 "--output", "TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN"])).get("filesystems", [])
+    mounts = lsys.findmnt_json("TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN", mountpoint=path, output=command).get("filesystems", [])
     if len(mounts) != 1 or Path(mounts[0]["target"]) != path:
         raise RuntimeError(f"{path}: an explicit filesystem mount is required")
     return mounts[0]
@@ -85,9 +83,9 @@ def esp_target(path):
     info = os.stat(source)
     if not stat.S_ISBLK(info.st_mode) or f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}" != fs.get("maj:min"):
         raise RuntimeError(f"{source}: mount/block identity mismatch")
-    lsblk_cmd = ["lsblk", "--json", "--nodeps", "--paths", "--properties-by", "blkid",
-                 "--output", "PATH,TYPE,PKNAME,PARTN,PARTUUID,PARTTYPE,PTTYPE,MAJ:MIN"]
-    parts = json.loads(command([*lsblk_cmd, source])).get("blockdevices", [])
+    devices = partial(lsys.lsblk_devices, "PATH,TYPE,PKNAME,PARTN,PARTUUID,PARTTYPE,PTTYPE,MAJ:MIN",
+                      options=("--nodeps", "--paths", "--properties-by", "blkid"), output=command)
+    parts = devices(source)
     if len(parts) != 1:
         raise RuntimeError(f"{source}: one block device is required")
     part = parts[0]
@@ -102,13 +100,13 @@ def esp_target(path):
     parent = part.get("pkname") or ""
     if number < 1 or not parent.startswith("/dev/"):
         raise RuntimeError(f"{source}: unsupported parent disk")
-    disks = json.loads(command([*lsblk_cmd, parent])).get("blockdevices", [])
+    disks = devices(parent)
     if len(disks) != 1 or disks[0].get("type") != "disk":
         raise RuntimeError(f"{source}: unsupported parent disk")
     return parent, number, guid
 
 
-def parse_entries(text, labels=None):
+def parse_entries(text):
     """Parse BootOrder, BootNext and HD(...,GPT,...) entries from efibootmgr -v."""
     order = []
     bootnext = None
@@ -125,32 +123,25 @@ def parse_entries(text, labels=None):
             if re.fullmatch(r"[0-9a-fA-F]{4}", value):
                 bootnext = value.upper()
             continue
-        match = re.match(r"^Boot([0-9A-Fa-f]{4})(\*)?\s+(.+?)\t(.+)$", line)
-        if not match:
-            match = re.match(r"^Boot([0-9A-Fa-f]{4})(\*)?\s+(.+?)\s+((?:HD|PciRoot|Pci|VenHw|Acpi|AcpiEx)\(.+)$",
-                             line, re.I)
-        if not match:
-            continue
-        label = match[3].strip()
-        if labels is not None and label not in labels:
+        match = (re.match(r"^Boot([0-9A-Fa-f]{4})(\*)?\s+(.+?)\t(.+)$", line) or
+                 re.match(rf"^Boot([0-9A-Fa-f]{{4}})(\*)?\s+(.+?)\s+({DEVICE_PATH}.+)$", line, re.I))
+        if not match or not re.match(DEVICE_PATH, match[4], re.I):
             continue
         devpath = match[4]
-        if not re.match(r"(?:HD|PciRoot|Pci|VenHw|Acpi|AcpiEx)\(", devpath, re.I):
-            continue
         device = re.search(r"HD\((\d+),GPT,([0-9A-Fa-f-]+),[^)]*\)", devpath, re.I)
         file = re.search(r"File\(([^)]*)\)", devpath, re.I)
         # efibootmgr/libefivar versions print either File(PATH) or /\\PATH.
         path = file[1] if file else devpath[device.end() + 1:].strip() if device else ""
         if device and path.startswith(("\\", "/")):
-            found.append({"number": match[1].upper(), "active": bool(match[2]), "label": label,
+            found.append({"number": match[1].upper(), "active": bool(match[2]), "label": match[3].strip(),
                           "part": int(device[1]), "guid": device[2].lower(),
                           "loader": path.replace("/", "\\").lower()})
     return order, bootnext, found
 
 
 def entries(text):
-    order, _, found = parse_entries(text, labels=(LABEL, PREV_LABEL))
-    return order, found
+    order, _, found = parse_entries(text)
+    return order, [entry for entry in found if entry["label"] in (LABEL, PREV_LABEL)]
 
 
 def require_writable_efivars():
@@ -208,14 +199,14 @@ def _parse_and_ensure(target, label, *, prefer_ordered, order=None, found=None):
     return item["number"], order, found
 
 
-def _register(esp="/efi", first=False, strip_winmaint=False, winmaint_guid=None, keep_windows_first=False,
+def register(esp="/efi", first=False, strip_winmaint=False, winmaint_guid=None, keep_windows_first=False,
               windows_first=None, *, locked=False):
     """LOCachy's entries registered and placed. windows_first: a Boot#### placed
     before them (set_windows_first). keep_windows_first: keep the Windows-first
     entry before them while it still precedes LOCachy, else return RELEASED."""
     if not locked:
         with locachy_config.file_lock(EFI_LOCK_PATH):
-            return _register(esp, first, strip_winmaint, winmaint_guid, keep_windows_first, windows_first, locked=True)
+            return register(esp, first, strip_winmaint, winmaint_guid, keep_windows_first, windows_first, locked=True)
     esp_path = Path(os.path.abspath(esp))
     disk, partition, guid = esp_target(esp_path)
     prev_file = esp_path / "EFI/locachy/locachy-prev.efi"
@@ -273,8 +264,7 @@ def _register(esp="/efi", first=False, strip_winmaint=False, winmaint_guid=None,
     return 0
 
 
-register = _register
-ensure_first = partial(_register, first=True, strip_winmaint=True)
+ensure_first = partial(register, first=True, strip_winmaint=True)
 
 
 def set_windows_first(disk, partition, partuuid, esp="/efi", loader=WINMAINT_LOADER, *, bootnext=False, label=WINFIRST_LABEL):
@@ -286,14 +276,14 @@ def set_windows_first(disk, partition, partuuid, esp="/efi", loader=WINMAINT_LOA
         require_writable_efivars()
         if bootnext:
             if esp is not None:
-                _register(esp, first=True, strip_winmaint=True, winmaint_guid=guid, locked=True)
+                register(esp, first=True, strip_winmaint=True, winmaint_guid=guid, locked=True)
             number, order, _ = _parse_and_ensure(target, label, prefer_ordered=False)
             if number in order and (cleaned := [n for n in order if n != number]):
                 command(["efibootmgr", "--bootorder", ",".join(cleaned)])
             command(["efibootmgr", "--bootnext", number])
         else:
             number, _, _ = _parse_and_ensure(target, label, prefer_ordered=True)
-            _register(esp, first=True, strip_winmaint=True, winmaint_guid=guid, windows_first=number, locked=True)
+            register(esp, first=True, strip_winmaint=True, winmaint_guid=guid, windows_first=number, locked=True)
         after_order, after_next, actual = parse_entries(command(["efibootmgr", "--verbose"]))
         if not any(i["active"] and (i["number"], *ENTRY_IDENTITY(i))
                    == (number, label, partition, guid, loader.lower()) for i in actual):
@@ -378,7 +368,7 @@ def main():
                                 keep_windows_first=args.keep_windows_first)
         return register(args.esp, args.first)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"locachy-efi: boot entry not ready: {exc}; fallback EFI/BOOT/BOOTX64.EFI is retained",
+        print(f"locachy-efi: boot entry not ready: {exc}; fallback EFI/BOOT/{lsys.arch_info()['efi_fallback']} is retained",
               file=sys.stderr)
         return 1
 

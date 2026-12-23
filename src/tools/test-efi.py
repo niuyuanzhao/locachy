@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""UEFI registration safety without firmware writes; real OVMF is separate."""
+"""UEFI registration safety without firmware writes; real OVMF is separate.
+That the installer registers last, after the images: test-install.py."""
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -21,6 +22,8 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 efi = importlib.util.module_from_spec(spec)
 loader.exec_module(efi)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
+sys.path.insert(0, str(SOURCE / "link"))
+import locachy_sys as lsys  # noqa: E402
 GUID = "8129ca5c-784a-47e7-921a-d7a952726599"
 P4 = "a1b2c3d4-e5f6-4708-9a0b-c1d2e3f45678"  # the Maintenance Windows ESP
 OTHER = "11111111-2222-3333-4444-555555555555"
@@ -295,6 +298,27 @@ class Registration(unittest.TestCase):
         self.assertEqual(records[0]["guid"], GUID)
         self.assertEqual(records[0]["loader"], efi.LOADER.lower())
 
+    def test_a_device_path_from_a_memory_mapped_or_card_controller_is_recognised(self):
+        """U-Boot's EBBR firmware has no PciRoot; both separators efibootmgr prints before the path."""
+        for node in ("VenHw(e61d73b9-a384-4acc-aeab-82e828f3628b)/eMMC(0x0)/", "MemoryMapped(0x0,0x11230000,0x1000)/",
+                     "SD(0x1)/"):
+            for separator in ("\t", "  "):
+                with self.subTest(node=node, separator=separator):
+                    _, records = efi.entries(row().replace("\tHD(", separator + node + "HD("))
+                    self.assertEqual([(r["part"], r["guid"], r["loader"]) for r in records],
+                                     [(1, GUID, efi.LOADER.lower())])
+
+    def test_a_failed_registration_names_the_architectures_fallback(self):
+        for arch, fallback in (("x86_64", "BOOTX64.EFI"), ("aarch64", "BOOTAA64.EFI")):
+            self.assertEqual(lsys.arch_info(arch)["efi_fallback"], fallback)
+            uname = os.uname_result(("Linux", "fixture", "1", "1", arch))
+            with self.subTest(arch=arch), mock.patch.object(sys, "argv", ["locachy-efi", "--esp", str(self.esp)]), \
+                    mock.patch.object(efi.os, "geteuid", return_value=0), mock.patch.object(os, "uname", lambda: uname), \
+                    mock.patch.object(efi, "register", side_effect=RuntimeError("no variables")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(efi.main(), 1)
+                self.assertIn(f"no variables; fallback EFI/BOOT/{fallback} is retained", err.getvalue())
+
     def test_efivar_bare_file_path_is_recognised(self):
         text = row().replace("File(" + efi.LOADER + ")", efi.LOADER)
         _, records = efi.entries(text)
@@ -390,17 +414,11 @@ class Registration(unittest.TestCase):
         self.assertEqual(self.ensure(keep=True), efi.RELEASED)
         self.assertEqual(self.order, ["0003", "0001"])
 
-    def test_boot_repair_is_early_and_install_registers_only_after_images(self):
+    def test_boot_repair_is_early(self):
         boot = (SOURCE / "link/locachy-boot").read_text()
         self.assertLess(boot.index('= --register-only'), boot.index('kernel=$(pacman'))
         self.assertIn('exec /usr/local/bin/locachy-efi --esp /efi', boot)
         self.assertIn('if ! /usr/local/bin/locachy-efi --esp /efi', boot)
-        installer = (SOURCE / "link/locachy-install").read_text()
-        self.assertLess(installer.index('shutil.copyfile(image, fallback / "BOOTX64.EFI")'),
-                        installer.index('registered = run('))
-        self.assertIn('"--esp", str(saved), "--first"', installer)
-        self.assertLess(installer.index('secure_boot_install(args, root, saved)'), installer.index('registered = run('))
-        self.assertLess(installer.index('registered = run('), installer.index('state = root / "var/lib/locachy/install.json"'))
 
     def test_installed_target_prefix_imports_sibling_lib_under_isolated_python(self):
         prefix = self.root / "target/usr/local"
@@ -408,7 +426,8 @@ class Registration(unittest.TestCase):
         (prefix / "lib/locachy").mkdir(parents=True)
         tool = prefix / "bin/locachy-efi"
         tool.write_bytes((SOURCE / "link/locachy-efi").read_bytes())
-        (prefix / "lib/locachy/locachy_config.py").write_bytes((SOURCE / "link/locachy_config.py").read_bytes())
+        for module in ("locachy_config.py", "locachy_sys.py"):
+            (prefix / "lib/locachy" / module).write_bytes((SOURCE / "link" / module).read_bytes())
         res = subprocess.run([sys.executable, "-I", str(tool), "--help"], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("--first", res.stdout)

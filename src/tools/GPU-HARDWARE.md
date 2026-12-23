@@ -77,34 +77,52 @@ Machine-specific discrete GPU power control is data in the machine profile, alon
 | Key | Meaning |
 |---|---|
 | `gpu_power_method="module"` | The only method: an out-of-tree kernel module whose parameters select the power mode. Unset: the machine has no GPU power control. Any other value is an error. |
-| `gpu_power_driver="PKG"` | The module's driver package, the directory `machines/PKG/`. |
+| `gpu_power_driver="PKG"` | The module's driver package, the directory `machines/PKG/` (below). |
+| `driver_packages="PKG ..."` | Not a GPU key: the other driver packages this machine needs, directories `machines/PKG/` separated by spaces (below). |
+| `arch="ARCH"` | Not a GPU key: the architecture the machine has, `x86_64` or `aarch64` (as `uname -m` prints it). The installer and Settings offer the profile only there; a profile without the key is offered everywhere. |
 | `gpu_power_modes="A B ..."` | The modes the machine offers, in order. Names: `a-z`, `0-9` and `_`, starting with a letter, at most 32 characters, never `auto`. `auto` is always offered in addition. |
 | `gpu_power_params_MODE="k=v ..."` | The module parameters of each mode (required). Each token is `name=value`: the name a C identifier, the value only letters, digits and `_ . , : + -`; a name given twice is refused. |
 | `gpu_power_label_MODE="..."` | Optional English description of a mode: printable ASCII, at most 80 characters. Settings shows it next to the mode name as it is (machine data like `description=`, not translated). |
 | `gpu_power_auto="performance=A balanced=B power=C ac=B battery=C"` | What `auto` resolves to: the mode mapped to the current `power_profile` (`performance`, `balanced`, `power`), otherwise the one for AC or battery. `ac=` and `battery=` are required; every target must be one of `gpu_power_modes`. |
 | `module_packages_MODULE="PKG ..."` | Optional hardware driver packages tied to an optional module from `link/modules.json` (for example `module_packages_fprintd`). `locachy-pkg` installs and keeps them (and active-kernel headers whenever a `*-dkms` package is installed) only while `MODULE` is declared, and prunes them when `MODULE` is removed. |
+| `boot_devicetree="FILE.dtb ..."` | Not a GPU key: the kernel package's DeviceTree files for this machine, for a board that needs one. File names without directories, separated by spaces; `*` stands for any characters. `locachy-boot` puts the matching files into the boot image and the right one is chosen at boot ([ARCHITECTURES.md](ARCHITECTURES.md)). |
 
 `gpu_power_mode` (the default mode) and `nvidia_powerd` are ordinary layered keys a profile may set too. A profile that breaks any of these rules is refused with a clear error: `status` reports it in `error`, and `apply` fails before changing anything.
 
 ### Driver Packages
 
-Every subdirectory `src/machines/PKG/` is an out-of-tree kernel module in standard DKMS form: a `dkms.conf` with `PACKAGE_NAME`, `PACKAGE_VERSION` and `BUILT_MODULE_NAME[0]`, plus its sources. `make.sh` installs every `machines/*.conf` and every `machines/*/` directory that has a `dkms.conf` (folders 755, regular files 644; symlinks and other kinds are left out); a subdirectory without `dkms.conf` is reported and skipped.
+Every subdirectory `src/machines/PKG/` with a `dkms.conf` is an out-of-tree kernel module in standard DKMS form: a `dkms.conf` with `PACKAGE_NAME`, `PACKAGE_VERSION` and `BUILT_MODULE_NAME[0]`, plus its sources, and patches in `patches/` where it has any. `make.sh` installs every `machines/*.conf` and every such directory (folders 755, regular files 644; symlinks and other kinds are left out); a subdirectory that is neither a driver package nor a device-firmware package is reported and skipped.
 
-`locachy-gpu-power` reads only those three keys, with a strict reader: one `KEY="value"` or `KEY=value` line each with a plain value; `dkms.conf` is never sourced as shell. When `apply` succeeds it records the applied module and package in `/var/lib/locachy/gpu-power.json` through the shared locked writer (`locachy_config.py`). An unreadable or malformed record is reported as an error, never guessed. `apply`:
+A profile names the ones its machine needs in `driver_packages`, and the one with GPU power modes in `gpu_power_driver`. Both go through the same code (`locachy_drivers.py`), which reads only the three keys above, with a strict reader: one `KEY="value"` or `KEY=value` line each with a plain value; `dkms.conf` is never sourced as shell. It:
 
-1. if a previously applied module is recorded and differs from the new profile's module, unloads it with `rmmod` when it is still loaded (`/sys/module/MODULE` exists, with `-` as `_`, as the kernel names it), logging the unload and recording it for `status`. If `rmmod` fails (for instance because the module is in use), `apply` reports why, leaves the record intact (with `unload_error`) so the next `apply` or `remove` retries, and stops before touching the new driver. The older package's DKMS registration and `/usr/src` copy stay in place (`make.sh` installs every driver package);
-2. copies the package (regular files only, no symlinks) to `/usr/src/PACKAGE_NAME-PACKAGE_VERSION`, installs the active kernel's headers and `dkms` through `locachy-pkg` when needed, and runs `dkms add`/`build`/`install` unless that version is already installed for the running kernel;
-3. writes `/etc/modules-load.d/50-locachy-PACKAGE_NAME.conf` (the module name) and `/etc/modprobe.d/50-locachy-PACKAGE_NAME.conf` (`options MODULE PARAMS` of the effective mode), both starting with the line `# Managed by locachy-gpu-power`, and removes any other drop-in carrying that line, so a previous profile's driver does not load at the next start;
+1. copies each named package (regular files only) to `/usr/src/PACKAGE_NAME-PACKAGE_VERSION`. A copy whose sources differ is replaced and its module built again; one that was deleted is written back;
+2. puts the package's `modules-load.conf`, if it has one, in place as `/etc/modules-load.d/50-locachy-PACKAGE_NAME.conf`. A package needs one only when its module must be loaded early or no device alias loads it; all others are loaded for their device at start;
+3. builds and installs the module with DKMS for every installed kernel that has its headers and does not have the module yet. The module installed before stays until the new one is built. A kernel without headers is named, and nothing is built for it. A kernel that the package's `BUILD_EXCLUSIVE_*` lines rule out is reported as not needing it. After a kernel update, the running kernel's old module tree, which LOCachy keeps until the restart, is left as it is;
+4. removes the packages it registered before that the profile no longer names, and the older version of a package once every kernel with headers has the new one and no kernel without headers still uses the older: the DKMS registration with the modules built from it, the `/usr/src` copy and the load list.
+
+A failed build is reported with DKMS's reason and the path of its log. The module that worked before stays, the other packages, the boot image and the update go on, and the build is tried again the next time. `locachy-pkg sync` repeats the reason as its last line and then exits with status 1; an installation, `locachy-pkg install` and a change of kernel do not fail because of it.
+
+What is registered is recorded in `/var/lib/locachy/driver-packages`, one package version and its `machines/` directory per line. A newly built module is used from the next start; only `locachy-gpu-power apply` loads its module at once.
+
+This runs at installation and after every LOCachy update or rebuild (`make.sh`, before the boot image is made), whenever `locachy-pkg` syncs, installs or removes host packages or changes the kernel (Settings runs `locachy-pkg sync` when a changed machine profile names other driver packages), and in `locachy-gpu-power`. The GPU power driver is only taken once `locachy-gpu-power apply` has run or DKMS has any version of it; from then on it is kept current with the others until `remove`. A kernel installed later gets the registered packages from DKMS's own pacman hook. A profile that names a driver package also declares `dkms`: `locachy-pkg` installs it with the boot kernel's headers, brings the headers of another kernel chosen in Settings, and keeps the headers of every declared kernel as long as DKMS is needed.
+
+### Applying GPU Power
+
+When `apply` succeeds it records the applied module and package in `/var/lib/locachy/gpu-power.json` through the shared locked writer (`locachy_config.py`). An unreadable or malformed record is reported as an error, never guessed. `apply`:
+
+1. if a previously applied module is recorded and differs from the new profile's module, unloads it with `rmmod` when it is still loaded (`/sys/module/MODULE` exists, with `-` as `_`, as the kernel names it), logging the unload and recording it for `status`. If `rmmod` fails (for instance because the module is in use), `apply` reports why, leaves the record intact (with `unload_error`) so the next `apply` or `remove` retries, and stops before touching any driver package;
+2. brings the driver packages up to date as above, the GPU power driver included (through `locachy-pkg sync` first when DKMS is not installed). If there is no module to load for the running kernel, `apply` stops with the reason and leaves the loaded one as it is;
+3. writes `/etc/modprobe.d/50-locachy-PACKAGE_NAME.conf` (`options MODULE PARAMS` of the effective mode), starting with the line `# Managed by locachy-gpu-power`, and removes any other `modprobe.d` file carrying that line;
 4. changes the running module: `modprobe -r MODULE` when `/sys/module/MODULE` exists (loading a loaded module keeps its old parameters), then `modprobe MODULE PARAMS`, and records the applied module and package in `/var/lib/locachy/gpu-power.json`;
 5. syncs `service_nvidia_powerd` with `nvidia_powerd`.
 
-On a machine without `gpu_power_method`, `apply` unloads any previously applied module that is still loaded (leaving the record to retry if `rmmod` fails), removes the managed drop-ins and syncs `nvidia-powerd`; `apply MODE` is refused there.
+On a machine without `gpu_power_method`, `apply` unloads any previously applied module that is still loaded (leaving the record to retry if `rmmod` fails), removes its driver package and the managed `modprobe.d` file, and syncs `nvidia-powerd`; `apply MODE` is refused there.
 
-`remove` deletes every managed drop-in and disables `service_nvidia_powerd` (`nvidia_powerd="0"`), unloads any previously applied module recorded in `/var/lib/locachy/gpu-power.json` with `rmmod` (keeping the record on failure so a later call retries), then unloads the current profile driver's module if still loaded and removes its DKMS registration and `/usr/src` copy; when that driver cannot be read (say its `dkms.conf` is missing), the first part is done and the error is reported. An older package's DKMS registration and `/usr/src` copy stay in place, while its drop-ins are removed and its module is unloaded.
+`remove` deletes the managed `modprobe.d` file and disables `service_nvidia_powerd` (`nvidia_powerd="0"`), unloads the applied module recorded in `/var/lib/locachy/gpu-power.json` with `rmmod` (keeping the record on failure so a later call retries), and removes the GPU power driver's package, whatever the profile names now. The packages in `driver_packages` stay.
 
 ### Adding a Machine
 
-Write `machines/PROFILE.conf` with the keys above (besides `description=`, `brand=` and its other hardware defaults). If its GPU power control needs a module of its own, add `machines/PKG/` in DKMS form and name it in `gpu_power_driver`. No code changes: Settings, `locachy-gpu-power` and `make.sh` take both from there.
+Write `machines/PROFILE.conf` with the keys above (besides `description=`, `brand=` and its other hardware defaults). If it needs a kernel module that its kernel package does not have, or has in a broken form, add `machines/PKG/` in DKMS form and name it in `driver_packages`, or in `gpu_power_driver` when the module sets GPU power modes. State in its `dkms.conf` where the source comes from and when the package can be dropped, give a changed package a new `PACKAGE_VERSION`, and limit it to the kernels it is for with DKMS's `BUILD_EXCLUSIVE_*` keys. Data udev looks up by hardware, such as an accelerometer's mount matrix that systemd does not have or has wrong, goes in `machines/PROFILE.hwdb` (hwdb(7)); `make.sh` installs the entries of all profiles, and each applies to the hardware it names, whatever profile is selected. No code changes: Settings, `locachy-gpu-power`, `locachy_drivers.py` and `make.sh` take all of it from there.
 
 ### Example: HP OMEN 17-ck1xxx (`hp-omen-17-ck1.conf`)
 
@@ -127,6 +145,15 @@ The modes this profile declares (`gpu_power_modes="full ctgp stock eco"`):
 
 With `gpu_power_auto="performance=full balanced=ctgp power=eco ac=ctgp battery=stock"`, `auto` is `full` under `power_profile="performance"`, `ctgp` under `balanced`, `eco` under `power`, and otherwise `ctgp` on AC and `stock` on battery.
 
+### Example: Lenovo IdeaPad Duet Chromebook (`lenovo-duet-krane.conf`)
+
+`driver_packages="mt8183-uart mtk-auxadc-thermal"`, both for this board's MediaTek MT8183 on `aarch64` only. Both build and install with DKMS; what they do on the tablet itself has not been checked yet.
+
+- `mt8183-uart` is for Bluetooth. The kernel's own UART driver (`8250_mtk`) has the flow control registers at addresses this chip does not use, so the flow control Bluetooth needs does not work. The package is that driver with the right addresses, without DMA, and takes over only the UART that has a device on it. It can go once the kernel's driver has the MT8183's addresses.
+- `mtk-auxadc-thermal` is for the CPU temperature, which the kernel needs to slow a hot CPU down. It is the kernel's own driver, which the `linux-aarch64` package leaves out. DKMS skips it for a kernel that has the driver (`CONFIG_MTK_SOC_THERMAL`).
+
+Starting the tablet needs neither: when a build fails, only Bluetooth or the CPU temperature is affected. `dkms status` lists what is built for which kernel.
+
 ### Settings and CLI
 
 Settings exposes two rows under `Power & Battery -> NVIDIA GPU power`:
@@ -134,7 +161,7 @@ Settings exposes two rows under `Power & Battery -> NVIDIA GPU power`:
 - **GPU power mode** (`gpu_power_mode`): cycles through `auto` and the profile's modes, read from `locachy-gpu-power status --json`, each shown as its name with its label, e.g. `full (cTGP 150 W + Dynamic Boost to 175 W)`; `auto` shows `Auto (follow power profile)`. Without a method the row shows `not on this machine`; with a refused profile, `profile error`, and adjusting the row shows the error; when the status gives no modes at all (the tool missing), `unavailable`. A configured mode the profile does not offer also shows `profile error`; the next step from it is `auto`. While the mode is `auto`, changing `power_profile` applies it again (`gpu-power-apply`).
 - **NVIDIA Dynamic Boost (nvidia-powerd)** (`nvidia_powerd`): toggles `service_nvidia_powerd="/usr/bin/nvidia-powerd"` under process 1 when `/usr/bin/nvidia-powerd` is installed.
 
-Choosing a machine profile in Settings (`System -> About This System -> Machine profile`) applies GPU power (`gpu-power-apply`) when the new or the previous profile has a `gpu_power_method`, so a previous driver's drop-ins go, and rebuilds the boot image when `boot_cmdline` changes.
+Choosing a machine profile in Settings (`System -> About This System -> Machine profile`) applies GPU power (`gpu-power-apply`) when the new or the previous profile has a `gpu_power_method`, so a previous driver goes, syncs the host's packages (`pkg-sync`) when `driver_packages` changes, which builds the new machine's drivers and removes the old one's, and fails with the reason when a driver could not be built, and rebuilds the boot image when `boot_cmdline` or `boot_devicetree` changes.
 
 CLI interface:
 

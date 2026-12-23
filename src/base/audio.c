@@ -4,7 +4,7 @@
  * sounds (base/audio.c). All connection and graph state lives per struct
  * audio_state instance so multiple callers in one process (e.g. mixer and
  * Control Center) do not share mutable state. Compiles with or without
- * CONFIG_PIPEWIRE / CONFIG_JSONC / CONFIG_CANBERRA.
+ * CONFIG_PIPEWIRE / CONFIG_CANBERRA.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -35,10 +35,6 @@
 #include <spa/pod/parser.h>
 #include <spa/utils/json.h>
 #include <spa/utils/result.h>
-#ifdef CONFIG_JSONC
-#include <json-c/json.h>
-#include "json-helpers.h"
-#endif
 #endif
 #ifdef CONFIG_CANBERRA
 #include <canberra.h>
@@ -209,16 +205,20 @@ const char *audio_meta_target_get(const struct audio_state *st, uint32_t subject
     return "";
 }
 
+/* Drop element i of an array of *count elements of size bytes. */
+static void array_remove(void *base, int *count, int i, size_t size)
+{
+    char *at = (char *)base + (size_t)i * size;
+    memmove(at, at + size, (size_t)(--*count - i) * size);
+}
+
 void audio_meta_target_set(struct audio_state *st, uint32_t subject, const char *target)
 {
     if (!st) return;
     for (int i = 0; i < st->nmeta_targets; i++) {
         if (st->meta_targets[i].subject != subject) continue;
         if (!target || !target[0]) {
-            if (i + 1 < st->nmeta_targets)
-                memmove(&st->meta_targets[i], &st->meta_targets[i + 1],
-                        (size_t)(st->nmeta_targets - i - 1) * sizeof st->meta_targets[0]);
-            st->nmeta_targets--;
+            array_remove(st->meta_targets, &st->nmeta_targets, i, sizeof st->meta_targets[0]);
         } else {
             base_copy_z(st->meta_targets[i].target, sizeof st->meta_targets[i].target, target);
         }
@@ -262,12 +262,11 @@ struct audio_pw_bind {
     struct audio_state *st;
     uint32_t id;
     struct pw_proxy *proxy;
-    struct spa_hook proxy_listener, obj_listener;
-    int has_proxy_hook, has_obj_hook;
+    struct spa_hook proxy_listener, obj_listener; /* both, as long as proxy is set */
 };
 
 struct audio_pw {
-    int loop_entered, disconnected;
+    int disconnected;
     struct pw_loop *loop;
     struct pw_context *ctx;
     struct pw_core *core;
@@ -283,8 +282,9 @@ static int pw_global_inited, pw_active_conns;
 static void on_proxy_destroy(void *data)
 {
     struct audio_pw_bind *b = data;
-    if (b->has_obj_hook) { spa_hook_remove(&b->obj_listener); b->has_obj_hook = 0; }
-    if (b->has_proxy_hook) { spa_hook_remove(&b->proxy_listener); b->has_proxy_hook = 0; }
+    if (!b->proxy) return;
+    spa_hook_remove(&b->obj_listener);
+    spa_hook_remove(&b->proxy_listener);
     b->proxy = NULL;
 }
 
@@ -358,14 +358,13 @@ static void update_node_props(struct audio_node *n, const struct spa_dict *props
 static void on_core_done(void *data, uint32_t id, int seq)
 {
     struct audio_state *st = data;
-    if (st && id == PW_ID_CORE && seq == st->sync_seq) st->sync_done = 1;
+    if (id == PW_ID_CORE && seq == st->sync_seq) st->sync_done = 1;
 }
 
 static void on_core_error(void *data, uint32_t id, int seq, int res, const char *message)
 {
     struct audio_state *st = data;
     (void)seq;
-    if (!st || !st->pw) return;
     if (id == PW_ID_CORE &&
         (res == -EPIPE || res == -ECONNRESET || res == -EIO || res == -ESHUTDOWN || res == -ENOENT)) {
         st->pw->disconnected = 1;
@@ -384,13 +383,12 @@ static const struct pw_core_events pw_core_cbs = {
 static void on_node_info(void *data, const struct pw_node_info *info)
 {
     struct audio_pw_bind *b = data;
-    struct audio_state *st = b ? b->st : NULL;
-    struct audio_node *n = audio_find_node(st, b ? b->id : 0);
+    struct audio_node *n = audio_find_node(b->st, b->id);
     if (!n || !info) return;
     if (info->change_mask & PW_NODE_CHANGE_MASK_STATE) {
         n->state = info->state == PW_NODE_STATE_RUNNING ? AUDIO_STATE_RUNNING :
                    info->state == PW_NODE_STATE_IDLE ? AUDIO_STATE_IDLE : AUDIO_STATE_SUSPENDED;
-        st->dirty = 1;
+        b->st->dirty = 1;
     }
     /* Props come from the subscription alone (bind_pw_object's caller):
      * pw_node_subscribe_params enumerates the current value at once and sends
@@ -399,7 +397,7 @@ static void on_node_info(void *data, const struct pw_node_info *info)
      * set in between with the old one. */
     if ((info->change_mask & PW_NODE_CHANGE_MASK_PROPS) && info->props) {
         update_node_props(n, info->props);
-        st->dirty = 1;
+        b->st->dirty = 1;
     }
 }
 
@@ -407,11 +405,10 @@ static void on_node_param(void *data, int seq, uint32_t id, uint32_t index, uint
 {
     (void)seq; (void)index; (void)next;
     struct audio_pw_bind *b = data;
-    struct audio_state *st = b ? b->st : NULL;
-    struct audio_node *n = audio_find_node(st, b ? b->id : 0);
+    struct audio_node *n = audio_find_node(b->st, b->id);
     if (!n || id != SPA_PARAM_Props || !param) return;
     parse_props_pod(param, &n->has_props, &n->muted, &n->n_channels, n->ch_vols, &n->volume);
-    st->dirty = 1;
+    b->st->dirty = 1;
 }
 
 static const struct pw_node_events pw_node_cbs = {
@@ -433,19 +430,18 @@ static void update_device_props(struct audio_device *d, const struct spa_dict *p
 static void on_device_info(void *data, const struct pw_device_info *info)
 {
     struct audio_pw_bind *b = data;
-    struct audio_state *st = b ? b->st : NULL;
-    struct audio_device *d = audio_find_device(st, b ? b->id : 0);
+    struct audio_device *d = audio_find_device(b->st, b->id);
     if (!d || !info || !(info->change_mask & PW_DEVICE_CHANGE_MASK_PROPS) || !info->props) return;
     update_device_props(d, info->props);
-    st->dirty = 1;
+    b->st->dirty = 1;
 }
 
 static void on_device_param(void *data, int seq, uint32_t id, uint32_t index, uint32_t next, const struct spa_pod *param)
 {
     (void)seq; (void)next;
     struct audio_pw_bind *b = data;
-    struct audio_state *st = b ? b->st : NULL;
-    struct audio_device *d = audio_find_device(st, b ? b->id : 0);
+    struct audio_state *st = b->st;
+    struct audio_device *d = audio_find_device(st, b->id);
     if (!d || !param || !spa_pod_is_object(param)) return;
     const struct spa_pod_object *obj = (const struct spa_pod_object *)param;
     struct spa_pod_prop *prop;
@@ -504,10 +500,8 @@ static const struct pw_device_events pw_device_cbs = {
 
 static int on_meta_property(void *data, uint32_t subject, const char *key, const char *type, const char *value)
 {
-    struct audio_pw_bind *b = data;
-    struct audio_state *st = b ? b->st : NULL;
+    struct audio_state *st = ((struct audio_pw_bind *)data)->st;
     (void)type;
-    if (!st) return 0;
     if (subject == PW_ID_CORE) {
         if (!key) {
             st->def_audio_sink[0] = st->def_cfg_sink[0] = '\0';
@@ -518,32 +512,22 @@ static int on_meta_property(void *data, uint32_t subject, const char *key, const
                         strcmp(key, "default.audio.source") == 0 ? st->def_audio_source :
                         strcmp(key, "default.configured.audio.source") == 0 ? st->def_cfg_source : NULL;
             if (dst) {
-                dst[0] = '\0';
-                if (!value || !value[0]) goto core_done;
-#ifdef CONFIG_JSONC
-                struct json_object *o = jobj_parse_strict(value, strlen(value), 4, 0);
-                if (o) {
-                    base_copy_z(dst, sizeof st->def_audio_sink, jobj_str(o, "name", ""));
-                    json_object_put(o);
-                    goto core_done;
-                }
-#endif
+                /* {"name":"NODE"}, or a person's { name = NODE }; the last one if there are more. */
                 struct spa_json it[2];
-                char k[32], v[128];
-                spa_json_init(&it[0], value, strlen(value));
+                char k[128], name[1024];
+                const char *v = NULL;
+                int len;
+                dst[0] = '\0';
+                spa_json_init(&it[0], value ? value : "", value ? strlen(value) : 0);
                 if (spa_json_enter_object(&it[0], &it[1]) > 0) {
-                    while (spa_json_get_string(&it[1], k, (int)sizeof k) > 0) {
-                        if (strcmp(k, "name") == 0 && spa_json_get_string(&it[1], v, (int)sizeof v) > 0) {
-                            base_copy_z(dst, sizeof st->def_audio_sink, v);
-                            break;
-                        }
-                        const char *skip = NULL;
-                        if (spa_json_next(&it[1], &skip) <= 0) break;
+                    while (spa_json_get_string(&it[1], k, (int)sizeof k) > 0 && (len = spa_json_next(&it[1], &v)) > 0) {
+                        if (strcmp(k, "name") == 0 && !spa_json_is_null(v, len) &&
+                            spa_json_parse_stringn(v, len, name, (int)sizeof name) > 0)
+                            base_copy_z(dst, sizeof st->def_audio_sink, name);
                     }
                 }
             }
         }
-core_done:
         st->dirty = 1;
         return 0;
     }
@@ -562,7 +546,6 @@ static const struct pw_metadata_events pw_meta_cbs = {
 static struct audio_pw_bind *bind_pw_object(struct audio_state *st, uint32_t id,
                                             const char *type, uint32_t ver, const void *events)
 {
-    if (!st || !st->pw || !st->pw->registry) return NULL;
     struct audio_pw_bind *b = calloc(1, sizeof *b);
     if (!b) return NULL;
     b->st = st;
@@ -570,7 +553,6 @@ static struct audio_pw_bind *bind_pw_object(struct audio_state *st, uint32_t id,
     if (!(b->proxy = pw_registry_bind(st->pw->registry, id, type, ver, 0))) { free(b); return NULL; }
     pw_proxy_add_listener(b->proxy, &b->proxy_listener, &pw_proxy_cbs, b);
     pw_proxy_add_object_listener(b->proxy, &b->obj_listener, events, b);
-    b->has_proxy_hook = b->has_obj_hook = 1;
     return b;
 }
 
@@ -579,7 +561,7 @@ static void on_registry_global(void *data, uint32_t id, uint32_t permissions,
 {
     struct audio_state *st = data;
     (void)permissions; (void)version;
-    if (!st || !st->pw || !type || !props) return;
+    if (!type || !props) return;
     if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
         const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
         const char *mc = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
@@ -632,40 +614,30 @@ static void on_registry_global(void *data, uint32_t id, uint32_t permissions,
 static void on_registry_remove(void *data, uint32_t id)
 {
     struct audio_state *st = data;
-    if (!st || !st->pw) return;
     if (st->test.stage != AUDIO_TEST_IDLE && st->test.target_id == id) st->test_done_pending = 1;
-    for (int i = 0; i < st->nnodes; i++) if (st->nodes[i].id == id) {
-        destroy_pw_bind(&st->nodes[i].pw);
+    struct audio_node *n = audio_find_node(st, id);
+    struct audio_device *d = audio_find_device(st, id);
+    int k = 0;
+    while (k < st->nlinks && st->links[k].id != id) k++;
+    if (n) {
+        destroy_pw_bind(&n->pw);
         audio_meta_target_set(st, id, NULL);
-        if (i + 1 < st->nnodes)
-            memmove(&st->nodes[i], &st->nodes[i + 1], (size_t)(st->nnodes - i - 1) * sizeof st->nodes[0]);
-        st->nnodes--;
-        st->dirty = 1;
-        return;
-    }
-    for (int i = 0; i < st->ndevices; i++) if (st->devices[i].id == id) {
-        destroy_pw_bind(&st->devices[i].pw);
-        if (i + 1 < st->ndevices)
-            memmove(&st->devices[i], &st->devices[i + 1], (size_t)(st->ndevices - i - 1) * sizeof st->devices[0]);
-        st->ndevices--;
-        st->dirty = 1;
-        return;
-    }
-    for (int i = 0; i < st->nlinks; i++) if (st->links[i].id == id) {
-        if (i + 1 < st->nlinks)
-            memmove(&st->links[i], &st->links[i + 1], (size_t)(st->nlinks - i - 1) * sizeof st->links[0]);
-        st->nlinks--;
-        st->dirty = 1;
-        return;
-    }
-    if (st->pw->meta_id && id == st->pw->meta_id) {
+        array_remove(st->nodes, &st->nnodes, (int)(n - st->nodes), sizeof *n);
+    } else if (d) {
+        destroy_pw_bind(&d->pw);
+        array_remove(st->devices, &st->ndevices, (int)(d - st->devices), sizeof *d);
+    } else if (k < st->nlinks) {
+        array_remove(st->links, &st->nlinks, k, sizeof st->links[0]);
+    } else if (st->pw->meta_id && id == st->pw->meta_id) {
         destroy_pw_bind(&st->pw->meta_bind);
         st->pw->meta_id = 0;
         st->nmeta_targets = 0;
         st->def_audio_sink[0] = st->def_cfg_sink[0] = '\0';
         st->def_audio_source[0] = st->def_cfg_source[0] = '\0';
-        st->dirty = 1;
+    } else {
+        return;
     }
+    st->dirty = 1;
 }
 
 static const struct pw_registry_events pw_reg_cbs = {
@@ -678,7 +650,6 @@ static void on_test_state(void *data, enum pw_stream_state old, enum pw_stream_s
 {
     struct audio_state *st = data;
     (void)old;
-    if (!st) return;
     if (state == PW_STREAM_STATE_ERROR) {
         base_copy_z(st->test_err, sizeof st->test_err, error && error[0] ? error : _("Speaker test stream error"));
         st->test.stage = AUDIO_TEST_IDLE;
@@ -689,7 +660,6 @@ static void on_test_state(void *data, enum pw_stream_state old, enum pw_stream_s
 static void on_test_process(void *data)
 {
     struct audio_state *st = data;
-    if (!st || !st->pw || !st->pw->test_stream) return;
     struct pw_buffer *b = pw_stream_dequeue_buffer(st->pw->test_stream);
     if (!b) return;
     struct spa_buffer *buf = b->buffer;
@@ -709,7 +679,6 @@ static void on_test_process(void *data)
 static void on_mon_process(void *data)
 {
     struct audio_state *st = data;
-    if (!st || !st->pw || !st->pw->mon_stream) return;
     struct pw_buffer *b = pw_stream_dequeue_buffer(st->pw->mon_stream);
     if (!b) return;
     struct spa_buffer *buf = b->buffer;
@@ -849,41 +818,11 @@ static int pw_set_default_impl(struct audio_state *st, enum audio_node_kind kind
     if (!st || !st->pw || !st->pw->meta_bind || !st->pw->meta_bind->proxy || !node_name || !node_name[0]) return -1;
     const char *key = kind == AUDIO_NODE_SINK ? "default.configured.audio.sink" :
                       kind == AUDIO_NODE_SOURCE ? "default.configured.audio.source" : NULL;
-    if (!key) return -1;
-    int r = -1;
-#ifdef CONFIG_JSONC
-    struct json_object *o = json_object_new_object();
-    struct json_object *v = o ? json_object_new_string(node_name) : NULL;
-    if (!o || !v) { json_object_put(o); json_object_put(v); return -1; }
-    json_object_object_add(o, "name", v);
-    r = pw_metadata_set_property((struct pw_metadata *)st->pw->meta_bind->proxy, PW_ID_CORE, key,
-                                 "Spa:String:JSON", json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
-    json_object_put(o);
-#else
-    char json[320];
-    size_t pos = base_copy_z(json, sizeof json, "{\"name\":\"");
-    for (const char *p = node_name; *p; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '"' || c == '\\') {
-            if (pos + 2 >= sizeof json) return -1;
-            json[pos++] = '\\';
-            json[pos++] = (char)c;
-        } else if (c < 0x20) {
-            int n = snprintf(json + pos, sizeof json - pos, "\\u%04x", c);
-            if (n < 0 || pos + (size_t)n >= sizeof json) return -1;
-            pos += (size_t)n;
-        } else {
-            if (pos + 1 >= sizeof json) return -1;
-            json[pos++] = (char)c;
-        }
-    }
-    if (pos + 3 > sizeof json) return -1;
-    json[pos++] = '"';
-    json[pos++] = '}';
-    json[pos] = '\0';
-    r = pw_metadata_set_property((struct pw_metadata *)st->pw->meta_bind->proxy, PW_ID_CORE, key,
-                                 "Spa:String:JSON", json);
-#endif
+    char name[1024], json[sizeof name + 16];
+    if (!key || spa_json_encode_string(name, (int)sizeof name, node_name) >= (int)sizeof name) return -1;
+    snprintf(json, sizeof json, "{\"name\":%s}", name);
+    int r = pw_metadata_set_property((struct pw_metadata *)st->pw->meta_bind->proxy, PW_ID_CORE, key,
+                                     "Spa:String:JSON", json);
     if (r < 0) return -1;
     pw_loop_iterate(st->pw->loop, 0);
     return 0;
@@ -927,27 +866,21 @@ static void pw_disconnect_impl(struct audio_state *st)
     if (pw) {
         pw_stream_stop_impl(st, 0);
         pw_stream_stop_impl(st, 1);
-    }
-    for (int i = 0; i < st->nnodes; i++) destroy_pw_bind(&st->nodes[i].pw);
-    for (int i = 0; i < st->ndevices; i++) destroy_pw_bind(&st->devices[i].pw);
-    if (pw) {
+        for (int i = 0; i < st->nnodes; i++) destroy_pw_bind(&st->nodes[i].pw);
+        for (int i = 0; i < st->ndevices; i++) destroy_pw_bind(&st->devices[i].pw);
         destroy_pw_bind(&pw->meta_bind);
-        pw->meta_id = 0;
         if (pw->registry) {
             spa_hook_remove(&pw->reg_listener);
             pw_proxy_destroy((struct pw_proxy *)pw->registry);
-            pw->registry = NULL;
         }
         if (pw->core) {
             spa_hook_remove(&pw->core_listener);
             pw_core_disconnect(pw->core);
-            pw->core = NULL;
         }
-        if (pw->ctx) { pw_context_destroy(pw->ctx); pw->ctx = NULL; }
+        if (pw->ctx) pw_context_destroy(pw->ctx);
         if (pw->loop) {
-            if (pw->loop_entered) { pw_loop_leave(pw->loop); pw->loop_entered = 0; }
+            pw_loop_leave(pw->loop);
             pw_loop_destroy(pw->loop);
-            pw->loop = NULL;
         }
         free(pw);
         st->pw = NULL;
@@ -986,7 +919,6 @@ static int pw_connect_impl(struct audio_state *st)
     const char *error;
     if (!(pw->loop = pw_loop_new(NULL))) goto system_error;
     pw_loop_enter(pw->loop);
-    pw->loop_entered = 1;
     if (!(pw->ctx = pw_context_new(pw->loop, NULL, 0))) goto system_error;
     if (!(pw->core = pw_context_connect(pw->ctx, NULL, 0))) {
         error = errno ? strerror(errno) : _("Audio service is not running");

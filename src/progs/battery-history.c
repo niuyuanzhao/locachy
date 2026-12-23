@@ -145,11 +145,10 @@ static int bat_append_tsv(const char *name, const char *text, size_t len, int64_
     return 0;
 }
 
-/* Append a batch of samples for pack_id in a single open/write/close. */
+/* Append a batch (count > 0) of samples for pack_id in a single open/write/close. */
 static int bat_append_samples_batch(const char *pack_id, const struct bat_sample *samples, int count)
 {
-    if (!bat_safe_name(pack_id) || (count > 0 && !samples)) return -1;
-    if (count <= 0) return 0;
+    if (!bat_safe_name(pack_id)) return -1;
     char buf[BAT_BUF_MAX * 96];
     size_t len = 0;
     int64_t last_ts = 0;
@@ -945,14 +944,12 @@ static bool update_charge_slot(struct slot_state *sl, const struct power_supply_
                 rc = sw_release_behaviour(b, have, &saved, path, plan.end >= 100);
                 if (!rc && plan.end >= 100 && ac->system == POWER_AC_ONLINE) actual = 100;
             } else {
-                int st = plan.start < 0 ? bat_default_start(plan.end) : plan.start;
-                if (st >= plan.end) st = plan.end - 1;
                 if (bat_probe_charge_behaviour(b, 1) != 0) {
                     rc = -1;
                 } else {
                     enum bat_charge_behaviour cur = b->charge_behaviour;
                     int pct = b->capacity_pct;
-                    if (pct >= plan.end || (pct > st && cur == BAT_BEHAV_INHIBIT)) {
+                    if (pct >= plan.end || (pct > plan.start && cur == BAT_BEHAV_INHIBIT)) {
                         if (cur != BAT_BEHAV_INHIBIT || !have) {
                             const char *pre = cur == BAT_BEHAV_INHIBIT ? "auto" : b->charge_behaviour_active;
                             struct charge_baseline w = { .start = -1, .end = -1 };
@@ -962,7 +959,7 @@ static bool update_charge_slot(struct slot_state *sl, const struct power_supply_
                                 (cur != BAT_BEHAV_INHIBIT && bat_write_charge_behaviour(b, BAT_BEHAV_INHIBIT) != 0))
                                 rc = -1;
                         }
-                    } else if (pct <= st || cur != BAT_BEHAV_AUTO) {
+                    } else if (pct <= plan.start || cur != BAT_BEHAV_AUTO) {
                         rc = sw_release_behaviour(b, have, &saved, path, 1);
                     }
                     if (!rc) actual = plan.end;
@@ -1071,7 +1068,9 @@ static int record_snapshot(enum snapshot_mode mode)
         if (slots[j].occupied) have_occupied++;
     int full = (mode != SNAPSHOT_TICK) || !daemon_mode || !have_occupied || last_full_scan_ts == 0 ||
                now_ts - last_full_scan_ts >= BAT_STATIC_REFRESH_SEC;
-    if (!full && power_supply_scan_ac(NULL, &ac, 0) == 0) {
+    struct power_supply_snapshot snap;
+    if (!full && power_supply_snapshot(NULL, 0, &snap, NULL, NULL) == 0) {
+        ac = snap.ac;
         for (int j = 0; j < nslots && !full; j++) {
             if (!slots[j].occupied) continue;
             live[nlive] = slots[j].dev;

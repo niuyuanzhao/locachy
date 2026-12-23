@@ -247,11 +247,6 @@ int jobs_running_cgroups_at(const char *root, int watchfd, int *id)
     return n;
 }
 
-int jobs_running_cgroups(int watchfd, int *id)
-{
-    return jobs_running_cgroups_at(JOBS_CGROUP, watchfd, id);
-}
-
 int jobs_read_kind_at(const char *dir, int id, char *out, size_t size)
 {
     if (!out || !size) { errno = EINVAL; return -1; }
@@ -268,11 +263,6 @@ int jobs_read_kind_at(const char *dir, int id, char *out, size_t size)
     if (k >= size) { errno = ENOSPC; return -1; }
     memcpy(out, line + 5, k + 1);
     return 0;
-}
-
-int jobs_read_kind(int id, char *out, size_t size)
-{
-    return jobs_read_kind_at(JOBS_DIR, id, out, size);
 }
 
 static const struct jobs_row *select_job(const struct jobs_row *rows, int n, unsigned policy)
@@ -295,7 +285,7 @@ int jobs_pending(struct jobs_row *running)
     int n = jobs_list(rows, JOBS_ROWS_MAX, why, sizeof why), pending = 0;
     if (n < 0) {
         int id;
-        n = jobs_running_cgroups(-1, &id);
+        n = jobs_running_cgroups_at(JOBS_CGROUP, -1, &id);
         if (running && id) *running = (struct jobs_row){ .id = id, .state = "running" };
         return n;
     }

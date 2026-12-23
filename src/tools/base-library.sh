@@ -163,6 +163,10 @@ pool_wait() {
 BASE_SEC="-ffunction-sections -fdata-sections"
 BASE_LTO="-flto=auto"
 BASE_LINK="-Wl,--gc-sections -Wl,--as-needed"
+# Extra compiler flags found by _base_musl_env for musl-gcc (e.g.
+# -fno-link-libatomic on GCC 16+ where musl-gcc.specs does not search the
+# directory holding libatomic_asneeded.a; set empty when not needed), and LTO.
+BASE_MUSL_FLAGS= BASE_MUSL_LTO=
 
 _base_pkg() { # DEFINE PKG...: DEFINE and the packages' flags, where all are installed
     _def=$1
@@ -290,8 +294,13 @@ _base_musl_env() {
     for _d in linux asm asm-generic drm sound; do
         ln -sfn "/usr/include/$_d" "$_dir/uapi/$_d" || return 1
     done
+    BASE_MUSL_FLAGS=
+    if ! printf 'int main(void){return 0;}\n' | "$@" -x c - -o "$_dir/lto-probe" >/dev/null 2>&1 &&
+        printf 'int main(void){return 0;}\n' | "$@" -fno-link-libatomic -x c - -o "$_dir/lto-probe" >/dev/null 2>&1; then
+        BASE_MUSL_FLAGS=-fno-link-libatomic
+    fi
     BASE_MUSL_LTO=$BASE_LTO
-    if ! printf 'int main(void){return 0;}\n' | "$@" $BASE_SEC $BASE_LTO -Wl,--gc-sections -x c - \
+    if ! printf 'int main(void){return 0;}\n' | "$@" $BASE_MUSL_FLAGS $BASE_SEC $BASE_LTO -Wl,--gc-sections -x c - \
         -o "$_dir/lto-probe" >"$_dir/lto-probe.log" 2>&1; then
         BASE_MUSL_LTO=
         echo "base-library.sh: musl-gcc does not link with LTO; the static binaries are built without it:" >&2
@@ -307,7 +316,7 @@ base_build_musl() { # OUT CC...
     rm -f "$_out"/musl/*.o "$_out/liblocachy-musl.a"
     _base_musl_env "$_out" "$@" || return 1
     pool_open "$_out/pool" || return 1
-    _base_archive musl "$_out/musl" "${BASE_MUSL_LTO:+gcc-}ar" "$_out/liblocachy-musl.a" "$@" $BASE_SEC $BASE_MUSL_LTO
+    _base_archive musl "$_out/musl" "${BASE_MUSL_LTO:+gcc-}ar" "$_out/liblocachy-musl.a" "$@" $BASE_MUSL_FLAGS $BASE_SEC $BASE_MUSL_LTO
 }
 
 # base_for_tests OUT: the glibc base library a test program links: the one
@@ -347,7 +356,7 @@ base_musl_for_tests() {
         _musl_lib=$1
     fi
     BASE_TEST_MUSL=$_musl_lib/liblocachy-musl.a
-    BASE_TEST_MUSL_CC="$_musl $BASE_SEC $BASE_MUSL_LTO"
+    BASE_TEST_MUSL_CC="$_musl $BASE_MUSL_FLAGS $BASE_SEC $BASE_MUSL_LTO"
     BASE_TEST_MUSL_LINK="-Wl,--gc-sections $BASE_TEST_MUSL"
 }
 

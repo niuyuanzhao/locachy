@@ -331,7 +331,7 @@ static void reset(void)
     output_pane = (struct ui_pane){ .hit = -1, .put = textsel_put };
     notice[0] = ssh[0] = history[0] = layout_table[0] = '\0';
     wipe_secrets();
-    child = (struct child){ .in = -1, .out = -1, .err = -1 };
+    child = (struct child){0};
     cols = 140; rows = 44; nevents = event_at = npointers = pointer_at = polls = resizing = 0;
     sensitive_shown = close_kept = 0;
     textsel_clear();
@@ -347,7 +347,7 @@ static void run(const char *name)
     assert(rescue_main() == 0);
     if (event_at < nevents && events[event_at] == WAIT_JOB && event_at + 1 == nevents) event_at++;
     assert(event_at == nevents);
-    assert(!child.pid && child.in < 0 && child.out < 0 && child.err < 0);
+    assert(!child.pid && helper.fd[0] < 0 && helper.fd[1] < 0 && helper.fd[2] < 0);
     assert(!secret[0] && !first_secret[0] && !child.input[0]);
     assert(!strcmp(state.state, "closed") && !state.active && done);
 }

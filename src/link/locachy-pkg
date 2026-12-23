@@ -46,6 +46,7 @@ LOCAL_DB = "/var/lib/pacman/local"
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
                 if d not in sys.path]
 import locachy_config  # noqa: E402
+import locachy_drivers  # noqa: E402
 import locachy_network  # noqa: E402
 import locachy_stack  # noqa: E402
 import locachy_transaction as state  # noqa: E402
@@ -72,21 +73,19 @@ load_installed_db = locachy_stack.load_local_db_graph
 
 def compute_closure(leaves, packages, provides_map, *, roots_only=False):
     """The KEEP set: (declared leaves installed, their dependency closure, both),
-    or (roots, header_or_None) with roots_only=True."""
+    or the roots alone, DKMS's kernel headers among them, with roots_only=True."""
     extra = [*(gpu_packages("vaapi") if "libva" in packages else ()),
              *module_gpu_packages(leaves), *machine_module_packages(leaves)]
     roots = set(leaves) | (set(extra) & set(packages))
-    header = None
-    if "dkms" in packages:
-        try:
-            header = selected_kernel() + "-headers"
-        except (OSError, ValueError):
-            pass
-    header = header if header in packages else None
+    kernels = {n for n in leaves if _KERNEL_RE.fullmatch(n)}  # each, for the one running may not be the one selected
+    try:
+        kernels.add(selected_kernel())
+    except (OSError, ValueError):
+        pass
+    headers = {f"{n}-headers" for n in kernels} & set(packages) if "dkms" in packages else set()
     if roots_only:
-        return roots, header
-    visited = locachy_stack.transitive_closure(roots, packages, provides_map,
-                                               extra_deps={"dkms": (header,)} if header else None)
+        return roots | headers
+    visited = locachy_stack.transitive_closure(roots, packages, provides_map, extra_deps={"dkms": headers})
     sel_installed = set(leaves) & set(packages)
     return sel_installed, visited - sel_installed, visited
 
@@ -273,8 +272,7 @@ def install_prepared(what, step, *args):
         return 0 if step(*args) else 1
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"locachy-pkg: {what} failed: {e}", file=sys.stderr)
-        rc = getattr(e, "returncode", 1) or 1
-        return rc if rc in (0, KEYS_REFUSED, PROVIDERS_NEEDED) else 1
+        return update_status(getattr(e, "returncode", 1) or 1)
 
 
 def declared_missing(installed):
@@ -325,6 +323,8 @@ def gpu_drivers(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
 
 def gpu_packages(kind, drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
     """This machine's packages of a gpu-drivers.json section for each GPU's kernel driver."""
+    if kind == "vulkan32" and not lsys.arch_info()["has_multilib"]:
+        return []
     all_tables = gpu_driver_table()
     table = all_tables.get(kind, {})
     wanted = dict.fromkeys(name for driver, _ in gpu_drivers(drm, pci) for name in table.get(driver, ()))
@@ -351,8 +351,10 @@ def module_gpu_packages(leaves):
 
 
 def machine_module_packages(leaves):
-    """Per-module hardware packages declared by the active machine profile."""
-    return locachy_upstream.machine_module_packages(module_definitions(), leaves, read_conf(RC_CONF))
+    """The active machine profile's hardware packages: per declared module, and what builds its driver packages."""
+    rc = read_conf(RC_CONF)
+    build = ["dkms", selected_kernel() + "-headers"] if locachy_drivers.named(rc) else []
+    return build + locachy_upstream.machine_module_packages(module_definitions(), leaves, rc)
 
 
 def needed_dkms_headers(repo_pkgs, aur_pkgs, installed=None):
@@ -462,7 +464,7 @@ def install_missing(missing, tracked, installed=()):
     if drivers and not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", *drivers]):
         return 1
     # Complete the repository ABI before compiling local/AUR packages.
-    if repo_pkgs and not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", *repo_pkgs]):
+    if repo_pkgs and not run_pacman(["pacman", "-S", "--needed", "--noconfirm", *lsys.assume_installed_args(), *repo_pkgs]):
         return 1
     if (missing_tracked := set(local_pkgs) & set(tracked)) and (
         rc := install_prepared("initial tracked install", install_tracked, missing_tracked)
@@ -489,8 +491,9 @@ def rebuild_dirty_tracked(tracked, first_install):
     return 0
 
 
-def cmd_sync(first_install=False, install=True):
-    """install=False is a removal's (cmd_remove): nothing is installed or built."""
+def cmd_sync(first_install=False, install=True, strict=False):
+    """install=False is a removal's (cmd_remove): nothing is installed or built.
+    strict: a driver package that failed fails the sync, once all else is done."""
     leaves = load_manifest()
     machine_pkgs = machine_module_packages(leaves)
     wanted_all = set(leaves) | set(machine_pkgs)
@@ -519,6 +522,9 @@ def cmd_sync(first_install=False, install=True):
         return 1
     if first_install and (rc := rebuild_dirty_tracked(tracked, True)):
         return rc
+    # DKMS is there by now, and not purged yet: built or removed here; a failure is said and stops nothing.
+    # Between a source update and its rebuild the machine data is still the old source's.
+    drivers = locachy_drivers.sync() if source_state() == "ready" else []
     sel_ins, dep_closure, keep = compute_closure(leaves, packages, provides_map)
     unmanaged = sorted(set(packages) - keep)
     for flag, label, group in (("--asexplicit", "declared leaves explicit", [p for p in sel_ins if p not in explicit_set]),
@@ -562,8 +568,10 @@ def cmd_sync(first_install=False, install=True):
         print(f"===> Removed; nothing installed (closure: {len(keep)}, drift: 0, declared but not installed: {len(final_missing)})")
         return 0
     if not final_unmanaged and not final_missing:
-        print(f"===> Fully converged! (leaves: {len(leaves)}, closure: {len(keep)}, drift: 0)")
-        return 0
+        print(f"===> Fully converged! (leaves: {len(leaves)}, closure: {len(keep)}, drift: 0)", flush=True)
+        if drivers:
+            print(f"locachy-pkg: driver packages failed: {'; '.join(drivers)}", file=sys.stderr)
+        return int(strict and bool(drivers))
     sys.stderr.write(f"locachy-pkg: sync warning: {len(final_missing)} missing, {len(final_unmanaged)} unmanaged\n")
     return 1
 
@@ -617,16 +625,32 @@ _KERNEL_RE = re.compile(r"linux(?:-[a-z0-9][a-z0-9+._-]*)?")
 
 
 def selected_kernel():
-    name = read_conf(RC_CONF).get("boot_kernel") or "linux-cachyos-bore"
+    name = read_conf(RC_CONF).get("boot_kernel") or lsys.arch_info()["default_kernel"]
     if not _KERNEL_RE.fullmatch(name) or name.endswith("-headers"):
         raise ValueError("boot_kernel is not a kernel package name")
     return name
 
 
 def kernel_packages():
-    """Repository kernels have a matching headers package; no module add-ons."""
-    names = set(subprocess.run(["pacman", "-Slq"], capture_output=True, text=True, timeout=20, check=True).stdout.splitlines())
-    return sorted(name for name in names if _KERNEL_RE.fullmatch(name) and name + "-headers" in names)
+    """Repository kernels with a matching headers package (no module add-ons) that can be installed beside
+    the selected one: kernels that conflict over one name (Arch Linux ARM's all provide linux) cannot."""
+    query = lambda *args: subprocess.run(["pacman", *args], capture_output=True, text=True, timeout=20, check=True,
+                                         env=dict(os.environ, LC_ALL="C")).stdout
+    names = set(query("-Slq").splitlines())
+    kernels = sorted(name for name in names if _KERNEL_RE.fullmatch(name) and name + "-headers" in names)
+    is_called, refuses, name = {}, {}, ""
+    for line in query("-Si", "--", *kernels).splitlines() if kernels else ():
+        field, _, value = (part.strip() for part in line.partition(":"))
+        values = set() if value == "None" else {locachy_stack.dep_name(word) for word in value.split()}
+        if field == "Name":
+            name = value
+        elif field == "Provides":
+            is_called[name] = {name, *values}
+        elif field == "Conflicts With":
+            refuses[name] = values
+    current = selected_kernel()
+    excludes = lambda one, other: refuses.get(one, set()) & is_called.get(other, {other})
+    return [k for k in kernels if k == current or not (excludes(k, current) or excludes(current, k))]
 
 
 def cmd_kernel(args):
@@ -646,9 +670,9 @@ def cmd_kernel(args):
             return cmd_install([old + "-headers"]) if args[1] == "on" else cmd_remove([old + "-headers"])
         name = args[1]
         if name not in kernel_packages():
-            raise ValueError(f"{name}: not an available kernel with matching headers")
+            raise ValueError(f"{name}: not an available kernel with matching headers that can be installed beside {old}")
         leaves, packages = load_manifest(), [name]
-        if old + "-headers" in leaves:
+        if old + "-headers" in leaves or "dkms" in machine_module_packages(leaves):
             packages.append(name + "-headers")
         elif name + "-headers" in leaves:
             # Revisiting a previously selected kernel must retain OFF.
@@ -1431,7 +1455,7 @@ def blocking_aur_packages(foreign, aur, local_owned, declared=(), *, target_vers
     blockers = {}
     if check_pacman and os.path.isdir(os.path.join(MERGED_DB, "sync")):
         cmd = ["pacman", "--dbpath", MERGED_DB, "--config", PACMAN_CONFIG,
-               "-Sup", "--noconfirm", "--assume-installed", "initramfs"]
+               "-Sup", "--noconfirm", *lsys.assume_installed_args()]
         if local_owned:
             cmd += ["--ignore", ",".join(sorted(local_owned))]
         cmd += [n for n in declared if PACKAGE_NAME.fullmatch(n)]
@@ -1577,9 +1601,8 @@ def plan(check_source=True, apps_commit=None):
                         if name in git_candidates:
                             entry["candidate"], prepared_locks[name] = git_candidates[name], git_locks[name]
                         prepared_recipes[name] = entry
-            roots = (compute_closure(load_manifest(MANIFEST), host, None, roots_only=True)
-                     if os.path.isfile(MANIFEST) else (None, None))
-            keep_roots = (roots[0] | {roots[1]}) - {None} if roots[0] is not None else None
+            keep_roots = (compute_closure(load_manifest(MANIFEST), host, None, roots_only=True)
+                          if os.path.isfile(MANIFEST) else None)
             prepared = helper_module("locachy_transaction").snapshot(
                 LOCAL_RECORDS, os.path.join(MERGED_DB, "sync"), PACMAN_CONFIG, transaction_host_hash(),
                 prepared_recipes, prepared_locks, test_source=SRC, keep_roots=keep_roots, missing=declared,
@@ -1725,11 +1748,15 @@ def print_plan(rows, checked):
                 print(fmts[kind](what, old, new) if kind in fmts else f"  {kind:<5} {what:<32} {old} -> {new}")
 
 
+def update_status(rc):
+    """A command's exit status as an update's: 0, the two a person decides on, else 1."""
+    return rc if rc in (0, KEYS_REFUSED, PROVIDERS_NEEDED) else 1
+
+
 def run(cmd, net=False, **kwargs):
     """Show the command and return its update status (in locachy-net with net)."""
     print("===> " + " ".join(cmd), flush=True)
-    rc = subprocess.run(in_net(cmd) if net else cmd, **kwargs).returncode
-    return rc if rc in (0, KEYS_REFUSED, PROVIDERS_NEEDED) else 1
+    return update_status(subprocess.run(in_net(cmd) if net else cmd, **kwargs).returncode)
 
 
 def install_tracked(missing):
@@ -1744,9 +1771,8 @@ def install_tracked(missing):
         aur = aur_versions(foreign) if foreign else {}
         blockers = blocking_aur_packages(foreign, aur, local_owned, target_versions=newest)
         prepared_aur = aur_snapshot_entries(blockers, installed, aur)
-    roots = (compute_closure(load_manifest(MANIFEST), selected, None, roots_only=True)
-             if os.path.isfile(MANIFEST) else (None, None))
-    keep_roots = (roots[0] | set(missing) | {roots[1]}) - {None} if roots[0] is not None else None
+    keep_roots = (compute_closure(load_manifest(MANIFEST), selected, None, roots_only=True) | set(missing)
+                  if os.path.isfile(MANIFEST) else None)
     ref = helper_module("locachy_transaction").snapshot(
         LOCAL_RECORDS, os.path.join(MERGED_DB, "sync"), PACMAN_CONFIG, transaction_host_hash(),
         candidates, pins, test_source=SRC, keep_roots=keep_roots, missing=None, aur=prepared_aur)
@@ -1815,6 +1841,15 @@ def _blocking_host_aur(mine, prepared):
     return {r[2] for r in mine if r[1] == "aur" and "(rebuild for " in r[4]}
 
 
+def apply_step(target, do, failed, label="", kept=""):
+    """One target of an Apply, done by do(), its start and its end said: its status (0: done), a failure noted in failed."""
+    print(f"===> {label or target}", flush=True)
+    if rc := do():
+        failed.append(target)
+    print(f"===> {label or target}: {'not done' + kept if rc else 'done'}", flush=True)
+    return rc or 0
+
+
 def apply_optional_host_aur(host_aur_names, failed):
     """Build non-blocking host AUR updates one by one so a single app failure never halts host/system updates."""
     if not host_aur_names:
@@ -1823,16 +1858,8 @@ def apply_optional_host_aur(host_aur_names, failed):
         ordered = helper_module("locachy_transaction").order_aur_names(host_aur_names, LOCAL_DB)
     except (AttributeError, OSError, ValueError, RuntimeError):
         ordered = sorted(set(host_aur_names))
-    status = 0
-    for pkg_name in ordered:
-        print(f"===> host AUR {pkg_name}", flush=True)
-        if rc := run([BUILD_TOOL, "-i", "-r", pkg_name]):
-            status = max(status, rc)
-            print(f"===> host AUR {pkg_name}: not done (previous installed version kept)", flush=True)
-            failed.append(pkg_name)
-        else:
-            print(f"===> host AUR {pkg_name}: done", flush=True)
-    return status
+    return max((apply_step(name, lambda: run([BUILD_TOOL, "-i", "-r", name]), failed,
+                           "host AUR " + name, " (previous installed version kept)") for name in ordered), default=0)
 
 
 def apply_target(t, rows):
@@ -1881,9 +1908,9 @@ def apply_target(t, rows):
                     if len(repo_updates) > 1 else [])
         if keyrings and len(keyrings) < len(repo_updates):
             print(f"===> host: keyring packages first ({' '.join(keyrings)})", flush=True)
-            if rc := run(["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", *keyrings], net=True):
+            if rc := run(["pacman", "-S", "--needed", "--noconfirm", *lsys.assume_installed_args(), *keyrings], net=True):
                 return rc
-        if rc := run(["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"], net=True):
+        if rc := run(["pacman", "-Su", "--noconfirm", *lsys.assume_installed_args()], net=True):
             return rc
         recipes, installed = local_recipes(build=False), local_packages(LOCAL_DB)
         local = {r[2] for r in mine if r[1] == "local"} | (
@@ -1951,28 +1978,21 @@ def apply_container_targets(container_order, rows, failed):
     limit = int(env_w) if env_w.isdigit() and int(env_w) >= 1 else max(1, min(4, (os.cpu_count() or 2) // 2))
     workers = min(len(isolated), limit)
     if workers > 1:
+        def result(res):
+            if res.stdout:
+                print(res.stdout, end="" if res.stdout.endswith("\n") else "\n", flush=True)
+            return update_status(res.returncode)
         print(f"===> building containers in parallel: {', '.join(isolated)}", flush=True)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {pool.submit(lsys.capture_command, ["/usr/local/bin/locachy-app", "build", target],
                                    merge=True, text=True, check=False, pass_fds=inherited_domain_fds()): target
                        for target in isolated}
             for future in as_completed(futures):
-                target, res = futures[future], future.result()
-                print(f"===> {target}", flush=True)
-                if res.stdout:
-                    print(res.stdout, end="" if res.stdout.endswith("\n") else "\n", flush=True)
-                if rc := (res.returncode if res.returncode in (0, KEYS_REFUSED, PROVIDERS_NEEDED) else 1):
-                    status = max(status, rc)
-                    failed.append(target)
-                print(f"===> {target}: {'not done' if rc else 'done'}", flush=True)
+                status = max(status, apply_step(futures[future], lambda: result(future.result()), failed))
         isolated.clear()
     # Host-mode containers mutate the real pacman DB; never run in the pool.
     for target in isolated + host:
-        print(f"===> {target}", flush=True)
-        if rc := run(["/usr/local/bin/locachy-app", "build", target]):
-            status = max(status, rc)
-            failed.append(target)
-        print(f"===> {target}: {'not done' if rc else 'done'}", flush=True)
+        status = max(status, apply_step(target, lambda: run(["/usr/local/bin/locachy-app", "build", target]), failed))
     return status
 
 
@@ -2318,19 +2338,13 @@ def cmd_apply(targets, after_source=False):
         for t in system_targets:
             if t not in targets_of(rows):
                 continue
-            print(f"===> {t}", flush=True)
-            if rc := apply_target(t, rows):
+            if rc := apply_step(t, lambda: apply_target(t, rows), failed):
                 status = max(status, rc)
-                failed.append(t)
-                print(f"===> {t}: not done", flush=True)
                 if t == "host":
                     print("===> stopping: LOCachy and container updates depend on the host", flush=True)
                     host_failed = True
                     break
-                if t == "apps":
-                    rows[:] = [r for r in rows if r[1:3] != ("rebuild", PRESET_REBUILD)]
-            else:
-                print(f"===> {t}: done", flush=True)
+                rows[:] = [r for r in rows if r[1:3] != ("rebuild", PRESET_REBUILD)]
         if not host_failed and "host" in order:
             host_rows = [r for r in rows if r[0] == "host"]
             blocking_host_aur = _blocking_host_aur(host_rows, getattr(rows, "prepared", None))
@@ -2346,12 +2360,8 @@ def cmd_apply(targets, after_source=False):
         planned = finished and not host_failed and "locachy" in order and "locachy" in targets_of(rows)
         if planned or ((on_host_root() or os.environ.get("LOCACHY_RESCUE_TARGET") == "1") and
                        lsys.read_text_or(BUILT_HOST_FILE) != host_hash()):
-            print("===> locachy", flush=True)
-            rc = apply_target("locachy", rows) if planned else int(not rebuild_locachy())
-            if rc:
-                status = max(status, rc)
-                failed.append("locachy")
-            print(f"===> locachy: {'not done' if rc else 'done'}", flush=True)
+            status = max(status, apply_step(
+                "locachy", lambda: apply_target("locachy", rows) if planned else int(not rebuild_locachy()), failed))
     print_update_state(started)
     system_failed = [t for t in failed if t in ("host", "locachy")]
     if system_failed:
@@ -2414,7 +2424,8 @@ def main():
     # aliases, handler, package-domain mutation, fixed (kind, arguments) job.
     routes = (
         (("status", "list", "check"), lambda a: cmd_status("--machine" in a), False, None),
-        (("sync",), lambda a: cmd_sync("--first-install" in a), True, ("pkg-sync", []) if not args else None),
+        (("sync",), lambda a: cmd_sync(first := "--first-install" in a, strict=not first), True,
+         ("pkg-sync", []) if not args else None),
         (("install", "add"), cmd_install, True, ("pkg-install", args)),
         (("remove", "uninstall"), cmd_remove, True, ("pkg-remove", args)),
         (("kernel",), cmd_kernel, args[:1] != ["list"],

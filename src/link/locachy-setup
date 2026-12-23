@@ -5,10 +5,12 @@
 #   locachy-setup status                  show current setup state
 #   locachy-setup debug-link on [ADDR [PORT [IFACE]]] reserve one debug port
 #   locachy-setup debug-link off          return the port to NetworkManager
+#   locachy-setup user-sudo               sudo for the user (uid 1000), if there is one (make.sh)
 set -euo pipefail
 
 RC=${LOCACHY_SETUP_RC:-/etc/locachy/rc.conf}
 NETWORK=${LOCACHY_NETWORK_CLIENT:-/usr/local/lib/locachy/network-client}
+SUDOERS=${LOCACHY_SETUP_SUDOERS:-/etc/sudoers.d/10-locachy-user}
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 config=$SCRIPT_DIR/locachy_config.py
@@ -33,6 +35,22 @@ PY
 }
 
 valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]; }
+
+# The user runs anything as root with their own password: the host's only way
+# to be root. A rule visudo refuses leaves the old one. (sudo reads no file
+# with a dot in its name: not the unfinished one.)
+user_sudo() {
+    local user new
+    user=$(getent passwd 1000 | cut -d: -f1) || true
+    [ -n "$user" ] || return 0
+    new=$(mktemp "$SUDOERS.XXXXXX") || return
+    printf 'Defaults env_keep += "COLORTERM LOCACHY_TTY_MODE"\n%s ALL=(ALL:ALL) ALL\n' "$user" >"$new"
+    chmod 0440 "$new"
+    if visudo -cf "$new" >/dev/null && mv -f "$new" "$SUDOERS"; then return; fi
+    rm -f "$new"
+    echo "locachy-setup: sudo for $user not set (the reason is above)" >&2
+    return 1
+}
 
 show_status() {
     local svc link_state="off" root_status debug_dev debug_mac
@@ -124,8 +142,9 @@ set_debug_link() {
 if [ $# -gt 0 ]; then
     case "$1" in
     status) show_status; exit 0 ;;
+    user-sudo) user_sudo; exit ;;
     debug-link) shift; set_debug_link "${1:-}" "${2:-}" "${3:-}" "${4:-}"; exit 0 ;;
-    *) echo "usage: locachy-setup [status | debug-link on|off]" >&2; exit 2 ;;
+    *) echo "usage: locachy-setup [status | debug-link on|off | user-sudo]" >&2; exit 2 ;;
     esac
 fi
 
@@ -154,6 +173,7 @@ elif [ -z "$current" ]; then
     useradd -u 1000 -m -G wheel,video,audio -s /bin/bash "$cuser"
     echo "Created user '$cuser'."
 fi
+user_sudo || true
 
 read -r -p "3. Password of '$cuser': [c]hange, or [k]eep current? [c/K]: " pmode
 [[ "${pmode:-k}" =~ ^[Cc]$ ]] && passwd "$cuser"

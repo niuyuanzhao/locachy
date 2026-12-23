@@ -1,13 +1,16 @@
-# /etc/pacman.d/hooks/90-locachy-boot.hook (make.sh): a new kernel, microcode
-# or systemd stub makes a new unified kernel image on the ESP (locachy-boot),
-# so that the kernel started has its modules.
+# /etc/pacman.d/hooks/90-locachy-boot.hook (make.sh): a new kernel (its
+# image beside its modules, or in /boot), DeviceTree, microcode or systemd stub
+# makes a new unified kernel image on the ESP (locachy-boot), so that the kernel
+# started has its modules.
 [Trigger]
 Type = Path
 Operation = Install
 Operation = Upgrade
 Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/modules/*/modules.order
+Target = boot/dtbs/*
 Target = boot/*-ucode.img
-Target = usr/lib/systemd/boot/efi/linuxx64.efi.stub
+Target = usr/lib/systemd/boot/efi/linux*.efi.stub
 
 [Action]
 Description = LOCachy: making the boot image (kernel, microcode, stub)...

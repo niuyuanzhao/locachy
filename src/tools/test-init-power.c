@@ -46,6 +46,7 @@ static int fixture_reboot(int);
 static ssize_t fixture_send(int, const void *, size_t, int);
 
 #define POWER_SUPPLY_CLASS supply_path
+#define CPU_SYSFS "cpus"
 #define JOBS_CGROUP job_path
 #define JOBS_DIR jobs_dir
 #define SLEEP_HOOK_DIR hook_dir
@@ -136,6 +137,7 @@ static ssize_t fixture_write(int fd, const void *p, size_t n)
 {
     assert(fd == STATE_FD && n == 3 && !memcmp(p, "mem", n));
     suspends++;
+    mono_ms += 3 * AGAIN_MS; /* awake: the lock, the hooks, the drivers (this clock stands while asleep) */
     if (short_sleep_write) return (ssize_t)n - 1;
     boot_s += 10;
     return (ssize_t)n;
@@ -143,7 +145,7 @@ static ssize_t fixture_write(int fd, const void *p, size_t n)
 static int fixture_close(int fd) { return fd == STATE_FD ? 0 : close(fd); }
 static int fixture_write_file(int dirfd, const char *path, const char *text)
 {
-    (void)dirfd;
+    if (!strncmp(path, CPU_SYSFS "/", sizeof CPU_SYSFS)) return base_write_file(dirfd, path, text);
     int fd = fixture_open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -1;
     size_t len = strlen(text);
@@ -155,6 +157,7 @@ static int fixture_write_file(int dirfd, const char *path, const char *text)
 }
 static int fixture_read_line(const char *path, char *out, size_t size)
 {
+    if (!strncmp(path, CPU_SYSFS "/", sizeof CPU_SYSFS)) return base_read_line(path, out, size);
     if (strcmp(path, "/sys/power/state")) { out[0] = '\0'; return errno = ENOENT, -1; }
     return snprintf(out, size, "%s", states);
 }
@@ -293,8 +296,26 @@ static void button_test(void)
     keyboard_action(KEYBOARD_PHYSICAL_POWER);
     assert(pending_sleep == SLEEP_REQUEST && reboots == 0);
     assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 1);
+    /* The press that woke it, reported once awake (cros_ec_keyb), whatever the
+     * button does; another within the second does not put the second off. */
+    strcpy(power_button, "poweroff");
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    strcpy(power_button, "sleep");
+    mono_ms += AGAIN_MS * 3 / 5;
     keyboard_action(KEYBOARD_PHYSICAL_POWER);
     assert(pending_sleep == SLEEP_NONE && suspends == 1 && reboots == 0);
+    mono_ms += AGAIN_MS * 2 / 5;
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(pending_sleep == SLEEP_REQUEST);
+    /* A sleep the kernel refused woke nothing: the next press counts at once. */
+    short_sleep_write = 1;
+    assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 2);
+    short_sleep_write = 0;
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(pending_sleep == SLEEP_REQUEST);
+    pending_sleep = SLEEP_NONE;
+    suspends = 1;
+    puts("PASS power button: the press that woke the machine is no new request; one second later a press counts");
 
     mono_ms += AGAIN_MS;
     strcpy(power_button, "ignore");
@@ -309,6 +330,8 @@ static void button_test(void)
     locker = (struct frame){ .ctl = -1 };
     locked = 0;
     starts = 0;
+    keyboard_action(KEYBOARD_PHYSICAL_POWER); /* the same press again (bounce) */
+    assert(!locked && !starts);
 
     mono_ms += AGAIN_MS;
     strcpy(power_button, "ask");
@@ -345,6 +368,70 @@ static void button_test(void)
     suspends = 1;
     reboots = 1;
     puts("PASS power button: sleep, ignore, lock, ask (stay/sleep/restart/poweroff), debounce, and poweroff paths");
+}
+
+/* Keep awake holds off only what idleness does: the power button's sleep and
+ * Home's go on as always, and it is still on after them. */
+static void keep_awake_test(void)
+{
+    static struct frame_packet ask = { .text = "sleep", .len = sizeof "sleep" - 1 };
+    keep_awake_set(1, "test");
+    mono_ms += AGAIN_MS;
+    strcpy(power_button, "sleep");
+    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    assert(pending_sleep == SLEEP_REQUEST);
+    assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 2);
+    dispatch(&home, &ask, DISPATCH_NORMAL);
+    assert(pending_sleep == SLEEP_REQUEST);
+    assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 3 && reboots == 1);
+    assert(keep_awake);
+    keep_awake_set(0, "test");
+    suspends = 1;
+    puts("PASS Keep awake: the power button and Home still put the machine to sleep, and it stays on after");
+}
+
+static void power_profile_test(void)
+{
+    /* A driver with energy preferences, one with every governor, one whose two governors are its own,
+     * one with the generic governors but schedutil: never held at its lowest clock. */
+    static const struct { const char *preferences, *governors; } cpu[] = {
+        { "default performance balance_performance balance_power power", "performance powersave" },
+        { NULL, "conservative ondemand powersave performance schedutil" }, { NULL, "performance powersave" },
+        { NULL, "powersave performance ondemand" },
+    };
+    static const struct { const char *profile, *want[4]; } cases[] = {
+        { "power", { "balance_power", "schedutil", "powersave", "ondemand" } },
+        { "performance", { "performance", "performance", "performance", "performance" } },
+        { "auto", { "balance_performance", "schedutil", "powersave", "ondemand" } }, /* no battery: as on AC */
+    };
+    char path[96], got[64];
+    assert(mkdir(CPU_SYSFS, 0700) == 0 && mkdir(CPU_SYSFS "/cpu9", 0700) == 0 && mkdir(CPU_SYSFS "/cpufreq", 0700) == 0);
+    for (int i = 0; i < 4; i++) {
+        snprintf(path, sizeof path, CPU_SYSFS "/cpu%d", i);
+        assert(mkdir(path, 0700) == 0);
+        snprintf(path, sizeof path, CPU_SYSFS "/cpu%d/cpufreq", i);
+        assert(mkdir(path, 0700) == 0);
+        const char *const files[][2] = {
+            { "energy_performance_available_preferences", cpu[i].preferences },
+            { "energy_performance_preference", cpu[i].preferences ? "default" : NULL },
+            { "scaling_available_governors", cpu[i].governors }, { "scaling_governor", "untouched" },
+        };
+        for (size_t f = 0; f < sizeof files / sizeof *files; f++) {
+            snprintf(path, sizeof path, CPU_SYSFS "/cpu%d/cpufreq/%s", i, files[f][0]);
+            if (files[f][1]) put_file(path, files[f][1]);
+        }
+    }
+    for (size_t c = 0; c < sizeof cases / sizeof *cases; c++) {
+        strcpy(power_profile, cases[c].profile);
+        apply_power_profile(0);
+        for (int i = 0; i < 4; i++) {
+            snprintf(path, sizeof path, CPU_SYSFS "/cpu%d/cpufreq/%s", i,
+                     cpu[i].preferences ? "energy_performance_preference" : "scaling_governor");
+            assert(base_read_line(path, got, sizeof got) > 0 && !strncmp(got, cases[c].want[i], strlen(cases[c].want[i])));
+        }
+        assert(base_read_line(CPU_SYSFS "/cpu0/cpufreq/scaling_governor", got, sizeof got) > 0 && !strcmp(got, "untouched"));
+    }
+    puts("PASS power profile: the energy preference where the driver has one, else a governor that follows the load (performance: full clock)");
 }
 
 static void socket_test(const char *job_events)
@@ -484,6 +571,8 @@ int main(int argc, char **argv)
     put_file(job_events, "populated 0\nfrozen 0\n");
     settings_test();
     button_test();
+    keep_awake_test();
+    power_profile_test();
     socket_test(job_events);
     boot_test();
     return 0;

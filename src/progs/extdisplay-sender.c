@@ -153,7 +153,16 @@ struct sender {
     char host_name[EXTDISPLAY_BROKER_HOST_NAME];
 };
 
-static int error(const char *reason) { fprintf(stderr, TAG ": %s\n", reason); return -1; }
+static int __attribute__((format(printf, 1, 2))) error(const char *format, ...)
+{
+    char reason[PATH_MAX + 256];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(reason, sizeof reason, format, args);
+    va_end(args);
+    fprintf(stderr, TAG ": %s\n", reason);
+    return -1;
+}
 
 static int tls_error(const char *operation)
 {
@@ -161,8 +170,7 @@ static int tls_error(const char *operation)
     char detail[192];
     if (code) ERR_error_string_n(code, detail, sizeof detail);
     else snprintf(detail, sizeof detail, "%s", errno ? strerror(errno) : "connection closed");
-    fprintf(stderr, TAG ": %s: %s\n", operation, detail);
-    return -1;
+    return error("%s: %s", operation, detail);
 }
 
 static int unsigned_arg(const char *text, unsigned min, unsigned max, unsigned *out)
@@ -216,7 +224,7 @@ static int connect_tcp(struct sender *s, const struct base_deadline *deadline)
 {
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV }, *list;
     int r = getaddrinfo(s->options.host, s->options.port, &hints, &list);
-    if (r) return error(gai_strerror(r));
+    if (r) return error("%s", gai_strerror(r));
     int saved = ECONNREFUSED;
     for (struct addrinfo *a = list; a && !s->stop && base_deadline_left_ms(deadline) > 0; a = a->ai_next) {
         int fd = socket(a->ai_family, a->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a->ai_protocol);
@@ -233,8 +241,7 @@ static int connect_tcp(struct sender *s, const struct base_deadline *deadline)
     }
     freeaddrinfo(list);
     if (s->fd >= 0) return 0;
-    if (!s->stop) fprintf(stderr, TAG ": cannot connect to %s: %s\n", s->options.host, strerror(saved));
-    return -1;
+    return s->stop ? -1 : error("cannot connect to %s: %s", s->options.host, strerror(saved));
 }
 
 static int connect_tls(struct sender *s)
@@ -349,10 +356,8 @@ static int store_credential(const struct sender *s, const struct extdisplay_pair
              conf_write_atomic(path, text, (size_t)n, 0600) == 0 ? 0 : -1;
     int saved = errno;
     OPENSSL_cleanse(text, sizeof text);
-    if (rc < 0)
-        fprintf(stderr, TAG ": cannot store the credential under %s: %s\n", s->options.peers,
-                saved == EINVAL ? "the peers directory must be an absolute path" : strerror(saved));
-    return rc;
+    return rc == 0 ? 0 : error("cannot store the credential under %s: %s", s->options.peers,
+                               saved == EINVAL ? "the peers directory must be an absolute path" : strerror(saved));
 }
 
 static int number(struct json_object *j, const char *name, double min, double max, double *out)
@@ -431,13 +436,9 @@ static int virtual_request(const char *operation, const char *name)
     char path[sizeof ((struct sockaddr_un *)0)->sun_path], request[64], reply[192];
     int n = snprintf(request, sizeof request, "%s %s", operation, name);
     if (base_runtime_socket("locachy-control.sock", path, sizeof path) < 0 ||
-        base_unix_exchange(path, request, (size_t)n, reply, sizeof reply, 1000) <= 0) {
-        fprintf(stderr, TAG ": %s: %s\n", operation, strerror(errno));
-        return -1;
-    }
-    if (!strcmp(reply, "ok") || !strncmp(reply, "ok ", 3)) return 0;
-    fprintf(stderr, TAG ": %s: %s\n", operation, reply);
-    return -1;
+        base_unix_exchange(path, request, (size_t)n, reply, sizeof reply, 1000) <= 0)
+        return error("%s: %s", operation, strerror(errno));
+    return !strcmp(reply, "ok") || !strncmp(reply, "ok ", 3) ? 0 : error("%s: %s", operation, reply);
 }
 
 static int wayland_dispatch(struct sender *s, const struct base_deadline *deadline)
@@ -453,7 +454,6 @@ static int wayland_dispatch(struct sender *s, const struct base_deadline *deadli
     return wl_display_dispatch_pending(d);
 }
 
-/* Both sync and output configuration report a result, indexed by event opcode. */
 static int wayland_result(const void *implementation, void *target, uint32_t opcode,
                           const struct wl_message *message, union wl_argument *args)
 {
@@ -462,6 +462,16 @@ static int wayland_result(const void *implementation, void *target, uint32_t opc
     int *done = wl_proxy_get_user_data(target);
     *done = results[opcode];
     return 0;
+}
+
+/* Both sync and output configuration report one of results, indexed by event
+ * opcode: that one, 0 without any by the deadline, or -1 if it cannot be heard. */
+static int wayland_await(struct sender *s, void *target, const int *results, const struct base_deadline *deadline)
+{
+    int done = 0;
+    if (wl_proxy_add_dispatcher(target, wayland_result, results, &done) < 0) return -1;
+    while (!done && base_deadline_left_ms(deadline) > 0 && wayland_dispatch(s, deadline) >= 0) {}
+    return done;
 }
 
 static void capture_ready(struct wl_capture *c, int resized)
@@ -499,15 +509,10 @@ static int open_desktop(struct sender *s)
     struct wl_registry *registry = wl_display_get_registry(w->display);
     if (!registry || wl_registry_add_listener(registry, &listener, w) < 0) return error("Cannot watch host Wayland globals");
     static const int synced[] = { 1 };
-    int done = 0;
     struct wl_callback *cb = wl_display_sync(w->display);
-    if (!cb) return error("Cannot synchronize with the host Wayland display");
-    if (wl_proxy_add_dispatcher((struct wl_proxy *)cb, wayland_result, synced, &done) < 0) {
-        wl_callback_destroy(cb);
-        return error("Cannot synchronize with the host Wayland display");
-    }
-    while (!done && base_deadline_left_ms(&d) > 0 && wayland_dispatch(s, &d) >= 0) {}
-    wl_callback_destroy(cb);
+    int done = cb ? wayland_await(s, cb, synced, &d) : -1;
+    if (cb) wl_callback_destroy(cb);
+    if (done < 0) return error("Cannot synchronize with the host Wayland display");
     if (!done || !w->shm || !w->seat || !w->sources || !w->copier ||
         !w->pointer_manager || !w->keyboard_manager || !w->heads.manager)
         return error("Host Wayland display lacks output management, output capture, or pinned virtual input");
@@ -531,7 +536,7 @@ static int open_desktop(struct sender *s)
             w->target = out;
             if (*w->virtual_name) {
                 static const int configured[] = { 1, -1, -1 };
-                int x = 0, y = 0, have = 0, cfg_done = 0;
+                int x = 0, y = 0, have = 0, built = 1;
                 for (struct wl_head *h = w->heads.first; h; h = h->next) {
                     /* EXTD outputs are session-owned virtual heads, not placement anchors. */
                     if (h == head || !h->enabled || !h->current || !strncmp(h->name, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN)) continue;
@@ -542,14 +547,10 @@ static int open_desktop(struct sender *s)
                 }
                 struct zwlr_output_configuration_v1 *cfg = zwlr_output_manager_v1_create_configuration(w->heads.manager, w->heads.serial);
                 if (!cfg) return error("Cannot create output configuration");
-                if (wl_proxy_add_dispatcher((struct wl_proxy *)cfg, wayland_result, configured, &cfg_done) < 0) {
-                    zwlr_output_configuration_v1_destroy(cfg);
-                    return error("Compositor did not apply the virtual output configuration");
-                }
                 for (struct wl_head *h = w->heads.first; h; h = h->next) {
                     if (!h->enabled && h != head) { zwlr_output_configuration_v1_disable_head(cfg, h->head); continue; }
                     struct zwlr_output_configuration_head_v1 *ch = zwlr_output_configuration_v1_enable_head(cfg, h->head);
-                    if (!ch) { cfg_done = -1; break; }
+                    if (!ch) { built = 0; break; }
                     /* The protocol requires accounting for every head; unspecified properties stay as they are. */
                     if (h != head) continue;
                     struct wl_head_mode *mode = h->modes;
@@ -562,17 +563,15 @@ static int open_desktop(struct sender *s)
                     zwlr_output_configuration_head_v1_set_transform(ch, WL_OUTPUT_TRANSFORM_NORMAL);
                     zwlr_output_configuration_head_v1_set_scale(ch, wl_fixed_from_double(s->scale));
                 }
-                if (!cfg_done) zwlr_output_configuration_v1_apply(cfg);
-                while (!cfg_done && base_deadline_left_ms(&d) > 0 && wayland_dispatch(s, &d) >= 0) {}
+                if (built) zwlr_output_configuration_v1_apply(cfg);
+                built = built && wayland_await(s, cfg, configured, &d) == 1;
                 zwlr_output_configuration_v1_destroy(cfg);
-                if (cfg_done != 1) return error("Compositor did not apply the virtual output configuration");
+                if (!built) return error("Compositor did not apply the virtual output configuration");
             }
             break;
         }
-        if (base_deadline_left_ms(&d) <= 0 || wayland_dispatch(s, &d) < 0) {
-            fprintf(stderr, TAG ": Wayland output %s did not become available\n", name);
-            return -1;
-        }
+        if (base_deadline_left_ms(&d) <= 0 || wayland_dispatch(s, &d) < 0)
+            return error("Wayland output %s did not become available", name);
     }
     if (!w->target) return error("Capture output was removed");
     struct wl_output *output = w->target->watch.snapshot.output;
@@ -1096,7 +1095,7 @@ static int session_loop(struct sender *s)
             struct pollfd p = { s->fd, s->write_wait, 0 };
             int left = base_deadline_left_ms(&d);
             if (left <= 0 || poll(&p, 1, left) <= 0)
-                return s->closing == PEER_CLOSING ? 0 : error(s->stop ? "Cannot flush release frame" : "Cannot flush closing frame");
+                return s->closing == PEER_CLOSING ? 0 : error("Cannot flush %s frame", s->stop ? "release" : "closing");
         }
     }
     (void)SSL_shutdown(s->ssl);
@@ -1116,8 +1115,7 @@ static int pair_write(struct sender *s, const char *json, const struct base_dead
         else if (wait_socket(s, s->fd, POLLOUT, deadline) < 0) break;
     }
     if (sent == n) return 0;
-    if (!s->stop) fprintf(stderr, TAG ": cannot send to the receiver: %s\n", strerror(errno));
-    return -1;
+    return s->stop ? -1 : error("cannot send to the receiver: %s", strerror(errno));
 }
 
 /* Read the next typed frame; report and consume refusals here. */
@@ -1138,7 +1136,7 @@ static struct json_object *pair_read(struct sender *s, const struct base_deadlin
             return NULL;
         } else if (!n || (n < 0 && errno != EAGAIN && errno != EINTR)) break;
         else if (n < 0 && wait_socket(s, s->fd, POLLIN, deadline) < 0) {
-            if (!s->stop) error(errno == ETIMEDOUT ? "The receiver did not answer the pairing in time" : strerror(errno));
+            if (!s->stop) error("%s", errno == ETIMEDOUT ? "The receiver did not answer the pairing in time" : strerror(errno));
             return NULL;
         }
     }
@@ -1146,7 +1144,7 @@ static struct json_object *pair_read(struct sender *s, const struct base_deadlin
     if (!o) error("The receiver sent an invalid pairing frame");
     else if (!strcmp(jobj_str_strict(o, "type"), "pair-refused")) {
         const char *reason = json_object_object_length(o) == 2 ? jobj_str_strict(o, "reason") : NULL;
-        error(reason && !strcmp(reason, "closed") ? "The pairing window on the receiver closed" :
+        error("%s", reason && !strcmp(reason, "closed") ? "The pairing window on the receiver closed" :
               reason && !strcmp(reason, "stale") ? "The receiver's pairing offer changed; use its current nonce" :
               reason && !strcmp(reason, "busy") ? "Another host is pairing; try again" :
               "The receiver refused the pairing for an unknown reason");
@@ -1236,7 +1234,7 @@ static int pair_offer(struct sender *s, unsigned char nonce[EXTDISPLAY_BROKER_NO
         l.port = ntohs(to->sin6_port);
     }
     if (list) freeaddrinfo(list);
-    if (!l.ifindex) return error("Pairing needs the receiver's link-local address and interface (fe80::...%IF), or --pair-nonce");
+    if (!l.ifindex) return error("Pairing needs the receiver's link-local address and interface (fe80::...%%IF), or --pair-nonce");
     avahi_set_log_function(avahi_quiet);
     AvahiSimplePoll *loop = avahi_simple_poll_new();
     AvahiServerConfig config;
@@ -1260,28 +1258,77 @@ static int pair_offer(struct sender *s, unsigned char nonce[EXTDISPLAY_BROKER_NO
     if (l.server) avahi_server_free(l.server);
     if (loop) avahi_simple_poll_free(loop);
     if (l.found || s->stop) return l.found ? 0 : -1;
-    fprintf(stderr, TAG ": cannot find the receiver's pairing offer on %s: %s\n", ifname,
-            !b ? (code ? avahi_strerror(code) : "DNS-SD lookup could not start") : l.failed ? "DNS-SD lookup failed" :
-            "no offer with pair=1 from that address; open pairing on the receiver");
-    return -1;
+    return error("cannot find the receiver's pairing offer on %s: %s", ifname,
+                 !b ? (code ? avahi_strerror(code) : "DNS-SD lookup could not start") : l.failed ? "DNS-SD lookup failed" :
+                 "no offer with pair=1 from that address; open pairing on the receiver");
+}
+
+/* The exchange with the receiver, and the credential stored. A wrong code
+ * shows in confirmV: close without sending pair-confirm. */
+static int pair_exchange(struct sender *s, struct extdisplay_pair_session *pair,
+                         const unsigned char share[EXTDISPLAY_PAIR_SHARE_BYTES])
+{
+    char text[EXTDISPLAY_PAIR_FRAME_MAX + 1], quoted[2 * EXTDISPLAY_BROKER_HOST_NAME + 2], nonce[2 * sizeof pair->nonce + 1];
+    char a[2 * EXTDISPLAY_PAIR_SHARE_BYTES + 1], b[2 * (EXTDISPLAY_PAIR_BOX_MAX + EXTDISPLAY_PAIR_TAG_BYTES) + 1];
+    unsigned char reply[EXTDISPLAY_PAIR_SHARE_BYTES + EXTDISPLAY_PAIR_CONFIRM_BYTES], confirm[EXTDISPLAY_PAIR_CONFIRM_BYTES];
+    struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + HELLO_MS };
+    if (connect_tcp(s, &deadline) < 0) return -1;
+    base_hex_encode(pair->nonce, sizeof pair->nonce, nonce);
+    base_hex_encode(share, EXTDISPLAY_PAIR_SHARE_BYTES, a);
+    snprintf(text, sizeof text, "{\"type\":\"pair\",\"n\":\"%s\",\"share\":\"%s\"}", nonce, a);
+    struct json_object *o = pair_write(s, text, &deadline) == 0 ? pair_read(s, &deadline) : NULL;
+    if (!o) return -1;
+    int r = !strcmp(jobj_str_strict(o, "type"), "pair-verify") && json_object_object_length(o) == 3 &&
+            extdisplay_pair_hex(o, "share", reply, EXTDISPLAY_PAIR_SHARE_BYTES) == 0 &&
+            extdisplay_pair_hex(o, "confirm", reply + EXTDISPLAY_PAIR_SHARE_BYTES, EXTDISPLAY_PAIR_CONFIRM_BYTES) == 0
+            ? extdisplay_pair_finish(pair, reply, confirm) : -1;
+    json_object_put(o);
+    if (r > 0) return error("The code did not match");
+    if (r < 0) return error("The receiver's pairing reply is invalid");
+    snprintf(text, sizeof text, "{\"name\":%s}",
+             extdisplay_pair_quote(s->host_name, quoted, sizeof quoted) == 0 ? quoted : "\"\"");
+    base_hex_encode(confirm, sizeof confirm, a);
+    if (extdisplay_pair_box(pair, 1, "pair-confirm", text, b, sizeof b) < 0) return error("Cannot seal the pairing name");
+    if (snprintf(text, sizeof text, "{\"type\":\"pair-confirm\",\"confirm\":\"%s\",\"box\":\"%s\"}", a, b) >= (int)sizeof text)
+        return error("Cannot encode a pairing frame");
+    if (pair_write(s, text, &deadline) < 0) return -1;
+    /* The receiver's person decides within its window. */
+    fputs(_("Waiting for the receiver to accept the pairing"), stderr);
+    fputc('\n', stderr);
+    deadline.at_ms = base_monotonic_ms() + (EXTDISPLAY_PAIR_SECONDS + 10) * 1000LL;
+    if (!(o = pair_read(s, &deadline))) return -1;
+    char plain[EXTDISPLAY_PAIR_BOX_MAX + 1];
+    int len = !strcmp(jobj_str_strict(o, "type"), "pair-done") && json_object_object_length(o) == 2
+              ? extdisplay_pair_box(pair, 0, "pair-done", jobj_str_strict(o, "box"), plain, sizeof plain) : -1;
+    json_object_put(o);
+    struct json_object *box = len > 0 ? jobj_parse_strict(plain, (size_t)len, 2, 1) : NULL;
+    const char *result = jobj_str_strict(box, "result");
+    struct extdisplay_pair_credential c = { 0 };
+    OPENSSL_cleanse(plain, sizeof plain);
+    if (result && !strcmp(result, "declined") && json_object_object_length(box) == 1)
+        r = error("The receiver refused the pairing");
+    else if (!result || strcmp(result, "paired") || extdisplay_pair_credential_parse(box, &c) < 0)
+        r = error("The receiver's pairing result is invalid");
+    else if ((r = store_credential(s, &c)) == 0) {
+        /* TRANSLATORS: %1$s is the receiver's name, %2$s the peer ID for --peer. */
+        printf(_("Paired with %1$s (peer %2$s)"), c.name, c.peer);
+        putchar('\n');
+    }
+    json_object_put(box);
+    OPENSSL_cleanse(&c, sizeof c);
+    return r;
 }
 
 /* --pair-code -: SPAKE2+ as the prover (extdisplay-pair.h), then the
  * credential stored where --peer reads it. The secret is derived (Argon2id)
- * before connecting. A wrong code shows in confirmV: close without sending
- * pair-confirm. */
+ * before connecting. */
 static int pair_with(struct sender *s)
 {
     char line[64] = "", code[EXTDISPLAY_PAIR_DIGITS + 1];
-    char text[EXTDISPLAY_PAIR_FRAME_MAX + 1], quoted[2 * EXTDISPLAY_BROKER_HOST_NAME + 2];
-    char a[2 * EXTDISPLAY_PAIR_SHARE_BYTES + 1], b[2 * (EXTDISPLAY_PAIR_BOX_MAX + EXTDISPLAY_PAIR_TAG_BYTES) + 1];
-    unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES], secret[EXTDISPLAY_PAIR_SECRET_MAX];
-    unsigned char share[EXTDISPLAY_PAIR_SHARE_BYTES], reply[EXTDISPLAY_PAIR_SHARE_BYTES + EXTDISPLAY_PAIR_CONFIRM_BYTES];
-    unsigned char confirm[EXTDISPLAY_PAIR_CONFIRM_BYTES];
+    unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES], secret[EXTDISPLAY_PAIR_SECRET_MAX], share[EXTDISPLAY_PAIR_SHARE_BYTES];
     struct extdisplay_pair_session pair = { 0 };
-    struct extdisplay_pair_credential c = { 0 };
     const char *why = extdisplay_pair_init();
-    if (why) return error(why);
+    if (why) return error("%s", why);
     if (s->options.peers[0] != '/') return error("--peers-dir must be an absolute path");
     if (!s->host_name[0] && !extdisplay_host_name(s->host_name, sizeof s->host_name))
         return error("No printable host name to pair as; use --name NAME");
@@ -1301,64 +1348,44 @@ static int pair_with(struct sender *s)
     int rc = n > 0 && extdisplay_pair_start(&pair, 1, secret, (size_t)n, nonce, NULL, share) == 0 ? 0 :
              error("Botan could not derive the pairing secret");
     OPENSSL_cleanse(secret, sizeof secret);
-    struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + HELLO_MS };
-    struct json_object *o = NULL;
-    if (!rc) rc = connect_tcp(s, &deadline);
-    if (!rc) {
-        char hex[2 * sizeof nonce + 1];
-        base_hex_encode(nonce, sizeof nonce, hex);
-        base_hex_encode(share, sizeof share, a);
-        snprintf(text, sizeof text, "{\"type\":\"pair\",\"n\":\"%s\",\"share\":\"%s\"}", hex, a);
-        rc = pair_write(s, text, &deadline);
-    }
-    if (!rc && !(o = pair_read(s, &deadline))) rc = -1;
-    if (!rc) {
-        int r = !strcmp(jobj_str_strict(o, "type"), "pair-verify") && json_object_object_length(o) == 3 &&
-                extdisplay_pair_hex(o, "share", reply, EXTDISPLAY_PAIR_SHARE_BYTES) == 0 &&
-                extdisplay_pair_hex(o, "confirm", reply + EXTDISPLAY_PAIR_SHARE_BYTES, EXTDISPLAY_PAIR_CONFIRM_BYTES) == 0
-                ? extdisplay_pair_finish(&pair, reply, confirm) : -1;
-        if (r > 0) rc = error("The code did not match");
-        else if (r < 0) rc = error("The receiver's pairing reply is invalid");
-        else {
-            snprintf(text, sizeof text, "{\"name\":%s}",
-                     extdisplay_pair_quote(s->host_name, quoted, sizeof quoted) == 0 ? quoted : "\"\"");
-            base_hex_encode(confirm, sizeof confirm, a);
-            rc = extdisplay_pair_box(&pair, 1, "pair-confirm", text, b, sizeof b) < 0 ? error("Cannot seal the pairing name") :
-                 snprintf(text, sizeof text, "{\"type\":\"pair-confirm\",\"confirm\":\"%s\",\"box\":\"%s\"}", a, b) >= (int)sizeof text
-                 ? error("Cannot encode a pairing frame") : pair_write(s, text, &deadline);
-        }
-    }
-    json_object_put(o);
-    o = NULL;
-    if (!rc) {
-        /* The receiver's person decides within its window. */
-        fputs(_("Waiting for the receiver to accept the pairing"), stderr);
-        fputc('\n', stderr);
-        deadline.at_ms = base_monotonic_ms() + (EXTDISPLAY_PAIR_SECONDS + 10) * 1000LL;
-        if (!(o = pair_read(s, &deadline))) rc = -1;
-        else {
-            char plain[EXTDISPLAY_PAIR_BOX_MAX + 1];
-            int len = !strcmp(jobj_str_strict(o, "type"), "pair-done") && json_object_object_length(o) == 2
-                      ? extdisplay_pair_box(&pair, 0, "pair-done", jobj_str_strict(o, "box"), plain, sizeof plain) : -1;
-            struct json_object *box = len > 0 ? jobj_parse_strict(plain, (size_t)len, 2, 1) : NULL;
-            const char *result = jobj_str_strict(box, "result");
-            OPENSSL_cleanse(plain, sizeof plain);
-            if (result && !strcmp(result, "declined") && json_object_object_length(box) == 1)
-                rc = error("The receiver refused the pairing");
-            else if (!result || strcmp(result, "paired") || extdisplay_pair_credential_parse(box, &c) < 0)
-                rc = error("The receiver's pairing result is invalid");
-            else if ((rc = store_credential(s, &c)) == 0) {
-                /* TRANSLATORS: %1$s is the receiver's name, %2$s the peer ID for --peer. */
-                printf(_("Paired with %1$s (peer %2$s)"), c.name, c.peer);
-                putchar('\n');
-            }
-            json_object_put(box);
-        }
-    }
-    json_object_put(o);
-    OPENSSL_cleanse(&c, sizeof c);
+    if (!rc) rc = pair_exchange(s, &pair, share);
     extdisplay_pair_end(&pair);
     return rc;
+}
+
+/* The PSK of --peer's record or of --code. */
+static int load_credentials(struct sender *s)
+{
+    const struct options *o = &s->options;
+    if (!o->peer) {
+        size_t len = strlen(o->code);
+        int r = extdisplay_broker_code_decode(o->code, len, s->credentials.psk);
+        OPENSSL_cleanse(o->code, len);
+        return r < 0 ? error("Pairing code must be a 26-symbol Base32 PSK") : 0;
+    }
+    /* Only an absent record permits the other layout, not a broken/denied record. */
+    static const char *const forms[] = { "%s/peers/%s.json", "%s/client/%s/peer.json" };
+    char path[PATH_MAX], text[8192];
+    int fd = -1;
+    for (size_t i = 0; i < COUNT(forms); i++) {
+        if ((size_t)snprintf(path, sizeof path, forms[i], o->peers, o->peer) >= sizeof path)
+            return error("Peer record path is too long");
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd >= 0 || errno != ENOENT) break;
+    }
+    if (fd < 0) return error("cannot open peer record %s: %s", path, strerror(errno));
+    ssize_t n = base_read_regular_fd(fd, text, sizeof text);
+    close(fd);
+    struct json_object *obj = n > 0 ? jobj_parse_strict(text, (size_t)n, 16, 1) : NULL;
+    OPENSSL_cleanse(text, sizeof text);
+    if (!obj) return error("Peer record is not readable JSON");
+    const char *identity = jobj_str_strict(obj, "extdisplay_identity");
+    const char *hex = jobj_str_strict(obj, "extdisplay_psk_hex");
+    int valid = identity && *identity && strlen(identity) <= PSK_MAX_IDENTITY_LEN &&
+                hex && base_hex_decode(hex, s->credentials.psk, sizeof s->credentials.psk) == 0;
+    if (hex) OPENSSL_cleanse((char *)hex, strlen(hex));
+    json_object_put(obj);
+    return valid ? 0 : error("Peer record needs an extended-display identity and a 16-byte hexadecimal PSK");
 }
 
 int main(int argc, char **argv)
@@ -1442,57 +1469,11 @@ int main(int argc, char **argv)
     }
     if (s.options.name && (s.options.pair || s.options.peers_given))
         base_copy_z(s.host_name, sizeof s.host_name, s.options.name);
-    if (s.options.pair) {
-        const int sigs[] = { SIGINT, SIGTERM };
-        s.sig = base_signalfd_open(sigs, COUNT(sigs), 1, NULL);
-        r = s.sig < 0 || signal(SIGPIPE, SIG_IGN) == SIG_ERR ? error("Cannot set up signal handling") : pair_with(&s);
-        goto done;
-    } else if (s.options.peer) {
-        char path[PATH_MAX], text[8192];
-        /* Only an absent record permits the other layout, not a broken/denied record. */
-        int fd = -1;
-        const char *const forms[] = { "%s/peers/%s.json", "%s/client/%s/peer.json" };
-        for (size_t i = 0; i < COUNT(forms); i++) {
-            if ((size_t)snprintf(path, sizeof path, forms[i], s.options.peers, s.options.peer) >= sizeof path) {
-                r = error("Peer record path is too long");
-                goto done;
-            }
-            fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-            if (fd >= 0 || errno != ENOENT) break;
-        }
-        if (fd < 0) {
-            fprintf(stderr, TAG ": cannot open peer record %s: %s\n", path, strerror(errno));
-            r = -1;
-        } else {
-            ssize_t n = base_read_regular_fd(fd, text, sizeof text);
-            close(fd);
-            struct json_object *obj = n > 0 ? jobj_parse_strict(text, (size_t)n, 16, 1) : NULL;
-            OPENSSL_cleanse(text, sizeof text);
-            if (!obj) r = error("Peer record is not readable JSON");
-            else {
-                const char *identity = jobj_str_strict(obj, "extdisplay_identity");
-                const char *hex = jobj_str_strict(obj, "extdisplay_psk_hex");
-                int valid = identity && *identity && strlen(identity) <= PSK_MAX_IDENTITY_LEN &&
-                    hex && base_hex_decode(hex, s.credentials.psk, sizeof s.credentials.psk) == 0;
-                if (hex) OPENSSL_cleanse((char *)hex, strlen(hex));
-                json_object_put(obj);
-                r = valid ? 0 : error("Peer record needs an extended-display identity and a 16-byte hexadecimal PSK");
-            }
-        }
-    } else {
-        size_t len = strlen(s.options.code);
-        r = extdisplay_broker_code_decode(s.options.code, len, s.credentials.psk);
-        OPENSSL_cleanse(s.options.code, len);
-        if (r < 0) error("Pairing code must be a 26-symbol Base32 PSK");
-    }
-    if (r == 0) {
-        const int sigs[] = { SIGINT, SIGTERM };
-        s.sig = base_signalfd_open(sigs, COUNT(sigs), 1, NULL);
-        if (s.sig < 0 || signal(SIGPIPE, SIG_IGN) == SIG_ERR) r = error("Cannot set up signal handling");
-        else if (connect_tls(&s) == 0) r = session_loop(&s);
-        else r = -1;
-    }
-done:;
+    const int sigs[] = { SIGINT, SIGTERM };
+    s.sig = base_signalfd_open(sigs, COUNT(sigs), 1, NULL);
+    if (s.sig < 0 || signal(SIGPIPE, SIG_IGN) == SIG_ERR) r = error("Cannot set up signal handling");
+    else if (s.options.pair) r = pair_with(&s);
+    else r = load_credentials(&s) < 0 || connect_tls(&s) < 0 ? -1 : session_loop(&s);
     struct desktop *w = &s.wl;
     release_input(&s, (uint32_t)base_monotonic_ms());
     if (w->display) {
@@ -1507,16 +1488,6 @@ done:;
         }
         (void)wl_display_flush(w->display);
         wl_display_disconnect(w->display);
-        while (w->heads.first) {
-            struct wl_head *h = w->heads.first;
-            w->heads.first = h->next;
-            while (h->modes) {
-                struct wl_head_mode *mode = h->modes;
-                h->modes = mode->next;
-                free(mode);
-            }
-            free(h);
-        }
         if (*w->virtual_name) (void)virtual_request("virtual-remove", w->virtual_name);
     }
     xkb_state_unref(w->keysym_state);

@@ -22,7 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "control-center.h"
 #include "file-io.h"
 #include "internal.h"
 #include "panel.h"
@@ -30,14 +32,11 @@
 #include "periph.h"
 #include "psf.h"
 
-/* A Terminus font as the bar draws it: glyphs, count, bytes and row_bytes as
- * psf_load read them, w and h drawn (each font pixel mag x mag). */
+/* A Terminus font as the bar draws it: as psf_load read it, but w and h as
+ * drawn (each font pixel mag x mag); psf.glyphs NULL when it is not there. */
 struct panel_font {
     int size, loaded, mag;
-    uint8_t *data;
-    const uint8_t *glyphs;
-    uint32_t count, w, h, bytes, row_bytes;
-    struct psf_unimap uni;
+    struct psf_font psf;
 #ifdef CONFIG_FREETYPE
     int ft_px; /* wide characters' size; 0: none */
 #endif
@@ -55,31 +54,27 @@ const struct panel_font *panel_font(int height, int bold)
         struct panel_font *f = &fonts[k];
         if (!f->loaded) {
             char path[256];
-            struct psf_font p;
             f->loaded = 1;
             f->size = psf_terminus_px(k / 2);
             f->mag = f->size > 32 ? 2 : 1;
             snprintf(path, sizeof path, BASE_FONT_DIR "/ter-u%02d%c.psf", f->size / f->mag, (k % 2) ? 'b' : 'n');
-            if (!psf_load(path, &p)) {
-                f->data = p.data; f->glyphs = p.glyphs; f->count = p.count;
-                f->w = p.w * (uint32_t)f->mag; f->h = p.h * (uint32_t)f->mag;
-                f->bytes = p.bytes; f->row_bytes = p.row_bytes; f->uni = p.uni;
-            } else {
-                f->glyphs = NULL;
+            if (!psf_load(path, &f->psf)) {
+                f->psf.w *= (uint32_t)f->mag;
+                f->psf.h *= (uint32_t)f->mag;
             }
 #ifdef CONFIG_FREETYPE
-            if (f->glyphs && font_mono_set()) f->ft_px = (int)(f->h > 16 ? f->h - 2 : f->h - 1);
+            if (f->psf.glyphs && font_mono_set()) f->ft_px = (int)(f->psf.h > 16 ? f->psf.h - 2 : f->psf.h - 1);
 #endif
         }
-        if (f->glyphs) return f;
+        if (f->psf.glyphs) return f;
     }
     return NULL;
 }
 
 void panel_font_size(const struct panel_font *f, int *w, int *h)
 {
-    *w = f ? (int)f->w : 0;
-    *h = f ? (int)f->h : 0;
+    *w = f ? (int)f->psf.w : 0;
+    *h = f ? (int)f->psf.h : 0;
 }
 
 void panel_fill(uint32_t *px, int w, int h, int stride, int x0, int y0, int bw, int bh, uint32_t argb)
@@ -100,7 +95,7 @@ void panel_outline(uint32_t *px, int w, int h, int stride, int x, int y, int bw,
 size_t panel_text_cut(const char *s, int width, const struct panel_font *f)
 {
     const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s), *cut = p;
-    int cells = f ? width / (int)f->w : 0, used = 0;
+    int cells = f ? width / (int)f->psf.w : 0, used = 0;
     while (p < end) {
         int w = base_unicode_char_cells(base_utf8_decode(&p, end));
         if (used + w > cells) break;
@@ -114,8 +109,8 @@ void panel_text_fit(char *out, size_t size, const char *s, int width, const stru
 {
     base_copy_z(out, size, s);
     if (!f || panel_text_width(s, f) <= width) return;
-    const char *more = psf_glyph(&f->uni, f->count, 0x2026, 0) != PSF_NO_GLYPH ? "\xe2\x80\xa6" : "..";
-    int room = width - (more[0] == '.' ? 2 : 1) * (int)f->w;
+    const char *more = psf_glyph(&f->psf.uni, f->psf.count, 0x2026, 0) != PSF_NO_GLYPH ? "\xe2\x80\xa6" : "..";
+    int room = width - (more[0] == '.' ? 2 : 1) * (int)f->psf.w;
     snprintf(out, size, "%.*s%s", (int)panel_text_cut(s, room, f), s, room > 0 ? more : "");
 }
 
@@ -123,15 +118,15 @@ int panel_text_width(const char *s, const struct panel_font *f)
 {
     if (!f) return 0;
     int cells = base_utf8_cells(s, BASE_UTF8_TOLERANT);
-    return cells > INT_MAX / (int)f->w ? INT_MAX : cells * (int)f->w;
+    return cells > INT_MAX / (int)f->psf.w ? INT_MAX : cells * (int)f->psf.w;
 }
 
 void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char *s,
                 uint32_t fg, uint32_t bg, const struct panel_font *f)
 {
     if (!f) return;
-    const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s), *fglyphs = f->glyphs;
-    const uint32_t fw = f->w, fh = f->h, fbytes = f->bytes, frow = f->row_bytes;
+    const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s), *fglyphs = f->psf.glyphs;
+    const uint32_t fw = f->psf.w, fh = f->psf.h, fbytes = f->psf.bytes, frow = f->psf.row_bytes;
     const int fmag = f->mag > 0 ? f->mag : 1;
     while (p < end && x < w) {
         uint32_t cp = base_utf8_decode(&p, end);
@@ -153,7 +148,7 @@ void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char
         if (x >= 0) {
             if (wide) /* The PSF loop below covers one cell; the second one is the bar's background. */
                 panel_fill(px, w, h, stride, x + (int)fw, y, (int)fw, (int)fh, bg);
-            const uint8_t *g = fglyphs + (uint64_t)psf_glyph(&f->uni, f->count, wide ? '?' : cp, 1) * fbytes;
+            const uint8_t *g = fglyphs + (uint64_t)psf_glyph(&f->psf.uni, f->psf.count, wide ? '?' : cp, 1) * fbytes;
             if (y < h && y + (int)fh > 0) {
                 int y0 = y < 0 ? 0 : y, y1 = y + (int)fh < h ? y + (int)fh : h;
                 int span = w - x < (int)fw ? w - x : (int)fw;
@@ -248,6 +243,7 @@ void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char
         base_status_fields(&s->status_fields);
         s->have_status = 1;
         base_tablet_state(TABLET_STATE, &s->tablet_capable, &s->tablet_on);
+        s->awake_on = access(KEEP_AWAKE_STATE, F_OK) == 0;
         s->osk_state = panel_osk_state;
         /* The keyboard's and rotation's shortcuts belong to tablet mode, as
          * Windows shows its touch keyboard button in tablet posture; an osk
@@ -324,13 +320,16 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         uint32_t notes_bg = s->notes_open ? acc_bg :
                             s->notes_critical ? theme_argb(THEME_WARNING, 0xFFFFD17Au) :
                             s->notes_unread > 0 && !s->notes_dnd ? acc_bg : ctrl_bg;
+        /* While Keep awake is on, the closed Control Center's button names it, lit. */
+        int awake = s->awake_on && !s->cc_open, cc_lit = s->awake_on || s->cc_open;
         const struct { const char *label; int visible, at_right; enum panel_block id; uint32_t fg, bg; } btns[] = {
             /* TRANSLATORS: status bar button: return to Home; keep short. */
             { C_("nav", "Home"), s->tablet_on && s->can_home, 0, PANEL_BLOCK_HOME, fg, ctrl_bg },
             /* TRANSLATORS: status bar button: close focused window/program; keep short. */
             { _("Close"), s->tablet_on && s->can_close, 0, PANEL_BLOCK_CLOSE, fg, ctrl_bg },
-            /* TRANSLATORS: top bar button: opens/closes Control Center; keep very short. */
-            { C_("panel", "Ctrl"), s->can_cc, 1, PANEL_BLOCK_CC, s->cc_open ? on_acc : fg, s->cc_open ? acc_bg : ctrl_bg },
+            /* TRANSLATORS: top bar button: opens/closes Control Center; "Awake" while Keep awake is on; keep very short. */
+            { awake ? C_("panel", "Awake") : C_("panel", "Ctrl"), s->can_cc, 1, PANEL_BLOCK_CC,
+              cc_lit ? on_acc : fg, cc_lit ? acc_bg : ctrl_bg },
             { notes_lbl, s->can_notes, 1, PANEL_BLOCK_NOTES, notes_fg, notes_bg },
         };
         for (size_t i = 0; i < sizeof btns / sizeof *btns; i++) {

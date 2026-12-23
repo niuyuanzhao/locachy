@@ -4,8 +4,8 @@
 #
 # Runs unprivileged on Linux using an unshared user+mount namespace (with
 # fixture cgroup files and a fake QMP server in place of QEMU) plus real
-# qemu-img overlay creation and, when /dev/kvm is accessible, real
-# qemu-system-x86_64 argv acceptance checks.
+# qemu-img overlay creation and, when /dev/kvm is accessible, argv acceptance
+# checks with this architecture's real QEMU.
 set -euo pipefail
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 if [ "$(uname -s)" != Linux ]; then
@@ -190,6 +190,10 @@ else:
     stop_ev.wait(timeout=30)
 PY
 chmod 755 "$out/fake-qmp-vm.py"
+# As a custom VM's QEMU it has the name of x86-64's, so the guest is a PC wherever this
+# runs: Test F is about a PC's devices, BIOS and Hyper-V flags. test-vm.py has each
+# architecture's argv, Test H this machine's own QEMU.
+ln -sf fake-qmp-vm.py "$out/qemu-system-x86_64"
 
 cat >"$out/fake-helper.py" <<'PY'
 #!/usr/bin/env python3
@@ -839,7 +843,7 @@ setup_cg linuxvm
 # Mount a clean tmpfs on /run/pulse inside this unshared mount namespace to test both states.
 mount -t tmpfs tmpfs /run
 mkdir -p /run/pulse/restricted
-LOCACHY_QEMU_BIN="$out/fake-qmp-vm.py" LOCACHY_VIRTIOFSD="$out/fake-helper.py" \
+LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" LOCACHY_VIRTIOFSD="$out/fake-helper.py" \
     expect_refused linuxvm "needs the sound server"
 python3 -I - /run/pulse/restricted/native <<'PY'
 import socket, sys
@@ -851,7 +855,7 @@ PY
 export TEST_VM_LOG="$run_root/linuxvm.ev"
 export TEST_VM_ENV="$run_root/linuxvm.env.json"
 : >"$TEST_VM_LOG"
-LOCACHY_QEMU_BIN="$out/fake-qmp-vm.py" LOCACHY_VIRTIOFSD="$out/fake-helper.py" \
+LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" LOCACHY_VIRTIOFSD="$out/fake-helper.py" \
     app start linuxvm >"$run_root/linuxvm.out" 2>&1 &
 start_pid=$!
 for _ in $(seq 1 150); do
@@ -895,7 +899,7 @@ setup_cg winvm
 export TEST_VM_LOG="$run_root/winvm.ev"
 export TEST_VM_ENV="$run_root/winvm.env.json"
 : >"$TEST_VM_LOG"
-LOCACHY_QEMU_BIN="$out/fake-qmp-vm.py" LOCACHY_SWTPM="$out/fake-helper.py" \
+LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" LOCACHY_SWTPM="$out/fake-helper.py" \
     app start winvm >"$run_root/winvm.out" 2>&1 &
 start_pid=$!
 for _ in $(seq 1 150); do
@@ -951,7 +955,7 @@ setup_cg winnoiso
 export TEST_VM_LOG="$run_root/winnoiso.ev"
 export TEST_VM_ENV="$run_root/winnoiso.env.json"
 : >"$TEST_VM_LOG"
-LOCACHY_QEMU_BIN="$out/fake-qmp-vm.py" LOCACHY_SWTPM="$out/fake-helper.py" \
+LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" LOCACHY_SWTPM="$out/fake-helper.py" \
     app start winnoiso >"$run_root/winnoiso.out" 2>&1 &
 start_pid=$!
 for _ in $(seq 1 150); do
@@ -983,7 +987,7 @@ start_vm() {
     export TEST_VM_LOG="$run_root/$name.ev" TEST_VM_ENV="$run_root/$name.env.json"
     : >"$TEST_VM_LOG"
     rm -f "$TEST_VM_ENV"
-    env "$@" LOCACHY_QEMU_BIN="$out/fake-qmp-vm.py" LOCACHY_SWTPM="$out/fake-helper.py" \
+    env "$@" LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" LOCACHY_SWTPM="$out/fake-helper.py" \
         bash "$src/link/locachy-app" start "$name" >"$run_root/$name.out" 2>&1 &
     start_pid=$!
     for _ in $(seq 1 150); do
@@ -1153,7 +1157,7 @@ network="0"
 EOF
 setup_cg helperfail
 : >"$run_root/helper.log"
-if TEST_HELPER_LOG="$run_root/helper.log" LOCACHY_QEMU_BIN="$out/fake-qmp-vm.py" LOCACHY_SWTPM="$out/fake-helper.py" \
+if TEST_HELPER_LOG="$run_root/helper.log" LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" LOCACHY_SWTPM="$out/fake-helper.py" \
     LOCACHY_VIRTIOFSD="$run_root/tools/fail-helper" app start helperfail >"$run_root/helperfail.out" 2>&1; then
     fail "a VM whose virtiofsd does not start must not start"
 else
@@ -1323,7 +1327,20 @@ else
 fi
 
 # --- Test H: Real QEMU/KVM argv + QMP stop/cont/quit acceptance (headless) ---
-if command -v qemu-system-x86_64 >/dev/null 2>&1 && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+qemu=$(python3 -IB "$src/link/locachy_sys.py" arch qemu_bin)
+real=0
+if command -v "$qemu" >/dev/null 2>&1 && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    # A machine without a BIOS starts no guest without its UEFI, vm_uefi="0" or not.
+    real=$(python3 -IB - "$src/link" "$qemu" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import locachy_vm as vm
+print(int(vm.GUESTS[vm.guest_arch(sys.argv[2])["arch"]]["bios"] or bool(vm.find_ovmf_pair(qemu_bin=sys.argv[2])[0])))
+PY
+)
+    [ "$real" = 1 ] || echo "SKIP: real $qemu argv checks: the UEFI firmware (edk2) its guests start with is not installed"
+fi
+if [ "$real" = 1 ]; then
     export TEST_CLIP_LOG="$run_root/realqemu.clip"
     : >"$TEST_CLIP_LOG"
     cat >"$run_root/conf/realqemu.conf" <<EOF
@@ -1365,14 +1382,14 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
 PY
         rq_rc=0; wait "$rq_pid" || rq_rc=$?
         if [ "$rq_rc" -eq 0 ]; then
-            pass "real qemu-system-x86_64 + KVM accepts declarative Windows argv (hv-* + NVMe) and QMP stop/cont/quit"
+            pass "real $qemu + KVM accepts declarative Windows argv (its CPU flags + NVMe) and QMP stop/cont/quit"
         else
-            fail "real qemu-system-x86_64 (Windows) exited $rq_rc after QMP quit: $(if [ -r "$run_root/realqemu.out" ]; then cat "$run_root/realqemu.out"; fi)"
+            fail "real $qemu (Windows) exited $rq_rc after QMP quit: $(if [ -r "$run_root/realqemu.out" ]; then cat "$run_root/realqemu.out"; fi)"
         fi
     else
         kill "$rq_pid" 2>/dev/null || true
         wait "$rq_pid" 2>/dev/null || true
-        fail "real qemu-system-x86_64 (Windows) did not open QMP socket: $(cat "$run_root/realqemu.out" 2>/dev/null || true)"
+        fail "real $qemu (Windows) did not open QMP socket: $(cat "$run_root/realqemu.out" 2>/dev/null || true)"
     fi
 
     cat >"$run_root/conf/reallinux.conf" <<EOF
@@ -1411,14 +1428,14 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
 PY
         rl_rc=0; wait "$rl_pid" || rl_rc=$?
         if [ "$rl_rc" -eq 0 ]; then
-            pass "real qemu-system-x86_64 + KVM accepts declarative Linux argv (virtio-blk iothread io_uring + virtio-net)"
+            pass "real $qemu + KVM accepts declarative Linux argv (virtio-blk iothread io_uring + virtio-net)"
         else
-            fail "real qemu-system-x86_64 (Linux) exited $rl_rc after QMP quit: $(if [ -r "$run_root/reallinux.out" ]; then cat "$run_root/reallinux.out"; fi)"
+            fail "real $qemu (Linux) exited $rl_rc after QMP quit: $(if [ -r "$run_root/reallinux.out" ]; then cat "$run_root/reallinux.out"; fi)"
         fi
     else
         kill "$rl_pid" 2>/dev/null || true
         wait "$rl_pid" 2>/dev/null || true
-        fail "real qemu-system-x86_64 (Linux) did not open QMP socket: $(cat "$run_root/reallinux.out" 2>/dev/null || true)"
+        fail "real $qemu (Linux) did not open QMP socket: $(cat "$run_root/reallinux.out" 2>/dev/null || true)"
     fi
 
     # Supplied installer and virtio-win CDs, the drivers seed on usb-storage
@@ -1475,16 +1492,16 @@ PY
         if [ "$rw_ok" != 0 ]; then kill "$rw_pid" 2>/dev/null || true; fi
         rw_rc=0; wait "$rw_pid" || rw_rc=$?
         if [ "$rw_ok" = 0 ] && [ "$rw_rc" -eq 0 ]; then
-            pass "real qemu-system-x86_64 + KVM accepts the supplied installer and virtio-win CDs, the usb-storage drivers seed, virtio-blk and virtio-net (query-block: cd0 cd1 drv0 hd0)"
+            pass "real $qemu + KVM accepts the supplied installer and virtio-win CDs, the usb-storage drivers seed, virtio-blk and virtio-net (query-block: cd0 cd1 drv0 hd0)"
         elif [ "$rw_ok" != 0 ]; then
-            fail "real qemu-system-x86_64 (Windows, supplied ISOs) lacks a drive in query-block"
+            fail "real $qemu (Windows, supplied ISOs) lacks a drive in query-block"
         else
-            fail "real qemu-system-x86_64 (Windows, supplied ISOs) exited $rw_rc after QMP quit: $(if [ -r "$run_root/realwinauto.out" ]; then cat "$run_root/realwinauto.out"; fi)"
+            fail "real $qemu (Windows, supplied ISOs) exited $rw_rc after QMP quit: $(if [ -r "$run_root/realwinauto.out" ]; then cat "$run_root/realwinauto.out"; fi)"
         fi
     else
         kill "$rw_pid" 2>/dev/null || true
         wait "$rw_pid" 2>/dev/null || true
-        fail "real qemu-system-x86_64 (Windows, supplied ISOs) did not open QMP socket: $(cat "$run_root/realwinauto.out" 2>/dev/null || true)"
+        fail "real $qemu (Windows, supplied ISOs) did not open QMP socket: $(cat "$run_root/realwinauto.out" 2>/dev/null || true)"
     fi
 fi
 

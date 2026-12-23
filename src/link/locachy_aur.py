@@ -370,7 +370,7 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
         for name, fields in sorted(local.items()):
             show_keys(name, [name], fields, fields)
             for kind in DEP_FIELDS:
-                for dep in fields.get(kind, []) + fields.get(kind + "_x86_64", []):
+                for dep in fields.get(kind, []) + fields.get(f"{kind}_{os.uname().machine}", []):
                     dep_bare = dependency_name(dep)
                     if dep_bare not in recipes and dep_bare not in aliases and not pacman_found("-Sp", dep, view):
                         roots.setdefault(dep, set()).add(name)

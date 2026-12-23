@@ -7,6 +7,19 @@
 - **Security & Privacy → Screen Locking → Auto-lock** controls idle locking and the lock before lid sleep or critical-battery hibernation. Its saved idle delay is `lock_after`, ten minutes by default; `0` disables only idle-triggered locking. After an idle lock, **Unlock without password within** (`lock_grace`, 5 seconds by default; `0` asks immediately) lets input unlock without authentication. It does not apply to the lock key, lid, sleep, critical-battery or high-threat lock. The delays remain configured when Auto-lock is off. High threat refuses the off setting and disables the grace.
 - **Power & Battery → Display → Automatic display-off** controls only blanking the displays. `auto_blank="1"` enables it; missing or `0` means off. `blank_after` is the independently stored delay in minutes, from 1 to 60 (default 5). Invalid/missing values use the default, not zero. Changing or disabling the timer does not discard the stored delay.
 - The two idle deadlines are independent. Input wakes the display but does not authenticate or unlock a locked session. Display-off does not suspend the machine or alter brightness, lid behaviour, or a manual lock request. Existing Wayland idle inhibitors keep both shared-desktop timers off while their work continues.
+- **Brightness** never goes below 1 % (or one step, on a panel with fewer than 100), whichever way it is set: keys, the Control Center, Settings, or the level restored at boot. A PWM backlight at its lowest step can be as good as dark. As in gnome-settings-daemon, 0 is allowed only on a `raw` backlight with fewer than 99 steps; the backlight a machine profile names (`backlight_hidraw`) also goes down to 0. The level is kept as a percentage in `/var/lib/locachy/brightness`; a 0 kept by an older version comes back as 1 %.
+
+## Keep awake
+
+**Keep awake** in the Control Center keeps the screen on, as `caffeinate` does on macOS. While it is on, the screen does not turn off by itself and does not lock by itself. This applies at Home, on the shared desktop and in direct framebuffer programs. The Control Center's button in the top bar (**Ctrl**) is then lit and reads **Awake** while the Control Center is closed.
+
+- The machine never goes to sleep because nobody uses it, with or without Keep awake. It sleeps when you or a program ask for it (the power button, Home's sleep), and when the lid closes with no other screen connected, on mains power too. At `battery_critical` percent or less it hibernates, or powers off, only while the battery is discharging. Keep awake changes none of these.
+- For one second after waking, the power button does nothing. The press that woke the machine is reported by some keyboard controllers only once it is awake, and would put it back to sleep, or do whatever else `power_button` says.
+- **Lock** works as always. If you lock the screen yourself, the lock screen stays lit too.
+- It stays on until you turn it off or the machine starts again. An update that replaces process 1 in place does not end it.
+- Turning it off starts both idle timers again from zero. It cannot be changed while the screen is locked.
+- Process 1 keeps the state. The file `/run/locachy/keep-awake` exists while it is on. A program asks for a change by sending `keep-awake` with `on`, `off` or `toggle` on its control link.
+- To hide the button, turn **Keep awake** off under **Settings → Appearance & Apps → Control Center → Control center items**, or remove `awake` from `control_center_items` ([Control Center](TABLET.md#shared-control-center-control_center_items)). If you changed that list before Keep awake existed, the button is not in it; turn it on there.
 
 ## Output ownership
 
@@ -19,15 +32,19 @@ While labwc owns DRM, its trusted `labwc-control` uses the compositor's output-p
 Both are rc.conf keys, written by make.sh only in an old rc.conf that lacks them:
 
 - `power_profile` (**Settings: Power & Battery**): `auto` (battery power saving,
-  AC balanced; the default), `power`, `balanced` or `performance`. It is meant to
-  set the CPU energy preference and the ACPI platform profile.
+  AC balanced; the default), `power`, `balanced` or `performance`. It sets the
+  CPU's energy preference, or its frequency governor when the driver has none,
+  and the ACPI platform profile.
 - `zram`: `"1"` (the default) keeps compressed swap in RAM on `/dev/zram0`, above
   the disk swap, when the machine has at least 512 MiB of RAM; `"0"` turns it
   off. It is turned off before hibernation, so the hibernation image goes to the
   disk swap (`teardown_zram_swap` in `init/init.c`).
 
 Status: `init/init.c` applies `power_profile` (`apply_power_profile`). It writes
-the CPU `energy_performance_preference` (intel_pstate or amd_pstate) and the ACPI
+the CPU `energy_performance_preference` (intel_pstate or amd_pstate), for a CPU
+without one its `scaling_governor` (`performance` for that profile, else
+`schedutil`, or `ondemand` where that is not offered, or `powersave` where the
+driver has only its own two), and the ACPI
 `platform_profile` when the setting changes and on an AC/battery change, and
 re-applies it on SIGHUP. Not verified on hardware yet.
 
@@ -101,4 +118,4 @@ name in the directory that takes precedence over it.
 
 ## Check
 
-`tools/test-init-screen.c` covers independent deadlines, failure without a timer spin, waking the direct path, preserving an active extdisplay session, compositor-owned output, and a late auto-lock request when Auto-lock is off. `tools/test-screen-power.sh` covers restoring only the lessor's display-power changes without changing leases or waking an output that was already off. The labwc test path covers private seat messages and supported output-power protocol behavior; a device-free pass does not replace physical-panel acceptance.
+`tools/test-init-screen.c` covers independent deadlines, failure without a timer spin, waking the direct path, preserving an active extdisplay session, compositor-owned output, a late auto-lock request when Auto-lock is off, and Keep awake against both idle timers. `tools/test-init-lock.c`, `tools/test-init-power.c` and `tools/test-init-reexec.c` cover Keep awake with a requested lock, a requested sleep and the replacement of process 1. `tools/test-screen-power.sh` covers restoring only the lessor's display-power changes without changing leases or waking an output that was already off. The labwc test path covers private seat messages and supported output-power protocol behavior. None of these tests uses a real screen, so they do not show how an actual panel behaves.

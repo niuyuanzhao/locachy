@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-19 10:14-0500\n"
+"POT-Creation-Date: 2026-12-22 14:24+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -170,6 +170,16 @@ msgid ""
 "Bluetooth power switch, paired device quick connect, and Bluetooth manager."
 msgstr ""
 
+#: base/control-center-items.c base/control-center.c
+msgid "Keep awake"
+msgstr ""
+
+#: base/control-center-items.c
+msgid ""
+"Keep the screen on: no automatic display-off or lock until turned off or the "
+"next start."
+msgstr ""
+
 #: base/control-center-items.c
 msgid "Lock screen"
 msgstr ""
@@ -227,14 +237,6 @@ msgid "Control Center"
 msgstr ""
 
 #: base/control-center.c
-msgid "Mute"
-msgstr ""
-
-#: base/control-center.c
-msgid "Unmute"
-msgstr ""
-
-#: base/control-center.c
 #, c-format
 msgid "Volume Muted · %s"
 msgstr ""
@@ -251,6 +253,14 @@ msgstr ""
 #: base/control-center.c
 #, c-format
 msgid "Volume %d%%"
+msgstr ""
+
+#: base/control-center.c
+msgid "Mute"
+msgstr ""
+
+#: base/control-center.c
+msgid "Unmute"
 msgstr ""
 
 #: base/control-center.c progs/mixer.c
@@ -305,6 +315,10 @@ msgid "BT on"
 msgstr ""
 
 #: base/control-center.c
+msgid "Awake on"
+msgstr ""
+
+#: base/control-center.c
 msgid "Connect"
 msgstr ""
 
@@ -312,7 +326,7 @@ msgstr ""
 msgid "Disconnect"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center.c progs/settings.c
 msgid "Lock"
 msgstr ""
 
@@ -520,7 +534,12 @@ msgstr ""
 msgid "Close"
 msgstr ""
 
-#. TRANSLATORS: top bar button: opens/closes Control Center; keep very short.
+#. TRANSLATORS: top bar button: opens/closes Control Center; "Awake" while Keep awake is on; keep very short.
+#: base/panel.c
+msgctxt "panel"
+msgid "Awake"
+msgstr ""
+
 #: base/panel.c
 msgctxt "panel"
 msgid "Ctrl"
@@ -602,7 +621,6 @@ msgstr ""
 msgid "Bat: --"
 msgstr ""
 
-#. TRANSLATORS: status bar: keep short.
 #: base/status.c
 msgid "Vol: --"
 msgstr ""
@@ -695,17 +713,11 @@ msgstr ""
 msgid "Bat: %d%%"
 msgstr ""
 
-#. TRANSLATORS: status bar: keep short.
-#: base/status.c
-msgid "Mic --"
-msgstr ""
-
 #: base/status.c
 #, c-format
 msgid "Vol: %d%%"
 msgstr ""
 
-#. TRANSLATORS: status bar: keep short.
 #: base/status.c
 #, c-format
 msgid "Vol: MUTE(%d%%)"
@@ -730,6 +742,10 @@ msgstr ""
 #: base/status.c
 #, c-format
 msgid "Mic muted"
+msgstr ""
+
+#: base/status.c
+msgid "Mic --"
 msgstr ""
 
 #. TRANSLATORS: status bar: keep short.
@@ -847,6 +863,10 @@ msgid "Copied %d line: %.*s ..."
 msgid_plural "Copied %d lines: %.*s ..."
 msgstr[0] ""
 msgstr[1] ""
+
+#: base/ui-app.c progs/installer.c progs/packages.c progs/rescue.c
+msgid "F1: help"
+msgstr ""
 
 #: base/ui-app.c progs/installer.c
 #, c-format
@@ -1173,12 +1193,12 @@ msgstr ""
 
 #: base/update-state.c
 #, c-format
-msgid "kernel %s installed (running %s)"
+msgid "service %s changed (it does not restart while you work)"
 msgstr ""
 
 #: base/update-state.c
 #, c-format
-msgid "service %s changed (it does not restart while you work)"
+msgid "kernel %s installed (running %s)"
 msgstr ""
 
 #: base/update-state.c
@@ -2339,16 +2359,6 @@ msgstr ""
 
 #: progs/drives.c
 #, c-format
-msgid "%s is in use"
-msgstr ""
-
-#: progs/drives.c
-#, c-format
-msgid "%s was not ejected"
-msgstr ""
-
-#: progs/drives.c
-#, c-format
 msgid "Files on it are open in %s."
 msgstr ""
 
@@ -2376,6 +2386,16 @@ msgstr ""
 
 #: progs/drives.c
 msgid "The device can be removed now."
+msgstr ""
+
+#: progs/drives.c
+#, c-format
+msgid "%s is in use"
+msgstr ""
+
+#: progs/drives.c
+#, c-format
+msgid "%s was not ejected"
 msgstr ""
 
 #: progs/edit-actions.inc progs/view.c
@@ -2967,21 +2987,6 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: progs/edit-filesearch-ui.inc
-msgid "Results"
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc progs/search.c progs/view.c
-msgid "Searching..."
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc
-#, c-format
-msgid "%.*s: %zu match"
-msgid_plural "%.*s: %zu matches"
-msgstr[0] ""
-msgstr[1] ""
-
-#: progs/edit-filesearch-ui.inc
 msgid "Next page"
 msgstr ""
 
@@ -2996,6 +3001,21 @@ msgstr ""
 #: progs/edit-filesearch-ui.inc
 msgid "Toggle all checked"
 msgstr ""
+
+#: progs/edit-filesearch-ui.inc
+msgid "Results"
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc progs/search.c progs/view.c
+msgid "Searching..."
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc
+#, c-format
+msgid "%.*s: %zu match"
+msgid_plural "%.*s: %zu matches"
+msgstr[0] ""
+msgstr[1] ""
 
 #: progs/edit-filesearch-ui.inc
 msgid "Start a Find in Files search first."
@@ -3101,15 +3121,15 @@ msgid "Open Documents"
 msgstr ""
 
 #: progs/edit-filesearch.c
+msgid "Cannot permanently switch file search to uid 1000"
+msgstr ""
+
+#: progs/edit-filesearch.c
 msgid "Search result limit reached (100000 matches / 64 MiB)"
 msgstr ""
 
 #: progs/edit-filesearch.c progs/edit-search.c
 msgid "No memory"
-msgstr ""
-
-#: progs/edit-filesearch.c
-msgid "Cannot permanently switch file search to uid 1000"
 msgstr ""
 
 #: progs/edit-filesearch.c
@@ -3284,6 +3304,23 @@ msgstr ""
 msgid "Language request failed"
 msgstr ""
 
+#: progs/edit-language.inc
+#, c-format
+msgid "%s%s (disabled: %s)"
+msgstr ""
+
+#: progs/edit-language.inc progs/edit.c
+msgid "Error"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Info"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Warning"
+msgstr ""
+
 #. TRANSLATORS: Keep key names as is.
 #: progs/edit-language.inc
 msgid "Enter/Tab: insert   F1: selected documentation   Esc: cancel"
@@ -3346,6 +3383,36 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
+msgid "Cannot overwrite %s: %s."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Cannot overwrite %s: it is a folder."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Cannot overwrite %s: it is open with unsaved changes."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Cannot rename onto %s: it is a folder."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Cannot replace %s: %s."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Cannot replace %s: it is open with unsaved changes."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
 msgid "Cannot rename %s: %s."
 msgstr ""
 
@@ -3376,37 +3443,7 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot overwrite %s: it is a folder."
-msgstr ""
-
-#: progs/edit-language.inc
-#, c-format
-msgid "Cannot rename onto %s: it is a folder."
-msgstr ""
-
-#: progs/edit-language.inc
-#, c-format
 msgid "Cannot create %s: it is open with unsaved changes."
-msgstr ""
-
-#: progs/edit-language.inc
-#, c-format
-msgid "Cannot overwrite %s: it is open with unsaved changes."
-msgstr ""
-
-#: progs/edit-language.inc
-#, c-format
-msgid "Cannot replace %s: it is open with unsaved changes."
-msgstr ""
-
-#: progs/edit-language.inc
-#, c-format
-msgid "Cannot overwrite %s: %s."
-msgstr ""
-
-#: progs/edit-language.inc
-#, c-format
-msgid "Cannot replace %s: %s."
 msgstr ""
 
 #: progs/edit-language.inc
@@ -3570,11 +3607,6 @@ msgid "Symbol Outline"
 msgstr ""
 
 #: progs/edit-language.inc
-#, c-format
-msgid "%s%s (disabled: %s)"
-msgstr ""
-
-#: progs/edit-language.inc
 msgid "Code Actions / Quick Fix"
 msgstr ""
 
@@ -3664,18 +3696,6 @@ msgstr ""
 
 #: progs/edit-language.inc
 msgid "No diagnostics."
-msgstr ""
-
-#: progs/edit-language.inc progs/edit.c
-msgid "Error"
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "Info"
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "Warning"
 msgstr ""
 
 #: progs/edit-language.inc
@@ -3815,14 +3835,6 @@ msgid "Language server initialization timed out"
 msgstr ""
 
 #: progs/edit-lsp.c
-msgid "LSP event queue limit exceeded"
-msgstr ""
-
-#: progs/edit-lsp.c
-msgid "Polling language server failed"
-msgstr ""
-
-#: progs/edit-lsp.c
 msgid "LSP header exceeds limit"
 msgstr ""
 
@@ -3847,7 +3859,11 @@ msgid "Invalid or excessively nested JSON-RPC value"
 msgstr ""
 
 #: progs/edit-lsp.c
-msgid "Language server stdin closed"
+msgid "LSP event queue limit exceeded"
+msgstr ""
+
+#: progs/edit-lsp.c
+msgid "Polling language server failed"
 msgstr ""
 
 #: progs/edit-lsp.c
@@ -3856,6 +3872,10 @@ msgstr ""
 
 #: progs/edit-lsp.c
 msgid "Language server exited unexpectedly"
+msgstr ""
+
+#: progs/edit-lsp.c
+msgid "Language server stdin closed"
 msgstr ""
 
 #: progs/edit-lsp.c
@@ -3997,20 +4017,20 @@ msgid "A session name must contain 1 to 128 UTF-8 bytes."
 msgstr ""
 
 #: progs/edit-session-ui.inc
-msgid "Delete saved session"
-msgstr ""
-
-#: progs/edit-session-ui.inc
-msgid "Switch session"
-msgstr ""
-
-#: progs/edit-session-ui.inc
 #, c-format
 msgid "Could not list session '%s': %s."
 msgstr ""
 
 #: progs/edit-session-ui.inc
 msgid "No saved sessions"
+msgstr ""
+
+#: progs/edit-session-ui.inc
+msgid "Delete saved session"
+msgstr ""
+
+#: progs/edit-session-ui.inc
+msgid "Switch session"
 msgstr ""
 
 #: progs/edit-session-ui.inc
@@ -4514,25 +4534,6 @@ msgid ""
 msgstr ""
 
 #: progs/edit.c
-msgid "&Discard"
-msgstr ""
-
-#: progs/edit.c
-msgid "&Save"
-msgstr ""
-
-#: progs/edit.c
-#, c-format
-msgid ""
-"The document \"%s\" has been modified.\n"
-"Do you want to save your changes or discard them?"
-msgstr ""
-
-#: progs/edit.c
-msgid "Close Document"
-msgstr ""
-
-#: progs/edit.c
 msgid "&Ignore Changes"
 msgstr ""
 
@@ -4567,6 +4568,18 @@ msgstr ""
 msgid ""
 "The document \"%s\" has been modified. Do you want to save your changes or "
 "discard them?"
+msgstr ""
+
+#: progs/edit.c
+msgid "&Discard"
+msgstr ""
+
+#: progs/edit.c
+msgid "&Save"
+msgstr ""
+
+#: progs/edit.c
+msgid "Close Document"
 msgstr ""
 
 #: progs/edit.c
@@ -4753,6 +4766,10 @@ msgid "The sender handshake or the stream failed."
 msgstr ""
 
 #: progs/extdisplay.c
+msgid "The pairing helper stopped"
+msgstr ""
+
+#: progs/extdisplay.c
 msgid "The transport is not a local stream from the broker."
 msgstr ""
 
@@ -4772,10 +4789,6 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "The decoder worker could not be started."
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "The pairing helper stopped"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5524,7 +5537,8 @@ msgid "Ctrl+Q: quit"
 msgstr ""
 
 #. TRANSLATORS: Esc is the Esc key; keep it.
-#: progs/files.c progs/firmware.c progs/home.c progs/settings.c
+#: progs/files.c progs/firmware.c progs/home.c progs/settings-power.inc
+#: progs/settings.c
 msgid "Esc: back"
 msgstr ""
 
@@ -5832,10 +5846,6 @@ msgstr ""
 msgid "Only files in the home folder can be dragged to other programs."
 msgstr ""
 
-#: progs/files.c
-msgid "The drag to other programs could not start."
-msgstr ""
-
 #. TRANSLATORS: %s lists the shared folder names, e.g. "Documents Downloads Drives".
 #: progs/files.c
 #, c-format
@@ -5850,6 +5860,10 @@ msgstr ""
 msgid ""
 "The document service could not offer the files outside the shared folders "
 "(%s): the drag did not start."
+msgstr ""
+
+#: progs/files.c
+msgid "The drag to other programs could not start."
 msgstr ""
 
 #: progs/files.c
@@ -7000,11 +7014,6 @@ msgstr ""
 
 #: progs/firmware.c
 msgid "i: import"
-msgstr ""
-
-#: progs/firmware.c progs/installer.c progs/mixer.c progs/packages.c
-#: progs/rescue.c
-msgid "F1: help"
 msgstr ""
 
 #: progs/firmware.c
@@ -8240,12 +8249,12 @@ msgstr ""
 msgid "The installation downloads its packages: it needs the network."
 msgstr ""
 
-#: progs/installer.c
-msgid "not connected"
-msgstr ""
-
 #: progs/installer.c progs/settings-power.inc
 msgid "Now"
+msgstr ""
+
+#: progs/installer.c
+msgid "not connected"
 msgstr ""
 
 #: progs/installer.c
@@ -8257,15 +8266,15 @@ msgid "Set up Wi-Fi or a wire"
 msgstr ""
 
 #: progs/installer.c
+msgid "Saved networks for the system"
+msgstr ""
+
+#: progs/installer.c
 #, c-format
 msgid "%s (%d network saved here)"
 msgid_plural "%s (%d networks saved here)"
 msgstr[0] ""
 msgstr[1] ""
-
-#: progs/installer.c
-msgid "Saved networks for the system"
-msgstr ""
 
 #: progs/installer.c
 msgid ""
@@ -8447,11 +8456,11 @@ msgid "%s (%s, %s, %s) on %s%s"
 msgstr ""
 
 #: progs/installer.c
-msgid " [Compute storage]"
+msgid "Btrfs array"
 msgstr ""
 
 #: progs/installer.c
-msgid "Btrfs array"
+msgid " [Compute storage]"
 msgstr ""
 
 #: progs/installer.c
@@ -8496,15 +8505,15 @@ msgid "%s; mirrors %s"
 msgstr ""
 
 #: progs/installer.c
+msgid "Repositories"
+msgstr ""
+
+#: progs/installer.c
 msgid "as they are"
 msgstr ""
 
 #: progs/installer.c
 msgid "ranked first"
-msgstr ""
-
-#: progs/installer.c
-msgid "Repositories"
 msgstr ""
 
 #: progs/installer.c
@@ -9088,6 +9097,26 @@ msgid "Checking..."
 msgstr ""
 
 #: progs/mixer.c
+msgid "Inputs"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Outputs"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Playback"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Profiles"
+msgstr ""
+
+#: progs/mixer.c
+msgid "Recording"
+msgstr ""
+
+#: progs/mixer.c
 msgid "Enter: default"
 msgstr ""
 
@@ -9100,15 +9129,7 @@ msgid "Output Device"
 msgstr ""
 
 #: progs/mixer.c
-msgid "Outputs"
-msgstr ""
-
-#: progs/mixer.c
 msgid "Input Device"
-msgstr ""
-
-#: progs/mixer.c
-msgid "Inputs"
 msgstr ""
 
 #: progs/mixer.c
@@ -9124,10 +9145,6 @@ msgid "No active playback streams."
 msgstr ""
 
 #: progs/mixer.c
-msgid "Playback"
-msgstr ""
-
-#: progs/mixer.c
 msgid "Playback Stream"
 msgstr ""
 
@@ -9137,10 +9154,6 @@ msgstr ""
 
 #: progs/mixer.c
 msgid "No active recording streams."
-msgstr ""
-
-#: progs/mixer.c
-msgid "Recording"
 msgstr ""
 
 #: progs/mixer.c
@@ -9157,10 +9170,6 @@ msgstr ""
 
 #: progs/mixer.c
 msgid "No audio devices found."
-msgstr ""
-
-#: progs/mixer.c
-msgid "Profiles"
 msgstr ""
 
 #: progs/mixer.c
@@ -11169,15 +11178,11 @@ msgid "Output (%d lines)%s"
 msgstr ""
 
 #: progs/rescue.c
-msgid "r: new session"
-msgstr ""
-
-#: progs/rescue.c
 msgid "b: reboot"
 msgstr ""
 
 #: progs/rescue.c
-msgid "Up/Down: choose   Enter: open"
+msgid "r: new session"
 msgstr ""
 
 #: progs/rescue.c
@@ -11186,6 +11191,10 @@ msgstr ""
 
 #: progs/rescue.c
 msgid "f: fingerprint"
+msgstr ""
+
+#: progs/rescue.c
+msgid "Up/Down: choose   Enter: open"
 msgstr ""
 
 #: progs/rescue.c
@@ -12516,27 +12525,12 @@ msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Export failed: %.120s"
+msgid "Container '%.32s' is running."
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Exported VM '%.32s' to Home (see Compute & VMs > Virtual Machines)."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Stop VM failed: %.120s"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Stopped VM '%.32s'."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Press s again to stop '%.32s' and end all guest sessions and processes."
+msgid "Start failed: %.120s"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -12551,17 +12545,27 @@ msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Container '%.32s' is running."
+msgid "Press s again to stop '%.32s' and end all guest sessions and processes."
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Start failed: %.120s"
+msgid "Stop VM failed: %.120s"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Stop VM '%.32s' (s) before removing it."
+msgid "Stopped VM '%.32s'."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Reset '%.32s'."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Reset failed: %.120s"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -12572,8 +12576,7 @@ msgid ""
 msgstr ""
 
 #: progs/settings-compute.inc
-#, c-format
-msgid "Press Delete again to remove '%.32s'."
+msgid "Stop, then reset"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -12588,12 +12591,7 @@ msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Reset '%.32s'."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Reset failed: %.120s"
+msgid "Press Delete again to remove '%.32s'."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -12601,7 +12599,18 @@ msgid "Stop, then remove"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Stop, then reset"
+#, c-format
+msgid "Export failed: %.120s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Exported VM '%.32s' to Home (see Compute & VMs > Virtual Machines)."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Stop VM '%.32s' (s) before removing it."
 msgstr ""
 
 #: progs/settings-compute.inc progs/settings.c
@@ -12683,6 +12692,10 @@ msgstr ""
 #: progs/settings-hwinfo.inc
 #, c-format
 msgid "%d hardware threads"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+msgid "Architecture"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -13038,6 +13051,14 @@ msgid "System & Firmware DMI"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
+msgid "DeviceTree model"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+msgid "DeviceTree compatible"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
 msgid "No DMI firmware strings reported."
 msgstr ""
 
@@ -13073,6 +13094,21 @@ msgstr ""
 
 #: progs/settings-hwinfo.inc
 msgid "Kernel modules"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+#, c-format
+msgid "Spare pack (%.36s)"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+#, c-format
+msgid "Battery %.36s"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+#, c-format
+msgid "%d.%d%% (%s), health %.1f%% (%.1f / %.1f Wh)"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -13113,7 +13149,7 @@ msgid "Computer"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
-msgid "Generic x86_64 system"
+msgid "Generic Linux system"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -13122,21 +13158,6 @@ msgstr ""
 
 #: progs/settings-hwinfo.inc
 msgid "Processor"
-msgstr ""
-
-#: progs/settings-hwinfo.inc
-#, c-format
-msgid "Spare pack (%.36s)"
-msgstr ""
-
-#: progs/settings-hwinfo.inc
-#, c-format
-msgid "Battery %.36s"
-msgstr ""
-
-#: progs/settings-hwinfo.inc
-#, c-format
-msgid "%d.%d%% (%s), health %.1f%% (%.1f / %.1f Wh)"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -13640,10 +13661,6 @@ msgid "Copied battery report to clipboard."
 msgstr ""
 
 #: progs/settings-power.inc
-msgid "settings — Power & Battery"
-msgstr ""
-
-#: progs/settings-power.inc
 msgid "Window too small for battery curves."
 msgstr ""
 
@@ -13768,6 +13785,10 @@ msgstr ""
 msgid ""
 "m: %/W   1-6: span   Left/Right: cursor   Tab: pack   r: refresh   Ctrl+C: "
 "copy   Esc: back"
+msgstr ""
+
+#: progs/settings-power.inc
+msgid "settings — Power & Battery"
 msgstr ""
 
 #: progs/settings-theme.inc
@@ -14063,6 +14084,10 @@ msgid "Direct writable disk image (vm_disk)"
 msgstr ""
 
 #: progs/settings-vm.inc
+msgid "ON (UEFI)"
+msgstr ""
+
+#: progs/settings-vm.inc
 msgid "OFF (SeaBIOS)"
 msgstr ""
 
@@ -14188,30 +14213,6 @@ msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "Opening VM app '%.40s' on desktop."
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Requested graceful shutdown for VM '%.40s'."
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Cannot open VM app '%.40s': %.100s"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Cannot stop VM '%.40s': %.100s"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "desktop session unavailable"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
 msgid "Stop VM '%.40s' (press s) before removing it."
 msgstr ""
 
@@ -14231,6 +14232,10 @@ msgstr ""
 msgid "Removing VM app '%.40s'..."
 msgstr ""
 
+#: progs/settings-vm.inc
+msgid "Create the Maintenance Windows partition first."
+msgstr ""
+
 #: progs/settings-vm.inc progs/settings.c
 msgid "Maintenance Windows is not created yet."
 msgstr ""
@@ -14246,20 +14251,30 @@ msgid ""
 msgstr ""
 
 #: progs/settings-vm.inc
+msgid "Requested graceful QMP shutdown for Maintenance Windows VM."
+msgstr ""
+
+#: progs/settings-vm.inc
 msgid "Opening Maintenance Windows on the desktop (also available from Home)."
 msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
+msgid "Opening VM app '%.40s' on desktop."
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Requested graceful shutdown for VM '%.40s'."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "desktop session unavailable"
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
 msgid "Cannot open Maintenance Windows on the desktop: %.100s"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Create the Maintenance Windows partition first."
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Requested graceful QMP shutdown for Maintenance Windows VM."
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -14269,23 +14284,21 @@ msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "Windows 11 ISO download is already running (job #%d)."
+msgid "Cannot open VM app '%.40s': %.100s"
 msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "Could not start Windows ISO download: %.120s"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid ""
-"Started Windows 11 ISO download (%s, job #%d). Closing Settings keeps it "
-"running."
+msgid "Cannot stop VM '%.40s': %.100s"
 msgstr ""
 
 #: progs/settings.c
 msgid "generic PC"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Saved, but could not refresh Thunderbolt filter: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -14344,12 +14357,12 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Cannot save %s."
+msgid "Saved; the shared display applies the layout when it is shown."
 msgstr ""
 
 #: progs/settings.c
-msgid "Saved; the shared display applies the layout when it is shown."
+#, c-format
+msgid "Cannot save %s."
 msgstr ""
 
 #: progs/settings.c
@@ -14437,11 +14450,11 @@ msgid "Start the full-screen gaming session after boot."
 msgstr ""
 
 #: progs/settings.c
-msgid "Short-pressing the power button powers off cleanly."
+msgid "Short-pressing the power button puts the computer to sleep."
 msgstr ""
 
 #: progs/settings.c
-msgid "Short-pressing the power button puts the computer to sleep."
+msgid "Sleep"
 msgstr ""
 
 #: progs/settings.c
@@ -14449,27 +14462,24 @@ msgid "Short-pressing the power button locks the screen."
 msgstr ""
 
 #: progs/settings.c
-msgid "Short-pressing the power button asks whether to sleep, restart or power off."
-msgstr ""
-
-#: progs/settings.c
-msgid "Short-pressing the power button is ignored."
-msgstr ""
-
-#: progs/settings.c
 msgid "Ask"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Short-pressing the power button asks whether to sleep, restart or power off."
+msgstr ""
+
+#: progs/settings.c
+msgid "Short-pressing the power button powers off cleanly."
 msgstr ""
 
 #: progs/settings.c
 msgid "Do nothing"
 msgstr ""
 
-#: init/init.c
-msgid "Cannot confirm system jobs have ended; power off or restart waits."
-msgstr ""
-
 #: progs/settings.c
-msgid "Sleep"
+msgid "Short-pressing the power button is ignored."
 msgstr ""
 
 #: progs/settings.c
@@ -14541,6 +14551,19 @@ msgstr ""
 
 #: progs/settings.c
 msgid "On"
+msgstr ""
+
+#: progs/settings.c
+msgid "Saved portable baseline ISA; press Enter to rebuild LOCachy now."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "baseline (%s)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Saved native CPU auto-optimization; press Enter to rebuild LOCachy now."
 msgstr ""
 
 #: progs/settings.c
@@ -14771,6 +14794,10 @@ msgid "TPM 2.0 bound (Delete: unbind)"
 msgstr ""
 
 #: progs/settings.c
+msgid "no: the firmware does not record in the TPM what it starts"
+msgstr ""
+
+#: progs/settings.c
 msgid "TPM 1.2 (Enter: bind auto-unlock)"
 msgstr ""
 
@@ -14859,11 +14886,11 @@ msgid "Face camera tools are not installed."
 msgstr ""
 
 #: progs/settings.c
-msgid "Camera tested and saved through howdy."
+msgid "Camera test or save failed; check the reported result."
 msgstr ""
 
 #: progs/settings.c
-msgid "Camera test or save failed; check the reported result."
+msgid "Camera tested and saved through howdy."
 msgstr ""
 
 #: progs/settings.c
@@ -15008,7 +15035,18 @@ msgid "queued (%d before it)"
 msgstr ""
 
 #: progs/settings.c
-msgid "Wait: the repositories' job is still running."
+#, c-format
+msgid "installing: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "removing: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "switching: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -15027,7 +15065,7 @@ msgid "Wait: %s is still being removed."
 msgstr ""
 
 #: progs/settings.c
-msgid "Wait: a package job is still running."
+msgid "Kernel package choice applied."
 msgstr ""
 
 #: progs/settings.c
@@ -15035,12 +15073,7 @@ msgid "LOCachy rebuilt with the selected CPU optimization."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "LOCachy rebuild did not finish; see %s."
-msgstr ""
-
-#: progs/settings.c
-msgid "Kernel package choice applied."
+msgid "Package update finished."
 msgstr ""
 
 #: progs/settings.c
@@ -15050,11 +15083,12 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Package update did not finish; see %s."
+msgid "LOCachy rebuild did not finish; see %s."
 msgstr ""
 
 #: progs/settings.c
-msgid "Package update finished."
+#, c-format
+msgid "Package update did not finish; see %s."
 msgstr ""
 
 #: progs/settings.c
@@ -15088,6 +15122,14 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Could not switch %s; see %s."
+msgstr ""
+
+#: progs/settings.c
+msgid "ALARM AUR repositories"
+msgstr ""
+
+#: progs/settings.c
+msgid "ALARM repositories"
 msgstr ""
 
 #: progs/settings.c
@@ -15179,16 +15221,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "off: the network goes direct"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "installing: %s"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "removing: %s"
 msgstr ""
 
 #. TRANSLATORS: Enter is the Enter key; keep it.
@@ -15499,10 +15531,6 @@ msgid "[Right]"
 msgstr ""
 
 #: progs/settings.c
-msgid "settings: screens"
-msgstr ""
-
-#: progs/settings.c
 msgid "Arrange screens"
 msgstr ""
 
@@ -15549,6 +15577,10 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Drag a screen to position it; p edits its exact X,Y coordinates."
+msgstr ""
+
+#: progs/settings.c
+msgid "settings: screens"
 msgstr ""
 
 #: progs/settings.c
@@ -15604,7 +15636,7 @@ msgid "Update repository unchanged."
 msgstr ""
 
 #: progs/settings.c
-msgid "Branch to follow: "
+msgid "Not an https://, ssh:// or git@ URL (or off)."
 msgstr ""
 
 #: progs/settings.c
@@ -15617,12 +15649,20 @@ msgid "Source updates off."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Following branch %.100s: c in packages checks it."
+msgid "Branch to follow: "
 msgstr ""
 
 #: progs/settings.c
 msgid "Update branch unchanged."
+msgstr ""
+
+#: progs/settings.c
+msgid "Not a branch name: letters, digits, . _ / - (from a letter or digit)."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Following branch %.100s: c in packages checks it."
 msgstr ""
 
 #: progs/settings.c
@@ -15656,14 +15696,6 @@ msgid "App presets follow branch %.100s: c in packages checks it."
 msgstr ""
 
 #: progs/settings.c
-msgid "Not a branch name: letters, digits, . _ / - (from a letter or digit)."
-msgstr ""
-
-#: progs/settings.c
-msgid "Not an https://, ssh:// or git@ URL (or off)."
-msgstr ""
-
-#: progs/settings.c
 #, c-format
 msgid "Could not make the boot image: %s"
 msgstr ""
@@ -15685,14 +15717,6 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-msgid "A security change is still being applied."
-msgstr ""
-
-#: progs/settings.c
-msgid "The boot image is still being made."
-msgstr ""
-
-#: progs/settings.c
 #, c-format
 msgid "%s did not finish."
 msgstr ""
@@ -15706,16 +15730,11 @@ msgid "Duress password set: switch Duress wipes the disk on to arm it."
 msgstr ""
 
 #: progs/settings.c
-msgid "Delete again: remove the duress password (duress goes off)."
+msgid "A security change is still being applied."
 msgstr ""
 
 #: progs/settings.c
-msgid "Duress password removed; duress is off."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Saved, but could not refresh Thunderbolt filter: %s"
+msgid "The boot image is still being made."
 msgstr ""
 
 #: progs/settings.c
@@ -15738,14 +15757,6 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Saved to %s."
-msgstr ""
-
-#: progs/settings.c
-msgid "Paired devices closed."
-msgstr ""
-
-#: progs/settings.c
-msgid "Paired devices did not finish."
 msgstr ""
 
 #: progs/settings.c
@@ -16171,25 +16182,6 @@ msgid "Open DKMS"
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "NVIDIA driver branch %s is unavailable. Choose another branch."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Could not start NVIDIA driver change: %s"
-msgstr ""
-
-#: progs/settings.c
-msgid "Removing NVIDIA DKMS driver and rebuilding boot image..."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Installing NVIDIA DKMS driver (%s) and rebuilding boot image..."
-msgstr ""
-
-#: progs/settings.c
 msgid "Auto (follow power profile)"
 msgstr ""
 
@@ -16227,29 +16219,12 @@ msgid "Enter again: enable the NVIDIA GPU."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Could not start the graphics change: %s"
-msgstr ""
-
-#: progs/settings.c
 msgid "Changing graphics firmware setting..."
 msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Could not start the NVIDIA GPU unlock: %s"
-msgstr ""
-
-#: progs/settings.c
-msgid "Fetching gpu-unlock from GitHub and building it; this takes a while..."
-msgstr ""
-
-#: progs/settings.c
-msgid "Turning the NVIDIA GPU unlock off..."
-msgstr ""
-
-#: progs/settings.c
-msgid "Turning the NVIDIA GPU unlock on..."
+msgid "Could not start the graphics change: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -16267,6 +16242,23 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Removing NVIDIA GPU unlock and rebuilding the boot image..."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not start the NVIDIA GPU unlock: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "Fetching gpu-unlock from GitHub and building it; this takes a while..."
+msgstr ""
+
+#: progs/settings.c
+msgid "Turning the NVIDIA GPU unlock off..."
+msgstr ""
+
+#: progs/settings.c
+msgid "Turning the NVIDIA GPU unlock on..."
 msgstr ""
 
 #: progs/settings.c
@@ -16340,11 +16332,63 @@ msgid "Unmounting %.32s..."
 msgstr ""
 
 #: progs/settings.c
-msgid "Storage manager closed."
+msgid "Security settings applied."
 msgstr ""
 
 #: progs/settings.c
-msgid "Storage manager did not finish."
+#, c-format
+msgid "Security settings not applied: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "the job failed"
+msgstr ""
+
+#: progs/settings.c
+msgid "Maintenance Windows partition created."
+msgstr ""
+
+#: progs/settings.c
+msgid "Maintenance Windows shrink plan armed; reboot to finish creation."
+msgstr ""
+
+#: progs/settings.c
+msgid "Maintenance Windows partition reclaimed."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"One-shot Windows boot armed; LOCachy stays default on the following restart."
+msgstr ""
+
+#: progs/settings.c
+msgid "Windows already starts first until switched back; nothing was armed."
+msgstr ""
+
+#: progs/settings.c
+msgid "LOCachy starts first again."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Windows starts first until switched back; LOCachy stays in the firmware boot "
+"menu."
+msgstr ""
+
+#: progs/settings.c
+msgid "UEFI boot order healed; LOCachy is first."
+msgstr ""
+
+#: progs/settings.c
+msgid "UEFI boot order healed; Windows stays first until switched back."
+msgstr ""
+
+#: progs/settings.c
+msgid "Maintenance Windows job finished."
+msgstr ""
+
+#: progs/settings.c
+msgid "Wait: a package job is still running."
 msgstr ""
 
 #: progs/settings.c
@@ -16372,6 +16416,10 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Some mirror lists were not ranked; see %s."
+msgstr ""
+
+#: progs/settings.c
+msgid "Wait: the repositories' job is still running."
 msgstr ""
 
 #: progs/settings.c
@@ -16455,6 +16503,14 @@ msgid "Graphics change failed: %s"
 msgstr ""
 
 #: progs/settings.c
+msgid "Graphics setting saved in firmware. Restart to apply it."
+msgstr ""
+
+#: progs/settings.c
+msgid "Graphics setting updated."
+msgstr ""
+
+#: progs/settings.c
 msgid "Default compute storage updated."
 msgstr ""
 
@@ -16510,6 +16566,11 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
+msgid "Windows 11 ISO (%s) downloaded and verified."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
 msgid "Windows ISO download failed: %.120s"
 msgstr ""
 
@@ -16525,75 +16586,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Wait: a VM removal job is already running."
-msgstr ""
-
-#: progs/settings.c
-msgid "Security settings applied."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Security settings not applied: %s"
-msgstr ""
-
-#: progs/settings.c
-msgid "the job failed"
-msgstr ""
-
-#: progs/settings.c
-msgid "Maintenance Windows partition created."
-msgstr ""
-
-#: progs/settings.c
-msgid "Maintenance Windows shrink plan armed; reboot to finish creation."
-msgstr ""
-
-#: progs/settings.c
-msgid "Maintenance Windows partition reclaimed."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"One-shot Windows boot armed; LOCachy stays default on the following restart."
-msgstr ""
-
-#: progs/settings.c
-msgid "Windows already starts first until switched back; nothing was armed."
-msgstr ""
-
-#: progs/settings.c
-msgid "LOCachy starts first again."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Windows starts first until switched back; LOCachy stays in the firmware boot "
-"menu."
-msgstr ""
-
-#: progs/settings.c
-msgid "UEFI boot order healed; LOCachy is first."
-msgstr ""
-
-#: progs/settings.c
-msgid "UEFI boot order healed; Windows stays first until switched back."
-msgstr ""
-
-#: progs/settings.c
-msgid "Maintenance Windows job finished."
-msgstr ""
-
-#: progs/settings.c
-msgid "Graphics setting saved in firmware. Restart to apply it."
-msgstr ""
-
-#: progs/settings.c
-msgid "Graphics setting updated."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Windows 11 ISO (%s) downloaded and verified."
 msgstr ""
 
 #: progs/settings.c
@@ -16803,6 +16795,36 @@ msgid "none   Enter: configure (rclone config)"
 msgstr ""
 
 #: progs/settings.c
+msgid ""
+"Not bound: with no lock at boot, anyone who turns it on would be in. Turn "
+"the boot lock on first."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Secure Boot keys enrolled. At the next start the passphrase is asked once; "
+"the TPM is bound to the new keys then."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Secure Boot keys enrolled; turn Secure Boot on in the firmware if it does "
+"not come on by itself."
+msgstr ""
+
+#: progs/settings.c
+msgid "rclone is not installed: the Cloud drives installed line installs it."
+msgstr ""
+
+#: progs/settings.c
+msgid "rclone config did not finish."
+msgstr ""
+
+#: progs/settings.c
+msgid "rclone config done."
+msgstr ""
+
+#: progs/settings.c
 msgid "TrackPoint Sensitivity"
 msgstr ""
 
@@ -16945,7 +16967,15 @@ msgid "Enter: choose a paired host or None."
 msgstr ""
 
 #: progs/settings.c
+msgid "This machine has no tablet mode"
+msgstr ""
+
+#: progs/settings.c
 msgid "Automatic rotation"
+msgstr ""
+
+#: progs/settings.c
+msgid "No built-in devices are declared"
 msgstr ""
 
 #: progs/settings.c
@@ -16992,6 +17022,11 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Choose Auto, a packaged DKMS branch, or Off; Enter applies."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not start NVIDIA driver change: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -17090,12 +17125,28 @@ msgid "Enter: open Bluetooth devices in bluetui (the service must be on)."
 msgstr ""
 
 #: progs/settings.c
+msgid "Enter: open bluetui"
+msgstr ""
+
+#: progs/settings.c
+msgid "service off"
+msgstr ""
+
+#: progs/settings.c
+msgid "Paired devices"
+msgstr ""
+
+#: progs/settings.c
 msgid ""
 "Enter: list paired devices in a terminal (pair or revoke with locachy-pair)."
 msgstr ""
 
 #: progs/settings.c
-msgid "Paired devices"
+msgid "Paired devices closed."
+msgstr ""
+
+#: progs/settings.c
+msgid "Paired devices did not finish."
 msgstr ""
 
 #: progs/settings.c
@@ -17203,6 +17254,10 @@ msgid "NVIDIA Dynamic Boost (nvidia-powerd)"
 msgstr ""
 
 #: progs/settings.c
+msgid "ON "
+msgstr ""
+
+#: progs/settings.c
 msgid "Turn off display automatically"
 msgstr ""
 
@@ -17233,6 +17288,10 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Connections (Wi-Fi, Ethernet)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: open nmtui"
 msgstr ""
 
 #: progs/settings.c
@@ -17268,6 +17327,11 @@ msgid "SSH server (sshd)"
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid "%d   (Enter)"
+msgstr ""
+
+#: progs/settings.c
 msgid "Enter: set sshd port (1-65535)."
 msgstr ""
 
@@ -17296,7 +17360,16 @@ msgid "sshd AuthorizedKeys"
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid "%.64s   (Enter: regenerate)"
+msgstr ""
+
+#: progs/settings.c
 msgid "Enter, twice: regenerate sshd host key."
+msgstr ""
+
+#: progs/settings.c
+msgid "not generated yet   (Enter: generate)"
 msgstr ""
 
 #: progs/settings.c
@@ -17372,13 +17445,21 @@ msgid "No extra storage volumes configured."
 msgstr ""
 
 #: progs/settings.c
+msgid "Unmanaged disks"
+msgstr ""
+
+#: progs/settings.c
 msgid ""
 "Enter: open storage manager in a terminal (attach, format, or create btrfs "
 "array)."
 msgstr ""
 
 #: progs/settings.c
-msgid "Unmanaged disks"
+msgid "Storage manager closed."
+msgstr ""
+
+#: progs/settings.c
+msgid "Storage manager did not finish."
 msgstr ""
 
 #: progs/settings.c
@@ -17516,6 +17597,14 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
+msgid "Enter: arm next boot"
+msgstr ""
+
+#: progs/settings.c
+msgid "not created"
+msgstr ""
+
+#: progs/settings.c
 msgid ""
 "Enter, twice: Windows starts first on every restart until switched back "
 "(LOCachy stays second)."
@@ -17541,11 +17630,20 @@ msgid "Reboot into Windows now"
 msgstr ""
 
 #: progs/settings.c
+msgid "Enter: keep LOCachy first"
+msgstr ""
+
+#: progs/settings.c
 msgid "Enter: restore LOCachy first in UEFI boot order."
 msgstr ""
 
 #: progs/settings.c
 msgid "Heal boot order"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not start Windows ISO download: %.120s"
 msgstr ""
 
 #: progs/settings.c
@@ -17566,6 +17664,16 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Enter: check Microsoft Windows 11 download service (no download)."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Microsoft download check failed for %s (exit %d)."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Microsoft download check succeeded for %s."
 msgstr ""
 
 #: progs/settings.c
@@ -17842,6 +17950,10 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
+msgid "set"
+msgstr ""
+
+#: progs/settings.c
 msgid "Duress off: the duress password wipes nothing. Making the boot image..."
 msgstr ""
 
@@ -17961,6 +18073,10 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
+msgid "(Enter: change)"
+msgstr ""
+
+#: progs/settings.c
 msgid "Enter: set this computer's hostname (/etc/hostname)."
 msgstr ""
 
@@ -18050,11 +18166,6 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "switching: %s"
-msgstr ""
-
-#: progs/settings.c
 msgid "NO "
 msgstr ""
 
@@ -18076,10 +18187,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "  (not installed)"
-msgstr ""
-
-#: progs/settings.c
-msgid "ON "
 msgstr ""
 
 #: progs/settings.c
@@ -18107,10 +18214,6 @@ msgid "%d min"
 msgid_plural "%d min"
 msgstr[0] ""
 msgstr[1] ""
-
-#: progs/settings.c
-msgid "(Enter: change)"
-msgstr ""
 
 #: progs/settings.c
 msgid "(updates off)"
@@ -18160,14 +18263,6 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "%s   Enter: add one   Delete: remove all"
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter: open bluetui"
-msgstr ""
-
-#: progs/settings.c
-msgid "service off"
 msgstr ""
 
 #: progs/settings.c
@@ -18284,10 +18379,6 @@ msgid "Enter, twice: restart into Windows"
 msgstr ""
 
 #: progs/settings.c
-msgid "not created"
-msgstr ""
-
-#: progs/settings.c
 msgid "[OFF] LOCachy starts first"
 msgstr ""
 
@@ -18342,14 +18433,6 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "not created (last shrink: %.48s)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter: arm next boot"
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter: keep LOCachy first"
 msgstr ""
 
 #: progs/settings.c
@@ -18477,24 +18560,10 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "%d   (Enter)"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
 msgid "%d key   (Enter)"
 msgid_plural "%d keys   (Enter)"
 msgstr[0] ""
 msgstr[1] ""
-
-#: progs/settings.c
-#, c-format
-msgid "%.64s   (Enter: regenerate)"
-msgstr ""
-
-#: progs/settings.c
-msgid "not generated yet   (Enter: generate)"
-msgstr ""
 
 #: progs/settings.c
 #, c-format
@@ -18582,10 +18651,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "off at high threat level (the passphrase at power-on)"
-msgstr ""
-
-#: progs/settings.c
-msgid "set"
 msgstr ""
 
 #: progs/settings.c
@@ -18731,28 +18796,11 @@ msgid "%d%% saved for manual charging"
 msgstr ""
 
 #: progs/settings.c
-msgid "Enter: open nmtui"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "baseline (%s)"
-msgstr ""
-
-#: progs/settings.c
 msgid "Enter: rebuild"
 msgstr ""
 
 #: progs/settings.c
 msgid "rebuilding..."
-msgstr ""
-
-#: progs/settings.c
-msgid "This machine has no tablet mode"
-msgstr ""
-
-#: progs/settings.c
-msgid "No built-in devices are declared"
 msgstr ""
 
 #: progs/settings.c
@@ -18814,6 +18862,10 @@ msgid "Tor is on: switch it off on the line below before removing it."
 msgstr ""
 
 #: progs/settings.c
+msgid "Not changed: at the high threat level every lock asks for the password."
+msgstr ""
+
+#: progs/settings.c
 #, c-format
 msgid "Saved to %s; not in effect: %s."
 msgstr ""
@@ -18821,6 +18873,58 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Saved to %s and applied."
+msgstr ""
+
+#: progs/settings.c
+msgid "Mirrors are ranked by hand only (Enter on Mirrors ranks them now)."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Mirrors are ranked again every %d day."
+msgid_plural "Mirrors are ranked again every %d days."
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/settings.c
+msgid "Every lock asks for the password at once."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid ""
+"After an idle lock, a key or the pointer within %d second unlocks it without "
+"the password. The lock key, the lid and sleep always ask."
+msgid_plural ""
+"After an idle lock, a key or the pointer within %d seconds unlocks it "
+"without the password. The lock key, the lid and sleep always ask."
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/settings.c
+#, c-format
+msgid "Idle lock set to %d min (off until Auto-lock is turned on)."
+msgid_plural "Idle lock set to %d min (off until Auto-lock is turned on)."
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/settings.c
+#, c-format
+msgid ""
+"Locked after %d min without input (on the shared display, not while a video "
+"plays)."
+msgid_plural ""
+"Locked after %d min without input (on the shared display, not while a video "
+"plays)."
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/settings.c
+msgid "Never locked for want of input (auto-lock is off)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Never locked for want of input (the lock key and the lid still lock)."
 msgstr ""
 
 #: progs/settings.c
@@ -18903,62 +19007,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "At boot: home at once (the lock key and auto-lock still lock)."
-msgstr ""
-
-#: progs/settings.c
-msgid "Not changed: at the high threat level every lock asks for the password."
-msgstr ""
-
-#: progs/settings.c
-msgid "Mirrors are ranked by hand only (Enter on Mirrors ranks them now)."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Mirrors are ranked again every %d day."
-msgid_plural "Mirrors are ranked again every %d days."
-msgstr[0] ""
-msgstr[1] ""
-
-#: progs/settings.c
-msgid "Every lock asks for the password at once."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid ""
-"After an idle lock, a key or the pointer within %d second unlocks it without "
-"the password. The lock key, the lid and sleep always ask."
-msgid_plural ""
-"After an idle lock, a key or the pointer within %d seconds unlocks it "
-"without the password. The lock key, the lid and sleep always ask."
-msgstr[0] ""
-msgstr[1] ""
-
-#: progs/settings.c
-#, c-format
-msgid "Idle lock set to %d min (off until Auto-lock is turned on)."
-msgid_plural "Idle lock set to %d min (off until Auto-lock is turned on)."
-msgstr[0] ""
-msgstr[1] ""
-
-#: progs/settings.c
-#, c-format
-msgid ""
-"Locked after %d min without input (on the shared display, not while a video "
-"plays)."
-msgid_plural ""
-"Locked after %d min without input (on the shared display, not while a video "
-"plays)."
-msgstr[0] ""
-msgstr[1] ""
-
-#: progs/settings.c
-msgid "Never locked for want of input (auto-lock is off)."
-msgstr ""
-
-#: progs/settings.c
-msgid "Never locked for want of input (the lock key and the lid still lock)."
 msgstr ""
 
 #: progs/settings.c
@@ -19303,14 +19351,6 @@ msgid "Windows 11 ISO download language set to %s."
 msgstr ""
 
 #: progs/settings.c
-msgid "Saved native CPU auto-optimization; press Enter to rebuild LOCachy now."
-msgstr ""
-
-#: progs/settings.c
-msgid "Saved portable baseline ISA; press Enter to rebuild LOCachy now."
-msgstr ""
-
-#: progs/settings.c
 msgid ""
 "No built-in devices are declared in the machine profile (internal_input)."
 msgstr ""
@@ -19406,6 +19446,33 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Bluetooth service is off: switch it on above before opening devices."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "NVIDIA driver branch %s is unavailable. Choose another branch."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Removing NVIDIA DKMS driver and rebuilding boot image..."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Installing NVIDIA DKMS driver (%s) and rebuilding boot image..."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Windows 11 ISO download is already running (job #%d)."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid ""
+"Started Windows 11 ISO download (%s, job #%d). Closing Settings keeps it "
+"running."
 msgstr ""
 
 #: progs/settings.c
@@ -19566,25 +19633,16 @@ msgid "Rebuilding LOCachy with the selected CPU optimization in background..."
 msgstr ""
 
 #: progs/settings.c
-msgid ""
-"Not bound: with no lock at boot, anyone who turns it on would be in. Turn "
-"the boot lock on first."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Secure Boot keys enrolled. At the next start the passphrase is asked once; "
-"the TPM is bound to the new keys then."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Secure Boot keys enrolled; turn Secure Boot on in the firmware if it does "
-"not come on by itself."
-msgstr ""
-
-#: progs/settings.c
 msgid "Delete again: unbind TPM disk auto-unlock (boot will ask passphrase)."
+msgstr ""
+
+#. TRANSLATORS: Delete is the Delete key; keep it.
+#: progs/settings.c
+msgid "Delete again: remove the duress password (duress goes off)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Duress password removed; duress is off."
 msgstr ""
 
 #: progs/settings.c
@@ -19653,33 +19711,11 @@ msgid "Fingerprints: %.100s."
 msgstr ""
 
 #: progs/settings.c
-msgid "rclone is not installed: the Cloud drives installed line installs it."
-msgstr ""
-
-#: progs/settings.c
-msgid "rclone config did not finish."
-msgstr ""
-
-#: progs/settings.c
-msgid "rclone config done."
-msgstr ""
-
-#: progs/settings.c
 msgid "Language tag (e.g. en-US, zh-CN): "
 msgstr ""
 
 #: progs/settings.c
 msgid "Invalid tag: expected e.g. en-US or zh-CN."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Microsoft download check failed for %s (exit %d)."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Microsoft download check succeeded for %s."
 msgstr ""
 
 #: progs/settings.c
@@ -19860,97 +19896,6 @@ msgstr ""
 
 #: progs/view-pdf-ui.inc
 msgid "Keep Active"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "check box"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "combo box"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "list box"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "radio button"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "text"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "field"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "push button"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "signature"
-msgstr ""
-
-#: progs/view-pdf-ui.inc progs/view.c
-msgid "Show Forms"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "This document has XFA forms, which are currently unsupported."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "checked"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "not checked"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "not selected"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "selected"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-#, c-format
-msgid ", at most %d character"
-msgid_plural ", at most %d characters"
-msgstr[0] ""
-msgstr[1] ""
-
-#: progs/view-pdf-ui.inc
-msgid ", read-only"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid ", required"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid ""
-"This document has forms. Click on the button to interact with them, or use "
-"View -> Show Forms."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "Show Signatures Panel"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid ""
-"This document is digitally signed. Some of the signatures could not be "
-"validated properly."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "This document has signature placeholder fields."
 msgstr ""
 
 #: progs/view-pdf-ui.inc
@@ -20166,11 +20111,6 @@ msgid "Author:"
 msgstr ""
 
 #: progs/view-pdf-ui.inc
-#, c-format
-msgid "Width %g"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
 msgid "Choose an annotation tool first."
 msgstr ""
 
@@ -20186,6 +20126,11 @@ msgstr ""
 #: progs/view-pdf-ui.inc
 #, c-format
 msgid "Author: %.60s"
+msgstr ""
+
+#: progs/view-pdf-ui.inc
+#, c-format
+msgid "Width %g"
 msgstr ""
 
 #: progs/view.c
@@ -20566,6 +20511,97 @@ msgstr ""
 #: progs/view.c
 #, c-format
 msgid "Page %d of %d"
+msgstr ""
+
+#: progs/view.c
+msgid "check box"
+msgstr ""
+
+#: progs/view.c
+msgid "combo box"
+msgstr ""
+
+#: progs/view.c
+msgid "list box"
+msgstr ""
+
+#: progs/view.c
+msgid "radio button"
+msgstr ""
+
+#: progs/view.c
+msgid "text"
+msgstr ""
+
+#: progs/view.c
+msgid "field"
+msgstr ""
+
+#: progs/view.c
+msgid "push button"
+msgstr ""
+
+#: progs/view.c
+msgid "signature"
+msgstr ""
+
+#: progs/view.c
+msgid "Show Forms"
+msgstr ""
+
+#: progs/view.c
+msgid "This document has XFA forms, which are currently unsupported."
+msgstr ""
+
+#: progs/view.c
+msgid "checked"
+msgstr ""
+
+#: progs/view.c
+msgid "not checked"
+msgstr ""
+
+#: progs/view.c
+msgid "not selected"
+msgstr ""
+
+#: progs/view.c
+msgid "selected"
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid ", at most %d character"
+msgid_plural ", at most %d characters"
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/view.c
+msgid ", read-only"
+msgstr ""
+
+#: progs/view.c
+msgid ", required"
+msgstr ""
+
+#: progs/view.c
+msgid ""
+"This document has forms. Click on the button to interact with them, or use "
+"View -> Show Forms."
+msgstr ""
+
+#: progs/view.c
+msgid "Show Signatures Panel"
+msgstr ""
+
+#: progs/view.c
+msgid ""
+"This document is digitally signed. Some of the signatures could not be "
+"validated properly."
+msgstr ""
+
+#: progs/view.c
+msgid "This document has signature placeholder fields."
 msgstr ""
 
 #: progs/view.c
@@ -21122,72 +21158,6 @@ msgstr ""
 msgid "The Arrow tool needs line endings, which cannot be set yet."
 msgstr ""
 
-#: progs/view.c
-msgid "Contents"
-msgstr ""
-
-#: progs/view.c
-msgid "Thumbnails"
-msgstr ""
-
-#: progs/view.c
-msgid "Thumbs"
-msgstr ""
-
-#: progs/view.c
-msgid "Information"
-msgstr ""
-
-#: progs/view.c
-msgid "Signatures"
-msgstr ""
-
-#. TRANSLATORS: an image's size in pixels and its megapixels.
-#: progs/view.c
-#, c-format
-msgid "%dx%d (%.1fMP)"
-msgstr ""
-
-#: progs/view.c
-msgid "No flash function"
-msgstr ""
-
-#: progs/view.c
-msgid "Fired"
-msgstr ""
-
-#: progs/view.c
-msgid "No flash"
-msgstr ""
-
-#: progs/view.c
-msgid "compulsory"
-msgstr ""
-
-#: progs/view.c
-msgid "red-eye reduction"
-msgstr ""
-
-#: progs/view.c
-msgid "return light detected"
-msgstr ""
-
-#: progs/view.c
-msgid "return light not detected"
-msgstr ""
-
-#: progs/view.c
-msgid "Show fewer details"
-msgstr ""
-
-#: progs/view.c
-msgid "Show more details..."
-msgstr ""
-
-#: progs/view.c
-msgid "Not a PDF"
-msgstr ""
-
 #. TRANSLATORS: %d is the page number where the signature field is located.
 #: progs/view.c
 #, c-format
@@ -21276,6 +21246,72 @@ msgstr ""
 #: progs/view.c
 #, c-format
 msgid "Error: %.200s"
+msgstr ""
+
+#: progs/view.c
+msgid "Contents"
+msgstr ""
+
+#: progs/view.c
+msgid "Thumbnails"
+msgstr ""
+
+#: progs/view.c
+msgid "Thumbs"
+msgstr ""
+
+#: progs/view.c
+msgid "Information"
+msgstr ""
+
+#: progs/view.c
+msgid "Signatures"
+msgstr ""
+
+#. TRANSLATORS: an image's size in pixels and its megapixels.
+#: progs/view.c
+#, c-format
+msgid "%dx%d (%.1fMP)"
+msgstr ""
+
+#: progs/view.c
+msgid "No flash function"
+msgstr ""
+
+#: progs/view.c
+msgid "Fired"
+msgstr ""
+
+#: progs/view.c
+msgid "No flash"
+msgstr ""
+
+#: progs/view.c
+msgid "compulsory"
+msgstr ""
+
+#: progs/view.c
+msgid "red-eye reduction"
+msgstr ""
+
+#: progs/view.c
+msgid "return light detected"
+msgstr ""
+
+#: progs/view.c
+msgid "return light not detected"
+msgstr ""
+
+#: progs/view.c
+msgid "Show fewer details"
+msgstr ""
+
+#: progs/view.c
+msgid "Show more details..."
+msgstr ""
+
+#: progs/view.c
+msgid "Not a PDF"
 msgstr ""
 
 #: progs/view.c

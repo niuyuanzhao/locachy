@@ -29,16 +29,21 @@ class TargetRoot(unittest.TestCase):
         self.text = (SOURCE / "make-root.sh").read_text()
         # Stop before any namespace or build side effect. This is the actual
         # production preflight, with only read-only system queries doubled.
-        prefix = self.text.split('if [ -z "${MAKE_ROOT_NS:-}" ]; then', 1)[0]
+        prefix = self.before('if [ -z "${MAKE_ROOT_NS:-}" ]; then')
         self.script = self.root / "preflight"
         self.script.write_text(prefix + "printf 'PREFLIGHT-PASS\\n'\n")
         # Exercise the real lock, marker and workspace setup in the final
         # namespace, with no real mounts or package commands.
         self.builder = self.root / "builder"
-        self.builder.write_text(self.text.split("# This build's mirror lists", 1)[0] +
-                                'printf "TARGET-READY\\n"\n')
+        self.builder.write_text(self.before("# This build's mirror lists") + 'printf "TARGET-READY\\n"\n')
         (self.root / "link").mkdir()
         shutil.copyfile(SOURCE / "link/locachy_rc.sh", self.root / "link/locachy_rc.sh")
+        # An x86-64 machine, wherever this runs: its uname, for the shell and for locachy_sys.py.
+        facts = (SOURCE / "link/locachy_sys.py").read_text()
+        self.assertEqual(facts.count("\nimport os\n"), 1)
+        (self.root / "link/locachy_sys.py").write_text(facts.replace(
+            "\nimport os\n", '\nimport os\nos.uname = lambda: os.uname_result(("Linux", "fixture", "1", "1", "x86_64"))\n'))
+        self.command("uname", "echo x86_64")
         (self.root / "link/locachy-repos").write_text("# No additional repository levels in the fixture.\n")
         self.command("mount", 'test "$*" = "-t cgroup2 cgroup2 /sys/fs/cgroup"')
         self.command("grep", 'test "$*" = "-q ^Server /etc/pacman.d/mirrorlist"')
@@ -52,6 +57,11 @@ class TargetRoot(unittest.TestCase):
         self.command("stat", 'case "$*" in *" /") printf "1\\n" ;; *) printf "%s\\n" "${FIX_DEVICE:-2}" ;; esac')
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"], CALLS=str(self.calls))
         self.env.pop("MAKE_ROOT_NS", None)
+
+    def before(self, marker):
+        """make-root.sh up to marker, which must be in it: without the cut the whole build would run."""
+        self.assertEqual(self.text.count(marker), 1, marker)
+        return self.text.split(marker, 1)[0]
 
     def command(self, name, body):
         path = self.bin / name
@@ -136,11 +146,13 @@ class TargetRoot(unittest.TestCase):
         workspace = ["--work-dir", str(self.root / work)] if work else []
         return subprocess.run(["bash", str(self.builder), "--target-root", str(self.target),
                                "--install-id", self.install_id, *workspace, *flags],
-                              env=dict(self.env, MAKE_ROOT_NS="1"), text=True, capture_output=True, timeout=10)
+                              env=dict(self.env, MAKE_ROOT_NS="1"), text=True, capture_output=True,
+                              timeout=120)  # only ends a run that hangs: a slow machine needs over 10
 
     def test_marker_is_on_target_and_resume_preserves_existing_contents(self):
         first = self.run_builder()
         self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(first.stdout.endswith("TARGET-READY\n"), first.stdout)
         self.assertEqual(self.marker.read_bytes(), (self.install_id + "\n").encode())
         self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
         self.assertFalse((self.root / "work/install-id").exists())
@@ -241,14 +253,42 @@ class TargetRoot(unittest.TestCase):
 
     def test_target_does_not_archive_write_esp_or_remove_the_callers_mount(self):
         self.assertIn('"$here/make-root.sh"', self.text)
-        self.assertIn('installer-esp "$root/efi"', self.text)
-        self.assertIn('owned_mounts+=("$root/efi")', self.text)
+        self.assertIn('track_mount "$root/efi" -t tmpfs', self.text)
+        self.assertIn('owned_mounts+=("$dest")', self.text)
         cleanup = self.text.split('teardown() {', 1)[1].split('trap teardown EXIT', 1)[0]
         self.assertNotIn('umount -R "$root"', cleanup)
         self.assertIn('if [ -z "$target" ]; then', cleanup)
         finish = self.text.split('teardown\ntrap - EXIT', 1)[1]
         self.assertLess(finish.index('if [ -n "$target" ]; then'), finish.index('bsdtar --numeric-owner'))
         self.assertIn('ESP unchanged', finish)
+
+    def test_the_levels_architecture_decides_flags_keys_and_first_packages(self):
+        """gcc's and rustc's names for CPU, the CachyOS lists and ALHP's keys used, the first packages and what
+        pacman is told is there, computed as make-root.sh does from link/locachy_sys.py and locachy-repos."""
+        start = self.text.index("for fact in default_level ")
+        script = "\n".join((
+            'set -euo pipefail', 'die() { echo "$*" >&2; exit 1; }', "repos=$here/link/locachy-repos",
+            *(line for line in self.text.splitlines() if line.startswith("arch_fact() ")),
+            self.text[start:self.text.index('cp /etc/pacman.d/mirrorlist "$work/mirrors/mirrorlist"', start)],
+            'printf "%s\\n" "$march $rust_cpu" "$cachy" "$alhp" "$keyrings" "${packages[*]}" "${assume[*]}"'))
+        first = "base base-devel git python curl pacman-contrib"
+        x86 = ("archlinux cachyos", f"{first} cachyos-keyring cachyos-mirrorlist", "--assume-installed initramfs")
+        arm = ("archlinuxarm", f"{first} archlinuxarm-keyring",
+               "--assume-installed initramfs --assume-installed mkinitcpio=99")
+        for level, cpu, flags, cachy, alhp, (keyrings, packages, assume) in (
+                ("x86-64", "x86-64", "x86-64 x86-64", "", "", x86),
+                ("x86-64-v2", "ivybridge", "ivybridge ivybridge", "", "1", x86),
+                ("x86-64-v3", "x86-64-v3", "x86-64-v3 x86-64-v3", "v3", "1", x86),
+                ("aarch64", "aarch64", "armv8-a generic", "", "", arm),
+                ("aarch64", "armv8-a", "armv8-a generic", "", "", arm),
+                ("aarch64", "armv8.2-a", "armv8.2-a generic", "", "", arm),
+                ("aarch64", "cortex-a53", "cortex-a53 cortex-a53", "", "", arm)):
+            with self.subTest(level=level, cpu=cpu):
+                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, here=str(SOURCE), level=level, cpu=cpu),
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                packages += "".join(f" cachyos-{lv}-mirrorlist" for lv in cachy.split())
+                self.assertEqual(result.stdout.splitlines(), [flags, cachy, alhp, keyrings, packages, assume])
 
     def _makepkg_cpu_conf_block(self):
         """Extract the 99-locachy-cpu.conf heredoc from make-root.sh's atomic writer."""
@@ -294,7 +334,8 @@ class TargetRoot(unittest.TestCase):
     def test_cpu_drop_in_is_published_by_rename_or_not_at_all(self):
         """make-root.sh writes 99-locachy-cpu.conf in its own subshell: a temporary file beside
         it, chmod, sync, rename into place, sync of the directory. Run as written, a success
-        replaces the drop-in whole (GOAMD64 only below x86-64); a failed sync before the rename
+        replaces the drop-in whole, for gcc's and rustc's names of the CPU (GOAMD64 only above the
+        x86-64 baseline, the packages' format where it is not x86-64); a failed sync before the rename
         leaves the old drop-in byte for byte, its inode unchanged, and no temporary behind."""
         after_path = self.text.split('makepkg_conf=$root/etc/makepkg.conf.d/99-locachy-cpu.conf\n', 1)[1]
         group = after_path.split('\n) || die "could not write $makepkg_conf"', 1)[0] + \
@@ -311,14 +352,18 @@ class TargetRoot(unittest.TestCase):
                                    f'exec "{real_sync}" "$@"\n')
         (shim / "sync").chmod(0o755)
         failing_path = f"{shim}{os.pathsep}{os.environ['PATH']}"
-        for number, (cpu, level) in enumerate((("x86-64-v3", "x86-64-v3"), ("x86-64", "x86-64"),
-                                               ("ivybridge", "x86-64-v2"))):
+        for number, (cpu, level, march, rust, last) in enumerate((
+                ("x86-64-v3", "x86-64-v3", "x86-64-v3", "x86-64-v3", "export GOAMD64=v3\n"),
+                ("x86-64", "x86-64", "x86-64", "x86-64", ""),
+                ("ivybridge", "x86-64-v2", "ivybridge", "ivybridge", "export GOAMD64=v2\n"),
+                ("aarch64", "aarch64", "armv8-a", "generic", "PKGEXT='.pkg.tar.zst'\n"),
+                ("cortex-a53", "aarch64", "cortex-a53", "cortex-a53", "PKGEXT='.pkg.tar.zst'\n"))):
             tune = " -mtune=generic" if cpu == level else ""
             case_root = self.root / f"case-{number}"
             drop_dir = case_root / "etc/makepkg.conf.d"
             drop_dir.mkdir(parents=True)
             drop = drop_dir / "99-locachy-cpu.conf"
-            env = dict(os.environ, root=str(case_root), cpu=cpu, level=level, tune=tune)
+            env = dict(os.environ, root=str(case_root), cpu=cpu, level=level, tune=tune, march=march, rust_cpu=rust)
             with self.subTest(cpu=cpu, level=level):
                 # A successful write replaces the older drop-in with a new file.
                 drop.write_text("OLD\n")
@@ -326,13 +371,9 @@ class TargetRoot(unittest.TestCase):
                 result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 text = drop.read_text()
-                self.assertIn(f"# LOCachy local builds target {cpu} (CPU level {level}).\n", text)
-                self.assertIn(f"    printf '%s' '-march={cpu}{tune}'\n", text)
-                self.assertIn(f'RUSTFLAGS="${{RUSTFLAGS:+$RUSTFLAGS }}-C target-cpu={cpu}"\n', text)
-                if level == "x86-64":
-                    self.assertNotIn("GOAMD64", text)
-                else:
-                    self.assertTrue(text.endswith(f"export GOAMD64=v{level[len('x86-64-v'):]}\n"), text)
+                self.assertIn(f"# LOCachy local builds target {march} (CPU level {level}).\n", text)
+                self.assertIn(f"    printf '%s' '-march={march}{tune}'\n", text)
+                self.assertTrue(text.endswith(f'RUSTFLAGS="${{RUSTFLAGS:+$RUSTFLAGS }}-C target-cpu={rust}"\n{last}'), text)
                 self.assertNotEqual(drop.stat().st_ino, old_inode)
                 self.assertEqual(drop.stat().st_mode & 0o777, 0o644)
                 self.assertEqual([p.name for p in drop_dir.iterdir()], ["99-locachy-cpu.conf"])

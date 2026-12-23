@@ -23,10 +23,8 @@ int base_inotify_open(const struct base_watch_spec *spec, size_t n, int *wds)
     for (size_t i = 0; i < n; i++) {
         int wd = inotify_add_watch(fd, spec[i].path, spec[i].mask);
         if (wd < 0) {
-            int error = errno;
-            close(fd);
+            base_close(fd);
             if (wds) while (i) wds[--i] = -1;
-            errno = error;
             return -1;
         }
         if (wds) wds[i] = wd;
@@ -41,14 +39,9 @@ int open_uevent_socket_groups(unsigned int groups)
     int rcv = 256 * 1024;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcv, sizeof rcv);
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
-    struct sockaddr_nl sa;
-    memset(&sa, 0, sizeof sa);
-    sa.nl_family = AF_NETLINK;
-    sa.nl_groups = groups;
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
+    const struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = groups };
+    if (bind(fd, (const struct sockaddr *)&sa, sizeof sa) != 0) {
+        base_close(fd);
         return -1;
     }
     return fd;

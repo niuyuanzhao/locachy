@@ -1,7 +1,10 @@
 #!/bin/bash
 # make-installer.sh [--profile-only] WORK_DIRECTORY OUTPUT_DIRECTORY
-# One generic x86-64 installation medium, composed from packaged archiso.
+# One generic installation medium for this machine's architecture (ARCH_TABLE in
+# link/locachy_sys.py), composed from packaged archiso.
 # Target CPU/repository choices belong to locachy-install, never this image.
+# MKARCHISO and ARCHISO_BASELINE name archiso's program and its baseline profile
+# where no package brings them (Arch Linux ARM: tools/ARCHITECTURES.md).
 # Its app presets come from LOCACHY_APPS_SRC (a checkout or export of
 # locachy-apps), validated by link/locachy_apps.py. LOCACHY_APPS_REPO and
 # LOCACHY_APPS_BRANCH override the update source, LOCACHY_APPS_COMMIT names
@@ -13,7 +16,7 @@
 # (installer/sb-chain.py: the newest Fedora's Microsoft-signed shim, signed
 # GRUB and signed kernel), with no prompt and no key of LOCachy's own. Without
 # network access to Fedora's repository the medium is built without it, and
-# says so. LOCACHY_ISO_SB=0 leaves it out.
+# says so. LOCACHY_ISO_SB=0 leaves it out. The chain is x86-64's only.
 set -euo pipefail
 export LC_ALL=C.UTF-8
 
@@ -55,6 +58,8 @@ case "$out/" in "$work/"*) die "output must not be inside work" ;; esac
 case "$work/" in "$out/"*) die "work must not be inside output" ;; esac
 [ -f "$baseline/profiledef.sh" ] && [ -f "$baseline/packages.x86_64" ] || die "packaged archiso baseline is missing: $baseline"
 [ -f "$src/link/locachy-install" ] || die "source installer entry is missing: $src/link/locachy-install"
+arch_fact() { python3 -I "$src/link/locachy_sys.py" arch "$1"; }
+arch=$(arch_fact arch) && level=$(arch_fact default_level) || die "no installation medium for this machine's architecture"
 apps_src=${LOCACHY_APPS_SRC:-}
 [ -n "$apps_src" ] && [ -d "$apps_src" ] ||
     die "the app presets are missing: LOCACHY_APPS_SRC must be a checkout or export of their repository (locachy-apps)"
@@ -113,9 +118,15 @@ fi
 sb_want=${LOCACHY_ISO_SB:-1}
 case "$sb_want" in 0|1) ;; *) die "LOCACHY_ISO_SB must be 0 or 1 (got: $sb_want)" ;; esac
 sb_note=
+if [ "$arch" != x86_64 ]; then
+    [ "${LOCACHY_ISO_SB:-0}" = 0 ] || die "LOCACHY_ISO_SB=1: the signed boot chain (installer/sb-chain.py) is x86-64's only"
+    sb_want=0
+    sb_note="make-installer: there is no signed boot chain for $level: this medium starts only with Secure Boot off"
+fi
 
 if [ "$profile_only" = 0 ]; then
     command -v "$mkarchiso" >/dev/null || die "mkarchiso is not available"
+    [ "$arch" = x86_64 ] || grep -q '^Server' /etc/pacman.d/mirrorlist || die "/etc/pacman.d/mirrorlist has no mirror"
     if [ "$sb_want" = 1 ]; then
         for tool in curl bsdtar zstd depmod; do
             command -v "$tool" >/dev/null || die "$tool is needed for the Secure Boot chain (sb-chain.py)"
@@ -132,27 +143,40 @@ mkdir "$profile"
 cp -a "$baseline/." "$profile/"
 root=$profile/airootfs
 payload=$root/usr/local/src/locachy
-mkdir -p "$payload" "$root/usr/local/bin" "$root/etc/locachy" "$root/etc/pacman.d" "$root/etc/NetworkManager/conf.d" "$root/etc/systemd/system/multi-user.target.wants"
-for dir in base init progs edit link tools pkgbuilds aur-patches containers installer; do
-    cp -a "$src/$dir" "$payload/$dir"
-done
-[ ! -d "$src/po" ] || cp -a "$src/po" "$payload/po"
-[ ! -d "$src/machines" ] || cp -a "$src/machines" "$payload/machines"
-for file in make-root.sh make.sh make-installer.sh packages rc.conf; do
-    cp -a "$src/$file" "$payload/$file"
-done
+mkdir -p "$payload" "$root/usr/local/bin" "$root/usr/local/lib/locachy" "$root/etc/locachy" "$root/etc/pacman.d/hooks" \
+    "$root/etc/NetworkManager/conf.d" "$root/etc/systemd/system/multi-user.target.wants"
+cp -a "$src"/{base,init,progs,edit,link,tools,po,machines,pkgbuilds,aur-patches,containers,installer} \
+    "$src"/{make-root.sh,make.sh,make-installer.sh,packages,rc.conf} "$payload/"
 # The upstream profile remains the template. These are only image metadata
 # overrides, not a copied archiso implementation or a replacement initramfs.
-cat "$payload/installer/profiledef.append" >>"$profile/profiledef.sh"
+sed "s/x86_64/$arch/; s/x86-64/$level/" "$payload/installer/profiledef.append" >>"$profile/profiledef.sh"
 python3 -I "$payload/installer/rescue-boot-entries.py" "$profile"
+{ cat "$baseline/packages.x86_64"; printf '\n'; cat "$payload/installer/packages.x86_64"; } |
+    awk 'NF && $1 !~ /^#/ && !seen[$1]++ {print $1}' |
+    python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import locachy_sys
+print(*locachy_sys.filter_base_packages(sys.stdin.read().split()), sep="\n")' "$payload/link" >"$work/packages"
+pacman_conf=$payload/installer/pacman.conf
+if [ "$arch" = x86_64 ]; then
+    install -m 644 "$payload/installer/mirrorlist" "$root/etc/pacman.d/mirrorlist"
+else
+    # The architecture's own repositories, through a mirror list: this machine's
+    # while the medium is made (as make-root.sh), its mirror list package's on it.
+    # No CheckSpace: a chroot does not see the mounts it needs.
+    pacman_conf=$work/pacman.conf
+    python3 -IB "$payload/link/locachy-repos" config --level "$level" --rc /dev/null |
+        sed '/^CheckSpace$/d' >"$pacman_conf" || die "locachy-repos failed"
+    # The kernel package has neither archiso's file name nor its boards'
+    # DeviceTrees in the image. (mkarchiso's own way to add them, with the
+    # package stubble, takes one vendor's; its warning about that is expected.)
+    printf '%s\n' $(arch_fact bootstrap_packages) systemd-ukify >>"$work/packages"
+    install -D -m 644 "$payload/installer/medium-kernel.hook" "$root/etc/pacman.d/hooks/90-locachy-medium-kernel.hook"
+fi
+install -m 644 "$work/packages" "$profile/packages.$arch"
 # archiso honors a nondefault profile CacheDir. Do not reuse a host cache
 # which may contain a differently built package with the same name/version.
 awk -v cache="$cache" '{print; if ($0 == "[options]") print "CacheDir = " cache}' \
-    "$payload/installer/pacman.conf" >"$profile/pacman.conf"
-{ cat "$baseline/packages.x86_64"; printf '\n'; cat "$payload/installer/packages.x86_64"; } |
-    awk 'NF && $1 !~ /^#/ && !seen[$1]++ {print $1}' >"$profile/packages.x86_64"
-install -m 644 "$payload/installer/pacman.conf" "$root/etc/pacman.conf"
-install -m 644 "$payload/installer/mirrorlist" "$root/etc/pacman.d/mirrorlist"
+    "$pacman_conf" >"$profile/pacman.conf"
+install -m 644 "$pacman_conf" "$root/etc/pacman.conf"
 # Where locachy-install reads them by default (LOCACHY_TRUSTED_SIGNERS).
 [ -z "$signers" ] || install -m 644 -- "$signers" "$root/etc/locachy/trusted-signers"
 
@@ -227,23 +251,34 @@ with open(origin, "w", encoding="utf-8") as f:
     f.write("\n")
 PY
 ) || die "the app presets in $apps_src: $why"
-mkdir -p "$root/usr/local/lib/locachy"
 install -m 755 "$payload/installer/locachy-install" "$root/usr/local/bin/locachy-install"
 install -m 755 "$payload/installer/locachy-rescue" "$root/usr/local/bin/locachy-rescue"
 install -m 755 "$payload/installer/locachy-rescue-storage" "$root/usr/local/lib/locachy/rescue-storage"
 install -m 755 "$payload/installer/rescue-link.py" "$root/usr/local/lib/locachy/rescue-link.py"
 install -m 644 "$payload/installer/locachy-rescue.service" "$root/etc/systemd/system/locachy-rescue.service"
 install -m 644 "$payload/installer/locachy-rescue-link.service" "$root/etc/systemd/system/locachy-rescue-link.service"
-install -m 644 "$payload/installer/issue" "$root/etc/issue"
+sed "s/x86-64/$level/" "$payload/installer/issue" | install -m 644 /dev/stdin "$root/etc/issue"
 install -m 644 "$payload/installer/NetworkManager.conf" "$root/etc/NetworkManager/conf.d/20-locachy-installer.conf"
-# Build the live programs from the same sources the ISO carries. Compile
-# with relative include paths so absolute work paths may contain spaces.
-(cd "$payload" && sh installer/make-live.sh . "$root")
+# The live programs are built from this source in the medium's own root, once
+# its packages are there: by the compiler and for the libraries they run with,
+# whatever this host has. The medium then starts them without a build
+# (installer/live-update.py). pacman goes on after a hook that failed, and
+# mkarchiso shows no hook's output: both are checked below.
+cat >"$root/etc/pacman.d/hooks/95-locachy-medium-programs.hook" <<'EOF'
+[Trigger]
+Type = Package
+Operation = Install
+Target = base
+
+[Action]
+Description = Building the live medium's programs...
+When = PostTransaction
+Exec = /bin/sh -c "exec python3 -I /usr/local/src/locachy/installer/live-update.py --source /usr/local/src/locachy --mode medium >/usr/local/lib/locachy/live.log 2>&1"
+EOF
 mkdir -p "$root/etc/systemd/system/getty@tty1.service.d" "$root/root"
 install -m 644 "$payload/installer/autologin.conf" "$root/etc/systemd/system/getty@tty1.service.d/autologin.conf"
 install -m 644 "$payload/installer/bash_profile" "$root/root/.bash_profile"
 install -m 644 "$payload/installer/locachy-clipboard.service" "$root/etc/systemd/system/locachy-clipboard.service"
-mkdir -p "$root/etc/systemd/system/multi-user.target.wants"
 ln -sfn ../locachy-clipboard.service "$root/etc/systemd/system/multi-user.target.wants/locachy-clipboard.service"
 ln -sfn ../locachy-rescue.service "$root/etc/systemd/system/multi-user.target.wants/locachy-rescue.service"
 # The rescue boot entry runs its own UI service on tty1, not an autologin shell.
@@ -268,15 +303,9 @@ ln -sfn /run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf"
 
 # archiso copies overlay files as 0644 unless its profile specifies otherwise.
 # Preserve executable source entry points without granting execute to data/code.
-printf '\nfile_permissions+=(\n  ["/usr/local/bin/locachy-install"]="0:0:755"\n' >>"$profile/profiledef.sh"
-for name in installer term rescue locachy-rescue; do
-    printf '  ["/usr/local/bin/%s"]="0:0:755"\n' "$name" >>"$profile/profiledef.sh"
-done
-for name in rescue-storage rescue-link.py; do
-    printf '  ["/usr/local/lib/locachy/%s"]="0:0:755"\n' "$name" >>"$profile/profiledef.sh"
-done
-printf '  ["/usr/local/lib/locachy/keytable"]="0:0:755"\n  ["/usr/local/lib/locachy/clipboard"]="0:0:755"\n' \
-    >>"$profile/profiledef.sh"
+printf '\nfile_permissions+=(\n' >>"$profile/profiledef.sh"
+printf '  ["/usr/local/%s"]="0:0:755"\n' bin/locachy-install bin/locachy-rescue \
+    lib/locachy/rescue-storage lib/locachy/rescue-link.py >>"$profile/profiledef.sh"
 while IFS= read -r file; do
     IFS= read -r first <"$file" || true
     case "$first" in
@@ -288,7 +317,7 @@ while IFS= read -r file; do
     esac
 done < <(find "$payload" -type f | LC_ALL=C sort)
 printf ')\n' >>"$profile/profiledef.sh"
-printf 'make-installer: generic x86-64 profile: %s\n' "$profile"
+printf 'make-installer: generic %s profile: %s\n' "$level" "$profile"
 if [ "$profile_only" = 1 ]; then
     [ -z "$signers_note" ] || printf '%s\n' "$signers_note" >&2
     exit 0
@@ -323,9 +352,14 @@ patch --batch --fuzz=0 -p1 -d "$work" <"$payload/installer/archiso-readonly-seed
 LOCACHY_ISO_SB_HOOK="$sb_hook" \
 LOCACHY_ISO_SB_CHAIN="$sb_chain" \
     "$work/mkarchiso" -w "$work/build" -o "$out" "$profile"
-python3 -I - "$profile" "$out" "$payload" "$catalog" "$origin" "$sb_chain" <<'PY'
+live=$work/build/$arch/airootfs/usr/local
+[ -x "$live/bin/rescue" ] || {
+    cat "$live/lib/locachy/live.log" >&2 || :
+    die "the medium's own programs were not built in its root (the reason above); its image in $out is not usable"
+}
+python3 -I - "$profile" "$out" "$payload" "$catalog" "$origin" "$sb_chain" "$arch" "$level" <<'PY'
 import json, pathlib, sys, time
-profile, out, payload, catalog, origin, sb_chain = sys.argv[1:]
+profile, out, payload, catalog, origin, sb_chain, arch, level = sys.argv[1:]
 profile, out, payload, catalog, origin = map(pathlib.Path, (profile, out, payload, catalog, origin))
 images = sorted(out.glob('*.iso'))
 if len(images) != 1:
@@ -344,9 +378,9 @@ if sb_chain:
                    'packages': chain['packages']}
 else:
     secure_boot = {'chain': ''}
-record = {'cpu_baseline': 'x86-64', 'target_built_on_install': True, 'iso': image.name,
+record = {'cpu_baseline': level, 'target_built_on_install': True, 'iso': image.name,
           'sha256': checksum, 'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-          'packages': (profile / 'packages.x86_64').read_text().splitlines(), 'source_sha256': inputs,
+          'packages': (profile / f'packages.{arch}').read_text().splitlines(), 'source_sha256': inputs,
           'source_origin': json.loads(origin.read_text(encoding='utf-8')), 'apps_catalog_sha256': catalog_inputs,
           'secure_boot': secure_boot}
 write_json_atomic(out / 'build.json', record, locked=False)

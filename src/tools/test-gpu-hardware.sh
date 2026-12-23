@@ -1,7 +1,11 @@
 #!/bin/bash
 # Device-free tests for GPU hardware assets:
 # - machine profiles' GPU power keys, and every driver package under machines/
-#   (DKMS form; compiled against kernel headers when available)
+#   (DKMS form; built against kernel headers when available, with DKMS where it is
+#   installed)
+# - locachy_drivers.py: driver_packages and gpu_power_driver through one path
+#   (registered, built per kernel, skipped, failed, updated, removed, load order),
+#   and what locachy-pkg does for them
 # - the gpu-unlock recipe (pinned git candidate, adapter, PCI ID patch input) and
 #   locachy-gpu-unlock (install through locachy-build --local, set, remove, drop-ins)
 # - locachy-gpu-power (profile-declared modules and modes, auto/AC mapping, refused
@@ -82,6 +86,7 @@ print("PASS hp-omen-17-ck1.conf syntax and installer discovery")
 # prepare() adds the PCI IDs of extra-pci-ids.tsv once.
 import types
 sys.path.insert(0, str(src / "link"))
+import locachy_sys as lsys
 import locachy_upstream as upstream_mod
 recipe_src = src / "pkgbuilds/gpu-unlock"
 assert upstream_mod.recipe_outputs(recipe_src, "gpu-unlock") == ["gpu-unlock-dkms", "gpu-unlock-firmware"]
@@ -266,6 +271,7 @@ acme = mdir / "acme-gpu"
 (acme / "Makefile").write_text("obj-m += src/acme_pwr.o\n", encoding="utf-8")
 (acme / "src/acme_pwr.c").write_text("/* fixture */\n", encoding="utf-8")
 (acme / "linked.c").symlink_to("/etc/hostname")
+(acme / "modules-load.conf").write_text("# no alias\nacme_pwr\n", encoding="utf-8")
 (mdir / "acme-laptop.conf").write_text(
     '# Hardware profile: a fixture machine\n'
     'description="Acme fixture laptop"\n'
@@ -298,26 +304,130 @@ sys_mod.mkdir()
 rm_log = out / "rmmod-calls.log"
 busy = out / "rmmod-busy"
 busy.mkdir()
-fake_rmmod = out / "fake-rmmod"
-# A dry-run hook for rmmod: it refuses a module that has a marker in busy/ ("in use"),
-# and otherwise unloads it by removing its /sys/module directory.
-write_exec(fake_rmmod, f"""#!/bin/sh
+# The kernel tools, first on PATH. rmmod refuses a module that has a marker in busy/
+# ("in use") and otherwise unloads it by removing its /sys/module directory;
+# modprobe only records its call.
+hw_bin = out / "hw-bin"
+hw_bin.mkdir()
+write_exec(hw_bin / "rmmod", f"""#!/bin/sh
 set -eu
 printf 'rmmod %s\\n' "$*" >>"{rm_log}"
 if [ -e "{busy}/$1" ]; then echo "rmmod: ERROR: Module $1 is in use" >&2; exit 1; fi
 rm -rf "{sys_mod}/$1"
 """)
+modprobe_log = out / "modprobe-calls.log"
+write_exec(hw_bin / "modprobe", f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"{modprobe_log}\"\n")
+# modinfo finds a module by its file in that kernel's tree.
+write_exec(hw_bin / "modinfo", """#!/bin/sh
+[ -f "$LOCACHY_GPU_POWER_ROOT/usr/lib/modules/$2/updates/dkms/$3.ko" ] || { echo "modinfo: ERROR: Module $3 not found." >&2; exit 1; }
+""")
+# DKMS as 3.5.1 behaves (dkms-project/dkms, dkms.in), its tree in dkms-tree/NAME: VERSION/KERNEL
+# is a build, kernel-KERNEL names the version installed for it. A module (.ko) is the text of
+# the .c files it was built from. dkms-result/NAME or NAME@KERNEL ("CODE TEXT") makes that
+# package's builds end so.
+dkms_tree, dkms_result, dkms_log = out / "dkms-tree", out / "dkms-result", out / "dkms-calls.log"
+dkms_result.mkdir()
+write_exec(hw_bin / "dkms", """#!/usr/bin/env python3
+import os, pathlib, re, shutil, sys
+out, root = pathlib.Path(os.environ["HW_OUT"]), pathlib.Path(os.environ["LOCACHY_GPU_POWER_ROOT"])
+with (out / "dkms-calls.log").open("a", encoding="utf-8") as log:
+    log.write(" ".join(sys.argv[1:]) + "\\n")
+force = "--force" in sys.argv
+command, *args = [a for a in sys.argv[1:] if a != "--force"]
+trees = out / "dkms-tree"
+copy = lambda ref: root / "usr/src" / ref.replace("/", "-")
+broken = lambda ref: (trees / ref).is_dir() and not copy(ref).is_dir()
+
+def die(code, text):
+    print(text, file=sys.stderr)
+    sys.exit(code)
+
+def active(ref, kernel):
+    link = trees / ref.split("/")[0] / f"kernel-{kernel}"
+    return link if link.is_file() and link.read_text() == ref else None
+
+def ko(ref, kernel):
+    conf = copy(ref) / "dkms.conf"
+    if not conf.is_file():
+        die(4, "Error! Could not locate dkms.conf file.")
+    module = re.search(r'BUILT_MODULE_NAME.0.="(.*)"', conf.read_text(encoding="utf-8"))[1]
+    return root / "usr/lib/modules" / kernel / "updates/dkms" / f"{module}.ko"
+
+def build(ref, kernel):
+    if not (copy(ref) / "dkms.conf").is_file():
+        die(2, "Error! Could not find module source directory.")
+    made = trees / ref / kernel
+    made.parent.mkdir(parents=True, exist_ok=True)
+    if made.is_file() and not force:
+        return
+    made.unlink(missing_ok=True)
+    for rule in (ref.split("/")[0], ref.split("/")[0] + "@" + kernel):
+        if (out / "dkms-result" / rule).is_file():
+            code, text = (out / "dkms-result" / rule).read_text(encoding="utf-8").split(" ", 1)
+            die(int(code), text)
+    made.write_text("".join(c.read_text(encoding="utf-8") for c in sorted(copy(ref).rglob("*.c"))), encoding="utf-8")
+
+if command == "status" and not args:
+    for ref in sorted(f"{v.parent.name}/{v.name}" for v in trees.glob("*/*") if v.is_dir()):
+        kernels = sorted(p.name for p in (trees / ref).iterdir())
+        if broken(ref) or not kernels:
+            print(f"{ref}: {'broken' if broken(ref) else 'added'}")
+            continue
+        for kernel in kernels:
+            print(f"{ref}, {kernel}, x86_64: {'installed' if active(ref, kernel) else 'built'}")
+    sys.exit()
+ref, *args = args
+if broken(ref):
+    die(4, f"Error! {ref} is broken!")
+if command == "build" and args[:1] == ["-k"]:
+    build(ref, args[1])
+elif command == "install" and args[:1] == ["-k"]:
+    kernel, made = args[1], trees / ref / args[1]
+    if active(ref, kernel) and made.is_file() and not force:
+        sys.exit()
+    if not made.is_file():
+        build(ref, kernel)
+    there = ko(ref, kernel)
+    if there.is_file() and there.read_text() == made.read_text() and not force:
+        die(6, "Error! Installation aborted.")
+    link = trees / ref.split("/")[0] / f"kernel-{kernel}"
+    if link.is_file():
+        if broken(link.read_text()):
+            die(6, "Error! Failed to uninstall the version there.")
+        ko(link.read_text(), kernel).unlink(missing_ok=True)
+    there.parent.mkdir(parents=True, exist_ok=True)
+    there.write_text(made.read_text())
+    link.write_text(ref)
+elif command == "remove" and args == ["--all"]:
+    if not (trees / ref).is_dir():
+        die(3, f"Error! {ref} is not located in the DKMS tree.")
+    for made in (trees / ref).iterdir():
+        if link := active(ref, made.name):
+            ko(ref, made.name).unlink(missing_ok=True)
+            link.unlink()
+    shutil.rmtree(trees / ref)
+else:
+    die(1, f"Unknown action: {sys.argv}")
+""")
 
 penv = dict(os.environ)
 penv.update({
+    "PATH": f"{hw_bin}:{os.environ.get('PATH', '')}",
+    "HW_OUT": str(out),
     "LOCACHY_GPU_POWER_ROOT": str(proot),
-    "LOCACHY_GPU_POWER_RMMOD": str(fake_rmmod),
     "LOCACHY_MACHINES_DIR": str(mdir),
-    "LOCACHY_GPU_POWER_DRY_RUN": "1",
     "LOCACHY_GPU_POWER_NO_SIGNAL": "1",
     "LOCACHY_GPU_POWER_SYS_PS": str(ps_dir),
     "LOCACHY_GPU_POWER_SYS_MODULE": str(sys_mod),
 })
+# The installed kernels: the running one, another, and one without its headers.
+running = os.uname().release
+KERNELS = sorted((running, "6.1.0-other"))
+for kernel in (*KERNELS, "6.0.0-bare"):
+    (proot / "usr/lib/modules" / kernel).mkdir(parents=True)
+    (proot / "usr/lib/modules" / kernel / "modules.order").touch()
+for kernel in KERNELS:
+    (proot / "usr/lib/modules" / kernel / "build").mkdir()
 
 def run_power(*args, expect_ok=True):
     r = subprocess.run([sys.executable, "-B", str(src / "link/locachy-gpu-power"), *args],
@@ -360,11 +470,14 @@ assert power_status()["module_loaded"] is True
 (sys_mod / "hp_omen_gpu").rmdir()
 
 run_power("apply")
-dkms_dir = proot / "usr/src/hp-omen-gpu-1.0"
+dkms_dir = proot / "usr/src/hp-omen-gpu-1.1"
 assert sorted(p.name for p in dkms_dir.iterdir()) == sorted(p.name for p in (src / "machines/hp-omen-gpu").iterdir())
 for f in dkms_dir.iterdir():
     assert stat.S_IMODE(f.stat().st_mode) == 0o644, f
-assert omen_ml.read_text() == HEADER + "hp_omen_gpu\n", omen_ml.read_text()
+assert omen_ml.read_text() == (src / "machines/hp-omen-gpu/modules-load.conf").read_text(), omen_ml.read_text()
+assert omen_ml.read_text().endswith("\nhp_omen_gpu\n")
+assert [p.name for p in sorted((dkms_tree / "hp-omen-gpu/1.1").iterdir())] == KERNELS
+assert modprobe_log.read_text() == "hp_omen_gpu ctgp=1 ppab=1 dstate=1\n"
 assert omen_mp.read_text() == HEADER + "options hp_omen_gpu ctgp=1 ppab=1 dstate=1\n", omen_mp.read_text()
 assert stat.S_IMODE(omen_mp.stat().st_mode) == 0o644
 assert "service_nvidia_powerd=" not in rc_file.read_text()
@@ -430,10 +543,11 @@ assert (acme_src / "dkms.conf").is_file() and (acme_src / "Makefile").is_file()
 assert (acme_src / "src/acme_pwr.c").is_file() and stat.S_IMODE((acme_src / "src").stat().st_mode) == 0o755
 assert not (acme_src / "linked.c").exists() and not (acme_src / "linked.c").is_symlink()
 assert "linked.c: not a regular file, left out" in r.stdout, r.stdout
-assert acme_ml.read_text() == HEADER + "acme_pwr\n"
+assert acme_ml.read_text() == "# no alias\nacme_pwr\n"
 assert acme_mp.read_text() == HEADER + "options acme_pwr level=3 boost=on curve=-1,2:3\n"
-# The previous machine's driver must not load at the next start.
+# The previous machine's driver is gone: not loaded at the next start, not built for the next kernel.
 assert not omen_ml.exists() and not omen_mp.exists()
+assert not dkms_dir.exists() and not (dkms_tree / "hp-omen-gpu/1.1").exists()
 (ps_dir / "AC0/online").write_text("0\n")
 run_power("apply")
 assert acme_mp.read_text() == HEADER + "options acme_pwr level=1\n"
@@ -481,7 +595,7 @@ run_power("apply", expect_ok=False)
 print("PASS locachy-gpu-power refuses bad params, unknown auto targets, unknown methods, unreadable dkms.conf")
 
 # 4d. remove after a profile change: every managed drop-in goes (the old OMEN
-# header too), another tool's stays; the current profile's DKMS copy goes.
+# header too), another tool's stays; the driver there is goes, whatever the profile.
 rc_file.write_text('machine="hp-omen-17-ck1"\n', encoding="utf-8")
 run_power("apply")
 assert omen_mp.is_file() and not acme_mp.exists()
@@ -491,14 +605,14 @@ other = modprobe_d / "50-locachy-gpu-unlock.conf"
 other.write_text("# Managed by locachy-gpu-unlock\nsoftdep nvidia pre: gpu_unlock\n")
 rc_file.write_text('machine="acme-laptop"\nnvidia_powerd="1"\nservice_nvidia_powerd="/usr/bin/nvidia-powerd"\n',
                    encoding="utf-8")
-assert acme_src.is_dir()
+assert dkms_dir.is_dir() and not acme_src.exists()
 r = run_power("remove")
 assert not omen_ml.exists() and not omen_mp.exists() and not old_style.exists()
 assert other.is_file()
-assert not acme_src.exists()
+assert not dkms_dir.exists() and not (dkms_tree / "hp-omen-gpu/1.1").exists()
 rc_txt = rc_file.read_text()
 assert 'nvidia_powerd="0"' in rc_txt and "service_nvidia_powerd=" not in rc_txt
-assert "acme-gpu DKMS" in r.stdout, r.stdout
+assert "removed the GPU power driver and its drop-ins" in r.stdout, r.stdout
 # A machine without a method: apply removes managed drop-ins and only syncs nvidia-powerd.
 rc_file.write_text('machine="hp-omen-17-ck1"\n', encoding="utf-8")
 run_power("apply")
@@ -509,25 +623,23 @@ assert (nst["method"], nst["modes"], nst["error"]) == ("none", [], "")
 run_power("apply", "full", expect_ok=False)
 r = run_power("apply")
 assert "no machine gpu_power_method" in r.stdout
-assert not omen_ml.exists() and not omen_mp.exists() and other.is_file()
+assert not omen_ml.exists() and not omen_mp.exists() and other.is_file() and not dkms_dir.exists()
 run_power("remove")
-# No driver known now: the OMEN DKMS copy stays (its drop-ins are gone, so it never loads).
-assert dkms_dir.is_dir()
-# A profile whose driver cannot be read: the drop-ins still go, then the honest error.
+# A profile whose driver cannot be read: remove needs only its own record.
 rc_file.write_text('machine="hp-omen-17-ck1"\n', encoding="utf-8")
 run_power("apply")
 rc_file.write_text('machine="acme-laptop"\ngpu_power_driver="no-such-gpu"\nnvidia_powerd="1"\n', encoding="utf-8")
-r = run_power("remove", expect_ok=False)
-assert "its DKMS stays" in r.stderr and "has no dkms.conf" in r.stderr, r.stderr
+run_power("remove")
 assert not omen_ml.exists() and not omen_mp.exists() and 'nvidia_powerd="0"' in rc_file.read_text()
-print("PASS locachy-gpu-power remove after a profile change, and apply without a method, clean managed drop-ins")
+assert not dkms_dir.exists() and not (proot / "var/lib/locachy/driver-packages").exists()
+print("PASS locachy-gpu-power remove after a profile change, and apply without a method, clean the driver and managed drop-ins")
 
 # 4f. A profile switch unloads the module the previous profile loaded (rmmod) and
-# records what was applied; the old package's DKMS copy stays; an in-use module
+# records what was applied; the old package goes from DKMS; an in-use module
 # keeps the record and says why, and the next apply retries; an unreadable record
 # is an error, never a guess; a machine without a method unloads it too.
 state_file = proot / "var/lib/locachy/gpu-power.json"
-omen_dkms = proot / "usr/src/hp-omen-gpu-1.0"
+omen_dkms = proot / "usr/src/hp-omen-gpu-1.1"
 (sys_mod / "hp_omen_gpu").mkdir(exist_ok=True)           # OMEN's module is loaded
 rc_file.write_text('machine="hp-omen-17-ck1"\n', encoding="utf-8")
 run_power("apply")
@@ -543,7 +655,7 @@ assert rm_log.read_text() == "rmmod hp_omen_gpu\n", rm_log.read_text()
 assert not (sys_mod / "hp_omen_gpu").exists()
 assert json.loads(state_file.read_text()) == {
     "module": "acme_pwr", "package": "acme-power", "unloaded_module": "hp_omen_gpu"}, state_file.read_text()
-assert omen_dkms.is_dir(), "the old package's DKMS copy must stay"
+assert not omen_dkms.exists(), "the profile no longer names the old package"
 assert acme_mp.is_file() and not omen_mp.exists()
 st = power_status()
 assert (st["applied_module"], st["unloaded_module"], st["stale_module"], st["unload_error"]) == (
@@ -559,7 +671,7 @@ r = run_power("apply", expect_ok=False)
 assert "could not unload previously applied module acme_pwr" in r.stderr and "in use" in r.stderr, r.stderr
 rec = json.loads(state_file.read_text())
 assert (rec["module"], rec["package"]) == ("acme_pwr", "acme-power") and "in use" in rec["unload_error"], rec
-assert (sys_mod / "acme_pwr").is_dir() and not omen_mp.exists() and acme_mp.is_file()
+assert (sys_mod / "acme_pwr").is_dir() and not omen_mp.exists() and acme_mp.is_file() and acme_src.is_dir()
 assert 'machine="hp-omen-17-ck1"' in rc_file.read_text() and 'gpu_power_mode=' not in rc_file.read_text()
 st = power_status()
 assert "in use" in st["unload_error"] and st["stale_module"] == "acme_pwr" and st["applied_module_loaded"] is True
@@ -568,20 +680,19 @@ run_power("apply")
 assert json.loads(state_file.read_text()) == {
     "module": "hp_omen_gpu", "package": "hp-omen-gpu", "unloaded_module": "acme_pwr"}, state_file.read_text()
 assert not (sys_mod / "acme_pwr").exists() and omen_mp.is_file()
-print("PASS locachy-gpu-power profile switch unloads the previous module, keeps its DKMS copy; in use keeps the record and retries")
+print("PASS locachy-gpu-power profile switch unloads the previous module, removes its package; in use keeps both and retries")
 
-# remove after a switch: the recorded module is unloaded, the current package's copy goes,
-# the old package's stays; the record names what was unloaded.
+# remove after a switch: the recorded module is unloaded and its package goes; the
+# record names what was unloaded.
 (sys_mod / "hp_omen_gpu").mkdir(exist_ok=True)
 rc_file.write_text('machine="acme-laptop"\n', encoding="utf-8")
-acme_src.mkdir(parents=True, exist_ok=True)
 run_power("remove")
 assert json.loads(state_file.read_text()) == {"module": "", "package": "", "unloaded_module": "hp_omen_gpu"}, state_file.read_text()
-assert not (sys_mod / "hp_omen_gpu").exists() and not acme_src.exists() and omen_dkms.is_dir()
+assert not (sys_mod / "hp_omen_gpu").exists() and not acme_src.exists() and not omen_dkms.exists()
 assert not acme_mp.exists() and not omen_mp.exists()
 st = power_status()
 assert (st["applied_module"], st["unloaded_module"], st["error"]) == ("", "hp_omen_gpu", "")
-print("PASS locachy-gpu-power remove after a switch: recorded module unloaded, old DKMS copy kept")
+print("PASS locachy-gpu-power remove after a switch: recorded module unloaded, its package removed")
 
 # A machine without a method unloads the recorded module too.
 (sys_mod / "acme_pwr").mkdir(exist_ok=True)
@@ -605,6 +716,271 @@ assert "unreadable applied GPU power state" in r.stderr, r.stderr
 assert state_file.read_text(encoding="utf-8") == "{not json"
 state_file.unlink()
 print("PASS locachy-gpu-power unreadable applied-state record: reported by status, apply and remove, not guessed")
+
+# 4g. driver_packages (locachy_drivers.py), through the path gpu_power_driver takes:
+# every named package registered and built for each kernel with headers, its
+# modules-load.conf in place; nothing built twice; changed sources built again; a
+# new version in the old one's place; no longer named, removed; a build DKMS rules
+# out is no error; a failed one gives its reason and stops no other.
+import locachy_drivers
+drivers_record = proot / "var/lib/locachy/driver-packages"
+
+def make_driver(name, version="1.0", load=""):
+    (mdir / name).mkdir(exist_ok=True)
+    module = name.replace("-", "_")
+    (mdir / name / "dkms.conf").write_text(
+        f'PACKAGE_NAME="{name}"\nPACKAGE_VERSION="{version}"\nBUILT_MODULE_NAME[0]="{module}"\n', encoding="utf-8")
+    (mdir / name / f"{module}.c").write_text("/* fixture */\n", encoding="utf-8")
+    if load:
+        (mdir / name / "modules-load.conf").write_text(load, encoding="utf-8")
+
+def run_drivers(rc_text, expect_ok=True, **env):
+    """locachy_drivers.py as make.sh runs it: the run, and the DKMS calls that change something."""
+    rc_file.write_text(rc_text, encoding="utf-8")
+    dkms_log.write_text("", encoding="utf-8")
+    r = subprocess.run([sys.executable, "-B", str(src / "link/locachy_drivers.py"), str(proot)],
+                       env={**penv, **env}, capture_output=True, text=True)
+    assert (r.returncode == 0) is expect_ok, (rc_text, r.returncode, r.stdout, r.stderr)
+    return r, [line for line in dkms_log.read_text(encoding="utf-8").splitlines() if line != "status"]
+
+def built(ref):
+    return sorted(p.name for p in (dkms_tree / ref).glob("*"))
+
+copy = lambda ref: proot / "usr/src" / ref.replace("/", "-")
+installs = lambda ref, kernels=None: [f"{step} --force {ref} -k {kernel}" for kernel in kernels or KERNELS for step in ("build", "install")]
+module_at = lambda module, kernel: proot / "usr/lib/modules" / kernel / "updates/dkms" / f"{module}.ko"
+modules = lambda module: {path.read_text() for kernel in KERNELS if (path := module_at(module, kernel)).is_file()}
+uart_ml = modload_d / "50-locachy-acme-uart.conf"
+make_driver("acme-uart", load="# before the others\nacme_uart\n")
+make_driver("acme-thermal")
+TABLET = 'machine="acme-tablet"\n'
+(mdir / "acme-tablet.conf").write_text(
+    'description="Acme fixture tablet"\ndriver_packages="acme-uart acme-thermal"\n', encoding="utf-8")
+
+# A machine that names none, with nothing registered: DKMS is not even asked.
+r, calls = run_drivers('machine="x230-agan"\n')
+assert (r.stdout, r.stderr, dkms_log.read_text()) == ("", "", "") and not drivers_record.exists(), r
+# Another root's kernels, not the running one's alone: as in the installer's chroot.
+r, calls = run_drivers(TABLET)
+assert calls == [*installs("acme-thermal/1.0"), *installs("acme-uart/1.0")], calls
+assert "no headers, so nothing is built for kernel 6.0.0-bare" in r.stderr, r.stderr
+assert drivers_record.read_text() == "acme-thermal/1.0 acme-thermal\nacme-uart/1.0 acme-uart\n", drivers_record.read_text()
+assert (copy("acme-uart/1.0") / "acme_uart.c").is_file() and (copy("acme-thermal/1.0") / "dkms.conf").is_file()
+assert uart_ml.read_text() == "# before the others\nacme_uart\n" and stat.S_IMODE(uart_ml.stat().st_mode) == 0o644
+assert not (modload_d / "50-locachy-acme-thermal.conf").exists()
+assert run_drivers(TABLET)[1] == [], "an unchanged package was built again"
+print("PASS driver_packages: registered, built for every kernel with headers, modules-load.d drop-in; a second run builds nothing")
+
+# An update: other sources of the same version, a new version, a new kernel, a load list taken back.
+(mdir / "acme-uart/acme_uart.c").write_text("/* fixed */\n", encoding="utf-8")
+(mdir / "acme-uart/modules-load.conf").unlink()
+make_driver("acme-thermal", version="1.1")
+(proot / "usr/lib/modules/6.0.0-bare/build").mkdir()
+KERNELS = sorted((*KERNELS, "6.0.0-bare"))
+r, calls = run_drivers(TABLET)
+assert calls == [*installs("acme-thermal/1.1"), *installs("acme-uart/1.0"), "remove acme-thermal/1.0 --all"], calls
+assert modules("acme_uart") == {"/* fixed */\n"} and modules("acme_thermal") == {"/* fixture */\n"}
+assert (copy("acme-uart/1.0") / "acme_uart.c").read_text() == "/* fixed */\n" and not uart_ml.exists()
+assert not copy("acme-thermal/1.0").exists() and copy("acme-thermal/1.1").is_dir()
+assert drivers_record.read_text() == "acme-thermal/1.1 acme-thermal\nacme-uart/1.0 acme-uart\n"
+print("PASS driver_packages: changed sources, a new version and a new kernel are built, the old version goes")
+
+# Both keys. The GPU's driver is locachy-gpu-power's to apply; from then on it is kept
+# current here too, and remove takes it alone. What only the last profile named goes.
+make_driver("acme-uart", load="acme_uart\n")
+run_drivers(TABLET)
+assert uart_ml.is_file()
+BOTH = 'machine="acme-laptop"\ndriver_packages="acme-thermal"\n'
+r, calls = run_drivers(BOTH)
+assert calls == ["remove acme-uart/1.0 --all"], calls
+assert not copy("acme-uart/1.0").exists() and not uart_ml.exists() and not acme_src.exists(), r.stdout
+run_power("apply")
+assert built("acme-power/0.3") == built("acme-thermal/1.1") == KERNELS and acme_ml.is_file() and acme_mp.is_file()
+(acme / "src/acme_pwr.c").write_text("/* fixed */\n", encoding="utf-8")
+r, calls = run_drivers(BOTH)
+assert calls == installs("acme-power/0.3"), calls
+acme_conf = (acme / "dkms.conf").read_text(encoding="utf-8")
+(acme / "dkms.conf").write_text(acme_conf.replace("=0.3", "=0.4"), encoding="utf-8")
+assert run_drivers(BOTH)[1] == [*installs("acme-power/0.4"), "remove acme-power/0.3 --all"]
+(acme / "dkms.conf").write_text(acme_conf, encoding="utf-8")
+assert run_drivers(BOTH)[1] == [*installs("acme-power/0.3"), "remove acme-power/0.4 --all"]
+run_power("remove")
+assert not acme_src.exists() and not acme_ml.exists() and not acme_mp.exists() and copy("acme-thermal/1.1").is_dir()
+assert run_drivers(BOTH)[1] == [], "remove did not last"
+r, calls = run_drivers('machine="x230-agan"\n')
+assert calls == ["remove acme-thermal/1.1 --all"] and not drivers_record.exists() and not copy("acme-thermal/1.1").exists()
+print("PASS driver_packages and gpu_power_driver: one path; the GPU's kept current once applied, removed alone; unnamed ones removed")
+
+# DKMS's exit 77 (BUILD_EXCLUSIVE_*): said, no error. A failed build: its reason, exit 1,
+# the other package built all the same; built once it can be.
+(dkms_result / "acme-thermal").write_text(
+    "77 Warning: dkms.conf for module acme-thermal/1.1 includes BUILD_EXCLUSIVE directives", encoding="utf-8")
+r, calls = run_drivers(TABLET)
+assert all(f"acme-thermal/1.1: not needed for kernel {kernel}" in r.stdout for kernel in KERNELS), r.stdout
+assert r.stderr == "" and built("acme-uart/1.0") == KERNELS and built("acme-thermal/1.1") == [], r.stderr
+(dkms_result / "acme-thermal").write_text("10 Error! Bad return status for module build\nConsult make.log", encoding="utf-8")
+(copy("acme-uart/1.0") / "acme_uart.c").unlink()
+r, calls = run_drivers(TABLET, expect_ok=False)
+for kernel in KERNELS:
+    assert f"acme-thermal/1.1: build for kernel {kernel} failed: Error! Bad return status for module build\nConsult make.log" in r.stderr, r.stderr
+assert built("acme-uart/1.0") == KERNELS and built("acme-thermal/1.1") == []
+(dkms_result / "acme-thermal").unlink()
+assert run_drivers(TABLET)[1] == installs("acme-thermal/1.1")
+# The GPU's: apply gives the reason and sets no options for a module that is not there.
+(dkms_result / "acme-power").write_text("10 Error! Bad return status for module build", encoding="utf-8")
+rc_file.write_text('machine="acme-laptop"\n', encoding="utf-8")
+r = run_power("apply", expect_ok=False)
+assert f"acme-power/0.3: build for kernel {running} failed: Error! Bad return status" in r.stderr and not acme_mp.exists(), r.stderr
+(dkms_result / "acme-power").unlink()
+run_power("remove")
+print("PASS driver_packages: a build DKMS rules out is not needed, a failed one says why, stops no other and is tried again")
+
+# Refused before anything changes: a name that is no package, no DKMS.
+run_drivers(TABLET)
+for extra, env, why in (('driver_packages="acme-gone"\n', {}, "has no dkms.conf"),
+                        ('driver_packages="../acme-uart"\n', {}, "is not a driver package name"),
+                        ("", {"PATH": str(busy)}, "DKMS is not installed")):
+    r, calls = run_drivers(TABLET + extra, expect_ok=False, **env)
+    assert why in r.stderr and calls == [] and copy("acme-uart/1.0").is_dir(), (r.stderr, calls)
+    assert drivers_record.read_text() == "acme-thermal/1.1 acme-thermal\nacme-uart/1.0 acme-uart\n"
+print("PASS driver_packages: a name that is no package and a missing DKMS are refused with the reason, nothing changed")
+
+# A failed build costs nothing that works: a new version replaces the old one kernel by
+# kernel, and the old one goes once every kernel has the new; changed sources of one
+# version likewise. What failed is tried again.
+last = KERNELS[-1]
+make_driver("acme-thermal", version="1.2")
+(mdir / "acme-thermal/acme_thermal.c").write_text("/* 1.2 */\n", encoding="utf-8")
+(dkms_result / f"acme-thermal@{last}").write_text("10 Error! Bad return status", encoding="utf-8")
+r, calls = run_drivers(TABLET, expect_ok=False)
+assert calls == installs("acme-thermal/1.2")[:-1], calls
+assert module_at("acme_thermal", last).read_text() == "/* fixture */\n", "the working module went with the failed build"
+assert module_at("acme_thermal", KERNELS[0]).read_text() == "/* 1.2 */\n"
+assert "acme-thermal/1.1 acme-thermal\nacme-thermal/1.2 acme-thermal\n" in drivers_record.read_text()
+(dkms_result / f"acme-thermal@{last}").unlink()
+assert run_drivers(TABLET)[1] == [*installs("acme-thermal/1.2", [last]), "remove acme-thermal/1.1 --all"]
+assert modules("acme_thermal") == {"/* 1.2 */\n"}
+(mdir / "acme-thermal/acme_thermal.c").write_text("/* 1.2, fixed */\n", encoding="utf-8")
+(dkms_result / "acme-thermal").write_text("10 Error! Bad return status", encoding="utf-8")
+run_drivers(TABLET, expect_ok=False)
+assert modules("acme_thermal") == {"/* 1.2 */\n"}, "the working module went with the failed build"
+(dkms_result / "acme-thermal").unlink()
+assert run_drivers(TABLET)[1] == installs("acme-thermal/1.2") and modules("acme_thermal") == {"/* 1.2, fixed */\n"}
+# A new version of the same sources (DKMS's exit 6 without --force); a run that was interrupted.
+make_driver("acme-uart", version="1.1")
+assert run_drivers(TABLET)[1] == [*installs("acme-uart/1.1"), "remove acme-uart/1.0 --all"] and uart_ml.is_file()
+(copy("acme-uart/1.1") / ".building").touch()
+assert run_drivers(TABLET)[1] == installs("acme-uart/1.1") and run_drivers(TABLET)[1] == []
+print("PASS driver_packages: a working module stays until its replacement is built, per kernel; a failed or interrupted build is tried again")
+
+# After a kernel update the running kernel's tree is put back with its modules
+# (.locachy-preserved) while DKMS's pacman hook has dropped that kernel: nothing to
+# build, no failure.
+(dkms_tree / "acme-thermal/1.2" / running).unlink()
+(dkms_tree / "acme-thermal" / f"kernel-{running}").unlink()
+preserved = proot / "usr/lib/modules" / running / ".locachy-preserved"
+preserved.touch()
+r, calls = run_drivers(TABLET)
+assert calls == [] and r.stderr == "" and module_at("acme_thermal", running).is_file(), (calls, r.stderr)
+preserved.unlink()
+assert run_drivers(TABLET)[1] == installs("acme-thermal/1.2", [running])
+print("PASS driver_packages: a running kernel's preserved tree is left alone")
+
+# The /usr/src copy is gone and DKMS says "broken" (exit 4): written back, for a named
+# package, for the old version a new one replaces, and for one that is only removed.
+shutil.rmtree(copy("acme-uart/1.1"))
+assert run_drivers(TABLET)[1] == installs("acme-uart/1.1")
+shutil.rmtree(copy("acme-uart/1.1"))
+make_driver("acme-uart", version="1.2")
+assert run_drivers(TABLET)[1] == [*installs("acme-uart/1.2"), "remove acme-uart/1.1 --all"]
+shutil.rmtree(copy("acme-uart/1.2"))
+r, calls = run_drivers('machine="x230-agan"\n')
+assert calls == ["remove acme-thermal/1.2 --all", "remove acme-uart/1.2 --all"] and not drivers_record.exists(), r.stderr
+assert modules("acme_uart") == modules("acme_thermal") == set() and not copy("acme-uart/1.2").exists()
+print("PASS driver_packages: a missing /usr/src copy is written back, so DKMS can replace or remove the package")
+
+# A GPU driver registered before there was a record, in an older version: taken over.
+rc_file.write_text('machine="acme-laptop"\n', encoding="utf-8")
+run_power("apply")
+drivers_record.unlink()
+(acme / "dkms.conf").write_text(acme_conf.replace("=0.3", "=0.4"), encoding="utf-8")
+assert run_drivers('machine="acme-laptop"\n')[1] == [*installs("acme-power/0.4"), "remove acme-power/0.3 --all"]
+# A mode change with no module to load for the running kernel: the loaded one is not unloaded.
+module_at("acme_pwr", running).unlink()
+(sys_mod / "acme_pwr").mkdir()
+modprobe_log.write_text("", encoding="utf-8")
+options = acme_mp.read_text()
+r = run_power("apply", "silent", expect_ok=False)
+assert "Module acme_pwr not found" in r.stderr and modprobe_log.read_text() == "" and acme_mp.read_text() == options, r.stderr
+(sys_mod / "acme_pwr").rmdir()
+run_power("remove")
+(acme / "dkms.conf").write_text(acme_conf, encoding="utf-8")
+print("PASS GPU driver: an unrecorded older version is replaced; a mode change never unloads what it cannot load again")
+
+# locachy-pkg: DKMS is declared by the profile, installed before the drivers are built
+# and purged only after they are removed; another kernel comes with its headers; a
+# driver that fails fails the plain sync alone, and is its last line.
+pkg_mod = load_script(src / "link/locachy-pkg", "locachy_pkg_mod")
+def pkg_sync(rc_text, installed, source="ready"):
+    rc_file.write_text(rc_text, encoding="utf-8")
+    order, db = [], dict.fromkeys(installed, ())
+    def pacman(command, *, quiet=False):
+        order.append(" ".join(command[1:]))
+        if "-Rns" in command:
+            db.pop("dkms", None)
+        return True
+    def drivers():
+        order.append("drivers")
+        return ["a driver failed"]
+    doubles = dict(RC_CONF=str(rc_file), MACHINES_DIR=str(mdir), module_definitions=dict, load_manifest=lambda *_: ["base"],
+                   load_installed_db=lambda: (dict(db), {n: [n] for n in db}, {"base"}), baseline_recipes=dict,
+                   tracked_recipes=lambda _: {}, local_recipes=lambda build=True: {}, local_names=lambda recipes=None: set(),
+                   needed_gpu_packages=lambda *_: [], gpu_packages=lambda *_: [], pacman_names=lambda *_: [], run_pacman=pacman,
+                   install_missing=lambda missing, *_: order.append("install " + " ".join(missing)) or db.update(dict.fromkeys(missing, ())) or 0,
+                   source_state=lambda: source)
+    said = io.StringIO()
+    with contextlib.ExitStack() as patches, contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+        for name, double in doubles.items():
+            patches.enter_context(mock.patch.object(pkg_mod, name, double))
+        patches.enter_context(mock.patch.object(pkg_mod.locachy_drivers, "sync", drivers))
+        assert pkg_mod.cmd_sync() == 0, said.getvalue()
+        made = list(order)
+        if source != "ready":
+            return made, []
+        assert pkg_mod.cmd_sync(first_install=True) == 0 and pkg_mod.cmd_sync(strict=True) == 1, said.getvalue()
+        assert said.getvalue().endswith("locachy-pkg: driver packages failed: a driver failed\n"), said.getvalue()
+        installs_with = []
+        patches.enter_context(mock.patch.object(pkg_mod, "kernel_packages", lambda: ["linux-lts"]))
+        patches.enter_context(mock.patch.object(pkg_mod, "cmd_install", lambda names: installs_with.extend(names) or 1))
+        pkg_mod.cmd_kernel(["select", "linux-lts"])
+    return made, installs_with
+headers = lsys.arch_info()["default_kernel"] + "-headers"  # with them DKMS can build at all
+assert pkg_sync(TABLET, ["base"]) == ([f"install dkms {headers}", "drivers"], ["linux-lts", "linux-lts-headers"])
+assert pkg_sync('machine="acme-laptop"\n', ["base"])[0] == [f"install dkms {headers}", "drivers"]
+assert pkg_sync(TABLET, ["base", "dkms"], source="rebuild")[0] == [f"install {headers}"]  # the machine data is still the old source's
+assert pkg_sync('machine="x230-agan"\n', ["base", "dkms"]) == (
+    ["drivers", "-D --asdeps dkms", "-Rns --noconfirm dkms"], ["linux-lts"])
+print("PASS locachy-pkg: DKMS declared by the profile, installed before the drivers and purged after them; another kernel brings its headers")
+
+# locachy-gpu-power apply without DKMS: the same sync first, once, then the driver.
+power_mod = load_script(src / "link/locachy-gpu-power", "locachy_gpu_power_mod")
+steps = []
+rc_file.write_text('machine="acme-laptop"\n', encoding="utf-8")
+with mock.patch.dict(os.environ, {k: v for k, v in penv.items() if k.startswith("LOCACHY_")}), \
+        mock.patch.object(power_mod.shutil, "which", lambda name: None), \
+        mock.patch.object(power_mod.lsys, "run_domain_cmd", lambda command, check: steps.append(command)), \
+        mock.patch.object(power_mod.lsys, "capture_tool", mock.Mock(side_effect=RuntimeError("no module"))), \
+        mock.patch.object(power_mod.locachy_drivers, "sync", lambda root, gpu: steps.append(gpu) or ["not built"]), \
+        contextlib.redirect_stderr(io.StringIO()) as said:
+    assert power_mod.main(["apply"]) == 1 and "not built; no module" in said.getvalue(), said.getvalue()
+assert steps == [["/usr/local/bin/locachy-pkg", "sync"], True], steps
+print("PASS locachy-gpu-power apply installs a missing DKMS through locachy-pkg sync")
+
+# Every package a shipped profile names is there, in DKMS form.
+for conf in sorted((src / "machines").glob("*.conf")):
+    for name in locachy_drivers.named(pkg_mod.locachy_config.read_conf_file(conf)):
+        with mock.patch.dict(os.environ, LOCACHY_MACHINES_DIR=str(src / "machines")):
+            print(f"PASS machines/{conf.name}: driver package {name} ({locachy_drivers.load(name)['ref']})")
 
 # 4e. End-to-end mocked locachy-nvidia (exact-version vendor PCI support,
 # auto/open/580xx/off, GSP drop-in, multilib guard).
@@ -732,7 +1108,7 @@ sys.exit(0)
 write_exec(
     nv_bin / "locachy-pkg",
     f"""#!/usr/bin/env python3
-import json, pathlib, shutil, sys
+import json, os, pathlib, shutil, sys
 log = pathlib.Path({str(nv_log)!r})
 db = pathlib.Path({str(nv_db)!r})
 mf = pathlib.Path({str(nvroot / "etc/locachy/packages")!r})
@@ -770,6 +1146,8 @@ if args and args[0] == "remove":
             shutil.rmtree(d)
     mf_rm(args[1:])
     sys.exit(0)
+if args == ["sync"] and os.environ.get("MOCK_SYNC_FAILS"):
+    sys.exit("locachy-pkg: driver packages failed: other-driver/1.0")
 sys.exit(0)
 """,
 )
@@ -790,7 +1168,6 @@ nvenv.update({
     "LOCACHY_NVIDIA_SYS_MODULE": str(out / "no-nv-mod"),
     "LOCACHY_NVIDIA_PCI_IDS": str(nv_pci_ids),
     "LOCACHY_NVIDIA_DMI_CHASSIS": str(out / "no-dmi-chassis"),
-    "LOCACHY_NVIDIA_NO_LSPCI": "1",
     "LOCACHY_NVIDIA_PKG": str(nv_bin / "locachy-pkg"),
     "LOCACHY_NVIDIA_BOOT": str(nv_bin / "locachy-boot"),
     "LOCACHY_NVIDIA_POWER": str(out / "no-nv-power"),
@@ -865,11 +1242,15 @@ mp_open = (nvroot / "etc/modprobe.d/40-locachy-nvidia.conf").read_text()
 assert "blacklist nouveau" in mp_open and "options nouveau modeset=0" in mp_open and "options nvidia-drm modeset=1" in mp_open
 assert "NVreg_EnableGpuFirmware=0" not in mp_open
 nv_log_txt = nv_log.read_text()
-assert "pacman -S --needed --noconfirm --ask 68 --assume-installed initramfs -- nvidia-open-dkms nvidia-utils dkms linux-cachyos-bore-headers" in nv_log_txt
+nv_install = " ".join(("pacman -S --needed --noconfirm --ask 68", *lsys.assume_installed_args(), "--"))
+assert f"{nv_install} nvidia-open-dkms nvidia-utils dkms linux-cachyos-bore-headers" in nv_log_txt
 
-# Explicit `set open` still records nvidia_driver="open"
-run_nv("set", "open")
-assert nv_status()["configured_branch"] == "open"
+# Explicit `set open` still records nvidia_driver="open"; a sync that failed over
+# another driver does not leave it half done, and is reported at the end.
+error = run_nv("set", "open", expect_ok=False, extra_env={"MOCK_SYNC_FAILS": "1"})
+assert "driver change is in place, but locachy-pkg sync failed" in error.stderr and "other-driver/1.0" in error.stderr
+assert nv_log.read_text().split()[-1] == "locachy-boot" and nv_status()["configured_branch"] == "open"
+print("PASS an NVIDIA driver change is completed when another package's driver fails, and says so")
 
 # Multilib disabled guard refuses 580xx cleanly before touching installed open driver.
 (nvroot / "etc/locachy/rc.conf").write_text(
@@ -894,7 +1275,7 @@ assert "NVreg_EnableGpuFirmware" not in mp_580
 mf_580 = (nvroot / "etc/locachy/packages").read_text()
 assert "nvidia-580xx-dkms" in mf_580 and "nvidia-580xx-utils" in mf_580
 assert "nvidia-open-dkms" not in mf_580 and "nvidia-utils\n" not in mf_580
-assert "pacman -S --needed --noconfirm --ask 68 --assume-installed initramfs -- nvidia-580xx-dkms nvidia-580xx-utils" in nv_log.read_text()
+assert f"{nv_install} nvidia-580xx-dkms nvidia-580xx-utils" in nv_log.read_text()
 
 # TSV status output matches settings.c parser contract
 tsv_580 = run_nv("status", "--tsv").stdout
@@ -1090,36 +1471,54 @@ assert nv_status()["installed_branch"] == "off"
 print("PASS NVIDIA exact PCI support, numbered open and proprietary branches, mixed-version refusal, and GSP")
 PY
 
-# 5. Every driver package under machines/: its dkms.conf passes locachy-gpu-power's
-# strict reader, and it compiles against real Linux kernel headers when available
-# (no install, no load).
-kbuild="/lib/modules/$(uname -r)/build"
+# 5. Every driver package under machines/: its dkms.conf passes the strict reader
+# (locachy_drivers.py), and it is built against real kernel headers when there are
+# some (no install, no load): with DKMS, which applies its patches and knows which
+# kernels it is for; without DKMS, with make where nothing is to be patched.
+kver=$(uname -r)
+[ -f "/usr/lib/modules/$kver/build/Makefile" ] ||
+    kver=$(find /usr/lib/modules -mindepth 3 -maxdepth 3 -path '*/build/Makefile' 2>/dev/null | sed -n '1s|.*/\([^/]*\)/build/Makefile$|\1|p' || true)
 for pkg in "$src"/machines/*/; do
     pkg=${pkg%/}
     [ -f "$pkg/dkms.conf" ] || continue
     name=${pkg##*/}
-    module=$(python3 -B - "$src/link/locachy-gpu-power" "$pkg/dkms.conf" <<'PY'
-import importlib.machinery
-import importlib.util
+    read -r package version module < <(python3 -B - "$src/link" "$pkg/dkms.conf" <<'PY'
 from pathlib import Path
 import sys
-loader = importlib.machinery.SourceFileLoader("locachy_gpu_power", sys.argv[1])
-spec = importlib.util.spec_from_loader("locachy_gpu_power", loader)
-mod = importlib.util.module_from_spec(spec)
-loader.exec_module(mod)
-print(mod.read_dkms_conf(Path(sys.argv[2]))["BUILT_MODULE_NAME[0]"])
+sys.path.insert(0, sys.argv[1])
+import locachy_drivers
+conf = locachy_drivers.read_dkms_conf(Path(sys.argv[2]))
+print(*map(conf.get, locachy_drivers.DKMS_KEYS))
 PY
 )
     echo "PASS machines/$name: dkms.conf names module $module"
-    if [ "$(uname -s)" = "Linux" ] && [ -f "$kbuild/Makefile" ]; then
-        kmod_dir="$out/kbuild-$name"
-        rm -rf "$kmod_dir"
-        cp -R "$pkg" "$kmod_dir"
-        make -C "$kbuild" M="$kmod_dir" modules >/dev/null
-        test -n "$(find "$kmod_dir" -name "$module.ko" -print -quit)"
-        echo "PASS machines/$name: $module.ko compiles cleanly against Linux $(uname -r) headers"
+    log="$out/kbuild-$name.log" rc=0
+    for_arch=$(sed -n 's/^BUILD_EXCLUSIVE_ARCH="\(.*\)"$/\1/p' "$pkg/dkms.conf")
+    if [ -z "$kver" ]; then
+        echo "SKIP machines/$name kernel build (no kernel headers in /usr/lib/modules)"
+        continue
+    elif command -v dkms >/dev/null; then
+        mkdir -p "$out/dkms-sources" "$out/dkms-builds"
+        cp -R "$pkg" "$out/dkms-sources/$package-$version"
+        dkms build "$package/$version" -k "$kver" --sourcetree "$out/dkms-sources" --dkmstree "$out/dkms-builds" >"$log" 2>&1 || rc=$?
+        find "$out/dkms-builds/$package" -name make.log -exec cat {} + >>"$log" 2>/dev/null || true
+        built=$(find "$out/dkms-builds/$package" -name "$module.ko*" -print -quit)
+    elif grep -q '^PATCH' "$pkg/dkms.conf" || [[ ! $(uname -m) =~ $for_arch ]]; then
+        echo "SKIP machines/$name kernel build (it has patches, or is for $for_arch; DKMS is not installed)"
+        continue
     else
-        echo "SKIP machines/$name kernel build (headers not present at $kbuild)"
+        cp -R "$pkg" "$out/kbuild-$name"
+        make -C "/usr/lib/modules/$kver/build" M="$out/kbuild-$name" modules >"$log" 2>&1 || rc=$?
+        built=$(find "$out/kbuild-$name" -name "$module.ko" -print -quit)
+    fi
+    if [ "$rc" -eq 77 ]; then
+        echo "PASS machines/$name: DKMS rules kernel $kver out (BUILD_EXCLUSIVE_* in its dkms.conf)"
+    elif [ "$rc" -eq 0 ] && [ -n "$built" ]; then
+        echo "PASS machines/$name: $module.ko builds against Linux $kver headers"
+    else
+        cat "$log"
+        echo "FAIL machines/$name: no $module.ko for Linux $kver (exit $rc)"
+        exit 1
     fi
 done
 
@@ -1192,5 +1591,12 @@ mcheck test "$(printf '%s\n' "$first" | grep -v '/acme.c ')" = "$(printf '%s\n' 
 mcheck test "$(printf '%s\n' "$first" | grep '/acme.c ')" != "$(printf '%s\n' "$second" | grep '/acme.c ')"
 mcheck cmp -s "$msrc/machines/acme-gpu/src/acme.c" "$prefix/machines/acme-gpu/src/acme.c"
 echo "PASS make.sh installs every profile, driver package and firmware package (755/644), skips non-packages and symlinks; an unchanged file keeps its inode"
+
+# Driver packages are built before the boot image is made, whatever becomes of them.
+drivers_at=$(sed -n '/^python3 -I "$src\/link\/locachy_drivers.py" ||$/=' "$src/make.sh")
+boot_at=$(sed -n '/^    \/usr\/local\/bin\/locachy-boot$/=' "$src/make.sh")
+mcheck test -n "$drivers_at" -a -n "$boot_at"
+mcheck test "$drivers_at" -lt "$boot_at"
+echo "PASS make.sh builds the driver packages before the boot image, and a failure does not stop it"
 
 echo "PASS test-gpu-hardware.sh: all checks passed."

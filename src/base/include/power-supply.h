@@ -60,15 +60,13 @@ enum power_supply_flags {
     POWER_SCAN_RAW = 8u,         /* also read both unit families and both rates unconditionally */
     POWER_SCAN_DESIGN = 16u,     /* design values for pack history */
     POWER_SCAN_ALARM = 32u,      /* raw alarm, in the pack's native unit */
-    POWER_SCAN_AC_TELEMETRY = 64u,
-    POWER_SCAN_LIMITS = 128u
+    POWER_SCAN_AC_TELEMETRY = 64u
 };
 
 enum power_supply_state { PS_UNKNOWN, PS_CHARGING, PS_DISCHARGING, PS_FULL, PS_IDLE };
-enum power_supply_limit { POWER_LIMIT_START = 1, POWER_LIMIT_END = 2, POWER_LIMIT_ALARM = 4 };
+enum power_supply_limit { POWER_LIMIT_START = 1, POWER_LIMIT_END = 2 };
 struct power_supply_limits {
     int start_pct, end_pct;
-    long long alarm;
     unsigned present, valid;
 };
 
@@ -80,7 +78,6 @@ struct power_supply_pack {
     double energy_uwh, full_uwh, power_uw, capacity_pct; /* -1 when not known */
     long long raw_now, raw_full, raw_rate, raw_alarm; /* -1 if unavailable; see valid */
     int unit_is_charge; /* raw pack units: uAh/uA vs uWh/uW */
-    struct power_supply_limits limits;
     enum power_supply_state state;
 };
 
@@ -107,10 +104,5 @@ int power_supply_read_limits(const char *root, const char *name, struct power_su
  * one cooperative lock covers read, EC-safe writes, and verification. */
 int power_supply_set_limits(const char *root, const char *name,
                             const struct power_supply_limits *desired, struct power_supply_limits *actual);
-
-/* Scan root (or power_supply_root() when root == NULL) for system AC inputs.
- * When read_telemetry is non-zero, also populates voltage_v and current_a from
- * online system inputs. Returns 0 on success, -1 if opendir(root) failed. */
-int power_supply_scan_ac(const char *root, struct power_supply_ac *ac, int read_telemetry);
 
 #endif

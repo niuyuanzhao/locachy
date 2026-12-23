@@ -7,11 +7,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SOURCE = Path(__file__).resolve().parents[1]
 
@@ -45,11 +48,20 @@ ARCHISO_PATCH_CONTEXT = '''
         mmd -i "${efibootimg}" '::/boot' '::/boot/memtest86+'
         mcopy -i "${efibootimg}" \\
 '''
+# What a mkarchiso double (-w BUILD -o OUT PROFILE) leaves of a medium: a program
+# its root's hook built there, and the image.
+MEDIUM_MADE = '''bin=$2/x86_64/airootfs/usr/local/bin
+mkdir -p "$bin" && printf elf >"$bin/rescue" && chmod 755 "$bin/rescue"
+printf fixture-image >"$4/locachy-installer-test-x86_64.iso"
+exit 0
+'''
 
 
 class InstallerProfile(unittest.TestCase):
     APPS_URL = "https://example.invalid/locachy-apps.git"
     APPS_EXPORT_BASE = "c" * 40
+    DIRECTORIES = ("base", "init", "progs", "edit", "link", "tools", "po", "machines", "pkgbuilds", "aur-patches",
+                   "containers")
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="installer-profile-", dir=SCRATCH)
@@ -59,7 +71,7 @@ class InstallerProfile(unittest.TestCase):
         self.src.mkdir()
         shutil.copyfile(SOURCE / "make-installer.sh", self.src / "make-installer.sh")
         shutil.copytree(SOURCE / "installer", self.src / "installer")
-        for directory in ("base", "init", "progs", "edit", "link", "tools", "pkgbuilds", "aur-patches", "containers"):
+        for directory in self.DIRECTORIES:
             path = self.src / directory
             path.mkdir()
             (path / "data").write_text("trusted " + directory)
@@ -68,6 +80,7 @@ class InstallerProfile(unittest.TestCase):
         (self.src / "link/locachy-install").write_text("#!/usr/bin/env python3\nprint('fixture installer')\n")
         (self.src / "link/gestures").write_text("#!/usr/bin/env python3\nprint('fixture')\n")
         copy_helpers(self.src / "link")
+        self.machine("x86_64")
         # An export of the app presets by default; checkout cases add real Git metadata.
         self.apps = self.root / "locachy-apps"
         (self.apps / "apps").mkdir(parents=True)
@@ -115,21 +128,22 @@ class InstallerProfile(unittest.TestCase):
         tool.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >\"$TEST_CALLS\"\nexit \"${TEST_RESULT:-0}\"\n" +
                         ARCHISO_PATCH_CONTEXT)
         tool.chmod(0o755)
-        # The builder compiles from its copied payload, including this double.
-        self.live = self.root / "live-calls"
-        live = self.src / "installer/make-live.sh"
-        live.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" "$@" >"$TEST_LIVE"\nmkdir -p "$2/usr/local/bin"\n'
-                        'printf elf >"$2/usr/local/bin/installer"\nprintf elf >"$2/usr/local/bin/term"\n'
-                        'printf elf >"$2/usr/local/bin/rescue"\n')
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("GIT_", "LOCACHY_")) and key not in ("PACMAN_CACHE", "MKARCHISO")}
         self.env.update(ARCHISO_BASELINE=str(self.baseline), PATH=str(self.bin) + os.pathsep + self.env["PATH"],
-                        TEST_CALLS=str(self.calls), TEST_LIVE=str(self.live),
+                        TEST_CALLS=str(self.calls),
                         LOCACHY_APPS_SRC=str(self.apps), LOCACHY_APPS_REPO=self.APPS_URL,
                         LOCACHY_APPS_BRANCH="main", LOCACHY_APPS_COMMIT=self.APPS_EXPORT_BASE,
                         LOCACHY_ISO_SB="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.work = self.root / "work with spaces"
         self.out = self.root / "out"
+
+    def machine(self, arch):
+        """The fixture's locachy_sys.py, as a machine of arch (its uname) runs it."""
+        text = (SOURCE / "link/locachy_sys.py").read_text()
+        self.assertEqual(text.count("\nimport os\n"), 1)
+        (self.src / "link/locachy_sys.py").write_text(text.replace(
+            "\nimport os\n", f'\nimport os\nos.uname = lambda: os.uname_result(("Linux", "fixture", "1", "1", "{arch}"))\n'))
 
     def git_apps(self, *args):
         return subprocess.run(["git", "-C", str(self.apps), *args], env=self.env,
@@ -190,12 +204,64 @@ class InstallerProfile(unittest.TestCase):
         self.assertIn('iso_name="locachy-installer"', definition)
         self.assertIn("buildmodes=('iso')", definition)
         self.assertNotIn('source "$', definition)
+        # What the generic files say of this architecture is theirs, unchanged; nothing of another one's is there.
+        self.assertEqual(definition.count((self.src / "installer/profiledef.append").read_text()), 1)
+        self.assertEqual((live / "etc/issue").read_bytes(), (self.src / "installer/issue").read_bytes())
+        self.assertEqual([p.name for p in (live / "etc/pacman.d/hooks").iterdir()], ["95-locachy-medium-programs.hook"])
+        self.assertNotIn("systemd-ukify", packages)
+
+    def test_arm64_medium_has_its_architectures_packages_repositories_and_kernel(self):
+        """The same profile from the same files, on an ARM64 machine: Arch Linux ARM's repositories and
+        package names, its mirror list package's list, and a pacman hook that makes the kernel the boot
+        entries name (its Exec is what test-boot-kernel.py runs)."""
+        self.machine("aarch64")
+        shutil.copyfile(SOURCE / "link/locachy-repos", self.src / "link/locachy-repos")
+        (self.baseline / "packages.x86_64").write_text(
+            "base\nhyperv\nlinux\nopen-vm-tools\nopenssh\nsyslinux\nvirtualbox-guest-utils-nox\n")
+        del self.env["LOCACHY_ISO_SB"]
+        profile = self.profile()
+        live = profile / "airootfs"
+        config, live_config = (profile / "pacman.conf").read_text(), (live / "etc/pacman.conf").read_text()
+        for text in (config, live_config):
+            self.assertEqual([line for line in text.splitlines() if line.startswith("[")],
+                             ["[options]", "[core]", "[extra]", "[alarm]", "[aur]"])
+            self.assertIn("Architecture = aarch64\n", text)
+            self.assertIn("SigLevel = Required DatabaseOptional\n", text)
+            self.assertEqual(text.count("Include = /etc/pacman.d/mirrorlist\n"), 4)
+            self.assertNotIn("CheckSpace", text)
+        self.assertIn("CacheDir = " + str(self.work / "cache"), config)
+        self.assertNotIn("CacheDir", live_config)
+        self.assertFalse((live / "etc/pacman.d/mirrorlist").exists())
+        packages = (profile / "packages.aarch64").read_text().splitlines()
+        self.assertEqual(len(packages), len(set(packages)))
+        self.assertLessEqual({"base", "openssh", "linux-aarch64", "linux-firmware", "archlinuxarm-keyring",
+                              "systemd-ukify", "rate-mirrors", "networkmanager"}, set(packages))
+        self.assertFalse({"linux", "hyperv", "open-vm-tools", "syslinux", "virtualbox-guest-utils-nox",
+                          "intel-ucode", "amd-ucode", "reflector"} & set(packages))
+        definition = (profile / "profiledef.sh").read_text()
+        self.assertIn('\narch="aarch64"\n', definition)
+        self.assertNotIn("x86", definition)
+        self.assertNotIn("x86", (live / "etc/issue").read_text())
+        hook = (live / "etc/pacman.d/hooks/90-locachy-medium-kernel.hook").read_text()
+        self.assertIn("\nTarget = boot/Image\n", hook)
+        command = hook.split("\nExec = ", 1)[1].split()
+        self.assertEqual(command[-2:], ["--medium", "/boot/vmlinuz-linux"])  # as the baseline's entry has it
+        self.assertIn("/vmlinuz-linux\n", (profile / "efiboot/loader/entries/01-archiso-linux.conf").read_text())
+        self.assertIn("locachy.mode=rescue", (profile / "efiboot/loader/entries/02-locachy-rescue.conf").read_text())
+
+    def test_the_signed_boot_chain_is_refused_for_arm64(self):
+        self.machine("aarch64")
+        self.env["LOCACHY_ISO_SB"] = "1"
+        result = self.run_builder("--profile-only", self.work, self.out)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is x86-64's only", result.stderr)
+        self.assertFalse(self.work.exists())
 
     def test_payload_and_permissions_cover_source_entrypoints_not_data(self):
         profile = self.profile()
         root = profile / "airootfs"
         payload = root / "usr/local/src/locachy"
-        for directory in ("base", "init", "progs", "edit", "link", "tools", "pkgbuilds", "aur-patches", "containers"):
+        for directory in self.DIRECTORIES:
             self.assertEqual((payload / directory / "data").read_text(), "trusted " + directory)
         for name in ("make-root.sh", "make.sh", "packages", "rc.conf"):
             self.assertEqual((payload / name).read_bytes(), (self.src / name).read_bytes())
@@ -210,14 +276,19 @@ class InstallerProfile(unittest.TestCase):
     def test_full_screen_installer_on_tty1_only(self):
         profile = self.profile()
         root = profile / "airootfs"
-        self.assertEqual(self.live.read_text().splitlines(), [str(root / "usr/local/src/locachy"), ".", str(root)])
         definition = (profile / "profiledef.sh").read_text()
-        for name in ("installer", "term", "rescue", "locachy-rescue"):
-            self.assertTrue((root / "usr/local/bin" / name).is_file())
-            self.assertIn('["/usr/local/bin/' + name + '"]="0:0:755"', definition)
-        for name in ("rescue-storage", "rescue-link.py"):
-            self.assertTrue((root / "usr/local/lib/locachy" / name).is_file())
-            self.assertIn('["/usr/local/lib/locachy/' + name + '"]="0:0:755"', definition)
+        for name in ("bin/locachy-install", "bin/locachy-rescue", "lib/locachy/rescue-storage", "lib/locachy/rescue-link.py"):
+            self.assertTrue((root / "usr/local" / name).is_file())
+            self.assertIn('["/usr/local/' + name + '"]="0:0:755"', definition)
+        # Its compiled programs are made in its own root, by the packages there: never this host's.
+        self.assertFalse((root / "usr/local/bin/installer").exists())
+        hook = (root / "etc/pacman.d/hooks/95-locachy-medium-programs.hook").read_text()
+        self.assertIn("Operation = Install\nTarget = base\n", hook)
+        self.assertIn("\nWhen = PostTransaction\n", hook)
+        shell, option, script = shlex.split(hook.split("\nExec = ", 1)[1])
+        self.assertEqual((shell, option), ("/bin/sh", "-c"))
+        source = "/usr/local/src/locachy"
+        self.assertIn(f" {source}/installer/live-update.py --source {source} --mode medium >", script)
         rescue_unit = (root / "etc/systemd/system/locachy-rescue.service").read_text()
         self.assertIn("ConditionKernelCommandLine=locachy.mode=rescue", rescue_unit)
         self.assertIn("ExecStart=/usr/local/bin/rescue", rescue_unit)
@@ -253,7 +324,6 @@ class InstallerProfile(unittest.TestCase):
         self.assertIn("RuntimeDirectory=locachy", unit)
         wants = root / "etc/systemd/system/multi-user.target.wants/locachy-clipboard.service"
         self.assertEqual(os.readlink(wants), "../locachy-clipboard.service")
-        self.assertIn('["/usr/local/lib/locachy/clipboard"]="0:0:755"', definition)
 
     def test_rescue_boot_template_drift_stops_before_installation_tools(self):
         path = self.baseline / "efiboot/loader/entries/01-archiso-linux.conf"
@@ -261,7 +331,6 @@ class InstallerProfile(unittest.TestCase):
         result = self.run_builder("--profile-only", self.work, self.out)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("packaged UEFI Linux entry changed", result.stderr)
-        self.assertFalse(self.live.exists())
         self.assertFalse(self.calls.exists())
 
     def test_source_origin_records_repository_and_branch(self):
@@ -370,8 +439,7 @@ class InstallerProfile(unittest.TestCase):
 
     def test_success_requires_one_image_and_writes_cpu_source_record(self):
         tool = self.bin / "mkarchiso"
-        tool.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done; shift\nprintf fixture-image >"$1/locachy-installer-test-x86_64.iso"\nexit 0\n' +
-                        ARCHISO_PATCH_CONTEXT)
+        tool.write_text("#!/bin/sh\n" + MEDIUM_MADE + ARCHISO_PATCH_CONTEXT)
         tool.chmod(0o755)
         result = self.run_builder(self.work, self.out)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -387,6 +455,16 @@ class InstallerProfile(unittest.TestCase):
             name: hashlib.sha256((catalog / name).read_bytes()).hexdigest() for name in ("CATALOG", "edge.conf")})
         self.assertIn(record["sha256"], (self.out / "SHA256SUMS").read_text())
         self.assertEqual(record["secure_boot"], {"chain": ""})
+
+    def test_a_medium_whose_own_programs_were_not_built_is_refused_with_the_reason(self):
+        tool = self.bin / "mkarchiso"
+        tool.write_text('#!/bin/sh\nlib=$2/x86_64/airootfs/usr/local/lib/locachy\nmkdir -p "$lib"\n'
+                        'echo "fixture: gcc failed" >"$lib/live.log"\nexit 0\n' + ARCHISO_PATCH_CONTEXT)
+        result = self.run_builder(self.work, self.out)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fixture: gcc failed\n", result.stderr)
+        self.assertIn("were not built in its root", result.stderr)
+        self.assertFalse((self.out / "build.json").exists())
 
     KVER = "7.3.8-300.fc45.x86_64"
 
@@ -408,8 +486,7 @@ class InstallerProfile(unittest.TestCase):
         self.env["TEST_HOOK_LOG"] = str(log)
         tool = self.bin / "mkarchiso"
         tool.write_text('#!/bin/sh\nprintf "%s\\n%s\\n" "$LOCACHY_ISO_SB_HOOK" "$LOCACHY_ISO_SB_CHAIN" >"$TEST_HOOK_LOG"\n'
-                        'while [ "$1" != -o ]; do shift; done; shift\n'
-                        'printf fixture-image >"$1/locachy-installer-test-x86_64.iso"\nexit 0\n' + ARCHISO_PATCH_CONTEXT)
+                        + MEDIUM_MADE + ARCHISO_PATCH_CONTEXT)
         tool.chmod(0o755)
 
     def test_secure_boot_setting_is_zero_or_one(self):
@@ -568,6 +645,116 @@ class InstallerProfile(unittest.TestCase):
         self.assertIn("source installer entry is missing", result.stderr)
         self.assertFalse(self.work.exists())
         self.assertFalse(self.out.exists())
+
+
+def load(path):
+    spec = importlib.util.spec_from_file_location(Path(path).stem.replace("-", "_") + "_test", SOURCE / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class LivePrograms(unittest.TestCase):
+    """installer/live-update.py's build() as the medium is made (its state is what the medium keeps) and on
+    the running medium, with a make-live.sh double that counts its runs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="live-programs-", dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        self.top = Path(self.tmp.name).resolve()
+        self.source, self.root, self.kept = self.top / "source", self.top / "root", self.top / "kept"
+        for name in ("base/a.c", "tools/base-library.sh", "progs/installer.c", "tools/README"):
+            (self.source / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.source / name).write_text(name)
+        (self.source / "installer").mkdir()
+        self.runs = self.top / "runs"
+        (self.source / "installer/make-live.sh").write_text(
+            f'echo run >>"{self.runs}"\nmkdir -p "$2/usr/local/bin" "$2/usr/local/lib/locachy"\ncd "$2/usr/local"\n'
+            f'for name in bin/installer bin/term bin/rescue lib/locachy/clipboard; do\n'
+            f'    wc -l <"{self.runs}" >"$name"; chmod 755 "$name"\ndone\n')
+        self.live = load("installer/live-update.py")
+        self.packages = "medium"
+        for name, value in (("host_hash", lambda: self.packages), ("arch_info", lambda: {"baseline_march": "x86-64"})):
+            patch = mock.patch.object(self.live, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.live.build(self.source, self.root, state=self.kept)  # while the medium is made
+        self.assertEqual(self.count(), 1)
+
+    def count(self):
+        return len(self.runs.read_text().splitlines())
+
+    def start(self):
+        """A build on the running medium: whether it compiled, and where its interface is."""
+        before = self.count()
+        data = self.live.build(self.source, self.root, state=self.top / "run", medium=self.kept)
+        self.assertTrue(os.access(data["frontend"], os.X_OK))
+        self.assertEqual((self.root / "usr/local/bin/rescue").read_bytes(), Path(data["frontend"]).read_bytes())
+        self.assertEqual(data["frontend"].split("/")[-5], data["input_hash"])
+        return self.count() > before, Path(data["frontend"]).is_relative_to(self.kept)
+
+    def test_the_medium_starts_what_it_was_made_with_without_a_build(self):
+        self.assertEqual((self.root / "usr/local/lib/locachy/clipboard").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.start(), (False, True))
+        (self.source / "tools/README").write_text("a newer source, the same programs")
+        self.assertEqual(self.start(), (False, True))
+
+    def test_changed_sources_or_packages_build_once_and_the_medium_s_own_stay_for_their_inputs(self):
+        def packages(value):
+            self.packages = value
+        for change, undo in ((lambda: (self.source / "base/a.c").write_text("new"),
+                              lambda: (self.source / "base/a.c").write_text("base/a.c")),
+                             (lambda: (self.source / "tools/base-library.sh").write_text("other compiler flags"),
+                              lambda: (self.source / "tools/base-library.sh").write_text("tools/base-library.sh")),
+                             (lambda: packages("glibc updated"), lambda: packages("medium"))):
+            change()
+            self.assertEqual(self.start(), (True, False))
+            self.assertEqual(self.start(), (False, False))
+            undo()
+            self.assertEqual(self.start(), (False, True))
+        # The running clipboard daemon is never replaced under the person's copied text.
+        self.assertEqual((self.root / "usr/local/lib/locachy/clipboard").read_text().strip(), "1")
+
+    def test_what_the_medium_keeps_is_not_started_unless_it_is_whole_and_executable(self):
+        rescue, = self.kept.glob("*/usr/local/bin/rescue")
+        rescue.chmod(0o644)
+        self.assertEqual(self.start(), (True, False))
+
+    def test_a_build_without_every_program_is_an_error_and_leaves_no_stage(self):
+        (self.source / "installer/make-live.sh").write_text('mkdir -p "$2/usr/local/bin"\n')
+        with self.assertRaisesRegex(RuntimeError, "did not produce every program"):
+            self.live.build(self.source, self.root, state=self.top / "run", medium=self.kept)
+        self.assertEqual([p.name for p in (self.top / "run").iterdir()], ["build.lock"])
+
+
+class DeclaredInputs(unittest.TestCase):
+    """The lists that decide whether a finished build is still current name every file it reads."""
+
+    def uncovered(self, inputs, scripts, programs):
+        names = {name for script in scripts for name in
+                 re.findall(r'(?:\$src"?/|\bsrc / ")(\w[\w.-]*(?:/\w[\w.-]*)*)', (SOURCE / script).read_text())}
+        for path in programs:
+            for name in re.findall(r'^#\s*include\s+"([^"]+)"', path.read_text(), re.M):
+                if (path.parent / name).is_file():
+                    names.add((path.parent / name).resolve().relative_to(SOURCE).as_posix())
+        self.assertGreater(len(names), len(inputs))
+        return {name for name in names if not any((name + "/").startswith(known + "/") for known in inputs)}
+
+    def test_the_installed_system_s_stage(self):
+        state = load("link/locachy_install_state.py")
+        programs = [p for d in ("base", "init", "progs", "link") for p in (SOURCE / d).rglob("*")
+                    if p.suffix in (".c", ".h", ".inc")]
+        self.assertEqual(self.uncovered(state.SYSTEM_INPUTS, ("make.sh", "link/install-pkg-tools"), programs), set())
+        self.assertEqual([name for name in state.SOURCE_INPUTS if not (SOURCE / name).exists()], [])
+
+    def test_the_live_programs(self):
+        inputs = load("installer/live-update.py").LIVE_INPUTS
+        programs = [SOURCE / name for name in inputs if name.endswith((".c", ".inc"))]
+        programs += (SOURCE / "base").rglob("*.[ch]")
+        # The baseline architecture is in the fingerprint itself; the build pool's size changes no program.
+        self.assertEqual(self.uncovered(inputs, ("installer/make-live.sh", "tools/base-library.sh"), programs),
+                         {"link/locachy_sys.py", "link/locachy_transaction.py"})
+        self.assertEqual([name for name in inputs if not (SOURCE / name).exists()], [])
 
 
 class LiveEntry(unittest.TestCase):
@@ -897,23 +1084,6 @@ print(json.dumps({'snapshot': os.environ['LOCACHY_INSTALL_SNAPSHOT'],
         self.git("-C", str(self.repo), "commit", "-q", "-am", "v3")
         self.entry("--yes")
         self.assertEqual(self.apps_seen(), ("bundled: this source has no app presets helper", str(self.apps_bundled)))
-
-    def test_live_update_stages_executable_and_rejects_stale_metadata(self):
-        updater = SOURCE / "installer/live-update.py"
-        spec = importlib.util.spec_from_file_location("live_update_test", updater)
-        live = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(live)
-        stage = self.root / "stage"
-        (stage / "usr/local/bin").mkdir(parents=True)
-        for name in ("installer", "term", "rescue"):
-            path = stage / "usr/local/bin" / name
-            path.write_text("fixture")
-            if name != "rescue":
-                path.chmod(0o755)
-        with self.assertRaises(RuntimeError):
-            live.check_programs(stage)
-        (stage / "usr/local/bin/rescue").chmod(0o755)
-        live.check_programs(stage)
 
     def test_fetches_over_https_and_ssh_only(self):
         del self.env["GIT_ALLOW_PROTOCOL"]

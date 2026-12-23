@@ -26,6 +26,8 @@ static const struct cc_item_def item_defs[] = {
       N_("Toggle the shared on-screen keyboard.") },
     { CC_ITEM_BT,         "bt",         N_("Bluetooth"),
       N_("Bluetooth power switch, paired device quick connect, and Bluetooth manager.") },
+    { CC_ITEM_AWAKE,      "awake",      N_("Keep awake"),
+      N_("Keep the screen on: no automatic display-off or lock until turned off or the next start.") },
     { CC_ITEM_LOCK,       "lock",       N_("Lock screen"),
       N_("Lock the screen immediately.") },
     { CC_ITEM_HOME,       "home",       N_("Home"),

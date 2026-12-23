@@ -130,7 +130,8 @@ static void sha256_final(struct sha256_ctx *c, uint8_t out[32])
 static void pbkdf2_sha256(const char *pass, size_t pass_len, const uint8_t *salt, size_t salt_len,
                           uint32_t rounds, uint8_t out[32])
 {
-    uint8_t key[64] = { 0 }, ipad[64], opad[64], u[32], t[32], blk[4] = { 0, 0, 0, 1 };
+    uint8_t key[64] = { 0 }, ipad[64], opad[64], u[32] = { 0 }, t[32] = { 0 };
+    static const uint8_t blk[4] = { 0, 0, 0, 1 };
     struct sha256_ctx ictx, octx, c;
     if (pass_len > 64) {
         sha256_init(&c);
@@ -148,18 +149,10 @@ static void pbkdf2_sha256(const char *pass, size_t pass_len, const uint8_t *salt
     sha256_init(&octx);
     sha256_update(&octx, opad, 64);
 
-    c = ictx;
-    sha256_update(&c, salt, salt_len);
-    sha256_update(&c, blk, 4);
-    sha256_final(&c, u);
-    c = octx;
-    sha256_update(&c, u, 32);
-    sha256_final(&c, u);
-    memcpy(t, u, 32);
-
-    for (uint32_t r = 1; r < rounds; r++) {
+    for (uint32_t r = 0; r < rounds; r++) {
         c = ictx;
-        sha256_update(&c, u, 32);
+        sha256_update(&c, r ? u : salt, r ? sizeof u : salt_len);
+        if (!r) sha256_update(&c, blk, sizeof blk);
         sha256_final(&c, u);
         c = octx;
         sha256_update(&c, u, 32);
@@ -293,50 +286,6 @@ int luks2_label(const char *dev, char *label, size_t size)
     return 0;
 }
 
-/* Each LOCachy LUKS2 partition's device path, through fn; the count. */
-static int each_luks(void (*fn)(const char *dev))
-{
-    DIR *d = opendir(DURESS_SYS_BLOCK);
-    struct dirent *e;
-    int found = 0;
-    while (d && (e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
-        char dev[160], label[49];
-        snprintf(dev, sizeof dev, "%s/%.64s", DURESS_DEV_DIR, e->d_name);
-        if (luks2_label(dev, label, sizeof label) == 0 &&
-            (!strcmp(label, "locachy-crypt") || !strcmp(label, "locachy-swap-crypt"))) {
-            found++;
-            if (fn) fn(dev);
-        }
-    }
-    if (d) closedir(d);
-    return found;
-}
-
-int duress_has_luks(void)
-{
-    return each_luks(NULL) > 0;
-}
-
-static char (*path_out)[160];
-static int path_max, path_n;
-
-static void collect_path(const char *dev)
-{
-    if (path_n < path_max) {
-        snprintf(path_out[path_n++], 160, "%s", dev);
-    }
-}
-
-int duress_luks_paths(char paths[][160], int max)
-{
-    path_out = paths;
-    path_max = max;
-    path_n = 0;
-    each_luks(collect_path);
-    return path_n;
-}
-
 static void destroy_header(const char *dev)
 {
     int fd = open(dev, O_RDWR | O_CLOEXEC);
@@ -373,6 +322,38 @@ static void destroy_header(const char *dev)
     close(fd);
 }
 
+/* The LOCachy LUKS2 partitions: their count. The device paths of the first
+ * max go into paths; with destroy, each one's header and key slots go. */
+static int each_luks(char paths[][160], int max, int destroy)
+{
+    DIR *d = opendir(DURESS_SYS_BLOCK);
+    struct dirent *e;
+    int found = 0;
+    while (d && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char dev[160], label[49];
+        snprintf(dev, sizeof dev, "%s/%.64s", DURESS_DEV_DIR, e->d_name);
+        if (luks2_label(dev, label, sizeof label) < 0 ||
+            (strcmp(label, "locachy-crypt") && strcmp(label, "locachy-swap-crypt"))) continue;
+        if (destroy) destroy_header(dev);
+        if (paths && found < max) snprintf(paths[found], sizeof *paths, "%s", dev);
+        found++;
+    }
+    if (d) closedir(d);
+    return found;
+}
+
+int duress_has_luks(void)
+{
+    return each_luks(NULL, 0, 0) > 0;
+}
+
+int duress_luks_paths(char paths[][160], int max)
+{
+    int found = each_luks(paths, max, 0);
+    return found < max ? found : max;
+}
+
 static void shred_file(const char *path)
 {
     int fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -383,9 +364,7 @@ static void shred_file(const char *path)
             size_t n = (size_t)(st.st_size - off < (off_t)sizeof zero ? st.st_size - off : (off_t)sizeof zero);
             if (pwrite(fd, zero, n, off) < 0) break;
         }
-        if (fsync(fd) < 0) {
-            /* unlinked below either way */
-        }
+        (void)fsync(fd); /* unlinked below either way */
     }
     if (fd >= 0) close(fd);
     unlink(path);
@@ -399,7 +378,7 @@ void duress_wipe(void)
     /* The headers first: the keyslots hold the passphrase and the TPM's
      * sealed key, so with them gone nothing else matters. The TPM is left
      * alone (a clear would also cost any other system's sealed keys). */
-    if (each_luks(destroy_header) == 0) {
+    if (each_luks(NULL, 0, 1) == 0) {
         sigprocmask(SIG_UNBLOCK, &all, NULL);
         return;
     }

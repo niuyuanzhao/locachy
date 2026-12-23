@@ -173,6 +173,7 @@ check "a swap is taken" accept pkg-swap python-dlib python-dlib-cuda
 check "a kernel is taken" accept kernel-select linux-cachyos-bore
 check "headers are taken" accept kernel-headers on
 check "a repository section is taken" accept repos-set extra=off
+check "the Arch Linux ARM sections too (locachy-repos refuses what this machine has not)" accept repos-set alarm=off
 check "the periodic ranking is taken" accept repos-rank-due
 check "the package keyring rebuild is taken" accept repos-keyring
 check "a container removal with its data is taken" accept app-remove alpha.1 --data

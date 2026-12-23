@@ -8,26 +8,33 @@
 #   /usr/local/lib/locachy/boot/
 #     initramfs.img    process 1 (/usr/local/lib/locachy/init) and the font,
 #                      the kernel's storage modules with their own index and
-#                      modprobe.d (and what a LUKS2 root needs)
+#                      modprobe.d (and what a LUKS2 root needs, and a screen
+#                      that no built-in driver shows)
 #     locachy.efi      the unified kernel image, made by ukify (systemd-stub):
 #                      the selected packaged kernel (rc.conf boot_kernel), the CPUs'
 #                      microcode first (each one only if its package is
 #                      there; the kernel takes the one of its CPU), then
 #                      initramfs.img, and the command line (net.ifnames=0:
 #                      udevd keeps the kernel's names of network interfaces,
-#                      eth0, wlan0, which rc.conf names). The firmware starts
-#                      it itself: no boot loader (the X230's firmware cannot
-#                      pass an initrd= to the kernel's own EFI stub; the
-#                      image carries it)
+#                      eth0, wlan0, which rc.conf names), and, for a machine
+#                      described by one, its DeviceTree. The firmware starts
+#                      it itself: no boot loader (some firmware cannot pass an
+#                      initrd= to the kernel's own EFI stub; the image
+#                      carries it)
 # Then, when the ESP is mounted (/efi; not in make-root.sh's chroot, which
 # takes the image from there): EFI/locachy/locachy.efi and the firmware's
-# fallback EFI/BOOT/BOOTX64.EFI become the new image, the one in use kept as
-# EFI/locachy/locachy-prev.efi. locachy-efi maintains the formal NVRAM entry
-# without changing an existing BootOrder; --register-only repairs just that.
+# fallback in EFI/BOOT (locachy_sys.py's efi_fallback) become the new image, the
+# one in use kept as EFI/locachy/locachy-prev.efi. locachy-efi maintains the
+# formal NVRAM entry without changing an existing BootOrder; --register-only
+# repairs just that.
 # With the image on the ESP, process 1's boot target file
 # (/var/lib/locachy/boot-target, locachy_rc.sh's locachy_boot_target) names
 # its kernel's release, its path and its command line, for the running kernel
 # to be compared with and replaced by kexec.
+# --medium OUTPUT makes none of these: OUTPUT becomes an installation medium's
+# kernel (make-installer.sh), the same stub and kernel with the DeviceTrees that
+# any machine profile names, and neither initramfs nor command line: the medium's
+# boot loader passes its own, which the stub hands on.
 set -eu
 
 # All installed-system writes use the system queue, before taking the lock.
@@ -36,7 +43,12 @@ set -eu
 helper=/usr/local/lib/locachy/locachy_jobs.py
 [ ! -f "$(dirname "$0")/locachy_jobs.py" ] || helper="$(dirname "$0")/locachy_jobs.py"
 route=0
-python3 -I "$helper" boot "$@" || route=$?
+if [ "${1:-}" = --medium ]; then
+    [ "$#" = 2 ] || { echo "usage: locachy-boot --medium OUTPUT" >&2; exit 2; }
+    route=100 # nothing of this system changes
+else
+    python3 -I "$helper" boot "$@" || route=$?
+fi
 [ "$route" -eq 100 ] || exit "$route"
 
 # Repair only the formal UEFI entry, without rebuilding or changing the image.
@@ -55,9 +67,18 @@ boot=$lib/boot
 esp=/efi/EFI
 rc=/etc/locachy/rc.conf
 
-rc_lib=$(dirname "$0")/locachy_rc.sh
-[ -r "$rc_lib" ] || rc_lib=$lib/locachy_rc.sh
-. "$rc_lib"
+# NAME: a helper file beside this program (a source checkout), else the installed one.
+helper_file() { if [ -f "$(dirname "$0")/$1" ]; then echo "$(dirname "$0")/$1"; else echo "$lib/$1"; fi; }
+. "$(helper_file locachy_rc.sh)"
+
+# This architecture's names, from locachy_sys.py.
+sys_helper=$(helper_file locachy_sys.py)
+efi_fallback=$(python3 -I "$sys_helper" arch efi_fallback)
+default_kernel=$(python3 -I "$sys_helper" arch default_kernel)
+cmdline_extra=$(python3 -I "$sys_helper" arch cmdline_extra)
+[ -n "$efi_fallback" ] && [ -n "$default_kernel" ] || { # an older one says nothing
+    echo "locachy-boot: $sys_helper is of another version than this program: run make.sh again" >&2; exit 1;
+}
 
 # The command line, from rc.conf (with the active machine profile under it,
 # matching rc.c) each time the image is made: boot_verbose="1" shows the
@@ -65,19 +86,21 @@ rc_lib=$(dirname "$0")/locachy_rc.sh
 # digits, spaces and . , : = / + - _ @ ! only), and gpu_unlock_targets="..."
 # appends gpu_unlock.targets=... when set to "all" or PCI BDF address(es).
 machines_dir=${LOCACHY_MACHINES_DIR:-/usr/local/share/locachy/machines}
-config=$(dirname "$0")/locachy_config.py
-[ -f "$config" ] || config=$lib/locachy_config.py
+config=$(helper_file locachy_config.py)
 locachy_rc_values --files "$config" "$rc" "$machines_dir" \
-    boot_verbose boot_cmdline gpu_unlock_targets boot_kernel lock_mode duress_enabled
+    boot_verbose boot_cmdline gpu_unlock_targets boot_kernel boot_devicetree \
+    lock_mode duress_enabled
 
-# The running system: this root is process 1's root (a chroot, such as the
-# installer's or make-root.sh's, builds boot files offline and keeps the status
-# it always had), and the machine is booted with UEFI.
-running_system() {
-    [ -d /sys/firmware/efi ] || return 1
+# This root is process 1's root, so /sys describes the machine the image is for
+# (a chroot, such as the installer's or make-root.sh's, builds boot files
+# offline and keeps the status it always had).
+on_host_root() {
     _root_id=$(stat -Lc '%d:%i' /proc/1/root 2>/dev/null) && [ -n "$_root_id" ] &&
         [ "$_root_id" = "$(stat -Lc '%d:%i' /)" ]
 }
+
+# The running system: that root, on a machine booted with UEFI.
+running_system() { [ -d /sys/firmware/efi ] && on_host_root; }
 
 # Resolve modules (and aliases) to insmod lines, or accept a built-in name.
 resolve_module() {
@@ -127,7 +150,8 @@ manifest() {
 
 # intel_iommu=on: devices reach only the memory given to them (DMA through
 # ExpressCard or PCIe), when the firmware has VT-d on (AMD: on by default).
-cmdline="printk.devkmsg=on net.ifnames=0 intel_iommu=on"
+# It is locachy_sys.py's cmdline_extra, of the architecture that has it.
+cmdline="printk.devkmsg=on net.ifnames=0${cmdline_extra:+ $cmdline_extra}"
 if [ "${rc_boot_verbose}" = 1 ]; then
     cmdline="loglevel=7 $cmdline"
 else
@@ -138,53 +162,53 @@ case "$extra" in
 *[!A-Za-z0-9.,:=/+_@!\ -]*) echo "locachy-boot: boot_cmdline in $rc has other characters; left out" >&2 ;;
 ?*) cmdline="$cmdline $extra" ;;
 esac
-gu_targets=${rc_gpu_unlock_targets}
-if [ -n "$gu_targets" ] && [ "$gu_targets" != off ] && [ "$gu_targets" != 0 ]; then
-    case " $cmdline " in
-    *" gpu_unlock.targets="*) ;;
-    *)
-        if [ "$gu_targets" = all ]; then
-            cmdline="$cmdline gpu_unlock.targets=all"
-        else
-            _gu_ok=1
-            _gu_old_ifs=$IFS
-            IFS=,
-            for _bdf in $gu_targets; do
-                case "$_bdf" in
-                [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f].[0-7]) ;;
-                *) _gu_ok=0 ;;
-                esac
-            done
-            IFS=$_gu_old_ifs
-            case "$gu_targets" in ,*|*,|*,,*) _gu_ok=0 ;; esac
-            if [ "$_gu_ok" = 1 ]; then
-                cmdline="$cmdline gpu_unlock.targets=$gu_targets"
-            else
-                echo "locachy-boot: gpu_unlock_targets in $rc is not 'all' or PCI BDF list; left out" >&2
-            fi
-        fi
-        ;;
-    esac
-fi
+case " $cmdline " in *" gpu_unlock.targets="*) rc_gpu_unlock_targets= ;; esac # boot_cmdline's stay
+case "$rc_gpu_unlock_targets" in
+''|off|0) ;;
+*)
+    bdf='[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]'
+    if printf '%s\n' "$rc_gpu_unlock_targets" | grep -qxE "all|$bdf(,$bdf)*"; then
+        cmdline="$cmdline gpu_unlock.targets=$rc_gpu_unlock_targets"
+    else
+        echo "locachy-boot: gpu_unlock_targets in $rc is not 'all' or PCI BDF list; left out" >&2
+    fi ;;
+esac
 mkdir -p "$boot"
 work=$(mktemp -d "${boot}/.work.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-[ -x "$lib/init" ] || { echo "locachy-boot: no $lib/init (make.sh --boot builds it)" >&2; exit 1; }
-kernel_package=${rc_boot_kernel}
-[ -n "$kernel_package" ] || kernel_package=linux-cachyos-bore
+if [ "${1:-}" = --medium ]; then
+    _all=
+    for _profile in "$machines_dir"/*.conf; do
+        locachy_rc_values --files "$config" "$_profile" "$machines_dir" boot_devicetree
+        _all="$_all $rc_boot_devicetree"
+    done
+    rc_boot_devicetree=$_all
+elif [ ! -x "$lib/init" ]; then
+    echo "locachy-boot: no $lib/init (make.sh --boot builds it)" >&2; exit 1
+fi
+kernel_package=${rc_boot_kernel:-$default_kernel}
 case "$kernel_package" in
+*[!a-z0-9+._-]*|*-headers) echo "locachy-boot: invalid boot_kernel" >&2; exit 1 ;;
 linux|linux-*) ;;
 *) echo "locachy-boot: boot_kernel is not a kernel package" >&2; exit 1 ;;
 esac
-case "$kernel_package" in
-*[!a-z0-9+._-]*|*-headers) echo "locachy-boot: invalid boot_kernel" >&2; exit 1 ;;
-esac
-kernel=$(pacman -Qlq "$kernel_package" | grep '/vmlinuz$')
-[ "$(printf '%s\n' "$kernel" | wc -l)" -eq 1 ] && [ -f "$kernel" ] || {
-    echo "locachy-boot: $kernel_package must provide one installed kernel image" >&2; exit 1;
+# The image is vmlinuz beside its modules; a package without one there has it in
+# /boot, and its release is its modules directory's name. (Not a bare Image.gz:
+# the stub starts only an EFI program.)
+kernel=$(pacman -Qlq "$kernel_package" | tee "$work/kfiles.list" | grep '/vmlinuz$') || true
+if [ -n "$kernel" ]; then
+    version=$(basename "$(dirname "$kernel")")
+else
+    version=$(sed -n 's|^/usr/lib/modules/\([^/]*\)/modules\.order$|\1|p' "$work/kfiles.list")
+    for _image in '/boot/Image' '/boot/vmlinuz-[^/]*'; do
+        kernel=$(grep -x "$_image" "$work/kfiles.list") && break || true
+    done
+fi
+[ "$(printf '%s\n' "$kernel" | wc -l)" -eq 1 ] && [ -f "$kernel" ] &&
+    [ "$(printf '%s\n' "$version" | wc -l)" -eq 1 ] && [ -n "$version" ] || {
+    echo "locachy-boot: $kernel_package must provide one installed kernel image and its modules" >&2; exit 1;
 }
-version=$(basename "$(dirname "$kernel")")
 
 microcode=
 for u in intel-ucode amd-ucode; do
@@ -192,6 +216,35 @@ for u in intel-ucode amd-ucode; do
         microcode="$microcode /boot/$u.img"
     fi
 done
+
+# The kernel package's DeviceTrees that can be this machine's: those with the
+# board's name in them, and those a machine profile names (boot_devicetree:
+# file names, * allowed), for an image made elsewhere. systemd-stub takes the
+# one whose compatible is the firmware's DeviceTree's, and that one when none is.
+: >"$work/dtb.list"
+grep '\.dtb$' "$work/kfiles.list" >"$work/dtb.all" || true
+board=$(tr '\0' '\n' 2>/dev/null </sys/firmware/devicetree/base/compatible | head -n 1) || board=
+[ -z "$board" ] || [ ! -s "$work/dtb.all" ] ||
+    xargs -d '\n' grep -laF -- "$board" <"$work/dtb.all" >>"$work/dtb.list" || true
+set -f
+for _name in $rc_boot_devicetree; do
+    while IFS= read -r _dtb; do
+        case "${_dtb##*/}" in $_name) printf '%s\n' "$_dtb" ;; esac
+    done <"$work/dtb.all" >"$work/dtb.named"
+    [ -s "$work/dtb.named" ] || echo "locachy-boot: boot_devicetree: $kernel_package has no $_name" >&2
+    cat "$work/dtb.named" >>"$work/dtb.list"
+done
+set +f
+dtbs=$(sort -u "$work/dtb.list")
+dtb_names=${dtbs:+, DeviceTree: $(printf '%s\n' "$dtbs" | sed 's|.*/||' | tr '\n' ' ')}
+if [ "${1:-}" = --medium ]; then
+    medium=$2
+    set --
+    for _dtb in $dtbs; do set -- "$@" --devicetree-auto="$_dtb"; done
+    ukify build --linux="$kernel" "$@" --os-release= --uname="$version" --output="$medium"
+    echo "locachy-boot: $medium: kernel $version$dtb_names"
+    exit 0
+fi
 
 : >"$work/initramfs.list"
 for dir in /dev /proc /sys /mnt /run; do manifest dir "$dir"; done
@@ -222,9 +275,10 @@ if [ -x /usr/bin/kmod ] && [ -d "/usr/lib/modules/$version" ]; then
     : >"$work/req.list"
     # On a live system, also discover kernel modules backing the root and swap
     # block devices from /sys/dev/block (walking slaves and parent device links
-    # for drivers and modaliases) without breaking offline/chroot builds: each
-    # must be in the image (required below).
-    if running_system && command -v findmnt >/dev/null 2>&1; then
+    # for drivers and modaliases, and the devices those wait for) without
+    # breaking offline/chroot builds: each must be in the image (required below;
+    # "?" marks one whose driver is built into the running kernel).
+    if on_host_root && command -v findmnt >/dev/null 2>&1; then
         if ! python3 -I - <<'PY' >"$work/probed.list"
 import os, subprocess
 from pathlib import Path
@@ -232,7 +286,7 @@ from pathlib import Path
 mods = set()
 seen_sys = set()
 
-def walk_sys(dev_dir):
+def walk_sys(dev_dir, supplier=False):
     try:
         real = Path(os.path.realpath(dev_dir))
     except OSError:
@@ -243,7 +297,7 @@ def walk_sys(dev_dir):
     slaves = real / "slaves"
     if slaves.is_dir():
         for entry in sorted(slaves.iterdir()):
-            walk_sys(entry)
+            walk_sys(entry, supplier)
     cur = real
     for _ in range(12):
         # A bound device's modalias names the module that drives it, which
@@ -253,9 +307,20 @@ def walk_sys(dev_dir):
             is_bridge = cls.is_file() and cls.read_text().strip().startswith("0x06")
             val = (cur / "modalias").read_text(encoding="utf-8", errors="ignore").strip()
             if val and not is_bridge:
+                if supplier or val.startswith("of:"):
+                    # The module of the driver bound now. One built into the
+                    # kernel (no initstate) may have no alias to resolve.
+                    module = cur / "driver/module"
+                    val = Path(os.path.realpath(module)).name if (module / "initstate").is_file() else "?" + val
                 mods.add(val)
         if (cur / "device").is_symlink():
-            walk_sys(cur / "device")
+            walk_sys(cur / "device", supplier)
+        # The clocks, PHYs, regulators, pins or IOMMU it waits for: supplier:*
+        # names the device link, whose supplier is the device
+        # (Documentation/ABI/testing/sysfs-class-devlink).
+        for link in sorted(cur.glob("supplier:*")):
+            if (link / "supplier").is_symlink():
+                walk_sys(link / "supplier", True)
         parent = cur.parent
         if parent == cur or str(parent) in ("/", "/sys", "/sys/devices"):
             break
@@ -298,33 +363,21 @@ PY
         fi
         cat "$work/probed.list" >>"$work/req.list"
     fi
-    # Check the image and copy it to the ESP.
+    # For a LUKS2 root: cryptsetup, its TPM tokens and what they load.
     if [ "$want_luks" = 1 ]; then
         manifest elf /sbin/cryptsetup /usr/bin/cryptsetup
         manifest dir /usr/lib/cryptsetup
         manifest dir /usr/lib/systemd
-        has_tpm2_token=0
-        for tok in /usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so \
-                   /usr/lib/cryptsetup/libcryptsetup-token-locachy-tpm12.so; do
-            [ -f "$tok" ] || continue
-            [ "$tok" != /usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so ] || has_tpm2_token=1
-            manifest elf "/usr/lib/cryptsetup/$(basename "$tok")" "$tok"
+        tpm2_token=/usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so
+        for elf in "$tpm2_token" /usr/lib/cryptsetup/libcryptsetup-token-locachy-tpm12.so \
+                   /usr/lib/systemd/libsystemd-shared-*.so /usr/lib/systemd/systemd-pcrextend; do
+            [ ! -f "$elf" ] || manifest elf "$elf" "$elf"
         done
-        for sdlib in /usr/lib/systemd/libsystemd-shared-*.so; do
-            [ ! -f "$sdlib" ] || manifest elf "/usr/lib/systemd/$(basename "$sdlib")" "$sdlib"
-        done
-        pacman -Qlq tpm2-tss 2>/dev/null | grep -E '^/usr/lib/libtss2-[^/]+\.so(\.[0-9]+)*$' >"$work/tss.list" || true
-        if [ ! -s "$work/tss.list" ]; then
-            : >"$work/tss.list"
-            for tss in /usr/lib/libtss2-*.so*; do
-                case "$tss" in /usr/lib/libtss2-*.so|/usr/lib/libtss2-*.so.*) [ ! -f "$tss" ] || printf '%s\n' "$tss" >>"$work/tss.list" ;; esac
-            done
-        fi
+        # systemd's TPM 2.0 code opens these by name: ldd does not list them.
         have_tss_esys=0 have_tss_tcti_device=0
-        while IFS= read -r tss; do
-            [ -n "$tss" ] && [ -f "$tss" ] || continue
+        for tss in /usr/lib/libtss2-*.so /usr/lib/libtss2-*.so.*; do
+            [ -f "$tss" ] || continue
             tss_base=$(basename "$tss") tss_real=$(realpath "$tss")
-            [ -f "$tss_real" ] || continue
             real_base=$(basename "$tss_real")
             manifest unique-elf "/usr/lib/$real_base" "$tss_real"
             [ ! -L "$tss" ] || [ "$tss_base" = "$real_base" ] || manifest unique-link "/usr/lib/$tss_base" "$real_base"
@@ -332,12 +385,11 @@ PY
             libtss2-esys.so.*) have_tss_esys=1 ;;
             libtss2-tcti-device.so.*) have_tss_tcti_device=1 ;;
             esac
-        done <"$work/tss.list"
-        if [ "$has_tpm2_token" = 1 ] && { [ "$have_tss_esys" != 1 ] || [ "$have_tss_tcti_device" != 1 ]; }; then
+        done
+        if [ -f "$tpm2_token" ] && { [ "$have_tss_esys" != 1 ] || [ "$have_tss_tcti_device" != 1 ]; }; then
             echo "locachy-boot: TPM 2.0 cryptsetup token is installed, but required libtss2-esys / libtss2-tcti-device libraries were not found" >&2
             exit 1
         fi
-        [ ! -x /usr/lib/systemd/systemd-pcrextend ] || manifest elf /usr/lib/systemd/systemd-pcrextend /usr/lib/systemd/systemd-pcrextend
     fi
     if [ "$want_winmaint_shrink" = 1 ]; then
         for tool in e2fsck resize2fs sfdisk partx; do
@@ -358,6 +410,46 @@ PY
         tree="$tree|kernel/drivers/md/|kernel/crypto/|kernel/arch/[^/]+/crypto/|kernel/lib/crypto/|kernel/drivers/char/tpm/"
         tree="$tree|kernel/drivers/hid/(hid|usbhid/|i2c-hid/)|kernel/drivers/i2c/busses/|kernel/drivers/input/(serio|keyboard|joystick|touchscreen)/"
     fi
+    # A system on chip's storage and, for the passphrase, its keyboard and screen
+    # also need the clocks, PHYs, pins, regulators and buses in front of them.
+    if [ "$(uname -m)" != x86_64 ]; then
+        tree="$tree|kernel/drivers/(clk|phy|pinctrl|regulator|reset|dma|soc|iommu|mailbox|spmi|mfd|extcon|interconnect|gpio)/"
+        tree="$tree|kernel/drivers/usb/(typec|dwc3|musb|mtu3|cdns3)/"
+        [ "$want_luks" != 1 ] || tree="$tree|kernel/drivers/(spi|platform|pwm|video/backlight)/"
+        # Process 1 draws its first pages (the passphrase, "no root") on a DRM
+        # device. A kernel with none built in for the firmware's framebuffer
+        # (drm/sysfb) has only the display's own drivers: those of a device this
+        # machine has or a DeviceTree in the image names (compatible). Not one that
+        # names firmware files: started without them, it would stay without until the
+        # next start. With one built in, they would take the screen from the page.
+        if ! grep -q '^kernel/drivers/gpu/drm/sysfb/' "/usr/lib/modules/$version/modules.builtin"; then
+            {
+                grep -rhs --include=uevent '^MODALIAS=' /sys/devices | sed 's/^MODALIAS=//'
+                python3 -I - $dtbs <<'PY'
+import sys
+
+for path in sys.argv[1:]:
+    tree = open(path, "rb").read()
+    word = lambda at: int.from_bytes(tree[at:at + 4], "big")
+    at, names = word(8), word(12)
+    while at < len(tree) and word(at) != 9:  # FDT_END
+        token, at = word(at), at + 4
+        if token == 1:  # FDT_BEGIN_NODE: its name
+            at = (tree.index(b"\0", at) + 4) & ~3
+        elif token == 3:  # FDT_PROP: the value's length, the name's offset, the value
+            value = tree[at + 8:at + 8 + word(at)]
+            if tree.startswith(b"compatible\0", names + word(at + 4)):
+                print(*("of:NTC" + c for c in value.decode().split("\0") if c), sep="\n")
+            at = (at + 8 + len(value) + 3) & ~3
+PY
+            } >"$work/devices.list"
+            xargs -d '\n' modprobe -S "$version" -aD <"$work/devices.list" 2>/dev/null |
+                grep -oE '/[^ ]*/kernel/drivers/(gpu/drm|pwm|video/backlight|i2c/busses|spi)/[^ ]+' | sort -u |
+                while read -r ko; do
+                    [ -n "$(modinfo -F firmware "$ko")" ] || { ko=${ko##*/}; printf '%s\n' "${ko%%.*}"; }
+                done >>"$work/req.list"
+        fi
+    fi
     awk -v re="^($tree)" -v hosts='^kernel/drivers/usb/host/' -v skip='(_cs|sl811_hcd|isp116x_hcd)' \
         -v top="/lib/modules/$version/" '
         { path = $1; sub(/:$/, "", path); flat = path; gsub(/-/, "_", flat) }
@@ -365,13 +457,17 @@ PY
         "/usr/lib/modules/$version/modules.dep" >"$work/ko.list"
     if [ -s "$work/req.list" ]; then
         sort -u "$work/req.list" >"$work/req.sorted"
+        assumed=
         while IFS= read -r m; do
             [ -n "$m" ] || continue
-            if ! resolve_module "$m" >>"$work/ko.list"; then
+            if ! resolve_module "${m#\?}" >>"$work/ko.list"; then
+                case "$m" in \?*) assumed="$assumed ${m#\?}"; continue ;; esac
                 echo "locachy-boot: required module $m is neither loadable nor built into kernel $version: the boot image is not made" >&2
                 exit 1
             fi
         done <"$work/req.sorted"
+        [ -z "$assumed" ] ||
+            echo "locachy-boot: built into the running kernel and no module in $version, so taken as built in there too:$assumed"
     fi
     stage=$work/modules
     mkdir -p "$stage/usr/lib/modules/$version"
@@ -405,26 +501,21 @@ PY
         esac
     done <"$work/modules.list"
 fi
-# The key table (make.sh: rc.conf's keymap), keyboards.conf, and boot policy.
-keymap=/usr/local/share/locachy/keymap.table
+# The key table (make.sh: rc.conf's keymap), keyboards.conf, the Terminus sizes the
+# shared keyboard painter reads by name for the passphrase, and boot policy.
 keyboards=/etc/locachy/keyboards.conf
 manifest dir /etc/locachy
 [ ! -f "$keyboards" ] || manifest dir /usr/local/share/locachy/keymaps
-for config in "$keymap" "$keyboards" /usr/local/share/locachy/keymaps/*.table; do
+for config in /usr/local/share/locachy/keymap.table "$keyboards" /usr/local/share/locachy/keymaps/*.table \
+              /usr/local/share/locachy/terminus/*.psf; do
     [ -f "$config" ] || continue
-    case "$config" in */keymaps/*) [ -f "$keyboards" ] || continue ;; esac
+    case "$config" in
+    */keymaps/*) [ -f "$keyboards" ] || continue ;;
+    */terminus/*) [ "$want_luks" = 1 ] || continue ;;
+    esac
     manifest dir "${config%/*}"
     manifest file "$config" "$config"
 done
-# The shared keyboard painter reads the installed Terminus sizes by name.
-if [ "$want_luks" = 1 ]; then
-    font_dir=/usr/local/share/locachy/terminus
-    manifest dir "$font_dir"
-    for font in "$font_dir"/*.psf; do
-        [ -f "$font" ] || continue
-        manifest file "$font" "$font"
-    done
-fi
 policy_mode=low
 [ "${rc_lock_mode}" != high ] || policy_mode=high
 policy_duress=0
@@ -458,6 +549,7 @@ check_keypair "$pcrkey" "$pcrpub" "PCR 11 keypair" "refusing to build an image w
 want_sb_sign=0 want_pcr_sign=0
 set --
 for u in $microcode; do set -- "$@" --initrd="$u"; done
+for _dtb in $dtbs; do set -- "$@" --devicetree-auto="$_dtb"; done
 if [ -f "$sbkey" ] && [ -f "$sbcert" ]; then
     signtool=systemd-sbsign
     ! command -v sbsign >/dev/null 2>&1 || signtool=sbsign
@@ -493,8 +585,7 @@ if [ "$want_sb_sign" = 1 ]; then
     fi
 fi
 for f in initramfs.img locachy.efi; do mv -f "$work/$f" "$boot/$f"; done
-rm -f "$boot/vmlinuz.efi" "$boot/grub.cfg" "$boot/grubx64.efi" "$boot/intel-ucode.img" "$boot/amd-ucode.img"
-echo "locachy-boot: kernel $version, microcode:${microcode:- none}, command line: $cmdline"
+echo "locachy-boot: kernel $version, microcode:${microcode:- none}$dtb_names, command line: $cmdline"
 signed="unsigned"
 [ "$want_sb_sign" != 1 ] || signed="signed for Secure Boot (verified)"
 [ "$want_pcr_sign" != 1 ] || signed="$signed, PCR 11 policy signed"
@@ -518,16 +609,13 @@ fi
 [ -d "$esp/locachy" ] || esp_missing "no $esp/locachy installed" "the image is in $boot and is not in use" "the image is in $boot"
 [ -d "/usr/lib/modules/$version" ] || { echo "locachy-boot: no modules for $version; the ESP is left as it is" >&2; exit 1; }
 mkdir -p "$esp/BOOT"
-for to in "$esp/locachy/locachy-prev.efi" "$esp/locachy/locachy.efi" "$esp/BOOT/BOOTX64.EFI"; do
+for to in "$esp/locachy/locachy-prev.efi" "$esp/locachy/locachy.efi" "$esp/BOOT/$efi_fallback"; do
     set -- "$boot/locachy.efi"
     if [ "${to##*/}" = locachy-prev.efi ] && [ -f "$esp/locachy/locachy.efi" ]; then
         set -- -p "$esp/locachy/locachy.efi"
     fi
     cp "$@" "$to.new"
     mv -f "$to.new" "$to"
-done
-for f in vmlinuz initramfs grub grubx64 intel-ucode amd-ucode; do
-    rm -f "$esp/locachy/$f".* "$esp/locachy/$f"-prev.*
 done
 sync
 echo "locachy-boot: $esp: $(cd "$esp" && ls locachy BOOT | tr '\n' ' ')"
@@ -537,7 +625,7 @@ echo "locachy-boot: $esp: $(cd "$esp" && ls locachy BOOT | tr '\n' ' ')"
 # and the command line ukify put in it (kexec -s boots the image's kernel and
 # initrd with the command line it is given). Written only here, with the image
 # in place.
-locachy_boot_target "$version" "$esp/locachy/locachy.efi" "$cmdline" || {
+LOCACHY_BOOT_DTB="$dtbs" locachy_boot_target "$version" "$esp/locachy/locachy.efi" "$cmdline" || {
     echo "locachy-boot: the image is on the ESP, but process 1's boot target file is not up to date (the reason is above)" >&2
     exit 1
 }

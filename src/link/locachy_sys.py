@@ -28,7 +28,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Iterable, Optional, Union
+from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
 sys.dont_write_bytecode = True
 _ = gettext.gettext
@@ -153,20 +153,18 @@ def host_hash(short=False):
     return digest[:16] if short else digest
 
 
-def installed_pkg_version(name: str, *, root: Union[str, os.PathLike[str]] = "/",
-                          db_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
+def installed_pkg_version(name: str, *, root: Union[str, os.PathLike[str]] = "/") -> str:
     """Return installed version for package name in local pacman DB, or ''."""
     import locachy_stack
-    return locachy_stack.installed_pkg_version(name, Path(db_path) if db_path is not None else Path(root) / "var/lib/pacman/local")
+    return locachy_stack.local_db_records(Path(root) / "var/lib/pacman/local", name=name).get(name, {}).get("version", "")
 
 
 def update_manifest(*, add: Iterable[str] = (), remove: Iterable[str] = (), header: str = "",
-                    root: Union[str, os.PathLike[str]] = "/",
-                    path: Optional[Union[str, os.PathLike[str]]] = None) -> bool:
+                    root: Union[str, os.PathLike[str]] = "/") -> bool:
     """Edit /etc/locachy/packages through the shared locked transaction."""
     import locachy_config
-    mf = Path(path) if path is not None else Path(root) / "etc/locachy/packages"
-    return locachy_config.update_package_manifest(os.path.abspath(mf), add=add, remove=remove, header=header)
+    return locachy_config.update_package_manifest(os.path.abspath(Path(root) / "etc/locachy/packages"),
+                                                  add=add, remove=remove, header=header)
 
 
 def in_target_netns(ns: str = DEFAULT_NETNS) -> bool:
@@ -226,20 +224,16 @@ class OutputLimitExceeded(subprocess.SubprocessError):
         super().__init__(_("command output exceeded {limit} bytes").format(limit=limit))
 
 
-def capture_command(argv, *, input_data=None, input=None, stdout=None, stderr_limit=8192, max_output=None,
+def capture_command(argv, *, input_data=None, stdout=None, stderr_limit=8192, max_output=None,
                     deadline=None, timeout=None, merge=False, env=None, cwd=None, pass_fds=(), check=True, text=False):
     """Run quietly with bounded stderr and optional stdout byte limit.
 
     None/PIPE captures stdout; a descriptor/file redirects it (with the limit
     still enforced), and a callback consumes bytes. DEVNULL discards. `text`
     decodes captured streams as UTF-8. `deadline` is absolute monotonic time;
-    `timeout` is relative seconds. `input` and `input_data` are aliases.
+    `timeout` is relative seconds.
     """
     argv = [str(arg) for arg in argv]
-    if input is not None:
-        if input_data is not None:
-            raise ValueError(_("specify only one command input"))
-        input_data = input
     if timeout is not None:
         if deadline is not None:
             raise ValueError(_("specify only one command timeout"))
@@ -817,6 +811,14 @@ def lsblk_devices(columns, *devices, options=("--bytes", "--paths"), fixture=Non
     return list(data.get("blockdevices") or [])
 
 
+def _probe(args, output) -> str:
+    """What a read-only probe prints: through the caller's output(argv), else run here ("" when it fails)."""
+    if output is not None:
+        return output(args)
+    r = capture_command(args, text=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
+    return r.stdout if r.returncode == 0 else ""
+
+
 def probe_blkid(path, *, tag=None, direct=True, output=None):
     """Read a blkid property (str), or all exported properties (dict).
 
@@ -827,11 +829,7 @@ def probe_blkid(path, *, tag=None, direct=True, output=None):
             *(["-s", tag, "-o", "value"] if tag is not None and direct
               else ["-o", "value", "-s", tag] if tag is not None else ["-o", "export"]),
             str(path)]
-    if output is None:
-        r = capture_command(args, text=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
-        raw = r.stdout if r.returncode == 0 else ""
-    else:
-        raw = output(args)
+    raw = _probe(args, output)
     if tag is not None:
         return raw.strip()
     return {k.strip(): v.strip() for k, sep, v in (line.partition("=") for line in raw.splitlines()) if sep}
@@ -858,14 +856,8 @@ def probe_sfdisk_parts(path, *, output=None):
     """Read GPT partition UUIDs and names directly from the disk before udev."""
     if not path or not os.path.exists(path):
         return {}
-    args = ["sfdisk", "--json", str(path)]
-    if output is None:
-        r = capture_command(args, text=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
-        raw = r.stdout if r.returncode == 0 else ""
-    else:
-        raw = output(args)
     try:
-        parts = (json.loads(raw).get("partitiontable") or {}).get("partitions") or []
+        parts = (json.loads(_probe(["sfdisk", "--json", str(path)], output)).get("partitiontable") or {}).get("partitions") or []
     except ValueError:
         return {}
     return {str(p["node"]): {"partuuid": str(p.get("uuid") or ""), "partlabel": str(p.get("name") or "")}
@@ -983,3 +975,74 @@ def run_cli(prog: str, func: Callable[..., int], *args: Any,
     except exc_types as exc:
         print(f"{prog}: {exc}", file=sys.stderr, flush=True)
         return 1
+
+
+# What a machine's architecture (uname -m) decides, for every tool: the shell
+# scripts read it with "locachy_sys.py arch". The levels are the packages' CPU
+# levels, the first its baseline, which gcc calls baseline_march. base_* adapt
+# the packages list, which is written for the first entry.
+ARCH_TABLE: dict[str, dict[str, Any]] = {
+    "x86_64": {
+        "levels": ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"],
+        "baseline_march": "x86-64", "rust_baseline_cpu": "x86-64",
+        "ld_so": "/usr/lib/ld-linux-x86-64.so.2", "efi_fallback": "BOOTX64.EFI",
+        "default_kernel": "linux-cachyos-bore", "cmdline_extra": "intel_iommu=on",
+        "repo_sections": ["core", "extra", "multilib"], "keyrings": ["archlinux", "cachyos"],
+        "bootstrap_packages": ["cachyos-keyring", "cachyos-mirrorlist"],
+        "assume_installed": ["initramfs"], "base_replace": {}, "base_drop": [],
+        "has_cachyos": True, "has_alhp": True, "has_multilib": True, "has_winmaint": True,
+        "qemu_bin": "qemu-system-x86_64", "qemu_machine": "q35",
+    },
+    "aarch64": {
+        "levels": ["aarch64"],
+        "baseline_march": "armv8-a", "rust_baseline_cpu": "generic",
+        "ld_so": "/usr/lib/ld-linux-aarch64.so.1", "efi_fallback": "BOOTAA64.EFI",
+        "default_kernel": "linux-aarch64", "cmdline_extra": "",
+        "repo_sections": ["core", "extra", "alarm", "aur"], "keyrings": ["archlinuxarm"],
+        "bootstrap_packages": ["archlinuxarm-keyring"],
+        "assume_installed": ["initramfs", "mkinitcpio=99"],  # the generator its kernel package asks for
+        "base_replace": {"linux-cachyos-bore": "linux-aarch64", "linux": "linux-aarch64",
+                         "archlinux-keyring": "archlinuxarm-keyring"},
+        "base_drop": ["intel-ucode", "amd-ucode", "cachyos-keyring", "cachyos-mirrorlist", "reflector",
+                      "hyperv", "open-vm-tools", "syslinux", "virtualbox-guest-utils-nox"],  # the medium's
+        "has_cachyos": False, "has_alhp": False, "has_multilib": False, "has_winmaint": False,
+        "qemu_bin": "qemu-system-aarch64", "qemu_machine": "virt",
+    },
+}
+
+
+def arch_info(arch: Optional[str] = None, *, level: Optional[str] = None) -> dict[str, Any]:
+    """ARCH_TABLE's entry of arch (this machine's by default), or of the one level belongs to, with its
+    name ("arch") and its baseline level ("default_level")."""
+    name = arch or os.uname().machine
+    if level:
+        name = next((n for n, entry in ARCH_TABLE.items() if level in entry["levels"]), "")
+    if name not in ARCH_TABLE:
+        raise ValueError(f"unsupported CPU level: {level!r}" if level else f"unsupported architecture: {name!r}")
+    return {"arch": name, "default_level": ARCH_TABLE[name]["levels"][0], **ARCH_TABLE[name]}
+
+
+def filter_base_packages(names: Iterable[str], arch: Optional[str] = None) -> list[str]:
+    """The base list's packages, or the installation medium's, as arch has them (base_replace, base_drop)."""
+    info = arch_info(arch)
+    return list(dict.fromkeys(info["base_replace"].get(name, name) for name in names if name not in info["base_drop"]))
+
+
+def assume_installed_args(arch: Optional[str] = None) -> list[str]:
+    """pacman's --assume-installed for what LOCachy makes itself, so no package need bring it."""
+    return [arg for item in arch_info(arch)["assume_installed"] for arg in ("--assume-installed", item)]
+
+
+def _arch_cli(argv: Sequence[str]) -> int:
+    """arch [--level LEVEL] FACT: one fact of this machine's architecture, or LEVEL's, for a shell script:
+    a list as words, a boolean as 1 or 0."""
+    level = argv[2] if len(argv) == 4 and argv[1] == "--level" else None
+    if not argv or argv[0] != "arch" or len(argv) != (4 if level else 2):
+        raise ValueError("usage: locachy_sys.py arch [--level LEVEL] FACT")
+    value = arch_info(level=level)[argv[-1]]
+    print(" ".join(value) if isinstance(value, list) else int(value) if isinstance(value, bool) else value)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli("locachy_sys", _arch_cli, sys.argv[1:], exc_types=(ValueError, KeyError)))

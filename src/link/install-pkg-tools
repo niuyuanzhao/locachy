@@ -7,11 +7,13 @@ src=${1:?usage: install-pkg-tools SOURCE}
 . "$src/tools/base-library.sh"
 lib=/usr/local/lib/locachy
 install -d /etc/locachy
-for tool in locachy-build locachy-pkg locachy-repos; do
-    install_file 755 "$src/link/$tool" "/usr/local/bin/$tool"
-done
+# The modules before the tools that import them: cut short here, the old tools
+# still start, and Apply tries again.
 for module in "$src"/link/locachy_*.py "$src/link/locachy_rc.sh"; do
     install_file 644 "$module" "$lib/${module##*/}"
+done
+for tool in locachy-build locachy-pkg locachy-repos; do
+    install_file 755 "$src/link/$tool" "/usr/local/bin/$tool"
 done
 # The helpers are one importable package: $lib on every python3's path, -I
 # included (it still reads the system site-packages' .pth files).

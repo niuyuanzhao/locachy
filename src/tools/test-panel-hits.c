@@ -8,6 +8,8 @@
 #include "session.h"
 #undef TABLET_STATE
 #define TABLET_STATE "/nonexistent"
+static const char *keep_awake_path = "/nonexistent"; /* process 1's Keep awake file: there while on */
+#define KEEP_AWAKE_STATE keep_awake_path
 #include "../base/panel.c"
 /* The base functions panel.c calls, from their own files. */
 #include "../base/font.c"
@@ -74,12 +76,12 @@ static void memory_fonts(void)
         f->loaded = 1;
         f->size = psf_terminus_px(k / 2);
         f->mag = 1;
-        f->w = (uint32_t)f->size / 2;
-        f->h = (uint32_t)f->size;
-        f->row_bytes = (f->w + 7) / 8;
-        f->bytes = f->row_bytes * f->h;
-        f->count = 256;
-        f->glyphs = blank;
+        f->psf.w = (uint32_t)f->size / 2;
+        f->psf.h = (uint32_t)f->size;
+        f->psf.row_bytes = (f->psf.w + 7) / 8;
+        f->psf.bytes = f->psf.row_bytes * f->psf.h;
+        f->psf.count = 256;
+        f->psf.glyphs = blank;
     }
 }
 
@@ -263,6 +265,32 @@ int main(void)
     int tm_ni = find(cc_narrow.hits, cc_narrow.nhits, PANEL_BLOCK_TIME);
     if (tm_ni >= 0) assert(cc_narrow.hits[tm_ni].x1 < cc_narrow.hits[cc_ni].x0);
     puts("PASS can_cc = 1 places PANEL_BLOCK_CC at the far-right edge (right of TIME) on wide and 420px bars");
+
+    /* Keep awake, read from its state file with the status: the closed Control
+     * Center's button is lit and as wide as "Awake"; open, it is "Ctrl", lit as ever. */
+    struct panel_snapshot aw_snap;
+    struct panel_layout aw_layout;
+    panel_snapshot_take(&aw_snap, "home", "", "RAW", 0);
+    assert(!aw_snap.awake_on);
+    keep_awake_path = "/";
+    panel_snapshot_take(&aw_snap, "home", "", "RAW", 0);
+    assert(aw_snap.awake_on);
+    keep_awake_path = "/nonexistent";
+    const struct panel_font *aw_font = panel_font(36 / 2, 1);
+    int ctrl_w = cc_wide.hits[cc_i].x1 - cc_wide.hits[cc_i].x0;
+    int awake_w = ctrl_w + panel_text_width(C_("panel", "Awake"), aw_font) - panel_text_width(C_("panel", "Ctrl"), aw_font);
+    for (int i = 0; i < 4; i++) {
+        aw_snap.can_cc = 1;
+        aw_snap.awake_on = i & 1;
+        aw_snap.cc_open = i >> 1;
+        panel_snapshot_draw(&aw_snap, px, 1920, 36, 1920, 0, &aw_layout);
+        int k = find(aw_layout.hits, aw_layout.nhits, PANEL_BLOCK_CC);
+        assert(k >= 0 && aw_layout.hits[k].x1 == cc_wide.hits[cc_i].x1);
+        assert(aw_layout.hits[k].x1 - aw_layout.hits[k].x0 == (i == 1 ? awake_w : ctrl_w));
+        assert(px[18 * 1920 + aw_layout.hits[k].x0 + 2] ==
+               (i ? theme_argb(THEME_ACCENT, 0xFF46669Au) : theme_argb(THEME_CONTROL, 0xFF2A3C5Cu)));
+    }
+    puts("PASS Keep awake lights the Control Center button, which reads Awake while closed and Ctrl while open");
 
     struct panel_snapshot share_snap;
     struct panel_layout share_layout;

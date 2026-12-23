@@ -765,10 +765,12 @@ def build_resources(workspace):
         mount = Path('/sys/fs/cgroup')
         relative = Path(group.lstrip('/'))
         current = mount / relative
-        # Only visible cgroup v2 ancestors can constrain this estimate.
-        if '..' in relative.parts or not current.is_dir():
+        # Only visible cgroup v2 ancestors can constrain this estimate; arch-chroot
+        # (an installation, a repair) mounts no cgroup tree, so none is visible.
+        visible = (mount / 'cgroup.controllers').is_file()
+        if visible and ('..' in relative.parts or not current.is_dir()):
             return 1, 0, 0
-        while True:
+        while visible:
             if (current / 'cpu.max').is_file():
                 quota, period = (current / 'cpu.max').read_text().split()
                 if quota != 'max':
@@ -1304,7 +1306,7 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
             # Use the standard database location inside the private namespace.
             # CachyOS's notice client concatenates a custom --dbpath after
             # realpath removed its slash; the normal compiled-in path is valid.
-            pacman = ["pacman", "--config", str(config), "--assume-installed", "initramfs"]
+            pacman = ["pacman", "--config", str(config), *lsys.assume_installed_args()]
             private = private_db / "local"
             preview = _invoke(run, net(with_local(
                 [*pacman, "-Sup", "--print-format", "LOCACHY-PACKAGE %n %v", *targets], real_local, private)),
@@ -1848,7 +1850,8 @@ def _cli(argv=None):
         "check-coinstall-deps": (lambda root: (
             (deps := {dep for desc in glob.glob(os.path.join(root, "var/lib/pacman/local/*/desc"))
                       for line in locachy_stack.parse_desc_file(desc).get("DEPENDS", ())
-                      if (dep := line.strip()) and locachy_stack.dep_name(dep) != "initramfs"}),
+                      if (dep := line.strip()) and locachy_stack.dep_name(dep) not in
+                      map(locachy_stack.dep_name, lsys.arch_info()["assume_installed"])}),
             0 if not deps else (
                 (p := subprocess.run(["chroot", root, "pacman", "-T", *sorted(deps)], capture_output=True, text=True)),
                 sys.stderr.write((p.stdout or "") + (p.stderr or "")) if p.returncode else None,

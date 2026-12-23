@@ -33,7 +33,12 @@ static void settings_signal_programs(const char *comm_name, int sig) { (void)com
 static int fake_settings_run_io(char *const argv[], const void *input, size_t input_len,
                                 char *out, size_t size, char *err, size_t err_size,
                                 int timeout, unsigned flags);
+/* No rc.conf: the one of the machine the test runs on is never read. */
+struct conf_field;
+static int fake_rc_fields(struct conf_field *fields, size_t count) { (void)fields; (void)count; return -1; }
+#define rc_read_fields fake_rc_fields
 #include "../progs/settings.c"
+#undef rc_read_fields
 #undef base_signal_programs
 #undef main
 #undef getpwuid
@@ -43,6 +48,15 @@ static int fake_settings_run_io(char *const argv[], const void *input, size_t in
 #include "../base/fontmatch.c"
 #include "i18n-stub.h"
 #include "jobs-double.h"
+
+/* The rows of Maintenance Windows and of Windows' media are x86-64's alone
+ * (locachy_sys.py, has_winmaint). A case that selects one needs them; what the
+ * rows do is compiled everywhere, and its cases run everywhere. */
+#if defined(__x86_64__)
+enum { WINDOWS_ROWS = 1 };
+#else
+enum { WINDOWS_ROWS = 0 };
+#endif
 
 static void fixture_category(int cat)
 {
@@ -1450,18 +1464,20 @@ int main(void)
     puts("PASS compute rows, live status, Compute Node Manager TUI, and client SSH config viewer");
 
     /* 6. Maintenance Windows: size cycling, state.json parsing, create/reclaim, boot-once, heal-boot, vm. */
-    selected = SR_WINMAINT;
-    assert(winmaint_size_gib == 48);
-    fixture_commit(+1);
-    assert(winmaint_size_gib == 64 && !strcmp(test_rc("winmaint_size_gib"), "64"));
-    fixture_commit(+1);
-    assert(winmaint_size_gib == 96);
-    fixture_commit(+1);
-    assert(winmaint_size_gib == 128);
-    fixture_commit(+1);
-    assert(winmaint_size_gib == 40);
-    fixture_commit(-1);
-    assert(winmaint_size_gib == 128);
+    if (WINDOWS_ROWS) {
+        selected = SR_WINMAINT;
+        assert(winmaint_size_gib == 48);
+        fixture_commit(+1);
+        assert(winmaint_size_gib == 64 && !strcmp(test_rc("winmaint_size_gib"), "64"));
+        fixture_commit(+1);
+        assert(winmaint_size_gib == 96);
+        fixture_commit(+1);
+        assert(winmaint_size_gib == 128);
+        fixture_commit(+1);
+        assert(winmaint_size_gib == 40);
+        fixture_commit(-1);
+        assert(winmaint_size_gib == 128);
+    }
     on_rc("winmaint_size_gib", "64", NULL);
     assert(winmaint_size_gib == 64);
     on_rc("winmaint_size_gib", "10", NULL); /* out of range: ignored */
@@ -1585,13 +1601,16 @@ int main(void)
     assert(setting_category(SR_WINMAINT_PKG) == CAT_COMPUTE &&
            setting_category(SR_WINMAINT_MODE) == CAT_COMPUTE && setting_category(SR_WIN_REBOOT) == CAT_COMPUTE);
     fixture_category(CAT_COMPUTE);
-    int k_pkg = entry_of(SR_WINMAINT_PKG), k_disk = entry_of(SR_WIN_DISK), k_size = entry_of(SR_WINMAINT);
-    int k_stat = entry_of(SR_WIN_STATUS), k_vm = entry_of(SR_WIN_VM), k_conf = entry_of(SR_WINMAINT_CONF);
-    int k_once = entry_of(SR_WIN_BOOT_ONCE), k_mode = entry_of(SR_WINMAINT_MODE);
-    int k_reboot = entry_of(SR_WIN_REBOOT), k_heal = entry_of(SR_WIN_HEAL);
-    assert(k_pkg >= 0 && k_disk == k_pkg + 1 && k_size == k_disk + 1 && k_stat == k_size + 1 &&
-           k_vm == k_stat + 1 && k_conf == k_vm + 1 && k_once == k_conf + 1 &&
-           k_mode == k_once + 1 && k_reboot == k_mode + 1 && k_heal == k_reboot + 1);
+    static const enum setting_id win_rows[] = {
+        SR_WINMAINT_PKG, SR_WIN_DISK, SR_WINMAINT, SR_WIN_STATUS, SR_WIN_VM, SR_WINMAINT_CONF,
+        SR_WIN_BOOT_ONCE, SR_WINMAINT_MODE, SR_WIN_REBOOT, SR_WIN_HEAL
+    }, media_rows[] = { SR_WINISO, SR_WINISO_LANG, SR_WINISO_CHECK };
+    int k_pkg = entry_of(SR_WINMAINT_PKG);
+    assert((k_pkg >= 0) == WINDOWS_ROWS);
+    for (int i = 0; i < (int)(sizeof win_rows / sizeof *win_rows); i++)
+        assert(entry_of(win_rows[i]) == (WINDOWS_ROWS ? k_pkg + i : -1));
+    for (int i = 0; i < (int)(sizeof media_rows / sizeof *media_rows); i++)
+        assert((entry_of(media_rows[i]) >= 0) == WINDOWS_ROWS);
     build_entries();
     assert(setting_opens(setting_row_at(SR_WINMAINT_MODE)) && setting_opens(setting_row_at(SR_WIN_REBOOT)));
 
@@ -1604,10 +1623,12 @@ int main(void)
     assert(strstr(line, "Reboot into Windows now") && strstr(line, "Enter, twice"));
     row_hint_text(SR_WINMAINT_MODE, hint, sizeof hint);
     assert(strstr(hint, "Enter, twice") && strstr(hint, "until switched back"));
-    selected = SR_WINMAINT_MODE;
     jobs_double_last[0] = '\0';
-    fixture_commit(+1); /* Left/Right only say what Enter does */
-    assert(jobs_double_last[0] == '\0' && winmaint_job == 0 && strstr(notice, "Enter, twice"));
+    if (WINDOWS_ROWS) {
+        selected = SR_WINMAINT_MODE;
+        fixture_commit(+1); /* Left/Right only say what Enter does */
+        assert(jobs_double_last[0] == '\0' && winmaint_job == 0 && strstr(notice, "Enter, twice"));
+    }
 
     /* Off -> on takes two Enters. */
     jobs_double_ended = 0;
@@ -1825,29 +1846,31 @@ int main(void)
     fake_winiso_win_path = "";
     fake_winiso_virtio_path = "";
     load_winiso_status();
-    selected = SR_WINISO_LANG;
-    assert(!strcmp(winiso_lang_sel, "en-US"));
-    fixture_commit(+1);
-    assert(!strcmp(winiso_lang_sel, "zh-CN"));
-    jobs_double_last[0] = '\0';
-    selected = SR_WINISO;
-    settings_focus = SETTINGS_ROW;
-    assert(setting_dispatch('\n'));
-    assert(winiso_job != 0 && !strcmp(jobs_double_last, "winiso-fetch --lang zh-CN"));
-    setting_render(SR_WINISO, line, sizeof line);
-    assert(strstr(line, "downloading") && strstr(line, "zh-CN"));
     char fake_iso[320];
     snprintf(fake_iso, sizeof fake_iso, "%s/windows-11-zh-CN.iso", tmpdir);
-    FILE *isf = fopen(fake_iso, "w");
-    assert(isf != NULL);
-    fputs("iso-placeholder", isf);
-    fclose(isf);
-    fake_winiso_win_path = fake_iso;
-    jobs_double_ended = 1;
-    poll_settings_jobs(&winiso_job);
-    assert(winiso_job == 0 && !strcmp(winiso_st.win_lang, "zh-CN"));
-    setting_render(SR_WINISO, line, sizeof line);
-    assert(strstr(line, "READY") && strstr(line, "zh-CN"));
+    if (WINDOWS_ROWS) {
+        selected = SR_WINISO_LANG;
+        assert(!strcmp(winiso_lang_sel, "en-US"));
+        fixture_commit(+1);
+        assert(!strcmp(winiso_lang_sel, "zh-CN"));
+        jobs_double_last[0] = '\0';
+        selected = SR_WINISO;
+        settings_focus = SETTINGS_ROW;
+        assert(setting_dispatch('\n'));
+        assert(winiso_job != 0 && !strcmp(jobs_double_last, "winiso-fetch --lang zh-CN"));
+        setting_render(SR_WINISO, line, sizeof line);
+        assert(strstr(line, "downloading") && strstr(line, "zh-CN"));
+        FILE *isf = fopen(fake_iso, "w");
+        assert(isf != NULL);
+        fputs("iso-placeholder", isf);
+        fclose(isf);
+        fake_winiso_win_path = fake_iso;
+        jobs_double_ended = 1;
+        poll_settings_jobs(&winiso_job);
+        assert(winiso_job == 0 && !strcmp(winiso_st.win_lang, "zh-CN"));
+        setting_render(SR_WINISO, line, sizeof line);
+        assert(strstr(line, "READY") && strstr(line, "zh-CN"));
+    }
     /* Verify adopt_jobs picks up a running winiso-fetch job after restart. */
     jobs_double_mine[0] = (struct jobs_row){ .id = 7401, .kind = "winiso-fetch", .args = "--lang ja-JP", .state = "running", .position = 0 };
     jobs_double_nmine = 1;

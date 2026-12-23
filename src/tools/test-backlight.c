@@ -1,7 +1,7 @@
 /* Panel backlight selection (base/backlight.c) over temporary
  * /sys/class/backlight fixtures: the kernel ABI's type order, a raw device's
- * DRM connector state, the device-path tie-break, and that base_brightness_set
- * writes the device base_brightness_get reads. No machine profile: rc_read
+ * DRM connector state, the device-path tie-break, that base_brightness_set
+ * writes the device base_brightness_get reads, and the lowest level it sets. No machine profile: rc_read
  * gives no backlight_hidraw rule (the hidraw path needs the real device). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -15,8 +15,12 @@
 #include <unistd.h>
 
 static char class_dir[1024];
+static char saved[32]; /* the percentage kept for the next boot */
 #define BACKLIGHT_CLASS_DIR class_dir
+static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; return 0; }
+#define mkdir fixture_mkdir
 #include "../base/backlight.c"
+#undef mkdir
 #include "i18n-stub.h"
 
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
@@ -30,7 +34,7 @@ int conf_transaction(const char *path, conf_transform transform, void *arg)
 {
     (void)path;
     (void)transform;
-    (void)arg;
+    snprintf(saved, sizeof saved, "%s", (const char *)arg);
     return 0;
 }
 
@@ -111,6 +115,20 @@ static void expect(int want_cur, int want_max)
     assert(r == 0 && cur == want_cur && max == want_max);
 }
 
+/* A device of type and max: the level 0 % and any number of brightness-down
+ * keys end at, and the same one after a boot (base_brightness_restore). */
+static void floor_case(const char *root, const char *name, const char *type, const char *max, int lowest)
+{
+    scenario(root, name);
+    device("panel", "soc/panel", type, max, max, NULL);
+    int mv = atoi(max), slider = base_brightness_set(0, 100), again = base_brightness_set(atoi(saved), 100);
+    expect(lowest, mv);
+    assert(base_brightness_set(mv, mv) == mv);
+    for (int i = 0; i < 30; i++) assert(base_brightness_key(K_BRI_DOWN, NULL, 0) == 0);
+    expect(lowest, mv);
+    assert(slider == lowest && again == lowest);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -124,7 +142,7 @@ int main(int argc, char **argv)
     puts("PASS firmware device beats a raw device with a larger max_brightness");
 
     char text[64];
-    assert(base_brightness_set(12, 15) == 0);
+    assert(base_brightness_set(12, 15) == 12);
     read_file(class_dir, "video0/brightness", text, sizeof text);
     assert(strcmp(text, "12") == 0);
     read_file(class_dir, "gpu_backlight/brightness", text, sizeof text);
@@ -167,6 +185,19 @@ int main(int argc, char **argv)
     assert(base_brightness_get(&cur, &max) == -1 && cur == -7 && max == -7);
     assert(base_brightness_set(5, 10) == -1);
     puts("PASS no device with a readable positive max_brightness and a known type: -1");
+
+    /* A PWM panel's 1 of 1023 is as good as dark. */
+    floor_case(root, "floor-pwm", "raw", "1023", 10);
+    floor_case(root, "floor-gpu", "raw", "19393", 194);
+    floor_case(root, "floor-firmware", "firmware", "15", 1);
+    floor_case(root, "floor-raw-few", "raw", "50", 0);
+    puts("PASS never below the lowest visible level, by slider, keys or at boot: 1 %, at least 1; 0 on a raw device of few levels");
+
+    scenario(root, "every-level");
+    device("panel", "soc/panel", "firmware", "15", "7", NULL);
+    for (int level = 1; level <= 15; level++)
+        assert(base_brightness_set(level, 15) == level && base_brightness_set(atoi(saved), 100) == level);
+    puts("PASS each of 15 levels comes back at the next boot as it was");
 
     puts("ALL PASSED");
     return 0;

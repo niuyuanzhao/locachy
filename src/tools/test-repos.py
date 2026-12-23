@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -23,11 +24,26 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 SOURCE = Path(__file__).resolve().parents[1]
-loader = importlib.machinery.SourceFileLoader("repos", str(SOURCE / "link/locachy-repos"))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-r = importlib.util.module_from_spec(spec)
-loader.exec_module(r)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
+
+
+def machine(arch):
+    """This process as on a machine of arch (its uname)."""
+    return mock.patch.object(os, "uname", lambda: os.uname_result(("Linux", "fixture", "1", "1", arch)))
+
+
+def repos_tool(arch):
+    """locachy-repos as a machine of arch loads it."""
+    loader = importlib.machinery.SourceFileLoader("repos", str(SOURCE / "link/locachy-repos"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    with machine(arch):
+        loader.exec_module(module)
+    return module
+
+
+# The cases are an x86-64 machine's, wherever they run, but for those that name the other one.
+r, arm = repos_tool("x86_64"), repos_tool("aarch64")
+machine("x86_64").start()
 ALL = list(r.SECTIONS)
 
 
@@ -77,8 +93,29 @@ class Stack(unittest.TestCase):
         self.assertEqual(r.sections({"repo_extra": "0"}), ["core", "multilib"])
         self.assertEqual(r.sections({"repo_core": "1"}), ALL)
 
+    def test_aarch64_has_arch_linux_arms_sections_alone(self):
+        """The level decides, not the machine that asks: an x86-64 machine writes the same, and the other way
+        round (an installer builds for a level)."""
+        def written(tool, rc):
+            text = tool.config("aarch64", "cortex-a53", "/m", rc)
+            self.assertIn("\nArchitecture = aarch64\n", text)
+            self.assertEqual(set(re.findall(r"^Include = (.+)$", text, re.M)), {"/m/mirrorlist"})
+            return re.findall(r"^\[(.+)\]$", text, re.M)[1:]
+        for tool in (arm, r):
+            self.assertEqual(written(tool, {}), ["core", "extra", "alarm", "aur"])
+            self.assertEqual(written(tool, {"repo_extra": "0", "repo_aur": "0", "repo_multilib": "0"}), ["core", "alarm"])
+            self.assertEqual(tool.mirror_list_names("aarch64"), ["mirrorlist"])
+            self.assertEqual(tool.cachyos_mirror_levels("aarch64", "cortex-a53"), [])
+        for level, cpu in (("x86-64", "x86-64"), ("x86-64-v2", "ivybridge"), ("x86-64-v3", "skylake"), ("x86-64-v4", "znver4")):
+            rc = {"repo_multilib": "0", "repo_alarm": "0"}
+            self.assertEqual(arm.config(level, cpu, "/m", rc), r.config(level, cpu, "/m", rc))
+        with machine("aarch64"):  # this machine's, without a level
+            self.assertEqual((arm.sections({"repo_alarm": "0"}), arm.mirror_list_names()),
+                             (["core", "extra", "aur"], ["mirrorlist"]))
+
     def test_config_includes_each_list(self):
         text = r.config("x86-64-v3", "x86-64-v3", "/m", {"repo_multilib": "0"})
+        self.assertIn("# repo_extra and repo_multilib choose the sections. Not to be edited here.\n[options]\n", text)
         self.assertIn("Architecture = x86_64 x86_64_v3\n", text)
         self.assertIn("[cachyos-core-v3]\nInclude = /m/cachyos-v3-mirrorlist\n", text)
         self.assertIn("[extra-x86-64-v2]\nInclude = /m/alhp-mirrorlist\n", text)
@@ -189,6 +226,16 @@ class Files(unittest.TestCase):
             self.assertEqual(f.stat().st_mode & 0o777, 0o644, f)
         self.assertEqual(other.stat().st_mode & 0o777, 0o600)
 
+    def test_the_sections_switched_are_those_of_the_systems_level(self):
+        with mock.patch.object(r, "system", lambda: ("aarch64", "aarch64")):
+            self.conf.write_text(r.config("aarch64", "aarch64", "/etc/pacman.d", {}))
+            self.assertEqual(self.apply("alarm=off"), 0)
+            self.assertNotIn("[alarm]", self.conf.read_text())
+            self.assertIn("[aur]", self.conf.read_text())
+            self.assertIn('repo_alarm="0"\n', self.rc.read_text())
+            with self.assertRaisesRegex(ValueError, "a section of core, extra, alarm, aur"):
+                self.apply("multilib=on")
+
     def test_bad_set_is_an_error(self):
         with self.assertRaises(ValueError):
             self.apply("testing=on")
@@ -258,6 +305,34 @@ class Rank(unittest.TestCase):
         self.assertEqual(cachyos_env["RATE_MIRRORS_COUNTRY_NEIGHBORS_PER_COUNTRY"], "0")
         alhp_in = next(s for c, _, s in self.calls if c[:2] == ["rate-mirrors", "stdin"] and r.ALHP_TEST in c)
         self.assertTrue(alhp_in.startswith("https://cdn.alhp.dev/\n"))  # upstream's list, the CDN first
+
+    def test_arch_linux_arms_list_is_ranked_alone_http_mirrors_too(self):
+        """rate-mirrors' own archarm mode; without an answer, the mirrors of the present list timed. Its
+        mirrors are mostly http only: they count (every package is signed)."""
+        others = {name: (self.d / name).read_bytes() for name in
+                  ("cachyos-mirrorlist", "cachyos-v3-mirrorlist", "alhp-mirrorlist")}
+        ranked = "Server = http://a.example/$arch/$repo\nServer = https://b.example/$arch/$repo\n"
+        timing = ["rate-mirrors", "stdin", "--path-to-test", "aarch64/extra/extra.files", "--path-to-return", "$arch/$repo",
+                  "--output-prefix", "Server = "]
+        for outputs, status, calls, stdin in (
+                ({"archarm": ranked}, 0, [["rate-mirrors", "archarm"]], None),
+                ({"stdin": ranked}, 0, [["rate-mirrors", "archarm"], timing], "http://old.example/\n"),
+                ({}, 1, [["rate-mirrors", "archarm"], timing], "http://old.example/\n")):
+            with self.subTest(outputs=outputs), machine("aarch64"):
+                present = "Server = http://old.example/$arch/$repo\n"
+                (self.d / "mirrorlist").write_text(present)
+                self.calls.clear()
+                self.assertEqual(self.rank(outputs), status)
+                self.assertEqual([command for command, _, _ in self.calls], calls)
+                self.assertEqual(self.calls[-1][2], stdin)
+                self.assertNotIn("RATE_MIRRORS_PROTOCOL", self.calls[0][1])  # not https alone
+                text = (self.d / "mirrorlist").read_text()
+                self.assertEqual("".join(line + "\n" for line in r.servers(text, allow_http=True)),
+                                 present if status else ranked)
+                record = json.loads((self.d / ".locachy-ranked").read_text())
+                self.assertEqual({k: record[k] for k in ("arch", "cachyos", "alhp") if k in record}, {"arch": not status})
+                self.assertEqual(r.ranked_time(str(self.d)), None if status else record["time"])
+        self.assertEqual({name: (self.d / name).read_bytes() for name in others}, others)
 
     def test_alhp_mirrors_come_from_upstream_else_the_last_list_saying_why(self):
         self.rank({"stdin": "Server = https://cdn.alhp.dev/$repo/os/$arch/\n"})
@@ -718,6 +793,8 @@ class Keyring(unittest.TestCase):
         self.assertEqual(lines[:2], ["level\tx86-64", "cpu\tx86-64"])
         self.assertIn("stack\tcachyos core extra multilib", lines)
         self.assertIn("keyring\t", lines)
+        (lib / "level").write_text("aarch64\n")
+        self.assertEqual(status()[2:7], ["core\ton", "extra\ton", "alarm\ton", "aur\ton", "stack\tcore extra alarm aur"])
 
         (self.mirrors / r.KEYRING_RECORD).write_text(json.dumps({"at": "2026-12-11 09:30", "time": 1800000000}) + "\n")
         self.assertIn("keyring\t2026-12-11 09:30", status())

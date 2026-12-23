@@ -16,6 +16,7 @@ Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming=
 
 ## Requirements
 
+- **x86-64**: the module is not offered on ARM64, where Steam and its 32-bit libraries have no packages ([ARCHITECTURES.md](ARCHITECTURES.md)).
 - **Multilib repository**: `repo_multilib` must be enabled (the default unless set to `"0"` in `/etc/locachy/rc.conf` or turned off under **Settings → Software & Updates → Software Sources**). Both `steam` and the `lib32-*` Vulkan packages come from `multilib`.
 - **Network namespace**: the session enters `locachy-net` (`locachy-net --keep-sys`) and refuses to start if `/run/netns/locachy-net` is absent; it never falls back to a direct host connection. Running `gamescope` and Steam in the same network namespace allows SteamRT3's sandboxed runtime to connect to `gamescope`'s secondary Xwayland abstract sockets (`:1`+) without leaking host connectivity, while `network-client`'s `locachy-net-udev` filters `locachy-net`'s `udevd` to `SUBSYSTEM=net` and relays host `udevd`'s enriched non-net hotplug events (input, DRM, controllers) verbatim into `locachy-net`.
 - **Audio**: the wrapper uses the optional `audio` module's host sockets at `/run/pipewire/host` and `/run/pulse/host`. If a host socket directory is missing, it reports the fallback to the corresponding restricted socket (without volume control), or continues without that socket if neither directory exists.

@@ -21,7 +21,6 @@
 #include <va/va_vpp.h>
 static VADisplay va_disp;
 static AVBufferRef *va_hwctx;
-static int va_vpp_ok;
 #ifdef CONFIG_EXTDISPLAY_GBM
 static struct gbm_device *va_gbm;
 #endif
@@ -90,7 +89,6 @@ int extdisplay_vaapi_init(int render_fd, unsigned *hw_caps)
     }
     va_disp = vd;
     va_hwctx = hw;
-    va_vpp_ok = 1;
 #ifdef CONFIG_EXTDISPLAY_GBM
     /* Initialize libgbm before the worker enters Landlock + seccomp so Mesa can
      * load its driver backend once; subsequent gbm_bo_create() calls run inside
@@ -288,15 +286,11 @@ uint32_t extdisplay_vpp_import_type(uint32_t memory_types)
     return (memory_types & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 :
            (memory_types & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME) ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME : 0;
 }
-#endif
 
 int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slot)
 {
-#ifdef CONFIG_EXTDISPLAY_VAAPI
-    if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || !d->has_ready || d->dmabuf_off || !va_vpp_ok || !va_disp ||
-        d->ready->format != AV_PIX_FMT_VAAPI) {
-        return 0;
-    }
+    if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || !d->has_ready || d->dmabuf_off || !va_disp ||
+        d->ready->format != AV_PIX_FMT_VAAPI) return 0;
     if (!d->vpp_gen) {
         /* The VPP config first: the memory types its targets can be imported as are its own. */
         if (d->vpp_cfg == VA_INVALID_ID &&
@@ -464,17 +458,10 @@ disable_dmabuf:
     /* A submitted or exported slot may still be in use; destroy at close. */
     d->dmabuf_off = 1;
     return 0;
-#else
-    (void)d; (void)slot;
-    return 0;
-#endif
 }
 int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, int *fds, struct extdisplay_dmabuf *info)
 {
-#ifdef CONFIG_EXTDISPLAY_VAAPI
-    if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || d->dmabuf_off || !va_vpp_ok || !va_disp || !d->vpp_gen) {
-        return 0;
-    }
+    if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || d->dmabuf_off || !va_disp || !d->vpp_gen) return 0;
     for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++) fds[i] = -1;
     if (d->vpp_prime_fd[slot] >= 0) {
         int dup_fd = fcntl(d->vpp_prime_fd[slot], F_DUPFD_CLOEXEC, 0);
@@ -523,20 +510,14 @@ int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, 
 disable_dmabuf:
     d->dmabuf_off = 1;
     return 0;
-#else
-    (void)d; (void)slot; (void)fds; (void)info;
-    return 0;
-#endif
 }
-uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *d)
-{
-#ifdef CONFIG_EXTDISPLAY_VAAPI
-    return d && !d->dmabuf_off ? d->vpp_gen : 0;
+uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *d) { return d && !d->dmabuf_off ? d->vpp_gen : 0; }
 #else
-    (void)d;
-    return 0;
+int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slot) { (void)d; (void)slot; return 0; }
+int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, int *fds, struct extdisplay_dmabuf *info)
+{ (void)d; (void)slot; (void)fds; (void)info; return 0; }
+uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *d) { (void)d; return 0; }
 #endif
-}
 int extdisplay_decoder_render(struct extdisplay_decoder *d, uint32_t *dst)
 {
     if (!d || !d->has_ready || !dst) return -1;

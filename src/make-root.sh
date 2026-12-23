@@ -18,12 +18,14 @@
 # A root caller uses private mount/PID/cgroup namespaces; an unprivileged
 # caller maps their /etc/subuid range, as pacstrap -N does.
 #
-# LEVEL, the CPU level the system's packages are for (x86-64, the default,
-# x86-64-v2, -v3, -v4): link/locachy-repos stacks the repositories for it,
-# the most optimised first, each falling back to the next: CachyOS's
+# LEVEL, the CPU level the system's packages are for: x86-64, x86-64-v2, -v3,
+# -v4 or aarch64 (locachy_sys.py, with what else its architecture decides;
+# this machine's baseline by default). link/locachy-repos stacks the repositories
+# for it, the most optimised first, each falling back to the next: CachyOS's
 # optimised builds (v3 and up; znver4 for a Zen 4/5 CPU), ALHP's (v2 and up),
-# [cachyos] (the kernel), Arch's. WITH_REPOS (core,extra,multilib by
-# default) chooses the sections.
+# [cachyos] (the kernel), Arch's; on aarch64, Arch Linux ARM's alone.
+# WITH_REPOS (all of the architecture's by default: core,extra,multilib or
+# core,extra,alarm,aur) chooses the sections.
 # CPU, what the system's own builds are for (gcc's -march: the CPU model, as
 # the installer finds it on the machine itself; LEVEL by default): makepkg's
 # local and AUR packages, and LOCachy's programs.
@@ -33,7 +35,8 @@
 # Output, in out/LEVEL/:
 #   root.tar.zst  the root (numeric owners, ACLs and file capabilities kept)
 #   esp/          the ESP's EFI/locachy/: the unified kernel image locachy.efi,
-#                 which the firmware starts as EFI/BOOT/BOOTX64.EFI (locachy-boot)
+#                 which the firmware starts as EFI/BOOT/BOOTX64.EFI (BOOTAA64.EFI
+#                 on aarch64; locachy-boot)
 #   packages.txt  name, version and packager of every package
 set -euo pipefail
 export LC_ALL=C.UTF-8
@@ -41,6 +44,7 @@ export LC_ALL=C.UTF-8
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/link/locachy_rc.sh"
 die() { locachy_die make-root "$*"; }
+arch_fact() { python3 -I "$here/link/locachy_sys.py" arch "$@"; } # [--level LEVEL] FACT: locachy_sys.py's
 
 arguments=("$@")
 target= work_arg= cache_arg= level= cpu= install_id= resume=
@@ -67,11 +71,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [ "$#" -eq 0 ] || die "unexpected arguments"
-level=${level:-x86-64}
-case $level in
-x86-64|x86-64-v2|x86-64-v3|x86-64-v4) ;;
-*) die "LEVEL is x86-64, x86-64-v2, x86-64-v3 or x86-64-v4" ;;
-esac
+level=${level:-$(arch_fact default_level)}
+target_arch=$(arch_fact --level "$level" arch) || die "LEVEL is, on this machine: $(arch_fact levels)"
 cpu=${cpu:-$level}
 [[ $cpu =~ ^[a-z0-9][a-z0-9._+-]*$ ]] || die "--cpu: not a CPU name: $cpu"
 [ -z "$install_id" ] || [[ $install_id =~ ^[0-9a-f]{32}$ ]] || die "--install-id: not an installation ID"
@@ -79,7 +80,9 @@ cpu=${cpu:-$level}
 [ -z "$install_id" ] || [ -n "$target" ] || die "--install-id needs --target-root"
 # Package scripts execute target code too. Refuse unsupported hardware before
 # creating namespaces, touching output directories or downloading packages.
-if [ "$level" != x86-64 ] && ! /usr/lib/ld-linux-x86-64.so.2 --help | grep -q "$level (supported"; then
+[ "$target_arch" = "$(uname -m)" ] || die "LEVEL $level is for $target_arch; this machine is $(uname -m)"
+if [ "$target_arch" = x86_64 ] && [ "$level" != x86-64 ] &&
+    ! /usr/lib/ld-linux-x86-64.so.2 --help | grep -q "$level (supported"; then
     die "this machine's CPU cannot run $level code, which the packages' scripts need"
 fi
 
@@ -231,14 +234,6 @@ fi
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 
 repos=$here/link/locachy-repos
-cachy=$(python3 -I "$repos" cachyos-levels --level "$level" --cpu "$cpu") || die "locachy-repos failed"
-alhp=
-[ "$level" = x86-64 ] || alhp=1
-# Only enough to run the normal package tools. The complete leaf manifest
-# is reconciled by locachy-pkg inside the new root, never classified here.
-packages=(base base-devel git python curl pacman-contrib cachyos-keyring cachyos-mirrorlist)
-for lv in $cachy; do packages+=("cachyos-$lv-mirrorlist"); done
-
 grep -q '^Server' /etc/pacman.d/mirrorlist || die "/etc/pacman.d/mirrorlist has no Arch mirror"
 
 if [ -n "$resume" ]; then
@@ -253,8 +248,32 @@ else
 fi
 mkdir -p "$root" "$cache" "$out/esp" "$work/mirrors"
 
+# This build's mirror lists, keys and first packages are its architecture's.
+for fact in default_level baseline_march rust_baseline_cpu repo_sections keyrings bootstrap_packages \
+    assume_installed has_cachyos has_alhp; do
+    value=$(arch_fact --level "$level" "$fact") || die "no $fact for $level"
+    printf -v "$fact" '%s' "$value"
+done
+# CPU as gcc (march) and rustc (rust_cpu) name it: a baseline level is only the
+# packages' name for it, and rustc knows CPUs, not gcc's Arm architectures.
+[ "$cpu" != "$baseline_march" ] || cpu=$default_level
+march=$cpu rust_cpu=$cpu
+[ "$cpu" != "$default_level" ] || march=$baseline_march
+case $cpu in "$default_level"|armv[0-9]*) rust_cpu=$rust_baseline_cpu ;; esac
+cachy= alhp=
+[ "$has_cachyos" = 0 ] || cachy=$(python3 -I "$repos" cachyos-levels --level "$level" --cpu "$cpu") || die "locachy-repos failed"
+[ "$has_alhp" = 0 ] || [ "$level" = "$default_level" ] || alhp=1
+# Only enough to run the normal package tools. The complete leaf manifest
+# is reconciled by locachy-pkg inside the new root, never classified here.
+packages=(base base-devel git python curl pacman-contrib $bootstrap_packages)
+for lv in $cachy; do packages+=("cachyos-$lv-mirrorlist"); done
+# What LOCachy makes itself (its own initramfs), so the kernel's package need not bring.
+assume=()
+for name in $assume_installed; do assume+=(--assume-installed "$name"); done
+
 cp /etc/pacman.d/mirrorlist "$work/mirrors/mirrorlist"
-if grep -qs '^Server' /etc/pacman.d/cachyos-mirrorlist; then
+if [ "$has_cachyos" = 0 ]; then :
+elif grep -qs '^Server' /etc/pacman.d/cachyos-mirrorlist; then
     cp /etc/pacman.d/cachyos-mirrorlist "$work/mirrors/"
 else
     python3 -IB - "$here" >"$work/mirrors/cachyos-mirrorlist" <<'PY' || die "CachyOS mirror discovery failed"
@@ -270,19 +289,21 @@ for lv in $cachy; do
     if grep -qs '^Server' "$m"; then grep '^Server' "$m" | sed "s/\\\$arch_$lv/x86_64_$lv/"
     else sed -n 's|/\$arch/|/x86_64_'"$lv"'/|p' "$work/mirrors/cachyos-mirrorlist"; fi >"$work/mirrors/cachyos-$lv-mirrorlist"
 done
-if grep -qs '^Server' /etc/pacman.d/alhp-mirrorlist; then grep '^Server' /etc/pacman.d/alhp-mirrorlist >"$work/mirrors/alhp-mirrorlist"
+if [ "$has_alhp" = 0 ]; then :
+elif grep -qs '^Server' /etc/pacman.d/alhp-mirrorlist; then grep '^Server' /etc/pacman.d/alhp-mirrorlist >"$work/mirrors/alhp-mirrorlist"
 else python3 -I "$repos" alhp-mirrors >"$work/mirrors/alhp-mirrorlist"; fi
-for s in core extra multilib; do
-    case ",${WITH_REPOS:-core,extra,multilib}," in *",$s,"*) ;; *) printf 'repo_%s="0"\n' "$s" ;; esac
+for s in $repo_sections; do
+    case ",${WITH_REPOS:-${repo_sections// /,}}," in *",$s,"*) ;; *) printf 'repo_%s="0"\n' "$s" ;; esac
 done >"$work/repos.rc"
 python3 -I "$repos" config --level "$level" --cpu "$cpu" --mirrors "$work/mirrors" --rc "$work/repos.rc" \
     >"$work/pacman.conf" || die "locachy-repos failed"
 
-echo "== keys: archlinux (this machine's keyring), CachyOS${alhp:+, ALHP}"
+echo "== keys: ${keyrings// /, }${alhp:+, alhp}"
 # One implementation, shared with the installer's preflight, pins them all:
 # CachyOS's key (this machine's CachyOS keyring, else keyservers by its full
 # fingerprint, signed locally) and, above x86-64, ALHP's keyring tarball by
-# its checksum. It prints the gnupg home it made.
+# its checksum; on aarch64, this machine's Arch Linux ARM keyring. It prints
+# the gnupg home it made.
 rm -rf -- "$repo_keys" || die "could not clear the previous keys: $repo_keys"
 mkdir -m 700 -- "$repo_keys" || die "could not make $repo_keys"
 gnupg=$(python3 -I "$here/link/locachy_install_keys.py" bootstrap-keyring "$repo_keys" "$level") ||
@@ -366,14 +387,14 @@ python3 -I "$stack" record --sync "$root/var/lib/pacman/sync" --file "$root/var/
     die "the root's repository databases were not recorded"
 
 echo "== install: ${packages[*]}"
-# The kernel package wants an initramfs generator; we make our own. Its
+# The kernel package wants an initramfs generator (assume, above). Its
 # whole output goes to pacman.log; the console gets one line per package
 # fetched or installed, counted against the transaction's "Packages (N)".
 # -S, not -Sy: the databases are the stack's, above.
 pacman --root "$root" --dbpath "$root/var/lib/pacman" \
     --cachedir "$cache" --cachedir /var/cache/pacman/pkg \
     --gpgdir "$gnupg" --hookdir "$root/etc/pacman.d/hooks" --config "$work/pacman.conf" \
-    --noconfirm --needed --assume-installed initramfs -S "${packages[@]}" 2>&1 | tee "$work/pacman.log" |
+    --noconfirm --needed "${assume[@]}" -S "${packages[@]}" 2>&1 | tee "$work/pacman.log" |
     awk '/^Packages \([0-9]+\)/ { total = substr($2, 2, length($2) - 2) }
          total && $2 == "downloading..." { printf "(%d/%s) downloading %s\n", ++fetched, total, $1; fflush() }
          $1 == "installing" { sub(/\.\.\.$/, "", $2); printf "(%d/%s) installing %s\n", ++installed, total, $2; fflush() }' ||
@@ -381,15 +402,18 @@ pacman --root "$root" --dbpath "$root/var/lib/pacman" \
 grep -iE '^(error|warning)' "$work/pacman.log" | sort | uniq -c | head -20 || true
 
 # The builds' tests run what is built for CPU here: everything that code
-# uses (gcc's feature macros for it) must be this machine's too.
+# uses (gcc's feature macros for it) must be this machine's too. The baseline
+# is every machine's of its architecture.
 echo "== CPU for the system's own builds: $cpu"
 cpu_macros() {
     chroot "$root" gcc "-march=$1" -dM -E -x c /dev/null | sed -n 's/^#define \(__[A-Z0-9_]*__\) 1$/\1/p' | sort -u
 }
-need=$(cpu_macros "$cpu") || die "gcc has no CPU $cpu"
-native=$(cpu_macros native) || die "gcc cannot identify the native CPU"
-lacking=$(comm -23 <(printf '%s\n' "$need") <(printf '%s\n' "$native") | tr '\n' ' ')
-[ -z "${lacking// }" ] || die "this machine's CPU has not what code for $cpu uses: $lacking"
+need=$(cpu_macros "$march") || die "gcc has no CPU $cpu"
+if [ "$march" != "$baseline_march" ]; then
+    native=$(cpu_macros native) || die "gcc cannot identify the native CPU"
+    lacking=$(comm -23 <(printf '%s\n' "$need") <(printf '%s\n' "$native") | tr '\n' ' ')
+    [ -z "${lacking// }" ] || die "this machine's CPU has not what code for $cpu uses: $lacking"
+fi
 
 echo "== the system's repositories and keyring"
 python3 -I "$repos" config --level "$level" --cpu "$cpu" --mirrors /etc/pacman.d --rc "$work/repos.rc" \
@@ -398,7 +422,8 @@ cp /etc/pacman.d/mirrorlist "$root/etc/pacman.d/mirrorlist"
 [ -z "$alhp" ] || cp "$work/mirrors/alhp-mirrorlist" "$root/etc/pacman.d/alhp-mirrorlist"
 # CachyOS's lists as this machine ranked them, over its packages' own (with
 # $arch_vN: the system's pacman is CachyOS's).
-for f in cachyos-mirrorlist $(for lv in $cachy; do echo "cachyos-$lv-mirrorlist"; done) .locachy-ranked; do
+for f in $([ "$has_cachyos" = 0 ] || echo cachyos-mirrorlist) \
+    $(for lv in $cachy; do echo "cachyos-$lv-mirrorlist"; done) .locachy-ranked; do
     if [ "$f" = .locachy-ranked ] || grep -qs '^Server' "/etc/pacman.d/$f"; then
         [ ! -f "/etc/pacman.d/$f" ] || cp "/etc/pacman.d/$f" "$root/etc/pacman.d/$f"
     fi
@@ -407,7 +432,7 @@ done
 # packages put theirs.
 [ -z "$alhp" ] || cp "$repo_keys"/keyrings/alhp* "$root/usr/share/pacman/keyrings/"
 chroot "$root" pacman-key --init >/dev/null 2>&1
-chroot "$root" pacman-key --populate archlinux cachyos ${alhp:+alhp} 2>&1 | tail -1
+chroot "$root" pacman-key --populate $keyrings ${alhp:+alhp} 2>&1 | tail -1
 # This machine's pacman wrote the database entries of the packages named
 # above, and CachyOS's adds a field (%INSTALLED_DB%) that other pacmans warn
 # about at every command. The system's own pacman writes them again, in its
@@ -445,21 +470,22 @@ cp -r "$here/base" "$here/init" "$here/progs" "$here/edit" "$here/link" "$here/t
 [ ! -d "$here/machines" ] || cp -r "$here/machines" "$s/"
 # Select the input method and any required modules from the same metadata as preflight.
 python3 -I -B - "$s" "${LOCACHY_INSTALLER:-0}" "${WITH_FEATURES-__DEFAULT__}" "${WITH_EXTRA_PACKAGES:-}" \
-    "${WITH_IME-}" "${WITH_REPOS:-core,extra,multilib}" "$cachy" <<'PY'
+    "${WITH_IME-}" "${WITH_REPOS:-}" "$cachy" "${target_arch:-}" <<'PY'
 import sys
 from pathlib import Path
 
 src = Path(sys.argv[1])
 from_installer = sys.argv[2] == "1"
 raw_features, raw_extra, raw_ime = sys.argv[3], sys.argv[4], sys.argv[5]
-raw_repos = sys.argv[6] if len(sys.argv) > 6 else "core,extra,multilib"
-cachy_levels = sys.argv[7].split() if len(sys.argv) > 7 else []
+raw_repos, cachy_levels, target_arch = (sys.argv[6:] + [""] * 3)[:3]
 
 sys.path.insert(0, str(src / "link"))
 import locachy_config as cfg
+import locachy_sys as lsys
 import locachy_upstream as upstream
 
-mods = upstream.module_definitions(src)
+arch = lsys.arch_info(target_arch)
+mods = upstream.module_definitions(src, arch["arch"])
 listed = {k: v for k, v in mods.items() if not v.get("choice")}
 if raw_features == "__DEFAULT__":
     roots = [] if from_installer else [k for k, v in listed.items() if v.get("default_standalone")]
@@ -468,21 +494,26 @@ else:
 
 for m in roots:
     if m not in listed:
-        raise SystemExit(f"make-root: unknown module in WITH_FEATURES: {m}")
+        raise SystemExit(f"make-root: unknown module in WITH_FEATURES, or not for {arch['arch']}: {m}")
 packages, rc_updates = upstream.module_selection(mods, roots, raw_ime)
 packages.extend(raw_extra.replace(",", " ").split())
 if not from_installer and raw_features == "__DEFAULT__" and "desktop" in roots:
     packages.append("foot")
 
 pkg_file = src / "packages"
+# The base list as this architecture has it (no change where the list is written for it).
+names = cfg.manifest_names(pkg_file.read_text(encoding="utf-8"))
+own = lsys.filter_base_packages(names, arch["arch"])
+cfg.update_package_manifest(pkg_file, remove=set(names) - set(own), add=own,
+                            header=f"This architecture's ({arch['arch']})")
 if raw_ime == "0":
     cfg.update_package_manifest(pkg_file, remove=upstream.ime_packages(mods))
 cfg.update_package_manifest(pkg_file, add=packages, header="Selected optional modules")
-cfg.update_package_manifest(pkg_file, add=[f"cachyos-{lv}-mirrorlist" for lv in cachy_levels],
+cfg.update_package_manifest(pkg_file, add=[f"cachyos-{lv}-mirrorlist" for lv in cachy_levels.split()],
                             header="Mirror lists of the CachyOS levels used")
 
-enabled_repos = {x.strip() for x in raw_repos.split(",") if x.strip()}
-for section in ("core", "extra", "multilib"):
+enabled_repos = {x.strip() for x in raw_repos.split(",") if x.strip()} or set(arch["repo_sections"])
+for section in arch["repo_sections"]:
     if section not in enabled_repos:
         rc_updates[f"repo_{section}"] = "0"
 if rc_updates:
@@ -500,7 +531,8 @@ fi
 # makepkg reads these drop-ins after the packaged flags. Replace only the
 # architecture choice (CPU: a CPU model, or the level, then tuned generic),
 # retaining security, ABI, optimization and linker flags; Rust's the same,
-# Go's (levels only) the level.
+# Go's (x86-64's levels only) the level. The package tools read .pkg.tar.zst,
+# which Arch Linux ARM's makepkg.conf does not make.
 tune=
 [ "$cpu" != "$level" ] || tune=" -mtune=generic"
 mkdir -p "$root/etc/makepkg.conf.d"
@@ -508,6 +540,7 @@ makepkg_conf=$root/etc/makepkg.conf.d/99-locachy-cpu.conf
 (
     tmp=$(mktemp -- "$root/etc/makepkg.conf.d/.99-locachy-cpu.conf.XXXXXX") || exit 1
     trap 'rm -f -- "$tmp"' EXIT
+    cpu=${march:-$cpu} # as gcc names it
     cat >"$tmp" <<EOF
 # LOCachy local builds target $cpu (CPU level $level).
 _locachy_cpu_flags() {
@@ -520,9 +553,13 @@ _locachy_cpu_flags() {
 CFLAGS=\$(_locachy_cpu_flags "\${CFLAGS:-}")
 CXXFLAGS=\$(_locachy_cpu_flags "\${CXXFLAGS:-}")
 unset -f _locachy_cpu_flags
-RUSTFLAGS="\${RUSTFLAGS:+\$RUSTFLAGS }-C target-cpu=$cpu"
+RUSTFLAGS="\${RUSTFLAGS:+\$RUSTFLAGS }-C target-cpu=${rust_cpu:-$cpu}"
 EOF
-    [ "$level" = x86-64 ] || echo "export GOAMD64=v${level#x86-64-v}" >>"$tmp"
+    case $level in
+    x86-64) ;;
+    x86-64-v*) echo "export GOAMD64=v${level#x86-64-v}" ;;
+    *) echo "PKGEXT='.pkg.tar.zst'" ;;
+    esac >>"$tmp"
     chmod 0644 "$tmp" && sync -- "$tmp" && mv -f -- "$tmp" "$makepkg_conf" && sync -- "$root/etc/makepkg.conf.d"
 ) || die "could not write $makepkg_conf"
 cp -L /etc/resolv.conf "$root/etc/resolv.conf"
@@ -557,7 +594,7 @@ system_input=$(stage_fingerprint system) || die "cannot fingerprint system build
 if [ ! -f "$root/usr/local/lib/locachy/boot/locachy.efi" ] || stage_needed system "$system_input"; then
     python3 -I "$state" begin "$stage_dir" system
     echo "== our part: built against the complete package set"
-    chroot "$root" /usr/local/src/locachy/make.sh --boot "$level" "$cpu"
+    chroot "$root" /usr/local/src/locachy/make.sh --boot --reuse /.locachy-installer/programs "$level" "$cpu"
     python3 -I "$state" complete "$stage_dir" system "$system_input"
 else
     echo "Installer stage system: unchanged successful inputs, reused"

@@ -1810,7 +1810,7 @@ static bool test_sw_lifecycle_and_polling(void)
  * online on a system input leaves the state unknown rather than offline. */
 static bool test_power_supply_ac_rules(void)
 {
-    struct power_supply_ac ac;
+    struct power_supply_snapshot snap;
     setup_case("ac-rules");
     case_mkd("sys/AC");
     case_put_txt("sys/AC/type", "Mains\n");
@@ -1819,21 +1819,21 @@ static bool test_power_supply_ac_rules(void)
     case_put_txt("sys/ucsi-source-psy-USBC000:001/type", "USB_PD\n");
     case_put_txt("sys/ucsi-source-psy-USBC000:001/online", "2\n");
     case_put_txt("sys/ucsi-source-psy-USBC000:001/voltage_now", "20000000\n");
-    CHECK(power_supply_scan_ac(NULL, &ac, 1) == 0);
-    CHECK(ac.system == POWER_AC_ONLINE && ac.online && ac.any_adapter);
-    CHECK(ac.voltage_v > 19.9 && ac.voltage_v < 20.1);
+    CHECK(power_supply_snapshot(NULL, POWER_SCAN_AC_TELEMETRY, &snap, NULL, NULL) == 0);
+    CHECK(snap.ac.system == POWER_AC_ONLINE && snap.ac.online && snap.ac.any_adapter);
+    CHECK(snap.ac.voltage_v > 19.9 && snap.ac.voltage_v < 20.1);
 
     case_put_txt("sys/ucsi-source-psy-USBC000:001/online", "0\n");
     case_mkd("sys/hidpp_dock");
     case_put_txt("sys/hidpp_dock/type", "USB\n");
     case_put_txt("sys/hidpp_dock/scope", "Device\n");
     case_put_txt("sys/hidpp_dock/online", "1\n");
-    CHECK(power_supply_scan_ac(NULL, &ac, 0) == 0);
-    CHECK(ac.system == POWER_AC_OFFLINE && !ac.online);
+    CHECK(power_supply_snapshot(NULL, 0, &snap, NULL, NULL) == 0);
+    CHECK(snap.ac.system == POWER_AC_OFFLINE && !snap.ac.online);
 
     case_put_txt("sys/AC/online", "garbage\n");
-    CHECK(power_supply_scan_ac(NULL, &ac, 0) == 0);
-    CHECK(ac.system == POWER_AC_UNKNOWN && !ac.online);
+    CHECK(power_supply_snapshot(NULL, 0, &snap, NULL, NULL) == 0);
+    CHECK(snap.ac.system == POWER_AC_UNKNOWN && !snap.ac.online);
     CHECK(power_supply_is_system_input("Wireless", "") && !power_supply_is_system_input("Battery", ""));
     return true;
 }

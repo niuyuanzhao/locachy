@@ -16,6 +16,8 @@ spec = importlib.util.spec_from_file_location("root_boot", Path(__file__).with_n
 boot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boot)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "link"))
+import locachy_sys as lsys  # noqa: E402
 
 
 class RootBoot(unittest.TestCase):
@@ -67,10 +69,12 @@ class RootBoot(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 return run.stdout.strip(), run.stderr
 
-            quiet = "quiet loglevel=0 vt.global_cursor_default=0 printk.devkmsg=on net.ifnames=0 intel_iommu=on"
+            # With what this machine's architecture adds (test-boot-kernel.py has each one's).
+            own = " ".join(filter(None, ("printk.devkmsg=on net.ifnames=0", lsys.arch_info()["cmdline_extra"])))
+            quiet = "quiet loglevel=0 vt.global_cursor_default=0 " + own
             self.assertEqual(cmdline(None), (quiet, ""))
             self.assertEqual(cmdline('hibernate_after="30"\n')[0], quiet)
-            self.assertEqual(cmdline('boot_verbose="1"\n')[0], "loglevel=7 printk.devkmsg=on net.ifnames=0 intel_iommu=on")
+            self.assertEqual(cmdline('boot_verbose="1"\n')[0], "loglevel=7 " + own)
             self.assertEqual(cmdline('boot_cmdline="i915.enable_psr=0 mitigations=off"\n')[0],
                              quiet + " i915.enable_psr=0 mitigations=off")
             self.assertEqual(cmdline('boot_cmdline="i915.force_probe=!4688 xe.force_probe=4688"\n')[0],
@@ -102,13 +106,19 @@ class RootBoot(unittest.TestCase):
         """locachy-boot's module packing on this machine's real kernel, then the
         initramfs's coldplug (modload, test-init-initramfs.c) over that image:
         a disk and a USB keyboard get their packed drivers; a GPU gets nothing
-        (its driver is not in the image); a driver modprobe.d blacklists stays
-        out."""
+        (its driver is not in the image; where no built-in driver shows the
+        firmware's screen, this machine's own may be: test-boot-kernel.py); a
+        driver modprobe.d blacklists stays out: a UAS disk's, or an I2C
+        keyboard's where the kernel has that one built in (Arch Linux ARM's)."""
         release = os.uname().release
         modules = Path("/usr/lib/modules") / release
         tools = [shutil.which(t) for t in ("depmod", "modprobe", "cc")]
         if not (modules / "modules.dep").is_file() or not all(tools):
             self.skipTest("needs a Linux kernel's modules, kmod and cc (harness on the build host)")
+        builtin = {Path(line).name.split(".")[0].replace("-", "_")
+                   for line in (modules / "modules.builtin").read_text().split()}
+        kept_out, kept_out_alias = (("uas", "usb:v174Cp55AAd0100dc00dsc00dp00ic08isc06ip62in00") if "uas" not in builtin
+                                    else ("i2c_hid_acpi", "acpi:PNP0C50:"))
         source = Path(__file__).resolve().parents[1]
         script = (source / "link/locachy-boot").read_text()
         functions = script[script.index("\nresolve_module() {"):script.index("# intel_iommu=on")]
@@ -117,7 +127,7 @@ class RootBoot(unittest.TestCase):
             temp = Path(temp)
             conf = temp / "modprobe.d"
             conf.mkdir()
-            (conf / "keep-out.conf").write_text("blacklist uas\n")
+            (conf / "keep-out.conf").write_text(f"blacklist {kept_out}\n")
             body = block.replace("/etc/modprobe.d", str(conf)) \
                         .replace("/usr/local/lib/modprobe.d", str(temp / "none-1")) \
                         .replace("/usr/lib/modprobe.d", str(temp / "none-2"))
@@ -126,7 +136,7 @@ class RootBoot(unittest.TestCase):
                 work.mkdir()
                 (work / "initramfs.list").write_text("")
                 (work / "req.list").write_text("".join(r + "\n" for r in required))
-                run = subprocess.run(["sh", "-euc", 'version="$1"; work="$2"; want_luks="$3"\n' + functions + body,
+                run = subprocess.run(["sh", "-euc", 'version="$1"; work="$2"; want_luks="$3"; dtbs=\n' + functions + body,
                                       "sh", release, str(work), luks], capture_output=True, text=True, timeout=300)
                 return run
 
@@ -137,7 +147,8 @@ class RootBoot(unittest.TestCase):
             packed = {Path(line.split()[1]).name.split(".")[0].replace("-", "_") for line in entries
                       if line.startswith("file /usr/lib/modules/") and ".ko" in line}
             self.assertTrue(packed, "no module packed")
-            self.assertFalse([e for e in entries if "/kernel/drivers/gpu/" in e], "a GPU driver was packed")
+            if os.uname().machine == "x86_64" or "/gpu/drm/sysfb/" in (modules / "modules.builtin").read_text():
+                self.assertFalse([e for e in entries if "/kernel/drivers/gpu/" in e], "a GPU driver was packed")
             self.assertTrue([e for e in entries if "/kernel/drivers/hid/" in e], "no keyboard (HID) driver packed")
             skipped = [e for e in entries if "/kernel/drivers/usb/host/" in e and
                        any(s in e.replace("-", "_") for s in ("_cs.", "sl811_hcd", "isp116x_hcd"))]
@@ -152,10 +163,10 @@ class RootBoot(unittest.TestCase):
             (image / "etc/modprobe.d").mkdir(parents=True)
             shutil.copy(conf / "keep-out.conf", image / "etc/modprobe.d/keep-out.conf")
             # Devices by their modaliases: an NVMe controller, a USB disk's
-            # interface (UAS and Bulk-Only), a GPU.
+            # interface (UAS and Bulk-Only), a GPU; the one kept out.
             aliases = {
                 "nvme": "pci:v0000144Dd0000A808sv0000144Dsd0000A801bc01sc08i02",
-                "uas": "usb:v174Cp55AAd0100dc00dsc00dp00ic08isc06ip62in00",
+                "kept-out": kept_out_alias,
                 "bot": "usb:v174Cp55AAd0100dc00dsc00dp00ic08isc06ip50in01",
                 "gpu": "pci:v000010DEd00002520sv0000103Csd000088D1bc03sc00i00",
                 "keyboard": "usb:v046DpC31Cd6400dc00dsc00dp00ic03isc01ip01in00",
@@ -187,21 +198,19 @@ class RootBoot(unittest.TestCase):
                 return {m.replace("-", "_") for m in out.stdout.split()}
 
             loaded = coldplug()
-            uas = {"uas"} & wants(aliases["uas"]) & packed  # the driver keep-out.conf names
-            self.assertTrue(uas, "this kernel packs no uas module for a UAS disk")
-            builtin = {Path(line).name.split(".")[0].replace("-", "_")
-                       for line in (modules / "modules.builtin").read_text().split()}
+            blacklisted = {kept_out} & wants(kept_out_alias) & packed  # the driver keep-out.conf names
+            self.assertTrue(blacklisted, f"this kernel packs no {kept_out} module for {kept_out_alias}")
             self.assertTrue(wants(aliases["keyboard"]) & (packed | builtin), "no driver for a USB keyboard")
             self.assertTrue(loaded <= packed, loaded - packed)
             for name in ("nvme", "bot", "keyboard", "hid"):
-                for module in (wants(aliases[name]) & packed) - uas:
+                for module in (wants(aliases[name]) & packed) - blacklisted:
                     self.assertIn(module, loaded, f"{name}: its packed driver {module} was not loaded")
             self.assertFalse(wants(aliases["gpu"]) & loaded, "a GPU driver was loaded in the initramfs")
-            self.assertFalse(uas & loaded, "a driver modprobe.d blacklists was loaded")
+            self.assertFalse(blacklisted & loaded, "a driver modprobe.d blacklists was loaded")
             # Without the blacklist the same device gets that driver: the
             # blacklist is what kept it out.
             (image / "etc/modprobe.d/keep-out.conf").unlink()
-            self.assertTrue(uas <= coldplug())
+            self.assertTrue(blacklisted <= coldplug())
 
             # Without LUKS2 no device-mapper or crypto module is packed; a
             # required driver this kernel cannot provide stops the build.

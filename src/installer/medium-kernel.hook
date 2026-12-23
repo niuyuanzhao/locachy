@@ -1,0 +1,12 @@
+# The live medium's kernel where the kernel package has it as /boot/Image
+# (make-installer.sh, Arch Linux ARM's): locachy-boot makes the file that the
+# medium's boot entries start, with the DeviceTrees of the machine profiles.
+[Trigger]
+Type = Path
+Operation = Install
+Target = boot/Image
+
+[Action]
+Description = Making the live medium's kernel with its DeviceTrees...
+When = PostTransaction
+Exec = /usr/bin/env LOCACHY_MACHINES_DIR=/usr/local/src/locachy/machines /usr/local/src/locachy/link/locachy-boot --medium /boot/vmlinuz-linux

@@ -100,27 +100,24 @@ int input_match_parse(const char *spec, struct input_match_list *out)
         const char *c1 = memchr(tok, ':', len);
         const char *c2 = c1 ? memchr(c1 + 1, ':', (size_t)(tok + len - (c1 + 1))) : NULL;
         const char *c3 = c2 ? memchr(c2 + 1, ':', (size_t)(tok + len - (c2 + 1))) : NULL;
-        uint16_t bus = 0, vendor = 0, product = 0;
+        struct input_match_rule rule = { 0 };
         if (!c1 || !c2 || c3 ||
-            parse_bus(tok, (size_t)(c1 - tok), &bus) < 0 ||
-            parse_hex16(c1 + 1, (size_t)(c2 - (c1 + 1)), &vendor) < 0 ||
-            parse_hex16(c2 + 1, (size_t)(tok + len - (c2 + 1)), &product) < 0) {
+            parse_bus(tok, (size_t)(c1 - tok), &rule.bustype) < 0 ||
+            parse_hex16(c1 + 1, (size_t)(c2 - (c1 + 1)), &rule.vendor) < 0 ||
+            parse_hex16(c2 + 1, (size_t)(tok + len - (c2 + 1)), &rule.product) < 0) {
             say("input-match: ignoring malformed internal_input token \"%.*s\" "
                 "(expected BUS:VVVV:PPPP in hex; bus: usb, ps2/i8042, i2c, spi, rmi, bluetooth)",
                 (int)len, tok);
             continue;
         }
-        if (input_match_id(out, &(struct input_id){ .bustype = bus, .vendor = vendor, .product = product })) continue;
+        if (input_match_id(out, &(struct input_id){ .bustype = rule.bustype, .vendor = rule.vendor,
+                                                    .product = rule.product })) continue;
         if (out->count >= INPUT_MATCH_MAX) {
             say("input-match: internal_input exceeds %d rules; ignoring \"%.*s\"",
                 INPUT_MATCH_MAX, (int)len, tok);
             continue;
         }
-        out->rules[out->count++] = (struct input_match_rule){
-            .bustype = bus,
-            .vendor = vendor,
-            .product = product,
-        };
+        out->rules[out->count++] = rule;
     }
     return out->count;
 }

@@ -18,16 +18,16 @@
 
 int main(void)
 {
-    struct power_supply_ac ac;
-    if (power_supply_scan_ac(NULL, &ac, 0) != 0) {
+    struct power_supply_snapshot s;
+    if (power_supply_snapshot(NULL, 0, &s, NULL, NULL) != 0) {
         fprintf(stderr, "power-supply-ac: cannot read %s: %s\n", power_supply_root(), strerror(errno));
         puts("unknown");
         return 3;
     }
-    if (ac.system == POWER_AC_ONLINE) {
+    if (s.ac.system == POWER_AC_ONLINE) {
         puts("online");
         return 0;
     }
-    puts(ac.system == POWER_AC_OFFLINE ? "offline" : "unknown");
-    return ac.system == POWER_AC_OFFLINE ? 1 : 2;
+    puts(s.ac.system == POWER_AC_OFFLINE ? "offline" : "unknown");
+    return s.ac.system == POWER_AC_OFFLINE ? 1 : 2;
 }

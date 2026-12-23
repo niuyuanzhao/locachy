@@ -117,9 +117,7 @@ static ssize_t read_some(int dir, const char *name, char *buf, size_t size)
     int fd = name ? openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOCTTY) : base_memfd_open_ro(dir, 0);
     if (fd < 0) return -1;
     ssize_t n = base_read_bytes_fd(fd, buf, size - 1);
-    int error = errno;
-    close(fd);
-    errno = error;
+    base_close(fd);
     if (n >= 0) buf[n] = '\0';
     return n;
 }
@@ -139,9 +137,7 @@ static int each_line(int dir, const char *name, char *buf, size_t cap,
         if (n <= 0) { rc = n < 0 ? -1 : base_lines_finish(&lines); break; }
         if ((rc = base_lines_feed(&lines, chunk, (size_t)n)) != 0) break;
     }
-    int error = errno;
-    close(fd);
-    errno = error;
+    base_close(fd);
     return rc;
 }
 
@@ -160,10 +156,8 @@ static int equal_files(int had, int now, const struct stat *was, const struct st
         rc = n < 0 || m < 0 ? -1 : n == m && memcmp(x, y, (size_t)n) == 0;
         if (rc != 1 || n < (ssize_t)sizeof x) break;
     }
-    int error = errno;
-    if (b >= 0) close(b);
-    if (a >= 0) close(a);
-    errno = error;
+    base_close(b);
+    base_close(a);
     return rc;
 }
 
@@ -172,10 +166,8 @@ int base_files_equal(const char *a, const char *b)
     int had = open(a, O_PATH | O_CLOEXEC), now = had < 0 ? -1 : open(b, O_PATH | O_CLOEXEC);
     struct stat was, is;
     int rc = now < 0 || fstat(had, &was) < 0 || fstat(now, &is) < 0 ? -1 : equal_files(had, now, &was, &is);
-    int error = errno;
-    if (now >= 0) close(now);
-    if (had >= 0) close(had);
-    errno = error;
+    base_close(now);
+    base_close(had);
     return rc;
 }
 
@@ -202,9 +194,7 @@ static int replaced(int root, int had, const char *path, int deleted, int conten
     else if (!content) rc = 1;
     else if ((rc = equal_files(had, now, &was, &is)) >= 0) rc = !rc;
     else if (path_skip(errno) == 2) rc = 0;
-    int error = errno;
-    close(now);
-    errno = error;
+    base_close(now);
     return rc;
 }
 
@@ -234,9 +224,8 @@ static int map_line(const char *line, size_t len, void *arg)
     snprintf(name, sizeof name, "map_files/%lx-%lx", m.start, m.end);
     int had = openat(p->dir, name, O_PATH | O_CLOEXEC);
     if (had < 0) return path_skip(errno) ? 0 : -1; /* the area is gone or restricted */
-    int rc = replaced(p->root, had, p->path, m.deleted, 0), error = errno;
-    close(had);
-    errno = error;
+    int rc = replaced(p->root, had, p->path, m.deleted, 0);
+    base_close(had);
     return rc;
 }
 
@@ -275,10 +264,8 @@ static int loads_changed(int dir, const char *skip, const struct timespec *start
     int fd = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC), rc = 0;
     DIR *d = fd < 0 ? NULL : fdopendir(fd);
     if (!d) {
-        int error = errno;
-        if (fd >= 0) close(fd);
-        errno = error;
-        return path_skip(error) ? 0 : -1;
+        base_close(fd);
+        return path_skip(errno) ? 0 : -1;
     }
     while (!rc) {
         errno = 0;
@@ -302,9 +289,7 @@ static int loads_changed(int dir, const char *skip, const struct timespec *start
             rc = n < 0 ? (path_skip(errno) ? 0 : -1) : memchr(scratch, '\0', (size_t)n) ? 0 :
                  loads_changed(dir, skip, start, scratch, (size_t)n, NULL, out, size);
         }
-        int saved = errno;
-        if (f >= 0) close(f);
-        errno = saved;
+        base_close(f);
     }
     int error = errno;
     closedir(d);
@@ -320,10 +305,8 @@ static int holds_deleted(int dir, const char *path)
     int fds = openat(dir, "fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC), rc = 0;
     DIR *d = fds < 0 ? NULL : fdopendir(fds);
     if (!d) {
-        int error = errno;
-        if (fds >= 0) close(fds);
-        errno = error;
-        return path_skip(error) ? 0 : -1;
+        base_close(fds);
+        return path_skip(errno) ? 0 : -1;
     }
     size_t len = strlen(path);
     while (!rc) {
@@ -367,10 +350,9 @@ static int script_stale(struct pid_scan *p)
         }
         ssize_t got = fstat(fd, &st) < 0 ? -1 : S_ISREG(st.st_mode) ? read_some(fd, NULL, head, sizeof head) : 0;
         if (got == 2 && head[0] == '#' && head[1] == '!') break;
-        int error = errno;
-        close(fd);
+        base_close(fd);
         fd = -1;
-        if (got < 0 && !path_skip(error)) { errno = error; return -1; }
+        if (got < 0 && !path_skip(errno)) return -1;
     }
     if (rc || fd < 0) goto done;
     if ((rc = in_memory(fd)) != 0) { rc = rc < 0 ? -1 : 0; goto done; } /* not an installed file */
@@ -392,17 +374,13 @@ static int script_stale(struct pid_scan *p)
     const char *self = strrchr(a, '/') + 1;
     rc = loads_changed(at, self, &start, NULL, 0, NULL, name, sizeof name);
     if (rc == 1) rc = loads_changed(at, self, &start, text, (size_t)len, scratch, name, sizeof name);
-    int error = errno;
-    close(at);
-    errno = error;
+    base_close(at);
     if (rc == 1) {
         if (base_path_join(p->path, sizeof p->path, dir, name) < 0) rc = -1;
         a = NULL;
     }
-done:;
-    int saved = errno;
-    if (fd >= 0) close(fd);
-    errno = saved;
+done:
+    base_close(fd);
     if (rc == 1 && a) {
         if (strlen(a) >= sizeof p->path) { errno = ENAMETOOLONG; return -1; }
         strcpy(p->path, a);
@@ -456,13 +434,11 @@ static int scan_pid(int proc, const char *name, pid_t pid, const struct clock_ti
         }
     }
     if (rc == 1 && each(ctx, pid, cgroup, p.path)) { errno = ECANCELED; rc = -1; }
-out:;
-    int error = errno;
-    if (had >= 0) close(had);
-    if (p.root >= 0) close(p.root);
-    if (p.dir >= 0) close(p.dir);
-    if (rc < 0 && (error == ENOENT || error == ESRCH || path_skip(error) == 2)) return 0;
-    errno = error;
+out:
+    base_close(had);
+    base_close(p.root);
+    base_close(p.dir);
+    if (rc < 0 && (errno == ENOENT || errno == ESRCH || path_skip(errno) == 2)) return 0;
     return rc;
 }
 

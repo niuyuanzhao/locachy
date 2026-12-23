@@ -106,6 +106,13 @@ int base_as_user(int on)
 }
 #endif
 
+void base_close(int fd)
+{
+    int saved = errno;
+    if (fd >= 0) close(fd);
+    errno = saved;
+}
+
 int base_dmi_meaningful(const char *s)
 {
     static const char *const junk[] = {
@@ -323,9 +330,7 @@ ssize_t base_read_bytes(const char *path, void *buf, size_t max)
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     ssize_t n = base_read_bytes_fd(fd, buf, max);
-    int saved = errno;
-    close(fd);
-    errno = saved;
+    base_close(fd);
     return n;
 }
 
@@ -351,12 +356,9 @@ int base_memfd_sealed(const char *name, size_t size, const void *data)
     if (data) seals |= F_SEAL_WRITE;
     if (fcntl(fd, F_ADD_SEALS, seals) < 0) goto fail;
     return fd;
-fail: {
-    int saved = errno;
-    close(fd);
-    errno = saved;
+fail:
+    base_close(fd);
     return -1;
-}
 }
 
 static int file_size_check(int fd, size_t bytes, int at_least)
@@ -378,9 +380,7 @@ int base_memfd_open_ro(int fd, size_t size)
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
     int ro = open(path, O_RDONLY | O_CLOEXEC);
     if (ro < 0 || !size || file_size_check(ro, size, 0) == 0) return ro;
-    int error = errno;
-    close(ro);
-    errno = error;
+    base_close(ro);
     return -1;
 }
 
@@ -486,9 +486,7 @@ int base_sticky_dir(const char *path)
     }
     if (rc == 0 && (chowned || (st.st_mode & 07777) != 01777))
         rc = fchmod(fd, 01777);
-    int err = errno;
-    close(fd);
-    errno = err;
+    base_close(fd);
     return rc;
 }
 
@@ -504,8 +502,7 @@ int base_remove_tree(const char *path)
     if (!path || !*path) { errno = EINVAL; return -1; }
     char root[PATH_MAX];
     if (path_copy(root, sizeof root, path, path_length(path)) < 0) return -1;
-    const char *name = strrchr(root, '/');
-    name = name ? name + 1 : root;
+    const char *name = base_path_name(root);
     if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) { errno = EINVAL; return -1; }
     return nftw(root, remove_tree_entry, 16, FTW_DEPTH | FTW_PHYS);
 }
@@ -561,28 +558,21 @@ struct base_mounts *base_mount_load(const char *path)
     while (getline(&line, &cap, f) >= 0) {
         struct base_mount_entry e;
         memset(&e, 0, sizeof e);
-        const char *p = line, *tok;
-        size_t len;
-        if (!(p = next_tok(p, &tok, &len))) continue;
-        e.mount_id = (int)strtol(tok, NULL, 10);
-        if (!(p = next_tok(p, &tok, &len))) continue;
-        e.parent_id = (int)strtol(tok, NULL, 10);
-        if (!(p = next_tok(p, &tok, &len))) continue;
-        if (sscanf(tok, "%u:%u", &e.major, &e.minor) != 2) continue;
-        if (!(p = next_tok(p, &tok, &len))) continue;
-        mount_unescape(tok, len, e.root, sizeof e.root);
-        if (!(p = next_tok(p, &tok, &len))) continue;
-        mount_unescape(tok, len, e.mountpoint, sizeof e.mountpoint);
-        if (!(p = next_tok(p, &tok, &len))) continue;
-        copy_tok(tok, len, e.opts, sizeof e.opts);
+        const char *p = line, *tok[6] = { 0 };
+        size_t len[6] = { 0 }, n = 0;
+        while (n < 6 && (p = next_tok(p, &tok[n], &len[n]))) n++;
+        if (n < 6 || sscanf(tok[2], "%u:%u", &e.major, &e.minor) != 2) continue;
+        e.mount_id = (int)strtol(tok[0], NULL, 10);
+        e.parent_id = (int)strtol(tok[1], NULL, 10);
+        mount_unescape(tok[3], len[3], e.root, sizeof e.root);
+        mount_unescape(tok[4], len[4], e.mountpoint, sizeof e.mountpoint);
+        copy_tok(tok[5], len[5], e.opts, sizeof e.opts);
         /* Skip optional tagged fields up to "-" separator. */
-        while ((p = next_tok(p, &tok, &len)) != NULL && !(len == 1 && tok[0] == '-')) {}
-        if (!p) continue;
-        if (!(p = next_tok(p, &tok, &len))) continue;
-        copy_tok(tok, len, e.fstype, sizeof e.fstype);
-        if (!(p = next_tok(p, &tok, &len))) continue;
-        mount_unescape(tok, len, e.source, sizeof e.source);
-        if (next_tok(p, &tok, &len)) copy_tok(tok, len, e.super_opts, sizeof e.super_opts);
+        while ((p = next_tok(p, &tok[0], &len[0])) != NULL && !(len[0] == 1 && tok[0][0] == '-')) {}
+        if (!p || !(p = next_tok(p, &tok[0], &len[0])) || !(p = next_tok(p, &tok[1], &len[1]))) continue;
+        copy_tok(tok[0], len[0], e.fstype, sizeof e.fstype);
+        mount_unescape(tok[1], len[1], e.source, sizeof e.source);
+        if (next_tok(p, &tok[2], &len[2])) copy_tok(tok[2], len[2], e.super_opts, sizeof e.super_opts);
         if (m->count == m->cap) {
             if (m->cap > SIZE_MAX / 2 / sizeof *m->entries) { errno = ENOMEM; goto done; }
             size_t next = m->cap ? m->cap * 2 : 32;

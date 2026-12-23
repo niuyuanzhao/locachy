@@ -554,7 +554,7 @@ def read_rc(
     """Read NAME="VALUE" config entries layered over the machine profile.
 
     When the config selects a valid machine= profile, entries from
-    <machine_dir>/<machine>.conf (excluding description/brand/machine) come first and
+    <machine_dir>/<machine>.conf (excluding description/brand/arch/machine) come first and
     every entry in path overrides them, an explicit key="" included: the same
     replay order as base/rc.c rc_read. machine_dir=None reads path alone.
     """
@@ -567,7 +567,7 @@ def read_rc(
     mpath = os.path.join(os.fspath(machine_dir), f"{mach}.conf")
     merged = {
         k: v for k, v in read_conf_file(mpath).items()
-        if k not in ("description", "brand", "machine")
+        if k not in ("description", "brand", "arch", "machine")
     }
     merged.update(rc_values)
     return merged
@@ -596,7 +596,10 @@ def ensure_private_dir(path: Union[str, os.PathLike[str]], mode: int = 0o700, *,
                 os.chmod(p, mode)
         else:
             p.parent.mkdir(parents=True, exist_ok=True)
-            os.mkdir(p, mode)
+            try:
+                os.mkdir(p, mode)
+            except FileExistsError:  # made just now by another caller: checked as any existing one
+                return ensure_private_dir(p, mode, forbidden_mode=forbidden_mode, err_cls=err_cls)
             os.chmod(p, mode)
             from locachy_sys import sync_directory
             sync_directory(str(p.parent), nofollow=True)

@@ -401,7 +401,6 @@ struct ui_form {
     int initial_sel;
     int show_back;
     char *notice;            /* optional caller notice buffer shown above footer */
-    size_t notice_size;
     /* Either static fields[nfields] OR dynamic rebuild(out, max, arg) returning count: */
     struct ui_field *fields;
     int nfields;

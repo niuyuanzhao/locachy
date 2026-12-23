@@ -245,10 +245,6 @@ int bat_ctrl_import_history(struct bat_ctrl *c,
                             int64_t wall_sec,
                             double boot_sec);
 
-/* Export current ChargeHistory from the controller. */
-void bat_ctrl_export_history(const struct bat_ctrl *c,
-                             struct bat_history_snapshot *out);
-
 /* Serialize/deserialize ChargeHistory to/from a flat int64_t array so callers
  * can persist it without struct-layout coupling.
  * Layout: [version(1), has_active(0/1), active_start_wall_sec,

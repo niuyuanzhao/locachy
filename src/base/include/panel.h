@@ -17,6 +17,7 @@ struct panel_snapshot {
     int rotate_capable, rotate_on; /* tablet mode with an accelerometer: the rotation shortcut */
     int can_home, can_close;    /* tablet mode top-bar Home / Close buttons */
     int can_cc, cc_open;        /* Control Center trigger button visibility & active state */
+    int awake_on;               /* Keep awake is on: the Control Center button says so */
     int can_notes, notes_open;  /* Notification Center button visibility & active state */
     int notes_unread, notes_dnd, notes_critical;
 };

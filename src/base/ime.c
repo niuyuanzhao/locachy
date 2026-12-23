@@ -252,7 +252,6 @@ int ime_init(const char *shared_dir, const char *user_dir)
     session = rime->create_session();
     if (!session) return -1;
     apply_schema(chinese_enabled, 0);
-    current_mode = IME_MODE_RAW;
     return 0;
 }
 
@@ -378,6 +377,12 @@ static int menu_count(void)
     return n;
 }
 
+static void commit_add(const char *text)
+{
+    size_t used = strlen(commit_buf);
+    snprintf(commit_buf + used, sizeof commit_buf - used, "%s", text ? text : "");
+}
+
 /* Collect any pending Rime commit into commit_buf. When select_idx >= 0, first
  * selects that candidate on the current page if in range. */
 static void rime_collect(int select_idx, int ncands)
@@ -386,10 +391,7 @@ static void rime_collect(int select_idx, int ncands)
         !rime->select_candidate_on_current_page(session, (size_t)select_idx))) return;
     RIME_STRUCT(RimeCommit, commit);
     if (rime->get_commit(session, &commit)) {
-        if (commit.text && commit.text[0]) {
-            size_t used = strlen(commit_buf);
-            snprintf(commit_buf + used, sizeof commit_buf - used, "%s", commit.text);
-        }
+        commit_add(commit.text);
         rime->free_commit(&commit);
     }
 }
@@ -404,11 +406,7 @@ static void end_composition(void)
         int pick = en_pick;
         en_pick = -1;
         if (pick >= 0) rime_collect(pick, menu_count());
-        const char *in = rime->get_input(session); /* what no completion took */
-        if (in && in[0]) {
-            size_t used = strlen(commit_buf);
-            snprintf(commit_buf + used, sizeof commit_buf - used, "%s", in);
-        }
+        commit_add(rime->get_input(session)); /* what no completion took */
     }
     rime->clear_composition(session);
 }

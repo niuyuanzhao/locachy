@@ -161,6 +161,7 @@ struct wl_layer_output {
     struct wp_viewport *viewport;
     struct wl_callback *frame_cb;
     struct wl_image bg;
+    struct wl_capture bg_cap; /* fills bg, before mapping */
     uint32_t w, h, scale120; /* logical size and scale times 120 */
     int configured, dirty, keyboard;
     const struct wl_overlay_globals *owner;

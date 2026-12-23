@@ -468,19 +468,6 @@ int bat_ctrl_init(struct bat_ctrl *c, const struct bat_ctrl_config *cfg)
     return 0;
 }
 
-void bat_ctrl_export_history(const struct bat_ctrl *c, struct bat_history_snapshot *out)
-{
-    if (!c || !out) return;
-    const struct bat_charge_history *h = &c->history;
-    memset(out, 0, sizeof *out);
-    out->event_count = h->event_count;
-    memcpy(out->events, h->events, h->event_count * sizeof out->events[0]);
-    out->has_active_session = h->intervals[HIST_FIELD_ON_AC].active;
-    out->active_start_wall_sec = out->has_active_session ? h->intervals[HIST_FIELD_ON_AC].wall : 0;
-    out->day_count = h->day_count;
-    memcpy(out->days, h->days, h->day_count * sizeof out->days[0]);
-}
-
 void bat_ctrl_set_config(struct bat_ctrl *c, const struct bat_ctrl_config *cfg,
                          int64_t wall_sec, double boot_sec)
 {

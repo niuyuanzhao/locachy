@@ -2189,7 +2189,7 @@ static void edit_container_with(const char *name, const struct form *seed)
     int r = ui_form_run(&(struct ui_form){
         .bar_title = _("packages"), .info = { f.header }, .initial_sel = init_sel, .tab_nav = 1, .arg = &f,
         .footer = _("Up/Down: line   Enter: edit, choose or switch   Delete: remove a directory   Esc: back, not saved"),
-        .notice = pkg_notice.text, .notice_size = sizeof pkg_notice.text,
+        .notice = pkg_notice.text,
         .rebuild = pkg_form_rebuild, .on_action = pkg_form_action, .on_help = help_screen, .modal = { .wait = pkg_form_wait },
     });
     active_form = NULL;
@@ -2223,7 +2223,7 @@ static int choose_providers(int focus_idx)
     int r = ui_pick_aur_providers(&(struct ui_aur_prov_pick){
         .bar_title = _("packages"), .list = &pending_prov, .focus_idx = focus_idx,
         .save = pkg_save_provider, .refresh = pkg_refresh_providers, .on_help = help_screen,
-        .notice = pkg_notice.text, .notice_size = sizeof pkg_notice.text,
+        .notice = pkg_notice.text,
     });
     if (r == UI_FORM_QUIT) { quit_asked = 1; return UI_APP_QUIT; }
     aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);

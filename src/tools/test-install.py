@@ -19,11 +19,26 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 SOURCE = Path(__file__).resolve().parents[1]
-loader = importlib.machinery.SourceFileLoader("installer", str(SOURCE / "link/locachy-install"))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-i = importlib.util.module_from_spec(spec)
-loader.exec_module(i)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
+
+
+def machine(arch):
+    """This process as on a machine of arch (its uname)."""
+    return mock.patch.object(os, "uname", lambda: os.uname_result(("Linux", "fixture", "1", "1", arch)))
+
+
+def installer(arch):
+    """locachy-install as a machine of arch loads it."""
+    loader = importlib.machinery.SourceFileLoader("installer", str(SOURCE / "link/locachy-install"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    with machine(arch):
+        loader.exec_module(module)
+    return module
+
+
+# The cases are an x86-64 machine's, wherever they run, but for those that name the other one.
+i, arm = installer("x86_64"), installer("aarch64")
+machine("x86_64").start()
 
 
 class Install(unittest.TestCase):
@@ -525,12 +540,143 @@ with backend.installation_lock(private=True) as inherited:
             self.assertEqual(i.cpu_model("x86-64-v2"), "x86-64-v2")
         self.assertFalse(i.valid_cpu("ivy bridge"))
 
+    def test_cpu_model_where_gcc_names_none(self):
+        """gcc on aarch64 has no name for -march=native ("unset"): native where it compiles, else the
+        baseline by gcc's name, the level being none of its names."""
+        def gcc(native):
+            def output(command):
+                if "--help=target" in command:
+                    return "  -march=                     \t\tunset\n  -mcpu=                      \t\t\n"
+                self.assertIn("-march=native", command)
+                if not native:
+                    raise subprocess.CalledProcessError(1, command)
+                return ""
+            return output
+        for native, model in ((True, "native"), (False, "armv8-a")):
+            with self.subTest(native=native), mock.patch.object(arm, "output", gcc(native)):
+                self.assertEqual(arm.cpu_model("aarch64"), model)
+
+    def test_aarch64_offers_and_takes_only_what_it_has(self):
+        def args(*argv):
+            return arm.make_parser().parse_args(list(argv))
+        own = ["core", "extra", "alarm", "aur"]
+        with machine("aarch64"):
+            with mock.patch.object(arm, "output", self.block_output), \
+                 mock.patch.object(arm, "RESUME_RECORD", self.record), \
+                 mock.patch.object(arm, "cpu_model", lambda level: "native"), \
+                 mock.patch.object(arm, "tpm_status", lambda: {"tpm_version": 0}), \
+                 mock.patch.object(arm, "host_security", lambda: None), \
+                 mock.patch.object(arm, "tpm_advice", lambda st=None: (False, "passphrase", "no TPM")):
+                d = json.loads(json.dumps(arm.describe(arm.make_parser())))
+            self.assertEqual(d["levels"], {"supported": ["aarch64"], "auto": "aarch64", "cpu_model": "native"})
+            self.assertEqual((d["repo_sections"], d["defaults"]["repos"]), (own, own))
+            self.assertIs(d["winmaint"]["has_winmaint"], False)
+            self.assertEqual([m["name"] for m in d["machines"]], ["generic", "lenovo-duet-krane"])
+            self.assertEqual(set(i.MODULES) - {m["name"] for m in d["modules"]}, {"gaming", "howdy", "winmaint"})
+            for argv, said in ((["--winmaint-disk", "/dev/sda"], "Maintenance Windows is not available on aarch64"),
+                               (["--features", "gaming"], "Unknown module: gaming"),
+                               (["--repos", "core,multilib"], "multilib is not one of core, extra, alarm, aur")):
+                with self.assertRaisesRegex(ValueError, said):
+                    arm.check_choices(args(*argv))
+            with self.assertRaisesRegex(ValueError, "cannot execute x86-64"):
+                arm.cpu_level("x86-64")
+            roots = set(arm.selected_package_roots(args(), []))
+        self.assertLessEqual({"base", "linux-aarch64", "archlinuxarm-keyring"}, roots)
+        self.assertFalse({"linux-cachyos-bore", "archlinux-keyring", "cachyos-keyring", "cachyos-mirrorlist",
+                          "intel-ucode", "amd-ucode", "reflector"} & roots)
+        self.assertEqual(i.ESP_FILES ^ arm.ESP_FILES, {"EFI/BOOT/BOOTX64.EFI", "EFI/BOOT/BOOTAA64.EFI"})
+
+    def test_aarch64_repository_keys_are_arch_linux_arms_alone(self):
+        keys = i.lsys.load_helper("locachy_install_keys.py", extra_dirs=(i.SOURCE / "link",))
+        for there in (True, False):
+            calls, directory = [], Path(self.tmp.name) / f"keyring-{there}"
+            directory.mkdir()
+
+            def run(command, **kw):
+                calls.append(command[command.index("--gpgdir") + 2:])
+                return subprocess.CompletedProcess(command, 0, "", "")
+            with self.subTest(there=there), mock.patch.object(keys.subprocess, "run", run), \
+                 mock.patch.object(Path, "is_file", lambda path: there):
+                if there:
+                    self.assertEqual(keys.prepare_preflight_keyring(directory, "aarch64"), directory / "gnupg")
+                    self.assertEqual(calls, [["--init"], ["--populate", "archlinuxarm"]])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "archlinuxarm.gpg is missing; .* archlinuxarm-keyring"):
+                        keys.prepare_preflight_keyring(directory, "aarch64")
+
+    def test_install_order_and_names_of_each_architecture(self):
+        """The build gets the architecture's level and repositories, its mirrors ranked as it has them. The
+        Secure Boot keys are made before the boot image (it is signed with them); the image is on the ESP,
+        its fallback under the architecture's name, before the keys are enrolled and then the UEFI entry
+        made, first, on that ESP; install.json is written last."""
+        secret = Path(self.tmp.name) / "password"
+        secret.write_text("UserPass123")
+        for backend, arch, level, fallback, sections, ranked in (
+                (i, "x86_64", "x86-64-v3", "BOOTX64.EFI", "core,extra,multilib", ["--cachyos-levels=v3"]),
+                (arm, "aarch64", "aarch64", "BOOTAA64.EFI", "core,extra,alarm,aur", [])):
+            root, saved = Path(self.tmp.name) / arch, Path(self.tmp.name) / (arch + "-esp")
+            for name in ("efi", "etc/locachy", "var/lib/locachy", "usr/local/lib/locachy/boot"):
+                (root / name).mkdir(parents=True)
+            (root / "etc/locachy/packages").write_text("base\n")
+            (root / "etc/locachy/rc.conf").write_text("")
+            (root / "usr/local/lib/locachy/boot/locachy.efi").write_bytes(b"EFI")
+            summary = root / "var/lib/locachy/install.json"
+            steps, builds, ranks = [], [], []
+
+            def run(command, check=True, **kw):
+                line = " ".join(map(str, command))
+                if command[0] == "umount":  # what was mounted there goes from sight
+                    for child in Path(command[1]).iterdir():
+                        shutil.rmtree(child) if child.is_dir() else child.unlink()
+                step = next((s for s in ("--enroll", "locachy-efi", "locachy-boot", "secure-boot") if s in line), None)
+                if step:
+                    steps.append((step, sorted(str(f.relative_to(saved)) for f in saved.rglob("*") if f.is_file()),
+                                  summary.exists()))
+                if step == "locachy-efi":
+                    self.assertEqual(command[-3:], ["--esp", str(saved), "--first"])
+                return subprocess.CompletedProcess(command, 0)
+
+            class Build:
+                def __init__(self, command, env, **kw):
+                    builds.append((command[-1], env["WITH_REPOS"]))
+                    self.stdout = iter(())
+
+                def wait(self):
+                    return 0
+
+            def rank(command, **kw):
+                ranks.append(command)
+                return subprocess.CompletedProcess(command, 0)
+
+            args = backend.make_parser().parse_args(["--root", str(root), "--esp", str(root / "efi"), "--yes",
+                                                     "--password-file", str(secret), "--secure-boot"])
+            with self.subTest(arch=arch), machine(arch), mock.patch.object(backend, "run", run), \
+                 mock.patch.object(subprocess, "Popen", Build), mock.patch.object(subprocess, "run", rank), \
+                 mock.patch.object(backend.lsys, "capture_command",
+                                   lambda command, **kw: subprocess.CompletedProcess(command, 0, "v3\n", "")), \
+                 mock.patch.object(tempfile, "mkdtemp", lambda **kw: saved.mkdir() or str(saved)), \
+                 mock.patch.object(backend, "filesystem", lambda path: self.esp_fs if path == saved else self.root_fs), \
+                 mock.patch.object(backend, "output", lambda command: '{"tpm_version": 2}'), \
+                 mock.patch.object(backend, "cpu_model", lambda level: "native"), \
+                 mock.patch.object(backend, "update_source", lambda a: ("off", "main", "")), \
+                 mock.patch.object(backend, "apps_source", lambda a: ("off", "main")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                backend.install(args, root, root / "efi", self.root_fs, self.esp_fs, level, [])
+                image = [f"EFI/BOOT/{fallback}", "EFI/locachy/locachy-prev.efi", "EFI/locachy/locachy.efi"]
+                self.assertEqual(steps, [("secure-boot", [], False), ("locachy-boot", [], False),
+                                         ("--enroll", image, False), ("locachy-efi", image, False)])
+                self.assertEqual(json.loads(summary.read_text())["cpu_level"], level)
+                self.assertEqual(builds, [(level, sections)])
+                self.assertEqual(ranks, [[sys.executable, "-I", str(SOURCE / "link/locachy-repos"), "rank", *ranked]])
+
     def test_tpm_advice_from_locachy_tpm_status(self):
         def status(st):
             return lambda command: json.dumps(st)
         cases = [({"tpm_version": 0}, False, "passphrase", "no TPM"),
                  ({"tpm_version": 1, "tpm_active": False}, False, "passphrase", "TPM 1.2 off in the firmware"),
                  ({"tpm_version": 1, "tpm_active": True}, True, "passphrase", "TPM 1.2: a passphrase recommended"),
+                 ({"tpm_version": 2, "tpm_active": True, "setup_mode": True, "refused": "PCR 7 shows no measurement"},
+                  False, "passphrase", "PCR 7 shows no measurement"),
                  ({"tpm_version": 2, "tpm_active": True, "setup_mode": True}, True, "tpm",
                   "only for LOCachy's signed boot images"),
                  ({"tpm_version": 2, "tpm_active": True, "secure_boot": False}, True, "passphrase",
@@ -638,6 +784,7 @@ with backend.installation_lock(private=True) as inherited:
         self.assertEqual(d["apps"], {"text": f"{'c' * 12} of {self.APPS_URL} (next)", "not_newest": False})
         self.assertEqual(d["machines"][0], {"name": "generic", "description": "Generic PC"})
         self.assertIn("x230-agan", [m["name"] for m in d["machines"]])
+        self.assertNotIn("lenovo-duet-krane", [m["name"] for m in d["machines"]])
         self.assertEqual([x["name"] for x in d["ime"]], ["off", "en", "zh"])
         self.assertEqual(d["timezones"][0], "UTC")
 
@@ -1107,14 +1254,10 @@ with backend.installation_lock(private=True) as inherited:
         with mock.patch.object(i.shutil, "which", lambda name: None):
             self.assertIsNone(i.host_security())
 
-    def test_secure_boot_keys_go_in_after_the_signed_image_is_on_the_esp(self):
-        """Keys made before the image (signed), enrolled once it is on the ESP;
-        TPM 2.0 then prepared for the first start with Secure Boot on, or bound
-        as without the keys when they did not go in."""
-        script = (SOURCE / "link/locachy-install").read_text()
-        self.assertLess(script.index('"/usr/local/bin/locachy-tpm", "secure-boot"])'), script.index("boot_cmd = "))
-        self.assertLess(script.index('shutil.copyfile(image, fallback / "BOOTX64.EFI")'),
-                        script.index("secure_boot_install(args, root, saved)"))
+    def test_secure_boot_keys_enrolled_then_the_tpm_prepared_or_bound(self):
+        """Once the keys are enrolled, TPM 2.0 is prepared for the first start
+        with Secure Boot on, or bound as without the keys when they did not go
+        in (when they go in: test_install_order_and_names_of_each_architecture)."""
         esp = self.root.parent / "esp"
         esp.mkdir()
         secret = Path(self.tmp.name) / "pw"
@@ -1232,6 +1375,7 @@ with backend.installation_lock(private=True) as inherited:
                        "--label", "locachy-swap-crypt", "--key-file", "-", "/dev/nvme0n1p2"], cmds)
         self.assertIn(["mkfs.ext4", "-F", "-L", "locachy-root", "/dev/mapper/locachy-crypt"], cmds)
         self.assertIn(["mkswap", "-L", "locachy-swap", "/dev/mapper/locachy-swap-crypt"], cmds)
+        self.assertEqual(cmds[-1], ["swapon", "/dev/mapper/locachy-swap-crypt"])  # the build has it too, on a small machine
         # A key file is every byte: the key is the passphrase alone, as the
         # boot prompt and locachy-tpm give it (no newline).
         keys = {kw.get("input") for cmd, kw in calls if cmd[0] == "cryptsetup"}

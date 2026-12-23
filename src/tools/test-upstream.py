@@ -36,6 +36,7 @@ class StableUpstream(unittest.TestCase):
         self.commit = "a" * 40
         self.version = "0.21.0"
         self.release = "2"
+        self.tags = None  # the tags Arch has; None: any that is asked for
         self.urls = []
         self.remote = {"PKGBUILD": b"touch /THIS-MUST-NOT-RUN-ON-HOST\npkgname=labwc\n",
                        ".SRCINFO": self.info(), "fix.patch": b"upstream patch\n",
@@ -51,8 +52,14 @@ class StableUpstream(unittest.TestCase):
         self.urls.append(url)
         self.assertLessEqual(kwargs["max_bytes"], u.MAX_FILE_BYTES)
         self.assertEqual(kwargs["timeout"], u.NETWORK_TIMEOUT)
+        if "/repository/tags?" in url:
+            asked = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["search"][0]
+            self.assertTrue(asked.startswith("^"), asked)  # GitLab: names that begin so
+            return json.dumps([{"name": tag} for tag in self.tags if tag.startswith(asked[1:])]).encode()
         if "/repository/tags/" in url:
             tag = urllib.parse.unquote(url.rsplit("/", 1)[1])
+            if self.tags is not None and tag not in self.tags:
+                raise u.UpstreamError("stable upstream did not answer: 404")
             return json.dumps({"name": tag, "commit": {"id": self.commit}}).encode()
         if "/repository/tree?" in url:
             self.assertIn("ref=" + self.commit, url)
@@ -110,6 +117,48 @@ class StableUpstream(unittest.TestCase):
         self.remote[".SRCINFO"] = self.info().replace(b"pkgrel = 2", b"pkgrel = 3")
         with self.assertRaisesRegex(u.UpstreamError, "version does not match"):
             self.candidate()
+
+    def test_a_ports_own_rebuild_is_archs_tag_or_else_its_whole_release(self):
+        """Another architecture's X-1.1 is Arch's X-1.1 where Arch has that tag, else Arch's X-1. For x86_64
+        the tag is the version's own or there is no candidate."""
+        for commit, tags, release in (("1", ["0.21.0-1"], "1"), ("2", ["0.21.0-1", "0.21.0-1.1"], "1.1"),
+                                      ("3", ["0.21.0-1", "0.21.0-1.10"], "1")):
+            with self.subTest(tags=tags):
+                self.commit, self.tags, self.release = commit * 40, tags, release
+                self.remote[".SRCINFO"] = self.info()
+                path = self.candidate("extra", "0.21.0-1.1", stable_version="0.21.0-1.1", arch="aarch64")
+                lock = u.validate_candidate(path, "labwc-locachy", self.baseline, self.state)
+                source = f"0.21.0-{release}"
+                self.assertEqual((lock["source_version"], lock["upstream_tag"], lock["package_version"]),
+                                 (source, source, "1:" + source))
+                self.assertEqual((lock["repository_version"], lock["architecture"], lock["packaging_commit"]),
+                                 ("0.21.0-1.1", "aarch64", self.commit))
+        self.urls.clear()
+        self.tags = ["0.21.0-1"]
+        with self.assertRaisesRegex(u.UpstreamError, "404"):
+            self.candidate(stable_version="0.21.0-1.1", arch="x86_64")
+        # The version's own tag is asked for, no list; the same for a port's whole release.
+        self.tags, self.commit, self.release = ["0.21.0-1"], "4" * 40, "1"
+        self.remote[".SRCINFO"] = self.info()
+        for arch in ("x86_64", "aarch64"):
+            self.assertEqual(json.loads(self.candidate(arch=arch).read_bytes())["architecture"], arch)
+        self.assertFalse([url for url in self.urls if "/repository/tags?" in url])
+
+    def test_a_recipe_names_archs_own_architecture_and_known_ones_only(self):
+        """A port builds what Arch wrote for x86_64; a recipe for others alone, or for one LOCachy does not
+        know, needs a look."""
+        for commit, names, taken in (("1", ["x86_64"], True), ("2", ["any"], True), ("3", ["x86_64", "aarch64"], True),
+                                     ("4", ["aarch64"], False), ("5", ["x86_64", "riscv64"], False)):
+            self.commit = commit * 40
+            self.remote[".SRCINFO"] = self.info().replace(
+                b"\tarch = x86_64\n", b"".join(b"\tarch = " + name.encode() + b"\n" for name in names))
+            for arch in ("x86_64", "aarch64"):
+                with self.subTest(names=names, arch=arch):
+                    if taken:
+                        self.assertTrue(self.candidate(arch=arch).is_file())
+                    else:
+                        with self.assertRaisesRegex(u.UpstreamError, "does not target x86_64"):
+                            self.candidate(arch=arch)
 
     def test_split_package_requires_review(self):
         self.remote[".SRCINFO"] += b"pkgname = labwc-tools\n"

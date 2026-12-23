@@ -2,82 +2,25 @@
 # make.sh [--boot] LEVEL [CPU]: build our part of the system on the system
 # itself, with its own compiler and C library (musl), for CPU (gcc's -march:
 # the CPU model the installer found, else the CPU level LEVEL: x86-64,
-# x86-64-v2, ...; LEVEL is the packages', for locachy-repos). make-root.sh runs it chrooted in a
+# x86-64-v2, ..., aarch64 (locachy_sys.py); LEVEL is the packages', for
+# locachy-repos). make-root.sh runs it chrooted in a
 # new root; the system can run it again on itself (its sources are next to it).
 # make.sh --check OUT [LEVEL [CPU]]: the same build, process 1 included, with
 # -Werror, into the directory OUT and nowhere else: no file of the system
-# changes (tools/build-check.sh). LEVEL and CPU default to x86-64.
+# changes (tools/build-check.sh). LEVEL and CPU default to this machine's
+# architecture's baseline.
+# --reuse RECORD (the installer's two runs on a new root): compile nothing where
+# RECORD, the last such run's, still holds (compile_inputs, below).
 # Every C program links the base library, built here for the C library of
 # the root (glibc) and for musl (the static binaries): tools/base-library.sh.
-# Installs, into the root file system (takes effect when a program next starts):
-#   /usr/local/bin/home, term, settings, search  the programs
-#   /usr/local/bin/locachy-docscan             sandboxed document text extractor for search
-#   /usr/local/bin/lock                        the lock screen (a PAM client)
-#   /etc/pam.d/locachy-lock                    its password: a local login
-#   /etc/pam.d/locachy-lock-fingerprint        its fingerprint (pam_fprintd)
-#   /etc/pam.d/locachy-lock-face               its face (howdy, the IR emitter)
-#   /etc/pam.d/locachy-tailnet-ssh             the SSH server's (sshd's stack; its sessions' cgroup)
-#   /usr/lib/security/pam_locachy_any.so       those for sudo beside the password
-#   /usr/local/bin/packages                    installs and updates (locachy-pkg)
-#   /usr/local/bin/locachy-seat, locachy-bar   the shared compositor's seat and bar
-#   /usr/local/bin/locachy-overview            its windows' overview (the top left corner, Super+W)
-#   /usr/local/lib/locachy/gestures            its gestures (libinput-gestures, lisgd: swipes for home, the next and previous task, the overview)
-#   /etc/locachy/libinput-gestures.conf        the touchpad's
-#   /usr/local/lib/locachy/labwc-control       its trusted client (containers' display)
-#   /usr/local/lib/locachy/xdg-open            containers' xdg-open (to locachy-bar)
-#   /etc/locachy/labwc/rc.xml                  its configuration
-#   /etc/locachy/labwc/xinitrc                 its Xwayland's start (XWAYLAND.md)
-#   /usr/local/lib/locachy/link-client         the cable debug link (a service)
-#   /usr/local/lib/locachy/user-shell          term's shell, as the user (program_term)
-#   /usr/local/lib/locachy/link-connect        its connection, with keepalive
-#   /usr/local/lib/locachy/network-client      isolated NetworkManager service
-#   /usr/local/lib/locachy/drives              USB drives in ~/Drives (a service)
-#   /usr/local/lib/locachy/orientation         the accelerometer's turn of the computer's own
-#                                              screen, in MONITOR_RUNTIME_CONF (a service)
-#   /usr/local/lib/locachy/locachy-docs        private files dragged into a container (a service)
-#   /usr/local/lib/locachy/locachy-jobs        the system jobs' queue: package transactions, the
-#                                              boot image, firmware, one at a time (a service)
-#   /usr/local/lib/locachy/locachy-searchd     global search index and query daemon (a service)
-#   /usr/local/lib/locachy/power-supply-ac     the system's AC state, for scripts (base/power-supply.c)
-#   /usr/local/lib/locachy/gpu-route           the hybrid display route, for scripts (base/screen.c)
-#   /usr/local/lib/locachy/udev-client         the devices: systemd-udevd as packaged (a service)
-#   /usr/local/lib/udev/rules.d/               LOCachy's preset udev rules
-#   /usr/local/lib/modprobe.d/                 LOCachy's preset module power options
-#   /usr/local/lib/locachy/ntp-client          network time (a service)
-#   /usr/local/lib/locachy/timezone-client     the time zone from the network (a service)
-#   /usr/local/share/locachy/font.psf          the font when no other can be read (Terminus 16 bold)
-#   /usr/local/lib/locachy/keytable            the key table of a keymap (libxkbcommon)
-#   /usr/local/share/locachy/keymap.table      rc.conf keymap's: what each key types
-#   /usr/local/share/locachy/gpu-drivers.json  each GPU's packages and CDI generators (locachy-pkg)
-#   /usr/local/share/locachy/terminus/         Terminus 12..32: the text at each scale, and the bar's
-#   /etc/fonts/conf.d/64-locachy-cjk-prefer.conf  Han text's Noto CJK variant (tools/FONTS.md)
-#   /etc/ssh/ssh_config.d/50-locachy-foot-term.conf  foot's TERM over ssh (tools/FOOT-SSH.md)
-#   /etc/locachy/rc.conf                       the startup file (when missing), and the
-#                                              defaults it has not been offered yet
-#   /etc/os-release                            the system's name: LOCachy
-#   /etc/sudoers.d/10-locachy-user             sudo for the user (uid 1000), with its password
-#   /usr/local/share/locachy/containers/       presets of the host programs (NAME.conf); the
-#                                              app presets are a catalog of their own
-#                                              (/var/lib/locachy/apps, link/locachy_apps.py)
-#   /usr/local/bin/locachy-boot                the boot files, put on the ESP; run
-#   /etc/pacman.d/hooks/90-locachy-boot.hook   by pacman for a new kernel or microcode
-#   /etc/pacman.d/hooks/91-locachy-rebuild.hook  all of this again (locachy-pkg rebuild),
-#                                              by pacman after any package changes
-#   /etc/pacman.d/hooks/92-locachy-runtime.hook  udev and system D-Bus reload their
-#                                              configuration after a package changes it
-#   /etc/pacman.d/hooks/93-locachy-ime-deploy.hook  Rime input method data deployed
-#                                              atomically after Rime/word-list changes
-#   /etc/pacman.d/hooks/10-locachy-modules-pre.hook, 10-locachy-modules-post.hook
-#                                              the running kernel's modules kept until it
-#                                              is replaced (locachy-modules-preserve)
+# What it installs, and where, is said below, at each step (a program takes
+# effect when it next starts). A file whose bytes, mode and owner are already
+# installed is left as it is (install_file): an unchanged program or script
+# keeps its inode.
 # With --boot, also process 1, and then the boot files (locachy-boot: in
-# /usr/local/lib/locachy/boot/, and on the ESP if it is mounted; only needed
+# /usr/local/lib/locachy/boot/, and on the ESP if it is mounted); only needed
 # when init/ or base/ as linked into process 1 change; they take effect at
-# the next boot):
-#   /usr/local/lib/locachy/init                process 1, replaced in one rename; the one
-#                                              before it stays as init.prev
-# A file whose bytes, mode and owner are already installed is left as it is
-# (install_file): an unchanged program or script keeps its inode.
+# the next boot.
 # At the end, on the running system, process 1 is asked to look at what was
 # replaced (update-scan on its power socket).
 set -eu
@@ -86,12 +29,13 @@ set -eu
 # mode explicitly.
 umask 022
 
-level= cpu= check= force_mode=
+level= cpu= check= force_mode= record= reuse=
 boot_mode=0
 while [ $# -gt 0 ]; do
     case $1 in
     --boot) boot_mode=1 ;;
     --force) force_mode=1 ;;
+    --reuse) record=${2:?RECORD}; shift ;;
     --check)
         [ $# -ge 2 ] || { echo "usage: make.sh --check OUT [LEVEL [CPU]]" >&2; exit 2; }
         check=$2
@@ -102,34 +46,41 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-[ -z "$check" ] || level=${level:-x86-64}
-[ -n "$level" ] || { echo "usage: make.sh [--boot] [--force] LEVEL [CPU] | make.sh --check OUT [LEVEL [CPU]]" >&2; exit 2; }
-cpu=${cpu:-$level}
-
 src=$(cd "$(dirname "$0")" && pwd)
+arch_fact() { python3 -I "$src/link/locachy_sys.py" arch "$@"; } # [--level LEVEL] FACT: locachy_sys.py's
+[ -z "$check" ] || level=${level:-$(arch_fact default_level)}
+[ -n "$level" ] || { echo "usage: make.sh [--boot] [--force] [--reuse RECORD] LEVEL [CPU] | make.sh --check OUT [LEVEL [CPU]]" >&2; exit 2; }
+cpu=${cpu:-$level}
+base_level=$(arch_fact --level "$level" default_level) || { echo "make.sh: LEVEL $level is no CPU level" >&2; exit 2; }
+base_march=$(arch_fact --level "$level" baseline_march)
+
 b=$(mktemp -d)
 trap 'rm -rf "$b"' EXIT
 
-# CPU auto: the CPU gcc names for -march=native, where code for it compiles:
-# that name where it predefines nothing native does not, else native (where
-# code for native compiles); else (no name, or no code for it) LEVEL.
+# CPU auto: the CPU gcc names for -march=native, where code for it compiles and
+# that name predefines nothing native does not; else (gcc names none: "unset" on
+# aarch64) native, where code for native compiles; else LEVEL.
 if [ "$cpu" = auto ]; then
     cpu=$level
+    compiles_for() { printf 'int f(void){return 0;}\n' | gcc -O2 -march="$1" -x c - -c -o "$b/cpu-probe.o" 2>/dev/null; }
+    cpu_macros() { gcc -march="$1" -dM -E -x c /dev/null 2>/dev/null | sed -n 's/^#define \(__[A-Za-z0-9_]*\).*/\1/p' | sort -u; }
     cand=$(gcc -march=native -Q --help=target 2>/dev/null | sed -n 's/^[[:space:]]*-march=[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)
-    if [ -n "$cand" ] && [ "$cand" != "native" ] &&
-        printf 'int f(void){return 0;}\n' | gcc -O2 -march="$cand" -x c - -c -o "$b/cpu-probe.o" 2>/dev/null; then
-        for probe in candidate native; do
-            [ "$probe" = native ] && march=native || march=$cand
-            gcc -march="$march" -dM -E -x c /dev/null 2>/dev/null |
-                sed -n 's/^#define \(__[A-Za-z0-9_]*\).*/\1/p' | sort -u >"$b/cpu-$probe"
-        done
-        if [ -s "$b/cpu-candidate" ] && [ -s "$b/cpu-native" ] && [ -z "$(comm -23 "$b/cpu-candidate" "$b/cpu-native")" ]; then
-            cpu=$cand
-        elif printf 'int f(void){return 0;}\n' | gcc -O2 -march=native -x c - -c -o "$b/cpu-probe.o" 2>/dev/null; then
-            cpu=native
-        fi
+    case $cand in native|unset) cand= ;; esac
+    if [ -n "$cand" ] && compiles_for "$cand"; then
+        cpu_macros "$cand" >"$b/cpu-candidate"
+        cpu_macros native >"$b/cpu-native"
+    fi
+    if [ -s "$b/cpu-candidate" ] && [ -s "$b/cpu-native" ] && [ -z "$(comm -23 "$b/cpu-candidate" "$b/cpu-native")" ]; then
+        cpu=$cand
+    elif compiles_for native; then
+        cpu=native
     fi
 fi
+# The architecture's first level is the packages' name for its baseline; gcc's
+# -march may have another (aarch64: armv8-a). CPU, as recorded, is the level's.
+[ "$cpu" != "$base_march" ] || cpu=$base_level
+march=$cpu
+[ "$cpu" != "$base_level" ] || march=$base_march
 
 # Where the build puts what it makes: the system's directories, or, with
 # --check, OUT alone (every file in that one directory, as the callers of
@@ -138,7 +89,7 @@ if [ -n "$check" ]; then
     mkdir -p "$check"
     check=$(cd "$check" && pwd)
     bin=$check lib=$check security=$check cryptsetup=$check
-    werror=-Werror
+    werror=-Werror record=
 else
     bin=/usr/local/bin lib=/usr/local/lib/locachy security=/usr/lib/security cryptsetup=/usr/lib/cryptsetup
     werror=
@@ -155,18 +106,49 @@ fi
 # install_file or install_tree (an unchanged file keeps its inode).
 . "$src/tools/base-library.sh"
 base_features all
-base_build "$b" gcc -O2 -march="$cpu" -Wall -Wextra $werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base"
-base_build_musl "$b" musl-gcc -static -O2 -march="$cpu" -Wall -Wextra $werror \
+# compile_inputs, for --reuse: all that a compile reads: what this script reads
+# of its source (SYSTEM_INPUTS, an installation's "system" stage), gcc as it
+# takes MARCH, the libraries' flags, and every installed package with a header, a
+# library, a .pc file or a part of gcc or musl, by its mtree (pacman's checksums of
+# its files). Files no package owns are not seen: a new root has none; a running
+# system may, so its rebuilds do not use this.
+compile_inputs() (
+    LC_ALL=C; export LC_ALL
+    python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1] + "/link"); from locachy_install_state import SYSTEM_INPUTS, files_digest; print("source", files_digest(sys.argv[1], SYSTEM_INPUTS))' "$src" &&
+        gcc -march="$march" -v -E -x c /dev/null 2>&1 >/dev/null &&
+        printf 'flags %s\n' "$BASE_CFLAGS $BASE_LIBS $IME_CFLAGS $IME_LIBS" &&
+        grep -lE '^usr/(include|share/pkgconfig|lib/(gcc|musl|pkgconfig))/|^usr/lib/[^/]+\.(a|o|so)(\.|$)' \
+            /var/lib/pacman/local/*/files >"$b/compile-packages" &&
+        sed 's/files$/mtree/' "$b/compile-packages" | xargs sha256sum
+)
+# RECORD: those lines, as comments, then the checksum of every program made.
+if [ -n "$record" ] && ! compile_inputs >"$b/inputs"; then
+    echo "make: --reuse: what a compile reads could not all be listed (above); everything is compiled" >&2
+    record=
+elif [ -n "$record" ]; then
+    sed -i 's/^/# /' "$b/inputs"
+    if [ ! -f "$record" ]; then :
+    elif ! grep '^#' "$record" | diff - "$b/inputs" >"$b/changed"; then
+        echo "make: everything is compiled again; changed since the last time:"
+        sed -n 's/^[<>] # //p' "$b/changed" | cut -c 1-200 | head -n 8
+    elif sha256sum -c --quiet "$record" && { [ "$boot_mode" -eq 0 ] || grep -q "  $lib/init\$" "$record"; }; then
+        echo "make: nothing is compiled: the programs installed are this source's, by this compiler and these libraries"
+        reuse=1
+    else echo "make: everything is compiled again: not every program is as recorded the last time"
+    fi
+fi
+[ -n "$reuse" ] || base_build "$b" gcc -O2 -march="$march" -Wall -Wextra $werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base"
+[ -n "$reuse" ] || base_build_musl "$b" musl-gcc -static -O2 -march="$march" -Wall -Wextra $werror \
     -I"$src/base/include" -I"$src/base" -isystem "$b/uapi"
 # Every program alike: its sources and the anchors of the base features it has
 # (HOOK_*), then $LIB (the base library, then the shared libraries, of which
 # --as-needed keeps those it uses), then the libraries of its own.
 base_program_flags "$b"
-CC="gcc -O2 -march=$cpu -Wall -Wextra $werror -D_GNU_SOURCE $BASE_PROGRAM_CFLAGS"
+CC="gcc -O2 -march=$march -Wall -Wextra $werror -D_GNU_SOURCE $BASE_PROGRAM_CFLAGS"
 LIB=$BASE_PROGRAM_LIBS
 # The input method's programs (compiled with $IME_CFLAGS): Rime before the rest.
 LIB_IME="$BASE_LINK $b/liblocachy.a $IME_LIBS $BASE_LIBS"
-MUSL_CC="musl-gcc -static -O2 -march=$cpu $BASE_SEC $BASE_MUSL_LTO -Wall -Wextra $werror -I$src/base/include -I$src/base -isystem $b/uapi"
+MUSL_CC="musl-gcc -static -O2 -march=$march $BASE_MUSL_FLAGS $BASE_SEC $BASE_MUSL_LTO -Wall -Wextra $werror -I$src/base/include -I$src/base -isystem $b/uapi"
 MUSL_LIB="-Wl,--gc-sections $b/liblocachy-musl.a"
 # The programs that also open as windows on the shared display (term,
 # settings, view, files, search, ...; LOCACHY_BACKEND=wayland, set only by the
@@ -182,10 +164,11 @@ WIN="$HOOK_THEME"
 # every failure. An output outside the build directory (a program) is linked
 # into $b/stage under its own path and put in its place once every build has
 # ended (install_file): one that comes out the same leaves the installed file
-# as it is.
+# as it is. With $reuse, neither does anything.
 failed=
 : >"$b/staged"
 build() {
+    [ -z "$reuse" ] || return 0
     [ -n "$check" ] || [ -z "$POOL_FAILED" ] || build_wait
     _out= _prev= _n=$#
     for _arg in "$@"; do
@@ -207,6 +190,7 @@ build() {
     pool_run "$_out" "$@"
 }
 build_wait() {
+    [ -z "$reuse" ] || return 0
     pool_wait
     [ -z "$POOL_FAILED" ] || printf 'FAIL build %s\n' $POOL_FAILED
     failed="$failed$POOL_FAILED"
@@ -449,6 +433,10 @@ if [ -n "$check" ]; then
     exit 0
 fi
 
+if [ -n "$record" ] && [ -z "$reuse" ]; then
+    { cat "$b/inputs"; xargs sha256sum <"$b/staged"; } >"$b/record"
+    install_file 644 "$b/record" "$record"
+fi
 # For locachy-pkg, which builds it again after updates, and locachy-repos.
 echo "$level" >"$b/level"
 echo "$cpu" >"$b/cpu"
@@ -546,6 +534,19 @@ if [ -d "$src/machines" ]; then
     done
     install_tree "$stage" "$machines"
 fi
+# Their hardware data (hwdb(7): sensor axes, keys), after systemd's own: each
+# entry names the hardware it is for, whatever the profile. Compiled with
+# --usr, as systemd's pacman hook does at its updates: a file of ours in
+# /etc/udev would hide the one that hook writes.
+hwdb=/etc/udev/hwdb.d/61-locachy-machines.hwdb
+for data in "$src"/machines/*.hwdb; do
+    [ ! -f "$data" ] || { cat "$data"; echo; }
+done >"$b/machines.hwdb"
+if [ -s "$b/machines.hwdb" ]; then
+    install_file 644 "$b/machines.hwdb" "$hwdb"
+    [ /usr/lib/udev/hwdb.bin -nt "$hwdb" ] || systemd-hwdb --usr update ||
+        echo "make: systemd-hwdb failed (above): $hwdb is not in effect" >&2
+fi
 # Host programs (host="1"): their packages are the host's (the manifest), so
 # their configurations come with the system once the package is there, unless
 # the user has one.
@@ -565,62 +566,6 @@ for preset in "$src"/containers/*.conf; do
     fi
 done
 install -d -m 0700 /var/lib/locachy/containers /var/lib/locachy/firmware
-# A container made before its configuration had a file of its own: its cmd,
-# net and packages (in /var/lib/locachy/containers/NAME) become NAME.conf.
-for d in /var/lib/locachy/containers/*; do
-    name=${d##*/}
-    conf=/etc/locachy/containers/$name.conf
-    [ -f "$d/cmd" ] && [ ! -e "$conf" ] || continue
-    cmd_val=$(head -n 1 "$d/cmd")
-    set -- "command=$cmd_val"
-    [ "$(cat "$d/net" 2>/dev/null)" != 1 ] || set -- "$@" "network=1"
-    [ ! -f "$d/packages" ] || set -- "$@" "packages=$(tr '\n' ' ' <"$d/packages" | sed 's/ *$//')"
-    python3 -I "$src/link/locachy_config.py" change "$conf" -- "$@"
-    rm -f "$d/cmd" "$d/net" "$d/packages"
-    echo "make: container $name: its configuration is now $conf"
-done
-# A configuration from before package, extras and arguments: its packages
-# become package (the first) and extras (the others), a command with
-# arguments becomes command and arguments.
-migrate_conf() { # CONF
-    _cfg_helper=${LOCACHY_CONFIG:-$src/link/locachy_config.py}
-    python3 -I -B - "$_cfg_helper" "$1" <<'PY'
-import importlib.util, sys
-from pathlib import Path
-
-helper = Path(sys.argv[1]).resolve()
-sys.path.insert(0, str(helper.parent))
-spec = importlib.util.spec_from_file_location("locachy_config", helper)
-cfg = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cfg)
-
-path = sys.argv[2]
-changes = {}
-def migrate(raw):
-    changes.clear()
-    values = cfg.parse_conf_text(raw.decode("utf-8", "surrogateescape")) if raw is not None else {}
-    if "packages" in values and "package" not in values:
-        package, _, extras = values["packages"].partition(" ")
-        changes.update(
-            packages=None,
-            package=package.encode("utf-8", "surrogateescape"),
-            extras=extras.encode("utf-8", "surrogateescape"),
-        )
-    command, sep, args = values.get("command", "").partition(" ")
-    if sep and "arguments" not in values:
-        changes.update(
-            command=command.encode("utf-8", "surrogateescape"),
-            arguments=args.encode("utf-8", "surrogateescape"),
-        )
-    return cfg.edit_conf_bytes(raw, changes) if changes else cfg.UNCHANGED
-
-if cfg.transaction(path, migrate):
-    print(f"make: {path}: migrated {', '.join(k for k, v in changes.items() if v is not None)}")
-PY
-}
-for conf in /etc/locachy/containers/*.conf; do
-    [ ! -f "$conf" ] || migrate_conf "$conf"
-done
 install_file 644 "$src/base/rime/mode-labels.conf" /usr/local/share/locachy/ime-mode-labels.conf
 # The interface's translations: each catalog of po/LINGUAS,
 # checked and compiled (into the build directory, then each into its place:
@@ -707,28 +652,15 @@ if [ -r /usr/local/lib/sysusers.d/locachy-gamepad.conf ] && command -v systemd-s
     systemd-sysusers /usr/local/lib/sysusers.d/locachy-gamepad.conf || true
 fi
 sh "$src/link/install-pkg-tools" "$src"
-user=$(getent passwd 1000 | cut -d: -f1 || true)
-if [ -n "$user" ]; then
-    printf 'Defaults env_keep += "COLORTERM LOCACHY_TTY_MODE"\n%s ALL=(ALL:ALL) ALL\n' "$user" >"$b/10-locachy-user"
-    chmod 0440 "$b/10-locachy-user"
-    if visudo -cqf "$b/10-locachy-user"; then
-        install_file 440 "$b/10-locachy-user" /etc/sudoers.d/10-locachy-user
-    else
-        echo "make: sudo for $user not set (visudo refused it)" >&2
-    fi
-fi
-rm -rf /var/lib/locachy/builder/upper /var/lib/locachy/builder/work /var/lib/locachy/builder/merged \
-    /var/lib/locachy/builder/host /.cache/mesa_shader_cache /.cache/dconf /.config/pikaur.conf /.config/pulse
-for d in /.cache/pikaur /root/.cache/pikaur; do
-    [ ! -d "$d" ] || [ "$(stat -c %U "$d")" != nobody ] || rm -rf "$d"
-done
-rmdir /.cache /.config 2>/dev/null || true
+bash "$src/link/locachy-setup" user-sudo || true # it says why
 install -d "$lib/host-bin"
 ln -sfn ../xdg-open "$lib/host-bin/xdg-open"
 if [ -d /run/locachy/compute ] && [ ! -L /run/locachy/compute ] && [ ! -e /run/locachy/compute/migrate.lock ]; then
     python3 -I -c 'import os; fd = os.open("/run/locachy/compute/migrate.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644); os.fchmod(fd, 0o644); os.close(fd)'
 fi
-rm -f /etc/locachy/labwc/menu.xml
+# root_of PID: this root is that process's (process 1's: the running system, not a chroot).
+root_id=$(stat -L -c %d:%i /)
+root_of() { [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$root_id" ]; }
 # Reconcile rc.conf defaults once per key (/var/lib/locachy/offered-rc.json).
 mkdir -p /etc/locachy /var/lib/locachy
 python3 -I - "$src" >"$b/rc-changes" <<'PY'
@@ -815,7 +747,7 @@ if any(k.startswith("service_") for k in [k for k, _ in adds + updates] + remove
     print("services-changed")
 PY
 grep -v '^services-changed$' "$b/rc-changes" || true
-if grep -qx services-changed "$b/rc-changes" && [ "$(stat -L -c %d:%i / 2>/dev/null)" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null)" ]; then
+if grep -qx services-changed "$b/rc-changes" && root_of 1; then
     p1=$(readlink /proc/1/exe 2>/dev/null || true)
     [ "$p1" != /init ] && [ "$p1" != "$lib/init" ] || kill -HUP 1
 fi
@@ -823,7 +755,6 @@ fi
 # place (programs map them).
 base_fonts "$b/tree/fonts"
 install_tree --keep "$b/tree/fonts" /
-rm -f /usr/local/share/locachy/font-small.psf /usr/local/share/locachy/font-bar.psf
 keymap=$("$lib/locachy-config" rc get --default us keymap)
 keymap=${keymap#keymap=}
 lang=$(sed -n 's/^LANG="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/locale.conf 2>/dev/null | tail -n 1)
@@ -850,14 +781,16 @@ if [ -n "$IME_CFLAGS" ] && [ -x /usr/bin/rime_deployer ] &&
     echo "make: the input method data was not deployed (the reason is above); the last good build stays in use." \
         "After fixing the reason: sudo locachy-pkg ime-deploy" >&2
 fi
-root_id=$(stat -L -c %d:%i / 2>/dev/null || true)
-if [ -x /usr/local/bin/locachy-bar ] && [ -n "$root_id" ] && [ "$root_id" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null || true)" ]; then
+if root_of 1; then
     for _proc in /proc/[0-9]*; do
-        [ -r "$_proc/comm" ] && [ "$(cat "$_proc/comm" 2>/dev/null || true)" = locachy-bar ] &&
-            [ "$(stat -L -c %d:%i "$_proc/root" 2>/dev/null || true)" = "$root_id" ] &&
+        [ "$(cat "$_proc/comm" 2>/dev/null)" = locachy-bar ] && root_of "${_proc#/proc/}" &&
             kill -HUP "${_proc#/proc/}" 2>/dev/null || true
     done
 fi
+# The machine profile's driver packages (DKMS), before the boot image: a
+# failure is said there with its reason, and stops nothing.
+python3 -I "$src/link/locachy_drivers.py" ||
+    echo "make: not every driver package of the machine profile is in place (above)" >&2
 if [ "$boot_mode" -eq 1 ]; then
     /usr/local/bin/locachy-boot
     pacman -Q | sha256sum | cut -c1-16 >"$b/built-host"
@@ -871,8 +804,7 @@ fi
 # restart): update-scan on its root-only power socket, answered "ok" at once,
 # the outcome in /run/locachy/update-state. A refusal is said, not fatal: the
 # install itself is complete.
-if [ -n "$root_id" ] && [ "$root_id" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null || true)" ] &&
-    [ -S /run/locachy/power.sock ]; then
+if root_of 1 && [ -S /run/locachy/power.sock ]; then
     python3 -I - <<'PY' || true
 import socket
 import sys

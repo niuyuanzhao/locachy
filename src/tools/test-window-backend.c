@@ -217,6 +217,100 @@ int main(void)
 #include "file-io.h"
 #include "../base/wayland-backend.c"
 
+/* Each event as libwayland dispatches it to the backend: its opcode and
+ * arguments in wayland.xml's order. The data and proxy are not looked at. */
+static void keyboard_keymap(void *data, void *kb, uint32_t format, int32_t fd, uint32_t size)
+{
+    (void)data; (void)kb;
+    keyboard_event(NULL, NULL, 0, NULL, (union wl_argument[]){ { .u = format }, { .h = fd }, { .u = size } });
+}
+
+static void keyboard_enter(void *data, void *kb, uint32_t serial, struct wl_object *surface, struct wl_array *keys)
+{
+    (void)data; (void)kb;
+    keyboard_event(NULL, NULL, 1, NULL, (union wl_argument[]){ { .u = serial }, { .o = surface }, { .a = keys } });
+}
+
+static void keyboard_leave(void *data, void *kb, uint32_t serial, struct wl_object *surface)
+{
+    (void)data; (void)kb;
+    keyboard_event(NULL, NULL, 2, NULL, (union wl_argument[]){ { .u = serial }, { .o = surface } });
+}
+
+static void keyboard_key(void *data, void *kb, uint32_t serial, uint32_t time, uint32_t code, uint32_t state)
+{
+    (void)data; (void)kb;
+    keyboard_event(NULL, NULL, 3, NULL, (union wl_argument[]){ { .u = serial }, { .u = time }, { .u = code }, { .u = state } });
+}
+
+static void keyboard_modifiers(void *data, void *kb, uint32_t serial, uint32_t depressed, uint32_t latched,
+                               uint32_t locked, uint32_t group)
+{
+    (void)data; (void)kb;
+    keyboard_event(NULL, NULL, 4, NULL, (union wl_argument[]){ { .u = serial }, { .u = depressed }, { .u = latched },
+                                                               { .u = locked }, { .u = group } });
+}
+
+static void pointer_enter(void *data, void *p, uint32_t serial, struct wl_object *surface, wl_fixed_t x, wl_fixed_t y)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 0, NULL, (union wl_argument[]){ { .u = serial }, { .o = surface }, { .f = x }, { .f = y } });
+}
+
+static void pointer_leave(void *data, void *p, uint32_t serial, struct wl_object *surface)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 1, NULL, (union wl_argument[]){ { .u = serial }, { .o = surface } });
+}
+
+static void pointer_motion(void *data, void *p, uint32_t time, wl_fixed_t x, wl_fixed_t y)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 2, NULL, (union wl_argument[]){ { .u = time }, { .f = x }, { .f = y } });
+}
+
+static void pointer_button(void *data, void *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 3, NULL, (union wl_argument[]){ { .u = serial }, { .u = time }, { .u = button }, { .u = state } });
+}
+
+static void pointer_axis(void *data, void *p, uint32_t time, uint32_t axis, wl_fixed_t value)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 4, NULL, (union wl_argument[]){ { .u = time }, { .u = axis }, { .f = value } });
+}
+
+static void pointer_frame(void *data, void *p)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 5, NULL, (union wl_argument[]){ { .u = 0 } });
+}
+
+static void pointer_axis_source(void *data, void *p, uint32_t source)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 6, NULL, (union wl_argument[]){ { .u = source } });
+}
+
+static void pointer_axis_stop(void *data, void *p, uint32_t time, uint32_t axis)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 7, NULL, (union wl_argument[]){ { .u = time }, { .u = axis } });
+}
+
+static void pointer_axis_discrete(void *data, void *p, uint32_t axis, int32_t discrete)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 8, NULL, (union wl_argument[]){ { .u = axis }, { .i = discrete } });
+}
+
+static void pointer_axis_value120(void *data, void *p, uint32_t axis, int32_t value120)
+{
+    (void)data; (void)p;
+    pointer_wire_event(NULL, NULL, 9, NULL, (union wl_argument[]){ { .u = axis }, { .i = value120 } });
+}
+
 static struct pointer_event next_pointer(void)
 {
     assert(pointer_next());
@@ -359,7 +453,7 @@ static void test_raw_keyboard(xkb_mod_mask_t shift)
 
 int main(void)
 {
-    /* Exercise the real listeners with exact event ordering, including a
+    /* Exercise the real dispatchers with exact event ordering, including a
      * stop frame with no axis_source and a leave with a held button. */
     w.display = (struct wl_display *)&w; /* only wl_backend_active uses it */
     w.configured = 1;

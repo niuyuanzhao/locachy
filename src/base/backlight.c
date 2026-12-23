@@ -8,7 +8,8 @@
  *     gnome-settings-daemon does (find_sysfs_backlight).
  * Generic PCs without a machine profile only use /sys/class/backlight. The
  * last level set is kept as a percentage in /var/lib/locachy/brightness
- * (written through conf_transaction) and restored at boot. */
+ * (written through conf_transaction) and restored at boot. No way of setting it
+ * (keys, sliders, the restored level) goes below the panel's lowest visible level. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -65,13 +66,14 @@ struct panel_backlight {
     int hidraw;
     struct hidraw_bl_spec spec;
     char dir[PATH_MAX];
-    int max;
+    int min, max;
 };
 
 static int panel_backlight(struct panel_backlight *bl)
 {
     bl->dir[0] = '\0';
     bl->hidraw = -1;
+    bl->min = 0;
     bl->spec = (struct hidraw_bl_spec){ 0 };
     rc_read(on_bl_rc, &bl->spec);
     if (bl->spec.valid) {
@@ -136,6 +138,10 @@ static int panel_backlight(struct panel_backlight *bl)
     }
     if (d) closedir(d);
     bl->max = best_max;
+    /* As gsd-backlight.c's brightness_min: 1 % (rounded as the kept one is),
+     * at least 1; 0 on a raw device of few levels, taken not to go dark at 0. */
+    bl->min = best_max < (best_rank <= BL_RAW_ENABLED ? 99 : 2) ? 0 :
+              best_max < 100 ? 1 : best_max / 100 + (best_max % 100 >= 50);
     return best_max > 0 ? 0 : -1;
 }
 
@@ -165,19 +171,15 @@ int base_brightness_set(int target, int max_ref)
 {
     struct panel_backlight bl;
     if (panel_backlight(&bl) < 0) return -1;
-    int mv = bl.max, v;
+    int mv = bl.max, v = max_ref > 0 && max_ref != mv ? (int)(((long long)target * mv + max_ref / 2) / max_ref) : target;
+    v = base_clamp(v, bl.min, mv);
     if (bl.hidraw >= 0) {
-        v = max_ref > 0 && max_ref != mv ? (target * mv + max_ref / 2) / max_ref : target;
-        v = base_clamp(v, 0, mv);
         uint8_t cmd[2] = { (uint8_t)bl.spec.write_reg, (uint8_t)(v * (int)bl.spec.scale) };
         ssize_t w = write(bl.hidraw, cmd, sizeof cmd);
         close(bl.hidraw);
         if (w != sizeof cmd) return -1;
     } else {
         char bpath[PATH_MAX + 16], out[32];
-        v = max_ref > 0 && max_ref != mv ? (int)((long long)target * mv / max_ref) : target;
-        if (v < 1 && mv > 1) v = 1;
-        if (v > mv) v = mv;
         snprintf(bpath, sizeof bpath, "%s/brightness", bl.dir);
         int fd = open(bpath, O_WRONLY | O_CLOEXEC);
         if (fd < 0) return -1;
@@ -190,7 +192,7 @@ int base_brightness_set(int target, int max_ref)
     snprintf(text, sizeof text, "%d\n", (v * 100 + mv / 2) / mv);
     if ((mkdir("/var/lib/locachy", 0755) < 0 && errno != EEXIST) || conf_transaction(SAVED_BRIGHTNESS, conf_replace_text, text) < 0)
         say("Cannot save brightness: %s", strerror(errno));
-    return 0;
+    return v;
 }
 
 int base_brightness_restore(void)
@@ -206,11 +208,8 @@ int base_brightness_key(int action_key, char *toast, size_t size)
     if (action_key != K_BRI_UP && action_key != K_BRI_DOWN) return -1;
     if (base_brightness_get(&cur, &mv) < 0 || mv <= 0) return -1;
     int step = mv >= 20 ? (mv + 10) / 20 : 1;
-    int next = action_key == K_BRI_UP ? cur + step : cur - step;
-    int floor = mv <= 16 ? 0 : 1;
-    if (next < floor) next = floor;
-    if (next > mv) next = mv;
-    if (base_brightness_set(next, mv) < 0) return -1;
+    int next = base_brightness_set(action_key == K_BRI_UP ? cur + step : cur - step, mv);
+    if (next < 0) return -1;
     if (toast && size > 0) {
         int pct = (next * 100 + mv / 2) / mv;
         snprintf(toast, size, _(" [Brightness %d%%] "), pct);

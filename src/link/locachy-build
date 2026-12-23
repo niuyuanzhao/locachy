@@ -39,6 +39,7 @@ out=/var/cache/locachy-pkgs
 user=locachy-builder
 builder=(setpriv --reuid="$user" --regid="$user" --init-groups --reset-env) # becomes the build user
 recipes=/usr/local/src/locachy/pkgbuilds
+[ -d "$recipes" ] || [ ! -d "${0%/*}/../pkgbuilds" ] || recipes=${0%/*}/../pkgbuilds # the installer, run from a clone
 patches=/usr/local/src/locachy/aur-patches
 records=/var/lib/locachy/local-packages
 prepare=${LOCACHY_BUILD_PREPARE:-}
@@ -141,6 +142,15 @@ tx_run() {
 # Source check on the installer can run the checked-out tool before installation.
 aur_helper=${0%/*}/locachy_aur.py
 [ -f "$aur_helper" ] || aur_helper=/usr/local/lib/locachy/locachy_aur.py
+# What LOCachy makes itself after package reconciliation (its own initramfs) is
+# not installed. Arch's recipes name only x86_64: elsewhere the tracked ones are
+# built for this machine all the same.
+assume_own=(--assume-installed initramfs) recipe_arch=()
+if [ "$(uname -m)" != x86_64 ]; then
+    own_names=$(python3 -I "${aur_helper%/*}/locachy_sys.py" arch assume_installed) || die "no package facts for $(uname -m)"
+    assume_own=() recipe_arch=(--ignorearch)
+    for name in $own_names; do assume_own+=(--assume-installed "$name"); done
+fi
 # Capture output of an AUR helper call, preserving exit status 4 (provider choice needed)
 # verbatim on stdout and failing with MESSAGE on any other non-zero exit.
 run_aur_capture() { # VAR MESSAGE OP [ARGS...]
@@ -308,8 +318,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             die "cannot read the prepared package inputs"
         {
             local_names=() providers=() declared=() keep_roots=()
-            # LOCachy generates its own initramfs after package reconciliation.
-            assume=(--assume-installed initramfs)
+            assume=("${assume_own[@]}")
             while IFS= read -r name && [ -n "$name" ]; do local_names+=("$name"); done
             while IFS= read -r name && [ -n "$name" ]; do providers+=("$name"); done
             while IFS= read -r name && [ -n "$name" ]; do assume+=(--assume-installed "$name"); done
@@ -491,7 +500,7 @@ MAKE
         build_started=$SECONDS
         printf '== locachy-build: %s: makepkg start %s\n' "$name" "$(date +%s.%N)"
         as_builder env LANG=C.UTF-8 PKGDEST="$handover" \
-            bash -c 'cd "$1" || exit; shift; exec makepkg "$@" --force --noconfirm' bash "$src" "${makepkg_cfg_args[@]}" || {
+            bash -c 'cd "$1" || exit; shift; exec makepkg "$@" --force --noconfirm' bash "$src" "${makepkg_cfg_args[@]}" "${recipe_arch[@]}" || {
                 status=$?
                 if [ -n "$build_jobserver" ] && { [ "$status" = 3 ] || [ "$status" = 76 ]; }; then
                     exit 1 # These statuses are reserved for pre-makepkg checks.
@@ -516,7 +525,7 @@ MAKE
         candidates=()
         [ -z "$candidate_list" ] || mapfile -t candidates <<<"$candidate_list"
         [ "${#candidates[@]}" -eq 0 ] ||
-            pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${candidates[@]}"
+            pacman -U --noscriptlet --noconfirm --ask 4 "${assume_own[@]}" --asdeps "${candidates[@]}"
         pinned_patch=$(tx_run verify-aur-patch "$prepare/plan.json" "$1" "$patches/$1.sed")
         [ -z "$build_jobs" ] || echo "== locachy-build: $1: prepared AUR build with $build_jobs job slot(s)"
     fi
@@ -738,7 +747,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
             [ "${#artifacts[@]}" -gt 0 ] || die "no prepared artifacts"
             "${net[@]}" unshare --pid --fork --kill-child --mount-proc="$root/proc" \
                 chroot "$root" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root LANG=C.UTF-8 \
-                pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${artifacts[@]}"
+                pacman -U --noscriptlet --noconfirm --ask 4 "${assume_own[@]}" --asdeps "${artifacts[@]}"
             prune_unmanaged "$root" "$run/out/pruned-unmanaged.txt" "$pruned_manifest"
             chroot "$root" pacman -Q >"$run/out/target-packages.txt"
             plan_values=$(tx_run build-inputs "$prepare/plan.json" test_source recipes aur) ||

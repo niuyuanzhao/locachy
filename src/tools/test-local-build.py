@@ -74,15 +74,15 @@ class LocalBuild(unittest.TestCase):
                                  'test "${TEST_FAIL_BUILD:-0}" != 1 || exit 7; '
                                  'printf package >"$PKGDEST/example-1-1-x86_64.pkg.tar.zst"; fi')
         self.command("pacman", 'echo "pacman $*" >>"$TEST_LOG"; '
-                                'case "$1:$2" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
-                                '-Sp:aur-tool) exit 1 ;; *) exit 0 ;; esac')
+                                'case "$1:${2:-}" in -T:*) shift; s=0; for d; do [ "$d" = installed ] || { echo "$d"; s=127; }; done; exit $s ;; '
+                                '-Sp:aur-tool) exit 1 ;; -Qq:) echo example ;; -Q:) echo "base 1" ;; *) exit 0 ;; esac')
         self.command("pikaur", 'echo "pikaur $*" >>"$TEST_LOG"; '
                                 'mkdir -p "$TEST_HOME/.cache/pikaur/pkg"; '
                                 'echo dependency >"$TEST_HOME/.cache/pikaur/pkg/aur-tool-1-1-x86_64.pkg.tar.zst"')
         # aur_keys (the AUR's .SRCINFO of the AUR dependencies): TEST_AUR_KEYS.
         # Real python3 runs plan.json helpers and publish_untrusted (writing untrusted-keys).
         self.command("python3", 'case "$*" in '
-                     '*"locachy_transaction.py"*|*"${LOCACHY_BUILD_PREPARE:-/no-plan}/plan.json"*|*"untrusted-keys"*) exec "$TEST_PYTHON" "$@" ;; '
+                     '*"locachy_transaction.py"*|*"locachy_sys.py arch "*|*"${LOCACHY_BUILD_PREPARE:-/no-plan}/plan.json"*|*"untrusted-keys"*) exec "$TEST_PYTHON" "$@" ;; '
                      '*"locachy_aur.py resolve-deps"*) '
                      '  echo "aur_resolve_deps $*" >>"$TEST_LOG"; '
                      '  if [ -n "${TEST_AUR_RESOLVE+x}" ]; then printf "%b" "$TEST_AUR_RESOLVE"; '
@@ -126,6 +126,34 @@ class LocalBuild(unittest.TestCase):
         self.assertTrue((self.handover / "aur-tool-1-1-x86_64.pkg.tar.zst").is_file())
         self.assertIn("makepkg --printsrcinfo", calls)
         self.assertIn("locachy_aur.py keys aur-tool", calls)
+
+    def test_another_architecture_builds_archs_recipes_and_assumes_its_own_packages(self):
+        """A tracked recipe that names only x86_64 is built all the same (makepkg --ignorearch), with this
+        architecture's dependencies, on a base for which pacman is told of its kernel's initramfs generator
+        too. x86-64 has neither."""
+        plan = self.root / "plan"
+        plan.mkdir()
+        (plan / "plan.json").write_text(json.dumps({"recipes": {"example": {"candidate": {"package_version": "1-1"}}}}))
+        self.env["LOCACHY_BUILD_PREPARE"] = str(plan)
+        facts = (SOURCE.with_name("locachy_sys.py")).read_text()
+        self.assertEqual(facts.count("\nimport os\n"), 1)
+        for arch, assumed, flags, dependency, other in (
+                ("x86_64", "--assume-installed initramfs", "", "repo-lib", "wrong-arch"),
+                ("aarch64", "--assume-installed initramfs --assume-installed mkinitcpio=99", "--ignorearch ",
+                 "wrong-arch", "repo-lib")):
+            with self.subTest(arch=arch):
+                self.command("uname", f"echo {arch}")
+                self.script.with_name("locachy_sys.py").write_text(facts.replace(
+                    "\nimport os\n", f'\nimport os\nos.uname = lambda: os.uname_result(("Linux", "fixture", "1", "1", "{arch}"))\n'))
+                self.log.unlink(missing_ok=True)
+                result = self.run_stage()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = self.log.read_text()
+                self.assertIn(f"pacman -Su --noscriptlet --noconfirm --ignore example {assumed} --assume-installed example=1-1\n", calls)
+                self.assertIn(f"makepkg {flags}--force --noconfirm HOME=", calls)
+                installed = next(c for c in calls.splitlines() if c.startswith("pacman -S --needed --noconfirm --asdeps "))
+                self.assertIn(dependency, installed.split())
+                self.assertNotIn(other, installed.split())
 
     def test_untrusted_source_keys_stop_before_anything_is_built(self):
         own, dependency = "3C2C43D9447D5938EF4551EBE23B7E70B467F0BF", "07948FFA64160A425BCD27EAC732B1D1C28F4E2F"
@@ -1536,6 +1564,7 @@ class AurProvidesResolution(unittest.TestCase):
             p.chmod(0o755)
 
         cmd("id", 'case "$1" in -u) echo 0 ;; -g) echo 0 ;; *) exit 1 ;; esac')
+        cmd("uname", "echo x86_64")  # wherever this runs: on another machine locachy-build asks python3 for its package facts
         cmd("getent", "exit 0")
         cmd("install", 'for a do case "$a" in /*) mkdir -p "$a" ;; esac; done')
         cmd("find", ":")
@@ -1786,6 +1815,7 @@ class AurProvidesResolution(unittest.TestCase):
         script.write_text(SOURCE.read_text().replace("bdir=/var/lib/locachy/builder", f"bdir={bdir}"))
         shutil.copyfile(SOURCE.parent / "locachy_rc.sh", self.root / "locachy_rc.sh")
         for name, body in (
+            ("uname", "echo x86_64"),  # wherever this runs, as above
             ("getent", "exit 0"),
             ("setpriv", 'while [ "$1" != --reset-env ]; do shift; done; shift; exec "$@"'),
             ("install", "exit 0"),

@@ -2,7 +2,7 @@
 
 [English](WINISO.md)
 
-Windows 虚拟机应用（[VM-APPS.zh.md](VM-APPS.zh.md)）和维护用 Windows（[WINMAINT.zh.md](WINMAINT.zh.md)）都要用到两张光盘镜像：Windows 安装镜像和 virtio-win 驱动镜像。这两张都由 `locachy-winiso` 提供，用户不必自己找路径：
+Windows 虚拟机应用（[VM-APPS.zh.md](VM-APPS.zh.md)）和维护用 Windows（[WINMAINT.zh.md](WINMAINT.zh.md)）都要用到两张光盘镜像：Windows 安装镜像和 virtio-win 驱动镜像。这两张都由 `locachy-winiso` 提供，用户不必自己找路径。它们都是 x64 版本，所以设置里只在 x86-64 上提供：
 
 - **virtio-win** 来自 AUR 软件包 `virtio-win`（属于 `winmaint` 模块）。它的构建配方从 Fedora 的 `fedorapeople.org` 归档下载一个固定版本，用 PKGBUILD 里写定的 SHA-256 核对，然后装到 `/var/lib/libvirt/images/virtio-win.iso`。新版本随软件包更新而来，LOCachy 自己不去下载。`locachy-winiso` 按以下顺序查找该镜像：若设置了 `LOCACHY_VIRTIO_WIN_ISO` 则只用它；否则取 `pacman -Qlq virtio-win` 列出的第一个可读普通 `*.iso` 文件；最后才回退到 `/var/lib/libvirt/images/virtio-win.iso`。
 - **Windows** 由 `locachy-winiso fetch windows` 从微软下载，只有 SHA-256 与微软公布的值一致才会留下。

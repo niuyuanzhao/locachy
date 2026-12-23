@@ -26,21 +26,6 @@ void textsel_frame(void)
     }
 }
 
-static void keep(int col, int row, const char *s);
-
-void textsel_put(int col, int row, const char *s, uint32_t fg, uint32_t bg)
-{
-    screen_text(col, row, s, fg, bg);
-    keep(col, row, s);
-}
-
-void textsel_put_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg)
-{
-    if (!s || width <= 0) return;
-    ui_draw_fit(col, row, s, width, pad, fg, bg);
-    keep(col, row, s);
-}
-
 static void keep(int col, int row, const char *s)
 {
     if (!shown || row < 0 || row >= SHOWN_ROWS) return;
@@ -58,6 +43,19 @@ static void keep(int col, int row, const char *s)
         }
         col += w;
     }
+}
+
+void textsel_put(int col, int row, const char *s, uint32_t fg, uint32_t bg)
+{
+    screen_text(col, row, s, fg, bg);
+    keep(col, row, s);
+}
+
+void textsel_put_fit(int col, int row, const char *s, int width, int pad, uint32_t fg, uint32_t bg)
+{
+    if (!s || width <= 0) return;
+    ui_draw_fit(col, row, s, width, pad, fg, bg);
+    keep(col, row, s);
 }
 
 int textsel_put_command(int col, int cont_col, int row, int bottom, int cols,

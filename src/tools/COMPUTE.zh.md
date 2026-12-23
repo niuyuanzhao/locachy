@@ -358,7 +358,9 @@ Podman 应用规格中的改动。缺少必需的规格、设备节点或挂载�
 
 ## KVM 微型虚拟机
 
-`locachy-compute vm create 名称 --disk 基础.qcow2 [--share 目录:标签[:ro|rw]] [--volume 卷名[:标签[:ro|rw]]] [--cloud-init 种子.img]` 会创建写时复制的覆盖层（`qemu-img create -b 基础 -F qcow2`；目录共享未写 `:rw` 时只读）。`vm start` 运行 `qemu-system-x86_64`：若存在 `/dev/kvm`，加上 `-enable-kvm`，否则使用 TCG。它提供 `virtio-blk-pci` 磁盘、串口控制台套接字、监视器套接字、QMP 套接字，以及可选的 cloud-init。`vm reset` 丢弃覆盖层并新建一份，恢复干净状态。每台虚拟机运行在自己的 cgroup 中：`/sys/fs/cgroup/locachy-compute/vm-名称`。
+`locachy-compute vm create 名称 --disk 基础.qcow2 [--share 目录:标签[:ro|rw]] [--volume 卷名[:标签[:ro|rw]]] [--cloud-init 种子.img]` 会创建写时复制的覆盖层（`qemu-img create -b 基础 -F qcow2`；目录共享未写 `:rw` 时只读）。`vm start` 运行本机架构的 QEMU（`qemu-system-x86_64`，ARM64 上为 `qemu-system-aarch64`）：若存在 `/dev/kvm`，加上 `-enable-kvm`，否则使用 TCG。它提供 `virtio-blk-pci` 磁盘、串口控制台套接字、监视器套接字、QMP 套接字，以及可选的 cloud-init。`vm reset` 丢弃覆盖层并新建一份，恢复干净状态。每台虚拟机运行在自己的 cgroup 中：`/sys/fs/cgroup/locachy-compute/vm-名称`。
+
+在 ARM64 宿主机上，基础镜像必须是能通过 UEFI 启动的 ARM64 镜像。必须先装好对应的 UEFI 固件（`aarch64` 版 edk2，`compute` 组件不会安装它），否则虚拟机会被拒绝启动；UEFI 变量也不会保存。机器类型是 `virt` 而不是 `q35`，其他不同之处见 [VM-APPS.zh.md](VM-APPS.zh.md) 的“ARM64 宿主机”。目前还没有在 ARM64 宿主机上实际运行过虚拟机。
 
 **虚拟机的进程以它自己的 uid 运行。** QEMU、virtiofsd 和 `qemu-img` 始终以虚拟机的 uid（应用 uid，即 `LOCACHY_COMPUTE_APP_UID`）运行，由 root 启动时也一样（`vm create`、`vm reset`、`vm start`、`vm run`）：`setpriv` 让它们使用这个 uid 和它的主组，另加 `/dev/kvm` 的属组，并设置 `no_new_privs`。客户机的磁盘、基础镜像的后备链、cloud-init 镜像和共享目录都写在 `vm.json` 里，而这个 uid 可以改写 `vm.json`，所以 root 不能用自己的权限去打开它们：QEMU 和 `qemu-img` 以这个 uid 的身份打开。覆盖层通过已打开的目录描述符在虚拟机目录里新建（`O_EXCL`，不跟随符号链接），`qemu-img` 也经由这个描述符写入。
 
@@ -374,7 +376,7 @@ Podman 应用规格中的改动。缺少必需的规格、设备节点或挂载�
 
 在禁用 io_uring 的主机上（例如 `kernel.io_uring_disabled`），可设 `LOCACHY_COMPUTE_AIO=threads`；默认使用 `io_uring`。
 
-目录共享（`--share`）和存储卷（`--volume`，见 `tools/STORAGE.zh.md`）默认走 **virtiofs**。每个共享由 `locachy-compute` 以虚拟机自身的 uid 启动一个 `virtiofsd` 进程，QEMU 客户机内存改为共享 memfd。对于包含一个只读目录共享与一个存储卷的虚拟机，QEMU 参数为：
+目录共享（`--share`）和存储卷（`--volume`，见 `tools/STORAGE.zh.md`）默认走 **virtiofs**。每个共享由 `locachy-compute` 以虚拟机自身的 uid 启动一个 `virtiofsd` 进程，QEMU 客户机内存改为共享 memfd。对于包含一个只读目录共享与一个存储卷的虚拟机，x86-64 上的 QEMU 参数为：
 
 ```
 -object memory-backend-memfd,id=mem,size=1024M,share=on
@@ -395,12 +397,12 @@ virtiofsd --socket-path=/run/locachy/compute/vm-名称/vfs-1.sock --shared-dir=/
 仅对 `:ro` 共享加上 `--readonly`。virtiofs 是唯一的目录共享方式（不使用 9p）。
 
 - **身份映射**：非特权用户下 `--sandbox=namespace` 会由 virtiofsd 自行建立用户命名空间并将调用者 uid 做一对一映射（见上游 `virtiofsd/src/sandbox.rs`），不依赖 `/etc/subuid`，也不传 `--translate-uid`。客户机看到属主为 uid 1000 的文件仍是 uid 1000，其余主机 uid 显示为 `nobody`，客户机 root 写入不做重映射。尚未在真实硬件上跑过真正的 virtiofsd。
-- **生命周期**：`vm run` 和 `vm start` 先启守护进程再启 QEMU，QEMU 退出后再停止守护进程；启动中途失败会清理已启动的进程。`vm stop` 先停 QEMU，让客户机的写入先落到磁盘和共享目录，再停守护进程，最后处理虚拟机 cgroup 里剩下的进程。它在 cgroup `vm-名称` 中按进程名（`qemu-system-x86_64`，以及 virtiofsd 程序的文件名）找到 QEMU 和守护进程，每个都经核对过的 pidfd 处理：QEMU 先收到 TERM（随后 CONT），最多有 5 秒退出；然后守护进程收到 TERM（随后 CONT），最多 2 秒；之后停止并删除整个 cgroup。QEMU 在 5 秒内没有退出时，整个 cgroup 会被一次性结束（`cgroup.kill`），结果中带有 `killed` 说明，指出 QEMU 尚未写出的客户机数据已经丢失。运行目录里的 `qemu.pid` 和 `virtiofsd.pids` 操作者可以改写，事后会被删除；真正的 root 从不按其中的进程号发信号。只有非 root 的调用者会向这些文件里记录的进程发信号，而且是经身份核对的 pidfd（内核只允许它操作自己的进程）：没有该虚拟机的 cgroup 时（测试中没有 cgroup 的情况），它就这样先停自己的 QEMU，再停 `virtiofsd.pids` 中列出的守护进程。之后仍在运行的 QEMU 是在 `vm-名称` 之外运行的（在其应用 cgroup 中的 `vm run`），`vm stop` 会拒绝它：请从它的应用停止。
+- **生命周期**：`vm run` 和 `vm start` 先启守护进程再启 QEMU，QEMU 退出后再停止守护进程；启动中途失败会清理已启动的进程。`vm stop` 先停 QEMU，让客户机的写入先落到磁盘和共享目录，再停守护进程，最后处理虚拟机 cgroup 里剩下的进程。它在 cgroup `vm-名称` 中按进程名（本机架构的 QEMU，以及 virtiofsd 程序的文件名）找到 QEMU 和守护进程，每个都经核对过的 pidfd 处理：QEMU 先收到 TERM（随后 CONT），最多有 5 秒退出；然后守护进程收到 TERM（随后 CONT），最多 2 秒；之后停止并删除整个 cgroup。QEMU 在 5 秒内没有退出时，整个 cgroup 会被一次性结束（`cgroup.kill`），结果中带有 `killed` 说明，指出 QEMU 尚未写出的客户机数据已经丢失。运行目录里的 `qemu.pid` 和 `virtiofsd.pids` 操作者可以改写，事后会被删除；真正的 root 从不按其中的进程号发信号。只有非 root 的调用者会向这些文件里记录的进程发信号，而且是经身份核对的 pidfd（内核只允许它操作自己的进程）：没有该虚拟机的 cgroup 时（测试中没有 cgroup 的情况），它就这样先停自己的 QEMU，再停 `virtiofsd.pids` 中列出的守护进程。之后仍在运行的 QEMU 是在 `vm-名称` 之外运行的（在其应用 cgroup 中的 `vm run`），`vm stop` 会拒绝它：请从它的应用停止。
 - **环境变量**：`LOCACHY_VIRTIOFSD` 指定二进制（默认先查 `PATH` 中的 `virtiofsd`，再依次找 `/usr/lib/virtiofsd`、`/usr/libexec/virtiofsd`、`/usr/bin/virtiofsd`）；`LOCACHY_VIRTIOFSD_SANDBOX` 可取 `namespace`、`chroot`、`none`；`LOCACHY_COMPUTE_APP_UID`（默认 1000）决定 root 把虚拟机文件交接给哪个 uid；`LOCACHY_COMPUTE_KVM=0` 强制 TCG。
 
 前台运行与导出为应用：
 
-- `locachy-compute vm run 名称 [--display none|gtk|sdl] [--qmp-sock 路径]` 在前台运行 QEMU，其 `virtiofsd` 进程作为子进程跟随存活，收到 SIGTERM/SIGINT 转发给 QEMU 触发关机。该命令不建 cgroup，`locachy-app` 把它放进 `app_名称` cgroup，`virtiofsd` 自动继承同一分组。`--display gtk|sdl` 会附上 `virtio-vga`、`qemu-xhci` 和 `usb-tablet`，并在显示参数中加上 `window-close=off`：关闭窗口（其按钮、顶栏、概览）既不会让 QEMU 退出，也不会切断客户机电源。QEMU 的 `-name` 为 `locachy-compute[名称]`，窗口标题带有它：GTK 为 `QEMU (locachy-compute[名称])`，SDL 为 `QEMU (locachy-compute[名称]-N)`，桌面据此把该虚拟机应用的窗口与其他 QEMU 窗口区分开（见 `base/open.c` 的 `open_window_matches`）。
+- `locachy-compute vm run 名称 [--display none|gtk|sdl] [--qmp-sock 路径]` 在前台运行 QEMU，其 `virtiofsd` 进程作为子进程跟随存活，收到 SIGTERM/SIGINT 转发给 QEMU 触发关机。该命令不建 cgroup，`locachy-app` 把它放进 `app_名称` cgroup，`virtiofsd` 自动继承同一分组。`--display gtk|sdl` 会附上 `virtio-vga`（ARM64 上为 `virtio-gpu-pci` 和 `usb-kbd`）、`qemu-xhci` 和 `usb-tablet`，并在显示参数中加上 `window-close=off`：关闭窗口（其按钮、顶栏、概览）既不会让 QEMU 退出，也不会切断客户机电源。QEMU 的 `-name` 为 `locachy-compute[名称]`，窗口标题带有它：GTK 为 `QEMU (locachy-compute[名称])`，SDL 为 `QEMU (locachy-compute[名称]-N)`，桌面据此把该虚拟机应用的窗口与其他 QEMU 窗口区分开（见 `base/open.c` 的 `open_window_matches`）。
 - `locachy-compute vm export-app 名称 [--app-name 应用名] [--display gtk|sdl] [--freeze qmp|none] [--network 0|1]` 写入 `/etc/locachy/containers/应用名.conf`（默认 `vm-名称`；应用名只含 `[A-Za-z0-9._-]`，最长 63 个字符，不能以 `window-` 开头），含 `vm="1"`、`vm_kind="compute"`、`vm_name`、`vm_display`、`vm_freeze` 和 `network`（新文件未给出时为 `gtk`、`qmp`、`0`），经由共享的加锁事务（`应用名.conf.lock`）写入。再次导出只修改给出的值，其余各行原样保留；若该文件不是这台虚拟机的主屏幕应用，则拒绝写入。`locachy-app` 会直接读取这些键（`link/locachy-app` 中的 `vm_command` / `vm_check_keys`）。在真实宿主机 root 下，它准备属主为 uid 1000 的 `/run/locachy/compute/vm-<vm_name>`，并在 `app_应用名` 中以 uid 1000 启动 `locachy-compute vm run <vm_name> --display <display> --qmp-sock <sock>`（见 [VM-APPS.zh.md](VM-APPS.zh.md)）。
 
 以 uid 1000 运行虚拟机时的路径权限（`vm run` 路径上无需 root）：
@@ -416,7 +418,7 @@ virtiofsd --socket-path=/run/locachy/compute/vm-名称/vfs-1.sock --shared-dir=/
 | `--disk` 基础镜像 | uid 1000 可读 |
 | `--share` 目录与存储卷目录 | uid 1000 可读写 |
 | `/dev/kvm` | 属组 `kvm` |
-| `qemu-system-x86_64`、`virtiofsd` | uid 1000 可执行 |
+| 本机架构的 QEMU、`virtiofsd` | uid 1000 可执行 |
 | `/etc/locachy/containers/应用名.conf` | root 写入（`export-app`），`locachy-app` 可读 |
 
 仍需要 root 的有：`vm start` 和 `vm stop`（虚拟机的 cgroup `vm-名称` 和它的运行目录属于 root）、`export-app`（它写入 `/etc/locachy/containers`），以及 `locachy-app` 中应用的 cgroup 和虚拟机运行目录。`vm create` 和 `vm reset` 只在真实主机上需要 root，用来把虚拟机目录、覆盖层和 `vm.json` 交给 uid 1000。root 不运行任何虚拟机进程：QEMU、virtiofsd 和 `qemu-img` 在任何情况下都以 uid 1000 运行。
@@ -498,10 +500,10 @@ Thunderbolt 放行规则不会替任意后端端口打开通路。下面的 Open
 上面的链路本地 IPv6 路径，也不验证 GPU 计算。真实的 Thunderbolt 部署仍需要两个
 有地址的线缆端点、两端都支持的后端，以及只允许其实际传输所需端口的规则。
 
-实机验收时要证明路线确实经过线缆，并证明预期的远端加速器产生了正确结果。拔掉
+在真实硬件上检查时，要证明路线确实经过线缆，并证明预期的远端加速器产生了正确结果。拔掉
 线缆后应确认任务不会悄悄回退到另一张网卡或 CPU；重新插回后，新任务应能成功，
-不需要重新输入对端地址或重启节点。链路、ping 或 `iperf` 都不算这个验收。当前
-LOCachy 通过真实 Tailscale 和 Thunderbolt 的完整工作流仍未验收。
+不需要重新输入对端地址或重启节点。只看链路、ping 或 `iperf` 不能说明这些。目前
+LOCachy 通过真实 Tailscale 和 Thunderbolt 的完整流程还没有检查过。
 
 ## rc.conf 键
 
@@ -525,14 +527,14 @@ LOCachy 通过真实 Tailscale 和 Thunderbolt 的完整工作流仍未验收。
 
 ```sh
 src/tools/test-peers.sh        # 对端存储、配对权限、代理 PSK、共享雷电链路、过滤规则
-src/tools/test-compute.sh        # 计算功能回归入口
+src/tools/test-compute.sh        # 计算功能的全部测试
 src/tools/test-sshd-config.py  # 受管 sshd 的 rc.conf/配置/nftables 规则、授权公钥增删、.pub 文件导入、`--keys-pending` 安全校验与一次性 `--receive-key` HTTP 接收流程
-src/tools/test-thunderbolt-backend.sh # 隔离的 Open MPI TCP 分割求和夹具；不是实机雷电或 GPU
+src/tools/test-thunderbolt-backend.sh # 在隔离环境里用 Open MPI 经 TCP 分割求和；不涉及真实雷电或 GPU
 src/tools/test-extdisplay-broker.sh
 ```
 
 `src/tools/test-tailnet-ssh.py` 在模拟的 Tailscale 接口上使用真正的 OpenSSH。
-这检查宿主 SSH，不代表客体直连、真实 tailnet 或硬件验收。计算集成验收需要运行
+这只检查宿主 SSH，不能说明客体直连、真实 tailnet 或硬件可用。要检查整个计算功能，需要运行
 客体自己的 init，检查两个并行的客体登录、停启后数据仍在，以及客体正常关机后
 才卸载卷。测试用替身和设备列表不能证明部署后的节点通过了这些检查。
 

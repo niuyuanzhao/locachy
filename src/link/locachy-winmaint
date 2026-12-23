@@ -173,16 +173,12 @@ def winiso_path(kind):
     if res.returncode == WINISO_UNAVAILABLE:
         return None
     lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    path = lines[0] if res.returncode == 0 and len(lines) == 1 else ""
-    try:
-        regular = os.path.isabs(path) and stat.S_ISREG(os.stat(path).st_mode)
-    except OSError:
-        regular = False
-    if not regular:
-        print(f"locachy-winmaint: warning: locachy-winiso path {kind} gave no usable path ({locachy_sys.command_detail(res)})",
-              file=sys.stderr)
-        return None
-    return path
+    if res.returncode == 0 and len(lines) == 1 and os.path.isabs(lines[0]):
+        with contextlib.suppress(RuntimeError):
+            return regular_file(lines[0], "ISO")
+    print(f"locachy-winmaint: warning: locachy-winiso path {kind} gave no usable path ({locachy_sys.command_detail(res)})",
+          file=sys.stderr)
+    return None
 
 
 def request_reboot():
@@ -281,13 +277,7 @@ def _finalize_triplet(disk, gpt, triplet, root, *, root_arg, state_path, check_e
 def parse_gpt_disk(path, *, stream=None):
     """Read and validate a GPT disk or raw disk image without requiring root."""
     with (open(path, "rb") if stream is None else contextlib.nullcontext(stream)) as f:
-        st = os.fstat(f.fileno())
-        if stat.S_ISBLK(st.st_mode):
-            buf = bytearray(8)
-            fcntl.ioctl(f.fileno(), 0x80081272, buf)  # Linux BLKGETSIZE64
-            size_bytes = struct.unpack("<Q", buf)[0]
-        else:
-            size_bytes = st.st_size
+        size_bytes = f.seek(0, os.SEEK_END)  # a block device's size as well as an image's
         if size_bytes < 68 * SECTOR_SIZE:
             raise RuntimeError(f"{path}: disk too small for GPT ({size_bytes} bytes)")
         total_sectors = size_bytes // SECTOR_SIZE
@@ -363,41 +353,33 @@ def _gpt_from_lsblk_node(dev, children):
             "first_lba": 34, "last_lba": total_sectors - 34, "partitions": parts, "source": "lsblk"}
 
 
-def _lsblk_gpt_map(disk_path=None):
-    """Query lsblk once and return {realpath: gpt_dict} for whole GPT disks (unprivileged read-only)."""
-    try:
-        devs = locachy_sys.lsblk_devices(LSBLK_GPT_COLUMNS, *((disk_path,) if disk_path is not None else ()),
-            options=("--tree", "--bytes", "--paths"),
-            output=lambda cmd: res.stdout if (res := run_cmd(cmd, check=False)).returncode == 0 else "{}")
-    except ValueError:
-        return {}
-    # Support both --tree output (children nested) and flat output (children linked by pkname).
-    flat_parts, disks = {}, []
-    for node in devs:
-        if node.get("type") == "disk":
-            disks.append(node)
-        elif node.get("type") == "part" and node.get("pkname"):
-            flat_parts.setdefault(os.path.realpath(str(node["pkname"])), []).append(node)
+def _lsblk_text(cmd):
+    """lsblk's answer; one that fails or prints nothing lists no device, which the caller refuses."""
+    res = run_cmd(cmd, check=False)
+    return res.stdout if res.returncode == 0 and res.stdout.strip() else "{}"
+
+
+def _lsblk_gpt_map(disk_path):
+    """{realpath: gpt dict} of the whole GPT disk disk_path from lsblk metadata (unprivileged read-only)."""
     out = {}
-    for dev in disks:
-        path = str(dev.get("path") or "")
-        if path and not os.path.basename(path).startswith(SKIP_BLOCK_PREFIXES):
-            key = os.path.realpath(path)
-            children = flat_parts.get(key, []) if dev.get("children") is None else dev["children"]
-            with contextlib.suppress(RuntimeError, ValueError, TypeError):
-                out[key] = _gpt_from_lsblk_node(dev, children)
+    with contextlib.suppress(ValueError):
+        for dev in locachy_sys.lsblk_devices(LSBLK_GPT_COLUMNS, disk_path, options=("--tree", "--bytes", "--paths"),
+                                             output=_lsblk_text):
+            path = str(dev.get("path") or "")
+            if dev.get("type") == "disk" and path and not os.path.basename(path).startswith(SKIP_BLOCK_PREFIXES):
+                with contextlib.suppress(RuntimeError, ValueError, TypeError):
+                    out[os.path.realpath(path)] = _gpt_from_lsblk_node(dev, dev.get("children") or [])
     return out
 
 
-def _parse_gpt_readonly(path, lsblk_cache=None):
+def _parse_gpt_readonly(path):
     """Read GPT directly; fall back to lsblk metadata ONLY when raw open fails with PermissionError."""
     try:
         return parse_gpt_disk(path)
     except OSError as e:
         if e.errno not in (errno.EACCES, errno.EPERM):
             raise
-    gpt_map = _lsblk_gpt_map(path) if lsblk_cache is None else lsblk_cache.setdefault("map", _lsblk_gpt_map())
-    if gpt := gpt_map.get(os.path.realpath(path)):
+    if gpt := _lsblk_gpt_map(path).get(os.path.realpath(path)):
         return gpt
     raise RuntimeError(f"{path}: GPT metadata unavailable via lsblk")
 
@@ -430,25 +412,21 @@ def build_virtual_gpt_blobs(disk_guid, triplet):
     written inside QEMU matches bare-metal GPT headers 1-to-1, while exposing
     ZERO sectors of LOCachy's p1/p2/p3 partitions.
     """
-    tail_start = HEAD_SECTORS
-    virt_entries, partitions = [], {}
-    for label, (key, _) in WINMAINT_PARTITIONS.items():
+    tail_start, partitions = HEAD_SECTORS, {}
+    entries_buf = bytearray(GPT_ENTRIES_COUNT * GPT_ENTRY_SIZE)
+    for offset, (label, (key, _)) in zip(range(0, len(entries_buf), GPT_ENTRY_SIZE), WINMAINT_PARTITIONS.items()):
         part = triplet[key]
         sectors = int(part["sectors"])
         if sectors <= 0:
             raise ValueError("partition sector counts must be positive")
-        partitions[key] = bounds = {"start_lba": tail_start, "end_lba": tail_start + sectors - 1,
-                                    "sectors": sectors, "part_guid": part["part_guid"]}
-        virt_entries.append(dict(bounds, type_guid=part["type_guid"], attributes=part.get("attributes", 0), name=label))
+        partitions[key] = {"start_lba": tail_start, "end_lba": tail_start + sectors - 1,
+                           "sectors": sectors, "part_guid": part["part_guid"]}
+        struct.pack_into("<16s16sQQQ", entries_buf, offset,
+                         uuid.UUID(str(part["type_guid"])).bytes_le, uuid.UUID(str(part["part_guid"])).bytes_le,
+                         tail_start, tail_start + sectors - 1, int(part.get("attributes", 0)))
+        entries_buf[offset + 56:offset + 128] = label.encode("utf-16le")[:72].ljust(72, b"\x00")
         tail_start += sectors
     total_sectors = tail_start + TAIL_SECTORS
-    entries_buf = bytearray(GPT_ENTRIES_COUNT * GPT_ENTRY_SIZE)
-    for idx, ent in enumerate(virt_entries):
-        offset = idx * GPT_ENTRY_SIZE
-        struct.pack_into("<16s16sQQQ", entries_buf, offset,
-                         uuid.UUID(str(ent["type_guid"])).bytes_le, uuid.UUID(str(ent["part_guid"])).bytes_le,
-                         int(ent["start_lba"]), int(ent["end_lba"]), int(ent.get("attributes", 0)))
-        entries_buf[offset + 56:offset + 128] = ent["name"].encode("utf-16le")[:72].ljust(72, b"\x00")
     entries_blob = bytes(entries_buf)
     entries_crc = zlib.crc32(entries_blob) & 0xFFFFFFFF
     head = bytearray(HEAD_SECTORS * SECTOR_SIZE)
@@ -488,13 +466,13 @@ def dm_linear_table(loop_head, esp_dev, msr_dev, c_dev, loop_tail, layout):
 
 def compute_shrink_plan(
     root_part_uuid, root_luks, cur_part_sectors, fs_total_bytes, fs_used_bytes, fs_min_bytes,
-    win_c_gib, luks_payload_offset_sectors=32768, win_esp_mib=WIN_ESP_MIB, win_msr_mib=WIN_MSR_MIB,
+    win_c_gib, luks_payload_offset_sectors=32768,
 ):
     """Validate free space and compute exact 1-MiB-aligned offline shrink targets."""
     if not (MIN_WIN_C_GIB <= int(win_c_gib) <= MAX_WIN_C_GIB):
         raise ValueError(f"Windows C: size must be between {MIN_WIN_C_GIB} and {MAX_WIN_C_GIB} GiB")
     win_c_mib = int(win_c_gib) * 1024
-    need_tail_sectors = (int(win_esp_mib) + int(win_msr_mib) + win_c_mib) * 2048
+    need_tail_sectors = (WIN_ESP_MIB + WIN_MSR_MIB + win_c_mib) * 2048
     if cur_part_sectors <= need_tail_sectors + MIN_ROOT_TOTAL_GIB * 1024 * 2048:
         raise RuntimeError("Root partition is too small to carve out the requested Windows partitions")
     part_target_sectors = ((cur_part_sectors - need_tail_sectors) // ALIGN_SECTORS) * ALIGN_SECTORS
@@ -525,14 +503,12 @@ def compute_shrink_plan(
         "version": 1, "action": "shrink-create", "root_part_uuid": str(uuid.UUID(root_part_uuid)).lower(),
         "root_luks": 1 if root_luks else 0, "fs_target_kib": int(fs_target_kib),
         "luks_target_sectors": int(luks_target_sectors), "part_target_sectors": int(part_target_sectors),
-        "win_esp_mib": int(win_esp_mib), "win_msr_mib": int(win_msr_mib), "win_c_mib": int(win_c_mib),
+        "win_esp_mib": WIN_ESP_MIB, "win_msr_mib": WIN_MSR_MIB, "win_c_mib": win_c_mib,
     }
 
 
 def format_shrink_plan(plan):
-    keys = ("version", "action", "root_part_uuid", "root_luks", "fs_target_kib",
-            "luks_target_sectors", "part_target_sectors", "win_esp_mib", "win_msr_mib", "win_c_mib")
-    return "".join(f"{k}={plan[k]}\n" for k in keys)
+    return "".join(f"{k}={v}\n" for k, v in plan.items())
 
 
 def state_from_gpt(gpt, disk_path, on_root_disk=False, root_part_uuid=""):
@@ -651,22 +627,13 @@ def _is_block_device_path(path):
 
 
 def _whole_disks():
-    """Whole-disk block devices; virtual and optical ones are left out."""
+    """Whole-disk block devices; virtual and optical ones are left out. An lsblk
+    that fails is an error: an empty list would read as "no second disk"."""
     devices = locachy_sys.lsblk_devices("PATH,TYPE,MODEL,SERIAL,SIZE", options=("--nodeps", "--bytes", "--paths"),
-        output=lambda cmd: res.stdout if (res := run_cmd(cmd, check=False)).returncode == 0 and res.stdout.strip() else None)
-    if devices is not None:
-        return [dict(path=path, model=str(dev.get("model") or "").strip(), serial=str(dev.get("serial") or "").strip(),
-                     size_bytes=int(dev.get("size") or 0)) for dev in devices
-                if dev.get("type") == "disk" and (path := dev.get("path")) and not os.path.basename(path).startswith(SKIP_BLOCK_PREFIXES)]
-    out = []
-    for entry in sorted(Path("/sys/block").glob("*")):
-        path = f"/dev/{entry.name}"
-        if not entry.name.startswith(SKIP_BLOCK_PREFIXES) and os.path.exists(path):
-            size = locachy_sys.read_text_or(entry / "size")
-            out.append(dict(path=path, model=locachy_sys.read_text_or(entry / "device/model"),
-                            serial=locachy_sys.read_text_or(entry / "device/serial"),
-                            size_bytes=int(size) * SECTOR_SIZE if size.isdigit() else 0))
-    return out
+                                        output=lambda cmd: run_cmd(cmd).stdout)
+    return [dict(path=path, model=str(dev.get("model") or "").strip(), serial=str(dev.get("serial") or "").strip(),
+                 size_bytes=int(dev.get("size") or 0)) for dev in devices
+            if dev.get("type") == "disk" and (path := dev.get("path")) and not os.path.basename(path).startswith(SKIP_BLOCK_PREFIXES)]
 
 
 def resolve_state_disk(state, *, disk_candidates=None, allow_lsblk_fallback=False):
@@ -680,19 +647,16 @@ def resolve_state_disk(state, *, disk_candidates=None, allow_lsblk_fallback=Fals
     path is one of them: the GUID alone cannot say which is the real disk.
     """
     recorded, expected = str(state["disk"]), str(state["disk_guid"]).lower()
-    lsblk_cache = {} if allow_lsblk_fallback else None
-    read_gpt = (lambda p: _parse_gpt_readonly(p, lsblk_cache=lsblk_cache)) if allow_lsblk_fallback else parse_gpt_disk
+    read_gpt = _parse_gpt_readonly if allow_lsblk_fallback else parse_gpt_disk
     if disk_candidates is None:
         if not _is_block_device_path(recorded):
             gpt = read_gpt(recorded)
             return recorded, gpt, verify_state_against_gpt(state, gpt)
         disk_candidates = [d["path"] for d in _whole_disks()]
-    matches, seen = [], set()
+    matches, unique = [], {}
     for cand in (recorded, *map(str, disk_candidates)):
-        key = os.path.realpath(cand)
-        if key in seen:
-            continue
-        seen.add(key)
+        unique.setdefault(os.path.realpath(cand), cand)
+    for cand in unique.values():
         try:
             gpt = read_gpt(cand)
         except (OSError, RuntimeError, ValueError):
@@ -715,9 +679,9 @@ def _luks_mapper_name(root_fs_dev, root_info=None):
     if root_info and root_info.get("luks_mapper_name"):
         return str(root_info["luks_mapper_name"])
     raw, base = str(root_fs_dev or ""), os.path.basename(str(root_fs_dev or ""))
-    candidates = [raw[len("/dev/mapper/"):] if raw.startswith("/dev/mapper/") else ""]
-    if base.startswith("dm-"):
-        candidates.append(locachy_sys.read_text_or(Path("/sys/block") / base / "dm/name"))
+    if raw.startswith("/dev/mapper/") and base:
+        return base
+    candidates = [locachy_sys.read_text_or(Path("/sys/block") / base / "dm/name")] if base.startswith("dm-") else []
     r = run_cmd(["dmsetup", "info", "-c", "--noheadings", "-o", "name", raw], check=False)
     if r.returncode == 0 and r.stdout.strip():
         candidates.append(r.stdout.strip().splitlines()[0].strip())
@@ -741,12 +705,9 @@ def query_luks_payload_offset_sectors(phys_part):
         segments = meta.get("segments") if isinstance(meta, dict) else None
         if not isinstance(segments, dict) or not segments:
             raise WinMaintError(f"LUKS2 JSON metadata on {phys_part} has no segments")
-        off_bytes = None
-        for seg in segments.values():
-            if isinstance(seg, dict) and seg.get("type") in (None, "crypt"):
-                with contextlib.suppress(ValueError):
-                    if (off := int(str(seg.get("offset")))) > 0 and (off_bytes is None or off < off_bytes):
-                        off_bytes = off
+        offsets = [int(raw) for seg in segments.values() if isinstance(seg, dict) and seg.get("type") in (None, "crypt")
+                   and (raw := str(seg.get("offset"))).isdecimal()]
+        off_bytes = min(filter(None, offsets), default=None)
         if off_bytes is None:
             raise WinMaintError(f"LUKS2 JSON metadata on {phys_part} missing crypt data segment offset")
         if off_bytes % SECTOR_SIZE != 0:
@@ -756,10 +717,11 @@ def query_luks_payload_offset_sectors(phys_part):
     if r_dump.returncode != 0:
         err = locachy_sys.command_detail(r_dump)
         raise WinMaintError(f"Cannot read LUKS header on {phys_part}: {err or 'cryptsetup luksDump failed'}")
-    version = int(ver[1]) if (ver := re.search(r"Version:\s*(\d+)", r_dump.stdout)) else None
+    version, offset = (int(m[1]) if (m := re.search(rf"{field}:\s*(\d+)", r_dump.stdout)) else 0
+                       for field in ("Version", "Payload offset"))
     if version == 1:
-        if (m := re.search(r"Payload offset:\s*(\d+)", r_dump.stdout)) and int(m.group(1)) > 0:
-            return int(m.group(1))
+        if offset:
+            return offset
         raise WinMaintError(f"LUKS1 header on {phys_part} missing Payload offset")
     if version == 2:
         raise WinMaintError(f"LUKS2 JSON metadata unavailable on {phys_part}; refusing to guess payload offset")
@@ -778,11 +740,8 @@ def detect_root_layout(*, allow_lsblk_fallback=False, mountpoint="/"):
                                     output=lambda cmd: run_cmd(cmd).stdout)[0]
     if node.get("type") == "crypt":
         is_luks = True
-        if str(raw_source).startswith("/dev/mapper/"):
-            luks_mapper_name = str(raw_source)[len("/dev/mapper/"):]
-        else:
-            with contextlib.suppress(WinMaintError):
-                luks_mapper_name = _luks_mapper_name(root_fs_dev)
+        with contextlib.suppress(WinMaintError):
+            luks_mapper_name = _luks_mapper_name(raw_source if str(raw_source).startswith("/dev/mapper/") else root_fs_dev)
         children = node.get("children") or []
         if not children:
             raise WinMaintError(f"Cannot resolve underlying partition for LUKS device {root_fs_dev}")
@@ -835,13 +794,13 @@ def candidate_disks(root_disk=None):
     """Whole GPT disks that may host Maintenance Windows: not the live medium, readable GPT only."""
     live = {os.path.realpath(d) for d in live_medium_disks()}
     root_real = os.path.realpath(root_disk) if root_disk else None
-    lsblk_cache, out = {}, []
+    out = []
     for dev in _whole_disks():
         path = dev["path"]
         if os.path.realpath(path) in live:
             continue
         try:
-            gpt = _parse_gpt_readonly(path, lsblk_cache=lsblk_cache)
+            gpt = _parse_gpt_readonly(path)
             has_triplet = find_winmaint_triplet(gpt) is not None
         except (OSError, RuntimeError, ValueError, struct.error):
             continue
@@ -855,25 +814,22 @@ def candidate_disks(root_disk=None):
 
 # Online GPT creation, formatting, sanitization, and online reclaim
 
-def append_tail_triplet_sfdisk(disk_path, win_c_gib, win_esp_mib=WIN_ESP_MIB,
-                               win_msr_mib=WIN_MSR_MIB, is_image=False):
+def append_tail_triplet_sfdisk(disk_path, win_c_gib, is_image=False):
     """Create the 3 tail partitions in unallocated tail space via sfdisk."""
     gpt = parse_gpt_disk(disk_path)
     if find_winmaint_triplet(gpt):
         raise RuntimeError(f"{disk_path}: Maintenance Windows partitions already exist")
-    win_c_mib = int(win_c_gib) * 1024
-    need_sectors = (int(win_esp_mib) + int(win_msr_mib) + win_c_mib) * 2048
+    sizes = {"esp": WIN_ESP_MIB, "msr": WIN_MSR_MIB, "c": int(win_c_gib) * 1024}
+    need_sectors = sum(sizes.values()) * 2048
     avail, _ = locachy_storage.partition_tail(
         gpt["first_lba"], gpt["last_lba"], (p["end_lba"] for p in gpt["partitions"]), alignment=ALIGN_SECTORS)
     if avail < need_sectors:
         raise RuntimeError(
             f"{disk_path}: need {need_sectors // 2048} MiB free tail space, only {avail // 2048} MiB available"
         )
-    sizes = {"esp": int(win_esp_mib), "msr": int(win_msr_mib), "c": win_c_mib}
     script = "".join(f"size={sizes[key]}M,type={guid.upper()},name={label}\n"
                      for label, (key, guid) in WINMAINT_PARTITIONS.items())
-    cmd = ["sfdisk", "--no-reread", "--append", str(disk_path)]
-    run_cmd(cmd, input_text=script)
+    run_cmd(["sfdisk", "--no-reread", "--append", str(disk_path)], input_text=script)
     if not is_image:
         _settle_partitions(disk_path)
     new_gpt = parse_gpt_disk(disk_path)
@@ -892,14 +848,9 @@ def format_winmaint_esp_and_msr(disk_path, triplet, is_image=False):
         mkfs.append(partition_child(disk_path, esp["partn"]))
         msr_target, mode, offset = partition_child(disk_path, msr["partn"]), "wb", 0
     run_cmd(mkfs)
-    zero_chunk = b"\x00" * (1024 * 1024)
     with open(msr_target, mode) as f:
-        if offset:
-            f.seek(offset)
-        rem = msr["sectors"] * SECTOR_SIZE
-        for pos in range(0, rem, len(zero_chunk)):
-            f.write(zero_chunk[:min(rem - pos, len(zero_chunk))])
-        f.flush()
+        f.seek(offset)
+        f.write(bytes(msr["sectors"] * SECTOR_SIZE))  # WIN_MSR_MIB of zeros
 
 
 def esp_boot_files(device, *, offset_bytes=0, strip_fallback=False) -> dict[str, bool | list[str] | None]:
@@ -951,13 +902,12 @@ def reclaim_tail_triplet(disk_path, state, is_image=False, grow_root=True, root_
     grew_root = False
     if grow_root and state.get("on_root_disk"):
         root_uuid = (state.get("root_part_uuid") or "").lower()
-        root_partn = next((p["partn"] for p in gpt["partitions"]
-                           if p["partn"] not in managed and root_uuid and p["part_guid"].lower() == root_uuid), None)
-        if root_partn is None and root_info is not None and root_info["disk"] == str(disk_path):
-            root_partn = root_info["partn"]
-        rpart = next((p for p in gpt["partitions"] if p["partn"] == root_partn), None) if root_partn is not None else None
+        others = [p for p in gpt["partitions"] if p["partn"] not in managed]
+        rpart = next((p for p in others if root_uuid and p["part_guid"].lower() == root_uuid), None)
+        if rpart is None and root_info is not None and root_info["disk"] == str(disk_path):
+            rpart = next((p for p in others if p["partn"] == root_info["partn"]), None)
         if rpart and rpart["end_lba"] < esp_start and (esp_start - rpart["end_lba"]) <= 2 * ALIGN_SECTORS:
-            run_cmd(["sfdisk", "--no-reread", "-N", str(root_partn), str(disk_path)], input_text=",+\n")
+            run_cmd(["sfdisk", "--no-reread", "-N", str(rpart["partn"]), str(disk_path)], input_text=",+\n")
             grew_root = True
     grow_pending = False
     if not is_image:
@@ -975,70 +925,42 @@ def reclaim_tail_triplet(disk_path, state, is_image=False, grow_root=True, root_
 
 # Windows unattended seed generator (autounattend.xml + Layer-4 shutdown hook)
 
-AUTOUNATTEND_XML = """<?xml version="1.0" encoding="utf-8"?>
-<unattend xmlns="urn:schemas-microsoft-com:unattend"
-          xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-  <settings pass="windowsPE">
-    <component name="Microsoft-Windows-Setup"
+def _unattend_pass(name, component, body="", reg=()):
+    """One settings pass of autounattend.xml: BODY, then a `reg add` for each REG_DWORD (key, value name, data) of REG."""
+    commands = "".join(f"""        <RunSynchronousCommand wcm:action="add">
+          <Order>{order}</Order>
+          <Path>reg add {key} /v {value} /t REG_DWORD /d {data} /f</Path>
+        </RunSynchronousCommand>
+""" for order, (key, value, data) in enumerate(reg, 1))
+    if commands:
+        body += f"      <RunSynchronous>\n{commands}      </RunSynchronous>\n"
+    return f"""  <settings pass="{name}">
+    <component name="Microsoft-Windows-{component}"
                processorArchitecture="amd64"
                publicKeyToken="31bf3856ad364e35"
                language="neutral"
                versionScope="nonSxS">
-      <UserData>
+{body}    </component>
+  </settings>
+"""
+
+
+AUTOUNATTEND_XML = """<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend"
+          xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+""" + _unattend_pass("windowsPE", "Setup", """      <UserData>
         <AcceptEula>true</AcceptEula>
         <ProductKey>
           <WillShowUI>OnError</WillShowUI>
         </ProductKey>
       </UserData>
-      <RunSynchronous>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>1</Order>
-          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path>
-        </RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>2</Order>
-          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path>
-        </RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>3</Order>
-          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path>
-        </RunSynchronousCommand>
-      </RunSynchronous>
-    </component>
-  </settings>
-  <settings pass="specialize">
-    <component name="Microsoft-Windows-Deployment"
-               processorArchitecture="amd64"
-               publicKeyToken="31bf3856ad364e35"
-               language="neutral"
-               versionScope="nonSxS">
-      <RunSynchronous>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>1</Order>
-          <Path>reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>
-        </RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>2</Order>
-          <Path>reg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\BitLocker /v PreventDeviceEncryption /t REG_DWORD /d 1 /f</Path>
-        </RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>3</Order>
-          <Path>reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f</Path>
-        </RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>4</Order>
-          <Path>reg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation /v RealTimeIsUniversal /t REG_DWORD /d 1 /f</Path>
-        </RunSynchronousCommand>
-      </RunSynchronous>
-    </component>
-  </settings>
-  <settings pass="oobeSystem">
-    <component name="Microsoft-Windows-Shell-Setup"
-               processorArchitecture="amd64"
-               publicKeyToken="31bf3856ad364e35"
-               language="neutral"
-               versionScope="nonSxS">
-      <OOBE>
+""", [(r"HKLM\SYSTEM\Setup\LabConfig", value, 1) for value in ("BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck")]
+) + _unattend_pass("specialize", "Deployment", reg=(
+    (r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE", "BypassNRO", 1),
+    (r"HKLM\SYSTEM\CurrentControlSet\Control\BitLocker", "PreventDeviceEncryption", 1),
+    (r'"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power"', "HiberbootEnabled", 0),
+    (r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation", "RealTimeIsUniversal", 1),
+)) + _unattend_pass("oobeSystem", "Shell-Setup", """      <OOBE>
         <HideEULAPage>true</HideEULAPage>
         <HideLocalAccountScreen>false</HideLocalAccountScreen>
         <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
@@ -1054,10 +976,7 @@ AUTOUNATTEND_XML = """<?xml version="1.0" encoding="utf-8"?>
           <RequiresUserInput>false</RequiresUserInput>
         </SynchronousCommand>
       </FirstLogonCommands>
-    </component>
-  </settings>
-</unattend>
-"""
+""") + "</unattend>\n"
 
 POSTINSTALL_CMD = r"""@echo off
 setlocal
@@ -1478,40 +1397,33 @@ def build_seed_image(output_path, virtio_iso=None, virtio_os="w11", *, drivers_o
         if drivers_only or virtio_iso:
             if virtio_os not in VIRTIO_OS_CHOICES:
                 raise RuntimeError(f"--virtio-os must be one of {', '.join(VIRTIO_OS_CHOICES)}")
-            src, tree = Path(virtio_iso), td_path / "_iso"
+            tree = td_path / "_iso"
             rels = {name: f"{name}/{virtio_os}/amd64" for name in VIRTIO_SEED_DRIVERS}
-            if src.is_dir():
-                tree = src
-            else:
-                tree.mkdir()
-                # Real virtio-win ISOs deduplicate identical files across directories as
-                # ISO-9660 shared-extent hard links. Extract targets alongside links in one pass.
-                entries, links = [], {}
-                for line in run_cmd(["bsdtar", "-tvf", str(src)]).stdout.splitlines():
-                    parts = line.split(None, 8)
-                    if len(parts) < 9:
-                        continue
-                    rest = parts[8]
-                    if " link to " in rest:
-                        name, links[name] = rest.rsplit(" link to ", 1)
-                    else:
-                        name = rest.split(" -> ", 1)[0]
-                    entries.append(name)
-                prefixes = tuple(rel.lower() + "/" for rel in rels.values())
-                wanted = [e for e in entries if not e.endswith("/") and e.lstrip("./").lower().startswith(prefixes)]
-                if not wanted:
-                    raise RuntimeError(f"{virtio_iso} has no {virtio_os}/amd64 viostor or NetKVM folders (use --virtio-os)")
-                to_extract, seen = [], set()
-                for cur in wanted:
-                    chain = [cur]
-                    while cur in links and links[cur] not in seen:
-                        cur = links[cur]
-                        chain.append(cur)
-                    for item in reversed(chain):
-                        if item not in seen:
-                            seen.add(item)
-                            to_extract.append(item)
-                run_cmd(["bsdtar", "--no-same-permissions", "-xf", str(src), "-C", str(tree), *to_extract])
+            tree.mkdir()
+            # Real virtio-win ISOs deduplicate identical files across directories as
+            # ISO-9660 shared-extent hard links. Extract targets alongside links in one pass.
+            entries, links = [], {}
+            for line in run_cmd(["bsdtar", "-tvf", str(virtio_iso)]).stdout.splitlines():
+                parts = line.split(None, 8)
+                if len(parts) < 9:
+                    continue
+                rest = parts[8]
+                if " link to " in rest:
+                    name, links[name] = rest.rsplit(" link to ", 1)
+                else:
+                    name = rest.split(" -> ", 1)[0]
+                entries.append(name)
+            prefixes = tuple(rel.lower() + "/" for rel in rels.values())
+            wanted = [e for e in entries if not e.endswith("/") and e.lstrip("./").lower().startswith(prefixes)]
+            if not wanted:
+                raise RuntimeError(f"{virtio_iso} has no {virtio_os}/amd64 viostor or NetKVM folders (use --virtio-os)")
+            to_extract = {}  # an ordered set: every link comes after the entry it links to
+            for cur in wanted:
+                chain = [cur]
+                while (cur := links.get(cur)) is not None and cur not in to_extract:
+                    chain.append(cur)
+                to_extract.update(dict.fromkeys(reversed(chain)))
+            run_cmd(["bsdtar", "--no-same-permissions", "-xf", str(virtio_iso), "-C", str(tree), *to_extract])
             for name, rel in rels.items():
                 cur = tree
                 for component in rel.lower().split("/"):
@@ -1621,24 +1533,21 @@ def detach_vm_disk():
     """Unmap DM_DEV and free the loop devices of the virtual GPT (winmaint_lock held). The loops
     are found from their backing files, so a disk a killed VM left behind is freed as well."""
     errors = []
-    if vm_attached():
-        res = run_cmd(["dmsetup", "remove", DM_NAME], check=False)
+
+    def attempt(*cmd):
+        res = run_cmd([*cmd], check=False)
         if res.returncode != 0:
-            errors.append(f"dmsetup remove {DM_NAME}: {locachy_sys.command_detail(res)}")
-    if not errors:
-        for img in (HEAD_IMG, TAIL_IMG):
-            if not img.exists():
-                continue
-            res = run_cmd(["losetup", "--associated", str(img)], check=False)
-            if res.returncode != 0:
-                errors.append(f"losetup --associated {img}: {locachy_sys.command_detail(res)}")
-                continue
-            for line in res.stdout.splitlines():
+            errors.append(f"{' '.join(cmd)}: {locachy_sys.command_detail(res)}")
+        return res.stdout if res.returncode == 0 else ""
+
+    if vm_attached():
+        attempt("dmsetup", "remove", DM_NAME)
+    for img in (HEAD_IMG, TAIL_IMG) if not errors else ():
+        if img.exists():
+            for line in attempt("losetup", "--associated", str(img)).splitlines():
                 dev = line.split(":", 1)[0].strip()
                 if re.fullmatch(r"/dev/loop[0-9]+", dev):
-                    det = run_cmd(["losetup", "--detach", dev], check=False)
-                    if det.returncode != 0:
-                        errors.append(f"losetup --detach {dev}: {locachy_sys.command_detail(det)}")
+                    attempt("losetup", "--detach", dev)
             if not errors:
                 img.unlink(missing_ok=True)
     if errors:
@@ -1662,9 +1571,8 @@ def cmd_vm(args):
             state = load_state()
             if attach and not state:
                 raise RuntimeError("Maintenance Windows is not configured (run 'locachy-winmaint create' first)")
-            attached, opened = vm_attached(), None
-            if attached:
-                opened = mapper_open_count()
+            attached = vm_attached()
+            opened = mapper_open_count() if attached else None
             if attached and opened != 0:
                 holders = opened if opened is not None else "unknown"
                 raise WinMaintError(f"{DM_DEV} is attached and open ({holders} holders): the Maintenance Windows VM is running" if attach
@@ -1698,30 +1606,26 @@ def cmd_vm(args):
                     run_cmd(["dmsetup", "create", DM_NAME], input_text=dm_linear_table(loops[0], *devs, loops[1], layout))
                     own_dm_node(uid, gid)
                     locachy_config.ensure_private_dir(STATE_DIR, mode=0o711, err_cls=WinMaintError)
-                    chown_target = None
-                    if not os.path.lexists(VM_DIR):
-                        staging = STATE_DIR / ".vm.new"
-                        locachy_sys.remove_path(staging)
-                        staging.mkdir(mode=0o700)
+                    vm_dir = VM_DIR
+                    if made := not os.path.lexists(VM_DIR):  # made aside, and renamed in once all of it is the VM's
+                        vm_dir = STATE_DIR / ".vm.new"
+                        locachy_sys.remove_path(vm_dir)
+                        vm_dir.mkdir(mode=0o700)
                         for old in LEGACY_VM_STATE:
                             if old.is_symlink():
                                 old.unlink()
                             elif os.path.lexists(old):
-                                os.rename(old, staging / old.name)
-                        chown_target = staging
-                    else:
-                        st = os.lstat(VM_DIR)
-                        if not stat.S_ISDIR(st.st_mode):
-                            raise WinMaintError(f"{VM_DIR} is not a directory")
-                        if (st.st_uid, st.st_gid) != (uid, gid):
-                            chown_target = VM_DIR
-                    if chown_target is not None:
-                        os.lchown(chown_target, uid, gid)
-                        for dirpath, dirnames, filenames in os.walk(chown_target):
+                                os.rename(old, vm_dir / old.name)
+                    st = os.lstat(vm_dir)
+                    if not stat.S_ISDIR(st.st_mode):
+                        raise WinMaintError(f"{VM_DIR} is not a directory")
+                    if made or (st.st_uid, st.st_gid) != (uid, gid):
+                        os.lchown(vm_dir, uid, gid)
+                        for dirpath, dirnames, filenames in os.walk(vm_dir):
                             for name in dirnames + filenames:
                                 os.lchown(os.path.join(dirpath, name), uid, gid)
-                        if chown_target != VM_DIR:
-                            os.rename(chown_target, VM_DIR)
+                    if made:
+                        os.rename(vm_dir, VM_DIR)
                     locachy_sys.remove_path(RUN_DIR)
                     RUN_DIR.mkdir(mode=0o700, parents=True)
                     os.lchown(RUN_DIR, uid, gid)
@@ -1854,9 +1758,7 @@ def cmd_vm(args):
 def cmd_status(args):
     state = load_state()
     plan_armed, attached = SHRINK_PLAN_FILE.is_file(), vm_attached()
-    opened = None
-    if attached and is_root():
-        opened = mapper_open_count()
+    opened = mapper_open_count() if attached and is_root() else None
     in_use = opened > 0 if opened is not None else None
     # lock_held: a disk operation runs, or the VM disk is attached and not known to be idle.
     locked = is_lock_held() or (attached and in_use is not False)

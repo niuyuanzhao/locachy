@@ -87,7 +87,8 @@ struct wl_capture {
 };
 
 /* A capture of source (consumed) into into: one frame, or (live) a frame
- * each time one is asked for. No copier or source: done at once. */
+ * each time one is asked for; ops always, with its tag. No copier or source:
+ * done at once. */
 void wl_capture_start(struct wl_capture *c, struct ext_image_copy_capture_manager_v1 *copier, struct wl_shm *shm,
                       struct ext_image_capture_source_v1 *source, struct wl_image *into, int live, void *ctx,
                       const struct wl_capture_ops *ops);

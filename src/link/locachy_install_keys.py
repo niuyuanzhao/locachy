@@ -86,13 +86,22 @@ def ensure_alhp_keyring(keyrings_dir, *, work_dir=None, net=None) -> bool:
 
 
 def prepare_preflight_keyring(directory, level):
-    """Build a disposable gpgdir verifying Arch, CachyOS and (when needed) ALHP repo DBs."""
+    """Build a disposable gpgdir verifying the repositories of level's architecture: Arch,
+    CachyOS and (when needed) ALHP, or its architecture's keyrings where CachyOS has none."""
+    info = lsys.arch_info(level=level)
     gnupg = directory / "gnupg"
     gnupg.mkdir(mode=0o700)
     run_pk = lambda args, timeout=120: subprocess.run(
         ["pacman-key", "--gpgdir", str(gnupg), *args], check=True, capture_output=True, text=True, timeout=timeout)
     try:
         run_pk(["--init"])
+        if not info["has_cachyos"]:
+            for name in info["keyrings"]:
+                keyring = Path(f"/usr/share/pacman/keyrings/{name}.gpg")
+                if not keyring.is_file():
+                    raise RuntimeError(f"{keyring} is missing; install it with: sudo pacman -S {name}-keyring")
+                run_pk(["--populate", name], timeout=180)
+            return gnupg
         run_pk(["--populate", "archlinux"], timeout=180)
         cachyos_gpg = Path("/usr/share/pacman/keyrings/cachyos.gpg")
         if cachyos_gpg.is_file() and cachyos_gpg.stat().st_size > 0:
@@ -114,7 +123,7 @@ def prepare_preflight_keyring(directory, level):
                                        for line in r.stdout.splitlines()):
                 raise RuntimeError(f"the keyserver gave another key than {CACHYOS_SIGNING_KEY}; not trusted")
             run_pk(["--lsign-key", CACHYOS_SIGNING_KEY])
-        if level != "x86-64":
+        if info["has_alhp"] and level != info["default_level"]:
             keyrings = directory / "keyrings"
             ensure_alhp_keyring(keyrings, work_dir=directory)
             run_pk(["--populate-from", str(keyrings), "--populate", "alhp"])
@@ -160,20 +169,22 @@ def cachyos_mirror_bases(repos):
 
 def query_view(source, directory, level, cpu, sections):
     """Fresh metadata in the same repository order as make-root, never -Sy on the live DB."""
+    info = lsys.arch_info(level=level)
     gnupg = prepare_preflight_keyring(directory, level)
     link_dir = Path(source) / "link"
     repos = lsys.load_helper("locachy-repos", extra_dirs=(link_dir,))
     mirrors = directory / "mirrors"
     mirrors.mkdir()
     cachyos_bases = None
-    for name in ("mirrorlist", "cachyos-mirrorlist", "cachyos-v3-mirrorlist", "cachyos-v4-mirrorlist", "alhp-mirrorlist"):
+    # The distribution's own list first: without it nothing is fetched for the others.
+    for name in sorted(repos.mirror_list_names(level), key=lambda name: name != "mirrorlist"):
         path = Path("/etc/pacman.d") / name
         if path.is_file() and any(s.startswith("Server") for s in path.read_text().splitlines()):
             text = path.read_text().replace("$arch_v3", "x86_64_v3").replace("$arch_v4", "x86_64_v4")
         elif name == "mirrorlist":
             raise ValueError("the live system has no Arch mirror list")
         elif name == "alhp-mirrorlist":
-            if level == "x86-64":
+            if level == info["default_level"]:
                 continue
             print("Installation key preflight: no usable local ALHP mirror list; fetching upstream.", file=sys.stderr)
             text = repos.alhp_upstream()
@@ -191,7 +202,8 @@ def query_view(source, directory, level, cpu, sections):
             text = "\n".join(servers) + "\n"
         (mirrors / name).write_text(text)
     config = directory / "pacman.conf"
-    conf_text = repos.config(level, cpu, str(mirrors), {"repo_" + s: "1" if s in sections else "0" for s in repos.SECTIONS})
+    conf_text = repos.config(level, cpu, str(mirrors),
+                             {"repo_" + s: "1" if s in sections else "0" for s in info["repo_sections"]})
     if "\n[options]\n" not in conf_text:
         raise RuntimeError("locachy-repos produced a pacman.conf without an [options] section")
     config.write_text(conf_text.replace("\n[options]\n", f"\n[options]\nGPGDir = {gnupg}\n", 1))
@@ -313,7 +325,7 @@ if __name__ == "__main__":
     elif len(sys.argv) == 4 and sys.argv[1] == "bootstrap-keyring":
         try:
             print(prepare_preflight_keyring(Path(sys.argv[2]), sys.argv[3]))
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             raise SystemExit(f"locachy_install_keys.py: {error}")
     else:
         raise SystemExit(USAGE)

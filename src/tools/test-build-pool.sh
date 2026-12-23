@@ -66,8 +66,20 @@ slots=$(python3 -I "$src/link/locachy_transaction.py" build-slots "$dir")
     pool_open "$dir/own"
     pool_run probe sh -c 'echo "$MAKEFLAGS"'
     pool_wait 2>"$dir/own.out"
-    [ "$(cat "$dir/own.out")" = "-j$slots --jobserver-auth=fifo:$dir/own/jobserver" ]
+    # The size follows the memory free at that moment: between the two asked here.
+    after=$(python3 -I "$src/link/locachy_transaction.py" build-slots "$dir")
+    made=$(sed -n "s|^-j\([0-9]*\) --jobserver-auth=fifo:$dir/own/jobserver\$|\1|p" "$dir/own.out")
+    [ -n "$made" ] && [ "$made" -ge "$((slots < after ? slots : after))" ] && [ "$made" -le "$((slots > after ? slots : after))" ]
 )
 check "with none given, a jobserver of build-slots's size ($slots) is made and handed on" "[ $? = 0 ]"
+
+# arch-chroot (an installation, a repair) mounts no cgroup tree: not a limit of one job.
+blind='mount -t tmpfs none /sys/fs/cgroup && exec python3 -I "$0" build-slots "$1"'
+if unshare --user --map-root-user --mount true 2>/dev/null; then
+    hidden=$(unshare --user --map-root-user --mount sh -c "$blind" "$src/link/locachy_transaction.py" "$dir")
+    check "without a cgroup tree the CPUs and the memory still count ($hidden of $slots)" "[ \"$hidden\" -gt 1 ] || [ $slots -le 1 ]"
+else
+    echo "SKIP no user namespace here: the pool without a cgroup tree is not tried"
+fi
 
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; exit 1; }

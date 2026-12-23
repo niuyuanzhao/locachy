@@ -15,6 +15,11 @@
 set -euo pipefail
 
 SRC=$(cd "$(dirname "$0")/.." && pwd)
+offered=$(python3 -IB "$SRC/link/locachy_sys.py" arch has_winmaint)
+if [ "$offered" != 1 ]; then
+    echo "SKIP: Maintenance Windows is for x86-64 machines only (link/locachy_sys.py, has_winmaint); this one is $(uname -m)"
+    exit 77
+fi
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/test-winmaint.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
@@ -3089,6 +3094,7 @@ static int has_label(const char *dev, off_t offset, const char *label) {{
 static int block_matches(const char *dev, off_t offset, const char *sig, int label) {{
     return label ? has_label(dev, offset, sig) : has_signature(dev, offset, sig);
 }}
+static int swap_matches(const char *dev, const char *sig) {{ return block_matches(dev, 0, sig, 0); }}
 static void each_block_dev(int (*fn)(const char *)) {{
     /* Deliberately enumerate p4 (Windows ESP) BEFORE p1 (LOCachy ESP)! */
     fn("/dev/nvme0n1p4");

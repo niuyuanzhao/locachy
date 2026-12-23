@@ -7,7 +7,7 @@ Windows partition triplet at the tail of the disk (or on a chosen secondary
 disk). It is designed for occasional vendor firmware updaters, hardware
 diagnostics, and Windows-only utilities without turning the machine into a
 fragile dual-boot setup or weakening LOCachy's Secure Boot and TPM disk
-sealing.
+sealing. It is for x86-64 only ([ARCHITECTURES.md](ARCHITECTURES.md)).
 
 ## Partition layout
 
@@ -556,4 +556,4 @@ test user with stub `qemu-system-x86_64` and `swtpm`: both run as that uid,
 QEMU with `-sandbox`, and `vm` refuses root and an unattached disk. Real QEMU
 11.1.2 with KVM accepts the argv with `-sandbox`. Not run: a real `vm-attach`
 (root, `dmsetup`, udev permissions on `/dev/dm-N`) and a GTK display under
-`spawn=deny`; both are UNVERIFIED and are acceptance items for the devsim VM.
+`spawn=deny`; both are unverified.

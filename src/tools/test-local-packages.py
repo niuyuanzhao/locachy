@@ -30,6 +30,7 @@ loader.exec_module(pkg)
 import locachy_upstream
 ON_HOST_ROOT = pkg.on_host_root
 REPO_URL = pkg.repo_url
+OWN = pkg.lsys.assume_installed_args()  # as this machine's architecture has them (test-build-matrix.py)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 
 
@@ -880,7 +881,7 @@ class LocalPackages(unittest.TestCase):
         self.assertEqual(pkg.apply_target("host", rows), 0)
         # Not -Syu: the checked databases as the stack resolves them, then -Su on them.
         self.assertEqual(calls[0], "publish the checked databases")
-        self.assertEqual(calls[1], (["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"], True))
+        self.assertEqual(calls[1], (["pacman", "-Su", "--noconfirm", *OWN], True))
         self.assertEqual(calls[2][0], [pkg.BUILD_TOOL, "-i", "-r", "--local", "labwc-locachy"])
 
     def test_unpublished_databases_stop_the_host_update_before_pacman(self):
@@ -910,7 +911,7 @@ class LocalPackages(unittest.TestCase):
         rows = [("host", "local", "labwc-locachy", "0.20.2-1.1", "patch changed")]
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(pkg.apply_target("host", rows), 1)
-        self.assertEqual(calls, [["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]])
+        self.assertEqual(calls, [["pacman", "-Su", "--noconfirm", *OWN]])
 
     def test_disappeared_recipe_stays_local_in_plan_and_info(self):
         self.record()
@@ -1364,8 +1365,8 @@ class LocalPackages(unittest.TestCase):
         calls, queries, result = self.apply_host(rows)
         self.assertEqual(result, 0)
         # The host update first, then the leaf through sync's own repository path.
-        self.assertEqual(calls, [["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
-                                 ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "sof-firmware"]])
+        self.assertEqual(calls, [["pacman", "-Su", "--noconfirm", *OWN],
+                                 ["pacman", "-S", "--needed", "--noconfirm", *OWN, "sof-firmware"]])
         self.assertEqual(self.published, ["published"])
         # A Vulkan driver is installed (pacman -T): none is added.
         # The query reads the configuration the stack reads (and its view, once checked).
@@ -1382,17 +1383,17 @@ class LocalPackages(unittest.TestCase):
         self.assertFalse(any(r[1] == "missing" for r in pkg.plan()))
         calls, queries, result = self.apply_host([("host", "repo", "base", "1", "2")])
         self.assertEqual(result, 0)
-        self.assertEqual(calls, [["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]])
+        self.assertEqual(calls, [["pacman", "-Su", "--noconfirm", *OWN]])
         self.assertEqual(queries, [])
         # Planned, then no longer declared (removed) or already installed: left alone.
         rows = [("host", "missing", "sof-firmware", "", "declared, not installed")]
         calls, queries, result = self.apply_host(rows)
         self.assertEqual(result, 0)
-        self.assertEqual((calls, queries), ([["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]], []))
+        self.assertEqual((calls, queries), ([["pacman", "-Su", "--noconfirm", *OWN]], []))
         self.manifest.write_text("labwc-locachy\nsof-firmware\n")
         self.host["sof-firmware"] = "1"
         calls, queries, result = self.apply_host(rows)
-        self.assertEqual((calls, queries, result), ([["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]], [], 0))
+        self.assertEqual((calls, queries, result), ([["pacman", "-Su", "--noconfirm", *OWN]], [], 0))
 
     def test_prepared_host_installs_missing_leaf_only_after_its_transaction(self):
         (self.recipe / "upstream.json").write_text('{"schema":1}\n')
@@ -1404,7 +1405,7 @@ class LocalPackages(unittest.TestCase):
         calls, queries, result = self.apply_host(rows)
         self.assertEqual(result, 0)
         self.assertEqual(done + calls, ["prepared",
-                                        ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "sof-firmware"]])
+                                        ["pacman", "-S", "--needed", "--noconfirm", *OWN, "sof-firmware"]])
         del self.host["sof-firmware"]
         self.patch("install_prepared_host", lambda reference, recipes: False)
         calls, queries, result = self.apply_host(rows)

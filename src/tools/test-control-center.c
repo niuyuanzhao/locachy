@@ -2,8 +2,9 @@
  * rc.conf control_center_items parsing/formatting, hardware/config visibility,
  * volume/brightness sliders, KDE-style volume feedback (slider release and -/+),
  * audio output dropdown, decoupled Auto-Rotate and Built-in Input toggles
- * writing rc.conf atomically, Bluetooth controls, header Edit/Close, narrow
- * clamping, and empty ("none") state. No compositor or hardware required. */
+ * writing rc.conf atomically, the Keep awake toggle and its state file,
+ * Bluetooth controls, header Edit/Close, narrow clamping, and empty ("none")
+ * state. No compositor or hardware required. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -22,11 +23,14 @@ static char fx_root[256];
 static char fx_rc[320];
 static char fx_tablet[320];
 static char fx_iio[320];
+static char fx_awake[320];
 
 #undef RC_CONF
 #define RC_CONF fx_rc
 #undef TABLET_STATE
 #define TABLET_STATE fx_tablet
+#undef KEEP_AWAKE_STATE
+#define KEEP_AWAKE_STATE fx_awake
 #undef CC_IIO_DIR
 #define CC_IIO_DIR fx_iio
 
@@ -173,12 +177,12 @@ static void memory_fonts(void)
         f->loaded = 1;
         f->size = psf_terminus_px(k / 2);
         f->mag = 1;
-        f->w = (uint32_t)f->size / 2;
-        f->h = (uint32_t)f->size;
-        f->row_bytes = (f->w + 7) / 8;
-        f->bytes = f->row_bytes * f->h;
-        f->count = 256;
-        f->glyphs = blank;
+        f->psf.w = (uint32_t)f->size / 2;
+        f->psf.h = (uint32_t)f->size;
+        f->psf.row_bytes = (f->psf.w + 7) / 8;
+        f->psf.bytes = f->psf.row_bytes * f->psf.h;
+        f->psf.count = 256;
+        f->psf.glyphs = blank;
     }
 }
 
@@ -219,6 +223,7 @@ int main(void)
     snprintf(fx_rc, sizeof fx_rc, "%s/rc.conf", fx_root);
     snprintf(fx_tablet, sizeof fx_tablet, "%s/tablet", fx_root);
     snprintf(fx_iio, sizeof fx_iio, "%s/iio", fx_root);
+    snprintf(fx_awake, sizeof fx_awake, "%s/keep-awake", fx_root);
     assert(mkdir(fx_iio, 0700) == 0);
     char accel_dir[360], accel_raw[400];
     snprintf(accel_dir, sizeof accel_dir, "%s/iio:device0", fx_iio);
@@ -227,7 +232,7 @@ int main(void)
     write_file(accel_raw, "10\n");
 
     /* 1. Item catalog parse/format round-trip and "none"/empty defaults. */
-    assert(cc_item_count() == 13);
+    assert(cc_item_count() == 14);
     assert(cc_items_parse(NULL) == CC_ITEMS_DEFAULT);
     assert(cc_items_parse("") == CC_ITEMS_DEFAULT);
     assert(cc_items_parse("   ") == CC_ITEMS_DEFAULT);
@@ -238,6 +243,9 @@ int main(void)
     char fmt[256];
     cc_items_format(sub, fmt, sizeof fmt);
     assert(strcmp(fmt, "volume rotate input settings") == 0);
+    assert((CC_ITEMS_DEFAULT & CC_ITEM_AWAKE) && cc_items_parse("awake") == CC_ITEM_AWAKE);
+    cc_items_format(CC_ITEM_AWAKE | CC_ITEM_LOCK, fmt, sizeof fmt);
+    assert(strcmp(fmt, "awake lock") == 0);
     cc_items_format(0, fmt, sizeof fmt);
     assert(strcmp(fmt, "none") == 0);
     puts("PASS Control Center catalog parse/format and default/none semantics");
@@ -249,7 +257,7 @@ int main(void)
                "tablet_disable_input=\"off\"\n"
                "internal_input=\"usb:258a:000c\"\n"
                "osk=\"tablet\"\n"
-               "control_center_items=\"volume brightness rotate input tablet osk bt lock home overview mixer net settings\"\n");
+               "control_center_items=\"volume brightness rotate input tablet osk bt awake lock home overview mixer net settings\"\n");
     snprintf(fake_bt[0].path, sizeof fake_bt[0].path, "/org/bluez/hci0/dev_AA_BB");
     snprintf(fake_bt[0].name, sizeof fake_bt[0].name, "Headphones");
     fake_bt[0].connected = 0;
@@ -329,6 +337,25 @@ int main(void)
     nlast_actions = 0;
     assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_tab->x0 + h_tab->x1) / 2, (h_tab->y0 + h_tab->y1) / 2) == 1);
     assert(cc.tablet_on == 0 && nlast_actions == 1 && last_actions[0] == CC_ACT_TABLET_TOGGLE);
+
+    /* Keep awake is process 1's: the button only asks for it, and is lit while the state file is there. */
+    const struct cc_hit *h_awake = find_hit(&cc, CC_HIT_TOGGLE_AWAKE, 0);
+    assert(h_awake && !cc.awake_on);
+    size_t awake_px = (size_t)(40 + h_awake->y0 + 3) * 800 + (size_t)(20 + h_awake->x0 + 3);
+    assert(canvas[awake_px] == theme_argb(THEME_CONTROL, 0xFF2A3C5Cu));
+    nlast_actions = 0;
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, (h_awake->x0 + h_awake->x1) / 2, (h_awake->y0 + h_awake->y1) / 2) == 1);
+    assert(!cc.awake_on && nlast_actions == 1 && last_actions[0] == CC_ACT_AWAKE_TOGGLE);
+    write_file(fx_awake, "");
+    cc_refresh(&cc, &host);
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
+    assert(cc.awake_on && find_hit(&cc, CC_HIT_TOGGLE_AWAKE, 0) == h_awake);
+    assert(canvas[awake_px] == theme_argb(THEME_ACCENT, 0xFF46669Au));
+    assert(unlink(fx_awake) == 0);
+    cc_refresh(&cc, &host);
+    cc_paint(&cc, canvas, 800, 900, 800, 20, 40, pw, ph, 120);
+    assert(!cc.awake_on && canvas[awake_px] == theme_argb(THEME_CONTROL, 0xFF2A3C5Cu));
+    puts("PASS Control Center Keep awake: in the default items, its button asks process 1 and is lit while the state file is there");
 
     /* Sliders drag smoothly and release cleanly. Volume feedback follows KDE plasma-pa:
      * one sound when the volume slider is let go (never while it is pressed or dragged),
@@ -536,6 +563,7 @@ int main(void)
     assert(find_hit(&cc, CC_HIT_TOGGLE_ROTATE, 0) && find_hit(&cc, CC_HIT_TOOL_SETTINGS, 0));
     assert(!find_hit(&cc, CC_HIT_VOL_SLIDER, 0) && !find_hit(&cc, CC_HIT_BRI_SLIDER, 0));
     assert(!find_hit(&cc, CC_HIT_TOGGLE_TABLET, 0) && !find_hit(&cc, CC_HIT_TOGGLE_BT, 0));
+    assert(!find_hit(&cc, CC_HIT_TOGGLE_AWAKE, 0));
 
     write_file(fx_rc, "control_center_items=\"none\"\n");
     cc_refresh(&cc, &host);

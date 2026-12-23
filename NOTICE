@@ -11,6 +11,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 Parts that come from other projects keep their own licenses:
   src/pkgbuilds/, src/aur-patches/  patches and build recipes for upstream
                                     packages, under those packages' licenses
+  src/machines/                     drivers taken from the Linux kernel, under
+                                    the licenses their files name (GPL-2.0)
   src/edit/queries/                 tree-sitter highlight queries, under the
                                     licenses of the projects they come from
                                     (see the LICENSE files there)

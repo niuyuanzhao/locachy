@@ -122,13 +122,10 @@ int bat_parse_charge_behaviour(const char *line,
 
     int active_count = 0, has_auto = 0, has_inhibit = 0;
     char active_tok[32] = "";
-    const char *p = line;
-    while (*p) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-        const char *start = p;
-        while (*p && *p != ' ' && *p != '\t') p++;
-        size_t len = (size_t)(p - start), tlen = len;
+    size_t len;
+    for (const char *start = line; *(start += strspn(start, " \t")); start += len) {
+        len = strcspn(start, " \t");
+        size_t tlen = len;
         const char *tok = start;
         int bracketed = start[0] == '[' || start[len - 1] == ']';
         if (bracketed) {
@@ -158,29 +155,17 @@ int bat_parse_charge_behaviour(const char *line,
     return (has_auto && has_inhibit) ? 0 : 1;
 }
 
-static int bat_read_charge_behaviour(const struct bat_device *b,
-                                     enum bat_charge_behaviour *behav_out,
-                                     char *active_out, size_t active_size)
-{
-    if (behav_out) *behav_out = BAT_BEHAV_UNKNOWN;
-    if (active_out && active_size > 0) active_out[0] = '\0';
-    if (!b || !b->name[0]) return -1;
-    char buf[256];
-    if (base_read_attr(power_supply_root(), b->name, "charge_behaviour", buf, sizeof buf) != 0)
-        return -1;
-    int rc = bat_parse_charge_behaviour(buf, behav_out, active_out, active_size);
-    if (rc < 0) errno = EINVAL;
-    return rc;
-}
-
-/* Read charge_behaviour into b's cached fields; returns the parse result.
- * strict: a list that is not controllable (1) clears the cache as an
- * unreadable one (-1) does, for callers about to act on it. */
+/* Read charge_behaviour into b's cached fields; returns the parse result, or
+ * -1 with errno (EINVAL: malformed). strict: a list that is not controllable
+ * (1) clears the cache as an unreadable one (-1) does, for callers about to
+ * act on it. */
 int bat_probe_charge_behaviour(struct bat_device *b, int strict)
 {
     enum bat_charge_behaviour bh = BAT_BEHAV_UNKNOWN;
-    char active[32] = "";
-    int rc = bat_read_charge_behaviour(b, &bh, active, sizeof active);
+    char active[32] = "", buf[256];
+    int rc = -1;
+    if (b->name[0] && base_read_attr(power_supply_root(), b->name, "charge_behaviour", buf, sizeof buf) == 0 &&
+        (rc = bat_parse_charge_behaviour(buf, &bh, active, sizeof active)) < 0) errno = EINVAL;
     int keep = rc == 0 || (rc > 0 && !strict);
     b->has_charge_behaviour = rc == 0;
     b->charge_behaviour = keep ? bh : BAT_BEHAV_UNKNOWN;
@@ -215,7 +200,8 @@ const char *bat_charge_support(const struct bat_device *b)
         ((limits.present & ~limits.valid) & (POWER_LIMIT_START | POWER_LIMIT_END)))
         return "error";
     if ((limits.valid & POWER_LIMIT_END) || b->has_charge_behaviour) return NULL;
-    int rc = bat_read_charge_behaviour(b, NULL, NULL, 0);
+    struct bat_device now = *b;
+    int rc = bat_probe_charge_behaviour(&now, 0);
     if (rc == 0) return NULL;
     return rc > 0 || errno == ENOENT ? "unsupported" : "error";
 }
@@ -311,7 +297,8 @@ int bat_same_identity(const struct bat_device *a, const struct bat_device *b)
     return !strcmp(a->vendor, b->vendor) && !strcmp(a->model, b->model) && !strcmp(a->serial, b->serial);
 }
 
-struct bat_live_scan {
+/* A device list being filled: from the live entries of root, then from .meta files. */
+struct bat_fill {
     const char *root;
     struct bat_device *devs;
     int count, max;
@@ -320,7 +307,7 @@ struct bat_live_scan {
 
 static void bat_scan_visit(const char *name, const struct power_supply_pack *p, void *arg)
 {
-    struct bat_live_scan *s = arg;
+    struct bat_fill *s = arg;
     if (s->count >= s->max) return;
     const char *root = s->root;
     struct bat_device *b = &s->devs[s->count++];
@@ -376,12 +363,13 @@ static void bat_scan_visit(const char *name, const struct power_supply_pack *p, 
     if (!tok[0][0] && !tok[1][0] && !tok[2][0]) {
         snprintf(b->pack_id, sizeof b->pack_id, "%s", b->name);
     } else {
-        char tail[64];
+        char tail[64], id[sizeof tok + sizeof tail]; /* longer than pack_id, which cuts it */
         if (tok[2][0]) snprintf(tail, sizeof tail, "%s", tok[2]);
         else if (b->energy_design_wh > 0.5) snprintf(tail, sizeof tail, "%dWh_%s", (int)(b->energy_design_wh + 0.5), b->name);
         else snprintf(tail, sizeof tail, "%s", b->name);
-        snprintf(b->pack_id, sizeof b->pack_id, "%s%s%s%s%s", tok[0], tok[0][0] && tok[1][0] ? "_" : "",
+        snprintf(id, sizeof id, "%s%s%s%s%s", tok[0], tok[0][0] && tok[1][0] ? "_" : "",
                  tok[1], tok[0][0] || tok[1][0] ? "_" : "", tail);
+        base_copy_z(b->pack_id, sizeof b->pack_id, id);
         if (!bat_safe_name(b->pack_id)) snprintf(b->pack_id, sizeof b->pack_id, "%s", b->name);
     }
 }
@@ -390,7 +378,7 @@ static void bat_scan_visit(const char *name, const struct power_supply_pack *p, 
 int bat_scan_live(struct bat_device *devs, int max, struct power_supply_ac *ac)
 {
     struct power_supply_snapshot snap;
-    struct bat_live_scan s = { power_supply_root(), devs, 0, max, bat_now_ts() };
+    struct bat_fill s = { power_supply_root(), devs, 0, max, bat_now_ts() };
     unsigned flags = POWER_SCAN_PACKS | POWER_SCAN_PERIPHERALS | POWER_SCAN_RAW | POWER_SCAN_DESIGN |
                      (ac ? POWER_SCAN_AC_TELEMETRY : 0u);
     int rc = power_supply_snapshot(s.root, flags, &snap, bat_scan_visit, &s);
@@ -457,16 +445,10 @@ void bat_each_meta(int (*fn)(const struct bat_device *b, int inserted, void *arg
     closedir(hd);
 }
 
-struct bat_meta_scan {
-    struct bat_device *devs;
-    int count, max;
-    int64_t now_ts;
-};
-
 /* bat_scan's visitor: a removed pack seen within BAT_KEEP_SECONDS and not live. */
 static int bat_scan_add_offline(const struct bat_device *saved, int inserted, void *arg)
 {
-    struct bat_meta_scan *s = arg;
+    struct bat_fill *s = arg;
     (void)inserted;
     if (!(s->now_ts >= 946684800LL && saved->last_seen_ts > 0 &&
           s->now_ts - saved->last_seen_ts > BAT_KEEP_SECONDS)) {
@@ -481,7 +463,7 @@ static int bat_scan_add_offline(const struct bat_device *saved, int inserted, vo
  * packs from .meta files in the history directory that are not inserted. */
 int bat_scan(struct bat_device *devs, int max, struct power_supply_ac *ac)
 {
-    struct bat_meta_scan s = { devs, bat_scan_live(devs, max, ac), max, bat_now_ts() };
+    struct bat_fill s = { NULL, devs, bat_scan_live(devs, max, ac), max, bat_now_ts() };
     if (s.count < max) bat_each_meta(bat_scan_add_offline, &s);
     if (s.count > 1) qsort(devs, (size_t)s.count, sizeof devs[0], bat_cmp_devices);
     return s.count;

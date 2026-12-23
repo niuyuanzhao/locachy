@@ -71,6 +71,7 @@ static int block_matches(const char *dev, off_t offset, const char *sig, int lab
     (void)dev; (void)offset;
     return label ? 1 : !strcmp(sig, image ? "S1SUSPEND" : "SWAPSPACE2");
 }
+static int swap_matches(const char *dev, const char *sig) { return block_matches(dev, 0, sig, 0); }
 static int is_mapper(const char *dev, const char *name) { (void)dev; (void)name; return 1; }
 static int fixture_stat(const char *dev, struct stat *st) {
     (void)dev; st->st_rdev = makedev(253, 0); return 0;

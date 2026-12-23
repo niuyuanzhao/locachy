@@ -96,24 +96,20 @@ struct dir_stamp {
     int exists;
     dev_t dev;
     ino_t ino;
-    time_t mtime_sec;
-    long mtime_nsec;
-    time_t ctime_sec;
-    long ctime_nsec;
+    struct timespec mtime, ctime;
 };
 
 static struct dir_stamp make_stamp(const struct stat *st)
 {
-    return (struct dir_stamp){ 1, st->st_dev, st->st_ino,
-        st->st_mtim.tv_sec, st->st_mtim.tv_nsec, st->st_ctim.tv_sec, st->st_ctim.tv_nsec };
+    return (struct dir_stamp){ 1, st->st_dev, st->st_ino, st->st_mtim, st->st_ctim };
 }
 
 static int stamp_same(const struct dir_stamp *a, const struct dir_stamp *b)
 {
     return a->exists == b->exists && (!a->exists ||
            (a->dev == b->dev && a->ino == b->ino &&
-            a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
-            a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec));
+            a->mtime.tv_sec == b->mtime.tv_sec && a->mtime.tv_nsec == b->mtime.tv_nsec &&
+            a->ctime.tv_sec == b->ctime.tv_sec && a->ctime.tv_nsec == b->ctime.tv_nsec));
 }
 
 /* A stamp taken within the last two seconds cannot show a later change made in
@@ -121,7 +117,7 @@ static int stamp_same(const struct dir_stamp *a, const struct dir_stamp *b)
 static int stamp_racy(const struct dir_stamp *s)
 {
     time_t now = time(NULL);
-    return s->exists && (s->mtime_sec >= now - 2 || s->ctime_sec >= now - 2);
+    return s->exists && (s->mtime.tv_sec >= now - 2 || s->ctime.tv_sec >= now - 2);
 }
 
 /* Cached mount table for slow-mount detection, refreshed at most every 5 s or
@@ -261,7 +257,6 @@ static int desktop_files(const char *name, char paths[][512], int max)
     struct base_container_conf c;
     int n = 0;
     const char *program = program_name(name);
-    if (max <= 0) return 0;
     if (program) {
         snprintf(paths[0], 512, OPEN_PROGRAM_DESKTOP "/%s.desktop", program);
         return 1;
@@ -299,7 +294,6 @@ static size_t desktop_next;
 
 static void base_desktop_clear(struct base_desktop_entry *e)
 {
-    if (!e) return;
     g_free(e->name);
     g_free(e->startup_wm_class);
     g_strfreev(e->mime_types);
@@ -307,11 +301,10 @@ static void base_desktop_clear(struct base_desktop_entry *e)
 }
 
 /* Result owns its strings even when the desktop entry does not have Exec. */
-static int base_desktop_load_at(int dirfd, const char *path, struct base_desktop_entry *out)
+static int base_desktop_load(const char *path, struct base_desktop_entry *out)
 {
-    if (!path || !*path || !out) { errno = EINVAL; return -1; }
     *out = (struct base_desktop_entry){ 0 };
-    int fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -1;
     struct stat st, after;
     int error = fstat(fd, &st) < 0 ? errno : !S_ISREG(st.st_mode) ? EINVAL :
@@ -427,7 +420,7 @@ static int desktop_entry(const char *name, const char *type, char *label, size_t
     int n = desktop_files(name, paths, 32);
     for (int i = 0; i < n; i++) {
         struct base_desktop_entry e;
-        if (base_desktop_load_at(AT_FDCWD, paths[i], &e) < 0) continue;
+        if (base_desktop_load(paths[i], &e) < 0) continue;
         int matches = !type || lists(e.mime_types, type);
         if (matches) snprintf(label, size, "%s", e.name && *e.name ? e.name : name);
         base_desktop_clear(&e);
@@ -488,7 +481,7 @@ int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max)
     int files = desktop_files(name, paths, 32), n = 0;
     for (int i = 0; i < files && n < max; i++) {
         struct base_desktop_entry e;
-        if (base_desktop_load_at(AT_FDCWD, paths[i], &e) < 0) continue;
+        if (base_desktop_load(paths[i], &e) < 0) continue;
         const char *slash = strrchr(paths[i], '/'), *base = slash ? slash + 1 : paths[i];
         snprintf(ids[n++], OPEN_WINDOW_ID, "%.*s", (int)(strlen(base) - 8), base);
         if (n < max && e.startup_wm_class && *e.startup_wm_class)

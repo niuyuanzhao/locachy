@@ -30,6 +30,23 @@ note() {
     [ "$1" != FAIL ] || fails=$((fails + 1))
 }
 
+# This machine's QEMU. Where its guests have no BIOS, locachy_vm.py starts each one through
+# UEFI (edk2), which the compute component does not bring. No guest runs here, only QEMU, so
+# there a copy of link/ also finds an empty image, used when no firmware is installed.
+qemu=$(python3 -IB "$src/link/locachy_sys.py" arch qemu_bin)
+bios=$(python3 -IB -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import locachy_sys, locachy_vm
+print(int(locachy_vm.GUESTS[locachy_sys.arch_info()["arch"]]["bios"]))' "$src/link")
+tree=$src
+if [ "$bios" = 0 ]; then
+    tree=$run/tree
+    mkdir "$tree"
+    cp -a "$src/link" "$tree/link"
+    head -c 1048576 /dev/zero >"$run/uefi.fd"
+    printf '\nGUESTS[locachy_sys.arch_info()["arch"]]["code"] += ("%s",)\n' "$run/uefi.fd" >>"$tree/link/locachy_vm.py"
+fi
+
 cat >"$out/driver.py" <<'PYEOF'
 from concurrent.futures import ThreadPoolExecutor
 import errno
@@ -2198,6 +2215,9 @@ check("serve: wildcard bind 0.0.0.0 is refused",
       wildcard.returncode != 0 and "wildcard" in wildcard.stderr, wildcard.stderr)
 
 # 6. KVM micro-VM overlay + QEMU argv generation (virtiofs is the only share transport)
+# This machine's QEMU and its guests' devices (locachy_sys.py, locachy_vm.py; test-vm.py has each architecture's).
+MACHINE = _cmod.locachy_sys.arch_info()
+QEMU, GPU = MACHINE["qemu_bin"], _cmod.vm_mod.GUESTS[MACHINE["arch"]]["2d"]
 if shutil.which("qemu-img"):
     base_qcow = OUT / "base.qcow2"
     subprocess.run(["qemu-img", "create", "-f", "qcow2", str(base_qcow), "64M"], check=True, capture_output=True)
@@ -2207,7 +2227,8 @@ if shutil.which("qemu-img"):
     r_cmd = run_cli(COMPUTE, "vm", "cmd", "expvm", "--json")
     argv = json.loads(r_cmd.stdout) if r_cmd.returncode == 0 else []
     argv_s = " ".join(argv)
-    check("vm: default share backend uses virtiofs (memfd share=on + vhost-user-fs-pci) with q35, virtio disk, no display",
+    check(f"vm: default share backend uses virtiofs (memfd share=on + vhost-user-fs-pci) with {MACHINE['qemu_machine']}, "
+          "virtio disk, no display",
           "-display" in argv and "none" in argv
           and "memory-backend-memfd,id=mem,size=1024M,share=on" in argv_s
           and "memory-backend=mem" in argv_s
@@ -2226,8 +2247,8 @@ if shutil.which("qemu-img"):
                    "--net", "none")
     stub_dir = OUT / "qemu-exit-stub"
     stub_dir.mkdir(exist_ok=True)
-    (stub_dir / "qemu-system-x86_64").write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
-    os.chmod(stub_dir / "qemu-system-x86_64", 0o755)
+    (stub_dir / QEMU).write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+    os.chmod(stub_dir / QEMU, 0o755)
     old_umask = os.umask(0)
     try:
         r_st = subprocess.run(["python3", COMPUTE, "vm", "start", "startvm"], capture_output=True, text=True,
@@ -2596,13 +2617,13 @@ def after_flag(argv, flag):
 gfx_meta = {"name": "gfx", "memory_mb": 512, "cpus": 1, "overlay_disk": str(OUT / "gfx.qcow2"),
             "shares": [], "volumes": [], "cloud_init": "", "net": "none"}
 gfx = lc.vm_build_argv(gfx_meta, kvm=False, display="gtk", qmp_sock="/tmp/locachy-qmp.sock")
-check("vm-argv: display gtk adds virtio-vga, qemu-xhci, usb-tablet and the gtk backend with window-close=off",
-      after_flag(gfx, "-display") == "gtk,gl=off,window-close=off" and "virtio-vga" in gfx
+check(f"vm-argv: display gtk adds {GPU}, qemu-xhci, usb-tablet and the gtk backend with window-close=off",
+      after_flag(gfx, "-display") == "gtk,gl=off,window-close=off" and GPU in gfx
       and any(a.startswith("qemu-xhci") for a in gfx) and any(a.startswith("usb-tablet") for a in gfx),
       str(gfx))
 sdl = lc.vm_build_argv(gfx_meta, kvm=False, display="sdl")
 check("vm-argv: display sdl is the sdl backend with window-close=off",
-      after_flag(sdl, "-display") == "sdl,gl=off,window-close=off" and "virtio-vga" in sdl, str(sdl))
+      after_flag(sdl, "-display") == "sdl,gl=off,window-close=off" and GPU in sdl, str(sdl))
 check("vm-argv: -name is the window tag locachy-compute[NAME]",
       after_flag(gfx, "-name") == "locachy-compute[gfx]" and after_flag(sdl, "-name") == "locachy-compute[gfx]",
       str(gfx))
@@ -2610,7 +2631,7 @@ check("vm-argv: --qmp-sock becomes unix:PATH,server=on,wait=off",
       after_flag(gfx, "-qmp") == "unix:/tmp/locachy-qmp.sock,server=on,wait=off", str(gfx))
 headless = lc.vm_build_argv(gfx_meta, kvm=False)
 check("vm-argv: headless keeps -display none, no GPU device, no memfd when no shares, default qmp.sock",
-      after_flag(headless, "-display") == "none" and "virtio-vga" not in headless
+      after_flag(headless, "-display") == "none" and GPU not in headless
       and "memory-backend-memfd" not in " ".join(headless)
       and after_flag(headless, "-qmp") == "unix:" + str(lc.compute_run() / "vm-gfx" / "qmp.sock") + ",server=on,wait=off",
       str(headless))
@@ -2666,13 +2687,14 @@ if shutil.which("qemu-img"):
           and "memory-backend=mem" in vargv_s
           and "vhost-user-fs-pci,queue-size=1024,chardev=vfs0,tag=vol-shared" in vargv_s
           and "vhost-user-fs-pci,queue-size=1024,chardev=vfs1,tag=cstore" in vargv_s
-          and "virtio-vga" in vargv
+          and GPU in vargv
           and after_flag(vargv, "-display") == "gtk,gl=off,window-close=off",
           r_vc.stdout + r_vc.stderr)
 
-    # Missing virtiofsd fails clearly before launching QEMU
+    # Missing virtiofsd fails clearly before launching QEMU (the stub: this needs none installed)
     r_novfs = run_vol_cli("vm", "run", "volvm", "--display", "none",
-                          extra_env={"LOCACHY_VIRTIOFSD": "/nonexistent/virtiofsd", "LOCACHY_COMPUTE_KVM": "0"})
+                          extra_env={"LOCACHY_VIRTIOFSD": "/nonexistent/virtiofsd", "LOCACHY_COMPUTE_KVM": "0",
+                                     "PATH": f"{stub_dir}:{vol_env.get('PATH', '')}"})
     check("vm-virtiofs: missing virtiofsd fails cleanly before launching QEMU",
           r_novfs.returncode != 0 and "LOCACHY_VIRTIOFSD" in r_novfs.stderr, r_novfs.stdout + r_novfs.stderr)
 
@@ -2720,14 +2742,14 @@ if shutil.which("qemu-img"):
     # then SIGTERM forwarding
     r_qvm = run_vol_cli("vm", "create", "qmpvm", "--disk", str(vmbase), "--memory-mb", "256", "--cpus", "1", "--net", "none")
     check("vm-run: create VM for live QEMU QMP test succeeds", r_qvm.returncode == 0, r_qvm.stderr)
-    if shutil.which("qemu-system-x86_64"):
+    if shutil.which(QEMU):
         qmp_sock = RUN / "real-qmp.sock"
         p = subprocess.Popen(
             ["python3", COMPUTE, "vm", "run", "qmpvm", "--display", "none", "--qmp-sock", str(qmp_sock)],
             env=dict(vol_env, LOCACHY_COMPUTE_KVM="0"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
-            for _ in range(100):
+            for _ in range(200):
                 if qmp_sock.exists() or p.poll() is not None:
                     break
                 time.sleep(0.05)
@@ -2820,7 +2842,7 @@ if shutil.which("qemu-img"):
             finally:
                 run_vol_cli("vm", "stop", "qmpvm")
     else:
-        print("SKIP: qemu-system-x86_64 not installed; skipping real QEMU vm run test", flush=True)
+        print(f"SKIP: {QEMU} not installed; skipping real QEMU vm run test", flush=True)
 
     # 10b. virtiofs lifecycle: stub $LOCACHY_VIRTIOFSD + QEMU shim. The sockets must exist before QEMU
     # starts, --readonly only for ro shares, and SIGTERM to vm run stops QEMU and then virtiofsd.
@@ -2856,9 +2878,10 @@ if shutil.which("qemu-img"):
         encoding="utf-8",
     )
     os.chmod(stub_vfsd, 0o755)
-    qemu_shim = shim_dir / "qemu-system-x86_64"
+    qemu_shim = shim_dir / QEMU
     qemu_shim.write_text(
         "#!/bin/sh\n"
+        "[ \"$*\" != \"-machine help\" ] || exit 0\n"  # asked where UEFI firmware is looked for
         "d=$(dirname \"$0\")\n"
         "printf '%s\\n' \"$@\" >\"$d/argv.txt\"\n"
         "present=yes\n"
@@ -2879,7 +2902,7 @@ if shutil.which("qemu-img"):
     life_env = dict(vol_env, LOCACHY_COMPUTE_KVM="0", LOCACHY_VIRTIOFSD=str(stub_vfsd),
                     PATH=f"{shim_dir}:{os.environ.get('PATH', '')}")
     for stale in shim_dir.glob("*"):
-        if stale.is_file() and stale.name != "qemu-system-x86_64":
+        if stale.is_file() and stale.name != QEMU:
             stale.unlink()
     p3 = subprocess.Popen(["python3", COMPUTE, "vm", "run", "vfsvm", "--display", "none"],
                           env=life_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -2936,7 +2959,7 @@ if shutil.which("qemu-img"):
           f"virtiofsd_terms={vfsd_term_ns} err={err3}")
 
     # Real QEMU parse check: memfd + vhost-user-fs-pci with -S -display none, stub listeners at the chardev paths
-    if shutil.which("qemu-system-x86_64"):
+    if shutil.which(QEMU):
         import threading
         parse_name = "vm-virtiofs: real qemu parses -S -display none, the memfd object and vhost-user-fs-pci with stub sockets"
         (RUN / "compute-run" / "vm-vfsvm").mkdir(parents=True, exist_ok=True)
@@ -3403,7 +3426,7 @@ if command -v ip >/dev/null && ns_error=$(unshare --user --map-root-user --net -
             ip -6 addr add fe80::42/64 dev tb-fixture nodad
             ip -6 addr add fd00::42/64 dev tb-fixture nodad
             exec python3 "$1" "$2" "$3" "$4" network
-        ' bash "$out/driver.py" "$out" "$src" "$run" >"$out/run.log" 2>&1 || logic_rc=$?
+        ' bash "$out/driver.py" "$out" "$tree" "$run" >"$out/run.log" 2>&1 || logic_rc=$?
 else
     note SKIP "compute-client: isolated tailscale0 bind -- ${ns_error:-ip is not installed}"
     if [ "$(id -u)" = 0 ]; then
@@ -3411,7 +3434,7 @@ else
         # behaves differently. Use a short fixture readable by the test uid.
         chmod 0755 "$run"
         mkdir "$run/logic" "$run/link"
-        cp -a "$src/link/." "$run/link/"
+        cp -a "$tree/link/." "$run/link/"
         cp "$out/driver.py" "$run/logic-driver.py"
         chmod -R a+rX "$run/link" "$run/logic-driver.py"
         chown 65534:65534 "$run/logic"
@@ -3419,7 +3442,7 @@ else
             python3 "$run/logic-driver.py" "$run/logic" "$run" "$run/logic" logic \
             >"$out/run.log" 2>&1 || logic_rc=$?
     else
-        python3 "$out/driver.py" "$out" "$src" "$run" logic >"$out/run.log" 2>&1 || logic_rc=$?
+        python3 "$out/driver.py" "$out" "$tree" "$run" logic >"$out/run.log" 2>&1 || logic_rc=$?
     fi
 fi
 report_driver "$out/run.log" "$logic_rc"
@@ -3443,7 +3466,7 @@ else
     rdir="$run/root"
     chmod 0755 "$run"
     mkdir -p "$rdir/etc" "$rdir/link"
-    cp -a "$src/link/." "$rdir/link/"
+    cp -a "$tree/link/." "$rdir/link/"
     op_name=$(getent passwd "$op_uid" | cut -d: -f1)
     for f in subuid subgid; do
         # Use only fixture entries, as this arm maps ownership but does not enter
@@ -3456,13 +3479,13 @@ else
         mount --bind "$1/etc/subuid" /etc/subuid
         mount --bind "$1/etc/subgid" /etc/subgid
         exec python3 "$2" "$3" "$4" "$1/run" root "$1" "$5"
-    ' bash "$rdir" "$out/driver.py" "$out" "$src" "$op_uid" >"$out/run-root.log" 2>&1 || rrc=$?
+    ' bash "$rdir" "$out/driver.py" "$out" "$tree" "$op_uid" >"$out/run-root.log" 2>&1 || rrc=$?
     report_driver "$out/run-root.log" "$rrc"
 fi
 
 if [ "${LOCACHY_TEST_ROOTLESS_PODMAN:-0}" = 1 ]; then
     erc=0
-    python3 "$out/driver.py" "$out" "$src" "$run" engine "$op_uid" >"$out/run-podman.log" 2>&1 || erc=$?
+    python3 "$out/driver.py" "$out" "$tree" "$run" engine "$op_uid" >"$out/run-podman.log" 2>&1 || erc=$?
     report_driver "$out/run-podman.log" "$erc"
 else
     note SKIP "real rootless Podman lifecycle -- set LOCACHY_TEST_ROOTLESS_PODMAN=1 only in a disposable Linux VM"
@@ -3477,15 +3500,16 @@ if [ "$uid" != 0 ]; then
     nr_run="$run/nr-run"
     nr_locked="$run/nr-locked"
     mkdir -p "$nr/compute-base/vms/nrvm" "$nr_run" "$nr/shim" "$nr_locked"
-    cat >"$nr/shim/qemu-system-x86_64" <<'SHIM'
+    cat >"$nr/shim/$qemu" <<'SHIM'
 #!/bin/sh
+[ "$*" != "-machine help" ] || exit 0 # asked where UEFI firmware is looked for
 d=$(dirname "$0")
 printf '%s\n' "$@" >"$d/argv.txt"
 trap 'printf term >"$d/term.txt"; exit 0' TERM INT
 : >"$d/ready"
 while :; do sleep 0.05; done
 SHIM
-    chmod 755 "$nr/shim/qemu-system-x86_64"
+    chmod 755 "$nr/shim/$qemu"
     python3 - "$nr" <<'PYEOF'
 import json, os, sys
 nr = sys.argv[1]
@@ -3503,7 +3527,7 @@ PYEOF
     chmod 0500 "$nr_locked"
     rc_locked=0
     env LOCACHY_COMPUTE_BASE="$nr/compute-base" LOCACHY_COMPUTE_RUN="$nr_locked" LOCACHY_COMPUTE_KVM=0 \
-        PATH="$nr/shim:$PATH" python3 "$src/link/locachy-compute" vm run nrvm >"$nr/locked.out" 2>&1 || rc_locked=$?
+        PATH="$nr/shim:$PATH" python3 "$tree/link/locachy-compute" vm run nrvm >"$nr/locked.out" 2>&1 || rc_locked=$?
     chmod 0700 "$nr_locked"
     if [ "$rc_locked" -ne 0 ] && grep -q "cannot be created by uid $uid" "$nr/locked.out"; then
         note PASS "vm-run: uid $uid refuses an unwritable run directory with a clear error"
@@ -3512,7 +3536,7 @@ PYEOF
     fi
     # Foreground run: QEMU (the shim) gets -display gtk and -qmp, SIGTERM is forwarded, the status comes back
     env LOCACHY_COMPUTE_BASE="$nr/compute-base" LOCACHY_COMPUTE_RUN="$nr_run" LOCACHY_COMPUTE_KVM=0 \
-        PATH="$nr/shim:$PATH" python3 "$src/link/locachy-compute" vm run nrvm --display gtk \
+        PATH="$nr/shim:$PATH" python3 "$tree/link/locachy-compute" vm run nrvm --display gtk \
         --qmp-sock "$run/nr-qmp.sock" >"$nr/run.out" 2>&1 &
     run_pid=$!
     i=0
@@ -3573,8 +3597,9 @@ os.chmod(os.path.join(vdir, "vm.json"), 0o600)
 open(os.path.join(vdir, "overlay.qcow2"), "wb").close()
 PYEOF
     rm -f "$nr/shim/ready" "$nr/shim/term.txt" "$nr/shim/vfs-present.txt"
-    cat >"$nr/shim/qemu-system-x86_64" <<'SHIM'
+    cat >"$nr/shim/$qemu" <<'SHIM'
 #!/bin/sh
+[ "$*" != "-machine help" ] || exit 0 # asked where UEFI firmware is looked for
 d=$(dirname "$0")
 printf '%s\n' "$@" >"$d/argv.txt"
 present=yes
@@ -3586,10 +3611,10 @@ trap 'printf term >"$d/term.txt"; exit 0' TERM INT
 : >"$d/ready"
 while :; do sleep 0.05; done
 SHIM
-    chmod 755 "$nr/shim/qemu-system-x86_64"
+    chmod 755 "$nr/shim/$qemu"
     env LOCACHY_COMPUTE_BASE="$nr/compute-base" LOCACHY_COMPUTE_RUN="$nr_run" LOCACHY_COMPUTE_KVM=0 \
         LOCACHY_VIRTIOFSD="$nr/stub-virtiofsd.py" PATH="$nr/shim:$PATH" \
-        python3 "$src/link/locachy-compute" vm run nrvfs --display none >"$nr/vfs-run.out" 2>&1 &
+        python3 "$tree/link/locachy-compute" vm run nrvfs --display none >"$nr/vfs-run.out" 2>&1 &
     vfs_pid=$!
     i=0
     while [ ! -e "$nr/shim/ready" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done

@@ -40,16 +40,10 @@
 /* Input enums on the wire (numbers): base.h's values, fixed here. */
 enum { EXTDISPLAY_PHASE_NONE, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_PHASE_END, EXTDISPLAY_PHASE_CANCEL };
 enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_SOURCE_CONTINUOUS, EXTDISPLAY_SOURCE_TOUCH };
-/* key.modifiers bits (base.h KEYS_*), key.locks bits. */
-#define EXTDISPLAY_MOD_SHIFT 1u
-#define EXTDISPLAY_MOD_CTRL  2u
-#define EXTDISPLAY_MOD_ALT   4u
-#define EXTDISPLAY_MOD_META  8u
-#define EXTDISPLAY_MOD_ALTGR 16u
+/* key.modifiers bits (base.h KEYS_*): 1 Shift, 2 Ctrl, 4 Alt, 8 Meta, 16 AltGr,
+ * 32 Caps Lock, 64 Num Lock. key.locks bits: 1 Caps Lock, 2 Num Lock. */
 #define EXTDISPLAY_MOD_CAPS  32u
-#define EXTDISPLAY_MOD_NUM   64u
 #define EXTDISPLAY_LOCK_CAPS 1u
-#define EXTDISPLAY_LOCK_NUM  2u
 
 /* Optional capabilities negotiated in hello.input and welcome.input. */
 #define EXTDISPLAY_CAP_TOUCH_NAME  "touch"

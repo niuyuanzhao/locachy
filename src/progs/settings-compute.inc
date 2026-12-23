@@ -52,19 +52,6 @@ static struct compute_catalog_entry compute_catalog[MAX_CATALOG_ITEMS];
 static int ncompute_catalog, compute_catalog_loaded;
 static char compute_catalog_err[256];
 
-/* A zero stride selects a string pointer table. Lookups and stepping use the
- * same fallback (index zero before stepping) when the current value is absent. */
-static int cycle_step(const char *cur, const void *vals, size_t stride, int n, int dir)
-{
-    if (n <= 0) return 0;
-    int i = 0;
-    for (int k = 0; k < n; k++) {
-        const char *item = stride ? (const char *)vals + (size_t)k * stride : ((const char *const *)vals)[k];
-        if (!strcmp(cur, item)) { i = k; break; }
-    }
-    return dir ? step_wrap(i, n, dir) : i;
-}
-
 static void compute_parse_status_tsv(const char *tsv)
 {
     enum { MK_STR, MK_BOOL, MK_INT, MK_POS, MK_ULL };
@@ -173,7 +160,7 @@ static int compute_run_notice(char *const argv[], const char *ok_fmt, const char
     char out[512], msg[512], bar[96], body[640];
     char *const stop[] = { LOCACHY_COMPUTE, "env", "stop", (char *)label, NULL };
     char *const *cmd = argv;
-    int rc, choice = -1, running;
+    int rc, choice = -1;
     for (;;) {
         out[0] = msg[0] = '\0';
         rc = settings_run(cmd, NULL, out, sizeof out, msg, sizeof msg, 30000, RUN_SPLIT_TRIM);
@@ -181,10 +168,9 @@ static int compute_run_notice(char *const argv[], const char *ok_fmt, const char
         if (rc != 0 && !msg[0] && out[0]) base_copy_z(msg, sizeof msg, out);
         if (rc != 0 && !msg[0]) snprintf(msg, sizeof msg, _("locachy-compute failed (exit %d) and gave no reason."), rc);
         if (cmd == stop) { if (rc != 0) break; cmd = argv; continue; }
-        running = 0;
-        for (int i = 0; rc != 0 && retry && choice < 0 && i < compute_snap.nenvs; i++)
-            if (!strcmp(compute_snap.envs[i].name, label)) running = compute_snap.envs[i].running == COMPUTE_ENV_RUNNING;
-        if (!running) break;
+        int env = rc != 0 && retry && choice < 0 ?
+                  base_text_index(compute_snap.envs, sizeof *compute_snap.envs, compute_snap.nenvs, label) : -1;
+        if (env < 0 || compute_snap.envs[env].running != COMPUTE_ENV_RUNNING) break;
         const char *btns[3] = { retry, _("View / copy message"), _("Cancel") };
         snprintf(bar, sizeof bar, _("Container '%.40s' is running"), label);
         snprintf(body, sizeof body, "%s\n\n%s", msg, _("Stopping it ends all guest sessions and processes."));
@@ -212,10 +198,9 @@ static const char *compute_storage_name(void)
 static void compute_mount_storage_action(void)
 {
     load_storage_status();
-    const char *want = compute_storage_name();
-    for (int i = 0; want[0] && i < nstorage_vols; i++)
-        if (!strcmp(storage_vols[i].name, want)) { storage_volume_action(i, 'm'); return; }
-    noticef(_("No secondary compute storage volume selected (using root disk %s)."), "/var/lib/locachy/compute");
+    int i = base_text_index(storage_vols, sizeof *storage_vols, nstorage_vols, compute_storage_name());
+    if (i >= 0) storage_volume_action(i, 'm');
+    else noticef(_("No secondary compute storage volume selected (using root disk %s)."), "/var/lib/locachy/compute");
 }
 
 static void compute_view_ssh_config(void)
@@ -666,8 +651,7 @@ struct compute_env_ctx {
 static void compute_env_set_image(struct compute_env_ctx *c, int k, const char *fetched)
 {
     if (fetched) {
-        for (int i = 0; i < compute_snap.nimages; i++)
-            if (!strcmp(compute_snap.images[i].name, fetched)) { k = i; break; }
+        k = base_text_index(compute_snap.images, sizeof *compute_snap.images, compute_snap.nimages, fetched);
         if (k < 0) { base_copy_z(c->img, sizeof c->img, fetched); return; }
     }
     c->img_idx = k;
@@ -727,10 +711,8 @@ static int compute_form_picker(int id, int key, int mods, int dir, void *arg)
         if (r->volume_kind != VOLUME_VIRTIOFS) load_compute_status();
         for (int j = 0; j < r->nvols; j++) {
             struct compute_vol_choice *vol = &r->vols[j];
-            vol->storage_idx = -1; vol->mounted = 0;
-            for (int k = 0; k < nstorage_vols; k++) if (!strcmp(storage_vols[k].name, vol->name)) {
-                vol->storage_idx = k; vol->mounted = storage_vols[k].mounted; break;
-            }
+            vol->storage_idx = base_text_index(storage_vols, sizeof *storage_vols, nstorage_vols, vol->name);
+            vol->mounted = vol->storage_idx >= 0 && storage_vols[vol->storage_idx].mounted;
         }
     } else if (r->volume_kind != VOLUME_VIRTIOFS && (key == 'r' || key == 'R')) {
         base_copy_z(v->mode, sizeof v->mode, !strcmp(v->mode, "ro") ? "rw" : "ro");
@@ -816,9 +798,8 @@ static int compute_env_submit(void *arg)
             for (int pass = 0; same && pass < 2; pass++)
                 for (int i = 0; same && i < (pass ? m : lists[k].n); i++) {
                     const char *item = pass ? parsed[i] : lists[k].items + (size_t)i * lists[k].stride;
-                    int j = 0, count = pass ? lists[k].n : m;
-                    while (j < count && strcmp(item, pass ? lists[k].items + (size_t)j * lists[k].stride : parsed[j])) j++;
-                    if (j == count) same = 0;
+                    same = (pass ? base_text_index(lists[k].items, lists[k].stride, lists[k].n, item) :
+                                   base_text_index(parsed, sizeof parsed[0], m, item)) >= 0;
                 }
             if (same) continue;
             argv[n++] = (char *)lists[k].clear;
@@ -1100,9 +1081,8 @@ static void compute_set_default(const char *name)
 
 static int compute_mgr_rebuild(struct compute_mgr_ctx *c)
 {
-    c->penv = compute_snap.nenvs > 0 ? 0 : -1;
-    for (int i = 0; compute_default_env[0] && i < compute_snap.nenvs; i++)
-        if (!strcmp(compute_snap.envs[i].name, compute_default_env)) { c->penv = i; break; }
+    c->penv = compute_snap.nenvs > 0 ?
+              cycle_step(compute_default_env, compute_snap.envs, sizeof *compute_snap.envs, compute_snap.nenvs, 0) : -1;
     compute_mgr_update_info(c);
     int n = 0;
     const struct { int kind, count; } groups[] = {

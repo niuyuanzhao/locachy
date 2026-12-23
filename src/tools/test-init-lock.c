@@ -12,7 +12,8 @@
  * The screen, keyboard, pointer and control_send stand-ins and process 1's
  * log (say, read back) take test_ names, so the base library linked beside
  * them keeps its own; the rest of the control channel is the library's. */
-#define LOCK_STATE_FILE CGROUP "/locked" /* write_locked_state's file (drives reads it), on the tmpfs */
+#define LOCK_STATE_FILE CGROUP "/locked" /* state_flag's files (drives reads this one), on the tmpfs */
+#define KEEP_AWAKE_STATE_FILE CGROUP "/keep-awake"
 #define say test_say
 #define screen_refresh test_screen_refresh
 #define screen_places test_screen_places
@@ -420,6 +421,31 @@ int main(int argc, char **argv)
     locked = 0;
     puts("PASS idleness: lock_after s after the last input with a direct program on the screen; "
          "not on the shared display, nor while locked, nor with 0 or Auto-lock off; unlocking counts as input");
+
+    /* Keep awake holds off only the idle lock: the key's and the lid's lock
+     * as always. While locked it cannot be changed, not even by the shared
+     * display, which may ask without a screen of its own. */
+    from(&home, hp, (const char *[]){ "keep-awake", "on", NULL });
+    assert(keep_awake && access(KEEP_AWAKE_STATE_FILE, F_OK) == 0);
+    active_at = base_monotonic_ms() - 2500;
+    assert(idle_lock_at() < 0 && idle_tick(base_monotonic_ms()) == 0 && !locked);
+    from(&home, hp, (const char *[]){ "lock", NULL });
+    assert(locked && only(&locker) && home.frozen && access(LOCK_STATE_FILE, F_OK) == 0);
+    from(&tasks[2].f[0], dp, (const char *[]){ "keep-awake", "off", NULL });
+    from(&tasks[2].f[0], dp, (const char *[]){ "keep-awake", "toggle", NULL });
+    assert(keep_awake && access(KEEP_AWAKE_STATE_FILE, F_OK) == 0);
+    lock_ends(0);
+    assert(!locked && keep_awake && only(&home) && access(LOCK_STATE_FILE, F_OK) != 0);
+    lock_enter(LOCK_FAIL_CLOSED);
+    assert(locked && only(&locker) && home.frozen);
+    lock_ends(0);
+    active_at = base_monotonic_ms() - 2500;
+    assert(!locked && keep_awake && idle_lock_at() < 0 && idle_tick(base_monotonic_ms()) == 0 && !locked);
+    from(&tasks[2].f[0], dp, (const char *[]){ "keep-awake", "toggle", NULL });
+    assert(!keep_awake && access(KEEP_AWAKE_STATE_FILE, F_OK) != 0 && errno == ENOENT);
+    assert(idle_lock_at() > base_monotonic_ms() && idle_tick(base_monotonic_ms()) == 0 && !locked && only(&home));
+    puts("PASS Keep awake: no idle lock while on, the key's and the lid's lock as always; unchanged while locked and "
+         "still on after; off, no lock at once");
 
     /* The lid without the lock program (lid_lock): locked all the same,
      * nothing gets the screen or the keyboard, and nothing starts the lock

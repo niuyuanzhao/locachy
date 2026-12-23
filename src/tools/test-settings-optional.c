@@ -23,6 +23,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "settings-arch-double.h"
+
 static char pacman_dir[256], modules_json[1024];
 #define PACMAN_LOCAL pacman_dir
 #define MODULES_JSON_PATH modules_json

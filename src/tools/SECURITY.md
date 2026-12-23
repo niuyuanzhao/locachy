@@ -43,7 +43,8 @@ Arch Wiki, systemd and sbctl.
   enroll-keys`, which includes sbctl's own option-ROM check (it reads the
   TPM event log in securityfs). This works only in setup mode. It runs only
   after the image the firmware starts (`EFI/locachy/locachy.efi` and
-  `EFI/BOOT/BOOTX64.EFI`) is byte-for-byte the signed one just made.
+  `EFI/BOOT/BOOTX64.EFI`, on ARM64 `BOOTAA64.EFI`) is byte-for-byte the
+  signed one just made.
   Otherwise the machine would not start once Secure Boot is on.
 - The disk binding is
   `systemd-cryptenroll --tpm2-pcrs=7 --tpm2-public-key=… --tpm2-public-key-pcrs=11 --wipe-slot=tpm2`.
@@ -146,6 +147,12 @@ Enrollment safeguards:
 - A TPM 2.0 binding made without own keys passes `--tpm2-public-key=` so
   `systemd-cryptenroll` never implicitly attaches a signed PCR 11 policy from an
   existing PCR key.
+- `enroll` and `prepare` refuse a PCR that the firmware never extends (all zeros,
+  or all ones, in every bank), and name it. Such firmware does not record in
+  the TPM what it starts, so the PCR reads the same in any system started on the
+  machine, and each could open the disk. The installer then offers no TPM unlock,
+  and settings' TPM row says so. A binding made earlier is left as it is and
+  keeps working; `clear` removes it.
 - Key enrollment refuses to proceed when no signed image is present on the ESP.
 - Re-binding removes the old TPM token only after the new enrollment succeeds.
 - Pending-key checks and typed-passphrase unlock use cryptsetup's
@@ -184,10 +191,11 @@ retirement safely while keeping the long recovery passphrase intact.
   - `secure-boot --enroll`: keys made, the image on the ESP first, the
     TPM's own key first then the passphrase, and no binding left waiting
     when sbctl refuses;
+  - PCRs never extended: refused, nothing changed on the disk, an older binding kept;
   - `status`;
   - failure/retry with a missing disk, failed slot removal, interrupted
     prepare/retire, atomic-save failure, header I/O error and malformed request.
-    The helper suite has 18 tests, including external-token false positives
+    The helper suite has 25 tests, including external-token false positives
     and root/swap transition-slot verification.
 - `tools/test-init-unlock.py` compiles the actual init unlock/resume functions
   with block, TPM and UI doubles, and runs the actual cryptsetup fork/pipe/exec

@@ -267,6 +267,15 @@ void *base_named_slot(void *items, int *count, int max, size_t stride,
     return item;
 }
 
+int base_text_index(const void *rows, size_t stride, int n, const char *text)
+{
+    for (int i = 0; text && i < n; i++) {
+        const char *row = stride ? (const char *)rows + (size_t)i * stride : ((const char *const *)rows)[i];
+        if (!strcmp(row, text)) return i;
+    }
+    return -1;
+}
+
 void base_hex_encode(const uint8_t *data, size_t len, char *hex)
 {
     static const char digits[] = "0123456789abcdef";

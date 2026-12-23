@@ -857,10 +857,8 @@ static const char *aur_prov_need_label(int i, char *buf, size_t size, void *arg)
 static int aur_prov_pick_one(const struct ui_aur_prov_pick *spec, int idx)
 {
     struct aur_prov_need *p = &spec->list->items[idx];
-    int cur = 0, chosen = -1;
-    for (int k = 0; k < p->nopts; k++) {
-        if (p->chosen[0] && strcmp(p->opts[k].name, p->chosen) == 0) { cur = k; break; }
-    }
+    int cur = base_text_index(p->opts, sizeof *p->opts, p->nopts, p->chosen), chosen = -1;
+    if (cur < 0) cur = 0;
     char title[320];
     if (p->previous[0]) {
         snprintf(title, sizeof title,
@@ -899,12 +897,8 @@ int ui_pick_aur_providers(const struct ui_aur_prov_pick *spec)
     for (;;) {
         int unresolved = aur_prov_unresolved(spec->list);
         int count = spec->list->count + (unresolved == 0 ? 1 : 0);
-        int cur = unresolved == 0 ? spec->list->count : 0;
-        if (unresolved > 0) {
-            for (int i = 0; i < spec->list->count; i++) {
-                if (!spec->list->items[i].chosen[0]) { cur = i; break; }
-            }
-        }
+        int cur = 0; /* the first open choice, else [ Continue ] */
+        while (cur < spec->list->count && spec->list->items[cur].chosen[0]) cur++;
         struct ui_pick pk = {
             .bar_title = spec->bar_title,
             .title = _("Choose AUR dependency providers"),

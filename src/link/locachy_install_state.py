@@ -37,12 +37,14 @@ DEPENDENTS = {
     "extra-volumes": (),
     "winmaint": (),
 }
-PACKAGE_INPUTS = ("packages", "link/modules.json", "link/declare-packages", "link/declared-packages-baseline.json",
+PACKAGE_INPUTS = ("packages", "link/locachy_sys.py", "link/modules.json", "link/declare-packages", "link/declared-packages-baseline.json",
                   "link/install-pkg-tools", "link/locachy-build", "link/locachy-pkg", "link/locachy-repos",
                   "link/locachy_upstream.py", "link/locachy_transaction.py", "link/locachy_stack.py",
                   "link/local-package-gate", "pkgbuilds", "aur-patches", "make-root.sh")
-SYSTEM_INPUTS = ("base", "init", "progs", "edit", "link", "po", "make.sh", "tools/base-library.sh", "rc.conf")
-SOURCE_INPUTS = SYSTEM_INPUTS + ("tools", "containers", "pkgbuilds", "aur-patches", "machines", "packages", "make-root.sh")
+# Every file make.sh and what it runs read here (tools/test-installer-profile.py compares them).
+SYSTEM_INPUTS = ("base", "init", "progs", "edit", "link", "po", "machines", "containers", "make.sh", "packages", "rc.conf",
+                 "tools/base-library.sh", "tools/gen_init_cpio.c", "pkgbuilds/labwc-locachy/locachy-vout.h")
+SOURCE_INPUTS = SYSTEM_INPUTS + ("tools", "pkgbuilds", "aur-patches", "make-root.sh")
 BUILD_ENV = ("WITH_IME", "WITH_FEATURES", "WITH_EXTRA_PACKAGES", "WITH_REPOS", "LOCACHY_INSTALLER")
 
 

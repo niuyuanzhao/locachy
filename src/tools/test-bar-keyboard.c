@@ -1211,6 +1211,7 @@ static void test_exec_in_place(void)
 
 int main(int argc, char **argv)
 {
+    osk_init(&osk, osk_dock_pref); /* as main does */
     if (argc == 2 && !strcmp(argv[1], "exec-child")) return exec_child(argv);
     int integration = argc >= 2 && !strcmp(argv[1], "--headless");
     assert(argc == 1 || integration);
@@ -1287,15 +1288,15 @@ int main(int argc, char **argv)
     assert(layout_init(&layouts[0], jp_swap) == 0);
     nlayouts = 1;
     key(KEY_CAPSLOCK, 1);
-    assert(ctrl && !caps_locked());
+    assert((held_mods & KEYS_CTRL) && !caps_locked());
     key(KEY_C, 1);
-    assert(ctrl);
+    assert((held_mods & KEYS_CTRL));
     key(KEY_C, 0);
     key(KEY_CAPSLOCK, 0);
-    assert(!ctrl && !caps_locked());
+    assert(!(held_mods & KEYS_CTRL) && !caps_locked());
     key(KEY_LEFTCTRL, 1);
     key(KEY_LEFTCTRL, 0);
-    assert(!ctrl && caps_locked());
+    assert(!(held_mods & KEYS_CTRL) && caps_locked());
     key(KEY_LEFTCTRL, 1);
     key(KEY_LEFTCTRL, 0);
     assert(!caps_locked());
@@ -1307,20 +1308,20 @@ int main(int argc, char **argv)
     assert(write(other[1], &both, sizeof both) == sizeof both);
     handle_kbd_event(other[0]);
     key(KEY_CAPSLOCK, 0);
-    assert(ctrl && layouts[0].fed[KEY_CAPSLOCK] == 1);
+    assert((held_mods & KEYS_CTRL) && layouts[0].fed[KEY_CAPSLOCK] == 1);
     both.value = 0;
     assert(write(other[1], &both, sizeof both) == sizeof both);
     handle_kbd_event(other[0]);
-    assert(!ctrl && keys_down == 0);
+    assert(!(held_mods & KEYS_CTRL) && keys_down == 0);
     puts("PASS identical modifier keycodes on two devices remain held until both release");
     key(KEY_CAPSLOCK, 1);
     both.value = 1;
     assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_event(other[0]);
     reconcile_keyboards(&other[0], 1);
-    assert(nkbds == 1 && kbds[0] == other[0] && ctrl);
+    assert(nkbds == 1 && kbds[0] == other[0] && (held_mods & KEYS_CTRL));
     both.value = 0;
     assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_event(other[0]);
-    assert(!ctrl);
+    assert(!(held_mods & KEYS_CTRL));
     int reconnect[] = { events[0], other[0] };
     reconcile_keyboards(reconnect, 2);
     assert(nkbds == 2 && keys_down == 0);
@@ -1338,10 +1339,10 @@ int main(int argc, char **argv)
     assert(sym(1, KEY_2) == XKB_KEY_at && sym(0, KEY_2) == XKB_KEY_quotedbl);
     okey(KEY_2, 1); okey(KEY_2, 0);
     key(KEY_LEFTSHIFT, 0);
-    assert(sym(1, KEY_2) == XKB_KEY_2 && !shift);
+    assert(sym(1, KEY_2) == XKB_KEY_2 && !(held_mods & KEYS_SHIFT));
     key(KEY_CAPSLOCK, 1); /* jp's Ctrl here */
     okey(KEY_C, 1);
-    assert(ctrl && mod(1, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE));
+    assert((held_mods & KEYS_CTRL) && mod(1, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE));
     okey(KEY_C, 0);
     key(KEY_CAPSLOCK, 0);
     assert(!mod(1, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) && !mod(0, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE));
@@ -1362,7 +1363,7 @@ int main(int argc, char **argv)
     assert(!mod(2, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) && !mod(0, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED));
     kbd_layout[1] = 1;
     okey(KEY_LEFTSHIFT, 1);
-    assert(shift && sym(0, KEY_2) == XKB_KEY_quotedbl);
+    assert((held_mods & KEYS_SHIFT) && sym(0, KEY_2) == XKB_KEY_quotedbl);
     int jp_only[] = { events[0] };
     reconcile_keyboards(jp_only, 1); /* the us keyboard gone with Shift held */
     assert(!mod(0, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) && nothing_fed() && !grab_wanted());
@@ -1697,7 +1698,7 @@ int main(int argc, char **argv)
     layouts[0].down[KEY_RIGHT] = 1;
     kbd_forwarded[0][KEY_RIGHT] = 1;
     reset_keyboard_state();
-    assert(!ctrl && !keys_down && !layouts[0].down[KEY_RIGHT] && !kbd_forwarded[0][KEY_RIGHT]);
+    assert(!(held_mods & KEYS_CTRL) && !keys_down && !layouts[0].down[KEY_RIGHT] && !kbd_forwarded[0][KEY_RIGHT]);
     assert(nothing_fed());
     close(other[0]); close(other[1]); nkbds = 1;
     puts("PASS output/seat state reset clears depressed modifiers and forwarded key ownership");
@@ -1728,16 +1729,16 @@ int main(int argc, char **argv)
      * and held keys, a new one starts drained, a revoked one goes. */
     active = 1;
     key(KEY_LEFTSHIFT, 1);
-    assert(shift && keys_down == 1);
+    assert((held_mods & KEYS_SHIFT) && keys_down == 1);
     int again = dup(events[0]), fresh[2];
     assert(again >= 0 && pipe2(fresh, O_NONBLOCK | O_CLOEXEC) == 0);
     take_keyboards(&again, 1);
-    assert(nkbds == 1 && kbds[0] == events[0] && shift && fcntl(again, F_GETFD) < 0);
+    assert(nkbds == 1 && kbds[0] == events[0] && (held_mods & KEYS_SHIFT) && fcntl(again, F_GETFD) < 0);
     struct input_event stale = { .type = EV_KEY, .code = KEY_A, .value = 1 };
     assert(write(fresh[1], &stale, sizeof stale) == sizeof stale);
     int lent[] = { dup(events[0]), fresh[0] };
     take_keyboards(lent, 2);
-    assert(nkbds == 2 && kbds[0] == events[0] && kbds[1] == fresh[0] && shift);
+    assert(nkbds == 2 && kbds[0] == events[0] && kbds[1] == fresh[0] && (held_mods & KEYS_SHIFT));
     assert(read(fresh[0], &stale, sizeof stale) < 0 && errno == EAGAIN);
     puts("PASS keyboards from seat: a device lent again keeps its state, a new one starts drained");
     struct input_event lost[] = {
@@ -1746,7 +1747,7 @@ int main(int argc, char **argv)
     };
     assert(write(events[1], lost, sizeof lost) == sizeof lost);
     handle_kbd_event(events[0]);
-    assert(!shift && keys_down == 0 && !kbd_down[0][KEY_LEFTSHIFT]);
+    assert(!(held_mods & KEYS_SHIFT) && keys_down == 0 && !kbd_down[0][KEY_LEFTSHIFT]);
     puts("PASS after SYN_DROPPED a key the kernel has up is released, none left down");
     revoked_fd = fresh[0];
     drop_dead_keyboards();

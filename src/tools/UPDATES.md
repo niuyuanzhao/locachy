@@ -209,11 +209,23 @@ way: each compile takes a token, and gcc's link-time optimisation takes the
 jobs of a link from the same jobserver, so compiles and links together never
 use more slots than the pool has; `make.sh` started inside a build joins that
 build's jobserver. Each compile's output is printed whole, in the order the
-compiles started, with one `FAIL` line for each output that failed. An AUR or
-local build outside a prepared batch (a non-blocking host AUR update, a
-container's AUR package) runs alone under the builder lock and gets the
-pool's slots as its make jobs; a recipe with `options=(!makeflags)` still
-builds with one.
+compiles started, with one `FAIL` line for each output that failed.
+
+A new installation runs `make.sh` twice: against the complete package set, and
+again once the choices made for this computer (machine profile, keymap, account,
+driver packages) are in the new root. The second run does everything except
+compile what would come out the same. Both runs have `--reuse
+/.locachy-installer/programs`, a record of what the programs were compiled from:
+the source, the compiler, the libraries' flags, each installed package with a
+header, a library, a `.pc` file or a part of gcc or musl (by the checksums pacman
+keeps of its files), and the checksum of each program made. If any of these
+differs, everything is compiled again and the log says what changed. Updates and
+the rebuild hook do not use the record: they always compile everything.
+
+An AUR or local build outside a prepared batch (a non-blocking host AUR update,
+a container's AUR package) runs alone under the builder lock and gets the pool's
+slots as its make jobs; a recipe with `options=(!makeflags)` still builds with
+one.
 `/etc/pacman.conf` asks pacman for five downloads at once
 (`ParallelDownloads = 5`, upstream's default); an installation made before
 gets the line the next time `locachy-repos apply` writes the file.
@@ -270,8 +282,9 @@ looks for what still runs from files the update replaced, and acts on it:
   kernel directly (kexec: a fast switch, without the firmware), or restarts
   fully through the firmware when the setting below asks for that, when kexec
   could not keep the disk's automatic unlock (the TPM sealed to PCR 11 with
-  your own Secure Boot keys), or when kexec fails. Until then the running
-  kernel keeps working, its modules included.
+  your own Secure Boot keys), when the boot image carries a DeviceTree, which
+  kexec does not replace ([ARCHITECTURES.md](ARCHITECTURES.md)), or when kexec
+  fails. Until then the running kernel keeps working, its modules included.
 - **Your programs** still on old files are not closed: they use the new
   version from their next start, and are named until then.
 
@@ -309,7 +322,7 @@ as below.
 
 The `c` / Check action runs the current updater first. If it reports that it cannot fetch updates, the message must include pacman's actual repository, HTTP, signature, database, or filesystem reason; `checkupdates`'s generic `Cannot fetch updates` is not enough. A failed check changes no host package database, published repository database, package, or successful plan. The full job log is available in the output pane.
 
-When Check fails because of a repository, mirror, recipe, contract-gate, or AUR error — or whenever LOCachy's own source and updater should move forward before checking the host — update LOCachy's source and updater alone:
+When Check fails because of a repository, mirror, recipe, recipe-check, or AUR error — or whenever LOCachy's own source and updater should move forward before checking the host — update LOCachy's source and updater alone:
 
 - In `packages` (Updates page), press `u` (confirm `y`); or as root run:
 
@@ -333,7 +346,7 @@ If an older installed updater predates `source-update` or itself fails before `s
    sudo python3 -I tools/repair-updater.py ./locachy-pkg FULL_SHA256
    ```
 
-3. Press `c` again. The next Check is a normal `pkg-plan` job and uses the repaired updater. If it still fails, the displayed pacman error is the reason to fix; no network failure should be guessed from it.
+3. Run `sudo locachy-pkg source-update`. It installs the rest of the reviewed source, so the updater and its helper modules are of one version. Then press `c` again. That Check is a normal `pkg-plan` job. If it still fails, the displayed pacman error is the reason to fix; no network failure should be guessed from it.
 
 An accepted package job is not killed by the repair helper. If the package-domain lock is busy, wait for the job shown in Home/Packages and run the repair again. The old updater remains in place on every failed verification or interrupted publication.
 
@@ -343,8 +356,10 @@ This is a recovery path for a stale updater, not a second update mechanism. Once
 
 LOCachy reads its repositories as one stack, most optimised first: CachyOS's
 builds for this CPU and each level below it, then ALHP's, then `[cachyos]`, then
-Arch's (`locachy-repos` writes the order). Of a package, the newest version wins,
-whichever layer carries it. Only an exact version tie goes to the higher layer.
+Arch's (`locachy-repos` writes the order). On ARM64 the stack is Arch Linux ARM's
+repositories alone ([ARCHITECTURES.md](ARCHITECTURES.md)). Of a package, the
+newest version wins, whichever layer carries it. Only an exact version tie goes
+to the higher layer.
 A rebuild of the same release carries a higher `pkgrel` suffix (`3.6.5-1.1` is
 newer than `3.6.5-1`), so a layer that has rebuilt a release wins over the old
 build below it.
@@ -364,7 +379,8 @@ newer openssl was offered: the update then broke.
   starts with only the last completed merge's databases, byte for byte and with
   the mirror's time, as `stack-merge.json` records them (never a `.part` or an
   unrecorded file). pacman then downloads only the databases a mirror reports
-  newer (as `pacman -Sy` does, not `-Syy`), and verifies every one, a kept one
+  newer (as `pacman -Sy` does, not `-Syy`), and verifies every one its
+  repository signs (Arch and Arch Linux ARM sign none), a kept one
   against the signature the mirror serves now; one that does not verify with
   its kept copy is downloaded again whole. When no database changed, the merge
   is not run again. When a mirror answers HTTP 200 with a
@@ -460,7 +476,10 @@ without weakening `SigLevel` or importing unknown keys automatically:
 ## Mirror ranking
 
 `locachy-repos rank` ranks the mirror lists in `/etc/pacman.d` from this
-machine: Arch's with reflector, CachyOS's and ALHP's with rate-mirrors. It runs
+machine: Arch's with reflector, CachyOS's and ALHP's with rate-mirrors. On ARM64
+there is one list, Arch Linux ARM's: rate-mirrors ranks it by speed in its
+`archarm` mode, plain HTTP mirrors included, and when that gives no mirror, the
+mirrors of the present list are timed. Ranking runs
 as a system job and goes through the network layers that are on. A list is
 replaced only when its ranking gave mirrors. A list that an earlier ranking
 wrote also stays when the new ranking gave fewer than half as many mirrors: one
@@ -559,7 +578,10 @@ and takes the recipe's files at that commit. A commit's files never change, so
 a tree already sealed in a candidate (of any recipe) from the same tag and
 commit is read back from `/var/lib/locachy/local-packages/upstream/` instead of
 being fetched again, once its recorded hash still matches. The tracked recipes
-are checked at once.
+are checked at once. On ARM64 the stable version is the one Arch Linux ARM has;
+when that is its own rebuild, which Arch has no tag for, the recipe is the one
+Arch tagged for the release it rebuilt ([ARCHITECTURES.md](ARCHITECTURES.md),
+Arch recipes on ARM64).
 
 | Package | Retained in update smoke | Full checks run separately |
 | --- | --- | --- |

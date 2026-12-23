@@ -34,11 +34,12 @@ for f in /proc/$$/fd/*; do
     [ "$(readlink "$f" 2>/dev/null)" = "$t/pkg.lock" ] && echo "$id" >>"$t/domains"
 done
 # A step of a domain job: the descriptor it inherits is the one held (flock on
-# it succeeds, the same open file), and a fresh open of the lock is refused.
+# it succeeds, the same open file; with a command after it, flock(1) would take
+# the number for a file's name), and a fresh open of the lock is refused.
 for f in /proc/$$/fd/*; do
     [ "$(readlink "$f" 2>/dev/null)" = "$t/pkg.lock" ] || continue
     n=${f##*/}
-    if flock -n "$n" true 2>/dev/null; then inherited=held; else inherited=not-held; fi
+    if flock -n "$n" 2>/dev/null; then inherited=held; else inherited=not-held; fi
     if flock -n "$t/pkg.lock" true 2>/dev/null; then fresh=open; else fresh=refused; fi
     echo "$id $inherited $fresh" >>"$t/lockuse"
 done

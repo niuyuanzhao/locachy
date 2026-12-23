@@ -58,71 +58,8 @@ const char *wl_toplevel_container(const struct wl_toplevel *t, const struct wl_t
     return "";
 }
 
-/* The shared handle listener: the window's state kept, then its program's hook. */
-#define HOOK(t, name, ...) do { if ((t)->owner->ops->name) (t)->owner->ops->name(__VA_ARGS__); } while (0)
-
-static void handle_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *title)
+static void handle_closed(struct wl_toplevel *t, struct zwlr_foreign_toplevel_handle_v1 *h)
 {
-    struct wl_toplevel *t = data;
-    (void)h;
-    snprintf(t->title, sizeof t->title, "%s", title ? title : "");
-    int qemu = open_window_qemu(t->app_id);
-    if (qemu) wl_toplevel_resolve_owner(t);
-    HOOK(t, on_title, t, qemu);
-}
-
-static void handle_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *id)
-{
-    struct wl_toplevel *t = data;
-    (void)h;
-    snprintf(t->app_id, sizeof t->app_id, "%s", id ? id : "");
-    wl_toplevel_resolve_owner(t);
-    HOOK(t, on_app_id, t);
-}
-
-static void handle_output_enter(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o)
-{
-    struct wl_toplevel *t = data;
-    (void)h;
-    int seen = 0;
-    for (int i = 0; i < t->noutputs && !seen; i++) seen = t->outputs[i] == o;
-    if (!seen && t->noutputs < WL_TOPLEVEL_OUTPUTS) t->outputs[t->noutputs++] = o;
-    HOOK(t, on_output_enter, t, o);
-}
-
-static void handle_output_leave(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o)
-{
-    struct wl_toplevel *t = data;
-    (void)h;
-    for (int i = 0; i < t->noutputs; i++) {
-        if (t->outputs[i] == o) { t->outputs[i] = t->outputs[--t->noutputs]; break; }
-    }
-}
-
-static void handle_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_array *states)
-{
-    struct wl_toplevel *t = data;
-    int was = t->activated;
-    (void)h;
-    uint32_t *s;
-    t->activated = t->minimized = 0;
-    wl_array_for_each(s, states) {
-        if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) t->activated = 1;
-        else if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) t->minimized = 1;
-    }
-    HOOK(t, on_state, t, was);
-}
-
-static void handle_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *h)
-{
-    struct wl_toplevel *t = data;
-    (void)h;
-    HOOK(t, on_done, t);
-}
-
-static void handle_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h)
-{
-    struct wl_toplevel *t = data;
     struct wl_toplevel_list *l = t->owner;
     if (l->ops->keep_closed) return;
     for (struct wl_toplevel **p = &l->first; *p; p = &(*p)->next) {
@@ -134,29 +71,62 @@ static void handle_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h)
     for (struct wl_toplevel *o = l->first; o; o = o->next) {
         if (o->parent == h) o->parent = NULL; /* its handle is gone with it */
     }
-    HOOK(t, on_closed, t);
+    if (l->ops->on_closed) l->ops->on_closed(t);
     zwlr_foreign_toplevel_handle_v1_destroy(h);
     free(t);
 }
 
-static void handle_parent(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
-                          struct zwlr_foreign_toplevel_handle_v1 *parent)
+/* zwlr_foreign_toplevel_handle_v1 events, in wire order: the window's state
+ * kept, then its program's hook. */
+static int handle_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                        union wl_argument *a)
 {
-    struct wl_toplevel *t = data;
-    (void)h;
-    t->parent = parent;
+    struct wl_toplevel *t = wl_proxy_get_user_data(target);
+    const struct wl_toplevel_ops *ops = t->owner->ops;
+    struct wl_output *o = opcode == 2 || opcode == 3 ? (struct wl_output *)a[0].o : NULL;
+    (void)impl; (void)msg;
+    switch (opcode) {
+    case 0: { /* title */
+        snprintf(t->title, sizeof t->title, "%s", a[0].s ? a[0].s : "");
+        int qemu = open_window_qemu(t->app_id);
+        if (qemu) wl_toplevel_resolve_owner(t);
+        if (ops->on_title) ops->on_title(t, qemu);
+        break;
+    }
+    case 1: /* app_id */
+        snprintf(t->app_id, sizeof t->app_id, "%s", a[0].s ? a[0].s : "");
+        wl_toplevel_resolve_owner(t);
+        if (ops->on_app_id) ops->on_app_id(t);
+        break;
+    case 2: { /* output_enter */
+        int seen = 0;
+        for (int i = 0; i < t->noutputs && !seen; i++) seen = t->outputs[i] == o;
+        if (!seen && t->noutputs < WL_TOPLEVEL_OUTPUTS) t->outputs[t->noutputs++] = o;
+        if (ops->on_output_enter) ops->on_output_enter(t, o);
+        break;
+    }
+    case 3: /* output_leave */
+        for (int i = 0; i < t->noutputs; i++) {
+            if (t->outputs[i] == o) { t->outputs[i] = t->outputs[--t->noutputs]; break; }
+        }
+        break;
+    case 4: { /* state */
+        int was = t->activated;
+        uint32_t *s;
+        t->activated = t->minimized = 0;
+        wl_array_for_each(s, a[0].a) {
+            if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) t->activated = 1;
+            else if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) t->minimized = 1;
+        }
+        if (ops->on_state) ops->on_state(t, was);
+        break;
+    }
+    case 5: if (ops->on_done) ops->on_done(t); break;
+    case 6: handle_closed(t, target); break;
+    case 7: t->parent = (struct zwlr_foreign_toplevel_handle_v1 *)a[0].o; break;
+    }
+    return 0;
 }
-
-static const struct zwlr_foreign_toplevel_handle_v1_listener handle_listener = {
-    .title = handle_title,
-    .app_id = handle_app_id,
-    .output_enter = handle_output_enter,
-    .output_leave = handle_output_leave,
-    .state = handle_state,
-    .done = handle_done,
-    .closed = handle_closed,
-    .parent = handle_parent,
-};
 
 static void new_toplevel(void *data, struct zwlr_foreign_toplevel_manager_v1 *m,
                          struct zwlr_foreign_toplevel_handle_v1 *h)
@@ -164,14 +134,14 @@ static void new_toplevel(void *data, struct zwlr_foreign_toplevel_manager_v1 *m,
     struct wl_toplevel_list *l = data;
     (void)m;
     struct wl_toplevel *t = wl_node_listen(&l->first, l->ops->elem_size, offsetof(struct wl_toplevel, next),
-                                          l->ops->prepend, h, &handle_listener, NULL);
+                                          l->ops->prepend, h, handle_event);
     if (!t) {
         zwlr_foreign_toplevel_handle_v1_destroy(h);
         return;
     }
     t->handle = h;
     t->owner = l;
-    HOOK(t, on_new, t);
+    if (l->ops->on_new) l->ops->on_new(t);
 }
 
 static void manager_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *m)

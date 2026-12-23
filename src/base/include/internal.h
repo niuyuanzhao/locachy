@@ -70,6 +70,8 @@ static inline int input_same(int a, int b)
  *                          the keyboards (EVIOCGRAB), out of process 1's sight
  *     tablet MODE          "on", "off" or "toggle": change tablet mode (direct
  *                          program or seat forwarding the top bar's request)
+ *     keep-awake MODE      "on", "off" or "toggle": Keep awake (control-center.h),
+ *                          from the same programs; ignored while locked
  *     pointer?             (the program on the screen) its input devices
  *     call ARG...          run ARG... and come back here when it exits
  *     open ARG...          (home) show the task ARG..., starting it if need be

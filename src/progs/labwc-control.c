@@ -43,6 +43,7 @@
  * locking and display-off. The private link to locachy-seat forwards idle
  * events to process 1 and resets the timers on a seat handover. Display-off
  * uses retained output-power objects to restore only outputs switched off here.
+ * While KEEP_AWAKE_STATE (process 1's Keep awake) is there, neither is timed.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -63,6 +64,7 @@
 #include "wlr-output-management-unstable-v1-client-protocol.h"
 #include "wlr-output-power-management-unstable-v1-client-protocol.h"
 #include "base.h"
+#include "control-center.h" /* KEEP_AWAKE_STATE */
 #include "exec.h"
 #include "file-io.h"
 #include "labwc-config.h"
@@ -512,10 +514,12 @@ static void power_check(void *data, struct wl_callback *cb, uint32_t serial)
 
 static struct ext_idle_notification_v1 *input_idle;
 
+static int keep_awake_active(void) { return access(KEEP_AWAKE_STATE, F_OK) == 0; }
+
 static void idled(void *data, struct ext_idle_notification_v1 *n)
 {
     (void)data;
-    if (!seat_active) return;
+    if (!seat_active || keep_awake_active()) return; /* a timer may end before the file's event is read */
     if (n == input_idle) {
         say("labwc-control: no input for %d minutes", idle_minutes);
     } else if (n == blank_idle) {
@@ -555,7 +559,7 @@ static void watch_idle(int activity)
         struct rc_idle_policy rc;
         if (rc_idle_policy_read(&rc) < 0)
             say("labwc-control: cannot read idle policy: %s; using default timers", strerror(errno));
-        int available = seat_active && seat_requests >= 0 && idle_notifier && seat;
+        int available = seat_active && seat_requests >= 0 && idle_notifier && seat && !keep_awake_active();
         minutes = available && rc.auto_lock ? rc.lock_minutes : 0;
         blank = available && rc.auto_blank && power_manager && !power_inventory_failed ? rc.blank_minutes : 0;
     }
@@ -579,7 +583,8 @@ static void config_watch_event(const struct inotify_event *ev, void *arg)
     if (lost || (ev->len && (!strcmp(ev->name, strrchr(MONITORS_CONF, '/') + 1) ||
                              !strcmp(ev->name, strrchr(MONITOR_PROFILES_CONF, '/') + 1)))) layout.scheduled = uptime() + 0.3;
     if (ev->len && !strcmp(ev->name, strrchr(MONITOR_RUNTIME_CONF, '/') + 1)) layout.scheduled = uptime();
-    if (lost || (ev->len && !strcmp(ev->name, strrchr(RC_CONF, '/') + 1))) watch_idle(0);
+    if (lost || (ev->len && (!strcmp(ev->name, strrchr(RC_CONF, '/') + 1) ||
+                             !strcmp(ev->name, base_path_name(KEEP_AWAKE_STATE))))) watch_idle(0);
 }
 
 static void seat_request(void)
@@ -829,7 +834,7 @@ int main(int argc, char **argv)
     const int signals[] = { SIGTERM, SIGINT };
     int sigfd = base_signalfd_open(signals, sizeof signals / sizeof *signals, 1, NULL);
     if (sigfd < 0) { say("labwc-control: signalfd: %m"); return 1; }
-    display = wl_display_connect_wait(100, 50);
+    display = wl_display_connect_wait();
     if (!display) { say("labwc-control: cannot connect to the compositor"); return 1; }
     windows.ops = &window_ops;
     struct wl_registry *registry = wl_display_get_registry(display);

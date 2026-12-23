@@ -47,15 +47,16 @@ PANEL_ORIENTATION = {
     "270": "right_side_up",
 }
 CONNECTOR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
-# What the installation writes to the ESP, and nothing else.
-ESP_FILES = {"EFI", "EFI/locachy", "EFI/locachy/locachy.efi", "EFI/locachy/locachy-prev.efi",
-             "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI"}
 sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (str(Path(__file__).resolve().parent), str(SOURCE / "link"), "/usr/local/lib/locachy")
                 if d not in sys.path]
 import locachy_sys as lsys  # noqa: E402
 
 _ = gettext.gettext
+ARCH = lsys.arch_info()
+# What the installation writes to the ESP, and nothing else.
+ESP_FILES = {"EFI", "EFI/locachy", "EFI/locachy/locachy.efi", "EFI/locachy/locachy-prev.efi",
+             "EFI/BOOT", f"EFI/BOOT/{ARCH['efi_fallback']}"}
 UPSTREAM = lsys.load_helper("locachy_upstream.py", extra_dirs=(SOURCE / "link",))
 ALL_MODULES = UPSTREAM.module_definitions(SOURCE)
 # Choice modules follow their own controls, not the list of optional features.
@@ -100,7 +101,9 @@ def output(command):
 
 
 def supported_cpu_levels():
-    loader = output(["/usr/lib/ld-linux-x86-64.so.2", "--help"])
+    if ARCH["arch"] != "x86_64":  # only x86-64 has levels its loader reports
+        return list(ARCH["levels"])
+    loader = output([ARCH["ld_so"], "--help"])
     return sorted({"x86-64", *re.findall(r"(x86-64-v[234]) \(supported", loader)})
 
 
@@ -116,17 +119,20 @@ def cpu_model(level):
     """What gcc calls this machine's CPU (its -march=native: ivybridge,
     znver3, ...), for the system's own builds. "native" itself when that name
     has more than this CPU (a feature the firmware turned off, or a virtual
-    machine's CPU: skylake without SGX); the level if gcc cannot say."""
+    machine's CPU: skylake without SGX), or when gcc builds for it without
+    naming it; the level if gcc cannot say (the architecture's baseline where
+    the level is no -march name)."""
     try:
         out = output(["gcc", "-march=native", "-Q", "--help=target"])
         m = re.search(r"^\s*-march=\s+(\S+)\s*$", out, re.M)
-        if not m or not valid_cpu(m.group(1)):
-            return level
+        if not m or m.group(1) == "unset" or not valid_cpu(m.group(1)):
+            output(["gcc", "-O2", "-march=native", "-x", "c", "-c", "-o", "/dev/null", "/dev/null"])
+            return "native"
         macros = lambda march: set(re.findall(
             r"^#define (__[A-Z0-9_]+__) 1$", output(["gcc", "-march=" + march, "-dM", "-E", "-x", "c", "/dev/null"]), re.M))
         return m.group(1) if macros(m.group(1)) <= macros("native") else "native"
     except (OSError, subprocess.SubprocessError):
-        return level
+        return ARCH["baseline_march"] if level == ARCH["arch"] else level
 
 
 def valid_cpu(name):
@@ -162,6 +168,8 @@ def tpm_advice(st=None):
         return False, "passphrase", "no TPM: a passphrase"
     if not active:
         return False, "passphrase", f"TPM {'1.2' if ver == 1 else '2.0'} off in the firmware: a passphrase"
+    if st.get("refused"):  # by locachy-tpm enroll, and why
+        return False, "passphrase", st["refused"]
     if ver == 1:
         return True, "passphrase", ("TPM 1.2: a passphrase recommended (TPM auto-unlock binds the firmware only, "
                                     "with no PIN: it guards a removed disk only)")
@@ -193,7 +201,7 @@ def host_security():
     return {"id": found.group(0), "checks": checks}
 
 
-REPO_SECTIONS = ("core", "extra", "multilib")
+REPO_SECTIONS = tuple(ARCH["repo_sections"])
 
 
 def csv_list(raw):
@@ -493,6 +501,8 @@ def prepare_partitions(args, passphrase=None):
     for path, dev in ((target, root_formatting_dev), (esp, esp_part)):
         path.mkdir(parents=True, exist_ok=True)
         run(["mount", dev, str(path)])
+    if swap_formatting_dev:  # as Arch's installation guide does: the live system may lie in memory itself (archiso's copytoram)
+        run(["swapon", swap_formatting_dev])
     args.root, args.esp = str(target), str(esp)
     return root_formatting_dev, esp_part, swap_formatting_dev
 
@@ -751,12 +761,12 @@ def presets(source_dir=None, catalog=None):
 
 
 def machine_profiles():
-    """(name, description) of each machine profile, generic first."""
+    """(name, description) of each machine profile for this architecture, generic first."""
     found = [("generic", "Generic PC")]
-    mdir = SOURCE / "machines"
-    for p in sorted(mdir.glob("*.conf")) if mdir.is_dir() else []:
-        m = re.search(r'^description="([^"]*)"\s*$', p.read_text(encoding="utf-8"), re.M)
-        found.append((p.stem, m.group(1) if m else p.stem))
+    for p in sorted((SOURCE / "machines").glob("*.conf")):
+        profile = config_helper().read_conf_file(p)
+        if profile.get("arch", ARCH["arch"]) == ARCH["arch"]:
+            found.append((p.stem, profile.get("description") or p.stem))
     return found
 
 
@@ -1040,6 +1050,8 @@ def check_choices(args):
         raise ValueError("--tpm needs --encrypt: the TPM unlocks an encrypted disk")
     if args.secure_boot_microsoft and not args.secure_boot:
         raise ValueError("--secure-boot-microsoft goes with --secure-boot")
+    if args.winmaint_disk and not ARCH["has_winmaint"]:
+        raise ValueError(f"--winmaint-disk: Maintenance Windows is not available on {ARCH['arch']}")
     if not WINMAINT_MIN_GIB <= int(args.winmaint_gib) <= WINMAINT_MAX_GIB:
         raise ValueError(f"--winmaint-gib must be between {WINMAINT_MIN_GIB} and {WINMAINT_MAX_GIB}")
     for option, path in (("--luks-passphrase-file", args.luks_passphrase_file), ("--password-file", args.password_file)):
@@ -1061,7 +1073,7 @@ def describe(parser):
         auto = levels[-1]
         model = cpu_model(auto)
     except (OSError, ValueError, subprocess.SubprocessError):
-        levels, auto, model = ["x86-64"], "x86-64", "x86-64"
+        levels, auto, model = [ARCH["default_level"]], ARCH["default_level"], ARCH["baseline_march"]
     try:
         memory = int(re.search(r"^MemTotal:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M).group(1)) * 1024
     except (OSError, AttributeError):
@@ -1091,7 +1103,9 @@ def describe(parser):
         "repo_sections": list(REPO_SECTIONS),
         "storage_roles": sorted(storage().VALID_ROLES, key=lambda role: role != "shared"),
         "storage_raids": list(storage().VALID_RAIDS),
-        "winmaint": {"min_gib": WINMAINT_MIN_GIB, "default_gib": WINMAINT_DEFAULT_GIB, "max_gib": WINMAINT_MAX_GIB},
+        # has_winmaint is said only where it is not offered; left out, it is.
+        "winmaint": {"min_gib": WINMAINT_MIN_GIB, "default_gib": WINMAINT_DEFAULT_GIB, "max_gib": WINMAINT_MAX_GIB,
+                     **({} if ARCH["has_winmaint"] else {"has_winmaint": False})},
         "keymaps": keymaps(), "timezones": ["UTC", *zones],
         "tpm": {"usable": usable, "advice": advice, "version": tpm.get("tpm_version", 0),
                 "setup_mode": bool(tpm.get("setup_mode"))},
@@ -1286,7 +1300,8 @@ def effective_ime(args):
 
 def selected_package_roots(args, volumes):
     """The installer's effective package definitions, not the live system's installed set."""
-    names = set(config_helper().manifest_names((SOURCE / "packages").read_text(encoding="utf-8")))
+    names = set(lsys.filter_base_packages(
+        config_helper().manifest_names((SOURCE / "packages").read_text(encoding="utf-8"))))
     ime = effective_ime(args)
     if ime == "off":
         names.difference_update(UPSTREAM.ime_packages(ALL_MODULES))
@@ -1423,10 +1438,11 @@ def install(args, root, esp, root_fs, esp_fs, level, volumes):
         if not getattr(args, "no_rank_mirrors", False):
             print("Ranking the mirrors (reflector, rate-mirrors)...", flush=True)
             repos_tool = [sys.executable, "-I", str(SOURCE / "link/locachy-repos")]
-            found = lsys.capture_command(repos_tool + ["cachyos-levels", "--level", level, "--cpu", cpu], text=True, check=False)
-            ranked = found.returncode == 0 and subprocess.run(
-                repos_tool + ["rank", "--cachyos-levels=" + ",".join(found.stdout.split())]).returncode == 0
-            if not ranked:
+            rank, known = ["rank"], True
+            if ARCH["has_cachyos"]:
+                found = lsys.capture_command(repos_tool + ["cachyos-levels", "--level", level, "--cpu", cpu], text=True, check=False)
+                rank, known = [*rank, "--cachyos-levels=" + ",".join(found.stdout.split())], found.returncode == 0
+            if not known or subprocess.run(repos_tool + rank).returncode:
                 print("Some mirror lists were not ranked; they stay as they are.", flush=True)
         command = ["bash", str(SOURCE / "make-root.sh"), "--target-root", str(root),
                    "--work-dir", str(work), "--cache-dir", str(cache), "--cpu", cpu, level]
@@ -1476,7 +1492,7 @@ def install(args, root, esp, root_fs, esp_fs, level, volumes):
         stages.run("configuration", config_inputs, lambda: (
             apply_customizations(args, root, volumes),
             run(["arch-chroot", str(root), "/usr/local/bin/locachy-pkg", "sync", "--first-install"]),
-            run(["arch-chroot", str(root), "sh", "/usr/local/src/locachy/make.sh", level, cpu]),
+            run(["arch-chroot", str(root), "sh", "/usr/local/src/locachy/make.sh", "--reuse", "/.locachy-installer/programs", level, cpu]),
         ))
         extra_summary = [{**{k: v[k] for k in ("name", "mode", "devs", "fs", "raid", "role", "compute_storage")},
                           "encrypt": v["effective_encrypt"]} for v in volumes]
@@ -1513,7 +1529,7 @@ def install(args, root, esp, root_fs, esp_fs, level, volumes):
         shutil.copyfile(image, destination / "locachy.efi")
         shutil.copyfile(image, destination / "locachy-prev.efi")
         fallback.mkdir(exist_ok=True)
-        shutil.copyfile(image, fallback / "BOOTX64.EFI")
+        shutil.copyfile(image, fallback / ARCH["efi_fallback"])
         os.sync()
         if secure_boot:
             enrollment_inputs = {"secure_boot": True, "microsoft": args.secure_boot_microsoft, "tpm": bool(args.tpm)}
@@ -1645,9 +1661,9 @@ def make_parser():
         ("--secure-boot", dict(**flag, help="this computer's own Secure Boot keys (sbctl) into the firmware, which must be in setup mode; the boot image signed with them, and TPM 2.0 auto-unlock bound to them")),
         ("--secure-boot-microsoft", dict(**flag, help="with --secure-boot: Microsoft's keys too (Windows, Microsoft-signed boot media, firmware drivers some machines need)")),
         ("--password-file", dict(help="file holding the installed user's password (else passwd asks)")),
-        ("--level", dict(default="auto", choices=("auto", "x86-64", "x86-64-v1", "x86-64-v2", "x86-64-v3", "x86-64-v4"), help="the packages' CPU level (the repositories stacked for it)")),
+        ("--level", dict(default="auto", choices=("auto", "x86-64-v1", *(lv for entry in lsys.ARCH_TABLE.values() for lv in entry["levels"])), help="the packages' CPU level (the repositories stacked for it)")),
         ("--cpu", dict(default="auto", help="what the system's own builds are for (gcc -march): auto, this CPU's model; or a name")),
-        ("--repos", dict(default="core,extra,multilib", help="the repositories' sections used, in every layer (core,extra,multilib)")),
+        ("--repos", dict(default=",".join(REPO_SECTIONS), help="the repositories' sections used, in every layer (" + ",".join(REPO_SECTIONS) + ")")),
         ("--no-rank-mirrors", dict(**flag, help="do not rank the mirror lists (reflector, rate-mirrors) before building")),
         ("--language", dict(default="en_US.UTF-8", choices=("en_US.UTF-8", "zh_CN.UTF-8"))),
         ("--ime", dict(default="auto", choices=("auto", "off", "en", "zh"), help="input method packages: off (default for English), en (librime+words), zh (rime-frost)")),

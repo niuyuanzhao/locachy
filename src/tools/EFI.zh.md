@@ -4,7 +4,8 @@
 
 已安装系统登记两个正式 UEFI 启动项：`LOCachy` 指向 `\EFI\locachy\locachy.efi`，
 `LOCachy (Previous)` 指向 `\EFI\locachy\locachy-prev.efi`（即便主板没有“从文件启动”
-菜单，也能直接在开机启动菜单里选上一版映像）。`EFI/BOOT/BOOTX64.EFI` 保留为
+菜单，也能直接在开机启动菜单里选上一版映像）。`EFI/BOOT/BOOTX64.EFI`（ARM64 上是
+`EFI/BOOT/BOOTAA64.EFI`，见 [ARCHITECTURES.zh.md](ARCHITECTURES.zh.md)）保留为
 可移动介质标准后备，不再是唯一正常启动入口。
 
 上一版直接复制旧的当前映像，不会用新生成的密钥重新构建或签名。尤其首次启用
@@ -83,6 +84,8 @@ systemd-boot，依次启动两 vCPU、512 MiB 的 OVMF usb-bot/scsi-cd 客机，
 属性、复现未修补的 write-protected 故障，并让修补后的镜像进入 tiny init。
 
 ## 安装/救援 ISO 的安全启动（发行版签名的引导链）
+
+这条引导链只有 x86-64 版。ARM64 的安装介质只能在安全启动关闭时启动（见 [ARCHITECTURES.zh.md](ARCHITECTURES.zh.md)）。
 
 只要固件信任微软的 UEFI CA，安装介质就能在安全启动开启时直接启动，不弹任何提示，也不需要 LOCachy 自己的任何密钥。出厂状态的机器，以及同时登记了本机密钥和微软密钥的 LOCachy 安装（`sbctl enroll-keys --microsoft`，其中包含 2011 和 2023 两代 CA）都属于这种情况。介质使用的是发行版原样发布、由发行版签名的引导链：
 

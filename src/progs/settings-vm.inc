@@ -483,7 +483,11 @@ static int vm_app_form(const struct vm_app_cfg *existing)
     static const struct ui_field_ops combo = { .step = vm_choice_step, .format = vm_fmt_combo };
     const char *const os[] = { _("Windows (UEFI + TPM + Hyper-V)"), _("Linux (virtio)") };
     const char *const stor[] = { ctx.blank_mode_lbl, _("CoW overlay on read-only base (vm_base)"), _("Direct writable disk image (vm_disk)") };
+#if defined(__aarch64__)
+    const char *const uefi[] = { _("auto"), _("ON (UEFI)"), _("OFF") };
+#else
     const char *const uefi[] = { _("auto"), _("ON (OVMF)"), _("OFF (SeaBIOS)") };
+#endif
     const char *const tpm[] = { _("auto"), _("ON"), _("OFF") };
     const char *const bus[] = { _("auto"), vm_bus_vals[1], vm_bus_vals[2], vm_bus_vals[3] };
     const char *const nic[] = { _("auto"), vm_nic_vals[1], vm_nic_vals[2] };
@@ -557,23 +561,15 @@ static int vm_app_form(const struct vm_app_cfg *existing)
 #define LOCACHY_SEAT "/usr/local/bin/locachy-seat"
 #endif
 
-static int settings_app_action(const char *action, const char *name, char *why, size_t size)
+/* Open or stop an app, through the seat from a window that process 1 did not start. */
+static int settings_app_action(int stop, const char *name, char *why, size_t size)
 {
-    if (why && size > 0) why[0] = '\0';
-    if (wl_backend_requested() > 0 && control_fd() < 0) {
-        const char *flag = strcmp(action, "open") == 0 ? "--open" :
-                           strcmp(action, "stop") == 0 ? "--stop" : NULL;
-        if (!flag) {
-            if (why && size > 0) snprintf(why, size, "unsupported app action: %.40s", action);
-            return -1;
-        }
-        char out[256] = "";
-        char *const argv[] = { LOCACHY_SEAT, (char *)flag, (char *)name, NULL };
-        if (settings_run(argv, NULL, out, sizeof out, NULL, 0, 30000, RUN_ERROR_FALLBACK) == 0) return 0;
-        if (why && size > 0) base_copy_z(why, size, out[0] ? out : "locachy-seat failed");
-        return -1;
-    }
-    return base_app_action(action, name, why, size);
+    if (wl_backend_requested() <= 0 || control_fd() >= 0) return base_app_action(stop ? "stop" : "open", name, why, size);
+    char out[256] = "";
+    char *const argv[] = { LOCACHY_SEAT, stop ? "--stop" : "--open", (char *)name, NULL };
+    if (settings_run(argv, NULL, out, sizeof out, NULL, 0, 30000, RUN_ERROR_FALLBACK) == 0) return 0;
+    base_copy_z(why, size, out[0] ? out : "locachy-seat failed");
+    return -1;
 }
 
 static void vm_app_remove_row(int idx)
@@ -628,7 +624,7 @@ static void vm_app_action_row(int idx, int stop)
     }
     char name[64], why[160] = "";
     base_copy_z(name, sizeof name, maintenance ? WINMAINT_APP : vm_apps[idx].name);
-    if (settings_app_action(stop ? "stop" : "open", name, why, sizeof why) == 0) {
+    if (settings_app_action(stop, name, why, sizeof why) == 0) {
         if (maintenance) set_notice(stop ? _("Requested graceful QMP shutdown for Maintenance Windows VM.") :
             _("Opening Maintenance Windows on the desktop (also available from Home)."));
         else noticef(stop ? _("Requested graceful shutdown for VM '%.40s'.") : _("Opening VM app '%.40s' on desktop."), name);

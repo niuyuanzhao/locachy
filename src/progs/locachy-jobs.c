@@ -183,7 +183,7 @@ static const struct arg_rule
 static const struct arg_slot
     pkg[] = { { .rule = &package, .repeat = 1 }, {0} }, kernel[] = { { .rule = &kernel_name }, {0} },
     onoff[] = { { .choices = ONOFF }, {0} }, app[] = { { .rule = &app_name, .repeat = 1 }, {0} },
-    section[] = { { .choices = "core=on core=off extra=on extra=off multilib=on multilib=off" }, {0} },
+    section[] = { { .choices = "core=on core=off extra=on extra=off multilib=on multilib=off alarm=on alarm=off aur=on aur=off" }, {0} },
     app_data[] = { { .rule = &app_name }, { .choices = "--data" }, {0} },
     device[] = { { .rule = &device_id }, {0} }, file[] = { { .rule = &input_file }, {0} },
     release[] = { { .rule = &device_id }, { .choices = "install upgrade downgrade reinstall update", .rule = &release_url }, {0} },

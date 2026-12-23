@@ -50,6 +50,12 @@ struct periph_hid_dev {
     unsigned nparts;
 };
 
+/* scandir() of numbered device nodes (event5, video0): entries whose name is
+ * prefix and a number, in number order. */
+struct dirent;
+int periph_node_named(const struct dirent *entry, const char *prefix);
+int periph_node_order(const struct dirent **a, const struct dirent **b);
+
 struct hid_session;
 enum periph_hid_direction { PERIPH_HID_EXPORT, PERIPH_HID_IMPORT };
 

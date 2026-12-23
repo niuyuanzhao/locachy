@@ -37,6 +37,15 @@ static int token_ok(const char *s, size_t min, size_t capacity, const char *char
     return n >= min && n < capacity && (!chars || strspn(s, chars) == n);
 }
 
+/* A decimal number in min..max with no sign, leading zero or suffix; else -1. */
+static long decimal(const char *text, long min, long max)
+{
+    char *end;
+    errno = 0;
+    long n = strtol(text, &end, 10);
+    return text[0] < '0' || text[0] > '9' || (text[0] == '0' && text[1]) || errno || *end || n < min || n > max ? -1 : n;
+}
+
 static enum extdisplay_setup_event broken(struct extdisplay_setup *s, const int *fds, int nfds)
 {
     for (int i = 0; i < nfds; i++) close(fds[i]);
@@ -160,9 +169,6 @@ int extdisplay_setup_request(struct extdisplay_setup *s, enum extdisplay_setup_c
     case EXTDISPLAY_SETUP_RELEASE:
         s->scanning_on_release = s->state == EXTDISPLAY_SETUP_SCANNING;
         break;
-    case EXTDISPLAY_SETUP_CANCEL:
-        /* Keep the endpoint until its source-end report (there may be queued slots). */
-        break;
     case EXTDISPLAY_SETUP_LAN_START:
         if (s->lan == EXTDISPLAY_LAN_STOPPING) { errno = EINVAL; return -1; }
         s->lan_requested = 1;
@@ -199,7 +205,7 @@ int extdisplay_setup_request(struct extdisplay_setup *s, enum extdisplay_setup_c
         snprintf(line, sizeof line, "%s %d", text, command == EXTDISPLAY_SETUP_REMEMBER ? selected : t->slot);
         text = line;
         break;
-    default:
+    default: /* CANCEL keeps the endpoint until its source-end report (there may be queued slots). */
         break;
     }
     if (base_packet_send(s->fd, text, strlen(text), NULL, 0, MSG_DONTWAIT) < 0) {
@@ -334,31 +340,6 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         if (at[1] || (unsigned)slot >= EXTDISPLAY_BROKER_SLOTS) return broken(s, fds, nfds);
     }
 
-    /* Decimal index, port, count or window's seconds left, with no sign, leading
-     * zero, or suffix; only the seconds left may be 0. */
-    const char *value = NULL;
-    long number = 0, min = 1, max = 0;
-    if (cmd == REPLY_IFACE) {
-        value = tok[4];
-        max = INT_MAX;
-    } else if (cmd == REPLY_READY) {
-        value = tok[3];
-        max = 65535;
-    } else if (cmd == REPLY_PAIR && arity == 4 && !strcmp(tok[1], "code")) {
-        value = tok[3];
-        min = 0;
-        max = EXTDISPLAY_PAIR_SECONDS;
-    } else if (cmd == REPLY_PAIR && arity == 3 && !strcmp(tok[1], "wrong")) {
-        value = tok[2];
-        max = EXTDISPLAY_PAIR_ATTEMPTS;
-    }
-    if (value) {
-        char *end;
-        if (value[0] < '0' || value[0] > '9' || (value[0] == '0' && (value[1] || min))) return broken(s, fds, nfds);
-        errno = 0;
-        number = strtol(value, &end, 10);
-        if (errno || *end || number > max) return broken(s, fds, nfds);
-    }
     s->implicit_end = 0;
     enum extdisplay_setup_event event = EXTDISPLAY_SETUP_EV_ENDED;
     int reason = -1;
@@ -439,6 +420,7 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
             return broken(s, fds, nfds);
         int named = one && !strcmp(what, "name") && token_ok(arg, 1, sizeof t->name, NULL);
         int failed = one && !strcmp(what, "failed");
+        long wrong = !cable && one && !strcmp(what, "wrong") ? decimal(arg, 1, EXTDISPLAY_PAIR_ATTEMPTS) : -1;
         if (t->state == TRUST_IDLE) {
             /* A late name or failure can cross an unanswered cable refusal. */
             if (!cable || !t->unanswered || !(named || failed)) return broken(s, fds, nfds);
@@ -462,15 +444,17 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
             if (cable) t->show = 1;
             t->state = TRUST_IDLE;
         } else if (!cable && two && !strcmp(what, "code")) {
-            if (!token_ok(arg, EXTDISPLAY_PAIR_DIGITS, sizeof t->code, "0123456789")) return broken(s, fds, nfds);
+            long seconds = decimal(tok[first + 1], 0, EXTDISPLAY_PAIR_SECONDS);
+            if (seconds < 0 || !token_ok(arg, EXTDISPLAY_PAIR_DIGITS, sizeof t->code, "0123456789"))
+                return broken(s, fds, nfds);
             /* The code comes again if the host asking leaves, even across accept. */
             if (closing) return EXTDISPLAY_SETUP_EV_NONE;
             memcpy(t->code, arg, sizeof t->code);
-            t->seconds = (int)number;
+            t->seconds = (int)seconds;
             t->deadline = 0;
             t->state = TRUST_OPEN;
-        } else if (!cable && one && !strcmp(what, "wrong") && t->state != TRUST_ASKING) {
-            t->wrong = (int)number;
+        } else if (wrong > 0 && t->state != TRUST_ASKING) {
+            t->wrong = (int)wrong;
         } else if (!cable && one && !strcmp(what, "closed") && extdisplay_setup_reason_text(arg, 2)) {
             snprintf(t->reason, sizeof t->reason, "%s", arg);
             t->outcome = TRUST_CLOSED;
@@ -513,7 +497,8 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         snprintf(s->progress, sizeof s->progress, "%s", tok[2]);
         return EXTDISPLAY_SETUP_EV_PROGRESS;
     case REPLY_IFACE: {
-        if (!token_ok(tok[1], 1, sizeof s->ifaces[0].name, IFNAME_CHARS) ||
+        long ifindex = decimal(tok[4], 1, INT_MAX);
+        if (ifindex < 0 || !token_ok(tok[1], 1, sizeof s->ifaces[0].name, IFNAME_CHARS) ||
             !token_ok(tok[2], 1, sizeof s->ifaces[0].driver, NULL)) return broken(s, fds, nfds);
         int up = strcmp(tok[3], "up") == 0, down = strcmp(tok[3], "down") == 0;
         if (!up && !down) return broken(s, fds, nfds);
@@ -526,7 +511,7 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
             snprintf(i->name, sizeof i->name, "%s", tok[1]);
             snprintf(i->driver, sizeof i->driver, "%s", tok[2]);
             i->carrier = up;
-            i->ifindex = (int)number;
+            i->ifindex = (int)ifindex;
             snprintf(i->address, sizeof i->address, "%s", tok[5]);
         }
         return EXTDISPLAY_SETUP_EV_NONE;
@@ -539,8 +524,8 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         event = releasing ? EXTDISPLAY_SETUP_EV_NONE : EXTDISPLAY_SETUP_EV_LIST;
         break;
     case REPLY_READY:
-        if (s->cable_ready || strcmp(tok[1], s->pairing) || !token_ok(tok[2], 1, sizeof s->linklocal, IFNAME_CHARS ":%"))
-            return broken(s, fds, nfds);
+        if (s->cable_ready || strcmp(tok[1], s->pairing) || !token_ok(tok[2], 1, sizeof s->linklocal, IFNAME_CHARS ":%") ||
+            decimal(tok[3], 1, 65535) < 0) return broken(s, fds, nfds);
         s->cable_ready = 1;
         snprintf(s->linklocal, sizeof s->linklocal, "%s", tok[2]);
         snprintf(s->port, sizeof s->port, "%s", tok[3]);
@@ -978,9 +963,7 @@ pid_t extdisplay_setup_spawn_broker(const char *path, int *control)
 void extdisplay_setup_reap_broker(pid_t pid)
 {
     if (pid <= 0) return;
-    pid_t done;
-    do { done = waitpid(pid, NULL, WNOHANG); } while (done < 0 && errno == EINTR);
-    if (done != 0) return;
+    if (waitpid(pid, NULL, WNOHANG) != 0) return;
     /* Let the broker process EOF and restore the link before sending a
      * signal. base_child_wait() kills on timeout, so observe via pidfd first. */
     const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 5000 };

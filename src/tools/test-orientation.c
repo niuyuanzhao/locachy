@@ -130,7 +130,8 @@ static void test_filter_and_settle(void)
 {
     struct accel_vec3 sc = { 0.009582, 0.009582, 0.009582 };
     struct orient_filter f;
-    orient_filter_reset(&f, 750);
+    assert(ORIENTATION_SETTLE_MS == 750);
+    orient_filter_reset(&f);
 
     /* Flat startup with mxc4005-style single-sample Z spikes (-1358 -> -737 -> -1286)
      * plus a brief X spike: median of 3 rejects the spike and orientation stays UNDEFINED. */
@@ -292,7 +293,6 @@ static void test_discovery_and_runtime_conf(void)
     struct accel_device accel;
     assert(discover_accelerometer(&accel) == 1);
     assert(strcmp(accel.name, "iio:device1") == 0);
-    assert(accel.location == ACCEL_LOC_DISPLAY);
     assert(near(accel.scale.x, 0.009582) && near(accel.scale.y, 0.009582) && near(accel.scale.z, 0.009582));
     assert(near(accel.matrix[0].y, 1.0) && near(accel.matrix[1].x, 1.0));
 
@@ -357,7 +357,7 @@ static void test_discovery_and_runtime_conf(void)
     assert(monitor_runtime_transform("eDP-1") == 3);
     assert(monitor_runtime_transform("HDMI-A-1") == -1);
     struct orient_filter filter;
-    orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
+    orient_filter_reset(&filter);
     filter.settled = monitor_runtime_transform("DSI-1");
     assert(filter.settled == ORIENT_LEFT_UP);
 

@@ -411,40 +411,32 @@ int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s
     }
     if (s->capture_ms || s->capture) {
         struct wl_toplevel *first = g->windows ? g->windows->first : NULL;
-        int live = s->flags & WL_OVERLAY_LIVE_CAPTURE;
-        size_t n = 0;
-        for (struct wl_layer_output *o = g->outputs; o; o = o->next) n++;
-        struct wl_capture *bg = n ? calloc(n, sizeof *bg) : NULL;
-        int cap_rc = n && !bg ? -1 : 0;
-        if (!cap_rc) {
-            wl_toplevel_pair(&g->listed, first);
-            for (struct wl_toplevel *t = first; t; t = t->next) {
-                struct wl_overlay_window *w = (struct wl_overlay_window *)t;
-                wl_capture_start(&w->cap, g->copier, g->shm, g->copier && t->listed && g->window_sources ?
-                    ext_foreign_toplevel_image_capture_source_manager_v1_create_source(g->window_sources, t->listed->handle) :
-                    NULL, &w->img, live, w, s->capture);
-            }
-            size_t i = 0;
-            for (struct wl_layer_output *o = g->outputs; o; o = o->next) {
-                wl_capture_start(&bg[i++], g->copier, g->shm, g->copier && g->output_sources ?
-                    ext_output_image_capture_source_manager_v1_create_source(g->output_sources, o->wl) : NULL,
-                    &o->bg, 0, NULL, s->capture);
-            }
-            double deadline = uptime() + s->capture_ms / 1000.0;
-            while (!overlay_finished(g) && (cap_rc = wl_display_dispatch_pending(g->display)) >= 0) {
-                int pending = 0;
-                for (size_t i = 0; i < n; i++) pending |= !bg[i].done;
-                for (struct wl_toplevel *t = g->windows ? g->windows->first : NULL; t; t = t->next)
-                    pending |= !((struct wl_overlay_window *)t)->cap.done;
-                if (!pending || overlay_finished(g) || uptime() >= deadline ||
-                    (cap_rc = wl_overlay_pump(g, deadline, NULL, stop_fd)) < 0) break;
-            }
-            for (size_t i = 0; i < n; i++) wl_capture_free(&bg[i]);
-            free(bg);
-            if (!live) {
-                for (struct wl_toplevel *t = g->windows ? g->windows->first : NULL; t; t = t->next)
-                    wl_capture_free(&((struct wl_overlay_window *)t)->cap);
-            }
+        int live = s->flags & WL_OVERLAY_LIVE_CAPTURE, cap_rc = 0;
+        wl_toplevel_pair(&g->listed, first);
+        for (struct wl_toplevel *t = first; t; t = t->next) {
+            struct wl_overlay_window *w = (struct wl_overlay_window *)t;
+            wl_capture_start(&w->cap, g->copier, g->shm, g->copier && t->listed && g->window_sources ?
+                ext_foreign_toplevel_image_capture_source_manager_v1_create_source(g->window_sources, t->listed->handle) :
+                NULL, &w->img, live, w, s->capture);
+        }
+        for (struct wl_layer_output *o = g->outputs; o; o = o->next) {
+            wl_capture_start(&o->bg_cap, g->copier, g->shm, g->copier && g->output_sources ?
+                ext_output_image_capture_source_manager_v1_create_source(g->output_sources, o->wl) : NULL,
+                &o->bg, 0, NULL, s->capture);
+        }
+        double deadline = uptime() + s->capture_ms / 1000.0;
+        while (!overlay_finished(g) && (cap_rc = wl_display_dispatch_pending(g->display)) >= 0) {
+            int pending = 0;
+            for (struct wl_layer_output *o = g->outputs; o; o = o->next) pending |= !o->bg_cap.done;
+            for (struct wl_toplevel *t = g->windows ? g->windows->first : NULL; t; t = t->next)
+                pending |= !((struct wl_overlay_window *)t)->cap.done;
+            if (!pending || overlay_finished(g) || uptime() >= deadline ||
+                (cap_rc = wl_overlay_pump(g, deadline, NULL, stop_fd)) < 0) break;
+        }
+        for (struct wl_layer_output *o = g->outputs; o; o = o->next) wl_capture_free(&o->bg_cap);
+        if (!live) {
+            for (struct wl_toplevel *t = g->windows ? g->windows->first : NULL; t; t = t->next)
+                wl_capture_free(&((struct wl_overlay_window *)t)->cap);
         }
         if (cap_rc < 0) {
             say("%s: initial capture failed: %s", s->name, strerror(errno));

@@ -279,18 +279,16 @@ void ui_app_sync_log_pane(struct ui_app *app, struct ui_log *l, const char *path
     size_t old_top = l->top, old_count = l->count + !!l->used;
     l->top = p->top > 0 ? (size_t)p->top : 0;
     l->view_rows = p->area.rows > 0 ? (size_t)p->area.rows : 1;
-    int result = ui_log_tail_path(l, path);
-    if (result < 0 && errno != EAGAIN) {
-        int error = errno;
+    int result = ui_log_tail_path(l, path), error = errno;
+    /* Do not clobber a caller's own notice (e.g. pending keys/providers). */
+    int owns = app->notice_buf && app->log_notice.text[0] && app->notice_buf->role == app->log_notice.role &&
+               strcmp(app->notice_buf->text, app->log_notice.text) == 0;
+    if (result < 0 && error != EAGAIN) {
         ui_log_reset(l);
         if (app->notice_buf) {
             const char *msg = N_("Cannot read %s: %s");
             struct ui_notice notice = {0};
             ui_notice_set(&notice, THEME_ERROR, app_translate ? app_translate(msg) : msg, path, strerror(error));
-            /* Do not clobber a caller's own notice (e.g. pending keys/providers). */
-            int owns = app->log_notice.text[0] &&
-                       app->notice_buf->role == app->log_notice.role &&
-                       strcmp(app->notice_buf->text, app->log_notice.text) == 0;
             if (!app->notice_buf->text[0] || owns) {
                 if (app->notice_buf->role != notice.role || strcmp(app->notice_buf->text, notice.text))
                     app->dirty = 1;
@@ -300,10 +298,8 @@ void ui_app_sync_log_pane(struct ui_app *app, struct ui_log *l, const char *path
                 app->log_notice.text[0] = '\0';
             }
         } else fprintf(stderr, "Cannot read %s: %s\n", path, strerror(error));
-    } else if (result >= 0 && app->log_notice.text[0]) {
-        if (app->notice_buf &&
-            app->notice_buf->role == app->log_notice.role &&
-            strcmp(app->notice_buf->text, app->log_notice.text) == 0) {
+    } else if (result >= 0) {
+        if (owns) {
             app->notice_buf->text[0] = '\0';
             app->dirty = 1;
         }

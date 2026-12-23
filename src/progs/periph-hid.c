@@ -89,17 +89,16 @@ static int read_part(int fd, struct periph_pad_part *p, int *eligible, struct in
     return 0;
 }
 
-static int event_entry(const struct dirent *de)
+int periph_node_named(const struct dirent *entry, const char *prefix)
 {
-    const char *name = de->d_name;
-    return !strncmp(name, "event", 5) && name[5] && !name[5 + strspn(name + 5, digits)];
+    size_t n = strlen(prefix);
+    const char *number = entry->d_name + n;
+    return !strncmp(entry->d_name, prefix, n) && *number && !number[strspn(number, digits)];
 }
 
-static int event_order(const struct dirent **a, const struct dirent **b)
-{
-    int order = natural_cmp((*a)->d_name, (*b)->d_name, 1);
-    return order ? order : strcmp((*a)->d_name, (*b)->d_name);
-}
+int periph_node_order(const struct dirent **a, const struct dirent **b) { return natural_cmp((*a)->d_name, (*b)->d_name, 1); }
+
+static int event_entry(const struct dirent *entry) { return periph_node_named(entry, "event"); }
 
 static int same_node(int fd, const struct periph_pad_part *p)
 {
@@ -128,7 +127,7 @@ int periph_hid_scan(const char *sysfs_input, const char *dev_root,
     if (!sysfs_input) sysfs_input = "/sys/class/input";
     if (!dev_root) dev_root = "/dev/input";
     struct dirent **entries;
-    int count = scandir(sysfs_input, &entries, event_entry, event_order);
+    int count = scandir(sysfs_input, &entries, event_entry, periph_node_order);
     if (count < 0) return errno == ENOENT ? 0 : -1;
     struct scan_node *nodes = calloc(count ? (size_t)count : 1, sizeof *nodes);
     int found = 0, n = 0;

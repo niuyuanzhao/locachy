@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,8 +28,16 @@ static char fail_mod2[64];
 static int fail_errno2;
 static char eexist_mod[64];
 
+static int term_held(void)
+{
+    sigset_t held;
+    assert(sigprocmask(SIG_BLOCK, NULL, &held) == 0);
+    return sigismember(&held, SIGTERM);
+}
+
 static long test_finit_module(int fd, const char *opts, int flags)
 {
+    assert(term_held()); /* process 1's SIGTERM waits until the module is in */
     char buf[64];
     ssize_t n = read(fd, buf, sizeof buf - 1);
     assert(n > 0);
@@ -63,6 +72,43 @@ static long test_finit_module(int fd, const char *opts, int flags)
 #define MODLOAD_FINIT_MODULE(fd, opts, flags) test_finit_module((fd), (opts), (flags))
 #include "../base/modload.c"
 #undef MODLOAD_FINIT_MODULE
+
+/* Free every table and take back every default, so that each case starts as process 1 does. */
+static void modload_reset_for_test(void)
+{
+    if (uevents >= 0) { close(uevents); uevents = -1; }
+    for (int i = 0; i < nmodules; i++) {
+        free(modules[i].name);
+        for (int j = 0; j < modules[i].ndeps; j++) free(modules[i].deps[j]);
+        free(modules[i].deps);
+    }
+    free(modules); modules = NULL; nmodules = 0;
+    free(mod_hash); mod_hash = NULL; mod_hash_size = 0;
+    free(aliases); aliases = NULL; naliases = 0; aliases_indexed = 0;
+    for (int i = 0; i < nbuckets; i++) free(buckets[i].indices);
+    free(buckets); buckets = NULL; nbuckets = capbuckets = 0;
+    free(wild_aliases); wild_aliases = NULL; nwild_aliases = capwild_aliases = 0;
+    for (int i = 0; i < nmod_options; i++) { free(mod_options[i].name); free(mod_options[i].params); }
+    free(mod_options); mod_options = NULL; nmod_options = capmod_options = 0;
+    for (int i = 0; i < nblacklist; i++) free(blacklist[i]);
+    free(blacklist); blacklist = NULL; nblacklist = capblacklist = 0;
+    for (int i = 0; i < nsoftdeps; i++) {
+        free(softdeps[i].name);
+        for (int j = 0; j < softdeps[i].npre; j++) free(softdeps[i].pre[j]);
+        free(softdeps[i].pre);
+        for (int j = 0; j < softdeps[i].npost; j++) free(softdeps[i].post[j]);
+        free(softdeps[i].post);
+    }
+    free(softdeps); softdeps = NULL; nsoftdeps = capsoftdeps = 0;
+    free(dep_buf); dep_buf = NULL;
+    free(alias_buf); alias_buf = NULL;
+    dir[0] = '\0';
+    input_changed = 0;
+    loaded = unused = failed = 0;
+    modload_cmdline_path = "/proc/cmdline";
+    modload_sysfs_devices = "/sys/devices";
+    modload_quiet_ms = 500;
+}
 
 void say(const char *fmt, ...)
 {
@@ -659,11 +705,12 @@ int main(int argc, char **argv)
     test_softdep_and_cycles(base);
     test_modules_load_before_coldplug(base);
     test_cmdline_module_options(base);
+    assert(!term_held()); /* and ends the loader between two modules */
 
     if (own_dir) {
         rm_rf(base);
     }
     puts("PASS modload: modprobe.d precedence/options/blacklist, /proc/cmdline blacklist, "
-         "softdep pre/post and cycles, modules.softdep, modules-load.d before coldplug");
+         "softdep pre/post and cycles, modules.softdep, modules-load.d before coldplug, SIGTERM held per module");
     return 0;
 }

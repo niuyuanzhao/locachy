@@ -328,26 +328,18 @@ int listener_open(int netns, int home_ns, const struct extdisplay_endpoint *link
     if (link->ifindex <= 0 || !IN6_IS_ADDR_LINKLOCAL(&link->address)) { errno = EINVAL; return -1; }
     if (netns >= 0 && setns(netns, CLONE_NEWNET) < 0) return -1;
     int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), one = 1;
-    if (netns >= 0 && setns(home_ns, CLONE_NEWNET) < 0) {
-        int error = errno;
-        *stranded = 1;
-        if (fd >= 0) close(fd);
-        errno = error;
-        return -1;
-    }
-    if (fd < 0) return -1;
-    struct sockaddr_in6 address = { .sin6_family = AF_INET6, .sin6_port = htons(EXTDISPLAY_BROKER_PORT),
-                                   .sin6_addr = link->address, .sin6_scope_id = (unsigned)link->ifindex };
-    if (setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &link->ifindex, sizeof link->ifindex) < 0 ||
-        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
-        bind(fd, (struct sockaddr *)&address, sizeof address) < 0 || listen(fd, EXTDISPLAY_BROKER_SLOTS) < 0) {
-        int error = errno;
-        close(fd);
-        errno = error;
-        return -1;
-    }
-    return fd;
+    const struct sockaddr_in6 address = { .sin6_family = AF_INET6, .sin6_port = htons(EXTDISPLAY_BROKER_PORT),
+                                          .sin6_addr = link->address, .sin6_scope_id = (unsigned)link->ifindex };
+    *stranded = netns >= 0 && setns(home_ns, CLONE_NEWNET) < 0;
+    if (!*stranded && fd >= 0 &&
+        setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &link->ifindex, sizeof link->ifindex) == 0 &&
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) == 0 &&
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0 &&
+        bind(fd, (const struct sockaddr *)&address, sizeof address) == 0 && listen(fd, EXTDISPLAY_BROKER_SLOTS) == 0) return fd;
+    int error = errno;
+    if (fd >= 0) close(fd);
+    errno = error;
+    return -1;
 }
 
 static int route_each(struct nlmsghdr *h, void *context)
@@ -423,8 +415,7 @@ int sysfs_driver(const char *name, char *driver, size_t size)
     n = readlink(path, target, sizeof target - 1);
     if (n > 0) {
         target[n] = 0;
-        const char *base = strrchr(target, '/');
-        base = base ? base + 1 : target;
+        const char *base = base_path_name(target);
         if (strlen(base) >= size) return -1;
         strcpy(driver, base);
         return 0;

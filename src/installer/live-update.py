@@ -4,6 +4,8 @@
 The live entry calls this after fetching a complete checkout. Builds are staged
 beside one another and published only after success; the old process is never
 signalled. It switches itself with exec, passing its state through a sealed fd.
+A medium's own are built so too, in its root while it is made (--mode medium):
+they start as they are for as long as their source and its packages are the same.
 """
 import argparse
 import hashlib
@@ -18,32 +20,30 @@ import tempfile
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "link"), "/usr/local/lib/locachy"]
 import locachy_config  # noqa: E402
-from locachy_sys import host_hash  # noqa: E402
+from locachy_sys import arch_info, host_hash  # noqa: E402
 from locachy_upstream import tree_digest  # noqa: E402
 
 
-LIVE_INPUTS = ("base", "po", "installer/make-live.sh", "installer/live-update.py",
+MEDIUM = Path("/usr/local/lib/locachy/live")  # what --mode medium built (make-installer.sh's hook)
+# What make-live.sh reads, beside the baseline architecture and the packages (build()).
+LIVE_INPUTS = ("base", "po", "installer/make-live.sh", "installer/live-update.py", "tools/base-library.sh",
                "progs/installer.c", "progs/installer-session.inc", "progs/term.c", "progs/rescue.c",
                "progs/keytable.c", "progs/clipboard.c", "link/64-locachy-cjk-prefer.conf")
 
 
-def check_programs(stage):
-    for name in ("installer", "term", "rescue"):
-        program = stage / "usr/local/bin" / name
-        if not program.is_file() or not os.access(program, os.X_OK):
-            raise RuntimeError("the live build did not produce an executable " + name)
+def complete(stage):
+    """Whether stage has every program a live build makes, executable."""
+    return all(os.access(stage / "usr/local/bin" / name, os.X_OK) for name in ("installer", "term", "rescue"))
 
 
-def build(source, root=Path("/"), state=Path("/run/locachy-installer/live")):
+def build(source, root=Path("/"), state=Path("/run/locachy-installer/live"), medium=MEDIUM, timeout=600):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A serial refresh can overlap tty1 startup. Only one process may build
     # and publish for this live root; the lock is closed before the UI exec.
     with locachy_config.file_lock((state / "build.lock").absolute()):
         # A source-identical program must be relinked after the live ABI changes.
-        inputs = tree_digest(source, format="installer", names=LIVE_INPUTS)
+        inputs = tree_digest(source, format="installer", names=LIVE_INPUTS) + arch_info()["baseline_march"]
         fingerprint = hashlib.sha256((inputs + host_hash()).encode()).hexdigest()
-        stage = state / fingerprint
-        metadata = stage / "live.json"
         # The input hash identifies the binary, while revision identifies the whole
         # repository. A backend-only update need not rebuild the live interface.
         result = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"],
@@ -57,43 +57,36 @@ def build(source, root=Path("/"), state=Path("/run/locachy-installer/live")):
                 revision = str(json.loads(origin.read_text(encoding="utf-8")).get("commit", ""))
             except (OSError, ValueError, AttributeError):
                 revision = ""
-        if not metadata.is_file():
+        stage = next(filter(complete, (medium / fingerprint, state / fingerprint)), None)
+        if stage is None:
+            stage = state / fingerprint
             temporary = Path(tempfile.mkdtemp(prefix="build-", dir=state))
             try:
                 print("Installer: building the live programs from " + (revision[:12] or "the bundled source"),
                       file=sys.stderr, flush=True)
                 subprocess.run(["sh", str(source / "installer/make-live.sh"), str(source), str(temporary)],
-                               check=True, stdout=sys.stderr, stderr=sys.stderr, timeout=600)
-                check_programs(temporary)
-                data = {"format": 1, "input_hash": fingerprint, "revision": revision,
-                        "source": str(source), "frontend": str(stage / "usr/local/bin/installer")}
-                locachy_config.write_json_atomic(temporary / "live.json", data, locked=False, indent=None, sort_keys=False)
+                               check=True, stdout=sys.stderr, stderr=sys.stderr, timeout=timeout)
+                if not complete(temporary):
+                    raise RuntimeError("the live build did not produce every program, executable")
                 temporary.rename(stage)
             finally:
                 if temporary.exists():
                     shutil.rmtree(temporary)
-        data = json.loads(metadata.read_text(encoding="utf-8"))
-        if (data.get("format") != 1 or data.get("input_hash") != fingerprint or
-                data.get("frontend") != str(stage / "usr/local/bin/installer")):
-            raise RuntimeError("the staged live programs are incomplete")
-        check_programs(stage)
         # Compiled tools and catalogs are published through a same-directory rename.
         # Do not replace the clipboard daemon: its protocol is shared, and it may
         # hold the text a person is copying between this interface and its terminal.
-        for directory in ("usr/local/bin", "usr/local/lib/locachy", "usr/local/share", "usr/lib/locale",
-                          "etc/fonts/conf.d"):
-            for path in sorted((stage / directory).rglob("*")):
-                if not path.is_file() or path.name == "clipboard":
-                    continue
-                target = root / path.relative_to(stage)
+        for path in sorted(stage.rglob("*")):
+            target = root / path.relative_to(stage)
+            if path.is_file() and not (path.name == "clipboard" and target.exists()):
                 locachy_config.atomic_write_bytes(target, path.read_bytes(), mode=path.stat().st_mode & 0o777)
-        return dict(data, revision=revision, source=str(source))
+        return {"input_hash": fingerprint, "revision": revision, "source": str(source),
+                "frontend": str(stage / "usr/local/bin/installer")}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--mode", required=True, choices=("ui", "refresh"))
+    parser.add_argument("--mode", required=True, choices=("ui", "refresh", "medium"))
     parser.add_argument("--update-repo")
     parser.add_argument("--update-branch")
     parser.add_argument("--apps-repo")
@@ -105,6 +98,9 @@ def main():
                                   how.startswith("bundled:") and how not in (
                                       "bundled: updates are off", "bundled: local changes over the fetched commit")):
         raise RuntimeError("the source could not be refreshed: " + how)
+    if args.mode == "medium":
+        build(source, state=MEDIUM, timeout=None)  # an emulated machine may make it: nobody waits at a screen
+        return
     data = build(source)
     snapshot = os.environ.get("LOCACHY_INSTALL_SNAPSHOT")
     if snapshot:

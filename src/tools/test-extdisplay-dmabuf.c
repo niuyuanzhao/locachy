@@ -326,7 +326,7 @@ static void test_shm_double_buffer(void)
     assert(screen_take(8) && noutputs == 1);
     /* Ordinary take creates only 1 dumb buffer (no overhead for TUIs). */
     assert(buffers == 1 && fbs == 1 && mappings == 1);
-    assert(outputs[0].back_map == NULL && outputs[0].back_fb_id == 0);
+    assert(outputs[0].back.map == NULL && outputs[0].back.fb_id == 0);
     uint32_t fb0 = outputs[0].fb_id;
     uint8_t *map0 = outputs[0].map;
     memset(map0, 0x11, (size_t)outputs[0].map_size);
@@ -341,24 +341,24 @@ static void test_shm_double_buffer(void)
     flip_calls = 0;
     assert(screen_present_shm_flip(frame1, 16, 8) == 1);
     assert(buffers == 2 && fbs == 2 && mappings == 2);
-    assert(flip_calls == 1 && last_flip_fb == outputs[0].back_fb_id);
+    assert(flip_calls == 1 && last_flip_fb == outputs[0].back.fb_id);
     assert(screen_flip_fd() == 8);
     assert(*(uint32_t *)map0 == 0x11111111u); /* live front buffer untouched */
-    assert(*(uint32_t *)outputs[0].back_map == frame1[0]);
+    assert(*(uint32_t *)outputs[0].back.map == frame1[0]);
 
     /* A second present while flip is in flight is refused with EBUSY (never overwrites). */
     errno = 0;
     assert(screen_present_shm_flip(frame2, 16, 8) == -1 && errno == EBUSY);
-    assert(*(uint32_t *)outputs[0].back_map == frame1[0]);
+    assert(*(uint32_t *)outputs[0].back.map == frame1[0]);
 
     /* Complete flip 1: front/back swap so map0 becomes the new back buffer. */
-    uint32_t fb1 = outputs[0].back_fb_id;
-    uint8_t *map1 = outputs[0].back_map;
+    uint32_t fb1 = outputs[0].back.fb_id;
+    uint8_t *map1 = outputs[0].back.map;
     queue_flip_event(last_flip_user_data);
     assert(screen_flip_complete() == 1);
     assert(screen_flip_fd() == -1);
     assert(outputs[0].fb_id == fb1 && outputs[0].map == map1);
-    assert(outputs[0].back_fb_id == fb0 && outputs[0].back_map == map0);
+    assert(outputs[0].back.fb_id == fb0 && outputs[0].back.map == map0);
 
     /* Frame 2 writes into map0 (now off-screen back buffer), leaving map1 untouched! */
     assert(screen_present_shm_flip(frame2, 16, 8) == 1);
@@ -408,7 +408,7 @@ static void test_shm_double_buffer(void)
     assert(buffers == 0 && fbs == 0 && mappings == 0);
     free(drawing_surface->pixels);
     drawing_surface->pixels = NULL;
-    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
+    drop_presented(drawing_surface);
     unlink(test_font);
     puts("PASS: SHM double-buffered PAGE_FLIP never writes into live scanout buffer");
 }
@@ -445,7 +445,7 @@ static void test_dmabuf_flip_sync(void)
     /* Matching FLIP_COMPLETE finishes flip 0 and moves slot 0 to active scanout. */
     queue_flip_event((uint64_t)slot0_fb);
     assert(screen_flip_complete() == 1 && screen_flip_fd() == -1);
-    assert(outputs[0].dmabuf_fb_id == slot0_fb && outputs[0].dmabuf_active_slot == 0);
+    assert(outputs[0].dmabuf_fb_id == slot0_fb && outputs[0].dmabuf_cache_fb[0] == slot0_fb);
 
     /* Slot 1 imports and flips; cached slot 0 re-presents with num_planes==0 and no ADDFB2. */
     assert(screen_present_dmabuf_planes(&p1, 16, 8) == 1);
@@ -481,7 +481,7 @@ static void test_dmabuf_flip_sync(void)
     assert(buffers == 0 && fbs == 0 && mappings == 0);
     free(drawing_surface->pixels);
     drawing_surface->pixels = NULL;
-    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
+    drop_presented(drawing_surface);
     unlink(test_font);
     puts("PASS: DMA-BUF PAGE_FLIP sync, slot cache, user_data match, and dmabuf->SHM transition");
 }
@@ -518,8 +518,8 @@ static void test_dmabuf_turned_fallback(void)
         for (uint32_t x = 0; x < 8; x++)
             frame[y * 8 + x] = (y << 8) | x | 0x00100000u;
     assert(screen_present_shm_flip(frame, 8, 16) == 1);
-    const uint8_t *back = outputs[0].back_map;
-    uint32_t pitch = outputs[0].back_pitch;
+    const uint8_t *back = outputs[0].back.map;
+    uint32_t pitch = outputs[0].back.pitch;
     for (uint32_t ny = 0; ny < 8; ny++) {
         for (uint32_t nx = 0; nx < 16; nx++) {
             double u = (nx + 0.5) / 16.0, v = (ny + 0.5) / 8.0;
@@ -546,7 +546,7 @@ static void test_dmabuf_turned_fallback(void)
     assert(buffers == 0 && fbs == 0 && mappings == 0);
     free(drawing_surface->pixels);
     drawing_surface->pixels = NULL;
-    drop_presented(&drawing_surface->presented, &drawing_surface->presented_w, &drawing_surface->presented_h, &drawing_surface->presented_valid);
+    drop_presented(drawing_surface);
     unlink(test_font);
     puts("PASS: turned output refuses zero-copy dma-buf with ENOTSUP and rotates via SHM copy path");
 }

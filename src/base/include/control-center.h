@@ -12,9 +12,17 @@
  * framebuffer programs (base/screen.c, excluded on the lock screen).
  *
  * Configuration key in /etc/locachy/rc.conf:
- *   control_center_items="volume brightness rotate input tablet osk bt lock home overview mixer net settings"
+ *   control_center_items="volume brightness rotate input tablet osk bt awake lock home overview mixer net settings"
  *   (unset/empty -> CC_ITEMS_DEFAULT; "none" -> 0)
  */
+/* Keep awake, process 1's: the file is there while the display stays on and
+ * unlocked however long nobody types (until turned off or the next boot). A
+ * program asks for a change with the control message "keep-awake"
+ * "on"|"off"|"toggle", as for tablet mode (base.h). */
+#ifndef KEEP_AWAKE_STATE
+#define KEEP_AWAKE_STATE "/run/locachy/keep-awake"
+#endif
+
 #define CC_LOGICAL_W 400
 #define CC_BT_MAX    4
 #define CC_AUDIO_MAX 8
@@ -34,9 +42,10 @@ enum cc_item_bit {
     CC_ITEM_MIXER      = 1u << 10,
     CC_ITEM_NET        = 1u << 11,
     CC_ITEM_SETTINGS   = 1u << 12,
+    CC_ITEM_AWAKE      = 1u << 13,
 };
 
-#define CC_ITEMS_DEFAULT 0x1FFFu
+#define CC_ITEMS_DEFAULT 0x3FFFu
 
 struct cc_item_def {
     uint32_t bit;
@@ -63,6 +72,7 @@ enum cc_hit_kind {
     CC_HIT_TOGGLE_TABLET,
     CC_HIT_TOGGLE_OSK,
     CC_HIT_TOGGLE_BT,
+    CC_HIT_TOGGLE_AWAKE,
     CC_HIT_BT_DEVICE,
     CC_HIT_ACT_LOCK,
     CC_HIT_ACT_HOME,
@@ -79,6 +89,7 @@ enum cc_action {
     CC_ACT_CHANGED,
     CC_ACT_RELOAD_INIT,
     CC_ACT_TABLET_TOGGLE,
+    CC_ACT_AWAKE_TOGGLE,
     CC_ACT_OSK_TOGGLE,
     CC_ACT_LOCK,
     CC_ACT_HOME,
@@ -118,6 +129,7 @@ struct cc_state {
     int has_accel, rotate_on;
     int has_internal_input, input_enabled;
     int tablet_capable, tablet_on;
+    int awake_on; /* KEEP_AWAKE_STATE */
     int bt_pwr; /* -1 unavailable, 0 off, 1 on */
     struct base_bt_device bt_devs[CC_BT_MAX];
     int bt_count;

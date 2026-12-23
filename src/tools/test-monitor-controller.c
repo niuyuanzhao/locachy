@@ -191,8 +191,9 @@ int main(void)
     inventory.changed=0;head_event(NULL,&h,4,NULL,&one);assert(!inventory.changed);
     inventory.changed=0;head_event(NULL,&h,7,NULL,&one);assert(inventory.changed&&h.transform==1);
     inventory.changed=0;head_event(NULL,&h,7,NULL,&one);assert(!inventory.changed);
-    mode_size(&low,NULL,1280,720);assert(inventory.changed);
-    inventory.changed=0;mode_refresh(&low,NULL,25000);assert(inventory.changed);
+    union wl_argument size[] = { { .i = 1280 }, { .i = 720 } }, refresh = { .i = 25000 };
+    mode_event(NULL,&low,0,NULL,size);assert(inventory.changed&&low.width==1280&&low.height==720);
+    inventory.changed=0;mode_event(NULL,&low,1,NULL,&refresh);assert(inventory.changed&&low.refresh==25000);
     puts("PASS a late enabled head, transform change, and new mode capabilities mark layout selection dirty");
     for (int phase = LAYOUT_TEST; phase <= LAYOUT_APPLY; phase++) {
         memset(&layout, 0, sizeof layout);

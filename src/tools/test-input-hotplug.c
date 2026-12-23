@@ -1,6 +1,7 @@
 /* Input hotplug without physical inputs, uinput, DRM, PID 1, or privileges.
  * Pipes stand in for evdev queues; only discovery/capability/liveness ioctls
- * are doubled. Init and the frontend use the real lease control channel.
+ * and libinput's opening of a device are doubled. Init and the frontend use
+ * the real lease control channel.
  * Build with -ffunction-sections -fdata-sections -Wl,--gc-sections -lm. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -44,6 +45,14 @@ static int input_event_each(int (*fn)(const char *, void *), void *arg);
 #undef open
 #undef ioctl
 #undef base_input_event_each
+
+#ifdef CONFIG_LIBINPUT
+/* The pipes are no devices to libinput, and it must not look for them: it
+ * would stat this machine's own /dev/input/eventN and wait 2 s for one that
+ * udev has not initialised (a container with the host's /dev, no /run/udev). */
+struct libinput_device *libinput_path_add_device(struct libinput *context, const char *path)
+{ (void)context; (void)path; return NULL; }
+#endif
 
 #define NINPUT 4
 /* button: a device with only that key (a vendor's launch key) */

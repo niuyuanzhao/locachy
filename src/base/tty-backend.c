@@ -53,6 +53,7 @@
 #include <zlib.h>
 #endif
 
+#include "exec.h"
 #include "file-io.h"
 #include "internal.h"
 #include "wayland-backend.h"
@@ -94,8 +95,7 @@ static struct {
     int custom_fds;        /* 1 when tty_backend_use_fds() is active */
     int custom_cols, custom_rows, custom_xpx, custom_ypx, custom_mode;
 
-    struct termios orig_tio;
-    int have_orig_tio;
+    struct termios orig_tio; /* valid while sig_have_tio */
     int atexit_done;
 
     /* Negotiated capabilities */
@@ -151,7 +151,6 @@ static volatile sig_atomic_t sig_kitty_gfx;
 static volatile sig_atomic_t sig_kitty_kbd;
 static volatile sig_atomic_t sig_alt_screen;
 static volatile sig_atomic_t sig_have_tio;
-static struct termios sig_orig_tio;
 static int winch_pipe[2] = { -1, -1 };
 static pid_t sig_owner_pid; /* the process that installed the handlers; children must not touch the terminal */
 
@@ -183,7 +182,7 @@ static void on_fatal_signal(int sig)
             (void)write(ofd, tty_leave_screen, sizeof tty_leave_screen - 1);
         }
         if (sig_have_tio && sig_in_fd >= 0) {
-            tcsetattr((int)sig_in_fd, TCSANOW, &sig_orig_tio);
+            tcsetattr((int)sig_in_fd, TCSANOW, &T.orig_tio);
         }
     }
     signal(sig, SIG_DFL);
@@ -324,10 +323,8 @@ static void set_termios_mode(int raw_mode)
 {
     if (T.custom_fds || T.in_fd < 0) return;
     if (raw_mode) {
-        if (!T.have_orig_tio && tcgetattr(T.in_fd, &T.orig_tio) == 0) {
-            T.have_orig_tio = 1; sig_orig_tio = T.orig_tio; sig_have_tio = 1;
-        }
-        if (!T.have_orig_tio) return;
+        if (!sig_have_tio) sig_have_tio = tcgetattr(T.in_fd, &T.orig_tio) == 0;
+        if (!sig_have_tio) return;
         struct termios raw = T.orig_tio;
         raw.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
         raw.c_oflag &= (tcflag_t)~OPOST;
@@ -335,7 +332,7 @@ static void set_termios_mode(int raw_mode)
         raw.c_cflag = (raw.c_cflag & (tcflag_t)~(CSIZE | PARENB)) | CS8;
         raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 0;
         tcsetattr(T.in_fd, TCSANOW, &raw);
-    } else if (T.have_orig_tio) {
+    } else if (sig_have_tio) {
         tcsetattr(T.in_fd, TCSANOW, &T.orig_tio);
     }
 }
@@ -556,10 +553,10 @@ int tty_backend_open(int (*resize)(int width, int height, double scale, int with
     set_termios_mode(1);
     query_winsize();
 
-    static const struct { int mode; const char *name, *label; } modes[] = {
-        { TTY_MODE_PIXEL_KITTY, "kitty", "kitty-fb" },
-        { TTY_MODE_PIXEL_SIXEL, "sixel", "sixel-fb" },
-        { TTY_MODE_CELL, "cell", "ansi-cell" },
+    static const struct { const char *name, *label; } modes[] = {
+        [TTY_MODE_PIXEL_KITTY] = { "kitty", "kitty-fb" },
+        [TTY_MODE_PIXEL_SIXEL] = { "sixel", "sixel-fb" },
+        [TTY_MODE_CELL] = { "cell", "ansi-cell" },
     };
     int want = T.custom_fds ? T.custom_mode : TTY_MODE_NONE;
     int detected = TTY_MODE_NONE;
@@ -567,8 +564,8 @@ int tty_backend_open(int (*resize)(int width, int height, double scale, int with
         T.have_kitty_kbd = 0;
     } else {
         const char *m = getenv("LOCACHY_TTY_MODE");
-        for (size_t i = 0; m && i < sizeof modes / sizeof *modes; i++)
-            if (!strcmp(m, modes[i].name)) { want = modes[i].mode; break; }
+        for (int i = TTY_MODE_PIXEL_KITTY; m && !want && i <= TTY_MODE_CELL; i++)
+            if (!strcmp(m, modes[i].name)) want = i;
         detected = probe_capabilities(want);
     }
 
@@ -579,7 +576,7 @@ int tty_backend_open(int (*resize)(int width, int height, double scale, int with
         if (forced_pixel || detected) T.active = forced_pixel ? want : detected;
     } else if (forced_pixel) {
         say("tty: LOCACHY_TTY_MODE=%s requested but terminal reported no pixel size; falling back to cell mode",
-            want == TTY_MODE_PIXEL_KITTY ? modes[0].name : modes[1].name);
+            modes[want].name);
     }
 
     if (!T.custom_fds) {
@@ -605,10 +602,8 @@ int tty_backend_open(int (*resize)(int width, int height, double scale, int with
     }
     if (rc < 0) { tty_backend_close(); return -1; }
 
-    const char *mname = T.active == TTY_MODE_PIXEL_KITTY ? modes[0].label :
-                        T.active == TTY_MODE_PIXEL_SIXEL ? modes[1].label : modes[2].label;
     say("tty: mode=%s (%dx%d cells, %dx%d px, scale %.2f, kitty-kbd=%d, truecolor=%d by %s)",
-        mname, T.term_cols, T.term_rows, T.canvas_w, T.canvas_h, T.scale,
+        modes[T.active].label, T.term_cols, T.term_rows, T.canvas_w, T.canvas_h, T.scale,
         T.have_kitty_kbd, T.truecolor_by != NULL, T.truecolor_by ? T.truecolor_by : "none");
     return 0;
 }
@@ -635,7 +630,7 @@ void tty_backend_close(void)
     T.out = (struct out_buf){ 0 };
     T.rgb_buf = T.z_buf = T.idx_buf = NULL;
     T.rgb_cap = T.z_cap = T.idx_cap = 0;
-    T.active = TTY_MODE_NONE; T.have_orig_tio = 0;
+    T.active = TTY_MODE_NONE;
     T.canvas_w = T.canvas_h = T.px_w = T.px_h = T.cell_w_px = T.cell_h_px = 0;
     T.scale = 1.0;
     sig_have_tio = sig_alt_screen = 0; sig_owner_pid = 0;
@@ -1319,15 +1314,8 @@ int tty_backend_run(char *const argv[])
         execvp(argv[0], argv);
         _exit(127);
     }
-    if (pid > 0) {
-        int status = 0;
-        for (;;) {
-            pid_t r = waitpid(pid, &status, 0);
-            if (r == pid) { result = WIFEXITED(status) ? WEXITSTATUS(status) : -1; break; }
-            if (r < 0 && errno == EINTR) continue;
-            break;
-        }
-    }
+    int status = 0;
+    if (pid > 0 && base_child_wait(pid, 0, 0, &status) == 0 && WIFEXITED(status)) result = WEXITSTATUS(status);
 
     if (!T.custom_fds) {
         sigaction(SIGINT, &old_int, NULL);

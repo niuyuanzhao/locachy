@@ -28,7 +28,7 @@ set -euo pipefail
 out=$(realpath -m "$1")
 [ ! -e "$out" ] || { echo "$out exists" >&2; exit 2; }
 for f in /usr/lib/xdg-document-portal /usr/lib/xdg-permission-store /usr/bin/fusermount3 /dev/fuse /usr/local/lib; do
-    [ -e "$f" ] || { echo "SKIP test-docs-portal: no $f"; exit 0; }
+    [ -e "$f" ] || { echo "SKIP test-docs-portal: no $f"; exit 77; }
 done
 mkdir -p "$out"
 src=$(cd "$(dirname "$0")/.." && pwd)

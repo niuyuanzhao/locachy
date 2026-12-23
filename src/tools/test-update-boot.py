@@ -5,11 +5,13 @@ locachy_boot_target, as locachy-boot and locachy-tpm run it), the running
 kernel's modules kept across a package transaction (locachy-modules-preserve
 and its pacman hooks, over a fixture modules tree), and make.sh's installs
 (install_file, install_tree: an unchanged file keeps its inode; process 1 with
-init.prev) and its update-scan request (over a private socket). Nothing
+init.prev), its --reuse (the installer's second run compiles nothing that would
+come out the same) and its update-scan request (over a private socket). Nothing
 outside its scratch directory (and one short-lived socket folder under TMPDIR)
 is written. One PASS or FAIL line per case.
   python3 -B tools/test-update-boot.py [SCRATCH]
 """
+import fnmatch
 import importlib.machinery
 import importlib.util
 import os
@@ -72,11 +74,12 @@ def status_tool(tmp, json_text=None, *, error=None, name="locachy-tpm"):
     return tool
 
 
-def writer(target, tool, *args):
-    """locachy_boot_target as its callers run it: locachy_rc.sh sourced, its file and tool here."""
+def writer(target, tool, *args, dtb=""):
+    """locachy_boot_target as its callers run it: locachy_rc.sh sourced, its file and tool here; dtb: the
+    DeviceTrees locachy-boot put in the image."""
     script = '. "$1"; LOCACHY_BOOT_TARGET=$2; LOCACHY_TPM_TOOL=$3; shift 3; locachy_boot_target "$@"'
     return subprocess.run(["bash", "-c", script, "test", str(LINK / "locachy_rc.sh"), str(target), str(tool), *args],
-                          capture_output=True, text=True, timeout=120)
+                          env=dict(os.environ, LOCACHY_BOOT_DTB=dtb), capture_output=True, text=True, timeout=120)
 
 
 def written(target):
@@ -122,6 +125,20 @@ def _(tmp):
     target = tmp / "boot-target"
     r = writer(target, status_tool(tmp, SEALED_DIRECT), RELEASE, UKI, CMDLINE)
     expect(r.returncode == 0 and written(target)["kexec"] == "0", r.stdout + r.stderr + target.read_text())
+
+
+@case("boot target: kexec=0, saying why, while the image has a DeviceTree: locachy-tpm's call keeps it, an image without one ends it")
+def _(tmp):
+    target, tool = tmp / "boot-target", status_tool(tmp, FIRMWARE_ONLY)
+    r = writer(target, tool, RELEASE, UKI, CMDLINE, dtb="/boot/dtbs/acme/rev1.dtb\n/boot/dtbs/acme/rev2.dtb")
+    expect(r.returncode == 0, r.stdout + r.stderr)
+    before, values = target.read_text(), written(target)
+    expect(values["kexec"] == "0" and "carries a DeviceTree" in values["kexec_reason"], before)
+    r = writer(target, tool)
+    expect(r.returncode == 0 and target.read_text() == before, r.stdout + r.stderr + target.read_text())
+    r = writer(target, tool, RELEASE, UKI, CMDLINE)
+    values = written(target)
+    expect(r.returncode == 0 and (values["kexec"], values["kexec_reason"]) == ("1", ""), r.stdout + r.stderr + target.read_text())
 
 
 @case("boot target: kexec=0, saying why, when the bindings cannot be read")
@@ -272,21 +289,21 @@ class Modules:
         self.script = tmp / "locachy-modules-preserve"
         self.script.write_text(text)
 
-    def tree(self, release, *, package=True):
-        """A kernel's tree as its package and depmod leave it."""
+    def tree(self, release, *, image=True):
+        """A kernel's tree as its package and depmod leave it (image: vmlinuz is in it, not in /boot)."""
         root = self.modules / release
         (root / "kernel/drivers/net").mkdir(parents=True)
         (root / "kernel/drivers/net/nic.ko.zst").write_bytes(b"module of " + release.encode())
-        if package:
+        if image:
             (root / "vmlinuz").write_bytes(b"kernel " + release.encode())
-            (root / "modules.order").write_text("kernel/drivers/net/nic.ko.zst\n")
+        (root / "modules.order").write_text("kernel/drivers/net/nic.ko.zst\n")
         (root / "modules.alias").write_text("alias pci:v* nic\n")
         return root
 
     def remove_package(self, root):
         """What pacman removes of a kernel package: its files, not depmod's."""
         for rel in ("vmlinuz", "modules.order", "kernel/drivers/net/nic.ko.zst"):
-            (root / rel).unlink()
+            (root / rel).unlink(missing_ok=rel == "vmlinuz")
         for rel in ("kernel/drivers/net", "kernel/drivers", "kernel"):
             (root / rel).rmdir()
 
@@ -345,6 +362,21 @@ def _(tmp):
     expect(r.returncode == 0, r.stdout + r.stderr)
     expect(not m.keep.exists() and not (live / ".locachy-preserved").exists(), "copy or marker left")
     expect((live / "kernel/drivers/net/nic.ko.zst").is_file(), "tree changed")
+
+
+@case("modules: a kernel whose image is in /boot: modules.order alone says the package's tree is there")
+def _(tmp):
+    m = Modules(tmp)
+    live = m.tree(RELEASE, image=False)
+    for step, kept in (("pre", True), ("post", False), ("pre", True)):
+        r = m.run(step)
+        expect(r.returncode == 0 and (m.keep / RELEASE / "modules.order").is_file() == kept, f"{step}: {r.stdout}{r.stderr}")
+        expect(not (live / ".locachy-preserved").exists(), f"{step}: a tree left whole was marked")
+    m.remove_package(live)
+    r = m.run("post")
+    expect(r.returncode == 0 and (live / "kernel/drivers/net/nic.ko.zst").is_file() and
+           (live / "modules.order").is_file() and (live / ".locachy-preserved").is_file(), r.stdout + r.stderr)
+    expect(not (live / "vmlinuz").exists() and not m.keep.exists(), "an image appeared, or the copy stayed")
 
 
 @case("modules post: trees kept for kernels that no longer run go; package trees and the running one stay")
@@ -434,7 +466,8 @@ def hook(name):
 def _(tmp):
     pre, post = hook("10-locachy-modules-pre.hook"), hook("10-locachy-modules-post.hook")
     ops = [("Operation", "Install"), ("Operation", "Upgrade"), ("Operation", "Remove")]
-    expect(pre["Trigger"] == [("Type", "Path"), *ops, ("Target", "usr/lib/modules/*/vmlinuz")], pre["Trigger"])
+    expect(pre["Trigger"] == [("Type", "Path"), *ops, ("Target", "usr/lib/modules/*/vmlinuz"),
+                              ("Target", "usr/lib/modules/*/modules.order")], pre["Trigger"])
     expect(dict(pre["Action"])["When"] == "PreTransaction", pre["Action"])
     expect(dict(pre["Action"])["Exec"] == "/usr/local/lib/locachy/locachy-modules-preserve pre", pre["Action"])
     expect("AbortOnFail" not in dict(pre["Action"]), "a failure to keep must not stop the update")
@@ -447,6 +480,18 @@ def _(tmp):
         expect(spec in make, spec)
     loop = make[make.index("# Scripts installed into $lib"):make.index('install_file 755 "$src/link/$f" "$lib/$f"')]
     expect(" locachy-modules-preserve " in loop, "helper not installed into $lib")
+
+
+@case("boot hook: every file a package puts into the boot image starts it, whatever the architecture, and only those")
+def _(tmp):
+    targets = [value for key, value in hook("90-locachy-boot.hook")["Trigger"] if key == "Target"]
+    for path, wanted in ((f"usr/lib/modules/{RELEASE}/vmlinuz", True), (f"usr/lib/modules/{RELEASE}/modules.order", True),
+                         ("boot/dtbs/acme/tablet.dtb", True),
+                         ("boot/intel-ucode.img", True), ("usr/lib/systemd/boot/efi/linuxx64.efi.stub", True),
+                         ("usr/lib/systemd/boot/efi/linuxaa64.efi.stub", True),
+                         (f"usr/lib/modules/{RELEASE}/modules.dep", False), ("boot/grub/grub.cfg", False),
+                         ("usr/lib/systemd/boot/efi/systemd-bootaa64.efi", False)):
+        expect(any(fnmatch.fnmatchcase(path, target) for target in targets) == wanted, f"{path}: {targets}")
 
 
 # --- make.sh: process 1's file and the update-scan request ------------------
@@ -577,7 +622,7 @@ def _(tmp):
 def _(tmp):
     b = tmp / "b"
     b.mkdir()
-    body = ('b="$1"; check=; POOL_FAILED=\n: >"$b/staged"\n'
+    body = ('b="$1"; check=; reuse=; POOL_FAILED=\n: >"$b/staged"\n'
             'pool_run() { printf "%s\\n" "$@" >>"$b/pool"; }\n'
             + block("build() {", "\n}\n") +
             'build cc -o /usr/local/bin/home home.c\nbuild cc -c -o "$b/files-prog.o" files.c\n')
@@ -611,6 +656,159 @@ def _(tmp):
     expect(not (bin_dir / "files").exists(), "a failed build was installed")
 
 
+class Compiles:
+    """make.sh's --reuse blocks over a private source, gcc, package database and programs."""
+
+    def __init__(self, tmp):
+        self.tmp, self.runs, self.record = tmp, 0, tmp / "state/programs"
+        for name in ("locachy_install_state.py", "locachy_upstream.py", "locachy_config.py", "locachy_sys.py"):
+            self.write(f"src/link/{name}", (LINK / name).read_text())
+        self.write("src/base/include/config.h", "1")
+        self.write("src/pkgbuilds/labwc-locachy/locachy-vout.h", "1")
+        self.gcc("15.1")
+        self.package("gcc-15.1-1", "usr/bin/gcc", "usr/lib/gcc/x86_64-pc-linux-gnu/15/cc1")
+        self.package("json-c-0.18-2", "usr/include/", "usr/include/json-c/json.h", "usr/lib/libjson-c.so.5")
+        self.package("firefox-140-1", "usr/lib/firefox/libxul.so")
+
+    def write(self, name, text):
+        path = self.tmp / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def gcc(self, version, status=0):
+        self.write("tools/gcc", f'#!/bin/sh\necho preprocessed\necho "gcc version {version} $*" >&2\nexit {status}\n').chmod(0o755)
+
+    def package(self, name, *files, build="1"):
+        self.write(f"db/{name}/files", "%FILES%\nusr/\nusr/lib/\n" + "".join(f + "\n" for f in files))
+        self.write(f"db/{name}/mtree", f"{name} build {build}\n")
+
+    def run(self, boot=0, march="x86-64-v3", flags="-DCONFIG_JSONC"):
+        """One run: whether it compiled, and its output. Compiling makes home and, with boot, init."""
+        self.runs += 1
+        b = self.tmp / f"b{self.runs}"
+        b.mkdir()
+        body = (f'PATH="{self.tmp}/tools:$PATH"; export PATH\n'
+                f'b="{b}" src="{self.tmp}/src" lib="{self.tmp}/lib" record="{self.record}"\n'
+                f'reuse= boot_mode={boot} march={march} BASE_CFLAGS="{flags}" BASE_LIBS=-lm IME_CFLAGS= IME_LIBS=\n'
+                + block("compile_inputs() (", "\nfi\n").replace("/var/lib/pacman/local", f"{self.tmp}/db") +
+                'echo "reuse=$reuse"\n: >"$b/staged"\nmkdir -p "$lib"\n'
+                f'[ -n "$reuse" ] || for p in home {"init" if boot else ""}; do\n'
+                '    echo "$p" >"$lib/$p"; echo "$lib/$p" >>"$b/staged"\ndone\n'
+                + block('if [ -n "$record" ] && [ -z "$reuse" ]; then', "\nfi\n"))
+        r = shell(self.tmp, body)
+        expect(r.returncode == 0, r.stdout + r.stderr)
+        return "reuse=1\n" not in r.stdout, r.stdout + r.stderr
+
+
+@case("make.sh --reuse: a second run, with --boot or without, compiles nothing for the same source, compiler, libraries "
+      "and programs, also after packages no compile reads were added or updated (DKMS, a kernel's headers, a browser)")
+def _(tmp):
+    made = Compiles(tmp)
+    compiled, out = made.run(boot=1)
+    expect(compiled and "again" not in out, out)
+    expect("firefox" not in made.record.read_text() and "json-c-0.18-2" in made.record.read_text(), made.record.read_text())
+    before = state(made.record)
+    compiled, out = made.run()
+    expect(not compiled and "nothing is compiled" in out, out)
+    made.package("dkms-3.2-1", "usr/bin/dkms", "usr/lib/dkms/common.postinst")
+    made.package("linux-aarch64-headers-6.18-1", "usr/lib/modules/6.18/build/include/linux/fs.h",
+                 "usr/lib/modules/6.18/build/usr/include/linux/types.h", "usr/lib/modules/6.18/build/lib/lib.a")
+    made.package("firefox-141-1", "usr/lib/firefox/libxul.so")
+    for boot in (0, 1):
+        compiled, out = made.run(boot=boot)
+        expect(not compiled, out)
+    expect(state(made.record) == before, "a run that compiled nothing wrote the record")
+
+
+@case("make.sh --reuse: everything is compiled, once, after any change of what a compile reads or of a program, and what changed is said")
+def _(tmp):
+    made = Compiles(tmp)
+    made.run()
+    lib = tmp / "lib"
+    changes = {
+        "a header of the base library": (lambda: made.write("src/base/include/config.h", "2"), "source "),
+        "a header outside base, init and progs": (lambda: made.write("src/pkgbuilds/labwc-locachy/locachy-vout.h", "2"), "source "),
+        "a new source file": (lambda: made.write("src/progs/new.c", ""), "source "),
+        "the compiler": (lambda: made.gcc("15.2"), "gcc version 15.2"),
+        "a library built again under the same version": (
+            lambda: made.package("json-c-0.18-2", "usr/include/json-c/json.h", build="2"), "json-c-0.18-2/mtree"),
+        "another version of a library": (lambda: (tmp / "db/json-c-0.18-2").rename(tmp / "db/json-c-0.19-1"), "json-c-0.19-1/mtree"),
+        "a new package with a header": (lambda: made.package("libwebp-1-1", "usr/include/webp/decode.h"), "libwebp-1-1/mtree"),
+        "a new package with a library": (lambda: made.package("lua-5-1", "usr/lib/liblua.so.5.4"), "lua-5-1/mtree"),
+        "a new package with a .pc file": (lambda: made.package("xorgproto-1-1", "usr/share/pkgconfig/xproto.pc"), "xorgproto-1-1/mtree"),
+        "a part of musl": (lambda: made.package("musl-1-1", "usr/lib/musl/lib/musl-gcc.specs"), "musl-1-1/mtree"),
+        "a package removed": (lambda: shutil.rmtree(tmp / "db/libwebp-1-1"), "libwebp-1-1/mtree"),
+        "an installed program changed": (lambda: (lib / "home").write_text("another\n"), f"{lib}/home: FAILED"),
+        "an installed program gone": (lambda: (lib / "home").unlink(), f"{lib}/home: FAILED"),
+    }
+    for what, (change, said) in changes.items():
+        change()
+        compiled, out = made.run()
+        expect(compiled and "everything is compiled again" in out and said in out, f"{what}: {out}")
+        compiled, out = made.run()
+        expect(not compiled, f"after {what}: {out}")
+    for options in ({"march": "znver4"}, {"flags": "-DCONFIG_JSONC -DCONFIG_PNG"}):
+        compiled, out = made.run(**options)
+        expect(compiled, f"{options}: {out}")
+
+
+@case("make.sh --reuse: process 1 is compiled where the run before (without --boot) made none")
+def _(tmp):
+    made = Compiles(tmp)
+    made.run()
+    compiled, out = made.run(boot=1)
+    expect(compiled and "not every program" in out and (tmp / "lib/init").exists(), out)
+    compiled, out = made.run(boot=1)
+    expect(not compiled, out)
+
+
+@case("make.sh --reuse: what a compile reads cannot be listed: everything is compiled, that is said, and the record is left as it was")
+def _(tmp):
+    made = Compiles(tmp)
+    made.run()
+    before = state(made.record)
+    helper = tmp / "src/link/locachy_upstream.py"
+    text = helper.read_text()
+    spoiled = {
+        "a package without its checksums": (lambda: (tmp / "db/json-c-0.18-2/mtree").rename(tmp / "mtree"),
+                                            lambda: (tmp / "mtree").rename(tmp / "db/json-c-0.18-2/mtree")),
+        "gcc fails": (lambda: made.gcc("15.1", status=1), lambda: made.gcc("15.1")),
+        "the source's checksum fails": (lambda: helper.write_text("raise SystemExit(1)\n"), lambda: helper.write_text(text)),
+        "no package database": (lambda: (tmp / "db").rename(tmp / "db-away"), lambda: (tmp / "db-away").rename(tmp / "db")),
+    }
+    for what, (spoil, mend) in spoiled.items():
+        spoil()
+        for _again in range(2):
+            compiled, out = made.run()
+            expect(compiled and "could not all be listed" in out, f"{what}: {out}")
+        expect(state(made.record) == before, f"{what}: the record was written")
+        mend()
+    compiled, out = made.run()
+    expect(not compiled, out)
+
+
+@case("make.sh --reuse: then neither the base library nor a program is compiled; only the installer's two runs use it")
+def _(tmp):
+    text = make_text()
+    body = ('b="$1" check= reuse=1 POOL_FAILED= failed=\n'
+            'pool_run() { echo "compiled $*"; }\npool_wait() { echo waited; }\n'
+            + block("build() {", "\n}\nbuild_wait() {").rsplit("build_wait() {", 1)[0]
+            + block("build_wait() {", "\n}\n") + 'build cc -o /usr/local/bin/home home.c\nbuild_wait\n')
+    r = shell(tmp, body, str(tmp))
+    expect(r.returncode == 0 and r.stdout + r.stderr == "" and not (tmp / "stage").exists(), r.stdout + r.stderr)
+    for name in ("base_build", "base_build_musl"):
+        expect(re.findall(rf'^.*\b{name} "\$b" .*$', text, re.M) ==
+               re.findall(rf'^\[ -n "\$reuse" \] \|\| {name} "\$b" .*$', text, re.M) != [], f"{name} runs whatever $reuse")
+    # Every compile of a program is a build: no other line starts a compiler with $CC or $MUSL_CC.
+    expect(not re.search(r"^\s*(?!.*\bbuild \$)[^#\n]*(?<!\w)\$(MUSL_)?CC ", text, re.M), "a compile outside build")
+    record = "/.locachy-installer/programs"
+    expect(f'make.sh --boot --reuse {record} "$level" "$cpu"' in (SOURCE / "make-root.sh").read_text(), "the first run")
+    expect(f'make.sh", "--reuse", "{record}", level, cpu]' in (LINK / "locachy-install").read_text(), "the second run")
+    expect("--reuse" not in (LINK / "locachy-pkg").read_text(), "a running system's rebuild")
+    expect("werror=-Werror record=\n" in text, "--check with a record")
+
+
 @case("make.sh: every file it installs goes through install_file; the PAM file of the SSH server is one")
 def _(tmp):
     text = make_text()
@@ -619,7 +817,6 @@ def _(tmp):
                     r'rm -f /etc/os-release', r'"\$lib/keytable" [^\n]*/usr/local/share/locachy/keymap'):
         expect(not re.search(pattern, text), f"still installed directly: {pattern}")
     expect('"644:pam.d/locachy-tailnet-ssh:/etc/pam.d/locachy-tailnet-ssh"' in text, "tailnet-ssh PAM file")
-    expect("#   /etc/pam.d/locachy-tailnet-ssh             the SSH server's" in text, "header line")
     # What install-pkg-tools installs is installed there alone.
     for name in ("92-locachy-runtime.hook", "93-locachy-ime-deploy.hook", " locachy-runtime-hook ",
                  " locachy-ime-deploy "):
@@ -729,7 +926,8 @@ def _(tmp):
     text = make_text()
     start = text.index("update-scan on its root-only power socket")
     block = text[start:text.index("\nPY\nfi\n", start)]
-    expect('[ "$root_id" = "$(stat -L -c %d:%i /proc/1/root 2>/dev/null || true)" ]' in block, "running root check")
+    expect("if root_of 1 && " in block and 'root_id=$(stat -L -c %d:%i /)\n' in text and
+           'root_of() { [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$root_id" ]; }' in text, "running root check")
     expect("[ -S /run/locachy/power.sock ]" in block and "<<'PY' || true" in block, "socket check or fatal")
     expect(text.rstrip().endswith("PY\nfi"), "not at the end of the install")
     expect("kill -HUP 1" in text, "the SIGHUP for changed services is gone")

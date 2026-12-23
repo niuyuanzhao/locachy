@@ -67,7 +67,7 @@ static void temp_scenario(const char *root, const char *name)
     hwmon_dir = hwmon_fixture;
     thermal_dir = thermal_fixture;
     cpu_temp_dir[0] = '\0'; /* a new machine: probe afresh */
-    cpu_temp_probed = 0;
+    cpu_temp_probed_at = -60.0;
 }
 
 static void check_temp(double now, const char *expected)
@@ -228,6 +228,24 @@ int main(int argc, char **argv)
     put("BAT2", "current_now", "500000");
     check("Bat 50%", "5.0 W, 4h00m");
     puts("PASS charge/current drivers converted to energy/power");
+
+    /* sbs-battery: no power_now, and a current signed by its direction. */
+    scenario(root, "signed-current");
+    put("sbs-12-000b", "type", "Battery");
+    put("sbs-12-000b", "status", "Discharging");
+    put("sbs-12-000b", "energy_now", "20000000");
+    put("sbs-12-000b", "energy_full", "40000000");
+    put("sbs-12-000b", "voltage_now", "4000000");
+    put("sbs-12-000b", "current_now", "-1250000");
+    check("Bat 50%", "5.0 W, 4h00m");
+    put("CROS_USBPD_CHARGER0", "type", "USB");
+    put("CROS_USBPD_CHARGER0", "online", "1");
+    put("sbs-12-000b", "status", "Charging");
+    put("sbs-12-000b", "current_now", "2500000");
+    check("Bat 50%", "charging, 10.0 W");
+    put("sbs-12-000b", "power_now", "-7000000");
+    check("Bat 50%", "charging, 7.0 W");
+    puts("PASS a signed current or power is what flows; the status says which way");
 
     scenario(root, "two-batteries");
     put("BAT0", "type", "Battery");

@@ -88,7 +88,7 @@ static int session_fields_io(struct json_object *obj, const struct session_field
             const char *text = jobj_str_strict(obj, f->key);
             if (!text && !jobj_get(obj, f->key) && f->optional) text = f->vocab->def;
             if (!text) return -1;
-            int index = find_text(f->vocab->word, sizeof f->vocab->word[0], f->vocab->n, text);
+            int index = base_text_index(f->vocab->word, sizeof f->vocab->word[0], f->vocab->n, text);
             if (index < 0 && jobj_get(obj, f->key)) return -1;
             *(int *)p = index < 0 ? 0 : index;
         } else {
@@ -120,7 +120,7 @@ static int session_lists_io(struct json_object *state, struct choices *next)
             const char *name = jtext(names, i);
             if (!json_object_is_type(value, json_type_string) ||
                 (list->reject_nul && (size_t)json_object_get_string_len(value) != strlen(name))) return -1;
-            int idx = find_text(list->rows, list->stride, *list->count, name);
+            int idx = base_text_index(list->rows, list->stride, *list->count, name);
             if (idx < 0) return -1; /* never silently drop a choice */
             on[idx] = 1;
         }
@@ -199,7 +199,7 @@ static int restore_session(int fd, char *action, size_t action_size)
     ok &= session_lists_io(state, &next) == 0;
     const char *ime = jobj_str(state, "ime_name", ""), *machine = jobj_str(state, "machine_name", "");
     const char *level = jobj_str(state, "level_name", "");
-    int ime_i = find_text(imes, sizeof imes[0], nimes, ime), mach_i = find_text(machines, sizeof machines[0], nmachines, machine), lvl_i = find_text(levels, sizeof levels[0], nlevels, level);
+    int ime_i = base_text_index(imes, sizeof imes[0], nimes, ime), mach_i = base_text_index(machines, sizeof machines[0], nmachines, machine), lvl_i = base_text_index(levels, sizeof levels[0], nlevels, level);
     next.ime = ime_i >= 0 ? ime_i : 0;
     next.machine = mach_i >= 0 ? mach_i : 0;
     next.level = lvl_i >= 0 ? lvl_i + 1 : 0;

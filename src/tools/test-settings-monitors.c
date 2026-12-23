@@ -57,6 +57,7 @@ static char modules_json[1024]; /* the source's link/modules.json (main) */
 static char aur_providers_path[1200];
 #define AUR_PROVIDERS_FILE aur_providers_path
 #include "base.h"
+#include "settings-arch-double.h"
 #include "periph.h"
 static int fixture_periph_status(const char *, const char *, struct periph_status *);
 static int fixture_save_transaction(const char *path, conf_transform transform, void *arg);
@@ -794,6 +795,7 @@ int screen_rescale(void) { rescales++; return 0; }
 static const char *rc_internal = "DP-3";
 /* NAME, VALUE pairs (NULL-ended) rc.conf also has: what a security job left. */
 static const char *const *rc_policy;
+static const char *const *machine_policy; /* what rc_policy becomes when machine= is written */
 /* locachy_network.py as a double: what it was asked (net_last), and the
  * rc.conf lines an applied transition leaves (rc_read gives them). */
 static int net_status, net_tor_on, net_clash_on;
@@ -977,6 +979,7 @@ int rc_set(const char *name, const char *value)
     }
     size_t n = strlen(rc_log);
     snprintf(rc_log + n, sizeof rc_log - n, "%s=%s;", name, value ? value : "(none)");
+    if (machine_policy && !strcmp(name, "machine")) rc_policy = machine_policy;
     return 0;
 }
 /* One transaction (one event R): every change logged, or (fail_rc) none. */
@@ -2397,7 +2400,13 @@ static void test_power_and_hwinfo(void)
     hw_ui.sidebar_sel = HWCAT_CPU;
     ui_app_draw(&hw_ui);
     assert(hw_ui.timeout_ms == 1000);
-    assert(canvas_has("x86-64-v4") && canvas_has("48K") && canvas_has("intel_pstate"));
+    assert(canvas_has("48K") && canvas_has("intel_pstate"));
+    /* The CPU level's row is x86-64's; ARM64 has no levels, and a row of its own names the architecture. */
+#if defined(__aarch64__)
+    assert(canvas_has("Architecture") && canvas_has("aarch64") && !canvas_has("x86-64"));
+#else
+    assert(canvas_has("x86-64-v4") && !canvas_has("Architecture"));
+#endif
 
     hw_populate_category(HWCAT_MEMORY);
     hw_ui.sidebar_sel = HWCAT_MEMORY;
@@ -3560,20 +3569,20 @@ static void test_bluetooth(void)
     assert(canvas_has("i915.enable_psr=0"));
     boot_cmdline[0] = '\0';
 
-    /* Headers are declared in the manifest independently of installed state. */
-    file_text("packages", "base\nlinux-cachyos-bore\n");
+    /* Headers are declared in the manifest independently of installed state (the kernel: this architecture's). */
+    file_text("packages", "base\n" DEFAULT_BOOT_KERNEL "\n");
     load_kernel_state();
     assert(!kernel_headers_declared && !kernel_headers_installed);
-    file_text("packages", "base linux-cachyos-bore\tlinux-cachyos-bore-headers # chosen headers\n");
+    file_text("packages", "base " DEFAULT_BOOT_KERNEL "\t" DEFAULT_BOOT_KERNEL "-headers # chosen headers\n");
     load_kernel_state();
     assert(kernel_headers_declared && !kernel_headers_installed);
-    file_text("packages", "base linux-cachyos-bore # linux-cachyos-bore-headers\n");
+    file_text("packages", "base " DEFAULT_BOOT_KERNEL " # " DEFAULT_BOOT_KERNEL "-headers\n");
     load_kernel_state();
     assert(!kernel_headers_declared && !kernel_headers_installed);
     puts("PASS kernel headers reads each whitespace-separated manifest name, not comments");
     nkernel_choices = 2;
     kernel_choice = 0;
-    snprintf(kernel_choices[0], sizeof kernel_choices[0], "linux-cachyos-bore");
+    snprintf(kernel_choices[0], sizeof kernel_choices[0], DEFAULT_BOOT_KERNEL);
     snprintf(kernel_choices[1], sizeof kernel_choices[1], "linux-lts");
     selected = SR_BOOT_HEADERS;
     draw();
@@ -3582,7 +3591,7 @@ static void test_bluetooth(void)
     fixture_commit(+1);
     assert(forks == forks_boot + 1 && !strcmp(pkg_action, "kernel") && !strcmp(pkg_name, "headers on"));
     pkg_job = 0;
-    file_text("packages", "base\nlinux-cachyos-bore\nlinux-cachyos-bore-headers\n");
+    file_text("packages", "base\n" DEFAULT_BOOT_KERNEL "\n" DEFAULT_BOOT_KERNEL "-headers\n");
     load_kernel_state();
     assert(kernel_headers_declared && !kernel_headers_installed);
     draw();
@@ -3594,7 +3603,7 @@ static void test_bluetooth(void)
     fixture_commit(+1);
     assert(kernel_choice == 1 && !strcmp(kernel_choices[kernel_choice], "linux-lts"));
     assert(setting_opens(setting_row_at(selected)));
-    file_text("packages", "base\nlinux-cachyos-bore\n");
+    file_text("packages", "base\n" DEFAULT_BOOT_KERNEL "\n");
     puts("PASS kernel headers ON/OFF follows manifest, jobs use normal package control; kernel choice is separate");
 
     char machine_dir[1400];
@@ -3602,7 +3611,8 @@ static void test_bluetooth(void)
     assert(mkdir(machine_dir, 0700) == 0 || errno == EEXIST);
     file_text("machines/lenovo-test.conf", "brand=\"Lenovo\"\ndescription=\"ThinkPad fixture\"\n");
     file_text("machines/panasonic-test.conf", "brand=\"Panasonic\"\ndescription=\"Let us note fixture\"\n");
-    file_text("machines/hp-omen-17-ck1.conf", "brand=\"HP\"\ndescription=\"HP OMEN 17-ck1xxx (8A1A)\"\n");
+    file_text("machines/hp-omen-17-ck1.conf", "brand=\"HP\"\ndescription=\"HP OMEN 17-ck1xxx (8A1A)\"\narch=\"x86_64\"\n");
+    file_text("machines/arm-test.conf", "brand=\"Acme\"\ndescription=\"another architecture's\"\narch=\"aarch64\"\n");
     find_machines();
     assert(nmachines == 4 && !machine_profiles[0][0] && !strcmp(machine_brands[0], "Generic"));
     assert(!strcmp(machine_brands[1], "HP") && !strcmp(machine_labels[1], "HP OMEN 17-ck1xxx (8A1A)"));
@@ -3633,7 +3643,7 @@ static void test_bluetooth(void)
     pick_machine();
     assert(!strcmp(active_machine, "lenovo-test") && strstr(rc_log, "machine=lenovo-test;"));
     active_machine[0] = '\0';
-    puts("PASS machine profile Enter picker: generic retained, brand groups, search, responsive columns, pointer and apply/cancel");
+    puts("PASS machine profile Enter picker: only this architecture's, generic retained, brand groups, search, responsive columns, pointer and apply/cancel");
 
     /* Switching the profile applies the GPU power drop-ins again
      * (gpu-power-apply) when the old or the new profile has a method: the
@@ -3698,6 +3708,29 @@ static void test_bluetooth(void)
     packages_changed();
     active_machine[0] = rc_log[0] = '\0';
     puts("PASS machine switch: pkg-sync queued when module_packages_* changes for an installed module only");
+
+    /* Another driver_packages queues pkg-sync, which builds or removes them;
+     * another boot_devicetree makes the boot image again. The same ones queue
+     * nothing. */
+    static const char *const no_keys[] = { NULL }, *const drivers[] = { "driver_packages", "a b", NULL },
+        *const devicetree[] = { "boot_devicetree", "board-*.dtb", NULL };
+    const struct { const char *const *from, *const *to; const char *job; } keys_change[] = {
+        { no_keys, drivers, "pkg-sync" }, { drivers, no_keys, "pkg-sync" }, { drivers, drivers, "" },
+        { no_keys, devicetree, "boot" }, { devicetree, devicetree, "" },
+    };
+    for (size_t c = 0; c < sizeof keys_change / sizeof keys_change[0]; c++) {
+        rc_policy = keys_change[c].from;
+        machine_policy = keys_change[c].to;
+        pkg_job = gpu_power_job = boot_job = 0;
+        jobs_double_last[0] = '\0';
+        choose_machine(2);
+        assert(!strcmp(jobs_double_last, keys_change[c].job));
+    }
+    rc_policy = policy_before;
+    machine_policy = NULL;
+    pkg_job = boot_job = 0;
+    active_machine[0] = rc_log[0] = '\0';
+    puts("PASS machine switch: other driver packages queue pkg-sync, another DeviceTree the boot image");
 
     track_events = settings_page = 0;
     puts("PASS Bluetooth rows, clicks and Enter; all tools required, install separate from service, bluetui in term "
@@ -5094,6 +5127,14 @@ int main(int argc, char **argv)
         "\"setup_mode\": false, \"own_keys\": true, \"secure_boot_own\": false, \"own_keys_in_db\": true, "
         "\"bound_own_keys\": false, \"pending\": true, \"luks_devices\": [\"/dev/sda3\"], "
         "\"enrolled\": {\"/dev/sda3\": [{\"type\": \"systemd-tpm2\", \"pcrs\": [0, 7], \"signed_pcrs\": []}]}}";
+    /* Firmware that measures nothing: not offered; what is bound stays shown as bound. */
+    static const char tpm2_refused[] =
+        "{\"tpm_version\": 2, \"tpm_active\": true, \"refused\": \"PCR 7 of the TPM shows no measurement\", "
+        "\"luks_devices\": [\"/dev/sda3\"], \"enrolled\": {\"/dev/sda3\": []}}";
+    static const char tpm2_refused_bound[] =
+        "{\"tpm_version\": 2, \"tpm_active\": true, \"refused\": \"PCR 7 of the TPM shows no measurement\", "
+        "\"luks_devices\": [\"/dev/sda3\"], "
+        "\"enrolled\": {\"/dev/sda3\": [{\"type\": \"systemd-tpm2\", \"pcrs\": [0, 7], \"signed_pcrs\": []}]}}";
     /* Cut off (a status killed mid-answer): nothing of it counts. */
     static const char tpm2_cut[] =
         "{\"tpm_version\": 2, \"tpm_device\": \"/dev/tpm0\", \"tpm_active\": true, \"secure_boot\": true, "
@@ -5106,6 +5147,8 @@ int main(int argc, char **argv)
         { tpm2_own, "TPM 2.0 bound to this computer's Secure Boot keys (Delete: unbind)",
           "on, with this computer's own keys", 1 },
         { tpm2_pending, "bound at the next start with Secure Boot on this computer's keys", "off", 1 },
+        { tpm2_refused, "no: the firmware does not record in the TPM what it starts", "off", 0 },
+        { tpm2_refused_bound, "TPM 2.0 bound (Delete: unbind)", "off", 1 },
         { tpm2_cut, "-", "-", 0 },
     };
     for (size_t i = 0; i < sizeof tpm_rows / sizeof tpm_rows[0]; i++) {

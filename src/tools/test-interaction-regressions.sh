@@ -517,9 +517,9 @@ build drives-state "$src/tools/test-drives-state.c" -lblkid
 run drives-state "$out/drives-state" "$out/drives-fixtures"
 build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c" -lblkid
 run drives-eject "$out/drives-eject" "$out/drives-eject-fixtures" "$src/link/locachy-storage"
-for test in gestures libinput audio-packages audio-client audio-isolation face-camera container-migration kernel-choice \
+for test in gestures libinput audio-packages audio-client audio-isolation face-camera kernel-choice \
             boot-kernel update-boot root-boot-unit install installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper libva-intel-driver gamescope rclone \
-            local-packages local-build repos stack-merge firmware pkg-sync libinput-tools upstream gate-errors; do
+            local-packages local-build repos stack-merge firmware pkg-sync libinput-tools upstream gate-errors vm target-root build-matrix; do
     # firmware (python): the C test above is the step firmware.
     check "${test/#firmware/firmware (python)}" python3 -B "$src/tools/test-$test.py" "$out"
 done
@@ -531,6 +531,7 @@ for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link
     TMPBASE=$base check "$test" python3 -B "$src/tools/test-$test.py"
 done
 check timezone bash "$src/tools/test-timezone-client.sh" "$out/timezone"
+check machine-hwdb bash "$src/tools/test-machine-hwdb.sh" "$out/machine-hwdb"
 check monitor-profiles bash "$src/tools/test-monitor-profiles.sh" "$out/monitor-profiles"
 build orientation -DRC_CONF="\"$out/orientation-fixtures/etc/rc.conf\"" "$src/base/rc.c" "$src/tools/test-orientation.c"
 run orientation "$out/orientation" "$out/orientation-fixtures"

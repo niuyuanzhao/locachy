@@ -130,6 +130,7 @@ static void record_test(void)
     next_cgroup = 9;
     snprintf(swap_dev, sizeof swap_dev, "/dev/dm-1");
     desktop_generation = 1ULL << 40;
+    keep_awake = 1;
     snprintf(upd.restarted, sizeof upd.restarted, "network,drives");
     power_fds[0] = pw[0];
     power_subscribed = 1;
@@ -148,6 +149,7 @@ static void record_test(void)
     CHECK(fclose(out) == 0 && text && len > 0);
     CHECK(text && strstr(text, "g.blank_tried=1\n") && strstr(text, "g.direct_dark=1\n") &&
           strstr(text, "g.shared_dark=0\n") && strstr(text, "g.lock_in_dark=1\n") &&
+          strstr(text, "g.keep_awake=1\n") &&
           strstr(text, "sv.0.name=jobs\n") && strstr(text, "sv.0.pid=5151\n") && strstr(text, "sv.0.tree=5151\n"));
     const int want[] = { sv[0], sv[1], kb[0], kb[1], pt, pw[0] };
     for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
@@ -163,7 +165,7 @@ static void record_test(void)
     rx.front = rx.search = rx.card = -1;
     locked = LOCK_UNLOCKED;
     blank_state = BLANK_SHARED; /* all four v1 fields are applied, including zero */
-    boot_session_done = next_cgroup = 0;
+    boot_session_done = next_cgroup = keep_awake = 0;
     active_at = 0;
     swap_dev[0] = upd.restarted[0] = '\0';
     desktop_generation = 0;
@@ -184,6 +186,7 @@ static void record_test(void)
     CHECK(!strcmp(rx.focus, "DP-3") && !strcmp(rx.hover, "eDP-1") && rx.search == 2 && rx.front == -1);
     CHECK(blank_state == (BLANK_TRIED | BLANK_DIRECT | BLANK_LOCK_DARK));
     CHECK(locked == LOCK_RENDERED && boot_session_done == 1 && active_at == 12345.5 && lock_grace_until == -1);
+    CHECK(keep_awake == 1);
     CHECK(next_cgroup == 9 && !strcmp(swap_dev, "/dev/dm-1") && desktop_generation == 1ULL << 40);
     CHECK(!strcmp(upd.restarted, "network,drives"));
     CHECK(power_fds[0] == pw[0] && cloexec(pw[0]) && power_subscribed == 1 && power_listen_fd == -1);
@@ -197,7 +200,12 @@ static void record_test(void)
     int gone = dup(kb[1]);
     close(gone);
     CHECK(reexec_fd(gone) == -1 && reexec_fd(-1) == -1);
-    verdict(before, "record: frames, sockets, lent keyboards and pointers, places and globals read back, close-on-exec again");
+    /* A record written before Keep awake existed leaves it off. */
+    char old[] = REEXEC_MAGIC " 1\ng.next_cgroup=11\n";
+    keep_awake = 0;
+    reexec_apply(old);
+    CHECK(keep_awake == 0 && next_cgroup == 11);
+    verdict(before, "record: frames, sockets, lent keyboards and pointers, places and globals (Keep awake among them) read back, close-on-exec again");
 }
 
 /* A record is read only from a sealed memfd, of a version this image reads;

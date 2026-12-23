@@ -40,11 +40,12 @@ check "/run and /tmp its own (run: $(v run))" "[ $seen_status = 0 ] && ! v run |
 check "/dev: no disks, screen or input" "[ $seen_status = 0 ] && [ -n \"$(v dev)\" ] && ! v dev | grep -q -w -e sda -e dri -e input -e kmsg -e fb0"
 # make-root.sh writes one makepkg drop-in of ours, 99-locachy-cpu.conf: the CPU
 # choice and Go's level, nothing for Go's caches. It must be what make-root.sh's
-# own writer makes for the CPU and level its first line names, byte for byte and
-# 0644; any other makepkg file of ours (a writer's leftover too) fails.
+# own lines (the level's facts, then the writer) make for the CPU and level its
+# first line names, byte for byte and 0644; any other makepkg file of ours (a
+# writer's leftover too) fails, and so does a level link/locachy_sys.py lacks.
 cpu_conf_ok() {
-    local seen mode sum head cpu level block want made status
-    local re='^# LOCachy local builds target ([a-z0-9][a-z0-9._+-]*) \(CPU level (x86-64(-v[234])?)\)\.$'
+    local seen mode sum head cpu level facts block want made status
+    local re='^# LOCachy local builds target ([a-z0-9][a-z0-9._+-]*) \(CPU level ([a-z0-9-]+)\)\.$'
     v conf | tr ' ' '\n' | grep locachy | grep -qvxF 99-locachy-cpu.conf && return 1
     v conf | tr ' ' '\n' | grep -qxF 99-locachy-cpu.conf || return 0
     seen=$(v cpuconf)
@@ -52,11 +53,12 @@ cpu_conf_ok() {
     sum=${sum%% *}
     [[ $head =~ $re ]] || return 1
     cpu=${BASH_REMATCH[1]} level=${BASH_REMATCH[2]}
+    facts=$(sed -n '/^arch_fact() /p; /^for fact in default_level /,/^case \$cpu in .*rust_cpu=/p' "$here/make-root.sh")
     block=$(sed -n '/^tune=$/,/^) || die "could not write \$makepkg_conf"$/p' "$here/make-root.sh")
-    [ -n "$block" ] || return 1
+    [ -n "$facts" ] && [ -n "$block" ] || return 1
     want=$(mktemp -d $log.cpu.XXXXXX) || return 1
-    bash -c 'set -eu; die() { echo "$*" >&2; exit 1; }; root=$1 cpu=$2 level=$3; eval "$4"' \
-        bash "$want" "$cpu" "$level" "$block" >/dev/null 2>&1
+    bash -c 'set -eu; die() { echo "$*" >&2; exit 1; }; root=$1 cpu=$2 level=$3 here=$4; eval "$5"; eval "$6"' \
+        bash "$want" "$cpu" "$level" "$here" "$facts" "$block" >/dev/null 2>&1
     made=$want/etc/makepkg.conf.d/99-locachy-cpu.conf
     [ -f "$made" ] && [ "$mode $sum" = "$(stat -c %a "$made") $(sha256sum <"$made" | cut -d ' ' -f 1)" ]
     status=$?

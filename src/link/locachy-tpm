@@ -7,6 +7,8 @@ signed boot images still unlock, only in initramfs before leave-initrd.
 Enrolling Secure Boot keys changes PCR 7; pending bindings finish on the
 next start under the new keys. The recovery passphrase remains usable.
 TPM 1.2 defaults to PCR 0 and uses a locachy-tpm12 LUKS2 token.
+No PCR the firmware never extends is bound: it is the same in every system
+started on the machine.
 """
 import argparse
 import base64
@@ -30,6 +32,7 @@ import locachy_jobs  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 security_helper = partial(lsys.load_helper, "locachy-security", __file__)
+TPM_CLASS = Path("/sys/class/tpm")
 
 
 def find_luks_targets():
@@ -42,16 +45,35 @@ def find_luks_targets():
 
 def tpm_info():
     """(major version, /dev node) of the first TPM sysfs lists by tpm_version_major."""
-    for base in sorted(Path("/sys/class/tpm").glob("tpm*")):
+    for base in sorted(TPM_CLASS.glob("tpm*")):
         v = lsys.read_text_or(base / "tpm_version_major")
         if v in ("1", "2"):
             return int(v), "/dev/" + base.name
     return 0, ""
 
 
+NOT_MEASURED = ("PCR {} of the TPM shows no measurement: this computer's firmware does not record in the TPM "
+                "what it starts, so any system started on it could open the disk; use the passphrase")
+
+
+def not_measured(pcrs):
+    """NOT_MEASURED of those of a TPM 2.0's pcrs still at their reset value, all
+    zeros or all ones, in every bank (as systemd's tpm2_pcr_mask_good has it),
+    or unreadable; "" when there is none."""
+    banks = list((TPM_CLASS / Path(tpm_info()[1]).name).glob("pcr-*"))
+    empty = [str(n) for n in pcrs if not any(v.strip("0") and v.strip("F")
+                                             for v in (lsys.read_text_or(bank / str(n)) for bank in banks))]
+    return NOT_MEASURED.format("+".join(empty)) if empty else ""
+
+
+def require_measured(pcrs):
+    if why := not_measured(pcrs):
+        raise RuntimeError(why)
+
+
 def tpm12_sysfs_flags(dev="tpm0"):
     name = Path(dev).name if dev else "tpm0"
-    roots = (Path("/sys/class/tpm") / name, Path("/sys/class/tpm") / name / "device")
+    roots = (TPM_CLASS / name, TPM_CLASS / name / "device")
     vals = []
     for attr, default in (("enabled", 0), ("active", 0), ("temp_deactivated", 1), ("owned", 0)):
         val = default
@@ -81,7 +103,7 @@ LOCACHY_BOOT = Path("/usr/local/bin/locachy-boot")
 RC_LIBRARY = next((d / "locachy_rc.sh" for d in (Path(__file__).resolve().parent, lsys.LIB_DIR)
                    if (d / "locachy_rc.sh").is_file()), lsys.LIB_DIR / "locachy_rc.sh")
 BOOT_IMAGE = Path("/usr/local/lib/locachy/boot/locachy.efi")
-ESP_IMAGES = (Path("/efi/EFI/locachy/locachy.efi"), Path("/efi/EFI/BOOT/BOOTX64.EFI"))
+ESP_IMAGES = (Path("/efi/EFI/locachy/locachy.efi"), Path("/efi/EFI/BOOT") / lsys.arch_info()["efi_fallback"])
 SECURITYFS = Path("/sys/kernel/security")
 
 
@@ -222,6 +244,8 @@ def tpm12_seal_secret(dev_path, secret_bytes, pcr_list):
                 rc, pv = _tpm12_cmd(tfd, 0x00C1, 0x15, struct.pack(">I", idx))
                 if rc != 0 or len(pv) < 20:
                     raise RuntimeError(f"TPM_PCRRead({idx}) failed (0x{rc:x})")
+                if not any(pv[:20]):
+                    raise RuntimeError(NOT_MEASURED.format(idx))
                 vals.extend(pv[:20])
             psel = struct.pack(">H", len(sel)) + bytes(sel)
             pcr_info = psel + hashlib.sha1(psel + struct.pack(">I", len(vals)) + bytes(vals)).digest() + zero
@@ -274,7 +298,9 @@ def run_cryptenroll(dev, options, unlock, env_extra=None):
 
 
 def enroll_tpm2(dev, unlock, pcrs=None):
-    """Replace TPM 2.0 tokens on dev; pcrs None binds PCR 7 + signed PCR 11 policy."""
+    """Replace TPM 2.0 tokens on dev; pcrs None binds PCR 7 + signed PCR 11 policy
+    (no signature is for a PCR 11 never extended: that one just does not open)."""
+    require_measured([7] if pcrs is None else pcrs or [0, 7])
     if pcrs is None:
         if not PCR_PUBLIC.is_file():
             raise RuntimeError(f"no PCR key ({PCR_PUBLIC}): locachy-tpm secure-boot makes it")
@@ -339,9 +365,9 @@ def prepare_pending(devs, unlocks):
 
 
 def enroll_tpm12(dev, tpm_dev, passphrase, pcrs):
-    clear_device_tpm(dev)
     raw_key = secrets.token_bytes(32)
     sealed = tpm12_seal_secret(tpm_dev, raw_key, pcrs)
+    clear_device_tpm(dev)
     before_slots = set((luks_meta(dev).get("keyslots") or {}).keys())
     with lsys.secret_pipe(passphrase) as pwfd, lsys.secret_pipe(raw_key) as nkfd:
         p = subprocess.run(["cryptsetup", "luksAddKey", "--batch-mode",
@@ -379,6 +405,8 @@ def cmd_status(args):
         "secure_boot_own": bool(sb and in_db), "own_keys_in_db": in_db,
         "bound_own_keys": any(t["signed_pcrs"] for toks in enrolled.values() for t in toks),
         "pending": pending_request() is not None, "luks_devices": targets, "enrolled": enrolled,
+        # Why enroll would refuse; "" when it would not (TPM 1.2: known only when it is tried).
+        "refused": not_measured([7] if sb and in_db else [0, 7]) if ver == 2 else "",
     }
     if args.json:
         lsys.print_json(data, indent=None, sort_keys=False)
@@ -388,6 +416,8 @@ def cmd_status(args):
     print("Secure Boot: " + ("on, with this machine's keys" if data["secure_boot_own"] else
                              "setup mode (keys can be enrolled)" if sm else
                              "on, not with this machine's keys" if sb else "off"))
+    if data["refused"]:
+        print(f"TPM unlocking: {data['refused']}")
     if data["pending"]:
         print("TPM unlocking: bound at the next start with Secure Boot on this machine's keys")
     if not targets:
@@ -471,7 +501,9 @@ def cmd_secure_boot(args):
     if not pe_ok:
         print("locachy-tpm: the boot image on the ESP (/efi) is not validly signed for Secure Boot: keys not enrolled", file=sys.stderr)
         return 1
-    bound = [d for d in find_luks_targets() if any(t.get("type") == "systemd-tpm2" for _, t in device_tpm_tokens(d))]
+    # The keys change PCR 7, so what is bound to it is bound again; not a PCR 7 the firmware never extends.
+    bound = [] if not_measured([7]) else \
+        [d for d in find_luks_targets() if any(t.get("type") == "systemd-tpm2" for _, t in device_tpm_tokens(d))]
     pw = read_passphrase(True) if bound and args.passphrase_stdin else None
     try:
         for d in bound:
@@ -649,6 +681,7 @@ def run_inline(args, mode):
                 raise RuntimeError("no TPM 2.0 or TPM 1.2 chip found")
         pw = read_passphrase(args.passphrase_stdin)
         if args.cmd == "prepare":
+            require_measured([7])
             prepare_pending(devs, dict.fromkeys(devs, ("passphrase", pw)))
             print("TPM 2.0 unlocking is bound at the first start with Secure Boot on this machine's keys")
             return 0

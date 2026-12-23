@@ -84,33 +84,24 @@ static int replace_palette(const char *old, size_t size, int exists, char **out,
     }
     if (found_begin && !end) { errno = EINVAL; return -1; }
 
-    char block[2048] = PALETTE_BEGIN;
-    size_t used = sizeof PALETTE_BEGIN - 1;
-    for (size_t i = 0; i < sizeof colors / sizeof colors[0]; i++) {
-        int n = snprintf(block + used, sizeof block - used, "%s: #%06x\n",
-                         colors[i].key, (unsigned)palette->rgb[colors[i].role]);
-        if (n < 0 || (size_t)n >= sizeof block - used) { errno = EOVERFLOW; return -1; }
-        used += (size_t)n;
+    struct conf_buf text = { 0 };
+    int ok = conf_buf_add(&text, PALETTE_BEGIN, sizeof PALETTE_BEGIN - 1) == 0;
+    for (size_t i = 0; ok && i < sizeof colors / sizeof colors[0]; i++) {
+        char value[16];
+        int n = snprintf(value, sizeof value, ": #%06x\n", (unsigned)palette->rgb[colors[i].role]);
+        ok = conf_buf_add(&text, colors[i].key, strlen(colors[i].key)) == 0 && conf_buf_add(&text, value, (size_t)n) == 0;
     }
-    if (sizeof shadow > sizeof block - used) { errno = EOVERFLOW; return -1; }
-    memcpy(block + used, shadow, sizeof shadow - 1);
-    used += sizeof shadow - 1;
-    if (sizeof PALETTE_END > sizeof block - used) { errno = EOVERFLOW; return -1; }
-    memcpy(block + used, PALETTE_END, sizeof PALETTE_END - 1);
-    used += sizeof PALETTE_END - 1;
-    if (!begin && end == used && !memcmp(old, block, used)) return 1;
-
+    ok = ok && conf_buf_add(&text, shadow, sizeof shadow - 1) == 0 &&
+         conf_buf_add(&text, PALETTE_END, sizeof PALETTE_END - 1) == 0;
+    int same = ok && !begin && end == text.len && !memcmp(old, text.data, text.len);
     /* Keep the user's bytes, including wildcard colors and alpha. Labwc
      * processes the lines in order, so explicit overrides still win. */
-    size_t keep = size - (end - begin);
-    if (keep > SIZE_MAX - used) { errno = EOVERFLOW; return -1; }
-    char *text = malloc(used + keep);
-    if (!text) return -1;
-    memcpy(text, block, used);
-    memcpy(text + used, old, begin);
-    memcpy(text + used + begin, old + end, size - end);
-    *out = text;
-    *out_size = used + keep;
+    if (!ok || same || conf_buf_add(&text, old, begin) < 0 || conf_buf_add(&text, old + end, size - end) < 0) {
+        free(text.data);
+        return same ? 1 : -1;
+    }
+    *out = text.data;
+    *out_size = text.len;
     return 0;
 }
 

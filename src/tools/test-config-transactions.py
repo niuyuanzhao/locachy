@@ -89,6 +89,21 @@ class PinnedFiles(unittest.TestCase):
             lsys.flock_at(self.dirfd, "lock", lsys.LockSpec())
         self.assertEqual(err.exception.errno, errno.ESTALE)
 
+    def test_private_directory_made_by_two_callers_at_once(self):
+        path, make = self.root / "state", os.mkdir
+
+        def other_first(p, mode):  # the other caller's directory appears between the look and the mkdir
+            make(p, mode)
+            make(p, mode)
+
+        with mock.patch.object(config.os, "mkdir", side_effect=other_first):
+            self.assertEqual(config.ensure_private_dir(path, forbidden_mode=0o022), path)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+        path.rmdir()
+        path.write_text("in the way")
+        with self.assertRaises(NotADirectoryError):
+            config.ensure_private_dir(path)
+
     def test_bounded_record_does_not_hide_missing_or_malformed(self):
         policy = config.RecordPolicy(16, frozenset({os.geteuid()}), forbidden_mode=0o077)
         path = self.root / "record"
@@ -411,6 +426,7 @@ class ConfigTransactions(unittest.TestCase):
                 parsed = config.read_conf_file(path)
                 self.assertTrue(parsed.get("brand"), f"{path.name} missing brand")
                 self.assertTrue(parsed.get("description"), f"{path.name} missing description")
+                self.assertIn(parsed.get("arch"), lsys.ARCH_TABLE, f"{path.name}: its arch")
                 # Every non-comment, non-blank line must parse cleanly as NAME="VALUE".
                 for raw in path.read_text(encoding="utf-8").splitlines():
                     line = raw.strip()
@@ -436,6 +452,7 @@ class ConfigTransactions(unittest.TestCase):
         self.assertEqual(layered["device_firmware"], "gpd-pocket3-touchpad")
         self.assertNotIn("brand", layered)
         self.assertNotIn("description", layered)
+        self.assertNotIn("arch", layered)
         rc_override = self.root / "gpd-override.conf"
         rc_override.write_text(
             'machine="gpd-pocket-3"\nboot_cmdline="custom=1"\nmiddle_button_scroll="off"\ndevice_firmware=""\n',

@@ -57,17 +57,17 @@ static struct panel_font *bar_font(void)
     f->loaded = 1;
     f->size = 16;
     f->mag = 1;
-    f->w = 8;
-    f->h = 16;
-    f->row_bytes = 1;
-    f->bytes = 16;
-    f->count = 256;
-    f->glyphs = blank;
+    f->psf.w = 8;
+    f->psf.h = 16;
+    f->psf.row_bytes = 1;
+    f->psf.bytes = 16;
+    f->psf.count = 256;
+    f->psf.glyphs = blank;
     mono_tried = 1;
     assert(FT_Init_FreeType(&mono_lib) == 0);
     mono_set = font_set_new(mono_lib, "monospace", 0, 0);
     assert(mono_set);
-    f->ft_px = (int)f->h - 1;
+    f->ft_px = (int)f->psf.h - 1;
     return f;
 }
 

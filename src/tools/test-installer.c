@@ -904,11 +904,11 @@ static void test_multi_disk_storage_and_winmaint(void)
         }
     }
     assert(saw_sum_tail && saw_sum_erased);
-    extra_remove(find_text(c.extra, sizeof c.extra[0], c.nextra, "/dev/nvme1n1"));
+    extra_remove(base_text_index(c.extra, sizeof c.extra[0], c.nextra, "/dev/nvme1n1"));
     c.winmaint_disk[0] = '\0';
 
     act(R_DISK + 2, '\n'); /* switch primary to /dev/nvme2n1 -> clears its array membership */
-    assert(find_text(c.extra, sizeof c.extra[0], c.nextra, "/dev/nvme2n1") < 0);
+    assert(base_text_index(c.extra, sizeof c.extra[0], c.nextra, "/dev/nvme2n1") < 0);
     assert(problem(S_DISK, why, sizeof why) && strstr(why, "at least 2 disks"));
     memset(&c, 0, sizeof c);
     set_defaults();

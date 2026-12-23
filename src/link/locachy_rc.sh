@@ -335,7 +335,9 @@ LOCACHY_TPM_TOOL="/usr/local/bin/locachy-tpm"
 # image). kexec=0 when a disk's TPM unlock is sealed to PCR 11, directly or by
 # a signed policy: kexec leaves the TPM's PCRs as they are, so the new kernel
 # could not unlock the disk by itself. Also kexec=0, with the reason, when the
-# bindings cannot be read. Status 1, said, when the file cannot be written.
+# bindings cannot be read, and when the image has a DeviceTree (locachy-boot
+# names it in LOCACHY_BOOT_DTB; locachy-tpm's call keeps that reason): kexec
+# hands the running one on. Status 1, said, when the file cannot be written.
 locachy_boot_target() {
     python3 -I - "$(dirname -- "${BASH_SOURCE[0]}")" "$LOCACHY_BOOT_TARGET" "$LOCACHY_TPM_TOOL" "$@" <<'PY'
 import json
@@ -348,6 +350,8 @@ sys.path.insert(0, sys.argv[1])
 import locachy_config  # noqa: E402
 
 NAMES = ("release", "uki", "cmdline", "kexec", "kexec_reason")
+DEVICETREE = ("this boot image carries a DeviceTree, which kexec does not replace; "
+              "a firmware restart loads the updated DeviceTree")
 target, tool, given = sys.argv[2], sys.argv[3], sys.argv[4:]
 if given and (len(given) != 3 or not given[0] or any(c.isspace() for c in given[0])
               or not os.path.isabs(given[1]) or any(c in value for value in given for c in "\r\n")):
@@ -359,7 +363,11 @@ if not given and not os.path.exists(target):
 
 
 def kexec():
-    """("1", "") or ("0", why kexec would not keep the disks' unlock)."""
+    """("1", "") or ("0", why kexec would not do what a firmware restart does)."""
+    carried = (os.environ.get("LOCACHY_BOOT_DTB") if given
+               else locachy_config.read_kv_file(target).get("kexec_reason") == DEVICETREE)
+    if carried:
+        return "0", DEVICETREE
     unread = "the disks' TPM unlock could not be read ({}); a firmware restart keeps any TPM unlock working"
     try:
         p = subprocess.run([tool, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)

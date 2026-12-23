@@ -22,77 +22,41 @@ enum { BROKER_LISTENERS = 1 + EXTDISPLAY_BROKER_LAN_MAX }; /* cable is ID 0 */
 #define IFF_LOWER_UP (1 << 16)
 #endif
 
-/* Compile-time configuration; the tests build with fixtures, there is no
- * runtime override of any of these. */
+/* Compile-time configuration, with no runtime override of any of these. A test
+ * build (EXTDISPLAY_BROKER_TEST_DRIVER) has fixtures instead: it never reads the
+ * host's paired devices or configuration and never toggles its real Thunderbolt
+ * runtime PM. One without the pairing tool has none of the last four. */
 #ifdef EXTDISPLAY_BROKER_TEST_DRIVER
 #define BROKER_DRIVER EXTDISPLAY_BROKER_TEST_DRIVER
-#else
-#define BROKER_DRIVER "thunderbolt-net"
-#endif
-/* Where NetworkManager has the network (link/network-client). Required: the
- * broker refuses to start without it, never using the host's namespace. */
-#ifdef EXTDISPLAY_BROKER_TEST_HOME_NETNS
 #define BROKER_HOME_NETNS EXTDISPLAY_BROKER_TEST_HOME_NETNS
-#else
-#define BROKER_HOME_NETNS "/run/netns/locachy-net"
-#endif
-#ifdef EXTDISPLAY_BROKER_TEST_STATE_DIR
 #define BROKER_STATE_DIR EXTDISPLAY_BROKER_TEST_STATE_DIR
-#else
-#define BROKER_STATE_DIR "/run/locachy/extdisplay-broker"
-#endif
-#ifdef EXTDISPLAY_BROKER_TEST_PEERS_DIR
 #define BROKER_PEERS_DIR EXTDISPLAY_BROKER_TEST_PEERS_DIR
-#elif defined(EXTDISPLAY_BROKER_TEST_DRIVER)
-/* Test builds never read the host's paired devices. */
-#define BROKER_PEERS_DIR "/nonexistent/locachy-test-peers"
-#else
-#define BROKER_PEERS_DIR "/etc/locachy/peers"
-#endif
-#ifdef EXTDISPLAY_BROKER_TEST_RC_CONF
 #define BROKER_RC_CONF EXTDISPLAY_BROKER_TEST_RC_CONF
-#elif defined(EXTDISPLAY_BROKER_TEST_DRIVER)
-/* Test builds never read the host's configuration (shared-link mode). */
-#define BROKER_RC_CONF "/nonexistent/locachy-test-rc.conf"
-#else
-#define BROKER_RC_CONF "/etc/locachy/rc.conf"
-#endif
-#ifdef EXTDISPLAY_BROKER_TEST_TB_PCI_DIR
-#define BROKER_TB_PCI_DIR EXTDISPLAY_BROKER_TEST_TB_PCI_DIR
-#elif defined(EXTDISPLAY_BROKER_TEST_DRIVER)
-/* Test builds never toggle the host's real Thunderbolt runtime PM. */
-#define BROKER_TB_PCI_DIR "/nonexistent/locachy-test-tb-pci"
-#else
-#define BROKER_TB_PCI_DIR "/sys/bus/pci/drivers/thunderbolt"
-#endif
-/* The one save path for pairing and remember (link/locachy-pair). */
 #ifdef EXTDISPLAY_BROKER_TEST_PAIR_TOOL
 #define BROKER_PAIR_TOOL EXTDISPLAY_BROKER_TEST_PAIR_TOOL
-#elif defined(EXTDISPLAY_BROKER_TEST_DRIVER)
-#define BROKER_PAIR_TOOL "/nonexistent/locachy-test-pair"
-#else
-#define BROKER_PAIR_TOOL "/usr/local/bin/locachy-pair"
-#endif
-/* How long a pairing window stays open (extdisplay-pair.h). */
-#ifdef EXTDISPLAY_BROKER_TEST_PAIR_SECONDS
-#define BROKER_PAIR_SECONDS EXTDISPLAY_BROKER_TEST_PAIR_SECONDS
-#else
-#define BROKER_PAIR_SECONDS EXTDISPLAY_PAIR_SECONDS
-#endif
-#ifdef EXTDISPLAY_BROKER_TEST_TB_BUS_DIR
+#define BROKER_TB_PCI_DIR EXTDISPLAY_BROKER_TEST_TB_PCI_DIR
 #define BROKER_TB_BUS_DIR EXTDISPLAY_BROKER_TEST_TB_BUS_DIR
-#elif defined(EXTDISPLAY_BROKER_TEST_DRIVER)
-#define BROKER_TB_BUS_DIR "/nonexistent/locachy-test-tb-bus"
-#else
-#define BROKER_TB_BUS_DIR "/sys/bus/thunderbolt/devices"
-#endif
-/* Where a LAN interface's wireless marks (IFNAME/phy80211, IFNAME/wireless)
- * are looked up. A test build marks fixture interfaces in a tree of its own. */
-#ifdef EXTDISPLAY_BROKER_TEST_WIRELESS_DIR
 #define BROKER_WIRELESS_DIR EXTDISPLAY_BROKER_TEST_WIRELESS_DIR
-#elif defined(EXTDISPLAY_BROKER_TEST_DRIVER)
-#define BROKER_WIRELESS_DIR "/nonexistent/locachy-test-wireless"
 #else
+#define BROKER_PAIR_TOOL "/nonexistent/locachy-test-pair"
+#define BROKER_TB_PCI_DIR "/nonexistent/locachy-test-tb-pci"
+#define BROKER_TB_BUS_DIR "/nonexistent/locachy-test-tb-bus"
+#define BROKER_WIRELESS_DIR "/nonexistent/locachy-test-wireless"
+#endif
+#else
+#define BROKER_DRIVER "thunderbolt-net"
+/* Where NetworkManager has the network (link/network-client). Required: the
+ * broker refuses to start without it, never using the host's namespace. */
+#define BROKER_HOME_NETNS "/run/netns/locachy-net"
+#define BROKER_STATE_DIR "/run/locachy/extdisplay-broker"
+#define BROKER_PEERS_DIR "/etc/locachy/peers"
+#define BROKER_RC_CONF "/etc/locachy/rc.conf"
+/* The one save path for pairing and remember (link/locachy-pair). */
+#define BROKER_PAIR_TOOL "/usr/local/bin/locachy-pair"
+#define BROKER_TB_PCI_DIR "/sys/bus/pci/drivers/thunderbolt"
+#define BROKER_TB_BUS_DIR "/sys/bus/thunderbolt/devices"
+/* Where a LAN interface's wireless marks (IFNAME/phy80211, IFNAME/wireless)
+ * are looked up. */
 #define BROKER_WIRELESS_DIR "/sys/class/net"
 #endif
 #define HWADDR_MAX 32

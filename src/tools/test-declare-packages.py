@@ -8,11 +8,13 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 SOURCE = Path(__file__).resolve().parents[1]
@@ -22,6 +24,11 @@ declare = importlib.util.module_from_spec(spec)
 loader.exec_module(declare)
 manifest_names = declare.config().manifest_names
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
+
+
+def machine(arch):
+    """This process as on a machine of arch (its uname)."""
+    return mock.patch.object(os, "uname", lambda: os.uname_result(("Linux", "fixture", "1", "1", arch)))
 
 
 class DeclarePackages(unittest.TestCase):
@@ -113,14 +120,32 @@ class DeclarePackages(unittest.TestCase):
         kept = [p for p in base["base"] if not p.startswith("linux-cachyos")] + ["linux-lts"]
         self.manifest.write_text("".join(p + "\n" for p in kept + base["modules"]["desktop"] +
                                          base["modules"]["view"]))
-        with contextlib.redirect_stdout(io.StringIO()):
+        # Published for x86-64 alone then.
+        with machine("x86_64"), contextlib.redirect_stdout(io.StringIO()):
             groups = dict(declare.declare(SOURCE, self.manifest, self.record))
+            current = declare.definitions(SOURCE)
         self.assertEqual(groups.get("module desktop"), ["xorg-xwayland", "xorg-xhost", "xdg-desktop-portal-gtk"])
         self.assertEqual(groups.get("module view"), ["libraw", "chmlib"])
         self.assertNotIn("module audio", groups)
         self.assertFalse(any(p.startswith("linux-cachyos") for p in self.leaves()))
-        current = declare.definitions(SOURCE)
         self.assertEqual(groups.get("base", []), [p for p in current["base"] if p not in base["base"]])
+
+    def test_an_aarch64_system_gets_its_own_base_and_modules(self):
+        """The shipped definitions on a new aarch64 system (its first run: no record): nothing of the
+        x86-64 list or of a module it has not is declared, then or later."""
+        with machine("aarch64"):
+            current = declare.definitions(SOURCE)
+            own = current["base"] + current["modules"]["desktop"]
+            self.manifest.write_text("".join(p + "\n" for p in own))
+            with contextlib.redirect_stdout(io.StringIO()):
+                groups = declare.declare(SOURCE, self.manifest, self.record)
+                self.assertEqual(declare.declare(SOURCE, self.manifest, self.record), [])
+        self.assertEqual(groups, [])
+        self.assertEqual(self.leaves(), own)
+        self.assertIn("linux-aarch64", own)
+        self.assertFalse({"linux-cachyos-bore", "cachyos-keyring", "archlinux-keyring", "intel-ucode", "amd-ucode"} & set(own))
+        self.assertFalse({"gaming", "winmaint"} & set(current["modules"]))
+        self.assertEqual(json.loads(self.record.read_text()), current)
 
     def test_a_required_module_comes_once_with_the_one_requiring_it(self):
         """Chinese Pinyin requires the CJK fonts: a system that has Pinyin but

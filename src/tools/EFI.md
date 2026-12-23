@@ -5,8 +5,9 @@
 The installed system has two formal UEFI entries: `LOCachy` for
 `\EFI\locachy\locachy.efi` and `LOCachy (Previous)` for
 `\EFI\locachy\locachy-prev.efi` (so firmware without a "boot from file" menu
-still offers the previous UKI in its boot menu). `EFI/BOOT/BOOTX64.EFI`
-remains the removable-media fallback, not the only normal boot route.
+still offers the previous UKI in its boot menu). `EFI/BOOT/BOOTX64.EFI`, on
+ARM64 `EFI/BOOT/BOOTAA64.EFI` ([ARCHITECTURES.md](ARCHITECTURES.md)), remains
+the removable-media fallback, not the only normal boot route.
 
 The previous image is copied unchanged from the old current image. It is not
 rebuilt or re-signed with newly created keys. In particular, after first enabling
@@ -107,6 +108,9 @@ upstream EFI construction functions and systemd-boot in sequential two-vCPU,
 unpatched write-protected failure, and boots the patched image to a tiny init.
 
 ## Live / Rescue ISO Secure Boot (a distribution-signed chain)
+
+This chain is for x86-64 only. An installation medium for ARM64 starts only with
+Secure Boot off ([ARCHITECTURES.md](ARCHITECTURES.md)).
 
 The installation medium starts with Secure Boot on, without a prompt and
 without any key of LOCachy's own, on every machine whose firmware trusts

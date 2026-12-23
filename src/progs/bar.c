@@ -521,7 +521,8 @@ static const char app_events_path[] = "%s/app_%.63s/cgroup.events";
  * alone; asynchronous throughout, so a frozen bus cannot hold the bar. */
 static int tray_watch = -2; /* the inotify descriptor; -2: not made yet, -1: none */
 static int tray_watching;   /* TRAY_DIR watched (process 1 makes it at boot) */
-static int tablet_watch_wd = -1; /* TABLET_STATE's directory watch on tray_watch */
+static int tablet_watch_wd = -1; /* TABLET_STATE's and KEEP_AWAKE_STATE's directory watch on tray_watch */
+enum { STATE_TABLET = 1, STATE_AWAKE = 2 };
 static int tray_changed = 1;
 
 static void min_due(double *next, double t)
@@ -542,15 +543,16 @@ static double tray_due(void)
 
 static void tray_watch_event(const struct inotify_event *ev, void *arg)
 {
-    int *tablet_changed = arg;
-    if (ev->wd == tablet_watch_wd && (ev->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_DELETE_SELF))) {
-        if (ev->mask & (IN_IGNORED | IN_DELETE_SELF)) tablet_watch_wd = -1;
-        *tablet_changed = 1;
+    int *changed = arg;
+    int gone = ev->wd == tablet_watch_wd && (ev->mask & (IN_IGNORED | IN_DELETE_SELF));
+    if (gone) tablet_watch_wd = -1;
+    if (gone || (ev->mask & IN_Q_OVERFLOW)) { /* an overflow (its wd is -1) may have dropped either file's */
+        *changed |= STATE_TABLET | STATE_AWAKE;
         return;
     }
     if (ev->wd == tablet_watch_wd && ev->len) {
-        const char *base = strrchr(TABLET_STATE, '/');
-        if (strcmp(ev->name, base ? base + 1 : TABLET_STATE) == 0) *tablet_changed = 1;
+        if (!strcmp(ev->name, base_path_name(TABLET_STATE))) *changed |= STATE_TABLET;
+        else if (!strcmp(ev->name, base_path_name(KEEP_AWAKE_STATE))) *changed |= STATE_AWAKE;
     }
 }
 
@@ -861,15 +863,11 @@ static void render_bars(void)
     int frozen = panel_containers(focus, &ram);
     if (ram >= 1024ULL * 1024 * 1024) snprintf(size, sizeof size, "%.1fG", ram / (1024.0 * 1024 * 1024));
     else snprintf(size, sizeof size, "%lluM", ram / (1024 * 1024));
-    if (focus[0]) {
-        snprintf(title, sizeof title, "%s %s", focus, size);
-        /* TRANSLATORS: %d is the number of frozen containers; keep short: bar field. */
-        snprintf(sub, sizeof sub, P_("%d frozen", "%d frozen", frozen), frozen);
-    } else {
-        /* TRANSLATORS: keep short: bar field. */
-        base_copy_z(title, sizeof title, _("no container"));
-        if (frozen) snprintf(sub, sizeof sub, P_("%d frozen", "%d frozen", frozen), frozen);
-    }
+    if (focus[0]) snprintf(title, sizeof title, "%s %s", focus, size);
+    /* TRANSLATORS: keep short: bar field. */
+    else base_copy_z(title, sizeof title, _("no container"));
+    /* TRANSLATORS: %d is the number of frozen containers; keep short: bar field. */
+    if (focus[0] || frozen) snprintf(sub, sizeof sub, P_("%d frozen", "%d frozen", frozen), frozen);
     struct panel_snapshot panel, compact;
     const char *ime = ime_mode_label();
     int have_compact = 0;
@@ -968,7 +966,6 @@ static void render_bars(void)
 /* The launcher (LOCachy's block) and quick controls. */
 static void quick_input(enum cc_pointer_ev phase, double lx, double ly);
 static struct osk osk;
-static void osk_ensure_init(void);
 static unsigned popup_focus_mark;
 static void render_osk(struct overlay *o);
 static void osk_toggle_focus(int nav);
@@ -2127,17 +2124,13 @@ static uint8_t kbd_forwarded[MAX_KBDS][KEY_MAX + 1]; /* the layout it went throu
 static uint8_t kbd_caps[MAX_KBDS][KEY_MAX + 1]; /* this press is Caps (JIS: Shift+Eisu), through its release */
 static uint8_t kbd_dropping[MAX_KBDS]; /* its queue overflowed: dropping up to the next SYN_REPORT */
 static int keys_down;
-static int shift, ctrl, alt, meta, altgr; /* altgr: right Alt where the layout makes it AltGr */
+static int held_mods; /* KEYS_*; KEYS_ALTGR: right Alt where the layout makes it AltGr */
 
 static void update_xkb_modifiers(void)
 {
     struct xkb_state *st = layouts[cur_layout].st;
-    int mods = wl_xkb_effective_mods(st);
-    shift = !!(mods & KEYS_SHIFT);
-    ctrl = !!(mods & KEYS_CTRL);
-    alt = !!(mods & KEYS_ALT);
-    meta = !!(mods & KEYS_META);
-    altgr = st && xkb_state_mod_name_is_active(st, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0;
+    held_mods = wl_xkb_effective_mods(st);
+    if (st && xkb_state_mod_name_is_active(st, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0) held_mods |= KEYS_ALTGR;
 }
 
 /* The keyboard is the bar's in the input method's modes; in direct input too
@@ -2653,9 +2646,7 @@ static int width_key(int l, int code)
     xkb_keycode_t key = (xkb_keycode_t)code + 8;
     const xkb_keysym_t *syms = NULL;
     int n = y->st ? xkb_keymap_key_get_syms_by_level(y->map, key, xkb_state_key_get_layout(y->st, key), 0, &syms) : 0;
-    int mods = (ctrl ? KEYS_CTRL : 0) | (alt ? KEYS_ALT : 0) |
-               (shift ? KEYS_SHIFT : 0) | (meta ? KEYS_META : 0);
-    return n == 1 && ime_width_match(syms[0], mods);
+    return n == 1 && ime_width_match(syms[0], held_mods & ~KEYS_ALTGR);
 }
 
 static void notice(const char *msg)
@@ -2808,9 +2799,7 @@ static int opens_type(const char *name, const char *type)
 {
     char names[CHOICES][OPEN_NAME];
     int count = type ? open_candidates(type, names, CHOICES) : open_containers(names, CHOICES);
-    for (int i = count - 1; i >= 0; i--)
-        if (!strcmp(names[i], name)) return 1;
-    return 0;
+    return base_text_index(names, sizeof names[0], count, name) >= 0;
 }
 
 /* Launch a host program or container for choose.target (user_picked: explicit choice/rule). */
@@ -3592,7 +3581,6 @@ struct launch_item {
     char name[OPEN_NAME];
     char state[16];
     int can_window;
-    int builtin_files;
 };
 static struct {
     struct launch_item items[LAUNCH_MAX];
@@ -3629,8 +3617,7 @@ static const char *launch_detail(const struct launch_item *it)
     return it->can_window ? _("window") : _("full screen");
 }
 
-static void launch_add(enum launch_kind kind, enum section section, const char *name,
-                       int can_window, int builtin_files)
+static void launch_add(enum launch_kind kind, enum section section, const char *name)
 {
     if (launcher.list.count >= LAUNCH_MAX) return;
     struct launch_item *it = &launcher.items[launcher.list.count++];
@@ -3638,30 +3625,21 @@ static void launch_add(enum launch_kind kind, enum section section, const char *
     it->kind = kind;
     it->section = section;
     if (name) base_copy_z(it->name, sizeof it->name, name);
-    it->can_window = can_window;
-    it->builtin_files = builtin_files;
+    it->can_window = kind == LAUNCH_PROGRAM && base_native_window_capable(name);
 }
 
-struct launch_rc_scan {
-    enum section section;
-    int added_header;
-};
-
+/* rc.conf's programs of the section arg points to, but the built-in files. */
 static void launch_rc_program(const char *name, const char *value, void *arg)
 {
-    struct launch_rc_scan *scan = arg;
+    enum section section = *(const enum section *)arg;
     (void)value;
-    if (program_section(name) != scan->section || launcher.list.count >= LAUNCH_MAX) return;
+    if (program_section(name) != section || launcher.list.count >= LAUNCH_MAX) return;
     for (int i = 0; i < launcher.list.count; i++) {
         if (launcher.items[i].kind == LAUNCH_PROGRAM && strcmp(launcher.items[i].name, name) == 0) {
             return;
         }
     }
-    if (!scan->added_header) {
-        launch_add(LAUNCH_HEADER, scan->section, NULL, 0, 0);
-        scan->added_header = 1;
-    }
-    launch_add(LAUNCH_PROGRAM, scan->section, name, base_native_window_capable(name), 0);
+    launch_add(LAUNCH_PROGRAM, section, name);
 }
 
 /* Process 1's states take precedence over the cgroup fallback. */
@@ -3670,9 +3648,8 @@ static void launcher_refresh_states(int remeasure)
     for (int i = 0; i < launcher.list.count; i++) {
         struct launch_item *it = &launcher.items[i];
         if (it->kind == LAUNCH_CONTAINER) {
-            const char *state = NULL;
-            for (int j = 0; app_states_known && j < napp_states; j++)
-                if (!strcmp(app_states[j].name, it->name)) { state = app_states[j].state; break; }
+            int known = app_states_known ? base_text_index(app_states, sizeof *app_states, napp_states, it->name) : -1;
+            const char *state = known >= 0 ? app_states[known].state : NULL;
             if (!state) {
                 int cg = cgroup_app_state(LAUNCH_CGROUP_ROOT, it->name);
                 char path[PATH_MAX];
@@ -3896,21 +3873,21 @@ static void modal_step(enum modal_event event, struct modal_payload p)
             launcher.list = (struct ui_list){ .flags = UI_LIST_WHEEL_SCROLL, .heading_of = launch_heading };
             char containers[64][OPEN_NAME];
             int ncontainers = open_containers(containers, 64);
-            launch_add(LAUNCH_HOME, SECTION_CONTAINERS, "home", 0, 0);
+            launch_add(LAUNCH_HOME, SECTION_CONTAINERS, "home");
             if (ncontainers > 0) {
-                launch_add(LAUNCH_HEADER, SECTION_CONTAINERS, NULL, 0, 0);
+                launch_add(LAUNCH_HEADER, SECTION_CONTAINERS, NULL);
                 for (int i = 0; i < ncontainers; i++)
-                    launch_add(LAUNCH_CONTAINER, SECTION_CONTAINERS, containers[i], 0, 0);
+                    launch_add(LAUNCH_CONTAINER, SECTION_CONTAINERS, containers[i]);
             }
-            launch_add(LAUNCH_HEADER, SECTION_PROGRAMS, NULL, 0, 0);
-            launch_add(LAUNCH_PROGRAM, SECTION_PROGRAMS, "files", base_native_window_capable("files"), 1);
-            struct launch_rc_scan prog_scan = { SECTION_PROGRAMS, 1 };
-            base_programs_each(launch_rc_program, &prog_scan);
-            struct launch_rc_scan sys_scan = { SECTION_SYSTEM, 0 };
-            base_programs_each(launch_rc_program, &sys_scan);
-            if (!sys_scan.added_header) launch_add(LAUNCH_HEADER, SECTION_SYSTEM, NULL, 0, 0);
-            launch_add(LAUNCH_REBOOT, SECTION_SYSTEM, "reboot", 0, 0);
-            launch_add(LAUNCH_POWEROFF, SECTION_SYSTEM, "power off", 0, 0);
+            launch_add(LAUNCH_HEADER, SECTION_PROGRAMS, NULL);
+            launch_add(LAUNCH_PROGRAM, SECTION_PROGRAMS, "files");
+            enum section section = SECTION_PROGRAMS;
+            base_programs_each(launch_rc_program, &section);
+            section = SECTION_SYSTEM;
+            launch_add(LAUNCH_HEADER, section, NULL);
+            base_programs_each(launch_rc_program, &section);
+            launch_add(LAUNCH_REBOOT, SECTION_SYSTEM, "reboot");
+            launch_add(LAUNCH_POWEROFF, SECTION_SYSTEM, "power off");
             launcher_refresh_states(1);
             launcher_wheel = 0;
             say("locachy-bar: the launcher");
@@ -3918,7 +3895,6 @@ static void modal_step(enum modal_event event, struct modal_payload p)
         }
         case MODAL_QUICK: {
             base_tablet_state(TABLET_STATE, &bar_tablet_capable, &bar_tablet_on);
-            osk_ensure_init();
             if (!bar_cc_inited) { cc_init(&bar_cc); bar_cc_inited = 1; }
             struct cc_host host = bar_cc_host();
             cc_refresh(&bar_cc, &host);
@@ -3985,7 +3961,7 @@ static void launcher_run(int i, int full_screen)
     }
     const char *power = (size_t)it.kind < sizeof power_request / sizeof *power_request ? power_request[it.kind] : NULL;
     if (it.kind == LAUNCH_HOME) say("locachy-bar: launcher: home");
-    else if (it.builtin_files) {
+    else if (!strcmp(it.name, "files")) { /* the built-in one: rc.conf cannot add another */
         char home[4096], dirs[256];
         open_user_dirs(home, sizeof home, dirs, sizeof dirs);
         if (!home[0] || open_in_home(NULL, home) < 0) {
@@ -4014,7 +3990,6 @@ static void launcher_run(int i, int full_screen)
 static enum osk_policy osk_policy = OSK_POLICY_TABLET;
 static int osk_dock_pref = 1;
 static int osk_height_pref = OSK_ROW_HEIGHT_DEF;
-static int osk_inited;
 static int im_pending_active;
 static uint32_t im_pending_purpose;
 static int im_password;
@@ -4039,15 +4014,6 @@ struct osk_touch_slot {
 };
 static struct osk_touch_slot osk_touch_slots[OSK_SLOTS_MAX];
 
-static void osk_ensure_init(void)
-{
-    if (osk_inited) return;
-    osk_inited = 1;
-    osk_init(&osk, osk_dock_pref);
-    osk_set_row_height(&osk, osk_height_pref);
-    panel_set_osk_state((int)osk.vis);
-}
-
 static void osk_logical_geometry(const struct osk *k, int screen_w, int screen_h, uint32_t s120,
                                  int *logical_h, int *exclusive_zone)
 {
@@ -4068,7 +4034,6 @@ static void osk_logical_geometry(const struct osk *k, int screen_w, int screen_h
 
 static void osk_sync_surface(void)
 {
-    osk_ensure_init();
     panel_set_osk_state((int)osk.vis);
     bars_dirty = 1;
     if (osk.vis == OSK_HIDDEN) {
@@ -4097,7 +4062,6 @@ static void osk_config_reload(void)
     osk_dock_pref = strcmp(dock, "0") != 0 && strcmp(dock, "float") != 0;
     osk_height_pref = row_px <= 0 ? OSK_ROW_HEIGHT_DEF : row_px > OSK_ROW_HEIGHT_MAX ? OSK_ROW_HEIGHT_MAX
                     : base_clamp((int)row_px, OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX);
-    osk_ensure_init();
     int dock_changed = osk.dock != osk_dock_pref;
     int height_changed = osk.row_px != osk_height_pref;
     if (dock_changed) osk_set_dock(&osk, osk_dock_pref);
@@ -4115,7 +4079,7 @@ static void osk_config_reload(void)
 
 static void render_osk(struct overlay *o)
 {
-    int visible = osk_inited && osk.vis != OSK_HIDDEN && active;
+    int visible = osk.vis != OSK_HIDDEN && active;
     if (visible && (!layer_globals.compositor || !layer_globals.layer_shell)) return;
     struct wl_output *out = NULL;
     uint32_t s120 = visible ? overlay_prepare(o, &out) : 120;
@@ -4230,7 +4194,6 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
 static void osk_toggle_focus(int nav)
 {
     if (osk_policy == OSK_POLICY_OFF) return;
-    osk_ensure_init();
     osk_hide_due = -1;
     if (osk_set_visibility(&osk, OSK_VIS_TOGGLE)) {
         if (nav && osk.vis == OSK_FULL) osk_nav(&osk, K_DOWN, osk_emit_cb, NULL);
@@ -4280,7 +4243,6 @@ static void osk_hide_tick(double now_ms)
 {
     if (osk_hide_due < 0 || now_ms < osk_hide_due) return;
     osk_hide_due = -1;
-    osk_ensure_init();
     if (osk_text_input(&osk, 0, osk_policy, bar_tablet_on)) osk_sync_surface();
 }
 
@@ -4295,7 +4257,6 @@ static void im_step(const char *name, uint32_t purpose)
     } else if (!strcmp(name, "done")) {
         im_password = im_pending_active &&
                       (im_pending_purpose == BAR_TEXT_PURPOSE_PASSWORD || im_pending_purpose == BAR_TEXT_PURPOSE_PIN);
-        osk_ensure_init();
         if (!im_pending_active && osk.opened_by_auto && osk.vis != OSK_HIDDEN) {
             osk_hide_due = (double)base_monotonic_ms() + OSK_HIDE_DEBOUNCE_MS;
             return;
@@ -4352,11 +4313,15 @@ static void bar_cc_action(enum cc_action act, void *arg)
 #endif
         return;
     case CC_ACT_TABLET_TOGGLE:
-        if (keys_link >= 0 && control_send_fields(keys_link, (const char *const[]){ "tablet", "toggle", NULL }) == 0) {
-            bar_cc.tablet_on = !bar_cc.tablet_on;
+    case CC_ACT_AWAKE_TOGGLE: {
+        int awake = act == CC_ACT_AWAKE_TOGGLE, *on = awake ? &bar_cc.awake_on : &bar_cc.tablet_on;
+        if (keys_link >= 0 &&
+            control_send_fields(keys_link, (const char *const[]){ awake ? "keep-awake" : "tablet", "toggle", NULL }) == 0) {
+            *on = !*on;
             bars_dirty = quick_dirty = 1;
         }
         return;
+    }
     case CC_ACT_CLOSE: case CC_ACT_OSK_TOGGLE: case CC_ACT_LOCK: case CC_ACT_HOME: case CC_ACT_OVERVIEW:
     case CC_ACT_TOOL_SETTINGS: case CC_ACT_TOOL_EDIT:
         modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_QUICK });
@@ -4378,8 +4343,8 @@ static struct cc_host bar_cc_host(void)
         .can_home = 1,
         .can_overview = 1,
         .can_tools = 1,
-        .osk_open = osk_inited && osk.vis != OSK_HIDDEN,
-        .osk_available = osk_policy != OSK_POLICY_OFF || (osk_inited && osk.vis != OSK_HIDDEN),
+        .osk_open = osk.vis != OSK_HIDDEN,
+        .osk_available = osk_policy != OSK_POLICY_OFF || osk.vis != OSK_HIDDEN,
         .on_action = bar_cc_action,
         .arg = NULL,
     };
@@ -4642,7 +4607,8 @@ static int modal_key(int code, xkb_keysym_t sym, int value, int modifier, int he
         int page = launcher.list.area.rows > 1 ? launcher.list.area.rows - 1 : 1;
         if (overlay_list_key(&launcher.list, code, page, &launcher_dirty) || value != 1) return 1;
         if (enter) launcher_run(launcher.list.selected, 0);
-        else if (!ctrl && !alt && !meta && (sym == XKB_KEY_f || sym == XKB_KEY_F)) launcher_run(launcher.list.selected, 1);
+        else if (!(held_mods & (KEYS_CTRL | KEYS_ALT | KEYS_META)) && (sym == XKB_KEY_f || sym == XKB_KEY_F))
+            launcher_run(launcher.list.selected, 1);
         else if (code == KEY_ESC) modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
         return 1;
     }
@@ -4846,8 +4812,7 @@ static void handle_kbd_event(int fd)
             if (keys_down == 0 && grabbed != want_grab) set_grab(want_grab);
             continue;
         }
-        int mods = (ctrl ? KEYS_CTRL : 0) | (alt ? KEYS_ALT : 0) | (shift ? KEYS_SHIFT : 0) |
-                   (meta ? KEYS_META : 0) | (altgr ? KEYS_ALTGR : 0);
+        int mods = held_mods, shift = !!(mods & KEYS_SHIFT), ctrl = mods & KEYS_CTRL;
         int act = keys_action_for(fd, ev.code, mods);
         if (act == K_ACT_HOME || act == K_ACT_LOCK) {
             if (ev.value == 1 && grabbed) { set_grab(0); kill(getppid(), act == K_ACT_HOME ? SIGUSR1 : SIGUSR2); }
@@ -4858,7 +4823,7 @@ static void handle_kbd_event(int fd)
             continue;
         }
         if (question_active()) { modal_key(ev.code, sym_before, ev.value, is_mod, was_down, 0); continue; }
-        if (!act && ev.code == KEY_F1 && alt && !ctrl && !shift && !meta) {
+        if (!act && ev.code == KEY_F1 && (mods & ~KEYS_ALTGR) == KEYS_ALT) {
             if (ev.value == 1) { report_activity(0); modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER }); }
             continue;
         }
@@ -4903,7 +4868,7 @@ static void handle_kbd_event(int fd)
             if (ev.value == 1) { report_activity(0); const char *msg = ime_toggle_width(); if (msg) notice(msg); }
             continue;
         }
-        if (compose_st && ev.value == 1 && !ctrl && !alt && !meta && ime_mode() != IME_MODE_RAW &&
+        if (compose_st && ev.value == 1 && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META)) && ime_mode() != IME_MODE_RAW &&
             xkb_compose_state_feed(compose_st, xkb_state_key_get_one_sym(layouts[dl].st, (xkb_keycode_t)ev.code + 8)) ==
                 XKB_COMPOSE_FEED_ACCEPTED) {
             enum xkb_compose_status st = xkb_compose_state_get_status(compose_st);
@@ -4920,7 +4885,7 @@ static void handle_kbd_event(int fd)
             }
         }
         int cand = 0;
-        if (!alt && !meta && !altgr) {
+        if (!(mods & (KEYS_ALT | KEYS_META | KEYS_ALTGR))) {
             int k = ctrl ? keys_sym_to_key(sym_before, ev.code, mods) : keys_device_char(fd, ev.code, shift);
             if (ctrl ? (k >= K_CTRL_0 && k <= K_CTRL_0 + 9) : (k >= '0' && k <= '9')) cand = k;
         }
@@ -5094,7 +5059,7 @@ static void bar_exec(void)
 static int wait_ms(void)
 {
     if (bars_dirty || launcher_dirty || question_dirty || quick_dirty || notes_center_dirty ||
-        (osk_inited && osk.dirty && !(osk_ovl.l.surf && !osk_ovl.l.configured)))
+        (active && osk.vis != OSK_HIDDEN && osk.dirty && !(osk_ovl.l.surf && !osk_ovl.l.configured)))
         return 0;
     double now = uptime(), next = -1, tray = tray_due();
     if (toast_active) min_due(&next, toast_expire);
@@ -5120,7 +5085,7 @@ static int wait_ms(void)
         int hide_ms = osk_hide_due <= (double)mono_ms ? 0 : (int)(osk_hide_due - (double)mono_ms) + 1;
         if (ms < 0 || hide_ms < ms) ms = hide_ms;
     }
-    if (active && osk_inited && osk.vis != OSK_HIDDEN) {
+    if (active && osk.vis != OSK_HIDDEN) {
         int osk_ms = osk_next_deadline_ms(&osk, mono_ms);
         if (osk_ms >= 0 && (ms < 0 || osk_ms < ms)) ms = osk_ms;
     }
@@ -5141,7 +5106,7 @@ int main(int argc, char **argv)
 {
     (void)argc;
     exe_record(argv);
-    display = wl_display_connect_wait(100, 50);
+    display = wl_display_connect_wait();
     if (!display) return 1;
 
     win_list.ops = &win_ops;
@@ -5163,6 +5128,7 @@ int main(int argc, char **argv)
     ime_width_reload();
     ime_init(NULL, NULL);
     base_tablet_state(TABLET_STATE, &bar_tablet_capable, &bar_tablet_on);
+    osk_init(&osk, osk_dock_pref);
     osk_config_reload();
     if (keys_link >= 0) control_send_fields(keys_link, (const char *const[]){ "desktop-wait?", NULL });
     app_states_query();   /* and process 1's container states it last passed on */
@@ -5205,18 +5171,18 @@ int main(int argc, char **argv)
         char drain[4096];
         if (polled > 0 && tray_watch >= 0 && (p[tray_poll].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
             short events = p[tray_poll].revents;
-            int tablet_changed = 0;
+            int changed = 0;
             if ((events & (POLLERR | POLLHUP | POLLNVAL)) ||
-                ((events & POLLIN) && base_inotify_drain(tray_watch, 32, tray_watch_event, &tablet_changed) < 0)) {
+                ((events & POLLIN) && base_inotify_drain(tray_watch, 32, tray_watch_event, &changed) < 0)) {
                 close(tray_watch);
-                tray_watch = tablet_watch_wd = -1; tray_watching = 0; tablet_changed = 1;
+                tray_watch = tablet_watch_wd = -1; tray_watching = 0; changed = STATE_TABLET;
             }
-            if (tablet_changed) {
+            if (changed & STATE_TABLET) {
                 base_tablet_state(TABLET_STATE, &bar_tablet_capable, &bar_tablet_on);
                 for (struct bar *b = bars; b; b = b->next) bar_sync_height(b);
-                if (osk_inited && osk_text_input(&osk, osk.text_active, osk_policy, bar_tablet_on)) osk_sync_surface();
-                status_changed();
+                if (osk_text_input(&osk, osk.text_active, osk_policy, bar_tablet_on)) osk_sync_surface();
             }
+            if (changed) status_changed();
             tray_changed = 1;
         }
         while (polled > 0 && (p[wake_poll].revents & POLLIN) && read(wake_pipe[0], drain, sizeof drain) > 0) {}
@@ -5247,7 +5213,7 @@ int main(int argc, char **argv)
                 .reply = "error the shared display left the screen" });
         modal_step(MODAL_TICK, (struct modal_payload){ 0 });
         osk_hide_tick((double)base_monotonic_ms());
-        if (osk_inited && osk.vis != OSK_HIDDEN) {
+        if (osk.vis != OSK_HIDDEN) {
             if (!active) {
                 if (osk_ovl.l.surf) overlay_destroy(&osk_ovl);
             } else if (!osk_ovl.l.surf || osk_ovl.l.configured) {

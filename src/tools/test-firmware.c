@@ -221,8 +221,11 @@ int key_poll_timeout(int fd, int timeout)
         return 'q' & 0x1F;
     }
     step++;
-    if (k == -1) {
+    if (k == -1) { /* until the last job's process has ended, however slow the machine; jobs_status reaps it */
+        siginfo_t ended;
         usleep(40000);
+        assert(!njobs_run || job_status[njobs_run] >= 0 ||
+               waitid(P_PID, (id_t)job_pids[njobs_run], &ended, WEXITED | WNOWAIT) == 0);
         return 0;
     }
     if (k <= -1000000) {

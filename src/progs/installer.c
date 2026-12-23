@@ -121,6 +121,7 @@ static struct vocab {
     int n;
     const char *def;
 } storage_roles = { .def = "shared" }, storage_raids = { .def = "raid1" };
+static int has_winmaint = 1; /* Maintenance Windows is offered on this architecture */
 static int winmaint_min_gib = 40, winmaint_default_gib = 48, winmaint_max_gib = 4096;
 static int tpm_usable, tpm_setup_mode, net_profiles;
 static char tpm_advice[512];
@@ -145,7 +146,7 @@ enum { ENC_OFF, ENC_PASS, ENC_TPM };
 enum { EXTRA_NONE, EXTRA_ATTACH, EXTRA_FMT_EXT4, EXTRA_FMT_BTRFS, EXTRA_ARRAY };
 enum { VENC_AUTO, VENC_LUKS, VENC_NONE };
 struct extra_disk {
-    char disk[64], part[64], name[36]; /* disk first for find_text */
+    char disk[64], part[64], name[36]; /* disk first for base_text_index */
     int action, role, encrypt, compute_storage;
 };
 static struct choices {
@@ -222,14 +223,6 @@ static const char *jtext(struct json_object *a, int i)
     return s ? s : "";
 }
 
-/* The index of name in n rows of stride bytes (each starting with its
- * name: a char[][] or an array of structs whose name comes first), or -1. */
-static int find_text(const void *rows, size_t stride, int n, const char *name)
-{
-    for (int i = 0; i < n; i++)
-        if (name && strcmp((const char *)rows + (size_t)i * stride, name) == 0) return i;
-    return -1;
-}
 static int jhas(struct json_object *a, const char *s)
 {
     for (int i = 0; i < jlen(a); i++)
@@ -322,6 +315,8 @@ static int load_description(void)
     storage_roles.n = load_texts(jobj_get(d, "storage_roles"), (storage_roles.word)[0], sizeof (storage_roles.word)[0], 8, roles);
     storage_raids.n = load_texts(jobj_get(d, "storage_raids"), (storage_raids.word)[0], sizeof (storage_raids.word)[0], 8, raids);
     o = jobj_get(d, "winmaint");
+    struct json_object *offered = jobj_get(o, "has_winmaint");
+    has_winmaint = !offered || json_object_get_boolean(offered);
     winmaint_min_gib = (int)jobj_int64(o, "min_gib", 0);
     winmaint_default_gib = (int)jobj_int64(o, "default_gib", 0);
     winmaint_max_gib = (int)jobj_int64(o, "max_gib", 0);
@@ -420,12 +415,12 @@ static void follow_language(int lang_changed)
     if (lang_changed && !c.modules_touched)
         for (int i = 0; i < nmodules; i++) c.module_on[i] = modules[i].def[li];
     if (!c.containers_touched) {
-        int desk = find_text(modules, sizeof modules[0], nmodules, "desktop");
+        int desk = base_text_index(modules, sizeof modules[0], nmodules, "desktop");
         int on = desk >= 0 && c.module_on[desk];
         for (int i = 0; i < ncontainers; i++) c.container_on[i] = (unsigned char)(containers[i].def[0] && on);
     }
     if (lang_changed && !c.ime_touched) {
-        int idx = find_text(imes, sizeof imes[0], nimes, strncmp(lang_code(li), "zh", 2) == 0 ? "zh" : "off");
+        int idx = base_text_index(imes, sizeof imes[0], nimes, strncmp(lang_code(li), "zh", 2) == 0 ? "zh" : "off");
         c.ime = idx >= 0 ? idx : 0;
     }
 }
@@ -434,7 +429,7 @@ static void follow_language(int lang_changed)
  * and the word at an index (the default word outside the list). */
 static int vocab_index(const struct vocab *v, const char *name)
 {
-    int i = find_text(v->word, sizeof v->word[0], v->n, name);
+    int i = base_text_index(v->word, sizeof v->word[0], v->n, name);
     return i < 0 ? 0 : i;
 }
 
@@ -504,13 +499,13 @@ static void set_defaults(void)
 /* A disk (or a partition of any disk) by its path (a struct's first member). */
 static int disk_index(const char *path)
 {
-    return path[0] ? find_text(disks, sizeof disks[0], ndisks, path) : -1;
+    return path[0] ? base_text_index(disks, sizeof disks[0], ndisks, path) : -1;
 }
 
 static const struct part *find_part(const char *path)
 {
     for (int i = 0; i < ndisks && path[0]; i++) {
-        int k = find_text(disks[i].parts, sizeof disks[i].parts[0], disks[i].nparts, path);
+        int k = base_text_index(disks[i].parts, sizeof disks[i].parts[0], disks[i].nparts, path);
         if (k >= 0) return &disks[i].parts[k];
     }
     return NULL;
@@ -655,7 +650,7 @@ static struct winmaint_capacity {
 } winmaint_capacity(const char *path, const struct disk *disk)
 {
     struct winmaint_capacity cap = { .bytes = disk ? disk->free_tail : -1 };
-    int i = find_text(c.extra, sizeof c.extra[0], c.nextra, path);
+    int i = base_text_index(c.extra, sizeof c.extra[0], c.nextra, path);
     int action = i < 0 ? EXTRA_NONE : c.extra[i].action;
     if (c.disk_mode == WHOLE && c.disk[0] && !strcmp(path, c.disk)) {
         cap.mode = WM_SYSTEM;
@@ -802,9 +797,14 @@ static void add(int id, const char *fmt, ...)
 }
 
 /* An item: its label, padded to the column of the values, and its value. */
-static void add_value(int id, const char *label, const char *value, int adjust)
+static void add_value(int id, const char *label, int adjust, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void add_value(int id, const char *label, int adjust, const char *fmt, ...)
 {
-    char pad[160];
+    char pad[160], value[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(value, sizeof value, fmt, ap);
+    va_end(ap);
     add(id, adjust ? "%s < %s >" : "%s %s", ui_pad(pad, sizeof pad, label, LABEL_CELLS), value);
 }
 
@@ -885,7 +885,7 @@ static void add_fields(int first, int last)
         if (id >= R_REPO && id < R_REPO + nrepos) {
             char label[128];
             snprintf(label, sizeof label, _("Repository section %s"), repo_names[id - R_REPO]);
-            add_value(id, label, c.repo_on[id - R_REPO] ? _("yes") : _("no"), 1);
+            add_value(id, label, 1, "%s", c.repo_on[id - R_REPO] ? _("yes") : _("no"));
             continue;
         }
         const struct ui_field_spec *spec = wizard_field(id);
@@ -917,7 +917,7 @@ static void add_fields(int first, int last)
         } else if (id == R_FULL_NAME && !value[0]) value = "-";
         int adjust = f.kind == UI_FIELD_TOGGLE || f.kind == UI_FIELD_CHOICE;
         if (id == R_LOCK && c.encrypt == ENC_TPM) { value = _("yes (the TPM opens the disk)"); adjust = 0; }
-        add_value(id, label, value, adjust);
+        add_value(id, label, adjust, "%s", value);
     }
 }
 
@@ -1012,8 +1012,8 @@ static void build_step(int step, int width)
     if (step < 0) {
         add(E_TITLE, "%s", _("Install LOCachy on this computer"));
         add(E_GAP, " ");
-        add_value(R_START_LANG, _("Language"), lang_label(ui_lang), 1);
-        add_value(R_START_KEYMAP, _("Keyboard layout"), c.keymap, 0);
+        add_value(R_START_LANG, _("Language"), 1, "%s", lang_label(ui_lang));
+        add_value(R_START_KEYMAP, _("Keyboard layout"), 0, "%s", c.keymap);
         struct screen_output disp;
         if (primary_display(&disp)) {
             char conn[32], rot[128];
@@ -1025,7 +1025,7 @@ static void build_step(int step, int width)
                 if (eff >= 0 && eff < 4) snprintf(rot, sizeof rot, _("Automatic (%s)"), _(rotation_labels[eff]));
                 else base_copy_z(rot, sizeof rot, _("Automatic"));
             }
-            add_value(R_START_ROTATION, _("Screen rotation"), rot, 1);
+            add_value(R_START_ROTATION, _("Screen rotation"), 1, "%s", rot);
         }
         add(E_GAP, " ");
         static const struct { int id; const char *label; } start_rows[] = {
@@ -1049,12 +1049,11 @@ static void build_step(int step, int width)
         struct status_fields st;
         base_status_fields(&st);
         add_wrapped(E_NOTE, _("The installation downloads its packages: it needs the network."), width);
-        snprintf(line, sizeof line, "%s %s", st.network[0] ? st.network : _("not connected"), st.address);
-        add_value(E_NOTE, _("Now"), line, 0);
-        add_value(R_NET_SETUP, _("Set up Wi-Fi or a wire"), _("Enter: nmtui"), 0);
-        snprintf(line, sizeof line, P_("%s (%d network saved here)", "%s (%d networks saved here)", (unsigned long)net_profiles),
-                 c.copy_network ? _("yes") : _("no"), net_profiles);
-        add_value(R_NET_COPY, _("Saved networks for the system"), line, 1);
+        add_value(E_NOTE, _("Now"), 0, "%s %s", st.network[0] ? st.network : _("not connected"), st.address);
+        add_value(R_NET_SETUP, _("Set up Wi-Fi or a wire"), 0, "%s", _("Enter: nmtui"));
+        add_value(R_NET_COPY, _("Saved networks for the system"), 1,
+                  P_("%s (%d network saved here)", "%s (%d networks saved here)", (unsigned long)net_profiles),
+                  c.copy_network ? _("yes") : _("no"), net_profiles);
         break;
     }
     case S_DISK: {
@@ -1073,19 +1072,18 @@ static void build_step(int step, int width)
                 if (on && !disks[i].nparts) add(E_NOTE, "      %s", _("no partitions on it"));
             }
             if (!ndisks) add(E_WARN, "%s", _("No disk to install on was found (the live medium is not one)."));
-            snprintf(line, sizeof line, P_("%d GiB", "%d GiB", (unsigned long)c.swap_gib), c.swap_gib);
-            add_value(R_SWAP, _("Swap"), line, 1);
+            add_value(R_SWAP, _("Swap"), 1, P_("%d GiB", "%d GiB", (unsigned long)c.swap_gib), c.swap_gib);
             text_human_size(memory_bytes, size, sizeof size);
             snprintf(line, sizeof line, _("Hibernation writes the memory into the swap: this computer has %s."), size);
             add_wrapped(E_NOTE, line, width);
         } else if (c.disk_mode == PARTS) {
             for (size_t k = 0; k < sizeof partition_slots / sizeof *partition_slots; k++)
-                add_value(partition_slots[k].row, _(partition_slots[k].label), partition_slots[k].value[0] ? partition_slots[k].value :
-                         partition_slots[k].optional ? _("none") : _("Enter: choose"), 0);
+                add_value(partition_slots[k].row, _(partition_slots[k].label), 0, "%s", partition_slots[k].value[0] ?
+                          partition_slots[k].value : partition_slots[k].optional ? _("none") : _("Enter: choose"));
             add_wrapped(E_WARN, _("Each of them is formatted: what is on it is lost."), width);
         } else {
             add_wrapped(E_NOTE, _("Prepared in the terminal: an empty ext4 labelled locachy-root at /mnt, an empty FAT32 at /mnt/efi."), width);
-            add_value(R_TERMINAL, _("Terminal"), _("Enter: open it"), 0);
+            add_value(R_TERMINAL, _("Terminal"), 0, "%s", _("Enter: open it"));
         }
         int any_secondary = 0;
         for (int i = 0; ndisks > 1 && i < ndisks; i++) any_secondary |= is_secondary_disk(i);
@@ -1094,26 +1092,25 @@ static void build_step(int step, int width)
             add(E_TITLE, "%s", _("Additional disks & arrays"));
             for (int i = 0; i < ndisks; i++) {
                 if (!is_secondary_disk(i)) continue;
-                int ei = find_text(c.extra, sizeof c.extra[0], c.nextra, disks[i].path);
+                int ei = base_text_index(c.extra, sizeof c.extra[0], c.nextra, disks[i].path);
                 extra_disk_summary(ei >= 0 ? &c.extra[ei] : NULL, why, sizeof why);
                 text_human_size(disks[i].size, size, sizeof size);
                 snprintf(line, sizeof line, "%.63s (%.31s)", disks[i].path, size);
-                add_value(R_EXTRA_DISK + i, line, why, 0);
+                add_value(R_EXTRA_DISK + i, line, 0, "%s", why);
             }
             int arr = array_members(NULL, 0, NULL);
             if (arr >= 2) {
-                add_value(R_ARR_NAME, _("Btrfs array name"), c.array_name, 0);
+                add_value(R_ARR_NAME, _("Btrfs array name"), 0, "%s", c.array_name);
                 add_fields(R_ARR_RAID, strcmp(vocab_word(&storage_roles, c.array_role), "data") ? R_ARR_COMPUTE : R_ARR_ENC);
             } else if (arr == 1) add(E_WARN, "%s", _("Btrfs array needs at least 2 disks."));
         }
-        if (ndisks > 0) {
+        if (ndisks > 0 && has_winmaint) {
             add(E_GAP, " ");
             add(E_TITLE, "%s", _("Maintenance Windows"));
             winmaint_label(why, sizeof why);
-            add_value(R_WINMAINT_DISK, _("Hosted on"), why, 1);
+            add_value(R_WINMAINT_DISK, _("Hosted on"), 1, "%s", why);
             if (c.winmaint_disk[0]) {
-                snprintf(line, sizeof line, P_("%d GiB", "%d GiB", (unsigned long)c.winmaint_gib), c.winmaint_gib);
-                add_value(R_WINMAINT_GIB, _("Windows C: size"), line, 1);
+                add_value(R_WINMAINT_GIB, _("Windows C: size"), 1, P_("%d GiB", "%d GiB", (unsigned long)c.winmaint_gib), c.winmaint_gib);
                 if (winmaint_capacity(c.winmaint_disk, NULL).mode == WM_FORMAT) {
                     snprintf(line, sizeof line, _("Formatting %s reserves the tail for Maintenance Windows."), c.winmaint_disk);
                     add_wrapped(E_NOTE, line, width);
@@ -1121,7 +1118,7 @@ static void build_step(int step, int width)
             }
         }
         add(E_GAP, " ");
-        add_value(R_RESCAN, _("Disks changed"), _("Enter: look again"), 0);
+        add_value(R_RESCAN, _("Disks changed"), 0, "%s", _("Enter: look again"));
         break;
     }
     case S_ENCRYPTION:
@@ -1151,8 +1148,8 @@ static void build_step(int step, int width)
         break;
     case S_USER: add_fields(R_USER, R_LOCK); break;
     case S_REGION:
-        add_value(R_LANG, _("Language"), lang_label(c.lang), 1);
-        add_value(R_TZ, _("Time zone"), !strcmp(c.timezone, "auto") ? _("automatic (from the network)") : c.timezone, 0);
+        add_value(R_LANG, _("Language"), 1, "%s", lang_label(c.lang));
+        add_value(R_TZ, _("Time zone"), 0, "%s", !strcmp(c.timezone, "auto") ? _("automatic (from the network)") : c.timezone);
         add_fields(R_NTP, R_IME);
         break;
     case S_SOFTWARE:
@@ -1166,11 +1163,11 @@ static void build_step(int step, int width)
         break;
     case S_SYSTEM:
         add_fields(R_MACHINE, R_LEVEL);
-        add_value(R_CPU, _("Own builds for the CPU"), auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model), 0);
+        add_value(R_CPU, _("Own builds for the CPU"), 0, "%s", auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model));
         add_fields(R_REPO, R_REPO + nrepos - 1);
         add_fields(R_RANK, R_APPS_BRANCH);
         snprintf(line, sizeof line, P_("%d second", "%d seconds", (unsigned long)c.hibernate), c.hibernate);
-        add_value(R_HIBERNATE, _("Hibernate after"), c.hibernate < 0 ? _("as the system has it") : line, 0);
+        add_value(R_HIBERNATE, _("Hibernate after"), 0, "%s", c.hibernate < 0 ? _("as the system has it") : line);
         break;
     default: {
         int problems = 0;
@@ -1188,65 +1185,54 @@ static void build_step(int step, int width)
             snprintf(line, sizeof line, _("EFI %s, root %s, swap %s"), c.esp[0] ? c.esp : "?", c.root[0] ? c.root : "?",
                      c.swap[0] ? c.swap : _("none"));
         } else base_copy_z(line, sizeof line, _("the filesystems mounted at /mnt and /mnt/efi"));
-        add_value(E_NOTE, _("Disk"), line, 0);
+        add_value(E_NOTE, _("Disk"), 0, "%s", line);
         if (c.nextra > 0) {
             char arr_devs[512];
             for (int e = 0; e < c.nextra; e++) {
                 if (c.extra[e].action == EXTRA_ARRAY) continue;
                 extra_disk_summary(&c.extra[e], list, sizeof list);
-                snprintf(line, sizeof line, "%s: %s", c.extra[e].disk, list);
-                add_value(E_NOTE, _("Storage volume"), line, 0);
+                add_value(E_NOTE, _("Storage volume"), 0, "%s: %s", c.extra[e].disk, list);
             }
-            if (array_members(arr_devs, sizeof arr_devs, " + ") > 0) {
-                snprintf(line, sizeof line, _("%s (%s, %s, %s) on %s%s"), c.array_name, vocab_word(&storage_raids, c.array_raid),
-                         venc_names[c.array_encrypt], vocab_word(&storage_roles, c.array_role), arr_devs,
-                         c.array_compute_storage ? _(" [Compute storage]") : "");
-                add_value(E_NOTE, _("Btrfs array"), line, 0);
-            }
+            if (array_members(arr_devs, sizeof arr_devs, " + ") > 0)
+                add_value(E_NOTE, _("Btrfs array"), 0, _("%s (%s, %s, %s) on %s%s"), c.array_name,
+                          vocab_word(&storage_raids, c.array_raid), venc_names[c.array_encrypt],
+                          vocab_word(&storage_roles, c.array_role), arr_devs, c.array_compute_storage ? _(" [Compute storage]") : "");
         }
         if (c.winmaint_disk[0]) {
             winmaint_label(why, sizeof why);
-            snprintf(line, sizeof line, _("%s, Windows C: %d GiB"), why, c.winmaint_gib);
-            add_value(E_NOTE, _("Maintenance Windows"), line, 0);
+            add_value(E_NOTE, _("Maintenance Windows"), 0, _("%s, Windows C: %d GiB"), why, c.winmaint_gib);
         }
         add_erased();
-        add_value(E_NOTE, _("Encryption"), _(encryption_modes[c.encrypt]), 0);
+        add_value(E_NOTE, _("Encryption"), 0, "%s", _(encryption_modes[c.encrypt]));
         if (tpm_setup_mode)
-            add_value(E_NOTE, _("Secure Boot"), !c.secure_boot ? _("as the firmware has it") :
-                     c.secure_boot_microsoft ? _("this computer's own keys and Microsoft's") : _("this computer's own keys"), 0);
-        snprintf(line, sizeof line, _("%s%s%s%s on %s; lock at power-on: %s"), c.user, c.full_name[0] ? " (" : "",
-                 c.full_name, c.full_name[0] ? ")" : "", c.hostname, (c.boot_lock || c.encrypt == ENC_TPM) ? _("yes") : _("no"));
-        add_value(E_NOTE, _("User"), line, 0);
-        snprintf(line, sizeof line, _("%s; keyboard %s; time zone %s; network time %s"), lang_label(c.lang),
-                 c.keymap, !strcmp(c.timezone, "auto") ? _("automatic (from the network)") : c.timezone, c.ntp ? _("yes") : _("no"));
-        add_value(E_NOTE, _("Region"), line, 0);
-        add_value(E_NOTE, _("Input method"), nimes ? imes[c.ime].text : "-", 0);
+            add_value(E_NOTE, _("Secure Boot"), 0, "%s", !c.secure_boot ? _("as the firmware has it") :
+                      c.secure_boot_microsoft ? _("this computer's own keys and Microsoft's") : _("this computer's own keys"));
+        add_value(E_NOTE, _("User"), 0, _("%s%s%s%s on %s; lock at power-on: %s"), c.user, c.full_name[0] ? " (" : "",
+                  c.full_name, c.full_name[0] ? ")" : "", c.hostname, (c.boot_lock || c.encrypt == ENC_TPM) ? _("yes") : _("no"));
+        add_value(E_NOTE, _("Region"), 0, _("%s; keyboard %s; time zone %s; network time %s"), lang_label(c.lang),
+                  c.keymap, !strcmp(c.timezone, "auto") ? _("automatic (from the network)") : c.timezone, c.ntp ? _("yes") : _("no"));
+        add_value(E_NOTE, _("Input method"), 0, "%s", nimes ? imes[c.ime].text : "-");
         for (int i = FEATURE_LIST; i <= CONTAINER_LIST; i++) {
             join_chosen(list, sizeof list, i, ", ", _("none"));
-            add_value(E_NOTE, _(session_lists[i].label), list, 0);
+            add_value(E_NOTE, _(session_lists[i].label), 0, "%s", list);
         }
-        snprintf(line, sizeof line, _("%s; packages for %s; own builds for %s"),
-                 !nmachines ? "-" : machines[c.machine].text[0] ? machines[c.machine].text : machines[c.machine].name,
-                 auto_label(c.level == 0, c.level > 0 ? levels[c.level - 1] : "", level_auto),
-                 auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model));
-        add_value(E_NOTE, _("System"), line, 0);
+        add_value(E_NOTE, _("System"), 0, _("%s; packages for %s; own builds for %s"),
+                  !nmachines ? "-" : machines[c.machine].text[0] ? machines[c.machine].text : machines[c.machine].name,
+                  auto_label(c.level == 0, c.level > 0 ? levels[c.level - 1] : "", level_auto),
+                  auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model));
         char rconn[32];
         int rt = -1;
-        if (c.screen_rotation[0] && parse_rotation_choice(c.screen_rotation, rconn, sizeof rconn, &rt)) {
-            snprintf(line, sizeof line, "%s: %s", rconn, _(rotation_labels[rt]));
-            add_value(E_NOTE, _("Screen rotation"), line, 0);
-        }
+        if (c.screen_rotation[0] && parse_rotation_choice(c.screen_rotation, rconn, sizeof rconn, &rt))
+            add_value(E_NOTE, _("Screen rotation"), 0, "%s: %s", rconn, _(rotation_labels[rt]));
         join_chosen(list, sizeof list, REPO_LIST, ", ", _("none"));
-        snprintf(line, sizeof line, _("%s; mirrors %s"), list, c.rank ? _("ranked first") : _("as they are"));
-        add_value(E_NOTE, _("Repositories"), line, 0);
+        add_value(E_NOTE, _("Repositories"), 0, _("%s; mirrors %s"), list, c.rank ? _("ranked first") : _("as they are"));
         for (int k = 0; k < 2; k++) {
             const char *rp = k ? c.apps_repo : c.update_repo, *br = k ? c.apps_branch : c.update_branch;
             const char *now_txt = k ? apps_text : source_text;
-            snprintf(line, sizeof line, "%s (%s)", rp, br);
-            add_value(E_NOTE, k ? _("App presets from") : _("Updates from"), line, 0);
-            add_value(E_NOTE, k ? _("App presets") : _("LOCachy source"), strcmp(rp, "off") == 0
-                     ? _("this medium's own (updates are off)")
-                     : _("the newest from the repository above, fetched when it installs"), 0);
+            add_value(E_NOTE, k ? _("App presets from") : _("Updates from"), 0, "%s (%s)", rp, br);
+            add_value(E_NOTE, k ? _("App presets") : _("LOCachy source"), 0, "%s", strcmp(rp, "off") == 0
+                      ? _("this medium's own (updates are off)")
+                      : _("the newest from the repository above, fetched when it installs"));
             if (now_txt[0]) {
                 snprintf(line, sizeof line, _("Now: %s"), now_txt);
                 add_wrapped((k ? apps_not_newest : source_not_newest) ? E_WARN : E_NOTE, line, width);
@@ -2294,7 +2280,7 @@ static int extra_disk_form_validate(void *arg)
                     _("Volume name: lowercase letters, digits, ., _ or - (start with letter or digit)."));
         return 0;
     }
-    if (volume_name_taken(f->name, 0, find_text(c.extra, sizeof c.extra[0], c.nextra, f->d->path), array_members(NULL, 0, NULL) >= 2)) {
+    if (volume_name_taken(f->name, 0, base_text_index(c.extra, sizeof c.extra[0], c.nextra, f->d->path), array_members(NULL, 0, NULL) >= 2)) {
         snprintf(f->notice, sizeof f->notice, _("Volume name %s is already used."), f->name);
         return 0;
     }
@@ -2357,15 +2343,11 @@ static void act(int id, int key)
     case R_START_KEYMAP: {
         /* The layout chosen: installer, disk passphrase prompt and rescue terminal type with it. */
         static const char *items[MAX_LIST];
-        int current = 0;
         char next[512], out[512];
         if (!described) reread();
-        for (int i = 0; i < nkeymaps; i++) {
-            items[i] = keymaps[i];
-            if (strcmp(keymaps[i], c.keymap) == 0) current = i;
-        }
+        for (int i = 0; i < nkeymaps; i++) items[i] = keymaps[i];
         int got = pick(_("Keyboard layout: this installer, the disk passphrase at boot and the system type with it"),
-                       items, nkeymaps, current);
+                       items, nkeymaps, base_text_index(keymaps, sizeof keymaps[0], nkeymaps, c.keymap));
         if (got < 0 || strcmp(keymaps[got], c.keymap) == 0) break;
         snprintf(next, sizeof next, "%s.next", KEYMAP_TABLE);
         char *const argv[] = { KEYTABLE, keymaps[got], next, NULL };
@@ -2486,12 +2468,8 @@ static void act(int id, int key)
         break;
     case R_TZ: {
         static const char *items[MAX_LIST];
-        int current = 0;
-        for (int i = 0; i < nzones; i++) {
-            items[i] = !strcmp(zones[i], "auto") ? _("automatic (from the network)") : zones[i];
-            if (strcmp(zones[i], c.timezone) == 0) current = i;
-        }
-        int got = pick(_("Time zone"), items, nzones, current);
+        for (int i = 0; i < nzones; i++) items[i] = !strcmp(zones[i], "auto") ? _("automatic (from the network)") : zones[i];
+        int got = pick(_("Time zone"), items, nzones, base_text_index(zones, sizeof zones[0], nzones, c.timezone));
         if (got >= 0) base_copy_z(c.timezone, sizeof c.timezone, zones[got]);
         break;
     }
@@ -2522,7 +2500,7 @@ static void act(int id, int key)
             int di = id - R_EXTRA_DISK;
             if (!is_secondary_disk(di)) return;
             const struct disk *d = &disks[di];
-            int existing = find_text(c.extra, sizeof c.extra[0], c.nextra, d->path);
+            int existing = base_text_index(c.extra, sizeof c.extra[0], c.nextra, d->path);
             struct extra_disk cur = existing >= 0 ? c.extra[existing] : (struct extra_disk){0};
             struct extra_disk_form f = {
                 .d = d, .action = cur.action, .role = cur.role, .compute_storage = cur.compute_storage,
@@ -2551,7 +2529,7 @@ static void act(int id, int key)
             disk_text(d, info_disk, sizeof info_disk);
             if (ui_form_run(&(struct ui_form){
                 .bar_title = _("installer"), .info = { title, info_disk, NULL }, .label_width = 32, .show_back = 1,
-                .notice = f.notice, .notice_size = sizeof f.notice, .rebuild = extra_disk_form_rebuild,
+                .notice = f.notice, .rebuild = extra_disk_form_rebuild,
                 .on_action = extra_disk_form_action, .validate = extra_disk_form_validate,
                 .on_help = help_screen, .tab_nav = 1, .arg = &f, .modal.wait = installer_modal_wait,
             }) != 1) return;
@@ -2581,7 +2559,7 @@ static void act(int id, int key)
             installer_notice.text[0] = '\0';
         } else if (id >= R_DISK && id < R_DISK + ndisks) {
             base_copy_z(c.disk, sizeof c.disk, disks[id - R_DISK].path);
-            extra_remove(find_text(c.extra, sizeof c.extra[0], c.nextra, c.disk));
+            extra_remove(base_text_index(c.extra, sizeof c.extra[0], c.nextra, c.disk));
         }
     }
 }
@@ -2605,7 +2583,7 @@ static void choose_providers(int focus_idx)
     struct ui_aur_prov_pick spec = {
         .bar_title = _("installer"), .list = &pending_prov, .focus_idx = focus_idx,
         .save = save_provider_cb, .refresh = refresh_providers, .on_help = help_screen,
-        .notice = installer_notice.text, .notice_size = sizeof installer_notice.text,
+        .notice = installer_notice.text,
         .notice_error = &notice_error, .modal.wait = installer_modal_wait,
     };
     int r = ui_pick_aur_providers(&spec);

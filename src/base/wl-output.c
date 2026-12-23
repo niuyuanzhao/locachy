@@ -71,33 +71,8 @@ int wl_scale_pixels(int logical, uint32_t scale120)
     return pixels > INT_MAX ? INT_MAX : (int)pixels;
 }
 
-static void mode_size(void *data, struct zwlr_output_mode_v1 *m, int32_t width, int32_t height)
+static void mode_finished(struct wl_head_mode *mode, struct zwlr_output_mode_v1 *m)
 {
-    struct wl_head_mode *mode = data;
-    (void)m;
-    if (mode->width != width || mode->height != height) mode->owner->changed = 1;
-    mode->width = width;
-    mode->height = height;
-}
-
-static void mode_refresh(void *data, struct zwlr_output_mode_v1 *m, int32_t refresh)
-{
-    struct wl_head_mode *mode = data;
-    (void)m;
-    if (mode->refresh != refresh) mode->owner->changed = 1;
-    mode->refresh = refresh;
-}
-
-static void mode_preferred(void *data, struct zwlr_output_mode_v1 *m)
-{
-    struct wl_head_mode *mode = data;
-    (void)m;
-    mode->preferred = 1;
-}
-
-static void mode_finished(void *data, struct zwlr_output_mode_v1 *m)
-{
-    struct wl_head_mode *mode = data;
     struct wl_head *h = mode->head;
     mode->owner->changed = 1;
     for (struct wl_head_mode **p = h ? &h->modes : NULL; p && *p; p = &(*p)->next) {
@@ -113,16 +88,30 @@ static void mode_finished(void *data, struct zwlr_output_mode_v1 *m)
     free(mode);
 }
 
-static const struct zwlr_output_mode_v1_listener mode_listener = {
-    .size = mode_size,
-    .refresh = mode_refresh,
-    .preferred = mode_preferred,
-    .finished = mode_finished,
-};
-
-static void head_finished(void *data, struct zwlr_output_head_v1 *hd)
+/* zwlr_output_mode_v1 events, in wire order. */
+static int mode_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                      union wl_argument *a)
 {
-    struct wl_head *h = data;
+    struct wl_head_mode *mode = wl_proxy_get_user_data(target);
+    (void)impl; (void)msg;
+    switch (opcode) {
+    case 0: /* size */
+        if (mode->width != a[0].i || mode->height != a[1].i) mode->owner->changed = 1;
+        mode->width = a[0].i;
+        mode->height = a[1].i;
+        break;
+    case 1: /* refresh */
+        if (mode->refresh != a[0].i) mode->owner->changed = 1;
+        mode->refresh = a[0].i;
+        break;
+    case 2: mode->preferred = 1; break;
+    case 3: mode_finished(mode, target); break;
+    }
+    return 0;
+}
+
+static void head_finished(struct wl_head *h, struct zwlr_output_head_v1 *hd)
+{
     for (struct wl_head **p = &h->owner->first; *p; p = &(*p)->next) {
         if (*p == h) {
             *p = h->next;
@@ -154,7 +143,7 @@ static int head_event(const void *impl, void *target, uint32_t opcode, const str
     case 3: {
         struct zwlr_output_mode_v1 *m = (struct zwlr_output_mode_v1 *)a[0].o;
         struct wl_head_mode *mode = wl_node_listen(&h->modes, sizeof *mode, offsetof(struct wl_head_mode, next),
-                                                  1, m, &mode_listener, NULL);
+                                                  1, m, mode_event);
         if (mode) *mode = (struct wl_head_mode){ .mode = m, .owner = h->owner, .head = h, .next = mode->next };
         break;
     }
@@ -196,7 +185,7 @@ static void new_head(void *data, struct zwlr_output_manager_v1 *m, struct zwlr_o
 {
     struct wl_heads *inventory = data;
     (void)m;
-    struct wl_head *h = wl_node_listen(&inventory->first, sizeof *h, offsetof(struct wl_head, next), 1, hd, NULL, head_event);
+    struct wl_head *h = wl_node_listen(&inventory->first, sizeof *h, offsetof(struct wl_head, next), 1, hd, head_event);
     if (h) {
         *h = (struct wl_head){ .head = hd, .owner = inventory, .scale = 1.0, .next = h->next };
         inventory->changed = 1;

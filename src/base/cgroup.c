@@ -47,9 +47,8 @@ int cgroup_events_at(int dirfd, const char *path, struct cgroup_events *out)
     *out = (struct cgroup_events){ -1, -1 };
     int fd = openat(dirfd, path ? path : "cgroup.events", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -1;
-    int result = read_events(fd, out), saved = errno;
-    close(fd);
-    errno = saved;
+    int result = read_events(fd, out);
+    base_close(fd);
     return result;
 }
 
@@ -96,27 +95,23 @@ int cgroup_wait_event(int dirfd, const char *key, int want, int timeout_ms)
     double end = uptime() + (double)timeout_ms / 1000.0;
     struct statfs fs;
     int kernfs = fstatfs(event.fd, &fs) == 0 && (unsigned long)fs.f_type == CGROUP2_SUPER_MAGIC;
-    int err = 0;
+    int rc = -1;
     for (;;) {
         struct cgroup_events s;
-        if (read_events(event.fd, &s) < 0) { err = errno; break; }
-        if ((frozen ? s.frozen : s.populated) == want) break;
+        if (read_events(event.fd, &s) < 0) break;
+        if ((frozen ? s.frozen : s.populated) == want) { rc = 0; break; }
         double left = end - uptime();
-        if (left <= 0.0) { err = ETIMEDOUT; break; }
+        if (left <= 0.0) { errno = ETIMEDOUT; break; }
         /* Kernfs poll observes changes on this exact open file. Also recheck
          * periodically for ordinary file fixtures that cannot signal POLLPRI. */
         int ms = (int)(left * 1000.0) + 1;
         if (ms > timeout_ms) ms = timeout_ms;
         if (!kernfs && ms > 20) ms = 20;
-        if (poll(&event, 1, ms) < 0 && errno != EINTR) {
-            err = errno;
-            break;
-        }
-        if (event.revents & (POLLHUP | POLLNVAL)) { err = ENODEV; break; }
+        if (poll(&event, 1, ms) < 0 && errno != EINTR) break;
+        if (event.revents & (POLLHUP | POLLNVAL)) { errno = ENODEV; break; }
     }
-    close(event.fd);
-    if (err) { errno = err; return -1; }
-    return 0;
+    base_close(event.fd);
+    return rc;
 }
 
 int cgroup_set_frozen(int dirfd, int want, int timeout_ms)

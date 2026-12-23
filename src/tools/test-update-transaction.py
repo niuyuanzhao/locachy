@@ -38,6 +38,7 @@ def load(name, path):
 tx = load("transaction_test_module", LINK / "locachy_transaction.py")
 pkg = load("transaction_pkg_module", LINK / "locachy-pkg")
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
+OWN = pkg.lsys.assume_installed_args()  # as this machine's architecture has them (test-build-matrix.py)
 HAVE_PACMAN = all(shutil.which(tool) for tool in ("pacman", "pacman-conf", "bsdtar"))
 
 
@@ -475,7 +476,8 @@ class UpdateTransaction(unittest.TestCase):
                 self.assertNotIn("-Syu", command)
                 self.assertNotIn("-y", command)
                 self.assertIn("locachy-validated/example=2-1", command)
-                self.assertEqual(command[command.index("--assume-installed") + 1], "initramfs")
+                own = command.index("--assume-installed")
+                self.assertEqual(command[own:own + len(OWN)], OWN)
                 if "-Sup" in command:
                     return subprocess.CompletedProcess(command, 0, stdout="Update notice: fixture warning\n"
                                                        "LOCACHY-PACKAGE runtime 2-1\nLOCACHY-PACKAGE example 2-1\n")
@@ -592,8 +594,8 @@ class UpdateTransaction(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertEqual(seq, [
             "publish databases",
-            ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "fixture-keyring"],
-            ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+            ["pacman", "-S", "--needed", "--noconfirm", *OWN, "fixture-keyring"],
+            ["pacman", "-Su", "--noconfirm", *OWN],
             "save plan",
         ])
         self.assertIn("===> host: keyring packages first (fixture-keyring)", out)
@@ -604,7 +606,7 @@ class UpdateTransaction(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertEqual(seq, [
             "publish databases",
-            ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+            ["pacman", "-Su", "--noconfirm", *OWN],
             "save plan",
         ])
         self.assertNotIn("keyring packages first", out)
@@ -633,7 +635,7 @@ class UpdateTransaction(unittest.TestCase):
             self.assertEqual(pkg.apply_target("host", pkg.Plan(rows)), 1)
         self.assertEqual(calls, [
             "publish databases",
-            ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "fixture-keyring"],
+            ["pacman", "-S", "--needed", "--noconfirm", *OWN, "fixture-keyring"],
         ])
 
     def test_publish_pairs_each_database_with_its_own_signature_only(self):
@@ -1032,7 +1034,7 @@ class UpdateTransaction(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertEqual(seq, [[pkg.BUILD_TOOL, "--check-keys", "tor-browser-bin"],
                                "publish databases",
-                               ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+                               ["pacman", "-Su", "--noconfirm", *OWN],
                                [pkg.BUILD_TOOL, "tor-browser-bin"],
                                ["/usr/local/bin/locachy-app", "build", "demo"],
                                "save plan"])
@@ -1058,7 +1060,7 @@ class UpdateTransaction(unittest.TestCase):
                 status, seq, out = self.apply_with_keys(rows, 3, containers=["demo"], states={"demo": state})
                 self.assertEqual(status, 1, out)  # demo skipped by apply_target, not KEYS_REFUSED
                 self.assertEqual(seq, ["publish databases",
-                                       ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+                                       ["pacman", "-Su", "--noconfirm", *OWN],
                                        "save plan"])
                 self.assertIn("===> host: done", out)
                 self.assertIn(f"===> demo is {state}: stop it first; left as it is", out)
@@ -1107,7 +1109,7 @@ class UpdateTransaction(unittest.TestCase):
         status, seq, out = self.apply_with_keys(optional_rows, 0, targets=["host"], tracked=False)
         self.assertEqual(status, 0, out)
         self.assertEqual(seq, [check, "publish databases",
-                               ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+                               ["pacman", "-Su", "--noconfirm", *OWN],
                                build, "save plan"])
         self.assertIn("===> host: done", out)
         self.assertIn("===> host AUR lyrebird-proxy: done", out)
@@ -1189,7 +1191,7 @@ class UpdateTransaction(unittest.TestCase):
         self.assertEqual(seq, [
             [pkg.BUILD_TOOL, "--check-keys", "bad-aur", "good-aur"],
             "publish databases",
-            ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+            ["pacman", "-Su", "--noconfirm", *OWN],
             [pkg.BUILD_TOOL, "-i", "-r", "bad-aur"],
             [pkg.BUILD_TOOL, "-i", "-r", "good-aur"],
             ["/usr/local/bin/locachy-app", "build", "alpha"],

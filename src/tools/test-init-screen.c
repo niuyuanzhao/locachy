@@ -13,6 +13,7 @@
 #define CGROUP "."
 #define DESKTOP_RUNTIME "init-fixtures/runtime"
 #define X11_TMP "init-fixtures/x11-tmp"
+#define KEEP_AWAKE_STATE_FILE "init-fixtures/keep-awake"
 #define say test_say
 #define screen_fill test_screen_fill
 #define screen_text test_screen_text
@@ -522,6 +523,23 @@ static void shared_hotplug(void)
     puts("PASS failure to reclaim DRM ownership still ends the compositor before another program receives the screen");
 }
 
+/* Super+Esc with the shared display in front: its own key once it is ready;
+ * process 1's until then, or a compositor that hangs leaves no way home. */
+static void starting_display_home(void)
+{
+    reset(1, 0, 0);
+    struct frame *display = task(2, "display");
+    display->shared_display = display->display_ready = 1;
+    display_front = &tasks[2];
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    keyboard_action(K_HOME);
+    assert(display_front == &tasks[2] && display->screens == 1);
+    display->display_ready = 0;
+    keyboard_action(K_HOME);
+    assert(!display_front && home.screens == 1);
+    puts("PASS Super+Esc goes home while the shared display is still starting; once ready the key is its own");
+}
+
 /* Swipes on one screen: home, a task in slot 0, a shared display in slot 2. */
 static void switching(void)
 {
@@ -940,6 +958,88 @@ static void idle_link(void)
     puts("PASS the link behind home locks as ever; home before the idle time ran out does not lock; 0 never locks");
     holding = NULL;
     lock_due = 0;
+    lock_after = 600;
+    lock_argv[0] = lock_program;
+}
+
+/* Keep awake, asked for by the program on the screen or by the shared
+ * display's bar through its seat: while on, nothing that idleness does. As in
+ * idle_link, a lock is seen asked for by its log line. The lock and the sleep
+ * a person asks for meanwhile are in test-init-lock and test-init-power. */
+static void keep_awake_idle(void)
+{
+    char *lock_program = lock_argv[0];
+    lock_argv[0] = "/nonexistent/lock";
+    reset(1, 0, 0);
+    auto_lock = 1;
+    lock_after = 600;
+    lock_due = 0;
+    blank_after = 2;
+    active_at = blank_active_at = base_monotonic_ms() - 2500;
+    assert(!keep_awake && access(KEEP_AWAKE_STATE_FILE, F_OK) != 0);
+    assert(idle_tick(base_monotonic_ms()) == 0 && (blank_state & BLANK_DIRECT) && power_offs == 1);
+    said[0] = 0;
+    tell(&home, (const char *const[]){ "keep-awake", "on", NULL });
+    assert(keep_awake && access(KEEP_AWAKE_STATE_FILE, F_OK) == 0 && strstr(said, "home: keep awake on"));
+    assert(!(blank_state & BLANK_DIRECT) && power_ons == 1); /* a dark screen is lit */
+    lock_after = 2;
+    blank_state = BLANK_LIT;
+    active_at = blank_active_at = base_monotonic_ms() - 2500;
+    assert(idle_lock_at() < 0 && idle_blank_at() < 0);
+    assert(idle_tick(base_monotonic_ms()) == 0 && blank_state == BLANK_LIT && power_offs == 1 && !strstr(said, "locking"));
+    tell(&home, (const char *const[]){ "keep-awake", "maybe", NULL });
+    tell(&home, (const char *const[]){ "keep-awake", NULL });
+    assert(keep_awake);
+    tell(&home, (const char *const[]){ "keep-awake", "off", NULL });
+    assert(!keep_awake && access(KEEP_AWAKE_STATE_FILE, F_OK) != 0 && errno == ENOENT && strstr(said, "home: keep awake off"));
+    assert(idle_lock_at() > base_monotonic_ms() && idle_blank_at() > base_monotonic_ms());
+    assert(idle_tick(base_monotonic_ms()) == 0 && power_offs == 1 && !strstr(said, "locking"));
+    active_at = base_monotonic_ms() - 2500;
+    assert(idle_tick(base_monotonic_ms()) == 1 && strstr(said, "not locking"));
+    puts("PASS Keep awake: no idle display-off or lock while on, its state file there; off, both idle times start anew");
+
+    /* The idle time that ran out behind an extended display is forgotten. */
+    struct frame *ext = task(0, "extdisplay");
+    char *argv[] = { "extdisplay", NULL };
+    assert(do_open(-1, argv) == 0);
+    home_wait(argv);
+    active_at = base_monotonic_ms() - 2500;
+    assert(idle_tick(base_monotonic_ms()) == 0 && lock_due);
+    said[0] = 0;
+    tell(ext, (const char *const[]){ "keep-awake", "toggle", NULL });
+    assert(keep_awake && !lock_due);
+    input_seen();
+    assert(!lock_due);
+    active_at = base_monotonic_ms() - 2500;
+    assert(idle_tick(base_monotonic_ms()) == 0 && !lock_due);
+    go_home(0);
+    assert(places[0].task == NULL && !strstr(said, "locking"));
+    tell(&home, (const char *const[]){ "keep-awake", "toggle", NULL });
+    assert(!keep_awake && idle_tick(base_monotonic_ms()) == 0 && !strstr(said, "locking"));
+    puts("PASS Keep awake with an extended display in front: leaving it does not lock for idle time that ran out");
+
+    reset(1, 0, 0);
+    struct frame *seat = task(0, "locachy-seat");
+    seat->shared_display = 1;
+    seat->screens = 1;
+    display_front = &tasks[0];
+    blank_after = 5;
+    tell(seat, (const char *const[]){ "keep-awake", "on", NULL });
+    assert(keep_awake && access(KEEP_AWAKE_STATE_FILE, F_OK) == 0);
+    said[0] = 0;
+    tell(seat, (const char *const[]){ "idle-lock", NULL });
+    assert(!locked && !strstr(said, "locking"));
+    char command[32] = "";
+    tell(seat, (const char *const[]){ "idle-blanked", NULL });
+    assert(!(blank_state & BLANK_SHARED));
+    assert(recv(peer[seat->ctl], command, sizeof command, MSG_DONTWAIT) == 11 && !strcmp(command, "wake-screen"));
+    tell(seat, (const char *const[]){ "keep-awake", "off", NULL });
+    assert(!keep_awake && access(KEEP_AWAKE_STATE_FILE, F_OK) != 0);
+    tell(seat, (const char *const[]){ "idle-blanked", NULL });
+    assert(blank_state & BLANK_SHARED);
+    tell(seat, (const char *const[]){ "idle-lock", NULL });
+    assert(strstr(said, "not locking"));
+    puts("PASS Keep awake on the shared display: a late idle-lock is refused and a late idle-blanked lit again; both work once off");
     lock_after = 600;
     lock_argv[0] = lock_program;
 }
@@ -1741,12 +1841,14 @@ int main(int argc, char **argv)
     snprintf(dir, sizeof dir, "%s", argv[1]); /* short and relative, as the cgroup paths are */
     hotplug();
     shared_hotplug();
+    starting_display_home();
     switching();
     several();
     three();
     one_screen();
     waiting();
     idle_link();
+    keep_awake_idle();
     idle_power();
     desktop_session();
     bar_states();

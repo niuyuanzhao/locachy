@@ -597,6 +597,33 @@ static void stop_deadline_vm_vs_container(void)
     check(closed_clean(vm2), "cancelled vm=\"1\" start finishes stopping cleanly");
 }
 
+/* Opened with no desktop running: it waits as long as the compositor may take
+ * (COMPOSITOR_WAIT), and has its whole start time once the desktop is there. */
+static void start_after_slow_desktop(void)
+{
+    const char *n = "a11";
+    char why[256] = "";
+    app_setup(n);
+    gate(n, "enter");
+    unlink(APP_DISPLAY_READY);
+    apps_display_ready();
+    int ok = act("start", n, why, sizeof why) == 0;
+    clock_offset += COMPOSITOR_WAIT;
+    apps_tick();
+    check(ok && !is_state(n, "failed") && event_count("start", n) == 0, "an app waits as long as the compositor may take to start");
+    put_file(APP_DISPLAY_READY, "");
+    apps_display_ready();
+    apps_tick();
+    pid_t launcher = wait_event("start", n, 1, 5000);
+    ok = launcher && wait_event("gate-enter", n, 1, 5000);
+    clock_offset += 15;
+    apps_tick();
+    check(ok && is_state(n, "starting"), "then it has its whole start time");
+    ok = act("stop", n, why, sizeof why) == 0;
+    wait_reaped(launcher, 5000);
+    check(ok && closed_clean(n), "and stops cleanly");
+}
+
 static void owner_credentials(void)
 {
     char proc[sizeof APP_PROC + 32], resource[sizeof APP_PROC + 48];
@@ -724,6 +751,7 @@ static void run_cases(void)
     stop_while_entered();
     timed_out_start(); /* last: it moves the clock on */
     stop_deadline_vm_vs_container();
+    start_after_slow_desktop();
 }
 
 int main(void)

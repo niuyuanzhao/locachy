@@ -388,25 +388,23 @@ static int stage_lobby(struct slot *s)
     return 0;
 }
 
-/* Inbound frames, lobby and pairing alike: read at most the rest of the
- * current frame. frame_take accounts n bytes: 1 complete, 0 more, -1 when
- * the length is outside min..max. */
-static size_t frame_want(const struct slot *s)
-{
-    return (s->in_size ? s->in_size : sizeof(uint32_t)) - s->in_used;
-}
+/* A frame collected in buf (lobby, pairing, or the worker's): used of its size
+ * bytes, a size of 0 until its length is in. Read at most frame_want bytes.
+ * frame_take accounts n bytes: 1 complete, 0 more, -1 when the length is
+ * outside min..max. */
+static size_t frame_want(size_t used, size_t size) { return (size ? size : sizeof(uint32_t)) - used; }
 
-static int frame_take(struct slot *s, size_t n, size_t min, size_t max)
+static int frame_take(const unsigned char *buf, size_t *used, size_t *size, size_t n, size_t min, size_t max)
 {
-    s->in_used += n;
-    if (!s->in_size && s->in_used == sizeof(uint32_t)) {
+    *used += n;
+    if (!*size && *used == sizeof(uint32_t)) {
         uint32_t length;
-        memcpy(&length, s->in, sizeof length);
+        memcpy(&length, buf, sizeof length);
         length = ntohl(length);
         if (length < min || length > max) return -1;
-        s->in_size = sizeof length + length;
+        *size = sizeof length + length;
     }
-    return s->in_size && s->in_used == s->in_size;
+    return *size && *used == *size;
 }
 
 /* A complete frame from a held peer: the exact request, or remember-name
@@ -443,7 +441,7 @@ static int pair_share(struct pump *p, struct slot *s, int i, size_t len, long lo
 {
     unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES], share[EXTDISPLAY_PAIR_SHARE_BYTES];
     unsigned char reply[EXTDISPLAY_PAIR_SHARE_BYTES + EXTDISPLAY_PAIR_CONFIRM_BYTES];
-    char text[EXTDISPLAY_PAIR_FRAME_MAX], share_hex[2 * EXTDISPLAY_PAIR_SHARE_BYTES + 1];
+    char share_hex[2 * EXTDISPLAY_PAIR_SHARE_BYTES + 1];
     char confirm_hex[2 * EXTDISPLAY_PAIR_CONFIRM_BYTES + 1];
     struct json_object *o = extdisplay_pair_parse(s->in + sizeof(uint32_t), len, "pair", 3);
     int valid = o && extdisplay_pair_hex(o, "n", nonce, sizeof nonce) == 0 &&
@@ -455,9 +453,10 @@ static int pair_share(struct pump *p, struct slot *s, int i, size_t len, long lo
     }
     s->reason = !p->pair.record_len || p->pair.wrong >= EXTDISPLAY_PAIR_ATTEMPTS ? "closed" :
                 CRYPTO_memcmp(nonce, p->pair.nonce, sizeof nonce) ? "stale" : p->pair.owner ? "busy" : NULL;
+    ssize_t n;
     if (s->reason) {
         release_source(s); /* an answer, not a failure of the source */
-        snprintf(text, sizeof text, "{\"type\":\"pair-refused\",\"reason\":\"%s\"}", s->reason);
+        n = extdisplay_pair_frame(s->up, PAIR_FRAME_SIZE, "{\"type\":\"pair-refused\",\"reason\":\"%s\"}", s->reason);
     } else if (extdisplay_pair_start(&s->pair, 0, p->pair.record, p->pair.record_len, nonce, share, reply) < 0) {
         end_slot(p, s, "pairing key share refused", 0, now);
         return 0;
@@ -466,9 +465,9 @@ static int pair_share(struct pump *p, struct slot *s, int i, size_t len, long lo
         p->pair.owner = i + 1;
         base_hex_encode(reply, EXTDISPLAY_PAIR_SHARE_BYTES, share_hex);
         base_hex_encode(reply + EXTDISPLAY_PAIR_SHARE_BYTES, EXTDISPLAY_PAIR_CONFIRM_BYTES, confirm_hex);
-        snprintf(text, sizeof text, "{\"type\":\"pair-verify\",\"share\":\"%s\",\"confirm\":\"%s\"}", share_hex, confirm_hex);
+        n = extdisplay_pair_frame(s->up, PAIR_FRAME_SIZE, "{\"type\":\"pair-verify\",\"share\":\"%s\",\"confirm\":\"%s\"}",
+                                  share_hex, confirm_hex);
     }
-    ssize_t n = extdisplay_pair_frame(s->up, PAIR_FRAME_SIZE, "%s", text);
     if (n < 0) end_slot(p, s, "cannot encode a pairing frame", END_ABORTIVE, now);
     else {
         s->up_size = (size_t)n;
@@ -510,14 +509,13 @@ static int pair_confirm(struct pump *p, struct slot *s, int i, size_t len, long 
 static int pair_finish(struct slot *s, const char *line, long long now)
 {
     struct extdisplay_pair_credential c;
-    char plain[EXTDISPLAY_PAIR_BOX_MAX + 1], text[EXTDISPLAY_PAIR_FRAME_MAX + 1];
+    char plain[EXTDISPLAY_PAIR_BOX_MAX + 1];
     char box[2 * (EXTDISPLAY_PAIR_BOX_MAX + EXTDISPLAY_PAIR_TAG_BYTES) + 1];
     int ok = line ? extdisplay_pair_credential_line(line, &c) == 0 &&
                     extdisplay_pair_credential_json("\"result\":\"paired\"", &c, plain, sizeof plain) > 0
                   : snprintf(plain, sizeof plain, "%s", "{\"result\":\"declined\"}") > 0;
-    ssize_t n = ok && extdisplay_pair_box(&s->pair, 1, "pair-done", plain, box, sizeof box) > 0 &&
-                snprintf(text, sizeof text, "{\"type\":\"pair-done\",\"box\":\"%s\"}", box) < (int)sizeof text
-                ? extdisplay_pair_frame(s->up, PAIR_FRAME_SIZE, "%s", text) : -1;
+    ssize_t n = ok && extdisplay_pair_box(&s->pair, 1, "pair-done", plain, box, sizeof box) > 0
+                ? extdisplay_pair_frame(s->up, PAIR_FRAME_SIZE, "{\"type\":\"pair-done\",\"box\":\"%s\"}", box) : -1;
     if (n >= 0) {
         s->up_size = (size_t)n;
         s->step = PAIR_LAST;
@@ -546,9 +544,10 @@ static int pair_io(struct pump *p, struct slot *s, int i, short ev, long long no
     if (!(ev & (POLLIN | POLLHUP | POLLERR | POLLRDHUP))) return 0;
     unsigned char extra;
     ssize_t n = s->step == PAIR_PERSON ? recv(s->tcp, &extra, 1, MSG_DONTWAIT)
-                                       : recv(s->tcp, s->in + s->in_used, frame_want(s), MSG_DONTWAIT);
+                                       : recv(s->tcp, s->in + s->in_used, frame_want(s->in_used, s->in_size), MSG_DONTWAIT);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
-    int done = n > 0 && s->step != PAIR_PERSON ? frame_take(s, (size_t)n, 1, EXTDISPLAY_PAIR_FRAME_MAX) : -1;
+    int done = n > 0 && s->step != PAIR_PERSON
+               ? frame_take(s->in, &s->in_used, &s->in_size, (size_t)n, 1, EXTDISPLAY_PAIR_FRAME_MAX) : -1;
     if (done < 0) {
         const char *why = !n ? "peer-closed" : n < 0 ? "pairing connection failed" :
                           s->step == PAIR_PERSON ? "data while waiting for the person" : "invalid pairing frame length";
@@ -671,140 +670,115 @@ static int listener_command(struct pump *p, int id, const char *arg, int fd, lon
     return status_line(p->status, "listening %d", id);
 }
 
+/* One command from the broker with fds descriptors (0 or 1), the first in *fd: 0,
+ * or -1 when it is not valid now. The active stream is taken out of *fd. */
+static int run_command(struct pump *p, char *line, int *fd, size_t fds, long long now)
+{
+    if (!strcmp(line, "peers") && fds == 1) return peers_command(p, *fd);
+    if (!strcmp(line, "pair-close") && !fds) { pair_close(p, now); return 0; }
+    if (!strncmp(line, "pair-open ", 10) && !fds) return pair_open(p, line + 10);
+    char *id = strchr(line, ' ');
+    if (!id || id[1] < '0' || id[1] >= '0' + EXTDISPLAY_BROKER_SLOTS || (id[2] && id[2] != ' ')) return -1;
+    int i = id[1] - '0';
+    struct slot *s = &p->slots[i];
+    const char *arg = id[2] ? id + 3 : NULL;
+    enum { UNKNOWN, LISTEN, UNLISTEN, FORGET, ACTIVATE, PAIR_DONE, PAIR_DECLINE,
+           REMEMBER, REMEMBERED, HOLD, DROP };
+    static const char *const commands[] = {
+        [LISTEN] = "listen", [UNLISTEN] = "unlisten", [FORGET] = "forget", [ACTIVATE] = "activate",
+        [PAIR_DONE] = "pair-done", [PAIR_DECLINE] = "pair-decline", [REMEMBER] = "remember",
+        [REMEMBERED] = "remembered", [HOLD] = "hold", [DROP] = "drop",
+    };
+    *id = 0;
+    unsigned cmd = UNKNOWN;
+    for (unsigned k = 1; k < sizeof commands / sizeof *commands; k++)
+        if (!strcmp(line, commands[k])) { cmd = k; break; }
+    if (i < BROKER_LISTENERS && ((cmd == LISTEN && fds == 1) || (cmd == UNLISTEN && !fds)))
+        return listener_command(p, i, arg, *fd, now);
+    if (!fds && !arg && cmd == FORGET) {
+        if (s->state == RETIRED) s->state = FREE;
+        return 0;
+    }
+    if (s->state == RETIRED || s->state == DRAINING) return 0; /* crossed the terminal event */
+    if (fds == 1 && !arg && cmd == ACTIVATE && p->active < 0 &&
+        (s->state == AUTHENTICATED || s->state == HELD) && base_socket_is(*fd, AF_UNIX, SOCK_STREAM)) {
+        /* Finish only a frame that has actually started, and a remembered
+         * credential; otherwise hello can be the first frame. Never change
+         * a pending SSL_write's args. */
+        if (!s->up_sent && !s->write_want && s->staged != STAGED_CREDENTIAL) {
+            if (s->staged == STAGED_REMEMBER) s->remember = REMEMBER_NONE;
+            s->up_size = s->up_used = 0;
+            s->staged = STAGED_NONE;
+        }
+        if (s->remember == REMEMBER_ASK && s->staged != STAGED_REMEMBER) s->remember = REMEMBER_NONE;
+        s->lobby_type = NULL;
+        if (!s->up_used && s->credential.psk[0] && stage_lobby(s) < 0) return -1;
+        s->state = ACTIVE;
+        s->plain = *fd;
+        *fd = -1;
+        p->active = i;
+        return status_line(p->status, "active %d", i);
+    }
+    if (!fds && s->state == PAIRING && s->step == PAIR_PERSON &&
+        ((arg && cmd == PAIR_DONE) || (!arg && cmd == PAIR_DECLINE))) return pair_finish(s, arg, now);
+    /* Only a held cable guest that authenticated with the session code;
+     * one already chosen meanwhile is late, not wrong. */
+    if (!fds && !arg && cmd == REMEMBER && s->state >= AUTHENTICATED &&
+        (s->state != HELD || (!s->listener && s->match.peer == EXTDISPLAY_BROKER_SESSION))) {
+        if (s->state == HELD && s->remember == REMEMBER_NONE) s->remember = REMEMBER_ASK;
+        return 0;
+    }
+    /* Also after activation: it goes out between two worker frames. */
+    if (!fds && arg && cmd == REMEMBERED && (s->state == HELD || s->state == ACTIVE) &&
+        s->remember == REMEMBER_NAMED && extdisplay_pair_credential_line(arg, &s->credential) == 0) {
+        s->remember = REMEMBER_SAVED;
+        return 0;
+    }
+    if (!fds && arg && cmd == HOLD && strlen(arg) < sizeof s->lobby_name &&
+        (s->state == AUTHENTICATED || s->state == HELD)) {
+        s->state = HELD;
+        s->requested = 0; /* one report per change of the shown host */
+        s->lobby_type = "held";
+        strcpy(s->lobby_name, arg);
+        return 0;
+    }
+    if (fds || !arg || cmd != DROP || (s->state != AUTHENTICATED && s->state != HELD && s->state != ACTIVE)) return -1;
+    if (!strcmp(arg, "released")) {
+        end_slot(p, s, "released", 1, now);
+        return 0;
+    }
+    if (s->state != ACTIVE || strncmp(arg, "replaced ", 9) || strlen(arg + 9) >= sizeof s->lobby_name) return -1;
+    close(s->plain);
+    s->plain = p->active = -1;
+    p->down_size = p->down_sent = 0;
+    if (!s->up_sent && !s->write_want && s->staged != STAGED_CREDENTIAL) s->up_size = s->up_used = 0;
+    s->state = REPLACING;
+    s->due = now + CLOSE_MS;
+    s->lobby_type = "replaced";
+    strcpy(s->lobby_name, arg + 9);
+    return 0;
+}
+
+/* 1 a command was handled or none is there, 0 the broker closed, -1 failed. */
 static int pump_command(struct pump *p, long long now)
 {
     char line[EXTDISPLAY_BROKER_LINE_MAX + 1];
-    int plain = -1;
+    int fd = -1, rc = 1;
     size_t fds;
-    ssize_t n = base_packet_recv(p->status, line, sizeof line - 1, &plain, 1, &fds, MSG_DONTWAIT);
-    if (n <= 0) {
-        if (plain >= 0) close(plain);
-        return n < 0 && errno == EAGAIN ? 1 : (int)n;
-    }
-    if (memchr(line, '\0', (size_t)n)) {
-        if (plain >= 0) close(plain);
+    ssize_t n = base_packet_recv(p->status, line, sizeof line - 1, &fd, 1, &fds, MSG_DONTWAIT);
+    if (n <= 0) rc = n < 0 && errno == EAGAIN ? 1 : (int)n;
+    else {
+        line[n] = 0;
+        if (memchr(line, 0, (size_t)n) || run_command(p, line, &fd, fds, now) < 0) {
+            errno = EPROTO;
+            rc = -1;
+        }
         OPENSSL_cleanse(line, sizeof line);
-        errno = EPROTO;
-        return -1;
     }
-    line[n] = 0;
-    int rc = 0;
-    if (!strcmp(line, "peers") && fds == 1) rc = peers_command(p, plain);
-    else if (!strcmp(line, "pair-close") && !fds) pair_close(p, now);
-    else if (!strncmp(line, "pair-open ", 10) && !fds) rc = pair_open(p, line + 10);
-    else rc = 1;
-    if (rc <= 0) {
-        if (plain >= 0) close(plain);
-        OPENSSL_cleanse(line, sizeof line);
-        if (rc < 0) errno = EPROTO;
-        return rc < 0 ? -1 : 1;
-    }
-    char *id = strchr(line, ' ');
-    if (id && id[1] >= '0' && id[1] < '0' + EXTDISPLAY_BROKER_SLOTS && (!id[2] || id[2] == ' ')) {
-        int i = id[1] - '0';
-        struct slot *s = &p->slots[i];
-        const char *arg = id[2] ? id + 3 : NULL;
-        enum { UNKNOWN, LISTEN, UNLISTEN, FORGET, ACTIVATE, PAIR_DONE, PAIR_DECLINE,
-               REMEMBER, REMEMBERED, HOLD, DROP };
-        static const char *const commands[] = {
-            [LISTEN] = "listen", [UNLISTEN] = "unlisten", [FORGET] = "forget", [ACTIVATE] = "activate",
-            [PAIR_DONE] = "pair-done", [PAIR_DECLINE] = "pair-decline", [REMEMBER] = "remember",
-            [REMEMBERED] = "remembered", [HOLD] = "hold", [DROP] = "drop",
-        };
-        *id = 0;
-        unsigned cmd = UNKNOWN;
-        for (unsigned k = 1; k < sizeof commands / sizeof *commands; k++)
-            if (!strcmp(line, commands[k])) { cmd = k; break; }
-        if (i < BROKER_LISTENERS && ((cmd == LISTEN && fds == 1) || (cmd == UNLISTEN && !fds))) {
-            rc = listener_command(p, i, arg, plain, now);
-            if (plain >= 0) close(plain);
-            OPENSSL_cleanse(line, sizeof line);
-            if (rc < 0) errno = EPROTO;
-            return rc < 0 ? -1 : 1;
-        }
-        if (!fds && !arg && cmd == FORGET) {
-            if (s->state == RETIRED) s->state = FREE;
-            return 1;
-        }
-        if (s->state == RETIRED || s->state == DRAINING) {
-            if (plain >= 0) close(plain);
-            OPENSSL_cleanse(line, sizeof line);
-            return 1; /* crossed the terminal event */
-        }
-        if (fds == 1 && !arg && cmd == ACTIVATE && p->active < 0 &&
-            (s->state == AUTHENTICATED || s->state == HELD) && base_socket_is(plain, AF_UNIX, SOCK_STREAM)) {
-            /* Finish only a frame that has actually started, and a remembered
-             * credential; otherwise hello can be the first frame. Never change
-             * a pending SSL_write's args. */
-            if (!s->up_sent && !s->write_want && s->staged != STAGED_CREDENTIAL) {
-                if (s->staged == STAGED_REMEMBER) s->remember = REMEMBER_NONE;
-                s->up_size = s->up_used = 0;
-                s->staged = STAGED_NONE;
-            }
-            if (s->remember == REMEMBER_ASK && s->staged != STAGED_REMEMBER) s->remember = REMEMBER_NONE;
-            s->lobby_type = NULL;
-            if (!s->up_used && s->credential.psk[0] && stage_lobby(s) < 0) {
-                close(plain);
-                errno = EPROTO;
-                return -1;
-            }
-            s->state = ACTIVE;
-            s->plain = plain;
-            p->active = i;
-            return status_line(p->status, "active %d", i) < 0 ? -1 : 1;
-        }
-        if (!fds && s->state == PAIRING && s->step == PAIR_PERSON &&
-            ((arg && cmd == PAIR_DONE) || (!arg && cmd == PAIR_DECLINE))) {
-            rc = pair_finish(s, arg, now);
-            OPENSSL_cleanse(line, sizeof line);
-            if (rc < 0) errno = EPROTO;
-            return rc < 0 ? -1 : 1;
-        }
-        /* Only a held cable guest that authenticated with the session code;
-         * one already chosen meanwhile is late, not wrong. */
-        if (!fds && !arg && cmd == REMEMBER && s->state >= AUTHENTICATED &&
-            (s->state != HELD || (!s->listener && s->match.peer == EXTDISPLAY_BROKER_SESSION))) {
-            if (s->state == HELD && s->remember == REMEMBER_NONE) s->remember = REMEMBER_ASK;
-            return 1;
-        }
-        /* Also after activation: it goes out between two worker frames. */
-        if (!fds && arg && cmd == REMEMBERED && (s->state == HELD || s->state == ACTIVE) &&
-            s->remember == REMEMBER_NAMED && extdisplay_pair_credential_line(arg, &s->credential) == 0) {
-            s->remember = REMEMBER_SAVED;
-            OPENSSL_cleanse(line, sizeof line);
-            return 1;
-        }
-        if (!fds && arg && cmd == HOLD && strlen(arg) < sizeof s->lobby_name &&
-            (s->state == AUTHENTICATED || s->state == HELD)) {
-            s->state = HELD;
-            s->requested = 0; /* one report per change of the shown host */
-            s->lobby_type = "held";
-            strcpy(s->lobby_name, arg);
-            return 1;
-        }
-        if (!fds && arg && cmd == DROP &&
-            (s->state == AUTHENTICATED || s->state == HELD || s->state == ACTIVE)) {
-            if (!strcmp(arg, "released")) {
-                end_slot(p, s, "released", 1, now);
-                return 1;
-            }
-            if (s->state == ACTIVE && !strncmp(arg, "replaced ", 9) && strlen(arg + 9) < sizeof s->lobby_name) {
-                close(s->plain);
-                s->plain = p->active = -1;
-                p->down_size = p->down_sent = 0;
-                if (!s->up_sent && !s->write_want && s->staged != STAGED_CREDENTIAL) s->up_size = s->up_used = 0;
-                s->state = REPLACING;
-                s->due = now + CLOSE_MS;
-                s->lobby_type = "replaced";
-                strcpy(s->lobby_name, arg + 9);
-                return 1;
-            }
-        }
-    }
-    if (plain >= 0) close(plain);
-    OPENSSL_cleanse(line, sizeof line);
-    errno = EPROTO;
-    return -1;
+    int error = errno;
+    if (fd >= 0) close(fd);
+    errno = error;
+    return rc;
 }
 
 /* One nonblocking plaintext operation in each direction. The upstream read
@@ -819,18 +793,12 @@ static const char *relay_plain(struct pump *p, struct slot *s, short events)
         } else if (n == 0 || errno == EPIPE || errno == ECONNRESET) return "peer-closed";
         else if (errno != EAGAIN && errno != EINTR) return "error writing to worker";
     }
-    if (s->up_used < (s->up_size ? s->up_size : sizeof(uint32_t)) && (events & (POLLIN | POLLHUP | POLLERR))) {
-        size_t target = s->up_size ? s->up_size : sizeof(uint32_t);
-        ssize_t n = recv(s->plain, s->up + s->up_used, target - s->up_used, MSG_DONTWAIT);
+    size_t want = frame_want(s->up_used, s->up_size);
+    if (want && (events & (POLLIN | POLLHUP | POLLERR))) {
+        ssize_t n = recv(s->plain, s->up + s->up_used, want, MSG_DONTWAIT);
         if (n > 0) {
-            s->up_used += (size_t)n;
-            if (!s->up_size && s->up_used == sizeof(uint32_t)) {
-                uint32_t length;
-                memcpy(&length, s->up, sizeof length);
-                length = ntohl(length);
-                if (!length || length > EXTDISPLAY_CONTROL_MAX) return "error invalid worker frame size";
-                s->up_size = sizeof length + length;
-            }
+            if (frame_take(s->up, &s->up_used, &s->up_size, (size_t)n, 1, EXTDISPLAY_CONTROL_MAX) < 0)
+                return "error invalid worker frame size";
         } else if (n == 0 || errno == ECONNRESET) return "peer-closed";
         else if (errno != EAGAIN && errno != EINTR) return "error reading from worker";
     }
@@ -871,7 +839,7 @@ static const char *relay_tls(struct pump *p, struct slot *s, short events)
     size_t n;
     ERR_clear_error(); errno = 0;
     int r = SSL_read_ex(s->ssl, lobby_read ? s->in + s->in_used : p->down,
-                        lobby_read ? frame_want(s) : sizeof p->down, &n);
+                        lobby_read ? frame_want(s->in_used, s->in_size) : sizeof p->down, &n);
     if (r != 1) {
         int e = SSL_get_error(s->ssl, r);
         s->read_want = e == SSL_ERROR_WANT_WRITE ? (lobby_read ? READ_LOBBY : READ_ACTIVE) : READ_NORMAL;
@@ -886,7 +854,7 @@ static const char *relay_tls(struct pump *p, struct slot *s, short events)
         /* Only the exact request, unless remember is out (then remember-name too). */
         size_t min = s->remember == REMEMBER_ASKED ? 1 : sizeof request - 1;
         size_t max = s->remember == REMEMBER_ASKED ? EXTDISPLAY_PAIR_FRAME_MAX : sizeof request - 1;
-        if (frame_take(s, n, min, max) < 0) return "invalid lobby frame length";
+        if (frame_take(s->in, &s->in_used, &s->in_size, n, min, max) < 0) return "invalid lobby frame length";
     }
     return NULL;
 }
@@ -1053,16 +1021,11 @@ static int pump_run(struct extdisplay_broker_key *cable, const struct pump_args 
     /* Botan's SPAKE2+ (group, hash, system RNG) is set up before the sandbox;
      * afterwards it needs only getrandom and memory, as OpenSSL does. */
     const char *botan = NULL;
-    if (!reserved || extdisplay_broker_tls_init() < 0 ||
-        !(cable_ctx = extdisplay_broker_tls_context(cable, NULL)) ||
-        !(lan_ctx = extdisplay_broker_tls_context(&lan, NULL)) || RAND_bytes(warm, sizeof warm) != 1 ||
-        (botan = extdisplay_pair_init())) {
-        if (a) fail(botan ? botan : "cannot reserve listeners or set up TLS");
-        SSL_CTX_free(cable_ctx);
-        SSL_CTX_free(lan_ctx);
-        OPENSSL_cleanse(&lan, sizeof lan);
-        return -1;
-    }
+    int ready = reserved && extdisplay_broker_tls_init() == 0 &&
+                (cable_ctx = extdisplay_broker_tls_context(cable, NULL)) &&
+                (lan_ctx = extdisplay_broker_tls_context(&lan, NULL)) && RAND_bytes(warm, sizeof warm) == 1 &&
+                !(botan = extdisplay_pair_init());
+    if (a && !ready) fail(botan ? botan : "cannot reserve listeners or set up TLS");
     OPENSSL_cleanse(warm, sizeof warm);
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
     if (a) netns_probe();
@@ -1071,7 +1034,7 @@ static int pump_run(struct extdisplay_broker_key *cable, const struct pump_args 
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
     if (a) probes();
 #endif
-    int result = pump_loop(cable, &lan, cable_ctx, lan_ctx, PUMP_STATUS), saved = errno;
+    int result = ready ? pump_loop(cable, &lan, cable_ctx, lan_ctx, PUMP_STATUS) : -1, saved = errno;
     OPENSSL_cleanse(&lan, sizeof lan);
     OPENSSL_cleanse(cable, sizeof *cable);
     SSL_CTX_free(cable_ctx);

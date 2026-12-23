@@ -6,7 +6,14 @@
     "amdgpu": ["vulkan-radeon"],
     "nouveau": ["vulkan-nouveau"],
     "nvidia": ["nvidia-utils"],
-    "virtio_gpu": ["vulkan-virtio"]
+    "virtio_gpu": ["vulkan-virtio"],
+    "panfrost": ["vulkan-panfrost"],
+    "panthor": ["vulkan-panfrost"],
+    "msm_dpu": ["vulkan-freedreno"],
+    "msm_mdp": ["vulkan-freedreno"],
+    "adreno": ["vulkan-freedreno"],
+    "v3d": ["vulkan-broadcom"],
+    "asahi": ["vulkan-asahi"]
   },
   "vulkan_fallback": ["vulkan-swrast"],
   "vulkan32": {

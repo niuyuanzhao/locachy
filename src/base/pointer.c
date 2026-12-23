@@ -712,16 +712,12 @@ static const struct libinput_interface interface = { open_restricted, close_rest
 /* rc.conf's pointer_accel, touchpad_clicks (unset: tap to click; "press":
  * presses only; "pointing": neither), touchpad_scroll ("auto", "twofinger",
  * "edge", "circular", "none"; legacy touchpad_circular fallback when unset),
- * and middle_button_scroll ("auto", "on", "off"). */
-enum ptr_tp_scroll { PTR_TP_AUTO, PTR_TP_TWOFINGER, PTR_TP_EDGE, PTR_TP_CIRCULAR, PTR_TP_NONE };
-enum ptr_mid_scroll { PTR_MID_AUTO, PTR_MID_ON, PTR_MID_OFF };
-
+ * and middle_button_scroll ("auto", "on", "off"). A scroll setting is the
+ * libinput method it asks for, or -1 for libinput's own choice ("auto", and
+ * "circular", which its quirks turn on). */
 struct pointer_settings {
     double accel;
-    int tap, pointing;
-    enum ptr_tp_scroll tp_scroll;
-    int tp_scroll_set;
-    enum ptr_mid_scroll mid_scroll;
+    int tap, pointing, touchpad_scroll, touchpad_scroll_set, middle_scroll;
 };
 
 static void on_setting(const char *name, const char *value, void *arg)
@@ -732,20 +728,15 @@ static void on_setting(const char *name, const char *value, void *arg)
         s->pointing = strcmp(value, "pointing") == 0;
         s->tap = !s->pointing && strcmp(value, "press") != 0;
     } else if (strcmp(name, "touchpad_scroll") == 0) {
-        s->tp_scroll_set = 1;
-        if (strcmp(value, "twofinger") == 0) s->tp_scroll = PTR_TP_TWOFINGER;
-        else if (strcmp(value, "edge") == 0) s->tp_scroll = PTR_TP_EDGE;
-        else if (strcmp(value, "circular") == 0) s->tp_scroll = PTR_TP_CIRCULAR;
-        else if (strcmp(value, "none") == 0) s->tp_scroll = PTR_TP_NONE;
-        else s->tp_scroll = PTR_TP_AUTO;
-    } else if (strcmp(name, "touchpad_circular") == 0 && !s->tp_scroll_set) {
-        if (strcmp(value, "1") == 0) s->tp_scroll = PTR_TP_CIRCULAR;
-        else if (strcmp(value, "0") == 0) s->tp_scroll = PTR_TP_TWOFINGER;
-        else s->tp_scroll = PTR_TP_AUTO;
+        s->touchpad_scroll_set = 1;
+        s->touchpad_scroll = strcmp(value, "twofinger") == 0 ? LIBINPUT_CONFIG_SCROLL_2FG :
+                             strcmp(value, "edge") == 0 ? LIBINPUT_CONFIG_SCROLL_EDGE :
+                             strcmp(value, "none") == 0 ? LIBINPUT_CONFIG_SCROLL_NO_SCROLL : -1;
+    } else if (strcmp(name, "touchpad_circular") == 0 && !s->touchpad_scroll_set) {
+        s->touchpad_scroll = strcmp(value, "0") == 0 ? LIBINPUT_CONFIG_SCROLL_2FG : -1;
     } else if (strcmp(name, "middle_button_scroll") == 0) {
-        if (strcmp(value, "on") == 0) s->mid_scroll = PTR_MID_ON;
-        else if (strcmp(value, "off") == 0) s->mid_scroll = PTR_MID_OFF;
-        else s->mid_scroll = PTR_MID_AUTO;
+        s->middle_scroll = strcmp(value, "on") == 0 ? LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN :
+                           strcmp(value, "off") == 0 ? LIBINPUT_CONFIG_SCROLL_NO_SCROLL : -1;
     }
 }
 
@@ -756,7 +747,7 @@ static void on_setting(const char *name, const char *value, void *arg)
  * method none; its press is a left click still until the quirk takes it away). */
 static void configure(struct libinput_device *d)
 {
-    struct pointer_settings s = { .accel = 0, .tap = 1, .pointing = 0 };
+    struct pointer_settings s = { .tap = 1, .touchpad_scroll = -1, .middle_scroll = -1 };
     rc_read(on_setting, &s);
     if (libinput_device_config_accel_is_available(d))
         libinput_device_config_accel_set_speed(d, s.accel < -1 ? -1 : s.accel > 1 ? 1 : s.accel);
@@ -771,21 +762,11 @@ static void configure(struct libinput_device *d)
     if (libinput_device_config_scroll_has_natural_scroll(d))
         libinput_device_config_scroll_set_natural_scroll_enabled(d, 0);
     uint32_t methods = libinput_device_config_scroll_get_methods(d);
-    if (is_touchpad || (methods & (LIBINPUT_CONFIG_SCROLL_2FG | LIBINPUT_CONFIG_SCROLL_EDGE))) {
-        if (s.tp_scroll == PTR_TP_EDGE && (methods & LIBINPUT_CONFIG_SCROLL_EDGE))
-            libinput_device_config_scroll_set_method(d, LIBINPUT_CONFIG_SCROLL_EDGE);
-        else if (s.tp_scroll == PTR_TP_TWOFINGER && (methods & LIBINPUT_CONFIG_SCROLL_2FG))
-            libinput_device_config_scroll_set_method(d, LIBINPUT_CONFIG_SCROLL_2FG);
-        else if (s.tp_scroll == PTR_TP_NONE)
-            libinput_device_config_scroll_set_method(d, LIBINPUT_CONFIG_SCROLL_NO_SCROLL);
-    } else if (methods & LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN) {
-        if (s.mid_scroll == PTR_MID_ON) {
-            libinput_device_config_scroll_set_method(d, LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN);
-            libinput_device_config_scroll_set_button(d, BTN_MIDDLE);
-        } else if (s.mid_scroll == PTR_MID_OFF) {
-            libinput_device_config_scroll_set_method(d, LIBINPUT_CONFIG_SCROLL_NO_SCROLL);
-        }
-    }
+    int touchpad = is_touchpad || (methods & (LIBINPUT_CONFIG_SCROLL_2FG | LIBINPUT_CONFIG_SCROLL_EDGE));
+    int method = touchpad ? s.touchpad_scroll : (methods & LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN) ? s.middle_scroll : -1;
+    if (method < 0 || (method != LIBINPUT_CONFIG_SCROLL_NO_SCROLL && !(methods & (uint32_t)method))) return;
+    libinput_device_config_scroll_set_method(d, (enum libinput_config_scroll_method)method);
+    if (method == LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN) libinput_device_config_scroll_set_button(d, BTN_MIDDLE);
 }
 
 #define TOOL_CACHE_CAP 8
@@ -1196,7 +1177,6 @@ void pointer_release(void)
     nmice = 0;
     touch_hid = pen_near = 0;
     held = 0;
-    scroll_v = scroll_h = 0;
     screen_cursor_visible(0);
 }
 

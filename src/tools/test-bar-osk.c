@@ -349,7 +349,7 @@ static void test_osk_policy_and_geometry(void)
 {
     /* Default config: tablet policy, dock=1. */
     fixture_rc = NULL;
-    osk_inited = 0;
+    osk_init(&osk, osk_dock_pref);
     osk_config_reload();
     assert(osk_policy == OSK_POLICY_TABLET && osk_dock_pref == 1 && osk.dock == 1);
     assert(osk.vis == OSK_HIDDEN && fake_osk_panel_state == OSK_HIDDEN);
@@ -402,7 +402,7 @@ static void test_input_method_transitions(void)
 {
     static const char *const rc_tablet[] = { "osk", "tablet", "osk_dock", "1", NULL };
     fixture_rc = rc_tablet;
-    osk_inited = 0;
+    osk_init(&osk, osk_dock_pref);
     osk_config_reload();
 
     /* Laptop mode (tablet off): text-input activate does not pop up OSK. */
@@ -542,7 +542,6 @@ static void test_quick_popover_geometry_and_sliders(void)
     fake_rc_set_calls = 0;
     fixture_bt_count = 2;
 
-    osk_ensure_init();
     cc_init(&bar_cc);
     bar_cc_inited = 1;
     struct cc_host host = bar_cc_host();
@@ -779,7 +778,6 @@ static void test_overlay_stability_and_wait(void)
     bars_dirty = launcher_dirty = question_dirty = quick_dirty = 0;
     toast_active = 0;
     active = 0;
-    osk_inited = 1;
     osk.vis = OSK_FULL;
     osk_hide_due = -1;
     host_notes.generation = 1; /* avoid host_notes retry_at=0 immediate deadline */
@@ -796,7 +794,12 @@ static void test_overlay_stability_and_wait(void)
     int waiting = wait_ms();
     assert(waiting != 0);
     osk_ovl.l.configured = 1;
+    assert(wait_ms() != 0); /* off the screen it is not drawn: no spin until the desktop returns */
+    active = 1;
     assert(wait_ms() == 0);
+    osk.vis = OSK_HIDDEN;
+    assert(wait_ms() != 0); /* hiding leaves it dirty, with nothing to draw */
+    osk.vis = OSK_FULL;
     tray_watching = saved_watching;
     tray_changed = saved_changed;
     trays = saved_trays;

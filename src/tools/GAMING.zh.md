@@ -16,6 +16,7 @@
 
 ## 使用前提
 
+- **x86-64**：ARM64 上不提供这个模块，因为那里没有 Steam 及其 32 位库的软件包（见 [ARCHITECTURES.zh.md](ARCHITECTURES.zh.md)）。
 - **启用 multilib 仓库**：必须开启 `repo_multilib`（除非在 `/etc/locachy/rc.conf` 中设为 `"0"` 或在**设置 → 软件与更新 → 软件源**中关闭，否则默认开启）。`steam` 与 `lib32-*` Vulkan 驱动均来自 `multilib`。
 - **网络命名空间**：会话进入 `locachy-net`（`locachy-net --keep-sys`）；如果 `/run/netns/locachy-net` 不存在则直接拒绝启动，绝不回退到宿主直连网络。`gamescope` 与 Steam 运行在同一网络命名空间内，使 SteamRT3 沙箱能直接访问 `gamescope` 的次级 Xwayland 抽象套接字（`:1` 等）；同时 `network-client` 通过 `locachy-net-udev` 将 `locachy-net` 内的 `udevd` 过滤为仅处理 `SUBSYSTEM=net`，并把宿主 `udevd` 处理好的非网络设备热插拔事件（键鼠、触控、显示器、手柄）原样转发进 `locachy-net`。
 - **音频**：会话脚本使用可选 `audio` 模块提供的宿主套接字 `/run/pipewire/host` 和 `/run/pulse/host`。如果某个宿主套接字目录不存在，脚本会提示改用对应的受限套接字（不能调节音量）；如果两个目录都不存在，则不用该套接字，继续启动。

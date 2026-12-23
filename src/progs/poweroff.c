@@ -30,10 +30,10 @@ int main(int argc, char **argv)
     if (force) {
         fputs(reboot ? _("reboot: immediate reboot requested.\n") : _("poweroff: immediate power off requested.\n"), stderr);
     } else {
-        int id, n = jobs_running_cgroups(-1, &id);
+        int id, n = jobs_running_cgroups_at(JOBS_CGROUP, -1, &id);
         if (id > 0) {
             char kind[32];
-            jobs_read_kind(id, kind, sizeof kind);
+            jobs_read_kind_at(JOBS_DIR, id, kind, sizeof kind);
             fprintf(stderr, _("%s: queued; init will wait for job %d%s%s%s (use %s --force to continue now).\n"),
                     name, id, kind[0] ? " (" : "", kind, kind[0] ? ")" : "", name);
         } else if (n < 0) {

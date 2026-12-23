@@ -22,16 +22,14 @@ struct wl_registry;
 /* Internal registry helpers; slots are addresses of protocol object pointers. */
 int wl_bind_once(struct wl_registry *r, uint32_t name, const char *iface, uint32_t version,
                  const struct wl_interface *type, uint32_t max, void *slot, const void *listener, void *data);
-/* Allocate linked listener data, appending unless prepend is set. On failure,
+/* Allocate linked dispatcher data, appending unless prepend is set. On failure,
  * the caller still owns the protocol handle. */
-void *wl_node_listen(void *head, size_t size, size_t next, int prepend, void *proxy,
-                     const void *listener, wl_dispatcher_func_t dispatch);
+void *wl_node_listen(void *head, size_t size, size_t next, int prepend, void *proxy, wl_dispatcher_func_t dispatch);
 struct wl_callback;
 struct wl_buffer;
 struct wl_compositor;
 struct wl_cursor_theme;
 struct wl_keyboard;
-struct wl_keyboard_listener;
 struct wl_pointer;
 struct wl_pointer_listener;
 struct wl_seat;
@@ -49,8 +47,9 @@ struct wp_viewporter;
 /* Straight-alpha ARGB8888 src over dst: an opaque 0xFFRRGGBB. */
 uint32_t argb_blend(uint32_t dst, uint32_t src);
 
-/* Try the default display at most retries times, waiting step_ms between failures. */
-struct wl_display *wl_display_connect_wait(int retries, int step_ms);
+/* The default display, waited for as long as seat gives the compositor to start
+ * (COMPOSITOR_WAIT); seat ends its clients when it gives up. */
+struct wl_display *wl_display_connect_wait(void);
 
 /* A rounded rectangle (radius r) into W x H ARGB pixels, clipped to them:
  * filled, or (line > 0) only its border that wide; opaque argb is written,
@@ -108,11 +107,8 @@ struct wl_shm_frame {
     struct wl_buffer *buffer;
     uint32_t *px;
     size_t size;
-    int w, h;
-    struct wl_surface *surface;
-    struct wp_viewport *viewport;
-    int logical_w, logical_h;
-    struct wl_shm_frame_pace *pace;
+    struct wl_shm_frame_spec spec;
+    struct wl_shm_frame_pace *pace; /* NULL without THROTTLE */
 };
 
 /* A frame reserves one slot until end/abort; do not begin another on the
@@ -151,22 +147,24 @@ int wl_poll_prepare(struct wl_display *display, struct pollfd *slot);
 int wl_poll_finish(struct wl_display *display, short revents, int poll_result);
 
 /* The seat's pointer, keyboard and touch, each made when the seat has it
- * and its event handler is set, destroyed when the seat loses it.
+ * and its event handler is set, destroyed when the seat loses it. An _event
+ * dispatcher gets the wire events themselves, instead of the listener.
  * on_pointer_made runs after a pointer is made (the bar's relative pointer),
  * on_pointer_lost before it is destroyed. */
 struct wl_seat_devices {
     struct wl_pointer *pointer;
-    const struct wl_pointer_listener *pointer_listener;
+    const struct wl_pointer_listener *pointer_listener; /* enter to axis; the rest is dropped */
+    wl_dispatcher_func_t pointer_event;
     void *pointer_data;
     void (*on_pointer_made)(struct wl_pointer *p);
     void (*on_pointer_lost)(void);
     struct wl_keyboard *keyboard;
-    const struct wl_keyboard_listener *keyboard_listener;
     wl_dispatcher_func_t keyboard_event;
     void *keyboard_data;
     void (*on_keyboard_lost)(void);
     struct wl_touch *touch;
     const struct wl_touch_listener *touch_listener;
+    wl_dispatcher_func_t touch_event;
     void (*on_touch_lost)(void);
 };
 

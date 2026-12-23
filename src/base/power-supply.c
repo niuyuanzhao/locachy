@@ -54,16 +54,15 @@ int power_supply_is_system_input(const char *type, const char *scope)
 static const struct {
     const char *attr;
     unsigned bit;
-    long long min, max;
+    long long min;
 } limit_fields[] = {
-    { "charge_control_start_threshold", POWER_LIMIT_START, 0, 100 },
-    { "charge_control_end_threshold", POWER_LIMIT_END, 1, 100 },
-    { "alarm", POWER_LIMIT_ALARM, 0, LLONG_MAX },
+    { "charge_control_start_threshold", POWER_LIMIT_START, 0 },
+    { "charge_control_end_threshold", POWER_LIMIT_END, 1 },
 };
 
 static void read_limits_fd(int dir, struct power_supply_limits *out, unsigned mask)
 {
-    *out = (struct power_supply_limits){ .start_pct = -1, .end_pct = -1, .alarm = -1 };
+    *out = (struct power_supply_limits){ .start_pct = -1, .end_pct = -1 };
     for (size_t i = 0; i < sizeof limit_fields / sizeof limit_fields[0]; i++) {
         unsigned bit = limit_fields[i].bit;
         if (!(mask & bit)) continue;
@@ -81,10 +80,8 @@ static void read_limits_fd(int dir, struct power_supply_limits *out, unsigned ma
         errno = 0;
         long long v = strtoll(text, &end, 10);
         if (errno || end == text || end[strspn(end, " \t\r\n")] ||
-            v < limit_fields[i].min || v > limit_fields[i].max) continue;
-        if (bit == POWER_LIMIT_START) out->start_pct = (int)v;
-        else if (bit == POWER_LIMIT_END) out->end_pct = (int)v;
-        else out->alarm = v;
+            v < limit_fields[i].min || v > 100) continue;
+        *(bit == POWER_LIMIT_START ? &out->start_pct : &out->end_pct) = (int)v;
         out->valid |= bit;
     }
 }
@@ -104,15 +101,15 @@ int power_supply_read_limits(const char *root, const char *name, struct power_su
     if (!out) { errno = EINVAL; return -1; }
     int dir = supply_dir(root, name);
     if (dir < 0) return -1;
-    read_limits_fd(dir, out, POWER_LIMIT_START | POWER_LIMIT_END | POWER_LIMIT_ALARM);
+    read_limits_fd(dir, out, POWER_LIMIT_START | POWER_LIMIT_END);
     close(dir);
     return 0;
 }
 
-static int write_limit(int dir, size_t i, long long value)
+static int write_limit(int dir, size_t i, int value)
 {
-    char text[40];
-    int len = snprintf(text, sizeof text, "%lld\n", value);
+    char text[16];
+    int len = snprintf(text, sizeof text, "%d\n", value);
     int fd = openat(dir, limit_fields[i].attr, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
     ssize_t n;
@@ -123,8 +120,7 @@ static int write_limit(int dir, size_t i, long long value)
     struct power_supply_limits readback;
     unsigned bit = limit_fields[i].bit;
     read_limits_fd(dir, &readback, bit);
-    long long v = bit == POWER_LIMIT_START ? readback.start_pct :
-                  bit == POWER_LIMIT_END ? readback.end_pct : readback.alarm;
+    int v = bit == POWER_LIMIT_START ? readback.start_pct : readback.end_pct;
     if (!(readback.valid & bit) || v != value) { errno = EIO; return -1; }
     return 0;
 }
@@ -132,10 +128,10 @@ static int write_limit(int dir, size_t i, long long value)
 int power_supply_set_limits(const char *root, const char *name,
                             const struct power_supply_limits *desired, struct power_supply_limits *actual)
 {
-    const unsigned all = POWER_LIMIT_START | POWER_LIMIT_END | POWER_LIMIT_ALARM;
+    const unsigned all = POWER_LIMIT_START | POWER_LIMIT_END;
     if (!desired || (desired->valid & ~all)) { errno = EINVAL; return -1; }
     struct power_supply_limits wanted = *desired;
-    if (actual) *actual = (struct power_supply_limits){ .start_pct = -1, .end_pct = -1, .alarm = -1 };
+    if (actual) *actual = (struct power_supply_limits){ .start_pct = -1, .end_pct = -1 };
     int dir = supply_dir(root, name);
     if (dir < 0) return -1;
     int locked;
@@ -147,27 +143,22 @@ int power_supply_set_limits(const char *root, const char *name,
         read_limits_fd(dir, &old, all);
         int start = mask & POWER_LIMIT_START ? wanted.start_pct : old.start_pct;
         int end = mask & POWER_LIMIT_END ? wanted.end_pct : old.end_pct;
-        unsigned needed = mask;
-        if (mask & (POWER_LIMIT_START | POWER_LIMIT_END))
-            needed |= old.present & (POWER_LIMIT_START | POWER_LIMIT_END);
+        unsigned needed = mask ? mask | old.present : 0;
         if (mask & ~old.present) error = EOPNOTSUPP;
         else if (needed & ~old.valid) error = EIO;
         else if (((mask & POWER_LIMIT_START) && (start < 0 || start > 100)) ||
                  ((mask & POWER_LIMIT_END) && (end < 1 || end > 100)) ||
-                 ((mask & POWER_LIMIT_ALARM) && wanted.alarm < 0) ||
-                 ((mask & (POWER_LIMIT_START | POWER_LIMIT_END)) && start >= 0 && end >= 0 && start >= end))
+                 (mask && start >= 0 && end >= 0 && start >= end))
             error = EINVAL;
         else if ((end > old.end_pct && write_limit(dir, 1, end) < 0) ||
                  (start != old.start_pct && write_limit(dir, 0, start) < 0) ||
-                 (end < old.end_pct && write_limit(dir, 1, end) < 0) ||
-                 ((mask & POWER_LIMIT_ALARM) && wanted.alarm != old.alarm && write_limit(dir, 2, wanted.alarm) < 0))
+                 (end < old.end_pct && write_limit(dir, 1, end) < 0))
             error = errno;
         struct power_supply_limits after;
         read_limits_fd(dir, &after, all);
         if (!error && ((needed & ~after.valid) ||
             ((needed & POWER_LIMIT_START) && after.start_pct != start) ||
-            ((needed & POWER_LIMIT_END) && after.end_pct != end) ||
-            ((mask & POWER_LIMIT_ALARM) && after.alarm != wanted.alarm))) error = EIO;
+            ((needed & POWER_LIMIT_END) && after.end_pct != end))) error = EIO;
         if (actual) *actual = after;
     }
     close(dir);
@@ -185,11 +176,19 @@ static long long sample(struct power_supply_pack *pack, const char *root, const 
     return value >= 0 ? value : -1;
 }
 
+/* What flows, in either direction: some drivers sign it (sbs-battery's
+ * current_now is negative while discharging), and the status says which way. */
+static double sample_rate(struct power_supply_pack *pack, const char *root, const char *name,
+                          enum power_supply_sample key, const char *attr)
+{
+    long long value = sample(pack, root, name, key, attr);
+    return (double)(pack->raw[key] < 0 ? -pack->raw[key] : value);
+}
+
 static int sample_pack(const char *root, const char *name, unsigned flags, struct power_supply_pack *pack)
 {
     *pack = (struct power_supply_pack){ .energy_uwh = -1, .full_uwh = -1, .power_uw = -1, .capacity_pct = -1,
-                                       .raw_now = -1, .raw_full = -1, .raw_rate = -1, .raw_alarm = -1,
-                                       .limits = { .start_pct = -1, .end_pct = -1, .alarm = -1 } };
+                                       .raw_now = -1, .raw_full = -1, .raw_rate = -1, .raw_alarm = -1 };
     char scope[32];
     pack->peripheral = base_read_attr(root, name, "scope", scope, sizeof scope) == 0 && !strcmp(scope, "Device");
     if ((pack->peripheral && !(flags & POWER_SCAN_PERIPHERALS)) ||
@@ -213,9 +212,9 @@ static int sample_pack(const char *root, const char *name, unsigned flags, struc
                 total = charge_full * reference / 1e6;
             }
         }
-        double rate = sample(pack, root, name, POWER_PACK_POWER_NOW, "power_now");
+        double rate = sample_rate(pack, root, name, POWER_PACK_POWER_NOW, "power_now");
         if (rate < 0 || (flags & POWER_SCAN_RAW)) {
-            double current = sample(pack, root, name, POWER_PACK_CURRENT_NOW, "current_now");
+            double current = sample_rate(pack, root, name, POWER_PACK_CURRENT_NOW, "current_now");
             if (rate < 0 && current >= 0 && volts > 0) rate = current * volts / 1e6;
         }
         pack->energy_uwh = now;
@@ -230,13 +229,7 @@ static int sample_pack(const char *root, const char *name, unsigned flags, struc
         sample(pack, root, name, POWER_PACK_ENERGY_FULL_DESIGN, "energy_full_design");
         sample(pack, root, name, POWER_PACK_CHARGE_FULL_DESIGN, "charge_full_design");
     }
-    if (flags & POWER_SCAN_LIMITS) {
-        if (power_supply_read_limits(root, name, &pack->limits) < 0) return -1;
-        if (pack->limits.valid & POWER_LIMIT_ALARM) {
-            pack->valid |= 1u << POWER_PACK_ALARM;
-            pack->raw[POWER_PACK_ALARM] = pack->limits.alarm;
-        }
-    } else if (flags & POWER_SCAN_ALARM) sample(pack, root, name, POWER_PACK_ALARM, "alarm");
+    if (flags & POWER_SCAN_ALARM) sample(pack, root, name, POWER_PACK_ALARM, "alarm");
     if (pack->valid & (1u << POWER_PACK_ALARM)) pack->raw_alarm = pack->raw[POWER_PACK_ALARM];
     if (flags & POWER_SCAN_RAW) {
         int energy = (pack->valid & (1u << POWER_PACK_ENERGY_NOW)) && pack->raw[POWER_PACK_ENERGY_NOW] >= 0 &&
@@ -326,13 +319,4 @@ int power_supply_snapshot(const char *root, unsigned flags, struct power_supply_
     if ((incomplete || error) && s->ac.system == POWER_AC_OFFLINE) s->ac.system = POWER_AC_UNKNOWN;
     if (error) { errno = error; return -1; }
     return 0;
-}
-
-int power_supply_scan_ac(const char *root, struct power_supply_ac *ac, int read_telemetry)
-{
-    if (!ac) { errno = EINVAL; return -1; }
-    struct power_supply_snapshot s;
-    int rc = power_supply_snapshot(root, read_telemetry ? POWER_SCAN_AC_TELEMETRY : 0, &s, NULL, NULL);
-    *ac = s.ac;
-    return rc;
 }

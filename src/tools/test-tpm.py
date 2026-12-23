@@ -67,7 +67,12 @@ class Tpm(unittest.TestCase):
         self.token_unlocks = set()  # devices whose external TPM token opens now
         self.pending_slots = set()  # (dev, key text), the extra password slots
         self.absent = set()         # disks blkid cannot find
-        for name, value in (("SB_DB_CERT", cert), ("PCR_PUBLIC", public), ("PENDING", root / "pending"),
+        self.pcrs = root / "class/tpm0/pcr-sha256"  # measured by the firmware, 11 by the stub, 8 by nobody
+        self.pcrs.mkdir(parents=True)
+        (self.pcrs.parent / "tpm_version_major").write_text("2\n")
+        for pcr, value in ((0, "3D45"), (2, "9A00"), (7, "65CA"), (8, "0000"), (11, "00B7"), (17, "FFFF")):
+            (self.pcrs / str(pcr)).write_text(value * 16 + "\n")
+        for name, value in (("TPM_CLASS", root / "class"), ("SB_DB_CERT", cert), ("PCR_PUBLIC", public), ("PENDING", root / "pending"),
                             ("LOCACHY_BOOT", root / "no-locachy-boot"), ("SECURITYFS", root / "no-securityfs")):
             self.patch(name, value)
         self.patch("efi_variable", lambda name, guid: self.vars.get(name))
@@ -590,6 +595,53 @@ class Tpm(unittest.TestCase):
             tpm.drop_pending()
         self.assertTrue(key.is_file())
 
+    def test_pcrs_the_firmware_never_extends_are_refused_with_the_reason(self):
+        """All zeros (or ones) in every bank: any system started here has the
+        same. Nothing is changed on the disk, and an old binding stays."""
+        self.tokens["/dev/root"] = [{"type": "systemd-tpm2", "tpm2-pcrs": [0, 7]}]
+        own, theirs = signature_list([OURS]), signature_list([THEIRS])
+        zero, passphrase = "0" * 64 + "\n", ["--passphrase-stdin", "/dev/root"]
+        for db, pcr7, options, said in ((theirs, zero, [], "PCR 7 of"), (own, zero, [], "PCR 7 of"),
+                                        (own, None, ["--pcrs", "0+2+8+17"], "PCR 8+17 of")):
+            with self.subTest(said=said, own=db == own), \
+                    mock.patch.object(sys, "argv", ["locachy-tpm", "enroll", *options, *passphrase]), \
+                    mock.patch.object(sys, "stdin", io.StringIO("pw\n")), \
+                    mock.patch.object(tpm.os, "geteuid", lambda: 0), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.vars["db"] = db
+                (self.pcrs / "7").write_text(pcr7 or "65CA" * 16)
+                self.calls.clear()
+                self.assertEqual(tpm.main(), 1)
+                self.assertIn(said, err.getvalue())
+                self.assertIn("does not record in the TPM what it starts", err.getvalue())
+                self.assertEqual(self.commands("systemd-cryptenroll") + self.commands("cryptsetup"), [])
+        # The installer's waiting binding is refused before it makes a key slot; status says why.
+        (self.pcrs / "7").write_text(zero)
+        with mock.patch.object(sys, "argv", ["locachy-tpm", "prepare", "--passphrase-stdin"]), \
+                mock.patch.object(sys, "stdin", io.StringIO("pw\n")), \
+                mock.patch.object(tpm.os, "geteuid", lambda: 0), self.quiet():
+            self.assertEqual(tpm.main(), 1)
+        self.assertFalse(tpm.PENDING.exists())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            tpm.cmd_status(types.SimpleNamespace(json=True))
+        st = json.loads(out.getvalue())
+        self.assertIn("PCR 7 of", st["refused"])
+        self.assertEqual(st["enrolled"]["/dev/root"][0]["pcrs"], [0, 7])
+        # Another bank that is extended is enough: systemd binds that one.
+        sha1 = self.pcrs.parent / "pcr-sha1"
+        sha1.mkdir()
+        (sha1 / "7").write_text("65CA" * 10 + "\n")
+        self.assertEqual(tpm.not_measured([7]), "")
+
+    def test_tpm12_refuses_an_unextended_pcr_before_it_clears_the_old_binding(self):
+        def command(fd, tag, ordinal, body=b"", *, auth=None):
+            return {0x65: (0, struct.pack(">II", 4, 24)), 0x15: (0, bytes(20))}.get(ordinal, (0, b""))
+        self.patch("_tpm12_cmd", command)
+        self.patch("tpm12_sysfs_flags", lambda dev: (True, True, True))
+        self.patch("clear_device_tpm", lambda dev: self.fail("the old binding was cleared"))
+        with self.assertRaisesRegex(RuntimeError, "PCR 0 of the TPM shows no measurement"):
+            tpm.enroll_tpm12("/dev/root", os.devnull, "pw", [0])
+
     def test_status_says_which_binding(self):
         self.tokens["/dev/root"] = [{"type": "systemd-tpm2", "tpm2-pcrs": [7], "tpm2_pubkey": "x",
                                      "tpm2_pubkey_pcrs": [11]}]
@@ -601,7 +653,7 @@ class Tpm(unittest.TestCase):
         self.assertEqual(st["enrolled"]["/dev/root"], [{"type": "systemd-tpm2", "pcrs": [7], "signed_pcrs": [11]}])
         self.assertEqual(st["enrolled"]["/dev/swap"], [{"type": "systemd-tpm2", "pcrs": [0, 7], "signed_pcrs": []}])
         self.assertTrue(st["bound_own_keys"] and st["secure_boot_own"])
-        self.assertFalse(st["pending"])
+        self.assertFalse(st["pending"] or st["refused"])
         self.assertNotIn("pin", out.getvalue())
 
     def test_tpm12_token_records_the_tpm_that_sealed_and_no_env_picks_it(self):

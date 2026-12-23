@@ -39,19 +39,11 @@ static int cc_read_volume(struct cc_state *cc)
 
 static void cc_refresh_audio_extra(struct cc_state *cc)
 {
-    cc->vol_sink_label[0] = '\0';
-    cc->sink_count = 0;
-    if (cc->have_vol && base_audio_sinks) {
-        int ns = base_audio_sinks(cc->audio_sinks, CC_AUDIO_MAX);
-        if (ns > 0) {
-            cc->sink_count = base_clamp(ns, 0, CC_AUDIO_MAX);
-            int def = 0;
-            for (int i = 0; i < cc->sink_count; i++) {
-                if (cc->audio_sinks[i].is_default) { def = i; break; }
-            }
-            base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->audio_sinks[def].label);
-        }
-    }
+    int n = cc->have_vol && base_audio_sinks ? base_audio_sinks(cc->audio_sinks, CC_AUDIO_MAX) : 0, def = 0;
+    cc->sink_count = base_clamp(n, 0, CC_AUDIO_MAX);
+    while (def < cc->sink_count && !cc->audio_sinks[def].is_default) def++;
+    if (def == cc->sink_count) def = 0; /* none is marked: the first */
+    base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->sink_count ? cc->audio_sinks[def].label : "");
     if (cc->sink_count <= 1) cc->sink_open = 0;
 }
 
@@ -119,10 +111,8 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
     cc_rc_probe_read(&p);
     cc->items_mask = cc_items_parse(p.items);
 
-    int cap = 0, tab = 0;
-    if (base_tablet_state(TABLET_STATE, &cap, &tab) != 0) cap = tab = 0;
-    cc->tablet_capable = cap;
-    cc->tablet_on = tab;
+    base_tablet_state(TABLET_STATE, &cc->tablet_capable, &cc->tablet_on);
+    cc->awake_on = access(KEEP_AWAKE_STATE, F_OK) == 0;
     cc->rotate_on = cc_auto_rotate(p.auto_rotate, cc->tablet_on);
     cc->has_accel = base_dir_any_attr(CC_IIO_DIR, "in_accel_x_raw");
 
@@ -187,21 +177,45 @@ static int cc_hit_at(const struct cc_state *cc, int px, int py)
     return -1;
 }
 
+/* One painting of the panel at (ox, oy) of a buffer; without pixels (px NULL)
+ * it only lays out: hits, slider tracks and heights. */
+struct cc_canvas {
+    struct cc_state *cc;
+    uint32_t *px;
+    int bw, bh, stride, ox, oy;
+    int pw, pad, bottom;             /* the panel's width and margin, and where its content ends */
+    int ch;                          /* the height of a row of text */
+    uint32_t bg;
+    const struct panel_font *f, *fb; /* fb: bold, or f where there is none */
+};
+
+static void cc_fill(const struct cc_canvas *v, int x, int y, int w, int h, uint32_t color)
+{
+    if (v->px) panel_fill(v->px, v->bw, v->bh, v->stride, v->ox + x, v->oy + y, w, h, color);
+}
+
+/* s at the left margin, in the middle of a row h high at y, cut to width. */
+static void cc_text(const struct cc_canvas *v, int y, int h, const char *s, int width, uint32_t fg,
+                    const struct panel_font *f)
+{
+    if (!v->px) return;
+    char fit[192];
+    panel_text_fit(fit, sizeof fit, s, width > 0 ? width : 0, f);
+    panel_text(v->px, v->bw, v->bh, v->stride, v->ox + v->pad, v->oy + y + (h - v->ch) / 2, fit, fg, v->bg, f);
+}
+
 /* A button; its label is centred, or with inset > 0 starts that far in from
  * the left and keeps as much free on the right (a list row, a dropdown). */
-static void cc_draw_btn(uint32_t *px, int bw, int bh, int stride, int ox, int oy,
-                        int x0, int y0, int x1, int y1,
-                        const char *label, int inset, int active_on, int hovered, const struct panel_font *f)
+static void cc_draw_btn(const struct cc_canvas *v, int x0, int y0, int x1, int y1,
+                        const char *label, int inset, int lit, const struct panel_font *f)
 {
-    uint32_t bg = (hovered || active_on) ? theme_argb(THEME_ACCENT, 0xFF46669Au)
-                                         : theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
-    uint32_t fg = (hovered || active_on) ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu)
-                                         : theme_argb(THEME_FG, 0xFFD0D0D0u);
-    uint32_t border = theme_argb(THEME_BORDER, 0xFF3A4C68u);
     int w = x1 - x0, h = y1 - y0;
-    if (w <= 0 || h <= 0) return;
-    panel_fill(px, bw, bh, stride, ox + x0, oy + y0, w, h, bg);
-    panel_outline(px, bw, bh, stride, ox + x0, oy + y0, w, h, 1, border);
+    if (!v->px || w <= 0 || h <= 0) return;
+    uint32_t bg = lit ? theme_argb(THEME_ACCENT, 0xFF46669Au) : theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
+    uint32_t fg = lit ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : theme_argb(THEME_FG, 0xFFD0D0D0u);
+    uint32_t border = theme_argb(THEME_BORDER, 0xFF3A4C68u);
+    cc_fill(v, x0, y0, w, h, bg);
+    panel_outline(v->px, v->bw, v->bh, v->stride, v->ox + x0, v->oy + y0, w, h, 1, border);
     if (!f || !label || !label[0]) return;
     int cw = 0, ch = 0;
     panel_font_size(f, &cw, &ch);
@@ -209,71 +223,73 @@ static void cc_draw_btn(uint32_t *px, int bw, int bh, int stride, int ox, int oy
     int avail = inset > 0 ? w - 2 * inset : w - 6;
     panel_text_fit(fit, sizeof fit, label, avail > 0 ? avail : 0, f);
     int tx = inset > 0 ? inset : (w - panel_text_width(fit, f)) / 2;
-    panel_text(px, bw, bh, stride, ox + x0 + tx, oy + y0 + (h - ch) / 2, fit, fg, bg, f);
+    panel_text(v->px, v->bw, v->bh, v->stride, v->ox + x0 + tx, v->oy + y0 + (h - ch) / 2, fit, fg, bg, f);
 }
 
-static void cc_draw_slider_row(struct cc_state *cc, uint32_t *px, int bw, int bh, int stride,
-                               int ox, int oy, int pw, int pad, int y, int row_h, int pct, int muted,
-                               enum cc_hit_kind minus_k, enum cc_hit_kind slider_k, enum cc_hit_kind plus_k,
-                               int *track_x0, int *track_x1, const struct panel_font *f)
+/* A button that is its own hit area; whether it is lit (on, or hovered). */
+static int cc_button(const struct cc_canvas *v, int x0, int y0, int x1, int y1, enum cc_hit_kind kind, int index,
+                     const char *label, int inset, int on, const struct panel_font *f)
 {
-    int step_w = row_h, gap = pad / 2;
-    int m0 = pad, m1 = m0 + step_w, p1 = pw - pad, p0 = p1 - step_w;
-    int t0 = m1 + gap, t1 = p0 - gap;
-    int hover_m = cc_add_hit(cc, m0, y, m1, y + row_h, minus_k, 0);
-    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, m0, y, m1, y + row_h, "-", 0, 0, hover_m, f);
+    int lit = cc_add_hit(v->cc, x0, y0, x1, y1, kind, index) || on;
+    cc_draw_btn(v, x0, y0, x1, y1, label, inset, lit, f);
+    return lit;
+}
 
-    int hover_s = cc_add_hit(cc, t0, y, t1, y + row_h, slider_k, 0);
-    if (track_x0) *track_x0 = t0;
-    if (track_x1) *track_x1 = t1;
-    if (px && t1 > t0) {
+static void cc_draw_slider_row(const struct cc_canvas *v, int y, int row_h, int pct, int muted,
+                               enum cc_hit_kind minus_k, enum cc_hit_kind slider_k, enum cc_hit_kind plus_k,
+                               int *track_x0, int *track_x1)
+{
+    int gap = v->pad / 2, m1 = v->pad + row_h, p1 = v->pw - v->pad, p0 = p1 - row_h;
+    int t0 = m1 + gap, t1 = p0 - gap;
+    cc_button(v, v->pad, y, m1, y + row_h, minus_k, 0, "-", 0, 0, v->fb);
+
+    int hovered = cc_add_hit(v->cc, t0, y, t1, y + row_h, slider_k, 0);
+    *track_x0 = t0;
+    *track_x1 = t1;
+    if (t1 > t0) {
         uint32_t track_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
         uint32_t fill_c = muted ? theme_argb(THEME_DIM, 0xFF687890u)
                                 : theme_argb(THEME_ACCENT, 0xFF46669Au);
         uint32_t border = theme_argb(THEME_BORDER, 0xFF3A4C68u);
-        uint32_t knob_c = hover_s ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu)
-                                                 : theme_argb(THEME_FG, 0xFFD0D0D0u);
+        uint32_t knob_c = hovered ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu)
+                                  : theme_argb(THEME_FG, 0xFFD0D0D0u);
         int bar_h = row_h / 2, by = y + (row_h - bar_h) / 2;
-        panel_fill(px, bw, bh, stride, ox + t0, oy + by, t1 - t0, bar_h, track_bg);
+        cc_fill(v, t0, by, t1 - t0, bar_h, track_bg);
         int fill_w = (t1 - t0) * base_clamp(pct, 0, 100) / 100;
-        if (fill_w > 0) panel_fill(px, bw, bh, stride, ox + t0, oy + by, fill_w, bar_h, fill_c);
-        panel_fill(px, bw, bh, stride, ox + t0, oy + by, t1 - t0, 1, border);
-        panel_fill(px, bw, bh, stride, ox + t0, oy + by + bar_h - 1, t1 - t0, 1, border);
+        cc_fill(v, t0, by, fill_w, bar_h, fill_c);
+        cc_fill(v, t0, by, t1 - t0, 1, border);
+        cc_fill(v, t0, by + bar_h - 1, t1 - t0, 1, border);
         int knob_w = row_h / 4 > 4 ? row_h / 4 : 4;
         int kx = base_clamp(t0 + fill_w - knob_w / 2, t0, t1 - knob_w);
-        panel_fill(px, bw, bh, stride, ox + kx, oy + y + row_h / 6, knob_w, row_h * 2 / 3, knob_c);
+        cc_fill(v, kx, y + row_h / 6, knob_w, row_h * 2 / 3, knob_c);
     }
 
-    int hover_p = cc_add_hit(cc, p0, y, p1, y + row_h, plus_k, 0);
-    if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, p0, y, p1, y + row_h, "+", 0, 0, hover_p, f);
+    cc_button(v, p0, y, p1, y + row_h, plus_k, 0, "+", 0, 0, v->fb);
 }
 
 struct cc_grid_item { uint32_t mask; int available; struct cc_btn_item button; };
 
-static int cc_draw_grid(struct cc_state *cc, uint32_t *px, int bw, int bh, int stride,
-                        int ox, int oy, int pw, int pad, int y, int max_y, int btn_h, int gap, int max_cols,
-                        const struct cc_grid_item *items, size_t n, const struct panel_font *f, int *sections)
+static int cc_draw_grid(const struct cc_canvas *v, int y, int btn_h, int gap, int max_cols,
+                        const struct cc_grid_item *items, size_t n, int *sections)
 {
     struct cc_btn_item visible[CC_HITS_MAX];
     int count = 0;
     for (size_t i = 0; i < n; i++)
-        if (items[i].available && (cc->items_mask & items[i].mask)) visible[count++] = items[i].button;
-    if (!count || y + btn_h > max_y) return y;
+        if (items[i].available && (v->cc->items_mask & items[i].mask)) visible[count++] = items[i].button;
+    if (!count || y + btn_h > v->bottom) return y;
     (*sections)++;
-    int row_w = pw - 2 * pad, bgap = gap / 2 > 2 ? gap / 2 : 2;
+    int row_w = v->pw - 2 * v->pad, bgap = gap / 2 > 2 ? gap / 2 : 2;
     int rows = (count + max_cols - 1) / max_cols;
     int idx = 0;
     for (int r = 0; r < rows; r++) {
-        if (y + btn_h > max_y) break;
+        if (y + btn_h > v->bottom) break;
         int rem = count - idx;
         int cols = rem < max_cols ? rem : max_cols;
         int tw = (row_w - bgap * (cols - 1)) / cols;
         for (int c = 0; c < cols; c++, idx++) {
-            int bx0 = pad + c * (tw + bgap);
-            int bx1 = c == cols - 1 ? pw - pad : bx0 + tw;
-            int hovered = cc_add_hit(cc, bx0, y, bx1, y + btn_h, visible[idx].kind, 0);
-            if (px) cc_draw_btn(px, bw, bh, stride, ox, oy, bx0, y, bx1, y + btn_h,
-                                visible[idx].label, 0, visible[idx].on, hovered, f);
+            int bx0 = v->pad + c * (tw + bgap);
+            int bx1 = c == cols - 1 ? v->pw - v->pad : bx0 + tw;
+            cc_button(v, bx0, y, bx1, y + btn_h, visible[idx].kind, 0, visible[idx].label, 0, visible[idx].on, v->f);
         }
         y += btn_h + (r + 1 < rows ? bgap : gap);
     }
@@ -284,27 +300,26 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
              int ox, int oy, int panel_w, int panel_h, uint32_t s120)
 {
     if (!cc || panel_w <= 0 || panel_h <= 0) return 0;
-    int row_px = text_px((s120 > 0 ? s120 : 120) / 120.0);
-    const struct panel_font *f = panel_font(row_px, 0);
-    const struct panel_font *fb = panel_font(row_px, 1);
-    int cw = 0, ch = row_px;
-    if (f) panel_font_size(f, &cw, &ch);
-    uint32_t bg = theme_argb(THEME_PANEL, 0xFF203048u);
+    int row_px = text_px((s120 > 0 ? s120 : 120) / 120.0), cw = 0, pad = cc_px(10, s120);
+    struct cc_canvas v = {
+        .cc = cc, .px = px, .bw = buf_w, .bh = buf_h, .stride = stride, .ox = ox, .oy = oy,
+        .pw = panel_w, .pad = pad, .bottom = panel_h - pad, .ch = row_px, .bg = theme_argb(THEME_PANEL, 0xFF203048u),
+        .f = panel_font(row_px, 0), .fb = panel_font(row_px, 1),
+    };
+    if (v.f) panel_font_size(v.f, &cw, &v.ch);
+    if (!v.fb) v.fb = v.f;
     uint32_t fg = theme_argb(THEME_FG, 0xFFD0D0D0u);
     uint32_t dim = theme_argb(THEME_DIM, 0xFF9BAAB8u);
     uint32_t accent_t = theme_argb(THEME_ACCENT_TEXT, 0xFFB8D8FFu);
     uint32_t border = theme_argb(THEME_BORDER, 0xFF3A4C68u);
 
-    if (px) {
-        panel_fill(px, buf_w, buf_h, stride, ox, oy, panel_w, panel_h, bg);
-        panel_outline(px, buf_w, buf_h, stride, ox, oy, panel_w, panel_h, 2, border);
-    }
+    cc_fill(&v, 0, 0, panel_w, panel_h, v.bg);
+    if (px) panel_outline(px, buf_w, buf_h, stride, ox, oy, panel_w, panel_h, 2, border);
 
     cc->nhits = 0;
     cc->vol_track_x0 = cc->vol_track_x1 = 0;
     cc->bri_track_x0 = cc->bri_track_x1 = 0;
 
-    int pad = cc_px(10, s120);
     int gap = cc_px(8, s120);
     int bgap = gap / 2 > 2 ? gap / 2 : 2;
     int title_h = cc_px(30, s120);
@@ -313,85 +328,57 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
     int btn_h = cc_px(38, s120);
     int bt_row_h = cc_px(34, s120);
     int sink_row_h = cc_px(30, s120);
-    int y = pad;
-    char lbl[96];
+    int y = pad, right = panel_w - pad;
 
     /* Header row: title + [Edit] + [X]. */
-    int close_w = title_h;
-    int close_x0 = panel_w - pad - close_w;
-    int right_edge = close_x0;
+    int close_x0 = right - title_h;
+    int title_x1 = close_x0;
     if (cc->host.can_tools) {
-        int edit_w = cc_px(64, s120);
-        int edit_x0 = close_x0 - gap / 2 - edit_w;
-        int hover_edit = cc_add_hit(cc, edit_x0, y, edit_x0 + edit_w, y + title_h, CC_HIT_EDIT, 0);
-        if (px) cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, edit_x0, y, edit_x0 + edit_w, y + title_h,
-                            _("Edit"), 0, 0, hover_edit, f);
-        right_edge = edit_x0 - gap / 2;
+        int edit_x1 = close_x0 - gap / 2, edit_x0 = edit_x1 - cc_px(64, s120);
+        cc_button(&v, edit_x0, y, edit_x1, y + title_h, CC_HIT_EDIT, 0, _("Edit"), 0, 0, v.f);
+        title_x1 = edit_x0 - gap / 2;
     }
-    {
-        int hover_close = cc_add_hit(cc, close_x0, y, close_x0 + close_w, y + title_h, CC_HIT_CLOSE, 0);
-        if (px) cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, close_x0, y, close_x0 + close_w, y + title_h,
-                            "X", 0, 0, hover_close, fb ? fb : f);
-    }
-    if (px) {
-        char fit[64];
-        int avail = right_edge - pad;
-        panel_text_fit(fit, sizeof fit, _("Control Center"), avail > 0 ? avail : 0, fb ? fb : f);
-        panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (title_h - ch) / 2, fit, accent_t, bg, fb ? fb : f);
-        panel_fill(px, buf_w, buf_h, stride, ox + pad, oy + y + title_h + gap / 2, panel_w - 2 * pad, 1, border);
-    }
+    cc_button(&v, close_x0, y, right, y + title_h, CC_HIT_CLOSE, 0, "X", 0, 0, v.fb);
+    cc_text(&v, y, title_h, _("Control Center"), title_x1 - pad, accent_t, v.fb);
+    cc_fill(&v, pad, y + title_h + gap / 2, right - pad, 1, border);
     y += title_h + gap;
 
     int sections = 0;
-    if ((cc->items_mask & CC_ITEM_VOLUME) && cc->have_vol && y + hdr_h + slider_h <= panel_h - pad) {
-        int mw = cc_px(72, s120);
-        int mute_x0 = panel_w - pad - mw;
-        int hover_mute = cc_add_hit(cc, mute_x0, y, panel_w - pad, y + hdr_h, CC_HIT_VOL_MUTE, 0);
-        if (px) {
-            cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, mute_x0, y, panel_w - pad, y + hdr_h,
-                        cc->vol_muted ? _("Unmute") : _("Mute"), 0, cc->vol_muted, hover_mute, f);
-            char vol_lbl[192], fit[192];
-            if (cc->sink_count == 1 && cc->vol_sink_label[0]) {
-                if (cc->vol_muted) snprintf(vol_lbl, sizeof vol_lbl, _("Volume Muted · %s"), cc->vol_sink_label);
-                else snprintf(vol_lbl, sizeof vol_lbl, _("Volume %d%% · %s"), cc->vol_pct, cc->vol_sink_label);
-            } else {
-                if (cc->vol_muted) snprintf(vol_lbl, sizeof vol_lbl, "%s", _("Volume Muted"));
-                else snprintf(vol_lbl, sizeof vol_lbl, _("Volume %d%%"), cc->vol_pct);
-            }
-            int avail = mute_x0 - pad - gap / 2;
-            panel_text_fit(fit, sizeof fit, vol_lbl, avail > 0 ? avail : 0, fb ? fb : f);
-            panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (hdr_h - ch) / 2, fit, fg, bg, fb ? fb : f);
+    if ((cc->items_mask & CC_ITEM_VOLUME) && cc->have_vol && y + hdr_h + slider_h <= v.bottom) {
+        int mute_x0 = right - cc_px(72, s120);
+        char vol_lbl[192];
+        if (cc->sink_count == 1 && cc->vol_sink_label[0]) {
+            if (cc->vol_muted) snprintf(vol_lbl, sizeof vol_lbl, _("Volume Muted · %s"), cc->vol_sink_label);
+            else snprintf(vol_lbl, sizeof vol_lbl, _("Volume %d%% · %s"), cc->vol_pct, cc->vol_sink_label);
+        } else {
+            if (cc->vol_muted) snprintf(vol_lbl, sizeof vol_lbl, "%s", _("Volume Muted"));
+            else snprintf(vol_lbl, sizeof vol_lbl, _("Volume %d%%"), cc->vol_pct);
         }
+        cc_button(&v, mute_x0, y, right, y + hdr_h, CC_HIT_VOL_MUTE, 0,
+                  cc->vol_muted ? _("Unmute") : _("Mute"), 0, cc->vol_muted, v.f);
+        cc_text(&v, y, hdr_h, vol_lbl, mute_x0 - pad - gap / 2, fg, v.fb);
         y += hdr_h;
-        cc_draw_slider_row(cc, px, buf_w, buf_h, stride, ox, oy, panel_w, pad, y, slider_h,
-                           cc->vol_pct, cc->vol_muted,
-                           CC_HIT_VOL_MINUS, CC_HIT_VOL_SLIDER, CC_HIT_VOL_PLUS,
-                           &cc->vol_track_x0, &cc->vol_track_x1, fb ? fb : f);
+        cc_draw_slider_row(&v, y, slider_h, cc->vol_pct, cc->vol_muted,
+                           CC_HIT_VOL_MINUS, CC_HIT_VOL_SLIDER, CC_HIT_VOL_PLUS, &cc->vol_track_x0, &cc->vol_track_x1);
         y += slider_h;
-        if (cc->sink_count > 1 && y + bgap + bt_row_h <= panel_h - pad) {
+        if (cc->sink_count > 1 && y + bgap + bt_row_h <= v.bottom) {
             /* The output picker: collapsed to the current output, it opens the
              * list of outputs with the current one marked (GNOME's quick
              * settings output menu); a choice switches and closes the list. */
             int chev = cc_px(24, s120), half = cc_px(4, s120);
             y += bgap;
-            int hovered = cc_add_hit(cc, pad, y, panel_w - pad, y + bt_row_h, CC_HIT_AUDIO_TOGGLE, 0);
-            if (px) {
-                int on = cc->sink_open || hovered;
-                cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, pad, y, panel_w - pad, y + bt_row_h,
-                            cc->vol_sink_label[0] ? cc->vol_sink_label : _("Output"), chev, on, 0, f);
-                for (int r = 0; r <= half; r++) { /* pointing down when closed, up when open */
-                    int tw = 2 * (cc->sink_open ? r : half - r) + 1;
-                    panel_fill(px, buf_w, buf_h, stride, ox + panel_w - pad - (chev + tw) / 2,
-                               oy + y + (bt_row_h - half) / 2 + r, tw, 1,
-                               on ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : fg);
-                }
+            int lit = cc_button(&v, pad, y, right, y + bt_row_h, CC_HIT_AUDIO_TOGGLE, 0,
+                                cc->vol_sink_label[0] ? cc->vol_sink_label : _("Output"), chev, cc->sink_open, v.f);
+            for (int r = 0; r <= half; r++) { /* pointing down when closed, up when open */
+                int tw = 2 * (cc->sink_open ? r : half - r) + 1;
+                cc_fill(&v, right - (chev + tw) / 2, y + (bt_row_h - half) / 2 + r, tw, 1,
+                        lit ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : fg);
             }
             y += bt_row_h;
-            for (int i = 0; cc->sink_open && i < cc->sink_count && y + sink_row_h <= panel_h - pad; i++) {
+            for (int i = 0; cc->sink_open && i < cc->sink_count && y + sink_row_h <= v.bottom; i++) {
                 const struct base_audio_sink *s = &cc->audio_sinks[i];
-                int hovered = cc_add_hit(cc, pad, y, panel_w - pad, y + sink_row_h, CC_HIT_AUDIO_SINK, i);
-                if (px) cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, pad, y, panel_w - pad, y + sink_row_h,
-                                    s->label[0] ? s->label : s->name, chev, s->is_default, hovered, f);
+                cc_button(&v, pad, y, right, y + sink_row_h, CC_HIT_AUDIO_SINK, i,
+                          s->label[0] ? s->label : s->name, chev, s->is_default, v.f);
                 y += sink_row_h;
             }
         }
@@ -399,16 +386,13 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
         sections++;
     }
 
-    if ((cc->items_mask & CC_ITEM_BRIGHTNESS) && cc->have_bri && y + hdr_h + slider_h <= panel_h - pad) {
-        if (px) {
-            snprintf(lbl, sizeof lbl, _("Brightness %d%%"), cc->bri_pct);
-            panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (hdr_h - ch) / 2, lbl, fg, bg, fb ? fb : f);
-        }
+    if ((cc->items_mask & CC_ITEM_BRIGHTNESS) && cc->have_bri && y + hdr_h + slider_h <= v.bottom) {
+        char bri_lbl[96];
+        snprintf(bri_lbl, sizeof bri_lbl, _("Brightness %d%%"), cc->bri_pct);
+        cc_text(&v, y, hdr_h, bri_lbl, INT_MAX, fg, v.fb);
         y += hdr_h;
-        cc_draw_slider_row(cc, px, buf_w, buf_h, stride, ox, oy, panel_w, pad, y, slider_h,
-                           cc->bri_pct, 0,
-                           CC_HIT_BRI_MINUS, CC_HIT_BRI_SLIDER, CC_HIT_BRI_PLUS,
-                           &cc->bri_track_x0, &cc->bri_track_x1, fb ? fb : f);
+        cc_draw_slider_row(&v, y, slider_h, cc->bri_pct, 0,
+                           CC_HIT_BRI_MINUS, CC_HIT_BRI_SLIDER, CC_HIT_BRI_PLUS, &cc->bri_track_x0, &cc->bri_track_x1);
         y += slider_h + gap;
         sections++;
     }
@@ -419,27 +403,20 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
         { CC_ITEM_TABLET, cc->tablet_capable, { cc->tablet_on ? _("Tablet on") : _("Tablet off"), CC_HIT_TOGGLE_TABLET, cc->tablet_on } },
         { CC_ITEM_OSK, cc->host.osk_available || cc->host.osk_open, { cc->host.osk_open ? _("OSK on") : _("OSK off"), CC_HIT_TOGGLE_OSK, cc->host.osk_open } },
         { CC_ITEM_BT, cc->bt_pwr >= 0, { cc->bt_pwr ? _("BT on") : _("BT off"), CC_HIT_TOGGLE_BT, cc->bt_pwr > 0 } },
+        { CC_ITEM_AWAKE, 1, { cc->awake_on ? _("Awake on") : _("Keep awake"), CC_HIT_TOGGLE_AWAKE, cc->awake_on } },
     };
-    y = cc_draw_grid(cc, px, buf_w, buf_h, stride, ox, oy, panel_w, pad, y, panel_h - pad, btn_h, gap, 3,
-                     toggles, sizeof toggles / sizeof *toggles, f, &sections);
+    y = cc_draw_grid(&v, y, btn_h, gap, 3, toggles, sizeof toggles / sizeof *toggles, &sections);
 
-    if ((cc->items_mask & CC_ITEM_BT) && cc->bt_count > 0 && y + hdr_h + bt_row_h <= panel_h - pad) {
-        if (px) panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (hdr_h - ch) / 2,
-                           _("Bluetooth"), accent_t, bg, fb ? fb : f);
+    if ((cc->items_mask & CC_ITEM_BT) && cc->bt_count > 0 && y + hdr_h + bt_row_h <= v.bottom) {
+        cc_text(&v, y, hdr_h, _("Bluetooth"), INT_MAX, accent_t, v.fb);
         y += hdr_h;
-        int act_w = cc_px(96, s120);
-        for (int i = 0; i < cc->bt_count && y + bt_row_h <= panel_h - pad; i++) {
+        int act_x0 = right - cc_px(96, s120);
+        for (int i = 0; i < cc->bt_count && y + bt_row_h <= v.bottom; i++) {
             const struct base_bt_device *d = &cc->bt_devs[i];
-            int hovered = cc_add_hit(cc, pad, y, panel_w - pad, y + bt_row_h, CC_HIT_BT_DEVICE, i);
-            if (px) {
-                char fit[64];
-                int name_w = panel_w - 2 * pad - act_w - gap;
-                panel_text_fit(fit, sizeof fit, d->name[0] ? d->name : d->path, name_w > 0 ? name_w : 0, f);
-                panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (bt_row_h - ch) / 2, fit, fg, bg, f);
-                cc_draw_btn(px, buf_w, buf_h, stride, ox, oy, panel_w - pad - act_w, y, panel_w - pad, y + bt_row_h,
-                            d->connected ? _("Disconnect") : _("Connect"), 0, d->connected,
-                            hovered, f);
-            }
+            int hovered = cc_add_hit(cc, pad, y, right, y + bt_row_h, CC_HIT_BT_DEVICE, i);
+            cc_text(&v, y, bt_row_h, d->name[0] ? d->name : d->path, act_x0 - pad - gap, fg, v.f);
+            cc_draw_btn(&v, act_x0, y, right, y + bt_row_h,
+                        d->connected ? _("Disconnect") : _("Connect"), 0, d->connected || hovered, v.f);
             y += bt_row_h + gap / 2;
         }
         y += gap / 2;
@@ -455,16 +432,13 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
         { CC_ITEM_NET, cc->host.can_tools, { _("Net"), CC_HIT_TOOL_NET, 0 } },
         { CC_ITEM_SETTINGS, cc->host.can_tools, { _("Settings"), CC_HIT_TOOL_SETTINGS, 0 } },
     };
-    y = cc_draw_grid(cc, px, buf_w, buf_h, stride, ox, oy, panel_w, pad, y, panel_h - pad, btn_h, gap, 4,
-                     actions, sizeof actions / sizeof *actions, f, &sections);
+    y = cc_draw_grid(&v, y, btn_h, gap, 4, actions, sizeof actions / sizeof *actions, &sections);
 
-    if (!sections && px && y + hdr_h <= panel_h - pad) {
-        char fit[96];
-        panel_text_fit(fit, sizeof fit, _("No controls enabled. Select Edit to configure."),
-                       panel_w - 2 * pad, f);
-        panel_text(px, buf_w, buf_h, stride, ox + pad, oy + y + (hdr_h - ch) / 2, fit, dim, bg, f);
+    if (!sections) {
+        if (y + hdr_h <= v.bottom)
+            cc_text(&v, y, hdr_h, _("No controls enabled. Select Edit to configure."), right - pad, dim, v.f);
+        y += hdr_h + gap;
     }
-    if (!sections) y += hdr_h + gap;
     return y + pad - gap; /* the trailing gap gives way to the bottom pad */
 }
 
@@ -527,6 +501,7 @@ int cc_pointer(struct cc_state *cc, enum cc_pointer_ev ev, int px, int py)
         [CC_HIT_CLOSE] = CC_ACT_CLOSE,
         [CC_HIT_EDIT] = CC_ACT_TOOL_EDIT,
         [CC_HIT_TOGGLE_TABLET] = CC_ACT_TABLET_TOGGLE,
+        [CC_HIT_TOGGLE_AWAKE] = CC_ACT_AWAKE_TOGGLE,
         [CC_HIT_TOGGLE_OSK] = CC_ACT_OSK_TOGGLE,
         [CC_HIT_ACT_LOCK] = CC_ACT_LOCK,
         [CC_HIT_ACT_HOME] = CC_ACT_HOME,

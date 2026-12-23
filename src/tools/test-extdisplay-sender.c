@@ -413,7 +413,14 @@ static void serve(struct server *s)
             fail(s, "wrong authenticated credential");
         else {
             if (s->scenario == PEER) base_copy_z(s->identity, sizeof s->identity, SSL_get_psk_identity(ssl));
-            if (exchange(s, ssl) == 0) (void)SSL_shutdown(ssl);
+            if (exchange(s, ssl) == 0) {
+                /* Closed as the broker closes: what the sender still writes is read
+                 * first, for a close with data unread resets the connection under a
+                 * sender in the middle of a frame. */
+                char rest[16384];
+                (void)SSL_shutdown(ssl);
+                while (wait_event(&s->deadline, fd, POLLIN) == 0 && read(fd, rest, sizeof rest) > 0) {}
+            }
         }
     }
     SSL_free(ssl);

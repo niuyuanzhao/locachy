@@ -88,11 +88,6 @@ enum orient_transform {
     ORIENT_RIGHT_UP = 3,
 };
 
-enum accel_location {
-    ACCEL_LOC_DISPLAY = 0,
-    ACCEL_LOC_BASE = 1,
-};
-
 struct accel_vec3 {
     double x, y, z;
 };
@@ -100,7 +95,6 @@ struct accel_vec3 {
 struct accel_device {
     char path[PATH_MAX];
     char name[64];
-    enum accel_location location;
     struct accel_vec3 matrix[3];
     struct accel_vec3 scale;
 };
@@ -292,29 +286,25 @@ static int discover_accelerometer(struct accel_device *out)
         if (base_path_join(path, sizeof path, ORIENTATION_IIO_DIR, e->d_name) < 0 ||
             read_accel_raw(path, &raw) < 0) continue;
 
-        enum accel_location loc = ACCEL_LOC_DISPLAY;
+        int in_base = 0;
         char buf[64];
         for (int i = 0; i < 3; i++) {
             int ok = loc_src[i].is_udev
                 ? read_udev_property(path, e->d_name, loc_src[i].key, buf, sizeof buf)
                 : (base_read_attr(path, NULL, loc_src[i].key, buf, sizeof buf) == 0);
             if (!ok) continue;
-            if (loc_src[i].is_label) {
-                if (!strcmp(buf, "accel-display")) { loc = ACCEL_LOC_DISPLAY; break; }
-                if (!strcmp(buf, "accel-base")) { loc = ACCEL_LOC_BASE; break; }
-            } else {
-                if (!buf[0] || !strcmp(buf, "display") || !strcmp(buf, "lid")) { loc = ACCEL_LOC_DISPLAY; break; }
-                if (!strcmp(buf, "base")) { loc = ACCEL_LOC_BASE; break; }
-                fprintf(stderr, "orientation: %s: ignoring invalid %s %s '%s'\n",
-                        e->d_name, loc_src[i].is_udev ? "udev" : "sysfs", loc_src[i].key, buf);
-            }
+            in_base = !strcmp(buf, loc_src[i].is_label ? "accel-base" : "base");
+            if (in_base || !strcmp(buf, loc_src[i].is_label ? "accel-display" : "display")) break;
+            if (loc_src[i].is_label) continue;
+            if (!buf[0] || !strcmp(buf, "lid")) break;
+            fprintf(stderr, "orientation: %s: ignoring invalid %s %s '%s'\n",
+                    e->d_name, loc_src[i].is_udev ? "udev" : "sysfs", loc_src[i].key, buf);
         }
-        if (loc == ACCEL_LOC_BASE) continue;
+        if (in_base) continue;
         if (!found || strcmp(e->d_name, best.name) < 0) {
             memset(&best, 0, sizeof best);
             base_copy_z(best.path, sizeof best.path, path);
             base_copy_z(best.name, sizeof best.name, e->d_name);
-            best.location = loc;
             found = 1;
         }
     }
@@ -351,7 +341,7 @@ invalid_scale:
  * 3-sample componentwise median filter + settle state machine.
  * Single-sample axis spikes are rejected by the median
  * before matrix/angle evaluation; a new classified orientation is adopted
- * only once it holds continuously for settle_ms.
+ * only once it holds continuously for ORIENTATION_SETTLE_MS.
  */
 struct orient_filter {
     struct accel_vec3 ring[3];
@@ -360,15 +350,18 @@ struct orient_filter {
     enum orient_transform settled;
     enum orient_transform candidate;
     int64_t candidate_since_ms;
-    int settle_ms;
 };
 
-static void orient_filter_reset(struct orient_filter *f, int settle_ms)
+static void orient_filter_reset(struct orient_filter *f)
 {
     memset(f, 0, sizeof *f);
     f->settled = ORIENT_UNDEFINED;
     f->candidate = ORIENT_UNDEFINED;
-    f->settle_ms = settle_ms > 0 ? settle_ms : ORIENTATION_SETTLE_MS;
+}
+
+static double median3(double a, double b, double c)
+{
+    return fmax(fmin(a, b), fmin(fmax(a, b), c));
 }
 
 /*
@@ -386,20 +379,12 @@ static int orient_filter_step(struct orient_filter *f, const struct accel_vec3 m
     if (f->count < 3) f->count++;
     if (f->count < 3) return 0;
 
-    const double cols[3][3] = {
-        { f->ring[0].x, f->ring[1].x, f->ring[2].x },
-        { f->ring[0].y, f->ring[1].y, f->ring[2].y },
-        { f->ring[0].z, f->ring[1].z, f->ring[2].z },
+    const struct accel_vec3 *r = f->ring;
+    struct accel_vec3 v = {
+        median3(r[0].x, r[1].x, r[2].x),
+        median3(r[0].y, r[1].y, r[2].y),
+        median3(r[0].z, r[1].z, r[2].z),
     };
-    double med[3];
-    for (int i = 0; i < 3; i++) {
-        double a = cols[i][0], b = cols[i][1], c = cols[i][2], t;
-        if (a > b) { t = a; a = b; b = t; }
-        if (b > c) { t = b; b = c; c = t; }
-        if (a > b) { t = a; a = b; b = t; }
-        med[i] = b;
-    }
-    struct accel_vec3 v = { med[0], med[1], med[2] };
     apply_mount_matrix(m, &v);
 
     enum orient_transform next = orientation_calc(f->settled, v.x, v.y, v.z, scale);
@@ -413,7 +398,7 @@ static int orient_filter_step(struct orient_filter *f, const struct accel_vec3 m
         f->candidate_since_ms = now_ms;
         return 0;
     }
-    if (now_ms - f->candidate_since_ms < f->settle_ms)
+    if (now_ms - f->candidate_since_ms < ORIENTATION_SETTLE_MS)
         return 0;
 
     f->settled = next;
@@ -453,10 +438,9 @@ static enum orient_policy orientation_policy(void)
 
 static void on_watch_event(const struct inotify_event *ev, void *arg)
 {
-    const char *rc = strrchr(RC_CONF, '/'), *tab = strrchr(ORIENTATION_TABLET_STATE, '/');
     if ((ev->mask & (IN_Q_OVERFLOW | IN_IGNORED)) ||
-        (ev->len && (!strcmp(ev->name, rc ? rc + 1 : RC_CONF) ||
-                     !strcmp(ev->name, tab ? tab + 1 : ORIENTATION_TABLET_STATE))))
+        (ev->len && (!strcmp(ev->name, base_path_name(RC_CONF)) ||
+                     !strcmp(ev->name, base_path_name(ORIENTATION_TABLET_STATE)))))
         *(int *)arg = 1;
 }
 
@@ -489,7 +473,7 @@ int main(void)
     int active = 0;
     int applied_transform = ORIENT_UNDEFINED;
     struct orient_filter filter;
-    orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
+    orient_filter_reset(&filter);
 
     int check_policy = 1;
     int64_t next_sample_ms = 0;
@@ -511,7 +495,7 @@ int main(void)
                 } else {
                     active = 1;
                     applied_transform = monitor_runtime_transform(connector);
-                    orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
+                    orient_filter_reset(&filter);
                     filter.settled = applied_transform;
                     next_sample_ms = base_monotonic_ms();
                 }
@@ -519,10 +503,7 @@ int main(void)
                 int clear = policy == ORIENT_WAIT_TABLET &&
                             (active ? connector[0] != '\0' :
                              monitor_internal_connected(ORIENTATION_DRM_SYSFS, connector, sizeof connector));
-                if (active) {
-                    active = 0;
-                    orient_filter_reset(&filter, ORIENTATION_SETTLE_MS);
-                }
+                active = 0;
                 if (clear && write_runtime_transform(connector, ORIENT_UNDEFINED) == 0)
                     applied_transform = ORIENT_UNDEFINED;
             }

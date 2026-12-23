@@ -22,7 +22,7 @@
 | `vm_iso` | 绝对路径 | 安装光盘镜像（`cd0`），必须是普通文件（不能是目录或设备）；传给 `winmaint`；用于 `compute` 时拒绝。默认优先引导（`bootindex=1`），但由 `locachy-winiso` 提供的 Windows 镜像只在磁盘为空时优先引导。Windows 客户机未设置时，若有已核对的镜像，`locachy-winiso path windows` 会提供它（见 [WINISO.zh.md](WINISO.zh.md)）。 |
 | `vm_base` | 绝对路径 | `custom` 的只读基础镜像（`raw` 或 `qcow2`），首次启动时自动创建写时复制叠加层。 |
 | `vm_disk` | 绝对路径 | `custom` 直接读写使用的磁盘镜像（`raw` 或 `qcow2`）。 |
-| `vm_uefi` | `"0"`、`"1"` | 启用 OVMF UEFI 固件（仅 `custom`；`vm_os="windows"` 默认 `"1"`，`linux` 默认 `"0"`）。 |
+| `vm_uefi` | `"0"`、`"1"` | 启用 UEFI 固件，x86-64 上为 OVMF（仅 `custom`；`vm_os="windows"` 默认 `"1"`，`linux` 默认 `"0"`；ARM64 上两者都默认 `"1"`，见 [ARM64 宿主机](#arm64-宿主机)）。 |
 | `vm_tpm` | `"0"`、`"1"` | 通过 `swtpm` 模拟 TPM 2.0（仅 `custom`；`windows` 且已安装 `swtpm` 时默认 `"1"`，否则 `"0"`）。 |
 | `vm_share_home` | `"0"`、`"1"` | 通过 `virtiofs` 将 uid 1000 的整个主目录共享给客户机，挂载标签 `home`（仅 `custom`；默认 `"0"`）。 |
 | `vm_virtio_iso` | 绝对路径 | 第二张只读光盘镜像（`cd1`），例如 `virtio-win.iso`（`custom`），必须是普通文件；在 `winmaint` 下则传给 `--virtio-iso` 用于整理驱动。Windows 客户机未设置时，若已安装软件包，会取 `locachy-winiso path virtio-win` 提供的镜像。有 virtio-win 时，驱动（`viostor`、`NetKVM`）还会整理进 `drivers.img` 的 `$WinPEDriver$` 目录，并以 `usb-storage,drive=drv0,bus=xhci.0,removable=on` 挂载；标记为可移动设备后，Windows 安装程序会自动搜索其中的 `$WinPEDriver$` 并加载驱动。 |
@@ -141,6 +141,17 @@ Home 中的运行状态，以及 `labwc-control` 的切换、关闭、焦点跟�
 - `vm_os="windows"` 下禁止使用 `vm_gpu="gl"`（`virtio-vga-gl` / virgl）。
 - 裸机双启动维护用 Windows（`vm_kind="winmaint"`）的设计与防护机制见 [WINMAINT.zh.md](WINMAINT.zh.md)。
 
+## ARM64 宿主机
+
+虚拟机应用运行的是与宿主机同一架构的客户机。在 ARM64 上，就是用 `qemu-system-aarch64` 运行 ARM64 客户机，QEMU 的机器类型为 `virt`。这种机器没有 BIOS，也没有 PC 自带的那些设备。本页其他地方写的 QEMU 参数都以 x86-64 宿主机为准，ARM64 上的不同之处如下。目前还没有在 ARM64 宿主机上实际运行过虚拟机应用。
+
+- **固件**：所有客户机都通过 UEFI 启动，所以 `vm_uefi` 不设置时就是 `"1"`。设为 `"0"` 时仍然通过 UEFI 启动，只是不保存 UEFI 变量。固件先按 QEMU 的固件描述文件查找（`/etc/qemu/firmware`、`/usr/share/qemu/firmware`），再到 `/usr/share/edk2/aarch64` 和 `/usr/share/AAVMF` 里找。没有哪个可选组件会安装它。缺少固件时，虚拟机会被拒绝启动，并提示 `UEFI firmware (edk2) for aarch64 virtual machines is not installed`。
+- **CPU**：有 KVM 时用 `host`，Windows 客户机也一样（不带 Hyper-V 标志）；没有 KVM 时用 `cortex-a57`。从不使用 `smm=on`。
+- **显示与输入**：`vm_gpu="2d"` 对应 `virtio-gpu-pci`，`"gl"` 对应 `virtio-gpu-gl-pci`。除 USB 指针设备（`usb-tablet`）外，还会加一个 USB 键盘（`usb-kbd`）。
+- **磁盘**：`vm_disk_bus="sata"` 的磁盘和所有光盘都接在 `virtio-scsi-pci` 控制器上，Windows 需要另装驱动才能使用它。`virtio` 和 `nvme` 与 x86-64 上相同。
+- **TPM**：设备为 `tpm-tis-device`。
+- **Windows**：不能使用 `vm_kind="winmaint"`（见 [ARCHITECTURES.zh.md](ARCHITECTURES.zh.md)）。`locachy-winiso` 只下载并提供 x64 镜像，它在 ARM64 上无法启动：请把 `vm_iso` 设为 ARM64 版镜像。
+
 ## 配置示例
 
 基于只读基础镜像的 Linux 桌面虚拟机：
@@ -178,14 +189,14 @@ network="1"
 - `LOCACHY_WINMAINT_TOOL`：覆盖 `/usr/local/bin/locachy-winmaint`
 - `LOCACHY_COMPUTE_TOOL`：覆盖 `/usr/local/bin/locachy-compute`
 - `LOCACHY_VM_STATE`：重定向 `/var/lib/locachy/vms`
-- `LOCACHY_QEMU_BIN`：覆盖 `qemu-system-x86_64`
+- `LOCACHY_QEMU_BIN`：覆盖本机架构的 QEMU（`qemu-system-x86_64`，ARM64 上为 `qemu-system-aarch64`）
 - `LOCACHY_VIRTIOFSD`：覆盖 `virtiofsd`
 - `LOCACHY_SWTPM`：覆盖 `swtpm`
 - `LOCACHY_WINISO_TOOL`：覆盖 `/usr/local/bin/locachy-winiso`
 
 ## 测试覆盖范围与需在实机上确认的部分
 
-自动化测试脚本为 `src/tools/test-app-vm.sh`。它在 Linux 上以普通用户身份运行，处于独立的用户与挂载命名空间中，用 cgroup 夹具文件、模拟 QMP 的替身代替 QEMU，`swtpm`、`virtiofsd` 和启动器也用替身。叠加盘用真实的 `qemu-img` 创建；`/dev/kvm` 可用时，还会让真实的 `qemu-system-x86_64` 接受实际参数并通过 QMP 控制它。覆盖内容：拒绝未知键和用错类型的键、路径与 ISO 检查、Linux、Windows、SDL 与 GTK 虚拟机的启动参数、窗口标签与 `window-close=off`、冻结/恢复/停止的顺序、辅助进程启动失败、Windows 客户机在有无 virtio-win 时的默认值（写入配置，显式设置优先），以及由 `locachy-winiso` 提供的镜像。
+自动化测试脚本为 `src/tools/test-app-vm.sh`。它在 Linux 上以普通用户身份运行，处于独立的用户与挂载命名空间中，用普通文件模拟 cgroup，用一个模拟的 QMP 服务代替 QEMU，`swtpm`、`virtiofsd` 和启动器也用模拟程序代替。叠加盘用真实的 `qemu-img` 创建；`/dev/kvm` 可用时，还会让本机架构的 QEMU（`qemu-system-x86_64`；ARM64 上为 `qemu-system-aarch64`，并且要装有客户机用的 UEFI 固件）接受实际参数，并通过 QMP 控制它。覆盖内容：拒绝未知键和用错类型的键、路径与 ISO 检查、Linux、Windows、SDL 与 GTK 虚拟机的启动参数、窗口标签与 `window-close=off`、冻结/恢复/停止的顺序、辅助进程启动失败、Windows 客户机在有无 virtio-win 时的默认值（写入配置，显式设置优先），以及由 `locachy-winiso` 提供的镜像。
 
 只能在实机上确认的部分：`labwc` 中的 QEMU GTK 窗口本身（包括关闭窗口的效果）、真实的 `virtiofsd` 守护进程与客户机挂载、真实的 `swtpm`、`vm_gpu="gl"`（virgl）、磁盘与网络吞吐、装上 virtio 驱动的 Windows 安装过程，以及真实宿主机 root 下降权到 uid 1000（测试以普通用户运行，降权只在参数拼装层面检查）。
 

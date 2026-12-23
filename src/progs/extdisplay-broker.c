@@ -74,16 +74,19 @@
 /* While waiting for thunderbolt-net carrier (IFF_LOWER_UP), Linux's tbnet
  * stops sending TBIP_LOGIN after a remote logout, a DMA/HopID setup failure,
  * or 60 failed attempts until the interface is bounced DOWN -> UP
- * (tbnet_stop -> tbnet_open). Re-kick periodically with bounded backoff. */
+ * (tbnet_stop -> tbnet_open). Re-kick periodically with bounded backoff.
+ * The broker's own test shortens these and a pairing window (extdisplay-pair.h)
+ * together. */
 #ifdef EXTDISPLAY_BROKER_TEST_CARRIER_KICK_MS
 #define BROKER_CARRIER_KICK_MS EXTDISPLAY_BROKER_TEST_CARRIER_KICK_MS
+#define BROKER_CARRIER_BOUNCE_MS EXTDISPLAY_BROKER_TEST_CARRIER_BOUNCE_MS
+#define LAN_REFRESH_MS EXTDISPLAY_BROKER_TEST_REFRESH_MS
+#define BROKER_PAIR_SECONDS EXTDISPLAY_BROKER_TEST_PAIR_SECONDS
 #else
 #define BROKER_CARRIER_KICK_MS 10000LL
-#endif
-#ifdef EXTDISPLAY_BROKER_TEST_CARRIER_BOUNCE_MS
-#define BROKER_CARRIER_BOUNCE_MS EXTDISPLAY_BROKER_TEST_CARRIER_BOUNCE_MS
-#else
 #define BROKER_CARRIER_BOUNCE_MS 500LL
+#define LAN_REFRESH_MS 20000LL
+#define BROKER_PAIR_SECONDS EXTDISPLAY_PAIR_SECONDS
 #endif
 /* Each bounce makes the Mac see a fresh ThunderboltIP login, which can take the
  * shared port from another healthy peer; a peer that stays silent gets this
@@ -109,11 +112,6 @@ struct lobby_slot {
     char guest[EXTDISPLAY_BROKER_HOST_NAME]; /* the name it gave to remember */
 };
 
-#ifdef EXTDISPLAY_BROKER_TEST_REFRESH_MS
-#define LAN_REFRESH_MS EXTDISPLAY_BROKER_TEST_REFRESH_MS
-#else
-#define LAN_REFRESH_MS 20000LL
-#endif
 #define LAN_READY_MS 10000LL
 #define LAN_TIMEOUT_S 60
 #define NFT_MS 5000
@@ -151,27 +149,19 @@ static void tb_pm_scan(const char *dir_path, int need_config)
     DIR *dir = opendir(dir_path);
     if (!dir) return;
     for (struct dirent *e; tb_pm_count < TB_PM_MAX && (e = readdir(dir));) {
-        char path[PATH_MAX];
-        const char *p = e->d_name;
+        char path[PATH_MAX], value[16];
         if (need_config) {
             if (e->d_name[0] == '.') continue;
             int cn = snprintf(path, sizeof path, "%s/%s/config", dir_path, e->d_name);
             if (cn <= 0 || (size_t)cn >= sizeof path || access(path, F_OK) != 0) continue;
-        } else {
-            while (*p >= '0' && *p <= '9') p++;
-            if (p == e->d_name || strcmp(p, "-0") != 0) continue;
-        }
+        } else if (e->d_name[0] == '-' || strcmp(e->d_name + strspn(e->d_name, "0123456789"), "-0") != 0) continue;
+        if (base_read_attr(dir_path, e->d_name, "power/control", value, sizeof value) < 0 ||
+            strcmp(value, "auto") != 0) continue;
         int npath = snprintf(path, sizeof path, "%s/%s/power/control", dir_path, e->d_name);
         if (npath < 0 || (size_t)npath >= sizeof path) continue;
         int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
-        char buf[16];
-        ssize_t n = read(fd, buf, sizeof buf - 1);
-        if (n > 0) {
-            buf[n] = '\0';
-            while (n > 0 && strchr("\r\n ", buf[n - 1])) buf[--n] = '\0';
-        }
-        if (n <= 0 || strcmp(buf, "auto") != 0 || lseek(fd, 0, SEEK_SET) != 0 || write(fd, "on\n", 3) != 3) {
+        if (write(fd, "on\n", 3) != 3) {
             close(fd);
             continue;
         }
@@ -241,6 +231,7 @@ static void pump_failed(const char *reason);
 static int pair_close(const char *line, int republish);
 static int pair_offer(void);
 static int pairing_reply(const char *word, int slot, const char *arg);
+static void lan_finish(enum lan_state state, const char *why, int force);
 
 static void broker_log(const char *format, ...)
 {
@@ -448,21 +439,13 @@ static void lease_release(const char *error)
          * home_ns / nl_home, only detach our lease handle. If we were mid-bounce
          * during WAIT_CARRIER recovery, leave the link administratively UP. */
         if (restore_shared_up && L.nl_sess >= 0) (void)nl_link_set(L.nl_sess, L.sess_ifindex, 1);
-        L.nl_sess = -1;
-        L.sess_ns = -1;
         returned = 1;
     } else if (L.moved && L.nl_sess >= 0) {
-        struct link_info sess_info;
-        int found = nl_links(L.nl_sess, L.sess_ifindex, &sess_info, 1);
-        if (found < 0 && errno == ENODEV) {
-            /* The interface was torn down while leased. */
-            broker_log("%s vanished during the lease", L.name);
-            returned = 1;
-        } else if (found <= 0 || !same_device(&sess_info, L.id.address)) {
-            /* Never move a device that is not the one leased. */
-            broker_log("not returning %s: it is not the leased device any more", L.name);
-        } else {
-            int e = nl_link_move(L.nl_sess, L.sess_ifindex, home_ns, NULL);
+        struct link_info info;
+        int found = nl_links(L.nl_sess, L.sess_ifindex, &info, 1), e = found < 0 && errno == ENODEV ? -ENODEV : 1;
+        /* Never move a device that is not the one leased. */
+        if (found > 0 && same_device(&info, L.id.address)) {
+            e = nl_link_move(L.nl_sess, L.sess_ifindex, home_ns, NULL);
             if (e == -EEXIST) {
                 /* A device took the name meanwhile: the pattern gives a free one. */
                 char pattern[IFNAMSIZ];
@@ -472,15 +455,11 @@ static void lease_release(const char *error)
                 snprintf(pattern, sizeof pattern, "%.*s%%d", (int)n, L.name);
                 e = nl_link_move(L.nl_sess, L.sess_ifindex, home_ns, pattern);
             }
-            if (e == 0) {
-                returned = 1;
-            } else if (e == -ENODEV) {
-                broker_log("%s vanished during the lease", L.name);
-                returned = 1; /* nothing is left to return */
-            } else {
-                broker_log("cannot return %s (%s); it stays in its session namespace", L.name, strerror(-e));
-            }
         }
+        returned = !e || e == -ENODEV; /* a device torn down while leased leaves nothing to return */
+        if (e == -ENODEV) broker_log("%s vanished during the lease", L.name);
+        else if (e > 0) broker_log("not returning %s: it is not the leased device any more", L.name);
+        else if (e) broker_log("cannot return %s (%s); it stays in its session namespace", L.name, strerror(-e));
     }
     if (!L.shared) {
         if (L.nl_sess >= 0) close(L.nl_sess);
@@ -542,57 +521,46 @@ static struct json_object *read_private_json(const char *path)
  * only grows while it runs). */
 static void load_peers(void)
 {
-    if (is_private_dir(BROKER_PEERS_DIR)) {
-        char ppath[PATH_MAX];
-        snprintf(ppath, sizeof ppath, "%s/peers", BROKER_PEERS_DIR);
-        DIR *dir = is_private_dir(ppath) ? opendir(ppath) : NULL;
-        struct dirent *entry;
-        while (dir && (entry = readdir(dir)) && P.peers.peer_count < EXTDISPLAY_BROKER_MAX_PEERS) {
-            size_t len = strlen(entry->d_name);
-            char fpath[PATH_MAX];
-            if (entry->d_name[0] == '.' || len < 6 || strcmp(entry->d_name + len - 5, ".json") != 0 ||
-                (size_t)snprintf(fpath, sizeof fpath, "%s/%s", ppath, entry->d_name) >= sizeof fpath)
-                continue;
-            struct json_object *rec = read_private_json(fpath);
-            if (!rec) continue;
-            /* Validate per locachy_peers.py _validate_peer_record. */
-            static const char *const scopes_known[] = { "extdisplay", "compute", "hid", "camera" };
-            unsigned char *psk_key = P.peers.peers[P.peers.peer_count];
-            struct json_object *scopes = jobj_arr(rec, "scopes");
-            const char *peer_id = jobj_str_strict(rec, "peer_id"), *ident = jobj_str_strict(rec, "extdisplay_identity");
-            const char *psk_hex = jobj_str_strict(rec, "extdisplay_psk_hex"), *name = jobj_str_strict(rec, "name");
-            char want[EXTDISPLAY_BROKER_PEER_ID_MAX];
-            size_t id_len = peer_id ? strspn(peer_id, "0123456789abcdef") : 0;
-            int ok_rec = id_len >= 16 && id_len <= 32 && !peer_id[id_len] && jobj_int_range(rec, "version", 1, 1, NULL) == 0 &&
-                         ident && psk_hex && scopes && json_object_array_length(scopes) > 0 && extdisplay_pair_name_valid(name, 1);
-            for (int k = 0; ok_rec && k < P.peers.peer_count; k++)
-                if (!strcmp(P.hosts[k].id, peer_id)) ok_rec = 0;
-            int has_ext = 0;
-            for (size_t i = 0; ok_rec && i < json_object_array_length(scopes); i++) {
-                const char *sv = jobj_str_strict(json_object_array_get_idx(scopes, i), NULL);
-                if (!sv) { ok_rec = 0; break; }
-                int known = 0;
-                for (size_t k = 0; k < sizeof scopes_known / sizeof scopes_known[0]; k++)
-                    if (!strcmp(sv, scopes_known[k])) known = 1;
-                if (!known) ok_rec = 0;
-                if (!strcmp(sv, "extdisplay")) has_ext = 1;
-            }
-            if (ok_rec && has_ext &&
-                snprintf(want, sizeof want, "locachy-peer-%s", peer_id) < (int)sizeof want &&
-                strcmp(ident, want) == 0 &&
-                strspn(psk_hex, "0123456789abcdef") == 2 * EXTDISPLAY_BROKER_KEY_BYTES &&
-                base_hex_decode(psk_hex, psk_key, EXTDISPLAY_BROKER_KEY_BYTES) == 0) {
-                memcpy(P.hosts[P.peers.peer_count].name, name, strlen(name) + 1);
-                memcpy(P.hosts[P.peers.peer_count].id, peer_id, id_len + 1);
-                P.peers.peer_count++;
-            }
-            struct json_object *psk = jobj_get(rec, "extdisplay_psk_hex");
-            if (psk && json_object_is_type(psk, json_type_string))
-                OPENSSL_cleanse((void *)json_object_get_string(psk), (size_t)json_object_get_string_len(psk));
-            json_object_put(rec);
+    /* Validate per locachy_peers.py _validate_peer_record. */
+    static const char *const known_scopes[] = { "extdisplay", "compute", "hid", "camera" };
+    char records[PATH_MAX];
+    snprintf(records, sizeof records, "%s/peers", BROKER_PEERS_DIR);
+    DIR *dir = is_private_dir(BROKER_PEERS_DIR) && is_private_dir(records) ? opendir(records) : NULL;
+    for (struct dirent *entry; dir && P.peers.peer_count < EXTDISPLAY_BROKER_MAX_PEERS && (entry = readdir(dir));) {
+        size_t len = strlen(entry->d_name);
+        char path[PATH_MAX], want[EXTDISPLAY_BROKER_PEER_ID_MAX];
+        if (entry->d_name[0] == '.' || len < 6 || strcmp(entry->d_name + len - 5, ".json") != 0 ||
+            base_path_join(path, sizeof path, records, entry->d_name) < 0) continue;
+        struct json_object *rec = read_private_json(path);
+        if (!rec) continue;
+        int at = P.peers.peer_count, has_ext = 0;
+        struct json_object *scopes = jobj_arr(rec, "scopes");
+        const char *peer_id = jobj_str_strict(rec, "peer_id"), *ident = jobj_str_strict(rec, "extdisplay_identity");
+        const char *psk_hex = jobj_str_strict(rec, "extdisplay_psk_hex"), *name = jobj_str_strict(rec, "name");
+        size_t id_len = peer_id ? strspn(peer_id, "0123456789abcdef") : 0;
+        int ok = id_len >= 16 && id_len <= 32 && !peer_id[id_len] && jobj_int_range(rec, "version", 1, 1, NULL) == 0 &&
+                 ident && psk_hex && scopes && json_object_array_length(scopes) > 0 && extdisplay_pair_name_valid(name, 1);
+        for (int k = 0; ok && k < at; k++) ok = strcmp(P.hosts[k].id, peer_id) != 0;
+        for (size_t i = 0; ok && i < json_object_array_length(scopes); i++) {
+            const char *scope = jobj_str_strict(json_object_array_get_idx(scopes, i), NULL);
+            size_t k = 0;
+            while (scope && k < sizeof known_scopes / sizeof known_scopes[0] && strcmp(scope, known_scopes[k])) k++;
+            ok = scope && k < sizeof known_scopes / sizeof known_scopes[0];
+            has_ext |= !k;
         }
-        if (dir) closedir(dir);
+        if (ok && has_ext && snprintf(want, sizeof want, "locachy-peer-%s", peer_id) < (int)sizeof want &&
+            strcmp(ident, want) == 0 && strspn(psk_hex, "0123456789abcdef") == 2 * EXTDISPLAY_BROKER_KEY_BYTES &&
+            base_hex_decode(psk_hex, P.peers.peers[at], EXTDISPLAY_BROKER_KEY_BYTES) == 0) {
+            memcpy(P.hosts[at].name, name, strlen(name) + 1);
+            memcpy(P.hosts[at].id, peer_id, id_len + 1);
+            P.peers.peer_count++;
+        }
+        struct json_object *psk = jobj_get(rec, "extdisplay_psk_hex");
+        if (psk && json_object_is_type(psk, json_type_string))
+            OPENSSL_cleanse((void *)json_object_get_string(psk), (size_t)json_object_get_string_len(psk));
+        json_object_put(rec);
     }
+    if (dir) closedir(dir);
 }
 
 static const char *pump_start(void)
@@ -684,10 +652,9 @@ static enum link_rank listener_rank(int id)
 /* A negative slot selects every held candidate in slot order. */
 static int announce_candidates(int only)
 {
-    int end = only < 0 ? EXTDISPLAY_BROKER_SLOTS : only + 1;
-    for (int id = only < 0 ? 0 : only; id < end; id++) {
+    for (int id = 0; id < EXTDISPLAY_BROKER_SLOTS; id++) {
         struct lobby_slot *slot = &P.slots[id];
-        if (slot->state != HELD || slot->announced ||
+        if ((only >= 0 && id != only) || slot->state != HELD || slot->announced ||
             (slot->listener ? N.state != LAN_LISTENING : L.state != READY)) continue;
         int peer = slot->peer;
         int rc = peer == EXTDISPLAY_BROKER_SESSION ? packet_line(control, -1, "candidate %d cable session", id)
@@ -710,9 +677,9 @@ static int announce_hosts(void)
 static int send_holds(int only)
 {
     const char *name = P.showing ? slot_name(P.showing - 1) : "";
-    int end = only < 0 ? EXTDISPLAY_BROKER_SLOTS : only + 1;
-    for (int i = only < 0 ? 0 : only; i < end; i++)
-        if (P.slots[i].state == HELD && packet_line(P.status, -1, "hold %d %s", i, name) < 0) return -1;
+    for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++)
+        if ((only < 0 || i == only) && P.slots[i].state == HELD &&
+            packet_line(P.status, -1, "hold %d %s", i, name) < 0) return -1;
     return 0;
 }
 
@@ -813,30 +780,24 @@ static int read_link_identity(int nl, const char *name, int ifindex, struct iden
 static int set_lease_sysctls(const char *iface)
 {
     enum { ALL = 1, DEFAULT = 2, IFACE = 4 };
-    enum { REDIRECTS4, FORWARD, RA, AUTOCONF, REDIRECTS6, SOLICITATIONS, TEMPADDR };
     static const struct { const char *family, *key; unsigned scope; } sysctls[] = {
-        [REDIRECTS4]    = { "ipv4", "accept_redirects", ALL | DEFAULT },
-        [FORWARD]       = { "ipv6", "forwarding", ALL | DEFAULT | IFACE },
-        [RA]            = { "ipv6", "accept_ra", ALL | DEFAULT | IFACE },
-        [AUTOCONF]      = { "ipv6", "autoconf", ALL | DEFAULT | IFACE },
-        [REDIRECTS6]    = { "ipv6", "accept_redirects", ALL | DEFAULT | IFACE },
-        [SOLICITATIONS] = { "ipv6", "router_solicitations", DEFAULT },
-        [TEMPADDR]      = { "ipv6", "use_tempaddr", DEFAULT },
+        { "ipv4", "accept_redirects", ALL | DEFAULT },
+        { "ipv6", "accept_ra", ALL | DEFAULT | IFACE },
+        { "ipv6", "autoconf", ALL | DEFAULT | IFACE },
+        { "ipv6", "forwarding", ALL | DEFAULT | IFACE },
+        { "ipv6", "accept_redirects", ALL | DEFAULT | IFACE },
+        { "ipv6", "router_solicitations", DEFAULT },
+        { "ipv6", "use_tempaddr", DEFAULT },
     };
-    static const unsigned iface_order[] = { RA, AUTOCONF, FORWARD, REDIRECTS6 };
     const struct { const char *name; unsigned bit; } scopes[] = {
         { "all", ALL }, { "default", DEFAULT }, { iface, IFACE },
     };
     int ok = 1;
-    size_t first_scope = iface ? 2 : 0, end_scope = iface ? 3 : 2;
-    size_t count = iface ? sizeof iface_order / sizeof iface_order[0] : sizeof sysctls / sizeof sysctls[0];
-    for (size_t i = 0; i < count; i++) {
-        size_t row = iface ? iface_order[i] : i;
-        for (size_t j = first_scope; j < end_scope; j++) {
-            if (!(sysctls[row].scope & scopes[j].bit)) continue;
+    for (size_t i = 0; i < sizeof sysctls / sizeof sysctls[0]; i++) {
+        for (size_t j = iface ? 2 : 0; j < (iface ? 3u : 2u); j++) {
+            if (!(sysctls[i].scope & scopes[j].bit)) continue;
             char path[PATH_MAX];
-            snprintf(path, sizeof path, "/proc/sys/net/%s/conf/%s/%s",
-                     sysctls[row].family, scopes[j].name, sysctls[row].key);
+            snprintf(path, sizeof path, "/proc/sys/net/%s/conf/%s/%s", sysctls[i].family, scopes[j].name, sysctls[i].key);
             if (base_write_file(AT_FDCWD, path, "0") < 0) {
                 if (!iface) { broker_log("cannot set %s", path); return 0; }
                 ok = 0;
@@ -848,25 +809,22 @@ static int set_lease_sysctls(const char *iface)
 
 static int candidates(struct candidate *out)
 {
-    char names[EXTDISPLAY_BROKER_SCAN_MAX][IFNAMSIZ], driver[64];
-    int count = 0, used = 0;
+    char driver[64];
+    int used = 0;
     DIR *dir = opendir("/sys/class/net");
     memset(out, 0, sizeof previous);
     if (out == previous) candidates_notified = 0;
-    for (struct dirent *e; dir && count < EXTDISPLAY_BROKER_SCAN_MAX && (e = readdir(dir));) {
-        if (e->d_name[0] == '.' || sysfs_driver(e->d_name, driver, sizeof driver) < 0 || strcmp(driver, BROKER_DRIVER)) continue;
-        int i = count++;
-        while (i && strcmp(names[i - 1], e->d_name) > 0) { strcpy(names[i], names[i - 1]); i--; }
-        strcpy(names[i], e->d_name); /* sysfs_driver validated the name */
+    for (struct dirent *e; dir && used < EXTDISPLAY_BROKER_SCAN_MAX && (e = readdir(dir));) {
+        struct candidate c = { 0 };
+        if (e->d_name[0] == '.' || sysfs_driver(e->d_name, driver, sizeof driver) < 0 || strcmp(driver, BROKER_DRIVER) ||
+            (c.ifindex = sysfs_ifindex(e->d_name)) < 1 ||
+            read_link_identity(nl_home, e->d_name, c.ifindex, &c.id, &c.carrier) < 0) continue;
+        strcpy(c.name, e->d_name); /* sysfs_driver validated the name */
+        int i = used++;
+        for (; i && strcmp(out[i - 1].name, c.name) > 0; i--) out[i] = out[i - 1];
+        out[i] = c;
     }
     if (dir) closedir(dir);
-    for (int i = 0; i < count; i++) {
-        struct candidate c = { 0 };
-        c.ifindex = sysfs_ifindex(names[i]);
-        if (c.ifindex < 1 || read_link_identity(nl_home, names[i], c.ifindex, &c.id, &c.carrier) < 0) continue;
-        strcpy(c.name, names[i]);
-        out[used++] = c;
-    }
     if (L.moved && L.nl_sess >= 0 && used < EXTDISPLAY_BROKER_SCAN_MAX) {
         struct link_info info;
         if (nl_links(L.nl_sess, L.sess_ifindex, &info, 1) > 0 && same_device(&info, L.id.address)) {
@@ -986,12 +944,10 @@ static int run_tool(char *const argv[], const char *input, size_t input_len, cha
     int rc = base_run_io(argv, input, input_len, out, out_size, err, sizeof err, timeout_ms, BASE_RUN_ERR_TAIL);
     if (rc == 0) return 0;
     int timed_out = rc < 0 && errno == ETIMEDOUT;
-    if (err[0]) {
-        for (char *c = err; *c; c++) if ((unsigned char)*c < 32 || (unsigned char)*c > 126) *c = ' ';
-        size_t n = strlen(err);
-        while (n && err[n - 1] == ' ') err[--n] = 0;
-    }
-    const char *tool = strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0];
+    for (char *c = err; *c; c++) if ((unsigned char)*c < 32 || (unsigned char)*c > 126) *c = ' ';
+    size_t n = strlen(err);
+    while (n && err[n - 1] == ' ') err[--n] = 0;
+    const char *tool = base_path_name(argv[0]);
     if (err[0] && !timed_out) snprintf(why, size, "%s", err);
     else if (timed_out) snprintf(why, size, "%s did not finish within %d s", tool, timeout_ms / 1000);
     else if (rc < 0) snprintf(why, size, "cannot run %s: %s", tool, strerror(errno));
@@ -999,18 +955,28 @@ static int run_tool(char *const argv[], const char *input, size_t input_len, cha
     return -1;
 }
 
-/* A NULL reason means the caller needs only the logged cleanup outcome. */
-static int lan_firewall(int open, char *why, size_t size)
+/* The LAN cannot listen: reported every time, whatever its state was. */
+static void __attribute__((format(printf, 1, 2))) lan_failed(const char *format, ...)
 {
-    char detail[280];
-    if (!why) size = sizeof detail;
-    char *error = why ? why : detail;
+    char why[360];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(why, sizeof why, format, args);
+    va_end(args);
+    lan_finish(LAN_FAILED, why, 1);
+}
+
+/* A failure ends the LAN source, said as "cannot TASK the firewall"; without a
+ * task (a cleanup) it is only logged. */
+static int lan_firewall(int open, const char *task)
+{
+    char error[280];
     static const char *const sets[] = { "extdisplay_lan_tcp", "extdisplay_lan_udp" };
     char *batch = NULL;
     size_t length = 0;
     FILE *rules = open_memstream(&batch, &length);
     int rc = -1;
-    if (!rules) { snprintf(error, size, "%s", strerror(errno)); goto done; }
+    if (!rules) { snprintf(error, sizeof error, "%s", strerror(errno)); goto done; }
     int ok = 1;
     for (unsigned i = 0; i < sizeof sets / sizeof *sets; i++)
         fprintf(rules, "flush set inet locachy-filter %s\n", sets[i]);
@@ -1032,11 +998,12 @@ static int lan_firewall(int open, char *why, size_t size)
     if (ferror(rules)) ok = 0;
     if (fclose(rules) != 0) ok = 0;
     char *argv[] = { "/usr/bin/nft", "-f", "-", NULL };
-    if (!ok) snprintf(error, size, "cannot format the interface set");
-    else rc = run_tool(argv, batch, length, NULL, 0, NFT_MS, error, size);
+    if (!ok) snprintf(error, sizeof error, "cannot format the interface set");
+    else rc = run_tool(argv, batch, length, NULL, 0, NFT_MS, error, sizeof error);
 done:
     free(batch);
-    if (rc < 0 && !why) broker_log("cannot flush the LAN firewall: %s", error);
+    if (rc < 0 && task) lan_failed("cannot %s the firewall: %s", task, error);
+    else if (rc < 0) broker_log("cannot flush the LAN firewall: %s", error);
     return rc;
 }
 
@@ -1059,31 +1026,31 @@ static int tor_runtime(char *why, size_t size)
 
 static int broker_read_fields(struct conf_field *fields, size_t count)
 {
-#if defined(EXTDISPLAY_BROKER_TEST_RC_CONF) || defined(EXTDISPLAY_BROKER_TEST_DRIVER)
+#ifdef EXTDISPLAY_BROKER_TEST_DRIVER
     return conf_read_fields(BROKER_RC_CONF, fields, count);
 #else
     return rc_read_fields(fields, count);
 #endif
 }
 
-static enum lan_state lan_policy(char *why, size_t size)
+/* 1 when the settings let the LAN listen; otherwise it ends in the state that
+ * says why not (force as in lan_finish). */
+static int lan_allowed(int force)
 {
-    char tor[CONF_LINE_MAX] = "";
+    char tor[CONF_LINE_MAX] = "", why[280];
     int enabled = 0;
     struct conf_field fields[] = {
         { "extdisplay_lan", &enabled, CONF_FIELD_BOOL, 0 }, { "service_tor", tor, sizeof tor, 0 },
     };
     if (broker_read_fields(fields, sizeof fields / sizeof *fields) < 0) {
-        snprintf(why, size, "cannot read the network settings: %s", strerror(errno));
-        return LAN_FAILED;
+        lan_failed("cannot read the network settings: %s", strerror(errno));
+        return 0;
     }
-    if (!enabled) return LAN_OFF;
-    if (tor[0]) return LAN_REFUSED;
-    char nft_why[280];
-    int runtime = tor_runtime(nft_why, sizeof nft_why);
-    if (runtime > 0) return LAN_REFUSED;
-    if (runtime < 0) { snprintf(why, size, "cannot check full-system Tor: %s", nft_why); return LAN_FAILED; }
-    return LAN_STARTING;
+    int runtime = !enabled ? 0 : tor[0] ? 1 : tor_runtime(why, sizeof why);
+    if (enabled && !runtime) return 1;
+    if (runtime < 0) lan_failed("cannot check full-system Tor: %s", why);
+    else lan_finish(enabled ? LAN_REFUSED : LAN_OFF, NULL, force);
+    return 0;
 }
 
 /* force: 1 always reports, 0 reports a change, -1 is silent final cleanup. */
@@ -1094,7 +1061,7 @@ static void lan_finish(enum lan_state state, const char *why, int force)
      * Every teardown ends a pairing window (its listener and nonce go). */
     pair_close(force >= 0 ? "closed lan-off" : NULL, 0);
     extdisplay_discovery_stop(&N.discovery);
-    if (lan_mask() || N.state >= LAN_STARTING || !N.wanted) (void)lan_firewall(0, NULL, 0);
+    if (lan_mask() || N.state >= LAN_STARTING || !N.wanted) (void)lan_firewall(0, NULL);
     int failed = 0;
     for (int i = 0; i < EXTDISPLAY_BROKER_LAN_MAX; i++)
         if (remove_listener(i + 1, &N.ifaces[i].fd, force >= 0 && L.state == READY) < 0) failed = 1;
@@ -1141,14 +1108,7 @@ static void lan_open_advertiser(void)
     unsigned mask = lan_mask();
     if (N.state < LAN_STARTING || N.state >= LAN_LISTENING || N.discovery.status >= 0 ||
         !mask || (P.acked & mask) != mask) return;
-    char why[360], detail[280];
-    enum lan_state policy = lan_policy(why, sizeof why);
-    if (policy != LAN_STARTING) { lan_finish(policy, why, 1); return; }
-    if (lan_firewall(1, detail, sizeof detail) < 0) {
-        snprintf(why, sizeof why, "cannot open the firewall: %s", detail);
-        lan_finish(LAN_FAILED, why, 1);
-        return;
-    }
+    if (!lan_allowed(1) || lan_firewall(1, "open") < 0) return;
     struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX];
     int count = lan_endpoints(links);
     assert(!N.offer.code[0]);
@@ -1157,8 +1117,7 @@ static void lan_open_advertiser(void)
         return;
     }
     if (extdisplay_discovery_start(&N.discovery, home_ns, links, (size_t)count, &N.offer) < 0) {
-        snprintf(why, sizeof why, "cannot start LAN discovery: %s", strerror(errno));
-        lan_finish(LAN_FAILED, why, 1);
+        lan_failed("cannot start LAN discovery: %s", strerror(errno));
         return;
     }
     N.ready_due = base_monotonic_ms() + LAN_READY_MS;
@@ -1168,7 +1127,6 @@ static void lan_open_advertiser(void)
 static void lan_reconcile(int force, int refresh)
 {
     if (!N.wanted) return;
-    char why[360], detail[280];
     if (N.monitor < 0) N.monitor = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
     if (N.watch < 0) {
         char parent[sizeof BROKER_RC_CONF];
@@ -1177,17 +1135,14 @@ static void lan_reconcile(int force, int refresh)
                 IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF }, 1, NULL);
     }
     if (N.monitor < 0 || N.watch < 0) {
-        snprintf(why, sizeof why, "cannot watch LAN interfaces or configuration: %s", strerror(errno));
-        lan_finish(LAN_FAILED, why, force);
+        lan_failed("cannot watch LAN interfaces or configuration: %s", strerror(errno));
         return;
     }
-    enum lan_state policy = lan_policy(why, sizeof why);
-    if (policy != LAN_STARTING) { lan_finish(policy, why, force); return; }
+    if (!lan_allowed(force)) return;
     struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX];
     int count = nl_lan_links(nl_home, links, broker_log);
     if (count < 0) {
-        snprintf(why, sizeof why, "cannot read local interfaces and addresses: %s", strerror(errno));
-        lan_finish(LAN_FAILED, why, 1);
+        lan_failed("cannot read local interfaces and addresses: %s", strerror(errno));
         return;
     }
     if (!count) { lan_finish(LAN_WAITING, NULL, force); return; }
@@ -1204,22 +1159,12 @@ static void lan_reconcile(int force, int refresh)
         }
     }
     if (keep == previous && matched == (1u << count) - 1) {
-        if (refresh) {
-            if (N.discovery.status >= 0 && lan_firewall(1, detail, sizeof detail) < 0) {
-                snprintf(why, sizeof why, "cannot open the firewall: %s", detail);
-                lan_finish(LAN_FAILED, why, 1);
-                return;
-            }
+        if (refresh && (N.discovery.status < 0 || lan_firewall(1, "open") == 0))
             N.refresh_due = base_monotonic_ms() + LAN_REFRESH_MS;
-        }
         return;
     }
     extdisplay_discovery_stop(&N.discovery);
-    if (previous && lan_firewall(0, detail, sizeof detail) < 0) {
-        snprintf(why, sizeof why, "cannot update the firewall: %s", detail);
-        lan_finish(LAN_FAILED, why, 1);
-        return;
-    }
+    if (previous && lan_firewall(0, "update") < 0) return;
     int first_offer = N.state < LAN_STARTING;
     N.state = N.state >= LAN_RESTARTING ? LAN_RESTARTING : LAN_STARTING;
     N.ready_due = base_monotonic_ms() + LAN_READY_MS;
@@ -1241,8 +1186,7 @@ static void lan_reconcile(int force, int refresh)
         int stranded, fd = listener_open(-1, home_ns, &links[j], &stranded);
         if (stranded) exit_stranded();
         if (fd < 0) {
-            snprintf(why, sizeof why, "cannot listen on %s: %s", links[j].name, strerror(errno));
-            lan_finish(LAN_FAILED, why, 1);
+            lan_failed("cannot listen on %s: %s", links[j].name, strerror(errno));
             return;
         }
         N.ifaces[i] = (struct lan_listener){ .link = links[j], .fd = fd + 1 };
@@ -1259,10 +1203,9 @@ enum config_watch { WATCH_UNCHANGED, WATCH_CHANGED, WATCH_LOST };
 static void lan_config_event(const struct inotify_event *e, void *arg)
 {
     enum config_watch *watch = arg;
-    const char *slash = strrchr(BROKER_RC_CONF, '/');
     if (e->mask & (IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF | IN_Q_OVERFLOW))
         *watch = WATCH_LOST; /* overflow can hide a watch invalidation */
-    else if (*watch == WATCH_UNCHANGED && e->len && !strcmp(e->name, slash ? slash + 1 : BROKER_RC_CONF))
+    else if (*watch == WATCH_UNCHANGED && e->len && !strcmp(e->name, base_path_name(BROKER_RC_CONF)))
         *watch = WATCH_CHANGED;
 }
 
@@ -1285,18 +1228,12 @@ static void lobby_expired(void)
         return;
     }
     extdisplay_discovery_stop(&N.discovery);
-    char why[360], detail[280];
-    if (lan_firewall(0, detail, sizeof detail) < 0) {
-        snprintf(why, sizeof why, "cannot rotate the firewall: %s", detail);
-        lan_finish(LAN_FAILED, why, 1);
-        return;
-    }
+    if (lan_firewall(0, "rotate") < 0) return;
     pump_stop();
     N.state = LAN_REPUBLISHING;
     N.ready_due = base_monotonic_ms() + LAN_READY_MS;
     N.refresh_due = base_monotonic_ms() + LAN_REFRESH_MS;
-    enum lan_state policy = lan_policy(why, sizeof why);
-    if (policy != LAN_STARTING) { lan_finish(policy, why, 1); return; }
+    if (!lan_allowed(1)) return;
     const char *error = pump_start();
     if (error || offer_generate(&N.offer, 0) < 0) {
         lan_finish(LAN_FAILED, error ? error : "cannot rotate the LAN discovery offer", 1);
@@ -1370,8 +1307,7 @@ static int pair_close(const char *line, int republish)
 {
     if (!W.due) return 0;
     int told = W.pump > 0 && W.pump == P.pump && P.status >= 0;
-    OPENSSL_cleanse(&W, sizeof W);
-    W = (struct pairing){ 0 };
+    OPENSSL_cleanse(&W, sizeof W); /* all zero: no window */
     int rc = told ? packet_line(P.status, -1, "pair-close") : 0;
     if (line) packet_line(control, -1, "pair %s", line);
     if (republish) {
@@ -1430,7 +1366,6 @@ static void pair_open(void)
         : extdisplay_pair_code(W.code) < 0 ? "cannot generate a pairing code" : pair_record();
     if (error) {
         OPENSSL_cleanse(&W, sizeof W);
-        W = (struct pairing){ 0 };
         packet_line(control, -1, "pair failed %s", error);
         return;
     }
@@ -1629,6 +1564,91 @@ static int pairing_reply(const char *word, int i, const char *arg)
     return -1;
 }
 
+/* pair NAME INDEX ADDRESS: lease that cable interface, or keep the lease it
+ * already has, and wait for its carrier. NULL, or why the lease must end. */
+static const char *pair_cable(const char *text)
+{
+    char name[IFNAMSIZ], address[3 * HWADDR_MAX], index[16], extra, *end, driver[64], path[PATH_MAX];
+    if (!subscribed || sscanf(text, "%15s %15s %95s %c", name, index, address, &extra) != 3) return "invalid pair request";
+    long value = strtol(index, &end, 10);
+    if (index[0] < '1' || index[0] > '9' || *end || value < 1 || value > INT_MAX) return "invalid pair identity";
+    struct link_info info, links[8];
+    int was_up_no_carrier = 0;
+    if (L.moved && L.nl_sess >= 0 &&
+        (strcmp(name, L.name) || L.ifindex != (int)value || strcmp(L.id.address, address) ||
+         nl_links(L.nl_sess, L.sess_ifindex, &info, 1) <= 0 || !same_device(&info, L.id.address))) lease_release(NULL);
+    if (!L.moved) {
+        if (!valid_ifname(name) || sysfs_driver(name, driver, sizeof driver) < 0 || strcmp(driver, BROKER_DRIVER) != 0)
+            return "not a Thunderbolt/USB4 network interface";
+        memcpy(L.name, name, strlen(name) + 1); /* valid_ifname: below IFNAMSIZ */
+        if ((L.ifindex = sysfs_ifindex(name)) < 0 || read_link_identity(nl_home, name, L.ifindex, &L.id, NULL) < 0)
+            return "cannot identify the interface";
+        if (L.ifindex != (int)value || strcmp(L.id.address, address)) return "the selected interface changed; choose it again";
+        stale_check();
+        if (record_path(L.id.address, path, sizeof path) == 0 && access(path, F_OK) == 0)
+            return EXTDISPLAY_BROKER_RETRY "the previous lease of this device did not end cleanly; it is not back in locachy-net yet";
+        if (shared_netns_mode) {
+            /* Shared-link mode (Thunderbolt decoupling): leave the thunderbolt-net
+             * interface in locachy-net so service_compute and other host-to-host
+             * links continue using it concurrently. The TLS pump still binds
+             * strictly to fe80::%ifindex + SO_BINDTOIFINDEX inside its sandbox. */
+            L.shared = 1;
+            L.sess_ns = home_ns;
+            L.nl_sess = nl_home;
+            L.sess_ifindex = L.ifindex;
+            L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
+            if (L.nl_mon < 0) return "cannot monitor the link";
+            was_up_no_carrier = nl_links(L.nl_sess, L.sess_ifindex, &links[0], 1) > 0 &&
+                                (links[0].flags & IFF_UP) && !(links[0].flags & IFF_LOWER_UP);
+        } else {
+            /* Write the lease record atomically before moving the device out of locachy-net. */
+            char record[1024], record_lock[PATH_MAX + sizeof ".lock"];
+            int n = snprintf(record, sizeof record, "extdisplay-broker-lease 1\nboot %s\nname %s\nifindex %d\naddress %s\ndevice %s\n",
+                             boot_id, L.name, L.ifindex, L.id.address, L.id.device);
+            if (n <= 0 || (size_t)n >= sizeof record || record_path(L.id.address, path, sizeof path) < 0)
+                return "cannot record the lease";
+            int rc = conf_write_atomic(path, record, (size_t)n, 0600);
+            snprintf(record_lock, sizeof record_lock, "%s.lock", path);
+            if (unlink(record_lock) < 0 && errno != ENOENT) broker_log("cannot remove the lease record lock");
+            L.recorded = rc == 0 || access(path, F_OK) == 0;
+            if (rc < 0) return "cannot record the lease";
+            if (unshare(CLONE_NEWNET) < 0) return "cannot create the session namespace";
+            L.sess_ns = open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC);
+            L.nl_sess = nl_open(0);
+            L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
+            int ok = L.sess_ns >= 0 && L.nl_sess >= 0 && L.nl_mon >= 0;
+            if (ok && base_write_file(AT_FDCWD, "/proc/sys/net/ipv4/ip_forward", "0") < 0) {
+                broker_log("cannot set /proc/sys/net/ipv4/ip_forward");
+                ok = 0;
+            }
+            if (ok) ok = set_lease_sysctls(NULL);
+            if (setns(home_ns, CLONE_NEWNET) < 0) exit_stranded();
+            if (!ok) return "cannot create the session namespace";
+            if (nl_link_move(nl_home, L.ifindex, L.sess_ns, NULL) < 0) return "cannot move the interface";
+            L.moved = 1;
+            int count = nl_links(L.nl_sess, 0, links, 8);
+            for (int i = 0; i < count; i++) {
+                if (links[i].type == ARPHRD_LOOPBACK) continue;
+                if (L.sess_ifindex || !same_device(&links[i], L.id.address)) return "the interface changed while moving";
+                L.sess_ifindex = links[i].ifindex;
+            }
+            if (!L.sess_ifindex) return "the interface changed while moving";
+        }
+        if (setns(L.sess_ns, CLONE_NEWNET) < 0) return "cannot set the interface's IPv6 settings";
+        int ok = set_lease_sysctls(L.name);
+        if (setns(home_ns, CLONE_NEWNET) < 0) exit_stranded();
+        if (!ok) return "cannot set the interface's IPv6 settings";
+        if (nl_link_set(L.nl_sess, L.sess_ifindex, 1) < 0) return "cannot bring the interface up";
+    }
+    (void)nl_drain_events(L.nl_mon, L.sess_ifindex, NL_EV_LINK | NL_EV_ADDRESS);
+    L.link_bouncing = L.carrier_kicks = 0;
+    enter_phase(WAIT_CARRIER);
+    const char *error = prepare_link(0);
+    if (!error && L.state == WAIT_CARRIER)
+        L.deadline = base_monotonic_ms() + (was_up_no_carrier ? BROKER_CARRIER_BOUNCE_MS : BROKER_CARRIER_KICK_MS);
+    return error;
+}
+
 static int lease_control(void)
 {
     char line[EXTDISPLAY_BROKER_LINE_MAX + 2];
@@ -1664,116 +1684,9 @@ static int lease_control(void)
     } else if (!strncmp(line, "remember ", 9)) {
         remember_command(line + 9);
     } else if (!strncmp(line, "pair ", 5)) {
-        char name[IFNAMSIZ], address[3 * HWADDR_MAX], index[16], extra, *end;
+        const char *error = NULL;
         if (L.state != IDLE) packet_line(control, -1, EXTDISPLAY_BROKER_ERROR EXTDISPLAY_BROKER_RETRY "busy");
-        else if (!subscribed || sscanf(line + 5, "%15s %15s %95s %c", name, index, address, &extra) != 3)
-            lease_release("invalid pair request");
-        else {
-            long value = strtol(index, &end, 10);
-            const char *error = NULL;
-            if (index[0] < '1' || index[0] > '9' || *end || value < 1 || value > INT_MAX)
-                error = "invalid pair identity";
-            else {
-                int expected_index = (int)value;
-                char driver[64], path[PATH_MAX];
-                struct link_info info, links[8];
-                int was_up_no_carrier = 0;
-                if (L.moved && L.nl_sess >= 0) {
-                    if (!strcmp(name, L.name) && L.ifindex == expected_index && !strcmp(L.id.address, address) &&
-                        nl_links(L.nl_sess, L.sess_ifindex, &info, 1) > 0 && same_device(&info, L.id.address)) goto wait_carrier;
-                    lease_release(NULL);
-                }
-                if (!valid_ifname(name) || sysfs_driver(name, driver, sizeof driver) < 0 || strcmp(driver, BROKER_DRIVER) != 0)
-                    error = "not a Thunderbolt/USB4 network interface";
-                else {
-                    memcpy(L.name, name, strlen(name) + 1); /* valid_ifname: below IFNAMSIZ */
-                    if ((L.ifindex = sysfs_ifindex(name)) < 0 || read_link_identity(nl_home, name, L.ifindex, &L.id, NULL) < 0)
-                        error = "cannot identify the interface";
-                    else if (L.ifindex != expected_index || strcmp(L.id.address, address))
-                        error = "the selected interface changed; choose it again";
-                    else {
-                        stale_check();
-                        if (record_path(L.id.address, path, sizeof path) == 0 && access(path, F_OK) == 0)
-                            error = EXTDISPLAY_BROKER_RETRY "the previous lease of this device did not end cleanly; it is not back in locachy-net yet";
-                        else if (shared_netns_mode) {
-                            /* Shared-link mode (Thunderbolt decoupling): leave the thunderbolt-net
-                             * interface in locachy-net so service_compute and other host-to-host
-                             * links continue using it concurrently. The TLS pump still binds
-                             * strictly to fe80::%ifindex + SO_BINDTOIFINDEX inside its sandbox. */
-                            L.shared = 1;
-                            L.sess_ns = home_ns;
-                            L.nl_sess = nl_home;
-                            L.sess_ifindex = L.ifindex;
-                            L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
-                            if (L.nl_mon < 0) error = "cannot monitor the link";
-                            else was_up_no_carrier = nl_links(L.nl_sess, L.sess_ifindex, &links[0], 1) > 0 &&
-                                                     (links[0].flags & IFF_UP) && !(links[0].flags & IFF_LOWER_UP);
-                        } else {
-                            /* Write the lease record atomically before moving the device out of locachy-net. */
-                            char text[1024], record_lock[PATH_MAX + sizeof ".lock"];
-                            int rn = snprintf(text, sizeof text, "extdisplay-broker-lease 1\nboot %s\nname %s\nifindex %d\naddress %s\ndevice %s\n",
-                                              boot_id, L.name, L.ifindex, L.id.address, L.id.device);
-                            if (rn <= 0 || (size_t)rn >= sizeof text || record_path(L.id.address, path, sizeof path) < 0)
-                                error = "cannot record the lease";
-                            else {
-                                int rc = conf_write_atomic(path, text, (size_t)rn, 0600);
-                                snprintf(record_lock, sizeof record_lock, "%s.lock", path);
-                                if (unlink(record_lock) < 0 && errno != ENOENT) broker_log("cannot remove the lease record lock");
-                                L.recorded = rc == 0 || access(path, F_OK) == 0;
-                                if (rc < 0) error = "cannot record the lease";
-                                else if (unshare(CLONE_NEWNET) < 0) error = "cannot create the session namespace";
-                                else {
-                                    L.sess_ns = open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC);
-                                    L.nl_sess = nl_open(0);
-                                    L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
-                                    int ok = L.sess_ns >= 0 && L.nl_sess >= 0 && L.nl_mon >= 0;
-                                    if (ok && base_write_file(AT_FDCWD, "/proc/sys/net/ipv4/ip_forward", "0") < 0) {
-                                        broker_log("cannot set /proc/sys/net/ipv4/ip_forward");
-                                        ok = 0;
-                                    }
-                                    if (ok) ok = set_lease_sysctls(NULL);
-                                    if (setns(home_ns, CLONE_NEWNET) < 0) exit_stranded();
-                                    if (!ok) error = "cannot create the session namespace";
-                                    else if (nl_link_move(nl_home, L.ifindex, L.sess_ns, NULL) < 0) error = "cannot move the interface";
-                                    else {
-                                        L.moved = 1;
-                                        int nl_n = nl_links(L.nl_sess, 0, links, 8);
-                                        for (int i = 0; i < nl_n; i++) {
-                                            if (links[i].type == ARPHRD_LOOPBACK) continue;
-                                            if (L.sess_ifindex || !same_device(&links[i], L.id.address)) {
-                                                error = "the interface changed while moving";
-                                                break;
-                                            }
-                                            L.sess_ifindex = links[i].ifindex;
-                                        }
-                                        if (!error && !L.sess_ifindex) error = "the interface changed while moving";
-                                    }
-                                }
-                            }
-                        }
-                        if (!error) {
-                            if (setns(L.sess_ns, CLONE_NEWNET) < 0) error = "cannot set the interface's IPv6 settings";
-                            else {
-                                int ok = set_lease_sysctls(L.name);
-                                if (setns(home_ns, CLONE_NEWNET) < 0) exit_stranded();
-                                if (!ok) error = "cannot set the interface's IPv6 settings";
-                                else if (nl_link_set(L.nl_sess, L.sess_ifindex, 1) < 0) error = "cannot bring the interface up";
-                            }
-                        }
-                    }
-                }
-                if (!error) {
-wait_carrier:
-                    (void)nl_drain_events(L.nl_mon, L.sess_ifindex, NL_EV_LINK | NL_EV_ADDRESS);
-                    L.link_bouncing = L.carrier_kicks = 0;
-                    enter_phase(WAIT_CARRIER);
-                    error = prepare_link(0);
-                    if (!error && L.state == WAIT_CARRIER)
-                        L.deadline = base_monotonic_ms() + (was_up_no_carrier ? BROKER_CARRIER_BOUNCE_MS : BROKER_CARRIER_KICK_MS);
-                }
-            }
-            if (error) lease_release(error);
-        }
+        else if ((error = pair_cable(line + 5))) lease_release(error);
     } else if (!strncmp(line, "choose ", 7) || !strncmp(line, "drop ", 5)) {
         int choose = *line == 'c';
         const char *arg = NULL;
@@ -1936,9 +1849,7 @@ int main(int argc, char **argv)
         };
         if (broker_read_fields(fields, sizeof fields / sizeof *fields) >= 0) {
             paired_only_mode = paired;
-            if (!strcmp(shared, "1")) shared_netns_mode = 1;
-            else if (!strcmp(shared, "0")) shared_netns_mode = 0;
-            else if (fields[2].found && compute_tb) shared_netns_mode = 1;
+            shared_netns_mode = !strcmp(shared, "1") || (strcmp(shared, "0") && fields[2].found && compute_tb);
         }
     }
     /* Enter the home network namespace with its own read-only /sys mount. */
@@ -1949,7 +1860,7 @@ int main(int argc, char **argv)
         startup_fail("cannot enter the network namespace of the network");
     /* Subscribe before the first snapshot, using a separate socket from
      * synchronous netlink requests so those cannot consume our events. */
-    (void)lan_firewall(0, NULL, 0); /* The state flock is held; remove a predecessor's elements. */
+    (void)lan_firewall(0, NULL); /* The state flock is held; remove a predecessor's elements. */
     if ((home_monitor = nl_open(RTMGRP_LINK)) < 0 || (nl_home = nl_open(0)) < 0) startup_fail("no rtnetlink");
     struct extdisplay_broker_key probe = { .set = 0 };
     SSL_CTX *ctx = extdisplay_broker_tls_init() == 0 ? extdisplay_broker_tls_context(&probe, NULL) : NULL;

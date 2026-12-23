@@ -79,6 +79,7 @@
 #include "osk.h"
 #include "reexec.h"
 #include "config.h"
+#include "control-center.h" /* KEEP_AWAKE_STATE */
 #include "stale.h"        /* LOCACHY_BOOT_TARGET */
 #include "update-state.h" /* UPDATE_STATE_FILE, enum update_step */
 
@@ -205,6 +206,15 @@ static int lock_due;               /* lock_after ran out while a live link held 
 static int lock_grace;         /* rc.conf lock_grace (seconds): after an idle lock, input
                                     * this soon unlocks without the password (KDE's LockGrace) */
 static double lock_grace_until = -1; /* ms: the present idle lock's grace ends; -1: none */
+static int keep_awake;             /* the user's Keep awake: no automatic display-off or lock
+                                    * until turned off or the next boot */
+/* Files other programs look for (state_flag); a test has its own. */
+#ifndef LOCK_STATE_FILE
+#define LOCK_STATE_FILE "/run/locachy/locked"
+#endif
+#ifndef KEEP_AWAKE_STATE_FILE
+#define KEEP_AWAKE_STATE_FILE KEEP_AWAKE_STATE
+#endif
 #define MAX_ACTIVITY 32
 enum { AFD_OFF = 0, AFD_COOLDOWN = 1, AFD_ARMED = 2 };
 static int *afd;                   /* the input devices, read only to see input */
@@ -477,6 +487,19 @@ static int block_matches(const char *dev, off_t offset, const char *sig, int lab
     return n == (ssize_t)len && (label ? strcmp(buf, sig) == 0 : memcmp(buf, sig, len) == 0);
 }
 
+static long page_bytes(void)
+{
+    long n = sysconf(_SC_PAGESIZE);
+    return n > 0 ? n : 4096;
+}
+
+/* A swap's signature ends its first page, whose size is the kernel's (4, 16
+ * or 64 KiB on arm64), not always 4 KiB. */
+static int swap_matches(const char *dev, const char *sig)
+{
+    return block_matches(dev, (off_t)page_bytes() - 10, sig, 0);
+}
+
 /* Call fn("/dev/NAME") for every block device in /sys/class/block (SATA,
  * NVMe, virtio, MMC, and unlocked dm-crypt mapper devices), falling back to
  * /dev/sd[a-h][1-15] when sysfs is empty. */
@@ -537,6 +560,7 @@ static void boot_coldplug_start(void)
     pid_t pid = fork();
     if (pid == 0) {
         close(settled[0]);
+        sigprocmask(SIG_UNBLOCK, &handled, NULL); /* SIGTERM ends it between two modules (modload.c) */
         int started = modules_start("");
         if (write(settled[1], "1", 1) != 1) _exit(1);
         close(settled[1]);
@@ -1106,7 +1130,7 @@ static void unlock_luks(void)
                 (!high && run_cryptsetup(cryptsetup_path, luks_swap_dev, "locachy-swap-crypt", NULL) == 0);
     const char *why = high ? NULL : unlock_with_tpm();
     if (luks_root_dev[0] && root_open && luks_swap_dev[0] && swap_open &&
-        block_matches("/dev/mapper/locachy-swap-crypt", 4096 - 10, "S1SUSPEND", 0)) {
+        swap_matches("/dev/mapper/locachy-swap-crypt", "S1SUSPEND")) {
         resume_image = 1;
         say("init: the TPM opened root and swap; the swap holds a hibernation image");
         return;
@@ -1139,8 +1163,8 @@ static int check_resume_dev(const char *dev)
     if (luks_only && !is_mapper(dev, "locachy-swap-crypt")) {
         return 0;
     }
-    int image = block_matches(dev, 4096 - 10, "S1SUSPEND", 0);
-    if ((image || block_matches(dev, 4096 - 10, "SWAPSPACE2", 0)) && block_matches(dev, 1052, "locachy-swap", 1) &&
+    int image = swap_matches(dev, "S1SUSPEND");
+    if ((image || swap_matches(dev, "SWAPSPACE2")) && block_matches(dev, 1052, "locachy-swap", 1) &&
         stat(dev, &st) == 0) {
         snprintf(resume_dev, sizeof resume_dev, "%u:%u", major(st.st_rdev), minor(st.st_rdev));
         say("init: %s: %s", dev, image ? "resuming from the hibernation image there" : "no hibernation image");
@@ -1265,7 +1289,7 @@ static int check_disk_dev(const char *dev)
         }
         return 0;
     }
-    if (!root_probe_only && !swap_dev[0] && block_matches(dev, 4096 - 10, "SWAPSPACE2", 0) &&
+    if (!root_probe_only && !swap_dev[0] && swap_matches(dev, "SWAPSPACE2") &&
         block_matches(dev, 1052, "locachy-swap", 1) && (!luks_only || is_mapper(dev, "locachy-swap-crypt"))) {
         /* With discards (a disk that has them): what the swap held before
          * this start is dropped from the disk now, and pages freed later
@@ -1522,7 +1546,7 @@ static void zram_swap_set(int on, const char *reason)
         if (modprobe) run(modprobe, (char *const[]){ "modprobe", "-q", "zram", NULL }, SPAWN_QUIET, NULL, 5000);
     }
     if (access("/sys/block/zram0/disksize", W_OK) != 0) { say("init: zram0 unavailable; skipping compressed swap"); return; }
-    long long current_size = 0, mem_kib = -1, page_size = sysconf(_SC_PAGESIZE);
+    long long current_size = 0, mem_kib = -1, page_size = page_bytes();
     char meminfo[512], size_str[32];
     if (base_read_ll("/sys/block/zram0/disksize", &current_size) == 0 && current_size > 0) {
         say("init: zram0 already sized (%lld bytes); leaving existing setup unchanged", current_size);
@@ -1531,7 +1555,6 @@ static void zram_swap_set(int on, const char *reason)
     base_read_text("/proc/meminfo", meminfo, sizeof meminfo);
     sscanf(meminfo, "MemTotal: %lld", &mem_kib);
     if (mem_kib < 512LL * 1024) { say("init: zram0 skipped (system memory below 512 MiB)"); return; }
-    if (page_size <= 0) page_size = 4096;
     long long half = (mem_kib / 2) * 1024LL, cap = 8LL * 1024 * 1024 * 1024;
     long long disk_bytes = ((half < cap ? half : cap) / page_size) * page_size;
     if (disk_bytes < 2 * page_size) return;
@@ -2565,17 +2588,16 @@ static void lock_start(void)
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
 }
 
-static void write_locked_state(void)
+/* The file at path is there while on. The system's own are only process 1's. */
+static void state_flag(const char *path, int on)
 {
-#ifdef LOCK_STATE_FILE
-    const char *path = LOCK_STATE_FILE;
-#else
-    if (getpid() != 1) return;
-    const char *path = "/run/locachy/locked";
-    mkdir("/run/locachy", 0755);
-#endif
-    if (locked) { int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644); if (fd >= 0) close(fd); }
-    else unlink(path);
+    if (!strncmp(path, "/run/locachy/", sizeof "/run/locachy/" - 1)) {
+        if (getpid() != 1) return;
+        mkdir("/run/locachy", 0755);
+    }
+    int fd = on ? open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644) : -1;
+    if (fd >= 0) close(fd);
+    if (on ? fd < 0 : (unlink(path) < 0 && errno != ENOENT)) say("init: cannot update %s: %s", path, strerror(errno));
 }
 
 static void lock_enter(unsigned flags)
@@ -2594,7 +2616,7 @@ static void lock_enter(unsigned flags)
             if (blank_after > 0 && (blank_state & (BLANK_DIRECT | BLANK_SHARED))) blank_state |= BLANK_LOCK_DARK;
         } else say("init: SECURITY: %s is missing; locked without it: nothing gets the screens until a restart", lock_argv[0]);
         locked = installed ? LOCK_STARTING : LOCK_CLOSED;
-        write_locked_state();
+        state_flag(LOCK_STATE_FILE, 1);
         if (installed) apps_sessions_locked(1);
         if (display_front) display_front->f[0].stay_on_display = 0;
         if (installed) lock_start();
@@ -2612,8 +2634,9 @@ static void idle_blank_enter(void)
 static double idle_blank_at(void)
 {
     struct frame *f = focused();
-    if (blank_after <= 0 || (blank_state & (BLANK_TRIED | BLANK_DIRECT)) || restart_asked || shutdown_how >= 0 ||
-        !f || f->seat || f->shared_display || !f->screens || (locked && locked != LOCK_RENDERED) || held_in_front(1))
+    if (blank_after <= 0 || keep_awake || (blank_state & (BLANK_TRIED | BLANK_DIRECT)) || restart_asked ||
+        shutdown_how >= 0 || !f || f->seat || f->shared_display || !f->screens ||
+        (locked && locked != LOCK_RENDERED) || held_in_front(1))
         return -1;
     return blank_active_at + blank_after * 1e3;
 }
@@ -2622,7 +2645,7 @@ static void unlock(void)
 {
     if (!locked) return;
     locked = LOCK_UNLOCKED;
-    write_locked_state();
+    state_flag(LOCK_STATE_FILE, 0);
     apps_sessions_locked(0);
     lock_start_at = -1;
     idle_wake(IDLE_INPUT);
@@ -2820,9 +2843,23 @@ static int input_refresh(void)
     return seen;
 }
 
+/* Keep awake on or off for who: like caffeinate, only what idleness does. A
+ * lock or sleep asked for, the lid and the critical battery act as always. Off
+ * counts as input (its time was not watched while on), so the idle lock and
+ * display-off count anew. */
+static void keep_awake_set(int on, const char *who)
+{
+    if (keep_awake == on) return;
+    keep_awake = on;
+    state_flag(KEEP_AWAKE_STATE_FILE, on);
+    say("init: %s: keep awake %s", who, on ? "on" : "off");
+    if (on) lock_due = 0;
+    idle_wake(on ? IDLE_WAKE : IDLE_INPUT);
+}
+
 static double idle_lock_at(void)
 {
-    if (!auto_lock || lock_after <= 0 || locked || display_front != NULL) return -1;
+    if (!auto_lock || lock_after <= 0 || keep_awake || locked || display_front != NULL) return -1;
     if (lock_due) return held_in_front(1) ? -1 : 0;
     return active_at + lock_after * 1e3;
 }
@@ -2855,8 +2892,8 @@ static int activity_step(enum activity_event event, double now)
         return 0;
     }
     if (event == ACTIVITY_PREPARE && !urgent &&
-        !(!locked && direct && ((auto_lock && lock_after > 0 && !(lock_due && held_in_front(1))) ||
-                                (blank_after > 0 && !held_in_front(1))))) {
+        !(!locked && !keep_awake && direct && ((auto_lock && lock_after > 0 && !(lock_due && held_in_front(1))) ||
+                                               (blank_after > 0 && !held_in_front(1))))) {
         afd_state = AFD_OFF;
         afd_rearm_at = -1;
         return 0;
@@ -3032,7 +3069,7 @@ static void run_hooks(const char *dir, const char *label, int max_ms, int truste
 #define JOBS_QUIET_MS 1000
 #define AGAIN_MS 1000
 #define BATTERY_JOB_WAIT_MS 60000
-static double shutdown_by = -1, jobs_quiet_at = -1, asked_at = -1;
+static double shutdown_by = -1, jobs_quiet_at = -1, asked_at = -1, woke_at = -1;
 /* The system jobs' cgroups: open while rooted, a shutdown waits on it and an
  * update scans when a job has ended. */
 static int jobs_watch = -1;
@@ -3323,6 +3360,9 @@ enum { KEYBOARD_PHYSICAL_POWER = -1 };
 static void keyboard_action(int key)
 {
     if (key == KEYBOARD_PHYSICAL_POWER) {
+        /* The press that woke the machine asks for nothing more: the ACPI button
+         * driver drops it, others report it once awake (cros_ec_keyb). */
+        if (woke_at >= 0 && base_monotonic_ms() - woke_at < AGAIN_MS) return;
         enum { IGNORE = INT_MIN };
         static const struct { const char *name; int action; } actions[] = {
             { "ignore", IGNORE }, { "sleep", PERSON_SLEEP }, { "lock", PERSON_LOCK }, { "ask", PERSON_ASK },
@@ -3335,6 +3375,7 @@ static void keyboard_action(int key)
         return;
     }
     int shared = display_front != NULL && display_front->f[0].shared_display, held = frame_holding(focused());
+    int answering = shared && display_front->f[0].display_ready; /* until then the way home and the lock are ours */
     int exclusive_seat = exclusive_seat_front();
     if (restart_asked) {
         int power = restart_asked == PROMPT_POWER;
@@ -3365,7 +3406,7 @@ static void keyboard_action(int key)
         return;
     }
     if (!held) {
-        if (key == K_HOME && !locked && !shared && !exclusive_seat) go_home(focus_place);
+        if (key == K_HOME && !locked && !answering && !exclusive_seat) go_home(focus_place);
         else if (key == K_ACT_SEARCH && !locked && !display_front) {
             struct frame *cur = focused();
             if (nplaces > 0 && (!cur || strcmp(cur->name, "search") != 0)) {
@@ -3384,7 +3425,7 @@ static void keyboard_action(int key)
                     }
                 }
             }
-        } else if (key == K_ACT_LOCK && !shared) lock_enter(0);
+        } else if (key == K_ACT_LOCK && !answering) lock_enter(0);
         else if (key == K_ACT_TABLET && !locked && !shared) tablet_apply(TABLET_EV_CMD_TOGGLE, "key_tablet", 1);
         else if (exclusive_seat && !locked && (key == K_BRI_UP || key == K_BRI_DOWN)) (void)base_brightness_key(key, NULL, 0);
         else if (exclusive_seat && !locked &&
@@ -3759,7 +3800,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     enum { NO_FDS = 1, EXACT = 2, NO_TRAILING_NUL = 4, RELEASE_HOME = 8 };
     enum { RELEASED, DESKTOP_OPEN, DESKTOP_CLOSE, CALL, OPEN, OPEN_ON, KILL, TASKS, APPS, APP, WINDOW,
            POINTER, LEAVE, PRESS, MASTER, READY, WAIT_LOST, LOCKS, GO_HOME, LOCK, IDLE_LOCK, BLANK,
-           UNBLANK, POWER_LOST, LOCKED, SWITCH, HOLD, CAPS, TABLET, SLEEP, REBOOT, POWEROFF };
+           UNBLANK, POWER_LOST, LOCKED, SWITCH, HOLD, CAPS, TABLET, AWAKE, SLEEP, REBOOT, POWEROFF };
     static const struct { const char *verb; unsigned char min, max; unsigned short role; unsigned char phase, flags; } route[] = {
         [RELEASED] = { "released", 1, 1, 0, DISPATCH_RELEASE, NO_FDS | EXACT },         [DESKTOP_OPEN] = { "desktop-open", 1, 1, HOME, BOTH, NO_FDS | EXACT | RELEASE_HOME },
         [DESKTOP_CLOSE] = { "desktop-close", 2, 2, SHARED, DISPATCH_NORMAL, NO_FDS | NO_TRAILING_NUL }, [CALL] = { "call", 2, ANY, 0, DISPATCH_NORMAL, 0 },
@@ -3775,7 +3816,9 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         [UNBLANK] = { "idle-unblanked", 1, 1, SHARED, DISPATCH_NORMAL, 0 }, [POWER_LOST] = { "idle-power-lost", 1, 1, FRONT, DISPATCH_NORMAL, 0 },
         [LOCKED] = { "locked", 1, ANY, LOCKER, DISPATCH_NORMAL, 0 },       [SWITCH] = { "switch", 2, 2, SCREENS, DISPATCH_NORMAL, 0 },
         [HOLD] = { "hold", 2, 2, LINK, DISPATCH_NORMAL, 0 },               [CAPS] = { "caps", 2, 2, LINK, DISPATCH_NORMAL, 0 },
-        [TABLET] = { "tablet", 2, 2, SCREENS | SHARED, DISPATCH_NORMAL, NO_FDS | NO_TRAILING_NUL }, [SLEEP] = { "sleep", 1, 1, HOME | SEAT, DISPATCH_NORMAL, NO_FDS | EXACT },
+        [TABLET] = { "tablet", 2, 2, SCREENS | SHARED, DISPATCH_NORMAL, NO_FDS | NO_TRAILING_NUL },
+        [AWAKE] = { "keep-awake", 2, 2, SCREENS | SHARED, DISPATCH_NORMAL, NO_FDS | NO_TRAILING_NUL },
+        [SLEEP] = { "sleep", 1, 1, HOME | SEAT, DISPATCH_NORMAL, NO_FDS | EXACT },
         [REBOOT] = { "reboot", 1, ANY, 0, DISPATCH_NORMAL, 0 },            [POWEROFF] = { "poweroff", 1, ANY, 0, DISPATCH_NORMAL, 0 },
     };
     char *fields[16];
@@ -3949,7 +3992,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     case GO_HOME: if (!locked && !frame_holding(f)) go_home(place_find(PLACE_FRAME, f)); break;
     case LOCK: lock_enter(0); break;
     case IDLE_LOCK:
-        if (auto_lock && lock_after > 0 && !held_in_front(1)) {
+        if (auto_lock && lock_after > 0 && !keep_awake && !held_in_front(1)) {
             lock_enter(activity_step(ACTIVITY_DISCARD, 0) ? 0 : LOCK_GRACE);
             if (locked && lock_grace_until >= 0) activity_step(ACTIVITY_ARM, 0);
         }
@@ -3957,7 +4000,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     case BLANK:
         activity_step(ACTIVITY_DISCARD, 0);
         blank_state |= BLANK_SHARED;
-        if (blank_after <= 0) idle_wake(IDLE_WAKE);
+        if (blank_after <= 0 || keep_awake) idle_wake(IDLE_WAKE);
         break;
     case UNBLANK: blank_state &= ~BLANK_SHARED; break;
     case POWER_LOST:
@@ -3990,10 +4033,13 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         update_caps_owner();
         break;
     case TABLET:
+    case AWAKE:
         if (!locked) {
             int event = !strcmp(fields[1], "on") ? TABLET_EV_CMD_ON : !strcmp(fields[1], "off") ? TABLET_EV_CMD_OFF :
                         !strcmp(fields[1], "toggle") ? TABLET_EV_CMD_TOGGLE : -1;
-            if (event >= 0) tablet_apply(event, f->name, 1);
+            if (event < 0) break;
+            if (verb == TABLET) tablet_apply(event, f->name, 1);
+            else keep_awake_set(event == TABLET_EV_CMD_TOGGLE ? !keep_awake : event == TABLET_EV_CMD_ON, f->name);
         }
         break;
     case SLEEP:
@@ -4257,13 +4303,25 @@ static void battery_check(void)
 
 /* Native AC/battery laptop power-profile policy. Caches last applied AC state
  * and effective profile so routine 1% battery uevents do not rewrite sysfs.
+ * A CPU has one knob of ours: its driver's energy preference or, without one,
+ * the governor (a kernel's default may be "performance", full clock always).
+ * "powersave" only where no governor that follows the load is offered: with
+ * intel_pstate or amd_pstate, whose own powersave does; the generic one is the
+ * lowest clock always.
  * Every write is best-effort: missing or read-only sysfs knobs are ignored. */
+#ifndef CPU_SYSFS
+#define CPU_SYSFS "/sys/devices/system/cpu"
+#endif
 static void apply_power_profile(int force)
 {
-    static const struct { const char *profile, *epp1, *epp2, *acpi; } map[] = {
-        { "power", "balance_power", "power", "low-power" },
-        { "balanced", "balance_performance", NULL, "balanced" },
-        { "performance", "performance", NULL, "performance" },
+    static const struct { const char *available, *set; } knob[] = {
+        { "energy_performance_available_preferences", "energy_performance_preference" },
+        { "scaling_available_governors", "scaling_governor" },
+    };
+    static const struct { const char *profile, *value[2][3], *acpi; } map[] = {
+        { "power", { { "balance_power", "power" }, { "schedutil", "ondemand", "powersave" } }, "low-power" },
+        { "balanced", { { "balance_performance" }, { "schedutil", "ondemand", "powersave" } }, "balanced" },
+        { "performance", { { "performance" }, { "performance" } }, "performance" },
     };
     struct batteries b;
     batteries_read(&b, 0);
@@ -4278,16 +4336,21 @@ static void apply_power_profile(int force)
         if (strcmp(effective, map[i].profile) == 0) { m = i; break; }
     }
     int applied = 0;
-    DIR *d = opendir("/sys/devices/system/cpu");
+    DIR *d = opendir(CPU_SYSFS);
     for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
         if (strncmp(e->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)e->d_name[3])) continue;
-        char path[384], avail[256];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/%s/cpufreq/energy_performance_available_preferences", e->d_name);
-        if (base_read_line(path, avail, sizeof avail) <= 0) continue;
-        const char *want = token_in_list(avail, map[m].epp1) ? map[m].epp1 :
-                           (map[m].epp2 && token_in_list(avail, map[m].epp2)) ? map[m].epp2 : NULL;
+        char path[384], avail[256] = "";
+        size_t k = 0;
+        for (; k < sizeof knob / sizeof *knob; k++) {
+            snprintf(path, sizeof path, CPU_SYSFS "/%s/cpufreq/%s", e->d_name, knob[k].available);
+            if (base_read_line(path, avail, sizeof avail) > 0) break;
+        }
+        if (k == sizeof knob / sizeof *knob) continue;
+        const char *want = NULL;
+        for (size_t v = 0; v < 3 && !want; v++)
+            if (map[m].value[k][v] && token_in_list(avail, map[m].value[k][v])) want = map[m].value[k][v];
         if (!want) continue;
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/%s/cpufreq/energy_performance_preference", e->d_name);
+        snprintf(path, sizeof path, CPU_SYSFS "/%s/cpufreq/%s", e->d_name, knob[k].set);
         if (base_write_file(AT_FDCWD, path, want) == 0) applied = 1;
     }
     if (d) closedir(d);
@@ -4557,6 +4620,7 @@ static void sleep_finished(int slept, double seconds)
     apply_power_profile(1);
     spawn(settings_argv[0], settings_argv + 1, 0, NULL, NULL);
     screen_flush();
+    woke_at = base_monotonic_ms();
 }
 
 enum hibernate_wake { HIBERNATE_IN_SUSPEND, HIBERNATE_STANDALONE };
@@ -5090,6 +5154,7 @@ static const struct reexec_field reexec_globals[] = {
     REEXEC_VAR(session_caps_owned, "session_caps_owned", 'i'),
     REEXEC_VAR(home_waits, "home_waits", 's'),
     REEXEC_VAR(tablet.active, "tablet", 'i'),
+    REEXEC_VAR(keep_awake, "keep_awake", 'i'),
     REEXEC_VAR(rx.card, "card", 'f'),
     REEXEC_VAR(rx.locks, "key_locks", 'i'),
     REEXEC_VAR(rx.reexec_at, "reexec_at", 'd'),
@@ -6001,7 +6066,8 @@ static void reexec_restore(char *record)
     upd.reexec_at = rx.reexec_at;
     upd.carried = upd.restarted[0] != '\0';
     upd.scan_due = upd.dirty = 1;
-    write_locked_state();
+    state_flag(LOCK_STATE_FILE, locked != LOCK_UNLOCKED);
+    state_flag(KEEP_AWAKE_STATE_FILE, keep_awake);
     say("init: took over: %d outputs (%s), %zu services, lock phase %d", rx.noutputs,
         adopted > 0 ? "unchanged" : "rescanning", nservices, (int)locked);
 }
@@ -6128,7 +6194,7 @@ int main(int argc, char **argv)
         int status = 0;
         coldplug_pid = -1;
         if ((r = waitpid(pid, &status, WNOHANG)) == 0) {
-            kill(pid, SIGKILL);
+            kill(pid, SIGTERM);
             for (int i = 0; i < 100 && waitpid(pid, NULL, WNOHANG) == 0; i++) usleep(10000);
         } else if (r == pid && !(WIFEXITED(status) && WEXITSTATUS(status) == 0))
             say("init: the initramfs's coldplug failed (status %d); see the modules: lines above",
