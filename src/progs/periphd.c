@@ -936,7 +936,7 @@ static int eligible(const struct ifaddrs *a, int *tail)
     *tail = !strcmp(a->ifa_name, "tailscale0");
     if (*tail) {
         char flags[32], *end;
-        if (base_read_attr("/sys/class/net", a->ifa_name, "tun_flags", flags, sizeof flags) <= 0) return 0;
+        if (base_read_attr("/sys/class/net", a->ifa_name, "tun_flags", flags, sizeof flags) < 0) return 0;
         unsigned long v = strtoul(flags, &end, 0);
         return !*end && (v & 3) == 1; /* IFF_TUN, not TAP. */
     }

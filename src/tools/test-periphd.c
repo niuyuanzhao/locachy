@@ -7,15 +7,20 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/if_tun.h>
 #include <linux/uinput.h>
+#include <net/if.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -175,7 +180,8 @@ static void setup_process(pid_t parent)
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) _exit(126);
 }
 
-static void start(struct host *h)
+/* On loopback, or with its real choice of interfaces (on_loopback 0). */
+static void start(struct host *h, int on_loopback)
 {
     pid_t parent = getpid();
     h->pid = fork();
@@ -186,7 +192,7 @@ static void start(struct host *h)
         setenv("LOCACHY_PERIPH_STATE_PATH", h->state, 1) || setenv("LOCACHY_PERIPH_PID_PATH", h->pidfile, 1) ||
         setenv("LOCACHY_PERIPH_META_DIR", h->root, 1) || setenv("LOCACHY_PERIPH_RC_PATH", h->rc, 1) ||
         setenv("LOCACHY_PERIPH_DEV_ROOT", dev_path, 1) || setenv("LOCACHY_PERIPH_SYSFS_INPUT", dev_path, 1) ||
-        setenv("LOCACHY_PERIPH_TEST_LISTEN", "127.0.0.1:0", 1) ||
+        (on_loopback ? setenv("LOCACHY_PERIPH_TEST_LISTEN", "127.0.0.1:0", 1) : unsetenv("LOCACHY_PERIPH_TEST_LISTEN")) ||
         setenv("LOCACHY_PERIPH_TEST_MOCK_HID", h == &a ? hid_fixture : "", 1) ||
         setenv("LOCACHY_PERIPH_TEST_MOCK_CAM", h == &a ? "1" : "0", 1) ||
         setenv("LOCACHY_PERIPH_TEST_PING_MS", "1000", 1) ||
@@ -500,6 +506,108 @@ static void expect_wrong_alpn(int port)
     puts("PASS TLS rejects an unrelated ALPN even with a paired identity");
 }
 
+enum { NO_NAMESPACE = 77, TAILNET = 0x64401101 /* 100.64.17.1 */, OTHER_TUNNEL = 0x64401201 /* 100.64.18.1 */ };
+
+/* Bring interface NAME up, with ADDRESS unless it is 0. */
+static void interface_up(const char *name, uint32_t address)
+{
+    const struct sockaddr_in in = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(address) };
+    struct ifreq r = {0};
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    base_copy_z(r.ifr_name, sizeof r.ifr_name, name);
+    memcpy(&r.ifr_addr, &in, sizeof in);
+    check(fd >= 0 && (!address || !ioctl(fd, SIOCSIFADDR, &r)), "give the test interface its address");
+    r.ifr_flags = IFF_UP;
+    check(!ioctl(fd, SIOCSIFFLAGS, &r), "bring the test interface up");
+    close(fd);
+}
+
+/* A TUN or TAP interface; it exists until the returned descriptor is closed. */
+static int tunnel(const char *name, short kind, uint32_t address)
+{
+    struct ifreq r = { .ifr_flags = (short)(kind | IFF_NO_PI) };
+    int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
+    base_copy_z(r.ifr_name, sizeof r.ifr_name, name);
+    check(fd >= 0 && !ioctl(fd, TUNSETIFF, &r), "create the test interface");
+    interface_up(name, address);
+    return fd;
+}
+
+static int refused(uint32_t address)
+{
+    const struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(LOCACHY_PERIPH_DEFAULT_PORT),
+                                    .sin_addr.s_addr = htonl(address) };
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check(fd >= 0, "open a TCP socket");
+    int no = connect(fd, (const struct sockaddr *)&to, sizeof to) < 0 && errno == ECONNREFUSED;
+    close(fd);
+    return no;
+}
+
+/* In a network namespace of its own, on kernel TUN and TAP interfaces and their
+ * sysfs attributes: periphd serves and dials through a TUN named tailscale0,
+ * and neither through a TAP of that name nor through a TUN of another. */
+static void tailscale_case(void)
+{
+    char map[2][32], text[4096];
+    snprintf(map[0], sizeof map[0], "0 %u 1", (unsigned)geteuid());
+    snprintf(map[1], sizeof map[1], "0 %u 1", (unsigned)getegid());
+    int user = geteuid() != 0;
+    if (unshare(CLONE_NEWNET | CLONE_NEWNS | (user ? CLONE_NEWUSER : 0)) < 0 ||
+        (user && (base_write_file(AT_FDCWD, "/proc/self/setgroups", "deny") < 0 ||
+                  base_write_file(AT_FDCWD, "/proc/self/uid_map", map[0]) < 0 ||
+                  base_write_file(AT_FDCWD, "/proc/self/gid_map", map[1]) < 0)) ||
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
+        mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0 ||
+        access("/dev/net/tun", R_OK | W_OK) < 0) {
+        printf("SKIP peripheral sharing over tailscale0: no network namespace with its own sysfs and /dev/net/tun here (%s)\n",
+               strerror(errno));
+        exit(NO_NAMESPACE);
+    }
+    fixture(&a, "tail-a");
+    fixture(&b, "tail-b");
+    record(&a, b_id, b.fingerprint, "\"hid\"", 0);
+    record(&b, a_id, a.fingerprint, "\"hid\"", 1);
+    /* B only uses devices: what export-client saves, and no host certificate, so it does not listen. */
+    char client[PATH_CAP], bundle[PATH_CAP], peer[PATH_CAP], from[PATH_CAP], to[PATH_CAP];
+    path(client, b.root, "client");
+    path(bundle, client, a_id);
+    snprintf(peer, sizeof peer, "peers/%s.json", a_id);
+    check(!mkdir(client, 0700) && !mkdir(bundle, 0700), "create the client credential store");
+    const char *const moved[][2] = { { "host-cert.pem", "client-cert.pem" }, { "host-key.pem", "client-key.pem" }, { peer, "peer.json" } };
+    for (size_t i = 0; i < COUNT(moved); i++) {
+        path(from, b.root, moved[i][0]);
+        path(to, bundle, moved[i][1]);
+        check(!rename(from, to), "store the client credentials");
+    }
+    /* This computer's own settings may name another port. */
+    check(access(RC_CONF, F_OK) || !mount(a.rc, RC_CONF, NULL, MS_BIND, NULL), "use the fixture's settings");
+
+    interface_up("lo", 0);
+    int tap = tunnel("tailscale0", IFF_TAP, TAILNET);
+    (void)tunnel("tunnel1", IFF_TUN, OTHER_TUNNEL); /* until this process ends */
+    start(&a, 0);
+    check(await_text(a.state, "state=\"idle\""), "the exporter has chosen its interfaces");
+    check(refused(TAILNET), "a TAP named tailscale0 gets no listener");
+    check(refused(OTHER_TUNNEL) && refused(INADDR_LOOPBACK), "a TUN of another name and loopback get no listener");
+
+    close(tap);
+    (void)tunnel("tailscale0", IFF_TUN, TAILNET);
+    start(&b, 0);
+    check(await_text(b.state, "state=\"idle\""), "the importer runs without a listener");
+    char endpoint[32];
+    snprintf(endpoint, sizeof endpoint, "100.64.17.1:%d", LOCACHY_PERIPH_DEFAULT_PORT);
+    const char *const list[] = { "remote-list", a_id, endpoint, NULL };
+    /* The exporter listens there from the link event on; each later one opens its listeners anew. */
+    int64_t end = base_monotonic_ms() + LIMIT_MS;
+    int status;
+    while ((status = cli(&b, list, text, sizeof text)) > 0 && base_monotonic_ms() < end) poll(NULL, 0, 100);
+    if (status) fprintf(stderr, "CLI remote-list exited %d: %s\n", status, text);
+    check(!status, "a paired peer reaches the exporter through the TUN tailscale0");
+    check(refused(OTHER_TUNNEL) && refused(INADDR_LOOPBACK), "the port stays closed outside tailscale0");
+    puts("PASS a TUN named tailscale0 carries paired sharing; a TAP of that name, another TUN and loopback are refused");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) { fprintf(stderr, "Usage: %s PATH-TO-PERIPHD\n", argv[0]); return 2; }
@@ -515,6 +623,16 @@ int main(int argc, char **argv)
     path(hid_fixture, root, "hid.json");
     path(dev_path, root, "empty");
     check(mkdir(dev_path, 0700) == 0, "isolate device scans from hardware");
+    fflush(stdout);
+    pid_t tailscale = fork();
+    check(tailscale >= 0, "fork the tailscale0 case");
+    if (!tailscale) {
+        working_dir = 0; /* its daemons are its own to end, the fixture tree is not */
+        tailscale_case();
+        exit(0);
+    }
+    int result = wait_child(&tailscale, base_monotonic_ms() + 3 * LIMIT_MS);
+    check(result == 0 || result == NO_NAMESPACE, "peripheral sharing over tailscale0");
     char text[4096], valid_hid[sizeof text];
     controller(valid_hid, sizeof valid_hid, pad_keys, pad_axes, "false", 4, "", "true");
     write_text(hid_fixture, valid_hid);
@@ -525,8 +643,8 @@ int main(int argc, char **argv)
 
     record(&a, b_id, b.fingerprint, "\"extdisplay\"", 0);
     record(&b, a_id, a.fingerprint, "\"hid\",\"camera\"", 1);
-    start(&a);
-    start(&b);
+    start(&a, 1);
+    start(&b, 1);
     int port = await_port(&a);
     check(port > 0 && await_port(&b) > 0, "both rootless TLS listeners publish their ephemeral ports");
     control_slots(&b);
