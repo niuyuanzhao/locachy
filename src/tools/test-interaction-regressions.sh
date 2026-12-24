@@ -520,7 +520,7 @@ run drives-state "$out/drives-state" "$out/drives-fixtures"
 build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c" -lblkid
 run drives-eject "$out/drives-eject" "$out/drives-eject-fixtures" "$src/link/locachy-storage"
 for test in gestures libinput audio-packages audio-client audio-isolation face-camera kernel-choice \
-            boot-kernel update-boot root-boot-unit install installer-profile installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper libva-intel-driver gamescope rclone \
+            boot-kernel update-boot root-boot-unit install installer-profile installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper libva-intel-driver rclone \
             local-packages local-build repos stack-merge firmware pkg-sync libinput-tools upstream gate-errors vm target-root build-matrix; do
     # firmware (python): the C test above is the step firmware.
     check "${test/#firmware/firmware (python)}" python3 -B "$src/tools/test-$test.py" "$out"

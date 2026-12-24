@@ -612,9 +612,26 @@ Arch recipes on ARM64).
 | `libmupdf` | Standalone Markdown heading anchors without system `cmark-gfm` | PDF, EPUB and `view-render` |
 | `libpaper` | Repeated init/done, catalog cleanup and XDG ownership | ASan/UBSan with leak detection |
 | `libva-intel-driver` | Driver `dlopen` ABI check and BT.601/BT.709/SMPTE 240M VPP capability advertisement | Same checks under ASan/UBSan with leak detection |
-| `gamescope` | Binary/linkage check, plus headless `ConfigureRequest`/`ConfigureNotify` live-geometry probe when software Vulkan (`vulkan-swrast`) and writable `/dev/udmabuf` are available | Headless `1920x1200` `ConfigureRequest` live-geometry and no-op synthetic `ConfigureNotify` probe (requires `vulkan-swrast` and writable `/dev/udmabuf`) |
 | `libinput` | Raised epoch, `libinput.so` provides, Panasonic circular-pad quirks, link and context creation | Patched upstream circular-scroll litest and pointer VM tests remain separate release checks |
 | `libinput-tools` | CLI commands and helpers, no debug GUI, ELF/runtime dependencies and matching `libinput` release | No separate suite |
+
+A patch that upstream has taken over is withdrawn by deleting its directory
+under `pkgbuilds/`. A machine that has LOCachy's build installed goes back to
+the repositories' package in its next update. LOCachy's build has a raised
+epoch, so pacman takes it for the higher version, and `pacman -Su` alone would
+keep it for good. Check therefore lists the package as `repo NAME OLD -> NEW
+(the repository's again: LOCachy's build is withdrawn)`, and Apply names it to
+pacman in the one transaction that updates the host; in a prepared update it is
+in every build and contract root as well. After the transaction the build's
+archive, its record and what else was kept of it under
+`/var/lib/locachy/local-packages/` (`NAME.json`, `NAME.build.json`,
+`upstream/NAME`, `last-good/NAME`) are deleted. Containers need nothing of
+their own: they are built again after every change of the host, and what the
+repositories have comes from there.
+
+When no selected repository has the package, it is neither removed nor silently
+kept: the update stops and names it. Remove the package (`locachy-pkg remove
+NAME`), or select a repository that has it.
 
 For development only, run `locachy-build --regress-prepared DIR SHA256`
 against the same sealed candidates, normally on a disposable development host

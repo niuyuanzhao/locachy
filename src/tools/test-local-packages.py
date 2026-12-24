@@ -85,6 +85,7 @@ class LocalPackages(unittest.TestCase):
         self.published = []
         self.patch("publish_merged", lambda: self.published.append("published"))
         self.patch("aur_versions", lambda names: self.fail(f"AUR must not be queried for {names}"))
+        self.patch("repo_info", lambda name, **how: None)
         self.patch("host_hash", lambda: "host-current")
         self.patch("build_host_hash", lambda path, recipes=None: "build-current")
         self.patch("on_host_root", lambda: False)
@@ -212,7 +213,7 @@ class LocalPackages(unittest.TestCase):
                    "locachy_transaction": types.SimpleNamespace(snapshot=snapshot)}
         self.patch("helper_module", helpers.__getitem__)
         self.patch("repo_info", {"extra/labwc": ("extra", stable, "stable"),
-                                 "labwc": ("extra", stable, "stable")}.__getitem__)
+                                 "labwc": ("extra", stable, "stable")}.get)
         self.patch("transaction_host_hash", lambda: "current")
         self.patch("repo_url", lambda name, default: "" if name == "apps" else REPO_URL(name, default))
         rows = pkg.plan(check_source=False)
@@ -257,7 +258,7 @@ class LocalPackages(unittest.TestCase):
         self.host["removed-output"] = "1-1"
         (self.records / "removed-output.json").write_text('{"name":"removed-output","version":"1-1"}\n')
         snapshot.reset_mock()
-        with self.assertRaisesRegex(RuntimeError, "removed-output: local recipe is missing"):
+        with self.assertRaisesRegex(RuntimeError, "removed-output: local recipe is missing, no selected repository has it"):
             pkg.plan(check_source=False)
         snapshot.assert_not_called()
 
@@ -917,13 +918,76 @@ class LocalPackages(unittest.TestCase):
         self.record()
         (self.recipe / "PKGBUILD").unlink()
         rows = pkg.plan()
-        self.assertIn(("host", "local", "labwc-locachy", "0.20.2-1.1", "local recipe is missing"), rows)
-        self.patch("repo_info", lambda name: self.fail("local package queried in repository"))
+        self.assertIn(("host", "local", "labwc-locachy", "0.20.2-1.1",
+                       "local recipe is missing, no selected repository has it; remove the package"), rows)
         self.patch("aur_info", lambda names: self.fail("local package queried in AUR"))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             pkg.cmd_info(["labwc-locachy"])
         self.assertIn("\tlocal\tLOCachy\t0.20.2-1.1\tlocal recipe is missing", output.getvalue())
+
+    def test_a_withdrawn_build_is_the_repositories_package_for_every_query(self):
+        """Its recipe gone and the repositories having it, a recorded package is no local one any more: nothing asks for
+        its recipe, the update replaces the build, and only a replaced build is forgotten. The transactions
+        themselves are test-update-transaction.py's (WithdrawnBuild)."""
+        ours, theirs = "1:3.17.3-2", "3.17.4-1"
+        self.record()
+        self.patch("repo_info", lambda name, **how: ("extra", theirs, "A tool") if name == "tool" else None)
+        self.patch("transaction_closure", lambda names, *, resolve=False: names == ["tool"] if resolve else set(names))
+        self.patch("aur_info", lambda names: self.fail(f"unexpected AUR lookup {names}"))
+        kept = [self.records / rel for rel in ("tool.json", "tool.build.json", "upstream/tool/candidates/a/lock.json",
+                                               "last-good/tool/record.json")]
+        for path in kept:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"name": "tool", "version": ours, "artifact": "tool.pkg.tar.zst"}))
+        self.host["tool"] = ours
+        self.assertEqual(pkg.local_names(), {"labwc-locachy"})
+        self.assertEqual(pkg.local_rebuilds(pkg.local_recipes(build=False), self.host), [])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pkg.cmd_info(["tool"]), 0)
+        self.assertEqual(out.getvalue(), f"tool\trepo\textra\t{theirs}\tA tool\t{ours}\n")
+        # Removed earlier and wanted again: from the repository, whatever the old record says.
+        self.assertEqual(pkg.unknown_packages(["tool"]), [])
+        installs = []
+        self.patch("run_pacman", lambda argv, **how: installs.append(argv) or True)
+        self.patch("module_definitions", dict)
+        self.patch("gpu_packages", lambda *args: [])
+        self.patch("package_depends", lambda *args: [])
+        self.assertEqual(pkg.install_missing(["tool"], {}), 0)
+        self.assertEqual(installs, [["pacman", "-S", "--needed", "--noconfirm", *OWN, "tool"]])
+        for installed, replaced in (({"tool": ours}, True), ({"tool": "3.17.3-1"}, True), ({"tool": theirs}, False), ({}, False)):
+            with self.subTest(installed=installed):
+                self.assertEqual(pkg.withdrawn_packages(installed), {"tool": theirs} if replaced else {})
+        # A build with the repository's very version is told by its record.
+        (self.records / "tool.json").write_text(json.dumps({"name": "tool", "version": theirs, "artifact": "tool.pkg.tar.zst"}))
+        self.assertEqual(pkg.withdrawn_packages({"tool": theirs}), {"tool": theirs})
+        self.patch("BUILT_PACKAGES", str(self.root / "built"))
+        kept.append(self.root / "built/tool.pkg.tar.zst")
+        kept[-1].parent.mkdir()
+        kept[-1].touch()
+        # Another recipe makes it, or its own is there again: not withdrawn.
+        for recipe, packages in (("bundle", ["bundle", "tool"]), ("tool", ["tool"])):
+            directory = self.src / "pkgbuilds" / recipe
+            directory.mkdir()
+            (directory / "upstream.json").write_text(json.dumps({"schema": 1, "provider": "git", "packages": packages}))
+            with self.subTest(recipe=recipe):
+                self.assertEqual(pkg.withdrawn_packages(), {})
+                self.assertIn("tool", pkg.local_names({}))
+            shutil.rmtree(directory)
+        # Not replaced (the transaction failed): all of it stays. Replaced: all of it goes, and nothing else. What
+        # depends on it is built again for the replacement, not already for the missing recipe.
+        upstream = types.SimpleNamespace(build_fingerprint=lambda path, local, db: sorted(local))
+        for version, stays in ((ours, True), (theirs, False)):
+            self.host["tool"] = version
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                pkg.forget_withdrawn()
+            with mock.patch.object(pkg, "helper_module", lambda name: upstream):
+                self.assertEqual(LocalPackages.original_build_hash(str(self.recipe)), ["labwc-locachy", *(["tool"] if stays else [])])
+            self.assertEqual([path.exists() for path in kept], [stays] * len(kept), version)
+            self.assertEqual("tool is the repository's package again" in out.getvalue(), not stays)
+        self.assertTrue((self.records / "labwc-locachy.json").exists())
+        self.patch("repo_updates", lambda: ([], {"base": "1", "tool": theirs}))
+        self.assertEqual(pkg.plan(), [])
 
     def test_fingerprint_is_the_recipes_and_excludes_local_outputs(self):
         self.patch("build_host_hash", LocalPackages.original_build_hash)

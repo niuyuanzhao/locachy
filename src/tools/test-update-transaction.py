@@ -2455,6 +2455,183 @@ class KeptModules(unittest.TestCase):
         self.assertEqual(stray.read_text(), "somebody's\n")
 
 
+@unittest.skipUnless(HAVE_PACMAN and os.geteuid() == 0, "real transactions need Linux root (a user namespace suffices)")
+class WithdrawnBuild(unittest.TestCase):
+    """LOCachy no longer carries a recipe whose build is installed (its raised epoch makes it the higher version): Check
+    and Apply on both host paths, with real packages, repository and pacman in a root of their own."""
+    OURS, THEIRS = "1:3.17.3-2", "3.17.4-1"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="withdrawn-", dir=SCRATCH)
+        self.addCleanup(self.temp.cleanup)
+        self.work = work = Path(self.temp.name).resolve()
+        self.db, self.records, self.src = work / "root/var/lib/pacman", work / "records", work / "src"
+        self.repo, self.merged, self.calls = work / "repo", work / "merged", work / "calls"
+        for directory in (self.db, self.records, self.repo, self.merged / "sync", work / "bin", work / "cache",
+                          work / "containers", self.src / "pkgbuilds",
+                          *(self.src / name for name in pkg.state.TEST_PATHS if "." not in name and name != "packages")):
+            directory.mkdir(parents=True)
+        for name in ("rc.conf", "packages"):
+            (self.src / name).write_text("")
+        config = work / "pacman.conf"
+        config.write_text(f"[options]\nArchitecture = auto\nCacheDir = {work}/cache/\nHookDir = {work}/hooks\n"
+                          f"SigLevel = Never\nLocalFileSigLevel = Never\n[extra]\nServer = file://{self.repo}\n")
+        wrapper = work / "bin/pacman"
+        wrapper.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >>"{self.calls}"\n'
+                           f'exec {shutil.which("pacman")} --root "{work}/root" --dbpath "{self.db}" --config "{config}" '
+                           '--logfile /dev/null "$@"\n')
+        wrapper.chmod(0o755)
+        (work / "manifest").write_text("lib\ntool\n")
+        for patch in (mock.patch.dict(os.environ, PATH=f"{work}/bin{os.pathsep}{os.environ['PATH']}", LC_ALL="C"),
+                      mock.patch.object(pkg.state, "MODULES", str(work / "modules")),
+                      mock.patch.object(pkg.state.locachy_stack, "record", lambda *args: None),
+                      mock.patch.object(pkg.locachy_drivers, "sync", list),
+                      mock.patch.multiple(
+                          pkg, SRC=str(self.src), LOCAL_DB=str(self.db / "local"), LOCAL_RECORDS=str(self.records),
+                          PACMAN_CONFIG=str(config), MERGED_DB=str(self.merged), CHECK_DB=str(work / "check"),
+                          BUILT_PACKAGES=str(work / "built"),
+                          MANIFEST=str(work / "manifest"), CONF_DIR=str(work / "containers"), RC_CONF=str(work / "rc.conf"),
+                          BUILT_HOST_FILE=str(work / "built-host"), SOURCE_COMMIT_FILE=str(work / "source-commit"),
+                          SOURCE_PENDING_FILE=str(work / "source-pending"), SOURCE_UNBUILT_FILE=str(work / "source-unbuilt"),
+                          in_net=list, on_host_root=lambda: False, board_note=str, module_definitions=dict,
+                          load_manifest=lambda path=None: ["lib", "tool"],
+                          load_installed_db=lambda: pkg.locachy_stack.load_local_db_graph(str(self.db / "local")),
+                          selected_kernel=lambda: "linux", machine_module_packages=lambda leaves: [],
+                          needed_gpu_packages=lambda *args: [], aur_versions=lambda names: self.fail(f"AUR asked for {names}"),
+                          checked_pacman_sync=lambda: pkg.locachy_stack.sync_versions(str(config), str(self.merged)))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.publish(self.package("lib", "2-1"), self.package("tool", self.THEIRS))
+        self.install(self.package("lib", "1-1"), self.package("tool", self.OURS, "LOCachy's"))
+        (self.merged / "local").symlink_to(self.db / "local")
+        shutil.copytree(self.merged / "sync", self.db / "sync")
+        self.artifact = self.records / "transactions/plan-old/prepared/tool" / f"tool-{self.OURS}-any.pkg.tar.zst"
+        self.artifact.parent.mkdir(parents=True)
+        self.artifact.touch()
+        (self.records / "tool.json").write_text(json.dumps({"name": "tool", "version": self.OURS, "artifact": str(self.artifact)}))
+        (self.records / "upstream/tool/candidates").mkdir(parents=True)
+
+    def package(self, name, version, maker="the repository's"):
+        tree = self.work / f"{name}-{version}"
+        (tree / "usr/bin").mkdir(parents=True)
+        (tree / "usr/bin" / name).write_text(f"{maker} {name}\n")
+        (tree / ".PKGINFO").write_text(f"pkgname = {name}\npkgver = {version}\npkgdesc = fixture\narch = any\nsize = 1\n")
+        archive = self.work / f"{name}-{version}-any.pkg.tar.zst"
+        subprocess.run(["bsdtar", "-acf", archive, "-C", tree, ".PKGINFO", "usr"], check=True)
+        return archive
+
+    def publish(self, *archives):
+        for stale in self.repo.iterdir():
+            stale.unlink()
+        paths = [shutil.copy(archive, self.repo) for archive in archives]
+        subprocess.run(["repo-add", "-q", str(self.repo / "extra.db.tar.gz"), *paths], check=True, capture_output=True)
+        shutil.copyfile(self.repo / "extra.db.tar.gz", self.merged / "sync/extra.db")
+
+    def install(self, *archives):
+        subprocess.run(["pacman", "-U", "--noconfirm", *map(str, archives)], check=True, capture_output=True)
+
+    def installed(self):
+        return dict(line.split() for line in subprocess.check_output(["pacman", "-Q"], text=True).splitlines())
+
+    def apply(self, rows):
+        """Apply's host target: its status, its messages and the transactions pacman was given."""
+        self.calls.write_text("")
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+            status = pkg.apply_target("host", rows)
+        return status, out.getvalue(), [c for c in self.calls.read_text().splitlines() if re.search(r"(^| )-(Su|S|U|R\w*)( |$)", c)]
+
+    def tracked(self):
+        """A tracked local package beside it: the host is updated by the prepared transaction."""
+        recipe = self.src / "pkgbuilds/example"
+        recipe.mkdir()
+        (recipe / "PKGBUILD").write_text("pkgname=example\n")
+        (recipe / "upstream.json").write_text('{"schema":1,"provider":"arch-gitlab","package":"example"}\n')
+        candidate = {"candidate_id": "c" * 64, "package_version": "1:2-1", "source_version": "2-1", "upstream_tag": "2-1",
+                     "gate": "example-smoke-v1"}
+        patch = mock.patch.object(pkg, "checked_local_candidates", lambda *args: (
+            {"example": {"baseline_dir": str(recipe), "recipe_dir": str(recipe), "candidate": candidate}}, {}))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.install(self.package("example", "1:1-1"))
+        (self.records / "example.json").write_text('{"name":"example","version":"1:1-1"}')
+        return recipe, candidate
+
+    def seal(self, reference, recipe, candidate):
+        """What the builds and contracts leave for this snapshot: their root had the repository's tool."""
+        directory = Path(reference["directory"])
+        data = json.loads((directory / "plan.json").read_text())
+        prepared = directory / "prepared/example"
+        prepared.mkdir(parents=True)
+        artifact = Path(shutil.copy(self.package("example", "1:2-1"), prepared))
+        base = f"lib 2-1\ntool {self.THEIRS}\n"
+        (prepared / "target-base-packages.txt").write_text(base)
+        (prepared / "target-packages.txt").write_text(base + "example 1:2-1\n")
+        digest, source = tx.file_hash(artifact), data["test_source"]["sha256"]
+        tx.write_json(prepared / "result.json", {
+            "name": "example", "version": "1:2-1", "artifact": str(artifact), "sha256": digest,
+            "source_host_sha256": data["host_sha256"], "recipe_sha256": data["recipes"]["example"]["recipe_sha256"],
+            "target_base_sha256": tx.file_hash(prepared / "target-base-packages.txt"),
+            "target_packages_sha256": tx.file_hash(prepared / "target-packages.txt"),
+            "record": {"name": "example", "recipe": tx.tree_hash(recipe), "upstream_candidate": candidate["candidate_id"]},
+            "tests": {"id": candidate["gate"], "passed": True, "artifact_sha256": digest, "artifacts": {"example": digest},
+                      "test_hash": source, "source_sha256": source}})
+        return data
+
+    def assert_replaced(self, status, said, transactions, **others):
+        self.assertEqual(status, 0, said)
+        self.assertEqual(self.installed(), {"lib": "2-1", "tool": self.THEIRS, **others})
+        self.assertEqual((self.work / "root/usr/bin/tool").read_text(), "the repository's tool\n")
+        self.assertEqual(len(transactions), 1, transactions)  # with the rest of the host's update
+        self.assertIn("tool is the repository's package again", said)
+        self.assertEqual([*self.records.glob("tool*"), *self.records.glob("*/tool")], [])
+        self.assertFalse(self.artifact.exists())
+        (self.work / "built-host").write_text(pkg.host_hash() + "\n")  # the programs' own build
+        self.assertEqual(pkg.plan(), [])  # a second Check: nothing
+
+    def test_a_sync_before_the_update_leaves_the_build_alone(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pkg.cmd_sync(), 0)
+            self.assertEqual(pkg.cmd_status(machine=True), 0)
+        self.assertIn("Fully converged", out.getvalue())
+        self.assertNotIn("local-rebuild", out.getvalue())
+        self.assertEqual(self.installed(), {"lib": "1-1", "tool": self.OURS})
+        self.assertTrue((self.records / "tool.json").is_file())
+
+    def test_a_plain_host_update_installs_the_repositorys_package(self):
+        rows = pkg.plan()
+        self.assertEqual([r for r in rows if r[0] == "host"], [
+            ("host", "repo", "lib", "1-1", "2-1"),
+            ("host", "repo", "tool", self.OURS, f"{self.THEIRS} (the repository's again: LOCachy's build is withdrawn)")])
+        self.assertLess(max(len(field) for row in rows for field in row[3:]), 80)  # as packages.c keeps them
+        self.assertIsNone(rows.prepared)
+        self.assert_replaced(*self.apply(rows))
+
+    def test_a_prepared_host_update_installs_the_repositorys_package(self):
+        recipe, candidate = self.tracked()
+        rows = pkg.plan()
+        self.assertIn(("host", "repo", "tool", self.OURS,
+                       f"{self.THEIRS} (the repository's again: LOCachy's build is withdrawn)"), rows)
+        data = self.seal(rows.prepared, recipe, candidate)
+        self.assertEqual(data["missing"], ["tool"])  # so in every build and contract root as well
+        self.assertEqual(set(data["recipes"]), {"example"})
+        self.assert_replaced(*self.apply(rows), example="1:2-1")
+        self.assertTrue((self.records / "example.json").is_file())
+
+    def test_a_build_no_repository_has_stays_and_is_an_error(self):
+        self.publish(self.package("lib", "3-1"))
+        reason = "local recipe is missing, no selected repository has it; remove the package"
+        rows = pkg.plan()
+        self.assertIn(("host", "local", "tool", self.OURS, reason), rows)
+        status, said, _ = self.apply(rows)
+        self.assertEqual(status, 1)
+        self.assertIn("local recipe for tool is missing; not replaced from the AUR", said)
+        self.assertEqual(self.installed(), {"lib": "3-1", "tool": self.OURS})
+        self.assertTrue((self.records / "tool.json").is_file() and self.artifact.is_file())
+        self.tracked()
+        with self.assertRaisesRegex(RuntimeError, f"tool: {reason}; update cannot be prepared"):
+            pkg.plan()
+
+
 class UnmanagedClosureAndPruning(unittest.TestCase):
     """Shared transitive closure, unmanaged-in-root / local-deps helpers, and
     verify_install_versions handling of upgraded unmanaged packages pruned in

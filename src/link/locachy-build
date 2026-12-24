@@ -371,8 +371,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         kept_modules=() kept=$(tx_run kept-modules) || die "cannot read which kernel modules are kept"
         [ -z "$kept" ] || mapfile -t kept_modules <<<"$kept"
         pacman -Su --noscriptlet --noconfirm --ignore "$ignored" "${kept_modules[@]}" "${assume[@]}"
-        # Declared packages the host lacks: the host's transaction installs
-        # them with the candidates, so every build and contract root has them.
+        # Declared packages the host lacks, and the repositories' packages that
+        # replace withdrawn local builds (a lower version too): the host's
+        # transaction installs them with the candidates, so every build and
+        # contract root has them.
         [ "${#declared[@]}" -eq 0 ] ||
             pacman -S --needed --noscriptlet --noconfirm "${kept_modules[@]}" "${assume[@]}" "${declared[@]}"
         if [ "${#keep_roots[@]}" -gt 0 ]; then

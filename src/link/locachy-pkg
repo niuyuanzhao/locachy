@@ -945,10 +945,34 @@ def local_recipes(build=True):
     return recipes
 
 
+def withdrawn_packages(installed=None):
+    """Recorded packages whose recipe LOCachy no longer carries and the selected repositories have: name -> their
+    version. They are the repositories' again. With installed (name -> version), those the next update replaces, by a
+    lower version too: a local build's epoch is raised."""
+    recipes = baseline_recipes()
+    gone = locachy_upstream.recipe_record_names(LOCAL_RECORDS) - recipes.keys() - recipe_outputs(recipes).keys()
+    found = {name: info[1] for name in sorted(gone) if (info := repo_info(name))}
+    return found if installed is None else {
+        name: version for name, version in found.items()
+        if name in installed and (installed[name] != version or local_record(name).get("version") == version)}
+
+
+def forget_withdrawn():
+    """After the host's transaction: delete what is kept of the local builds that the repositories' packages replaced."""
+    installed = local_packages(LOCAL_DB)
+    for name, version in withdrawn_packages().items():
+        if installed.get(name, version) == version:
+            archive = os.path.join(BUILT_PACKAGES, local_record(name).get("artifact") or name)
+            for path in (archive, f"upstream/{name}", f"last-good/{name}", f"{name}.build.json", f"{name}.json"):
+                lsys.remove_path(os.path.join(LOCAL_RECORDS, path))
+            print(f"===> host: {name} is the repository's package again; the record of LOCachy's build is removed", flush=True)
+
+
 def local_names(recipes=None):
-    """Records keep a package local even if its source recipe disappears."""
+    """Records keep a package local even if its source recipe disappears, unless the repositories have it."""
     names = set(local_recipes(build=False) if recipes is None else recipes)
-    return names | set(baseline_recipes()) | recipe_outputs().keys() | locachy_upstream.recipe_record_names(LOCAL_RECORDS)
+    return (names | set(baseline_recipes()) | recipe_outputs().keys() |
+            locachy_upstream.recipe_record_names(LOCAL_RECORDS)) - withdrawn_packages().keys()
 
 
 def recipe_info(name, path):
@@ -979,15 +1003,17 @@ def local_record(name):
 
 
 def build_host_hash(path, recipes=None):
-    """Installed versions of what the recipe at path builds and runs against."""
-    return helper_module("locachy_upstream").build_fingerprint(path, local_names(recipes), LOCAL_DB)
+    """Installed versions of what the recipe at path builds and runs against; no recorded build is part of it, as in
+    the build's own record (_stage_local_recipe): not one that is withdrawn either, until the update replaces it."""
+    local = local_names(recipes) | locachy_upstream.recipe_record_names(LOCAL_RECORDS)
+    return helper_module("locachy_upstream").build_fingerprint(path, local, LOCAL_DB)
 
 
 def local_rebuild_reason(name, installed_version, recipes):
     """Why the local package name (installed_version) is built again, '' while
     its recorded build matches its recipe (recipes[name]) and the host."""
     if name not in recipes:
-        return STALE_TRACKED.get(name, "local recipe is missing")
+        return STALE_TRACKED.get(name, "local recipe is missing, no selected repository has it; remove the package")
     path, record = recipes[name], local_record(name)
     if not record:
         return "no recorded local build"
@@ -1632,7 +1658,8 @@ def plan(check_source=True, apps_commit=None):
         machine_missing = ([p for p in machine_module_packages(load_manifest(MANIFEST)) if p not in host]
                            if os.path.isfile(MANIFEST) else [])
         missing = declared_missing(host)
-        declared = [n for n in dict.fromkeys(missing + machine_missing) if n in newest and n not in local_owned]
+        withdrawn = withdrawn_packages(host)
+        declared = [n for n in dict.fromkeys(missing + machine_missing) if n in newest and n not in local_owned] + [*withdrawn]
         foreign = {n: v for n, v in host.items() if n not in newest and n not in local_owned}
         owned = {name: local_packages(os.path.join(STATE_DIR, name, "upper/var/lib/pacman/local")) for name in containers()}
         aur_names = set(foreign) | {n for pkgs in owned.values() for n in pkgs if n not in newest and n not in local_owned}
@@ -1641,7 +1668,9 @@ def plan(check_source=True, apps_commit=None):
             foreign, aur, local_owned, declared, target_versions=newest,
             check_pacman=bool(updates or declared),
         )
-        rows += [("host", "repo", n, old, new) for n, old, new in updates if n not in local_owned]
+        rows += [("host", "repo", n, old, new) for n, old, new in updates if n not in local_owned and n not in withdrawn]
+        rows += [("host", "repo", n, host[n], f"{new} (the repository's again: LOCachy's build is withdrawn)")
+                 for n, new in withdrawn.items()]
         for n, v in sorted(foreign.items()):
             if n in aur_blockers:
                 rows.append(("host", "aur", n, v, f"{aur[n]} ({aur_blockers[n]})"))
@@ -1652,7 +1681,7 @@ def plan(check_source=True, apps_commit=None):
             if candidates or git_candidates:
                 for name in sorted(local_rebuildable & host.keys()):
                     if name not in recipes:
-                        raise RuntimeError(f"{name}: local recipe is missing; update cannot be prepared")
+                        raise RuntimeError(f"{name}: {local_rebuild_reason(name, host[name], recipes)}; update cannot be prepared")
                     if name not in prepared_recipes:
                         entry = {"baseline_dir": baselines[name], "recipe_dir": recipes[name]}
                         if name in git_candidates:
@@ -1821,18 +1850,18 @@ def install_tracked(missing):
     updates, newest, installed, baselines = host_snapshot()
     selected = set(installed) | set(missing)
     candidates, pins = checked_local_candidates(baselines, selected)
-    prepared_aur = {}
+    prepared_aur, withdrawn = {}, [*withdrawn_packages(installed)]
     if updates:
         local_owned = local_names(baselines)
         foreign = {n: v for n, v in installed.items() if n not in newest and n not in local_owned}
         aur = aur_versions(foreign) if foreign else {}
-        blockers = blocking_aur_packages(foreign, aur, local_owned, target_versions=newest)
+        blockers = blocking_aur_packages(foreign, aur, local_owned, withdrawn, target_versions=newest)
         prepared_aur = aur_snapshot_entries(blockers, installed, aur)
     keep_roots = (compute_closure(load_manifest(MANIFEST), selected, None, roots_only=True) | set(missing)
                   if os.path.isfile(MANIFEST) else None)
     ref = helper_module("locachy_transaction").snapshot(
         LOCAL_RECORDS, os.path.join(MERGED_DB, "sync"), PACMAN_CONFIG, transaction_host_hash(),
-        candidates, pins, test_source=SRC, keep_roots=keep_roots, missing=None, aur=prepared_aur)
+        candidates, pins, test_source=SRC, keep_roots=keep_roots, missing=withdrawn, aur=prepared_aur)
     return install_prepared_host(ref, baselines)
 
 
@@ -1847,6 +1876,7 @@ def install_prepared_host(reference, recipes):
     transaction.preserve_installed(local_results, LOCAL_RECORDS)
     transaction.install(reference, directory, data, results, transaction_host_hash,
                         db_path=os.path.dirname(LOCAL_DB), net=in_net)
+    forget_withdrawn()
     installed = local_packages(LOCAL_DB)
     for name, result in results.items():
         if installed.get(name) != result["version"]:
@@ -1967,8 +1997,10 @@ def apply_target(t, rows):
             print(f"===> host: keyring packages first ({' '.join(keyrings)})", flush=True)
             if rc := run(["pacman", "-S", "--needed", "--noconfirm", *lsys.assume_installed_args(), *keyrings], net=True):
                 return rc
-        if rc := run(["pacman", "-Su", "--noconfirm", *state.overwrite_kept_modules(), *lsys.assume_installed_args()], net=True):
+        if rc := run(["pacman", "-Su", "--noconfirm", *state.overwrite_kept_modules(), *lsys.assume_installed_args(),
+                      *withdrawn_packages(installed)], net=True):
             return rc
+        forget_withdrawn()
         recipes, installed = local_recipes(build=False), local_packages(LOCAL_DB)
         local = {r[2] for r in mine if r[1] == "local"} | (
             {n for n, _ in local_rebuilds(recipes, installed)} if local_names(recipes) else set())

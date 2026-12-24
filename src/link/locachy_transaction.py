@@ -526,8 +526,9 @@ def snapshot(state_dir, sync_dir, pacman_config, host_sha256, recipes, candidate
     """recipes maps local names to {baseline_dir, recipe_dir, candidate}.
     aur maps host AUR package names to {version, target_version, reason, provides, patch_path?}.
     No recipe is evaluated here; every input hash is rechecked before preparation.
-    missing: declared repository packages the host lacks, installed in the
-    same transaction (and so in its build and contract roots).
+    missing: declared repository packages the host lacks, and those that replace
+    a withdrawn local build, installed in the same transaction (and so in its
+    build and contract roots).
     keep_roots: declared closure roots used to prune unmanaged packages in disposable roots."""
     parent = Path(state_dir) / "transactions"
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1296,7 +1297,7 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
         config.write_text(locachy_stack.rewrite_pacman_conf_sections(
             text, drop={"options": ("DBPath",)}, inject_options=caches, extra_sections=(validated,)), encoding="utf-8")
         targets = ["locachy-validated/" + name + "=" + results[name]["version"] for name in sorted(results)]
-        # Declared packages the host lacks: tested in the candidates' roots.
+        # Declared packages the host lacks and withdrawn local builds' replacements: tested in the candidates' roots.
         targets += [name for name in data.get("missing", [])
                     if PACKAGE_NAME.fullmatch(name)]
         with real_database_lock(db_path):

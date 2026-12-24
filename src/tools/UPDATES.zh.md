@@ -432,9 +432,19 @@ ALHP 和 CachyOS 的顺序遵循用户的规则。规则只决定顺序，每个
 | `libmupdf` | 独立打开 Markdown 标题锚点，且不加载系统 `cmark-gfm` | PDF、EPUB 和 `view-render` |
 | `libpaper` | 重复 init/done、目录清理和 XDG 所有权 | 启用泄漏检测的 ASan/UBSan |
 | `libva-intel-driver` | 驱动 `dlopen` ABI 校验及 VPP 声明支持 BT.601/BT.709/SMPTE 240M | 启用泄漏检测的 ASan/UBSan 下复跑上述检查 |
-| `gamescope` | 二进制与动态库检查；如同时具备软件 Vulkan（`vulkan-swrast`）与可写的 `/dev/udmabuf`，同时执行无头实时几何 `ConfigureNotify` 检查 | 无头 `1920x1200` 实时几何与无变化合成 `ConfigureNotify` 检查（需要 `vulkan-swrast` 与可写的 `/dev/udmabuf`） |
 | `libinput` | epoch、`libinput.so` 提供项、Panasonic 圆形触控板 quirks、链接和 context 创建 | 修补后的 circular-scroll litest 与 pointer VM 仍是单独的发布检查 |
 | `libinput-tools` | CLI 命令和辅助程序、无 debug GUI、ELF/运行库依赖及与 `libinput` 的版本匹配 | 没有另一套完整套件 |
+
+上游自己修好了某个问题后，删除 `pkgbuilds/` 下对应的目录，就不再带这个补丁。装着 LOCachy 自己构建的
+那个包的机器，会在下一次更新时换回软件源里的包。LOCachy 构建的包 epoch 更高，pacman 会认为它更新，
+只靠 `pacman -Su` 永远换不回来。所以检查更新时会列出 `repo 包名 旧版本 -> 新版本 (the repository's again:
+LOCachy's build is withdrawn)`，应用更新时在升级宿主的同一次事务里向 pacman 点名安装它；更新需要预先构建时，
+每个构建根和检查根里装的也是软件源的包。事务完成后，原来构建出的包文件、它的构建记录，以及
+`/var/lib/locachy/local-packages/` 下的其他留存文件（`NAME.json`、`NAME.build.json`、`upstream/NAME`、
+`last-good/NAME`）一并删除。容器不需要另外处理：宿主每次变化后容器都会重新构建，软件源里有的包就从软件源装。
+
+如果选用的软件源里都没有这个包，既不会删掉它，也不会不声不响地留着它：更新会停下并报出包名。这时可以卸载它
+（`locachy-pkg remove NAME`），或选用有这个包的软件源。
 
 仅供开发者使用：通常在应用前，于一次性开发宿主或根环境中对同一批封存候选包运行
 `locachy-build --regress-prepared DIR SHA256`。传入事务快照／检查锁定时输出的固定

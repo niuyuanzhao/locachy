@@ -13,7 +13,7 @@ Two modes:
   --build-package TARGET   Inside an Arch Linux container, lock, build with
                            makepkg, install, and smoke-test one target:
                            libinput-pair, labwc-locachy, libmupdf, libpaper,
-                           libva-intel-driver, or gamescope.
+                           or libva-intel-driver.
 """
 
 import argparse
@@ -57,13 +57,6 @@ BUILD_TARGETS = {
     "libva-intel-driver": [
         ("libva-intel-driver", ["bash", str(SOURCE / "tools/test-libva-intel-driver.sh"), "{out}"]),
     ],
-    "gamescope": [
-        ("gamescope", ["bash", str(SOURCE / "tools/test-gamescope.sh"), "{out}"]),
-    ],
-}
-
-SMOKE_DEPS = {
-    "gamescope": ["vulkan-swrast"],
 }
 
 
@@ -569,7 +562,7 @@ def build_and_smoke_one(u, name, smoke_cmd_template, state_root, out_root):
     self_names = set(fields.get("pkgname", [])) | {
         p.split("=", 1)[0] for p in fields.get("provides", [])
     }
-    raw_deps = list(SMOKE_DEPS.get(name, ()))
+    raw_deps = []
     for key in ("depends", "makedepends", "checkdepends", "depends_x86_64", "makedepends_x86_64", "checkdepends_x86_64"):
         raw_deps.extend(fields.get(key, []))
 

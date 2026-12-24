@@ -56,7 +56,7 @@ class GateErrors(unittest.TestCase):
                                'printf "test %s\\n" "${1##*/}" >>"$TEST_LOG"; '
                                'if [ "$1" = -euc ]; then exit 0; fi; '
                                'printf "args %s\\n" "${*:2}" >>"$TEST_LOG"')
-        for name in ("labwc-locachy", "libmupdf", "libpaper", "libva-intel-driver", "libinput", "libinput-tools", "gamescope"):
+        for name in ("labwc-locachy", "libmupdf", "libpaper", "libva-intel-driver", "libinput", "libinput-tools"):
             for mode in ([], ["--regression"]):
                 with self.subTest(name=name, mode=mode):
                     self.calls.write_text("")
@@ -75,7 +75,7 @@ class GateErrors(unittest.TestCase):
                     else:
                         self.assertNotIn("entered private cgroup", calls)
                         self.assertIn(f"starting {'regression' if mode else 'update-smoke'}", result.stdout)
-                        flag = " --update-smoke" if not mode and name in ("libmupdf", "libpaper", "libva-intel-driver", "gamescope") else ""
+                        flag = " --update-smoke" if not mode and name in ("libmupdf", "libpaper", "libva-intel-driver") else ""
                         self.assertEqual(calls[-2:], [f"test test-{name}.sh",
                                                       "args /run/locachy-gate-results" + flag])
                         self.assertFalse(cgroup)
