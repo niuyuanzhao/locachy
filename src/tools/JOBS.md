@@ -211,8 +211,9 @@ start reads the state files, finds the running job by the lock its runner
 holds (and watches it through a pidfd), takes the end of one that ended
 meanwhile from `ID.exit`, and goes on with the queue. A service that is
 killed starts again the same way. A command that waits for its job's result
-(`link/locachy_jobs.py`) asks for up to 30 s until the service answers again,
-as when `make.sh --boot` run by hand has replaced it.
+(`link/locachy_jobs.py`) waits for the service to answer again, as when
+`make.sh --boot` run by hand has replaced it, for as long as rc.conf names
+the service: process 1 starts it again.
 
 ## Shutdown
 

@@ -16,7 +16,7 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from locachy_sys import LOCACHY_INIT as INIT, is_host_init_root, secret_pipe  # noqa: E402
+from locachy_sys import LOCACHY_INIT as INIT, is_host_init_root, read_rc_layered, secret_pipe  # noqa: E402
 
 CONTROL = "/run/locachy/jobs/control"
 CGROUP = "/sys/fs/cgroup/locachy-jobs"
@@ -79,7 +79,9 @@ def ask(fields, input_fd=None):
         if s.sendmsg([msg], rights) != len(msg):
             raise RuntimeError("job service did not take the complete request")
         reply = s.recv(65536).decode().split("\0")
-    if not reply or reply[0] != "ok":
+    if reply == [""]:
+        raise ConnectionResetError("job service: it ended without an answer")
+    if reply[0] != "ok":
         raise RuntimeError("job service: " + (reply[1] if len(reply) > 1 else "no answer"))
     return reply[1:]
 
@@ -103,19 +105,24 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     print(f"locachy-jobs: job {number} ({kind}), {position} before it", flush=True)
     if not wait:
         return 0
-    offset, away = 0, 0
+    offset, away = 0, False
     while True:
         try:
             [row] = ask(["status", number])
-            away = 0
-        except (OSError, RuntimeError):
-            # A job outlives its service, which process 1 starts again after 5 s (an update
-            # replaced it): asked again for 30 s. Never resubmit after an accepted ID.
-            away = away or time.monotonic() + 30
-            if time.monotonic() < away:
-                time.sleep(0.5)
-                continue
-            print(f"locachy-jobs: job {number} still registered; service unavailable; check home jobs", file=sys.stderr)
+            away = False
+        except OSError as e:
+            # A job outlives its service (an update replaces it), and process 1 starts a service that rc.conf
+            # names again whenever it ends: it is waited for as long as it is named. Never resubmit an accepted ID.
+            if not read_rc_layered("service_jobs"):
+                print(f"locachy-jobs: job {number} still registered; rc.conf has no service_jobs any more: {e}", file=sys.stderr)
+                return 1
+            if not away:
+                print(f"locachy-jobs: the job service is away ({e}); job {number} goes on, waiting for the service", flush=True)
+            away = True
+            time.sleep(0.2)
+            continue
+        except RuntimeError as e:
+            print(f"locachy-jobs: job {number}: {e}; check home jobs", file=sys.stderr)
             return 1
         data = b""
         try:
