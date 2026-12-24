@@ -52,6 +52,13 @@ static uint32_t lease_counts[2];
 static struct drm_clip_rect clips[2];
 static int single_output, external_only, disconnected, master_busy;
 static int bandwidth_limit, mode_attempts, attempted_refresh[16], request_refresh, lower_resolution, active_refresh;
+/* What the CRTCs show, each framebuffer with an id of its own. live: the card
+ * says so too (GETENCODER, GETCRTC), as a real one; darkened: CRTCs that went
+ * off; modesets: ones set to another mode or from off. */
+static struct { uint32_t fb; struct drm_mode_modeinfo mode; } crtcs[2];
+static uint32_t next_fb = 1000;
+static int lease_gone; /* process 1 has revoked the lease: it holds nothing */
+static int live, darkened, modesets, no_closefb, not_master, closefb_lines, other_cards;
 static int cursor_calls, no_cursor_plane, cursor_last_x, cursor_last_y;
 static int cursor_last_hot_x, cursor_last_hot_y;
 static uint32_t cursor_last_handle;
@@ -68,6 +75,7 @@ static char asked[4][192];
 static int mock_open(const char *path, int flags, ...)
 {
     if (strcmp(path, "/dev/dri/card0") == 0) return 7;
+    other_cards += strncmp(path, "/dev/dri/", 9) == 0;
     if (strcmp(path, test_font) == 0) return font_fd = open(path, flags);
     if (serve_terminus && strncmp(path, BASE_FONT_DIR "/", strlen(BASE_FONT_DIR) + 1) == 0) {
         if (nasked < 4) snprintf(asked[nasked++], sizeof asked[0], "%s", path);
@@ -118,7 +126,7 @@ int test_monitor_conf(const char *name, struct monitor_conf *out)
 
 void say(const char *fmt, ...)
 {
-    (void)fmt;
+    closefb_lines += strstr(fmt, "CLOSEFB") != NULL;
 }
 
 static int test_control_fd = -1;
@@ -197,8 +205,8 @@ static int mock_ioctl(int fd, unsigned long request, ...)
             uint32_t ids[] = { 201, 202 };
             memcpy((void *)(uintptr_t)r->crtc_id_ptr, ids, sizeof ids);
         }
-        r->count_connectors = 3;
-        r->count_crtcs = 2;
+        r->count_connectors = lease_gone ? 0 : 3;
+        r->count_crtcs = lease_gone ? 0 : 2;
     } else if (request == DRM_IOCTL_MODE_GETCONNECTOR) {
         struct drm_mode_get_connector *c = arg;
         uint32_t id = c->connector_id;
@@ -235,6 +243,12 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         if (single_output && e->encoder_id != 302) e->possible_crtcs = 0;
         if (external_only && e->encoder_id == 302) e->possible_crtcs = 0;
         e->crtc_id = e->encoder_id == 301 || (active_refresh && e->encoder_id == 302) ? 201 : 0;
+        if (live) e->crtc_id = e->encoder_id == 302 ? 201 : e->encoder_id == 301 ? 202 : 0;
+    } else if (request == DRM_IOCTL_MODE_GETCRTC && live) {
+        struct drm_mode_crtc *c = arg;
+        c->fb_id = crtcs[c->crtc_id - 201].fb;
+        c->mode_valid = c->fb_id != 0;
+        c->mode = crtcs[c->crtc_id - 201].mode;
     } else if (request == DRM_IOCTL_MODE_GETCRTC) {
         struct drm_mode_crtc *c = arg;
         c->mode_valid = active_refresh != 0;
@@ -247,24 +261,41 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         d->handle = (uint32_t)++buffers;
     } else if (request == DRM_IOCTL_MODE_ADDFB) {
         struct drm_mode_fb_cmd *f = arg;
-        f->fb_id = (uint32_t)(++frames + 1000);
+        f->fb_id = ++next_fb;
+        frames++;
     } else if (request == DRM_IOCTL_MODE_MAP_DUMB) {
         struct drm_mode_map_dumb *m = arg;
         m->offset = m->handle * 4096u;
-    } else if (request == DRM_IOCTL_MODE_RMFB) {
+    } else if (request == DRM_IOCTL_MODE_CLOSEFB) {
+        if (no_closefb) { errno = EINVAL; return -1; }
         assert(frames > 0);
         frames--;
+    } else if (request == DRM_IOCTL_MODE_RMFB) {
+        assert(frames > 0 && no_closefb); /* never where CLOSEFB works */
+        frames--;
+        for (int i = 0; i < 2; i++) if (crtcs[i].fb == *(uint32_t *)arg) { crtcs[i].fb = 0; darkened++; }
     } else if (request == DRM_IOCTL_MODE_DESTROY_DUMB) {
         assert(buffers > 0);
         buffers--;
     } else if (request == DRM_IOCTL_MODE_SETCRTC) {
         struct drm_mode_crtc *s = arg;
-        assert(s->count_connectors == 1 && s->mode_valid && s->fb_id);
+        __typeof__(&crtcs[0]) c = &crtcs[s->crtc_id - 201];
+        if (not_master) { mode_attempts++; errno = EACCES; return -1; }
+        if (!s->fb_id) {
+            assert(!s->count_connectors && !s->mode_valid);
+            darkened += c->fb != 0;
+            c->fb = 0;
+            return 0;
+        }
+        assert(s->count_connectors == 1 && s->mode_valid);
         if (bandwidth_limit) {
             if (mode_attempts < 16) attempted_refresh[mode_attempts++] = monitor_mode_millihz(&s->mode);
             if (monitor_mode_millihz(&s->mode) > bandwidth_limit) { errno = EINVAL; return -1; }
         }
         sets++;
+        modesets += !c->fb || memcmp(&c->mode, &s->mode, sizeof c->mode);
+        c->fb = s->fb_id;
+        c->mode = s->mode;
     } else if (request == DRM_IOCTL_MODE_DIRTYFB) {
         struct drm_mode_fb_dirty_cmd *d = arg;
         assert(d->num_clips >= 1);
@@ -284,6 +315,8 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         }
         l->fd = 9;
         l->lessee_id = 42;
+    } else if (request == DRM_IOCTL_MODE_GET_LEASE) {
+        ((struct drm_mode_get_lease *)arg)->count_objects = lease_gone ? 0 : 3;
     } else if (request == DRM_IOCTL_MODE_CURSOR2) {
         struct drm_mode_cursor2 *c = arg;
         assert(c->crtc_id == 201 || c->crtc_id == 202);
@@ -719,7 +752,8 @@ static void test_lifecycle(void)
     assert(dirties == 0 && drawing_surface->dirty.x1 != drawing_surface->dirty.x2);
     int previous_sets = sets;
     assert(screen_take_back(lessee) == 0);
-    assert(sets == previous_sets + 2 && dirties == 2 && !lent);
+    assert(sets == previous_sets && dirties == 0 && !lent); /* what the program showed stays */
+    assert(screen_show() == 0 && sets == previous_sets + 2 && dirties == 0);
     lease_calls = 0;
     reject_multi = 1;
     assert(screen_lend_outputs(NULL, 0, &lessee) == 9 && lessee == 42);
@@ -727,7 +761,8 @@ static void test_lifecycle(void)
     screen_take_back(lessee);
     screen_release();
     assert(!outputs && !noutputs && !buffers && !frames && !mappings && closes == 1);
-    assert(drawing_surface->pixels == saved && drawing_surface->pixels[0] == 0x123456);
+    assert(drawing_surface->pixels == saved && drawing_surface->pixels[0] == 0); /* our page is not kept past a lease */
+    drawing_surface->pixels[0] = 0x123456;
     assert(screen_take(8));
     assert(drawing_surface->pixels == saved && drawing_surface->width == 8 && drawing_surface->height == 6);
     screen_release();
@@ -820,7 +855,7 @@ static void test_lifecycle(void)
     /* The cursor: one buffer on each output's cursor plane, moved alone; a
      * scaled output gets it where the picture is fitted. Hidden, it is taken
      * off; it is not put on before it is wanted. */
-    assert(cursor_calls == 0);
+    cursor_calls = 0; /* a take takes off what the last program left there */
     screen_cursor_visible(1);
     assert(cursor_calls == 2 && cursor_bo[0].handle && cursor_bo[0].map && !outputs[0].soft_cursor);
     screen_cursor_move(3, 2);
@@ -1044,8 +1079,11 @@ static void test_present_diff(void)
     reject_multi = 0;
     assert(screen_lend_outputs(NULL, 0, &lessee) == 9);
     dirties = 0;
-    assert(screen_take_back(lessee) == 0 && dirties == 2);
-    assert(clips[0].x1 == 0 && clips[0].y1 == 0 && clips[0].x2 == 8 && clips[0].y2 == 6);
+    int previous_sets = sets;
+    screen_fill_px(0, 0, 8, 6, 0x101820);
+    assert(screen_take_back(lessee) == 0 && !drawing_surface->presented_valid);
+    screen_flush();
+    assert(sets == previous_sets + 2 && *(uint32_t *)outputs[1].map == 0x101820);
 
     /* Returning from a dmabuf scanout forces a full flush even when shadow pixels match. */
     outputs[0].dmabuf_fb_id = 9999;
@@ -1168,6 +1206,169 @@ static void test_live_bar(void)
     puts("PASS direct bar: status events and the 5 s clock redraw and flush it between frames, blocks open their programs");
 }
 
+/* Process 1 (fd 7) and a program (fd 8) in one test: what a process has of
+ * its own in screen.c, for the other side. */
+static struct side {
+    struct output *outputs;
+    uint32_t noutputs, lessee;
+    int card, lent, extended, selected;
+    struct output_surface *surfaces, *drawing, mirrored;
+} side = { .card = -1, .drawing = &mirrored, .mirrored = { .glyph_mag = 1, .bar_h = PANEL_H } };
+static void other_side(void)
+{
+    struct side was = { outputs, noutputs, active_lessee, card, lent, extended, selected_output, surfaces, drawing_surface, mirrored };
+    outputs = side.outputs; noutputs = side.noutputs; active_lessee = side.lessee; card = side.card; lent = side.lent;
+    extended = side.extended; selected_output = side.selected; surfaces = side.surfaces; drawing_surface = side.drawing;
+    mirrored = side.mirrored;
+    side = was;
+}
+static void forget_canvases(void)
+{
+    for (struct output_surface *s; (s = surfaces);) {
+        surfaces = s->next;
+        free(s->pixels); free(s->presented); free(s->psf.data); free(s);
+    }
+    free(mirrored.pixels); free(mirrored.psf.data);
+    mirrored.pixels = NULL; mirrored.psf.data = NULL; mirrored.drawn = 0;
+    drop_presented(&mirrored);
+    drawing_surface = &mirrored;
+    extended = 0;
+}
+static void paint(uint32_t rgb)
+{
+    for (int i = 0; i < screen_output_count(); i++) {
+        screen_output_select(i);
+        screen_fill_px(0, 0, 12, 10, rgb);
+    }
+}
+static int on_screens(uint32_t rgb) { return *(uint32_t *)outputs[0].map == rgb && *(uint32_t *)outputs[1].map == rgb; }
+
+/* The screens between programs, on a card that says what its CRTCs show. */
+static void test_pictures(void)
+{
+    snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
+    write_test_font();
+    live = 1;
+    memset(crtcs, 0, sizeof crtcs);
+    assert(prepare_outputs(7, PROBE_FORCE) == NULL && show(7) == NULL && screen_extended(1) == 1);
+    paint(0x111111); /* the boot's page */
+    assert(screen_show() == 0 && on_screens(0x111111));
+    const uint32_t page[2] = { crtcs[0].fb, crtcs[1].fb };
+    sets = darkened = modesets = 0;
+    uint32_t lessee, left[2];
+    for (int program = 0; program < 3; program++) {
+        lease_calls = 0;
+        assert(screen_lend_outputs(NULL, 0, &lessee) == 9);
+        assert(!outputs[0].surface->drawn && !outputs[1].surface->pixels[0]); /* the page has served */
+        memcpy(left, (uint32_t[]){ crtcs[0].fb, crtcs[1].fb }, sizeof left);
+        int before = sets;
+        other_side();
+        extended = 1;
+        assert(screen_take(8) && noutputs == 2);
+        screen_osk_set(1);
+        screen_flush();
+        assert(sets == before && crtcs[0].fb == left[0] && crtcs[1].fb == left[1]); /* nothing painted yet */
+        paint(0x222222 + (uint32_t)program);
+        screen_flush();
+        assert(sets == before + 2 && on_screens(0x222222 + (uint32_t)program));
+        assert(crtcs[0].fb == outputs[0].fb_id && crtcs[1].fb == outputs[1].fb_id);
+        memcpy(left, (uint32_t[]){ crtcs[0].fb, crtcs[1].fb }, sizeof left);
+        if (program == 1) { /* it exits without a release; a child it forked does not */
+            taker = getpid() + 1;
+            leave_picture();
+            assert(noutputs == 2);
+            taker = getpid();
+            leave_picture();
+            assert(!noutputs && card == 8);
+            card = -1;
+        } else screen_release();
+        forget_canvases();
+        other_side();
+        assert(screen_take_back(lessee) == 0);
+        assert(screen_refresh() == 1); /* the same outputs */
+        assert(sets == before + 2 && crtcs[0].fb == left[0] && crtcs[1].fb == left[1]);
+    }
+    assert(!darkened && !modesets && !other_cards);
+    puts("PASS three programs in turn, one ending without a release: no CRTC off, no mode set, the picture stays until the next is painted");
+
+    paint(0x333333);
+    screen_flush();
+    assert(crtcs[0].fb == page[0] && crtcs[1].fb == page[1] && on_screens(0x333333) && !darkened && !modesets);
+    puts("PASS process 1's page, as drawn now, replaces a program's picture without a mode set");
+
+    /* A display event while the program has the screens. */
+    lease_calls = 0;
+    assert(screen_lend_outputs(NULL, 0, &lessee) == 9);
+    int before = sets;
+    assert(screen_changed() == NULL);
+    external_only = 0; disconnected = 0; single_output = 1; /* the external connector finds no CRTC */
+    assert(!strcmp(screen_changed(), "HDMI-A-0 went"));
+    assert(outputs[1].lessee == lessee && noutputs == 2 && sets == before && !darkened);
+    lower_resolution = 1; single_output = 0;
+    assert(!strcmp(screen_changed(), "eDP-1 has other modes"));
+    lower_resolution = 0;
+    assert(screen_changed() == NULL && !other_cards);
+    puts("PASS a look at the connectors during a lease says what changed, touches nothing and opens no other card");
+
+    assert(screen_take_back(lessee) == 0);
+    single_output = 1;
+    left[0] = crtcs[0].fb;
+    assert(screen_refresh() == 1 && noutputs == 1);
+    assert(crtcs[0].fb == left[0] && !crtcs[1].fb && darkened == 1 && !modesets);
+    single_output = 0;
+    assert(screen_refresh() == 1 && noutputs == 2 && crtcs[0].fb == left[0] && crtcs[1].fb && modesets == 1 && darkened == 1);
+    puts("PASS a screen that goes is turned off and one that comes is set up; the other keeps its picture");
+
+    /* The program set the mode monitors.conf has now: our page keeps it. */
+    crtcs[0].mode = (struct drm_mode_modeinfo){ .hdisplay = 8, .vdisplay = 6, .vrefresh = 30 };
+    modesets = 0;
+    assert(screen_take_back(0) == 0 && monitor_mode_millihz(&outputs[0].mode) == 30000);
+    paint(0x444444);
+    assert(screen_show() == 0 && !modesets && on_screens(0x444444));
+    puts("PASS process 1's page follows the mode the last program set");
+
+    /* A program that can show nothing on its lease says so, at the take or at its first picture; one whose
+     * lease was revoked in the meantime does not: process 1 knows. */
+    lease_calls = 0;
+    assert(screen_lend_outputs(NULL, 0, &lessee) == 9);
+    other_side();
+    test_control_fd = 5;
+    memset(sent, 0, sizeof sent);
+    lease_gone = 1;
+    assert(!screen_take(8) && !sent[0][0]);
+    lease_gone = 0;
+    snprintf(font_fallback, sizeof font_fallback, "%s", "/nonexistent/font.psf");
+    assert(!screen_take(8) && !strcmp(sent[0], "take-failed"));
+    snprintf(font_fallback, sizeof font_fallback, "%s", test_font);
+    memset(sent, 0, sizeof sent);
+    extended = 1;
+    assert(screen_take(8) && !sent[0][0]);
+    bandwidth_limit = 1;
+    paint(0x555555);
+    screen_flush();
+    assert(outputs[0].refused && outputs[1].refused && !strcmp(sent[0], "take-failed"));
+    bandwidth_limit = 0;
+    test_control_fd = -1;
+    screen_release();
+    forget_canvases();
+    other_side();
+    assert(screen_take_back(lessee) == 0);
+    paint(0x666666);
+    assert(screen_show() == 0 && on_screens(0x666666)); /* and process 1's page is there for it */
+    puts("PASS a lease nothing can be shown on is reported, a revoked one is not");
+
+    no_closefb = 1;
+    closefb_lines = 0;
+    darkened = 0;
+    screen_release();
+    assert(darkened == 2 && closefb_lines == 1 && !frames && !buffers && !mappings);
+    puts("PASS without CLOSEFB the framebuffers are removed as before, said once");
+    forget_canvases();
+    live = 0;
+    memset(crtcs, 0, sizeof crtcs);
+    unlink(test_font);
+}
+
 int main(void)
 {
     setenv("LOCACHY_LANG", "C", 1); /* the bar's titles in English, not as this machine's rc.conf says */
@@ -1223,14 +1424,24 @@ int main(void)
     snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
     write_test_font();
     assert(screen_take(8));
-    fail_request = DRM_IOCTL_MODE_SETCRTC; fail_at = 1; request_calls = 0;
-    assert(screen_take_back(0) == 1 && !active_lessee && !lent);
-    fail_request = 0;
+    /* Process 1's page is refused on one screen: that is off, and set up again. */
+    assert(screen_take_back(0) == 0 && !active_lessee && !lent);
+    bandwidth_limit = 1; darkened = 0;
+    screen_fill_px(0, 0, 8, 6, 0x101820);
+    assert(screen_show() == -1 && darkened == 2 && screen_changed() && strstr(screen_changed(), "took no mode"));
+    bandwidth_limit = 0;
+    assert(screen_refresh() == 1 && !outputs[0].refused && screen_show() == 0);
+    /* While another file is master nothing is tried again, and nothing hangs on it. */
+    assert(screen_take_back(0) == 0);
+    not_master = 1; mode_attempts = 0;
+    assert(screen_show() == -1 && mode_attempts == 2); /* once on each screen, no other mode */
+    not_master = 0;
     assert(screen_refresh() == 1);
     screen_release();
     unlink(test_font); free(drawing_surface->pixels); drawing_surface->pixels = NULL;
     drop_presented(drawing_surface);
-    puts("PASS master reclaimed with stale scanout returns rescan, distinct from master acquisition failure");
+    puts("PASS a page no mode takes leaves the screen off, not with a program's picture, until the outputs are set up again");
+    test_pictures();
     test_live_bar();
     test_rotation(); /* last: it leaves the fixture's counters as its own takes do */
     puts("screen mirror: copy/fit, maximum CRTC matching, lease fallback and cleanup passed");

@@ -17,6 +17,12 @@
 #define screen_pixels test_screen_pixels
 #define screen_release test_screen_release
 #define screen_take test_screen_take
+#define screen_changed test_screen_changed
+#define screen_take_back test_screen_take_back
+#define screen_refresh test_screen_refresh
+#define modules_event test_modules_event
+#define modules_input_changed test_modules_input_changed
+#define modules_display_event test_modules_display_event
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -134,10 +140,37 @@ void screen_cursor_move(int x, int y) { (void)x; (void)y; }
 void screen_cursor_visible(int on) { (void)on; }
 int screen_take(int fd) { close(fd); return 1; }
 void screen_release(void) {}
+/* Process 1's event socket overflowed (test-modules-event: what modules_event
+ * makes of it); the outputs are as before, and nobody may take them back. */
+static int looks;
+const char *screen_changed(void) { looks++; return NULL; }
+int screen_take_back(uint32_t lessee) { (void)lessee; abort(); }
+int screen_refresh(void) { abort(); }
+int modules_event(void) { return MODULES_DISPLAY | MODULES_POWER; }
+int modules_input_changed(void) { return 1; }
+const char *modules_display_event(void) { return "lost events"; }
 int base_audio_key(int action, char *toast, size_t size)
 { (void)action; (void)toast; (void)size; return 0; }
 int base_brightness_key(int action, char *toast, size_t size)
 { (void)action; (void)toast; (void)size; return 0; }
+
+/* No containers. */
+void apps_list(char *buf, size_t size) { if (size) buf[0] = 0; }
+int apps_display_state(void) { return APPS_DISPLAY_STOPPED; }
+int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
+int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
+{ (void)action; (void)name; (void)target; (void)why; (void)size; abort(); }
+int apps_window_open(const char *program, const char *target, char *why, size_t size)
+{ (void)program; (void)target; (void)why; (void)size; abort(); }
+int apps_display_watch_open(void) { abort(); }
+int apps_display_watch_drain(int fd) { (void)fd; abort(); }
+void apps_tick(void) {}
+void apps_display_ready(void) {}
+int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
+void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
+void apps_sessions_locked(int on) { (void)on; }
+int apps_sleep_inhibited(void) { return 0; }
+int apps_stop_program(const char *program) { (void)program; return 0; }
 
 static void add(int i, int mouse)
 {
@@ -242,6 +275,25 @@ int main(void)
     assert(keys_fds(fds, MAX_KBD) == 2);
     assert(fds[0] == original_key && home.kbd[0] == original_lease && home.pointer[0] == original_pointer);
     check(sync[0], 2, 2, 'a', 0, 0);
+
+    /* A storm of lost events while the program is on the screen and keys wait in its queue. */
+    nplaces = 1;
+    for (int i = 0; i < 50; i++) {
+        if (i == 25) emit(0, KEY_A, 1);
+        assert(device_events() == (MODULES_DISPLAY | MODULES_POWER));
+        assert(display_refresh_at > base_monotonic_ms()); /* not in the middle of it */
+        assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 0);
+    }
+    assert(!looks && display_pending);
+    display_refresh_at = 0;
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 0 && looks == 1 && !display_pending);
+    assert(device_events() && display_refresh_at > base_monotonic_ms() + 900); /* the next look a second later */
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 0 && looks == 1);
+    display_pending = 0;
+    assert(home.screens == 1 && home.lessee == 42 && home.nkbd == 2);
+    assert(keys_fds(fds, MAX_KBD) == 2 && fds[0] == original_key && home.kbd[0] == original_lease && home.pointer[0] == original_pointer);
+    check(sync[0], 2, 2, 'a', 0, 0);
+    puts("PASS lost uevents with the outputs and keyboards unchanged: no screen, lease or key taken from the program, one look a second");
     add(2, 1);
     emit(0, KEY_LEFTSHIFT, 1);
     input_refresh();

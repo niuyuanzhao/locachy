@@ -65,6 +65,8 @@ static inline int input_same(int a, int b)
  *     tasks LINE...        (home) the answer to "tasks?"
  *   program -> process 1
  *     released             done: the fds are closed
+ *     take-failed          nothing can be shown on the lease: process 1 takes
+ *                          it back, shows its page and gives one again later
  *     locks LOCKS          (the shared display, through its seat) the locks
  *                          as its keyboards have them now: its bar can hold
  *                          the keyboards (EVIOCGRAB), out of process 1's sight
@@ -122,9 +124,9 @@ int screen_output_cell_at(int output, int lx, int ly, int *col, int *row);
 
 /* The screen, process 1 side: lend outputs to a program as a DRM lease
  * (returns the lease fd, -1 on error): those named, or names NULL to lend all
- * unleased outputs, rescanning first if none is lent. Take one back (revoke
- * the lease and show our own buffer again). Outputs have connector names
- * and desktop positions (monitors.conf, as the shared display lays them out). */
+ * unleased outputs, rescanning first if none is lent. Outputs have connector
+ * names and desktop positions (monitors.conf, as the shared display lays them
+ * out). */
 int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee);
 int screen_places(struct screen_output *out, int max);
 int screen_drop_master(uint32_t lessee);
@@ -133,11 +135,19 @@ int screen_drop_master(uint32_t lessee);
  * on its own lease (extdisplay following its sender's screen). Never use this
  * while the compositor owns master. */
 int screen_idle_power(int on);
-/* -1: lease/master not reclaimed; 0: reclaimed and scanout restored;
- * 1: master reclaimed but stale scanout needs screen_refresh, not a kill. */
+/* The outputs of a lease (0: DRM master) back: 0, or -1 when master is not
+ * free. What the program showed stays until the next one, or screen_show,
+ * sets a picture: no CRTC is turned off and no mode set in between. */
 int screen_take_back(uint32_t lessee);
+/* What was drawn, now on every output that is not lent. -1: one took no mode
+ * and is off (not left with a program's picture); screen_refresh is due. */
+int screen_show(void);
+/* What differs between the connectors and modes there are now and those in
+ * use, for the log; NULL: nothing. Probes the connectors, lent or not (not
+ * while another file is master), which takes nothing from anybody. */
+const char *screen_changed(void);
 /* Rescan only while master and no active lease: 1 usable, 0 no output,
- * -1 error. The logical canvas dimensions remain unchanged. */
+ * -1 error. Outputs that have not changed are not touched. */
 int screen_refresh(void);
 
 /* The keyboards. Program side: use these fds, or close them all. Process 1
@@ -192,6 +202,7 @@ int base_uevent_drain(int fd, base_uevent_visit visit, void *arg, int *overflow)
 int modules_start(const char *root);
 int modules_fd(void);
 int modules_event(void); /* MODULES_DISPLAY | MODULES_POWER: what the events drained were */
+const char *modules_display_event(void); /* the last display event, as the kernel sent it, for the log */
 int modules_input_changed(void); /* the events modules_event drained touched an input device */
 #define MODULES_DISPLAY 1  /* a DRM topology change (not a lease, not a replay) */
 #define MODULES_POWER 2    /* a power_supply add, change or remove */

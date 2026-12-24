@@ -668,7 +668,8 @@ enum mod_event_field {
     EVT_DRM = 1, EVT_POWER = 2, EVT_ACTION = 4, EVT_HOTPLUG = 8, EVT_LEASE = 16, EVT_SYNTHETIC = 32
 };
 
-struct mod_event { int fields, changed; };
+struct mod_event { int fields, changed; char detail[64]; };
+static char display_event[256];
 
 static void mod_event_field(const char *header, int udev, const char *field, void *arg)
 {
@@ -678,16 +679,23 @@ static void mod_event_field(const char *header, int udev, const char *field, voi
             int f = event->fields;
             /* Leases and replays are not DRM topology changes. Replayed
              * battery events do count and replayed adds still load modules. */
-            if ((f & EVT_DRM) && (f & (EVT_ACTION | EVT_HOTPLUG)) && !(f & (EVT_LEASE | EVT_SYNTHETIC)))
+            if ((f & EVT_DRM) && (f & (EVT_ACTION | EVT_HOTPLUG)) && !(f & (EVT_LEASE | EVT_SYNTHETIC))) {
                 event->changed |= MODULES_DISPLAY;
+                snprintf(display_event, sizeof display_event, "%s%s", header, event->detail);
+            }
             if ((f & EVT_POWER) && (f & EVT_ACTION)) event->changed |= MODULES_POWER;
         }
         event->fields = 0;
+        event->detail[0] = '\0';
         return;
     }
     /* Processed udev events only wake input after rules have tagged it. */
     if (!strcmp(field, "SUBSYSTEM=input") && (udev || header)) input_changed = 1;
     if (udev || !header) return;
+    if (!strcmp(field, "HOTPLUG=1") || !strncmp(field, "CONNECTOR=", 10) || !strncmp(field, "PROPERTY=", 9)) {
+        size_t n = strlen(event->detail);
+        snprintf(event->detail + n, sizeof event->detail - n, " %s", field);
+    }
     static const struct { const char *name; int flag; } fields[] = {
         { "SUBSYSTEM=drm", EVT_DRM }, { "SUBSYSTEM=power_supply", EVT_POWER },
         { "ACTION=add", EVT_ACTION }, { "ACTION=change", EVT_ACTION }, { "ACTION=remove", EVT_ACTION },
@@ -707,12 +715,20 @@ int modules_event(void)
     if (base_uevent_drain(uevents, mod_event_field, &event, &overflow) < 0 && errno != EBADF && errno != EPROTO)
         say("modules: cannot drain uevents: %s", strerror(errno));
     if (overflow) {
-        say("modules: lost or truncated uevents; refreshing input, displays and power");
+        static double said = -1e9; /* many in a row are one line in ten seconds */
+        double now = base_monotonic_ms();
+        if (now >= said + 10000) {
+            say("modules: lost or truncated uevents; refreshing input, displays and power");
+            said = now;
+        }
         input_changed = 1;
         event.changed |= MODULES_DISPLAY | MODULES_POWER;
+        base_copy_z(display_event, sizeof display_event, "lost events");
     }
     return event.changed;
 }
+
+const char *modules_display_event(void) { return display_event; }
 
 int modules_input_changed(void) { return input_changed; }
 int modules_fd(void) { return uevents; }

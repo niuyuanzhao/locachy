@@ -130,6 +130,8 @@ struct output {
     };
     struct dumb_buffer back;
     struct pending_flip pending;
+    int shown;                       /* the CRTC shows a framebuffer of ours; 0: what another program left */
+    int refused;                     /* no mode took our picture: off until the outputs are set up again */
     int shm_flip_broken;             /* 1 if driver refused PAGE_FLIP between dumb FBs */
     uint32_t dmabuf_fb_id;           /* zero-copy DRM PRIME scanout FB, currently on screen */
     uint32_t dmabuf_cache_fb[SCREEN_DMABUF_SLOTS]; /* cached DRM FBs indexed by worker VPP slot */
@@ -166,7 +168,7 @@ struct output_surface {
     uint32_t presented_w, presented_h;
     int presented_valid;
     double scale;
-    int redraw;
+    int redraw, drawn;               /* drawn: something was painted since it was made (touch) */
     struct drm_clip_rect dirty;
     struct psf_font psf;
     uint32_t glyph_w, glyph_h, glyph_mag;
@@ -289,7 +291,7 @@ static void replace_canvas(uint32_t *pixels, uint32_t w, uint32_t h)
 {
     struct output_surface *c = drawing_surface;
     free(c->pixels);
-    c->pixels = pixels; c->width = w; c->height = h;
+    c->pixels = pixels; c->width = w; c->height = h; c->drawn = 0;
     drop_presented(c);
 }
 
@@ -420,12 +422,27 @@ static void select_available_surface(void)
     if (selected_output >= 0) drawing_surface = outputs[selected_output].surface;
 }
 
+/* Give up framebuffer id. One on the screen stays there until the next is set:
+ * DRM_IOCTL_MODE_RMFB, and the end of a file that still has it, turn its CRTC
+ * off instead, and the next picture then needs a full mode set. */
+static void drop_fb(int fd, uint32_t id)
+{
+    static int refused;
+    struct drm_mode_closefb c = { .fb_id = id };
+    if (!refused) {
+        if (ioctl(fd, DRM_IOCTL_MODE_CLOSEFB, &c) == 0 || errno == ENOENT) return;
+        refused = 1;
+        say("screen: the kernel cannot leave a picture on the screen (CLOSEFB: %m): it goes dark between two programs");
+    }
+    (void)ioctl(fd, DRM_IOCTL_MODE_RMFB, &id);
+}
+
 /* An imported FB can be retired only after it leaves scanout and the cache. */
 static void retire_dmabuf_fb(const struct output *o, uint32_t id)
 {
     if (!id || id == o->dmabuf_fb_id || (o->pending.kind == FLIP_PRIME && id == o->pending.fb_id)) return;
     for (int i = 0; i < SCREEN_DMABUF_SLOTS; i++) if (o->dmabuf_cache_fb[i] == id) return;
-    (void)ioctl(card, DRM_IOCTL_MODE_RMFB, &id);
+    drop_fb(card, id);
 }
 
 static int has_any_dmabuf_fb(const struct output *o)
@@ -436,16 +453,20 @@ static int has_any_dmabuf_fb(const struct output *o)
     return 0;
 }
 
-static int set_crtc_fb(int fd, const struct output *o, uint32_t fb_id)
+/* o's CRTC shows framebuffer fb_id, in o's mode; 0: it goes off. */
+static int set_crtc_fb(int fd, struct output *o, uint32_t fb_id)
 {
-    struct drm_mode_crtc set = { .crtc_id = o->crtc_id, .fb_id = fb_id,
-                                 .set_connectors_ptr = (uintptr_t)&o->conn_id,
-                                 .count_connectors = 1, .mode = o->mode, .mode_valid = 1 };
-    return ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &set);
+    struct drm_mode_crtc set = { .crtc_id = o->crtc_id };
+    if (fb_id) set = (struct drm_mode_crtc){ .crtc_id = o->crtc_id, .fb_id = fb_id,
+                                             .set_connectors_ptr = (uintptr_t)&o->conn_id,
+                                             .count_connectors = 1, .mode = o->mode, .mode_valid = 1 };
+    if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &set) < 0) return -1;
+    o->shown = fb_id != 0;
+    return 0;
 }
 
 /* Release any active, in-flight, or cached dma-buf framebuffers on output o.
- * restore_crtc != 0 restores the dumb framebuffer before RMFB. */
+ * restore_crtc != 0 shows the dumb framebuffer first. */
 static void clear_dmabuf_fbs(int fd, struct output *o, int restore_crtc)
 {
     int had_scanout = o->dmabuf_fb_id != 0 || o->pending.kind == FLIP_PRIME;
@@ -459,7 +480,7 @@ static void clear_dmabuf_fbs(int fd, struct output *o, int restore_crtc)
         if (!ids[i]) continue;
         int k = 0;
         while (k < i && ids[k] != ids[i]) k++;
-        if (k == i) (void)ioctl(fd, DRM_IOCTL_MODE_RMFB, &ids[i]);
+        if (k == i) drop_fb(fd, ids[i]);
     }
     if (o->pending.kind == FLIP_PRIME) o->pending = (struct pending_flip){0};
     o->dmabuf_fb_id = o->dmabuf_cache_gen = 0;
@@ -486,7 +507,7 @@ static void dumb_destroy(int fd, struct dumb_buffer *b)
 {
     if (b->map) munmap(b->map, (size_t)b->map_size);
     if (fd >= 0) {
-        if (b->fb_id) ioctl(fd, DRM_IOCTL_MODE_RMFB, &b->fb_id);
+        if (b->fb_id) drop_fb(fd, b->fb_id);
         if (b->handle) {
             struct drm_mode_destroy_dumb d = { .handle = b->handle };
             ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
@@ -538,11 +559,12 @@ fail: {
 
 static void destroy_output(int fd, struct output *o)
 {
-    clear_dmabuf_fbs(fd, o, 1);
+    clear_dmabuf_fbs(fd, o, 0);
     o->pending = (struct pending_flip){0};
     dumb_destroy(fd, &o->back);
     o->shm_flip_broken = 0;
     dumb_destroy(fd, &o->front);
+    o->shown = 0;
 }
 
 /* The cursor BO state (defined in cursor section below, reset by clear_outputs). */
@@ -670,7 +692,8 @@ static const char *find_outputs(int fd, enum connector_probe probe)
                                     o->name, conf.width, conf.height, conf.refresh_mhz);
                 chosen = monitor_mode_choose(modes, c.count_modes, &o->current_mode, 0, 0, 0);
             }
-            if (chosen >= 0) o->mode = modes[chosen];
+            /* The timing the CRTC runs, to the letter, where it is the one chosen: setting it is no mode set. */
+            if (chosen >= 0) o->mode = monitor_mode_same(&modes[chosen], &o->current_mode) ? o->current_mode : modes[chosen];
             free(encs);
             if (!o->mode.hdisplay || !o->possible_crtcs) { free(modes); break; }
             o->modes = modes; o->nmodes = c.count_modes;
@@ -915,16 +938,68 @@ static struct drm_clip_rect copy_picture(uint8_t *dst, uint32_t pitch, uint32_t 
     return nclip;
 }
 
-/* Retry only advertised timings: first the previous active mode, then modes
- * with strictly lower pixel-clock demand. Desired configuration stays saved. */
 static uint64_t mode_cost(const struct drm_mode_modeinfo *m)
 {
     if (m->clock) return (uint64_t)m->clock * 1000000;
     return (uint64_t)m->hdisplay * m->vdisplay * (unsigned)monitor_mode_millihz(m);
 }
 
-/* Show the current picture on the outputs of this fd (native per-output
- * canvases in extended mode, one fitted canvas otherwise). */
+/* The current picture on output o: its buffer made if it has none, the whole
+ * canvas copied, the CRTC set to it. Only advertised timings are tried again:
+ * first the previous active mode, then modes with strictly lower pixel-clock
+ * demand; the desired configuration stays saved. An output that takes none is
+ * turned off: what another program left there goes in any case. */
+static const char *show_output(int fd, struct output *o)
+{
+    struct drm_mode_modeinfo requested = o->mode;
+    uint64_t below = mode_cost(&requested);
+    const char *error = NULL;
+    for (uint32_t attempt = 0; attempt <= o->nmodes + 1; attempt++) {
+        error = extended ? surface_for_output(o) : NULL;
+        if (!error && !o->map) error = dumb_create(fd, o->mode.hdisplay, o->mode.vdisplay, &o->front, 1);
+        if (error) break;
+        struct output_surface *sc = extended ? o->surface : drawing_surface;
+        copy_picture(o->map, o->pitch, o->mode.hdisplay, o->mode.vdisplay, sc->pixels, sc->width, sc->height,
+                     (struct drm_clip_rect){ 0, 0, sc->width, sc->height }, o->transform);
+        if (set_crtc_fb(fd, o, o->front.fb_id) == 0) {
+            if (!monitor_mode_same(&o->mode, &requested))
+                say("screen: %s: requested %ux%u@%d mHz unavailable; using %ux%u@%d mHz (saved setting kept)",
+                    o->name, requested.hdisplay, requested.vdisplay, monitor_mode_millihz(&requested),
+                    o->mode.hdisplay, o->mode.vdisplay, monitor_mode_millihz(&o->mode));
+            return NULL;
+        }
+        int next = -1, lost = errno == EACCES;
+        error = lost ? "another program has the screen" : "DRM_IOCTL_MODE_SETCRTC failed";
+        destroy_output(fd, o);
+        if (lost) { o->refused = 1; return error; }
+        if (attempt == 0 && o->current_mode.hdisplay && !monitor_mode_same(&o->current_mode, &o->mode))
+            next = monitor_mode_choose(o->modes, o->nmodes, NULL, o->current_mode.hdisplay,
+                                       o->current_mode.vdisplay, monitor_mode_millihz(&o->current_mode));
+        if (next < 0) {
+            uint64_t cost = 0;
+            for (uint32_t m_i = 0; m_i < o->nmodes; m_i++) {
+                const struct drm_mode_modeinfo *m = &o->modes[m_i];
+                uint64_t demand = mode_cost(m);
+                if (!m->hdisplay || !m->vdisplay || monitor_mode_same(m, &o->mode) || demand >= below) continue;
+                if (next < 0 || demand > cost) { next = (int)m_i; cost = demand; }
+            }
+        }
+        if (next < 0) break;
+        o->mode = o->modes[next];
+        uint64_t demand = mode_cost(&o->mode);
+        if (demand < below) below = demand;
+    }
+    destroy_output(fd, o);
+    o->refused = 1;
+    int lit = set_crtc_fb(fd, o, 0) < 0;
+    say("screen: connector %u unavailable: %s%s", o->conn_id, error, lit ? "; it cannot be turned off either" : "");
+    return error;
+}
+
+/* The current picture on the outputs of this fd (native per-output canvases
+ * in extended mode, one fitted canvas otherwise). A canvas nothing was painted
+ * on yet waits for its first flush on a screen that is on in the same mode:
+ * what is there stays until then. */
 static const char *show(int fd)
 {
     struct output_surface *c = drawing_surface;
@@ -934,46 +1009,12 @@ static const char *show(int fd)
     for (uint32_t i = 0; i < noutputs; i++) {
         struct output *o = &outputs[i];
         int old_w = o->mode.hdisplay, old_h = o->mode.vdisplay;
-        struct drm_mode_modeinfo requested = o->mode;
-        uint64_t below = mode_cost(&requested);
-        const char *error = NULL;
-        for (uint32_t attempt = 0; attempt <= o->nmodes + 1; attempt++) {
-            error = extended ? surface_for_output(o) : NULL;
-            if (!error) error = dumb_create(fd, o->mode.hdisplay, o->mode.vdisplay, &o->front, 1);
-            if (error) { destroy_output(fd, o); break; }
-            struct output_surface *sc = extended ? o->surface : drawing_surface;
-            copy_picture(o->map, o->pitch, o->mode.hdisplay, o->mode.vdisplay, sc->pixels, sc->width, sc->height,
-                         (struct drm_clip_rect){ 0, 0, sc->width, sc->height }, o->transform);
-            if (set_crtc_fb(fd, o, o->front.fb_id) == 0) {
-                if (!monitor_mode_same(&o->mode, &requested))
-                    say("screen: %s: requested %ux%u@%d mHz unavailable; using %ux%u@%d mHz (saved setting kept)",
-                        o->name, requested.hdisplay, requested.vdisplay, monitor_mode_millihz(&requested),
-                        o->mode.hdisplay, o->mode.vdisplay, monitor_mode_millihz(&o->mode));
-                break;
-            }
-            error = "DRM_IOCTL_MODE_SETCRTC failed";
-            destroy_output(fd, o);
-            int next = -1;
-            if (attempt == 0 && o->current_mode.hdisplay && !monitor_mode_same(&o->current_mode, &o->mode))
-                next = monitor_mode_choose(o->modes, o->nmodes, NULL, o->current_mode.hdisplay,
-                                           o->current_mode.vdisplay, monitor_mode_millihz(&o->current_mode));
-            if (next < 0) {
-                uint64_t cost = 0;
-                for (uint32_t m_i = 0; m_i < o->nmodes; m_i++) {
-                    const struct drm_mode_modeinfo *m = &o->modes[m_i];
-                    uint64_t demand = mode_cost(m);
-                    if (!m->hdisplay || !m->vdisplay || monitor_mode_same(m, &o->mode) || demand >= below) continue;
-                    if (next < 0 || demand > cost) { next = (int)m_i; cost = demand; }
-                }
-            }
-            if (next < 0) break;
-            o->mode = o->modes[next];
-            uint64_t demand = mode_cost(&o->mode);
-            if (demand < below) below = demand;
-        }
+        int waits = !(extended ? o->surface : c)->drawn && o->crtc_id == o->preferred_crtc &&
+                    monitor_mode_same(&o->mode, &o->current_mode) &&
+                    !dumb_create(fd, o->mode.hdisplay, o->mode.vdisplay, &o->front, 1);
+        const char *error = waits ? NULL : show_output(fd, o);
         if (error != NULL) {
             why = error;
-            say("screen: connector %u unavailable: %s", o->conn_id, error);
             free(o->modes); o->modes = NULL;
             continue;
         }
@@ -1010,6 +1051,7 @@ static const char *show(int fd)
     }
     mark_all();
     screen_flush();
+    cursor_put_on = 1; /* another program's may still be there */
     cursor_put(fd);
     return NULL;
 }
@@ -1032,6 +1074,7 @@ static const char *prepare_outputs(int fd, enum connector_probe probe)
             if (error != NULL) {
                 why = error;
                 say("screen: %s unavailable: %s", outputs[i].name, error);
+                (void)set_crtc_fb(fd, &outputs[i], 0);
                 free(outputs[i].modes); outputs[i].modes = NULL;
                 continue;
             }
@@ -1605,9 +1648,30 @@ int screen_open(const char *font_path)
     return probe_direct(DIRECT_BOOT);
 }
 
+/* A program that ends leaves its picture for the next one (drop_fb), as one
+ * that gives the screen back does; not a child it forked. */
+static pid_t taker;
+static void leave_picture(void)
+{
+    if (getpid() == taker) clear_outputs(card);
+}
+
+/* Nothing can be shown on the lease: process 1 is told, which takes it back
+ * and gives another later. Not for one it has taken back itself (a program
+ * too slow for its release): that holds nothing, and another comes by itself. */
+static void lease_unusable(int lease, const char *why)
+{
+    struct drm_mode_get_lease l = { 0 };
+    int held = ioctl(lease, DRM_IOCTL_MODE_GET_LEASE, &l) == 0 && l.count_objects;
+    say("screen: cannot use the lease: %s", held ? why : "it was taken back before");
+    if (held && control_fd() >= 0) control_send_fields(control_fd(), (const char *const[]){ "take-failed", NULL });
+}
+
 int screen_take(int lease)
 {
     screen_release();
+    if (!taker) atexit(leave_picture);
+    taker = getpid();
     drawing_surface->bar.valid = 0;
     const char *why = prepare_outputs(lease, PROBE_LEASE);
 
@@ -1624,7 +1688,7 @@ int screen_take(int lease)
         why = show(lease);
     }
     if (why != NULL) {
-        say("screen: cannot use the lease: %s", why);
+        lease_unusable(lease, why);
         close(lease);
         return 0;
     }
@@ -1689,19 +1753,19 @@ void screen_release(void)
     }
 }
 
-static int any_lent(void)
+/* Process 1: how many outputs are in a lease. */
+static int lent_outputs(void)
 {
-    for (uint32_t i = 0; i < noutputs; i++) {
-        if (outputs[i].lessee) return 1;
-    }
-    return 0;
+    int n = 0;
+    for (uint32_t i = 0; i < noutputs; i++) n += outputs[i].lessee != 0;
+    return n;
 }
 
 /* A lease of the named outputs, or all unleased outputs after a rescan. */
 int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee)
 {
     *lessee = 0;
-    if (!names && !any_lent() && (screen_refresh() <= 0 || noutputs == 0)) return -1;
+    if (!names && !lent_outputs() && (screen_refresh() <= 0 || noutputs == 0)) return -1;
     if (card < 0 || noutputs == 0) {
         errno = ENODEV;
         return -1;
@@ -1735,7 +1799,14 @@ int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee)
                 lent = 1;
                 active_lessee = l.lessee_id;
                 *lessee = l.lessee_id;
-                for (uint32_t k = 0; k < (fallback ? 1 : count / 2); k++) outputs[which[k]].lessee = l.lessee_id;
+                for (uint32_t k = 0; k < (fallback ? 1 : count / 2); k++) {
+                    struct output *o = &outputs[which[k]];
+                    struct output_surface *s = extended ? o->surface : drawing_surface;
+                    o->lessee = l.lessee_id;
+                    /* Our page has served: never to be shown again as it was. */
+                    if (s && s->drawn) memset(s->pixels, 0, (size_t)s->width * s->height * sizeof *s->pixels);
+                    if (s) s->drawn = 0;
+                }
                 if (fallback) {
                     say("screen: multi-output lease unavailable; lending connector %u only", objects[0]);
                 }
@@ -1787,7 +1858,7 @@ static int revoke_lease(int fd, uint32_t lessee, int *returned)
     for (uint32_t i = 0; i < noutputs; i++) {
         int match = outputs[i].lessee == lessee;
         if (returned && i < 32) returned[i] = match;
-        if (match) outputs[i].lessee = 0;
+        if (match) { outputs[i].lessee = 0; outputs[i].shown = 0; }
     }
     active_lessee = 0;
     return 0;
@@ -1813,30 +1884,61 @@ int screen_take_back(uint32_t lessee)
     if (revoke_lease(card, lessee, back) < 0) return -1;
     /* Revocation ended the lease even if raw master is returned later. A
      * timeout must not leave a stale lent bit preventing future retries. */
-    lent = any_lent();
+    lent = lent_outputs() != 0;
     if (retry_master_ioctl(DRM_IOCTL_SET_MASTER, 20000) < 0) return -1;
-    int result = 0;
     for (uint32_t i = 0; i < noutputs; i++) {
         if (i < 32 && !back[i]) continue; /* still lent to another program */
-        clear_dmabuf_fbs(card, &outputs[i], 0);
-        if (set_crtc_fb(card, &outputs[i], outputs[i].front.fb_id) < 0) {
-            say("screen: master restored; connector %u needs rescan: %m", outputs[i].conn_id);
-            result = 1;
-        }
-        if (extended && outputs[i].surface) {
-            outputs[i].surface->presented_valid = 0;
+        struct output *o = &outputs[i];
+        struct drm_mode_crtc now = { .crtc_id = o->crtc_id };
+        /* The program may have set another mode (monitors.conf changed): ours is that one now. */
+        if (ioctl(card, DRM_IOCTL_MODE_GETCRTC, &now) == 0 && now.mode_valid && !monitor_mode_same(&now.mode, &o->mode)) {
+            o->mode = now.mode;
+            dumb_destroy(card, &o->front);
+            if (extended) (void)surface_for_output(o);
         }
     }
-    if (!extended) drawing_surface->presented_valid = 0;
-    if (!lent) { mark_all(); screen_flush(); }
-    return result;
+    mark_all();
+    cursor_put_on = 1; /* the program's may still be there */
+    return 0;
+}
+
+int screen_show(void)
+{
+    screen_flush();
+    cursor_put(card);
+    for (uint32_t i = 0; i < noutputs; i++)
+        if (outputs[i].refused && !outputs[i].lessee) return -1;
+    return 0;
+}
+
+const char *screen_changed(void)
+{
+    static char what[64];
+    if (card < 0 || !noutputs) return "no screen is on";
+    struct output *was = outputs;
+    uint32_t n = noutputs;
+    outputs = NULL; noutputs = 0;
+    const char *why = find_outputs(card, PROBE_FORCE), *change = NULL;
+    for (uint32_t i = 0; !change && i < n + noutputs; i++) {
+        const struct output *a = i < n ? &was[i] : &outputs[i - n], *b = i < n ? outputs : was;
+        uint32_t k = 0, count = i < n ? noutputs : n;
+        while (k < count && b[k].conn_id != a->conn_id) k++;
+        change = k == count ? i < n ? "went" : "came" : a->refused ? "took no mode" :
+                 a->nmodes != b[k].nmodes || memcmp(a->modes, b[k].modes, a->nmodes * sizeof *a->modes) ? "has other modes" : NULL;
+        if (change) snprintf(what, sizeof what, "%s %s%s%s", a->name, change, why ? ": " : "", why ? why : "");
+    }
+    for (uint32_t i = 0; i < noutputs; i++) free(outputs[i].modes);
+    free(outputs);
+    outputs = was; noutputs = n;
+    return change ? what : NULL;
 }
 
 /* Called by the owner only after reclaiming master and revoking its lease.
- * Keep the card open even with no connected outputs, for a later hotplug. */
+ * Keep the card open even with no connected outputs, for a later hotplug.
+ * Outputs that have not changed are left as they are, with what they show. */
 int screen_refresh(void)
 {
-    if (active_lessee != 0 || any_lent()) {
+    if (active_lessee != 0 || lent_outputs()) {
         errno = EBUSY;
         return -1;
     }
@@ -1846,10 +1948,22 @@ int screen_refresh(void)
         return -1;
     }
     lent = 0;
+    enum connector_probe probe = noutputs ? PROBE_LEASE : PROBE_FORCE; /* screen_changed probes what there is */
+    const char *why = screen_changed();
+    if (!why) return 1;
+    if (noutputs) say("screen: the outputs are set up again: %s", why);
     direct_cc_close(0);
     int fd = card;
+    struct output was[32] = { 0 };
+    uint32_t n = noutputs;
+    for (uint32_t i = 0; i < n; i++) was[i].crtc_id = outputs[i].crtc_id; /* at most 32 (match_output) */
     clear_outputs(fd);
-    const char *why = prepare_outputs(fd, PROBE_FORCE);
+    why = prepare_outputs(fd, probe);
+    while (n--) { /* one that drives no output any more would keep its picture */
+        uint32_t i = 0;
+        while (i < noutputs && outputs[i].crtc_id != was[n].crtc_id) i++;
+        if (i == noutputs) (void)set_crtc_fb(fd, &was[n], 0);
+    }
     if (why != NULL) {
         if (strcmp(why, "no connected output with a compatible CRTC") == 0) {
             return 0;
@@ -1940,7 +2054,7 @@ int screen_handover_adopt(int fd, const struct screen_handover *in, int count, c
         if (i >= 32 || !(matched >> i & 1)) same = 0;
         if (outputs[i].lessee) active_lessee = outputs[i].lessee;
     }
-    lent = any_lent();
+    lent = lent_outputs() != 0;
     return same && noutputs ? 1 : 0;
 }
 
@@ -2185,6 +2299,7 @@ int screen_rescale(void)
 
 static void touch(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
+    drawing_surface->drawn = 1;
     direct_cc_expand_rect(&drawing_surface->dirty, (int)x0, (int)y0, (int)x1, (int)y1, drawing_surface->width, drawing_surface->height);
 }
 
@@ -2217,7 +2332,7 @@ static void flush_canvas(const uint32_t *pixels, uint32_t w, uint32_t h, struct 
             uint32_t end = output ? i + 1 : noutputs;
             for (; i < end; i++) {
                 struct output *o = &outputs[i];
-                if (!o->map) continue;
+                if (o->lessee || o->refused || (o->shown ? !o->map : !surface->drawn)) continue;
                 if (!output && o->pending.kind == FLIP_DUMB) {
                     /* Drain or restore the front before a single-buffer redraw. */
                     (void)screen_flip_complete();
@@ -2227,8 +2342,23 @@ static void flush_canvas(const uint32_t *pixels, uint32_t w, uint32_t h, struct 
                     }
                 }
                 if (!output && has_any_dmabuf_fb(o)) clear_dmabuf_fbs(card, o, 1);
-                soft_cursor_flush(o, 0);
-                copy_to_output(o, &o->front, pixels, w, h, diff);
+                if (!o->shown) {
+                    const char *why = show_output(card, o);
+                    if (why) {
+                        uint32_t k = 0;
+                        while (k < noutputs && outputs[k].refused) k++;
+                        if (k == noutputs) lease_unusable(card, why);
+                        continue;
+                    }
+                    if (surface->pixels != pixels) { /* another mode: laid out and drawn again */
+                        surface->dirty = (struct drm_clip_rect){ 0, 0, surface->width, surface->height };
+                        if (control_fd() >= 0 && keys_inject) keys_inject(K_SHOWN, 0, NULL);
+                        return;
+                    }
+                } else {
+                    soft_cursor_flush(o, 0);
+                    copy_to_output(o, &o->front, pixels, w, h, diff);
+                }
                 if (!output) {
                     if (ndesk >= 2 && hover_output >= 0) hover_frame(o);
                     soft_cursor_flush(o, 1);
@@ -2348,13 +2478,14 @@ void screen_flush(void)
         return;
     }
 #endif
-    if (card < 0 || !noutputs || lent) return;
+    int away = lent_outputs();
+    if (card < 0 || !noutputs || (lent && (!away || away == (int)noutputs))) return; /* none is ours */
     if (extended) {
         int osk_target = selected_output >= 0 && (uint32_t)selected_output < noutputs ? selected_output : 0;
         for (uint32_t i = 0; i < noutputs; i++) {
             struct output *o = &outputs[i];
             struct output_surface *s = o->surface;
-            if (!o->map || !s) continue;
+            if (o->lessee || !s) continue;
             flush_direct(s, o, (int)i == osk_target, (int)i == direct_cc_output);
         }
         return;
@@ -2773,7 +2904,7 @@ int screen_present_dmabuf_planes(const struct screen_dmabuf_planes *p, uint32_t 
     }
 
     /* Keep the previous FB until the non-blocking flip completes. */
-    int flipped = submit_page_flip(o, FLIP_PRIME, fb_id, &o->dmabuf_flip_broken, "DRM page flip refused");
+    int flipped = !o->shown ? 0 : submit_page_flip(o, FLIP_PRIME, fb_id, &o->dmabuf_flip_broken, "DRM page flip refused");
     if (flipped < 0) { int err = errno; retire_dmabuf_fb(o, fb_id); errno = err; return -1; }
     if (!flipped) {
         if (set_crtc_fb(card, o, fb_id) < 0) {
@@ -2806,7 +2937,7 @@ int screen_present_shm_flip(const uint32_t *pixels, uint32_t w, uint32_t h)
     }
     copy_to_output(o, &o->back, pixels, w, h, (struct drm_clip_rect){ 0, 0, (unsigned short)w, (unsigned short)h });
     int leaving_dmabuf = has_any_dmabuf_fb(o);
-    if (!leaving_dmabuf) {
+    if (!leaving_dmabuf && o->shown) { /* from another program's picture, perhaps of another format, it is no flip */
         int flipped = submit_page_flip(o, FLIP_DUMB, o->back.fb_id, &o->shm_flip_broken, "SHM DRM page flip refused");
         if (flipped < 0) return -1;
     }

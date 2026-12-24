@@ -814,6 +814,7 @@ static void measure_phase(const char *word)
 }
 
 struct page { const char *line[5]; int red; };
+static void display_changed(const char *why, int event);
 
 static void draw_page(const struct page *p, int flush)
 {
@@ -821,13 +822,12 @@ static void draw_page(const struct page *p, int flush)
     int count = extended ? screen_output_count() : 1, previous = extended ? screen_output_current() : 0;
     for (int i = 0; i < count; i++) {
         if (extended && screen_output_select(i) < 0) continue;
-        if (p->red == -2) { screen_text(1, 0, p->line[0], FG, BG); continue; }
         screen_fill(0, 0, screen_cols(), screen_rows(), BG);
         for (int row = 0; row < 5; row++)
             if (p->line[row]) screen_text(2, 2 + 2 * row, p->line[row], row == p->red ? 0xCC4444 : FG, BG);
     }
     if (extended && previous >= 0 && previous < count) screen_output_select(previous);
-    if (flush) screen_flush();
+    if (flush && screen_show() < 0) display_changed("a screen took no mode for process 1's page", 0);
 }
 
 /* The pre-root prompt uses the shared OSK layout and drawing, but only its
@@ -1732,6 +1732,9 @@ static int start(struct frame *f, char *const argv[])
 /* The screens: what each shows, and handing them, the keyboard and the
  * pointer to the programs that should have them. */
 static int display_pending;
+static int display_event;     /* pending for an event only: the outputs are compared before anybody loses them */
+static char display_why[256]; /* what asked, for the log */
+static double display_look_after; /* ms: no look at the outputs for an event before */
 static int display_dirty = 1; /* 1: outputs need screen_refresh() once no lease is active */
 static double display_refresh_at = -1;
 static double display_retry_until = -1;
@@ -1910,17 +1913,57 @@ static int send_with_locks(struct frame *f, const char *verb, const int *fds, in
     f->nkbd = 0;
     return -1;
 }
-static void display_changed(void)
+
+/* The outputs are looked at soon. For a display event (event) nobody loses
+ * the screen unless they did change; comparing probes the connectors, which
+ * takes time and which some drivers answer with an event of their own: at
+ * most once a second, and a twentieth of the time. */
+static void display_changed(const char *why, int event)
 {
     double now = base_monotonic_ms();
+    display_event = event && (!display_pending || display_event);
+    base_copy_z(display_why, sizeof display_why, why);
     display_dirty = display_pending = 1;
-    display_refresh_at = now + 100;
-    display_retry_until = now + 2000;
+    display_refresh_at = event && display_look_after > now + 100 ? display_look_after : now + 100;
+    if (event || display_retry_until < 0) display_retry_until = now + 2000;
+}
+
+/* What asked for a look at the outputs and what came of it. Ten lines a
+ * minute show a loop without filling the log; the rest is counted. */
+static void display_say(const char *outcome)
+{
+    static double since = -1;
+    static int lines;
+    double now = base_monotonic_ms();
+    if (since < 0 || now >= since + 60000) {
+        if (lines > 10) say("init: outputs: %d more looks in that minute", lines - 10);
+        since = now;
+        lines = 0;
+    }
+    if (++lines <= 10) say("init: outputs: %s: %s", display_why, outcome);
+}
+
+static void own_page(void);
+
+/* f could not get its screens, or show anything on them: they are its again
+ * at the next look at the outputs, every second at first, then every five. */
+static void screen_failed(struct frame *f, const char *what)
+{
+    static double first = -1e9, last = -1e9;
+    double now = base_monotonic_ms();
+    char why[64];
+    if (now > last + 10000) first = now;
+    last = now;
+    if (now > first + 3000) display_look_after = now + 5000;
+    snprintf(why, sizeof why, "%s could not %s the screen", f->name, what);
+    display_changed(why, 1);
 }
 
 /* Give f its screens (mask: bits of places), and the keyboard if it is the focused one. */
 static int lend(struct frame *f, uint32_t mask)
 {
+    /* A compositor run for one program is DRM master: it could read what the last program left there. */
+    if (f->seat && !f->shared_display) own_page();
     int fds[1 + MAX_KBD], n = 0;
     const char *names[MAX_SCREENS];
     for (int i = 0; i < nplaces; i++) if ((mask >> i & 1) && places[i].name[0]) names[n++] = places[i].name;
@@ -1946,14 +1989,13 @@ static int lend(struct frame *f, uint32_t mask)
     return 0;
 retry:
     f->lessee = 0;
-    display_changed();
-    display_refresh_at += 100;
+    screen_failed(f, "get");
     return -1;
 }
 /* What f has of the screens, the keyboard and the pointer comes back. */
 static void idle_wake(enum idle_wake_reason reason)
 {
-    if ((blank_state & BLANK_DIRECT) && screen_idle_power(1) < 0) display_changed();
+    if ((blank_state & BLANK_DIRECT) && screen_idle_power(1) < 0) display_changed("a screen did not turn on again", 0);
     blank_state &= ~BLANK_DIRECT;
     if (reason == IDLE_HANDOFF) return;
     if (reason == IDLE_RECLAIM) { blank_state &= ~BLANK_TRIED; return; }
@@ -1978,14 +2020,7 @@ static void reclaim(struct frame *f)
     f->npointer = 0;
     f->pointer_wanted = 0;
     f->pointer_kinds = 0;
-    int restored = f->screens ? screen_take_back(f->lessee) : 0;
-    if (restored > 0) {
-        /* Master is ours; only the old scanout no longer fits the outputs
-         * labwc changed while it owned DRM. Rescan instead of killing its
-         * clients for a disconnected connector or an obsolete mode. */
-        say("init: %s returned DRM master; output topology needs a rescan", f->name);
-        display_changed();
-    } else if (restored < 0) {
+    if (f->screens && screen_take_back(f->lessee) < 0) {
         say("init: cannot reclaim DRM master from %s", f->name);
         display_dirty = 1;
         /* A seat compositor is master on a file of its own, which no other
@@ -1999,8 +2034,10 @@ static void reclaim(struct frame *f)
             if (screen_take_back(0) < 0) say("init: DRM master still not free after ending %s", f->name);
         }
     }
+    /* Its picture stays until the next program has drawn, but not into the lock. */
+    if (f->screens && locked && f != &locker) own_page();
     if (f->shared_display) blank_state &= ~BLANK_SHARED;
-    /* A modeset in screen_take_back or the next lease can turn DPMS on.
+    /* The next picture's mode set can turn DPMS on.
      * An idle lock restores darkness after its first rendered frame. */
     if (f->screens && (blank_state & BLANK_DIRECT) && !(blank_state & BLANK_LOCK_DARK)) idle_wake(IDLE_RECLAIM);
     f->lessee = 0;
@@ -2297,13 +2334,43 @@ static struct task *shared_display_task(void)
 
 static void shutdown_draw(void);
 
+/* Process 1's own page, on every screen no program has: what it asks, or what
+ * comes next. */
+static void own_page(void)
+{
+    if (restart_asked || shutdown_how >= 0) {
+        if (restart_asked || (shutdown_shown && shown_job != -1)) shutdown_draw();
+        return;
+    }
+    char text[96];
+    struct frame *f = focused();
+    if (locked) snprintf(text, sizeof text, locked == LOCK_CLOSED ? "LOCachy: locked. %s is missing: restart the computer." :
+                         "LOCachy: locked", lock_argv[0]);
+    else snprintf(text, sizeof text, "LOCachy: starting%s%s", f && !f->seat ? " " : "", f && !f->seat ? f->name : "");
+    draw_page(&(const struct page){ { text }, -1 }, 1);
+}
+
 static int handoff_step(double now, unsigned request)
 {
     int changed = 0;
     if (!request && display_pending && display_refresh_at >= 0 && now >= display_refresh_at) {
         display_refresh_at = -1;
         struct frame *seat = top(display_front);
-        if (!seat || !seat->screens) request |= HANDOFF_REFRESH;
+        if (!seat || !seat->screens) {
+            const char *news = display_event ? screen_changed() : "";
+            double at = base_monotonic_ms(), rest = 20 * (at - now);
+            display_look_after = at + (rest > 1000 ? rest : 1000);
+            if (news) request |= HANDOFF_REFRESH;
+            else {
+                display_pending = display_dirty = 0;
+                display_retry_until = -1;
+                display_say("the outputs are the same");
+                for (int i = 0; i < nplaces; i++) { /* screen_failed */
+                    struct frame *f = showing(i);
+                    if (f && !(f->screens >> i & 1)) request |= HANDOFF_ARRANGE;
+                }
+            }
+        }
     }
     if (!(request | arrange_pending) && (handoff_deadline < 0 || now < handoff_deadline)) return 0;
     arrange_pending |= request;
@@ -2311,7 +2378,8 @@ static int handoff_step(double now, unsigned request)
     if (request && (blank_state & BLANK_DIRECT) && ((!locked && display_front) || shutdown_how >= 0 || restart_asked))
         idle_wake(IDLE_HANDOFF);
     struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    int n = frames(all), lent = 0, granted = 0;
+    int n = frames(all), lent = 0, granted = 0, found = 1;
+    uint32_t had = 0;
     handoff_deadline = -1;
     for (int granting = 0;; granting = 1) {
         for (int k = 0; k < n; k++) {
@@ -2338,14 +2406,15 @@ static int handoff_step(double now, unsigned request)
         arrange_pending = HANDOFF_NONE;
         granted = lent;
         if (!lent && (refresh || display_dirty || display_pending || nplaces == 0)) {
-            int r = screen_refresh();
+            found = screen_refresh() > 0;
             sync_places();
-            display_dirty = r <= 0;
+            display_dirty = !found;
         }
     }
     keys_place();
     pointer_place();
-    if (!lent && ((shutdown_how >= 0 && shutdown_shown && shown_job != -1) || restart_asked)) shutdown_draw();
+    for (int k = 0; k < n; k++) had |= all[k]->screens;
+    if (had != (1u << nplaces) - 1) own_page();
     if (home.screens) answer_home(home_waits, "shown", NULL, HOME_WAIT_ONLY);
     for (int k = 0; k < n; k++) {
         struct frame *f = all[k];
@@ -2355,12 +2424,16 @@ static int handoff_step(double now, unsigned request)
     }
     if (desktop_watch >= 0 || shared_display_task()) display_sync_due = 1;
     if (refresh) {
-        if (granted) say("init: refreshed outputs: %d screen%s", nplaces, nplaces == 1 ? "" : "s");
-        else {
+        char count[40];
+        snprintf(count, sizeof count, "refreshed, %d screen%s", nplaces, nplaces == 1 ? "" : "s");
+        display_say(found ? count : "unavailable; waiting for a display change");
+        if (!found) {
             display_dirty = display_pending = 1;
             double at = base_monotonic_ms();
             display_refresh_at = at < display_retry_until ? at + 200 : -1;
-            say("init: outputs unavailable; waiting for a display change");
+        } else if (display_refresh_at < 0) { /* also when nobody is to have a screen */
+            display_pending = 0;
+            display_retry_until = -1;
         }
     }
     return 1;
@@ -2553,8 +2626,10 @@ static int frame_finish(struct frame *f, enum frame_end cause, int status)
         if (result == f->pid) code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         say("init: %s (pid %d) exited with status %d", f->name, (int)f->pid, code);
     }
-    frame_kill(f);
     int forced = cause == FRAME_KILL || cause == FRAME_GRACE;
+    /* A killed program's picture goes with it, and the screen off: ours is there before. */
+    if (forced && f->screens && !f->seat) { reclaim(f); own_page(); }
+    frame_kill(f);
     int reap_pending = forced && !f->reaped && f->pid > 0;
     if (reap_pending) {
         if (cause == FRAME_KILL) kill(-f->pid, SIGKILL);
@@ -2692,6 +2767,7 @@ static void lock_enter(unsigned flags)
             if (blank_after > 0 && (blank_state & (BLANK_DIRECT | BLANK_SHARED))) blank_state |= BLANK_LOCK_DARK;
         } else say("init: SECURITY: %s is missing; locked without it: nothing gets the screens until a restart", lock_argv[0]);
         locked = installed ? LOCK_STARTING : LOCK_CLOSED;
+        own_page(); /* and on each screen as its program gives it back (reclaim) */
         state_flag(LOCK_STATE_FILE, 1);
         if (installed) apps_sessions_locked(1);
         if (display_front) display_front->f[0].stay_on_display = 0;
@@ -3093,13 +3169,15 @@ static void gone(struct frame *f)
             say("init: the lock ended (status %d); starting it again", status);
             locked = LOCK_RETRY;
             lock_start_at = base_monotonic_ms() + 500;
+            own_page();
         }
         return;
     }
     if (f == &home) {
         say("init: starting home again");
         home_waits[0] = '\0';
-        if (start(&home, home_argv) == 0) handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+        start(&home, home_argv);
+        handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE); /* or our page */
         return;
     }
     for (int i = 0; i < MAX_TASKS; i++) {
@@ -3875,7 +3953,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     enum { BOTH = DISPATCH_NORMAL | DISPATCH_RELEASE, ANY = 15 };
     enum { NO_FDS = 1, EXACT = 2, NO_TRAILING_NUL = 4, RELEASE_HOME = 8 };
     enum { RELEASED, DESKTOP_OPEN, DESKTOP_CLOSE, CALL, OPEN, OPEN_ON, KILL, TASKS, APPS, APP, WINDOW,
-           POINTER, LEAVE, PRESS, MASTER, READY, WAIT_LOST, LOCKS, GO_HOME, LOCK, IDLE_LOCK, BLANK,
+           POINTER, LEAVE, PRESS, TAKE_FAILED, MASTER, READY, WAIT_LOST, LOCKS, GO_HOME, LOCK, IDLE_LOCK, BLANK,
            UNBLANK, POWER_LOST, LOCKED, SWITCH, HOLD, CAPS, TABLET, AWAKE, SLEEP, REBOOT, POWEROFF };
     static const struct { const char *verb; unsigned char min, max; unsigned short role; unsigned char phase, flags; } route[] = {
         [RELEASED] = { "released", 1, 1, 0, DISPATCH_RELEASE, NO_FDS | EXACT },         [DESKTOP_OPEN] = { "desktop-open", 1, 1, HOME, BOTH, NO_FDS | EXACT | RELEASE_HOME },
@@ -3885,6 +3963,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         [APPS] = { "apps?", 1, ANY, HOME, BOTH, RELEASE_HOME },                       [APP] = { "app", 3, 4, HOME | SHARED | SEARCH | SETTINGS, DISPATCH_NORMAL, 0 },
         [WINDOW] = { "window", 2, 3, HOME | SHARED, DISPATCH_NORMAL, 0 },  [POINTER] = { "pointer?", 1, ANY, SCREENS, DISPATCH_NORMAL, 0 },
         [LEAVE] = { "pointer-leave", 3, 3, 0, DISPATCH_NORMAL, 0 },        [PRESS] = { "pointer-press", 1, ANY, 0, DISPATCH_NORMAL, 0 },
+        [TAKE_FAILED] = { "take-failed", 1, 1, SCREENS, DISPATCH_NORMAL, NO_FDS | EXACT },
         [MASTER] = { "master", 1, ANY, SEAT, DISPATCH_NORMAL, 0 },         [READY] = { "display-ready", 1, 1, SHARED, BOTH, NO_FDS | EXACT },
         [WAIT_LOST] = { "desktop-wait-lost", 1, 1, SHARED, BOTH, NO_FDS | EXACT },      [LOCKS] = { "locks", 2, 2, SHARED, BOTH, 0 },
         [GO_HOME] = { "home", 1, ANY, SCREENS, DISPATCH_NORMAL, 0 },       [LOCK] = { "lock", 1, ANY, SCREENS, DISPATCH_NORMAL, 0 },
@@ -4043,6 +4122,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         break;
     case LEAVE: if (f->pointer_kinds & POINTER_MOVING) pointer_crossed(f, atoi(fields[1]), atoi(fields[2])); break;
     case PRESS: pressed(f, n > 1 ? place_find(PLACE_NAME, fields[1]) : -1); break;
+    case TAKE_FAILED: reclaim(f); own_page(); screen_failed(f, "use"); break;
     case MASTER:
         if (f->screens) {
             const char *reply = screen_drop_master(f->lessee) == 0 ? "mastered" : "master-error";
@@ -4195,6 +4275,28 @@ static void tablet_probe_hardware(enum tablet_probe probe)
         switch_active(tablet_sw_fds, ntablet_sw, SW_TABLET_MODE) ? TABLET_EV_SWITCH_ON : TABLET_EV_SWITCH_OFF;
     tablet_apply(event, hotplug ? "SW_TABLET_MODE hotplug" : sample_switch ? "SW_TABLET_MODE" :
                  probe == TABLET_PROBE_RELOAD ? "SIGHUP" : NULL, hotplug);
+}
+
+/* Process 1's own: power buttons, home keys, lid and tablet switches; how many there were at the start, and
+ * whether one has gone since. */
+static int pfd[8], npfd, npfd_boot, system_lost;
+
+/* What the kernel and udev say of devices, lost events included: the outputs to compare, the keyboards and
+ * pointers that came or went, our own switches. Returns modules_event's. */
+static int device_events(void)
+{
+    int events = modules_event(), input_ev = modules_input_changed(), lid_again = 0;
+    if (events & MODULES_DISPLAY) display_changed(modules_display_event(), 1);
+    if ((input_ev || (events & MODULES_DISPLAY)) && input_refresh()) input_seen();
+    if (input_ev || (system_lost && (events & MODULES_DISPLAY))) {
+        for (int i = 0; i < npfd; i++) close(pfd[i]);
+        npfd = system_inputs(pfd, 8);
+        system_lost = npfd < npfd_boot;
+        lid_again = nlid > 0;
+        tablet_probe_hardware(TABLET_PROBE_HOTPLUG);
+    }
+    if ((lid_again || (events & MODULES_DISPLAY)) && switch_active(lid_fds, nlid, SW_LID)) lid_changed(0);
+    return events;
 }
 
 static void lid_wake(int on)
@@ -6168,7 +6270,7 @@ static void reexec_restore(char *record)
     if (sh && sh->f[0].display_retained && (desktop_watch = apps_display_watch_open()) < 0) desktop_forget(&sh->f[0], 0);
     if (power_listen_fd < 0 && (power_listen_fd = base_unix_listen(LOCACHY_POWER_SOCK, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600)) < 0)
         say("init: cannot open %s: %s", LOCACHY_POWER_SOCK, strerror(errno));
-    if (adopted <= 0) display_changed();
+    if (adopted <= 0) display_changed("process 1 replaced itself", 0);
     display_sync_due = apps_publish_due = 1;
     upd.reexec_at = rx.reexec_at;
     upd.carried = upd.restarted[0] != '\0';
@@ -6217,7 +6319,7 @@ int main(int argc, char **argv)
      * record versions it reads, and nothing touched. */
     if (argc > 1 && strcmp(argv[1], "--check-reexec") == 0 && getpid() != 1) return check_reexec();
     double started = uptime();
-    int kfd[MAX_KBD], pfd[8], reboot_s = 0, sleeptest_s = 0;
+    int kfd[MAX_KBD], reboot_s = 0, sleeptest_s = 0;
     struct sample measured = { 0 };
     static const int signals[] = { SIGCHLD, SIGHUP, SIGTERM, SIGINT, SIGUSR2, SIG_POWEROFF_NOW, SIG_REBOOT_NOW };
     sigemptyset(&handled);
@@ -6364,21 +6466,23 @@ int main(int argc, char **argv)
     }
     say("init: opening screen at %.3f s", uptime());
     int shown = screen_open(rooted ? BASE_FONT : "/font.psf");
-    struct page boot_page = { { "LOCachy: starting home" }, -2 };
+    struct page none = { .red = -1 };
     if (!rooted) {
         const char *why = data ? "The root could not be switched to." : luks_only && !root_open ? "The encrypted root was not opened." :
             boot_dev_ready ? "The root could not be mounted." : "No partition is labelled locachy-root or locachy-crypt.";
-        boot_page = (struct page){ { "LOCachy: no root (locachy-root)", why, boot_failed(why) }, -1 };
+        none = (struct page){ { "LOCachy: no root (locachy-root)", why, boot_failed(why) }, -1 };
     }
     if (shown) {
         console_graphics();
         screen_extended(1);
         screen_describe();
-        draw_page(&boot_page, 1);
+        if (rooted) own_page();
+        else draw_page(&none, 1);
     }
 running:
     keys_leds(1);
-    int nk = keys_open(), npfd = system_inputs(pfd, 8), npfd_boot = npfd, system_lost = 0;
+    int nk = keys_open();
+    npfd = npfd_boot = system_inputs(pfd, 8);
     if (takeover) keys_set_locks(rx.locks);
     tablet_probe_hardware(TABLET_PROBE_BOOT);
     if (tablet_last.suppress_now) tablet_suppress_reconcile(1);
@@ -6613,18 +6717,7 @@ running:
             }
             if (j == uevent_j) {
                 if (!(ev & POLLIN)) continue;
-                int events = modules_event(), input_ev = modules_input_changed(), lid_again = 0;
-                if (events & MODULES_DISPLAY) display_changed();
-                if ((input_ev || (events & MODULES_DISPLAY)) && input_refresh()) input_seen();
-                if (input_ev || (system_lost && (events & MODULES_DISPLAY))) {
-                    for (int i = 0; i < npfd; i++) close(pfd[i]);
-                    npfd = system_inputs(pfd, 8);
-                    system_lost = npfd < npfd_boot;
-                    lid_again = nlid > 0;
-                    tablet_probe_hardware(TABLET_PROBE_HOTPLUG);
-                }
-                if ((lid_again || (events & MODULES_DISPLAY)) && switch_active(lid_fds, nlid, SW_LID)) lid_changed(0);
-                if (events & MODULES_POWER) { battery_check(); apply_power_profile(0); }
+                if (device_events() & MODULES_POWER) { battery_check(); apply_power_profile(0); }
                 break;
             }
             if (who[j]) { if (ev & (POLLIN | POLLHUP | POLLERR)) { message(who[j]); break; } continue; }

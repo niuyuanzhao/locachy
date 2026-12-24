@@ -20,6 +20,8 @@
 #define screen_cols test_screen_cols
 #define screen_rows test_screen_rows
 #define screen_flush test_screen_flush
+#define screen_show test_screen_show
+#define screen_changed test_screen_changed
 #define screen_refresh test_screen_refresh
 #define screen_idle_power test_screen_idle_power
 #define screen_places test_screen_places
@@ -48,7 +50,10 @@
 #include <sys/stat.h>
 
 static int refreshed, lends, returns, releases, available = 1, send_fail, kbd_count, ndev;
-static int restore_result; /* screen_take_back: master failure, restored, or stale scanout */
+static int restore_result; /* screen_take_back: 0, or -1: master is not free */
+static int show_result;    /* screen_show: 0, or -1: a screen took no mode */
+static const char *news;   /* screen_changed: what differs, or NULL */
+static int looks;
 static char order[128], log_[8192], dir[200];
 static int peer[256];
 static struct screen_output outs[4];
@@ -109,6 +114,8 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 int screen_cols(void) { return 170; }
 int screen_rows(void) { return 48; }
 void screen_flush(void) {}
+int screen_show(void) { step('S'); return show_result; }
+const char *screen_changed(void) { looks++; return news; }
 int screen_refresh(void) { refreshed++; step('R'); return available; }
 static int power_offs, power_ons, power_fail;
 int screen_idle_power(int on)
@@ -372,7 +379,11 @@ static void reset(int screens, int keyboards, int devices)
     kbd_count = keyboards;
     ndev = devices;
     available = 1;
-    send_fail = restore_result = 0;
+    send_fail = restore_result = show_result = 0;
+    news = NULL;
+    display_pending = display_event = 0;
+    display_look_after = 0;
+    display_refresh_at = display_retry_until = -1;
     frame(&home, "home");
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     order[0] = log_[0] = 0;
@@ -407,13 +418,13 @@ static void hotplug(void)
     display_refresh_at = 0;
     assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 0 && !home.frozen && display_pending);
     available = 1;
-    display_changed(); display_refresh_at = 0;
+    display_changed("test", 0); display_refresh_at = 0;
     assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 1 && !display_pending);
     puts("PASS disconnect keeps the program, and reconnect retries even with the same topology IDs");
 
     release_screen(&home, 0, base_monotonic_ms());
     available = -1;
-    display_changed(); display_refresh_at = 0;
+    display_changed("test", 0); display_refresh_at = 0;
     assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && display_pending && display_refresh_at > base_monotonic_ms());
     available = 1; display_refresh_at = 0;
     assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 1 && !display_pending);
@@ -428,8 +439,7 @@ static void hotplug(void)
     puts("PASS failed take packet revokes the lease and input copies");
 }
 
-/* A compositor's returned master is not a successful restore of init's
- * stale scanout: hotplug happened while labwc owned the real DRM file. */
+/* A display event while labwc is master: looked at when the screens come back. */
 static void shared_hotplug(void)
 {
     char path[256];
@@ -439,19 +449,14 @@ static void shared_hotplug(void)
     display_front = &tasks[2];
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     assert(display->screens == 3 && home.screens == 0 && !display->frozen);
-    int before = refreshed;
-    display_changed();
+    int before = refreshed, looked = looks;
+    nouts = 1; /* the external output disappears */
+    display_changed("change@/devices/card0 HOTPLUG=1", 1);
     display_refresh_at = 0;
     assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 0 && refreshed == before);
-    /* The external output disappears. Master comes back, but restoring the
-     * old two-output scanout reports stale geometry rather than EBUSY. */
-    nouts = 1;
-    restore_result = 1;
-    display_pending = 0;
-    display_refresh_at = -1;
-    release_screen(display, 0, base_monotonic_ms());
-    assert(display_pending && display_refresh_at >= 0);
+    assert(display_pending && looks == looked && display->screens == 3); /* another file is master: nothing to probe */
     go_home(-1);
+    assert(refreshed == before + 1 && !display_pending);
     assert(display->pid == 1000 && tasks[2].depth == 1 && !display->frozen);
     snprintf(path, sizeof path, "%s/cgroup.kill", display->cgroup);
     FILE *f = fopen(path, "r");
@@ -459,8 +464,7 @@ static void shared_hotplug(void)
     fclose(f);
     assert(home.screens == 1 && nplaces == 1 && home.nkbd == 1);
     assert(display_front == NULL && display->screens == 0);
-    restore_result = 0;
-    puts("PASS stale hotplug scanout after returned master rescans and keeps the compositor and its clients alive");
+    puts("PASS a hotplug under the compositor is looked at once it returns master, and keeps it and its clients alive");
 
     reset(2, 1, 0);
     display = task(2, "display");
@@ -470,15 +474,16 @@ static void shared_hotplug(void)
     frame(&locker, "lock");
     locked = 1;
     nouts = 1;
-    restore_result = 1;
+    display_changed("change@/devices/card0 HOTPLUG=1", 1);
+    order[0] = 0;
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    assert(!strcmp(order, "rKPBSRLT"));
     assert(locked && locker.screens == 1 && locker.nkbd == 1 && nplaces == 1);
     assert(display->screens == 0 && display->nkbd == 0 && display->pid == 1000);
     snprintf(path, sizeof path, "%s/cgroup.kill", display->cgroup);
     f = fopen(path, "r");
     assert(f && fgetc(f) == '0');
     fclose(f);
-    restore_result = 0;
     puts("PASS a lock after hotplug gets the rescanned screen and keyboard without terminating the released compositor");
 
     reset(1, 1, 0);
@@ -488,7 +493,7 @@ static void shared_hotplug(void)
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     nouts = 0;
     available = 0;
-    restore_result = 1;
+    display_changed("change@/devices/card0 HOTPLUG=1", 1);
     go_home(-1);
     assert(display->pid == 1000 && tasks[2].depth == 1 && display->screens == 0);
     assert(home.pid == 1000 && home.screens == 0 && display_pending);
@@ -497,9 +502,8 @@ static void shared_hotplug(void)
     assert(f && fgetc(f) == '0');
     fclose(f);
     available = 1;
-    restore_result = 0;
     output("HDMI-A-1", 0, 0, 1920, 1080, 0);
-    display_changed();
+    display_changed("test", 0);
     display_refresh_at = 0;
     assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 1 && home.nkbd == 1);
     assert(display->pid == 1000 && tasks[2].depth == 1);
@@ -521,6 +525,174 @@ static void shared_hotplug(void)
     fclose(f);
     restore_result = 0;
     puts("PASS failure to reclaim DRM ownership still ends the compositor before another program receives the screen");
+}
+
+/* Whose picture is on the screens: 'S' in order is process 1's own page. */
+static void pictures(void)
+{
+    char *argv[] = { "term", NULL };
+    reset(1, 1, 1);
+    struct frame *term = task(0, "term");
+    assert(do_open(-1, argv) == 0 && term->screens == 1 && home.frozen);
+    go_home(0);
+    assert(do_open(-1, argv) == 0 && term->screens == 1);
+    assert(!strcmp(order, "rKPBLT" "rKPBLT" "rKPBLT"));
+    order[0] = 0;
+    gone(term);
+    assert(home.screens == 1 && !strcmp(order, "KPBLT"));
+    puts("PASS between two programs, and after one that ends, process 1 shows nothing of its own");
+
+    order[0] = drawn_text[0] = 0;
+    reclaim(&home);
+    close(home.ctl);
+    home.ctl = -1;
+    home.pid = 0;
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    assert(!strcmp(order, "KPBS") && !strcmp(drawn_text, "LOCachy: starting\n"));
+    puts("PASS a screen no program gets shows process 1's page, and what it waits for");
+
+    /* Locking: before the lock gets it, and before a second program has given its screen back. */
+    reset(2, 1, 0);
+    term = task(0, "term");
+    assert(do_open(1, argv) == 0 && home.screens == 1 && term->screens == 2);
+    frame(&locker, "lock");
+    locked = LOCK_STARTING;
+    order[0] = drawn_text[0] = 0;
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    assert(!strcmp(order, "rKPBSrKPBSLT") && locker.screens == 3);
+    assert(!strcmp(drawn_text, "LOCachy: locked\nLOCachy: locked\n"));
+    order[0] = drawn_text[0] = 0;
+    locker.reaped = 1;
+    locker.status = 1 << 8;
+    gone(&locker);
+    assert(locked == LOCK_RETRY && !home.screens && !term->screens);
+    assert(!strcmp(order, "KPBS") && !strcmp(drawn_text, "LOCachy: locked\n"));
+    puts("PASS locking covers each screen with process 1's page as it comes back; so does a lock that ends without unlocking");
+
+    silent_release = 1;
+    locked = LOCK_UNLOCKED;
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    assert(home.screens == 1 && term->screens == 2);
+    frame(&locker, "lock");
+    locked = LOCK_STARTING;
+    order[0] = 0;
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    assert(!strcmp(order, "rr") && handoff_deadline >= 0);
+    handoff_step(handoff_deadline, HANDOFF_NONE);
+    assert(!strcmp(order, "rrKPBSKPBSLT") && locker.screens == 3);
+    silent_release = 0;
+    order[0] = 0;
+    reclaim(&locker);
+    close(locker.ctl);
+    locker.ctl = -1;
+    locker.pid = 0;
+    unlock();
+    assert(!strchr(order, 'S') && home.screens == 1 && term->screens == 2);
+    puts("PASS a program that does not answer is cut off at the deadline and covered before the lock starts; unlocking shows no page");
+
+    /* locachy-seat for one program: its compositor is DRM master and could read the screen. */
+    reset(1, 0, 0);
+    struct frame *game = task(0, "locachy-seat game");
+    game->seat = 1;
+    display_front = &tasks[0];
+    order[0] = drawn_text[0] = 0;
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    assert(!strcmp(order, "rKPBSLT") && !strcmp(drawn_text, "LOCachy: starting\n"));
+    puts("PASS an exclusive compositor gets the screen with process 1's page on it, not the last program's picture");
+
+    reset(1, 0, 0);
+    show_result = -1;
+    restart_asked = PROMPT_RESTART;
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    assert(display_pending && !display_event && display_refresh_at >= 0);
+    restart_asked = PROMPT_NONE;
+    puts("PASS a screen that takes no mode for the page is set up again");
+}
+
+/* Display events: only a change of the outputs takes the screen and the keyboard. */
+static void events(void)
+{
+    static const char other[] = "add@/devices/gpu/drm/card1", own[] = "change@/devices/card0 HOTPLUG=1 CONNECTOR=95";
+    reset(1, 1, 1);
+    int before = refreshed, looked = looks, keys = home.nkbd;
+    said[0] = 0;
+    display_changed(other, 1);
+    assert(display_pending && display_refresh_at > base_monotonic_ms());
+    display_refresh_at = 0;
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 0);
+    assert(!order[0] && !log_[0] && home.screens == 1 && home.nkbd == keys && keys == 1);
+    assert(looks == looked + 1 && refreshed == before && !display_pending && !display_dirty);
+    assert(!strcmp(said, "init: outputs: add@/devices/gpu/drm/card1: the outputs are the same\n"));
+    puts("PASS an event of a second card without a screen, or one that changes nothing, takes neither screen nor keyboard");
+
+    display_changed(own, 1);
+    assert(display_refresh_at == display_look_after && display_look_after > base_monotonic_ms() + 900);
+    display_look_after = 0;
+    display_changed(own, 1);
+    assert(display_refresh_at < base_monotonic_ms() + 101);
+    puts("PASS an event right after a look, perhaps caused by it, is looked at a second later");
+
+    news = "DP-3 came";
+    said[0] = 0;
+    display_refresh_at = 0;
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && home.screens == 1 && home.nkbd == 1);
+    assert(!strcmp(order, "rKPBRLT") && refreshed == before + 1 && !display_pending);
+    assert(!strcmp(said, "init: outputs: change@/devices/card0 HOTPLUG=1 CONNECTOR=95: refreshed, 1 screen\n"));
+    puts("PASS an event that changes the outputs refreshes them, and the log names it");
+
+    said[0] = 0;
+    news = NULL;
+    for (int i = 0; i < 40; i++) {
+        display_changed(own, 1);
+        display_refresh_at = 0;
+        handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    }
+    int lines = 0;
+    for (const char *p = said; (p = strchr(p, '\n')); p++) lines++;
+    assert(lines <= 10);
+    puts("PASS a stream of events writes ten lines a minute at most");
+
+    /* A lease that cannot be made, or that a program can show nothing on: process 1's page, and the screen
+     * for it again, every second for three seconds, then every five; the other program keeps its screen. */
+    reset(2, 1, 0);
+    char *argv[] = { "term", NULL };
+    struct frame *term = task(0, "term");
+    assert(do_open(1, argv) == 0 && home.screens == 1 && term->screens == 2);
+    for (int cause = 0; cause < 2; cause++) {
+        for (int time = 0; time < 4; time++) {
+            order[0] = drawn_text[0] = 0;
+            if (cause) {
+                assert(send(peer[term->ctl], "take-failed", 11, 0) == 11);
+                message(term);
+            } else {
+                send_fail = 1;
+                reclaim(term);
+                handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+                send_fail = 0;
+            }
+            assert(!term->screens && home.screens == 1 && !strcmp(drawn_text, "LOCachy: starting term\n"));
+            assert(!strcmp(order, cause ? "KPBS" : "KPBLTKBS") && display_pending);
+            double wait = display_refresh_at - base_monotonic_ms();
+            assert(cause || time == 3 ? wait > 4000 && wait <= 5000 : wait > 0 && wait <= 1000);
+            order[0] = 0;
+            assert(handoff_step(display_refresh_at, HANDOFF_NONE) == 1);
+            assert(term->screens == 2 && !strcmp(order, "LT") && !display_pending);
+            if (time == 2) usleep(3100 * 1000);
+        }
+    }
+    puts("PASS a program that could not get or use its screen gets it again, with process 1's page on it until then");
+    term->screens = 0;
+    tasks[0].depth = 0;
+    places[1].task = NULL;
+    reset(1, 1, 0);
+
+    restart_asked = PROMPT_RESTART;
+    display_changed("test", 0);
+    display_refresh_at = 0;
+    handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(!home.screens && !display_pending && display_refresh_at < 0);
+    restart_asked = PROMPT_NONE;
+    puts("PASS a refresh while no program is to have the screen is not repeated");
 }
 
 /* Super+Esc with the shared display in front: its own key once it is ready;
@@ -631,11 +803,11 @@ static void several(void)
     puts("PASS the lock has every screen; unlocking gives each screen back what it showed");
 
     nouts = 1; /* the external screen goes, its task on it */
-    display_changed(); display_refresh_at = 0;
+    display_changed("test", 0); display_refresh_at = 0;
     assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && nplaces == 1 && places[0].task == &tasks[0]);
     assert(term->screens == 1 && home.frozen && home.screens == 0 && focus_place == 0);
     nouts = 2;
-    display_changed(); display_refresh_at = 0;
+    display_changed("test", 0); display_refresh_at = 0;
     assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && nplaces == 2 && places[0].task == &tasks[0] && places[1].task == NULL);
     assert(term->screens == 1 && home.screens == 2 && !home.frozen);
     puts("PASS a task on a screen that goes moves to one that showed home; home takes the screen that comes");
@@ -1841,6 +2013,8 @@ int main(int argc, char **argv)
     snprintf(dir, sizeof dir, "%s", argv[1]); /* short and relative, as the cgroup paths are */
     hotplug();
     shared_hotplug();
+    pictures();
+    events();
     starting_display_home();
     switching();
     several();

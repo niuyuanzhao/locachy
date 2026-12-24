@@ -173,12 +173,12 @@ int control_service(char *other, size_t size, int *len)
     /* "take" and "keys" may carry the locks, process 1's, as a second field. */
     int locks = got > 5 && (strcmp(msg, "take") == 0 || strcmp(msg, "keys") == 0) ? atoi(msg + 5) : -1;
     if (strcmp(msg, "take") == 0 && n >= 1) {
-        screen_take(fds[0]);
+        int taken = screen_take(fds[0]);
         keys_reload(); /* rc.conf's keys and the key table, as settings may have left them */
         keys_take(fds + 1, n - 1);
         if (locks >= 0) keys_set_locks(locks);
         pointer_resume();
-        shown = 1;
+        if (taken) shown = 1; /* else another take comes (screen_take) */
         return 1;
     }
     if (strcmp(msg, "keys") == 0) {

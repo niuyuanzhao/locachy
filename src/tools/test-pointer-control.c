@@ -21,7 +21,7 @@
 #include <assert.h>
 #include <errno.h>
 
-static int taken_pointer = -1, keyboard_fd = -1, resumes, released, takes;
+static int taken_pointer = -1, keyboard_fd = -1, resumes, released, takes, unusable;
 void pointer_resume(void) { resumes++; }
 int pointer_take(int fd, const char *path)
 { assert(taken_pointer == -1 && strcmp(path, "/dev/input/event5") == 0); taken_pointer = fd; return 0; }
@@ -29,9 +29,9 @@ void pointer_release(void) { if (taken_pointer >= 0) close(taken_pointer); taken
 void pointer_retry(void) {}
 void pointer_remove(const char *path) { (void)path; abort(); }
 void keys_update(const int *fds, int count) { (void)fds; (void)count; abort(); }
-void keys_take(const int *fds, int count) { assert(count == 1); keyboard_fd = fds[0]; }
+void keys_take(const int *fds, int count) { assert(count == 1); if (keyboard_fd >= 0) close(keyboard_fd); keyboard_fd = fds[0]; }
 void keys_release(void) { close(keyboard_fd); keyboard_fd = -1; }
-int screen_take(int fd) { close(fd); takes++; return 1; }
+int screen_take(int fd) { close(fd); takes++; return !unusable || unusable-- == 0; }
 void screen_release(void) { released++; }
 
 int main(void)
@@ -54,6 +54,15 @@ int main(void)
     assert(fcntl(old_keyboard, F_GETFD) < 0 && errno == EBADF);
     char message[32]; int n;
     assert(control_recv(pair[1], message, sizeof message, fds, &n) == 8 && n == 0 && strcmp(message, "released") == 0);
+    /* A program that starts while its first lease is taken back before it came to use it: it waits for the next. */
+    control_shown();
+    takes = 0;
+    unusable = 2;
+    for (int i = 0; i < 3; i++) assert(control_send(pair[1], "take", 4, data, 2) == 0);
+    control_wait_take();
+    assert(takes == 3 && !unusable && control_shown() == 1 && !control_shown());
+    keys_release();
+    puts("PASS a take that shows nothing is no take: a starting program waits for the next, a running one is not told to draw");
     close(data[0]); close(data[1]); close(pair[0]); close(pair[1]);
     puts("PASS screen/keyboard and optional pointer packets remain separate, release closes all frontend input");
     puts("ALL PASSED");

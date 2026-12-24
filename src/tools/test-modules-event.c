@@ -18,13 +18,14 @@ struct packet {
 
 static const struct packet *packets;
 static size_t npackets, received;
-static int receive_error = EAGAIN;
+static int receive_error = EAGAIN, overflows, said;
 static int nmatched;
 static char matched[8][64];
 
 static ssize_t test_recv(int fd, void *buf, size_t size, int flags)
 {
     assert(fd == 91 && flags == (MSG_DONTWAIT | MSG_TRUNC));
+    if (overflows) { overflows--; errno = ENOBUFS; return -1; }
     if (received == npackets) {
         errno = receive_error;
         return receive_error ? -1 : 0;
@@ -55,8 +56,8 @@ static int test_fnmatch(const char *pattern, const char *alias, int flags)
 /* Any attempt to reach the real module loader is a test failure. */
 void say(const char *fmt, ...)
 {
-    (void)fmt;
-    abort();
+    assert(strstr(fmt, "lost or truncated uevents"));
+    said++;
 }
 
 double uptime(void)
@@ -93,6 +94,9 @@ int main(void)
     CHECK("add@/drm\0ACTION=add\0SUBSYSTEM=drm\0MODALIAS=test:drm\0", 1, 1);
     assert(strcmp(matched[0], "test:drm") == 0);
     CHECK("change@/drm\0SUBSYSTEM=drm\0ACTION=change\0MODALIAS=test:skip\0", 1, 0);
+    assert(!strcmp(modules_display_event(), "change@/drm"));
+    CHECK("change@/devices/gpu/drm/card1\0ACTION=change\0SUBSYSTEM=drm\0HOTPLUG=1\0CONNECTOR=95\0SEQNUM=7\0", 1, 0);
+    assert(!strcmp(modules_display_event(), "change@/devices/gpu/drm/card1 HOTPLUG=1 CONNECTOR=95"));
     CHECK("remove@/drm\0ACTION=remove\0SUBSYSTEM=drm\0MODALIAS=test:skip\0", 1, 0);
     CHECK("change@/drm\0HOTPLUG=1\0ACTION=bind\0SUBSYSTEM=drm\0", 1, 0);
     CHECK("change@/drm\0SUBSYSTEM=drm\0HOTPLUG=1\0", 1, 0);
@@ -147,6 +151,15 @@ int main(void)
     CHECK("add@/drm\0SUBSYSTEM=drm\0ACTION=add\0MODALIAS=test:partial", 1, 0);
     CHECK("add@/pci\0MODALIAS=test:ok\0MODALIAS=test:partial", 0, 1);
     assert(strcmp(matched[0], "test:ok") == 0);
+
+    /* The socket overflowed: anything may have been lost, the input devices, a display or a battery. */
+    overflows = 1;
+    said = 0;
+    CHECK("change@/pci\0SUBSYSTEM=pci\0ACTION=change\0", MODULES_DISPLAY | MODULES_POWER, 0);
+    assert(said == 1 && !strcmp(modules_display_event(), "lost events"));
+    overflows = 1;
+    packets = NULL; npackets = received = 0;
+    assert(modules_event() == (MODULES_DISPLAY | MODULES_POWER) && modules_input_changed() && said == 1); /* one line for both */
 
     char full[8192];
     memset(full, 'x', sizeof full);

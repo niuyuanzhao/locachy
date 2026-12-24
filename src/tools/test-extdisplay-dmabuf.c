@@ -76,7 +76,7 @@ static int buffers, fbs, mappings, closes;
 static uint32_t next_fb_id = 1000, next_handle = 1;
 static uint32_t active_crtc_fb, last_flip_fb, last_flip_flags;
 static uint64_t last_flip_user_data;
-static int flip_calls, setcrtc_calls, addfb2_calls, rmfb_calls;
+static int flip_calls, setcrtc_calls, addfb2_calls, closefb_calls, lit; /* lit: the CRTC runs in the panel's mode already */
 static int flip_fail_errno;
 static int event_ready;
 static struct drm_event_vblank pending_event;
@@ -152,7 +152,8 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         e->crtc_id = 201;
     } else if (request == DRM_IOCTL_MODE_GETCRTC) {
         struct drm_mode_crtc *c = arg;
-        c->mode_valid = 0;
+        c->mode_valid = lit != 0;
+        c->mode = (struct drm_mode_modeinfo){ .hdisplay = 16, .vdisplay = 8, .vrefresh = 60 };
     } else if (request == DRM_IOCTL_MODE_CREATE_DUMB) {
         struct drm_mode_create_dumb *d = arg;
         d->pitch = (d->width * 4u + 63u) & ~63u;
@@ -178,10 +179,10 @@ static int mock_ioctl(int fd, unsigned long request, ...)
     } else if (request == DRM_IOCTL_MODE_MAP_DUMB) {
         struct drm_mode_map_dumb *m = arg;
         m->offset = m->handle * 4096u;
-    } else if (request == DRM_IOCTL_MODE_RMFB) {
+    } else if (request == DRM_IOCTL_MODE_CLOSEFB) { /* never RMFB: that turns the screen off */
         assert(fbs > 0);
         fbs--;
-        rmfb_calls++;
+        closefb_calls++;
     } else if (request == DRM_IOCTL_MODE_DESTROY_DUMB) {
         assert(buffers > 0);
         buffers--;
@@ -203,8 +204,8 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         last_flip_fb = fl->fb_id;
         last_flip_flags = fl->flags;
         last_flip_user_data = fl->user_data;
-    } else if (request == DRM_IOCTL_MODE_DIRTYFB) {
-        /* no-op */
+    } else if (request == DRM_IOCTL_MODE_DIRTYFB || request == DRM_IOCTL_MODE_CURSOR2) {
+        /* no-op; a take takes the last program's cursor off */
     } else if (request == DRM_IOCTL_MODE_OBJ_GETPROPERTIES) {
         struct drm_mode_obj_get_properties *l = arg;
         uint32_t n = panel_orientation_val >= 0 ? 1u : 0u;
@@ -462,9 +463,9 @@ static void test_dmabuf_flip_sync(void)
     /* Transitioning from dmabuf to SHM flip cleanly clears cached dmabuf FBs. */
     uint32_t frame[16 * 8];
     memset(frame, 0, sizeof frame);
-    int prev_rmfb = rmfb_calls;
+    int prev_close = closefb_calls;
     assert(screen_present_shm_flip(frame, 16, 8) == 0);
-    assert(rmfb_calls == prev_rmfb + 2);
+    assert(closefb_calls == prev_close + 2);
     assert(outputs[0].dmabuf_fb_id == 0 && outputs[0].dmabuf_cache_fb[0] == 0);
 
     /* Cached lookup after cache clear returns ENOENT so frontend triggers REFRESH. */
@@ -551,6 +552,42 @@ static void test_dmabuf_turned_fallback(void)
     puts("PASS: turned output refuses zero-copy dma-buf with ENOTSUP and rotates via SHM copy path");
 }
 
+/* Nothing painted yet, another program's picture is on: it stays, and the
+ * first frame is set on the CRTC, not flipped to (the formats may differ);
+ * after the last frame the picture stays likewise. */
+static void test_handover(void)
+{
+    snprintf(test_font, sizeof test_font, "%s", "/tmp/test-extdisplay-dmabuf-font-XXXXXX");
+    write_test_font();
+    struct screen_dmabuf_planes p0 = {
+        .fourcc = DRM_FORMAT_XRGB8888, .num_planes = 1, .slot = 0, .generation = 1,
+        .pitches = { 64 }, .offsets = { 0 }, .modifiers = { DRM_FORMAT_MOD_LINEAR },
+        .fds = { 42, -1, -1, -1 },
+    };
+    lit = 1;
+    for (int dmabuf = 0; dmabuf < 2; dmabuf++) {
+        uint32_t frame[16 * 8] = { 0 };
+        flip_calls = setcrtc_calls = 0;
+        assert(screen_take(8) && noutputs == 1);
+        screen_flush();
+        assert(!setcrtc_calls && !outputs[0].shown);
+        assert((dmabuf ? screen_present_dmabuf_planes(&p0, 16, 8) : screen_present_shm_flip(frame, 16, 8)) == 0);
+        assert(setcrtc_calls == 1 && !flip_calls && outputs[0].shown);
+        assert((dmabuf ? screen_present_dmabuf_planes(&p0, 16, 8) : screen_present_shm_flip(frame, 16, 8)) == 1);
+        assert(setcrtc_calls == 1 && flip_calls == 1);
+        queue_flip_event(last_flip_user_data);
+        assert(screen_flip_complete() == 1);
+        screen_release();
+        assert(setcrtc_calls == 1 && buffers == 0 && fbs == 0 && mappings == 0);
+    }
+    lit = 0;
+    free(drawing_surface->pixels);
+    drawing_surface->pixels = NULL;
+    drop_presented(drawing_surface);
+    unlink(test_font);
+    puts("PASS: the first frame replaces the last program's picture without a flip, and the last one stays after the release");
+}
+
 #ifdef EXTDISPLAY_DECODE_TEST
 /* From progs/extdisplay-decode.c (built with -DEXTDISPLAY_DECODE_TEST). */
 int extdisplay_render_vuyx_for_test(const uint8_t *base, int linesize, int full, int bt709,
@@ -604,6 +641,7 @@ int main(void)
     test_shm_double_buffer();
     test_dmabuf_flip_sync();
     test_dmabuf_turned_fallback();
+    test_handover();
 #ifdef EXTDISPLAY_DECODE_TEST
     test_vuyx_exact_placement();
 #endif
