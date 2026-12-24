@@ -21,7 +21,8 @@
 #      its user-sudo writes the user's sudo rule, or keeps the old one
 #   8. two movers of one card at once: it goes, nothing said
 #   9. the host's udevd announces at its start the interfaces still on the
-#      host (udev-client's coldplug), and the preset rule moves them
+#      host (udev-client's coldplug), and the preset rule moves them; a
+#      driver that refuses its announcement does not end the service
 #  10. the udevd of locachy-net: the rules of interfaces only (/etc first,
 #      masked ones none), a /dev of its own, never on the host
 #  11. the Type-C wake of the host routers (--wake-tb): read only, and only
@@ -410,7 +411,7 @@ check "until the host's udevd announces it, eth13 is on the host" \
 # What udev-client's line announces, read in the test's sysfs (udevadm reads
 # devices under /sys only, not the test's class-net); then that announcement
 # of eth13, the write of "add" to its uevent file that udevadm trigger makes.
-coldplug=$(grep '^udevadm trigger --type=devices' "$src/link/udev-client")
+coldplug=$(sed -n 's/^\(udevadm trigger --type=devices[^|]*\) || .*/\1/p' "$src/link/udev-client")
 [ -n "$no_sys" ] ||
     unshare --mount bash -c "umount /sys/class/net && $coldplug --dry-run --verbose" >"$out/coldplug.list" 2>"$out/coldplug.err"
 sys_check "udev-client's coldplug ($coldplug) announces eth13" \
@@ -419,6 +420,22 @@ sys_check "udev-client's coldplug ($coldplug) announces eth13" \
     nsenter -t "$hudevd" -m bash -c 'printf add >/sys/devices/virtual/net/eth13/uevent && udevadm settle -t 10'
 sys_check "announced, eth13 goes (the preset rule)" "! here 52:54:00:00:00:53 && [ -n \"\$(there 52:54:00:00:00:53)\" ]"
 kill "$hudevd"
+wait "$hudevd" 2>/dev/null
+# A driver that refuses its announcement (a battery gauge's EIO), after which
+# udevadm trigger ends with a status: the service of the host's udevd goes on.
+mkdir "$out/refuse"
+printf '#!/bin/sh\n[ "$1" != trigger ] || exit 1\n' >"$out/refuse/udevadm"
+printf '#!/bin/sh\nexit 1\n' >"$out/refuse/kmod"
+printf '#!/bin/sh\n' >"$out/refuse/systemd-sysusers"
+chmod +x "$out/refuse"/*
+unshare --mount --propagation private bash -c 'mount -t tmpfs tmpfs /run/udev
+    mount -t tmpfs -o ro tmpfs /usr/lib/udev/rules.d
+    PATH=$0:$PATH exec sh "$1"' "$out/refuse" "$src/link/udev-client" 2>"$out/refuse.log" &
+hudevd=$!
+for _ in $(seq 1 100); do [ -e "/proc/$hudevd/root/run/udev/locachy-settled" ] && break; sleep 0.05; done
+check "a driver refuses its announcement: udevd goes on, and it is said" \
+    "[ -e /proc/$hudevd/root/run/udev/locachy-settled ] && grep -q 'udev-client: a driver refused' $out/kmsg" "$out/refuse.log"
+kill "$hudevd" $(ps -o pid= --ppid "$hudevd")
 wait "$hudevd" 2>/dev/null
 
 # 10. The udevd of locachy-net, started as network-client starts it. In

@@ -48,8 +48,15 @@ trap 'layer_stop_child "$udevd" || :' EXIT
 locachy_wait_socket /run/udev/control 600 0.05 "$udevd" ||
     locachy_die udev-client 'udevd did not create /run/udev/control'
 trap - EXIT
-udevadm trigger --type=subsystems --action=add --subsystem-nomatch=net
-udevadm trigger --type=devices --action=add
+# A driver may refuse the announcement of its own device (a battery gauge that
+# does not answer in time: EIO); udevadm then ends with a status although the
+# other devices were announced. udevd goes on, as with systemd's own unit
+# (ExecStart=-udevadm trigger): the next event of that device describes it.
+refused=0
+udevadm trigger --type=subsystems --action=add --subsystem-nomatch=net || refused=$?
+udevadm trigger --type=devices --action=add || refused=$?
+[ "$refused" -eq 0 ] ||
+    locachy_kmsg udev-client 4 "a driver refused the announcement of its device (udevadm trigger, status $refused)"
 settle_rc=0
 udevadm settle --timeout=30 || settle_rc=$?
 if [ "$settle_rc" -eq 0 ]; then
