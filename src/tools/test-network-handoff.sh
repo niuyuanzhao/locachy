@@ -411,7 +411,7 @@ check "until the host's udevd announces it, eth13 is on the host" \
 # What udev-client's line announces, read in the test's sysfs (udevadm reads
 # devices under /sys only, not the test's class-net); then that announcement
 # of eth13, the write of "add" to its uevent file that udevadm trigger makes.
-coldplug=$(sed -n 's/^\(udevadm trigger --type=devices[^|]*\) || .*/\1/p' "$src/link/udev-client")
+coldplug=$(sed -n 's/^\(udevadm trigger --type=devices --action=add[^|]*\) || .*/\1/p' "$src/link/udev-client")
 [ -n "$no_sys" ] ||
     unshare --mount bash -c "umount /sys/class/net && $coldplug --dry-run --verbose" >"$out/coldplug.list" 2>"$out/coldplug.err"
 sys_check "udev-client's coldplug ($coldplug) announces eth13" \

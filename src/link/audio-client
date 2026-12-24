@@ -24,16 +24,6 @@ if ! systemd-sysusers "$sysusers" >/dev/null 2>&3 || ! getent passwd "$user" >/d
     exit 1
 fi
 
-# Give WirePlumber the udev sound-device snapshot before starting it.
-udev_control=/run/udev/control
-if locachy_wait_socket "$udev_control" 100 0.1; then
-    udev=(trigger --action=add --subsystem-match=sound --settle)
-    [ ! -f "${udev_control%/*}/locachy-settled" ] || udev=(settle --timeout=5)
-    timeout 30 udevadm "${udev[@]}" 2>&3 || locachy_kmsg audio-client 4 "sound-device enumeration did not finish"
-else
-    locachy_kmsg audio-client 4 "no udevd (service_udev): no sound card will be found"
-fi
-
 # Containers receive directory binds so restarted servers publish new sockets.
 install -d -o "$user" -g "$user" -m 0700 "$pw_runtime" "$pulse_runtime"
 install -d -o "$user" -g "$user" -m 0750 "$pw_runtime/host" "$pulse_runtime/host"
@@ -57,6 +47,36 @@ trap '
     rmdir "$XDG_RUNTIME_DIR/pulse" 2>/dev/null || true
 ' EXIT
 trap 'exit 0' TERM INT
+
+# The cards there are must be set up before the servers open them: udev's rules
+# do that (their permissions; alsa-utils' rule their mixer), once for each card,
+# and WirePlumber takes a card it cannot open for one without a use. So each is
+# waited for until udev has done with it, or it is gone. One that comes later is
+# announced to WirePlumber when it is ready.
+locachy_rc_values service_udev || :
+if [ -n "${rc_service_udev-unread}" ]; then
+    for card in /sys/class/sound/controlC*; do
+        [ -e "$card" ] || continue
+        udevadm wait "$card" 2>&3 &
+        children=("$!")
+        udevadm wait --removed "$card" 2>&3 &
+        children+=("$!")
+        wait -n "${children[@]}" || locachy_kmsg audio-client 4 "cannot wait for udev to set ${card##*/} up (status $?)"
+        kill "${children[@]}" 2>/dev/null || :
+        wait "${children[@]}" 2>/dev/null || :
+        children=()
+    done
+else
+    locachy_kmsg audio-client 4 "service_udev is off: no sound card will be found"
+fi
+# A WirePlumber that ended switched off what it had in use, and the next one
+# would find the card closed: the mixers are set up again (as by the rule).
+if command -v alsactl >/dev/null; then
+    status=0
+    said=$(alsactl restore 2>&1) || status=$?
+    # 99: a card without a set-up of its own got ALSA's default levels.
+    case $status in 0 | 99) ;; *) locachy_kmsg audio-client 4 "alsactl restore: status $status: $said" ;; esac
+fi
 
 # Wait for each socket up to 30 s, unless its server has already failed.
 socket_wait=600

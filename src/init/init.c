@@ -6480,6 +6480,7 @@ int main(int argc, char **argv)
         else draw_page(&none, 1);
     }
 running:
+    mkdir("/run/lock", 0755); /* where /var/lock points: without it no program that locks there runs (alsactl) */
     keys_leds(1);
     int nk = keys_open();
     npfd = npfd_boot = system_inputs(pfd, 8);

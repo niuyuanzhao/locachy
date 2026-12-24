@@ -16,9 +16,9 @@
 # kernel tells a namespace only of its own: the two databases must not mix.
 # Once it runs, every device is announced to it (coldplug), as at a systemd
 # boot (systemd-udev-trigger.service): the interfaces still on the host too,
-# those that appeared while it was not there to pass them on; a program that
-# needs some devices described asks for them itself (udevadm trigger
-# --settle), so nothing waits on this script.
+# those that appeared while it was not there to pass them on. Only this script
+# announces devices; a program that needs some described waits for them
+# (udevadm wait), so nothing waits on this script.
 set -eu
 . "$(dirname "$0")/locachy_rc.sh" || exit 1
 
@@ -54,7 +54,12 @@ trap - EXIT
 # (ExecStart=-udevadm trigger): the next event of that device describes it.
 refused=0
 udevadm trigger --type=subsystems --action=add --subsystem-nomatch=net || refused=$?
-udevadm trigger --type=devices --action=add || refused=$?
+# What udev knows already (this service was started again; its records stay in
+# /run/udev) is announced as changed, as after a package's update, and only the
+# rest as added: "add" sets a device up anew, under the programs that use it
+# (the mixer of a sound card that is playing).
+udevadm trigger --type=devices --action=change --initialized-match || refused=$?
+udevadm trigger --type=devices --action=add --initialized-nomatch || refused=$?
 [ "$refused" -eq 0 ] ||
     locachy_kmsg udev-client 4 "a driver refused the announcement of its device (udevadm trigger, status $refused)"
 settle_rc=0

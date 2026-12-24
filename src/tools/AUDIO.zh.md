@@ -25,6 +25,12 @@ LOCachy 的可选宿主音频栈由 PipeWire、WirePlumber 与 `pipewire-pulse` 
 LOCachy 自己不保存混音器状态（`alsactl store`），所以每次设成的是该配置的或 ALSA 的默认值；
 之后 WirePlumber 再设成它保存的音量。
 
+正在使用的声卡如果被重新设置，会丢掉音量；WirePlumber 发现声卡打不开，就当它不可用。所以顺序是固定的：
+
+- 只有 `udev-client` 宣告设备，每个设备只作为新设备宣告一次。该服务重新启动时，已登记的设备只宣告为有变化。
+- `audio-client` 等 udev 处理完现有的每一块声卡（`udevadm wait`），或该声卡已被拔掉，然后才启动各个服务程序。
+- WirePlumber 结束时会断开它用过的线路。所以下一个启动之前，`audio-client` 自己先运行一次 `alsactl restore`。
+
 ### 宿主与容器的音频边界
 
 `/run/pipewire` 与 `/run/pulse` 的目录权限均为 `0700`、属主为 `pipewire:pipewire`，只有音频守护进程与 root 可以进入。应用容器看不到原始 ALSA 设备，也接触不到宿主套接字或管理套接字：`locachy-app` 仅把 `restricted/` 目录绑定挂载到容器中（挂载目录而非单个套接字文件，这样即使音频服务重启并重建套接字，运行中的容器依然能重新连上）。

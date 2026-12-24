@@ -51,10 +51,12 @@ class AudioClient(unittest.TestCase):
         self.error_path = self.root / "stderr"
         self.error = self.error_path.open("w+")
         self.addCleanup(self.error.close)
-        udev = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        udev.bind(str(self.runtime / "udev"))
-        udev.listen(1)
-        self.addCleanup(udev.close)
+        # The card's control device in sysfs, and what udev knows: described.
+        self.control = self.root / "sound/controlC0"
+        self.control.parent.mkdir()
+        self.control.touch()
+        self.described = self.root / "described"
+        self.described.touch()
         tool = self.bin / "tool"
         tool.write_text('#!' + sys.executable + '\n' + '''import json, os, signal, socket, sys, time
 from pathlib import Path
@@ -92,10 +94,19 @@ if name == "chown":
 if name == "setpriv":
     # The real one changes the user; this one only passes on the command.
     os.execvp(args[args.index("--") + 1], args[args.index("--") + 1:])
+if name == "locachy-config":
+    print("service_udev=" + os.environ.get("TEST_UDEV", "/usr/local/lib/locachy/udev-client"))
+    sys.exit(0)
+if name == "alsactl":
+    print("fixture mixer message", file=sys.stderr, flush=True)
+    sys.exit(int(os.environ.get("TEST_ALSACTL", "0")))
 if name == "udevadm":
     if os.environ.get("TEST_ENUM_FAIL"):
         print("fixture enumeration failure", file=sys.stderr, flush=True)
         sys.exit(6)
+    done = (lambda: not os.path.exists(args[-1])) if "--removed" in args else (lambda: os.path.exists(os.environ["TEST_DESCRIBED"]))
+    while not done():
+        time.sleep(0.02)
     sys.exit(0)
 with open(os.environ["TEST_ENV"], "a") as out:
     out.write(json.dumps({"name": name, "args": args, "env": {k: v for k, v in os.environ.items()
@@ -122,11 +133,11 @@ while True:
     time.sleep(0.1)
 ''')
         tool.chmod(0o755)
-        for name in ("udevadm", "systemd-sysusers", "getent", "setpriv", "install", "chown", "stat") + SERVERS:
+        for name in ("udevadm", "alsactl", "locachy-config", "systemd-sysusers", "getent", "setpriv", "install", "chown", "stat") + SERVERS:
             (self.bin / name).symlink_to(tool.name)
         self.text = (SOURCE / "link/audio-client").read_text()
         for old, new in (("/var/lib/locachy/audio", str(self.state)),
-                         ("/run/udev/control", str(self.runtime / "udev")),
+                         ("/sys/class/sound", str(self.control.parent)),
                          ("/run/pipewire", str(self.pw_runtime)),
                          ("/run/pulse", str(self.pulse_runtime)),
                          ("/dev/kmsg", str(self.kmsg))):
@@ -138,7 +149,8 @@ while True:
         (self.root / "locachy_rc.sh").write_text(library.replace("/dev/kmsg", str(self.kmsg)))
         self.script = self.root / "audio-client"
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.root_runtime), TEST_CALLS=str(self.log),
-                        TEST_ENV=str(self.envlog), PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
+                        TEST_ENV=str(self.envlog), TEST_DESCRIBED=str(self.described),
+                        LOCACHY_CONFIG_TOOL=str(self.bin / "locachy-config"), PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
         self.process = None
         self.addCleanup(self.cleanup_process)
 
@@ -309,11 +321,72 @@ while True:
         self.assertNotIn("wireplumber", self.servers())
         self.assert_children_stopped()
 
-    def test_device_enumeration_failure_is_logged(self):
+    def waits(self):
+        return [args for _, _, args in self.calls("udevadm")]
+
+    def until(self, done):
+        until = time.monotonic() + LIMIT
+        while not done():
+            self.assertLess(time.monotonic(), until, self.output())
+            time.sleep(0.02)
+
+    def test_the_servers_wait_until_udev_has_set_the_card_up(self):
+        self.described.unlink()
+        self.start()
+        self.until(lambda: len(self.waits()) == 2)
+        time.sleep(1)  # nothing goes on by itself
+        self.assertEqual((self.calls("alsactl"), self.calls("setpriv")), ([], []))
+        self.described.touch()
+        self.wait_ready()
+        self.assertEqual(sorted(self.waits()), [["wait", "--removed", str(self.control)], ["wait", str(self.control)]])
+        # Udev is asked to announce nothing here; the mixers are set up again before the first server starts.
+        order = [tool for tool, _, _ in self.calls() if tool in ("udevadm", "alsactl", "setpriv")]
+        self.assertEqual(order[:4], ["udevadm", "udevadm", "alsactl", "setpriv"])
+        self.assertEqual([args for _, _, args in self.calls("alsactl")], [["restore"]])
+        self.assertEqual(self.kmsg.read_text(), "")
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=LIMIT), 0, self.output())
+        self.assert_children_stopped()
+
+    def test_a_card_that_goes_or_udev_off_holds_nothing_up(self):
+        self.described.unlink()
+        self.start()
+        self.until(lambda: len(self.waits()) == 2)
+        self.control.unlink()  # pulled out while it was waited for
+        self.wait_ready()
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=LIMIT), 0, self.output())
+        self.log.unlink()
+        self.control.touch()
+        self.start(TEST_UDEV="")
+        self.wait_ready()
+        self.assertEqual(self.waits(), [])
+        self.assert_logged("<4>audio-client: service_udev is off: no sound card will be found\n")
+
+    def test_stopped_while_it_waits_it_ends(self):
+        self.described.unlink()
+        self.start()
+        self.until(lambda: len(self.waits()) == 2)
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=LIMIT), 0, self.output())
+        for _, pid, _ in self.calls("udevadm"):
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        self.assertEqual(self.calls("setpriv"), [])
+
+    def test_mixer_and_enumeration_failures_are_logged(self):
+        for status, said in (("99", False), ("1", True)):  # 99: default levels, as for most cards
+            with self.subTest(status=status):
+                self.kmsg.write_text("")
+                self.start(TEST_ALSACTL=status)
+                self.wait_ready()
+                self.assertEqual("alsactl restore: status 1: fixture mixer message" in self.kmsg.read_text(), said, self.output())
+                self.process.terminate()
+                self.assertEqual(self.process.wait(timeout=LIMIT), 0, self.output())
         self.start(TEST_ENUM_FAIL="1")
         self.wait_ready()
         self.assert_logged("fixture enumeration failure")
-        self.assert_logged("<4>audio-client: sound-device enumeration did not finish\n")
+        self.assert_logged("<4>audio-client: cannot wait for udev to set controlC0 up (status 6)\n")
         self.process.terminate()
         self.assertEqual(self.process.wait(timeout=LIMIT), 0, self.output())
 

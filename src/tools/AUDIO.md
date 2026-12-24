@@ -53,6 +53,16 @@ plugged in, before WirePlumber hears of the card. LOCachy saves no mixer state
 of its own (`alsactl store`), so this sets the profile's, or ALSA's, default
 values each time; WirePlumber then applies the volumes it has saved.
 
+A card that is set up again while it is in use loses its levels, and one that
+WirePlumber finds closed is taken for unusable. So the order is fixed:
+
+- `udev-client` alone announces devices, each once as new. When the service
+  starts again, a device it knows already is announced as changed.
+- `audio-client` waits until udev has done with every card there is
+  (`udevadm wait`), or the card is gone, and starts the servers then.
+- A WirePlumber that ends switches the routes off that it had in use. Before
+  the next one starts, `audio-client` runs `alsactl restore` itself.
+
 ### Host vs. container audio boundary
 
 `/run/pipewire` and `/run/pulse` are `0700` owned by `pipewire:pipewire`, so
